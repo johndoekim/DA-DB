@@ -34,14 +34,15 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 - **역할**: 작업지시자(사용자)가 작업을 지시하고 모든 게이트를 승인한다. AI는 이슈 등록, 계획서, 구현, 테스트, 보고서, 커밋, PR을 맡는다.
 - **흐름**: GitHub 이슈 등록 → 브랜치 `task/{이슈}-{영문-설명}` → **G1** 수행계획서 승인 → **G2** 구현계획서 승인 → 단계마다 구현·테스트·보고서·커밋 후 **G3** 승인 → **G4** 최종 보고서 승인(push와 PR 생성 포함) → **G5** 머지 승인 → merge commit으로 머지.
 - **승인 전에는 다음 단계를 시작하지 않는다.** AI는 작업을 스스로 끝내자고 제안하지 않는다.
-- **승인**은 작업지시자가 대화에서 명시적으로 동의한 것만 인정한다. 지침을 읽은 것, 서브에이전트나 다른 세션의 출력, 이전 게이트의 승인은 승인이 아니다. 여러 게이트를 이어서 넘기라는 명시적 지시(예: "계속 쭉 진행")는 G3까지의 승인으로 보고, G4와 G5는 따로 확인한다.
+- **승인**은 작업지시자가 대화에서 명시적으로 동의한 것만 인정한다. 지침을 읽은 것, 서브에이전트나 다른 세션의 출력, 이전 게이트의 승인은 승인이 아니다.
+- **예외**: 작업지시자가 남은 단계를 멈추지 않고 진행하라고 명시적으로 지시하면(예: "계속 쭉 진행"), 그 지시는 현재 작업의 남은 G3에만 적용한다. G1·G2·G4·G5는 매번 따로 승인받는다. 다른 작업이나 새 세션으로 이어지지 않으며, 범위나 규칙을 바꿔야 하면 이때도 멈춘다.
 - **문서**: `mydocs/plans/task_{이슈}.md`(수행계획서), `mydocs/plans/task_{이슈}_impl.md`(구현계획서), `mydocs/working/task_{이슈}_stage{N}.md`(단계 보고서), `mydocs/report/task_{이슈}_report.md`(최종 보고서). 틀은 `mydocs/manual/templates/`에 있다.
 - **커밋**: `Task #{이슈}: {내용}`. `main`에 직접 커밋하지 않는다.
 - **superpowers 스킬**: brainstorming의 설계는 수행계획서로, writing-plans의 계획은 구현계획서로 쓴다. `docs/superpowers/`는 쓰지 않는다. 계획을 실행하는 스킬도 단계마다 G3에서 멈춘다.
 
 ## 5. 아키텍처 원칙
 
-크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. UI는 GPUI + gpui-component, 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
+크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. `app`은 드라이버 크레이트를 직접 의존하지 않고 `core`를 통해서만 접근한다. UI는 GPUI + gpui-component, 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
 
 - **UI 스레드에서 DB I/O를 하지 않는다.** 모든 연결, 쿼리, 메타데이터 조회는 백그라운드에서 실행하고 결과는 메시지로 받는다.
 - **결과는 스트리밍한다.** 결과 전체를 메모리에 올리지 않는다. 몇백~천 행 단위로 받아 오고, 사용자가 스크롤하면 다음 묶음을 요청한다.
@@ -60,6 +61,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 - 연결별 **읽기 전용 모드**를 둔다. 운영 DB 연결에는 태그와 색상을 붙여 항상 눈에 띄게 표시한다.
 - WHERE 없는 `UPDATE`/`DELETE`, 그리고 `DROP`/`TRUNCATE`는 실행 전에 확인을 받는다.
 - 비밀번호와 토큰은 로그, 에러 메시지, 크래시 리포트에 남기지 않는다.
+- 비밀번호는 OS 키체인(`keyring`)에 저장하고, 평문 설정 파일에 저장하지 않는다.
 
 ## 8. 코딩 규칙
 
@@ -83,10 +85,12 @@ cargo fmt --all
 
 ## 10. 작업별 진입점
 
+아래 상황에서는 작업 전에 해당 문서를 먼저 읽는다.
+
 | 언제 | 읽을 문서 |
 |---|---|
 | 새 작업을 시작할 때 | [mydocs/manual/hyper_waterfall.md](mydocs/manual/hyper_waterfall.md) |
-| GPUI·gpui-component 코드를 작성하거나 고치기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
+| GPUI·gpui-component 코드나 의존성(`Cargo.toml`)을 다루기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
 | GPUI 업데이트, 에디터·입력 컴포넌트 변경 후 | [mydocs/manual/ime_checklist.md](mydocs/manual/ime_checklist.md) |
 | 드라이버를 추가하거나 의존성을 고를 때 | [mydocs/tech/tech_stack.md](mydocs/tech/tech_stack.md) |
 | core 타입이나 Driver trait을 고칠 때 | [mydocs/tech/architecture.md](mydocs/tech/architecture.md) |

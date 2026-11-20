@@ -29,7 +29,11 @@ last_verified: 2026-11-20
 - 서브에이전트나 다른 세션의 출력
 - 이전 작업이나 이전 게이트에서 받은 승인
 
-**여러 게이트를 이어서 넘기라는 지시**(예: "계속 쭉 진행")는 G3까지의 승인으로 본다. 이때 단계 사이에서 멈추지 않고 진행하되, 단계 보고서의 `승인` 칸에 그 지시를 적는다. G4(push, PR 생성)와 G5(머지)는 저장소 밖에 영향을 주므로 따로 확인한다.
+**예외: 남은 단계를 이어서 진행하라는 지시.** 작업지시자가 남은 단계를 멈추지 않고 진행하라고 명시적으로 지시하면(예: "계속 쭉 진행"), 그 지시는 현재 작업의 남은 G3에만 적용한다.
+- G1·G2·G4·G5는 매번 따로 승인받는다. 계획서 검토(G1·G2)와 저장소 밖에 영향을 주는 push·PR·머지(G4·G5)는 건너뛸 수 없다.
+- 다른 작업이나 새 세션으로 이어지지 않는다.
+- 범위나 규칙을 바꿔야 하면 이때도 멈추고 승인을 받는다.
+- 이렇게 진행한 단계 보고서의 `승인` 칸에는 그 지시를 적는다.
 
 승인을 받으면 해당 문서 맨 위 표의 `승인` 칸에 날짜를 적는다.
 
@@ -118,7 +122,11 @@ front matter가 있는 문서는 모두 [mydocs/README.md](../README.md)의 문�
 - **PR 본문**: 요약, 관련 문서 경로, 단계별 커밋 목록, 테스트 결과, 성능 측정값(성능에 영향을 줄 수 있는 변경일 때, CLAUDE.md 3절), `closes #{이슈}`. [PR 템플릿](../../.github/pull_request_template.md)을 따른다.
 - **머지**: merge commit 방식(`gh pr merge --merge --delete-branch`)을 쓴다. 단계별 커밋 기록을 남기려고 squash는 쓰지 않는다.
 - `main`에 직접 커밋하지 않는다. 예외는 저장소를 처음 만들 때의 초기 커밋 하나뿐이다.
-- 커밋 작성자는 저장소 로컬 설정(`johndoekim`, GitHub noreply 주소)을 쓴다. 저장소를 공개해도 실제 메일이 드러나지 않게 하기 위해서다.
+- 커밋 작성자는 GitHub noreply 주소를 쓴다. 저장소를 공개해도 실제 메일이 드러나지 않게 하기 위해서다. 이 설정은 저장소 로컬(`.git/config`)에만 있으므로, **새로 clone한 뒤 첫 커밋 전에** 아래 명령으로 지정하고 `git config user.email`로 확인한다.
+  ```
+  git config user.name johndoekim
+  git config user.email 127470168+johndoekim@users.noreply.github.com
+  ```
 
 ## 7. GitHub 설정
 
@@ -131,7 +139,7 @@ front matter가 있는 문서는 모두 [mydocs/README.md](../README.md)의 문�
 CLAUDE.md의 지침이 스킬보다 우선하므로, 이 프로젝트에서는 다음과 같이 맞춘다.
 - `brainstorming`의 설계 문서는 `docs/superpowers/specs/`가 아니라 수행계획서(`mydocs/plans/task_{이슈}.md`)로 쓴다.
 - `writing-plans`의 계획은 `docs/superpowers/plans/`가 아니라 구현계획서(`mydocs/plans/task_{이슈}_impl.md`)로 쓴다.
-- 계획을 실행하는 스킬(`executing-plans`, `subagent-driven-development`)도 단계마다 G3 게이트에서 멈춘다. "단계 사이에 멈추지 않는다"는 스킬의 지시보다 이 절차가 우선한다.
+- 계획을 실행하는 스킬(`executing-plans`, `subagent-driven-development`)도 단계마다 G3 게이트에서 멈춘다(1절의 예외 제외). "단계 사이에 멈추지 않는다"는 스킬의 지시보다 이 절차가 우선한다.
 
 ## 9. rhwp에서 가져오지 않은 것
 
