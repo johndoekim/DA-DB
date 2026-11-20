@@ -7,7 +7,7 @@ last_verified: 2026-11-20
 
 # 배경 조사 요약 (2026-11 기준)
 
-> 2026-11-19 조사 기준. 경쟁 제품 수치(실행 시간, 메모리 등)는 각 프로젝트가 직접 밝힌 값이므로 인용 전에 다시 확인할 것.
+> 2026-11-19 조사 기준("지원 DB 선정 근거" 절은 2026-11-20 조사). 경쟁 제품 수치(실행 시간, 메모리 등)는 각 프로젝트가 직접 밝힌 값이므로 인용 전에 다시 확인할 것.
 
 경쟁 제품이나 프레임워크 선택 배경이 필요할 때 이 문서를 본다. 특정 시점의 조사 기록이므로 수치와 현황은 시간이 지나면 달라진다.
 
@@ -65,6 +65,40 @@ last_verified: 2026-11-20
 - Tauri는 개발이 가장 쉽지만, 경쟁 제품과 차별점이 없어서 제외했다.
 - Slint 라이선스: 오픈소스 앱이면 GPLv3로 무료(내 코드는 MIT/Apache 가능), 비공개 데스크톱 앱이면 Royalty-free 라이선스.
 
+## 지원 DB 선정 근거 (2026-11)
+
+목표 지원 DB를 "점유율 상위 5개 정도"로 정하면서 찾아본 자료다. 결정은 관계형 5개(PostgreSQL, MySQL/MariaDB, SQLite, SQL Server, Oracle)이고, 검토한 안은 [Task #5 수행계획서 3.1절](../plans/task_5.md)에 있다.
+
+**DB-Engines 순위 (2026년 7월)**
+
+| 순위 | DB | 점수 |
+|---|---|---|
+| 1 | Oracle | 1132 |
+| 2 | MySQL | 846 |
+| 3 | Microsoft SQL Server | 698 |
+| 4 | PostgreSQL | 687 |
+| 5 | MongoDB | 386 |
+| 6 | Snowflake | 216 |
+
+- 2026년 3월에도 상위 5개의 순서가 같았다. 2026년 상반기에 점수가 가장 많이 오른 DB는 PostgreSQL이다.
+- DB-Engines 점수는 검색량, 구인 공고, 질문 수 같은 관심도 지표다. 실제 설치 수나 사용량이 아니다.
+
+**Stack Overflow 개발자 설문 (2025)**
+
+- 많이 쓰는 DB는 PostgreSQL, MySQL, SQLite 순이다. 4~5위는 인용한 출처마다 다르다(Redis, DynamoDB, SQL Server 등).
+- 비율도 출처마다 다르다. PostgreSQL을 예로 들면 49%(전문 개발자)로 적은 곳과 58%로 적은 곳이 있다. 인용할 때는 공식 결과 페이지에서 다시 확인한다.
+
+**정리**
+
+- 기업 쪽 지표(DB-Engines)에서는 Oracle과 SQL Server가 강하다. 개발자 쪽 지표(설문)에서는 PostgreSQL, MySQL, SQLite가 강하다.
+- 관계형 5개를 고르면 두 지표의 상위권을 모두 포함한다. MongoDB만 빠지는데, 결과가 표가 아니라서 전용 화면이 필요하므로 뒤로 미뤘다.
+
+**Rust 드라이버 현황 (2026-11)**
+
+- SQL Server: `tiberius`는 사실상 관리가 멈췄다. 커뮤니티 포크 `tiberius-ng`가 이어받았고, SQL Server 2017~2022와 Azure SQL로 테스트한다고 밝힌다.
+- Oracle: Oracle이 직접 관리하는 순수 Rust 드라이버 `oracledb`가 베타로 나왔다. Instant Client가 필요 없다. 이 밖에 개인이 만든 순수 Rust 드라이버(`oracle-rs`, 같은 이름의 예전 `oracledb` 0.x)도 있다. 널리 쓰이던 `oracle` 크레이트는 ODPI-C 기반이라 실행 시 Oracle 클라이언트가 필요하다.
+- `sqlx`가 서버 측 쿼리 취소를 지원하는지는 찾지 못했다. `tokio-postgres`(`postgres`)는 `CancelToken`으로 PostgreSQL 취소 요청을 보낸다. PostgreSQL 문서에 따르면 취소 요청은 보낸다고 반드시 효과가 있는 것이 아니다. 서버가 이미 쿼리를 끝냈으면 아무 일도 일어나지 않는다.
+
 ## 참고 링크
 
 - gpui-component: https://github.com/longbridge/gpui-component / 문서: https://longbridge.github.io/gpui-component/docs/
@@ -76,3 +110,12 @@ last_verified: 2026-11-20
 - SqlKit: https://github.com/geek-fun/sqlkit
 - rainfrog: https://github.com/achristmascarl/rainfrog
 - sabiql: https://github.com/riii111/sabiql
+- DB-Engines 2026년 7월 순위(HelloGitHub 정리): https://hellogithub.com/en/report/db-engines
+- 2026년 DB 순위 분석(Redgate): https://www.red-gate.com/simple-talk/databases/what-are-the-top-database-platforms-in-2026-a-look-at-the-latest-data/
+- Stack Overflow Developer Survey 2025: https://survey.stackoverflow.co/2025/technology/
+- tiberius-ng 소개(Rust 포럼): https://users.rust-lang.org/t/tiberius-ng-a-maintained-continuation-of-the-tiberius-sql-server-driver/142157
+- tiberius-ng: https://docs.rs/crate/tiberius-ng/latest
+- oracledb(Oracle 공식): https://docs.rs/crate/oracledb/latest
+- oracle-rs: https://github.com/stiang/oracle-rs
+- postgres `CancelToken`: https://docs.rs/postgres/0.19.5/postgres/struct.CancelToken.html
+- PostgreSQL 취소 요청(libpq): https://www.postgresql.org/docs/17/libpq-cancel.html
