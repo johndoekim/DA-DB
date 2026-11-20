@@ -44,10 +44,10 @@ Phase 0 판정 뒤에 다시 다듬고 이슈로 나눈다.
 
 | 순서 | 이슈 | 확인하는 위험 | 주요 내용 |
 |---|---|---|---|
-| P0-1 | – | 한글 입력 | Cargo 워크스페이스 뼈대, GPUI와 gpui-component를 `rev`로 고정, 창과 SQL 에디터, 한글 입력 확인. 콜드 스타트와 대기 메모리의 측정 방법을 정하고 기준값을 잰다. 바이너리 크기를 기록한다 |
-| P0-2 | – | 스크롤 성능 | core의 `Value`와 결과 묶음 타입 초안, 가짜 데이터 10만 행 × 20열로 DataTable 스크롤, 보이는 셀만 문자열로 변환. 프레임 시간 측정 방법을 정하고 판정한다 |
-| P0-3 | – | 쿼리 취소 | Driver·Connection trait, PostgreSQL 드라이버의 묶음 단위 스트리밍과 서버 측 취소, testcontainers 통합 테스트. `sqlx`로 서버 측 취소가 안 되면 취소를 지원하는 크레이트로 바꾼다 |
-| P0-4 | – | 전체 흐름 | tokio 런타임과 GPUI 연결, 연결 정보 입력(저장하지 않음), 쿼리 실행 → 결과 표, 스크롤하면 다음 묶음 요청, 취소 버튼. 4개 지표를 재고 Phase 0 판정 보고서와 Phase 1 이슈 계획을 낸다 |
+| P0-1 | [#6](https://github.com/johndoekim/DA-DB/issues/6) | 한글 입력 | Cargo 워크스페이스 뼈대, GPUI와 gpui-component를 `rev`로 고정, 창과 SQL 에디터, 한글 입력 확인. 콜드 스타트와 대기 메모리의 측정 방법을 정하고 기준값을 잰다. 바이너리 크기를 기록한다 |
+| P0-2 | [#7](https://github.com/johndoekim/DA-DB/issues/7) | 스크롤 성능 | core의 `Value`와 결과 묶음 타입 초안, 가짜 데이터 10만 행 × 20열로 DataTable 스크롤, 보이는 셀만 문자열로 변환. 프레임 시간 측정 방법을 정하고 판정한다 |
+| P0-3 | [#8](https://github.com/johndoekim/DA-DB/issues/8) | 쿼리 취소 | Driver·Connection trait, PostgreSQL 드라이버의 묶음 단위 스트리밍과 서버 측 취소, testcontainers 통합 테스트. `sqlx`로 서버 측 취소가 안 되면 취소를 지원하는 크레이트로 바꾼다 |
+| P0-4 | [#9](https://github.com/johndoekim/DA-DB/issues/9) | 전체 흐름 | tokio 런타임과 GPUI 연결, 연결 정보 입력(저장하지 않음), 쿼리 실행 → 결과 표, 스크롤하면 다음 묶음 요청, 취소 버튼. 합격 기준 전체(한글 입력과 성능 지표 4개)를 재고 Phase 0 판정 보고서와 Phase 1 이슈 계획을 낸다 |
 
 - P0-1과 P0-2는 DB 없이 GPUI만 확인한다. GPUI가 맞지 않는 것으로 드러나도 DB 쪽 작업이 버려지지 않는다.
 - P0-4의 연결 정보는 입력만 받고 저장하지 않는다. 키체인 저장은 Phase 1에서 한다. 비밀번호는 Phase 0에서도 로그와 에러 메시지에 남기지 않는다.
