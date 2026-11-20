@@ -8,5 +8,8 @@ publish.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

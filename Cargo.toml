@@ -10,7 +10,7 @@ publish = false
 [workspace.dependencies]
 # GPUI Kit은 짝이 맞는 GPUI 스냅샷(gpui-pre)을 정확한 버전으로 함께 가져온다.
 # 버전 올리기는 별도 커밋으로 한다(mydocs/manual/gpui_guide.md).
-gpui-kit = { version = "=0.10.0" }
+gpui-kit = { version = "=0.10.0", features = ["tree-sitter-sql"] }
 anyhow = "1"
 
 [workspace.lints.clippy]
