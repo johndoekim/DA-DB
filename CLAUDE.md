@@ -71,6 +71,13 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 - 테스트 코드가 아니면 `unwrap()`을 쓰지 않는다. 불변식이라 꼭 필요하면 `expect("이유")`를 쓴다.
 - 드라이버 통합 테스트는 Docker로 실제 DB를 띄워서 한다(testcontainers).
 - 새 의존성을 추가할 때는 바이너리 크기와 시작 시간에 주는 영향을 확인한다.
+- 로직은 순수 함수로, I/O와 상태는 가장자리로 둔다. `core`의 판단 로직(위험 SQL 판별, 값 변환, 타입 매핑)은 DB 없이 단위 테스트할 수 있어야 한다.
+- 반복은 이터레이터를 먼저 쓴다. 체인이 길어 읽기 어려우면 `for`를 쓴다.
+- borrow checker를 피하려고 비싼 값(행 데이터, `String`, `Vec`)을 `clone()`하지 않는다. 결과 그리드처럼 행마다 도는 경로에서는 특히 지킨다.
+- 구분이 필요한 값은 newtype과 enum으로 나타낸다(`ConnectionId`, 상태를 나타내는 `bool` 대신 enum).
+- lint 예외는 이유를 붙인 `#[expect(lint, reason = "...")]`로 둔다.
+- 테스트는 구현을 따라 쓰지 않고, 밖에서 관찰할 수 있는 동작을 확인한다.
+- 근거와 상세(에러 타입, lint 정책 포함)는 [rust_style.md](mydocs/manual/rust_style.md)에 있다.
 
 ## 9. 명령어
 
@@ -91,6 +98,7 @@ cargo fmt --all
 |---|---|
 | 새 작업을 시작할 때 | [mydocs/manual/hyper_waterfall.md](mydocs/manual/hyper_waterfall.md) |
 | GPUI·gpui-component 코드나 의존성(`Cargo.toml`)을 다루기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
+| Rust 코드를 쓰거나 리뷰하기 전, lint 설정을 고칠 때 | [mydocs/manual/rust_style.md](mydocs/manual/rust_style.md) |
 | GPUI 업데이트, 에디터·입력 컴포넌트 변경 후 | [mydocs/manual/ime_checklist.md](mydocs/manual/ime_checklist.md) |
 | 드라이버를 추가하거나 의존성을 고를 때 | [mydocs/tech/tech_stack.md](mydocs/tech/tech_stack.md) |
 | core 타입이나 Driver trait을 고칠 때 | [mydocs/tech/architecture.md](mydocs/tech/architecture.md) |
