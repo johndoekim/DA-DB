@@ -47,3 +47,4 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-11-20 |
 | [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-11-20 |
 | [배경 조사 요약 (2026-11 기준)](tech/background_research.md) | snapshot | active | `mydocs/tech/background_research.md` | 2026-11-20 |
+| [GitHub 이슈 템플릿이 인식되지 않음](troubleshootings/github_issue_template_name.md) | investigation | active | `mydocs/troubleshootings/github_issue_template_name.md` | 2026-11-20 |

@@ -1,5 +1,5 @@
 ---
-name: 작업
+name: 작업 (Hyper-Waterfall)
 about: 게이트를 거치는 작업 하나
 title: ""
 labels: []
