@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod connection_bar;
 #[cfg(test)]
 mod fake_driver;
 mod fake_result;
@@ -8,11 +9,20 @@ mod result_panel;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
-#[cfg_attr(not(test), expect(dead_code, reason = "2단계에서 화면에 잇는다"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "명령과 이벤트 내용은 3단계에서 실행과 결과 표가 쓴다"
+    )
+)]
 mod session;
 mod sql_editor;
 mod startup_probe;
 
+use std::sync::Arc;
+
+use anyhow::Context as _;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::main_view::{MainView, Probes};
@@ -52,8 +62,14 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         window_bounds: probe_window_bounds(&probes, cx),
         ..WindowOptions::default()
     };
+    // 이번 연결 화면은 드라이버를 고르는 칸이 없어 목록의 첫 드라이버(PostgreSQL)를 쓴다.
+    let driver: Arc<dyn dadb_core::Driver> = dadb_drivers::drivers()
+        .into_iter()
+        .next()
+        .map(Arc::from)
+        .context("켜진 드라이버가 없다")?;
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainView::new(window, cx, probes))
+        cx.new(|cx| MainView::new(window, cx, probes, driver))
     })?;
     Ok(())
 }
