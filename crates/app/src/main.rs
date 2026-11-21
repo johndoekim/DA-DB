@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fake_result;
 mod main_view;
+mod result_panel;
 mod sql_editor;
 mod startup_probe;
 
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::main_view::MainView;
+use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
 const WINDOW_TITLE: &str = "DA-DB";
 
@@ -30,8 +33,10 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         }),
         ..WindowOptions::default()
     };
+    // 측정용 환경변수는 여기서만 읽는다. 뷰는 경로를 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
+    let startup_probe = probe_path(std::env::var_os(STARTUP_PROBE_ENV));
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainView::new(window, cx))
+        cx.new(|cx| MainView::new(window, cx, startup_probe))
     })?;
     Ok(())
 }
