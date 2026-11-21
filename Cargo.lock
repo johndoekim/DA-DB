@@ -1520,8 +1520,11 @@ name = "dadb-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dadb-core",
+ "dadb-drivers",
  "gpui-kit",
+ "tokio",
 ]
 
 [[package]]
@@ -1543,6 +1546,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
+]
+
+[[package]]
+name = "dadb-drivers"
+version = "0.1.0"
+dependencies = [
+ "dadb-core",
+ "dadb-driver-postgres",
 ]
 
 [[package]]

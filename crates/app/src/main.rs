@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod fake_driver;
 mod fake_result;
 mod main_view;
 mod result_panel;
+mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
+#[cfg_attr(not(test), expect(dead_code, reason = "2단계에서 화면에 잇는다"))]
+mod session;
 mod sql_editor;
 mod startup_probe;
 
