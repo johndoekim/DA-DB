@@ -83,7 +83,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ```bash
 cargo run -p dadb-app
-cargo test --workspace
+cargo test --workspace             # 드라이버 통합 테스트는 Docker가 켜져 있어야 한다
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app

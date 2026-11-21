@@ -122,7 +122,9 @@ core의 에러를 이 절에 맞게 나눈 결과(`ConnectError`, `QueryError`, 
 - 밖에서 관찰할 수 있는 동작을 확인한다. 구현의 분기를 그대로 따라 쓰거나, 목(mock)이 돌려준 값을 다시 확인하기만 하는 테스트는 쓰지 않는다(M-TAUTOLOGICAL-TESTS).
 - `core`의 순수 함수는 단위 테스트로 확인한다. 위험 SQL 판별처럼 경계가 많은 로직은 경계 사례(주석 안의 `DELETE`, 문자열 안의 `WHERE`, 여러 문장 등)를 넣는다.
 - 드라이버는 testcontainers로 실제 DB를 띄워 확인한다(CLAUDE.md 8절).
-- 테스트 코드에서는 `unwrap()`, `dbg!`, `println!`을 써도 된다(`clippy.toml`에서 허용). `tests/` 폴더의 통합 테스트 도우미 함수에서 `unwrap_used`가 걸리면, 처음 겪는 작업에서 처리 방법을 정해 이 절에 적는다.
+- 테스트 코드에서는 `unwrap()`, `dbg!`, `println!`을 써도 된다(`clippy.toml`에서 허용). 이 허용은 `#[test]` 함수와 `#[cfg(test)]` 모듈 안에만 적용된다. `tests/` 폴더의 도우미 함수(예: `tests/common/mod.rs`, 기대값을 만드는 함수)에서는 `unwrap()` 대신 실패 이유를 적은 `expect("...")`를 쓴다(#8에서 정했다). 실패했을 때 무엇이 틀렸는지도 메시지로 바로 보인다.
+- 드라이버 통합 테스트는 `cargo test --workspace`에서 기본으로 돈다. 그래서 Docker가 켜져 있어야 한다. `#[ignore]`로 빼면 돌리지 않게 되어 쿼리 취소 같은 확인이 묻히므로 빼지 않는다. 측정만 하는 테스트만 `#[ignore = "측정용 ..."]`으로 두고 release 빌드에서 `--ignored`로 돌린다.
+- 여러 테스트 파일이 함께 쓰는 도우미는 `tests/common/mod.rs`에 두고 `#[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")] mod common;`으로 가져온다. 파일마다 쓰는 도우미가 달라 `expect`로는 둘 수 없다.
 
 ## 6. 주석과 문서 주석
 
@@ -185,7 +187,8 @@ doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","D
   - `must_use_candidate`(17곳): `#[must_use]`를 단다. 공개 생성자와 접근자는 결과를 버리면 의미가 없고, 표시가 문서 역할을 한다.
   - `missing_errors_doc`(2곳): `Result`를 돌려주는 공개 함수에 `# Errors` 절을 쓴다. 드라이버를 쓰는 사람이 실패하는 경우를 알아야 한다.
   - `missing_panics_doc`(0곳): 공개 함수에 패닉 경로가 생기면 `# Panics` 절로 알린다.
-  - 드라이버 크레이트(#8)에서 `#[must_use]`가 잡음이 되면 그때 다시 본다.
+  - 드라이버 크레이트(#8)에서는 `must_use_candidate`가 한 곳도 걸리지 않았다. 공개 항목이 `PostgresDriver`와 상수뿐이고 나머지는 trait 구현이다. 그대로 켜 둔다.
+- 문서 주석에 조사를 붙여 쓴 제품 이름("PostgreSQL은", "PostgreSQL의")은 `doc-valid-idents`에 걸리지 않아 `doc_markdown`이 백틱을 요구한다(#8). lint를 끄지 않고 "PostgreSQL 서버는"처럼 띄어 쓴다.
 
 **`core`의 `lib.rs`**
 

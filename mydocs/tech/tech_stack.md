@@ -15,7 +15,9 @@ DB 드라이버는 표에 적힌 것도 후보로 본다. 그 DB 작업을 시�
 |---|---|---|
 | UI | **GPUI Kit** (`gpui-kit`, 구 gpui-component) | GPUI와 GPUI Component를 짝 맞춘 버전으로 함께 가져온다. crates.io 정확한 버전으로 고정([GPUI 작업 시 주의](../manual/gpui_guide.md)). DataTable(가상 스크롤), 코드 에디터(Tree-sitter, LSP), 독 레이아웃 기본 제공. SQL 문법 강조는 `tree-sitter-sql` 기능으로 켠다 |
 | 비동기 | GPUI executor + 드라이버용 tokio 런타임 | [GPUI 작업 시 주의](../manual/gpui_guide.md) 참고 |
-| PostgreSQL, MySQL/MariaDB, SQLite | `sqlx` | Phase 0~1. **서버 측 쿼리 취소를 지원하는지 확인하지 못했다.** PostgreSQL은 Phase 0(P0-3)에서 확인하고, 안 되면 취소를 지원하는 크레이트(예: `tokio-postgres`의 `CancelToken`)로 바꾼다. MySQL, SQLite는 Phase 1에서 따로 확인한다 |
+| PostgreSQL | `tokio-postgres` | Phase 0(#8)에서 `sqlx`에서 바꿨다. `CancelToken`으로 로그인 없이 서버에 취소 요청을 보내고, 결과를 받는 쪽이 가져간 만큼만 읽는다. `sqlx`(v0.9.1)에는 서버 측 취소 요청 기능이 없다. 근거는 [Task #8 수행계획서](../plans/task_8.md) 3.1절. 결과는 바이너리로 받아 드라이버가 `Value`로 바꾼다([아키텍처](architecture.md#postgresql-드라이버의-타입-대응)) |
+| MySQL/MariaDB, SQLite | `sqlx` (후보) | Phase 1. 그 작업을 시작할 때 관리 상태와 서버 측 쿼리 취소를 확인하고 정한다. PostgreSQL에서 `sqlx`를 쓰지 않게 되어 세 DB가 같은 크레이트를 쓰는 이점은 없어졌다 |
+| 드라이버 통합 테스트 | `testcontainers-modules` (dev 전용) | 실제 DB를 Docker 컨테이너로 띄운다. `cargo test --workspace`에 Docker가 필요하다 |
 | SQL Server | `tiberius-ng` | Phase 2. sqlx는 MSSQL 지원을 중단했다. 원래 쓰려던 `tiberius`는 사실상 관리가 멈췄고, 커뮤니티 포크 `tiberius-ng`(0.13.1)가 이어받았다(2026-11 확인) |
 | Oracle | `oracledb` (Oracle 공식) | Phase 2. 순수 Rust 드라이버라 Instant Client가 필요 없어 기본 빌드에 넣는 것이 목표다. 아직 베타다(26.0.0-beta.1, 2026-11 확인). 베타 상태가 문제가 되면 `oracle`(ODPI-C 기반, 실행 시 Instant Client 필요)을 선택 설치로 두는 안으로 돌아간다 |
 | ClickHouse | `clickhouse` | Phase 3 |
