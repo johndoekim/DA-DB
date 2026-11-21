@@ -143,8 +143,8 @@ match err {
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.
 pedantic = { level = "warn", priority = -1 }
 
-# pedantic 가운데 끈 lint는 없다(#6 확정). 끌 때는 이유를 주석으로 단다.
-# must_use_candidate, missing_errors_doc, missing_panics_doc는 라이브러리 공개 API가 생기는 #7, #8에서 다시 본다.
+# pedantic 가운데 끈 lint는 없다. 끌 때는 이유를 주석으로 단다.
+# 정한 과정과 이유는 mydocs/manual/rust_style.md 8절에 있다.
 
 # restriction 그룹에서 고른 lint
 unwrap_used = "warn"                     # CLAUDE.md 8절: 테스트 밖 unwrap() 금지
@@ -174,9 +174,13 @@ allow-print-in-tests = true
 doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","DuckDB","MongoDB"]
 ```
 
-**pedantic 예외 (#6에서 확정)**
+**pedantic 예외 (#6, #7에서 확정)**
 - 끈 pedantic lint는 없다. #6 코드에서 걸린 것은 `doc_markdown` 하나였다. 문서 주석의 "PostgreSQL"을 코드 식별자로 본 것이라, lint를 끄지 않고 DB 제품 이름만 `doc-valid-idents`에 등록했다. lint를 끄면 진짜 코드 이름에 백틱을 빠뜨린 경우도 놓친다. 지원할 DB가 늘면 이 목록에 이름을 더한다.
-- 후보였던 `must_use_candidate`, `missing_errors_doc`, `missing_panics_doc`는 바이너리 크레이트의 비공개 항목에는 걸리지 않아 아직 판단할 근거가 없다. `core`와 드라이버에 공개 API가 생기는 #7, #8에서 걸리는 것을 보고 정한다.
+- 후보였던 `must_use_candidate`, `missing_errors_doc`, `missing_panics_doc`도 끄지 않는다. `core`에 공개 API가 처음 생긴 #7에서 걸린 수를 세고 정했다([Task #7 1단계 보고서](../working/task_7_stage1.md) 3.2절).
+  - `must_use_candidate`(17곳): `#[must_use]`를 단다. 공개 생성자와 접근자는 결과를 버리면 의미가 없고, 표시가 문서 역할을 한다.
+  - `missing_errors_doc`(2곳): `Result`를 돌려주는 공개 함수에 `# Errors` 절을 쓴다. 드라이버를 쓰는 사람이 실패하는 경우를 알아야 한다.
+  - `missing_panics_doc`(0곳): 공개 함수에 패닉 경로가 생기면 `# Panics` 절로 알린다.
+  - 드라이버 크레이트(#8)에서 `#[must_use]`가 잡음이 되면 그때 다시 본다.
 
 **`core`의 `lib.rs`**
 
@@ -223,7 +227,7 @@ doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","D
 | M-LINT-OVERRIDE-EXPECT | 채택 | 8절 |
 | M-FEATURES-ADDITIVE | 채택 | 드라이버를 Cargo feature로 켜고 끈다. feature를 켰을 때 다른 기능이 꺼지거나 깨지면 안 된다 |
 | M-LATEST-EDITION | 이미 따름 | edition 2024 (CLAUDE.md 8절) |
-| M-MIMALLOC-APPS | 보류 | #6에서 쟀다([Task #6 3단계 보고서](../working/task_6_stage3.md)). 넣으면 대기 메모리(Private Bytes)가 11.8MB(약 12%) 늘고 콜드 스타트는 8ms 줄었다. 이득이 날 작은 할당이 많은 작업(결과 표)이 아직 없어 #7에서 10만 행 스크롤과 함께 다시 재고 정한다(작업지시자 결정, 2026-11-21) |
+| M-MIMALLOC-APPS | 넣지 않음 | 작업지시자 결정(2026-11-21). 넣은 빌드와 번갈아 쟀다.<br>#6([3단계 보고서](../working/task_6_stage3.md)): 대기 메모리(Private Bytes) +11.8MB. 콜드 스타트 차이(-8ms)는 편차 범위다.<br>#7([4단계 보고서](../working/task_7_stage4.md)): 10만 행 결과 표 스크롤 프레임에 효과가 없다(큰 창 초과 프레임 35 → 40). 10만 행 적재 후 메모리 +33MB, 대기 메모리 +7MB.<br>할당 패턴이 크게 바뀌면(예: 드라이버 스트리밍) 같은 스크립트로 다시 잰다 |
 | M-THROUGHPUT | 드라이버에만 참고 | 처리량 위주 지침이라 UI 지연 목표와 맞지 않는다. 드라이버의 묶음 처리에만 참고한다 |
 | M-TARGET-CPU | 제외 | 서버용 지침이다. 배포한 바이너리가 어떤 CPU에서 돌지 알 수 없다 |
 | M-MSRV | 제외 | 배포하는 라이브러리가 없다. 최신 stable을 쓴다 |

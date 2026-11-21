@@ -88,6 +88,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app
 pwsh scripts/measure_memory.ps1    # 대기 메모리
+cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
+pwsh scripts/measure_scroll.ps1    # 10만 행 스크롤 프레임 시간(측정용 빌드)
 ```
 
 ## 10. 작업별 진입점

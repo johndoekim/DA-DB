@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod fake_result;
 mod main_view;
+mod result_panel;
+#[cfg(feature = "frame-probe")]
+mod scroll_probe;
 mod sql_editor;
 mod startup_probe;
 
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
-use crate::main_view::MainView;
+use crate::main_view::{MainView, Probes};
+use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
 const WINDOW_TITLE: &str = "DA-DB";
 
@@ -23,17 +28,44 @@ fn main() {
 }
 
 fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
+    // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
+    let probes = Probes {
+        startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
+        #[cfg(feature = "frame-probe")]
+        scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {
+            let size = scroll_probe::window_size(
+                std::env::var_os(scroll_probe::SCROLL_PROBE_WINDOW_ENV).as_deref(),
+            );
+            (path, size)
+        }),
+    };
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(WINDOW_TITLE.into()),
             ..TitlebarOptions::default()
         }),
+        window_bounds: probe_window_bounds(&probes, cx),
         ..WindowOptions::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainView::new(window, cx))
+        cx.new(|cx| MainView::new(window, cx, probes))
     })?;
     Ok(())
+}
+
+/// 스크롤 측정이면 창을 정해진 크기로 화면 가운데에 연다. 아니면 기본 크기다.
+#[cfg(feature = "frame-probe")]
+fn probe_window_bounds(probes: &Probes, cx: &App) -> Option<gpui_kit::WindowBounds> {
+    let (_, (width, height)) = probes.scroll.as_ref()?;
+    let size = gpui_kit::size(gpui_kit::px(*width), gpui_kit::px(*height));
+    Some(gpui_kit::WindowBounds::Windowed(
+        gpui_kit::Bounds::centered(None, size, cx),
+    ))
+}
+
+#[cfg(not(feature = "frame-probe"))]
+fn probe_window_bounds(_: &Probes, _: &App) -> Option<gpui_kit::WindowBounds> {
+    None
 }
 
 #[expect(

@@ -7,9 +7,15 @@ publish.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 anyhow.workspace = true
+dadb-core = { path = "../core" }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
+
+[features]
+# 스크롤 프레임 측정용 빌드에서만 켠다. GPUI 프로파일러와 자동 스크롤 코드가 들어간다.
+# cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
+frame-probe = ["gpui-kit/profiler"]

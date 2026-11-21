@@ -50,3 +50,4 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-11-21 |
 | [배경 조사 요약 (2026-11 기준)](tech/background_research.md) | snapshot | active | `mydocs/tech/background_research.md` | 2026-11-20 |
 | [GitHub 이슈 템플릿이 인식되지 않음](troubleshootings/github_issue_template_name.md) | investigation | active | `mydocs/troubleshootings/github_issue_template_name.md` | 2026-11-20 |
+| [큰 창에서 매 프레임 새 행이 보이게 스크롤하면 프레임이 가끔 16.7ms를 넘음](troubleshootings/datatable_large_window_scroll.md) | investigation | active | `mydocs/troubleshootings/datatable_large_window_scroll.md` | 2026-11-21 |
