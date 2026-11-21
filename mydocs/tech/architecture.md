@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-11-21
+last_verified: 2026-11-22
 ---
 
 # 아키텍처
@@ -13,14 +13,17 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 
 ```
 crates/
-  app/          # dadb-app. GPUI 앱. 화면만 담당. 드라이버 크레이트를 직접 의존하지 않고 core를 통해서만 접근
-  core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk, Schema 등)과 Driver trait
+  app/          # dadb-app. GPUI 앱. 화면만 담당. core와 dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
+  core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait
   drivers/
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다
     postgres/   # dadb-driver-postgres
     mysql/
     sqlite/
-    ...         # DB별 구현(dadb-driver-*). Cargo feature로 켜고 끔
+    ...         # DB별 구현(dadb-driver-*)
 ```
+
+DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절).
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 세 종류 모두 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
@@ -84,6 +87,46 @@ pub trait CancelHandle: Send + Sync {
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
 `ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터)을 담는다.
+
+## app과 드라이버 연결
+
+#9에서 정했다. 정한 이유와 검토한 안은 [Task #9 수행계획서](../plans/task_9.md) 3.1~3.6절과 4절에 있다.
+
+```
+화면(GPUI 실행기)                                   tokio 런타임(작업 스레드 2, 첫 연결 때 만든다)
+  ConnectionBar ── 연결 요청 ──▶ MainView ── session::connect ──▶ Driver::connect
+  SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(연결 하나)
+  ResultPanel ◀── 이벤트 채널(SessionEvent) ── MainView ◀────────────────  └ 열린 결과 하나
+  취소 버튼 ── CancelHandle(세션을 거치지 않음) ───────────────────────────▶ 서버
+```
+
+- **tokio 런타임**(`app/src/runtime.rs`): 첫 연결 때 멀티 스레드 런타임(작업 스레드 2)을 만든다. 앱을 띄울 때 만들지 않아 콜드 스타트와 연결 전 메모리에 들지 않는다.
+  - `spawn`은 GPUI 작업에서 기다릴 수 있는 `DbTask`를 돌려준다. 버리면 tokio 작업도 중단한다.
+  - 취소 요청처럼 기다리지 않는 일은 `spawn_detached`로 띄운다.
+- **세션**(`app/src/session.rs`): 연결 하나마다 tokio 작업 하나가 연결과 열린 결과를 든다. 결과 스트림이 연결을 빌리기 때문이다.
+  - 화면이 보내는 명령: `Execute`(첫 1,000행까지 받음), `NextChunk`, `Close`
+  - 세션이 보내는 이벤트: `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`
+  - 명령과 이벤트에는 실행 번호(`RunId`)가 붙는다. 다시 실행했을 때 이전 실행의 늦은 이벤트를 화면이 버린다.
+  - 요청보다 적게 온 묶음 뒤에는 바로 `End`를 보낸다(`next_chunk` 약속상 결과의 끝이다). 그래서 작은 결과는 다음 요청 없이 바로 다 받음이 된다.
+  - 실행 중이거나 결과를 열고 있는 세션을 버리면(다시 연결, 연결 끊김, 창 닫기) 먼저 취소를 보낸다.
+- **실행 상태**(`app/src/query_state.rs`, 순수 함수)
+
+  | 상태 | 뜻 |
+  |---|---|
+  | `Idle`, `NotConnected` | 실행한 적 없음, 연결 없이 실행하려 함 |
+  | `Running` | `execute`를 보낸 때부터 첫 응답 전까지(오래 걸리는 쿼리는 여기서 기다린다) |
+  | `Streaming { received, more, fetching }` | 받는 중. `fetching`이면 다음 묶음을 요청해 두었다 |
+  | `Done`, `CommandDone` | 다 받음, 열 없는 문장 완료 |
+  | `Cancelling`, `Cancelled` | 취소를 보냄(이때 온 행은 붙이지 않음), 취소됨(받은 행은 남김) |
+  | `Failed { message, position }` | 실패. 서버 에러 위치로 에디터 커서를 옮긴다 |
+
+  - 지금 실행이 아닌 이벤트는 상태를 바꾸지 않는다.
+  - 취소를 보냈어도 문장이 먼저 끝나 `Command`가 오면 `CommandDone`이다. 변경은 이미 반영됐다.
+- **다음 묶음**: `DataTable`의 `load_more`를 쓴다. 표 끝까지 남은 행이 500행(묶음의 절반) 아래면 다음 1,000행을 요청한다. 요청 중에는 다시 요청하지 않는다.
+- **취소 버튼**: 실행 중이거나 더 받을 결과가 열려 있을 때만 보인다.
+  - 누르면 같은 처리 안에서 상태를 "취소 중"으로 바꿔 다음 프레임에 보인다.
+  - 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누를 수 있다.
+- **연결 정보**: 저장하지 않는다. 비밀번호는 가린 입력란에만 있고, 화면 문구(연결 라벨, 에러)에는 들어가지 않는다.
 
 ## 결과 타입
 
