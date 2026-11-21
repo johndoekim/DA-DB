@@ -2,10 +2,10 @@
 mod common;
 
 use std::net::TcpListener;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::{all_rows, connect, start_postgres};
-use dadb_core::{ConnectError, Driver, Password, Value};
+use dadb_core::{ConnectError, ConnectionConfig, Driver, Password, Value};
 use dadb_driver_postgres::{CONNECT_TIMEOUT, PostgresDriver};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,4 +67,42 @@ async fn closed_port_is_unreachable() {
 
     assert!(matches!(err, ConnectError::Unreachable(_)), "{err:?}");
     assert!(start.elapsed() < CONNECT_TIMEOUT, "{:?}", start.elapsed());
+}
+
+/// 연결을 받기만 하고 아무 응답도 하지 않는 상대(뒤쪽이 죽은 SSH 터널, 포트 포워딩 등)에서도
+/// 연결 시간 제한 안에 "서버에 닿지 못함"으로 끝나야 한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn unresponsive_server_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let config = ConnectionConfig {
+        host: "127.0.0.1".into(),
+        port,
+        user: "postgres".into(),
+        password: Password::new("postgres"),
+        database: "postgres".into(),
+    };
+
+    let start = Instant::now();
+    let finished = tokio::time::timeout(
+        CONNECT_TIMEOUT + Duration::from_secs(5),
+        PostgresDriver.connect(&config),
+    )
+    .await;
+
+    let Ok(Err(err)) = finished else {
+        panic!("연결 시간 제한 안에 실패로 끝나야 한다");
+    };
+    assert!(matches!(err, ConnectError::Unreachable(_)), "{err:?}");
+    assert!(
+        start.elapsed() < CONNECT_TIMEOUT + Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
 }

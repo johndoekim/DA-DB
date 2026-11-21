@@ -88,6 +88,31 @@ async fn hundred_thousand_rows_arrive_in_chunks() {
     }
 }
 
+/// 시퀀스 `produced`의 마지막 값. 서버가 지금까지 만든 행 수다.
+async fn produced_rows(observer: &tokio_postgres::Client) -> i64 {
+    observer
+        .query_one("SELECT last_value FROM produced", &[])
+        .await
+        .expect("시퀀스를 읽을 수 있어야 한다")
+        .get(0)
+}
+
+/// 서버가 만든 행 수가 500ms 동안 그대로일 때까지 기다리고 그 값을 돌려준다. 15초 안에 멈추지
+/// 않으면 패닉한다.
+async fn wait_for_stall(observer: &tokio_postgres::Client) -> i64 {
+    let start = Instant::now();
+    let mut before = produced_rows(observer).await;
+    while start.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = produced_rows(observer).await;
+        if now == before {
+            return now;
+        }
+        before = now;
+    }
+    panic!("받지 않는 동안 서버가 행 만들기를 멈춰야 한다: {before}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn large_result_is_not_read_ahead() {
     let (_pg, config) = start_postgres().await;
@@ -95,8 +120,13 @@ async fn large_result_is_not_read_ahead() {
     let mut conn = connect(&config).await;
     let pid = backend_pid(&mut *conn).await;
     let cancel = conn.cancel_handle();
+    // 서버가 만든 행 수를 관찰용 연결에서 세려고 행마다 시퀀스를 하나씩 올린다.
+    observer
+        .batch_execute("CREATE SEQUENCE produced")
+        .await
+        .unwrap();
     // FROM 절의 집합 함수는 결과를 먼저 다 만들어 두므로 목록 안에 둔다.
-    let sql = "SELECT g, repeat('x', 100) FROM (SELECT generate_series(1, 10000000) AS g) s";
+    let sql = "SELECT nextval('produced'), repeat('x', 100)                FROM (SELECT generate_series(1, 10000000)) s";
 
     let mut received;
     {
@@ -105,9 +135,20 @@ async fn large_result_is_not_read_ahead() {
         };
         let first = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
         assert_eq!(first.row_count(), CHUNK_ROWS);
+        // 받는 쪽이 멈추면 사이의 버퍼(소켓, Docker 포트 포워딩)가 찬 뒤 서버도 멈춘다. 미리 다
+        // 읽어 가는 구현이면 state는 active여도 서버가 1천만 행 끝까지 계속 만든다.
+        let stalled = wait_for_stall(&observer).await;
+        assert!(
+            stalled < 1_000_000,
+            "전체의 10% 안에서 멈춰야 한다: {stalled}"
+        );
         let activity = backend_activity(&observer, pid).await.unwrap();
-        // 서버가 남은 행을 보내려고 기다리는 중이다. 다 받아 왔다면 쉬고 있다.
-        assert_eq!(activity.state.as_deref(), Some("active"), "{activity:?}");
+        assert_eq!(
+            activity.wait_event.as_deref(),
+            Some("ClientWrite"),
+            "서버가 남은 행을 보내려고 기다려야 한다: {activity:?}"
+        );
+        println!("첫 묶음 뒤 서버가 만들고 멈춘 행: {stalled}");
 
         cancel.cancel().await.unwrap();
         received = first.row_count();

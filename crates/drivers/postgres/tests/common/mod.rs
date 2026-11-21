@@ -144,8 +144,9 @@ pub async fn all_rows(conn: &mut dyn Connection, sql: &str) -> Vec<Vec<Value>> {
 
 /// 열이 있는 문장을 실행하고 첫 묶음을 받는다.
 ///
-/// PostgreSQL 서버는 첫 행이나 에러가 나올 때까지 응답을 보내지 않으므로, 오래 걸리는 쿼리는 `execute`가
-/// 기다리기도 하고 `next_chunk`가 기다리기도 한다. 취소 테스트는 둘을 한 덩어리로 취소한다.
+/// PostgreSQL 서버는 출력 버퍼가 차거나 문장이 끝날 때 응답을 보내므로, 오래 걸리는 쿼리는
+/// `execute`가 기다리기도 하고 `next_chunk`가 기다리기도 한다. 취소 테스트는 둘을 한 덩어리로
+/// 취소한다.
 pub async fn first_chunk(
     conn: &mut dyn Connection,
     sql: &str,

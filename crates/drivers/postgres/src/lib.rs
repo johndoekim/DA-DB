@@ -15,7 +15,10 @@ use tokio_postgres::NoTls;
 use crate::connection::PgConnection;
 use crate::error::connect_error;
 
-/// 연결 시간 제한. 두지 않으면 닿지 않는 주소에서 OS 기본값(Windows에서 약 21초)까지 기다린다.
+/// 연결 시간 제한. 주소 조회, TCP 연결, 인증까지 연결 전체에 건다.
+///
+/// 두지 않으면 닿지 않는 주소에서 OS 기본값(Windows에서 약 21초)까지 기다리고, 연결을 받기만 하고
+/// 응답하지 않는 상대(뒤쪽이 죽은 SSH 터널, 포트 포워딩)에서는 끝없이 기다린다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 서버에 알리는 앱 이름. `pg_stat_activity.application_name`에서 이 앱의 연결을 알아볼 수 있다.
@@ -35,16 +38,20 @@ impl Driver for PostgresDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
-        let (client, connection) = tokio_postgres::Config::new()
+        let mut pg_config = tokio_postgres::Config::new();
+        pg_config
             .host(&config.host)
             .port(config.port)
             .user(&config.user)
             .password(config.password.expose())
             .dbname(&config.database)
             .connect_timeout(CONNECT_TIMEOUT)
-            .application_name(APPLICATION_NAME)
-            .connect(NoTls)
+            .application_name(APPLICATION_NAME);
+        // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회와 인증까지
+        // 묶어서 다시 제한한다.
+        let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(NoTls))
             .await
+            .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
             .map_err(connect_error)?;
         // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
         tokio::spawn(connection);

@@ -39,15 +39,15 @@ pub trait Connection: Send {
     /// 받는다. 열이 없는 문장(UPDATE, CREATE 등)은 끝까지 실행한 뒤 [`Execution::Command`]로
     /// 돌려준다. 결과 스트림이 연결을 빌리므로 한 연결에는 결과가 하나만 열린다.
     ///
-    /// 열이 있는 결과라도 서버가 첫 응답을 보낼 때까지 이 호출이 기다릴 수 있다(PostgreSQL 서버는 첫 행이나
-    /// 에러가 나올 때 응답을 보낸다). 그래서 오래 걸리는 쿼리는 이 호출에서도, 첫
-    /// [`ResultStream::next_chunk`]에서도 기다릴 수 있다. 어느 쪽이든 [`CancelHandle::cancel`]로
-    /// 멈출 수 있다.
+    /// 열이 있는 결과라도 서버가 첫 응답을 보낼 때까지 이 호출이 기다릴 수 있다. PostgreSQL 서버는
+    /// 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보내므로, 작은 행을 천천히 내는 쿼리는 첫
+    /// 행이 일찍 만들어져도 문장이 끝날 때까지 이 호출에서 기다린다. 어느 쪽이든
+    /// [`CancelHandle::cancel`]로 멈출 수 있다.
     ///
     /// # Errors
     ///
     /// 취소되면 [`QueryError::Cancelled`], 서버 에러는 [`QueryError::Server`], 연결이 끊기면
-    /// [`QueryError::ConnectionLost`].
+    /// [`QueryError::ConnectionLost`], 드라이버가 처리하지 못한 응답이면 [`QueryError::Unexpected`].
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
 }
 

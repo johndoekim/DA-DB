@@ -1,10 +1,11 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
-    CHUNK_ROWS, all_rows, backend_pid, command, connect, observer, start_postgres, wait_until,
+    CHUNK_ROWS, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
+    wait_until,
 };
 use dadb_core::{ColumnKind, Execution, QueryError, Value};
 
@@ -182,4 +183,29 @@ async fn connection_loss_is_reported() {
         matches!(result, Err(QueryError::ConnectionLost(_))),
         "{result:?}"
     );
+}
+
+/// 서버는 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보낸다. 작은 행을 천천히 내는 쿼리는
+/// 첫 행이 일찍 만들어져도 문장이 끝날 때 한꺼번에 온다.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_slow_rows_arrive_when_the_statement_ends() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let start = Instant::now();
+    let chunk = first_chunk(
+        &mut *conn,
+        "SELECT g, pg_sleep(0.3) FROM generate_series(1, 5) g",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 첫 행은 0.3초에 만들어지지만, 다섯 행이 모두 끝난 1.5초 뒤에 한꺼번에 온다.
+    assert!(
+        start.elapsed() >= Duration::from_millis(1_400),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(chunk.row_count(), 5);
 }
