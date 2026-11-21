@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/rust_style.md
-last_verified: 2026-11-21
+last_verified: 2026-11-22
 ---
 
 # Rust 코딩 지침
@@ -235,7 +235,7 @@ doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","D
 | M-LINT-OVERRIDE-EXPECT | 채택 | 8절 |
 | M-FEATURES-ADDITIVE | 채택 | 드라이버를 Cargo feature로 켜고 끈다. feature를 켰을 때 다른 기능이 꺼지거나 깨지면 안 된다 |
 | M-LATEST-EDITION | 이미 따름 | edition 2024 (CLAUDE.md 8절) |
-| M-MIMALLOC-APPS | 넣지 않음 | 작업지시자 결정(2026-11-21). 넣은 빌드와 번갈아 쟀다.<br>#6([3단계 보고서](../working/task_6_stage3.md)): 대기 메모리(Private Bytes) +11.8MB. 콜드 스타트 차이(-8ms)는 편차 범위다.<br>#7([4단계 보고서](../working/task_7_stage4.md)): 10만 행 결과 표 스크롤 프레임에 효과가 없다(큰 창 초과 프레임 35 → 40). 10만 행 적재 후 메모리 +33MB, 대기 메모리 +7MB.<br>할당 패턴이 크게 바뀌면(예: 드라이버 스트리밍) 같은 스크립트로 다시 잰다 |
+| M-MIMALLOC-APPS | 넣지 않음 | 작업지시자 결정(2026-11-21). 넣은 빌드와 번갈아 쟀다.<br>#6([3단계 보고서](../working/task_6_stage3.md)): 대기 메모리(Private Bytes) +11.8MB. 콜드 스타트 차이(-8ms)는 편차 범위다.<br>#7([4단계 보고서](../working/task_7_stage4.md)): 10만 행 결과 표 스크롤 프레임에 효과가 없다(큰 창 초과 프레임 35 → 40). 10만 행 적재 후 메모리 +33MB, 대기 메모리 +7MB.<br>#9([5단계 보고서](../working/task_9_stage5.md) 3.8절, 드라이버 스트리밍을 붙인 뒤): 큰 창 스크롤 초과 프레임 16 → 17로 효과가 없다. 대기 메모리(연결함) +13.8MB, 10만 행 적재 후 +36MB.<br>할당 패턴이 크게 바뀌면(예: 드라이버 스트리밍) 같은 스크립트로 다시 잰다 |
 | M-THROUGHPUT | 드라이버에만 참고 | 처리량 위주 지침이라 UI 지연 목표와 맞지 않는다. 드라이버의 묶음 처리에만 참고한다 |
 | M-TARGET-CPU | 제외 | 서버용 지침이다. 배포한 바이너리가 어떤 CPU에서 돌지 알 수 없다 |
 | M-MSRV | 제외 | 배포하는 라이브러리가 없다. 최신 stable을 쓴다 |
