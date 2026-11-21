@@ -1,0 +1,172 @@
+//! 연결 하나와 그 결과 스트림.
+
+use std::error::Error;
+use std::marker::PhantomData;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+
+use dadb_core::{
+    BoxError, CancelHandle, ColumnInfo, Connection, Execution, QueryError, ResultChunk,
+    ResultStream,
+};
+use futures_util::StreamExt as _;
+use tokio_postgres::types::{FromSql, ToSql, Type};
+use tokio_postgres::{Client, RowStream};
+
+use crate::cancel::PgCancelHandle;
+use crate::decode::{Decoder, decoder_for};
+use crate::error::query_error;
+
+/// 묶음 버퍼를 미리 잡을 때의 최대 행 수. `max_rows`가 비정상적으로 커도 미리 잡는 메모리를
+/// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
+const PREALLOC_MAX_ROWS: usize = 10_000;
+
+pub(crate) struct PgConnection {
+    client: Client,
+    cancel: Arc<PgCancelHandle>,
+}
+
+impl PgConnection {
+    pub(crate) fn new(client: Client) -> Self {
+        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token()));
+        Self { client, cancel }
+    }
+}
+
+#[async_trait::async_trait]
+impl Connection for PgConnection {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
+    }
+
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
+        self.cancel.reset();
+        let cancel = &self.cancel;
+        let to_query_error = |err| query_error(err, cancel.was_requested());
+
+        // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 결과를
+        // 받는 도중에 사용자 정의 타입을 조회해 멈출 수 있어 쓰지 않는다.
+        let statement = self.client.prepare(sql).await.map_err(to_query_error)?;
+        let decoders: Box<[Decoder]> = statement
+            .columns()
+            .iter()
+            .map(|column| decoder_for(column.type_()))
+            .collect();
+        let columns: Arc<[ColumnInfo]> = statement
+            .columns()
+            .iter()
+            .zip(&decoders)
+            .map(|(column, decoder)| {
+                ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
+            })
+            .collect();
+        let rows = self
+            .client
+            .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
+            .await
+            .map_err(to_query_error)?;
+
+        if columns.is_empty() {
+            let mut rows = pin!(rows);
+            while let Some(row) = rows.next().await {
+                row.map_err(to_query_error)?;
+            }
+            return Ok(Execution::Command {
+                rows_affected: rows.rows_affected(),
+            });
+        }
+        Ok(Execution::Rows(Box::new(PgResultStream {
+            rows: Box::pin(rows),
+            columns,
+            decoders,
+            cancel: Arc::clone(&self.cancel),
+            state: StreamState::Open,
+            _connection: PhantomData,
+        })))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Open,
+    Finished,
+}
+
+/// 열이 있는 결과. 받는 쪽이 `next_chunk`를 부를 때만 소켓에서 읽는다.
+struct PgResultStream<'c> {
+    rows: Pin<Box<RowStream>>,
+    columns: Arc<[ColumnInfo]>,
+    decoders: Box<[Decoder]>,
+    cancel: Arc<PgCancelHandle>,
+    state: StreamState,
+    /// 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못하게 연결을 빌린다.
+    _connection: PhantomData<&'c mut ()>,
+}
+
+impl PgResultStream<'_> {
+    async fn collect(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
+        let width = self.columns.len();
+        let mut values = Vec::with_capacity(max_rows.min(PREALLOC_MAX_ROWS) * width);
+        let mut rows = 0;
+        while rows < max_rows {
+            let Some(row) = self.rows.next().await else {
+                self.state = StreamState::Finished;
+                break;
+            };
+            let row = row.map_err(|err| query_error(err, self.cancel.was_requested()))?;
+            for (ix, decoder) in self.decoders.iter().enumerate() {
+                let raw: RawValue<'_> = row.try_get(ix).map_err(unexpected)?;
+                values.push(decoder.decode(raw.0).map_err(unexpected)?);
+            }
+            rows += 1;
+        }
+        if rows == 0 {
+            return Ok(None);
+        }
+        if rows < max_rows {
+            values.shrink_to_fit();
+        }
+        ResultChunk::new(width, values)
+            .map(Some)
+            .map_err(unexpected)
+    }
+}
+
+#[async_trait::async_trait]
+impl ResultStream for PgResultStream<'_> {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        &self.columns
+    }
+
+    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
+        if self.state == StreamState::Finished {
+            return Ok(None);
+        }
+        let result = self.collect(max_rows.max(1)).await;
+        if result.is_err() {
+            self.state = StreamState::Finished;
+        }
+        result
+    }
+}
+
+fn unexpected(err: impl Into<BoxError>) -> QueryError {
+    QueryError::Unexpected(err.into())
+}
+
+/// 어느 타입이든 바이트 그대로 꺼낸다. 해석은 [`Decoder`]가 한다.
+struct RawValue<'a>(Option<&'a [u8]>);
+
+impl<'a> FromSql<'a> for RawValue<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        Ok(Self(Some(raw)))
+    }
+
+    fn from_sql_null(_: &Type) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        Ok(Self(None))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}

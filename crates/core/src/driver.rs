@@ -37,8 +37,12 @@ pub trait Connection: Send {
     ///
     /// 열이 있는 결과는 [`Execution::Rows`]로 돌려주고, 행은 [`ResultStream::next_chunk`]로 당겨
     /// 받는다. 열이 없는 문장(UPDATE, CREATE 등)은 끝까지 실행한 뒤 [`Execution::Command`]로
-    /// 돌려준다. 결과 스트림이 연결을 빌리므로 한 연결에는 결과가 하나만 열린다. 실행 중에는
-    /// [`CancelHandle::cancel`]로 멈출 수 있다.
+    /// 돌려준다. 결과 스트림이 연결을 빌리므로 한 연결에는 결과가 하나만 열린다.
+    ///
+    /// 열이 있는 결과라도 서버가 첫 응답을 보낼 때까지 이 호출이 기다릴 수 있다(PostgreSQL 서버는 첫 행이나
+    /// 에러가 나올 때 응답을 보낸다). 그래서 오래 걸리는 쿼리는 이 호출에서도, 첫
+    /// [`ResultStream::next_chunk`]에서도 기다릴 수 있다. 어느 쪽이든 [`CancelHandle::cancel`]로
+    /// 멈출 수 있다.
     ///
     /// # Errors
     ///

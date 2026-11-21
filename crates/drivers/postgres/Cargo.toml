@@ -6,3 +6,15 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+dadb-core = { path = "../../core" }
+async-trait.workspace = true
+thiserror.workspace = true
+tokio-postgres.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+futures-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+testcontainers-modules.workspace = true
