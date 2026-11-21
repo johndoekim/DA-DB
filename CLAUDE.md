@@ -42,7 +42,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ## 5. 아키텍처 원칙
 
-크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. `app`은 드라이버 크레이트를 직접 의존하지 않고 `core`를 통해서만 접근한다. UI는 GPUI + gpui-component, 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
+크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. `app`은 드라이버 크레이트를 직접 의존하지 않고 `core`를 통해서만 접근한다. UI는 GPUI Kit(`gpui-kit`), 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
 
 - **UI 스레드에서 DB I/O를 하지 않는다.** 모든 연결, 쿼리, 메타데이터 조회는 백그라운드에서 실행하고 결과는 메시지로 받는다.
 - **결과는 스트리밍한다.** 결과 전체를 메모리에 올리지 않는다. 몇백~천 행 단위로 받아 오고, 사용자가 스크롤하면 다음 묶음을 요청한다.
@@ -81,13 +81,13 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ## 9. 명령어
 
-> 프로젝트를 셋업한 뒤 실제 명령으로 바꿀 것.
-
 ```bash
-cargo run -p app
+cargo run -p dadb-app
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
+pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app
+pwsh scripts/measure_memory.ps1    # 대기 메모리
 ```
 
 ## 10. 작업별 진입점
@@ -97,9 +97,10 @@ cargo fmt --all
 | 언제 | 읽을 문서 |
 |---|---|
 | 새 작업을 시작할 때 | [mydocs/manual/hyper_waterfall.md](mydocs/manual/hyper_waterfall.md) |
-| GPUI·gpui-component 코드나 의존성(`Cargo.toml`)을 다루기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
+| GPUI·GPUI Kit 코드나 의존성(`Cargo.toml`)을 다루기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
 | Rust 코드를 쓰거나 리뷰하기 전, lint 설정을 고칠 때 | [mydocs/manual/rust_style.md](mydocs/manual/rust_style.md) |
 | GPUI 업데이트, 에디터·입력 컴포넌트 변경 후 | [mydocs/manual/ime_checklist.md](mydocs/manual/ime_checklist.md) |
+| 성능에 영향을 줄 수 있는 변경을 했을 때 | [mydocs/manual/perf_measurement.md](mydocs/manual/perf_measurement.md) |
 | 드라이버를 추가하거나 의존성을 고를 때 | [mydocs/tech/tech_stack.md](mydocs/tech/tech_stack.md) |
 | core 타입이나 Driver trait을 고칠 때 | [mydocs/tech/architecture.md](mydocs/tech/architecture.md) |
 | 기능 범위를 판단할 때 | [mydocs/tech/roadmap.md](mydocs/tech/roadmap.md) |
