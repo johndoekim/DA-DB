@@ -12,6 +12,7 @@ publish = false
 # 버전 올리기는 별도 커밋으로 한다(mydocs/manual/gpui_guide.md).
 gpui-kit = { version = "=0.10.0", features = ["tree-sitter-sql"] }
 anyhow = "1"
+thiserror = "2"
 
 [workspace.lints.clippy]
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.

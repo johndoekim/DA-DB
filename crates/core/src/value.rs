@@ -1,0 +1,492 @@
+//! 결과 셀 하나의 값과 날짜·시간 타입.
+//!
+//! 값은 DB에서 받은 타입 그대로 두고, 화면에 그릴 때만 [`Value::display_text`]로 문자열로 바꾼다.
+
+use std::fmt::{self, Write as _};
+
+/// 하루의 마이크로초 수.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+
+/// 결과 셀 하나의 값.
+///
+/// 셀 수가 많으므로(10만 행 × 20열 = 200만) 한 값을 24바이트 이하로 둔다.
+/// 만든 뒤 바뀌지 않으므로 문자열과 바이트는 `Box`로 들고 있는다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL `NULL`.
+    Null,
+    /// 불린.
+    Bool(bool),
+    /// 64비트 정수. 여기에 들어가지 않는 정수는 [`Value::Decimal`]로 넣는다.
+    Int(i64),
+    /// 64비트 실수. `NaN`과 무한대도 담는다.
+    Float(f64),
+    /// 정밀도를 지키려고 DB가 준 문자열 그대로 둔 소수.
+    Decimal(Box<str>),
+    /// 문자열.
+    Text(Box<str>),
+    /// 바이트열.
+    Bytes(Box<[u8]>),
+    /// 날짜.
+    Date(Date),
+    /// 하루 안의 시각.
+    Time(Time),
+    /// 시간대 없는 날짜와 시각.
+    Timestamp(Timestamp),
+    /// UTC 기준 날짜와 시각.
+    TimestampTz(TimestampTz),
+    /// JSON 문서를 DB가 준 문자열 그대로.
+    Json(Box<str>),
+    /// UUID 16바이트.
+    Uuid([u8; 16]),
+    /// 따로 다루지 않는 타입(interval, 배열 등)을 DB가 준 문자열 그대로.
+    Other(Box<str>),
+}
+
+impl Value {
+    /// 셀에 보여 줄 문자열을 만든다.
+    ///
+    /// 문자열, 소수, JSON, 바이트처럼 길이가 정해지지 않은 값은 `max_chars`글자(`char` 개수)까지만
+    /// 보여 주고 뒤에 `…`를 붙인다. 줄바꿈과 탭 같은 제어 문자는 공백 하나로 바꾼다.
+    #[must_use]
+    pub fn display_text(&self, max_chars: usize) -> String {
+        match self {
+            Self::Null => "NULL".to_owned(),
+            Self::Bool(value) => value.to_string(),
+            Self::Int(value) => value.to_string(),
+            Self::Float(value) => display_float(*value),
+            Self::Decimal(text) | Self::Text(text) | Self::Json(text) | Self::Other(text) => {
+                display_str(text, max_chars)
+            }
+            Self::Bytes(bytes) => display_bytes(bytes, max_chars),
+            Self::Date(date) => date.to_string(),
+            Self::Time(time) => time.to_string(),
+            Self::Timestamp(timestamp) => timestamp.to_string(),
+            Self::TimestampTz(timestamp) => timestamp.to_string(),
+            Self::Uuid(bytes) => display_uuid(bytes),
+        }
+    }
+}
+
+/// 날짜. 1970-01-01부터의 일 수로 둔다.
+///
+/// 연도는 천문 연도(0년 = 기원전 1년)로 다루고, 그레고리력을 과거로 늘려 계산한다(PostgreSQL과 같다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Date(i32);
+
+impl Date {
+    /// 1970-01-01부터의 일 수로 만든다.
+    #[must_use]
+    pub const fn from_days(days: i32) -> Self {
+        Self(days)
+    }
+
+    /// 연월일로 만든다. 없는 날짜(2월 30일 등)나 `i32` 일 수를 넘는 날짜면 `None`.
+    #[must_use]
+    pub fn from_ymd(year: i32, month: u32, day: u32) -> Option<Self> {
+        let year = i64::from(year);
+        if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+            return None;
+        }
+        i32::try_from(days_from_civil(year, month, day))
+            .ok()
+            .map(Self)
+    }
+
+    /// 1970-01-01부터의 일 수.
+    #[must_use]
+    pub const fn days(self) -> i32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_date(f, i64::from(self.0))
+    }
+}
+
+/// 하루 안의 시각. 자정부터의 마이크로초로 두며 `24:00:00`까지 담는다(PostgreSQL과 같다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time(i64);
+
+impl Time {
+    /// 자정부터의 마이크로초로 만든다. `0..=86_400_000_000` 밖이면 `None`.
+    #[must_use]
+    pub fn from_micros(micros: i64) -> Option<Self> {
+        (0..=MICROS_PER_DAY)
+            .contains(&micros)
+            .then_some(Self(micros))
+    }
+
+    /// 시, 분, 초, 마이크로초로 만든다. 범위(23시, 59분, 59초, 999,999마이크로초)를 넘으면 `None`.
+    #[must_use]
+    pub fn from_hms_micro(hour: u32, minute: u32, second: u32, micro: u32) -> Option<Self> {
+        if hour > 23 || minute > 59 || second > 59 || micro > 999_999 {
+            return None;
+        }
+        let seconds = (i64::from(hour) * 60 + i64::from(minute)) * 60 + i64::from(second);
+        Some(Self(seconds * MICROS_PER_SECOND + i64::from(micro)))
+    }
+
+    /// 자정부터의 마이크로초.
+    #[must_use]
+    pub const fn micros(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_time_of_day(f, self.0)
+    }
+}
+
+/// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초로 둔다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timestamp(i64);
+
+impl Timestamp {
+    /// 1970-01-01 00:00:00부터의 마이크로초로 만든다.
+    #[must_use]
+    pub const fn from_micros(micros: i64) -> Self {
+        Self(micros)
+    }
+
+    /// 날짜와 시각으로 만든다. 마이크로초가 `i64`를 넘으면 `None`.
+    #[must_use]
+    pub fn new(date: Date, time: Time) -> Option<Self> {
+        micros_of(date, time).map(Self)
+    }
+
+    /// 1970-01-01 00:00:00부터의 마이크로초.
+    #[must_use]
+    pub const fn micros(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_timestamp(f, self.0)
+    }
+}
+
+/// UTC 기준 날짜와 시각. 1970-01-01 00:00:00 UTC부터의 마이크로초로 둔다.
+///
+/// 지금은 UTC로 표시하고 끝에 `+00`을 붙인다. 사용자 시간대 표시는 Phase 1에서 정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampTz(i64);
+
+impl TimestampTz {
+    /// 1970-01-01 00:00:00 UTC부터의 마이크로초로 만든다.
+    #[must_use]
+    pub const fn from_micros(micros: i64) -> Self {
+        Self(micros)
+    }
+
+    /// UTC 날짜와 시각으로 만든다. 마이크로초가 `i64`를 넘으면 `None`.
+    #[must_use]
+    pub fn from_utc(date: Date, time: Time) -> Option<Self> {
+        micros_of(date, time).map(Self)
+    }
+
+    /// 1970-01-01 00:00:00 UTC부터의 마이크로초.
+    #[must_use]
+    pub const fn micros(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TimestampTz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_timestamp(f, self.0)?;
+        f.write_str("+00")
+    }
+}
+
+fn micros_of(date: Date, time: Time) -> Option<i64> {
+    i64::from(date.0)
+        .checked_mul(MICROS_PER_DAY)?
+        .checked_add(time.0)
+}
+
+fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
+    // epoch 이전도 날짜는 내림, 시각은 0 이상이 되도록 나눈다.
+    let days = micros.div_euclid(MICROS_PER_DAY);
+    let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
+    let before_common_era = write_ymd(f, days)?;
+    f.write_char(' ')?;
+    write_time_of_day(f, time_of_day)?;
+    // 기원전 표시는 시각 뒤에 붙인다(PostgreSQL: "0044-03-15 12:00:00 BC").
+    if before_common_era {
+        f.write_str(" BC")?;
+    }
+    Ok(())
+}
+
+fn write_date(f: &mut fmt::Formatter<'_>, days: i64) -> fmt::Result {
+    if write_ymd(f, days)? {
+        f.write_str(" BC")?;
+    }
+    Ok(())
+}
+
+/// 연월일을 쓰고 기원전인지 돌려준다. 기원전이면 연도를 `1 - 천문 연도`로 쓴다(" BC"는 부르는 쪽이 붙인다).
+fn write_ymd(f: &mut fmt::Formatter<'_>, days: i64) -> Result<bool, fmt::Error> {
+    let (year, month, day) = civil_from_days(days);
+    let before_common_era = year <= 0;
+    let shown_year = if before_common_era { 1 - year } else { year };
+    write!(f, "{shown_year:04}-{month:02}-{day:02}")?;
+    Ok(before_common_era)
+}
+
+fn write_time_of_day(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
+    let seconds = micros / MICROS_PER_SECOND;
+    let fraction = micros % MICROS_PER_SECOND;
+    write!(
+        f,
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )?;
+    if fraction != 0 {
+        // 끝의 0을 뺀다: 120000 → ".12"
+        let mut digits = fraction;
+        let mut width = 6;
+        while digits % 10 == 0 {
+            digits /= 10;
+            width -= 1;
+        }
+        write!(f, ".{digits:0width$}")?;
+    }
+    Ok(())
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0) || year.rem_euclid(400) == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// 그레고리력 연월일 → 1970-01-01부터의 일 수 (Howard Hinnant, `days_from_civil`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let shifted_month = (i64::from(month) + 9) % 12; // 3월 = 0
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 1970-01-01부터의 일 수 → 그레고리력 (천문 연도, 월, 일) (Howard Hinnant, `civil_from_days`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "알고리즘이 월을 1~12, 일을 1~31로 보장한다"
+)]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153; // 3월 = 0
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn display_float(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value.is_infinite() {
+        if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
+    } else {
+        value.to_string()
+    }
+}
+
+fn display_str(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)) + 3);
+    for (count, ch) in text.chars().enumerate() {
+        if count == max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex(out: &mut String, byte: u8) {
+    out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+    out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+}
+
+/// PostgreSQL `bytea`의 16진 출력 형식(`\x0102...`). `\x`까지 `max_chars`글자에 넣는다.
+fn display_bytes(bytes: &[u8], max_chars: usize) -> String {
+    let fits = max_chars.saturating_sub(2) / 2;
+    let shown = bytes.len().min(fits);
+    let mut out = String::with_capacity(2 + shown * 2 + 3);
+    out.push_str("\\x");
+    for &byte in &bytes[..shown] {
+        push_hex(&mut out, byte);
+    }
+    if shown < bytes.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn display_uuid(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (ix, &byte) in bytes.iter().enumerate() {
+        if matches!(ix, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        push_hex(&mut out, byte);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Date, Time, Timestamp, TimestampTz, Value};
+
+    fn date(year: i32, month: u32, day: u32) -> Date {
+        Date::from_ymd(year, month, day).unwrap()
+    }
+
+    fn time(hour: u32, minute: u32, second: u32, micro: u32) -> Time {
+        Time::from_hms_micro(hour, minute, second, micro).unwrap()
+    }
+
+    fn shown(value: &Value) -> String {
+        value.display_text(200)
+    }
+
+    #[test]
+    fn value_fits_in_24_bytes() {
+        let size = std::mem::size_of::<Value>();
+        assert!(size <= 24, "Value is {size} bytes");
+    }
+
+    #[test]
+    fn date_displays_iso_and_round_trips_days() {
+        assert_eq!(date(2026, 11, 21).to_string(), "2026-11-21");
+        assert_eq!(Date::from_days(0).to_string(), "1970-01-01");
+        assert_eq!(date(1969, 12, 31).days(), -1);
+        assert_eq!(date(2024, 2, 29).to_string(), "2024-02-29");
+    }
+
+    #[test]
+    fn date_rejects_impossible_days() {
+        assert_eq!(Date::from_ymd(2023, 2, 29), None);
+        assert_eq!(Date::from_ymd(2026, 13, 1), None);
+        assert_eq!(Date::from_ymd(2026, 4, 31), None);
+    }
+
+    #[test]
+    fn date_before_year_one_displays_bc() {
+        assert_eq!(date(0, 1, 1).to_string(), "0001-01-01 BC");
+        assert_eq!(date(-43, 3, 15).to_string(), "0044-03-15 BC");
+    }
+
+    #[test]
+    fn time_trims_trailing_fraction_zeros() {
+        assert_eq!(time(0, 0, 0, 0).to_string(), "00:00:00");
+        assert_eq!(time(13, 45, 30, 120_000).to_string(), "13:45:30.12");
+        assert_eq!(time(23, 59, 59, 999_999).to_string(), "23:59:59.999999");
+        assert_eq!(
+            Time::from_micros(86_400_000_000).unwrap().to_string(),
+            "24:00:00"
+        );
+        assert_eq!(Time::from_micros(-1), None);
+        assert_eq!(Time::from_micros(86_400_000_001), None);
+    }
+
+    #[test]
+    fn timestamp_displays_date_and_time() {
+        let timestamp = Timestamp::new(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap();
+        assert_eq!(timestamp.to_string(), "2026-11-21 02:02:53.123456");
+        assert_eq!(
+            Timestamp::from_micros(-500_000).to_string(),
+            "1969-12-31 23:59:59.5"
+        );
+    }
+
+    #[test]
+    fn timestamptz_displays_utc_offset() {
+        let timestamp = TimestampTz::from_utc(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap();
+        assert_eq!(timestamp.to_string(), "2026-11-21 02:02:53.123456+00");
+    }
+
+    #[test]
+    fn scalars_display_like_postgres_clients() {
+        assert_eq!(shown(&Value::Null), "NULL");
+        assert_eq!(shown(&Value::Bool(true)), "true");
+        assert_eq!(shown(&Value::Int(-42)), "-42");
+        assert_eq!(shown(&Value::Float(1.5)), "1.5");
+        assert_eq!(shown(&Value::Float(f64::NAN)), "NaN");
+        assert_eq!(shown(&Value::Float(f64::INFINITY)), "Infinity");
+        assert_eq!(shown(&Value::Float(f64::NEG_INFINITY)), "-Infinity");
+        let uuid: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        assert_eq!(
+            shown(&Value::Uuid(uuid)),
+            "00010203-0405-0607-0809-0a0b0c0d0e0f"
+        );
+        assert_eq!(shown(&Value::Bytes(Box::new([0x01, 0xab]))), "\\x01ab");
+    }
+
+    #[test]
+    fn text_control_characters_become_spaces() {
+        assert_eq!(shown(&Value::Text("a\nb\tc\r\nd".into())), "a b c  d");
+    }
+
+    #[test]
+    fn long_text_is_cut_by_characters_not_bytes() {
+        let text = "가".repeat(300);
+
+        let cut = Value::Text(text.into()).display_text(200);
+
+        assert_eq!(cut.chars().count(), 201);
+        assert!(cut.starts_with("가가"));
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn long_bytes_are_cut() {
+        let bytes: Box<[u8]> = (1..=200).collect();
+
+        let cut = Value::Bytes(bytes).display_text(10);
+
+        assert_eq!(cut, "\\x01020304…");
+        assert_eq!(cut.chars().count(), 11);
+    }
+
+    #[test]
+    fn decimal_json_other_display_their_text() {
+        assert_eq!(shown(&Value::Decimal("12345.67".into())), "12345.67");
+        assert_eq!(shown(&Value::Json("{\"a\":1}".into())), "{\"a\":1}");
+        assert_eq!(shown(&Value::Other("1 day".into())), "1 day");
+    }
+}
