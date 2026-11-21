@@ -39,11 +39,11 @@
 
 ```
 == C1
-mydocs\manual	emplates\impl.md: task_{이슈}.md
-mydocs\manual	emplateseport.md: ../plans/task_{이슈}.md
-mydocs\manual	emplateseport.md: ../plans/task_{이슈}_impl.md
-mydocs\manual	emplates\stage.md: ../plans/task_{이슈}.md
-mydocs\manual	emplates\stage.md: ../plans/task_{이슈}_impl.md
+mydocs/manual/templates/impl.md: task_{이슈}.md
+mydocs/manual/templates/report.md: ../plans/task_{이슈}.md
+mydocs/manual/templates/report.md: ../plans/task_{이슈}_impl.md
+mydocs/manual/templates/stage.md: ../plans/task_{이슈}.md
+mydocs/manual/templates/stage.md: ../plans/task_{이슈}_impl.md
 == C2
 == C3
 == C4
