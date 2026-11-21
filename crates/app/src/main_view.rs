@@ -11,6 +11,16 @@ use crate::result_panel::ResultPanel;
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
 
+/// 측정 모드 설정. 모두 결과 파일 경로이고, 측정이 아니면 `None`이다.
+#[derive(Default)]
+pub struct Probes {
+    /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
+    pub startup: Option<PathBuf>,
+    /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일과 창 크기.
+    #[cfg(feature = "frame-probe")]
+    pub scroll: Option<(PathBuf, (f32, f32))>,
+}
+
 /// 창 하나의 루트 뷰. 위는 SQL 에디터, 아래는 결과 표다.
 pub struct MainView {
     editor: Entity<SqlEditor>,
@@ -21,12 +31,7 @@ pub struct MainView {
 }
 
 impl MainView {
-    /// `startup_probe`는 콜드 스타트 측정의 결과 파일 경로다. 측정이 아니면 `None`.
-    pub fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        startup_probe: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, probes: Probes) -> Self {
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
         // 창이 뜨자마자 입력할 수 있어야 한다(콜드 스타트의 끝점이 "입력할 수 있을 때"다).
         editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -34,10 +39,14 @@ impl MainView {
         let run = cx.subscribe(&editor, |this, _, _: &RunRequested, cx| {
             this.results.update(cx, ResultPanel::start_fake_load);
         });
+        #[cfg(feature = "frame-probe")]
+        if let Some((path, window_size)) = probes.scroll {
+            crate::scroll_probe::start(path, window_size, results.clone(), window, cx);
+        }
         Self {
             editor,
             results,
-            startup_probe,
+            startup_probe: probes.startup,
             _subscriptions: vec![run],
         }
     }
@@ -77,7 +86,7 @@ mod tests {
         WindowOptions, px, size,
     };
 
-    use super::MainView;
+    use super::{MainView, Probes};
     use crate::fake_result::FAKE_ROWS;
     use crate::result_panel::LoadStatus;
 
@@ -93,7 +102,7 @@ mod tests {
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MainView::new(window, cx, None))
+                cx.new(|cx| MainView::new(window, cx, Probes::default()))
             })
             .unwrap()
         })

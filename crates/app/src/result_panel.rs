@@ -195,12 +195,12 @@ impl ResultPanel {
         self.table.read(cx).delegate().rows.row_count()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "frame-probe"))]
     pub fn table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         &self.table
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "frame-probe"))]
     pub fn status(&self) -> &LoadStatus {
         &self.status
     }
