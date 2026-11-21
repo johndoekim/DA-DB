@@ -24,7 +24,6 @@ impl SqlEditor {
         self.state.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    #[cfg(test)]
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
         gpui_kit::Focusable::focus_handle(self.state.read(cx), cx).is_focused(window)
     }

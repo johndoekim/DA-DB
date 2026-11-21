@@ -1,0 +1,95 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+대기 메모리(앱을 띄우고 아무것도 하지 않을 때)를 잰다.
+
+.DESCRIPTION
+앱을 띄우고 WaitSeconds초 기다린 뒤 메모리 값을 읽고 앱을 끝낸다. Runs회 반복해 항목마다 중앙값을 낸다.
+판정은 Private Bytes로 한다. 나머지는 참고값이다.
+성능 카운터 이름은 Windows 언어에 따라 바뀌므로 Get-Counter 대신 지역화되지 않는 CIM 클래스를 쓴다.
+측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
+
+.EXAMPLE
+pwsh scripts/measure_memory.ps1
+#>
+param(
+  [string]$Exe = 'target/release/dadb-app.exe',
+  [int]$Runs = 5,
+  [int]$WaitSeconds = 10
+)
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+
+# GPU 전용 메모리와 공유 메모리(바이트). 내장 GPU는 전용 메모리가 없어 전용은 0이고 공유 쪽에 잡힌다.
+function Get-GpuBytes([int]$procId) {
+  $none = [pscustomobject]@{ Dedicated = $null; Shared = $null }
+  try {
+    $items = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory
+  }
+  catch {
+    return $none
+  }
+  # 인스턴스 이름은 pid_{PID}_luid_... 꼴이다. WQL LIKE의 _는 와일드카드라 PowerShell에서 거른다.
+  $mine = @($items | Where-Object { $_.Name -like "pid_$($procId)_*" })
+  if ($mine.Count -eq 0) { return $none }
+  [pscustomobject]@{
+    Dedicated = ($mine | Measure-Object -Property DedicatedUsage -Sum).Sum
+    Shared = ($mine | Measure-Object -Property SharedUsage -Sum).Sum
+  }
+}
+
+function Measure-Once {
+  $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
+  $psi.UseShellExecute = $false
+  # 측정 모드로 뜨면 바로 종료하므로 물려받은 값이 있어도 지운다.
+  $psi.Environment.Remove('DADB_STARTUP_PROBE') | Out-Null
+  $proc = [Diagnostics.Process]::Start($psi)
+  try {
+    Start-Sleep -Seconds $WaitSeconds
+    if ($proc.HasExited) { throw "앱이 ${WaitSeconds}초 안에 종료됐다(종료 코드 $($proc.ExitCode))" }
+    $proc.Refresh()
+    $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($proc.Id)"
+    $gpu = Get-GpuBytes $proc.Id
+    [pscustomobject]@{
+      PrivateBytes = $proc.PrivateMemorySize64
+      WorkingSet = $proc.WorkingSet64
+      PrivateWorkingSet = if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
+      GpuDedicated = $gpu.Dedicated
+      GpuShared = $gpu.Shared
+    }
+  }
+  finally {
+    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+  }
+}
+
+function Format-MB($bytes) { if ($null -eq $bytes) { '없음' } else { '{0:N1}' -f ($bytes / 1MB) } }
+
+function Get-Median($values) {
+  $sorted = @($values | Where-Object { $null -ne $_ } | Sort-Object)
+  if ($sorted.Count -eq 0) { return $null }
+  $mid = [int][math]::Floor($sorted.Count / 2)
+  if ($sorted.Count % 2 -eq 1) { return $sorted[$mid] }
+  return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+}
+
+$results = for ($i = 1; $i -le $Runs; $i++) {
+  $r = Measure-Once
+  "{0}회: Private Bytes {1} MB, 개인 작업 집합 {2} MB, Working Set {3} MB, GPU 전용 {4} MB, GPU 공유 {5} MB" -f $i,
+    (Format-MB $r.PrivateBytes), (Format-MB $r.PrivateWorkingSet), (Format-MB $r.WorkingSet),
+    (Format-MB $r.GpuDedicated), (Format-MB $r.GpuShared) | Out-Host
+  $r
+}
+
+$privateMedian = Get-Median $results.PrivateBytes
+''
+'중앙값(MB)'
+"  Private Bytes:  $(Format-MB $privateMedian)"
+"  개인 작업 집합: $(Format-MB (Get-Median $results.PrivateWorkingSet))"
+"  Working Set:    $(Format-MB (Get-Median $results.WorkingSet))"
+"  GPU 전용 메모리: $(Format-MB (Get-Median $results.GpuDedicated))"
+"  GPU 공유 메모리: $(Format-MB (Get-Median $results.GpuShared))"
+"판정(목표 150 MB 미만, Private Bytes 중앙값 기준): " + $(if ($privateMedian -lt 150MB) { '통과' } else { '초과' })

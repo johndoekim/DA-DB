@@ -2,6 +2,7 @@
 
 mod main_view;
 mod sql_editor;
+mod startup_probe;
 
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
