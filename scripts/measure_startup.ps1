@@ -1,0 +1,68 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+콜드 스타트(실행부터 에디터에 입력할 수 있을 때까지)를 잰다.
+
+.DESCRIPTION
+회마다 결과 파일 경로를 DADB_STARTUP_PROBE 환경변수에 넣고 앱을 띄운다.
+앱은 에디터에 포커스를 준 뒤 첫 프레임을 그린 시각(UNIX epoch 밀리초)을 그 파일에 쓰고 종료한다.
+띄우기 직전 시각과의 차이가 그 회의 콜드 스타트다. 버리는 회(Warmup) 뒤 Runs회를 재서 중앙값으로 판정한다.
+측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
+
+.EXAMPLE
+pwsh scripts/measure_startup.ps1
+pwsh scripts/measure_startup.ps1 -Runs 20
+#>
+param(
+  [string]$Exe = 'target/release/dadb-app.exe',
+  [int]$Runs = 10,
+  [int]$Warmup = 1,
+  [int]$TimeoutSeconds = 30
+)
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+
+function Measure-Once([int]$index) {
+  $readyFile = Join-Path ([IO.Path]::GetTempPath()) "dadb_ready_$([guid]::NewGuid()).txt"
+  $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
+  $psi.UseShellExecute = $false
+  $psi.Environment['DADB_STARTUP_PROBE'] = $readyFile
+
+  $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $proc = [Diagnostics.Process]::Start($psi)
+  $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
+  if (-not $exited) {
+    $proc.Kill()
+    throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다"
+  }
+  if (-not (Test-Path $readyFile)) { throw "${index}회: 결과 파일이 없다(앱이 준비 시각을 쓰지 못함, 종료 코드 $($proc.ExitCode))" }
+  $readyMs = [long](Get-Content $readyFile -Raw).Trim()
+  Remove-Item $readyFile
+  return $readyMs - $startMs
+}
+
+for ($i = 1; $i -le $Warmup; $i++) {
+  $ms = Measure-Once $i
+  "버림 {0}회: {1} ms" -f $i, $ms
+}
+
+$values = for ($i = 1; $i -le $Runs; $i++) {
+  $ms = Measure-Once $i
+  "{0,2}회: {1} ms" -f $i, $ms | Out-Host
+  $ms
+}
+
+$sorted = @($values | Sort-Object)
+$mid = [int][math]::Floor($sorted.Count / 2)
+$median = if ($sorted.Count % 2 -eq 1) { $sorted[$mid] } else { ($sorted[$mid - 1] + $sorted[$mid]) / 2 }
+$max = $sorted[-1]
+$size = (Get-Item $exePath).Length
+
+''
+"중앙값: $median ms"
+"최댓값: $max ms"
+"판정(목표 1000 ms 미만, 중앙값 기준): " + $(if ($median -lt 1000) { '통과' } else { '초과' })
+"실행 파일: {0:N0} 바이트 ({1:N1} MB)" -f $size, ($size / 1MB)

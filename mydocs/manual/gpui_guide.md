@@ -2,15 +2,23 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-11-20
+last_verified: 2026-11-21
 ---
 
 # GPUI 작업 시 주의
 
-GPUI나 gpui-component 코드를 작성하거나 고치기 전에 읽는다.
+GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 
-- **의존성 고정**: GPUI와 gpui-component는 아직 개발 중이라 git 의존성으로 쓴다. `Cargo.toml`에서 `rev`로 고정하고, 버전 올리기는 별도 커밋으로 분리해 깨진 곳만 고친다.
-- **문서가 부족하다**: API를 추측해서 쓰지 말 것. gpui-component의 `crates/story`(예제 모음)와 Zed 소스를 먼저 확인한다.
+- **이름**: gpui-component는 GPUI Kit으로 이름이 바뀌었다(저장소 `longbridge/gpui-kit`). 앱은 `gpui-kit` 크레이트 하나만 의존한다. 이 크레이트가 GPUI(`gpui-pre`), GPUI Component, 기본 에셋을 함께 가져오므로 코드에서는 `gpui_kit::...`로 쓴다.
+- **의존성 고정**: crates.io의 정확한 버전으로 고정하고(`gpui-kit = { version = "=0.10.0", ... }`) `Cargo.lock`을 커밋한다. `gpui-kit`이 짝이 맞는 GPUI 스냅샷(`gpui-pre`)을 정확한 버전으로 함께 가져온다.
+  - 버전 올리기는 별도 커밋으로 분리해 깨진 곳만 고친다.
+  - 막히는 버그가 릴리스되지 않은 main에만 고쳐져 있으면 그때 git `rev` 고정으로 바꾼다.
+  - 헤드리스 UI 테스트용 `test-support` 기능은 `[dev-dependencies]`에서만 켠다.
+  - 이렇게 정한 이유는 [Task #6 수행계획서 3.1절](../plans/task_6.md#31-의존성-고정-cratesio-정확한-버전)에 있다.
+- **문서가 부족하다**: API를 추측해서 쓰지 말 것. 다음을 먼저 확인한다.
+  - 받아 둔 크레이트 소스: `~/.cargo/registry/src/*/gpui-component-<버전>/src`. `gpui-kit-<버전>/tests/integration`의 UI 테스트는 실제 사용 예로 읽을 수 있다.
+  - GPUI Kit 저장소의 `story` 크레이트(전체 컴포넌트 갤러리)와 `examples/`(기능별 예제 크레이트, 예: 코드 에디터는 `example-editor`)
+  - Zed 소스
 - **대용량 표는 `DataTable`을 쓴다**: 2026년 2월에 `Table`이 `DataTable`로 이름이 바뀌고, `Table`은 단순 표 요소가 됐다.
 - **tokio 연동**: GPUI는 자체 executor를 쓴다. sqlx처럼 tokio 기반인 크레이트는 별도 tokio 런타임에서 돌리고, 결과를 채널로 GPUI 쪽에 넘긴다. Zed 저장소의 `gpui_tokio` 크레이트를 참고한다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.

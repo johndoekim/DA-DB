@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/rust_style.md
-last_verified: 2026-11-20
+last_verified: 2026-11-21
 ---
 
 # Rust 코딩 지침
@@ -134,7 +134,7 @@ match err {
 
 ## 8. lint 정책
 
-기계로 확인할 수 있는 규칙은 lint로 강제한다(M-STATIC-VERIFICATION). 아래 설정은 Cargo 워크스페이스를 만드는 #6에서 넣는다. CLAUDE.md 8절의 `-D warnings` 때문에 `warn`으로 둔 lint도 모두 에러가 된다.
+기계로 확인할 수 있는 규칙은 lint로 강제한다(M-STATIC-VERIFICATION). 아래 설정은 Cargo 워크스페이스를 만든 #6에서 넣었다. CLAUDE.md 8절의 `-D warnings` 때문에 `warn`으로 둔 lint도 모두 에러가 된다.
 
 **워크스페이스 루트 `Cargo.toml`**
 
@@ -143,8 +143,8 @@ match err {
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.
 pedantic = { level = "warn", priority = -1 }
 
-# pedantic 가운데 끌 lint는 #6에서 실제로 걸리는 것을 보고 확정한다. 끌 때는 이유를 주석으로 단다.
-# 후보: must_use_candidate, missing_errors_doc, missing_panics_doc
+# pedantic 가운데 끈 lint는 없다(#6 확정). 끌 때는 이유를 주석으로 단다.
+# must_use_candidate, missing_errors_doc, missing_panics_doc는 라이브러리 공개 API가 생기는 #7, #8에서 다시 본다.
 
 # restriction 그룹에서 고른 lint
 unwrap_used = "warn"                     # CLAUDE.md 8절: 테스트 밖 unwrap() 금지
@@ -168,7 +168,15 @@ workspace = true
 allow-unwrap-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
+
+# pedantic의 doc_markdown이 DB 제품 이름을 코드 식별자로 보고 백틱을 요구하지 않게 한다.
+# ".."은 clippy 기본 목록을 유지한다는 뜻이다.
+doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","DuckDB","MongoDB"]
 ```
+
+**pedantic 예외 (#6에서 확정)**
+- 끈 pedantic lint는 없다. #6 코드에서 걸린 것은 `doc_markdown` 하나였다. 문서 주석의 "PostgreSQL"을 코드 식별자로 본 것이라, lint를 끄지 않고 DB 제품 이름만 `doc-valid-idents`에 등록했다. lint를 끄면 진짜 코드 이름에 백틱을 빠뜨린 경우도 놓친다. 지원할 DB가 늘면 이 목록에 이름을 더한다.
+- 후보였던 `must_use_candidate`, `missing_errors_doc`, `missing_panics_doc`는 바이너리 크레이트의 비공개 항목에는 걸리지 않아 아직 판단할 근거가 없다. `core`와 드라이버에 공개 API가 생기는 #7, #8에서 걸리는 것을 보고 정한다.
 
 **`core`의 `lib.rs`**
 
@@ -215,7 +223,7 @@ allow-print-in-tests = true
 | M-LINT-OVERRIDE-EXPECT | 채택 | 8절 |
 | M-FEATURES-ADDITIVE | 채택 | 드라이버를 Cargo feature로 켜고 끈다. feature를 켰을 때 다른 기능이 꺼지거나 깨지면 안 된다 |
 | M-LATEST-EDITION | 이미 따름 | edition 2024 (CLAUDE.md 8절) |
-| M-MIMALLOC-APPS | 나중에 판단 | 대기 메모리에 영향을 준다. #6에서 메모리 측정 방법을 정한 뒤 측정하고 정한다 |
+| M-MIMALLOC-APPS | 보류 | #6에서 쟀다([Task #6 3단계 보고서](../working/task_6_stage3.md)). 넣으면 대기 메모리(Private Bytes)가 11.8MB(약 12%) 늘고 콜드 스타트는 8ms 줄었다. 이득이 날 작은 할당이 많은 작업(결과 표)이 아직 없어 #7에서 10만 행 스크롤과 함께 다시 재고 정한다(작업지시자 결정, 2026-11-21) |
 | M-THROUGHPUT | 드라이버에만 참고 | 처리량 위주 지침이라 UI 지연 목표와 맞지 않는다. 드라이버의 묶음 처리에만 참고한다 |
 | M-TARGET-CPU | 제외 | 서버용 지침이다. 배포한 바이너리가 어떤 CPU에서 돌지 알 수 없다 |
 | M-MSRV | 제외 | 배포하는 라이브러리가 없다. 최신 stable을 쓴다 |
