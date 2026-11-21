@@ -13,6 +13,8 @@ publish = false
 gpui-kit = { version = "=0.10.0", features = ["tree-sitter-sql"] }
 anyhow = "1"
 thiserror = "2"
+# dyn으로 쓰는 비동기 trait(Driver, Connection 등). 컴파일할 때만 쓰는 매크로다.
+async-trait = "0.1"
 
 [workspace.lints.clippy]
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.

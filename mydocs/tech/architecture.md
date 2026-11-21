@@ -24,24 +24,62 @@ crates/
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 세 종류 모두 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
-## Driver trait 초안
+## Driver trait
+
+`dadb-core`의 trait이다(#8에서 정했다). 정한 이유와 검토한 안은 [Task #8 수행계획서](../plans/task_8.md) 3.2~3.4절과 4절에 있다.
 
 ```rust
-// dyn으로 쓰려면 async-trait(또는 trait-variant)가 필요하다
 #[async_trait::async_trait]
 pub trait Driver: Send + Sync {
     fn id(&self) -> &'static str;
-    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>, DriverError>;
+    async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
 }
 
 #[async_trait::async_trait]
 pub trait Connection: Send {
-    async fn execute(&mut self, sql: &str) -> Result<ResultStream, DriverError>;
-    async fn cancel(&self) -> Result<(), DriverError>;
-    async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DriverError>;
-    async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DriverError>;
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+}
+
+pub enum Execution<'c> {
+    Rows(Box<dyn ResultStream + 'c>),        // 열이 있는 결과
+    Command { rows_affected: Option<u64> },  // 열이 없는 결과(UPDATE, CREATE 등)
+}
+
+#[async_trait::async_trait]
+pub trait ResultStream: Send {
+    fn columns(&self) -> &Arc<[ColumnInfo]>;
+    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError>;
+}
+
+#[async_trait::async_trait]
+pub trait CancelHandle: Send + Sync {
+    async fn cancel(&self) -> Result<(), CancelError>;
 }
 ```
+
+- **취소 핸들은 연결과 따로 있다.** 결과 스트림이 연결을 `&mut`로 빌리는 동안에도 다른 작업(화면이 보낸 취소)이 불러야 하기 때문이다. 실행하기 전에 받아 둔다.
+- **결과 스트림은 연결을 빌린다.** 다 받지 않은 결과가 있는 연결에서는 다음 쿼리를 실행할 수 없다. 컴파일러가 막는다.
+- **묶음 크기는 부르는 쪽이 정한다.** `next_chunk`는 `max_rows`행(0이면 1)이 모이거나 결과가 끝나면 돌려준다. 끝난 뒤와 에러를 돌려준 뒤에는 `None`이다.
+- **열이 없는 문장**은 끝까지 실행한 뒤 `Command`로 영향받은 행 수만 돌려준다. 열 0개인 `ResultChunk`는 만들지 않는다.
+- 드라이버 구현은 tokio 런타임 안에서 부른다.
+- 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
+
+**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+
+**에러**: 상황별 enum으로 나눈다([Rust 코딩 지침](../manual/rust_style.md) 3절). 드라이버의 원인 에러는 `BoxError`로 담는다.
+
+| enum | 갈래 | 뜻 |
+|---|---|---|
+| `ConnectError` | `Unreachable(BoxError)` | 서버에 닿지 못함(주소, 포트, 시간 초과) |
+| | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
+| `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
+| | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
+| | `ConnectionLost(BoxError)` | 연결이 끊김 |
+| | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답(예: `COPY`) |
+| `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
+
+`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터)을 담는다.
 
 ## 결과 타입
 
@@ -71,8 +109,8 @@ pub trait Connection: Send {
 - 길이가 정해지지 않은 값(문자열, 소수, JSON, 바이트)은 `max_chars`글자에서 자르고 `…`를 붙인다.
 - 제어 문자는 공백 하나로 바꾼다. 바이트는 `\x0102...` 형식이다.
 
-**`ColumnInfo`**: 열 이름과 DB 타입 이름.
+**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다.
 
 **`ResultChunk`**: 결과 행 몇백~천 개를 행 우선으로 펼친 `Vec<Value>` 하나와 열 수. 묶음마다 할당이 한 번이다. 열 수가 0이거나 값 개수가 열 수의 배수가 아니면 만들 수 없다(`ResultError`).
 
-**`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 스트리밍 단위(`ResultStream`)는 P0-3(#8)에서 Driver trait과 함께 정한다.
+**`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 드라이버의 `ResultStream`이 넘긴 묶음을 여기에 붙인다.

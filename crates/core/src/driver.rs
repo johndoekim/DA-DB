@@ -1,0 +1,130 @@
+//! 드라이버가 구현하는 trait. 화면은 이 trait으로만 DB를 다룬다.
+//!
+//! 드라이버 구현은 tokio 런타임 안에서 부른다고 본다. PostgreSQL 드라이버는 연결마다 소켓을
+//! 맡는 작업을 tokio에 띄우므로 런타임 밖에서 부르면 동작하지 않는다.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::connection::ConnectionConfig;
+use crate::error::{CancelError, ConnectError, QueryError};
+use crate::result::{ColumnInfo, ResultChunk};
+
+/// DB 종류 하나의 드라이버.
+#[async_trait::async_trait]
+pub trait Driver: Send + Sync {
+    /// 드라이버를 구분하는 이름(예: `postgres`).
+    fn id(&self) -> &'static str;
+
+    /// 서버에 연결한다.
+    ///
+    /// # Errors
+    ///
+    /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`].
+    async fn connect(&self, config: &ConnectionConfig)
+    -> Result<Box<dyn Connection>, ConnectError>;
+}
+
+/// 서버와의 연결 하나.
+#[async_trait::async_trait]
+pub trait Connection: Send {
+    /// 실행 중인 쿼리를 다른 작업에서 멈출 때 쓰는 핸들. 실행하기 전에 받아 둔다.
+    ///
+    /// 결과 스트림이 연결을 빌리고 있는 동안에도 부를 수 있도록 연결과 따로 둔다.
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
+
+    /// 문장 하나를 실행한다.
+    ///
+    /// 열이 있는 결과는 [`Execution::Rows`]로 돌려주고, 행은 [`ResultStream::next_chunk`]로 당겨
+    /// 받는다. 열이 없는 문장(UPDATE, CREATE 등)은 끝까지 실행한 뒤 [`Execution::Command`]로
+    /// 돌려준다. 결과 스트림이 연결을 빌리므로 한 연결에는 결과가 하나만 열린다. 실행 중에는
+    /// [`CancelHandle::cancel`]로 멈출 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 취소되면 [`QueryError::Cancelled`], 서버 에러는 [`QueryError::Server`], 연결이 끊기면
+    /// [`QueryError::ConnectionLost`].
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+}
+
+/// 문장을 실행한 결과.
+pub enum Execution<'c> {
+    /// 열이 있는 결과. 묶음 단위로 당겨 받는다.
+    Rows(Box<dyn ResultStream + 'c>),
+    /// 열이 없는 결과. 끝까지 실행했다.
+    Command {
+        /// 영향받은 행 수. 드라이버가 알 수 없으면 `None`.
+        rows_affected: Option<u64>,
+    },
+}
+
+impl fmt::Debug for Execution<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rows(stream) => f
+                .debug_tuple("Rows")
+                .field(
+                    &stream
+                        .columns()
+                        .iter()
+                        .map(|c| &*c.name)
+                        .collect::<Vec<_>>(),
+                )
+                .finish(),
+            Self::Command { rows_affected } => f
+                .debug_struct("Command")
+                .field("rows_affected", rows_affected)
+                .finish(),
+        }
+    }
+}
+
+/// 열이 있는 결과의 행을 묶음 단위로 받는 스트림.
+#[async_trait::async_trait]
+pub trait ResultStream: Send {
+    /// 결과의 열 정보.
+    fn columns(&self) -> &Arc<[ColumnInfo]>;
+
+    /// 다음 묶음을 최대 `max_rows`행 받는다. `max_rows`가 0이면 1로 본다.
+    ///
+    /// `max_rows`행이 모이거나 결과가 끝나면 돌려준다. 결과가 끝났으면 `Ok(None)`이다. 에러를 한
+    /// 번 돌려준 뒤와 끝난 뒤에는 계속 `Ok(None)`이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::execute`]와 같다. 결과를 받는 도중에 난 에러도 여기서 돌려준다.
+    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError>;
+}
+
+/// 실행 중인 쿼리를 멈추는 핸들.
+#[async_trait::async_trait]
+pub trait CancelHandle: Send + Sync {
+    /// 서버에 취소를 요청한다.
+    ///
+    /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 서버가 실제로 멈췄는지는 알려 주지 않는다.
+    /// 멈춘 쿼리를 기다리던 호출이 [`QueryError::Cancelled`]를 돌려준다.
+    ///
+    /// # Errors
+    ///
+    /// 취소 요청을 보내지 못하면 [`CancelError::Unreachable`].
+    async fn cancel(&self) -> Result<(), CancelError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{CancelHandle, Connection, Driver, Execution};
+
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    /// dyn으로 쓸 수 있는지와 작업 사이에 넘길 수 있는지를 컴파일러가 확인한다.
+    #[test]
+    fn trait_objects_are_send() {
+        assert_send_sync::<Box<dyn Driver>>();
+        assert_send::<Box<dyn Connection>>();
+        assert_send::<Execution<'static>>();
+        assert_send_sync::<Arc<dyn CancelHandle>>();
+    }
+}

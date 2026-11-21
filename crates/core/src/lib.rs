@@ -4,8 +4,14 @@
 
 #![warn(missing_docs)]
 
+mod connection;
+mod driver;
+mod error;
 mod result;
 mod value;
 
-pub use result::{ColumnInfo, ResultChunk, ResultError, ResultRows};
+pub use connection::{ConnectionConfig, Password};
+pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream};
+pub use error::{BoxError, CancelError, ConnectError, QueryError, ServerError};
+pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
 pub use value::{Date, Time, Timestamp, TimestampTz, Value};

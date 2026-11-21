@@ -74,12 +74,16 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub enum QueryError {
     #[error("쿼리가 취소되었습니다")]
     Cancelled,
-    #[error("SQL 오류: {message}")]
-    Syntax { message: String, position: Option<usize> },
+    #[error(transparent)]
+    Server(ServerError), // SQLSTATE, 메시지, 위치. 문법 오류도 여기에 온다
     #[error("연결이 끊겼습니다")]
     ConnectionLost(#[source] BoxError),
+    #[error("드라이버가 예상하지 못한 응답입니다")]
+    Unexpected(#[source] BoxError),
 }
 ```
+
+갈래는 `app`이 다르게 반응해야 하는 상황 단위로 둔다. 문법 오류는 SQLSTATE 한 종류(42601)일 뿐이고 반응(메시지와 위치 표시)도 다른 서버 에러와 같아서 따로 두지 않았다.
 
 `app`에서 `core` 에러를 `match`할 때는 `_` 갈래를 쓰지 않는다. `core`에 종류가 늘면 여기서 컴파일 에러가 나서 처리를 빠뜨리지 않는다.
 
@@ -87,8 +91,9 @@ pub enum QueryError {
 // app
 match err {
     QueryError::Cancelled => self.mark_cancelled(cx),
-    QueryError::Syntax { message, position } => self.show_syntax_error(&message, position, cx),
+    QueryError::Server(e) => self.show_server_error(&e, cx),
     QueryError::ConnectionLost(_) => self.show_reconnect(cx),
+    QueryError::Unexpected(e) => self.show_error(&e, cx),
 }
 ```
 
@@ -97,7 +102,7 @@ match err {
 - `app`은 취소, 인증 실패, 연결 끊김, 문법 오류에 각각 다르게 반응해야 한다. 공개 enum을 `match`하면 종류가 늘었을 때 처리 누락을 컴파일러가 잡는다. `is_xxx()` 방식은 빠뜨려도 컴파일된다.
 - DB 에러는 대부분 버그가 아니라 예상된 상황이다. 필요한 정보는 우리 코드의 호출 위치보다 DB 서버의 메시지다. 버그를 추적할 backtrace는 `app`의 `anyhow`가 잡는다(`RUST_BACKTRACE`를 켰을 때).
 
-[아키텍처](../tech/architecture.md)의 Driver trait 초안은 모든 메서드가 `DriverError` 하나를 돌려준다. Driver trait을 실제로 만드는 작업(#8)에서 이 절에 맞게 나눈다.
+core의 에러를 이 절에 맞게 나눈 결과(`ConnectError`, `QueryError`, `CancelError`)는 [아키텍처](../tech/architecture.md)의 Driver trait 절에 있다.
 
 ### 패닉
 

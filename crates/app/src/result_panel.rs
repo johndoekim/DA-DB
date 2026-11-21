@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ResultChunk, ResultRows, Value};
+use dadb_core::{ColumnKind, ResultChunk, ResultRows, Value};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -64,7 +64,7 @@ impl ResultTableDelegate {
         self.char_limits = rows
             .columns()
             .iter()
-            .map(|info| chars_for_width(px(column_width(&info.db_type))))
+            .map(|info| chars_for_width(px(column_width(info.kind))))
             .collect();
         self.rows = rows;
     }
@@ -99,19 +99,35 @@ impl ResultTableDelegate {
     }
 }
 
-/// DB 타입 이름으로 열 너비를 정한다.
-fn column_width(db_type: &str) -> f32 {
-    match db_type {
-        "bool" | "int4" => 90.,
-        "int8" | "float8" | "numeric" | "date" | "time" | "interval" => 130.,
-        "timestamp" | "timestamptz" => 240.,
-        "uuid" => 300.,
-        _ => 200.,
+/// 값 종류로 열 너비를 정한다. 종류가 늘면 여기서 컴파일 에러가 나도록 `_` 갈래를 두지 않는다.
+fn column_width(kind: ColumnKind) -> f32 {
+    match kind {
+        ColumnKind::Bool => 90.,
+        ColumnKind::Int
+        | ColumnKind::Float
+        | ColumnKind::Decimal
+        | ColumnKind::Date
+        | ColumnKind::Time => 130.,
+        ColumnKind::Timestamp | ColumnKind::TimestampTz => 240.,
+        ColumnKind::Uuid => 300.,
+        ColumnKind::Text | ColumnKind::Json | ColumnKind::Bytes | ColumnKind::Other => 200.,
     }
 }
 
-fn is_numeric(db_type: &str) -> bool {
-    matches!(db_type, "int4" | "int8" | "float8" | "numeric")
+fn is_numeric(kind: ColumnKind) -> bool {
+    match kind {
+        ColumnKind::Int | ColumnKind::Float | ColumnKind::Decimal => true,
+        ColumnKind::Bool
+        | ColumnKind::Text
+        | ColumnKind::Json
+        | ColumnKind::Bytes
+        | ColumnKind::Uuid
+        | ColumnKind::Date
+        | ColumnKind::Time
+        | ColumnKind::Timestamp
+        | ColumnKind::TimestampTz
+        | ColumnKind::Other => false,
+    }
 }
 
 impl TableDelegate for ResultTableDelegate {
@@ -128,8 +144,8 @@ impl TableDelegate for ResultTableDelegate {
             return Column::new(format!("col-{col_ix}"), "");
         };
         Column::new(format!("col-{col_ix}"), info.name.to_string())
-            .width(px(column_width(&info.db_type)))
-            .when(is_numeric(&info.db_type), Column::text_right)
+            .width(px(column_width(info.kind)))
+            .when(is_numeric(info.kind), Column::text_right)
     }
 
     /// 행에 말줄임 글자 스타일을 준다. 셀은 이 스타일을 물려받으므로 셀마다 감싸는 요소를 만들지 않는다.
