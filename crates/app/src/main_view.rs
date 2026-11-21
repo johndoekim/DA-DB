@@ -201,6 +201,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn dragging_a_column_header_keeps_headers_with_their_data(cx: &mut TestAppContext) {
+        let (handle, view) = open_main_view(cx);
+        run_query(cx, handle);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
+            window.render_frame(cx);
+
+            // 열 옮기기를 허용하면 머리글만 옮겨지고 셀은 원래 순서로 그려진다.
+            let first_header = window.find(("col-header", 0usize));
+            assert_eq!(first_header.label(), Some("id"));
+            let table = view.read(cx).results.read(cx).table().clone();
+            assert_eq!(
+                table.read(cx).delegate().cell_text(0, 0).as_deref(),
+                Some("1")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rerun_scrolls_back_to_top(cx: &mut TestAppContext) {
+        let (handle, view) = open_main_view(cx);
+        run_query(cx, handle);
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        cx.update_window(handle, |_, window, cx| {
+            table.update(cx, |table, cx| table.scroll_to_row(50_000, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(table.read(cx).visible_range().rows().contains(&50_000));
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let visible = table.read(cx).visible_range().rows().clone();
+            assert_eq!(visible.start, 0, "visible rows after rerun: {visible:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn far_rows_show_their_own_values(cx: &mut TestAppContext) {
         let (handle, view) = open_main_view(cx);
         run_query(cx, handle);

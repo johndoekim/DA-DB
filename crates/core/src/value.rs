@@ -169,7 +169,7 @@ impl Timestamp {
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_timestamp(f, self.0)
+        write_timestamp(f, self.0, "")
     }
 }
 
@@ -201,8 +201,7 @@ impl TimestampTz {
 
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_timestamp(f, self.0)?;
-        f.write_str("+00")
+        write_timestamp(f, self.0, "+00")
     }
 }
 
@@ -212,14 +211,16 @@ fn micros_of(date: Date, time: Time) -> Option<i64> {
         .checked_add(time.0)
 }
 
-fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
+/// `offset`은 시간대 표시(`+00`)이고, 없으면 빈 문자열이다.
+fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64, offset: &str) -> fmt::Result {
     // epoch 이전도 날짜는 내림, 시각은 0 이상이 되도록 나눈다.
     let days = micros.div_euclid(MICROS_PER_DAY);
     let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
     let before_common_era = write_ymd(f, days)?;
     f.write_char(' ')?;
     write_time_of_day(f, time_of_day)?;
-    // 기원전 표시는 시각 뒤에 붙인다(PostgreSQL: "0044-03-15 12:00:00 BC").
+    f.write_str(offset)?;
+    // 기원전 표시는 맨 끝에 붙인다(PostgreSQL: "0044-03-15 12:00:00+00 BC").
     if before_common_era {
         f.write_str(" BC")?;
     }
@@ -313,13 +314,26 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// PostgreSQL 출력과 같이 쓴다. 10의 지수가 -4보다 작거나 15 이상이면 지수 표기(`1.6e-19`, `6.02e+23`)를 쓴다.
+/// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다.
 fn display_float(value: f64) -> String {
     if value.is_nan() {
-        "NaN".to_owned()
-    } else if value.is_infinite() {
-        if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
-    } else {
-        value.to_string()
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    // `{:e}`는 가장 짧게 되돌아오는 가수를 쓴다: 1.6e-19, 6.02e23, 0e0
+    let scientific = format!("{value:e}");
+    let exponent = scientific
+        .split_once('e')
+        .and_then(|(mantissa, exponent)| Some((mantissa, exponent.parse::<i32>().ok()?)));
+    match exponent {
+        Some((mantissa, exponent)) if !(-4..15).contains(&exponent) => {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+        }
+        _ => value.to_string(),
     }
 }
 
@@ -438,6 +452,40 @@ mod tests {
     fn timestamptz_displays_utc_offset() {
         let timestamp = TimestampTz::from_utc(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap();
         assert_eq!(timestamp.to_string(), "2026-11-21 02:02:53.123456+00");
+    }
+
+    #[test]
+    fn timestamps_before_year_one_put_bc_last() {
+        let date = date(-43, 3, 15);
+        let noon = time(12, 0, 0, 0);
+
+        assert_eq!(
+            Timestamp::new(date, noon).unwrap().to_string(),
+            "0044-03-15 12:00:00 BC"
+        );
+        assert_eq!(
+            TimestampTz::from_utc(date, noon).unwrap().to_string(),
+            "0044-03-15 12:00:00+00 BC"
+        );
+    }
+
+    #[test]
+    fn extreme_floats_use_exponent_like_postgres() {
+        let cases = [
+            (1.6e-19, "1.6e-19"),
+            (6.02e23, "6.02e+23"),
+            (1e300, "1e+300"),
+            (5e-324, "5e-324"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (123_456_789_012_345.0, "123456789012345"),
+            (1e15, "1e+15"),
+            (-2.5e-7, "-2.5e-07"),
+            (0.0, "0"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(shown(&Value::Float(value)), expected, "{value:e}");
+        }
     }
 
     #[test]

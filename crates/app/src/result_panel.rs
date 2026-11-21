@@ -22,8 +22,8 @@ pub const CELL_TEXT_MAX_CHARS: usize = 200;
 const CHAR_WIDTH_PX: f32 = 6.0;
 /// 아주 좁은 열에도 만드는 최소 글자 수.
 const MIN_CELL_CHARS: usize = 8;
-/// 결과 표 글꼴. 기본 UI 글꼴에는 한글이 없어 셀마다 대체 글꼴을 찾고 그리는 비용이 든다.
-/// 한글과 영문이 모두 있는 글꼴을 주면 빠른 스크롤에서 프레임이 튀는 일이 줄어든다(Task #7 4단계 측정).
+/// 결과 표 글꼴. 기본 UI 글꼴에는 한글이 없어 한글은 대체 글꼴로 그려진다.
+/// 한글과 영문이 모두 있는 글꼴로 맞춰 보이게 한다. 스크롤 성능 효과는 확인되지 않았다.
 #[cfg(target_os = "windows")]
 const TABLE_FONT: Option<&str> = Some("Malgun Gothic");
 #[cfg(not(target_os = "windows"))]
@@ -193,7 +193,10 @@ pub struct ResultPanel {
 
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let table = cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx));
+        // 열 옮기기는 GPUI Kit이 머리글만 옮기고 셀은 delegate가 원래 순서로 그려 어긋난다.
+        // 열 옮기기는 Phase 1 기능이라 그때 delegate에 열 순서를 두고 켠다.
+        let table =
+            cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx).col_movable(false));
         let widths = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
             if let TableEvent::ColumnWidthsChanged(widths) = event {
                 table.update(cx, |table, cx| {
@@ -219,6 +222,8 @@ impl ResultPanel {
             table
                 .delegate_mut()
                 .set_rows(ResultRows::new(fake_columns()));
+            // 새 결과는 맨 위부터 보여 준다.
+            table.scroll_to_row(0, cx);
             table.refresh(cx);
             cx.notify();
         });
