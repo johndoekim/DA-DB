@@ -408,7 +408,9 @@ mod tests {
     /// 실행이 끝났거나 다음 요청을 기다리는 상태(받는 중이 아님)인지.
     fn settled(state: &QueryState) -> bool {
         match state {
-            QueryState::Running { .. } | QueryState::Streaming { fetching: true, .. } => false,
+            QueryState::Running { .. }
+            | QueryState::Streaming { fetching: true, .. }
+            | QueryState::Cancelling { .. } => false,
             QueryState::Idle
             | QueryState::NotConnected
             | QueryState::Streaming {
@@ -416,6 +418,7 @@ mod tests {
             }
             | QueryState::Done { .. }
             | QueryState::CommandDone { .. }
+            | QueryState::Cancelled { .. }
             | QueryState::Failed { .. } => true,
         }
     }
@@ -708,5 +711,129 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    fn cancel_button_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("cancel-query").is_some()
+        })
+        .unwrap()
+    }
+
+    /// `fake sleep`을 실행하고 실행 중 상태가 될 때까지 돌린다.
+    fn start_sleep(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+        type_and_run(cx, handle, view, "fake sleep");
+        cx.run_until_parked();
+        assert!(matches!(query_state(cx, view), QueryState::Running { .. }));
+    }
+
+    #[gpui_kit::test]
+    fn cancel_button_appears_only_while_running(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        assert!(!cancel_button_shown(cx, handle));
+
+        start_sleep(cx, handle, &view);
+        assert!(cancel_button_shown(cx, handle));
+
+        cx.update_window(handle, |_, window, cx| window.click("cancel-query", cx))
+            .unwrap();
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+        });
+        assert!(!cancel_button_shown(cx, handle));
+
+        run_sql(cx, handle, &view, "fake rows 10");
+        assert!(!cancel_button_shown(cx, handle));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_cancel_shows_cancelling_on_next_frame(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        let (state, shown) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("cancel-query", cx);
+                // 세션 응답을 기다리지 않고 바로 다음 프레임을 그린다.
+                let state = view.read(cx).results.read(cx).state(cx);
+                window.render_frame(cx);
+                let shown = window.find("query-status").value().map(str::to_owned);
+                (state, shown)
+            })
+            .unwrap();
+
+        assert!(matches!(state, QueryState::Cancelling { .. }), "{state:?}");
+        assert_eq!(shown.as_deref(), Some("취소 중…"));
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_query_keeps_received_rows(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("cancel-query", cx);
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+        });
+
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Cancelled {
+                received: CHUNK_ROWS
+            }
+        );
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+    }
+
+    #[gpui_kit::test]
+    fn cancel_can_be_pressed_again(cx: &mut TestAppContext) {
+        let (handle, view, state) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("cancel-query", cx);
+            window.render_frame(cx);
+            window.click("cancel-query", cx);
+        })
+        .unwrap();
+        let start = Instant::now();
+        while state.cancels.load(Ordering::SeqCst) < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "취소가 두 번 가야 한다"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_window_cancels_running_query(cx: &mut TestAppContext) {
+        let (handle, view, state) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        // 테스트가 쥔 핸들도 놓아야 뷰와 세션이 버려진다.
+        drop(view);
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let start = Instant::now();
+        while state.cancels.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "취소가 가야 한다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

@@ -33,6 +33,10 @@ pub enum QueryState {
     Done { rows: usize },
     /// 열이 없는 문장이 끝났다.
     CommandDone { rows_affected: Option<u64> },
+    /// 취소를 보냈고 응답을 기다린다. 이때 온 행은 붙이지 않는다.
+    Cancelling { run: RunId, received: usize },
+    /// 취소됐다. 그때까지 받은 행은 표에 남는다.
+    Cancelled { received: usize },
     /// 실패했다. `position`은 SQL 안의 글자 위치(1부터)다.
     Failed {
         message: String,
@@ -44,11 +48,14 @@ impl QueryState {
     /// 지금 실행의 번호. 끝났거나 실행 중이 아니면 `None`이다.
     pub fn active_run(&self) -> Option<RunId> {
         match self {
-            Self::Running { run } | Self::Streaming { run, .. } => Some(*run),
+            Self::Running { run } | Self::Streaming { run, .. } | Self::Cancelling { run, .. } => {
+                Some(*run)
+            }
             Self::Idle
             | Self::NotConnected
             | Self::Done { .. }
             | Self::CommandDone { .. }
+            | Self::Cancelled { .. }
             | Self::Failed { .. } => None,
         }
     }
@@ -77,6 +84,15 @@ impl QueryState {
             (Self::Streaming { received, .. }, SessionEvent::End { .. }) => {
                 Self::Done { rows: received }
             }
+            (
+                Self::Cancelling { received, .. },
+                SessionEvent::Closed { .. }
+                | SessionEvent::Failed {
+                    error: QueryError::Cancelled,
+                    ..
+                },
+            ) => Self::Cancelled { received },
+            // 취소를 보냈어도 문장이 먼저 끝났으면 변경은 이미 반영됐다. 취소됨이 아니라 완료로 보인다.
             (_, SessionEvent::Command { rows_affected, .. }) => Self::CommandDone {
                 rows_affected: *rows_affected,
             },
@@ -84,7 +100,33 @@ impl QueryState {
                 message: query_error_text(error),
                 position: error_position(error),
             },
+            // 그 밖(취소 중에 온 열·행·끝 포함)은 그대로다.
             (state, _) => state,
+        }
+    }
+
+    /// 취소를 눌렀다. 실행 중이거나 받는 중이면 취소 중으로 바꾼다. 취소 중이면 그대로다(다시
+    /// 누를 수 있다).
+    #[must_use]
+    pub fn request_cancel(self) -> Self {
+        match self {
+            Self::Running { run } => Self::Cancelling { run, received: 0 },
+            Self::Streaming { run, received, .. } => Self::Cancelling { run, received },
+            state => state,
+        }
+    }
+
+    /// 취소 버튼을 보여 줄 때인지. 다 받지 않은 결과가 열려 있으면 서버 쿼리가 아직 돌고 있다.
+    pub fn can_cancel(&self) -> bool {
+        match self {
+            Self::Running { .. } | Self::Cancelling { .. } => true,
+            Self::Streaming { more, .. } => *more,
+            Self::Idle
+            | Self::NotConnected
+            | Self::Done { .. }
+            | Self::CommandDone { .. }
+            | Self::Cancelled { .. }
+            | Self::Failed { .. } => false,
         }
     }
 
@@ -140,6 +182,8 @@ impl QueryState {
             Self::CommandDone {
                 rows_affected: None,
             } => "완료".to_owned(),
+            Self::Cancelling { .. } => "취소 중…".to_owned(),
+            Self::Cancelled { received } => format!("취소됨({}행 받음)", with_commas(*received)),
             Self::Failed {
                 message,
                 position: Some(position),
@@ -408,6 +452,111 @@ mod tests {
                 .starts_with("드라이버가 처리하지 못한 SQL입니다")
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
+    }
+
+    #[test]
+    fn cancel_request_moves_to_cancelling() {
+        assert_eq!(
+            QueryState::Running { run: RUN }.request_cancel(),
+            QueryState::Cancelling {
+                run: RUN,
+                received: 0
+            }
+        );
+        assert_eq!(
+            streaming(1_000).request_cancel(),
+            QueryState::Cancelling {
+                run: RUN,
+                received: 1_000
+            }
+        );
+        let cancelling = streaming(1_000).request_cancel();
+        assert_eq!(cancelling.clone().request_cancel(), cancelling);
+        assert_eq!(
+            QueryState::Done { rows: 3 }.request_cancel(),
+            QueryState::Done { rows: 3 }
+        );
+    }
+
+    #[test]
+    fn cancelling_ignores_chunks_and_ends_cancelled() {
+        let cancelling = streaming(1_000).request_cancel();
+
+        let after_chunk = cancelling.clone().on_event(&SessionEvent::Chunk {
+            run: RUN,
+            chunk: chunk(1_000),
+        });
+        assert_eq!(after_chunk, cancelling);
+        assert_eq!(
+            cancelling.clone().on_event(&SessionEvent::End { run: RUN }),
+            cancelling
+        );
+        assert_eq!(
+            cancelling
+                .clone()
+                .on_event(&SessionEvent::Closed { run: RUN }),
+            QueryState::Cancelled { received: 1_000 }
+        );
+        assert_eq!(
+            cancelling.clone().on_event(&SessionEvent::Failed {
+                run: RUN,
+                error: QueryError::Cancelled
+            }),
+            QueryState::Cancelled { received: 1_000 }
+        );
+        assert!(matches!(
+            cancelling.on_event(&SessionEvent::Failed {
+                run: RUN,
+                error: server_error(None)
+            }),
+            QueryState::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn command_after_cancel_is_command_done() {
+        let cancelling = QueryState::Running { run: RUN }.request_cancel();
+
+        let done = cancelling.on_event(&SessionEvent::Command {
+            run: RUN,
+            rows_affected: Some(5),
+        });
+
+        assert_eq!(
+            done,
+            QueryState::CommandDone {
+                rows_affected: Some(5)
+            }
+        );
+    }
+
+    #[test]
+    fn can_cancel_only_while_running_or_streaming_more() {
+        assert!(QueryState::Running { run: RUN }.can_cancel());
+        assert!(streaming(1_000).can_cancel());
+        assert!(streaming(1_000).request_cancel().can_cancel());
+        assert!(!QueryState::Idle.can_cancel());
+        assert!(!QueryState::Done { rows: 1 }.can_cancel());
+        assert!(!QueryState::Cancelled { received: 1 }.can_cancel());
+        assert!(
+            !QueryState::Failed {
+                message: String::new(),
+                position: None
+            }
+            .can_cancel()
+        );
+    }
+
+    #[test]
+    fn cancel_status_texts() {
+        assert_eq!(
+            streaming(1_000).request_cancel().status_text(20),
+            "취소 중…"
+        );
+        assert_eq!(
+            QueryState::Cancelled { received: 1_000 }.status_text(20),
+            "취소됨(1,000행 받음)"
+        );
     }
 
     #[test]

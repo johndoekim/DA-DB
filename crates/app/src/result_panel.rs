@@ -6,9 +6,10 @@
 use std::sync::Arc;
 
 use dadb_core::{ColumnKind, ResultRows, Value};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -288,6 +289,30 @@ impl ResultPanel {
         });
     }
 
+    /// 취소 버튼을 눌렀다. 같은 처리 안에서 상태를 "취소 중"으로 바꾸고 다시 그리기를 요청한다.
+    /// 그래서 다음 프레임에 바뀐다. 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누르면
+    /// 취소만 다시 보낸다(실행 직전에 보낸 취소는 서버가 쉬고 있어 무시될 수 있다).
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if !delegate.state.can_cancel() {
+                return;
+            }
+            let first = !matches!(delegate.state, QueryState::Cancelling { .. });
+            let run = delegate.state.active_run();
+            delegate.state =
+                std::mem::replace(&mut delegate.state, QueryState::Idle).request_cancel();
+            if let Some(session) = delegate.session.as_ref() {
+                session.cancel();
+                if let (true, Some(run)) = (first, run) {
+                    session.close(run);
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
@@ -305,13 +330,15 @@ impl ResultPanel {
             }
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).on_event(&event);
+            // 취소 중에 온 열과 행은 붙이지 않는다.
+            let streaming = matches!(delegate.state, QueryState::Streaming { .. });
             let mut columns_changed = false;
             match event {
-                SessionEvent::Columns { columns, .. } => {
+                SessionEvent::Columns { columns, .. } if streaming => {
                     delegate.set_rows(ResultRows::new(columns));
                     columns_changed = true;
                 }
-                SessionEvent::Chunk { chunk, .. } => {
+                SessionEvent::Chunk { chunk, .. } if streaming => {
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {
@@ -322,7 +349,9 @@ impl ResultPanel {
                         delegate.request_more();
                     }
                 }
-                SessionEvent::End { .. }
+                SessionEvent::Columns { .. }
+                | SessionEvent::Chunk { .. }
+                | SessionEvent::End { .. }
                 | SessionEvent::Command { .. }
                 | SessionEvent::Failed { .. }
                 | SessionEvent::Closed { .. } => {}
@@ -404,14 +433,28 @@ impl Render for ResultPanel {
         let delegate = self.table.read(cx).delegate();
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let status = delegate.state.status_text(delegate.rows.columns().len());
+        let can_cancel = delegate.state.can_cancel();
         v_flex()
             .size_full()
             .child(
-                div().px_2().py_1().text_sm().child(
-                    Label::new(status)
-                        .id("query-status")
-                        .text_color(cx.theme().muted_foreground),
-                ),
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_3()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        Label::new(status)
+                            .id("query-status")
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .when(can_cancel, |this| {
+                        this.child(
+                            Button::new("cancel-query")
+                                .label("취소")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        )
+                    }),
             )
             .child(
                 div()
