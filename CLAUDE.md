@@ -87,9 +87,11 @@ cargo test --workspace             # 드라이버 통합 테스트는 Docker가 
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app
-pwsh scripts/measure_memory.ps1    # 대기 메모리
+pwsh scripts/measure_memory.ps1    # 대기 메모리(-Connect로 연결한 상태)
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
-pwsh scripts/measure_scroll.ps1    # 10만 행 스크롤 프레임 시간(측정용 빌드)
+pwsh scripts/measure_scroll.ps1 -Connect <사용자@호스트:포트/DB> -Password <테스트 비밀번호>  # 10만 행 스크롤(측정용 빌드)
+pwsh scripts/check_cancel.ps1 -Connect <...> -Password <...> -Container <컨테이너>  # 쿼리 취소
+pwsh scripts/check_ime.ps1         # 한글 입력 자동 확인(Windows)
 ```
 
 ## 10. 작업별 진입점

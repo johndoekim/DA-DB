@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/roadmap.md
-last_verified: 2026-11-21
+last_verified: 2026-11-22
 ---
 
 # 단계별 범위
@@ -31,7 +31,7 @@ last_verified: 2026-11-21
 
 ### Phase 1 진행 순서안
 
-Phase 0 판정 뒤에 다시 다듬고 이슈로 나눈다.
+Phase 0 판정 뒤에 다시 다듬고 이슈로 나눈다. 이슈 단위로 나눈 제안은 [Phase 0 판정](phase0_verdict.md) 4절에 있다. 작업지시자가 판정을 승인한 뒤 이슈로 등록한다.
 
 1. PostgreSQL로 매일 쓸 수 있게 만든다: 연결 관리와 안전 장치, 결과 테이블 기능, 스키마 트리, 에디터 기능
 2. MySQL/MariaDB, SQLite 드라이버를 추가한다. app 크레이트를 고치지 않고 추가되는지가 core 추상화의 첫 검증이다.
@@ -47,12 +47,14 @@ Phase 0 판정 뒤에 다시 다듬고 이슈로 나눈다.
 | P0-1 | [#6](https://github.com/johndoekim/DA-DB/issues/6) | 한글 입력 | Cargo 워크스페이스 뼈대, GPUI Kit을 crates.io 정확한 버전으로 고정, 창과 SQL 에디터(문법 강조 포함), 한글 입력 확인. 콜드 스타트와 대기 메모리의 측정 방법을 정하고 기준값을 잰다. 바이너리 크기를 기록한다 |
 | P0-2 | [#7](https://github.com/johndoekim/DA-DB/issues/7) | 스크롤 성능 | core의 `Value`와 결과 묶음 타입 초안, 가짜 데이터 10만 행 × 20열로 DataTable 스크롤, 보이는 셀만 문자열로 변환. 프레임 시간 측정 방법을 정하고 판정한다 |
 | P0-3 | [#8](https://github.com/johndoekim/DA-DB/issues/8) | 쿼리 취소 | Driver·Connection trait, PostgreSQL 드라이버의 묶음 단위 스트리밍과 서버 측 취소, testcontainers 통합 테스트. `sqlx`에 서버 측 취소 요청이 없어 `tokio-postgres`로 바꿨다. 취소 뒤 서버에서 멈출 때까지 최대 30ms(통합 테스트, release) |
-| P0-4 | [#9](https://github.com/johndoekim/DA-DB/issues/9) | 전체 흐름 | tokio 런타임과 GPUI 연결, 연결 정보 입력(저장하지 않음), 쿼리 실행 → 결과 표, 스크롤하면 다음 묶음 요청, 취소 버튼. 합격 기준 전체(한글 입력과 성능 지표 4개)를 재고 Phase 0 판정 보고서와 Phase 1 이슈 계획을 낸다 |
+| P0-4 | [#9](https://github.com/johndoekim/DA-DB/issues/9) | 전체 흐름 | tokio 런타임과 GPUI 연결, 연결 정보 입력(저장하지 않음), 쿼리 실행 → 결과 표, 스크롤하면 다음 묶음 요청, 취소 버튼. 합격 기준 전체(한글 입력과 성능 지표 4개)를 재고 Phase 0 판정 보고서와 Phase 1 이슈 계획을 낸다. 스크롤을 뺀 넷이 통과했다([Phase 0 판정](phase0_verdict.md)) |
 
 - P0-1과 P0-2는 DB 없이 GPUI만 확인한다. GPUI가 맞지 않는 것으로 드러나도 DB 쪽 작업이 버려지지 않는다.
 - P0-4의 연결 정보는 입력만 받고 저장하지 않는다. 키체인 저장은 Phase 1에서 한다. 비밀번호는 Phase 0에서도 로그와 에러 메시지에 남기지 않는다.
 
 ## Phase 0 합격 기준
+
+판정 결과(2026-11-22)는 [Phase 0 판정](phase0_verdict.md)에 있다. 한글 입력(Windows), 쿼리 취소, 콜드 스타트, 대기 메모리는 통과했고, 10만 행 스크롤은 간헐 정지로 기준을 넘었다.
 
 | 항목 | 기준 | 확인 방법 |
 |---|---|---|

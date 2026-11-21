@@ -1,6 +1,7 @@
 //! 스크롤 프레임 측정(`frame-probe` 기능을 켠 빌드에만 들어간다).
 //!
-//! `DADB_SCROLL_PROBE`에 결과 파일 경로를 넣고 띄우면 가짜 결과를 다 받은 뒤 시나리오대로 스스로
+//! `DADB_SCROLL_PROBE`에 결과 파일 경로를 넣고 측정 모드 연결(`DADB_PROBE_CONNECT`)과 함께 띄우면
+//! [`SCROLL_SQL`]의 결과 10만 행 × 20열을 실제로 다 받은 뒤 시나리오대로 스스로
 //! 스크롤하며 GPUI 프로파일러의 프레임 기록을 모아 파일에 쓰고 종료한다. 결과 파일 형식은
 //! `mydocs/manual/perf_measurement.md`의 스크롤 절에 있다.
 
@@ -12,10 +13,24 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Entity, FrameEvent, FrameTimingCollector, Window, WindowId};
 
-use crate::result_panel::{LoadStatus, ResultPanel};
+use crate::query_state::QueryState;
+use crate::result_panel::ResultPanel;
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
+
+/// 측정 쿼리: 10만 행 × 20열. 드라이버 통합 테스트(`tests/streaming.rs`)의 `HUNDRED_K_SQL`과 같다.
+/// 여러 타입, 한글, NULL, 해석하지 않는 타입(interval, 배열)이 섞여 있다.
+pub const SCROLL_SQL: &str = "\
+SELECT g::int8, g::int4, (g % 32767)::int2, g % 2 = 0, g * 0.5::float8, g::float4 / 4, \
+       g::numeric * 0.01, 'row ' || g, repeat('가', (g % 5)::int4), NULLIF(g % 3, 0)::int4, \
+       DATE '2000-01-01' + (g % 10000)::int4, \
+       TIME '00:00' + (g % 86400) * INTERVAL '1 second', \
+       TIMESTAMP '2020-01-01' + g * INTERVAL '1 minute', \
+       TIMESTAMPTZ '2020-01-01 00:00:00+00' + g * INTERVAL '1 second', \
+       md5(g::text)::uuid, json_build_object('g', g), jsonb_build_object('g', g), \
+       int4send(g::int4), g * INTERVAL '1 second', ARRAY[g, g + 1] \
+FROM generate_series(1, 100000) AS g";
 /// 측정 창 크기(`가로x세로`, 논리 픽셀)를 담는 환경변수 이름. 없으면 1280x800.
 pub const SCROLL_PROBE_WINDOW_ENV: &str = "DADB_SCROLL_PROBE_WINDOW";
 
@@ -176,16 +191,15 @@ pub fn window_size(value: Option<&OsStr>) -> (f32, f32) {
         .unwrap_or(DEFAULT_WINDOW)
 }
 
-/// 측정을 시작한다: 창을 앞으로 가져오고 가짜 결과를 받기 시작한 뒤 매 프레임 진행한다.
+/// 측정을 시작한다: 창을 앞으로 가져오고 매 프레임 진행한다. 연결과 실행은 `MainView`가 측정 모드
+/// 연결로 한다.
 pub fn start(
     path: PathBuf,
     window_size: (f32, f32),
     results: Entity<ResultPanel>,
     window: &mut Window,
-    cx: &mut App,
 ) {
     window.activate_window();
-    results.update(cx, ResultPanel::start_fake_load);
     let runner = Runner {
         path,
         window_size,
@@ -196,6 +210,7 @@ pub fn start(
         phase: Phase::Loading,
         lines: Vec::new(),
         refresh_interval: None,
+        actual_window: String::new(),
     };
     runner.schedule(window);
 }
@@ -236,6 +251,8 @@ struct Runner {
     phase: Phase,
     lines: Vec<String>,
     refresh_interval: Option<Duration>,
+    /// 결과를 다 받았을 때의 실제 창 크기(논리·물리 픽셀, 배율). 요청한 크기와 다를 수 있다.
+    actual_window: String,
 }
 
 impl Runner {
@@ -249,18 +266,7 @@ impl Runner {
         let phase = std::mem::replace(&mut self.phase, Phase::Loading);
         // 다음 단계. `None`이면 모든 시나리오가 끝났다.
         let next = match phase {
-            Phase::Loading => {
-                if matches!(self.results.read(cx).status(), LoadStatus::Done { .. }) {
-                    let loaded_ms = self.started.elapsed().as_millis();
-                    // 쓰기에 실패하면 스크립트가 "loaded" 줄이 없는 것으로 알아챈다.
-                    let _ = std::fs::write(&self.path, format!("loaded {loaded_ms}\n"));
-                    Some(Phase::Settle {
-                        until: Instant::now() + SETTLE,
-                    })
-                } else {
-                    Some(Phase::Loading)
-                }
-            }
+            Phase::Loading => Some(self.loading(window, cx)),
             Phase::Settle { until } if Instant::now() < until => Some(Phase::Settle { until }),
             Phase::Settle { .. } => {
                 gpui_kit::set_trace_enabled(true);
@@ -295,6 +301,8 @@ impl Runner {
                 started,
                 current,
             } => {
+                // 측정하는 동안 매 프레임 창이 활성인지 본다. 한 프레임이라도 비활성이면 그 회는 무효다.
+                self.active &= window.is_window_active();
                 events.extend(collector.collect_unseen());
                 let table = self.results.read(cx).table().clone();
                 let page_rows = table.read(cx).visible_range().rows().len().max(1);
@@ -350,6 +358,32 @@ impl Runner {
         }
     }
 
+    /// 결과를 다 받았으면 "loaded" 줄을 쓰고 잠깐 기다린다(이때 스크립트가 메모리를 읽는다).
+    fn loading(&mut self, window: &Window, cx: &App) -> Phase {
+        if !matches!(self.results.read(cx).state(cx), QueryState::Done { .. }) {
+            return Phase::Loading;
+        }
+        self.record_window(window);
+        let loaded_ms = self.started.elapsed().as_millis();
+        // 쓰기에 실패하면 스크립트가 "loaded" 줄이 없는 것으로 알아챈다.
+        let _ = std::fs::write(&self.path, format!("loaded {loaded_ms}\n"));
+        Phase::Settle {
+            until: Instant::now() + SETTLE,
+        }
+    }
+
+    /// 실제 창 크기(논리·물리 픽셀, 배율)를 남긴다. 요청한 크기와 다를 수 있다.
+    fn record_window(&mut self, window: &Window) {
+        let size = window.bounds().size;
+        let scale = window.scale_factor();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        self.actual_window = format!(
+            "actual={width}x{height} physical={}x{} scale={scale}",
+            (width * scale).round(),
+            (height * scale).round()
+        );
+    }
+
     /// 시나리오 시작 위치(맨 위)로 옮기고, 기록 전에 몇 프레임을 흘려보낸다.
     fn prepare(&self, scenario_ix: usize, cx: &mut App) -> Phase {
         let table = self.results.read(cx).table().clone();
@@ -379,7 +413,8 @@ impl Runner {
         );
         let (width, height) = self.window_size;
         let header = format!(
-            "# frame-probe v1 window={width}x{height} refresh_hz={refresh_hz} active={} rows={}",
+            "# frame-probe v2 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={}",
+            self.actual_window,
             self.active,
             self.results.read(cx).row_count(cx)
         );

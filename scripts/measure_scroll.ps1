@@ -4,7 +4,8 @@
 10만 행 결과 표를 스크롤하는 동안의 프레임 작업 시간을 재고 16.7ms 기준으로 판정한다.
 
 .DESCRIPTION
-측정용 빌드(frame-probe 기능)를 DADB_SCROLL_PROBE 환경변수와 함께 띄운다. 앱은 가짜 결과 10만 행을 다 받은 뒤
+측정용 빌드(frame-probe 기능)를 DADB_SCROLL_PROBE 환경변수와 측정 모드 연결(-Connect)로 띄운다.
+앱은 PostgreSQL에서 실제 결과 10만 행 × 20열(scroll_probe.rs의 SCROLL_SQL)을 다 받은 뒤
 "loaded" 줄을 쓰고 2초 기다린다. 이때 이 스크립트가 메모리를 읽는다. 그 뒤 앱은 시나리오 S1·S2·S3대로 스스로
 스크롤하며 GPUI 프로파일러의 프레임 기록을 파일에 쓰고 종료한다.
 판정: 유효한 회 모두에서 S1·S2의 모든 프레임 작업 시간이 16.7ms 이하이면 통과.
@@ -12,15 +13,20 @@
 
 .EXAMPLE
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
-pwsh scripts/measure_scroll.ps1
-pwsh scripts/measure_scroll.ps1 -Runs 1 -Window 2560x1440
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440
+
+결과 파일은 target/measure/scroll-<창>-<시각>-<회>.txt로 보관한다.
 #>
 param(
   [string]$Exe = 'target/frame-probe/release/dadb-app.exe',
   [ValidateRange(1, 1000)] [int]$Runs = 5,
   [ValidateRange(10, 7200)] [int]$TimeoutSeconds = 600,
   # 측정 창 크기(가로x세로, 논리 픽셀). 비우면 앱 기본값 1280x800.
-  [string]$Window = ''
+  [ValidatePattern('^(\d{3,5}x\d{3,5})?$')] [string]$Window = '',
+  # 측정 모드 연결 대상(사용자@호스트:포트/DB). 테스트 컨테이너만 쓴다.
+  [Parameter(Mandatory)] [ValidatePattern('^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect,
+  [string]$Password = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -49,8 +55,12 @@ function Measure-Once([int]$index) {
   $resultFile = Join-Path ([IO.Path]::GetTempPath()) "dadb_scroll_$([guid]::NewGuid()).txt"
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
+  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW') {
+    $psi.Environment.Remove($name) | Out-Null
+  }
   $psi.Environment['DADB_SCROLL_PROBE'] = $resultFile
-  $psi.Environment.Remove('DADB_STARTUP_PROBE') | Out-Null
+  $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
+  $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
   if ($Window) { $psi.Environment['DADB_SCROLL_PROBE_WINDOW'] = $Window }
 
   $lockedAtStart = Test-SessionLocked
@@ -85,7 +95,12 @@ function Measure-Once([int]$index) {
   }
   finally {
     if (-not $proc.HasExited) { $proc.Kill() }
-    if (Test-Path $resultFile) { Remove-Item $resultFile }
+    if (Test-Path $resultFile) {
+      # 결과 파일은 판정 근거라 지우지 않고 보관한다.
+      $label = if ($Window) { $Window } else { 'default' }
+      $kept = Join-Path $measureDir ("scroll-{0}-{1}-{2}.txt" -f $label, $stamp, $index)
+      Move-Item $resultFile $kept -Force
+    }
   }
 
   $header = $lines | Where-Object { $_ -like '# frame-probe*' } | Select-Object -First 1
@@ -142,10 +157,16 @@ function Measure-Once([int]$index) {
   }
 }
 
+$measureDir = Join-Path $repoRoot 'target/measure'
+New-Item -ItemType Directory -Force $measureDir | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+"결과 파일: $measureDir/scroll-*-$stamp-*.txt" | Out-Host
+
 $results = for ($i = 1; $i -le $Runs; $i++) {
   $r = Measure-Once $i
   $f = $r.Fields
-  "== {0}회: window={1} refresh_hz={2} active={3} rows={4} {5}" -f $i, $f['window'], $f['refresh_hz'], $f['active'], $f['rows'],
+  "== {0}회: window={1} actual={2} physical={3} scale={4} refresh_hz={5} active={6} rows={7} {8}" -f $i, $f['window'], $f['actual'],
+    $f['physical'], $f['scale'], $f['refresh_hz'], $f['active'], $f['rows'],
     $(if ($r.Valid) { '유효' } else { "무효(" + ($r.InvalidReasons -join ', ') + ")" }) | Out-Host
   if ($r.Memory) {
     "   적재 {0:N0} ms, 적재 후 메모리: Private Bytes {1:N1} MB, 개인 작업 집합 {2:N1} MB, Working Set {3:N1} MB" -f $r.Memory.LoadedMs,

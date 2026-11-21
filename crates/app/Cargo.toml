@@ -8,9 +8,15 @@ publish.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 dadb-core = { path = "../core" }
+# 드라이버 목록. app은 드라이버 크레이트를 직접 의존하지 않는다(CLAUDE.md 5절).
+dadb-drivers = { path = "../drivers/registry" }
+# 드라이버용 tokio 런타임. 첫 연결 때 만든다.
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["macros"] }
+async-trait.workspace = true
 
 [lints]
 workspace = true
