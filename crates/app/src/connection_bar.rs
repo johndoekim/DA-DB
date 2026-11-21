@@ -167,6 +167,19 @@ impl ConnectionBar {
         cx.notify();
     }
 
+    /// 입력란을 연결 정보로 채운다. 비밀번호 칸은 채우지 않는다. 측정 모드가 쓴다.
+    pub fn fill(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let values = [
+            (&self.host, config.host.clone()),
+            (&self.port, config.port.to_string()),
+            (&self.user, config.user.clone()),
+            (&self.database, config.database.clone()),
+        ];
+        for (input, value) in values {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
     /// 비밀번호 입력란에 포커스를 준다. 화면 테스트가 쓴다(입력란은 id로 찾을 수 없다).
     #[cfg(test)]
     pub fn focus_password(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -206,11 +219,12 @@ fn field(
     input: &Entity<InputState>,
     width: Pixels,
 ) -> impl IntoElement {
-    h_flex()
-        .gap_1()
-        .items_center()
-        .child(label)
-        .child(div().id(id).w(width).child(Input::new(input)))
+    h_flex().gap_1().items_center().child(label).child(
+        div()
+            .id(id)
+            .w(width)
+            .child(Input::new(input).aria_label(label)),
+    )
 }
 
 impl Render for ConnectionBar {

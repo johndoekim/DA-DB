@@ -9,19 +9,42 @@
 성능 카운터 이름은 Windows 언어에 따라 바뀌므로 Get-Counter 대신 지역화되지 않는 CIM 클래스를 쓴다.
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
+-Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
+값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 하나 있는지 확인한다.
+없으면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+
 .EXAMPLE
 pwsh scripts/measure_memory.ps1
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [int]$Runs = 5,
-  [int]$WaitSeconds = 10
+  [int]$WaitSeconds = 10,
+  # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
+  [string]$Connect = '',
+  [string]$Password = '',
+  # 연결을 확인할 Docker 컨테이너 이름. -Connect를 주면 필요하다.
+  [string]$Container = ''
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+if ($Connect -and -not ($Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$')) {
+  throw "-Connect는 사용자@호스트:포트/DB 꼴이다: $Connect"
+}
+if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(연결 확인용)' }
+$probeUser = if ($Connect) { $Matches.user } else { '' }
+$probeDb = if ($Connect) { $Matches.db } else { '' }
+
+# 컨테이너의 pg_stat_activity에서 앱 연결 수를 센다.
+function Get-AppConnectionCount {
+  $count = docker exec $Container psql -U $probeUser -d $probeDb -Atc "select count(*) from pg_stat_activity where application_name = 'DA-DB'" 2>$null
+  if ($LASTEXITCODE -ne 0) { return -1 }
+  return [int]($count | Select-Object -First 1)
+}
 
 # GPU 전용 메모리와 공유 메모리(바이트). 내장 GPU는 전용 메모리가 없어 전용은 0이고 공유 쪽에 잡힌다.
 function Get-GpuBytes([int]$procId) {
@@ -44,8 +67,14 @@ function Get-GpuBytes([int]$procId) {
 function Measure-Once {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
-  # 측정 모드로 뜨면 바로 종료하므로 물려받은 값이 있어도 지운다.
-  $psi.Environment.Remove('DADB_STARTUP_PROBE') | Out-Null
+  # 측정 모드로 뜨면 바로 종료하거나 측정을 돌리므로 물려받은 값이 있어도 지운다.
+  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD') {
+    $psi.Environment.Remove($name) | Out-Null
+  }
+  if ($Connect) {
+    $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
+    $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
+  }
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     Start-Sleep -Seconds $WaitSeconds
@@ -53,12 +82,16 @@ function Measure-Once {
     $proc.Refresh()
     $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($proc.Id)"
     $gpu = Get-GpuBytes $proc.Id
+    $connections = if ($Connect) { Get-AppConnectionCount } else { $null }
     [pscustomobject]@{
       PrivateBytes = $proc.PrivateMemorySize64
       WorkingSet = $proc.WorkingSet64
       PrivateWorkingSet = if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
       GpuDedicated = $gpu.Dedicated
       GpuShared = $gpu.Shared
+      # 연결 측정에서 앱 연결이 정확히 하나가 아니면 무효다.
+      Valid = (-not $Connect) -or ($connections -eq 1)
+      Connections = $connections
     }
   }
   finally {
@@ -76,17 +109,22 @@ function Get-Median($values) {
   return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
-$results = for ($i = 1; $i -le $Runs; $i++) {
+$condition = if ($Connect) { "연결함($Connect)" } else { '연결 안 함' }
+"조건: $condition" | Out-Host
+$all = for ($i = 1; $i -le $Runs; $i++) {
   $r = Measure-Once
-  "{0}회: Private Bytes {1} MB, 개인 작업 집합 {2} MB, Working Set {3} MB, GPU 전용 {4} MB, GPU 공유 {5} MB" -f $i,
+  $mark = if ($Connect) { if ($r.Valid) { ', 연결 확인' } else { ", 무효(앱 연결 수 $($r.Connections))" } } else { '' }
+  "{0}회: Private Bytes {1} MB, 개인 작업 집합 {2} MB, Working Set {3} MB, GPU 전용 {4} MB, GPU 공유 {5} MB{6}" -f $i,
     (Format-MB $r.PrivateBytes), (Format-MB $r.PrivateWorkingSet), (Format-MB $r.WorkingSet),
-    (Format-MB $r.GpuDedicated), (Format-MB $r.GpuShared) | Out-Host
+    (Format-MB $r.GpuDedicated), (Format-MB $r.GpuShared), $mark | Out-Host
   $r
 }
+$results = @($all | Where-Object Valid)
+if ($results.Count -eq 0) { throw '유효한 회가 없다' }
 
 $privateMedian = Get-Median $results.PrivateBytes
 ''
-'중앙값(MB)'
+"중앙값(MB, 유효한 $($results.Count)회)"
 "  Private Bytes:  $(Format-MB $privateMedian)"
 "  개인 작업 집합: $(Format-MB (Get-Median $results.PrivateWorkingSet))"
 "  Working Set:    $(Format-MB (Get-Median $results.WorkingSet))"

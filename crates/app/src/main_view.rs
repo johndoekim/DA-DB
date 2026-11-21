@@ -24,6 +24,10 @@ use crate::startup_probe::record_ready;
 pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
     pub startup: Option<PathBuf>,
+    /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 연결한다.
+    pub connect: Option<ConnectionConfig>,
+    /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
+    pub cancel: Option<PathBuf>,
     /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일과 창 크기.
     #[cfg(feature = "frame-probe")]
     pub scroll: Option<(PathBuf, (f32, f32))>,
@@ -43,6 +47,8 @@ pub struct MainView {
     events: Option<Task<()>>,
     /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
     last_run: Option<(RunId, String)>,
+    /// 측정 모드에서 연결되면 실행할 쿼리.
+    probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
     startup_probe: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
@@ -71,11 +77,20 @@ impl MainView {
             let sql = editor.read(cx).text(cx).to_string();
             this.run(sql, FetchMode::OnScroll, cx);
         });
+        let mut probe_query = None;
+        if let Some(path) = probes.cancel {
+            crate::cancel_probe::start(path, results.clone(), window);
+            probe_query = Some((
+                crate::cancel_probe::CANCEL_PROBE_SQL.to_owned(),
+                FetchMode::OnScroll,
+            ));
+        }
         #[cfg(feature = "frame-probe")]
         if let Some((path, window_size)) = probes.scroll {
-            crate::scroll_probe::start(path, window_size, results.clone(), window, cx);
+            crate::scroll_probe::start(path, window_size, results.clone(), window);
+            probe_query = Some((crate::scroll_probe::SCROLL_SQL.to_owned(), FetchMode::All));
         }
-        Self {
+        let mut view = Self {
             connection,
             editor,
             results,
@@ -84,9 +99,16 @@ impl MainView {
             connecting: None,
             events: None,
             last_run: None,
+            probe_query,
             startup_probe: probes.startup,
             _subscriptions: vec![connect, run],
+        };
+        if let Some(config) = probes.connect {
+            view.connection
+                .update(cx, |connection, cx| connection.fill(&config, window, cx));
+            view.connect(config, window, cx);
         }
+        view
     }
 
     /// SQL을 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
@@ -139,6 +161,9 @@ impl MainView {
                         }
                     }
                 }));
+                if let Some((sql, mode)) = self.probe_query.take() {
+                    self.run(sql, mode, cx);
+                }
                 ConnectionStatus::Connected { label }
             }
             Err(err) => ConnectionStatus::Failed {

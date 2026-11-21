@@ -77,7 +77,9 @@ impl SqlEditor {
 
 impl Render for SqlEditor {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Editor::new(&self.state).size_full()
+        Editor::new(&self.state)
+            .aria_label("SQL 에디터")
+            .size_full()
     }
 }
 

@@ -228,9 +228,6 @@ pub enum FetchMode {
 /// 결과 표와 상태 줄.
 pub struct ResultPanel {
     table: Entity<TableState<ResultTableDelegate>>,
-    /// 측정용 가짜 적재 작업. 다시 실행하면 버려서 멈춘다.
-    #[cfg(feature = "frame-probe")]
-    fake_load: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -252,8 +249,6 @@ impl ResultPanel {
         let redraw = cx.observe(&table, |_, _, cx| cx.notify());
         Self {
             table,
-            #[cfg(feature = "frame-probe")]
-            fake_load: None,
             _subscriptions: vec![widths, redraw],
         }
     }
@@ -370,7 +365,6 @@ impl ResultPanel {
         self.table.read(cx).delegate().rows.row_count()
     }
 
-    #[cfg(any(test, feature = "frame-probe"))]
     pub fn state(&self, cx: &App) -> QueryState {
         self.table.read(cx).delegate().state.clone()
     }
@@ -378,53 +372,6 @@ impl ResultPanel {
     #[cfg(any(test, feature = "frame-probe"))]
     pub fn table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         &self.table
-    }
-
-    /// 측정용 빌드에서만 쓰는 가짜 결과 적재. 5단계에서 측정 모드가 실제 연결을 쓰게 바꾸면 지운다.
-    #[cfg(feature = "frame-probe")]
-    pub fn start_fake_load(&mut self, cx: &mut Context<Self>) {
-        use crate::fake_result::{FAKE_CHUNK_ROWS, FAKE_ROWS, fake_chunk, fake_columns};
-
-        let run = RunId(0);
-        self.table.update(cx, |table, cx| {
-            let delegate = table.delegate_mut();
-            delegate.set_rows(ResultRows::new(fake_columns()));
-            delegate.state = QueryState::Running { run };
-            table.scroll_to_row(0, cx);
-            table.refresh(cx);
-            cx.notify();
-        });
-        self.fake_load = Some(cx.spawn(async move |this, cx| {
-            let mut start_row = 0;
-            while start_row < FAKE_ROWS {
-                let rows = FAKE_CHUNK_ROWS.min(FAKE_ROWS - start_row);
-                let chunk = cx
-                    .background_executor()
-                    .spawn(async move { fake_chunk(start_row, rows) })
-                    .await;
-                let appended = this.update(cx, |panel, cx| {
-                    panel.table.update(cx, |table, cx| {
-                        table
-                            .delegate_mut()
-                            .rows
-                            .push_chunk(chunk)
-                            .expect("가짜 묶음은 가짜 열과 열 수가 같다");
-                        cx.notify();
-                    });
-                });
-                if appended.is_err() {
-                    return;
-                }
-                start_row += rows;
-            }
-            this.update(cx, |panel, cx| {
-                panel.table.update(cx, |table, cx| {
-                    table.delegate_mut().state = QueryState::Done { rows: FAKE_ROWS };
-                    cx.notify();
-                });
-            })
-            .ok();
-        }));
     }
 }
 

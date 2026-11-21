@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cancel_probe;
 mod connection_bar;
 #[cfg(test)]
 mod fake_driver;
-#[cfg(any(test, feature = "frame-probe"))]
+#[cfg(test)]
 mod fake_result;
 mod main_view;
+mod probe_connect;
 mod query_state;
 mod result_panel;
 mod runtime;
@@ -20,7 +22,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
+use crate::cancel_probe::CANCEL_PROBE_ENV;
 use crate::main_view::{MainView, Probes};
+use crate::probe_connect::{PROBE_CONNECT_ENV, PROBE_PASSWORD_ENV, parse_probe_target};
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
 const WINDOW_TITLE: &str = "DA-DB";
@@ -41,6 +45,11 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
     let probes = Probes {
         startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
+        connect: std::env::var(PROBE_CONNECT_ENV).ok().and_then(|target| {
+            let password = std::env::var(PROBE_PASSWORD_ENV).unwrap_or_default();
+            parse_probe_target(&target, &password)
+        }),
+        cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
         #[cfg(feature = "frame-probe")]
         scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {
             let size = scroll_probe::window_size(

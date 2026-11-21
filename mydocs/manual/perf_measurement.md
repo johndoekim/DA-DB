@@ -7,7 +7,7 @@ last_verified: 2026-11-21
 
 # 성능 측정
 
-콜드 스타트, 대기 메모리, 바이너리 크기, 스크롤 프레임 시간을 재는 방법이다. 측정 방법을 이렇게 정한 이유는 [Task #6 수행계획서 3.3절](../plans/task_6.md#33-측정-방법)(콜드 스타트, 메모리)과 [Task #7 수행계획서 3.1절](../plans/task_7.md#31-프레임-시간-gpui-프로파일러의-프레임-작업-시간)(스크롤)에 있다.
+콜드 스타트, 대기 메모리, 바이너리 크기, 스크롤 프레임 시간, 쿼리 취소를 재는 방법이다. 한글 입력 자동 확인도 여기에 적는다. 측정 방법을 이렇게 정한 이유는 [Task #6 수행계획서 3.3절](../plans/task_6.md#33-측정-방법)(콜드 스타트, 메모리)과 [Task #7 수행계획서 3.1절](../plans/task_7.md#31-프레임-시간-gpui-프로파일러의-프레임-작업-시간)(스크롤)에 있다.
 
 ## 1. 언제 재는가
 
@@ -18,8 +18,19 @@ last_verified: 2026-11-21
 | 콜드 스타트 | 1초 미만 | 10회 중앙값 |
 | 대기 메모리 | 150MB 미만 | Private Bytes 5회 중앙값 |
 | 10만 행 스크롤 | 프레임 작업 시간 16.7ms 이하 | 창 1280×800과 2560×1440 각각 5회, S1·S2의 모든 프레임 |
+| 쿼리 취소 | 다음 프레임에 UI가 취소 상태, 1초 안에 서버 쿼리 멈춤, 연결 유지 | 5회 모두 |
 
-쿼리 취소는 DB 연결이 생긴 뒤에 잴 방법을 정한다.
+**측정 모드 연결과 테스트 컨테이너**: 대기 메모리(연결한 상태), 스크롤(실제 데이터), 쿼리 취소는 앱이 PostgreSQL에 스스로 연결해서 잰다.
+- 앱은 환경변수 `DADB_PROBE_CONNECT`(`사용자@호스트:포트/DB`)와 `DADB_PROBE_PASSWORD`가 있으면 연결 입력란을 채우고 바로 연결한다. 스크립트가 `-Connect`와 `-Password`로 넣는다. 값은 출력하지 않고 결과 파일에도 쓰지 않는다.
+- 측정에는 테스트 컨테이너만 쓴다. 운영 DB에 붙이지 않는다(이 앱에는 아직 안전 장치가 없다).
+
+```powershell
+docker run -d --name dadb-measure -e POSTGRES_PASSWORD=<테스트 비밀번호> -p 55432:5432 postgres:18-alpine
+# 측정이 끝나면
+docker rm -f dadb-measure
+```
+
+- 측정 결과 파일과 캡처는 `target/measure/`에 둔다(저장소 밖, `target`은 git에서 무시된다).
 
 ## 2. 측정 조건
 
@@ -52,8 +63,11 @@ pwsh scripts/measure_startup.ps1 -Warmup 0 -Runs 1
 ## 4. 대기 메모리
 
 ```powershell
-pwsh scripts/measure_memory.ps1
+pwsh scripts/measure_memory.ps1                       # 연결하지 않은 상태(참고)
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 ```
+
+판정은 연결한 상태로 한다(로드맵 합격 기준: PostgreSQL에 연결하고 결과가 없는 상태). 값을 읽은 뒤 `-Container`의 `pg_stat_activity`에 앱 연결(`application_name='DA-DB'`)이 하나 있는지 확인하고, 아니면 그 회는 무효다. 연결하지 않은 값도 함께 기록한다.
 
 앱을 띄우고 10초 기다린 뒤 값을 읽고 앱을 끝낸다. 5회 반복해 항목마다 중앙값을 낸다. 인자는 `-Runs`(기본 5), `-WaitSeconds`(기본 10), `-Exe`.
 
@@ -81,7 +95,8 @@ pwsh scripts/measure_memory.ps1
 
 ```powershell
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
-pwsh scripts/measure_scroll.ps1
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Window 2560x1440
 ```
 
 - **지표**: 프레임 작업 시간. GPUI 프로파일러(`FrameTiming::work`)가 잰다.
@@ -89,7 +104,7 @@ pwsh scripts/measure_scroll.ps1
   - 함께 기록: 놓친 화면 갱신 수, 그리기 단계(layout, prepaint, paint) 시간
 - **측정용 빌드**: `frame-probe` 기능을 켠 빌드에만 프로파일러와 자동 스크롤 코드가 들어간다. 배포 빌드(`target/release`)와 섞이지 않게 `target/frame-probe`에 따로 만든다. 콜드 스타트와 대기 메모리는 배포 빌드로 잰다.
 - **흐름**
-  1. 앱이 창(기본 논리 1280×800)을 열고 가짜 결과 10만 행 × 20열을 받는다.
+  1. 앱이 창(기본 논리 1280×800)을 열고 측정 모드 연결로 PostgreSQL에 연결해 측정 쿼리(`scroll_probe.rs`의 `SCROLL_SQL`, 10만 행 × 20열)의 결과를 끝까지 받는다. #7까지는 가짜 결과였다.
   2. 다 받으면 결과 파일에 `loaded` 줄을 쓰고 2초 기다린다. 스크립트가 이때 메모리를 읽는다(10만 행 적재 후 메모리, 목표 없음).
   3. 시나리오를 돌리고 프레임 기록을 쓴 뒤 종료한다.
 
@@ -100,19 +115,41 @@ pwsh scripts/measure_scroll.ps1
   | S3 | 맨 끝과 맨 앞을 20번 오간다 | 참고 |
 
 - **판정**: 창 1280×800(기본)과 2560×1440(`-Window 2560x1440`) 각각 5회 모두에서 S1·S2의 모든 프레임 작업 시간이 16.7ms 이하이면 통과다. 큰 창은 보이는 셀이 4배 넘게 많아 더 무겁다([Task #7 수행계획서](../plans/task_7.md) 8절).
-  - 창이 비활성이었거나 S1·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
+  - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S1·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
   - 무효인 회가 있으면 "판정 불가"로 끝난다.
 - **조건**: PC 잠금 해제, 측정 창 활성(도는 동안 다른 창을 누르지 않는다), AC 전원. GPUI는 비활성 창이나 저전력 상태에서 프레임을 늦춘다. 한 회에 몇 분 걸린다.
-- **인자**: `-Runs`(기본 5), `-TimeoutSeconds`(기본 600), `-Window`(예: `2560x1440`, 비우면 1280x800), `-Exe`(기본 `target/frame-probe/release/dadb-app.exe`)
+- **인자**: `-Connect`(필수), `-Password`, `-Runs`(기본 5), `-TimeoutSeconds`(기본 600), `-Window`(예: `2560x1440`, 비우면 1280x800. 형식을 검사한다), `-Exe`(기본 `target/frame-probe/release/dadb-app.exe`)
+- **결과 파일 보관**: `target/measure/scroll-<창>-<시각>-<회>.txt`
 - **결과 파일 형식** (앱과 스크립트의 약속)
 
   ```
   loaded <적재에 걸린 ms>
-  # frame-probe v1 window=<가로>x<세로> refresh_hz=<수|-> active=<true|false> rows=<행 수>
+  # frame-probe v2 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수>
   S1	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>
   ...
   done
   ```
+
+## 6.1 쿼리 취소
+
+```powershell
+cargo build --release -p dadb-app
+pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
+```
+
+- 앱을 취소 측정 모드(`DADB_CANCEL_PROBE`, 결과 파일 경로)로 띄운다. 앱은 연결해 `SELECT pg_sleep(60)`을 실행하고, 실행 중이 된 지 1초 뒤 취소 버튼과 같은 처리를 부른다. 그 시각, 바로 다음 프레임의 시각과 상태 줄, "취소됨"이 된 시각을 쓰고 2초 뒤 끝낸다.
+- 스크립트는 컨테이너 안의 `psql \watch`로 앱 연결의 pid와 state를 20ms마다 읽고, 줄을 받은 시각을 붙인다. 취소 뒤 처음으로 `active`가 아닌 줄의 시각을 서버가 멈춘 시각으로 본다. 확인 간격만큼 실제보다 길게 나온다.
+- 판정: 5회 모두 (1) 취소 다음 프레임의 상태 줄이 취소 상태("취소 중…" 또는 "취소됨"), (2) 서버 멈춤 1초 미만, (3) 같은 pid가 취소 뒤에도 남음(연결 유지).
+- 결과 파일 형식: 줄마다 `이름<탭>Unix 밀리초<탭>설명`. 이름은 `cancel_clicked`, `first_frame_after`(설명은 그 프레임의 상태 줄), `cancelled`, 마지막 줄 `done`(실패하면 `error`).
+
+## 6.2 한글 입력 자동 확인
+
+```powershell
+cargo build --release -p dadb-app
+pwsh scripts/check_ime.ps1
+```
+
+[IME 체크리스트](ime_checklist.md) 1~5번을 Windows Microsoft IME로 확인한다. 방식은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 2절과 같다. 대상, 케이스, 안전장치는 스크립트 머리말에 있다. 결과와 캡처는 `target/measure/ime-<시각>/`에 둔다. 캡처는 저장소에 넣지 않는다(앱 창 주변이 함께 찍힐 수 있다).
 
 ## 7. 기기 사양 수집
 
@@ -144,3 +181,5 @@ Get-PhysicalDisk | ForEach-Object { "저장장치: $($_.FriendlyName) ($($_.Medi
 | 스크롤 S1·S2 작업 시간 | 중앙값 / 99% / 최대 ms, 16.7ms 초과 프레임 수, 판정 |
 | 화면 갱신 주기, 측정 창 크기 | Hz, 논리 픽셀 |
 | 10만 행 적재 | 적재 시간 ms, 적재 후 Private Bytes MB |
+| 쿼리 취소 | 다음 프레임 ms와 문구, 서버 멈춤 최대·중앙값 ms, 연결 유지, 판정 |
+| 한글 입력 | 대상 × 케이스 통과 수, 캡처로 본 1·5번 판정 |

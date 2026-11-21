@@ -1,0 +1,255 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+한글(IME) 체크리스트 1~5번을 Windows Microsoft IME로 자동 확인한다(mydocs/manual/ime_checklist.md).
+
+.DESCRIPTION
+release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
+입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
+
+대상 입력란(접근성 이름): SQL 에디터, 호스트, 사용자, DB. 비밀번호 입력란은 한글 조합을 받지 않는 것이 정상이라 뺀다.
+
+케이스(Task #6 2단계 보고서 3.3절과 같다. C9는 Task #9에서 더했다)
+  C1 gks → 캡처 → r → 캡처 → mf → 스페이스            기대: '한글 '
+  C2 gksrmf 스페이스 dlqfur 스페이스                     기대: '한글 입력 '
+  C3 gksrmf 엔터                                          기대: 에디터 '한글' + 줄바꿈, 한 줄 입력란 '한글'
+  C4~C6 gksrmf 뒤 , ; '                                  기대: '한글,' '한글;' "한글'"
+  C7 영문·한글을 한/영 키로 6번 오가며                   기대: "SELECT '한글 입력 테스트', 이름 FROM 사용자;"
+  C8 gks → 한자 키 → 캡처 → 1                           기대: 한자 한 글자
+  C9 (에디터만) gksrmf 조합 중에 Ctrl+Enter              기대: 에디터 '한글'(마지막 글자가 사라지지 않음), 실행 요청이 가서
+                                                          상태 줄이 '먼저 연결한다'(연결하지 않은 상태)
+
+안전장치
+- 시작 전에 사용자 입력이 3초 동안 없을 때까지 기다린다(최대 2분).
+- 키를 하나 보내기 직전마다 앱 창이 맨 앞인지 확인하고, 아니면 아무 키도 보내지 않고 멈춘다.
+- 앱 창을 맨 앞으로 가져올 때 Windows의 포그라운드 잠금을 피하려고 Alt 키를 한 번 보낸다(글자를 만들지 않는다).
+
+결과와 캡처는 target/measure/ime-<시각>/에 둔다. 캡처에는 앱 창 주변이 함께 찍힐 수 있어 저장소에 넣지 않는다.
+
+.EXAMPLE
+cargo build --release -p dadb-app
+pwsh scripts/check_ime.ps1
+#>
+param(
+  [string]$Exe = 'target/release/dadb-app.exe',
+  [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
+  # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
+  [string[]]$Targets = @('SQL 에디터', '호스트', '사용자', 'DB')
+)
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+$outDir = Join-Path $repoRoot ("target/measure/ime-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Force $outDir | Out-Null
+
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Keys {
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public InputUnion u; }
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    const uint KEYEVENTF_KEYUP = 2;
+    public static void Key(ushort vk, bool up) {
+        var inputs = new INPUT[1];
+        inputs[0].type = 1;
+        inputs[0].u.ki.wVk = vk;
+        inputs[0].u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
+        inputs[0].u.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+    }
+    public static uint IdleMs() {
+        var info = new LASTINPUTINFO();
+        info.cbSize = (uint)Marshal.SizeOf(info);
+        GetLastInputInfo(ref info);
+        return (uint)Environment.TickCount - info.dwTime;
+    }
+    // IME 변환 모드. 1번 비트가 서면 한글 모드다. IME 창이 없으면 -1.
+    public static int ImeMode(IntPtr hwnd) {
+        var ime = ImmGetDefaultIMEWnd(hwnd);
+        if (ime == IntPtr.Zero) return -1;
+        return (int)SendMessage(ime, 0x283, (IntPtr)1, IntPtr.Zero);
+    }
+}
+'@
+
+$VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19
+  A = 0x41; COMMA = 0xBC; SEMICOLON = 0xBA; QUOTE = 0xDE; DIGIT1 = 0x31 }
+
+function Wait-Idle {
+  $deadline = (Get-Date).AddMinutes(2)
+  while ([Keys]::IdleMs() -lt 3000) {
+    if ((Get-Date) -gt $deadline) { throw '2분 동안 사용자 입력이 멈추지 않았다' }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+function Assert-Front {
+  if ([Keys]::GetForegroundWindow() -ne $script:hwnd) { throw '앱 창이 맨 앞이 아니다. 키를 보내지 않고 멈춘다' }
+}
+
+function Send-Vk([int]$vk, [int[]]$mods = @()) {
+  Assert-Front
+  foreach ($m in $mods) { [Keys]::Key($m, $false) }
+  [Keys]::Key($vk, $false); [Keys]::Key($vk, $true)
+  foreach ($m in ($mods | Sort-Object -Descending)) { [Keys]::Key($m, $true) }
+  Start-Sleep -Milliseconds $KeyDelayMs
+}
+
+# 글쇠 문자열을 친다. 영문 대문자와 기호는 Shift를 함께 누른다. 지금 IME 모드(한/영)대로 들어간다.
+function Send-Text([string]$text) {
+  foreach ($ch in $text.ToCharArray()) {
+    switch -CaseSensitive -Regex ([string]$ch) {
+      '^[a-z]$' { Send-Vk ([int][char]([string]$ch).ToUpper()) ; break }
+      '^[A-Z]$' { Send-Vk ([int][char]$ch) @($VK.SHIFT); break }
+      '^[0-9]$' { Send-Vk ([int][char]$ch); break }
+      '^ $' { Send-Vk $VK.SPACE; break }
+      '^,$' { Send-Vk $VK.COMMA; break }
+      '^;$' { Send-Vk $VK.SEMICOLON; break }
+      "^'$" { Send-Vk $VK.QUOTE; break }
+      default { throw "보낼 수 없는 글자: $ch" }
+    }
+  }
+}
+
+function Set-Hangul([bool]$on) {
+  $mode = [Keys]::ImeMode($script:hwnd)
+  if ($mode -lt 0) { throw 'IME 상태를 읽지 못했다' }
+  if ((($mode -band 1) -eq 1) -ne $on) { Send-Vk $VK.HANGUL; Start-Sleep -Milliseconds 150 }
+  $mode = [Keys]::ImeMode($script:hwnd)
+  if ((($mode -band 1) -eq 1) -ne $on) { throw "한/영 상태를 맞추지 못했다(모드 $mode)" }
+}
+
+function Find-Named([string]$name) {
+  $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+  $script:root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
+function Get-Value($element) {
+  $pattern = $null
+  if ($element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { return $pattern.Current.Value }
+  return $null
+}
+
+function Save-Capture([string]$name) {
+  $rect = [Keys+RECT]::new()
+  [void][Keys]::GetWindowRect($script:hwnd, [ref]$rect)
+  # 후보창이 창 밖으로 나올 수 있어 아래쪽을 넉넉히 찍는다.
+  $w = $rect.Right - $rect.Left; $h = [math]::Min($rect.Bottom - $rect.Top + 200, 3000)
+  $bmp = [Drawing.Bitmap]::new($w, $h)
+  $g = [Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
+  $path = Join-Path $outDir "$name.png"
+  $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose(); $bmp.Dispose()
+  return $path
+}
+
+function Clear-Target($element) {
+  $element.SetFocus()
+  Start-Sleep -Milliseconds 150
+  Send-Vk $VK.A @($VK.CONTROL)
+  Send-Vk $VK.BACK
+  Start-Sleep -Milliseconds 150
+  $value = Get-Value $element
+  if ($value) { throw "입력란을 비우지 못했다: '$value'" }
+}
+
+# 케이스 하나를 돌리고 값을 읽어 기대값과 비교한다.
+function Invoke-Case([string]$target, [string]$case, [scriptblock]$keys, [scriptblock]$check) {
+  $element = Find-Named $target
+  if (-not $element) { throw "입력란을 찾지 못했다: $target" }
+  Clear-Target $element
+  & $keys
+  Start-Sleep -Milliseconds 400
+  $value = Get-Value $element
+  $ok = & $check $value
+  $shown = ($value ?? '') -replace "`r", '\r' -replace "`n", '\n'
+  $line = "{0} {1}: {2} '{3}'" -f $target, $case, $(if ($ok) { '통과' } else { '실패' }), $shown
+  $line | Out-Host
+  $script:report += $line
+  if (-not $ok) { $script:failed++ }
+}
+
+# ---- 앱 띄우기
+Wait-Idle
+$psi = [Diagnostics.ProcessStartInfo]::new($exePath)
+$psi.UseShellExecute = $false
+foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD') {
+  $psi.Environment.Remove($name) | Out-Null
+}
+$proc = [Diagnostics.Process]::Start($psi)
+$script:report = @()
+$script:failed = 0
+try {
+  $deadline = (Get-Date).AddSeconds(20)
+  while ($proc.MainWindowHandle -eq [IntPtr]::Zero) {
+    if ((Get-Date) -gt $deadline) { throw '앱 창이 뜨지 않았다' }
+    Start-Sleep -Milliseconds 200
+    $proc.Refresh()
+  }
+  $script:hwnd = $proc.MainWindowHandle
+  [Keys]::Key($VK.MENU, $false); [Keys]::Key($VK.MENU, $true)
+  [void][Keys]::SetForegroundWindow($script:hwnd)
+  Start-Sleep -Milliseconds 800
+  $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
+  "IME 모드(시작): $([Keys]::ImeMode($script:hwnd))" | Out-Host
+
+  foreach ($target in $Targets) {
+    $isEditor = $target -eq 'SQL 에디터'
+    Invoke-Case $target 'C1' {
+      Set-Hangul $true
+      Send-Text 'gks'; [void](Save-Capture "$target-C1-gks")
+      Send-Text 'r'; [void](Save-Capture "$target-C1-gksr")
+      Send-Text 'mf'; Send-Vk $VK.SPACE
+    } { param($v) $v -eq '한글 ' }
+    Invoke-Case $target 'C2' { Set-Hangul $true; Send-Text 'gksrmf dlqfur ' } { param($v) $v -eq '한글 입력 ' }
+    Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
+      param($v) if ($isEditor) { $v -replace "`r", '' -eq "한글`n" } else { $v -eq '한글' }
+    }
+    Invoke-Case $target 'C4' { Set-Hangul $true; Send-Text 'gksrmf,' } { param($v) $v -eq '한글,' }
+    Invoke-Case $target 'C5' { Set-Hangul $true; Send-Text 'gksrmf;' } { param($v) $v -eq '한글;' }
+    Invoke-Case $target 'C6' { Set-Hangul $true; Send-Text "gksrmf'" } { param($v) $v -eq "한글'" }
+    Invoke-Case $target 'C7' {
+      Set-Hangul $false; Send-Text "SELECT '"
+      Send-Vk $VK.HANGUL; Send-Text 'gksrmf dlqfur xptmxm'
+      Send-Vk $VK.HANGUL; Send-Text "', "
+      Send-Vk $VK.HANGUL; Send-Text 'dlfma'
+      Send-Vk $VK.HANGUL; Send-Text ' FROM '
+      Send-Vk $VK.HANGUL; Send-Text 'tkdydwk'
+      Send-Vk $VK.HANGUL; Send-Text ';'
+    } { param($v) $v -eq "SELECT '한글 입력 테스트', 이름 FROM 사용자;" }
+    Invoke-Case $target 'C8' {
+      Set-Hangul $true; Send-Text 'gks'; Send-Vk $VK.HANJA
+      Start-Sleep -Milliseconds 400; [void](Save-Capture "$target-C8-hanja")
+      Send-Vk $VK.DIGIT1
+    } { param($v) $v -match '^\p{IsCJKUnifiedIdeographs}$' }
+    if ($isEditor) {
+      Invoke-Case $target 'C9' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk 0x0D @($VK.CONTROL) } {
+        param($v) ($v -eq '한글') -and [bool](Find-Named '먼저 연결한다')
+      }
+    }
+  }
+}
+finally {
+  if (-not $proc.HasExited) { $proc.Kill() }
+}
+$script:report | Set-Content (Join-Path $outDir 'result.txt') -Encoding utf8
+''
+"결과와 캡처: $outDir"
+"판정(값 비교 케이스): " + $(if ($script:failed -eq 0) { '모두 통과' } else { "실패 $($script:failed)건" })
+'조합 표시(체크리스트 1번)와 후보창 위치(5번)는 캡처(*-C1-*.png, *-C8-*.png)를 보고 판정한다.'
