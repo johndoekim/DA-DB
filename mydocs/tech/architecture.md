@@ -24,24 +24,66 @@ crates/
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 세 종류 모두 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
-## Driver trait 초안
+## Driver trait
+
+`dadb-core`의 trait이다(#8에서 정했다). 정한 이유와 검토한 안은 [Task #8 수행계획서](../plans/task_8.md) 3.2~3.4절과 4절에 있다.
 
 ```rust
-// dyn으로 쓰려면 async-trait(또는 trait-variant)가 필요하다
 #[async_trait::async_trait]
 pub trait Driver: Send + Sync {
     fn id(&self) -> &'static str;
-    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>, DriverError>;
+    async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
 }
 
 #[async_trait::async_trait]
 pub trait Connection: Send {
-    async fn execute(&mut self, sql: &str) -> Result<ResultStream, DriverError>;
-    async fn cancel(&self) -> Result<(), DriverError>;
-    async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DriverError>;
-    async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DriverError>;
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+}
+
+pub enum Execution<'c> {
+    Rows(Box<dyn ResultStream + 'c>),        // 열이 있는 결과
+    Command { rows_affected: Option<u64> },  // 열이 없는 결과(UPDATE, CREATE 등)
+}
+
+#[async_trait::async_trait]
+pub trait ResultStream: Send {
+    fn columns(&self) -> &Arc<[ColumnInfo]>;
+    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError>;
+}
+
+#[async_trait::async_trait]
+pub trait CancelHandle: Send + Sync {
+    async fn cancel(&self) -> Result<(), CancelError>;
 }
 ```
+
+- **취소 핸들은 연결과 따로 있다.** 결과 스트림이 연결을 `&mut`로 빌리는 동안에도 다른 작업(화면이 보낸 취소)이 불러야 하기 때문이다. 실행하기 전에 받아 둔다.
+- **결과 스트림은 연결을 빌린다.** 다 받지 않은 결과가 있는 연결에서는 다음 쿼리를 실행할 수 없다. 컴파일러가 막는다.
+- **묶음 크기는 부르는 쪽이 정한다.** `next_chunk`는 `max_rows`행(0이면 1)이 모이거나 결과가 끝나면 돌려준다. 끝난 뒤와 에러를 돌려준 뒤에는 `None`이다.
+- **열이 없는 문장**은 끝까지 실행한 뒤 `Command`로 영향받은 행 수만 돌려준다. 열 0개인 `ResultChunk`는 만들지 않는다.
+- **오래 걸리는 쿼리는 `execute`에서도 기다릴 수 있다.** PostgreSQL 서버는 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보낸다. 그래서 `SELECT pg_sleep(60)`은 `execute`가 60초를 기다리고, 작은 행을 천천히 내는 쿼리는 첫 행이 일찍 만들어져도 문장이 끝날 때 한꺼번에 온다. 클라이언트 쪽에서 "받아 둔 행을 먼저 보여 주기"로는 첫 화면을 앞당길 수 없다. 화면은 `execute`를 부른 때부터 실행 중으로 보여야 하고, 취소 핸들은 `execute`와 `next_chunk` 어느 쪽을 기다리든 쓸 수 있다.
+- **결과를 다 받지 않고 버리면** PostgreSQL 드라이버는 남은 행을 받아서 버린다. 그동안 같은 연결의 다음 쿼리는 기다린다. 큰 결과를 버릴 때 먼저 취소할지는 #9에서 화면 흐름과 함께 정한다.
+- **취소 요청은 경합한다.** 서버는 취소가 성공했는지 알려 주지 않는다. 쿼리가 막 끝난 뒤 도착한 취소는 무시되고, 그사이 다음 쿼리가 시작됐다면 그 쿼리가 멈출 수 있다. 화면은 실행 중일 때만 취소를 보낸다.
+- 드라이버 구현은 tokio 런타임 안에서 부른다.
+- 한 번에 문장 하나를 실행한다. 여러 문장은 서버 에러다.
+- 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
+
+**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+
+**에러**: 상황별 enum으로 나눈다([Rust 코딩 지침](../manual/rust_style.md) 3절). 드라이버의 원인 에러는 `BoxError`로 담는다.
+
+| enum | 갈래 | 뜻 |
+|---|---|---|
+| `ConnectError` | `Unreachable(BoxError)` | 서버에 닿지 못함(주소, 포트, 시간 초과) |
+| | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
+| `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
+| | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
+| | `ConnectionLost(BoxError)` | 연결이 끊김 |
+| | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답(예: `COPY`) |
+| `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
+
+`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터)을 담는다.
 
 ## 결과 타입
 
@@ -52,10 +94,10 @@ pub trait Connection: Send {
 | 변형 | 담는 것 |
 |---|---|
 | `Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)` | 기본 값. `i64`에 안 들어가는 정수(MySQL 부호 없는 64비트 등)는 `Decimal`로 넣는다 |
-| `Decimal(Box<str>)` | 정밀도를 지키려고 DB가 준 문자열 그대로 |
+| `Decimal(Box<str>)` | 정밀도를 지키려고 문자열로 둔다. DB의 출력 형식과 같은 문자열이다(PostgreSQL 드라이버는 바이너리에서 만든다) |
 | `Text(Box<str>)`, `Json(Box<str>)`, `Bytes(Box<[u8]>)`, `Uuid([u8; 16])` | 문자열, JSON 문서, 바이트열, UUID |
 | `Date`, `Time`, `Timestamp`, `TimestampTz` | 직접 정의한 newtype. 아래 표 |
-| `Other(Box<str>)` | 따로 다루지 않는 타입(interval, 배열, timetz 등)을 DB가 준 문자열 그대로. 다루는 DB가 늘 때 변형을 더한다 |
+| `Other(Box<str>)` | 따로 다루지 않는 타입(interval, 배열, timetz 등)의 표시 문자열. 드라이버가 만든다. 바이너리로 받는 드라이버는 DB가 만든 문자열을 얻을 수 없어서, PostgreSQL 드라이버는 `(interval)`처럼 타입 이름을 넣는다. 다루는 타입이 늘 때 변형을 더한다 |
 
 | 날짜·시간 타입 | 표현 | 표시 형식 |
 |---|---|---|
@@ -71,8 +113,28 @@ pub trait Connection: Send {
 - 길이가 정해지지 않은 값(문자열, 소수, JSON, 바이트)은 `max_chars`글자에서 자르고 `…`를 붙인다.
 - 제어 문자는 공백 하나로 바꾼다. 바이트는 `\x0102...` 형식이다.
 
-**`ColumnInfo`**: 열 이름과 DB 타입 이름.
+**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다.
 
 **`ResultChunk`**: 결과 행 몇백~천 개를 행 우선으로 펼친 `Vec<Value>` 하나와 열 수. 묶음마다 할당이 한 번이다. 열 수가 0이거나 값 개수가 열 수의 배수가 아니면 만들 수 없다(`ResultError`).
 
-**`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 스트리밍 단위(`ResultStream`)는 P0-3(#8)에서 Driver trait과 함께 정한다.
+**`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 드라이버의 `ResultStream`이 넘긴 묶음을 여기에 붙인다.
+
+## PostgreSQL 드라이버의 타입 대응
+
+`dadb-driver-postgres`는 `tokio-postgres`로 결과를 바이너리 형식으로 받아 `Value`로 바꾼다(#8). 바꾸는 함수는 I/O가 없는 순수 함수이고, 실제 서버의 `::text` 출력과 표시 문자열이 같은지 통합 테스트로 확인한다.
+
+| PostgreSQL 타입 | `Value` | `ColumnKind` | 비고 |
+|---|---|---|---|
+| `bool` | `Bool` | `Bool` | |
+| `int2`, `int4`, `int8`, `oid` | `Int` | `Int` | |
+| `float4`, `float8` | `Float` | `Float` | `float4`는 가장 짧은 십진 표기를 지킨다(`0.1`이 `0.10000000149011612`로 보이지 않게) |
+| `numeric` | `Decimal` | `Decimal` | PostgreSQL 출력과 같은 문자열. `NaN`, `Infinity`, `-Infinity` 포함 |
+| `text`, `varchar`, `bpchar`, `name`, `"char"`, `xml`, `unknown`, `citext`, enum | `Text` | `Text` | `bpchar`는 뒤 공백을 그대로 둔다 |
+| `json`, `jsonb` | `Json` | `Json` | `jsonb`는 앞의 버전 바이트를 뺀다 |
+| `bytea` | `Bytes` | `Bytes` | |
+| `uuid` | `Uuid` | `Uuid` | |
+| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other` |
+| `void` | 빈 `Text` | `Text` | `pg_sleep` 결과. psql도 빈칸으로 보여 준다 |
+| 그 밖(interval, timetz, 배열, inet, money, 범위·복합 타입 등) | `Other` | `Other` | `(interval)`, `(_int4)`처럼 타입 이름만 보여 준다. Phase 1에서 넓힌다 |
+
+서버는 도메인 타입 열을 바탕 타입으로 알려 준다. 그래서 도메인 열의 DB 타입 이름은 바탕 타입 이름(예: `int4`)이다.

@@ -1,0 +1,211 @@
+#[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{
+    CHUNK_ROWS, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
+    wait_until,
+};
+use dadb_core::{ColumnKind, Execution, QueryError, Value};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn syntax_error_reports_sqlstate_and_position() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let result = conn.execute("SELEC 1").await;
+
+    let Err(QueryError::Server(err)) = result else {
+        panic!("문법 오류는 서버 에러여야 한다: {result:?}");
+    };
+    assert_eq!(&*err.sqlstate, "42601");
+    assert_eq!(err.position, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multiple_statements_are_a_server_error() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let result = conn.execute("SELECT 1; SELECT 2").await;
+
+    let Err(QueryError::Server(err)) = result else {
+        panic!("여러 문장은 서버 에러여야 한다: {result:?}");
+    };
+    assert_eq!(&*err.sqlstate, "42601");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_report_rows_affected() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        command(&mut *conn, "CREATE TEMP TABLE t (x int4)").await,
+        Some(0)
+    );
+    assert_eq!(
+        command(&mut *conn, "INSERT INTO t SELECT generate_series(1, 3)").await,
+        Some(3)
+    );
+    assert_eq!(
+        command(&mut *conn, "UPDATE t SET x = x + 1 WHERE x > 1").await,
+        Some(2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_column_select_is_a_command() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        command(&mut *conn, "SELECT FROM generate_series(1, 3)").await,
+        Some(3)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_result_has_columns_and_no_chunks() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let Execution::Rows(mut stream) = conn
+        .execute("SELECT 1::int4 AS a WHERE false")
+        .await
+        .unwrap()
+    else {
+        panic!("열이 있는 결과여야 한다");
+    };
+
+    let columns = stream.columns().clone();
+    assert_eq!(columns.len(), 1);
+    assert_eq!(
+        (&*columns[0].name, &*columns[0].db_type, columns[0].kind),
+        ("a", "int4", ColumnKind::Int)
+    );
+    assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn next_chunk_edge_cases() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("SELECT generate_series(1, 3)::int4")
+            .await
+            .unwrap()
+        else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        let first = stream.next_chunk(0).await.unwrap().unwrap();
+        assert_eq!(first.row_count(), 1);
+        let rest = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        assert_eq!(rest.row_count(), 2);
+        assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+        assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+    }
+
+    let Execution::Rows(mut stream) = conn
+        .execute("SELECT 1 / (g - 2) FROM generate_series(1, 3) g")
+        .await
+        .unwrap()
+    else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    let failed = stream.next_chunk(CHUNK_ROWS).await;
+    let Err(QueryError::Server(err)) = failed else {
+        panic!("0으로 나누기는 서버 에러여야 한다: {failed:?}");
+    };
+    assert_eq!(&*err.sqlstate, "22012");
+    assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_report_name_type_and_kind() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '1 day'::interval AS c";
+
+    {
+        let Execution::Rows(stream) = conn.execute(sql).await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        let columns: Vec<_> = stream
+            .columns()
+            .iter()
+            .map(|c| (c.name.to_string(), c.db_type.to_string(), c.kind))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                ("a".into(), "int8".into(), ColumnKind::Int),
+                ("b".into(), "text".into(), ColumnKind::Text),
+                ("c".into(), "interval".into(), ColumnKind::Other),
+            ]
+        );
+    }
+
+    assert_eq!(
+        all_rows(&mut *conn, sql).await,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("x".into()),
+            Value::Other("(interval)".into()),
+        ]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connection_loss_is_reported() {
+    let (_pg, config) = start_postgres().await;
+    let observer = observer(&config).await;
+    let mut conn = connect(&config).await;
+    let pid = backend_pid(&mut *conn).await;
+
+    observer
+        .execute(
+            "SELECT pg_terminate_backend($1)",
+            &[&i32::try_from(pid).unwrap()],
+        )
+        .await
+        .unwrap();
+    wait_until(&observer, pid, |a| a.is_none(), Duration::from_secs(5))
+        .await
+        .expect("끊긴 백엔드가 사라져야 한다");
+
+    let result = conn.execute("SELECT 1").await;
+
+    assert!(
+        matches!(result, Err(QueryError::ConnectionLost(_))),
+        "{result:?}"
+    );
+}
+
+/// 서버는 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보낸다. 작은 행을 천천히 내는 쿼리는
+/// 첫 행이 일찍 만들어져도 문장이 끝날 때 한꺼번에 온다.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_slow_rows_arrive_when_the_statement_ends() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let start = Instant::now();
+    let chunk = first_chunk(
+        &mut *conn,
+        "SELECT g, pg_sleep(0.3) FROM generate_series(1, 5) g",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 첫 행은 0.3초에 만들어지지만, 다섯 행이 모두 끝난 1.5초 뒤에 한꺼번에 온다.
+    assert!(
+        start.elapsed() >= Duration::from_millis(1_400),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(chunk.row_count(), 5);
+}

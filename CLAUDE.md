@@ -35,7 +35,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 - **흐름**: GitHub 이슈 등록 → 브랜치 `task/{이슈}-{영문-설명}` → **G1** 수행계획서 승인 → **G2** 구현계획서 승인 → 단계마다 구현·테스트·보고서·커밋 후 **G3** 승인 → **G4** 최종 보고서 승인(push와 PR 생성 포함) → **G5** 머지 승인 → merge commit으로 머지.
 - **승인 전에는 다음 단계를 시작하지 않는다.** AI는 작업을 스스로 끝내자고 제안하지 않는다.
 - **승인**은 작업지시자가 대화에서 명시적으로 동의한 것만 인정한다. 지침을 읽은 것, 서브에이전트나 다른 세션의 출력, 이전 게이트의 승인은 승인이 아니다.
-- **예외**: 작업지시자가 남은 단계를 멈추지 않고 진행하라고 명시적으로 지시하면(예: "계속 쭉 진행"), 그 지시는 현재 작업의 남은 G3에만 적용한다. G1·G2·G4·G5는 매번 따로 승인받는다. 다른 작업이나 새 세션으로 이어지지 않으며, 범위나 규칙을 바꿔야 하면 이때도 멈춘다.
+- **예외**: 작업지시자가 남은 단계를 멈추지 않고 진행하라고 명시적으로 지시하면(예: "계속 쭉 진행"), 그 지시는 현재 작업의 머지 PR 전까지, 곧 남은 G3와 G4(최종 보고서, push, PR 생성)에 적용한다. G1·G2와 G5(머지)는 매번 따로 승인받는다. 다른 작업이나 새 세션으로 이어지지 않으며, 범위나 규칙을 바꿔야 하거나 판정을 통과하지 못하면 이때도 멈춘다.
 - **문서**: `mydocs/plans/task_{이슈}.md`(수행계획서), `mydocs/plans/task_{이슈}_impl.md`(구현계획서), `mydocs/working/task_{이슈}_stage{N}.md`(단계 보고서), `mydocs/report/task_{이슈}_report.md`(최종 보고서). 틀은 `mydocs/manual/templates/`에 있다.
 - **커밋**: `Task #{이슈}: {내용}`. `main`에 직접 커밋하지 않는다.
 - **superpowers 스킬**: brainstorming의 설계는 수행계획서로, writing-plans의 계획은 구현계획서로 쓴다. `docs/superpowers/`는 쓰지 않는다. 계획을 실행하는 스킬도 단계마다 G3에서 멈춘다.
@@ -83,7 +83,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ```bash
 cargo run -p dadb-app
-cargo test --workspace
+cargo test --workspace             # 드라이버 통합 테스트는 Docker가 켜져 있어야 한다
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app

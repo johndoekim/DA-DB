@@ -6,21 +6,58 @@ use std::sync::Arc;
 
 use crate::value::Value;
 
+/// 열의 값이 주로 오는 [`Value`] 변형. DB와 상관없이 화면이 열 너비와 정렬을 정할 때 쓴다.
+///
+/// NULL은 어느 열에서나 [`Value::Null`]로 온다. 특수 값은 다른 변형으로 올 수 있다(예:
+/// PostgreSQL `date` 열의 `infinity`는 [`Value::Other`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// [`Value::Bool`]
+    Bool,
+    /// [`Value::Int`]
+    Int,
+    /// [`Value::Float`]
+    Float,
+    /// [`Value::Decimal`]
+    Decimal,
+    /// [`Value::Text`]
+    Text,
+    /// [`Value::Json`]
+    Json,
+    /// [`Value::Bytes`]
+    Bytes,
+    /// [`Value::Uuid`]
+    Uuid,
+    /// [`Value::Date`]
+    Date,
+    /// [`Value::Time`]
+    Time,
+    /// [`Value::Timestamp`]
+    Timestamp,
+    /// [`Value::TimestampTz`]
+    TimestampTz,
+    /// [`Value::Other`]
+    Other,
+}
+
 /// 결과의 열 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     /// 열 이름.
     pub name: Box<str>,
-    /// DB가 알려 준 타입 이름(예: `int8`, `timestamptz`).
+    /// DB가 알려 준 타입 이름(예: `int8`, `timestamptz`). 머리글에 보여 줄 때 쓴다.
     pub db_type: Box<str>,
+    /// 값 종류. 드라이버가 DB 타입에서 정한다.
+    pub kind: ColumnKind,
 }
 
 impl ColumnInfo {
-    /// 열 이름과 DB 타입 이름으로 만든다.
-    pub fn new(name: impl Into<Box<str>>, db_type: impl Into<Box<str>>) -> Self {
+    /// 열 이름, DB 타입 이름, 값 종류로 만든다.
+    pub fn new(name: impl Into<Box<str>>, db_type: impl Into<Box<str>>, kind: ColumnKind) -> Self {
         Self {
             name: name.into(),
             db_type: db_type.into(),
+            kind,
         }
     }
 }
@@ -172,7 +209,7 @@ impl ResultRows {
 mod tests {
     use std::sync::Arc;
 
-    use super::{ColumnInfo, ResultChunk, ResultError, ResultRows};
+    use super::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
     use crate::value::Value;
 
     fn ints(values: impl IntoIterator<Item = i64>) -> Vec<Value> {
@@ -180,7 +217,10 @@ mod tests {
     }
 
     fn two_columns() -> Arc<[ColumnInfo]> {
-        Arc::from([ColumnInfo::new("a", "int8"), ColumnInfo::new("b", "int8")])
+        Arc::from([
+            ColumnInfo::new("a", "int8", ColumnKind::Int),
+            ColumnInfo::new("b", "int8", ColumnKind::Int),
+        ])
     }
 
     #[test]

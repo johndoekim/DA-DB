@@ -5,34 +5,34 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ColumnInfo, Date, ResultChunk, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{ColumnInfo, ColumnKind, Date, ResultChunk, Time, Timestamp, TimestampTz, Value};
 
 /// 가짜 결과의 행 수.
 pub const FAKE_ROWS: usize = 100_000;
 /// 한 번에 만들어 붙이는 행 수.
 pub const FAKE_CHUNK_ROWS: usize = 1_000;
 
-const COLUMNS: [(&str, &str); 20] = [
-    ("id", "int8"),
-    ("name_ko", "text"),
-    ("name_en", "text"),
-    ("email", "text"),
-    ("is_active", "bool"),
-    ("age", "int4"),
-    ("score", "float8"),
-    ("price", "numeric"),
-    ("birth_date", "date"),
-    ("login_time", "time"),
-    ("created_at", "timestamp"),
-    ("updated_at", "timestamptz"),
-    ("uid", "uuid"),
-    ("payload", "jsonb"),
-    ("avatar", "bytea"),
-    ("memo", "text"),
-    ("wait", "interval"),
-    ("category", "text"),
-    ("ratio", "float8"),
-    ("note_ko", "text"),
+const COLUMNS: [(&str, &str, ColumnKind); 20] = [
+    ("id", "int8", ColumnKind::Int),
+    ("name_ko", "text", ColumnKind::Text),
+    ("name_en", "text", ColumnKind::Text),
+    ("email", "text", ColumnKind::Text),
+    ("is_active", "bool", ColumnKind::Bool),
+    ("age", "int4", ColumnKind::Int),
+    ("score", "float8", ColumnKind::Float),
+    ("price", "numeric", ColumnKind::Decimal),
+    ("birth_date", "date", ColumnKind::Date),
+    ("login_time", "time", ColumnKind::Time),
+    ("created_at", "timestamp", ColumnKind::Timestamp),
+    ("updated_at", "timestamptz", ColumnKind::TimestampTz),
+    ("uid", "uuid", ColumnKind::Uuid),
+    ("payload", "jsonb", ColumnKind::Json),
+    ("avatar", "bytea", ColumnKind::Bytes),
+    ("memo", "text", ColumnKind::Text),
+    ("wait", "interval", ColumnKind::Other),
+    ("category", "text", ColumnKind::Text),
+    ("ratio", "float8", ColumnKind::Float),
+    ("note_ko", "text", ColumnKind::Text),
 ];
 
 const SURNAMES: [&str; 8] = ["김", "이", "박", "최", "정", "강", "조", "윤"];
@@ -63,7 +63,7 @@ const MEMOS: [&str; 3] = [
 pub fn fake_columns() -> Arc<[ColumnInfo]> {
     COLUMNS
         .iter()
-        .map(|&(name, db_type)| ColumnInfo::new(name, db_type))
+        .map(|&(name, db_type, kind)| ColumnInfo::new(name, db_type, kind))
         .collect()
 }
 
