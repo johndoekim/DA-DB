@@ -81,9 +81,17 @@ impl QueryState {
                     fetching: false,
                 }
             }
-            (Self::Streaming { received, .. }, SessionEvent::End { .. }) => {
-                Self::Done { rows: received }
+            // 취소를 보냈어도 결과가 오면 붙인다. 쿼리가 먼저 끝났으면 정상 결과로 끝난다.
+            (Self::Cancelling { run, received }, SessionEvent::Chunk { chunk, .. }) => {
+                Self::Cancelling {
+                    run,
+                    received: received + chunk.row_count(),
+                }
             }
+            (
+                Self::Streaming { received, .. } | Self::Cancelling { received, .. },
+                SessionEvent::End { .. },
+            ) => Self::Done { rows: received },
             (
                 Self::Cancelling { received, .. },
                 SessionEvent::Closed { .. }
@@ -100,8 +108,21 @@ impl QueryState {
                 message: query_error_text(error),
                 position: error_position(error),
             },
-            // 그 밖(취소 중에 온 열·행·끝 포함)은 그대로다.
+            // 그 밖(취소 중에 온 열 포함)은 그대로다.
             (state, _) => state,
+        }
+    }
+
+    /// 세션을 버렸다(다시 연결, 연결 끊김). 지금 실행에는 이벤트가 더 오지 않는다. 세션은 버려질
+    /// 때 취소를 보내므로 취소됨으로 끝낸다.
+    #[must_use]
+    pub fn session_dropped(self) -> Self {
+        match self {
+            Self::Running { .. } => Self::Cancelled { received: 0 },
+            Self::Streaming { received, .. } | Self::Cancelling { received, .. } => {
+                Self::Cancelled { received }
+            }
+            state => state,
         }
     }
 
@@ -479,23 +500,23 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_ignores_chunks_and_ends_cancelled() {
+    fn cancelling_keeps_rows_that_arrive_and_ends_cancelled_on_close() {
         let cancelling = streaming(1_000).request_cancel();
 
         let after_chunk = cancelling.clone().on_event(&SessionEvent::Chunk {
             run: RUN,
             chunk: chunk(1_000),
         });
-        assert_eq!(after_chunk, cancelling);
         assert_eq!(
-            cancelling.clone().on_event(&SessionEvent::End { run: RUN }),
-            cancelling
+            after_chunk,
+            QueryState::Cancelling {
+                run: RUN,
+                received: 2_000
+            }
         );
         assert_eq!(
-            cancelling
-                .clone()
-                .on_event(&SessionEvent::Closed { run: RUN }),
-            QueryState::Cancelled { received: 1_000 }
+            after_chunk.on_event(&SessionEvent::Closed { run: RUN }),
+            QueryState::Cancelled { received: 2_000 }
         );
         assert_eq!(
             cancelling.clone().on_event(&SessionEvent::Failed {
@@ -511,6 +532,44 @@ mod tests {
             }),
             QueryState::Failed { .. }
         ));
+    }
+
+    /// 취소를 보냈어도 쿼리가 먼저 끝났으면 정상 결과로 끝난다(수행계획서 3.6절).
+    #[test]
+    fn cancel_ends_with_result_when_query_finishes_first() {
+        let done = QueryState::Running { run: RUN }
+            .request_cancel()
+            .on_event(&columns())
+            .on_event(&SessionEvent::Chunk {
+                run: RUN,
+                chunk: chunk(10),
+            })
+            .on_event(&SessionEvent::End { run: RUN });
+
+        assert_eq!(done, QueryState::Done { rows: 10 });
+    }
+
+    /// 세션을 버리면(다시 연결, 연결 끊김) 그 실행에는 이벤트가 더 오지 않는다. 세션이 취소를
+    /// 보내므로 취소됨으로 끝낸다.
+    #[test]
+    fn dropping_session_ends_active_run_as_cancelled() {
+        assert_eq!(
+            QueryState::Running { run: RUN }.session_dropped(),
+            QueryState::Cancelled { received: 0 }
+        );
+        assert_eq!(
+            streaming(1_000).session_dropped(),
+            QueryState::Cancelled { received: 1_000 }
+        );
+        assert_eq!(
+            streaming(1_000).request_cancel().session_dropped(),
+            QueryState::Cancelled { received: 1_000 }
+        );
+        assert_eq!(
+            QueryState::Done { rows: 3 }.session_dropped(),
+            QueryState::Done { rows: 3 }
+        );
+        assert_eq!(QueryState::Idle.session_dropped(), QueryState::Idle);
     }
 
     #[test]

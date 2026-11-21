@@ -180,16 +180,26 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let SessionEvent::Failed { run, error } = &event {
-            if let QueryError::Server(server) = error {
-                self.move_cursor_to_error(*run, server.position, window, cx);
+        let lost = matches!(
+            &event,
+            SessionEvent::Failed {
+                error: QueryError::ConnectionLost(_),
+                ..
             }
-            if matches!(error, QueryError::ConnectionLost(_)) {
-                self.disconnect(ConnectionStatus::Disconnected, cx);
-            }
+        );
+        if let SessionEvent::Failed {
+            run,
+            error: QueryError::Server(server),
+        } = &event
+        {
+            self.move_cursor_to_error(*run, server.position, window, cx);
         }
+        // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다.
         self.results
             .update(cx, |results, cx| results.handle_event(event, cx));
+        if lost {
+            self.disconnect(ConnectionStatus::Disconnected, cx);
+        }
     }
 
     /// 서버 에러 위치로 에디터 커서를 옮긴다. 그 실행의 SQL로 위치를 센다.
@@ -218,6 +228,8 @@ impl MainView {
         self.connecting = None;
         self.events = None;
         self.session = None;
+        // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
+        self.results.update(cx, ResultPanel::detach_session);
         self.connection
             .update(cx, |connection, cx| connection.set_status(status, cx));
     }
@@ -267,7 +279,7 @@ mod tests {
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState};
-    use crate::result_panel::FetchMode;
+    use crate::result_panel::{FetchMode, ResultPanel};
 
     /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
     fn open_main_view(
@@ -860,5 +872,60 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "취소가 가야 한다");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// 취소를 눌렀는데 작은 결과가 그 사이 끝나면 "취소 중"에 머물지 않고 정상 결과로 끝난다.
+    #[gpui_kit::test]
+    fn cancel_when_small_result_ends_shows_result(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        type_and_run(cx, handle, &view, "fake rows 10");
+        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Cancelling { .. }
+        ));
+
+        settle(cx, |cx| {
+            !matches!(query_state(cx, &view), QueryState::Cancelling { .. })
+        });
+
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+        assert_eq!(
+            cx.update(|cx| view.read(cx).results.read(cx).row_count(cx)),
+            10
+        );
+        assert!(!cancel_button_shown(cx, handle));
+    }
+
+    /// 실행 중에 다시 연결하면 이전 실행은 취소됨으로 끝나고 취소 버튼이 사라진다.
+    #[gpui_kit::test]
+    fn reconnect_while_running_ends_previous_run(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        let status = connect_with(cx, handle, &view, "pw");
+
+        assert!(matches!(status, ConnectionStatus::Connected { .. }));
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Cancelled { received: 0 }
+        );
+        assert!(!cancel_button_shown(cx, handle));
+    }
+
+    /// 연결이 끊기면 상태 줄에 그 사실이 남는다(세션을 버린 뒤에도 덮이지 않는다).
+    #[gpui_kit::test]
+    fn lost_connection_keeps_error_message(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake lost");
+        settle(cx, |cx| {
+            connection_status(cx, &view) == ConnectionStatus::Disconnected
+        });
+
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("오류: 연결이 끊겼습니다. 다시 연결한다")
+        );
     }
 }

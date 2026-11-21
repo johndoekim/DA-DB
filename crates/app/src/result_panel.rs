@@ -308,6 +308,17 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// 세션을 버렸다(다시 연결, 연결 끊김). 지금 실행에는 이벤트가 더 오지 않으므로 끝낸다.
+    pub fn detach_session(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.state =
+                std::mem::replace(&mut delegate.state, QueryState::Idle).session_dropped();
+            delegate.session = None;
+            cx.notify();
+        });
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
@@ -325,15 +336,19 @@ impl ResultPanel {
             }
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).on_event(&event);
-            // 취소 중에 온 열과 행은 붙이지 않는다.
-            let streaming = matches!(delegate.state, QueryState::Streaming { .. });
+            // 받는 중이거나 취소 중에 온 열과 행은 붙인다. 취소를 보냈어도 쿼리가 먼저 끝나면 정상
+            // 결과로 끝난다.
+            let receiving = matches!(
+                delegate.state,
+                QueryState::Streaming { .. } | QueryState::Cancelling { .. }
+            );
             let mut columns_changed = false;
             match event {
-                SessionEvent::Columns { columns, .. } if streaming => {
+                SessionEvent::Columns { columns, .. } if receiving => {
                     delegate.set_rows(ResultRows::new(columns));
                     columns_changed = true;
                 }
-                SessionEvent::Chunk { chunk, .. } if streaming => {
+                SessionEvent::Chunk { chunk, .. } if receiving => {
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {
