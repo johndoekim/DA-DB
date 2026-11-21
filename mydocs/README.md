@@ -40,7 +40,7 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | 경로 | kind | status | canonical | last_verified |
 |---|---|---|---|---|
 | [문서 지도](README.md) | guide | active | `mydocs/README.md` | 2026-11-21 |
-| [Hyper-Waterfall 작업 절차](manual/hyper_waterfall.md) | canonical | active | `mydocs/manual/hyper_waterfall.md` | 2026-11-20 |
+| [Hyper-Waterfall 작업 절차](manual/hyper_waterfall.md) | canonical | active | `mydocs/manual/hyper_waterfall.md` | 2026-11-21 |
 | [GPUI 작업 시 주의](manual/gpui_guide.md) | guide | active | `mydocs/manual/gpui_guide.md` | 2026-11-21 |
 | [한글(IME) 체크리스트](manual/ime_checklist.md) | guide | active | `mydocs/manual/ime_checklist.md` | 2026-11-20 |
 | [Rust 코딩 지침](manual/rust_style.md) | guide | active | `mydocs/manual/rust_style.md` | 2026-11-21 |
