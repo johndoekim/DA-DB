@@ -9,7 +9,7 @@
 | 구현계획서 | [task_9_impl.md](../plans/task_9_impl.md) |
 | 단계 보고서 | [1단계](../working/task_9_stage1.md), [2단계](../working/task_9_stage2.md), [3단계](../working/task_9_stage3.md), [4단계](../working/task_9_stage4.md), [5단계](../working/task_9_stage5.md), [6단계](../working/task_9_stage6.md) |
 | 작성일 | 2026-11-22 |
-| 승인 | 작업지시자 지시 "쭉 진행"(2026-11-21, PR 생성까지)으로 G4에서 멈추지 않음. G5(머지)는 대기 중 |
+| 승인 | 작업지시자 지시 "쭉 진행"(2026-11-21, PR 생성까지)으로 G4에서 멈추지 않음. 2026-11-22 G5 승인(머지) |
 
 ## 1. 결과 요약
 
