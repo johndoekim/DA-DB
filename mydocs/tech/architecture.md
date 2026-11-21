@@ -94,7 +94,7 @@ pub trait CancelHandle: Send + Sync {
 | `Decimal(Box<str>)` | 정밀도를 지키려고 DB가 준 문자열 그대로 |
 | `Text(Box<str>)`, `Json(Box<str>)`, `Bytes(Box<[u8]>)`, `Uuid([u8; 16])` | 문자열, JSON 문서, 바이트열, UUID |
 | `Date`, `Time`, `Timestamp`, `TimestampTz` | 직접 정의한 newtype. 아래 표 |
-| `Other(Box<str>)` | 따로 다루지 않는 타입(interval, 배열, timetz 등)을 DB가 준 문자열 그대로. 다루는 DB가 늘 때 변형을 더한다 |
+| `Other(Box<str>)` | 따로 다루지 않는 타입(interval, 배열, timetz 등)의 표시 문자열. 드라이버가 만든다. 바이너리로 받는 드라이버는 DB가 만든 문자열을 얻을 수 없어서, PostgreSQL 드라이버는 `(interval)`처럼 타입 이름을 넣는다. 다루는 타입이 늘 때 변형을 더한다 |
 
 | 날짜·시간 타입 | 표현 | 표시 형식 |
 |---|---|---|
@@ -115,3 +115,23 @@ pub trait CancelHandle: Send + Sync {
 **`ResultChunk`**: 결과 행 몇백~천 개를 행 우선으로 펼친 `Vec<Value>` 하나와 열 수. 묶음마다 할당이 한 번이다. 열 수가 0이거나 값 개수가 열 수의 배수가 아니면 만들 수 없다(`ResultError`).
 
 **`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 드라이버의 `ResultStream`이 넘긴 묶음을 여기에 붙인다.
+
+## PostgreSQL 드라이버의 타입 대응
+
+`dadb-driver-postgres`는 `tokio-postgres`로 결과를 바이너리 형식으로 받아 `Value`로 바꾼다(#8). 바꾸는 함수는 I/O가 없는 순수 함수이고, 실제 서버의 `::text` 출력과 표시 문자열이 같은지 통합 테스트로 확인한다.
+
+| PostgreSQL 타입 | `Value` | `ColumnKind` | 비고 |
+|---|---|---|---|
+| `bool` | `Bool` | `Bool` | |
+| `int2`, `int4`, `int8`, `oid` | `Int` | `Int` | |
+| `float4`, `float8` | `Float` | `Float` | `float4`는 가장 짧은 십진 표기를 지킨다(`0.1`이 `0.10000000149011612`로 보이지 않게) |
+| `numeric` | `Decimal` | `Decimal` | PostgreSQL 출력과 같은 문자열. `NaN`, `Infinity`, `-Infinity` 포함 |
+| `text`, `varchar`, `bpchar`, `name`, `"char"`, `xml`, `unknown`, `citext`, enum | `Text` | `Text` | `bpchar`는 뒤 공백을 그대로 둔다 |
+| `json`, `jsonb` | `Json` | `Json` | `jsonb`는 앞의 버전 바이트를 뺀다 |
+| `bytea` | `Bytes` | `Bytes` | |
+| `uuid` | `Uuid` | `Uuid` | |
+| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other` |
+| `void` | 빈 `Text` | `Text` | `pg_sleep` 결과. psql도 빈칸으로 보여 준다 |
+| 그 밖(interval, timetz, 배열, inet, money, 범위·복합 타입 등) | `Other` | `Other` | `(interval)`, `(_int4)`처럼 타입 이름만 보여 준다. Phase 1에서 넓힌다 |
+
+서버는 도메인 타입 열을 바탕 타입으로 알려 준다. 그래서 도메인 열의 DB 타입 이름은 바탕 타입 이름(예: `int4`)이다.
