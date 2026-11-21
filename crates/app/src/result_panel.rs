@@ -5,16 +5,18 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ColumnKind, ResultChunk, ResultRows, Value};
+use dadb_core::{ColumnKind, ResultRows, Value};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::fake_result::{FAKE_CHUNK_ROWS, FAKE_ROWS, fake_chunk, fake_columns};
+use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, QueryState};
+use crate::session::{RunId, SessionEvent, SessionHandle};
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 pub const CELL_TEXT_MAX_CHARS: usize = 200;
@@ -48,6 +50,11 @@ pub struct ResultTableDelegate {
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
+    /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
+    state: QueryState,
+    /// 다음 묶음을 요청할 세션.
+    session: Option<SessionHandle>,
+    mode: FetchMode,
 }
 
 impl ResultTableDelegate {
@@ -56,6 +63,9 @@ impl ResultTableDelegate {
             rows: ResultRows::new(Arc::from([])),
             char_limits: Vec::new(),
             converted_cells: 0,
+            state: QueryState::Idle,
+            session: None,
+            mode: FetchMode::OnScroll,
         }
     }
 
@@ -84,6 +94,17 @@ impl ResultTableDelegate {
     #[cfg(test)]
     pub fn reset_converted_cells(&mut self) {
         self.converted_cells = 0;
+    }
+
+    /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없으면 아무 일도 하지 않는다.
+    fn request_more(&mut self) {
+        if !self.state.wants_more() {
+            return;
+        }
+        if let (Some(session), Some(run)) = (self.session.as_ref(), self.state.active_run()) {
+            session.next_chunk(run, CHUNK_ROWS);
+            self.state = std::mem::replace(&mut self.state, QueryState::Idle).fetch_requested();
+        }
     }
 
     /// `row`행 `col`열 셀에 보여 줄 문자열. 범위 밖이면 `None`.
@@ -179,31 +200,36 @@ impl TableDelegate for ResultTableDelegate {
         };
         cell
     }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.mode == FetchMode::OnScroll && self.state.wants_more()
+    }
+
+    fn load_more_threshold(&self) -> usize {
+        LOAD_MORE_THRESHOLD
+    }
+
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        self.request_more();
+        cx.notify();
+    }
 }
 
-/// 결과 적재 상태.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadStatus {
-    /// 아직 실행하지 않았다.
-    Empty,
-    /// 받는 중이다.
-    Loading {
-        /// 지금까지 받은 행 수.
-        received: usize,
-    },
-    /// 다 받았다.
-    Done {
-        /// 받은 행 수.
-        rows: usize,
-    },
+/// 결과를 받는 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchMode {
+    /// 첫 묶음을 받고, 표 끝에 가까워지면 다음 묶음을 받는다.
+    OnScroll,
+    /// 끝까지 받는다. 측정 모드가 쓴다.
+    All,
 }
 
-/// 결과 표와 적재 상태 줄.
+/// 결과 표와 상태 줄.
 pub struct ResultPanel {
     table: Entity<TableState<ResultTableDelegate>>,
-    status: LoadStatus,
-    /// 진행 중인 적재 작업. 다시 실행하면 버려서 멈춘다.
-    load: Option<Task<()>>,
+    /// 측정용 가짜 적재 작업. 다시 실행하면 버려서 멈춘다.
+    #[cfg(feature = "frame-probe")]
+    fake_load: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -221,70 +247,103 @@ impl ResultPanel {
                 });
             }
         });
+        // 다음 묶음 요청(load_more)은 표 안에서 상태를 바꾸므로, 표가 바뀌면 상태 줄도 다시 그린다.
+        let redraw = cx.observe(&table, |_, _, cx| cx.notify());
         Self {
             table,
-            status: LoadStatus::Empty,
-            load: None,
-            _subscriptions: vec![widths],
+            #[cfg(feature = "frame-probe")]
+            fake_load: None,
+            _subscriptions: vec![widths, redraw],
         }
     }
 
-    /// 가짜 결과를 처음부터 다시 받는다. 받는 중이던 적재는 멈춘다.
-    ///
-    /// 묶음은 백그라운드에서 만들고, 메인 스레드에서는 붙이기만 한다.
-    pub fn start_fake_load(&mut self, cx: &mut Context<Self>) {
-        self.load = None;
+    /// 새로 실행한다. 이전 실행이 아직 받는 중이면 먼저 취소하고 닫는다. 다 받지 않은 결과를 그냥
+    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
+    pub fn run(
+        &mut self,
+        run: RunId,
+        sql: String,
+        session: SessionHandle,
+        mode: FetchMode,
+        cx: &mut Context<Self>,
+    ) {
         self.table.update(cx, |table, cx| {
-            table
-                .delegate_mut()
-                .set_rows(ResultRows::new(fake_columns()));
+            let delegate = table.delegate_mut();
+            if let (Some(previous), Some(old)) =
+                (delegate.state.active_run(), delegate.session.as_ref())
+            {
+                old.cancel();
+                old.close(previous);
+            }
+            delegate.set_rows(ResultRows::new(Arc::from([])));
+            delegate.state = QueryState::Running { run };
+            delegate.mode = mode;
+            // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
+            session.execute(run, sql, CHUNK_ROWS);
+            delegate.session = Some(session);
             // 새 결과는 맨 위부터 보여 준다.
             table.scroll_to_row(0, cx);
             table.refresh(cx);
             cx.notify();
         });
-        self.status = LoadStatus::Loading { received: 0 };
-        cx.notify();
-
-        self.load = Some(cx.spawn(async move |this, cx| {
-            let mut start_row = 0;
-            while start_row < FAKE_ROWS {
-                let rows = FAKE_CHUNK_ROWS.min(FAKE_ROWS - start_row);
-                let chunk = cx
-                    .background_executor()
-                    .spawn(async move { fake_chunk(start_row, rows) })
-                    .await;
-                let appended = this.update(cx, |panel, cx| panel.append_chunk(chunk, cx));
-                if appended.is_err() {
-                    return;
-                }
-                start_row += rows;
-            }
-            this.update(cx, |panel, cx| {
-                panel.status = LoadStatus::Done {
-                    rows: panel.row_count(cx),
-                };
-                cx.notify();
-            })
-            .ok();
-        }));
     }
 
-    fn append_chunk(&mut self, chunk: ResultChunk, cx: &mut Context<Self>) {
-        let received = self.table.update(cx, |table, cx| {
-            let rows = &mut table.delegate_mut().rows;
-            rows.push_chunk(chunk)
-                .expect("가짜 묶음은 가짜 열과 열 수가 같다");
+    /// 연결 없이 실행하려 했다.
+    pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().state = QueryState::NotConnected;
             cx.notify();
-            rows.row_count()
         });
-        self.status = LoadStatus::Loading { received };
-        cx.notify();
+    }
+
+    /// 세션 이벤트를 받는다. 지금 실행이 아닌 이벤트는 버린다.
+    pub fn handle_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate.state.active_run() != Some(event.run()) {
+                return;
+            }
+            delegate.state =
+                std::mem::replace(&mut delegate.state, QueryState::Idle).on_event(&event);
+            let mut columns_changed = false;
+            match event {
+                SessionEvent::Columns { columns, .. } => {
+                    delegate.set_rows(ResultRows::new(columns));
+                    columns_changed = true;
+                }
+                SessionEvent::Chunk { chunk, .. } => {
+                    if delegate.rows.push_chunk(chunk).is_err() {
+                        // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
+                        delegate.state = QueryState::Failed {
+                            message: "결과 묶음의 열 수가 열 정보와 다릅니다".to_owned(),
+                            position: None,
+                        };
+                    } else if delegate.mode == FetchMode::All {
+                        delegate.request_more();
+                    }
+                }
+                SessionEvent::End { .. }
+                | SessionEvent::Command { .. }
+                | SessionEvent::Failed { .. }
+                | SessionEvent::Closed { .. } => {}
+            }
+            // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
+            if columns_changed {
+                table.refresh(cx);
+            }
+            cx.notify();
+        });
     }
 
     /// 지금까지 받은 행 수.
+    #[cfg(any(test, feature = "frame-probe"))]
     pub fn row_count(&self, cx: &App) -> usize {
         self.table.read(cx).delegate().rows.row_count()
+    }
+
+    #[cfg(any(test, feature = "frame-probe"))]
+    pub fn state(&self, cx: &App) -> QueryState {
+        self.table.read(cx).delegate().state.clone()
     }
 
     #[cfg(any(test, feature = "frame-probe"))]
@@ -292,50 +351,67 @@ impl ResultPanel {
         &self.table
     }
 
-    #[cfg(any(test, feature = "frame-probe"))]
-    pub fn status(&self) -> &LoadStatus {
-        &self.status
-    }
+    /// 측정용 빌드에서만 쓰는 가짜 결과 적재. 5단계에서 측정 모드가 실제 연결을 쓰게 바꾸면 지운다.
+    #[cfg(feature = "frame-probe")]
+    pub fn start_fake_load(&mut self, cx: &mut Context<Self>) {
+        use crate::fake_result::{FAKE_CHUNK_ROWS, FAKE_ROWS, fake_chunk, fake_columns};
 
-    fn status_text(&self, cx: &App) -> String {
-        match self.status {
-            LoadStatus::Empty => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
-            LoadStatus::Loading { received } => {
-                format!("가짜 데이터 받는 중: {}행", with_commas(received))
+        let run = RunId(0);
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.set_rows(ResultRows::new(fake_columns()));
+            delegate.state = QueryState::Running { run };
+            table.scroll_to_row(0, cx);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.fake_load = Some(cx.spawn(async move |this, cx| {
+            let mut start_row = 0;
+            while start_row < FAKE_ROWS {
+                let rows = FAKE_CHUNK_ROWS.min(FAKE_ROWS - start_row);
+                let chunk = cx
+                    .background_executor()
+                    .spawn(async move { fake_chunk(start_row, rows) })
+                    .await;
+                let appended = this.update(cx, |panel, cx| {
+                    panel.table.update(cx, |table, cx| {
+                        table
+                            .delegate_mut()
+                            .rows
+                            .push_chunk(chunk)
+                            .expect("가짜 묶음은 가짜 열과 열 수가 같다");
+                        cx.notify();
+                    });
+                });
+                if appended.is_err() {
+                    return;
+                }
+                start_row += rows;
             }
-            LoadStatus::Done { rows } => format!(
-                "가짜 데이터 {}행 × {}열",
-                with_commas(rows),
-                self.table.read(cx).delegate().rows.columns().len()
-            ),
-        }
+            this.update(cx, |panel, cx| {
+                panel.table.update(cx, |table, cx| {
+                    table.delegate_mut().state = QueryState::Done { rows: FAKE_ROWS };
+                    cx.notify();
+                });
+            })
+            .ok();
+        }));
     }
-}
-
-/// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
-fn with_commas(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (ix, ch) in digits.chars().enumerate() {
-        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 impl Render for ResultPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let delegate = self.table.read(cx).delegate();
+        // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
+        let status = delegate.state.status_text(delegate.rows.columns().len());
         v_flex()
             .size_full()
             .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.status_text(cx)),
+                div().px_2().py_1().text_sm().child(
+                    Label::new(status)
+                        .id("query-status")
+                        .text_color(cx.theme().muted_foreground),
+                ),
             )
             .child(
                 div()
@@ -352,7 +428,7 @@ mod tests {
     use dadb_core::ResultRows;
     use gpui_kit::px;
 
-    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width, with_commas};
+    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width};
     use crate::fake_result::{fake_chunk, fake_columns};
 
     const MEMO: usize = 15;
@@ -392,14 +468,5 @@ mod tests {
 
         let memo = delegate.cell_text(0, MEMO).unwrap();
         assert_eq!(memo.chars().count(), CELL_TEXT_MAX_CHARS + 1);
-    }
-
-    #[test]
-    fn with_commas_groups_thousands() {
-        assert_eq!(with_commas(0), "0");
-        assert_eq!(with_commas(999), "999");
-        assert_eq!(with_commas(1_000), "1,000");
-        assert_eq!(with_commas(100_000), "100,000");
-        assert_eq!(with_commas(1_234_567), "1,234,567");
     }
 }

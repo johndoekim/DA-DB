@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Entity, FrameEvent, FrameTimingCollector, Window, WindowId};
 
-use crate::result_panel::{LoadStatus, ResultPanel};
+use crate::query_state::QueryState;
+use crate::result_panel::ResultPanel;
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
@@ -250,7 +251,7 @@ impl Runner {
         // 다음 단계. `None`이면 모든 시나리오가 끝났다.
         let next = match phase {
             Phase::Loading => {
-                if matches!(self.results.read(cx).status(), LoadStatus::Done { .. }) {
+                if matches!(self.results.read(cx).state(cx), QueryState::Done { .. }) {
                     let loaded_ms = self.started.elapsed().as_millis();
                     // 쓰기에 실패하면 스크립트가 "loaded" 줄이 없는 것으로 알아챈다.
                     let _ = std::fs::write(&self.path, format!("loaded {loaded_ms}\n"));

@@ -13,8 +13,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::connection_bar::{
     ConnectRequested, ConnectionBar, ConnectionStatus, connect_error_text, connection_label,
 };
-use crate::result_panel::ResultPanel;
-use crate::session::{self, Session, SessionEvent};
+use crate::query_state::line_col;
+use crate::result_panel::{FetchMode, ResultPanel};
+use crate::session::{self, RunId, Session, SessionEvent};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
 
@@ -40,6 +41,8 @@ pub struct MainView {
     connecting: Option<Task<()>>,
     /// 지금 연결의 이벤트를 받는 작업.
     events: Option<Task<()>>,
+    /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
+    last_run: Option<(RunId, String)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
     startup_probe: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
@@ -57,11 +60,16 @@ impl MainView {
         // 창이 뜨자마자 입력할 수 있어야 한다(콜드 스타트의 끝점이 "입력할 수 있을 때"다).
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         let results = cx.new(|cx| ResultPanel::new(window, cx));
-        let connect = cx.subscribe(&connection, |this, _, event: &ConnectRequested, cx| {
-            this.connect(event.0.clone(), cx);
-        });
-        let run = cx.subscribe(&editor, |this, _, _: &RunRequested, cx| {
-            this.results.update(cx, ResultPanel::start_fake_load);
+        let connect = cx.subscribe_in(
+            &connection,
+            window,
+            |this, _, event: &ConnectRequested, window, cx| {
+                this.connect(event.0.clone(), window, cx);
+            },
+        );
+        let run = cx.subscribe(&editor, |this, editor, _: &RunRequested, cx| {
+            let sql = editor.read(cx).text(cx).to_string();
+            this.run(sql, FetchMode::OnScroll, cx);
         });
         #[cfg(feature = "frame-probe")]
         if let Some((path, window_size)) = probes.scroll {
@@ -75,20 +83,36 @@ impl MainView {
             session: None,
             connecting: None,
             events: None,
+            last_run: None,
             startup_probe: probes.startup,
             _subscriptions: vec![connect, run],
         }
     }
 
+    /// SQL을 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
+    pub fn run(&mut self, sql: String, mode: FetchMode, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            self.results.update(cx, ResultPanel::show_not_connected);
+            return;
+        };
+        let run = RunId(self.last_run.as_ref().map_or(1, |(run, _)| run.0 + 1));
+        let handle = session.handle();
+        self.last_run = Some((run, sql.clone()));
+        self.results
+            .update(cx, |results, cx| results.run(run, sql, handle, mode, cx));
+    }
+
     /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다).
-    fn connect(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
+    fn connect(&mut self, config: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.disconnect(ConnectionStatus::Connecting, cx);
         let label = connection_label(&config);
         let driver = Arc::clone(&self.driver);
-        self.connecting = Some(cx.spawn(async move |this, cx| {
+        self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session::connect(driver, config).await;
-            this.update(cx, |view, cx| view.on_connected(result, label, cx))
-                .ok();
+            this.update_in(cx, |view, window, cx| {
+                view.on_connected(result, label, window, cx);
+            })
+            .ok();
         }));
     }
 
@@ -96,16 +120,19 @@ impl MainView {
         &mut self,
         result: Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError>,
         label: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.connecting = None;
         let status = match result {
             Ok((session, mut events)) => {
                 self.session = Some(session);
-                self.events = Some(cx.spawn(async move |this, cx| {
+                self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
                         if this
-                            .update(cx, |view, cx| view.on_session_event(&event, cx))
+                            .update_in(cx, |view, window, cx| {
+                                view.on_session_event(event, window, cx);
+                            })
                             .is_err()
                         {
                             return;
@@ -122,13 +149,42 @@ impl MainView {
             .update(cx, |connection, cx| connection.set_status(status, cx));
     }
 
-    fn on_session_event(&mut self, event: &SessionEvent, cx: &mut Context<Self>) {
-        if let SessionEvent::Failed {
-            error: QueryError::ConnectionLost(_),
-            ..
-        } = event
-        {
-            self.disconnect(ConnectionStatus::Disconnected, cx);
+    fn on_session_event(
+        &mut self,
+        event: SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let SessionEvent::Failed { run, error } = &event {
+            if let QueryError::Server(server) = error {
+                self.move_cursor_to_error(*run, server.position, window, cx);
+            }
+            if matches!(error, QueryError::ConnectionLost(_)) {
+                self.disconnect(ConnectionStatus::Disconnected, cx);
+            }
+        }
+        self.results
+            .update(cx, |results, cx| results.handle_event(event, cx));
+    }
+
+    /// 서버 에러 위치로 에디터 커서를 옮긴다. 그 실행의 SQL로 위치를 센다.
+    fn move_cursor_to_error(
+        &mut self,
+        run: RunId,
+        position: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((last, sql)) = self.last_run.as_ref() else {
+            return;
+        };
+        if *last != run {
+            return;
+        }
+        if let Some((line, column)) = position.and_then(|position| line_col(sql, position)) {
+            self.editor.update(cx, |editor, cx| {
+                editor.move_cursor_to(line, column, window, cx);
+            });
         }
     }
 
@@ -185,7 +241,8 @@ mod tests {
     use crate::connection_bar::{ConnectionStatus, SAFETY_NOTICE, status_text};
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
-    use crate::result_panel::LoadStatus;
+    use crate::query_state::{CHUNK_ROWS, QueryState};
+    use crate::result_panel::FetchMode;
 
     /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
     fn open_main_view(
@@ -329,14 +386,86 @@ mod tests {
         assert_eq!(state.connects.load(Ordering::SeqCst), 0);
     }
 
-    /// 에디터에 SQL을 치고 Ctrl+Enter로 실행한 뒤 적재가 끝날 때까지 돌린다.
-    fn run_query(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    fn query_state(cx: &mut TestAppContext, view: &Entity<MainView>) -> QueryState {
+        cx.update(|cx| view.read(cx).results.read(cx).state(cx))
+    }
+
+    fn row_count(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+        cx.update(|cx| view.read(cx).results.read(cx).row_count(cx))
+    }
+
+    /// 창을 열고 가짜 드라이버에 연결한다.
+    fn connected(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>) {
+        let (handle, view, state) = open_main_view(cx);
+        let status = connect_with(cx, handle, &view, "pw");
+        assert!(
+            matches!(status, ConnectionStatus::Connected { .. }),
+            "{status:?}"
+        );
+        (handle, view, state)
+    }
+
+    /// 실행이 끝났거나 다음 요청을 기다리는 상태(받는 중이 아님)인지.
+    fn settled(state: &QueryState) -> bool {
+        match state {
+            QueryState::Running { .. } | QueryState::Streaming { fetching: true, .. } => false,
+            QueryState::Idle
+            | QueryState::NotConnected
+            | QueryState::Streaming {
+                fetching: false, ..
+            }
+            | QueryState::Done { .. }
+            | QueryState::CommandDone { .. }
+            | QueryState::Failed { .. } => true,
+        }
+    }
+
+    /// 에디터의 글을 `sql`로 바꾸고 Ctrl+Enter로 실행한 뒤, 첫 응답을 받을 때까지 돌린다.
+    fn run_sql(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+    ) {
+        type_and_run(cx, handle, view, sql);
+        settle(cx, |cx| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            settled(&query_state(cx, view))
+        });
+    }
+
+    /// 에디터의 글을 `sql`로 바꾸고 Ctrl+Enter를 누른다. 기다리지 않는다.
+    fn type_and_run(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+    ) {
         cx.update_window(handle, |_, window, cx| {
-            window.input("SELECT 1", cx);
+            let editor = view.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            window.press("ctrl-a", cx);
+            window.input(sql, cx);
             window.press("ctrl-enter", cx);
         })
         .unwrap();
-        cx.run_until_parked();
+    }
+
+    /// `sql`을 끝까지 받는다(측정 모드와 같은 방식).
+    fn run_all(cx: &mut TestAppContext, view: &Entity<MainView>, sql: &str) {
+        view.update(cx, |view, cx| view.run(sql.into(), FetchMode::All, cx));
+        settle(cx, |cx| {
+            matches!(query_state(cx, view), QueryState::Done { .. })
+        });
+    }
+
+    fn status_line(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("query-status").value().map(str::to_owned)
+        })
+        .unwrap()
     }
 
     #[gpui_kit::test]
@@ -365,39 +494,128 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_enter_loads_fake_result(cx: &mut TestAppContext) {
+    fn ctrl_enter_without_connection_asks_to_connect(cx: &mut TestAppContext) {
         let (handle, view, _) = open_main_view(cx);
 
-        run_query(cx, handle);
+        run_sql(cx, handle, &view, "fake rows 10");
 
-        cx.update(|cx| {
-            let view = view.read(cx);
-            let results = view.results.read(cx);
-            assert_eq!(results.row_count(cx), FAKE_ROWS);
-            assert_eq!(results.status(), &LoadStatus::Done { rows: FAKE_ROWS });
-            assert_eq!(view.editor.read(cx).text(cx).as_ref(), "SELECT 1");
-        });
+        assert_eq!(query_state(cx, &view), QueryState::NotConnected);
+        assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결한다"));
     }
 
     #[gpui_kit::test]
-    fn rerun_replaces_previous_result(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+    fn ctrl_enter_runs_sql_and_shows_first_chunk(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Streaming {
+                received: CHUNK_ROWS,
+                more: true,
+                fetching: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("1,000행 받음(더 있음)")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_near_end_requests_next_chunk_once(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
 
         cx.update_window(handle, |_, window, cx| {
-            window.press("ctrl-enter", cx);
-            window.press("ctrl-enter", cx);
+            table.update(cx, |table, cx| table.scroll_to_row(600, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
         })
         .unwrap();
+        settle(cx, |cx| {
+            row_count(cx, &view) == 2 * CHUNK_ROWS && settled(&query_state(cx, &view))
+        });
+        for _ in 0..5 {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         cx.run_until_parked();
 
-        let rows = cx.update(|cx| view.read(cx).results.read(cx).row_count(cx));
-        assert_eq!(rows, FAKE_ROWS);
+        assert_eq!(row_count(cx, &view), 2 * CHUNK_ROWS);
+    }
+
+    #[gpui_kit::test]
+    fn small_result_is_done_at_once(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+        assert_eq!(status_line(cx, handle).as_deref(), Some("10행 × 20열"));
+    }
+
+    #[gpui_kit::test]
+    fn command_shows_rows_affected(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake update");
+
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("완료: 영향받은 행 3")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn server_error_moves_cursor_to_position(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake error");
+
+        let status = status_line(cx, handle).unwrap_or_default();
+        assert!(status.contains("42601"), "{status}");
+        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        assert_eq!(cursor, (0, 5));
+    }
+
+    #[gpui_kit::test]
+    fn rerun_cancels_previous_and_shows_new_result(cx: &mut TestAppContext) {
+        let (handle, view, state) = connected(cx);
+        type_and_run(cx, handle, &view, "fake sleep");
+        cx.run_until_parked();
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+        assert_eq!(row_count(cx, &view), 10);
+    }
+
+    #[gpui_kit::test]
+    fn lost_connection_returns_to_disconnected(cx: &mut TestAppContext) {
+        let (handle, view, _) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake lost");
+        settle(cx, |cx| {
+            connection_status(cx, &view) == ConnectionStatus::Disconnected
+        });
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert_eq!(query_state(cx, &view), QueryState::NotConnected);
     }
 
     #[gpui_kit::test]
     fn only_visible_cells_are_converted(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
-        run_query(cx, handle);
+        let (handle, view, _) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
             let table = view.read(cx).results.read(cx).table().clone();
@@ -423,8 +641,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn dragging_a_column_header_keeps_headers_with_their_data(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
-        run_query(cx, handle);
+        let (handle, view, _) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -445,8 +663,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn rerun_scrolls_back_to_top(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
-        run_query(cx, handle);
+        let (handle, view, _) = connected(cx);
+        run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
         let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
         cx.update_window(handle, |_, window, cx| {
             table.update(cx, |table, cx| table.scroll_to_row(50_000, cx));
@@ -456,9 +674,7 @@ mod tests {
         })
         .unwrap();
 
-        cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
-            .unwrap();
-        cx.run_until_parked();
+        run_sql(cx, handle, &view, "fake rows 10");
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -471,8 +687,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn far_rows_show_their_own_values(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
-        run_query(cx, handle);
+        let (handle, view, _) = connected(cx);
+        run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
             let table = view.read(cx).results.read(cx).table().clone();

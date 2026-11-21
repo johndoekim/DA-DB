@@ -49,9 +49,29 @@ impl SqlEditor {
         gpui_kit::Focusable::focus_handle(self.state.read(cx), cx).is_focused(window)
     }
 
-    #[cfg(test)]
     pub fn text(&self, cx: &App) -> gpui_kit::SharedString {
         self.state.read(cx).value()
+    }
+
+    /// 커서를 (줄, 글자) 위치로 옮긴다. 둘 다 0부터 센다.
+    pub fn move_cursor_to(&self, line: u32, column: u32, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.set_cursor_position(
+                gpui_kit::component::input::Position {
+                    line,
+                    character: column,
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// 커서 위치(줄, 글자).
+    #[cfg(test)]
+    pub fn cursor(&self, cx: &App) -> (u32, u32) {
+        let position = self.state.read(cx).cursor_position();
+        (position.line, position.character)
     }
 }
 

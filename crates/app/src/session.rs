@@ -44,6 +44,20 @@ pub enum SessionEvent {
     Closed { run: RunId },
 }
 
+impl SessionEvent {
+    /// 이 이벤트가 속한 실행.
+    pub fn run(&self) -> RunId {
+        match self {
+            Self::Columns { run, .. }
+            | Self::Chunk { run, .. }
+            | Self::End { run }
+            | Self::Command { run, .. }
+            | Self::Failed { run, .. }
+            | Self::Closed { run } => *run,
+        }
+    }
+}
+
 /// 화면이 세션에 보내는 명령.
 #[derive(Debug)]
 enum Command {
@@ -295,7 +309,13 @@ async fn send_chunk(
 ) -> bool {
     match stream.next_chunk(max_rows).await {
         Ok(Some(chunk)) => {
+            // 요청보다 적게 왔으면 결과가 끝났다(next_chunk의 약속). 바로 끝을 알려, 작은 결과가
+            // 다음 요청을 기다리지 않고 "다 받음"이 되게 한다.
+            let short = chunk.row_count() < max_rows.max(1);
             send(SessionEvent::Chunk { run, chunk });
+            if short {
+                return Box::pin(send_chunk(stream, run, max_rows, send)).await;
+            }
             true
         }
         Ok(None) => {

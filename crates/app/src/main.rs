@@ -3,19 +3,14 @@
 mod connection_bar;
 #[cfg(test)]
 mod fake_driver;
+#[cfg(any(test, feature = "frame-probe"))]
 mod fake_result;
 mod main_view;
+mod query_state;
 mod result_panel;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "명령과 이벤트 내용은 3단계에서 실행과 결과 표가 쓴다"
-    )
-)]
 mod session;
 mod sql_editor;
 mod startup_probe;

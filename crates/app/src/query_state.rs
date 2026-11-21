@@ -1,0 +1,432 @@
+//! 실행 하나의 상태와 화면 문구. 화면과 상관없는 순수 함수라 DB 없이 테스트한다.
+//!
+//! 세션 이벤트가 오면 [`QueryState::on_event`]로 다음 상태를 정한다. 지금 실행이 아닌 이벤트(다시
+//! 실행하기 전에 보낸 실행의 늦은 응답)는 상태를 바꾸지 않는다.
+
+use dadb_core::QueryError;
+
+use crate::session::{RunId, SessionEvent};
+
+/// 한 번에 받는 행 수.
+pub const CHUNK_ROWS: usize = 1_000;
+/// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은
+/// 빠르게 스크롤하면 빈 끝에 닿는다.
+pub const LOAD_MORE_THRESHOLD: usize = 500;
+
+/// 실행 하나의 상태.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryState {
+    /// 실행한 적 없음.
+    Idle,
+    /// 연결하지 않고 실행하려 했다.
+    NotConnected,
+    /// 실행을 보냈고 첫 응답을 기다린다. 오래 걸리는 쿼리는 여기서 기다린다(#8).
+    Running { run: RunId },
+    /// 결과를 받는 중이다. `fetching`이면 다음 묶음을 요청해 두었다.
+    Streaming {
+        run: RunId,
+        received: usize,
+        more: bool,
+        fetching: bool,
+    },
+    /// 결과를 끝까지 받았다.
+    Done { rows: usize },
+    /// 열이 없는 문장이 끝났다.
+    CommandDone { rows_affected: Option<u64> },
+    /// 실패했다. `position`은 SQL 안의 글자 위치(1부터)다.
+    Failed {
+        message: String,
+        position: Option<u32>,
+    },
+}
+
+impl QueryState {
+    /// 지금 실행의 번호. 끝났거나 실행 중이 아니면 `None`이다.
+    pub fn active_run(&self) -> Option<RunId> {
+        match self {
+            Self::Running { run } | Self::Streaming { run, .. } => Some(*run),
+            Self::Idle
+            | Self::NotConnected
+            | Self::Done { .. }
+            | Self::CommandDone { .. }
+            | Self::Failed { .. } => None,
+        }
+    }
+
+    /// 세션 이벤트를 받아 다음 상태를 정한다.
+    #[must_use]
+    pub fn on_event(self, event: &SessionEvent) -> Self {
+        if self.active_run() != Some(event.run()) {
+            return self;
+        }
+        match (self, event) {
+            (Self::Running { run }, SessionEvent::Columns { .. }) => Self::Streaming {
+                run,
+                received: 0,
+                more: true,
+                fetching: true,
+            },
+            (Self::Streaming { run, received, .. }, SessionEvent::Chunk { chunk, .. }) => {
+                Self::Streaming {
+                    run,
+                    received: received + chunk.row_count(),
+                    more: true,
+                    fetching: false,
+                }
+            }
+            (Self::Streaming { received, .. }, SessionEvent::End { .. }) => {
+                Self::Done { rows: received }
+            }
+            (_, SessionEvent::Command { rows_affected, .. }) => Self::CommandDone {
+                rows_affected: *rows_affected,
+            },
+            (_, SessionEvent::Failed { error, .. }) => Self::Failed {
+                message: query_error_text(error),
+                position: error_position(error),
+            },
+            (state, _) => state,
+        }
+    }
+
+    /// 다음 묶음을 요청했다.
+    #[must_use]
+    pub fn fetch_requested(self) -> Self {
+        match self {
+            Self::Streaming {
+                run,
+                received,
+                more,
+                ..
+            } => Self::Streaming {
+                run,
+                received,
+                more,
+                fetching: true,
+            },
+            state => state,
+        }
+    }
+
+    /// 다음 묶음을 요청할 때인지(더 있고 요청 중이 아님).
+    pub fn wants_more(&self) -> bool {
+        matches!(
+            self,
+            Self::Streaming {
+                more: true,
+                fetching: false,
+                ..
+            }
+        )
+    }
+
+    /// 상태 줄 문구. `columns`는 결과의 열 수다.
+    pub fn status_text(&self, columns: usize) -> String {
+        match self {
+            Self::Idle => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
+            Self::NotConnected => "먼저 연결한다".to_owned(),
+            Self::Running { .. } => "실행 중…".to_owned(),
+            Self::Streaming {
+                received,
+                fetching: true,
+                ..
+            } => format!("{}행 받는 중…", with_commas(*received)),
+            Self::Streaming { received, .. } => {
+                format!("{}행 받음(더 있음)", with_commas(*received))
+            }
+            Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
+            Self::CommandDone {
+                rows_affected: Some(rows),
+            } => format!("완료: 영향받은 행 {}", with_commas_u64(*rows)),
+            Self::CommandDone {
+                rows_affected: None,
+            } => "완료".to_owned(),
+            Self::Failed {
+                message,
+                position: Some(position),
+            } => format!("오류: {message} ({position}번째 글자)"),
+            Self::Failed {
+                message,
+                position: None,
+            } => format!("오류: {message}"),
+        }
+    }
+}
+
+/// 실행 에러를 화면에 보일 문장으로 바꾼다. `_` 갈래를 두지 않아 에러 종류가 늘면 여기서 컴파일
+/// 에러가 난다.
+pub fn query_error_text(err: &QueryError) -> String {
+    match err {
+        QueryError::Server(server) => server.to_string(),
+        QueryError::ConnectionLost(_) => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+        QueryError::Unexpected(_) => {
+            "드라이버가 처리하지 못한 SQL입니다(예: 매개변수 $1, COPY)".to_owned()
+        }
+        QueryError::Cancelled => "취소됨".to_owned(),
+    }
+}
+
+fn error_position(err: &QueryError) -> Option<u32> {
+    match err {
+        QueryError::Server(server) => server.position,
+        QueryError::Cancelled | QueryError::ConnectionLost(_) | QueryError::Unexpected(_) => None,
+    }
+}
+
+/// PostgreSQL 서버가 알려 준 에러 위치(1부터 센 글자)를 에디터 위치(0부터 센 줄, 글자)로 바꾼다.
+/// 바이트가 아니라 글자로 센다. 범위 밖이면 `None`이다.
+pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
+    let index = usize::try_from(position).ok()?.checked_sub(1)?;
+    let mut line = 0_u32;
+    let mut column = 0_u32;
+    for (ix, ch) in sql.chars().enumerate() {
+        if ix == index {
+            return Some((line, column));
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    None
+}
+
+/// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
+pub fn with_commas(n: usize) -> String {
+    group_digits(&n.to_string())
+}
+
+fn with_commas_u64(n: u64) -> String {
+    group_digits(&n.to_string())
+}
+
+fn group_digits(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (ix, ch) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dadb_core::{ColumnInfo, ColumnKind, QueryError, ResultChunk, ServerError, Value};
+
+    use super::{QueryState, line_col, query_error_text, with_commas};
+    use crate::session::{RunId, SessionEvent};
+
+    const RUN: RunId = RunId(7);
+    const OLD: RunId = RunId(6);
+
+    fn chunk(rows: usize) -> ResultChunk {
+        ResultChunk::new(1, vec![Value::Int(1); rows]).unwrap()
+    }
+
+    fn columns() -> SessionEvent {
+        SessionEvent::Columns {
+            run: RUN,
+            columns: Arc::from([ColumnInfo::new("a", "int4", ColumnKind::Int)]),
+        }
+    }
+
+    fn server_error(position: Option<u32>) -> QueryError {
+        QueryError::Server(ServerError {
+            sqlstate: "42601".into(),
+            message: "syntax error at or near \"fake\"".into(),
+            detail: None,
+            hint: None,
+            position,
+        })
+    }
+
+    fn streaming(received: usize) -> QueryState {
+        QueryState::Running { run: RUN }
+            .on_event(&columns())
+            .on_event(&SessionEvent::Chunk {
+                run: RUN,
+                chunk: chunk(received),
+            })
+    }
+
+    #[test]
+    fn running_then_columns_and_chunk_is_streaming() {
+        let after_columns = QueryState::Running { run: RUN }.on_event(&columns());
+        assert_eq!(
+            after_columns,
+            QueryState::Streaming {
+                run: RUN,
+                received: 0,
+                more: true,
+                fetching: true
+            }
+        );
+
+        assert_eq!(
+            streaming(1_000),
+            QueryState::Streaming {
+                run: RUN,
+                received: 1_000,
+                more: true,
+                fetching: false
+            }
+        );
+    }
+
+    #[test]
+    fn end_is_done_with_row_count() {
+        let done = streaming(1_000).on_event(&SessionEvent::End { run: RUN });
+
+        assert_eq!(done, QueryState::Done { rows: 1_000 });
+    }
+
+    #[test]
+    fn command_is_command_done() {
+        let done = QueryState::Running { run: RUN }.on_event(&SessionEvent::Command {
+            run: RUN,
+            rows_affected: Some(3),
+        });
+
+        assert_eq!(
+            done,
+            QueryState::CommandDone {
+                rows_affected: Some(3)
+            }
+        );
+    }
+
+    #[test]
+    fn failed_keeps_message_and_position() {
+        let failed = QueryState::Running { run: RUN }.on_event(&SessionEvent::Failed {
+            run: RUN,
+            error: server_error(Some(6)),
+        });
+
+        assert_eq!(
+            failed,
+            QueryState::Failed {
+                message: "syntax error at or near \"fake\" (SQLSTATE 42601)".into(),
+                position: Some(6)
+            }
+        );
+    }
+
+    #[test]
+    fn events_of_old_run_are_ignored() {
+        let running = QueryState::Running { run: RUN };
+
+        for event in [
+            SessionEvent::End { run: OLD },
+            SessionEvent::Closed { run: OLD },
+            SessionEvent::Command {
+                run: OLD,
+                rows_affected: None,
+            },
+            SessionEvent::Failed {
+                run: OLD,
+                error: QueryError::Cancelled,
+            },
+        ] {
+            assert_eq!(running.clone().on_event(&event), running, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_requested_blocks_wants_more_until_chunk() {
+        let idle = streaming(1_000);
+        assert!(idle.wants_more());
+
+        let fetching = idle.fetch_requested();
+        assert!(!fetching.wants_more());
+
+        let next = fetching.on_event(&SessionEvent::Chunk {
+            run: RUN,
+            chunk: chunk(1_000),
+        });
+        assert!(next.wants_more());
+        assert!(!QueryState::Done { rows: 1 }.wants_more());
+    }
+
+    #[test]
+    fn status_texts() {
+        assert_eq!(
+            QueryState::Idle.status_text(0),
+            "결과 없음. Ctrl+Enter로 실행한다"
+        );
+        assert_eq!(QueryState::Running { run: RUN }.status_text(0), "실행 중…");
+        assert_eq!(streaming(1_000).status_text(20), "1,000행 받음(더 있음)");
+        assert_eq!(
+            streaming(1_000).fetch_requested().status_text(20),
+            "1,000행 받는 중…"
+        );
+        assert_eq!(
+            QueryState::Done { rows: 100_000 }.status_text(20),
+            "100,000행 × 20열"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: Some(3)
+            }
+            .status_text(0),
+            "완료: 영향받은 행 3"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: None
+            }
+            .status_text(0),
+            "완료"
+        );
+        assert_eq!(
+            QueryState::Failed {
+                message: "문법 오류".into(),
+                position: Some(6)
+            }
+            .status_text(0),
+            "오류: 문법 오류 (6번째 글자)"
+        );
+        assert_eq!(QueryState::NotConnected.status_text(0), "먼저 연결한다");
+    }
+
+    #[test]
+    fn query_error_texts() {
+        assert_eq!(
+            query_error_text(&server_error(None)),
+            "syntax error at or near \"fake\" (SQLSTATE 42601)"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ConnectionLost("x".into())),
+            "연결이 끊겼습니다. 다시 연결한다"
+        );
+        assert!(
+            query_error_text(&QueryError::Unexpected("x".into()))
+                .starts_with("드라이버가 처리하지 못한 SQL입니다")
+        );
+        assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
+    }
+
+    #[test]
+    fn with_commas_groups_thousands() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(1_000), "1,000");
+        assert_eq!(with_commas(100_000), "100,000");
+        assert_eq!(with_commas(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn line_col_counts_characters_not_bytes() {
+        let sql = "SELECT '가나'\nFRM x";
+
+        assert_eq!(line_col(sql, 13), Some((1, 0)));
+        assert_eq!(line_col(sql, 9), Some((0, 8)));
+        assert_eq!(line_col(sql, 1), Some((0, 0)));
+        assert_eq!(line_col(sql, 0), None);
+        assert_eq!(line_col(sql, 18), None);
+    }
+}
