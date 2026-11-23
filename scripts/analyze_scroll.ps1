@@ -13,20 +13,33 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
 - CPU>경과: cpu_us가 다음 프레임까지의 경과 시간(at_us 간격 × 1.02 + 0.2 ms)을 넘는 프레임 수. 한 스레드의 CPU 시간은
   경과 시간을 넘을 수 없으므로, 사이클을 시간으로 바꾸는 보정이 맞는지 본다(0.1% 이하여야 한다).
 - 페이지 폴트 몰림: 그 프레임의 폴트 수가 같은 파일·시나리오에서 튀지 않은 프레임의 99퍼센타일보다 크다.
-실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다.
+- E코어 비율(-PCores를 주었을 때, v4 파일): draw 직전 표본 때 UI 스레드가 P코어 밖(E코어)에 있던 프레임의 비율을
+  튀지 않은 프레임과 튄 프레임으로 나눠 보인다.
+실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다. v4 파일은 헤더의
+throttle=, sql=도 조건에 넣는다.
 done 줄이 없거나 active=true가 아닌 파일은 이유를 보이고 뺀다.
 
 .EXAMPLE
 pwsh scripts/analyze_scroll.ps1 -Path target/measure/scroll-2560x1440-20261122-180000-1.txt
 pwsh scripts/analyze_scroll.ps1 -Path 'target/measure/scroll-2560x1440-20261122-18*.txt'
 pwsh scripts/analyze_scroll.ps1 -Path target/measure/a.txt,target/measure/b.txt
+pwsh scripts/analyze_scroll.ps1 -Path 'target/measure/scroll-2560x1440-20261124-*.txt' -PCores 0-7
 #>
 param(
   [Parameter(Mandatory)] [string[]]$Path,
   [ValidateRange(1, 10000000)] [int]$BudgetUs = 16667,
-  [ValidateRange(1, 10000000)] [int]$SpikeUs = 5000
+  [ValidateRange(1, 10000000)] [int]$SpikeUs = 5000,
+  # P코어 논리 프로세서 번호(예: 0-7 또는 0-3,8,9). 비우면 E코어 비율을 보이지 않는다.
+  [ValidatePattern('^(\d+(-\d+)?(,\d+(-\d+)?)*)?$')] [string]$PCores = ''
 )
 $ErrorActionPreference = 'Stop'
+
+$pCoreSet = [Collections.Generic.HashSet[int]]::new()
+foreach ($range in ($PCores -split ',' | Where-Object { $_ })) {
+  $from, $to = $range -split '-'
+  if (-not $to) { $to = $from }
+  foreach ($n in [int]$from..[int]$to) { $pCoreSet.Add($n) | Out-Null }
+}
 
 $StalledBelow = 0.7
 $ComputeFrom = 0.9
@@ -67,6 +80,9 @@ function Read-ResultFile([string]$file, [int]$number) {
   if ($fields['active'] -ne 'true') { $reasons += 'active=true 아님' }
   $conditionLine = $lines | Where-Object { $_ -like '# condition *' } | Select-Object -Last 1
   $condition = if ($conditionLine) { $conditionLine -replace '^# condition ', '' } else { 'priority=- affinity=-' }
+  foreach ($name in 'throttle', 'sql') {
+    if ($fields.ContainsKey($name)) { $condition += " $name=$($fields[$name])" }
+  }
 
   $records = [Collections.Generic.List[object]]::new()
   $frameCounts = @{}
@@ -99,6 +115,7 @@ function Read-ResultFile([string]$file, [int]$number) {
           CpuUs = Get-OptionalNumber $parts 7
           Faults = Get-OptionalNumber $parts 8
           AtUs = Get-OptionalNumber $parts 9
+          Processor = Get-OptionalNumber $parts 10
         })
     }
   }
@@ -136,6 +153,14 @@ function Measure-Scenario($result, [string]$scenario) {
     $cpuChecked++
     if ($cur.CpuUs -gt ($next.AtUs - $cur.AtUs) * $CpuSlack + $CpuSlackUs) { $cpuOver++ }
   }
+  # 프로세서 번호가 있는 프레임 가운데 P코어 밖(E코어)에 있던 수.
+  $eCoreCount = {
+    param($rows)
+    $known = @($rows | Where-Object { $null -ne $_.Processor })
+    [pscustomobject]@{ Known = $known.Count; ECore = @($known | Where-Object { -not $pCoreSet.Contains([int]$_.Processor) }).Count }
+  }
+  $calmECore = & $eCoreCount $calm
+  $spikeECore = & $eCoreCount $spikes
   $spikeRows = foreach ($s in $spikes) {
     $ratio = if ($null -ne $s.CpuUs -and $null -ne $s.WorkUs -and $s.WorkUs -gt 0) { $s.CpuUs / $s.WorkUs } else { $null }
     $view = $result.TopViews["$scenario/$($s.Frame)"]
@@ -156,6 +181,8 @@ function Measure-Scenario($result, [string]$scenario) {
     Unmeasured = $unmeasured.Count
     CpuChecked = $cpuChecked
     CpuOver = $cpuOver
+    CalmECore = $calmECore
+    SpikeECore = $spikeECore
     OverBudget = @($measured | Where-Object { $_.WorkUs -gt $BudgetUs }).Count
     MedianUs = $median
     Work = [double[]]@($measured.WorkUs)
@@ -199,6 +226,15 @@ foreach ($g in $groups) {
     ($(if ($frames) { $spikes.Count / $frames * 1000 } else { 0 })), (Format-Ms (Get-Percentile $work 0.5)),
     (Format-Ratio (Get-Percentile $ratios 0.5)), $classCounts, @($spikes | Where-Object FaultSpike).Count,
     ($g.Group | Measure-Object CpuOver -Sum).Sum, ($g.Group | Measure-Object CpuChecked -Sum).Sum
+  if ($pCoreSet.Count) {
+    $share = {
+      param($parts)
+      $known = ($parts | Measure-Object Known -Sum).Sum
+      $eCore = ($parts | Measure-Object ECore -Sum).Sum
+      if ($known) { '{0:N1}% ({1}/{2})' -f ($eCore / $known * 100), $eCore, $known } else { '-' }
+    }
+    "    E코어 비율(P코어 $PCores 밖): 튀지 않은 프레임 {0}, 튄 프레임 {1}" -f (& $share @($g.Group.CalmECore)), (& $share @($g.Group.SpikeECore))
+  }
 }
 
 ''
@@ -208,9 +244,10 @@ foreach ($s in $perScenario) {
     $rec = $row.Record
     $at = if ($null -ne $rec.AtUs) { '{0:N3} s' -f ($rec.AtUs / 1e6) } else { '-' }
     $faults = if ($null -ne $rec.Faults) { '{0} (p99 {1}){2}' -f $rec.Faults, $row.FaultP99, $(if ($row.FaultSpike) { ' 몰림' } else { '' }) } else { '-' }
-    "  [{0}] {1} #{2} at {3}: 작업 {4} ms (layout/prepaint/paint {5}/{6}/{7}), CPU 비율 {8} ({9}), 폴트 {10}, 가장 긴 뷰 {11}" -f `
+    $processor = if ($null -ne $rec.Processor) { ", 프로세서 $($rec.Processor)" } else { '' }
+    "  [{0}] {1} #{2} at {3}: 작업 {4} ms (layout/prepaint/paint {5}/{6}/{7}), CPU 비율 {8} ({9}), 폴트 {10}, 가장 긴 뷰 {11}{12}" -f `
       $s.File, $s.Scenario, $rec.Frame, $at, (Format-Ms $rec.WorkUs), (Format-Ms $rec.LayoutUs), (Format-Ms $rec.PrepaintUs),
-      (Format-Ms $rec.PaintUs), (Format-Ratio $row.Ratio), $row.Class, $faults, $row.View
+      (Format-Ms $rec.PaintUs), (Format-Ratio $row.Ratio), $row.Class, $faults, $row.View, $processor
   }
 }
 

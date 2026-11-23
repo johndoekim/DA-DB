@@ -1,7 +1,7 @@
 //! 스크롤 프레임 측정(`frame-probe` 기능을 켠 빌드에만 들어간다).
 //!
 //! `DADB_SCROLL_PROBE`에 결과 파일 경로를 넣고 측정 모드 연결(`DADB_PROBE_CONNECT`)과 함께 띄우면
-//! [`SCROLL_SQL`]의 결과 10만 행 × 20열을 실제로 다 받은 뒤 시나리오대로 스스로
+//! [`SCROLL_SQL`](또는 `DADB_SCROLL_PROBE_SQL`)의 결과를 실제로 다 받은 뒤 시나리오대로 스스로
 //! 스크롤하며 GPUI 프로파일러의 프레임 기록을 모아 파일에 쓰고 종료한다. 결과 파일 형식은
 //! `mydocs/manual/perf_measurement.md`의 스크롤 절에 있다.
 
@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::profiler::journal::{
     ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry,
@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
-use crate::thread_usage::{self, UsageSample};
+use crate::thread_usage::{self, PowerThrottling, UsageSample};
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
@@ -41,6 +41,10 @@ FROM generate_series(1, 100000) AS g";
 pub const SCROLL_PROBE_WINDOW_ENV: &str = "DADB_SCROLL_PROBE_WINDOW";
 /// 돌릴 시나리오(쉼표로 나눈 이름)를 담는 환경변수 이름. 없으면 [`Scenario::DEFAULT`].
 pub const SCROLL_PROBE_SCENARIOS_ENV: &str = "DADB_SCROLL_PROBE_SCENARIOS";
+/// 측정 쿼리를 바꾸는 환경변수 이름(조사용). 없거나 비었으면 [`SCROLL_SQL`].
+pub const SCROLL_PROBE_SQL_ENV: &str = "DADB_SCROLL_PROBE_SQL";
+/// 실행 속도 전원 제한을 끄는 환경변수 이름(조사용). 값이 `off`일 때만 끈다.
+pub const SCROLL_PROBE_THROTTLE_ENV: &str = "DADB_SCROLL_PROBE_THROTTLE";
 
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
@@ -112,6 +116,33 @@ pub fn scenarios(value: Option<&OsStr>) -> Vec<Scenario> {
         .unwrap_or_else(|| Scenario::DEFAULT.to_vec())
 }
 
+/// 측정 쿼리. 값이 없거나 비었으면 [`SCROLL_SQL`].
+pub fn probe_sql(value: Option<&OsStr>) -> String {
+    value
+        .and_then(OsStr::to_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(SCROLL_SQL)
+        .to_owned()
+}
+
+/// 측정 프로세스의 실행 속도 전원 제한을 어떻게 할지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottlingRequest {
+    /// 운영체제에 맡긴다.
+    Default,
+    /// 프로세스와 UI 스레드의 제한을 끈다.
+    Off,
+}
+
+/// 전원 제한 요청. 값이 정확히 `off`일 때만 끈다.
+pub fn throttling_request(value: Option<&OsStr>) -> ThrottlingRequest {
+    if value == Some(OsStr::new("off")) {
+        ThrottlingRequest::Off
+    } else {
+        ThrottlingRequest::Default
+    }
+}
+
 /// 스크롤 측정 설정. `main.rs`가 환경변수로 만든다.
 pub struct ScrollProbe {
     /// 결과 파일 경로.
@@ -120,6 +151,10 @@ pub struct ScrollProbe {
     pub window_size: (f32, f32),
     /// 차례로 돌 시나리오.
     pub scenarios: Vec<Scenario>,
+    /// 측정 쿼리.
+    pub sql: String,
+    /// 전원 제한 요청.
+    pub throttling: ThrottlingRequest,
 }
 
 /// 시나리오대로 다음 프레임에 맨 위에 둘 행을 정한다.
@@ -195,6 +230,8 @@ pub struct FrameRecord {
     pub faults: Option<u64>,
     /// 기준 시각부터 draw 시작까지.
     pub at_us: u64,
+    /// draw 직전 표본 때 UI 스레드가 돌던 논리 프로세서 번호. 표본이 없으면 `None`.
+    pub processor: Option<u32>,
     /// draw 시작과 끝. 뷰 기록을 프레임에 붙일 때 쓰고 파일에는 쓰지 않는다.
     pub draw_start: Instant,
     pub draw_end: Instant,
@@ -205,6 +242,8 @@ pub struct FrameRecord {
 pub struct FrameUsage {
     pub cpu_us: Option<u64>,
     pub faults: Option<u64>,
+    /// draw 직전 표본 때의 논리 프로세서 번호.
+    pub processor: Option<u32>,
 }
 
 /// 매 프레임 draw 직전에 찍은 표본. 시각 순으로 쌓인다.
@@ -241,6 +280,7 @@ impl UsageLog {
                 .zip(self.cycles_per_us)
                 .map(|(cycles, rate)| cycles_to_us(cycles, rate)),
             faults: next.faults.checked_sub(before.faults),
+            processor: Some(before.processor),
         }
     }
 }
@@ -288,6 +328,7 @@ pub fn records_from_events(
                         cpu_us: frame_usage.cpu_us,
                         faults: frame_usage.faults,
                         at_us: micros(timing.draw_start.saturating_duration_since(anchor)),
+                        processor: frame_usage.processor,
                         draw_start: timing.draw_start,
                         draw_end: timing.draw_end,
                     });
@@ -303,7 +344,7 @@ pub fn records_from_events(
 pub fn format_record(record: &FrameRecord) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         record.scenario.label(),
         optional(record.work_us),
         record.draw_us,
@@ -313,7 +354,8 @@ pub fn format_record(record: &FrameRecord) -> String {
         record.paint_us,
         optional(record.cpu_us),
         optional(record.faults),
-        record.at_us
+        record.at_us,
+        optional(record.processor.map(u64::from))
     )
 }
 
@@ -386,10 +428,27 @@ pub fn window_size(value: Option<&OsStr>) -> (f32, f32) {
 pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Window) {
     window.activate_window();
     let started = Instant::now();
+    // UI 스레드에서 부른다. 끄기에 실패해도 다시 읽은 값이 결과 파일에 남아 스크립트가 알아챈다.
+    if probe.throttling == ThrottlingRequest::Off {
+        thread_usage::disable_power_throttling();
+    }
+    let throttle = thread_usage::power_throttling().map_or_else(
+        || "-".to_owned(),
+        |(process, thread): (PowerThrottling, PowerThrottling)| {
+            format!("{}/{}", process.label(), thread.label())
+        },
+    );
     let runner = Runner {
         path: probe.path,
         window_size: probe.window_size,
         scenarios: probe.scenarios,
+        sql: if probe.sql == SCROLL_SQL {
+            "default"
+        } else {
+            "custom"
+        },
+        throttle,
+        anchor_unix_ms: None,
         results,
         window_id: window.window_handle().window_id(),
         started,
@@ -439,6 +498,12 @@ struct Runner {
     path: PathBuf,
     window_size: (f32, f32),
     scenarios: Vec<Scenario>,
+    /// 측정 쿼리가 기본(`default`)인지 바꾼 것(`custom`)인지.
+    sql: &'static str,
+    /// 다시 읽은 전원 제한 상태(`프로세스/UI 스레드`). 읽지 못하면 `-`.
+    throttle: String,
+    /// 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록과 맞출 때 쓴다.
+    anchor_unix_ms: Option<u128>,
     results: Entity<ResultPanel>,
     window_id: WindowId,
     started: Instant,
@@ -614,6 +679,10 @@ impl Runner {
         self.usage = UsageLog::new(thread_usage::cycles_per_us());
         self.anchor = Instant::now();
         self.qpc_anchor = thread_usage::qpc_now();
+        self.anchor_unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_millis());
         self.journal = Some(cx.foreground_journal().collector());
         gpui_kit::set_trace_enabled(true);
         self.prepare(0, cx)
@@ -681,16 +750,21 @@ impl Runner {
             .collect::<Vec<_>>()
             .join(",");
         let (width, height) = self.window_size;
+        let anchor_unix_ms = self
+            .anchor_unix_ms
+            .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
         let header = format!(
-            "# frame-probe v3 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
+            "# frame-probe v4 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
              scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
-             qpc_freq={qpc_freq} journal_lost={}",
+             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} anchor_unix_ms={anchor_unix_ms}",
             self.actual_window,
             self.active,
             self.results.read(cx).row_count(cx),
             rate(self.usage.cycles_per_us),
             rate(self.cycles_per_us_end),
-            self.journal_lost
+            self.journal_lost,
+            self.throttle,
+            self.sql
         );
         // 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
         if let Ok(mut file) = OpenOptions::new().append(true).open(&self.path) {
@@ -715,8 +789,9 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        FrameRecord, FrameUsage, REDRAW_FRAMES, Scenario, ScrollPlan, UsageLog, ViewRecord,
-        format_record, format_views, records_from_events, scenarios, views_of_frames, window_size,
+        FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan,
+        ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views, probe_sql,
+        records_from_events, scenarios, throttling_request, views_of_frames, window_size,
     };
     use crate::thread_usage::UsageSample;
 
@@ -749,11 +824,13 @@ mod tests {
         })
     }
 
+    /// 표본. 프로세서 번호는 시각(ms)을 16으로 나눈 나머지로 정해 표본마다 다르게 한다.
     fn usage_sample(base: Instant, at_ms: u64, cycles: u64, faults: u64) -> UsageSample {
         UsageSample {
             at: base + Duration::from_millis(at_ms),
             cycles,
             faults,
+            processor: u32::try_from(at_ms % 16).expect("small"),
         }
     }
 
@@ -779,6 +856,7 @@ mod tests {
             cpu_us: None,
             faults: None,
             at_us: 0,
+            processor: None,
             draw_start: base + ms(start_ms),
             draw_end: base + ms(end_ms),
         }
@@ -943,6 +1021,7 @@ mod tests {
             FrameUsage {
                 cpu_us: Some(15_000),
                 faults: Some(8),
+                processor: Some(0),
             }
         );
     }
@@ -960,6 +1039,7 @@ mod tests {
         let unknown = FrameUsage {
             cpu_us: None,
             faults: None,
+            processor: None,
         };
 
         assert_eq!(log.for_draw(base + Duration::from_millis(1)), unknown);
@@ -982,6 +1062,7 @@ mod tests {
             FrameUsage {
                 cpu_us: None,
                 faults: Some(2),
+                processor: Some(0),
             }
         );
     }
@@ -1010,6 +1091,7 @@ mod tests {
         assert_eq!(records[0].at_us, 2_000);
         assert_eq!(records[0].cpu_us, Some(12_000));
         assert_eq!(records[0].faults, Some(4));
+        assert_eq!(records[0].processor, Some(1));
     }
 
     #[test]
@@ -1074,6 +1156,7 @@ mod tests {
             cpu_us: Some(11_500),
             faults: Some(4),
             at_us: 250_000,
+            processor: Some(3),
             ..record_at(base, 0, 9)
         };
         let unmeasured = FrameRecord {
@@ -1082,16 +1165,39 @@ mod tests {
             missed: None,
             cpu_us: None,
             faults: None,
+            processor: None,
             ..measured
         };
 
         assert_eq!(
             format_record(&measured),
-            "S1\t12000\t9000\t0\t1000\t2000\t3000\t11500\t4\t250000"
+            "S1\t12000\t9000\t0\t1000\t2000\t3000\t11500\t4\t250000\t3"
         );
         assert_eq!(
             format_record(&unmeasured),
-            "S3\t-\t9000\t-\t1000\t2000\t3000\t-\t-\t250000"
+            "S3\t-\t9000\t-\t1000\t2000\t3000\t-\t-\t250000\t-"
         );
+    }
+
+    #[test]
+    fn probe_sql_uses_value_or_default() {
+        assert_eq!(probe_sql(None), SCROLL_SQL);
+        assert_eq!(probe_sql(Some(OsStr::new(""))), SCROLL_SQL);
+        assert_eq!(probe_sql(Some(OsStr::new("SELECT 1"))), "SELECT 1");
+    }
+
+    #[test]
+    fn throttling_request_is_off_only_for_off() {
+        assert_eq!(
+            throttling_request(Some(OsStr::new("off"))),
+            ThrottlingRequest::Off
+        );
+        for value in [None, Some(""), Some("on"), Some("OFF ")] {
+            assert_eq!(
+                throttling_request(value.map(OsStr::new)),
+                ThrottlingRequest::Default,
+                "{value:?}"
+            );
+        }
     }
 }

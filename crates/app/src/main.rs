@@ -62,6 +62,12 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
                 scenarios: scroll_probe::scenarios(
                     std::env::var_os(scroll_probe::SCROLL_PROBE_SCENARIOS_ENV).as_deref(),
                 ),
+                sql: scroll_probe::probe_sql(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_SQL_ENV).as_deref(),
+                ),
+                throttling: scroll_probe::throttling_request(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_THROTTLE_ENV).as_deref(),
+                ),
             }
         }),
     };

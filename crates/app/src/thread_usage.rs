@@ -20,13 +20,17 @@ pub struct UsageSample {
     pub cycles: u64,
     /// 프로세스가 지금까지 낸 페이지 폴트 수(다른 스레드 포함).
     pub faults: u64,
+    /// 표본을 찍을 때 이 스레드가 돌던 논리 프로세서 번호(프로세서 그룹 안).
+    pub processor: u32,
 }
 
 /// 지금 스레드의 표본. Windows가 아니거나 API 호출이 실패하면 `None`.
 #[cfg(windows)]
 pub fn sample() -> Option<UsageSample> {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThread,
+    };
     use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
     let size = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
@@ -34,15 +38,17 @@ pub fn sample() -> Option<UsageSample> {
     let mut cycles = 0u64;
     let mut counters = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: 현재 스레드·프로세스 의사 핸들은 항상 유효하고 닫지 않아도 된다. 출력 포인터는 이 함수의
-    // 지역 변수를 가리키고, `cb`에는 그 구조체의 크기를 넘긴다.
-    let ok = unsafe {
-        QueryThreadCycleTime(GetCurrentThread(), &raw mut cycles).is_ok()
-            && GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size).is_ok()
+    // 지역 변수를 가리키고, `cb`에는 그 구조체의 크기를 넘긴다. `GetCurrentProcessorNumber`는 인자가 없다.
+    let (ok, processor) = unsafe {
+        let ok = QueryThreadCycleTime(GetCurrentThread(), &raw mut cycles).is_ok()
+            && GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size).is_ok();
+        (ok, GetCurrentProcessorNumber())
     };
     ok.then(|| UsageSample {
         at,
         cycles,
         faults: u64::from(counters.PageFaultCount),
+        processor,
     })
 }
 
@@ -94,12 +100,162 @@ pub fn qpc_now() -> Option<(i64, i64)> {
     None
 }
 
+/// 실행 속도 전원 제한(Windows의 `EcoQoS`) 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerThrottling {
+    /// 따로 정하지 않았다. 운영체제가 알아서 제한할 수 있다.
+    Default,
+    /// 제한하지 않게 했다.
+    Off,
+    /// 제한하게 했다.
+    On,
+}
+
+impl PowerThrottling {
+    /// 결과 파일에 쓰는 이름.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    /// `PROCESS_POWER_THROTTLING_STATE`(스레드도 같은 꼴)의 실행 속도 비트를 읽는다.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "Windows에서만 읽는다"))]
+    const fn from_masks(control: u32, state: u32, execution_speed: u32) -> Self {
+        if control & execution_speed == 0 {
+            Self::Default
+        } else if state & execution_speed == 0 {
+            Self::Off
+        } else {
+            Self::On
+        }
+    }
+}
+
+/// 이 프로세스와 지금 스레드의 실행 속도 전원 제한을 끈다. 둘 다 성공하면 `true`.
+#[cfg(windows)]
+pub fn disable_power_throttling() -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation, SetThreadInformation,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+
+    let process = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let thread = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let (Some(process_size), Some(thread_size)) = (size_u32(&process), size_u32(&thread)) else {
+        return false;
+    };
+    // SAFETY: 현재 프로세스·스레드 의사 핸들은 항상 유효하다. 입력 포인터는 이 함수의 지역 변수를
+    // 가리키고, 크기는 그 구조체의 크기다.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const process).cast(),
+            process_size,
+        )
+        .is_ok()
+            && SetThreadInformation(
+                GetCurrentThread(),
+                ThreadPowerThrottling,
+                (&raw const thread).cast(),
+                thread_size,
+            )
+            .is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_power_throttling() -> bool {
+    false
+}
+
+/// 이 프로세스와 지금 스레드의 실행 속도 전원 제한 상태를 다시 읽는다. 읽지 못하면 `None`.
+#[cfg(windows)]
+pub fn power_throttling() -> Option<(PowerThrottling, PowerThrottling)> {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessInformation, GetThreadInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+
+    let mut process = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ..PROCESS_POWER_THROTTLING_STATE::default()
+    };
+    let mut thread = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ..THREAD_POWER_THROTTLING_STATE::default()
+    };
+    let process_size = size_u32(&process)?;
+    let thread_size = size_u32(&thread)?;
+    // SAFETY: 현재 프로세스·스레드 의사 핸들은 항상 유효하다. 출력 포인터는 이 함수의 지역 변수를
+    // 가리키고, 크기는 그 구조체의 크기다.
+    let ok = unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw mut process).cast(),
+            process_size,
+        )
+        .is_ok()
+            && GetThreadInformation(
+                GetCurrentThread(),
+                ThreadPowerThrottling,
+                (&raw mut thread).cast(),
+                thread_size,
+            )
+            .is_ok()
+    };
+    ok.then(|| {
+        (
+            PowerThrottling::from_masks(
+                process.ControlMask,
+                process.StateMask,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            ),
+            PowerThrottling::from_masks(
+                thread.ControlMask,
+                thread.StateMask,
+                THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            ),
+        )
+    })
+}
+
+#[cfg(not(windows))]
+pub fn power_throttling() -> Option<(PowerThrottling, PowerThrottling)> {
+    None
+}
+
+#[cfg(windows)]
+fn size_u32<T>(_: &T) -> Option<u32> {
+    u32::try_from(std::mem::size_of::<T>()).ok()
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::hint::black_box;
     use std::time::{Duration, Instant};
 
-    use super::{cycles_per_us, qpc_now, sample};
+    use super::{
+        PowerThrottling, cycles_per_us, disable_power_throttling, power_throttling, qpc_now, sample,
+    };
 
     fn spin(duration: Duration) {
         let start = Instant::now();
@@ -146,5 +302,26 @@ mod tests {
         let (_, frequency) = qpc_now().expect("qpc");
 
         assert!(frequency > 0);
+    }
+
+    #[test]
+    fn sample_names_a_logical_processor_of_this_machine() {
+        let processors = std::thread::available_parallelism().expect("parallelism");
+        let sample = sample().expect("sample");
+
+        assert!(
+            usize::try_from(sample.processor).expect("u32 fits usize") < processors.get(),
+            "{sample:?}"
+        );
+    }
+
+    #[test]
+    fn power_throttling_reads_back_off_after_disabling() {
+        assert!(disable_power_throttling());
+
+        assert_eq!(
+            power_throttling(),
+            Some((PowerThrottling::Off, PowerThrottling::Off))
+        );
     }
 }

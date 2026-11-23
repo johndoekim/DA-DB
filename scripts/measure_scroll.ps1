@@ -9,7 +9,7 @@
 "loaded" 줄을 쓰고 2초 기다린다. 이때 이 스크립트가 메모리를 읽는다. 그 뒤 앱은 시나리오(-Scenarios, 기본 S1·S2·S3)대로
 스스로 스크롤하며 GPUI 프로파일러의 프레임 기록을 파일에 쓰고 종료한다.
 판정: 유효한 회 모두에서 S1·S2의 모든 프레임 작업 시간이 16.7ms 이하이면 통과. S1·S2를 모두 돌리지 않거나
-조사용 시나리오(S0·S1b)를 넣으면 판정하지 않는다. 조사용 실행은 못 잰 프레임이 있어도 무효로 하지 않는다.
+조사용 실행(S0·S1b, -NoThrottle, -Sql)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이 있어도 무효로 하지 않는다.
 측정 조건(잠금 해제, 창 활성, AC 전원)과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 .EXAMPLE
@@ -17,6 +17,7 @@ cargo build --release -p dadb-app --features frame-probe --target-dir target/fra
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1,S1b,S0 -Priority High
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1 -NoThrottle
 
 결과 파일은 target/measure/scroll-<창>-<시각>-<회>.txt로 보관한다. 분석은 scripts/analyze_scroll.ps1로 한다.
 #>
@@ -34,7 +35,11 @@ param(
   # 측정 프로세스의 우선순위.
   [ValidateSet('Normal', 'AboveNormal', 'High')] [string]$Priority = 'Normal',
   # 측정 프로세스의 코어 마스크(0x로 시작하는 16진수). 비우면 바꾸지 않는다.
-  [ValidatePattern('^(0x[0-9a-fA-F]+)?$')] [string]$Affinity = ''
+  [ValidatePattern('^(0x[0-9a-fA-F]+)?$')] [string]$Affinity = '',
+  # 조사용: 측정 프로세스와 UI 스레드의 실행 속도 전원 제한(EcoQoS)을 끈다.
+  [switch]$NoThrottle,
+  # 조사용: 측정 쿼리를 바꾼다. 비우면 scroll_probe.rs의 SCROLL_SQL.
+  [string]$Sql = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -43,9 +48,12 @@ $Judged = @('S1', 'S2')
 # 프레임이 없거나 못 잰 프레임이 있으면 그 회를 무효로 하는 시나리오(S3는 참고라 보지 않는다).
 $Checked = @('S0', 'S1', 'S1b', 'S2')
 $scenarioList = @($Scenarios -split ',')
-# 조사용 실행(S0·S1b를 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
+# 조사용 실행(S0·S1b, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
 # 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
-$Investigation = @($scenarioList | Where-Object { $_ -in 'S0', 'S1b' }).Count -gt 0
+$Investigation = $NoThrottle -or [bool]$Sql -or @($scenarioList | Where-Object { $_ -in 'S0', 'S1b' }).Count -gt 0
+# 결과 파일 헤더에 앱이 다시 읽어 남기는 값의 기댓값. v2·v3 파일에는 없고 늘 기본값이다.
+$expectedThrottle = if ($NoThrottle) { 'off/off' } else { 'default/default' }
+$expectedSql = if ($Sql) { 'custom' } else { 'default' }
 $requestedAffinity = if ($Affinity) { [Convert]::ToInt64($Affinity.Substring(2), 16) } else { $null }
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -78,7 +86,8 @@ function Measure-Once([int]$index) {
   $resultFile = Join-Path ([IO.Path]::GetTempPath()) "dadb_scroll_$([guid]::NewGuid()).txt"
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
-  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW', 'DADB_SCROLL_PROBE_SCENARIOS') {
+  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW', 'DADB_SCROLL_PROBE_SCENARIOS',
+    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE') {
     $psi.Environment.Remove($name) | Out-Null
   }
   $psi.Environment['DADB_SCROLL_PROBE'] = $resultFile
@@ -86,6 +95,8 @@ function Measure-Once([int]$index) {
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
   $psi.Environment['DADB_SCROLL_PROBE_SCENARIOS'] = $Scenarios
   if ($Window) { $psi.Environment['DADB_SCROLL_PROBE_WINDOW'] = $Window }
+  if ($Sql) { $psi.Environment['DADB_SCROLL_PROBE_SQL'] = $Sql }
+  if ($NoThrottle) { $psi.Environment['DADB_SCROLL_PROBE_THROTTLE'] = 'off' }
 
   $lockedAtStart = Test-SessionLocked
   $proc = [Diagnostics.Process]::Start($psi)
@@ -180,6 +191,10 @@ function Measure-Once([int]$index) {
   # v2 파일(#17 이전 빌드)에는 scenarios가 없고 늘 기본 시나리오를 돈다.
   $recordedScenarios = if ($fields.ContainsKey('scenarios')) { $fields['scenarios'] } else { 'S1,S2,S3' }
   if ($recordedScenarios -ne $Scenarios) { $invalidReasons += "시나리오가 요청과 다름(요청 $Scenarios, 기록 $recordedScenarios)" }
+  $recordedThrottle = if ($fields.ContainsKey('throttle')) { $fields['throttle'] } else { 'default/default' }
+  if ($recordedThrottle -ne $expectedThrottle) { $invalidReasons += "전원 제한이 요청과 다름(요청 $expectedThrottle, 기록 $recordedThrottle)" }
+  $recordedSql = if ($fields.ContainsKey('sql')) { $fields['sql'] } else { 'default' }
+  if ($recordedSql -ne $expectedSql) { $invalidReasons += "측정 쿼리가 요청과 다름(요청 $expectedSql, 기록 $recordedSql)" }
   if ($condition.Priority -ne $Priority) { $invalidReasons += "우선순위가 요청과 다름(요청 $Priority, 실제 $($condition.Priority))" }
   if ($null -ne $requestedAffinity -and $condition.Affinity -ne $requestedAffinity) {
     $invalidReasons += "코어 마스크가 요청과 다름(요청 $Affinity, 실제 0x{0:X})" -f $condition.Affinity
@@ -210,8 +225,8 @@ $results = for ($i = 1; $i -le $Runs; $i++) {
   "== {0}회: window={1} actual={2} physical={3} scale={4} refresh_hz={5} active={6} rows={7} {8}" -f $i, $f['window'], $f['actual'],
     $f['physical'], $f['scale'], $f['refresh_hz'], $f['active'], $f['rows'],
     $(if ($r.Valid) { '유효' } else { "무효(" + ($r.InvalidReasons -join ', ') + ")" }) | Out-Host
-  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} {4}" -f $f['scenarios'], $f['cycles_per_us'], $f['cycles_per_us_end'],
-    $f['journal_lost'], ($r.Condition -replace '^# condition ', '') | Out-Host
+  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} throttle={4} sql={5} {6}" -f $f['scenarios'], $f['cycles_per_us'],
+    $f['cycles_per_us_end'], $f['journal_lost'], $f['throttle'], $f['sql'], ($r.Condition -replace '^# condition ', '') | Out-Host
   if ($r.Memory) {
     "   적재 {0:N0} ms, 적재 후 메모리: Private Bytes {1:N1} MB, 개인 작업 집합 {2:N1} MB, Working Set {3:N1} MB" -f $r.Memory.LoadedMs,
       ($r.Memory.PrivateBytes / 1MB), ($r.Memory.PrivateWorkingSet / 1MB), ($r.Memory.WorkingSet / 1MB) | Out-Host
@@ -234,6 +249,7 @@ foreach ($scenario in $scenarioList) {
     $all.Count, (Format-Ms (Get-Percentile $all 0.5)), (Format-Ms (Get-Percentile $all 0.99)), (Format-Ms $(if ($all.Count) { $all[-1] })), $over
 }
 $verdict = if ($Investigation) {
+  # S0·S1b가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
   '판정 안 함(조사용 실행이다)'
 }
 elseif (@($Judged | Where-Object { $_ -notin $scenarioList }).Count -gt 0) {
