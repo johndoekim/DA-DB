@@ -123,7 +123,8 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - 이전 기준(#7~#16)은 "모든 프레임 작업 시간 16.7ms 이하"였다. 데스크톱 운영체제에서는 다른 프로세스 부하 때문에 평소에도 맞출 수 없어 바꿨다(평소 S1 놓친 갱신 0.13%, [#17 4단계](../working/task_17_stage4.md)).
   - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S0·S1·S1b·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
   - 결과 파일의 `scenarios=`가 요청과 다르거나, 다시 읽은 우선순위·코어 마스크가 요청과 다른 회도 무효다.
-  - 무효인 회는 다시 잰다. 유효한 회가 `-Runs`개가 되거나 시도가 그 2배가 되면 멈추고, PC가 잠기면 바로 멈춘다. 유효한 회가 모자라면 "판정 불가"로 끝난다. S1·S2를 모두 돌리지 않았으면 "판정 안 함"으로 끝난다.
+  - 다른 프로세스 CPU나 창 비활성으로 무효가 된 회만 다시 잰다(유효한 회가 `-Runs`개가 되거나 시도가 그 2배가 될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나, 요청과 다른 조건처럼 다시 재도 같은 이유로 무효이면 더 재지 않는다. 느린 회를 골라 버리면 판정이 통과 쪽으로 치우치기 때문이다. PC가 잠겨도 멈춘다.
+  - 유효한 회가 모자라면 "판정 불가"로 끝난다. 무효인 회가 있으면 그 회까지 합친 놓친 갱신도 보인다. S1·S2를 모두 돌리지 않았으면 "판정 안 함"으로 끝난다.
   - 결과 파일의 `throttle=`·`sql=`이 요청과 다른 회도 무효다.
   - 판정 측정에서는 측정하는 동안(적재 직후부터 앱이 끝날 때까지) 다른 프로세스가 쓴 CPU가 150%(코어 1.5개)를 넘은 회도 무효다. 성능 카운터로 모든 프로세스(서비스 포함)를 보고, 측정 앱, 스크립트, Idle, System은 뺀다.
   - 조사용 실행(`-Scenarios`에 S0이나 S1b를 넣거나, `-NoThrottle`이나 `-Sql`을 준 실행)은 판정하지 않는다. 못 잰 프레임이나 다른 프로세스 부하가 있어도 무효로 하지 않고 개수와 값만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
@@ -142,7 +143,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 
   ```
   loaded <적재에 걸린 ms>
-  # frame-probe v3 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> anchor_unix_ms=<ms|->
+  # frame-probe v4 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> anchor_unix_ms=<ms|->
   <시나리오>	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>	<cpu_us|->	<faults|->	<at_us>	<processor|->
   ...
   # view <id> <뷰 타입 이름>

@@ -9,7 +9,9 @@
 "loaded" 줄을 쓰고 2초 기다린다. 이때 이 스크립트가 메모리를 읽는다. 그 뒤 앱은 시나리오(-Scenarios, 기본 S1·S2·S3)대로
 스스로 스크롤하며 GPUI 프로파일러의 프레임 기록을 파일에 쓰고 종료한다.
 판정(#17에서 정함): 유효한 회를 합쳐 놓친 화면 갱신이 S1 0.5% 이하, S2 0.1% 이하이면 통과.
-무효인 회는 다시 잰다(유효한 회가 -Runs개가 되거나 시도가 -Runs의 2배가 될 때까지, PC가 잠기면 멈춘다).
+무효인 회는 다른 프로세스 CPU나 창 비활성 때문일 때만 다시 잰다(유효한 회가 -Runs개가 되거나 시도가 -Runs의 2배가
+될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나 다시 재도 같은 이유(요청과 다른 조건)로 무효이면 더 재지 않고,
+PC가 잠겨도 멈춘다.
 판정 측정에서는 측정하는 동안 다른 프로세스가 CPU를 150%(코어 1.5개) 넘게 쓴 회도 무효다.
 S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b, -NoThrottle, -Sql)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
 다른 프로세스 부하로 무효로 하지 않는다.
@@ -87,6 +89,20 @@ function Get-Condition([Diagnostics.Process]$proc) {
     Priority = $proc.PriorityClass.ToString()
     Affinity = $proc.ProcessorAffinity.ToInt64()
   }
+}
+
+# 무효 이유. -Retry는 같은 조건으로 다시 재면 풀릴 수 있는 환경 탓(다른 프로세스 부하, 창 비활성)에만 붙인다.
+function New-InvalidReason([string]$text, [switch]$Retry) {
+  [pscustomobject]@{ Text = $text; Retry = [bool]$Retry }
+}
+
+# 한 회의 무효 이유로 다음 할 일을 정한다: valid(유효), retry(다시 잰다), stop(더 재지 않는다).
+# 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 다시 재서 바꾸면 느린 회를 골라 버리게 된다. 시나리오처럼 요청과
+# 다른 것은 다시 재도 같다. 그래서 -Retry가 아닌 이유가 하나라도 있으면 멈춘다(#17 최종 검토).
+function Get-RetryDecision([object[]]$reasons) {
+  if (-not $reasons -or $reasons.Count -eq 0) { return 'valid' }
+  if (@($reasons | Where-Object { -not $_.Retry }).Count -gt 0) { return 'stop' }
+  'retry'
 }
 
 # 프로세스별 누적 CPU 시간(100ns 단위)과 그 시각. 서비스도 읽히도록 성능 카운터를 쓴다. Idle과 System은 뺀다.
@@ -222,26 +238,26 @@ function Measure-Once([int]$index) {
   $done = $lines -contains 'done'
   $active = $fields['active'] -eq 'true'
   $invalidReasons = @()
-  if (-not $done) { $invalidReasons += 'done 줄 없음' }
-  if (-not $active) { $invalidReasons += '창 비활성' }
-  if ($lockedAtStart -or $lockedAtEnd) { $invalidReasons += 'PC 잠김' }
+  if (-not $done) { $invalidReasons += New-InvalidReason 'done 줄 없음' }
+  if (-not $active) { $invalidReasons += New-InvalidReason '창 비활성' -Retry }
+  if ($lockedAtStart -or $lockedAtEnd) { $invalidReasons += New-InvalidReason 'PC 잠김' }
   # v2 파일(#17 이전 빌드)에는 scenarios가 없고 늘 기본 시나리오를 돈다.
   $recordedScenarios = if ($fields.ContainsKey('scenarios')) { $fields['scenarios'] } else { 'S1,S2,S3' }
-  if ($recordedScenarios -ne $Scenarios) { $invalidReasons += "시나리오가 요청과 다름(요청 $Scenarios, 기록 $recordedScenarios)" }
+  if ($recordedScenarios -ne $Scenarios) { $invalidReasons += New-InvalidReason "시나리오가 요청과 다름(요청 $Scenarios, 기록 $recordedScenarios)" }
   $recordedThrottle = if ($fields.ContainsKey('throttle')) { $fields['throttle'] } else { 'default/default' }
-  if ($recordedThrottle -ne $expectedThrottle) { $invalidReasons += "전원 제한이 요청과 다름(요청 $expectedThrottle, 기록 $recordedThrottle)" }
+  if ($recordedThrottle -ne $expectedThrottle) { $invalidReasons += New-InvalidReason "전원 제한이 요청과 다름(요청 $expectedThrottle, 기록 $recordedThrottle)" }
   $recordedSql = if ($fields.ContainsKey('sql')) { $fields['sql'] } else { 'default' }
-  if ($recordedSql -ne $expectedSql) { $invalidReasons += "측정 쿼리가 요청과 다름(요청 $expectedSql, 기록 $recordedSql)" }
-  if ($condition.Priority -ne $Priority) { $invalidReasons += "우선순위가 요청과 다름(요청 $Priority, 실제 $($condition.Priority))" }
+  if ($recordedSql -ne $expectedSql) { $invalidReasons += New-InvalidReason "측정 쿼리가 요청과 다름(요청 $expectedSql, 기록 $recordedSql)" }
+  if ($condition.Priority -ne $Priority) { $invalidReasons += New-InvalidReason "우선순위가 요청과 다름(요청 $Priority, 실제 $($condition.Priority))" }
   if ($null -ne $requestedAffinity -and $condition.Affinity -ne $requestedAffinity) {
-    $invalidReasons += "코어 마스크가 요청과 다름(요청 $Affinity, 실제 0x{0:X})" -f $condition.Affinity
+    $invalidReasons += New-InvalidReason ("코어 마스크가 요청과 다름(요청 $Affinity, 실제 0x{0:X})" -f $condition.Affinity)
   }
   foreach ($s in $stats | Where-Object { $_.Scenario -in $Checked }) {
-    if ($s.Frames -eq 0) { $invalidReasons += "$($s.Scenario) 프레임 없음" }
-    if ($s.Unmeasured -gt 0 -and -not $Investigation) { $invalidReasons += "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
+    if ($s.Frames -eq 0) { $invalidReasons += New-InvalidReason "$($s.Scenario) 프레임 없음" }
+    if ($s.Unmeasured -gt 0 -and -not $Investigation) { $invalidReasons += New-InvalidReason "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
   }
   if (-not $Investigation -and $null -ne $otherCpu -and $otherCpu -gt $OtherCpuLimit) {
-    $invalidReasons += "다른 프로세스 CPU ${otherCpu}%(${OtherCpuLimit}% 넘음)"
+    $invalidReasons += New-InvalidReason "다른 프로세스 CPU ${otherCpu}%(${OtherCpuLimit}% 넘음)" -Retry
   }
   [pscustomobject]@{
     Index = $index
@@ -252,7 +268,8 @@ function Measure-Once([int]$index) {
     Memory = $memory
     Stats = $stats
     Valid = $invalidReasons.Count -eq 0
-    InvalidReasons = $invalidReasons
+    InvalidReasons = @($invalidReasons | ForEach-Object Text)
+    Decision = Get-RetryDecision $invalidReasons
   }
 }
 
@@ -261,7 +278,8 @@ New-Item -ItemType Directory -Force $measureDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 "결과 파일: $measureDir/scroll-*-$stamp-*.txt" | Out-Host
 
-# 무효인 회는 다시 잰다. 유효한 회가 $Runs개가 되거나 시도가 $Runs의 2배가 되면 멈춘다. PC가 잠기면 바로 멈춘다.
+# 무효인 회는 다시 잰다(Get-RetryDecision이 retry일 때만). 유효한 회가 $Runs개가 되거나 시도가 $Runs의 2배가 되면 멈추고,
+# PC가 잠기거나 다시 재면 안 되는 이유(stop)로 무효이면 바로 멈춘다.
 $results = [Collections.Generic.List[object]]::new()
 for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $Runs; $i++) {
   $r = Measure-Once $i
@@ -283,6 +301,10 @@ for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $R
       (Format-Ms $s.MaxLayoutUs), (Format-Ms $s.MaxPrepaintUs), (Format-Ms $s.MaxPaintUs) | Out-Host
   }
   if ($r.Locked) { 'PC가 잠겨 더 재지 않는다.' | Out-Host; break }
+  if ($r.Decision -eq 'stop') {
+    '다시 재도 풀리지 않거나 느린 회와 함께 오는 무효 이유라 더 재지 않는다.' | Out-Host
+    break
+  }
 }
 
 $valid = @($results | Where-Object Valid)
@@ -302,6 +324,16 @@ foreach ($scenario in $scenarioList) {
     $(if ($scenario -in $Judged) { '(판정)' } else { '(참고)' }), $frames, (Format-Ms (Get-Percentile $all 0.5)),
     (Format-Ms (Get-Percentile $all 0.99)), (Format-Ms $(if ($all.Count) { $all[-1] })), $over, $missed,
     $(if ($null -ne $missedRatio[$scenario]) { '{0:P3}' -f $missedRatio[$scenario] } else { '-' }), $limit
+}
+# 무효인 회가 있으면 그 회까지 합친 놓친 갱신도 보인다. 무효로 뺀 회가 결과를 바꿨는지 보려는 것이다.
+if ($results.Count -gt $valid.Count) {
+  $cells = foreach ($scenario in $scenarioList | Where-Object { $_ -in $Judged }) {
+    $stats = @($results | ForEach-Object { $_.Stats | Where-Object Scenario -eq $scenario })
+    $frames = ($stats | Measure-Object -Property Frames -Sum).Sum
+    $missed = ($stats | Measure-Object -Property Missed -Sum).Sum
+    '{0} {1}/{2} ({3})' -f $scenario, $missed, $frames, $(if ($frames) { '{0:P3}' -f ($missed / $frames) } else { '-' })
+  }
+  if ($cells) { "  모든 시도 합계(무효 포함) 놓친 갱신: $($cells -join ', ')" }
 }
 $verdict = if ($Investigation) {
   # S0·S1b가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
