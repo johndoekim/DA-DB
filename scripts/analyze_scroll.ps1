@@ -10,6 +10,8 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
   CPU 시간이 없으면(v2 파일 등) "모름"
 - 못 잰 프레임(작업 시간이 "-"): 튄 프레임으로 세고 "모름"으로 분류한다. 대개 draw만으로 한 화면 갱신 주기에 가까운
   느린 프레임이어서다. 중앙값과 분포에는 넣지 않는다.
+- CPU>경과: cpu_us가 다음 프레임까지의 경과 시간(at_us 간격 × 1.02 + 0.2 ms)을 넘는 프레임 수. 한 스레드의 CPU 시간은
+  경과 시간을 넘을 수 없으므로, 사이클을 시간으로 바꾸는 보정이 맞는지 본다(0.1% 이하여야 한다).
 - 페이지 폴트 몰림: 그 프레임의 폴트 수가 같은 파일·시나리오에서 튀지 않은 프레임의 99퍼센타일보다 크다.
 실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다.
 done 줄이 없거나 active=true가 아닌 파일은 이유를 보이고 뺀다.
@@ -31,6 +33,8 @@ $ComputeFrom = 0.9
 $ScenarioNames = @('S0', 'S1', 'S1b', 'S2', 'S3')
 $Classes = @('실행 못 함', '섞임', '계산', '모름')
 $Buckets = 15
+$CpuSlack = 1.02
+$CpuSlackUs = 200
 
 function Get-Percentile([double[]]$sorted, [double]$p) {
   if ($sorted.Count -eq 0) { return $null }
@@ -121,6 +125,17 @@ function Measure-Scenario($result, [string]$scenario) {
   $calmRatios = [double[]]@($calm | Where-Object { $null -ne $_.CpuUs -and $_.WorkUs -gt 0 } | ForEach-Object { $_.CpuUs / $_.WorkUs })
   $calmFaults = [double[]]@($calm | Where-Object { $null -ne $_.Faults } | ForEach-Object Faults | Sort-Object)
   $faultP99 = Get-Percentile $calmFaults 0.99
+  # 기록 줄은 파일 순서(프레임 순서)로 쌓인다. 시나리오의 마지막 프레임은 다음 시각이 없어 보지 않는다.
+  $ordered = @($result.Records | Where-Object Scenario -eq $scenario)
+  $cpuChecked = 0
+  $cpuOver = 0
+  for ($i = 0; $i -lt $ordered.Count - 1; $i++) {
+    $cur = $ordered[$i]
+    $next = $ordered[$i + 1]
+    if ($null -eq $cur.CpuUs -or $null -eq $cur.AtUs -or $null -eq $next.AtUs) { continue }
+    $cpuChecked++
+    if ($cur.CpuUs -gt ($next.AtUs - $cur.AtUs) * $CpuSlack + $CpuSlackUs) { $cpuOver++ }
+  }
   $spikeRows = foreach ($s in $spikes) {
     $ratio = if ($null -ne $s.CpuUs -and $null -ne $s.WorkUs -and $s.WorkUs -gt 0) { $s.CpuUs / $s.WorkUs } else { $null }
     $view = $result.TopViews["$scenario/$($s.Frame)"]
@@ -139,6 +154,8 @@ function Measure-Scenario($result, [string]$scenario) {
     Scenario = $scenario
     Frames = $measured.Count + $unmeasured.Count
     Unmeasured = $unmeasured.Count
+    CpuChecked = $cpuChecked
+    CpuOver = $cpuOver
     OverBudget = @($measured | Where-Object { $_.WorkUs -gt $BudgetUs }).Count
     MedianUs = $median
     Work = [double[]]@($measured.WorkUs)
@@ -176,11 +193,12 @@ foreach ($g in $groups) {
   $work = [double[]]@($g.Group | ForEach-Object { $_.Work } | Sort-Object)
   $ratios = [double[]]@($g.Group | ForEach-Object { $_.CalmRatios } | Sort-Object)
   $classCounts = ($Classes | ForEach-Object { $c = $_; '{0} {1}' -f $c, @($spikes | Where-Object Class -eq $c).Count }) -join ' / '
-  "  {0} {1}: 회 {2}, 프레임 {3} (못 잰 {4}), 16.7ms 초과 {5}, 튄 프레임 {6} (1,000프레임당 {7:N2}), 작업 중앙값 {8} ms, 튀지 않은 프레임 CPU 비율 중앙값 {9}, 분류 {10}, 폴트 몰림 {11}" -f `
+  "  {0} {1}: 회 {2}, 프레임 {3} (못 잰 {4}), 16.7ms 초과 {5}, 튄 프레임 {6} (1,000프레임당 {7:N2}), 작업 중앙값 {8} ms, 튀지 않은 프레임 CPU 비율 중앙값 {9}, 분류 {10}, 폴트 몰림 {11}, CPU>경과 {12}/{13}" -f `
     $first.Condition, $first.Scenario, $g.Count, $frames, ($g.Group | Measure-Object Unmeasured -Sum).Sum,
     ($g.Group | Measure-Object OverBudget -Sum).Sum, $spikes.Count,
     ($(if ($frames) { $spikes.Count / $frames * 1000 } else { 0 })), (Format-Ms (Get-Percentile $work 0.5)),
-    (Format-Ratio (Get-Percentile $ratios 0.5)), $classCounts, @($spikes | Where-Object FaultSpike).Count
+    (Format-Ratio (Get-Percentile $ratios 0.5)), $classCounts, @($spikes | Where-Object FaultSpike).Count,
+    ($g.Group | Measure-Object CpuOver -Sum).Sum, ($g.Group | Measure-Object CpuChecked -Sum).Sum
 }
 
 ''
