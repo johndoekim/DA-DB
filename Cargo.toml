@@ -19,6 +19,8 @@ async-trait = "0.1"
 tokio-postgres = "0.7"
 tokio = "1"
 futures-util = "0.3"
+# Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app의 측정용 빌드(frame-probe)에서만 켠다(#17).
+windows = "0.62"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 

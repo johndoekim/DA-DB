@@ -1525,6 +1525,7 @@ dependencies = [
  "dadb-drivers",
  "gpui-kit",
  "tokio",
+ "windows 0.62.2",
 ]
 
 [[package]]

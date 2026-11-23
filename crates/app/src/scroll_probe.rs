@@ -11,10 +11,16 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, Entity, FrameEvent, FrameTimingCollector, Window, WindowId};
+use gpui_kit::profiler::journal::{
+    ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry,
+};
+use gpui_kit::{
+    App, Entity, FrameEvent, FrameTimingCollector, ViewPhase, ViewTiming, Window, WindowId,
+};
 
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
+use crate::thread_usage::{self, UsageSample};
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
@@ -33,12 +39,16 @@ SELECT g::int8, g::int4, (g % 32767)::int2, g % 2 = 0, g * 0.5::float8, g::float
 FROM generate_series(1, 100000) AS g";
 /// 측정 창 크기(`가로x세로`, 논리 픽셀)를 담는 환경변수 이름. 없으면 1280x800.
 pub const SCROLL_PROBE_WINDOW_ENV: &str = "DADB_SCROLL_PROBE_WINDOW";
+/// 돌릴 시나리오(쉼표로 나눈 이름)를 담는 환경변수 이름. 없으면 [`Scenario::DEFAULT`].
+pub const SCROLL_PROBE_SCENARIOS_ENV: &str = "DADB_SCROLL_PROBE_SCENARIOS";
 
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
 const WHEEL_DURATION: Duration = Duration::from_secs(10);
 /// 맨 끝과 맨 앞을 20번 오간다.
 const JUMP_COUNT: usize = 40;
+/// S0에서 같은 화면을 다시 그리는 프레임 수(2560×1440 S1 한 회와 비슷하다).
+const REDRAW_FRAMES: usize = 4_000;
 /// 적재가 끝난 뒤 스크립트가 메모리를 읽을 시간.
 const SETTLE: Duration = Duration::from_secs(2);
 /// 시나리오 시작 위치로 옮긴 뒤 기록 전에 흘려보내는 프레임 수.
@@ -49,8 +59,12 @@ const DRAIN_FRAMES: u32 = 3;
 /// 측정 시나리오.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
+    /// S0(조사용): 스크롤하지 않고 같은 화면을 매 프레임 다시 그린다.
+    Redraw,
     /// S1: 맨 위에서 맨 아래까지 한 프레임에 한 화면씩.
     EndToEnd,
+    /// S1b(조사용): 같은 프로세스에서 S1을 한 번 더 돈다.
+    EndToEndAgain,
     /// S2: 한 프레임에 3행씩 10초.
     Wheel,
     /// S3: 맨 끝과 맨 앞을 20번 왕복.
@@ -58,27 +72,66 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    const ALL: [Self; 3] = [Self::EndToEnd, Self::Wheel, Self::Jump];
+    /// 시나리오를 정하지 않았을 때 도는 순서. 판정 측정과 같다.
+    pub const DEFAULT: [Self; 3] = [Self::EndToEnd, Self::Wheel, Self::Jump];
 
     /// 결과 파일에 쓰는 이름.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Redraw => "S0",
             Self::EndToEnd => "S1",
+            Self::EndToEndAgain => "S1b",
             Self::Wheel => "S2",
             Self::Jump => "S3",
         }
     }
+
+    fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "S0" => Some(Self::Redraw),
+            "S1" => Some(Self::EndToEnd),
+            "S1b" => Some(Self::EndToEndAgain),
+            "S2" => Some(Self::Wheel),
+            "S3" => Some(Self::Jump),
+            _ => None,
+        }
+    }
+}
+
+/// 돌릴 시나리오. 값이 없거나, 비었거나, 모르는 이름이 하나라도 있으면 [`Scenario::DEFAULT`].
+pub fn scenarios(value: Option<&OsStr>) -> Vec<Scenario> {
+    value
+        .and_then(OsStr::to_str)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            value
+                .split(',')
+                .map(Scenario::from_label)
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_else(|| Scenario::DEFAULT.to_vec())
+}
+
+/// 스크롤 측정 설정. `main.rs`가 환경변수로 만든다.
+pub struct ScrollProbe {
+    /// 결과 파일 경로.
+    pub path: PathBuf,
+    /// 요청한 창 크기(논리 픽셀).
+    pub window_size: (f32, f32),
+    /// 차례로 돌 시나리오.
+    pub scenarios: Vec<Scenario>,
 }
 
 /// 시나리오대로 다음 프레임에 맨 위에 둘 행을 정한다.
 pub struct ScrollPlan {
     scenario: Scenario,
-    jumps: usize,
+    /// S0와 S3에서 지금까지 낸 프레임 수.
+    steps: usize,
 }
 
 impl ScrollPlan {
     pub fn new(scenario: Scenario) -> Self {
-        Self { scenario, jumps: 0 }
+        Self { scenario, steps: 0 }
     }
 
     /// 다음 프레임에 맨 위에 둘 행. `None`이면 시나리오가 끝났다.
@@ -93,7 +146,14 @@ impl ScrollPlan {
     ) -> Option<usize> {
         let last_row = total_rows.checked_sub(1)?;
         match self.scenario {
-            Scenario::EndToEnd => {
+            Scenario::Redraw => {
+                if self.steps >= REDRAW_FRAMES {
+                    return None;
+                }
+                self.steps += 1;
+                Some(current)
+            }
+            Scenario::EndToEnd | Scenario::EndToEndAgain => {
                 let last_top = total_rows.saturating_sub(page_rows);
                 (current < last_top).then(|| (current + page_rows).min(last_top))
             }
@@ -101,15 +161,15 @@ impl ScrollPlan {
                 (elapsed < WHEEL_DURATION).then(|| (current + WHEEL_ROWS_PER_FRAME).min(last_row))
             }
             Scenario::Jump => {
-                if self.jumps >= JUMP_COUNT {
+                if self.steps >= JUMP_COUNT {
                     return None;
                 }
-                let row = if self.jumps.is_multiple_of(2) {
+                let row = if self.steps.is_multiple_of(2) {
                     last_row
                 } else {
                     0
                 };
-                self.jumps += 1;
+                self.steps += 1;
                 Some(row)
             }
         }
@@ -129,6 +189,70 @@ pub struct FrameRecord {
     pub layout_us: u64,
     pub prepaint_us: u64,
     pub paint_us: u64,
+    /// draw 직전 표본부터 다음 표본까지 UI 스레드가 쓴 CPU 시간. 표본이나 보정이 없으면 `None`.
+    pub cpu_us: Option<u64>,
+    /// 같은 구간의 프로세스 페이지 폴트 수. 표본이 없으면 `None`.
+    pub faults: Option<u64>,
+    /// 기준 시각부터 draw 시작까지.
+    pub at_us: u64,
+    /// draw 시작과 끝. 뷰 기록을 프레임에 붙일 때 쓰고 파일에는 쓰지 않는다.
+    pub draw_start: Instant,
+    pub draw_end: Instant,
+}
+
+/// 한 프레임 동안의 UI 스레드 사용량.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameUsage {
+    pub cpu_us: Option<u64>,
+    pub faults: Option<u64>,
+}
+
+/// 매 프레임 draw 직전에 찍은 표본. 시각 순으로 쌓인다.
+pub struct UsageLog {
+    cycles_per_us: Option<f64>,
+    samples: Vec<UsageSample>,
+}
+
+impl UsageLog {
+    pub fn new(cycles_per_us: Option<f64>) -> Self {
+        Self {
+            cycles_per_us,
+            samples: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, sample: UsageSample) {
+        self.samples.push(sample);
+    }
+
+    /// `draw_start`에 시작한 draw의 사용량: 그 앞의 마지막 표본과 그다음 표본의 차이.
+    /// 둘 가운데 하나라도 없으면 모르는 값이다.
+    pub fn for_draw(&self, draw_start: Instant) -> FrameUsage {
+        let after = self
+            .samples
+            .partition_point(|sample| sample.at <= draw_start);
+        let before = after.checked_sub(1).and_then(|ix| self.samples.get(ix));
+        let (Some(before), Some(next)) = (before, self.samples.get(after)) else {
+            return FrameUsage::default();
+        };
+        let cycles = next.cycles.checked_sub(before.cycles);
+        FrameUsage {
+            cpu_us: cycles
+                .zip(self.cycles_per_us)
+                .map(|(cycles, rate)| cycles_to_us(cycles, rate)),
+            faults: next.faults.checked_sub(before.faults),
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "프레임 하나의 사이클 수와 마이크로초는 f64와 u64로 충분히 나타낼 수 있고, 보정값은 양수다"
+)]
+fn cycles_to_us(cycles: u64, cycles_per_us: f64) -> u64 {
+    (cycles as f64 / cycles_per_us).round() as u64
 }
 
 fn micros(duration: Duration) -> u64 {
@@ -136,10 +260,13 @@ fn micros(duration: Duration) -> u64 {
 }
 
 /// 같은 창의 `Draw` 다음에 오는 `Present`와 짝지어 프레임 기록을 만든다(GPUI 프로파일러와 같은 방식).
+/// `anchor`는 `at_us`의 기준 시각이다.
 pub fn records_from_events(
     events: &[FrameEvent],
     window: WindowId,
     scenario: Scenario,
+    usage: &UsageLog,
+    anchor: Instant,
 ) -> Vec<FrameRecord> {
     let mut records = Vec::new();
     let mut last_draw = None;
@@ -149,6 +276,7 @@ pub fn records_from_events(
             FrameEvent::Present(present) if present.window_id == window => {
                 if let Some(timing) = last_draw.take() {
                     let submitted_at = present.present_start;
+                    let frame_usage = usage.for_draw(timing.draw_start);
                     records.push(FrameRecord {
                         scenario,
                         work_us: timing.work(submitted_at).map(micros),
@@ -157,6 +285,11 @@ pub fn records_from_events(
                         layout_us: micros(timing.phases.request_layout),
                         prepaint_us: micros(timing.phases.prepaint),
                         paint_us: micros(timing.phases.paint),
+                        cpu_us: frame_usage.cpu_us,
+                        faults: frame_usage.faults,
+                        at_us: micros(timing.draw_start.saturating_duration_since(anchor)),
+                        draw_start: timing.draw_start,
+                        draw_end: timing.draw_end,
                     });
                 }
             }
@@ -170,15 +303,72 @@ pub fn records_from_events(
 pub fn format_record(record: &FrameRecord) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         record.scenario.label(),
         optional(record.work_us),
         record.draw_us,
         optional(record.missed),
         record.layout_us,
         record.prepaint_us,
-        record.paint_us
+        record.paint_us,
+        optional(record.cpu_us),
+        optional(record.faults),
+        record.at_us
     )
+}
+
+/// 0.5 ms 넘게 걸린 뷰 한 단계의 기록. `frame`은 그 시나리오 안의 프레임 번호다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewRecord {
+    pub scenario: Scenario,
+    pub frame: usize,
+    pub phase: ViewPhase,
+    pub self_us: u64,
+    pub name: &'static str,
+}
+
+/// 뷰 기록을 그 뷰를 담은 draw의 프레임에 붙인다. 어느 draw에도 온전히 들지 않는 뷰는 버린다.
+/// `records`는 draw 시작 순서여야 한다.
+pub fn views_of_frames(records: &[FrameRecord], views: &[ViewTiming]) -> Vec<ViewRecord> {
+    views
+        .iter()
+        .filter_map(|view| {
+            let frame = records
+                .partition_point(|record| record.draw_start <= view.start)
+                .checked_sub(1)?;
+            let record = records.get(frame)?;
+            (view.end <= record.draw_end).then(|| ViewRecord {
+                scenario: record.scenario,
+                frame,
+                phase: view.phase,
+                self_us: micros(view.self_duration),
+                name: view.name,
+            })
+        })
+        .collect()
+}
+
+/// 뷰 기록 줄. 뷰 이름은 처음 나올 때 `# view <id> <이름>`으로 한 번 쓰고, 그 뒤로는 id로 가리킨다.
+pub fn format_views(views: &[ViewRecord]) -> Vec<String> {
+    let mut names: Vec<&'static str> = Vec::new();
+    let mut lines = Vec::new();
+    for view in views {
+        let id = if let Some(id) = names.iter().position(|&name| name == view.name) {
+            id
+        } else {
+            names.push(view.name);
+            lines.push(format!("# view {} {}", names.len() - 1, view.name));
+            names.len() - 1
+        };
+        lines.push(format!(
+            "V\t{}\t{}\t{}\t{}\t{id}",
+            view.scenario.label(),
+            view.frame,
+            view.phase.as_str(),
+            view.self_us
+        ));
+    }
+    lines
 }
 
 /// 측정 창 크기. 값이 없거나 `가로x세로`가 아니면 1280×800.
@@ -193,24 +383,29 @@ pub fn window_size(value: Option<&OsStr>) -> (f32, f32) {
 
 /// 측정을 시작한다: 창을 앞으로 가져오고 매 프레임 진행한다. 연결과 실행은 `MainView`가 측정 모드
 /// 연결로 한다.
-pub fn start(
-    path: PathBuf,
-    window_size: (f32, f32),
-    results: Entity<ResultPanel>,
-    window: &mut Window,
-) {
+pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Window) {
     window.activate_window();
+    let started = Instant::now();
     let runner = Runner {
-        path,
-        window_size,
+        path: probe.path,
+        window_size: probe.window_size,
+        scenarios: probe.scenarios,
         results,
         window_id: window.window_handle().window_id(),
-        started: Instant::now(),
+        started,
         active: true,
         phase: Phase::Loading,
         lines: Vec::new(),
         refresh_interval: None,
         actual_window: String::new(),
+        usage: UsageLog::new(None),
+        cycles_per_us_end: None,
+        anchor: started,
+        qpc_anchor: None,
+        journal: None,
+        journal_lost: 0,
+        scenario_views: Vec::new(),
+        views: Vec::new(),
     };
     runner.schedule(window);
 }
@@ -243,6 +438,7 @@ enum Phase {
 struct Runner {
     path: PathBuf,
     window_size: (f32, f32),
+    scenarios: Vec<Scenario>,
     results: Entity<ResultPanel>,
     window_id: WindowId,
     started: Instant,
@@ -253,6 +449,21 @@ struct Runner {
     refresh_interval: Option<Duration>,
     /// 결과를 다 받았을 때의 실제 창 크기(논리·물리 픽셀, 배율). 요청한 크기와 다를 수 있다.
     actual_window: String,
+    /// 매 프레임 draw 직전의 UI 스레드 표본과 시작 보정값.
+    usage: UsageLog,
+    /// 모든 시나리오가 끝난 뒤 다시 잰 보정값. 시작 값과 크게 다르면 CPU 시간을 믿을 수 없다.
+    cycles_per_us_end: Option<f64>,
+    /// `at_us`의 기준 시각과 같은 순간의 QPC 값과 주파수.
+    anchor: Instant,
+    qpc_anchor: Option<(i64, i64)>,
+    /// GPUI 저널 수집기. 보정 뒤에 만든다.
+    journal: Option<ForegroundJournalCollector>,
+    /// 수집기가 읽기 전에 덮어써진 저널 항목 수.
+    journal_lost: u64,
+    /// 지금 시나리오에서 모은 뷰 기록(프레임에 붙이기 전).
+    scenario_views: Vec<ViewTiming>,
+    /// 프레임에 붙인 뷰 기록.
+    views: Vec<ViewRecord>,
 }
 
 impl Runner {
@@ -264,14 +475,17 @@ impl Runner {
 
     fn step(mut self, window: &mut Window, cx: &mut App) {
         let phase = std::mem::replace(&mut self.phase, Phase::Loading);
+        if matches!(
+            phase,
+            Phase::Prepare { .. } | Phase::Run { .. } | Phase::Drain { .. }
+        ) {
+            self.sample_frame();
+        }
         // 다음 단계. `None`이면 모든 시나리오가 끝났다.
         let next = match phase {
             Phase::Loading => Some(self.loading(window, cx)),
             Phase::Settle { until } if Instant::now() < until => Some(Phase::Settle { until }),
-            Phase::Settle { .. } => {
-                gpui_kit::set_trace_enabled(true);
-                Some(self.prepare(0, cx))
-            }
+            Phase::Settle { .. } => Some(self.start_recording(cx)),
             Phase::Prepare {
                 scenario_ix,
                 frames_left: 0,
@@ -279,7 +493,7 @@ impl Runner {
                 self.active &= window.is_window_active();
                 Some(Phase::Run {
                     scenario_ix,
-                    plan: ScrollPlan::new(Scenario::ALL[scenario_ix]),
+                    plan: ScrollPlan::new(self.scenarios[scenario_ix]),
                     collector: FrameTimingCollector::new(),
                     events: Vec::new(),
                     started: Instant::now(),
@@ -344,7 +558,7 @@ impl Runner {
                 } else {
                     self.active &= window.is_window_active();
                     self.finish_scenario(scenario_ix, &events);
-                    (scenario_ix + 1 < Scenario::ALL.len())
+                    (scenario_ix + 1 < self.scenarios.len())
                         .then(|| self.prepare(scenario_ix + 1, cx))
                 }
             }
@@ -394,6 +608,40 @@ impl Runner {
         }
     }
 
+    /// 사이클을 보정하고 기준 시각과 저널 수집기를 만든 뒤 기록을 켠다. 바쁜 반복(약 100 ms)이
+    /// 기록에 들어가지 않게 기록을 켜기 전에 보정한다.
+    fn start_recording(&mut self, cx: &mut App) -> Phase {
+        self.usage = UsageLog::new(thread_usage::cycles_per_us());
+        self.anchor = Instant::now();
+        self.qpc_anchor = thread_usage::qpc_now();
+        self.journal = Some(cx.foreground_journal().collector());
+        gpui_kit::set_trace_enabled(true);
+        self.prepare(0, cx)
+    }
+
+    /// UI 스레드 표본을 찍고 저널을 비운다. 이 표본은 이번 프레임 draw 직전에 찍힌다(GPUI는 콜백을
+    /// 부른 뒤 그린다).
+    fn sample_frame(&mut self) {
+        if let Some(sample) = thread_usage::sample() {
+            self.usage.push(sample);
+        }
+        self.drain_journal();
+    }
+
+    /// 저널을 비우며 뷰 기록만 모은다.
+    fn drain_journal(&mut self) {
+        let Some(journal) = self.journal.as_mut() else {
+            return;
+        };
+        let drained = journal.collect_unseen();
+        self.journal_lost += drained.lost;
+        self.scenario_views
+            .extend(drained.entries.iter().filter_map(|entry| match entry {
+                ForegroundJournalEntry::Event(ForegroundEvent::View(view)) => Some(*view),
+                _ => None,
+            }));
+    }
+
     fn finish_scenario(&mut self, scenario_ix: usize, events: &[FrameEvent]) {
         if self.refresh_interval.is_none() {
             self.refresh_interval = events.iter().find_map(|event| match event {
@@ -401,27 +649,53 @@ impl Runner {
                 FrameEvent::Present(_) => None,
             });
         }
-        let records = records_from_events(events, self.window_id, Scenario::ALL[scenario_ix]);
+        let records = records_from_events(
+            events,
+            self.window_id,
+            self.scenarios[scenario_ix],
+            &self.usage,
+            self.anchor,
+        );
         self.lines.extend(records.iter().map(format_record));
+        // 준비 프레임의 뷰처럼 이 시나리오의 기록에 들지 않는 뷰는 여기서 버린다.
+        let views = std::mem::take(&mut self.scenario_views);
+        self.views.extend(views_of_frames(&records, &views));
     }
 
-    fn finish(self, cx: &mut App) {
+    fn finish(mut self, cx: &mut App) {
         gpui_kit::set_trace_enabled(false);
+        self.cycles_per_us_end = thread_usage::cycles_per_us();
         let refresh_hz = self.refresh_interval.map_or_else(
             || "-".to_owned(),
             |interval| format!("{:.1}", 1.0 / interval.as_secs_f64()),
         );
+        let rate = |rate: Option<f64>| rate.map_or_else(|| "-".to_owned(), |r| format!("{r:.3}"));
+        let (qpc_anchor, qpc_freq) = self.qpc_anchor.map_or_else(
+            || ("-".to_owned(), "-".to_owned()),
+            |(ticks, freq)| (ticks.to_string(), freq.to_string()),
+        );
+        let scenarios = self
+            .scenarios
+            .iter()
+            .map(|scenario| scenario.label())
+            .collect::<Vec<_>>()
+            .join(",");
         let (width, height) = self.window_size;
         let header = format!(
-            "# frame-probe v2 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={}",
+            "# frame-probe v3 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
+             scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
+             qpc_freq={qpc_freq} journal_lost={}",
             self.actual_window,
             self.active,
-            self.results.read(cx).row_count(cx)
+            self.results.read(cx).row_count(cx),
+            rate(self.usage.cycles_per_us),
+            rate(self.cycles_per_us_end),
+            self.journal_lost
         );
         // 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
         if let Ok(mut file) = OpenOptions::new().append(true).open(&self.path) {
             let _ = writeln!(file, "{header}");
-            for line in &self.lines {
+            for line in self.lines.iter().chain(&format_views(&self.views)) {
                 let _ = writeln!(file, "{line}");
             }
             let _ = writeln!(file, "done");
@@ -434,13 +708,17 @@ impl Runner {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gpui_kit::{DrawPhases, FrameEvent, FrameTiming, PresentTiming, WindowId};
+    use gpui_kit::{
+        DrawPhases, FrameEvent, FrameTiming, PresentTiming, ViewPhase, ViewTiming, WindowId,
+    };
 
     use std::ffi::OsStr;
 
     use super::{
-        FrameRecord, Scenario, ScrollPlan, format_record, records_from_events, window_size,
+        FrameRecord, FrameUsage, REDRAW_FRAMES, Scenario, ScrollPlan, UsageLog, ViewRecord,
+        format_record, format_views, records_from_events, scenarios, views_of_frames, window_size,
     };
+    use crate::thread_usage::UsageSample;
 
     const WINDOW: u64 = 7;
 
@@ -471,6 +749,52 @@ mod tests {
         })
     }
 
+    fn usage_sample(base: Instant, at_ms: u64, cycles: u64, faults: u64) -> UsageSample {
+        UsageSample {
+            at: base + Duration::from_millis(at_ms),
+            cycles,
+            faults,
+        }
+    }
+
+    fn usage_log(cycles_per_us: Option<f64>, samples: &[UsageSample]) -> UsageLog {
+        let mut log = UsageLog::new(cycles_per_us);
+        for sample in samples {
+            log.push(*sample);
+        }
+        log
+    }
+
+    /// 사용량, 시각, 뷰 검사에 쓰는 프레임 기록. draw가 `start_ms`부터 `end_ms`까지다.
+    fn record_at(base: Instant, start_ms: u64, end_ms: u64) -> FrameRecord {
+        let ms = Duration::from_millis;
+        FrameRecord {
+            scenario: Scenario::EndToEnd,
+            work_us: Some(12_000),
+            draw_us: (end_ms - start_ms) * 1_000,
+            missed: Some(0),
+            layout_us: 1_000,
+            prepaint_us: 2_000,
+            paint_us: 3_000,
+            cpu_us: None,
+            faults: None,
+            at_us: 0,
+            draw_start: base + ms(start_ms),
+            draw_end: base + ms(end_ms),
+        }
+    }
+
+    fn view_at(base: Instant, name: &'static str, start_ms: u64, end_ms: u64) -> ViewTiming {
+        let ms = Duration::from_millis;
+        ViewTiming {
+            name,
+            phase: ViewPhase::Prepaint,
+            start: base + ms(start_ms),
+            end: base + ms(end_ms),
+            self_duration: ms(end_ms - start_ms),
+        }
+    }
+
     fn targets(scenario: Scenario, total: usize, page: usize) -> Vec<usize> {
         let mut plan = ScrollPlan::new(scenario);
         let mut current = 0;
@@ -478,7 +802,7 @@ mod tests {
         while let Some(next) = plan.next_row(Duration::ZERO, current, page, total) {
             out.push(next);
             current = next;
-            assert!(out.len() <= 1_000, "plan does not end");
+            assert!(out.len() <= 10_000, "plan does not end");
         }
         out
     }
@@ -511,11 +835,47 @@ mod tests {
     }
 
     #[test]
+    fn redraw_keeps_the_same_row_for_redraw_frames() {
+        let rows = targets(Scenario::Redraw, 100_000, 30);
+
+        assert_eq!(rows.len(), REDRAW_FRAMES);
+        assert!(rows.iter().all(|&row| row == 0));
+    }
+
+    #[test]
+    fn second_pass_moves_like_first_pass() {
+        assert_eq!(targets(Scenario::EndToEndAgain, 100, 30), vec![30, 60, 70]);
+    }
+
+    #[test]
+    fn scenarios_parse_names_or_default() {
+        let default = vec![Scenario::EndToEnd, Scenario::Wheel, Scenario::Jump];
+
+        assert_eq!(
+            scenarios(Some(OsStr::new("S1,S1b,S0"))),
+            vec![
+                Scenario::EndToEnd,
+                Scenario::EndToEndAgain,
+                Scenario::Redraw
+            ]
+        );
+        assert_eq!(scenarios(None), default);
+        assert_eq!(scenarios(Some(OsStr::new(""))), default);
+        assert_eq!(scenarios(Some(OsStr::new("S1,S9"))), default);
+    }
+
+    #[test]
     fn records_pair_draw_with_next_present() {
         let base = Instant::now();
         let events = [draw(WINDOW, base, Some(1)), present(WINDOW, base, 13)];
 
-        let records = records_from_events(&events, WindowId::from(WINDOW), Scenario::EndToEnd);
+        let records = records_from_events(
+            &events,
+            WindowId::from(WINDOW),
+            Scenario::EndToEnd,
+            &UsageLog::new(None),
+            base,
+        );
 
         assert_eq!(records.len(), 1);
         let record = &records[0];
@@ -533,7 +893,13 @@ mod tests {
         let base = Instant::now();
         let events = [draw(WINDOW, base, None), present(WINDOW, base, 13)];
 
-        let records = records_from_events(&events, WindowId::from(WINDOW), Scenario::Wheel);
+        let records = records_from_events(
+            &events,
+            WindowId::from(WINDOW),
+            Scenario::Wheel,
+            &UsageLog::new(None),
+            base,
+        );
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].work_us, None);
@@ -549,9 +915,147 @@ mod tests {
             present(WINDOW, base, 20),
         ];
 
-        let records = records_from_events(&events, WindowId::from(WINDOW), Scenario::Jump);
+        let records = records_from_events(
+            &events,
+            WindowId::from(WINDOW),
+            Scenario::Jump,
+            &UsageLog::new(None),
+            base,
+        );
 
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn usage_is_delta_between_sample_before_draw_and_next() {
+        let base = Instant::now();
+        let log = usage_log(
+            Some(2.0),
+            &[
+                usage_sample(base, 0, 0, 10),
+                usage_sample(base, 16, 20_000, 12),
+                usage_sample(base, 33, 50_000, 20),
+            ],
+        );
+
+        assert_eq!(
+            log.for_draw(base + Duration::from_millis(17)),
+            FrameUsage {
+                cpu_us: Some(15_000),
+                faults: Some(8),
+            }
+        );
+    }
+
+    #[test]
+    fn usage_is_unknown_without_surrounding_samples() {
+        let base = Instant::now();
+        let log = usage_log(
+            Some(2.0),
+            &[
+                usage_sample(base, 5, 0, 10),
+                usage_sample(base, 20, 20_000, 12),
+            ],
+        );
+        let unknown = FrameUsage {
+            cpu_us: None,
+            faults: None,
+        };
+
+        assert_eq!(log.for_draw(base + Duration::from_millis(1)), unknown);
+        assert_eq!(log.for_draw(base + Duration::from_millis(30)), unknown);
+    }
+
+    #[test]
+    fn cpu_is_unknown_without_cycle_rate() {
+        let base = Instant::now();
+        let log = usage_log(
+            None,
+            &[
+                usage_sample(base, 0, 0, 10),
+                usage_sample(base, 16, 20_000, 12),
+            ],
+        );
+
+        assert_eq!(
+            log.for_draw(base + Duration::from_millis(1)),
+            FrameUsage {
+                cpu_us: None,
+                faults: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn records_carry_usage_and_offset() {
+        let base = Instant::now();
+        let events = [draw(WINDOW, base, Some(1)), present(WINDOW, base, 13)];
+        let log = usage_log(
+            Some(2.0),
+            &[
+                usage_sample(base, 1, 1_000, 3),
+                usage_sample(base, 20, 25_000, 7),
+            ],
+        );
+
+        let records = records_from_events(
+            &events,
+            WindowId::from(WINDOW),
+            Scenario::EndToEnd,
+            &log,
+            base,
+        );
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].at_us, 2_000);
+        assert_eq!(records[0].cpu_us, Some(12_000));
+        assert_eq!(records[0].faults, Some(4));
+    }
+
+    #[test]
+    fn views_are_matched_to_the_draw_that_contains_them() {
+        let base = Instant::now();
+        let records = [record_at(base, 0, 10), record_at(base, 20, 30)];
+        let views = [
+            view_at(base, "A", 1, 3),
+            view_at(base, "B", 4, 9),
+            view_at(base, "C", 12, 14),
+            view_at(base, "A", 21, 25),
+        ];
+
+        let matched = views_of_frames(&records, &views);
+
+        let frames: Vec<usize> = matched.iter().map(|view| view.frame).collect();
+        assert_eq!(frames, vec![0, 0, 1]);
+        let names: Vec<&str> = matched.iter().map(|view| view.name).collect();
+        assert_eq!(names, vec!["A", "B", "A"]);
+    }
+
+    #[test]
+    fn view_lines_name_each_view_once() {
+        let view = |frame, phase, self_us, name| ViewRecord {
+            scenario: Scenario::EndToEnd,
+            frame,
+            phase,
+            self_us,
+            name,
+        };
+        let views = [
+            view(0, ViewPhase::Prepaint, 6_000, "A"),
+            view(1, ViewPhase::Prepaint, 7_000, "A"),
+            view(1, ViewPhase::Paint, 1_500, "B"),
+        ];
+
+        assert_eq!(
+            format_views(&views),
+            vec![
+                "# view 0 A",
+                "V\tS1\t0\tprepaint\t6000\t0",
+                "V\tS1\t1\tprepaint\t7000\t0",
+                "# view 1 B",
+                "V\tS1\t1\tpaint\t1500\t1",
+            ]
+        );
     }
 
     #[test]
@@ -564,29 +1068,30 @@ mod tests {
 
     #[test]
     fn format_record_writes_tab_separated_fields() {
+        let base = Instant::now();
         let measured = FrameRecord {
-            scenario: Scenario::EndToEnd,
-            work_us: Some(12_000),
             draw_us: 9_000,
-            missed: Some(0),
-            layout_us: 1_000,
-            prepaint_us: 2_000,
-            paint_us: 3_000,
+            cpu_us: Some(11_500),
+            faults: Some(4),
+            at_us: 250_000,
+            ..record_at(base, 0, 9)
         };
         let unmeasured = FrameRecord {
             scenario: Scenario::Jump,
             work_us: None,
             missed: None,
+            cpu_us: None,
+            faults: None,
             ..measured
         };
 
         assert_eq!(
             format_record(&measured),
-            "S1\t12000\t9000\t0\t1000\t2000\t3000"
+            "S1\t12000\t9000\t0\t1000\t2000\t3000\t11500\t4\t250000"
         );
         assert_eq!(
             format_record(&unmeasured),
-            "S3\t-\t9000\t-\t1000\t2000\t3000"
+            "S3\t-\t9000\t-\t1000\t2000\t3000\t-\t-\t250000"
         );
     }
 }

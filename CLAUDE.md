@@ -52,7 +52,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ## 6. 현재 단계
 
-현재 Phase 0(마일스톤 `P0 스파이크`)이다. 단계별 범위는 [roadmap.md](mydocs/tech/roadmap.md)에 있다.
+현재 Phase 1(마일스톤 `P1 MVP`)이다. 단계별 범위는 [roadmap.md](mydocs/tech/roadmap.md)에 있다.
 
 현재 단계 범위를 벗어나는 기능은 먼저 제안만 하고, 승인받은 뒤 구현한다.
 

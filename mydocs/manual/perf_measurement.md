@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-11-21
+last_verified: 2026-11-23
 ---
 
 # 성능 측정
@@ -110,25 +110,49 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 
   | 시나리오 | 움직임 | 용도 |
   |---|---|---|
+  | S0 | 스크롤하지 않고 같은 화면을 4,000프레임 다시 그린다 | 조사용(#17) |
   | S1 | 맨 위에서 맨 아래까지 한 프레임에 한 화면씩. 매 프레임 보이는 행이 모두 새 행이다 | 판정 |
+  | S1b | 같은 프로세스에서 S1을 한 번 더 돈다 | 조사용(#17) |
   | S2 | 한 프레임에 3행씩 10초 | 판정 |
   | S3 | 맨 끝과 맨 앞을 20번 오간다 | 참고 |
 
+  기본으로 S1·S2·S3을 이 순서로 돈다. `-Scenarios`로 고르면 적은 순서대로 돈다.
+
 - **판정**: 창 1280×800(기본)과 2560×1440(`-Window 2560x1440`) 각각 5회 모두에서 S1·S2의 모든 프레임 작업 시간이 16.7ms 이하이면 통과다. 큰 창은 보이는 셀이 4배 넘게 많아 더 무겁다([Task #7 수행계획서](../plans/task_7.md) 8절).
-  - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S1·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
-  - 무효인 회가 있으면 "판정 불가"로 끝난다.
+  - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S0·S1·S1b·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
+  - 결과 파일의 `scenarios=`가 요청과 다르거나, 다시 읽은 우선순위·코어 마스크가 요청과 다른 회도 무효다.
+  - 무효인 회가 있으면 "판정 불가"로 끝난다. S1·S2를 모두 돌리지 않았으면 "판정 안 함"으로 끝난다.
+  - 조사용 실행(`-Scenarios`에 S0이나 S1b를 넣은 실행)은 판정하지 않는다. 못 잰 프레임이 있어도 무효로 하지 않고 개수만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
 - **조건**: PC 잠금 해제, 측정 창 활성(도는 동안 다른 창을 누르지 않는다), AC 전원. GPUI는 비활성 창이나 저전력 상태에서 프레임을 늦춘다. 한 회에 몇 분 걸린다.
-- **인자**: `-Connect`(필수), `-Password`, `-Runs`(기본 5), `-TimeoutSeconds`(기본 600), `-Window`(예: `2560x1440`, 비우면 1280x800. 형식을 검사한다), `-Exe`(기본 `target/frame-probe/release/dadb-app.exe`)
+- **인자**
+  - `-Connect`(필수), `-Password`, `-Runs`(기본 5), `-TimeoutSeconds`(기본 600), `-Exe`(기본 `target/frame-probe/release/dadb-app.exe`)
+  - `-Window`: 예 `2560x1440`. 비우면 1280x800. 형식을 검사한다.
+  - `-Scenarios`: 쉼표로 나눈 시나리오 이름(기본 `S1,S2,S3`). 형식을 검사한다. 앱에는 `DADB_SCROLL_PROBE_SCENARIOS`로 넘긴다.
+  - `-Priority`: 측정 프로세스 우선순위(`Normal` 기본, `AboveNormal`, `High`)
+  - `-Affinity`: 측정 프로세스 코어 마스크(예 `0xF`). 비우면 바꾸지 않는다.
 - **결과 파일 보관**: `target/measure/scroll-<창>-<시각>-<회>.txt`
-- **결과 파일 형식** (앱과 스크립트의 약속)
+- **결과 파일 형식 v3** (앱과 스크립트의 약속. v2 줄은 앞 7칸이 같다)
 
   ```
   loaded <적재에 걸린 ms>
-  # frame-probe v2 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수>
-  S1	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>
+  # frame-probe v3 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수>
+  <시나리오>	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>	<cpu_us|->	<faults|->	<at_us>
+  ...
+  # view <id> <뷰 타입 이름>
+  V	<시나리오>	<프레임 번호>	<request_layout|prepaint|paint>	<self_us>	<id>
   ...
   done
+  # condition priority=<다시 읽은 우선순위> affinity=<다시 읽은 16진수 마스크>
   ```
+
+  - `cpu_us`: 그 프레임 draw 직전 표본부터 다음 프레임 표본까지 UI 스레드가 실제로 CPU를 쓴 시간(`QueryThreadCycleTime`을 바쁜 반복으로 잰 `cycles_per_us`로 나눈 값). draw, present, 그 사이의 다른 UI 스레드 작업이 들어간다.
+  - `faults`: 같은 구간의 프로세스 페이지 폴트 수(다른 스레드 포함)
+  - `at_us`: 기준 시각부터 그 프레임 draw 시작까지. 기준 시각은 `qpc_anchor`와 같은 순간이라 ETW 시각으로 바꿀 수 있다(`qpc_anchor + at_us × qpc_freq / 10^6`).
+  - `cycles_per_us`는 시나리오 시작 전, `cycles_per_us_end`는 끝난 뒤에 잰다.
+  - `V` 줄: GPUI 프로파일러가 0.5 ms 넘게 걸렸다고 기록한 뷰 한 단계의 자기 시간. 프레임 번호는 그 시나리오의 기록 줄 순서(0부터)다. 뷰 이름은 `# view` 줄에 처음 나올 때 한 번 쓴다.
+  - `journal_lost`: 프로파일러 저널에서 읽기 전에 덮어써진 항목 수. 0이 아니면 뷰 기록이 빠졌을 수 있다.
+  - `# condition` 줄은 앱이 끝난 뒤 스크립트가 붙인다.
+- **분석**: `pwsh scripts/analyze_scroll.ps1 -Path <결과 파일, 쉼표나 와일드카드>`. 튄 프레임(작업 시간 > 중앙값 + 5 ms)을 뽑아 CPU 비율, 페이지 폴트, 가장 긴 뷰와 함께 보이고, 조건 × 시나리오별로 요약한다. 못 잰 프레임은 튄 프레임으로 세고 "모름"으로 분류한다. 해석 기준은 #17 5단계에서 쓴다.
 
 ## 6.1 쿼리 취소
 

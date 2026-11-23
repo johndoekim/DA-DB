@@ -31,12 +31,13 @@ last_verified: 2026-11-22
 
 ### Phase 1 진행 순서안
 
-Phase 0 판정 뒤에 다시 다듬고 이슈로 나눈다. 이슈 단위로 나눈 제안은 [Phase 0 판정](phase0_verdict.md) 4절에 있다. 작업지시자가 판정을 승인한 뒤 이슈로 등록한다.
+판정을 승인하고(2026-11-22) 이슈 #17~#29로 나눴다. 이슈마다의 범위는 [Phase 0 판정](phase0_verdict.md) 4절에 있다.
 
-1. PostgreSQL로 매일 쓸 수 있게 만든다: 연결 관리와 안전 장치, 결과 테이블 기능, 스키마 트리, 에디터 기능
-2. MySQL/MariaDB, SQLite 드라이버를 추가한다. app 크레이트를 고치지 않고 추가되는지가 core 추상화의 첫 검증이다.
-3. SSH 터널
-4. CI(GitHub Actions에서 fmt, clippy, test)도 후보로 둔다.
+- 먼저: #17 스크롤 간헐 정지 조사
+1. PostgreSQL로 매일 쓸 수 있게 만든다: 연결 관리와 안전 장치, 결과 테이블 기능, 스키마 트리, 에디터 기능(#18~#25)
+2. MySQL/MariaDB, SQLite 드라이버를 추가한다. app 크레이트를 고치지 않고 추가되는지가 core 추상화의 첫 검증이다(#27·#28).
+3. SSH 터널(#29)
+4. CI(GitHub Actions에서 fmt, clippy, test)도 후보로 둔다(#26).
 
 ## Phase 0 진행 순서
 
