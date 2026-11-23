@@ -2,7 +2,7 @@
 kind: snapshot
 status: active
 canonical: mydocs/tech/background_research.md
-last_verified: 2026-11-20
+last_verified: 2026-11-23
 ---
 
 # 배경 조사 요약 (2026-11 기준)
@@ -19,7 +19,7 @@ last_verified: 2026-11-20
 |---|---|---|
 | 콜드 스타트 | 1초 미만 | 약 5.2초 (DBDelve 측 측정) |
 | 대기 메모리 | 150MB 미만 | 약 606MB (M1 Pro, DBDelve 측 측정) |
-| 10만 행 결과 스크롤 | 프레임 드랍 없음 | – |
+| 10만 행 결과 스크롤 | 놓친 화면 갱신이 휠 스크롤 0.1%, 스크롤 막대 끌기 0.5% 이하 | – |
 | 쿼리 취소 | 누르는 즉시 UI에 반영 | – |
 
 ## DBeaver가 무거운 이유

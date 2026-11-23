@@ -21,7 +21,7 @@ Claude Code가 자동으로 읽는 진입점이다. 매 세션 필요한 규칙�
 |---|---|
 | 콜드 스타트 | 1초 미만 |
 | 대기 메모리 | 150MB 미만 |
-| 10만 행 결과 스크롤 | 프레임 드랍 없음 |
+| 10만 행 결과 스크롤 | 놓친 화면 갱신이 휠 스크롤 0.1%, 스크롤 막대 끌기 0.5% 이하 |
 | 쿼리 취소 | 누르는 즉시 UI에 반영 |
 
 성능에 영향을 줄 수 있는 변경(의존성 추가, 시작 시 초기화 로직 등)을 했다면 PR 설명에 측정값을 남긴다.
@@ -52,7 +52,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ## 6. 현재 단계
 
-현재 Phase 0(마일스톤 `P0 스파이크`)이다. 단계별 범위는 [roadmap.md](mydocs/tech/roadmap.md)에 있다.
+현재 Phase 1(마일스톤 `P1 MVP`)이다. 단계별 범위는 [roadmap.md](mydocs/tech/roadmap.md)에 있다.
 
 현재 단계 범위를 벗어나는 기능은 먼저 제안만 하고, 승인받은 뒤 구현한다.
 
@@ -90,6 +90,7 @@ pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --rele
 pwsh scripts/measure_memory.ps1    # 대기 메모리(-Connect로 연결한 상태)
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
 pwsh scripts/measure_scroll.ps1 -Connect <사용자@호스트:포트/DB> -Password <테스트 비밀번호>  # 10만 행 스크롤(측정용 빌드)
+pwsh scripts/analyze_scroll.ps1 -Path <결과 파일>  # 튄 프레임 분류(CPU 비율, 페이지 폴트, 뷰)
 pwsh scripts/check_cancel.ps1 -Connect <...> -Password <...> -Container <컨테이너>  # 쿼리 취소
 pwsh scripts/check_ime.ps1         # 한글 입력 자동 확인(Windows)
 ```

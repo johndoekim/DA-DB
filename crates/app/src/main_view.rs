@@ -28,9 +28,9 @@ pub struct Probes {
     pub connect: Option<ConnectionConfig>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
     pub cancel: Option<PathBuf>,
-    /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일과 창 크기.
+    /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일, 창 크기, 시나리오.
     #[cfg(feature = "frame-probe")]
-    pub scroll: Option<(PathBuf, (f32, f32))>,
+    pub scroll: Option<crate::scroll_probe::ScrollProbe>,
 }
 
 /// 창 하나의 루트 뷰. 위에서부터 연결 줄, SQL 에디터, 결과 표다.
@@ -86,9 +86,9 @@ impl MainView {
             ));
         }
         #[cfg(feature = "frame-probe")]
-        if let Some((path, window_size)) = probes.scroll {
-            crate::scroll_probe::start(path, window_size, results.clone(), window);
-            probe_query = Some((crate::scroll_probe::SCROLL_SQL.to_owned(), FetchMode::All));
+        if let Some(probe) = probes.scroll {
+            probe_query = Some((probe.sql.clone(), FetchMode::All));
+            crate::scroll_probe::start(probe, results.clone(), window);
         }
         let mut view = Self {
             connection,

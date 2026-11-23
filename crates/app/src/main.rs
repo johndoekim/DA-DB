@@ -16,6 +16,8 @@ mod scroll_probe;
 mod session;
 mod sql_editor;
 mod startup_probe;
+#[cfg(feature = "frame-probe")]
+mod thread_usage;
 
 use std::sync::Arc;
 
@@ -52,10 +54,21 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
         #[cfg(feature = "frame-probe")]
         scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {
-            let size = scroll_probe::window_size(
-                std::env::var_os(scroll_probe::SCROLL_PROBE_WINDOW_ENV).as_deref(),
-            );
-            (path, size)
+            scroll_probe::ScrollProbe {
+                path,
+                window_size: scroll_probe::window_size(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_WINDOW_ENV).as_deref(),
+                ),
+                scenarios: scroll_probe::scenarios(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_SCENARIOS_ENV).as_deref(),
+                ),
+                sql: scroll_probe::probe_sql(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_SQL_ENV).as_deref(),
+                ),
+                throttling: scroll_probe::throttling_request(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_THROTTLE_ENV).as_deref(),
+                ),
+            }
         }),
     };
     let options = WindowOptions {
@@ -81,8 +94,8 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
 /// 스크롤 측정이면 창을 정해진 크기로 화면 가운데에 연다. 아니면 기본 크기다.
 #[cfg(feature = "frame-probe")]
 fn probe_window_bounds(probes: &Probes, cx: &App) -> Option<gpui_kit::WindowBounds> {
-    let (_, (width, height)) = probes.scroll.as_ref()?;
-    let size = gpui_kit::size(gpui_kit::px(*width), gpui_kit::px(*height));
+    let (width, height) = probes.scroll.as_ref()?.window_size;
+    let size = gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height));
     Some(gpui_kit::WindowBounds::Windowed(
         gpui_kit::Bounds::centered(None, size, cx),
     ))
