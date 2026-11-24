@@ -19,12 +19,16 @@ docker exec 전달 지연만큼 늦게 잡히므로 실제보다 길게 나온�
 
 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 
+-Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결하면 취소 요청도 TLS로 간다.
+TLS 연결의 취소는 TLS를 켠 테스트 컨테이너에 -Tls require로 붙어 잰다(mydocs/manual/perf_measurement.md 6.1절).
+
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
+pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -32,7 +36,9 @@ param(
   [Parameter(Mandatory)] [ValidatePattern('^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect,
   [string]$Password = '',
   [Parameter(Mandatory)] [string]$Container,
-  [ValidateRange(10, 600)] [int]$TimeoutSeconds = 90
+  [ValidateRange(10, 600)] [int]$TimeoutSeconds = 90,
+  # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
 )
 $ErrorActionPreference = 'Stop'
 $LimitMs = 1000
@@ -89,6 +95,7 @@ function Measure-Once([int]$index) {
   $psi.Environment['DADB_CANCEL_PROBE'] = $resultFile
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
+  $psi.Environment['DADB_PROBE_TLS'] = $Tls
   # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다.
   $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
   New-Item -ItemType Directory $configDir | Out-Null

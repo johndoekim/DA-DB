@@ -31,7 +31,9 @@ use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 use crate::cancel_probe::CANCEL_PROBE_ENV;
 use crate::connection_store::CONFIG_DIR_ENV;
 use crate::main_view::{MainView, Probes, Storage};
-use crate::probe_connect::{PROBE_CONNECT_ENV, PROBE_PASSWORD_ENV, parse_probe_target};
+use crate::probe_connect::{
+    PROBE_CONNECT_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_target, parse_probe_tls,
+};
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
 const WINDOW_TITLE: &str = "DA-DB";
@@ -54,7 +56,10 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
         connect: std::env::var(PROBE_CONNECT_ENV).ok().and_then(|target| {
             let password = std::env::var(PROBE_PASSWORD_ENV).unwrap_or_default();
-            parse_probe_target(&target, &password)
+            let tls = parse_probe_tls(std::env::var(PROBE_TLS_ENV).ok().as_deref())?;
+            let mut config = parse_probe_target(&target, &password)?;
+            config.tls = tls;
+            Some(config)
         }),
         cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
         #[cfg(feature = "frame-probe")]
