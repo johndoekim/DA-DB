@@ -6,12 +6,16 @@
 #![warn(missing_docs)]
 
 mod file;
+mod keychain;
 mod profile;
 
 pub use file::{
     CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
     parse_connections, render_connections, save_connections,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use keychain::InjectedFailure;
+pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError};
 pub use profile::{
     ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
     build_profile, connection_label, secret_change,
