@@ -13,6 +13,9 @@
 값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 하나 있는지 확인한다.
 없으면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 
+앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
+(DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
+
 .EXAMPLE
 pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
@@ -32,6 +35,11 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+
+# 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
+$configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
+New-Item -ItemType Directory $configDir | Out-Null
+$fixture = Join-Path $PSScriptRoot 'fixtures/measure_connections.toml'
 if ($Connect -and -not ($Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$')) {
   throw "-Connect는 사용자@호스트:포트/DB 꼴이다: $Connect"
 }
@@ -75,6 +83,8 @@ function Measure-Once {
     $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
     $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
   }
+  Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
+  $psi.Environment['DADB_CONFIG_DIR'] = $configDir
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     Start-Sleep -Seconds $WaitSeconds
@@ -111,13 +121,18 @@ function Get-Median($values) {
 
 $condition = if ($Connect) { "연결함($Connect)" } else { '연결 안 함' }
 "조건: $condition" | Out-Host
-$all = for ($i = 1; $i -le $Runs; $i++) {
-  $r = Measure-Once
-  $mark = if ($Connect) { if ($r.Valid) { ', 연결 확인' } else { ", 무효(앱 연결 수 $($r.Connections))" } } else { '' }
-  "{0}회: Private Bytes {1} MB, 개인 작업 집합 {2} MB, Working Set {3} MB, GPU 전용 {4} MB, GPU 공유 {5} MB{6}" -f $i,
-    (Format-MB $r.PrivateBytes), (Format-MB $r.PrivateWorkingSet), (Format-MB $r.WorkingSet),
-    (Format-MB $r.GpuDedicated), (Format-MB $r.GpuShared), $mark | Out-Host
-  $r
+try {
+  $all = for ($i = 1; $i -le $Runs; $i++) {
+    $r = Measure-Once
+    $mark = if ($Connect) { if ($r.Valid) { ', 연결 확인' } else { ", 무효(앱 연결 수 $($r.Connections))" } } else { '' }
+    "{0}회: Private Bytes {1} MB, 개인 작업 집합 {2} MB, Working Set {3} MB, GPU 전용 {4} MB, GPU 공유 {5} MB{6}" -f $i,
+      (Format-MB $r.PrivateBytes), (Format-MB $r.PrivateWorkingSet), (Format-MB $r.WorkingSet),
+      (Format-MB $r.GpuDedicated), (Format-MB $r.GpuShared), $mark | Out-Host
+    $r
+  }
+}
+finally {
+  Remove-Item -Recurse -Force $configDir -ErrorAction SilentlyContinue
 }
 $results = @($all | Where-Object Valid)
 if ($results.Count -eq 0) { throw '유효한 회가 없다' }

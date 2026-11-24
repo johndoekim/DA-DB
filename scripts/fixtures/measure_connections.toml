@@ -1,0 +1,103 @@
+# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
+# 측정 스크립트가 쓰는 예시 연결 10개(scripts/fixtures). 모두 "연결할 때 묻기"라 키체인을 쓰지 않는다.
+version = 1
+
+[[connections]]
+id = "1001"
+name = "측정용 01"
+driver = "postgres"
+host = "db01.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1002"
+name = "측정용 02"
+driver = "postgres"
+host = "db02.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1003"
+name = "측정용 03"
+driver = "postgres"
+host = "db03.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1004"
+name = "측정용 04"
+driver = "postgres"
+host = "db04.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1005"
+name = "측정용 05"
+driver = "postgres"
+host = "db05.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1006"
+name = "측정용 06"
+driver = "postgres"
+host = "db06.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1007"
+name = "측정용 07"
+driver = "postgres"
+host = "db07.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1008"
+name = "측정용 08"
+driver = "postgres"
+host = "db08.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1009"
+name = "측정용 09"
+driver = "postgres"
+host = "db09.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+
+[[connections]]
+id = "1010"
+name = "측정용 10"
+driver = "postgres"
+host = "db10.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"

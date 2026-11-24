@@ -42,7 +42,7 @@ DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.m
 
 ## 5. 아키텍처 원칙
 
-크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. `app`은 드라이버 크레이트를 직접 의존하지 않고 `core`를 통해서만 접근한다. UI는 GPUI Kit(`gpui-kit`), 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
+크레이트는 `app`(화면), `core`(도메인 타입과 Driver trait), `config`(연결 목록 파일과 OS 키체인), `drivers/*`(DB별 구현, Cargo feature로 켜고 끔)로 나눈다. `app`은 드라이버 크레이트를 직접 의존하지 않고 `core`를 통해서만 접근한다. 설정 파일과 키체인은 `config`를 통해서만 다룬다. UI는 GPUI Kit(`gpui-kit`), 비동기는 GPUI executor와 드라이버용 tokio 런타임을 쓴다. 구조와 Driver trait 초안은 [architecture.md](mydocs/tech/architecture.md), 크레이트 선택은 [tech_stack.md](mydocs/tech/tech_stack.md)에 있다.
 
 - **UI 스레드에서 DB I/O를 하지 않는다.** 모든 연결, 쿼리, 메타데이터 조회는 백그라운드에서 실행하고 결과는 메시지로 받는다.
 - **결과는 스트리밍한다.** 결과 전체를 메모리에 올리지 않는다. 몇백~천 행 단위로 받아 오고, 사용자가 스크롤하면 다음 묶음을 요청한다.

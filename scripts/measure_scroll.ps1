@@ -17,6 +17,9 @@ S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b, -NoThrottle, -Sql
 다른 프로세스 부하로 무효로 하지 않는다.
 측정 조건(잠금 해제, 창 활성, AC 전원)과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
+앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
+(DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
+
 .EXAMPLE
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
@@ -82,6 +85,32 @@ function Format-Ms($us) { if ($null -eq $us) { '-' } else { '{0:N2}' -f ($us / 1
 # 잠금 화면(LogonUI)이 떠 있으면 잠긴 것이다. 잠겨 있어도 앱은 창이 활성이라고 보고하므로 따로 본다.
 function Test-SessionLocked { [bool](Get-Process LogonUI -ErrorAction SilentlyContinue) }
 
+# 측정 창을 앞으로 가져온다. Windows는 뒤에서 띄운 프로세스가 창을 앞으로 가져오는 것을 막는다(전경 잠금).
+# 그래서 앱이 스스로 창을 활성화해도 비활성으로 남을 수 있다(#18). Alt 키를 한 번 보내면 풀린다(글자는 만들지 않는다).
+# check_ime.ps1과 같은 방식이다. 측정 중에 다른 창을 누르면 여전히 비활성이 되어 그 회는 무효다.
+if (-not ('ScrollWindow' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ScrollWindow {
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    public static bool Activate(IntPtr hwnd) {
+        keybd_event(0x12, 0, 0, IntPtr.Zero);
+        keybd_event(0x12, 0, 2, IntPtr.Zero);
+        SetForegroundWindow(hwnd);
+        return GetForegroundWindow() == hwnd;
+    }
+}
+'@
+}
+function Invoke-ActivateWindow([Diagnostics.Process]$proc) {
+  $proc.Refresh()
+  if ($proc.HasExited -or $proc.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+  [ScrollWindow]::Activate($proc.MainWindowHandle)
+}
+
 # 프로세스에서 다시 읽은 실행 조건.
 function Get-Condition([Diagnostics.Process]$proc) {
   $proc.Refresh()
@@ -145,6 +174,11 @@ function Measure-Once([int]$index) {
   if ($Window) { $psi.Environment['DADB_SCROLL_PROBE_WINDOW'] = $Window }
   if ($Sql) { $psi.Environment['DADB_SCROLL_PROBE_SQL'] = $Sql }
   if ($NoThrottle) { $psi.Environment['DADB_SCROLL_PROBE_THROTTLE'] = 'off' }
+  # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
+  $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
+  New-Item -ItemType Directory $configDir | Out-Null
+  Copy-Item (Join-Path $PSScriptRoot 'fixtures/measure_connections.toml') (Join-Path $configDir 'connections.toml')
+  $psi.Environment['DADB_CONFIG_DIR'] = $configDir
 
   $lockedAtStart = Test-SessionLocked
   $proc = [Diagnostics.Process]::Start($psi)
@@ -157,9 +191,21 @@ function Measure-Once([int]$index) {
     # 적재가 끝나 "loaded" 줄이 나오면 메모리를 읽는다(앱이 2초 기다린다).
     $memory = $null
     $cpuStart = $null
+    $activated = $false
+    $activateTries = 0
     while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
+      # 창이 뜨면 앞으로 가져온다. 다른 창에 Alt 키가 계속 가지 않게 세 번까지만 해 본다.
+      if (-not $activated -and $activateTries -lt 3) {
+        $proc.Refresh()
+        if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+          $activateTries++
+          $activated = Invoke-ActivateWindow $proc
+        }
+      }
       if ((Test-Path $resultFile) -and (Get-Content $resultFile -TotalCount 1) -match '^loaded (\d+)') {
         $loadedMs = [long]$Matches[1]
+        # 적재 뒤 시나리오가 시작되기 전(앱이 2초 기다린다)에 한 번 더 앞으로 가져온다.
+        [void](Invoke-ActivateWindow $proc)
         $condition = Get-Condition $proc
         $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($proc.Id)" -ErrorAction SilentlyContinue
         $memory = [pscustomobject]@{
@@ -188,7 +234,8 @@ function Measure-Once([int]$index) {
     $lines = Get-Content $resultFile
   }
   finally {
-    if (-not $proc.HasExited) { $proc.Kill() }
+    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+    Remove-Item -Recurse -Force $configDir -ErrorAction SilentlyContinue
     if (Test-Path $resultFile) {
       # 결과 파일은 판정 근거라 지우지 않고 보관한다.
       $label = if ($Window) { $Window } else { 'default' }

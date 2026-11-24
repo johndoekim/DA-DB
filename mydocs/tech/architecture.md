@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-11-22
+last_verified: 2026-11-24
 ---
 
 # 아키텍처
@@ -13,8 +13,9 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 
 ```
 crates/
-  app/          # dadb-app. GPUI 앱. 화면만 담당. core와 dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
+  app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, 연결 입력값 검증
   drivers/
     registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다
     postgres/   # dadb-driver-postgres
@@ -25,7 +26,7 @@ crates/
 
 DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절).
 
-패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 세 종류 모두 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
+패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 모든 크레이트를 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
 ## Driver trait
 
@@ -94,7 +95,7 @@ pub trait CancelHandle: Send + Sync {
 
 ```
 화면(GPUI 실행기)                                   tokio 런타임(작업 스레드 2, 첫 연결 때 만든다)
-  ConnectionBar ── 연결 요청 ──▶ MainView ── session::connect ──▶ Driver::connect
+  ConnectionPanel ── 연결 요청 ──▶ MainView ── session::connect ──▶ Driver::connect
   SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(연결 하나)
   ResultPanel ◀── 이벤트 채널(SessionEvent) ── MainView ◀────────────────  └ 열린 결과 하나
   취소 버튼 ── CancelHandle(세션을 거치지 않음) ───────────────────────────▶ 서버
@@ -128,7 +129,66 @@ pub trait CancelHandle: Send + Sync {
 - **취소 버튼**: 실행 중이거나 더 받을 결과가 열려 있을 때만 보인다.
   - 누르면 같은 처리 안에서 상태를 "취소 중"으로 바꿔 다음 프레임에 보인다.
   - 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누를 수 있다.
-- **연결 정보**: 저장하지 않는다. 비밀번호는 가린 입력란에만 있고, 화면 문구(연결 라벨, 에러)에는 들어가지 않는다.
+- **연결 정보**: 창 왼쪽 연결 패널의 저장된 연결로 연결한다(아래 "연결 저장"). 비밀번호는 화면 문구(이름, 연결 대상, 상태, 에러)에 들어가지 않는다.
+
+## 연결 저장
+
+#18에서 정했다. 정한 이유와 검토한 안은 [Task #18 수행계획서](../plans/task_18.md) 3절과 4절에 있다.
+
+**나누는 곳**
+
+| 곳 | 맡는 것 |
+|---|---|
+| `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기. 막히는 호출을 그대로 내놓는다 |
+| app `ConnectionStore` | 연결 목록(메모리), 상태(`Loading`, `Ready`, `Unreadable`). 파일·키체인 일은 `dadb-io` 스레드에 보낸다 |
+| app `ConnectionPanel`, `connection_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기. 입력값 검증은 편집 대화상자에서만 한다 |
+
+**파일**: OS 설정 폴더 아래 `DA-DB/connections.toml`(Windows `%APPDATA%\DA-DB\connections.toml`). 환경변수 `DADB_CONFIG_DIR`가 있으면 그 폴더를 쓴다(측정·확인 스크립트가 쓴다).
+
+```toml
+# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
+version = 1
+
+[[connections]]
+id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
+name = "로컬 PG"
+driver = "postgres"          # Driver::id. 연결할 때 이 id로 드라이버를 찾는다
+host = "localhost"
+port = 5432
+user = "postgres"
+database = "postgres"
+password = "keychain"        # 또는 "ask"(연결할 때 묻기). 비밀번호 자체는 없다
+```
+
+- **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: #20의 읽기 전용 표시)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
+- **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
+- **저장**: 같은 폴더의 `connections.toml.{프로세스 id}.tmp`에 다 쓴 뒤 이름을 바꾼다. 앱을 둘 띄워 함께 고치면 나중에 저장한 쪽이 이긴다.
+- 측정 스크립트의 예시 파일(`scripts/fixtures/measure_connections.toml`)은 `dadb-config` 테스트가 지금 형식으로 읽는지 확인한다. 형식 버전을 올리면 이 파일도 고친다.
+
+**키체인**: `keyring-core`와 OS별 저장소 크레이트를 직접 쓴다. 저장소를 주입받아 테스트는 메모리 키체인(`test-support` 기능)을 쓴다.
+- 항목: 서비스 `DA-DB`, 사용자 `connection/{id}/password`. Windows 자격 증명 관리자에는 `connection/{id}/password.DA-DB`로 보인다. 다른 비밀값(SSH 등)도 `connection/{id}/...`로 같은 규칙을 따른다.
+- Windows는 보관 범위를 `Local`(이 PC에만)로 쓴다. macOS·Linux 저장소는 아직 없어서 그 OS에서는 "연결할 때 묻기"만 쓴다.
+- 저장소는 처음 쓸 때 만든다(앱을 띄울 때 만들지 않는다).
+- 키체인 에러는 비밀값 없는 `KeychainError`로 바꾼다. `keyring-core`의 `BadEncoding`처럼 읽은 바이트를 담은 에러는 그 바이트를 버린다.
+- 빈 비밀번호도 비밀번호다. 편집에서 원래 키체인 방식인데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 키체인 방식에서 "연결할 때 묻기"로 바꾸면 항목을 지운다.
+
+**`dadb-io` 스레드**(`app/src/io_worker.rs`): 파일 읽기·쓰기와 키체인 호출을 받은 순서대로 하는 스레드 하나다. UI 스레드를 막지 않고, 연달아 저장해도 마지막 상태가 마지막에 쓰이며, 같은 키체인 항목을 두 스레드가 동시에 다루지 않는다(Windows 저장소는 그때 순서를 지키지 않는다). 목록은 메모리에서 바로 바꾸고, 저장이 실패하면 패널에 문구로 남긴다(다음 저장이 성공하면 지운다).
+
+**연결 흐름**
+
+```
+목록에서 연결 ─▶ 드라이버 찾기 ─▶ 비밀번호 얻기 ──────────────────▶ 지금 연결을 닫음 ─▶ session::connect
+                 (없으면 멈춤)     keychain: 키체인에서 읽기(dadb-io)     (실행 중이면 취소)
+                                     └ 항목 없음, 읽기 실패 ─┐
+                                   ask ──────────────────────┴▶ 비밀번호 묻기 대화상자
+                                                                  └ 취소 ─▶ 아무것도 바꾸지 않음(지금 연결 유지)
+```
+
+- 비밀번호를 얻은 뒤에 지금 연결을 닫는다. 그래서 묻기를 취소해도 지금 연결이 남는다. 연결 상태는 실제 연결을 시도할 때만 바뀐다. 입력값 검증 실패나 키체인 읽기 실패로는 바뀌지 않는다(#9 M-5).
+- 비밀번호를 기다리는 동안 다른 연결을 누르면 앞 요청은 버린다.
+- 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 연결된 항목을 지우면 먼저 연결을 끊는다.
+- 측정 모드 연결(`DADB_PROBE_CONNECT`)은 목록과 키체인을 거치지 않는다.
+- 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
 
 ## 결과 타입
 

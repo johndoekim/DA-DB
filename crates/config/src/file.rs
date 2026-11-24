@@ -340,6 +340,21 @@ password = "keychain"
         assert_eq!(load_connections(dir.path()).unwrap(), first);
     }
 
+    /// 측정 스크립트의 예시 연결 파일이 지금 형식으로 읽힌다. 형식 버전을 올리면 이 파일도 고친다.
+    #[test]
+    fn measurement_fixture_is_readable() {
+        let text = include_str!("../../../scripts/fixtures/measure_connections.toml");
+
+        let profiles = parse_connections(text).unwrap();
+
+        assert_eq!(profiles.len(), 10);
+        assert!(
+            profiles
+                .iter()
+                .all(|profile| profile.password == PasswordStorage::Ask)
+        );
+    }
+
     #[test]
     fn load_error_names_the_problem() {
         let dir = tempfile::tempdir().unwrap();

@@ -2,7 +2,7 @@
 kind: decision
 status: active
 canonical: mydocs/tech/tech_stack.md
-last_verified: 2026-11-22
+last_verified: 2026-11-24
 ---
 
 # 기술 스택
@@ -25,7 +25,7 @@ DB 드라이버는 표에 적힌 것도 후보로 본다. 그 DB 작업을 시�
 | DuckDB | `duckdb` | Phase 3 |
 | MongoDB | `mongodb` (공식) | Phase 3. 표 형태가 아닌 전용 결과 화면 필요 |
 | Redis | `redis` | Phase 3. 전용 화면 필요 |
-| 자격 증명 | `keyring` | OS 키체인 사용. 비밀번호를 평문 설정 파일에 저장하지 않는다 |
-| 설정 | `serde` + TOML | |
+| 자격 증명 | `keyring-core` + OS별 저장소(`windows-native-keyring-store`) | OS 키체인 사용. 비밀번호를 평문 설정 파일에 저장하지 않는다. 묶음 크레이트 `keyring` 대신 공통 크레이트와 저장소를 직접 쓴다(#18): 필요한 저장소만 들어가고, 저장소를 주입해 테스트에서 메모리 키체인을 쓴다. Windows 항목은 보관 범위 `Local`(이 PC에만). macOS·Linux 저장소는 그 OS에서 확인할 수 있을 때 더한다 |
+| 설정 | `serde` + `toml` 1, `dirs` | 연결 목록 `connections.toml`(`dadb-config`, #18). 실행 파일 몫은 `toml` 약 32 KB. OS 설정 폴더는 `dirs::config_dir()` |
 
 UI 프레임워크로 GPUI를 고른 이유는 [배경 조사](background_research.md#ui-프레임워크-비교-gpui를-고른-이유)에 있다.
