@@ -135,10 +135,6 @@ impl Session {
         self.handle.clone()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "#19 4단계에서 상태 줄에 보인다")
-    )]
     pub fn transport(&self) -> Transport {
         self.transport
     }

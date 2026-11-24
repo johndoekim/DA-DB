@@ -4,7 +4,7 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use dadb_config::ConnectionId;
-use dadb_core::{ConnectError, TlsFailure};
+use dadb_core::{ConnectError, TlsFailure, Transport};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -30,8 +30,10 @@ pub enum ConnectionStatus {
         name: String,
     },
     /// `name`은 연결할 때의 이름이다(연결한 뒤 이름을 바꿔도 다시 연결하기 전까지 그대로다).
+    /// `transport`는 연결이 실제로 암호화됐는지다.
     Connected {
         name: String,
+        transport: Transport,
     },
     Failed {
         message: String,
@@ -103,7 +105,10 @@ pub fn status_text(status: &ConnectionStatus) -> String {
     match status {
         ConnectionStatus::Disconnected => "연결 안 됨".to_owned(),
         ConnectionStatus::Connecting { .. } => "연결 중…".to_owned(),
-        ConnectionStatus::Connected { name } => format!("연결됨: {name}"),
+        ConnectionStatus::Connected { name, transport } => match transport {
+            Transport::Tls => format!("연결됨: {name} · TLS"),
+            Transport::Plain => format!("연결됨: {name} · 암호화 안 됨"),
+        },
         ConnectionStatus::Failed { message } => format!("연결 실패: {message}"),
     }
 }
@@ -332,7 +337,7 @@ impl Render for ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{ConnectError, ServerError};
+    use dadb_core::{ConnectError, ServerError, Transport};
 
     use super::{ConnectionStatus, connect_error_text, status_text};
 
@@ -347,9 +352,17 @@ mod tests {
         );
         assert_eq!(
             status_text(&ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Plain,
             }),
-            "연결됨: 로컬 PG"
+            "연결됨: 로컬 PG · 암호화 안 됨"
+        );
+        assert_eq!(
+            status_text(&ConnectionStatus::Connected {
+                name: "운영 PG".into(),
+                transport: Transport::Tls,
+            }),
+            "연결됨: 운영 PG · TLS"
         );
         assert_eq!(
             status_text(&ConnectionStatus::Failed {
