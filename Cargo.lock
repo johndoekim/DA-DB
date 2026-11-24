@@ -1529,6 +1529,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dadb-config"
+version = "0.1.0"
+dependencies = [
+ "dadb-core",
+ "dirs 6.0.0",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.1+spec-1.1.0",
+]
+
+[[package]]
 name = "dadb-core"
 version = "0.1.0"
 dependencies = [
