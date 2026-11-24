@@ -11,6 +11,7 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
     build_profile, secret_change,
 };
+use dadb_core::Password;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -339,6 +340,99 @@ pub fn open_connection_dialog(
             })
     });
     form.update(cx, |form, cx| form.focus_name(window, cx));
+}
+
+/// 비밀번호 묻기에서 연결을 눌렀다.
+pub type OnPassword = Rc<dyn Fn(Password, &mut Window, &mut App)>;
+
+/// 연결할 때 비밀번호를 묻는 폼. 여기서 친 비밀번호는 저장하지 않는다.
+pub struct PasswordPrompt {
+    name: String,
+    password: Entity<InputState>,
+    /// 묻는 이유(키체인 읽기 실패 등). 비밀값을 담지 않는다.
+    reason: Option<String>,
+}
+
+impl PasswordPrompt {
+    pub fn new(
+        name: String,
+        reason: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            name,
+            password: input("", true, None, window, cx),
+            reason,
+        }
+    }
+
+    fn password(&self, cx: &App) -> Password {
+        Password::new(self.password.read(cx).value().to_string())
+    }
+
+    #[cfg(test)]
+    pub fn fill(&mut self, password: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let value = SharedString::from(password.to_owned());
+        self.password
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+    }
+}
+
+impl Render for PasswordPrompt {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        v_flex()
+            .gap_2()
+            .child(field("비밀번호", "conn-prompt-password", &self.password))
+            .when_some(self.reason.clone(), |prompt, reason| {
+                prompt.child(
+                    Label::new(reason)
+                        .id("conn-prompt-reason")
+                        .text_color(danger),
+                )
+            })
+    }
+}
+
+/// 비밀번호 묻기 대화상자를 연다. 연결을 누르면 친 비밀번호로 `on_connect`를 부른다. 취소하면 아무것도
+/// 바꾸지 않는다.
+pub fn open_password_prompt(
+    window: &mut Window,
+    cx: &mut App,
+    prompt: &Entity<PasswordPrompt>,
+    on_connect: OnPassword,
+) {
+    let title = SharedString::from(format!("{}에 연결", prompt.read(cx).name));
+    let content = prompt.clone();
+    let dialog_prompt = prompt.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let prompt = dialog_prompt.clone();
+        let on_connect = Rc::clone(&on_connect);
+        dialog
+            .title(title.clone())
+            .w(px(420.))
+            .child(content.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("conn-prompt-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("conn-prompt-connect").primary().label("연결")),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                let password = prompt.read(cx).password(cx);
+                on_connect(password, window, cx);
+                true
+            })
+    });
+    let state = prompt.read(cx).password.clone();
+    state.update(cx, |state, cx| state.focus(window, cx));
 }
 
 /// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다.

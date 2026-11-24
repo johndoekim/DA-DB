@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use dadb_config::{ConnectionId, Keychain, PasswordStorage, connection_label};
+use dadb_config::{ConnectionId, ConnectionProfile, Keychain, PasswordStorage, connection_label};
 use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::connection_dialog::{ConnectionForm, open_connection_dialog, open_delete_confirm};
+use crate::connection_dialog::{
+    ConnectionForm, PasswordPrompt, open_connection_dialog, open_delete_confirm,
+    open_password_prompt,
+};
 use crate::connection_panel::{ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text};
 use crate::connection_store::ConnectionStore;
 use crate::query_state::line_col;
@@ -63,6 +66,8 @@ pub struct MainView {
     last_run: Option<(RunId, String)>,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
+    /// 마지막으로 연 비밀번호 묻기 폼. 화면 테스트가 값을 채운다.
+    prompt: Option<Entity<PasswordPrompt>>,
     /// 측정 모드에서 연결되면 실행할 쿼리.
     probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
@@ -124,6 +129,7 @@ impl MainView {
             events: None,
             last_run: None,
             dialog_form: None,
+            prompt: None,
             probe_query,
             startup_probe: probes.startup,
             _subscriptions: vec![panel_events, run],
@@ -226,21 +232,62 @@ impl MainView {
         };
         match profile.password {
             PasswordStorage::Keychain => {
+                // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
                 let read = self.store.read(cx).read_password(id);
                 self.pending = Some(cx.spawn_in(window, async move |this, cx| {
                     let password = read.await;
                     this.update_in(cx, |view, window, cx| {
                         view.pending = None;
-                        if let Ok(Some(password)) = password {
-                            let config = profile.config(password);
-                            view.start_connect(config, driver, profile.name, Some(id), window, cx);
+                        match password {
+                            Ok(Some(password)) => {
+                                let config = profile.config(password);
+                                let name = profile.name;
+                                view.start_connect(config, driver, name, Some(id), window, cx);
+                            }
+                            Ok(None) => view.ask_password(profile, driver, None, window, cx),
+                            Err(err) => {
+                                let reason = format!("키체인에서 비밀번호를 읽지 못했다: {err}");
+                                view.ask_password(profile, driver, Some(reason), window, cx);
+                            }
                         }
                     })
                     .ok();
                 }));
             }
-            PasswordStorage::Ask => {}
+            PasswordStorage::Ask => {
+                self.pending = None;
+                self.ask_password(profile, driver, None, window, cx);
+            }
         }
+    }
+
+    /// 비밀번호를 묻는다. 연결을 누르면 그 비밀번호로 연결하고, 취소하면 지금 연결을 그대로 둔다.
+    /// 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지 않았다).
+    fn ask_password(
+        &mut self,
+        profile: ConnectionProfile,
+        driver: Arc<dyn Driver>,
+        reason: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = cx.new(|cx| PasswordPrompt::new(profile.name.clone(), reason, window, cx));
+        self.prompt = Some(prompt.clone());
+        let view = cx.entity().downgrade();
+        open_password_prompt(
+            window,
+            cx,
+            &prompt,
+            Rc::new(move |password, window, cx| {
+                let config = profile.config(password);
+                let (name, id) = (profile.name.clone(), profile.id);
+                let driver = Arc::clone(&driver);
+                view.update(cx, |view, cx| {
+                    view.start_connect(config, driver, name, Some(id), window, cx);
+                })
+                .ok();
+            }),
+        );
     }
 
     /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다).
@@ -411,9 +458,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{
-        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, PasswordStorage, SecretChange,
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, InjectedFailure, Keychain,
+        PasswordStorage, SecretChange,
     };
-    use dadb_core::Password;
+    use dadb_core::{ConnectionConfig, Password};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
@@ -1438,5 +1486,354 @@ mod tests {
             status_line(cx, handle).as_deref(),
             Some("오류: 연결이 끊겼습니다. 다시 연결한다")
         );
+    }
+
+    /// 저장된 연결을 하나 더한다(대화상자를 거치지 않는다). `password`가 있으면 키체인에 쓴다.
+    fn save_profile(
+        cx: &mut TestAppContext,
+        view: &Entity<MainView>,
+        name: &str,
+        storage: PasswordStorage,
+        password: Option<&str>,
+    ) -> ConnectionId {
+        wait_ready(cx, view);
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let id = cx.update(|cx| store.read(cx).new_id());
+        let profile = ConnectionProfile {
+            id,
+            name: name.into(),
+            driver: "fake".into(),
+            host: "localhost".into(),
+            port: 5432,
+            user: "postgres".into(),
+            database: "postgres".into(),
+            password: storage,
+        };
+        let secret = password.map_or(SecretChange::Keep, |password| {
+            SecretChange::Set(Password::new(password))
+        });
+        store.update(cx, |store, cx| store.upsert(profile, secret, cx));
+        wait_saved(cx, view);
+        id
+    }
+
+    fn double_click(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("conn-item", index), cx);
+        })
+        .unwrap();
+    }
+
+    /// 비밀번호 묻기 대화상자가 뜰 때까지 기다린다.
+    fn wait_prompt(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        settle(cx, |cx| exists(cx, handle, "conn-prompt-connect"));
+    }
+
+    fn answer_prompt(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        password: &str,
+    ) {
+        let prompt = cx.update(|cx| view.read(cx).prompt.clone().unwrap());
+        cx.update_window(handle, |_, window, cx| {
+            prompt.update(cx, |prompt, cx| prompt.fill(password, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-prompt-connect");
+    }
+
+    fn wait_connected(cx: &mut TestAppContext, view: &Entity<MainView>) {
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, view),
+                ConnectionStatus::Connected { .. }
+            )
+        });
+    }
+
+    /// 다른 스레드의 일이 끝날 시간을 주고 GPUI 작업을 돌린다. "아무 일도 일어나지 않음"을 볼 때 쓴다.
+    fn let_settle(cx: &mut TestAppContext) {
+        for _ in 0..5 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn ask_storage_prompts_and_connects(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+        assert!(!exists(cx, handle, "conn-prompt-reason"));
+        answer_prompt(cx, handle, &view, "pw");
+        wait_connected(cx, &view);
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "묻기 PG".into()
+            }
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.password(id), None);
+    }
+
+    #[gpui_kit::test]
+    fn missing_keychain_entry_prompts(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, Some("pw"));
+        fx.keychain.delete_password(id).unwrap();
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+
+        assert!(!exists(cx, handle, "conn-prompt-reason"));
+        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+        answer_prompt(cx, handle, &view, "pw");
+        wait_connected(cx, &view);
+    }
+
+    #[gpui_kit::test]
+    fn keychain_read_failure_prompts_with_reason(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, Some("pw"));
+        fx.keychain.fail_next(id, InjectedFailure::Access);
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+
+        let reason = shown(cx, handle, "conn-prompt-reason").unwrap_or_default();
+        assert!(
+            reason.starts_with("키체인에서 비밀번호를 읽지 못했다"),
+            "{reason}"
+        );
+        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_prompt_keeps_current_connection(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        click(cx, handle, "conn-prompt-cancel");
+        let_settle(cx);
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "로컬 PG".into()
+            }
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        run_sql(cx, handle, &view, "fake rows 10");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    }
+
+    #[gpui_kit::test]
+    fn empty_saved_password_connects_without_prompt(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "");
+        assert_eq!(fx.password(id).as_deref(), Some(""));
+
+        double_click(cx, handle, 0);
+        wait_connected(cx, &view);
+
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+    }
+
+    #[gpui_kit::test]
+    fn unknown_driver_cannot_connect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let file = concat!(
+            "version = 1\n\n[[connections]]\n",
+            "id = \"7\"\nname = \"다른 DB\"\ndriver = \"nope\"\nhost = \"localhost\"\n",
+            "port = 1\nuser = \"u\"\ndatabase = \"d\"\npassword = \"ask\"\n",
+        );
+        std::fs::write(fx.dir.path().join(CONNECTIONS_FILE), file).unwrap();
+        let (handle, view, state) = open_with(cx, &fx, Probes::default());
+        wait_ready(cx, &view);
+
+        assert_eq!(
+            shown(cx, handle, ("conn-target", 0usize)).as_deref(),
+            Some("이 빌드에 없는 드라이버: nope")
+        );
+        double_click(cx, handle, 0);
+        let_settle(cx);
+        let connect_disabled = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("conn-connect").disabled()
+            })
+            .unwrap();
+
+        assert_eq!(connect_disabled, Some(true));
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    /// #9 M-5: 연결된 상태에서 입력 검증이 실패해도 연결 상태와 세션이 그대로다.
+    #[gpui_kit::test]
+    fn invalid_edit_while_connected_keeps_connection(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        fill(cx, handle, &form, &[(FormField::Port, "abc")]);
+        click(cx, handle, "conn-form-save");
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown(cx, handle, "conn-form-error").as_deref(),
+            Some("포트는 1~65535 숫자다")
+        );
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "로컬 PG".into()
+            }
+        );
+        click(cx, handle, "conn-form-cancel");
+        run_sql(cx, handle, &view, "fake rows 10");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    }
+
+    #[gpui_kit::test]
+    fn editing_connected_profile_keeps_session(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        fill(cx, handle, &form, &[(FormField::Name, "새 이름")]);
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        assert_eq!(profiles(cx, &view)[0].name, "새 이름");
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "로컬 PG".into()
+            }
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        run_sql(cx, handle, &view, "fake rows 10");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_connected_profile_disconnects(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view);
+        select(cx, handle, 0);
+
+        click(cx, handle, "conn-delete");
+        settle(cx, |cx| exists(cx, handle, "conn-delete-confirm"));
+        click(cx, handle, "conn-delete-confirm");
+        wait_saved(cx, &view);
+
+        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Cancelled { received: 0 }
+        );
+        assert!(profiles(cx, &view).is_empty());
+        let start = Instant::now();
+        while state.cancels.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "취소가 가야 한다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 키체인 읽기를 기다리는 동안 다른 연결을 누르면 나중 것만 연결한다.
+    #[gpui_kit::test]
+    fn later_connect_request_wins(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        let b = save_profile(cx, &view, "B", PasswordStorage::Keychain, Some("pw-b"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("conn-item", 0usize), cx);
+            window.double_click(("conn-item", 1usize), cx);
+        })
+        .unwrap();
+        wait_connected(cx, &view);
+        let_settle(cx);
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected { name: "B".into() }
+        );
+        assert_eq!(
+            cx.update(|cx| view.read(cx).panel.read(cx).active()),
+            Some(b)
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 누르면 앞 요청은 버린다. 묻는 동안 앞 연결이
+    /// 뒤에서 연결되면 상태 표시와 실제 세션이 어긋난다.
+    #[gpui_kit::test]
+    fn prompt_request_drops_pending_keychain_read(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        save_profile(cx, &view, "B", PasswordStorage::Ask, None);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("conn-item", 0usize), cx);
+            window.double_click(("conn-item", 1usize), cx);
+        })
+        .unwrap();
+        wait_prompt(cx, handle);
+        let_settle(cx);
+
+        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+        answer_prompt(cx, handle, &view, "pw-b");
+        wait_connected(cx, &view);
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected { name: "B".into() }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn probe_connect_bypasses_store(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let probes = Probes {
+            connect: Some(ConnectionConfig {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("probe-pw"),
+                database: "postgres".into(),
+            }),
+            ..Probes::default()
+        };
+
+        let (_, view, _) = open_with(cx, &fx, probes);
+        wait_connected(cx, &view);
+        wait_ready(cx, &view);
+        wait_saved(cx, &view);
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "postgres@localhost:5432/postgres".into()
+            }
+        );
+        assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);
+        assert!(!fx.dir.path().join(CONNECTIONS_FILE).exists());
     }
 }
