@@ -6,7 +6,7 @@ use std::io;
 use dadb_core::{CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode};
 use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
-use crate::tls::{Handshake, certificate_failure};
+use crate::tls::{Handshake, certificate_failure, other_failure};
 
 pub(crate) fn server_error(db: &DbError) -> ServerError {
     ServerError {
@@ -46,7 +46,7 @@ pub(crate) fn connect_failure(
         return ConnectError::Tls(TlsFailure::ServerRefused);
     }
     if handshake == Handshake::Started {
-        return ConnectError::Tls(TlsFailure::Other(Box::new(err)));
+        return ConnectError::Tls(other_failure(err, mode));
     }
     connect_error(err)
 }

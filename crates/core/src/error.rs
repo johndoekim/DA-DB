@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::connection::TlsMode;
 use crate::value::Date;
 
 /// 드라이버 크레이트의 원인 에러를 담는 상자. core는 드라이버의 에러 타입을 모른다.
@@ -73,7 +74,12 @@ pub enum TlsFailure {
         reason: String,
     },
     /// 그 밖의 TLS 실패(핸드셰이크 실패 등).
-    Other(BoxError),
+    Other {
+        /// 원인.
+        source: BoxError,
+        /// 연결에 쓴 모드. 화면은 평문을 이미 받아들인 모드("가능하면")에만 암호화를 끄라고 안내한다.
+        mode: TlsMode,
+    },
 }
 
 /// 쿼리를 실행하거나 결과를 받을 때의 에러.

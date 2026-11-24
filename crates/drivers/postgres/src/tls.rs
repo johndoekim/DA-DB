@@ -56,15 +56,15 @@ pub(crate) fn connector(mode: &TlsMode) -> Result<MakeRustlsConnect, TlsFailure>
             Arc::clone(&provider),
         )
         .build()
-        .map_err(|err| TlsFailure::Other(Box::new(err)))?,
+        .map_err(|err| other_failure(err, mode))?,
         TlsMode::VerifyFull { ca_file: None } => Arc::new(
             rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
-                .map_err(|err| TlsFailure::Other(Box::new(err)))?,
+                .map_err(|err| other_failure(err, mode))?,
         ),
     };
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|err| TlsFailure::Other(Box::new(err)))?
+        .map_err(|err| other_failure(err, mode))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -126,7 +126,10 @@ impl MakeTlsConnect<Socket> for TrackedConnect {
     type TlsConnect = TrackedTlsConnect;
     type Error = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Error;
 
+    /// tokio-postgres는 주소마다 TCP 연결이 되면 이것을 부른다. 앞 주소의 기록(예: 핸드셰이크를 마친
+    /// 뒤 인증에 실패)이 다음 주소의 평문 연결에 남지 않게 새로 시작한다.
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        self.progress.set(Handshake::NotStarted);
         Ok(TrackedTlsConnect {
             inner: <MakeRustlsConnect as MakeTlsConnect<Socket>>::make_tls_connect(
                 &mut self.inner,
@@ -207,6 +210,17 @@ fn presented_name(text: &str) -> Option<String> {
 fn utc_date(time: UnixTime) -> Date {
     const SECONDS_PER_DAY: u64 = 86_400;
     Date::from_days(i32::try_from(time.as_secs() / SECONDS_PER_DAY).unwrap_or(i32::MAX))
+}
+
+/// 그 밖의 TLS 실패. 화면이 안내를 고를 수 있게 연결에 쓴 모드를 함께 담는다.
+pub(crate) fn other_failure(
+    err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    mode: &TlsMode,
+) -> TlsFailure {
+    TlsFailure::Other {
+        source: err.into(),
+        mode: mode.clone(),
+    }
 }
 
 /// CA 인증서 파일(PEM)을 읽는다. 여러 인증서(중간과 루트를 이어 붙인 묶음)도 모두 읽는다.
@@ -352,7 +366,10 @@ mod tests {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     use tokio_postgres::config::SslMode;
 
-    use super::{certificate_failure, load_ca_roots, ssl_mode};
+    use super::{
+        Handshake, HandshakeProgress, TrackedConnect, certificate_failure, connector,
+        load_ca_roots, ssl_mode,
+    };
 
     fn ca_certificate(name: &str) -> rcgen::Certificate {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -476,6 +493,27 @@ mod tests {
         assert!(matches!(failure(E::Revoked), Some(TlsFailure::Revoked)));
         assert!(failure(E::BadSignature).is_none());
         assert!(certificate_failure(&rustls::Error::General("x".into()), "h").is_none());
+    }
+
+    /// tokio-postgres는 호스트의 주소를 차례로 시도하며 주소마다 커넥터를 새로 만든다. 앞 주소에서
+    /// 핸드셰이크를 마쳤다가 실패하고 다음 주소에 평문으로 붙으면, 앞 기록이 남아 평문 연결을 TLS로
+    /// 알리면 안 된다.
+    #[test]
+    fn new_address_attempt_resets_handshake_record() {
+        use std::sync::Arc;
+
+        use tokio_postgres::Socket;
+        use tokio_postgres::tls::MakeTlsConnect;
+
+        let progress = Arc::new(HandshakeProgress::new());
+        progress.set(Handshake::Done);
+        let mut tracked =
+            TrackedConnect::new(connector(&TlsMode::Prefer).unwrap(), Arc::clone(&progress));
+
+        let _attempt =
+            MakeTlsConnect::<Socket>::make_tls_connect(&mut tracked, "localhost").unwrap();
+
+        assert_eq!(progress.get(), Handshake::NotStarted);
     }
 
     #[test]

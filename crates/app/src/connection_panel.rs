@@ -4,7 +4,7 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use dadb_config::ConnectionId;
-use dadb_core::{ConnectError, TlsFailure, Transport};
+use dadb_core::{ConnectError, TlsFailure, TlsMode, Transport};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -93,10 +93,20 @@ fn tls_failure_text(failure: &TlsFailure) -> String {
         TlsFailure::CaFile { path, reason } => {
             format!("CA 파일을 읽지 못했다: {}: {reason}", path.display())
         }
-        TlsFailure::Other(source) => format!(
-            "TLS 연결에 실패했다: {source}. {}",
-            "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
-        ),
+        // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다. "가능하면"은 이미
+        // 평문을 받아들인 모드다.
+        TlsFailure::Other { source, mode } => match mode {
+            TlsMode::Prefer => format!(
+                "TLS 연결에 실패했다: {source}. {}",
+                "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
+            ),
+            TlsMode::Disable
+            | TlsMode::Require
+            | TlsMode::VerifyCa { .. }
+            | TlsMode::VerifyFull { .. } => {
+                format!("TLS 연결에 실패했다: {source}. 서버의 TLS 설정을 확인한다")
+            }
+        },
     }
 }
 
@@ -376,7 +386,7 @@ mod tests {
     fn tls_failure_texts() {
         use std::path::PathBuf;
 
-        use dadb_core::{Date, TlsFailure};
+        use dadb_core::{Date, TlsFailure, TlsMode};
 
         let text = |failure| connect_error_text(&ConnectError::Tls(failure));
         let date = Date::from_ymd(2025, 3, 1).unwrap();
@@ -433,9 +443,29 @@ mod tests {
             format!("CA 파일을 읽지 못했다: {}: 파일이 없다", path.display())
         );
         assert_eq!(
-            text(TlsFailure::Other("handshake failure".into())),
+            text(TlsFailure::Other {
+                source: "handshake failure".into(),
+                mode: TlsMode::Prefer,
+            }),
             "TLS 연결에 실패했다: handshake failure. 서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
         );
+        // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다.
+        for mode in [
+            TlsMode::Require,
+            TlsMode::VerifyCa {
+                ca_file: path.clone(),
+            },
+            TlsMode::VerifyFull { ca_file: None },
+        ] {
+            assert_eq!(
+                text(TlsFailure::Other {
+                    source: "handshake failure".into(),
+                    mode: mode.clone(),
+                }),
+                "TLS 연결에 실패했다: handshake failure. 서버의 TLS 설정을 확인한다",
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
