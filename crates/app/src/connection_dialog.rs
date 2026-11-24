@@ -1,0 +1,370 @@
+//! 연결 편집 대화상자와 삭제 확인.
+//!
+//! 입력값 검증은 여기서만 한다. 검증에 실패하면 대화상자 안에 문구를 보이고 닫지 않는다. 연결 상태는
+//! 건드리지 않는다(실제 연결을 시도하지 않았으므로).
+//!
+//! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
+
+use std::rc::Rc;
+
+use dadb_config::{
+    ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
+    build_profile, secret_change,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+};
+
+const DEFAULT_HOST: &str = "localhost";
+const DEFAULT_PORT: &str = "5432";
+const DEFAULT_USER: &str = "postgres";
+const DEFAULT_DATABASE: &str = "postgres";
+/// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
+const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
+const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
+
+/// 편집 폼의 입력란. 테스트가 값을 채울 때 쓴다.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub enum FormField {
+    Name,
+    Port,
+    Password,
+}
+
+/// 연결 편집 폼(대화상자 내용).
+pub struct ConnectionForm {
+    name: Entity<InputState>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    database: Entity<InputState>,
+    save_password: bool,
+    keychain_supported: bool,
+    /// 편집이면 원래 비밀번호 저장 방식, 새 연결이면 `None`.
+    previous: Option<PasswordStorage>,
+    error: Option<FieldError>,
+}
+
+fn input(
+    value: &str,
+    masked: bool,
+    placeholder: Option<&'static str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    let value = SharedString::from(value.to_owned());
+    cx.new(|cx| {
+        let state = InputState::new(window, cx)
+            .default_value(value)
+            .masked(masked);
+        match placeholder {
+            Some(placeholder) => state.placeholder(placeholder),
+            None => state,
+        }
+    })
+}
+
+impl ConnectionForm {
+    /// `profile`이 있으면 편집, 없으면 새 연결이다. 편집할 때 비밀번호는 키체인에서 읽지 않는다.
+    pub fn new(
+        profile: Option<&ConnectionProfile>,
+        keychain_supported: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let previous = profile.map(|profile| profile.password);
+        let port = profile.map(|profile| profile.port.to_string());
+        let text = |value: Option<&str>, default: &'static str| value.unwrap_or(default).to_owned();
+        let hint = (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT);
+        let save_password = keychain_supported && previous != Some(PasswordStorage::Ask);
+        let form = Self {
+            name: input(
+                &text(profile.map(|p| p.name.as_str()), ""),
+                false,
+                None,
+                window,
+                cx,
+            ),
+            host: input(
+                &text(profile.map(|p| p.host.as_str()), DEFAULT_HOST),
+                false,
+                None,
+                window,
+                cx,
+            ),
+            port: input(
+                port.as_deref().unwrap_or(DEFAULT_PORT),
+                false,
+                None,
+                window,
+                cx,
+            ),
+            user: input(
+                &text(profile.map(|p| p.user.as_str()), DEFAULT_USER),
+                false,
+                None,
+                window,
+                cx,
+            ),
+            password: input("", true, hint, window, cx),
+            database: input(
+                &text(profile.map(|p| p.database.as_str()), DEFAULT_DATABASE),
+                false,
+                None,
+                window,
+                cx,
+            ),
+            save_password,
+            keychain_supported,
+            previous,
+            error: None,
+        };
+        form.apply_save_password(cx);
+        form
+    }
+
+    /// 지금 입력값.
+    pub fn input(&self, cx: &App) -> ProfileInput {
+        let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
+        ProfileInput {
+            name: value(&self.name),
+            host: value(&self.host),
+            port: value(&self.port),
+            user: value(&self.user),
+            database: value(&self.database),
+            password: if self.save_password {
+                PasswordStorage::Keychain
+            } else {
+                PasswordStorage::Ask
+            },
+        }
+    }
+
+    pub fn typed_password(&self, cx: &App) -> SharedString {
+        self.password.read(cx).value()
+    }
+
+    pub fn set_error(&mut self, error: Option<FieldError>, cx: &mut Context<Self>) {
+        self.error = error;
+        cx.notify();
+    }
+
+    /// "비밀번호를 키체인에 저장"을 켜거나 끈다. 끄면 비밀번호 입력란을 쓸 수 없다.
+    pub fn set_save_password(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_password = on && self.keychain_supported;
+        self.apply_save_password(cx);
+        cx.notify();
+    }
+
+    fn apply_save_password(&self, cx: &mut Context<Self>) {
+        let disabled = !self.save_password;
+        self.password
+            .update(cx, |state, cx| state.set_disabled(disabled, cx));
+    }
+
+    /// 연결 이름 입력란에 포커스를 준다. 대화상자를 연 직후 부른다.
+    pub fn focus_name(&self, window: &mut Window, cx: &mut App) {
+        self.name.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn fill(
+        &mut self,
+        values: &[(FormField, &str)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (field, value) in values {
+            let state = match field {
+                FormField::Name => &self.name,
+                FormField::Port => &self.port,
+                FormField::Password => &self.password,
+            };
+            let value = SharedString::from((*value).to_owned());
+            state.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn password_masked(&self, cx: &App) -> bool {
+        self.password.read(cx).presentation().is_masked()
+    }
+
+    #[cfg(test)]
+    pub fn password_placeholder(&self, cx: &App) -> Option<String> {
+        let placeholder = self
+            .password
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .to_string();
+        (!placeholder.is_empty()).then_some(placeholder)
+    }
+}
+
+fn field(label: &'static str, id: &'static str, state: &Entity<InputState>) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(div().w(px(70.)).flex_none().child(label))
+        .child(
+            div()
+                .id(id)
+                .flex_1()
+                .child(Input::new(state).aria_label(label)),
+        )
+}
+
+impl Render for ConnectionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let save_password = Checkbox::new("conn-form-save-password")
+            .label("비밀번호를 키체인에 저장")
+            .checked(self.save_password)
+            .disabled(!self.keychain_supported)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_save_password(*checked, window, cx);
+            }));
+        v_flex()
+            .gap_2()
+            .child(field("연결 이름", "conn-form-name", &self.name))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(field("호스트", "conn-form-host", &self.host)),
+                    )
+                    .child(
+                        h_flex().gap_2().items_center().child("포트").child(
+                            div()
+                                .id("conn-form-port")
+                                .w(px(70.))
+                                .child(Input::new(&self.port).aria_label("포트")),
+                        ),
+                    ),
+            )
+            .child(field("사용자", "conn-form-user", &self.user))
+            .child(field("비밀번호", "conn-form-password", &self.password))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pl(px(78.))
+                    .child(save_password)
+                    .when(!self.keychain_supported, |row| {
+                        row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
+                    }),
+            )
+            .child(field("DB", "conn-form-database", &self.database))
+            .when_some(self.error, |form, error| {
+                form.child(
+                    Label::new(error.text())
+                        .id("conn-form-error")
+                        .text_color(danger),
+                )
+            })
+    }
+}
+
+/// 편집 대화상자에서 저장을 눌렀고 검증을 통과했다: 저장할 프로필과 키체인에 할 일.
+pub type OnSave = Rc<dyn Fn(ConnectionProfile, SecretChange, &mut App)>;
+/// 삭제 확인에서 삭제를 눌렀다.
+pub type OnConfirm = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 새 연결(`form`이 새 연결 폼)이나 연결 편집 대화상자를 연다. 저장을 누르면 검증하고, 통과하면
+/// `on_save`에 프로필과 키체인에 할 일을 넘긴 뒤 닫는다.
+pub fn open_connection_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    form: &Entity<ConnectionForm>,
+    id: ConnectionId,
+    driver: String,
+    on_save: OnSave,
+) {
+    let title = if form.read(cx).previous.is_some() {
+        "연결 편집"
+    } else {
+        "새 연결"
+    };
+    let content = form.clone();
+    let dialog_form = form.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let form = dialog_form.clone();
+        let driver = driver.clone();
+        let on_save = Rc::clone(&on_save);
+        dialog
+            .title(title)
+            .w(px(480.))
+            .child(content.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("conn-form-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("conn-form-save").primary().label("저장")),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let (input, typed, previous) = {
+                    let form = form.read(cx);
+                    (form.input(cx), form.typed_password(cx), form.previous)
+                };
+                match build_profile(id, &driver, &input) {
+                    Ok(profile) => {
+                        let secret = secret_change(previous, profile.password, &typed);
+                        on_save(profile, secret, cx);
+                        true
+                    }
+                    Err(error) => {
+                        form.update(cx, |form, cx| form.set_error(Some(error), cx));
+                        false
+                    }
+                }
+            })
+    });
+    form.update(cx, |form, cx| form.focus_name(window, cx));
+}
+
+/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다.
+pub fn open_delete_confirm(window: &mut Window, cx: &mut App, name: &str, on_confirm: OnConfirm) {
+    let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let on_confirm = Rc::clone(&on_confirm);
+        dialog
+            .title("연결 삭제")
+            .w(px(400.))
+            .child(Label::new(question.clone()).id("conn-delete-question"))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("conn-delete-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("conn-delete-confirm").danger().label("삭제")),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                on_confirm(window, cx);
+                true
+            })
+    });
+}

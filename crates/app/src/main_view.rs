@@ -1,18 +1,20 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use dadb_config::{ConnectionId, Keychain, PasswordStorage, connection_label};
 use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Task, Window, div, relative,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::connection_bar::{
-    ConnectRequested, ConnectionBar, ConnectionStatus, connect_error_text, connection_label,
-};
+use crate::connection_dialog::{ConnectionForm, open_connection_dialog, open_delete_confirm};
+use crate::connection_panel::{ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text};
+use crate::connection_store::ConnectionStore;
 use crate::query_state::line_col;
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::session::{self, RunId, Session, SessionEvent};
@@ -25,6 +27,7 @@ pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
     pub startup: Option<PathBuf>,
     /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 연결한다.
+    /// 저장된 연결 목록과 키체인을 거치지 않는다.
     pub connect: Option<ConnectionConfig>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
     pub cancel: Option<PathBuf>,
@@ -33,20 +36,33 @@ pub struct Probes {
     pub scroll: Option<crate::scroll_probe::ScrollProbe>,
 }
 
-/// 창 하나의 루트 뷰. 위에서부터 연결 줄, SQL 에디터, 결과 표다.
+/// 연결 목록 파일을 두는 폴더와 비밀번호를 두는 키체인.
+pub struct Storage {
+    /// 설정 폴더. 찾지 못했으면 `None`이고 연결 목록을 읽지도 쓰지도 않는다.
+    pub config_dir: Option<PathBuf>,
+    pub keychain: Arc<Keychain>,
+}
+
+/// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
 pub struct MainView {
-    connection: Entity<ConnectionBar>,
+    panel: Entity<ConnectionPanel>,
+    store: Entity<ConnectionStore>,
     editor: Entity<SqlEditor>,
     results: Entity<ResultPanel>,
-    driver: Arc<dyn Driver>,
+    /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
+    drivers: Vec<Arc<dyn Driver>>,
     /// 지금 연결. 버리면 실행 중인 쿼리를 취소하고 연결을 닫는다.
     session: Option<Session>,
+    /// 연결하기 전에 비밀번호를 얻는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
+    pending: Option<Task<()>>,
     /// 진행 중인 연결 시도. 다시 연결하면 버려서 멈춘다.
     connecting: Option<Task<()>>,
     /// 지금 연결의 이벤트를 받는 작업.
     events: Option<Task<()>>,
     /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
     last_run: Option<(RunId, String)>,
+    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
+    dialog_form: Option<Entity<ConnectionForm>>,
     /// 측정 모드에서 연결되면 실행할 쿼리.
     probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
@@ -59,18 +75,24 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
         probes: Probes,
-        driver: Arc<dyn Driver>,
+        drivers: Vec<Arc<dyn Driver>>,
+        storage: Storage,
     ) -> Self {
-        let connection = cx.new(|cx| ConnectionBar::new(window, cx));
+        let store = cx.new(|cx| ConnectionStore::new(storage.config_dir, storage.keychain, cx));
+        let driver_ids = drivers.iter().map(|driver| driver.id()).collect();
+        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), driver_ids, cx));
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
         // 창이 뜨자마자 입력할 수 있어야 한다(콜드 스타트의 끝점이 "입력할 수 있을 때"다).
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         let results = cx.new(|cx| ResultPanel::new(window, cx));
-        let connect = cx.subscribe_in(
-            &connection,
+        let panel_events = cx.subscribe_in(
+            &panel,
             window,
-            |this, _, event: &ConnectRequested, window, cx| {
-                this.connect(event.0.clone(), window, cx);
+            |this, _, event: &PanelEvent, window, cx| match *event {
+                PanelEvent::New => this.open_editor(None, window, cx),
+                PanelEvent::Edit(id) => this.open_editor(Some(id), window, cx),
+                PanelEvent::Delete(id) => this.confirm_delete(id, window, cx),
+                PanelEvent::Connect(id) => this.connect_saved(id, window, cx),
             },
         );
         let run = cx.subscribe(&editor, |this, editor, _: &RunRequested, cx| {
@@ -91,22 +113,26 @@ impl MainView {
             crate::scroll_probe::start(probe, results.clone(), window);
         }
         let mut view = Self {
-            connection,
+            panel,
+            store,
             editor,
             results,
-            driver,
+            drivers,
             session: None,
+            pending: None,
             connecting: None,
             events: None,
             last_run: None,
+            dialog_form: None,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![connect, run],
+            _subscriptions: vec![panel_events, run],
         };
-        if let Some(config) = probes.connect {
-            view.connection
-                .update(cx, |connection, cx| connection.fill(&config, window, cx));
-            view.connect(config, window, cx);
+        if let Some(config) = probes.connect
+            && let Some(driver) = view.drivers.first().cloned()
+        {
+            let name = connection_label(&config);
+            view.start_connect(config, driver, name, None, window, cx);
         }
         view
     }
@@ -124,15 +150,118 @@ impl MainView {
             .update(cx, |results, cx| results.run(run, sql, handle, mode, cx));
     }
 
+    /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다.
+    fn open_editor(
+        &mut self,
+        id: Option<ConnectionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.read(cx);
+        let profile = id.and_then(|id| store.profile(id).cloned());
+        if id.is_some() && profile.is_none() {
+            return;
+        }
+        let keychain_supported = store.keychain_supported();
+        // 새 연결은 목록의 첫 드라이버로 만든다(DB를 고르는 칸은 아직 없다).
+        let (id, driver) = if let Some(profile) = &profile {
+            (profile.id, profile.driver.clone())
+        } else {
+            let Some(driver) = self.drivers.first() else {
+                return;
+            };
+            (store.new_id(), driver.id().to_owned())
+        };
+        let form =
+            cx.new(|cx| ConnectionForm::new(profile.as_ref(), keychain_supported, window, cx));
+        self.dialog_form = Some(form.clone());
+        let store = self.store.clone();
+        open_connection_dialog(
+            window,
+            cx,
+            &form,
+            id,
+            driver,
+            Rc::new(move |profile, secret, cx| {
+                store.update(cx, |store, cx| store.upsert(profile, secret, cx));
+            }),
+        );
+    }
+
+    /// 삭제를 확인받고 지운다. 지금 연결된 항목이면 먼저 연결을 끊는다(실행 중이면 취소한다).
+    fn confirm_delete(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.store.read(cx).profile(id).map(|p| p.name.clone()) else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        open_delete_confirm(
+            window,
+            cx,
+            &name,
+            Rc::new(move |_, cx| {
+                view.update(cx, |view, cx| view.delete_saved(id, cx)).ok();
+            }),
+        );
+    }
+
+    fn delete_saved(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if self.panel.read(cx).active() == Some(id) {
+            self.disconnect(ConnectionStatus::Disconnected, None, cx);
+        }
+        self.store.update(cx, |store, cx| store.remove(id, cx));
+    }
+
+    /// 저장된 연결로 연결한다. 비밀번호를 얻은 뒤에 지금 연결을 닫는다.
+    fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.store.read(cx).profile(id).cloned() else {
+            return;
+        };
+        let Some(driver) = self
+            .drivers
+            .iter()
+            .find(|driver| driver.id() == profile.driver)
+            .cloned()
+        else {
+            return;
+        };
+        match profile.password {
+            PasswordStorage::Keychain => {
+                let read = self.store.read(cx).read_password(id);
+                self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+                    let password = read.await;
+                    this.update_in(cx, |view, window, cx| {
+                        view.pending = None;
+                        if let Ok(Some(password)) = password {
+                            let config = profile.config(password);
+                            view.start_connect(config, driver, profile.name, Some(id), window, cx);
+                        }
+                    })
+                    .ok();
+                }));
+            }
+            PasswordStorage::Ask => {}
+        }
+    }
+
     /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다).
-    fn connect(&mut self, config: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
-        self.disconnect(ConnectionStatus::Connecting, cx);
-        let label = connection_label(&config);
-        let driver = Arc::clone(&self.driver);
+    fn start_connect(
+        &mut self,
+        config: ConnectionConfig,
+        driver: Arc<dyn Driver>,
+        name: String,
+        active: Option<ConnectionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect(
+            ConnectionStatus::Connecting { name: name.clone() },
+            active,
+            cx,
+        );
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session::connect(driver, config).await;
             this.update_in(cx, |view, window, cx| {
-                view.on_connected(result, label, window, cx);
+                view.on_connected(result, name, active, window, cx);
             })
             .ok();
         }));
@@ -141,12 +270,13 @@ impl MainView {
     fn on_connected(
         &mut self,
         result: Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError>,
-        label: String,
+        name: String,
+        active: Option<ConnectionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.connecting = None;
-        let status = match result {
+        let (status, active) = match result {
             Ok((session, mut events)) => {
                 self.session = Some(session);
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
@@ -164,14 +294,17 @@ impl MainView {
                 if let Some((sql, mode)) = self.probe_query.take() {
                     self.run(sql, mode, cx);
                 }
-                ConnectionStatus::Connected { label }
+                (ConnectionStatus::Connected { name }, active)
             }
-            Err(err) => ConnectionStatus::Failed {
-                message: connect_error_text(&err),
-            },
+            Err(err) => (
+                ConnectionStatus::Failed {
+                    message: connect_error_text(&err),
+                },
+                None,
+            ),
         };
-        self.connection
-            .update(cx, |connection, cx| connection.set_status(status, cx));
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(status, active, cx));
     }
 
     fn on_session_event(
@@ -198,7 +331,7 @@ impl MainView {
         self.results
             .update(cx, |results, cx| results.handle_event(event, cx));
         if lost {
-            self.disconnect(ConnectionStatus::Disconnected, cx);
+            self.disconnect(ConnectionStatus::Disconnected, None, cx);
         }
     }
 
@@ -223,15 +356,21 @@ impl MainView {
         }
     }
 
-    /// 지금 연결을 버리고 연결 상태를 `status`로 바꾼다.
-    fn disconnect(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+    /// 지금 연결을 버리고 연결 상태를 `status`로 바꾼다. `active`는 그 상태의 저장된 연결이다.
+    fn disconnect(
+        &mut self,
+        status: ConnectionStatus,
+        active: Option<ConnectionId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending = None;
         self.connecting = None;
         self.events = None;
         self.session = None;
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
         self.results.update(cx, ResultPanel::detach_session);
-        self.connection
-            .update(cx, |connection, cx| connection.set_status(status, cx));
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(status, active, cx));
     }
 }
 
@@ -240,11 +379,14 @@ impl Render for MainView {
         if let Some(path) = self.startup_probe.take() {
             schedule_ready_record(window, self.editor.clone(), path);
         }
-        v_flex()
-            .size_full()
-            .child(self.connection.clone())
-            .child(div().h(relative(0.35)).child(self.editor.clone()))
-            .child(div().flex_1().min_h_0().child(self.results.clone()))
+        h_flex().size_full().child(self.panel.clone()).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(div().h(relative(0.35)).child(self.editor.clone()))
+                .child(div().flex_1().min_h_0().child(self.results.clone())),
+        )
     }
 }
 
@@ -268,28 +410,65 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
+    use dadb_config::{
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, PasswordStorage, SecretChange,
+    };
+    use dadb_core::Password;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
-        WindowOptions, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
+        WindowBounds, WindowOptions, px, size,
     };
+    use tempfile::TempDir;
 
-    use super::{MainView, Probes};
-    use crate::connection_bar::{ConnectionStatus, SAFETY_NOTICE, status_text};
+    use super::{MainView, Probes, Storage};
+    use crate::connection_dialog::{ConnectionForm, FormField};
+    use crate::connection_panel::{ConnectionStatus, SAFETY_NOTICE, status_text};
+    use crate::connection_store::StoreState;
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState};
     use crate::result_panel::{FetchMode, ResultPanel};
 
+    /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
+    struct Fixture {
+        dir: TempDir,
+        keychain: Arc<Keychain>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                keychain: Arc::new(Keychain::in_memory()),
+            }
+        }
+
+        /// 연결 목록 파일 내용. 없으면 빈 문자열.
+        fn file(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join(CONNECTIONS_FILE)).unwrap_or_default()
+        }
+
+        fn password(&self, id: ConnectionId) -> Option<String> {
+            self.keychain
+                .get_password(id)
+                .unwrap()
+                .map(|password| password.expose().to_owned())
+        }
+    }
+
     /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
-    fn open_main_view(
+    fn open_with(
         cx: &mut TestAppContext,
+        fixture: &Fixture,
+        probes: Probes,
     ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>) {
-        // 세션 작업은 tokio 스레드에서 돈다. GPUI 테스트 실행기가 바깥 스레드의 깨우기를 기다리게 한다.
-        cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
         let driver = FakeDriver::default();
         let state = Arc::clone(&driver.state);
+        let storage = Storage {
+            config_dir: Some(fixture.dir.path().to_owned()),
+            keychain: Arc::clone(&fixture.keychain),
+        };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -299,14 +478,26 @@ mod tests {
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MainView::new(window, cx, Probes::default(), Arc::new(driver)))
+                cx.new(|cx| MainView::new(window, cx, probes, vec![Arc::new(driver)], storage))
             })
             .unwrap()
         });
         (handle, view, state)
     }
 
-    /// `done`이 참이 될 때까지 GPUI 작업을 돌린다. tokio 스레드의 일은 `run_until_parked`가 기다리지
+    fn open_main_view(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
+        // 세션 작업은 tokio 스레드, 파일·키체인은 dadb-io 스레드에서 돈다. GPUI 테스트 실행기가 바깥
+        // 스레드의 깨우기를 기다리게 한다.
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fixture = Fixture::new();
+        let (handle, view, state) = open_with(cx, &fixture, Probes::default());
+        (handle, view, state, fixture)
+    }
+
+    /// `done`이 참이 될 때까지 GPUI 작업을 돌린다. 다른 스레드의 일은 `run_until_parked`가 기다리지
     /// 않으므로 실제 시간으로 잠깐씩 쉬며 되풀이한다(최대 5초).
     fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
         let start = Instant::now();
@@ -324,63 +515,385 @@ mod tests {
     }
 
     fn connection_status(cx: &mut TestAppContext, view: &Entity<MainView>) -> ConnectionStatus {
-        cx.update(|cx| view.read(cx).connection.read(cx).status().clone())
+        cx.update(|cx| view.read(cx).panel.read(cx).status().clone())
     }
 
-    /// 비밀번호를 치고 연결 버튼을 누른 뒤, 연결 시도가 끝날 때까지 돌린다.
+    fn store_state(cx: &mut TestAppContext, view: &Entity<MainView>) -> StoreState {
+        cx.update(|cx| view.read(cx).store.read(cx).state().clone())
+    }
+
+    fn profiles(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<ConnectionProfile> {
+        cx.update(|cx| view.read(cx).store.read(cx).profiles().to_vec())
+    }
+
+    /// 연결 목록을 다 읽을 때까지 기다린다.
+    fn wait_ready(cx: &mut TestAppContext, view: &Entity<MainView>) {
+        settle(cx, |cx| store_state(cx, view) == StoreState::Ready);
+    }
+
+    /// 보낸 파일·키체인 작업이 모두 끝날 때까지 기다린다.
+    fn wait_saved(cx: &mut TestAppContext, view: &Entity<MainView>) {
+        settle(cx, |cx| {
+            cx.update(|cx| view.read(cx).store.read(cx).is_idle())
+        });
+    }
+
+    fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update_window(handle, |_, window, cx| window.click(id, cx))
+            .unwrap();
+    }
+
+    fn shown(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+    ) -> Option<String> {
+        let id = id.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(id)
+                .and_then(|element| element.value().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    fn exists(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    }
+
+    /// `id`(패널 버튼)를 눌러 연결 대화상자를 열고 그 폼을 돌려준다.
+    fn open_form(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        id: &'static str,
+    ) -> Entity<ConnectionForm> {
+        click(cx, handle, id);
+        settle(cx, |cx| exists(cx, handle, "conn-form-save"));
+        cx.update(|cx| view.read(cx).dialog_form.clone().unwrap())
+    }
+
+    fn fill(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        form: &Entity<ConnectionForm>,
+        values: &[(FormField, &str)],
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.fill(values, window, cx));
+        })
+        .unwrap();
+    }
+
+    /// 새 연결 대화상자로 연결을 저장하고 파일·키체인 쓰기가 끝날 때까지 기다린다.
+    fn add_connection(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        name: &str,
+        password: &str,
+    ) -> ConnectionId {
+        wait_ready(cx, view);
+        let form = open_form(cx, handle, view, "conn-new");
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::Name, name), (FormField::Password, password)],
+        );
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, view);
+        profiles(cx, view)
+            .iter()
+            .find(|profile| profile.name == name)
+            .map(|profile| profile.id)
+            .unwrap()
+    }
+
+    fn select(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+        click(cx, handle, ("conn-item", index));
+    }
+
+    /// 첫 저장된 연결(없으면 만든다)의 키체인 비밀번호를 `password`로 바꾸고, 목록에서 두 번 클릭해
+    /// 연결 시도가 끝날 때까지 돌린다.
     fn connect_with(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         view: &Entity<MainView>,
+        state: &FakeState,
         password: &str,
     ) -> ConnectionStatus {
+        wait_ready(cx, view);
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let profile = profiles(cx, view).first().cloned().unwrap_or_else(|| {
+            let id = cx.update(|cx| store.read(cx).new_id());
+            ConnectionProfile {
+                id,
+                name: "로컬 PG".into(),
+                driver: "fake".into(),
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password: PasswordStorage::Keychain,
+            }
+        });
+        store.update(cx, |store, cx| {
+            store.upsert(profile, SecretChange::Set(Password::new(password)), cx);
+        });
+        wait_saved(cx, view);
+        let before = state.connects.load(Ordering::SeqCst);
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let connection = view.read(cx).connection.clone();
-            connection.update(cx, |bar, cx| bar.focus_password(window, cx));
-            window.input(password, cx);
-            window.click("conn-connect", cx);
+            window.double_click(("conn-item", 0usize), cx);
         })
         .unwrap();
         settle(cx, |cx| {
-            !matches!(
-                connection_status(cx, view),
-                ConnectionStatus::Disconnected | ConnectionStatus::Connecting
-            )
+            state.connects.load(Ordering::SeqCst) > before
+                && !matches!(
+                    connection_status(cx, view),
+                    ConnectionStatus::Disconnected | ConnectionStatus::Connecting { .. }
+                )
         });
         connection_status(cx, view)
     }
 
     #[gpui_kit::test]
-    fn connect_button_connects_and_shows_label(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+    fn empty_store_shows_empty_message(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
 
-        let status = connect_with(cx, handle, &view, "pw-1234");
+        wait_ready(cx, &view);
 
         assert_eq!(
-            status,
-            ConnectionStatus::Connected {
-                label: "postgres@localhost:5432/postgres".into()
-            }
-        );
-        assert!(!status_text(&status).contains("pw-1234"));
-        let shown = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.find("conn-status").value().map(str::to_owned)
-            })
-            .unwrap();
-        assert_eq!(
-            shown.as_deref(),
-            Some("연결됨: postgres@localhost:5432/postgres")
+            shown(cx, handle, "conn-empty").as_deref(),
+            Some("저장된 연결이 없다")
         );
     }
 
     #[gpui_kit::test]
-    fn wrong_password_shows_server_message_without_password(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+    fn new_connection_is_listed_and_saved(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
 
-        let status = connect_with(cx, handle, &view, "wrong-9b1c");
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+
+        assert!(exists(cx, handle, ("conn-item", 0usize)));
+        assert_eq!(
+            shown(cx, handle, ("conn-name", 0usize)).as_deref(),
+            Some("로컬 PG")
+        );
+        let file = fx.file();
+        assert!(file.contains("로컬 PG"), "{file}");
+        assert!(!file.contains("s3cr3t-77"), "{file}");
+        assert_eq!(fx.password(id).as_deref(), Some("s3cr3t-77"));
+    }
+
+    #[gpui_kit::test]
+    fn connections_survive_reopening(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "pw");
+        drop(view);
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let (handle, view, _) = open_with(cx, &fx, Probes::default());
+        wait_ready(cx, &view);
+
+        assert_eq!(
+            profiles(cx, &view)
+                .iter()
+                .map(|profile| profile.name.as_str())
+                .collect::<Vec<_>>(),
+            ["로컬 PG"]
+        );
+        assert_eq!(
+            shown(cx, handle, ("conn-name", 0usize)).as_deref(),
+            Some("로컬 PG")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn invalid_port_keeps_dialog_open(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        fill(cx, handle, &form, &[(FormField::Port, "abc")]);
+        click(cx, handle, "conn-form-save");
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown(cx, handle, "conn-form-error").as_deref(),
+            Some("포트는 1~65535 숫자다")
+        );
+        assert!(exists(cx, handle, "conn-form-save"));
+        assert!(profiles(cx, &view).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn editing_keeps_password_when_left_blank(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        fill(cx, handle, &form, &[(FormField::Name, "로컬 PG 2")]);
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        assert_eq!(fx.password(id).as_deref(), Some("s3cr3t-77"));
+        assert!(fx.file().contains("로컬 PG 2"), "{}", fx.file());
+        assert_eq!(profiles(cx, &view).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn edit_form_shows_blank_password_hint(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        select(cx, handle, 0);
+
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        let (typed, hint) = cx.update(|cx| {
+            let form = form.read(cx);
+            (form.typed_password(cx), form.password_placeholder(cx))
+        });
+        assert_eq!(typed.as_ref(), "");
+        assert_eq!(hint.as_deref(), Some("비워 두면 바꾸지 않는다"));
+    }
+
+    #[gpui_kit::test]
+    fn switching_to_ask_deletes_keychain_entry(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(false, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        assert_eq!(fx.password(id), None);
+        assert!(fx.file().contains(r#"password = "ask""#), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn delete_asks_then_removes(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        select(cx, handle, 0);
+
+        click(cx, handle, "conn-delete");
+        settle(cx, |cx| exists(cx, handle, "conn-delete-cancel"));
+        click(cx, handle, "conn-delete-cancel");
+        wait_saved(cx, &view);
+        assert_eq!(profiles(cx, &view).len(), 1);
+
+        click(cx, handle, "conn-delete");
+        settle(cx, |cx| exists(cx, handle, "conn-delete-confirm"));
+        click(cx, handle, "conn-delete-confirm");
+        wait_saved(cx, &view);
+
+        assert!(profiles(cx, &view).is_empty());
+        assert!(!fx.file().contains("로컬 PG"), "{}", fx.file());
+        assert_eq!(fx.password(id), None);
+    }
+
+    #[gpui_kit::test]
+    fn rapid_edits_leave_last_state_in_file(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "pw");
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let profile = profiles(cx, &view)[0].clone();
+
+        store.update(cx, |store, cx| {
+            for i in 1..=20 {
+                let mut edited = profile.clone();
+                edited.name = format!("이름 {i}");
+                store.upsert(edited, SecretChange::Keep, cx);
+            }
+        });
+        wait_saved(cx, &view);
+
+        let saved = dadb_config::parse_connections(&fx.file()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, id);
+        assert_eq!(saved[0].name, "이름 20");
+    }
+
+    #[gpui_kit::test]
+    fn unreadable_file_is_not_overwritten(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        std::fs::write(&path, "version = 2\n").unwrap();
+
+        let (handle, view, _) = open_with(cx, &fx, Probes::default());
+        settle(cx, |cx| {
+            matches!(store_state(cx, &view), StoreState::Unreadable { .. })
+        });
+
+        let message = shown(cx, handle, "conn-load-error").unwrap_or_default();
+        assert!(message.contains("읽지 못했다"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let new_disabled = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("conn-new").disabled()
+            })
+            .unwrap();
+        assert_eq!(new_disabled, Some(true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 2\n");
+    }
+
+    #[gpui_kit::test]
+    fn double_click_connects_with_keychain_password(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "pw-1234");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("conn-item", 0usize), cx);
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Connected { .. }
+            )
+        });
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "로컬 PG".into()
+            }
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert_eq!(status, "연결됨: 로컬 PG");
+        assert!(!status.contains("pw-1234"));
+    }
+
+    #[gpui_kit::test]
+    fn wrong_password_shows_server_message_without_password(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+
+        let status = connect_with(cx, handle, &view, &state, "wrong-9b1c");
 
         let ConnectionStatus::Failed { message } = &status else {
             panic!("연결이 실패해야 한다: {status:?}");
@@ -390,34 +903,30 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn password_field_is_masked(cx: &mut TestAppContext) {
-        let (_, view, _) = open_main_view(cx);
+    fn dialog_password_field_is_masked(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
 
-        let masked = cx.update(|cx| view.read(cx).connection.read(cx).password_masked(cx));
+        let form = open_form(cx, handle, &view, "conn-new");
 
-        assert!(masked);
+        assert!(cx.update(|cx| form.read(cx).password_masked(cx)));
     }
 
     #[gpui_kit::test]
     fn window_shows_safety_notice(cx: &mut TestAppContext) {
-        let (handle, _, _) = open_main_view(cx);
+        let (handle, _, _, _fx) = open_main_view(cx);
 
-        let shown = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.find("conn-notice").value().map(str::to_owned)
-            })
-            .unwrap();
-
-        assert_eq!(shown.as_deref(), Some(SAFETY_NOTICE));
+        assert_eq!(
+            shown(cx, handle, "conn-notice").as_deref(),
+            Some(SAFETY_NOTICE)
+        );
     }
 
     #[gpui_kit::test]
     fn opening_window_does_not_connect(cx: &mut TestAppContext) {
-        let (handle, view, state) = open_main_view(cx);
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        cx.run_until_parked();
+        let (handle, view, state, _fx) = open_main_view(cx);
+        render(cx, handle);
+        wait_ready(cx, &view);
 
         assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
         assert_eq!(state.connects.load(Ordering::SeqCst), 0);
@@ -432,14 +941,16 @@ mod tests {
     }
 
     /// 창을 열고 가짜 드라이버에 연결한다.
-    fn connected(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>) {
-        let (handle, view, state) = open_main_view(cx);
-        let status = connect_with(cx, handle, &view, "pw");
+    fn connected(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
+        let (handle, view, state, fixture) = open_main_view(cx);
+        let status = connect_with(cx, handle, &view, &state, "pw");
         assert!(
             matches!(status, ConnectionStatus::Connected { .. }),
             "{status:?}"
         );
-        (handle, view, state)
+        (handle, view, state, fixture)
     }
 
     /// 실행이 끝났거나 다음 요청을 기다리는 상태(받는 중이 아님)인지.
@@ -510,7 +1021,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn editor_is_focused_on_start(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+        let (handle, view, _, _fx) = open_main_view(cx);
 
         let focused = cx
             .update_window(handle, |_, window, cx| {
@@ -524,7 +1035,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn typed_text_goes_into_editor(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+        let (handle, view, _, _fx) = open_main_view(cx);
 
         cx.update_window(handle, |_, window, cx| window.input("SELECT 1", cx))
             .unwrap();
@@ -535,7 +1046,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn ctrl_enter_without_connection_asks_to_connect(cx: &mut TestAppContext) {
-        let (handle, view, _) = open_main_view(cx);
+        let (handle, view, _, _fx) = open_main_view(cx);
 
         run_sql(cx, handle, &view, "fake rows 10");
 
@@ -545,7 +1056,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn ctrl_enter_runs_sql_and_shows_first_chunk(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
@@ -567,7 +1078,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn scrolling_near_end_requests_next_chunk_once(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
         let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
 
@@ -593,7 +1104,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn small_result_is_done_at_once(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, "fake rows 10");
 
@@ -603,7 +1114,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn command_shows_rows_affected(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, "fake update");
 
@@ -615,7 +1126,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn server_error_moves_cursor_to_position(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, "fake error");
 
@@ -627,7 +1138,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn rerun_cancels_previous_and_shows_new_result(cx: &mut TestAppContext) {
-        let (handle, view, state) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         type_and_run(cx, handle, &view, "fake sleep");
         cx.run_until_parked();
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -641,7 +1152,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn lost_connection_returns_to_disconnected(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, "fake lost");
         settle(cx, |cx| {
@@ -654,7 +1165,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn only_visible_cells_are_converted(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -681,7 +1192,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn dragging_a_column_header_keeps_headers_with_their_data(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -703,7 +1214,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn rerun_scrolls_back_to_top(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
         let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
         cx.update_window(handle, |_, window, cx| {
@@ -727,7 +1238,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn far_rows_show_their_own_values(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -767,7 +1278,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn cancel_button_appears_only_while_running(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         assert!(!cancel_button_shown(cx, handle));
 
         start_sleep(cx, handle, &view);
@@ -786,7 +1297,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn clicking_cancel_shows_cancelling_on_next_frame(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         start_sleep(cx, handle, &view);
 
         let (state, shown) = cx
@@ -810,7 +1321,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn cancelled_query_keeps_received_rows(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -833,7 +1344,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn cancel_can_be_pressed_again(cx: &mut TestAppContext) {
-        let (handle, view, state) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         start_sleep(cx, handle, &view);
 
         cx.update_window(handle, |_, window, cx| {
@@ -858,7 +1369,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn closing_window_cancels_running_query(cx: &mut TestAppContext) {
-        let (handle, view, state) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         start_sleep(cx, handle, &view);
 
         // 테스트가 쥔 핸들도 놓아야 뷰와 세션이 버려진다.
@@ -877,7 +1388,7 @@ mod tests {
     /// 취소를 눌렀는데 작은 결과가 그 사이 끝나면 "취소 중"에 머물지 않고 정상 결과로 끝난다.
     #[gpui_kit::test]
     fn cancel_when_small_result_ends_shows_result(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
         type_and_run(cx, handle, &view, "fake rows 10");
         view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
         assert!(matches!(
@@ -900,10 +1411,10 @@ mod tests {
     /// 실행 중에 다시 연결하면 이전 실행은 취소됨으로 끝나고 취소 버튼이 사라진다.
     #[gpui_kit::test]
     fn reconnect_while_running_ends_previous_run(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         start_sleep(cx, handle, &view);
 
-        let status = connect_with(cx, handle, &view, "pw");
+        let status = connect_with(cx, handle, &view, &state, "pw");
 
         assert!(matches!(status, ConnectionStatus::Connected { .. }));
         assert_eq!(
@@ -916,7 +1427,7 @@ mod tests {
     /// 연결이 끊기면 상태 줄에 그 사실이 남는다(세션을 버린 뒤에도 덮이지 않는다).
     #[gpui_kit::test]
     fn lost_connection_keeps_error_message(cx: &mut TestAppContext) {
-        let (handle, view, _) = connected(cx);
+        let (handle, view, _, _fx) = connected(cx);
 
         run_sql(cx, handle, &view, "fake lost");
         settle(cx, |cx| {

@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cancel_probe;
-mod connection_bar;
+mod connection_dialog;
+mod connection_panel;
+mod connection_store;
 #[cfg(test)]
 mod fake_driver;
 #[cfg(test)]
 mod fake_result;
+mod io_worker;
 mod main_view;
 mod probe_connect;
 mod query_state;
@@ -19,13 +22,15 @@ mod startup_probe;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Context as _;
+use dadb_config::Keychain;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::CANCEL_PROBE_ENV;
-use crate::main_view::{MainView, Probes};
+use crate::connection_store::CONFIG_DIR_ENV;
+use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{PROBE_CONNECT_ENV, PROBE_PASSWORD_ENV, parse_probe_target};
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
@@ -79,14 +84,19 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         window_bounds: probe_window_bounds(&probes, cx),
         ..WindowOptions::default()
     };
-    // 이번 연결 화면은 드라이버를 고르는 칸이 없어 목록의 첫 드라이버(PostgreSQL)를 쓴다.
-    let driver: Arc<dyn dadb_core::Driver> = dadb_drivers::drivers()
-        .into_iter()
-        .next()
-        .map(Arc::from)
-        .context("켜진 드라이버가 없다")?;
+    // 저장된 연결은 드라이버 id로 드라이버를 찾는다. 새 연결은 목록의 첫 드라이버(PostgreSQL)로 만든다.
+    let drivers: Vec<Arc<dyn dadb_core::Driver>> =
+        dadb_drivers::drivers().into_iter().map(Arc::from).collect();
+    anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
+    let storage = Storage {
+        config_dir: std::env::var_os(CONFIG_DIR_ENV)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(dadb_config::default_config_dir),
+        keychain: Arc::new(Keychain::platform()),
+    };
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainView::new(window, cx, probes, driver))
+        cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
     })?;
     Ok(())
 }
