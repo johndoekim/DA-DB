@@ -9,14 +9,15 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use dadb_core::TlsMode;
 use serde::{Deserialize, Serialize};
 
-use crate::profile::ConnectionProfile;
+use crate::profile::{ConnectionId, ConnectionProfile, PasswordStorage, TlsKind};
 
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -60,13 +61,94 @@ struct ConnectionsFile {
     )]
     version: u32,
     #[serde(default)]
-    connections: Vec<ConnectionProfile>,
+    connections: Vec<ProfileRecord>,
 }
 
 #[derive(Serialize)]
-struct ConnectionsFileRef<'a> {
+struct ConnectionsFileOut {
     version: u32,
-    connections: &'a [ConnectionProfile],
+    connections: Vec<ProfileRecord>,
+}
+
+/// 파일의 연결 하나. 프로필과 칸이 같고, TLS 모드는 종류(`tls`)와 CA 파일 경로(`tls_ca_file`) 두 칸으로
+/// 쓴다.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileRecord {
+    id: ConnectionId,
+    name: String,
+    driver: String,
+    host: String,
+    port: u16,
+    user: String,
+    database: String,
+    password: PasswordStorage,
+    tls: TlsKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_ca_file: Option<String>,
+}
+
+impl ProfileRecord {
+    fn from_profile(profile: &ConnectionProfile) -> Self {
+        let ca_file = match &profile.tls {
+            TlsMode::VerifyCa { ca_file }
+            | TlsMode::VerifyFull {
+                ca_file: Some(ca_file),
+            } => Some(ca_file.to_string_lossy().into_owned()),
+            TlsMode::Disable
+            | TlsMode::Prefer
+            | TlsMode::Require
+            | TlsMode::VerifyFull { ca_file: None } => None,
+        };
+        Self {
+            id: profile.id,
+            name: profile.name.clone(),
+            driver: profile.driver.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            user: profile.user.clone(),
+            database: profile.database.clone(),
+            password: profile.password,
+            tls: TlsKind::of(&profile.tls),
+            tls_ca_file: ca_file,
+        }
+    }
+
+    /// `number`는 파일 안에서 몇 번째 연결인지(1부터)다. 오류 문구에 쓴다.
+    ///
+    /// CA 파일은 검증 모드에서만 받는다. libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이
+    /// 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다.
+    fn into_profile(self, number: usize) -> Result<ConnectionProfile, LoadError> {
+        let ca_file = self.tls_ca_file.map(PathBuf::from);
+        let tls = match (self.tls, ca_file) {
+            (TlsKind::Disable, None) => TlsMode::Disable,
+            (TlsKind::Prefer, None) => TlsMode::Prefer,
+            (TlsKind::Require, None) => TlsMode::Require,
+            (TlsKind::VerifyCa, Some(ca_file)) => TlsMode::VerifyCa { ca_file },
+            (TlsKind::VerifyCa, None) => {
+                return Err(LoadError::Format(format!(
+                    "{number}번째 연결: tls = \"verify-ca\"에는 tls_ca_file이 있어야 한다"
+                )));
+            }
+            (TlsKind::VerifyFull, ca_file) => TlsMode::VerifyFull { ca_file },
+            (TlsKind::Disable | TlsKind::Prefer | TlsKind::Require, Some(_)) => {
+                return Err(LoadError::Format(format!(
+                    "{number}번째 연결: tls_ca_file은 tls가 verify-ca, verify-full일 때만 쓴다"
+                )));
+            }
+        };
+        Ok(ConnectionProfile {
+            id: self.id,
+            name: self.name,
+            driver: self.driver,
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            database: self.database,
+            password: self.password,
+            tls,
+        })
+    }
 }
 
 /// OS 설정 폴더 아래 이 앱의 폴더. Windows에서는 `%APPDATA%\DA-DB`다.
@@ -83,7 +165,7 @@ pub fn default_config_dir() -> Option<PathBuf> {
 pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError> {
     // 오류 문구는 화면에 그대로 보인다. `Display`는 틀린 줄의 원문을 함께 보여 주므로, 사용자가 칸에
     // 직접 쓴 비밀번호가 나올 수 있다. 원문 없이 설명과 줄 번호만 쓴다.
-    let table: toml::Table = toml::from_str(text).map_err(|err: toml::de::Error| {
+    let mut table: toml::Table = toml::from_str(text).map_err(|err: toml::de::Error| {
         let line = err
             .span()
             .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
@@ -92,7 +174,7 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
             None => err.message().trim().to_owned(),
         })
     })?;
-    match table.get("version") {
+    let version = match table.get("version") {
         None => return Err(LoadError::Format("version이 없다".into())),
         Some(toml::Value::Integer(found)) if *found > i64::from(FORMAT_VERSION) => {
             return Err(LoadError::NewerVersion { found: *found });
@@ -100,21 +182,53 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
         Some(toml::Value::Integer(found)) if *found < 1 => {
             return Err(LoadError::Format(format!("version은 1 이상이다: {found}")));
         }
-        Some(toml::Value::Integer(_)) => {}
+        Some(toml::Value::Integer(found)) => *found,
         Some(_) => return Err(LoadError::Format("version은 정수다".into())),
-    }
+    };
     check_password_fields(&table)?;
+    if version == 1 {
+        upgrade_v1(&mut table)?;
+    }
     let file: ConnectionsFile = toml::Value::Table(table)
         .try_into()
         .map_err(|err: toml::de::Error| LoadError::Format(err.to_string()))?;
+    let profiles = file
+        .connections
+        .into_iter()
+        .zip(1..)
+        .map(|(record, number)| record.into_profile(number))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen = HashSet::new();
-    if let Some(profile) = file.connections.iter().find(|p| !seen.insert(p.id)) {
+    if let Some(profile) = profiles.iter().find(|p| !seen.insert(p.id)) {
         return Err(LoadError::Format(format!(
             "id {}가 두 번 나온다",
             profile.id
         )));
     }
-    Ok(file.connections)
+    Ok(profiles)
+}
+
+/// 형식 1을 형식 2로 바꾼다. 형식 1의 연결은 TLS 없이 만들어졌으므로 `tls = "disable"`을 넣는다. 형식을
+/// 올리면서 연결 동작이 바뀌지 않게 한다.
+///
+/// 형식 1에 TLS 칸이 이미 있으면 손으로 잘못 고친 파일이라 읽지 않는다.
+fn upgrade_v1(table: &mut toml::Table) -> Result<(), LoadError> {
+    let Some(toml::Value::Array(connections)) = table.get_mut("connections") else {
+        return Ok(());
+    };
+    for (connection, number) in connections.iter_mut().zip(1..) {
+        // 표가 아닌 값은 구조체로 읽을 때 형식 오류가 된다.
+        let Some(connection) = connection.as_table_mut() else {
+            continue;
+        };
+        if connection.contains_key("tls") || connection.contains_key("tls_ca_file") {
+            return Err(LoadError::Format(format!(
+                "{number}번째 연결: version 1 파일에는 tls 칸이 없다"
+            )));
+        }
+        connection.insert("tls".into(), toml::Value::String("disable".into()));
+    }
+    Ok(())
 }
 
 /// `password` 칸은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른 값이면 그 값을 담지 않은 문구로
@@ -145,12 +259,12 @@ fn check_password_fields(table: &toml::Table) -> Result<(), LoadError> {
 ///
 /// # Panics
 ///
-/// 패닉하지 않는다. 프로필은 문자열, 정수, 열거형만 담아 TOML로 바꾸는 일이 실패하지 않는다.
+/// 패닉하지 않는다. 파일 한 줄은 문자열, 정수, 열거형만 담아 TOML로 바꾸는 일이 실패하지 않는다.
 #[must_use]
 pub fn render_connections(profiles: &[ConnectionProfile]) -> String {
-    let body = toml::to_string(&ConnectionsFileRef {
+    let body = toml::to_string(&ConnectionsFileOut {
         version: FORMAT_VERSION,
-        connections: profiles,
+        connections: profiles.iter().map(ProfileRecord::from_profile).collect(),
     })
     .expect("연결 목록은 문자열, 정수, 열거형만 담아 늘 TOML로 바꿀 수 있다");
     format!("{NOTICE}\n{body}")
@@ -204,9 +318,13 @@ mod tests {
     use std::fs;
 
     use super::{
-        CONNECTIONS_FILE, LoadError, load_connections, parse_connections, render_connections,
-        save_connections, temp_path,
+        CONNECTIONS_FILE, FORMAT_VERSION, LoadError, load_connections, parse_connections,
+        render_connections, save_connections, temp_path,
     };
+    use std::path::PathBuf;
+
+    use dadb_core::TlsMode;
+
     use crate::profile::{ConnectionId, ConnectionProfile, PasswordStorage};
 
     fn profile(id: u64, name: &str, password: PasswordStorage) -> ConnectionProfile {
@@ -219,6 +337,7 @@ mod tests {
             user: "postgres".into(),
             database: "postgres".into(),
             password,
+            tls: TlsMode::Disable,
         }
     }
 
@@ -246,6 +365,109 @@ database = "postgres"
 password = "keychain"
 "#;
 
+    /// 형식 2의 연결 하나. `{tls}` 자리에 TLS 칸 줄을 넣는다.
+    const ONE_PROFILE_V2: &str = r#"version = 2
+
+[[connections]]
+id = "7"
+name = "로컬 PG"
+driver = "postgres"
+host = "localhost"
+port = 5432
+user = "postgres"
+database = "postgres"
+password = "keychain"
+{tls}
+"#;
+
+    fn v2_with(tls_lines: &str) -> String {
+        ONE_PROFILE_V2.replace("{tls}", tls_lines)
+    }
+
+    #[test]
+    fn round_trip_keeps_tls_fields() {
+        let ca_file = PathBuf::from(r#"C:\인증서 폴더\ca "1".pem"#);
+        let modes = [
+            TlsMode::Disable,
+            TlsMode::Prefer,
+            TlsMode::Require,
+            TlsMode::VerifyCa {
+                ca_file: ca_file.clone(),
+            },
+            TlsMode::VerifyFull { ca_file: None },
+            TlsMode::VerifyFull {
+                ca_file: Some(ca_file),
+            },
+        ];
+        let profiles: Vec<ConnectionProfile> = modes
+            .into_iter()
+            .zip(1..)
+            .map(|(tls, id)| ConnectionProfile {
+                tls,
+                ..profile(id, "연결", PasswordStorage::Ask)
+            })
+            .collect();
+
+        let parsed = parse_connections(&render_connections(&profiles)).unwrap();
+
+        assert_eq!(parsed, profiles);
+    }
+
+    #[test]
+    fn version_1_file_becomes_disable() {
+        let parsed = parse_connections(ONE_PROFILE).unwrap();
+
+        assert_eq!(parsed[0].tls, TlsMode::Disable);
+        let text = render_connections(&parsed);
+        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains(r#"tls = "disable""#), "{text}");
+        assert!(!text.contains("tls_ca_file"), "{text}");
+    }
+
+    #[test]
+    fn version_2_file_is_read() {
+        let parsed = parse_connections(&v2_with(
+            "tls = \"verify-full\"\ntls_ca_file = 'C:\\certs\\rds-ca.pem'",
+        ))
+        .unwrap();
+
+        assert_eq!(
+            parsed[0].tls,
+            TlsMode::VerifyFull {
+                ca_file: Some(PathBuf::from(r"C:\certs\rds-ca.pem"))
+            }
+        );
+    }
+
+    #[test]
+    fn bad_tls_fields_are_refused() {
+        for lines in [
+            // 빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 평문이 된다.
+            "",
+            "tls = \"on\"",
+            // libpq는 이 조합에서 CA를 검증하지만 이 앱은 검증하지 않는다. 받지 않는다.
+            "tls = \"require\"\ntls_ca_file = 'C:\\ca.pem'",
+            "tls = \"prefer\"\ntls_ca_file = 'C:\\ca.pem'",
+            "tls = \"verify-ca\"",
+        ] {
+            let err = parse_connections(&v2_with(lines)).unwrap_err();
+
+            assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn version_1_with_tls_field_is_refused() {
+        let text = ONE_PROFILE.replace(
+            "password = \"keychain\"\n",
+            "password = \"keychain\"\ntls = \"require\"\n",
+        );
+
+        let err = parse_connections(&text).unwrap_err();
+
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+    }
+
     #[test]
     fn round_trip_keeps_every_field() {
         let profiles = two_profiles();
@@ -263,7 +485,7 @@ password = "keychain"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 1"), "{text}");
+        assert!(text.contains("version = 2"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -288,10 +510,10 @@ password = "keychain"
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 2\n").unwrap_err();
+        let err = parse_connections("version = 3\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 2 }),
+            matches!(err, LoadError::NewerVersion { found: 3 }),
             "{err:?}"
         );
     }
@@ -404,6 +626,19 @@ password = "keychain"
 
         let profiles = parse_connections(text).unwrap();
 
+        // 옛 형식도 읽히지만, 측정이 이전 코드를 거치지 않게 지금 형식으로 둔다.
+        assert!(
+            text.contains(&format!(
+                "version = {FORMAT_VERSION}
+"
+            )),
+            "예시 파일을 지금 형식으로 고친다"
+        );
+        assert!(
+            profiles
+                .iter()
+                .all(|profile| profile.tls == TlsMode::Disable)
+        );
         assert_eq!(profiles.len(), 10);
         assert!(
             profiles

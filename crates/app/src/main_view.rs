@@ -458,8 +458,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{
-        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, InjectedFailure, Keychain,
-        PasswordStorage, SecretChange,
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, FORMAT_VERSION, InjectedFailure,
+        Keychain, PasswordStorage, SecretChange,
     };
     use dadb_core::{ConnectionConfig, Password, TlsMode};
     use gpui_kit::test::TestWindowExt as _;
@@ -696,6 +696,7 @@ mod tests {
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
+                tls: TlsMode::Prefer,
             }
         });
         store.update(cx, |store, cx| {
@@ -890,7 +891,9 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let path = fx.dir.path().join(CONNECTIONS_FILE);
-        std::fs::write(&path, "version = 2\n").unwrap();
+        // 이 앱보다 새 형식의 파일.
+        let newer = format!("version = {}\n", FORMAT_VERSION + 1);
+        std::fs::write(&path, &newer).unwrap();
 
         let (handle, view, _) = open_with(cx, &fx, Probes::default());
         settle(cx, |cx| {
@@ -907,7 +910,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(new_disabled, Some(true));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 2\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[gpui_kit::test]
@@ -1509,6 +1512,7 @@ mod tests {
             user: "postgres".into(),
             database: "postgres".into(),
             password: storage,
+            tls: TlsMode::Prefer,
         };
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))

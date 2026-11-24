@@ -9,9 +9,10 @@ use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
-    build_profile, secret_change,
+    TlsKind, build_profile, secret_change,
 };
 use dadb_core::Password;
+use dadb_core::TlsMode;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -53,6 +54,9 @@ pub struct ConnectionForm {
     keychain_supported: bool,
     /// 편집이면 원래 비밀번호 저장 방식, 새 연결이면 `None`.
     previous: Option<PasswordStorage>,
+    /// TLS 모드의 종류와 CA 파일 경로. 편집이면 프로필의 값, 새 연결이면 기본값이다.
+    tls: TlsKind,
+    ca_file: String,
     error: Option<FieldError>,
 }
 
@@ -128,6 +132,8 @@ impl ConnectionForm {
             save_password,
             keychain_supported,
             previous,
+            tls: profile.map_or(TlsKind::NEW_CONNECTION, |p| TlsKind::of(&p.tls)),
+            ca_file: profile.map_or_else(String::new, |p| ca_file_text(&p.tls)),
             error: None,
         };
         form.apply_save_password(cx);
@@ -148,6 +154,8 @@ impl ConnectionForm {
             } else {
                 PasswordStorage::Ask
             },
+            tls: self.tls,
+            ca_file: self.ca_file.clone(),
         }
     }
 
@@ -210,6 +218,20 @@ impl ConnectionForm {
             .placeholder()
             .to_string();
         (!placeholder.is_empty()).then_some(placeholder)
+    }
+}
+
+/// 모드에 든 CA 파일 경로. 없으면 빈 문자열이다.
+fn ca_file_text(mode: &TlsMode) -> String {
+    match mode {
+        TlsMode::VerifyCa { ca_file }
+        | TlsMode::VerifyFull {
+            ca_file: Some(ca_file),
+        } => ca_file.display().to_string(),
+        TlsMode::Disable
+        | TlsMode::Prefer
+        | TlsMode::Require
+        | TlsMode::VerifyFull { ca_file: None } => String::new(),
     }
 }
 
