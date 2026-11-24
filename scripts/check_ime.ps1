@@ -10,7 +10,8 @@ release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내
 대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB, CA 파일. 비밀번호 입력란은
 한글 조합을 받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에
 확인한다. 버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
-CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 열면 TLS 선택 상자를 눌러 "인증서 검증(전체)"를 고른다. 경로에는
+CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 열면 TLS 선택 상자를 펼쳐 키보드(아래 화살표 3번, Enter)로
+"인증서 검증(전체)"를 고른다. 펼친 목록의 항목은 UI Automation에 보이지 않는다. 경로에는
 사용자 폴더 이름처럼 한글이 들어갈 수 있다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
@@ -102,7 +103,7 @@ public static class Keys {
 }
 '@
 
-$VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19
+$VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19; DOWN = 0x28
   A = 0x41; COMMA = 0xBC; SEMICOLON = 0xBA; QUOTE = 0xDE; DIGIT1 = 0x31 }
 
 function Wait-Idle {
@@ -196,14 +197,16 @@ function Open-ConnectionDialog {
     Start-Sleep -Milliseconds 200
   }
   if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) { throw '키체인 저장을 끄지 못했다' }
-  # CA 파일 칸은 검증 모드에서만 쓸 수 있다. 선택 상자를 눌러 "인증서 검증(전체)"를 고른다.
-  Invoke-Named 'TLS'
-  $deadline = (Get-Date).AddSeconds(3)
-  while (-not ($item = Find-Named '인증서 검증(전체)')) {
-    if ((Get-Date) -gt $deadline) { throw "TLS 선택 상자에서 '인증서 검증(전체)' 항목을 찾지 못했다" }
-    Start-Sleep -Milliseconds 150
-  }
-  Invoke-Element $item
+  # CA 파일 칸은 검증 모드에서만 쓸 수 있다. 선택 상자를 열고 "인증서 검증(전체)"를 고른다. 펼친 목록의 항목은
+  # UI Automation에 보이지 않아서 키보드로 고른다(새 연결은 "가능하면"에서 시작: 필수 → CA만 → 전체).
+  $tls = Find-Named 'TLS'
+  if (-not $tls) { throw 'TLS 선택 상자를 찾지 못했다' }
+  Invoke-Element $tls
+  foreach ($step in 1..3) { Send-Vk $VK.DOWN }
+  Send-Vk $VK.RETURN
+  Start-Sleep -Milliseconds 300
+  $chosen = $tls.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+  if ($chosen -ne '인증서 검증(전체)') { throw "TLS 모드를 '인증서 검증(전체)'로 바꾸지 못했다: '$chosen'" }
   $deadline = (Get-Date).AddSeconds(3)
   while (-not (Find-Named 'CA 파일').Current.IsEnabled) {
     if ((Get-Date) -gt $deadline) { throw 'TLS 모드를 바꿨지만 CA 파일 칸을 쓸 수 없다' }
