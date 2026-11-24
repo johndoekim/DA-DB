@@ -20,7 +20,8 @@ pub trait Driver: Send + Sync {
     ///
     /// # Errors
     ///
-    /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`].
+    /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`],
+    /// TLS 연결이나 인증서 검증에 실패하면 [`ConnectError::Tls`].
     async fn connect(&self, config: &ConnectionConfig)
     -> Result<Box<dyn Connection>, ConnectError>;
 }

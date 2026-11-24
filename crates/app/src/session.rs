@@ -335,7 +335,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use dadb_core::{ConnectError, ConnectionConfig, Password, QueryError};
+    use dadb_core::{ConnectError, ConnectionConfig, Password, QueryError, TlsMode};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{RunId, Session, SessionEvent, connect};
@@ -350,6 +350,7 @@ mod tests {
             user: "postgres".into(),
             password: Password::new(password),
             database: "postgres".into(),
+            tls: TlsMode::Prefer,
         }
     }
 

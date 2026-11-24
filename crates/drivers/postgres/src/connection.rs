@@ -12,6 +12,7 @@ use dadb_core::{
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, RowStream};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::PgCancelHandle;
 use crate::decode::{Decoder, decoder_for};
@@ -27,8 +28,8 @@ pub(crate) struct PgConnection {
 }
 
 impl PgConnection {
-    pub(crate) fn new(client: Client) -> Self {
-        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token()));
+    pub(crate) fn new(client: Client, tls: MakeRustlsConnect) -> Self {
+        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls));
         Self { client, cancel }
     }
 }

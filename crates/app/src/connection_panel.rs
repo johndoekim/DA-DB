@@ -4,7 +4,7 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use dadb_config::ConnectionId;
-use dadb_core::ConnectError;
+use dadb_core::{ConnectError, TlsFailure};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -52,6 +52,49 @@ pub fn connect_error_text(err: &ConnectError) -> String {
     match err {
         ConnectError::Unreachable(source) => format!("서버에 연결하지 못했습니다: {source}"),
         ConnectError::Rejected(server) => server.to_string(),
+        ConnectError::Tls(failure) => tls_failure_text(failure),
+    }
+}
+
+/// TLS 실패를 사용자가 할 일과 함께 보일 문장으로 바꾼다.
+fn tls_failure_text(failure: &TlsFailure) -> String {
+    match failure {
+        TlsFailure::ServerRefused => {
+            "서버가 TLS를 지원하지 않는다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 바꾼다"
+                .to_owned()
+        }
+        TlsFailure::UnknownIssuer => concat!(
+            "서버 인증서를 발급한 기관을 믿을 수 없다. 그 서버의 CA 파일을 지정하거나, ",
+            "암호화만 하려면 TLS 모드를 \"필수\"로 바꾼다"
+        )
+        .to_owned(),
+        TlsFailure::NameMismatch { host, presented } => {
+            let names = if presented.is_empty() {
+                String::new()
+            } else {
+                format!(" 인증서에 적힌 이름: {}.", presented.join(", "))
+            };
+            format!(
+                "서버 인증서가 이 호스트({host}) 것이 아니다.{names} {}",
+                "IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+            )
+        }
+        TlsFailure::Expired { not_after } => match not_after {
+            Some(date) => format!("서버 인증서의 유효 기간이 끝났다({date})"),
+            None => "서버 인증서의 유효 기간이 끝났다".to_owned(),
+        },
+        TlsFailure::NotYetValid { not_before } => match not_before {
+            Some(date) => format!("서버 인증서의 유효 기간이 아직 시작되지 않았다({date}부터)"),
+            None => "서버 인증서의 유효 기간이 아직 시작되지 않았다".to_owned(),
+        },
+        TlsFailure::Revoked => "서버 인증서가 폐기되었다".to_owned(),
+        TlsFailure::CaFile { path, reason } => {
+            format!("CA 파일을 읽지 못했다: {}: {reason}", path.display())
+        }
+        TlsFailure::Other(source) => format!(
+            "TLS 연결에 실패했다: {source}. {}",
+            "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
+        ),
     }
 }
 
@@ -313,6 +356,72 @@ mod tests {
                 message: "서버에 연결하지 못했습니다".into()
             }),
             "연결 실패: 서버에 연결하지 못했습니다"
+        );
+    }
+
+    #[test]
+    fn tls_failure_texts() {
+        use std::path::PathBuf;
+
+        use dadb_core::{Date, TlsFailure};
+
+        let text = |failure| connect_error_text(&ConnectError::Tls(failure));
+        let date = Date::from_ymd(2025, 3, 1).unwrap();
+
+        assert_eq!(
+            text(TlsFailure::ServerRefused),
+            "서버가 TLS를 지원하지 않는다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 바꾼다"
+        );
+        assert_eq!(
+            text(TlsFailure::UnknownIssuer),
+            "서버 인증서를 발급한 기관을 믿을 수 없다. 그 서버의 CA 파일을 지정하거나, 암호화만 하려면 TLS 모드를 \"필수\"로 바꾼다"
+        );
+        assert_eq!(
+            text(TlsFailure::NameMismatch {
+                host: "10.0.0.5".into(),
+                presented: vec!["db.example.test".into(), "db2.example.test".into()],
+            }),
+            "서버 인증서가 이 호스트(10.0.0.5) 것이 아니다. 인증서에 적힌 이름: db.example.test, db2.example.test. IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+        );
+        assert_eq!(
+            text(TlsFailure::NameMismatch {
+                host: "10.0.0.5".into(),
+                presented: Vec::new(),
+            }),
+            "서버 인증서가 이 호스트(10.0.0.5) 것이 아니다. IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+        );
+        assert_eq!(
+            text(TlsFailure::Expired {
+                not_after: Some(date)
+            }),
+            "서버 인증서의 유효 기간이 끝났다(2025-03-01)"
+        );
+        assert_eq!(
+            text(TlsFailure::Expired { not_after: None }),
+            "서버 인증서의 유효 기간이 끝났다"
+        );
+        assert_eq!(
+            text(TlsFailure::NotYetValid {
+                not_before: Some(date)
+            }),
+            "서버 인증서의 유효 기간이 아직 시작되지 않았다(2025-03-01부터)"
+        );
+        assert_eq!(
+            text(TlsFailure::NotYetValid { not_before: None }),
+            "서버 인증서의 유효 기간이 아직 시작되지 않았다"
+        );
+        assert_eq!(text(TlsFailure::Revoked), "서버 인증서가 폐기되었다");
+        let path = PathBuf::from(r"C:\인증서\ca.pem");
+        assert_eq!(
+            text(TlsFailure::CaFile {
+                path: path.clone(),
+                reason: "파일이 없다".into(),
+            }),
+            format!("CA 파일을 읽지 못했다: {}: 파일이 없다", path.display())
+        );
+        assert_eq!(
+            text(TlsFailure::Other("handshake failure".into())),
+            "TLS 연결에 실패했다: handshake failure. 서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
         );
     }
 

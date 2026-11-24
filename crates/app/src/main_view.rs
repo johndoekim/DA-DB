@@ -461,7 +461,7 @@ mod tests {
         CONNECTIONS_FILE, ConnectionId, ConnectionProfile, InjectedFailure, Keychain,
         PasswordStorage, SecretChange,
     };
-    use dadb_core::{ConnectionConfig, Password};
+    use dadb_core::{ConnectionConfig, Password, TlsMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
@@ -1840,6 +1840,7 @@ mod tests {
                 user: "postgres".into(),
                 password: Password::new("probe-pw"),
                 database: "postgres".into(),
+                tls: TlsMode::Disable,
             }),
             ..Probes::default()
         };

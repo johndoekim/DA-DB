@@ -6,11 +6,11 @@ mod cancel;
 mod connection;
 mod decode;
 mod error;
+mod tls;
 
 use std::time::Duration;
 
 use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver};
-use tokio_postgres::NoTls;
 
 use crate::connection::PgConnection;
 use crate::error::connect_error;
@@ -38,8 +38,11 @@ impl Driver for PostgresDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
+        // CA 파일을 읽지 못하면 서버에 닿기 전에 알린다.
+        let tls = tls::connector(&config.tls).map_err(ConnectError::Tls)?;
         let mut pg_config = tokio_postgres::Config::new();
         pg_config
+            .ssl_mode(tls::ssl_mode(&config.tls))
             .host(&config.host)
             .port(config.port)
             .user(&config.user)
@@ -49,12 +52,13 @@ impl Driver for PostgresDriver {
             .application_name(APPLICATION_NAME);
         // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회와 인증까지
         // 묶어서 다시 제한한다.
-        let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(NoTls))
-            .await
-            .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
-            .map_err(connect_error)?;
+        let (client, connection) =
+            tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(tls.clone()))
+                .await
+                .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
+                .map_err(connect_error)?;
         // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
         tokio::spawn(connection);
-        Ok(Box::new(PgConnection::new(client)))
+        Ok(Box::new(PgConnection::new(client, tls)))
     }
 }

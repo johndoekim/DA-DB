@@ -1,6 +1,7 @@
 //! DB에 연결할 때 필요한 정보.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// 비밀번호. `Debug`로 찍어도 내용이 나오지 않는다.
 ///
@@ -27,6 +28,30 @@ impl fmt::Debug for Password {
     }
 }
 
+/// 서버와의 연결을 암호화하고 서버 인증서를 검증하는 방식. 이름과 뜻은 libpq의 `sslmode`와 같다.
+///
+/// 네트워크가 없는 드라이버(SQLite 등)는 이 값을 쓰지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsMode {
+    /// 암호화하지 않는다.
+    Disable,
+    /// 서버가 받으면 암호화한다. 인증서는 검증하지 않는다. 서버가 TLS를 받지 않으면 평문으로 연결한다.
+    Prefer,
+    /// 반드시 암호화한다. 인증서는 검증하지 않아 엿듣기만 막고 가로채기는 막지 못한다.
+    Require,
+    /// 반드시 암호화하고, 서버 인증서가 `ca_file`의 CA에서 나왔는지와 유효 기간을 검증한다. 호스트
+    /// 이름은 보지 않는다. IP로 붙는데 인증서에 IP가 없거나 터널로 붙을 때 쓴다.
+    VerifyCa {
+        /// 믿을 CA 인증서 파일(PEM).
+        ca_file: PathBuf,
+    },
+    /// 반드시 암호화하고, 서버 인증서의 CA, 유효 기간, 호스트 이름을 모두 검증한다.
+    VerifyFull {
+        /// 믿을 CA 인증서 파일(PEM). 있으면 이 파일의 CA만 믿고, 없으면 OS 인증서 저장소로 검증한다.
+        ca_file: Option<PathBuf>,
+    },
+}
+
 /// 서버 주소와 계정. 지금은 네트워크로 연결하는 DB만 다룬다.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
@@ -40,11 +65,13 @@ pub struct ConnectionConfig {
     pub password: Password,
     /// 연결할 DB 이름.
     pub database: String,
+    /// 연결 암호화와 인증서 검증 방식.
+    pub tls: TlsMode,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionConfig, Password};
+    use super::{ConnectionConfig, Password, TlsMode};
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -53,6 +80,7 @@ mod tests {
             user: "postgres".into(),
             password: Password::new("s3cr3t-pw"),
             database: "postgres".into(),
+            tls: TlsMode::Prefer,
         }
     }
 

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dadb_core::{ConnectionConfig, Password};
+use dadb_core::{ConnectionConfig, Password, TlsMode};
 use serde::{Deserialize, Serialize};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
@@ -99,6 +99,8 @@ impl ConnectionProfile {
             user: self.user.clone(),
             password,
             database: self.database.clone(),
+            // 연결 파일에 TLS 칸이 생기기 전까지는 지금처럼 평문이다.
+            tls: TlsMode::Disable,
         }
     }
 }
@@ -232,7 +234,7 @@ pub fn secret_change(
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use dadb_core::{ConnectionConfig, Password};
+    use dadb_core::{ConnectionConfig, Password, TlsMode};
 
     use super::{
         ConnectionId, FieldError, PasswordStorage, ProfileInput, SecretChange, build_profile,
@@ -333,6 +335,7 @@ mod tests {
             user: "postgres".into(),
             password: Password::new("s3cr3t"),
             database: "postgres".into(),
+            tls: TlsMode::Disable,
         };
 
         let label = connection_label(&config);
