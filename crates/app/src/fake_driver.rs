@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dadb_core::{
     CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, ServerError,
+    Execution, QueryError, ResultChunk, ResultStream, ServerError, TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -65,16 +65,26 @@ impl Driver for FakeDriver {
         }
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
+            transport: match config.tls {
+                TlsMode::Disable => Transport::Plain,
+                _ => Transport::Tls,
+            },
         }))
     }
 }
 
 struct FakeConnection {
     state: Arc<FakeState>,
+    /// 모드가 `Disable`이면 평문, 아니면 TLS로 연결한 것으로 본다.
+    transport: Transport,
 }
 
 #[async_trait::async_trait]
 impl Connection for FakeConnection {
+    fn transport(&self) -> Transport {
+        self.transport
+    }
+
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::new(FakeCancel {
             state: Arc::clone(&self.state),

@@ -3,19 +3,26 @@
 //! 암호 구현(`ring`)은 설정마다 직접 넘긴다. 프로세스 전체 기본값(`CryptoProvider::install_default`)은
 //! 건드리지 않아 rustls를 쓰는 다른 크레이트와 서로 영향을 주지 않는다. 설정은 연결할 때 만든다.
 
+use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-use dadb_core::{TlsFailure, TlsMode};
+use dadb_core::{Date, TlsFailure, TlsMode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WebPkiServerVerifier, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::{self, PemObject as _};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use tokio_postgres::Socket;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// `tokio-postgres`의 모드. 이 크레이트에는 검증 모드가 없어서 검증 여부는 [`connector`]가 가른다.
@@ -62,6 +69,144 @@ pub(crate) fn connector(mode: &TlsMode) -> Result<MakeRustlsConnect, TlsFailure>
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(config))
+}
+
+/// TLS 핸드셰이크가 어디까지 갔는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handshake {
+    /// 시작하지 않았다. 서버가 TLS를 받지 않았거나 그 전에 실패했다.
+    NotStarted,
+    /// 시작했지만 마치지 못했다.
+    Started,
+    /// 마쳤다. 연결이 암호화됐다.
+    Done,
+}
+
+/// 연결 하나의 핸드셰이크 진행을 기록한다. `tokio-postgres`가 알려 주지 않는 두 가지를 이것으로 안다:
+/// 서버가 TLS를 거절했는지(문자열 에러만 준다)와 "가능하면" 연결이 실제로 암호화됐는지.
+#[derive(Debug)]
+pub(crate) struct HandshakeProgress(AtomicU8);
+
+impl HandshakeProgress {
+    pub(crate) fn new() -> Self {
+        Self(AtomicU8::new(Handshake::NotStarted as u8))
+    }
+
+    pub(crate) fn get(&self) -> Handshake {
+        match self.0.load(Ordering::SeqCst) {
+            x if x == Handshake::Done as u8 => Handshake::Done,
+            x if x == Handshake::Started as u8 => Handshake::Started,
+            _ => Handshake::NotStarted,
+        }
+    }
+
+    fn set(&self, state: Handshake) {
+        self.0.store(state as u8, Ordering::SeqCst);
+    }
+}
+
+/// 핸드셰이크 진행을 기록하는 커넥터. 연결마다 새로 만든다.
+pub(crate) struct TrackedConnect {
+    inner: MakeRustlsConnect,
+    progress: Arc<HandshakeProgress>,
+}
+
+impl TrackedConnect {
+    pub(crate) fn new(inner: MakeRustlsConnect, progress: Arc<HandshakeProgress>) -> Self {
+        Self { inner, progress }
+    }
+}
+
+type RustlsConnect = <MakeRustlsConnect as MakeTlsConnect<Socket>>::TlsConnect;
+type RustlsStream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
+type RustlsConnectError = <RustlsConnect as TlsConnect<Socket>>::Error;
+
+impl MakeTlsConnect<Socket> for TrackedConnect {
+    type Stream = RustlsStream;
+    type TlsConnect = TrackedTlsConnect;
+    type Error = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        Ok(TrackedTlsConnect {
+            inner: <MakeRustlsConnect as MakeTlsConnect<Socket>>::make_tls_connect(
+                &mut self.inner,
+                domain,
+            )?,
+            progress: Arc::clone(&self.progress),
+        })
+    }
+}
+
+pub(crate) struct TrackedTlsConnect {
+    inner: RustlsConnect,
+    progress: Arc<HandshakeProgress>,
+}
+
+impl TlsConnect<Socket> for TrackedTlsConnect {
+    type Stream = RustlsStream;
+    type Error = RustlsConnectError;
+    type Future = Pin<Box<dyn Future<Output = Result<RustlsStream, RustlsConnectError>> + Send>>;
+
+    fn connect(self, stream: Socket) -> Self::Future {
+        self.progress.set(Handshake::Started);
+        let progress = self.progress;
+        let handshake = self.inner.connect(stream);
+        Box::pin(async move {
+            let result = handshake.await;
+            if result.is_ok() {
+                progress.set(Handshake::Done);
+            }
+            result
+        })
+    }
+}
+
+/// 인증서 검증 실패를 화면이 안내할 갈래로 바꾼다. 안내할 갈래가 없는 rustls 에러는 `None`이다.
+pub(crate) fn certificate_failure(err: &rustls::Error, host: &str) -> Option<TlsFailure> {
+    let rustls::Error::InvalidCertificate(cert) = err else {
+        return None;
+    };
+    let name_mismatch = |presented: &[String]| TlsFailure::NameMismatch {
+        host: host.to_owned(),
+        presented: presented
+            .iter()
+            .filter_map(|name| presented_name(name))
+            .collect(),
+    };
+    Some(match cert {
+        CertificateError::UnknownIssuer => TlsFailure::UnknownIssuer,
+        CertificateError::NotValidForName => name_mismatch(&[]),
+        CertificateError::NotValidForNameContext { presented, .. } => name_mismatch(presented),
+        CertificateError::Expired => TlsFailure::Expired { not_after: None },
+        CertificateError::ExpiredContext { not_after, .. } => TlsFailure::Expired {
+            not_after: Some(utc_date(*not_after)),
+        },
+        CertificateError::NotValidYet => TlsFailure::NotYetValid { not_before: None },
+        CertificateError::NotValidYetContext { not_before, .. } => TlsFailure::NotYetValid {
+            not_before: Some(utc_date(*not_before)),
+        },
+        CertificateError::Revoked => TlsFailure::Revoked,
+        _ => return None,
+    })
+}
+
+/// 인증서의 이름 하나를 화면에 보일 모양으로 바꾼다. rustls는 `DnsName("db.example.com")`,
+/// `IpAddress(10.0.0.5)`처럼 `Debug` 모양으로 준다. 호스트와 견줄 수 없는 이름(디렉터리 이름 등)은 뺀다.
+fn presented_name(text: &str) -> Option<String> {
+    let name = text
+        .strip_prefix("DnsName(\"")
+        .and_then(|rest| rest.strip_suffix("\")"))
+        .or_else(|| {
+            text.strip_prefix("IpAddress(")
+                .and_then(|rest| rest.strip_suffix(')'))
+        })?;
+    Some(name.to_owned())
+}
+
+/// 그 시각의 날짜(UTC).
+fn utc_date(time: UnixTime) -> Date {
+    const SECONDS_PER_DAY: u64 = 86_400;
+    Date::from_days(i32::try_from(time.as_secs() / SECONDS_PER_DAY).unwrap_or(i32::MAX))
 }
 
 /// CA 인증서 파일(PEM)을 읽는다. 여러 인증서(중간과 루트를 이어 붙인 묶음)도 모두 읽는다.
@@ -207,7 +352,7 @@ mod tests {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     use tokio_postgres::config::SslMode;
 
-    use super::{load_ca_roots, ssl_mode};
+    use super::{certificate_failure, load_ca_roots, ssl_mode};
 
     fn ca_certificate(name: &str) -> rcgen::Certificate {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -256,6 +401,81 @@ mod tests {
         fs::write(&bundle, text).unwrap();
 
         assert_eq!(load_ca_roots(&bundle).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn certificate_errors_map_to_failures() {
+        use std::time::Duration;
+
+        use dadb_core::Date;
+        use rustls::CertificateError as E;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let failure =
+            |err: E| certificate_failure(&rustls::Error::InvalidCertificate(err), "10.0.0.5");
+        let day = |y, m, d| Date::from_ymd(y, m, d).unwrap();
+        // 그날 01:00(UTC). 날짜로 바꿀 때 시각을 버리는지 본다.
+        let at = |date: Date| {
+            UnixTime::since_unix_epoch(Duration::from_secs(
+                u64::try_from(date.days()).unwrap() * 86_400 + 3_600,
+            ))
+        };
+
+        assert!(matches!(
+            failure(E::UnknownIssuer),
+            Some(TlsFailure::UnknownIssuer)
+        ));
+        match failure(E::NotValidForNameContext {
+            expected: ServerName::try_from("10.0.0.5").unwrap(),
+            // rustls(webpki)가 주는 모양 그대로다. 화면에는 이름만 보인다.
+            presented: vec![
+                r#"DnsName("db.example.test")"#.into(),
+                "IpAddress(10.0.0.6)".into(),
+                "DirectoryName".into(),
+            ],
+        }) {
+            Some(TlsFailure::NameMismatch { host, presented }) => {
+                assert_eq!(host, "10.0.0.5");
+                assert_eq!(presented, ["db.example.test", "10.0.0.6"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        match failure(E::NotValidForName) {
+            Some(TlsFailure::NameMismatch { host, presented }) => {
+                assert_eq!(host, "10.0.0.5");
+                assert!(presented.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match failure(E::ExpiredContext {
+            time: at(day(2025, 4, 1)),
+            not_after: at(day(2025, 3, 1)),
+        }) {
+            Some(TlsFailure::Expired { not_after }) => {
+                assert_eq!(not_after, Some(day(2025, 3, 1)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            failure(E::Expired),
+            Some(TlsFailure::Expired { not_after: None })
+        ));
+        match failure(E::NotValidYetContext {
+            time: at(day(2025, 3, 1)),
+            not_before: at(day(2025, 4, 1)),
+        }) {
+            Some(TlsFailure::NotYetValid { not_before }) => {
+                assert_eq!(not_before, Some(day(2025, 4, 1)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            failure(E::NotValidYet),
+            Some(TlsFailure::NotYetValid { not_before: None })
+        ));
+        assert!(matches!(failure(E::Revoked), Some(TlsFailure::Revoked)));
+        assert!(failure(E::BadSignature).is_none());
+        assert!(certificate_failure(&rustls::Error::General("x".into()), "h").is_none());
     }
 
     #[test]

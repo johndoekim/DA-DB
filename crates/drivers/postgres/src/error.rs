@@ -1,9 +1,12 @@
 //! `tokio-postgres` 에러를 core 에러로 바꾼다. 고아 규칙 때문에 `From` 대신 함수로 둔다.
 
 use std::error::Error as _;
+use std::io;
 
-use dadb_core::{CancelError, ConnectError, QueryError, ServerError};
+use dadb_core::{CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode};
 use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
+
+use crate::tls::{Handshake, certificate_failure};
 
 pub(crate) fn server_error(db: &DbError) -> ServerError {
     ServerError {
@@ -17,6 +20,55 @@ pub(crate) fn server_error(db: &DbError) -> ServerError {
             Some(ErrorPosition::Internal { .. }) | None => None,
         },
     }
+}
+
+/// 연결 실패를 나눈다. TLS 실패는 화면이 할 일을 안내할 수 있게 [`ConnectError::Tls`]로 보낸다.
+///
+/// `handshake`는 이 연결의 TLS 핸드셰이크가 어디까지 갔는지, `host`는 연결한 호스트다.
+pub(crate) fn connect_failure(
+    err: tokio_postgres::Error,
+    mode: &TlsMode,
+    handshake: Handshake,
+    host: &str,
+) -> ConnectError {
+    if let Some(failure) = rustls_error(&err).and_then(|tls| certificate_failure(tls, host)) {
+        return ConnectError::Tls(failure);
+    }
+    let tls_required = !matches!(mode, TlsMode::Disable | TlsMode::Prefer);
+    // 서버가 TLS를 거절하면 `tokio-postgres`는 문자열 에러만 준다. 핸드셰이크를 시작하지 않았고 서버
+    // 에러도 네트워크 에러도 아니면 그 경우다.
+    if tls_required
+        && handshake == Handshake::NotStarted
+        && err.as_db_error().is_none()
+        && !err.is_closed()
+        && !has_io_source(&err)
+    {
+        return ConnectError::Tls(TlsFailure::ServerRefused);
+    }
+    if handshake == Handshake::Started {
+        return ConnectError::Tls(TlsFailure::Other(Box::new(err)));
+    }
+    connect_error(err)
+}
+
+/// 원인 체인에서 rustls 에러를 찾는다. `tokio-rustls`는 rustls 에러를 `io::Error` 안에 담는데,
+/// `io::Error::source`는 담긴 에러를 건너뛰므로 `get_ref`로 꺼낸다.
+fn rustls_error(err: &tokio_postgres::Error) -> Option<&rustls::Error> {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(tls) = cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            return Some(tls);
+        }
+        source = cause.source();
+    }
+    None
 }
 
 pub(crate) fn connect_error(err: tokio_postgres::Error) -> ConnectError {
