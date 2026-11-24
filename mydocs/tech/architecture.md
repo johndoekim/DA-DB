@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-11-24
+last_verified: 2026-11-25
 ---
 
 # 아키텍처
@@ -41,6 +41,7 @@ pub trait Driver: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait Connection: Send {
+    fn transport(&self) -> Transport;        // Plain 또는 Tls. 실제로 맺은 연결의 값(#19)
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
 }
@@ -73,7 +74,21 @@ pub trait CancelHandle: Send + Sync {
 - 한 번에 문장 하나를 실행한다. 여러 문장은 서버 에러다.
 - 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
 
-**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드를 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+
+**TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
+
+| `TlsMode` | 화면 이름 | 서버 인증서 | 서버가 TLS를 받지 않으면 |
+|---|---|---|---|
+| `Disable` | 끔 | – | 평문 |
+| `Prefer` | 가능하면(새 연결 기본값) | 검증하지 않음 | 평문 |
+| `Require` | 필수 | 검증하지 않음 | 실패 |
+| `VerifyCa { ca_file }` | 인증서 검증(CA만) | CA 파일로 체인과 유효 기간. 호스트 이름은 보지 않음(IP 접속, 터널) | 실패 |
+| `VerifyFull { ca_file: Option }` | 인증서 검증(전체) | CA, 유효 기간, 호스트 이름. CA 파일이 없으면 OS가 검증한다 | 실패 |
+
+- CA 파일을 지정하면 그 파일의 인증서만 믿는다(OS 저장소는 쓰지 않는다). 드라이버가 연결할 때 tokio 작업 스레드에서 읽는다.
+- PostgreSQL 드라이버는 `rustls`(`ring`)와 `tokio-postgres-rustls`를 쓰고, OS 검증은 `rustls-platform-verifier`가 한다. 공급자는 설정마다 넘기고 프로세스 기본값은 건드리지 않는다. 취소 요청도 연결과 같은 TLS 설정으로 보낸다.
+- `Connection::transport`는 "가능하면"이 실제로 암호화됐는지 알리려고 둔다. 드라이버는 핸드셰이크를 마쳤는지로 정하고, 연결할 때 쿼리를 더 보내지 않는다. 화면은 상태 줄에 `연결됨: 이름 · TLS` / `· 암호화 안 됨`으로 보인다.
 
 **에러**: 상황별 enum으로 나눈다([Rust 코딩 지침](../manual/rust_style.md) 3절). 드라이버의 원인 에러는 `BoxError`로 담는다.
 
@@ -81,6 +96,7 @@ pub trait CancelHandle: Send + Sync {
 |---|---|---|
 | `ConnectError` | `Unreachable(BoxError)` | 서버에 닿지 못함(주소, 포트, 시간 초과) |
 | | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
+| | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `Other`. 화면은 갈래마다 할 일을 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
 | | `ConnectionLost(BoxError)` | 연결이 끊김 |
@@ -147,7 +163,7 @@ pub trait CancelHandle: Send + Sync {
 
 ```toml
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-version = 1
+version = 2
 
 [[connections]]
 id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
@@ -158,8 +174,11 @@ port = 5432
 user = "postgres"
 database = "postgres"
 password = "keychain"        # 또는 "ask"(연결할 때 묻기). 비밀번호 자체는 없다
+tls = "verify-full"          # disable, prefer, require, verify-ca, verify-full(#19)
+tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드시, verify-full은 빼도 된다
 ```
 
+- **형식 2**(#19): `tls`는 반드시 있어야 한다(빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 평문이 된다). `tls_ca_file`은 검증 모드에서만 받는다(libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다). 형식 1 파일은 연결마다 `tls = "disable"`을 넣어 읽고 다음 저장 때 형식 2로 쓴다. 형식을 올리면서 연결 동작이 바뀌지 않게 하려는 것이다.
 - **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: #20의 읽기 전용 표시)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
@@ -189,7 +208,7 @@ password = "keychain"        # 또는 "ask"(연결할 때 묻기). 비밀번호 
 - 비밀번호를 기다리는 동안 다른 연결을 누르면 앞 요청은 버린다.
 - 이미 연결됐거나 연결 중인 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라지기 때문이다. 일부러 다시 연결할 때는 연결 버튼을 쓴다.
 - 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 연결된 항목을 지우면 먼저 연결을 끊는다.
-- 측정 모드 연결(`DADB_PROBE_CONNECT`)은 목록과 키체인을 거치지 않는다.
+- 측정 모드 연결(`DADB_PROBE_CONNECT`, TLS 모드는 `DADB_PROBE_TLS`)은 목록과 키체인을 거치지 않는다.
 - 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
 
 ## 결과 타입

@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use common::{all_rows, connect, start_postgres};
-use dadb_core::{ConnectError, ConnectionConfig, Driver, Password, Value};
+use dadb_core::{ConnectError, ConnectionConfig, Driver, Password, TlsMode, Value};
 use dadb_driver_postgres::{CONNECT_TIMEOUT, PostgresDriver};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -87,6 +87,7 @@ async fn unresponsive_server_times_out() {
         user: "postgres".into(),
         password: Password::new("postgres"),
         database: "postgres".into(),
+        tls: TlsMode::Prefer,
     };
 
     let start = Instant::now();

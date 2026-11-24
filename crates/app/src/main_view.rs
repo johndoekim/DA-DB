@@ -325,6 +325,7 @@ impl MainView {
         self.connecting = None;
         let (status, active) = match result {
             Ok((session, mut events)) => {
+                let transport = session.transport();
                 self.session = Some(session);
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
@@ -341,7 +342,7 @@ impl MainView {
                 if let Some((sql, mode)) = self.probe_query.take() {
                     self.run(sql, mode, cx);
                 }
-                (ConnectionStatus::Connected { name }, active)
+                (ConnectionStatus::Connected { name, transport }, active)
             }
             Err(err) => (
                 ConnectionStatus::Failed {
@@ -458,10 +459,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{
-        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, InjectedFailure, Keychain,
-        PasswordStorage, SecretChange,
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, FORMAT_VERSION, InjectedFailure,
+        Keychain, PasswordStorage, SecretChange, TlsKind,
     };
-    use dadb_core::{ConnectionConfig, Password};
+    use dadb_core::{ConnectionConfig, Password, TlsMode, Transport};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
@@ -696,6 +697,7 @@ mod tests {
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
+                tls: TlsMode::Prefer,
             }
         });
         store.update(cx, |store, cx| {
@@ -716,6 +718,279 @@ mod tests {
                 )
         });
         connection_status(cx, view)
+    }
+
+    fn set_tls(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        form: &Entity<ConnectionForm>,
+        kind: TlsKind,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_tls(kind, window, cx));
+        })
+        .unwrap();
+    }
+
+    /// 새 연결 대화상자로 TLS 모드와 CA 파일을 정해 연결을 저장한다.
+    fn add_tls_connection(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        values: &[(FormField, &str)],
+        kind: TlsKind,
+    ) {
+        wait_ready(cx, view);
+        let form = open_form(cx, handle, view, "conn-new");
+        set_tls(cx, handle, &form, kind);
+        fill(cx, handle, &form, values);
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, view);
+    }
+
+    /// 목록의 `index`번째 연결을 고르고 연결 버튼을 눌러 연결 시도가 끝날 때까지 돌린다.
+    fn connect_item(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        state: &FakeState,
+        index: usize,
+    ) -> ConnectionStatus {
+        let before = state.connects.load(Ordering::SeqCst);
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("conn-item", index), cx);
+            window.click("conn-connect", cx);
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            state.connects.load(Ordering::SeqCst) > before
+                && !matches!(
+                    connection_status(cx, view),
+                    ConnectionStatus::Disconnected | ConnectionStatus::Connecting { .. }
+                )
+        });
+        connection_status(cx, view)
+    }
+
+    /// 요소를 누를 수 없는지. 누를 수 있는 요소는 `disabled()`가 값을 주지 않는다.
+    fn disabled(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).disabled() == Some(true)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn new_connection_defaults_to_prefer(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        let (selected, ca_enabled) = cx.update(|cx| {
+            let form = form.read(cx);
+            (form.selected_tls(cx), form.ca_file_enabled(cx))
+        });
+        assert_eq!(selected, Some(TlsKind::Prefer));
+        assert!(!ca_enabled);
+        assert_eq!(
+            shown(cx, handle, "conn-form-tls-help").as_deref(),
+            Some("서버가 받으면 암호화한다. 인증서는 검증하지 않는다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ca_file_enabled_only_for_verify_modes(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        for kind in TlsKind::ALL {
+            set_tls(cx, handle, &form, kind);
+
+            let (selected, ca_enabled) = cx.update(|cx| {
+                let form = form.read(cx);
+                (form.selected_tls(cx), form.ca_file_enabled(cx))
+            });
+            assert_eq!(selected, Some(kind));
+            assert_eq!(ca_enabled, kind.uses_ca_file(), "{kind:?}");
+            assert_eq!(
+                disabled(cx, handle, "conn-form-ca-browse"),
+                !kind.uses_ca_file(),
+                "{kind:?}"
+            );
+            assert_eq!(
+                shown(cx, handle, "conn-form-tls-help").as_deref(),
+                Some(kind.description())
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn verify_ca_without_ca_file_shows_error_and_keeps_dialog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        let form = open_form(cx, handle, &view, "conn-new");
+        set_tls(cx, handle, &form, TlsKind::VerifyCa);
+
+        click(cx, handle, "conn-form-save");
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown(cx, handle, "conn-form-error").as_deref(),
+            Some("CA만 검증하려면 CA 파일을 지정한다")
+        );
+        assert!(exists(cx, handle, "conn-form-save"));
+        assert!(matches!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected { .. }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn switching_mode_keeps_typed_ca_file(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        set_tls(cx, handle, &form, TlsKind::VerifyFull);
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::CaFile, r"C:\certs\ca.pem")],
+        );
+
+        set_tls(cx, handle, &form, TlsKind::Require);
+        set_tls(cx, handle, &form, TlsKind::VerifyFull);
+        let typed = cx.update(|cx| form.read(cx).input(cx).ca_file);
+        assert_eq!(typed, r"C:\certs\ca.pem");
+
+        set_tls(cx, handle, &form, TlsKind::Require);
+        fill(cx, handle, &form, &[(FormField::Name, "필수 PG")]);
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        let file = fx.file();
+        assert!(file.contains(r#"tls = "require""#), "{file}");
+        assert!(!file.contains("tls_ca_file"), "{file}");
+    }
+
+    #[gpui_kit::test]
+    fn saved_tls_mode_reaches_driver(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_tls_connection(
+            cx,
+            handle,
+            &view,
+            &[
+                (FormField::Name, "검증 PG"),
+                (FormField::Password, "pw"),
+                (FormField::CaFile, r"C:\certs\ca.pem"),
+            ],
+            TlsKind::VerifyFull,
+        );
+
+        let status = connect_item(cx, handle, &view, &state, 0);
+
+        assert!(
+            matches!(status, ConnectionStatus::Connected { .. }),
+            "{status:?}"
+        );
+        assert_eq!(
+            *state.last_tls.lock().unwrap(),
+            Some(TlsMode::VerifyFull {
+                ca_file: Some(r"C:\certs\ca.pem".into())
+            })
+        );
+    }
+
+    #[gpui_kit::test]
+    fn edit_dialog_shows_saved_tls_mode(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_tls_connection(
+            cx,
+            handle,
+            &view,
+            &[
+                (FormField::Name, "터널 PG"),
+                (FormField::CaFile, r"C:\certs\server-ca.pem"),
+            ],
+            TlsKind::VerifyCa,
+        );
+        select(cx, handle, 0);
+
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        let (selected, ca_enabled, ca_file) = cx.update(|cx| {
+            let form = form.read(cx);
+            (
+                form.selected_tls(cx),
+                form.ca_file_enabled(cx),
+                form.input(cx).ca_file,
+            )
+        });
+        assert_eq!(selected, Some(TlsKind::VerifyCa));
+        assert!(ca_enabled);
+        assert_eq!(ca_file, r"C:\certs\server-ca.pem");
+    }
+
+    #[gpui_kit::test]
+    fn status_shows_tls_or_plain(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_tls_connection(
+            cx,
+            handle,
+            &view,
+            &[(FormField::Name, "평문 PG"), (FormField::Password, "pw")],
+            TlsKind::Disable,
+        );
+        add_tls_connection(
+            cx,
+            handle,
+            &view,
+            &[(FormField::Name, "TLS PG"), (FormField::Password, "pw")],
+            TlsKind::Prefer,
+        );
+
+        connect_item(cx, handle, &view, &state, 0);
+        assert_eq!(
+            shown(cx, handle, "conn-status").as_deref(),
+            Some("연결됨: 평문 PG · 암호화 안 됨")
+        );
+        connect_item(cx, handle, &view, &state, 1);
+        assert_eq!(
+            shown(cx, handle, "conn-status").as_deref(),
+            Some("연결됨: TLS PG · TLS")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tls_failure_is_shown_in_status(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_tls_connection(
+            cx,
+            handle,
+            &view,
+            &[
+                (FormField::Name, "원격 PG"),
+                (FormField::Host, "tls-untrusted"),
+                (FormField::Password, "s3cr3t-77"),
+            ],
+            TlsKind::VerifyFull,
+        );
+
+        let status = connect_item(cx, handle, &view, &state, 0);
+
+        assert!(
+            matches!(status, ConnectionStatus::Failed { .. }),
+            "{status:?}"
+        );
+        let shown = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(
+            shown.starts_with("연결 실패: 서버 인증서를 발급한 기관을 믿을 수 없다."),
+            "{shown}"
+        );
+        assert!(!shown.contains("s3cr3t-77"), "{shown}");
     }
 
     #[gpui_kit::test]
@@ -890,7 +1165,9 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let path = fx.dir.path().join(CONNECTIONS_FILE);
-        std::fs::write(&path, "version = 2\n").unwrap();
+        // 이 앱보다 새 형식의 파일.
+        let newer = format!("version = {}\n", FORMAT_VERSION + 1);
+        std::fs::write(&path, &newer).unwrap();
 
         let (handle, view, _) = open_with(cx, &fx, Probes::default());
         settle(cx, |cx| {
@@ -907,7 +1184,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(new_disabled, Some(true));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 2\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[gpui_kit::test]
@@ -929,12 +1206,13 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Tls,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
         let status = shown(cx, handle, "conn-status").unwrap_or_default();
-        assert_eq!(status, "연결됨: 로컬 PG");
+        assert_eq!(status, "연결됨: 로컬 PG · TLS");
         assert!(!status.contains("pw-1234"));
     }
 
@@ -959,6 +1237,22 @@ mod tests {
         let form = open_form(cx, handle, &view, "conn-new");
 
         assert!(cx.update(|cx| form.read(cx).password_masked(cx)));
+    }
+
+    /// "비밀번호를 키체인에 저장"을 끄면 화면을 다시 그린 뒤에도 비밀번호 입력란을 쓸 수 없다.
+    #[gpui_kit::test]
+    fn turning_off_keychain_disables_password_field(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(false, window, cx));
+        })
+        .unwrap();
+        render(cx, handle);
+
+        assert!(!cx.update(|cx| form.read(cx).password_enabled(cx)));
     }
 
     #[gpui_kit::test]
@@ -1509,6 +1803,7 @@ mod tests {
             user: "postgres".into(),
             database: "postgres".into(),
             password: storage,
+            tls: TlsMode::Prefer,
         };
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))
@@ -1577,7 +1872,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "묻기 PG".into()
+                name: "묻기 PG".into(),
+                transport: Transport::Tls,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -1631,7 +1927,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Tls,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -1701,7 +1998,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Tls,
             }
         );
         click(cx, handle, "conn-form-cancel");
@@ -1723,7 +2021,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Tls,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -1772,7 +2071,10 @@ mod tests {
 
         assert_eq!(
             connection_status(cx, &view),
-            ConnectionStatus::Connected { name: "B".into() }
+            ConnectionStatus::Connected {
+                name: "B".into(),
+                transport: Transport::Tls,
+            }
         );
         assert_eq!(
             cx.update(|cx| view.read(cx).panel.read(cx).active()),
@@ -1794,7 +2096,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "로컬 PG".into()
+                name: "로컬 PG".into(),
+                transport: Transport::Tls,
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -1824,7 +2127,10 @@ mod tests {
         wait_connected(cx, &view);
         assert_eq!(
             connection_status(cx, &view),
-            ConnectionStatus::Connected { name: "B".into() }
+            ConnectionStatus::Connected {
+                name: "B".into(),
+                transport: Transport::Tls,
+            }
         );
     }
 
@@ -1840,6 +2146,7 @@ mod tests {
                 user: "postgres".into(),
                 password: Password::new("probe-pw"),
                 database: "postgres".into(),
+                tls: TlsMode::Disable,
             }),
             ..Probes::default()
         };
@@ -1852,7 +2159,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
-                name: "postgres@localhost:5432/postgres".into()
+                name: "postgres@localhost:5432/postgres".into(),
+                transport: Transport::Plain,
             }
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-11-22
+last_verified: 2026-11-25
 ---
 
 # GPUI 작업 시 주의
@@ -29,6 +29,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 런타임은 첫 연결 때 만든다. `runtime::spawn`이 돌려주는 `DbTask`는 GPUI 작업에서 기다릴 수 있고, 버리면 tokio 작업도 중단한다. `tokio::sync` 채널은 런타임에 묶이지 않아 GPUI 쪽에서 기다릴 수 있다.
   - 화면을 바꾸는 이벤트 처리는 `cx.spawn_in(window, ...)`과 `update_in`으로 받아 창이 필요한 일(에디터 커서 옮기기)도 한다.
   - **헤드리스 테스트**: `run_until_parked`는 tokio 스레드에서 끝나는 일을 기다리지 않는다. GPUI Kit의 `wait_for`는 테스트 시계로 기다려 마찬가지다. `cx.executor().allow_parking()`을 켜고, 조건이 맞을 때까지 `run_until_parked`와 짧은 실제 대기를 되풀이한다(`main_view.rs` 테스트의 `settle`).
+- **입력란을 쓸 수 없게 할 때는 요소에 넘긴다**: `Input` 요소는 그릴 때마다 요소의 `disabled` 값(기본 `false`)을 상태에 덮어쓴다(`gpui-component` `input/input.rs`의 `state.set_disabled(self.disabled, cx)`). 상태의 `set_disabled`만 부르면 다음 그리기에서 풀린다. `Input::new(&state).disabled(...)`로 넘긴다(#19에서 찾았다. #18의 비밀번호 입력란이 이 때문에 막히지 않았다).
 - **헤드리스 테스트에서 요소 찾기**: `find(id)`는 `Input`, `Button`, `Label` 같은 컴포넌트만 찾는다. 일반 `div`의 id는 경로에만 남는다. 화면 문구를 확인하려면 `Label`로 그리고 `find(id).value()`로 읽는다. 입력란은 `aria_label`로 이름을 붙이면 UI Automation(`scripts/check_ime.ps1`)에서도 찾을 수 있다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/ime_checklist.md
-last_verified: 2026-11-24
+last_verified: 2026-11-25
 ---
 
 # 한글(IME) 체크리스트
@@ -18,4 +18,4 @@ GPUI 업데이트, 에디터 수정, 입력 컴포넌트 변경이 있을 때마
 
 확인 결과는 해당 작업의 단계 보고서 "테스트와 확인 결과"에 OS별로 적는다.
 
-**Windows 자동 확인**: `pwsh scripts/check_ime.ps1`(release 빌드 필요). 시스템 입력으로 실제 Microsoft IME에 키를 보내고 UI Automation으로 값을 읽는다. 대상은 SQL 에디터와 새 연결 대화상자의 입력란(연결 이름, 호스트, 사용자, DB)이다. 대화상자는 연결 패널의 "+ 새 연결" 버튼을 UI Automation으로 눌러 연다. 대화상자에서 Enter는 저장이라(한국어 IME는 조합을 확정하면서 Enter도 넘긴다) C3는 저장된 값에 마지막 글자까지 들어갔는지로 판정한다(#18). 케이스 C1~C8은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 3.3절과 같고, C9(에디터에서 한글 조합 중 Ctrl+Enter)는 #9에서 더했다. 1번(조합 표시)과 5번(후보창 위치)은 스크립트가 남긴 캡처를 보고 판정한다. 방법은 [성능 측정](perf_measurement.md) 6.2절에 있다.
+**Windows 자동 확인**: `pwsh scripts/check_ime.ps1`(release 빌드 필요). 시스템 입력으로 실제 Microsoft IME에 키를 보내고 UI Automation으로 값을 읽는다. 대상은 SQL 에디터와 새 연결 대화상자의 입력란(연결 이름, 호스트, 사용자, DB, CA 파일)이다. 대화상자는 연결 패널의 "+ 새 연결" 버튼을 UI Automation으로 눌러 연다. CA 파일 칸은 검증 모드에서만 쓸 수 있어서, 대화상자를 열면 TLS 선택 상자를 펼쳐 키보드로 "인증서 검증(전체)"를 고른다(#19. 펼친 목록의 항목은 UI Automation에 보이지 않는다). 경로에는 사용자 폴더 이름처럼 한글이 들어갈 수 있다. 대화상자에서 Enter는 저장이라(한국어 IME는 조합을 확정하면서 Enter도 넘긴다) C3는 저장된 값에 마지막 글자까지 들어갔는지로 판정한다(#18). 케이스 C1~C8은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 3.3절과 같고, C9(에디터에서 한글 조합 중 Ctrl+Enter)는 #9에서 더했다. 1번(조합 표시)과 5번(후보창 위치)은 스크립트가 남긴 캡처를 보고 판정한다. 방법은 [성능 측정](perf_measurement.md) 6.2절에 있다.

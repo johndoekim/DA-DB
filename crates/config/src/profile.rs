@@ -1,9 +1,10 @@
 //! 저장된 연결 하나(프로필)와 편집 입력값 검증.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dadb_core::{ConnectionConfig, Password};
+use dadb_core::{ConnectionConfig, Password, TlsMode};
 use serde::{Deserialize, Serialize};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
@@ -61,9 +62,83 @@ pub enum PasswordStorage {
     Ask,
 }
 
+/// TLS 모드의 종류. 화면의 선택 상자와 연결 파일의 `tls` 칸이 쓴다. CA 파일 경로는 담지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsKind {
+    /// 끔.
+    Disable,
+    /// 가능하면.
+    Prefer,
+    /// 필수.
+    Require,
+    /// 인증서 검증(CA만).
+    VerifyCa,
+    /// 인증서 검증(전체).
+    VerifyFull,
+}
+
+impl TlsKind {
+    /// 화면에 보이는 순서.
+    pub const ALL: [TlsKind; 5] = [
+        TlsKind::Disable,
+        TlsKind::Prefer,
+        TlsKind::Require,
+        TlsKind::VerifyCa,
+        TlsKind::VerifyFull,
+    ];
+
+    /// 새 연결의 기본값. psql(libpq)의 기본값과 같다. TLS가 없는 로컬 DB에도, TLS를 받는 원격 DB에도
+    /// 바로 붙는다.
+    pub const NEW_CONNECTION: TlsKind = TlsKind::Prefer;
+
+    /// 모드의 종류.
+    #[must_use]
+    pub fn of(mode: &TlsMode) -> TlsKind {
+        match mode {
+            TlsMode::Disable => TlsKind::Disable,
+            TlsMode::Prefer => TlsKind::Prefer,
+            TlsMode::Require => TlsKind::Require,
+            TlsMode::VerifyCa { .. } => TlsKind::VerifyCa,
+            TlsMode::VerifyFull { .. } => TlsKind::VerifyFull,
+        }
+    }
+
+    /// CA 파일을 쓰는 종류인지(두 검증 모드).
+    #[must_use]
+    pub fn uses_ca_file(self) -> bool {
+        matches!(self, TlsKind::VerifyCa | TlsKind::VerifyFull)
+    }
+
+    /// 화면에 보일 이름.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            TlsKind::Disable => "끔",
+            TlsKind::Prefer => "가능하면",
+            TlsKind::Require => "필수",
+            TlsKind::VerifyCa => "인증서 검증(CA만)",
+            TlsKind::VerifyFull => "인증서 검증(전체)",
+        }
+    }
+
+    /// 화면에 보일 한 줄 설명. "가능하면"과 "필수"가 가로채기를 막지 못한다는 것을 알린다.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            TlsKind::Disable => "암호화하지 않는다",
+            TlsKind::Prefer => "서버가 받으면 암호화한다. 인증서는 검증하지 않는다",
+            TlsKind::Require => "암호화한다. 인증서를 검증하지 않아 가로채기는 막지 못한다",
+            TlsKind::VerifyCa => "CA 파일로 인증서를 검증한다. 호스트 이름은 보지 않는다",
+            TlsKind::VerifyFull => "인증서와 호스트 이름을 검증한다",
+        }
+    }
+}
+
 /// 저장된 연결 하나. 비밀번호는 담지 않는다([`PasswordStorage`]가 둔 곳만 안다).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// 파일 형식은 `file` 모듈이 맡는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionProfile {
     /// 바뀌지 않는 id.
     pub id: ConnectionId,
@@ -81,6 +156,8 @@ pub struct ConnectionProfile {
     pub database: String,
     /// 비밀번호를 두는 곳.
     pub password: PasswordStorage,
+    /// 연결 암호화와 인증서 검증 방식.
+    pub tls: TlsMode,
 }
 
 impl ConnectionProfile {
@@ -99,6 +176,7 @@ impl ConnectionProfile {
             user: self.user.clone(),
             password,
             database: self.database.clone(),
+            tls: self.tls.clone(),
         }
     }
 }
@@ -118,6 +196,10 @@ pub struct ProfileInput {
     pub database: String,
     /// 비밀번호를 두는 곳.
     pub password: PasswordStorage,
+    /// TLS 모드의 종류.
+    pub tls: TlsKind,
+    /// CA 파일 경로. 검증 모드가 아니면 쓰지 않는다.
+    pub ca_file: String,
 }
 
 /// 입력값이 연결 정보로 맞지 않는다.
@@ -129,6 +211,8 @@ pub enum FieldError {
     BadHost,
     /// 포트가 1~65535 숫자가 아니다.
     BadPort,
+    /// "인증서 검증(CA만)"인데 CA 파일이 없다.
+    CaFileRequired,
 }
 
 impl FieldError {
@@ -139,18 +223,23 @@ impl FieldError {
             Self::EmptyHost => "호스트를 입력한다",
             Self::BadHost => "호스트에는 주소만 쓴다(사용자, 비밀번호, '://' 없이)",
             Self::BadPort => "포트는 1~65535 숫자다",
+            Self::CaFileRequired => "CA만 검증하려면 CA 파일을 지정한다",
         }
     }
 }
 
-/// 입력값으로 프로필을 만든다. 이름, 호스트, 포트, 사용자, DB의 앞뒤 공백은 지운다.
+/// 입력값으로 프로필을 만든다. 이름, 호스트, 포트, 사용자, DB, CA 파일의 앞뒤 공백은 지운다.
+///
+/// CA 파일은 검증 모드에서만 쓰고 다른 모드에서는 버린다. 파일에 쓰지 않는 칸이 남으면 다음에 읽지
+/// 못한다. "인증서 검증(전체)"에서 비우면 OS 인증서 저장소로 검증한다.
 ///
 /// 호스트에 접속 주소(`postgres://사용자:비밀번호@호스트`)를 붙여 넣으면 비밀번호가 파일과 목록에 평문으로
 /// 남으므로 `@`와 `://`를 받지 않는다. 호스트 이름과 IP 주소에는 둘 다 없다. 유닉스 소켓 경로(`/…`)는 받는다.
 ///
 /// # Errors
 ///
-/// 호스트가 비었거나 접속 주소·계정이 들어 있거나, 포트가 1~65535 숫자가 아니면 [`FieldError`].
+/// 호스트가 비었거나 접속 주소·계정이 들어 있거나, 포트가 1~65535 숫자가 아니거나,
+/// "인증서 검증(CA만)"인데 CA 파일이 없으면 [`FieldError`].
 pub fn build_profile(
     id: ConnectionId,
     driver: &str,
@@ -170,6 +259,17 @@ pub fn build_profile(
         .ok()
         .filter(|port| *port != 0)
         .ok_or(FieldError::BadPort)?;
+    let ca_file = input.ca_file.trim();
+    let ca_path = (!ca_file.is_empty()).then(|| PathBuf::from(ca_file));
+    let tls = match input.tls {
+        TlsKind::Disable => TlsMode::Disable,
+        TlsKind::Prefer => TlsMode::Prefer,
+        TlsKind::Require => TlsMode::Require,
+        TlsKind::VerifyCa => TlsMode::VerifyCa {
+            ca_file: ca_path.ok_or(FieldError::CaFileRequired)?,
+        },
+        TlsKind::VerifyFull => TlsMode::VerifyFull { ca_file: ca_path },
+    };
     let user = input.user.trim();
     let database = input.database.trim();
     let name = match input.name.trim() {
@@ -185,6 +285,7 @@ pub fn build_profile(
         user: user.to_owned(),
         database: database.to_owned(),
         password: input.password,
+        tls,
     })
 }
 
@@ -232,11 +333,13 @@ pub fn secret_change(
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use dadb_core::{ConnectionConfig, Password};
+    use dadb_core::{ConnectionConfig, Password, TlsMode};
+
+    use std::path::PathBuf;
 
     use super::{
-        ConnectionId, FieldError, PasswordStorage, ProfileInput, SecretChange, build_profile,
-        connection_label, secret_change,
+        ConnectionId, FieldError, PasswordStorage, ProfileInput, SecretChange, TlsKind,
+        build_profile, connection_label, secret_change,
     };
 
     fn input(host: &str, port: &str) -> ProfileInput {
@@ -247,7 +350,106 @@ mod tests {
             user: " postgres ".into(),
             database: " postgres ".into(),
             password: PasswordStorage::Keychain,
+            tls: TlsKind::Disable,
+            ca_file: String::new(),
         }
+    }
+
+    #[test]
+    fn build_profile_builds_tls_mode() {
+        let build = |tls: TlsKind, ca_file: &str| {
+            let mut input = input("localhost", "5432");
+            input.tls = tls;
+            input.ca_file = ca_file.into();
+            build_profile(ConnectionId(1), "postgres", &input)
+        };
+        let typed = "  C:\\ca.pem  ";
+        let path = PathBuf::from("C:\\ca.pem");
+
+        for (kind, mode) in [
+            (TlsKind::Disable, TlsMode::Disable),
+            (TlsKind::Prefer, TlsMode::Prefer),
+            (TlsKind::Require, TlsMode::Require),
+        ] {
+            assert_eq!(build(kind, "").unwrap().tls, mode, "{kind:?}");
+            // 검증 모드가 아니면 친 CA 파일을 버린다. 파일에 tls_ca_file이 남지 않는다.
+            assert_eq!(build(kind, typed).unwrap().tls, mode, "{kind:?}");
+        }
+        assert_eq!(
+            build(TlsKind::VerifyFull, "").unwrap().tls,
+            TlsMode::VerifyFull { ca_file: None }
+        );
+        assert_eq!(
+            build(TlsKind::VerifyFull, typed).unwrap().tls,
+            TlsMode::VerifyFull {
+                ca_file: Some(path.clone())
+            }
+        );
+        assert_eq!(
+            build(TlsKind::VerifyCa, typed).unwrap().tls,
+            TlsMode::VerifyCa { ca_file: path }
+        );
+        assert_eq!(
+            build(TlsKind::VerifyCa, "  ").unwrap_err(),
+            FieldError::CaFileRequired
+        );
+    }
+
+    #[test]
+    fn tls_kind_of_mode_round_trips() {
+        let ca_file = PathBuf::from("ca.pem");
+        let modes = [
+            TlsMode::Disable,
+            TlsMode::Prefer,
+            TlsMode::Require,
+            TlsMode::VerifyCa {
+                ca_file: ca_file.clone(),
+            },
+            TlsMode::VerifyFull { ca_file: None },
+        ];
+
+        let kinds: Vec<TlsKind> = modes.iter().map(TlsKind::of).collect();
+
+        assert_eq!(kinds, TlsKind::ALL);
+        assert_eq!(
+            TlsKind::of(&TlsMode::VerifyFull {
+                ca_file: Some(ca_file)
+            }),
+            TlsKind::VerifyFull
+        );
+        assert_eq!(TlsKind::NEW_CONNECTION, TlsKind::Prefer);
+        let uses: Vec<bool> = TlsKind::ALL
+            .iter()
+            .map(|kind| kind.uses_ca_file())
+            .collect();
+        assert_eq!(uses, [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn tls_kind_texts() {
+        let labels: Vec<&str> = TlsKind::ALL.iter().map(|kind| kind.label()).collect();
+        let descriptions: Vec<&str> = TlsKind::ALL.iter().map(|kind| kind.description()).collect();
+
+        assert_eq!(
+            labels,
+            [
+                "끔",
+                "가능하면",
+                "필수",
+                "인증서 검증(CA만)",
+                "인증서 검증(전체)"
+            ]
+        );
+        assert_eq!(
+            descriptions,
+            [
+                "암호화하지 않는다",
+                "서버가 받으면 암호화한다. 인증서는 검증하지 않는다",
+                "암호화한다. 인증서를 검증하지 않아 가로채기는 막지 못한다",
+                "CA 파일로 인증서를 검증한다. 호스트 이름은 보지 않는다",
+                "인증서와 호스트 이름을 검증한다",
+            ]
+        );
     }
 
     #[test]
@@ -298,6 +500,10 @@ mod tests {
     fn field_error_texts() {
         assert_eq!(FieldError::EmptyHost.text(), "호스트를 입력한다");
         assert_eq!(FieldError::BadPort.text(), "포트는 1~65535 숫자다");
+        assert_eq!(
+            FieldError::CaFileRequired.text(),
+            "CA만 검증하려면 CA 파일을 지정한다"
+        );
     }
 
     #[test]
@@ -319,6 +525,7 @@ mod tests {
         let config = profile.config(Password::new(" pw "));
 
         assert_eq!(config.password.expose(), " pw ");
+        assert_eq!(config.tls, profile.tls);
         assert_eq!(
             (&*config.host, config.port, &*config.user, &*config.database),
             ("localhost", 5432, "postgres", "postgres")
@@ -333,6 +540,7 @@ mod tests {
             user: "postgres".into(),
             password: Password::new("s3cr3t"),
             database: "postgres".into(),
+            tls: TlsMode::Disable,
         };
 
         let label = connection_label(&config);

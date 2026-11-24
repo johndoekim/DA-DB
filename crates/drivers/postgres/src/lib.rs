@@ -6,14 +6,17 @@ mod cancel;
 mod connection;
 mod decode;
 mod error;
+mod tls;
 
 use std::time::Duration;
 
-use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver};
-use tokio_postgres::NoTls;
+use std::sync::Arc;
+
+use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver, Transport};
 
 use crate::connection::PgConnection;
-use crate::error::connect_error;
+use crate::error::connect_failure;
+use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
 
 /// 연결 시간 제한. 주소 조회, TCP 연결, 인증까지 연결 전체에 건다.
 ///
@@ -38,8 +41,11 @@ impl Driver for PostgresDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
+        // CA 파일을 읽지 못하면 서버에 닿기 전에 알린다.
+        let tls = tls::connector(&config.tls).map_err(ConnectError::Tls)?;
         let mut pg_config = tokio_postgres::Config::new();
         pg_config
+            .ssl_mode(tls::ssl_mode(&config.tls))
             .host(&config.host)
             .port(config.port)
             .user(&config.user)
@@ -47,14 +53,21 @@ impl Driver for PostgresDriver {
             .dbname(&config.database)
             .connect_timeout(CONNECT_TIMEOUT)
             .application_name(APPLICATION_NAME);
+        let progress = Arc::new(HandshakeProgress::new());
+        let tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress));
         // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회와 인증까지
         // 묶어서 다시 제한한다.
-        let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(NoTls))
-            .await
-            .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
-            .map_err(connect_error)?;
+        let (client, connection) =
+            tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(tracked))
+                .await
+                .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
+                .map_err(|err| connect_failure(err, &config.tls, progress.get(), &config.host))?;
         // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
         tokio::spawn(connection);
-        Ok(Box::new(PgConnection::new(client)))
+        let transport = match progress.get() {
+            Handshake::Done => Transport::Tls,
+            Handshake::NotStarted | Handshake::Started => Transport::Plain,
+        };
+        Ok(Box::new(PgConnection::new(client, tls, transport)))
     }
 }

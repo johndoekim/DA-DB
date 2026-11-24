@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dadb_core::{
     CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver, Execution,
-    QueryError, ResultChunk, ResultStream,
+    QueryError, ResultChunk, ResultStream, Transport,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -88,6 +88,7 @@ pub async fn connect(
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
         let cancel = connection.cancel_handle();
+        let transport = connection.transport();
         let (commands, command_rx) = unbounded_channel();
         let (event_tx, events) = unbounded_channel();
         let busy = Arc::new(AtomicBool::new(false));
@@ -97,10 +98,10 @@ pub async fn connect(
             event_tx,
             Arc::clone(&busy),
         ));
-        Ok::<_, ConnectError>((commands, cancel, busy, events))
+        Ok::<_, ConnectError>((commands, cancel, busy, events, transport))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-    let (commands, cancel, busy, events) = task
+    let (commands, cancel, busy, events, transport) = task
         .await
         .ok_or_else(|| ConnectError::Unreachable("연결 작업이 중단되었습니다".into()))??;
     let handle = SessionHandle {
@@ -112,6 +113,7 @@ pub async fn connect(
             handle,
             _commands: commands,
             busy,
+            transport,
         },
         events,
     ))
@@ -124,11 +126,17 @@ pub struct Session {
     _commands: UnboundedSender<Command>,
     /// 세션 작업이 실행 중이거나 결과를 열고 있다.
     busy: Arc<AtomicBool>,
+    /// 연결이 실제로 암호화됐는지.
+    transport: Transport,
 }
 
 impl Session {
     pub fn handle(&self) -> SessionHandle {
         self.handle.clone()
+    }
+
+    pub fn transport(&self) -> Transport {
+        self.transport
     }
 }
 
@@ -335,7 +343,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use dadb_core::{ConnectError, ConnectionConfig, Password, QueryError};
+    use dadb_core::{ConnectError, ConnectionConfig, Password, QueryError, TlsMode, Transport};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{RunId, Session, SessionEvent, connect};
@@ -350,6 +358,7 @@ mod tests {
             user: "postgres".into(),
             password: Password::new(password),
             database: "postgres".into(),
+            tls: TlsMode::Prefer,
         }
     }
 
@@ -372,6 +381,19 @@ mod tests {
             SessionEvent::Chunk { run, chunk } if *run == RUN => chunk.row_count(),
             other => panic!("묶음이어야 한다: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn session_keeps_connection_transport() {
+        let driver = Arc::new(FakeDriver::default());
+        let mut plain = config("pw");
+        plain.tls = TlsMode::Disable;
+
+        let (plain_session, _plain_events) = connect(driver.clone(), plain).await.unwrap();
+        let (tls_session, _tls_events) = connect(driver, config("pw")).await.unwrap();
+
+        assert_eq!(plain_session.transport(), Transport::Plain);
+        assert_eq!(tls_session.transport(), Transport::Tls);
     }
 
     #[tokio::test]

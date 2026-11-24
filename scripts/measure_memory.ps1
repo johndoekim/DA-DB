@@ -12,6 +12,8 @@
 -Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
 값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 하나 있는지 확인한다.
 없으면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+-Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결한 상태의 메모리를 잴 때는
+TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/perf_measurement.md 4절).
 
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
@@ -19,6 +21,7 @@
 .EXAMPLE
 pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -28,7 +31,9 @@ param(
   [string]$Connect = '',
   [string]$Password = '',
   # 연결을 확인할 Docker 컨테이너 이름. -Connect를 주면 필요하다.
-  [string]$Container = ''
+  [string]$Container = '',
+  # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -76,12 +81,14 @@ function Measure-Once {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   # 측정 모드로 뜨면 바로 종료하거나 측정을 돌리므로 물려받은 값이 있어도 지운다.
-  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD') {
+  foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
+    'DADB_PROBE_TLS') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Connect) {
     $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
     $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
+    $psi.Environment['DADB_PROBE_TLS'] = $Tls
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
@@ -119,7 +126,7 @@ function Get-Median($values) {
   return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
-$condition = if ($Connect) { "연결함($Connect)" } else { '연결 안 함' }
+$condition = if ($Connect) { "연결함($Connect, TLS 모드 $Tls)" } else { '연결 안 함' }
 "조건: $condition" | Out-Host
 try {
   $all = for ($i = 1; $i -le $Runs; $i++) {

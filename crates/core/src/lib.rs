@@ -10,8 +10,8 @@ mod error;
 mod result;
 mod value;
 
-pub use connection::{ConnectionConfig, Password};
-pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream};
-pub use error::{BoxError, CancelError, ConnectError, QueryError, ServerError};
+pub use connection::{ConnectionConfig, Password, TlsMode};
+pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream, Transport};
+pub use error::{BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
 pub use value::{Date, Time, Timestamp, TimestampTz, Value};

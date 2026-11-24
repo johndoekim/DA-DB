@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     CancelHandle, Connection, ConnectionConfig, Driver, Execution, Password, QueryError,
-    ResultChunk, Value,
+    ResultChunk, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
+
+pub mod tls;
 
 /// 테스트에서 한 번에 받는 행 수. 앱이 쓸 묶음 크기와 같다.
 pub const CHUNK_ROWS: usize = 1_000;
@@ -21,13 +23,25 @@ pub const CHUNK_ROWS: usize = 1_000;
 /// 상태가 바뀌기를 기다리는 최대 시간. 판정 기준(1초)보다 넉넉히 둔다.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
 
+/// 테스트에 쓰는 PostgreSQL 이미지 태그.
+pub const POSTGRES_TAG: &str = "18-alpine";
+
 /// `postgres:18-alpine` 컨테이너를 띄우고 연결 설정을 돌려준다. 컨테이너를 drop하면 지운다.
+///
+/// 이 서버는 TLS를 받지 않는다. 설정의 모드는 앱의 새 연결 기본값과 같은 `Prefer`라서, 이 설정을 쓰는
+/// 모든 테스트가 "TLS를 시도했다가 평문으로 붙는" 경로를 지난다.
 pub async fn start_postgres() -> (ContainerAsync<Postgres>, ConnectionConfig) {
     let container = Postgres::default()
-        .with_tag("18-alpine")
+        .with_tag(POSTGRES_TAG)
         .start()
         .await
         .expect("Docker가 켜져 있어야 한다: Docker Desktop을 켜고 다시 실행한다");
+    let config = config_for(&container).await;
+    (container, config)
+}
+
+/// 컨테이너에 연결할 설정. 모드는 `Prefer`다.
+pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfig {
     let host = container
         .get_host()
         .await
@@ -37,14 +51,14 @@ pub async fn start_postgres() -> (ContainerAsync<Postgres>, ConnectionConfig) {
         .get_host_port_ipv4(5432)
         .await
         .expect("5432 포트가 열려 있어야 한다");
-    let config = ConnectionConfig {
+    ConnectionConfig {
         host,
         port,
         user: "postgres".into(),
         password: Password::new("postgres"),
         database: "postgres".into(),
-    };
-    (container, config)
+        tls: TlsMode::Prefer,
+    }
 }
 
 /// 드라이버로 연결한다.

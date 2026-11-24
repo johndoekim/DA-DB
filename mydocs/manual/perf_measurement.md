@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-11-24
+last_verified: 2026-11-25
 ---
 
 # 성능 측정
@@ -33,6 +33,7 @@ last_verified: 2026-11-24
 
 **측정 모드 연결과 테스트 컨테이너**: 대기 메모리(연결한 상태), 스크롤(실제 데이터), 쿼리 취소는 앱이 PostgreSQL에 스스로 연결해서 잰다.
 - 앱은 환경변수 `DADB_PROBE_CONNECT`(`사용자@호스트:포트/DB`)와 `DADB_PROBE_PASSWORD`가 있으면 연결 입력란을 채우고 바로 연결한다. 스크립트가 `-Connect`와 `-Password`로 넣는다. 값은 출력하지 않고 결과 파일에도 쓰지 않는다.
+- TLS 모드는 `DADB_PROBE_TLS`(연결 파일의 값 `disable`, `prefer`, `require`, `verify-full`. 없으면 `disable`)로 정한다. `measure_memory.ps1`과 `check_cancel.ps1`은 `-Tls`로 넣는다(#19). 모르는 값이면 측정 연결을 하지 않는다.
 - 측정에는 테스트 컨테이너만 쓴다. 운영 DB에 붙이지 않는다(이 앱에는 아직 안전 장치가 없다).
 
 ```powershell
@@ -40,6 +41,19 @@ docker run -d --name dadb-measure -e POSTGRES_PASSWORD=<테스트 비밀번호> 
 # 측정이 끝나면
 docker rm -f dadb-measure
 ```
+
+TLS로 연결한 상태의 메모리와 취소는 TLS를 켠 컨테이너에 `-Tls require`로 붙어 잰다(#19). Debian 이미지(`postgres:18`)에 든 자체 서명 인증서(`ssl-cert-snakeoil`)를 쓴다. alpine 이미지에는 이 인증서가 없다.
+
+```powershell
+docker run -d --name dadb-measure-tls -e POSTGRES_PASSWORD=<테스트 비밀번호> -p 55433:5432 postgres:18 `
+  -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
+pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
+# 측정이 끝나면
+docker rm -f dadb-measure-tls
+```
+
+- Git Bash에서 실행하면 컨테이너 안 경로(`/etc/ssl/...`)가 Windows 경로로 바뀐다. PowerShell에서 실행하거나 `MSYS_NO_PATHCONV=1`을 앞에 붙인다.
 
 - 측정 결과 파일과 캡처는 `target/measure/`에 둔다(저장소 밖, `target`은 git에서 무시된다).
 

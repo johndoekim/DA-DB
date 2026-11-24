@@ -19,6 +19,12 @@ async-trait = "0.1"
 tokio-postgres = "0.7"
 tokio = "1"
 futures-util = "0.3"
+# TLS(#19). 암호 구현은 ring만 쓴다(aws-lc-rs는 C 빌드 도구가 필요하고 실행 파일이 커진다).
+# 공급자는 설정마다 직접 넘기고 프로세스 기본값은 건드리지 않는다.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+# OS 인증서 검증(Windows는 CertGetCertificateChain과 SSL 정책). OS가 내려받는 루트와 폐기 확인을 따른다.
+rustls-platform-verifier = "0.7"
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app의 측정용 빌드(frame-probe)에서만 켠다(#17).
 windows = "0.62"
 # 연결 목록 파일(dadb-config). serde는 이미 GPUI가 실행 파일에 넣고 있다.
@@ -33,6 +39,8 @@ windows-native-keyring-store = "1"
 tempfile = "3"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
+# 테스트용 인증서(dev 전용). 기본 기능이 ring이다.
+rcgen = "0.14"
 
 [workspace.lints.clippy]
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.

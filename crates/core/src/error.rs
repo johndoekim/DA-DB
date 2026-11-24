@@ -1,5 +1,10 @@
 //! 드라이버가 돌려주는 에러. 상황별로 나누고, 갈래는 화면이 다르게 반응해야 하는 단위로 둔다.
 
+use std::path::PathBuf;
+
+use crate::connection::TlsMode;
+use crate::value::Date;
+
 /// 드라이버 크레이트의 원인 에러를 담는 상자. core는 드라이버의 에러 타입을 모른다.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -28,6 +33,53 @@ pub enum ConnectError {
     /// 서버가 연결을 거절했다(인증 실패, DB 없음, 연결 수 초과 등).
     #[error("서버가 연결을 거절했습니다: {0}")]
     Rejected(ServerError),
+    /// TLS 연결이나 서버 인증서 검증에 실패했다.
+    #[error("TLS 연결에 실패했습니다")]
+    Tls(TlsFailure),
+}
+
+/// TLS 연결에 실패한 까닭. 화면이 사용자에게 다르게 안내해야 하는 단위로 나눈다.
+///
+/// 비밀번호는 담지 않는다. 호스트, CA 파일 경로, 인증서 이름은 공개 정보라 화면에 보여도 된다.
+#[derive(Debug)]
+pub enum TlsFailure {
+    /// TLS가 필요한 모드인데 서버가 TLS를 받지 않는다.
+    ServerRefused,
+    /// 서버 인증서를 발급한 기관을 믿을 수 없다(자체 서명 포함).
+    UnknownIssuer,
+    /// 서버 인증서의 이름이 연결한 호스트와 다르다.
+    NameMismatch {
+        /// 연결한 호스트.
+        host: String,
+        /// 인증서에 적힌 이름. 알 수 없으면 비어 있다.
+        presented: Vec<String>,
+    },
+    /// 서버 인증서의 유효 기간이 끝났다.
+    Expired {
+        /// 끝난 날(UTC). 알 수 없으면 `None`.
+        not_after: Option<Date>,
+    },
+    /// 서버 인증서의 유효 기간이 아직 시작되지 않았다.
+    NotYetValid {
+        /// 시작하는 날(UTC). 알 수 없으면 `None`.
+        not_before: Option<Date>,
+    },
+    /// 서버 인증서가 폐기되었다.
+    Revoked,
+    /// CA 인증서 파일을 읽지 못했다.
+    CaFile {
+        /// 연결 설정의 CA 파일 경로.
+        path: PathBuf,
+        /// 읽지 못한 이유.
+        reason: String,
+    },
+    /// 그 밖의 TLS 실패(핸드셰이크 실패 등).
+    Other {
+        /// 원인.
+        source: BoxError,
+        /// 연결에 쓴 모드. 화면은 평문을 이미 받아들인 모드("가능하면")에만 암호화를 끄라고 안내한다.
+        mode: TlsMode,
+    },
 }
 
 /// 쿼리를 실행하거나 결과를 받을 때의 에러.

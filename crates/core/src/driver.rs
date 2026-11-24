@@ -20,14 +20,27 @@ pub trait Driver: Send + Sync {
     ///
     /// # Errors
     ///
-    /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`].
+    /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`],
+    /// TLS 연결이나 인증서 검증에 실패하면 [`ConnectError::Tls`].
     async fn connect(&self, config: &ConnectionConfig)
     -> Result<Box<dyn Connection>, ConnectError>;
+}
+
+/// 서버와 주고받는 내용이 암호화되는지. 설정한 모드가 아니라 실제로 맺은 연결의 값이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// 암호화하지 않는다.
+    Plain,
+    /// TLS로 암호화한다.
+    Tls,
 }
 
 /// 서버와의 연결 하나.
 #[async_trait::async_trait]
 pub trait Connection: Send {
+    /// 이 연결이 실제로 암호화됐는지. "가능하면" 모드는 서버에 따라 평문이 될 수 있어서 화면에 보인다.
+    fn transport(&self) -> Transport;
+
     /// 실행 중인 쿼리를 다른 작업에서 멈출 때 쓰는 핸들. 실행하기 전에 받아 둔다.
     ///
     /// 결과 스트림이 연결을 빌리고 있는 동안에도 부를 수 있도록 연결과 따로 둔다.

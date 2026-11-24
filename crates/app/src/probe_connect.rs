@@ -3,12 +3,14 @@
 //! 연결 정보는 저장하지 않는다. 비밀번호는 환경변수에서 읽어 [`ConnectionConfig`]로만 넘기고 어디에도
 //! 기록하지 않는다. 측정에는 테스트 컨테이너만 쓴다.
 
-use dadb_core::{ConnectionConfig, Password};
+use dadb_core::{ConnectionConfig, Password, TlsMode};
 
 /// 연결 대상 `사용자@호스트:포트/DB`.
 pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
 /// 연결 비밀번호.
 pub const PROBE_PASSWORD_ENV: &str = "DADB_PROBE_PASSWORD";
+/// TLS 모드(연결 파일의 값). 없으면 암호화하지 않는다.
+pub const PROBE_TLS_ENV: &str = "DADB_PROBE_TLS";
 
 /// `사용자@호스트:포트/DB`를 읽는다. 모양이 맞지 않으면 `None`.
 pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig> {
@@ -25,12 +27,45 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
         user: user.to_owned(),
         password: Password::new(password),
         database: database.to_owned(),
+        tls: TlsMode::Disable,
     })
+}
+
+/// TLS 모드를 읽는다. 값은 연결 파일과 같다(`disable`, `prefer`, `require`, `verify-full`). 없으면
+/// `Disable`이고, 모르는 값이면 `None`이다.
+///
+/// `verify-ca`는 CA 파일이 있어야 해서 받지 않는다. `verify-full`은 OS 인증서 저장소로 검증한다.
+pub fn parse_probe_tls(text: Option<&str>) -> Option<TlsMode> {
+    match text {
+        None | Some("disable") => Some(TlsMode::Disable),
+        Some("prefer") => Some(TlsMode::Prefer),
+        Some("require") => Some(TlsMode::Require),
+        Some("verify-full") => Some(TlsMode::VerifyFull { ca_file: None }),
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_probe_target;
+    use dadb_core::TlsMode;
+
+    use super::{parse_probe_target, parse_probe_tls};
+
+    #[test]
+    fn parse_probe_tls_reads_file_values() {
+        assert_eq!(parse_probe_tls(None), Some(TlsMode::Disable));
+        assert_eq!(parse_probe_tls(Some("disable")), Some(TlsMode::Disable));
+        assert_eq!(parse_probe_tls(Some("prefer")), Some(TlsMode::Prefer));
+        assert_eq!(parse_probe_tls(Some("require")), Some(TlsMode::Require));
+        assert_eq!(
+            parse_probe_tls(Some("verify-full")),
+            Some(TlsMode::VerifyFull { ca_file: None })
+        );
+        // verify-ca는 CA 파일이 있어야 해서 받지 않는다. 모르는 값이면 측정 연결을 하지 않는다.
+        for text in ["verify-ca", "on", "", "Require"] {
+            assert_eq!(parse_probe_tls(Some(text)), None, "{text}");
+        }
+    }
 
     #[test]
     fn parse_probe_target_reads_user_host_port_db() {

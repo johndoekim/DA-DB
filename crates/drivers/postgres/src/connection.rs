@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ColumnInfo, Connection, Execution, QueryError, ResultChunk,
-    ResultStream,
+    ResultStream, Transport,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, RowStream};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::PgCancelHandle;
 use crate::decode::{Decoder, decoder_for};
@@ -24,17 +25,26 @@ const PREALLOC_MAX_ROWS: usize = 10_000;
 pub(crate) struct PgConnection {
     client: Client,
     cancel: Arc<PgCancelHandle>,
+    transport: Transport,
 }
 
 impl PgConnection {
-    pub(crate) fn new(client: Client) -> Self {
-        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token()));
-        Self { client, cancel }
+    pub(crate) fn new(client: Client, tls: MakeRustlsConnect, transport: Transport) -> Self {
+        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls));
+        Self {
+            client,
+            cancel,
+            transport,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl Connection for PgConnection {
+    fn transport(&self) -> Transport {
+        self.transport
+    }
+
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
     }

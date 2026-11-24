@@ -9,19 +9,24 @@ use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
-    build_profile, secret_change,
+    TlsKind, build_profile, secret_change,
 };
 use dadb_core::Password;
+use dadb_core::TlsMode;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
+    div, px,
 };
 
 const DEFAULT_HOST: &str = "localhost";
@@ -32,13 +37,18 @@ const DEFAULT_DATABASE: &str = "postgres";
 const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
 const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
 
+/// TLS 모드 선택 상자의 상태. 항목은 [`TlsKind::ALL`]의 이름이다.
+type TlsSelect = SelectState<SearchableVec<&'static str>>;
+
 /// 편집 폼의 입력란. 테스트가 값을 채울 때 쓴다.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub enum FormField {
     Name,
+    Host,
     Port,
     Password,
+    CaFile,
 }
 
 /// 연결 편집 폼(대화상자 내용).
@@ -53,7 +63,13 @@ pub struct ConnectionForm {
     keychain_supported: bool,
     /// 편집이면 원래 비밀번호 저장 방식, 새 연결이면 `None`.
     previous: Option<PasswordStorage>,
+    tls_select: Entity<TlsSelect>,
+    /// 고른 TLS 모드의 종류. 선택 상자의 값과 같다.
+    tls: TlsKind,
+    /// CA 파일 경로. 검증 모드가 아니면 쓸 수 없지만 친 값은 지우지 않는다(모드를 다시 바꿀 때 남는다).
+    ca_file: Entity<InputState>,
     error: Option<FieldError>,
+    _tls_events: Subscription,
 }
 
 fn input(
@@ -88,6 +104,34 @@ impl ConnectionForm {
         let text = |value: Option<&str>, default: &'static str| value.unwrap_or(default).to_owned();
         let hint = (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT);
         let save_password = keychain_supported && previous != Some(PasswordStorage::Ask);
+        let tls = profile.map_or(TlsKind::NEW_CONNECTION, |p| TlsKind::of(&p.tls));
+        let tls_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(TlsKind::ALL.map(TlsKind::label).to_vec()),
+                Some(IndexPath::new(tls_index(tls))),
+                window,
+                cx,
+            )
+        });
+        let tls_events = cx.subscribe_in(
+            &tls_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else {
+                    return;
+                };
+                if let Some(kind) = TlsKind::ALL.into_iter().find(|kind| kind.label() == *label) {
+                    this.apply_tls(kind, window, cx);
+                }
+            },
+        );
+        let ca_file = input(
+            &profile.map_or_else(String::new, |p| ca_file_text(&p.tls)),
+            false,
+            None,
+            window,
+            cx,
+        );
         let form = Self {
             name: input(
                 &text(profile.map(|p| p.name.as_str()), ""),
@@ -128,9 +172,14 @@ impl ConnectionForm {
             save_password,
             keychain_supported,
             previous,
+            tls_select,
+            tls,
+            ca_file,
             error: None,
+            _tls_events: tls_events,
         };
         form.apply_save_password(cx);
+        form.apply_ca_file_state(window, cx);
         form
     }
 
@@ -148,6 +197,8 @@ impl ConnectionForm {
             } else {
                 PasswordStorage::Ask
             },
+            tls: self.tls,
+            ca_file: value(&self.ca_file),
         }
     }
 
@@ -173,6 +224,71 @@ impl ConnectionForm {
             .update(cx, |state, cx| state.set_disabled(disabled, cx));
     }
 
+    /// 고른 TLS 모드를 적용한다. 검증 모드에서만 CA 파일 칸을 쓸 수 있다.
+    fn apply_tls(&mut self, kind: TlsKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.tls = kind;
+        self.apply_ca_file_state(window, cx);
+        cx.notify();
+    }
+
+    fn apply_ca_file_state(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.tls;
+        self.ca_file.update(cx, |state, cx| {
+            state.set_disabled(!kind.uses_ca_file(), cx);
+            state.set_placeholder(ca_file_hint(kind), window, cx);
+        });
+    }
+
+    /// OS 파일 선택 창으로 CA 파일을 고른다. 고르면 입력란에 경로를 넣는다.
+    fn browse_ca_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let ca_file = self.ca_file.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let value = SharedString::from(path.display().to_string());
+            cx.update(|window, cx| {
+                ca_file.update(cx, |state, cx| state.set_value(value, window, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub fn set_tls(&mut self, kind: TlsKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.tls_select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(tls_index(kind))), window, cx);
+        });
+        self.apply_tls(kind, window, cx);
+    }
+
+    /// 선택 상자에 보이는 모드.
+    #[cfg(test)]
+    pub fn selected_tls(&self, cx: &App) -> Option<TlsKind> {
+        let label = *self.tls_select.read(cx).selected_value()?;
+        TlsKind::ALL.into_iter().find(|kind| kind.label() == label)
+    }
+
+    #[cfg(test)]
+    pub fn password_enabled(&self, cx: &App) -> bool {
+        !self.password.read(cx).presentation().is_disabled()
+    }
+
+    #[cfg(test)]
+    pub fn ca_file_enabled(&self, cx: &App) -> bool {
+        !self.ca_file.read(cx).presentation().is_disabled()
+    }
+
     /// 연결 이름 입력란에 포커스를 준다. 대화상자를 연 직후 부른다.
     pub fn focus_name(&self, window: &mut Window, cx: &mut App) {
         self.name.update(cx, |state, cx| state.focus(window, cx));
@@ -188,8 +304,10 @@ impl ConnectionForm {
         for (field, value) in values {
             let state = match field {
                 FormField::Name => &self.name,
+                FormField::Host => &self.host,
                 FormField::Port => &self.port,
                 FormField::Password => &self.password,
+                FormField::CaFile => &self.ca_file,
             };
             let value = SharedString::from((*value).to_owned());
             state.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -213,7 +331,47 @@ impl ConnectionForm {
     }
 }
 
-fn field(label: &'static str, id: &'static str, state: &Entity<InputState>) -> impl IntoElement {
+/// 선택 상자에서 `kind`의 자리.
+fn tls_index(kind: TlsKind) -> usize {
+    TlsKind::ALL
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .expect("TlsKind::ALL에는 모든 종류가 있다")
+}
+
+/// CA 파일 입력란의 안내. 검증 모드가 아니면 쓸 수 없는 칸이라 안내도 없다.
+fn ca_file_hint(kind: TlsKind) -> &'static str {
+    match kind {
+        TlsKind::VerifyCa => "CA 파일(PEM)이 필요하다",
+        TlsKind::VerifyFull => "비우면 OS 인증서 저장소로 검증한다",
+        TlsKind::Disable | TlsKind::Prefer | TlsKind::Require => "",
+    }
+}
+
+/// 모드에 든 CA 파일 경로. 없으면 빈 문자열이다.
+fn ca_file_text(mode: &TlsMode) -> String {
+    match mode {
+        TlsMode::VerifyCa { ca_file }
+        | TlsMode::VerifyFull {
+            ca_file: Some(ca_file),
+        } => ca_file.display().to_string(),
+        TlsMode::Disable
+        | TlsMode::Prefer
+        | TlsMode::Require
+        | TlsMode::VerifyFull { ca_file: None } => String::new(),
+    }
+}
+
+/// 이름표와 입력란 한 줄.
+///
+/// 쓸 수 있는지는 입력란 요소에 넘긴다. GPUI Kit의 `Input`은 그릴 때마다 요소의 `disabled` 값을 상태에
+/// 덮어쓰므로, 상태의 `set_disabled`만으로는 다음 그리기에서 풀린다.
+fn field(
+    label: &'static str,
+    id: &'static str,
+    state: &Entity<InputState>,
+    disabled: bool,
+) -> impl IntoElement {
     h_flex()
         .gap_2()
         .items_center()
@@ -222,7 +380,7 @@ fn field(label: &'static str, id: &'static str, state: &Entity<InputState>) -> i
             div()
                 .id(id)
                 .flex_1()
-                .child(Input::new(state).aria_label(label)),
+                .child(Input::new(state).aria_label(label).disabled(disabled)),
         )
 }
 
@@ -239,15 +397,16 @@ impl Render for ConnectionForm {
             }));
         v_flex()
             .gap_2()
-            .child(field("연결 이름", "conn-form-name", &self.name))
+            .child(field("연결 이름", "conn-form-name", &self.name, false))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(field("호스트", "conn-form-host", &self.host)),
-                    )
+                    .child(div().flex_1().child(field(
+                        "호스트",
+                        "conn-form-host",
+                        &self.host,
+                        false,
+                    )))
                     .child(
                         h_flex().gap_2().items_center().child("포트").child(
                             div()
@@ -257,8 +416,13 @@ impl Render for ConnectionForm {
                         ),
                     ),
             )
-            .child(field("사용자", "conn-form-user", &self.user))
-            .child(field("비밀번호", "conn-form-password", &self.password))
+            .child(field("사용자", "conn-form-user", &self.user, false))
+            .child(field(
+                "비밀번호",
+                "conn-form-password",
+                &self.password,
+                !self.save_password,
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -268,7 +432,46 @@ impl Render for ConnectionForm {
                         row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
                     }),
             )
-            .child(field("DB", "conn-form-database", &self.database))
+            .child(field("DB", "conn-form-database", &self.database, false))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(70.)).flex_none().child("TLS"))
+                    .child(
+                        div().flex_1().child(
+                            Select::new(&self.tls_select)
+                                .id("conn-form-tls")
+                                .accessibility_label("TLS"),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex().pl(px(78.)).child(
+                    Label::new(self.tls.description())
+                        .id("conn-form-tls-help")
+                        .text_color(muted),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(field(
+                        "CA 파일",
+                        "conn-form-ca-file",
+                        &self.ca_file,
+                        !self.tls.uses_ca_file(),
+                    )))
+                    .child(
+                        Button::new("conn-form-ca-browse")
+                            .label("찾아보기…")
+                            .disabled(!self.tls.uses_ca_file())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_ca_file(window, cx);
+                            })),
+                    ),
+            )
             .when_some(self.error, |form, error| {
                 form.child(
                     Label::new(error.text())
@@ -307,7 +510,7 @@ pub fn open_connection_dialog(
         let on_save = Rc::clone(&on_save);
         dialog
             .title(title)
-            .w(px(480.))
+            .w(px(540.))
             .child(content.clone())
             .footer(
                 DialogFooter::new()
@@ -384,7 +587,12 @@ impl Render for PasswordPrompt {
         let danger = cx.theme().danger;
         v_flex()
             .gap_2()
-            .child(field("비밀번호", "conn-prompt-password", &self.password))
+            .child(field(
+                "비밀번호",
+                "conn-prompt-password",
+                &self.password,
+                false,
+            ))
             .when_some(self.reason.clone(), |prompt, reason| {
                 prompt.child(
                     Label::new(reason)

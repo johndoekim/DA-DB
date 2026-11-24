@@ -7,9 +7,12 @@
 release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
 입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
 
-대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB. 비밀번호 입력란은 한글 조합을
-받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에 확인한다.
-버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
+대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB, CA 파일. 비밀번호 입력란은
+한글 조합을 받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에
+확인한다. 버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
+CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 열면 TLS 선택 상자를 펼쳐 키보드(아래 화살표 3번, Enter)로
+"인증서 검증(전체)"를 고른다. 펼친 목록의 항목은 UI Automation에 보이지 않는다. 경로에는
+사용자 폴더 이름처럼 한글이 들어갈 수 있다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다. C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -41,10 +44,10 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB')
+  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB', 'CA 파일')
 )
 # 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
-$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB')
+$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB', 'CA 파일')
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -100,7 +103,7 @@ public static class Keys {
 }
 '@
 
-$VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19
+$VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19; DOWN = 0x28
   A = 0x41; COMMA = 0xBC; SEMICOLON = 0xBA; QUOTE = 0xDE; DIGIT1 = 0x31 }
 
 function Wait-Idle {
@@ -194,17 +197,53 @@ function Open-ConnectionDialog {
     Start-Sleep -Milliseconds 200
   }
   if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) { throw '키체인 저장을 끄지 못했다' }
+  # CA 파일 칸은 검증 모드에서만 쓸 수 있다. 선택 상자를 열고 "인증서 검증(전체)"를 고른다. 펼친 목록의 항목은
+  # UI Automation에 보이지 않아서 키보드로 고른다(새 연결은 "가능하면"에서 시작: 필수 → CA만 → 전체).
+  $tls = Find-Named 'TLS'
+  if (-not $tls) { throw 'TLS 선택 상자를 찾지 못했다' }
+  Invoke-Element $tls
+  foreach ($step in 1..3) { Send-Vk $VK.DOWN }
+  Send-Vk $VK.RETURN
+  Start-Sleep -Milliseconds 300
+  $chosen = $tls.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+  if ($chosen -ne '인증서 검증(전체)') { throw "TLS 모드를 '인증서 검증(전체)'로 바꾸지 못했다: '$chosen'" }
+  $deadline = (Get-Date).AddSeconds(3)
+  while (-not (Find-Named 'CA 파일').Current.IsEnabled) {
+    if ((Get-Date) -gt $deadline) { throw 'TLS 모드를 바꿨지만 CA 파일 칸을 쓸 수 없다' }
+    Start-Sleep -Milliseconds 150
+  }
+}
+
+# 요소를 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 가운데를 마우스로 누른다.
+function Invoke-Element($element) {
+  $pattern = $null
+  Assert-Front
+  if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    $pattern.Invoke()
+  }
+  else {
+    $rect = $element.Current.BoundingRectangle
+    [void][Keys]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+    [Keys]::LeftClick()
+  }
+  Start-Sleep -Milliseconds 300
+}
+
+function Invoke-Named([string]$name) {
+  $element = Find-Named $name
+  if (-not $element) { throw "찾지 못했다: $name" }
+  Invoke-Element $element
 }
 
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
-$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB' = 'database' }
+$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB' = 'database'; 'CA 파일' = 'tls_ca_file' }
 
-# 임시 연결 파일에서 `key = "value"` 줄 수를 센다.
+# 임시 연결 파일에서 `key = "value"`(또는 홑따옴표) 줄 수를 센다.
 function Measure-Saved([string]$key, [string]$value) {
   $path = Join-Path $configDir 'connections.toml'
   if (-not (Test-Path $path)) { return 0 }
   $text = Get-Content $path -Raw -Encoding utf8
-  ([regex]::Matches($text, "(?m)^$key = `"$([regex]::Escape($value))`"$")).Count
+  ([regex]::Matches($text, "(?m)^$key = [`"']$([regex]::Escape($value))[`"']$")).Count
 }
 
 # 대화상자의 C3. 대화상자에서 Enter는 저장이다(한국어 IME는 조합을 확정하면서 Enter도 넘긴다).
@@ -276,7 +315,8 @@ function Invoke-Case([string]$target, [string]$case, [scriptblock]$keys, [script
 Wait-Idle
 $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
 $psi.UseShellExecute = $false
-foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD') {
+foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
+  'DADB_PROBE_TLS') {
   $psi.Environment.Remove($name) | Out-Null
 }
 # 사용자의 연결 목록 대신 빈 임시 폴더를 쓴다.

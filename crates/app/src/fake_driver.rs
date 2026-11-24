@@ -10,14 +10,16 @@
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //!
-//! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함.
+//! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함, 호스트가
+//! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
+//! 연결한 것으로 본다.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dadb_core::{
     CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, ServerError,
+    Execution, QueryError, ResultChunk, ResultStream, ServerError, TlsFailure, TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -30,6 +32,8 @@ pub struct FakeState {
     pub connects: AtomicUsize,
     /// 취소를 요청받은 횟수.
     pub cancels: AtomicUsize,
+    /// 마지막 연결 시도의 TLS 모드.
+    pub last_tls: Mutex<Option<TlsMode>>,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -50,8 +54,16 @@ impl Driver for FakeDriver {
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
         self.state.connects.fetch_add(1, Ordering::SeqCst);
+        *self
+            .state
+            .last_tls
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.tls.clone());
         if config.host == "unreachable" {
             return Err(ConnectError::Unreachable("fake unreachable".into()));
+        }
+        if config.host == "tls-untrusted" {
+            return Err(ConnectError::Tls(TlsFailure::UnknownIssuer));
         }
         if config.password.expose().starts_with("wrong") {
             return Err(ConnectError::Rejected(server_error(
@@ -65,16 +77,26 @@ impl Driver for FakeDriver {
         }
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
+            transport: match config.tls {
+                TlsMode::Disable => Transport::Plain,
+                _ => Transport::Tls,
+            },
         }))
     }
 }
 
 struct FakeConnection {
     state: Arc<FakeState>,
+    /// 모드가 `Disable`이면 평문, 아니면 TLS로 연결한 것으로 본다.
+    transport: Transport,
 }
 
 #[async_trait::async_trait]
 impl Connection for FakeConnection {
+    fn transport(&self) -> Transport {
+        self.transport
+    }
+
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::new(FakeCancel {
             state: Arc::clone(&self.state),
