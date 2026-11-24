@@ -125,6 +125,8 @@ pub struct ProfileInput {
 pub enum FieldError {
     /// 호스트가 비었다.
     EmptyHost,
+    /// 호스트에 접속 주소(`…://`)나 계정(`…@`)이 들어 있다.
+    BadHost,
     /// 포트가 1~65535 숫자가 아니다.
     BadPort,
 }
@@ -135,6 +137,7 @@ impl FieldError {
     pub fn text(self) -> &'static str {
         match self {
             Self::EmptyHost => "호스트를 입력한다",
+            Self::BadHost => "호스트에는 주소만 쓴다(사용자, 비밀번호, '://' 없이)",
             Self::BadPort => "포트는 1~65535 숫자다",
         }
     }
@@ -142,9 +145,12 @@ impl FieldError {
 
 /// 입력값으로 프로필을 만든다. 이름, 호스트, 포트, 사용자, DB의 앞뒤 공백은 지운다.
 ///
+/// 호스트에 접속 주소(`postgres://사용자:비밀번호@호스트`)를 붙여 넣으면 비밀번호가 파일과 목록에 평문으로
+/// 남으므로 `@`와 `://`를 받지 않는다. 호스트 이름과 IP 주소에는 둘 다 없다. 유닉스 소켓 경로(`/…`)는 받는다.
+///
 /// # Errors
 ///
-/// 호스트가 비었거나 포트가 1~65535 숫자가 아니면 [`FieldError`].
+/// 호스트가 비었거나 접속 주소·계정이 들어 있거나, 포트가 1~65535 숫자가 아니면 [`FieldError`].
 pub fn build_profile(
     id: ConnectionId,
     driver: &str,
@@ -153,6 +159,9 @@ pub fn build_profile(
     let host = input.host.trim();
     if host.is_empty() {
         return Err(FieldError::EmptyHost);
+    }
+    if host.contains('@') || host.contains("://") {
+        return Err(FieldError::BadHost);
     }
     let port = input
         .port
@@ -265,6 +274,24 @@ mod tests {
         );
         assert_eq!(profile.driver, "postgres");
         assert_eq!(profile.password, PasswordStorage::Keychain);
+    }
+
+    /// 접속 주소(`postgres://사용자:비밀번호@호스트`)를 호스트 칸에 붙여 넣으면 비밀번호가 파일과 목록에
+    /// 평문으로 남는다. 호스트에는 주소만 받는다.
+    #[test]
+    fn host_with_credentials_or_scheme_is_refused() {
+        let build = |host| build_profile(ConnectionId(1), "postgres", &input(host, "5432"));
+
+        for host in [
+            "postgres://u:s3cr3t@db.example.com",
+            "u:s3cr3t@db.example.com",
+            "postgresql://db.example.com",
+        ] {
+            assert_eq!(build(host).unwrap_err(), FieldError::BadHost, "{host}");
+        }
+        for host in ["db.example.com", "10.0.0.5", "::1", "/var/run/postgresql"] {
+            assert!(build(host).is_ok(), "{host}");
+        }
     }
 
     #[test]

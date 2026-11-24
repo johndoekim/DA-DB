@@ -81,8 +81,17 @@ pub fn default_config_dir() -> Option<PathBuf> {
 ///
 /// 문법 오류, 버전이 없거나 이 앱보다 높음, 모르는 칸, 겹치는 id이면 [`LoadError`].
 pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError> {
-    let table: toml::Table =
-        toml::from_str(text).map_err(|err| LoadError::Syntax(err.to_string()))?;
+    // 오류 문구는 화면에 그대로 보인다. `Display`는 틀린 줄의 원문을 함께 보여 주므로, 사용자가 칸에
+    // 직접 쓴 비밀번호가 나올 수 있다. 원문 없이 설명과 줄 번호만 쓴다.
+    let table: toml::Table = toml::from_str(text).map_err(|err: toml::de::Error| {
+        let line = err
+            .span()
+            .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+        LoadError::Syntax(match line {
+            Some(line) => format!("{}번째 줄: {}", line, err.message().trim()),
+            None => err.message().trim().to_owned(),
+        })
+    })?;
     match table.get("version") {
         None => return Err(LoadError::Format("version이 없다".into())),
         Some(toml::Value::Integer(found)) if *found > i64::from(FORMAT_VERSION) => {
@@ -94,6 +103,7 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
         Some(toml::Value::Integer(_)) => {}
         Some(_) => return Err(LoadError::Format("version은 정수다".into())),
     }
+    check_password_fields(&table)?;
     let file: ConnectionsFile = toml::Value::Table(table)
         .try_into()
         .map_err(|err: toml::de::Error| LoadError::Format(err.to_string()))?;
@@ -105,6 +115,30 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
         )));
     }
     Ok(file.connections)
+}
+
+/// `password` 칸은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른 값이면 그 값을 담지 않은 문구로
+/// 거른다. 사용자가 비밀번호를 직접 써 넣은 경우 serde 오류("unknown variant `…`")가 그 값을 화면에
+/// 보이기 때문이다.
+fn check_password_fields(table: &toml::Table) -> Result<(), LoadError> {
+    let Some(toml::Value::Array(connections)) = table.get("connections") else {
+        return Ok(());
+    };
+    for (index, connection) in connections.iter().enumerate() {
+        let password = connection.as_table().and_then(|c| c.get("password"));
+        let valid = match password {
+            None => true,
+            Some(toml::Value::String(value)) => value == "keychain" || value == "ask",
+            Some(_) => false,
+        };
+        if !valid {
+            return Err(LoadError::Format(format!(
+                "{}번째 연결의 password는 \"keychain\" 또는 \"ask\"만 쓴다. 비밀번호 자체는 이 파일에 두지 않는다",
+                index + 1
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 연결 목록을 파일 내용으로 만든다.
@@ -338,6 +372,29 @@ password = "keychain"
 
         assert!(result.is_err());
         assert_eq!(load_connections(dir.path()).unwrap(), first);
+    }
+
+    /// 사용자가 `password` 칸에 비밀번호를 직접 쓰면 그 값이 오류 문구에 나오지 않는다. 오류 문구는
+    /// 패널에 그대로 보인다.
+    #[test]
+    fn password_written_in_file_is_not_echoed_in_errors() {
+        let cases = [
+            ("s3cr3t-in-file", r#"password = "s3cr3t-in-file""#),
+            ("98765432", "password = 98765432"),
+            ("s3cr3t-bare", "password = s3cr3t-bare"),
+            (
+                "s3cr3t-in-table",
+                r#"password = { value = "s3cr3t-in-table" }"#,
+            ),
+        ];
+        for (secret, line) in cases {
+            let text = ONE_PROFILE.replace(r#"password = "keychain""#, line);
+
+            let err = parse_connections(&text).unwrap_err();
+
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(secret), "{line}: {shown}");
+        }
     }
 
     /// 측정 스크립트의 예시 연결 파일이 지금 형식으로 읽힌다. 형식 버전을 올리면 이 파일도 고친다.

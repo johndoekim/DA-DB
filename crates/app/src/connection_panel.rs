@@ -117,6 +117,15 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// `id`가 지금 연결됐거나 연결 중인 항목인지.
+    fn is_live(&self, id: ConnectionId) -> bool {
+        self.active == Some(id)
+            && matches!(
+                self.status,
+                ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
+            )
+    }
+
     fn knows_driver(&self, driver: &str) -> bool {
         self.driver_ids.contains(&driver)
     }
@@ -175,7 +184,10 @@ impl ConnectionPanel {
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             this.selected = Some(id);
                             cx.notify();
-                            if event.click_count() >= 2 && known {
+                            // 이미 연결(또는 연결 중)인 항목은 두 번 클릭으로 다시 연결하지 않는다. 다시
+                            // 연결하면 실행 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다.
+                            // 일부러 다시 연결할 때는 연결 버튼을 쓴다.
+                            if event.click_count() >= 2 && known && !this.is_live(id) {
                                 cx.emit(PanelEvent::Connect(id));
                             }
                         }))

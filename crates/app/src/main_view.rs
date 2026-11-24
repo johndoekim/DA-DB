@@ -674,8 +674,8 @@ mod tests {
         click(cx, handle, ("conn-item", index));
     }
 
-    /// 첫 저장된 연결(없으면 만든다)의 키체인 비밀번호를 `password`로 바꾸고, 목록에서 두 번 클릭해
-    /// 연결 시도가 끝날 때까지 돌린다.
+    /// 첫 저장된 연결(없으면 만든다)의 키체인 비밀번호를 `password`로 바꾸고, 목록에서 고른 뒤 연결
+    /// 버튼을 눌러 연결 시도가 끝날 때까지 돌린다. 이미 연결된 항목이면 다시 연결한다.
     fn connect_with(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
@@ -704,7 +704,8 @@ mod tests {
         wait_saved(cx, view);
         let before = state.connects.load(Ordering::SeqCst);
         cx.update_window(handle, |_, window, cx| {
-            window.double_click(("conn-item", 0usize), cx);
+            window.click(("conn-item", 0usize), cx);
+            window.click("conn-connect", cx);
         })
         .unwrap();
         settle(cx, |cx| {
@@ -1778,6 +1779,27 @@ mod tests {
             Some(b)
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// 이미 연결된 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지
+    /// 않은 트랜잭션이 확인 없이 사라진다. 일부러 다시 연결할 때는 연결 버튼을 쓴다.
+    #[gpui_kit::test]
+    fn double_clicking_connected_item_keeps_session(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        double_click(cx, handle, 0);
+        let_settle(cx);
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected {
+                name: "로컬 PG".into()
+            }
+        );
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
     /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 누르면 앞 요청은 버린다. 묻는 동안 앞 연결이
