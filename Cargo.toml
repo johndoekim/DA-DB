@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/app", "crates/core", "crates/drivers/postgres", "crates/drivers/registry"]
+members = ["crates/app", "crates/config", "crates/core", "crates/drivers/postgres", "crates/drivers/registry"]
 resolver = "3"
 
 [workspace.package]
@@ -21,6 +21,16 @@ tokio = "1"
 futures-util = "0.3"
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app의 측정용 빌드(frame-probe)에서만 켠다(#17).
 windows = "0.62"
+# 연결 목록 파일(dadb-config). serde는 이미 GPUI가 실행 파일에 넣고 있다.
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+# OS 설정 폴더(Windows는 알려진 폴더 API).
+dirs = "6"
+# OS 키체인. keyring 묶음 크레이트 대신 공통 크레이트와 OS별 저장소를 직접 쓴다(#18 수행계획서 4.3절).
+keyring-core = "1"
+windows-native-keyring-store = "1"
+# 테스트용 임시 폴더(dev 전용).
+tempfile = "3"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 

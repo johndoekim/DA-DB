@@ -7,12 +7,19 @@
 release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
 입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
 
-대상 입력란(접근성 이름): SQL 에디터, 호스트, 사용자, DB. 비밀번호 입력란은 한글 조합을 받지 않는 것이 정상이라 뺀다.
+대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB. 비밀번호 입력란은 한글 조합을
+받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에 확인한다.
+버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
+
+앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
+저장"을 끈다. C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
+지우고 실패로 센다.
 
 케이스(Task #6 2단계 보고서 3.3절과 같다. C9는 Task #9에서 더했다)
   C1 gks → 캡처 → r → 캡처 → mf → 스페이스            기대: '한글 '
   C2 gksrmf 스페이스 dlqfur 스페이스                     기대: '한글 입력 '
-  C3 gksrmf 엔터                                          기대: 에디터 '한글' + 줄바꿈, 한 줄 입력란 '한글'
+  C3 gksrmf 엔터                                          기대: 에디터 '한글' + 줄바꿈. 대화상자 입력란은 Enter가 저장이라
+                                                          저장된 칸 값이 '한글'(마지막 글자가 사라지지 않음). 다시 연다
   C4~C6 gksrmf 뒤 , ; '                                  기대: '한글,' '한글;' "한글'"
   C7 영문·한글을 한/영 키로 6번 오가며                   기대: "SELECT '한글 입력 테스트', 이름 FROM 사용자;"
   C8 gks → 한자 키 → 캡처 → 1                           기대: 한자 한 글자
@@ -34,8 +41,10 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '호스트', '사용자', 'DB')
+  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB')
 )
+# 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
+$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB')
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -60,6 +69,10 @@ public static class Keys {
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
+    // 지금 커서 자리에서 왼쪽 단추를 한 번 누른다.
+    public static void LeftClick() { mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
@@ -139,6 +152,80 @@ function Find-Named([string]$name) {
   $script:root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
 }
 
+# 연결 패널의 "+ 새 연결"을 눌러 새 연결 대화상자를 연다. 이미 열려 있으면 그대로 둔다.
+function Open-ConnectionDialog {
+  if (Find-Named '연결 이름') { return }
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    $button = Find-Named '+ 새 연결'
+    if ($button -and $button.Current.IsEnabled) { break }
+    if ((Get-Date) -gt $deadline) { throw "'+ 새 연결' 버튼을 찾지 못했거나 누를 수 없다" }
+    Start-Sleep -Milliseconds 200
+  } while ($true)
+  $pattern = $null
+  if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    Assert-Front
+    $pattern.Invoke()
+    $script:dialogOpenedBy = 'UI Automation Invoke'
+  }
+  else {
+    $rect = $button.Current.BoundingRectangle
+    Assert-Front
+    [void][Keys]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+    [Keys]::LeftClick()
+    $script:dialogOpenedBy = '마우스 클릭'
+  }
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not (Find-Named '연결 이름')) {
+    if ((Get-Date) -gt $deadline) { throw '새 연결 대화상자가 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  "새 연결 대화상자를 열었다($($script:dialogOpenedBy))" | Out-Host
+  $script:report += "대화상자 열기: $($script:dialogOpenedBy)"
+  # C3의 Enter는 저장이다. 키체인을 끄고 저장하게 해서 사용자의 실제 키체인에 항목을 만들지 않는다.
+  $checkbox = Find-Named '비밀번호를 키체인에 저장'
+  $toggle = $null
+  if (-not $checkbox -or -not $checkbox.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+    throw "'비밀번호를 키체인에 저장' 체크 상자를 찾지 못했다"
+  }
+  if ($toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) {
+    Assert-Front
+    $toggle.Toggle()
+    Start-Sleep -Milliseconds 200
+  }
+  if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) { throw '키체인 저장을 끄지 못했다' }
+}
+
+# 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
+$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB' = 'database' }
+
+# 임시 연결 파일에서 `key = "value"` 줄 수를 센다.
+function Measure-Saved([string]$key, [string]$value) {
+  $path = Join-Path $configDir 'connections.toml'
+  if (-not (Test-Path $path)) { return 0 }
+  $text = Get-Content $path -Raw -Encoding utf8
+  ([regex]::Matches($text, "(?m)^$key = `"$([regex]::Escape($value))`"$")).Count
+}
+
+# 대화상자의 C3. 대화상자에서 Enter는 저장이다(한국어 IME는 조합을 확정하면서 Enter도 넘긴다).
+# 마지막 글자가 사라지지 않았는지는 저장된 값으로 본다. 대화상자가 닫히므로 다시 연다.
+function Invoke-DialogEnterCase([string]$target) {
+  $key = $FieldKeys[$target]
+  $before = Measure-Saved $key '한글'
+  $element = Find-Named $target
+  if (-not $element) { throw "입력란을 찾지 못했다: $target" }
+  Clear-Target $element
+  Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
+  $deadline = (Get-Date).AddSeconds(3)
+  while ((Measure-Saved $key '한글') -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+  $ok = (Measure-Saved $key '한글') -gt $before
+  $line = "{0} C3: {1} (Enter로 저장, {2} = '한글')" -f $target, $(if ($ok) { '통과' } else { '실패' }), $key
+  $line | Out-Host
+  $script:report += $line
+  if (-not $ok) { $script:failed++ }
+  Open-ConnectionDialog
+}
+
 function Get-Value($element) {
   $pattern = $null
   if ($element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { return $pattern.Current.Value }
@@ -192,6 +279,10 @@ $psi.UseShellExecute = $false
 foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD') {
   $psi.Environment.Remove($name) | Out-Null
 }
+# 사용자의 연결 목록 대신 빈 임시 폴더를 쓴다.
+$configDir = Join-Path $outDir 'config'
+New-Item -ItemType Directory -Force $configDir | Out-Null
+$psi.Environment['DADB_CONFIG_DIR'] = $configDir
 $proc = [Diagnostics.Process]::Start($psi)
 $script:report = @()
 $script:failed = 0
@@ -209,8 +300,11 @@ try {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   "IME 모드(시작): $([Keys]::ImeMode($script:hwnd))" | Out-Host
 
-  foreach ($target in $Targets) {
+  # 대화상자가 열리면 뒤의 에디터를 가리므로 에디터를 먼저 확인한다.
+  $ordered = @($Targets | Where-Object { $DialogFields -notcontains $_ }) + @($Targets | Where-Object { $DialogFields -contains $_ })
+  foreach ($target in $ordered) {
     $isEditor = $target -eq 'SQL 에디터'
+    if ($DialogFields -contains $target) { Open-ConnectionDialog }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
       Send-Text 'gks'; [void](Save-Capture "$target-C1-gks")
@@ -218,8 +312,13 @@ try {
       Send-Text 'mf'; Send-Vk $VK.SPACE
     } { param($v) $v -eq '한글 ' }
     Invoke-Case $target 'C2' { Set-Hangul $true; Send-Text 'gksrmf dlqfur ' } { param($v) $v -eq '한글 입력 ' }
-    Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
-      param($v) if ($isEditor) { $v -replace "`r", '' -eq "한글`n" } else { $v -eq '한글' }
+    if ($DialogFields -contains $target) {
+      Invoke-DialogEnterCase $target
+    }
+    else {
+      Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
+        param($v) if ($isEditor) { $v -replace "`r", '' -eq "한글`n" } else { $v -eq '한글' }
+      }
     }
     Invoke-Case $target 'C4' { Set-Hangul $true; Send-Text 'gksrmf,' } { param($v) $v -eq '한글,' }
     Invoke-Case $target 'C5' { Set-Hangul $true; Send-Text 'gksrmf;' } { param($v) $v -eq '한글;' }
@@ -247,6 +346,22 @@ try {
 }
 finally {
   if (-not $proc.HasExited) { $proc.Kill() }
+}
+# C3가 저장한 연결은 키체인을 끄고 저장했다. 그래도 키체인 항목이 생겼으면 지우고 실패로 센다.
+$savedPath = Join-Path $configDir 'connections.toml'
+if (Test-Path $savedPath) {
+  $ids = [regex]::Matches((Get-Content $savedPath -Raw -Encoding utf8), '(?m)^id = "(\d+)"$') | ForEach-Object { $_.Groups[1].Value }
+  $listed = cmdkey /list | Out-String
+  foreach ($id in $ids) {
+    $target = "connection/$id/password.DA-DB"
+    if ($listed.Contains($target)) {
+      cmdkey "/delete:$target" | Out-Null
+      $line = "키체인: 실패(확인 중 만든 항목을 지웠다: $target)"
+      $line | Out-Host
+      $script:report += $line
+      $script:failed++
+    }
+  }
 }
 $script:report | Set-Content (Join-Path $outDir 'result.txt') -Encoding utf8
 ''

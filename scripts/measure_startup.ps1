@@ -9,6 +9,9 @@
 띄우기 직전 시각과의 차이가 그 회의 콜드 스타트다. 버리는 회(Warmup) 뒤 Runs회를 재서 중앙값으로 판정한다.
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
+앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
+(DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
+
 .EXAMPLE
 pwsh scripts/measure_startup.ps1
 pwsh scripts/measure_startup.ps1 -Runs 20
@@ -25,11 +28,18 @@ $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 
+# 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
+$configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
+New-Item -ItemType Directory $configDir | Out-Null
+$fixture = Join-Path $PSScriptRoot 'fixtures/measure_connections.toml'
+
 function Measure-Once([int]$index) {
   $readyFile = Join-Path ([IO.Path]::GetTempPath()) "dadb_ready_$([guid]::NewGuid()).txt"
+  Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   $psi.Environment['DADB_STARTUP_PROBE'] = $readyFile
+  $psi.Environment['DADB_CONFIG_DIR'] = $configDir
 
   $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $proc = [Diagnostics.Process]::Start($psi)
@@ -44,15 +54,20 @@ function Measure-Once([int]$index) {
   return $readyMs - $startMs
 }
 
-for ($i = 1; $i -le $Warmup; $i++) {
-  $ms = Measure-Once $i
-  "버림 {0}회: {1} ms" -f $i, $ms
-}
+try {
+  for ($i = 1; $i -le $Warmup; $i++) {
+    $ms = Measure-Once $i
+    "버림 {0}회: {1} ms" -f $i, $ms
+  }
 
-$values = for ($i = 1; $i -le $Runs; $i++) {
-  $ms = Measure-Once $i
-  "{0,2}회: {1} ms" -f $i, $ms | Out-Host
-  $ms
+  $values = for ($i = 1; $i -le $Runs; $i++) {
+    $ms = Measure-Once $i
+    "{0,2}회: {1} ms" -f $i, $ms | Out-Host
+    $ms
+  }
+}
+finally {
+  Remove-Item -Recurse -Force $configDir -ErrorAction SilentlyContinue
 }
 
 $sorted = @($values | Sort-Object)

@@ -19,6 +19,9 @@ docker exec 전달 지연만큼 늦게 잡히므로 실제보다 길게 나온�
 
 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 
+앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
+(DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
+
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
@@ -86,6 +89,11 @@ function Measure-Once([int]$index) {
   $psi.Environment['DADB_CANCEL_PROBE'] = $resultFile
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
+  # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다.
+  $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
+  New-Item -ItemType Directory $configDir | Out-Null
+  Copy-Item (Join-Path $PSScriptRoot 'fixtures/measure_connections.toml') (Join-Path $configDir 'connections.toml')
+  $psi.Environment['DADB_CONFIG_DIR'] = $configDir
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) { throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다" }
@@ -93,9 +101,10 @@ function Measure-Once([int]$index) {
     $lines = Get-Content $resultFile -Encoding utf8
   }
   finally {
-    if (-not $proc.HasExited) { $proc.Kill() }
+    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
     if (-not $watcher.Process.HasExited) { $watcher.Process.Kill() }
     if (Test-Path $resultFile) { Remove-Item $resultFile }
+    Remove-Item -Recurse -Force $configDir -ErrorAction SilentlyContinue
   }
 
   $events = @{}
