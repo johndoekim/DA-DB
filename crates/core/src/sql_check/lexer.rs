@@ -1,0 +1,280 @@
+//! SQL을 판정에 필요한 만큼만 토큰으로 나눈다.
+//!
+//! 주석은 버리고, 문자열·따옴표 식별자·달러 따옴표는 한 토큰으로 묶는다. 그래서 그 안의 단어는
+//! 키워드로 보지 않는다. 닫히지 않은 문자열·주석은 입력 끝까지로 본다.
+//!
+//! 바이트 단위로 읽지만 ASCII 문자에서만 자르므로 토큰 범위는 늘 UTF-8 글자 경계에 있다.
+
+use std::ops::Range;
+
+use super::SqlDialect;
+
+/// 토큰 종류.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    /// 키워드나 따옴표 없는 식별자.
+    Word,
+    /// `"…"` 식별자.
+    QuotedIdent,
+    /// 문자열(`'…'`, `E'…'`, 달러 따옴표). `body`는 따옴표 안쪽 범위다.
+    Str {
+        body: Range<usize>,
+    },
+    LParen,
+    RParen,
+    Semicolon,
+    Comma,
+    Dot,
+    /// 숫자, 연산자, `$1` 같은 매개변수 등 판정에 쓰지 않는 것.
+    Other,
+}
+
+/// 토큰 하나. `span`은 SQL 안의 바이트 범위다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Token {
+    pub kind: TokenKind,
+    pub span: Range<usize>,
+}
+
+impl Token {
+    /// 이 토큰이 `word`(대소문자 무시)인 단어인지.
+    pub fn is_word(&self, sql: &str, word: &str) -> bool {
+        self.kind == TokenKind::Word && sql[self.span.clone()].eq_ignore_ascii_case(word)
+    }
+
+    /// 이름(단어나 따옴표 식별자)인지.
+    pub fn is_name(&self) -> bool {
+        matches!(self.kind, TokenKind::Word | TokenKind::QuotedIdent)
+    }
+}
+
+/// SQL을 토큰으로 나눈다.
+pub(crate) fn tokenize(sql: &str, dialect: SqlDialect) -> Vec<Token> {
+    match dialect {
+        SqlDialect::Postgres => Lexer {
+            sql: sql.as_bytes(),
+            pos: 0,
+        }
+        .run(),
+    }
+}
+
+fn is_word_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+fn is_word_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+struct Lexer<'a> {
+    sql: &'a [u8],
+    pos: usize,
+}
+
+impl Lexer<'_> {
+    fn run(mut self) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        while let Some(&byte) = self.sql.get(self.pos) {
+            let start = self.pos;
+            let kind = match byte {
+                b' ' | b'\t' | b'\n' | b'\r' | 0x0c => {
+                    self.pos += 1;
+                    continue;
+                }
+                b'-' if self.peek(1) == Some(b'-') => {
+                    self.skip_line_comment();
+                    continue;
+                }
+                b'/' if self.peek(1) == Some(b'*') => {
+                    self.skip_block_comment();
+                    continue;
+                }
+                b'\'' => self.string(start + 1, false),
+                b'E' | b'e' if self.peek(1) == Some(b'\'') => self.string(start + 2, true),
+                b'"' => self.quoted_ident(),
+                b'$' => self.dollar(),
+                b'(' => self.single(TokenKind::LParen),
+                b')' => self.single(TokenKind::RParen),
+                b';' => self.single(TokenKind::Semicolon),
+                b',' => self.single(TokenKind::Comma),
+                b'.' => self.single(TokenKind::Dot),
+                byte if is_word_start(byte) => {
+                    self.pos += 1;
+                    self.skip_while(is_word_continue);
+                    TokenKind::Word
+                }
+                byte if byte.is_ascii_digit() => {
+                    self.skip_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                    TokenKind::Other
+                }
+                _ => self.single(TokenKind::Other),
+            };
+            tokens.push(Token {
+                kind,
+                span: start..self.pos,
+            });
+        }
+        tokens
+    }
+
+    fn peek(&self, ahead: usize) -> Option<u8> {
+        self.sql.get(self.pos + ahead).copied()
+    }
+
+    fn single(&mut self, kind: TokenKind) -> TokenKind {
+        self.pos += 1;
+        kind
+    }
+
+    fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
+        while self.sql.get(self.pos).is_some_and(|&b| keep(b)) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_line_comment(&mut self) {
+        self.skip_while(|b| b != b'\n');
+    }
+
+    /// PostgreSQL 블록 주석은 중첩된다.
+    fn skip_block_comment(&mut self) {
+        self.pos += 2;
+        let mut depth = 1_usize;
+        while depth > 0 && self.pos < self.sql.len() {
+            match (self.sql[self.pos], self.peek(1)) {
+                (b'/', Some(b'*')) => {
+                    depth += 1;
+                    self.pos += 2;
+                }
+                (b'*', Some(b'/')) => {
+                    depth -= 1;
+                    self.pos += 2;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        self.pos = self.pos.min(self.sql.len());
+    }
+
+    /// `body_start`부터 닫는 `'`까지. `''`는 따옴표 하나다. `escapes`면 `\` 다음 글자를 건너뛴다(`E'…'`).
+    fn string(&mut self, body_start: usize, escapes: bool) -> TokenKind {
+        self.pos = body_start;
+        let body_end = loop {
+            match self.sql.get(self.pos) {
+                None => break self.sql.len(),
+                Some(b'\\') if escapes => self.pos += 2,
+                Some(b'\'') if self.peek(1) == Some(b'\'') => self.pos += 2,
+                Some(b'\'') => {
+                    self.pos += 1;
+                    break self.pos - 1;
+                }
+                Some(_) => self.pos += 1,
+            }
+        };
+        self.pos = self.pos.min(self.sql.len());
+        TokenKind::Str {
+            body: body_start..body_end.min(self.sql.len()),
+        }
+    }
+
+    /// `"…"`. `""`는 따옴표 하나다.
+    fn quoted_ident(&mut self) -> TokenKind {
+        self.pos += 1;
+        loop {
+            match self.sql.get(self.pos) {
+                None => break,
+                Some(b'"') if self.peek(1) == Some(b'"') => self.pos += 2,
+                Some(b'"') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        TokenKind::QuotedIdent
+    }
+
+    /// 달러 따옴표(`$$…$$`, `$태그$…$태그$`). 태그가 아니면(`$1` 등) `Other`다.
+    fn dollar(&mut self) -> TokenKind {
+        let start = self.pos;
+        let mut end = start + 1;
+        if self.sql.get(end).is_some_and(|&b| is_word_start(b)) {
+            end += 1;
+            while self
+                .sql
+                .get(end)
+                .is_some_and(|&b| is_word_continue(b) && b != b'$')
+            {
+                end += 1;
+            }
+        }
+        if self.sql.get(end) != Some(&b'$') {
+            self.pos += 1;
+            self.skip_while(|b| b.is_ascii_digit());
+            return TokenKind::Other;
+        }
+        let tag = &self.sql[start..=end];
+        let body_start = end + 1;
+        let body_end = self.sql[body_start..]
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .map_or(self.sql.len(), |found| body_start + found);
+        self.pos = (body_end + tag.len()).min(self.sql.len());
+        TokenKind::Str {
+            body: body_start..body_end,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TokenKind, tokenize};
+    use crate::sql_check::SqlDialect;
+
+    fn label(kind: &TokenKind) -> &'static str {
+        match kind {
+            TokenKind::Word => "word",
+            TokenKind::QuotedIdent => "quoted",
+            TokenKind::Str { .. } => "str",
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::Semicolon => ";",
+            TokenKind::Comma => ",",
+            TokenKind::Dot => ".",
+            TokenKind::Other => "other",
+        }
+    }
+
+    #[test]
+    fn lexer_skips_comments_and_strings() {
+        let sql = "SELECT /* a /* b */ c */ 'it''s' -- x\n \"q\"\"d\" $t$ x $ y $t$ E'a\\'b' $1;";
+
+        let tokens = tokenize(sql, SqlDialect::Postgres);
+
+        let labels: Vec<&str> = tokens.iter().map(|token| label(&token.kind)).collect();
+        assert_eq!(
+            labels,
+            ["word", "str", "quoted", "str", "str", "other", ";"]
+        );
+        let bodies: Vec<&str> = tokens
+            .iter()
+            .filter_map(|token| match &token.kind {
+                TokenKind::Str { body } => Some(&sql[body.clone()]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bodies, ["it''s", " x $ y ", "a\\'b"]);
+        assert_eq!(&sql[tokens[2].span.clone()], "\"q\"\"d\"");
+    }
+
+    #[test]
+    fn words_include_korean_and_dollar() {
+        let sql = "주문.a$1 (x)";
+
+        let tokens = tokenize(sql, SqlDialect::Postgres);
+
+        let texts: Vec<&str> = tokens.iter().map(|t| &sql[t.span.clone()]).collect();
+        assert_eq!(texts, ["주문", ".", "a$1", "(", "x", ")"]);
+    }
+}
