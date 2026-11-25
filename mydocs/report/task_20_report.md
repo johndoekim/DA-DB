@@ -9,7 +9,7 @@
 | 구현계획서 | [task_20_impl.md](../plans/task_20_impl.md) |
 | 단계 보고서 | [1단계](../working/task_20_stage1.md), [2단계](../working/task_20_stage2.md), [3단계](../working/task_20_stage3.md), [4단계](../working/task_20_stage4.md), [5단계](../working/task_20_stage5.md), [6단계](../working/task_20_stage6.md) |
 | 작성일 | 2026-11-25 |
-| 승인 | 작업지시자의 "쭉 진행" 지시(2026-11-25)로 G4에서 멈추지 않고 push와 PR까지 진행 |
+| 승인 | 작업지시자의 "쭉 진행" 지시(2026-11-25)로 G4에서 멈추지 않고 push와 PR까지 진행. 2026-11-25 G5 승인(머지) |
 
 ## 1. 결과 요약
 
