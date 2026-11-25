@@ -1,13 +1,14 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
     CHUNK, all_rows, backend_pid, cancel_during, command, connect, first_chunk, observer,
     start_postgres,
 };
-use dadb_core::{Execution, QueryError, Value};
+use dadb_core::{Execution, QueryError, TlsMode, Value};
 
 /// 로드맵 합격 기준: 취소하면 1초 안에 서버에서 쿼리가 멈춘다.
 const CANCEL_LIMIT: Duration = Duration::from_secs(1);
@@ -160,40 +161,57 @@ async fn cancel_flag_is_cleared_only_by_reset() {
     assert_eq!(&*err.sqlstate, "57014");
 }
 
-/// 세션이 지키는 순서(취소 요청이 끝난 뒤 다음 문장)를 드라이버만으로 따라 해, 늦은 취소가 다음 쿼리를
-/// 멈추지 않는지 본다. 1,000행을 받은 뒤 서버는 남은 행을 보내다 소켓 버퍼가 차서 멈춰 있다.
+/// 앱 세션이 다시 실행하는 순서를 드라이버만으로 따라 해, 늦은 취소가 다음 쿼리를 멈추지 않는지 본다.
+///
+/// - 사람이 첫 묶음을 보다가 다시 실행하는 흐름이라 그사이(300 ms) 서버는 남은 행을 다 보내 둔다.
+/// - 화면은 취소와 닫기를 함께 보내므로, 취소 요청이 나가는 동안 스트림이 버려져 남은 행이 곧바로 읽힌다.
+///   이전 쿼리는 금방 끝나고 취소는 쉬는 백엔드에 닿는다.
+/// - 세션은 취소 요청이 끝난 뒤 다음 쿼리를 보낸다. `cancel`이 보낸 직후가 아니라 서버가 처리한 뒤에
+///   돌아와야 다음 쿼리가 늦게 닿은 취소에 멈추지 않는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_before_next_query_does_not_hit_it() {
     const REPEATS: usize = 20;
-    let (_pg, config) = start_postgres().await;
-    let mut conn = connect(&config).await;
-    let cancel = conn.cancel_handle();
+    let (_pg, base) = start_postgres().await;
+    // TLS를 시도하면 취소 요청도 SSLRequest 왕복을 거쳐 서버 쪽 연결이 먼저 열린다. 평문이면 그 왕복이 없어
+    // 취소 요청을 보낸 뒤 서버가 처리하기까지의 틈이 가장 크다. 둘 다 본다.
+    for tls in [TlsMode::Disable, TlsMode::Prefer] {
+        let mut config = base.clone();
+        config.tls = tls.clone();
+        let mut conn = connect(&config).await;
+        let cancel = conn.cancel_handle();
 
-    let mut waits = Vec::with_capacity(REPEATS);
-    for round in 0..REPEATS {
-        {
-            let Execution::Rows(mut stream) = conn
-                .execute("SELECT generate_series(1, 100000)")
-                .await
-                .unwrap()
-            else {
-                panic!("열이 있는 결과여야 한다");
-            };
-            stream.next_chunk(CHUNK).await.unwrap();
-            let started = Instant::now();
-            cancel.cancel().await.unwrap();
-            waits.push(started.elapsed());
+        let mut waits = Vec::with_capacity(REPEATS);
+        for round in 0..REPEATS {
+            {
+                let Execution::Rows(mut stream) = conn
+                    .execute("SELECT generate_series(1, 100000)")
+                    .await
+                    .unwrap()
+                else {
+                    panic!("열이 있는 결과여야 한다");
+                };
+                stream.next_chunk(CHUNK).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let started = Instant::now();
+                let sending = Arc::clone(&cancel);
+                let sent = tokio::spawn(async move { sending.cancel().await });
+                drop(stream);
+                sent.await.unwrap().unwrap();
+                waits.push(started.elapsed());
+            }
+            cancel.reset();
+
+            let next = first_chunk(&mut *conn, "SELECT pg_sleep(0.05), 1").await;
+
+            assert!(next.is_ok(), "{tls:?} {round}번째: {next:?}");
         }
-        cancel.reset();
-
-        let next = first_chunk(&mut *conn, "SELECT pg_sleep(0.05), 1").await;
-
-        assert!(next.is_ok(), "{round}번째: {next:?}");
+        waits.sort();
+        let (median, max) = (waits[waits.len() / 2], waits[waits.len() - 1]);
+        println!("{tls:?} 취소 요청 대기: 중앙값 {median:?}, 최대 {max:?}");
+        // 다시 실행이 이만큼 늦어진다. 다른 주소(예: localhost의 ::1)로 보내면 Windows에서 약 2초가 걸린다.
+        assert!(
+            max < CANCEL_LIMIT,
+            "{tls:?} 취소 요청이 오래 걸렸다: {max:?}"
+        );
     }
-    waits.sort();
-    println!(
-        "취소 요청 대기: 중앙값 {:?}, 최대 {:?}",
-        waits[waits.len() / 2],
-        waits[waits.len() - 1]
-    );
 }

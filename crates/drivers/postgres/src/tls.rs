@@ -20,6 +20,7 @@ use rustls::server::ParsedCertificate;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::Socket;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
@@ -117,21 +118,24 @@ impl TrackedConnect {
     }
 }
 
+/// rustls 커넥터. 스트림 타입과 상관없는 하나의 타입이라 아무 스트림으로나 이름을 붙인다.
 type RustlsConnect = <MakeRustlsConnect as MakeTlsConnect<Socket>>::TlsConnect;
-type RustlsStream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
-type RustlsConnectError = <RustlsConnect as TlsConnect<Socket>>::Error;
 
-impl MakeTlsConnect<Socket> for TrackedConnect {
-    type Stream = RustlsStream;
+/// 본 연결은 직접 맺은 TCP 스트림(`connect_raw`)으로, Unix 소켓은 tokio-postgres의 소켓으로 쓴다.
+impl<S> MakeTlsConnect<S> for TrackedConnect
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
     type TlsConnect = TrackedTlsConnect;
-    type Error = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Error;
+    type Error = <MakeRustlsConnect as MakeTlsConnect<S>>::Error;
 
     /// tokio-postgres는 주소마다 TCP 연결이 되면 이것을 부른다. 앞 주소의 기록(예: 핸드셰이크를 마친
     /// 뒤 인증에 실패)이 다음 주소의 평문 연결에 남지 않게 새로 시작한다.
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
         self.progress.set(Handshake::NotStarted);
         Ok(TrackedTlsConnect {
-            inner: <MakeRustlsConnect as MakeTlsConnect<Socket>>::make_tls_connect(
+            inner: <MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(
                 &mut self.inner,
                 domain,
             )?,
@@ -145,12 +149,15 @@ pub(crate) struct TrackedTlsConnect {
     progress: Arc<HandshakeProgress>,
 }
 
-impl TlsConnect<Socket> for TrackedTlsConnect {
-    type Stream = RustlsStream;
-    type Error = RustlsConnectError;
-    type Future = Pin<Box<dyn Future<Output = Result<RustlsStream, RustlsConnectError>> + Send>>;
+impl<S> TlsConnect<S> for TrackedTlsConnect
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = <RustlsConnect as TlsConnect<S>>::Stream;
+    type Error = <RustlsConnect as TlsConnect<S>>::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Stream, Self::Error>> + Send>>;
 
-    fn connect(self, stream: Socket) -> Self::Future {
+    fn connect(self, stream: S) -> Self::Future {
         self.progress.set(Handshake::Started);
         let progress = self.progress;
         let handshake = self.inner.connect(stream);

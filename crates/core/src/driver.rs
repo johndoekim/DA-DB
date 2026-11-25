@@ -155,6 +155,10 @@ pub trait CancelHandle: Send + Sync {
     /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 서버가 실제로 멈췄는지는 알려 주지 않는다.
     /// 멈춘 쿼리를 기다리던 호출이 [`QueryError::Cancelled`]를 돌려준다.
     ///
+    /// **서버가 요청을 처리한 뒤에 돌아온다.** 보내기만 하고 돌아오면 안 된다. 세션은 이것이 돌아온 뒤에
+    /// 다음 문장을 보내서, 늦게 닿은 취소가 다음 문장을 멈추지 않게 한다. 취소가 연결(백엔드)을 가리키는
+    /// DB(PostgreSQL의 `CancelRequest`, `MySQL`의 `KILL QUERY`)에서 이 순서가 중요하다.
+    ///
     /// # Errors
     ///
     /// 취소 요청을 보내지 못하면 [`CancelError::Unreachable`].

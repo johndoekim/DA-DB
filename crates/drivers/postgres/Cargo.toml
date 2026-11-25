@@ -12,7 +12,8 @@ dadb-core = { path = "../../core" }
 async-trait.workspace = true
 thiserror.workspace = true
 tokio-postgres.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+# net: 취소 요청 연결을 직접 맺는다(tokio-postgres가 이미 켜는 기능이다).
+tokio = { workspace = true, features = ["rt", "time", "net"] }
 futures-util.workspace = true
 rustls.workspace = true
 tokio-postgres-rustls.workspace = true

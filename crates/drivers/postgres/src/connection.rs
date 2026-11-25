@@ -14,7 +14,7 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, RowStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::cancel::PgCancelHandle;
+use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 
@@ -29,8 +29,13 @@ pub(crate) struct PgConnection {
 }
 
 impl PgConnection {
-    pub(crate) fn new(client: Client, tls: MakeRustlsConnect, transport: Transport) -> Self {
-        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls));
+    pub(crate) fn new(
+        client: Client,
+        tls: MakeRustlsConnect,
+        transport: Transport,
+        target: CancelTarget,
+    ) -> Self {
+        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls, target));
         Self {
             client,
             cancel,
