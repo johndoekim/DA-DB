@@ -155,10 +155,6 @@ impl Session {
         self.dialect
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "화면(4·5단계)이 쓰기 전까지 테스트에서만 쓴다")
-    )]
     pub fn access(&self) -> AccessMode {
         self.access
     }

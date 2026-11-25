@@ -3,8 +3,8 @@
 //! 패널은 무엇을 할지 [`PanelEvent`]로 알리기만 하고, 대화상자와 연결은 `MainView`가 한다.
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
-use dadb_config::ConnectionId;
-use dadb_core::{ConnectError, TlsFailure, TlsMode, Transport};
+use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
+use dadb_core::{AccessMode, ConnectError, TlsFailure, TlsMode, Transport};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -17,8 +17,8 @@ use gpui_kit::{
 
 use crate::connection_store::{ConnectionStore, StoreState};
 
-/// 안전 장치(읽기 전용, 위험한 SQL 확인)가 아직 없다는 안내. 안전 장치를 넣을 때 뺀다.
-pub const SAFETY_NOTICE: &str = "테스트용 DB에만 연결한다(안전 장치 없음)";
+/// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
+const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
 /// 패널 너비. 결과 표의 폭이 이만큼 준다.
 pub const PANEL_WIDTH: Pixels = px(240.);
 
@@ -29,11 +29,13 @@ pub enum ConnectionStatus {
     Connecting {
         name: String,
     },
-    /// `name`은 연결할 때의 이름이다(연결한 뒤 이름을 바꿔도 다시 연결하기 전까지 그대로다).
+    /// `name`, `access`, `tag`는 연결할 때의 값이다(연결한 뒤 편집해도 다시 연결하기 전까지 그대로다).
     /// `transport`는 연결이 실제로 암호화됐는지다.
     Connected {
         name: String,
         transport: Transport,
+        access: AccessMode,
+        tag: ConnectionTag,
     },
     Failed {
         message: String,
@@ -120,11 +122,43 @@ pub fn status_text(status: &ConnectionStatus) -> String {
     match status {
         ConnectionStatus::Disconnected => "연결 안 됨".to_owned(),
         ConnectionStatus::Connecting { .. } => "연결 중…".to_owned(),
-        ConnectionStatus::Connected { name, transport } => match transport {
-            Transport::Tls => format!("연결됨: {name} · TLS"),
-            Transport::Plain => format!("연결됨: {name} · 암호화 안 됨"),
-        },
+        ConnectionStatus::Connected {
+            name,
+            transport,
+            access,
+            ..
+        } => {
+            let transport = match transport {
+                Transport::Tls => "TLS",
+                Transport::Plain => "암호화 안 됨",
+            };
+            match access {
+                AccessMode::ReadWrite => format!("연결됨: {name} · {transport}"),
+                AccessMode::ReadOnly => format!("연결됨: {name} · {transport} · 읽기 전용"),
+            }
+        }
         ConnectionStatus::Failed { message } => format!("연결 실패: {message}"),
+    }
+}
+
+/// 운영 연결에 연결된 동안 작업 영역 위에 보이는 띠의 문구.
+pub fn production_band_text(name: &str, access: AccessMode) -> String {
+    match access {
+        AccessMode::ReadOnly => format!("운영 · {name} · 읽기 전용"),
+        AccessMode::ReadWrite => format!("운영 · {name} · 쓰기 가능"),
+    }
+}
+
+/// 저장된 설정(`profile`)이 지금 연결(`status`)과 달라 다시 연결해야 반영되는지. 읽기 전용은 세션에 걸리는
+/// 설정이라 편집만으로는 바뀌지 않는다.
+pub fn needs_reconnect(profile: &ConnectionProfile, status: &ConnectionStatus) -> bool {
+    match status {
+        ConnectionStatus::Connected { access, tag, .. } => {
+            (*access, *tag) != (profile.access, profile.tag)
+        }
+        ConnectionStatus::Disconnected
+        | ConnectionStatus::Connecting { .. }
+        | ConnectionStatus::Failed { .. } => false,
     }
 }
 
@@ -159,7 +193,6 @@ impl ConnectionPanel {
         }
     }
 
-    #[cfg(test)]
     pub fn status(&self) -> &ConnectionStatus {
         &self.status
     }
@@ -201,7 +234,12 @@ impl ConnectionPanel {
 
     fn render_items(&self, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let (muted, danger, danger_foreground) = (
+            theme.muted_foreground,
+            theme.danger,
+            theme.danger_foreground,
+        );
         match store.state() {
             StoreState::Loading => div().into_any_element(),
             StoreState::Unreadable { message } => Label::new(message.clone())
@@ -229,6 +267,11 @@ impl ConnectionPanel {
                     } else {
                         format!("이 빌드에 없는 드라이버: {}", profile.driver)
                     };
+                    let target = match profile.access {
+                        AccessMode::ReadOnly => format!("{target} · 읽기 전용"),
+                        AccessMode::ReadWrite => target,
+                    };
+                    let production = profile.tag == ConnectionTag::Production;
                     div()
                         .id(("conn-item", index))
                         .px_2()
@@ -236,7 +279,24 @@ impl ConnectionPanel {
                         .rounded_md()
                         .overflow_hidden()
                         .when(self.selected == Some(id), |item| item.bg(selected_bg))
-                        .child(Label::new(name).id(("conn-name", index)).text_ellipsis())
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .when(production, |row| {
+                                    row.child(
+                                        Label::new("운영")
+                                            .id(("conn-tag", index))
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .bg(danger)
+                                            .text_color(danger_foreground),
+                                    )
+                                })
+                                .child(Label::new(name).id(("conn-name", index)).text_ellipsis()),
+                        )
                         .child(
                             Label::new(target)
                                 .id(("conn-target", index))
@@ -272,6 +332,10 @@ impl Render for ConnectionPanel {
         let can_act = ready && selected.is_some();
         let can_connect = can_act && selected.is_some_and(|p| self.knows_driver(&p.driver));
         let save_error = store.save_error().map(str::to_owned);
+        let reconnect = self
+            .active
+            .and_then(|id| store.profile(id))
+            .is_some_and(|profile| needs_reconnect(profile, &self.status));
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
 
@@ -322,11 +386,13 @@ impl Render for ConnectionPanel {
                 )
             })
             .child(Label::new(status_text(&self.status)).id("conn-status"))
-            .child(
-                Label::new(SAFETY_NOTICE)
-                    .id("conn-notice")
-                    .text_color(muted),
-            );
+            .when(reconnect, |footer| {
+                footer.child(
+                    Label::new(RECONNECT_HINT)
+                        .id("conn-reconnect-hint")
+                        .text_color(muted),
+                )
+            });
 
         v_flex()
             .w(PANEL_WIDTH)
@@ -352,9 +418,10 @@ impl Render for ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{ConnectError, ServerError, Transport};
+    use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
+    use dadb_core::{AccessMode, ConnectError, ServerError, TlsMode, Transport};
 
-    use super::{ConnectionStatus, connect_error_text, status_text};
+    use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
 
     #[test]
     fn status_texts() {
@@ -369,6 +436,8 @@ mod tests {
             status_text(&ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Plain,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨"
         );
@@ -376,8 +445,28 @@ mod tests {
             status_text(&ConnectionStatus::Connected {
                 name: "운영 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Production,
             }),
             "연결됨: 운영 PG · TLS"
+        );
+        assert_eq!(
+            status_text(&ConnectionStatus::Connected {
+                name: "운영 PG".into(),
+                transport: Transport::Tls,
+                access: AccessMode::ReadOnly,
+                tag: ConnectionTag::Production,
+            }),
+            "연결됨: 운영 PG · TLS · 읽기 전용"
+        );
+        assert_eq!(
+            status_text(&ConnectionStatus::Connected {
+                name: "로컬 PG".into(),
+                transport: Transport::Plain,
+                access: AccessMode::ReadOnly,
+                tag: ConnectionTag::Untagged,
+            }),
+            "연결됨: 로컬 PG · 암호화 안 됨 · 읽기 전용"
         );
         assert_eq!(
             status_text(&ConnectionStatus::Failed {
@@ -385,6 +474,43 @@ mod tests {
             }),
             "연결 실패: 서버에 연결하지 못했습니다"
         );
+    }
+
+    #[test]
+    fn needs_reconnect_compares_access_and_tag() {
+        let profile = ConnectionProfile {
+            id: ConnectionId(1),
+            name: "운영 PG".into(),
+            driver: "postgres".into(),
+            host: "db".into(),
+            port: 5432,
+            user: "app".into(),
+            database: "app".into(),
+            password: PasswordStorage::Ask,
+            tls: TlsMode::Prefer,
+            access: AccessMode::ReadOnly,
+            tag: ConnectionTag::Production,
+        };
+        let connected = |access, tag| ConnectionStatus::Connected {
+            name: "운영 PG".into(),
+            transport: Transport::Tls,
+            access,
+            tag,
+        };
+
+        assert!(!needs_reconnect(
+            &profile,
+            &connected(AccessMode::ReadOnly, ConnectionTag::Production)
+        ));
+        assert!(needs_reconnect(
+            &profile,
+            &connected(AccessMode::ReadWrite, ConnectionTag::Production)
+        ));
+        assert!(needs_reconnect(
+            &profile,
+            &connected(AccessMode::ReadOnly, ConnectionTag::Untagged)
+        ));
+        assert!(!needs_reconnect(&profile, &ConnectionStatus::Disconnected));
     }
 
     #[test]

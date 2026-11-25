@@ -36,6 +36,8 @@ const DEFAULT_DATABASE: &str = "postgres";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
 const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
 const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
+const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인다";
+const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
 
 /// TLS 모드 선택 상자의 상태. 항목은 [`TlsKind::ALL`]의 이름이다.
 type TlsSelect = SelectState<SearchableVec<&'static str>>;
@@ -232,6 +234,33 @@ impl ConnectionForm {
             .update(cx, |state, cx| state.set_disabled(disabled, cx));
     }
 
+    /// "운영 DB"를 켜거나 끈다. 켜면 읽기 전용도 켠다(사용자가 다시 끌 수 있다). 끄면 읽기 전용은 그대로
+    /// 둔다. 안전한 쪽이다.
+    pub fn set_production(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if on {
+            self.tag = ConnectionTag::Production;
+            self.access = AccessMode::ReadOnly;
+        } else {
+            self.tag = ConnectionTag::Untagged;
+        }
+        cx.notify();
+    }
+
+    /// "읽기 전용"을 켜거나 끈다.
+    pub fn set_read_only(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.access = if on {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::ReadWrite
+        };
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn read_only_checked(&self) -> bool {
+        self.access == AccessMode::ReadOnly
+    }
+
     /// 고른 TLS 모드를 적용한다. 검증 모드에서만 CA 파일 칸을 쓸 수 있다.
     fn apply_tls(&mut self, kind: TlsKind, window: &mut Window, cx: &mut Context<Self>) {
         self.tls = kind;
@@ -392,6 +421,32 @@ fn field(
         )
 }
 
+impl ConnectionForm {
+    /// "운영 DB"와 "읽기 전용" 체크 상자와 설명.
+    fn render_marks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let production = Checkbox::new("conn-form-production")
+            .label("운영 DB")
+            .checked(self.tag == ConnectionTag::Production)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_production(*checked, window, cx);
+            }));
+        let read_only = Checkbox::new("conn-form-read-only")
+            .label("읽기 전용")
+            .checked(self.access == AccessMode::ReadOnly)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_read_only(*checked, window, cx);
+            }));
+        v_flex()
+            .gap_1()
+            .pl(px(78.))
+            .child(production)
+            .child(Label::new(PRODUCTION_HELP).text_xs().text_color(muted))
+            .child(read_only)
+            .child(Label::new(READ_ONLY_HELP).text_xs().text_color(muted))
+    }
+}
+
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -441,6 +496,7 @@ impl Render for ConnectionForm {
                     }),
             )
             .child(field("DB", "conn-form-database", &self.database, false))
+            .child(self.render_marks(cx))
             .child(
                 h_flex()
                     .gap_2()
