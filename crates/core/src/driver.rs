@@ -125,6 +125,13 @@ pub trait ResultStream: Send {
 /// 실행 중인 쿼리를 멈추는 핸들.
 #[async_trait::async_trait]
 pub trait CancelHandle: Send + Sync {
+    /// 취소 요청 표시를 지운다. 세션이 문장을 시작하기 직전에 부른다.
+    ///
+    /// 드라이버는 이 표시로 서버의 "쿼리 취소" 에러가 사용자 취소([`QueryError::Cancelled`])인지
+    /// 시간 초과 같은 서버 에러인지 가린다. [`Connection::execute`]는 표시를 지우지 않는다. 실행을
+    /// 시작한 뒤에 지우면 그사이 온 취소 요청이 지워질 수 있기 때문이다.
+    fn reset(&self);
+
     /// 서버에 취소를 요청한다.
     ///
     /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 서버가 실제로 멈췄는지는 알려 주지 않는다.

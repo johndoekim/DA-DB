@@ -1,0 +1,350 @@
+//! 취소 요청과 실행 순서를 맞추는 문.
+//!
+//! PostgreSQL 취소 요청은 쿼리가 아니라 백엔드(연결)를 가리킨다. 그래서 취소 요청이 서버에 닿기 전에 다음
+//! 문장을 보내면, 늦게 닿은 취소가 새 문장을 멈춘다. 쉬고 있는 백엔드에 닿은 취소는 서버가 버리므로,
+//! 나가 있는 취소 요청이 모두 끝난 뒤에 다음 문장을 보내면 이 경합이 없다.
+//!
+//! 화면은 실행 번호를 붙여 [`CancelGate::cancel`]을 부르고, 세션은 문장마다 [`CancelGate::begin`]으로
+//! 시작해 [`CancelGate::end`]로 끝낸다. 취소는 그 실행이 지금 문장을 실행 중일 때만 서버에 보낸다.
+
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use dadb_core::CancelHandle;
+use tokio::sync::Notify;
+
+use crate::runtime;
+use crate::session::RunId;
+
+/// 문장을 시작해도 되는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Begin {
+    /// 시작한다. 끝나면 [`CancelGate::end`]를 부른다.
+    Go,
+    /// 그 실행은 이미 취소됐다. 보내지 않는다.
+    Cancelled,
+    /// 세션을 버렸다.
+    Closed,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// 지금 문장을 실행 중인(결과를 열고 있는 경우 포함) 실행.
+    executing: Option<RunId>,
+    /// 이 번호 이하의 실행은 취소됐다. 실행 번호는 늘기만 한다.
+    cancelled_upto: Option<RunId>,
+    /// 보냈지만 아직 끝나지 않은 취소 요청 수.
+    in_flight: usize,
+    closed: bool,
+}
+
+/// 연결 하나의 취소 순서. 세션 작업, 세션 핸들, 세션 주인이 함께 든다.
+pub(crate) struct CancelGate {
+    handle: Arc<dyn CancelHandle>,
+    state: Mutex<GateState>,
+    /// 나가 있는 취소 요청이 하나 끝날 때마다 깨운다.
+    settled: Notify,
+}
+
+impl CancelGate {
+    pub(crate) fn new(handle: Arc<dyn CancelHandle>) -> Arc<Self> {
+        Arc::new(Self {
+            handle,
+            state: Mutex::new(GateState::default()),
+            settled: Notify::new(),
+        })
+    }
+
+    /// `run` 이하의 실행을 취소한다. 그 실행이 지금 문장을 실행 중이면 서버에 취소를 보낸다. 다시 부르면
+    /// 다시 보낸다(문장이 시작되기 직전에 닿은 취소는 서버가 버린다).
+    pub(crate) fn cancel(self: &Arc<Self>, run: RunId) {
+        let mut state = self.lock();
+        state.cancelled_upto = Some(state.cancelled_upto.map_or(run, |upto| upto.max(run)));
+        if state.executing == Some(run) {
+            self.send(&mut state);
+        }
+    }
+
+    /// 문장을 시작하기 전에 부른다. 나가 있는 취소 요청이 끝날 때까지 최대 `wait` 기다린다. 한도를
+    /// 넘으면(서버에 닿지 못하는 취소) 그대로 시작한다.
+    ///
+    /// 시작하면 같은 잠금 안에서 드라이버의 취소 표시를 지우고 "실행 중"을 기록한다. 그래서 이 뒤에 온
+    /// 취소만 이 문장의 표시를 남긴다.
+    pub(crate) async fn begin(&self, run: RunId, wait: Duration) -> Begin {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let mut settled = pin!(self.settled.notified());
+            // 상태를 보기 전에 알림을 받을 준비를 해서, 그사이 끝난 취소를 놓치지 않는다.
+            settled.as_mut().enable();
+            {
+                let mut state = self.lock();
+                if state.closed {
+                    return Begin::Closed;
+                }
+                if state.cancelled_upto.is_some_and(|upto| run <= upto) {
+                    return Begin::Cancelled;
+                }
+                if state.in_flight == 0 || tokio::time::Instant::now() >= deadline {
+                    self.handle.reset();
+                    state.executing = Some(run);
+                    return Begin::Go;
+                }
+            }
+            // 한도가 지나면 다음 반복에서 시작한다.
+            let _ = tokio::time::timeout_at(deadline, settled).await;
+        }
+    }
+
+    /// 문장이 끝났다(결과를 열었으면 닫은 뒤). 이 뒤의 취소는 서버에 보내지 않는다.
+    pub(crate) fn end(&self) {
+        self.lock().executing = None;
+    }
+
+    /// 세션을 버렸다. 실행 중인 문장이 있으면 취소를 보내고, 이 뒤로는 문장을 시작하지 않는다.
+    pub(crate) fn close(self: &Arc<Self>) {
+        let mut state = self.lock();
+        state.closed = true;
+        if let Some(run) = state.executing {
+            state.cancelled_upto = Some(state.cancelled_upto.map_or(run, |upto| upto.max(run)));
+            self.send(&mut state);
+        }
+    }
+
+    fn send(self: &Arc<Self>, state: &mut GateState) {
+        state.in_flight += 1;
+        let gate = Arc::clone(self);
+        let sent = runtime::spawn_detached(async move {
+            // 취소 요청이 실패해도 알릴 곳이 없다. 화면은 취소 중 상태에서 다시 누를 수 있다.
+            let _ = gate.handle.cancel().await;
+            gate.lock().in_flight -= 1;
+            gate.settled.notify_waiters();
+        });
+        if sent.is_err() {
+            // 런타임은 연결할 때 이미 만들었으므로 여기 오지 않는다. 와도 기다릴 취소가 없다.
+            state.in_flight -= 1;
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        // 잠금 안에서는 패닉할 일을 하지 않는다. 그래도 독이 들면 값은 멀쩡하므로 그대로 쓴다.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use dadb_core::{CancelError, CancelHandle};
+
+    use super::{Begin, CancelGate};
+    use crate::session::RunId;
+
+    const R1: RunId = RunId(1);
+    const R2: RunId = RunId(2);
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// 부른 순서를 남기는 취소 핸들. 취소마다 걸릴 시간을 앞에서부터 꺼낸다(`None`이면 끝나지 않는다).
+    #[derive(Default)]
+    struct Recorder {
+        log: Mutex<Vec<&'static str>>,
+        delays: Mutex<VecDeque<Option<Duration>>>,
+        cancels: AtomicUsize,
+    }
+
+    impl Recorder {
+        fn with_delays(delays: &[Option<Duration>]) -> Arc<Self> {
+            let recorder = Self::default();
+            recorder
+                .delays
+                .lock()
+                .unwrap()
+                .extend(delays.iter().copied());
+            Arc::new(recorder)
+        }
+
+        fn log(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn cancels(&self) -> usize {
+            self.cancels.load(Ordering::SeqCst)
+        }
+
+        /// `entry`가 마지막으로 나온 위치.
+        fn last(&self, entry: &str) -> usize {
+            self.log()
+                .iter()
+                .rposition(|e| *e == entry)
+                .unwrap_or_else(|| panic!("{entry}가 기록에 없다: {:?}", self.log()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CancelHandle for Recorder {
+        fn reset(&self) {
+            self.log.lock().unwrap().push("reset");
+        }
+
+        async fn cancel(&self) -> Result<(), CancelError> {
+            self.log.lock().unwrap().push("cancel-start");
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            let delay = self
+                .delays
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Some(Duration::ZERO));
+            match delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending().await,
+            }
+            self.log.lock().unwrap().push("cancel-end");
+            Ok(())
+        }
+    }
+
+    fn gate(recorder: &Arc<Recorder>) -> Arc<CancelGate> {
+        CancelGate::new(Arc::clone(recorder) as Arc<dyn CancelHandle>)
+    }
+
+    async fn settle_cancels(recorder: &Recorder, count: usize) {
+        let start = Instant::now();
+        while recorder
+            .log()
+            .iter()
+            .filter(|e| **e == "cancel-end")
+            .count()
+            < count
+        {
+            assert!(
+                start.elapsed() < WAIT,
+                "취소가 끝나야 한다: {:?}",
+                recorder.log()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_before_begin_skips_run() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+
+        gate.cancel(R1);
+
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Cancelled);
+        assert_eq!(recorder.cancels(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_while_executing_sends_once() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+
+        gate.cancel(R1);
+
+        settle_cancels(&recorder, 1).await;
+        assert_eq!(recorder.cancels(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_end_sends_nothing() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+        gate.end();
+
+        gate.cancel(R1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(recorder.cancels(), 0);
+    }
+
+    #[tokio::test]
+    async fn next_begin_waits_for_cancel() {
+        let recorder = Recorder::with_delays(&[Some(Duration::from_millis(200))]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+        gate.cancel(R1);
+        gate.end();
+
+        assert_eq!(gate.begin(R2, WAIT).await, Begin::Go);
+
+        assert!(
+            recorder.last("cancel-end") < recorder.last("reset"),
+            "{:?}",
+            recorder.log()
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_reruns_wait_for_every_cancel() {
+        let recorder = Recorder::with_delays(&[
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(300)),
+        ]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+        gate.cancel(R1);
+        gate.cancel(R1);
+        gate.end();
+
+        assert_eq!(gate.begin(R2, WAIT).await, Begin::Go);
+
+        let log = recorder.log();
+        let ends = log.iter().filter(|e| **e == "cancel-end").count();
+        assert_eq!(ends, 2, "{log:?}");
+        assert!(
+            recorder.last("cancel-end") < recorder.last("reset"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_waits_at_most_cancel_wait() {
+        let recorder = Recorder::with_delays(&[None]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+        gate.cancel(R1);
+        gate.end();
+
+        let start = Instant::now();
+        let begun = gate.begin(R2, Duration::from_millis(100)).await;
+        let took = start.elapsed();
+
+        assert_eq!(begun, Begin::Go);
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_millis(300), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn reset_comes_before_cancel_of_same_run() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+        gate.cancel(R1);
+        settle_cancels(&recorder, 1).await;
+
+        assert_eq!(recorder.log()[..2], ["reset", "cancel-start"]);
+    }
+
+    #[tokio::test]
+    async fn close_cancels_executing_and_refuses_begin() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+
+        gate.close();
+        settle_cancels(&recorder, 1).await;
+
+        assert_eq!(recorder.cancels(), 1);
+        assert_eq!(gate.begin(R2, WAIT).await, Begin::Closed);
+    }
+}

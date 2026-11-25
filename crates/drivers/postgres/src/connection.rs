@@ -50,7 +50,7 @@ impl Connection for PgConnection {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
-        self.cancel.reset();
+        // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         let cancel = &self.cancel;
         let to_query_error = |err| query_error(err, cancel.was_requested());
 

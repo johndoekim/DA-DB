@@ -78,7 +78,7 @@ impl ResultTableDelegate {
     /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
     fn cancel_active_run(&self) {
         if let (Some(previous), Some(old)) = (self.state.active_run(), self.session.as_ref()) {
-            old.cancel();
+            old.cancel(previous);
             old.close(previous);
         }
     }
@@ -324,9 +324,9 @@ impl ResultPanel {
             let run = delegate.state.active_run();
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).request_cancel();
-            if let Some(session) = delegate.session.as_ref() {
-                session.cancel();
-                if let (true, Some(run)) = (first, run) {
+            if let (Some(session), Some(run)) = (delegate.session.as_ref(), run) {
+                session.cancel(run);
+                if first {
                     session.close(run);
                 }
             }
@@ -341,6 +341,21 @@ impl ResultPanel {
             let delegate = table.delegate_mut();
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).session_dropped();
+            delegate.session = None;
+            cx.notify();
+        });
+    }
+
+    /// 세션 작업이 예기치 않게 끝났다. 실행 중인 실행을 `message`로 실패시키고 세션을 놓는다.
+    pub fn session_failed(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate.state.active_run().is_some() {
+                delegate.state = QueryState::Failed {
+                    message: message.to_owned(),
+                    position: None,
+                };
+            }
             delegate.session = None;
             cx.notify();
         });

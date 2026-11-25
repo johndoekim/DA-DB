@@ -9,6 +9,8 @@ use crate::session::{RunId, SessionEvent};
 
 /// 한 번에 받는 행 수.
 pub const CHUNK_ROWS: usize = 1_000;
+/// 세션 작업이 예기치 않게 끝났을 때(패닉 포함) 연결 상태와 실행 상태에 보이는 문구.
+pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났다. 다시 연결한다";
 /// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은
 /// 빠르게 스크롤하면 빈 끝에 닿는다.
 pub const LOAD_MORE_THRESHOLD: usize = 500;

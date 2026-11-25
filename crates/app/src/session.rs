@@ -5,21 +5,42 @@
 //! 기다리는 중에도 보낼 수 있어야 하기 때문이다.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, Transport,
+    AccessMode, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver, Execution,
+    QueryError, ResultChunk, ResultStream, SqlDialect, Transport,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
 
+use crate::cancel_gate::{Begin, CancelGate};
 use crate::runtime;
 
-/// 실행 하나의 번호. 다시 실행했을 때 이전 실행의 늦은 이벤트를 가려내려고 이벤트마다 붙인다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
+/// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
+
+/// 실행 하나의 번호. 다시 실행했을 때 이전 실행의 늦은 이벤트를 가려내려고 이벤트마다 붙인다. 늘기만
+/// 하므로 크기를 비교해 "이 번호 이하는 취소됨"을 나타낸다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RunId(pub u64);
+
+/// 세션의 시간 설정. 테스트가 짧은 값을 넣는다.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionOptions {
+    /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간.
+    pub cancel_wait: Duration,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            cancel_wait: CANCEL_WAIT,
+        }
+    }
+}
 
 /// 세션이 화면에 보내는 일.
 #[derive(Debug)]
@@ -84,37 +105,37 @@ enum Command {
 pub async fn connect(
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
+    options: SessionOptions,
 ) -> Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError> {
     let dialect = driver.dialect();
     let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        let cancel = connection.cancel_handle();
+        let gate = CancelGate::new(connection.cancel_handle());
         let transport = connection.transport();
         let (commands, command_rx) = unbounded_channel();
         let (event_tx, events) = unbounded_channel();
-        let busy = Arc::new(AtomicBool::new(false));
         tokio::spawn(run_session(
             connection,
             command_rx,
             event_tx,
-            Arc::clone(&busy),
+            Arc::clone(&gate),
+            options,
         ));
-        Ok::<_, ConnectError>((commands, cancel, busy, events, transport))
+        Ok::<_, ConnectError>((commands, gate, events, transport))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-    let (commands, cancel, busy, events, transport) = task
+    let (commands, gate, events, transport) = task
         .await
         .ok_or_else(|| ConnectError::Unreachable("연결 작업이 중단되었습니다".into()))??;
     let handle = SessionHandle {
         commands: commands.downgrade(),
-        cancel,
+        gate,
     };
     Ok((
         Session {
             handle,
             _commands: commands,
-            busy,
             transport,
             dialect,
             access,
@@ -128,8 +149,6 @@ pub struct Session {
     handle: SessionHandle,
     /// 명령 채널을 열어 두는 유일한 송신자. `SessionHandle`은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
-    /// 세션 작업이 실행 중이거나 결과를 열고 있다.
-    busy: Arc<AtomicBool>,
     /// 연결이 실제로 암호화됐는지.
     transport: Transport,
     /// 드라이버의 SQL 방언. 실행 전 판별에 쓴다.
@@ -158,11 +177,9 @@ impl Session {
 
 impl Drop for Session {
     /// 실행 중이거나 다 받지 않은 결과가 있으면 먼저 취소한다. 그냥 닫으면 서버 쿼리는 끝까지 돌고,
-    /// 다 받지 않은 결과는 남은 행을 모두 받아서 버린다.
+    /// 다 받지 않은 결과는 남은 행을 모두 받아서 버린다. 줄 서 있던 실행은 보내지 않는다.
     fn drop(&mut self) {
-        if self.busy.load(Ordering::SeqCst) {
-            self.handle.cancel();
-        }
+        self.handle.gate.close();
     }
 }
 
@@ -170,7 +187,7 @@ impl Drop for Session {
 #[derive(Clone)]
 pub struct SessionHandle {
     commands: WeakUnboundedSender<Command>,
-    cancel: Arc<dyn CancelHandle>,
+    gate: Arc<CancelGate>,
 }
 
 impl SessionHandle {
@@ -193,14 +210,10 @@ impl SessionHandle {
         self.send(Command::Close { run });
     }
 
-    /// 서버에 취소를 보낸다. 기다리지 않는다.
-    pub fn cancel(&self) {
-        let cancel = Arc::clone(&self.cancel);
-        // 런타임은 연결할 때 이미 만들었으므로 실패하지 않는다. 실패해도 취소만 못 보낼 뿐이다.
-        let _ = runtime::spawn_detached(async move {
-            // 취소 요청이 실패해도 알릴 곳이 없다. 화면은 취소 중 상태에서 다시 누를 수 있다.
-            let _ = cancel.cancel().await;
-        });
+    /// `run` 실행을 취소한다. 실행 중이면 서버에 취소를 보내고 기다리지 않는다. 아직 시작하지 않았으면
+    /// 보내지 않는다. 다음 실행은 이 취소 요청이 서버에 닿은 뒤에 시작한다.
+    pub fn cancel(&self, run: RunId) {
+        self.gate.cancel(run);
     }
 
     fn send(&self, command: Command) {
@@ -225,7 +238,8 @@ async fn run_session(
     mut connection: Box<dyn Connection>,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<SessionEvent>,
-    busy: Arc<AtomicBool>,
+    gate: Arc<CancelGate>,
+    options: SessionOptions,
 ) {
     let mut pending = None;
     loop {
@@ -245,7 +259,18 @@ async fn run_session(
         else {
             continue;
         };
-        busy.store(true, Ordering::SeqCst);
+        match gate.begin(run, options.cancel_wait).await {
+            Begin::Go => {}
+            Begin::Cancelled => {
+                // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다.
+                let _ = events.send(SessionEvent::Failed {
+                    run,
+                    error: QueryError::Cancelled,
+                });
+                continue;
+            }
+            Begin::Closed => return,
+        }
         let flow = execute(
             &mut *connection,
             run,
@@ -255,7 +280,7 @@ async fn run_session(
             &events,
         )
         .await;
-        busy.store(false, Ordering::SeqCst);
+        gate.end();
         match flow {
             Flow::Idle => {}
             Flow::Next(command) => pending = Some(command),
@@ -365,7 +390,7 @@ mod tests {
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{RunId, Session, SessionEvent, connect};
+    use super::{RunId, Session, SessionEvent, SessionOptions, connect};
     use crate::fake_driver::{FakeDriver, FakeState};
 
     const RUN: RunId = RunId(1);
@@ -385,8 +410,22 @@ mod tests {
     async fn connected() -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
         let driver = FakeDriver::default();
         let state = Arc::clone(&driver.state);
-        let (session, events) = connect(Arc::new(driver), config("pw")).await.unwrap();
+        let (session, events) = connect(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
         (session, events, state)
+    }
+
+    /// `done`이 참이 될 때까지 5초까지 기다린다.
+    async fn wait_for(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "5초 안에 되어야 한다"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn next_event(events: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
@@ -409,8 +448,13 @@ mod tests {
         let mut plain = config("pw");
         plain.tls = TlsMode::Disable;
 
-        let (plain_session, _plain_events) = connect(driver.clone(), plain).await.unwrap();
-        let (tls_session, _tls_events) = connect(driver, config("pw")).await.unwrap();
+        let (plain_session, _plain_events) =
+            connect(driver.clone(), plain, SessionOptions::default())
+                .await
+                .unwrap();
+        let (tls_session, _tls_events) = connect(driver, config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
 
         assert_eq!(plain_session.transport(), Transport::Plain);
         assert_eq!(tls_session.transport(), Transport::Tls);
@@ -423,7 +467,9 @@ mod tests {
         let mut read_only = config("pw");
         read_only.access = AccessMode::ReadOnly;
 
-        let (session, _events) = connect(Arc::new(driver), read_only).await.unwrap();
+        let (session, _events) = connect(Arc::new(driver), read_only, SessionOptions::default())
+            .await
+            .unwrap();
 
         assert_eq!(session.access(), AccessMode::ReadOnly);
         assert_eq!(session.dialect(), SqlDialect::Postgres);
@@ -494,7 +540,7 @@ mod tests {
         let handle = session.handle();
 
         handle.execute(RUN, "fake sleep".into(), 1_000);
-        handle.cancel();
+        handle.cancel(RUN);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -543,8 +589,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rerun_waits_for_cancel_before_next_execute() {
+        let (session, mut events, state) = connected().await;
+        *state.cancel_delay.lock().unwrap() = Duration::from_millis(200);
+        let handle = session.handle();
+        handle.execute(RUN, "fake rows 5000".into(), 1_000);
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+
+        handle.cancel(RUN);
+        handle.close(RUN);
+        handle.execute(RunId(2), "fake update".into(), 1_000);
+
+        loop {
+            if let SessionEvent::Command { run: RunId(2), .. } = next_event(&mut events).await {
+                break;
+            }
+        }
+        let log = state.log.lock().unwrap().clone();
+        let position = |entry: &str| log.iter().position(|e| e == entry);
+        let cancel_end = position("cancel-end").expect("취소가 끝나야 한다");
+        let update = position("execute:fake update").expect("새 문장이 실행되어야 한다");
+        assert!(cancel_end < update, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_session_skips_queued_execute() {
+        let (session, _events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, "fake sleep".into(), 1_000);
+        wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
+
+        handle.execute(RunId(2), "fake update".into(), 1_000);
+        drop(session);
+
+        wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*state.executed.lock().unwrap(), ["fake sleep"]);
+    }
+
+    #[tokio::test]
+    async fn session_panic_closes_events() {
+        let (session, mut events, _) = connected().await;
+
+        session.handle().execute(RUN, "fake panic".into(), 1_000);
+
+        let closed = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("5초 안에 채널이 닫혀야 한다");
+        assert!(closed.is_none(), "{closed:?}");
+    }
+
+    #[tokio::test]
     async fn connect_rejects_wrong_password_without_leaking_it() {
-        let result = connect(Arc::new(FakeDriver::default()), config("wrong-7f3a")).await;
+        let result = connect(
+            Arc::new(FakeDriver::default()),
+            config("wrong-7f3a"),
+            SessionOptions::default(),
+        )
+        .await;
 
         let Err(err) = result else {
             panic!("연결이 실패해야 한다");

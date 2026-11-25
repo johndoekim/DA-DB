@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cancel_gate;
 mod cancel_probe;
 mod confirm_dialog;
 mod connection_dialog;

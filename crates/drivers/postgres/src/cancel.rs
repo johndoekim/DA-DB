@@ -30,11 +30,6 @@ impl PgCancelHandle {
         }
     }
 
-    /// 새 문장을 실행하기 전에 부른다.
-    pub(crate) fn reset(&self) {
-        self.requested.store(false, Ordering::SeqCst);
-    }
-
     pub(crate) fn was_requested(&self) -> bool {
         self.requested.load(Ordering::SeqCst)
     }
@@ -42,6 +37,10 @@ impl PgCancelHandle {
 
 #[async_trait::async_trait]
 impl CancelHandle for PgCancelHandle {
+    fn reset(&self) {
+        self.requested.store(false, Ordering::SeqCst);
+    }
+
     async fn cancel(&self) -> Result<(), CancelError> {
         // 에러가 취소 요청보다 먼저 도착해도 취소로 보이도록 요청을 보내기 전에 표시한다.
         self.requested.store(true, Ordering::SeqCst);

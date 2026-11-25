@@ -25,10 +25,10 @@ use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::ConnectionStore;
-use crate::query_state::line_col;
+use crate::query_state::{SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
-use crate::session::{self, RunId, Session, SessionEvent};
+use crate::session::{self, RunId, Session, SessionEvent, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
 
@@ -447,7 +447,7 @@ impl MainView {
             cx,
         );
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = session::connect(driver, config).await;
+            let result = session::connect(driver, config, SessionOptions::default()).await;
             this.update_in(cx, |view, window, cx| {
                 view.on_connected(result, label, active, window, cx);
             })
@@ -468,6 +468,7 @@ impl MainView {
             Ok((session, mut events)) => {
                 let (transport, access) = (session.transport(), session.access());
                 self.connects += 1;
+                let connection = self.connects;
                 self.session = Some(session);
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
@@ -480,6 +481,9 @@ impl MainView {
                             return;
                         }
                     }
+                    // 세션 작업이 끝나 이벤트 채널이 닫혔다. 화면이 세션을 버렸으면 이 작업도 이미 멈췄다.
+                    this.update(cx, |view, cx| view.on_session_ended(connection, cx))
+                        .ok();
                 }));
                 if let Some((sql, mode)) = self.probe_query.take() {
                     self.run(sql, mode, cx);
@@ -531,6 +535,24 @@ impl MainView {
         if lost {
             self.disconnect(ConnectionStatus::Disconnected, None, cx);
         }
+    }
+
+    /// 세션 작업이 끝났다(패닉 포함). `connection`번째 연결을 아직 쥐고 있을 때만 연결을 버리고 실패로
+    /// 보인다. 화면이 먼저 버린 세션이면 할 일이 없다.
+    fn on_session_ended(&mut self, connection: u64, cx: &mut Context<Self>) {
+        if connection != self.connects || self.session.is_none() {
+            return;
+        }
+        self.results.update(cx, |results, cx| {
+            results.session_failed(SESSION_ENDED_TEXT, cx);
+        });
+        self.disconnect(
+            ConnectionStatus::Failed {
+                message: SESSION_ENDED_TEXT.to_owned(),
+            },
+            None,
+            cx,
+        );
     }
 
     /// 서버 에러 위치로 에디터 커서를 옮긴다. 그 실행의 SQL로 위치를 센다.
@@ -647,7 +669,7 @@ mod tests {
     use crate::connection_store::StoreState;
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
-    use crate::query_state::{CHUNK_ROWS, QueryState};
+    use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
     use crate::result_panel::{FetchMode, ResultPanel};
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
@@ -1439,11 +1461,26 @@ mod tests {
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         view: &Entity<MainView>,
+        state: &FakeState,
     ) {
         type_and_run(cx, handle, view, "update fake sleep where true");
         settle(cx, |cx| {
             matches!(query_state(cx, view), QueryState::Running { .. })
         });
+        wait_executing(state, "update fake sleep where true");
+    }
+
+    /// 가짜 드라이버가 `sql`을 실행하기 시작할 때까지 기다린다. 세션이 문장을 시작하기 전에 누른 취소는
+    /// 서버에 보내지 않고 그 실행을 건너뛰게 하므로, 취소 요청 수를 세는 테스트는 여기까지 기다린다.
+    fn wait_executing(state: &FakeState, sql: &str) {
+        let start = Instant::now();
+        while !state.executed.lock().unwrap().iter().any(|s| s == sql) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{sql}이 실행되어야 한다"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn wait_shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
@@ -1558,7 +1595,7 @@ mod tests {
         let (handle, view, state, _fx) = open_main_view(cx);
         add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
         connect_item(cx, handle, &view, &state, 0);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
 
         run_sql(
             cx,
@@ -1609,7 +1646,7 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_during_write_asks_first(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_write_sleep(cx, handle, &view);
+        start_write_sleep(cx, handle, &view, &state);
 
         type_and_run(cx, handle, &view, "select fake rows 10");
         wait_shown(cx, handle, "running-keep");
@@ -1634,7 +1671,7 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_during_read_does_not_ask(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
 
         run_sql(cx, handle, &view, "select fake rows 10");
 
@@ -1646,7 +1683,7 @@ mod tests {
     #[gpui_kit::test]
     fn declining_second_dialog_keeps_running_write(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_write_sleep(cx, handle, &view);
+        start_write_sleep(cx, handle, &view, &state);
 
         type_and_run(cx, handle, &view, "DELETE FROM orders");
         wait_shown(cx, handle, "running-cancel");
@@ -1664,7 +1701,7 @@ mod tests {
     fn switching_connection_during_write_asks_before_password(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
-        start_write_sleep(cx, handle, &view);
+        start_write_sleep(cx, handle, &view, &state);
 
         double_click(cx, handle, 1);
         wait_shown(cx, handle, "running-keep");
@@ -1687,8 +1724,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn delete_during_write_mentions_cancel(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        start_write_sleep(cx, handle, &view);
+        let (handle, view, state, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view, &state);
 
         select(cx, handle, 0);
         click(cx, handle, "conn-delete");
@@ -2142,12 +2179,34 @@ mod tests {
         type_and_run(cx, handle, &view, "select fake sleep");
         cx.run_until_parked();
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+        wait_executing(&state, "select fake sleep");
 
         run_sql(cx, handle, &view, "fake rows 10");
 
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
         assert_eq!(row_count(cx, &view), 10);
+    }
+
+    #[gpui_kit::test]
+    fn session_panic_shows_failed_connection(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake panic");
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Failed {
+                message: SESSION_ENDED_TEXT.to_owned()
+            }
+        );
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Failed {
+                message: SESSION_ENDED_TEXT.to_owned(),
+                position: None
+            }
+        );
     }
 
     #[gpui_kit::test]
@@ -2270,18 +2329,24 @@ mod tests {
     }
 
     /// `select fake sleep`(읽기 문장으로 분류되는 잠자기)을 실행하고 실행 중 상태가 될 때까지 돌린다.
-    fn start_sleep(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+    fn start_sleep(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        state: &FakeState,
+    ) {
         type_and_run(cx, handle, view, "select fake sleep");
         cx.run_until_parked();
         assert!(matches!(query_state(cx, view), QueryState::Running { .. }));
+        wait_executing(state, "select fake sleep");
     }
 
     #[gpui_kit::test]
     fn cancel_button_appears_only_while_running(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         assert!(!cancel_button_shown(cx, handle));
 
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
         assert!(cancel_button_shown(cx, handle));
 
         cx.update_window(handle, |_, window, cx| window.click("cancel-query", cx))
@@ -2297,8 +2362,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn clicking_cancel_shows_cancelling_on_next_frame(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view, &state);
 
         let (state, shown) = cx
             .update_window(handle, |_, window, cx| {
@@ -2345,7 +2410,9 @@ mod tests {
     #[gpui_kit::test]
     fn cancel_can_be_pressed_again(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
+        // 첫 취소가 닿기 전에 두 번째를 누른다. 쿼리가 아직 실행 중이라 두 번째도 서버로 간다.
+        *state.cancel_delay.lock().unwrap() = Duration::from_millis(300);
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -2370,7 +2437,7 @@ mod tests {
     #[gpui_kit::test]
     fn closing_window_cancels_running_query(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
 
         // 테스트가 쥔 핸들도 놓아야 뷰와 세션이 버려진다.
         drop(view);
@@ -2412,7 +2479,7 @@ mod tests {
     #[gpui_kit::test]
     fn reconnect_while_running_ends_previous_run(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
 
         let status = connect_with(cx, handle, &view, &state, "pw");
 
@@ -2700,7 +2767,7 @@ mod tests {
     #[gpui_kit::test]
     fn deleting_connected_profile_disconnects(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
         select(cx, handle, 0);
 
         click(cx, handle, "conn-delete");
@@ -2757,7 +2824,7 @@ mod tests {
     #[gpui_kit::test]
     fn double_clicking_connected_item_keeps_session(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        start_sleep(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
 
         double_click(cx, handle, 0);
         let_settle(cx);

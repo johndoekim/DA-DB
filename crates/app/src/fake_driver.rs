@@ -10,6 +10,7 @@
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
+//! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set`·`begin`·`start` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
 //!
 //! 앞의 `select `는 떼고 같은 규칙으로 처리한다. `select fake sleep`, `select fake rows N`은 실행 전 판별에서
@@ -22,6 +23,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig,
@@ -45,6 +47,10 @@ pub struct FakeState {
     pub last_access: Mutex<Option<AccessMode>>,
     /// `execute`가 받은 SQL. 받은 그대로다.
     pub executed: Mutex<Vec<String>>,
+    /// 부른 순서: `execute:{sql}`, `reset`, `cancel-start`, `cancel-end`.
+    pub log: Mutex<Vec<String>>,
+    /// 취소 요청이 서버에 닿기까지 걸리는 시간. `Duration::MAX`면 닿지 않는다.
+    pub cancel_delay: Mutex<Duration>,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -137,6 +143,7 @@ impl Connection for FakeConnection {
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .push(sql.to_owned());
+        self.state.record(format!("execute:{sql}"));
         let sql = sql.trim();
         let sql = sql
             .get(..7)
@@ -193,6 +200,7 @@ impl Connection for FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             _ if writes => Ok(Execution::Command {
                 rows_affected: Some(1),
             }),
@@ -207,11 +215,35 @@ struct FakeCancel {
     state: Arc<FakeState>,
 }
 
+impl FakeState {
+    fn record(&self, entry: String) {
+        self.log
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(entry);
+    }
+}
+
 #[async_trait::async_trait]
 impl CancelHandle for FakeCancel {
+    fn reset(&self) {
+        self.state.record("reset".to_owned());
+    }
+
     async fn cancel(&self) -> Result<(), CancelError> {
+        self.state.record("cancel-start".to_owned());
         self.state.cancels.fetch_add(1, Ordering::SeqCst);
+        let delay = *self
+            .state
+            .cancel_delay
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
+        if delay == Duration::MAX {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(delay).await;
         self.state.wake.notify_one();
+        self.state.record("cancel-end".to_owned());
         Ok(())
     }
 }
