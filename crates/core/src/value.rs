@@ -5,10 +5,12 @@
 use std::fmt::{self, Write as _};
 
 mod interval;
+mod nested;
 mod network;
 mod zone;
 
 pub use interval::Interval;
+pub use nested::{Array, ArrayDim, Range, RangeBound};
 pub use network::{Inet, InetKind};
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
@@ -52,6 +54,14 @@ pub enum Value {
     Interval(Interval),
     /// 네트워크 주소.
     Inet(Inet),
+    /// 배열.
+    Array(Box<Array>),
+    /// 범위.
+    Range(Box<Range>),
+    /// 다중 범위(범위 목록).
+    Multirange(Box<[Range]>),
+    /// 복합 타입(행) 값. 필드 순서대로 담는다.
+    Composite(Box<[Value]>),
     /// JSON 문서를 DB가 준 문자열 그대로.
     Json(Box<str>),
     /// UUID 16바이트.
@@ -90,6 +100,52 @@ impl Value {
             Self::TimeTz(time) => time.to_string(),
             Self::Interval(interval) => interval.to_string(),
             Self::Inet(inet) => inet.to_string(),
+            Self::Array(_) | Self::Range(_) | Self::Multirange(_) | Self::Composite(_) => {
+                nested::display_container(self, max_chars, zone)
+            }
+        }
+    }
+
+    /// PostgreSQL 출력 함수가 내는 글자를 쓴다. 배열·범위·복합 값 안의 원소를 쓸 때 쓴다.
+    ///
+    /// [`Value::display_text`]와 달리 자르지 않고 제어 문자도 그대로 둔다. 불린은 `t`/`f`다(최상위 표시는
+    /// `true`/`false`). `limit`은 안에 든 배열·복합 값의 원소 하나를 만들 때의 최대 글자 수다.
+    pub(crate) fn write_output_text(
+        &self,
+        w: &mut dyn fmt::Write,
+        zone: &dyn UtcOffsetSource,
+        limit: usize,
+    ) -> fmt::Result {
+        match self {
+            Self::Null => Ok(()),
+            Self::Bool(value) => w.write_str(if *value { "t" } else { "f" }),
+            Self::Int(value) => write!(w, "{value}"),
+            Self::Float(value) => w.write_str(&display_float(*value)),
+            Self::Decimal(text) | Self::Text(text) | Self::Json(text) | Self::Other(text) => {
+                w.write_str(text)
+            }
+            Self::Bytes(bytes) => {
+                w.write_str("\\x")?;
+                bytes.iter().try_for_each(|&byte| {
+                    w.write_char(char::from(HEX_DIGITS[usize::from(byte >> 4)]))?;
+                    w.write_char(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]))
+                })
+            }
+            Self::Date(date) => write!(w, "{date}"),
+            Self::Time(time) => write!(w, "{time}"),
+            Self::Timestamp(timestamp) => write!(w, "{timestamp}"),
+            Self::TimestampTz(timestamp) => write!(
+                w,
+                "{}",
+                timestamp.display_in(zone.offset_seconds(timestamp.micros()))
+            ),
+            Self::Uuid(bytes) => w.write_str(&display_uuid(bytes)),
+            Self::TimeTz(time) => write!(w, "{time}"),
+            Self::Interval(interval) => write!(w, "{interval}"),
+            Self::Inet(inet) => write!(w, "{inet}"),
+            Self::Array(_) | Self::Range(_) | Self::Multirange(_) | Self::Composite(_) => {
+                nested::write_container(w, self, zone, limit)
+            }
         }
     }
 }

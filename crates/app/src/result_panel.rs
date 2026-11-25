@@ -153,6 +153,10 @@ fn column_width(kind: ColumnKind) -> f32 {
         | ColumnKind::Bytes
         | ColumnKind::Interval
         | ColumnKind::Inet
+        | ColumnKind::Array
+        | ColumnKind::Range
+        | ColumnKind::Multirange
+        | ColumnKind::Composite
         | ColumnKind::Other => 200.,
     }
 }
@@ -172,6 +176,10 @@ fn is_numeric(kind: ColumnKind) -> bool {
         | ColumnKind::TimeTz
         | ColumnKind::Interval
         | ColumnKind::Inet
+        | ColumnKind::Array
+        | ColumnKind::Range
+        | ColumnKind::Multirange
+        | ColumnKind::Composite
         | ColumnKind::Other => false,
     }
 }

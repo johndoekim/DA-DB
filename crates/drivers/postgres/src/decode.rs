@@ -11,6 +11,8 @@ use dadb_core::{
 };
 use tokio_postgres::types::{Kind, Type};
 
+mod nested;
+
 /// PostgreSQL 서버의 날짜 기준(2000-01-01)을 1970-01-01 기준으로 바꿀 때 더하는 일 수.
 const PG_EPOCH_DAYS: i32 = 10_957;
 /// 같은 기준 차이를 마이크로초로 나타낸 값.
@@ -53,6 +55,16 @@ pub(crate) enum Decoder {
     Inet,
     /// money. 바이너리는 가장 작은 화폐 단위의 정수라, 서버 locale의 소수 자리(`scale`)로 나눈다.
     Money(u8),
+    /// 배열. 원소의 디코더를 담는다.
+    Array(Box<Decoder>),
+    /// 범위. 경계 값의 디코더를 담는다.
+    Range(Box<Decoder>),
+    /// 다중 범위. 경계 값의 디코더를 담는다.
+    Multirange(Box<Decoder>),
+    /// 이름 있는 복합 타입. 필드 순서대로 디코더를 담는다.
+    Composite(Box<[Decoder]>),
+    /// 익명 `record`. 필드 타입은 값마다 OID로 온다.
+    Record,
     /// 해석하지 않는 타입. 보여 줄 문자열(`(macaddr)` 꼴)을 미리 만들어 둔다.
     Unsupported(Box<str>),
 }
@@ -119,14 +131,52 @@ pub(crate) fn decoder_for(ty: &Type, money_scale: Option<u8>) -> Decoder {
         Type::MONEY => {
             money_scale.map_or_else(|| Decoder::Unsupported("(money)".into()), Decoder::Money)
         }
+        Type::RECORD => Decoder::Record,
         _ => match ty.kind() {
             // enum의 바이너리 형식은 라벨 문자열이다.
             Kind::Enum(_) => Decoder::Text,
             Kind::Domain(base) => decoder_for(base, money_scale),
+            // 안의 타입을 하나라도 해석하지 못하면 바깥도 타입 이름으로 보인다.
+            Kind::Array(element) => contain(ty, decoder_for(element, money_scale), |inner| {
+                Decoder::Array(Box::new(inner))
+            }),
+            Kind::Range(bound) => contain(ty, decoder_for(bound, money_scale), |inner| {
+                Decoder::Range(Box::new(inner))
+            }),
+            Kind::Multirange(bound) => contain(ty, decoder_for(bound, money_scale), |inner| {
+                Decoder::Multirange(Box::new(inner))
+            }),
+            Kind::Composite(fields) => {
+                let fields: Box<[Decoder]> = fields
+                    .iter()
+                    .map(|field| decoder_for(field.type_(), money_scale))
+                    .collect();
+                if fields
+                    .iter()
+                    .any(|field| matches!(field, Decoder::Unsupported(_)))
+                {
+                    unsupported(ty)
+                } else {
+                    Decoder::Composite(fields)
+                }
+            }
             // citext는 확장 타입이라 OID가 정해져 있지 않다. 바이너리 형식은 text와 같다.
             _ if ty.name() == "citext" => Decoder::Text,
-            _ => Decoder::Unsupported(format!("({})", ty.name()).into()),
+            _ => unsupported(ty),
         },
+    }
+}
+
+fn unsupported(ty: &Type) -> Decoder {
+    Decoder::Unsupported(format!("({})", ty.name()).into())
+}
+
+/// 안의 디코더로 바깥 디코더를 만든다. 안을 해석하지 못하면 바깥 타입 이름으로 보인다.
+fn contain(ty: &Type, inner: Decoder, wrap: impl FnOnce(Decoder) -> Decoder) -> Decoder {
+    if matches!(inner, Decoder::Unsupported(_)) {
+        unsupported(ty)
+    } else {
+        wrap(inner)
     }
 }
 
@@ -148,6 +198,10 @@ impl Decoder {
             Self::Interval => ColumnKind::Interval,
             Self::TimeTz => ColumnKind::TimeTz,
             Self::Inet => ColumnKind::Inet,
+            Self::Array(_) => ColumnKind::Array,
+            Self::Range(_) => ColumnKind::Range,
+            Self::Multirange(_) => ColumnKind::Multirange,
+            Self::Composite(_) | Self::Record => ColumnKind::Composite,
             Self::Unsupported(_) => ColumnKind::Other,
         }
     }
@@ -233,6 +287,13 @@ impl Decoder {
                 i64::from_be_bytes(fixed(raw, "money")?),
                 *scale,
             ))),
+            Self::Array(element) => nested::array(element, raw),
+            Self::Range(bound) => {
+                nested::range(bound, raw).map(|range| Value::Range(Box::new(range)))
+            }
+            Self::Multirange(bound) => nested::multirange(bound, raw),
+            Self::Composite(fields) => nested::composite(fields, raw),
+            Self::Record => nested::record(raw),
             Self::Unsupported(shown) => Ok(Value::Other(shown.clone())),
         }
     }
@@ -842,6 +903,11 @@ mod tests {
             Decoder::TimeTz,
             Decoder::Inet,
             Decoder::Money(2),
+            Decoder::Array(Box::new(Decoder::Int4)),
+            Decoder::Range(Box::new(Decoder::Int4)),
+            Decoder::Multirange(Box::new(Decoder::Int4)),
+            Decoder::Composite(Box::new([Decoder::Int4])),
+            Decoder::Record,
             Decoder::Unsupported("(x)".into()),
         ];
         for decoder in all {

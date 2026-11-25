@@ -42,6 +42,14 @@ pub enum ColumnKind {
     Interval,
     /// [`Value::Inet`]
     Inet,
+    /// [`Value::Array`]
+    Array,
+    /// [`Value::Range`]
+    Range,
+    /// [`Value::Multirange`]
+    Multirange,
+    /// [`Value::Composite`]
+    Composite,
     /// [`Value::Other`]
     Other,
 }

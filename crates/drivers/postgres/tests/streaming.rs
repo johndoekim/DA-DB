@@ -7,7 +7,8 @@ use common::{
     CHUNK_ROWS, all_rows, backend_activity, backend_pid, connect, observer, start_postgres,
 };
 use dadb_core::{
-    Date, Execution, Interval, QueryError, ResultRows, Time, Timestamp, TimestampTz, Value,
+    Array, ArrayDim, Date, Execution, Interval, QueryError, ResultRows, Time, Timestamp,
+    TimestampTz, Value,
 };
 
 /// 10만 행 × 20열. 값은 행 번호 `g`만으로 정해진다(기대값은 [`expected_row`]).
@@ -55,7 +56,13 @@ fn expected_row(g: i64) -> Vec<Value> {
         Value::Json(format!("{{\"g\": {g}}}").into()),
         Value::Bytes(g32.to_be_bytes().into()),
         Value::Interval(Interval::new(0, 0, g * 1_000_000)),
-        Value::Other("(_int4)".into()),
+        Value::Array(Box::new(
+            Array::new(
+                vec![ArrayDim { lower: 1, len: 2 }],
+                vec![Value::Int(g), Value::Int(g + 1)],
+            )
+            .expect("원소 2개짜리 1차원 배열이다"),
+        )),
     ]
 }
 
@@ -259,4 +266,32 @@ async fn measure_receive_time() {
     )
     .await;
     println!("서버 {:?}", plan.last().unwrap());
+}
+
+/// 원소 100만 개 배열 하나를 받는 시간. 원소마다 `Value`(24바이트) 하나라 받은 바이트(약 8 MB)보다 메모리를
+/// 더 쓴다(#21 수행계획서 3.1절).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "측정용. release 빌드에서 --ignored로 돌린다"]
+async fn measure_large_array() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let sql = "SELECT array_agg(g) FROM generate_series(1, 1000000) AS g";
+
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let Execution::Rows(mut stream) = conn.execute(sql).await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        let chunk = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        times.push(start.elapsed());
+        let [Value::Array(array)] = chunk.row(0).unwrap() else {
+            panic!("배열이어야 한다");
+        };
+        assert_eq!(array.elements().len(), 1_000_000);
+    }
+
+    println!("원소 100만 개 배열 수신: {times:?}");
+    times.sort();
+    println!("중앙값 {:?}", times[times.len() / 2]);
 }
