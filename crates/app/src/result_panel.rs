@@ -70,6 +70,15 @@ impl ResultTableDelegate {
         }
     }
 
+    /// 지금 실행이 아직 실행 중이거나 결과를 받는 중이면 취소하고 닫는다. 다 받지 않은 결과를 그냥
+    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
+    fn cancel_active_run(&self) {
+        if let (Some(previous), Some(old)) = (self.state.active_run(), self.session.as_ref()) {
+            old.cancel();
+            old.close(previous);
+        }
+    }
+
     /// 새 결과로 바꾼다. 열마다 처음 너비로 글자 수를 정한다.
     pub fn set_rows(&mut self, rows: ResultRows) {
         self.char_limits = rows
@@ -265,12 +274,7 @@ impl ResultPanel {
     ) {
         self.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            if let (Some(previous), Some(old)) =
-                (delegate.state.active_run(), delegate.session.as_ref())
-            {
-                old.cancel();
-                old.close(previous);
-            }
+            delegate.cancel_active_run();
             delegate.set_rows(ResultRows::new(Arc::from([])));
             delegate.state = QueryState::Running { run };
             delegate.mode = mode;
@@ -327,10 +331,13 @@ impl ResultPanel {
         });
     }
 
-    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다.
+    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다. 새로 실행하려 한 것이므로 이전 실행이
+    /// 아직 받는 중이면 `run`처럼 먼저 취소하고 닫는다. 상태만 바꾸면 그 실행을 더는 취소할 수 없다.
     pub fn show_read_only_blocked(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().state = QueryState::ReadOnlyBlocked;
+            let delegate = table.delegate_mut();
+            delegate.cancel_active_run();
+            delegate.state = QueryState::ReadOnlyBlocked;
             cx.notify();
         });
     }

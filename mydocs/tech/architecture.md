@@ -226,7 +226,7 @@ tag = "production"           # none, production(#20)
 **위험한 SQL 판별**(`dadb_core::sql_check`)
 - 직접 짠 토크나이저로 주석, 문자열(`'…'`, `E'…'`), 따옴표 식별자, 달러 따옴표를 한 덩어리로 묶고 최상위 `;`로 문장을 나눈다.
   - 그 안의 단어는 키워드로 보지 않는다.
-  - 닫히지 않은 문자열·주석은 입력 끝까지로 본다.
+  - 닫히지 않은 문자열·주석은 입력 끝까지로 본다. 줄 주석은 줄바꿈(LF나 CR)에서 끝난다.
   - 1 MB SQL 판별에 약 11 ms(release)다.
 - `find_risks(sql, dialect)`는 `Risk { kind, statement, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `target`은 쓴 그대로의 대상 이름이다.
 
@@ -235,14 +235,14 @@ tag = "production"           # none, production(#20)
   | `UpdateWithoutWhere`, `DeleteWithoutWhere` | 같은 깊이에 `WHERE`가 없는 `UPDATE`·`DELETE`. 서브쿼리 안의 `WHERE`는 세지 않는다 |
   | `Drop`, `Truncate` | 문장을 시작하는 `DROP`(모든 객체), `TRUNCATE` |
   | `DropColumn` | `ALTER TABLE … DROP [COLUMN]`. `DROP CONSTRAINT`, `DROP DEFAULT`·`NOT NULL`·`IDENTITY`·`EXPRESSION`은 아니다 |
-  | `DoBlock` | 본문에 `UPDATE`·`DELETE`·`DROP`·`TRUNCATE` 단어가 있는 `DO` 블록 |
+  | `DoBlock` | 본문에 `UPDATE`·`DELETE`·`DROP`·`TRUNCATE` 단어가 있는 `DO` 블록. 본문 안의 문자열·달러 따옴표(동적 SQL `EXECUTE '…'`)까지 본다 |
 
   - 규칙을 적용하는 시작점은 다섯 곳이다.
     - 문장의 처음
     - `WITH` 뒤 본문 문장
     - `UPDATE`·`DELETE`·`WITH`로 시작하는 괄호 묶음(CTE 본문, `COPY (…)`)
     - `PREPARE … AS` 뒤
-    - 실행하는 `EXPLAIN ANALYZE` 뒤
+    - 실행하는 `EXPLAIN ANALYZE`(영국식 `ANALYSE` 포함) 뒤
 - `is_read_only_sql`: 모든 문장이 읽기 문장인지. 읽기 문장은 `INTO` 없는 `SELECT`, `VALUES`, `TABLE`, `SHOW`, 실행하지 않는 `EXPLAIN`, 이들을 본문으로 하는 `WITH`다. 실행 중인 문장이 쓰기인지 볼 때 쓴다.
 - `lifts_read_only`: 읽기 전용을 푸는 문장인지. 두 경우를 본다.
   - `SHOW`가 아닌 문장에 `transaction_read_only`가 들어 있다. 문자열 안도 본다.
@@ -290,6 +290,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 연결을 바꿀 때는 비밀번호를 묻기 전에 묻는다.
   - 연결된 항목 삭제: 이미 있는 삭제 확인 창에 한 줄을 더한다.
   - 창을 닫을 때는 아직 묻지 않는다(#22).
+- **확인하는 동안 연결이 바뀌면 보내지 않는다.** 확인 창에는 확인할 때의 연결 이름이 보인다. 그사이 기다리던 연결 요청이 끝나 연결이 바뀌면 [실행]을 눌러도 보내지 않는다.
 - **Enter로 실행하지 않는다.**
   - GPUI Kit 대화상자는 Enter를 `on_ok`로 보낸다. 그래서 두 창의 `on_ok`는 아무것도 하지 않고 창을 닫지 않는다.
   - 실행·취소는 버튼으로만 한다.

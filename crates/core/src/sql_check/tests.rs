@@ -53,6 +53,27 @@ fn risky_statements_are_found() {
             &[DropColumn],
         ),
         ("DO $$ BEGIN DELETE FROM t; END $$", &[DoBlock]),
+        // 동적 SQL: 쓰기 단어가 본문 안의 문자열·달러 따옴표에 있다.
+        (
+            "DO $$ DECLARE r RECORD; BEGIN FOR r IN (SELECT tablename FROM pg_tables) LOOP EXECUTE 'DROP TABLE IF EXISTS ' || quote_ident(r.tablename) || ' CASCADE'; END LOOP; END $$",
+            &[DoBlock],
+        ),
+        (
+            "DO $$ BEGIN EXECUTE format('TRUNCATE %I', 'orders'); END $$",
+            &[DoBlock],
+        ),
+        (
+            "DO $body$ BEGIN EXECUTE $q$DELETE FROM orders$q$; END $body$",
+            &[DoBlock],
+        ),
+        // 영국식 철자도 실행한다.
+        ("EXPLAIN ANALYSE DELETE FROM orders", &[DeleteWithoutWhere]),
+        (
+            "EXPLAIN (ANALYSE) DELETE FROM orders",
+            &[DeleteWithoutWhere],
+        ),
+        // 줄 주석은 CR 하나로도 끝난다.
+        ("-- note\rDELETE FROM orders", &[DeleteWithoutWhere]),
         (
             "SELECT 1; DELETE FROM t; DROP TABLE u",
             &[DeleteWithoutWhere, Drop],
@@ -149,6 +170,8 @@ fn read_statements_are_recognized() {
     let writes = [
         "SELECT * INTO t2 FROM t",
         "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+        "EXPLAIN ANALYSE DELETE FROM t WHERE id = 1",
+        "-- note\rDELETE FROM t WHERE id = 1",
         "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
         "UPDATE t SET a = 1 WHERE id = 1",
         "INSERT INTO t VALUES (1)",

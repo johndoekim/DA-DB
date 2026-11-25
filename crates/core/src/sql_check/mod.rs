@@ -140,6 +140,9 @@ const MAIN_STATEMENT_WORDS: [&str; 7] = [
     "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE",
 ];
 
+/// `EXPLAIN`을 실행하게 하는 옵션. PostgreSQL 서버는 영국식 철자도 받는다.
+const ANALYZE_WORDS: [&str; 2] = ["ANALYZE", "ANALYSE"];
+
 /// 괄호 안에서 시작하면 쓰기인 단어.
 const WRITE_WORDS: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
 
@@ -326,13 +329,13 @@ impl<'a> Statement<'a> {
         let mut analyze = false;
         let mut index = from;
         while index < end {
-            if self.is(index, "ANALYZE") || self.is(index, "VERBOSE") {
-                analyze |= self.is(index, "ANALYZE");
+            if self.is_any(index, &ANALYZE_WORDS) || self.is(index, "VERBOSE") {
+                analyze |= self.is_any(index, &ANALYZE_WORDS);
                 index += 1;
             } else if self.tokens[index].kind == TokenKind::LParen {
                 let close = self.close[index];
                 analyze |= (index + 1..close).any(|at| {
-                    self.is(at, "ANALYZE")
+                    self.is_any(at, &ANALYZE_WORDS)
                         && !self.is_any(at + 1, &["FALSE", "OFF"])
                         && self.tokens.get(at + 1).is_none_or(|t| self.text(t) != "0")
                 });
@@ -355,17 +358,12 @@ impl<'a> Statement<'a> {
 
     /// `DO` 본문 문자열에 `UPDATE`·`DELETE`·`DROP`·`TRUNCATE` 단어가 있는지.
     fn do_body_writes(&self, from: usize, end: usize) -> bool {
-        self.tokens[from.min(end)..end].iter().any(|token| {
-            let TokenKind::Str { body } = &token.kind else {
-                return false;
-            };
-            let body = &self.sql[body.clone()];
-            tokenize(body, self.dialect).iter().any(|inner| {
-                ["UPDATE", "DELETE", "DROP", "TRUNCATE"]
-                    .iter()
-                    .any(|word| inner.is_word(body, word))
+        self.tokens[from.min(end)..end]
+            .iter()
+            .any(|token| match &token.kind {
+                TokenKind::Str { body } => mentions_write(&self.sql[body.clone()], self.dialect),
+                _ => false,
             })
-        })
     }
 
     /// `index`부터 `skip` 단어를 건너뛴 뒤의 이름.
@@ -437,6 +435,20 @@ impl<'a> Statement<'a> {
             || (0..self.tokens.len())
                 .any(|index| self.is(index, "READ") && self.is(index + 1, "WRITE"))
     }
+}
+
+/// `DO` 본문(PL/pgSQL)에 쓰기 단어가 있는지. 본문 안의 문자열·달러 따옴표도 들여다본다. 동적 SQL
+/// (`EXECUTE 'DROP TABLE ' || …`, `EXECUTE format('TRUNCATE %I', …)`)이 흔한 모양이기 때문이다.
+fn mentions_write(body: &str, dialect: SqlDialect) -> bool {
+    tokenize(body, dialect)
+        .iter()
+        .any(|token| match &token.kind {
+            TokenKind::Word => ["UPDATE", "DELETE", "DROP", "TRUNCATE"]
+                .iter()
+                .any(|word| token.is_word(body, word)),
+            TokenKind::Str { body: inner } => mentions_write(&body[inner.clone()], dialect),
+            _ => false,
+        })
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {

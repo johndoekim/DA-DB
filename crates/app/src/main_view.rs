@@ -87,6 +87,9 @@ pub struct MainView {
     events: Option<Task<()>>,
     /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
     last_run: Option<(RunId, String)>,
+    /// 연결에 성공한 횟수. 확인 창이 떠 있는 동안 연결이 바뀌었는지 가린다. 바뀌었으면 확인한 SQL을
+    /// 보내지 않는다(창에는 처음 연결의 이름이 보였다).
+    connects: u64,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
     /// 마지막으로 연 비밀번호 묻기 폼. 화면 테스트가 값을 채운다.
@@ -155,6 +158,7 @@ impl MainView {
             connecting: None,
             events: None,
             last_run: None,
+            connects: 0,
             dialog_form: None,
             prompt: None,
             probe_query,
@@ -207,10 +211,13 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let (name, tag) = self.connected_label(cx);
+        let connects = self.connects;
         let view = cx.entity().downgrade();
         let run: OnConfirm = Rc::new(move |_, cx| {
             view.update(cx, |view, cx| {
-                view.run(sql.clone(), FetchMode::OnScroll, cx);
+                if view.connects == connects {
+                    view.run(sql.clone(), FetchMode::OnScroll, cx);
+                }
             })
             .ok();
         });
@@ -460,6 +467,7 @@ impl MainView {
         let (status, active) = match result {
             Ok((session, mut events)) => {
                 let (transport, access) = (session.transport(), session.access());
+                self.connects += 1;
                 self.session = Some(session);
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
@@ -1540,6 +1548,61 @@ mod tests {
         assert_eq!(
             status_line(cx, handle).as_deref(),
             Some("읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다")
+        );
+    }
+
+    /// 실행 중에 읽기 전용을 푸는 문장을 막으면, 다시 실행처럼 이전 실행을 취소한다. 그러지 않으면 그
+    /// 실행의 상태를 잃어 더는 취소할 수 없다.
+    #[gpui_kit::test]
+    fn blocking_while_running_cancels_previous_run(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        start_sleep(cx, handle, &view);
+
+        run_sql(
+            cx,
+            handle,
+            &view,
+            "SELECT current_setting('transaction_read_only')",
+        );
+
+        assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// 확인 창이 떠 있는 동안 연결이 바뀌면(기다리던 연결 요청이 끝남) 확인한 SQL을 새 연결로 보내지 않는다.
+    /// 창에는 처음 연결의 이름이 보였다.
+    #[gpui_kit::test]
+    fn confirmed_sql_is_not_sent_after_connection_changed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let other = save_profile(cx, &view, "다른 PG", PasswordStorage::Keychain, Some("pw"));
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "risk-run");
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.connect_saved_now(other, window, cx));
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Connected { ref name, .. } if name == "다른 PG"
+            )
+        });
+        click(cx, handle, "risk-run");
+        wait_gone(cx, handle, "risk-run");
+        for _ in 0..5 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        assert!(
+            !executed(&state)
+                .iter()
+                .any(|sql| sql == "DELETE FROM orders"),
+            "{:?}",
+            executed(&state)
         );
     }
 

@@ -133,8 +133,9 @@ impl Lexer<'_> {
         }
     }
 
+    /// 줄 주석은 `\n`이나 `\r`에서 끝난다(PostgreSQL의 줄바꿈은 둘 다다).
     fn skip_line_comment(&mut self) {
-        self.skip_while(|b| b != b'\n');
+        self.skip_while(|b| b != b'\n' && b != b'\r');
     }
 
     /// PostgreSQL 블록 주석은 중첩된다.
