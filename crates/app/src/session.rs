@@ -229,6 +229,20 @@ impl SessionHandle {
         self.send(Command::Close { run });
     }
 
+    /// `run` 실행을 취소하고, 나간 취소 요청이 서버에 닿을 때까지 최대 `limit` 기다린다. 창을 닫을 때
+    /// 쓴다. 돌려준 future는 어느 실행기에서나 기다릴 수 있다(기다리는 일은 tokio에서 한다).
+    pub fn cancel_and_wait(&self, run: RunId, limit: Duration) -> impl Future<Output = ()> + use<> {
+        self.gate.cancel(run);
+        let gate = Arc::clone(&self.gate);
+        let waiting = runtime::spawn(async move { gate.wait_idle(limit).await });
+        async move {
+            // 런타임은 연결할 때 이미 만들었다. 못 띄웠으면 기다릴 것 없이 닫는다.
+            if let Ok(waiting) = waiting {
+                waiting.await;
+            }
+        }
+    }
+
     /// `run` 실행을 취소한다. 실행 중이면 서버에 취소를 보내고 기다리지 않는다. 아직 시작하지 않았으면
     /// 보내지 않는다. 다음 실행은 이 취소 요청이 서버에 닿은 뒤에 시작한다.
     pub fn cancel(&self, run: RunId) {

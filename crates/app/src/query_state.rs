@@ -22,6 +22,9 @@ pub const CHUNK: ChunkLimit = ChunkLimit {
 /// 더 받을 행이 남은 결과를 이만큼(분) 더 받지 않으면 닫는다. 사람이 결과를 보고 판단하는 동안에는
 /// 닫히지 않고, 자리를 비운 사이 몇 시간씩 서버 쿼리가 열려 있지 않을 만큼이다.
 pub const IDLE_CLOSE_MINUTES: u64 = 5;
+/// 창을 닫을 때 취소 요청이 서버에 닿기를 기다리는 최대 시간. 원격 서버(TLS 연결 포함)에도 대개
+/// 닿고, 닿지 못해도 창이 오래 남지 않을 만큼이다.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// 세션 작업이 예기치 않게 끝났을 때(패닉 포함) 연결 상태와 실행 상태에 보이는 문구.
 pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났다. 다시 연결한다";
 /// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은

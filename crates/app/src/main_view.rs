@@ -26,10 +26,10 @@ use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::ConnectionStore;
-use crate::query_state::{SESSION_ENDED_TEXT, line_col};
+use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
-use crate::session::{self, RunId, Session, SessionEvent, SessionOptions};
+use crate::session::{self, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
 
@@ -106,6 +106,8 @@ pub struct MainView {
     dialog_form: Option<Entity<ConnectionForm>>,
     /// 마지막으로 연 비밀번호 묻기 폼. 화면 테스트가 값을 채운다.
     prompt: Option<Entity<PasswordPrompt>>,
+    /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
+    closing: bool,
     /// 측정 모드에서 연결되면 실행할 쿼리.
     probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
@@ -162,6 +164,27 @@ impl MainView {
             probe_query = Some((probe.sql.clone(), FetchMode::All));
             crate::scroll_probe::start(probe, results.clone(), window);
         }
+        // 창을 닫을 때 실행 중인 쿼리를 다룬다. 닫기를 한 번 멈추고, 취소가 서버에 닿은 뒤 코드로 닫는다.
+        let closer = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closer
+                .update(cx, |view, cx| view.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        // 창 닫기가 아닌 길로 앱이 끝날 때(로그오프 등). GPUI가 200 ms까지만 기다린다.
+        let quit = cx.on_app_quit(|view, cx| {
+            let wait = if view.closing {
+                None
+            } else {
+                view.active_run(cx)
+                    .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
+            };
+            async move {
+                if let Some(wait) = wait {
+                    wait.await;
+                }
+            }
+        });
         let mut view = Self {
             panel,
             store,
@@ -176,9 +199,10 @@ impl MainView {
             connects: 0,
             dialog_form: None,
             prompt: None,
+            closing: false,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![panel_events, run],
+            _subscriptions: vec![panel_events, run, quit],
         };
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
@@ -283,6 +307,56 @@ impl MainView {
         last.ranges
             .get(last.current)
             .and_then(|range| last.source.get(range.clone()))
+    }
+
+    /// 취소 버튼이 보이는 실행과 그 세션의 손잡이.
+    fn active_run(&self, cx: &App) -> Option<(SessionHandle, RunId)> {
+        let session = self.session.as_ref()?;
+        let state = self.results.read(cx).state(cx);
+        if !state.can_cancel() {
+            return None;
+        }
+        Some((session.handle(), state.active_run()?))
+    }
+
+    /// 사용자가 창을 닫으려 한다. 실행 중이 아니면 바로 닫는다(`true`). 실행 중인 쓰기가 있으면 먼저 묻고,
+    /// 실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린 뒤 코드로 닫는다(`false`).
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            return false;
+        }
+        if self.active_run(cx).is_none() {
+            return true;
+        }
+        match self.running_write_preview(cx) {
+            Some(preview) => {
+                let view = cx.entity().downgrade();
+                let close: OnConfirm = Rc::new(move |window, cx| {
+                    view.update(cx, |view, cx| view.begin_close(window, cx))
+                        .ok();
+                });
+                open_running_write_confirm(window, cx, &preview, RunningAction::Close, close);
+            }
+            None => self.begin_close(window, cx),
+        }
+        false
+    }
+
+    /// 실행 중인 쿼리에 취소를 보내고, 서버에 닿으면(또는 [`CLOSE_WAIT`]이 지나면) 창을 닫는다. 그사이
+    /// 실행이 끝났으면 바로 닫는다.
+    fn begin_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = true;
+        let wait = self
+            .active_run(cx)
+            .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT));
+        self.results.update(cx, ResultPanel::show_closing);
+        cx.spawn_in(window, async move |_, cx| {
+            if let Some(wait) = wait {
+                wait.await;
+            }
+            cx.update(|window, _| window.remove_window()).ok();
+        })
+        .detach();
     }
 
     /// 지금 연결에서 실행 중인 쓰기 문장의 미리 보기. 연결을 바꾸거나 지우면 그 문장이 취소된다.
@@ -725,7 +799,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
-        WindowBounds, WindowOptions, px, size,
+        VisualTestContext, WindowBounds, WindowOptions, px, size,
     };
     use tempfile::TempDir;
 
@@ -2727,6 +2801,89 @@ mod tests {
         settle(cx, |cx| {
             matches!(query_state(cx, &view), QueryState::Cancelled { .. })
         });
+    }
+
+    /// 사용자가 창을 닫은 것처럼 닫기 훅을 부른다. 창을 바로 닫아도 되면 `true`.
+    fn request_close(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        VisualTestContext::from_window(handle, cx).simulate_close()
+    }
+
+    fn window_closed(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| cx.windows().is_empty())
+    }
+
+    #[gpui_kit::test]
+    fn closing_while_idle_closes_at_once(cx: &mut TestAppContext) {
+        let (handle, _view, state, _fx) = connected(cx);
+
+        assert!(request_close(cx, handle));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn closing_during_write_asks_first(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view, &state);
+
+        assert!(!request_close(cx, handle));
+        wait_shown(cx, handle, "running-preview");
+        click(cx, handle, "running-keep");
+        cx.run_until_parked();
+
+        assert!(!window_closed(cx));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn confirming_close_cancels_then_closes(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view, &state);
+        assert!(!request_close(cx, handle));
+        wait_shown(cx, handle, "running-cancel");
+
+        click(cx, handle, "running-cancel");
+
+        settle(cx, window_closed);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui_kit::test]
+    fn closing_during_read_cancels_and_closes(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view, &state);
+        // 취소가 닿기까지 시간이 걸려야 닫는 중 문구를 읽을 수 있다.
+        *state.cancel_delay.lock().unwrap() = Duration::from_millis(300);
+
+        let start = Instant::now();
+        assert!(!request_close(cx, handle));
+
+        assert!(!exists(cx, handle, "running-preview"));
+        assert_eq!(
+            status_line_raw(cx, handle).as_deref(),
+            Some("취소를 보내는 중…")
+        );
+        settle(cx, window_closed);
+        let took = start.elapsed();
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert!(
+            took >= Duration::from_millis(250),
+            "취소가 닿기를 기다려야 한다: {took:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn close_wait_is_capped(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view, &state);
+        *state.cancel_delay.lock().unwrap() = Duration::MAX;
+
+        let start = Instant::now();
+        assert!(!request_close(cx, handle));
+        settle(cx, window_closed);
+        let took = start.elapsed();
+
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[gpui_kit::test]

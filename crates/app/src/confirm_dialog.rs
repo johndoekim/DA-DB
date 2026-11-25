@@ -29,6 +29,8 @@ pub enum RunningAction {
     Run,
     /// 다른 연결로 연결한다(다시 연결 포함).
     Connect,
+    /// 창을 닫는다.
+    Close,
 }
 
 impl RunningAction {
@@ -36,6 +38,7 @@ impl RunningAction {
         match self {
             Self::Run => "취소하고 실행",
             Self::Connect => "취소하고 연결",
+            Self::Close => "취소하고 닫기",
         }
     }
 }

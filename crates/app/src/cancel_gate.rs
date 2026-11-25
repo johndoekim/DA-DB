@@ -96,6 +96,22 @@ impl CancelGate {
         }
     }
 
+    /// 나가 있는 취소 요청이 모두 끝나거나 `limit`이 지날 때까지 기다린다. 창을 닫기 전에 취소가 서버에
+    /// 닿게 하려고 쓴다.
+    pub(crate) async fn wait_idle(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let mut settled = pin!(self.settled.notified());
+            settled.as_mut().enable();
+            if self.lock().in_flight == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, settled).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// 문장이 끝났다(결과를 열었으면 닫은 뒤). 이 뒤의 취소는 서버에 보내지 않는다.
     pub(crate) fn end(&self) {
         self.lock().executing = None;

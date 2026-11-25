@@ -287,6 +287,8 @@ pub struct ResultPanel {
     table: Entity<TableState<ResultTableDelegate>>,
     /// 첫 응답을 기다리는 동안 1초마다 상태 줄을 다시 그리는 작업. 새 실행이 오면 바꾼다.
     ticker: Option<Task<()>>,
+    /// 창을 닫으려고 취소를 보내는 중이다.
+    closing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -309,6 +311,7 @@ impl ResultPanel {
         Self {
             table,
             ticker: None,
+            closing: false,
             _subscriptions: vec![widths, redraw],
         }
     }
@@ -426,6 +429,12 @@ impl ResultPanel {
         });
     }
 
+    /// 창을 닫으려고 실행 중인 쿼리에 취소를 보냈다. 서버에 닿을 때까지 창이 잠깐 남는다.
+    pub fn show_closing(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        cx.notify();
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
@@ -527,10 +536,13 @@ impl Render for ResultPanel {
             ),
             _ => Elapsed::Unknown,
         };
-        let status =
+        let status = if self.closing {
+            "취소를 보내는 중…".to_owned()
+        } else {
             delegate
                 .state
-                .status_text(delegate.rows.columns().len(), delegate.progress, elapsed);
+                .status_text(delegate.rows.columns().len(), delegate.progress, elapsed)
+        };
         let can_cancel = delegate.state.can_cancel();
         v_flex()
             .size_full()
