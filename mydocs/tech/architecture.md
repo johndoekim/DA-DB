@@ -36,6 +36,7 @@ DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기
 #[async_trait::async_trait]
 pub trait Driver: Send + Sync {
     fn id(&self) -> &'static str;
+    fn dialect(&self) -> SqlDialect;         // 실행 전 판별에 쓰는 SQL 방언(#20)
     async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
 }
 
@@ -73,8 +74,9 @@ pub trait CancelHandle: Send + Sync {
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 한 번에 문장 하나를 실행한다. 여러 문장은 서버 에러다.
 - 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
+- **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
-**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드를 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드, 접근 방식(`AccessMode::{ReadWrite, ReadOnly}`, #20)을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
 
@@ -96,6 +98,7 @@ pub trait CancelHandle: Send + Sync {
 |---|---|---|
 | `ConnectError` | `Unreachable(BoxError)` | 서버에 닿지 못함(주소, 포트, 시간 초과) |
 | | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
+| | `ReadOnlyNotApplied` | 읽기 전용을 요청했는데 DB에 걸지 못했거나 걸렸는지 확인하지 못함(#20) |
 | | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `Other`. 화면은 갈래마다 할 일을 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
@@ -123,6 +126,7 @@ pub trait CancelHandle: Send + Sync {
 - **세션**(`app/src/session.rs`): 연결 하나마다 tokio 작업 하나가 연결과 열린 결과를 든다. 결과 스트림이 연결을 빌리기 때문이다.
   - 화면이 보내는 명령: `Execute`(첫 1,000행까지 받음), `NextChunk`, `Close`
   - 세션이 보내는 이벤트: `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`
+  - 연결할 때 드라이버의 방언과 접근 방식을 받아 둔다(`Session::dialect`, `Session::access`). 실행 전 판별에 쓴다.
   - 명령과 이벤트에는 실행 번호(`RunId`)가 붙는다. 다시 실행했을 때 이전 실행의 늦은 이벤트를 화면이 버린다.
   - 요청보다 적게 온 묶음 뒤에는 바로 `End`를 보낸다(`next_chunk` 약속상 결과의 끝이다). 그래서 작은 결과는 다음 요청 없이 바로 다 받음이 된다.
   - 실행 중이거나 결과를 열고 있는 세션을 버리면(다시 연결, 연결 끊김, 창 닫기) 먼저 취소를 보낸다. 그 실행에는 이벤트가 더 오지 않으므로 결과 패널은 "취소됨"으로 끝낸다(연결 끊김이면 그 에러를 보인다).
@@ -137,6 +141,7 @@ pub trait CancelHandle: Send + Sync {
   | `Done`, `CommandDone` | 다 받음, 열 없는 문장 완료 |
   | `Cancelling`, `Cancelled` | 취소를 보냄(그 뒤에 온 행도 붙인다), 취소됨(받은 행은 남김) |
   | `Failed { message, position }` | 실패. 서버 에러 위치로 에디터 커서를 옮긴다 |
+  | `ReadOnlyBlocked` | 읽기 전용 연결에서 읽기 전용을 푸는 문장이라 보내지 않았다(#20) |
 
   - 지금 실행이 아닌 이벤트는 상태를 바꾸지 않는다.
   - 취소를 보냈어도 문장이 먼저 끝나 `Command`가 오면 `CommandDone`이다. 변경은 이미 반영됐다.
@@ -163,7 +168,7 @@ pub trait CancelHandle: Send + Sync {
 
 ```toml
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-version = 2
+version = 3
 
 [[connections]]
 id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
@@ -176,10 +181,13 @@ database = "postgres"
 password = "keychain"        # 또는 "ask"(연결할 때 묻기). 비밀번호 자체는 없다
 tls = "verify-full"          # disable, prefer, require, verify-ca, verify-full(#19)
 tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드시, verify-full은 빼도 된다
+access = "read-only"         # read-write, read-only(#20)
+tag = "production"           # none, production(#20)
 ```
 
 - **형식 2**(#19): `tls`는 반드시 있어야 한다(빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 평문이 된다). `tls_ca_file`은 검증 모드에서만 받는다(libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다). 형식 1 파일은 연결마다 `tls = "disable"`을 넣어 읽고 다음 저장 때 형식 2로 쓴다. 형식을 올리면서 연결 동작이 바뀌지 않게 하려는 것이다.
-- **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: #20의 읽기 전용 표시)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
+- **형식 3**(#20): `access`와 `tag`는 반드시 있어야 한다. 빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 쓰기 가능이 된다. 형식 2 파일은 연결마다 `access = "read-write"`, `tag = "none"`을 넣어 읽고(형식 1은 1 → 2 → 3), 다음 저장 때 형식 3으로 쓴다. 형식 2에 이 칸이 이미 있으면 읽지 않는다.
+- **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 `access`)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
 - **저장**: 같은 폴더의 `connections.toml.{프로세스 id}.tmp`에 다 쓴 뒤 이름을 바꾼다. 앱을 둘 띄워 함께 고치면 나중에 저장한 쪽이 이긴다.
@@ -210,6 +218,83 @@ tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드�
 - 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 연결된 항목을 지우면 먼저 연결을 끊는다.
 - 측정 모드 연결(`DADB_PROBE_CONNECT`, TLS 모드는 `DADB_PROBE_TLS`)은 목록과 키체인을 거치지 않는다.
 - 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
+
+## 안전 장치
+
+#20에서 정했다. 정한 이유와 검토한 안은 [Task #20 수행계획서](../plans/task_20.md) 3절과 4절에 있다. 판별은 core의 순수 함수가 하고, 화면은 그 결과로 할 일을 정한다.
+
+**위험한 SQL 판별**(`dadb_core::sql_check`)
+- 직접 짠 토크나이저로 주석, 문자열(`'…'`, `E'…'`), 따옴표 식별자, 달러 따옴표를 한 덩어리로 묶고 최상위 `;`로 문장을 나눈다.
+  - 그 안의 단어는 키워드로 보지 않는다.
+  - 닫히지 않은 문자열·주석은 입력 끝까지로 본다.
+  - 1 MB SQL 판별에 약 11 ms(release)다.
+- `find_risks(sql, dialect)`는 `Risk { kind, statement, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `target`은 쓴 그대로의 대상 이름이다.
+
+  | `RiskKind` | 잡는 경우 |
+  |---|---|
+  | `UpdateWithoutWhere`, `DeleteWithoutWhere` | 같은 깊이에 `WHERE`가 없는 `UPDATE`·`DELETE`. 서브쿼리 안의 `WHERE`는 세지 않는다 |
+  | `Drop`, `Truncate` | 문장을 시작하는 `DROP`(모든 객체), `TRUNCATE` |
+  | `DropColumn` | `ALTER TABLE … DROP [COLUMN]`. `DROP CONSTRAINT`, `DROP DEFAULT`·`NOT NULL`·`IDENTITY`·`EXPRESSION`은 아니다 |
+  | `DoBlock` | 본문에 `UPDATE`·`DELETE`·`DROP`·`TRUNCATE` 단어가 있는 `DO` 블록 |
+
+  - 규칙을 적용하는 시작점은 다섯 곳이다.
+    - 문장의 처음
+    - `WITH` 뒤 본문 문장
+    - `UPDATE`·`DELETE`·`WITH`로 시작하는 괄호 묶음(CTE 본문, `COPY (…)`)
+    - `PREPARE … AS` 뒤
+    - 실행하는 `EXPLAIN ANALYZE` 뒤
+- `is_read_only_sql`: 모든 문장이 읽기 문장인지. 읽기 문장은 `INTO` 없는 `SELECT`, `VALUES`, `TABLE`, `SHOW`, 실행하지 않는 `EXPLAIN`, 이들을 본문으로 하는 `WITH`다. 실행 중인 문장이 쓰기인지 볼 때 쓴다.
+- `lifts_read_only`: 읽기 전용을 푸는 문장인지. 두 경우를 본다.
+  - `SHOW`가 아닌 문장에 `transaction_read_only`가 들어 있다. 문자열 안도 본다.
+  - `READ WRITE`가 이어서 나온다.
+- **한계**
+  - 함수·프로시저 호출 안의 쓰기와 트리거·룰의 쓰기는 잡지 못한다.
+  - `MERGE`는 잡지 않는다. 늘 `ON` 조건이 있어 "WHERE 없는" 문장이 아니다.
+  - 판별은 PostgreSQL 기본값 `standard_conforming_strings = on`을 기준으로 한다.
+  - 그래서 운영 DB는 읽기 전용 연결로 막는다.
+- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. 지금은 `SqlDialect::Postgres` 하나다. MySQL·SQLite(#27, #28)는 방언 규칙(백틱, `#` 주석 등)을 더한다.
+
+**읽기 전용 연결**(`ConnectionConfig.access`)
+- 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 쓰기가 되는 연결을 조용히 돌려주지 않는다.
+- **PostgreSQL**
+  - 시작 매개변수 `options=-c default_transaction_read_only=on`을 넘긴다.
+  - 연결 직후 `SHOW transaction_read_only`가 `on`인지 본다. 연결 시간 제한 안에서 한다.
+  - 쓰기는 서버가 `25006`으로 거절한다. 화면은 서버 문구를 그대로 보인다.
+- **`SET`으로 걸지 않는 이유**: `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
+- **연결 풀러**: 시작 매개변수를 버리는 풀러(PgBouncer `ignore_startup_parameters = options`)를 거치면 확인에서 걸려 연결이 실패한다. 실패하는 쪽으로 둔 것은 의도다.
+- **권한 경계가 아니다**: 실수를 막는 장치다. 다른 도구나 의도적인 우회는 막지 못한다. 진짜로 막으려면 DB 계정 권한을 쓴다.
+
+**운영 표시**(`ConnectionTag`, `dadb-config`)
+- 지금 값은 없음과 운영이다.
+- 운영 연결은 두 곳에 보인다.
+  - 목록: 이름 앞에 `운영`을 붙인다.
+  - 작업 영역: 연결된 동안 에디터 위에 빨간 띠를 둔다. 문구는 `운영 · {이름} · 읽기 전용` 또는 `쓰기 가능`이다.
+- 편집 대화상자에서 운영을 켜면 읽기 전용도 켜진다(끌 수 있다). 확인 규칙은 바꾸지 않는다.
+- 목록의 읽기 전용 연결은 연결 대상 앞에 `읽기 전용 · `을 붙인다. 패널 폭에서 긴 연결 대상은 끝이 잘리기 때문이다.
+- 상태 줄과 띠는 연결할 때의 값을 보이고, 목록은 저장된 값을 보인다. 둘이 다르면 패널에 "다시 연결하면 반영된다"를 보인다.
+
+**실행 전 확인**(app `run_guard.rs`, `confirm_dialog.rs`)
+
+```
+Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
+               ├ Go ──────────────────────────────▶ 보낸다
+               ├ Blocked(읽기 전용을 푸는 문장) ────▶ 보내지 않고 상태 줄에 알린다
+               └ Ask ─▶ 실행 중인 쓰기 확인 ─▶ 위험한 SQL 확인 ─▶ 보낸다(이전 실행은 이때 취소)
+                          └ 계속 기다림: 멈춤      └ 취소·Esc: 멈춤(이전 실행은 그대로)
+```
+
+- 읽기 전용 연결은 확인 창을 띄우지 않는다. DB가 거절한다.
+- **실행 중인 쓰기**
+  - 언제: 취소 버튼이 보이는 동안 그 SQL이 읽기 문장이 아니면 묻는다.
+  - 묻는 경우: 다시 실행, 다른 연결로 연결, 다시 연결
+  - 연결을 바꿀 때는 비밀번호를 묻기 전에 묻는다.
+  - 연결된 항목 삭제: 이미 있는 삭제 확인 창에 한 줄을 더한다.
+  - 창을 닫을 때는 아직 묻지 않는다(#22).
+- **Enter로 실행하지 않는다.**
+  - GPUI Kit 대화상자는 Enter를 `on_ok`로 보낸다. 그래서 두 창의 `on_ok`는 아무것도 하지 않고 창을 닫지 않는다.
+  - 실행·취소는 버튼으로만 한다.
+  - 창이 포커스를 쥐므로 Ctrl+Enter도 에디터에 닿지 않는다.
+- **측정 모드**: 측정 모드 연결은 읽기·쓰기이고 표시가 없다. `MainView::run`은 확인 없이 보내는 길로 남아 측정 모드가 쓴다.
 
 ## 결과 타입
 

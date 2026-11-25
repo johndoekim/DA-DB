@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/rust_style.md
-last_verified: 2026-11-22
+last_verified: 2026-11-25
 ---
 
 # Rust 코딩 지침
@@ -26,7 +26,7 @@ Microsoft [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guideline
 | `app` | GPUI 화면과 상태 | 상태는 GPUI 방식대로 바꾼다. 무엇을 할지 판단하는 로직은 `core` 함수를 부른다 |
 
 순수 함수로 떼어 낼 대상의 예
-- 위험 SQL 판별: SQL 문자열을 받아 WHERE 없는 `UPDATE`/`DELETE`, `DROP`/`TRUNCATE`인지 판단한다(CLAUDE.md 7절).
+- 위험 SQL 판별: SQL 문자열을 받아 WHERE 없는 `UPDATE`/`DELETE`, `DROP`/`TRUNCATE`인지 판단한다(CLAUDE.md 7절). `dadb_core::sql_check`(#20)
 - 셀 표시: `Value`와 표시 옵션을 받아 화면에 그릴 문자열을 만든다. 보이는 셀에만 부른다(CLAUDE.md 5절).
 - 타입 매핑: DB 고유 타입과 값을 `Value`로 바꾼다.
 - 스크롤 위치에서 다음에 요청할 행 범위를 계산한다.
