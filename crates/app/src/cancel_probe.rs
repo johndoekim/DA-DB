@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::{App, Entity, Window};
 
-use crate::query_state::QueryState;
+use crate::query_state::{Elapsed, Progress, QueryState};
 use crate::result_panel::ResultPanel;
 
 /// 결과 파일 경로를 담는 환경변수 이름.
@@ -96,7 +96,7 @@ impl Runner {
                 self.lines.push(format_line(
                     "first_frame_after",
                     now_ms(),
-                    &state.status_text(columns),
+                    &state.status_text(columns, Progress::ONE, Elapsed::Unknown),
                 ));
                 Phase::WaitCancelled {
                     since: Instant::now(),

@@ -2,6 +2,10 @@
 //!
 //! I/O가 없는 순수 함수다. 화면은 Ctrl+Enter를 누를 때 한 번 부른다. 입력 길이에 선형이다.
 //!
+//! 문장은 최상위 `;`에서 나눈다. 문자열, 따옴표 식별자, 달러 따옴표, 주석, 괄호 안의 `;`에서는 나누지 않고,
+//! `BEGIN ATOMIC … END` 함수 본문(PostgreSQL 14+) 안의 `;`에서도 나누지 않는다. 빈 줄은 구분이 아니다.
+//! 실행할 문장을 고르는 일([`statements_to_run`])과 판별이 같은 나누기를 쓴다.
+//!
 //! 판정은 거짓 경보보다 놓치는 쪽이 비싸다는 기준으로 보수적으로 둔다. 그래도 SQL 문자열만 보므로 다음은
 //! 잡지 못한다.
 //! - 함수·프로시저 호출(`SELECT f()`, `CALL p()`) 안의 쓰기, 트리거·룰이 만드는 쓰기. 운영 DB는 읽기
@@ -52,11 +56,85 @@ pub struct Risk {
     pub target: Option<String>,
 }
 
+/// 클라이언트와 데이터를 주고받는 `COPY`의 방향. 앱에는 보낼 데이터도, 받은 데이터를 둘 곳도 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCopy {
+    /// `COPY … FROM STDIN`
+    FromStdin,
+    /// `COPY … TO STDOUT`
+    ToStdout,
+}
+
+/// SQL을 문장으로 나눈다. 범위는 첫 토큰 시작부터 마지막 토큰 끝까지이고 `;`는 넣지 않는다
+/// ([`Risk::statement`]와 같다). 빈 문장(주석만 있는 것 포함)은 없다.
+#[must_use]
+pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<Range<usize>> {
+    let tokens = tokenize(sql, dialect);
+    statement_ranges(sql, &tokens)
+        .into_iter()
+        .map(|range| byte_span(&tokens[range]))
+        .collect()
+}
+
+/// 실행할 문장들의 범위(`sql` 기준)를 고른다.
+///
+/// - `selection`이 비어 있지 않으면 그 안의 글자만 나눈다. 문장 중간부터 골라도 고른 그대로다.
+/// - 비어 있으면 `selection.start`를 커서로 보고 문장 하나를 고른다. 커서가 문장 영역(첫 토큰부터 끝
+///   `;`까지) 안에 있으면 그 문장이고, 두 영역에 걸치면 앞 문장이다. 문장 사이나 마지막 문장 뒤면 바로
+///   앞 문장, 첫 문장 앞이면 첫 문장이다.
+/// - `selection`이 `sql` 밖이거나 글자 경계가 아니면 빈 목록이다. 실행할 문장이 없을 때도 그렇다.
+#[must_use]
+pub fn statements_to_run(
+    sql: &str,
+    selection: Range<usize>,
+    dialect: SqlDialect,
+) -> Vec<Range<usize>> {
+    let Some(selected) = sql.get(selection.clone()) else {
+        return Vec::new();
+    };
+    if !selected.is_empty() {
+        return split_statements(selected, dialect)
+            .into_iter()
+            .map(|range| range.start + selection.start..range.end + selection.start)
+            .collect();
+    }
+    let cursor = selection.start;
+    let tokens = tokenize(sql, dialect);
+    // 문장마다 (범위, 영역 끝). 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
+    let areas: Vec<(Range<usize>, usize)> = statement_ranges(sql, &tokens)
+        .into_iter()
+        .map(|range| {
+            let span = byte_span(&tokens[range.clone()]);
+            let end = tokens
+                .get(range.end)
+                .filter(|token| token.kind == TokenKind::Semicolon)
+                .map_or(span.end, |semicolon| semicolon.span.end);
+            (span, end)
+        })
+        .collect();
+    let chosen = areas
+        .iter()
+        .find(|(span, end)| span.start <= cursor && cursor <= *end)
+        .or_else(|| areas.iter().rev().find(|(_, end)| *end < cursor))
+        .or_else(|| areas.first());
+    chosen.map(|(span, _)| span.clone()).into_iter().collect()
+}
+
+/// 클라이언트와 데이터를 주고받는 `COPY`(`FROM STDIN`, `TO STDOUT`)를 찾는다. 여러 문장이면 처음 찾은
+/// 것이다. 서버 파일(`FROM '/경로'`)이나 `PROGRAM`은 `None`이다.
+#[must_use]
+pub fn client_copy(sql: &str, dialect: SqlDialect) -> Option<ClientCopy> {
+    let tokens = tokenize(sql, dialect);
+    statements(sql, &tokens)
+        .into_iter()
+        .find_map(|statement| Statement::new(sql, statement, dialect).client_copy())
+}
+
 /// 확인을 받을 문장을 SQL에 나온 순서대로 찾는다.
 #[must_use]
 pub fn find_risks(sql: &str, dialect: SqlDialect) -> Vec<Risk> {
     let tokens = tokenize(sql, dialect);
-    statements(&tokens)
+    statements(sql, &tokens)
         .into_iter()
         .flat_map(|statement| Statement::new(sql, statement, dialect).risks())
         .collect()
@@ -70,7 +148,7 @@ pub fn find_risks(sql: &str, dialect: SqlDialect) -> Vec<Risk> {
 #[must_use]
 pub fn is_read_only_sql(sql: &str, dialect: SqlDialect) -> bool {
     let tokens = tokenize(sql, dialect);
-    statements(&tokens)
+    statements(sql, &tokens)
         .into_iter()
         .all(|statement| Statement::new(sql, statement, dialect).is_read())
 }
@@ -82,30 +160,64 @@ pub fn is_read_only_sql(sql: &str, dialect: SqlDialect) -> bool {
 #[must_use]
 pub fn lifts_read_only(sql: &str, dialect: SqlDialect) -> bool {
     let tokens = tokenize(sql, dialect);
-    statements(&tokens)
+    statements(sql, &tokens)
         .into_iter()
         .any(|statement| Statement::new(sql, statement, dialect).lifts_read_only())
 }
 
 /// 최상위 `;`로 나눈 문장들. 빈 문장은 버린다.
-fn statements(tokens: &[Token]) -> Vec<&[Token]> {
+fn statements<'t>(sql: &str, tokens: &'t [Token]) -> Vec<&'t [Token]> {
+    statement_ranges(sql, tokens)
+        .into_iter()
+        .map(|range| &tokens[range])
+        .collect()
+}
+
+/// 문장마다 토큰 위치 범위. 괄호 안과 `BEGIN ATOMIC … END` 본문 안의 `;`에서는 나누지 않는다. 본문 안의
+/// `CASE … END`도 세어 본문의 `END`와 구분한다. 빈 문장은 버린다.
+fn statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
-    let mut depth = 0_usize;
+    let mut parens = 0_usize;
+    let mut atomic = 0_usize;
+    let mut cases = 0_usize;
     let mut start = 0;
     for (index, token) in tokens.iter().enumerate() {
         match token.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth = depth.saturating_sub(1),
-            TokenKind::Semicolon if depth == 0 => {
-                out.push(&tokens[start..index]);
+            TokenKind::LParen => parens += 1,
+            TokenKind::RParen => parens = parens.saturating_sub(1),
+            TokenKind::Semicolon if parens == 0 && atomic == 0 => {
+                out.push(start..index);
                 start = index + 1;
+            }
+            TokenKind::Word => {
+                let after_begin = index
+                    .checked_sub(1)
+                    .is_some_and(|previous| tokens[previous].is_word(sql, "BEGIN"));
+                if after_begin && token.is_word(sql, "ATOMIC") {
+                    atomic += 1;
+                } else if atomic > 0 && token.is_word(sql, "CASE") {
+                    cases += 1;
+                } else if atomic > 0 && token.is_word(sql, "END") {
+                    if cases > 0 {
+                        cases -= 1;
+                    } else {
+                        atomic -= 1;
+                    }
+                }
             }
             _ => {}
         }
     }
-    out.push(&tokens[start..]);
-    out.retain(|statement| !statement.is_empty());
+    out.push(start..tokens.len());
+    out.retain(|range| !range.is_empty());
     out
+}
+
+/// 토큰들의 바이트 범위. 첫 토큰 시작부터 마지막 토큰 끝까지다.
+fn byte_span(tokens: &[Token]) -> Range<usize> {
+    let start = tokens.first().map_or(0, |t| t.span.start);
+    let end = tokens.last().map_or(0, |t| t.span.end);
+    start..end
 }
 
 /// `DROP` 뒤에서 객체 종류로 보고 건너뛰는 단어.
@@ -193,9 +305,27 @@ impl<'a> Statement<'a> {
 
     /// 문장 전체의 바이트 범위.
     fn range(&self) -> Range<usize> {
-        let start = self.tokens.first().map_or(0, |t| t.span.start);
-        let end = self.tokens.last().map_or(0, |t| t.span.end);
-        start..end
+        byte_span(self.tokens)
+    }
+
+    /// `COPY` 문장이면, 같은 깊이(괄호 밖)에서 `FROM STDIN`이나 `TO STDOUT`을 찾는다.
+    fn client_copy(&self) -> Option<ClientCopy> {
+        if !self.is(0, "COPY") {
+            return None;
+        }
+        let mut previous = None;
+        for index in self.same_depth(1, self.tokens.len()) {
+            if let Some(previous) = previous {
+                if self.is(previous, "FROM") && self.is(index, "STDIN") {
+                    return Some(ClientCopy::FromStdin);
+                }
+                if self.is(previous, "TO") && self.is(index, "STDOUT") {
+                    return Some(ClientCopy::ToStdout);
+                }
+            }
+            previous = Some(index);
+        }
+        None
     }
 
     /// `from`부터 `end` 앞까지, `from`과 같은 깊이의 토큰 위치들. 괄호 묶음은 건너뛴다.

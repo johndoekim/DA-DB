@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use super::{RiskKind, SqlDialect, find_risks, is_read_only_sql, lifts_read_only};
+use super::{
+    ClientCopy, RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql, lifts_read_only,
+    split_statements, statements_to_run,
+};
 
 const PG: SqlDialect = SqlDialect::Postgres;
 
@@ -228,4 +231,149 @@ fn one_megabyte_is_linear() {
     );
     // `--nocapture`로 돌려 값을 단계 보고서에 옮긴다.
     eprintln!("{} 바이트 판별에 {elapsed:?}", sql.len());
+}
+
+fn split(sql: &str) -> Vec<&str> {
+    split_statements(sql, PG)
+        .into_iter()
+        .map(|range| &sql[range])
+        .collect()
+}
+
+fn to_run(sql: &str, selection: std::ops::Range<usize>) -> Vec<&str> {
+    statements_to_run(sql, selection, PG)
+        .into_iter()
+        .map(|range| &sql[range])
+        .collect()
+}
+
+fn at_cursor(sql: &str, cursor: usize) -> Vec<&str> {
+    to_run(sql, cursor..cursor)
+}
+
+#[test]
+fn split_keeps_quoted_semicolons() {
+    assert_eq!(
+        split(
+            "SELECT ';'; SELECT $$a;b$$; -- x;
+SELECT (1;2)"
+        ),
+        ["SELECT ';'", "SELECT $$a;b$$", "SELECT (1;2)"]
+    );
+}
+
+#[test]
+fn split_skips_empty_and_comment_only() {
+    assert!(
+        split(
+            " ; /* a */ ;
+"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn begin_atomic_body_is_one_statement() {
+    let sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;                SELECT CASE WHEN true THEN 1 END; END; SELECT 2";
+
+    let statements = split(sql);
+
+    assert_eq!(statements.len(), 2, "{statements:?}");
+    assert_eq!(statements[1], "SELECT 2");
+}
+
+#[test]
+fn transaction_begin_still_splits() {
+    assert_eq!(
+        split("BEGIN; UPDATE t SET a = 1; COMMIT"),
+        ["BEGIN", "UPDATE t SET a = 1", "COMMIT"]
+    );
+}
+
+#[test]
+fn atomic_body_update_is_not_a_separate_risk() {
+    let body = "CREATE FUNCTION f() RETURNS void LANGUAGE sql                 BEGIN ATOMIC SELECT 1; UPDATE t SET a = 1; END";
+    let outside = "SELECT 1; UPDATE t SET a = 1";
+
+    assert_eq!(kinds(body), []);
+    assert_eq!(kinds(outside), [RiskKind::UpdateWithoutWhere]);
+}
+
+#[test]
+fn statement_at_cursor_boundaries() {
+    let sql = "SELECT 1;
+
+SELECT 2; -- c
+";
+
+    assert_eq!(at_cursor(sql, 3), ["SELECT 1"]);
+    assert_eq!(at_cursor(sql, 9), ["SELECT 1"], "`;` 바로 뒤");
+    assert_eq!(at_cursor(sql, 10), ["SELECT 1"], "문장 사이 빈 줄");
+    assert_eq!(at_cursor(sql, 11), ["SELECT 2"]);
+    assert_eq!(
+        at_cursor(sql, sql.len()),
+        ["SELECT 2"],
+        "마지막 문장 뒤 주석"
+    );
+    assert_eq!(at_cursor("  SELECT 1", 0), ["SELECT 1"], "첫 문장 앞");
+    assert_eq!(
+        at_cursor("SELECT 1;SELECT 2", 9),
+        ["SELECT 1"],
+        "앞 문장 우선"
+    );
+    assert!(at_cursor("", 0).is_empty());
+    assert!(at_cursor("-- only", 7).is_empty());
+}
+
+#[test]
+fn selection_runs_each_statement_inside() {
+    let sql = "SELECT 1; SELECT 2; SELECT 3";
+
+    let ranges = statements_to_run(sql, 10..28, PG);
+
+    assert_eq!(ranges, [10..18, 20..28]);
+}
+
+#[test]
+fn selection_cutting_a_string_is_one_statement() {
+    let sql = "SELECT 'a;b'; SELECT 2";
+
+    assert_eq!(to_run(sql, 9..sql.len()), ["b'; SELECT 2"]);
+}
+
+#[test]
+fn selection_out_of_range_is_empty() {
+    assert!(to_run("SELECT 1", 3..50).is_empty());
+    assert!(to_run("한글", 1..2).is_empty(), "글자 경계가 아니다");
+}
+
+#[test]
+fn client_copy_finds_stdio() {
+    let from_stdin = [
+        "COPY t FROM STDIN",
+        "copy t (a, b) from stdin with (format csv)",
+        "COPY BINARY t FROM STDIN",
+        "COPY t FROM stdin;",
+    ];
+    for sql in from_stdin {
+        assert_eq!(client_copy(sql, PG), Some(ClientCopy::FromStdin), "{sql}");
+    }
+    let to_stdout = [
+        "COPY (SELECT 1) TO STDOUT",
+        "COPY t TO STDOUT WITH CSV HEADER",
+    ];
+    for sql in to_stdout {
+        assert_eq!(client_copy(sql, PG), Some(ClientCopy::ToStdout), "{sql}");
+    }
+    let server_side = [
+        "COPY t FROM '/tmp/x'",
+        "COPY t TO PROGRAM 'gzip > x'",
+        "SELECT 'COPY t FROM STDIN'",
+        "/* COPY t FROM STDIN */ SELECT 1",
+        "COPY (SELECT * FROM stdin) TO '/tmp/x'",
+    ];
+    for sql in server_side {
+        assert_eq!(client_copy(sql, PG), None, "{sql}");
+    }
 }

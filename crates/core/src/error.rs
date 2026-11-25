@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::connection::TlsMode;
+use crate::sql_check::ClientCopy;
 use crate::value::Date;
 
 /// 드라이버 크레이트의 원인 에러를 담는 상자. core는 드라이버의 에러 타입을 모른다.
@@ -129,7 +130,10 @@ pub enum QueryError {
         #[source]
         source: BoxError,
     },
-    /// 드라이버가 처리하지 못한 응답을 받았다(예: `COPY`).
+    /// 클라이언트와 데이터를 주고받는 `COPY`(`FROM STDIN`, `TO STDOUT`)라 보내지 않았다. 연결은 그대로다.
+    #[error("COPY의 STDIN·STDOUT은 실행할 수 없습니다")]
+    ClientCopy(ClientCopy),
+    /// 드라이버가 처리하지 못한 응답을 받았다.
     #[error("드라이버가 예상하지 못한 응답입니다")]
     Unexpected(#[source] BoxError),
 }

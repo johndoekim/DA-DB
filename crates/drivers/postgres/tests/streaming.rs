@@ -4,11 +4,11 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    CHUNK_ROWS, all_rows, backend_activity, backend_pid, connect, observer, start_postgres,
+    CHUNK, CHUNK_ROWS, all_rows, backend_activity, backend_pid, connect, observer, start_postgres,
 };
 use dadb_core::{
-    Array, ArrayDim, Date, Execution, Interval, QueryError, ResultRows, Time, Timestamp,
-    TimestampTz, Value,
+    Array, ArrayDim, ChunkLimit, Date, Execution, Interval, QueryError, ResultRows, Time,
+    Timestamp, TimestampTz, Value,
 };
 
 /// 10만 행 × 20열. 값은 행 번호 `g`만으로 정해진다(기대값은 [`expected_row`]).
@@ -76,7 +76,7 @@ async fn hundred_thousand_rows_arrive_in_chunks() {
     };
     let mut rows = ResultRows::new(stream.columns().clone());
     let mut chunks = 0;
-    while let Some(chunk) = stream.next_chunk(CHUNK_ROWS).await.unwrap() {
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.unwrap() {
         assert_eq!((chunk.width(), chunk.row_count()), (WIDTH, CHUNK_ROWS));
         rows.push_chunk(chunk).unwrap();
         chunks += 1;
@@ -142,7 +142,7 @@ async fn large_result_is_not_read_ahead() {
         let Execution::Rows(mut stream) = conn.execute(sql).await.unwrap() else {
             panic!("열이 있는 결과여야 한다");
         };
-        let first = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        let first = stream.next_chunk(CHUNK).await.unwrap().unwrap();
         assert_eq!(first.row_count(), CHUNK_ROWS);
         // 받는 쪽이 멈추면 사이의 버퍼(소켓, Docker 포트 포워딩)가 찬 뒤 서버도 멈춘다. 미리 다
         // 읽어 가는 구현이면 state는 active여도 서버가 1천만 행 끝까지 계속 만든다.
@@ -163,7 +163,7 @@ async fn large_result_is_not_read_ahead() {
         received = first.row_count();
         let mut cancelled = false;
         for _ in 0..100_000 {
-            match stream.next_chunk(CHUNK_ROWS).await {
+            match stream.next_chunk(CHUNK).await {
                 Ok(Some(chunk)) => received += chunk.row_count(),
                 Ok(None) => break,
                 Err(QueryError::Cancelled) => {
@@ -193,7 +193,7 @@ async fn dropped_stream_leaves_connection_usable() {
         let Execution::Rows(mut stream) = conn.execute(HUNDRED_K_SQL).await.unwrap() else {
             panic!("열이 있는 결과여야 한다");
         };
-        stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        stream.next_chunk(CHUNK).await.unwrap().unwrap();
     }
 
     let rows = tokio::time::timeout(
@@ -248,7 +248,7 @@ async fn measure_receive_time() {
             panic!("열이 있는 결과여야 한다");
         };
         let mut rows = ResultRows::new(stream.columns().clone());
-        while let Some(chunk) = stream.next_chunk(CHUNK_ROWS).await.unwrap() {
+        while let Some(chunk) = stream.next_chunk(CHUNK).await.unwrap() {
             rows.push_chunk(chunk).unwrap();
         }
         assert_eq!(rows.row_count(), HUNDRED_K);
@@ -283,7 +283,7 @@ async fn measure_large_array() {
         let Execution::Rows(mut stream) = conn.execute(sql).await.unwrap() else {
             panic!("열이 있는 결과여야 한다");
         };
-        let chunk = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
         times.push(start.elapsed());
         let [Value::Array(array)] = chunk.row(0).unwrap() else {
             panic!("배열이어야 한다");
@@ -294,4 +294,48 @@ async fn measure_large_array() {
     println!("원소 100만 개 배열 수신: {times:?}");
     times.sort();
     println!("중앙값 {:?}", times[times.len() / 2]);
+}
+
+/// 값 하나가 1 메비바이트인 10행.
+const MEBIBYTE_ROWS_SQL: &str = "SELECT repeat('x', 1048576) FROM generate_series(1, 10)";
+const MIB: usize = 1024 * 1024;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn byte_limit_cuts_chunks() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let Execution::Rows(mut stream) = conn.execute(MEBIBYTE_ROWS_SQL).await.unwrap() else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    let limit = ChunkLimit {
+        rows: 1_000,
+        bytes: 4 * MIB,
+    };
+
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next_chunk(limit).await.unwrap() {
+        chunks.push((chunk.row_count(), stream.finished()));
+    }
+
+    assert_eq!(chunks, [(4, false), (4, false), (2, true)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row_bigger_than_limit_is_its_own_chunk() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let Execution::Rows(mut stream) = conn.execute(MEBIBYTE_ROWS_SQL).await.unwrap() else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    let limit = ChunkLimit {
+        rows: 1_000,
+        bytes: 10,
+    };
+
+    let mut sizes = Vec::new();
+    while let Some(chunk) = stream.next_chunk(limit).await.unwrap() {
+        sizes.push(chunk.row_count());
+    }
+
+    assert_eq!(sizes, [1; 10]);
 }

@@ -6,6 +6,7 @@ mod cancel;
 mod connection;
 mod decode;
 mod error;
+mod net;
 mod tls;
 
 use std::time::Duration;
@@ -15,8 +16,11 @@ use std::sync::Arc;
 use dadb_core::{
     AccessMode, ConnectError, Connection, ConnectionConfig, Driver, SqlDialect, Transport,
 };
+use tokio::net::TcpStream;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
+use crate::cancel::CancelTarget;
 use crate::connection::PgConnection;
 use crate::error::connect_failure;
 use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
@@ -70,29 +74,49 @@ impl Driver for PostgresDriver {
             pg_config.options(READ_ONLY_OPTIONS);
         }
         let progress = Arc::new(HandshakeProgress::new());
-        let tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress));
+        let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress));
+        let failure = |err| connect_failure(err, &config.tls, progress.get(), &config.host);
         let connected = async {
-            let (client, connection) = pg_config
-                .connect(tracked)
-                .await
-                .map_err(|err| connect_failure(err, &config.tls, progress.get(), &config.host))?;
             // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
-            tokio::spawn(connection);
+            let (client, target) = if config.host.starts_with('/') {
+                // Unix 소켓은 tokio-postgres가 맺고, 취소도 tokio-postgres가 기억한 곳으로 보낸다.
+                let (client, connection) = pg_config.connect(tracked).await.map_err(failure)?;
+                tokio::spawn(connection);
+                (client, CancelTarget::Driver)
+            } else {
+                // TCP는 직접 맺어 연결한 주소를 안다. 취소 요청을 같은 주소로 보낸다(`net` 모듈 설명).
+                let (stream, addr) = net::connect_tcp(&config.host, config.port)
+                    .await
+                    .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+                let tls_connect =
+                    MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tracked, &config.host)
+                        .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+                let (client, connection) = pg_config
+                    .connect_raw(stream, tls_connect)
+                    .await
+                    .map_err(failure)?;
+                tokio::spawn(connection);
+                let target = CancelTarget::Tcp {
+                    addr,
+                    host: config.host.clone(),
+                };
+                (client, target)
+            };
             if config.access == AccessMode::ReadOnly {
                 verify_read_only(&client).await?;
             }
-            Ok::<_, ConnectError>(client)
+            Ok::<_, ConnectError>((client, target))
         };
         // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회, 인증, 읽기 전용
         // 확인까지 묶어서 다시 제한한다.
-        let client = tokio::time::timeout(CONNECT_TIMEOUT, connected)
+        let (client, target) = tokio::time::timeout(CONNECT_TIMEOUT, connected)
             .await
             .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))??;
         let transport = match progress.get() {
             Handshake::Done => Transport::Tls,
             Handshake::NotStarted | Handshake::Started => Transport::Plain,
         };
-        Ok(Box::new(PgConnection::new(client, tls, transport)))
+        Ok(Box::new(PgConnection::new(client, tls, transport, target)))
     }
 }
 

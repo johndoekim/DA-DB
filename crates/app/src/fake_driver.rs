@@ -5,11 +5,14 @@
 //! | SQL | 동작 |
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
+//! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
+//! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
+//! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set`·`begin`·`start` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
 //!
 //! 앞의 `select `는 떼고 같은 규칙으로 처리한다. `select fake sleep`, `select fake rows N`은 실행 전 판별에서
@@ -22,11 +25,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig,
-    Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError, SqlDialect, TlsFailure,
-    TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ConnectError, Connection,
+    ConnectionConfig, Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError,
+    SqlDialect, TlsFailure, TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -45,6 +49,12 @@ pub struct FakeState {
     pub last_access: Mutex<Option<AccessMode>>,
     /// `execute`가 받은 SQL. 받은 그대로다.
     pub executed: Mutex<Vec<String>>,
+    /// 부른 순서: `execute:{sql}`, `reset`, `cancel-start`, `cancel-end`.
+    pub log: Mutex<Vec<String>>,
+    /// 취소 요청이 서버에 닿기까지 걸리는 시간. `Duration::MAX`면 닿지 않는다.
+    pub cancel_delay: Mutex<Duration>,
+    /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
+    pub read_rows: AtomicUsize,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -137,6 +147,7 @@ impl Connection for FakeConnection {
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .push(sql.to_owned());
+        self.state.record(format!("execute:{sql}"));
         let sql = sql.trim();
         let sql = sql
             .get(..7)
@@ -162,15 +173,26 @@ impl Connection for FakeConnection {
             self.state.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        if let Some(rows) = sql.strip_prefix("fake rows ") {
+        let (rows, delay) = match sql.strip_prefix("fake slow rows ") {
+            Some(rows) => (Some(rows), Some(SLOW_CHUNK_DELAY)),
+            None => (sql.strip_prefix("fake rows "), None),
+        };
+        if let Some(rows) = rows {
+            let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
+                Some(rows) => (rows, true),
+                None => (rows.trim(), false),
+            };
             let total = rows
-                .trim()
                 .parse()
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
             return Ok(Execution::Rows(Box::new(FakeStream {
                 columns: fake_columns(),
                 next: 0,
                 total,
+                delay,
+                lazy_end,
+                end_read: false,
+                state: Arc::clone(&self.state),
             })));
         }
         match sql {
@@ -193,6 +215,7 @@ impl Connection for FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             _ if writes => Ok(Execution::Command {
                 rows_affected: Some(1),
             }),
@@ -207,19 +230,55 @@ struct FakeCancel {
     state: Arc<FakeState>,
 }
 
+impl FakeState {
+    fn record(&self, entry: String) {
+        self.log
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(entry);
+    }
+}
+
 #[async_trait::async_trait]
 impl CancelHandle for FakeCancel {
+    fn reset(&self) {
+        self.state.record("reset".to_owned());
+    }
+
     async fn cancel(&self) -> Result<(), CancelError> {
+        self.state.record("cancel-start".to_owned());
         self.state.cancels.fetch_add(1, Ordering::SeqCst);
+        let delay = *self
+            .state
+            .cancel_delay
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
+        if delay == Duration::MAX {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(delay).await;
         self.state.wake.notify_one();
+        self.state.record("cancel-end".to_owned());
         Ok(())
     }
 }
+
+/// 가짜 결과의 행 하나를 바이트 한도에서 셀 크기.
+const FAKE_ROW_BYTES: usize = 1_024;
+
+/// `fake slow rows`가 묶음마다 기다리는 시간.
+const SLOW_CHUNK_DELAY: Duration = Duration::from_millis(50);
 
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
+    delay: Option<Duration>,
+    /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
+    lazy_end: bool,
+    /// `next_chunk`가 끝(`None`)을 돌려줬는지.
+    end_read: bool,
+    state: Arc<FakeState>,
 }
 
 #[async_trait::async_trait]
@@ -228,14 +287,25 @@ impl ResultStream for FakeStream {
         &self.columns
     }
 
-    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
-        let rows = max_rows.max(1).min(self.total - self.next);
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
+        let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
+        let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
+            self.end_read = true;
             return Ok(None);
         }
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
         Ok(Some(chunk))
+    }
+
+    fn finished(&self) -> bool {
+        self.next == self.total && (!self.lazy_end || self.end_read)
     }
 }
 

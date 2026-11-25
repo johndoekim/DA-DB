@@ -14,8 +14,8 @@ dadb-drivers = { path = "../drivers/registry" }
 dadb-config = { path = "../config" }
 # PC 시간대 조회(timestamptz 표시). 이미 GPUI Kit이 링크하는 것이다.
 chrono.workspace = true
-# 드라이버용 tokio 런타임. 첫 연결 때 만든다.
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+# 드라이버용 tokio 런타임. 첫 연결 때 만든다. macros는 세션 작업의 select!에 쓴다(컴파일 때만 쓴다).
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 # 측정용 빌드(frame-probe)에서만 쓴다: UI 스레드 CPU 시간, 페이지 폴트, QPC 시각.
 [target.'cfg(windows)'.dependencies]

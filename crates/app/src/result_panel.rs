@@ -4,6 +4,7 @@
 //! 문자열로 바꾼다.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dadb_core::{ColumnKind, ResultRows, Value};
 use gpui_kit::component::button::Button;
@@ -13,11 +14,11 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Task, Window, div, px,
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
-use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, QueryState};
+use crate::query_state::{CHUNK, CHUNK_ROWS, Elapsed, Progress, QueryState};
 use crate::session::{RunId, SessionEvent, SessionHandle};
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
@@ -45,6 +46,9 @@ fn chars_for_width(width: Pixels) -> usize {
     chars.clamp(MIN_CELL_CHARS, CELL_TEXT_MAX_CHARS)
 }
 
+/// 첫 응답을 기다리는 동안 상태 줄을 다시 그리는 간격. 경과 시간을 초 단위로 보인다.
+const TICK: Duration = Duration::from_secs(1);
+
 /// `DataTable`에 결과 저장소를 잇는 delegate.
 pub struct ResultTableDelegate {
     rows: ResultRows,
@@ -56,6 +60,14 @@ pub struct ResultTableDelegate {
     zone: PcTimeZone,
     /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
     state: QueryState,
+    /// 지금 실행이 몇 번째 문장을 실행 중인지.
+    progress: Progress,
+    /// 마지막으로 받은 묶음의 행 수. 다음 묶음을 요청할 때를 정한다.
+    last_chunk_rows: usize,
+    /// 지금 실행을 보낸 시각(GPUI 실행기 시계). 첫 응답을 기다리는 동안 상태 줄에 센다.
+    started: Option<Instant>,
+    /// 세션이 잰, 첫 응답까지 걸린 시간.
+    took: Option<Duration>,
     /// 다음 묶음을 요청할 세션.
     session: Option<SessionHandle>,
     mode: FetchMode,
@@ -69,6 +81,10 @@ impl ResultTableDelegate {
             converted_cells: 0,
             zone: pc_time_zone(),
             state: QueryState::Idle,
+            progress: Progress::ONE,
+            last_chunk_rows: CHUNK_ROWS,
+            started: None,
+            took: None,
             session: None,
             mode: FetchMode::OnScroll,
         }
@@ -78,7 +94,7 @@ impl ResultTableDelegate {
     /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
     fn cancel_active_run(&self) {
         if let (Some(previous), Some(old)) = (self.state.active_run(), self.session.as_ref()) {
-            old.cancel();
+            old.cancel(previous);
             old.close(previous);
         }
     }
@@ -112,13 +128,22 @@ impl ResultTableDelegate {
         self.converted_cells = 0;
     }
 
+    /// 첫 응답을 기다리는 중인지. 이 동안 상태 줄이 기다린 시간을 센다.
+    fn waiting(&self) -> bool {
+        self.took.is_none()
+            && matches!(
+                self.state,
+                QueryState::Running { .. } | QueryState::Cancelling { .. }
+            )
+    }
+
     /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없으면 아무 일도 하지 않는다.
     fn request_more(&mut self) {
         if !self.state.wants_more() {
             return;
         }
         if let (Some(session), Some(run)) = (self.session.as_ref(), self.state.active_run()) {
-            session.next_chunk(run, CHUNK_ROWS);
+            session.next_chunk(run, CHUNK);
             self.state = std::mem::replace(&mut self.state, QueryState::Idle).fetch_requested();
         }
     }
@@ -239,7 +264,7 @@ impl TableDelegate for ResultTableDelegate {
     }
 
     fn load_more_threshold(&self) -> usize {
-        LOAD_MORE_THRESHOLD
+        crate::query_state::load_more_threshold(self.last_chunk_rows)
     }
 
     fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
@@ -260,6 +285,10 @@ pub enum FetchMode {
 /// 결과 표와 상태 줄.
 pub struct ResultPanel {
     table: Entity<TableState<ResultTableDelegate>>,
+    /// 첫 응답을 기다리는 동안 1초마다 상태 줄을 다시 그리는 작업. 새 실행이 오면 바꾼다.
+    ticker: Option<Task<()>>,
+    /// 창을 닫으려고 취소를 보내는 중이다.
+    closing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -281,6 +310,8 @@ impl ResultPanel {
         let redraw = cx.observe(&table, |_, _, cx| cx.notify());
         Self {
             table,
+            ticker: None,
+            closing: false,
             _subscriptions: vec![widths, redraw],
         }
     }
@@ -290,7 +321,7 @@ impl ResultPanel {
     pub fn run(
         &mut self,
         run: RunId,
-        sql: String,
+        statements: Vec<String>,
         session: SessionHandle,
         mode: FetchMode,
         cx: &mut Context<Self>,
@@ -300,15 +331,39 @@ impl ResultPanel {
             delegate.cancel_active_run();
             delegate.set_rows(ResultRows::new(Arc::from([])));
             delegate.state = QueryState::Running { run };
+            delegate.progress = Progress {
+                index: 0,
+                count: statements.len(),
+            };
+            delegate.last_chunk_rows = CHUNK_ROWS;
+            delegate.started = Some(cx.background_executor().now());
+            delegate.took = None;
             delegate.mode = mode;
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
-            session.execute(run, sql, CHUNK_ROWS);
+            session.execute(run, statements, CHUNK);
             delegate.session = Some(session);
             // 새 결과는 맨 위부터 보여 준다.
             table.scroll_to_row(0, cx);
             table.refresh(cx);
             cx.notify();
         });
+        self.start_ticker(cx);
+    }
+
+    /// 첫 응답을 기다리는 동안 1초마다 상태 줄을 다시 그린다. 응답이 오거나 실행이 끝나면 멈춘다.
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let waiting = this.update(cx, |panel, cx| {
+                    cx.notify();
+                    panel.table.read(cx).delegate().waiting()
+                });
+                if !matches!(waiting, Ok(true)) {
+                    return;
+                }
+            }
+        }));
     }
 
     /// 취소 버튼을 눌렀다. 같은 처리 안에서 상태를 "취소 중"으로 바꾸고 다시 그리기를 요청한다.
@@ -324,9 +379,9 @@ impl ResultPanel {
             let run = delegate.state.active_run();
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).request_cancel();
-            if let Some(session) = delegate.session.as_ref() {
-                session.cancel();
-                if let (true, Some(run)) = (first, run) {
+            if let (Some(session), Some(run)) = (delegate.session.as_ref(), run) {
+                session.cancel(run);
+                if first {
                     session.close(run);
                 }
             }
@@ -344,6 +399,40 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+    }
+
+    /// 세션 작업이 예기치 않게 끝났다. 실행 중인 실행을 `message`로 실패시키고 세션을 놓는다.
+    pub fn session_failed(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate.state.active_run().is_some() {
+                delegate.state = QueryState::Failed {
+                    message: message.to_owned(),
+                    position: None,
+                };
+            }
+            delegate.session = None;
+            cx.notify();
+        });
+    }
+
+    /// 커서나 선택 영역에 실행할 문장이 없었다. 보낸 것이 없으므로, 실행 중인 실행이 있으면 그대로 둔다
+    /// (그 실행을 취소하려면 실행 중인 쓰기 확인을 거쳐야 한다).
+    pub fn show_nothing_to_run(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate.state.active_run().is_none() {
+                delegate.state = QueryState::NothingToRun;
+                delegate.progress = Progress::ONE;
+                cx.notify();
+            }
+        });
+    }
+
+    /// 창을 닫으려고 실행 중인 쿼리에 취소를 보냈다. 서버에 닿을 때까지 창이 잠깐 남는다.
+    pub fn show_closing(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        cx.notify();
     }
 
     /// 연결 없이 실행하려 했다.
@@ -382,11 +471,16 @@ impl ResultPanel {
             );
             let mut columns_changed = false;
             match event {
+                SessionEvent::Statement { index, count, .. } => {
+                    delegate.progress = Progress { index, count };
+                }
+                SessionEvent::Timing { elapsed, .. } => delegate.took = Some(elapsed),
                 SessionEvent::Columns { columns, .. } if receiving => {
                     delegate.set_rows(ResultRows::new(columns));
                     columns_changed = true;
                 }
                 SessionEvent::Chunk { chunk, .. } if receiving => {
+                    delegate.last_chunk_rows = chunk.row_count();
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {
@@ -402,7 +496,8 @@ impl ResultPanel {
                 | SessionEvent::End { .. }
                 | SessionEvent::Command { .. }
                 | SessionEvent::Failed { .. }
-                | SessionEvent::Closed { .. } => {}
+                | SessionEvent::Closed { .. }
+                | SessionEvent::IdleClosed { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
             if columns_changed {
@@ -432,7 +527,22 @@ impl Render for ResultPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.table.read(cx).delegate();
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
-        let status = delegate.state.status_text(delegate.rows.columns().len());
+        let elapsed = match (delegate.took, delegate.started) {
+            (Some(took), _) => Elapsed::Took(took),
+            (None, Some(started)) if delegate.waiting() => Elapsed::Waiting(
+                cx.background_executor()
+                    .now()
+                    .saturating_duration_since(started),
+            ),
+            _ => Elapsed::Unknown,
+        };
+        let status = if self.closing {
+            "취소를 보내는 중…".to_owned()
+        } else {
+            delegate
+                .state
+                .status_text(delegate.rows.columns().len(), delegate.progress, elapsed)
+        };
         let can_cancel = delegate.state.can_cancel();
         v_flex()
             .size_full()
