@@ -57,6 +57,12 @@ impl Connection for PgConnection {
         // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 결과를
         // 받는 도중에 사용자 정의 타입을 조회해 멈출 수 있어 쓰지 않는다.
         let statement = self.client.prepare(sql).await.map_err(to_query_error)?;
+        // 매개변수 값을 넣을 방법이 없다. 서버에서 실행하기 전에 막는다.
+        if !statement.params().is_empty() {
+            return Err(QueryError::ParametersUnsupported {
+                count: statement.params().len(),
+            });
+        }
         let decoders: Box<[Decoder]> = statement
             .columns()
             .iter()
@@ -126,7 +132,14 @@ impl PgResultStream<'_> {
             let row = row.map_err(|err| query_error(err, self.cancel.was_requested()))?;
             for (ix, decoder) in self.decoders.iter().enumerate() {
                 let raw: RawValue<'_> = row.try_get(ix).map_err(unexpected)?;
-                values.push(decoder.decode(raw.0).map_err(unexpected)?);
+                let value = decoder.decode(raw.0).map_err(|err| QueryError::Decode {
+                    column: self
+                        .columns
+                        .get(ix)
+                        .map_or_else(|| Box::from(""), |column| column.name.clone()),
+                    source: Box::new(err),
+                })?;
+                values.push(value);
             }
             rows += 1;
         }

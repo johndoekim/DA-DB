@@ -4,7 +4,7 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
-use dadb_core::{AccessMode, ConnectError, TlsFailure, TlsMode, Transport};
+use dadb_core::{AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, Transport};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -57,6 +57,11 @@ pub fn connect_error_text(err: &ConnectError) -> String {
         ConnectError::Unreachable(source) => format!("서버에 연결하지 못했습니다: {source}"),
         ConnectError::Rejected(server) => server.to_string(),
         ConnectError::Tls(failure) => tls_failure_text(failure),
+        ConnectError::Auth(AuthFailure::UnsupportedMethod { supported }) => format!(
+            "서버가 요구한 인증 방식을 지원하지 않는다. 지원하는 방식: {}. 서버의 인증 설정을 바꾼다",
+            supported.join(", ")
+        ),
+        ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
         ConnectError::ReadOnlyNotApplied => concat!(
             "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 ",
             "시작 매개변수(options)를 넘기도록 설정한다"
@@ -420,7 +425,7 @@ impl Render for ConnectionPanel {
 #[cfg(test)]
 mod tests {
     use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
-    use dadb_core::{AccessMode, ConnectError, ServerError, TlsMode, Transport};
+    use dadb_core::{AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, Transport};
 
     use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
 
@@ -618,6 +623,18 @@ mod tests {
         assert_eq!(
             connect_error_text(&unreachable),
             "서버에 연결하지 못했습니다: connection refused"
+        );
+        assert_eq!(
+            connect_error_text(&ConnectError::Auth(AuthFailure::UnsupportedMethod {
+                supported: &["password", "md5", "scram-sha-256"],
+            })),
+            "서버가 요구한 인증 방식을 지원하지 않는다. 지원하는 방식: password, md5, scram-sha-256. 서버의 인증 설정을 바꾼다"
+        );
+        assert_eq!(
+            connect_error_text(&ConnectError::Auth(AuthFailure::Other(
+                "invalid nonce".into()
+            ))),
+            "인증 중에 실패했다: invalid nonce"
         );
         assert_eq!(
             connect_error_text(&ConnectError::ReadOnlyNotApplied),

@@ -2125,6 +2125,17 @@ mod tests {
         assert_eq!(cursor, (0, 5));
     }
 
+    /// "입력 끝" 위치(글자 수 + 1)의 문법 에러도 커서를 옮긴다(#9 M-1).
+    #[gpui_kit::test]
+    fn error_at_end_moves_cursor_to_end(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake error end");
+
+        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        assert_eq!(cursor, (0, 14));
+    }
+
     #[gpui_kit::test]
     fn rerun_cancels_previous_and_shows_new_result(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);

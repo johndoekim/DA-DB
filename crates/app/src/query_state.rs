@@ -230,9 +230,13 @@ pub fn query_error_text(err: &QueryError) -> String {
     match err {
         QueryError::Server(server) => server.to_string(),
         QueryError::ConnectionLost(_) => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
-        QueryError::Unexpected(_) => {
-            "드라이버가 처리하지 못한 SQL입니다(예: 매개변수 $1, COPY)".to_owned()
+        QueryError::ParametersUnsupported { .. } => {
+            "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다".to_owned()
         }
+        QueryError::Decode { column, source } => {
+            format!("열 \"{column}\"의 값을 해석하지 못했다: {source}")
+        }
+        QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다(예: COPY)".to_owned(),
         QueryError::Cancelled => "취소됨".to_owned(),
     }
 }
@@ -240,16 +244,22 @@ pub fn query_error_text(err: &QueryError) -> String {
 fn error_position(err: &QueryError) -> Option<u32> {
     match err {
         QueryError::Server(server) => server.position,
-        QueryError::Cancelled | QueryError::ConnectionLost(_) | QueryError::Unexpected(_) => None,
+        QueryError::Cancelled
+        | QueryError::ConnectionLost(_)
+        | QueryError::ParametersUnsupported { .. }
+        | QueryError::Decode { .. }
+        | QueryError::Unexpected(_) => None,
     }
 }
 
 /// PostgreSQL 서버가 알려 준 에러 위치(1부터 센 글자)를 에디터 위치(0부터 센 줄, 글자)로 바꾼다.
-/// 바이트가 아니라 글자로 센다. 범위 밖이면 `None`이다.
+/// 바이트가 아니라 글자로 센다. 위치가 글자 수 + 1이면 입력 끝(`SELECT * FROM`처럼 문장이 덜 끝난
+/// 문법 에러)이라 마지막 글자 뒤를 돌려준다. 그보다 크면 `None`이다.
 pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
     let index = usize::try_from(position).ok()?.checked_sub(1)?;
     let mut line = 0_u32;
     let mut column = 0_u32;
+    let mut count = 0;
     for (ix, ch) in sql.chars().enumerate() {
         if ix == index {
             return Some((line, column));
@@ -260,8 +270,9 @@ pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
         } else {
             column += 1;
         }
+        count = ix + 1;
     }
-    None
+    (index == count).then_some((line, column))
 }
 
 /// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
@@ -475,11 +486,22 @@ mod tests {
             query_error_text(&QueryError::ConnectionLost("x".into())),
             "연결이 끊겼습니다. 다시 연결한다"
         );
-        assert!(
-            query_error_text(&QueryError::Unexpected("x".into()))
-                .starts_with("드라이버가 처리하지 못한 SQL입니다")
+        assert_eq!(
+            query_error_text(&QueryError::Unexpected("x".into())),
+            "드라이버가 처리하지 못한 SQL입니다(예: COPY)"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
+        assert_eq!(
+            query_error_text(&QueryError::ParametersUnsupported { count: 1 }),
+            "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::Decode {
+                column: "c".into(),
+                source: "UTF-8이 아닌 문자열입니다".into(),
+            }),
+            "열 \"c\"의 값을 해석하지 못했다: UTF-8이 아닌 문자열입니다"
+        );
     }
 
     #[test]
@@ -635,6 +657,20 @@ mod tests {
     }
 
     #[test]
+    fn line_col_accepts_end_of_input() {
+        assert_eq!(line_col("SELECT * FROM", 14), Some((0, 13)));
+        assert_eq!(
+            line_col(
+                "a
+bc", 5
+            ),
+            Some((1, 2))
+        );
+        assert_eq!(line_col("ab", 4), None);
+        assert_eq!(line_col("", 1), Some((0, 0)));
+    }
+
+    #[test]
     fn line_col_counts_characters_not_bytes() {
         let sql = "SELECT '가나'\nFRM x";
 
@@ -642,6 +678,8 @@ mod tests {
         assert_eq!(line_col(sql, 9), Some((0, 8)));
         assert_eq!(line_col(sql, 1), Some((0, 0)));
         assert_eq!(line_col(sql, 0), None);
-        assert_eq!(line_col(sql, 18), None);
+        // 글자 수(17) + 1은 입력 끝이다.
+        assert_eq!(line_col(sql, 18), Some((1, 5)));
+        assert_eq!(line_col(sql, 19), None);
     }
 }

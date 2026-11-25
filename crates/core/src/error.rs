@@ -36,10 +36,26 @@ pub enum ConnectError {
     /// TLS 연결이나 서버 인증서 검증에 실패했다.
     #[error("TLS 연결에 실패했습니다")]
     Tls(TlsFailure),
+    /// 클라이언트 쪽에서 인증을 마치지 못했다(서버가 요구한 방식을 지원하지 않는 경우 등). 서버가
+    /// 비밀번호를 거절한 것은 [`ConnectError::Rejected`]다.
+    #[error("인증하지 못했습니다")]
+    Auth(AuthFailure),
     /// 읽기 전용 연결을 요청했는데 DB에 읽기 전용을 걸지 못했거나 걸렸는지 확인하지 못했다. 쓰기가 되는
     /// 연결을 돌려주지 않으려고 실패로 본다(연결 풀러가 시작 매개변수를 버리는 경우 등).
     #[error("읽기 전용을 걸지 못했습니다")]
     ReadOnlyNotApplied,
+}
+
+/// 클라이언트 쪽에서 인증을 마치지 못한 까닭.
+#[derive(Debug)]
+pub enum AuthFailure {
+    /// 서버가 요구한 인증 방식을 드라이버가 지원하지 않는다.
+    UnsupportedMethod {
+        /// 드라이버가 지원하는 방식 이름. 화면이 안내에 쓴다.
+        supported: &'static [&'static str],
+    },
+    /// 그 밖의 실패(서버가 보낸 인증 응답이 맞지 않는 경우 등).
+    Other(BoxError),
 }
 
 /// TLS 연결에 실패한 까닭. 화면이 사용자에게 다르게 안내해야 하는 단위로 나눈다.
@@ -98,6 +114,21 @@ pub enum QueryError {
     /// 연결이 끊겼다. 다시 연결해야 한다.
     #[error("연결이 끊겼습니다")]
     ConnectionLost(#[source] BoxError),
+    /// 매개변수(`$1` 등)가 든 SQL이다. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다.
+    #[error("매개변수가 든 SQL은 실행할 수 없습니다")]
+    ParametersUnsupported {
+        /// SQL에 든 매개변수 수.
+        count: usize,
+    },
+    /// 결과를 받는 도중 어느 열의 값을 해석하지 못했다. 그 뒤의 행은 받지 않는다.
+    #[error("열 \"{column}\"의 값을 해석하지 못했습니다")]
+    Decode {
+        /// 값을 해석하지 못한 열의 이름.
+        column: Box<str>,
+        /// 해석하지 못한 까닭.
+        #[source]
+        source: BoxError,
+    },
     /// 드라이버가 처리하지 못한 응답을 받았다(예: `COPY`).
     #[error("드라이버가 예상하지 못한 응답입니다")]
     Unexpected(#[source] BoxError),
