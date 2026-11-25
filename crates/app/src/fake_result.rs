@@ -226,7 +226,10 @@ mod tests {
     fn fake_chunk_is_deterministic() {
         // NaN은 자기 자신과 같지 않으므로 값 대신 표시 문자열로 비교한다.
         let shown = |values: Vec<Value>| -> Vec<String> {
-            values.iter().map(|value| value.display_text(200)).collect()
+            values
+                .iter()
+                .map(|value| value.display_text(200, &dadb_core::FixedOffset::UTC))
+                .collect()
         };
 
         let first = shown(all_values(500, 10));

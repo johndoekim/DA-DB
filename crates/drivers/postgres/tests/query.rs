@@ -128,7 +128,8 @@ async fn next_chunk_edge_cases() {
 async fn columns_report_name_type_and_kind() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
-    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '1 day'::interval AS c";
+    // 해석하지 않는 타입의 예로 macaddr를 쓴다(interval은 #21부터 해석한다).
+    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '08:00:2b:01:02:03'::macaddr AS c";
 
     {
         let Execution::Rows(stream) = conn.execute(sql).await.unwrap() else {
@@ -144,7 +145,7 @@ async fn columns_report_name_type_and_kind() {
             vec![
                 ("a".into(), "int8".into(), ColumnKind::Int),
                 ("b".into(), "text".into(), ColumnKind::Text),
-                ("c".into(), "interval".into(), ColumnKind::Other),
+                ("c".into(), "macaddr".into(), ColumnKind::Other),
             ]
         );
     }
@@ -154,7 +155,7 @@ async fn columns_report_name_type_and_kind() {
         vec![vec![
             Value::Int(1),
             Value::Text("x".into()),
-            Value::Other("(interval)".into()),
+            Value::Other("(macaddr)".into()),
         ]]
     );
 }
@@ -208,4 +209,80 @@ async fn small_slow_rows_arrive_when_the_statement_ends() {
         start.elapsed()
     );
     assert_eq!(chunk.row_count(), 5);
+}
+
+/// 매개변수가 든 SQL은 서버에서 실행하기 전에 막는다. 막은 뒤에도 연결은 그대로 쓴다.
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_are_refused_before_running() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE TABLE p(a int4)").await;
+
+    let insert = conn.execute("INSERT INTO p VALUES ($1::int4)").await.err();
+    let select = conn.execute("SELECT $1::int4, $2::text").await.err();
+
+    assert!(
+        matches!(insert, Some(QueryError::ParametersUnsupported { count: 1 })),
+        "{insert:?}"
+    );
+    assert!(
+        matches!(select, Some(QueryError::ParametersUnsupported { count: 2 })),
+        "{select:?}"
+    );
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT count(*)::int8 FROM p").await,
+        vec![vec![Value::Int(0)]]
+    );
+}
+
+/// 결과를 받는 도중 값을 해석하지 못하면 어느 열인지 알린다. PostgreSQL `timestamp`의 상한(294276년)은
+/// 1970년 기준 마이크로초(`i64`, 약 294247년까지)로 담지 못한다.
+///
+/// UTF-8이 아닌 문자열로는 재현할 수 없다. `client_encoding`이 UTF8이면 서버가 보내기 전에 검사해
+/// 22021 에러를 낸다(`SQL_ASCII` DB도 같다).
+#[tokio::test(flavor = "multi_thread")]
+async fn undecodable_value_names_the_column() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let result = first_chunk(
+        &mut *conn,
+        "SELECT 'ok'::text AS fine, '294276-12-31 23:59:59'::timestamp AS bad",
+    )
+    .await;
+
+    let Err(QueryError::Decode { column, source }) = result else {
+        panic!("값 해석 실패여야 한다: {result:?}");
+    };
+    assert_eq!(&*column, "bad");
+    assert_eq!(source.to_string(), "timestamp 값이 범위를 벗어났습니다");
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT 1::int4").await,
+        vec![vec![Value::Int(1)]],
+        "해석 실패 뒤에도 같은 연결을 쓴다"
+    );
+}
+
+/// ERROR 수준의 08xxx는 다른 서버에 붙지 못한 것이다. 이 연결은 멀쩡하다.
+#[tokio::test(flavor = "multi_thread")]
+async fn error_level_connection_sqlstate_keeps_connection() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE EXTENSION dblink").await;
+
+    // 실행 에러는 첫 묶음을 받을 때 온다.
+    let result = first_chunk(
+        &mut *conn,
+        "SELECT dblink_connect('host=127.0.0.1 port=1 dbname=x connect_timeout=2')",
+    )
+    .await;
+
+    let Err(QueryError::Server(err)) = result else {
+        panic!("서버 에러여야 한다: {result:?}");
+    };
+    assert_eq!(&*err.sqlstate, "08001");
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT 1::int4").await,
+        vec![vec![Value::Int(1)]]
+    );
 }

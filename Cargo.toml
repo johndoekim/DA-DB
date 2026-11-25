@@ -35,6 +35,8 @@ dirs = "6"
 # OS 키체인. keyring 묶음 크레이트 대신 공통 크레이트와 OS별 저장소를 직접 쓴다(#18 수행계획서 4.3절).
 keyring-core = "1"
 windows-native-keyring-store = "1"
+# PC 시간대(app의 timestamptz 표시, #21). GPUI Kit이 이미 같은 버전과 clock 기능으로 실행 파일에 넣고 있다.
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 테스트용 임시 폴더(dev 전용).
 tempfile = "3"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.

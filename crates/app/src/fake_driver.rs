@@ -186,6 +186,12 @@ impl Connection for FakeConnection {
                 "syntax error at or near \"fake\"",
                 Some(6),
             ))),
+            // 위치 = 글자 수(14) + 1: 서버가 "입력 끝"에서 난 문법 에러에 주는 위치
+            "fake error end" => Err(QueryError::Server(server_error(
+                "42601",
+                "syntax error at end of input",
+                Some(15),
+            ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
             _ if writes => Ok(Execution::Command {
                 rows_affected: Some(1),

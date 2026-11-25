@@ -4,6 +4,17 @@
 
 use std::fmt::{self, Write as _};
 
+mod interval;
+mod nested;
+mod network;
+mod zone;
+
+pub use interval::Interval;
+pub use nested::{Array, ArrayDim, Range, RangeBound};
+pub use network::{Inet, InetKind};
+use zone::write_offset;
+pub use zone::{FixedOffset, UtcOffsetSource};
+
 /// 하루의 마이크로초 수.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -37,12 +48,26 @@ pub enum Value {
     Timestamp(Timestamp),
     /// UTC 기준 날짜와 시각.
     TimestampTz(TimestampTz),
+    /// 시간대 오프셋이 붙은 하루 안의 시각. 오프셋은 값에 든 그대로 보인다.
+    TimeTz(TimeTz),
+    /// 시간 간격.
+    Interval(Interval),
+    /// 네트워크 주소.
+    Inet(Inet),
+    /// 배열.
+    Array(Box<Array>),
+    /// 범위.
+    Range(Box<Range>),
+    /// 다중 범위(범위 목록).
+    Multirange(Box<[Range]>),
+    /// 복합 타입(행) 값. 필드 순서대로 담는다.
+    Composite(Box<[Value]>),
     /// JSON 문서를 DB가 준 문자열 그대로.
     Json(Box<str>),
     /// UUID 16바이트.
     Uuid([u8; 16]),
-    /// 따로 다루지 않는 타입(interval, 배열 등)의 표시 문자열. 드라이버가 만든다. 바이너리로 받는
-    /// 드라이버는 DB가 만든 문자열을 얻을 수 없어 `(interval)`처럼 타입 이름을 넣기도 한다.
+    /// 따로 다루지 않는 타입(macaddr, tsvector 등)의 표시 문자열. 드라이버가 만든다. 바이너리로 받는
+    /// 드라이버는 DB가 만든 문자열을 얻을 수 없어 `(macaddr)`처럼 타입 이름을 넣기도 한다.
     Other(Box<str>),
 }
 
@@ -51,8 +76,11 @@ impl Value {
     ///
     /// 문자열, 소수, JSON, 바이트처럼 길이가 정해지지 않은 값은 `max_chars`글자(`char` 개수)까지만
     /// 보여 주고 뒤에 `…`를 붙인다. 줄바꿈과 탭 같은 제어 문자는 공백 하나로 바꾼다.
+    ///
+    /// [`Value::TimestampTz`]는 `zone`이 알려 주는 그 시각의 오프셋으로 바꿔 보이고 끝에 오프셋을 붙인다
+    /// (`2026-11-21 11:02:53+09`).
     #[must_use]
-    pub fn display_text(&self, max_chars: usize) -> String {
+    pub fn display_text(&self, max_chars: usize, zone: &dyn UtcOffsetSource) -> String {
         match self {
             Self::Null => "NULL".to_owned(),
             Self::Bool(value) => value.to_string(),
@@ -65,8 +93,59 @@ impl Value {
             Self::Date(date) => date.to_string(),
             Self::Time(time) => time.to_string(),
             Self::Timestamp(timestamp) => timestamp.to_string(),
-            Self::TimestampTz(timestamp) => timestamp.to_string(),
+            Self::TimestampTz(timestamp) => timestamp
+                .display_in(zone.offset_seconds(timestamp.micros()))
+                .to_string(),
             Self::Uuid(bytes) => display_uuid(bytes),
+            Self::TimeTz(time) => time.to_string(),
+            Self::Interval(interval) => interval.to_string(),
+            Self::Inet(inet) => inet.to_string(),
+            Self::Array(_) | Self::Range(_) | Self::Multirange(_) | Self::Composite(_) => {
+                nested::display_container(self, max_chars, zone)
+            }
+        }
+    }
+
+    /// PostgreSQL 출력 함수가 내는 글자를 쓴다. 배열·범위·복합 값 안의 원소를 쓸 때 쓴다.
+    ///
+    /// [`Value::display_text`]와 달리 자르지 않고 제어 문자도 그대로 둔다. 불린은 `t`/`f`다(최상위 표시는
+    /// `true`/`false`). `limit`은 안에 든 배열·복합 값의 원소 하나를 만들 때의 최대 글자 수다.
+    pub(crate) fn write_output_text(
+        &self,
+        w: &mut dyn fmt::Write,
+        zone: &dyn UtcOffsetSource,
+        limit: usize,
+    ) -> fmt::Result {
+        match self {
+            Self::Null => Ok(()),
+            Self::Bool(value) => w.write_str(if *value { "t" } else { "f" }),
+            Self::Int(value) => write!(w, "{value}"),
+            Self::Float(value) => w.write_str(&display_float(*value)),
+            Self::Decimal(text) | Self::Text(text) | Self::Json(text) | Self::Other(text) => {
+                w.write_str(text)
+            }
+            Self::Bytes(bytes) => {
+                w.write_str("\\x")?;
+                bytes.iter().try_for_each(|&byte| {
+                    w.write_char(char::from(HEX_DIGITS[usize::from(byte >> 4)]))?;
+                    w.write_char(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]))
+                })
+            }
+            Self::Date(date) => write!(w, "{date}"),
+            Self::Time(time) => write!(w, "{time}"),
+            Self::Timestamp(timestamp) => write!(w, "{timestamp}"),
+            Self::TimestampTz(timestamp) => write!(
+                w,
+                "{}",
+                timestamp.display_in(zone.offset_seconds(timestamp.micros()))
+            ),
+            Self::Uuid(bytes) => w.write_str(&display_uuid(bytes)),
+            Self::TimeTz(time) => write!(w, "{time}"),
+            Self::Interval(interval) => write!(w, "{interval}"),
+            Self::Inet(inet) => write!(w, "{inet}"),
+            Self::Array(_) | Self::Range(_) | Self::Multirange(_) | Self::Composite(_) => {
+                nested::write_container(w, self, zone, limit)
+            }
         }
     }
 }
@@ -145,6 +224,49 @@ impl fmt::Display for Time {
     }
 }
 
+/// 시간대 오프셋이 붙은 하루 안의 시각(`timetz`). 오프셋은 값에 든 그대로 두고 PC 시간대로 바꾸지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeTz {
+    time: Time,
+    offset_seconds: i32,
+}
+
+/// `timetz` 오프셋의 한계(16시간). PostgreSQL 서버는 ±15:59:59까지 받는다.
+const MAX_TIMETZ_OFFSET: u32 = 16 * 3600;
+
+impl TimeTz {
+    /// 시각과 UTC 오프셋(초, 동쪽이 +)으로 만든다. 오프셋이 ±16시간 이상이면 `None`.
+    #[must_use]
+    pub const fn new(time: Time, offset_seconds: i32) -> Option<Self> {
+        if offset_seconds.unsigned_abs() >= MAX_TIMETZ_OFFSET {
+            return None;
+        }
+        Some(Self {
+            time,
+            offset_seconds,
+        })
+    }
+
+    /// 시각.
+    #[must_use]
+    pub const fn time(self) -> Time {
+        self.time
+    }
+
+    /// UTC 오프셋(초, 동쪽이 +).
+    #[must_use]
+    pub const fn offset_seconds(self) -> i32 {
+        self.offset_seconds
+    }
+}
+
+impl fmt::Display for TimeTz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_time_of_day(f, self.time.0)?;
+        write_offset(f, self.offset_seconds)
+    }
+}
+
 /// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초로 둔다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timestamp(i64);
@@ -171,13 +293,13 @@ impl Timestamp {
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_timestamp(f, self.0, "")
+        write_timestamp(f, self.0, None)
     }
 }
 
 /// UTC 기준 날짜와 시각. 1970-01-01 00:00:00 UTC부터의 마이크로초로 둔다.
 ///
-/// 지금은 UTC로 표시하고 끝에 `+00`을 붙인다. 사용자 시간대 표시는 Phase 1에서 정한다.
+/// `Display`는 UTC로 쓰고 끝에 `+00`을 붙인다. 화면은 [`Value::display_text`]로 PC 시간대에 맞춰 보인다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimestampTz(i64);
 
@@ -201,9 +323,37 @@ impl TimestampTz {
     }
 }
 
+impl TimestampTz {
+    /// `offset_seconds`(동쪽이 +) 시간대의 날짜와 시각으로 쓰는 표시. 끝에 그 오프셋을 붙인다.
+    pub(crate) const fn display_in(self, offset_seconds: i32) -> ZonedTimestamp {
+        ZonedTimestamp {
+            utc_micros: self.0,
+            offset_seconds,
+        }
+    }
+}
+
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_timestamp(f, self.0, "+00")
+        self.display_in(0).fmt(f)
+    }
+}
+
+/// 오프셋을 정한 `timestamptz` 표시. [`TimestampTz::display_in`]이 만든다.
+pub(crate) struct ZonedTimestamp {
+    utc_micros: i64,
+    offset_seconds: i32,
+}
+
+impl fmt::Display for ZonedTimestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // i64 끝 근처라 로컬 시각을 셀 수 없으면 UTC로 쓴다.
+        let shifted = self
+            .utc_micros
+            .checked_add(i64::from(self.offset_seconds) * MICROS_PER_SECOND)
+            .map(|local| (local, self.offset_seconds));
+        let (local, offset) = shifted.unwrap_or((self.utc_micros, 0));
+        write_timestamp(f, local, Some(offset))
     }
 }
 
@@ -213,15 +363,17 @@ fn micros_of(date: Date, time: Time) -> Option<i64> {
         .checked_add(time.0)
 }
 
-/// `offset`은 시간대 표시(`+00`)이고, 없으면 빈 문자열이다.
-fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64, offset: &str) -> fmt::Result {
+/// `micros`는 그 시간대의 날짜와 시각이다. `offset`(초, 동쪽이 +)이 있으면 시각 뒤에 붙인다.
+fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64, offset: Option<i32>) -> fmt::Result {
     // epoch 이전도 날짜는 내림, 시각은 0 이상이 되도록 나눈다.
     let days = micros.div_euclid(MICROS_PER_DAY);
     let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
     let before_common_era = write_ymd(f, days)?;
     f.write_char(' ')?;
     write_time_of_day(f, time_of_day)?;
-    f.write_str(offset)?;
+    if let Some(offset) = offset {
+        write_offset(f, offset)?;
+    }
     // 기원전 표시는 맨 끝에 붙인다(PostgreSQL: "0044-03-15 12:00:00+00 BC").
     if before_common_era {
         f.write_str(" BC")?;
@@ -386,7 +538,7 @@ fn display_uuid(bytes: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Date, Time, Timestamp, TimestampTz, Value};
+    use super::{Date, FixedOffset, Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, Value};
 
     fn date(year: i32, month: u32, day: u32) -> Date {
         Date::from_ymd(year, month, day).unwrap()
@@ -397,7 +549,23 @@ mod tests {
     }
 
     fn shown(value: &Value) -> String {
-        value.display_text(200)
+        value.display_text(200, &FixedOffset::UTC)
+    }
+
+    /// 2026-03-08 07:00:00 UTC부터 −4시간, 그 전은 −5시간인 테스트용 규칙(미국 동부 서머타임 시작).
+    struct NewYork2026;
+
+    impl UtcOffsetSource for NewYork2026 {
+        fn offset_seconds(&self, utc_micros: i64) -> i32 {
+            let switch = TimestampTz::from_utc(date(2026, 3, 8), time(7, 0, 0, 0))
+                .unwrap()
+                .micros();
+            if utc_micros < switch {
+                -18_000
+            } else {
+                -14_400
+            }
+        }
     }
 
     #[test]
@@ -441,6 +609,26 @@ mod tests {
     }
 
     #[test]
+    fn timetz_displays_its_own_offset() {
+        let noon = TimeTz::new(time(12, 0, 0, 0), 32_400).unwrap();
+        let late = TimeTz::new(time(23, 59, 59, 500_000), -12_600).unwrap();
+
+        assert_eq!(noon.to_string(), "12:00:00+09");
+        assert_eq!(late.to_string(), "23:59:59.5-03:30");
+        assert_eq!(
+            shown(&Value::TimeTz(noon)),
+            "12:00:00+09",
+            "PC 시간대로 바꾸지 않는다"
+        );
+        assert_eq!(
+            (noon.time(), noon.offset_seconds()),
+            (time(12, 0, 0, 0), 32_400)
+        );
+        assert_eq!(TimeTz::new(time(0, 0, 0, 0), 57_600), None);
+        assert_eq!(TimeTz::new(time(0, 0, 0, 0), -57_600), None);
+    }
+
+    #[test]
     fn timestamp_displays_date_and_time() {
         let timestamp = Timestamp::new(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap();
         assert_eq!(timestamp.to_string(), "2026-11-21 02:02:53.123456");
@@ -454,6 +642,46 @@ mod tests {
     fn timestamptz_displays_utc_offset() {
         let timestamp = TimestampTz::from_utc(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap();
         assert_eq!(timestamp.to_string(), "2026-11-21 02:02:53.123456+00");
+    }
+
+    #[test]
+    fn timestamptz_displays_in_given_zone() {
+        let value = Value::TimestampTz(
+            TimestampTz::from_utc(date(2026, 11, 21), time(2, 2, 53, 123_456)).unwrap(),
+        );
+        let ancient =
+            Value::TimestampTz(TimestampTz::from_utc(date(-43, 3, 15), time(12, 0, 0, 0)).unwrap());
+
+        assert_eq!(
+            value.display_text(200, &FixedOffset::from_seconds(32_400)),
+            "2026-11-21 11:02:53.123456+09"
+        );
+        assert_eq!(
+            value.display_text(200, &FixedOffset::from_seconds(-18_000)),
+            "2026-11-20 21:02:53.123456-05"
+        );
+        assert_eq!(
+            ancient.display_text(200, &FixedOffset::from_seconds(19_800)),
+            "0044-03-15 17:30:00+05:30 BC"
+        );
+    }
+
+    #[test]
+    fn timestamptz_zone_follows_each_instant() {
+        let before = Value::TimestampTz(
+            TimestampTz::from_utc(date(2026, 3, 8), time(6, 59, 59, 0)).unwrap(),
+        );
+        let after =
+            Value::TimestampTz(TimestampTz::from_utc(date(2026, 3, 8), time(7, 0, 0, 0)).unwrap());
+
+        assert_eq!(
+            before.display_text(200, &NewYork2026),
+            "2026-03-08 01:59:59-05"
+        );
+        assert_eq!(
+            after.display_text(200, &NewYork2026),
+            "2026-03-08 03:00:00-04"
+        );
     }
 
     #[test]
@@ -516,7 +744,7 @@ mod tests {
     fn long_text_is_cut_by_characters_not_bytes() {
         let text = "가".repeat(300);
 
-        let cut = Value::Text(text.into()).display_text(200);
+        let cut = Value::Text(text.into()).display_text(200, &FixedOffset::UTC);
 
         assert_eq!(cut.chars().count(), 201);
         assert!(cut.starts_with("가가"));
@@ -527,7 +755,7 @@ mod tests {
     fn long_bytes_are_cut() {
         let bytes: Box<[u8]> = (1..=200).collect();
 
-        let cut = Value::Bytes(bytes).display_text(10);
+        let cut = Value::Bytes(bytes).display_text(10, &FixedOffset::UTC);
 
         assert_eq!(cut, "\\x01020304…");
         assert_eq!(cut.chars().count(), 11);

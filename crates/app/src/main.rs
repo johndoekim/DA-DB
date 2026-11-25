@@ -10,6 +10,7 @@ mod fake_driver;
 #[cfg(test)]
 mod fake_result;
 mod io_worker;
+mod local_zone;
 mod main_view;
 mod probe_connect;
 mod query_state;

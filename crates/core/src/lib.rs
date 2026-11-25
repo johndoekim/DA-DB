@@ -13,7 +13,12 @@ mod value;
 
 pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
 pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream, Transport};
-pub use error::{BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure};
+pub use error::{
+    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
+};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
 pub use sql_check::{Risk, RiskKind, SqlDialect, find_risks, is_read_only_sql, lifts_read_only};
-pub use value::{Date, Time, Timestamp, TimestampTz, Value};
+pub use value::{
+    Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,
+    Timestamp, TimestampTz, UtcOffsetSource, Value,
+};

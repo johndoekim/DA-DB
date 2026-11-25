@@ -99,10 +99,13 @@ pub trait CancelHandle: Send + Sync {
 | `ConnectError` | `Unreachable(BoxError)` | 서버에 닿지 못함(주소, 포트, 시간 초과) |
 | | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
 | | `ReadOnlyNotApplied` | 읽기 전용을 요청했는데 DB에 걸지 못했거나 걸렸는지 확인하지 못함(#20) |
+| | `Auth(AuthFailure)` | 클라이언트 쪽에서 인증을 마치지 못함(#21). 갈래: `UnsupportedMethod { supported }`(서버가 요구한 방식을 드라이버가 지원하지 않음. 화면은 지원 방식을 안내한다), `Other`(서버가 보낸 인증 응답이 맞지 않음 등). 서버가 비밀번호를 거절한 것은 `Rejected`다 |
 | | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `Other`. 화면은 갈래마다 할 일을 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
-| | `ConnectionLost(BoxError)` | 연결이 끊김 |
+| | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21) |
+| | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 든 SQL. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다(#21) |
+| | `Decode { column, source }` | 결과를 받는 도중 어느 열의 값을 해석하지 못함. 그 뒤의 행은 받지 않는다(#21) |
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답(예: `COPY`) |
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
@@ -308,22 +311,36 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)` | 기본 값. `i64`에 안 들어가는 정수(MySQL 부호 없는 64비트 등)는 `Decimal`로 넣는다 |
 | `Decimal(Box<str>)` | 정밀도를 지키려고 문자열로 둔다. DB의 출력 형식과 같은 문자열이다(PostgreSQL 드라이버는 바이너리에서 만든다) |
 | `Text(Box<str>)`, `Json(Box<str>)`, `Bytes(Box<[u8]>)`, `Uuid([u8; 16])` | 문자열, JSON 문서, 바이트열, UUID |
-| `Date`, `Time`, `Timestamp`, `TimestampTz` | 직접 정의한 newtype. 아래 표 |
-| `Other(Box<str>)` | 따로 다루지 않는 타입(interval, 배열, timetz 등)의 표시 문자열. 드라이버가 만든다. 바이너리로 받는 드라이버는 DB가 만든 문자열을 얻을 수 없어서, PostgreSQL 드라이버는 `(interval)`처럼 타입 이름을 넣는다. 다루는 타입이 늘 때 변형을 더한다 |
+| `Date`, `Time`, `Timestamp`, `TimestampTz`, `TimeTz`, `Interval` | 직접 정의한 newtype. 아래 표 |
+| `Inet(Inet)` | IPv4·IPv6 주소, 접두사 길이, `inet`/`cidr` 구분(#21) |
+| `Array(Box<Array>)` | 차원(하한, 길이)과 원소 `Value`들(행 우선)(#21) |
+| `Range(Box<Range>)`, `Multirange(Box<[Range]>)` | `Empty`이거나 하한·상한(`Unbounded`, `Inclusive(Value)`, `Exclusive(Value)`)(#21) |
+| `Composite(Box<[Value]>)` | 복합 타입(행) 값. 필드 순서대로 담는다(#21) |
+| `Other(Box<str>)` | 따로 다루지 않는 타입의 표시 문자열. 드라이버가 만든다. 바이너리로 받는 드라이버는 DB가 만든 문자열을 얻을 수 없어서, PostgreSQL 드라이버는 `(macaddr)`처럼 타입 이름을 넣는다. 다루는 타입이 늘 때 변형을 더한다 |
 
 | 날짜·시간 타입 | 표현 | 표시 형식 |
 |---|---|---|
 | `Date(i32)` | 1970-01-01부터의 일 수. 천문 연도(0년 = 기원전 1년) | `2026-11-21`, 기원전은 `0044-03-15 BC` |
 | `Time(i64)` | 자정부터의 마이크로초, `24:00:00`까지 | `13:45:30.12`(끝의 0은 뺀다) |
 | `Timestamp(i64)` | 시간대 없는 날짜·시각, epoch부터의 마이크로초 | `2026-11-21 02:02:53.123456` |
-| `TimestampTz(i64)` | UTC 기준 epoch부터의 마이크로초 | `2026-11-21 02:02:53.123456+00`. 사용자 시간대 표시는 Phase 1에서 정한다 |
+| `TimestampTz(i64)` | UTC 기준 epoch부터의 마이크로초 | PC 시간대로 바꿔 오프셋을 붙인다: `2026-11-21 11:02:53.123456+09`, `+05:30`, `+00:19:32`(아래 "시간대") |
+| `TimeTz { time, offset_seconds }` | 하루 안의 시각과 값에 든 UTC 오프셋 | `12:00:00+09`. PC 시간대로 바꾸지 않는다 |
+| `Interval { months, days, micros }` | 월, 일, 마이크로초를 따로 둔다(서로 바꾸지 않는다) | PostgreSQL 기본 형식(`IntervalStyle = postgres`): `1 year 2 mons 3 days 04:05:06.5`, `-1 days +02:00:00`, `infinity` |
 
 외부 날짜 크레이트(chrono, time)를 쓰지 않는다. 드라이버가 자기 타입에서 바꿔 넣는다. PostgreSQL의 `infinity` 같은 특수 값은 `Other`로 넣는다.
 
-**표시 문자열**: `Value::display_text(max_chars)`가 셀에 보여 줄 문자열을 만든다. 결과 표는 화면에 그리는 셀에만 이 함수를 부른다.
+**표시 문자열**: `Value::display_text(max_chars, zone)`가 셀에 보여 줄 문자열을 만든다. 결과 표는 화면에 그리는 셀에만 이 함수를 부른다.
 - `NULL`, `true`/`false`, `NaN`, `Infinity`, `-Infinity`처럼 쓴다.
-- 길이가 정해지지 않은 값(문자열, 소수, JSON, 바이트)은 `max_chars`글자에서 자르고 `…`를 붙인다.
+- 길이가 정해지지 않은 값(문자열, 소수, JSON, 바이트, 배열·범위·복합)은 `max_chars`글자에서 자르고 `…`를 붙인다. 배열·범위·복합은 그 글자 수에 닿으면 원소를 더 문자열로 바꾸지 않는다. 원소가 아주 많은 배열도 보이는 만큼만 바꾼다.
 - 제어 문자는 공백 하나로 바꾼다. 바이트는 `\x0102...` 형식이다.
+- 배열·범위·복합은 PostgreSQL `array_out`·`range_out`·`multirange_out`·`record_out`과 같은 꼴이다. 원소 글자는 그 타입의 출력 함수를 따른다. 그래서 원소 불린은 `t`/`f`이고(최상위는 `true`/`false`), 따옴표·이스케이프 규칙도 서버와 같다(`{"a b",NULL}`, `(1,"x""y")`, `[1,5)`).
+
+**시간대**(#21): `TimestampTz`는 `zone`(`UtcOffsetSource`: UTC 시각 → 그때의 UTC 오프셋)으로 바꿔 보인다. 배열·범위·복합 안의 값도 같다. core는 시간대 DB를 갖지 않는다.
+- app은 PC(OS) 시간대를 넣는다. chrono `Local`로 조회한다. chrono는 GPUI Kit이 이미 같은 버전과 기능으로 링크한다.
+- 한 시간 단위로 캐시한다. 서머타임 전환이 든 시간(정시가 아닌 전환 포함)은 캐시하지 않는다. 캐시는 결과마다 새로 만들어, PC 시간대를 바꾸면 다음 실행부터 반영된다.
+- 세션의 `TimeZone`은 표시에 영향을 주지 않는다. 서버가 만든 문자열(`now()::text`)은 세션 기준이라 같은 결과에서 기준이 다를 수 있다. 오프셋이 붙어 있어 구분할 수 있다.
+- Windows는 IANA보다 과거 서머타임 기록이 적다. 오래된 날짜(예: 한국의 1987~88년 서머타임)의 오프셋이 PostgreSQL과 다를 수 있다.
+- 정한 이유와 검토한 안은 [Task #21 수행계획서](../plans/task_21.md) 3.2절, 4.1~4.2절에 있다.
 
 **`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다.
 
@@ -333,7 +350,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 
 ## PostgreSQL 드라이버의 타입 대응
 
-`dadb-driver-postgres`는 `tokio-postgres`로 결과를 바이너리 형식으로 받아 `Value`로 바꾼다(#8). 바꾸는 함수는 I/O가 없는 순수 함수이고, 실제 서버의 `::text` 출력과 표시 문자열이 같은지 통합 테스트로 확인한다.
+`dadb-driver-postgres`는 `tokio-postgres`로 결과를 바이너리 형식으로 받아 `Value`로 바꾼다(#8). `tokio-postgres`는 모든 열을 바이너리로 요청하고 일부 열만 서버 문자열로 받을 방법이 없어, 타입마다 바이너리 해석을 직접 둔다. 바꾸는 함수는 I/O가 없는 순수 함수이고, 실제 서버의 `::text` 출력(inet은 출력 함수)과 표시 문자열이 같은지 통합 테스트로 확인한다.
 
 | PostgreSQL 타입 | `Value` | `ColumnKind` | 비고 |
 |---|---|---|---|
@@ -341,12 +358,26 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `int2`, `int4`, `int8`, `oid` | `Int` | `Int` | |
 | `float4`, `float8` | `Float` | `Float` | `float4`는 가장 짧은 십진 표기를 지킨다(`0.1`이 `0.10000000149011612`로 보이지 않게) |
 | `numeric` | `Decimal` | `Decimal` | PostgreSQL 출력과 같은 문자열. `NaN`, `Infinity`, `-Infinity` 포함 |
-| `text`, `varchar`, `bpchar`, `name`, `"char"`, `xml`, `unknown`, `citext`, enum | `Text` | `Text` | `bpchar`는 뒤 공백을 그대로 둔다 |
+| `text`, `varchar`, `bpchar`, `name`, `xml`, `unknown`, `citext`, enum | `Text` | `Text` | `bpchar`는 뒤 공백을 그대로 둔다 |
+| `"char"` | `Text` | `Text` | 1바이트. 상위 비트 값은 PostgreSQL 15+처럼 8진수(`\200`)로 보인다(#21) |
 | `json`, `jsonb` | `Json` | `Json` | `jsonb`는 앞의 버전 바이트를 뺀다 |
 | `bytea` | `Bytes` | `Bytes` | |
 | `uuid` | `Uuid` | `Uuid` | |
 | `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other` |
 | `void` | 빈 `Text` | `Text` | `pg_sleep` 결과. psql도 빈칸으로 보여 준다 |
-| 그 밖(interval, timetz, 배열, inet, money, 범위·복합 타입 등) | `Other` | `Other` | `(interval)`, `(_int4)`처럼 타입 이름만 보여 준다. Phase 1에서 넓힌다 |
+| `interval`, `timetz` | 같은 이름 | 같은 이름 | timetz 바이너리의 시간대는 UTC 서쪽이 +라 부호를 바꾼다(#21) |
+| `inet`, `cidr` | `Inet` | `Inet` | 서버의 출력 함수(`inet_out`)와 같다. `::text` 변환(`network_show`)은 `/32`를 늘 붙여 다르다(#21) |
+| `money` | `Decimal` | `Decimal` | 바이너리는 가장 작은 화폐 단위의 정수라, 실행할 때 `SELECT scale(1::money::numeric)`으로 서버 locale의 소수 자리를 묻는다(money가 든 열이 있을 때만, 결과 스트림을 열기 전). 통화 기호와 쉼표는 붙이지 않는다(#21) |
+| 배열 | `Array` | `Array` | 원소 타입을 해석할 수 있을 때만. 차원 0~6, 길이 칸이 남은 바이트보다 크면 할당하기 전에 거절한다(#21) |
+| 범위, 다중 범위 | `Range`, `Multirange` | 같은 이름 | 경계 타입을 해석할 수 있을 때만(#21) |
+| 이름 있는 복합 타입(테이블 행 타입, `CREATE TYPE … AS`) | `Composite` | `Composite` | 필드 타입을 모두 해석할 수 있을 때만(#21) |
+| 익명 `record`(`ROW(1, 'a')`) | `Composite` | `Composite` | 필드 타입을 값마다 오는 OID로 찾는다. 내장 타입이 아닌 필드나 money가 있으면 셀이 `(record)`다(#21) |
+| 그 밖(macaddr, bit, tsvector, 기하 타입, pg_lsn 등) | `Other` | `Other` | `(macaddr)`처럼 타입 이름만 보여 준다. 안에 이런 타입이 든 배열·범위·복합도 바깥 타입 이름(`(_macaddr)`)이다 |
 
 서버는 도메인 타입 열을 바탕 타입으로 알려 준다. 그래서 도메인 열의 DB 타입 이름은 바탕 타입 이름(예: `int4`)이다.
+
+**한계**(#21)
+- 세션의 `IntervalStyle`·`DateStyle`을 바꿔도 기본값(`postgres`, `ISO`) 형식으로 보인다.
+- PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 `Decode` 에러가 된다.
+- 배열 원소마다 `Value`(24바이트)를 하나씩 쓴다. 원소 100만 개 int4 배열은 받은 바이트(약 8 MB)보다 많은 약 24 MB를 쓴다. 결과 메모리의 상한은 #22(바이트 기준 묶음)에서 본다.
+- `client_encoding`이 UTF8이면 서버가 보내기 전에 바이트를 검사하므로 UTF-8이 아닌 문자열은 오지 않는다(`SQL_ASCII` DB도 서버가 22021 에러를 낸다).

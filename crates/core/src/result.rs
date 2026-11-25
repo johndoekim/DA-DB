@@ -36,6 +36,20 @@ pub enum ColumnKind {
     Timestamp,
     /// [`Value::TimestampTz`]
     TimestampTz,
+    /// [`Value::TimeTz`]
+    TimeTz,
+    /// [`Value::Interval`]
+    Interval,
+    /// [`Value::Inet`]
+    Inet,
+    /// [`Value::Array`]
+    Array,
+    /// [`Value::Range`]
+    Range,
+    /// [`Value::Multirange`]
+    Multirange,
+    /// [`Value::Composite`]
+    Composite,
     /// [`Value::Other`]
     Other,
 }
