@@ -3,6 +3,8 @@
 //! 세션 이벤트가 오면 [`QueryState::on_event`]로 다음 상태를 정한다. 지금 실행이 아닌 이벤트(다시
 //! 실행하기 전에 보낸 실행의 늦은 응답)는 상태를 바꾸지 않는다.
 
+use std::time::Duration;
+
 use dadb_core::{ChunkLimit, QueryError};
 
 use crate::session::{RunId, SessionEvent};
@@ -17,11 +19,38 @@ pub const CHUNK: ChunkLimit = ChunkLimit {
     rows: CHUNK_ROWS,
     bytes: CHUNK_BYTES,
 };
+/// 더 받을 행이 남은 결과를 이만큼(분) 더 받지 않으면 닫는다. 사람이 결과를 보고 판단하는 동안에는
+/// 닫히지 않고, 자리를 비운 사이 몇 시간씩 서버 쿼리가 열려 있지 않을 만큼이다.
+pub const IDLE_CLOSE_MINUTES: u64 = 5;
 /// 세션 작업이 예기치 않게 끝났을 때(패닉 포함) 연결 상태와 실행 상태에 보이는 문구.
 pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났다. 다시 연결한다";
 /// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은
 /// 빠르게 스크롤하면 빈 끝에 닿는다.
 pub const LOAD_MORE_THRESHOLD: usize = 500;
+
+/// 걸린 시간의 표기. 1초 미만은 ms, 1분 미만은 초(소수 둘째 자리, 버림), 그 이상은 분과 초다.
+pub fn elapsed_text(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs == 0 {
+        format!("{} ms", elapsed.subsec_millis())
+    } else if secs < 60 {
+        format!("{secs}.{:02}초", elapsed.subsec_millis() / 10)
+    } else {
+        format!("{}분 {}초", secs / 60, secs % 60)
+    }
+}
+
+/// 첫 응답을 기다리는 동안의 문구. 1초가 지나면 초 단위로 센다.
+pub fn waiting_text(waited: Duration) -> String {
+    let secs = waited.as_secs();
+    if secs == 0 {
+        "실행 중…".to_owned()
+    } else if secs < 60 {
+        format!("실행 중… {secs}초")
+    } else {
+        format!("실행 중… {}분 {}초", secs / 60, secs % 60)
+    }
+}
 
 /// 다음 묶음을 요청할 남은 행 수. 마지막 묶음의 절반이고 [`LOAD_MORE_THRESHOLD`]를 넘지 않는다.
 ///
@@ -41,6 +70,17 @@ pub struct Progress {
 impl Progress {
     /// 문장 하나만 실행한다.
     pub const ONE: Self = Self { index: 0, count: 1 };
+}
+
+/// 상태 줄에 보일 실행 시간.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elapsed {
+    /// 보이지 않는다.
+    Unknown,
+    /// 첫 응답을 기다린 지 이만큼 지났다.
+    Waiting(Duration),
+    /// 첫 응답까지 이만큼 걸렸다.
+    Took(Duration),
 }
 
 /// 실행 하나의 상태.
@@ -76,6 +116,8 @@ pub enum QueryState {
     ReadOnlyBlocked,
     /// 커서나 선택 영역에 실행할 문장이 없었다(빈 에디터, 주석만).
     NothingToRun,
+    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 받은 행은 표에 남는다.
+    IdleClosed { received: usize },
 }
 
 impl QueryState {
@@ -92,7 +134,8 @@ impl QueryState {
             | Self::Cancelled { .. }
             | Self::Failed { .. }
             | Self::ReadOnlyBlocked
-            | Self::NothingToRun => None,
+            | Self::NothingToRun
+            | Self::IdleClosed { .. } => None,
         }
     }
 
@@ -128,9 +171,13 @@ impl QueryState {
                 Self::Streaming { received, .. } | Self::Cancelling { received, .. },
                 SessionEvent::End { .. },
             ) => Self::Done { rows: received },
+            (Self::Streaming { received, .. }, SessionEvent::IdleClosed { .. }) => {
+                Self::IdleClosed { received }
+            }
             (
                 Self::Cancelling { received, .. },
                 SessionEvent::Closed { .. }
+                | SessionEvent::IdleClosed { .. }
                 | SessionEvent::Failed {
                     error: QueryError::Cancelled,
                     ..
@@ -185,7 +232,8 @@ impl QueryState {
             | Self::Cancelled { .. }
             | Self::Failed { .. }
             | Self::ReadOnlyBlocked
-            | Self::NothingToRun => false,
+            | Self::NothingToRun
+            | Self::IdleClosed { .. } => false,
         }
     }
 
@@ -224,21 +272,39 @@ impl QueryState {
     ///
     /// 문장이 여럿이면 실행 중에는 몇 번째 문장인지, 끝나면 몇 개를 실행했는지 앞에 붙인다. 첫 문장이
     /// 아닌 곳에서 실패하면 앞 문장들이 이미 실행됐다고 알린다.
-    pub fn status_text(&self, columns: usize, progress: Progress) -> String {
-        let text = self.plain_text(columns);
-        if progress.count <= 1 {
-            return text;
-        }
-        let number = progress.index + 1;
-        match self {
-            Self::Running { .. } => format!("문장 {number}/{} 실행 중…", progress.count),
-            Self::Streaming { .. } | Self::Done { .. } | Self::CommandDone { .. } => {
-                format!("문장 {}개 실행 · {text}", progress.count)
+    ///
+    /// `elapsed`가 `Waiting`이면 실행 중 문구에 기다린 시간을, `Took`이면 끝난 문구 뒤에 ` · 35 ms`처럼 걸린
+    /// 시간을 붙인다.
+    pub fn status_text(&self, columns: usize, progress: Progress, elapsed: Elapsed) -> String {
+        let text = match (self, elapsed) {
+            (Self::Running { .. }, Elapsed::Waiting(waited)) => waiting_text(waited),
+            _ => self.plain_text(columns),
+        };
+        let text = if progress.count <= 1 {
+            text
+        } else {
+            let number = progress.index + 1;
+            match self {
+                Self::Running { .. } => format!("문장 {number}/{} {text}", progress.count),
+                Self::Streaming { .. } | Self::Done { .. } | Self::CommandDone { .. } => {
+                    format!("문장 {}개 실행 · {text}", progress.count)
+                }
+                Self::Failed { message, .. } if progress.index > 0 => format!(
+                    "문장 {number}/{}에서 실패(앞 {}개는 실행됨): {message}",
+                    progress.count, progress.index
+                ),
+                _ => text,
             }
-            Self::Failed { message, .. } if progress.index > 0 => format!(
-                "문장 {number}/{}에서 실패(앞 {}개는 실행됨): {message}",
-                progress.count, progress.index
-            ),
+        };
+        match (self, elapsed) {
+            (
+                Self::Streaming { .. }
+                | Self::Done { .. }
+                | Self::CommandDone { .. }
+                | Self::Failed { .. }
+                | Self::Cancelled { .. },
+                Elapsed::Took(took),
+            ) => format!("{text} · {}", elapsed_text(took)),
             _ => text,
         }
     }
@@ -258,9 +324,14 @@ impl QueryState {
                 fetching: true,
                 ..
             } => format!("{}행 받는 중…", with_commas(*received)),
-            Self::Streaming { received, .. } => {
-                format!("{}행 받음(더 있음)", with_commas(*received))
-            }
+            Self::Streaming { received, .. } => format!(
+                "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫는다)",
+                with_commas(*received)
+            ),
+            Self::IdleClosed { received } => format!(
+                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 닫았다({}행만 보인다)",
+                with_commas(*received)
+            ),
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
                 rows_affected: Some(rows),
@@ -368,9 +439,12 @@ mod tests {
 
     use dadb_core::ClientCopy;
 
-    use super::{Progress, load_more_threshold};
+    use std::time::Duration;
+
+    use super::{Elapsed, Progress, elapsed_text, load_more_threshold, waiting_text};
 
     const ONE: Progress = Progress::ONE;
+    const UNKNOWN: Elapsed = Elapsed::Unknown;
 
     const RUN: RunId = RunId(7);
     const OLD: RunId = RunId(6);
@@ -506,37 +580,39 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            QueryState::Idle.status_text(0, ONE),
+            QueryState::Idle.status_text(0, ONE, UNKNOWN),
             "결과 없음. Ctrl+Enter로 실행한다"
         );
         assert_eq!(
-            QueryState::Running { run: RUN }.status_text(0, ONE),
+            QueryState::Running { run: RUN }.status_text(0, ONE, UNKNOWN),
             "실행 중…"
         );
         assert_eq!(
-            streaming(1_000).status_text(20, ONE),
-            "1,000행 받음(더 있음)"
+            streaming(1_000).status_text(20, ONE, UNKNOWN),
+            "1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫는다)"
         );
         assert_eq!(
-            streaming(1_000).fetch_requested().status_text(20, ONE),
+            streaming(1_000)
+                .fetch_requested()
+                .status_text(20, ONE, UNKNOWN),
             "1,000행 받는 중…"
         );
         assert_eq!(
-            QueryState::Done { rows: 100_000 }.status_text(20, ONE),
+            QueryState::Done { rows: 100_000 }.status_text(20, ONE, UNKNOWN),
             "100,000행 × 20열"
         );
         assert_eq!(
             QueryState::CommandDone {
                 rows_affected: Some(3)
             }
-            .status_text(0, ONE),
+            .status_text(0, ONE, UNKNOWN),
             "완료: 영향받은 행 3"
         );
         assert_eq!(
             QueryState::CommandDone {
                 rows_affected: None
             }
-            .status_text(0, ONE),
+            .status_text(0, ONE, UNKNOWN),
             "완료"
         );
         assert_eq!(
@@ -544,13 +620,76 @@ mod tests {
                 message: "문법 오류".into(),
                 position: Some(6)
             }
-            .status_text(0, ONE),
+            .status_text(0, ONE, UNKNOWN),
             "오류: 문법 오류 (6번째 글자)"
         );
         assert_eq!(
-            QueryState::NotConnected.status_text(0, ONE),
+            QueryState::NotConnected.status_text(0, ONE, UNKNOWN),
             "먼저 연결한다"
         );
+    }
+
+    #[test]
+    fn elapsed_text_units() {
+        let ms = Duration::from_millis;
+        assert_eq!(elapsed_text(ms(0)), "0 ms");
+        assert_eq!(elapsed_text(ms(35)), "35 ms");
+        assert_eq!(elapsed_text(ms(999)), "999 ms");
+        assert_eq!(elapsed_text(ms(1_000)), "1.00초");
+        assert_eq!(elapsed_text(ms(1_239)), "1.23초");
+        assert_eq!(elapsed_text(ms(59_999)), "59.99초");
+        assert_eq!(elapsed_text(ms(60_000)), "1분 0초");
+        assert_eq!(elapsed_text(ms(63_500)), "1분 3초");
+        assert_eq!(elapsed_text(ms(3_725_000)), "62분 5초");
+    }
+
+    #[test]
+    fn waiting_text_units() {
+        let ms = Duration::from_millis;
+        assert_eq!(waiting_text(ms(500)), "실행 중…");
+        assert_eq!(waiting_text(ms(3_900)), "실행 중… 3초");
+        assert_eq!(waiting_text(ms(65_000)), "실행 중… 1분 5초");
+    }
+
+    #[test]
+    fn status_with_timing() {
+        let took = Elapsed::Took(Duration::from_millis(35));
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: Some(3)
+            }
+            .status_text(0, ONE, took),
+            "완료: 영향받은 행 3 · 35 ms"
+        );
+        assert_eq!(
+            QueryState::Running { run: RUN }.status_text(
+                0,
+                ONE,
+                Elapsed::Waiting(Duration::from_secs(3))
+            ),
+            "실행 중… 3초"
+        );
+        assert_eq!(
+            QueryState::Running { run: RUN }.status_text(
+                0,
+                Progress { index: 1, count: 5 },
+                Elapsed::Waiting(Duration::from_secs(3))
+            ),
+            "문장 2/5 실행 중… 3초"
+        );
+        assert_eq!(
+            QueryState::IdleClosed { received: 1_000 }.status_text(20, ONE, took),
+            "5분 동안 더 받지 않아 결과를 닫았다(1,000행만 보인다)"
+        );
+    }
+
+    #[test]
+    fn idle_close_ends_streaming() {
+        let closed = streaming(1_000).on_event(&SessionEvent::IdleClosed { run: RUN });
+
+        assert_eq!(closed, QueryState::IdleClosed { received: 1_000 });
+        assert_eq!(closed.active_run(), None);
+        assert!(!closed.can_cancel());
     }
 
     #[test]
@@ -566,11 +705,11 @@ mod tests {
         let at = |index, count| Progress { index, count };
 
         assert_eq!(
-            QueryState::Running { run: RUN }.status_text(20, at(1, 5)),
+            QueryState::Running { run: RUN }.status_text(20, at(1, 5), UNKNOWN),
             "문장 2/5 실행 중…"
         );
         assert_eq!(
-            QueryState::Done { rows: 10 }.status_text(20, at(4, 5)),
+            QueryState::Done { rows: 10 }.status_text(20, at(4, 5), UNKNOWN),
             "문장 5개 실행 · 10행 × 20열"
         );
         assert_eq!(
@@ -578,7 +717,7 @@ mod tests {
                 message: "x".into(),
                 position: None
             }
-            .status_text(20, at(2, 5)),
+            .status_text(20, at(2, 5), UNKNOWN),
             "문장 3/5에서 실패(앞 2개는 실행됨): x"
         );
         assert_eq!(
@@ -586,15 +725,15 @@ mod tests {
                 message: "x".into(),
                 position: None
             }
-            .status_text(20, at(0, 5)),
+            .status_text(20, at(0, 5), UNKNOWN),
             "오류: x"
         );
         assert_eq!(
-            QueryState::Done { rows: 10 }.status_text(20, at(0, 1)),
+            QueryState::Done { rows: 10 }.status_text(20, at(0, 1), UNKNOWN),
             "10행 × 20열"
         );
         assert_eq!(
-            QueryState::NothingToRun.status_text(0, ONE),
+            QueryState::NothingToRun.status_text(0, ONE, UNKNOWN),
             "실행할 문장이 없다"
         );
     }
@@ -765,11 +904,13 @@ mod tests {
     #[test]
     fn cancel_status_texts() {
         assert_eq!(
-            streaming(1_000).request_cancel().status_text(20, ONE),
+            streaming(1_000)
+                .request_cancel()
+                .status_text(20, ONE, UNKNOWN),
             "취소 중…"
         );
         assert_eq!(
-            QueryState::Cancelled { received: 1_000 }.status_text(20, ONE),
+            QueryState::Cancelled { received: 1_000 }.status_text(20, ONE, UNKNOWN),
             "취소됨(1,000행 받음)"
         );
     }

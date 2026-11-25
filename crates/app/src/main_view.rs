@@ -711,6 +711,8 @@ fn schedule_ready_record(window: &Window, editor: Entity<SqlEditor>, path: PathB
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -2058,7 +2060,8 @@ mod tests {
             | QueryState::Cancelled { .. }
             | QueryState::Failed { .. }
             | QueryState::ReadOnlyBlocked
-            | QueryState::NothingToRun => true,
+            | QueryState::NothingToRun
+            | QueryState::IdleClosed { .. } => true,
         }
     }
 
@@ -2144,6 +2147,54 @@ mod tests {
                 .unwrap();
             settled(&query_state(cx, view))
         });
+    }
+
+    #[gpui_kit::test]
+    fn running_status_counts_seconds(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view, &state);
+
+        cx.executor().advance_clock(Duration::from_secs(3));
+
+        assert_eq!(status_line_raw(cx, handle).as_deref(), Some("실행 중… 3초"));
+    }
+
+    /// 실제 앱은 알림이 없으면 다시 그리지 않는다. 첫 응답을 기다리는 동안 1초마다 알리고, 응답이 온 뒤로는
+    /// 멈춰야 한다(헤드리스 `render_frame`은 알림과 상관없이 그려서 상태 줄만으로는 알 수 없다).
+    #[gpui_kit::test]
+    fn waiting_redraws_every_second_until_response(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let results = cx.update(|cx| view.read(cx).results.clone());
+        let notified = Rc::new(Cell::new(0_usize));
+        let counter = Rc::clone(&notified);
+        let _observe =
+            cx.update(|cx| cx.observe(&results, move |_, _| counter.set(counter.get() + 1)));
+
+        start_sleep(cx, handle, &view, &state);
+        notified.set(0);
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(notified.get() >= 3, "{}", notified.get());
+
+        click(cx, handle, "cancel-query");
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+        });
+        notified.set(0);
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(notified.get() <= 1, "{}", notified.get());
+    }
+
+    #[gpui_kit::test]
+    fn finished_status_shows_elapsed(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake update");
+
+        let status = status_line_raw(cx, handle).unwrap_or_default();
+        assert!(status.starts_with("완료: 영향받은 행 3 · "), "{status}");
+        assert!(status.ends_with(" ms"), "{status}");
     }
 
     #[gpui_kit::test]
@@ -2273,7 +2324,15 @@ mod tests {
         });
     }
 
+    /// 상태 줄에서 끝의 실행 시간(` · 35 ms`, ` · 1.23초`)을 뗀 것. 시간은 실행마다 다르다.
     fn status_line(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+        status_line_raw(cx, handle).map(|status| match status.rsplit_once(" · ") {
+            Some((rest, time)) if time.ends_with(" ms") || time.ends_with('초') => rest.to_owned(),
+            _ => status,
+        })
+    }
+
+    fn status_line_raw(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.find("query-status").value().map(str::to_owned)
@@ -2334,7 +2393,7 @@ mod tests {
         ));
         assert_eq!(
             status_line(cx, handle).as_deref(),
-            Some("1,000행 받음(더 있음)")
+            Some("1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫는다)")
         );
     }
 

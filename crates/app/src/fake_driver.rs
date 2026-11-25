@@ -5,6 +5,7 @@
 //! | SQL | 동작 |
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
+//! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -51,6 +52,8 @@ pub struct FakeState {
     pub log: Mutex<Vec<String>>,
     /// 취소 요청이 서버에 닿기까지 걸리는 시간. `Duration::MAX`면 닿지 않는다.
     pub cancel_delay: Mutex<Duration>,
+    /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
+    pub read_rows: AtomicUsize,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -169,7 +172,11 @@ impl Connection for FakeConnection {
             self.state.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        if let Some(rows) = sql.strip_prefix("fake rows ") {
+        let (rows, delay) = match sql.strip_prefix("fake slow rows ") {
+            Some(rows) => (Some(rows), Some(SLOW_CHUNK_DELAY)),
+            None => (sql.strip_prefix("fake rows "), None),
+        };
+        if let Some(rows) = rows {
             let total = rows
                 .trim()
                 .parse()
@@ -178,6 +185,8 @@ impl Connection for FakeConnection {
                 columns: fake_columns(),
                 next: 0,
                 total,
+                delay,
+                state: Arc::clone(&self.state),
             })));
         }
         match sql {
@@ -251,10 +260,15 @@ impl CancelHandle for FakeCancel {
 /// 가짜 결과의 행 하나를 바이트 한도에서 셀 크기.
 const FAKE_ROW_BYTES: usize = 1_024;
 
+/// `fake slow rows`가 묶음마다 기다리는 시간.
+const SLOW_CHUNK_DELAY: Duration = Duration::from_millis(50);
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
+    delay: Option<Duration>,
+    state: Arc<FakeState>,
 }
 
 #[async_trait::async_trait]
@@ -270,6 +284,10 @@ impl ResultStream for FakeStream {
         if rows == 0 {
             return Ok(None);
         }
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
         Ok(Some(chunk))

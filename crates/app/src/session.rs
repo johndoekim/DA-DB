@@ -1,11 +1,12 @@
 //! 연결 하나를 맡는 세션. tokio 작업 하나가 연결과 열린 결과를 들고, 화면과는 채널로 주고받는다.
 //!
 //! 결과 스트림이 연결을 빌리므로(한 연결에 결과 하나) 둘을 한 작업 안에 둔다. 화면은 명령을 보내고
-//! 이벤트를 받는다. 취소는 세션을 거치지 않고 취소 핸들로 바로 보낸다. 세션이 실행이나 결과 받기를
-//! 기다리는 중에도 보낼 수 있어야 하기 때문이다.
+//! 이벤트를 받는다. 취소는 명령 채널을 거치지 않고 [`CancelGate`]로 바로 보낸다. 세션이 실행이나 결과
+//! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
+//! 시작한다.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
@@ -16,6 +17,7 @@ use tokio::sync::mpsc::{
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
+use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::runtime;
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
@@ -32,12 +34,15 @@ pub struct RunId(pub u64);
 pub struct SessionOptions {
     /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간.
     pub cancel_wait: Duration,
+    /// 더 받을 행이 남은 결과를 이만큼 더 받지 않으면 닫는다.
+    pub idle_close: Duration,
 }
 
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             cancel_wait: CANCEL_WAIT,
+            idle_close: Duration::from_secs(IDLE_CLOSE_MINUTES * 60),
         }
     }
 }
@@ -69,6 +74,10 @@ pub enum SessionEvent {
     Failed { run: RunId, error: QueryError },
     /// 다 받지 않은 결과를 닫았다.
     Closed { run: RunId },
+    /// 첫 문장을 보낸 때부터 마지막 문장의 첫 응답(또는 실패)까지 걸린 시간.
+    Timing { run: RunId, elapsed: Duration },
+    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 남은 행은 세션이 받아서 버린다.
+    IdleClosed { run: RunId },
 }
 
 impl SessionEvent {
@@ -81,7 +90,9 @@ impl SessionEvent {
             | Self::End { run }
             | Self::Command { run, .. }
             | Self::Failed { run, .. }
-            | Self::Closed { run } => *run,
+            | Self::Closed { run }
+            | Self::Timing { run, .. }
+            | Self::IdleClosed { run } => *run,
         }
     }
 }
@@ -242,6 +253,21 @@ enum Flow {
     Closed,
 }
 
+/// 세션 작업이 실행을 처리하는 동안 쓰는 채널, 취소 순서, 설정.
+struct Exchange<'a> {
+    commands: &'a mut UnboundedReceiver<Command>,
+    events: &'a UnboundedSender<SessionEvent>,
+    gate: &'a Arc<CancelGate>,
+    options: SessionOptions,
+}
+
+impl Exchange<'_> {
+    fn send(&self, event: SessionEvent) {
+        // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
+        let _ = self.events.send(event);
+    }
+}
+
 async fn run_session(
     mut connection: Box<dyn Connection>,
     mut commands: UnboundedReceiver<Command>,
@@ -249,11 +275,17 @@ async fn run_session(
     gate: Arc<CancelGate>,
     options: SessionOptions,
 ) {
+    let mut exchange = Exchange {
+        commands: &mut commands,
+        events: &events,
+        gate: &gate,
+        options,
+    };
     let mut pending = None;
     loop {
         let command = match pending.take() {
             Some(command) => command,
-            None => match commands.recv().await {
+            None => match exchange.commands.recv().await {
                 Some(command) => command,
                 None => return,
             },
@@ -272,16 +304,7 @@ async fn run_session(
             statements,
             first,
         };
-        let flow = run_batch(
-            &mut *connection,
-            &batch,
-            &mut commands,
-            &events,
-            &gate,
-            options,
-        )
-        .await;
-        match flow {
+        match run_batch(&mut *connection, &batch, &mut exchange).await {
             Flow::Idle => {}
             Flow::Next(command) => pending = Some(command),
             Flow::Closed => return,
@@ -296,32 +319,43 @@ struct Batch {
     first: ChunkLimit,
 }
 
+/// 실행 하나의 번호와 첫 문장을 보낸 시각.
+#[derive(Clone, Copy)]
+struct Clock {
+    run: RunId,
+    started: Instant,
+}
+
+impl Clock {
+    /// 첫 문장을 보낸 때부터 지금까지. 마지막 문장의 첫 응답이나 실패 바로 앞에 한 번 보낸다.
+    fn timing(self) -> SessionEvent {
+        SessionEvent::Timing {
+            run: self.run,
+            elapsed: self.started.elapsed(),
+        }
+    }
+}
+
 /// 문장들을 순서대로 실행한다. 문장마다 [`CancelGate::begin`]으로 시작하고 끝나면 `end`를 부른다.
 /// 첫 에러나 취소에서 멈추고, 마지막 문장만 결과를 보낸다.
 async fn run_batch(
     connection: &mut dyn Connection,
     batch: &Batch,
-    commands: &mut UnboundedReceiver<Command>,
-    events: &UnboundedSender<SessionEvent>,
-    gate: &CancelGate,
-    options: SessionOptions,
+    exchange: &mut Exchange<'_>,
 ) -> Flow {
     let Batch {
         run,
         ref statements,
         first,
     } = *batch;
-    let send = |event| {
-        // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
-        let _ = events.send(event);
-    };
     let count = statements.len();
+    let mut started = None;
     for (index, sql) in statements.iter().enumerate() {
-        match gate.begin(run, options.cancel_wait).await {
+        match exchange.gate.begin(run, exchange.options.cancel_wait).await {
             Begin::Go => {}
             Begin::Cancelled => {
                 // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다.
-                send(SessionEvent::Failed {
+                exchange.send(SessionEvent::Failed {
                     run,
                     error: QueryError::Cancelled,
                 });
@@ -329,14 +363,19 @@ async fn run_batch(
             }
             Begin::Closed => return Flow::Closed,
         }
-        send(SessionEvent::Statement { run, index, count });
+        // 취소를 기다린 시간은 넣지 않는다. 첫 문장을 실제로 보낸 때부터 잰다.
+        let clock = Clock {
+            run,
+            started: *started.get_or_insert_with(Instant::now),
+        };
+        exchange.send(SessionEvent::Statement { run, index, count });
         if index + 1 == count {
-            let flow = execute(connection, run, sql, first, commands, events).await;
-            gate.end();
+            let flow = execute(connection, sql, first, clock, exchange).await;
+            exchange.gate.end();
             return flow;
         }
-        let go_on = discard(connection, run, sql, first, &send).await;
-        gate.end();
+        let go_on = discard(connection, sql, clock, exchange).await;
+        exchange.gate.end();
         if !go_on {
             return Flow::Idle;
         }
@@ -348,19 +387,22 @@ async fn run_batch(
 /// 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를 보내고 `false`.
 async fn discard(
     connection: &mut dyn Connection,
-    run: RunId,
     sql: &str,
-    limit: ChunkLimit,
-    send: &impl Fn(SessionEvent),
+    clock: Clock,
+    exchange: &Exchange<'_>,
 ) -> bool {
     let failed = |error| {
-        send(SessionEvent::Failed { run, error });
+        exchange.send(clock.timing());
+        exchange.send(SessionEvent::Failed {
+            run: clock.run,
+            error,
+        });
         false
     };
     match connection.execute(sql).await {
         Ok(Execution::Command { .. }) => true,
         Ok(Execution::Rows(mut stream)) => loop {
-            match stream.next_chunk(limit).await {
+            match stream.next_chunk(CHUNK).await {
                 Ok(Some(_)) => {}
                 Ok(None) => break true,
                 Err(error) => break failed(error),
@@ -370,59 +412,96 @@ async fn discard(
     }
 }
 
-/// 문장 하나를 실행하고, 열이 있는 결과면 닫힐 때까지 명령을 받아 묶음을 보낸다.
+/// 마지막 문장을 실행하고, 열이 있는 결과면 닫힐 때까지 명령을 받아 묶음을 보낸다.
 /// 결과 스트림이 연결을 빌리므로 이 함수가 끝날 때 빌림도 끝난다.
+///
+/// 더 받을 행이 남은 결과를 `idle_close` 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
+/// 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다.
 async fn execute(
     connection: &mut dyn Connection,
-    run: RunId,
     sql: &str,
     first: ChunkLimit,
-    commands: &mut UnboundedReceiver<Command>,
-    events: &UnboundedSender<SessionEvent>,
+    clock: Clock,
+    exchange: &mut Exchange<'_>,
 ) -> Flow {
-    let send = |event| {
-        // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
-        let _ = events.send(event);
-    };
+    let run = clock.run;
     let mut stream = match connection.execute(sql).await {
         Ok(Execution::Rows(stream)) => stream,
         Ok(Execution::Command { rows_affected }) => {
-            send(SessionEvent::Command { run, rows_affected });
+            exchange.send(clock.timing());
+            exchange.send(SessionEvent::Command { run, rows_affected });
             return Flow::Idle;
         }
         Err(error) => {
-            send(SessionEvent::Failed { run, error });
+            exchange.send(clock.timing());
+            exchange.send(SessionEvent::Failed { run, error });
             return Flow::Idle;
         }
     };
-    send(SessionEvent::Columns {
+    exchange.send(clock.timing());
+    exchange.send(SessionEvent::Columns {
         run,
         columns: Arc::clone(stream.columns()),
     });
-    if !send_chunk(&mut *stream, run, first, &send).await {
+    if !send_chunk(&mut *stream, run, first, exchange).await {
         return Flow::Idle;
     }
+    let mut deadline = tokio::time::Instant::now() + exchange.options.idle_close;
     loop {
-        match commands.recv().await {
-            None => return Flow::Closed,
-            Some(Command::NextChunk { run: asked, limit }) => {
-                if asked == run && !send_chunk(&mut *stream, run, limit, &send).await {
-                    return Flow::Idle;
+        let command = match tokio::time::timeout_at(deadline, exchange.commands.recv()).await {
+            Err(_) => {
+                exchange.send(SessionEvent::IdleClosed { run });
+                return drain(&mut *stream, run, exchange).await;
+            }
+            Ok(None) => return Flow::Closed,
+            Ok(Some(command)) => command,
+        };
+        match command {
+            Command::NextChunk { run: asked, limit } => {
+                if asked == run {
+                    if !send_chunk(&mut *stream, run, limit, exchange).await {
+                        return Flow::Idle;
+                    }
+                    deadline = tokio::time::Instant::now() + exchange.options.idle_close;
                 }
             }
-            Some(Command::Close { run: asked }) => {
+            Command::Close { run: asked } => {
                 // 이전 실행에 보낸 늦은 Close는 지금 결과를 닫지 않는다.
                 if asked == run {
                     drop(stream);
-                    send(SessionEvent::Closed { run });
+                    exchange.send(SessionEvent::Closed { run });
                     return Flow::Idle;
                 }
             }
-            Some(next @ Command::Execute { .. }) => {
+            next @ Command::Execute { .. } => {
                 drop(stream);
-                send(SessionEvent::Closed { run });
+                exchange.send(SessionEvent::Closed { run });
                 return Flow::Next(next);
             }
+        }
+    }
+}
+
+/// 오래 열어 둔 결과의 남은 행을 받아서 버린다. 취소하지 않는 것은 `BEGIN` 뒤라면 취소가 트랜잭션을
+/// 실패 상태로 만들어, 사용자가 누르지 않은 일로 커밋하지 않은 변경을 잃기 때문이다. 버리는 동안 새
+/// 실행이 오면 그때는 다시 실행과 같이 취소한다.
+async fn drain(stream: &mut dyn ResultStream, run: RunId, exchange: &mut Exchange<'_>) -> Flow {
+    loop {
+        tokio::select! {
+            chunk = stream.next_chunk(CHUNK) => {
+                if !matches!(chunk, Ok(Some(_))) {
+                    return Flow::Idle;
+                }
+            }
+            command = exchange.commands.recv() => match command {
+                None => return Flow::Closed,
+                Some(next @ Command::Execute { .. }) => {
+                    // 다음 문장은 이 취소 요청이 서버에 닿은 뒤에 시작한다(CancelGate::begin).
+                    exchange.gate.cancel(run);
+                    return Flow::Next(next);
+                }
+                Some(Command::NextChunk { .. } | Command::Close { .. }) => {}
+            },
         }
     }
 }
@@ -432,24 +511,24 @@ async fn send_chunk(
     stream: &mut dyn ResultStream,
     run: RunId,
     limit: ChunkLimit,
-    send: &impl Fn(SessionEvent),
+    exchange: &Exchange<'_>,
 ) -> bool {
     match stream.next_chunk(limit).await {
         Ok(Some(chunk)) => {
-            send(SessionEvent::Chunk { run, chunk });
+            exchange.send(SessionEvent::Chunk { run, chunk });
             // 끝을 이미 읽었으면 바로 알린다. 작은 결과가 다음 요청을 기다리지 않고 "다 받음"이 된다.
             if stream.finished() {
-                send(SessionEvent::End { run });
+                exchange.send(SessionEvent::End { run });
                 return false;
             }
             true
         }
         Ok(None) => {
-            send(SessionEvent::End { run });
+            exchange.send(SessionEvent::End { run });
             false
         }
         Err(error) => {
-            send(SessionEvent::Failed { run, error });
+            exchange.send(SessionEvent::Failed { run, error });
             false
         }
     }
@@ -506,14 +585,41 @@ mod tests {
         }
     }
 
-    /// 다음 이벤트. 문장 진행(`Statement`)은 건너뛴다. 그것까지 보려면 [`next_any_event`]를 쓴다.
+    /// 다음 이벤트. 진행 알림(`Statement`, `Timing`)은 건너뛴다. 그것까지 보려면 [`next_any_event`]를
+    /// 쓴다.
     async fn next_event(events: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
         loop {
             let event = next_any_event(events).await;
-            if !matches!(event, SessionEvent::Statement { .. }) {
+            if !matches!(
+                event,
+                SessionEvent::Statement { .. } | SessionEvent::Timing { .. }
+            ) {
                 return event;
             }
         }
+    }
+
+    async fn connected_with(
+        options: SessionOptions,
+    ) -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let (session, events) = connect(Arc::new(driver), config("pw"), options)
+            .await
+            .unwrap();
+        (session, events, state)
+    }
+
+    fn idle_after(idle_close: Duration) -> SessionOptions {
+        SessionOptions {
+            idle_close,
+            ..SessionOptions::default()
+        }
+    }
+
+    /// `limit` 동안 이벤트가 오지 않으면 `true`.
+    async fn quiet_for(events: &mut UnboundedReceiver<SessionEvent>, limit: Duration) -> bool {
+        tokio::time::timeout(limit, events.recv()).await.is_err()
     }
 
     async fn next_any_event(events: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
@@ -705,6 +811,10 @@ mod tests {
         assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
         assert!(matches!(
             next_any_event(&mut events).await,
+            SessionEvent::Timing { run: RUN, .. }
+        ));
+        assert!(matches!(
+            next_any_event(&mut events).await,
             SessionEvent::Columns { run: RUN, .. }
         ));
         assert_eq!(chunk_rows(&next_any_event(&mut events).await), 10);
@@ -730,6 +840,10 @@ mod tests {
 
         assert!(is_statement(&next_any_event(&mut events).await, 0, 3));
         assert!(is_statement(&next_any_event(&mut events).await, 1, 3));
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::Timing { run: RUN, .. }
+        ));
         let event = next_any_event(&mut events).await;
         let SessionEvent::Failed {
             run: RUN,
@@ -781,6 +895,143 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(*state.executed.lock().unwrap(), ["fake sleep"]);
+    }
+
+    #[tokio::test]
+    async fn idle_result_is_closed_and_drained() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+
+        next_event(&mut events).await;
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+        wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
+        assert!(quiet_for(&mut events, Duration::from_millis(100)).await);
+    }
+
+    #[tokio::test]
+    async fn idle_close_drains_without_cancel() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+        wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_restarts_idle_timer() {
+        let (session, mut events, _) = connected_with(idle_after(Duration::from_millis(400))).await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        handle.next_chunk(RUN, CHUNK);
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
+
+        assert!(quiet_for(&mut events, Duration::from_millis(300)).await);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_during_drain_runs_after_cancel() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["fake slow rows 5000".into()], CHUNK);
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command { run: RunId(2), .. }
+        ));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert!(state.read_rows.load(Ordering::SeqCst) < 5_000);
+    }
+
+    fn kind(event: &SessionEvent) -> &'static str {
+        match event {
+            SessionEvent::Statement { .. } => "statement",
+            SessionEvent::Timing { .. } => "timing",
+            SessionEvent::Columns { .. } => "columns",
+            SessionEvent::Chunk { .. } => "chunk",
+            SessionEvent::End { .. } => "end",
+            SessionEvent::Command { .. } => "command",
+            SessionEvent::Failed { .. } => "failed",
+            SessionEvent::Closed { .. } => "closed",
+            SessionEvent::IdleClosed { .. } => "idle-closed",
+        }
+    }
+
+    async fn kinds_until(
+        events: &mut UnboundedReceiver<SessionEvent>,
+        last: &str,
+    ) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        loop {
+            let kind = kind(&next_any_event(events).await);
+            kinds.push(kind);
+            if kind == last {
+                return kinds;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timing_precedes_first_response() {
+        let (session, mut events, _) = connected().await;
+        let handle = session.handle();
+
+        handle.execute(RUN, vec!["fake update".into()], CHUNK);
+        assert_eq!(
+            kinds_until(&mut events, "command").await,
+            ["statement", "timing", "command"]
+        );
+        handle.execute(RunId(2), vec!["fake error".into()], CHUNK);
+        assert_eq!(
+            kinds_until(&mut events, "failed").await,
+            ["statement", "timing", "failed"]
+        );
+        handle.execute(RunId(3), sqls(&["fake update", "fake rows 10"]), CHUNK);
+        assert_eq!(
+            kinds_until(&mut events, "end").await,
+            [
+                "statement",
+                "statement",
+                "timing",
+                "columns",
+                "chunk",
+                "end"
+            ]
+        );
     }
 
     #[tokio::test]
