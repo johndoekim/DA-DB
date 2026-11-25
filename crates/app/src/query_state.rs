@@ -42,6 +42,8 @@ pub enum QueryState {
         message: String,
         position: Option<u32>,
     },
+    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장이라 보내지 않았다.
+    ReadOnlyBlocked,
 }
 
 impl QueryState {
@@ -56,7 +58,8 @@ impl QueryState {
             | Self::Done { .. }
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
-            | Self::Failed { .. } => None,
+            | Self::Failed { .. }
+            | Self::ReadOnlyBlocked => None,
         }
     }
 
@@ -147,7 +150,8 @@ impl QueryState {
             | Self::Done { .. }
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
-            | Self::Failed { .. } => false,
+            | Self::Failed { .. }
+            | Self::ReadOnlyBlocked => false,
         }
     }
 
@@ -187,6 +191,9 @@ impl QueryState {
         match self {
             Self::Idle => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
             Self::NotConnected => "먼저 연결한다".to_owned(),
+            Self::ReadOnlyBlocked => {
+                "읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다".to_owned()
+            }
             Self::Running { .. } => "실행 중…".to_owned(),
             Self::Streaming {
                 received,

@@ -19,7 +19,8 @@ tokio-postgres-rustls.workspace = true
 rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# net, io-util: 시작 매개변수를 버리는 프록시(tests/read_only.rs)
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 testcontainers-modules.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true

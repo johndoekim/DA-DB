@@ -6,9 +6,15 @@
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
+//! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
+//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set`·`begin`·`start` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
+//!
+//! 앞의 `select `는 떼고 같은 규칙으로 처리한다. `select fake sleep`, `select fake rows N`은 실행 전 판별에서
+//! 읽기 문장으로 분류되게 쓰는 모양이다(`fake …`는 쓰기로 분류된다). 받은 SQL은 `FakeState.executed`에
+//! 모두 남긴다.
 //!
 //! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함, 호스트가
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
@@ -18,8 +24,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dadb_core::{
-    CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, ServerError, TlsFailure, TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig,
+    Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError, SqlDialect, TlsFailure,
+    TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -34,6 +41,10 @@ pub struct FakeState {
     pub cancels: AtomicUsize,
     /// 마지막 연결 시도의 TLS 모드.
     pub last_tls: Mutex<Option<TlsMode>>,
+    /// 마지막 연결 시도의 접근 방식.
+    pub last_access: Mutex<Option<AccessMode>>,
+    /// `execute`가 받은 SQL. 받은 그대로다.
+    pub executed: Mutex<Vec<String>>,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -49,6 +60,10 @@ impl Driver for FakeDriver {
         "fake"
     }
 
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -59,6 +74,11 @@ impl Driver for FakeDriver {
             .last_tls
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.tls.clone());
+        *self
+            .state
+            .last_access
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
         if config.host == "unreachable" {
             return Err(ConnectError::Unreachable("fake unreachable".into()));
         }
@@ -81,6 +101,7 @@ impl Driver for FakeDriver {
                 TlsMode::Disable => Transport::Plain,
                 _ => Transport::Tls,
             },
+            access: config.access,
         }))
     }
 }
@@ -89,7 +110,14 @@ struct FakeConnection {
     state: Arc<FakeState>,
     /// 모드가 `Disable`이면 평문, 아니면 TLS로 연결한 것으로 본다.
     transport: Transport,
+    /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
+    access: AccessMode,
 }
+
+/// 열 없는 결과를 돌려주는 쓰기 문장의 첫 단어.
+const WRITE_WORDS: [&str; 10] = [
+    "insert", "update", "delete", "drop", "truncate", "alter", "create", "set", "begin", "start",
+];
 
 #[async_trait::async_trait]
 impl Connection for FakeConnection {
@@ -104,6 +132,36 @@ impl Connection for FakeConnection {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
+        self.state
+            .executed
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(sql.to_owned());
+        let sql = sql.trim();
+        let sql = sql
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("select "))
+            .map_or(sql, |_| &sql[7..]);
+        let first = sql
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let writes = WRITE_WORDS.contains(&first.as_str());
+        if writes && self.access == AccessMode::ReadOnly {
+            return Err(QueryError::Server(server_error(
+                "25006",
+                &format!(
+                    "cannot execute {} in a read-only transaction",
+                    first.to_ascii_uppercase()
+                ),
+                None,
+            )));
+        }
+        if sql.eq_ignore_ascii_case("update fake sleep where true") {
+            self.state.wake.notified().await;
+            return Err(QueryError::Cancelled);
+        }
         if let Some(rows) = sql.strip_prefix("fake rows ") {
             let total = rows
                 .trim()
@@ -115,7 +173,7 @@ impl Connection for FakeConnection {
                 total,
             })));
         }
-        match sql.trim() {
+        match sql {
             "fake sleep" => {
                 self.state.wake.notified().await;
                 Err(QueryError::Cancelled)
@@ -129,6 +187,9 @@ impl Connection for FakeConnection {
                 Some(6),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            _ if writes => Ok(Execution::Command {
+                rows_affected: Some(1),
+            }),
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
             )),

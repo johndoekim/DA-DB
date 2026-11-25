@@ -8,11 +8,11 @@
 use std::rc::Rc;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
-    TlsKind, build_profile, secret_change,
+    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
+    SecretChange, TlsKind, build_profile, secret_change,
 };
-use dadb_core::Password;
 use dadb_core::TlsMode;
+use dadb_core::{AccessMode, Password};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -36,6 +36,8 @@ const DEFAULT_DATABASE: &str = "postgres";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
 const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
 const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
+const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인다";
+const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
 
 /// TLS 모드 선택 상자의 상태. 항목은 [`TlsKind::ALL`]의 이름이다.
 type TlsSelect = SelectState<SearchableVec<&'static str>>;
@@ -68,6 +70,10 @@ pub struct ConnectionForm {
     tls: TlsKind,
     /// CA 파일 경로. 검증 모드가 아니면 쓸 수 없지만 친 값은 지우지 않는다(모드를 다시 바꿀 때 남는다).
     ca_file: Entity<InputState>,
+    /// 쓰기를 허용하는지. 편집이면 프로필의 값, 새 연결이면 읽기·쓰기다.
+    access: AccessMode,
+    /// 연결 표시. 편집이면 프로필의 값, 새 연결이면 표시 없음이다.
+    tag: ConnectionTag,
     error: Option<FieldError>,
     _tls_events: Subscription,
 }
@@ -175,6 +181,8 @@ impl ConnectionForm {
             tls_select,
             tls,
             ca_file,
+            access: profile.map_or(AccessMode::ReadWrite, |p| p.access),
+            tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             error: None,
             _tls_events: tls_events,
         };
@@ -199,6 +207,8 @@ impl ConnectionForm {
             },
             tls: self.tls,
             ca_file: value(&self.ca_file),
+            access: self.access,
+            tag: self.tag,
         }
     }
 
@@ -222,6 +232,33 @@ impl ConnectionForm {
         let disabled = !self.save_password;
         self.password
             .update(cx, |state, cx| state.set_disabled(disabled, cx));
+    }
+
+    /// "운영 DB"를 켜거나 끈다. 켜면 읽기 전용도 켠다(사용자가 다시 끌 수 있다). 끄면 읽기 전용은 그대로
+    /// 둔다. 안전한 쪽이다.
+    pub fn set_production(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if on {
+            self.tag = ConnectionTag::Production;
+            self.access = AccessMode::ReadOnly;
+        } else {
+            self.tag = ConnectionTag::Untagged;
+        }
+        cx.notify();
+    }
+
+    /// "읽기 전용"을 켜거나 끈다.
+    pub fn set_read_only(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.access = if on {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::ReadWrite
+        };
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn read_only_checked(&self) -> bool {
+        self.access == AccessMode::ReadOnly
     }
 
     /// 고른 TLS 모드를 적용한다. 검증 모드에서만 CA 파일 칸을 쓸 수 있다.
@@ -384,6 +421,32 @@ fn field(
         )
 }
 
+impl ConnectionForm {
+    /// "운영 DB"와 "읽기 전용" 체크 상자와 설명.
+    fn render_marks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let production = Checkbox::new("conn-form-production")
+            .label("운영 DB")
+            .checked(self.tag == ConnectionTag::Production)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_production(*checked, window, cx);
+            }));
+        let read_only = Checkbox::new("conn-form-read-only")
+            .label("읽기 전용")
+            .checked(self.access == AccessMode::ReadOnly)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_read_only(*checked, window, cx);
+            }));
+        v_flex()
+            .gap_1()
+            .pl(px(78.))
+            .child(production)
+            .child(Label::new(PRODUCTION_HELP).text_xs().text_color(muted))
+            .child(read_only)
+            .child(Label::new(READ_ONLY_HELP).text_xs().text_color(muted))
+    }
+}
+
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -433,6 +496,7 @@ impl Render for ConnectionForm {
                     }),
             )
             .child(field("DB", "conn-form-database", &self.database, false))
+            .child(self.render_marks(cx))
             .child(
                 h_flex()
                     .gap_2()
@@ -643,15 +707,28 @@ pub fn open_password_prompt(
     state.update(cx, |state, cx| state.focus(window, cx));
 }
 
-/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다.
-pub fn open_delete_confirm(window: &mut Window, cx: &mut App, name: &str, on_confirm: OnConfirm) {
+/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다. `running_write`면 실행 중인 쓰기
+/// 문장이 취소된다는 줄을 더한다(지금 연결된 항목을 지우면 먼저 연결을 끊는다).
+pub fn open_delete_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    name: &str,
+    running_write: bool,
+    on_confirm: OnConfirm,
+) {
     let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
             .title("연결 삭제")
             .w(px(400.))
             .child(Label::new(question.clone()).id("conn-delete-question"))
+            .children(running_write.then(|| {
+                Label::new("실행 중인 쓰기 문장이 취소된다")
+                    .id("conn-delete-running")
+                    .text_color(danger)
+            }))
             .footer(
                 DialogFooter::new()
                     .child(

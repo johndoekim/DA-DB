@@ -52,6 +52,18 @@ pub enum TlsMode {
     },
 }
 
+/// 연결에서 쓰기를 허용하는지.
+///
+/// `ReadOnly`는 실수를 막는 장치다. 드라이버는 DB가 쓰기를 거절하게 건다. 의도적인 우회까지 막지는
+/// 않으므로 권한 경계가 필요하면 DB 계정 권한을 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    /// 읽고 쓴다.
+    ReadWrite,
+    /// 읽기만 한다. DB가 쓰기를 거절한다.
+    ReadOnly,
+}
+
 /// 서버 주소와 계정. 지금은 네트워크로 연결하는 DB만 다룬다.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
@@ -67,11 +79,13 @@ pub struct ConnectionConfig {
     pub database: String,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// 쓰기를 허용하는지.
+    pub access: AccessMode,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionConfig, Password, TlsMode};
+    use super::{AccessMode, ConnectionConfig, Password, TlsMode};
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -81,6 +95,7 @@ mod tests {
             password: Password::new("s3cr3t-pw"),
             database: "postgres".into(),
             tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
         }
     }
 

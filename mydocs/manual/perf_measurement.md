@@ -34,7 +34,8 @@ last_verified: 2026-11-25
 **측정 모드 연결과 테스트 컨테이너**: 대기 메모리(연결한 상태), 스크롤(실제 데이터), 쿼리 취소는 앱이 PostgreSQL에 스스로 연결해서 잰다.
 - 앱은 환경변수 `DADB_PROBE_CONNECT`(`사용자@호스트:포트/DB`)와 `DADB_PROBE_PASSWORD`가 있으면 연결 입력란을 채우고 바로 연결한다. 스크립트가 `-Connect`와 `-Password`로 넣는다. 값은 출력하지 않고 결과 파일에도 쓰지 않는다.
 - TLS 모드는 `DADB_PROBE_TLS`(연결 파일의 값 `disable`, `prefer`, `require`, `verify-full`. 없으면 `disable`)로 정한다. `measure_memory.ps1`과 `check_cancel.ps1`은 `-Tls`로 넣는다(#19). 모르는 값이면 측정 연결을 하지 않는다.
-- 측정에는 테스트 컨테이너만 쓴다. 운영 DB에 붙이지 않는다(이 앱에는 아직 안전 장치가 없다).
+- 측정에는 테스트 컨테이너만 쓴다. 운영 DB에 붙이지 않는다.
+- 측정 모드 연결과 예시 연결 파일의 연결은 읽기·쓰기이고 운영 표시가 없다(#20). 그래서 운영 띠와 실행 전 확인 창은 측정에 들지 않는다.
 
 ```powershell
 docker run -d --name dadb-measure -e POSTGRES_PASSWORD=<테스트 비밀번호> -p 55432:5432 postgres:18-alpine

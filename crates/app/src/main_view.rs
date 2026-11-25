@@ -3,26 +3,49 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use dadb_config::{ConnectionId, ConnectionProfile, Keychain, PasswordStorage, connection_label};
+use dadb_config::{
+    ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, connection_label,
+};
 use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Task, Window, div, relative,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::confirm_dialog::{RunningAction, open_risk_confirm, open_running_write_confirm};
 use crate::connection_dialog::{
-    ConnectionForm, PasswordPrompt, open_connection_dialog, open_delete_confirm,
+    ConnectionForm, OnConfirm, PasswordPrompt, open_connection_dialog, open_delete_confirm,
     open_password_prompt,
 };
-use crate::connection_panel::{ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text};
+use crate::connection_panel::{
+    ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text, production_band_text,
+};
 use crate::connection_store::ConnectionStore;
 use crate::query_state::line_col;
 use crate::result_panel::{FetchMode, ResultPanel};
+use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
 use crate::session::{self, RunId, Session, SessionEvent};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
+
+/// 연결 상태에 보일 이름과 표시. 연결할 때의 값이고, 연결한 뒤 편집해도 다시 연결하기 전까지 그대로다.
+struct ConnectLabel {
+    name: String,
+    tag: ConnectionTag,
+}
+
+impl ConnectLabel {
+    fn of(profile: &ConnectionProfile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            tag: profile.tag,
+        }
+    }
+}
 
 /// 측정 모드 설정. 모두 결과 파일 경로이고, 측정이 아니면 `None`이다.
 #[derive(Default)]
@@ -64,6 +87,9 @@ pub struct MainView {
     events: Option<Task<()>>,
     /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
     last_run: Option<(RunId, String)>,
+    /// 연결에 성공한 횟수. 확인 창이 떠 있는 동안 연결이 바뀌었는지 가린다. 바뀌었으면 확인한 SQL을
+    /// 보내지 않는다(창에는 처음 연결의 이름이 보였다).
+    connects: u64,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
     /// 마지막으로 연 비밀번호 묻기 폼. 화면 테스트가 값을 채운다.
@@ -100,10 +126,14 @@ impl MainView {
                 PanelEvent::Connect(id) => this.connect_saved(id, window, cx),
             },
         );
-        let run = cx.subscribe(&editor, |this, editor, _: &RunRequested, cx| {
-            let sql = editor.read(cx).text(cx).to_string();
-            this.run(sql, FetchMode::OnScroll, cx);
-        });
+        let run = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, _: &RunRequested, window, cx| {
+                let sql = editor.read(cx).text(cx).to_string();
+                this.request_run(sql, window, cx);
+            },
+        );
         let mut probe_query = None;
         if let Some(path) = probes.cancel {
             crate::cancel_probe::start(path, results.clone(), window);
@@ -128,6 +158,7 @@ impl MainView {
             connecting: None,
             events: None,
             last_run: None,
+            connects: 0,
             dialog_form: None,
             prompt: None,
             probe_query,
@@ -137,10 +168,96 @@ impl MainView {
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
         {
-            let name = connection_label(&config);
-            view.start_connect(config, driver, name, None, window, cx);
+            let label = ConnectLabel {
+                name: connection_label(&config),
+                tag: ConnectionTag::Untagged,
+            };
+            view.start_connect(config, driver, label, None, window, cx);
         }
         view
+    }
+
+    /// Ctrl+Enter로 실행을 요청했다. 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기, 위험한 SQL)을
+    /// 거쳐 보낸다. 확인 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
+    fn request_run(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            self.results.update(cx, ResultPanel::show_not_connected);
+            return;
+        };
+        let check = check_run(
+            &sql,
+            session.dialect(),
+            session.access(),
+            self.running_sql(cx),
+        );
+        match check {
+            RunCheck::Go => self.run(sql, FetchMode::OnScroll, cx),
+            RunCheck::Blocked => self.results.update(cx, ResultPanel::show_read_only_blocked),
+            RunCheck::Ask {
+                running_write,
+                risks,
+            } => self.confirm_then_run(sql, running_write, risks, window, cx),
+        }
+    }
+
+    /// 확인 창을 차례로 띄우고(실행 중인 쓰기, 그다음 위험한 SQL) 마지막 확인에서만 보낸다. 중간에 멈추면
+    /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다.
+    fn confirm_then_run(
+        &mut self,
+        sql: String,
+        running_write: Option<String>,
+        risks: Vec<RiskLine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, tag) = self.connected_label(cx);
+        let connects = self.connects;
+        let view = cx.entity().downgrade();
+        let run: OnConfirm = Rc::new(move |_, cx| {
+            view.update(cx, |view, cx| {
+                if view.connects == connects {
+                    view.run(sql.clone(), FetchMode::OnScroll, cx);
+                }
+            })
+            .ok();
+        });
+        let ask_risks: OnConfirm = if risks.is_empty() {
+            run
+        } else {
+            Rc::new(move |window, cx| {
+                open_risk_confirm(window, cx, &name, tag, &risks, Rc::clone(&run));
+            })
+        };
+        match running_write {
+            Some(preview) => {
+                open_running_write_confirm(window, cx, &preview, RunningAction::Run, ask_risks);
+            }
+            None => ask_risks(window, cx),
+        }
+    }
+
+    /// 지금 연결의 이름과 표시(연결할 때의 값). 확인 창 첫 줄에 쓴다.
+    fn connected_label(&self, cx: &App) -> (String, ConnectionTag) {
+        match self.panel.read(cx).status() {
+            ConnectionStatus::Connected { name, tag, .. } => (name.clone(), *tag),
+            ConnectionStatus::Disconnected
+            | ConnectionStatus::Connecting { .. }
+            | ConnectionStatus::Failed { .. } => (String::new(), ConnectionTag::Untagged),
+        }
+    }
+
+    /// 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 그 SQL.
+    fn running_sql(&self, cx: &App) -> Option<&str> {
+        if !self.results.read(cx).state(cx).can_cancel() {
+            return None;
+        }
+        self.last_run.as_ref().map(|(_, sql)| sql.as_str())
+    }
+
+    /// 지금 연결에서 실행 중인 쓰기 문장의 미리 보기. 연결을 바꾸거나 지우면 그 문장이 취소된다.
+    fn running_write_preview(&self, cx: &App) -> Option<String> {
+        let session = self.session.as_ref()?;
+        running_write(session.dialect(), session.access(), self.running_sql(cx))
     }
 
     /// SQL을 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
@@ -199,11 +316,14 @@ impl MainView {
         let Some(name) = self.store.read(cx).profile(id).map(|p| p.name.clone()) else {
             return;
         };
+        let running_write =
+            self.panel.read(cx).active() == Some(id) && self.running_write_preview(cx).is_some();
         let view = cx.entity().downgrade();
         open_delete_confirm(
             window,
             cx,
             &name,
+            running_write,
             Rc::new(move |_, cx| {
                 view.update(cx, |view, cx| view.delete_saved(id, cx)).ok();
             }),
@@ -217,8 +337,27 @@ impl MainView {
         self.store.update(cx, |store, cx| store.remove(id, cx));
     }
 
-    /// 저장된 연결로 연결한다. 비밀번호를 얻은 뒤에 지금 연결을 닫는다.
+    /// 저장된 연결로 연결한다. 실행 중인 쓰기가 있으면 비밀번호를 얻기 전에 그 문장을 취소할지 묻는다.
     fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.running_write_preview(cx) else {
+            self.connect_saved_now(id, window, cx);
+            return;
+        };
+        let view = cx.entity().downgrade();
+        open_running_write_confirm(
+            window,
+            cx,
+            &preview,
+            RunningAction::Connect,
+            Rc::new(move |window, cx| {
+                view.update(cx, |view, cx| view.connect_saved_now(id, window, cx))
+                    .ok();
+            }),
+        );
+    }
+
+    /// 저장된 연결로 연결한다. 비밀번호를 얻은 뒤에 지금 연결을 닫는다.
+    fn connect_saved_now(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.store.read(cx).profile(id).cloned() else {
             return;
         };
@@ -241,8 +380,8 @@ impl MainView {
                         match password {
                             Ok(Some(password)) => {
                                 let config = profile.config(password);
-                                let name = profile.name;
-                                view.start_connect(config, driver, name, Some(id), window, cx);
+                                let label = ConnectLabel::of(&profile);
+                                view.start_connect(config, driver, label, Some(id), window, cx);
                             }
                             Ok(None) => view.ask_password(profile, driver, None, window, cx),
                             Err(err) => {
@@ -280,10 +419,10 @@ impl MainView {
             &prompt,
             Rc::new(move |password, window, cx| {
                 let config = profile.config(password);
-                let (name, id) = (profile.name.clone(), profile.id);
+                let (label, id) = (ConnectLabel::of(&profile), profile.id);
                 let driver = Arc::clone(&driver);
                 view.update(cx, |view, cx| {
-                    view.start_connect(config, driver, name, Some(id), window, cx);
+                    view.start_connect(config, driver, label, Some(id), window, cx);
                 })
                 .ok();
             }),
@@ -295,20 +434,22 @@ impl MainView {
         &mut self,
         config: ConnectionConfig,
         driver: Arc<dyn Driver>,
-        name: String,
+        label: ConnectLabel,
         active: Option<ConnectionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.disconnect(
-            ConnectionStatus::Connecting { name: name.clone() },
+            ConnectionStatus::Connecting {
+                name: label.name.clone(),
+            },
             active,
             cx,
         );
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session::connect(driver, config).await;
             this.update_in(cx, |view, window, cx| {
-                view.on_connected(result, name, active, window, cx);
+                view.on_connected(result, label, active, window, cx);
             })
             .ok();
         }));
@@ -317,7 +458,7 @@ impl MainView {
     fn on_connected(
         &mut self,
         result: Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError>,
-        name: String,
+        label: ConnectLabel,
         active: Option<ConnectionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -325,7 +466,8 @@ impl MainView {
         self.connecting = None;
         let (status, active) = match result {
             Ok((session, mut events)) => {
-                let transport = session.transport();
+                let (transport, access) = (session.transport(), session.access());
+                self.connects += 1;
                 self.session = Some(session);
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
@@ -342,7 +484,15 @@ impl MainView {
                 if let Some((sql, mode)) = self.probe_query.take() {
                     self.run(sql, mode, cx);
                 }
-                (ConnectionStatus::Connected { name, transport }, active)
+                (
+                    ConnectionStatus::Connected {
+                        name: label.name,
+                        transport,
+                        access,
+                        tag: label.tag,
+                    },
+                    active,
+                )
             }
             Err(err) => (
                 ConnectionStatus::Failed {
@@ -423,15 +573,36 @@ impl MainView {
 }
 
 impl Render for MainView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.startup_probe.take() {
             schedule_ready_record(window, self.editor.clone(), path);
         }
+        // 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
+        let band = match self.panel.read(cx).status() {
+            ConnectionStatus::Connected {
+                name,
+                access,
+                tag: ConnectionTag::Production,
+                ..
+            } => Some(production_band_text(name, *access)),
+            _ => None,
+        };
+        let theme = cx.theme();
+        let (danger, danger_foreground) = (theme.danger, theme.danger_foreground);
         h_flex().size_full().child(self.panel.clone()).child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .when_some(band, |column, text| {
+                    column.child(
+                        h_flex().flex_none().px_2().py_1().bg(danger).child(
+                            Label::new(text)
+                                .id("prod-band")
+                                .text_color(danger_foreground),
+                        ),
+                    )
+                })
                 .child(div().h(relative(0.35)).child(self.editor.clone()))
                 .child(div().flex_1().min_h_0().child(self.results.clone())),
         )
@@ -459,10 +630,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{
-        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, FORMAT_VERSION, InjectedFailure,
-        Keychain, PasswordStorage, SecretChange, TlsKind,
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, ConnectionTag, FORMAT_VERSION,
+        InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
     };
-    use dadb_core::{ConnectionConfig, Password, TlsMode, Transport};
+    use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode, Transport};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
@@ -472,7 +643,7 @@ mod tests {
 
     use super::{MainView, Probes, Storage};
     use crate::connection_dialog::{ConnectionForm, FormField};
-    use crate::connection_panel::{ConnectionStatus, SAFETY_NOTICE, status_text};
+    use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
@@ -698,6 +869,8 @@ mod tests {
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
                 tls: TlsMode::Prefer,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         });
         store.update(cx, |store, cx| {
@@ -1208,6 +1381,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -1255,13 +1430,483 @@ mod tests {
         assert!(!cx.update(|cx| form.read(cx).password_enabled(cx)));
     }
 
+    fn executed(state: &FakeState) -> Vec<String> {
+        state.executed.lock().unwrap().clone()
+    }
+
+    /// 쓰기 문장으로 분류되는 잠자기를 실행하고 실행 중 상태가 될 때까지 돌린다.
+    fn start_write_sleep(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+    ) {
+        type_and_run(cx, handle, view, "update fake sleep where true");
+        settle(cx, |cx| {
+            matches!(query_state(cx, view), QueryState::Running { .. })
+        });
+    }
+
+    fn wait_shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
+        settle(cx, |cx| exists(cx, handle, id));
+    }
+
+    fn wait_gone(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
+        settle(cx, |cx| !exists(cx, handle, id));
+    }
+
     #[gpui_kit::test]
-    fn window_shows_safety_notice(cx: &mut TestAppContext) {
-        let (handle, _, _, _fx) = open_main_view(cx);
+    fn risky_sql_asks_before_running(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "risk-run");
+        assert!(executed(&state).is_empty());
+        assert_eq!(
+            shown(cx, handle, ("risk-line", 0usize)).as_deref(),
+            Some("WHERE 없는 DELETE라 모든 행을 지운다: orders")
+        );
+        assert_eq!(
+            shown(cx, handle, ("risk-preview", 0usize)).as_deref(),
+            Some("DELETE FROM orders")
+        );
+        click(cx, handle, "risk-cancel");
+        wait_gone(cx, handle, "risk-run");
+        assert!(executed(&state).is_empty());
+
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "risk-run");
+        click(cx, handle, "risk-run");
+        settle(cx, |cx| {
+            matches!(query_state(cx, &view), QueryState::CommandDone { .. })
+        });
+        assert_eq!(executed(&state), ["DELETE FROM orders"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_ctrl_enter_do_not_run_risky_sql(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "risk-run");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("enter", cx);
+            window.press("ctrl-enter", cx);
+        })
+        .unwrap();
+        for _ in 0..5 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        assert!(exists(cx, handle, "risk-run"));
+        assert!(executed(&state).is_empty());
+        assert_eq!(query_state(cx, &view), QueryState::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn risk_dialog_shows_production_connection(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "운영 PG", true, false);
+        connect_item(cx, handle, &view, &state, 0);
+
+        type_and_run(cx, handle, &view, "DROP TABLE t");
+        wait_shown(cx, handle, "risk-run");
 
         assert_eq!(
-            shown(cx, handle, "conn-notice").as_deref(),
-            Some(SAFETY_NOTICE)
+            shown(cx, handle, "risk-connection").as_deref(),
+            Some("운영 PG에서 실행한다")
+        );
+        assert_eq!(shown(cx, handle, "risk-tag").as_deref(), Some("운영"));
+    }
+
+    #[gpui_kit::test]
+    fn read_only_connection_runs_risky_sql_without_asking(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+
+        run_sql(cx, handle, &view, "DELETE FROM orders");
+
+        assert!(!exists(cx, handle, "risk-run"));
+        assert_eq!(executed(&state), ["DELETE FROM orders"]);
+        let status = status_line(cx, handle).unwrap_or_default();
+        assert!(
+            status.starts_with("오류: cannot execute DELETE in a read-only transaction"),
+            "{status}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn read_only_lifting_is_blocked(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+
+        run_sql(cx, handle, &view, "SET default_transaction_read_only = off");
+
+        assert!(executed(&state).is_empty());
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다")
+        );
+    }
+
+    /// 실행 중에 읽기 전용을 푸는 문장을 막으면, 다시 실행처럼 이전 실행을 취소한다. 그러지 않으면 그
+    /// 실행의 상태를 잃어 더는 취소할 수 없다.
+    #[gpui_kit::test]
+    fn blocking_while_running_cancels_previous_run(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        start_sleep(cx, handle, &view);
+
+        run_sql(
+            cx,
+            handle,
+            &view,
+            "SELECT current_setting('transaction_read_only')",
+        );
+
+        assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// 확인 창이 떠 있는 동안 연결이 바뀌면(기다리던 연결 요청이 끝남) 확인한 SQL을 새 연결로 보내지 않는다.
+    /// 창에는 처음 연결의 이름이 보였다.
+    #[gpui_kit::test]
+    fn confirmed_sql_is_not_sent_after_connection_changed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let other = save_profile(cx, &view, "다른 PG", PasswordStorage::Keychain, Some("pw"));
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "risk-run");
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.connect_saved_now(other, window, cx));
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Connected { ref name, .. } if name == "다른 PG"
+            )
+        });
+        click(cx, handle, "risk-run");
+        wait_gone(cx, handle, "risk-run");
+        for _ in 0..5 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        assert!(
+            !executed(&state)
+                .iter()
+                .any(|sql| sql == "DELETE FROM orders"),
+            "{:?}",
+            executed(&state)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn rerun_during_write_asks_first(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view);
+
+        type_and_run(cx, handle, &view, "select fake rows 10");
+        wait_shown(cx, handle, "running-keep");
+        assert_eq!(
+            shown(cx, handle, "running-preview").as_deref(),
+            Some("update fake sleep where true")
+        );
+        click(cx, handle, "running-keep");
+        wait_gone(cx, handle, "running-keep");
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+
+        type_and_run(cx, handle, &view, "select fake rows 10");
+        wait_shown(cx, handle, "running-cancel");
+        click(cx, handle, "running-cancel");
+        settle(cx, |cx| {
+            query_state(cx, &view) == QueryState::Done { rows: 10 }
+        });
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui_kit::test]
+    fn rerun_during_read_does_not_ask(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_sleep(cx, handle, &view);
+
+        run_sql(cx, handle, &view, "select fake rows 10");
+
+        assert!(!exists(cx, handle, "running-keep"));
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui_kit::test]
+    fn declining_second_dialog_keeps_running_write(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view);
+
+        type_and_run(cx, handle, &view, "DELETE FROM orders");
+        wait_shown(cx, handle, "running-cancel");
+        click(cx, handle, "running-cancel");
+        wait_shown(cx, handle, "risk-cancel");
+        click(cx, handle, "risk-cancel");
+        wait_gone(cx, handle, "risk-run");
+
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+        assert_eq!(executed(&state), ["update fake sleep where true"]);
+    }
+
+    #[gpui_kit::test]
+    fn switching_connection_during_write_asks_before_password(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        start_write_sleep(cx, handle, &view);
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "running-keep");
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        click(cx, handle, "running-keep");
+        wait_gone(cx, handle, "running-keep");
+
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        assert!(matches!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected { ref name, .. } if name == "로컬 PG"
+        ));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "running-cancel");
+        click(cx, handle, "running-cancel");
+        wait_prompt(cx, handle);
+    }
+
+    #[gpui_kit::test]
+    fn delete_during_write_mentions_cancel(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        start_write_sleep(cx, handle, &view);
+
+        select(cx, handle, 0);
+        click(cx, handle, "conn-delete");
+        wait_shown(cx, handle, "conn-delete-confirm");
+
+        assert_eq!(
+            shown(cx, handle, "conn-delete-running").as_deref(),
+            Some("실행 중인 쓰기 문장이 취소된다")
+        );
+        assert!(!exists(cx, handle, "running-keep"));
+    }
+
+    #[gpui_kit::test]
+    fn delete_while_idle_does_not_mention_cancel(cx: &mut TestAppContext) {
+        let (handle, _, _, _fx) = connected(cx);
+
+        select(cx, handle, 0);
+        click(cx, handle, "conn-delete");
+        wait_shown(cx, handle, "conn-delete-confirm");
+
+        assert!(!exists(cx, handle, "conn-delete-running"));
+    }
+
+    #[gpui_kit::test]
+    fn window_has_no_safety_notice(cx: &mut TestAppContext) {
+        let (handle, _, _, _fx) = open_main_view(cx);
+
+        assert!(exists(cx, handle, "conn-status"));
+        assert!(!exists(cx, handle, "conn-notice"));
+    }
+
+    /// 새 연결 대화상자로 운영 표시와 읽기 전용을 정해 연결을 저장한다. 운영을 먼저 정하고(읽기 전용이
+    /// 따라 켜진다) 그다음 읽기 전용을 정한다.
+    fn add_marked_connection(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        name: &str,
+        production: bool,
+        read_only: bool,
+    ) {
+        wait_ready(cx, view);
+        let form = open_form(cx, handle, view, "conn-new");
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::Name, name), (FormField::Password, "pw")],
+        );
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| {
+                form.set_production(production, window, cx);
+                form.set_read_only(read_only, window, cx);
+            });
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, view);
+    }
+
+    #[gpui_kit::test]
+    fn production_turns_on_read_only_in_dialog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        assert!(!cx.update(|cx| form.read(cx).read_only_checked()));
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::Name, "운영 PG"), (FormField::Password, "pw")],
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_production(true, window, cx));
+        })
+        .unwrap();
+        assert!(cx.update(|cx| form.read(cx).read_only_checked()));
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_read_only(false, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        let saved = profiles(cx, &view);
+        assert_eq!(
+            (saved[0].access, saved[0].tag),
+            (AccessMode::ReadWrite, ConnectionTag::Production)
+        );
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        let input = cx.update(|cx| form.read(cx).input(cx));
+        assert_eq!(
+            (input.access, input.tag),
+            (AccessMode::ReadWrite, ConnectionTag::Production)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn turning_off_production_keeps_read_only(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| {
+                form.set_production(true, window, cx);
+                form.set_production(false, window, cx);
+            });
+        })
+        .unwrap();
+
+        let input = cx.update(|cx| form.read(cx).input(cx));
+        assert_eq!(
+            (input.access, input.tag),
+            (AccessMode::ReadOnly, ConnectionTag::Untagged)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn saved_access_reaches_driver(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+
+        connect_item(cx, handle, &view, &state, 0);
+
+        assert_eq!(
+            *state.last_access.lock().unwrap(),
+            Some(AccessMode::ReadOnly)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn list_shows_production_and_read_only(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "운영 PG", true, true);
+        add_marked_connection(cx, handle, &view, "로컬 PG", false, false);
+
+        assert_eq!(
+            shown(cx, handle, ("conn-tag", 0usize)).as_deref(),
+            Some("운영")
+        );
+        // 패널 폭(240px)에서 긴 연결 대상은 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
+        let target = shown(cx, handle, ("conn-target", 0usize)).unwrap_or_default();
+        assert!(target.starts_with("읽기 전용 · "), "{target}");
+        assert!(!exists(cx, handle, ("conn-tag", 1usize)));
+        let target = shown(cx, handle, ("conn-target", 1usize)).unwrap_or_default();
+        assert!(!target.contains("읽기 전용"), "{target}");
+    }
+
+    #[gpui_kit::test]
+    fn production_band_shows_only_while_connected_to_production(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "운영 RO", true, true);
+        add_marked_connection(cx, handle, &view, "운영 RW", true, false);
+        add_marked_connection(cx, handle, &view, "로컬", false, false);
+        assert!(!exists(cx, handle, "prod-band"));
+
+        connect_item(cx, handle, &view, &state, 0);
+        assert_eq!(
+            shown(cx, handle, "prod-band").as_deref(),
+            Some("운영 · 운영 RO · 읽기 전용")
+        );
+        connect_item(cx, handle, &view, &state, 1);
+        assert_eq!(
+            shown(cx, handle, "prod-band").as_deref(),
+            Some("운영 · 운영 RW · 쓰기 가능")
+        );
+        connect_item(cx, handle, &view, &state, 2);
+        assert!(!exists(cx, handle, "prod-band"));
+    }
+
+    #[gpui_kit::test]
+    fn status_shows_read_only(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+
+        connect_item(cx, handle, &view, &state, 0);
+
+        assert_eq!(
+            shown(cx, handle, "conn-status").as_deref(),
+            Some("연결됨: 읽기 PG · TLS · 읽기 전용")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn editing_connected_profile_shows_reconnect_hint(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        assert!(!exists(cx, handle, "conn-reconnect-hint"));
+
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_read_only(false, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        let target = shown(cx, handle, ("conn-target", 0usize)).unwrap_or_default();
+        assert!(!target.contains("읽기 전용"), "{target}");
+        assert_eq!(
+            shown(cx, handle, "conn-status").as_deref(),
+            Some("연결됨: 읽기 PG · TLS · 읽기 전용")
+        );
+        assert_eq!(
+            shown(cx, handle, "conn-reconnect-hint").as_deref(),
+            Some("다시 연결하면 반영된다")
+        );
+
+        connect_item(cx, handle, &view, &state, 0);
+        assert!(!exists(cx, handle, "conn-reconnect-hint"));
+        assert_eq!(
+            shown(cx, handle, "conn-status").as_deref(),
+            Some("연결됨: 읽기 PG · TLS")
         );
     }
 
@@ -1310,7 +1955,8 @@ mod tests {
             | QueryState::Done { .. }
             | QueryState::CommandDone { .. }
             | QueryState::Cancelled { .. }
-            | QueryState::Failed { .. } => true,
+            | QueryState::Failed { .. }
+            | QueryState::ReadOnlyBlocked => true,
         }
     }
 
@@ -1482,7 +2128,7 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_cancels_previous_and_shows_new_result(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        type_and_run(cx, handle, &view, "fake sleep");
+        type_and_run(cx, handle, &view, "select fake sleep");
         cx.run_until_parked();
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
 
@@ -1612,9 +2258,9 @@ mod tests {
         .unwrap()
     }
 
-    /// `fake sleep`을 실행하고 실행 중 상태가 될 때까지 돌린다.
+    /// `select fake sleep`(읽기 문장으로 분류되는 잠자기)을 실행하고 실행 중 상태가 될 때까지 돌린다.
     fn start_sleep(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
-        type_and_run(cx, handle, view, "fake sleep");
+        type_and_run(cx, handle, view, "select fake sleep");
         cx.run_until_parked();
         assert!(matches!(query_state(cx, view), QueryState::Running { .. }));
     }
@@ -1804,6 +2450,8 @@ mod tests {
             database: "postgres".into(),
             password: storage,
             tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
         };
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))
@@ -1874,6 +2522,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "묻기 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -1929,6 +2579,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -2000,6 +2652,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         click(cx, handle, "conn-form-cancel");
@@ -2023,6 +2677,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
@@ -2074,6 +2730,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "B".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(
@@ -2098,6 +2756,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "로컬 PG".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -2130,6 +2790,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "B".into(),
                 transport: Transport::Tls,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
     }
@@ -2147,6 +2809,7 @@ mod tests {
                 password: Password::new("probe-pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Disable,
+                access: AccessMode::ReadWrite,
             }),
             ..Probes::default()
         };
@@ -2161,6 +2824,8 @@ mod tests {
             ConnectionStatus::Connected {
                 name: "postgres@localhost:5432/postgres".into(),
                 transport: Transport::Plain,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);

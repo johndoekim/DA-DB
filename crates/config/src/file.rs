@@ -9,15 +9,15 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use dadb_core::TlsMode;
+use dadb_core::{AccessMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{ConnectionId, ConnectionProfile, PasswordStorage, TlsKind};
+use crate::profile::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, TlsKind};
 
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -70,6 +70,32 @@ struct ConnectionsFileOut {
     connections: Vec<ProfileRecord>,
 }
 
+/// 파일의 `access` 칸. core는 serde를 쓰지 않으므로 파일 값은 여기서 정한다.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AccessValue {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl From<AccessMode> for AccessValue {
+    fn from(access: AccessMode) -> Self {
+        match access {
+            AccessMode::ReadWrite => Self::ReadWrite,
+            AccessMode::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+impl From<AccessValue> for AccessMode {
+    fn from(access: AccessValue) -> Self {
+        match access {
+            AccessValue::ReadWrite => Self::ReadWrite,
+            AccessValue::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
 /// 파일의 연결 하나. 프로필과 칸이 같고, TLS 모드는 종류(`tls`)와 CA 파일 경로(`tls_ca_file`) 두 칸으로
 /// 쓴다.
 #[derive(Serialize, Deserialize)]
@@ -86,6 +112,8 @@ struct ProfileRecord {
     tls: TlsKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls_ca_file: Option<String>,
+    access: AccessValue,
+    tag: ConnectionTag,
 }
 
 impl ProfileRecord {
@@ -111,6 +139,8 @@ impl ProfileRecord {
             password: profile.password,
             tls: TlsKind::of(&profile.tls),
             tls_ca_file: ca_file,
+            access: profile.access.into(),
+            tag: profile.tag,
         }
     }
 
@@ -147,6 +177,8 @@ impl ProfileRecord {
             database: self.database,
             password: self.password,
             tls,
+            access: self.access.into(),
+            tag: self.tag,
         })
     }
 }
@@ -189,6 +221,9 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
     if version == 1 {
         upgrade_v1(&mut table)?;
     }
+    if version <= 2 {
+        upgrade_v2(&mut table)?;
+    }
     let file: ConnectionsFile = toml::Value::Table(table)
         .try_into()
         .map_err(|err: toml::de::Error| LoadError::Format(err.to_string()))?;
@@ -227,6 +262,30 @@ fn upgrade_v1(table: &mut toml::Table) -> Result<(), LoadError> {
             )));
         }
         connection.insert("tls".into(), toml::Value::String("disable".into()));
+    }
+    Ok(())
+}
+
+/// 형식 2를 형식 3으로 바꾼다. 형식 2의 연결은 읽기 전용과 표시 없이 만들어졌으므로
+/// `access = "read-write"`, `tag = "none"`을 넣는다. 형식을 올리면서 연결 동작이 바뀌지 않게 한다.
+///
+/// 형식 2에 이 칸이 이미 있으면 손으로 잘못 고친 파일이라 읽지 않는다.
+fn upgrade_v2(table: &mut toml::Table) -> Result<(), LoadError> {
+    let Some(toml::Value::Array(connections)) = table.get_mut("connections") else {
+        return Ok(());
+    };
+    for (connection, number) in connections.iter_mut().zip(1..) {
+        // 표가 아닌 값은 구조체로 읽을 때 형식 오류가 된다.
+        let Some(connection) = connection.as_table_mut() else {
+            continue;
+        };
+        if connection.contains_key("access") || connection.contains_key("tag") {
+            return Err(LoadError::Format(format!(
+                "{number}번째 연결: version 2 파일에는 access, tag 칸이 없다"
+            )));
+        }
+        connection.insert("access".into(), toml::Value::String("read-write".into()));
+        connection.insert("tag".into(), toml::Value::String("none".into()));
     }
     Ok(())
 }
@@ -323,9 +382,9 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    use dadb_core::TlsMode;
+    use dadb_core::{AccessMode, TlsMode};
 
-    use crate::profile::{ConnectionId, ConnectionProfile, PasswordStorage};
+    use crate::profile::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
 
     fn profile(id: u64, name: &str, password: PasswordStorage) -> ConnectionProfile {
         ConnectionProfile {
@@ -338,6 +397,8 @@ mod tests {
             database: "postgres".into(),
             password,
             tls: TlsMode::Disable,
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
         }
     }
 
@@ -384,6 +445,118 @@ password = "keychain"
         ONE_PROFILE_V2.replace("{tls}", tls_lines)
     }
 
+    /// 형식 3의 연결 하나. `{safety}` 자리에 `access`, `tag` 줄을 넣는다.
+    const ONE_PROFILE_V3: &str = r#"version = 3
+
+[[connections]]
+id = "7"
+name = "로컬 PG"
+driver = "postgres"
+host = "localhost"
+port = 5432
+user = "postgres"
+database = "postgres"
+password = "keychain"
+tls = "disable"
+{safety}
+"#;
+
+    fn v3_with(safety_lines: &str) -> String {
+        ONE_PROFILE_V3.replace("{safety}", safety_lines)
+    }
+
+    #[test]
+    fn round_trip_keeps_access_and_tag() {
+        let combinations = [
+            (AccessMode::ReadWrite, ConnectionTag::Untagged),
+            (AccessMode::ReadWrite, ConnectionTag::Production),
+            (AccessMode::ReadOnly, ConnectionTag::Untagged),
+            (AccessMode::ReadOnly, ConnectionTag::Production),
+        ];
+        let profiles: Vec<ConnectionProfile> = combinations
+            .into_iter()
+            .zip(1..)
+            .map(|((access, tag), id)| ConnectionProfile {
+                access,
+                tag,
+                ..profile(id, "연결", PasswordStorage::Ask)
+            })
+            .collect();
+
+        let text = render_connections(&profiles);
+        let parsed = parse_connections(&text).unwrap();
+
+        assert_eq!(parsed, profiles);
+        assert!(text.contains(r#"access = "read-only""#), "{text}");
+        assert!(text.contains(r#"tag = "production""#), "{text}");
+    }
+
+    #[test]
+    fn version_2_file_becomes_read_write_untagged() {
+        let parsed = parse_connections(&v2_with("tls = \"disable\"")).unwrap();
+
+        assert_eq!(
+            (parsed[0].access, parsed[0].tag),
+            (AccessMode::ReadWrite, ConnectionTag::Untagged)
+        );
+        let text = render_connections(&parsed);
+        assert!(text.contains("version = 3"), "{text}");
+        assert!(text.contains(r#"access = "read-write""#), "{text}");
+        assert!(text.contains(r#"tag = "none""#), "{text}");
+    }
+
+    #[test]
+    fn version_1_file_becomes_version_3() {
+        let parsed = parse_connections(ONE_PROFILE).unwrap();
+
+        assert_eq!(
+            (parsed[0].tls.clone(), parsed[0].access, parsed[0].tag),
+            (
+                TlsMode::Disable,
+                AccessMode::ReadWrite,
+                ConnectionTag::Untagged
+            )
+        );
+    }
+
+    #[test]
+    fn version_3_file_is_read() {
+        let parsed =
+            parse_connections(&v3_with("access = \"read-only\"\ntag = \"production\"")).unwrap();
+
+        assert_eq!(
+            (parsed[0].access, parsed[0].tag),
+            (AccessMode::ReadOnly, ConnectionTag::Production)
+        );
+    }
+
+    #[test]
+    fn missing_or_unknown_access_or_tag_is_refused() {
+        for lines in [
+            // 빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 쓰기 가능이 된다.
+            "tag = \"none\"",
+            "access = \"read-only\"",
+            "access = \"rw\"\ntag = \"none\"",
+            "access = \"read-only\"\ntag = \"staging\"",
+        ] {
+            let err = parse_connections(&v3_with(lines)).unwrap_err();
+
+            assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn version_2_with_access_field_is_refused() {
+        for lines in [
+            "tls = \"disable\"\naccess = \"read-only\"",
+            "tls = \"disable\"\ntag = \"production\"",
+        ] {
+            let err = parse_connections(&v2_with(lines)).unwrap_err();
+
+            assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
+        }
+    }
+
     #[test]
     fn round_trip_keeps_tls_fields() {
         let ca_file = PathBuf::from(r#"C:\인증서 폴더\ca "1".pem"#);
@@ -419,7 +592,7 @@ password = "keychain"
 
         assert_eq!(parsed[0].tls, TlsMode::Disable);
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains("version = 3"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
@@ -485,7 +658,7 @@ password = "keychain"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains("version = 3"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -510,10 +683,10 @@ password = "keychain"
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 3\n").unwrap_err();
+        let err = parse_connections("version = 4\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 3 }),
+            matches!(err, LoadError::NewerVersion { found: 4 }),
             "{err:?}"
         );
     }
@@ -639,6 +812,10 @@ password = "keychain"
                 .iter()
                 .all(|profile| profile.tls == TlsMode::Disable)
         );
+        // 측정 연결은 읽기·쓰기이고 운영 표시가 없다(10만 행 스크롤을 다시 재지 않은 근거).
+        assert!(profiles.iter().all(|profile| {
+            (profile.access, profile.tag) == (AccessMode::ReadWrite, ConnectionTag::Untagged)
+        }));
         assert_eq!(profiles.len(), 10);
         assert!(
             profiles
