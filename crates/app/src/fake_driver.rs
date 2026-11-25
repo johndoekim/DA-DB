@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
 //! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
+//! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -177,8 +178,11 @@ impl Connection for FakeConnection {
             None => (sql.strip_prefix("fake rows "), None),
         };
         if let Some(rows) = rows {
+            let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
+                Some(rows) => (rows, true),
+                None => (rows.trim(), false),
+            };
             let total = rows
-                .trim()
                 .parse()
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
             return Ok(Execution::Rows(Box::new(FakeStream {
@@ -186,6 +190,8 @@ impl Connection for FakeConnection {
                 next: 0,
                 total,
                 delay,
+                lazy_end,
+                end_read: false,
                 state: Arc::clone(&self.state),
             })));
         }
@@ -268,6 +274,10 @@ struct FakeStream {
     next: usize,
     total: usize,
     delay: Option<Duration>,
+    /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
+    lazy_end: bool,
+    /// `next_chunk`가 끝(`None`)을 돌려줬는지.
+    end_read: bool,
     state: Arc<FakeState>,
 }
 
@@ -282,6 +292,7 @@ impl ResultStream for FakeStream {
         let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
         let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
+            self.end_read = true;
             return Ok(None);
         }
         if let Some(delay) = self.delay {
@@ -294,7 +305,7 @@ impl ResultStream for FakeStream {
     }
 
     fn finished(&self) -> bool {
-        self.next == self.total
+        self.next == self.total && (!self.lazy_end || self.end_read)
     }
 }
 

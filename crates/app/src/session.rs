@@ -50,7 +50,8 @@ impl Default for SessionOptions {
 /// 세션이 화면에 보내는 일.
 #[derive(Debug)]
 pub enum SessionEvent {
-    /// 실행의 `index`번째(0부터) 문장을 보낸다. 문장은 모두 `count`개다.
+    /// 실행의 `index`번째(0부터) 문장의 차례가 됐다. 문장은 모두 `count`개다. 보내기 직전에 보낸다. 그
+    /// 실행이 이미 취소됐으면 그 문장은 보내지 않고, 이 이벤트 뒤에 취소로 끝난다(앞 문장들은 실행됐다).
     Statement {
         run: RunId,
         index: usize,
@@ -368,7 +369,11 @@ async fn run_batch(
         match exchange.gate.begin(run, exchange.options.cancel_wait).await {
             Begin::Go => {}
             Begin::Cancelled => {
-                // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다.
+                // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다. 앞 문장들이 이미 실행됐으면
+                // 이 문장의 차례를 알려, 화면이 몇 개가 실행됐는지 보이게 한다.
+                if index > 0 {
+                    exchange.send(SessionEvent::Statement { run, index, count });
+                }
                 exchange.send(SessionEvent::Failed {
                     run,
                     error: QueryError::Cancelled,
@@ -464,8 +469,18 @@ async fn execute(
     loop {
         let command = match tokio::time::timeout_at(deadline, exchange.commands.recv()).await {
             Err(_) => {
-                exchange.send(SessionEvent::IdleClosed { run });
-                return drain(&mut *stream, run, exchange).await;
+                // 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않았을 뿐일 수 있다. 한 묶음을
+                // 더 받아 보고, 남은 행이 있을 때만 닫았다고 알린다. 그동안 화면의 취소는 명령 채널을 거치지
+                // 않으므로 막히지 않는다.
+                match stream.next_chunk(CHUNK).await {
+                    Ok(None) => exchange.send(SessionEvent::End { run }),
+                    Err(error) => exchange.send(SessionEvent::Failed { run, error }),
+                    Ok(Some(_)) => {
+                        exchange.send(SessionEvent::IdleClosed { run });
+                        return drain(&mut *stream, run, exchange).await;
+                    }
+                }
+                return Flow::Idle;
             }
             Ok(None) => return Flow::Closed,
             Ok(Some(command)) => command,
@@ -947,6 +962,48 @@ mod tests {
         ));
         wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    /// 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않아 "더 있음"으로 남는다. 오래
+    /// 지나도 닫힘이 아니라 끝으로 알려야 한다(받은 행이 전부다).
+    #[tokio::test]
+    async fn idle_close_of_complete_result_reports_end() {
+        let (session, mut events, _) = connected_with(idle_after(Duration::from_millis(200))).await;
+
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 1000 lazy".into()], CHUNK);
+
+        next_event(&mut events).await;
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::End { run: RUN }
+        ));
+    }
+
+    /// 문장 사이에서 취소되면(앞 문장은 끝났고 다음 문장은 보내지 않음) 그 다음 문장의 차례를 알린 뒤 끝낸다.
+    /// 화면이 앞 문장 몇 개가 실행됐는지 알 수 있다.
+    #[tokio::test]
+    async fn cancel_between_statements_reports_next_turn() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, sqls(&["fake slow rows 2500", "fake update"]), CHUNK);
+        assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
+        // 첫 문장의 행을 받아서 버리는 동안 취소한다. 가짜 스트림은 취소에 멈추지 않으므로 첫 문장은 끝난다.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        handle.cancel(RUN);
+
+        assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::Failed {
+                run: RUN,
+                error: QueryError::Cancelled
+            }
+        ));
+        assert_eq!(*state.executed.lock().unwrap(), ["fake slow rows 2500"]);
     }
 
     #[tokio::test]

@@ -296,6 +296,18 @@ impl QueryState {
                     "문장 {number}/{}에서 실패(앞 {}개는 실행됨): {message}",
                     progress.count, progress.index
                 ),
+                // 앞 문장들은 이미 커밋됐다. 스크립트를 처음부터 다시 돌리지 않게 알린다.
+                Self::Cancelled { received } if progress.index > 0 => {
+                    let rows = if *received > 0 {
+                        format!(", {}행 받음", with_commas(*received))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "문장 {number}/{}에서 취소됨(앞 {}개는 실행됨{rows})",
+                        progress.count, progress.index
+                    )
+                }
                 _ => text,
             }
         };
@@ -738,6 +750,18 @@ mod tests {
         assert_eq!(
             QueryState::NothingToRun.status_text(0, ONE, UNKNOWN),
             "실행할 문장이 없다"
+        );
+        assert_eq!(
+            QueryState::Cancelled { received: 0 }.status_text(0, at(2, 5), UNKNOWN),
+            "문장 3/5에서 취소됨(앞 2개는 실행됨)"
+        );
+        assert_eq!(
+            QueryState::Cancelled { received: 1_000 }.status_text(20, at(4, 5), UNKNOWN),
+            "문장 5/5에서 취소됨(앞 4개는 실행됨, 1,000행 받음)"
+        );
+        assert_eq!(
+            QueryState::Cancelled { received: 0 }.status_text(0, at(0, 5), UNKNOWN),
+            "취소됨(0행 받음)"
         );
     }
 
