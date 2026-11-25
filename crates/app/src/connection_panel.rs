@@ -267,8 +267,9 @@ impl ConnectionPanel {
                     } else {
                         format!("이 빌드에 없는 드라이버: {}", profile.driver)
                     };
+                    // 긴 연결 대상은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
                     let target = match profile.access {
-                        AccessMode::ReadOnly => format!("{target} · 읽기 전용"),
+                        AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
                         AccessMode::ReadWrite => target,
                     };
                     let production = profile.tag == ConnectionTag::Production;

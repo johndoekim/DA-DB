@@ -707,15 +707,28 @@ pub fn open_password_prompt(
     state.update(cx, |state, cx| state.focus(window, cx));
 }
 
-/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다.
-pub fn open_delete_confirm(window: &mut Window, cx: &mut App, name: &str, on_confirm: OnConfirm) {
+/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다. `running_write`면 실행 중인 쓰기
+/// 문장이 취소된다는 줄을 더한다(지금 연결된 항목을 지우면 먼저 연결을 끊는다).
+pub fn open_delete_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    name: &str,
+    running_write: bool,
+    on_confirm: OnConfirm,
+) {
     let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
             .title("연결 삭제")
             .w(px(400.))
             .child(Label::new(question.clone()).id("conn-delete-question"))
+            .children(running_write.then(|| {
+                Label::new("실행 중인 쓰기 문장이 취소된다")
+                    .id("conn-delete-running")
+                    .text_color(danger)
+            }))
             .footer(
                 DialogFooter::new()
                     .child(

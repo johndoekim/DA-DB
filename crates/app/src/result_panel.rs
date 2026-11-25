@@ -327,6 +327,14 @@ impl ResultPanel {
         });
     }
 
+    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다.
+    pub fn show_read_only_blocked(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().state = QueryState::ReadOnlyBlocked;
+            cx.notify();
+        });
+    }
+
     /// 세션 이벤트를 받는다. 지금 실행이 아닌 이벤트는 버린다.
     pub fn handle_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {

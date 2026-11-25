@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cancel_probe;
+mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
 mod connection_store;
@@ -13,6 +14,7 @@ mod main_view;
 mod probe_connect;
 mod query_state;
 mod result_panel;
+mod run_guard;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;

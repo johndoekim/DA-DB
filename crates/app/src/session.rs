@@ -147,10 +147,6 @@ impl Session {
         self.transport
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "화면(4·5단계)이 쓰기 전까지 테스트에서만 쓴다")
-    )]
     pub fn dialect(&self) -> SqlDialect {
         self.dialect
     }
