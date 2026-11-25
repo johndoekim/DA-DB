@@ -42,6 +42,8 @@ pub(crate) enum Decoder {
     TimestampTz,
     /// `pg_sleep` 같은 함수의 결과. psql처럼 빈칸으로 보여 준다.
     Void,
+    /// `"char"`(1바이트 타입). 상위 비트 값은 UTF-8이 아니라서 text와 따로 읽는다.
+    Char,
     /// 해석하지 않는 타입. 보여 줄 문자열(`(interval)` 꼴)을 미리 만들어 둔다.
     Unsupported(Box<str>),
 }
@@ -71,13 +73,9 @@ pub(crate) fn decoder_for(ty: &Type) -> Decoder {
         Type::FLOAT4 => Decoder::Float4,
         Type::FLOAT8 => Decoder::Float8,
         Type::NUMERIC => Decoder::Numeric,
-        Type::TEXT
-        | Type::VARCHAR
-        | Type::BPCHAR
-        | Type::NAME
-        | Type::CHAR
-        | Type::XML
-        | Type::UNKNOWN => Decoder::Text,
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::XML | Type::UNKNOWN => {
+            Decoder::Text
+        }
         Type::JSON => Decoder::Json,
         Type::JSONB => Decoder::Jsonb,
         Type::BYTEA => Decoder::Bytea,
@@ -87,6 +85,7 @@ pub(crate) fn decoder_for(ty: &Type) -> Decoder {
         Type::TIMESTAMP => Decoder::Timestamp,
         Type::TIMESTAMPTZ => Decoder::TimestampTz,
         Type::VOID => Decoder::Void,
+        Type::CHAR => Decoder::Char,
         _ => match ty.kind() {
             // enum의 바이너리 형식은 라벨 문자열이다.
             Kind::Enum(_) => Decoder::Text,
@@ -105,7 +104,7 @@ impl Decoder {
             Self::Int2 | Self::Int4 | Self::Int8 | Self::Oid => ColumnKind::Int,
             Self::Float4 | Self::Float8 => ColumnKind::Float,
             Self::Numeric => ColumnKind::Decimal,
-            Self::Text | Self::Void => ColumnKind::Text,
+            Self::Text | Self::Void | Self::Char => ColumnKind::Text,
             Self::Json | Self::Jsonb => ColumnKind::Json,
             Self::Bytea => ColumnKind::Bytes,
             Self::Uuid => ColumnKind::Uuid,
@@ -170,6 +169,7 @@ impl Decoder {
                 })
             }
             Self::Void => Ok(Value::Text("".into())),
+            Self::Char => Ok(Value::Text(char_text(fixed::<1>(raw, "char")?[0]))),
             Self::Unsupported(shown) => Ok(Value::Other(shown.clone())),
         }
     }
@@ -186,6 +186,16 @@ fn text(raw: &[u8]) -> Result<Box<str>, DecodeError> {
     std::str::from_utf8(raw)
         .map(Box::from)
         .map_err(|_| DecodeError::InvalidUtf8)
+}
+
+/// `"char"` 한 바이트를 PostgreSQL 15+의 출력과 같은 문자열로 바꾼다. 0은 빈 문자열, ASCII는 그 글자,
+/// 상위 비트 값은 `\` 뒤에 8진수 세 자리(`0x80` → `\200`)다.
+fn char_text(byte: u8) -> Box<str> {
+    match byte {
+        0 => "".into(),
+        0x01..=0x7F => char::from(byte).to_string().into(),
+        _ => format!("\\{byte:03o}").into(),
+    }
 }
 
 fn date(days: i32) -> Result<Value, DecodeError> {
@@ -282,22 +292,25 @@ fn numeric_text(raw: &[u8]) -> Result<Box<str>, DecodeError> {
     if body.len() != ndigits * 2 {
         return Err(DecodeError::BadNumeric);
     }
-    let digits = body
+    // 셀마다 부르므로 자리 값을 따로 모으지 않는다. 먼저 한 번 훑어 검증하고, 쓸 때 바이트에서 바로 읽는다.
+    let numeric_digit = |pair: &[u8]| match pair {
+        &[high, low] => u16::try_from(i16::from_be_bytes([high, low]))
+            .ok()
+            .filter(|digit| *digit <= 9999),
+        _ => None,
+    };
+    if !body
         .chunks_exact(2)
-        .map(|pair| {
-            let digit = i16::from_be_bytes([pair[0], pair[1]]);
-            u16::try_from(digit)
-                .ok()
-                .filter(|digit| *digit <= 9999)
-                .ok_or(DecodeError::BadNumeric)
-        })
-        .collect::<Result<Vec<u16>, _>>()?;
+        .all(|pair| numeric_digit(pair).is_some())
+    {
+        return Err(DecodeError::BadNumeric);
+    }
     // 자리 번호가 범위 밖이면(앞뒤로 생략된 자리) 0이다.
     let digit_at = |ix: i32| {
         usize::try_from(ix)
             .ok()
-            .and_then(|ix| digits.get(ix))
-            .copied()
+            .and_then(|ix| body.get(ix * 2..ix * 2 + 2))
+            .and_then(numeric_digit)
             .unwrap_or(0)
     };
 
@@ -532,6 +545,30 @@ mod tests {
     }
 
     #[test]
+    fn char_high_bit_is_octal() {
+        let char_of = |raw: &[u8]| decoder_for(&Type::CHAR).decode(Some(raw));
+
+        assert_eq!(char_of(&[0x61]), Ok(Value::Text("a".into())));
+        assert_eq!(char_of(&[0x00]), Ok(Value::Text("".into())));
+        assert_eq!(char_of(&[0x80]), Ok(Value::Text(r"\200".into())));
+        assert_eq!(char_of(&[0xFF]), Ok(Value::Text(r"\377".into())));
+        assert_eq!(
+            char_of(&[]),
+            Err(DecodeError::BadLength {
+                type_name: "char",
+                len: 0
+            })
+        );
+        assert_eq!(
+            char_of(&[1, 2]),
+            Err(DecodeError::BadLength {
+                type_name: "char",
+                len: 2
+            })
+        );
+    }
+
+    #[test]
     fn unknown_type_shows_its_name() {
         let decoder = decoder_for(&Type::INTERVAL);
 
@@ -560,6 +597,7 @@ mod tests {
             Decoder::Timestamp,
             Decoder::TimestampTz,
             Decoder::Void,
+            Decoder::Char,
             Decoder::Unsupported("(x)".into()),
         ];
         for decoder in all {

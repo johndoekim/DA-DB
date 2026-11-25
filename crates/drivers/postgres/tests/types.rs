@@ -133,3 +133,31 @@ async fn values_without_text_equality_decode_as_expected() {
         ][..]
     );
 }
+
+/// `"char"`(1바이트 타입)의 상위 비트 값은 PostgreSQL 15+처럼 8진수(`\ooo`)로 보인다. 결과가 실패하지
+/// 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn char_values_display_like_postgres() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let rows = all_rows(
+        &mut *conn,
+        r#"SELECT '\200'::"char", 'a'::"char", ''::"char",
+                  ('\200'::"char")::text, ('a'::"char")::text, (''::"char")::text"#,
+    )
+    .await;
+
+    let [row] = rows.as_slice() else {
+        panic!("행이 하나여야 한다: {rows:?}");
+    };
+    assert_eq!(
+        row[..3],
+        [
+            Value::Text(r"\200".into()),
+            Value::Text("a".into()),
+            Value::Text("".into()),
+        ]
+    );
+    assert_eq!(row[..3], row[3..], "서버 ::text와 같아야 한다");
+}
