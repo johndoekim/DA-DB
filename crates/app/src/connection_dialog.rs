@@ -8,11 +8,11 @@
 use std::rc::Rc;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, FieldError, PasswordStorage, ProfileInput, SecretChange,
-    TlsKind, build_profile, secret_change,
+    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
+    SecretChange, TlsKind, build_profile, secret_change,
 };
-use dadb_core::Password;
 use dadb_core::TlsMode;
+use dadb_core::{AccessMode, Password};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -68,6 +68,10 @@ pub struct ConnectionForm {
     tls: TlsKind,
     /// CA 파일 경로. 검증 모드가 아니면 쓸 수 없지만 친 값은 지우지 않는다(모드를 다시 바꿀 때 남는다).
     ca_file: Entity<InputState>,
+    /// 쓰기를 허용하는지. 편집이면 프로필의 값, 새 연결이면 읽기·쓰기다.
+    access: AccessMode,
+    /// 연결 표시. 편집이면 프로필의 값, 새 연결이면 표시 없음이다.
+    tag: ConnectionTag,
     error: Option<FieldError>,
     _tls_events: Subscription,
 }
@@ -175,6 +179,8 @@ impl ConnectionForm {
             tls_select,
             tls,
             ca_file,
+            access: profile.map_or(AccessMode::ReadWrite, |p| p.access),
+            tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             error: None,
             _tls_events: tls_events,
         };
@@ -199,6 +205,8 @@ impl ConnectionForm {
             },
             tls: self.tls,
             ca_file: value(&self.ca_file),
+            access: self.access,
+            tag: self.tag,
         }
     }
 

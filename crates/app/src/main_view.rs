@@ -459,8 +459,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{
-        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, FORMAT_VERSION, InjectedFailure,
-        Keychain, PasswordStorage, SecretChange, TlsKind,
+        CONNECTIONS_FILE, ConnectionId, ConnectionProfile, ConnectionTag, FORMAT_VERSION,
+        InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
     };
     use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode, Transport};
     use gpui_kit::test::TestWindowExt as _;
@@ -698,6 +698,8 @@ mod tests {
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
                 tls: TlsMode::Prefer,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
             }
         });
         store.update(cx, |store, cx| {
@@ -1804,6 +1806,8 @@ mod tests {
             database: "postgres".into(),
             password: storage,
             tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
         };
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))

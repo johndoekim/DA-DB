@@ -1,6 +1,6 @@
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
 # 측정 스크립트가 쓰는 예시 연결 10개(scripts/fixtures). 모두 "연결할 때 묻기"라 키체인을 쓰지 않는다.
-version = 2
+version = 3
 
 [[connections]]
 id = "1001"
@@ -12,6 +12,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1002"
@@ -23,6 +25,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1003"
@@ -34,6 +38,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1004"
@@ -45,6 +51,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1005"
@@ -56,6 +64,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1006"
@@ -67,6 +77,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1007"
@@ -78,6 +90,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1008"
@@ -89,6 +103,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1009"
@@ -100,6 +116,8 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"
 
 [[connections]]
 id = "1010"
@@ -111,3 +129,5 @@ user = "measure"
 database = "measure"
 password = "ask"
 tls = "disable"
+access = "read-write"
+tag = "none"

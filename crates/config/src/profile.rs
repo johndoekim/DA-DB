@@ -135,6 +135,20 @@ impl TlsKind {
     }
 }
 
+/// 연결 표시. 운영 DB 연결을 목록, 상태 줄, 작업 영역에 눈에 띄게 보인다.
+///
+/// 지금은 "없음"과 "운영"뿐이다. 개발·테스트 같은 표시는 갈래를 더해 넓힌다. 파일 값은 `none`,
+/// `production`이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionTag {
+    /// 표시 없음.
+    #[serde(rename = "none")]
+    Untagged,
+    /// 운영 DB.
+    #[serde(rename = "production")]
+    Production,
+}
+
 /// 저장된 연결 하나. 비밀번호는 담지 않는다([`PasswordStorage`]가 둔 곳만 안다).
 ///
 /// 파일 형식은 `file` 모듈이 맡는다.
@@ -158,6 +172,10 @@ pub struct ConnectionProfile {
     pub password: PasswordStorage,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// 쓰기를 허용하는지.
+    pub access: AccessMode,
+    /// 연결 표시.
+    pub tag: ConnectionTag,
 }
 
 impl ConnectionProfile {
@@ -177,7 +195,7 @@ impl ConnectionProfile {
             password,
             database: self.database.clone(),
             tls: self.tls.clone(),
-            access: AccessMode::ReadWrite,
+            access: self.access,
         }
     }
 }
@@ -201,6 +219,10 @@ pub struct ProfileInput {
     pub tls: TlsKind,
     /// CA 파일 경로. 검증 모드가 아니면 쓰지 않는다.
     pub ca_file: String,
+    /// 쓰기를 허용하는지.
+    pub access: AccessMode,
+    /// 연결 표시.
+    pub tag: ConnectionTag,
 }
 
 /// 입력값이 연결 정보로 맞지 않는다.
@@ -287,6 +309,8 @@ pub fn build_profile(
         database: database.to_owned(),
         password: input.password,
         tls,
+        access: input.access,
+        tag: input.tag,
     })
 }
 
@@ -339,8 +363,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        ConnectionId, FieldError, PasswordStorage, ProfileInput, SecretChange, TlsKind,
-        build_profile, connection_label, secret_change,
+        ConnectionId, ConnectionTag, FieldError, PasswordStorage, ProfileInput, SecretChange,
+        TlsKind, build_profile, connection_label, secret_change,
     };
 
     fn input(host: &str, port: &str) -> ProfileInput {
@@ -353,6 +377,24 @@ mod tests {
             password: PasswordStorage::Keychain,
             tls: TlsKind::Disable,
             ca_file: String::new(),
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
+        }
+    }
+
+    #[test]
+    fn build_profile_keeps_access_and_tag() {
+        for access in [AccessMode::ReadWrite, AccessMode::ReadOnly] {
+            for tag in [ConnectionTag::Untagged, ConnectionTag::Production] {
+                let mut typed = input("localhost", "5432");
+                typed.access = access;
+                typed.tag = tag;
+
+                let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+
+                assert_eq!((profile.access, profile.tag), (access, tag));
+                assert_eq!(profile.config(Password::new("pw")).access, access);
+            }
         }
     }
 
