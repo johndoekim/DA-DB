@@ -26,7 +26,7 @@ use crate::thread_usage::{self, PowerThrottling, UsageSample};
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
 
 /// 측정 쿼리: 10만 행 × 20열. 드라이버 통합 테스트(`tests/streaming.rs`)의 `HUNDRED_K_SQL`과 같다.
-/// 여러 타입, 한글, NULL, 해석하지 않는 타입(interval, 배열)이 섞여 있다.
+/// 여러 타입, 한글, NULL, interval, 배열이 섞여 있다(#21부터 interval과 배열도 실제 값으로 그린다).
 pub const SCROLL_SQL: &str = "\
 SELECT g::int8, g::int4, (g % 32767)::int2, g % 2 = 0, g * 0.5::float8, g::float4 / 4, \
        g::numeric * 0.01, 'row ' || g, repeat('가', (g % 5)::int4), NULLIF(g % 3, 0)::int4, \
