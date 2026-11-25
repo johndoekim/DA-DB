@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig,
-    Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError, SqlDialect, TlsFailure,
-    TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ConnectError, Connection,
+    ConnectionConfig, Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError,
+    SqlDialect, TlsFailure, TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -248,6 +248,9 @@ impl CancelHandle for FakeCancel {
     }
 }
 
+/// 가짜 결과의 행 하나를 바이트 한도에서 셀 크기.
+const FAKE_ROW_BYTES: usize = 1_024;
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
@@ -260,14 +263,20 @@ impl ResultStream for FakeStream {
         &self.columns
     }
 
-    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
-        let rows = max_rows.max(1).min(self.total - self.next);
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
+        let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
+        let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
             return Ok(None);
         }
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
         Ok(Some(chunk))
+    }
+
+    fn finished(&self) -> bool {
+        self.next == self.total
     }
 }
 

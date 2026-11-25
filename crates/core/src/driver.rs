@@ -105,21 +105,39 @@ impl fmt::Debug for Execution<'_> {
     }
 }
 
+/// 묶음 하나의 한도. 행 수와 값 바이트 가운데 먼저 닿는 쪽에서 자른다.
+///
+/// 행 수로만 자르면 큰 값(긴 문자열, JSON, 바이트열)이 많은 결과는 묶음 하나가 아주 커진다. 바이트 한도는
+/// 그런 결과에서 묶음 하나가 쓰는 메모리와 첫 화면까지의 시간을 막는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkLimit {
+    /// 최대 행 수. 0이면 1로 본다.
+    pub rows: usize,
+    /// 값 바이트의 합이 이만큼 이상이 되면 그 행까지 넣고 멈춘다. 서버가 보낸 값의 크기로 센다(NULL은 0).
+    pub bytes: usize,
+}
+
 /// 열이 있는 결과의 행을 묶음 단위로 받는 스트림.
 #[async_trait::async_trait]
 pub trait ResultStream: Send {
     /// 결과의 열 정보.
     fn columns(&self) -> &Arc<[ColumnInfo]>;
 
-    /// 다음 묶음을 최대 `max_rows`행 받는다. `max_rows`가 0이면 1로 본다.
+    /// 다음 묶음을 받는다. `limit`의 행 수가 모이거나, 값 바이트의 합이 `limit.bytes` 이상이 되거나,
+    /// 결과가 끝나면 돌려준다. 묶음은 적어도 1행이다(행 하나가 바이트 한도보다 커도 넣는다).
     ///
-    /// `max_rows`행이 모이거나 결과가 끝나면 돌려준다. 결과가 끝났으면 `Ok(None)`이다. 에러를 한
-    /// 번 돌려준 뒤와 끝난 뒤에는 계속 `Ok(None)`이다.
+    /// 결과가 끝났으면 `Ok(None)`이다. 에러를 한 번 돌려준 뒤와 끝난 뒤에는 계속 `Ok(None)`이다.
+    /// 요청보다 적게 온 묶음이 결과의 끝을 뜻하지 않는다(바이트 한도에서 잘렸을 수 있다). 끝은
+    /// [`ResultStream::finished`]로 안다.
     ///
     /// # Errors
     ///
     /// [`Connection::execute`]와 같다. 결과를 받는 도중에 난 에러도 여기서 돌려준다.
-    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError>;
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError>;
+
+    /// 결과의 끝을 이미 읽었으면 `true`. 그 뒤 [`ResultStream::next_chunk`]는 `Ok(None)`이다. 에러를
+    /// 돌려준 뒤에도 `true`다.
+    fn finished(&self) -> bool;
 }
 
 /// 실행 중인 쿼리를 멈추는 핸들.

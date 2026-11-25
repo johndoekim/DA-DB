@@ -4,10 +4,10 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    CHUNK_ROWS, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
+    CHUNK, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
     wait_until,
 };
-use dadb_core::{ColumnKind, Execution, QueryError, Value};
+use dadb_core::{ChunkLimit, ClientCopy, ColumnKind, Execution, QueryError, Value};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn syntax_error_reports_sqlstate_and_position() {
@@ -85,7 +85,7 @@ async fn empty_result_has_columns_and_no_chunks() {
         (&*columns[0].name, &*columns[0].db_type, columns[0].kind),
         ("a", "int4", ColumnKind::Int)
     );
-    assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+    assert!(stream.next_chunk(CHUNK).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -101,12 +101,19 @@ async fn next_chunk_edge_cases() {
         else {
             panic!("열이 있는 결과여야 한다");
         };
-        let first = stream.next_chunk(0).await.unwrap().unwrap();
+        let first = stream
+            .next_chunk(ChunkLimit {
+                rows: 0,
+                bytes: usize::MAX,
+            })
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(first.row_count(), 1);
-        let rest = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        let rest = stream.next_chunk(CHUNK).await.unwrap().unwrap();
         assert_eq!(rest.row_count(), 2);
-        assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
-        assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+        assert!(stream.next_chunk(CHUNK).await.unwrap().is_none());
+        assert!(stream.next_chunk(CHUNK).await.unwrap().is_none());
     }
 
     let Execution::Rows(mut stream) = conn
@@ -116,12 +123,12 @@ async fn next_chunk_edge_cases() {
     else {
         panic!("열이 있는 결과여야 한다");
     };
-    let failed = stream.next_chunk(CHUNK_ROWS).await;
+    let failed = stream.next_chunk(CHUNK).await;
     let Err(QueryError::Server(err)) = failed else {
         panic!("0으로 나누기는 서버 에러여야 한다: {failed:?}");
     };
     assert_eq!(&*err.sqlstate, "22012");
-    assert!(stream.next_chunk(CHUNK_ROWS).await.unwrap().is_none());
+    assert!(stream.next_chunk(CHUNK).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,4 +292,73 @@ async fn error_level_connection_sqlstate_keeps_connection() {
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_is_known_without_extra_call() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let exact = ChunkLimit {
+        rows: 10,
+        bytes: usize::MAX,
+    };
+
+    {
+        let Execution::Rows(mut stream) =
+            conn.execute("SELECT generate_series(1, 10)").await.unwrap()
+        else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
+        assert_eq!(chunk.row_count(), 10);
+        assert!(stream.finished(), "한도보다 적게 받으며 끝을 읽었다");
+        assert!(stream.next_chunk(CHUNK).await.unwrap().is_none());
+    }
+
+    let Execution::Rows(mut stream) = conn.execute("SELECT generate_series(1, 10)").await.unwrap()
+    else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    let chunk = stream.next_chunk(exact).await.unwrap().unwrap();
+    assert_eq!(chunk.row_count(), 10);
+    assert!(!stream.finished(), "한도에서 멈춰 끝은 아직 읽지 않았다");
+    assert!(stream.next_chunk(exact).await.unwrap().is_none());
+    assert!(stream.finished());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_copy_is_refused_and_connection_survives() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE TABLE c(a int)").await;
+
+    let from = conn.execute("COPY c FROM STDIN").await.err();
+    assert!(
+        matches!(from, Some(QueryError::ClientCopy(ClientCopy::FromStdin))),
+        "{from:?}"
+    );
+    let to = conn.execute("COPY (SELECT 1) TO STDOUT").await.err();
+    assert!(
+        matches!(to, Some(QueryError::ClientCopy(ClientCopy::ToStdout))),
+        "{to:?}"
+    );
+
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT 1::int4").await,
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_file_copy_runs_as_command() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let rows = command(
+        &mut *conn,
+        "COPY (SELECT 1 UNION ALL SELECT 2) TO '/tmp/dadb_copy.csv'",
+    )
+    .await;
+
+    assert_eq!(rows, Some(2));
 }

@@ -4,7 +4,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    CHUNK_ROWS, all_rows, backend_pid, cancel_during, command, connect, first_chunk, observer,
+    CHUNK, all_rows, backend_pid, cancel_during, command, connect, first_chunk, observer,
     start_postgres,
 };
 use dadb_core::{Execution, QueryError, Value};
@@ -179,7 +179,7 @@ async fn cancel_before_next_query_does_not_hit_it() {
             else {
                 panic!("열이 있는 결과여야 한다");
             };
-            stream.next_chunk(CHUNK_ROWS).await.unwrap();
+            stream.next_chunk(CHUNK).await.unwrap();
             let started = Instant::now();
             cancel.cancel().await.unwrap();
             waits.push(started.elapsed());

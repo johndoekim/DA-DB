@@ -1,7 +1,7 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use common::{CHUNK_ROWS, all_rows, command, connect, start_postgres};
+use common::{CHUNK, all_rows, command, connect, start_postgres};
 use std::net::{IpAddr, Ipv4Addr};
 
 use dadb_core::{
@@ -188,7 +188,7 @@ async fn values_without_text_equality_decode_as_expected() {
         .iter()
         .map(|c| (c.db_type.to_string(), c.kind))
         .collect();
-    let chunk = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+    let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
 
     assert_eq!(
         columns,
@@ -272,7 +272,7 @@ async fn money_uses_server_scale() {
             panic!("열이 있는 결과여야 한다");
         };
         assert_eq!(stream.columns()[0].kind, ColumnKind::Decimal, "{expr}");
-        let chunk = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
         let [Value::Decimal(shown), Value::Text(text)] = chunk.row(0).unwrap() else {
             panic!("{expr}: 소수와 문자열이어야 한다: {:?}", chunk.row(0));
         };

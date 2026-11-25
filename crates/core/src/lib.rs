@@ -12,7 +12,9 @@ mod sql_check;
 mod value;
 
 pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
-pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream, Transport};
+pub use driver::{
+    CancelHandle, ChunkLimit, Connection, Driver, Execution, ResultStream, Transport,
+};
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };

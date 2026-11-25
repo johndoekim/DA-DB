@@ -6,8 +6,8 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ColumnInfo, Connection, Execution, QueryError, ResultChunk,
-    ResultStream, Transport,
+    BoxError, CancelHandle, ChunkLimit, ColumnInfo, Connection, Execution, QueryError, ResultChunk,
+    ResultStream, SqlDialect, Transport, client_copy,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -18,7 +18,7 @@ use crate::cancel::PgCancelHandle;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 
-/// 묶음 버퍼를 미리 잡을 때의 최대 행 수. `max_rows`가 비정상적으로 커도 미리 잡는 메모리를
+/// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
 const PREALLOC_MAX_ROWS: usize = 10_000;
 
@@ -51,11 +51,18 @@ impl Connection for PgConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
+        // STDIN·STDOUT COPY는 일반 실행 경로로 받을 수 없어, 보내면 연결이 COPY 상태에 묶인다.
+        if let Some(copy) = client_copy(sql, SqlDialect::Postgres) {
+            return Err(QueryError::ClientCopy(copy));
+        }
         let cancel = &self.cancel;
         let to_query_error = |err| query_error(err, cancel.was_requested());
 
-        // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 결과를
-        // 받는 도중에 사용자 정의 타입을 조회해 멈출 수 있어 쓰지 않는다.
+        // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 쓰지 않는다.
+        // - 처음 보는 사용자 정의 타입의 열이 있으면, 같은 연결로 타입을 조회하는 응답이 이 결과 뒤에 줄을
+        //   서서 큰 결과(수만 행)에서 멈춘다.
+        // - 결과 스트림이 열 정보를 내주지 않아, 행이 없는 결과는 열을 알 수 없다.
+        // - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
         let statement = self.client.prepare(sql).await.map_err(to_query_error)?;
         // 매개변수 값을 넣을 방법이 없다. 서버에서 실행하기 전에 막는다.
         if !statement.params().is_empty() {
@@ -136,10 +143,12 @@ struct PgResultStream<'c> {
 }
 
 impl PgResultStream<'_> {
-    async fn collect(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
+    async fn collect(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let max_rows = limit.rows.max(1);
         let width = self.columns.len();
         let mut values = Vec::with_capacity(max_rows.min(PREALLOC_MAX_ROWS) * width);
         let mut rows = 0;
+        let mut bytes = 0_usize;
         while rows < max_rows {
             let Some(row) = self.rows.next().await else {
                 self.state = StreamState::Finished;
@@ -148,6 +157,7 @@ impl PgResultStream<'_> {
             let row = row.map_err(|err| query_error(err, self.cancel.was_requested()))?;
             for (ix, decoder) in self.decoders.iter().enumerate() {
                 let raw: RawValue<'_> = row.try_get(ix).map_err(unexpected)?;
+                bytes = bytes.saturating_add(raw.0.map_or(0, <[u8]>::len));
                 let value = decoder.decode(raw.0).map_err(|err| QueryError::Decode {
                     column: self
                         .columns
@@ -158,6 +168,10 @@ impl PgResultStream<'_> {
                 values.push(value);
             }
             rows += 1;
+            // 행 하나는 바이트 한도보다 커도 넣는다. 묶음이 적어도 1행이 되게 한도는 행을 넣은 뒤에 본다.
+            if bytes >= limit.bytes {
+                break;
+            }
         }
         if rows == 0 {
             return Ok(None);
@@ -177,15 +191,19 @@ impl ResultStream for PgResultStream<'_> {
         &self.columns
     }
 
-    async fn next_chunk(&mut self, max_rows: usize) -> Result<Option<ResultChunk>, QueryError> {
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         if self.state == StreamState::Finished {
             return Ok(None);
         }
-        let result = self.collect(max_rows.max(1)).await;
+        let result = self.collect(limit).await;
         if result.is_err() {
             self.state = StreamState::Finished;
         }
         result
+    }
+
+    fn finished(&self) -> bool {
+        self.state == StreamState::Finished
     }
 }
 

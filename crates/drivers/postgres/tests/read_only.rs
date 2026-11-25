@@ -3,8 +3,8 @@ mod common;
 
 use common::{all_rows, command, connect, first_chunk, observer, start_postgres};
 use dadb_core::{
-    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, Execution, QueryError, TlsMode,
-    Value,
+    AccessMode, ChunkLimit, ConnectError, Connection, ConnectionConfig, Driver, Execution,
+    QueryError, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -22,7 +22,13 @@ async fn prepare_objects(config: &ConnectionConfig) {
 /// 서버가 돌려준 SQLSTATE. 열이 있는 문장은 첫 묶음까지 받아 본다.
 async fn sqlstate_of(conn: &mut dyn Connection, sql: &str) -> String {
     let result = match conn.execute(sql).await {
-        Ok(Execution::Rows(mut stream)) => stream.next_chunk(10).await.map(|_| ()),
+        Ok(Execution::Rows(mut stream)) => stream
+            .next_chunk(ChunkLimit {
+                rows: 10,
+                bytes: usize::MAX,
+            })
+            .await
+            .map(|_| ()),
         Ok(Execution::Command { .. }) => Ok(()),
         Err(err) => Err(err),
     };

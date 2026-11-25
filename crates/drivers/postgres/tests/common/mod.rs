@@ -7,8 +7,8 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
-    AccessMode, CancelHandle, Connection, ConnectionConfig, Driver, Execution, Password,
-    QueryError, ResultChunk, TlsMode, Value,
+    AccessMode, CancelHandle, ChunkLimit, Connection, ConnectionConfig, Driver, Execution,
+    Password, QueryError, ResultChunk, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -19,6 +19,11 @@ pub mod tls;
 
 /// 테스트에서 한 번에 받는 행 수. 앱이 쓸 묶음 크기와 같다.
 pub const CHUNK_ROWS: usize = 1_000;
+/// 테스트의 묶음 한도. 바이트로는 자르지 않는다.
+pub const CHUNK: ChunkLimit = ChunkLimit {
+    rows: CHUNK_ROWS,
+    bytes: usize::MAX,
+};
 
 /// 상태가 바뀌기를 기다리는 최대 시간. 판정 기준(1초)보다 넉넉히 둔다.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -145,11 +150,7 @@ pub async fn all_rows(conn: &mut dyn Connection, sql: &str) -> Vec<Vec<Value>> {
         panic!("열이 있는 결과여야 한다: {sql}");
     };
     let mut rows = Vec::new();
-    while let Some(chunk) = stream
-        .next_chunk(CHUNK_ROWS)
-        .await
-        .expect("결과를 받아야 한다")
-    {
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("결과를 받아야 한다") {
         rows.extend(
             (0..chunk.row_count()).map(|ix| chunk.row(ix).expect("묶음 안의 행 번호다").to_vec()),
         );
@@ -167,7 +168,7 @@ pub async fn first_chunk(
     sql: &str,
 ) -> Result<Option<ResultChunk>, QueryError> {
     match conn.execute(sql).await? {
-        Execution::Rows(mut stream) => stream.next_chunk(CHUNK_ROWS).await,
+        Execution::Rows(mut stream) => stream.next_chunk(CHUNK).await,
         Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {sql}"),
     }
 }

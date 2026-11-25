@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
-use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, Progress, QueryState};
+use crate::query_state::{CHUNK, CHUNK_ROWS, Progress, QueryState};
 use crate::session::{RunId, SessionEvent, SessionHandle};
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
@@ -58,6 +58,8 @@ pub struct ResultTableDelegate {
     state: QueryState,
     /// 지금 실행이 몇 번째 문장을 실행 중인지.
     progress: Progress,
+    /// 마지막으로 받은 묶음의 행 수. 다음 묶음을 요청할 때를 정한다.
+    last_chunk_rows: usize,
     /// 다음 묶음을 요청할 세션.
     session: Option<SessionHandle>,
     mode: FetchMode,
@@ -72,6 +74,7 @@ impl ResultTableDelegate {
             zone: pc_time_zone(),
             state: QueryState::Idle,
             progress: Progress::ONE,
+            last_chunk_rows: CHUNK_ROWS,
             session: None,
             mode: FetchMode::OnScroll,
         }
@@ -121,7 +124,7 @@ impl ResultTableDelegate {
             return;
         }
         if let (Some(session), Some(run)) = (self.session.as_ref(), self.state.active_run()) {
-            session.next_chunk(run, CHUNK_ROWS);
+            session.next_chunk(run, CHUNK);
             self.state = std::mem::replace(&mut self.state, QueryState::Idle).fetch_requested();
         }
     }
@@ -242,7 +245,7 @@ impl TableDelegate for ResultTableDelegate {
     }
 
     fn load_more_threshold(&self) -> usize {
-        LOAD_MORE_THRESHOLD
+        crate::query_state::load_more_threshold(self.last_chunk_rows)
     }
 
     fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
@@ -307,9 +310,10 @@ impl ResultPanel {
                 index: 0,
                 count: statements.len(),
             };
+            delegate.last_chunk_rows = CHUNK_ROWS;
             delegate.mode = mode;
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
-            session.execute(run, statements, CHUNK_ROWS);
+            session.execute(run, statements, CHUNK);
             delegate.session = Some(session);
             // 새 결과는 맨 위부터 보여 준다.
             table.scroll_to_row(0, cx);
@@ -425,6 +429,7 @@ impl ResultPanel {
                     columns_changed = true;
                 }
                 SessionEvent::Chunk { chunk, .. } if receiving => {
+                    delegate.last_chunk_rows = chunk.row_count();
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {

@@ -3,17 +3,33 @@
 //! 세션 이벤트가 오면 [`QueryState::on_event`]로 다음 상태를 정한다. 지금 실행이 아닌 이벤트(다시
 //! 실행하기 전에 보낸 실행의 늦은 응답)는 상태를 바꾸지 않는다.
 
-use dadb_core::QueryError;
+use dadb_core::{ChunkLimit, QueryError};
 
 use crate::session::{RunId, SessionEvent};
 
 /// 한 번에 받는 행 수.
 pub const CHUNK_ROWS: usize = 1_000;
+/// 한 번에 받는 값 바이트. 측정 쿼리(10만 행 × 20열, 작은 값)는 1,000행이 이보다 훨씬 작아 묶음 크기가
+/// 그대로다. 긴 값이 많은 결과만 묶음이 작아져, 묶음 하나가 수백 MB가 되는 일을 막는다.
+pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// 한 번에 받는 묶음의 한도.
+pub const CHUNK: ChunkLimit = ChunkLimit {
+    rows: CHUNK_ROWS,
+    bytes: CHUNK_BYTES,
+};
 /// 세션 작업이 예기치 않게 끝났을 때(패닉 포함) 연결 상태와 실행 상태에 보이는 문구.
 pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났다. 다시 연결한다";
 /// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은
 /// 빠르게 스크롤하면 빈 끝에 닿는다.
 pub const LOAD_MORE_THRESHOLD: usize = 500;
+
+/// 다음 묶음을 요청할 남은 행 수. 마지막 묶음의 절반이고 [`LOAD_MORE_THRESHOLD`]를 넘지 않는다.
+///
+/// 바이트 한도로 묶음이 작아진 결과(긴 값)에서 500행을 기준으로 두면, 묶음이 올 때마다 곧바로 다음을
+/// 요청해 바이트 한도가 막으려던 메모리를 결국 잡는다.
+pub fn load_more_threshold(last_chunk_rows: usize) -> usize {
+    (last_chunk_rows / 2).clamp(1, LOAD_MORE_THRESHOLD)
+}
 
 /// 여러 문장을 실행할 때 지금 몇 번째 문장인지. `index`는 0부터 센다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +294,10 @@ pub fn query_error_text(err: &QueryError) -> String {
         QueryError::Decode { column, source } => {
             format!("열 \"{column}\"의 값을 해석하지 못했다: {source}")
         }
-        QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다(예: COPY)".to_owned(),
+        QueryError::ClientCopy(_) => "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. \
+                                      서버 파일 경로를 쓰거나 SELECT로 조회한다"
+            .to_owned(),
+        QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다".to_owned(),
         QueryError::Cancelled => "취소됨".to_owned(),
     }
 }
@@ -290,6 +309,7 @@ fn error_position(err: &QueryError) -> Option<u32> {
         | QueryError::ConnectionLost(_)
         | QueryError::ParametersUnsupported { .. }
         | QueryError::Decode { .. }
+        | QueryError::ClientCopy(_)
         | QueryError::Unexpected(_) => None,
     }
 }
@@ -346,7 +366,9 @@ mod tests {
     use super::{QueryState, line_col, query_error_text, with_commas};
     use crate::session::{RunId, SessionEvent};
 
-    use super::Progress;
+    use dadb_core::ClientCopy;
+
+    use super::{Progress, load_more_threshold};
 
     const ONE: Progress = Progress::ONE;
 
@@ -532,6 +554,14 @@ mod tests {
     }
 
     #[test]
+    fn load_more_threshold_follows_last_chunk() {
+        assert_eq!(load_more_threshold(1_000), 500);
+        assert_eq!(load_more_threshold(40), 20);
+        assert_eq!(load_more_threshold(1), 1);
+        assert_eq!(load_more_threshold(0), 1);
+    }
+
+    #[test]
     fn batch_status_texts() {
         let at = |index, count| Progress { index, count };
 
@@ -581,7 +611,11 @@ mod tests {
         );
         assert_eq!(
             query_error_text(&QueryError::Unexpected("x".into())),
-            "드라이버가 처리하지 못한 SQL입니다(예: COPY)"
+            "드라이버가 처리하지 못한 SQL입니다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ClientCopy(ClientCopy::FromStdin)),
+            "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓰거나 SELECT로 조회한다"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(
