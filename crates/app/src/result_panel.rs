@@ -16,6 +16,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, QueryState};
 use crate::session::{RunId, SessionEvent, SessionHandle};
 
@@ -51,6 +52,8 @@ pub struct ResultTableDelegate {
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
+    /// `timestamptz`를 보일 PC 시간대. 결과마다 새로 만든다.
+    zone: PcTimeZone,
     /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
     state: QueryState,
     /// 다음 묶음을 요청할 세션.
@@ -64,6 +67,7 @@ impl ResultTableDelegate {
             rows: ResultRows::new(Arc::from([])),
             char_limits: Vec::new(),
             converted_cells: 0,
+            zone: pc_time_zone(),
             state: QueryState::Idle,
             session: None,
             mode: FetchMode::OnScroll,
@@ -87,6 +91,8 @@ impl ResultTableDelegate {
             .map(|info| chars_for_width(px(column_width(info.kind))))
             .collect();
         self.rows = rows;
+        // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
+        self.zone = pc_time_zone();
     }
 
     /// 사용자가 열 너비를 바꾸면 그 너비에 맞춰 글자 수를 다시 정한다.
@@ -126,7 +132,7 @@ impl ResultTableDelegate {
             .unwrap_or(CELL_TEXT_MAX_CHARS);
         self.rows
             .cell(row, col)
-            .map(|value| value.display_text(max_chars))
+            .map(|value| value.display_text(max_chars, &self.zone))
     }
 }
 

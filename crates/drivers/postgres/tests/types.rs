@@ -2,7 +2,13 @@
 mod common;
 
 use common::{CHUNK_ROWS, all_rows, command, connect, start_postgres};
-use dadb_core::{ColumnKind, Execution, Value};
+use dadb_core::{ColumnKind, Execution, FixedOffset, Value};
+
+/// 서버 세션의 시간대. 1945-10-15부터 +05:30 하나라 고정 오프셋과 비교할 수 있다. `timestamptz` 값은 그
+/// 뒤 날짜만 쓴다.
+const SERVER_TIME_ZONE: &str = "Asia/Kolkata";
+/// [`SERVER_TIME_ZONE`]의 오프셋. 우리 표시에 넣는다.
+const KOLKATA: FixedOffset = FixedOffset::from_seconds(19_800);
 
 /// 우리 표시 문자열이 PostgreSQL 서버의 `::text` 결과와 같아야 하는 식.
 const SAME_AS_TEXT: &[&str] = &[
@@ -50,6 +56,8 @@ const SAME_AS_TEXT: &[&str] = &[
     "'0044-03-15 12:00:00 BC'::timestamp",
     "'infinity'::timestamp",
     "'2026-11-21 02:02:53.123456+00'::timestamptz",
+    "'1990-07-01 00:00:00+00'::timestamptz",
+    "'2026-11-21 23:59:59.5-05'::timestamptz",
     "pg_sleep(0)",
 ];
 
@@ -57,7 +65,7 @@ const SAME_AS_TEXT: &[&str] = &[
 async fn values_display_like_postgres_text() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
-    command(&mut *conn, "SET TimeZone = 'UTC'").await;
+    command(&mut *conn, &format!("SET TimeZone = '{SERVER_TIME_ZONE}'")).await;
 
     let mut mismatches = Vec::new();
     for expr in SAME_AS_TEXT {
@@ -72,7 +80,7 @@ async fn values_display_like_postgres_text() {
         let [value, Value::Text(text)] = row.as_slice() else {
             panic!("{expr}: 값과 문자열이어야 한다: {row:?}");
         };
-        let shown = value.display_text(200);
+        let shown = value.display_text(200, &KOLKATA);
         if shown != **text {
             mismatches.push(format!(
                 "{expr}: 우리 {shown:?}, PostgreSQL {text:?}, 값 {value:?}"
