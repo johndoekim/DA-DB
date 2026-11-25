@@ -111,8 +111,9 @@ async fn unresponsive_server_times_out() {
     );
 }
 
-/// 시작 메시지를 읽고 `reply`(인증 요청 하나)를 보내는 가짜 서버. 포트를 돌려준다.
-async fn auth_requesting_server(reply: Vec<u8>) -> u16 {
+/// 시작 메시지를 읽고 `replies`의 첫 응답을 보낸 뒤, 클라이언트 메시지 하나를 읽을 때마다 다음 응답을
+/// 보내는 가짜 서버. 포트를 돌려준다.
+async fn auth_requesting_server(replies: Vec<Vec<u8>>) -> u16 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -137,10 +138,27 @@ async fn auth_requesting_server(reply: Vec<u8>) -> u16 {
             .read_exact(&mut body)
             .await
             .expect("시작 메시지를 읽어야 한다");
-        socket
-            .write_all(&reply)
-            .await
-            .expect("인증 요청을 보내야 한다");
+        for (ix, reply) in replies.iter().enumerate() {
+            if ix > 0 {
+                // 클라이언트 메시지: 종류 1바이트, 길이(자신 포함) 4바이트, 본문
+                let mut head = [0_u8; 5];
+                socket
+                    .read_exact(&mut head)
+                    .await
+                    .expect("클라이언트 메시지 머리를 읽어야 한다");
+                let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+                let mut body =
+                    vec![0_u8; usize::try_from(len).expect("u32는 usize에 들어간다") - 4];
+                socket
+                    .read_exact(&mut body)
+                    .await
+                    .expect("클라이언트 메시지 본문을 읽어야 한다");
+            }
+            socket
+                .write_all(reply)
+                .await
+                .expect("인증 요청을 보내야 한다");
+        }
         // 클라이언트가 끊을 때까지 연결을 잡아 둔다.
         let mut rest = Vec::new();
         let _ = socket.read_to_end(&mut rest).await;
@@ -159,7 +177,7 @@ async fn unsupported_auth_method_is_reported() {
     for reply in [gss, unknown_sasl] {
         let config = ConnectionConfig {
             host: "127.0.0.1".into(),
-            port: auth_requesting_server(reply.clone()).await,
+            port: auth_requesting_server(vec![reply.clone()]).await,
             user: "postgres".into(),
             password: Password::new("postgres"),
             database: "postgres".into(),
@@ -176,4 +194,40 @@ async fn unsupported_auth_method_is_reported() {
         };
         assert!(supported.contains(&"scram-sha-256"), "{supported:?}");
     }
+}
+
+/// 서버가 보낸 인증 응답이 맞지 않으면(여기서는 SCRAM 첫 응답이 형식에 맞지 않음) 인증 실패로 알리고 그
+/// 이유를 담는다. `tokio-postgres` 에러의 표시 문구는 "authentication error"뿐이라 원인을 따로 담아야 한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_failure_keeps_its_reason() {
+    // AuthenticationSASL: 'R', 길이 23, 코드 10, "SCRAM-SHA-256\0" 뒤에 끝 표시 "\0"
+    let sasl = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0".to_vec();
+    // AuthenticationSASLContinue: 'R', 길이 15, 코드 11, 형식에 맞지 않는 서버 첫 메시지
+    let garbage = b"R\0\0\0\x0f\0\0\0\x0bgarbage".to_vec();
+    let config = ConnectionConfig {
+        host: "127.0.0.1".into(),
+        port: auth_requesting_server(vec![sasl, garbage]).await,
+        user: "postgres".into(),
+        password: Password::new("postgres"),
+        database: "postgres".into(),
+        tls: TlsMode::Disable,
+        access: AccessMode::ReadWrite,
+    };
+
+    let Err(err) = PostgresDriver.connect(&config).await else {
+        panic!("연결이 실패해야 한다");
+    };
+
+    let ConnectError::Auth(AuthFailure::Other(source)) = &err else {
+        panic!("인증 실패여야 한다: {err:?}");
+    };
+    let reason = source.to_string();
+    assert!(
+        !reason.is_empty() && reason != "authentication error",
+        "이유가 있어야 한다: {reason:?}"
+    );
+    assert!(
+        !reason.contains("postgres"),
+        "비밀번호를 담지 않는다: {reason}"
+    );
 }

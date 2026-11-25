@@ -4,7 +4,7 @@ use std::error::Error as _;
 use std::io;
 
 use dadb_core::{
-    AuthFailure, CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode,
+    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode,
 };
 use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
 
@@ -43,7 +43,14 @@ pub(crate) fn connect_failure(
                 supported: SUPPORTED_AUTH_METHODS,
             });
         }
-        Some(AuthKind::Other) => return ConnectError::Auth(AuthFailure::Other(Box::new(err))),
+        // `tokio-postgres` 에러의 표시 문구는 "authentication error"뿐이라 원인 문구를 담는다.
+        Some(AuthKind::Other) => {
+            let reason: BoxError = match cause {
+                Some(cause) => cause.into(),
+                None => Box::new(err),
+            };
+            return ConnectError::Auth(AuthFailure::Other(reason));
+        }
         None => {}
     }
     let tls_required = !matches!(mode, TlsMode::Disable | TlsMode::Prefer);

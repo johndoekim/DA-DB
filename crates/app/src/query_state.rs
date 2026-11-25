@@ -659,13 +659,7 @@ mod tests {
     #[test]
     fn line_col_accepts_end_of_input() {
         assert_eq!(line_col("SELECT * FROM", 14), Some((0, 13)));
-        assert_eq!(
-            line_col(
-                "a
-bc", 5
-            ),
-            Some((1, 2))
-        );
+        assert_eq!(line_col("a\nbc", 5), Some((1, 2)));
         assert_eq!(line_col("ab", 4), None);
         assert_eq!(line_col("", 1), Some((0, 0)));
     }

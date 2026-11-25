@@ -61,8 +61,9 @@ pub(crate) enum Decoder {
     Range(Box<Decoder>),
     /// 다중 범위. 경계 값의 디코더를 담는다.
     Multirange(Box<Decoder>),
-    /// 이름 있는 복합 타입. 필드 순서대로 디코더를 담는다.
-    Composite(Box<[Decoder]>),
+    /// 이름 있는 복합 타입. 필드 순서대로 (타입 OID, 디코더)를 담는다. 서버가 보낸 필드가 이와 다르면
+    /// (같은 연결에서 `ALTER TYPE` 등으로 바뀜) 값마다 오는 OID로 읽는다.
+    Composite(Box<[(u32, Decoder)]>),
     /// 익명 `record`. 필드 타입은 값마다 OID로 온다.
     Record,
     /// 해석하지 않는 타입. 보여 줄 문자열(`(macaddr)` 꼴)을 미리 만들어 둔다.
@@ -147,13 +148,13 @@ pub(crate) fn decoder_for(ty: &Type, money_scale: Option<u8>) -> Decoder {
                 Decoder::Multirange(Box::new(inner))
             }),
             Kind::Composite(fields) => {
-                let fields: Box<[Decoder]> = fields
+                let fields: Box<[(u32, Decoder)]> = fields
                     .iter()
-                    .map(|field| decoder_for(field.type_(), money_scale))
+                    .map(|field| (field.type_().oid(), decoder_for(field.type_(), money_scale)))
                     .collect();
                 if fields
                     .iter()
-                    .any(|field| matches!(field, Decoder::Unsupported(_)))
+                    .any(|(_, field)| matches!(field, Decoder::Unsupported(_)))
                 {
                     unsupported(ty)
                 } else {
@@ -906,7 +907,7 @@ mod tests {
             Decoder::Array(Box::new(Decoder::Int4)),
             Decoder::Range(Box::new(Decoder::Int4)),
             Decoder::Multirange(Box::new(Decoder::Int4)),
-            Decoder::Composite(Box::new([Decoder::Int4])),
+            Decoder::Composite(Box::new([(23, Decoder::Int4)])),
             Decoder::Record,
             Decoder::Unsupported("(x)".into()),
         ];

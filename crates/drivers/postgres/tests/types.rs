@@ -331,3 +331,32 @@ async fn money_inside_array_uses_server_scale() {
         .unwrap()
     );
 }
+
+/// 같은 연결에서 복합 타입의 필드를 바꿔도(`ALTER TYPE`) 서버가 보낸 대로 보인다. tokio-postgres는 복합
+/// 타입의 필드를 연결 내내 캐시한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn composite_after_alter_type_follows_the_server() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE TYPE pair AS (a int4, b text)").await;
+    let composite = |values: Vec<Value>| vec![vec![Value::Composite(values.into())]];
+
+    let before = all_rows(&mut *conn, "SELECT ROW(1, 'x')::pair").await;
+    command(&mut *conn, "ALTER TYPE pair ADD ATTRIBUTE c int4").await;
+    let added = all_rows(&mut *conn, "SELECT ROW(1, 'x', 3)::pair").await;
+    command(&mut *conn, "ALTER TYPE pair ALTER ATTRIBUTE b TYPE int4").await;
+    let retyped = all_rows(&mut *conn, "SELECT ROW(1, 2, 3)::pair").await;
+
+    assert_eq!(
+        before,
+        composite(vec![Value::Int(1), Value::Text("x".into())])
+    );
+    assert_eq!(
+        added,
+        composite(vec![Value::Int(1), Value::Text("x".into()), Value::Int(3)])
+    );
+    assert_eq!(
+        retyped,
+        composite(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+    );
+}

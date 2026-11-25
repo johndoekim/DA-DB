@@ -184,14 +184,20 @@ pub(super) fn multirange(bound: &Decoder, raw: &[u8]) -> Result<Value, DecodeErr
 }
 
 /// 이름 있는 복합 타입: 필드 수, 필드마다 OID와 길이와 바이트. 필드 타입은 실행 전에 안다.
-pub(super) fn composite(fields: &[Decoder], raw: &[u8]) -> Result<Value, DecodeError> {
+///
+/// `tokio-postgres`는 복합 타입의 필드를 연결 내내 캐시한다. 같은 연결에서 `ALTER TYPE`·`ALTER TABLE`로
+/// 필드가 바뀌면 서버가 보낸 필드 수나 OID가 `fields`와 다르다. 그때는 [`record`]처럼 값마다 오는 OID로
+/// 읽는다. 캐시대로 읽으면 결과 전체가 실패하거나 다른 타입의 바이트를 잘못 보인다.
+pub(super) fn composite(fields: &[(u32, Decoder)], raw: &[u8]) -> Result<Value, DecodeError> {
     let mut reader = Reader::new(raw, "composite");
     if reader.count()? != fields.len() {
-        return Err(reader.malformed());
+        return record(raw);
     }
     let mut values = Vec::with_capacity(fields.len());
-    for decoder in fields {
-        let _oid = reader.u32()?;
+    for (expected, decoder) in fields {
+        if reader.u32()? != *expected {
+            return record(raw);
+        }
         values.push(decoder.decode(reader.item()?)?);
     }
     reader.finish()?;
@@ -395,11 +401,45 @@ mod tests {
                 Value::Text("x".into())
             ])))
         );
+    }
+
+    /// tokio-postgres는 복합 타입의 필드를 연결 내내 캐시한다. 같은 연결에서 `ALTER TYPE`·`ALTER TABLE`로
+    /// 필드가 바뀌면 서버가 보낸 필드 수나 OID가 캐시와 다르다. 그때는 값마다 오는 OID로 읽는다.
+    #[test]
+    fn composite_with_changed_fields_follows_wire_oids() {
+        let pair = Type::new(
+            "pair".into(),
+            99_993,
+            Kind::Composite(vec![
+                Field::new("a".into(), Type::INT4),
+                Field::new("b".into(), Type::TEXT),
+            ]),
+            "public".into(),
+        );
+        let decoder = decoder_for(&pair, None);
+
+        // 필드 b가 int4로 바뀌었다. 캐시대로 text로 읽으면 [0, 0, 0, 2]가 글자로 보인다.
+        assert_eq!(
+            decoder.decode(Some(&record(&[(23, Some(&int4(1))), (23, Some(&int4(2)))]))),
+            Ok(Value::Composite(Box::new([Value::Int(1), Value::Int(2)])))
+        );
+        // 필드가 하나 늘었다.
+        assert_eq!(
+            decoder.decode(Some(&record(&[
+                (23, Some(&int4(1))),
+                (25, Some(b"x")),
+                (23, Some(&int4(3)))
+            ]))),
+            Ok(Value::Composite(Box::new([
+                Value::Int(1),
+                Value::Text("x".into()),
+                Value::Int(3)
+            ])))
+        );
+        // 필드가 하나 줄었다.
         assert_eq!(
             decoder.decode(Some(&record(&[(23, Some(&int4(1)))]))),
-            Err(DecodeError::Malformed {
-                type_name: "composite"
-            })
+            Ok(Value::Composite(Box::new([Value::Int(1)])))
         );
     }
 

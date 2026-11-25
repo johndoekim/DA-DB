@@ -256,6 +256,11 @@ async fn undecodable_value_names_the_column() {
     };
     assert_eq!(&*column, "bad");
     assert_eq!(source.to_string(), "timestamp 값이 범위를 벗어났습니다");
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT 1::int4").await,
+        vec![vec![Value::Int(1)]],
+        "해석 실패 뒤에도 같은 연결을 쓴다"
+    );
 }
 
 /// ERROR 수준의 08xxx는 다른 서버에 붙지 못한 것이다. 이 연결은 멀쩡하다.
