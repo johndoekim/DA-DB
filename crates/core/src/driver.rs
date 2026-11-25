@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::connection::ConnectionConfig;
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
+use crate::sql_check::SqlDialect;
 
 /// DB 종류 하나의 드라이버.
 #[async_trait::async_trait]
@@ -16,12 +17,20 @@ pub trait Driver: Send + Sync {
     /// 드라이버를 구분하는 이름(예: `postgres`).
     fn id(&self) -> &'static str;
 
+    /// 이 DB의 SQL 방언. 화면은 실행 전 판별([`crate::find_risks`] 등)에 이 값을 넘긴다.
+    fn dialect(&self) -> SqlDialect;
+
     /// 서버에 연결한다.
+    ///
+    /// `config.access`가 [`AccessMode::ReadOnly`](crate::AccessMode::ReadOnly)면 DB가 쓰기를 거절하게
+    /// 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 쓰기가 되는 연결을 돌려주지 않고
+    /// [`ConnectError::ReadOnlyNotApplied`]로 실패한다.
     ///
     /// # Errors
     ///
     /// 서버에 닿지 못하면 [`ConnectError::Unreachable`], 서버가 거절하면 [`ConnectError::Rejected`],
-    /// TLS 연결이나 인증서 검증에 실패하면 [`ConnectError::Tls`].
+    /// TLS 연결이나 인증서 검증에 실패하면 [`ConnectError::Tls`], 읽기 전용을 걸지 못하면
+    /// [`ConnectError::ReadOnlyNotApplied`].
     async fn connect(&self, config: &ConnectionConfig)
     -> Result<Box<dyn Connection>, ConnectError>;
 }

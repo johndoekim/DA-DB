@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dadb_core::{ConnectionConfig, Password, TlsMode};
+use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
 use serde::{Deserialize, Serialize};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
@@ -177,6 +177,7 @@ impl ConnectionProfile {
             password,
             database: self.database.clone(),
             tls: self.tls.clone(),
+            access: AccessMode::ReadWrite,
         }
     }
 }
@@ -333,7 +334,7 @@ pub fn secret_change(
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use dadb_core::{ConnectionConfig, Password, TlsMode};
+    use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
 
     use std::path::PathBuf;
 
@@ -541,6 +542,7 @@ mod tests {
             password: Password::new("s3cr3t"),
             database: "postgres".into(),
             tls: TlsMode::Disable,
+            access: AccessMode::ReadWrite,
         };
 
         let label = connection_label(&config);

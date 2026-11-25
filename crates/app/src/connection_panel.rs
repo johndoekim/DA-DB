@@ -55,6 +55,11 @@ pub fn connect_error_text(err: &ConnectError) -> String {
         ConnectError::Unreachable(source) => format!("서버에 연결하지 못했습니다: {source}"),
         ConnectError::Rejected(server) => server.to_string(),
         ConnectError::Tls(failure) => tls_failure_text(failure),
+        ConnectError::ReadOnlyNotApplied => concat!(
+            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 ",
+            "시작 매개변수(options)를 넘기도록 설정한다"
+        )
+        .to_owned(),
     }
 }
 
@@ -486,6 +491,10 @@ mod tests {
         assert_eq!(
             connect_error_text(&unreachable),
             "서버에 연결하지 못했습니다: connection refused"
+        );
+        assert_eq!(
+            connect_error_text(&ConnectError::ReadOnlyNotApplied),
+            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 시작 매개변수(options)를 넘기도록 설정한다"
         );
     }
 }

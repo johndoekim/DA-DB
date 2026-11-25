@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dadb_core::{
-    CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, ServerError, TlsFailure, TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig,
+    Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError, SqlDialect, TlsFailure,
+    TlsMode, Transport,
 };
 use tokio::sync::Notify;
 
@@ -34,6 +35,8 @@ pub struct FakeState {
     pub cancels: AtomicUsize,
     /// 마지막 연결 시도의 TLS 모드.
     pub last_tls: Mutex<Option<TlsMode>>,
+    /// 마지막 연결 시도의 접근 방식.
+    pub last_access: Mutex<Option<AccessMode>>,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -49,6 +52,10 @@ impl Driver for FakeDriver {
         "fake"
     }
 
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -59,6 +66,11 @@ impl Driver for FakeDriver {
             .last_tls
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.tls.clone());
+        *self
+            .state
+            .last_access
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
         if config.host == "unreachable" {
             return Err(ConnectError::Unreachable("fake unreachable".into()));
         }

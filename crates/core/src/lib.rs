@@ -11,7 +11,7 @@ mod result;
 mod sql_check;
 mod value;
 
-pub use connection::{ConnectionConfig, Password, TlsMode};
+pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
 pub use driver::{CancelHandle, Connection, Driver, Execution, ResultStream, Transport};
 pub use error::{BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};

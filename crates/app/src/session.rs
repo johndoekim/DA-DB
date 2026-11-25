@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dadb_core::{
-    CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver, Execution,
-    QueryError, ResultChunk, ResultStream, Transport,
+    AccessMode, CancelHandle, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
+    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, Transport,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -85,6 +85,8 @@ pub async fn connect(
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
 ) -> Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError> {
+    let dialect = driver.dialect();
+    let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
         let cancel = connection.cancel_handle();
@@ -114,6 +116,8 @@ pub async fn connect(
             _commands: commands,
             busy,
             transport,
+            dialect,
+            access,
         },
         events,
     ))
@@ -128,6 +132,10 @@ pub struct Session {
     busy: Arc<AtomicBool>,
     /// 연결이 실제로 암호화됐는지.
     transport: Transport,
+    /// 드라이버의 SQL 방언. 실행 전 판별에 쓴다.
+    dialect: SqlDialect,
+    /// 연결할 때 요청한 접근 방식. 드라이버가 걸었는지 확인한 값이다.
+    access: AccessMode,
 }
 
 impl Session {
@@ -137,6 +145,22 @@ impl Session {
 
     pub fn transport(&self) -> Transport {
         self.transport
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "화면(4·5단계)이 쓰기 전까지 테스트에서만 쓴다")
+    )]
+    pub fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "화면(4·5단계)이 쓰기 전까지 테스트에서만 쓴다")
+    )]
+    pub fn access(&self) -> AccessMode {
+        self.access
     }
 }
 
@@ -343,7 +367,10 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use dadb_core::{ConnectError, ConnectionConfig, Password, QueryError, TlsMode, Transport};
+    use dadb_core::{
+        AccessMode, ConnectError, ConnectionConfig, Password, QueryError, SqlDialect, TlsMode,
+        Transport,
+    };
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{RunId, Session, SessionEvent, connect};
@@ -359,6 +386,7 @@ mod tests {
             password: Password::new(password),
             database: "postgres".into(),
             tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
         }
     }
 
@@ -394,6 +422,23 @@ mod tests {
 
         assert_eq!(plain_session.transport(), Transport::Plain);
         assert_eq!(tls_session.transport(), Transport::Tls);
+    }
+
+    #[tokio::test]
+    async fn session_keeps_dialect_and_access() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut read_only = config("pw");
+        read_only.access = AccessMode::ReadOnly;
+
+        let (session, _events) = connect(Arc::new(driver), read_only).await.unwrap();
+
+        assert_eq!(session.access(), AccessMode::ReadOnly);
+        assert_eq!(session.dialect(), SqlDialect::Postgres);
+        assert_eq!(
+            *state.last_access.lock().unwrap(),
+            Some(AccessMode::ReadOnly)
+        );
     }
 
     #[tokio::test]

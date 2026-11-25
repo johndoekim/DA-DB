@@ -7,8 +7,8 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
-    CancelHandle, Connection, ConnectionConfig, Driver, Execution, Password, QueryError,
-    ResultChunk, TlsMode, Value,
+    AccessMode, CancelHandle, Connection, ConnectionConfig, Driver, Execution, Password,
+    QueryError, ResultChunk, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -58,6 +58,7 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
         password: Password::new("postgres"),
         database: "postgres".into(),
         tls: TlsMode::Prefer,
+        access: AccessMode::ReadWrite,
     }
 }
 

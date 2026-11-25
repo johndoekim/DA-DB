@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver, Transport};
+use dadb_core::{
+    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, SqlDialect, Transport,
+};
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::connection::PgConnection;
 use crate::error::connect_failure;
@@ -23,6 +26,12 @@ use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
 /// 두지 않으면 닿지 않는 주소에서 OS 기본값(Windows에서 약 21초)까지 기다리고, 연결을 받기만 하고
 /// 응답하지 않는 상대(뒤쪽이 죽은 SSH 터널, 포트 포워딩)에서는 끝없이 기다린다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 읽기 전용 연결의 시작 매개변수. 세션의 모든 트랜잭션이 읽기 전용으로 시작한다.
+///
+/// 연결한 뒤 `SET`으로 걸지 않는다. `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀리고, 시작 매개변수로
+/// 건 값은 그 뒤에도 남는다.
+const READ_ONLY_OPTIONS: &str = "-c default_transaction_read_only=on";
 
 /// 서버에 알리는 앱 이름. `pg_stat_activity.application_name`에서 이 앱의 연결을 알아볼 수 있다.
 const APPLICATION_NAME: &str = "DA-DB";
@@ -35,6 +44,10 @@ pub struct PostgresDriver;
 impl Driver for PostgresDriver {
     fn id(&self) -> &'static str {
         "postgres"
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
     }
 
     async fn connect(
@@ -53,21 +66,49 @@ impl Driver for PostgresDriver {
             .dbname(&config.database)
             .connect_timeout(CONNECT_TIMEOUT)
             .application_name(APPLICATION_NAME);
+        if config.access == AccessMode::ReadOnly {
+            pg_config.options(READ_ONLY_OPTIONS);
+        }
         let progress = Arc::new(HandshakeProgress::new());
         let tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress));
-        // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회와 인증까지
-        // 묶어서 다시 제한한다.
-        let (client, connection) =
-            tokio::time::timeout(CONNECT_TIMEOUT, pg_config.connect(tracked))
+        let connected = async {
+            let (client, connection) = pg_config
+                .connect(tracked)
                 .await
-                .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))?
                 .map_err(|err| connect_failure(err, &config.tls, progress.get(), &config.host))?;
-        // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
-        tokio::spawn(connection);
+            // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
+            tokio::spawn(connection);
+            if config.access == AccessMode::ReadOnly {
+                verify_read_only(&client).await?;
+            }
+            Ok::<_, ConnectError>(client)
+        };
+        // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회, 인증, 읽기 전용
+        // 확인까지 묶어서 다시 제한한다.
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, connected)
+            .await
+            .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))??;
         let transport = match progress.get() {
             Handshake::Done => Transport::Tls,
             Handshake::NotStarted | Handshake::Started => Transport::Plain,
         };
         Ok(Box::new(PgConnection::new(client, tls, transport)))
+    }
+}
+
+/// 읽기 전용이 실제로 걸렸는지 서버에 묻는다. 연결 풀러가 시작 매개변수를 버리면 `off`가 나온다.
+/// 묻지 못한 경우도 쓰기가 되는 연결일 수 있으므로 실패로 본다.
+async fn verify_read_only(client: &Client) -> Result<(), ConnectError> {
+    let messages = client
+        .simple_query("SHOW transaction_read_only")
+        .await
+        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+    let applied = messages
+        .iter()
+        .any(|message| matches!(message, SimpleQueryMessage::Row(row) if row.get(0) == Some("on")));
+    if applied {
+        Ok(())
+    } else {
+        Err(ConnectError::ReadOnlyNotApplied)
     }
 }
