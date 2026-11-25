@@ -4,8 +4,12 @@
 
 use std::fmt::{self, Write as _};
 
+mod interval;
+mod network;
 mod zone;
 
+pub use interval::Interval;
+pub use network::{Inet, InetKind};
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
 
@@ -42,6 +46,12 @@ pub enum Value {
     Timestamp(Timestamp),
     /// UTC 기준 날짜와 시각.
     TimestampTz(TimestampTz),
+    /// 시간대 오프셋이 붙은 하루 안의 시각. 오프셋은 값에 든 그대로 보인다.
+    TimeTz(TimeTz),
+    /// 시간 간격.
+    Interval(Interval),
+    /// 네트워크 주소.
+    Inet(Inet),
     /// JSON 문서를 DB가 준 문자열 그대로.
     Json(Box<str>),
     /// UUID 16바이트.
@@ -77,6 +87,9 @@ impl Value {
                 .display_in(zone.offset_seconds(timestamp.micros()))
                 .to_string(),
             Self::Uuid(bytes) => display_uuid(bytes),
+            Self::TimeTz(time) => time.to_string(),
+            Self::Interval(interval) => interval.to_string(),
+            Self::Inet(inet) => inet.to_string(),
         }
     }
 }
@@ -152,6 +165,49 @@ impl Time {
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_time_of_day(f, self.0)
+    }
+}
+
+/// 시간대 오프셋이 붙은 하루 안의 시각(`timetz`). 오프셋은 값에 든 그대로 두고 PC 시간대로 바꾸지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeTz {
+    time: Time,
+    offset_seconds: i32,
+}
+
+/// `timetz` 오프셋의 한계(16시간). PostgreSQL 서버는 ±15:59:59까지 받는다.
+const MAX_TIMETZ_OFFSET: u32 = 16 * 3600;
+
+impl TimeTz {
+    /// 시각과 UTC 오프셋(초, 동쪽이 +)으로 만든다. 오프셋이 ±16시간 이상이면 `None`.
+    #[must_use]
+    pub const fn new(time: Time, offset_seconds: i32) -> Option<Self> {
+        if offset_seconds.unsigned_abs() >= MAX_TIMETZ_OFFSET {
+            return None;
+        }
+        Some(Self {
+            time,
+            offset_seconds,
+        })
+    }
+
+    /// 시각.
+    #[must_use]
+    pub const fn time(self) -> Time {
+        self.time
+    }
+
+    /// UTC 오프셋(초, 동쪽이 +).
+    #[must_use]
+    pub const fn offset_seconds(self) -> i32 {
+        self.offset_seconds
+    }
+}
+
+impl fmt::Display for TimeTz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_time_of_day(f, self.time.0)?;
+        write_offset(f, self.offset_seconds)
     }
 }
 
@@ -426,7 +482,7 @@ fn display_uuid(bytes: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Date, FixedOffset, Time, Timestamp, TimestampTz, UtcOffsetSource, Value};
+    use super::{Date, FixedOffset, Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, Value};
 
     fn date(year: i32, month: u32, day: u32) -> Date {
         Date::from_ymd(year, month, day).unwrap()
@@ -494,6 +550,26 @@ mod tests {
         );
         assert_eq!(Time::from_micros(-1), None);
         assert_eq!(Time::from_micros(86_400_000_001), None);
+    }
+
+    #[test]
+    fn timetz_displays_its_own_offset() {
+        let noon = TimeTz::new(time(12, 0, 0, 0), 32_400).unwrap();
+        let late = TimeTz::new(time(23, 59, 59, 500_000), -12_600).unwrap();
+
+        assert_eq!(noon.to_string(), "12:00:00+09");
+        assert_eq!(late.to_string(), "23:59:59.5-03:30");
+        assert_eq!(
+            shown(&Value::TimeTz(noon)),
+            "12:00:00+09",
+            "PC 시간대로 바꾸지 않는다"
+        );
+        assert_eq!(
+            (noon.time(), noon.offset_seconds()),
+            (time(12, 0, 0, 0), 32_400)
+        );
+        assert_eq!(TimeTz::new(time(0, 0, 0, 0), 57_600), None);
+        assert_eq!(TimeTz::new(time(0, 0, 0, 0), -57_600), None);
     }
 
     #[test]

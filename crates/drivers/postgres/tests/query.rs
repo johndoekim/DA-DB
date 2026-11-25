@@ -128,7 +128,8 @@ async fn next_chunk_edge_cases() {
 async fn columns_report_name_type_and_kind() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
-    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '1 day'::interval AS c";
+    // 해석하지 않는 타입의 예로 macaddr를 쓴다(interval은 #21부터 해석한다).
+    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '08:00:2b:01:02:03'::macaddr AS c";
 
     {
         let Execution::Rows(stream) = conn.execute(sql).await.unwrap() else {
@@ -144,7 +145,7 @@ async fn columns_report_name_type_and_kind() {
             vec![
                 ("a".into(), "int8".into(), ColumnKind::Int),
                 ("b".into(), "text".into(), ColumnKind::Text),
-                ("c".into(), "interval".into(), ColumnKind::Other),
+                ("c".into(), "macaddr".into(), ColumnKind::Other),
             ]
         );
     }
@@ -154,7 +155,7 @@ async fn columns_report_name_type_and_kind() {
         vec![vec![
             Value::Int(1),
             Value::Text("x".into()),
-            Value::Other("(interval)".into()),
+            Value::Other("(macaddr)".into()),
         ]]
     );
 }

@@ -15,7 +15,7 @@ use tokio_postgres::{Client, RowStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::PgCancelHandle;
-use crate::decode::{Decoder, decoder_for};
+use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. `max_rows`가 비정상적으로 커도 미리 잡는 메모리를
@@ -63,10 +63,26 @@ impl Connection for PgConnection {
                 count: statement.params().len(),
             });
         }
+        // money는 서버 locale의 소수 자리를 알아야 읽는다. 세션에서 `lc_monetary`를 바꿀 수 있어 실행마다
+        // 묻는다. money가 든 열이 있을 때만 왕복이 한 번 는다.
+        let money_scale = if statement
+            .columns()
+            .iter()
+            .any(|column| needs_money_scale(column.type_()))
+        {
+            Some(money_scale(&self.client).await.map_err(|err| match err {
+                MoneyScaleError::Query(err) => to_query_error(err),
+                MoneyScaleError::OutOfRange(scale) => {
+                    unexpected(format!("money 소수 자리가 범위를 벗어났습니다: {scale}"))
+                }
+            })?)
+        } else {
+            None
+        };
         let decoders: Box<[Decoder]> = statement
             .columns()
             .iter()
-            .map(|column| decoder_for(column.type_()))
+            .map(|column| decoder_for(column.type_(), money_scale))
             .collect();
         let columns: Arc<[ColumnInfo]> = statement
             .columns()
@@ -171,6 +187,23 @@ impl ResultStream for PgResultStream<'_> {
         }
         result
     }
+}
+
+/// 서버 locale의 money 소수 자리를 묻는 질의. `money → numeric` 변환이 그 소수 자리를 쓴다.
+const MONEY_SCALE_SQL: &str = "SELECT scale(1::money::numeric)";
+
+enum MoneyScaleError {
+    Query(tokio_postgres::Error),
+    OutOfRange(i32),
+}
+
+async fn money_scale(client: &Client) -> Result<u8, MoneyScaleError> {
+    let row = client
+        .query_one(MONEY_SCALE_SQL, &[])
+        .await
+        .map_err(MoneyScaleError::Query)?;
+    let scale: i32 = row.try_get(0).map_err(MoneyScaleError::Query)?;
+    u8::try_from(scale).map_err(|_| MoneyScaleError::OutOfRange(scale))
 }
 
 fn unexpected(err: impl Into<BoxError>) -> QueryError {

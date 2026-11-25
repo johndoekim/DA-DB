@@ -144,10 +144,16 @@ fn column_width(kind: ColumnKind) -> f32 {
         | ColumnKind::Float
         | ColumnKind::Decimal
         | ColumnKind::Date
-        | ColumnKind::Time => 130.,
+        | ColumnKind::Time
+        | ColumnKind::TimeTz => 130.,
         ColumnKind::Timestamp | ColumnKind::TimestampTz => 240.,
         ColumnKind::Uuid => 300.,
-        ColumnKind::Text | ColumnKind::Json | ColumnKind::Bytes | ColumnKind::Other => 200.,
+        ColumnKind::Text
+        | ColumnKind::Json
+        | ColumnKind::Bytes
+        | ColumnKind::Interval
+        | ColumnKind::Inet
+        | ColumnKind::Other => 200.,
     }
 }
 
@@ -163,6 +169,9 @@ fn is_numeric(kind: ColumnKind) -> bool {
         | ColumnKind::Time
         | ColumnKind::Timestamp
         | ColumnKind::TimestampTz
+        | ColumnKind::TimeTz
+        | ColumnKind::Interval
+        | ColumnKind::Inet
         | ColumnKind::Other => false,
     }
 }

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use common::{
     CHUNK_ROWS, all_rows, backend_activity, backend_pid, connect, observer, start_postgres,
 };
-use dadb_core::{Date, Execution, QueryError, ResultRows, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{
+    Date, Execution, Interval, QueryError, ResultRows, Time, Timestamp, TimestampTz, Value,
+};
 
 /// 10만 행 × 20열. 값은 행 번호 `g`만으로 정해진다(기대값은 [`expected_row`]).
 const HUNDRED_K_SQL: &str = "\
@@ -52,7 +54,7 @@ fn expected_row(g: i64) -> Vec<Value> {
         Value::Json(format!("{{\"g\" : {g}}}").into()),
         Value::Json(format!("{{\"g\": {g}}}").into()),
         Value::Bytes(g32.to_be_bytes().into()),
-        Value::Other("(interval)".into()),
+        Value::Interval(Interval::new(0, 0, g * 1_000_000)),
         Value::Other("(_int4)".into()),
     ]
 }

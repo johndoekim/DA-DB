@@ -4,8 +4,11 @@
 //! 부른다. 셀마다 타입을 다시 따지지 않기 위해서다.
 
 use std::fmt::{self, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use dadb_core::{ColumnKind, Date, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{
+    ColumnKind, Date, Inet, InetKind, Interval, Time, TimeTz, Timestamp, TimestampTz, Value,
+};
 use tokio_postgres::types::{Kind, Type};
 
 /// PostgreSQL 서버의 날짜 기준(2000-01-01)을 1970-01-01 기준으로 바꿀 때 더하는 일 수.
@@ -44,7 +47,13 @@ pub(crate) enum Decoder {
     Void,
     /// `"char"`(1바이트 타입). 상위 비트 값은 UTF-8이 아니라서 text와 따로 읽는다.
     Char,
-    /// 해석하지 않는 타입. 보여 줄 문자열(`(interval)` 꼴)을 미리 만들어 둔다.
+    Interval,
+    TimeTz,
+    /// `inet`과 `cidr`. 바이너리에 cidr인지가 들어 있다.
+    Inet,
+    /// money. 바이너리는 가장 작은 화폐 단위의 정수라, 서버 locale의 소수 자리(`scale`)로 나눈다.
+    Money(u8),
+    /// 해석하지 않는 타입. 보여 줄 문자열(`(macaddr)` 꼴)을 미리 만들어 둔다.
     Unsupported(Box<str>),
 }
 
@@ -61,9 +70,27 @@ pub(crate) enum DecodeError {
     BadNumeric,
     #[error("{0} 값이 범위를 벗어났습니다")]
     OutOfRange(&'static str),
+    #[error("{type_name} 값의 형식이 잘못되었습니다")]
+    Malformed { type_name: &'static str },
 }
 
-pub(crate) fn decoder_for(ty: &Type) -> Decoder {
+/// 열의 타입 안 어디에든 money가 있는지 본다. 있으면 실행 전에 서버에 소수 자리를 묻는다.
+pub(crate) fn needs_money_scale(ty: &Type) -> bool {
+    if *ty == Type::MONEY {
+        return true;
+    }
+    match ty.kind() {
+        Kind::Array(inner) | Kind::Range(inner) | Kind::Multirange(inner) | Kind::Domain(inner) => {
+            needs_money_scale(inner)
+        }
+        Kind::Composite(fields) => fields.iter().any(|field| needs_money_scale(field.type_())),
+        // `Kind`는 갈래가 늘 수 있다(non_exhaustive). 나머지(Simple, Enum, Pseudo 등)는 money가 아니다.
+        _ => false,
+    }
+}
+
+/// `money_scale`은 서버 locale의 money 소수 자리다. `None`이면 money를 해석하지 않는다(타입 이름으로 보인다).
+pub(crate) fn decoder_for(ty: &Type, money_scale: Option<u8>) -> Decoder {
     match *ty {
         Type::BOOL => Decoder::Bool,
         Type::INT2 => Decoder::Int2,
@@ -86,10 +113,16 @@ pub(crate) fn decoder_for(ty: &Type) -> Decoder {
         Type::TIMESTAMPTZ => Decoder::TimestampTz,
         Type::VOID => Decoder::Void,
         Type::CHAR => Decoder::Char,
+        Type::INTERVAL => Decoder::Interval,
+        Type::TIMETZ => Decoder::TimeTz,
+        Type::INET | Type::CIDR => Decoder::Inet,
+        Type::MONEY => {
+            money_scale.map_or_else(|| Decoder::Unsupported("(money)".into()), Decoder::Money)
+        }
         _ => match ty.kind() {
             // enum의 바이너리 형식은 라벨 문자열이다.
             Kind::Enum(_) => Decoder::Text,
-            Kind::Domain(base) => decoder_for(base),
+            Kind::Domain(base) => decoder_for(base, money_scale),
             // citext는 확장 타입이라 OID가 정해져 있지 않다. 바이너리 형식은 text와 같다.
             _ if ty.name() == "citext" => Decoder::Text,
             _ => Decoder::Unsupported(format!("({})", ty.name()).into()),
@@ -103,7 +136,7 @@ impl Decoder {
             Self::Bool => ColumnKind::Bool,
             Self::Int2 | Self::Int4 | Self::Int8 | Self::Oid => ColumnKind::Int,
             Self::Float4 | Self::Float8 => ColumnKind::Float,
-            Self::Numeric => ColumnKind::Decimal,
+            Self::Numeric | Self::Money(_) => ColumnKind::Decimal,
             Self::Text | Self::Void | Self::Char => ColumnKind::Text,
             Self::Json | Self::Jsonb => ColumnKind::Json,
             Self::Bytea => ColumnKind::Bytes,
@@ -112,6 +145,9 @@ impl Decoder {
             Self::Time => ColumnKind::Time,
             Self::Timestamp => ColumnKind::Timestamp,
             Self::TimestampTz => ColumnKind::TimestampTz,
+            Self::Interval => ColumnKind::Interval,
+            Self::TimeTz => ColumnKind::TimeTz,
+            Self::Inet => ColumnKind::Inet,
             Self::Unsupported(_) => ColumnKind::Other,
         }
     }
@@ -170,6 +206,33 @@ impl Decoder {
             }
             Self::Void => Ok(Value::Text("".into())),
             Self::Char => Ok(Value::Text(char_text(fixed::<1>(raw, "char")?[0]))),
+            Self::Interval => {
+                let raw: [u8; 16] = fixed(raw, "interval")?;
+                let (micros, rest) = raw.split_at(8);
+                let (days, months) = rest.split_at(4);
+                Ok(Value::Interval(Interval::new(
+                    i32::from_be_bytes(be(months)),
+                    i32::from_be_bytes(be(days)),
+                    i64::from_be_bytes(be(micros)),
+                )))
+            }
+            Self::TimeTz => {
+                let raw: [u8; 12] = fixed(raw, "timetz")?;
+                let (micros, zone) = raw.split_at(8);
+                let time = Time::from_micros(i64::from_be_bytes(be(micros)))
+                    .ok_or(DecodeError::OutOfRange("timetz"))?;
+                // 서버는 UTC 서쪽을 +로 보낸다.
+                i32::from_be_bytes(be(zone))
+                    .checked_neg()
+                    .and_then(|offset| TimeTz::new(time, offset))
+                    .map(Value::TimeTz)
+                    .ok_or(DecodeError::OutOfRange("timetz"))
+            }
+            Self::Inet => inet(raw).map(Value::Inet),
+            Self::Money(scale) => Ok(Value::Decimal(money_text(
+                i64::from_be_bytes(fixed(raw, "money")?),
+                *scale,
+            ))),
             Self::Unsupported(shown) => Ok(Value::Other(shown.clone())),
         }
     }
@@ -180,6 +243,52 @@ fn fixed<const N: usize>(raw: &[u8], type_name: &'static str) -> Result<[u8; N],
         type_name,
         len: raw.len(),
     })
+}
+
+/// 길이가 맞는 조각을 고정 길이 배열로 바꾼다. 부르는 쪽이 `split_at`으로 길이를 맞춰 넘긴다.
+fn be<const N: usize>(raw: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    out.copy_from_slice(raw);
+    out
+}
+
+/// 바이너리 형식: 주소족(2 = IPv4, 3 = IPv6), 접두사 길이, cidr 여부, 주소 길이, 주소.
+fn inet(raw: &[u8]) -> Result<Inet, DecodeError> {
+    const MALFORMED: DecodeError = DecodeError::Malformed { type_name: "inet" };
+    let (&[family, prefix, is_cidr, len], addr) = raw.split_first_chunk::<4>().ok_or(MALFORMED)?;
+    let addr = match (family, len, addr) {
+        (2, 4, &[a, b, c, d]) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+        (3, 16, bytes) => {
+            let octets: [u8; 16] = bytes.try_into().map_err(|_| MALFORMED)?;
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => return Err(MALFORMED),
+    };
+    let kind = if is_cidr == 0 {
+        InetKind::Inet
+    } else {
+        InetKind::Cidr
+    };
+    Inet::new(addr, prefix, kind).ok_or(MALFORMED)
+}
+
+/// money 정수(가장 작은 화폐 단위)를 소수 `scale`자리의 십진 문자열로 바꾼다: `100000, 2` → `1000.00`.
+pub(crate) fn money_text(minor: i64, scale: u8) -> Box<str> {
+    let digits = minor.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    // 정수 부분이 적어도 한 자리가 되도록 앞을 0으로 채운다: 5 → "005"(scale 2)
+    let padded = if digits.len() <= scale {
+        format!("{}{digits}", "0".repeat(scale + 1 - digits.len()))
+    } else {
+        digits
+    };
+    let (integer, fraction) = padded.split_at(padded.len() - scale);
+    let sign = if minor < 0 { "-" } else { "" };
+    if fraction.is_empty() {
+        format!("{sign}{integer}").into()
+    } else {
+        format!("{sign}{integer}.{fraction}").into()
+    }
 }
 
 fn text(raw: &[u8]) -> Result<Box<str>, DecodeError> {
@@ -354,10 +463,14 @@ fn push_four_digits(out: &mut String, digit: u16, take: usize) {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{ColumnKind, Date, Timestamp, TimestampTz, Value};
-    use tokio_postgres::types::{Kind, Type};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{DecodeError, Decoder, decoder_for};
+    use dadb_core::{
+        ColumnKind, Date, Inet, InetKind, Interval, Time, TimeTz, Timestamp, TimestampTz, Value,
+    };
+    use tokio_postgres::types::{Field, Kind, Type};
+
+    use super::{DecodeError, Decoder, decoder_for, money_text, needs_money_scale};
 
     /// numeric 바이너리: 자리 수, weight, sign, dscale 뒤에 10000진수 자리.
     fn numeric(weight: i16, sign: u16, dscale: u16, digits: &[i16]) -> Vec<u8> {
@@ -531,22 +644,22 @@ mod tests {
         );
         let citext = Type::new("citext".into(), 99_997, Kind::Simple, "public".into());
 
-        assert_eq!(decoder_for(&domain).kind(), ColumnKind::Int);
+        assert_eq!(decoder_for(&domain, None).kind(), ColumnKind::Int);
         assert_eq!(
-            decoder_for(&domain).decode(Some(&5_i32.to_be_bytes())),
+            decoder_for(&domain, None).decode(Some(&5_i32.to_be_bytes())),
             Ok(Value::Int(5))
         );
-        assert_eq!(decoder_for(&mood).kind(), ColumnKind::Text);
+        assert_eq!(decoder_for(&mood, None).kind(), ColumnKind::Text);
         assert_eq!(
-            decoder_for(&mood).decode(Some(b"happy")),
+            decoder_for(&mood, None).decode(Some(b"happy")),
             Ok(Value::Text("happy".into()))
         );
-        assert_eq!(decoder_for(&citext).kind(), ColumnKind::Text);
+        assert_eq!(decoder_for(&citext, None).kind(), ColumnKind::Text);
     }
 
     #[test]
     fn char_high_bit_is_octal() {
-        let char_of = |raw: &[u8]| decoder_for(&Type::CHAR).decode(Some(raw));
+        let char_of = |raw: &[u8]| decoder_for(&Type::CHAR, None).decode(Some(raw));
 
         assert_eq!(char_of(&[0x61]), Ok(Value::Text("a".into())));
         assert_eq!(char_of(&[0x00]), Ok(Value::Text("".into())));
@@ -570,10 +683,137 @@ mod tests {
 
     #[test]
     fn unknown_type_shows_its_name() {
-        let decoder = decoder_for(&Type::INTERVAL);
+        let decoder = decoder_for(&Type::MACADDR, None);
 
         assert_eq!(decoder.kind(), ColumnKind::Other);
-        assert_eq!(decoder.decode(Some(&[0; 16])), Ok(other("(interval)")));
+        assert_eq!(decoder.decode(Some(&[0; 6])), Ok(other("(macaddr)")));
+    }
+
+    #[test]
+    fn interval_parts_are_read() {
+        let mut raw = Vec::new();
+        raw.extend(14_706_500_000_i64.to_be_bytes());
+        raw.extend(3_i32.to_be_bytes());
+        raw.extend(14_i32.to_be_bytes());
+        let decoder = decoder_for(&Type::INTERVAL, None);
+
+        assert_eq!(decoder.kind(), ColumnKind::Interval);
+        assert_eq!(
+            decoder.decode(Some(&raw)),
+            Ok(Value::Interval(Interval::new(14, 3, 14_706_500_000)))
+        );
+        assert_eq!(
+            decoder.decode(Some(&raw[..12])),
+            Err(DecodeError::BadLength {
+                type_name: "interval",
+                len: 12
+            })
+        );
+    }
+
+    #[test]
+    fn timetz_zone_is_west_of_utc() {
+        let mut raw = Vec::new();
+        raw.extend(43_200_000_000_i64.to_be_bytes());
+        // 서버는 UTC 서쪽을 +로 보낸다. +09:00은 -32400이다.
+        raw.extend((-32_400_i32).to_be_bytes());
+        let decoder = decoder_for(&Type::TIMETZ, None);
+        let noon = Time::from_hms_micro(12, 0, 0, 0).unwrap();
+
+        assert_eq!(decoder.kind(), ColumnKind::TimeTz);
+        assert_eq!(
+            decoder.decode(Some(&raw)),
+            Ok(Value::TimeTz(TimeTz::new(noon, 32_400).unwrap()))
+        );
+        assert_eq!(
+            decoder.decode(Some(&raw[..8])),
+            Err(DecodeError::BadLength {
+                type_name: "timetz",
+                len: 8
+            })
+        );
+    }
+
+    #[test]
+    fn inet_and_cidr_are_read() {
+        let inet = decoder_for(&Type::INET, None);
+        let cidr = decoder_for(&Type::CIDR, None);
+        let mut v6 = vec![3, 32, 1, 16, 0x20, 0x01, 0x0d, 0xb8];
+        v6.extend([0; 12]);
+
+        assert_eq!(inet.kind(), ColumnKind::Inet);
+        assert_eq!(
+            inet.decode(Some(&[2, 24, 0, 4, 192, 168, 1, 5])),
+            Ok(Value::Inet(
+                Inet::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+                    24,
+                    InetKind::Inet
+                )
+                .unwrap()
+            ))
+        );
+        assert_eq!(
+            cidr.decode(Some(&v6)),
+            Ok(Value::Inet(
+                Inet::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0)),
+                    32,
+                    InetKind::Cidr
+                )
+                .unwrap()
+            ))
+        );
+        let malformed = Err(DecodeError::Malformed { type_name: "inet" });
+        assert_eq!(inet.decode(Some(&[2, 33, 0, 4, 1, 2, 3, 4])), malformed);
+        assert_eq!(inet.decode(Some(&[2, 32, 0, 4, 1, 2, 3])), malformed);
+        assert_eq!(inet.decode(Some(&[2, 32, 0, 16, 1, 2, 3, 4])), malformed);
+        assert_eq!(inet.decode(Some(&[9, 32, 0, 4, 1, 2, 3, 4])), malformed);
+    }
+
+    #[test]
+    fn money_uses_given_scale() {
+        assert_eq!(&*money_text(100_000, 2), "1000.00");
+        assert_eq!(&*money_text(-5, 2), "-0.05");
+        assert_eq!(&*money_text(1000, 0), "1000");
+        assert_eq!(&*money_text(i64::MIN, 2), "-92233720368547758.08");
+
+        let with_scale = decoder_for(&Type::MONEY, Some(2));
+        assert_eq!(with_scale.kind(), ColumnKind::Decimal);
+        assert_eq!(
+            with_scale.decode(Some(&100_000_i64.to_be_bytes())),
+            Ok(decimal("1000.00"))
+        );
+        assert_eq!(
+            decoder_for(&Type::MONEY, None).decode(Some(&100_000_i64.to_be_bytes())),
+            Ok(other("(money)"))
+        );
+    }
+
+    #[test]
+    fn money_scale_is_needed_anywhere_inside() {
+        let pair = Type::new(
+            "pair".into(),
+            99_996,
+            Kind::Composite(vec![
+                Field::new("a".into(), Type::INT4),
+                Field::new("b".into(), Type::MONEY),
+            ]),
+            "public".into(),
+        );
+        let price = Type::new(
+            "price".into(),
+            99_995,
+            Kind::Domain(Type::MONEY),
+            "public".into(),
+        );
+
+        assert!(needs_money_scale(&Type::MONEY));
+        assert!(needs_money_scale(&Type::MONEY_ARRAY));
+        assert!(needs_money_scale(&pair));
+        assert!(needs_money_scale(&price));
+        assert!(!needs_money_scale(&Type::INT4));
+        assert!(!needs_money_scale(&Type::INT4_ARRAY));
     }
 
     #[test]
@@ -598,6 +838,10 @@ mod tests {
             Decoder::TimestampTz,
             Decoder::Void,
             Decoder::Char,
+            Decoder::Interval,
+            Decoder::TimeTz,
+            Decoder::Inet,
+            Decoder::Money(2),
             Decoder::Unsupported("(x)".into()),
         ];
         for decoder in all {

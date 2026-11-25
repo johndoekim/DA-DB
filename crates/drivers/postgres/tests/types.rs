@@ -2,7 +2,11 @@
 mod common;
 
 use common::{CHUNK_ROWS, all_rows, command, connect, start_postgres};
-use dadb_core::{ColumnKind, Execution, FixedOffset, Value};
+use std::net::{IpAddr, Ipv4Addr};
+
+use dadb_core::{
+    ColumnKind, Execution, FixedOffset, Inet, InetKind, Interval, Time, TimeTz, Value,
+};
 
 /// 서버 세션의 시간대. 1945-10-15부터 +05:30 하나라 고정 오프셋과 비교할 수 있다. `timestamptz` 값은 그
 /// 뒤 날짜만 쓴다.
@@ -59,6 +63,35 @@ const SAME_AS_TEXT: &[&str] = &[
     "'1990-07-01 00:00:00+00'::timestamptz",
     "'2026-11-21 23:59:59.5-05'::timestamptz",
     "pg_sleep(0)",
+    "'1 year 2 mons 3 days 04:05:06.5'::interval",
+    "'-1 days 2 hours'::interval",
+    "'0'::interval",
+    "'1 mon -1 day'::interval",
+    "'100 hours'::interval",
+    "'-1.5 seconds'::interval",
+    "'1 day -1 second'::interval",
+    "'infinity'::interval",
+    "'-infinity'::interval",
+    "'12:00+09'::timetz",
+    "'23:59:59.5-03:30'::timetz",
+    "'00:00:00+00'::timetz",
+];
+
+/// 우리 표시가 PostgreSQL 출력 함수(psql이 보이는 것, `format('%s', …)`)와 같아야 하는 식. `inet`의
+/// `::text` 변환(`network_show`)은 접두사가 주소 길이여도 `/32`를 붙여 출력 함수와 다르다.
+const SAME_AS_OUTPUT: &[&str] = &[
+    "'127.0.0.1'::inet",
+    "'192.168.1.5/24'::inet",
+    "'10.0.0.0/8'::cidr",
+    "'10.0.0.1/32'::cidr",
+    "'::1'::inet",
+    "'::'::inet",
+    "'2001:db8::/32'::cidr",
+    "'::ffff:1.2.3.4'::inet",
+    "'::1.2.3.4'::inet",
+    "'2001:db8:0:1:1:1:1:1'::inet",
+    "'1:0:0:1:0:0:0:1'::inet",
+    "'fe80::1/64'::inet",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,13 +100,18 @@ async fn values_display_like_postgres_text() {
     let mut conn = connect(&config).await;
     command(&mut *conn, &format!("SET TimeZone = '{SERVER_TIME_ZONE}'")).await;
 
-    let mut mismatches = Vec::new();
-    for expr in SAME_AS_TEXT {
-        let rows = all_rows(
-            &mut *conn,
-            &format!("SELECT {expr} AS v, ({expr})::text AS t"),
+    let to_text = SAME_AS_TEXT
+        .iter()
+        .map(|expr| (*expr, format!("SELECT {expr} AS v, ({expr})::text AS t")));
+    let to_output = SAME_AS_OUTPUT.iter().map(|expr| {
+        (
+            *expr,
+            format!("SELECT {expr} AS v, format('%s', {expr}) AS t"),
         )
-        .await;
+    });
+    let mut mismatches = Vec::new();
+    for (expr, sql) in to_text.chain(to_output) {
+        let rows = all_rows(&mut *conn, &sql).await;
         let [row] = rows.as_slice() else {
             panic!("{expr}: 행이 하나여야 한다: {rows:?}");
         };
@@ -118,10 +156,10 @@ async fn values_without_text_equality_decode_as_expected() {
             ("mood".into(), ColumnKind::Text),
             // 서버는 도메인 열을 바탕 타입으로 알려 준다.
             ("int4".into(), ColumnKind::Int),
-            ("interval".into(), ColumnKind::Other),
+            ("interval".into(), ColumnKind::Interval),
             ("_int4".into(), ColumnKind::Other),
-            ("timetz".into(), ColumnKind::Other),
-            ("inet".into(), ColumnKind::Other),
+            ("timetz".into(), ColumnKind::TimeTz),
+            ("inet".into(), ColumnKind::Inet),
             ("int4".into(), ColumnKind::Int),
             ("text".into(), ColumnKind::Text),
         ]
@@ -132,10 +170,10 @@ async fn values_without_text_equality_decode_as_expected() {
             Value::Text("ab  ".into()),
             Value::Text("happy".into()),
             Value::Int(5),
-            Value::Other("(interval)".into()),
+            Value::Interval(Interval::new(0, 1, 0)),
             Value::Other("(_int4)".into()),
-            Value::Other("(timetz)".into()),
-            Value::Other("(inet)".into()),
+            Value::TimeTz(TimeTz::new(Time::from_hms_micro(12, 0, 0, 0).unwrap(), 32_400).unwrap()),
+            Value::Inet(Inet::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32, InetKind::Inet).unwrap()),
             Value::Null,
             Value::Null,
         ][..]
@@ -168,4 +206,29 @@ async fn char_values_display_like_postgres() {
         ]
     );
     assert_eq!(row[..3], row[3..], "서버 ::text와 같아야 한다");
+}
+
+/// money는 서버 locale의 소수 자리로 숫자만 보인다(통화 기호와 쉼표는 붙이지 않는다). 서버의
+/// `::numeric::text`와 같다.
+#[tokio::test(flavor = "multi_thread")]
+async fn money_uses_server_scale() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let exprs = ["'1234.5'::money", "'-0.01'::money", "'0'::money"];
+
+    for expr in exprs {
+        let Execution::Rows(mut stream) = conn
+            .execute(&format!("SELECT {expr} AS v, ({expr})::numeric::text AS t"))
+            .await
+            .unwrap()
+        else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        assert_eq!(stream.columns()[0].kind, ColumnKind::Decimal, "{expr}");
+        let chunk = stream.next_chunk(CHUNK_ROWS).await.unwrap().unwrap();
+        let [Value::Decimal(shown), Value::Text(text)] = chunk.row(0).unwrap() else {
+            panic!("{expr}: 소수와 문자열이어야 한다: {:?}", chunk.row(0));
+        };
+        assert_eq!(shown, text, "{expr}");
+    }
 }
