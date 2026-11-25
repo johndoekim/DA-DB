@@ -45,6 +45,12 @@ impl Default for SessionOptions {
 /// 세션이 화면에 보내는 일.
 #[derive(Debug)]
 pub enum SessionEvent {
+    /// 실행의 `index`번째(0부터) 문장을 보낸다. 문장은 모두 `count`개다.
+    Statement {
+        run: RunId,
+        index: usize,
+        count: usize,
+    },
     /// 열이 있는 결과가 열렸다.
     Columns {
         run: RunId,
@@ -69,7 +75,8 @@ impl SessionEvent {
     /// 이 이벤트가 속한 실행.
     pub fn run(&self) -> RunId {
         match self {
-            Self::Columns { run, .. }
+            Self::Statement { run, .. }
+            | Self::Columns { run, .. }
             | Self::Chunk { run, .. }
             | Self::End { run }
             | Self::Command { run, .. }
@@ -84,7 +91,7 @@ impl SessionEvent {
 enum Command {
     Execute {
         run: RunId,
-        sql: String,
+        statements: Vec<String>,
         first_rows: usize,
     },
     NextChunk {
@@ -191,11 +198,12 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// 문장을 실행하고, 열이 있는 결과면 첫 `first_rows`행까지 받는다.
-    pub fn execute(&self, run: RunId, sql: String, first_rows: usize) {
+    /// 문장들을 순서대로 실행하고 첫 에러에서 멈춘다. 마지막 문장의 결과만 보내고, 열이 있으면 첫
+    /// `first_rows`행까지 받는다. 앞 문장이 낸 행은 받아서 버린다.
+    pub fn execute(&self, run: RunId, statements: Vec<String>, first_rows: usize) {
         self.send(Command::Execute {
             run,
-            sql,
+            statements,
             first_rows,
         });
     }
@@ -253,39 +261,112 @@ async fn run_session(
         // 열린 결과가 없을 때 온 NextChunk와 Close는 할 일이 없다(이미 끝났거나 실패했다).
         let Command::Execute {
             run,
-            sql,
+            statements,
             first_rows,
         } = command
         else {
             continue;
         };
-        match gate.begin(run, options.cancel_wait).await {
-            Begin::Go => {}
-            Begin::Cancelled => {
-                // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다.
-                let _ = events.send(SessionEvent::Failed {
-                    run,
-                    error: QueryError::Cancelled,
-                });
-                continue;
-            }
-            Begin::Closed => return,
-        }
-        let flow = execute(
-            &mut *connection,
+        let batch = Batch {
             run,
-            &sql,
+            statements,
             first_rows,
+        };
+        let flow = run_batch(
+            &mut *connection,
+            &batch,
             &mut commands,
             &events,
+            &gate,
+            options,
         )
         .await;
-        gate.end();
         match flow {
             Flow::Idle => {}
             Flow::Next(command) => pending = Some(command),
             Flow::Closed => return,
         }
+    }
+}
+
+/// 실행 하나: 같은 실행 번호로 순서대로 보낼 문장들.
+struct Batch {
+    run: RunId,
+    statements: Vec<String>,
+    first_rows: usize,
+}
+
+/// 문장들을 순서대로 실행한다. 문장마다 [`CancelGate::begin`]으로 시작하고 끝나면 `end`를 부른다.
+/// 첫 에러나 취소에서 멈추고, 마지막 문장만 결과를 보낸다.
+async fn run_batch(
+    connection: &mut dyn Connection,
+    batch: &Batch,
+    commands: &mut UnboundedReceiver<Command>,
+    events: &UnboundedSender<SessionEvent>,
+    gate: &CancelGate,
+    options: SessionOptions,
+) -> Flow {
+    let Batch {
+        run,
+        ref statements,
+        first_rows,
+    } = *batch;
+    let send = |event| {
+        // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
+        let _ = events.send(event);
+    };
+    let count = statements.len();
+    for (index, sql) in statements.iter().enumerate() {
+        match gate.begin(run, options.cancel_wait).await {
+            Begin::Go => {}
+            Begin::Cancelled => {
+                // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다.
+                send(SessionEvent::Failed {
+                    run,
+                    error: QueryError::Cancelled,
+                });
+                return Flow::Idle;
+            }
+            Begin::Closed => return Flow::Closed,
+        }
+        send(SessionEvent::Statement { run, index, count });
+        if index + 1 == count {
+            let flow = execute(connection, run, sql, first_rows, commands, events).await;
+            gate.end();
+            return flow;
+        }
+        let go_on = discard(connection, run, sql, first_rows, &send).await;
+        gate.end();
+        if !go_on {
+            return Flow::Idle;
+        }
+    }
+    Flow::Idle
+}
+
+/// 마지막이 아닌 문장을 실행한다. 행을 내면 끝까지 받아서 버린다. 문장을 하나씩 실행했을 때와 결과가
+/// 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를 보내고 `false`.
+async fn discard(
+    connection: &mut dyn Connection,
+    run: RunId,
+    sql: &str,
+    chunk_rows: usize,
+    send: &impl Fn(SessionEvent),
+) -> bool {
+    let failed = |error| {
+        send(SessionEvent::Failed { run, error });
+        false
+    };
+    match connection.execute(sql).await {
+        Ok(Execution::Command { .. }) => true,
+        Ok(Execution::Rows(mut stream)) => loop {
+            match stream.next_chunk(chunk_rows).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break true,
+                Err(error) => break failed(error),
+            }
+        },
+        Err(error) => failed(error),
     }
 }
 
@@ -428,7 +509,17 @@ mod tests {
         }
     }
 
+    /// 다음 이벤트. 문장 진행(`Statement`)은 건너뛴다. 그것까지 보려면 [`next_any_event`]를 쓴다.
     async fn next_event(events: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
+        loop {
+            let event = next_any_event(events).await;
+            if !matches!(event, SessionEvent::Statement { .. }) {
+                return event;
+            }
+        }
+    }
+
+    async fn next_any_event(events: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
         tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("5초 안에 이벤트가 와야 한다")
@@ -484,7 +575,7 @@ mod tests {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
 
-        handle.execute(RUN, "fake rows 2500".into(), 1_000);
+        handle.execute(RUN, vec!["fake rows 2500".into()], 1_000);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -506,7 +597,9 @@ mod tests {
     async fn command_reports_rows_affected() {
         let (session, mut events, _) = connected().await;
 
-        session.handle().execute(RUN, "fake update".into(), 1_000);
+        session
+            .handle()
+            .execute(RUN, vec!["fake update".into()], 1_000);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -521,7 +614,9 @@ mod tests {
     async fn server_error_is_reported_with_run() {
         let (session, mut events, _) = connected().await;
 
-        session.handle().execute(RUN, "fake error".into(), 1_000);
+        session
+            .handle()
+            .execute(RUN, vec!["fake error".into()], 1_000);
 
         let event = next_event(&mut events).await;
         let SessionEvent::Failed {
@@ -539,7 +634,7 @@ mod tests {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
 
-        handle.execute(RUN, "fake sleep".into(), 1_000);
+        handle.execute(RUN, vec!["fake sleep".into()], 1_000);
         handle.cancel(RUN);
 
         assert!(matches!(
@@ -555,12 +650,12 @@ mod tests {
     async fn close_releases_stream_and_next_execute_runs() {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, "fake rows 5000".into(), 1_000);
+        handle.execute(RUN, vec!["fake rows 5000".into()], 1_000);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
         handle.close(RUN);
-        handle.execute(RunId(2), "fake update".into(), 1_000);
+        handle.execute(RunId(2), vec!["fake update".into()], 1_000);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -575,7 +670,9 @@ mod tests {
     #[tokio::test]
     async fn dropping_busy_session_sends_cancel() {
         let (session, _events, state) = connected().await;
-        session.handle().execute(RUN, "fake sleep".into(), 1_000);
+        session
+            .handle()
+            .execute(RUN, vec!["fake sleep".into()], 1_000);
         // 세션 작업이 실행을 시작할 때까지 기다린다.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -588,18 +685,119 @@ mod tests {
         }
     }
 
+    fn sqls(list: &[&str]) -> Vec<String> {
+        list.iter().map(|sql| (*sql).to_owned()).collect()
+    }
+
+    fn is_statement(event: &SessionEvent, index: usize, count: usize) -> bool {
+        matches!(
+            event,
+            SessionEvent::Statement { run: RUN, index: i, count: n } if *i == index && *n == count
+        )
+    }
+
+    #[tokio::test]
+    async fn batch_runs_in_order_and_reports_last_result() {
+        let (session, mut events, state) = connected().await;
+
+        session
+            .handle()
+            .execute(RUN, sqls(&["fake update", "fake rows 10"]), 1_000);
+
+        assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
+        assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::Columns { run: RUN, .. }
+        ));
+        assert_eq!(chunk_rows(&next_any_event(&mut events).await), 10);
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::End { run: RUN }
+        ));
+        assert_eq!(
+            *state.executed.lock().unwrap(),
+            ["fake update", "fake rows 10"]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_stops_at_first_error() {
+        let (session, mut events, state) = connected().await;
+
+        session.handle().execute(
+            RUN,
+            sqls(&["fake update", "fake error", "fake update"]),
+            1_000,
+        );
+
+        assert!(is_statement(&next_any_event(&mut events).await, 0, 3));
+        assert!(is_statement(&next_any_event(&mut events).await, 1, 3));
+        let event = next_any_event(&mut events).await;
+        let SessionEvent::Failed {
+            run: RUN,
+            error: QueryError::Server(err),
+        } = event
+        else {
+            panic!("서버 에러여야 한다: {event:?}");
+        };
+        assert_eq!(&*err.sqlstate, "42601");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            *state.executed.lock().unwrap(),
+            ["fake update", "fake error"]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_discards_intermediate_rows() {
+        let (session, mut events, _) = connected().await;
+
+        session
+            .handle()
+            .execute(RUN, sqls(&["fake rows 2500", "fake update"]), 1_000);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command {
+                run: RUN,
+                rows_affected: Some(3)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_batch() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, sqls(&["fake sleep", "fake update"]), 1_000);
+        wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
+
+        handle.cancel(RUN);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Failed {
+                run: RUN,
+                error: QueryError::Cancelled
+            }
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*state.executed.lock().unwrap(), ["fake sleep"]);
+    }
+
     #[tokio::test]
     async fn rerun_waits_for_cancel_before_next_execute() {
         let (session, mut events, state) = connected().await;
         *state.cancel_delay.lock().unwrap() = Duration::from_millis(200);
         let handle = session.handle();
-        handle.execute(RUN, "fake rows 5000".into(), 1_000);
+        handle.execute(RUN, vec!["fake rows 5000".into()], 1_000);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
         handle.cancel(RUN);
         handle.close(RUN);
-        handle.execute(RunId(2), "fake update".into(), 1_000);
+        handle.execute(RunId(2), vec!["fake update".into()], 1_000);
 
         loop {
             if let SessionEvent::Command { run: RunId(2), .. } = next_event(&mut events).await {
@@ -617,10 +815,10 @@ mod tests {
     async fn dropping_session_skips_queued_execute() {
         let (session, _events, state) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, "fake sleep".into(), 1_000);
+        handle.execute(RUN, vec!["fake sleep".into()], 1_000);
         wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
 
-        handle.execute(RunId(2), "fake update".into(), 1_000);
+        handle.execute(RunId(2), vec!["fake update".into()], 1_000);
         drop(session);
 
         wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
@@ -632,11 +830,21 @@ mod tests {
     async fn session_panic_closes_events() {
         let (session, mut events, _) = connected().await;
 
-        session.handle().execute(RUN, "fake panic".into(), 1_000);
+        session
+            .handle()
+            .execute(RUN, vec!["fake panic".into()], 1_000);
 
-        let closed = tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .expect("5초 안에 채널이 닫혀야 한다");
+        // 문장 진행 알림 뒤에 패닉한다. 그 밖의 이벤트 없이 채널이 닫혀야 한다.
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(SessionEvent::Statement { .. }) => {}
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("5초 안에 채널이 닫혀야 한다");
         assert!(closed.is_none(), "{closed:?}");
     }
 

@@ -15,6 +15,18 @@ pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났�
 /// 빠르게 스크롤하면 빈 끝에 닿는다.
 pub const LOAD_MORE_THRESHOLD: usize = 500;
 
+/// 여러 문장을 실행할 때 지금 몇 번째 문장인지. `index`는 0부터 센다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Progress {
+    /// 문장 하나만 실행한다.
+    pub const ONE: Self = Self { index: 0, count: 1 };
+}
+
 /// 실행 하나의 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryState {
@@ -46,6 +58,8 @@ pub enum QueryState {
     },
     /// 읽기 전용 연결에서 읽기 전용을 푸는 문장이라 보내지 않았다.
     ReadOnlyBlocked,
+    /// 커서나 선택 영역에 실행할 문장이 없었다(빈 에디터, 주석만).
+    NothingToRun,
 }
 
 impl QueryState {
@@ -61,7 +75,8 @@ impl QueryState {
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
             | Self::Failed { .. }
-            | Self::ReadOnlyBlocked => None,
+            | Self::ReadOnlyBlocked
+            | Self::NothingToRun => None,
         }
     }
 
@@ -153,7 +168,8 @@ impl QueryState {
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
             | Self::Failed { .. }
-            | Self::ReadOnlyBlocked => false,
+            | Self::ReadOnlyBlocked
+            | Self::NothingToRun => false,
         }
     }
 
@@ -188,10 +204,34 @@ impl QueryState {
         )
     }
 
-    /// 상태 줄 문구. `columns`는 결과의 열 수다.
-    pub fn status_text(&self, columns: usize) -> String {
+    /// 상태 줄 문구. `columns`는 결과의 열 수, `progress`는 여러 문장 실행의 진행이다.
+    ///
+    /// 문장이 여럿이면 실행 중에는 몇 번째 문장인지, 끝나면 몇 개를 실행했는지 앞에 붙인다. 첫 문장이
+    /// 아닌 곳에서 실패하면 앞 문장들이 이미 실행됐다고 알린다.
+    pub fn status_text(&self, columns: usize, progress: Progress) -> String {
+        let text = self.plain_text(columns);
+        if progress.count <= 1 {
+            return text;
+        }
+        let number = progress.index + 1;
+        match self {
+            Self::Running { .. } => format!("문장 {number}/{} 실행 중…", progress.count),
+            Self::Streaming { .. } | Self::Done { .. } | Self::CommandDone { .. } => {
+                format!("문장 {}개 실행 · {text}", progress.count)
+            }
+            Self::Failed { message, .. } if progress.index > 0 => format!(
+                "문장 {number}/{}에서 실패(앞 {}개는 실행됨): {message}",
+                progress.count, progress.index
+            ),
+            _ => text,
+        }
+    }
+
+    /// 문장 하나일 때의 상태 줄 문구.
+    fn plain_text(&self, columns: usize) -> String {
         match self {
             Self::Idle => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
+            Self::NothingToRun => "실행할 문장이 없다".to_owned(),
             Self::NotConnected => "먼저 연결한다".to_owned(),
             Self::ReadOnlyBlocked => {
                 "읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다".to_owned()
@@ -305,6 +345,10 @@ mod tests {
 
     use super::{QueryState, line_col, query_error_text, with_commas};
     use crate::session::{RunId, SessionEvent};
+
+    use super::Progress;
+
+    const ONE: Progress = Progress::ONE;
 
     const RUN: RunId = RunId(7);
     const OLD: RunId = RunId(6);
@@ -440,31 +484,37 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            QueryState::Idle.status_text(0),
+            QueryState::Idle.status_text(0, ONE),
             "결과 없음. Ctrl+Enter로 실행한다"
         );
-        assert_eq!(QueryState::Running { run: RUN }.status_text(0), "실행 중…");
-        assert_eq!(streaming(1_000).status_text(20), "1,000행 받음(더 있음)");
         assert_eq!(
-            streaming(1_000).fetch_requested().status_text(20),
+            QueryState::Running { run: RUN }.status_text(0, ONE),
+            "실행 중…"
+        );
+        assert_eq!(
+            streaming(1_000).status_text(20, ONE),
+            "1,000행 받음(더 있음)"
+        );
+        assert_eq!(
+            streaming(1_000).fetch_requested().status_text(20, ONE),
             "1,000행 받는 중…"
         );
         assert_eq!(
-            QueryState::Done { rows: 100_000 }.status_text(20),
+            QueryState::Done { rows: 100_000 }.status_text(20, ONE),
             "100,000행 × 20열"
         );
         assert_eq!(
             QueryState::CommandDone {
                 rows_affected: Some(3)
             }
-            .status_text(0),
+            .status_text(0, ONE),
             "완료: 영향받은 행 3"
         );
         assert_eq!(
             QueryState::CommandDone {
                 rows_affected: None
             }
-            .status_text(0),
+            .status_text(0, ONE),
             "완료"
         );
         assert_eq!(
@@ -472,10 +522,51 @@ mod tests {
                 message: "문법 오류".into(),
                 position: Some(6)
             }
-            .status_text(0),
+            .status_text(0, ONE),
             "오류: 문법 오류 (6번째 글자)"
         );
-        assert_eq!(QueryState::NotConnected.status_text(0), "먼저 연결한다");
+        assert_eq!(
+            QueryState::NotConnected.status_text(0, ONE),
+            "먼저 연결한다"
+        );
+    }
+
+    #[test]
+    fn batch_status_texts() {
+        let at = |index, count| Progress { index, count };
+
+        assert_eq!(
+            QueryState::Running { run: RUN }.status_text(20, at(1, 5)),
+            "문장 2/5 실행 중…"
+        );
+        assert_eq!(
+            QueryState::Done { rows: 10 }.status_text(20, at(4, 5)),
+            "문장 5개 실행 · 10행 × 20열"
+        );
+        assert_eq!(
+            QueryState::Failed {
+                message: "x".into(),
+                position: None
+            }
+            .status_text(20, at(2, 5)),
+            "문장 3/5에서 실패(앞 2개는 실행됨): x"
+        );
+        assert_eq!(
+            QueryState::Failed {
+                message: "x".into(),
+                position: None
+            }
+            .status_text(20, at(0, 5)),
+            "오류: x"
+        );
+        assert_eq!(
+            QueryState::Done { rows: 10 }.status_text(20, at(0, 1)),
+            "10행 × 20열"
+        );
+        assert_eq!(
+            QueryState::NothingToRun.status_text(0, ONE),
+            "실행할 문장이 없다"
+        );
     }
 
     #[test]
@@ -640,11 +731,11 @@ mod tests {
     #[test]
     fn cancel_status_texts() {
         assert_eq!(
-            streaming(1_000).request_cancel().status_text(20),
+            streaming(1_000).request_cancel().status_text(20, ONE),
             "취소 중…"
         );
         assert_eq!(
-            QueryState::Cancelled { received: 1_000 }.status_text(20),
+            QueryState::Cancelled { received: 1_000 }.status_text(20, ONE),
             "취소됨(1,000행 받음)"
         );
     }

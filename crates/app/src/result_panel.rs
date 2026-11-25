@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
-use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, QueryState};
+use crate::query_state::{CHUNK_ROWS, LOAD_MORE_THRESHOLD, Progress, QueryState};
 use crate::session::{RunId, SessionEvent, SessionHandle};
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
@@ -56,6 +56,8 @@ pub struct ResultTableDelegate {
     zone: PcTimeZone,
     /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
     state: QueryState,
+    /// 지금 실행이 몇 번째 문장을 실행 중인지.
+    progress: Progress,
     /// 다음 묶음을 요청할 세션.
     session: Option<SessionHandle>,
     mode: FetchMode,
@@ -69,6 +71,7 @@ impl ResultTableDelegate {
             converted_cells: 0,
             zone: pc_time_zone(),
             state: QueryState::Idle,
+            progress: Progress::ONE,
             session: None,
             mode: FetchMode::OnScroll,
         }
@@ -290,7 +293,7 @@ impl ResultPanel {
     pub fn run(
         &mut self,
         run: RunId,
-        sql: String,
+        statements: Vec<String>,
         session: SessionHandle,
         mode: FetchMode,
         cx: &mut Context<Self>,
@@ -300,9 +303,13 @@ impl ResultPanel {
             delegate.cancel_active_run();
             delegate.set_rows(ResultRows::new(Arc::from([])));
             delegate.state = QueryState::Running { run };
+            delegate.progress = Progress {
+                index: 0,
+                count: statements.len(),
+            };
             delegate.mode = mode;
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
-            session.execute(run, sql, CHUNK_ROWS);
+            session.execute(run, statements, CHUNK_ROWS);
             delegate.session = Some(session);
             // 새 결과는 맨 위부터 보여 준다.
             table.scroll_to_row(0, cx);
@@ -361,6 +368,19 @@ impl ResultPanel {
         });
     }
 
+    /// 커서나 선택 영역에 실행할 문장이 없었다. 보낸 것이 없으므로, 실행 중인 실행이 있으면 그대로 둔다
+    /// (그 실행을 취소하려면 실행 중인 쓰기 확인을 거쳐야 한다).
+    pub fn show_nothing_to_run(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate.state.active_run().is_none() {
+                delegate.state = QueryState::NothingToRun;
+                delegate.progress = Progress::ONE;
+                cx.notify();
+            }
+        });
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
@@ -397,6 +417,9 @@ impl ResultPanel {
             );
             let mut columns_changed = false;
             match event {
+                SessionEvent::Statement { index, count, .. } => {
+                    delegate.progress = Progress { index, count };
+                }
                 SessionEvent::Columns { columns, .. } if receiving => {
                     delegate.set_rows(ResultRows::new(columns));
                     columns_changed = true;
@@ -447,7 +470,9 @@ impl Render for ResultPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.table.read(cx).delegate();
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
-        let status = delegate.state.status_text(delegate.rows.columns().len());
+        let status = delegate
+            .state
+            .status_text(delegate.rows.columns().len(), delegate.progress);
         let can_cancel = delegate.state.can_cancel();
         v_flex()
             .size_full()

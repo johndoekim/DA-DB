@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, Styled as _,
@@ -51,6 +53,19 @@ impl SqlEditor {
 
     pub fn text(&self, cx: &App) -> gpui_kit::SharedString {
         self.state.read(cx).value()
+    }
+
+    /// 선택 영역의 바이트 범위. 선택이 없으면 커서 위치의 빈 범위다. 커서가 여럿이면 활성 선택이다.
+    /// 한글 조합 중이면 조합 중인 글자까지 넣는다.
+    pub fn selection(&self, cx: &App) -> Range<usize> {
+        let state = self.state.read(cx);
+        let range = state.selected_range();
+        if range.is_empty() {
+            let cursor = state.cursor();
+            cursor..cursor
+        } else {
+            range
+        }
     }
 
     /// 커서를 (줄, 글자) 위치로 옮긴다. 둘 다 0부터 센다.

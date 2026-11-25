@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::time::SystemTime;
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, connection_label,
 };
-use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError};
+use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError, statements_to_run};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,6 +32,17 @@ use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
 use crate::session::{self, RunId, Session, SessionEvent, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
+
+/// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
+struct LastRun {
+    run: RunId,
+    /// 실행할 때의 에디터 글 전체.
+    source: String,
+    /// 보낸 문장들의 `source` 안 범위.
+    ranges: Vec<Range<usize>>,
+    /// 세션이 지금(또는 마지막으로) 실행한 문장의 번호.
+    current: usize,
+}
 
 /// 연결 상태에 보일 이름과 표시. 연결할 때의 값이고, 연결한 뒤 편집해도 다시 연결하기 전까지 그대로다.
 struct ConnectLabel {
@@ -85,8 +97,8 @@ pub struct MainView {
     connecting: Option<Task<()>>,
     /// 지금 연결의 이벤트를 받는 작업.
     events: Option<Task<()>>,
-    /// 마지막 실행 번호와 그 SQL. 서버 에러 위치로 커서를 옮길 때 쓴다.
-    last_run: Option<(RunId, String)>,
+    /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
+    last_run: Option<LastRun>,
     /// 연결에 성공한 횟수. 확인 창이 떠 있는 동안 연결이 바뀌었는지 가린다. 바뀌었으면 확인한 SQL을
     /// 보내지 않는다(창에는 처음 연결의 이름이 보였다).
     connects: u64,
@@ -130,8 +142,11 @@ impl MainView {
             &editor,
             window,
             |this, editor, _: &RunRequested, window, cx| {
-                let sql = editor.read(cx).text(cx).to_string();
-                this.request_run(sql, window, cx);
+                let (source, selection) = {
+                    let editor = editor.read(cx);
+                    (editor.text(cx).to_string(), editor.selection(cx))
+                };
+                this.request_run(source, selection, window, cx);
             },
         );
         let mut probe_query = None;
@@ -177,26 +192,37 @@ impl MainView {
         view
     }
 
-    /// Ctrl+Enter로 실행을 요청했다. 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기, 위험한 SQL)을
-    /// 거쳐 보낸다. 확인 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
-    fn request_run(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
+    /// 커서가 있는 문장을 고른다. 고른 문장에만 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기,
+    /// 위험한 SQL)을 거쳐 보낸다. 확인 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
+    fn request_run(
+        &mut self,
+        source: String,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.as_ref() else {
             self.results.update(cx, ResultPanel::show_not_connected);
             return;
         };
-        let check = check_run(
-            &sql,
-            session.dialect(),
-            session.access(),
-            self.running_sql(cx),
-        );
+        let (dialect, access) = (session.dialect(), session.access());
+        let ranges = statements_to_run(&source, selection, dialect);
+        if ranges.is_empty() {
+            self.results.update(cx, ResultPanel::show_nothing_to_run);
+            return;
+        }
+        let check = {
+            let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
+            check_run(&statements, dialect, access, self.running_sql(cx))
+        };
         match check {
-            RunCheck::Go => self.run(sql, FetchMode::OnScroll, cx),
+            RunCheck::Go => self.run(source, ranges, FetchMode::OnScroll, cx),
             RunCheck::Blocked => self.results.update(cx, ResultPanel::show_read_only_blocked),
             RunCheck::Ask {
                 running_write,
                 risks,
-            } => self.confirm_then_run(sql, running_write, risks, window, cx),
+            } => self.confirm_then_run(source, ranges, running_write, risks, window, cx),
         }
     }
 
@@ -204,7 +230,8 @@ impl MainView {
     /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다.
     fn confirm_then_run(
         &mut self,
-        sql: String,
+        source: String,
+        ranges: Vec<Range<usize>>,
         running_write: Option<String>,
         risks: Vec<RiskLine>,
         window: &mut Window,
@@ -216,7 +243,7 @@ impl MainView {
         let run: OnConfirm = Rc::new(move |_, cx| {
             view.update(cx, |view, cx| {
                 if view.connects == connects {
-                    view.run(sql.clone(), FetchMode::OnScroll, cx);
+                    view.run(source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
                 }
             })
             .ok();
@@ -246,12 +273,16 @@ impl MainView {
         }
     }
 
-    /// 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 그 SQL.
+    /// 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 지금 실행 중인 문장. 여러
+    /// 문장이면 세션이 지금 보낸 문장이다. 아직 보내지 않은 문장은 취소하면 보내지 않으므로 넣지 않는다.
     fn running_sql(&self, cx: &App) -> Option<&str> {
         if !self.results.read(cx).state(cx).can_cancel() {
             return None;
         }
-        self.last_run.as_ref().map(|(_, sql)| sql.as_str())
+        let last = self.last_run.as_ref()?;
+        last.ranges
+            .get(last.current)
+            .and_then(|range| last.source.get(range.clone()))
     }
 
     /// 지금 연결에서 실행 중인 쓰기 문장의 미리 보기. 연결을 바꾸거나 지우면 그 문장이 취소된다.
@@ -260,17 +291,34 @@ impl MainView {
         running_write(session.dialect(), session.access(), self.running_sql(cx))
     }
 
-    /// SQL을 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
-    pub fn run(&mut self, sql: String, mode: FetchMode, cx: &mut Context<Self>) {
+    /// `source` 안의 `ranges` 문장들을 순서대로 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
+    pub fn run(
+        &mut self,
+        source: String,
+        ranges: Vec<Range<usize>>,
+        mode: FetchMode,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.as_ref() else {
             self.results.update(cx, ResultPanel::show_not_connected);
             return;
         };
-        let run = RunId(self.last_run.as_ref().map_or(1, |(run, _)| run.0 + 1));
+        let run = RunId(self.last_run.as_ref().map_or(1, |last| last.run.0 + 1));
         let handle = session.handle();
-        self.last_run = Some((run, sql.clone()));
-        self.results
-            .update(cx, |results, cx| results.run(run, sql, handle, mode, cx));
+        let statements = ranges
+            .iter()
+            .filter_map(|range| source.get(range.clone()))
+            .map(str::to_owned)
+            .collect();
+        self.last_run = Some(LastRun {
+            run,
+            source,
+            ranges,
+            current: 0,
+        });
+        self.results.update(cx, |results, cx| {
+            results.run(run, statements, handle, mode, cx);
+        });
     }
 
     /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다.
@@ -486,7 +534,9 @@ impl MainView {
                         .ok();
                 }));
                 if let Some((sql, mode)) = self.probe_query.take() {
-                    self.run(sql, mode, cx);
+                    // 측정 쿼리는 나누지 않고 한 문장으로 보낸다.
+                    let whole = std::iter::once(0..sql.len()).collect();
+                    self.run(sql, whole, mode, cx);
                 }
                 (
                     ConnectionStatus::Connected {
@@ -515,6 +565,12 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let (SessionEvent::Statement { run, index, .. }, Some(last)) =
+            (&event, self.last_run.as_mut())
+            && last.run == *run
+        {
+            last.current = *index;
+        }
         let lost = matches!(
             &event,
             SessionEvent::Failed {
@@ -563,13 +619,21 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((last, sql)) = self.last_run.as_ref() else {
+        let Some(last) = self.last_run.as_ref() else {
             return;
         };
-        if *last != run {
+        if last.run != run {
             return;
         }
-        if let Some((line, column)) = position.and_then(|position| line_col(sql, position)) {
+        let Some(statement) = last.ranges.get(last.current) else {
+            return;
+        };
+        // 서버는 보낸 문장 안의 글자 위치를 준다. 에디터 글 전체의 위치로 바꾼다.
+        let before = last.source[..statement.start].chars().count();
+        let absolute =
+            position.and_then(|position| u32::try_from(before).ok()?.checked_add(position));
+        if let Some((line, column)) = absolute.and_then(|position| line_col(&last.source, position))
+        {
             self.editor.update(cx, |editor, cx| {
                 editor.move_cursor_to(line, column, window, cx);
             });
@@ -1993,7 +2057,8 @@ mod tests {
             | QueryState::CommandDone { .. }
             | QueryState::Cancelled { .. }
             | QueryState::Failed { .. }
-            | QueryState::ReadOnlyBlocked => true,
+            | QueryState::ReadOnlyBlocked
+            | QueryState::NothingToRun => true,
         }
     }
 
@@ -2029,9 +2094,180 @@ mod tests {
         .unwrap();
     }
 
+    /// 에디터의 글을 `sql`로 바꾼다. 커서는 글 끝에 있다.
+    fn type_sql(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            let editor = view.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            window.press("ctrl-a", cx);
+            window.input(sql, cx);
+        })
+        .unwrap();
+    }
+
+    fn move_cursor(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        line: u32,
+        column: u32,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            let editor = view.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.move_cursor_to(line, column, window, cx);
+            });
+        })
+        .unwrap();
+    }
+
+    /// 키를 누르고(예: `ctrl-a`, `ctrl-enter`), 실행이 첫 응답을 받을 때까지 돌린다.
+    fn press_and_settle(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        keys: &[&str],
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            for key in keys {
+                window.press(key, cx);
+            }
+        })
+        .unwrap();
+        settle(cx, |cx| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            settled(&query_state(cx, view))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_runs_statement_at_cursor(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "fake update;\nselect fake rows 10;");
+        move_cursor(cx, handle, &view, 1, 3);
+
+        press_and_settle(cx, handle, &view, &["ctrl-enter"]);
+
+        assert_eq!(executed(&state), ["select fake rows 10"]);
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_runs_selected_statements(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "fake update;\nselect fake rows 10;");
+
+        press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
+
+        assert_eq!(executed(&state), ["fake update", "select fake rows 10"]);
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("문장 2개 실행 · 10행 × 20열")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn risky_statement_outside_cursor_is_not_asked(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(
+            cx,
+            handle,
+            &view,
+            "DELETE FROM orders;\nselect fake rows 10",
+        );
+        move_cursor(cx, handle, &view, 1, 0);
+
+        press_and_settle(cx, handle, &view, &["ctrl-enter"]);
+
+        assert!(!exists(cx, handle, "risk-cancel"));
+        assert_eq!(executed(&state), ["select fake rows 10"]);
+    }
+
+    #[gpui_kit::test]
+    fn error_in_second_statement_moves_cursor_there(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "fake update;\nfake error");
+
+        press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
+
+        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        assert_eq!(cursor, (1, 5));
+    }
+
+    #[gpui_kit::test]
+    fn empty_editor_shows_nothing_to_run(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "-- x");
+
+        press_and_settle(cx, handle, &view, &["ctrl-enter"]);
+
+        assert_eq!(query_state(cx, &view), QueryState::NothingToRun);
+        assert!(executed(&state).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn rerun_asks_when_current_statement_writes(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(
+            cx,
+            handle,
+            &view,
+            "select fake rows 10;\nupdate fake sleep where true",
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("ctrl-enter", cx);
+        })
+        .unwrap();
+        wait_executing(&state, "update fake sleep where true");
+        cx.run_until_parked();
+
+        type_and_run(cx, handle, &view, "select fake rows 5");
+
+        wait_shown(cx, handle, "running-keep");
+        click(cx, handle, "running-keep");
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn rerun_does_not_ask_when_current_statement_reads(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(
+            cx,
+            handle,
+            &view,
+            "update t set a = 1 where true;\nselect fake sleep",
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("ctrl-enter", cx);
+        })
+        .unwrap();
+        wait_executing(&state, "select fake sleep");
+        cx.run_until_parked();
+
+        run_sql(cx, handle, &view, "select fake rows 5");
+
+        assert!(!exists(cx, handle, "running-keep"));
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 5 });
+    }
+
     /// `sql`을 끝까지 받는다(측정 모드와 같은 방식).
     fn run_all(cx: &mut TestAppContext, view: &Entity<MainView>, sql: &str) {
-        view.update(cx, |view, cx| view.run(sql.into(), FetchMode::All, cx));
+        view.update(cx, |view, cx| {
+            view.run(
+                sql.into(),
+                std::iter::once(0..sql.len()).collect(),
+                FetchMode::All,
+                cx,
+            );
+        });
         settle(cx, |cx| {
             matches!(query_state(cx, view), QueryState::Done { .. })
         });

@@ -37,29 +37,34 @@ pub struct RiskLine {
     pub preview: String,
 }
 
-/// 실행 요청(`sql`)에 할 일을 정한다. `running`은 지금 실행 중인(취소 버튼이 보이는) 문장이다.
+/// 실행 요청에 할 일을 정한다. `statements`는 실제로 보낼 문장들이고, `running`은 지금 실행 중인(취소
+/// 버튼이 보이는) 문장이다. 에디터의 다른 문장은 보지 않는다.
 ///
 /// 읽기 전용 연결은 확인 창을 띄우지 않는다. 쓰기는 DB가 거절하고, 실행 중인 문장도 쓰기일 수 없다.
-/// 읽기 전용을 푸는 문장만 보내지 않는다.
+/// 읽기 전용을 푸는 문장이 하나라도 있으면 보내지 않는다.
 pub fn check_run(
-    sql: &str,
+    statements: &[&str],
     dialect: SqlDialect,
     access: AccessMode,
     running: Option<&str>,
 ) -> RunCheck {
     if access == AccessMode::ReadOnly {
-        return if lifts_read_only(sql, dialect) {
+        return if statements.iter().any(|sql| lifts_read_only(sql, dialect)) {
             RunCheck::Blocked
         } else {
             RunCheck::Go
         };
     }
     let running_write = running_write(dialect, access, running);
-    let risks: Vec<RiskLine> = find_risks(sql, dialect)
+    let risks: Vec<RiskLine> = statements
         .iter()
-        .map(|risk| RiskLine {
-            text: risk_text(risk),
-            preview: statement_preview(&sql[risk.statement.clone()]),
+        .flat_map(|sql| {
+            find_risks(sql, dialect)
+                .into_iter()
+                .map(move |risk| RiskLine {
+                    text: risk_text(&risk),
+                    preview: statement_preview(&sql[risk.statement.clone()]),
+                })
         })
         .collect();
     if running_write.is_none() && risks.is_empty() {
@@ -140,9 +145,9 @@ mod tests {
     fn check_run_follows_the_rules() {
         use AccessMode::{ReadOnly, ReadWrite};
 
-        assert_eq!(check_run("SELECT 1", PG, ReadWrite, None), RunCheck::Go);
+        assert_eq!(check_run(&["SELECT 1"], PG, ReadWrite, None), RunCheck::Go);
         assert_eq!(
-            check_run("DELETE FROM t", PG, ReadWrite, None),
+            check_run(&["DELETE FROM t"], PG, ReadWrite, None),
             RunCheck::Ask {
                 running_write: None,
                 risks: vec![RiskLine {
@@ -153,7 +158,7 @@ mod tests {
         );
         assert_eq!(
             check_run(
-                "SELECT 1",
+                &["SELECT 1"],
                 PG,
                 ReadWrite,
                 Some("UPDATE t SET a = 1 WHERE id = 1")
@@ -164,29 +169,62 @@ mod tests {
             }
         );
         assert_eq!(
-            check_run("SELECT 1", PG, ReadWrite, Some("SELECT pg_sleep(9)")),
+            check_run(&["SELECT 1"], PG, ReadWrite, Some("SELECT pg_sleep(9)")),
             RunCheck::Go
         );
-        assert_eq!(check_run("DELETE FROM t", PG, ReadOnly, None), RunCheck::Go);
         assert_eq!(
-            check_run("BEGIN READ WRITE", PG, ReadOnly, None),
+            check_run(&["DELETE FROM t"], PG, ReadOnly, None),
+            RunCheck::Go
+        );
+        assert_eq!(
+            check_run(&["BEGIN READ WRITE"], PG, ReadOnly, None),
             RunCheck::Blocked
         );
         assert_eq!(
-            check_run("BEGIN READ WRITE", PG, ReadWrite, None),
+            check_run(&["BEGIN READ WRITE"], PG, ReadWrite, None),
             RunCheck::Go
         );
         // 읽기 전용 연결에서는 쓰기 문장이 실행 중일 수 없다.
         assert_eq!(
-            check_run("SELECT 1", PG, ReadOnly, Some("UPDATE t SET a = 1")),
+            check_run(&["SELECT 1"], PG, ReadOnly, Some("UPDATE t SET a = 1")),
             RunCheck::Go
+        );
+    }
+
+    #[test]
+    fn checks_only_given_statements() {
+        use AccessMode::ReadWrite;
+
+        assert_eq!(check_run(&["SELECT 1"], PG, ReadWrite, None), RunCheck::Go);
+        assert_eq!(
+            check_run(&["SELECT 1", "DELETE FROM t"], PG, ReadWrite, None),
+            RunCheck::Ask {
+                running_write: None,
+                risks: vec![RiskLine {
+                    text: "WHERE 없는 DELETE라 모든 행을 지운다: t".into(),
+                    preview: "DELETE FROM t".into(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn read_only_blocks_if_any_statement_lifts() {
+        assert_eq!(
+            check_run(
+                &["SELECT 1", "SET transaction_read_only = off"],
+                PG,
+                AccessMode::ReadOnly,
+                None
+            ),
+            RunCheck::Blocked
         );
     }
 
     #[test]
     fn preview_shows_only_the_risky_statement() {
         let RunCheck::Ask { risks, .. } = check_run(
-            "SELECT 1;\nDROP TABLE t;\nSELECT 2",
+            &["SELECT 1;\nDROP TABLE t;\nSELECT 2"],
             PG,
             AccessMode::ReadWrite,
             None,
