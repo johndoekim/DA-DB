@@ -7,7 +7,7 @@
 //! 글자 만들기와 파일 쓰기는 백그라운드 작업([`start`])이 한다. UI 스레드는 명령([`ToWriter`])을 보내고
 //! 진행([`FromWriter`])을 받기만 한다.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +40,21 @@ pub fn part_path(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     PathBuf::from(part)
+}
+
+/// 다 쓴 뒤에 `.part`로 `path`를 바꿀 수 있는지 미리 본다. 이미 있는 파일이면 지우지 않고 쓰기로 열어
+/// 본다. 다른 프로그램(엑셀 등)이 쓰기를 막고 열어 두었거나 읽기 전용이면, 남은 행을 다 받아 쓴 뒤에야 이름
+/// 바꾸기가 실패해 내보낸 것을 잃기 때문이다. 없는 파일은 통과한다. 파일 I/O라 백그라운드에서 부른다.
+///
+/// # Errors
+///
+/// 이미 있는 파일을 쓰기로 열지 못하면 그 에러다.
+pub fn check_target(path: &Path) -> io::Result<()> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 impl CsvFile {
@@ -294,7 +309,7 @@ mod tests {
     use dadb_core::{ColumnInfo, ColumnKind, FixedOffset, ResultChunk, ResultRows, Value};
     use gpui_kit::TestAppContext;
 
-    use super::{CsvFile, FromWriter, ToWriter, default_file_name, part_path, start};
+    use super::{CsvFile, FromWriter, ToWriter, check_target, default_file_name, part_path, start};
 
     fn columns() -> Arc<[ColumnInfo]> {
         Arc::from([
@@ -395,6 +410,40 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "\u{feff}a\r\n");
         assert!(!part_path(&path).exists());
+    }
+
+    /// 끝에 이름을 바꿀 수 없는 파일(읽기 전용, 다른 프로그램이 쓰기를 막고 연 파일)은 미리 거른다. 없는
+    /// 파일과 쓸 수 있는 파일은 통과하고, 미리 보는 것만으로 내용을 지우지 않는다(최종 검토 3번).
+    #[test]
+    fn check_target_refuses_files_that_could_not_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_target(&dir.path().join("new.csv")).is_ok());
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, "옛 내용").unwrap();
+        assert!(check_target(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "옛 내용");
+
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        let refused = check_target(&path);
+        std::fs::set_permissions(&path, writable).unwrap();
+        assert!(refused.is_err(), "읽기 전용 파일은 바꿀 수 없다");
+
+        // 엑셀처럼 다른 프로그램이 읽기만 함께 허락하고 열어 두었다.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 1;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .unwrap();
+            assert!(check_target(&path).is_err(), "열어 둔 파일은 바꿀 수 없다");
+            drop(held);
+        }
     }
 
     #[test]

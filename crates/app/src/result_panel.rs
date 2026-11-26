@@ -32,7 +32,7 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::csv_export::{self, FromWriter, ToWriter, default_file_name, part_path};
+use crate::csv_export::{self, FromWriter, ToWriter, check_target, default_file_name, part_path};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed, NOTHING_TO_COPY_TEXT,
@@ -636,7 +636,8 @@ pub struct ResultPanel {
 }
 
 /// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는 중이다. 이어 받은 묶음은 표에 붙이지 않고 쓰는 작업에
-/// 넘긴다. 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다.
+/// 넘긴다. 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다. 결과를 끝까지
+/// 받았는지는 실행 상태(`ExportFinishing`)가 든다.
 struct LiveExport {
     /// 내보내기 번호. 그만둔 내보내기의 늦은 진행을 가려낸다.
     id: u64,
@@ -646,8 +647,6 @@ struct LiveExport {
     part: PathBuf,
     /// 다음 묶음을 요청해 두었다.
     requested: bool,
-    /// 결과를 끝까지 받아 쓰는 작업에 끝을 알렸다.
-    finishing: bool,
     /// 표를 정렬해 두었다. 파일은 받은 순서다.
     sorted: bool,
 }
@@ -659,6 +658,14 @@ enum ExportKind {
     Live(u64),
     /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다.
     Closed { complete: bool },
+}
+
+/// 마지막 문장의 결과를 이어 받으며 내보내는 중인지(남은 행을 받는 중이거나 파일을 끝내는 중).
+fn live_exporting(state: &QueryState) -> bool {
+    matches!(
+        state,
+        QueryState::Exporting { .. } | QueryState::ExportFinishing { .. }
+    )
 }
 
 /// 셀을 우클릭해 연 메뉴. 닫히면(`DismissEvent`) 버린다.
@@ -801,8 +808,7 @@ impl ResultPanel {
     /// 보이는 탭을 내보낼 수 있는지: 열이 있고, 그 탭이 이미 내보내며 이어 받는 중이 아니다.
     fn can_export(&self, cx: &App) -> bool {
         let delegate = self.shown_table().read(cx).delegate();
-        let live_exporting =
-            self.shown == ShownTab::Live && matches!(delegate.state, QueryState::Exporting { .. });
+        let live_exporting = self.shown == ShownTab::Live && live_exporting(&delegate.state);
         !delegate.rows.columns().is_empty() && !live_exporting
     }
 
@@ -825,8 +831,19 @@ impl ResultPanel {
             let Ok(Ok(Some(path))) = chosen.await else {
                 return;
             };
+            // 끝에 바꿀 수 없는 파일이면 행을 받기 전에 알린다. 열린 결과는 그대로 둔다.
+            let checked = cx
+                .background_executor()
+                .spawn(async move { check_target(&path).map(|()| path) })
+                .await;
             panel
-                .update(cx, |panel, cx| panel.export_to(path, generation, shown, cx))
+                .update(cx, |panel, cx| match checked {
+                    Ok(path) => panel.export_to(path, generation, shown, cx),
+                    Err(err) => {
+                        panel.notice = Some(export_failed_text(&err.to_string()).into());
+                        cx.notify();
+                    }
+                })
                 .ok();
         })
         .detach();
@@ -878,7 +895,6 @@ impl ResultPanel {
                 to,
                 part,
                 requested,
-                finishing: false,
                 sorted: delegate.sort.is_some(),
             });
             self.live.update(cx, |table, cx| {
@@ -931,7 +947,12 @@ impl ResultPanel {
         let run = export.run;
         match message {
             FromWriter::Wrote { rows } => {
-                let request = !export.requested && !export.finishing;
+                // 결과를 끝까지 받았으면(`ExportFinishing`) 더 요청할 것이 없다.
+                let open = matches!(
+                    self.live.read(cx).delegate().state,
+                    QueryState::Exporting { .. }
+                );
+                let request = open && !export.requested;
                 export.requested |= request;
                 self.live.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
@@ -954,13 +975,15 @@ impl ResultPanel {
                     cx.notify();
                 });
             }
-            // 사용자가 고르지 않은 이유로 멈췄다. 취소하지 않고 닫기만 한다(`BEGIN` 뒤라면 취소가
-            // 트랜잭션을 실패 상태로 만든다). 남은 행은 세션이 받아서 버린다.
+            // 사용자가 고르지 않은 이유로 멈췄다. 결과가 아직 열려 있으면 취소하지 않고 닫기만 한다(`BEGIN`
+            // 뒤라면 취소가 트랜잭션을 실패 상태로 만든다). 남은 행은 세션이 받아서 버린다.
             FromWriter::Failed(reason) => {
                 self.export = None;
                 self.live.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
-                    if let Some(session) = delegate.session.as_ref() {
+                    if let (QueryState::Exporting { .. }, Some(session)) =
+                        (&delegate.state, delegate.session.as_ref())
+                    {
                         session.close(run);
                     }
                     delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
@@ -992,13 +1015,18 @@ impl ResultPanel {
         Some(export.part)
     }
 
+    /// 창이 닫힌다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 작업을 기다리지 않고 `.part`를 바로 지운다.
+    /// 창이 닫히면 앱이 끝나 작업이 돌지 않을 수 있다.
+    pub fn discard_export(&mut self) {
+        if let Some(part) = self.abort_export() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+
     /// 열린 결과가 더는 내보내는 중이 아닌데(취소, 실패, 연결 끊김, 닫힘) 내보내기가 남아 있으면 그만두고
     /// 알린다.
     fn stop_export_if_ended(&mut self, cx: &mut Context<Self>) {
-        let exporting = matches!(
-            self.live.read(cx).delegate().state,
-            QueryState::Exporting { .. }
-        );
+        let exporting = live_exporting(&self.live.read(cx).delegate().state);
         if exporting || self.abort_export().is_none() {
             return;
         }
@@ -1025,9 +1053,15 @@ impl ResultPanel {
                 None
             }
             SessionEvent::End { .. } => {
-                if let Some(export) = self.export.as_mut() {
-                    export.finishing = true;
+                if let Some(export) = self.export.as_ref() {
                     let _ = export.to.send(ToWriter::Finish);
+                    // 서버 쪽 실행은 끝났다. 취소할 것이 없고, 쓰는 작업이 파일을 끝내기만 기다린다.
+                    self.live.update(cx, |table, cx| {
+                        let delegate = table.delegate_mut();
+                        delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
+                            .export_received_all();
+                        cx.notify();
+                    });
                 } else {
                     // 취소를 보냈는데 결과가 먼저 끝났다. 표에는 파일로 간 행이 빠져 있으므로 다 받은
                     // 것으로 보이지 않고 취소됨으로 끝낸다.
@@ -1178,9 +1212,7 @@ impl ResultPanel {
     /// 받던 `.part`는 쓰는 작업을 기다리지 않고 바로 지운다. 창이 닫히면 앱이 끝나 작업이 돌지 않을 수 있다.
     pub fn show_closing(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
-        if let Some(part) = self.abort_export() {
-            let _ = std::fs::remove_file(part);
-        }
+        self.discard_export();
         cx.notify();
     }
 

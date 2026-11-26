@@ -242,6 +242,9 @@ pub enum QueryState {
         received: usize,
         written: usize,
     },
+    /// 이어 받던 결과를 끝까지 받았고, 쓰는 작업이 파일을 끝내기를 기다린다. 서버 쪽 실행은 끝나 취소할 것이
+    /// 없다.
+    ExportFinishing { received: usize, written: usize },
     /// 열린 결과를 끝까지 CSV로 내보냈다. 표에는 `shown`행만 있다. `sorted`이면 표는 정렬했지만 파일은
     /// 받은 순서다.
     Exported {
@@ -249,8 +252,21 @@ pub enum QueryState {
         written: usize,
         sorted: bool,
     },
-    /// 열린 결과를 내보내다 쓰지 못했다. 결과는 취소하지 않고 닫았다(남은 행은 세션이 받아서 버린다).
-    ExportFailed { message: String, received: usize },
+    /// 열린 결과를 내보내다 쓰지 못했다. `rest`는 그때 결과에 남은 행이다.
+    ExportFailed {
+        message: String,
+        received: usize,
+        rest: RestRows,
+    },
+}
+
+/// 이어 받으며 내보내다 쓰지 못했을 때 결과에 남은 행.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestRows {
+    /// 결과를 취소하지 않고 닫았다. 남은 행은 세션이 받아서 버린다.
+    Discarded,
+    /// 결과를 끝까지 받은 뒤(파일을 끝내다) 실패했다. 남은 행이 없다.
+    AllReceived,
 }
 
 impl QueryState {
@@ -270,6 +286,7 @@ impl QueryState {
             | Self::ReadOnlyBlocked
             | Self::NothingToRun
             | Self::IdleClosed { .. }
+            | Self::ExportFinishing { .. }
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => None,
         }
@@ -293,6 +310,18 @@ impl QueryState {
         }
     }
 
+    /// 이어 받던 결과를 끝까지 받았다. 쓰는 작업이 파일을 끝내기만 기다린다. 이어 받으며 내보내는 중이
+    /// 아니면 그대로다.
+    #[must_use]
+    pub fn export_received_all(self) -> Self {
+        match self {
+            Self::Exporting {
+                received, written, ..
+            } => Self::ExportFinishing { received, written },
+            state => state,
+        }
+    }
+
     /// 쓰는 작업이 지금까지 `written`행을 썼다. 내보내는 중이 아니면 그대로다.
     #[must_use]
     pub fn export_wrote(self, written: usize) -> Self {
@@ -302,6 +331,7 @@ impl QueryState {
                 received,
                 written,
             },
+            Self::ExportFinishing { received, .. } => Self::ExportFinishing { received, written },
             state => state,
         }
     }
@@ -310,11 +340,13 @@ impl QueryState {
     #[must_use]
     pub fn export_done(self, written: usize, sorted: bool) -> Self {
         match self {
-            Self::Exporting { received, .. } => Self::Exported {
-                shown: received,
-                written,
-                sorted,
-            },
+            Self::Exporting { received, .. } | Self::ExportFinishing { received, .. } => {
+                Self::Exported {
+                    shown: received,
+                    written,
+                    sorted,
+                }
+            }
             state => state,
         }
     }
@@ -323,7 +355,16 @@ impl QueryState {
     #[must_use]
     pub fn export_failed(self, message: String) -> Self {
         match self {
-            Self::Exporting { received, .. } => Self::ExportFailed { message, received },
+            Self::Exporting { received, .. } => Self::ExportFailed {
+                message,
+                received,
+                rest: RestRows::Discarded,
+            },
+            Self::ExportFinishing { received, .. } => Self::ExportFailed {
+                message,
+                received,
+                rest: RestRows::AllReceived,
+            },
             state => state,
         }
     }
@@ -428,6 +469,7 @@ impl QueryState {
             | Self::ReadOnlyBlocked
             | Self::NothingToRun
             | Self::IdleClosed { .. }
+            | Self::ExportFinishing { .. }
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => false,
         }
@@ -486,6 +528,7 @@ impl QueryState {
                 | Self::Done { .. }
                 | Self::CommandDone { .. }
                 | Self::Exporting { .. }
+                | Self::ExportFinishing { .. }
                 | Self::Exported { .. }
                 | Self::ExportFailed { .. } => {
                     format!("문장 {}개 실행 · {text}", progress.count)
@@ -517,6 +560,7 @@ impl QueryState {
                 | Self::Failed { .. }
                 | Self::Cancelled { .. }
                 | Self::Exporting { .. }
+                | Self::ExportFinishing { .. }
                 | Self::Exported { .. }
                 | Self::ExportFailed { .. },
                 Elapsed::Took(took),
@@ -565,7 +609,7 @@ impl QueryState {
                 message,
                 position: None,
             } => format!("오류: {message}"),
-            Self::Exporting { written, .. } => {
+            Self::Exporting { written, .. } | Self::ExportFinishing { written, .. } => {
                 format!("CSV로 내보내는 중… {}행", with_commas(*written))
             }
             Self::Exported {
@@ -584,9 +628,16 @@ impl QueryState {
                     text
                 }
             }
-            Self::ExportFailed { message, .. } => {
-                format!("CSV를 쓰지 못했다: {message}. 남은 행은 받아서 버린다")
-            }
+            Self::ExportFailed {
+                message,
+                rest: RestRows::Discarded,
+                ..
+            } => format!("CSV를 쓰지 못했다: {message}. 남은 행은 받아서 버린다"),
+            Self::ExportFailed {
+                message,
+                rest: RestRows::AllReceived,
+                ..
+            } => export_failed_text(message),
         }
     }
 }
@@ -1254,7 +1305,7 @@ mod export_tests {
 
     use dadb_core::{QueryError, ResultChunk, Value};
 
-    use super::{Elapsed, Progress, QueryState, closed_export_text, export_failed_text};
+    use super::{Elapsed, Progress, QueryState, RestRows, closed_export_text, export_failed_text};
     use crate::session::{RunId, SessionEvent};
 
     const RUN: RunId = RunId(7);
@@ -1355,7 +1406,8 @@ mod export_tests {
             wrote.export_failed("디스크가 가득 찼다".into()),
             QueryState::ExportFailed {
                 message: "디스크가 가득 찼다".into(),
-                received: 1_000
+                received: 1_000,
+                rest: RestRows::Discarded,
             }
         );
         // 내보내는 중이 아니면(취소한 뒤 늦게 온 진행) 바꾸지 않는다.
@@ -1396,7 +1448,8 @@ mod export_tests {
         assert_eq!(
             QueryState::ExportFailed {
                 message: "디스크가 가득 찼다".into(),
-                received: 1_000
+                received: 1_000,
+                rest: RestRows::Discarded,
             }
             .status_text(20, one, unknown),
             "CSV를 쓰지 못했다: 디스크가 가득 찼다. 남은 행은 받아서 버린다"
@@ -1409,6 +1462,61 @@ mod export_tests {
                 Elapsed::Took(Duration::from_millis(35))
             ),
             "문장 2개 실행 · CSV로 2,500행을 내보냈다(표에는 1,000행) · 35 ms"
+        );
+    }
+
+    /// 결과를 끝까지 받은 뒤에는 쓰는 작업이 파일을 끝내기만 기다린다. 서버 쪽 실행은 끝났으므로 취소할
+    /// 것이 없다(최종 검토 1번).
+    #[test]
+    fn finishing_export_waits_only_for_the_file() {
+        let finishing = exporting().export_wrote(1_500).export_received_all();
+        assert_eq!(
+            finishing,
+            QueryState::ExportFinishing {
+                received: 1_000,
+                written: 1_500
+            }
+        );
+
+        assert_eq!(finishing.active_run(), None);
+        assert!(!finishing.can_cancel());
+        assert_eq!(finishing.clone().request_cancel(), finishing);
+        assert_eq!(finishing.clone().session_dropped(), finishing);
+        assert_eq!(
+            finishing.status_text(20, Progress::ONE, Elapsed::Unknown),
+            "CSV로 내보내는 중… 1,500행"
+        );
+        assert_eq!(
+            finishing.export_wrote(2_500).export_done(2_500, false),
+            QueryState::Exported {
+                shown: 1_000,
+                written: 2_500,
+                sorted: false
+            }
+        );
+        // 이어 받으며 내보내는 중이 아니면 바꾸지 않는다.
+        let done = QueryState::Done { rows: 10 };
+        assert_eq!(done.clone().export_received_all(), done);
+    }
+
+    /// 결과를 끝까지 받은 뒤에 쓰지 못했으면 받아서 버릴 행이 없다(최종 검토 3번).
+    #[test]
+    fn export_failure_after_end_does_not_mention_rest() {
+        let failed = exporting()
+            .export_received_all()
+            .export_failed("파일을 다른 프로그램이 쓰고 있다".into());
+
+        assert_eq!(
+            failed,
+            QueryState::ExportFailed {
+                message: "파일을 다른 프로그램이 쓰고 있다".into(),
+                received: 1_000,
+                rest: RestRows::AllReceived,
+            }
+        );
+        assert_eq!(
+            failed.status_text(20, Progress::ONE, Elapsed::Unknown),
+            "CSV를 쓰지 못했다: 파일을 다른 프로그램이 쓰고 있다"
         );
     }
 

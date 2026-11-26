@@ -332,6 +332,8 @@ impl MainView {
             return false;
         }
         if self.active_run(cx).is_none() {
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
+            self.results.update(cx, |panel, _| panel.discard_export());
             return true;
         }
         match self.running_write_preview(cx) {
@@ -822,6 +824,7 @@ mod tests {
     use crate::result_panel::{
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
     };
+    use crate::session::SessionEvent;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
@@ -2141,7 +2144,8 @@ mod tests {
             QueryState::Running { .. }
             | QueryState::Streaming { fetching: true, .. }
             | QueryState::Cancelling { .. }
-            | QueryState::Exporting { .. } => false,
+            | QueryState::Exporting { .. }
+            | QueryState::ExportFinishing { .. } => false,
             QueryState::Idle
             | QueryState::NotConnected
             | QueryState::Streaming {
@@ -3405,6 +3409,110 @@ mod tests {
         cx.run_until_parked();
         assert!(!path.exists());
         assert!(!part_path(&path).exists());
+    }
+
+    /// 지금 실행의 끝 이벤트를 결과 패널에 넣는다. 실행기를 돌리지 않으므로 쓰는 작업은 아직 파일을 끝내지
+    /// 않았다(결과가 끝나고 파일을 끝내기 전의 틈).
+    fn deliver_end(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+        let run = query_state(cx, view)
+            .active_run()
+            .expect("결과를 이어 받는 중이어야 한다");
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.results.update(cx, |panel, cx| {
+                    panel.handle_event(SessionEvent::End { run }, window, cx);
+                });
+            });
+        })
+        .unwrap();
+    }
+
+    /// 결과가 끝나고 쓰는 작업이 파일을 끝내기 전에 취소를 누르면, 서버 쪽은 이미 끝났으므로 취소할 것이
+    /// 없다. "취소 중"에 갇히지 않고 파일을 끝까지 쓴다(최종 검토 1번).
+    #[gpui_kit::test]
+    fn cancel_after_result_end_during_export_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+
+        deliver_end(cx, handle, &view);
+        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        let after_click = query_state(cx, &view);
+        assert!(
+            matches!(after_click, QueryState::ExportFinishing { .. }),
+            "{after_click:?}"
+        );
+        assert!(!cancel_button_shown(cx, handle));
+
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exported { .. })
+        });
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!part_path(&path).exists());
+        assert_eq!(shown(cx, handle, "result-notice"), None);
+    }
+
+    /// 결과가 끝나고 파일을 끝내기 전에 창을 닫아도 쓰던 `.part`를 남기지 않는다. 서버 쪽 실행이 없어 창은
+    /// 기다리지 않고 닫힌다.
+    #[gpui_kit::test]
+    fn closing_while_export_finishes_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        assert!(part_path(&path).exists());
+
+        request_close(cx, handle);
+
+        assert!(!part_path(&path).exists());
+    }
+
+    /// 끝에 바꿀 수 없는 파일(엑셀이 열어 둔 파일, 읽기 전용)을 고르면 남은 행을 받기 전에 알린다. 열린
+    /// 결과는 그대로 남아 다시 내보낼 수 있다(최종 검토 3번).
+    #[gpui_kit::test]
+    fn export_to_unwritable_file_keeps_result_open(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, "옛 내용").unwrap();
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+
+        export_to(cx, handle, &path);
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice").is_some()
+                || !matches!(
+                    query_state(cx, &view),
+                    QueryState::Streaming { .. } | QueryState::Exporting { .. }
+                )
+        });
+        let notice = shown(cx, handle, "result-notice").unwrap_or_default();
+        let after = query_state(cx, &view);
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::set_permissions(&path, writable).unwrap();
+
+        assert!(notice.starts_with("CSV를 쓰지 못했다: "), "{notice}");
+        assert!(
+            matches!(after, QueryState::Streaming { more: true, .. }),
+            "{after:?}"
+        );
+        assert_eq!(content, "옛 내용");
+        assert!(!part_path(&path).exists());
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]
