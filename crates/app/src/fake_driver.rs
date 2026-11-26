@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
 //! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
+//! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
@@ -55,6 +56,10 @@ pub struct FakeState {
     pub cancel_delay: Mutex<Duration>,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
+    /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
+    pub chunk_requests: AtomicUsize,
+    /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
+    pub release: Notify,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -173,9 +178,12 @@ impl Connection for FakeConnection {
             self.state.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        let (rows, delay) = match sql.strip_prefix("fake slow rows ") {
-            Some(rows) => (Some(rows), Some(SLOW_CHUNK_DELAY)),
-            None => (sql.strip_prefix("fake rows "), None),
+        let (rows, delay, held) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
+            (Some(rows), Some(SLOW_CHUNK_DELAY), false)
+        } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
+            (Some(rows), None, true)
+        } else {
+            (sql.strip_prefix("fake rows "), None, false)
         };
         if let Some(rows) = rows {
             let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
@@ -190,6 +198,7 @@ impl Connection for FakeConnection {
                 next: 0,
                 total,
                 delay,
+                held,
                 lazy_end,
                 end_read: false,
                 state: Arc::clone(&self.state),
@@ -274,6 +283,8 @@ struct FakeStream {
     next: usize,
     total: usize,
     delay: Option<Duration>,
+    /// 첫 묶음 뒤의 묶음을 `FakeState.release`까지 붙잡는지(`fake held rows N`).
+    held: bool,
     /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
     lazy_end: bool,
     /// `next_chunk`가 끝(`None`)을 돌려줬는지.
@@ -289,6 +300,7 @@ impl ResultStream for FakeStream {
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
+        self.state.chunk_requests.fetch_add(1, Ordering::SeqCst);
         let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
         let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
@@ -297,6 +309,9 @@ impl ResultStream for FakeStream {
         }
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
+        }
+        if self.held && self.next > 0 {
+            self.state.release.notified().await;
         }
         self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
         let chunk = fake_chunk(self.next, rows);

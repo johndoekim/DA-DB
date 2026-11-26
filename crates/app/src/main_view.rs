@@ -2637,6 +2637,161 @@ mod tests {
         assert_eq!(row_count(cx, &view), 2 * CHUNK_ROWS);
     }
 
+    /// 마지막 결과 표를 `row`행으로 스크롤하고 프레임을 두 번 그린다(GPUI Kit이 끝에 가까운지 본다).
+    fn scroll_live_to(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        row: usize,
+    ) {
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        cx.update_window(handle, |_, window, cx| {
+            table.update(cx, |table, cx| table.scroll_to_row(row, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // GPUI Kit은 load_more를 작업으로 부른다.
+        cx.run_until_parked();
+    }
+
+    /// 열 머리글의 정렬 아이콘을 누른다. GPUI Kit은 내림차순 → 오름차순 → 원래 순서로 돈다.
+    fn click_sort(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("icon-sort", col), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn live_cell(
+        cx: &mut TestAppContext,
+        view: &Entity<MainView>,
+        row: usize,
+        col: usize,
+    ) -> Option<String> {
+        cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).table().clone();
+            table.read(cx).delegate().display_cell(row, col)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn sorting_partial_result_stops_fetching_until_unsorted(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+
+        click_sort(cx, handle, 0);
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1000"));
+        scroll_live_to(cx, handle, &view, 900);
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("받은 1,000행만 정렬했다. 원래 순서로 돌리면 이어 받는다")
+        );
+
+        click_sort(cx, handle, 0); // 오름차순
+        click_sort(cx, handle, 0); // 원래 순서
+        assert!(!exists(cx, handle, "tab-status"));
+        scroll_live_to(cx, handle, &view, 900);
+        settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
+    }
+
+    #[gpui_kit::test]
+    fn chunk_requested_before_sort_is_merged(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 5000");
+        scroll_live_to(cx, handle, &view, 600);
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Streaming { fetching: true, .. }
+        ));
+
+        click_sort(cx, handle, 0);
+        state.release.notify_one();
+
+        settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("2000"));
+        assert_eq!(live_cell(cx, &view, 1_999, 0).as_deref(), Some("1"));
+    }
+
+    #[gpui_kit::test]
+    fn new_run_clears_sort_and_column_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_sort(cx, handle, 0);
+        cx.update_window(handle, |_, window, cx| {
+            window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_ne!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+        assert_eq!(live_cell(cx, &view, 9, 0).as_deref(), Some("10"));
+        let header = cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).table().clone();
+            table
+                .read(cx)
+                .delegate()
+                .column_info(0)
+                .map(|info| info.name.to_string())
+        });
+        assert_eq!(header.as_deref(), Some("id"));
+    }
+
+    /// #7 M-3: 열 너비를 끄는 동안(마우스를 놓기 전에도) 셀 글자가 새 너비만큼 늘어난다.
+    #[gpui_kit::test]
+    fn dragging_column_border_updates_text_before_release(cx: &mut TestAppContext) {
+        /// 메모 열. 200px이라 34자까지 만든다.
+        const MEMO: usize = 15;
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        // 메모 열이 보이게 옆으로 스크롤한다.
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let bounds = cx
+            .update_window(handle, |_, window, cx| {
+                table.update(cx, |table, cx| table.scroll_to_col(MEMO, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find(("col-header", MEMO)).bounds()
+            })
+            .unwrap();
+        assert_eq!(live_cell(cx, &view, 0, MEMO).unwrap().chars().count(), 35);
+        let border = gpui_kit::point(bounds.right() - px(1.), bounds.center().y);
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+
+        vcx.simulate_mouse_down(
+            border,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        for moved in [100., 200., 300., 400.] {
+            vcx.simulate_mouse_move(
+                border + gpui_kit::point(px(moved), px(0.)),
+                Some(gpui_kit::MouseButton::Left),
+                gpui_kit::Modifiers::none(),
+            );
+        }
+        vcx.update(gpui_kit::test::TestWindowExt::render_frame);
+        vcx.run_until_parked();
+        vcx.update(gpui_kit::test::TestWindowExt::render_frame);
+
+        let memo = live_cell(&mut vcx, &view, 0, MEMO).unwrap();
+        assert!(memo.chars().count() > 60, "{}", memo.chars().count());
+        vcx.simulate_mouse_up(
+            border + gpui_kit::point(px(400.), px(0.)),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+    }
+
     #[gpui_kit::test]
     fn small_result_is_done_at_once(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
@@ -2763,21 +2918,20 @@ mod tests {
         let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
+        let name_ko = live_cell(cx, &view, 0, 1);
+
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
             window.render_frame(cx);
 
-            // 열 옮기기를 허용하면 머리글만 옮겨지고 셀은 원래 순서로 그려진다.
-            let first_header = window.find(("col-header", 0usize));
-            assert_eq!(first_header.label(), Some("id"));
-            let table = view.read(cx).results.read(cx).table().clone();
-            assert_eq!(
-                table.read(cx).delegate().display_cell(0, 0).as_deref(),
-                Some("1")
-            );
+            // 열을 옮기면 머리글과 셀이 함께 옮겨 간다.
+            assert_eq!(window.find(("col-header", 0usize)).label(), Some("name_ko"));
+            assert_eq!(window.find(("col-header", 2usize)).label(), Some("id"));
         })
         .unwrap();
+        assert_eq!(live_cell(cx, &view, 0, 0), name_ko);
+        assert_eq!(live_cell(cx, &view, 0, 2).as_deref(), Some("1"));
     }
 
     #[gpui_kit::test]

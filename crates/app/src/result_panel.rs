@@ -9,11 +9,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_core::{ColumnInfo, ColumnKind, ResultChunk, ResultRows, Value};
+use dadb_core::{ColumnInfo, ColumnKind, ResultChunk, ResultRows, SortDirection, Value};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -25,7 +25,7 @@ use gpui_kit::{
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, EARLIER_TABS, Elapsed, Progress, QueryState, dropped_text, earlier_tab_text,
-    tab_label,
+    partial_sort_text, tab_label,
 };
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 
@@ -60,7 +60,13 @@ const TICK: Duration = Duration::from_secs(1);
 /// `DataTable`에 결과 저장소를 잇는 delegate.
 pub struct ResultTableDelegate {
     rows: ResultRows,
-    /// 열마다 셀에 만들 최대 글자 수. 열 너비에서 정한다.
+    /// 보이는 행 → 받은 행 번호. 정렬하지 않았으면 `None`(받은 순서)이다. 값을 옮기지 않으려고 둔다.
+    row_order: Option<Vec<u32>>,
+    /// 보이는 열 → 결과 열 번호. 열을 옮기면 바뀐다.
+    col_order: Vec<usize>,
+    /// 정렬한 결과 열과 방향.
+    sort: Option<(usize, SortDirection)>,
+    /// 보이는 열마다 셀에 만들 최대 글자 수. 열 너비에서 정한다.
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
@@ -85,6 +91,9 @@ impl ResultTableDelegate {
     fn new() -> Self {
         Self {
             rows: ResultRows::new(Arc::from([])),
+            row_order: None,
+            col_order: Vec::new(),
+            sort: None,
             char_limits: Vec::new(),
             converted_cells: 0,
             zone: pc_time_zone(),
@@ -107,21 +116,89 @@ impl ResultTableDelegate {
         }
     }
 
-    /// 새 결과로 바꾼다. 열마다 처음 너비로 글자 수를 정한다.
+    /// 새 결과로 바꾼다. 열마다 처음 너비로 글자 수를 정하고, 정렬과 열 순서를 처음으로 돌린다.
     pub fn set_rows(&mut self, rows: ResultRows) {
         self.char_limits = rows
             .columns()
             .iter()
             .map(|info| chars_for_width(px(column_width(info.kind))))
             .collect();
+        self.col_order = (0..rows.columns().len()).collect();
+        self.row_order = None;
+        self.sort = None;
         self.rows = rows;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
     }
 
-    /// 사용자가 열 너비를 바꾸면 그 너비에 맞춰 글자 수를 다시 정한다.
-    pub fn set_column_widths(&mut self, widths: &[Pixels]) {
-        self.char_limits = widths.iter().map(|&width| chars_for_width(width)).collect();
+    /// 보이는 열의 너비(보이는 순서)로 셀 글자 수를 다시 정한다. 바뀌었으면 `true`. 열 수가 다르면(표가
+    /// 열 정의를 아직 다시 만들지 않음) 아무것도 하지 않는다.
+    pub fn sync_widths(&mut self, widths: &[Pixels]) -> bool {
+        if widths.len() != self.char_limits.len() {
+            return false;
+        }
+        let limits: Vec<usize> = widths.iter().map(|&width| chars_for_width(width)).collect();
+        if limits == self.char_limits {
+            return false;
+        }
+        self.char_limits = limits;
+        true
+    }
+
+    /// 보이는 `col_ix`열을 `to_ix` 자리로 옮긴다. 글자 수도 함께 옮긴다.
+    pub fn reorder_column(&mut self, col_ix: usize, to_ix: usize) {
+        let len = self.col_order.len();
+        if col_ix >= len || to_ix >= len || self.char_limits.len() != len {
+            return;
+        }
+        let col = self.col_order.remove(col_ix);
+        self.col_order.insert(to_ix, col);
+        let limit = self.char_limits.remove(col_ix);
+        self.char_limits.insert(to_ix, limit);
+    }
+
+    /// 보이는 `col_ix`열로 정렬하거나(`Ascending`, `Descending`) 받은 순서로 돌린다(`Default`).
+    pub fn apply_sort(&mut self, col_ix: usize, sort: ColumnSort) {
+        let direction = match sort {
+            ColumnSort::Ascending => SortDirection::Ascending,
+            ColumnSort::Descending => SortDirection::Descending,
+            ColumnSort::Default => {
+                self.sort = None;
+                self.row_order = None;
+                return;
+            }
+        };
+        if let Some(&col) = self.col_order.get(col_ix) {
+            self.sort = Some((col, direction));
+            self.resort();
+        }
+    }
+
+    /// 정렬한 상태면 받은 행 전체로 행 순서를 다시 만든다. 정렬 뒤에 묶음이 붙었을 때 부른다.
+    fn resort(&mut self) {
+        if let Some((col, direction)) = self.sort {
+            self.row_order = Some(self.rows.sorted_order(col, direction));
+        }
+    }
+
+    /// 더 받을 행이 남은 결과를 받은 행만 정렬했는지.
+    fn sorted_partially(&self) -> bool {
+        self.sort.is_some() && matches!(self.state, QueryState::Streaming { more: true, .. })
+    }
+
+    /// 보이는 `col_ix`열의 열 정보.
+    #[cfg(test)]
+    pub fn column_info(&self, col_ix: usize) -> Option<&ColumnInfo> {
+        self.rows.columns().get(*self.col_order.get(col_ix)?)
+    }
+
+    /// 보이는 `row`행 `col`열의 값.
+    fn value_at(&self, row: usize, col: usize) -> Option<&Value> {
+        let row = match &self.row_order {
+            Some(order) => *order.get(row)? as usize,
+            None => row,
+        };
+        self.rows.cell(row, *self.col_order.get(col)?)
     }
 
     /// 셀 값을 문자열로 바꾼 횟수.
@@ -156,16 +233,19 @@ impl ResultTableDelegate {
         }
     }
 
-    /// `row`행 `col`열 셀에 보여 줄 문자열. 범위 밖이면 `None`.
-    pub fn display_cell(&self, row: usize, col: usize) -> Option<String> {
-        let max_chars = self
-            .char_limits
+    /// 보이는 `col`열의 셀에 만들 최대 글자 수.
+    fn char_limit(&self, col: usize) -> usize {
+        self.char_limits
             .get(col)
             .copied()
-            .unwrap_or(CELL_TEXT_MAX_CHARS);
-        self.rows
-            .cell(row, col)
-            .map(|value| value.display_text(max_chars, &self.zone))
+            .unwrap_or(CELL_TEXT_MAX_CHARS)
+    }
+
+    /// 보이는 `row`행 `col`열 셀에 보여 줄 문자열. 범위 밖이면 `None`.
+    #[cfg(test)]
+    pub fn display_cell(&self, row: usize, col: usize) -> Option<String> {
+        self.value_at(row, col)
+            .map(|value| value.display_text(self.char_limit(col), &self.zone))
     }
 }
 
@@ -226,13 +306,39 @@ impl TableDelegate for ResultTableDelegate {
         self.rows.row_count()
     }
 
+    /// 보이는 `col_ix`열의 정의. 키는 결과 열 번호라 열을 옮겨도 같다.
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        let Some(info) = self.rows.columns().get(col_ix) else {
+        let Some((col, info)) = self
+            .col_order
+            .get(col_ix)
+            .and_then(|&col| Some((col, self.rows.columns().get(col)?)))
+        else {
             return Column::new(format!("col-{col_ix}"), "");
         };
-        Column::new(format!("col-{col_ix}"), info.name.to_string())
+        Column::new(format!("col-{col}"), info.name.to_string())
             .width(px(column_width(info.kind)))
             .when(is_numeric(info.kind), Column::text_right)
+            .sortable()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        self.apply_sort(col_ix, sort);
+    }
+
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        self.reorder_column(col_ix, to_ix);
     }
 
     /// 행에 말줄임 글자 스타일을 준다. 셀은 이 스타일을 물려받으므로 셀마다 감싸는 요소를 만들지 않는다.
@@ -252,8 +358,13 @@ impl TableDelegate for ResultTableDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let is_null = matches!(self.rows.cell(row_ix, col_ix), Some(Value::Null));
-        let text = self.display_cell(row_ix, col_ix).unwrap_or_default();
+        // 셀은 한 번만 찾는다(정렬·열 순서를 거친다).
+        let max_chars = self.char_limit(col_ix);
+        let value = self.value_at(row_ix, col_ix);
+        let is_null = matches!(value, Some(Value::Null));
+        let text = value
+            .map(|value| value.display_text(max_chars, &self.zone))
+            .unwrap_or_default();
         self.converted_cells += 1;
         // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
         let cell: AnyElement = if is_null {
@@ -267,8 +378,9 @@ impl TableDelegate for ResultTableDelegate {
         cell
     }
 
+    /// 정렬한 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리기 때문이다.
     fn has_more(&self, _: &App) -> bool {
-        self.mode == FetchMode::OnScroll && self.state.wants_more()
+        self.mode == FetchMode::OnScroll && self.sort.is_none() && self.state.wants_more()
     }
 
     fn load_more_threshold(&self) -> usize {
@@ -331,21 +443,32 @@ fn new_table(
     window: &mut Window,
     cx: &mut Context<ResultPanel>,
 ) -> (Entity<TableState<ResultTableDelegate>>, Vec<Subscription>) {
-    // 열 옮기기는 GPUI Kit이 머리글만 옮기고 셀은 delegate가 원래 순서로 그려 어긋난다.
-    // 열 옮기기는 Phase 1 기능이라 그때 delegate에 열 순서를 두고 켠다.
-    let table =
-        cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx).col_movable(false));
-    let widths = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
-        if let TableEvent::ColumnWidthsChanged(widths) = event {
-            table.update(cx, |table, cx| {
-                table.delegate_mut().set_column_widths(widths);
-                cx.notify();
-            });
+    // 열 옮기기: GPUI Kit은 머리글을 옮기고 delegate의 `move_column`을 부른다. delegate가 열 순서를 들고
+    // 셀을 그 순서로 그린다.
+    let table = cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx));
+    // 표가 바뀔 때마다(끄는 중의 열 너비 포함) 다시 그린다. 다음 묶음 요청(load_more)도 표 안에서 상태를
+    // 바꾸므로 상태 줄을 다시 그려야 한다.
+    let redraw = cx.observe(&table, |_, table, cx| {
+        sync_column_widths(&table, cx);
+        cx.notify();
+    });
+    (table, vec![redraw])
+}
+
+/// 표의 지금 열 너비로 셀 글자 수를 맞춘다. `ColumnWidthsChanged`는 마우스를 놓을 때만 오지만,
+/// `col_width`는 끄는 동안의 너비를 준다. 바뀌었을 때만 표를 다시 그리게 해 되풀이되지 않는다.
+fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut App) {
+    let widths: Vec<Pixels> = {
+        let state = table.read(cx);
+        (0..state.delegate().col_order.len())
+            .filter_map(|ix| state.col_width(ix))
+            .collect()
+    };
+    table.update(cx, |table, cx| {
+        if table.delegate_mut().sync_widths(&widths) {
+            cx.notify();
         }
     });
-    // 다음 묶음 요청(load_more)은 표 안에서 상태를 바꾸므로, 표가 바뀌면 상태 줄도 다시 그린다.
-    let redraw = cx.observe(&table, |_, _, cx| cx.notify());
-    (table, vec![widths, redraw])
 }
 
 impl ResultPanel {
@@ -552,8 +675,12 @@ impl ResultPanel {
                             message: "결과 묶음의 열 수가 열 정보와 다릅니다".to_owned(),
                             position: None,
                         };
-                    } else if delegate.mode == FetchMode::All {
-                        delegate.request_more();
+                    } else {
+                        // 정렬하기 전에 요청해 둔 묶음이 정렬한 뒤에 오면 붙이고 다시 정렬한다.
+                        delegate.resort();
+                        if delegate.mode == FetchMode::All {
+                            delegate.request_more();
+                        }
                     }
                 }
                 SessionEvent::Columns { .. }
@@ -717,10 +844,19 @@ impl Render for ResultPanel {
             status
         };
         let can_cancel = delegate.state.can_cancel();
-        let tab_status = self.shown_earlier().map(|tab| {
-            let rows = &tab.table.read(cx).delegate().rows;
-            earlier_tab_text(rows.row_count(), rows.columns().len(), tab.truncated)
-        });
+        let tab_status = match self.shown_earlier() {
+            Some(tab) => {
+                let rows = &tab.table.read(cx).delegate().rows;
+                Some(earlier_tab_text(
+                    rows.row_count(),
+                    rows.columns().len(),
+                    tab.truncated,
+                ))
+            }
+            None => delegate
+                .sorted_partially()
+                .then(|| partial_sort_text(delegate.rows.row_count())),
+        };
         let labels = self.tab_labels(cx);
         let selected = match self.shown {
             ShownTab::Earlier(ix) => ix,
@@ -777,6 +913,7 @@ impl Render for ResultPanel {
 #[cfg(test)]
 mod tests {
     use dadb_core::ResultRows;
+    use gpui_kit::component::table::ColumnSort;
     use gpui_kit::px;
 
     use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width};
@@ -815,9 +952,145 @@ mod tests {
         let mut delegate = loaded_delegate();
         let widths = vec![px(1_200.); fake_columns().len()];
 
-        delegate.set_column_widths(&widths);
+        delegate.sync_widths(&widths);
 
         let memo = delegate.display_cell(0, MEMO).unwrap();
         assert_eq!(memo.chars().count(), CELL_TEXT_MAX_CHARS + 1);
+    }
+
+    /// 처음 열 너비(값 종류로 정한 것). 열 순서는 결과 순서다.
+    fn first_widths() -> Vec<gpui_kit::Pixels> {
+        fake_columns()
+            .iter()
+            .map(|info| px(super::column_width(info.kind)))
+            .collect()
+    }
+
+    #[test]
+    fn sort_maps_rows_and_restores() {
+        let mut delegate = loaded_delegate();
+
+        delegate.apply_sort(0, ColumnSort::Descending);
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("10"));
+        assert_eq!(delegate.display_cell(9, 0).as_deref(), Some("1"));
+
+        delegate.apply_sort(0, ColumnSort::Ascending);
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("1"));
+
+        delegate.apply_sort(0, ColumnSort::Descending);
+        delegate.apply_sort(0, ColumnSort::Default);
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("1"));
+        assert_eq!(delegate.display_cell(9, 0).as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn moved_column_draws_its_cells() {
+        let mut delegate = loaded_delegate();
+        let before: Vec<_> = (0..3).map(|col| delegate.display_cell(0, col)).collect();
+
+        delegate.reorder_column(0, 2);
+
+        assert_eq!(&*delegate.column_info(2).unwrap().name, "id");
+        assert_eq!(&*delegate.column_info(0).unwrap().name, "name_ko");
+        assert_eq!(delegate.display_cell(0, 0), before[1]);
+        assert_eq!(delegate.display_cell(0, 1), before[2]);
+        assert_eq!(delegate.display_cell(0, 2), before[0]);
+    }
+
+    #[test]
+    fn sort_and_widths_follow_moved_column() {
+        let mut delegate = loaded_delegate();
+        delegate.reorder_column(0, 2);
+
+        delegate.apply_sort(2, ColumnSort::Descending);
+        assert_eq!(delegate.display_cell(0, 2).as_deref(), Some("10"));
+
+        // 메모 열(200px, 34자)을 맨 앞으로 옮기면 글자 수도 함께 옮겨 간다.
+        let mut delegate = loaded_delegate();
+        delegate.reorder_column(MEMO, 0);
+        assert_eq!(delegate.display_cell(0, 0).unwrap().chars().count(), 35);
+
+        // 열 너비는 보이는 순서로 온다: 메모, 그다음 원래 0~14열, 16~19열.
+        let mut widths = first_widths();
+        let memo_width = widths.remove(MEMO);
+        widths.insert(0, memo_width);
+        widths[0] = px(1_200.);
+        assert!(delegate.sync_widths(&widths));
+        assert_eq!(
+            delegate.display_cell(0, 0).unwrap().chars().count(),
+            CELL_TEXT_MAX_CHARS + 1
+        );
+        // 원래 0열(id)의 글자 수는 그대로다.
+        assert_eq!(delegate.display_cell(0, 1).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn sync_widths_reports_change_once() {
+        let mut delegate = loaded_delegate();
+        let mut widths = first_widths();
+
+        assert!(!delegate.sync_widths(&widths));
+        widths[MEMO] = px(600.);
+        assert!(delegate.sync_widths(&widths));
+        assert!(!delegate.sync_widths(&widths));
+    }
+
+    /// #9 M-6: 다음 묶음을 요청해 둔 동안(`fetching`) 다시 요청해도 세션에 보내지 않는다.
+    ///
+    /// 화면 테스트로는 시험할 수 없다. 이 조건이 깨지면 표가 그릴 때마다 요청하고 다시 그리기를 되풀이해
+    /// 테스트가 실패하지 않고 멈춘다.
+    #[tokio::test]
+    async fn request_while_fetching_sends_nothing() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
+
+        use crate::fake_driver::FakeDriver;
+        use crate::query_state::{CHUNK, EARLIER_TABS, QueryState};
+        use crate::session::{RunId, SessionEvent, SessionOptions, connect};
+
+        const RUN: RunId = RunId(1);
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let config = ConnectionConfig {
+            host: "localhost".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: Password::new("pw"),
+            database: "postgres".into(),
+            tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
+        };
+        let (session, mut events) = connect(Arc::new(driver), config, SessionOptions::default())
+            .await
+            .unwrap();
+        session
+            .handle()
+            .execute(RUN, vec!["fake held rows 5000".into()], CHUNK, EARLIER_TABS);
+        while !matches!(events.recv().await, Some(SessionEvent::Chunk { .. })) {}
+        let mut delegate = ResultTableDelegate::new();
+        delegate.session = Some(session.handle());
+        delegate.state = QueryState::Streaming {
+            run: RUN,
+            received: 1_000,
+            more: true,
+            fetching: false,
+        };
+
+        for _ in 0..3 {
+            delegate.request_more();
+        }
+        // 다음 묶음은 붙잡혀 있다. 놓아준 뒤 세션이 줄 서 있던 요청이 있으면 또 받는다.
+        state.release.notify_one();
+        while !matches!(events.recv().await, Some(SessionEvent::Chunk { .. })) {}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(matches!(
+            delegate.state,
+            QueryState::Streaming { fetching: true, .. }
+        ));
+        assert_eq!(state.chunk_requests.load(Ordering::SeqCst), 2);
     }
 }

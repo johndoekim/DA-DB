@@ -385,4 +385,69 @@ mod tests {
         assert_eq!(rows.row_count(), 0);
         assert_eq!(rows.cell(0, 0), None);
     }
+
+    /// 10만 행(1,000행 묶음 100개)을 열 종류마다 정렬하는 시간. 수행계획서 4.6절: 한 프레임(16.7 ms)을
+    /// 넘으면 백그라운드 정렬을 제안한다.
+    /// `cargo test -p dadb-core --release -- --ignored sort_100k_rows_time --nocapture`
+    #[test]
+    #[ignore = "측정용: 10만 행 정렬 시간(release로 돌린다)"]
+    fn sort_100k_rows_time() {
+        use std::time::Instant;
+
+        use super::SortDirection;
+
+        const NAMES: [&str; 8] = [
+            "김민준",
+            "이서연",
+            "박도윤",
+            "최하은",
+            "정지호",
+            "강수아",
+            "조예준",
+            "윤지우",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let columns: Arc<[ColumnInfo]> = Arc::from([
+            ColumnInfo::new("id", "int8", ColumnKind::Int),
+            ColumnInfo::new("name", "text", ColumnKind::Text),
+            ColumnInfo::new("price", "numeric", ColumnKind::Decimal),
+        ]);
+        let mut rows = ResultRows::new(columns);
+        for _ in 0..100 {
+            let mut values = Vec::with_capacity(3_000);
+            for _ in 0..1_000 {
+                let n = next();
+                values.push(Value::Int(i64::try_from(n % 1_000_000).unwrap()));
+                values.push(Value::Text(
+                    format!("{}{}", NAMES[usize::try_from(n % 8).unwrap()], n % 10_000).into(),
+                ));
+                values.push(Value::Decimal(
+                    format!("{}.{:02}", n % 100_000, (n >> 20) % 100).into(),
+                ));
+            }
+            rows.push_chunk(ResultChunk::new(3, values).unwrap())
+                .unwrap();
+        }
+
+        for (col, name) in [(0, "정수"), (1, "글자"), (2, "numeric")] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                let order = rows.sorted_order(col, SortDirection::Descending);
+                times.push(start.elapsed());
+                assert_eq!(order.len(), 100_000);
+            }
+            times.sort();
+            println!(
+                "{name} 열 10만 행 정렬: 중앙값 {:?}, 최대 {:?}",
+                times[2], times[4]
+            );
+        }
+    }
 }

@@ -61,6 +61,14 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
     }
 }
 
+/// 더 받을 행이 남은 결과를 받은 행만 정렬했을 때의 안내 문구.
+pub fn partial_sort_text(received: usize) -> String {
+    format!(
+        "받은 {}행만 정렬했다. 원래 순서로 돌리면 이어 받는다",
+        with_commas(received)
+    )
+}
+
 /// 탭 상한을 넘어 버린 앞 결과가 있으면 상태 줄 뒤에 붙일 문구.
 pub fn dropped_text(dropped: usize) -> Option<String> {
     (dropped > 0).then(|| {
