@@ -61,6 +61,26 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
     }
 }
 
+/// 복사한 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copied {
+    Cell,
+    Row,
+    Column { rows: usize },
+}
+
+/// 복사한 뒤의 알림 문구.
+pub fn copied_text(copied: Copied) -> String {
+    match copied {
+        Copied::Cell => "셀을 복사했다".to_owned(),
+        Copied::Row => "행을 복사했다".to_owned(),
+        Copied::Column { rows } => format!("열을 복사했다({}행)", with_commas(rows)),
+    }
+}
+
+/// 고른 것 없이 복사하려 했을 때의 알림 문구.
+pub const NOTHING_TO_COPY_TEXT: &str = "복사할 셀, 행, 열을 먼저 고른다";
+
 /// 정렬 작업이 도는 동안의 안내 문구.
 pub const SORTING_TEXT: &str = "정렬 중…";
 

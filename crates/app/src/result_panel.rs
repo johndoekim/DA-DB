@@ -9,25 +9,45 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_core::{ColumnInfo, ColumnKind, ResultChunk, ResultRows, SortDirection, Value};
+use dadb_core::{
+    ColumnInfo, ColumnKind, ResultChunk, ResultRows, SortDirection, TextTable, UtcOffsetSource,
+    Value, write_field, write_name,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
+};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Stateful, Styled as _, Subscription, Task,
-    Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity,
+    EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, Styled as _, Subscription,
+    Task, Window, anchored, deferred, div, px,
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, EARLIER_TABS, Elapsed, Progress, QueryState, SORTING_TEXT, dropped_text,
-    earlier_tab_text, partial_sort_text, tab_label,
+    CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, Elapsed, NOTHING_TO_COPY_TEXT, Progress, QueryState,
+    SORTING_TEXT, copied_text, dropped_text, earlier_tab_text, partial_sort_text, tab_label,
 };
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
+use crate::sql_editor::RunRequested;
+
+gpui_kit::actions!(
+    result_panel,
+    [
+        /// 결과 표에서 Ctrl+Enter: 에디터의 커서·선택 영역으로 실행한다.
+        RunFromResults,
+        /// 고른 셀·행·열을 복사한다.
+        CopySelection,
+        /// 고른 셀·행·열을 열 이름과 함께 복사한다.
+        CopyWithHeaders,
+    ]
+);
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 pub const CELL_TEXT_MAX_CHARS: usize = 200;
@@ -258,8 +278,66 @@ impl ResultTableDelegate {
         self.sort.is_some() && matches!(self.state, QueryState::Streaming { more: true, .. })
     }
 
+    /// 고른 것(보이는 번호)을 복사할 글자로 만든다. 값은 자르지 않은 전체 값이다. 행과 열은 칸을 탭 구분
+    /// 규칙으로 감싸고, 행은 보이는 열 순서, 열은 보이는 행 순서(정렬 포함)다. 끝에 줄 끝을 붙이지 않는다.
+    /// 고른 것이 없거나 범위 밖이면 `None`.
+    fn copy_text(&self, selection: TableSelection, headers: bool) -> Option<(String, Copied)> {
+        let table = TextTable::Tsv;
+        let zone: &dyn UtcOffsetSource = &self.zone;
+        let mut out = String::new();
+        match selection {
+            TableSelection::None => None,
+            TableSelection::Cell(row, col) => {
+                let value = self.value_at(row, col)?;
+                if headers {
+                    out.push_str(&self.column_info(col)?.name);
+                    out.push('\n');
+                }
+                value.write_plain(&mut out, zone);
+                Some((out, Copied::Cell))
+            }
+            TableSelection::Row(row) => {
+                if headers {
+                    self.write_names(&mut out, table);
+                    out.push_str(table.line_end());
+                }
+                for col in 0..self.col_order.len() {
+                    if col > 0 {
+                        out.push(table.separator());
+                    }
+                    write_field(&mut out, self.value_at(row, col)?, table, zone);
+                }
+                Some((out, Copied::Row))
+            }
+            TableSelection::Column(col) => {
+                if headers {
+                    write_name(&mut out, &self.column_info(col)?.name, table);
+                }
+                let rows = self.rows.row_count();
+                for row in 0..rows {
+                    if row > 0 || headers {
+                        out.push_str(table.line_end());
+                    }
+                    write_field(&mut out, self.value_at(row, col)?, table, zone);
+                }
+                Some((out, Copied::Column { rows }))
+            }
+        }
+    }
+
+    /// 보이는 열 순서로 열 이름 줄을 쓴다(줄 끝은 붙이지 않는다).
+    fn write_names(&self, out: &mut String, table: TextTable) {
+        for col in 0..self.col_order.len() {
+            if col > 0 {
+                out.push(table.separator());
+            }
+            if let Some(info) = self.column_info(col) {
+                write_name(out, &info.name, table);
+            }
+        }
+    }
+
     /// 보이는 `col_ix`열의 열 정보.
-    #[cfg(test)]
     pub fn column_info(&self, col_ix: usize) -> Option<&ColumnInfo> {
         self.rows.columns().get(*self.col_order.get(col_ix)?)
     }
@@ -476,6 +554,16 @@ impl TableDelegate for ResultTableDelegate {
         self.request_more();
         cx.notify();
     }
+
+    /// 화면 낭독기가 읽을 셀 글자. 화면에 그린 글자와 같다(NULL은 "NULL"). GPUI Kit은 보조 기술이 연결되어
+    /// 있을 때만 부르므로 평소 스크롤 비용은 늘지 않는다.
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        self.value_at(row_ix, col_ix).map(|value| {
+            value
+                .display_text(self.char_limit(col_ix), &self.zone)
+                .into()
+        })
+    }
 }
 
 /// 결과를 받는 방식.
@@ -520,24 +608,71 @@ pub struct ResultPanel {
     ticker: Option<Task<()>>,
     /// 창을 닫으려고 취소를 보내는 중이다.
     closing: bool,
+    /// 복사 같은 동작의 결과 알림. 새로 실행하면 지운다.
+    notice: Option<SharedString>,
+    /// 열려 있는 우클릭 메뉴.
+    menu: Option<OpenMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// 결과 표 하나와, 그 표를 지켜보는 구독(열 너비, 다시 그리기)을 만든다.
+/// 셀을 우클릭해 연 메뉴. 닫히면(`DismissEvent`) 버린다.
+struct OpenMenu {
+    menu: Entity<PopupMenu>,
+    position: Point<Pixels>,
+    _dismiss: Subscription,
+}
+
+/// 결과 패널의 키 문맥. 결과 표와 탭 줄이 이 안에 있다.
+const KEY_CONTEXT: &str = "ResultPanel";
+
+/// 실행·복사 단축키. `secondary-`는 키맵 파일에서만 OS를 알아 풀리므로 직접 나눈다(GPUI Kit과 같다).
+#[cfg(target_os = "macos")]
+const RUN_KEY: &str = "cmd-enter";
+#[cfg(target_os = "macos")]
+const COPY_KEY: &str = "cmd-c";
+#[cfg(not(target_os = "macos"))]
+const RUN_KEY: &str = "ctrl-enter";
+#[cfg(not(target_os = "macos"))]
+const COPY_KEY: &str = "ctrl-c";
+
+/// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(RUN_KEY, RunFromResults, Some(KEY_CONTEXT)),
+        KeyBinding::new(COPY_KEY, CopySelection, Some(KEY_CONTEXT)),
+    ]);
+}
+
+impl EventEmitter<RunRequested> for ResultPanel {}
+
+/// 결과 표 하나와, 그 표를 지켜보는 구독(열 너비, 다시 그리기, 우클릭)을 만든다.
 fn new_table(
     window: &mut Window,
     cx: &mut Context<ResultPanel>,
 ) -> (Entity<TableState<ResultTableDelegate>>, Vec<Subscription>) {
     // 열 옮기기: GPUI Kit은 머리글을 옮기고 delegate의 `move_column`을 부른다. delegate가 열 순서를 들고
-    // 셀을 그 순서로 그린다.
-    let table = cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx));
+    // 셀을 그 순서로 그린다. 셀 선택: 셀, 행(행 머리), 열(머리글)을 고를 수 있다.
+    let table =
+        cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx).cell_selectable(true));
     // 표가 바뀔 때마다(끄는 중의 열 너비 포함) 다시 그린다. 다음 묶음 요청(load_more)도 표 안에서 상태를
     // 바꾸므로 상태 줄을 다시 그려야 한다.
     let redraw = cx.observe(&table, |_, table, cx| {
         sync_column_widths(&table, cx);
         cx.notify();
     });
-    (table, vec![redraw])
+    // 셀 선택을 켜면 GPUI Kit은 셀 우클릭에 delegate의 메뉴를 부르지 않고 이벤트만 낸다. 그 셀을 고르고
+    // 메뉴를 직접 연다.
+    let right_click = cx.subscribe_in(
+        &table,
+        window,
+        |panel, table, event: &TableEvent, window, cx| {
+            if let TableEvent::RightClickedCell(row, col) = *event {
+                table.update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                panel.open_menu(window, cx);
+            }
+        },
+    );
+    (table, vec![redraw, right_click])
 }
 
 /// 표의 지금 열 너비로 셀 글자 수를 맞춘다. `ColumnWidthsChanged`는 마우스를 놓을 때만 오지만,
@@ -558,6 +693,7 @@ fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut 
 
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        bind_keys(cx);
         let (live, subscriptions) = new_table(window, cx);
         Self {
             live,
@@ -567,8 +703,45 @@ impl ResultPanel {
             labels: Vec::new(),
             ticker: None,
             closing: false,
+            notice: None,
+            menu: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// 보이는 탭에서 고른 것을 클립보드에 복사하고 알림을 남긴다. 글자는 들고 있지 않는다.
+    fn copy(&mut self, headers: bool, cx: &mut Context<Self>) {
+        let table = self.shown_table().read(cx);
+        let copied = table.delegate().copy_text(table.selection(), headers);
+        self.notice = Some(match copied {
+            Some((text, what)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copied_text(what).into()
+            }
+            None => NOTHING_TO_COPY_TEXT.into(),
+        });
+        cx.notify();
+    }
+
+    /// 고른 셀 위에 우클릭 메뉴를 연다. 메뉴의 동작은 보이는 표에 보내져 이 패널이 받는다.
+    fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.shown_table().read(cx).focus_handle(cx);
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.action_context(focus)
+                .menu("복사", Box::new(CopySelection))
+                .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        let dismiss = cx.subscribe_in(&menu, window, |panel, _, _: &DismissEvent, _, cx| {
+            panel.menu = None;
+            cx.notify();
+        });
+        self.menu = Some(OpenMenu {
+            menu,
+            position: window.mouse_position(),
+            _dismiss: dismiss,
+        });
+        cx.notify();
     }
 
     /// 새로 실행한다. 이전 실행이 아직 받는 중이면 먼저 취소하고 닫는다. 다 받지 않은 결과를 그냥
@@ -584,6 +757,8 @@ impl ResultPanel {
         self.earlier.clear();
         self.dropped = 0;
         self.shown = ShownTab::Live;
+        self.notice = None;
+        self.menu = None;
         self.labels = statements
             .iter()
             .enumerate()
@@ -902,10 +1077,13 @@ fn earlier_rows(columns: Arc<[ColumnInfo]>, chunk: Option<ResultChunk>) -> Resul
     rows
 }
 
-impl Render for ResultPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ResultPanel {
+    /// 상태 줄(`query-status`) 글자: 실행 전체의 상태, 넘친 결과.
+    fn status_text(&self, cx: &App) -> String {
+        if self.closing {
+            return "취소를 보내는 중…".to_owned();
+        }
         let delegate = self.live.read(cx).delegate();
-        // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let elapsed = match (delegate.took, delegate.started) {
             (Some(took), _) => Elapsed::Took(took),
             (None, Some(started)) if delegate.waiting() => Elapsed::Waiting(
@@ -915,42 +1093,48 @@ impl Render for ResultPanel {
             ),
             _ => Elapsed::Unknown,
         };
-        let status = if self.closing {
-            "취소를 보내는 중…".to_owned()
+        let mut status =
+            delegate
+                .state
+                .status_text(delegate.rows.columns().len(), delegate.progress, elapsed);
+        if let Some(dropped) = dropped_text(self.dropped) {
+            status.push_str(&dropped);
+        }
+        status
+    }
+
+    /// 탭 안내(`tab-status`) 글자: 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
+    fn tab_status_text(&self, cx: &App) -> Option<String> {
+        let tab_status = if let Some(tab) = self.shown_earlier() {
+            let rows = &tab.table.read(cx).delegate().rows;
+            Some(earlier_tab_text(
+                rows.row_count(),
+                rows.columns().len(),
+                tab.truncated,
+            ))
         } else {
-            let mut status = delegate.state.status_text(
-                delegate.rows.columns().len(),
-                delegate.progress,
-                elapsed,
-            );
-            if let Some(dropped) = dropped_text(self.dropped) {
-                status.push_str(&dropped);
-            }
-            status
-        };
-        let can_cancel = delegate.state.can_cancel();
-        let tab_status = match self.shown_earlier() {
-            Some(tab) => {
-                let rows = &tab.table.read(cx).delegate().rows;
-                Some(earlier_tab_text(
-                    rows.row_count(),
-                    rows.columns().len(),
-                    tab.truncated,
-                ))
-            }
-            None => delegate
+            let delegate = self.live.read(cx).delegate();
+            delegate
                 .sorted_partially()
-                .then(|| partial_sort_text(delegate.rows.row_count())),
+                .then(|| partial_sort_text(delegate.rows.row_count()))
         };
         // 보이는 표가 정렬 중이면 알린다. 그동안은 앞 행 순서가 보인다.
-        let tab_status = if self.shown_table().read(cx).delegate().sort_pending() {
-            Some(match tab_status {
-                Some(text) => format!("{text} · {SORTING_TEXT}"),
-                None => SORTING_TEXT.to_owned(),
-            })
-        } else {
-            tab_status
-        };
+        if !self.shown_table().read(cx).delegate().sort_pending() {
+            return tab_status;
+        }
+        Some(match tab_status {
+            Some(text) => format!("{text} · {SORTING_TEXT}"),
+            None => SORTING_TEXT.to_owned(),
+        })
+    }
+}
+
+impl Render for ResultPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
+        let status = self.status_text(cx);
+        let tab_status = self.tab_status_text(cx);
+        let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let labels = self.tab_labels(cx);
         let selected = match self.shown {
             ShownTab::Earlier(ix) => ix,
@@ -958,6 +1142,10 @@ impl Render for ResultPanel {
         };
         v_flex()
             .size_full()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
+            .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
             .child(
                 h_flex()
                     .px_2()
@@ -974,6 +1162,13 @@ impl Render for ResultPanel {
                         this.child(
                             Label::new(text)
                                 .id("tab-status")
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                    })
+                    .when_some(self.notice.clone(), |this, text| {
+                        this.child(
+                            Label::new(text)
+                                .id("result-notice")
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
@@ -999,8 +1194,23 @@ impl Render for ResultPanel {
                     .flex_1()
                     .min_h_0()
                     .when_some(TABLE_FONT, gpui_kit::Styled::font_family)
-                    .child(DataTable::new(self.shown_table()).stripe(true)),
+                    .child(
+                        DataTable::new(self.shown_table())
+                            .stripe(true)
+                            .accessibility_label("쿼리 결과"),
+                    ),
             )
+            .when_some(self.menu.as_ref(), |this, open| {
+                this.child(
+                    deferred(
+                        anchored()
+                            .position(open.position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(open.menu.clone()),
+                    )
+                    .with_priority(1),
+                )
+            })
     }
 }
 

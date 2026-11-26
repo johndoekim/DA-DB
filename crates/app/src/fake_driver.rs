@@ -11,6 +11,7 @@
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
+//! | `fake tricky` | 열 4개(`id`, `memo`, `amount`, `at`) 3행. 감싸야 하는 글자, 한글, NULL, `timestamptz`가 든다 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
@@ -29,9 +30,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ConnectError, Connection,
-    ConnectionConfig, Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError,
-    SqlDialect, TlsFailure, TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKind, ConnectError,
+    Connection, ConnectionConfig, Date, Driver, Execution, QueryError, ResultChunk, ResultStream,
+    ServerError, SqlDialect, Time, TimestampTz, TlsFailure, TlsMode, Transport, Value,
 };
 use tokio::sync::Notify;
 
@@ -212,6 +213,7 @@ impl Connection for FakeConnection {
             "fake update" => Ok(Execution::Command {
                 rows_affected: Some(3),
             }),
+            "fake tricky" => Ok(Execution::Rows(Box::new(TrickyStream::new()))),
             "fake error" => Err(QueryError::Server(server_error(
                 "42601",
                 "syntax error at or near \"fake\"",
@@ -321,6 +323,60 @@ impl ResultStream for FakeStream {
 
     fn finished(&self) -> bool {
         self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+}
+
+/// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
+struct TrickyStream {
+    columns: Arc<[ColumnInfo]>,
+    chunk: Option<ResultChunk>,
+}
+
+impl TrickyStream {
+    fn new() -> Self {
+        let at = TimestampTz::from_utc(
+            Date::from_ymd(2026, 11, 21).expect("있는 날짜다"),
+            Time::from_hms_micro(2, 2, 53, 0).expect("있는 시각이다"),
+        )
+        .expect("범위 안의 시각이다");
+        let values = vec![
+            Value::Int(1),
+            Value::Text("a,b \"q\"\t탭\n줄".into()),
+            Value::Decimal("1234.50".into()),
+            Value::TimestampTz(at),
+            Value::Int(2),
+            Value::Text("한글 값".into()),
+            Value::Null,
+            Value::Null,
+            Value::Int(3),
+            Value::Null,
+            Value::Decimal("-0.5".into()),
+            Value::TimestampTz(at),
+        ];
+        Self {
+            columns: Arc::from([
+                ColumnInfo::new("id", "int8", ColumnKind::Int),
+                ColumnInfo::new("memo", "text", ColumnKind::Text),
+                ColumnInfo::new("amount", "numeric", ColumnKind::Decimal),
+                ColumnInfo::new("at", "timestamptz", ColumnKind::TimestampTz),
+            ]),
+            chunk: Some(ResultChunk::new(4, values).expect("값 12개는 열 4개로 나누어떨어진다")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ResultStream for TrickyStream {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        &self.columns
+    }
+
+    async fn next_chunk(&mut self, _: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        Ok(self.chunk.take())
+    }
+
+    fn finished(&self) -> bool {
+        self.chunk.is_none()
     }
 }
 

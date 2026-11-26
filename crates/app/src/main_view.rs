@@ -140,17 +140,14 @@ impl MainView {
                 PanelEvent::Connect(id) => this.connect_saved(id, window, cx),
             },
         );
-        let run = cx.subscribe_in(
-            &editor,
-            window,
-            |this, editor, _: &RunRequested, window, cx| {
-                let (source, selection) = {
-                    let editor = editor.read(cx);
-                    (editor.text(cx).to_string(), editor.selection(cx))
-                };
-                this.request_run(source, selection, window, cx);
-            },
-        );
+        let run = cx.subscribe_in(&editor, window, |this, _, _: &RunRequested, window, cx| {
+            this.run_from_editor(window, cx);
+        });
+        // 결과 표에서 누른 Ctrl+Enter도 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
+        let run_from_results =
+            cx.subscribe_in(&results, window, |this, _, _: &RunRequested, window, cx| {
+                this.run_from_editor(window, cx);
+            });
         let mut probe_query = None;
         if let Some(path) = probes.cancel {
             crate::cancel_probe::start(path, results.clone(), window);
@@ -202,7 +199,7 @@ impl MainView {
             closing: false,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![panel_events, run, quit],
+            _subscriptions: vec![panel_events, run, run_from_results, quit],
         };
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
@@ -214,6 +211,15 @@ impl MainView {
             view.start_connect(config, driver, label, None, window, cx);
         }
         view
+    }
+
+    /// 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
+    fn run_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (source, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text(cx).to_string(), editor.selection(cx))
+        };
+        self.request_run(source, selection, window, cx);
     }
 
     /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
@@ -796,10 +802,11 @@ mod tests {
         InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
     };
     use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode, Transport};
+    use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
-        VisualTestContext, WindowBounds, WindowOptions, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
+        Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
     };
     use tempfile::TempDir;
 
@@ -810,7 +817,9 @@ mod tests {
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
-    use crate::result_panel::{FetchMode, ResultPanel, ShownTab};
+    use crate::result_panel::{
+        CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
+    };
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
@@ -2819,6 +2828,256 @@ mod tests {
             gpui_kit::MouseButton::Left,
             gpui_kit::Modifiers::none(),
         );
+    }
+
+    /// 보이는 탭의 표에 포커스를 주고 `select`로 고른다.
+    fn select_shown(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        select: impl FnOnce(
+            &mut TableState<ResultTableDelegate>,
+            &mut Context<TableState<ResultTableDelegate>>,
+        ),
+    ) {
+        let table = cx.update(|cx| view.read(cx).results.read(cx).shown_table().clone());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            table.update(cx, |table, cx| {
+                select(table, cx);
+                table.focus_handle(cx).focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_selected_cell_full_value(cx: &mut TestAppContext) {
+        const MEMO: usize = 15;
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        let Some(dadb_core::Value::Text(memo)) = crate::fake_result::fake_chunk(0, 1)
+            .row(0)
+            .and_then(|row| row.get(MEMO).cloned())
+        else {
+            panic!("메모 열은 글자다");
+        };
+        assert!(memo.chars().count() > 200);
+
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(0, MEMO, cx);
+        });
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some(&*memo));
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("셀을 복사했다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_row_in_visible_column_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        let at = live_cell(cx, &view, 0, 3).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("col-header", 0usize), ("col-header", 3usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_row(0, cx));
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(
+            clipboard(cx),
+            Some(format!("\"a,b \"\"q\"\"\t탭\n줄\"\t1234.50\t{at}\t1"))
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("행을 복사했다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_column_follows_sort(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_sort(cx, handle, 0);
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_col(0, cx));
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("10\n9\n8\n7\n6\n5\n4\n3\n2\n1")
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("열을 복사했다(10행)")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_with_headers_adds_names(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_row(1, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(CopyWithHeaders), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("id\tmemo\tamount\tat\n2\t한글 값\t\t")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_without_selection_asks_to_select(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("그대로".to_owned()));
+
+        select_shown(cx, handle, &view, TableState::clear_selection);
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some("그대로"));
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("복사할 셀, 행, 열을 먼저 고른다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_from_earlier_tab_uses_that_tab(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_all_statements(cx, handle, &view, "fake rows 3; fake rows 5");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(0usize, cx);
+        })
+        .unwrap();
+
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(2, 0, cx);
+        });
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some("3"));
+    }
+
+    #[gpui_kit::test]
+    fn new_run_clears_notice(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(0, 0, cx);
+        });
+        press(cx, handle, "ctrl-c");
+        assert!(exists(cx, handle, "result-notice"));
+
+        run_sql(cx, handle, &view, "fake rows 3");
+
+        assert!(!exists(cx, handle, "result-notice"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_in_result_table_runs_editor_statement(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "fake rows 3;\nfake rows 5");
+        move_cursor(cx, handle, &view, 1, 0);
+
+        select_shown(cx, handle, &view, |_, _| {});
+        press(cx, handle, "ctrl-enter");
+        settle(cx, |cx| settled(&query_state(cx, &view)));
+
+        assert_eq!(
+            executed(&state).last().map(String::as_str),
+            Some("fake rows 5")
+        );
+        assert_eq!(row_count(cx, &view), 5);
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let focused = cx
+            .update_window(handle, |_, window, cx| {
+                table.read(cx).focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(focused, "포커스가 결과 표에 남아야 한다");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_in_result_table_asks_before_risky_sql(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "DELETE FROM orders");
+
+        select_shown(cx, handle, &view, |_, _| {});
+        press(cx, handle, "ctrl-enter");
+
+        wait_shown(cx, handle, "risk-run");
+        assert!(executed(&state).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn cells_expose_labels(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        let memo = live_cell(cx, &view, 1, 1);
+
+        let (label, null_label) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("table-cell-1:1").label().map(str::to_owned),
+                    window.find("table-cell-1:2").label().map(str::to_owned),
+                )
+            })
+            .unwrap();
+
+        assert_eq!(label, memo);
+        assert_eq!(null_label.as_deref(), Some("NULL"));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_cell_opens_copy_menu(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("table-cell-4:0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(clipboard(cx).as_deref(), Some("5"));
+        assert!(!exists(cx, handle, "popup-menu"));
     }
 
     #[gpui_kit::test]
