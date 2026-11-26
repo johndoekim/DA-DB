@@ -24,8 +24,8 @@ use gpui_kit::{
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, EARLIER_TABS, Elapsed, Progress, QueryState, dropped_text, earlier_tab_text,
-    partial_sort_text, tab_label,
+    CHUNK, CHUNK_ROWS, EARLIER_TABS, Elapsed, Progress, QueryState, SORTING_TEXT, dropped_text,
+    earlier_tab_text, partial_sort_text, tab_label,
 };
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 
@@ -66,6 +66,12 @@ pub struct ResultTableDelegate {
     col_order: Vec<usize>,
     /// 정렬한 결과 열과 방향.
     sort: Option<(usize, SortDirection)>,
+    /// 정렬 작업의 번호. 정렬을 시작하거나 풀 때마다 늘어, 늦게 끝난 앞 작업의 결과를 가려낸다.
+    sort_generation: u64,
+    /// 정렬 작업이 돌고 있다. 그동안 앞 행 순서(없으면 받은 순서)를 보인다.
+    sort_pending: bool,
+    /// 돌고 있는 정렬 작업. 버리면 작업도 멈춘다.
+    sorting: Option<Task<()>>,
     /// 보이는 열마다 셀에 만들 최대 글자 수. 열 너비에서 정한다.
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
@@ -94,6 +100,9 @@ impl ResultTableDelegate {
             row_order: None,
             col_order: Vec::new(),
             sort: None,
+            sort_generation: 0,
+            sort_pending: false,
+            sorting: None,
             char_limits: Vec::new(),
             converted_cells: 0,
             zone: pc_time_zone(),
@@ -124,8 +133,7 @@ impl ResultTableDelegate {
             .map(|info| chars_for_width(px(column_width(info.kind))))
             .collect();
         self.col_order = (0..rows.columns().len()).collect();
-        self.row_order = None;
-        self.sort = None;
+        self.forget_sort();
         self.rows = rows;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
@@ -157,27 +165,91 @@ impl ResultTableDelegate {
         self.char_limits.insert(to_ix, limit);
     }
 
-    /// 보이는 `col_ix`열로 정렬하거나(`Ascending`, `Descending`) 받은 순서로 돌린다(`Default`).
-    pub fn apply_sort(&mut self, col_ix: usize, sort: ColumnSort) {
+    /// 보이는 `col_ix`열로 정렬을 시작하거나(`Ascending`, `Descending`) 받은 순서로 돌린다(`Default`).
+    /// 정렬할 것이 있으면 백그라운드에서 행 순서를 만들 작업을 돌려준다. 앞서 시작한 정렬은 버려진다.
+    fn begin_sort(&mut self, col_ix: usize, sort: ColumnSort) -> Option<SortJob> {
         let direction = match sort {
             ColumnSort::Ascending => SortDirection::Ascending,
             ColumnSort::Descending => SortDirection::Descending,
             ColumnSort::Default => {
-                self.sort = None;
-                self.row_order = None;
-                return;
+                self.forget_sort();
+                return None;
             }
         };
-        if let Some(&col) = self.col_order.get(col_ix) {
-            self.sort = Some((col, direction));
-            self.resort();
+        let col = *self.col_order.get(col_ix)?;
+        self.sort = Some((col, direction));
+        self.next_sort_job()
+    }
+
+    /// 정렬한 상태면 받은 행 전체로 다시 정렬할 작업. 정렬 뒤에 묶음이 붙었을 때 쓴다.
+    fn next_sort_job(&mut self) -> Option<SortJob> {
+        let (col, direction) = self.sort?;
+        self.sort_generation += 1;
+        self.sort_pending = true;
+        Some(SortJob {
+            rows: self.rows.clone(),
+            col,
+            direction,
+            generation: self.sort_generation,
+        })
+    }
+
+    /// 정렬 작업이 만든 행 순서를 넣는다. 그 뒤에 다른 정렬을 시작했거나 정렬을 풀었으면(`generation`이
+    /// 다르면) 버리고 `false`.
+    fn finish_sort(&mut self, generation: u64, order: Vec<u32>) -> bool {
+        if !self.sort_pending || generation != self.sort_generation {
+            return false;
+        }
+        self.row_order = Some(order);
+        self.sort_pending = false;
+        true
+    }
+
+    /// 정렬을 풀고 받은 순서로 돌린다. 돌고 있는 정렬 작업의 결과는 버려진다.
+    fn forget_sort(&mut self) {
+        self.sort = None;
+        self.row_order = None;
+        self.sort_pending = false;
+        self.sort_generation += 1;
+        self.sorting = None;
+    }
+
+    /// 정렬 작업이 돌고 있는지.
+    fn sort_pending(&self) -> bool {
+        self.sort_pending
+    }
+
+    /// `job`을 백그라운드에서 돌리고, 끝나면 표에 넣는다. 받은 행은 `Arc`로 나눠 가져 값을 복사하지
+    /// 않는다. 10만 행이면 수십~수백 ms가 걸려 UI 스레드에서 하면 화면이 멈춘다.
+    fn run_sort(&mut self, job: SortJob, cx: &mut Context<TableState<Self>>) {
+        self.sorting = Some(cx.spawn(async move |table, cx| {
+            let generation = job.generation;
+            let order = cx
+                .background_executor()
+                .spawn(async move { job.rows.sorted_order(job.col, job.direction) })
+                .await;
+            // 표가 없어졌으면 할 일이 없다.
+            let _ = table.update(cx, |table, cx| {
+                if table.delegate_mut().finish_sort(generation, order) {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 정렬한 상태면 받은 행 전체로 다시 정렬한다.
+    fn resort(&mut self, cx: &mut Context<TableState<Self>>) {
+        if let Some(job) = self.next_sort_job() {
+            self.run_sort(job, cx);
         }
     }
 
-    /// 정렬한 상태면 받은 행 전체로 행 순서를 다시 만든다. 정렬 뒤에 묶음이 붙었을 때 부른다.
-    fn resort(&mut self) {
-        if let Some((col, direction)) = self.sort {
-            self.row_order = Some(self.rows.sorted_order(col, direction));
+    /// 보이는 `col_ix`열로 바로 정렬한다(테스트용, 백그라운드를 거치지 않는다).
+    #[cfg(test)]
+    pub fn apply_sort(&mut self, col_ix: usize, sort: ColumnSort) {
+        if let Some(job) = self.begin_sort(col_ix, sort) {
+            let order = job.rows.sorted_order(job.col, job.direction);
+            self.finish_sort(job.generation, order);
         }
     }
 
@@ -192,10 +264,11 @@ impl ResultTableDelegate {
         self.rows.columns().get(*self.col_order.get(col_ix)?)
     }
 
-    /// 보이는 `row`행 `col`열의 값.
+    /// 보이는 `row`행 `col`열의 값. 행 순서를 만든 뒤에 붙은 행(다시 정렬하는 중)은 맨 뒤에 받은 순서로
+    /// 보인다.
     fn value_at(&self, row: usize, col: usize) -> Option<&Value> {
         let row = match &self.row_order {
-            Some(order) => *order.get(row)? as usize,
+            Some(order) => order.get(row).map_or(row, |&ordered| ordered as usize),
             None => row,
         };
         self.rows.cell(row, *self.col_order.get(col)?)
@@ -247,6 +320,16 @@ impl ResultTableDelegate {
         self.value_at(row, col)
             .map(|value| value.display_text(self.char_limit(col), &self.zone))
     }
+}
+
+/// 백그라운드에서 돌릴 정렬 하나. 받은 행은 `Arc`로 나눠 가진 것이라 값을 복사하지 않는다.
+struct SortJob {
+    rows: ResultRows,
+    /// 결과 열 번호.
+    col: usize,
+    direction: SortDirection,
+    /// 시작할 때의 정렬 작업 번호.
+    generation: u64,
 }
 
 /// 값 종류로 열 너비를 정한다. 종류가 늘면 여기서 컴파일 에러가 나도록 `_` 갈래를 두지 않는다.
@@ -326,9 +409,11 @@ impl TableDelegate for ResultTableDelegate {
         col_ix: usize,
         sort: ColumnSort,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) {
-        self.apply_sort(col_ix, sort);
+        if let Some(job) = self.begin_sort(col_ix, sort) {
+            self.run_sort(job, cx);
+        }
     }
 
     fn move_column(
@@ -677,7 +762,7 @@ impl ResultPanel {
                         };
                     } else {
                         // 정렬하기 전에 요청해 둔 묶음이 정렬한 뒤에 오면 붙이고 다시 정렬한다.
-                        delegate.resort();
+                        delegate.resort(cx);
                         if delegate.mode == FetchMode::All {
                             delegate.request_more();
                         }
@@ -857,6 +942,15 @@ impl Render for ResultPanel {
                 .sorted_partially()
                 .then(|| partial_sort_text(delegate.rows.row_count())),
         };
+        // 보이는 표가 정렬 중이면 알린다. 그동안은 앞 행 순서가 보인다.
+        let tab_status = if self.shown_table().read(cx).delegate().sort_pending() {
+            Some(match tab_status {
+                Some(text) => format!("{text} · {SORTING_TEXT}"),
+                None => SORTING_TEXT.to_owned(),
+            })
+        } else {
+            tab_status
+        };
         let labels = self.tab_labels(cx);
         let selected = match self.shown {
             ShownTab::Earlier(ix) => ix,
@@ -1033,6 +1127,49 @@ mod tests {
         widths[MEMO] = px(600.);
         assert!(delegate.sync_widths(&widths));
         assert!(!delegate.sync_widths(&widths));
+    }
+
+    #[test]
+    fn stale_sort_result_is_dropped() {
+        let mut delegate = loaded_delegate();
+        let first = delegate.begin_sort(0, ColumnSort::Descending).unwrap();
+        let second = delegate.begin_sort(0, ColumnSort::Ascending).unwrap();
+
+        let stale = first.rows.sorted_order(first.col, first.direction);
+        assert!(!delegate.finish_sort(first.generation, stale));
+        assert!(delegate.sort_pending());
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("1"));
+
+        let order = second.rows.sorted_order(second.col, second.direction);
+        assert!(delegate.finish_sort(second.generation, order));
+        assert!(!delegate.sort_pending());
+        assert_eq!(delegate.display_cell(9, 0).as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn default_order_drops_pending_sort() {
+        let mut delegate = loaded_delegate();
+        let job = delegate.begin_sort(0, ColumnSort::Descending).unwrap();
+
+        assert!(delegate.begin_sort(0, ColumnSort::Default).is_none());
+
+        let order = job.rows.sorted_order(job.col, job.direction);
+        assert!(!delegate.finish_sort(job.generation, order));
+        assert!(!delegate.sort_pending());
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn rows_after_sorted_order_show_in_received_order() {
+        let mut delegate = loaded_delegate();
+        delegate.apply_sort(0, ColumnSort::Descending);
+
+        delegate.rows.push_chunk(fake_chunk(10, 5)).unwrap();
+
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("10"));
+        assert_eq!(delegate.display_cell(9, 0).as_deref(), Some("1"));
+        assert_eq!(delegate.display_cell(10, 0).as_deref(), Some("11"));
+        assert_eq!(delegate.display_cell(14, 0).as_deref(), Some("15"));
     }
 
     /// #9 M-6: 다음 묶음을 요청해 둔 동안(`fetching`) 다시 요청해도 세션에 보내지 않는다.

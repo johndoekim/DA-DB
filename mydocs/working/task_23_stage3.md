@@ -8,7 +8,7 @@
 | 수행계획서 | [task_23.md](../plans/task_23.md) |
 | 구현계획서 | [task_23_impl.md](../plans/task_23_impl.md) |
 | 작성일 | 2026-11-26 |
-| 승인 | 대기 중 |
+| 승인 | 2026-11-26 (G3, "응 그렇게 진행해줘 추천대로". 큰 결과의 정렬은 C안(백그라운드 정렬)으로 정하고 3단계 보완으로 넣음) |
 
 ## 1. 한 일
 
@@ -108,7 +108,7 @@ test result: ok. 52 passed (config), 33 passed, 16·15·8·7·7·6·4·1 passed 
 
 ## 4. 피드백과 반영
 
-없음
+- **큰 결과의 정렬 시간**(G3, 2026-11-26): 작업지시자가 5절의 C안(백그라운드 정렬)을 골랐다. 4단계 앞에 "3단계 보완"으로 넣었다. 내용은 아래 6절이다.
 
 ## 5. 다음 단계에 미치는 영향
 
@@ -128,3 +128,52 @@ test result: ok. 52 passed (config), 33 passed, 16·15·8·7·7·6·4·1 passed 
 - 4단계(복사)는 보이는 번호를 `row_order`·`col_order`로 바꿔 값을 찾는다(`value_at`). 복사한 행·열은 보이는 순서다.
 - 5단계(CSV)의 "보이는 순서"는 `row_order`(없으면 받은 순서)와 `col_order`다.
 - 정렬 아이콘은 GPUI Kit 그대로 내림차순부터 돈다(G1에서 정함).
+
+## 6. 보완: 백그라운드 정렬
+
+**한 일**(`result_panel.rs`)
+- 정렬 아이콘을 누르면(`perform_sort`) delegate가 정렬 작업(`SortJob`: 받은 행, 결과 열, 방향, 작업 번호)을 만들고, GPUI 백그라운드 실행기에서 `sorted_order`를 돌린다. 받은 행은 `ResultRows::clone`(묶음 `Arc`)이라 값을 복사하지 않는다.
+- 작업이 끝나면 표에 행 순서를 넣는다(`finish_sort`). 그사이 다른 정렬을 시작했거나 정렬을 풀었거나 새 결과가 왔으면(작업 번호가 다르면) 버린다.
+- 정렬이 도는 동안에는 앞 행 순서(처음이면 받은 순서)를 그대로 보이고, `tab-status`에 `정렬 중…`을 보인다. 다른 안내가 있으면 ` · `로 잇는다.
+- 정렬한 뒤 묶음이 오면 다시 정렬 작업을 돌린다. 그동안 새로 붙은 행은 맨 아래에 받은 순서로 보인다(빈 행이나 같은 행이 두 번 보이지 않는다).
+- 정렬은 늘 백그라운드에서 한다. 작은 결과만 바로 정렬하는 길을 따로 두지 않았다. 1,000행이면 한 프레임 안에 끝나 차이가 보이지 않는다.
+
+**테스트 도우미 고치기**: `run_all`이 최대 30초까지 기다린다(`settle_within`).
+- 원인: 기존 테스트 `far_rows_show_their_own_values`가 보완 뒤 전체 실행 여섯 번 가운데 한 번 `5초 안에 조건이 맞아야 한다`로 실패했다. `run_all`이 debug 빌드로 10만 행(묶음 100개)을 끝까지 받는 데 기다리는 한도가 5초였다.
+- 이번 변경 때문인지 보려고 이 테스트만 따로 다섯 번씩 돌렸다. 지금 코드는 2.20~2.32초, 2단계 커밋(`c164adc`)은 3.25~3.31초(한 번 6.44초)였다. 변경 때문에 느려진 것이 아니고, 원래 5초 한도에 가까운 테스트가 병렬 실행 부하에서 넘친 것이다.
+- 3단계 변이 확인 중 가끔 실패한 다른 두 테스트(`cancel_can_be_pressed_again`, `cancel_when_small_result_ends_shows_result`)는 이번 보완의 실행들에서는 실패하지 않았다. 그대로 둔다.
+
+**새 테스트**
+- `result_panel.rs`: `stale_sort_result_is_dropped`(앞서 시작한 작업의 결과는 버린다), `default_order_drops_pending_sort`(원래 순서로 돌리면 돌던 작업의 결과는 버린다), `rows_after_sorted_order_show_in_received_order`
+- `main_view.rs`: `sorting_shows_notice_until_done`(누른 직후에는 `정렬 중…`과 앞 순서, 작업이 끝나면 정렬된 순서)
+- 정렬 아이콘을 누르는 기존 화면 테스트는 도우미(`click_sort`)가 작업이 끝날 때까지 돌린다. delegate 단위 테스트의 `apply_sort`는 백그라운드를 거치지 않는 테스트용 함수가 됐다.
+
+**RED 확인**
+
+```
+error[E0599]: no method named `begin_sort` found for struct `ResultTableDelegate` in the current scope (4곳)
+error[E0599]: no method named `finish_sort` found for struct `ResultTableDelegate` in the current scope (3곳)
+error[E0599]: no method named `sort_pending` found for struct `ResultTableDelegate` in the current scope (3곳)
+error: could not compile `dadb-app` (bin "dadb-app" test) due to 10 previous errors
+```
+
+**변이 확인**: 모두 잡혔다.
+
+| 바꾼 것 | 실패한 테스트 |
+|---|---|
+| 작업 번호가 달라도 결과를 넣음 | `stale_sort_result_is_dropped` |
+| 행 순서 뒤에 붙은 행을 찾지 못함(빈 칸) | `rows_after_sorted_order_show_in_received_order` |
+| 누르면 UI 스레드에서 바로 정렬 | `sorting_shows_notice_until_done` |
+| 묶음이 붙어도 다시 정렬하지 않음 | `chunk_requested_before_sort_is_merged` |
+
+**전체 확인**
+
+```
+cargo fmt --all                                                         → 변경 없음
+cargo clippy --workspace --all-targets -- -D warnings                   → exit 0
+cargo clippy -p dadb-app --all-targets --features frame-probe -- -D warnings → exit 0
+cargo test --workspace                                                  → exit 0
+test result: ok. 215 passed; 0 failed; 1 ignored (app)
+test result: ok. 80 passed; 0 failed; 2 ignored (core)
+cargo test -p dadb-app를 세 번 더 연달아 → 세 번 모두 215 passed
+```

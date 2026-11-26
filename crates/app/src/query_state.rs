@@ -61,6 +61,9 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
     }
 }
 
+/// 정렬 작업이 도는 동안의 안내 문구.
+pub const SORTING_TEXT: &str = "정렬 중…";
+
 /// 더 받을 행이 남은 결과를 받은 행만 정렬했을 때의 안내 문구.
 pub fn partial_sort_text(received: usize) -> String {
     format!(

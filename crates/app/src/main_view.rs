@@ -881,17 +881,23 @@ mod tests {
 
     /// `done`이 참이 될 때까지 GPUI 작업을 돌린다. 다른 스레드의 일은 `run_until_parked`가 기다리지
     /// 않으므로 실제 시간으로 잠깐씩 쉬며 되풀이한다(최대 5초).
-    fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    fn settle(cx: &mut TestAppContext, done: impl FnMut(&mut TestAppContext) -> bool) {
+        settle_within(cx, Duration::from_secs(5), done);
+    }
+
+    /// [`settle`]과 같고 최대 `limit`까지 기다린다. 일이 큰 경우(10만 행을 끝까지 받기)에 쓴다.
+    fn settle_within(
+        cx: &mut TestAppContext,
+        limit: Duration,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             cx.run_until_parked();
             if done(cx) {
                 return;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "5초 안에 조건이 맞아야 한다"
-            );
+            assert!(start.elapsed() < limit, "{limit:?} 안에 조건이 맞아야 한다");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2524,6 +2530,9 @@ mod tests {
     }
 
     /// `sql`을 끝까지 받는다(측정 모드와 같은 방식).
+    ///
+    /// 10만 행(묶음 100개)을 debug 빌드로 받는다. 혼자 돌면 2~3초지만 테스트를 병렬로 돌리는 부하에서는
+    /// 5초를 넘을 때가 있어 30초까지 기다린다.
     fn run_all(cx: &mut TestAppContext, view: &Entity<MainView>, sql: &str) {
         view.update(cx, |view, cx| {
             view.run(
@@ -2533,7 +2542,7 @@ mod tests {
                 cx,
             );
         });
-        settle(cx, |cx| {
+        settle_within(cx, Duration::from_secs(30), |cx| {
             matches!(query_state(cx, view), QueryState::Done { .. })
         });
     }
@@ -2657,12 +2666,32 @@ mod tests {
 
     /// 열 머리글의 정렬 아이콘을 누른다. GPUI Kit은 내림차순 → 오름차순 → 원래 순서로 돈다.
     fn click_sort(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) {
+        click_sort_without_waiting(cx, handle, col);
+        // 정렬은 백그라운드 작업이다. 끝날 때까지 돌린다.
+        cx.run_until_parked();
+    }
+
+    fn click_sort_without_waiting(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click(("icon-sort", col), cx);
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sorting_shows_notice_until_done(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        click_sort_without_waiting(cx, handle, 0);
+
+        assert_eq!(shown(cx, handle, "tab-status").as_deref(), Some("정렬 중…"));
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+        cx.run_until_parked();
+        assert!(!exists(cx, handle, "tab-status"));
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("10"));
     }
 
     fn live_cell(
