@@ -2,9 +2,10 @@
 //!
 //! 드라이버는 결과를 몇백~천 행씩 [`ResultChunk`]로 넘기고, 결과 표는 [`ResultRows`]만 본다.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::value::Value;
+use crate::value::{FixedOffset, Value, compare_values, order_text};
 
 /// 열의 값이 주로 오는 [`Value`] 변형. DB와 상관없이 화면이 열 너비와 정렬을 정할 때 쓴다.
 ///
@@ -147,13 +148,25 @@ impl ResultChunk {
     }
 }
 
+/// 정렬 방향.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    /// 작은 값부터. NULL은 맨 뒤다.
+    Ascending,
+    /// 큰 값부터. NULL은 맨 앞이다.
+    Descending,
+}
+
 /// 열 정보와 받은 결과 묶음을 모아 두고, 행 번호로 셀을 찾는 저장소.
 ///
 /// 묶음마다 크기가 달라도 된다. 셀을 찾을 때는 묶음 시작 행 번호를 이진 탐색한다.
+///
+/// 묶음은 `Arc`로 들고 있어 `clone`이 값을 복사하지 않는다. 받아 둔 행을 다른 스레드(CSV 쓰기)에 넘길
+/// 때 쓴다.
 #[derive(Debug, Clone)]
 pub struct ResultRows {
     columns: Arc<[ColumnInfo]>,
-    chunks: Vec<ResultChunk>,
+    chunks: Vec<Arc<ResultChunk>>,
     /// `chunks[i]`의 첫 행 번호. 오름차순.
     chunk_starts: Vec<usize>,
     row_count: usize,
@@ -188,7 +201,7 @@ impl ResultRows {
         }
         self.chunk_starts.push(self.row_count);
         self.row_count += chunk.row_count();
-        self.chunks.push(chunk);
+        self.chunks.push(Arc::new(chunk));
         Ok(())
     }
 
@@ -217,6 +230,62 @@ impl ResultRows {
         let start = *self.chunk_starts.get(chunk_ix)?;
         self.chunks.get(chunk_ix)?.row(row - start)?.get(col)
     }
+
+    /// `col`열로 정렬한 행 순서. `i`번째 값은 정렬했을 때 `i`번째에 올 행의 번호(받은 순서)다.
+    ///
+    /// 비교는 [`compare_values`]이고, 값이 같은 행은 받은 순서를 지킨다. `col`이 범위 밖이면 받은 순서다.
+    ///
+    /// # Panics
+    ///
+    /// 행 수가 `u32` 범위를 넘으면 패닉한다. 메모리에 둘 수 있는 행 수보다 훨씬 크다.
+    #[must_use]
+    pub fn sorted_order(&self, col: usize, direction: SortDirection) -> Vec<u32> {
+        let total = u32::try_from(self.row_count).expect("결과 행 수는 u32 범위 안이다");
+        if col >= self.columns.len() {
+            return (0..total).collect();
+        }
+        // 셀을 찾는 이진 탐색을 비교마다 하지 않도록 열의 값 참조를 한 번 모은다.
+        let values: Vec<&Value> = self
+            .chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.row_count()).filter_map(move |row| chunk.row(row)))
+            .filter_map(|row| row.get(col))
+            .collect();
+        // 출력 글자로 비교하는 값(배열 등)은 비교마다 글자를 만들지 않도록 행마다 한 번 만들어 둔다.
+        // 그런 값이 없는 열(대부분)은 만들지 않는다.
+        let texts: Vec<Option<String>> = if values.iter().any(|value| {
+            matches!(
+                value,
+                Value::Array(_) | Value::Range(_) | Value::Multirange(_) | Value::Composite(_)
+            )
+        }) {
+            values
+                .iter()
+                .map(|value| order_text(value, &FixedOffset::UTC))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let compare = |a: u32, b: u32| -> Ordering {
+            let (a, b) = (a as usize, b as usize);
+            match (texts.get(a), texts.get(b)) {
+                (Some(Some(left)), Some(Some(right))) if same_variant(values[a], values[b]) => {
+                    left.cmp(right)
+                }
+                _ => compare_values(values[a], values[b]),
+            }
+        };
+        let mut order: Vec<u32> = (0..total).collect();
+        match direction {
+            SortDirection::Ascending => order.sort_by(|&a, &b| compare(a, b)),
+            SortDirection::Descending => order.sort_by(|&a, &b| compare(b, a)),
+        }
+        order
+    }
+}
+
+fn same_variant(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
 #[cfg(test)]
@@ -288,6 +357,22 @@ mod tests {
             })
         );
         assert_eq!(rows.row_count(), 0);
+    }
+
+    #[test]
+    fn clone_shares_chunks() {
+        let mut rows = ResultRows::new(two_columns());
+        rows.push_chunk(ResultChunk::new(2, ints(0..2000)).unwrap())
+            .unwrap();
+        rows.push_chunk(ResultChunk::new(2, ints(0..2000)).unwrap())
+            .unwrap();
+
+        let copy = rows.clone();
+
+        assert!(std::ptr::eq(
+            rows.cell(1500, 0).unwrap(),
+            copy.cell(1500, 0).unwrap()
+        ));
     }
 
     #[test]
