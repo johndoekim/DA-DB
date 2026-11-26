@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-11-25
+last_verified: 2026-11-26
 ---
 
 # 성능 측정
@@ -161,6 +161,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - 스크립트는 측정 창이 뜰 때(세 번까지)와 적재가 끝났을 때 Alt 키를 한 번 보내고 창을 앞으로 가져온다(#18). 뒤에서 띄운 프로세스는 Windows가 창을 앞으로 가져오지 못하게 막아(전경 잠금) 창이 처음부터 비활성으로 남았기 때문이다.
   - #18에서 이렇게 고친 뒤 창은 활성이었지만, S1 시작 0.45초 안에 못 잰 프레임 5개가 나왔다. Alt 키가 창을 메뉴 상태로 만든 여파로 보지만 확인하지 않았다. #30에서 스크롤을 잴 때 적재 뒤의 Alt 키를 빼고 비교한다.
   - 다른 앱(브라우저 등)을 닫는다. Docker·WSL을 다시 띄운 직후는 피한다. #17에서는 WSL을 강제로 다시 띄운 뒤 약 1시간 40분 동안 띄엄띄엄 모든 프레임이 1.3~2.4배 느렸다.
+  - 원격 데스크톱(Chrome 원격 데스크톱 등)은 연결을 끊는다. 연결되어 있으면 바뀐 화면을 보내느라 CPU를 쓴다(#23에서 `remoting_network` 약 33%). #23 2560×1440 판정은 브라우저를 닫고 원격 연결을 끊은 뒤 다시 재서 S1 0.514% → 0.265%, S2 0.265% → 0.033%가 되었다. 두 조건의 효과를 나눠 재지는 않았다.
 - **인자**
   - `-Connect`(필수), `-Password`, `-Runs`(기본 5), `-TimeoutSeconds`(기본 600), `-Exe`(기본 `target/frame-probe/release/dadb-app.exe`)
   - `-Window`: 예 `2560x1440`. 비우면 1280x800. 형식을 검사한다.

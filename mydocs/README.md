@@ -44,7 +44,7 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [GPUI 작업 시 주의](manual/gpui_guide.md) | guide | active | `mydocs/manual/gpui_guide.md` | 2026-11-26 |
 | [한글(IME) 체크리스트](manual/ime_checklist.md) | guide | active | `mydocs/manual/ime_checklist.md` | 2026-11-25 |
 | [Rust 코딩 지침](manual/rust_style.md) | guide | active | `mydocs/manual/rust_style.md` | 2026-11-25 |
-| [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-11-25 |
+| [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-11-26 |
 | [기술 스택](tech/tech_stack.md) | decision | active | `mydocs/tech/tech_stack.md` | 2026-11-22 |
 | [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-11-26 |
 | [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-11-23 |
