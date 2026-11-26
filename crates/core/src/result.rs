@@ -2,9 +2,10 @@
 //!
 //! 드라이버는 결과를 몇백~천 행씩 [`ResultChunk`]로 넘기고, 결과 표는 [`ResultRows`]만 본다.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::value::Value;
+use crate::value::{FixedOffset, Value, compare_values, order_text};
 
 /// 열의 값이 주로 오는 [`Value`] 변형. DB와 상관없이 화면이 열 너비와 정렬을 정할 때 쓴다.
 ///
@@ -147,13 +148,25 @@ impl ResultChunk {
     }
 }
 
+/// 정렬 방향.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    /// 작은 값부터. NULL은 맨 뒤다.
+    Ascending,
+    /// 큰 값부터. NULL은 맨 앞이다.
+    Descending,
+}
+
 /// 열 정보와 받은 결과 묶음을 모아 두고, 행 번호로 셀을 찾는 저장소.
 ///
 /// 묶음마다 크기가 달라도 된다. 셀을 찾을 때는 묶음 시작 행 번호를 이진 탐색한다.
+///
+/// 묶음은 `Arc`로 들고 있어 `clone`이 값을 복사하지 않는다. 받아 둔 행을 다른 스레드(CSV 쓰기)에 넘길
+/// 때 쓴다.
 #[derive(Debug, Clone)]
 pub struct ResultRows {
     columns: Arc<[ColumnInfo]>,
-    chunks: Vec<ResultChunk>,
+    chunks: Vec<Arc<ResultChunk>>,
     /// `chunks[i]`의 첫 행 번호. 오름차순.
     chunk_starts: Vec<usize>,
     row_count: usize,
@@ -188,7 +201,7 @@ impl ResultRows {
         }
         self.chunk_starts.push(self.row_count);
         self.row_count += chunk.row_count();
-        self.chunks.push(chunk);
+        self.chunks.push(Arc::new(chunk));
         Ok(())
     }
 
@@ -217,6 +230,62 @@ impl ResultRows {
         let start = *self.chunk_starts.get(chunk_ix)?;
         self.chunks.get(chunk_ix)?.row(row - start)?.get(col)
     }
+
+    /// `col`열로 정렬한 행 순서. `i`번째 값은 정렬했을 때 `i`번째에 올 행의 번호(받은 순서)다.
+    ///
+    /// 비교는 [`compare_values`]이고, 값이 같은 행은 받은 순서를 지킨다. `col`이 범위 밖이면 받은 순서다.
+    ///
+    /// # Panics
+    ///
+    /// 행 수가 `u32` 범위를 넘으면 패닉한다. 메모리에 둘 수 있는 행 수보다 훨씬 크다.
+    #[must_use]
+    pub fn sorted_order(&self, col: usize, direction: SortDirection) -> Vec<u32> {
+        let total = u32::try_from(self.row_count).expect("결과 행 수는 u32 범위 안이다");
+        if col >= self.columns.len() {
+            return (0..total).collect();
+        }
+        // 셀을 찾는 이진 탐색을 비교마다 하지 않도록 열의 값 참조를 한 번 모은다.
+        let values: Vec<&Value> = self
+            .chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.row_count()).filter_map(move |row| chunk.row(row)))
+            .filter_map(|row| row.get(col))
+            .collect();
+        // 출력 글자로 비교하는 값(배열 등)은 비교마다 글자를 만들지 않도록 행마다 한 번 만들어 둔다.
+        // 그런 값이 없는 열(대부분)은 만들지 않는다.
+        let texts: Vec<Option<String>> = if values.iter().any(|value| {
+            matches!(
+                value,
+                Value::Array(_) | Value::Range(_) | Value::Multirange(_) | Value::Composite(_)
+            )
+        }) {
+            values
+                .iter()
+                .map(|value| order_text(value, &FixedOffset::UTC))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let compare = |a: u32, b: u32| -> Ordering {
+            let (a, b) = (a as usize, b as usize);
+            match (texts.get(a), texts.get(b)) {
+                (Some(Some(left)), Some(Some(right))) if same_variant(values[a], values[b]) => {
+                    left.cmp(right)
+                }
+                _ => compare_values(values[a], values[b]),
+            }
+        };
+        let mut order: Vec<u32> = (0..total).collect();
+        match direction {
+            SortDirection::Ascending => order.sort_by(|&a, &b| compare(a, b)),
+            SortDirection::Descending => order.sort_by(|&a, &b| compare(b, a)),
+        }
+        order
+    }
+}
+
+fn same_variant(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
 #[cfg(test)]
@@ -291,6 +360,22 @@ mod tests {
     }
 
     #[test]
+    fn clone_shares_chunks() {
+        let mut rows = ResultRows::new(two_columns());
+        rows.push_chunk(ResultChunk::new(2, ints(0..2000)).unwrap())
+            .unwrap();
+        rows.push_chunk(ResultChunk::new(2, ints(0..2000)).unwrap())
+            .unwrap();
+
+        let copy = rows.clone();
+
+        assert!(std::ptr::eq(
+            rows.cell(1500, 0).unwrap(),
+            copy.cell(1500, 0).unwrap()
+        ));
+    }
+
+    #[test]
     fn rows_accept_empty_chunk() {
         let mut rows = ResultRows::new(two_columns());
 
@@ -299,5 +384,70 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(rows.row_count(), 0);
         assert_eq!(rows.cell(0, 0), None);
+    }
+
+    /// 10만 행(1,000행 묶음 100개)을 열 종류마다 정렬하는 시간. 수행계획서 4.6절: 한 프레임(16.7 ms)을
+    /// 넘으면 백그라운드 정렬을 제안한다.
+    /// `cargo test -p dadb-core --release -- --ignored sort_100k_rows_time --nocapture`
+    #[test]
+    #[ignore = "측정용: 10만 행 정렬 시간(release로 돌린다)"]
+    fn sort_100k_rows_time() {
+        use std::time::Instant;
+
+        use super::SortDirection;
+
+        const NAMES: [&str; 8] = [
+            "김민준",
+            "이서연",
+            "박도윤",
+            "최하은",
+            "정지호",
+            "강수아",
+            "조예준",
+            "윤지우",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let columns: Arc<[ColumnInfo]> = Arc::from([
+            ColumnInfo::new("id", "int8", ColumnKind::Int),
+            ColumnInfo::new("name", "text", ColumnKind::Text),
+            ColumnInfo::new("price", "numeric", ColumnKind::Decimal),
+        ]);
+        let mut rows = ResultRows::new(columns);
+        for _ in 0..100 {
+            let mut values = Vec::with_capacity(3_000);
+            for _ in 0..1_000 {
+                let n = next();
+                values.push(Value::Int(i64::try_from(n % 1_000_000).unwrap()));
+                values.push(Value::Text(
+                    format!("{}{}", NAMES[usize::try_from(n % 8).unwrap()], n % 10_000).into(),
+                ));
+                values.push(Value::Decimal(
+                    format!("{}.{:02}", n % 100_000, (n >> 20) % 100).into(),
+                ));
+            }
+            rows.push_chunk(ResultChunk::new(3, values).unwrap())
+                .unwrap();
+        }
+
+        for (col, name) in [(0, "정수"), (1, "글자"), (2, "numeric")] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                let order = rows.sorted_order(col, SortDirection::Descending);
+                times.push(start.elapsed());
+                assert_eq!(order.len(), 100_000);
+            }
+            times.sort();
+            println!(
+                "{name} 열 10만 행 정렬: 중앙값 {:?}, 최대 {:?}",
+                times[2], times[4]
+            );
+        }
     }
 }

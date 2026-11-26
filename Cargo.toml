@@ -37,6 +37,8 @@ keyring-core = "1"
 windows-native-keyring-store = "1"
 # PC 시간대(app의 timestamptz 표시, #21). GPUI Kit이 이미 같은 버전과 clock 기능으로 실행 파일에 넣고 있다.
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+# 셀 글자를 글자 묶음(grapheme) 경계에서 자른다(core, #23). GPUI가 이미 같은 버전을 실행 파일에 넣고 있다.
+unicode-segmentation = "1.13"
 # 테스트용 임시 폴더(dev 전용).
 tempfile = "3"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.

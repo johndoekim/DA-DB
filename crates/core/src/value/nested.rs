@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use super::{UtcOffsetSource, Value};
+use super::{UtcOffsetSource, Value, display_char};
 
 /// 배열 한 차원의 하한과 길이.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,11 +151,15 @@ impl fmt::Write for Bounded {
                 self.truncated = true;
                 return Err(fmt::Error);
             }
-            self.out.push(match self.controls {
-                Controls::ToSpace if ch.is_control() => ' ',
-                Controls::ToSpace | Controls::Keep => ch,
-            });
-            self.chars += 1;
+            let shown = match self.controls {
+                Controls::ToSpace => display_char(ch),
+                Controls::Keep => Some(ch),
+            };
+            // 그리지 않는 글자(방향 제어 문자)는 글자 수에 넣지 않는다.
+            if let Some(shown) = shown {
+                self.out.push(shown);
+                self.chars += 1;
+            }
         }
         Ok(())
     }

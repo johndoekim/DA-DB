@@ -4,14 +4,19 @@
 
 use std::fmt::{self, Write as _};
 
+use unicode_segmentation::UnicodeSegmentation as _;
+
 mod interval;
 mod nested;
 mod network;
+mod order;
 mod zone;
 
 pub use interval::Interval;
 pub use nested::{Array, ArrayDim, Range, RangeBound};
 pub use network::{Inet, InetKind};
+pub use order::compare_values;
+pub(crate) use order::order_text;
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
 
@@ -104,6 +109,51 @@ impl Value {
                 nested::display_container(self, max_chars, zone)
             }
         }
+    }
+
+    /// 자르지 않은 값 글자를 `out` 뒤에 쓴다. 복사와 CSV 내보내기에 쓴다.
+    ///
+    /// [`Value::display_text`]와 같은 모양이지만 자르지 않고 제어 문자도 그대로 둔다. NULL은 아무것도
+    /// 쓰지 않는다. [`Value::TimestampTz`]는 `zone`의 오프셋으로 쓴다.
+    pub fn write_plain(&self, out: &mut String, zone: &dyn UtcOffsetSource) {
+        // String에 쓰기는 실패하지 않는다.
+        let _ = match self {
+            Self::Null => Ok(()),
+            Self::Bool(value) => write!(out, "{value}"),
+            Self::Int(value) => write!(out, "{value}"),
+            Self::Float(value) => {
+                out.push_str(&display_float(*value));
+                Ok(())
+            }
+            Self::Decimal(text) | Self::Text(text) | Self::Json(text) | Self::Other(text) => {
+                out.push_str(text);
+                Ok(())
+            }
+            Self::Bytes(bytes) => {
+                out.reserve(2 + bytes.len() * 2);
+                out.push_str("\\x");
+                bytes.iter().for_each(|&byte| push_hex(out, byte));
+                Ok(())
+            }
+            Self::Date(date) => write!(out, "{date}"),
+            Self::Time(time) => write!(out, "{time}"),
+            Self::Timestamp(timestamp) => write!(out, "{timestamp}"),
+            Self::TimestampTz(timestamp) => write!(
+                out,
+                "{}",
+                timestamp.display_in(zone.offset_seconds(timestamp.micros()))
+            ),
+            Self::Uuid(bytes) => {
+                out.push_str(&display_uuid(bytes));
+                Ok(())
+            }
+            Self::TimeTz(time) => write!(out, "{time}"),
+            Self::Interval(interval) => write!(out, "{interval}"),
+            Self::Inet(inet) => write!(out, "{inet}"),
+            Self::Array(_) | Self::Range(_) | Self::Multirange(_) | Self::Composite(_) => {
+                nested::write_container(out, self, zone, usize::MAX)
+            }
+        };
     }
 
     /// PostgreSQL 출력 함수가 내는 글자를 쓴다. 배열·범위·복합 값 안의 원소를 쓸 때 쓴다.
@@ -491,16 +541,41 @@ fn display_float(value: f64) -> String {
     }
 }
 
+/// 셀에 보일 글자로 `max_chars`개 글자 묶음(grapheme cluster)까지 쓴다. 결합 문자와 NFD 한글을 글자
+/// 중간에서 자르지 않으려고 묶음으로 센다. 묶음은 앞에서부터만 읽어 긴 값 전체를 훑지 않는다.
 fn display_str(text: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)) + 3);
-    for (count, ch) in text.chars().enumerate() {
+    let mut count = 0;
+    for cluster in text.graphemes(true) {
+        if cluster.chars().all(is_bidi_control) {
+            continue;
+        }
         if count == max_chars {
             out.push('…');
             break;
         }
-        out.push(if ch.is_control() { ' ' } else { ch });
+        out.extend(cluster.chars().filter_map(display_char));
+        count += 1;
     }
     out
+}
+
+/// 셀에 그릴 글자. 줄을 바꾸는 글자(제어 문자, U+2028, U+2029)는 공백으로 바꾸고, 방향 제어 문자는
+/// 그리지 않는다(`None`).
+fn display_char(ch: char) -> Option<char> {
+    if is_bidi_control(ch) {
+        None
+    } else if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        Some(' ')
+    } else {
+        Some(ch)
+    }
+}
+
+/// 방향 제어 문자(U+202A–U+202E, U+2066–U+2069). 셀 글자가 보이는 순서를 바꿔 다른 값처럼 보이게 할 수
+/// 있어 셀에 그리지 않는다.
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -766,5 +841,108 @@ mod tests {
         assert_eq!(shown(&Value::Decimal("12345.67".into())), "12345.67");
         assert_eq!(shown(&Value::Json("{\"a\":1}".into())), "{\"a\":1}");
         assert_eq!(shown(&Value::Other("1 day".into())), "1 day");
+    }
+
+    fn plain(value: &Value, zone: &dyn UtcOffsetSource) -> String {
+        let mut out = String::new();
+        value.write_plain(&mut out, zone);
+        out
+    }
+
+    #[test]
+    fn write_plain_keeps_whole_long_text() {
+        let long = "가나다라".repeat(262_144);
+        assert_eq!(long.chars().count(), 1_048_576);
+
+        assert_eq!(
+            plain(&Value::Text(long.as_str().into()), &FixedOffset::UTC),
+            long
+        );
+        assert_eq!(
+            plain(&Value::Text("a\tb\nc".into()), &FixedOffset::UTC),
+            "a\tb\nc"
+        );
+        assert_eq!(plain(&Value::Null, &FixedOffset::UTC), "");
+        assert_eq!(plain(&Value::Bool(true), &FixedOffset::UTC), "true");
+        assert_eq!(
+            plain(&Value::Bytes(Box::new([0x0a, 0xff])), &FixedOffset::UTC),
+            "\\x0aff"
+        );
+        let bytes: Box<[u8]> = (0..=255).collect();
+        assert_eq!(
+            plain(&Value::Bytes(bytes), &FixedOffset::UTC).len(),
+            2 + 256 * 2
+        );
+        let at = TimestampTz::from_utc(date(2026, 11, 21), time(2, 2, 53, 0)).unwrap();
+        assert_eq!(
+            plain(
+                &Value::TimestampTz(at),
+                &FixedOffset::from_seconds(9 * 3600)
+            ),
+            "2026-11-21 11:02:53+09"
+        );
+        let element = "x".repeat(300);
+        let array = super::Array::new(
+            vec![super::ArrayDim { lower: 1, len: 1 }],
+            vec![Value::Text(element.as_str().into())],
+        )
+        .unwrap();
+        assert_eq!(
+            plain(&Value::Array(Box::new(array)), &FixedOffset::UTC),
+            format!("{{{element}}}")
+        );
+    }
+
+    #[test]
+    fn write_plain_appends() {
+        let mut out = "id=".to_owned();
+
+        Value::Int(7).write_plain(&mut out, &FixedOffset::UTC);
+
+        assert_eq!(out, "id=7");
+    }
+
+    #[test]
+    fn display_keeps_combining_marks_with_base() {
+        let text = "e\u{301}".repeat(10);
+
+        let cut = Value::Text(text.into()).display_text(3, &FixedOffset::UTC);
+
+        assert_eq!(cut, "e\u{301}e\u{301}e\u{301}…");
+    }
+
+    #[test]
+    fn display_keeps_nfd_hangul_whole() {
+        let text = "\u{1112}\u{1161}\u{11AB}".repeat(10);
+
+        let cut = Value::Text(text.into()).display_text(3, &FixedOffset::UTC);
+
+        assert_eq!(cut, format!("{}…", "\u{1112}\u{1161}\u{11AB}".repeat(3)));
+        assert_eq!(cut.chars().count(), 10);
+    }
+
+    #[test]
+    fn display_replaces_line_separators() {
+        assert_eq!(shown(&Value::Text("a\u{2028}b\u{2029}c".into())), "a b c");
+    }
+
+    #[test]
+    fn display_drops_bidi_controls() {
+        assert_eq!(shown(&Value::Text("abc\u{202E}def".into())), "abcdef");
+        assert_eq!(shown(&Value::Text("\u{2066}x\u{2069}".into())), "x");
+        // 그리지 않는 글자는 글자 수에 넣지 않는다.
+        let cut = Value::Text("\u{202E}\u{202E}abcd".into()).display_text(3, &FixedOffset::UTC);
+        assert_eq!(cut, "abc…");
+    }
+
+    #[test]
+    fn display_of_containers_drops_bidi_controls() {
+        let array = super::Array::new(
+            vec![super::ArrayDim { lower: 1, len: 1 }],
+            vec![Value::Text("a\u{202E}b\u{2028}c".into())],
+        )
+        .unwrap();
+
+        assert_eq!(shown(&Value::Array(Box::new(array))), "{ab c}");
     }
 }

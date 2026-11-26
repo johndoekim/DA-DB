@@ -140,17 +140,14 @@ impl MainView {
                 PanelEvent::Connect(id) => this.connect_saved(id, window, cx),
             },
         );
-        let run = cx.subscribe_in(
-            &editor,
-            window,
-            |this, editor, _: &RunRequested, window, cx| {
-                let (source, selection) = {
-                    let editor = editor.read(cx);
-                    (editor.text(cx).to_string(), editor.selection(cx))
-                };
-                this.request_run(source, selection, window, cx);
-            },
-        );
+        let run = cx.subscribe_in(&editor, window, |this, _, _: &RunRequested, window, cx| {
+            this.run_from_editor(window, cx);
+        });
+        // 결과 표에서 누른 Ctrl+Enter도 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
+        let run_from_results =
+            cx.subscribe_in(&results, window, |this, _, _: &RunRequested, window, cx| {
+                this.run_from_editor(window, cx);
+            });
         let mut probe_query = None;
         if let Some(path) = probes.cancel {
             crate::cancel_probe::start(path, results.clone(), window);
@@ -202,7 +199,7 @@ impl MainView {
             closing: false,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![panel_events, run, quit],
+            _subscriptions: vec![panel_events, run, run_from_results, quit],
         };
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
@@ -214,6 +211,15 @@ impl MainView {
             view.start_connect(config, driver, label, None, window, cx);
         }
         view
+    }
+
+    /// 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
+    fn run_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (source, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text(cx).to_string(), editor.selection(cx))
+        };
+        self.request_run(source, selection, window, cx);
     }
 
     /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
@@ -326,6 +332,8 @@ impl MainView {
             return false;
         }
         if self.active_run(cx).is_none() {
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
+            self.results.update(cx, |panel, _| panel.discard_export());
             return true;
         }
         match self.running_write_preview(cx) {
@@ -661,7 +669,7 @@ impl MainView {
         }
         // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다.
         self.results
-            .update(cx, |results, cx| results.handle_event(event, cx));
+            .update(cx, |results, cx| results.handle_event(event, window, cx));
         if lost {
             self.disconnect(ConnectionStatus::Disconnected, None, cx);
         }
@@ -786,6 +794,7 @@ fn schedule_ready_record(window: &Window, editor: Entity<SqlEditor>, path: PathB
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -796,10 +805,11 @@ mod tests {
         InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
     };
     use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode, Transport};
+    use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Point, TestAppContext,
-        VisualTestContext, WindowBounds, WindowOptions, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
+        Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
     };
     use tempfile::TempDir;
 
@@ -807,10 +817,14 @@ mod tests {
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
+    use crate::csv_export::part_path;
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
-    use crate::result_panel::{FetchMode, ResultPanel};
+    use crate::result_panel::{
+        CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
+    };
+    use crate::session::SessionEvent;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
@@ -881,17 +895,23 @@ mod tests {
 
     /// `done`이 참이 될 때까지 GPUI 작업을 돌린다. 다른 스레드의 일은 `run_until_parked`가 기다리지
     /// 않으므로 실제 시간으로 잠깐씩 쉬며 되풀이한다(최대 5초).
-    fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    fn settle(cx: &mut TestAppContext, done: impl FnMut(&mut TestAppContext) -> bool) {
+        settle_within(cx, Duration::from_secs(5), done);
+    }
+
+    /// [`settle`]과 같고 최대 `limit`까지 기다린다. 일이 큰 경우(10만 행을 끝까지 받기)에 쓴다.
+    fn settle_within(
+        cx: &mut TestAppContext,
+        limit: Duration,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             cx.run_until_parked();
             if done(cx) {
                 return;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "5초 안에 조건이 맞아야 한다"
-            );
+            assert!(start.elapsed() < limit, "{limit:?} 안에 조건이 맞아야 한다");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2123,7 +2143,9 @@ mod tests {
         match state {
             QueryState::Running { .. }
             | QueryState::Streaming { fetching: true, .. }
-            | QueryState::Cancelling { .. } => false,
+            | QueryState::Cancelling { .. }
+            | QueryState::Exporting { .. }
+            | QueryState::ExportFinishing { .. } => false,
             QueryState::Idle
             | QueryState::NotConnected
             | QueryState::Streaming {
@@ -2135,7 +2157,9 @@ mod tests {
             | QueryState::Failed { .. }
             | QueryState::ReadOnlyBlocked
             | QueryState::NothingToRun
-            | QueryState::IdleClosed { .. } => true,
+            | QueryState::IdleClosed { .. }
+            | QueryState::Exported { .. }
+            | QueryState::ExportFailed { .. } => true,
         }
     }
 
@@ -2297,6 +2321,146 @@ mod tests {
         );
     }
 
+    fn tab_labels(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
+        cx.update(|cx| {
+            view.read(cx)
+                .results
+                .read(cx)
+                .tab_labels(cx)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+    }
+
+    fn shown_tab(cx: &mut TestAppContext, view: &Entity<MainView>) -> ShownTab {
+        cx.update(|cx| view.read(cx).results.read(cx).shown_tab())
+    }
+
+    /// 결과 탭 줄이 그려졌는지. 탭 줄 자체는 찾을 수 없고, 그 안의 탭(번호 id)이 탭 줄 경로 아래 있는지 본다.
+    fn tab_bar_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        let bar = ElementId::from("result-tabs");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all(0usize)
+                .iter()
+                .any(|tab| tab.path().contains(&bar))
+        })
+        .unwrap()
+    }
+
+    fn run_all_statements(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+    ) {
+        type_sql(cx, handle, view, sql);
+        press_and_settle(cx, handle, view, &["ctrl-a", "ctrl-enter"]);
+    }
+
+    #[gpui_kit::test]
+    fn each_result_gets_a_tab(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_all_statements(
+            cx,
+            handle,
+            &view,
+            "fake rows 10; fake update; fake rows 1500; fake rows 5",
+        );
+
+        assert_eq!(
+            tab_labels(cx, &view),
+            ["1: fake rows 10", "3: fake rows 1500", "4: fake rows 5"]
+        );
+        assert_eq!(shown_tab(cx, &view), ShownTab::Live);
+        assert!(tab_bar_shown(cx, handle));
+        assert!(!exists(cx, handle, "tab-status"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(1usize, cx);
+        })
+        .unwrap();
+
+        assert_eq!(shown_tab(cx, &view), ShownTab::Earlier(1));
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열")
+        );
+        let rows = cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).shown_table().clone();
+            table.read(cx).delegate().display_cell(999, 0)
+        });
+        assert!(rows.is_some());
+    }
+
+    #[gpui_kit::test]
+    fn single_result_has_no_tab_bar(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert!(!tab_bar_shown(cx, handle));
+        assert!(!exists(cx, handle, "tab-status"));
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 10"]);
+    }
+
+    #[gpui_kit::test]
+    fn rerun_replaces_tabs(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_all_statements(
+            cx,
+            handle,
+            &view,
+            "fake rows 10; fake update; fake rows 1500; fake rows 5",
+        );
+
+        run_all_statements(cx, handle, &view, "fake rows 3");
+
+        assert!(!tab_bar_shown(cx, handle));
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 3"]);
+        assert_eq!(shown_tab(cx, &view), ShownTab::Live);
+        assert_eq!(row_count(cx, &view), 3);
+    }
+
+    #[gpui_kit::test]
+    fn failure_keeps_earlier_tabs(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_all_statements(cx, handle, &view, "fake rows 3; fake error");
+
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 3"]);
+        assert_eq!(shown_tab(cx, &view), ShownTab::Earlier(0));
+        assert!(!tab_bar_shown(cx, handle));
+        let status = status_line(cx, handle).unwrap();
+        assert!(
+            status.starts_with("문장 2/2에서 실패(앞 1개는 실행됨): "),
+            "{status}"
+        );
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("3행 × 20열")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tabs_over_limit_report_dropped(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        let sql = vec!["fake rows 1"; 22].join("; ");
+
+        run_all_statements(cx, handle, &view, &sql);
+
+        assert_eq!(tab_labels(cx, &view).len(), 20);
+        let status = status_line_raw(cx, handle).unwrap();
+        assert!(
+            status.ends_with(" · 결과 2개는 탭 상한(20개)을 넘어 버렸다"),
+            "{status}"
+        );
+    }
+
     #[gpui_kit::test]
     fn risky_statement_outside_cursor_is_not_asked(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
@@ -2384,6 +2548,9 @@ mod tests {
     }
 
     /// `sql`을 끝까지 받는다(측정 모드와 같은 방식).
+    ///
+    /// 10만 행(묶음 100개)을 debug 빌드로 받는다. 혼자 돌면 2~3초지만 테스트를 병렬로 돌리는 부하에서는
+    /// 5초를 넘을 때가 있어 30초까지 기다린다.
     fn run_all(cx: &mut TestAppContext, view: &Entity<MainView>, sql: &str) {
         view.update(cx, |view, cx| {
             view.run(
@@ -2393,7 +2560,7 @@ mod tests {
                 cx,
             );
         });
-        settle(cx, |cx| {
+        settle_within(cx, Duration::from_secs(30), |cx| {
             matches!(query_state(cx, view), QueryState::Done { .. })
         });
     }
@@ -2495,6 +2662,1012 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(row_count(cx, &view), 2 * CHUNK_ROWS);
+    }
+
+    /// 마지막 결과 표를 `row`행으로 스크롤하고 프레임을 두 번 그린다(GPUI Kit이 끝에 가까운지 본다).
+    fn scroll_live_to(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        row: usize,
+    ) {
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        cx.update_window(handle, |_, window, cx| {
+            table.update(cx, |table, cx| table.scroll_to_row(row, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // GPUI Kit은 load_more를 작업으로 부른다.
+        cx.run_until_parked();
+    }
+
+    /// 열 머리글의 정렬 아이콘을 누른다. GPUI Kit은 내림차순 → 오름차순 → 원래 순서로 돈다.
+    fn click_sort(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) {
+        click_sort_without_waiting(cx, handle, col);
+        // 정렬은 백그라운드 작업이다. 끝날 때까지 돌린다.
+        cx.run_until_parked();
+    }
+
+    fn click_sort_without_waiting(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("icon-sort", col), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sorting_shows_notice_until_done(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        click_sort_without_waiting(cx, handle, 0);
+
+        assert_eq!(shown(cx, handle, "tab-status").as_deref(), Some("정렬 중…"));
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+        cx.run_until_parked();
+        assert!(!exists(cx, handle, "tab-status"));
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("10"));
+    }
+
+    fn live_cell(
+        cx: &mut TestAppContext,
+        view: &Entity<MainView>,
+        row: usize,
+        col: usize,
+    ) -> Option<String> {
+        cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).table().clone();
+            table.read(cx).delegate().display_cell(row, col)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn sorting_partial_result_stops_fetching_until_unsorted(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+
+        click_sort(cx, handle, 0);
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1000"));
+        scroll_live_to(cx, handle, &view, 900);
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("받은 1,000행만 정렬했다. 원래 순서로 돌리면 이어 받는다")
+        );
+
+        click_sort(cx, handle, 0); // 오름차순
+        click_sort(cx, handle, 0); // 원래 순서
+        assert!(!exists(cx, handle, "tab-status"));
+        scroll_live_to(cx, handle, &view, 900);
+        settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
+    }
+
+    #[gpui_kit::test]
+    fn chunk_requested_before_sort_is_merged(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 5000");
+        scroll_live_to(cx, handle, &view, 600);
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Streaming { fetching: true, .. }
+        ));
+
+        click_sort(cx, handle, 0);
+        state.release.notify_one();
+
+        settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("2000"));
+        assert_eq!(live_cell(cx, &view, 1_999, 0).as_deref(), Some("1"));
+    }
+
+    #[gpui_kit::test]
+    fn new_run_clears_sort_and_column_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_sort(cx, handle, 0);
+        cx.update_window(handle, |_, window, cx| {
+            window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_ne!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+        assert_eq!(live_cell(cx, &view, 9, 0).as_deref(), Some("10"));
+        let header = cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).table().clone();
+            table
+                .read(cx)
+                .delegate()
+                .column_info(0)
+                .map(|info| info.name.to_string())
+        });
+        assert_eq!(header.as_deref(), Some("id"));
+    }
+
+    /// #7 M-3: 열 너비를 끄는 동안(마우스를 놓기 전에도) 셀 글자가 새 너비만큼 늘어난다.
+    #[gpui_kit::test]
+    fn dragging_column_border_updates_text_before_release(cx: &mut TestAppContext) {
+        /// 메모 열. 200px이라 34자까지 만든다.
+        const MEMO: usize = 15;
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        // 메모 열이 보이게 옆으로 스크롤한다.
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let bounds = cx
+            .update_window(handle, |_, window, cx| {
+                table.update(cx, |table, cx| table.scroll_to_col(MEMO, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find(("col-header", MEMO)).bounds()
+            })
+            .unwrap();
+        assert_eq!(live_cell(cx, &view, 0, MEMO).unwrap().chars().count(), 35);
+        let border = gpui_kit::point(bounds.right() - px(1.), bounds.center().y);
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+
+        vcx.simulate_mouse_down(
+            border,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        for moved in [100., 200., 300., 400.] {
+            vcx.simulate_mouse_move(
+                border + gpui_kit::point(px(moved), px(0.)),
+                Some(gpui_kit::MouseButton::Left),
+                gpui_kit::Modifiers::none(),
+            );
+        }
+        vcx.update(gpui_kit::test::TestWindowExt::render_frame);
+        vcx.run_until_parked();
+        vcx.update(gpui_kit::test::TestWindowExt::render_frame);
+
+        let memo = live_cell(&mut vcx, &view, 0, MEMO).unwrap();
+        assert!(memo.chars().count() > 60, "{}", memo.chars().count());
+        vcx.simulate_mouse_up(
+            border + gpui_kit::point(px(400.), px(0.)),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+    }
+
+    /// 보이는 탭의 표에 포커스를 주고 `select`로 고른다.
+    fn select_shown(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        select: impl FnOnce(
+            &mut TableState<ResultTableDelegate>,
+            &mut Context<TableState<ResultTableDelegate>>,
+        ),
+    ) {
+        let table = cx.update(|cx| view.read(cx).results.read(cx).shown_table().clone());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            table.update(cx, |table, cx| {
+                select(table, cx);
+                table.focus_handle(cx).focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_selected_cell_full_value(cx: &mut TestAppContext) {
+        const MEMO: usize = 15;
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        let Some(dadb_core::Value::Text(memo)) = crate::fake_result::fake_chunk(0, 1)
+            .row(0)
+            .and_then(|row| row.get(MEMO).cloned())
+        else {
+            panic!("메모 열은 글자다");
+        };
+        assert!(memo.chars().count() > 200);
+
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(0, MEMO, cx);
+        });
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some(&*memo));
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("셀을 복사했다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_row_in_visible_column_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        let at = live_cell(cx, &view, 0, 3).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("col-header", 0usize), ("col-header", 3usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_row(0, cx));
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(
+            clipboard(cx),
+            Some(format!("\"a,b \"\"q\"\"\t탭\n줄\"\t1234.50\t{at}\t1"))
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("행을 복사했다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_column_follows_sort(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_sort(cx, handle, 0);
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_col(0, cx));
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("10\n9\n8\n7\n6\n5\n4\n3\n2\n1")
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("열을 복사했다(10행)")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_with_headers_adds_names(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+
+        select_shown(cx, handle, &view, |table, cx| table.set_selected_row(1, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(CopyWithHeaders), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("id\tmemo\tamount\tat\n2\t한글 값\t\t")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_without_selection_asks_to_select(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("그대로".to_owned()));
+
+        select_shown(cx, handle, &view, TableState::clear_selection);
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some("그대로"));
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("복사할 셀, 행, 열을 먼저 고른다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_from_earlier_tab_uses_that_tab(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_all_statements(cx, handle, &view, "fake rows 3; fake rows 5");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(0usize, cx);
+        })
+        .unwrap();
+
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(2, 0, cx);
+        });
+        press(cx, handle, "ctrl-c");
+
+        assert_eq!(clipboard(cx).as_deref(), Some("3"));
+    }
+
+    #[gpui_kit::test]
+    fn new_run_clears_notice(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        select_shown(cx, handle, &view, |table, cx| {
+            table.set_selected_cell(0, 0, cx);
+        });
+        press(cx, handle, "ctrl-c");
+        assert!(exists(cx, handle, "result-notice"));
+
+        run_sql(cx, handle, &view, "fake rows 3");
+
+        assert!(!exists(cx, handle, "result-notice"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_in_result_table_runs_editor_statement(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "fake rows 3;\nfake rows 5");
+        move_cursor(cx, handle, &view, 1, 0);
+
+        select_shown(cx, handle, &view, |_, _| {});
+        press(cx, handle, "ctrl-enter");
+        settle(cx, |cx| settled(&query_state(cx, &view)));
+
+        assert_eq!(
+            executed(&state).last().map(String::as_str),
+            Some("fake rows 5")
+        );
+        assert_eq!(row_count(cx, &view), 5);
+        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let focused = cx
+            .update_window(handle, |_, window, cx| {
+                table.read(cx).focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(focused, "포커스가 결과 표에 남아야 한다");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_in_result_table_asks_before_risky_sql(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "DELETE FROM orders");
+
+        select_shown(cx, handle, &view, |_, _| {});
+        press(cx, handle, "ctrl-enter");
+
+        wait_shown(cx, handle, "risk-run");
+        assert!(executed(&state).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn cells_expose_labels(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        let memo = live_cell(cx, &view, 1, 1);
+
+        let (label, null_label) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("table-cell-1:1").label().map(str::to_owned),
+                    window.find("table-cell-1:2").label().map(str::to_owned),
+                )
+            })
+            .unwrap();
+
+        assert_eq!(label, memo);
+        assert_eq!(null_label.as_deref(), Some("NULL"));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_cell_opens_copy_menu(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("table-cell-4:0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(clipboard(cx).as_deref(), Some("5"));
+        assert!(!exists(cx, handle, "popup-menu"));
+    }
+
+    /// 보이는 탭의 "CSV로 내보내기" 버튼을 누른다. 저장 창은 떠 있는 채로 둔다.
+    fn click_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("export-csv", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 떠 있는 저장 창에서 `path`를 고른다.
+    fn choose_path(cx: &mut TestAppContext, path: &Path) {
+        let path = path.to_owned();
+        cx.simulate_new_path_selection(move |_| Some(path));
+        cx.run_until_parked();
+    }
+
+    /// 보이는 탭을 `path`로 내보낸다.
+    fn export_to(cx: &mut TestAppContext, handle: AnyWindowHandle, path: &Path) {
+        click_export(cx, handle);
+        choose_path(cx, path);
+    }
+
+    /// CSV 파일의 줄(맨 앞 BOM과 줄 끝 CRLF를 뗀 것). 첫 줄은 열 이름이다.
+    fn csv_lines(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap();
+        let text = text.strip_prefix('\u{feff}').expect("BOM으로 시작한다");
+        let body = text.strip_suffix("\r\n").expect("CRLF로 끝난다");
+        body.split("\r\n").map(str::to_owned).collect()
+    }
+
+    /// 열 이름 줄 뒤 줄마다 첫 칸(가짜 결과의 id).
+    fn csv_ids(path: &Path) -> Vec<String> {
+        csv_lines(path)
+            .iter()
+            .skip(1)
+            .map(|line| line.split(',').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn ids(range: impl Iterator<Item = usize>) -> Vec<String> {
+        range.map(|id| id.to_string()).collect()
+    }
+
+    /// 알림이 뜰 때까지 기다려 그 글을 돌려준다.
+    fn wait_notice(cx: &mut TestAppContext, handle: AnyWindowHandle) -> String {
+        let mut notice = None;
+        settle(cx, |cx| {
+            notice = shown(cx, handle, "result-notice");
+            notice.is_some()
+        });
+        notice.unwrap_or_default()
+    }
+
+    fn wait_state(
+        cx: &mut TestAppContext,
+        view: &Entity<MainView>,
+        done: impl Fn(&QueryState) -> bool,
+    ) {
+        settle(cx, |cx| done(&query_state(cx, view)));
+    }
+
+    #[gpui_kit::test]
+    fn export_open_result_continues_to_end(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        assert!(
+            !exists(cx, handle, "export-csv"),
+            "열이 없으면 내보낼 것이 없다"
+        );
+        run_sql(cx, handle, &view, "fake rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exported { .. })
+        });
+
+        assert_eq!(csv_lines(&path).len(), 2_501);
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("CSV로 2,500행을 내보냈다(표에는 1,000행)")
+        );
+        assert!(!part_path(&path).exists());
+    }
+
+    #[gpui_kit::test]
+    fn export_sorted_open_result_uses_received_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 2500");
+        click_sort(cx, handle, 0);
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1000"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exported { .. })
+        });
+
+        assert_eq!(csv_ids(&path), ids(1..=2_500));
+        let status = status_line(cx, handle).unwrap_or_default();
+        assert!(status.ends_with(" · 정렬은 반영하지 않았다"), "{status}");
+        // 표는 정렬한 그대로다.
+        assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1000"));
+    }
+
+    #[gpui_kit::test]
+    fn export_closed_sorted_result_uses_visible_order(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_sort(cx, handle, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+
+        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈다");
+        assert_eq!(csv_ids(&path), ids((1..=10).rev()));
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    }
+
+    #[gpui_kit::test]
+    fn export_follows_moved_columns(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("col-header", 0usize), ("col-header", 3usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_notice(cx, handle);
+
+        assert_eq!(
+            csv_lines(&path).first().map(String::as_str),
+            Some("memo,amount,at,id")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn export_earlier_tab_writes_received_rows_only(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_all_statements(cx, handle, &view, "fake rows 1500; fake rows 1");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(0usize, cx);
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+
+        assert_eq!(wait_notice(cx, handle), "받은 1,000행만 CSV로 내보냈다");
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+    }
+
+    #[gpui_kit::test]
+    fn export_tricky_values(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake tricky");
+        let at = live_cell(cx, &view, 0, 3).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+
+        assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈다");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "\u{feff}id,memo,amount,at\r\n\
+                 1,\"a,b \"\"q\"\"\t탭\n줄\",1234.50,{at}\r\n\
+                 2,한글 값,,\r\n\
+                 3,,-0.5,{at}\r\n"
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cancel_during_export_removes_file(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake slow rows 50000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Exporting { .. }
+        ));
+        assert!(
+            !exists(cx, handle, "export-csv"),
+            "내보내는 동안 다시 누를 수 없다"
+        );
+
+        // 세션 응답을 기다리지 않고 같은 처리 안에서 상태와 알림이 바뀐다.
+        let (after_click, notice) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("cancel-query", cx);
+                let state = view.read(cx).results.read(cx).state(cx);
+                window.render_frame(cx);
+                let notice = window
+                    .try_find("result-notice")
+                    .and_then(|element| element.value().map(str::to_owned));
+                (state, notice)
+            })
+            .unwrap();
+        assert!(
+            matches!(after_click, QueryState::Cancelling { .. }),
+            "{after_click:?}"
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        );
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Cancelled { .. })
+        });
+        cx.run_until_parked();
+
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        );
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+    }
+
+    /// 내보내는 중에 읽기 전용을 푸는 문장을 막으면 다시 실행처럼 이전 실행을 취소하고, 내보내기도 그만둔다.
+    #[gpui_kit::test]
+    fn read_only_block_during_export_removes_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+
+        run_sql(
+            cx,
+            handle,
+            &view,
+            "SELECT current_setting('transaction_read_only')",
+        );
+        cx.run_until_parked();
+
+        assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        );
+    }
+
+    /// 이어 받는 중에 결과 받기가 실패하면 내보내기를 그만두고 파일을 남기지 않는다. 상태는 그 실패다.
+    #[gpui_kit::test]
+    fn fetch_failure_during_export_removes_file(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake broken rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Failed { .. })
+        });
+        cx.run_until_parked();
+
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(
+            status_line(cx, handle).as_deref(),
+            Some("오류: division by zero (SQLSTATE 22012)")
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        );
+    }
+
+    /// 내보내다 취소했는데 결과가 먼저 끝나면, 파일로 간 행이 표에 없으므로 다 받은 것으로 보이지 않는다.
+    #[gpui_kit::test]
+    fn cancel_racing_end_during_export_shows_cancelled(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        // 받아 둔 1,000행을 쓰고 다음 묶음(붙잡힘)을 요청했다.
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+
+        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        // 붙잡힌 마지막 묶음과 끝이 취소보다 먼저 온다.
+        state.release.notify_one();
+        wait_state(cx, &view, |state| {
+            !matches!(state, QueryState::Cancelling { .. })
+        });
+
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Cancelled {
+                received: CHUNK_ROWS
+            }
+        );
+        assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+        cx.run_until_parked();
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+    }
+
+    /// 지금 실행의 끝 이벤트를 결과 패널에 넣는다. 실행기를 돌리지 않으므로 쓰는 작업은 아직 파일을 끝내지
+    /// 않았다(결과가 끝나고 파일을 끝내기 전의 틈).
+    fn deliver_end(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+        let run = query_state(cx, view)
+            .active_run()
+            .expect("결과를 이어 받는 중이어야 한다");
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.results.update(cx, |panel, cx| {
+                    panel.handle_event(SessionEvent::End { run }, window, cx);
+                });
+            });
+        })
+        .unwrap();
+    }
+
+    /// 결과가 끝나고 쓰는 작업이 파일을 끝내기 전에 취소를 누르면, 서버 쪽은 이미 끝났으므로 취소할 것이
+    /// 없다. "취소 중"에 갇히지 않고 파일을 끝까지 쓴다(최종 검토 1번).
+    #[gpui_kit::test]
+    fn cancel_after_result_end_during_export_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+
+        deliver_end(cx, handle, &view);
+        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        let after_click = query_state(cx, &view);
+        assert!(
+            matches!(after_click, QueryState::ExportFinishing { .. }),
+            "{after_click:?}"
+        );
+        assert!(!cancel_button_shown(cx, handle));
+
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exported { .. })
+        });
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!part_path(&path).exists());
+        assert_eq!(shown(cx, handle, "result-notice"), None);
+    }
+
+    /// 결과가 끝나고 파일을 끝내기 전에 창을 닫아도 쓰던 `.part`를 남기지 않는다. 서버 쪽 실행이 없어 창은
+    /// 기다리지 않고 닫힌다.
+    #[gpui_kit::test]
+    fn closing_while_export_finishes_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        assert!(part_path(&path).exists());
+
+        request_close(cx, handle);
+
+        assert!(!part_path(&path).exists());
+    }
+
+    /// 끝에 바꿀 수 없는 파일(엑셀이 열어 둔 파일, 읽기 전용)을 고르면 남은 행을 받기 전에 알린다. 열린
+    /// 결과는 그대로 남아 다시 내보낼 수 있다(최종 검토 3번).
+    #[gpui_kit::test]
+    fn export_to_unwritable_file_keeps_result_open(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, "옛 내용").unwrap();
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+
+        export_to(cx, handle, &path);
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice").is_some()
+                || !matches!(
+                    query_state(cx, &view),
+                    QueryState::Streaming { .. } | QueryState::Exporting { .. }
+                )
+        });
+        let notice = shown(cx, handle, "result-notice").unwrap_or_default();
+        let after = query_state(cx, &view);
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::set_permissions(&path, writable).unwrap();
+
+        assert!(notice.starts_with("CSV를 쓰지 못했다: "), "{notice}");
+        assert!(
+            matches!(after, QueryState::Streaming { more: true, .. }),
+            "{after:?}"
+        );
+        assert_eq!(content, "옛 내용");
+        assert!(!part_path(&path).exists());
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn write_failure_closes_without_cancel(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("없는 폴더").join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::ExportFailed { .. })
+        });
+
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        let status = status_line(cx, handle).unwrap_or_default();
+        assert!(status.starts_with("CSV를 쓰지 못했다: "), "{status}");
+        assert!(status.ends_with(". 남은 행은 받아서 버린다"), "{status}");
+        assert!(!cancel_button_shown(cx, handle));
+        // 결과를 닫았으므로 다음 실행이 그대로 돈다.
+        run_sql(cx, handle, &view, "fake rows 3");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+    }
+
+    #[gpui_kit::test]
+    fn rerun_during_export_aborts_export(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        assert!(part_path(&path).exists());
+
+        run_sql(cx, handle, &view, "fake rows 3");
+        cx.run_until_parked();
+
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+        assert_eq!(row_count(cx, &view), 3);
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_during_export_removes_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+
+        connect_with(cx, handle, &view, &state, "pw");
+        cx.run_until_parked();
+
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::Cancelled {
+                received: CHUNK_ROWS
+            }
+        );
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn result_changed_while_dialog_open_skips_export(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        click_export(cx, handle);
+
+        run_sql(cx, handle, &view, "fake rows 3");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        choose_path(cx, &path);
+
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("결과가 바뀌어 CSV로 내보내지 않았다")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_during_export_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        assert!(part_path(&path).exists());
+
+        assert!(!request_close(cx, handle));
+
+        // 쓰는 작업을 기다리지 않고 지운다.
+        assert!(!part_path(&path).exists());
+        settle(cx, window_closed);
+        assert!(!path.exists());
+        assert!(!part_path(&path).exists());
+    }
+
+    #[gpui_kit::test]
+    fn right_click_menu_exports_shown_tab(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 10");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("table-cell-4:0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("popup-menu").click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert!(cx.did_prompt_for_new_path());
+        let dir = tempfile::tempdir().unwrap();
+        choose_path(cx, &dir.path().join("out.csv"));
+        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈다");
+    }
+
+    #[gpui_kit::test]
+    fn second_export_starts_in_last_folder(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake rows 3");
+        let dir = tempfile::tempdir().unwrap();
+
+        click_export(cx, handle);
+        let mut first = None;
+        let path = dir.path().join("a.csv");
+        cx.simulate_new_path_selection(|dir| {
+            first = Some(dir.to_owned());
+            Some(path)
+        });
+        cx.run_until_parked();
+        wait_notice(cx, handle);
+        click_export(cx, handle);
+        let mut second = None;
+        cx.simulate_new_path_selection(|dir| {
+            second = Some(dir.to_owned());
+            None
+        });
+
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        assert_eq!(first, Some(home));
+        assert_eq!(second.as_deref(), Some(dir.path()));
     }
 
     #[gpui_kit::test]
@@ -2623,21 +3796,20 @@ mod tests {
         let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
+        let name_ko = live_cell(cx, &view, 0, 1);
+
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
             window.render_frame(cx);
 
-            // 열 옮기기를 허용하면 머리글만 옮겨지고 셀은 원래 순서로 그려진다.
-            let first_header = window.find(("col-header", 0usize));
-            assert_eq!(first_header.label(), Some("id"));
-            let table = view.read(cx).results.read(cx).table().clone();
-            assert_eq!(
-                table.read(cx).delegate().cell_text(0, 0).as_deref(),
-                Some("1")
-            );
+            // 열을 옮기면 머리글과 셀이 함께 옮겨 간다.
+            assert_eq!(window.find(("col-header", 0usize)).label(), Some("name_ko"));
+            assert_eq!(window.find(("col-header", 2usize)).label(), Some("id"));
         })
         .unwrap();
+        assert_eq!(live_cell(cx, &view, 0, 0), name_ko);
+        assert_eq!(live_cell(cx, &view, 0, 2).as_deref(), Some("1"));
     }
 
     #[gpui_kit::test]
@@ -2682,7 +3854,7 @@ mod tests {
                 table.visible_range().rows()
             );
             assert_eq!(
-                table.delegate().cell_text(99_990, 0).as_deref(),
+                table.delegate().display_cell(99_990, 0).as_deref(),
                 Some("99991")
             );
         })

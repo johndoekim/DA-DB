@@ -6,10 +6,13 @@
 //! |---|---|
 //! | `fake rows N` | 가짜 결과 열(20개)로 N행 |
 //! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
+//! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
+//! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
+//! | `fake tricky` | 열 4개(`id`, `memo`, `amount`, `at`) 3행. 감싸야 하는 글자, 한글, NULL, `timestamptz`가 든다 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
@@ -28,9 +31,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ConnectError, Connection,
-    ConnectionConfig, Driver, Execution, QueryError, ResultChunk, ResultStream, ServerError,
-    SqlDialect, TlsFailure, TlsMode, Transport,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKind, ConnectError,
+    Connection, ConnectionConfig, Date, Driver, Execution, QueryError, ResultChunk, ResultStream,
+    ServerError, SqlDialect, Time, TimestampTz, TlsFailure, TlsMode, Transport, Value,
 };
 use tokio::sync::Notify;
 
@@ -55,6 +58,10 @@ pub struct FakeState {
     pub cancel_delay: Mutex<Duration>,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
+    /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
+    pub chunk_requests: AtomicUsize,
+    /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
+    pub release: Notify,
     /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
     wake: Notify,
 }
@@ -173,9 +180,14 @@ impl Connection for FakeConnection {
             self.state.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        let (rows, delay) = match sql.strip_prefix("fake slow rows ") {
-            Some(rows) => (Some(rows), Some(SLOW_CHUNK_DELAY)),
-            None => (sql.strip_prefix("fake rows "), None),
+        let (rows, delay, later) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
+            (Some(rows), Some(SLOW_CHUNK_DELAY), LaterChunks::Ready)
+        } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
+            (Some(rows), None, LaterChunks::Held)
+        } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
+            (Some(rows), None, LaterChunks::Broken)
+        } else {
+            (sql.strip_prefix("fake rows "), None, LaterChunks::Ready)
         };
         if let Some(rows) = rows {
             let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
@@ -190,6 +202,7 @@ impl Connection for FakeConnection {
                 next: 0,
                 total,
                 delay,
+                later,
                 lazy_end,
                 end_read: false,
                 state: Arc::clone(&self.state),
@@ -203,6 +216,7 @@ impl Connection for FakeConnection {
             "fake update" => Ok(Execution::Command {
                 rows_affected: Some(3),
             }),
+            "fake tricky" => Ok(Execution::Rows(Box::new(TrickyStream::new()))),
             "fake error" => Err(QueryError::Server(server_error(
                 "42601",
                 "syntax error at or near \"fake\"",
@@ -269,11 +283,23 @@ const FAKE_ROW_BYTES: usize = 1_024;
 /// `fake slow rows`가 묶음마다 기다리는 시간.
 const SLOW_CHUNK_DELAY: Duration = Duration::from_millis(50);
 
+/// 가짜 결과가 첫 묶음 뒤의 묶음을 내보내는 방식.
+#[derive(Clone, Copy)]
+enum LaterChunks {
+    /// 곧바로 내보낸다.
+    Ready,
+    /// `FakeState.release`가 알릴 때까지 붙잡는다(`fake held rows N`).
+    Held,
+    /// 서버 에러로 실패한다(`fake broken rows N`).
+    Broken,
+}
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
     delay: Option<Duration>,
+    later: LaterChunks,
     /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
     lazy_end: bool,
     /// `next_chunk`가 끝(`None`)을 돌려줬는지.
@@ -289,6 +315,7 @@ impl ResultStream for FakeStream {
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
+        self.state.chunk_requests.fetch_add(1, Ordering::SeqCst);
         let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
         let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
@@ -298,6 +325,19 @@ impl ResultStream for FakeStream {
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
         }
+        if self.next > 0 {
+            match self.later {
+                LaterChunks::Ready => {}
+                LaterChunks::Held => self.state.release.notified().await,
+                LaterChunks::Broken => {
+                    return Err(QueryError::Server(server_error(
+                        "22012",
+                        "division by zero",
+                        None,
+                    )));
+                }
+            }
+        }
         self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
@@ -306,6 +346,60 @@ impl ResultStream for FakeStream {
 
     fn finished(&self) -> bool {
         self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+}
+
+/// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
+struct TrickyStream {
+    columns: Arc<[ColumnInfo]>,
+    chunk: Option<ResultChunk>,
+}
+
+impl TrickyStream {
+    fn new() -> Self {
+        let at = TimestampTz::from_utc(
+            Date::from_ymd(2026, 11, 21).expect("있는 날짜다"),
+            Time::from_hms_micro(2, 2, 53, 0).expect("있는 시각이다"),
+        )
+        .expect("범위 안의 시각이다");
+        let values = vec![
+            Value::Int(1),
+            Value::Text("a,b \"q\"\t탭\n줄".into()),
+            Value::Decimal("1234.50".into()),
+            Value::TimestampTz(at),
+            Value::Int(2),
+            Value::Text("한글 값".into()),
+            Value::Null,
+            Value::Null,
+            Value::Int(3),
+            Value::Null,
+            Value::Decimal("-0.5".into()),
+            Value::TimestampTz(at),
+        ];
+        Self {
+            columns: Arc::from([
+                ColumnInfo::new("id", "int8", ColumnKind::Int),
+                ColumnInfo::new("memo", "text", ColumnKind::Text),
+                ColumnInfo::new("amount", "numeric", ColumnKind::Decimal),
+                ColumnInfo::new("at", "timestamptz", ColumnKind::TimestampTz),
+            ]),
+            chunk: Some(ResultChunk::new(4, values).expect("값 12개는 열 4개로 나누어떨어진다")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ResultStream for TrickyStream {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        &self.columns
+    }
+
+    async fn next_chunk(&mut self, _: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        Ok(self.chunk.take())
+    }
+
+    fn finished(&self) -> bool {
+        self.chunk.is_none()
     }
 }
 

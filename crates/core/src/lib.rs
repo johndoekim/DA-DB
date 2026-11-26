@@ -7,6 +7,7 @@
 mod connection;
 mod driver;
 mod error;
+mod export;
 mod result;
 mod sql_check;
 mod value;
@@ -18,12 +19,13 @@ pub use driver::{
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };
-pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
+pub use export::{CSV_BOM, TextTable, write_field, write_name};
+pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
     ClientCopy, Risk, RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql,
     lifts_read_only, split_statements, statements_to_run,
 };
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,
-    Timestamp, TimestampTz, UtcOffsetSource, Value,
+    Timestamp, TimestampTz, UtcOffsetSource, Value, compare_values,
 };

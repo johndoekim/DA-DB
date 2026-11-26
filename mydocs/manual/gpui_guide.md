@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-11-25
+last_verified: 2026-11-26
 ---
 
 # GPUI 작업 시 주의
@@ -32,6 +32,16 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **입력란을 쓸 수 없게 할 때는 요소에 넘긴다**: `Input` 요소는 그릴 때마다 요소의 `disabled` 값(기본 `false`)을 상태에 덮어쓴다(`gpui-component` `input/input.rs`의 `state.set_disabled(self.disabled, cx)`). 상태의 `set_disabled`만 부르면 다음 그리기에서 풀린다. `Input::new(&state).disabled(...)`로 넘긴다(#19에서 찾았다. #18의 비밀번호 입력란이 이 때문에 막히지 않았다).
 - **헤드리스 테스트에서 요소 찾기**: `find(id)`는 `Input`, `Button`, `Label` 같은 컴포넌트만 찾는다. 일반 `div`의 id는 경로에만 남는다. 화면 문구를 확인하려면 `Label`로 그리고 `find(id).value()`로 읽는다. 입력란은 `aria_label`로 이름을 붙이면 UI Automation(`scripts/check_ime.ps1`)에서도 찾을 수 있다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
+- **`DataTable`의 정렬·열 옮기기·셀 선택**(#23, `result_panel.rs`)
+  - 정렬 아이콘은 내림차순 → 오름차순 → 원래 순서로 돈다. delegate의 `perform_sort`가 불린다. 오래 걸리는 정렬은 백그라운드 실행기에서 하고 번호로 늦은 결과를 버린다.
+  - 열을 끌어 옮기면 GPUI Kit이 머리글을 옮기고 `move_column`을 부른다. 셀은 delegate가 들고 있는 열 순서로 그려야 한다.
+  - `col_width(ix)`는 경계선을 끄는 동안의 너비를 준다. `ColumnWidthsChanged` 이벤트는 마우스를 놓을 때만 온다. 끄는 동안 셀 글자 수를 맞추려면 표를 `observe`하고 `col_width`를 읽는다.
+  - `cell_selectable(true)`를 켜면 셀 우클릭에 delegate의 `context_menu`가 불리지 않고 `TableEvent::RightClickedCell`만 온다. 그 셀을 고르고 `PopupMenu`를 직접 띄운다(`deferred(anchored())`, 위치는 그때의 `window.mouse_position()`).
+  - 셀 라벨(`cell_label`)은 보조 기술이 붙어 있을 때만 불린다. 표 이름은 `DataTable::accessibility_label`.
+  - 헤드리스 테스트의 셀 id는 `table-cell-{행}:{열}`(고정 열은 `table-cell:{행}:{열}`)이고, 정렬 아이콘은 `("icon-sort", 열)`, 머리글은 `("col-header", 열)`이다.
+- **단축키 글자에 `secondary-`를 쓰지 않는다**(#23): `KeyBinding::new`는 `secondary-enter`를 거절한다. `secondary`는 키맵 파일을 읽을 때만 OS에 맞게 풀린다. 코드에서 묶을 때는 macOS `cmd-`, 그 밖 `ctrl-`로 나눈다.
+- **헤드리스 테스트에서 `TabBar`는 찾을 수 없다**(#23): 탭 줄 자체는 등록되지 않는다. 그 안의 탭(번호 id)의 경로에 탭 줄 id가 있는지로 본다. 탭은 `window.within("탭 줄 id").click(번호)`로 누른다. 메뉴 항목도 `within("popup-menu").click(번호)`다.
+- **저장 창은 `cx.prompt_for_new_path(폴더, Some(기본 이름))`**(#23): 헤드리스 테스트는 `simulate_new_path_selection`으로 경로를 고른다(받은 인자는 폴더).
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.
