@@ -6,6 +6,7 @@
 //! 여러 문장을 실행하면 열 있는 결과를 낸 문장마다 탭을 둔다. 앞 문장의 탭은 첫 묶음까지만 들고, 마지막
 //! 문장의 결과(`live`)만 열어 두고 스크롤로 이어 받는다.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,10 +30,14 @@ use gpui_kit::{
     Task, Window, anchored, deferred, div, px,
 };
 
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::csv_export::{self, FromWriter, ToWriter, default_file_name, part_path};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, Elapsed, NOTHING_TO_COPY_TEXT, Progress, QueryState,
-    SORTING_TEXT, copied_text, dropped_text, earlier_tab_text, partial_sort_text, tab_label,
+    CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed, NOTHING_TO_COPY_TEXT,
+    Progress, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, closed_export_text, copied_text,
+    dropped_text, earlier_tab_text, export_failed_text, partial_sort_text, tab_label,
 };
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
@@ -46,6 +51,8 @@ gpui_kit::actions!(
         CopySelection,
         /// 고른 셀·행·열을 열 이름과 함께 복사한다.
         CopyWithHeaders,
+        /// 보이는 탭을 CSV 파일로 내보낸다.
+        ExportCsv,
     ]
 );
 
@@ -111,6 +118,9 @@ pub struct ResultTableDelegate {
     /// 다음 묶음을 요청할 세션.
     session: Option<SessionHandle>,
     mode: FetchMode,
+    /// 이 결과의 남은 행을 CSV로 이어 받아 파일에 썼다(쓰는 중 포함). 그 뒤에 오는 행은 표에 붙이지
+    /// 않는다. 붙이면 파일로 간 행만큼 표가 빈다.
+    rows_to_file: bool,
 }
 
 impl ResultTableDelegate {
@@ -133,6 +143,7 @@ impl ResultTableDelegate {
             took: None,
             session: None,
             mode: FetchMode::OnScroll,
+            rows_to_file: false,
         }
     }
 
@@ -155,6 +166,7 @@ impl ResultTableDelegate {
         self.col_order = (0..rows.columns().len()).collect();
         self.forget_sort();
         self.rows = rows;
+        self.rows_to_file = false;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
     }
@@ -612,7 +624,41 @@ pub struct ResultPanel {
     notice: Option<SharedString>,
     /// 열려 있는 우클릭 메뉴.
     menu: Option<OpenMenu>,
+    /// 새로 실행할 때마다 늘어난다. 저장 창이 떠 있는 동안 결과가 바뀌었는지 가린다.
+    generation: u64,
+    /// 열린 결과를 내보내며 이어 받는 중인 내보내기.
+    export: Option<LiveExport>,
+    /// 지금까지 시작한 내보내기 수. 내보내기 번호로 쓴다.
+    exports: u64,
+    /// 이번 실행 중 마지막으로 내보낸 폴더. 저장 창이 여기서 열린다.
+    export_dir: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는 중이다. 이어 받은 묶음은 표에 붙이지 않고 쓰는 작업에
+/// 넘긴다. 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다.
+struct LiveExport {
+    /// 내보내기 번호. 그만둔 내보내기의 늦은 진행을 가려낸다.
+    id: u64,
+    run: RunId,
+    to: UnboundedSender<ToWriter>,
+    /// 쓰는 중인 `.part`. 창을 닫을 때 쓰는 작업을 기다리지 않고 지운다.
+    part: PathBuf,
+    /// 다음 묶음을 요청해 두었다.
+    requested: bool,
+    /// 결과를 끝까지 받아 쓰는 작업에 끝을 알렸다.
+    finishing: bool,
+    /// 표를 정렬해 두었다. 파일은 받은 순서다.
+    sorted: bool,
+}
+
+/// 쓰는 작업의 진행을 받을 곳.
+#[derive(Debug, Clone, Copy)]
+enum ExportKind {
+    /// 열린 결과를 이어 받으며 쓴다. 값은 내보내기 번호다.
+    Live(u64),
+    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다.
+    Closed { complete: bool },
 }
 
 /// 셀을 우클릭해 연 메뉴. 닫히면(`DismissEvent`) 버린다.
@@ -705,6 +751,10 @@ impl ResultPanel {
             closing: false,
             notice: None,
             menu: None,
+            generation: 0,
+            export: None,
+            exports: 0,
+            export_dir: None,
             _subscriptions: subscriptions,
         }
     }
@@ -726,10 +776,14 @@ impl ResultPanel {
     /// 고른 셀 위에 우클릭 메뉴를 연다. 메뉴의 동작은 보이는 표에 보내져 이 패널이 받는다.
     fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.shown_table().read(cx).focus_handle(cx);
+        let can_export = self.can_export(cx);
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             menu.action_context(focus)
                 .menu("복사", Box::new(CopySelection))
                 .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
+                .when(can_export, |menu| {
+                    menu.menu("CSV로 내보내기…", Box::new(ExportCsv))
+                })
         });
         menu.read(cx).focus_handle(cx).focus(window, cx);
         let dismiss = cx.subscribe_in(&menu, window, |panel, _, _: &DismissEvent, _, cx| {
@@ -744,6 +798,253 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// 보이는 탭을 내보낼 수 있는지: 열이 있고, 그 탭이 이미 내보내며 이어 받는 중이 아니다.
+    fn can_export(&self, cx: &App) -> bool {
+        let delegate = self.shown_table().read(cx).delegate();
+        let live_exporting =
+            self.shown == ShownTab::Live && matches!(delegate.state, QueryState::Exporting { .. });
+        !delegate.rows.columns().is_empty() && !live_exporting
+    }
+
+    /// 저장 창을 띄워 보이는 탭을 CSV로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
+    /// 폴더에서 열린다.
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        if !self.can_export(cx) {
+            return;
+        }
+        let (generation, shown) = (self.generation, self.shown);
+        let folder = self
+            .export_dir
+            .clone()
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = default_file_name(chrono::Local::now().naive_local());
+        let chosen = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn(async move |panel, cx| {
+            // 고르지 않았거나 창이 없어졌으면 할 일이 없다.
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            panel
+                .update(cx, |panel, cx| panel.export_to(path, generation, shown, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// 저장 창에서 고른 `path`로 내보낸다. 창이 떠 있는 동안 결과나 보이는 탭이 바뀌었으면 알리기만 한다.
+    ///
+    /// 열린 결과(더 받을 행이 남음)는 받아 둔 행을 받은 순서로 쓰고 남은 행을 이어 받아 쓴다. 그 밖은 받아
+    /// 둔 행을 보이는 순서로 쓴다.
+    fn export_to(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        shown: ShownTab,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation || shown != self.shown || !self.can_export(cx) {
+            self.notice = Some(RESULT_CHANGED_TEXT.into());
+            cx.notify();
+            return;
+        }
+        let earlier_complete = self.shown_earlier().map(|tab| !tab.truncated);
+        let delegate = self.shown_table().read(cx).delegate();
+        // 열린 결과(마지막 문장의 결과에 더 받을 행이 남음)면 그 실행과, 다음 묶음을 이미 요청했는지.
+        let open = match delegate.state {
+            QueryState::Streaming {
+                run,
+                more: true,
+                fetching,
+                ..
+            } if shown == ShownTab::Live => Some((run, fetching)),
+            _ => None,
+        };
+        let part = part_path(&path);
+        let (to, from) = csv_export::start(
+            path,
+            Arc::from(delegate.rows.columns()),
+            delegate.col_order.clone(),
+            cx.background_executor(),
+        );
+        self.exports += 1;
+        let rows = delegate.rows.clone();
+        let kind = if let Some((run, requested)) = open {
+            // 이어 받을 행이 뒤에 오도록 받은 순서로 쓴다. 정렬은 반영하지 않는다.
+            let _ = to.send(ToWriter::Rows { rows, order: None });
+            self.export = Some(LiveExport {
+                id: self.exports,
+                run,
+                to,
+                part,
+                requested,
+                finishing: false,
+                sorted: delegate.sort.is_some(),
+            });
+            self.live.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.state =
+                    std::mem::replace(&mut delegate.state, QueryState::Idle).start_export();
+                delegate.rows_to_file = true;
+                cx.notify();
+            });
+            ExportKind::Live(self.exports)
+        } else {
+            let complete =
+                earlier_complete.unwrap_or(matches!(delegate.state, QueryState::Done { .. }));
+            let order = delegate.row_order.clone();
+            let _ = to.send(ToWriter::Rows { rows, order });
+            let _ = to.send(ToWriter::Finish);
+            ExportKind::Closed { complete }
+        };
+        Self::watch_export(kind, from, cx);
+        cx.notify();
+    }
+
+    /// 쓰는 작업의 진행을 받아 패널에 넘긴다. 작업이 끝나면(진행 채널이 닫히면) 멈춘다.
+    fn watch_export(
+        kind: ExportKind,
+        mut from: UnboundedReceiver<FromWriter>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |panel, cx| {
+            while let Some(message) = from.recv().await {
+                let handled = panel.update(cx, |panel, cx| match kind {
+                    ExportKind::Live(id) => panel.on_live_export(id, message, cx),
+                    ExportKind::Closed { complete } => {
+                        panel.on_closed_export(message, complete, cx);
+                    }
+                });
+                if handled.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 이어 받으며 쓰는 내보내기의 진행. 묶음 하나를 다 썼으면 다음 묶음을 요청한다.
+    fn on_live_export(&mut self, id: u64, message: FromWriter, cx: &mut Context<Self>) {
+        let Some(export) = self.export.as_mut().filter(|export| export.id == id) else {
+            return;
+        };
+        let run = export.run;
+        match message {
+            FromWriter::Wrote { rows } => {
+                let request = !export.requested && !export.finishing;
+                export.requested |= request;
+                self.live.update(cx, |table, cx| {
+                    let delegate = table.delegate_mut();
+                    delegate.state =
+                        std::mem::replace(&mut delegate.state, QueryState::Idle).export_wrote(rows);
+                    if let (true, Some(session)) = (request, delegate.session.as_ref()) {
+                        session.next_chunk(run, CHUNK);
+                    }
+                    cx.notify();
+                });
+            }
+            FromWriter::Done { path, rows } => {
+                let sorted = export.sorted;
+                self.export = None;
+                self.export_dir = path.parent().map(Path::to_owned);
+                self.live.update(cx, |table, cx| {
+                    let delegate = table.delegate_mut();
+                    delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
+                        .export_done(rows, sorted);
+                    cx.notify();
+                });
+            }
+            // 사용자가 고르지 않은 이유로 멈췄다. 취소하지 않고 닫기만 한다(`BEGIN` 뒤라면 취소가
+            // 트랜잭션을 실패 상태로 만든다). 남은 행은 세션이 받아서 버린다.
+            FromWriter::Failed(reason) => {
+                self.export = None;
+                self.live.update(cx, |table, cx| {
+                    let delegate = table.delegate_mut();
+                    if let Some(session) = delegate.session.as_ref() {
+                        session.close(run);
+                    }
+                    delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
+                        .export_failed(reason);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 닫힌 결과를 쓰는 내보내기의 진행. 끝나면 알림으로 보인다.
+    fn on_closed_export(&mut self, message: FromWriter, complete: bool, cx: &mut Context<Self>) {
+        self.notice = Some(match message {
+            FromWriter::Wrote { .. } => return,
+            FromWriter::Done { path, rows } => {
+                self.export_dir = path.parent().map(Path::to_owned);
+                closed_export_text(rows, complete).into()
+            }
+            FromWriter::Failed(reason) => export_failed_text(&reason).into(),
+        });
+        cx.notify();
+    }
+
+    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 쓰던 `.part` 경로를 돌려준다.
+    fn abort_export(&mut self) -> Option<PathBuf> {
+        let export = self.export.take()?;
+        let _ = export.to.send(ToWriter::Abort);
+        Some(export.part)
+    }
+
+    /// 열린 결과가 더는 내보내는 중이 아닌데(취소, 실패, 연결 끊김, 닫힘) 내보내기가 남아 있으면 그만두고
+    /// 알린다.
+    fn stop_export_if_ended(&mut self, cx: &mut Context<Self>) {
+        let exporting = matches!(
+            self.live.read(cx).delegate().state,
+            QueryState::Exporting { .. }
+        );
+        if exporting || self.abort_export().is_none() {
+            return;
+        }
+        self.notice = Some(EXPORT_CANCELLED_TEXT.into());
+        cx.notify();
+    }
+
+    /// 내보내며 이어 받는 결과의 묶음과 끝은 표에 붙이지 않고 쓰는 작업에 넘긴다. 다룬 이벤트면 `None`.
+    fn route_to_file(
+        &mut self,
+        event: SessionEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionEvent> {
+        if !self.live.read(cx).delegate().rows_to_file {
+            return Some(event);
+        }
+        match event {
+            SessionEvent::Chunk { chunk, .. } => {
+                // 내보내기를 그만둔 뒤(취소 중)에 온 묶음은 버린다.
+                if let Some(export) = self.export.as_mut() {
+                    export.requested = false;
+                    let _ = export.to.send(ToWriter::Chunk(chunk));
+                }
+                None
+            }
+            SessionEvent::End { .. } => {
+                if let Some(export) = self.export.as_mut() {
+                    export.finishing = true;
+                    let _ = export.to.send(ToWriter::Finish);
+                } else {
+                    // 취소를 보냈는데 결과가 먼저 끝났다. 표에는 파일로 간 행이 빠져 있으므로 다 받은
+                    // 것으로 보이지 않고 취소됨으로 끝낸다.
+                    self.live.update(cx, |table, cx| {
+                        let delegate = table.delegate_mut();
+                        if let QueryState::Cancelling { received, .. } = delegate.state {
+                            delegate.state = QueryState::Cancelled { received };
+                        }
+                        cx.notify();
+                    });
+                }
+                None
+            }
+            other => Some(other),
+        }
+    }
+
     /// 새로 실행한다. 이전 실행이 아직 받는 중이면 먼저 취소하고 닫는다. 다 받지 않은 결과를 그냥
     /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다. 앞 문장 탭은 모두 버린다.
     pub fn run(
@@ -754,6 +1055,9 @@ impl ResultPanel {
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
+        // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
+        self.abort_export();
+        self.generation += 1;
         self.earlier.clear();
         self.dropped = 0;
         self.shown = ShownTab::Live;
@@ -825,6 +1129,7 @@ impl ResultPanel {
             }
             cx.notify();
         });
+        self.stop_export_if_ended(cx);
         cx.notify();
     }
 
@@ -837,6 +1142,7 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+        self.stop_export_if_ended(cx);
     }
 
     /// 세션 작업이 예기치 않게 끝났다. 실행 중인 실행을 `message`로 실패시키고 세션을 놓는다.
@@ -852,6 +1158,7 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+        self.stop_export_if_ended(cx);
     }
 
     /// 커서나 선택 영역에 실행할 문장이 없었다. 보낸 것이 없으므로, 실행 중인 실행이 있으면 그대로 둔다
@@ -867,9 +1174,13 @@ impl ResultPanel {
         });
     }
 
-    /// 창을 닫으려고 실행 중인 쿼리에 취소를 보냈다. 서버에 닿을 때까지 창이 잠깐 남는다.
+    /// 창을 닫으려고 실행 중인 쿼리에 취소를 보냈다. 서버에 닿을 때까지 창이 잠깐 남는다. 내보내며 이어
+    /// 받던 `.part`는 쓰는 작업을 기다리지 않고 바로 지운다. 창이 닫히면 앱이 끝나 작업이 돌지 않을 수 있다.
     pub fn show_closing(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
+        if let Some(part) = self.abort_export() {
+            let _ = std::fs::remove_file(part);
+        }
         cx.notify();
     }
 
@@ -890,6 +1201,7 @@ impl ResultPanel {
             delegate.state = QueryState::ReadOnlyBlocked;
             cx.notify();
         });
+        self.stop_export_if_ended(cx);
     }
 
     /// 세션 이벤트를 받는다. 지금 실행이 아닌 이벤트는 버린다. 앞 문장의 결과는 탭을 만든다(창이 필요하다).
@@ -906,6 +1218,9 @@ impl ResultPanel {
             self.add_earlier(index, result, window, cx);
             return;
         }
+        let Some(event) = self.route_to_file(event, cx) else {
+            return;
+        };
         let columns_arrived = matches!(event, SessionEvent::Columns { .. });
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -963,6 +1278,7 @@ impl ResultPanel {
             self.shown = ShownTab::Live;
             cx.notify();
         }
+        self.stop_export_if_ended(cx);
     }
 
     /// 앞 문장의 결과로 탭을 만들고 그 탭을 보인다. 탭 상한을 넘어 버린 결과는 수만 센다.
@@ -1135,6 +1451,7 @@ impl Render for ResultPanel {
         let status = self.status_text(cx);
         let tab_status = self.tab_status_text(cx);
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
+        let can_export = self.can_export(cx);
         let labels = self.tab_labels(cx);
         let selected = match self.shown {
             ShownTab::Earlier(ix) => ix,
@@ -1146,6 +1463,7 @@ impl Render for ResultPanel {
             .on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
             .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
+            .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
             .child(
                 h_flex()
                     .px_2()
@@ -1170,6 +1488,13 @@ impl Render for ResultPanel {
                             Label::new(text)
                                 .id("result-notice")
                                 .text_color(cx.theme().muted_foreground),
+                        )
+                    })
+                    .when(can_export, |this| {
+                        this.child(
+                            Button::new("export-csv")
+                                .label("CSV로 내보내기")
+                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
                         )
                     })
                     .when(can_cancel, |this| {

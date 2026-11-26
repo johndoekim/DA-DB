@@ -8,6 +8,7 @@
 //! | `fake slow rows N` | `fake rows N`과 같고 묶음마다 50 ms 기다린다 |
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
+//! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -179,12 +180,14 @@ impl Connection for FakeConnection {
             self.state.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        let (rows, delay, held) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
-            (Some(rows), Some(SLOW_CHUNK_DELAY), false)
+        let (rows, delay, later) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
+            (Some(rows), Some(SLOW_CHUNK_DELAY), LaterChunks::Ready)
         } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
-            (Some(rows), None, true)
+            (Some(rows), None, LaterChunks::Held)
+        } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
+            (Some(rows), None, LaterChunks::Broken)
         } else {
-            (sql.strip_prefix("fake rows "), None, false)
+            (sql.strip_prefix("fake rows "), None, LaterChunks::Ready)
         };
         if let Some(rows) = rows {
             let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
@@ -199,7 +202,7 @@ impl Connection for FakeConnection {
                 next: 0,
                 total,
                 delay,
-                held,
+                later,
                 lazy_end,
                 end_read: false,
                 state: Arc::clone(&self.state),
@@ -280,13 +283,23 @@ const FAKE_ROW_BYTES: usize = 1_024;
 /// `fake slow rows`가 묶음마다 기다리는 시간.
 const SLOW_CHUNK_DELAY: Duration = Duration::from_millis(50);
 
+/// 가짜 결과가 첫 묶음 뒤의 묶음을 내보내는 방식.
+#[derive(Clone, Copy)]
+enum LaterChunks {
+    /// 곧바로 내보낸다.
+    Ready,
+    /// `FakeState.release`가 알릴 때까지 붙잡는다(`fake held rows N`).
+    Held,
+    /// 서버 에러로 실패한다(`fake broken rows N`).
+    Broken,
+}
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
     delay: Option<Duration>,
-    /// 첫 묶음 뒤의 묶음을 `FakeState.release`까지 붙잡는지(`fake held rows N`).
-    held: bool,
+    later: LaterChunks,
     /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
     lazy_end: bool,
     /// `next_chunk`가 끝(`None`)을 돌려줬는지.
@@ -312,8 +325,18 @@ impl ResultStream for FakeStream {
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
         }
-        if self.held && self.next > 0 {
-            self.state.release.notified().await;
+        if self.next > 0 {
+            match self.later {
+                LaterChunks::Ready => {}
+                LaterChunks::Held => self.state.release.notified().await,
+                LaterChunks::Broken => {
+                    return Err(QueryError::Server(server_error(
+                        "22012",
+                        "division by zero",
+                        None,
+                    )));
+                }
+            }
         }
         self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
         let chunk = fake_chunk(self.next, rows);
