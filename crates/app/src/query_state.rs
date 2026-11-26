@@ -5,9 +5,71 @@
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, QueryError};
+use dadb_core::{ChunkLimit, FixedOffset, QueryError, Value};
 
 use crate::session::{RunId, SessionEvent};
+
+/// 탭을 주는 앞 문장 결과의 최대 수. 앞 결과 19개와 마지막 결과 하나로 탭 20개다(수행계획서 3.6절).
+/// 앞 탭은 묶음 하나(최대 4 MB)를 들고 있어 최악 80 MB다.
+pub const EARLIER_TABS: usize = 19;
+/// 탭 이름에 보이는 문장 앞부분의 글자 묶음 수.
+const TAB_LABEL_CHARS: usize = 30;
+/// 탭 이름을 만들 때 문장에서 모으는 최대 글자 수. 묶음 30개에 넉넉하고, 아주 긴 문장 전체를 훑지 않는다.
+const TAB_LABEL_SCAN: usize = 400;
+
+/// 결과 탭 이름: `{번호}: {문장 앞부분}`. `index`는 0부터 센 문장 번호다. 이어진 공백 문자(줄바꿈 포함)는
+/// 공백 하나로 줄이고, 앞부분이 글자 묶음 30개를 넘으면 자르고 `…`를 붙인다.
+pub fn tab_label(index: usize, sql: &str) -> String {
+    let mut head = String::new();
+    let mut taken = 0;
+    let mut pending_space = false;
+    let mut more = false;
+    for ch in sql.trim().chars() {
+        if taken == TAB_LABEL_SCAN {
+            more = true;
+            break;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space {
+            head.push(' ');
+            taken += 1;
+            pending_space = false;
+        }
+        head.push(ch);
+        taken += 1;
+    }
+    // 묶음 단위로 자르기와 그리지 않을 글자 빼기는 셀 표시와 같게 한다.
+    let mut text = Value::Text(head.into()).display_text(TAB_LABEL_CHARS, &FixedOffset::UTC);
+    if more && !text.ends_with('…') {
+        text.push('…');
+    }
+    format!("{}: {text}", index + 1)
+}
+
+/// 앞 문장 탭의 안내 문구. `truncated`이면 첫 묶음까지만 받은 것이다.
+pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String {
+    if truncated {
+        format!(
+            "처음 {}행만 받았다(나머지는 받아서 버렸다) · {columns}열",
+            with_commas(rows)
+        )
+    } else {
+        format!("{}행 × {columns}열", with_commas(rows))
+    }
+}
+
+/// 탭 상한을 넘어 버린 앞 결과가 있으면 상태 줄 뒤에 붙일 문구.
+pub fn dropped_text(dropped: usize) -> Option<String> {
+    (dropped > 0).then(|| {
+        format!(
+            " · 결과 {dropped}개는 탭 상한({}개)을 넘어 버렸다",
+            EARLIER_TABS + 1
+        )
+    })
+}
 
 /// 한 번에 받는 행 수.
 pub const CHUNK_ROWS: usize = 1_000;
@@ -970,5 +1032,57 @@ mod tests {
         // 글자 수(17) + 1은 입력 끝이다.
         assert_eq!(line_col(sql, 18), Some((1, 5)));
         assert_eq!(line_col(sql, 19), None);
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::{dropped_text, earlier_tab_text, tab_label};
+
+    #[test]
+    fn tab_label_collapses_whitespace_and_cuts_at_graphemes() {
+        assert_eq!(
+            tab_label(2, "SELECT *\n  FROM\torders"),
+            "3: SELECT * FROM orders"
+        );
+
+        let long = "SELECT abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(tab_label(0, long), "1: SELECT abcdefghijklmnopqrstuvw…");
+
+        let nfd = "\u{1112}\u{1161}\u{11AB}".repeat(40);
+        let label = tab_label(0, &nfd);
+        assert_eq!(
+            label,
+            format!("1: {}…", "\u{1112}\u{1161}\u{11AB}".repeat(30))
+        );
+    }
+
+    #[test]
+    fn tab_label_of_huge_statement_is_short() {
+        let huge = format!("INSERT INTO t VALUES {}", "(1),".repeat(500_000));
+
+        let label = tab_label(4, &huge);
+
+        assert!(label.starts_with("5: INSERT INTO t VALUES (1),"), "{label}");
+        assert!(label.ends_with('…'), "{label}");
+        assert!(label.chars().count() < 40, "{label}");
+    }
+
+    #[test]
+    fn earlier_tab_text_tells_whether_rows_were_cut() {
+        assert_eq!(earlier_tab_text(10, 20, false), "10행 × 20열");
+        assert_eq!(
+            earlier_tab_text(1_000, 20, true),
+            "처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열"
+        );
+    }
+
+    #[test]
+    fn dropped_text_names_the_tab_limit() {
+        assert_eq!(dropped_text(0), None);
+        assert_eq!(
+            dropped_text(2).as_deref(),
+            Some(" · 결과 2개는 탭 상한(20개)을 넘어 버렸다")
+        );
     }
 }

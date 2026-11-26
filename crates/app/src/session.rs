@@ -79,6 +79,26 @@ pub enum SessionEvent {
     Timing { run: RunId, elapsed: Duration },
     /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 남은 행은 세션이 받아서 버린다.
     IdleClosed { run: RunId },
+    /// 마지막이 아닌 `index`번째(0부터) 문장이 열 있는 결과를 냈다. 다음 문장을 같은 연결로 보내려면 이
+    /// 결과를 끝내야 하므로, 첫 묶음까지만 보내고 남은 행은 세션이 받아서 버린다.
+    Earlier {
+        run: RunId,
+        index: usize,
+        result: EarlierResult,
+    },
+}
+
+/// 마지막이 아닌 문장의 결과.
+#[derive(Debug)]
+pub enum EarlierResult {
+    /// 열 정보와 첫 묶음. 행이 없으면 `chunk`가 `None`이다. `truncated`이면 첫 묶음 뒤에 행이 더 있었다.
+    Rows {
+        columns: Arc<[ColumnInfo]>,
+        chunk: Option<ResultChunk>,
+        truncated: bool,
+    },
+    /// 탭 상한을 넘어 보내지 않았다. 행은 받아서 버린다.
+    Dropped,
 }
 
 impl SessionEvent {
@@ -93,7 +113,8 @@ impl SessionEvent {
             | Self::Failed { run, .. }
             | Self::Closed { run }
             | Self::Timing { run, .. }
-            | Self::IdleClosed { run } => *run,
+            | Self::IdleClosed { run }
+            | Self::Earlier { run, .. } => *run,
         }
     }
 }
@@ -105,6 +126,7 @@ enum Command {
         run: RunId,
         statements: Vec<String>,
         first: ChunkLimit,
+        earlier: usize,
     },
     NextChunk {
         run: RunId,
@@ -210,13 +232,17 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// 문장들을 순서대로 실행하고 첫 에러에서 멈춘다. 마지막 문장의 결과만 보내고, 열이 있으면 첫
-    /// 묶음(`first`)까지 받는다. 앞 문장이 낸 행은 받아서 버린다.
-    pub fn execute(&self, run: RunId, statements: Vec<String>, first: ChunkLimit) {
+    /// 문장들을 순서대로 실행하고 첫 에러에서 멈춘다. 마지막 문장의 결과는 열어 두고, 열이 있으면 첫
+    /// 묶음(`first`)까지 받는다.
+    ///
+    /// 앞 문장이 열 있는 결과를 내면 처음 `earlier`개까지는 첫 묶음을 [`SessionEvent::Earlier`]로
+    /// 보내고, 넘는 것은 [`EarlierResult::Dropped`]로 알린다. 어느 쪽이든 남은 행은 받아서 버린다.
+    pub fn execute(&self, run: RunId, statements: Vec<String>, first: ChunkLimit, earlier: usize) {
         self.send(Command::Execute {
             run,
             statements,
             first,
+            earlier,
         });
     }
 
@@ -310,6 +336,7 @@ async fn run_session(
             run,
             statements,
             first,
+            earlier,
         } = command
         else {
             continue;
@@ -318,6 +345,7 @@ async fn run_session(
             run,
             statements,
             first,
+            earlier,
         };
         match run_batch(&mut *connection, &batch, &mut exchange).await {
             Flow::Idle => {}
@@ -332,6 +360,8 @@ struct Batch {
     run: RunId,
     statements: Vec<String>,
     first: ChunkLimit,
+    /// 첫 묶음을 보낼 앞 결과의 최대 수.
+    earlier: usize,
 }
 
 /// 실행 하나의 번호와 첫 문장을 보낸 시각.
@@ -362,9 +392,11 @@ async fn run_batch(
         run,
         ref statements,
         first,
+        earlier,
     } = *batch;
     let count = statements.len();
     let mut started = None;
+    let mut earlier_left = earlier;
     for (index, sql) in statements.iter().enumerate() {
         match exchange.gate.begin(run, exchange.options.cancel_wait).await {
             Begin::Go => {}
@@ -393,7 +425,12 @@ async fn run_batch(
             exchange.gate.end();
             return flow;
         }
-        let go_on = discard(connection, sql, clock, exchange).await;
+        let previous = PreviousStatement {
+            index,
+            first,
+            clock,
+        };
+        let go_on = discard(connection, sql, previous, &mut earlier_left, exchange).await;
         exchange.gate.end();
         if !go_on {
             return Flow::Idle;
@@ -402,33 +439,110 @@ async fn run_batch(
     Flow::Idle
 }
 
-/// 마지막이 아닌 문장을 실행한다. 행을 내면 끝까지 받아서 버린다. 문장을 하나씩 실행했을 때와 결과가
-/// 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를 보내고 `false`.
+/// 마지막이 아닌 문장 하나.
+#[derive(Clone, Copy)]
+struct PreviousStatement {
+    /// 실행 안의 문장 번호(0부터).
+    index: usize,
+    /// 첫 묶음 한도.
+    first: ChunkLimit,
+    clock: Clock,
+}
+
+/// 마지막이 아닌 문장을 실행한다. 열 있는 결과를 내면 `earlier_left`가 남았을 때 첫 묶음을
+/// [`SessionEvent::Earlier`]로 보내고(남은 수를 하나 줄인다), 남은 행은 끝까지 받아서 버린다. 문장을 하나씩
+/// 실행했을 때와 결과가 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를
+/// 보내고 `false`.
 async fn discard(
     connection: &mut dyn Connection,
     sql: &str,
-    clock: Clock,
+    previous: PreviousStatement,
+    earlier_left: &mut usize,
     exchange: &Exchange<'_>,
 ) -> bool {
+    let PreviousStatement {
+        index,
+        first,
+        clock,
+    } = previous;
+    let run = clock.run;
     let failed = |error| {
         exchange.send(clock.timing());
-        exchange.send(SessionEvent::Failed {
-            run: clock.run,
-            error,
-        });
+        exchange.send(SessionEvent::Failed { run, error });
         false
     };
-    match connection.execute(sql).await {
-        Ok(Execution::Command { .. }) => true,
-        Ok(Execution::Rows(mut stream)) => loop {
-            match stream.next_chunk(CHUNK).await {
-                Ok(Some(_)) => {}
-                Ok(None) => break true,
-                Err(error) => break failed(error),
-            }
-        },
-        Err(error) => failed(error),
+    let mut stream = match connection.execute(sql).await {
+        Ok(Execution::Command { .. }) => return true,
+        Ok(Execution::Rows(stream)) => stream,
+        Err(error) => return failed(error),
+    };
+    if *earlier_left == 0 {
+        exchange.send(SessionEvent::Earlier {
+            run,
+            index,
+            result: EarlierResult::Dropped,
+        });
+    } else {
+        *earlier_left -= 1;
+        let columns = Arc::clone(stream.columns());
+        let (chunk, rest) = first_rows(&mut *stream, first).await;
+        // 첫 묶음을 받았으면 뒤에서 실패해도 받은 만큼은 보인다.
+        if chunk.is_some() || matches!(rest, Rest::Finished) {
+            exchange.send(SessionEvent::Earlier {
+                run,
+                index,
+                result: EarlierResult::Rows {
+                    columns,
+                    chunk,
+                    truncated: !matches!(rest, Rest::Finished),
+                },
+            });
+        }
+        match rest {
+            Rest::Finished => return true,
+            Rest::More => {}
+            Rest::Failed(error) => return failed(error),
+        }
     }
+    loop {
+        match stream.next_chunk(CHUNK).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break true,
+            Err(error) => break failed(error),
+        }
+    }
+}
+
+/// 앞 결과의 첫 묶음 뒤에 남은 것.
+enum Rest {
+    /// 끝까지 받았다.
+    Finished,
+    /// 행이 더 있다(한 묶음을 더 받아 버렸다).
+    More,
+    /// 받다가 실패했다.
+    Failed(QueryError),
+}
+
+/// 앞 결과의 첫 묶음을 받고, 끝났는지 본다. 스트림이 끝을 아직 읽지 않았으면 한 묶음을 더 받아 본다. 행
+/// 수가 묶음 한도와 같은 결과를 "다 받지 않음"으로 보이지 않으려는 것이다.
+async fn first_rows(
+    stream: &mut dyn ResultStream,
+    first: ChunkLimit,
+) -> (Option<ResultChunk>, Rest) {
+    let chunk = match stream.next_chunk(first).await {
+        Ok(Some(chunk)) => chunk,
+        Ok(None) => return (None, Rest::Finished),
+        Err(error) => return (None, Rest::Failed(error)),
+    };
+    if stream.finished() {
+        return (Some(chunk), Rest::Finished);
+    }
+    let rest = match stream.next_chunk(CHUNK).await {
+        Ok(None) => Rest::Finished,
+        Ok(Some(_)) => Rest::More,
+        Err(error) => Rest::Failed(error),
+    };
+    (Some(chunk), rest)
 }
 
 /// 마지막 문장을 실행하고, 열이 있는 결과면 닫힐 때까지 명령을 받아 묶음을 보낸다.
@@ -570,14 +684,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ChunkLimit, ConnectError, ConnectionConfig, Password, QueryError, SqlDialect,
-        TlsMode, Transport,
+        AccessMode, ChunkLimit, ConnectError, ConnectionConfig, Password, QueryError, ResultChunk,
+        SqlDialect, TlsMode, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{RunId, Session, SessionEvent, SessionOptions, connect};
+    use super::{EarlierResult, RunId, Session, SessionEvent, SessionOptions, connect};
     use crate::fake_driver::{FakeDriver, FakeState};
-    use crate::query_state::CHUNK;
+    use crate::query_state::{CHUNK, EARLIER_TABS};
 
     const RUN: RunId = RunId(1);
 
@@ -707,7 +821,7 @@ mod tests {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
 
-        handle.execute(RUN, vec!["fake rows 2500".into()], CHUNK);
+        handle.execute(RUN, vec!["fake rows 2500".into()], CHUNK, EARLIER_TABS);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -731,7 +845,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake update".into()], CHUNK);
+            .execute(RUN, vec!["fake update".into()], CHUNK, EARLIER_TABS);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -748,7 +862,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake error".into()], CHUNK);
+            .execute(RUN, vec!["fake error".into()], CHUNK, EARLIER_TABS);
 
         let event = next_event(&mut events).await;
         let SessionEvent::Failed {
@@ -766,7 +880,7 @@ mod tests {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
 
-        handle.execute(RUN, vec!["fake sleep".into()], CHUNK);
+        handle.execute(RUN, vec!["fake sleep".into()], CHUNK, EARLIER_TABS);
         handle.cancel(RUN);
 
         assert!(matches!(
@@ -782,12 +896,12 @@ mod tests {
     async fn close_releases_stream_and_next_execute_runs() {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
         handle.close(RUN);
-        handle.execute(RunId(2), vec!["fake update".into()], CHUNK);
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -804,7 +918,7 @@ mod tests {
         let (session, _events, state) = connected().await;
         session
             .handle()
-            .execute(RUN, vec!["fake sleep".into()], CHUNK);
+            .execute(RUN, vec!["fake sleep".into()], CHUNK, EARLIER_TABS);
         // 세션 작업이 실행을 시작할 때까지 기다린다.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -832,9 +946,12 @@ mod tests {
     async fn batch_runs_in_order_and_reports_last_result() {
         let (session, mut events, state) = connected().await;
 
-        session
-            .handle()
-            .execute(RUN, sqls(&["fake update", "fake rows 10"]), CHUNK);
+        session.handle().execute(
+            RUN,
+            sqls(&["fake update", "fake rows 10"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
 
         assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
         assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
@@ -865,6 +982,7 @@ mod tests {
             RUN,
             sqls(&["fake update", "fake error", "fake update"]),
             CHUNK,
+            EARLIER_TABS,
         );
 
         assert!(is_statement(&next_any_event(&mut events).await, 0, 3));
@@ -891,12 +1009,19 @@ mod tests {
 
     #[tokio::test]
     async fn batch_discards_intermediate_rows() {
-        let (session, mut events, _) = connected().await;
+        let (session, mut events, state) = connected().await;
 
-        session
-            .handle()
-            .execute(RUN, sqls(&["fake rows 2500", "fake update"]), CHUNK);
+        session.handle().execute(
+            RUN,
+            sqls(&["fake rows 2500", "fake update"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
 
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((0, Some((1_000, true))))
+        );
         assert!(matches!(
             next_event(&mut events).await,
             SessionEvent::Command {
@@ -904,13 +1029,20 @@ mod tests {
                 rows_affected: Some(3)
             }
         ));
+        // 앞 문장의 남은 행은 받아서 버렸다(문장을 하나씩 실행했을 때와 같다).
+        assert_eq!(state.read_rows.load(Ordering::SeqCst), 2_500);
     }
 
     #[tokio::test]
     async fn cancel_stops_batch() {
         let (session, mut events, state) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, sqls(&["fake sleep", "fake update"]), CHUNK);
+        handle.execute(
+            RUN,
+            sqls(&["fake sleep", "fake update"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
         wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
 
         handle.cancel(RUN);
@@ -933,7 +1065,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+            .execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
 
         next_event(&mut events).await;
         assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
@@ -952,7 +1084,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+            .execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
 
         next_event(&mut events).await;
         next_event(&mut events).await;
@@ -972,7 +1104,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake rows 1000 lazy".into()], CHUNK);
+            .execute(RUN, vec!["fake rows 1000 lazy".into()], CHUNK, EARLIER_TABS);
 
         next_event(&mut events).await;
         assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
@@ -988,13 +1120,20 @@ mod tests {
     async fn cancel_between_statements_reports_next_turn() {
         let (session, mut events, state) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, sqls(&["fake slow rows 2500", "fake update"]), CHUNK);
+        handle.execute(
+            RUN,
+            sqls(&["fake slow rows 2500", "fake update"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
         assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
         // 첫 문장의 행을 받아서 버리는 동안 취소한다. 가짜 스트림은 취소에 멈추지 않으므로 첫 문장은 끝난다.
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         handle.cancel(RUN);
 
+        // 첫 문장의 첫 묶음은 앞 결과로 온다.
+        assert!(earlier(&next_any_event(&mut events).await).is_some());
         assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
         assert!(matches!(
             next_any_event(&mut events).await,
@@ -1010,7 +1149,7 @@ mod tests {
     async fn fetch_restarts_idle_timer() {
         let (session, mut events, _) = connected_with(idle_after(Duration::from_millis(400))).await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
@@ -1030,7 +1169,7 @@ mod tests {
         let (session, mut events, state) =
             connected_with(idle_after(Duration::from_millis(200))).await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake slow rows 5000".into()], CHUNK);
+        handle.execute(RUN, vec!["fake slow rows 5000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
         assert!(matches!(
@@ -1038,7 +1177,7 @@ mod tests {
             SessionEvent::IdleClosed { run: RUN }
         ));
 
-        handle.execute(RunId(2), vec!["fake update".into()], CHUNK);
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -1059,6 +1198,7 @@ mod tests {
             SessionEvent::Failed { .. } => "failed",
             SessionEvent::Closed { .. } => "closed",
             SessionEvent::IdleClosed { .. } => "idle-closed",
+            SessionEvent::Earlier { .. } => "earlier",
         }
     }
 
@@ -1081,17 +1221,22 @@ mod tests {
         let (session, mut events, _) = connected().await;
         let handle = session.handle();
 
-        handle.execute(RUN, vec!["fake update".into()], CHUNK);
+        handle.execute(RUN, vec!["fake update".into()], CHUNK, EARLIER_TABS);
         assert_eq!(
             kinds_until(&mut events, "command").await,
             ["statement", "timing", "command"]
         );
-        handle.execute(RunId(2), vec!["fake error".into()], CHUNK);
+        handle.execute(RunId(2), vec!["fake error".into()], CHUNK, EARLIER_TABS);
         assert_eq!(
             kinds_until(&mut events, "failed").await,
             ["statement", "timing", "failed"]
         );
-        handle.execute(RunId(3), sqls(&["fake update", "fake rows 10"]), CHUNK);
+        handle.execute(
+            RunId(3),
+            sqls(&["fake update", "fake rows 10"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
         assert_eq!(
             kinds_until(&mut events, "end").await,
             [
@@ -1114,7 +1259,7 @@ mod tests {
             bytes: 10 * 1_024,
         };
 
-        handle.execute(RUN, vec!["fake rows 25".into()], small);
+        handle.execute(RUN, vec!["fake rows 25".into()], small, EARLIER_TABS);
 
         assert!(matches!(
             next_event(&mut events).await,
@@ -1136,13 +1281,13 @@ mod tests {
         let (session, mut events, state) = connected().await;
         *state.cancel_delay.lock().unwrap() = Duration::from_millis(200);
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK);
+        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
         handle.cancel(RUN);
         handle.close(RUN);
-        handle.execute(RunId(2), vec!["fake update".into()], CHUNK);
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
 
         loop {
             if let SessionEvent::Command { run: RunId(2), .. } = next_event(&mut events).await {
@@ -1160,10 +1305,10 @@ mod tests {
     async fn dropping_session_skips_queued_execute() {
         let (session, _events, state) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake sleep".into()], CHUNK);
+        handle.execute(RUN, vec!["fake sleep".into()], CHUNK, EARLIER_TABS);
         wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
 
-        handle.execute(RunId(2), vec!["fake update".into()], CHUNK);
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
         drop(session);
 
         wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
@@ -1177,7 +1322,7 @@ mod tests {
 
         session
             .handle()
-            .execute(RUN, vec!["fake panic".into()], CHUNK);
+            .execute(RUN, vec!["fake panic".into()], CHUNK, EARLIER_TABS);
 
         // 문장 진행 알림 뒤에 패닉한다. 그 밖의 이벤트 없이 채널이 닫혀야 한다.
         let closed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1191,6 +1336,168 @@ mod tests {
         .await
         .expect("5초 안에 채널이 닫혀야 한다");
         assert!(closed.is_none(), "{closed:?}");
+    }
+
+    /// 앞 결과 이벤트를 `(문장 번호, 행 수, 다 받지 않았는지)`로, 버린 것은 `None`으로.
+    fn earlier(event: &SessionEvent) -> Option<(usize, Option<(usize, bool)>)> {
+        match event {
+            SessionEvent::Earlier {
+                run: RUN,
+                index,
+                result:
+                    EarlierResult::Rows {
+                        chunk, truncated, ..
+                    },
+            } => Some((
+                *index,
+                Some((chunk.as_ref().map_or(0, ResultChunk::row_count), *truncated)),
+            )),
+            SessionEvent::Earlier {
+                run: RUN,
+                index,
+                result: EarlierResult::Dropped,
+            } => Some((*index, None)),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_reports_each_earlier_result() {
+        let (session, mut events, _) = connected().await;
+
+        session.handle().execute(
+            RUN,
+            sqls(&[
+                "fake rows 10",
+                "fake update",
+                "fake rows 1500",
+                "fake rows 5",
+            ]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((0, Some((10, false))))
+        );
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((2, Some((1_000, true))))
+        );
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Columns { run: RUN, .. }
+        ));
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 5);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::End { run: RUN }
+        ));
+    }
+
+    #[tokio::test]
+    async fn exact_chunk_earlier_result_is_not_truncated() {
+        let (session, mut events, _) = connected().await;
+
+        session.handle().execute(
+            RUN,
+            sqls(&["fake rows 1000 lazy", "fake rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((0, Some((1_000, false))))
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_result_without_rows_has_no_chunk() {
+        let (session, mut events, _) = connected().await;
+
+        session.handle().execute(
+            RUN,
+            sqls(&["fake rows 0", "fake rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        let event = next_event(&mut events).await;
+        assert!(
+            matches!(
+                &event,
+                SessionEvent::Earlier {
+                    index: 0,
+                    result: EarlierResult::Rows {
+                        chunk: None,
+                        truncated: false,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_results_over_limit_are_dropped() {
+        let (session, mut events, state) = connected().await;
+
+        session.handle().execute(
+            RUN,
+            sqls(&["fake rows 3", "fake rows 3", "fake rows 3", "fake rows 3"]),
+            CHUNK,
+            2,
+        );
+
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((0, Some((3, false))))
+        );
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((1, Some((3, false))))
+        );
+        assert_eq!(earlier(&next_event(&mut events).await), Some((2, None)));
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Columns { run: RUN, .. }
+        ));
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 3);
+        assert_eq!(state.read_rows.load(Ordering::SeqCst), 12);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_earlier_result_stops_batch() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["fake slow rows 5000", "fake rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert_eq!(
+            earlier(&next_event(&mut events).await),
+            Some((0, Some((1_000, true))))
+        );
+
+        handle.cancel(RUN);
+
+        loop {
+            match next_event(&mut events).await {
+                SessionEvent::Failed {
+                    run: RUN,
+                    error: QueryError::Cancelled,
+                } => break,
+                SessionEvent::Columns { .. } => panic!("마지막 문장을 보내면 안 된다"),
+                _ => {}
+            }
+        }
+        assert_eq!(*state.executed.lock().unwrap(), ["fake slow rows 5000"]);
     }
 
     #[tokio::test]

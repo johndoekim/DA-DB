@@ -2,24 +2,32 @@
 //!
 //! 셀 값은 `dadb_core::Value` 그대로 두고, `DataTable`이 화면에 그리는 셀만 [`Value::display_text`]로
 //! 문자열로 바꾼다.
+//!
+//! 여러 문장을 실행하면 열 있는 결과를 낸 문장마다 탭을 둔다. 앞 문장의 탭은 첫 묶음까지만 들고, 마지막
+//! 문장의 결과(`live`)만 열어 두고 스크롤로 이어 받는다.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_core::{ColumnKind, ResultRows, Value};
+use dadb_core::{ColumnInfo, ColumnKind, ResultChunk, ResultRows, Value};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Stateful, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Pixels, Render, SharedString, Stateful, Styled as _, Subscription, Task,
+    Window, div, px,
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
-use crate::query_state::{CHUNK, CHUNK_ROWS, Elapsed, Progress, QueryState};
-use crate::session::{RunId, SessionEvent, SessionHandle};
+use crate::query_state::{
+    CHUNK, CHUNK_ROWS, EARLIER_TABS, Elapsed, Progress, QueryState, dropped_text, earlier_tab_text,
+    tab_label,
+};
+use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 pub const CELL_TEXT_MAX_CHARS: usize = 200;
@@ -149,7 +157,7 @@ impl ResultTableDelegate {
     }
 
     /// `row`행 `col`열 셀에 보여 줄 문자열. 범위 밖이면 `None`.
-    pub fn cell_text(&self, row: usize, col: usize) -> Option<String> {
+    pub fn display_cell(&self, row: usize, col: usize) -> Option<String> {
         let max_chars = self
             .char_limits
             .get(col)
@@ -245,7 +253,7 @@ impl TableDelegate for ResultTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let is_null = matches!(self.rows.cell(row_ix, col_ix), Some(Value::Null));
-        let text = self.cell_text(row_ix, col_ix).unwrap_or_default();
+        let text = self.display_cell(row_ix, col_ix).unwrap_or_default();
         self.converted_cells += 1;
         // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
         let cell: AnyElement = if is_null {
@@ -282,9 +290,35 @@ pub enum FetchMode {
     All,
 }
 
+/// 앞 문장의 결과 탭. 첫 묶음까지만 들고, 세션과 이어져 있지 않다.
+struct ResultTab {
+    table: Entity<TableState<ResultTableDelegate>>,
+    label: SharedString,
+    /// 첫 묶음 뒤에 행이 더 있었다(받아서 버렸다).
+    truncated: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// 보이는 결과 탭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownTab {
+    /// `n`번째 앞 문장 탭.
+    Earlier(usize),
+    /// 마지막 문장의 결과.
+    Live,
+}
+
 /// 결과 표와 상태 줄.
 pub struct ResultPanel {
-    table: Entity<TableState<ResultTableDelegate>>,
+    /// 마지막 문장의 결과. 실행 상태, 진행, 시간, 세션도 이 표의 delegate가 든다.
+    live: Entity<TableState<ResultTableDelegate>>,
+    /// 앞 문장의 결과 탭. 새로 실행하면 버린다.
+    earlier: Vec<ResultTab>,
+    shown: ShownTab,
+    /// 탭 상한을 넘어 버린 앞 결과 수.
+    dropped: usize,
+    /// 지금 실행의 문장마다 탭 이름.
+    labels: Vec<SharedString>,
     /// 첫 응답을 기다리는 동안 1초마다 상태 줄을 다시 그리는 작업. 새 실행이 오면 바꾼다.
     ticker: Option<Task<()>>,
     /// 창을 닫으려고 취소를 보내는 중이다.
@@ -292,32 +326,45 @@ pub struct ResultPanel {
     _subscriptions: Vec<Subscription>,
 }
 
+/// 결과 표 하나와, 그 표를 지켜보는 구독(열 너비, 다시 그리기)을 만든다.
+fn new_table(
+    window: &mut Window,
+    cx: &mut Context<ResultPanel>,
+) -> (Entity<TableState<ResultTableDelegate>>, Vec<Subscription>) {
+    // 열 옮기기는 GPUI Kit이 머리글만 옮기고 셀은 delegate가 원래 순서로 그려 어긋난다.
+    // 열 옮기기는 Phase 1 기능이라 그때 delegate에 열 순서를 두고 켠다.
+    let table =
+        cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx).col_movable(false));
+    let widths = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+        if let TableEvent::ColumnWidthsChanged(widths) = event {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().set_column_widths(widths);
+                cx.notify();
+            });
+        }
+    });
+    // 다음 묶음 요청(load_more)은 표 안에서 상태를 바꾸므로, 표가 바뀌면 상태 줄도 다시 그린다.
+    let redraw = cx.observe(&table, |_, _, cx| cx.notify());
+    (table, vec![widths, redraw])
+}
+
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // 열 옮기기는 GPUI Kit이 머리글만 옮기고 셀은 delegate가 원래 순서로 그려 어긋난다.
-        // 열 옮기기는 Phase 1 기능이라 그때 delegate에 열 순서를 두고 켠다.
-        let table =
-            cx.new(|cx| TableState::new(ResultTableDelegate::new(), window, cx).col_movable(false));
-        let widths = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
-            if let TableEvent::ColumnWidthsChanged(widths) = event {
-                table.update(cx, |table, cx| {
-                    table.delegate_mut().set_column_widths(widths);
-                    cx.notify();
-                });
-            }
-        });
-        // 다음 묶음 요청(load_more)은 표 안에서 상태를 바꾸므로, 표가 바뀌면 상태 줄도 다시 그린다.
-        let redraw = cx.observe(&table, |_, _, cx| cx.notify());
+        let (live, subscriptions) = new_table(window, cx);
         Self {
-            table,
+            live,
+            earlier: Vec::new(),
+            shown: ShownTab::Live,
+            dropped: 0,
+            labels: Vec::new(),
             ticker: None,
             closing: false,
-            _subscriptions: vec![widths, redraw],
+            _subscriptions: subscriptions,
         }
     }
 
     /// 새로 실행한다. 이전 실행이 아직 받는 중이면 먼저 취소하고 닫는다. 다 받지 않은 결과를 그냥
-    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
+    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다. 앞 문장 탭은 모두 버린다.
     pub fn run(
         &mut self,
         run: RunId,
@@ -326,7 +373,15 @@ impl ResultPanel {
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
-        self.table.update(cx, |table, cx| {
+        self.earlier.clear();
+        self.dropped = 0;
+        self.shown = ShownTab::Live;
+        self.labels = statements
+            .iter()
+            .enumerate()
+            .map(|(index, sql)| tab_label(index, sql).into())
+            .collect();
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.cancel_active_run();
             delegate.set_rows(ResultRows::new(Arc::from([])));
@@ -340,7 +395,7 @@ impl ResultPanel {
             delegate.took = None;
             delegate.mode = mode;
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
-            session.execute(run, statements, CHUNK);
+            session.execute(run, statements, CHUNK, EARLIER_TABS);
             delegate.session = Some(session);
             // 새 결과는 맨 위부터 보여 준다.
             table.scroll_to_row(0, cx);
@@ -357,7 +412,7 @@ impl ResultPanel {
                 cx.background_executor().timer(TICK).await;
                 let waiting = this.update(cx, |panel, cx| {
                     cx.notify();
-                    panel.table.read(cx).delegate().waiting()
+                    panel.live.read(cx).delegate().waiting()
                 });
                 if !matches!(waiting, Ok(true)) {
                     return;
@@ -370,7 +425,7 @@ impl ResultPanel {
     /// 그래서 다음 프레임에 바뀐다. 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누르면
     /// 취소만 다시 보낸다(실행 직전에 보낸 취소는 서버가 쉬고 있어 무시될 수 있다).
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             if !delegate.state.can_cancel() {
                 return;
@@ -392,7 +447,7 @@ impl ResultPanel {
 
     /// 세션을 버렸다(다시 연결, 연결 끊김). 지금 실행에는 이벤트가 더 오지 않으므로 끝낸다.
     pub fn detach_session(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).session_dropped();
@@ -403,7 +458,7 @@ impl ResultPanel {
 
     /// 세션 작업이 예기치 않게 끝났다. 실행 중인 실행을 `message`로 실패시키고 세션을 놓는다.
     pub fn session_failed(&mut self, message: &str, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             if delegate.state.active_run().is_some() {
                 delegate.state = QueryState::Failed {
@@ -419,7 +474,7 @@ impl ResultPanel {
     /// 커서나 선택 영역에 실행할 문장이 없었다. 보낸 것이 없으므로, 실행 중인 실행이 있으면 그대로 둔다
     /// (그 실행을 취소하려면 실행 중인 쓰기 확인을 거쳐야 한다).
     pub fn show_nothing_to_run(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             if delegate.state.active_run().is_none() {
                 delegate.state = QueryState::NothingToRun;
@@ -437,7 +492,7 @@ impl ResultPanel {
 
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             table.delegate_mut().state = QueryState::NotConnected;
             cx.notify();
         });
@@ -446,7 +501,7 @@ impl ResultPanel {
     /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다. 새로 실행하려 한 것이므로 이전 실행이
     /// 아직 받는 중이면 `run`처럼 먼저 취소하고 닫는다. 상태만 바꾸면 그 실행을 더는 취소할 수 없다.
     pub fn show_read_only_blocked(&mut self, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.cancel_active_run();
             delegate.state = QueryState::ReadOnlyBlocked;
@@ -454,13 +509,23 @@ impl ResultPanel {
         });
     }
 
-    /// 세션 이벤트를 받는다. 지금 실행이 아닌 이벤트는 버린다.
-    pub fn handle_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| {
+    /// 세션 이벤트를 받는다. 지금 실행이 아닌 이벤트는 버린다. 앞 문장의 결과는 탭을 만든다(창이 필요하다).
+    pub fn handle_event(
+        &mut self,
+        event: SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.read(cx).delegate().state.active_run() != Some(event.run()) {
+            return;
+        }
+        if let SessionEvent::Earlier { index, result, .. } = event {
+            self.add_earlier(index, result, window, cx);
+            return;
+        }
+        let columns_arrived = matches!(event, SessionEvent::Columns { .. });
+        self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            if delegate.state.active_run() != Some(event.run()) {
-                return;
-            }
             delegate.state =
                 std::mem::replace(&mut delegate.state, QueryState::Idle).on_event(&event);
             // 받는 중이거나 취소 중에 온 열과 행은 붙인다. 취소를 보냈어도 쿼리가 먼저 끝나면 정상
@@ -497,7 +562,8 @@ impl ResultPanel {
                 | SessionEvent::Command { .. }
                 | SessionEvent::Failed { .. }
                 | SessionEvent::Closed { .. }
-                | SessionEvent::IdleClosed { .. } => {}
+                | SessionEvent::IdleClosed { .. }
+                | SessionEvent::Earlier { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
             if columns_changed {
@@ -505,27 +571,128 @@ impl ResultPanel {
             }
             cx.notify();
         });
+        // 마지막 문장의 결과가 열리면 그 탭을 보인다(취소 중에 온 열은 붙이지 않았으므로 열이 있을 때만).
+        if columns_arrived && self.live_has_columns(cx) {
+            self.shown = ShownTab::Live;
+            cx.notify();
+        }
+    }
+
+    /// 앞 문장의 결과로 탭을 만들고 그 탭을 보인다. 탭 상한을 넘어 버린 결과는 수만 센다.
+    fn add_earlier(
+        &mut self,
+        index: usize,
+        result: EarlierResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let EarlierResult::Rows {
+            columns,
+            chunk,
+            truncated,
+        } = result
+        else {
+            self.dropped += 1;
+            cx.notify();
+            return;
+        };
+        let (table, subscriptions) = new_table(window, cx);
+        table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.set_rows(earlier_rows(columns, chunk));
+            delegate.state = QueryState::Done {
+                rows: delegate.rows.row_count(),
+            };
+            table.refresh(cx);
+        });
+        let label = self
+            .labels
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| tab_label(index, "").into());
+        self.earlier.push(ResultTab {
+            table,
+            label,
+            truncated,
+            _subscriptions: subscriptions,
+        });
+        self.shown = ShownTab::Earlier(self.earlier.len() - 1);
+        cx.notify();
+    }
+
+    /// 마지막 문장의 결과에 열이 있는지(탭으로 보일지).
+    fn live_has_columns(&self, cx: &App) -> bool {
+        !self.live.read(cx).delegate().rows.columns().is_empty()
+    }
+
+    /// 탭 이름들. 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
+    pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
+        let live = self
+            .live_has_columns(cx)
+            .then(|| self.labels.last().cloned().unwrap_or_default());
+        self.earlier
+            .iter()
+            .map(|tab| tab.label.clone())
+            .chain(live)
+            .collect()
+    }
+
+    /// 탭 줄에서 `ix`번째 탭을 골랐다.
+    fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.shown = if ix < self.earlier.len() {
+            ShownTab::Earlier(ix)
+        } else {
+            ShownTab::Live
+        };
+        cx.notify();
+    }
+
+    /// 보이는 탭의 앞 문장 탭. 마지막 문장의 결과를 보고 있으면 `None`.
+    fn shown_earlier(&self) -> Option<&ResultTab> {
+        match self.shown {
+            ShownTab::Earlier(ix) => self.earlier.get(ix),
+            ShownTab::Live => None,
+        }
+    }
+
+    /// 보이는 탭의 표.
+    pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
+        self.shown_earlier().map_or(&self.live, |tab| &tab.table)
+    }
+
+    #[cfg(test)]
+    pub fn shown_tab(&self) -> ShownTab {
+        self.shown
     }
 
     /// 지금까지 받은 행 수.
     #[cfg(any(test, feature = "frame-probe"))]
     pub fn row_count(&self, cx: &App) -> usize {
-        self.table.read(cx).delegate().rows.row_count()
+        self.live.read(cx).delegate().rows.row_count()
     }
 
     pub fn state(&self, cx: &App) -> QueryState {
-        self.table.read(cx).delegate().state.clone()
+        self.live.read(cx).delegate().state.clone()
     }
 
     #[cfg(any(test, feature = "frame-probe"))]
     pub fn table(&self) -> &Entity<TableState<ResultTableDelegate>> {
-        &self.table
+        &self.live
     }
+}
+
+/// 앞 문장 탭의 행. 드라이버가 열 정보와 다른 묶음을 보냈으면(드라이버 버그) 행 없이 열만 보인다.
+fn earlier_rows(columns: Arc<[ColumnInfo]>, chunk: Option<ResultChunk>) -> ResultRows {
+    let mut rows = ResultRows::new(columns);
+    if let Some(chunk) = chunk {
+        let _ = rows.push_chunk(chunk);
+    }
+    rows
 }
 
 impl Render for ResultPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let delegate = self.table.read(cx).delegate();
+        let delegate = self.live.read(cx).delegate();
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let elapsed = match (delegate.took, delegate.started) {
             (Some(took), _) => Elapsed::Took(took),
@@ -539,11 +706,26 @@ impl Render for ResultPanel {
         let status = if self.closing {
             "취소를 보내는 중…".to_owned()
         } else {
-            delegate
-                .state
-                .status_text(delegate.rows.columns().len(), delegate.progress, elapsed)
+            let mut status = delegate.state.status_text(
+                delegate.rows.columns().len(),
+                delegate.progress,
+                elapsed,
+            );
+            if let Some(dropped) = dropped_text(self.dropped) {
+                status.push_str(&dropped);
+            }
+            status
         };
         let can_cancel = delegate.state.can_cancel();
+        let tab_status = self.shown_earlier().map(|tab| {
+            let rows = &tab.table.read(cx).delegate().rows;
+            earlier_tab_text(rows.row_count(), rows.columns().len(), tab.truncated)
+        });
+        let labels = self.tab_labels(cx);
+        let selected = match self.shown {
+            ShownTab::Earlier(ix) => ix,
+            ShownTab::Live => self.earlier.len(),
+        };
         v_flex()
             .size_full()
             .child(
@@ -558,6 +740,13 @@ impl Render for ResultPanel {
                             .id("query-status")
                             .text_color(cx.theme().muted_foreground),
                     )
+                    .when_some(tab_status, |this, text| {
+                        this.child(
+                            Label::new(text)
+                                .id("tab-status")
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                    })
                     .when(can_cancel, |this| {
                         this.child(
                             Button::new("cancel-query")
@@ -566,12 +755,21 @@ impl Render for ResultPanel {
                         )
                     }),
             )
+            // 결과가 하나면 탭 줄을 그리지 않는다. 문장 하나를 실행하는 흔한 경우의 화면과 비용이 같다.
+            .when(labels.len() > 1, |this| {
+                this.child(
+                    TabBar::new("result-tabs")
+                        .selected_index(selected)
+                        .children(labels.into_iter().map(|label| Tab::new().label(label)))
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .when_some(TABLE_FONT, gpui_kit::Styled::font_family)
-                    .child(DataTable::new(&self.table).stripe(true)),
+                    .child(DataTable::new(self.shown_table()).stripe(true)),
             )
     }
 }
@@ -605,7 +803,7 @@ mod tests {
     fn cell_text_fits_column_width() {
         let delegate = loaded_delegate();
 
-        let memo = delegate.cell_text(0, MEMO).unwrap();
+        let memo = delegate.display_cell(0, MEMO).unwrap();
 
         // 메모 열(200px)은 약 300자라 34자에서 자르고 `…`를 붙인다.
         assert_eq!(memo.chars().count(), 35);
@@ -619,7 +817,7 @@ mod tests {
 
         delegate.set_column_widths(&widths);
 
-        let memo = delegate.cell_text(0, MEMO).unwrap();
+        let memo = delegate.display_cell(0, MEMO).unwrap();
         assert_eq!(memo.chars().count(), CELL_TEXT_MAX_CHARS + 1);
     }
 }

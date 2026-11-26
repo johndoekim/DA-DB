@@ -661,7 +661,7 @@ impl MainView {
         }
         // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다.
         self.results
-            .update(cx, |results, cx| results.handle_event(event, cx));
+            .update(cx, |results, cx| results.handle_event(event, window, cx));
         if lost {
             self.disconnect(ConnectionStatus::Disconnected, None, cx);
         }
@@ -810,7 +810,7 @@ mod tests {
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
-    use crate::result_panel::{FetchMode, ResultPanel};
+    use crate::result_panel::{FetchMode, ResultPanel, ShownTab};
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
@@ -2297,6 +2297,146 @@ mod tests {
         );
     }
 
+    fn tab_labels(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
+        cx.update(|cx| {
+            view.read(cx)
+                .results
+                .read(cx)
+                .tab_labels(cx)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+    }
+
+    fn shown_tab(cx: &mut TestAppContext, view: &Entity<MainView>) -> ShownTab {
+        cx.update(|cx| view.read(cx).results.read(cx).shown_tab())
+    }
+
+    /// 결과 탭 줄이 그려졌는지. 탭 줄 자체는 찾을 수 없고, 그 안의 탭(번호 id)이 탭 줄 경로 아래 있는지 본다.
+    fn tab_bar_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+        let bar = ElementId::from("result-tabs");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all(0usize)
+                .iter()
+                .any(|tab| tab.path().contains(&bar))
+        })
+        .unwrap()
+    }
+
+    fn run_all_statements(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+    ) {
+        type_sql(cx, handle, view, sql);
+        press_and_settle(cx, handle, view, &["ctrl-a", "ctrl-enter"]);
+    }
+
+    #[gpui_kit::test]
+    fn each_result_gets_a_tab(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_all_statements(
+            cx,
+            handle,
+            &view,
+            "fake rows 10; fake update; fake rows 1500; fake rows 5",
+        );
+
+        assert_eq!(
+            tab_labels(cx, &view),
+            ["1: fake rows 10", "3: fake rows 1500", "4: fake rows 5"]
+        );
+        assert_eq!(shown_tab(cx, &view), ShownTab::Live);
+        assert!(tab_bar_shown(cx, handle));
+        assert!(!exists(cx, handle, "tab-status"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(1usize, cx);
+        })
+        .unwrap();
+
+        assert_eq!(shown_tab(cx, &view), ShownTab::Earlier(1));
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열")
+        );
+        let rows = cx.update(|cx| {
+            let table = view.read(cx).results.read(cx).shown_table().clone();
+            table.read(cx).delegate().display_cell(999, 0)
+        });
+        assert!(rows.is_some());
+    }
+
+    #[gpui_kit::test]
+    fn single_result_has_no_tab_bar(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "fake rows 10");
+
+        assert!(!tab_bar_shown(cx, handle));
+        assert!(!exists(cx, handle, "tab-status"));
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 10"]);
+    }
+
+    #[gpui_kit::test]
+    fn rerun_replaces_tabs(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_all_statements(
+            cx,
+            handle,
+            &view,
+            "fake rows 10; fake update; fake rows 1500; fake rows 5",
+        );
+
+        run_all_statements(cx, handle, &view, "fake rows 3");
+
+        assert!(!tab_bar_shown(cx, handle));
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 3"]);
+        assert_eq!(shown_tab(cx, &view), ShownTab::Live);
+        assert_eq!(row_count(cx, &view), 3);
+    }
+
+    #[gpui_kit::test]
+    fn failure_keeps_earlier_tabs(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_all_statements(cx, handle, &view, "fake rows 3; fake error");
+
+        assert_eq!(tab_labels(cx, &view), ["1: fake rows 3"]);
+        assert_eq!(shown_tab(cx, &view), ShownTab::Earlier(0));
+        assert!(!tab_bar_shown(cx, handle));
+        let status = status_line(cx, handle).unwrap();
+        assert!(
+            status.starts_with("문장 2/2에서 실패(앞 1개는 실행됨): "),
+            "{status}"
+        );
+        assert_eq!(
+            shown(cx, handle, "tab-status").as_deref(),
+            Some("3행 × 20열")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tabs_over_limit_report_dropped(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        let sql = vec!["fake rows 1"; 22].join("; ");
+
+        run_all_statements(cx, handle, &view, &sql);
+
+        assert_eq!(tab_labels(cx, &view).len(), 20);
+        let status = status_line_raw(cx, handle).unwrap();
+        assert!(
+            status.ends_with(" · 결과 2개는 탭 상한(20개)을 넘어 버렸다"),
+            "{status}"
+        );
+    }
+
     #[gpui_kit::test]
     fn risky_statement_outside_cursor_is_not_asked(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
@@ -2633,7 +2773,7 @@ mod tests {
             assert_eq!(first_header.label(), Some("id"));
             let table = view.read(cx).results.read(cx).table().clone();
             assert_eq!(
-                table.read(cx).delegate().cell_text(0, 0).as_deref(),
+                table.read(cx).delegate().display_cell(0, 0).as_deref(),
                 Some("1")
             );
         })
@@ -2682,7 +2822,7 @@ mod tests {
                 table.visible_range().rows()
             );
             assert_eq!(
-                table.delegate().cell_text(99_990, 0).as_deref(),
+                table.delegate().display_cell(99_990, 0).as_deref(),
                 Some("99991")
             );
         })
