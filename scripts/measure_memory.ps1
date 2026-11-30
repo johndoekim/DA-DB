@@ -10,8 +10,8 @@
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 -Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
-값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 하나 있는지 확인한다.
-없으면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 둘(에디터 연결과 스키마 트리 연결, #24)
+있는지 확인한다. 둘이 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 -Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결한 상태의 메모리를 잴 때는
 TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/perf_measurement.md 4절).
 
@@ -106,8 +106,8 @@ function Measure-Once {
       PrivateWorkingSet = if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
       GpuDedicated = $gpu.Dedicated
       GpuShared = $gpu.Shared
-      # 연결 측정에서 앱 연결이 정확히 하나가 아니면 무효다.
-      Valid = (-not $Connect) -or ($connections -eq 1)
+      # 연결 측정에서 앱 연결이 정확히 둘(에디터와 트리)이 아니면 무효다.
+      Valid = (-not $Connect) -or ($connections -eq 2)
       Connections = $connections
     }
   }

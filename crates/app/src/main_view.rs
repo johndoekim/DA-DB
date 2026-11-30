@@ -15,8 +15,8 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Task, Window, div, relative,
 };
-use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::catalog_model::CatalogModel;
 use crate::confirm_dialog::{RunningAction, open_risk_confirm, open_running_write_confirm};
 use crate::connection_dialog::{
     ConnectionForm, OnConfirm, PasswordPrompt, open_connection_dialog, open_delete_confirm,
@@ -29,7 +29,7 @@ use crate::connection_store::ConnectionStore;
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
-use crate::session::{self, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
+use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
 
@@ -91,6 +91,8 @@ pub struct MainView {
     drivers: Vec<Arc<dyn Driver>>,
     /// 지금 연결. 버리면 실행 중인 쿼리를 취소하고 연결을 닫는다.
     session: Option<Session>,
+    /// 지금 연결의 스키마 트리 모델(트리 전용 연결 포함). 연결을 버리면 함께 버린다.
+    catalog: Option<Entity<CatalogModel>>,
     /// 연결하기 전에 비밀번호를 얻는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
     pending: Option<Task<()>>,
     /// 진행 중인 연결 시도. 다시 연결하면 버려서 멈춘다.
@@ -189,6 +191,7 @@ impl MainView {
             results,
             drivers,
             session: None,
+            catalog: None,
             pending: None,
             connecting: None,
             events: None,
@@ -577,7 +580,7 @@ impl MainView {
             cx,
         );
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = session::connect(driver, config, SessionOptions::default()).await;
+            let result = session::open(driver, config, SessionOptions::default()).await;
             this.update_in(cx, |view, window, cx| {
                 view.on_connected(result, label, active, window, cx);
             })
@@ -587,7 +590,7 @@ impl MainView {
 
     fn on_connected(
         &mut self,
-        result: Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError>,
+        result: Result<Opened, ConnectError>,
         label: ConnectLabel,
         active: Option<ConnectionId>,
         window: &mut Window,
@@ -595,11 +598,17 @@ impl MainView {
     ) {
         self.connecting = None;
         let (status, active) = match result {
-            Ok((session, mut events)) => {
+            Ok(Opened {
+                session,
+                mut events,
+                catalog,
+            }) => {
                 let (transport, access) = (session.transport(), session.access());
+                let dialect = session.dialect();
                 self.connects += 1;
                 let connection = self.connects;
                 self.session = Some(session);
+                self.catalog = Some(cx.new(|cx| CatalogModel::new(catalog, dialect, cx)));
                 self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
                         if this
@@ -733,6 +742,7 @@ impl MainView {
         self.connecting = None;
         self.events = None;
         self.session = None;
+        self.catalog = None;
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
         self.results.update(cx, ResultPanel::detach_session);
         self.panel
@@ -814,6 +824,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{MainView, Probes, Storage};
+    use crate::catalog_model::{CatalogModel, CatalogStatus};
+    use crate::catalog_tree::{LoadState, Parent};
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
@@ -1567,7 +1579,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         let status = shown(cx, handle, "conn-status").unwrap_or_default();
         assert_eq!(status, "연결됨: 로컬 PG · TLS");
         assert!(!status.contains("pw-1234"));
@@ -3559,7 +3572,9 @@ mod tests {
     #[gpui_kit::test]
     fn reconnect_during_export_removes_file(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        // 다시 연결(키체인 저장, 두 연결)은 테스트를 함께 돌려 바쁘면 몇 초 걸린다. 그동안 내보내기가 끝나지
+        // 않게 넉넉한 결과(묶음마다 50 ms, 약 25초)를 쓴다. 다시 연결하면 바로 취소된다.
+        run_sql(cx, handle, &view, "select fake slow rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -4229,7 +4244,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         assert_eq!(fx.password(id), None);
     }
 
@@ -4286,7 +4302,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         run_sql(cx, handle, &view, "fake rows 10");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     }
@@ -4384,7 +4401,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         run_sql(cx, handle, &view, "fake rows 10");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     }
@@ -4441,7 +4459,8 @@ mod tests {
             cx.update(|cx| view.read(cx).panel.read(cx).active()),
             Some(b)
         );
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
     }
 
     /// 이미 연결된 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지
@@ -4464,7 +4483,8 @@ mod tests {
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
-        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
@@ -4533,5 +4553,88 @@ mod tests {
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);
         assert!(!fx.dir.path().join(CONNECTIONS_FILE).exists());
+    }
+
+    fn catalog(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<Entity<CatalogModel>> {
+        cx.update(|cx| view.read(cx).catalog.clone())
+    }
+
+    /// 트리 모델의 스키마 이름. 스키마 목록을 다 불러왔을 때만 `Some`이다.
+    fn loaded_schemas(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<Vec<String>> {
+        let model = catalog(cx, view)?;
+        cx.update(|cx| {
+            let tree = model.read(cx).tree();
+            (*tree.state(Parent::Root) == LoadState::Loaded).then(|| {
+                tree.children(Parent::Root)
+                    .iter()
+                    .map(|id| tree.node(*id).name.to_string())
+                    .collect()
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn connecting_loads_schema_list(cx: &mut TestAppContext) {
+        let (_, view, state, _fx) = connected(cx);
+
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
+
+        assert_eq!(
+            loaded_schemas(cx, &view).unwrap(),
+            ["audit".to_owned(), "public".to_owned()]
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_drops_catalog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
+        select(cx, handle, 0);
+
+        click(cx, handle, "conn-delete");
+        settle(cx, |cx| exists(cx, handle, "conn-delete-confirm"));
+        click(cx, handle, "conn-delete-confirm");
+        wait_saved(cx, &view);
+
+        assert!(catalog(cx, &view).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn catalog_refused_keeps_editor(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        state.refuse_catalog.store(true, Ordering::SeqCst);
+
+        let status = connect_with(cx, handle, &view, &state, "pw");
+
+        assert!(
+            matches!(status, ConnectionStatus::Connected { .. }),
+            "{status:?}"
+        );
+        let model = catalog(cx, &view).unwrap();
+        let unavailable = cx.update(|cx| match model.read(cx).status() {
+            CatalogStatus::Unavailable(message) => Some(message.to_owned()),
+            CatalogStatus::Open | CatalogStatus::Lost(_) => None,
+        });
+        let message = unavailable.expect("트리 연결을 열지 못한 상태여야 한다");
+        assert!(message.contains("too many clients"), "{message}");
+        run_sql(cx, handle, &view, "fake rows 1");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_replaces_catalog(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
+        let old = catalog(cx, &view).unwrap().downgrade();
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
+
+        connect_with(cx, handle, &view, &state, "pw");
+        *state.catalog_delay.lock().unwrap() = Duration::ZERO;
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
+
+        let new = catalog(cx, &view).unwrap();
+        assert_ne!(new.entity_id(), old.entity_id());
+        assert!(old.upgrade().is_none(), "옛 모델은 버려져야 한다");
     }
 }

@@ -9,6 +9,8 @@ release 앱을 취소 측정 모드(DADB_CANCEL_PROBE)와 측정 모드 연결�
 결과 파일에 쓴다(Unix 밀리초).
 
 그동안 이 스크립트는 컨테이너 안의 psql로 앱 연결(application_name='DA-DB')의 pid와 state를 20ms마다 읽는다(\watch).
+앱은 에디터 연결과 스키마 트리 연결 둘을 맺으므로(#24), pg_sleep을 실행한 백엔드(query에 pg_sleep이 든 것)만 본다.
+취소 뒤에도 그 백엔드의 마지막 쿼리 글자는 남아 같은 pid를 계속 본다.
 줄을 받은 순간의 시각을 붙여, 취소 뒤 처음으로 active가 아닌 줄이 온 시각을 서버가 멈춘 시각으로 본다. 확인 간격(20ms)과
 docker exec 전달 지연만큼 늦게 잡히므로 실제보다 길게 나온다.
 
@@ -81,7 +83,7 @@ function Start-Watcher {
   $proc = [Diagnostics.Process]::Start($psi)
   $queue = [StampedLines]::Start($proc.StandardOutput)
   # 20ms마다 최대 3000번(60초) 읽는다. 앱이 끝나면 프로세스를 끝낸다.
-  $proc.StandardInput.WriteLine("SELECT pid, coalesce(state, '') FROM pg_stat_activity WHERE application_name = 'DA-DB' \watch i=0.02 c=3000")
+  $proc.StandardInput.WriteLine("SELECT pid, coalesce(state, '') FROM pg_stat_activity WHERE application_name = 'DA-DB' AND query LIKE '%pg_sleep%' \watch i=0.02 c=3000")
   $proc.StandardInput.Flush()
   [pscustomobject]@{ Process = $proc; Queue = $queue }
 }

@@ -35,7 +35,7 @@
 //! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -168,6 +168,11 @@ pub struct FakeState {
     pub catalog_delay: Mutex<Duration>,
     /// 트리 역할 연결이 받은 취소 횟수.
     pub catalog_cancels: AtomicUsize,
+    /// 켜면 `connects`를 늘리기 전 값이 홀수인 연결 시도(`session::open`의 둘째, 곧 트리 연결)를 연결 수
+    /// 초과(53300)로 거절한다. `open`이 에디터 연결부터 맺으므로 순서가 정해진다.
+    pub refuse_catalog: AtomicBool,
+    /// 연결 시도마다의 접근 방식.
+    pub connect_accesses: Mutex<Vec<AccessMode>>,
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -213,7 +218,12 @@ impl Driver for FakeDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
-        self.state.connects.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.state.connects.fetch_add(1, Ordering::SeqCst);
+        self.state
+            .connect_accesses
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(config.access);
         *self
             .state
             .last_tls
@@ -237,6 +247,13 @@ impl Driver for FakeDriver {
                     "password authentication failed for user \"{}\"",
                     config.user
                 ),
+                None,
+            )));
+        }
+        if self.state.refuse_catalog.load(Ordering::SeqCst) && attempt % 2 == 1 {
+            return Err(ConnectError::Rejected(server_error(
+                "53300",
+                "sorry, too many clients already",
                 None,
             )));
         }

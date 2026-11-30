@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
+use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::runtime;
 
@@ -137,12 +138,13 @@ enum Command {
     },
 }
 
-/// 서버에 연결하고 세션 작업을 띄운다.
+/// 서버에 연결하고 세션 작업을 띄운다. 에디터 연결 하나만 연다(화면은 [`open`]을 쓴다).
 ///
 /// # Errors
 ///
 /// 드라이버가 연결하지 못하면 그 에러를 돌려준다. 런타임을 만들지 못했거나 작업이 중단되면
 /// [`ConnectError::Unreachable`]이다.
+#[cfg(test)]
 pub async fn connect(
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
@@ -152,37 +154,126 @@ pub async fn connect(
     let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        let gate = CancelGate::new(connection.cancel_handle());
-        let transport = connection.transport();
-        let (commands, command_rx) = unbounded_channel();
-        let (event_tx, events) = unbounded_channel();
-        tokio::spawn(run_session(
-            connection,
-            command_rx,
-            event_tx,
-            Arc::clone(&gate),
-            options,
-        ));
-        Ok::<_, ConnectError>((commands, gate, events, transport))
+        Ok::<_, ConnectError>(start_session(connection, options))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-    let (commands, gate, events, transport) = task
-        .await
-        .ok_or_else(|| ConnectError::Unreachable("연결 작업이 중단되었습니다".into()))??;
-    let handle = SessionHandle {
-        commands: commands.downgrade(),
-        gate,
-    };
-    Ok((
-        Session {
+    let started = task.await.ok_or_else(aborted)??;
+    Ok(started.into_session(dialect, access))
+}
+
+/// [`open`]이 맺은 두 연결.
+pub struct Opened {
+    /// 에디터 연결의 세션
+    pub session: Session,
+    pub events: UnboundedReceiver<SessionEvent>,
+    /// 트리 연결. 에디터 연결만 맺어졌으면 트리 연결의 실패다.
+    pub catalog: CatalogOpen,
+}
+
+/// 트리 연결을 열었는지.
+pub enum CatalogOpen {
+    Open {
+        session: CatalogSession,
+        events: UnboundedReceiver<CatalogEvent>,
+    },
+    Failed(ConnectError),
+}
+
+/// 에디터 연결과 스키마 트리 전용 연결을 함께 맺고 두 작업을 띄운다. 연결 시간은 둘 중 느린 쪽이다.
+///
+/// 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고, 두 연결을 맺은 뒤 설정과
+/// 함께 버린다. 에디터 연결을 먼저 맺기 시작한다(`biased`). 드라이버가 받는 순서를 정해 두려는 것이다.
+///
+/// # Errors
+///
+/// 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺었어도 버린다). 트리 연결만 실패하면 성공이고
+/// [`CatalogOpen::Failed`]다. 런타임을 만들지 못했거나 작업이 중단되면 [`ConnectError::Unreachable`]이다.
+pub async fn open(
+    driver: Arc<dyn Driver>,
+    config: ConnectionConfig,
+    options: SessionOptions,
+) -> Result<Opened, ConnectError> {
+    let dialect = driver.dialect();
+    let access = config.access;
+    let task = runtime::spawn(async move {
+        let (editor, catalog) = tokio::join!(
+            biased;
+            driver.connect(&config),
+            driver.connect(&config)
+        );
+        drop(config);
+        let started = start_session(editor?, options);
+        let catalog = match catalog {
+            Ok(connection) => {
+                let (session, events) = catalog_session::start(connection, options.cancel_wait);
+                CatalogOpen::Open { session, events }
+            }
+            Err(err) => CatalogOpen::Failed(err),
+        };
+        Ok::<_, ConnectError>((started, catalog))
+    })
+    .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+    let (started, catalog) = task.await.ok_or_else(aborted)??;
+    let (session, events) = started.into_session(dialect, access);
+    Ok(Opened {
+        session,
+        events,
+        catalog,
+    })
+}
+
+fn aborted() -> ConnectError {
+    ConnectError::Unreachable("연결 작업이 중단되었습니다".into())
+}
+
+/// tokio 쪽에서 띄운 세션 작업과 그 손잡이 재료.
+struct Started {
+    commands: UnboundedSender<Command>,
+    gate: Arc<CancelGate>,
+    events: UnboundedReceiver<SessionEvent>,
+    transport: Transport,
+}
+
+impl Started {
+    fn into_session(
+        self,
+        dialect: SqlDialect,
+        access: AccessMode,
+    ) -> (Session, UnboundedReceiver<SessionEvent>) {
+        let handle = SessionHandle {
+            commands: self.commands.downgrade(),
+            gate: self.gate,
+        };
+        let session = Session {
             handle,
-            _commands: commands,
-            transport,
+            _commands: self.commands,
+            transport: self.transport,
             dialect,
             access,
-        },
+        };
+        (session, self.events)
+    }
+}
+
+/// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다.
+fn start_session(connection: Box<dyn Connection>, options: SessionOptions) -> Started {
+    let gate = CancelGate::new(connection.cancel_handle());
+    let transport = connection.transport();
+    let (commands, command_rx) = unbounded_channel();
+    let (event_tx, events) = unbounded_channel();
+    tokio::spawn(run_session(
+        connection,
+        command_rx,
+        event_tx,
+        Arc::clone(&gate),
+        options,
+    ));
+    Started {
+        commands,
+        gate,
         events,
-    ))
+        transport,
+    }
 }
 
 /// 연결 하나의 주인. 버리면 세션 작업이 끝나고 연결이 닫힌다.
@@ -689,7 +780,11 @@ mod tests {
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{EarlierResult, RunId, Session, SessionEvent, SessionOptions, connect};
+    use super::{
+        CatalogOpen, EarlierResult, Opened, RunId, Session, SessionEvent, SessionOptions, connect,
+        open,
+    };
+    use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::query_state::{CHUNK, EARLIER_TABS};
 
@@ -1515,5 +1610,95 @@ mod tests {
         assert!(matches!(err, ConnectError::Rejected(_)), "{err:?}");
         assert!(!err.to_string().contains("wrong-7f3a"), "{err}");
         assert!(!format!("{err:?}").contains("wrong-7f3a"), "{err:?}");
+    }
+
+    fn rejected_with(open: &CatalogOpen, sqlstate: &str) -> bool {
+        matches!(open, CatalogOpen::Failed(ConnectError::Rejected(err)) if &*err.sqlstate == sqlstate)
+    }
+
+    #[tokio::test]
+    async fn open_connects_editor_and_catalog() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        let Opened {
+            session,
+            mut events,
+            catalog,
+        } = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        let CatalogOpen::Open {
+            session: catalog,
+            events: mut catalog_events,
+        } = catalog
+        else {
+            panic!("트리 연결이 열려야 한다");
+        };
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 1".into()], CHUNK, EARLIER_TABS);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Columns { .. }
+        ));
+        catalog.handle().load(LoadId(1), LoadTarget::Schemas);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), catalog_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(loaded.result, Ok(Loaded::Schemas(_))),
+            "{:?}",
+            loaded.result
+        );
+    }
+
+    #[tokio::test]
+    async fn open_keeps_editor_when_catalog_refused() {
+        let driver = FakeDriver::default();
+        driver.state.refuse_catalog.store(true, Ordering::SeqCst);
+
+        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
+
+        assert!(rejected_with(&opened.catalog, "53300"));
+    }
+
+    #[tokio::test]
+    async fn open_fails_when_editor_refused() {
+        let result = open(
+            Arc::new(FakeDriver::default()),
+            config("wrong-pw"),
+            SessionOptions::default(),
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(ConnectError::Rejected(err)) if &*err.sqlstate == "28P01"),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_applies_access_to_both_connections() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut read_only = config("pw");
+        read_only.access = AccessMode::ReadOnly;
+
+        let opened = open(Arc::new(driver), read_only, SessionOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(opened.session.access(), AccessMode::ReadOnly);
+        assert_eq!(
+            *state.connect_accesses.lock().unwrap(),
+            [AccessMode::ReadOnly, AccessMode::ReadOnly]
+        );
     }
 }

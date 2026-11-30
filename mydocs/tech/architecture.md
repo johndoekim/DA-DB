@@ -130,11 +130,24 @@ pub trait CancelHandle: Send + Sync {
 
 ```
 화면(GPUI 실행기)                                   tokio 런타임(작업 스레드 2, 첫 연결 때 만든다)
-  ConnectionPanel ── 연결 요청 ──▶ MainView ── session::connect ──▶ Driver::connect
-  SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(연결 하나)
+  ConnectionPanel ── 연결 요청 ──▶ MainView ── session::open ──▶ Driver::connect × 2(에디터, 트리)
+  SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(에디터 연결)
   ResultPanel ◀── 이벤트 채널(SessionEvent) ── MainView ◀────────────────  └ 열린 결과 하나
   취소 버튼 ── CancelGate(명령 채널을 거치지 않음) ── CancelHandle ────────▶ 서버
+  CatalogModel ── CatalogHandle ── 명령 채널 ──▶ 트리 작업(트리 연결, 요청을 하나씩)
+               ◀── 이벤트 채널(CatalogEvent) ──┘
 ```
+
+- **연결 둘**(#24): 연결할 때 에디터 연결과 스키마 트리 전용 연결을 함께 맺는다(`session::open`). 에디터 연결은 실행 중인 쿼리나 다 받지 않은 결과(최대 5분)가 빌리고 있을 수 있어, 그동안에도 트리를 펼치려면 연결이 따로 있어야 한다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.4절, 4.1절에 있다.
+  - 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. `tokio::join!(biased; …)`로 에디터 연결부터 맺기 시작하고, 연결 시간은 둘 중 느린 쪽이다. 비밀번호는 한 번만 받고 두 연결을 맺은 뒤 설정과 함께 버린다.
+  - 에디터 연결이 실패하면 연결 실패다(트리 연결은 버린다). 트리 연결만 실패하면 연결됨이고 트리 자리에 원인을 보인다(`CatalogOpen::Failed`). 서버 연결 수 한도가 흔한 원인이다. 다시 시도는 다시 연결로 한다(비밀번호를 남기지 않기 때문이다).
+  - 상태 줄(`연결됨: 이름 · TLS`)은 에디터 연결을 따른다. 트리 연결은 에디터 연결과 수명이 같다(끊기, 다시 연결, 창 닫기). 창을 닫을 때 트리 조회는 기다리지 않는다.
+  - `pg_stat_activity`에서 두 연결의 앱 이름은 같은 `DA-DB`다(드라이버는 트리 연결인지 모른다). 측정·확인 스크립트는 이것을 안다(`check_cancel.ps1`은 `pg_sleep`을 실행한 백엔드를 보고, `measure_memory.ps1`은 연결이 2개인지 센다).
+  - **커밋하지 않은 DDL은 트리에 보이지 않는다.** 연결이 다르기 때문이다. 커밋한 뒤 새로고침하면 보인다.
+- **트리 작업**(`app/src/catalog_session.rs`, #24): 트리 연결 하나를 든 tokio 작업이다. 요청(스키마, 관계, 열 목록)을 받은 순서대로 하나씩 처리한다.
+  - 요청마다 번호(`LoadId`, 늘기만 한다)를 붙이고 `CancelGate::begin`으로 시작한다. 늦게 닿은 취소가 다음 조회를 멈추지 않게 하려는 것이다(아래 "취소 순서").
+  - 조회를 기다리는 동안에도 명령을 받는다. 실행 중인 요청을 거두면 서버에 취소를 보내고, 줄 서 있는 요청을 거두면 줄에서 뺀다. 거둔 요청은 결과를 보내지 않는다.
+  - 화면 쪽의 `CatalogModel`(`app/src/catalog_model.rs`)이 결과를 트리 저장소(`catalog_tree.rs`, 아래 "스키마 트리")에 넣는다. 모델은 연결마다 새로 만들어, 다시 연결하면 옛 연결의 늦은 결과가 새 모델에 붙지 않는다.
 
 - **tokio 런타임**(`app/src/runtime.rs`): 첫 연결 때 멀티 스레드 런타임(작업 스레드 2)을 만든다. 앱을 띄울 때 만들지 않아 콜드 스타트와 연결 전 메모리에 들지 않는다.
   - `spawn`은 GPUI 작업에서 기다릴 수 있는 `DbTask`를 돌려준다. 버리면 tokio 작업도 중단한다.

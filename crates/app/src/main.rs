@@ -2,6 +2,17 @@
 
 mod cancel_gate;
 mod cancel_probe;
+#[allow(
+    dead_code,
+    reason = "Task #24 3단계: 트리 화면(4단계)과 새로고침 메뉴(5단계)가 쓸 것을 먼저 만들었다. 그 단계에서 지운다"
+)]
+mod catalog_model;
+mod catalog_session;
+#[allow(
+    dead_code,
+    reason = "Task #24 3단계: 트리 화면(4단계)이 쓸 것을 먼저 만들었다. 그 단계에서 지운다"
+)]
+mod catalog_tree;
 mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
