@@ -182,6 +182,8 @@ pub struct FakeState {
     /// 켜면 둘째 연결 시도(`session::open`의 트리 연결)가 `connect_release`를 받을 때까지 기다린다.
     pub hold_catalog_connect: AtomicBool,
     pub connect_release: Notify,
+    /// 켜면 메타데이터 조회가 모두 연결 끊김(`ConnectionLost`)이다. 트리 연결이 서버에서 끊긴 것을 흉내 낸다.
+    pub lose_catalog: AtomicBool,
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -324,6 +326,9 @@ impl FakeConnection {
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .push(call.clone());
         self.state.record(format!("catalog:{call}"));
+        if self.state.lose_catalog.load(Ordering::SeqCst) {
+            return Err(QueryError::ConnectionLost("fake catalog lost".into()));
+        }
         let delay = *self
             .state
             .catalog_delay

@@ -854,7 +854,9 @@ mod tests {
         CONNECTIONS_FILE, ConnectionId, ConnectionProfile, ConnectionTag, FORMAT_VERSION,
         InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
     };
-    use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode, Transport};
+    use dadb_core::{
+        AccessMode, ColumnKey, ConnectionConfig, Nullability, Password, TlsMode, Transport,
+    };
     use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -5367,6 +5369,54 @@ mod tests {
             3,
             "남은 users의 열은 그대로다"
         );
+    }
+
+    /// 끊긴 줄 모르고 새로고침해도 불러온 행은 남는다(수행계획서 3.4절 "이미 불러온 노드는 그대로 보인다").
+    #[gpui_kit::test]
+    fn refresh_after_lost_keeps_loaded_rows(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let public = expand_public(cx, handle, &view);
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+        state.lose_catalog.store(true, Ordering::SeqCst);
+
+        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        settle(cx, |cx| {
+            render(cx, handle);
+            exists(cx, handle, ("tree-failed", public as usize + 1))
+        });
+
+        assert!(
+            row_shown(cx, handle, orders),
+            "불러온 관계 행이 남아야 한다"
+        );
+        assert!(exists(cx, handle, "tree-status"));
+    }
+
+    /// 접어 둔 관계는 새로고침 뒤 다시 펼칠 때 열을 다시 불러온다.
+    #[gpui_kit::test]
+    fn refresh_reloads_collapsed_children_on_expand(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let public = expand_public(cx, handle, &view);
+        let users = tree_node(cx, &view, &["public", "users"]);
+        toggle(cx, handle, users);
+        settle(cx, |cx| child_count(cx, &view, users) == 3);
+        toggle(cx, handle, users);
+        state.catalog.lock().unwrap().set_columns(
+            "public",
+            "users",
+            &[
+                ("id", "int8", Nullability::NotNull, ColumnKey::Primary),
+                ("email", "text", Nullability::NotNull, ColumnKey::Plain),
+                ("note", "text", Nullability::Nullable, ColumnKey::Plain),
+                ("x", "int4", Nullability::Nullable, ColumnKey::Plain),
+            ],
+        );
+
+        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        settle(cx, |_| calls(&state, "relations:public") == 2);
+        toggle(cx, handle, users);
+
+        settle(cx, |cx| child_count(cx, &view, users) == 4);
     }
 
     #[gpui_kit::test]

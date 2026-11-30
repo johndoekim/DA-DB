@@ -50,6 +50,8 @@ pub enum LoadState {
     Loaded,
     /// 불러온 자식을 그대로 두고 다시 불러오는 중이다(새로고침). 화면은 `Loaded`처럼 자식을 보인다.
     Refreshing(LoadId),
+    /// 불러왔지만 접어 둔 채 위 자리를 새로고침했다. 다음에 원하면 자식을 보인 채 다시 불러온다.
+    Stale,
     /// 불러오지 못했다. 화면에 보일 원인이다.
     Failed(String),
 }
@@ -164,14 +166,17 @@ impl CatalogTree {
             .find(|id| &*self.node(*id).name == name)
     }
 
-    /// 그 자리를 원하는 쪽을 하나 더한다. 아직 불러오지 않았거나 실패했으면 불러오기를 시작하고 그 조회를
-    /// 돌려준다. 트리 연결이 끊긴 뒤면 조회 없이 끊긴 원인으로 실패한다.
+    /// 그 자리를 원하는 쪽을 하나 더한다. 아직 불러오지 않았거나, 실패했거나, 낡았으면 불러오기를 시작하고 그
+    /// 조회를 돌려준다. 트리 연결이 끊긴 뒤면 조회 없이 끊긴 원인으로 실패한다.
     pub fn request(&mut self, parent: Parent) -> Option<(LoadId, LoadTarget)> {
         let target = self.target(parent)?;
         let lost = self.lost.clone();
         let branch = self.branch_mut(parent);
         branch.interest += 1;
-        if !matches!(branch.state, LoadState::NotLoaded | LoadState::Failed(_)) {
+        if !matches!(
+            branch.state,
+            LoadState::NotLoaded | LoadState::Failed(_) | LoadState::Stale
+        ) {
             return None;
         }
         if let Some(message) = lost {
@@ -212,7 +217,8 @@ impl CatalogTree {
     }
 
     /// 그 자리와, 그 아래에서 `expanded`이고 불러온 자리를 모두 다시 불러온다. 불러온 자식은 응답이 올
-    /// 때까지 그대로 둔다. 끊긴 뒤면 아무것도 하지 않는다.
+    /// 때까지 그대로 둔다. 접어 둔 채 불러온 자리(그 아래 포함)는 낡은 것(`Stale`)으로 두어, 다음에 펼칠 때
+    /// 다시 불러온다. 끊긴 뒤면 아무것도 하지 않는다.
     pub fn refresh(
         &mut self,
         parent: Parent,
@@ -222,7 +228,11 @@ impl CatalogTree {
             return Vec::new();
         }
         let mut order = Vec::new();
-        self.collect_refresh(parent, &expanded, &mut order);
+        let mut stale = Vec::new();
+        self.collect_refresh(parent, &expanded, &mut order, &mut stale);
+        for parent in stale {
+            self.branch_mut(parent).state = LoadState::Stale;
+        }
         order
             .into_iter()
             .filter_map(|parent| {
@@ -239,7 +249,9 @@ impl CatalogTree {
         };
         let waiting = match self.branch(parent).state {
             LoadState::Loading(id) | LoadState::Refreshing(id) => id == event.id,
-            LoadState::NotLoaded | LoadState::Loaded | LoadState::Failed(_) => false,
+            LoadState::NotLoaded | LoadState::Loaded | LoadState::Stale | LoadState::Failed(_) => {
+                false
+            }
         };
         if !waiting {
             return;
@@ -273,7 +285,12 @@ impl CatalogTree {
         let id = LoadId(self.next_load);
         self.next_load += 1;
         let branch = self.branch_mut(parent);
-        let refreshing = matches!(branch.state, LoadState::Loaded | LoadState::Refreshing(_));
+        // 불러온 자식이 있으면(새로고침이 실패한 자리 포함) 자식을 보인 채 다시 불러온다.
+        let refreshing = match branch.state {
+            LoadState::Loaded | LoadState::Refreshing(_) | LoadState::Stale => true,
+            LoadState::Failed(_) => !branch.children.is_empty(),
+            LoadState::NotLoaded | LoadState::Loading(_) => false,
+        };
         let previous = std::mem::replace(
             &mut branch.state,
             if refreshing {
@@ -289,17 +306,34 @@ impl CatalogTree {
         id
     }
 
+    /// 다시 불러올 자리(`order`)와 낡은 것으로 둘 자리(`stale`)를 모은다.
     fn collect_refresh(
         &self,
         parent: Parent,
         expanded: &impl Fn(Parent) -> bool,
         order: &mut Vec<Parent>,
+        stale: &mut Vec<Parent>,
     ) {
         order.push(parent);
         for &child in self.children(parent) {
             let child = Parent::Node(child);
-            if expanded(child) && matches!(self.state(child), LoadState::Loaded) {
-                self.collect_refresh(child, expanded, order);
+            match self.state(child) {
+                LoadState::Loaded | LoadState::Stale if expanded(child) => {
+                    self.collect_refresh(child, expanded, order, stale);
+                }
+                LoadState::Loaded => self.collect_stale(child, stale),
+                _ => {}
+            }
+        }
+    }
+
+    /// 접어 둔 채 불러온 자리와 그 아래의 불러온 자리를 모은다.
+    fn collect_stale(&self, parent: Parent, stale: &mut Vec<Parent>) {
+        stale.push(parent);
+        for &child in self.children(parent) {
+            let child = Parent::Node(child);
+            if matches!(self.state(child), LoadState::Loaded) {
+                self.collect_stale(child, stale);
             }
         }
     }
@@ -641,6 +675,52 @@ mod tests {
         assert_eq!(names(&tree, Parent::Node(users)), ["id", "email"]);
         let zeta = child(&tree, Parent::Node(public), "zeta");
         assert_eq!(*tree.state(Parent::Node(zeta)), LoadState::NotLoaded);
+    }
+
+    /// 새로고침이 실패해도 불러온 자식은 남는다. 다시 시도하는 동안에도 자식을 보인다(`Refreshing`).
+    #[test]
+    fn retry_after_failed_refresh_keeps_children() {
+        let (mut tree, public) = loaded_public(&["orders", "users"]);
+        let loads = tree.refresh(Parent::Node(public), |_| false);
+        tree.apply(CatalogEvent {
+            id: loads[0].0,
+            result: Err(denied()),
+        });
+        assert_eq!(
+            *tree.state(Parent::Node(public)),
+            LoadState::Failed(query_error_text(&denied()))
+        );
+        assert_eq!(names(&tree, Parent::Node(public)), ["orders", "users"]);
+
+        let (id, _) = tree.retry(Parent::Node(public)).unwrap();
+
+        assert_eq!(*tree.state(Parent::Node(public)), LoadState::Refreshing(id));
+    }
+
+    /// 새로고침은 접어 둔 채 불러온 자리(그 아래 포함)를 낡은 것으로 표시한다. 다시 펼치면 자식을 보인 채
+    /// 다시 불러온다.
+    #[test]
+    fn refresh_marks_collapsed_loaded_branches_stale() {
+        let (mut tree, public) = loaded_public(&["orders", "users"]);
+        let users = child(&tree, Parent::Node(public), "users");
+        let (id, _) = tree.request(Parent::Node(users)).unwrap();
+        tree.apply(ok(id, columns(&["id", "email"])));
+
+        let loads = tree.refresh(Parent::Root, |_| false);
+
+        assert_eq!(loads.len(), 1, "펼친 자리(루트)만 바로 다시 불러온다");
+        assert_eq!(*tree.state(Parent::Node(public)), LoadState::Stale);
+        assert_eq!(*tree.state(Parent::Node(users)), LoadState::Stale);
+        let (id, target) = tree.request(Parent::Node(users)).unwrap();
+        assert_eq!(
+            target,
+            LoadTarget::Columns {
+                schema: "public".into(),
+                relation: "users".into()
+            }
+        );
+        assert_eq!(*tree.state(Parent::Node(users)), LoadState::Refreshing(id));
+        assert_eq!(names(&tree, Parent::Node(users)), ["id", "email"]);
     }
 
     #[test]

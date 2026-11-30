@@ -144,23 +144,36 @@ fn push_children(
         LoadState::NotLoaded | LoadState::Loading(_) => {
             rows.push(PanelRow::Loading { parent, depth });
         }
-        LoadState::Failed(_) => rows.push(PanelRow::Failed { parent, depth }),
-        LoadState::Loaded | LoadState::Refreshing(_) => {
-            let children = tree.children(parent);
-            if children.is_empty() {
+        // 새로고침이 실패했으면 불러온 자식이 남아 있어 실패 행 뒤에 그대로 보인다.
+        LoadState::Failed(_) => {
+            rows.push(PanelRow::Failed { parent, depth });
+            push_nodes(rows, tree, parent, depth, expanded);
+        }
+        LoadState::Loaded | LoadState::Refreshing(_) | LoadState::Stale => {
+            if tree.children(parent).is_empty() {
                 rows.push(PanelRow::Empty { parent, depth });
             }
-            for &id in children {
-                let expandable = !matches!(tree.node(id).kind, NodeKind::Column { .. });
-                rows.push(PanelRow::Node {
-                    id,
-                    depth,
-                    expandable,
-                });
-                if expandable && expanded.contains(&TreeKey::Node(id)) {
-                    push_children(rows, tree, Parent::Node(id), depth + 1, expanded);
-                }
-            }
+            push_nodes(rows, tree, parent, depth, expanded);
+        }
+    }
+}
+
+fn push_nodes(
+    rows: &mut Vec<PanelRow>,
+    tree: &CatalogTree,
+    parent: Parent,
+    depth: usize,
+    expanded: &HashSet<TreeKey>,
+) {
+    for &id in tree.children(parent) {
+        let expandable = !matches!(tree.node(id).kind, NodeKind::Column { .. });
+        rows.push(PanelRow::Node {
+            id,
+            depth,
+            expandable,
+        });
+        if expandable && expanded.contains(&TreeKey::Node(id)) {
+            push_children(rows, tree, Parent::Node(id), depth + 1, expanded);
         }
     }
 }
@@ -267,7 +280,7 @@ pub fn changed_span(old: &[PanelRow], new: &[PanelRow]) -> (Range<usize>, usize)
 mod tests {
     use std::collections::HashSet;
 
-    use dadb_core::{ColumnKey, Nullability, RelationInfo, RelationKind, SchemaInfo};
+    use dadb_core::{ColumnKey, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo};
 
     use super::{
         LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
@@ -438,6 +451,73 @@ mod tests {
                 node(audit, 1),
                 node(public, 1),
                 PanelRow::Connection { index: 0 },
+            ]
+        );
+    }
+
+    /// 새로고침이 실패한 자리는 실패 행 뒤에 불러온 자식을 그대로 보인다.
+    #[test]
+    fn failed_refresh_shows_failure_then_children() {
+        let mut tree = schemas();
+        let audit = schema(&tree, "audit");
+        let public = load_public(&mut tree, &["orders", "users"]);
+        let loads = tree.refresh(Parent::Node(public), |_| false);
+        tree.apply(CatalogEvent {
+            id: loads[0].0,
+            result: Err(QueryError::ConnectionLost("closed".into())),
+        });
+        let (orders, users) = (
+            tree.children(Parent::Node(public))[0],
+            tree.children(Parent::Node(public))[1],
+        );
+
+        let rows = panel_rows(
+            1,
+            Some(LiveRow::Saved(0)),
+            Some((&tree, CatalogStatus::Lost("closed"))),
+            &keys(&[TreeKey::Live, TreeKey::Node(public)]),
+        );
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0 },
+                PanelRow::TreeStatus,
+                node(audit, 1),
+                node(public, 1),
+                PanelRow::Failed {
+                    parent: Parent::Node(public),
+                    depth: 2
+                },
+                node(orders, 2),
+                node(users, 2),
+            ]
+        );
+    }
+
+    /// 새로고침 뒤 낡은 것으로 표시된 자리도 다시 불러오기 전까지 자식을 보인다.
+    #[test]
+    fn stale_branch_shows_children() {
+        let mut tree = schemas();
+        let audit = schema(&tree, "audit");
+        let public = load_public(&mut tree, &["orders"]);
+        let _ = tree.refresh(Parent::Root, |_| false);
+        let orders = tree.children(Parent::Node(public))[0];
+
+        let rows = panel_rows(
+            1,
+            Some(LiveRow::Saved(0)),
+            Some((&tree, CatalogStatus::Open)),
+            &keys(&[TreeKey::Live, TreeKey::Node(public)]),
+        );
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0 },
+                node(audit, 1),
+                node(public, 1),
+                node(orders, 2),
             ]
         );
     }
