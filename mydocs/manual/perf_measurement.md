@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-11-26
+last_verified: 2026-11-30
 ---
 
 # 성능 측정
@@ -95,7 +95,16 @@ pwsh scripts/measure_memory.ps1                       # 연결하지 않은 상�
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 ```
 
-판정은 연결한 상태로 한다(로드맵 합격 기준: PostgreSQL에 연결하고 결과가 없는 상태). 값을 읽은 뒤 `-Container`의 `pg_stat_activity`에 앱 연결(`application_name='DA-DB'`)이 하나 있는지 확인하고, 아니면 그 회는 무효다. 연결하지 않은 값도 함께 기록한다.
+판정은 연결한 상태로 한다(로드맵 합격 기준: PostgreSQL에 연결하고 결과가 없는 상태). 값을 읽은 뒤 `-Container`의 `pg_stat_activity`에 앱 연결(`application_name='DA-DB'`)이 둘(에디터 연결과 스키마 트리 연결, #24) 있는지 확인하고, 아니면 그 회는 무효다. 연결하지 않은 값도 함께 기록한다.
+
+**큰 스키마를 펼친 상태**(#24): 스키마 트리가 큰 스키마에서도 대기 메모리 목표를 지키는지 잰다. 측정 DB에 큰 스키마를 한 번 만들고, `-Expand`로 그 스키마를 펼친 채 잰다. 앱은 연결한 뒤 스키마 목록을 불러오면 `DADB_PROBE_EXPAND`의 스키마를 펼친다.
+
+```powershell
+pwsh scripts/prepare_big_schema.ps1 -Container dadb-measure   # 스키마 500개, big에 테이블 1만 개(열 20개). 약 1분
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure -Expand big
+```
+
+`prepare_big_schema.ps1`은 이미 있으면 지우고 다시 만든다. 테이블을 한 트랜잭션에서 수천 개 만들면 잠금 테이블이 넘쳐 psql `\gexec`로 문장마다 커밋한다.
 
 앱을 띄우고 10초 기다린 뒤 값을 읽고 앱을 끝낸다. 5회 반복해 항목마다 중앙값을 낸다. 인자는 `-Runs`(기본 5), `-WaitSeconds`(기본 10), `-Exe`.
 
@@ -125,8 +134,10 @@ pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Pass
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Window 2560x1440
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big   # 스키마 트리를 펼친 채(#24, 4절의 큰 스키마)
 ```
 
+- **스키마 트리를 펼친 채**(#24): 왼쪽 패널은 결과 표를 스크롤하는 프레임마다 다시 그려진다. 그래서 트리를 펼친 상태(`-Expand big`)도 재어, 보이는 트리 행의 비용이 스크롤 여유를 줄이지 않는지 본다. 트리 자체를 스크롤하는 시나리오는 아직 없다(헤드리스 측정은 `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_frame_time --nocapture`).
 - **지표**: 프레임 작업 시간. GPUI 프로파일러(`FrameTiming::work`)가 잰다.
   - 화면 갱신 신호를 받은 때(또는 창 내용이 바뀐 때 중 늦은 쪽)부터 그 프레임을 화면에 넘기기 시작할 때까지다. 화면 갱신을 기다리는 시간은 들어가지 않는다.
   - 함께 기록: 놓친 화면 갱신 수, 그리기 단계(layout, prepaint, paint) 시간
@@ -215,7 +226,7 @@ pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Passwo
 ```
 
 - 앱을 취소 측정 모드(`DADB_CANCEL_PROBE`, 결과 파일 경로)로 띄운다. 앱은 연결해 `SELECT pg_sleep(60)`을 실행하고, 실행 중이 된 지 1초 뒤 취소 버튼과 같은 처리를 부른다. 그 시각, 바로 다음 프레임의 시각과 상태 줄, "취소됨"이 된 시각을 쓰고 2초 뒤 끝낸다.
-- 스크립트는 컨테이너 안의 `psql \watch`로 앱 연결의 pid와 state를 20ms마다 읽고, 줄을 받은 시각을 붙인다. 취소 뒤 처음으로 `active`가 아닌 줄의 시각을 서버가 멈춘 시각으로 본다. 확인 간격만큼 실제보다 길게 나온다.
+- 스크립트는 컨테이너 안의 `psql \watch`로 앱 연결의 pid와 state를 20ms마다 읽고, 줄을 받은 시각을 붙인다. 앱은 연결을 둘(에디터, 스키마 트리) 맺으므로 `pg_sleep`을 실행한 백엔드(`query LIKE '%pg_sleep%'`)만 본다(#24). 취소 뒤 처음으로 `active`가 아닌 줄의 시각을 서버가 멈춘 시각으로 본다. 확인 간격만큼 실제보다 길게 나온다.
 - 판정: 5회 모두 (1) 취소 다음 프레임의 상태 줄이 취소 상태("취소 중…" 또는 "취소됨"), (2) 서버 멈춤 1초 미만, (3) 같은 pid가 취소 뒤에도 남음(연결 유지).
 - 결과 파일 형식: 줄마다 `이름<탭>Unix 밀리초<탭>설명`. 이름은 `cancel_clicked`, `first_frame_after`(설명은 그 프레임의 상태 줄), `cancelled`, 마지막 줄 `done`(실패하면 `error`).
 

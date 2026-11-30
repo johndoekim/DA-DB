@@ -5,7 +5,10 @@
 //! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
 //! 시작한다.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use dadb_core::{
@@ -19,7 +22,7 @@ use tokio::sync::mpsc::{
 use crate::cancel_gate::{Begin, CancelGate};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
-use crate::runtime;
+use crate::runtime::{self, DbTask};
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
@@ -161,13 +164,26 @@ pub async fn connect(
     Ok(started.into_session(dialect, access))
 }
 
-/// [`open`]이 맺은 두 연결.
+/// [`open`]이 맺은 에디터 연결과 맺는 중인 트리 연결.
 pub struct Opened {
     /// 에디터 연결의 세션
     pub session: Session,
     pub events: UnboundedReceiver<SessionEvent>,
-    /// 트리 연결. 에디터 연결만 맺어졌으면 트리 연결의 실패다.
-    pub catalog: CatalogOpen,
+    /// 에디터 연결을 맺은 뒤 맺기 시작한 트리 연결
+    pub catalog: CatalogConnect,
+}
+
+/// 맺는 중인 트리 연결. 기다리면 [`CatalogOpen`]이다. 버리면 맺기를 멈추고, 이미 맺었으면 닫는다.
+pub struct CatalogConnect(DbTask<CatalogOpen>);
+
+impl Future for CatalogConnect {
+    type Output = CatalogOpen;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<CatalogOpen> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|open| open.unwrap_or_else(|| CatalogOpen::Failed(aborted())))
+    }
 }
 
 /// 트리 연결을 열었는지.
@@ -179,15 +195,21 @@ pub enum CatalogOpen {
     Failed(ConnectError),
 }
 
-/// 에디터 연결과 스키마 트리 전용 연결을 함께 맺고 두 작업을 띄운다. 연결 시간은 둘 중 느린 쪽이다.
+/// 에디터 연결을 맺어 세션 작업을 띄우고, 그 뒤 스키마 트리 전용 연결을 맺기 시작한다. 에디터는 트리
+/// 연결을 기다리지 않는다. 연결 시간은 에디터 연결 하나다.
 ///
-/// 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고, 두 연결을 맺은 뒤 설정과
-/// 함께 버린다. 에디터 연결을 먼저 맺기 시작한다(`biased`). 드라이버가 받는 순서를 정해 두려는 것이다.
+/// 차례로 맺는 까닭은 서버 연결 한도에 자리가 하나만 남았을 때 에디터 연결이 그 자리를 얻게 하려는 것이다.
+/// 둘을 동시에 맺으면 서버(PostgreSQL의 역할 한도)가 맺는 중인 연결까지 세어 에디터 연결이 거절될 수
+/// 있다(#24 6단계에서 실제 서버로 확인).
+///
+/// 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고, 트리 연결을 맺은 뒤(에디터
+/// 연결을 맺지 못하면 그때) 설정과 함께 버린다.
 ///
 /// # Errors
 ///
-/// 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺었어도 버린다). 트리 연결만 실패하면 성공이고
-/// [`CatalogOpen::Failed`]다. 런타임을 만들지 못했거나 작업이 중단되면 [`ConnectError::Unreachable`]이다.
+/// 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 성공이고, 기다린
+/// [`Opened::catalog`]가 [`CatalogOpen::Failed`]다. 런타임을 만들지 못했거나 작업이 중단되면
+/// [`ConnectError::Unreachable`]이다.
 pub async fn open(
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
@@ -196,21 +218,21 @@ pub async fn open(
     let dialect = driver.dialect();
     let access = config.access;
     let task = runtime::spawn(async move {
-        let (editor, catalog) = tokio::join!(
-            biased;
-            driver.connect(&config),
-            driver.connect(&config)
-        );
-        drop(config);
-        let started = start_session(editor?, options);
-        let catalog = match catalog {
-            Ok(connection) => {
-                let (session, events) = catalog_session::start(connection, options.cancel_wait);
-                CatalogOpen::Open { session, events }
+        let editor = driver.connect(&config).await?;
+        let started = start_session(editor, options);
+        let catalog = runtime::spawn(async move {
+            let result = driver.connect(&config).await;
+            drop(config);
+            match result {
+                Ok(connection) => {
+                    let (session, events) = catalog_session::start(connection, options.cancel_wait);
+                    CatalogOpen::Open { session, events }
+                }
+                Err(err) => CatalogOpen::Failed(err),
             }
-            Err(err) => CatalogOpen::Failed(err),
-        };
-        Ok::<_, ConnectError>((started, catalog))
+        })
+        .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+        Ok::<_, ConnectError>((started, CatalogConnect(catalog)))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
     let (started, catalog) = task.await.ok_or_else(aborted)??;
@@ -1633,7 +1655,7 @@ mod tests {
         let CatalogOpen::Open {
             session: catalog,
             events: mut catalog_events,
-        } = catalog
+        } = catalog.await
         else {
             panic!("트리 연결이 열려야 한다");
         };
@@ -1665,7 +1687,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(rejected_with(&opened.catalog, "53300"));
+        assert!(rejected_with(&opened.catalog.await, "53300"));
     }
 
     #[tokio::test]
@@ -1694,11 +1716,42 @@ mod tests {
         let opened = open(Arc::new(driver), read_only, SessionOptions::default())
             .await
             .unwrap();
+        let _catalog = opened.catalog.await;
 
         assert_eq!(opened.session.access(), AccessMode::ReadOnly);
         assert_eq!(
             *state.connect_accesses.lock().unwrap(),
             [AccessMode::ReadOnly, AccessMode::ReadOnly]
         );
+    }
+
+    #[tokio::test]
+    async fn open_at_connection_limit_keeps_editor() {
+        let driver = FakeDriver::default();
+        *driver.state.connection_limit.lock().unwrap() = Some(1);
+
+        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .expect("한도가 1이면 에디터 연결은 맺어지고 트리 연결만 거절되어야 한다");
+
+        assert!(rejected_with(&opened.catalog.await, "53300"));
+    }
+
+    #[tokio::test]
+    async fn open_does_not_wait_for_catalog_connect() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        state.hold_catalog_connect.store(true, Ordering::SeqCst);
+
+        let opened = tokio::time::timeout(
+            Duration::from_secs(2),
+            open(Arc::new(driver), config("pw"), SessionOptions::default()),
+        )
+        .await
+        .expect("에디터 연결은 트리 연결을 기다리지 않아야 한다")
+        .unwrap();
+        state.connect_release.notify_one();
+
+        assert!(matches!(opened.catalog.await, CatalogOpen::Open { .. }));
     }
 }

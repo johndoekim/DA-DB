@@ -1193,7 +1193,7 @@ fn failed_text(reason: &str) -> String {
 /// 트리 상태 행의 문구. 트리 연결이 열려 있으면 빈 문자열이다(그 행이 없다).
 fn tree_status_text(status: CatalogStatus<'_>) -> String {
     match status {
-        CatalogStatus::Open => String::new(),
+        CatalogStatus::Connecting | CatalogStatus::Open => String::new(),
         CatalogStatus::Unavailable(reason) => {
             format!("트리 연결을 열지 못했다: {reason} · 다시 연결하면 다시 시도한다")
         }

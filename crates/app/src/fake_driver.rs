@@ -24,7 +24,8 @@
 //!
 //! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함, 호스트가
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
-//! 연결한 것으로 본다.
+//! 연결한 것으로 본다. `FakeState.connection_limit`를 두면 맺는 중인 연결까지 세어 넘는 연결을 거절하고(53300),
+//! `hold_catalog_connect`를 켜면 트리 연결이 `connect_release`를 받을 때까지 기다린다.
 //!
 //! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
 //! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
@@ -173,6 +174,14 @@ pub struct FakeState {
     pub refuse_catalog: AtomicBool,
     /// 연결 시도마다의 접근 방식.
     pub connect_accesses: Mutex<Vec<AccessMode>>,
+    /// 서버의 연결 수 한도. 넘으면 53300으로 거절한다. `PostgreSQL`이 역할 한도를 셀 때처럼 맺는 중인 연결도
+    /// 센다. 그래서 둘을 동시에 맺으면 먼저 시작한 쪽도 거절될 수 있다.
+    pub connection_limit: Mutex<Option<usize>>,
+    /// 맺는 중이거나 열린 연결 수. 연결을 버리면 준다.
+    pub live_connections: AtomicUsize,
+    /// 켜면 둘째 연결 시도(`session::open`의 트리 연결)가 `connect_release`를 받을 때까지 기다린다.
+    pub hold_catalog_connect: AtomicBool,
+    pub connect_release: Notify,
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -257,6 +266,25 @@ impl Driver for FakeDriver {
                 None,
             )));
         }
+        if self.state.hold_catalog_connect.load(Ordering::SeqCst) && attempt % 2 == 1 {
+            self.state.connect_release.notified().await;
+        }
+        self.state.live_connections.fetch_add(1, Ordering::SeqCst);
+        // 서버가 연결을 받아 한도를 세기까지의 시간이다. 동시에 맺는 다른 연결이 함께 세어진다.
+        tokio::task::yield_now().await;
+        let limit = *self
+            .state
+            .connection_limit
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
+        if limit.is_some_and(|limit| self.state.live_connections.load(Ordering::SeqCst) > limit) {
+            self.state.live_connections.fetch_sub(1, Ordering::SeqCst);
+            return Err(ConnectError::Rejected(server_error(
+                "53300",
+                &format!("too many connections for role \"{}\"", config.user),
+                None,
+            )));
+        }
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
             conn: Arc::default(),
@@ -266,6 +294,12 @@ impl Driver for FakeDriver {
             },
             access: config.access,
         }))
+    }
+}
+
+impl Drop for FakeConnection {
+    fn drop(&mut self) {
+        self.state.live_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

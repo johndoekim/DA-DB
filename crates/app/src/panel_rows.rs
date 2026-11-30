@@ -110,7 +110,7 @@ pub fn panel_rows(
             return;
         }
         match status {
-            CatalogStatus::Open => {}
+            CatalogStatus::Connecting | CatalogStatus::Open => {}
             CatalogStatus::Unavailable(_) => {
                 rows.push(PanelRow::TreeStatus);
                 return;

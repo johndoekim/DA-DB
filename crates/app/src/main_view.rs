@@ -1619,8 +1619,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
         let status = shown(cx, handle, "conn-status").unwrap_or_default();
         assert_eq!(status, "연결됨: 로컬 PG · TLS");
         assert!(!status.contains("pw-1234"));
@@ -4284,8 +4284,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
         assert_eq!(fx.password(id), None);
     }
 
@@ -4342,8 +4342,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
         run_sql(cx, handle, &view, "fake rows 10");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     }
@@ -4441,8 +4441,8 @@ mod tests {
                 tag: ConnectionTag::Untagged,
             }
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
         run_sql(cx, handle, &view, "fake rows 10");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     }
@@ -4499,8 +4499,8 @@ mod tests {
             cx.update(|cx| view.read(cx).panel.read(cx).active()),
             Some(b)
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
     }
 
     /// 이미 연결된 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지
@@ -4523,8 +4523,8 @@ mod tests {
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다.
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
@@ -4640,6 +4640,15 @@ mod tests {
         assert!(catalog(cx, &view).is_none());
     }
 
+    /// 트리 연결을 열지 못했으면 그 원인이다.
+    fn tree_unavailable(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<String> {
+        let model = catalog(cx, view)?;
+        cx.update(|cx| match model.read(cx).status() {
+            CatalogStatus::Unavailable(message) => Some(message.to_owned()),
+            CatalogStatus::Connecting | CatalogStatus::Open | CatalogStatus::Lost(_) => None,
+        })
+    }
+
     #[gpui_kit::test]
     fn catalog_refused_keeps_editor(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = open_main_view(cx);
@@ -4651,15 +4660,50 @@ mod tests {
             matches!(status, ConnectionStatus::Connected { .. }),
             "{status:?}"
         );
-        let model = catalog(cx, &view).unwrap();
-        let unavailable = cx.update(|cx| match model.read(cx).status() {
-            CatalogStatus::Unavailable(message) => Some(message.to_owned()),
-            CatalogStatus::Open | CatalogStatus::Lost(_) => None,
-        });
-        let message = unavailable.expect("트리 연결을 열지 못한 상태여야 한다");
+        settle(cx, |cx| tree_unavailable(cx, &view).is_some());
+        let message = tree_unavailable(cx, &view).unwrap();
         assert!(message.contains("too many clients"), "{message}");
         run_sql(cx, handle, &view, "fake rows 1");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+    }
+
+    /// 서버 연결 한도가 남은 하나뿐이면 에디터 연결이 그 자리를 얻고 트리 연결만 거절된다. 두 연결을 동시에
+    /// 맺으면 서버가 맺는 중인 연결까지 세어 에디터 연결도 거절될 수 있었다(#24 6단계).
+    #[gpui_kit::test]
+    fn connection_limit_keeps_editor(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        *state.connection_limit.lock().unwrap() = Some(1);
+
+        let status = connect_with(cx, handle, &view, &state, "pw");
+
+        assert!(
+            matches!(status, ConnectionStatus::Connected { .. }),
+            "{status:?}"
+        );
+        settle(cx, |cx| tree_unavailable(cx, &view).is_some());
+        let message = tree_unavailable(cx, &view).unwrap();
+        assert!(message.contains("too many connections"), "{message}");
+        run_sql(cx, handle, &view, "fake rows 1");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+    }
+
+    /// 에디터는 트리 연결을 기다리지 않는다. 트리 연결을 맺는 동안 트리 자리는 불러오는 중이다.
+    #[gpui_kit::test]
+    fn editor_ready_before_tree_connects(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        state.hold_catalog_connect.store(true, Ordering::SeqCst);
+
+        let status = connect_with(cx, handle, &view, &state, "pw");
+
+        assert!(
+            matches!(status, ConnectionStatus::Connected { .. }),
+            "{status:?}"
+        );
+        assert!(exists(cx, handle, ("tree-loading", 0usize)));
+        run_sql(cx, handle, &view, "fake rows 1");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+        state.connect_release.notify_one();
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
     }
 
     #[gpui_kit::test]

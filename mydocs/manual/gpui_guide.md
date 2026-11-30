@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-11-26
+last_verified: 2026-11-30
 ---
 
 # GPUI 작업 시 주의
@@ -42,6 +42,17 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **단축키 글자에 `secondary-`를 쓰지 않는다**(#23): `KeyBinding::new`는 `secondary-enter`를 거절한다. `secondary`는 키맵 파일을 읽을 때만 OS에 맞게 풀린다. 코드에서 묶을 때는 macOS `cmd-`, 그 밖 `ctrl-`로 나눈다.
 - **헤드리스 테스트에서 `TabBar`는 찾을 수 없다**(#23): 탭 줄 자체는 등록되지 않는다. 그 안의 탭(번호 id)의 경로에 탭 줄 id가 있는지로 본다. 탭은 `window.within("탭 줄 id").click(번호)`로 누른다. 메뉴 항목도 `within("popup-menu").click(번호)`다.
 - **저장 창은 `cx.prompt_for_new_path(폴더, Some(기본 이름))`**(#23): 헤드리스 테스트는 `simulate_new_path_selection`으로 경로를 고른다(받은 인자는 폴더).
+- **가변 높이 가상 목록은 GPUI `list`와 `ListState`**(#24, `connection_panel.rs`)
+  - 보이는 행만 그린다. 행 높이가 달라도 된다(연결 행 두 줄, 트리 행 한 줄). 모든 행 높이가 같으면 `uniform_list`가 더 단순하다.
+  - `ListState::reset`은 스크롤을 맨 위로 돌린다. 행이 바뀌면 바뀐 구간만 `splice(옛 범위, 새 개수)`로 알린다(`panel_rows::changed_span`).
+  - **재지 않은 행은 높이 0으로 친다.** 휠과 스크롤 막대가 잰 곳까지만 움직여, 1만 행에서 스크롤 막대 손잡이가 크고 끝까지 끌 수 없었다. `splice` 뒤에 `list.clone().with_uniform_item_height(높이)`로 재지 않은 행에 힌트를 넣는다(같은 상태를 바꾼다). 스크롤 자리는 그대로다.
+  - 행 그리기 콜백은 `cx: &mut App`를 받는다. 뷰는 `entity.read(cx).render_row(ix, &entity, window, cx)`처럼 읽어 그리고, 누르기는 `window.listener_for(&entity, …)`로 받는다.
+  - `ListState`는 스크롤 막대 손잡이를 구현한다. `.vertical_scrollbar(&list_state)`(`ScrollableElement`)
+- **GPUI Kit `Tree`의 제약**(#24에서 쓰지 않은 까닭): 자식이 있어야 펼칠 수 있는 노드가 되고(지연 로딩에는 가짜 자식이 필요), `set_items`는 선택을 풀며, 펼치고 접을 때마다 펼친 트리 전체를 다시 만들고 복제한다. `uniform_list`라 모든 행 높이가 같아야 한다.
+- **패널 너비 조절은 `h_resizable(id)`와 `resizable_panel().size(처음).size_range(최소..최대)`**(#24). 너비는 저장하지 않으면 다시 켤 때 처음 값이다.
+- **오른쪽 클릭 메뉴는 `ContextMenuExt::context_menu`**(#24). 요소를 감싸므로 `test_support`를 단 행을 바깥 `div`로 감싸 그 `div`에 단다. 항목은 `PopupMenuItem::new(글자).on_click(…)`(동작 없이 닫힌다). 화면 테스트는 안쪽 행을 `right_click`하고 `within("popup-menu").click(번호)`로 누른다.
+- **화면 테스트의 누르기는 요소 가운데 위치로 보낸다.** 긴 글자가 줄을 바꾸지 않고 패널 밖으로 넘치면 그 가운데가 패널 밖이라 누르기가 빗나간다(#24에서 실패 행이 이랬다). 화면에서도 글자가 잘리므로, 긴 문구 `Label`에는 `flex_1().min_w_0()`를 주어 줄을 바꾸게 한다.
+- **에디터에 코드로 글을 넣을 때는 `EditorState::insert`(커서 자리)·`replace`(선택 영역)**(#24, `SqlEditor::insert_text`). 한 번의 되돌리기로 되돌아간다. 한글 조합 중이면 먼저 `unmark_text`로 확정한다. 확정하지 않으면 조합 중인 글자가 넣는 글로 바뀌어 사라진다. 커서를 옮겨 넣을 때는 `set_selected_range(at..at)` 뒤 `insert`.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.
