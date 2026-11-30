@@ -541,6 +541,16 @@ fn display_float(value: f64) -> String {
     }
 }
 
+/// 셀이 아닌 곳(스키마 트리의 이름 등)에 그릴 글자. 셀 글자와 규칙이 같다.
+///
+/// `max_chars`개 글자 묶음까지 쓰고 넘으면 `…`를 붙인다. 제어 문자와 줄 구분 문자는 공백으로 바꾸고, 방향
+/// 제어 문자는 그리지 않는다. 보이는 순서를 바꿔 다른 이름처럼 보이게 할 수 있어서다. SQL에 넣거나 복사할
+/// 때는 원래 글자를 쓴다.
+#[must_use]
+pub fn display_label(text: &str, max_chars: usize) -> String {
+    display_str(text, max_chars)
+}
+
 /// 셀에 보일 글자로 `max_chars`개 글자 묶음(grapheme cluster)까지 쓴다. 결합 문자와 NFD 한글을 글자
 /// 중간에서 자르지 않으려고 묶음으로 센다. 묶음은 앞에서부터만 읽어 긴 값 전체를 훑지 않는다.
 fn display_str(text: &str, max_chars: usize) -> String {
@@ -944,5 +954,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(shown(&Value::Array(Box::new(array))), "{ab c}");
+    }
+
+    #[test]
+    fn display_label_follows_cell_rules() {
+        assert_eq!(super::display_label("a\u{202E}b\nc", 10), "ab c");
+
+        let long = "n".repeat(70);
+        let cut = super::display_label(&long, 64);
+        assert_eq!(cut, format!("{}…", "n".repeat(64)));
     }
 }

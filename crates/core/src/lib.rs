@@ -4,14 +4,17 @@
 
 #![warn(missing_docs)]
 
+mod catalog;
 mod connection;
 mod driver;
 mod error;
 mod export;
+mod ident;
 mod result;
 mod sql_check;
 mod value;
 
+pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
 pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
 pub use driver::{
     CancelHandle, ChunkLimit, Connection, Driver, Execution, ResultStream, Transport,
@@ -20,12 +23,13 @@ pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };
 pub use export::{CSV_BOM, TextTable, write_field, write_name};
+pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
-    ClientCopy, Risk, RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql,
-    lifts_read_only, split_statements, statements_to_run,
+    ClientCopy, Risk, RiskKind, SqlDialect, StatementInsertion, client_copy, find_risks,
+    insert_after_statement, is_read_only_sql, lifts_read_only, split_statements, statements_to_run,
 };
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,
-    Timestamp, TimestampTz, UtcOffsetSource, Value, compare_values,
+    Timestamp, TimestampTz, UtcOffsetSource, Value, compare_values, display_label,
 };

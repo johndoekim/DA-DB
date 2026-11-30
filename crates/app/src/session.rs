@@ -5,7 +5,10 @@
 //! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
 //! 시작한다.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use dadb_core::{
@@ -17,8 +20,9 @@ use tokio::sync::mpsc::{
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
+use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
-use crate::runtime;
+use crate::runtime::{self, DbTask};
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
@@ -137,12 +141,13 @@ enum Command {
     },
 }
 
-/// 서버에 연결하고 세션 작업을 띄운다.
+/// 서버에 연결하고 세션 작업을 띄운다. 에디터 연결 하나만 연다(화면은 [`open`]을 쓴다).
 ///
 /// # Errors
 ///
 /// 드라이버가 연결하지 못하면 그 에러를 돌려준다. 런타임을 만들지 못했거나 작업이 중단되면
 /// [`ConnectError::Unreachable`]이다.
+#[cfg(test)]
 pub async fn connect(
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
@@ -152,37 +157,145 @@ pub async fn connect(
     let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        let gate = CancelGate::new(connection.cancel_handle());
-        let transport = connection.transport();
-        let (commands, command_rx) = unbounded_channel();
-        let (event_tx, events) = unbounded_channel();
-        tokio::spawn(run_session(
-            connection,
-            command_rx,
-            event_tx,
-            Arc::clone(&gate),
-            options,
-        ));
-        Ok::<_, ConnectError>((commands, gate, events, transport))
+        Ok::<_, ConnectError>(start_session(connection, options))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-    let (commands, gate, events, transport) = task
-        .await
-        .ok_or_else(|| ConnectError::Unreachable("연결 작업이 중단되었습니다".into()))??;
-    let handle = SessionHandle {
-        commands: commands.downgrade(),
-        gate,
-    };
-    Ok((
-        Session {
+    let started = task.await.ok_or_else(aborted)??;
+    Ok(started.into_session(dialect, access))
+}
+
+/// [`open`]이 맺은 에디터 연결과 맺는 중인 트리 연결.
+pub struct Opened {
+    /// 에디터 연결의 세션
+    pub session: Session,
+    pub events: UnboundedReceiver<SessionEvent>,
+    /// 에디터 연결을 맺은 뒤 맺기 시작한 트리 연결
+    pub catalog: CatalogConnect,
+}
+
+/// 맺는 중인 트리 연결. 기다리면 [`CatalogOpen`]이다. 버리면 맺기를 멈추고, 이미 맺었으면 닫는다.
+pub struct CatalogConnect(DbTask<CatalogOpen>);
+
+impl Future for CatalogConnect {
+    type Output = CatalogOpen;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<CatalogOpen> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|open| open.unwrap_or_else(|| CatalogOpen::Failed(aborted())))
+    }
+}
+
+/// 트리 연결을 열었는지.
+pub enum CatalogOpen {
+    Open {
+        session: CatalogSession,
+        events: UnboundedReceiver<CatalogEvent>,
+    },
+    Failed(ConnectError),
+}
+
+/// 에디터 연결을 맺어 세션 작업을 띄우고, 그 뒤 스키마 트리 전용 연결을 맺기 시작한다. 에디터는 트리
+/// 연결을 기다리지 않는다. 연결 시간은 에디터 연결 하나다.
+///
+/// 차례로 맺는 까닭은 서버 연결 한도에 자리가 하나만 남았을 때 에디터 연결이 그 자리를 얻게 하려는 것이다.
+/// 둘을 동시에 맺으면 서버(PostgreSQL의 역할 한도)가 맺는 중인 연결까지 세어 에디터 연결이 거절될 수
+/// 있다(#24 6단계에서 실제 서버로 확인).
+///
+/// 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고, 트리 연결을 맺은 뒤(에디터
+/// 연결을 맺지 못하면 그때) 설정과 함께 버린다.
+///
+/// # Errors
+///
+/// 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 성공이고, 기다린
+/// [`Opened::catalog`]가 [`CatalogOpen::Failed`]다. 런타임을 만들지 못했거나 작업이 중단되면
+/// [`ConnectError::Unreachable`]이다.
+pub async fn open(
+    driver: Arc<dyn Driver>,
+    config: ConnectionConfig,
+    options: SessionOptions,
+) -> Result<Opened, ConnectError> {
+    let dialect = driver.dialect();
+    let access = config.access;
+    let task = runtime::spawn(async move {
+        let editor = driver.connect(&config).await?;
+        let started = start_session(editor, options);
+        let catalog = runtime::spawn(async move {
+            let result = driver.connect(&config).await;
+            drop(config);
+            match result {
+                Ok(connection) => {
+                    let (session, events) = catalog_session::start(connection, options.cancel_wait);
+                    CatalogOpen::Open { session, events }
+                }
+                Err(err) => CatalogOpen::Failed(err),
+            }
+        })
+        .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+        Ok::<_, ConnectError>((started, CatalogConnect(catalog)))
+    })
+    .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+    let (started, catalog) = task.await.ok_or_else(aborted)??;
+    let (session, events) = started.into_session(dialect, access);
+    Ok(Opened {
+        session,
+        events,
+        catalog,
+    })
+}
+
+fn aborted() -> ConnectError {
+    ConnectError::Unreachable("연결 작업이 중단되었습니다".into())
+}
+
+/// tokio 쪽에서 띄운 세션 작업과 그 손잡이 재료.
+struct Started {
+    commands: UnboundedSender<Command>,
+    gate: Arc<CancelGate>,
+    events: UnboundedReceiver<SessionEvent>,
+    transport: Transport,
+}
+
+impl Started {
+    fn into_session(
+        self,
+        dialect: SqlDialect,
+        access: AccessMode,
+    ) -> (Session, UnboundedReceiver<SessionEvent>) {
+        let handle = SessionHandle {
+            commands: self.commands.downgrade(),
+            gate: self.gate,
+        };
+        let session = Session {
             handle,
-            _commands: commands,
-            transport,
+            _commands: self.commands,
+            transport: self.transport,
             dialect,
             access,
-        },
+        };
+        (session, self.events)
+    }
+}
+
+/// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다.
+fn start_session(connection: Box<dyn Connection>, options: SessionOptions) -> Started {
+    let gate = CancelGate::new(connection.cancel_handle());
+    let transport = connection.transport();
+    let (commands, command_rx) = unbounded_channel();
+    let (event_tx, events) = unbounded_channel();
+    tokio::spawn(run_session(
+        connection,
+        command_rx,
+        event_tx,
+        Arc::clone(&gate),
+        options,
+    ));
+    Started {
+        commands,
+        gate,
         events,
-    ))
+        transport,
+    }
 }
 
 /// 연결 하나의 주인. 버리면 세션 작업이 끝나고 연결이 닫힌다.
@@ -689,7 +802,11 @@ mod tests {
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{EarlierResult, RunId, Session, SessionEvent, SessionOptions, connect};
+    use super::{
+        CatalogOpen, EarlierResult, Opened, RunId, Session, SessionEvent, SessionOptions, connect,
+        open,
+    };
+    use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::query_state::{CHUNK, EARLIER_TABS};
 
@@ -1515,5 +1632,126 @@ mod tests {
         assert!(matches!(err, ConnectError::Rejected(_)), "{err:?}");
         assert!(!err.to_string().contains("wrong-7f3a"), "{err}");
         assert!(!format!("{err:?}").contains("wrong-7f3a"), "{err:?}");
+    }
+
+    fn rejected_with(open: &CatalogOpen, sqlstate: &str) -> bool {
+        matches!(open, CatalogOpen::Failed(ConnectError::Rejected(err)) if &*err.sqlstate == sqlstate)
+    }
+
+    #[tokio::test]
+    async fn open_connects_editor_and_catalog() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        let Opened {
+            session,
+            mut events,
+            catalog,
+        } = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
+        let CatalogOpen::Open {
+            session: catalog,
+            events: mut catalog_events,
+        } = catalog.await
+        else {
+            panic!("트리 연결이 열려야 한다");
+        };
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 1".into()], CHUNK, EARLIER_TABS);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Columns { .. }
+        ));
+        catalog.handle().load(LoadId(1), LoadTarget::Schemas);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), catalog_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(loaded.result, Ok(Loaded::Schemas(_))),
+            "{:?}",
+            loaded.result
+        );
+    }
+
+    #[tokio::test]
+    async fn open_keeps_editor_when_catalog_refused() {
+        let driver = FakeDriver::default();
+        driver.state.refuse_catalog.store(true, Ordering::SeqCst);
+
+        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .unwrap();
+
+        assert!(rejected_with(&opened.catalog.await, "53300"));
+    }
+
+    #[tokio::test]
+    async fn open_fails_when_editor_refused() {
+        let result = open(
+            Arc::new(FakeDriver::default()),
+            config("wrong-pw"),
+            SessionOptions::default(),
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(ConnectError::Rejected(err)) if &*err.sqlstate == "28P01"),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_applies_access_to_both_connections() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut read_only = config("pw");
+        read_only.access = AccessMode::ReadOnly;
+
+        let opened = open(Arc::new(driver), read_only, SessionOptions::default())
+            .await
+            .unwrap();
+        let _catalog = opened.catalog.await;
+
+        assert_eq!(opened.session.access(), AccessMode::ReadOnly);
+        assert_eq!(
+            *state.connect_accesses.lock().unwrap(),
+            [AccessMode::ReadOnly, AccessMode::ReadOnly]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_at_connection_limit_keeps_editor() {
+        let driver = FakeDriver::default();
+        *driver.state.connection_limit.lock().unwrap() = Some(1);
+
+        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
+            .await
+            .expect("한도가 1이면 에디터 연결은 맺어지고 트리 연결만 거절되어야 한다");
+
+        assert!(rejected_with(&opened.catalog.await, "53300"));
+    }
+
+    #[tokio::test]
+    async fn open_does_not_wait_for_catalog_connect() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        state.hold_catalog_connect.store(true, Ordering::SeqCst);
+
+        let opened = tokio::time::timeout(
+            Duration::from_secs(2),
+            open(Arc::new(driver), config("pw"), SessionOptions::default()),
+        )
+        .await
+        .expect("에디터 연결은 트리 연결을 기다리지 않아야 한다")
+        .unwrap();
+        state.connect_release.notify_one();
+
+        assert!(matches!(opened.catalog.await, CatalogOpen::Open { .. }));
     }
 }

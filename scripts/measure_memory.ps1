@@ -10,8 +10,8 @@
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 -Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
-값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 하나 있는지 확인한다.
-없으면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 둘(에디터 연결과 스키마 트리 연결, #24)
+있는지 확인한다. 둘이 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 -Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결한 상태의 메모리를 잴 때는
 TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/perf_measurement.md 4절).
 
@@ -22,6 +22,7 @@ TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/per
 pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure -Expand big
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -33,7 +34,9 @@ param(
   # 연결을 확인할 Docker 컨테이너 이름. -Connect를 주면 필요하다.
   [string]$Container = '',
   # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
-  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
+  # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
+  [string]$Expand = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -82,13 +85,14 @@ function Measure-Once {
   $psi.UseShellExecute = $false
   # 측정 모드로 뜨면 바로 종료하거나 측정을 돌리므로 물려받은 값이 있어도 지운다.
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
-    'DADB_PROBE_TLS') {
+    'DADB_PROBE_TLS', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Connect) {
     $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
     $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
     $psi.Environment['DADB_PROBE_TLS'] = $Tls
+    if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
@@ -106,8 +110,8 @@ function Measure-Once {
       PrivateWorkingSet = if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
       GpuDedicated = $gpu.Dedicated
       GpuShared = $gpu.Shared
-      # 연결 측정에서 앱 연결이 정확히 하나가 아니면 무효다.
-      Valid = (-not $Connect) -or ($connections -eq 1)
+      # 연결 측정에서 앱 연결이 정확히 둘(에디터와 트리)이 아니면 무효다.
+      Valid = (-not $Connect) -or ($connections -eq 2)
       Connections = $connections
     }
   }

@@ -1,0 +1,138 @@
+//! 트리에서 고른 이름을 SQL에 넣을 글자로 바꾼다. I/O가 없는 순수 함수다.
+//!
+//! 이름은 DB가 준 원래 이름(따옴표 없음)으로 받는다. 따옴표가 필요한 이름에만 따옴표를 붙여, 넣은 SQL이 그
+//! 이름을 그대로 가리키게 한다.
+
+mod keywords;
+
+use std::borrow::Cow;
+
+use crate::sql_check::SqlDialect;
+use keywords::QUOTED_KEYWORDS;
+
+/// `SELECT` 미리 보기가 가져오는 행 수.
+pub const PREVIEW_ROWS: u32 = 200;
+
+/// 이름을 SQL에 쓸 식별자로 바꾼다. 따옴표 없이 같은 이름으로 읽히면 그대로 둔다.
+///
+/// PostgreSQL 규칙은 서버의 `quote_ident()`와 같다. 소문자나 `_`로 시작하고 소문자·숫자·`_`로만 되어
+/// 있으며 비예약어가 아닌 키워드가 아니면 그대로 쓴다. 아니면 `"`로 감싸고 안의 `"`는 `""`로 쓴다.
+/// 빈 이름은 `""`다.
+#[must_use]
+pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
+    match dialect {
+        SqlDialect::Postgres => {
+            if is_bare_postgres(name) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(format!("\"{}\"", name.replace('"', "\"\"")))
+            }
+        }
+    }
+}
+
+/// `스키마.이름`. 둘 다 [`quote_identifier`]를 거친다.
+#[must_use]
+pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> String {
+    format!(
+        "{}.{}",
+        quote_identifier(schema, dialect),
+        quote_identifier(relation, dialect)
+    )
+}
+
+/// 관계의 처음 [`PREVIEW_ROWS`]행을 보는 문장. 끝에 `;`를 붙인다.
+#[must_use]
+pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Postgres => format!(
+            "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
+            qualified_name(schema, relation, dialect)
+        ),
+    }
+}
+
+/// 따옴표 없이 써도 같은 이름으로 읽히는지(PostgreSQL).
+fn is_bare_postgres(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let starts_well = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == b'_');
+    starts_well
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && QUOTED_KEYWORDS.binary_search(&name).is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::keywords::QUOTED_KEYWORDS;
+    use super::{preview_select, qualified_name, quote_identifier};
+    use crate::sql_check::SqlDialect;
+
+    const PG: SqlDialect = SqlDialect::Postgres;
+
+    #[test]
+    fn plain_lowercase_names_stay_bare() {
+        for name in ["users", "_x", "x1", "abc_"] {
+            let quoted = quote_identifier(name, PG);
+            assert!(matches!(quoted, Cow::Borrowed(_)), "{name}");
+            assert_eq!(quoted, name);
+        }
+    }
+
+    #[test]
+    fn names_needing_quotes_are_quoted() {
+        let cases = [
+            ("Users", "\"Users\""),
+            ("my table", "\"my table\""),
+            ("a\"b", "\"a\"\"b\""),
+            ("한글", "\"한글\""),
+            ("1x", "\"1x\""),
+            ("a$b", "\"a$b\""),
+            ("", "\"\""),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, PG), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn keywords_are_quoted_except_unreserved() {
+        let cases = [
+            ("select", "\"select\""),
+            ("user", "\"user\""),
+            ("table", "\"table\""),
+            ("int", "\"int\""),
+            ("name", "name"),
+            ("abort", "abort"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, PG), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn keyword_list_is_sorted_lowercase() {
+        assert!(
+            QUOTED_KEYWORDS.windows(2).all(|pair| pair[0] < pair[1]),
+            "정렬되어 있고 겹치지 않아야 한다"
+        );
+        assert!(
+            QUOTED_KEYWORDS
+                .iter()
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+            "소문자와 _만 있어야 한다"
+        );
+    }
+
+    #[test]
+    fn qualified_and_preview() {
+        assert_eq!(qualified_name("public", "Users", PG), "public.\"Users\"");
+        assert_eq!(
+            preview_select("public", "orders", PG),
+            "SELECT * FROM public.orders LIMIT 200;"
+        );
+    }
+}

@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-11-26
+last_verified: 2026-11-30
 ---
 
 # 아키텍처
@@ -45,6 +45,9 @@ pub trait Connection: Send {
     fn transport(&self) -> Transport;        // Plain 또는 Tls. 실제로 맺은 연결의 값(#19)
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+    async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
+    async fn columns(&mut self, schema: &str, relation: &str) -> Result<Vec<ColumnMeta>, QueryError>;
 }
 
 pub enum Execution<'c> {
@@ -81,7 +84,8 @@ pub trait CancelHandle: Send + Sync {
   - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 interrupt는 같은 프로세스 안에서 바로 걸리지만, 실행 중인 문장이 없을 때의 동작을 그때 확인한다.
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
-- 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
+- **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
+  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
 **연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드, 접근 방식(`AccessMode::{ReadWrite, ReadOnly}`, #20)을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
@@ -126,11 +130,26 @@ pub trait CancelHandle: Send + Sync {
 
 ```
 화면(GPUI 실행기)                                   tokio 런타임(작업 스레드 2, 첫 연결 때 만든다)
-  ConnectionPanel ── 연결 요청 ──▶ MainView ── session::connect ──▶ Driver::connect
-  SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(연결 하나)
+  ConnectionPanel ── 연결 요청 ──▶ MainView ── session::open ──▶ Driver::connect × 2(에디터, 트리)
+  SqlEditor ── Ctrl+Enter ──▶ MainView ── SessionHandle ── 명령 채널 ──▶ 세션 작업(에디터 연결)
   ResultPanel ◀── 이벤트 채널(SessionEvent) ── MainView ◀────────────────  └ 열린 결과 하나
   취소 버튼 ── CancelGate(명령 채널을 거치지 않음) ── CancelHandle ────────▶ 서버
+  CatalogModel ── CatalogHandle ── 명령 채널 ──▶ 트리 작업(트리 연결, 요청을 하나씩)
+               ◀── 이벤트 채널(CatalogEvent) ──┘
 ```
+
+- **연결 둘**(#24): 연결할 때 에디터 연결과 스키마 트리 전용 연결을 맺는다(`session::open`). 에디터 연결은 실행 중인 쿼리나 다 받지 않은 결과(최대 5분)가 빌리고 있을 수 있어, 그동안에도 트리를 펼치려면 연결이 따로 있어야 한다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.4절, 4.1절에 있다.
+  - **차례로 맺는다.** 에디터 연결을 맺으면 바로 연결됨이고(연결 시간은 #24 전과 같은 연결 하나), 트리 연결은 그 뒤 따로 맺는다(`Opened::catalog`, `CatalogConnect`). 맺는 동안 트리 자리는 `불러오는 중…`이다. 처음에는 둘을 동시에 맺었으나, 서버 연결 한도에 자리가 하나 남았을 때 에디터 연결이 거절될 수 있어 바꿨다. PostgreSQL의 역할 한도(`CONNECTION LIMIT`)는 맺는 중인 연결까지 세어, 한도 1에서 3회 중 1회는 에디터 연결이 졌다(#24 6단계, 작업지시자 결정).
+  - 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고 트리 연결을 맺은 뒤(에디터 연결이 실패하면 그때) 설정과 함께 버린다.
+  - 에디터 연결이 실패하면 연결 실패다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 연결됨이고 트리 자리에 원인을 보인다(`CatalogOpen::Failed`). 서버 연결 수 한도가 흔한 원인이다. 다시 시도는 다시 연결로 한다(비밀번호를 남기지 않기 때문이다).
+  - 트리 연결을 맺는 동안 끊거나 다시 연결하면 맺기를 멈춘다(모델을 버리면 기다리던 작업이 tokio 작업을 중단한다).
+  - 상태 줄(`연결됨: 이름 · TLS`)은 에디터 연결을 따른다. 트리 연결은 에디터 연결과 수명이 같다(끊기, 다시 연결, 창 닫기). 창을 닫을 때 트리 조회는 기다리지 않는다.
+  - `pg_stat_activity`에서 두 연결의 앱 이름은 같은 `DA-DB`다(드라이버는 트리 연결인지 모른다). 측정·확인 스크립트는 이것을 안다(`check_cancel.ps1`은 `pg_sleep`을 실행한 백엔드를 보고, `measure_memory.ps1`은 연결이 2개인지 센다).
+  - **커밋하지 않은 DDL은 트리에 보이지 않는다.** 연결이 다르기 때문이다. 커밋한 뒤 새로고침하면 보인다.
+- **트리 작업**(`app/src/catalog_session.rs`, #24): 트리 연결 하나를 든 tokio 작업이다. 요청(스키마, 관계, 열 목록)을 받은 순서대로 하나씩 처리한다.
+  - 요청마다 번호(`LoadId`, 늘기만 한다)를 붙이고 `CancelGate::begin`으로 시작한다. 늦게 닿은 취소가 다음 조회를 멈추지 않게 하려는 것이다(아래 "취소 순서").
+  - 조회를 기다리는 동안에도 명령을 받는다. 실행 중인 요청을 거두면 서버에 취소를 보내고, 줄 서 있는 요청을 거두면 줄에서 뺀다. 거둔 요청은 결과를 보내지 않는다.
+  - 화면 쪽의 `CatalogModel`(`app/src/catalog_model.rs`)이 결과를 트리 저장소(`catalog_tree.rs`, 아래 "스키마 트리")에 넣는다. 모델은 연결마다 새로 만들어, 다시 연결하면 옛 연결의 늦은 결과가 새 모델에 붙지 않는다.
 
 - **tokio 런타임**(`app/src/runtime.rs`): 첫 연결 때 멀티 스레드 런타임(작업 스레드 2)을 만든다. 앱을 띄울 때 만들지 않아 콜드 스타트와 연결 전 메모리에 들지 않는다.
   - `spawn`은 GPUI 작업에서 기다릴 수 있는 `DbTask`를 돌려준다. 버리면 tokio 작업도 중단한다.
@@ -200,6 +219,32 @@ pub trait CancelHandle: Send + Sync {
   - 결과가 끝나면(`End`) 쓰는 작업에 끝을 알리고 `ExportFinishing`이 된다. 서버 쪽은 끝났으므로 취소할 것이 없다. 이때 다시 실행하면 파일은 끝까지 쓰고, 창을 닫으면 `.part`를 지운다.
 - **결과 표의 Ctrl+Enter**: 에디터와 같은 길(에디터의 글과 커서·선택 영역, 같은 실행 전 확인)로 실행한다. 포커스는 옮기지 않는다.
 - **접근성**: 셀 라벨은 화면에 그린 글자와 같다(NULL은 `NULL`). GPUI Kit은 보조 기술이 붙어 있을 때만 부른다. 표 이름은 `쿼리 결과`다.
+
+## 스키마 트리
+
+#24에서 정했다. 정한 이유와 검토한 안은 [Task #24 수행계획서](../plans/task_24.md) 3~4절에 있다. 왼쪽 패널의 연결된 행 아래에 스키마 → 관계 → 열을 펼친다. 조회는 트리 전용 연결이 한다(위 "app과 드라이버 연결"의 연결 둘, 트리 작업).
+
+**트리 저장소**(`app/src/catalog_tree.rs`, 순수): 연결마다 하나다. 노드는 번호(`NodeId`)로 들고 이름은 `Box<str>`로 한 번만 든다. 화면의 펼침·선택은 여기 두지 않아, 자동완성(#25)이 화면을 거치지 않고 읽고 요청할 수 있다.
+- 자식을 불러오는 자리(루트, 스키마, 관계)마다 상태가 있다: `NotLoaded`, `Loading`, `Loaded`, `Refreshing`(불러온 자식을 둔 채 다시 불러옴), `Stale`(접어 둔 채 위 자리를 새로고침함. 다음에 원하면 자식을 둔 채 다시 불러온다), `Failed(문구)`(새로고침이 실패했으면 불러온 자식이 남아 실패 행 뒤에 보인다).
+- **관심 수**: `request`는 원하는 쪽을 하나 더하고 처음이면 불러오기를 시작한다. `withdraw`는 하나 빼고, 아무도 원하지 않게 된 첫 불러오기만 거둔다(트리 작업이 줄에서 빼거나 서버에 취소를 보낸다). 실패 행의 다시 시도는 관심 수를 늘리지 않는 `retry`다. 스키마 목록은 모델(`CatalogModel`)이 원하므로 화면이 접어도 거두지 않는다.
+- **결과 넣기**: 받은 자식을 이름으로 맞춘다. 남은 이름은 같은 번호와 그 아래를 그대로 두고, 사라진 이름은 빼며, 새 이름은 `NotLoaded`로 더한다. 순서는 드라이버가 준 순서다. 기다리는 번호가 아닌 응답(거둔 조회, 새로고침 전의 조회, 사라진 노드의 조회)은 버린다.
+- **끊김**: 결과가 `ConnectionLost`면 저장소가 끊긴 원인(드라이버의 원인 글자)을 든다. 불러온 노드는 남고, 그 뒤의 불러오기는 같은 원인으로 바로 실패한다. 에디터 연결은 그대로다. 다시 연결하면 모델을 새로 만든다.
+
+**패널 행**(`app/src/panel_rows.rs`, 순수): 연결 행과 트리 행을 한 목록으로 만든다. 측정 모드 연결이면 그 행이 맨 앞이다. 연결된 행이 펼쳐져 있으면 그 뒤에 트리가 온다. 트리 연결을 열지 못했거나 끊겼으면 트리 맨 앞에 상태 행이 있다. 펼친 자리는 자식 행이나 `불러오는 중…`·실패·`(비어 있음)` 행을 둔다. 행은 번호만 들고 글자는 그릴 때 만든다(`display_label`, 셀 글자 규칙).
+- 패널은 GPUI 가변 높이 가상 목록(`list`)으로 보이는 행만 그린다. 행이 바뀌면 바뀐 구간만 알리고, 재지 않은 행에 높이 힌트를 넣는다(GPUI 작업 시 주의). 관계 1만 개 스키마를 펼친 헤드리스 release 측정에서 행 목록 만들기는 0.12 ms, 휠 프레임(창 전체)은 중앙값 4.6~4.9 ms였다.
+- **펼치기·접기**: 펼치면 그 노드와 그 아래에서 펼쳐 두었던 노드를 원하고, 접으면 같은 노드들을 더는 원하지 않는다(불러오는 중이면 거둔다). 아래의 펼침은 남겨 다시 펼치면 되살린다. 스키마 목록을 처음 불러왔을 때 스키마가 하나뿐이면 그것을 펼친다.
+- **선택**: 행 키(연결, 노드, 자리표시)로 들어, 불러오기·새로고침 뒤에도 같은 노드에 남는다. 사라지면 가장 가까운 남은 조상으로 옮긴다. 연결·편집·삭제 버튼은 연결 행을 골랐을 때만 켜진다(트리 행을 고른 채 연결을 지우지 않게).
+- **키**(목록에 포커스): ↑↓ Home End로 옮기고, →는 펼치기 또는 첫 자식, ←는 접기 또는 부모다. Enter는 연결 행이면 연결(이미 연결된 항목은 다시 연결하지 않는다), 스키마는 펼치기·접기, 관계·열은 이름 넣기, 실패 행은 다시 불러오기다.
+- **마우스**: 화살표는 펼치기·접기. 스키마를 두 번 누르면 펼치기·접기, 관계·열을 두 번 누르면 이름 넣기다.
+
+**트리 동작**: 글을 넣거나 복사하기만 하고 실행하지 않는다. 실행은 사용자가 Ctrl+Enter로 하고 실행 전 확인을 그대로 거친다.
+- **이름 넣기**: 관계는 늘 `스키마.이름`(`public`도), 스키마·열은 이름이다. `search_path`가 다른 세션에서도 같은 대상을 가리키게 하려는 것이다. 에디터 커서 자리(선택 영역이 있으면 바꾼다)에 넣고 에디터로 포커스를 옮긴다. 한글 조합 중이면 먼저 확정한다.
+- **따옴표**(core `quote_identifier`): 서버 `quote_ident()`와 같은 규칙이다. 키워드 목록(`ident/keywords.rs`)은 PostgreSQL 13~18의 `pg_get_keywords()`에서 비예약어가 아닌 단어의 합집합이다. 통합 테스트가 서버와 맞는지 본다.
+- **`SELECT` 넣기**(core `preview_select`, `insert_after_statement`): `SELECT * FROM 스키마.이름 LIMIT 200;`을 커서가 있는 문장(Ctrl+Enter가 고르는 문장)의 끝 뒤에 새 줄로 넣는다. 그 문장이 `;`로 끝나지 않으면 앞에 `;`를 붙인다(빈 줄은 문장 구분이 아니다). 커서는 넣은 문장 끝이라 바로 Ctrl+Enter로 실행한다.
+- **오른쪽 클릭 메뉴**: 관계는 이름 복사·`SELECT` 넣기·새로고침, 스키마는 이름 복사·새로고침, 열은 이름 복사, 연결 행은 연결·편집·삭제(연결된 행이면 새로고침)다.
+- **새로고침**: 그 자리와, 그 아래에서 펼쳐 두고 불러온 자리를 다시 불러온다. 불러온 자식은 응답이 올 때까지 그대로 보인다. 접어 둔 채 불러온 자리(그 아래 포함)는 `Stale`로 두어 다시 펼칠 때 다시 불러온다. 실패해도(끊김 포함) 불러온 자식은 실패 행 뒤에 남는다(#24 최종 검토).
+
+**패널 너비**: 오른쪽 경계를 끌어 200~640px로 바꾼다. 처음은 300px이고 저장하지 않는다.
 
 ## 연결 저장
 

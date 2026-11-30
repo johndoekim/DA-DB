@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    ClientCopy, RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql, lifts_read_only,
-    split_statements, statements_to_run,
+    ClientCopy, RiskKind, SqlDialect, client_copy, find_risks, insert_after_statement,
+    is_read_only_sql, lifts_read_only, split_statements, statements_to_run,
 };
 
 const PG: SqlDialect = SqlDialect::Postgres;
@@ -375,5 +375,85 @@ fn client_copy_finds_stdio() {
     ];
     for sql in server_side {
         assert_eq!(client_copy(sql, PG), None, "{sql}");
+    }
+}
+
+/// 문장 뒤에 넣기 테스트에서 넣는 문장.
+const INSERTED: &str = "SELECT 3;";
+
+#[test]
+fn insertion_goes_after_terminated_statement() {
+    let insertion = insert_after_statement("SELECT 1;\nSELECT 2;", 2, INSERTED, PG);
+
+    assert_eq!(insertion.at, 9);
+    assert_eq!(insertion.text, "\nSELECT 3;");
+}
+
+#[test]
+fn insertion_adds_semicolon_to_open_statement() {
+    let insertion = insert_after_statement("SELECT 1", 8, INSERTED, PG);
+
+    assert_eq!(insertion.at, 8);
+    assert_eq!(insertion.text, ";\nSELECT 3;");
+}
+
+#[test]
+fn insertion_skips_to_end_of_multiline_statement() {
+    let sql = "SELECT a,\n  b\nFROM t;\nSELECT 2;";
+    let cursor = sql.find('b').unwrap();
+
+    let insertion = insert_after_statement(sql, cursor, INSERTED, PG);
+
+    assert_eq!(insertion.at, sql.find(';').unwrap() + 1);
+    assert_eq!(insertion.text, "\nSELECT 3;");
+}
+
+#[test]
+fn insertion_into_empty_editor() {
+    let empty = insert_after_statement("", 0, INSERTED, PG);
+    assert_eq!((empty.at, empty.text.as_str()), (0, "SELECT 3;"));
+
+    let blank = insert_after_statement("  \n", 3, INSERTED, PG);
+    assert_eq!((blank.at, blank.text.as_str()), (3, "SELECT 3;"));
+}
+
+#[test]
+fn insertion_after_comment_starts_new_line() {
+    let insertion = insert_after_statement("-- note", 7, INSERTED, PG);
+
+    assert_eq!(insertion.at, 7);
+    assert_eq!(insertion.text, "\nSELECT 3;");
+}
+
+#[test]
+fn insertion_keeps_dollar_quoted_body() {
+    let sql = "DO $$ BEGIN; END $$;";
+
+    let insertion = insert_after_statement(sql, 5, INSERTED, PG);
+
+    assert_eq!(insertion.at, sql.len());
+}
+
+#[test]
+fn inserted_statement_is_the_one_to_run() {
+    let cases: [(&str, usize); 7] = [
+        ("SELECT 1;\nSELECT 2;", 2),
+        ("SELECT 1", 8),
+        ("SELECT a,\n  b\nFROM t;\nSELECT 2;", 12),
+        ("", 0),
+        ("  \n", 3),
+        ("-- note", 7),
+        ("DO $$ BEGIN; END $$;", 5),
+    ];
+    for (sql, cursor) in cases {
+        let insertion = insert_after_statement(sql, cursor, INSERTED, PG);
+        let mut edited = sql.to_owned();
+        edited.insert_str(insertion.at, &insertion.text);
+        let caret = insertion.at + insertion.text.len();
+
+        let ranges = statements_to_run(&edited, caret..caret, PG);
+
+        let chosen: Vec<&str> = ranges.iter().map(|range| &edited[range.clone()]).collect();
+        assert_eq!(chosen, ["SELECT 3"], "{sql:?} → {edited:?}");
     }
 }

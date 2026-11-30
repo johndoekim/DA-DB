@@ -1,9 +1,10 @@
 use std::ops::Range;
 
+use dadb_core::{SqlDialect, insert_after_statement};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, Styled as _,
-    Subscription, Window,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, IntoElement,
+    Render, Styled as _, Subscription, Window,
 };
 
 /// 안내 문구. 한글로 두어 입력하기 전에도 한글 글꼴이 제대로 그려지는지 보이게 한다.
@@ -82,11 +83,52 @@ impl SqlEditor {
         });
     }
 
+    /// 선택 영역이 있으면 `text`로 바꾸고, 없으면 커서 자리에 넣는다. 커서는 넣은 글 끝에 둔다.
+    ///
+    /// 한글을 조합하는 중이면 조합 중인 글자를 먼저 확정한다. 확정하지 않으면 그 글자가 넣는 글로 바뀌어
+    /// 사라진다. 한 번의 되돌리기로 되돌아간다.
+    pub fn insert_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let text = text.to_owned();
+        self.state.update(cx, |state, cx| {
+            commit_composition(state, window, cx);
+            if state.selected_range().is_empty() {
+                state.insert(text, window, cx);
+            } else {
+                state.replace(text, window, cx);
+            }
+        });
+    }
+
+    /// 커서가 있는 문장의 끝 뒤에 새 줄로 `statement`를 넣고 커서를 그 문장 끝에 둔다(core
+    /// [`insert_after_statement`]). 그래서 바로 Ctrl+Enter로 넣은 문장을 실행한다.
+    pub fn insert_statement(
+        &self,
+        statement: &str,
+        dialect: SqlDialect,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.state.update(cx, |state, cx| {
+            commit_composition(state, window, cx);
+            let insertion =
+                insert_after_statement(&state.value(), state.cursor(), statement, dialect);
+            state.set_selected_range(insertion.at..insertion.at, cx);
+            state.insert(insertion.text, window, cx);
+        });
+    }
+
     /// 커서 위치(줄, 글자).
     #[cfg(test)]
     pub fn cursor(&self, cx: &App) -> (u32, u32) {
         let position = self.state.read(cx).cursor_position();
         (position.line, position.character)
+    }
+}
+
+/// 조합 중인 글자가 있으면 그대로 확정한다.
+fn commit_composition(state: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
+    if state.marked_text_range(window, cx).is_some() {
+        state.unmark_text(window, cx);
     }
 }
 
@@ -102,6 +144,7 @@ impl Render for SqlEditor {
 mod tests {
     use std::ops::Range;
 
+    use dadb_core::SqlDialect;
     use gpui_kit::component::input::EditorState;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -168,6 +211,84 @@ mod tests {
         fn text(&self, cx: &mut TestAppContext) -> String {
             cx.update(|cx| self.view.read(cx).text(cx).to_string())
         }
+
+        /// 글을 `text`로 바꾸고 `selection`(바이트 범위)을 고른다.
+        fn set(&self, text: &str, selection: Range<usize>, cx: &mut TestAppContext) {
+            cx.update_window(self.handle, |_, window, cx| {
+                self.state.update(cx, |state, cx| {
+                    state.set_value(text.to_owned(), window, cx);
+                    state.set_selected_range(selection, cx);
+                });
+            })
+            .unwrap();
+        }
+
+        fn cursor_offset(&self, cx: &mut TestAppContext) -> usize {
+            cx.update(|cx| self.state.read(cx).cursor())
+        }
+
+        fn insert_text(&self, text: &str, cx: &mut TestAppContext) {
+            cx.update_window(self.handle, |_, window, cx| {
+                self.view
+                    .update(cx, |editor, cx| editor.insert_text(text, window, cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn insert_text_at_cursor(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.set("SELECT  FROM x", 7..7, cx);
+
+        editor.insert_text("public.orders", cx);
+
+        assert_eq!(editor.text(cx), "SELECT public.orders FROM x");
+        assert_eq!(editor.cursor_offset(cx), 20);
+    }
+
+    #[gpui_kit::test]
+    fn insert_text_replaces_selection(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.set("SELECT a FROM x", 7..8, cx);
+
+        editor.insert_text("id", cx);
+
+        assert_eq!(editor.text(cx), "SELECT id FROM x");
+    }
+
+    #[gpui_kit::test]
+    fn insert_text_keeps_composed_syllable(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.compose("한", cx);
+
+        editor.insert_text("x", cx);
+
+        assert_eq!(editor.text(cx), "한x");
+        assert_eq!(editor.marked_range(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn insert_statement_goes_after_current_statement(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.set("SELECT 1", 0..0, cx);
+
+        cx.update_window(editor.handle, |_, window, cx| {
+            editor.view.update(cx, |view, cx| {
+                view.insert_statement(
+                    "SELECT * FROM public.users LIMIT 200;",
+                    SqlDialect::Postgres,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+
+        let expected = "SELECT 1;\nSELECT * FROM public.users LIMIT 200;";
+        assert_eq!(editor.text(cx), expected);
+        assert_eq!(editor.cursor_offset(cx), expected.len());
     }
 
     /// Microsoft IME로 "한글 "을 칠 때 에디터가 받는 호출 순서를 흉내 낸다.

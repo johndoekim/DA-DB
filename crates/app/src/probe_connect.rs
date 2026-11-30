@@ -11,6 +11,13 @@ pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
 pub const PROBE_PASSWORD_ENV: &str = "DADB_PROBE_PASSWORD";
 /// TLS 모드(연결 파일의 값). 없으면 암호화하지 않는다.
 pub const PROBE_TLS_ENV: &str = "DADB_PROBE_TLS";
+/// 연결한 뒤 스키마 트리에서 펼칠 스키마 이름. 큰 스키마를 펼친 상태를 잴 때 쓴다(#24).
+pub const PROBE_EXPAND_ENV: &str = "DADB_PROBE_EXPAND";
+
+/// 펼칠 스키마 이름을 읽는다. 비었으면 `None`이다.
+pub fn parse_probe_expand(text: Option<&str>) -> Option<String> {
+    text.filter(|name| !name.is_empty()).map(str::to_owned)
+}
 
 /// `사용자@호스트:포트/DB`를 읽는다. 모양이 맞지 않으면 `None`.
 pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig> {
@@ -50,7 +57,14 @@ pub fn parse_probe_tls(text: Option<&str>) -> Option<TlsMode> {
 mod tests {
     use dadb_core::TlsMode;
 
-    use super::{parse_probe_target, parse_probe_tls};
+    use super::{parse_probe_expand, parse_probe_target, parse_probe_tls};
+
+    #[test]
+    fn probe_expand_reads_schema_name() {
+        assert_eq!(parse_probe_expand(Some("big")), Some("big".to_owned()));
+        assert_eq!(parse_probe_expand(Some("")), None);
+        assert_eq!(parse_probe_expand(None), None);
+    }
 
     #[test]
     fn parse_probe_tls_reads_file_values() {

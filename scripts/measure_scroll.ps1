@@ -26,6 +26,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1,S1b,S0 -Priority High
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1 -NoThrottle
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big
 
 결과 파일은 target/measure/scroll-<창>-<시각>-<회>.txt로 보관한다. 분석은 scripts/analyze_scroll.ps1로 한다.
 #>
@@ -47,7 +48,9 @@ param(
   # 조사용: 측정 프로세스와 UI 스레드의 실행 속도 전원 제한(EcoQoS)을 끈다.
   [switch]$NoThrottle,
   # 조사용: 측정 쿼리를 바꾼다. 비우면 scroll_probe.rs의 SCROLL_SQL.
-  [string]$Sql = ''
+  [string]$Sql = '',
+  # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
+  [string]$Expand = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -164,9 +167,10 @@ function Measure-Once([int]$index) {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW', 'DADB_SCROLL_PROBE_SCENARIOS',
-    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_PROBE_TLS') {
+    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_PROBE_TLS', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
+  if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }
   $psi.Environment['DADB_SCROLL_PROBE'] = $resultFile
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password

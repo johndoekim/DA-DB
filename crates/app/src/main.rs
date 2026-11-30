@@ -2,6 +2,9 @@
 
 mod cancel_gate;
 mod cancel_probe;
+mod catalog_model;
+mod catalog_session;
+mod catalog_tree;
 mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
@@ -14,6 +17,7 @@ mod fake_result;
 mod io_worker;
 mod local_zone;
 mod main_view;
+mod panel_rows;
 mod probe_connect;
 mod query_state;
 mod result_panel;
@@ -37,7 +41,8 @@ use crate::cancel_probe::CANCEL_PROBE_ENV;
 use crate::connection_store::CONFIG_DIR_ENV;
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
-    PROBE_CONNECT_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_target, parse_probe_tls,
+    PROBE_CONNECT_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_expand,
+    parse_probe_target, parse_probe_tls,
 };
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
@@ -66,6 +71,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
             config.tls = tls;
             Some(config)
         }),
+        expand: parse_probe_expand(std::env::var(PROBE_EXPAND_ENV).ok().as_deref()),
         cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
         #[cfg(feature = "frame-probe")]
         scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {
