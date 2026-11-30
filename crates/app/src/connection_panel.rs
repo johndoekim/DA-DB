@@ -8,17 +8,19 @@ use std::collections::HashSet;
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
     AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, Transport, display_label,
+    preview_select, qualified_name, quote_identifier,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState, ParentElement as _,
-    Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, list, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
+    ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, WeakEntity, Window, div, list, px,
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
@@ -55,6 +57,12 @@ const TOGGLE_WIDTH: Pixels = px(12.);
 const LIST_OVERDRAW: Pixels = px(200.);
 /// 아직 재지 않은 행의 높이 힌트. 트리 행 한 줄의 높이에 가깝다. 그린 행은 실제 높이로 바뀐다.
 const ROW_HEIGHT_HINT: Pixels = px(24.);
+const MENU_COPY_NAME: &str = "이름 복사";
+const MENU_INSERT_SELECT: &str = "SELECT 넣기";
+const MENU_REFRESH: &str = "새로고침";
+const MENU_CONNECT: &str = "연결";
+const MENU_EDIT: &str = "편집";
+const MENU_DELETE: &str = "삭제";
 
 gpui_kit::actions!(
     connection_panel,
@@ -90,12 +98,16 @@ pub enum ConnectionStatus {
 }
 
 /// 패널이 `MainView`에 알리는 일.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEvent {
     New,
     Edit(ConnectionId),
     Delete(ConnectionId),
     Connect(ConnectionId),
+    /// 트리에서 고른 이름(따옴표를 붙인 글자)을 에디터 커서 자리에 넣는다.
+    InsertName(String),
+    /// 미리 보기 `SELECT` 문장을 에디터의 커서가 있는 문장 뒤에 넣는다.
+    InsertSelect(String),
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -641,13 +653,71 @@ impl ConnectionPanel {
             PanelRow::Node { id, .. } if self.is_schema(id, cx) => {
                 self.toggle(TreeKey::Node(id), cx);
             }
+            PanelRow::Node { id, .. } => self.insert_name(id, cx),
             PanelRow::Failed { parent, .. } => self.retry(parent, cx),
             PanelRow::Probe
-            | PanelRow::Node { .. }
             | PanelRow::Loading { .. }
             | PanelRow::Empty { .. }
             | PanelRow::TreeStatus => {}
         }
+    }
+
+    /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 관계는 늘 `스키마.이름`이다(수행계획서 3.7절).
+    /// 이름 넣기와 이름 복사가 같은 글자를 쓴다.
+    fn name_text(&self, id: NodeId, cx: &App) -> Option<String> {
+        let model = self.catalog.as_ref()?.read(cx);
+        let (tree, dialect) = (model.tree(), model.dialect());
+        let node = tree.node(id);
+        match &node.kind {
+            NodeKind::Schema | NodeKind::Column { .. } => {
+                Some(quote_identifier(&node.name, dialect).into_owned())
+            }
+            NodeKind::Relation(_) => {
+                let Parent::Node(schema) = tree.parent(id) else {
+                    return None;
+                };
+                Some(qualified_name(&tree.node(schema).name, &node.name, dialect))
+            }
+        }
+    }
+
+    /// 관계의 미리 보기 `SELECT`. 관계가 아니면 `None`이다.
+    fn preview_text(&self, id: NodeId, cx: &App) -> Option<String> {
+        let model = self.catalog.as_ref()?.read(cx);
+        let tree = model.tree();
+        let node = tree.node(id);
+        let (NodeKind::Relation(_), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
+            return None;
+        };
+        Some(preview_select(
+            &tree.node(schema).name,
+            &node.name,
+            model.dialect(),
+        ))
+    }
+
+    /// 관계·열의 이름을 에디터에 넣게 한다. 실행하지 않는다.
+    fn insert_name(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(text) = self.name_text(id, cx) {
+            cx.emit(PanelEvent::InsertName(text));
+        }
+    }
+
+    /// 그 자리와, 그 아래에서 펼쳐 둔 자리를 다시 불러온다. 펼친 채로 둔다.
+    fn refresh(&mut self, parent: Parent, cx: &mut Context<Self>) {
+        let Some(model) = self.catalog.clone() else {
+            return;
+        };
+        let expanded = self.expanded.clone();
+        model.update(cx, |model, cx| {
+            model.refresh(parent, |parent| expanded.contains(&tree_key(parent)), cx);
+        });
+    }
+
+    /// 오른쪽 클릭 메뉴를 열 때 그 행을 고른다. 포커스는 메뉴가 가져간다.
+    fn mark_selected(&mut self, key: RowKey, cx: &mut Context<Self>) {
+        self.selected = Some(key);
+        cx.notify();
     }
 
     /// 목록의 `ix`번째 행을 그린다. 가상 목록이 보이는 행에만 부른다.
@@ -708,6 +778,8 @@ impl ConnectionPanel {
                     .child(
                         Label::new(reason.unwrap_or_default())
                             .id(("tree-failed", parent_slot(parent)))
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme.danger),
                     )
@@ -732,6 +804,8 @@ impl ConnectionPanel {
                     .child(
                         Label::new(text)
                             .id("tree-status")
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme.danger),
                     )
@@ -778,9 +852,10 @@ impl ConnectionPanel {
             AccessMode::ReadWrite => target,
         };
         let production = profile.tag == ConnectionTag::Production;
-        let toggle = (self.live_row(cx) == Some(LiveRow::Saved(index)))
-            .then(|| self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window));
-        div()
+        let live = self.live_row(cx) == Some(LiveRow::Saved(index));
+        let toggle =
+            live.then(|| self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window));
+        let row = div()
             .id(("conn-item", index))
             .px_2()
             .py_1()
@@ -824,7 +899,11 @@ impl ConnectionPanel {
                     }
                 }),
             )
-            .test_support()
+            .test_support();
+        let panel = entity.downgrade();
+        div()
+            .child(row)
+            .context_menu(move |menu, _, cx| connection_menu(menu, &panel, id, known, live, cx))
             .into_any_element()
     }
 
@@ -903,7 +982,7 @@ impl ConnectionPanel {
         let slot = id.0 as usize;
         let key = TreeKey::Node(id);
         let expanded = self.expanded.contains(&key);
-        indent(depth)
+        let row = indent(depth)
             .id(("tree-node", slot))
             .gap_1()
             .when(selected, |row| row.bg(theme.accent))
@@ -933,12 +1012,22 @@ impl ConnectionPanel {
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
                     panel.select(RowKey::Node(id), window, cx);
-                    if event.click_count() >= 2 && schema {
+                    if event.click_count() < 2 {
+                        return;
+                    }
+                    // 스키마는 두 번 누르면 펼치거나 접고, 관계·열은 이름을 에디터에 넣는다.
+                    if schema {
                         panel.toggle(key, cx);
+                    } else {
+                        panel.insert_name(id, cx);
                     }
                 }),
             )
-            .test_support()
+            .test_support();
+        let panel = entity.downgrade();
+        div()
+            .child(row)
+            .context_menu(move |menu, _, cx| node_menu(menu, &panel, id, expandable, cx))
             .into_any_element()
     }
 
@@ -969,6 +1058,94 @@ impl ConnectionPanel {
             )
             .test_support()
     }
+}
+
+/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 새로고침. 스키마: 이름 복사, 새로고침.
+/// 열: 이름 복사. 메뉴를 열면 그 행을 고른다. 모든 항목은 글을 넣거나 복사하기만 하고 실행하지 않는다.
+fn node_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    id: NodeId,
+    expandable: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = panel.upgrade() else {
+        return menu;
+    };
+    entity.update(cx, |panel, cx| panel.mark_selected(RowKey::Node(id), cx));
+    let (name, preview) = {
+        let view = entity.read(cx);
+        (view.name_text(id, cx), view.preview_text(id, cx))
+    };
+    let mut menu = menu;
+    if let Some(name) = name {
+        menu = menu.item(
+            PopupMenuItem::new(MENU_COPY_NAME).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+            }),
+        );
+    }
+    if let Some(sql) = preview {
+        let panel = panel.clone();
+        menu = menu.item(
+            PopupMenuItem::new(MENU_INSERT_SELECT).on_click(move |_, _, cx| {
+                let sql = sql.clone();
+                panel
+                    .update(cx, |_, cx| cx.emit(PanelEvent::InsertSelect(sql)))
+                    .ok();
+            }),
+        );
+    }
+    if expandable {
+        let panel = panel.clone();
+        menu = menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
+            panel
+                .update(cx, |panel, cx| panel.refresh(Parent::Node(id), cx))
+                .ok();
+        }));
+    }
+    menu
+}
+
+/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 삭제(패널 아래 버튼과 같은 동작과 확인), 연결된 행이면 새로고침
+/// (스키마 목록). 메뉴를 열면 그 행을 고른다.
+fn connection_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    id: ConnectionId,
+    known: bool,
+    live: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if let Some(entity) = panel.upgrade() {
+        entity.update(cx, |panel, cx| {
+            panel.mark_selected(RowKey::Connection(id), cx);
+        });
+    }
+    let emit = |event: PanelEvent| {
+        let panel = panel.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let event = event.clone();
+            panel.update(cx, |_, cx| cx.emit(event)).ok();
+        }
+    };
+    let menu = menu
+        .item(
+            PopupMenuItem::new(MENU_CONNECT)
+                .disabled(!known)
+                .on_click(emit(PanelEvent::Connect(id))),
+        )
+        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
+        .item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
+    if !live {
+        return menu;
+    }
+    let panel = panel.clone();
+    menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
+        panel
+            .update(cx, |panel, cx| panel.refresh(Parent::Root, cx))
+            .ok();
+    }))
 }
 
 /// 아직 재지 않은 행에 높이 힌트를 넣는다.

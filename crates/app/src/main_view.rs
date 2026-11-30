@@ -139,11 +139,13 @@ impl MainView {
         let panel_events = cx.subscribe_in(
             &panel,
             window,
-            |this, _, event: &PanelEvent, window, cx| match *event {
+            |this, _, event: &PanelEvent, window, cx| match event {
                 PanelEvent::New => this.open_editor(None, window, cx),
-                PanelEvent::Edit(id) => this.open_editor(Some(id), window, cx),
-                PanelEvent::Delete(id) => this.confirm_delete(id, window, cx),
-                PanelEvent::Connect(id) => this.connect_saved(id, window, cx),
+                PanelEvent::Edit(id) => this.open_editor(Some(*id), window, cx),
+                PanelEvent::Delete(id) => this.confirm_delete(*id, window, cx),
+                PanelEvent::Connect(id) => this.connect_saved(*id, window, cx),
+                PanelEvent::InsertName(text) => this.insert_into_editor(text, window, cx),
+                PanelEvent::InsertSelect(sql) => this.insert_statement(sql, window, cx),
             },
         );
         let run = cx.subscribe_in(&editor, window, |this, _, _: &RunRequested, window, cx| {
@@ -221,6 +223,26 @@ impl MainView {
             view.start_connect(config, driver, label, None, window, cx);
         }
         view
+    }
+
+    /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
+    fn insert_into_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.insert_text(text, window, cx);
+            editor.focus(window, cx);
+        });
+    }
+
+    /// 미리 보기 문장을 커서가 있는 문장 뒤에 넣고 에디터로 포커스를 옮긴다. 바로 Ctrl+Enter로 실행할 수
+    /// 있지만 실행하지는 않는다. 연결이 없으면(트리도 없다) 하지 않는다.
+    fn insert_statement(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialect) = self.session.as_ref().map(Session::dialect) else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.insert_statement(sql, dialect, window, cx);
+            editor.focus(window, cx);
+        });
     }
 
     /// 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
@@ -4838,7 +4860,7 @@ mod tests {
                 "불러오지 못했다: permission denied for schema broken (SQLSTATE 42501) · 누르면 다시 불러온다"
             )
         );
-        click(cx, handle, ("tree-failed-row", broken as usize + 1));
+        click(cx, handle, failed);
         settle(cx, |_| {
             state
                 .catalog_calls
@@ -5109,5 +5131,226 @@ mod tests {
             frames[frames.len() - 1],
             row_shown(cx, handle, last)
         );
+    }
+
+    fn editor_text(cx: &mut TestAppContext, view: &Entity<MainView>) -> String {
+        cx.update(|cx| view.read(cx).editor.read(cx).text(cx).to_string())
+    }
+
+    fn editor_focused(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+    ) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            view.read(cx).editor.read(cx).is_focused(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// 트리에서 `public`을 펼쳐 관계 셋을 불러 두고 그 번호를 돌려준다.
+    fn expand_public(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+    ) -> u32 {
+        wait_tree(cx, handle, view);
+        let public = tree_node(cx, view, &["public"]);
+        toggle(cx, handle, public);
+        settle(cx, |cx| child_count(cx, view, public) == 3);
+        render(cx, handle);
+        public
+    }
+
+    /// 행 `id`를 오른쪽 클릭하고 메뉴의 `item`번째 항목을 누른다.
+    fn menu_item(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+        item: usize,
+    ) {
+        let id = id.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("popup-menu").click(item, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn calls(state: &FakeState, call: &str) -> usize {
+        state
+            .catalog_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|made| *made == call)
+            .count()
+    }
+
+    #[gpui_kit::test]
+    fn double_click_relation_inserts_qualified_name(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        expand_public(cx, handle, &view);
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("tree-node", orders as usize), cx);
+        })
+        .unwrap();
+        settle(cx, |cx| editor_text(cx, &view) == "public.orders");
+
+        assert!(editor_focused(cx, handle, &view));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_column_inserts_column_name(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        expand_public(cx, handle, &view);
+        let users = tree_node(cx, &view, &["public", "users"]);
+        toggle(cx, handle, users);
+        settle(cx, |cx| child_count(cx, &view, users) == 3);
+        let email = tree_node(cx, &view, &["public", "users", "email"]);
+        wait_row(cx, handle, email);
+
+        click(cx, handle, ("tree-node", email as usize));
+        press(cx, handle, "enter");
+
+        settle(cx, |cx| editor_text(cx, &view) == "email");
+    }
+
+    #[gpui_kit::test]
+    fn quoted_names_are_inserted_quoted(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        let mut mixed = FakeCatalog::with_schemas(&["Mixed"]);
+        mixed.set_relations("Mixed", &[("My Table", dadb_core::RelationKind::Table)]);
+        mixed.set_columns(
+            "Mixed",
+            "My Table",
+            &[(
+                "한글",
+                "text",
+                dadb_core::Nullability::Nullable,
+                dadb_core::ColumnKey::Plain,
+            )],
+        );
+        set_catalog(&state, mixed);
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+        settle(cx, |cx| schema_child_count(cx, &view, "Mixed") == 1);
+        let table = tree_node(cx, &view, &["Mixed", "My Table"]);
+        wait_row(cx, handle, table);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("tree-node", table as usize), cx);
+        })
+        .unwrap();
+        settle(cx, |cx| editor_text(cx, &view) == "\"Mixed\".\"My Table\"");
+
+        toggle(cx, handle, table);
+        settle(cx, |cx| child_count(cx, &view, table) == 1);
+        let column = tree_node(cx, &view, &["Mixed", "My Table", "한글"]);
+        wait_row(cx, handle, column);
+        type_sql(cx, handle, &view, "");
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("tree-node", column as usize), cx);
+        })
+        .unwrap();
+        settle(cx, |cx| editor_text(cx, &view) == "\"한글\"");
+    }
+
+    #[gpui_kit::test]
+    fn menu_copy_name_writes_clipboard(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        expand_public(cx, handle, &view);
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+
+        menu_item(cx, handle, ("tree-node", orders as usize), 0);
+
+        assert_eq!(clipboard(cx).as_deref(), Some("public.orders"));
+    }
+
+    #[gpui_kit::test]
+    fn menu_select_inserts_preview(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        type_sql(cx, handle, &view, "SELECT 1");
+        move_cursor(cx, handle, &view, 0, 0);
+        expand_public(cx, handle, &view);
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+
+        menu_item(cx, handle, ("tree-node", orders as usize), 1);
+
+        settle(cx, |cx| {
+            editor_text(cx, &view) == "SELECT 1;\nSELECT * FROM public.orders LIMIT 200;"
+        });
+        assert!(editor_focused(cx, handle, &view));
+    }
+
+    #[gpui_kit::test]
+    fn menu_refresh_reloads_expanded(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let public = expand_public(cx, handle, &view);
+        let users = tree_node(cx, &view, &["public", "users"]);
+        toggle(cx, handle, users);
+        settle(cx, |cx| child_count(cx, &view, users) == 3);
+
+        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        settle(cx, |_| {
+            calls(&state, "relations:public") == 2 && calls(&state, "columns:public.users") == 2
+        });
+
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+        state.catalog.lock().unwrap().set_relations(
+            "public",
+            &[
+                ("active_users", dadb_core::RelationKind::View),
+                ("users", dadb_core::RelationKind::Table),
+            ],
+        );
+        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        settle(cx, |cx| {
+            render(cx, handle);
+            child_count(cx, &view, public) == 2 && !row_shown(cx, handle, orders)
+        });
+        assert_eq!(
+            child_count(cx, &view, users),
+            3,
+            "남은 users의 열은 그대로다"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn connection_row_menu_has_actions(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+
+        menu_item(cx, handle, ("conn-item", 0usize), 3);
+        settle(cx, |_| calls(&state, "schemas") == 2);
+
+        menu_item(cx, handle, ("conn-item", 0usize), 1);
+        settle(cx, |cx| exists(cx, handle, "conn-form-save"));
+    }
+
+    #[gpui_kit::test]
+    fn tree_actions_never_execute(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        expand_public(cx, handle, &view);
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.double_click(("tree-node", orders as usize), cx);
+        })
+        .unwrap();
+        menu_item(cx, handle, ("tree-node", orders as usize), 0);
+        menu_item(cx, handle, ("tree-node", orders as usize), 1);
+        let_settle(cx);
+
+        assert!(state.executed.lock().unwrap().is_empty());
     }
 }
