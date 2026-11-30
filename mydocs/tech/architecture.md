@@ -45,6 +45,9 @@ pub trait Connection: Send {
     fn transport(&self) -> Transport;        // Plain 또는 Tls. 실제로 맺은 연결의 값(#19)
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+    async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
+    async fn columns(&mut self, schema: &str, relation: &str) -> Result<Vec<ColumnMeta>, QueryError>;
 }
 
 pub enum Execution<'c> {
@@ -81,7 +84,8 @@ pub trait CancelHandle: Send + Sync {
   - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 interrupt는 같은 프로세스 안에서 바로 걸리지만, 실행 중인 문장이 없을 때의 동작을 그때 확인한다.
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
-- 스키마·테이블 목록 조회는 Phase 1 스키마 트리에서 trait에 더한다.
+- **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
+  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
 **연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드, 접근 방식(`AccessMode::{ReadWrite, ReadOnly}`, #20)을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.

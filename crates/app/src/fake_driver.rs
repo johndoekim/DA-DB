@@ -25,17 +25,115 @@
 //! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함, 호스트가
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
 //! 연결한 것으로 본다.
+//!
+//! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
+//! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
+//! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다.
+//!
+//! 연결은 처음 받은 호출로 역할을 정한다. `execute`면 에디터, 메타데이터 조회면 트리다. 트리 연결의 취소는
+//! `catalog_cancels`에, 그 밖은 `cancels`에 센다. `fake sleep`을 깨우는 신호는 연결마다 따로라서 트리
+//! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKind, ConnectError,
-    Connection, ConnectionConfig, Date, Driver, Execution, QueryError, ResultChunk, ResultStream,
-    ServerError, SqlDialect, Time, TimestampTz, TlsFailure, TlsMode, Transport, Value,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
+    ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution, Nullability,
+    QueryError, RelationInfo, RelationKind, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    SqlDialect, Time, TimestampTz, TlsFailure, TlsMode, Transport, Value,
 };
 use tokio::sync::Notify;
+
+/// 가짜 카탈로그. 테스트가 바꿔 넣는다. 목록은 넣은 순서 그대로 돌려준다(이름순으로 넣는다).
+#[derive(Debug, Clone)]
+pub struct FakeCatalog {
+    pub schemas: Vec<SchemaInfo>,
+    /// 스키마 이름 → 관계들
+    pub relations: HashMap<String, Vec<RelationInfo>>,
+    /// (스키마, 관계) → 열들
+    pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
+}
+
+impl FakeCatalog {
+    /// 스키마 이름들로 만든다. 관계와 열은 비어 있다.
+    pub fn with_schemas(names: &[&str]) -> Self {
+        Self {
+            schemas: names
+                .iter()
+                .map(|name| SchemaInfo {
+                    name: (*name).into(),
+                })
+                .collect(),
+            relations: HashMap::new(),
+            columns: HashMap::new(),
+        }
+    }
+
+    /// `schema` 안의 관계들을 넣는다.
+    pub fn set_relations(&mut self, schema: &str, relations: &[(&str, RelationKind)]) {
+        self.relations.insert(
+            schema.to_owned(),
+            relations
+                .iter()
+                .map(|(name, kind)| RelationInfo {
+                    name: (*name).into(),
+                    kind: *kind,
+                })
+                .collect(),
+        );
+    }
+
+    /// `schema.relation`의 열들을 넣는다.
+    pub fn set_columns(
+        &mut self,
+        schema: &str,
+        relation: &str,
+        columns: &[(&str, &str, Nullability, ColumnKey)],
+    ) {
+        self.columns.insert(
+            (schema.to_owned(), relation.to_owned()),
+            columns
+                .iter()
+                .map(|(name, type_name, nullability, key)| ColumnMeta {
+                    name: (*name).into(),
+                    type_name: (*type_name).into(),
+                    nullability: *nullability,
+                    key: *key,
+                })
+                .collect(),
+        );
+    }
+}
+
+impl Default for FakeCatalog {
+    /// 스키마 `audit`(관계 `log` 파티션 테이블), `public`(관계 `active_users` 뷰, `orders`·`users`
+    /// 테이블). `users`의 열은 `id int8` PK, `email text` NOT NULL, `note text`.
+    fn default() -> Self {
+        let mut catalog = Self::with_schemas(&["audit", "public"]);
+        catalog.set_relations("audit", &[("log", RelationKind::PartitionedTable)]);
+        catalog.set_relations(
+            "public",
+            &[
+                ("active_users", RelationKind::View),
+                ("orders", RelationKind::Table),
+                ("users", RelationKind::Table),
+            ],
+        );
+        catalog.set_columns(
+            "public",
+            "users",
+            &[
+                ("id", "int8", Nullability::NotNull, ColumnKey::Primary),
+                ("email", "text", Nullability::NotNull, ColumnKey::Plain),
+                ("note", "text", Nullability::Nullable, ColumnKey::Plain),
+            ],
+        );
+        catalog
+    }
+}
 
 use crate::fake_result::{fake_chunk, fake_columns};
 
@@ -62,8 +160,38 @@ pub struct FakeState {
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
     pub release: Notify,
-    /// `fake sleep`을 깨운다. 취소가 `execute`보다 먼저 와도 잃지 않게 `notify_one`으로 남긴다.
+    /// 메타데이터 조회가 돌려줄 카탈로그.
+    pub catalog: Mutex<FakeCatalog>,
+    /// 부른 메타데이터 조회: `schemas`, `relations:{schema}`, `columns:{schema}.{relation}`.
+    pub catalog_calls: Mutex<Vec<String>>,
+    /// 메타데이터 조회마다 기다리는 시간. `Duration::MAX`면 그 연결이 취소될 때까지 기다린다.
+    pub catalog_delay: Mutex<Duration>,
+    /// 트리 역할 연결이 받은 취소 횟수.
+    pub catalog_cancels: AtomicUsize,
+}
+
+/// 연결 역할. 처음 받은 호출로 정한다.
+const ROLE_UNKNOWN: u8 = 0;
+const ROLE_EDITOR: u8 = 1;
+const ROLE_CATALOG: u8 = 2;
+
+/// 연결 하나와 그 취소 핸들이 함께 드는 것.
+#[derive(Default)]
+struct ConnState {
+    /// `ROLE_*`
+    role: AtomicU8,
+    /// `fake sleep`과 취소될 때까지 기다리는 조회를 깨운다. 취소가 먼저 와도 잃지 않게 `notify_one`으로
+    /// 남긴다.
     wake: Notify,
+}
+
+impl ConnState {
+    /// 역할이 아직 없으면 `role`로 정한다.
+    fn claim(&self, role: u8) {
+        let _ = self
+            .role
+            .compare_exchange(ROLE_UNKNOWN, role, Ordering::SeqCst, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +242,7 @@ impl Driver for FakeDriver {
         }
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
+            conn: Arc::default(),
             transport: match config.tls {
                 TlsMode::Disable => Transport::Plain,
                 _ => Transport::Tls,
@@ -125,10 +254,46 @@ impl Driver for FakeDriver {
 
 struct FakeConnection {
     state: Arc<FakeState>,
+    /// 이 연결의 역할과 깨우기 신호. 취소 핸들과 함께 든다.
+    conn: Arc<ConnState>,
     /// 모드가 `Disable`이면 평문, 아니면 TLS로 연결한 것으로 본다.
     transport: Transport,
     /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
     access: AccessMode,
+}
+
+impl FakeConnection {
+    /// 메타데이터 조회 하나를 시작한다. 이 연결을 트리 역할로 정하고, 부른 것을 남기고, 정해진 만큼
+    /// 기다린다. 취소될 때까지 기다리는 설정이면 `Cancelled`다.
+    async fn catalog_call(&self, call: String) -> Result<(), QueryError> {
+        self.conn.claim(ROLE_CATALOG);
+        self.state
+            .catalog_calls
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(call.clone());
+        self.state.record(format!("catalog:{call}"));
+        let delay = *self
+            .state
+            .catalog_delay
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
+        if delay == Duration::MAX {
+            self.conn.wake.notified().await;
+            return Err(QueryError::Cancelled);
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
+    }
+
+    fn catalog(&self) -> std::sync::MutexGuard<'_, FakeCatalog> {
+        self.state
+            .catalog
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+    }
 }
 
 /// 열 없는 결과를 돌려주는 쓰기 문장의 첫 단어.
@@ -145,10 +310,50 @@ impl Connection for FakeConnection {
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::new(FakeCancel {
             state: Arc::clone(&self.state),
+            conn: Arc::clone(&self.conn),
         })
     }
 
+    async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
+        self.catalog_call("schemas".to_owned()).await?;
+        Ok(self.catalog().schemas.clone())
+    }
+
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
+        self.catalog_call(format!("relations:{schema}")).await?;
+        match schema {
+            "broken" => Err(QueryError::Server(server_error(
+                "42501",
+                "permission denied for schema broken",
+                None,
+            ))),
+            "gone" => Err(QueryError::ConnectionLost("fake catalog lost".into())),
+            _ => Ok(self
+                .catalog()
+                .relations
+                .get(schema)
+                .cloned()
+                .unwrap_or_default()),
+        }
+    }
+
+    async fn columns(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ColumnMeta>, QueryError> {
+        self.catalog_call(format!("columns:{schema}.{relation}"))
+            .await?;
+        Ok(self
+            .catalog()
+            .columns
+            .get(&(schema.to_owned(), relation.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
+        self.conn.claim(ROLE_EDITOR);
         self.state
             .executed
             .lock()
@@ -177,7 +382,7 @@ impl Connection for FakeConnection {
             )));
         }
         if sql.eq_ignore_ascii_case("update fake sleep where true") {
-            self.state.wake.notified().await;
+            self.conn.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
         let (rows, delay, later) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
@@ -210,7 +415,7 @@ impl Connection for FakeConnection {
         }
         match sql {
             "fake sleep" => {
-                self.state.wake.notified().await;
+                self.conn.wake.notified().await;
                 Err(QueryError::Cancelled)
             }
             "fake update" => Ok(Execution::Command {
@@ -242,6 +447,8 @@ impl Connection for FakeConnection {
 
 struct FakeCancel {
     state: Arc<FakeState>,
+    /// 취소할 연결의 역할과 깨우기 신호.
+    conn: Arc<ConnState>,
 }
 
 impl FakeState {
@@ -261,7 +468,12 @@ impl CancelHandle for FakeCancel {
 
     async fn cancel(&self) -> Result<(), CancelError> {
         self.state.record("cancel-start".to_owned());
-        self.state.cancels.fetch_add(1, Ordering::SeqCst);
+        let counter = if self.conn.role.load(Ordering::SeqCst) == ROLE_CATALOG {
+            &self.state.catalog_cancels
+        } else {
+            &self.state.cancels
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
         let delay = *self
             .state
             .cancel_delay
@@ -271,7 +483,7 @@ impl CancelHandle for FakeCancel {
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(delay).await;
-        self.state.wake.notify_one();
+        self.conn.wake.notify_one();
         self.state.record("cancel-end".to_owned());
         Ok(())
     }
@@ -410,5 +622,88 @@ fn server_error(sqlstate: &str, message: &str, position: Option<u32>) -> ServerE
         detail: None,
         hint: None,
         position,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dadb_core::{
+        AccessMode, ColumnKey, ConnectionConfig, Driver, Nullability, Password, QueryError,
+        RelationKind, TlsMode,
+    };
+
+    use super::FakeDriver;
+
+    fn config() -> ConnectionConfig {
+        ConnectionConfig {
+            host: "localhost".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: Password::new("pw"),
+            database: "postgres".into(),
+            tls: TlsMode::Prefer,
+            access: AccessMode::ReadWrite,
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_catalog_returns_fixture() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        let schemas: Vec<String> = conn
+            .schemas()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|schema| schema.name.into())
+            .collect();
+        let relations: Vec<(String, RelationKind)> = conn
+            .relations("public")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|relation| (relation.name.into(), relation.kind))
+            .collect();
+        let columns = conn.columns("public", "users").await.unwrap();
+        let broken = conn.relations("broken").await;
+
+        assert_eq!(schemas, ["audit", "public"]);
+        assert_eq!(
+            relations,
+            [
+                ("active_users".to_owned(), RelationKind::View),
+                ("orders".to_owned(), RelationKind::Table),
+                ("users".to_owned(), RelationKind::Table),
+            ]
+        );
+        let summary: Vec<(&str, &str, Nullability, ColumnKey)> = columns
+            .iter()
+            .map(|c| (&*c.name, &*c.type_name, c.nullability, c.key))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("id", "int8", Nullability::NotNull, ColumnKey::Primary),
+                ("email", "text", Nullability::NotNull, ColumnKey::Plain),
+                ("note", "text", Nullability::Nullable, ColumnKey::Plain),
+            ]
+        );
+        assert!(
+            matches!(&broken, Err(QueryError::Server(err)) if &*err.sqlstate == "42501"),
+            "{broken:?}"
+        );
+        assert_eq!(
+            *state.catalog_calls.lock().unwrap(),
+            [
+                "schemas",
+                "relations:public",
+                "columns:public.users",
+                "relations:broken"
+            ]
+        );
     }
 }

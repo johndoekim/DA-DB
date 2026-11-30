@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::catalog::{ColumnMeta, RelationInfo, SchemaInfo};
 use crate::connection::ConnectionConfig;
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
@@ -71,6 +72,36 @@ pub trait Connection: Send {
     /// 취소되면 [`QueryError::Cancelled`], 서버 에러는 [`QueryError::Server`], 연결이 끊기면
     /// [`QueryError::ConnectionLost`], 드라이버가 처리하지 못한 응답이면 [`QueryError::Unexpected`].
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+
+    /// 스키마 목록. 이름순이고, 시스템 스키마는 드라이버가 뺀다(무엇이 시스템 스키마인지는 DB마다 다르다).
+    ///
+    /// 화면은 메타데이터를 트리 전용 연결에서만 부른다. 결과 스트림이 연결을 빌리므로 결과가 열린
+    /// 연결에서는 부를 수 없다. [`CancelHandle::cancel`]로 멈출 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::execute`]와 같다. 취소되면 [`QueryError::Cancelled`].
+    async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;
+
+    /// 스키마 안의 관계(테이블, 파티션 테이블의 부모, 뷰, 구체화 뷰, 외부 테이블). 이름순이다. 파티션은
+    /// 수천 개가 될 수 있어 넣지 않는다. 없는 스키마는 빈 목록이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
+
+    /// 관계의 열. 테이블에 정의된 순서다. 지운 열과 시스템 열은 넣지 않는다. 없는 스키마나 관계는 빈
+    /// 목록이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn columns(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ColumnMeta>, QueryError>;
 }
 
 /// 문장을 실행한 결과.

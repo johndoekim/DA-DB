@@ -3607,7 +3607,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
-        assert!(part_path(&path).exists());
+        // `.part`는 쓰는 작업(다른 스레드)이 만든다. 테스트를 함께 돌려 바쁘면 늦게 생긴다.
+        settle(cx, |_| part_path(&path).exists());
 
         assert!(!request_close(cx, handle));
 

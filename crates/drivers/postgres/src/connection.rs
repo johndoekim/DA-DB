@@ -6,8 +6,8 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ColumnInfo, Connection, Execution, QueryError, ResultChunk,
-    ResultStream, SqlDialect, Transport, client_copy,
+    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Transport, client_copy,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -15,6 +15,7 @@ use tokio_postgres::{Client, RowStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
+use crate::catalog;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 
@@ -127,6 +128,22 @@ impl Connection for PgConnection {
             state: StreamState::Open,
             _connection: PhantomData,
         })))
+    }
+
+    async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
+        catalog::schemas(&self.client, &self.cancel).await
+    }
+
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
+        catalog::relations(&self.client, &self.cancel, schema).await
+    }
+
+    async fn columns(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ColumnMeta>, QueryError> {
+        catalog::columns(&self.client, &self.cancel, schema, relation).await
     }
 }
 
