@@ -98,26 +98,106 @@ pub fn statements_to_run(
             .map(|range| range.start + selection.start..range.end + selection.start)
             .collect();
     }
-    let cursor = selection.start;
     let tokens = tokenize(sql, dialect);
-    // 문장마다 (범위, 영역 끝). 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
-    let areas: Vec<(Range<usize>, usize)> = statement_ranges(sql, &tokens)
+    let areas = statement_areas(sql, &tokens);
+    area_at(&areas, selection.start)
+        .map(|area| area.span.clone())
+        .into_iter()
+        .collect()
+}
+
+/// 에디터에 넣을 글자와 넣을 자리. [`insert_after_statement`]가 돌려준다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementInsertion {
+    /// 넣을 자리(`sql` 안의 바이트 위치).
+    pub at: usize,
+    /// 넣을 글자. 앞 문장과 붙지 않게 줄바꿈과, 필요하면 `;`가 앞에 붙는다.
+    pub text: String,
+}
+
+/// 커서가 있는 문장의 끝 뒤에 새 줄로 `statement`를 넣을 자리와 글자를 정한다.
+///
+/// - 커서가 있는 문장은 [`statements_to_run`]이 커서로 고르는 문장과 같다. 여러 줄짜리 문장 중간에
+///   끼어 그 문장을 자르지 않는다.
+/// - 그 문장이 `;`로 끝나면 `;` 뒤에 `"\n" + statement`를, 아니면 마지막 토큰 뒤에 `";\n" + statement`를
+///   넣는다. 빈 줄은 문장 구분이 아니라서 `;` 없이 넣으면 앞 문장과 한 문장이 된다. 사용자가 쓴 글자는
+///   바꾸지 않는다.
+/// - 문장이 없으면(빈 글, 공백, 주석만 있음) 커서 자리에 넣는다. 커서 앞 글자가 줄바꿈이 아니면 앞에
+///   줄바꿈을 붙인다. 줄 주석 뒤에 붙어 주석이 되지 않게 하려는 것이다.
+/// - 커서가 글자 경계가 아니거나 `sql` 밖이면 글 끝을 커서로 본다.
+///
+/// 넣은 뒤 커서를 `at + text.len()`에 두면 [`statements_to_run`]이 넣은 문장을 고른다.
+#[must_use]
+pub fn insert_after_statement(
+    sql: &str,
+    cursor: usize,
+    statement: &str,
+    dialect: SqlDialect,
+) -> StatementInsertion {
+    let cursor = if sql.is_char_boundary(cursor) {
+        cursor
+    } else {
+        sql.len()
+    };
+    let tokens = tokenize(sql, dialect);
+    let areas = statement_areas(sql, &tokens);
+    if let Some(area) = area_at(&areas, cursor) {
+        let separator = if area.terminated { "\n" } else { ";\n" };
+        return StatementInsertion {
+            at: area.end,
+            text: format!("{separator}{statement}"),
+        };
+    }
+    let needs_line = sql[..cursor]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch != '\n');
+    StatementInsertion {
+        at: cursor,
+        text: if needs_line {
+            format!("\n{statement}")
+        } else {
+            statement.to_owned()
+        },
+    }
+}
+
+/// 문장 하나의 영역. 커서로 문장을 고를 때 쓴다.
+struct StatementArea {
+    /// 첫 토큰 시작부터 마지막 토큰 끝까지(`;` 제외).
+    span: Range<usize>,
+    /// 영역 끝. 문장이 `;`로 끝나면 그 `;` 뒤, 아니면 `span.end`다.
+    end: usize,
+    /// 문장이 `;`로 끝나는지.
+    terminated: bool,
+}
+
+/// 문장마다의 영역. 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
+fn statement_areas(sql: &str, tokens: &[Token]) -> Vec<StatementArea> {
+    statement_ranges(sql, tokens)
         .into_iter()
         .map(|range| {
             let span = byte_span(&tokens[range.clone()]);
-            let end = tokens
+            let semicolon = tokens
                 .get(range.end)
-                .filter(|token| token.kind == TokenKind::Semicolon)
-                .map_or(span.end, |semicolon| semicolon.span.end);
-            (span, end)
+                .filter(|token| token.kind == TokenKind::Semicolon);
+            StatementArea {
+                end: semicolon.map_or(span.end, |semicolon| semicolon.span.end),
+                terminated: semicolon.is_some(),
+                span,
+            }
         })
-        .collect();
-    let chosen = areas
+        .collect()
+}
+
+/// 커서가 고르는 문장. 영역 안이면 그 문장이고, 두 영역에 걸치면 앞 문장이다. 문장 사이나 마지막 문장
+/// 뒤면 바로 앞 문장, 첫 문장 앞이면 첫 문장이다.
+fn area_at(areas: &[StatementArea], cursor: usize) -> Option<&StatementArea> {
+    areas
         .iter()
-        .find(|(span, end)| span.start <= cursor && cursor <= *end)
-        .or_else(|| areas.iter().rev().find(|(_, end)| *end < cursor))
-        .or_else(|| areas.first());
-    chosen.map(|(span, _)| span.clone()).into_iter().collect()
+        .find(|area| area.span.start <= cursor && cursor <= area.end)
+        .or_else(|| areas.iter().rev().find(|area| area.end < cursor))
+        .or_else(|| areas.first())
 }
 
 /// 클라이언트와 데이터를 주고받는 `COPY`(`FROM STDIN`, `TO STDOUT`)를 찾는다. 여러 문장이면 처음 찾은
