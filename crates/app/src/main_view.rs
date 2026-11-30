@@ -9,6 +9,7 @@ use dadb_config::{
 };
 use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError, statements_to_run};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -23,7 +24,8 @@ use crate::connection_dialog::{
     open_password_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, PanelEvent, connect_error_text, production_band_text,
+    ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
+    PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::ConnectionStore;
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
@@ -67,6 +69,8 @@ pub struct Probes {
     /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 연결한다.
     /// 저장된 연결 목록과 키체인을 거치지 않는다.
     pub connect: Option<ConnectionConfig>,
+    /// 측정 모드 연결 뒤 스키마 트리에서 펼칠 스키마(`DADB_PROBE_EXPAND`).
+    pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
     pub cancel: Option<PathBuf>,
     /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일, 창 크기, 시나리오.
@@ -211,6 +215,9 @@ impl MainView {
                 name: connection_label(&config),
                 tag: ConnectionTag::Untagged,
             };
+            let (target, expand) = (label.name.clone(), probes.expand);
+            view.panel
+                .update(cx, |panel, cx| panel.set_probe(target, expand, cx));
             view.start_connect(config, driver, label, None, window, cx);
         }
         view
@@ -646,8 +653,11 @@ impl MainView {
                 None,
             ),
         };
-        self.panel
-            .update(cx, |panel, cx| panel.set_status(status, active, cx));
+        let catalog = self.catalog.clone();
+        self.panel.update(cx, |panel, cx| {
+            panel.set_status(status, active, cx);
+            panel.set_catalog(catalog, cx);
+        });
     }
 
     fn on_session_event(
@@ -745,8 +755,10 @@ impl MainView {
         self.catalog = None;
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
         self.results.update(cx, ResultPanel::detach_session);
-        self.panel
-            .update(cx, |panel, cx| panel.set_status(status, active, cx));
+        self.panel.update(cx, |panel, cx| {
+            panel.set_catalog(None, cx);
+            panel.set_status(status, active, cx);
+        });
     }
 }
 
@@ -767,23 +779,29 @@ impl Render for MainView {
         };
         let theme = cx.theme();
         let (danger, danger_foreground) = (theme.danger, theme.danger_foreground);
-        h_flex().size_full().child(self.panel.clone()).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .when_some(band, |column, text| {
-                    column.child(
-                        h_flex().flex_none().px_2().py_1().bg(danger).child(
-                            Label::new(text)
-                                .id("prod-band")
-                                .text_color(danger_foreground),
-                        ),
-                    )
-                })
-                .child(div().h(relative(0.35)).child(self.editor.clone()))
-                .child(div().flex_1().min_h_0().child(self.results.clone())),
-        )
+        let work = v_flex()
+            .size_full()
+            .min_w_0()
+            .when_some(band, |column, text| {
+                column.child(
+                    h_flex().flex_none().px_2().py_1().bg(danger).child(
+                        Label::new(text)
+                            .id("prod-band")
+                            .text_color(danger_foreground),
+                    ),
+                )
+            })
+            .child(div().h(relative(0.35)).child(self.editor.clone()))
+            .child(div().flex_1().min_h_0().child(self.results.clone()));
+        // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
+        h_resizable("main-split")
+            .child(
+                resizable_panel()
+                    .size(PANEL_DEFAULT_WIDTH)
+                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
+                    .child(self.panel.clone()),
+            )
+            .child(resizable_panel().child(work))
     }
 }
 
@@ -825,12 +843,12 @@ mod tests {
 
     use super::{MainView, Probes, Storage};
     use crate::catalog_model::{CatalogModel, CatalogStatus};
-    use crate::catalog_tree::{LoadState, Parent};
+    use crate::catalog_tree::{LoadState, NodeId, Parent};
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
     use crate::csv_export::part_path;
-    use crate::fake_driver::{FakeDriver, FakeState};
+    use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
     use crate::result_panel::{
@@ -3290,7 +3308,7 @@ mod tests {
     #[gpui_kit::test]
     fn cancel_during_export_removes_file(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "fake slow rows 50000");
+        run_sql(cx, handle, &view, "fake slow rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -3344,7 +3362,7 @@ mod tests {
         let (handle, view, state, _fx) = open_main_view(cx);
         add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
         connect_item(cx, handle, &view, &state, 0);
-        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        run_sql(cx, handle, &view, "select fake slow rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -3553,7 +3571,7 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_during_export_aborts_export(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        run_sql(cx, handle, &view, "select fake slow rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -3618,7 +3636,7 @@ mod tests {
     #[gpui_kit::test]
     fn closing_during_export_removes_part_file(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 50000");
+        run_sql(cx, handle, &view, "select fake slow rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -4636,5 +4654,460 @@ mod tests {
         let new = catalog(cx, &view).unwrap();
         assert_ne!(new.entity_id(), old.entity_id());
         assert!(old.upgrade().is_none(), "옛 모델은 버려져야 한다");
+    }
+
+    /// 지금 트리 모델에서 이름으로 노드 번호를 찾는다. `path`는 스키마부터 차례로다.
+    fn tree_node(cx: &mut TestAppContext, view: &Entity<MainView>, path: &[&str]) -> u32 {
+        let model = catalog(cx, view).unwrap();
+        cx.update(|cx| {
+            let tree = model.read(cx).tree();
+            let mut parent = Parent::Root;
+            let mut found = None;
+            for name in path {
+                let id = *tree
+                    .children(parent)
+                    .iter()
+                    .find(|id| &*tree.node(**id).name == *name)
+                    .unwrap_or_else(|| panic!("{name}이 트리에 있어야 한다"));
+                parent = Parent::Node(id);
+                found = Some(id.0);
+            }
+            found.unwrap()
+        })
+    }
+
+    /// 노드 `id`의 자식 수. 모델이 없으면 0.
+    fn child_count(cx: &mut TestAppContext, view: &Entity<MainView>, id: u32) -> usize {
+        let Some(model) = catalog(cx, view) else {
+            return 0;
+        };
+        cx.update(|cx| {
+            model
+                .read(cx)
+                .tree()
+                .children(Parent::Node(NodeId(id)))
+                .len()
+        })
+    }
+
+    /// 스키마 `name`의 자식 수. 그 스키마가 없으면 0.
+    fn schema_child_count(cx: &mut TestAppContext, view: &Entity<MainView>, name: &str) -> usize {
+        let Some(model) = catalog(cx, view) else {
+            return 0;
+        };
+        cx.update(|cx| {
+            let tree = model.read(cx).tree();
+            tree.find_schema(name)
+                .map_or(0, |id| tree.children(Parent::Node(id)).len())
+        })
+    }
+
+    /// 스키마 목록을 불러올 때까지 기다리고 트리를 그린다.
+    fn wait_tree(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+        settle(cx, |cx| loaded_schemas(cx, view).is_some());
+        render(cx, handle);
+    }
+
+    /// 노드 행(이름)이 보일 때까지 기다리고 그 이름을 돌려준다.
+    fn wait_row(cx: &mut TestAppContext, handle: AnyWindowHandle, id: u32) -> String {
+        settle(cx, |cx| exists(cx, handle, ("tree-name", id as usize)));
+        shown(cx, handle, ("tree-name", id as usize)).unwrap()
+    }
+
+    fn row_shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: u32) -> bool {
+        exists(cx, handle, ("tree-name", id as usize))
+    }
+
+    fn toggle(cx: &mut TestAppContext, handle: AnyWindowHandle, id: u32) {
+        click(cx, handle, ("tree-toggle", id as usize));
+        render(cx, handle);
+    }
+
+    /// 커넥션을 만들기 전에 가짜 카탈로그를 바꾼다.
+    fn set_catalog(state: &FakeState, catalog: FakeCatalog) {
+        *state.catalog.lock().unwrap() = catalog;
+    }
+
+    #[gpui_kit::test]
+    fn tree_shows_schemas_under_connected_item(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let (audit, public) = (
+            tree_node(cx, &view, &["audit"]),
+            tree_node(cx, &view, &["public"]),
+        );
+
+        assert_eq!(wait_row(cx, handle, audit), "audit");
+        assert_eq!(wait_row(cx, handle, public), "public");
+    }
+
+    #[gpui_kit::test]
+    fn expanding_schema_loads_relations(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let public = tree_node(cx, &view, &["public"]);
+
+        toggle(cx, handle, public);
+        settle(cx, |cx| {
+            render(cx, handle);
+            child_count(cx, &view, public) == 3
+        });
+
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+        assert_eq!(wait_row(cx, handle, orders), "orders");
+        assert_eq!(
+            shown(cx, handle, ("tree-detail", orders as usize)).as_deref(),
+            Some("테이블")
+        );
+        let relations_calls = state
+            .catalog_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "relations:public")
+            .count();
+        assert_eq!(relations_calls, 1);
+    }
+
+    #[gpui_kit::test]
+    fn only_schema_is_expanded_on_connect(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        let mut only_public = FakeCatalog::default();
+        only_public
+            .schemas
+            .retain(|schema| &*schema.name == "public");
+        set_catalog(&state, only_public);
+
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+
+        settle(cx, |cx| {
+            render(cx, handle);
+            schema_child_count(cx, &view, "public") == 3
+        });
+        let users = tree_node(cx, &view, &["public", "users"]);
+        assert_eq!(wait_row(cx, handle, users), "users");
+    }
+
+    #[gpui_kit::test]
+    fn collapse_and_reexpand_while_loading(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let public = tree_node(cx, &view, &["public"]);
+        *state.catalog_delay.lock().unwrap() = Duration::MAX;
+
+        toggle(cx, handle, public);
+        settle(cx, |cx| {
+            exists(cx, handle, ("tree-loading", public as usize + 1))
+        });
+        toggle(cx, handle, public);
+        settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
+        *state.catalog_delay.lock().unwrap() = Duration::ZERO;
+        toggle(cx, handle, public);
+
+        settle(cx, |cx| {
+            render(cx, handle);
+            child_count(cx, &view, public) == 3
+        });
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+        assert_eq!(wait_row(cx, handle, orders), "orders");
+    }
+
+    #[gpui_kit::test]
+    fn failed_load_shows_retry_row(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        let mut catalog_with_broken = FakeCatalog::default();
+        catalog_with_broken.schemas.insert(
+            0,
+            dadb_core::SchemaInfo {
+                name: "broken".into(),
+            },
+        );
+        set_catalog(&state, catalog_with_broken);
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+        let broken = tree_node(cx, &view, &["broken"]);
+
+        toggle(cx, handle, broken);
+        let failed = ("tree-failed", broken as usize + 1);
+        settle(cx, |cx| exists(cx, handle, failed));
+
+        assert_eq!(
+            shown(cx, handle, failed).as_deref(),
+            Some(
+                "불러오지 못했다: permission denied for schema broken (SQLSTATE 42501) · 누르면 다시 불러온다"
+            )
+        );
+        click(cx, handle, ("tree-failed-row", broken as usize + 1));
+        settle(cx, |_| {
+            state
+                .catalog_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "relations:broken")
+                .count()
+                == 2
+        });
+    }
+
+    #[gpui_kit::test]
+    fn lost_catalog_keeps_loaded_nodes_and_editor(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        let mut catalog_with_gone = FakeCatalog::default();
+        catalog_with_gone.schemas.insert(
+            0,
+            dadb_core::SchemaInfo {
+                name: "gone".into(),
+            },
+        );
+        set_catalog(&state, catalog_with_gone);
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+        let (gone, public) = (
+            tree_node(cx, &view, &["gone"]),
+            tree_node(cx, &view, &["public"]),
+        );
+        toggle(cx, handle, public);
+        settle(cx, |cx| child_count(cx, &view, public) == 3);
+
+        toggle(cx, handle, gone);
+        settle(cx, |cx| exists(cx, handle, "tree-status"));
+
+        let status = shown(cx, handle, "tree-status").unwrap();
+        assert!(status.starts_with("트리 연결이 끊겼다: "), "{status}");
+        assert!(status.ends_with(" · 다시 연결하면 다시 연다"), "{status}");
+        let orders = tree_node(cx, &view, &["public", "orders"]);
+        assert_eq!(wait_row(cx, handle, orders), "orders");
+        run_sql(cx, handle, &view, "fake rows 1");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+    }
+
+    #[gpui_kit::test]
+    fn tree_expands_while_query_runs(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        start_sleep(cx, handle, &view, &state);
+        let public = tree_node(cx, &view, &["public"]);
+
+        toggle(cx, handle, public);
+        settle(cx, |cx| child_count(cx, &view, public) == 3);
+
+        let users = tree_node(cx, &view, &["public", "users"]);
+        assert_eq!(wait_row(cx, handle, users), "users");
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+    }
+
+    #[gpui_kit::test]
+    fn tree_expands_while_result_is_open(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        run_sql(cx, handle, &view, "fake rows 5000");
+        assert!(matches!(
+            query_state(cx, &view),
+            QueryState::Streaming { .. }
+        ));
+        let public = tree_node(cx, &view, &["public"]);
+
+        toggle(cx, handle, public);
+        settle(cx, |cx| child_count(cx, &view, public) == 3);
+
+        let users = tree_node(cx, &view, &["public", "users"]);
+        assert_eq!(wait_row(cx, handle, users), "users");
+    }
+
+    #[gpui_kit::test]
+    fn selection_survives_load(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let (audit, public) = (
+            tree_node(cx, &view, &["audit"]),
+            tree_node(cx, &view, &["public"]),
+        );
+        click(cx, handle, ("tree-node", public as usize));
+
+        toggle(cx, handle, audit);
+        settle(cx, |cx| child_count(cx, &view, audit) == 1);
+        render(cx, handle);
+
+        let selected = cx.update(|cx| view.read(cx).panel.read(cx).selected_node());
+        assert_eq!(selected, Some(NodeId(public)));
+    }
+
+    #[gpui_kit::test]
+    fn buttons_follow_connection_rows_only(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let public = tree_node(cx, &view, &["public"]);
+
+        click(cx, handle, ("tree-node", public as usize));
+        for id in ["conn-connect", "conn-edit", "conn-delete"] {
+            assert!(disabled(cx, handle, id), "{id}");
+        }
+        select(cx, handle, 0);
+        for id in ["conn-connect", "conn-edit", "conn-delete"] {
+            assert!(!disabled(cx, handle, id), "{id}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_moves_and_expands(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let (audit, public) = (
+            tree_node(cx, &view, &["audit"]),
+            tree_node(cx, &view, &["public"]),
+        );
+        select(cx, handle, 0);
+        let selected =
+            |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).panel.read(cx).selected_node());
+
+        press(cx, handle, "down");
+        assert_eq!(selected(cx), Some(NodeId(audit)));
+        press(cx, handle, "down");
+        assert_eq!(selected(cx), Some(NodeId(public)));
+        press(cx, handle, "right");
+        settle(cx, |cx| {
+            render(cx, handle);
+            child_count(cx, &view, public) == 3
+        });
+        render(cx, handle);
+        press(cx, handle, "right");
+        let first = tree_node(cx, &view, &["public", "active_users"]);
+        assert_eq!(selected(cx), Some(NodeId(first)));
+        press(cx, handle, "left");
+        assert_eq!(selected(cx), Some(NodeId(public)));
+        press(cx, handle, "left");
+        assert!(!row_shown(cx, handle, first));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_connection_row_connects_once(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        wait_tree(cx, handle, &view);
+        let before = state.connects.load(Ordering::SeqCst);
+        select(cx, handle, 0);
+
+        press(cx, handle, "enter");
+        let_settle(cx);
+
+        assert_eq!(state.connects.load(Ordering::SeqCst), before);
+        assert!(matches!(
+            connection_status(cx, &view),
+            ConnectionStatus::Connected { .. }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn bidi_names_are_drawn_clean(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        set_catalog(&state, FakeCatalog::with_schemas(&["x\u{202E}y", "z"]));
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+
+        let tricky = tree_node(cx, &view, &["x\u{202E}y"]);
+
+        assert_eq!(wait_row(cx, handle, tricky), "xy");
+    }
+
+    #[gpui_kit::test]
+    fn probe_mode_shows_probe_row_and_expands_schema(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let probes = Probes {
+            connect: Some(ConnectionConfig {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("probe-pw"),
+                database: "postgres".into(),
+                tls: TlsMode::Disable,
+                access: AccessMode::ReadWrite,
+            }),
+            expand: Some("public".into()),
+            ..Probes::default()
+        };
+
+        let (handle, view, _) = open_with(cx, &fx, probes);
+        wait_connected(cx, &view);
+        wait_tree(cx, handle, &view);
+
+        assert!(exists(cx, handle, "conn-probe"));
+        settle(cx, |cx| {
+            render(cx, handle);
+            schema_child_count(cx, &view, "public") == 3
+        });
+        let users = tree_node(cx, &view, &["public", "users"]);
+        assert_eq!(wait_row(cx, handle, users), "users");
+    }
+
+    /// 측정용: 관계 1만 개를 펼친 패널을 휠로 끝까지 내리며 그린 프레임의 시간. 헤드리스라 그리기(GPU)는
+    /// 빠지고 레이아웃과 가상 목록 비용만 든다.
+    /// `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_frame_time --nocapture`
+    #[gpui_kit::test]
+    #[ignore = "측정용: 관계 1만 개 트리 프레임 시간(release로 돌린다)"]
+    fn ten_thousand_relations_frame_time(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        let mut big = FakeCatalog::with_schemas(&["big", "public"]);
+        let names: Vec<String> = (1..=10_000).map(|i| format!("t{i:05}")).collect();
+        let relations: Vec<(&str, dadb_core::RelationKind)> = names
+            .iter()
+            .map(|name| (name.as_str(), dadb_core::RelationKind::Table))
+            .collect();
+        big.set_relations("big", &relations);
+        set_catalog(&state, big);
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+        let big = tree_node(cx, &view, &["big"]);
+        // 다시 그리기만 하는 프레임 시간. 펼치기 전(기준선)과 뒤를 비교한다.
+        let idle_frames = |cx: &mut TestAppContext| {
+            let mut frames: Vec<Duration> = (0..100)
+                .map(|_| {
+                    let started = Instant::now();
+                    cx.update_window(handle, |_, window, cx| {
+                        window.refresh();
+                        window.render_frame(cx);
+                    })
+                    .unwrap();
+                    started.elapsed()
+                })
+                .collect();
+            frames.sort();
+            frames[frames.len() / 2]
+        };
+        let before = idle_frames(cx);
+
+        let start = Instant::now();
+        toggle(cx, handle, big);
+        settle(cx, |cx| child_count(cx, &view, big) == 10_000);
+        render(cx, handle);
+        let expand = start.elapsed();
+        let after = idle_frames(cx);
+
+        let mut frames = Vec::new();
+        for _ in 0..500 {
+            let started = Instant::now();
+            cx.update_window(handle, |_, window, cx| {
+                window.scroll(
+                    "conn-rows",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .unwrap();
+            frames.push(started.elapsed());
+        }
+        frames.sort();
+        let last = tree_node(cx, &view, &["big", "t10000"]);
+        let (top, rows) = cx.update(|cx| view.read(cx).panel.read(cx).scroll_top_row());
+        println!(
+            "관계 1만 개: 다시 그리기 중앙값 펼치기 전 {before:?}, 뒤 {after:?}. 펼치기 {expand:?}. \
+             휠 프레임 중앙값 {:?}, 최대 {:?}, 맨 위 행 {top}/{rows}, 끝 행 보임 {}",
+            frames[frames.len() / 2],
+            frames[frames.len() - 1],
+            row_shown(cx, handle, last)
+        );
     }
 }

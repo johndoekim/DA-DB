@@ -3,24 +3,71 @@
 //! 패널은 무엇을 할지 [`PanelEvent`]로 알리기만 하고, 대화상자와 연결은 `MainView`가 한다.
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
+use std::collections::HashSet;
+
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
-use dadb_core::{AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, Transport};
+use dadb_core::{
+    AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, Transport, display_label,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState, ParentElement as _,
+    Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, list, px,
 };
 
+use crate::catalog_model::{CatalogModel, CatalogStatus};
+use crate::catalog_tree::{LoadState, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
+use crate::panel_rows::{
+    LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
+    panel_rows, relation_kind_text,
+};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
 const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
-/// 패널 너비. 결과 표의 폭이 이만큼 준다.
-pub const PANEL_WIDTH: Pixels = px(240.);
+/// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 저장하지 않는다.
+pub const PANEL_DEFAULT_WIDTH: Pixels = px(300.);
+/// 패널을 끌어 줄일 수 있는 가장 작은 너비.
+pub const PANEL_MIN_WIDTH: Pixels = px(200.);
+/// 패널을 끌어 늘릴 수 있는 가장 큰 너비.
+pub const PANEL_MAX_WIDTH: Pixels = px(640.);
+/// 목록 키를 묶는 문맥.
+const KEY_CONTEXT: &str = "ConnectionPanel";
+/// 목록의 접근성 이름.
+const LIST_LABEL: &str = "연결과 스키마";
+const LOADING_TEXT: &str = "불러오는 중…";
+const EMPTY_TEXT: &str = "(비어 있음)";
+/// 측정 모드 연결 행의 이름.
+const PROBE_NAME: &str = "측정 연결";
+/// 트리 이름을 그릴 때의 최대 글자 묶음 수. PostgreSQL 이름은 63바이트까지라 넉넉하다.
+const NAME_CHARS: usize = 128;
+/// 트리 깊이 하나의 들여쓰기.
+const INDENT: Pixels = px(12.);
+/// 펼침 화살표 칸의 너비. 펼칠 수 없는 행도 이만큼 비워 이름을 맞춘다.
+const TOGGLE_WIDTH: Pixels = px(12.);
+/// 가상 목록이 보이는 곳 위아래로 더 그리는 높이.
+const LIST_OVERDRAW: Pixels = px(200.);
+/// 아직 재지 않은 행의 높이 힌트. 트리 행 한 줄의 높이에 가깝다. 그린 행은 실제 높이로 바뀐다.
+const ROW_HEIGHT_HINT: Pixels = px(24.);
+
+gpui_kit::actions!(
+    connection_panel,
+    [
+        SelectPrevious,
+        SelectNext,
+        SelectFirst,
+        SelectLast,
+        ExpandRow,
+        CollapseRow,
+        ActivateRow
+    ]
+);
 
 /// 연결 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,19 +214,61 @@ pub fn needs_reconnect(profile: &ConnectionProfile, status: &ConnectionStatus) -
     }
 }
 
-/// 연결 패널 뷰.
+/// 연결 패널 뷰. 저장된 연결 목록과, 연결된 행 아래의 스키마 트리를 가상 목록 하나로 그린다.
+///
+/// 행은 [`panel_rows`]가 만들고, 바뀌면 바뀐 구간만 가상 목록에 알린다(보던 스크롤 자리를 잃지 않는다).
+/// 보이는 행만 그린다.
 pub struct ConnectionPanel {
     store: Entity<ConnectionStore>,
     /// 이 빌드에 있는 드라이버 id. 없는 드라이버의 연결은 연결할 수 없다.
     driver_ids: Vec<&'static str>,
-    selected: Option<ConnectionId>,
+    /// 고른 행.
+    selected: Option<RowKey>,
     status: ConnectionStatus,
     /// 지금 연결(또는 연결 중)인 저장된 연결. 측정 모드 연결은 `None`이다.
     active: Option<ConnectionId>,
+    /// 측정 모드 연결의 대상(`사용자@호스트:포트/DB`). 있고 연결되면 목록 맨 위에 측정 연결 행을 둔다.
+    probe: Option<String>,
+    /// 측정 모드에서 스키마 목록을 불러오면 펼칠 스키마.
+    probe_expand: Option<String>,
+    /// 지금 연결의 스키마 트리 모델.
+    catalog: Option<Entity<CatalogModel>>,
+    /// 펼친 자리. 접어도 그 아래의 펼침은 남겨 두어, 다시 펼치면 되살린다.
+    expanded: HashSet<TreeKey>,
+    /// 스키마 목록을 처음 불러온 뒤의 펼치기(스키마가 하나뿐이면 그 스키마, 측정 모드의 스키마)를 했는지.
+    auto_expanded: bool,
+    /// 지금 그리는 행.
+    rows: Vec<PanelRow>,
+    list: ListState,
+    focus: FocusHandle,
     _observe: Subscription,
+    catalog_observer: Option<Subscription>,
+}
+
+/// 고른 행을 가리키는 키. 행 목록이 바뀌어도 같은 것을 다시 찾는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKey {
+    Connection(ConnectionId),
+    Probe,
+    Node(NodeId),
+    Placeholder(TreeKey),
+    Status,
 }
 
 impl EventEmitter<PanelEvent> for ConnectionPanel {}
+
+/// 목록 키를 키 문맥 [`KEY_CONTEXT`]에 묶는다. 패널을 만들 때 부른다.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(KEY_CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(KEY_CONTEXT)),
+        KeyBinding::new("right", ExpandRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("left", CollapseRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("enter", ActivateRow, Some(KEY_CONTEXT)),
+    ]);
+}
 
 impl ConnectionPanel {
     pub fn new(
@@ -187,15 +276,30 @@ impl ConnectionPanel {
         driver_ids: Vec<&'static str>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&store, |_, _, cx| cx.notify());
-        Self {
+        bind_keys(cx);
+        let observe = cx.observe(&store, |panel, _, cx| {
+            panel.rebuild_rows(cx);
+            cx.notify();
+        });
+        let mut panel = Self {
             store,
             driver_ids,
             selected: None,
             status: ConnectionStatus::Disconnected,
             active: None,
+            probe: None,
+            probe_expand: None,
+            catalog: None,
+            expanded: HashSet::new(),
+            auto_expanded: false,
+            rows: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
+            focus: cx.focus_handle(),
             _observe: observe,
-        }
+            catalog_observer: None,
+        };
+        panel.rebuild_rows(cx);
+        panel
     }
 
     pub fn status(&self) -> &ConnectionStatus {
@@ -215,7 +319,52 @@ impl ConnectionPanel {
     ) {
         self.status = status;
         self.active = active;
+        self.rebuild_rows(cx);
         cx.notify();
+    }
+
+    /// 측정 모드 연결의 대상과, 스키마 목록을 불러오면 펼칠 스키마.
+    pub fn set_probe(&mut self, target: String, expand: Option<String>, cx: &mut Context<Self>) {
+        self.probe = Some(target);
+        self.probe_expand = expand;
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 지금 연결의 스키마 트리 모델. 펼침은 연결된 행(트리 전체)만 남기고 비운다.
+    pub fn set_catalog(&mut self, catalog: Option<Entity<CatalogModel>>, cx: &mut Context<Self>) {
+        self.catalog_observer = catalog
+            .as_ref()
+            .map(|model| cx.observe(model, |panel, _, cx| panel.on_catalog_changed(cx)));
+        self.catalog = catalog;
+        self.expanded.clear();
+        self.expanded.insert(TreeKey::Live);
+        self.auto_expanded = false;
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 고른 트리 노드.
+    #[cfg(test)]
+    pub fn selected_node(&self) -> Option<NodeId> {
+        match self.selected {
+            Some(RowKey::Node(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// 목록 맨 위에 보이는 행 번호와 행 수.
+    #[cfg(test)]
+    pub fn scroll_top_row(&self) -> (usize, usize) {
+        (self.list.logical_scroll_top().item_ix, self.rows.len())
+    }
+
+    /// 고른 연결 행. 패널 아래 버튼은 이것을 따른다. 트리 행을 고르면 `None`이다.
+    fn selected_connection(&self) -> Option<ConnectionId> {
+        match self.selected {
+            Some(RowKey::Connection(id)) => Some(id),
+            _ => None,
+        }
     }
 
     /// `id`가 지금 연결됐거나 연결 중인 항목인지.
@@ -232,99 +381,647 @@ impl ConnectionPanel {
     }
 
     fn emit_for_selected(&mut self, event: fn(ConnectionId) -> PanelEvent, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected {
+        if let Some(id) = self.selected_connection() {
             cx.emit(event(id));
         }
     }
 
-    fn render_items(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 트리를 붙일 행. 트리 모델이 있을 때만이다.
+    fn live_row(&self, cx: &App) -> Option<LiveRow> {
+        self.catalog.as_ref()?;
+        match self.active {
+            Some(id) => self
+                .store
+                .read(cx)
+                .profiles()
+                .iter()
+                .position(|profile| profile.id == id)
+                .map(LiveRow::Saved),
+            None => self.probe.as_ref().map(|_| LiveRow::Probe),
+        }
+    }
+
+    fn rebuild_rows(&mut self, cx: &App) {
+        let connections = {
+            let store = self.store.read(cx);
+            if *store.state() == StoreState::Ready {
+                store.profiles().len()
+            } else {
+                0
+            }
+        };
+        let live = self.live_row(cx);
+        let model = self.catalog.as_ref().map(|model| model.read(cx));
+        let rows = panel_rows(
+            connections,
+            live,
+            model.map(|model| (model.tree(), model.status())),
+            &self.expanded,
+        );
+        let (range, count) = changed_span(&self.rows, &rows);
+        if !range.is_empty() || count > 0 {
+            self.list.splice(range, count);
+            hint_row_heights(&self.list);
+        }
+        self.rows = rows;
+        self.reselect(cx);
+    }
+
+    fn row_key(&self, row: PanelRow, cx: &App) -> Option<RowKey> {
+        Some(match row {
+            PanelRow::Connection { index } => {
+                RowKey::Connection(self.store.read(cx).profiles().get(index)?.id)
+            }
+            PanelRow::Probe => RowKey::Probe,
+            PanelRow::Node { id, .. } => RowKey::Node(id),
+            PanelRow::Loading { parent, .. }
+            | PanelRow::Failed { parent, .. }
+            | PanelRow::Empty { parent, .. } => RowKey::Placeholder(tree_key(parent)),
+            PanelRow::TreeStatus => RowKey::Status,
+        })
+    }
+
+    fn row_index(&self, key: RowKey, cx: &App) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| self.row_key(*row, cx) == Some(key))
+    }
+
+    fn selected_index(&self, cx: &App) -> Option<usize> {
+        self.row_index(self.selected?, cx)
+    }
+
+    /// 고른 행이 목록에서 사라졌으면 가장 가까운 남은 조상(없으면 연결된 행)으로 옮긴다.
+    fn reselect(&mut self, cx: &App) {
+        let Some(key) = self.selected else {
+            return;
+        };
+        if self.row_index(key, cx).is_none() {
+            self.selected = self.fallback(key, cx);
+        }
+    }
+
+    fn fallback(&self, key: RowKey, cx: &App) -> Option<RowKey> {
+        let tree = self.catalog.as_ref().map(|model| model.read(cx).tree());
+        let mut parent = match key {
+            RowKey::Node(id) => tree.map(|tree| tree.parent(id)),
+            RowKey::Placeholder(TreeKey::Node(id)) => Some(Parent::Node(id)),
+            RowKey::Placeholder(TreeKey::Live) | RowKey::Status => Some(Parent::Root),
+            RowKey::Connection(_) | RowKey::Probe => return None,
+        };
+        while let (Some(Parent::Node(id)), Some(tree)) = (parent, tree) {
+            if self.row_index(RowKey::Node(id), cx).is_some() {
+                return Some(RowKey::Node(id));
+            }
+            parent = Some(tree.parent(id));
+        }
+        let live = match self.live_row(cx)? {
+            LiveRow::Saved(_) => RowKey::Connection(self.active?),
+            LiveRow::Probe => RowKey::Probe,
+        };
+        self.row_index(live, cx).map(|_| live)
+    }
+
+    fn on_catalog_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_expanded && self.schemas_loaded(cx) {
+            self.auto_expanded = true;
+            if let Some(id) = self.auto_expand_node(cx) {
+                self.expand(TreeKey::Node(id), cx);
+                return;
+            }
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    fn schemas_loaded(&self, cx: &App) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|model| *model.read(cx).tree().state(Parent::Root) == LoadState::Loaded)
+    }
+
+    /// 스키마 목록을 처음 불러왔을 때 펼칠 스키마. 측정 모드면 `DADB_PROBE_EXPAND`의 스키마, 아니면 스키마가
+    /// 하나뿐일 때 그 스키마다.
+    fn auto_expand_node(&self, cx: &App) -> Option<NodeId> {
+        let tree = self.catalog.as_ref()?.read(cx).tree();
+        match &self.probe_expand {
+            Some(name) if self.active.is_none() => tree.find_schema(name),
+            _ => match tree.children(Parent::Root) {
+                [only] => Some(*only),
+                _ => None,
+            },
+        }
+    }
+
+    fn toggle(&mut self, key: TreeKey, cx: &mut Context<Self>) {
+        if self.expanded.contains(&key) {
+            self.collapse(key, cx);
+        } else {
+            self.expand(key, cx);
+        }
+    }
+
+    /// 펼친다. 그 자리와, 그 아래에서 펼쳐 두었던 자리의 자식을 원한다(처음이면 불러온다).
+    fn expand(&mut self, key: TreeKey, cx: &mut Context<Self>) {
+        if !self.expanded.insert(key) {
+            return;
+        }
+        let parents = self.wanted_by(key, cx);
+        if let Some(model) = self.catalog.clone() {
+            model.update(cx, |model, cx| {
+                for parent in parents {
+                    model.request(parent, cx);
+                }
+            });
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 접는다. 그 자리와 그 아래에서 펼쳐 둔 자리를 더는 원하지 않는다(불러오는 중이면 거둔다). 아래의
+    /// 펼침은 남겨 다시 펼치면 되살린다.
+    fn collapse(&mut self, key: TreeKey, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&key) {
+            return;
+        }
+        let parents = self.wanted_by(key, cx);
+        if let Some(model) = self.catalog.clone() {
+            model.update(cx, |model, cx| {
+                for parent in parents {
+                    model.withdraw(parent, cx);
+                }
+            });
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// `key`를 펼쳤을 때 트리가 원하는 자리: `key` 자신(연결된 행이면 빼고, 스키마 목록은 모델이 원한다)과
+    /// 그 아래에서 펼쳐 둔 노드들.
+    fn wanted_by(&self, key: TreeKey, cx: &App) -> Vec<Parent> {
+        let mut wanted = match key {
+            TreeKey::Live => Vec::new(),
+            TreeKey::Node(id) => vec![Parent::Node(id)],
+        };
+        let Some(model) = &self.catalog else {
+            return wanted;
+        };
+        let tree = model.read(cx).tree();
+        let mut stack = vec![key.parent()];
+        while let Some(parent) = stack.pop() {
+            for &child in tree.children(parent) {
+                if self.expanded.contains(&TreeKey::Node(child)) {
+                    wanted.push(Parent::Node(child));
+                    stack.push(Parent::Node(child));
+                }
+            }
+        }
+        wanted
+    }
+
+    fn retry(&mut self, parent: Parent, cx: &mut Context<Self>) {
+        if let Some(model) = self.catalog.clone() {
+            model.update(cx, |model, cx| model.retry(parent, cx));
+        }
+    }
+
+    fn is_schema(&self, id: NodeId, cx: &App) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|model| model.read(cx).tree().node(id).kind == NodeKind::Schema)
+    }
+
+    fn select(&mut self, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(key);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_nav(&mut self, key: NavKey, cx: &mut Context<Self>) {
+        let live = self.live_row(cx);
+        let current = self.selected_index(cx);
+        match navigate(&self.rows, current, key, &self.expanded, live) {
+            Nav::Select(ix) => {
+                if let Some(row) = self.rows.get(ix).copied() {
+                    self.selected = self.row_key(row, cx);
+                    self.list.scroll_to_reveal_item(ix);
+                    cx.notify();
+                }
+            }
+            Nav::Expand(key) => self.expand(key, cx),
+            Nav::Collapse(key) => self.collapse(key, cx),
+            Nav::Stay => {}
+        }
+    }
+
+    /// Enter. 연결 행은 연결(이미 연결된 항목은 다시 연결하지 않는다), 스키마는 펼치기·접기, 실패 행은 다시
+    /// 불러오기다.
+    fn activate(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .selected_index(cx)
+            .and_then(|ix| self.rows.get(ix).copied())
+        else {
+            return;
+        };
+        match row {
+            PanelRow::Connection { index } => {
+                let Some((id, known)) = self
+                    .store
+                    .read(cx)
+                    .profiles()
+                    .get(index)
+                    .map(|profile| (profile.id, self.knows_driver(&profile.driver)))
+                else {
+                    return;
+                };
+                if known && !self.is_live(id) {
+                    cx.emit(PanelEvent::Connect(id));
+                }
+            }
+            PanelRow::Node { id, .. } if self.is_schema(id, cx) => {
+                self.toggle(TreeKey::Node(id), cx);
+            }
+            PanelRow::Failed { parent, .. } => self.retry(parent, cx),
+            PanelRow::Probe
+            | PanelRow::Node { .. }
+            | PanelRow::Loading { .. }
+            | PanelRow::Empty { .. }
+            | PanelRow::TreeStatus => {}
+        }
+    }
+
+    /// 목록의 `ix`번째 행을 그린다. 가상 목록이 보이는 행에만 부른다.
+    fn render_row(
+        &self,
+        ix: usize,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(row) = self.rows.get(ix).copied() else {
+            return div().into_any_element();
+        };
+        let selected = self
+            .row_key(row, cx)
+            .is_some_and(|key| self.selected == Some(key));
+        let theme = cx.theme();
+        let selected_bg = theme.accent;
+        match row {
+            PanelRow::Connection { index } => {
+                self.render_connection(index, selected, entity, window, cx)
+            }
+            PanelRow::Probe => self.render_probe(selected, entity, window, cx),
+            PanelRow::Node {
+                id,
+                depth,
+                expandable,
+            } => self.render_node(id, depth, expandable, selected, entity, window, cx),
+            PanelRow::Loading { parent, depth } => indent(depth)
+                .when(selected, |row| row.bg(selected_bg))
+                .child(
+                    Label::new(LOADING_TEXT)
+                        .id(("tree-loading", parent_slot(parent)))
+                        .text_sm()
+                        .text_color(theme.muted_foreground),
+                )
+                .into_any_element(),
+            PanelRow::Empty { parent, depth } => indent(depth)
+                .when(selected, |row| row.bg(selected_bg))
+                .child(
+                    Label::new(EMPTY_TEXT)
+                        .id(("tree-empty", parent_slot(parent)))
+                        .text_sm()
+                        .text_color(theme.muted_foreground),
+                )
+                .into_any_element(),
+            PanelRow::Failed { parent, depth } => {
+                let reason = self.catalog.as_ref().and_then(|model| {
+                    match model.read(cx).tree().state(parent) {
+                        LoadState::Failed(message) => Some(failed_text(message)),
+                        _ => None,
+                    }
+                });
+                indent(depth)
+                    .id(("tree-failed-row", parent_slot(parent)))
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(selected_bg))
+                    .child(
+                        Label::new(reason.unwrap_or_default())
+                            .id(("tree-failed", parent_slot(parent)))
+                            .text_sm()
+                            .text_color(theme.danger),
+                    )
+                    .on_click(window.listener_for(
+                        entity,
+                        move |panel, _: &ClickEvent, window, cx| {
+                            panel.select(RowKey::Placeholder(tree_key(parent)), window, cx);
+                            panel.retry(parent, cx);
+                        },
+                    ))
+                    .test_support()
+                    .into_any_element()
+            }
+            PanelRow::TreeStatus => {
+                let text = self
+                    .catalog
+                    .as_ref()
+                    .map(|model| tree_status_text(model.read(cx).status()))
+                    .unwrap_or_default();
+                indent(1)
+                    .when(selected, |row| row.bg(selected_bg))
+                    .child(
+                        Label::new(text)
+                            .id("tree-status")
+                            .text_sm()
+                            .text_color(theme.danger),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_connection(
+        &self,
+        index: usize,
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
         let store = self.store.read(cx);
+        let Some(profile) = store.profiles().get(index) else {
+            return div().into_any_element();
+        };
         let theme = cx.theme();
         let (muted, danger, danger_foreground) = (
             theme.muted_foreground,
             theme.danger,
             theme.danger_foreground,
         );
-        match store.state() {
-            StoreState::Loading => div().into_any_element(),
-            StoreState::Unreadable { message } => Label::new(message.clone())
-                .id("conn-load-error")
-                .text_color(cx.theme().danger)
-                .into_any_element(),
-            StoreState::Ready if store.profiles().is_empty() => Label::new("저장된 연결이 없다")
-                .id("conn-empty")
-                .text_color(muted)
-                .into_any_element(),
-            StoreState::Ready => {
-                let selected_bg = cx.theme().accent;
-                let items = store.profiles().iter().enumerate().map(|(index, profile)| {
-                    let id = profile.id;
-                    let known = self.knows_driver(&profile.driver);
-                    let name = match (&self.status, self.active == Some(id)) {
-                        (ConnectionStatus::Connected { .. }, true) => format!("● {}", profile.name),
-                        (ConnectionStatus::Connecting { .. }, true) => {
-                            format!("{} 연결 중…", profile.name)
-                        }
-                        _ => profile.name.clone(),
-                    };
-                    let target = if known {
-                        profile.target()
-                    } else {
-                        format!("이 빌드에 없는 드라이버: {}", profile.driver)
-                    };
-                    // 긴 연결 대상은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
-                    let target = match profile.access {
-                        AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
-                        AccessMode::ReadWrite => target,
-                    };
-                    let production = profile.tag == ConnectionTag::Production;
-                    div()
-                        .id(("conn-item", index))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .overflow_hidden()
-                        .when(self.selected == Some(id), |item| item.bg(selected_bg))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .min_w_0()
-                                .when(production, |row| {
-                                    row.child(
-                                        Label::new("운영")
-                                            .id(("conn-tag", index))
-                                            .flex_none()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .text_xs()
-                                            .bg(danger)
-                                            .text_color(danger_foreground),
-                                    )
-                                })
-                                .child(Label::new(name).id(("conn-name", index)).text_ellipsis()),
-                        )
-                        .child(
-                            Label::new(target)
-                                .id(("conn-target", index))
-                                .text_xs()
-                                .text_color(muted)
-                                .text_ellipsis(),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            this.selected = Some(id);
-                            cx.notify();
-                            // 이미 연결(또는 연결 중)인 항목은 두 번 클릭으로 다시 연결하지 않는다. 다시
-                            // 연결하면 실행 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다.
-                            // 일부러 다시 연결할 때는 연결 버튼을 쓴다.
-                            if event.click_count() >= 2 && known && !this.is_live(id) {
-                                cx.emit(PanelEvent::Connect(id));
-                            }
-                        }))
-                        .test_support()
-                        .into_any_element()
-                });
-                v_flex().gap_1().children(items).into_any_element()
+        let id = profile.id;
+        let known = self.knows_driver(&profile.driver);
+        let name = match (&self.status, self.active == Some(id)) {
+            (ConnectionStatus::Connected { .. }, true) => format!("● {}", profile.name),
+            (ConnectionStatus::Connecting { .. }, true) => {
+                format!("{} 연결 중…", profile.name)
             }
+            _ => profile.name.clone(),
+        };
+        let target = if known {
+            profile.target()
+        } else {
+            format!("이 빌드에 없는 드라이버: {}", profile.driver)
+        };
+        // 긴 연결 대상은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
+        let target = match profile.access {
+            AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
+            AccessMode::ReadWrite => target,
+        };
+        let production = profile.tag == ConnectionTag::Production;
+        let toggle = (self.live_row(cx) == Some(LiveRow::Saved(index)))
+            .then(|| self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window));
+        div()
+            .id(("conn-item", index))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .overflow_hidden()
+            .when(selected, |item| item.bg(cx.theme().accent))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .children(toggle)
+                    .when(production, |row| {
+                        row.child(
+                            Label::new("운영")
+                                .id(("conn-tag", index))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .bg(danger)
+                                .text_color(danger_foreground),
+                        )
+                    })
+                    .child(Label::new(name).id(("conn-name", index)).text_ellipsis()),
+            )
+            .child(
+                Label::new(target)
+                    .id(("conn-target", index))
+                    .text_xs()
+                    .text_color(muted)
+                    .text_ellipsis(),
+            )
+            .on_click(
+                window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Connection(id), window, cx);
+                    // 이미 연결(또는 연결 중)인 항목은 두 번 클릭으로 다시 연결하지 않는다. 다시 연결하면 실행
+                    // 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다. 일부러 다시 연결할 때는 연결
+                    // 버튼을 쓴다.
+                    if event.click_count() >= 2 && known && !panel.is_live(id) {
+                        cx.emit(PanelEvent::Connect(id));
+                    }
+                }),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_probe(
+        &self,
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let name = match self.status {
+            ConnectionStatus::Connected { .. } => format!("● {PROBE_NAME}"),
+            _ => PROBE_NAME.to_owned(),
+        };
+        div()
+            .id("conn-probe")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .overflow_hidden()
+            .when(selected, |item| item.bg(cx.theme().accent))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .child(self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window))
+                    .child(Label::new(name).id("conn-probe-name").text_ellipsis()),
+            )
+            .child(
+                Label::new(self.probe.clone().unwrap_or_default())
+                    .id("conn-probe-target")
+                    .text_xs()
+                    .text_color(muted)
+                    .text_ellipsis(),
+            )
+            .on_click(
+                window.listener_for(entity, |panel, _: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Probe, window, cx);
+                }),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "행 하나를 그리는 데 행의 값과 그리기 문맥이 함께 든다"
+    )]
+    fn render_node(
+        &self,
+        id: NodeId,
+        depth: usize,
+        expandable: bool,
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(model) = &self.catalog else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let node = model.read(cx).tree().node(id);
+        let name = display_label(&node.name, NAME_CHARS);
+        let detail = match &node.kind {
+            NodeKind::Schema => None,
+            NodeKind::Relation(kind) => Some(relation_kind_text(*kind).to_owned()),
+            NodeKind::Column {
+                type_name,
+                nullability,
+                key,
+            } => Some(column_detail_text(type_name, *nullability, *key)),
+        };
+        let schema = node.kind == NodeKind::Schema;
+        let slot = id.0 as usize;
+        let key = TreeKey::Node(id);
+        let expanded = self.expanded.contains(&key);
+        indent(depth)
+            .id(("tree-node", slot))
+            .gap_1()
+            .when(selected, |row| row.bg(theme.accent))
+            .role(Role::TreeItem)
+            .aria_label(name.clone())
+            .when(expandable, |row| row.aria_expanded(expanded))
+            .map(|row| {
+                if expandable {
+                    row.child(self.render_toggle(("tree-toggle", slot).into(), key, entity, window))
+                } else {
+                    row.child(div().w(TOGGLE_WIDTH).flex_none())
+                }
+            })
+            .child(
+                Label::new(name)
+                    .id(("tree-name", slot))
+                    .text_sm()
+                    .text_ellipsis(),
+            )
+            .children(detail.map(|detail| {
+                Label::new(detail)
+                    .id(("tree-detail", slot))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+            }))
+            .on_click(
+                window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Node(id), window, cx);
+                    if event.click_count() >= 2 && schema {
+                        panel.toggle(key, cx);
+                    }
+                }),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// 펼침 화살표. 누르면 펼치거나 접고, 행의 누르기(고르기, 두 번 누르기)로 넘기지 않는다.
+    fn render_toggle(
+        &self,
+        id: ElementId,
+        key: TreeKey,
+        entity: &Entity<Self>,
+        window: &mut Window,
+    ) -> impl IntoElement {
+        let arrow = if self.expanded.contains(&key) {
+            "▾"
+        } else {
+            "▸"
+        };
+        div()
+            .id(id)
+            .w(TOGGLE_WIDTH)
+            .flex_none()
+            .cursor_pointer()
+            .child(arrow)
+            .on_click(
+                window.listener_for(entity, move |panel, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    panel.toggle(key, cx);
+                }),
+            )
+            .test_support()
+    }
+}
+
+/// 아직 재지 않은 행에 높이 힌트를 넣는다.
+///
+/// GPUI `list`는 재지 않은 행을 높이 0으로 쳐서, 휠과 스크롤 막대가 잰 곳까지만 움직인다. 관계 1만 개를
+/// 펼치면 스크롤 막대 손잡이가 실제보다 크고 끝까지 끌 수 없다(Task #24 4단계에서 쟀다). 그래서 행을 바꿀
+/// 때마다 재지 않은 행에 한 줄 높이를 넣는다. 스크롤 자리는 그대로이고, 그린 행은 실제 높이로 다시 잰다.
+fn hint_row_heights(list: &ListState) {
+    // `with_uniform_item_height`는 같은 상태(`Rc`)를 바꾸고 그 손잡이를 돌려준다.
+    let _hinted = list.clone().with_uniform_item_height(ROW_HEIGHT_HINT);
+}
+
+/// 트리 행의 들여쓰기. 깊이마다 [`INDENT`]다.
+fn indent(depth: usize) -> gpui_kit::Div {
+    let depth = u16::try_from(depth).unwrap_or(u16::MAX);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .pl(INDENT * f32::from(depth))
+}
+
+/// 자리표시 행 id의 번호. 루트 0, 노드 `NodeId + 1`.
+fn parent_slot(parent: Parent) -> usize {
+    match parent {
+        Parent::Root => 0,
+        Parent::Node(id) => id.0 as usize + 1,
+    }
+}
+
+fn tree_key(parent: Parent) -> TreeKey {
+    match parent {
+        Parent::Root => TreeKey::Live,
+        Parent::Node(id) => TreeKey::Node(id),
+    }
+}
+
+/// 실패 행의 문구.
+fn failed_text(reason: &str) -> String {
+    format!("불러오지 못했다: {reason} · 누르면 다시 불러온다")
+}
+
+/// 트리 상태 행의 문구. 트리 연결이 열려 있으면 빈 문자열이다(그 행이 없다).
+fn tree_status_text(status: CatalogStatus<'_>) -> String {
+    match status {
+        CatalogStatus::Open => String::new(),
+        CatalogStatus::Unavailable(reason) => {
+            format!("트리 연결을 열지 못했다: {reason} · 다시 연결하면 다시 시도한다")
+        }
+        CatalogStatus::Lost(reason) => {
+            format!("트리 연결이 끊겼다: {reason} · 다시 연결하면 다시 연다")
         }
     }
 }
@@ -334,7 +1031,7 @@ impl Render for ConnectionPanel {
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
-        let selected = self.selected.and_then(|id| store.profile(id));
+        let selected = self.selected_connection().and_then(|id| store.profile(id));
         let can_act = ready && selected.is_some();
         let can_connect = can_act && selected.is_some_and(|p| self.knows_driver(&p.driver));
         let save_error = store.save_error().map(str::to_owned);
@@ -343,7 +1040,20 @@ impl Render for ConnectionPanel {
             .and_then(|id| store.profile(id))
             .is_some_and(|profile| needs_reconnect(profile, &self.status));
         let theme = cx.theme();
-        let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let message = match store.state() {
+            StoreState::Unreadable { message } => Some(
+                Label::new(message.clone())
+                    .id("conn-load-error")
+                    .text_color(danger),
+            ),
+            StoreState::Ready if store.profiles().is_empty() => Some(
+                Label::new("저장된 연결이 없다")
+                    .id("conn-empty")
+                    .text_color(muted),
+            ),
+            StoreState::Loading | StoreState::Ready => None,
+        };
 
         let header = h_flex()
             .justify_between()
@@ -401,24 +1111,44 @@ impl Render for ConnectionPanel {
             });
 
         v_flex()
-            .w(PANEL_WIDTH)
-            .flex_none()
-            .h_full()
+            .size_full()
             .p_2()
             .gap_2()
-            .border_r_1()
-            .border_color(border)
             .child(header)
-            .child(
-                div()
-                    .id("conn-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.render_items(cx)),
-            )
+            .children(message)
+            .child(self.render_list(cx))
             .child(actions)
             .child(footer)
+    }
+}
+
+impl ConnectionPanel {
+    /// 연결 행과 트리 행의 가상 목록. 키보드는 이 목록에 포커스가 있을 때 쓴다.
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let rows = list(self.list.clone(), move |ix, window, cx| {
+            let panel = entity.read(cx);
+            panel.render_row(ix, &entity, window, cx)
+        })
+        .size_full();
+        div()
+            .id("conn-list")
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .role(Role::Tree)
+            .aria_label(LIST_LABEL)
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.on_nav(NavKey::Up, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.on_nav(NavKey::Down, cx)))
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.on_nav(NavKey::Home, cx)))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.on_nav(NavKey::End, cx)))
+            .on_action(cx.listener(|this, _: &ExpandRow, _, cx| this.on_nav(NavKey::Right, cx)))
+            .on_action(cx.listener(|this, _: &CollapseRow, _, cx| this.on_nav(NavKey::Left, cx)))
+            .on_action(cx.listener(|this, _: &ActivateRow, _, cx| this.activate(cx)))
+            .flex_1()
+            .min_h_0()
+            // 화면 테스트가 목록을 찾아 스크롤할 수 있게 감싸 둔다.
+            .child(div().id("conn-rows").size_full().child(rows).test_support())
+            .vertical_scrollbar(&self.list)
     }
 }
 

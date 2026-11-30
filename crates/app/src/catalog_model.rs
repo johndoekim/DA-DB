@@ -101,6 +101,16 @@ impl CatalogModel {
         cx.notify();
     }
 
+    /// 실패한 자리를 다시 불러온다([`CatalogTree::retry`]).
+    pub fn retry(&mut self, parent: Parent, cx: &mut Context<Self>) {
+        if matches!(self.link, CatalogLink::Unavailable(_)) {
+            return;
+        }
+        let load = self.tree.retry(parent);
+        self.send(load);
+        cx.notify();
+    }
+
     /// 그 자리를 더는 원하지 않는다([`CatalogTree::withdraw`]).
     pub fn withdraw(&mut self, parent: Parent, cx: &mut Context<Self>) {
         let CatalogLink::Open(session) = &self.link else {

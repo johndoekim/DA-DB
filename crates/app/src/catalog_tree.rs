@@ -129,6 +129,10 @@ impl CatalogTree {
         &self.slot(id).node
     }
 
+    pub fn parent(&self, id: NodeId) -> Parent {
+        self.slot(id).parent
+    }
+
     /// 그 자리의 자식을 불러올 조회. 열은 자식이 없어 `None`이다.
     pub fn target(&self, parent: Parent) -> Option<LoadTarget> {
         let Parent::Node(id) = parent else {
@@ -172,6 +176,20 @@ impl CatalogTree {
         }
         if let Some(message) = lost {
             branch.state = LoadState::Failed(message);
+            return None;
+        }
+        Some((self.start_load(parent), target))
+    }
+
+    /// 실패한 자리를 다시 불러온다. 원하는 쪽은 늘리지 않는다(실패 행을 눌러 다시 시도할 때 쓴다). 실패한
+    /// 상태가 아니면 `None`이다. 끊긴 뒤면 조회 없이 끊긴 원인으로 실패한다.
+    pub fn retry(&mut self, parent: Parent) -> Option<(LoadId, LoadTarget)> {
+        let target = self.target(parent)?;
+        if !matches!(self.state(parent), LoadState::Failed(_)) {
+            return None;
+        }
+        if let Some(message) = self.lost.clone() {
+            self.branch_mut(parent).state = LoadState::Failed(message);
             return None;
         }
         Some((self.start_load(parent), target))
@@ -232,11 +250,12 @@ impl CatalogTree {
                 self.branch_mut(parent).state = LoadState::Loaded;
             }
             Err(err) => {
-                let message = query_error_text(&err);
-                if matches!(err, QueryError::ConnectionLost(_)) {
-                    self.lose(message.clone());
+                if let QueryError::ConnectionLost(cause) = &err {
+                    // 트리 상태 행은 "트리 연결이 끊겼다: {원인}"이라, "연결이 끊겼습니다"를 겹쳐 쓰지 않게
+                    // 드라이버가 준 원인 글자를 둔다. 드라이버 에러에는 비밀번호가 들어가지 않는다.
+                    self.lose(cause.to_string());
                 }
-                self.branch_mut(parent).state = LoadState::Failed(message);
+                self.branch_mut(parent).state = LoadState::Failed(query_error_text(&err));
             }
         }
     }
@@ -557,6 +576,37 @@ mod tests {
     }
 
     #[test]
+    fn retry_reloads_failed_without_more_interest() {
+        let mut tree = CatalogTree::new();
+        let (first, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id: first,
+            result: Err(denied()),
+        });
+
+        let (second, target) = tree.retry(Parent::Root).unwrap();
+
+        assert_ne!(second, first);
+        assert_eq!(target, LoadTarget::Schemas);
+        assert_eq!(
+            tree.retry(Parent::Root),
+            None,
+            "불러오는 중이면 다시 하지 않는다"
+        );
+        // 관심은 처음 요청 하나뿐이라 한 번 거두면 불러오기를 거둔다.
+        assert_eq!(tree.withdraw(Parent::Root), Some(second));
+    }
+
+    #[test]
+    fn parent_follows_the_tree() {
+        let (tree, public) = loaded_public(&["users"]);
+        let users = child(&tree, Parent::Node(public), "users");
+
+        assert_eq!(tree.parent(users), Parent::Node(public));
+        assert_eq!(tree.parent(public), Parent::Root);
+    }
+
+    #[test]
     fn refresh_keeps_surviving_children() {
         let (mut tree, public) = loaded_public(&["orders", "users"]);
         let users = child(&tree, Parent::Node(public), "users");
@@ -612,20 +662,22 @@ mod tests {
         let audit = child(&tree, Parent::Root, "audit");
         let (id, _) = tree.request(Parent::Node(audit)).unwrap();
         let lost = QueryError::ConnectionLost("server closed the connection".into());
-        let message = query_error_text(&lost);
+        let failed = query_error_text(&lost);
 
         tree.apply(CatalogEvent {
             id,
             result: Err(lost),
         });
 
-        assert_eq!(tree.lost(), Some(message.as_str()));
+        // 끊긴 원인은 드라이버가 준 글자다. 트리 상태 행이 "트리 연결이 끊겼다: …"로 보인다.
+        assert_eq!(tree.lost(), Some("server closed the connection"));
+        assert_eq!(*tree.state(Parent::Node(audit)), LoadState::Failed(failed));
         assert_eq!(names(&tree, Parent::Node(public)), ["orders", "users"]);
         let users = child(&tree, Parent::Node(public), "users");
         assert_eq!(tree.request(Parent::Node(users)), None);
         assert_eq!(
             *tree.state(Parent::Node(users)),
-            LoadState::Failed(message.clone())
+            LoadState::Failed("server closed the connection".to_owned())
         );
     }
 }

@@ -22,6 +22,7 @@ TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/per
 pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
+pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure -Expand big
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -33,7 +34,9 @@ param(
   # 연결을 확인할 Docker 컨테이너 이름. -Connect를 주면 필요하다.
   [string]$Container = '',
   # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
-  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
+  # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
+  [string]$Expand = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -82,13 +85,14 @@ function Measure-Once {
   $psi.UseShellExecute = $false
   # 측정 모드로 뜨면 바로 종료하거나 측정을 돌리므로 물려받은 값이 있어도 지운다.
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
-    'DADB_PROBE_TLS') {
+    'DADB_PROBE_TLS', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Connect) {
     $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
     $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
     $psi.Environment['DADB_PROBE_TLS'] = $Tls
+    if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
