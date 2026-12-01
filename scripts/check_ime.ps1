@@ -28,6 +28,13 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
   C8 gks → 한자 키 → 캡처 → 1                           기대: 한자 한 글자
   C9 (에디터만) gksrmf 조합 중에 Ctrl+Enter              기대: 에디터 '한글'(마지막 글자가 사라지지 않음), 실행 요청이 가서
                                                           상태 줄이 '먼저 연결한다'(연결하지 않은 상태)
+     -Connect를 주면(Task #25) 영문 'SELECT 1 AS ' 뒤에    기대: 에디터 'SELECT 1 AS 한글', 서버의 pg_stat_activity에서 앱이
+     gksrmf 조합 중에 Ctrl+Enter                           실행한 SQL도 'SELECT 1 AS 한글'(컨테이너의 psql로 읽는다)
+  C10 (에디터만, Task #25) 영문 sel → 캡처 → 한/영 키 →  기대: 'sel한글' + 줄바꿈. sel로 뜬 자동완성 메뉴가 조합을 확정하며
+      gksrmf 엔터                                          넘어온 Enter로 후보를 넣지 않는다
+
+-Connect를 주면 앱을 측정 모드 연결(DADB_PROBE_CONNECT)로 띄우고, 스키마 트리에 public이 보일 때까지 기다린 뒤 케이스를 돌린다.
+비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 
 안전장치
 - 시작 전에 사용자 입력이 3초 동안 없을 때까지 기다린다(최대 2분).
@@ -39,13 +46,22 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_ime.ps1
+pwsh scripts/check_ime.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB', 'CA 파일')
+  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB', 'CA 파일'),
+  # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
+  [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
+  [string]$Password = '',
+  # 실행한 SQL을 서버에서 읽을 Docker 컨테이너 이름. -Connect를 주면 필요하다.
+  [string]$Container = '',
+  # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
 )
+if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(C9에서 서버가 실행한 SQL을 읽는다)' }
 # 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
 $DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB', 'CA 파일')
 $ErrorActionPreference = 'Stop'
@@ -295,6 +311,27 @@ function Clear-Target($element) {
   if ($value) { throw "입력란을 비우지 못했다: '$value'" }
 }
 
+# 앱이 서버에서 마지막으로 실행한 `SELECT 1 AS …` 글자. 컨테이너의 psql로 pg_stat_activity를 읽는다(최대 2초).
+function Get-ServerQuery {
+  $null = $Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$'
+  $sql = "SELECT query FROM pg_stat_activity WHERE application_name = 'DA-DB' AND query LIKE 'SELECT 1 AS %'"
+  $previous = [Console]::OutputEncoding
+  [Console]::OutputEncoding = [Text.Encoding]::UTF8
+  try {
+    $deadline = (Get-Date).AddSeconds(2)
+    do {
+      $query = (docker exec $Container psql -U $Matches.user -d $Matches.db -Atc $sql | Select-Object -First 1)
+      if ($query) { break }
+      Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $deadline)
+  }
+  finally { [Console]::OutputEncoding = $previous }
+  $line = "서버가 실행한 SQL: '$query'"
+  $line | Out-Host
+  $script:report += $line
+  return $query
+}
+
 # 케이스 하나를 돌리고 값을 읽어 기대값과 비교한다.
 function Invoke-Case([string]$target, [string]$case, [scriptblock]$keys, [scriptblock]$check) {
   $element = Find-Named $target
@@ -319,6 +356,11 @@ foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE'
   'DADB_PROBE_TLS') {
   $psi.Environment.Remove($name) | Out-Null
 }
+if ($Connect) {
+  $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
+  $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
+  $psi.Environment['DADB_PROBE_TLS'] = $Tls
+}
 # 사용자의 연결 목록 대신 빈 임시 폴더를 쓴다.
 $configDir = Join-Path $outDir 'config'
 New-Item -ItemType Directory -Force $configDir | Out-Null
@@ -339,6 +381,15 @@ try {
   Start-Sleep -Milliseconds 800
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   "IME 모드(시작): $([Keys]::ImeMode($script:hwnd))" | Out-Host
+  if ($Connect) {
+    # 연결되면 스키마 트리에 스키마 행(접근성 이름은 스키마 이름)이 보인다.
+    $deadline = (Get-Date).AddSeconds(20)
+    while (-not (Find-Named 'public')) {
+      if ((Get-Date) -gt $deadline) { throw '20초 안에 연결되어 스키마 트리가 보이지 않았다' }
+      Start-Sleep -Milliseconds 250
+    }
+    "연결됨: 측정 연결, 스키마 트리 표시" | Out-Host
+  }
 
   # 대화상자가 열리면 뒤의 에디터를 가리므로 에디터를 먼저 확인한다.
   $ordered = @($Targets | Where-Object { $DialogFields -notcontains $_ }) + @($Targets | Where-Object { $DialogFields -contains $_ })
@@ -378,9 +429,24 @@ try {
       Send-Vk $VK.DIGIT1
     } { param($v) $v -match '^\p{IsCJKUnifiedIdeographs}$' }
     if ($isEditor) {
-      Invoke-Case $target 'C9' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk 0x0D @($VK.CONTROL) } {
-        param($v) ($v -eq '한글') -and [bool](Find-Named '먼저 연결한다')
+      if ($Connect) {
+        Invoke-Case $target 'C9' {
+          Set-Hangul $false; Send-Text 'SELECT 1 AS '
+          Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk 0x0D @($VK.CONTROL)
+        } {
+          param($v) ($v -eq 'SELECT 1 AS 한글') -and ((Get-ServerQuery) -eq 'SELECT 1 AS 한글')
+        }
       }
+      else {
+        Invoke-Case $target 'C9' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk 0x0D @($VK.CONTROL) } {
+          param($v) ($v -eq '한글') -and [bool](Find-Named '먼저 연결한다')
+        }
+      }
+      Invoke-Case $target 'C10' {
+        Set-Hangul $false; Send-Text 'sel'
+        Start-Sleep -Milliseconds 400; [void](Save-Capture "$target-C10-menu")
+        Send-Vk $VK.HANGUL; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
+      } { param($v) ($v -replace "`r", '') -eq "sel한글`n" }
     }
   }
 }
@@ -408,3 +474,4 @@ $script:report | Set-Content (Join-Path $outDir 'result.txt') -Encoding utf8
 "결과와 캡처: $outDir"
 "판정(값 비교 케이스): " + $(if ($script:failed -eq 0) { '모두 통과' } else { "실패 $($script:failed)건" })
 '조합 표시(체크리스트 1번)와 후보창 위치(5번)는 캡처(*-C1-*.png, *-C8-*.png)를 보고 판정한다.'
+'C10 캡처(*-C10-menu.png)에는 sel로 뜬 자동완성 메뉴가 보여야 한다. 메뉴 없이 통과했으면 메뉴를 거치지 않은 것이다.'
