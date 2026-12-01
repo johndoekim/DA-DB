@@ -18,6 +18,7 @@ use gpui_kit::{
     App, Entity, FrameEvent, FrameTimingCollector, ViewPhase, ViewTiming, Window, WindowId,
 };
 
+use crate::probe_file::write_new;
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
 use crate::thread_usage::{self, PowerThrottling, UsageSample};
@@ -645,7 +646,7 @@ impl Runner {
         self.record_window(window);
         let loaded_ms = self.started.elapsed().as_millis();
         // 쓰기에 실패하면 스크립트가 "loaded" 줄이 없는 것으로 알아챈다.
-        let _ = std::fs::write(&self.path, format!("loaded {loaded_ms}\n"));
+        let _ = write_new(&self.path, &format!("loaded {loaded_ms}\n"));
         Phase::Settle {
             until: Instant::now() + SETTLE,
         }
