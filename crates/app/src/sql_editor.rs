@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use dadb_core::{SqlDialect, insert_after_statement};
-use gpui_kit::component::input::{Editor, EditorState, Enter, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
@@ -75,12 +75,14 @@ impl SqlEditor {
         });
         // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다. 자동완성 메뉴는
         // Ctrl+Enter를 받지 않고 넘기므로, 열린 메뉴를 닫고 실행한다.
-        let run = cx.subscribe(&state, |_, state, event: &InputEvent, cx| {
+        // 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
+        let run = cx.subscribe(&state, |editor, state, event: &InputEvent, cx| {
             if let InputEvent::PressEnter {
                 secondary: true, ..
             } = event
             {
                 state.update(cx, EditorState::dismiss_completion_overlay);
+                editor.completion.abandon(cx);
                 cx.emit(RunRequested);
             }
         });
@@ -292,6 +294,10 @@ impl Render for SqlEditor {
             .size_full()
             .on_action(cx.listener(Self::accept_completion))
             .on_action(cx.listener(Self::trigger_completion))
+            // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
+            .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
+                editor.completion.abandon(cx);
+            }))
             .child(
                 Editor::new(&self.state)
                     .aria_label("SQL 에디터")

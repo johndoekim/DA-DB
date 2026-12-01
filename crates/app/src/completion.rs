@@ -151,7 +151,22 @@ impl SqlCompletion {
         }
     }
 
-    /// 새 요청. 앞 요청이 기다리던 자리의 관심을 거두고, 이번에 없는 자리를 요청한다.
+    /// 기다리던 요청을 버린다. 사용자가 메뉴를 닫았거나(Esc) 실행했을 때(Ctrl+Enter) 부른다. 그 뒤에 이름이 와도
+    /// 메뉴를 다시 열지 않는다. 닫은 메뉴가 늦게 다시 뜨면 줄을 바꾸려던 Enter가 후보를 넣는다.
+    pub fn abandon(&self, cx: &mut App) {
+        let (catalog, pending) = {
+            let mut state = self.state.borrow_mut();
+            (state.catalog.clone(), state.pending.take())
+        };
+        if let (Some(catalog), Some(pending)) = (catalog, pending) {
+            withdraw(&catalog, &pending.waiting, cx);
+        }
+    }
+
+    /// 새 요청. 이번에 없는 자리를 요청한 뒤 앞 요청이 기다리던 자리의 관심을 거둔다.
+    ///
+    /// 요청을 먼저 한다. 같은 문장을 이어 치면 앞 요청과 같은 자리를 다시 원하는데, 거두기를 먼저 하면 관심이 잠깐
+    /// 0이 되어 불러오던 조회를 취소하고 처음부터 다시 불러온다(키마다 서버에 취소를 보낸다).
     fn start_waiting(
         &self,
         text: &Rope,
@@ -167,13 +182,13 @@ impl SqlCompletion {
         let Some(catalog) = catalog else {
             return;
         };
+        request(&catalog, missing, cx);
         if let Some(previous) = previous {
             withdraw(&catalog, &previous.waiting, cx);
         }
         if missing.is_empty() {
             return;
         }
-        request(&catalog, missing, cx);
         self.state.borrow_mut().pending = Some(Pending {
             text: text.clone(),
             cursor,

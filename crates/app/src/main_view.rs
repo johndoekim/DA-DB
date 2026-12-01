@@ -5654,4 +5654,72 @@ mod tests {
 
         settle(cx, |cx| has(&menu(cx, &view), "zeta"));
     }
+
+    // ---- 최종 검토에서 찾은 것(Task #25)
+
+    /// 실제 시간으로 `limit` 동안 GPUI 작업을 돌린다. 늦은 응답이 오고도 남을 만큼 기다린 뒤 상태를 볼 때 쓴다.
+    fn run_for(cx: &mut TestAppContext, limit: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn typing_on_while_loading_keeps_the_load(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(400);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "e");
+        settle(cx, |_| calls(&state, "relations:public") == 1);
+
+        type_keys(cx, handle, "m");
+        type_keys(cx, handle, "a");
+
+        settle(cx, |cx| has(&menu(cx, &view), "email"));
+        assert_eq!(state.catalog_cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(calls(&state, "relations:public"), 1);
+    }
+
+    #[gpui_kit::test]
+    fn escape_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "n");
+        assert!(!menu(cx, &view).is_empty());
+
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu(cx, &view).is_empty());
+
+        run_for(cx, Duration::from_millis(900));
+        assert!(
+            menu(cx, &view).is_empty(),
+            "닫은 메뉴는 이름이 와도 다시 열지 않는다"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
+        edit_sql(cx, handle, &view, "SELECT u. FROM users u", 9);
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu(cx, &view).is_empty());
+
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
+            .unwrap();
+
+        run_for(cx, Duration::from_millis(900));
+        assert!(
+            menu(cx, &view).is_empty(),
+            "실행한 뒤 늦게 온 이름으로 메뉴를 열지 않는다"
+        );
+    }
 }
