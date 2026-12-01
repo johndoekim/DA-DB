@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+# 자동완성 후보(CompletionItem). GPUI Kit이 쓰는 것과 같은 버전이다.
+lsp-types.workspace = true
 anyhow.workspace = true
 dadb-core = { path = "../core" }
 # 드라이버 목록. app은 드라이버 크레이트를 직접 의존하지 않는다(CLAUDE.md 5절).

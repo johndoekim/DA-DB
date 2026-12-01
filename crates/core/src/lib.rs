@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 mod catalog;
+mod complete;
 mod connection;
 mod driver;
 mod error;
@@ -15,6 +16,9 @@ mod sql_check;
 mod value;
 
 pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
+pub use complete::{
+    CandidateGroup, MatchRank, completion_keywords, is_exact_match, match_rank, rank_candidates,
+};
 pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
 pub use driver::{
     CancelHandle, ChunkLimit, Connection, Driver, Execution, ResultStream, Transport,
