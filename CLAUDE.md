@@ -92,7 +92,7 @@ cargo build --release -p dadb-app --features frame-probe --target-dir target/fra
 pwsh scripts/measure_scroll.ps1 -Connect <사용자@호스트:포트/DB> -Password <테스트 비밀번호>  # 10만 행 스크롤(측정용 빌드)
 pwsh scripts/analyze_scroll.ps1 -Path <결과 파일>  # 튄 프레임 분류(CPU 비율, 페이지 폴트, 뷰)
 pwsh scripts/check_cancel.ps1 -Connect <...> -Password <...> -Container <컨테이너>  # 쿼리 취소
-pwsh scripts/check_ime.ps1         # 한글 입력 자동 확인(Windows)
+pwsh scripts/check_ime.ps1 [-Connect <...> -Password <...> -Container <...>]  # 한글 입력 자동 확인(Windows). 연결하면 C9가 서버에서 실행한 SQL도 본다
 ```
 
 ## 10. 작업별 진입점

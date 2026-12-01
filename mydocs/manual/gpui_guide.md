@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-11-30
+last_verified: 2026-12-01
 ---
 
 # GPUI 작업 시 주의
@@ -53,6 +53,16 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **오른쪽 클릭 메뉴는 `ContextMenuExt::context_menu`**(#24). 요소를 감싸므로 `test_support`를 단 행을 바깥 `div`로 감싸 그 `div`에 단다. 항목은 `PopupMenuItem::new(글자).on_click(…)`(동작 없이 닫힌다). 화면 테스트는 안쪽 행을 `right_click`하고 `within("popup-menu").click(번호)`로 누른다.
 - **화면 테스트의 누르기는 요소 가운데 위치로 보낸다.** 긴 글자가 줄을 바꾸지 않고 패널 밖으로 넘치면 그 가운데가 패널 밖이라 누르기가 빗나간다(#24에서 실패 행이 이랬다). 화면에서도 글자가 잘리므로, 긴 문구 `Label`에는 `flex_1().min_w_0()`를 주어 줄을 바꾸게 한다.
 - **에디터에 코드로 글을 넣을 때는 `EditorState::insert`(커서 자리)·`replace`(선택 영역)**(#24, `SqlEditor::insert_text`). 한 번의 되돌리기로 되돌아간다. 한글 조합 중이면 먼저 `unmark_text`로 확정한다. 확정하지 않으면 조합 중인 글자가 넣는 글로 바뀌어 사라진다. 커서를 옮겨 넣을 때는 `set_selected_range(at..at)` 뒤 `insert`.
+- **에디터 자동완성은 GPUI Kit `CompletionProvider`**(#25, `completion.rs`, `sql_editor.rs`)
+  - 다는 법: `state.lsp_mut().completion_provider = Some(Rc::new(…))`. 일치 칠하기는 `lsp_mut().set_completion_highlighter`, 메뉴 너비는 `lsp_mut().completion_menu.max_width`다.
+  - **메뉴는 받은 후보를 거르지 않는다.** 공급자가 친 글자로 걸러 돌려준다. 글자를 칠 때마다 다시 부른다.
+  - **넣을 범위는 `text_edit`로 준다.** `insert_text`만 주면 친 단어를 바꾸지 않고 뒤에 덧붙인다. GPUI Kit이 넘기는 범위는 메뉴를 처음 띄운 자리에 묶여 있다. `Position.character`는 글자 수다(`RopeExt::offset_to_position`).
+  - 열린 메뉴를 다시 채울 때는 `EditorState::present_completion_items`를 쓴다. 선택이 첫 행으로 돌아간다. 메뉴 상태는 `completion_menu_state()`로 읽는다(문서에서 숨겼지만 공개).
+  - **메뉴는 Enter·Esc·↑↓만 받는다.** Tab으로 넣으려면 `tab`을 같은 키 문맥(`Input && mode == editor`)에 더 늦게 묶고, 동작에서 `route_overlay_action(Enter)`를 부른다. 메뉴가 닫혀 있으면 `cx.propagate()`로 넘기면 GPUI가 다음 바인딩(GPUI Kit의 들여쓰기)을 부른다. 메뉴가 받으면 메뉴가 이미 `cx.propagate()`를 불러 두었으므로 `cx.stop_propagation()`으로 멈춘다. 멈추지 않으면 넣은 뒤 들여쓰기까지 된다.
+  - Ctrl+Enter(`Enter { secondary: true }`)는 메뉴가 받지 않고 넘긴다. 실행할 때 메뉴는 직접 닫는다(`dismiss_completion_overlay`).
+  - **한글 조합 중에도 메뉴가 닫히지 않는다.** 에디터 상태를 `observe_in`해서 조합(`marked_text_range`)이 시작되면 닫는다. 새로 여는 요청은 GPUI Kit이 조합 중에 막는다.
+  - `lsp-types`는 `Position` 말고는 다시 내보내지 않아 앱이 같은 버전(`=0.97.0`)을 직접 의존한다.
+  - **헤드리스 테스트에서 Enter·Tab은 `window.press`로 누른다.** `simulate_keystrokes`는 동작을 처리한 뒤에도 흉내 낸 IME 글자(`\n`, `\t`)를 다시 넣는다. 메뉴가 Enter를 받아 넣은 뒤 줄바꿈이 하나 더 생긴다. 실제 Windows에서는 생기지 않는다(`check_ime.ps1` C10, #25).
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-11-30
+last_verified: 2026-12-01
 ---
 
 # 성능 측정
@@ -235,9 +235,20 @@ pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Passwo
 ```powershell
 cargo build --release -p dadb-app
 pwsh scripts/check_ime.ps1
+pwsh scripts/check_ime.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure   # 연결된 상태(#25)
 ```
 
 [IME 체크리스트](ime_checklist.md) 1~5번을 Windows Microsoft IME로 확인한다. 방식은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 2절과 같다. 대상, 케이스, 안전장치는 스크립트 머리말에 있다. 대상은 SQL 에디터와 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB다. 앱은 빈 임시 설정 폴더(`DADB_CONFIG_DIR`)로 띄우고, 대화상자의 키체인 저장을 꺼서 사용자의 연결 목록과 키체인을 건드리지 않는다(#18). 결과와 캡처는 `target/measure/ime-<시각>/`에 둔다. 캡처는 저장소에 넣지 않는다(앱 창 주변이 함께 찍힐 수 있다).
+
+`-Connect`를 주면 측정 모드 연결로 띄워 스키마 트리가 보일 때까지 기다린다(#25). C9는 연결된 상태에서 실행한 SQL을 `-Container`의 `pg_stat_activity`로 확인하고, C10은 자동완성 메뉴가 열린 채 한글 Enter를 확인한다([IME 체크리스트](ime_checklist.md) "자동완성과 한글").
+
+## 6.3 자동완성 후보 만들기 시간
+
+```powershell
+cargo test -p dadb-app --release -- --ignored ten_thousand_relations_suggest_time --nocapture
+```
+
+관계 1만 개(`t00001`의 열 20개)인 저장소에서 키 한 번의 후보 만들기(`completion_items::suggest`)를 20회 재고 중앙값과 최대를 출력한다. `SELECT * FROM t|`(관계 1만 개가 모두 맞음)와 `SELECT c| FROM t00001`(열과 키워드) 두 경우다. 후보는 UI 스레드에서 키마다 만들므로 한 프레임(16 ms)보다 훨씬 작아야 한다. #25에서 각각 중앙값 1.4 ms, 34 µs였다.
 
 ## 7. 기기 사양 수집
 
