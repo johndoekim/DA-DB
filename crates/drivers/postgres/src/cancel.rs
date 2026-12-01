@@ -74,9 +74,9 @@ impl PgCancelHandle {
         let stream = open_tcp(addr)
             .await
             .map_err(|err| CancelError::Unreachable(Box::new(err)))?;
-        let tls =
-            MakeTlsConnect::<UntilClosed<TcpStream>>::make_tls_connect(&mut self.tls.clone(), host)
-                .map_err(|err| CancelError::Unreachable(Box::new(err)))?;
+        // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
+        let Ok(tls) =
+            MakeTlsConnect::<UntilClosed<TcpStream>>::make_tls_connect(&mut self.tls.clone(), host);
         self.token
             .cancel_query_raw(UntilClosed::new(stream), tls)
             .await

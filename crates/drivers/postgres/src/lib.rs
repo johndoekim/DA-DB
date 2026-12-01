@@ -89,9 +89,9 @@ impl Driver for PostgresDriver {
                 let (stream, addr) = net::connect_tcp(&config.host, config.port)
                     .await
                     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-                let tls_connect =
-                    MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tracked, &config.host)
-                        .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+                // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
+                let Ok(tls_connect) =
+                    MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tracked, &config.host);
                 let (client, connection) = pg_config
                     .connect_raw(stream, tls_connect)
                     .await

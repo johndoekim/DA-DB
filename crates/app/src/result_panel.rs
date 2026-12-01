@@ -537,9 +537,9 @@ impl TableDelegate for ResultTableDelegate {
         let max_chars = self.char_limit(col_ix);
         let value = self.value_at(row_ix, col_ix);
         let is_null = matches!(value, Some(Value::Null));
-        let text = value
-            .map(|value| value.display_text(max_chars, &self.zone))
-            .unwrap_or_default();
+        let text = value.map_or_else(String::new, |value| {
+            value.display_text(max_chars, &self.zone)
+        });
         self.converted_cells += 1;
         // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
         let cell: AnyElement = if is_null {

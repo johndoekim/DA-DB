@@ -1001,7 +1001,7 @@ mod tests {
             base,
         );
 
-        assert!(records.is_empty());
+        assert_eq!(records, [] as [FrameRecord; 0]);
     }
 
     #[test]

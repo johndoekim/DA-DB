@@ -1,0 +1,47 @@
+# push마다 Linux에서 fmt, clippy, 테스트를 돈다(#26). 드라이버 통합 테스트는 러너의 Docker로 컨테이너를 띄운다.
+# Windows 전용 코드(cfg(windows))는 보지 않으므로 커밋 전 로컬 확인을 대신하지 않는다(mydocs/manual/hyper_waterfall.md).
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+# 같은 브랜치에 새로 push하면 앞의 실행을 취소한다.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # 빌드 시간과 디스크를 줄이되, 패닉 위치는 파일과 줄로 남긴다.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: GPUI가 Linux에서 쓰는 시스템 패키지
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libfontconfig-dev libfreetype-dev
+
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked

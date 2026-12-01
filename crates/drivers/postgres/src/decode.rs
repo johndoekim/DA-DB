@@ -471,8 +471,10 @@ fn numeric_text(raw: &[u8]) -> Result<Box<str>, DecodeError> {
         _ => None,
     };
     if !body
-        .chunks_exact(2)
-        .all(|pair| numeric_digit(pair).is_some())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(|pair| numeric_digit(pair.as_slice()).is_some())
     {
         return Err(DecodeError::BadNumeric);
     }

@@ -794,11 +794,9 @@ impl ConnectionPanel {
                     .into_any_element()
             }
             PanelRow::TreeStatus => {
-                let text = self
-                    .catalog
-                    .as_ref()
-                    .map(|model| tree_status_text(model.read(cx).status()))
-                    .unwrap_or_default();
+                let text = self.catalog.as_ref().map_or_else(String::new, |model| {
+                    tree_status_text(model.read(cx).status())
+                });
                 indent(1)
                     .when(selected, |row| row.bg(selected_bg))
                     .child(

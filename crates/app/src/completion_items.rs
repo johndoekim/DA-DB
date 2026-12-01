@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn exact_word_gives_no_items_when_typed() {
-        assert!(items("from", 4, Trigger::Typed).is_empty());
+        assert_eq!(items("from", 4, Trigger::Typed), [] as [CompletionItem; 0]);
         assert!(
             items("from", 4, Trigger::Invoked)
                 .iter()
@@ -659,14 +659,20 @@ mod tests {
         let before_space = items("sel x", 3, Trigger::Typed);
         assert_eq!(edit(&before_space[0]).2, "SELECT");
         let before_paren = items("count(i)", 7, Trigger::Typed);
-        assert!(!before_paren.is_empty());
+        assert_ne!(before_paren, [] as [CompletionItem; 0]);
         assert!(before_paren.iter().all(|item| !edit(item).2.ends_with(' ')));
     }
 
     #[test]
     fn number_gives_no_items() {
-        assert!(items("LIMIT 20", 8, Trigger::Typed).is_empty());
-        assert!(items("LIMIT 20", 8, Trigger::Invoked).is_empty());
+        assert_eq!(
+            items("LIMIT 20", 8, Trigger::Typed),
+            [] as [CompletionItem; 0]
+        );
+        assert_eq!(
+            items("LIMIT 20", 8, Trigger::Invoked),
+            [] as [CompletionItem; 0]
+        );
     }
 
     #[test]
@@ -682,19 +688,34 @@ mod tests {
     #[test]
     fn no_items_inside_string() {
         let text = "SELECT 'sel";
-        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
+        assert_eq!(
+            items(text, text.len(), Trigger::Invoked),
+            [] as [CompletionItem; 0]
+        );
         let text = "SELECT 1 -- sel";
-        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        assert_eq!(
+            items(text, text.len(), Trigger::Typed),
+            [] as [CompletionItem; 0]
+        );
     }
 
     #[test]
     fn dot_without_names_gives_no_keywords() {
         let text = "SELECT o.";
-        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        assert_eq!(
+            items(text, text.len(), Trigger::Typed),
+            [] as [CompletionItem; 0]
+        );
         let text = "SELECT 1.";
-        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        assert_eq!(
+            items(text, text.len(), Trigger::Typed),
+            [] as [CompletionItem; 0]
+        );
         let text = "SELECT o.na";
-        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
+        assert_eq!(
+            items(text, text.len(), Trigger::Invoked),
+            [] as [CompletionItem; 0]
+        );
     }
 
     #[test]
@@ -706,7 +727,10 @@ mod tests {
         let ranges = highlight_typed("o.i", &item);
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0], 0..1);
-        assert!(highlight_typed("sel", &item).is_empty());
+        assert_eq!(
+            highlight_typed("sel", &item),
+            [] as [std::ops::Range<usize>; 0]
+        );
     }
 
     // ---- 이름 후보(스키마 트리)
@@ -881,7 +905,7 @@ mod tests {
     fn member_after_alias_gives_columns() {
         let found = named(&fixture(), "SELECT u.| FROM users u", Trigger::Typed);
         assert_eq!(labels(&found), ["email", "id", "note"]);
-        assert!(found.missing.is_empty());
+        assert_eq!(found.missing, [] as [crate::catalog_tree::Parent; 0]);
     }
 
     #[test]
@@ -975,7 +999,7 @@ mod tests {
         });
 
         let found = named(&tree, "SELECT | FROM users", Trigger::Invoked);
-        assert!(found.missing.is_empty());
+        assert_eq!(found.missing, [] as [crate::catalog_tree::Parent; 0]);
         assert!(!labels(&found).contains(&"email"));
     }
 
@@ -1043,7 +1067,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let found = named(&tree, marked, Trigger::Typed);
                 times.push(start.elapsed());
-                assert!(!found.items.is_empty());
+                assert_ne!(found.items, [] as [CompletionItem; 0]);
             }
             times.sort();
             println!(

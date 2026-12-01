@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(*tree.state(Parent::Root), LoadState::NotLoaded);
 
         tree.apply(ok(id, schemas(&["audit"])));
-        assert!(tree.children(Parent::Root).is_empty());
+        assert_eq!(tree.children(Parent::Root), []);
     }
 
     #[test]
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn search_path_is_applied() {
         let mut tree = CatalogTree::new();
-        assert!(tree.search_path().is_empty());
+        assert_eq!(tree.search_path(), []);
         let (id, target) = tree.request_search_path().unwrap();
         assert_eq!(target, LoadTarget::SearchPath);
         assert_eq!(

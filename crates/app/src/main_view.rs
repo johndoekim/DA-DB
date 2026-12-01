@@ -1476,7 +1476,7 @@ mod tests {
             Some("포트는 1~65535 숫자다")
         );
         assert!(exists(cx, handle, "conn-form-save"));
-        assert!(profiles(cx, &view).is_empty());
+        assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
     }
 
     #[gpui_kit::test]
@@ -1546,7 +1546,7 @@ mod tests {
         click(cx, handle, "conn-delete-confirm");
         wait_saved(cx, &view);
 
-        assert!(profiles(cx, &view).is_empty());
+        assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
         assert!(!fx.file().contains("로컬 PG"), "{}", fx.file());
         assert_eq!(fx.password(id), None);
     }
@@ -1717,7 +1717,7 @@ mod tests {
 
         type_and_run(cx, handle, &view, "DELETE FROM orders");
         wait_shown(cx, handle, "risk-run");
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
         assert_eq!(
             shown(cx, handle, ("risk-line", 0usize)).as_deref(),
             Some("WHERE 없는 DELETE라 모든 행을 지운다: orders")
@@ -1728,7 +1728,7 @@ mod tests {
         );
         click(cx, handle, "risk-cancel");
         wait_gone(cx, handle, "risk-run");
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
 
         type_and_run(cx, handle, &view, "DELETE FROM orders");
         wait_shown(cx, handle, "risk-run");
@@ -1756,7 +1756,7 @@ mod tests {
         }
 
         assert!(exists(cx, handle, "risk-run"));
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
         assert_eq!(query_state(cx, &view), QueryState::Idle);
     }
 
@@ -1801,7 +1801,7 @@ mod tests {
 
         run_sql(cx, handle, &view, "SET default_transaction_read_only = off");
 
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
         assert_eq!(
             status_line(cx, handle).as_deref(),
             Some("읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다")
@@ -2557,7 +2557,7 @@ mod tests {
         press_and_settle(cx, handle, &view, &["ctrl-enter"]);
 
         assert_eq!(query_state(cx, &view), QueryState::NothingToRun);
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
     }
 
     #[gpui_kit::test]
@@ -3103,7 +3103,7 @@ mod tests {
         press(cx, handle, "ctrl-enter");
 
         wait_shown(cx, handle, "risk-run");
-        assert!(executed(&state).is_empty());
+        assert_eq!(executed(&state), [] as [String; 0]);
     }
 
     #[gpui_kit::test]
@@ -4470,7 +4470,7 @@ mod tests {
             query_state(cx, &view),
             QueryState::Cancelled { received: 0 }
         );
-        assert!(profiles(cx, &view).is_empty());
+        assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
         let start = Instant::now();
         while state.cancels.load(Ordering::SeqCst) == 0 {
             assert!(start.elapsed() < Duration::from_secs(5), "취소가 가야 한다");
@@ -5538,7 +5538,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
             .unwrap();
         cx.run_until_parked();
-        assert!(menu(cx, &view).is_empty());
+        assert_eq!(menu(cx, &view), [] as [String; 0]);
 
         let public = tree_node(cx, &view, &["public"]);
         settle(cx, |cx| child_count(cx, &view, public) == 3);
@@ -5557,7 +5557,7 @@ mod tests {
         edit_sql(cx, handle, &view, "SELECT u FROM users u", 8);
 
         type_keys(cx, handle, ".");
-        assert!(menu(cx, &view).is_empty());
+        assert_eq!(menu(cx, &view), [] as [String; 0]);
 
         settle(cx, |cx| menu(cx, &view) == ["email", "id", "note"]);
     }
@@ -5689,12 +5689,12 @@ mod tests {
         *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
         type_keys(cx, handle, "n");
-        assert!(!menu(cx, &view).is_empty());
+        assert_ne!(menu(cx, &view), [] as [String; 0]);
 
         cx.update_window(handle, |_, window, cx| window.press("escape", cx))
             .unwrap();
         cx.run_until_parked();
-        assert!(menu(cx, &view).is_empty());
+        assert_eq!(menu(cx, &view), [] as [String; 0]);
 
         run_for(cx, Duration::from_millis(900));
         assert!(
@@ -5711,7 +5711,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
             .unwrap();
         cx.run_until_parked();
-        assert!(menu(cx, &view).is_empty());
+        assert_eq!(menu(cx, &view), [] as [String; 0]);
 
         cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
             .unwrap();
