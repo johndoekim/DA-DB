@@ -4015,8 +4015,9 @@ mod tests {
     fn cancel_can_be_pressed_again(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         start_sleep(cx, handle, &view, &state);
-        // 첫 취소가 닿기 전에 두 번째를 누른다. 쿼리가 아직 실행 중이라 두 번째도 서버로 간다.
-        *state.cancel_delay.lock().unwrap() = Duration::from_millis(300);
+        // 첫 취소가 닿기 전에 두 번째를 누른다. 쿼리가 아직 실행 중이라 두 번째도 서버로 간다. 취소를 붙잡아
+        // 두 클릭 사이가 길어도 첫 취소가 먼저 닿지 않게 한다(#26: 바쁜 CI에서 0.5초가 걸렸다).
+        state.hold_cancels.store(true, Ordering::SeqCst);
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -4033,6 +4034,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        state.release_cancels();
         settle(cx, |cx| {
             matches!(query_state(cx, &view), QueryState::Cancelled { .. })
         });
@@ -5495,6 +5497,23 @@ mod tests {
         labels.iter().any(|shown| shown == label)
     }
 
+    /// 이름 조회를 붙잡은 채 글자를 치고, 키 처리가 끝난 뒤 푼다.
+    ///
+    /// GPUI Kit은 공급자의 처음 후보를 따로 띄운 작업에서 메뉴에 넣고, 그 작업이 이름이 온 뒤 다시 채운 메뉴보다
+    /// 늦게 돌면 처음 후보로 덮어쓴다. 실제 앱은 그 작업이 키를 누를 때 줄을 서고 DB 응답은 나중에 와서 순서가
+    /// 지켜진다. 가짜 드라이버는 바로 답하고 GPUI 테스트 실행기는 실행할 작업의 순서를 섞으므로, 응답이 키 처리
+    /// 뒤에 오게 고정한다(#26: 바쁜 CI에서 순서가 뒤집혀 실패했다).
+    fn type_keys_then_names(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        state: &FakeState,
+        text: &str,
+    ) {
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
+        type_keys(cx, handle, text);
+        state.release_catalog_calls();
+    }
+
     /// 연결하고 스키마 목록까지 불러온 상태.
     fn connected_with_tree(
         cx: &mut TestAppContext,
@@ -5506,10 +5525,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn completion_offers_columns_after_connect(cx: &mut TestAppContext) {
-        let (handle, view, _state, _fx) = connected_with_tree(cx);
+        let (handle, view, state, _fx) = connected_with_tree(cx);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
 
-        type_keys(cx, handle, "e");
+        type_keys_then_names(cx, handle, &state, "e");
 
         settle(cx, |cx| has(&menu(cx, &view), "email"));
     }
@@ -5650,7 +5669,7 @@ mod tests {
         wait_tree(cx, handle, &view);
         let sql = "SELECT * FROM ";
         edit_sql(cx, handle, &view, sql, sql.len());
-        type_keys(cx, handle, "z");
+        type_keys_then_names(cx, handle, &state, "z");
 
         settle(cx, |cx| has(&menu(cx, &view), "zeta"));
     }

@@ -41,6 +41,9 @@ jobs:
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # 테스트가 실패해도 빌드 결과를 남긴다. 고쳐서 다시 돌릴 때 처음부터 빌드하지 않는다.
+          cache-on-failure: true
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

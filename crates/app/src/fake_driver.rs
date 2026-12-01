@@ -29,11 +29,13 @@
 //!
 //! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
 //! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
-//! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다.
+//! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다. `hold_catalog_calls`를 켜면 조회가
+//! [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다(응답이 오는 때를 시간과 상관없이 정한다).
 //!
 //! 연결은 처음 받은 호출로 역할을 정한다. `execute`면 에디터, 메타데이터 조회면 트리다. 트리 연결의 취소는
 //! `catalog_cancels`에, 그 밖은 `cancels`에 센다. `fake sleep`을 깨우는 신호는 연결마다 따로라서 트리
-//! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다.
+//! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다. `hold_cancels`를 켜면 취소 요청은 센 뒤
+//! [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -160,6 +162,9 @@ pub struct FakeState {
     pub log: Mutex<Vec<String>>,
     /// 취소 요청이 서버에 닿기까지 걸리는 시간. `Duration::MAX`면 닿지 않는다.
     pub cancel_delay: Mutex<Duration>,
+    /// 켜면 취소 요청이 [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다. 받은 것은 바로 센다.
+    pub hold_cancels: AtomicBool,
+    cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
@@ -189,6 +194,10 @@ pub struct FakeState {
     pub connect_release: Notify,
     /// 켜면 메타데이터 조회가 모두 연결 끊김(`ConnectionLost`)이다. 트리 연결이 서버에서 끊긴 것을 흉내 낸다.
     pub lose_catalog: AtomicBool,
+    /// 켜면 메타데이터 조회가 [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다. 부른 것은
+    /// 바로 남긴다.
+    pub hold_catalog_calls: AtomicBool,
+    catalog_release: Notify,
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -334,6 +343,7 @@ impl FakeConnection {
         if self.state.lose_catalog.load(Ordering::SeqCst) {
             return Err(QueryError::ConnectionLost("fake catalog lost".into()));
         }
+        wait_while_held(&self.state.hold_catalog_calls, &self.state.catalog_release).await;
         let delay = *self
             .state
             .catalog_delay
@@ -524,6 +534,31 @@ impl FakeState {
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .push(entry);
     }
+
+    /// 붙잡은 메타데이터 조회를 모두 풀고 붙잡기를 끈다.
+    pub fn release_catalog_calls(&self) {
+        self.hold_catalog_calls.store(false, Ordering::SeqCst);
+        self.catalog_release.notify_waiters();
+    }
+
+    /// 붙잡은 취소 요청을 모두 풀고 붙잡기를 끈다.
+    pub fn release_cancels(&self) {
+        self.hold_cancels.store(false, Ordering::SeqCst);
+        self.cancel_release.notify_waiters();
+    }
+}
+
+/// `held`가 켜져 있는 동안 `released` 알림을 기다린다. 알림을 받을 준비를 먼저 하고 깃발을 봐서, 그 사이에
+/// 풀어도 놓치지 않는다.
+async fn wait_while_held(held: &AtomicBool, released: &Notify) {
+    loop {
+        let mut notified = std::pin::pin!(released.notified());
+        notified.as_mut().enable();
+        if !held.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 #[async_trait::async_trait]
@@ -540,6 +575,7 @@ impl CancelHandle for FakeCancel {
             &self.state.cancels
         };
         counter.fetch_add(1, Ordering::SeqCst);
+        wait_while_held(&self.state.hold_cancels, &self.state.cancel_release).await;
         let delay = *self
             .state
             .cancel_delay
@@ -694,6 +730,8 @@ fn server_error(sqlstate: &str, message: &str, position: Option<u32>) -> ServerE
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, Nullability, Password, QueryError,
@@ -789,5 +827,23 @@ mod tests {
 
         assert_eq!(path, ["public"]);
         assert_eq!(*state.catalog_calls.lock().unwrap(), ["search_path"]);
+    }
+
+    /// 붙잡은 조회는 부른 것을 남기고 풀 때까지 답하지 않는다. 풀면 답한다.
+    #[tokio::test]
+    async fn held_catalog_call_answers_after_release() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut conn = driver.connect(&config()).await.unwrap();
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
+
+        let mut call = std::pin::pin!(conn.schemas());
+        let early = tokio::time::timeout(Duration::from_millis(100), call.as_mut()).await;
+        assert!(early.is_err(), "풀기 전에 답했다");
+        assert_eq!(*state.catalog_calls.lock().unwrap(), ["schemas"]);
+
+        state.release_catalog_calls();
+        let answered = tokio::time::timeout(Duration::from_secs(5), call).await;
+        assert!(matches!(answered, Ok(Ok(_))), "{answered:?}");
     }
 }
