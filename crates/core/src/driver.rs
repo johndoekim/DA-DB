@@ -102,6 +102,16 @@ pub trait Connection: Send {
         schema: &str,
         relation: &str,
     ) -> Result<Vec<ColumnMeta>, QueryError>;
+
+    /// 스키마 없이 쓴 이름을 서버가 찾는 스키마. 찾는 순서대로다. 없는 스키마와 늘 먼저 찾는 시스템
+    /// 스키마(PostgreSQL 서버는 `pg_catalog`)는 넣지 않는다. 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다.
+    ///
+    /// 이 연결의 설정이다. 다른 연결에서 바꾼 설정(에디터 연결의 `SET search_path`)은 보이지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;
 }
 
 /// 문장을 실행한 결과.

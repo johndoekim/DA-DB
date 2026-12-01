@@ -36,6 +36,8 @@ pub enum LoadTarget {
         schema: Arc<str>,
         relation: Arc<str>,
     },
+    /// 서버가 이름을 찾는 스키마(`search_path`). 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다.
+    SearchPath,
 }
 
 /// 불러온 것.
@@ -44,6 +46,8 @@ pub enum Loaded {
     Schemas(Vec<SchemaInfo>),
     Relations(Vec<RelationInfo>),
     Columns(Vec<ColumnMeta>),
+    /// 서버가 이름을 찾는 스키마(`search_path`). 찾는 순서다.
+    SearchPath(Vec<SchemaInfo>),
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -198,6 +202,7 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .columns(schema, relation)
             .await
             .map(Loaded::Columns),
+        LoadTarget::SearchPath => connection.search_path().await.map(Loaded::SearchPath),
     }
 }
 
@@ -363,5 +368,21 @@ mod tests {
             "{:?}",
             event.result
         );
+    }
+
+    #[tokio::test]
+    async fn loads_search_path() {
+        let (session, mut events, state) = started().await;
+
+        session.handle().load(LoadId(1), LoadTarget::SearchPath);
+
+        let event = next(&mut events).await;
+        assert_eq!(event.id, LoadId(1));
+        let Ok(Loaded::SearchPath(path)) = event.result else {
+            panic!("search_path 결과여야 한다: {event:?}");
+        };
+        let names: Vec<&str> = path.iter().map(|schema| &*schema.name).collect();
+        assert_eq!(names, ["public"]);
+        assert_eq!(calls(&state), ["search_path"]);
     }
 }

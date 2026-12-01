@@ -1590,6 +1590,7 @@ dependencies = [
  "dadb-core",
  "dadb-drivers",
  "gpui-kit",
+ "lsp-types",
  "tempfile",
  "tokio",
  "windows 0.62.2",

@@ -65,6 +65,10 @@ impl CatalogModel {
             dialect,
             _link: task,
         };
+        // `search_path`를 스키마 목록보다 먼저 읽는다. 트리 연결은 하나씩 처리하므로, 스키마 목록이 왔으면
+        // `search_path`도 끝나 있다. 자동완성은 루트가 불러와졌는지만 보고 기다린다.
+        let search_path = model.tree.request_search_path();
+        model.send(search_path);
         let load = model.tree.request(Parent::Root);
         model.send(load);
         model
@@ -162,6 +166,11 @@ impl CatalogModel {
             return;
         };
         let handle = session.handle();
+        if parent == Parent::Root
+            && let Some((id, target)) = self.tree.request_search_path()
+        {
+            handle.load(id, target);
+        }
         for (id, target) in self.tree.refresh(parent, expanded) {
             handle.load(id, target);
         }

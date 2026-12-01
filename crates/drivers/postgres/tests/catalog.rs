@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use common::{backend_pid, connect, observer, start_postgres, wait_until};
 use dadb_core::{
     AccessMode, ColumnKey, ColumnMeta, Nullability, QueryError, RelationKind, SqlDialect,
-    quote_identifier,
+    completion_keywords, quote_identifier,
 };
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
@@ -234,4 +234,53 @@ async fn quote_identifier_agrees_with_server() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_keywords_cover_server() {
+    let (_pg, config) = start_postgres().await;
+    let observer = observer(&config).await;
+    let ours = completion_keywords(SqlDialect::Postgres);
+    let missing: Vec<String> = observer
+        .query("SELECT upper(word) FROM pg_get_keywords() ORDER BY 1", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .filter(|word| ours.binary_search(&word.as_str()).is_err())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "자동완성 키워드 목록에 서버 키워드가 빠졌다: {missing:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_path_defaults_to_public() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let path = names(&conn.search_path().await.unwrap(), |schema| &schema.name);
+
+    assert_eq!(path, ["public"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_path_follows_set_and_skips_missing() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute("CREATE SCHEMA app")
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    drop(
+        conn.execute("SET search_path = app, nope, public")
+            .await
+            .unwrap(),
+    );
+
+    let path = names(&conn.search_path().await.unwrap(), |schema| &schema.name);
+
+    assert_eq!(path, ["app", "public"]);
 }

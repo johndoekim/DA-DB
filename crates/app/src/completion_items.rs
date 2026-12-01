@@ -1,0 +1,1056 @@
+//! 자동완성 후보를 만든다. GPUI 엔티티 없이 테스트하는 순수 함수다.
+//!
+//! GPUI Kit 메뉴는 받은 후보를 거르지 않고 그대로 보인다. 그래서 거르기와 줄 세우기는 여기서 한다(core
+//! [`rank_candidates`]). 넣을 범위는 `text_edit`로 정확히 준다. GPUI Kit이 넘기는 범위는 메뉴를 처음 띄운 자리에
+//! 묶여 있어 친 단어와 다를 수 있다.
+//!
+//! 이름(스키마, 관계, 열)은 연결의 스키마 트리 저장소([`CatalogTree`])에서 빌려 거르고 줄 세운다. 글자는 메뉴에
+//! 남긴 행만 만든다. 아직 불러오지 않은 자리는 [`Suggestions::missing`]으로 알려, 부르는 쪽이 불러온 뒤 다시
+//! 채운다.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use dadb_core::{
+    CandidateGroup, CompletionSite, Place, RelationKind, RelationPlace, SqlDialect,
+    completion_keywords, completion_site, display_label, is_exact_match, quote_identifier,
+    rank_candidates, suggest_alias,
+};
+use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
+use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
+
+use crate::catalog_tree::{CatalogTree, LoadState, NodeId, NodeKind, Parent};
+use crate::panel_rows::relation_kind_text;
+
+/// 메뉴에 남기는 후보 수. 관계가 1만 개인 스키마에서 `FROM t`처럼 거의 모두 맞아도 키마다 만드는 글자와 메뉴를
+/// 이만큼으로 묶는다. 더 많으면 고르기보다 더 쳐서 거르는 편이 빠르다.
+pub const MAX_ITEMS: usize = 500;
+
+/// 보일 이름의 최대 글자 수. 스키마 트리 행과 같다.
+const LABEL_CHARS: usize = 128;
+
+/// 설명 글자.
+const KEYWORD_DETAIL: &str = "키워드";
+const SCHEMA_DETAIL: &str = "스키마";
+/// 문장에 나왔지만 트리에서 찾지 못한 관계(CTE 등).
+const UNKNOWN_RELATION_DETAIL: &str = "관계";
+
+/// 메뉴를 띄운 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// 글자를 쳐서 저절로 띄웠다. 친 단어가 후보와 똑같으면 띄우지 않는다.
+    Typed,
+    /// Ctrl+Space로 띄웠다.
+    Invoked,
+}
+
+/// 커서 자리의 후보.
+#[derive(Debug, Clone, Default)]
+pub struct Suggestions {
+    /// 바꿀 범위(커서 앞의 친 단어). 바이트 범위다.
+    pub typed: Range<usize>,
+    /// 메뉴에 보일 후보. 줄 세운 순서다.
+    pub items: Vec<CompletionItem>,
+    /// 아직 불러오지 않아 후보에 넣지 못한 트리 자리. 불러오는 중인 자리도 들어 있다.
+    pub missing: Vec<Parent>,
+}
+
+/// 거르기 전의 후보. 이름은 트리와 맥락에서 빌린다.
+struct Candidate<'a> {
+    /// 거르고 줄 세우는 글자. 이름은 DB가 준 원래 이름, 키워드는 대문자다.
+    name: &'a str,
+    kind: Kind<'a>,
+}
+
+enum Kind<'a> {
+    Keyword,
+    Schema,
+    /// 관계 자리나 `스키마.` 뒤의 관계. `alias`면 넣을 때 별칭을 붙인다.
+    Relation {
+        kind: RelationKind,
+        alias: bool,
+    },
+    /// 문장의 별칭
+    StatementAlias {
+        relation: &'a str,
+    },
+    /// 문장의 관계 이름. 트리에서 찾지 못하면 종류를 모른다.
+    StatementRelation {
+        kind: Option<RelationKind>,
+    },
+    /// 열. `qualifier`는 같은 이름의 열이 문장의 관계 여럿에 있을 때 앞에 붙일 글자다.
+    Column {
+        type_name: &'a str,
+        relation: &'a str,
+        qualifier: Option<String>,
+    },
+}
+
+/// `cursor`(바이트) 자리의 후보를 만든다.
+///
+/// `names`가 없으면(연결이 없거나 트리 연결을 쓸 수 없음) 키워드만 낸다. 있으면 관계 자리와 `이름.` 뒤에서는
+/// 이름만, 그 밖에서는 키워드와 문장의 관계에 딸린 이름을 낸다.
+pub fn suggest(
+    text: &Rope,
+    cursor: usize,
+    trigger: Trigger,
+    names: Option<&CatalogTree>,
+    dialect: SqlDialect,
+) -> Suggestions {
+    let sql = text.to_string();
+    let site = completion_site(&sql, cursor, dialect);
+    let typed = site.typed.clone();
+    let member = matches!(site.place, Place::Member { .. });
+    // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
+    // 별칭을 치는 자리(`FROM users u`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 후보를 넣는다.
+    let quiet = trigger == Trigger::Typed
+        && ((typed.is_empty() && !member) || site.place == Place::RelationAlias);
+    if site.place == Place::Nothing || quiet {
+        return Suggestions {
+            typed,
+            ..Suggestions::default()
+        };
+    }
+
+    let mut missing = Vec::new();
+    let mut candidates = names.map_or_else(Vec::new, |tree| {
+        names_at(&site, tree, dialect, &mut missing)
+    });
+    let wants_keywords = match site.place {
+        Place::General | Place::RelationAlias => true,
+        Place::Relation(_) => names.is_none(),
+        Place::Nothing | Place::Member { .. } => false,
+    };
+    if wants_keywords {
+        candidates.extend(
+            completion_keywords(dialect)
+                .iter()
+                .map(|keyword| Candidate {
+                    name: keyword,
+                    kind: Kind::Keyword,
+                }),
+        );
+    }
+    let word = &sql[typed.clone()];
+    rank_candidates(
+        &mut candidates,
+        word,
+        |candidate| candidate.name,
+        group,
+        MAX_ITEMS,
+    );
+    if trigger == Trigger::Typed
+        && candidates
+            .iter()
+            .any(|candidate| is_exact_match(candidate.name, word))
+    {
+        return Suggestions {
+            typed,
+            items: Vec::new(),
+            missing,
+        };
+    }
+
+    let range = lsp_types::Range {
+        start: text.offset_to_position(typed.start),
+        end: text.offset_to_position(cursor),
+    };
+    let space = if needs_space_after(&sql[cursor..]) {
+        " "
+    } else {
+        ""
+    };
+    let taken: Vec<&str> = site
+        .relations
+        .iter()
+        .flat_map(|relation| {
+            relation
+                .alias
+                .as_deref()
+                .into_iter()
+                .chain([&*relation.name])
+        })
+        .collect();
+    let items = candidates
+        .iter()
+        .map(|candidate| {
+            let (label, detail, insert) = describe(candidate, &taken, space, dialect);
+            CompletionItem {
+                label,
+                detail: Some(detail),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range,
+                    new_text: insert,
+                })),
+                ..CompletionItem::default()
+            }
+        })
+        .collect();
+    Suggestions {
+        typed,
+        items,
+        missing,
+    }
+}
+
+fn group(candidate: &Candidate<'_>) -> CandidateGroup {
+    match candidate.kind {
+        Kind::Keyword => CandidateGroup::Keyword,
+        _ => CandidateGroup::Name,
+    }
+}
+
+/// 메뉴에 남긴 후보의 (보일 글자, 설명, 넣을 글자).
+fn describe(
+    candidate: &Candidate<'_>,
+    taken: &[&str],
+    space: &str,
+    dialect: SqlDialect,
+) -> (String, String, String) {
+    let name = candidate.name;
+    let quoted = || quote_identifier(name, dialect);
+    let label = || display_label(name, LABEL_CHARS);
+    match &candidate.kind {
+        Kind::Keyword => (
+            name.to_owned(),
+            KEYWORD_DETAIL.to_owned(),
+            format!("{name}{space}"),
+        ),
+        Kind::Schema => (label(), SCHEMA_DETAIL.to_owned(), format!("{}.", quoted())),
+        Kind::Relation { kind, alias } => {
+            let insert = if *alias {
+                format!(
+                    "{} {}{space}",
+                    quoted(),
+                    suggest_alias(name, taken, dialect)
+                )
+            } else {
+                format!("{}{space}", quoted())
+            };
+            (label(), relation_kind_text(*kind).to_owned(), insert)
+        }
+        Kind::StatementAlias { relation } => (
+            label(),
+            format!("별칭 · {}", display_label(relation, LABEL_CHARS)),
+            format!("{}{space}", quoted()),
+        ),
+        Kind::StatementRelation { kind } => (
+            label(),
+            kind.map_or(UNKNOWN_RELATION_DETAIL, relation_kind_text)
+                .to_owned(),
+            format!("{}{space}", quoted()),
+        ),
+        Kind::Column {
+            type_name,
+            relation,
+            qualifier,
+        } => {
+            let insert = match qualifier {
+                Some(qualifier) => format!("{qualifier}.{}{space}", quoted()),
+                None => format!("{}{space}", quoted()),
+            };
+            (
+                label(),
+                format!("{type_name} · {}", display_label(relation, LABEL_CHARS)),
+                insert,
+            )
+        }
+    }
+}
+
+/// 커서 자리의 이름 후보. 아직 불러오지 않은 자리는 `missing`에 넣는다.
+fn names_at<'a>(
+    site: &'a CompletionSite,
+    tree: &'a CatalogTree,
+    dialect: SqlDialect,
+    missing: &mut Vec<Parent>,
+) -> Vec<Candidate<'a>> {
+    let mut out = Vec::new();
+    match &site.place {
+        Place::Nothing => {}
+        Place::Relation(place) => {
+            schema_names(tree, missing, &mut out);
+            search_path_relations(tree, *place == RelationPlace::WithAlias, missing, &mut out);
+        }
+        Place::Member {
+            path,
+            relation: Some(place),
+        } => {
+            if let [schema] = path.as_slice() {
+                schema_relations(
+                    tree,
+                    schema,
+                    *place == RelationPlace::WithAlias,
+                    missing,
+                    &mut out,
+                );
+            }
+        }
+        Place::Member {
+            path,
+            relation: None,
+        } => member_names(site, tree, path, missing, &mut out),
+        Place::General | Place::RelationAlias => {
+            statement_names(site, tree, dialect, missing, &mut out);
+        }
+    }
+    out
+}
+
+/// `parent` 자리를 원한다고 적는다(한 번만).
+fn want(missing: &mut Vec<Parent>, parent: Parent) {
+    if !missing.contains(&parent) {
+        missing.push(parent);
+    }
+}
+
+/// 불러온 자식. 아직 불러오지 않았거나 불러오는 중이면 `missing`에 넣는다. 실패한 자리는 없는 것으로 본다(다시
+/// 시도는 트리의 실패 행으로 한다). 낡은 자리는 남은 자식을 쓰면서 다시 원한다.
+fn loaded_children<'t>(
+    tree: &'t CatalogTree,
+    parent: Parent,
+    missing: &mut Vec<Parent>,
+) -> &'t [NodeId] {
+    match tree.state(parent) {
+        LoadState::Loaded | LoadState::Refreshing(_) => tree.children(parent),
+        LoadState::Stale => {
+            want(missing, parent);
+            tree.children(parent)
+        }
+        LoadState::NotLoaded | LoadState::Loading(_) => {
+            want(missing, parent);
+            &[]
+        }
+        LoadState::Failed(_) => &[],
+    }
+}
+
+/// 스키마 목록을 불러왔는지. `search_path`는 스키마 목록보다 먼저 읽으므로 이것이 참이면 `search_path`도 끝났다.
+fn root_ready(tree: &CatalogTree, missing: &mut Vec<Parent>) -> bool {
+    match tree.state(Parent::Root) {
+        LoadState::Loaded | LoadState::Refreshing(_) | LoadState::Stale => true,
+        LoadState::NotLoaded | LoadState::Loading(_) => {
+            want(missing, Parent::Root);
+            false
+        }
+        LoadState::Failed(_) => false,
+    }
+}
+
+fn find_child(tree: &CatalogTree, parent: Parent, name: &str) -> Option<NodeId> {
+    tree.children(parent)
+        .iter()
+        .copied()
+        .find(|id| &*tree.node(*id).name == name)
+}
+
+/// 관계를 트리에서 찾는다. 스키마가 없으면 `search_path` 순서로 찾고, 처음 찾은 것이다(서버와 같다).
+///
+/// 앞 스키마의 관계를 아직 불러오지 않았으면 거기서 멈춘다. 뒤 스키마에서 찾은 관계는 앞 스키마의 같은 이름에
+/// 가려져 틀릴 수 있어서다.
+fn find_relation(
+    tree: &CatalogTree,
+    schema: Option<&str>,
+    name: &str,
+    missing: &mut Vec<Parent>,
+) -> Option<NodeId> {
+    if !root_ready(tree, missing) {
+        return None;
+    }
+    let schemas: Vec<&str> = match schema {
+        Some(schema) => vec![schema],
+        None => tree.search_path().iter().map(|schema| &**schema).collect(),
+    };
+    for schema in schemas {
+        let Some(id) = tree.find_schema(schema) else {
+            continue;
+        };
+        let parent = Parent::Node(id);
+        match tree.state(parent) {
+            LoadState::Loaded | LoadState::Refreshing(_) => {}
+            LoadState::Stale => want(missing, parent),
+            LoadState::NotLoaded | LoadState::Loading(_) => {
+                want(missing, parent);
+                return None;
+            }
+            LoadState::Failed(_) => continue,
+        }
+        if let Some(found) = find_child(tree, parent, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
+    match tree.node(id).kind {
+        NodeKind::Relation(kind) => Some(kind),
+        NodeKind::Schema | NodeKind::Column { .. } => None,
+    }
+}
+
+fn schema_names<'a>(
+    tree: &'a CatalogTree,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    if !root_ready(tree, missing) {
+        return;
+    }
+    out.extend(tree.children(Parent::Root).iter().map(|id| Candidate {
+        name: &tree.node(*id).name,
+        kind: Kind::Schema,
+    }));
+}
+
+fn push_relations<'a>(
+    tree: &'a CatalogTree,
+    parent: Parent,
+    alias: bool,
+    seen: &mut HashSet<&'a str>,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    for id in loaded_children(tree, parent, missing) {
+        let node = tree.node(*id);
+        if let NodeKind::Relation(kind) = node.kind
+            && seen.insert(&node.name)
+        {
+            out.push(Candidate {
+                name: &node.name,
+                kind: Kind::Relation { kind, alias },
+            });
+        }
+    }
+}
+
+/// `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
+fn search_path_relations<'a>(
+    tree: &'a CatalogTree,
+    alias: bool,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    if !root_ready(tree, missing) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    for schema in tree.search_path() {
+        if let Some(id) = tree.find_schema(schema) {
+            push_relations(tree, Parent::Node(id), alias, &mut seen, missing, out);
+        }
+    }
+}
+
+fn schema_relations<'a>(
+    tree: &'a CatalogTree,
+    schema: &str,
+    alias: bool,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    if !root_ready(tree, missing) {
+        return;
+    }
+    if let Some(id) = tree.find_schema(schema) {
+        push_relations(
+            tree,
+            Parent::Node(id),
+            alias,
+            &mut HashSet::new(),
+            missing,
+            out,
+        );
+    }
+}
+
+/// 관계의 열(이름만 넣는다).
+fn push_columns<'a>(
+    tree: &'a CatalogTree,
+    relation: NodeId,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    let relation_name = &*tree.node(relation).name;
+    for id in loaded_children(tree, Parent::Node(relation), missing) {
+        let node = tree.node(*id);
+        if let NodeKind::Column { type_name, .. } = &node.kind {
+            out.push(Candidate {
+                name: &node.name,
+                kind: Kind::Column {
+                    type_name,
+                    relation: relation_name,
+                    qualifier: None,
+                },
+            });
+        }
+    }
+}
+
+/// `이름.` 뒤(관계 자리가 아님). 문장의 별칭, 문장의 관계 이름, 스키마, `스키마.관계` 순서로 찾는다.
+fn member_names<'a>(
+    site: &CompletionSite,
+    tree: &'a CatalogTree,
+    path: &[Box<str>],
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    match path {
+        [name] => {
+            let statement = site
+                .relations
+                .iter()
+                .find(|relation| relation.alias.as_deref() == Some(&**name))
+                .or_else(|| {
+                    site.relations
+                        .iter()
+                        .find(|relation| relation.name == *name)
+                });
+            if let Some(relation) = statement {
+                if let Some(id) =
+                    find_relation(tree, relation.schema.as_deref(), &relation.name, missing)
+                {
+                    push_columns(tree, id, missing, out);
+                }
+                return;
+            }
+            schema_relations(tree, name, false, missing, out);
+        }
+        [schema, relation] => {
+            if let Some(id) = find_relation(tree, Some(schema), relation, missing) {
+                push_columns(tree, id, missing, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 그 밖의 자리. 문장 관계의 열, 문장의 별칭과 관계 이름.
+fn statement_names<'a>(
+    site: &'a CompletionSite,
+    tree: &'a CatalogTree,
+    dialect: SqlDialect,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    let resolved: Vec<Option<NodeId>> = site
+        .relations
+        .iter()
+        .map(|relation| find_relation(tree, relation.schema.as_deref(), &relation.name, missing))
+        .collect();
+
+    // 열. 같은 이름의 열이 둘 이상의 관계에 있으면 이름만 넣을 때 서버가 모호하다고 거절하므로 앞에 별칭(없으면
+    // 관계 이름)을 붙인다.
+    let start = out.len();
+    let mut owners = Vec::new();
+    for (relation, id) in site.relations.iter().zip(&resolved) {
+        if let Some(id) = id {
+            let before = out.len();
+            push_columns(tree, *id, missing, out);
+            owners.extend(std::iter::repeat_n(relation, out.len() - before));
+        }
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for candidate in &out[start..] {
+        *counts.entry(candidate.name).or_default() += 1;
+    }
+    for (candidate, relation) in out[start..].iter_mut().zip(owners) {
+        if counts.get(candidate.name).copied().unwrap_or_default() > 1
+            && let Kind::Column { qualifier, .. } = &mut candidate.kind
+        {
+            *qualifier = Some(match &relation.alias {
+                Some(alias) => quote_identifier(alias, dialect).into_owned(),
+                None => quote_identifier(&relation.name, dialect).into_owned(),
+            });
+        }
+    }
+
+    for relation in &site.relations {
+        if let Some(alias) = &relation.alias {
+            out.push(Candidate {
+                name: alias,
+                kind: Kind::StatementAlias {
+                    relation: &relation.name,
+                },
+            });
+        }
+    }
+    let mut seen = HashSet::new();
+    for (relation, id) in site.relations.iter().zip(&resolved) {
+        if seen.insert(&*relation.name) {
+            out.push(Candidate {
+                name: &relation.name,
+                kind: Kind::StatementRelation {
+                    kind: id.and_then(|id| relation_kind(tree, id)),
+                },
+            });
+        }
+    }
+}
+
+/// 메뉴에서 친 글자와 맞는 부분을 칠한다. GPUI Kit이 넘기는 `query`에는 `o.i`처럼 메뉴를 처음 띄운 자리부터의
+/// 글자가 들어 있어, 마지막 `.`이나 공백 뒤의 글자로 찾는다.
+pub fn highlight_typed(query: &str, item: &CompletionItem) -> Vec<Range<usize>> {
+    let tail = query
+        .rfind(|c: char| c == '.' || c.is_whitespace())
+        .map_or(query, |at| &query[at + 1..]);
+    highlight_contains(tail, item)
+}
+
+/// 넣은 뒤 공백을 붙일지. 커서 바로 뒤가 공백이나 닫는 글자면 붙이지 않는다(`count(id)`, `a, b`).
+fn needs_space_after(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|next| !(next.is_whitespace() || matches!(next, ')' | ',' | ';')))
+}
+
+#[cfg(test)]
+mod tests {
+    use dadb_core::SqlDialect;
+    use gpui_kit::component::input::Rope;
+    use lsp_types::{CompletionItem, CompletionTextEdit, Position};
+
+    use super::{Trigger, highlight_typed, suggest};
+
+    fn items(text: &str, cursor: usize, trigger: Trigger) -> Vec<CompletionItem> {
+        suggest(
+            &Rope::from(text),
+            cursor,
+            trigger,
+            None,
+            SqlDialect::Postgres,
+        )
+        .items
+    }
+
+    fn edit(item: &CompletionItem) -> (Position, Position, &str) {
+        match item.text_edit.as_ref() {
+            Some(CompletionTextEdit::Edit(edit)) => {
+                (edit.range.start, edit.range.end, edit.new_text.as_str())
+            }
+            other => panic!("text_edit가 Edit이어야 한다: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keywords_replace_typed_word_in_upper_case() {
+        let items = items("sel", 3, Trigger::Typed);
+        let first = &items[0];
+        assert_eq!(first.label, "SELECT");
+        assert_eq!(first.detail.as_deref(), Some("키워드"));
+        assert_eq!(
+            edit(first),
+            (Position::new(0, 0), Position::new(0, 3), "SELECT ")
+        );
+    }
+
+    #[test]
+    fn exact_word_gives_no_items_when_typed() {
+        assert!(items("from", 4, Trigger::Typed).is_empty());
+        assert!(
+            items("from", 4, Trigger::Invoked)
+                .iter()
+                .any(|item| item.label == "FROM")
+        );
+    }
+
+    #[test]
+    fn no_space_before_whitespace_or_closer() {
+        let before_space = items("sel x", 3, Trigger::Typed);
+        assert_eq!(edit(&before_space[0]).2, "SELECT");
+        let before_paren = items("count(i)", 7, Trigger::Typed);
+        assert!(!before_paren.is_empty());
+        assert!(before_paren.iter().all(|item| !edit(item).2.ends_with(' ')));
+    }
+
+    #[test]
+    fn number_gives_no_items() {
+        assert!(items("LIMIT 20", 8, Trigger::Typed).is_empty());
+        assert!(items("LIMIT 20", 8, Trigger::Invoked).is_empty());
+    }
+
+    #[test]
+    fn positions_count_characters() {
+        let text = "한글 sel";
+        let items = items(text, text.len(), Trigger::Typed);
+        assert_eq!(
+            (edit(&items[0]).0, edit(&items[0]).1),
+            (Position::new(0, 3), Position::new(0, 6))
+        );
+    }
+
+    #[test]
+    fn no_items_inside_string() {
+        let text = "SELECT 'sel";
+        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
+        let text = "SELECT 1 -- sel";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+    }
+
+    #[test]
+    fn dot_without_names_gives_no_keywords() {
+        let text = "SELECT o.";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        let text = "SELECT 1.";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        let text = "SELECT o.na";
+        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
+    }
+
+    #[test]
+    fn highlight_uses_word_after_dot() {
+        let item = CompletionItem {
+            label: "id".to_owned(),
+            ..Default::default()
+        };
+        let ranges = highlight_typed("o.i", &item);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..1);
+        assert!(highlight_typed("sel", &item).is_empty());
+    }
+
+    // ---- 이름 후보(스키마 트리)
+
+    use dadb_core::{
+        ColumnKey, ColumnMeta, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo,
+    };
+
+    use super::{MAX_ITEMS, Suggestions};
+    use crate::catalog_session::{CatalogEvent, Loaded};
+    use crate::catalog_tree::{CatalogTree, NodeId, Parent};
+
+    fn schema_infos(names: &[&str]) -> Vec<SchemaInfo> {
+        names
+            .iter()
+            .map(|name| SchemaInfo {
+                name: (*name).into(),
+            })
+            .collect()
+    }
+
+    /// 스키마 목록과 `search_path`를 불러 둔 트리.
+    fn tree(schemas: &[&str], search_path: &[&str]) -> CatalogTree {
+        let mut tree = CatalogTree::new();
+        let (id, _) = tree.request_search_path().unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::SearchPath(schema_infos(search_path))),
+        });
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Schemas(schema_infos(schemas))),
+        });
+        tree
+    }
+
+    fn child(tree: &CatalogTree, parent: Parent, name: &str) -> NodeId {
+        *tree
+            .children(parent)
+            .iter()
+            .find(|id| &*tree.node(**id).name == name)
+            .unwrap_or_else(|| panic!("{name}이 있어야 한다"))
+    }
+
+    fn load_relations(tree: &mut CatalogTree, schema: &str, relations: &[(&str, RelationKind)]) {
+        let parent = Parent::Node(child(tree, Parent::Root, schema));
+        let (id, _) = tree.request(parent).unwrap();
+        let infos = relations
+            .iter()
+            .map(|(name, kind)| RelationInfo {
+                name: (*name).into(),
+                kind: *kind,
+            })
+            .collect();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Relations(infos)),
+        });
+    }
+
+    fn relation_parent(tree: &CatalogTree, schema: &str, relation: &str) -> Parent {
+        let schema = child(tree, Parent::Root, schema);
+        Parent::Node(child(tree, Parent::Node(schema), relation))
+    }
+
+    fn load_columns(
+        tree: &mut CatalogTree,
+        schema: &str,
+        relation: &str,
+        columns: &[(&str, &str)],
+    ) {
+        let parent = relation_parent(tree, schema, relation);
+        let (id, _) = tree.request(parent).unwrap();
+        let metas = columns
+            .iter()
+            .map(|(name, type_name)| ColumnMeta {
+                name: (*name).into(),
+                type_name: (*type_name).into(),
+                nullability: Nullability::Nullable,
+                key: ColumnKey::Plain,
+            })
+            .collect();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Columns(metas)),
+        });
+    }
+
+    /// fake 드라이버 기본 카탈로그와 같은 트리. `orders`의 열을 더했다.
+    fn fixture() -> CatalogTree {
+        let mut tree = tree(&["audit", "public"], &["public"]);
+        load_relations(
+            &mut tree,
+            "audit",
+            &[("log", RelationKind::PartitionedTable)],
+        );
+        load_relations(
+            &mut tree,
+            "public",
+            &[
+                ("active_users", RelationKind::View),
+                ("orders", RelationKind::Table),
+                ("users", RelationKind::Table),
+            ],
+        );
+        load_columns(
+            &mut tree,
+            "public",
+            "users",
+            &[("id", "int8"), ("email", "text"), ("note", "text")],
+        );
+        load_columns(
+            &mut tree,
+            "public",
+            "orders",
+            &[("id", "int8"), ("user_id", "int8"), ("total", "numeric")],
+        );
+        tree
+    }
+
+    /// `|` 자리를 커서로 후보를 만든다.
+    fn named(tree: &CatalogTree, marked: &str, trigger: Trigger) -> Suggestions {
+        let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+        let text = marked.replacen('|', "", 1);
+        suggest(
+            &Rope::from(text.as_str()),
+            cursor,
+            trigger,
+            Some(tree),
+            SqlDialect::Postgres,
+        )
+    }
+
+    fn labels(found: &Suggestions) -> Vec<&str> {
+        found.items.iter().map(|item| item.label.as_str()).collect()
+    }
+
+    /// `label`인 행들의 (설명, 넣을 글자).
+    fn rows<'s>(found: &'s Suggestions, label: &str) -> Vec<(&'s str, &'s str)> {
+        found
+            .items
+            .iter()
+            .filter(|item| item.label == label)
+            .map(|item| (item.detail.as_deref().unwrap_or(""), edit(item).2))
+            .collect()
+    }
+
+    #[test]
+    fn columns_of_statement_relations() {
+        let found = named(&fixture(), "SELECT e| FROM users", Trigger::Typed);
+        assert_eq!(found.items[0].label, "email");
+        assert_eq!(rows(&found, "email"), [("text · users", "email")]);
+        assert!(labels(&found).contains(&"ELSE"), "키워드도 함께 낸다");
+    }
+
+    #[test]
+    fn ambiguous_column_is_qualified() {
+        let found = named(
+            &fixture(),
+            "SELECT i| FROM orders o JOIN users u ON true",
+            Trigger::Typed,
+        );
+        assert_eq!(
+            rows(&found, "id"),
+            [("int8 · orders", "o.id"), ("int8 · users", "u.id")]
+        );
+        assert_eq!(rows(&found, "user_id"), [("int8 · orders", "user_id")]);
+    }
+
+    #[test]
+    fn member_after_alias_gives_columns() {
+        let found = named(&fixture(), "SELECT u.| FROM users u", Trigger::Typed);
+        assert_eq!(labels(&found), ["email", "id", "note"]);
+        assert!(found.missing.is_empty());
+    }
+
+    #[test]
+    fn member_after_relation_name_gives_columns() {
+        let found = named(&fixture(), "SELECT users.e| FROM users", Trigger::Typed);
+        assert_eq!(labels(&found), ["email", "note"]);
+        let found = named(&fixture(), "SELECT public.orders.t| FROM x", Trigger::Typed);
+        assert_eq!(labels(&found), ["total"]);
+    }
+
+    #[test]
+    fn relation_place_offers_search_path_relations_with_alias() {
+        let found = named(&fixture(), "SELECT * FROM o|", Trigger::Typed);
+        assert_eq!(labels(&found), ["orders"]);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders o ")]);
+        let found = named(&fixture(), "UPDATE o|", Trigger::Typed);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    #[test]
+    fn alias_avoids_taken_names() {
+        let found = named(&fixture(), "SELECT * FROM orders o JOIN o|", Trigger::Typed);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders o2 ")]);
+    }
+
+    #[test]
+    fn schema_names_end_with_dot() {
+        let found = named(&fixture(), "SELECT * FROM au|", Trigger::Typed);
+        assert_eq!(labels(&found), ["audit"]);
+        assert_eq!(rows(&found, "audit"), [("스키마", "audit.")]);
+    }
+
+    #[test]
+    fn schema_member_offers_its_relations() {
+        let found = named(&fixture(), "SELECT * FROM audit.|", Trigger::Typed);
+        assert_eq!(labels(&found), ["log"]);
+        assert_eq!(rows(&found, "log"), [("파티션 테이블", "log l ")]);
+    }
+
+    #[test]
+    fn statement_aliases_and_relations_are_candidates() {
+        let found = named(&fixture(), "SELECT | FROM orders o", Trigger::Invoked);
+        assert_eq!(rows(&found, "o"), [("별칭 · orders", "o")]);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders")]);
+    }
+
+    #[test]
+    fn search_path_order_and_shadowing() {
+        let mut tree = tree(&["app", "public"], &["app", "public"]);
+        load_relations(&mut tree, "app", &[("orders", RelationKind::Table)]);
+        load_relations(&mut tree, "public", &[("orders", RelationKind::Table)]);
+        load_columns(&mut tree, "app", "orders", &[("app_col", "int4")]);
+        load_columns(&mut tree, "public", "orders", &[("id", "int8")]);
+
+        let found = named(&tree, "SELECT * FROM ord|", Trigger::Typed);
+        assert_eq!(labels(&found), ["orders"]);
+        let found = named(&tree, "SELECT | FROM orders", Trigger::Invoked);
+        assert!(labels(&found).contains(&"app_col"));
+        assert!(!labels(&found).contains(&"id"));
+    }
+
+    #[test]
+    fn missing_names_are_reported() {
+        let mut tree = tree(&["audit", "public"], &["public"]);
+        let public = child(&tree, Parent::Root, "public");
+
+        let found = named(&tree, "SELECT | FROM users", Trigger::Invoked);
+        assert_eq!(found.missing, [Parent::Node(public)]);
+
+        load_relations(&mut tree, "public", &[("users", RelationKind::Table)]);
+        let found = named(&tree, "SELECT | FROM users", Trigger::Invoked);
+        assert_eq!(found.missing, [relation_parent(&tree, "public", "users")]);
+    }
+
+    #[test]
+    fn unloaded_root_is_reported() {
+        let tree = CatalogTree::new();
+        let found = named(&tree, "SELECT * FROM u|", Trigger::Typed);
+        assert_eq!(found.missing, [Parent::Root]);
+    }
+
+    #[test]
+    fn failed_parent_is_not_requested() {
+        let mut tree = tree(&["public"], &["public"]);
+        load_relations(&mut tree, "public", &[("users", RelationKind::Table)]);
+        let users = relation_parent(&tree, "public", "users");
+        let (id, _) = tree.request(users).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Err(QueryError::Cancelled),
+        });
+
+        let found = named(&tree, "SELECT | FROM users", Trigger::Invoked);
+        assert!(found.missing.is_empty());
+        assert!(!labels(&found).contains(&"email"));
+    }
+
+    #[test]
+    fn quoted_names_are_inserted_quoted() {
+        let mut tree = tree(&["Mixed", "public"], &["public"]);
+        load_relations(&mut tree, "Mixed", &[("My Table", RelationKind::Table)]);
+        load_columns(&mut tree, "Mixed", "My Table", &[("한글", "text")]);
+
+        let found = named(&tree, "SELECT * FROM Mi|", Trigger::Typed);
+        assert_eq!(rows(&found, "Mixed"), [("스키마", "\"Mixed\".")]);
+        let found = named(&tree, "SELECT * FROM \"Mixed\".|", Trigger::Typed);
+        assert_eq!(rows(&found, "My Table"), [("테이블", "\"My Table\" m ")]);
+        let found = named(
+            &tree,
+            "SELECT | FROM \"Mixed\".\"My Table\"",
+            Trigger::Invoked,
+        );
+        assert_eq!(rows(&found, "한글"), [("text · My Table", "\"한글\"")]);
+    }
+
+    fn ten_thousand_tables() -> CatalogTree {
+        let names: Vec<String> = (1..=10_000).map(|i| format!("t{i:05}")).collect();
+        let relations: Vec<(&str, RelationKind)> = names
+            .iter()
+            .map(|name| (name.as_str(), RelationKind::Table))
+            .collect();
+        let mut tree = tree(&["public"], &["public"]);
+        load_relations(&mut tree, "public", &relations);
+        tree
+    }
+
+    #[test]
+    fn alias_slot_opens_only_on_request() {
+        let found = named(&fixture(), "SELECT * FROM users u|", Trigger::Typed);
+        assert!(
+            found.items.is_empty(),
+            "별칭을 칠 때는 저절로 띄우지 않는다"
+        );
+        let found = named(&fixture(), "SELECT * FROM users u|", Trigger::Invoked);
+        assert!(labels(&found).contains(&"users"));
+        assert!(labels(&found).contains(&"UNION"));
+    }
+
+    #[test]
+    fn relation_place_is_capped() {
+        let found = named(&ten_thousand_tables(), "SELECT * FROM t|", Trigger::Typed);
+        assert_eq!(found.items.len(), MAX_ITEMS);
+        assert_eq!(found.items[0].label, "t00001");
+    }
+
+    /// 측정용: 관계 1만 개(`t00001`의 열 20개)에서 키 한 번의 후보 만들기 시간.
+    /// `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_suggest_time --nocapture`
+    #[test]
+    #[ignore = "측정용: 관계 1만 개 후보 만들기(release로 돌린다)"]
+    fn ten_thousand_relations_suggest_time() {
+        let mut tree = ten_thousand_tables();
+        let columns: Vec<String> = (1..=20).map(|i| format!("c{i:02}")).collect();
+        let specs: Vec<(&str, &str)> = columns.iter().map(|name| (name.as_str(), "int4")).collect();
+        load_columns(&mut tree, "public", "t00001", &specs);
+
+        for marked in ["SELECT * FROM t|", "SELECT c| FROM t00001"] {
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let found = named(&tree, marked, Trigger::Typed);
+                times.push(start.elapsed());
+                assert!(!found.items.is_empty());
+            }
+            times.sort();
+            println!(
+                "{marked}: 중앙값 {:?}, 최대 {:?}",
+                times[times.len() / 2],
+                times[times.len() - 1]
+            );
+        }
+    }
+}

@@ -14,7 +14,7 @@
 //! - `standard_conforming_strings = off`인 서버. 일반 문자열의 `\'`를 서버와 다르게 읽는다. 판별은
 //!   PostgreSQL 기본값(`on`)을 기준으로 한다.
 
-mod lexer;
+pub(crate) mod lexer;
 
 use std::ops::Range;
 

@@ -52,6 +52,26 @@ pub(crate) async fn schemas(
         .collect()
 }
 
+/// 서버가 이름을 찾는 스키마. `current_schemas(false)`는 `$user`를 풀고 없는 스키마와 암묵적 `pg_catalog`를
+/// 뺀다. 배열 순서가 찾는 순서라 `WITH ORDINALITY`로 순서를 지킨다.
+const SEARCH_PATH_SQL: &str = "SELECT s::text \
+     FROM unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY AS t(s, n) \
+     ORDER BY n";
+
+pub(crate) async fn search_path(
+    client: &Client,
+    cancel: &PgCancelHandle,
+) -> Result<Vec<SchemaInfo>, QueryError> {
+    let rows = query(client, cancel, SEARCH_PATH_SQL, &[]).await?;
+    rows.iter()
+        .map(|row| {
+            Ok(SchemaInfo {
+                name: row.try_get::<_, String>(0).map_err(unexpected)?.into(),
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn relations(
     client: &Client,
     cancel: &PgCancelHandle,

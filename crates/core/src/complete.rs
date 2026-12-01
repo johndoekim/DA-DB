@@ -1,0 +1,194 @@
+//! 에디터 자동완성의 판단 로직. I/O가 없는 순수 함수다.
+//!
+//! 커서 자리의 맥락([`completion_site`]), 무엇을 후보로 낼지(키워드, 별칭), 후보를 거르고 줄 세우는 규칙을 둔다.
+//! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
+
+mod keywords;
+mod site;
+
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use crate::ident::is_quoted_keyword;
+use crate::sql_check::SqlDialect;
+
+/// 커서 자리의 맥락. [`completion_site`]가 돌려준다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSite {
+    /// 바꿀 범위. 커서 바로 앞의 친 단어(`.` 뒤부터)이고 빈 범위일 수 있다. 바이트 범위다.
+    pub typed: Range<usize>,
+    /// 커서 자리의 종류
+    pub place: Place,
+    /// 커서가 있는 문장에 나온 관계. 나온 순서다. 괄호 깊이와 상관없이 모은다.
+    pub relations: Vec<RelationRef>,
+}
+
+/// 커서 자리의 종류.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// 후보를 내지 않는다. 문자열·주석·따옴표 식별자 안이거나 숫자를 치는 중이다.
+    Nothing,
+    /// 관계 이름이 오는 자리(`FROM`, `JOIN`, `UPDATE`, `INTO`, `TABLE`, `FROM` 목록의 쉼표 뒤).
+    Relation(RelationPlace),
+    /// `이름.` 뒤. `path`는 점 앞의 이름(1~2개, 서버가 읽는 이름)이다. `relation`은 그 이름들이 관계 자리에 있을 때 그
+    /// 종류다(`FROM 스키마.`).
+    Member {
+        /// 점 앞의 이름. 앞에서부터다.
+        path: Vec<Box<str>>,
+        /// 이름들이 관계 자리에 있으면 그 종류
+        relation: Option<RelationPlace>,
+    },
+    /// `FROM`·`JOIN` 관계 이름 바로 뒤나 그 뒤의 `AS` 뒤. 별칭을 치는 자리라, 글자를 칠 때 저절로 띄우면 별칭 뒤의
+    /// Enter가 후보를 넣는다(`FROM users u` + Enter → `users users`). 요청할 때(Ctrl+Space)만 [`Place::General`]처럼
+    /// 후보를 낸다.
+    RelationAlias,
+    /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
+    General,
+}
+
+/// 관계 자리의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationPlace {
+    /// 넣을 때 별칭을 붙인다(`FROM`, `JOIN`).
+    WithAlias,
+    /// 별칭을 붙이지 않는다(`UPDATE`, `INTO`, `TABLE`).
+    Plain,
+}
+
+/// 문장에 나온 관계 하나. 이름은 서버가 읽는 이름이다(따옴표 없는 이름은 소문자).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationRef {
+    /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
+    pub schema: Option<Box<str>>,
+    /// 관계 이름
+    pub name: Box<str>,
+    /// 별칭
+    pub alias: Option<Box<str>>,
+}
+
+/// `cursor`(바이트) 자리의 맥락을 판정한다.
+///
+/// 커서 앞의 마지막 `;`와 커서 뒤의 첫 `;` 사이를 커서의 문장으로 본다(문자열·주석 안의 `;`는 세지 않는다). 커서가
+/// 글자 경계가 아니거나 `sql` 밖이면 [`Place::Nothing`]이다.
+#[must_use]
+pub fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> CompletionSite {
+    site::completion_site(sql, cursor, dialect)
+}
+
+/// 관계에 붙일 별칭. 이름을 `_`로 나눈 낱말마다 첫 글자를 소문자로 잇는다(`order_items` → `oi`). 영문이 아닌
+/// 글자는 그대로 쓰고, 비면 `t`다.
+///
+/// `taken`(대소문자 무시)이나 예약어와 겹치면 `2`부터 번호를 붙여 처음 비는 것을 쓴다(`o2`). `taken`에는 문장의
+/// 별칭과 관계 이름을 넣는다.
+#[must_use]
+pub fn suggest_alias(relation: &str, taken: &[&str], dialect: SqlDialect) -> String {
+    let mut base: String = relation
+        .split('_')
+        .filter_map(|part| part.chars().next())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if base.is_empty() {
+        base.push('t');
+    }
+    let free = |alias: &str| {
+        !is_quoted_keyword(alias, dialect)
+            && !taken.iter().any(|name| name.eq_ignore_ascii_case(alias))
+    };
+    if free(&base) {
+        return base;
+    }
+    // `taken`은 유한하고 예약어는 숫자로 끝나지 않으므로 몇 번 안에 빈 별칭이 나온다.
+    let mut number = 2_usize;
+    loop {
+        let alias = format!("{base}{number}");
+        if free(&alias) {
+            return alias;
+        }
+        number += 1;
+    }
+}
+
+/// 친 글자가 후보와 맞는 방식. 앞의 것이 먼저 온다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchRank {
+    /// 후보가 친 글자로 시작한다.
+    Prefix,
+    /// 후보 안에 친 글자가 있다.
+    Contains,
+}
+
+/// 후보의 묶음. 앞의 것이 먼저 온다.
+///
+/// 키워드는 500개 가까이 된다. 이름을 키워드 뒤에 두면 몇 글자 친 열 이름이 키워드에 밀려 메뉴 밖으로 나간다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CandidateGroup {
+    /// 스키마, 관계, 별칭, 열
+    Name,
+    /// SQL 키워드
+    Keyword,
+}
+
+/// 자동완성 후보로 내는 키워드. 대문자이고 바이트 순서로 정렬되어 있다.
+#[must_use]
+pub fn completion_keywords(dialect: SqlDialect) -> &'static [&'static str] {
+    match dialect {
+        SqlDialect::Postgres => keywords::COMPLETION_KEYWORDS,
+    }
+}
+
+/// `typed`가 `label`과 어떻게 맞는지. 맞지 않으면 `None`이다. 빈 `typed`는 모든 후보의 앞과 맞는다.
+///
+/// 대소문자는 ASCII만 무시한다. 한글은 대소문자가 없고, 키를 칠 때마다 후보마다 새 글자를 만들지 않으려는 것이다.
+#[must_use]
+pub fn match_rank(label: &str, typed: &str) -> Option<MatchRank> {
+    let (label, typed) = (label.as_bytes(), typed.as_bytes());
+    if label.len() >= typed.len() && label[..typed.len()].eq_ignore_ascii_case(typed) {
+        return Some(MatchRank::Prefix);
+    }
+    // UTF-8은 글자 중간에서 다른 글자의 시작과 맞을 수 없으므로 바이트로 찾아도 글자 경계에서만 맞는다.
+    let contains = label.len() > typed.len()
+        && label
+            .windows(typed.len())
+            .skip(1)
+            .any(|window| window.eq_ignore_ascii_case(typed));
+    contains.then_some(MatchRank::Contains)
+}
+
+/// `typed`와 맞지 않는 후보를 빼고 줄 세운 뒤 앞에서 `limit`개만 남긴다.
+///
+/// 순서는 맞는 방식([`MatchRank`]), 묶음([`CandidateGroup`]), 글자(ASCII 대소문자 무시)다. 모두 같으면 넣은
+/// 순서를 지킨다. 두 관계의 같은 이름 열처럼 글자가 같은 후보가 문장에 나온 순서대로 남는다.
+pub fn rank_candidates<T>(
+    items: &mut Vec<T>,
+    typed: &str,
+    label: impl Fn(&T) -> &str,
+    group: impl Fn(&T) -> CandidateGroup,
+    limit: usize,
+) {
+    let mut ranked: Vec<(MatchRank, T)> = items
+        .drain(..)
+        .filter_map(|item| match_rank(label(&item), typed).map(|rank| (rank, item)))
+        .collect();
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_a
+            .cmp(rank_b)
+            .then_with(|| group(a).cmp(&group(b)))
+            .then_with(|| cmp_ignore_ascii_case(label(a), label(b)))
+    });
+    items.extend(ranked.into_iter().take(limit).map(|(_, item)| item));
+}
+
+/// 친 단어가 후보와 똑같은지(ASCII 대소문자 무시). 자동으로 띄운 메뉴를 닫는 데 쓴다.
+#[must_use]
+pub fn is_exact_match(label: &str, typed: &str) -> bool {
+    label.eq_ignore_ascii_case(typed)
+}
+
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests;

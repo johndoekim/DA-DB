@@ -145,6 +145,10 @@ impl Connection for PgConnection {
     ) -> Result<Vec<ColumnMeta>, QueryError> {
         catalog::columns(&self.client, &self.cancel, schema, relation).await
     }
+
+    async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
+        catalog::search_path(&self.client, &self.cancel).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

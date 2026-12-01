@@ -676,6 +676,10 @@ impl MainView {
             ),
         };
         let catalog = self.catalog.clone();
+        self.editor.update(cx, |editor, cx| match catalog.clone() {
+            Some(catalog) => editor.set_catalog(catalog, window, cx),
+            None => editor.clear_catalog(cx),
+        });
         self.panel.update(cx, |panel, cx| {
             panel.set_status(status, active, cx);
             panel.set_catalog(catalog, cx);
@@ -775,6 +779,7 @@ impl MainView {
         self.events = None;
         self.session = None;
         self.catalog = None;
+        self.editor.update(cx, SqlEditor::clear_catalog);
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
         self.results.update(cx, ResultPanel::detach_session);
         self.panel.update(cx, |panel, cx| {
@@ -5446,5 +5451,275 @@ mod tests {
         let_settle(cx);
 
         assert!(state.executed.lock().unwrap().is_empty());
+    }
+
+    // ---- 자동완성의 이름 후보(Task #25 3단계)
+
+    /// 에디터 글을 `text`로 바꾸고 커서를 `cursor`(바이트)에 둔 뒤 에디터에 포커스를 준다.
+    fn edit_sql(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        text: &str,
+        cursor: usize,
+    ) {
+        let editor = cx.update(|cx| view.read(cx).editor.clone());
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_text(text, cursor, window, cx);
+                editor.focus(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 에디터에 글자를 친다(영문 키처럼).
+    fn type_keys(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+        cx.update_window(handle, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn put_cursor(cx: &mut TestAppContext, view: &Entity<MainView>, cursor: usize) {
+        let editor = cx.update(|cx| view.read(cx).editor.clone());
+        editor.update(cx, |editor, cx| editor.set_cursor(cursor, cx));
+        cx.run_until_parked();
+    }
+
+    fn menu(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
+        cx.update(|cx| view.read(cx).editor.read(cx).menu_labels(cx))
+    }
+
+    fn has(labels: &[String], label: &str) -> bool {
+        labels.iter().any(|shown| shown == label)
+    }
+
+    /// 연결하고 스키마 목록까지 불러온 상태.
+    fn connected_with_tree(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
+        let (handle, view, state, fixture) = connected(cx);
+        wait_tree(cx, handle, &view);
+        (handle, view, state, fixture)
+    }
+
+    #[gpui_kit::test]
+    fn completion_offers_columns_after_connect(cx: &mut TestAppContext) {
+        let (handle, view, _state, _fx) = connected_with_tree(cx);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+
+        type_keys(cx, handle, "e");
+
+        settle(cx, |cx| has(&menu(cx, &view), "email"));
+    }
+
+    #[gpui_kit::test]
+    fn late_names_refill_open_menu(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(500);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+
+        type_keys(cx, handle, "n");
+        let first = menu(cx, &view);
+        assert!(has(&first, "NOT"), "키워드는 바로 보인다: {first:?}");
+        assert!(!has(&first, "note"));
+
+        settle(cx, |cx| has(&menu(cx, &view), "note"));
+        assert_eq!(calls(&state, "columns:public.users"), 1);
+    }
+
+    #[gpui_kit::test]
+    fn closed_menu_does_not_open_late(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(1500);
+        edit_sql(cx, handle, &view, "SELECT u. FROM users u", 9);
+
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu(cx, &view).is_empty());
+
+        let public = tree_node(cx, &view, &["public"]);
+        settle(cx, |cx| child_count(cx, &view, public) == 3);
+        let_settle(cx);
+        assert!(
+            menu(cx, &view).is_empty(),
+            "1초가 지나 온 이름으로 열지 않는다"
+        );
+        assert_eq!(calls(&state, "columns:public.users"), 0);
+    }
+
+    #[gpui_kit::test]
+    fn member_menu_opens_when_names_arrive_in_time(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(250);
+        edit_sql(cx, handle, &view, "SELECT u FROM users u", 8);
+
+        type_keys(cx, handle, ".");
+        assert!(menu(cx, &view).is_empty());
+
+        settle(cx, |cx| menu(cx, &view) == ["email", "id", "note"]);
+    }
+
+    #[gpui_kit::test]
+    fn superseded_request_withdraws_interest(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::MAX;
+        let sql = "SELECT  FROM users;\n";
+        edit_sql(cx, handle, &view, sql, 7);
+        type_keys(cx, handle, "e");
+        settle(cx, |_| calls(&state, "relations:public") == 1);
+
+        put_cursor(cx, &view, sql.len() + 1);
+        type_keys(cx, handle, "x");
+
+        settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
+        assert_eq!(calls(&state, "relations:public"), 1);
+    }
+
+    #[gpui_kit::test]
+    fn tree_view_keeps_load_after_completion_withdraws(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::MAX;
+        let public = tree_node(cx, &view, &["public"]);
+        toggle(cx, handle, public);
+        let sql = "SELECT  FROM users;\n";
+        edit_sql(cx, handle, &view, sql, 7);
+        type_keys(cx, handle, "e");
+
+        put_cursor(cx, &view, sql.len() + 1);
+        type_keys(cx, handle, "x");
+
+        let_settle(cx);
+        // 트리가 펼친 자리는 자동완성이 관심을 거둬도 계속 불러온다(취소되지 않고 불러오는 중이다). 늦게 끝나는
+        // 때를 기다리면 자동완성이 그사이 다음 자리(열)를 요청했다 거두는 정상 취소가 섞이므로, 끝나지 않게 둔다.
+        assert_eq!(state.catalog_cancels.load(Ordering::SeqCst), 0);
+        let model = catalog(cx, &view).unwrap();
+        let loading = cx.update(|cx| {
+            matches!(
+                model.read(cx).tree().state(Parent::Node(NodeId(public))),
+                LoadState::Loading(_)
+            )
+        });
+        assert!(loading, "트리의 불러오기가 이어져야 한다");
+    }
+
+    #[gpui_kit::test]
+    fn keywords_only_when_catalog_unavailable(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        state.refuse_catalog.store(true, Ordering::SeqCst);
+        connect_with(cx, handle, &view, &state, "pw");
+        settle(cx, |cx| tree_unavailable(cx, &view).is_some());
+        let sql = "SELECT * FROM ";
+        edit_sql(cx, handle, &view, sql, sql.len());
+
+        type_keys(cx, handle, "u");
+
+        let shown = menu(cx, &view);
+        assert!(has(&shown, "UNION"), "{shown:?}");
+        assert!(!has(&shown, "users"));
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_falls_back_to_keywords(cx: &mut TestAppContext) {
+        let (handle, view, _state, _fx) = connected_with_tree(cx);
+        select(cx, handle, 0);
+        click(cx, handle, "conn-delete");
+        settle(cx, |cx| exists(cx, handle, "conn-delete-confirm"));
+        click(cx, handle, "conn-delete-confirm");
+        wait_saved(cx, &view);
+        let sql = "SELECT * FROM ";
+        edit_sql(cx, handle, &view, sql, sql.len());
+
+        type_keys(cx, handle, "u");
+
+        let shown = menu(cx, &view);
+        assert!(has(&shown, "UNION"), "{shown:?}");
+        assert!(!has(&shown, "users"));
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_switches_catalog(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        let mut catalog = FakeCatalog::default();
+        catalog.set_relations("public", &[("zeta", dadb_core::RelationKind::Table)]);
+        set_catalog(&state, catalog);
+
+        connect_with(cx, handle, &view, &state, "pw");
+        wait_tree(cx, handle, &view);
+        let sql = "SELECT * FROM ";
+        edit_sql(cx, handle, &view, sql, sql.len());
+        type_keys(cx, handle, "z");
+
+        settle(cx, |cx| has(&menu(cx, &view), "zeta"));
+    }
+
+    // ---- 최종 검토에서 찾은 것(Task #25)
+
+    /// 실제 시간으로 `limit` 동안 GPUI 작업을 돌린다. 늦은 응답이 오고도 남을 만큼 기다린 뒤 상태를 볼 때 쓴다.
+    fn run_for(cx: &mut TestAppContext, limit: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn typing_on_while_loading_keeps_the_load(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(400);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "e");
+        settle(cx, |_| calls(&state, "relations:public") == 1);
+
+        type_keys(cx, handle, "m");
+        type_keys(cx, handle, "a");
+
+        settle(cx, |cx| has(&menu(cx, &view), "email"));
+        assert_eq!(state.catalog_cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(calls(&state, "relations:public"), 1);
+    }
+
+    #[gpui_kit::test]
+    fn escape_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "n");
+        assert!(!menu(cx, &view).is_empty());
+
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu(cx, &view).is_empty());
+
+        run_for(cx, Duration::from_millis(900));
+        assert!(
+            menu(cx, &view).is_empty(),
+            "닫은 메뉴는 이름이 와도 다시 열지 않는다"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
+        edit_sql(cx, handle, &view, "SELECT u. FROM users u", 9);
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu(cx, &view).is_empty());
+
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
+            .unwrap();
+
+        run_for(cx, Duration::from_millis(900));
+        assert!(
+            menu(cx, &view).is_empty(),
+            "실행한 뒤 늦게 온 이름으로 메뉴를 열지 않는다"
+        );
     }
 }

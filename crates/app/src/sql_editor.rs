@@ -1,11 +1,45 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use dadb_core::{SqlDialect, insert_after_statement};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, IntoElement,
-    Render, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
+    Styled as _, Subscription, Window, div, px,
 };
+
+use crate::catalog_model::CatalogModel;
+use crate::completion::SqlCompletion;
+use crate::completion_items::{Trigger, highlight_typed};
+
+/// 자동완성 메뉴의 최대 너비. GPUI Kit 기본값(320px)은 긴 이름과 설명 글자(`timestamp with time zone · 테이블
+/// 이름`)를 자른다.
+pub const MENU_MAX_WIDTH: Pixels = px(480.);
+
+gpui_kit::actions!(
+    sql_editor,
+    [
+        /// 자동완성 메뉴를 띄운다(Ctrl+Space). 후보가 하나면 바로 넣는다.
+        TriggerCompletion,
+        /// 메뉴가 열려 있으면 고른 후보를 넣는다(Tab). 닫혀 있으면 들여쓰기로 넘긴다.
+        AcceptCompletion
+    ]
+);
+
+/// 자동완성 단축키가 듣는 키 문맥. GPUI Kit 에디터 입력란의 문맥이고, 앱에서 에디터 모드 입력란은 SQL 에디터뿐이다.
+const KEY_CONTEXT: &str = "Input && mode == editor";
+
+// DBeaver와 같은 키다. macOS도 Ctrl+Space다(Cmd+Space는 Spotlight).
+const TRIGGER_KEY: &str = "ctrl-space";
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
+        // GPUI Kit의 `tab`(들여쓰기)보다 나중에 묶어 먼저 받는다. 메뉴가 닫혀 있으면 넘겨 들여쓰기가 된다.
+        KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
+    ]);
+}
 
 /// 안내 문구. 한글로 두어 입력하기 전에도 한글 글꼴이 제대로 그려지는지 보이게 한다.
 const PLACEHOLDER: &str = "여기에 SQL을 입력한다";
@@ -16,6 +50,9 @@ pub struct RunRequested;
 /// SQL 문법 강조가 켜진 코드 에디터.
 pub struct SqlEditor {
     state: Entity<EditorState>,
+    completion: Rc<SqlCompletion>,
+    /// 지금 연결의 스키마 트리를 지켜본다. 불러오기가 끝나면 자동완성 메뉴를 다시 채운다.
+    catalog_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -23,25 +60,116 @@ impl EventEmitter<RunRequested> for SqlEditor {}
 
 impl SqlEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        bind_keys(cx);
+        let completion = Rc::new(SqlCompletion::new());
         let state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .placeholder(PLACEHOLDER)
+                .placeholder(PLACEHOLDER);
+            let lsp = state.lsp_mut();
+            lsp.completion_provider = Some(completion.clone());
+            lsp.set_completion_highlighter(Rc::new(highlight_typed));
+            lsp.completion_menu.max_width = MENU_MAX_WIDTH;
+            state
         });
-        // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다.
-        let run = cx.subscribe(&state, |_, _, event: &InputEvent, cx| {
+        // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다. 자동완성 메뉴는
+        // Ctrl+Enter를 받지 않고 넘기므로, 열린 메뉴를 닫고 실행한다.
+        // 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
+        let run = cx.subscribe(&state, |editor, state, event: &InputEvent, cx| {
             if let InputEvent::PressEnter {
                 secondary: true, ..
             } = event
             {
+                state.update(cx, EditorState::dismiss_completion_overlay);
+                editor.completion.abandon(cx);
                 cx.emit(RunRequested);
             }
         });
+        // GPUI Kit은 한글 조합 중에도 열린 메뉴를 닫지 않는다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로,
+        // 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다. 조합이 시작되면 닫는다.
+        let composing = cx.observe_in(&state, window, |_, state, window, cx| {
+            state.update(cx, |state, cx| {
+                if state.completion_menu_state().open
+                    && state.marked_text_range(window, cx).is_some()
+                {
+                    state.dismiss_completion_overlay(cx);
+                }
+            });
+        });
         Self {
             state,
-            _subscriptions: vec![run],
+            completion,
+            catalog_watch: None,
+            _subscriptions: vec![run, composing],
         }
+    }
+
+    /// 연결의 스키마 트리로 자동완성 이름을 낸다. 트리가 바뀌면(불러오기가 끝나면) 기다리던 메뉴를 다시 채운다.
+    pub fn set_catalog(
+        &mut self,
+        catalog: Entity<CatalogModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let watch = cx.observe_in(&catalog, window, |editor, _, window, cx| {
+            editor.completion.refill(&editor.state, window, cx);
+        });
+        self.completion.set_catalog(Some(catalog), cx);
+        self.catalog_watch = Some(watch);
+    }
+
+    /// 연결이 없다. 자동완성은 키워드만 낸다.
+    pub fn clear_catalog(&mut self, cx: &mut Context<Self>) {
+        self.completion.set_catalog(None, cx);
+        self.catalog_watch = None;
+    }
+
+    /// Tab. 메뉴가 열려 있으면 Enter처럼 후보를 넣고 키를 여기서 멈춘다(메뉴가 키를 넘기도록 표시해 두어
+    /// 멈추지 않으면 들여쓰기까지 된다). 닫혀 있으면 넘겨 GPUI Kit의 들여쓰기가 받는다.
+    fn accept_completion(
+        &mut self,
+        _: &AcceptCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let accepted = self.state.update(cx, |state, cx| {
+            let enter = Enter {
+                secondary: false,
+                shift: false,
+            };
+            state.route_overlay_action(Box::new(enter), window, cx)
+        });
+        if accepted {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Ctrl+Space. 이미 있는 후보가 하나뿐이면 메뉴 없이 바로 넣는다(DBeaver와 같다). 아니면 메뉴를 띄운다.
+    /// 한글을 조합하는 중이면 하지 않는다(GPUI Kit `show_completions`와 같다).
+    fn trigger_completion(
+        &mut self,
+        _: &TriggerCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let completion = self.completion.clone();
+        self.state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return;
+            }
+            let suggestions =
+                completion.suggest_now(state.text(), state.cursor(), Trigger::Invoked, cx);
+            if let [item] = suggestions.items.as_slice()
+                && suggestions.missing.is_empty()
+            {
+                state.insert_completion(item, suggestions.typed.clone(), window, cx);
+            } else {
+                state.show_completions(window, cx);
+            }
+        });
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -123,6 +251,33 @@ impl SqlEditor {
         let position = self.state.read(cx).cursor_position();
         (position.line, position.character)
     }
+
+    /// 글을 `text`로 바꾸고 커서를 `cursor`(바이트)에 둔다.
+    #[cfg(test)]
+    pub fn set_text(&self, text: &str, cursor: usize, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.set_value(text.to_owned(), window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    }
+
+    /// 커서를 `cursor`(바이트)로 옮긴다.
+    #[cfg(test)]
+    pub fn set_cursor(&self, cursor: usize, cx: &mut App) {
+        self.state
+            .update(cx, |state, cx| state.set_selected_range(cursor..cursor, cx));
+    }
+
+    /// 열린 자동완성 메뉴의 후보 글자. 닫혀 있으면 빈 목록이다.
+    #[cfg(test)]
+    pub fn menu_labels(&self, cx: &App) -> Vec<String> {
+        let menu = self.state.read(cx).completion_menu_state();
+        if menu.open {
+            menu.items.iter().map(|item| item.label.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// 조합 중인 글자가 있으면 그대로 확정한다.
@@ -133,10 +288,21 @@ fn commit_composition(state: &mut EditorState, window: &mut Window, cx: &mut Con
 }
 
 impl Render for SqlEditor {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Editor::new(&self.state)
-            .aria_label("SQL 에디터")
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("SqlEditor")
             .size_full()
+            .on_action(cx.listener(Self::accept_completion))
+            .on_action(cx.listener(Self::trigger_completion))
+            // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
+            .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
+                editor.completion.abandon(cx);
+            }))
+            .child(
+                Editor::new(&self.state)
+                    .aria_label("SQL 에디터")
+                    .size_full(),
+            )
     }
 }
 
@@ -289,6 +455,267 @@ mod tests {
         let expected = "SELECT 1;\nSELECT * FROM public.users LIMIT 200;";
         assert_eq!(editor.text(cx), expected);
         assert_eq!(editor.cursor_offset(cx), expected.len());
+    }
+
+    // ---- 자동완성. 처음 다섯은 GPUI Kit 메뉴에 대한 가정이다(구현계획서 1단계 1번).
+
+    impl Harness {
+        fn focus(&self, cx: &mut TestAppContext) {
+            cx.update_window(self.handle, |_, window, cx| {
+                self.view.update(cx, |editor, cx| editor.focus(window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// 글자마다 IME 없이 넣는다(영문 키를 칠 때처럼).
+        fn type_text(&self, text: &str, cx: &mut TestAppContext) {
+            for ch in text.chars() {
+                self.commit(&ch.to_string(), cx);
+                cx.run_until_parked();
+            }
+        }
+
+        /// 키를 누른다(공백으로 나눈 여러 키). GPUI Kit의 `press`를 쓴다. `simulate_keystrokes`는 Enter·Tab을
+        /// 처리한 뒤에도 흉내 낸 IME 글자(`\n`, `\t`)를 다시 넣는데, 실제 플랫폼은 그러지 않는다.
+        fn keys(&self, keys: &str, cx: &mut TestAppContext) {
+            for key in keys.split(' ') {
+                cx.update_window(self.handle, |_, window, cx| window.press(key, cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+        }
+
+        fn menu_open(&self, cx: &mut TestAppContext) -> bool {
+            cx.update(|cx| self.state.read(cx).completion_menu_state().open)
+        }
+
+        fn menu_labels(&self, cx: &mut TestAppContext) -> Vec<String> {
+            cx.update(|cx| {
+                let menu = self.state.read(cx).completion_menu_state();
+                if menu.open {
+                    menu.items.iter().map(|item| item.label.clone()).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+        }
+
+        /// `RunRequested`를 센다.
+        fn count_runs(&self, cx: &mut TestAppContext) -> std::rc::Rc<std::cell::Cell<usize>> {
+            let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counter = runs.clone();
+            cx.update(|cx| {
+                cx.subscribe(&self.view, move |_, _: &super::RunRequested, _| {
+                    counter.set(counter.get() + 1);
+                })
+                .detach();
+            });
+            runs
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_accepts_only_when_menu_open(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        editor.keys("tab", cx);
+        assert_eq!(editor.text(cx), "SELECT ");
+        assert!(!editor.menu_open(cx));
+
+        editor.set("", 0..0, cx);
+        editor.keys("tab", cx);
+        let indented = editor.text(cx);
+        assert!(!indented.is_empty() && indented.chars().all(char::is_whitespace));
+    }
+
+    #[gpui_kit::test]
+    fn space_closes_menu(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        editor.type_text(" ", cx);
+
+        assert!(!editor.menu_open(cx));
+        assert_eq!(editor.text(cx), "sel ");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_with_menu_open_runs_and_closes(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        let runs = editor.count_runs(cx);
+
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        editor.keys("ctrl-enter", cx);
+
+        assert_eq!(runs.get(), 1);
+        assert!(!editor.menu_open(cx));
+        assert_eq!(editor.text(cx), "sel");
+    }
+
+    #[gpui_kit::test]
+    fn composition_closes_open_menu(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        editor.compose("ㅎ", cx);
+        cx.run_until_parked();
+        assert!(!editor.menu_open(cx));
+
+        editor.commit("한", cx);
+        cx.run_until_parked();
+        editor.keys("enter", cx);
+        assert_eq!(editor.text(cx), "sel한\n");
+    }
+
+    #[gpui_kit::test]
+    fn refilled_menu_accepts_new_item(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        cx.update(|cx| {
+            editor.state.update(cx, |state, cx| {
+                let item = lsp_types::CompletionItem {
+                    label: "SELECTED".to_owned(),
+                    text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                        range: lsp_types::Range {
+                            start: lsp_types::Position::new(0, 0),
+                            end: lsp_types::Position::new(0, 3),
+                        },
+                        new_text: "SELECTED ".to_owned(),
+                    })),
+                    ..Default::default()
+                };
+                state.present_completion_items(0, "sel", vec![item], cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(editor.menu_labels(cx), ["SELECTED"]);
+        editor.keys("enter", cx);
+
+        assert_eq!(editor.text(cx), "SELECTED ");
+    }
+
+    #[gpui_kit::test]
+    fn typing_letters_opens_filtered_menu(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("s", cx);
+        assert!(editor.menu_open(cx));
+        editor.type_text("el", cx);
+
+        let labels = editor.menu_labels(cx);
+        assert_eq!(labels[0], "SELECT");
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.to_ascii_lowercase().contains("sel"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_accepts_candidate(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        editor.keys("enter", cx);
+
+        assert_eq!(editor.text(cx), "SELECT ");
+        assert!(!editor.menu_open(cx));
+    }
+
+    #[gpui_kit::test]
+    fn exact_word_closes_menu_and_enter_breaks_line(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("fro", cx);
+        assert!(editor.menu_open(cx));
+        editor.type_text("m", cx);
+        assert!(!editor.menu_open(cx));
+        editor.keys("enter", cx);
+
+        assert_eq!(editor.text(cx), "from\n");
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_menu_only(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        editor.type_text("sel", cx);
+        editor.keys("escape", cx);
+
+        assert!(!editor.menu_open(cx));
+        assert_eq!(editor.text(cx), "sel");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_space_opens_menu_without_typing(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.set("SELECT * ", 9..9, cx);
+        editor.focus(cx);
+
+        editor.keys("ctrl-space", cx);
+
+        assert!(editor.menu_labels(cx).iter().any(|label| label == "FROM"));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_space_inserts_single_candidate(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.set("selec", 5..5, cx);
+        editor.focus(cx);
+
+        editor.keys("ctrl-space", cx);
+
+        assert_eq!(editor.text(cx), "SELECT ");
+        assert!(!editor.menu_open(cx));
+    }
+
+    #[gpui_kit::test]
+    fn alias_then_enter_breaks_line(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        let sql = "SELECT * FROM users ";
+        editor.set(sql, sql.len()..sql.len(), cx);
+        editor.focus(cx);
+
+        editor.type_text("u", cx);
+        assert!(
+            !editor.menu_open(cx),
+            "별칭 자리에서는 저절로 띄우지 않는다"
+        );
+        editor.keys("enter", cx);
+
+        assert_eq!(editor.text(cx), "SELECT * FROM users u\n");
+    }
+
+    #[gpui_kit::test]
+    fn hangul_does_not_open_menu(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+
+        for jamo in ["ㅎ", "하", "한"] {
+            editor.compose(jamo, cx);
+        }
+        editor.commit("한", cx);
+        cx.run_until_parked();
+
+        assert!(!editor.menu_open(cx));
+        assert_eq!(editor.text(cx), "한");
     }
 
     /// Microsoft IME로 "한글 "을 칠 때 에디터가 받는 호출 순서를 흉내 낸다.

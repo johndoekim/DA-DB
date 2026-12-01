@@ -5,6 +5,8 @@ mod cancel_probe;
 mod catalog_model;
 mod catalog_session;
 mod catalog_tree;
+mod completion;
+mod completion_items;
 mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
