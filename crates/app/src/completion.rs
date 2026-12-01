@@ -1,36 +1,186 @@
 //! 에디터의 자동완성 공급자. GPUI Kit 에디터가 글자를 칠 때와 Ctrl+Space를 누를 때 부른다.
 //!
-//! 후보는 [`suggest`]가 만든다. 여기서는 GPUI Kit의 `CompletionProvider` 모양에 맞춰 넘긴다.
+//! 후보는 [`suggest`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
+//! 저장소의 불러오기로 요청한다(관심은 자동완성 몫으로 센다). 메뉴는 불러오기를 기다리지 않는다. 지금 있는
+//! 후보로 바로 보이고, 기다리던 자리가 오면 글과 커서가 그대로일 때 다시 채운다([`SqlCompletion::refill`]).
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use dadb_core::SqlDialect;
-use gpui_kit::component::input::{CompletionProvider, Rope};
-use gpui_kit::{App, Task, Window};
+use gpui_kit::component::input::{CompletionProvider, EditorState, Rope};
+use gpui_kit::{App, Entity, EntityInputHandler as _, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
+use crate::catalog_model::{CatalogModel, CatalogStatus};
+use crate::catalog_tree::{LoadState, Parent};
 use crate::completion_items::{Suggestions, Trigger, suggest};
+
+/// 닫혀 있던 메뉴를 늦게 온 이름으로 여는 한도. 그보다 늦으면 열지 않는다. 사용자가 그사이 줄을 바꾸려고 친
+/// Enter를 늦게 뜬 메뉴가 가로채지 않게 하려는 것이다. 이미 열린 메뉴는 늦어도 채운다.
+pub const LATE_OPEN_LIMIT: Duration = Duration::from_secs(1);
 
 /// SQL 에디터의 자동완성 공급자.
 #[derive(Default)]
-pub struct SqlCompletion;
+pub struct SqlCompletion {
+    state: RefCell<CompletionState>,
+}
+
+#[derive(Default)]
+struct CompletionState {
+    /// 지금 연결의 스키마 트리. 연결이 없으면 `None`이고 키워드만 낸다.
+    catalog: Option<Entity<CatalogModel>>,
+    /// 이름을 기다리는 요청.
+    pending: Option<Pending>,
+}
+
+/// 불러오기를 기다리는 자동완성 요청 하나.
+struct Pending {
+    /// 요청할 때의 글과 커서. 다시 채울 때 그대로인지 본다.
+    text: Rope,
+    cursor: usize,
+    trigger: Trigger,
+    /// 자동완성이 관심을 더한 자리. 끝나거나 요청이 바뀌면 거둔다.
+    waiting: Vec<Parent>,
+    started: Instant,
+}
 
 impl SqlCompletion {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// 연결의 스키마 트리를 바꾼다(연결하거나 끊을 때). 옛 트리에 더한 관심은 거둔다.
+    pub fn set_catalog(&self, catalog: Option<Entity<CatalogModel>>, cx: &mut App) {
+        let (old, pending) = {
+            let mut state = self.state.borrow_mut();
+            (
+                std::mem::replace(&mut state.catalog, catalog),
+                state.pending.take(),
+            )
+        };
+        if let (Some(old), Some(pending)) = (old, pending) {
+            withdraw(&old, &pending.waiting, cx);
+        }
     }
 
     /// 지금 있는 후보. 불러오기를 요청하지 않는다(Ctrl+Space에서 후보가 하나인지 볼 때 쓴다).
-    #[expect(
-        clippy::unused_self,
-        reason = "연결의 스키마 트리를 이 공급자가 들게 되면(구현계획서 3단계) 그것을 읽는다"
-    )]
     pub fn suggest_now(
         &self,
         text: &Rope,
         cursor: usize,
         trigger: Trigger,
-        _cx: &App,
+        cx: &App,
     ) -> Suggestions {
-        suggest(text, cursor, trigger, None, SqlDialect::Postgres)
+        let catalog = self.state.borrow().catalog.clone();
+        suggest_with(catalog.as_ref(), text, cursor, trigger, cx)
+    }
+
+    /// 스키마 트리가 바뀌었을 때 부른다. 기다리던 자리가 오면 후보를 다시 만들어 메뉴를 채운다.
+    ///
+    /// 글이나 커서가 요청 때와 다르면 기다리기를 버린다. 메뉴가 열려 있으면 늘 채우고, 닫혀 있으면 요청한 지
+    /// [`LATE_OPEN_LIMIT`] 안일 때만 연다. 에디터에 포커스가 없거나 한글을 조합하는 중이면 보이지 않는다.
+    pub fn refill(&self, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+        let (catalog, pending) = {
+            let mut state = self.state.borrow_mut();
+            (state.catalog.clone(), state.pending.take())
+        };
+        let (Some(catalog), Some(mut pending)) = (catalog, pending) else {
+            return;
+        };
+
+        let (unchanged, open, can_show) = editor.update(cx, |state, cx| {
+            let unchanged = state.text() == &pending.text && state.cursor() == pending.cursor;
+            let can_show = gpui_kit::Focusable::focus_handle(&*state, cx).is_focused(window)
+                && state.marked_text_range(window, cx).is_none();
+            (unchanged, state.completion_menu_state().open, can_show)
+        });
+        if !unchanged {
+            withdraw(&catalog, &pending.waiting, cx);
+            return;
+        }
+
+        let (finished, in_flight): (Vec<Parent>, Vec<Parent>) = {
+            let tree = catalog.read(cx).tree();
+            pending
+                .waiting
+                .iter()
+                .partition(|parent| !is_loading(tree.state(**parent)))
+        };
+        if finished.is_empty() {
+            self.state.borrow_mut().pending = Some(pending);
+            return;
+        }
+        withdraw(&catalog, &finished, cx);
+        pending.waiting = in_flight;
+
+        if !open && pending.started.elapsed() > LATE_OPEN_LIMIT {
+            withdraw(&catalog, &pending.waiting, cx);
+            return;
+        }
+        let suggestions = suggest_with(
+            Some(&catalog),
+            &pending.text,
+            pending.cursor,
+            pending.trigger,
+            cx,
+        );
+        let fresh: Vec<Parent> = suggestions
+            .missing
+            .iter()
+            .copied()
+            .filter(|parent| !pending.waiting.contains(parent))
+            .collect();
+        request(&catalog, &fresh, cx);
+        pending.waiting.extend(fresh);
+
+        if can_show {
+            let typed = suggestions.typed.clone();
+            let query = pending.text.slice(typed.clone()).to_string();
+            editor.update(cx, |state, cx| {
+                let menu = state.completion_menu_state();
+                let (start, query) = match menu.trigger_start_offset {
+                    Some(start) => (start, menu.query.clone()),
+                    None => (typed.start, query),
+                };
+                state.present_completion_items(start, query, suggestions.items, cx);
+            });
+        }
+        if !pending.waiting.is_empty() {
+            self.state.borrow_mut().pending = Some(pending);
+        }
+    }
+
+    /// 새 요청. 앞 요청이 기다리던 자리의 관심을 거두고, 이번에 없는 자리를 요청한다.
+    fn start_waiting(
+        &self,
+        text: &Rope,
+        cursor: usize,
+        trigger: Trigger,
+        missing: &[Parent],
+        cx: &mut App,
+    ) {
+        let (catalog, previous) = {
+            let mut state = self.state.borrow_mut();
+            (state.catalog.clone(), state.pending.take())
+        };
+        let Some(catalog) = catalog else {
+            return;
+        };
+        if let Some(previous) = previous {
+            withdraw(&catalog, &previous.waiting, cx);
+        }
+        if missing.is_empty() {
+            return;
+        }
+        request(&catalog, missing, cx);
+        self.state.borrow_mut().pending = Some(Pending {
+            text: text.clone(),
+            cursor,
+            trigger,
+            waiting: missing.to_vec(),
+            started: Instant::now(),
+        });
     }
 }
 
@@ -49,6 +199,7 @@ impl CompletionProvider for SqlCompletion {
             Trigger::Typed
         };
         let suggestions = self.suggest_now(text, offset, trigger, cx);
+        self.start_waiting(text, offset, trigger, &suggestions.missing, cx);
         Task::ready(Ok(CompletionResponse::Array(suggestions.items)))
     }
 
@@ -62,4 +213,49 @@ impl CompletionProvider for SqlCompletion {
             (Some(c), None) if c.is_ascii_alphanumeric() || c == '_' || c == '.'
         )
     }
+}
+
+/// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다.
+fn suggest_with(
+    catalog: Option<&Entity<CatalogModel>>,
+    text: &Rope,
+    cursor: usize,
+    trigger: Trigger,
+    cx: &App,
+) -> Suggestions {
+    let Some(model) = catalog.map(|catalog| catalog.read(cx)) else {
+        return suggest(text, cursor, trigger, None, SqlDialect::Postgres);
+    };
+    let names = match model.status() {
+        CatalogStatus::Open | CatalogStatus::Connecting => Some(model.tree()),
+        CatalogStatus::Unavailable(_) | CatalogStatus::Lost(_) => None,
+    };
+    suggest(text, cursor, trigger, names, model.dialect())
+}
+
+/// 아직 오지 않은 자리. 새로고침 중인 자리는 이미 자식이 있어 후보를 냈지만, 새 자식이 오면 다시 채운다.
+fn is_loading(state: &LoadState) -> bool {
+    matches!(state, LoadState::Loading(_) | LoadState::Refreshing(_))
+}
+
+fn request(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
+    if parents.is_empty() {
+        return;
+    }
+    catalog.update(cx, |model, cx| {
+        for parent in parents {
+            model.request(*parent, cx);
+        }
+    });
+}
+
+fn withdraw(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
+    if parents.is_empty() {
+        return;
+    }
+    catalog.update(cx, |model, cx| {
+        for parent in parents {
+            model.withdraw(*parent, cx);
+        }
+    });
 }

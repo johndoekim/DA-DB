@@ -56,10 +56,12 @@ pub struct FakeCatalog {
     pub relations: HashMap<String, Vec<RelationInfo>>,
     /// (스키마, 관계) → 열들
     pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
+    /// `search_path` 조회의 결과
+    pub search_path: Vec<SchemaInfo>,
 }
 
 impl FakeCatalog {
-    /// 스키마 이름들로 만든다. 관계와 열은 비어 있다.
+    /// 스키마 이름들로 만든다. 관계와 열은 비어 있고 `search_path`는 `public` 하나다.
     pub fn with_schemas(names: &[&str]) -> Self {
         Self {
             schemas: names
@@ -70,6 +72,9 @@ impl FakeCatalog {
                 .collect(),
             relations: HashMap::new(),
             columns: HashMap::new(),
+            search_path: vec![SchemaInfo {
+                name: "public".into(),
+            }],
         }
     }
 
@@ -406,6 +411,11 @@ impl Connection for FakeConnection {
             .get(&(schema.to_owned(), relation.to_owned()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
+        self.catalog_call("search_path".to_owned()).await?;
+        Ok(self.catalog().search_path.clone())
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
@@ -761,5 +771,23 @@ mod tests {
                 "relations:broken"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fake_search_path_returns_fixture() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        let path: Vec<String> = conn
+            .search_path()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|schema| schema.name.into())
+            .collect();
+
+        assert_eq!(path, ["public"]);
+        assert_eq!(*state.catalog_calls.lock().unwrap(), ["search_path"]);
     }
 }

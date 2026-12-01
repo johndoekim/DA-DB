@@ -254,3 +254,33 @@ async fn completion_keywords_cover_server() {
         "자동완성 키워드 목록에 서버 키워드가 빠졌다: {missing:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_path_defaults_to_public() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let path = names(&conn.search_path().await.unwrap(), |schema| &schema.name);
+
+    assert_eq!(path, ["public"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_path_follows_set_and_skips_missing() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute("CREATE SCHEMA app")
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    drop(
+        conn.execute("SET search_path = app, nope, public")
+            .await
+            .unwrap(),
+    );
+
+    let path = names(&conn.search_path().await.unwrap(), |schema| &schema.name);
+
+    assert_eq!(path, ["app", "public"]);
+}

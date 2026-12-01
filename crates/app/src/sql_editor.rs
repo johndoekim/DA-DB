@@ -9,6 +9,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 
+use crate::catalog_model::CatalogModel;
 use crate::completion::SqlCompletion;
 use crate::completion_items::{Trigger, highlight_typed};
 
@@ -50,6 +51,8 @@ pub struct RunRequested;
 pub struct SqlEditor {
     state: Entity<EditorState>,
     completion: Rc<SqlCompletion>,
+    /// 지금 연결의 스키마 트리를 지켜본다. 불러오기가 끝나면 자동완성 메뉴를 다시 채운다.
+    catalog_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,8 +98,29 @@ impl SqlEditor {
         Self {
             state,
             completion,
+            catalog_watch: None,
             _subscriptions: vec![run, composing],
         }
+    }
+
+    /// 연결의 스키마 트리로 자동완성 이름을 낸다. 트리가 바뀌면(불러오기가 끝나면) 기다리던 메뉴를 다시 채운다.
+    pub fn set_catalog(
+        &mut self,
+        catalog: Entity<CatalogModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let watch = cx.observe_in(&catalog, window, |editor, _, window, cx| {
+            editor.completion.refill(&editor.state, window, cx);
+        });
+        self.completion.set_catalog(Some(catalog), cx);
+        self.catalog_watch = Some(watch);
+    }
+
+    /// 연결이 없다. 자동완성은 키워드만 낸다.
+    pub fn clear_catalog(&mut self, cx: &mut Context<Self>) {
+        self.completion.set_catalog(None, cx);
+        self.catalog_watch = None;
     }
 
     /// Tab. 메뉴가 열려 있으면 Enter처럼 후보를 넣고 키를 여기서 멈춘다(메뉴가 키를 넘기도록 표시해 두어
@@ -224,6 +248,33 @@ impl SqlEditor {
     pub fn cursor(&self, cx: &App) -> (u32, u32) {
         let position = self.state.read(cx).cursor_position();
         (position.line, position.character)
+    }
+
+    /// 글을 `text`로 바꾸고 커서를 `cursor`(바이트)에 둔다.
+    #[cfg(test)]
+    pub fn set_text(&self, text: &str, cursor: usize, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.set_value(text.to_owned(), window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    }
+
+    /// 커서를 `cursor`(바이트)로 옮긴다.
+    #[cfg(test)]
+    pub fn set_cursor(&self, cursor: usize, cx: &mut App) {
+        self.state
+            .update(cx, |state, cx| state.set_selected_range(cursor..cursor, cx));
+    }
+
+    /// 열린 자동완성 메뉴의 후보 글자. 닫혀 있으면 빈 목록이다.
+    #[cfg(test)]
+    pub fn menu_labels(&self, cx: &App) -> Vec<String> {
+        let menu = self.state.read(cx).completion_menu_state();
+        if menu.open {
+            menu.items.iter().map(|item| item.label.clone()).collect()
+        } else {
+            Vec::new()
+        }
     }
 }
 

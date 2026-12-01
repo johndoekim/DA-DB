@@ -99,6 +99,10 @@ pub struct CatalogTree {
     next_load: u64,
     /// 트리 연결이 끊겼으면 그 원인.
     lost: Option<String>,
+    /// 서버가 이름을 찾는 스키마. 읽기 전이나 읽지 못했으면 비어 있다.
+    search_path: Vec<Box<str>>,
+    /// 나가 있는 `search_path` 불러오기.
+    search_path_load: Option<LoadId>,
 }
 
 impl Default for CatalogTree {
@@ -115,7 +119,26 @@ impl CatalogTree {
             loads: HashMap::new(),
             next_load: 1,
             lost: None,
+            search_path: Vec::new(),
+            search_path_load: None,
         }
+    }
+
+    /// 서버가 스키마 없이 쓴 이름을 찾는 스키마. 찾는 순서다. 읽기 전이나 읽지 못했으면 비어 있다.
+    pub fn search_path(&self) -> &[Box<str>] {
+        &self.search_path
+    }
+
+    /// `search_path`를 (다시) 읽는다. 읽는 중이거나 트리 연결이 끊긴 뒤면 `None`이다. 읽지 못하면 전에 읽은 값을
+    /// 그대로 둔다.
+    pub fn request_search_path(&mut self) -> Option<(LoadId, LoadTarget)> {
+        if self.search_path_load.is_some() || self.lost.is_some() {
+            return None;
+        }
+        let id = LoadId(self.next_load);
+        self.next_load += 1;
+        self.search_path_load = Some(id);
+        Some((id, LoadTarget::SearchPath))
     }
 
     pub fn state(&self, parent: Parent) -> &LoadState {
@@ -244,6 +267,18 @@ impl CatalogTree {
 
     /// 트리 작업이 보낸 결과를 넣는다. 지금 기다리는 번호가 아니면 버린다.
     pub fn apply(&mut self, event: CatalogEvent) {
+        if self.search_path_load == Some(event.id) {
+            self.search_path_load = None;
+            match event.result {
+                Ok(Loaded::SearchPath(path)) => {
+                    self.search_path = path.into_iter().map(|schema| schema.name).collect();
+                }
+                Err(QueryError::ConnectionLost(cause)) => self.lose(cause.to_string()),
+                // 읽지 못하면 전에 읽은 값을 그대로 둔다. 다른 종류의 결과는 이 조회에 오지 않는다.
+                Ok(_) | Err(_) => {}
+            }
+            return;
+        }
         let Some(parent) = self.loads.remove(&event.id) else {
             return;
         };
@@ -367,6 +402,8 @@ impl CatalogTree {
                     },
                 })
                 .collect(),
+            // 노드 자리의 조회는 `search_path`를 돌려주지 않는다. 그런 응답이 오면 자식을 건드리지 않는다.
+            Loaded::SearchPath(_) => return,
         };
         let old = std::mem::take(&mut self.branch_mut(parent).children);
         let matched: Vec<Option<NodeId>> = {
@@ -759,5 +796,69 @@ mod tests {
             *tree.state(Parent::Node(users)),
             LoadState::Failed("server closed the connection".to_owned())
         );
+    }
+
+    fn search_path(names: &[&str]) -> Loaded {
+        Loaded::SearchPath(
+            names
+                .iter()
+                .map(|name| SchemaInfo {
+                    name: (*name).into(),
+                })
+                .collect(),
+        )
+    }
+
+    fn path_of(tree: &CatalogTree) -> Vec<String> {
+        tree.search_path().iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn search_path_is_applied() {
+        let mut tree = CatalogTree::new();
+        assert!(tree.search_path().is_empty());
+        let (id, target) = tree.request_search_path().unwrap();
+        assert_eq!(target, LoadTarget::SearchPath);
+        assert_eq!(
+            tree.request_search_path(),
+            None,
+            "읽는 중에는 다시 요청하지 않는다"
+        );
+
+        tree.apply(ok(id, search_path(&["app", "public"])));
+
+        assert_eq!(path_of(&tree), ["app", "public"]);
+    }
+
+    #[test]
+    fn failed_search_path_keeps_previous() {
+        let mut tree = CatalogTree::new();
+        let (first, _) = tree.request_search_path().unwrap();
+        tree.apply(ok(first, search_path(&["public"])));
+        let (second, _) = tree.request_search_path().unwrap();
+
+        tree.apply(CatalogEvent {
+            id: second,
+            result: Err(denied()),
+        });
+
+        assert_eq!(path_of(&tree), ["public"]);
+        assert!(
+            tree.request_search_path().is_some(),
+            "실패한 뒤에는 다시 읽을 수 있다"
+        );
+    }
+
+    #[test]
+    fn late_search_path_is_ignored() {
+        let mut tree = CatalogTree::new();
+        let (first, _) = tree.request_search_path().unwrap();
+        tree.apply(ok(first, search_path(&["public"])));
+        let (second, _) = tree.request_search_path().unwrap();
+        tree.apply(ok(second, search_path(&["app"])));
+
+        tree.apply(ok(first, search_path(&["late"])));
+
+        assert_eq!(path_of(&tree), ["app"]);
     }
 }
