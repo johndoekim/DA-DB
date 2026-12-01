@@ -147,11 +147,36 @@ fn relation_places() {
     for marked in [
         "SELECT a, b|",
         "SELECT * FROM a WHERE x = 1 AND y|",
-        "SELECT * FROM orders o|",
+        "SELECT * FROM orders o |",
         "SELECT f(a, b|",
         "INSERT INTO t (a, b|",
     ] {
         assert_eq!(place(marked), Place::General, "{marked}");
+    }
+}
+
+#[test]
+fn alias_slots_after_from_relations() {
+    for marked in [
+        "SELECT * FROM orders o|",
+        "SELECT * FROM orders |",
+        "SELECT * FROM orders AS o|",
+        "SELECT * FROM public.orders o|",
+        "SELECT * FROM \"My T\" m|",
+        "SELECT * FROM a JOIN b x|",
+        "SELECT * FROM a, b c|",
+        "SELECT * FROM ONLY t x|",
+    ] {
+        assert_eq!(place(marked), Place::RelationAlias, "{marked}");
+    }
+    for marked in [
+        "UPDATE t s|",
+        "INSERT INTO t v|",
+        "SELECT * FROM orders o W|",
+        "SELECT * FROM (SELECT 1) s|",
+        "SELECT a AS x|",
+    ] {
+        assert_ne!(place(marked), Place::RelationAlias, "{marked}");
     }
 }
 

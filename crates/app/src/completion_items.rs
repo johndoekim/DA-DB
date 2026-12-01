@@ -102,7 +102,10 @@ pub fn suggest(
     let typed = site.typed.clone();
     let member = matches!(site.place, Place::Member { .. });
     // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
-    if site.place == Place::Nothing || (trigger == Trigger::Typed && typed.is_empty() && !member) {
+    // 별칭을 치는 자리(`FROM users u`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 후보를 넣는다.
+    let quiet = trigger == Trigger::Typed
+        && ((typed.is_empty() && !member) || site.place == Place::RelationAlias);
+    if site.place == Place::Nothing || quiet {
         return Suggestions {
             typed,
             ..Suggestions::default()
@@ -114,7 +117,7 @@ pub fn suggest(
         names_at(&site, tree, dialect, &mut missing)
     });
     let wants_keywords = match site.place {
-        Place::General => true,
+        Place::General | Place::RelationAlias => true,
         Place::Relation(_) => names.is_none(),
         Place::Nothing | Place::Member { .. } => false,
     };
@@ -287,7 +290,9 @@ fn names_at<'a>(
             path,
             relation: None,
         } => member_names(site, tree, path, missing, &mut out),
-        Place::General => statement_names(site, tree, dialect, missing, &mut out),
+        Place::General | Place::RelationAlias => {
+            statement_names(site, tree, dialect, missing, &mut out);
+        }
     }
     out
 }
@@ -1001,6 +1006,18 @@ mod tests {
         let mut tree = tree(&["public"], &["public"]);
         load_relations(&mut tree, "public", &relations);
         tree
+    }
+
+    #[test]
+    fn alias_slot_opens_only_on_request() {
+        let found = named(&fixture(), "SELECT * FROM users u|", Trigger::Typed);
+        assert!(
+            found.items.is_empty(),
+            "별칭을 칠 때는 저절로 띄우지 않는다"
+        );
+        let found = named(&fixture(), "SELECT * FROM users u|", Trigger::Invoked);
+        assert!(labels(&found).contains(&"users"));
+        assert!(labels(&found).contains(&"UNION"));
     }
 
     #[test]

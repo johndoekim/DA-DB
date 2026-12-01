@@ -78,7 +78,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         .iter()
         .take_while(|token| token.span.end <= typed.start)
         .count();
-    let place = place_at(sql, statement, &slots, before);
+    let place = place_at(sql, statement, &slots, before, dialect);
     let relations = collect_relations(sql, statement, &slots, &typed, dialect);
     CompletionSite {
         typed,
@@ -194,6 +194,38 @@ fn slot_before(
     slots[at]
 }
 
+/// `at` 토큰 바로 뒤가 `FROM`·`JOIN` 관계의 별칭 자리인지. 관계 이름(`[스키마 .] 이름`) 바로 뒤나 그 뒤의 `AS`
+/// 뒤다. `UPDATE`·`INTO`·`TABLE` 뒤의 관계는 별칭을 거의 쓰지 않고 `SET`·`VALUES`가 이어 오므로 넣지 않는다.
+fn is_alias_slot(
+    sql: &str,
+    tokens: &[Token],
+    slots: &[Option<RelationPlace>],
+    mut at: usize,
+    dialect: SqlDialect,
+) -> bool {
+    if tokens[at].is_word(sql, "as") {
+        let Some(before) = at.checked_sub(1) else {
+            return false;
+        };
+        at = before;
+    }
+    if !is_identifier(sql, &tokens[at], dialect) {
+        return false;
+    }
+    let start = if at >= 2
+        && tokens[at - 1].kind == TokenKind::Dot
+        && is_identifier(sql, &tokens[at - 2], dialect)
+    {
+        at - 2
+    } else {
+        at
+    };
+    start
+        .checked_sub(1)
+        .and_then(|before| slot_before(sql, tokens, slots, before))
+        == Some(RelationPlace::WithAlias)
+}
+
 fn is_prefix(sql: &str, token: &Token) -> bool {
     RELATION_PREFIXES
         .iter()
@@ -201,11 +233,20 @@ fn is_prefix(sql: &str, token: &Token) -> bool {
 }
 
 /// 친 단어 앞의 `before`개 토큰으로 커서 자리의 종류를 정한다.
-fn place_at(sql: &str, tokens: &[Token], slots: &[Option<RelationPlace>], before: usize) -> Place {
+fn place_at(
+    sql: &str,
+    tokens: &[Token],
+    slots: &[Option<RelationPlace>],
+    before: usize,
+    dialect: SqlDialect,
+) -> Place {
     let Some(last) = before.checked_sub(1) else {
         return Place::General;
     };
     if tokens[last].kind != TokenKind::Dot {
+        if is_alias_slot(sql, tokens, slots, last, dialect) {
+            return Place::RelationAlias;
+        }
         return match slot_before(sql, tokens, slots, last) {
             Some(place) => Place::Relation(place),
             None => Place::General,

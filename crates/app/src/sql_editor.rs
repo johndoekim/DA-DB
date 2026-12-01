@@ -687,6 +687,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn alias_then_enter_breaks_line(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        let sql = "SELECT * FROM users ";
+        editor.set(sql, sql.len()..sql.len(), cx);
+        editor.focus(cx);
+
+        editor.type_text("u", cx);
+        assert!(
+            !editor.menu_open(cx),
+            "별칭 자리에서는 저절로 띄우지 않는다"
+        );
+        editor.keys("enter", cx);
+
+        assert_eq!(editor.text(cx), "SELECT * FROM users u\n");
+    }
+
+    #[gpui_kit::test]
     fn hangul_does_not_open_menu(cx: &mut TestAppContext) {
         let editor = Harness::open(cx);
         editor.focus(cx);

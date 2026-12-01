@@ -38,6 +38,10 @@ pub enum Place {
         /// 이름들이 관계 자리에 있으면 그 종류
         relation: Option<RelationPlace>,
     },
+    /// `FROM`·`JOIN` 관계 이름 바로 뒤나 그 뒤의 `AS` 뒤. 별칭을 치는 자리라, 글자를 칠 때 저절로 띄우면 별칭 뒤의
+    /// Enter가 후보를 넣는다(`FROM users u` + Enter → `users users`). 요청할 때(Ctrl+Space)만 [`Place::General`]처럼
+    /// 후보를 낸다.
+    RelationAlias,
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
 }

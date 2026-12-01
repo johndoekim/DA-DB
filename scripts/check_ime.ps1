@@ -33,7 +33,8 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
   C10 (에디터만, Task #25) 영문 sel → 캡처 → 한/영 키 →  기대: 'sel한글' + 줄바꿈. sel로 뜬 자동완성 메뉴가 조합을 확정하며
       gksrmf 엔터                                          넘어온 Enter로 후보를 넣지 않는다
 
--Connect를 주면 앱을 측정 모드 연결(DADB_PROBE_CONNECT)로 띄우고, 스키마 트리에 public이 보일 때까지 기다린 뒤 케이스를 돌린다.
+-Connect를 주면 앱을 측정 모드 연결(DADB_PROBE_CONNECT)로 띄우고, 연결 패널의 측정 연결 행이 연결됨('● 측정 연결')이 될 때까지
+기다린 뒤 케이스를 돌린다.
 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 
 안전장치
@@ -382,13 +383,15 @@ try {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   "IME 모드(시작): $([Keys]::ImeMode($script:hwnd))" | Out-Host
   if ($Connect) {
-    # 연결되면 스키마 트리에 스키마 행(접근성 이름은 스키마 이름)이 보인다.
+    # 연결되면 측정 연결 행의 이름 앞에 ●가 붙는다. 스키마 행으로 보면 스키마가 많은 DB에서 그 행이 화면 밖이라
+    # 찾지 못한다. 창을 띄운 직후 잡은 UI Automation 뿌리는 늦게 생긴 요소를 놓칠 수 있어 다시 잡는다.
     $deadline = (Get-Date).AddSeconds(20)
-    while (-not (Find-Named 'public')) {
-      if ((Get-Date) -gt $deadline) { throw '20초 안에 연결되어 스키마 트리가 보이지 않았다' }
+    while (-not (Find-Named '● 측정 연결')) {
+      if ((Get-Date) -gt $deadline) { throw '20초 안에 측정 연결이 연결되지 않았다' }
       Start-Sleep -Milliseconds 250
+      $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
     }
-    "연결됨: 측정 연결, 스키마 트리 표시" | Out-Host
+    "연결됨: 측정 연결" | Out-Host
   }
 
   # 대화상자가 열리면 뒤의 에디터를 가리므로 에디터를 먼저 확인한다.
