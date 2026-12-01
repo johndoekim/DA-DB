@@ -27,6 +27,9 @@ TLS 연결의 취소는 TLS를 켠 테스트 컨테이너에 -Tls require로 붙
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
+.PARAMETER Exe
+실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
+
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
@@ -46,7 +49,7 @@ $ErrorActionPreference = 'Stop'
 $LimitMs = 1000
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 $null = $Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$'
 $user = $Matches.user

@@ -12,20 +12,23 @@
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
+.PARAMETER Exe
+실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
+
 .EXAMPLE
 pwsh scripts/measure_startup.ps1
 pwsh scripts/measure_startup.ps1 -Runs 20
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
-  [int]$Runs = 10,
-  [int]$Warmup = 1,
-  [int]$TimeoutSeconds = 30
+  [ValidateRange(1, 1000)] [int]$Runs = 10,
+  [ValidateRange(0, 100)] [int]$Warmup = 1,
+  [ValidateRange(1, 600)] [int]$TimeoutSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 
 # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
@@ -43,15 +46,19 @@ function Measure-Once([int]$index) {
 
   $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $proc = [Diagnostics.Process]::Start($psi)
-  $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
-  if (-not $exited) {
-    $proc.Kill()
-    throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다"
+  try {
+    if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+      throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다"
+    }
+    if (-not (Test-Path $readyFile)) { throw "${index}회: 결과 파일이 없다(앱이 준비 시각을 쓰지 못함, 종료 코드 $($proc.ExitCode))" }
+    $readyMs = [long](Get-Content $readyFile -Raw).Trim()
+    return $readyMs - $startMs
   }
-  if (-not (Test-Path $readyFile)) { throw "${index}회: 결과 파일이 없다(앱이 준비 시각을 쓰지 못함, 종료 코드 $($proc.ExitCode))" }
-  $readyMs = [long](Get-Content $readyFile -Raw).Trim()
-  Remove-Item $readyFile
-  return $readyMs - $startMs
+  finally {
+    # 시간을 넘겼거나 결과를 읽지 못해도 앱을 남기지 않고 결과 파일을 지운다.
+    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+    if (Test-Path $readyFile) { Remove-Item $readyFile }
+  }
 }
 
 try {
