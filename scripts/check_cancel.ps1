@@ -106,6 +106,8 @@ function Measure-Once([int]$index) {
   New-Item -ItemType Directory $configDir | Out-Null
   Copy-Item (Join-Path $PSScriptRoot 'fixtures/measure_connections.toml') (Join-Path $configDir 'connections.toml')
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+  # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다(#26).
+  $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) { throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다" }

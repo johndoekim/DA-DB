@@ -846,4 +846,23 @@ mod tests {
         let answered = tokio::time::timeout(Duration::from_secs(5), call).await;
         assert!(matches!(answered, Ok(Ok(_))), "{answered:?}");
     }
+
+    /// 붙잡은 취소 요청은 바로 세고, 풀 때까지 끝나지 않는다. 풀면 끝난다.
+    #[tokio::test]
+    async fn held_cancel_counts_then_waits_for_release() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let conn = driver.connect(&config()).await.unwrap();
+        let cancel = conn.cancel_handle();
+        state.hold_cancels.store(true, Ordering::SeqCst);
+
+        let mut sent = std::pin::pin!(cancel.cancel());
+        let early = tokio::time::timeout(Duration::from_millis(100), sent.as_mut()).await;
+        assert!(early.is_err(), "풀기 전에 끝났다");
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+
+        state.release_cancels();
+        let done = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(matches!(done, Ok(Ok(()))), "{done:?}");
+    }
 }

@@ -25,7 +25,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 # OS 인증서 검증(Windows는 CertGetCertificateChain과 SSL 정책). OS가 내려받는 루트와 폐기 확인을 따른다.
 rustls-platform-verifier = "0.7"
-# Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app의 측정용 빌드(frame-probe)에서만 켠다(#17).
+# Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app이 Windows에서 시작 실패 메시지 상자에 늘 쓰고(#26),
+# 측정용 빌드(frame-probe)가 기능을 더 켠다(#17).
 windows = "0.62"
 # 연결 목록 파일(dadb-config). serde는 이미 GPUI가 실행 파일에 넣고 있다.
 serde = { version = "1", features = ["derive"] }

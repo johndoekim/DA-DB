@@ -110,6 +110,8 @@ function Measure-Once {
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+  # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자가 앱을 붙잡으면 실패한 앱을 잰다(#26).
+  $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     Start-Sleep -Seconds $WaitSeconds

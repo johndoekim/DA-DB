@@ -6,7 +6,7 @@
 //! `mydocs/manual/perf_measurement.md`의 스크롤 절에 있다.
 
 use std::ffi::OsStr;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,7 +18,7 @@ use gpui_kit::{
     App, Entity, FrameEvent, FrameTimingCollector, ViewPhase, ViewTiming, Window, WindowId,
 };
 
-use crate::probe_file::write_new;
+use crate::probe_file::create_new;
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
 use crate::thread_usage::{self, PowerThrottling, UsageSample};
@@ -441,6 +441,7 @@ pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Wind
     );
     let runner = Runner {
         path: probe.path,
+        file: None,
         window_size: probe.window_size,
         scenarios: probe.scenarios,
         sql: if probe.sql == SCROLL_SQL {
@@ -497,6 +498,8 @@ enum Phase {
 
 struct Runner {
     path: PathBuf,
+    /// 결과 파일. "loaded" 줄을 쓸 때 새로 만든다. 만들지 못했으면 `None`이고 끝날 때도 쓰지 않는다.
+    file: Option<File>,
     window_size: (f32, f32),
     scenarios: Vec<Scenario>,
     /// 측정 쿼리가 기본(`default`)인지 바꾼 것(`custom`)인지.
@@ -645,8 +648,14 @@ impl Runner {
         }
         self.record_window(window);
         let loaded_ms = self.started.elapsed().as_millis();
-        // 쓰기에 실패하면 스크립트가 "loaded" 줄이 없는 것으로 알아챈다.
-        let _ = write_new(&self.path, &format!("loaded {loaded_ms}\n"));
+        // 결과 파일은 새로만 만든다. 만들지 못하면(이미 있는 파일 등) 끝날 때도 쓰지 않는다. 스크립트는 "loaded"
+        // 줄이 없는 것으로 알아챈다.
+        self.file = create_new(&self.path)
+            .and_then(|mut file| {
+                writeln!(file, "loaded {loaded_ms}")?;
+                Ok(file)
+            })
+            .ok();
         Phase::Settle {
             until: Instant::now() + SETTLE,
         }
@@ -767,8 +776,8 @@ impl Runner {
             self.throttle,
             self.sql
         );
-        // 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
-        if let Ok(mut file) = OpenOptions::new().append(true).open(&self.path) {
+        // 처음 만든 결과 파일에 이어 쓴다. 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
+        if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "{header}");
             for line in self.lines.iter().chain(&format_views(&self.views)) {
                 let _ = writeln!(file, "{line}");

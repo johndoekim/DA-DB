@@ -43,6 +43,8 @@ function Measure-Once([int]$index) {
   $psi.UseShellExecute = $false
   $psi.Environment['DADB_STARTUP_PROBE'] = $readyFile
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+  # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다(#26).
+  $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
 
   $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $proc = [Diagnostics.Process]::Start($psi)
