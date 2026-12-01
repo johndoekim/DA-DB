@@ -1,13 +1,108 @@
 //! 에디터 자동완성의 판단 로직. I/O가 없는 순수 함수다.
 //!
-//! 무엇을 후보로 낼지(키워드)와 후보를 거르고 줄 세우는 규칙을 둔다. 이름(스키마, 관계, 열)은 화면이 스키마
-//! 트리에서 모아 같은 규칙으로 거른다.
+//! 커서 자리의 맥락([`completion_site`]), 무엇을 후보로 낼지(키워드, 별칭), 후보를 거르고 줄 세우는 규칙을 둔다.
+//! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
 
 mod keywords;
+mod site;
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
+use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
+
+/// 커서 자리의 맥락. [`completion_site`]가 돌려준다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSite {
+    /// 바꿀 범위. 커서 바로 앞의 친 단어(`.` 뒤부터)이고 빈 범위일 수 있다. 바이트 범위다.
+    pub typed: Range<usize>,
+    /// 커서 자리의 종류
+    pub place: Place,
+    /// 커서가 있는 문장에 나온 관계. 나온 순서다. 괄호 깊이와 상관없이 모은다.
+    pub relations: Vec<RelationRef>,
+}
+
+/// 커서 자리의 종류.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// 후보를 내지 않는다. 문자열·주석·따옴표 식별자 안이거나 숫자를 치는 중이다.
+    Nothing,
+    /// 관계 이름이 오는 자리(`FROM`, `JOIN`, `UPDATE`, `INTO`, `TABLE`, `FROM` 목록의 쉼표 뒤).
+    Relation(RelationPlace),
+    /// `이름.` 뒤. `path`는 점 앞의 이름(1~2개, 서버가 읽는 이름)이다. `relation`은 그 이름들이 관계 자리에 있을 때 그
+    /// 종류다(`FROM 스키마.`).
+    Member {
+        /// 점 앞의 이름. 앞에서부터다.
+        path: Vec<Box<str>>,
+        /// 이름들이 관계 자리에 있으면 그 종류
+        relation: Option<RelationPlace>,
+    },
+    /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
+    General,
+}
+
+/// 관계 자리의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationPlace {
+    /// 넣을 때 별칭을 붙인다(`FROM`, `JOIN`).
+    WithAlias,
+    /// 별칭을 붙이지 않는다(`UPDATE`, `INTO`, `TABLE`).
+    Plain,
+}
+
+/// 문장에 나온 관계 하나. 이름은 서버가 읽는 이름이다(따옴표 없는 이름은 소문자).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationRef {
+    /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
+    pub schema: Option<Box<str>>,
+    /// 관계 이름
+    pub name: Box<str>,
+    /// 별칭
+    pub alias: Option<Box<str>>,
+}
+
+/// `cursor`(바이트) 자리의 맥락을 판정한다.
+///
+/// 커서 앞의 마지막 `;`와 커서 뒤의 첫 `;` 사이를 커서의 문장으로 본다(문자열·주석 안의 `;`는 세지 않는다). 커서가
+/// 글자 경계가 아니거나 `sql` 밖이면 [`Place::Nothing`]이다.
+#[must_use]
+pub fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> CompletionSite {
+    site::completion_site(sql, cursor, dialect)
+}
+
+/// 관계에 붙일 별칭. 이름을 `_`로 나눈 낱말마다 첫 글자를 소문자로 잇는다(`order_items` → `oi`). 영문이 아닌
+/// 글자는 그대로 쓰고, 비면 `t`다.
+///
+/// `taken`(대소문자 무시)이나 예약어와 겹치면 `2`부터 번호를 붙여 처음 비는 것을 쓴다(`o2`). `taken`에는 문장의
+/// 별칭과 관계 이름을 넣는다.
+#[must_use]
+pub fn suggest_alias(relation: &str, taken: &[&str], dialect: SqlDialect) -> String {
+    let mut base: String = relation
+        .split('_')
+        .filter_map(|part| part.chars().next())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if base.is_empty() {
+        base.push('t');
+    }
+    let free = |alias: &str| {
+        !is_quoted_keyword(alias, dialect)
+            && !taken.iter().any(|name| name.eq_ignore_ascii_case(alias))
+    };
+    if free(&base) {
+        return base;
+    }
+    // `taken`은 유한하고 예약어는 숫자로 끝나지 않으므로 몇 번 안에 빈 별칭이 나온다.
+    let mut number = 2_usize;
+    loop {
+        let alias = format!("{base}{number}");
+        if free(&alias) {
+            return alias;
+        }
+        number += 1;
+    }
+}
 
 /// 친 글자가 후보와 맞는 방식. 앞의 것이 먼저 온다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

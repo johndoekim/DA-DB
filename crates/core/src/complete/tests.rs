@@ -73,3 +73,186 @@ fn exact_match_ignores_ascii_case() {
     assert!(!is_exact_match("FROM", "fro"));
     assert!(!is_exact_match("FROM", ""));
 }
+
+// ---- 맥락 판정. `|`는 커서 자리다.
+
+use super::{CompletionSite, Place, RelationPlace, RelationRef, completion_site, suggest_alias};
+
+fn site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::Postgres)
+}
+
+fn place(marked: &str) -> Place {
+    site(marked).place
+}
+
+fn rel(schema: Option<&str>, name: &str, alias: Option<&str>) -> RelationRef {
+    RelationRef {
+        schema: schema.map(Into::into),
+        name: name.into(),
+        alias: alias.map(Into::into),
+    }
+}
+
+fn member(path: &[&str], relation: Option<RelationPlace>) -> Place {
+    Place::Member {
+        path: path.iter().map(|name| (*name).into()).collect(),
+        relation,
+    }
+}
+
+#[test]
+fn nothing_inside_strings_and_comments() {
+    for marked in [
+        "SELECT 'a.b|",
+        "SELECT 'x' -- c|",
+        "SELECT /* a.| */ 1",
+        "DO $$ BEGIN x.|",
+        "SELECT \"My T|",
+        "LIMIT 20|",
+        "SELECT /* x|",
+    ] {
+        assert_eq!(place(marked), Place::Nothing, "{marked}");
+    }
+    assert_eq!(place("SELECT 'x' |"), Place::General);
+    assert_eq!(place("SELECT /* x */|"), Place::General);
+    assert_eq!(place("SELECT \"a\"|"), Place::General);
+}
+
+#[test]
+fn relation_places() {
+    for marked in [
+        "SELECT * FROM o|",
+        "SELECT * FROM a JOIN b|",
+        "SELECT * FROM a LEFT JOIN b|",
+        "SELECT * FROM a, b|",
+        "select * from ONLY t|",
+        "DELETE FROM o|",
+    ] {
+        assert_eq!(
+            place(marked),
+            Place::Relation(RelationPlace::WithAlias),
+            "{marked}"
+        );
+    }
+    for marked in ["UPDATE o|", "INSERT INTO o|", "TRUNCATE TABLE o|"] {
+        assert_eq!(
+            place(marked),
+            Place::Relation(RelationPlace::Plain),
+            "{marked}"
+        );
+    }
+    for marked in [
+        "SELECT a, b|",
+        "SELECT * FROM a WHERE x = 1 AND y|",
+        "SELECT * FROM orders o|",
+        "SELECT f(a, b|",
+        "INSERT INTO t (a, b|",
+    ] {
+        assert_eq!(place(marked), Place::General, "{marked}");
+    }
+}
+
+#[test]
+fn member_paths() {
+    let dotted = site("SELECT o.|");
+    assert_eq!(dotted.place, member(&["o"], None));
+    assert_eq!(dotted.typed, 9..9);
+    let typed = site("SELECT o.na|");
+    assert_eq!(typed.place, member(&["o"], None));
+    assert_eq!(typed.typed, 9..11);
+    assert_eq!(
+        place("SELECT * FROM sales.|"),
+        member(&["sales"], Some(RelationPlace::WithAlias))
+    );
+    assert_eq!(place("SELECT s.o.|"), member(&["s", "o"], None));
+    assert_eq!(place("SELECT \"My T\".|"), member(&["My T"], None));
+    assert_eq!(place("SELECT Orders.|"), member(&["orders"], None));
+    assert_eq!(place("SELECT 1.|"), Place::General);
+}
+
+#[test]
+fn names_fold_like_postgres() {
+    assert_eq!(
+        site("SELECT * FROM Public.\"Order Items\" AS OI WHERE |").relations,
+        [rel(Some("public"), "Order Items", Some("oi"))]
+    );
+}
+
+#[test]
+fn relations_are_collected_at_any_depth() {
+    let found = site(
+        "SELECT * FROM public.orders o JOIN users AS u ON o.uid = u.id, items \
+         WHERE x IN (SELECT 1 FROM audit.log) AND |",
+    )
+    .relations;
+    assert_eq!(
+        found,
+        [
+            rel(Some("public"), "orders", Some("o")),
+            rel(None, "users", Some("u")),
+            rel(None, "items", None),
+            rel(Some("audit"), "log", None),
+        ]
+    );
+}
+
+#[test]
+fn subqueries_and_keywords_are_not_relations() {
+    assert_eq!(site("SELECT * FROM (SELECT 1) s, ONLY t|").relations, []);
+    assert_eq!(
+        site("SELECT * FROM ONLY t WHERE |").relations,
+        [rel(None, "t", None)]
+    );
+    assert_eq!(site("UPDATE t SET |").relations, [rel(None, "t", None)]);
+    assert_eq!(
+        site("SELECT * FROM a LEFT JOIN b ON true WHERE |").relations,
+        [rel(None, "a", None), rel(None, "b", None)]
+    );
+}
+
+#[test]
+fn statement_bounds_follow_semicolons() {
+    assert_eq!(
+        site("SELECT * FROM a;\nSELECT | FROM b").relations,
+        [rel(None, "b", None)]
+    );
+    assert_eq!(site("SELECT * FROM a; |").relations, []);
+    assert_eq!(
+        site("SELECT ';' FROM a WHERE |").relations,
+        [rel(None, "a", None)]
+    );
+}
+
+#[test]
+fn typed_word_is_not_a_relation() {
+    assert_eq!(site("SELECT * FROM ord|").relations, []);
+}
+
+#[test]
+fn alias_rules() {
+    let pg = SqlDialect::Postgres;
+    assert_eq!(suggest_alias("order_items", &[], pg), "oi");
+    assert_eq!(suggest_alias("users", &[], pg), "u");
+    assert_eq!(suggest_alias("Users", &[], pg), "u");
+    assert_eq!(suggest_alias("users", &["U"], pg), "u2");
+    assert_eq!(suggest_alias("orders", &["o", "o2"], pg), "o3");
+    assert_eq!(suggest_alias("orders_new", &[], pg), "on2");
+    assert_eq!(suggest_alias("_x", &[], pg), "x");
+    assert_eq!(suggest_alias("___", &[], pg), "t");
+    assert_eq!(suggest_alias("한글_표", &[], pg), "한표");
+}
+
+#[test]
+fn functions_in_from_are_not_relations() {
+    assert_eq!(
+        site("SELECT * FROM generate_series(1, 3) g, t WHERE |").relations,
+        [rel(None, "t", None)]
+    );
+    assert_eq!(
+        site("INSERT INTO t (a, |").relations,
+        [rel(None, "t", None)]
+    );
+}

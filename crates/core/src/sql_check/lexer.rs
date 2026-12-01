@@ -50,6 +50,19 @@ impl Token {
 
 /// SQL을 토큰으로 나눈다.
 pub(crate) fn tokenize(sql: &str, dialect: SqlDialect) -> Vec<Token> {
+    lex(sql, dialect).tokens
+}
+
+/// 토큰과 버린 주석의 범위. 자동완성은 커서가 주석 안인지 알아야 한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lexed {
+    pub tokens: Vec<Token>,
+    /// 주석의 바이트 범위. 줄 주석은 줄바꿈을 넣지 않고, 닫히지 않은 블록 주석은 입력 끝까지다.
+    pub comments: Vec<Range<usize>>,
+}
+
+/// SQL을 토큰으로 나누고 주석 범위도 남긴다.
+pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
     match dialect {
         SqlDialect::Postgres => Lexer {
             sql: sql.as_bytes(),
@@ -73,8 +86,9 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn run(mut self) -> Vec<Token> {
+    fn run(mut self) -> Lexed {
         let mut tokens = Vec::new();
+        let mut comments = Vec::new();
         while let Some(&byte) = self.sql.get(self.pos) {
             let start = self.pos;
             let kind = match byte {
@@ -84,10 +98,12 @@ impl Lexer<'_> {
                 }
                 b'-' if self.peek(1) == Some(b'-') => {
                     self.skip_line_comment();
+                    comments.push(start..self.pos);
                     continue;
                 }
                 b'/' if self.peek(1) == Some(b'*') => {
                     self.skip_block_comment();
+                    comments.push(start..self.pos);
                     continue;
                 }
                 b'\'' => self.string(start + 1, false),
@@ -115,7 +131,7 @@ impl Lexer<'_> {
                 span: start..self.pos,
             });
         }
-        tokens
+        Lexed { tokens, comments }
     }
 
     fn peek(&self, ahead: usize) -> Option<u8> {
@@ -230,7 +246,7 @@ impl Lexer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TokenKind, tokenize};
+    use super::{TokenKind, lex, tokenize};
     use crate::sql_check::SqlDialect;
 
     fn label(kind: &TokenKind) -> &'static str {
@@ -277,5 +293,14 @@ mod tests {
 
         let texts: Vec<&str> = tokens.iter().map(|t| &sql[t.span.clone()]).collect();
         assert_eq!(texts, ["주문", ".", "a$1", "(", "x", ")"]);
+    }
+
+    #[test]
+    fn lex_reports_comment_spans() {
+        let sql = "SELECT 1 -- a\n/* b /* c */ */ 2";
+        let lexed = lex(sql, SqlDialect::Postgres);
+        assert_eq!(lexed.comments, [9..13, 14..29]);
+        assert_eq!(lexed.tokens, tokenize(sql, SqlDialect::Postgres));
+        assert_eq!(&sql[29..], " 2");
     }
 }

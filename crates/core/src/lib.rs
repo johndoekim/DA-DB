@@ -17,7 +17,9 @@ mod value;
 
 pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
 pub use complete::{
-    CandidateGroup, MatchRank, completion_keywords, is_exact_match, match_rank, rank_candidates,
+    CandidateGroup, CompletionSite, MatchRank, Place, RelationPlace, RelationRef,
+    completion_keywords, completion_site, is_exact_match, match_rank, rank_candidates,
+    suggest_alias,
 };
 pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
 pub use driver::{

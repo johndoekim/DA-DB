@@ -6,7 +6,10 @@
 
 use std::ops::Range;
 
-use dadb_core::{CandidateGroup, SqlDialect, completion_keywords, is_exact_match, rank_candidates};
+use dadb_core::{
+    CandidateGroup, Place, SqlDialect, completion_keywords, completion_site, is_exact_match,
+    rank_candidates,
+};
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
 
@@ -48,14 +51,22 @@ pub fn suggest(
     dialect: SqlDialect,
 ) -> Suggestions {
     let sql = text.to_string();
-    if !sql.is_char_boundary(cursor) {
-        return Suggestions::default();
+    let site = completion_site(&sql, cursor, dialect);
+    let typed = site.typed;
+    let empty = Suggestions {
+        typed: typed.clone(),
+        ..Suggestions::default()
+    };
+    match site.place {
+        // `이름.` 뒤에는 이름만 온다. 이름은 연결의 스키마 트리에서 모은다.
+        Place::Nothing | Place::Member { .. } => return empty,
+        Place::Relation(_) | Place::General => {}
     }
-    let typed = typed_word(&sql, cursor);
+    // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다.
+    if trigger == Trigger::Typed && typed.is_empty() {
+        return empty;
+    }
     let word = &sql[typed.clone()];
-    if word.starts_with(|c: char| c.is_ascii_digit()) {
-        return Suggestions::default();
-    }
 
     let mut keywords: Vec<&str> = completion_keywords(dialect).to_vec();
     rank_candidates(
@@ -66,10 +77,7 @@ pub fn suggest(
         MAX_ITEMS,
     );
     if trigger == Trigger::Typed && keywords.iter().any(|keyword| is_exact_match(keyword, word)) {
-        return Suggestions {
-            typed,
-            ..Suggestions::default()
-        };
+        return empty;
     }
 
     let range = lsp_types::Range {
@@ -107,17 +115,6 @@ pub fn highlight_typed(query: &str, item: &CompletionItem) -> Vec<Range<usize>> 
         .rfind(|c: char| c == '.' || c.is_whitespace())
         .map_or(query, |at| &query[at + 1..]);
     highlight_contains(tail, item)
-}
-
-/// 커서 바로 앞의 단어 글자 범위. 단어 글자는 core 토크나이저와 같다(ASCII 영숫자, `_`, `$`, 비ASCII).
-fn typed_word(sql: &str, cursor: usize) -> Range<usize> {
-    let start = sql[..cursor]
-        .bytes()
-        .rposition(|byte| {
-            !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80)
-        })
-        .map_or(0, |at| at + 1);
-    start..cursor
 }
 
 /// 넣은 뒤 공백을 붙일지. 커서 바로 뒤가 공백이나 닫는 글자면 붙이지 않는다(`count(id)`, `a, b`).
@@ -200,6 +197,24 @@ mod tests {
             (edit(&items[0]).0, edit(&items[0]).1),
             (Position::new(0, 3), Position::new(0, 6))
         );
+    }
+
+    #[test]
+    fn no_items_inside_string() {
+        let text = "SELECT 'sel";
+        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
+        let text = "SELECT 1 -- sel";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+    }
+
+    #[test]
+    fn dot_without_names_gives_no_keywords() {
+        let text = "SELECT o.";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        let text = "SELECT 1.";
+        assert!(items(text, text.len(), Trigger::Typed).is_empty());
+        let text = "SELECT o.na";
+        assert!(items(text, text.len(), Trigger::Invoked).is_empty());
     }
 
     #[test]

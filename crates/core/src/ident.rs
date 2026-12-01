@@ -63,6 +63,14 @@ fn is_bare_postgres(name: &str) -> bool {
         && QUOTED_KEYWORDS.binary_search(&name).is_err()
 }
 
+/// 따옴표 없이 쓰면 식별자로 읽히지 않는 키워드인지(PostgreSQL). `word`는 소문자로 넘긴다. 자동완성이 별칭을
+/// 고르거나 문장에서 별칭을 가릴 때 쓴다.
+pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
+    match dialect {
+        SqlDialect::Postgres => QUOTED_KEYWORDS.binary_search(&word).is_ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
