@@ -9,7 +9,7 @@
 | 구현계획서 | [task_25_impl.md](../plans/task_25_impl.md) |
 | 단계 보고서 | [1단계](../working/task_25_stage1.md), [2단계](../working/task_25_stage2.md), [3단계](../working/task_25_stage3.md), [4단계](../working/task_25_stage4.md), [5단계](../working/task_25_stage5.md) |
 | 작성일 | 2026-12-01 |
-| 승인 | 대기 중(G4) |
+| 승인 | 2026-12-01 (G4·G5). 작업지시자: "진행 후 머지까지 해줘" |
 
 ## 1. 결과 요약
 
