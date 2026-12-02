@@ -1,0 +1,252 @@
+//! 연결 맺기: 서버 인사 → (TLS 요청) → 인증.
+//!
+//! TLS는 서버 인사의 능력에 TLS가 있을 때만 쓸 수 있다. "가능하면"은 없으면 평문으로 가고, "필수" 이상은
+//! [`TlsFailure::ServerRefused`]다. 인증은 `mysql_native_password`와 `caching_sha2_password`이고, 서버가 방식을
+//! 바꾸자고 하면(auth switch) 한 번 따른다.
+//!
+//! `caching_sha2_password` 전체 인증(서버 캐시에 없는 사용자)은 비밀번호 자체를 보낸다. TLS면 그대로, 평문이면
+//! 서버 공개키를 받아 RSA로 암호화해 보낸다. 공개키를 검증하지 않으므로 평문 연결을 가로채는 중간자는 비밀번호를
+//! 얻을 수 있다. "가능하면" 모드의 PostgreSQL 연결도 서버가 평문 비밀번호를 요구하면 보내므로 같은 수준이고,
+//! 막으려면 "필수" 이상을 쓴다(Task #27 수행계획서 3.4절).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use dadb_core::{AuthFailure, ConnectError, ConnectionConfig, TlsFailure, TlsMode, Transport};
+use mysql_common::constants::CapabilityFlags;
+use mysql_common::io::ParseBuf;
+use mysql_common::packets::{
+    AuthPlugin, AuthSwitchRequest, HandshakePacket, HandshakeResponse, SslRequest,
+};
+use mysql_common::proto::MySerialize as _;
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::PROGRAM_NAME;
+use crate::auth::{self, Method, method, method_name, scramble, xor_with_nonce};
+use crate::capabilities::client_capabilities;
+use crate::error::{server_error, tls_failure, unreachable};
+use crate::packet::Packets;
+use crate::stream::Stream;
+
+/// 서버에 알리는 패킷 최대 크기(16 MiB). 이보다 큰 행도 받을 수 있다(서버의 `max_allowed_packet`이 정한다).
+const MAX_PACKET: u32 = 16 * 1024 * 1024;
+
+/// `utf8mb4_general_ci`. TLS 요청에 넣는 문자셋이다(인증 응답은 `mysql_common`이 서버 버전으로 정한다).
+const UTF8MB4_GENERAL_CI: u8 = 45;
+
+/// 인증이 어느 길로 끝났는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthPath {
+    /// `mysql_native_password`.
+    Native,
+    /// `caching_sha2_password`, 서버 캐시로 확인(비밀번호를 보내지 않았다).
+    Sha2Fast,
+    /// `caching_sha2_password` 전체 인증, TLS 안에서 비밀번호를 보냈다.
+    Sha2FullTls,
+    /// `caching_sha2_password` 전체 인증, 평문 연결에서 서버 공개키로 암호화해 보냈다.
+    Sha2FullRsa,
+}
+
+/// 인증을 마친 연결.
+pub(crate) struct Established {
+    pub packets: Packets<Stream>,
+    /// 서버와 맞춘 능력.
+    pub capabilities: CapabilityFlags,
+    /// 서버의 연결 번호. `KILL QUERY`가 가리킨다.
+    pub connection_id: u32,
+    pub transport: Transport,
+    pub auth: AuthPath,
+    /// 연결한 주소. 취소 연결을 같은 주소로 맺는다.
+    pub addr: SocketAddr,
+}
+
+/// 호스트에 TCP로 연결하고 인증까지 마친다. 시간 제한은 부르는 쪽이 건다.
+///
+/// `/`로 시작하는 호스트(유닉스 소켓)는 받지 않는다. 이 드라이버는 TCP만 쓴다.
+pub(crate) async fn establish(config: &ConnectionConfig) -> Result<Established, ConnectError> {
+    if config.host.starts_with('/') {
+        return Err(unreachable(
+            "MySQL 드라이버는 소켓 경로를 쓰지 않는다(TCP 호스트를 넣는다)",
+        ));
+    }
+    let (tcp, addr) = dadb_driver_net::connect_tcp(&config.host, config.port)
+        .await
+        .map_err(unreachable)?;
+    handshake(tcp, addr, config).await
+}
+
+/// 이미 맺은 TCP 연결로 인사와 인증을 한다.
+pub(crate) async fn handshake(
+    tcp: TcpStream,
+    addr: SocketAddr,
+    config: &ConnectionConfig,
+) -> Result<Established, ConnectError> {
+    let mut packets = Packets::new(Stream::Plain(tcp));
+    let greeting = packets.read().await.map_err(unreachable)?;
+    if greeting.first() == Some(&0xFF) {
+        return Err(ConnectError::Rejected(server_error(
+            greeting,
+            CapabilityFlags::empty(),
+        )));
+    }
+    let hello = ParseBuf(greeting)
+        .parse::<HandshakePacket<'_>>(())
+        .map_err(|_| unreachable("MySQL·MariaDB 서버의 인사가 아니다"))?
+        .into_owned();
+    let server = hello.capabilities();
+    let required = CapabilityFlags::CLIENT_PROTOCOL_41
+        | CapabilityFlags::CLIENT_SECURE_CONNECTION
+        | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+    if !server.contains(required) {
+        return Err(unreachable("지원하지 않는 서버다(MySQL 5.5 이전)"));
+    }
+
+    let use_tls = match (&config.tls, server.contains(CapabilityFlags::CLIENT_SSL)) {
+        (TlsMode::Disable, _) | (TlsMode::Prefer, false) => false,
+        (_, false) => return Err(ConnectError::Tls(TlsFailure::ServerRefused)),
+        (_, true) => true,
+    };
+    let capabilities = client_capabilities(server, use_tls, !config.database.is_empty());
+    if use_tls {
+        packets = start_tls(packets, capabilities, config).await?;
+    }
+
+    let nonce = hello.nonce();
+    // 서버 기본 방식을 지원하지 않으면 native로 응답한다. 사용자의 방식이 다르면 서버가 바꾸자고 한다.
+    let first = hello
+        .auth_plugin_name_ref()
+        .and_then(method)
+        .unwrap_or(Method::Native);
+    let password = config.password.expose();
+    let response = HandshakeResponse::new(
+        Some(scramble(first, password, &nonce)),
+        hello.server_version_parsed().unwrap_or((5, 5, 5)),
+        Some(config.user.as_bytes()),
+        (!config.database.is_empty()).then_some(config.database.as_bytes()),
+        Some(AuthPlugin::from_bytes(method_name(first))),
+        capabilities,
+        Some(HashMap::from([(
+            "program_name".to_owned(),
+            PROGRAM_NAME.to_owned(),
+        )])),
+        MAX_PACKET,
+    );
+    let mut bytes = Vec::new();
+    response.serialize(&mut bytes);
+    packets.write(&bytes).await.map_err(unreachable)?;
+
+    let auth = authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await?;
+    Ok(Established {
+        packets,
+        capabilities,
+        connection_id: hello.connection_id(),
+        transport: if use_tls {
+            Transport::Tls
+        } else {
+            Transport::Plain
+        },
+        auth,
+        addr,
+    })
+}
+
+/// TLS 요청을 보내고 TLS로 바꾼다.
+async fn start_tls(
+    mut packets: Packets<Stream>,
+    capabilities: CapabilityFlags,
+    config: &ConnectionConfig,
+) -> Result<Packets<Stream>, ConnectError> {
+    let tls_failed = |failure| ConnectError::Tls(failure);
+    let mut request = Vec::new();
+    SslRequest::new(capabilities, MAX_PACKET, UTF8MB4_GENERAL_CI).serialize(&mut request);
+    packets.write(&request).await.map_err(unreachable)?;
+    let (stream, seq) = packets.into_parts().map_err(unreachable)?;
+    let Stream::Plain(tcp) = stream else {
+        return Err(unreachable("이미 TLS인 연결이다"));
+    };
+    let tls_config = dadb_driver_net::client_config(&config.tls).map_err(tls_failed)?;
+    let server_name = ServerName::try_from(config.host.clone())
+        .map_err(|err| tls_failed(dadb_driver_net::other_failure(err, &config.tls)))?;
+    let stream = TlsConnector::from(Arc::new(tls_config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|err| tls_failed(tls_failure(&err, &config.host, &config.tls)))?;
+    Ok(Packets::with_seq(Stream::Tls(Box::new(stream)), seq))
+}
+
+/// 인증 응답을 보낸 뒤 서버와 주고받아 인증을 마친다.
+async fn authenticate(
+    packets: &mut Packets<Stream>,
+    capabilities: CapabilityFlags,
+    mut current: Method,
+    mut nonce: Vec<u8>,
+    password: &str,
+    tls: bool,
+) -> Result<AuthPath, ConnectError> {
+    let mut switched = false;
+    let mut path = match current {
+        Method::Native => AuthPath::Native,
+        Method::CachingSha2 => AuthPath::Sha2Fast,
+    };
+    loop {
+        let payload = packets.read().await.map_err(unreachable)?;
+        match payload.first() {
+            Some(0x00) => return Ok(path),
+            Some(0xFF) => return Err(ConnectError::Rejected(server_error(payload, capabilities))),
+            Some(0xFE) if !switched => {
+                let request = ParseBuf(payload)
+                    .parse::<AuthSwitchRequest<'_>>(())
+                    .map_err(other_auth)?;
+                let Some(next) = method(request.auth_plugin().as_bytes()) else {
+                    return Err(ConnectError::Auth(AuthFailure::UnsupportedMethod {
+                        supported: auth::SUPPORTED,
+                    }));
+                };
+                nonce = trim_nul(request.plugin_data()).to_vec();
+                switched = true;
+                current = next;
+                path = match next {
+                    Method::Native => AuthPath::Native,
+                    Method::CachingSha2 => AuthPath::Sha2Fast,
+                };
+                let response = scramble(next, password, &nonce);
+                packets.write(&response).await.map_err(unreachable)?;
+            }
+            Some(0x01) if current == Method::CachingSha2 => match payload.get(1) {
+                // 빠른 인증 성공. 이어서 OK가 온다.
+                Some(0x03) => {}
+                // 전체 인증.
+                Some(0x04) if tls => {
+                    let mut clear = password.as_bytes().to_vec();
+                    clear.push(0);
+                    packets.write(&clear).await.map_err(unreachable)?;
+                    path = AuthPath::Sha2FullTls;
+                }
+                Some(0x04) => {
+                    packets.write(&[0x02]).await.map_err(unreachable)?;
+                    let key = packets.read().await.map_err(unreachable)?;
+                    let pem = key.get(1..).ok_or_else(|| other_auth("빈 공개키"))?;
+                    let encrypted =
+                        mysql_common::crypto::encrypt(&xor_with_nonce(password, &nonce), pem)
+                            .map_err(|err| other_auth(err.to_string()))?;
+                    packets.write(&encrypted).await.map_err(unreachable)?;
+                    path = AuthPath::Sha2FullRsa;
+                }
+                _ => return Err(other_auth("caching_sha2_password 응답이 맞지 않는다")),
+            },
+            _ => return Err(other_auth("인증 응답이 맞지 않는다")),
+        }
+    }
+}
+
+fn other_auth(err: impl Into<dadb_core::BoxError>) -> ConnectError {
+    ConnectError::Auth(AuthFailure::Other(err.into()))
+}
+
+/// 인증 전환 요청의 난수 끝에 붙은 NUL을 뗀다.
+fn trim_nul(data: &[u8]) -> &[u8] {
+    data.strip_suffix(&[0]).unwrap_or(data)
+}

@@ -6,9 +6,10 @@ use std::io;
 use dadb_core::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode,
 };
+use dadb_driver_net::{certificate_failure, other_failure};
 use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
 
-use crate::tls::{Handshake, certificate_failure, other_failure};
+use crate::tls::Handshake;
 
 pub(crate) fn server_error(db: &DbError) -> ServerError {
     ServerError {

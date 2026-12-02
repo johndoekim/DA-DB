@@ -7,7 +7,6 @@ mod catalog;
 mod connection;
 mod decode;
 mod error;
-mod net;
 mod tls;
 
 use std::time::Duration;
@@ -86,7 +85,7 @@ impl Driver for PostgresDriver {
                 (client, CancelTarget::Driver)
             } else {
                 // TCP는 직접 맺어 연결한 주소를 안다. 취소 요청을 같은 주소로 보낸다(`net` 모듈 설명).
-                let (stream, addr) = net::connect_tcp(&config.host, config.port)
+                let (stream, addr) = dadb_driver_net::connect_tcp(&config.host, config.port)
                     .await
                     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
                 // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.

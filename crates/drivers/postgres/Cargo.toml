@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 dadb-core = { path = "../../core" }
+dadb-driver-net = { path = "../net" }
 async-trait.workspace = true
 thiserror.workspace = true
 tokio-postgres.workspace = true
@@ -17,7 +18,6 @@ tokio = { workspace = true, features = ["rt", "time", "net"] }
 futures-util.workspace = true
 rustls.workspace = true
 tokio-postgres-rustls.workspace = true
-rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
 # net, io-util: 시작 매개변수를 버리는 프록시(tests/read_only.rs)
