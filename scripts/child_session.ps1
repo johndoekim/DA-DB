@@ -17,11 +17,13 @@ UI 자동 확인을 돌릴 자식 세션(child session)을 설치하고 연결�
             아이콘이 남는다. 이미 연결되어 있으면 그대로 둔다.
   -Action   떠 있는 연결기에 알림 영역 메뉴와 같은 동작을 시킨다.
             Show(보기), Hide(숨기기), Restart(다시 시작: 로그아웃 뒤 새로 로그인), Logoff(자식 세션 로그아웃),
-            Disconnect(끝내기: 연결만 끊는다)
+            Disconnect(끝내기: 연결만 끊는다). 연결기가 없어도 Logoff는 끊긴 자식 세션을 로그아웃한다.
 
-끝내기는 연결만 끊는다. 자식 세션과 도우미는 남고, 다시 연결하면 비밀번호 없이 붙는다. 자식 세션은 사용자의 시작 프로그램까지
+끝내기는 연결만 끊는다. 자식 세션과 도우미는 남고, 다시 연결하면 그 세션에 붙는다. 자식 세션은 사용자의 시작 프로그램까지
 한 번 더 띄워 메모리를 약 1.5GB 더 쓴다(#43 1단계). 돌려받으려면 Logoff를 쓴다.
-연결 창은 숨길 때 최소화한다. 화면 밖으로 옮기거나 감추면 원격 데스크톱이 자식 세션 화면을 그리지 않는다(#43 1단계).
+연결 창은 숨길 때 최소화한다. 레지스트리 값 없이 최소화하거나, 창을 감추거나, 다른 창에 가려지면 원격 데스크톱이 자식 세션
+화면을 그리지 않는다. 화면 밖으로 옮기는 것은 한 번 멈춘 일이 있어 쓰지 않는다(#43 1단계).
+연결기는 상태(connecting, waitAgent, ready, restarting, disconnected)를 connector.state에 쓴다. run_in_child.ps1이 읽는다.
 연결 창은 주 모니터 가운데에 뜬다. 처음 로그인은 연결 창 안의 Windows 로그인 화면에서 하고, 다시 붙을 때는 Windows가 자격 증명
 창("Windows 보안")을 띄울 때가 있다. 그 창에 입력할 때까지 연결이 기다리고, 그동안 끝내기도 기다린다(#43 2단계).
 비밀번호는 받거나 저장하지 않는다. 외부에서 들어오는 원격 데스크톱(fDenyTSConnections)은 건드리지 않는다.
@@ -49,6 +51,7 @@ $SetupFile = Join-Path $Root 'setup.json'
 $ChildFile = Join-Path $Root 'child.json'
 $CommandFile = Join-Path $Root 'connector.cmd'
 $ConnectorLog = Join-Path $Root 'connector.log'
+$StateFile = Join-Path $Root 'connector.state'
 $AgentCopy = Join-Path $Root 'screen_agent.ps1'
 $Heartbeat = Join-Path $QueueDir 'agent.alive'
 $TsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
@@ -200,12 +203,23 @@ function Start-Connector {
   if (Test-ConnectorRunning) { Write-Host '이미 연결되어 있다'; exit 0 }
   $pwsh = (Get-Process -Id $PID).Path
   Start-Process $pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-File', "`"$PSCommandPath`"", '-Run', '-Width', $Width, '-Height', $Height) | Out-Null
-  Write-Host '자식 세션 연결 창이 뜬다. 창 안의 Windows 로그인 화면에서 로그인한다(이미 로그인한 세션이면 그대로 붙는다).'
+  Write-Host '자식 세션 연결 창이 주 모니터에 뜬다. 창 안의 로그인 화면이나 Windows 보안 창이 나오면 Windows 비밀번호로 로그인한다.'
   Write-Host '로그인하면 창이 최소화되고 알림 영역 아이콘이 남는다.'
+  exit 0
 }
 
 function Send-Action([string]$name) {
-  if (-not (Test-ConnectorRunning)) { Write-Host '연결기가 떠 있지 않다'; exit 1 }
+  if (-not (Test-ConnectorRunning)) {
+    # 끝내기로 연결만 끊은 뒤에도 메모리를 돌려받을 수 있게, 로그아웃은 연결기 없이도 한다.
+    if ($name -eq 'Logoff') {
+      $childId = [DadbChildWts]::ChildId()
+      if ($childId -gt 0) { [DadbChildWts]::Logoff($childId, $true); Write-Host "자식 세션 $childId 을(를) 로그아웃했다"; exit 0 }
+      Write-Host '자식 세션이 없다'
+      exit 0
+    }
+    Write-Host '연결기가 떠 있지 않다'
+    exit 1
+  }
   Set-Content $CommandFile $name -Encoding utf8
   $deadline = (Get-Date).AddSeconds(5)
   while (Test-Path $CommandFile) {
@@ -225,6 +239,17 @@ function Start-ConnectorLoop {
   $mutex = [Threading.Mutex]::new($true, $MutexName, [ref]$created)
   if (-not $created) { exit 0 }
   New-Item -ItemType Directory -Force $Root | Out-Null
+  # 숨은 프로세스라 실패가 화면에 보이지 않는다. 기록에 남기고 끝낸다.
+  try { Invoke-ConnectorLoop }
+  catch { Write-Log "연결기 오류: $($_.Exception.Message)"; exit 1 }
+  finally {
+    Remove-Item $ChildFile, $StateFile -ErrorAction SilentlyContinue
+    $mutex.ReleaseMutex()
+  }
+  Write-Log '연결기 종료'
+}
+
+function Invoke-ConnectorLoop {
   # 앞의 연결기에 보냈다가 처리되지 않은 명령은 버린다.
   Remove-Item $CommandFile -ErrorAction SilentlyContinue
   if ((Test-Path $ConnectorLog) -and (Get-Item $ConnectorLog).Length -gt 1MB) { Remove-Item $ConnectorLog }
@@ -312,8 +337,10 @@ public static class DadbWindow {
   $notify.ContextMenuStrip = $menu
   $notify.Visible = $true
 
-  # phase: connecting → waitAgent → ready, 또는 restarting → connecting, disconnected
-  $state = @{ phase = 'connecting'; childId = -1; until = $null; last = ''; closing = $false }
+  # phase: connecting → waitAgent → ready, 또는 restarting → connecting, disconnected. run_in_child.ps1이 읽도록 파일에도 쓴다.
+  $state = @{ phase = ''; childId = -1; until = $null; last = ''; closing = $false }
+  $setPhase = { param($phase) $state.phase = $phase; Set-Content $StateFile $phase -Encoding utf8 }
+  & $setPhase 'connecting'
   $hwnd = $form.Handle
 
   $balloon = { param($text) $notify.ShowBalloonTip(5000, 'DA-DB 자식 세션', $text, [Windows.Forms.ToolTipIcon]::Info) }
@@ -333,14 +360,19 @@ public static class DadbWindow {
     Show       = { & $show }
     Hide       = { & $hide }
     Disconnect = { & $finish '끝내기' }
+    # 로그인을 확인하기 전(로그인 화면, 끊긴 세션에 다시 붙는 중)에도 있는 자식 세션을 대상으로 한다.
     Logoff     = {
-      if ($state.childId -gt 0) { Write-Log "로그아웃 $($state.childId)"; [DadbChildWts]::Logoff($state.childId, $true) }
+      $childId = [DadbChildWts]::ChildId()
+      if ($childId -gt 0) { Write-Log "로그아웃 $childId"; [DadbChildWts]::Logoff($childId, $true) }
       & $finish '로그아웃'
     }
     Restart    = {
       Remove-Item $ChildFile -ErrorAction SilentlyContinue
-      $state.phase = 'restarting'
-      if ($state.childId -gt 0) { Write-Log "다시 시작: 로그아웃 $($state.childId)"; [DadbChildWts]::Logoff($state.childId, $true) }
+      & $setPhase 'restarting'
+      # 연결 중이면 먼저 끊는다. 끊긴 뒤(Connected = 0)에야 다시 연결한다.
+      try { if ($ocx.Connected -ne 0) { $ocx.Disconnect() } } catch { Write-Log "끊기 오류: $($_.Exception.Message)" }
+      $childId = [DadbChildWts]::ChildId()
+      if ($childId -gt 0) { Write-Log "다시 시작: 로그아웃 $childId"; [DadbChildWts]::Logoff($childId, $true) }
       & $show
     }
   }
@@ -379,7 +411,10 @@ public static class DadbWindow {
 
         switch ($state.phase) {
           'restarting' {
-            if ($connected -eq 0) { Write-Log '다시 연결'; $state.phase = 'connecting'; $ocx.Connect() }
+            if ($connected -eq 0) { Write-Log '다시 연결'; & $setPhase 'connecting'; $ocx.Connect() }
+            # 연결 중에 누른 다시 시작은 끊기가 듣지 않아 연결이 그대로 이어진다. 있던 자식 세션은 다시 시작할 때 로그아웃했으므로,
+            # 이렇게 붙은 세션은 새로 로그인한 세션이다. 로그인 확인부터 이어간다.
+            elseif ($connected -eq 1 -and $childId -gt 0) { Write-Log '다시 시작 중에 연결됨'; & $setPhase 'connecting' }
           }
           'connecting' {
             if ($connected -eq 1 -and $childId -gt 0 -and $sessionState -eq 0 -and $user) {
@@ -389,25 +424,25 @@ public static class DadbWindow {
                 width = $Width; height = $Height; connectedAt = (Get-Date).ToUniversalTime().ToString('o')
               } | ConvertTo-Json -Compress | Set-Content $ChildFile -Encoding utf8
               Write-Log "로그인 확인: 자식 세션 $childId"
-              $state.phase = 'waitAgent'
+              & $setPhase 'waitAgent'
               $state.until = (Get-Date).AddSeconds(120)
             }
           }
           'waitAgent' {
             $beat = Read-Json $Heartbeat
             $fresh = $beat -and $beat.sessionId -eq $state.childId -and (Get-HeartbeatAge $beat) -lt 10
-            if ($fresh) { Write-Log "도우미 확인 pid=$($beat.pid)"; & $hide; $state.phase = 'ready' }
+            if ($fresh) { Write-Log "도우미 확인 pid=$($beat.pid)"; & $hide; & $setPhase 'ready' }
             elseif ((Get-Date) -gt $state.until) {
               Write-Log '도우미가 120초 안에 시작되지 않았다'
               & $balloon '도우미가 시작되지 않았다. child_session.ps1 -Setup을 다시 실행하고 메뉴의 다시 시작을 누른다'
-              $state.phase = 'ready'
+              & $setPhase 'ready'
             }
           }
         }
         if (($state.phase -in 'waitAgent', 'ready') -and $connected -eq 0) {
           Write-Log '연결이 끊겼다'
           Remove-Item $ChildFile -ErrorAction SilentlyContinue
-          $state.phase = 'disconnected'
+          & $setPhase 'disconnected'
           & $show
           & $balloon '자식 세션 연결이 끊겼다. 메뉴의 다시 시작이나 끝내기를 쓴다'
         }
@@ -423,9 +458,6 @@ public static class DadbWindow {
   Write-Log '연결 요청'
   $timer.Start()
   [Windows.Forms.Application]::Run($form)
-  Remove-Item $ChildFile -ErrorAction SilentlyContinue
-  $mutex.ReleaseMutex()
-  Write-Log '연결기 종료'
 }
 
 switch ($PSCmdlet.ParameterSetName) {

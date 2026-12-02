@@ -18,15 +18,19 @@ child_session.ps1 -Setup이 이 파일을 %LOCALAPPDATA%\DA-DB\child-session\에
 쓴다.
 
 작업(run_in_child.ps1이 넣는다)
-- queue\<id>.job: { "script": "<.ps1 절대 경로>", "args": [...], "cwd": "<폴더>", "timeoutSeconds": 10~7200 }
+- queue\<id>.job: { "script": "<.ps1 절대 경로>", "argsBase64": [...], "cwd": "<폴더>", "timeoutSeconds": 10~7200,
+  "senderPid": <보낸 pid>, "senderStartTicks": <보낸 프로세스 시작 시각> }
   이름이 가장 앞선 것부터 하나씩 .running으로 이름을 바꿔 가져오고, 읽은 즉시 지운다(인자에 테스트 비밀번호가 들어갈 수 있다).
-- cwd에서 pwsh -NoProfile -File <script> <args...>로 실행한다. 표준 출력과 표준 에러는 줄마다 바로 queue\<id>.log에 쓴다(UTF-8).
-- 끝나면 queue\<id>.exit에 종료 코드를 쓴다. 124 제한 시간 초과, 125 작업 파일 오류, 130 취소(queue\<id>.cancel). 시간 초과와
-  취소는 프로세스 트리를 끝낸다.
+- 보낸 쪽(run_in_child.ps1)이 이미 없으면 실행하지 않고 버린다. 실행 중에 사라지면 프로세스 트리를 끝낸다.
+- cwd에서 pwsh -NoProfile -NonInteractive -File <script> <args...>로 실행한다. 표준 입력은 닫는다. 표준 출력과 표준 에러는
+  줄마다 바로 queue\<id>.log에 쓴다(UTF-8).
+- 끝나면 queue\<id>.exit에 종료 코드를 쓴다. 124 제한 시간 초과, 125 작업 파일 오류, 130 취소(queue\<id>.cancel), 1 도우미 오류.
+  시간 초과와 취소는 프로세스 트리를 끝낸다.
 - 인자는 출력하거나 기록하지 않는다.
 #>
 $ErrorActionPreference = 'Stop'
-$Root = $PSScriptRoot
+# 저장소의 원본을 직접 실행해도 작업 트리에 기록을 남기지 않게 위치를 고정한다.
+$Root = Join-Path $env:LOCALAPPDATA 'DA-DB\child-session'
 $QueueDir = Join-Path $Root 'queue'
 $ChildFile = Join-Path $Root 'child.json'
 $Heartbeat = Join-Path $QueueDir 'agent.alive'
@@ -72,10 +76,12 @@ public sealed class DadbJob : IDisposable {
         log.AutoFlush = true;
         var psi = new ProcessStartInfo(pwsh) {
             UseShellExecute = false, WorkingDirectory = cwd,
-            RedirectStandardOutput = true, RedirectStandardError = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
         };
         psi.ArgumentList.Add("-NoProfile");
+        // 아무도 답할 수 없으므로 입력을 묻지 않게 한다(빠진 필수 인자, Read-Host 등은 바로 실패한다).
+        psi.ArgumentList.Add("-NonInteractive");
         psi.ArgumentList.Add("-File");
         psi.ArgumentList.Add(script);
         foreach (var a in args) psi.ArgumentList.Add(a);
@@ -83,6 +89,7 @@ public sealed class DadbJob : IDisposable {
         process.OutputDataReceived += (s, e) => { if (e.Data != null) WriteLine(e.Data); };
         process.ErrorDataReceived += (s, e) => { if (e.Data != null) WriteLine(e.Data); };
         process.Start();
+        process.StandardInput.Close();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
     }
@@ -92,12 +99,16 @@ public sealed class DadbJob : IDisposable {
     // 남은 출력을 받는다. 스크립트가 띄운 프로세스가 살아남아 출력 파이프를 잡고 있으면 끝나지 않으므로 10초까지만 기다린다.
     void Drain() { System.Threading.Tasks.Task.Run(() => process.WaitForExit()).Wait(10000); }
     public int Finish() { Drain(); return process.ExitCode; }
-    public void KillTree() { try { process.Kill(true); } catch (InvalidOperationException) { } Drain(); }
+    // 이미 끝났거나 일부 자손을 끝내지 못해도(AggregateException) 결과 쓰기는 이어간다.
+    public void KillTree() { try { process.Kill(true); } catch (Exception) { } Drain(); }
     public void Dispose() { lock (gate) { closed = true; log.Dispose(); } process.Dispose(); }
 }
 '@
 
-function Write-AgentLog([string]$text) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [$PID] $text" | Add-Content $AgentLog -Encoding utf8 }
+# 기록이 실패해도(파일 잠김 등) 도우미는 계속 돈다.
+function Write-AgentLog([string]$text) {
+  try { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [$PID] $text" | Add-Content $AgentLog -Encoding utf8 } catch { }
+}
 if ((Test-Path $AgentLog) -and (Get-Item $AgentLog).Length -gt 1MB) { Remove-Item $AgentLog -ErrorAction SilentlyContinue }
 
 function Read-Json([string]$path) {
@@ -159,26 +170,37 @@ function Read-Job([string]$path) {
   if (-not $job.cwd -or -not (Test-Path -LiteralPath $job.cwd -PathType Container)) { return @{ error = "실행할 폴더가 없다: $($job.cwd)" } }
   $timeout = [int]$job.timeoutSeconds
   if ($timeout -lt 10 -or $timeout -gt 7200) { return @{ error = "제한 시간은 10~7200초다: $timeout" } }
-  @{ script = [string]$job.script; args = [string[]]@($job.args | Where-Object { $null -ne $_ }); cwd = [string]$job.cwd; timeout = $timeout }
+  # 인자는 base64(UTF-8)로 온다. JSON을 그대로 거치면 ConvertFrom-Json이 날짜처럼 생긴 문자열을 DateTime으로 바꾼다.
+  try { $argv = [string[]]@($job.argsBase64 | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) }) }
+  catch { return @{ error = '인자를 읽지 못했다' } }
+  @{ script = [string]$job.script; args = $argv; cwd = [string]$job.cwd; timeout = $timeout
+    senderPid = [int]$job.senderPid; senderStartTicks = [long]$job.senderStartTicks }
 }
 
+# 작업을 보낸 run_in_child.ps1이 아직 기다리는가. pid가 다시 쓰였을 때를 가리려고 시작 시각까지 비교한다.
+function Test-Sender($job) {
+  $sender = Get-Process -Id $job.senderPid -ErrorAction SilentlyContinue
+  if (-not $sender) { return $false }
+  try { return $sender.StartTime.ToUniversalTime().Ticks -eq $job.senderStartTicks } catch { return $false }
+}
+
+# 작업을 실행하고 종료 코드를 돌려준다. 보낸 쪽이 중간에 사라지면(터미널 닫힘, 강제 종료) 작업을 끝내고 $null을 돌려준다.
 function Invoke-Job([string]$id, $job) {
   $logPath = Join-Path $QueueDir "$id.log"
   $cancelPath = Join-Path $QueueDir "$id.cancel"
   $name = Split-Path $job.script -Leaf
   Write-AgentLog "작업 $id 시작: $name"
-  $run = $null
   try {
     $run = [DadbJob]::new((Get-Process -Id $PID).Path, $job.script, $job.args, $job.cwd, $logPath)
   }
   catch {
     Add-Content $logPath "작업을 시작하지 못했다: $($_.Exception.Message)" -Encoding utf8
-    Set-ExitCode $id 125
-    return
+    return 125
   }
   $deadline = (Get-Date).AddSeconds($job.timeout)
   $nextBeat = Get-Date
   $code = $null
+  $senderGone = $false
   try {
     while (-not $run.HasExited) {
       if (Test-Path $cancelPath) {
@@ -189,16 +211,22 @@ function Invoke-Job([string]$id, $job) {
       }
       if ((Get-Date) -ge $nextBeat) {
         try { Write-Heartbeat $id } catch { Write-AgentLog "하트비트 오류: $($_.Exception.Message)" }
+        if (-not (Test-Sender $job)) { $run.KillTree(); $senderGone = $true; break }
         $nextBeat = (Get-Date).AddSeconds(2)
       }
       Start-Sleep -Milliseconds 200
     }
-    if ($null -eq $code) { $code = $run.Finish() }
+    if (-not $senderGone -and $null -eq $code) { $code = $run.Finish() }
   }
   finally { $run.Dispose() }
   Remove-Item $cancelPath -ErrorAction SilentlyContinue
-  Set-ExitCode $id $code
+  if ($senderGone) {
+    Remove-Item $logPath -ErrorAction SilentlyContinue
+    Write-AgentLog "작업 $id 끝: 보낸 쪽이 사라져 끝냈다"
+    return $null
+  }
   Write-AgentLog "작업 $id 끝: 종료 코드 $code"
+  $code
 }
 
 # 자식 pwsh는 이 콘솔을 함께 쓴다. 출력 코드 페이지를 UTF-8로 두어 한글이 깨지지 않게 한다(#43 1단계).
@@ -219,13 +247,31 @@ while ($true) {
       $taken = $true
       try { Move-Item $next.FullName $running -ErrorAction Stop } catch { $taken = $false }
       if ($taken) {
-        $job = Read-Job $running
-        if ($job.error) {
-          Add-Content (Join-Path $QueueDir "$id.log") $job.error -Encoding utf8
-          Set-ExitCode $id 125
-          Write-AgentLog "작업 $id 오류: $($job.error)"
+        # 가져간 작업은 어떤 경우에도 .exit를 남긴다. 남기지 않으면 보낸 쪽이 끝없이 기다린다.
+        try {
+          $job = Read-Job $running
+          if ($job.error) {
+            Add-Content (Join-Path $QueueDir "$id.log") $job.error -Encoding utf8
+            Set-ExitCode $id 125
+            Write-AgentLog "작업 $id 오류: $($job.error)"
+          }
+          elseif (-not (Test-Sender $job)) {
+            # 보낸 쪽이 기다리지 않는 작업(터미널을 닫았거나 강제로 끝냄)은 실행하지 않는다. 지켜보는 사람이 없다.
+            Write-AgentLog "작업 $id 버림: 보낸 쪽이 없다"
+          }
+          else {
+            $code = Invoke-Job $id $job
+            if ($null -ne $code) { Set-ExitCode $id $code }
+          }
         }
-        else { Invoke-Job $id $job }
+        catch {
+          Write-AgentLog "작업 $id 오류: $($_.Exception.Message)"
+          try {
+            Add-Content (Join-Path $QueueDir "$id.log") "[도우미] 작업을 처리하다 오류가 났다: $($_.Exception.Message)" -Encoding utf8
+            Set-ExitCode $id 1
+          }
+          catch { Write-AgentLog "작업 $id 결과를 쓰지 못했다: $($_.Exception.Message)" }
+        }
         $nextBeat = Get-Date
       }
     }
