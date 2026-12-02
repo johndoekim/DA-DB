@@ -73,7 +73,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         .map_or(tokens.len(), |at| start + at);
     let statement = &tokens[start..end];
 
-    let slots = relation_slots(sql, statement);
+    let slots = relation_slots(sql, statement, dialect);
     let before = statement
         .iter()
         .take_while(|token| token.span.end <= typed.start)
@@ -109,13 +109,16 @@ fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize) -> bool {
     })
 }
 
-/// `"…"`가 닫는 `"`로 끝나는지. 안의 `""`는 따옴표 하나다.
+/// 따옴표 식별자(`"…"`, `` `…` ``)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다.
 fn quoted_ident_closed(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return false;
+    };
     let mut at = 1;
     while at < bytes.len() {
-        if bytes[at] == b'"' {
-            if bytes.get(at + 1) == Some(&b'"') {
+        if bytes[at] == quote {
+            if bytes.get(at + 1) == Some(&quote) {
                 at += 2;
                 continue;
             }
@@ -138,11 +141,16 @@ fn typed_word(sql: &str, cursor: usize) -> Range<usize> {
 }
 
 /// 토큰마다, 그 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류. 괄호 깊이마다 지금 절을 들고 앞에서부터 본다.
-fn relation_slots(sql: &str, tokens: &[Token]) -> Vec<Option<RelationPlace>> {
+///
+/// MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
+/// 자리다. 문장 중간의 `DESC`는 정렬 방향이다.
+fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Option<RelationPlace>> {
+    let mysql = dialect == SqlDialect::MySql;
     let mut clauses: Vec<Option<&str>> = vec![None];
     tokens
         .iter()
-        .map(|token| match token.kind {
+        .enumerate()
+        .map(|(index, token)| match token.kind {
             TokenKind::LParen => {
                 clauses.push(None);
                 None
@@ -165,11 +173,18 @@ fn relation_slots(sql: &str, tokens: &[Token]) -> Vec<Option<RelationPlace>> {
                 {
                     *top = Some(clause);
                 }
-                if token.is_word(sql, "from") || token.is_word(sql, "join") {
+                let describes = mysql
+                    && index == 0
+                    && (token.is_word(sql, "describe") || token.is_word(sql, "desc"));
+                if token.is_word(sql, "from")
+                    || token.is_word(sql, "join")
+                    || (mysql && token.is_word(sql, "straight_join"))
+                {
                     Some(RelationPlace::WithAlias)
-                } else if ["update", "into", "table"]
-                    .iter()
-                    .any(|word| token.is_word(sql, word))
+                } else if describes
+                    || ["update", "into", "table"]
+                        .iter()
+                        .any(|word| token.is_word(sql, word))
                 {
                     Some(RelationPlace::Plain)
                 } else {
@@ -261,7 +276,7 @@ fn place_at(
         && tokens[dot].kind == TokenKind::Dot
         && tokens[dot - 1].is_name()
     {
-        path.push(identifier_name(sql, &tokens[dot - 1]));
+        path.push(identifier_name(sql, &tokens[dot - 1], dialect));
         first = Some(dot - 1);
         if dot < 2 {
             break;
@@ -304,7 +319,7 @@ fn collect_relations(
             continue;
         };
         let mut schema = None;
-        let mut name = identifier_name(sql, first);
+        let mut name = identifier_name(sql, first, dialect);
         at += 1;
         if tokens
             .get(at)
@@ -317,7 +332,7 @@ fn collect_relations(
                 continue;
             };
             schema = Some(name);
-            name = identifier_name(sql, second);
+            name = identifier_name(sql, second, dialect);
             at += 2;
         }
         // `FROM f(…)`는 함수다. `INTO t (열…)`, `TABLE t (…)`의 괄호는 열 목록이라 관계다.
@@ -334,7 +349,7 @@ fn collect_relations(
         let alias = tokens
             .get(at)
             .filter(|token| is_alias(sql, token, dialect) && usable(token))
-            .map(|token| identifier_name(sql, token));
+            .map(|token| identifier_name(sql, token, dialect));
         found.push(RelationRef {
             schema,
             name,
@@ -363,19 +378,23 @@ fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     is_identifier(sql, token, dialect) && !NOT_ALIASES.iter().any(|word| token.is_word(sql, word))
 }
 
-/// 서버가 읽는 이름. 따옴표 없는 단어는 ASCII 소문자로 바꾸고, 따옴표 식별자는 따옴표를 벗기고 `""`를 `"`로
-/// 쓴다(PostgreSQL).
-fn identifier_name(sql: &str, token: &Token) -> Box<str> {
+/// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
+/// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL 방언은 그대로 둔다(MySQL 서버는 접지 않는다. 비교는 `same_name`).
+fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
     let text = &sql[token.span.clone()];
     if token.kind == TokenKind::QuotedIdent {
-        let inner = text.strip_prefix('"').unwrap_or(text);
+        let quote = &text[..1];
+        let inner = &text[1..];
         let inner = if quoted_ident_closed(text) {
-            inner.strip_suffix('"').unwrap_or(inner)
+            inner.strip_suffix(quote).unwrap_or(inner)
         } else {
             inner
         };
-        inner.replace("\"\"", "\"").into()
+        inner.replace(&quote.repeat(2), quote).into()
     } else {
-        text.to_ascii_lowercase().into()
+        match dialect {
+            SqlDialect::Postgres => text.to_ascii_lowercase().into(),
+            SqlDialect::MySql => text.into(),
+        }
     }
 }

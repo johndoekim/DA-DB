@@ -5,6 +5,8 @@
 //!
 //! 바이트 단위로 읽지만 ASCII 문자에서만 자르므로 토큰 범위는 늘 UTF-8 글자 경계에 있다.
 
+mod mysql;
+
 use std::ops::Range;
 
 use super::SqlDialect;
@@ -14,9 +16,10 @@ use super::SqlDialect;
 pub(crate) enum TokenKind {
     /// 키워드나 따옴표 없는 식별자.
     Word,
-    /// `"…"` 식별자.
+    /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``.
     QuotedIdent,
-    /// 문자열(`'…'`, `E'…'`, 달러 따옴표). `body`는 따옴표 안쪽 범위다.
+    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`. `body`는 따옴표 안쪽
+    /// 범위다.
     Str {
         body: Range<usize>,
     },
@@ -27,6 +30,9 @@ pub(crate) enum TokenKind {
     Dot,
     /// 숫자, 연산자, `$1` 같은 매개변수 등 판정에 쓰지 않는 것.
     Other,
+    /// MySQL 실행 주석의 여는 표시(`/*!50001`, `/*M!`)나 닫는 `*/`. 서버에 보낼 문장 글에는 들어가야 하지만(버전
+    /// 조건이 사라지면 안 된다) 판별에서는 뺀다. 안의 코드는 따로 토큰이 된다.
+    ExecutableComment,
 }
 
 /// 토큰 하나. `span`은 SQL 안의 바이트 범위다.
@@ -69,6 +75,7 @@ pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
             pos: 0,
         }
         .run(),
+        SqlDialect::MySql => mysql::lex_mysql(sql),
     }
 }
 
@@ -260,6 +267,7 @@ mod tests {
             TokenKind::Comma => ",",
             TokenKind::Dot => ".",
             TokenKind::Other => "other",
+            TokenKind::ExecutableComment => "exec",
         }
     }
 

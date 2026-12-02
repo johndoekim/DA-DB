@@ -1518,6 +1518,7 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            native_code: None,
         });
         let unreachable = ConnectError::Unreachable("connection refused".into());
 

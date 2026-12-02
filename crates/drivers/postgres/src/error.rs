@@ -21,6 +21,8 @@ pub(crate) fn server_error(db: &DbError) -> ServerError {
             Some(ErrorPosition::Original(position)) => Some(*position),
             Some(ErrorPosition::Internal { .. }) | None => None,
         },
+        // PostgreSQL은 SQLSTATE가 에러를 가리는 번호다.
+        native_code: None,
     }
 }
 

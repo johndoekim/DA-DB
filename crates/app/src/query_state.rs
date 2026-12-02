@@ -756,6 +756,7 @@ mod tests {
             detail: None,
             hint: None,
             position,
+            native_code: None,
         })
     }
 

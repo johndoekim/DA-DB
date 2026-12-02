@@ -724,6 +724,7 @@ fn server_error(sqlstate: &str, message: &str, position: Option<u32>) -> ServerE
         detail: None,
         hint: None,
         position,
+        native_code: None,
     }
 }
 

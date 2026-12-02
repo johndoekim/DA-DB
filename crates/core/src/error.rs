@@ -11,7 +11,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// DB 서버가 돌려준 에러.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message} (SQLSTATE {sqlstate})")]
+#[error("{message} (SQLSTATE {sqlstate}{})", native_code_text(*.native_code))]
 pub struct ServerError {
     /// SQL 표준 에러 코드(예: `42601` 문법 오류).
     pub sqlstate: Box<str>,
@@ -23,6 +23,13 @@ pub struct ServerError {
     pub hint: Option<Box<str>>,
     /// 에러가 난 곳. SQL 안의 글자 위치이고 1부터 센다(바이트가 아니다).
     pub position: Option<u32>,
+    /// DB 고유 에러 번호(예: MySQL 1064). SQLSTATE가 뭉뚱그린 값(`HY000`)인 DB에서 사용자는 이 번호로 찾는다.
+    /// PostgreSQL 서버처럼 SQLSTATE가 그 역할을 하는 DB는 `None`이다.
+    pub native_code: Option<i32>,
+}
+
+fn native_code_text(code: Option<i32>) -> String {
+    code.map_or_else(String::new, |code| format!(", 에러 {code}"))
 }
 
 /// 연결하지 못했을 때의 에러.
@@ -157,7 +164,21 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            native_code: None,
         }
+    }
+
+    #[test]
+    fn server_error_shows_native_code() {
+        let err = ServerError {
+            native_code: Some(1064),
+            ..server_error("42000", "You have an error in your SQL syntax")
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "You have an error in your SQL syntax (SQLSTATE 42000, 에러 1064)"
+        );
     }
 
     #[test]

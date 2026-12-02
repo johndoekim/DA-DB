@@ -281,3 +281,77 @@ fn functions_in_from_are_not_relations() {
         [rel(None, "t", None)]
     );
 }
+
+fn my_site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::MySql)
+}
+
+#[test]
+fn mysql_keyword_list_is_sorted_uppercase() {
+    let keywords = completion_keywords(SqlDialect::MySql);
+    for pair in keywords.windows(2) {
+        assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
+    }
+    for word in keywords {
+        assert!(
+            word.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            "{word}"
+        );
+    }
+    for word in ["SELECT", "STRAIGHT_JOIN", "AUTO_INCREMENT"] {
+        assert!(keywords.binary_search(&word).is_ok(), "{word}");
+    }
+}
+
+#[test]
+fn mysql_completion_inside_backtick_and_comments_has_no_candidates() {
+    for marked in [
+        "SELECT `My T|",
+        "SELECT 1 # c|",
+        r"SELECT 'a\'b|",
+        "SELECT \"x.|",
+    ] {
+        assert_eq!(my_site(marked).place, Place::Nothing, "{marked}");
+    }
+    assert_eq!(my_site("SELECT `a`|").place, Place::General);
+    assert_eq!(my_site("SELECT 1--|").place, Place::General);
+}
+
+#[test]
+fn mysql_names_keep_case() {
+    assert_eq!(
+        my_site("SELECT * FROM Shop.`Order Items` AS OI WHERE |").relations,
+        [rel(Some("Shop"), "Order Items", Some("OI"))]
+    );
+    assert_eq!(my_site("SELECT `a``b`.|").place, member(&["a`b"], None));
+}
+
+#[test]
+fn mysql_relation_places() {
+    assert_eq!(
+        my_site("SELECT * FROM a STRAIGHT_JOIN |").place,
+        Place::Relation(RelationPlace::WithAlias)
+    );
+    assert_eq!(
+        my_site("DESCRIBE |").place,
+        Place::Relation(RelationPlace::Plain)
+    );
+    assert_eq!(
+        my_site("REPLACE INTO |").place,
+        Place::Relation(RelationPlace::Plain)
+    );
+}
+
+#[test]
+fn same_name_rules() {
+    use super::same_name;
+
+    assert!(same_name("users", "users", SqlDialect::Postgres));
+    assert!(!same_name("users", "Users", SqlDialect::Postgres));
+    assert!(same_name("users", "Users", SqlDialect::MySql));
+    assert!(same_name("ORDERS", "orders", SqlDialect::MySql));
+    assert!(!same_name("주문", "주문2", SqlDialect::MySql));
+}
