@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-01
+last_verified: 2026-12-02
 ---
 
 # 아키텍처
@@ -17,14 +17,15 @@ crates/
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait
   config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, 연결 입력값 검증
   drivers/
-    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql)
+    net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 TCP 연결과 TLS 설정·인증서 실패 분류(#27)
     postgres/   # dadb-driver-postgres
-    mysql/
-    sqlite/
+    mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
+    sqlite/     # (#28)
     ...         # DB별 구현(dadb-driver-*)
 ```
 
-DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절).
+DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절). 목록 순서가 새 연결 대화상자의 DB 칸 순서이고, 첫 드라이버가 처음 값이자 측정 모드 연결(`DADB_PROBE_CONNECT`)의 드라이버다.
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 모든 크레이트를 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
@@ -35,7 +36,9 @@ DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기
 ```rust
 #[async_trait::async_trait]
 pub trait Driver: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &'static str;            // 연결 목록 파일의 driver 칸
+    fn name(&self) -> &'static str;          // 화면에 보이는 이름(DB 칸, 연결 행)(#27)
+    fn target_form(&self) -> TargetForm;     // 받는 연결 설정의 모양과 새 연결 기본값(#27)
     fn dialect(&self) -> SqlDialect;         // 실행 전 판별에 쓰는 SQL 방언(#20)
     async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
 }
@@ -88,9 +91,26 @@ pub trait CancelHandle: Send + Sync {
 - **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
 - **`search_path`**(#25): 스키마 없이 쓴 이름을 서버가 찾는 스키마, 찾는 순서대로다(PostgreSQL 서버는 `current_schemas(false)`. `$user`를 풀고 없는 스키마와 암묵적 `pg_catalog`는 뺀다). 트리 연결에서만 부르고, 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다. 이 연결의 설정이라 에디터 연결에서 `SET search_path`로 바꾼 것은 보이지 않는다.
   - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
+  - MySQL 드라이버는 `information_schema`를 읽는다. MySQL의 DB(`CREATE DATABASE`)를 스키마로 보인다(아래 "MySQL 드라이버의 연결과 실행").
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
-**연결 설정**: `ConnectionConfig`는 호스트, 포트, 사용자, 비밀번호, DB 이름, TLS 모드, 접근 방식(`AccessMode::{ReadWrite, ReadOnly}`, #20)을 담는다. 비밀번호는 `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). SQLite(파일 경로)를 더할 때 모양을 넓힌다.
+**연결 설정**(#27에서 두 모양으로 넓혔다. [Task #27 수행계획서](../plans/task_27.md) 3.11절, 4.5절)
+
+```rust
+pub struct ConnectionConfig { pub target: Target, pub access: AccessMode }  // 접근 방식(#20)
+pub enum Target {
+    Network(NetworkTarget),  // host, port, user, password, database, tls
+    File(FileTarget),        // path
+}
+pub enum TargetForm { Network(NetworkDefaults), File }   // 드라이버가 받는 모양
+pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database: &'static str }
+```
+
+- 비밀번호는 `NetworkTarget` 안에 있다. `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). 파일 DB는 비밀번호를 받지 않는다.
+- 드라이버는 자기 모양이 아닌 대상을 받으면 `ConnectError::UnsupportedTarget`으로 실패한다. app은 연결하기 전에 프로필 모양과 드라이버 모양을 맞춰 보므로 보통은 닿지 않는다(아래 "연결 저장"의 모양 불일치).
+- 네트워크를 거치지 않는 연결(파일)의 `Connection::transport`는 `Transport::Local`이다. 상태 줄은 암호화 표시 없이 `연결됨: 이름`이다.
+- `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB다.
+- 파일 모양 드라이버는 아직 없다(#28 SQLite). app은 가짜 파일 드라이버로 시험한다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
 
@@ -104,6 +124,7 @@ pub trait CancelHandle: Send + Sync {
 
 - CA 파일을 지정하면 그 파일의 인증서만 믿는다(OS 저장소는 쓰지 않는다). 드라이버가 연결할 때 tokio 작업 스레드에서 읽는다.
 - PostgreSQL 드라이버는 `rustls`(`ring`)와 `tokio-postgres-rustls`를 쓰고, OS 검증은 `rustls-platform-verifier`가 한다. 공급자는 설정마다 넘기고 프로세스 기본값은 건드리지 않는다. 취소 요청도 연결과 같은 TLS 설정으로 보낸다.
+- 모드에서 `rustls` 설정을 만드는 일과 인증서 실패를 `TlsFailure`로 나누는 일은 `dadb-driver-net`(`tls.rs`)에 있고 두 드라이버가 함께 쓴다(#27). MySQL 드라이버는 `tokio-rustls`로 연결 중간에 TLS로 바꾼다(아래 "MySQL 드라이버의 연결과 실행").
 - `Connection::transport`는 "가능하면"이 실제로 암호화됐는지 알리려고 둔다. 드라이버는 핸드셰이크를 마쳤는지로 정하고, 연결할 때 쿼리를 더 보내지 않는다. 화면은 상태 줄에 `연결됨: 이름 · TLS` / `· 암호화 안 됨`으로 보인다.
 
 **에러**: 상황별 enum으로 나눈다([Rust 코딩 지침](../manual/rust_style.md) 3절). 드라이버의 원인 에러는 `BoxError`로 담는다.
@@ -115,6 +136,7 @@ pub trait CancelHandle: Send + Sync {
 | | `ReadOnlyNotApplied` | 읽기 전용을 요청했는데 DB에 걸지 못했거나 걸렸는지 확인하지 못함(#20) |
 | | `Auth(AuthFailure)` | 클라이언트 쪽에서 인증을 마치지 못함(#21). 갈래: `UnsupportedMethod { supported }`(서버가 요구한 방식을 드라이버가 지원하지 않음. 화면은 지원 방식을 안내한다), `Other`(서버가 보낸 인증 응답이 맞지 않음 등). 서버가 비밀번호를 거절한 것은 `Rejected`다 |
 | | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `Other`. 화면은 갈래마다 할 일을 안내한다 |
+| | `UnsupportedTarget` | 드라이버가 받지 않는 모양의 연결 설정(네트워크 드라이버에 파일 대상 등)(#27). 화면은 연결을 새로 만들게 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
 | | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21) |
@@ -124,7 +146,7 @@ pub trait CancelHandle: Send + Sync {
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답 |
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
-`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터)을 담는다.
+`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터), DB 고유 에러 번호(`native_code: Option<i32>`, MySQL의 `1146` 등, #27)를 담는다. 화면 문구는 `{메시지} (SQLSTATE {sqlstate})`이고 번호가 있으면 `(SQLSTATE 42S02, 에러 1146)`처럼 붙인다. MySQL은 에러 위치를 주지 않는다.
 
 ## app과 드라이버 연결
 
@@ -195,6 +217,7 @@ pub trait CancelHandle: Send + Sync {
   - 누르면 같은 처리 안에서 상태를 "취소 중"으로 바꿔 다음 프레임에 보인다.
   - 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누를 수 있다.
 - **연결 정보**: 창 왼쪽 연결 패널의 저장된 연결로 연결한다(아래 "연결 저장"). 비밀번호는 화면 문구(이름, 연결 대상, 상태, 에러)에 들어가지 않는다.
+- **드라이버 목록**(`app/src/driver_choice.rs`, #27): `MainView`가 드라이버마다 `DriverChoice { id, name, form }`을 만들어 패널과 연결 대화상자에 넘긴다. `match_driver(drivers, profile)`가 저장된 연결을 열 드라이버를 찾는다(`Usable`, 이 빌드에 없는 `Missing`, 모양이 다른 `Mismatch`). 패널의 연결 버튼·행 두 번 누르기와 `MainView`의 연결 흐름이 같은 판단을 쓴다. app은 드라이버 이름으로 분기하지 않는다.
 
 ## 결과 표
 
@@ -301,13 +324,13 @@ pub trait CancelHandle: Send + Sync {
 |---|---|
 | `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기. 막히는 호출을 그대로 내놓는다 |
 | app `ConnectionStore` | 연결 목록(메모리), 상태(`Loading`, `Ready`, `Unreadable`). 파일·키체인 일은 `dadb-io` 스레드에 보낸다 |
-| app `ConnectionPanel`, `connection_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기. 입력값 검증은 편집 대화상자에서만 한다 |
+| app `ConnectionPanel`, `connection_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기. 입력값 검증은 편집 대화상자에서만 한다. 대화상자는 DB 칸(새 연결은 고르고, 편집은 보이기만 한다)과 드라이버 모양대로의 칸을 그린다(#27, 아래) |
 
 **파일**: OS 설정 폴더 아래 `DA-DB/connections.toml`(Windows `%APPDATA%\DA-DB\connections.toml`). 환경변수 `DADB_CONFIG_DIR`가 있으면 그 폴더를 쓴다(측정·확인 스크립트가 쓴다).
 
 ```toml
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-version = 3
+version = 4
 
 [[connections]]
 id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
@@ -322,10 +345,19 @@ tls = "verify-full"          # disable, prefer, require, verify-ca, verify-full(
 tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드시, verify-full은 빼도 된다
 access = "read-only"         # read-write, read-only(#20)
 tag = "production"           # none, production(#20)
+
+[[connections]]                # 파일 DB 항목(#27). 네트워크 칸 없이 path만 둔다
+id = "1764000000000000001"
+name = "로컬 파일"
+driver = "sqlite"
+path = 'C:\data\app.db'
+access = "read-write"
+tag = "none"
 ```
 
 - **형식 2**(#19): `tls`는 반드시 있어야 한다(빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 평문이 된다). `tls_ca_file`은 검증 모드에서만 받는다(libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다). 형식 1 파일은 연결마다 `tls = "disable"`을 넣어 읽고 다음 저장 때 형식 2로 쓴다. 형식을 올리면서 연결 동작이 바뀌지 않게 하려는 것이다.
 - **형식 3**(#20): `access`와 `tag`는 반드시 있어야 한다. 빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 쓰기 가능이 된다. 형식 2 파일은 연결마다 `access = "read-write"`, `tag = "none"`을 넣어 읽고(형식 1은 1 → 2 → 3), 다음 저장 때 형식 3으로 쓴다. 형식 2에 이 칸이 이미 있으면 읽지 않는다.
+- **형식 4**(#27): 항목은 네트워크 항목(`host`, `port`, `user`, `database`, `password`, `tls`, `tls_ca_file`)이거나 파일 항목(`path`)이다. 둘을 섞은 항목과 네트워크 칸이 빠진 네트워크 항목은 읽지 않는다. 형식 3 파일은 모든 항목을 네트워크 항목으로 읽고 다음 저장 때 형식 4로 쓴다. 연결 행의 대상은 네트워크면 `사용자@호스트:포트/DB`(DB가 비면 `/DB`를 붙이지 않는다), 파일이면 경로다.
 - **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 `access`)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
@@ -344,12 +376,15 @@ tag = "production"           # none, production(#20)
 **연결 흐름**
 
 ```
-목록에서 연결 ─▶ 드라이버 찾기 ─▶ 비밀번호 얻기 ──────────────────▶ 지금 연결을 닫음 ─▶ session::connect
-                 (없으면 멈춤)     keychain: 키체인에서 읽기(dadb-io)     (실행 중이면 취소)
-                                     └ 항목 없음, 읽기 실패 ─┐
-                                   ask ──────────────────────┴▶ 비밀번호 묻기 대화상자
-                                                                  └ 취소 ─▶ 아무것도 바꾸지 않음(지금 연결 유지)
+목록에서 연결 ─▶ 드라이버 찾기 ──▶ 비밀번호 얻기 ──────────────────▶ 지금 연결을 닫음 ─▶ session::connect
+                 (없거나 모양이     keychain: 키체인에서 읽기(dadb-io)     (실행 중이면 취소)
+                  다르면 멈춤)        └ 항목 없음, 읽기 실패 ─┐                ▲
+                                    ask ──────────────────────┴▶ 비밀번호 묻기 대화상자
+                                    파일 대상: 얻지 않음 ──────────────────────┘ └ 취소 ─▶ 아무것도 바꾸지 않음
 ```
+
+- **모양 불일치**(#27): 손으로 고친 파일에서 프로필 모양이 드라이버 모양과 다르면 연결 버튼을 끄고 연결 행에 `연결 설정이 드라이버와 맞지 않는다: {driver}`를 보인다. 이 빌드에 없는 드라이버(`이 빌드에 없는 드라이버: {driver}`)와 같은 자리다. 연결 행 둘째 줄은 `{Driver::name} · {연결 대상}`이다.
+- **DB 고르기**(#27): 새 연결 대화상자 맨 위의 DB 칸에서 드라이버를 고른다(처음 값은 목록의 첫 드라이버). 드라이버 모양대로 칸을 그린다. 네트워크는 호스트·포트·사용자·비밀번호·DB 이름·TLS·CA 파일, 파일은 경로와 찾아보기다. 운영 DB·읽기 전용은 두 모양에 같다. DB를 바꾸면 포트·사용자·DB 이름 칸 가운데 앞 드라이버의 기본값 그대로인 칸만 새 기본값으로 바꾸고, 사용자가 고친 값과 다른 모양에서 친 값은 대화상자를 닫을 때까지 남는다. 편집 대화상자의 DB 칸은 드라이버 이름만 보인다(바꿀 수 없다).
 
 - 비밀번호를 얻은 뒤에 지금 연결을 닫는다. 그래서 묻기를 취소해도 지금 연결이 남는다. 연결 상태는 실제 연결을 시도할 때만 바뀐다. 입력값 검증 실패나 키체인 읽기 실패로는 바뀌지 않는다(#9 M-5).
 - 비밀번호를 기다리는 동안 다른 연결을 누르면 앞 요청은 버린다.
@@ -398,7 +433,15 @@ tag = "production"           # none, production(#20)
   - `MERGE`는 잡지 않는다. 늘 `ON` 조건이 있어 "WHERE 없는" 문장이 아니다.
   - 판별은 PostgreSQL 기본값 `standard_conforming_strings = on`을 기준으로 한다.
   - 그래서 운영 DB는 읽기 전용 연결로 막는다.
-- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. 지금은 `SqlDialect::Postgres` 하나다. MySQL·SQLite(#27, #28)는 방언 규칙(백틱, `#` 주석 등)을 더한다.
+- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`와 `SqlDialect::MySql`(MySQL과 MariaDB, #27)이 있다. SQLite(#28)는 방언 규칙을 더한다.
+- **MySQL 방언**(#27, [수행계획서](../plans/task_27.md) 3.9절): MySQL 기본 `sql_mode`(백슬래시 이스케이프 켬, `ANSI_QUOTES` 끔)를 기준으로 한다. 낱말 나누기는 `core/src/sql_check/lexer/mysql.rs`다.
+  - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
+  - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
+  - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`이다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
+  - 읽기 문장에 `DESCRIBE`·`DESC`가 더해지고, 읽기 전용을 푸는 문장에 `tx_read_only`가 더해진다.
+  - 잘못 나눠도 서버가 문법 오류로 거절할 뿐이다. 드라이버가 다중 문장을 켜지 않기 때문이다(아래 "MySQL 드라이버의 연결과 실행").
+  - 따옴표(`quote_identifier`)는 `[A-Za-z_][A-Za-z0-9_$]*`이고 예약어가 아니면 그대로, 아니면 백틱이다. 대문자도 그대로 둔다. 예약어는 MySQL 8.4·9.7과 MariaDB 11.8·12.3 예약어의 합집합(`core/src/ident/keywords.rs`), 자동완성 키워드는 네 서버 `information_schema.KEYWORDS`의 합집합이다. 통합 테스트가 네 서버에서 확인한다.
+  - 자동완성의 이름 비교(`same_name`)는 ASCII 대소문자를 가리지 않는다. 미리 보기 SQL은 ``SELECT * FROM `db`.`t` LIMIT 200;``이다.
 
 **읽기 전용 연결**(`ConnectionConfig.access`)
 - 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 쓰기가 되는 연결을 조용히 돌려주지 않는다.
@@ -406,7 +449,11 @@ tag = "production"           # none, production(#20)
   - 시작 매개변수 `options=-c default_transaction_read_only=on`을 넘긴다.
   - 연결 직후 `SHOW transaction_read_only`가 `on`인지 본다. 연결 시간 제한 안에서 한다.
   - 쓰기는 서버가 `25006`으로 거절한다. 화면은 서버 문구를 그대로 보인다.
-- **`SET`으로 걸지 않는 이유**: `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
+- **MySQL/MariaDB**(#27)
+  - 인증한 뒤 `SET SESSION TRANSACTION READ ONLY`를 보내고 `SELECT @@SESSION.transaction_read_only`가 1인지 본다. MySQL에는 시작 매개변수처럼 연결과 함께 거는 길이 없어 `SET`으로 건다. 그래서 `SET TRANSACTION READ WRITE` 같은 문장으로 풀 수 있고, core `lifts_read_only`가 보내기 전에 막는다.
+  - 쓰기는 서버가 1792(SQLSTATE `25006`)로 거절한다. 네 버전(MySQL 8.4·9.7, MariaDB 11.8·12.3)에서 `INSERT`·`UPDATE`·`DELETE`·`REPLACE`, `CREATE`·`ALTER`·`DROP TABLE`, `TRUNCATE`, `CREATE`·`DROP DATABASE`, `CREATE TEMPORARY TABLE`, `CREATE USER`·`GRANT`가 거절되는 것을 확인했다.
+  - **한계**: 서버 관리 문장 `SET GLOBAL`·`SET PERSIST`·`FLUSH`는 막지 않는다. MariaDB는 `SELECT … INTO OUTFILE`로 서버에 파일을 쓸 수 있다(MySQL은 기본 `secure_file_priv`가 막는다). 저장 프로그램 안에서 푸는 것은 막지 못한다. 새 연결의 기본 사용자가 `root`라 권한이 넓다.
+- **`SET`으로 걸지 않는 이유**(PostgreSQL): `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
 - **연결 풀러**: 시작 매개변수를 버리는 풀러(PgBouncer `ignore_startup_parameters = options`)를 거치면 확인에서 걸려 연결이 실패한다. 실패하는 쪽으로 둔 것은 의도다.
 - **권한 경계가 아니다**: 실수를 막는 장치다. 다른 도구나 의도적인 우회는 막지 못한다. 진짜로 막으려면 DB 계정 권한을 쓴다.
 
@@ -541,3 +588,66 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 `Decode` 에러가 된다.
 - 배열 원소마다 `Value`(24바이트)를 하나씩 쓴다. 원소 100만 개 int4 배열은 받은 바이트(약 8 MB)보다 많은 약 24 MB를 쓴다. #22는 묶음 하나의 크기만 막았다(1,000행 또는 4 MiB). 결과 전체의 메모리 상한은 후속으로 제안한다.
 - `client_encoding`이 UTF8이면 서버가 보내기 전에 바이트를 검사하므로 UTF-8이 아닌 문자열은 오지 않는다(`SQL_ASCII` DB도 서버가 22021 에러를 낸다).
+
+## MySQL 드라이버의 연결과 실행
+
+#27에서 정했다. 정한 이유와 검토한 안은 [Task #27 수행계획서](../plans/task_27.md) 3.4~3.10절과 4.1~4.4절에 있다. `dadb-driver-mysql` 하나가 MySQL과 MariaDB를 맡는다(`Driver::id` `mysql`, 이름 `MySQL/MariaDB`).
+
+- **통신은 드라이버가 직접 한다.** 패킷 틀, 인증, 결과 읽기는 `mysql_common`(=0.38.2, 기본 기능 끔)의 패킷 타입과 인증 함수를 쓰고, 연결 흐름과 소켓은 드라이버가 tokio로 쓴다(`handshake.rs`, `packet.rs`, `connection.rs`). 결과를 `next_chunk`가 당길 때만 읽으려는 것이다(완성된 비동기 클라이언트는 결과를 끝까지 받거나 스트림을 연결에 묶어 둔다, 4.1절).
+- **연결 순서**: TCP(`dadb-driver-net`) → 서버 인사 → 모드에 따라 TLS 요청 → 인증 → `SET SESSION net_write_timeout = 600` → 읽기 전용 걸기. 전체 10초(`CONNECT_TIMEOUT`). 연결 문자셋은 `utf8mb4`, 연결 속성 `program_name=DA-DB`를 보낸다(`performance_schema.session_connect_attrs`에서 이 앱의 연결을 알아볼 수 있다).
+  - **`net_write_timeout`**: 서버는 클라이언트가 결과를 읽지 않으면 이 시간(기본 60초) 뒤 연결을 끊는다. app은 다 받지 않은 결과를 최대 5분 열어 두고, 보기만 하는 동안에는 다음 묶음을 당기지 않으므로 600초로 올린다(MySQL JDBC가 스트리밍할 때 쓰는 값). 사용자가 `SHOW VARIABLES`로 이 세션 값을 보면 600이다.
+  - 쉬는 연결은 서버의 `wait_timeout`(기본 8시간) 뒤 끊긴다. 다음 실행이 `ConnectionLost`가 되고 화면은 다시 연결하게 한다.
+- **능력 플래그**: `CLIENT_MULTI_STATEMENTS`와 `CLIENT_LOCAL_FILES`를 켜지 않는다(테스트로 고정). 서버는 한 번에 문장 하나만 실행하므로 core가 문장을 잘못 나눠도 확인을 거치지 않은 둘째 문장이 실행되지 않는다. 서버가 그래도 LOCAL INFILE 파일을 요청하면 파일을 읽지 않고 빈 응답을 보낸 뒤 에러로 끝낸다. 프로시저 결과를 받으려고 `CLIENT_MULTI_RESULTS`는 켠다.
+- **TLS**: 모드의 뜻은 PostgreSQL과 같다(위 TLS 표). `Prefer`는 서버 인사에 TLS 능력이 있으면 TLS(검증 안 함), 없으면 평문이다. `Require` 이상에서 능력이 없으면 `TlsFailure::ServerRefused`다. `Connection::transport`는 실제로 TLS로 바꿨는지로 정한다.
+- **인증**: `caching_sha2_password`(MySQL 8.0+ 기본)와 `mysql_native_password`(MariaDB 기본). 서버가 방식을 바꾸자고 하면(auth switch) 이 둘 사이에서 따르고, 그 밖은 `AuthFailure::UnsupportedMethod`다.
+  - **평문 연결의 `caching_sha2_password` 전체 인증**: 서버 캐시에 없는 사용자는 비밀번호 자체를 보내야 한다. 평문이면 서버 공개키를 받아 RSA로 암호화해 보내는데, 공개키는 검증하지 않는다. 그래서 중간자가 TLS를 막고("가능하면" 모드) 자기 키를 내밀면 비밀번호를 얻는다. mysql CLI와 JDBC는 기본으로 거절하지만 이 앱은 받는다. "가능하면" 모드의 PostgreSQL도 서버가 평문 비밀번호를 요구하면 보내므로 위험 수준이 같고, 거절하면 TLS를 끈 서버에 처음 연결하는 사용자가 이유를 모른 채 막히기 때문이다(G1 확인). 막아야 하는 연결은 "필수" 이상을 쓴다.
+  - 호스트가 `/`로 시작하면(유닉스 소켓) `ConnectError::Unreachable`이다.
+- **실행**: 문장 하나를 `COM_QUERY`(텍스트 프로토콜)로 보낸다. 열 정의가 오면 `Rows`, OK 패킷이면 `Command { rows_affected }`다. 행은 `next_chunk`가 당길 때만 소켓에서 읽고, 묶음 한도는 PostgreSQL과 같다(바이트는 선 위로 온 값의 길이, NULL은 0).
+  - 다 받지 않은 결과를 버리면 다음 명령 전에 남은 행을 받아서 버린다(PostgreSQL과 같다). 버리는 결과의 서버 에러는 그 결과를 끝낼 뿐이다.
+  - 프로시저(`CALL`)는 열 있는 첫 결과를 돌려주고, 그 결과가 끝날 때 뒤의 결과를 받아서 버린다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
+  - 서버는 행을 만들면서 보내므로 첫 행이 PostgreSQL보다 일찍 온다. 로컬 컨테이너에서 정수 열 하나 10만 행을 받는 시간은 MySQL 9.7 10.8 ms, MariaDB 12.3 14.6 ms(release)다.
+- **에러 대응**
+
+  | MySQL | core |
+  |---|---|
+  | 닿지 못함(주소, 포트, 시간 초과) | `ConnectError::Unreachable` |
+  | 연결할 때 서버가 보낸 에러 패킷(인증 실패 1045, DB 없음 1049, 연결 수 초과 1040 등) | `ConnectError::Rejected` |
+  | 실행 중 에러 패킷 | `QueryError::Server`. `native_code`에 번호. 위치는 없다 |
+  | 서버가 연결을 끊음(소켓 닫힘, 종료·끊김 에러 1053·1927·4031 등) | `QueryError::ConnectionLost` |
+  | 취소 표시가 있고 1317(`ER_QUERY_INTERRUPTED`) | `QueryError::Cancelled`. 표시가 없으면(`max_execution_time`의 3024 등) `Server` |
+  | 값 해석 실패 | `QueryError::Decode { column, source }`. 그 뒤 행은 다음 명령 전에 버린다 |
+
+- **취소**(`cancel.rs`): 연결할 때 서버 인사의 연결 번호를 기억한다. `cancel`은 같은 설정(TLS 포함)으로 새 연결을 맺어 `KILL QUERY {번호}`를 보내고 OK를 받으면 닫고 돌아온다. 서버가 KILL을 처리한 뒤 OK를 보내므로 "서버가 처리한 뒤에 돌아온다"는 약속(위 "Driver trait")을 지킨다. KILL이 서버 에러(대상 연결이 이미 없음 등)면 멈출 것이 없으므로 성공으로 본다.
+  - **시간 제한은 전체 4초다**(`CANCEL_TIMEOUT`). 세션의 `CancelGate`가 나가 있는 취소를 최대 5초 기다리므로, 그 안에 끝나지 않은 KILL은 버리고 `CancelError::Unreachable`로 돌아온다. 늦게 닿은 KILL이 다음 문장을 멈추지 않는 것을 두 서버에서 20회씩 확인했다.
+  - 로컬 컨테이너의 취소 왕복(새 연결 + KILL, 20회 중앙값): MySQL 9.7 평문 2.7 ms·TLS 4.5 ms, MariaDB 12.3 평문 2.7 ms·TLS 7.2 ms. 원격 서버에서는 연결을 맺는 왕복만큼 는다.
+  - **비밀번호를 메모리에 든다**: 취소 핸들이 연결 설정을 들고 있어, 연결(에디터, 트리)이 열린 동안 비밀번호가 메모리에 남는다. PostgreSQL 연결은 맺은 뒤 설정을 버린다(위 "app과 드라이버 연결"). `Password` newtype이라 `Debug`·로그에 나오지 않고, 연결을 버리면 함께 버린다(G1 확인).
+  - **한계**: 연결 수 한도(`max_connections`)에 닿으면 취소 연결을 맺지 못한다. 프록시(ProxySQL, MaxScale, RDS Proxy 등)를 거치면 연결 번호가 서버의 번호와 달라 취소가 닿지 않을 수 있다. 창을 닫을 때 app은 취소를 최대 1초, 앱 종료 훅은 약 200 ms 기다리므로, 그 안에 KILL이 닿지 않으면 실행 중이던 쓰기는 서버에서 끝까지 실행되어 커밋될 수 있다.
+  - **MySQL의 `SELECT SLEEP(n)`**: KILL을 받으면 에러 없이 `1`을 돌려준다(MariaDB는 1317). 그래서 화면은 결과가 먼저 끝난 것으로 보고 "다 받음"을 보인다. 행마다 `SLEEP`을 부르는 쿼리나 실제 오래 걸리는 쿼리는 취소됨이다.
+- **카탈로그**(`catalog.rs`): 모두 `information_schema`를 읽는다. 이름은 `CONVERT(X'…' USING utf8mb4) COLLATE utf8mb4_bin`으로 넣는다(`sql_mode`와 상관없고 대소문자만 다른 이름을 가른다).
+  - `schemas`: DB 목록에서 시스템 DB(`mysql`, `information_schema`, `performance_schema`, `sys`)를 뺀 이름순. `relations`: 테이블(`BASE TABLE`, MariaDB `SYSTEM VERSIONED`)과 뷰(`VIEW`, `SYSTEM VIEW`), MariaDB `SEQUENCE`는 넣지 않는다. `columns`: 정의 순서, 타입은 `COLUMN_TYPE`, 키는 `COLUMN_KEY = 'PRI'`. `search_path`: `DATABASE()`가 있으면 그 하나, 없으면 빈 목록.
+  - **권한 있는 객체만 보인다.** MySQL에는 PostgreSQL 시스템 카탈로그처럼 권한과 상관없이 읽을 곳이 없다.
+  - MariaDB의 열 타입은 표시 폭을 붙인다(`int(10) unsigned`). 서버 문자열을 그대로 보인다.
+  - 1만 테이블 DB의 관계 목록(5회 중앙값): MySQL 9.7 20.8 ms, MariaDB 12.3 63.9 ms. MariaDB의 첫 조회는 테이블 정의 캐시가 비어 944 ms였다. 조회는 트리 전용 연결에서 하므로 에디터는 막히지 않는다.
+
+## MySQL 드라이버의 타입 대응
+
+텍스트 프로토콜은 값을 서버가 만든 문자열로 보낸다. 열 정의의 타입·플래그·문자셋을 보고 `Value`로 바꾼다(`decode.rs`, I/O 없는 순수 함수). 표시 문자열이 서버 문자열과 같은지 네 서버에서 통합 테스트로 확인한다(아래 "표시가 다른 경우"는 그 규칙대로인지 본다).
+
+| MySQL 타입 | `Value` | `ColumnKind` | 비고 |
+|---|---|---|---|
+| `TINYINT`~`BIGINT`, `YEAR` | `Int` | `Int` | `TINYINT(1)`도 `Int`다. mysql CLI처럼 `0`/`1`로 보인다 |
+| `BIGINT UNSIGNED` | `Int`, 넘치면 `Decimal` | `Int` | `i64`에 안 들어가는 값만 `Decimal` |
+| `DECIMAL` | `Decimal` | `Decimal` | 서버 문자열 그대로 |
+| `FLOAT`, `DOUBLE` | `Float` | `Float` | |
+| `CHAR`, `VARCHAR`, `TEXT` 계열, `ENUM`, `SET` | `Text` | `Text` | |
+| `BINARY`, `VARBINARY`, `BLOB` 계열(문자셋 `binary`), `BIT` | `Bytes` | `Bytes` | |
+| `JSON`(MySQL) | `Json` | `Json` | MariaDB의 `JSON`은 `LONGTEXT`라 `Text`다 |
+| `DATE` | `Date` | `Date` | `0000-00-00`처럼 0이 든 날짜는 서버 문자열로 `Other` |
+| `DATETIME`, `TIMESTAMP` | `Timestamp` | `Timestamp` | `TIMESTAMP`는 세션 `time_zone`으로 바꾼 값이고 오프셋 없이 보인다 |
+| `TIME` | `Time`, 0~24시간 밖이면 `Other` | `Time` | MySQL `TIME`은 `-838:59:59`~`838:59:59`다 |
+| `GEOMETRY` 계열, `VECTOR` 등 | `Other` | `Other` | `(geometry)`처럼 타입 이름 |
+
+- 열의 DB 타입 이름은 `information_schema.COLUMNS.DATA_TYPE`과 같은 소문자 이름에 `unsigned`를 붙인다(`int unsigned`, `varchar`).
+- **표시가 서버 문자열과 다른 경우**: 값은 타입대로 넣고 표시는 core 규칙을 따른다. 정렬과 `ColumnKind`가 DB마다 같게 동작하게 하려는 것이다.
+  - 소수 초는 끝의 0을 지운다(`DATETIME(3)`의 `.500`은 `.5`, `.000`은 없음). MySQL은 열의 자릿수만큼 채운다.
+  - `ZEROFILL` 정수(`00042`는 `42`), `YEAR`의 `0000`(`0`), `FLOAT`·`DOUBLE`의 지수 표기.
