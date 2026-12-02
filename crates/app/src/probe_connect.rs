@@ -3,7 +3,7 @@
 //! 연결 정보는 저장하지 않는다. 비밀번호는 환경변수에서 읽어 [`ConnectionConfig`]로만 넘기고 어디에도
 //! 기록하지 않는다. 측정에는 테스트 컨테이너만 쓴다.
 
-use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
+use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Target, TlsMode};
 
 /// 연결 대상 `사용자@호스트:포트/DB`.
 pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
@@ -29,12 +29,14 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
         return None;
     }
     Some(ConnectionConfig {
-        host: host.to_owned(),
-        port,
-        user: user.to_owned(),
-        password: Password::new(password),
-        database: database.to_owned(),
-        tls: TlsMode::Disable,
+        target: Target::Network(NetworkTarget {
+            host: host.to_owned(),
+            port,
+            user: user.to_owned(),
+            password: Password::new(password),
+            database: database.to_owned(),
+            tls: TlsMode::Disable,
+        }),
         access: AccessMode::ReadWrite,
     })
 }
@@ -55,7 +57,7 @@ pub fn parse_probe_tls(text: Option<&str>) -> Option<TlsMode> {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::TlsMode;
+    use dadb_core::{Target, TlsMode};
 
     use super::{parse_probe_expand, parse_probe_target, parse_probe_tls};
 
@@ -86,6 +88,9 @@ mod tests {
     fn parse_probe_target_reads_user_host_port_db() {
         let config = parse_probe_target("postgres@localhost:55432/postgres", "pw").unwrap();
 
+        let Target::Network(config) = config.target else {
+            panic!("네트워크 대상이어야 한다");
+        };
         assert_eq!(
             (&*config.user, &*config.host, config.port, &*config.database),
             ("postgres", "localhost", 55432, "postgres")

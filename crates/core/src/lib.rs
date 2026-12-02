@@ -21,9 +21,12 @@ pub use complete::{
     completion_keywords, completion_site, is_exact_match, match_rank, rank_candidates, same_name,
     suggest_alias,
 };
-pub use connection::{AccessMode, ConnectionConfig, Password, TlsMode};
+pub use connection::{
+    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind, TlsMode,
+};
 pub use driver::{
-    CancelHandle, ChunkLimit, Connection, Driver, Execution, ResultStream, Transport,
+    CancelHandle, ChunkLimit, Connection, Driver, Execution, NetworkDefaults, ResultStream,
+    TargetForm, Transport,
 };
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,

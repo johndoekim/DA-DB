@@ -4,6 +4,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use dadb_core::{
     ColumnKey, ColumnMeta, Connection, Execution, Nullability, QueryError, RelationInfo,
     RelationKind, SqlDialect, statements_to_run,
@@ -96,10 +98,17 @@ async fn checks(server: Server) {
         "int unsigned"
     };
     assert_eq!(
-        conn.columns("test", "b_table").await.expect("열을 읽어야 한다"),
+        conn.columns("test", "b_table")
+            .await
+            .expect("열을 읽어야 한다"),
         [
             column("id", id_type, Nullability::NotNull, ColumnKey::Primary),
-            column("name", "varchar(20)", Nullability::NotNull, ColumnKey::Plain),
+            column(
+                "name",
+                "varchar(20)",
+                Nullability::NotNull,
+                ColumnKey::Plain
+            ),
             column("note", "text", Nullability::Nullable, ColumnKey::Plain),
         ]
     );
@@ -168,7 +177,7 @@ async fn search_path_follows_database(running: &Running, conn: &mut dyn Connecti
     assert_eq!(names, ["test"]);
 
     let mut config = running.root_config().await;
-    config.database = String::new();
+    config.net().database = String::new();
     let mut without_db = connect(&config).await;
     assert_eq!(without_db.search_path().await.expect("읽어야 한다"), []);
 }

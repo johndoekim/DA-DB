@@ -17,6 +17,7 @@ pub use file::{
 pub use keychain::InjectedFailure;
 pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError};
 pub use profile::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    SecretChange, TlsKind, build_profile, connection_label, secret_change,
+    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
+    ProfileInput, ProfileTarget, SecretChange, TlsKind, build_profile, connection_label,
+    secret_change,
 };

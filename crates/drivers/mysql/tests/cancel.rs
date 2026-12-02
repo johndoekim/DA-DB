@@ -3,6 +3,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use std::time::{Duration, Instant};
 
 use dadb_core::{Connection, Execution, QueryError};
@@ -188,7 +190,7 @@ async fn cancel_round_trip_time() {
         let running = start(server).await;
         for tls in [dadb_core::TlsMode::Disable, dadb_core::TlsMode::Require] {
             let mut config = running.config().await;
-            config.tls = tls.clone();
+            config.net().tls = tls.clone();
             let conn = connect(&config).await;
             let cancel = conn.cancel_handle();
             let mut times = Vec::new();

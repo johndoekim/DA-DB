@@ -44,9 +44,10 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution, Nullability,
-    QueryError, RelationInfo, RelationKind, ResultChunk, ResultStream, SchemaInfo, ServerError,
-    SqlDialect, Time, TimestampTz, TlsFailure, TlsMode, Transport, Value,
+    ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution,
+    NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
+    ResultStream, SchemaInfo, ServerError, SqlDialect, Target, TargetForm, Time, TimestampTz,
+    TlsFailure, TlsMode, Transport, Value,
 };
 use tokio::sync::Notify;
 
@@ -235,6 +236,18 @@ impl Driver for FakeDriver {
         "fake"
     }
 
+    fn name(&self) -> &'static str {
+        "가짜 DB"
+    }
+
+    fn target_form(&self) -> TargetForm {
+        TargetForm::Network(NetworkDefaults {
+            port: 5432,
+            user: "postgres",
+            database: "postgres",
+        })
+    }
+
     fn dialect(&self) -> SqlDialect {
         SqlDialect::Postgres
     }
@@ -243,6 +256,9 @@ impl Driver for FakeDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
+        let Target::Network(target) = &config.target else {
+            return Err(ConnectError::UnsupportedTarget);
+        };
         let attempt = self.state.connects.fetch_add(1, Ordering::SeqCst);
         self.state
             .connect_accesses
@@ -253,24 +269,24 @@ impl Driver for FakeDriver {
             .state
             .last_tls
             .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.tls.clone());
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(target.tls.clone());
         *self
             .state
             .last_access
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
-        if config.host == "unreachable" {
+        if target.host == "unreachable" {
             return Err(ConnectError::Unreachable("fake unreachable".into()));
         }
-        if config.host == "tls-untrusted" {
+        if target.host == "tls-untrusted" {
             return Err(ConnectError::Tls(TlsFailure::UnknownIssuer));
         }
-        if config.password.expose().starts_with("wrong") {
+        if target.password.expose().starts_with("wrong") {
             return Err(ConnectError::Rejected(server_error(
                 "28P01",
                 &format!(
                     "password authentication failed for user \"{}\"",
-                    config.user
+                    target.user
                 ),
                 None,
             )));
@@ -297,14 +313,14 @@ impl Driver for FakeDriver {
             self.state.live_connections.fetch_sub(1, Ordering::SeqCst);
             return Err(ConnectError::Rejected(server_error(
                 "53300",
-                &format!("too many connections for role \"{}\"", config.user),
+                &format!("too many connections for role \"{}\"", target.user),
                 None,
             )));
         }
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
             conn: Arc::default(),
-            transport: match config.tls {
+            transport: match target.tls {
                 TlsMode::Disable => Transport::Plain,
                 _ => Transport::Tls,
             },
@@ -735,20 +751,22 @@ mod tests {
     use std::time::Duration;
 
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, Nullability, Password, QueryError,
-        RelationKind, TlsMode,
+        AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
+        QueryError, RelationKind, Target, TlsMode,
     };
 
     use super::FakeDriver;
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            password: Password::new("pw"),
-            database: "postgres".into(),
-            tls: TlsMode::Prefer,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("pw"),
+                database: "postgres".into(),
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
         }
     }

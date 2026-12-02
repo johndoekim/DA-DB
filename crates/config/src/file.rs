@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 use dadb_core::{AccessMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, TlsKind};
+use crate::profile::{
+    ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
+    TlsKind,
+};
 
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -98,88 +101,143 @@ impl From<AccessValue> for AccessMode {
 
 /// 파일의 연결 하나. 프로필과 칸이 같고, TLS 모드는 종류(`tls`)와 CA 파일 경로(`tls_ca_file`) 두 칸으로
 /// 쓴다.
+///
+/// 네트워크 항목은 `host`, `port`, `user`, `database`, `password`, `tls`(`tls_ca_file`)를, 파일 항목은 `path`만
+/// 둔다(형식 4). 둘을 섞은 항목은 읽지 않는다.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileRecord {
     id: ConnectionId,
     name: String,
     driver: String,
-    host: String,
-    port: u16,
-    user: String,
-    database: String,
-    password: PasswordStorage,
-    tls: TlsKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password: Option<PasswordStorage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls: Option<TlsKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls_ca_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     access: AccessValue,
     tag: ConnectionTag,
 }
 
 impl ProfileRecord {
     fn from_profile(profile: &ConnectionProfile) -> Self {
-        let ca_file = match &profile.tls {
-            TlsMode::VerifyCa { ca_file }
-            | TlsMode::VerifyFull {
-                ca_file: Some(ca_file),
-            } => Some(ca_file.to_string_lossy().into_owned()),
-            TlsMode::Disable
-            | TlsMode::Prefer
-            | TlsMode::Require
-            | TlsMode::VerifyFull { ca_file: None } => None,
-        };
-        Self {
+        let mut record = Self {
             id: profile.id,
             name: profile.name.clone(),
             driver: profile.driver.clone(),
-            host: profile.host.clone(),
-            port: profile.port,
-            user: profile.user.clone(),
-            database: profile.database.clone(),
-            password: profile.password,
-            tls: TlsKind::of(&profile.tls),
-            tls_ca_file: ca_file,
+            host: None,
+            port: None,
+            user: None,
+            database: None,
+            password: None,
+            tls: None,
+            tls_ca_file: None,
+            path: None,
             access: profile.access.into(),
             tag: profile.tag,
+        };
+        match &profile.target {
+            ProfileTarget::Network(network) => {
+                record.tls_ca_file = match &network.tls {
+                    TlsMode::VerifyCa { ca_file }
+                    | TlsMode::VerifyFull {
+                        ca_file: Some(ca_file),
+                    } => Some(ca_file.to_string_lossy().into_owned()),
+                    TlsMode::Disable
+                    | TlsMode::Prefer
+                    | TlsMode::Require
+                    | TlsMode::VerifyFull { ca_file: None } => None,
+                };
+                record.host = Some(network.host.clone());
+                record.port = Some(network.port);
+                record.user = Some(network.user.clone());
+                record.database = Some(network.database.clone());
+                record.password = Some(network.password);
+                record.tls = Some(TlsKind::of(&network.tls));
+            }
+            ProfileTarget::File { path } => {
+                record.path = Some(path.to_string_lossy().into_owned());
+            }
         }
+        record
     }
 
     /// `number`는 파일 안에서 몇 번째 연결인지(1부터)다. 오류 문구에 쓴다.
-    ///
-    /// CA 파일은 검증 모드에서만 받는다. libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이
-    /// 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다.
     fn into_profile(self, number: usize) -> Result<ConnectionProfile, LoadError> {
-        let ca_file = self.tls_ca_file.map(PathBuf::from);
-        let tls = match (self.tls, ca_file) {
-            (TlsKind::Disable, None) => TlsMode::Disable,
-            (TlsKind::Prefer, None) => TlsMode::Prefer,
-            (TlsKind::Require, None) => TlsMode::Require,
-            (TlsKind::VerifyCa, Some(ca_file)) => TlsMode::VerifyCa { ca_file },
-            (TlsKind::VerifyCa, None) => {
-                return Err(LoadError::Format(format!(
-                    "{number}번째 연결: tls = \"verify-ca\"에는 tls_ca_file이 있어야 한다"
-                )));
+        let format = |text: &str| LoadError::Format(format!("{number}번째 연결: {text}"));
+        let target = if let Some(path) = self.path {
+            let network_fields = self.host.is_some()
+                || self.port.is_some()
+                || self.user.is_some()
+                || self.database.is_some()
+                || self.password.is_some()
+                || self.tls.is_some()
+                || self.tls_ca_file.is_some();
+            if network_fields {
+                return Err(format(
+                    "path와 host를 함께 쓸 수 없다(파일 항목에는 host, port, user, database, password, tls가 없다)",
+                ));
             }
-            (TlsKind::VerifyFull, ca_file) => TlsMode::VerifyFull { ca_file },
-            (TlsKind::Disable | TlsKind::Prefer | TlsKind::Require, Some(_)) => {
-                return Err(LoadError::Format(format!(
-                    "{number}번째 연결: tls_ca_file은 tls가 verify-ca, verify-full일 때만 쓴다"
-                )));
+            ProfileTarget::File {
+                path: PathBuf::from(path),
             }
+        } else {
+            let missing = |field: &str| format(&format!("{field} 칸이 없다"));
+            ProfileTarget::Network(NetworkProfile {
+                tls: network_tls(
+                    self.tls.ok_or_else(|| missing("tls"))?,
+                    self.tls_ca_file,
+                    number,
+                )?,
+                host: self.host.ok_or_else(|| missing("host"))?,
+                port: self.port.ok_or_else(|| missing("port"))?,
+                user: self.user.ok_or_else(|| missing("user"))?,
+                database: self.database.ok_or_else(|| missing("database"))?,
+                password: self.password.ok_or_else(|| missing("password"))?,
+            })
         };
         Ok(ConnectionProfile {
             id: self.id,
             name: self.name,
             driver: self.driver,
-            host: self.host,
-            port: self.port,
-            user: self.user,
-            database: self.database,
-            password: self.password,
-            tls,
+            target,
             access: self.access.into(),
             tag: self.tag,
         })
+    }
+}
+
+/// 네트워크 항목의 TLS 모드. CA 파일은 검증 모드에서만 받는다. libpq는 `require`에 루트 인증서가 있으면 CA를
+/// 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다.
+fn network_tls(
+    kind: TlsKind,
+    ca_file: Option<String>,
+    number: usize,
+) -> Result<TlsMode, LoadError> {
+    let ca_file = ca_file.map(PathBuf::from);
+    match (kind, ca_file) {
+        (TlsKind::Disable, None) => Ok(TlsMode::Disable),
+        (TlsKind::Prefer, None) => Ok(TlsMode::Prefer),
+        (TlsKind::Require, None) => Ok(TlsMode::Require),
+        (TlsKind::VerifyCa, Some(ca_file)) => Ok(TlsMode::VerifyCa { ca_file }),
+        (TlsKind::VerifyCa, None) => Err(LoadError::Format(format!(
+            "{number}번째 연결: tls = \"verify-ca\"에는 tls_ca_file이 있어야 한다"
+        ))),
+        (TlsKind::VerifyFull, ca_file) => Ok(TlsMode::VerifyFull { ca_file }),
+        (TlsKind::Disable | TlsKind::Prefer | TlsKind::Require, Some(_)) => Err(LoadError::Format(
+            format!("{number}번째 연결: tls_ca_file은 tls가 verify-ca, verify-full일 때만 쓴다"),
+        )),
     }
 }
 
@@ -384,20 +442,51 @@ mod tests {
 
     use dadb_core::{AccessMode, TlsMode};
 
-    use crate::profile::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
+    use crate::profile::{
+        ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
+        ProfileTarget,
+    };
 
     fn profile(id: u64, name: &str, password: PasswordStorage) -> ConnectionProfile {
         ConnectionProfile {
             id: ConnectionId(id),
             name: name.into(),
             driver: "postgres".into(),
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            database: "postgres".into(),
-            password,
-            tls: TlsMode::Disable,
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password,
+                tls: TlsMode::Disable,
+            }),
             access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
+        }
+    }
+
+    fn with_tls(mut profile: ConnectionProfile, tls: TlsMode) -> ConnectionProfile {
+        if let ProfileTarget::Network(network) = &mut profile.target {
+            network.tls = tls;
+        }
+        profile
+    }
+
+    fn tls_of(profile: &ConnectionProfile) -> TlsMode {
+        profile
+            .network()
+            .expect("네트워크 항목이어야 한다")
+            .tls
+            .clone()
+    }
+
+    fn file_profile(id: u64, path: &str) -> ConnectionProfile {
+        ConnectionProfile {
+            id: ConnectionId(id),
+            name: "로컬 파일".into(),
+            driver: "sqlite".into(),
+            target: ProfileTarget::File { path: path.into() },
+            access: AccessMode::ReadOnly,
             tag: ConnectionTag::Untagged,
         }
     }
@@ -500,17 +589,17 @@ tls = "disable"
             (AccessMode::ReadWrite, ConnectionTag::Untagged)
         );
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 3"), "{text}");
+        assert!(text.contains("version = 4"), "{text}");
         assert!(text.contains(r#"access = "read-write""#), "{text}");
         assert!(text.contains(r#"tag = "none""#), "{text}");
     }
 
     #[test]
-    fn version_1_file_becomes_version_3() {
+    fn version_1_file_becomes_version_4() {
         let parsed = parse_connections(ONE_PROFILE).unwrap();
 
         assert_eq!(
-            (parsed[0].tls.clone(), parsed[0].access, parsed[0].tag),
+            (tls_of(&parsed[0]), parsed[0].access, parsed[0].tag),
             (
                 TlsMode::Disable,
                 AccessMode::ReadWrite,
@@ -575,10 +664,7 @@ tls = "disable"
         let profiles: Vec<ConnectionProfile> = modes
             .into_iter()
             .zip(1..)
-            .map(|(tls, id)| ConnectionProfile {
-                tls,
-                ..profile(id, "연결", PasswordStorage::Ask)
-            })
+            .map(|(tls, id)| with_tls(profile(id, "연결", PasswordStorage::Ask), tls))
             .collect();
 
         let parsed = parse_connections(&render_connections(&profiles)).unwrap();
@@ -590,9 +676,9 @@ tls = "disable"
     fn version_1_file_becomes_disable() {
         let parsed = parse_connections(ONE_PROFILE).unwrap();
 
-        assert_eq!(parsed[0].tls, TlsMode::Disable);
+        assert_eq!(tls_of(&parsed[0]), TlsMode::Disable);
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 3"), "{text}");
+        assert!(text.contains("version = 4"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
@@ -605,7 +691,7 @@ tls = "disable"
         .unwrap();
 
         assert_eq!(
-            parsed[0].tls,
+            tls_of(&parsed[0]),
             TlsMode::VerifyFull {
                 ca_file: Some(PathBuf::from(r"C:\certs\rds-ca.pem"))
             }
@@ -658,7 +744,7 @@ tls = "disable"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 3"), "{text}");
+        assert!(text.contains("version = 4"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -683,12 +769,77 @@ tls = "disable"
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 4\n").unwrap_err();
+        let err = parse_connections("version = 5\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 4 }),
+            matches!(err, LoadError::NewerVersion { found: 5 }),
             "{err:?}"
         );
+    }
+
+    /// 형식 3 파일의 연결은 모두 네트워크 항목이다. 다음 저장 때 형식 4로 쓴다.
+    #[test]
+    fn version_3_file_becomes_version_4() {
+        let parsed =
+            parse_connections(&v3_with("access = \"read-write\"\ntag = \"none\"")).unwrap();
+
+        assert_eq!(
+            parsed,
+            vec![profile(7, "로컬 PG", PasswordStorage::Keychain)]
+        );
+        let text = render_connections(&parsed);
+        assert!(text.contains("version = 4"), "{text}");
+        assert!(!text.contains("path"), "{text}");
+    }
+
+    const ONE_FILE_V4: &str = r#"version = 4
+
+[[connections]]
+id = "9"
+name = "로컬 파일"
+driver = "sqlite"
+path = 'C:\data\app.db'
+access = "read-only"
+tag = "none"
+{extra}
+"#;
+
+    #[test]
+    fn version_4_file_with_file_entry_is_read() {
+        let parsed = parse_connections(&ONE_FILE_V4.replace("{extra}", "")).unwrap();
+
+        assert_eq!(parsed, vec![file_profile(9, r"C:\data\app.db")]);
+        let text = render_connections(&parsed);
+        for absent in ["host", "port", "user", "database", "password", "tls"] {
+            assert!(!text.contains(&format!("{absent} =")), "{absent}: {text}");
+        }
+        assert_eq!(parse_connections(&text).unwrap(), parsed);
+    }
+
+    #[test]
+    fn mixed_entry_is_refused() {
+        for extra in [
+            "host = \"localhost\"",
+            "port = 5432",
+            "password = \"ask\"",
+            "tls = \"disable\"",
+        ] {
+            let err = parse_connections(&ONE_FILE_V4.replace("{extra}", extra)).unwrap_err();
+
+            assert!(matches!(err, LoadError::Format(_)), "{extra}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn network_entry_missing_field_is_refused() {
+        let text = v3_with("access = \"read-write\"\ntag = \"none\"")
+            .replace("version = 3", "version = 4")
+            .replace("port = 5432\n", "");
+
+        let err = parse_connections(&text).unwrap_err();
+
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+        assert!(err.to_string().contains("port"), "{err}");
     }
 
     #[test]
@@ -810,7 +961,7 @@ tls = "disable"
         assert!(
             profiles
                 .iter()
-                .all(|profile| profile.tls == TlsMode::Disable)
+                .all(|profile| tls_of(profile) == TlsMode::Disable)
         );
         // 측정 연결은 읽기·쓰기이고 운영 표시가 없다(10만 행 스크롤을 다시 재지 않은 근거).
         assert!(profiles.iter().all(|profile| {
@@ -820,7 +971,7 @@ tls = "disable"
         assert!(
             profiles
                 .iter()
-                .all(|profile| profile.password == PasswordStorage::Ask)
+                .all(|profile| profile.password_storage() == Some(PasswordStorage::Ask))
         );
     }
 

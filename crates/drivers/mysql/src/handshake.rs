@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use dadb_core::{AuthFailure, ConnectError, ConnectionConfig, TlsFailure, TlsMode, Transport};
+use dadb_core::{AuthFailure, ConnectError, NetworkTarget, TlsFailure, TlsMode, Transport};
 use mysql_common::constants::CapabilityFlags;
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{
@@ -73,7 +73,7 @@ pub(crate) struct Established {
 /// 호스트에 TCP로 연결하고 인증까지 마친다. 시간 제한은 부르는 쪽이 건다.
 ///
 /// `/`로 시작하는 호스트(유닉스 소켓)는 받지 않는다. 이 드라이버는 TCP만 쓴다.
-pub(crate) async fn establish(config: &ConnectionConfig) -> Result<Established, ConnectError> {
+pub(crate) async fn establish(config: &NetworkTarget) -> Result<Established, ConnectError> {
     if config.host.starts_with('/') {
         return Err(unreachable(
             "MySQL 드라이버는 소켓 경로를 쓰지 않는다(TCP 호스트를 넣는다)",
@@ -89,7 +89,7 @@ pub(crate) async fn establish(config: &ConnectionConfig) -> Result<Established, 
 pub(crate) async fn handshake(
     tcp: TcpStream,
     addr: SocketAddr,
-    config: &ConnectionConfig,
+    config: &NetworkTarget,
 ) -> Result<Established, ConnectError> {
     let mut packets = Packets::new(Stream::Plain(tcp));
     let greeting = packets.read().await.map_err(unreachable)?;
@@ -164,7 +164,7 @@ pub(crate) async fn handshake(
 async fn start_tls(
     mut packets: Packets<Stream>,
     capabilities: CapabilityFlags,
-    config: &ConnectionConfig,
+    config: &NetworkTarget,
 ) -> Result<Packets<Stream>, ConnectError> {
     let tls_failed = |failure| ConnectError::Tls(failure);
     let mut request = Vec::new();

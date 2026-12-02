@@ -12,7 +12,7 @@ use dadb_config::{
     SecretChange, TlsKind, build_profile, secret_change,
 };
 use dadb_core::TlsMode;
-use dadb_core::{AccessMode, Password};
+use dadb_core::{AccessMode, Password, TargetKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -105,12 +105,13 @@ impl ConnectionForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let previous = profile.map(|profile| profile.password);
-        let port = profile.map(|profile| profile.port.to_string());
+        let previous = profile.and_then(ConnectionProfile::password_storage);
+        let network = profile.and_then(ConnectionProfile::network);
+        let port = network.map(|network| network.port.to_string());
         let text = |value: Option<&str>, default: &'static str| value.unwrap_or(default).to_owned();
         let hint = (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT);
         let save_password = keychain_supported && previous != Some(PasswordStorage::Ask);
-        let tls = profile.map_or(TlsKind::NEW_CONNECTION, |p| TlsKind::of(&p.tls));
+        let tls = network.map_or(TlsKind::NEW_CONNECTION, |n| TlsKind::of(&n.tls));
         let tls_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(TlsKind::ALL.map(TlsKind::label).to_vec()),
@@ -132,7 +133,7 @@ impl ConnectionForm {
             },
         );
         let ca_file = input(
-            &profile.map_or_else(String::new, |p| ca_file_text(&p.tls)),
+            &network.map_or_else(String::new, |n| ca_file_text(&n.tls)),
             false,
             None,
             window,
@@ -147,7 +148,7 @@ impl ConnectionForm {
                 cx,
             ),
             host: input(
-                &text(profile.map(|p| p.host.as_str()), DEFAULT_HOST),
+                &text(network.map(|n| n.host.as_str()), DEFAULT_HOST),
                 false,
                 None,
                 window,
@@ -161,7 +162,7 @@ impl ConnectionForm {
                 cx,
             ),
             user: input(
-                &text(profile.map(|p| p.user.as_str()), DEFAULT_USER),
+                &text(network.map(|n| n.user.as_str()), DEFAULT_USER),
                 false,
                 None,
                 window,
@@ -169,7 +170,7 @@ impl ConnectionForm {
             ),
             password: input("", true, hint, window, cx),
             database: input(
-                &text(profile.map(|p| p.database.as_str()), DEFAULT_DATABASE),
+                &text(network.map(|n| n.database.as_str()), DEFAULT_DATABASE),
                 false,
                 None,
                 window,
@@ -196,6 +197,7 @@ impl ConnectionForm {
         let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
         ProfileInput {
             name: value(&self.name),
+            kind: TargetKind::Network,
             host: value(&self.host),
             port: value(&self.port),
             user: value(&self.user),
@@ -207,6 +209,7 @@ impl ConnectionForm {
             },
             tls: self.tls,
             ca_file: value(&self.ca_file),
+            path: String::new(),
             access: self.access,
             tag: self.tag,
         }
@@ -595,7 +598,7 @@ pub fn open_connection_dialog(
                 };
                 match build_profile(id, &driver, &input) {
                     Ok(profile) => {
-                        let secret = secret_change(previous, profile.password, &typed);
+                        let secret = secret_change(previous, profile.password_storage(), &typed);
                         on_save(profile, secret, cx);
                         true
                     }

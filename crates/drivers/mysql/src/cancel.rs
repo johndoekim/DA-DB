@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use dadb_core::{CancelError, CancelHandle, ConnectionConfig, QueryError};
+use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError};
 
 use crate::command::run_command;
 use crate::handshake::handshake;
@@ -20,7 +20,7 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 /// 연결 하나의 취소 핸들. `Debug`에 비밀번호는 나오지 않는다(`Password`가 가린다).
 #[derive(Debug)]
 pub(crate) struct MySqlCancelHandle {
-    config: ConnectionConfig,
+    config: NetworkTarget,
     addr: SocketAddr,
     connection_id: u32,
     /// 사용자가 취소를 요청했다. 서버의 "멈춤" 에러(1317)를 사용자 취소로 볼지 가른다.
@@ -28,7 +28,7 @@ pub(crate) struct MySqlCancelHandle {
 }
 
 impl MySqlCancelHandle {
-    pub(crate) fn new(config: ConnectionConfig, addr: SocketAddr, connection_id: u32) -> Self {
+    pub(crate) fn new(config: NetworkTarget, addr: SocketAddr, connection_id: u32) -> Self {
         Self {
             config,
             addr,
@@ -77,19 +77,18 @@ impl CancelHandle for MySqlCancelHandle {
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use dadb_core::{AccessMode, CancelHandle as _, ConnectionConfig, Password, TlsMode};
+    use dadb_core::{CancelHandle as _, NetworkTarget, Password, TlsMode};
 
     use super::MySqlCancelHandle;
 
     fn handle() -> MySqlCancelHandle {
-        let config = ConnectionConfig {
+        let config = NetworkTarget {
             host: "localhost".into(),
             port: 3306,
             user: "u".into(),
             password: Password::new("s3cr3t-pw"),
             database: String::new(),
             tls: TlsMode::Disable,
-            access: AccessMode::ReadWrite,
         };
         MySqlCancelHandle::new(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 7)
     }

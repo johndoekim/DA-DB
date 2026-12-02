@@ -531,8 +531,8 @@ impl MainView {
         else {
             return;
         };
-        match profile.password {
-            PasswordStorage::Keychain => {
+        match profile.password_storage() {
+            Some(PasswordStorage::Keychain) => {
                 // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
                 let read = self.store.read(cx).read_password(id);
                 self.pending = Some(cx.spawn_in(window, async move |this, cx| {
@@ -541,7 +541,7 @@ impl MainView {
                         view.pending = None;
                         match password {
                             Ok(Some(password)) => {
-                                let config = profile.config(password);
+                                let config = profile.config(Some(password));
                                 let label = ConnectLabel::of(&profile);
                                 view.start_connect(config, driver, label, Some(id), window, cx);
                             }
@@ -555,9 +555,16 @@ impl MainView {
                     .ok();
                 }));
             }
-            PasswordStorage::Ask => {
+            Some(PasswordStorage::Ask) => {
                 self.pending = None;
                 self.ask_password(profile, driver, None, window, cx);
+            }
+            // 파일 대상은 비밀번호가 없다. 묻지 않고 바로 연결한다.
+            None => {
+                self.pending = None;
+                let config = profile.config(None);
+                let label = ConnectLabel::of(&profile);
+                self.start_connect(config, driver, label, Some(id), window, cx);
             }
         }
     }
@@ -580,7 +587,7 @@ impl MainView {
             cx,
             &prompt,
             Rc::new(move |password, window, cx| {
-                let config = profile.config(password);
+                let config = profile.config(Some(password));
                 let (label, id) = (ConnectLabel::of(&profile), profile.id);
                 let driver = Arc::clone(&driver);
                 view.update(cx, |view, cx| {
@@ -857,10 +864,12 @@ mod tests {
 
     use dadb_config::{
         CONNECTIONS_FILE, ConnectionId, ConnectionProfile, ConnectionTag, FORMAT_VERSION,
-        InjectedFailure, Keychain, PasswordStorage, SecretChange, TlsKind,
+        InjectedFailure, Keychain, NetworkProfile, PasswordStorage, ProfileTarget, SecretChange,
+        TlsKind,
     };
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Nullability, Password, TlsMode, Transport,
+        AccessMode, ColumnKey, ConnectionConfig, NetworkTarget, Nullability, Password, Target,
+        TlsMode, Transport,
     };
     use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
@@ -1104,12 +1113,14 @@ mod tests {
                 id,
                 name: "로컬 PG".into(),
                 driver: "fake".into(),
-                host: "localhost".into(),
-                port: 5432,
-                user: "postgres".into(),
-                database: "postgres".into(),
-                password: PasswordStorage::Keychain,
-                tls: TlsMode::Prefer,
+                target: ProfileTarget::Network(NetworkProfile {
+                    host: "localhost".into(),
+                    port: 5432,
+                    user: "postgres".into(),
+                    database: "postgres".into(),
+                    password: PasswordStorage::Keychain,
+                    tls: TlsMode::Prefer,
+                }),
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
             }
@@ -4211,12 +4222,14 @@ mod tests {
             id,
             name: name.into(),
             driver: "fake".into(),
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            database: "postgres".into(),
-            password: storage,
-            tls: TlsMode::Prefer,
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password: storage,
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
         };
@@ -4575,12 +4588,14 @@ mod tests {
         let fx = Fixture::new();
         let probes = Probes {
             connect: Some(ConnectionConfig {
-                host: "localhost".into(),
-                port: 5432,
-                user: "postgres".into(),
-                password: Password::new("probe-pw"),
-                database: "postgres".into(),
-                tls: TlsMode::Disable,
+                target: Target::Network(NetworkTarget {
+                    host: "localhost".into(),
+                    port: 5432,
+                    user: "postgres".into(),
+                    password: Password::new("probe-pw"),
+                    database: "postgres".into(),
+                    tls: TlsMode::Disable,
+                }),
                 access: AccessMode::ReadWrite,
             }),
             ..Probes::default()
@@ -5092,12 +5107,14 @@ mod tests {
         let fx = Fixture::new();
         let probes = Probes {
             connect: Some(ConnectionConfig {
-                host: "localhost".into(),
-                port: 5432,
-                user: "postgres".into(),
-                password: Password::new("probe-pw"),
-                database: "postgres".into(),
-                tls: TlsMode::Disable,
+                target: Target::Network(NetworkTarget {
+                    host: "localhost".into(),
+                    port: 5432,
+                    user: "postgres".into(),
+                    password: Password::new("probe-pw"),
+                    database: "postgres".into(),
+                    tls: TlsMode::Disable,
+                }),
                 access: AccessMode::ReadWrite,
             }),
             expand: Some("public".into()),

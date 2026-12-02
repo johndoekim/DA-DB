@@ -212,7 +212,9 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use dadb_core::{AccessMode, ConnectionConfig, Driver, Password, QueryError, TlsMode};
+    use dadb_core::{
+        AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, QueryError, Target, TlsMode,
+    };
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{CatalogEvent, CatalogSession, LoadId, LoadTarget, Loaded, start};
@@ -220,12 +222,14 @@ mod tests {
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            password: Password::new("pw"),
-            database: "postgres".into(),
-            tls: TlsMode::Prefer,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("pw"),
+                database: "postgres".into(),
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
         }
     }

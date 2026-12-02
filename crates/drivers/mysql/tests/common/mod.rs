@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, Password, QueryError,
-    TlsMode, Value,
+    AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, NetworkTarget,
+    Password, QueryError, Target, TlsMode, Value,
 };
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
@@ -66,12 +66,14 @@ impl Running {
 
     async fn config_as(&self, user: &str, password: &str) -> ConnectionConfig {
         ConnectionConfig {
-            host: "localhost".into(),
-            port: self.port().await,
-            user: user.into(),
-            password: Password::new(password),
-            database: DATABASE.into(),
-            tls: TlsMode::Disable,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: self.port().await,
+                user: user.into(),
+                password: Password::new(password),
+                database: DATABASE.into(),
+                tls: TlsMode::Disable,
+            }),
             access: AccessMode::ReadWrite,
         }
     }
@@ -156,3 +158,25 @@ pub async fn numbers_sql(conn: &mut dyn Connection, n: u32) -> String {
 
 /// 결과가 끝나지 않은 동안 기다리는 시간 한도.
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// 시험이 연결 설정의 네트워크 칸을 바꾸고 읽는다. 시험 설정은 모두 네트워크 대상이다.
+pub trait NetConfig {
+    fn net(&mut self) -> &mut NetworkTarget;
+    fn net_ref(&self) -> &NetworkTarget;
+}
+
+impl NetConfig for ConnectionConfig {
+    fn net(&mut self) -> &mut NetworkTarget {
+        match &mut self.target {
+            Target::Network(network) => network,
+            Target::File(_) => panic!("시험 설정은 네트워크 대상이어야 한다"),
+        }
+    }
+
+    fn net_ref(&self) -> &NetworkTarget {
+        match &self.target {
+            Target::Network(network) => network,
+            Target::File(_) => panic!("시험 설정은 네트워크 대상이어야 한다"),
+        }
+    }
+}

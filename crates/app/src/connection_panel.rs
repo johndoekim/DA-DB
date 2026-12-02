@@ -122,10 +122,13 @@ pub fn connect_error_text(err: &ConnectError) -> String {
         ),
         ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
         ConnectError::ReadOnlyNotApplied => concat!(
-            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 ",
-            "시작 매개변수(options)를 넘기도록 설정한다"
+            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 ",
+            "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
         )
         .to_owned(),
+        ConnectError::UnsupportedTarget => {
+            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다".to_owned()
+        }
     }
 }
 
@@ -192,14 +195,21 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             access,
             ..
         } => {
+            // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다.
             let transport = match transport {
-                Transport::Tls => "TLS",
-                Transport::Plain => "암호화 안 됨",
+                Transport::Tls => Some("TLS"),
+                Transport::Plain => Some("암호화 안 됨"),
+                Transport::Local => None,
             };
-            match access {
-                AccessMode::ReadWrite => format!("연결됨: {name} · {transport}"),
-                AccessMode::ReadOnly => format!("연결됨: {name} · {transport} · 읽기 전용"),
+            let mut text = format!("연결됨: {name}");
+            if let Some(transport) = transport {
+                text.push_str(" · ");
+                text.push_str(transport);
             }
+            if *access == AccessMode::ReadOnly {
+                text.push_str(" · 읽기 전용");
+            }
+            text
         }
         ConnectionStatus::Failed { message } => format!("연결 실패: {message}"),
     }
@@ -1329,7 +1339,10 @@ impl ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
+    use dadb_config::{
+        ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
+        ProfileTarget,
+    };
     use dadb_core::{AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, Transport};
 
     use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
@@ -1393,12 +1406,14 @@ mod tests {
             id: ConnectionId(1),
             name: "운영 PG".into(),
             driver: "postgres".into(),
-            host: "db".into(),
-            port: 5432,
-            user: "app".into(),
-            database: "app".into(),
-            password: PasswordStorage::Ask,
-            tls: TlsMode::Prefer,
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "db".into(),
+                port: 5432,
+                user: "app".into(),
+                database: "app".into(),
+                password: PasswordStorage::Ask,
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Production,
         };
@@ -1544,7 +1559,31 @@ mod tests {
         );
         assert_eq!(
             connect_error_text(&ConnectError::ReadOnlyNotApplied),
-            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 시작 매개변수(options)를 넘기도록 설정한다"
+            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
+        );
+        assert_eq!(
+            connect_error_text(&ConnectError::UnsupportedTarget),
+            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다"
+        );
+    }
+
+    /// 파일 DB 연결은 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다.
+    #[test]
+    fn local_transport_has_no_encryption_mark() {
+        let connected = |access| ConnectionStatus::Connected {
+            name: "로컬 파일".into(),
+            transport: Transport::Local,
+            access,
+            tag: ConnectionTag::Untagged,
+        };
+
+        assert_eq!(
+            status_text(&connected(AccessMode::ReadWrite)),
+            "연결됨: 로컬 파일"
+        );
+        assert_eq!(
+            status_text(&connected(AccessMode::ReadOnly)),
+            "연결됨: 로컬 파일 · 읽기 전용"
         );
     }
 }

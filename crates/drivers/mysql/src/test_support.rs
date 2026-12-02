@@ -1,6 +1,6 @@
 //! 시험용 MySQL·MariaDB 컨테이너와 TLS 인증서. Docker가 필요하다.
 
-use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
+use dadb_core::{NetworkTarget, Password, TlsMode};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair,
@@ -52,15 +52,14 @@ impl Running {
     }
 
     /// 이 서버에 붙는 설정. 호스트는 `localhost`, TLS는 끈다.
-    pub async fn config(&self, user: &str, password: &str) -> ConnectionConfig {
-        ConnectionConfig {
+    pub async fn config(&self, user: &str, password: &str) -> NetworkTarget {
+        NetworkTarget {
             host: "localhost".into(),
             port: self.port().await,
             user: user.into(),
             password: Password::new(password),
             database: DATABASE.into(),
             tls: TlsMode::Disable,
-            access: AccessMode::ReadWrite,
         }
     }
 }

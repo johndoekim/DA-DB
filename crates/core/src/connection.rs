@@ -64,9 +64,48 @@ pub enum AccessMode {
     ReadOnly,
 }
 
-/// 서버 주소와 계정. 지금은 네트워크로 연결하는 DB만 다룬다.
+/// 드라이버에 넘기는 연결 설정: 연결 대상과 접근 방식.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
+    /// 연결 대상(네트워크 서버나 파일).
+    pub target: Target,
+    /// 쓰기를 허용하는지.
+    pub access: AccessMode,
+}
+
+/// 연결 대상의 두 모양. 드라이버는 자기 모양([`TargetForm`](crate::TargetForm))이 아닌 대상을 받으면
+/// [`ConnectError::UnsupportedTarget`](crate::ConnectError::UnsupportedTarget)으로 실패한다.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// 네트워크로 연결하는 서버(PostgreSQL, MySQL 등).
+    Network(NetworkTarget),
+    /// 파일로 여는 DB(SQLite 등).
+    File(FileTarget),
+}
+
+impl Target {
+    /// 대상의 모양.
+    #[must_use]
+    pub fn kind(&self) -> TargetKind {
+        match self {
+            Self::Network(_) => TargetKind::Network,
+            Self::File(_) => TargetKind::File,
+        }
+    }
+}
+
+/// 연결 대상의 모양. 프로필과 드라이버의 모양이 맞는지 볼 때 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// 네트워크 서버.
+    Network,
+    /// 파일.
+    File,
+}
+
+/// 네트워크 서버의 주소와 계정.
+#[derive(Debug, Clone)]
+pub struct NetworkTarget {
     /// 호스트 이름이나 IP 주소.
     pub host: String,
     /// 포트.
@@ -75,26 +114,36 @@ pub struct ConnectionConfig {
     pub user: String,
     /// 비밀번호.
     pub password: Password,
-    /// 연결할 DB 이름.
+    /// 연결할 DB 이름. 빈 값이면 기본 DB 없이 연결한다(MySQL 등, 받는 DB만).
     pub database: String,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
-    /// 쓰기를 허용하는지.
-    pub access: AccessMode,
+}
+
+/// 파일 DB의 경로. 비밀번호는 받지 않는다.
+#[derive(Debug, Clone)]
+pub struct FileTarget {
+    /// DB 파일 경로.
+    pub path: PathBuf,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessMode, ConnectionConfig, Password, TlsMode};
+    use super::{
+        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind,
+        TlsMode,
+    };
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            password: Password::new("s3cr3t-pw"),
-            database: "postgres".into(),
-            tls: TlsMode::Prefer,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("s3cr3t-pw"),
+                database: "postgres".into(),
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
         }
     }
@@ -105,6 +154,15 @@ mod tests {
 
         assert!(!shown.contains("s3cr3t-pw"), "{shown}");
         assert!(shown.contains("localhost"), "{shown}");
+    }
+
+    #[test]
+    fn target_kinds() {
+        assert_eq!(config().target.kind(), TargetKind::Network);
+        let file = Target::File(FileTarget {
+            path: "app.db".into(),
+        });
+        assert_eq!(file.kind(), TargetKind::File);
     }
 
     #[test]

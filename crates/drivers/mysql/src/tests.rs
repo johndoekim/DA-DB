@@ -262,14 +262,13 @@ async fn unsupported_auth_method_is_reported() {
 
 #[tokio::test]
 async fn socket_path_is_unreachable() {
-    let config = dadb_core::ConnectionConfig {
+    let config = dadb_core::NetworkTarget {
         host: "/var/run/mysqld/mysqld.sock".into(),
         port: 3306,
         user: USER.into(),
         password: dadb_core::Password::new(PASSWORD),
         database: String::new(),
         tls: TlsMode::Disable,
-        access: dadb_core::AccessMode::ReadWrite,
     };
 
     assert!(matches!(

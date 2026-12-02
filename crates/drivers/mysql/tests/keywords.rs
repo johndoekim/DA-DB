@@ -8,7 +8,9 @@ mod common;
 
 use std::borrow::Cow;
 
-use dadb_core::{Connection, Execution, QueryError, SqlDialect, Value, completion_keywords, quote_identifier};
+use dadb_core::{
+    Connection, Execution, QueryError, SqlDialect, Value, completion_keywords, quote_identifier,
+};
 
 use common::{
     MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, all_rows, connect,
@@ -46,7 +48,10 @@ async fn checks(server: Server) {
                 .is_err()
         })
         .collect();
-    assert!(missing.is_empty(), "{server:?}: 자동완성에 없는 키워드 {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "{server:?}: 자동완성에 없는 키워드 {missing:?}"
+    );
 
     let mut broken = Vec::new();
     for word in &words {
@@ -60,7 +65,10 @@ async fn checks(server: Server) {
             broken.push(format!("{name} (따옴표 없이 남김: {bare})"));
         }
     }
-    assert!(broken.is_empty(), "{server:?}: 서버가 받지 않은 이름 {broken:?}");
+    assert!(
+        broken.is_empty(),
+        "{server:?}: 서버가 받지 않은 이름 {broken:?}"
+    );
 }
 
 #[tokio::test]

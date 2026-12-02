@@ -179,3 +179,23 @@ async fn mariadb_latest() {
 async fn mariadb_previous() {
     checks(Server::MariaDb(MARIADB_PREVIOUS)).await;
 }
+
+/// 파일 대상은 네트워크 드라이버가 받지 않는다.
+#[tokio::test]
+async fn file_target_is_unsupported() {
+    use dadb_core::{AccessMode, ConnectError, ConnectionConfig, Driver, FileTarget, Target};
+
+    let config = ConnectionConfig {
+        target: Target::File(FileTarget {
+            path: "app.db".into(),
+        }),
+        access: AccessMode::ReadWrite,
+    };
+
+    let result = dadb_driver_mysql::MySqlDriver.connect(&config).await;
+
+    assert!(
+        matches!(result, Err(ConnectError::UnsupportedTarget)),
+        "파일 대상은 받지 않아야 한다"
+    );
+}

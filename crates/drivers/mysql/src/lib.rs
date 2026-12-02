@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, QueryError, SqlDialect, Value,
+    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, QueryError,
+    SqlDialect, Target, TargetForm, Value,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -58,6 +59,19 @@ impl Driver for MySqlDriver {
         "mysql"
     }
 
+    fn name(&self) -> &'static str {
+        "MySQL/MariaDB"
+    }
+
+    /// DB 이름은 비워 둔다. MySQL 서버는 기본 DB 없이 연결해 서버의 모든 DB를 트리에 보인다.
+    fn target_form(&self) -> TargetForm {
+        TargetForm::Network(NetworkDefaults {
+            port: 3306,
+            user: "root",
+            database: "",
+        })
+    }
+
     fn dialect(&self) -> SqlDialect {
         SqlDialect::MySql
     }
@@ -66,10 +80,13 @@ impl Driver for MySqlDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
+        let Target::Network(target) = &config.target else {
+            return Err(ConnectError::UnsupportedTarget);
+        };
         let connected = async {
-            let established = establish(config).await?;
+            let established = establish(target).await?;
             let cancel = Arc::new(MySqlCancelHandle::new(
-                config.clone(),
+                target.clone(),
                 established.addr,
                 established.connection_id,
             ));
