@@ -95,6 +95,9 @@ pwsh scripts/measure_scroll.ps1 -Connect <사용자@호스트:포트/DB> -Passwo
 pwsh scripts/analyze_scroll.ps1 -Path <결과 파일>  # 튄 프레임 분류(CPU 비율, 페이지 폴트, 뷰)
 pwsh scripts/check_cancel.ps1 -Connect <...> -Password <...> -Container <컨테이너>  # 쿼리 취소
 pwsh scripts/check_ime.ps1 [-Connect <...> -Password <...> -Container <...>]  # 한글 입력 자동 확인(Windows). 연결하면 C9가 서버에서 실행한 SQL도 본다
+pwsh scripts/child_session.ps1 -Setup  # (관리자, 한 번) UI 확인용 자식 세션 설치. -Remove로 되돌린다
+pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1 [인자...]  # UI 확인을 자식 세션에서 돌린다. 그동안 작업지시자는 PC를 쓴다
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 [-Invoke '<이름>|<이름>'] -Name <이름>  # 앱 화면을 찍는다(target/screen/). UI를 고친 뒤 확인
 ```
 
 ## 10. 작업별 진입점
@@ -108,6 +111,7 @@ pwsh scripts/check_ime.ps1 [-Connect <...> -Password <...> -Container <...>]  # 
 | Rust 코드를 쓰거나 리뷰하기 전, lint 설정을 고칠 때 | [mydocs/manual/rust_style.md](mydocs/manual/rust_style.md) |
 | GPUI 업데이트, 에디터·입력 컴포넌트 변경 후 | [mydocs/manual/ime_checklist.md](mydocs/manual/ime_checklist.md) |
 | 성능에 영향을 줄 수 있는 변경을 했을 때 | [mydocs/manual/perf_measurement.md](mydocs/manual/perf_measurement.md) |
+| UI를 자동으로 확인하거나 앱 화면을 찍어 볼 때 | [mydocs/manual/child_session.md](mydocs/manual/child_session.md) |
 | 드라이버를 추가하거나 의존성을 고를 때 | [mydocs/tech/tech_stack.md](mydocs/tech/tech_stack.md) |
 | core 타입이나 Driver trait을 고칠 때 | [mydocs/tech/architecture.md](mydocs/tech/architecture.md) |
 | 기능 범위를 판단할 때 | [mydocs/tech/roadmap.md](mydocs/tech/roadmap.md) |
