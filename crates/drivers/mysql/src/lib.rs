@@ -4,17 +4,15 @@
 //! 다중 문장(`CLIENT_MULTI_STATEMENTS`)과 클라이언트 파일 전송(`CLIENT_LOCAL_FILES`)을 늘 켜고 끌 수 없어 쓰지
 //! 않는다. 이 드라이버는 둘 다 켜지 않아, 서버가 한 번에 문장 하나만 실행하고 클라이언트 파일을 읽지 않는다.
 //! TLS는 PostgreSQL 드라이버와 같은 설정(`dadb-driver-net`)이다.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "연결 계층만 있고 Driver 구현은 다음 단계다. 지금은 테스트만 쓴다"
-    )
-)]
 
 mod auth;
+mod cancel;
 mod capabilities;
+mod catalog;
+mod columns;
 mod command;
+mod connection;
+mod decode;
 mod error;
 mod handshake;
 mod packet;
@@ -24,7 +22,18 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
+
+use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver, QueryError, SqlDialect};
+
+pub use cancel::CANCEL_TIMEOUT;
+
+use crate::cancel::MySqlCancelHandle;
+use crate::connection::MySqlConnection;
+use crate::error::unreachable;
+use crate::handshake::establish;
 
 /// 연결 시간 제한. PostgreSQL 드라이버와 같다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,3 +41,57 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 서버에 알리는 앱 이름(연결 속성 `program_name`). `performance_schema.session_connect_attrs`에서 이 앱의
 /// 연결을 알아볼 수 있다.
 const PROGRAM_NAME: &str = "DA-DB";
+
+/// 서버가 클라이언트에 결과를 쓰다가 포기하는 시간(초). 앱은 다 받지 않은 결과를 최대 5분 열어 두고, 정렬하거나
+/// 보기만 하는 동안에는 다음 묶음을 당기지 않는다. 서버 기본값(60초)이면 큰 결과를 1분 넘게 보다가 스크롤할 때
+/// 연결이 끊긴다. 600초는 MySQL JDBC 드라이버가 스트리밍할 때 쓰는 값(`netTimeoutForStreamingResults`)이다.
+const NET_WRITE_TIMEOUT_SECS: u32 = 600;
+
+/// MySQL·MariaDB 드라이버.
+pub struct MySqlDriver;
+
+#[async_trait::async_trait]
+impl Driver for MySqlDriver {
+    fn id(&self) -> &'static str {
+        "mysql"
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::MySql
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectionConfig,
+    ) -> Result<Box<dyn Connection>, ConnectError> {
+        let connected = async {
+            let established = establish(config).await?;
+            let cancel = Arc::new(MySqlCancelHandle::new(
+                config.clone(),
+                established.addr,
+                established.connection_id,
+            ));
+            let mut conn = MySqlConnection::new(established, cancel);
+            conn.command(&format!(
+                "SET SESSION net_write_timeout = {NET_WRITE_TIMEOUT_SECS}"
+            ))
+            .await
+            .map_err(setup_failed)?;
+            Ok::<_, ConnectError>(conn)
+        };
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connected)
+            .await
+            .map_err(|_| {
+                unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과"))
+            })??;
+        Ok(Box::new(conn))
+    }
+}
+
+/// 연결 직후 설정 문장이 실패했다.
+fn setup_failed(err: QueryError) -> ConnectError {
+    match err {
+        QueryError::Server(err) => ConnectError::Rejected(err),
+        other => unreachable(other),
+    }
+}

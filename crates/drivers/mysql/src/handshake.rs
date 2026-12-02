@@ -58,6 +58,13 @@ pub(crate) struct Established {
     /// 서버의 연결 번호. `KILL QUERY`가 가리킨다.
     pub connection_id: u32,
     pub transport: Transport,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "인증이 어느 길로 끝났는지는 시험만 읽는다(평문 RSA 전체 인증 확인)"
+        )
+    )]
     pub auth: AuthPath,
     /// 연결한 주소. 취소 연결을 같은 주소로 맺는다.
     pub addr: SocketAddr,
