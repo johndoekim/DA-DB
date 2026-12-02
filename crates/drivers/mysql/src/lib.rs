@@ -26,7 +26,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dadb_core::{ConnectError, Connection, ConnectionConfig, Driver, QueryError, SqlDialect};
+use dadb_core::{
+    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, QueryError, SqlDialect, Value,
+};
 
 pub use cancel::CANCEL_TIMEOUT;
 
@@ -77,6 +79,9 @@ impl Driver for MySqlDriver {
             ))
             .await
             .map_err(setup_failed)?;
+            if config.access == AccessMode::ReadOnly {
+                apply_read_only(&mut conn).await?;
+            }
             Ok::<_, ConnectError>(conn)
         };
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, connected)
@@ -85,6 +90,25 @@ impl Driver for MySqlDriver {
                 unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과"))
             })??;
         Ok(Box::new(conn))
+    }
+}
+
+/// 읽기 전용을 걸고, 걸렸는지 확인한다. 걸지 못했거나 확인하지 못하면 쓰기가 되는 연결을 돌려주지 않는다.
+///
+/// MySQL 서버에는 PostgreSQL 시작 매개변수처럼 연결과 함께 거는 길이 없어 세션 설정으로 건다. 그래서 같은 연결에서
+/// `SET … READ WRITE`로 풀 수 있고, 화면이 보내기 전에 막는다(core `lifts_read_only`).
+async fn apply_read_only(conn: &mut MySqlConnection) -> Result<(), ConnectError> {
+    conn.command("SET SESSION TRANSACTION READ ONLY")
+        .await
+        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+    let applied = conn
+        .single_value("SELECT @@SESSION.transaction_read_only")
+        .await
+        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+    if applied == Some(Value::Int(1)) {
+        Ok(())
+    } else {
+        Err(ConnectError::ReadOnlyNotApplied)
     }
 }
 

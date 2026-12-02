@@ -78,3 +78,130 @@ async fn mariadb_latest_cancel() {
 async fn mariadb_previous_cancel() {
     cancel_stops_query(Server::MariaDb(MARIADB_PREVIOUS)).await;
 }
+
+/// 문장이 끝난 뒤(쉬는 연결) 보낸 취소는 다음 문장을 멈추지 않는다. 세션은 취소가 돌아온 뒤 표시를 지우고
+/// 다음 문장을 보낸다(`CancelGate`). 20회 되풀이한다.
+async fn late_kill_does_not_stop_next_statement(server: Server) {
+    let running = start(server).await;
+    let mut conn = connect(&running.config().await).await;
+    let cancel = conn.cancel_handle();
+    for round in 0..20 {
+        cancel.reset();
+        assert_eq!(all_rows(conn.as_mut(), "SELECT 1").await.len(), 1);
+        cancel
+            .cancel()
+            .await
+            .expect("쉬는 연결에도 취소가 닿아야 한다");
+        cancel.reset();
+        let next = run_to_end(
+            conn.as_mut(),
+            "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2) AS t WHERE SLEEP(0.05) = 0",
+        )
+        .await;
+        assert!(
+            next.is_ok(),
+            "{server:?} {round}회: 다음 문장이 멈추면 안 된다: {next:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mysql_latest_late_kill() {
+    late_kill_does_not_stop_next_statement(Server::MySql(MYSQL_LATEST)).await;
+}
+
+#[tokio::test]
+async fn mariadb_latest_late_kill() {
+    late_kill_does_not_stop_next_statement(Server::MariaDb(MARIADB_LATEST)).await;
+}
+
+/// 서버가 스스로 멈춘 것(문장 시간 제한)과 다른 세션의 KILL은 사용자 취소가 아니라 서버 에러다.
+async fn server_stops_are_not_cancelled(server: Server) {
+    let running = start(server).await;
+    let mut conn = connect(&running.config().await).await;
+    conn.cancel_handle().reset();
+
+    let (limit_sql, reset_sql, timeout_code) = if server.is_mariadb() {
+        (
+            "SET SESSION max_statement_time = 0.2",
+            "SET SESSION max_statement_time = 0",
+            1969,
+        )
+    } else {
+        (
+            "SET SESSION max_execution_time = 200",
+            "SET SESSION max_execution_time = 0",
+            3024,
+        )
+    };
+    run_to_end(conn.as_mut(), limit_sql)
+        .await
+        .expect("설정해야 한다");
+    let err = run_to_end(conn.as_mut(), LONG_QUERY)
+        .await
+        .expect_err("시간 제한에 걸려야 한다");
+    assert_eq!(common::native_code(&err), Some(timeout_code), "{err:?}");
+    run_to_end(conn.as_mut(), reset_sql)
+        .await
+        .expect("되돌려야 한다");
+
+    let id = match all_rows(conn.as_mut(), "SELECT CONNECTION_ID()")
+        .await
+        .as_slice()
+    {
+        [row] => match row.as_slice() {
+            [dadb_core::Value::Int(id)] => *id,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    let mut admin = connect(&running.root_config().await).await;
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run_to_end(admin.as_mut(), &format!("KILL QUERY {id}")).await
+    });
+    let err = run_to_end(conn.as_mut(), LONG_QUERY)
+        .await
+        .expect_err("다른 세션의 KILL로 멈춰야 한다");
+    killer
+        .await
+        .expect("작업이 끝나야 한다")
+        .expect("KILL이 끝나야 한다");
+    assert_eq!(common::native_code(&err), Some(1317), "{err:?}");
+}
+
+#[tokio::test]
+async fn mysql_latest_server_stops() {
+    server_stops_are_not_cancelled(Server::MySql(MYSQL_LATEST)).await;
+}
+
+#[tokio::test]
+async fn mariadb_latest_server_stops() {
+    server_stops_are_not_cancelled(Server::MariaDb(MARIADB_LATEST)).await;
+}
+
+/// 취소 요청 왕복 시간(새 연결 + `KILL QUERY`, 쉬는 연결 대상). 평문과 TLS, 20회 중앙값.
+#[tokio::test]
+#[ignore = "측정용: 취소 왕복 시간(release로 돌린다)"]
+async fn cancel_round_trip_time() {
+    for server in [Server::MySql(MYSQL_LATEST), Server::MariaDb(MARIADB_LATEST)] {
+        let running = start(server).await;
+        for tls in [dadb_core::TlsMode::Disable, dadb_core::TlsMode::Require] {
+            let mut config = running.config().await;
+            config.tls = tls.clone();
+            let conn = connect(&config).await;
+            let cancel = conn.cancel_handle();
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let started = Instant::now();
+                cancel.cancel().await.expect("취소가 닿아야 한다");
+                times.push(started.elapsed());
+            }
+            times.sort();
+            println!(
+                "{server:?} {tls:?}: 취소 왕복 중앙값 {:?}, 최대 {:?}",
+                times[10], times[19]
+            );
+        }
+    }
+}

@@ -66,6 +66,21 @@ impl MySqlConnection {
         run_command(&mut self.packets, self.capabilities, sql).await
     }
 
+    /// 첫 행 첫 칸의 값. 행이 없으면 `None`이다. 나머지 행은 받아서 버린다.
+    pub(crate) async fn single_value(&mut self, sql: &str) -> Result<Option<Value>, QueryError> {
+        let Execution::Rows(mut stream) = self.execute(sql).await? else {
+            return Ok(None);
+        };
+        let limit = ChunkLimit {
+            rows: 1,
+            bytes: usize::MAX,
+        };
+        Ok(stream
+            .next_chunk(limit)
+            .await?
+            .and_then(|chunk| chunk.row(0).and_then(|row| row.first().cloned())))
+    }
+
     /// 남은 결과를 받아서 버린다. 버리는 결과의 서버 에러는 그 결과를 끝낼 뿐이라 돌려주지 않는다. 소켓 에러는
     /// 돌려준다(연결이 끊겼다).
     async fn discard_leftover(&mut self) -> Result<(), QueryError> {
