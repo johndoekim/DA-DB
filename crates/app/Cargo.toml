@@ -19,15 +19,10 @@ chrono.workspace = true
 # 드라이버용 tokio 런타임. 첫 연결 때 만든다. macros는 세션 작업의 select!에 쓴다(컴파일 때만 쓴다).
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 
-# 측정용 빌드(frame-probe)에서만 쓴다: UI 스레드 CPU 시간, 페이지 폴트, QPC 시각.
+# 시작 실패 메시지 상자(MessageBoxW, #26). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
+# 아니다. 측정용 빌드(frame-probe)가 쓰는 기능은 아래 [features]에서 켠다.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Performance",
-] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
@@ -42,5 +37,12 @@ workspace = true
 
 [features]
 # 스크롤 프레임 측정용 빌드에서만 켠다. GPUI 프로파일러, 자동 스크롤 코드, UI 스레드 사용량 표본이 들어간다.
+# Windows 기능은 UI 스레드 CPU 시간, 페이지 폴트, QPC 시각에 쓴다.
 # cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
-frame-probe = ["gpui-kit/profiler", "dep:windows"]
+frame-probe = [
+    "gpui-kit/profiler",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_WindowsProgramming",
+    "windows/Win32_System_ProcessStatus",
+    "windows/Win32_System_Performance",
+]

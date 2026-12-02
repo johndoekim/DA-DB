@@ -223,7 +223,7 @@ fn one_megabyte_is_linear() {
     let risks = find_risks(&sql, PG);
     let elapsed = started.elapsed();
 
-    assert!(risks.is_empty());
+    assert_eq!(risks, [] as [super::Risk; 0]);
     assert!(
         elapsed < Duration::from_millis(100),
         "{} 바이트 판별에 {elapsed:?}",
@@ -264,12 +264,12 @@ SELECT (1;2)"
 
 #[test]
 fn split_skips_empty_and_comment_only() {
-    assert!(
+    assert_eq!(
         split(
             " ; /* a */ ;
 "
-        )
-        .is_empty()
+        ),
+        [] as [&str; 0]
     );
 }
 
@@ -322,8 +322,8 @@ SELECT 2; -- c
         ["SELECT 1"],
         "앞 문장 우선"
     );
-    assert!(at_cursor("", 0).is_empty());
-    assert!(at_cursor("-- only", 7).is_empty());
+    assert_eq!(at_cursor("", 0), [] as [&str; 0]);
+    assert_eq!(at_cursor("-- only", 7), [] as [&str; 0]);
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn selection_cutting_a_string_is_one_statement() {
 
 #[test]
 fn selection_out_of_range_is_empty() {
-    assert!(to_run("SELECT 1", 3..50).is_empty());
+    assert_eq!(to_run("SELECT 1", 3..50), [] as [&str; 0]);
     assert!(to_run("한글", 1..2).is_empty(), "글자 경계가 아니다");
 }
 

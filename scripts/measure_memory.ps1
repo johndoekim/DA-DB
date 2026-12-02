@@ -18,6 +18,9 @@ TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/per
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
+.PARAMETER Exe
+실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
+
 .EXAMPLE
 pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
@@ -26,8 +29,8 @@ pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Pass
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
-  [int]$Runs = 5,
-  [int]$WaitSeconds = 10,
+  [ValidateRange(1, 100)] [int]$Runs = 5,
+  [ValidateRange(1, 600)] [int]$WaitSeconds = 10,
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [string]$Connect = '',
   [string]$Password = '',
@@ -41,7 +44,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 
 # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
@@ -80,6 +83,17 @@ function Get-GpuBytes([int]$procId) {
   }
 }
 
+# 개인 작업 집합(바이트). 성능 카운터를 읽지 못하면 없음으로 두고, 판정 값(Private Bytes)은 그대로 낸다.
+function Get-PrivateWorkingSet([int]$procId) {
+  try {
+    $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $procId"
+  }
+  catch {
+    return $null
+  }
+  if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
+}
+
 function Measure-Once {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
@@ -96,18 +110,20 @@ function Measure-Once {
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+  # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자가 앱을 붙잡으면 실패한 앱을 잰다(#26).
+  $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
   $proc = [Diagnostics.Process]::Start($psi)
   try {
     Start-Sleep -Seconds $WaitSeconds
     if ($proc.HasExited) { throw "앱이 ${WaitSeconds}초 안에 종료됐다(종료 코드 $($proc.ExitCode))" }
     $proc.Refresh()
-    $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($proc.Id)"
+    $privateWorkingSet = Get-PrivateWorkingSet $proc.Id
     $gpu = Get-GpuBytes $proc.Id
     $connections = if ($Connect) { Get-AppConnectionCount } else { $null }
     [pscustomobject]@{
       PrivateBytes = $proc.PrivateMemorySize64
       WorkingSet = $proc.WorkingSet64
-      PrivateWorkingSet = if ($perf) { [long]$perf.WorkingSetPrivate } else { $null }
+      PrivateWorkingSet = $privateWorkingSet
       GpuDedicated = $gpu.Dedicated
       GpuShared = $gpu.Shared
       # 연결 측정에서 앱 연결이 정확히 둘(에디터와 트리)이 아니면 무효다.

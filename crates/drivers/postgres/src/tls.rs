@@ -467,7 +467,7 @@ mod tests {
         match failure(E::NotValidForName) {
             Some(TlsFailure::NameMismatch { host, presented }) => {
                 assert_eq!(host, "10.0.0.5");
-                assert!(presented.is_empty());
+                assert_eq!(presented, [] as [String; 0]);
             }
             other => panic!("{other:?}"),
         }

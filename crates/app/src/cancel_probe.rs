@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::{App, Entity, Window};
 
+use crate::probe_file::write_new;
 use crate::query_state::{Elapsed, Progress, QueryState};
 use crate::result_panel::ResultPanel;
 
@@ -121,7 +122,7 @@ impl Runner {
     fn finish(mut self, last: &str, cx: &mut App) {
         self.lines.push(last.to_owned());
         // 쓰기에 실패하면 스크립트가 결과 파일이 없는 것으로 알아챈다.
-        let _ = std::fs::write(&self.path, self.lines.join("\n") + "\n");
+        let _ = write_new(&self.path, &(self.lines.join("\n") + "\n"));
         cx.quit();
     }
 }

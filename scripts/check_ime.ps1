@@ -44,6 +44,9 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
 
 결과와 캡처는 target/measure/ime-<시각>/에 둔다. 캡처에는 앱 창 주변이 함께 찍힐 수 있어 저장소에 넣지 않는다.
 
+.PARAMETER Exe
+실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
+
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_ime.ps1
@@ -68,7 +71,7 @@ $DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀�
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 $outDir = Join-Path $repoRoot ("target/measure/ime-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -366,6 +369,8 @@ if ($Connect) {
 $configDir = Join-Path $outDir 'config'
 New-Item -ItemType Directory -Force $configDir | Out-Null
 $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+# 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자를 앱 창으로 잡지 않는다(#26).
+$psi.Environment['DADB_NO_ERROR_BOX'] = '1'
 $proc = [Diagnostics.Process]::Start($psi)
 $script:report = @()
 $script:failed = 0

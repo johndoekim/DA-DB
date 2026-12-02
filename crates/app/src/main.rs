@@ -21,6 +21,7 @@ mod local_zone;
 mod main_view;
 mod panel_rows;
 mod probe_connect;
+mod probe_file;
 mod query_state;
 mod result_panel;
 mod run_guard;
@@ -50,6 +51,9 @@ use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 
 const WINDOW_TITLE: &str = "DA-DB";
 
+/// 창을 열지 못했을 때의 종료 코드.
+const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
+
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -57,7 +61,9 @@ fn main() {
             gpui_kit::init(cx);
             if let Err(err) = open_main_window(cx) {
                 report_startup_failure(&err);
-                cx.quit();
+                // 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고, `run`이
+                // 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
+                std::process::exit(STARTUP_FAILURE_EXIT_CODE);
             }
         });
 }
@@ -134,10 +140,96 @@ fn probe_window_bounds(_: &Probes, _: &App) -> Option<gpui_kit::WindowBounds> {
     None
 }
 
+/// 시작 실패를 알리는 문구. 원인을 모두 잇는다. 창 열기와 드라이버 목록의 오류만 오므로 비밀값이 없다.
+fn startup_failure_text(err: &anyhow::Error) -> String {
+    format!("창을 열지 못했습니다: {err:#}")
+}
+
+/// 시작 실패를 알린다. release 빌드에는 콘솔이 없어 표준 에러가 보이지 않으므로 Windows에서는 메시지 상자를
+/// 띄운다. 로그 파일은 로깅 크레이트를 정할 때 다시 본다.
 #[expect(
     clippy::print_stderr,
-    reason = "로깅 크레이트를 정하기 전까지 시작 실패를 알릴 곳이 표준 에러뿐이다"
+    reason = "로깅 크레이트를 정하기 전까지 콘솔에서 띄운 경우에는 표준 에러로 알린다"
 )]
 fn report_startup_failure(err: &anyhow::Error) {
-    eprintln!("창을 열지 못했습니다: {err:#}");
+    let text = startup_failure_text(err);
+    eprintln!("{text}");
+    #[cfg(windows)]
+    if error_box(std::env::var_os(NO_ERROR_BOX_ENV)) == ErrorBox::Show {
+        show_error_box(WINDOW_TITLE, &text);
+    }
+}
+
+/// 값이 있으면 시작 실패를 메시지 상자 없이 알린다. 측정 스크립트가 넘긴다. 상자는 확인을 누를 때까지 앱을
+/// 붙잡아서, 스크립트가 종료 코드로 실패를 바로 알지 못하고 상자만 띄운 프로세스를 재게 된다(#26 최종 검토).
+#[cfg(windows)]
+const NO_ERROR_BOX_ENV: &str = "DADB_NO_ERROR_BOX";
+
+/// 시작 실패를 메시지 상자로도 알릴지.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorBox {
+    Show,
+    Skip,
+}
+
+/// [`NO_ERROR_BOX_ENV`]의 값으로 정한다. 값이 없거나 비어 있으면 띄운다.
+#[cfg(windows)]
+fn error_box(value: Option<std::ffi::OsString>) -> ErrorBox {
+    if value.is_some_and(|value| !value.is_empty()) {
+        ErrorBox::Skip
+    } else {
+        ErrorBox::Show
+    }
+}
+
+/// 오류 메시지 상자를 띄우고 확인을 누를 때까지 기다린다.
+///
+/// 다른 스레드에서 띄우고 기다린다. 메인 스레드에서 띄우면 상자의 모달 루프가 메인 스레드로 온 GPUI 작업을
+/// 돌리는데, 그때 `run` 콜백이 App을 빌리고 있어 그 작업이 App을 다시 빌리면 패닉한다(#26 최종 검토).
+#[cfg(windows)]
+fn show_error_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+    use windows::core::HSTRING;
+
+    let (title, text) = (HSTRING::from(title), HSTRING::from(text));
+    let shown = std::thread::Builder::new()
+        .name("dadb-error-box".into())
+        .spawn(move || {
+            // SAFETY: 두 문자열은 이 호출 동안 살아 있는 NUL로 끝나는 UTF-16(`HSTRING`)이고, 부모 창은 없다.
+            unsafe {
+                MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+            }
+        });
+    // 스레드를 만들지 못하면 상자 없이 끝낸다. 표준 에러에는 이미 썼다.
+    if let Ok(shown) = shown {
+        let _ = shown.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_failure_text;
+
+    #[cfg(windows)]
+    #[test]
+    fn error_box_is_skipped_only_with_value() {
+        use super::{ErrorBox, error_box};
+
+        assert_eq!(error_box(None), ErrorBox::Show);
+        assert_eq!(error_box(Some("".into())), ErrorBox::Show);
+        assert_eq!(error_box(Some("1".into())), ErrorBox::Skip);
+    }
+
+    #[test]
+    fn startup_failure_text_shows_causes() {
+        let err = anyhow::anyhow!("디스플레이 없음").context("창 만들기 실패");
+
+        assert_eq!(
+            startup_failure_text(&err),
+            "창을 열지 못했습니다: 창 만들기 실패: 디스플레이 없음"
+        );
+    }
 }

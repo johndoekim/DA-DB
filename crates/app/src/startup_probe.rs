@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::probe_file::write_new;
+
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const STARTUP_PROBE_ENV: &str = "DADB_STARTUP_PROBE";
 
@@ -23,13 +25,15 @@ pub fn ready_stamp(now: SystemTime) -> String {
         .to_string()
 }
 
-/// 준비 시각을 결과 파일에 쓴다. 스크립트와의 약속은 "밀리초 정수 한 줄"이다.
+/// 준비 시각을 결과 파일에 쓴다. 스크립트와의 약속은 "밀리초 정수 한 줄"이다. 이미 있는 파일은 덮어쓰지
+/// 않는다([`write_new`]).
 pub fn record_ready(path: &Path, now: SystemTime) -> std::io::Result<()> {
-    std::fs::write(path, ready_stamp(now))
+    write_new(path, &ready_stamp(now))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -57,17 +61,30 @@ mod tests {
     }
 
     #[test]
+    fn ready_stamp_before_epoch_is_zero() {
+        assert_eq!(ready_stamp(UNIX_EPOCH - Duration::from_millis(1)), "0");
+    }
+
+    /// 스크립트와의 약속(밀리초 정수 한 줄)을 문자열로 확인한다.
+    #[test]
     fn record_ready_writes_stamp() {
-        let path = std::env::temp_dir().join(format!(
-            "dadb_startup_probe_test_{}.txt",
-            std::process::id()
-        ));
-        let now = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready.txt");
 
-        record_ready(&path, now).unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        record_ready(&path, UNIX_EPOCH + Duration::from_millis(1_700_000_000_123)).unwrap();
 
-        assert_eq!(written.trim(), ready_stamp(now));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1700000000123");
+    }
+
+    #[test]
+    fn record_ready_keeps_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready.txt");
+        std::fs::write(&path, "옛 내용").unwrap();
+
+        let err = record_ready(&path, UNIX_EPOCH + Duration::from_millis(1)).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "옛 내용");
     }
 }

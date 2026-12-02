@@ -1651,7 +1651,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         let CatalogOpen::Open {
             session: catalog,
             events: mut catalog_events,
@@ -1659,6 +1658,9 @@ mod tests {
         else {
             panic!("트리 연결이 열려야 한다");
         };
+        // `open`은 트리 연결을 맺기 시작한 뒤 돌아온다. 그래서 트리 연결이 열린 뒤에 센다(#26: 바쁜 CI에서
+        // 돌아온 직후에는 1일 때가 있었다).
+        assert_eq!(state.connects.load(Ordering::SeqCst), 2);
         session
             .handle()
             .execute(RUN, vec!["fake rows 1".into()], CHUNK, EARLIER_TABS);
