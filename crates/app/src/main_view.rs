@@ -28,6 +28,7 @@ use crate::connection_panel::{
     PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::ConnectionStore;
+use crate::driver_choice::DriverChoice;
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
@@ -130,8 +131,8 @@ impl MainView {
         storage: Storage,
     ) -> Self {
         let store = cx.new(|cx| ConnectionStore::new(storage.config_dir, storage.keychain, cx));
-        let driver_ids = drivers.iter().map(|driver| driver.id()).collect();
-        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), driver_ids, cx));
+        let choices = driver_choices(&drivers);
+        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
         // 창이 뜨자마자 입력할 수 있어야 한다(콜드 스타트의 끝점이 "입력할 수 있을 때"다).
         editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -448,17 +449,17 @@ impl MainView {
             return;
         }
         let keychain_supported = store.keychain_supported();
-        // 새 연결은 목록의 첫 드라이버로 만든다(DB를 고르는 칸은 아직 없다).
-        let (id, driver) = if let Some(profile) = &profile {
-            (profile.id, profile.driver.clone())
-        } else {
-            let Some(driver) = self.drivers.first() else {
-                return;
-            };
-            (store.new_id(), driver.id().to_owned())
-        };
-        let form =
-            cx.new(|cx| ConnectionForm::new(profile.as_ref(), keychain_supported, window, cx));
+        // 새 연결은 DB 칸에서 고른 드라이버로 만든다. 처음 값은 목록의 첫 드라이버다.
+        if profile.is_none() && self.drivers.is_empty() {
+            return;
+        }
+        let id = profile
+            .as_ref()
+            .map_or_else(|| store.new_id(), |profile| profile.id);
+        let choices = driver_choices(&self.drivers);
+        let form = cx.new(|cx| {
+            ConnectionForm::new(profile.as_ref(), choices, keychain_supported, window, cx)
+        });
         self.dialog_form = Some(form.clone());
         let store = self.store.clone();
         open_connection_dialog(
@@ -466,7 +467,6 @@ impl MainView {
             cx,
             &form,
             id,
-            driver,
             Rc::new(move |profile, secret, cx| {
                 store.update(cx, |store, cx| store.upsert(profile, secret, cx));
             }),
@@ -523,10 +523,12 @@ impl MainView {
         let Some(profile) = self.store.read(cx).profile(id).cloned() else {
             return;
         };
+        // 패널이 연결 버튼을 끄는 경우(없는 드라이버, 모양이 다른 연결 설정)와 같은 판단이다.
         let Some(driver) = self
             .drivers
             .iter()
             .find(|driver| driver.id() == profile.driver)
+            .filter(|driver| driver.target_form().kind() == profile.target.kind())
             .cloned()
         else {
             return;
@@ -841,6 +843,14 @@ impl Render for MainView {
 
 /// 이번 프레임을 그린 직후 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을 끝낸다.
 /// 포커스가 아직 없으면 다음 프레임으로 미룬다. 포커스 전 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
+/// 대화상자와 패널에 넘기는 드라이버 목록. 순서는 `drivers`의 순서다.
+fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
+    drivers
+        .iter()
+        .map(|driver| DriverChoice::of(driver.as_ref()))
+        .collect()
+}
+
 fn schedule_ready_record(window: &Window, editor: Entity<SqlEditor>, path: PathBuf) {
     window.on_next_frame(move |window, cx| {
         if editor.read(cx).is_focused(window, cx) {
@@ -868,8 +878,8 @@ mod tests {
         TlsKind,
     };
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, NetworkTarget, Nullability, Password, Target,
-        TlsMode, Transport,
+        AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
+        Nullability, Password, Target, TargetForm, TlsMode, Transport,
     };
     use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
@@ -947,6 +957,36 @@ mod tests {
             .unwrap()
         });
         (handle, view, state)
+    }
+
+    /// 여러 가짜 드라이버로 창을 연다. 드라이버 순서가 목록 순서다.
+    fn open_with_drivers(
+        cx: &mut TestAppContext,
+        fixture: &Fixture,
+        probes: Probes,
+        drivers: Vec<FakeDriver>,
+    ) -> (AnyWindowHandle, Entity<MainView>) {
+        let storage = Storage {
+            config_dir: Some(fixture.dir.path().to_owned()),
+            keychain: Arc::clone(&fixture.keychain),
+        };
+        let drivers: Vec<Arc<dyn Driver>> = drivers
+            .into_iter()
+            .map(|driver| Arc::new(driver) as Arc<dyn Driver>)
+            .collect();
+        cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1280.), px(800.)),
+                })),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
+            })
+            .unwrap()
+        })
     }
 
     fn open_main_view(
@@ -5756,6 +5796,262 @@ mod tests {
         assert!(
             menu(cx, &view).is_empty(),
             "실행한 뒤 늦게 온 이름으로 메뉴를 열지 않는다"
+        );
+    }
+
+    /// 이름과 모양이 다른 가짜 드라이버 셋: 네트워크 둘(기본값이 다르다)과 파일 하나.
+    fn three_drivers() -> Vec<FakeDriver> {
+        vec![
+            FakeDriver::with_form(
+                "fake",
+                "가짜 PG",
+                TargetForm::Network(NetworkDefaults {
+                    port: 5432,
+                    user: "postgres",
+                    database: "postgres",
+                }),
+            ),
+            FakeDriver::with_form(
+                "fake-my",
+                "가짜 MySQL",
+                TargetForm::Network(NetworkDefaults {
+                    port: 3306,
+                    user: "root",
+                    database: "",
+                }),
+            ),
+            FakeDriver::with_form("fake-file", "가짜 파일", TargetForm::File),
+        ]
+    }
+
+    fn open_three(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fixture = Fixture::new();
+        let (handle, view) = open_with_drivers(cx, &fixture, Probes::default(), three_drivers());
+        (handle, view, fixture)
+    }
+
+    fn set_driver(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        form: &Entity<ConnectionForm>,
+        index: usize,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_driver(index, window, cx));
+        })
+        .unwrap();
+    }
+
+    fn field_text(
+        cx: &mut TestAppContext,
+        form: &Entity<ConnectionForm>,
+        field: FormField,
+    ) -> String {
+        cx.update(|cx| form.read(cx).field_text(field, cx))
+    }
+
+    fn defaults_shown(cx: &mut TestAppContext, form: &Entity<ConnectionForm>) -> [String; 3] {
+        [FormField::Port, FormField::User, FormField::Database].map(|f| field_text(cx, form, f))
+    }
+
+    #[gpui_kit::test]
+    fn driver_select_lists_drivers_in_order(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        assert!(exists(cx, handle, "conn-form-driver"));
+        assert!(!exists(cx, handle, "conn-form-driver-fixed"));
+        let (names, selected) = cx.update(|cx| {
+            let form = form.read(cx);
+            (form.driver_names(), form.selected_driver(cx))
+        });
+        assert_eq!(names, ["가짜 PG", "가짜 MySQL", "가짜 파일"]);
+        assert_eq!(selected.as_deref(), Some("가짜 PG"));
+        assert_eq!(defaults_shown(cx, &form), ["5432", "postgres", "postgres"]);
+    }
+
+    #[gpui_kit::test]
+    fn changing_driver_updates_untouched_defaults(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        set_driver(cx, handle, &form, 1);
+        assert_eq!(defaults_shown(cx, &form), ["3306", "root", ""]);
+
+        // 사용자가 고친 칸은 그대로 두고, 앞 드라이버의 기본값 그대로인 칸만 바꾼다.
+        fill(cx, handle, &form, &[(FormField::Port, "6000")]);
+        set_driver(cx, handle, &form, 0);
+        assert_eq!(defaults_shown(cx, &form), ["6000", "postgres", "postgres"]);
+    }
+
+    #[gpui_kit::test]
+    fn file_driver_shows_path_field(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+
+        set_driver(cx, handle, &form, 2);
+
+        assert!(exists(cx, handle, "conn-form-path"));
+        assert!(exists(cx, handle, "conn-form-browse"));
+        for network_only in ["conn-form-host", "conn-form-tls", "conn-form-password"] {
+            assert!(!exists(cx, handle, network_only), "{network_only}");
+        }
+        set_driver(cx, handle, &form, 0);
+        assert!(exists(cx, handle, "conn-form-host"));
+        assert!(!exists(cx, handle, "conn-form-path"));
+    }
+
+    #[gpui_kit::test]
+    fn empty_path_is_refused(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        set_driver(cx, handle, &form, 2);
+        fill(cx, handle, &form, &[(FormField::Name, "로컬 파일")]);
+
+        click(cx, handle, "conn-form-save");
+        settle(cx, |cx| exists(cx, handle, "conn-form-error"));
+
+        assert_eq!(
+            shown(cx, handle, "conn-form-error").as_deref(),
+            Some("파일 경로를 입력한다")
+        );
+        assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
+    }
+
+    #[gpui_kit::test]
+    fn file_connection_does_not_ask_password(cx: &mut TestAppContext) {
+        let (handle, view, fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        set_driver(cx, handle, &form, 2);
+        fill(
+            cx,
+            handle,
+            &form,
+            &[
+                (FormField::Name, "로컬 파일"),
+                (FormField::Path, r"C:\data\app.db"),
+            ],
+        );
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        let saved = profiles(cx, &view);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].driver, "fake-file");
+        assert_eq!(
+            saved[0].target,
+            ProfileTarget::File {
+                path: r"C:\data\app.db".into()
+            }
+        );
+        assert_eq!(fx.password(saved[0].id), None);
+        assert!(fx.file().contains("path = "), "{}", fx.file());
+
+        select(cx, handle, 0);
+        click(cx, handle, "conn-connect");
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Connected { .. }
+            )
+        });
+
+        let status = connection_status(cx, &view);
+        assert!(
+            matches!(
+                status,
+                ConnectionStatus::Connected {
+                    transport: Transport::Local,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert_eq!(status_text(&status), "연결됨: 로컬 파일");
+        assert!(cx.update(|cx| view.read(cx).prompt.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn edit_shows_fixed_driver(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        set_driver(cx, handle, &form, 1);
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::Name, "마이"), (FormField::Password, "pw")],
+        );
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+
+        assert!(!exists(cx, handle, "conn-form-driver"));
+        assert_eq!(
+            shown(cx, handle, "conn-form-driver-fixed").as_deref(),
+            Some("가짜 MySQL")
+        );
+        fill(cx, handle, &form, &[(FormField::Name, "마이 2")]);
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+        let saved = profiles(cx, &view);
+        assert_eq!(
+            (saved[0].name.as_str(), saved[0].driver.as_str()),
+            ("마이 2", "fake-my")
+        );
+    }
+
+    /// 손으로 고친 연결 목록: 네트워크 드라이버를 가리키는 파일 항목은 연결하지 못하고 이유가 보인다.
+    #[gpui_kit::test]
+    fn mismatched_target_cannot_connect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fixture = Fixture::new();
+        let text = concat!(
+            "version = 4\n\n[[connections]]\nid = \"5\"\nname = \"엉킨 연결\"\n",
+            "driver = \"fake\"\npath = 'C:\\data\\app.db'\naccess = \"read-write\"\ntag = \"none\"\n",
+        );
+        std::fs::write(fixture.dir.path().join(CONNECTIONS_FILE), text).unwrap();
+        let (handle, view) = open_with_drivers(cx, &fixture, Probes::default(), three_drivers());
+        wait_ready(cx, &view);
+
+        select(cx, handle, 0);
+
+        assert!(disabled(cx, handle, "conn-connect"));
+        assert_eq!(
+            shown(cx, handle, ("conn-target", 0usize)).as_deref(),
+            Some("연결 설정이 드라이버와 맞지 않는다: fake")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn row_shows_driver_name(cx: &mut TestAppContext) {
+        let (handle, view, _fx) = open_three(cx);
+        wait_ready(cx, &view);
+        let form = open_form(cx, handle, &view, "conn-new");
+        fill(
+            cx,
+            handle,
+            &form,
+            &[(FormField::Name, "로컬"), (FormField::Password, "pw")],
+        );
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+
+        assert_eq!(
+            shown(cx, handle, ("conn-target", 0usize)).as_deref(),
+            Some("가짜 PG · postgres@localhost:5432/postgres")
         );
     }
 }

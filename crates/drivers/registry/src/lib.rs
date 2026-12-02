@@ -16,17 +16,21 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
     let mut drivers: Vec<Box<dyn Driver>> = Vec::new();
     #[cfg(feature = "postgres")]
     drivers.push(Box::new(dadb_driver_postgres::PostgresDriver));
+    #[cfg(feature = "mysql")]
+    drivers.push(Box::new(dadb_driver_mysql::MySqlDriver));
     drivers
 }
 
-#[cfg(all(test, feature = "postgres"))]
+#[cfg(all(test, feature = "postgres", feature = "mysql"))]
 mod tests {
     use super::drivers;
 
     #[test]
-    fn postgres_is_registered_by_default() {
+    fn drivers_are_registered_in_order() {
         let ids: Vec<_> = drivers().iter().map(|driver| driver.id()).collect();
+        let names: Vec<_> = drivers().iter().map(|driver| driver.name()).collect();
 
-        assert_eq!(ids, ["postgres"]);
+        assert_eq!(ids, ["postgres", "mysql"]);
+        assert_eq!(names, ["PostgreSQL", "MySQL/MariaDB"]);
     }
 }

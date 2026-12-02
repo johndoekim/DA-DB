@@ -1680,6 +1680,7 @@ name = "dadb-drivers"
 version = "0.1.0"
 dependencies = [
  "dadb-core",
+ "dadb-driver-mysql",
  "dadb-driver-postgres",
 ]
 

@@ -26,6 +26,8 @@
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
 //! 연결한 것으로 본다. `FakeState.connection_limit`를 두면 맺는 중인 연결까지 세어 넘는 연결을 거절하고(53300),
 //! `hold_catalog_connect`를 켜면 트리 연결이 `connect_release`를 받을 때까지 기다린다.
+//! [`FakeDriver::with_form`]으로 이름과 모양을 바꿀 수 있다. 파일 모양이면 경로만 받아 `Transport::Local`로
+//! 연결하고, 모양이 다른 연결 설정은 `UnsupportedTarget`으로 거절한다.
 //!
 //! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
 //! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
@@ -225,27 +227,52 @@ impl ConnState {
     }
 }
 
-#[derive(Default)]
 pub struct FakeDriver {
     pub state: Arc<FakeState>,
+    id: &'static str,
+    name: &'static str,
+    form: TargetForm,
+}
+
+impl Default for FakeDriver {
+    /// id `fake`, 이름 `가짜 DB`, 네트워크 모양(5432, `postgres`, `postgres`).
+    fn default() -> Self {
+        Self::with_form(
+            "fake",
+            "가짜 DB",
+            TargetForm::Network(NetworkDefaults {
+                port: 5432,
+                user: "postgres",
+                database: "postgres",
+            }),
+        )
+    }
+}
+
+impl FakeDriver {
+    /// 이름과 연결 설정 모양을 정한 가짜 드라이버. 파일 모양이면 경로만 받아 `Transport::Local`로 연결한다.
+    pub fn with_form(id: &'static str, name: &'static str, form: TargetForm) -> Self {
+        Self {
+            state: Arc::default(),
+            id,
+            name,
+            form,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Driver for FakeDriver {
     fn id(&self) -> &'static str {
-        "fake"
+        self.id
     }
 
     fn name(&self) -> &'static str {
-        "가짜 DB"
+        self.name
     }
 
     fn target_form(&self) -> TargetForm {
-        TargetForm::Network(NetworkDefaults {
-            port: 5432,
-            user: "postgres",
-            database: "postgres",
-        })
+        self.form
     }
 
     fn dialect(&self) -> SqlDialect {
@@ -256,10 +283,24 @@ impl Driver for FakeDriver {
         &self,
         config: &ConnectionConfig,
     ) -> Result<Box<dyn Connection>, ConnectError> {
-        let Target::Network(target) = &config.target else {
+        if config.target.kind() != self.form.kind() {
             return Err(ConnectError::UnsupportedTarget);
-        };
+        }
         let attempt = self.state.connects.fetch_add(1, Ordering::SeqCst);
+        let Target::Network(target) = &config.target else {
+            self.state
+                .connect_accesses
+                .lock()
+                .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+                .push(config.access);
+            self.state.live_connections.fetch_add(1, Ordering::SeqCst);
+            return Ok(Box::new(FakeConnection {
+                state: Arc::clone(&self.state),
+                conn: Arc::default(),
+                transport: Transport::Local,
+                access: config.access,
+            }));
+        };
         self.state
             .connect_accesses
             .lock()
