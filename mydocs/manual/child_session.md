@@ -1,0 +1,160 @@
+---
+kind: guide
+status: active
+canonical: mydocs/manual/child_session.md
+last_verified: 2026-12-02
+---
+
+# 자식 세션에서 UI 확인 돌리기
+
+UI를 조작하는 확인 스크립트(`check_ime.ps1`, `check_cancel.ps1`)와 AI의 화면 확인(`capture_app.ps1`)을 **Windows 자식 세션(child session)** 에서 돌리는 방법이다.
+
+그동안 작업지시자는 원래 세션에서 PC를 그대로 쓴다. 메인 PC를 잠그고 자리를 비워도 돈다. 만든 과정과 확인 결과는 [Task #43](../plans/task_43.md)에 있다.
+
+## 1. 무엇인가
+
+- **자식 세션**은 지금 로그인한 사용자로 하나 더 여는 루프백 원격 데스크톱 세션이다. 원래 세션을 끊지 않고 키보드, 마우스, 포커스, 화면을 따로 쓴다. Windows 11 Pro 기본 기능이고, Power Automate의 PiP가 같은 기능을 쓴다.
+- 일반 원격 데스크톱 루프백(localhost 접속)은 쓸 수 없다. Windows 11 Pro는 대화형 세션을 하나만 허용해서 원래 세션이 끊긴다.
+
+| 파일 | 하는 일 |
+|---|---|
+| `scripts/child_session.ps1` | 설치와 되돌리기(관리자), 연결기(자식 세션 연결 창과 알림 영역 아이콘) |
+| `scripts/screen_agent.ps1` | 자식 세션 안의 도우미. 작업 폴더의 작업을 실행한다. `-Setup`이 사용자 폴더에 복사해 로그온 때 띄운다 |
+| `scripts/run_in_child.ps1` | 스크립트를 자식 세션에 보내고, 출력과 종료 코드를 그대로 돌려준다 |
+| `scripts/capture_app.ps1` | 앱을 띄워 요소를 누르고 앱 창을 PNG로 찍는다 |
+
+## 2. 설치와 되돌리기
+
+관리자 PowerShell에서 한 번 실행한다.
+
+```powershell
+pwsh scripts/child_session.ps1 -Setup
+```
+
+- 자식 세션을 켠다(`WTSEnableChildSessions`).
+- `HKCU\Software\Microsoft\Terminal Server Client`의 `RemoteDesktop_SuppressWhenMinimized`를 2로 둔다. 연결 창을 최소화하거나 메인 PC를 잠가도 자식 세션 화면이 계속 그려지게 하는 원격 데스크톱 클라이언트 설정이다. 일반 원격 데스크톱 연결에도 적용되지만 해는 없다.
+- 도우미를 `%LOCALAPPDATA%\DA-DB\child-session\`에 복사하고, 작업 스케줄러 `\DA-DB\screen-agent`(로그온 트리거)에 등록한다.
+- 바꾸기 전 값은 같은 폴더의 `setup.json`에 적는다.
+- `screen_agent.ps1`을 고친 뒤에는 `-Setup`을 다시 돌려 복사본을 바꾸고, 연결기 메뉴의 "다시 시작"을 누른다. `run_in_child.ps1`은 복사본이 저장소와 다르면 경고한다.
+
+외부에서 들어오는 원격 데스크톱(`fDenyTSConnections`)은 켜지 않는다. 자식 세션은 그것 없이 된다.
+
+되돌리기도 관리자 PowerShell에서 한다.
+
+```powershell
+pwsh scripts/child_session.ps1 -Remove
+```
+
+- 연결기를 끝내고, 자식 세션을 로그아웃하고, 작업 스케줄러 작업과 도우미 폴더를 지운다.
+- 자식 세션 설정과 레지스트리 두 값(`RemoteDesktop_SuppressWhenMinimized`, `fDenyChildConnections`)은 `setup.json`대로 설치 전 값으로 되돌린다.
+- 원격 데스크톱 서비스가 스스로 만든 관리 항목(인증서 등)은 그대로 둔다.
+
+## 3. 연결과 로그인
+
+```powershell
+pwsh scripts/child_session.ps1          # 연결기를 띄우고 바로 끝난다
+```
+
+`run_in_child.ps1`도 연결기가 없으면 띄우므로, 보통은 따로 실행하지 않아도 된다.
+
+1. 주 모니터 가운데에 "DA-DB 자식 세션" 창이 뜬다.
+2. 로그인한다.
+   - 자식 세션을 켠 뒤 처음에는 창 안에 Windows 로그인 화면이 나온다. Windows 비밀번호로 로그인한다.
+   - 끊긴 세션에 다시 붙을 때는 "Windows 보안" 창이 뜨기도 한다. 뜨면 입력한다. 입력할 때까지 연결이 기다린다.
+   - 그 밖에는 저절로 로그인되거나 붙는다(4~7초).
+3. 도우미가 확인되면 창이 최소화되고, 작업 표시줄 오른쪽 알림 영역에 아이콘만 남는다.
+
+자식 세션 안에도 사용자의 시작 프로그램(카카오톡, PowerToys 등)이 한 번 더 뜬다. 확인 스크립트는 앱을 맨 앞으로 가져와서 영향받지 않는다.
+
+**알림 영역 메뉴**(아이콘 오른쪽 클릭). 같은 동작을 명령으로도 부를 수 있다: `pwsh scripts/child_session.ps1 -Action <이름>`
+
+| 메뉴 | `-Action` | 하는 일 |
+|---|---|---|
+| 보기 | `Show` | 연결 창을 보이고 맨 앞으로 가져온다. 자식 세션 화면을 직접 볼 때 쓴다 |
+| 숨기기 | `Hide` | 연결 창을 최소화한다. 창의 닫기 단추도 숨기기다 |
+| 다시 시작(로그아웃 뒤 새로 로그인) | `Restart` | 자식 세션을 로그아웃하고 새로 로그인한다. 도우미가 죽었거나 새 도우미를 띄울 때 쓴다 |
+| 자식 세션 로그아웃 | `Logoff` | 자식 세션을 로그아웃하고 연결기를 끝낸다. 메모리를 돌려받는다 |
+| 끝내기(연결만 끊기) | `Disconnect` | 연결만 끊는다. 자식 세션과 도우미는 남아, 다음 연결 때 바로 붙는다 |
+
+## 4. 확인 스크립트 돌리기
+
+스크립트를 직접 돌릴 때와 같이 쓴다. 스크립트 뒤의 인자는 문자열 그대로 넘어간다.
+
+```powershell
+cargo build --release -p dadb-app
+pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1
+pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1 -Targets 'SQL 에디터'
+pwsh scripts/run_in_child.ps1 scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
+```
+
+- 출력은 자식 세션에서 나오는 대로 따라 보인다. 결과 파일과 캡처는 스크립트가 원래 쓰는 곳(`target/measure/…`)에 생긴다.
+- 작업은 한 번에 하나씩 돈다. 앞 작업이 있으면 "앞 작업 N개를 기다린다"를 출력하고 기다린다.
+- `run_in_child.ps1` 자신의 인자는 `-JobTimeoutSeconds`(기본 1800)와 `-LoginWaitSeconds`(기본 300)다. 대상 스크립트와 이름이 겹치지 않게 정했다.
+- `-File`로 실행하면 배열 인자(`-Targets 'a','b'`)는 한 문자열로 넘어간다. 대상 스크립트를 `pwsh -File`로 직접 돌릴 때와 같다.
+- 인자에 든 테스트 컨테이너 비밀번호는 작업 파일에 잠깐 들어간다. 도우미는 작업 파일을 읽는 즉시 지운다. 두 스크립트는 인자를 출력하거나 기록하지 않는다.
+
+**종료 코드**
+
+| 코드 | 뜻 |
+|---|---|
+| 스크립트의 코드 | 스크립트가 끝난 대로 |
+| 2 | 도우미를 쓸 수 없다: 설치 안 됨, 로그인 대기 시간 초과, 도우미가 응답하지 않음, 자식 세션 안에서 실행함 |
+| 124 | 제한 시간(`-JobTimeoutSeconds`)을 넘겨 도우미가 프로세스 트리를 끝냈다 |
+| 125 | 작업 파일 오류: `.ps1`이 아니거나 스크립트·폴더가 없다 |
+| 130 | 취소됐다(도우미 쪽) |
+
+Ctrl+C로 멈추면 시작하지 않은 작업은 지우고, 도는 작업은 도우미가 끝낸다. 이때 `run_in_child.ps1`의 종료 코드는 0으로 나온다. 멈춘 스크립트에서는 `exit`가 듣지 않고, 프로세스를 강제로 끝내면 부른 셸까지 닫히기 때문이다.
+
+## 5. AI의 화면 확인
+
+UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화면에 뜨지 않는다.
+
+1. 코드를 고친다.
+2. `cargo build --release -p dadb-app`
+3. `pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 [-Invoke '<이름>|<이름>'] [-Connect … -Password …] -Name <이름>`
+4. 마지막 줄의 PNG(`target/screen/<시각>/<이름>.png`)를 읽고 판정한다.
+
+- `-Invoke`는 UI Automation 접근성 이름이다. 같은 폴더의 `elements.txt`에 창 안의 이름 있는 요소가 있다.
+- 찍기는 `PrintWindow`로 앱 창만 찍는다. 다른 창이 끼지 않는다. 대화상자처럼 앱 창 안에 그려지는 것은 찍히지만, IME 후보창처럼 따로 뜨는 창은 찍히지 않는다.
+- 더 복잡한 조작(글자 치기 등)이 필요하면 그때그때 스크립트를 써서 `run_in_child.ps1`로 보낸다.
+- 화면 조작을 적는 시나리오 형식은 따로 두지 않는다(#43 작업지시자 결정).
+
+## 6. 알려진 제약
+
+- **성능 측정은 자식 세션에서 하지 않는다**: 콜드 스타트, 대기 메모리, 스크롤이 해당한다. 앱은 같은 GPU로 그리지만 화면이 원격 데스크톱을 거친다. 그래서 [성능 측정](perf_measurement.md)의 기준값과 비교할 수 없다. 자식 세션으로 옮기는 일은 따로 이슈를 잡아 기준값을 다시 잡는다(작업지시자 결정, 2026-12-02).
+- **자식 세션은 하나뿐이고 잠글 수 없다.**
+- **메모리**: 자식 세션에도 사용자의 시작 프로그램이 모두 한 번 더 떠서, 연결해 두는 동안 메모리를 약 1.5 GB(개인 메모리) 더 쓴다. 끝내기로 연결을 끊어도 남는다. 돌려받으려면 "자식 세션 로그아웃"을 쓴다.
+- **화면 크기**: 1920×1080, 배율 100%. `child_session.ps1 -Width -Height`로 바꿀 수 있다.
+- **작업 중에 연결을 끊으면** 화면이 필요한 스크립트는 실패로 끝난다("앱 창이 맨 앞이 아니다" 등). 도우미는 끊긴 세션에서도 돌고, `run_in_child.ps1`은 그 실패 코드를 돌려준다.
+- **로그인 직후 약 10초**는 화면이 아직 그려지지 않는다. `run_in_child.ps1`이 최대 30초 기다린다.
+
+## 7. 문제 해결
+
+| 증상 | 할 일 |
+|---|---|
+| "설치되어 있지 않다" | 관리자 PowerShell에서 `child_session.ps1 -Setup` |
+| 연결이 진행되지 않는다 | 주 모니터에 "Windows 보안" 창이나 연결 창의 로그인 화면이 떠 있는지 본다. 알림 영역 메뉴의 "보기"로 연결 창을 띄워 본다 |
+| "도우미가 응답하지 않는다" | 알림 영역 메뉴의 "다시 시작". 도우미는 원래 세션에서 다시 띄울 수 없다(작업 스케줄러에서 직접 실행하면 원래 세션에서 떠서 바로 끝난다) |
+| "도는 도우미가 저장소의 screen_agent.ps1과 다르다" | `child_session.ps1 -Setup`(관리자) 뒤 "다시 시작" |
+| "자식 세션 화면이 그려지지 않는다" | 로그인 직후면 잠시 기다린다. 아니면 연결이 끊겼는지 본다(알림 영역 아이콘이 없으면 `child_session.ps1`로 다시 연결) |
+| 끝내기나 `-Action`이 "응답하지 않는다" | "Windows 보안" 창이 떠 있으면 입력하거나 취소한다. 그 창이 닫힐 때까지 연결기가 기다린다 |
+
+기록은 `%LOCALAPPDATA%\DA-DB\child-session\`의 `connector.log`(연결기), `agent.log`(도우미)에 있다. 비밀번호와 인자는 남기지 않는다.
+
+## 8. 구조(고칠 때 참고)
+
+- **도우미가 원래 세션에서 돌면 안 된다.** 로그온 트리거는 평소 로그인 때도 실행되기 때문이다. 그래서 다음 경우에는 바로 끝난다.
+  - 원격 세션이 아니다(`SM_REMOTESESSION` 0).
+  - 콘솔 세션이다.
+  - `child.json`(연결기가 로그인 뒤 쓰는 자식 세션 번호와 연결기 pid)이 자기 세션을 가리키지 않는다.
+- **`run_in_child.ps1`도 확인한다.** 하트비트의 세션이 `child.json`의 세션이고 자기 세션과 다를 때만 작업을 넣는다.
+- **`%LOCALAPPDATA%\DA-DB\child-session\`**
+  - `setup.json`: 설치 전 값
+  - `child.json`
+  - `connector.cmd`: `-Action` 명령
+  - `queue\agent.alive`: 하트비트. 2초마다 세션, pid, 도우미 해시, 시각, 실행 중인 작업, `display`(화면이 그려지는가)를 쓴다.
+  - `queue\<id>.job|.log|.exit|.cancel`
+- **연결 창을 숨기는 방법은 최소화와 위 레지스트리 값을 함께 쓰는 것이다.**
+  - 화면 밖으로 옮기거나 감추거나 다른 창에 가려지면, 원격 데스크톱이 자식 세션 화면을 그리지 않아 화면 캡처와 키 입력이 실패한다.
+  - 레지스트리 값이 없으면 메인 PC를 잠근 동안에도 그리지 않는다.
+- **원격 데스크톱 ActiveX**: `MsTscAx.MsTscAx.<n>` 가운데 만들 수 있는 가장 높은 것을 쓴다. 이 PC에서는 `.13`이 레지스트리에 있지만 만들 수 없다. 자식 세션 연결은 `IMsRdpExtendedSettings`(`302D8188-0052-4807-806A-362B628F9AC5`)의 `ConnectToChildSession`으로 켠다.

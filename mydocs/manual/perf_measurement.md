@@ -18,8 +18,8 @@ last_verified: 2026-12-02
 | 지표 | 꼭 재는 때 | 걸리는 시간 |
 |---|---|---|
 | 콜드 스타트, 대기 메모리 | 의존성을 더함, 시작할 때 하는 일이나 첫 화면 구성이 바뀜 | 약 2분(창이 잠깐씩 뜬다) |
-| 쿼리 취소 | 세션, 드라이버, 취소 경로가 바뀜 | 약 1분 |
-| 한글 입력 | 입력란이나 에디터가 바뀜, GPUI 버전을 올림([IME 체크리스트](ime_checklist.md)) | 약 5분(PC를 쓰지 않는다) |
+| 쿼리 취소 | 세션, 드라이버, 취소 경로가 바뀜 | 약 1분. 자식 세션에서 돌려도 된다 |
+| 한글 입력 | 입력란이나 에디터가 바뀜, GPUI 버전을 올림([IME 체크리스트](ime_checklist.md)) | 약 5분. 자식 세션에서 돌리면 PC를 써도 된다([자식 세션](child_session.md)) |
 | 10만 행 스크롤 | 결과 표를 그리는 경로나 표와 같은 창에서 매 프레임 그리는 것이 바뀜, GPUI 버전을 올림, Phase 판정 | 약 30분(PC를 쓰지 않는다). 자리를 비울 때 돌린다 |
 
 - 스크롤은 범위를 줄여 잴 수 있다(예: 기준을 넘기 쉬운 2560×1440만, 유효 3회). 줄일지는 작업지시자가 정하고, 줄인 범위를 보고서와 PR 설명에 적는다.
@@ -70,6 +70,10 @@ docker rm -f dadb-measure-tls
 - 스크립트가 도는 동안 앱 창이 떴다 닫힌다. 키보드와 마우스를 건드릴 필요는 없다.
 - 결과에는 기기 사양(7절)을 함께 적는다. 다른 기기에서 잰 값끼리는 비교하지 않는다.
 - **연결 목록**: 측정 스크립트(콜드 스타트, 메모리, 스크롤, 취소)는 사용자의 연결 목록 대신 예시 연결 파일(`scripts/fixtures/measure_connections.toml`, 연결 10개, 모두 "연결할 때 묻기")을 임시 폴더에 복사해 `DADB_CONFIG_DIR`로 넘긴다(#18). 그래서 측정값이 사용자 파일에 따라 달라지지 않고, 스크립트가 사용자 파일과 키체인을 건드리지 않는다. 앱은 띄울 때 이 파일을 백그라운드에서 읽으므로 콜드 스타트와 대기 메모리에 그 몫이 들어간다.
+- **자식 세션에서 재지 않는다**(#43): 콜드 스타트, 대기 메모리, 스크롤은 [자식 세션](child_session.md)에서 재지 않는다.
+  - 앱은 같은 GPU로 그리지만 화면이 원격 데스크톱을 거친다. 자식 세션에는 시작 프로그램도 한 번 더 뜬다. 그래서 기준값과 비교할 수 없다.
+  - 자식 세션으로 옮기는 일은 기준값을 다시 잡는 별도 이슈로 한다.
+  - 쿼리 취소와 한글 입력 확인은 판정이 상태(다음 프레임의 상태 줄, 입력란 값)라 자식 세션에서 돌려도 된다. #43에서 원래 세션과 같은 결과를 확인했다.
 - **VM에서 재지 않는다**: Hyper-V 같은 VM에는 기본으로 GPU가 없어 GPUI가 CPU로 그린다(소프트웨어 렌더링). 호스트 프로세스의 CPU 부하도 VM 안에서 보이지 않아 스크롤 측정의 무효 판정(6절)이 동작하지 않는다(#18에서 검토).
 
 ## 3. 콜드 스타트
@@ -227,6 +231,8 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 ```powershell
 cargo build --release -p dadb-app
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
+# 자식 세션에서(#43): 같은 인자를 run_in_child.ps1 뒤에 붙인다
+pwsh scripts/run_in_child.ps1 scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 ```
 
 - 앱을 취소 측정 모드(`DADB_CANCEL_PROBE`, 결과 파일 경로)로 띄운다. 앱은 연결해 `SELECT pg_sleep(60)`을 실행하고, 실행 중이 된 지 1초 뒤 취소 버튼과 같은 처리를 부른다. 그 시각, 바로 다음 프레임의 시각과 상태 줄, "취소됨"이 된 시각을 쓰고 2초 뒤 끝낸다.
@@ -240,7 +246,13 @@ pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Passwo
 cargo build --release -p dadb-app
 pwsh scripts/check_ime.ps1
 pwsh scripts/check_ime.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure   # 연결된 상태(#25)
+pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1   # 자식 세션에서(#43). 인자는 그대로 붙인다
 ```
+
+**자식 세션에서 돌리기**(#43)
+- `check_ime.ps1`은 실제 키를 보내고 앱 창을 맨 앞으로 가져오므로, 원래 세션에서 돌리면 그동안 PC를 쓰지 못한다. [자식 세션](child_session.md)에서 돌리면 PC를 쓰거나 잠가도 된다.
+- 시작 전 "사용자 입력이 3초 없음" 기다림과 키마다 하는 맨 앞 창 확인은 자식 세션 안의 입력과 창을 본다.
+- 캡처는 자식 세션 화면(1920×1080)에서 찍힌다. 결과 폴더는 같다.
 
 [IME 체크리스트](ime_checklist.md) 1~5번을 Windows Microsoft IME로 확인한다. 방식은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 2절과 같다. 대상, 케이스, 안전장치는 스크립트 머리말에 있다. 대상은 SQL 에디터와 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB다. 앱은 빈 임시 설정 폴더(`DADB_CONFIG_DIR`)로 띄우고, 대화상자의 키체인 저장을 꺼서 사용자의 연결 목록과 키체인을 건드리지 않는다(#18). 결과와 캡처는 `target/measure/ime-<시각>/`에 둔다. 캡처는 저장소에 넣지 않는다(앱 창 주변이 함께 찍힐 수 있다).
 
