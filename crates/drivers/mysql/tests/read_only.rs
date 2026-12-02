@@ -100,6 +100,20 @@ async fn mariadb_previous_refuses_writes() {
     writes_are_refused(Server::MariaDb(MARIADB_PREVIOUS)).await;
 }
 
+/// MariaDB 11.1 앞에는 `transaction_read_only` 변수가 없고 `tx_read_only`만 있다. 데비안 12·우분투 24.04의
+/// 기본 MariaDB(10.11)에서도 읽기 전용 연결이 되어야 한다(시험 버전 밖이라 막지 않는다는 약속).
+#[tokio::test]
+async fn mariadb_10_11_read_only_is_applied() {
+    let running = start(Server::MariaDb("10.11")).await;
+    prepare(&running).await;
+    let mut conn = read_only_root(&running).await;
+
+    let err = run(conn.as_mut(), "INSERT INTO ro VALUES (2, 2)")
+        .await
+        .expect_err("읽기 전용이면 거절해야 한다");
+    assert_eq!(common::native_code(&err), Some(1792), "{err:?}");
+}
+
 /// 기록: 서버 관리 문장과 임시 테이블. 약속에 넣지 않으므로 결과만 적고 실패로 보지 않는다.
 #[expect(
     clippy::print_stdout,

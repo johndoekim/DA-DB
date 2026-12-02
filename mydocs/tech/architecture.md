@@ -438,7 +438,7 @@ tag = "none"
   - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
   - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
   - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`이다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
-  - 읽기 문장에 `DESCRIBE`·`DESC`가 더해지고, 읽기 전용을 푸는 문장에 `tx_read_only`가 더해진다.
+  - `DESCRIBE`·`DESC`는 MySQL에서 `EXPLAIN`과 같은 낱말이라 같이 본다. `DESC t`는 읽기 문장이고, `DESC ANALYZE DELETE …`는 뒤 문장을 실행하므로 판별한다(최종 검토). 읽기 전용을 푸는 문장에 `tx_read_only`가 더해진다.
   - 잘못 나눠도 서버가 문법 오류로 거절할 뿐이다. 드라이버가 다중 문장을 켜지 않기 때문이다(아래 "MySQL 드라이버의 연결과 실행").
   - 따옴표(`quote_identifier`)는 `[A-Za-z_][A-Za-z0-9_$]*`이고 예약어가 아니면 그대로, 아니면 백틱이다. 대문자도 그대로 둔다. 예약어는 MySQL 8.4·9.7과 MariaDB 11.8·12.3 예약어의 합집합(`core/src/ident/keywords.rs`), 자동완성 키워드는 네 서버 `information_schema.KEYWORDS`의 합집합이다. 통합 테스트가 네 서버에서 확인한다.
   - 자동완성의 이름 비교(`same_name`)는 ASCII 대소문자를 가리지 않는다. 미리 보기 SQL은 ``SELECT * FROM `db`.`t` LIMIT 200;``이다.
@@ -450,7 +450,7 @@ tag = "none"
   - 연결 직후 `SHOW transaction_read_only`가 `on`인지 본다. 연결 시간 제한 안에서 한다.
   - 쓰기는 서버가 `25006`으로 거절한다. 화면은 서버 문구를 그대로 보인다.
 - **MySQL/MariaDB**(#27)
-  - 인증한 뒤 `SET SESSION TRANSACTION READ ONLY`를 보내고 `SELECT @@SESSION.transaction_read_only`가 1인지 본다. MySQL에는 시작 매개변수처럼 연결과 함께 거는 길이 없어 `SET`으로 건다. 그래서 `SET TRANSACTION READ WRITE` 같은 문장으로 풀 수 있고, core `lifts_read_only`가 보내기 전에 막는다.
+  - 인증한 뒤 `SET SESSION TRANSACTION READ ONLY`를 보내고 `SELECT @@SESSION.transaction_read_only`가 1인지 본다(MariaDB 11.1 앞은 이 변수가 없어 1193이면 `tx_read_only`로 본다. MySQL은 8.0.3부터 반대로 그 이름이 없다). MySQL에는 시작 매개변수처럼 연결과 함께 거는 길이 없어 `SET`으로 건다. 그래서 `SET TRANSACTION READ WRITE` 같은 문장으로 풀 수 있고, core `lifts_read_only`가 보내기 전에 막는다.
   - 쓰기는 서버가 1792(SQLSTATE `25006`)로 거절한다. 네 버전(MySQL 8.4·9.7, MariaDB 11.8·12.3)에서 `INSERT`·`UPDATE`·`DELETE`·`REPLACE`, `CREATE`·`ALTER`·`DROP TABLE`, `TRUNCATE`, `CREATE`·`DROP DATABASE`, `CREATE TEMPORARY TABLE`, `CREATE USER`·`GRANT`가 거절되는 것을 확인했다.
   - **한계**: 서버 관리 문장 `SET GLOBAL`·`SET PERSIST`·`FLUSH`는 막지 않는다. MariaDB는 `SELECT … INTO OUTFILE`로 서버에 파일을 쓸 수 있다(MySQL은 기본 `secure_file_priv`가 막는다). 저장 프로그램 안에서 푸는 것은 막지 못한다. 새 연결의 기본 사용자가 `root`라 권한이 넓다.
 - **`SET`으로 걸지 않는 이유**(PostgreSQL): `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
@@ -594,7 +594,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 #27에서 정했다. 정한 이유와 검토한 안은 [Task #27 수행계획서](../plans/task_27.md) 3.4~3.10절과 4.1~4.4절에 있다. `dadb-driver-mysql` 하나가 MySQL과 MariaDB를 맡는다(`Driver::id` `mysql`, 이름 `MySQL/MariaDB`).
 
 - **통신은 드라이버가 직접 한다.** 패킷 틀, 인증, 결과 읽기는 `mysql_common`(=0.38.2, 기본 기능 끔)의 패킷 타입과 인증 함수를 쓰고, 연결 흐름과 소켓은 드라이버가 tokio로 쓴다(`handshake.rs`, `packet.rs`, `connection.rs`). 결과를 `next_chunk`가 당길 때만 읽으려는 것이다(완성된 비동기 클라이언트는 결과를 끝까지 받거나 스트림을 연결에 묶어 둔다, 4.1절).
-- **연결 순서**: TCP(`dadb-driver-net`) → 서버 인사 → 모드에 따라 TLS 요청 → 인증 → `SET SESSION net_write_timeout = 600` → 읽기 전용 걸기. 전체 10초(`CONNECT_TIMEOUT`). 연결 문자셋은 `utf8mb4`, 연결 속성 `program_name=DA-DB`를 보낸다(`performance_schema.session_connect_attrs`에서 이 앱의 연결을 알아볼 수 있다).
+- **연결 순서**: TCP(`dadb-driver-net`) → 서버 인사 → 모드에 따라 TLS 요청 → 인증 → `SET NAMES utf8mb4` → `SET SESSION net_write_timeout = 600` → 읽기 전용 걸기. 전체 10초(`CONNECT_TIMEOUT`). 연결 속성 `program_name=DA-DB`를 보낸다(`performance_schema.session_connect_attrs`에서 이 앱의 연결을 알아볼 수 있다).
+  - **`SET NAMES utf8mb4`**: 인사 응답의 문자셋 번호는 `mysql_common`이 정한 `utf8mb4_general_ci`다. MySQL 8+ 열의 기본 정렬 규칙(`utf8mb4_0900_ai_ci`)과 사용자 변수·문자열 상수를 비교하면 1267("Illegal mix of collations")로 실패해서, 서버의 utf8mb4 기본 규칙으로 바꾼다(mysql CLI와 같다, 최종 검토).
   - **`net_write_timeout`**: 서버는 클라이언트가 결과를 읽지 않으면 이 시간(기본 60초) 뒤 연결을 끊는다. app은 다 받지 않은 결과를 최대 5분 열어 두고, 보기만 하는 동안에는 다음 묶음을 당기지 않으므로 600초로 올린다(MySQL JDBC가 스트리밍할 때 쓰는 값). 사용자가 `SHOW VARIABLES`로 이 세션 값을 보면 600이다.
   - 쉬는 연결은 서버의 `wait_timeout`(기본 8시간) 뒤 끊긴다. 다음 실행이 `ConnectionLost`가 되고 화면은 다시 연결하게 한다.
 - **능력 플래그**: `CLIENT_MULTI_STATEMENTS`와 `CLIENT_LOCAL_FILES`를 켜지 않는다(테스트로 고정). 서버는 한 번에 문장 하나만 실행하므로 core가 문장을 잘못 나눠도 확인을 거치지 않은 둘째 문장이 실행되지 않는다. 서버가 그래도 LOCAL INFILE 파일을 요청하면 파일을 읽지 않고 빈 응답을 보낸 뒤 에러로 끝낸다. 프로시저 결과를 받으려고 `CLIENT_MULTI_RESULTS`는 켠다.
@@ -604,7 +605,9 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 호스트가 `/`로 시작하면(유닉스 소켓) `ConnectError::Unreachable`이다.
 - **실행**: 문장 하나를 `COM_QUERY`(텍스트 프로토콜)로 보낸다. 열 정의가 오면 `Rows`, OK 패킷이면 `Command { rows_affected }`다. 행은 `next_chunk`가 당길 때만 소켓에서 읽고, 묶음 한도는 PostgreSQL과 같다(바이트는 선 위로 온 값의 길이, NULL은 0).
   - 다 받지 않은 결과를 버리면 다음 명령 전에 남은 행을 받아서 버린다(PostgreSQL과 같다). 버리는 결과의 서버 에러는 그 결과를 끝낼 뿐이다.
-  - 프로시저(`CALL`)는 열 있는 첫 결과를 돌려주고, 그 결과가 끝날 때 뒤의 결과를 받아서 버린다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
+  - 프로시저(`CALL`)는 열 있는 첫 결과를 돌려주고, 그 결과가 끝날 때 뒤의 결과를 받아서 버린다. 뒤 결과의 서버 에러(중복 키 등)는 알린다. 이미 읽은 행을 먼저 돌려주고 다음 `next_chunk`에서 에러를 돌려준다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
+  - **`next_chunk`를 어디서 버려도 어긋나지 않는다**(최종 검토). 세션은 다른 명령을 기다리며 읽기를 버린다(위 "Driver trait"). 패킷 읽기·쓰기는 멈춘 자리를 `Packets` 안에 두고 다음 호출이 잇는다(`packet.rs`). 서버가 아직 보낼 것(`Leftover`: 답 하나, 열 정의 N개, 행, 어긋남)은 패킷 하나를 읽을 때마다 바꿔, 다음 명령이 남은 것을 정확히 받아서 버린다. 응답이 프로토콜과 맞지 않으면 연결을 더 쓰지 않는다(`ConnectionLost`).
+  - **믿지 않는 길이**: 결과의 열 수는 65,535까지, 이어 붙인 패킷은 1 GiB(서버 `max_allowed_packet` 최댓값)까지 받는다. 묶음 버퍼를 미리 잡는 크기도 값 13만 개 정도로 막는다. 엉뚱한 길이를 보내는 서버가 앱을 멈추거나 메모리를 다 쓰게 하지 않으려는 것이다.
   - 서버는 행을 만들면서 보내므로 첫 행이 PostgreSQL보다 일찍 온다. 로컬 컨테이너에서 정수 열 하나 10만 행을 받는 시간은 MySQL 9.7 10.8 ms, MariaDB 12.3 14.6 ms(release)다.
 - **에러 대응**
 

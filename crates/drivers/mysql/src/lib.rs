@@ -50,6 +50,9 @@ const PROGRAM_NAME: &str = "DA-DB";
 /// 연결이 끊긴다. 600초는 MySQL JDBC 드라이버가 스트리밍할 때 쓰는 값(`netTimeoutForStreamingResults`)이다.
 const NET_WRITE_TIMEOUT_SECS: u32 = 600;
 
+/// 서버에 없는 시스템 변수(`ER_UNKNOWN_SYSTEM_VARIABLE`).
+const UNKNOWN_SYSTEM_VARIABLE: i32 = 1193;
+
 /// MySQL·MariaDB 드라이버.
 pub struct MySqlDriver;
 
@@ -91,6 +94,12 @@ impl Driver for MySqlDriver {
                 established.connection_id,
             ));
             let mut conn = MySqlConnection::new(established, cancel);
+            // 인사 응답의 문자셋 번호는 `utf8mb4_general_ci`다(`mysql_common`이 정한다). MySQL 8+ 열의 기본
+            // 정렬 규칙(`utf8mb4_0900_ai_ci`)과 사용자 변수·문자열 상수를 비교하면 1267로 실패하므로, 서버의
+            // utf8mb4 기본 규칙으로 바꾼다(mysql CLI와 같다).
+            conn.command("SET NAMES utf8mb4")
+                .await
+                .map_err(setup_failed)?;
             conn.command(&format!(
                 "SET SESSION net_write_timeout = {NET_WRITE_TIMEOUT_SECS}"
             ))
@@ -118,10 +127,17 @@ async fn apply_read_only(conn: &mut MySqlConnection) -> Result<(), ConnectError>
     conn.command("SET SESSION TRANSACTION READ ONLY")
         .await
         .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
-    let applied = conn
+    let applied = match conn
         .single_value("SELECT @@SESSION.transaction_read_only")
         .await
-        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+    {
+        // MariaDB 11.1 앞에는 `tx_read_only`만 있다. MySQL은 8.0.3부터 반대로 그 이름이 없다.
+        Err(QueryError::Server(err)) if err.native_code == Some(UNKNOWN_SYSTEM_VARIABLE) => {
+            conn.single_value("SELECT @@SESSION.tx_read_only").await
+        }
+        other => other,
+    }
+    .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
     if applied == Some(Value::Int(1)) {
         Ok(())
     } else {

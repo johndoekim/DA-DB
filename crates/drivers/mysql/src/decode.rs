@@ -4,8 +4,6 @@
 //! 표시는 core 규칙을 따르므로 mysql CLI와 다르게 보이는 값이 있다(소수 초 끝의 0, `ZEROFILL`, `YEAR 0000`,
 //! 지수 표기). 0이 든 날짜와 하루를 넘는 `TIME`은 서버 문자열 그대로 `Other`다.
 
-use std::fmt;
-
 use dadb_core::{ColumnKind, Date, Time, Timestamp, Value};
 use mysql_common::constants::{ColumnFlags, ColumnType};
 
@@ -17,16 +15,9 @@ const BINARY_CHARSET: u16 = 63;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
 /// 값을 해석하지 못한 까닭.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub(crate) struct DecodeError(&'static str);
-
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for DecodeError {}
 
 fn is_binary(column: &ColumnDef) -> bool {
     column.charset == BINARY_CHARSET

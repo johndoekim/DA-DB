@@ -239,6 +239,21 @@ fn mariadb_analyze_statement_runs() {
         [RiskKind::DeleteWithoutWhere]
     );
     assert_eq!(kinds("EXPLAIN DELETE FROM t"), []);
+    // MySQL에서 DESCRIBE·DESC는 EXPLAIN과 같은 낱말이다. ANALYZE를 붙이면 뒤 문장을 실행한다.
+    assert_eq!(
+        kinds("DESC ANALYZE DELETE a FROM a JOIN b ON a.id = b.id"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DESCRIBE ANALYZE UPDATE a, b SET a.x = b.x"),
+        [RiskKind::UpdateWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DESC ANALYZE FORMAT=TREE DELETE FROM t"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(kinds("DESC FORMAT=TREE DELETE FROM t"), []);
+    assert_eq!(kinds("DESCRIBE DELETE FROM t"), []);
 }
 
 #[test]
@@ -257,6 +272,9 @@ fn mysql_read_only_statements() {
         "EXPLAIN SELECT 1",
         "EXPLAIN FORMAT=TREE SELECT 1",
         "EXPLAIN ANALYZE SELECT 1",
+        "DESC ANALYZE SELECT 1",
+        "DESCRIBE FORMAT=TREE SELECT 1",
+        "DESC FORMAT=JSON DELETE FROM t",
         "TABLE t",
         "VALUES ROW(1)",
         "WITH x AS (SELECT 1) SELECT * FROM x",
@@ -269,6 +287,8 @@ fn mysql_read_only_statements() {
         "SELECT 1 INTO OUTFILE '/tmp/x'",
         "SELECT 1 INTO @x",
         "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+        "DESC ANALYZE DELETE FROM t WHERE id = 1",
+        "DESCRIBE ANALYZE UPDATE t SET a = 1 WHERE id = 1",
         "ANALYZE DELETE FROM t WHERE id = 1",
         "REPLACE INTO t VALUES (1)",
         "CALL p()",

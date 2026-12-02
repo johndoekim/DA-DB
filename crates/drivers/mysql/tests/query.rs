@@ -3,10 +3,12 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{ColumnKind, Connection, Execution, QueryError, Transport, Value};
+use std::time::Duration;
+
+use dadb_core::{ChunkLimit, ColumnKind, Connection, Execution, QueryError, Transport, Value};
 
 use common::{
-    CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, all_rows,
+    CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, WAIT, all_rows,
     command, connect, native_code, numbers_sql, start,
 };
 
@@ -21,6 +23,9 @@ async fn checks(server: Server) {
     syntax_error_has_native_code(conn).await;
     unfinished_result_is_drained_before_next_query(conn).await;
     call_returns_first_result_set(conn).await;
+    call_reports_error_after_first_result(conn).await;
+    dropped_chunk_read_keeps_connection_usable(conn).await;
+    user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
 
     // 다른 연결이 이 세션을 끝내면 다음 실행은 연결 끊김이다.
@@ -122,6 +127,90 @@ async fn unfinished_result_is_drained_before_next_query(conn: &mut dyn Connectio
         assert!(!stream.finished());
     }
     assert_eq!(all_rows(conn, "SELECT 3").await, [[Value::Int(3)]]);
+}
+
+/// 프로시저가 첫 결과 뒤에 실패하면(중복 키) 그 에러를 알린다. mysql CLI도 1062를 보인다. 알리지 않으면
+/// 앞의 쓰기가 커밋된 채 실패를 모른다.
+async fn call_reports_error_after_first_result(conn: &mut dyn Connection) {
+    command(conn, "CREATE TABLE dup (id INT PRIMARY KEY)").await;
+    command(conn, "INSERT INTO dup VALUES (1)").await;
+    command(
+        conn,
+        "CREATE PROCEDURE dup_after() BEGIN SELECT 1 AS a; INSERT INTO dup VALUES (1); END",
+    )
+    .await;
+    let Execution::Rows(mut stream) = conn
+        .execute("CALL dup_after()")
+        .await
+        .expect("첫 결과는 열 있는 결과다")
+    else {
+        panic!("열 있는 결과여야 한다");
+    };
+    let mut failed = None;
+    loop {
+        match stream.next_chunk(CHUNK).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        }
+    }
+    drop(stream);
+    let err = failed.expect("뒤 결과의 에러를 알려야 한다");
+    assert_eq!(native_code(&err), Some(1062), "{err:?}");
+    assert_eq!(all_rows(conn, "SELECT 7").await, [[Value::Int(7)]]);
+}
+
+/// 세션은 다른 명령을 기다리며 묶음 읽기를 버린다. 행 하나가 수 MB라 한 패킷을 여러 번에 나눠 읽는 중에
+/// 버려도, 다음 문장은 남은 행을 버리고 제대로 실행된다(멈추거나 엉뚱한 답을 읽지 않는다).
+async fn dropped_chunk_read_keeps_connection_usable(conn: &mut dyn Connection) {
+    let sql = concat!(
+        "SELECT REPEAT('x', 8000000) AS a UNION ALL SELECT REPEAT('y', 8000000) ",
+        "UNION ALL SELECT REPEAT('z', 8000000)",
+    );
+    let one = ChunkLimit {
+        rows: 1,
+        bytes: usize::MAX,
+    };
+    let mut dropped = false;
+    {
+        let Execution::Rows(mut stream) = conn.execute(sql).await.expect("성공해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        // 서버가 보내기 시작할 시간을 준다. 그 뒤 짧은 제한으로 읽기를 패킷 중간에서 버린다.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..200 {
+            match tokio::time::timeout(Duration::from_micros(200), stream.next_chunk(one)).await {
+                Err(_) => {
+                    dropped = true;
+                    break;
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => panic!("{err:?}"),
+            }
+        }
+    }
+    assert!(dropped, "읽는 중에 버려야 시험이 된다");
+    let rows = tokio::time::timeout(WAIT, all_rows(conn, "SELECT 42"))
+        .await
+        .expect("다음 문장이 멈추지 않아야 한다");
+    assert_eq!(rows, [[Value::Int(42)]]);
+}
+
+/// 사용자 변수는 연결의 정렬 규칙을 따른다. MySQL 8+ 열의 기본 규칙(`utf8mb4_0900_ai_ci`)과 비교해도
+/// mysql CLI처럼 되어야 한다("Illegal mix of collations" 1267이 아니다).
+async fn user_variable_compares_with_column(conn: &mut dyn Connection) {
+    command(conn, "CREATE TABLE coll (c VARCHAR(10))").await;
+    command(conn, "INSERT INTO coll VALUES ('a')").await;
+    command(conn, "SET @v = 'a'").await;
+    assert_eq!(
+        all_rows(conn, "SELECT COUNT(*) FROM coll WHERE c = @v").await,
+        [[Value::Int(1)]]
+    );
 }
 
 async fn call_returns_first_result_set(conn: &mut dyn Connection) {

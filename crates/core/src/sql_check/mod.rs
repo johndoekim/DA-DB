@@ -651,7 +651,7 @@ impl<'a> Statement<'a> {
             let main = self.with_main(start + 1, end)?;
             return self.effective_start(main, end);
         }
-        if self.is(start, "EXPLAIN") {
+        if self.is_explain(start) {
             let (analyze, next) = self.explain_options(start + 1, end);
             return if analyze {
                 self.effective_start(next, end)
@@ -679,6 +679,13 @@ impl<'a> Statement<'a> {
             }
         }
         None
+    }
+
+    /// `index`가 `EXPLAIN`인지. MySQL 방언에서는 `DESCRIBE`·`DESC`가 `EXPLAIN`과 같은 낱말이라
+    /// (`DESC ANALYZE DELETE …`는 실행한다) 같이 본다. 뒤가 옵션이 아니면(`DESC t`) 실행하지 않는다.
+    fn is_explain(&self, index: usize) -> bool {
+        self.is(index, "EXPLAIN")
+            || (self.dialect == SqlDialect::MySql && self.is_any(index, &["DESCRIBE", "DESC"]))
     }
 
     /// `EXPLAIN` 옵션을 읽고 (실행하는지, 옵션 다음 위치)를 돌려준다. `ANALYZE false`·`off`·`0`은 실행하지
@@ -804,20 +811,17 @@ impl<'a> Statement<'a> {
     }
 
     fn is_read_at(&self, start: usize, end: usize) -> bool {
-        if self.dialect == SqlDialect::MySql {
-            if let Some(next) = self.mariadb_analyze(start, end) {
-                return self.is_read_at(next, end);
-            }
-            if self.is_any(start, &["DESCRIBE", "DESC"]) {
-                return true;
-            }
+        if self.dialect == SqlDialect::MySql
+            && let Some(next) = self.mariadb_analyze(start, end)
+        {
+            return self.is_read_at(next, end);
         }
         if self.is(start, "WITH") {
             return self
                 .with_main(start + 1, end)
                 .is_some_and(|main| self.is_read_at(main, end));
         }
-        if self.is(start, "EXPLAIN") {
+        if self.is_explain(start) {
             let (analyze, next) = self.explain_options(start + 1, end);
             return !analyze || self.is_read_at(next, end);
         }
