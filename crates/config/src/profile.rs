@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind, TlsMode,
+    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target, TargetKind,
+    TlsMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -253,6 +254,7 @@ impl ConnectionProfile {
                 password: password.unwrap_or_else(|| Password::new("")),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
+                route: Route::Direct,
             }),
             ProfileTarget::File { path } => Target::File(FileTarget { path: path.clone() }),
         };
@@ -464,8 +466,8 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind,
-        TlsMode,
+        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target,
+        TargetKind, TlsMode,
     };
 
     use super::{
@@ -771,6 +773,7 @@ mod tests {
                 password: Password::new("s3cr3t"),
                 database: "postgres".into(),
                 tls: TlsMode::Disable,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         };

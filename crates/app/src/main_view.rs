@@ -879,7 +879,7 @@ mod tests {
     };
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-        Nullability, Password, Target, TargetForm, TlsMode, Transport,
+        Nullability, Password, Route, Target, TargetForm, TlsMode, Transport,
     };
     use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
@@ -4635,6 +4635,7 @@ mod tests {
                     password: Password::new("probe-pw"),
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
+                    route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
             }),
@@ -5154,6 +5155,7 @@ mod tests {
                     password: Password::new("probe-pw"),
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
+                    route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
             }),

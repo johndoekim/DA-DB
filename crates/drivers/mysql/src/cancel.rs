@@ -4,11 +4,11 @@
 //! 취소 핸들이 연결 설정(비밀번호 포함)을 연결이 열려 있는 동안 든다. PostgreSQL 드라이버는 비밀 키로 취소해
 //! 비밀번호를 버리지만, MySQL 서버에는 그런 길이 없다(mysql CLI와 JDBC 드라이버도 같다).
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError};
+use dadb_driver_net::CancelRoute;
 
 use crate::command::run_command;
 use crate::handshake::handshake;
@@ -21,17 +21,17 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 pub(crate) struct MySqlCancelHandle {
     config: NetworkTarget,
-    addr: SocketAddr,
+    route: CancelRoute,
     connection_id: u32,
     /// 사용자가 취소를 요청했다. 서버의 "멈춤" 에러(1317)를 사용자 취소로 볼지 가른다.
     requested: AtomicBool,
 }
 
 impl MySqlCancelHandle {
-    pub(crate) fn new(config: NetworkTarget, addr: SocketAddr, connection_id: u32) -> Self {
+    pub(crate) fn new(config: NetworkTarget, route: CancelRoute, connection_id: u32) -> Self {
         Self {
             config,
-            addr,
+            route,
             connection_id,
             requested: AtomicBool::new(false),
         }
@@ -44,10 +44,8 @@ impl MySqlCancelHandle {
     async fn kill(&self) -> Result<(), CancelError> {
         let unreachable =
             |err: Box<dyn std::error::Error + Send + Sync>| CancelError::Unreachable(err);
-        let tcp = dadb_driver_net::open_tcp(self.addr)
-            .await
-            .map_err(|err| unreachable(Box::new(err)))?;
-        let mut killer = handshake(tcp, self.addr, &self.config)
+        let stream = self.route.open().await.map_err(unreachable)?;
+        let mut killer = handshake(stream, &self.config)
             .await
             .map_err(|err| unreachable(Box::new(err)))?;
         let sql = format!("KILL QUERY {}", self.connection_id);
@@ -75,27 +73,31 @@ impl CancelHandle for MySqlCancelHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    use dadb_core::{CancelHandle as _, NetworkTarget, Password, TlsMode};
+    use dadb_core::{CancelHandle as _, NetworkTarget, Password, Route, TlsMode};
 
     use super::MySqlCancelHandle;
 
-    fn handle() -> MySqlCancelHandle {
+    /// 본 연결을 맺은 뒤 서버가 없어진 핸들. 취소 요청은 닿지 않는다.
+    async fn handle() -> MySqlCancelHandle {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let config = NetworkTarget {
-            host: "localhost".into(),
-            port: 3306,
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
             user: "u".into(),
             password: Password::new("s3cr3t-pw"),
             database: String::new(),
             tls: TlsMode::Disable,
+            route: Route::Direct,
         };
-        MySqlCancelHandle::new(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 7)
+        let (_, route) = dadb_driver_net::dial(&config).await.unwrap();
+        MySqlCancelHandle::new(config, route, 7)
     }
 
-    #[test]
-    fn debug_hides_password() {
-        let shown = format!("{:?}", handle());
+    #[tokio::test]
+    async fn debug_hides_password() {
+        let shown = format!("{:?}", handle().await);
 
         assert!(!shown.contains("s3cr3t-pw"), "{shown}");
         assert!(shown.contains("connection_id: 7"), "{shown}");
@@ -103,7 +105,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_mark_is_set_by_cancel_and_cleared_by_reset() {
-        let handle = handle();
+        let handle = handle().await;
         assert!(!handle.was_requested());
 
         // 닿지 않는 주소라 요청은 실패하지만 표시는 먼저 선다.

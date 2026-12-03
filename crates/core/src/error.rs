@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::connection::TlsMode;
 use crate::sql_check::ClientCopy;
+use crate::tunnel::SshFailure;
 use crate::value::Date;
 
 /// 드라이버 크레이트의 원인 에러를 담는 상자. core는 드라이버의 에러 타입을 모른다.
@@ -58,6 +59,9 @@ pub enum ConnectError {
     /// 연결을 돌려주지 않으려고 실패로 본다(연결 풀러가 시작 매개변수를 버리는 경우 등).
     #[error("읽기 전용을 걸지 못했습니다")]
     ReadOnlyNotApplied,
+    /// SSH 터널을 열지 못했거나 터널로 DB에 닿지 못했다.
+    #[error("SSH 터널로 연결하지 못했습니다")]
+    Ssh(#[source] SshFailure),
     /// 드라이버가 받지 않는 모양의 연결 대상이다(네트워크 드라이버에 파일 경로 등). 화면은 연결하기 전에
     /// 프로필과 드라이버의 모양을 맞춰 보므로 손으로 고친 연결 목록에서만 닿는다.
     #[error("이 드라이버로 열 수 없는 연결 대상입니다")]

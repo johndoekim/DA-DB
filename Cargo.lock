@@ -1827,6 +1827,7 @@ dependencies = [
  "async-trait",
  "dadb-core",
  "dadb-driver-net",
+ "dadb-ssh",
  "flate2",
  "mysql_common",
  "rcgen",
@@ -1842,6 +1843,7 @@ dependencies = [
 name = "dadb-driver-net"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "dadb-core",
  "rcgen",
  "rustls",
@@ -1857,6 +1859,7 @@ dependencies = [
  "async-trait",
  "dadb-core",
  "dadb-driver-net",
+ "dadb-ssh",
  "futures-util",
  "rcgen",
  "rustls",

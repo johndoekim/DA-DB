@@ -87,10 +87,10 @@ impl Driver for MySqlDriver {
             return Err(ConnectError::UnsupportedTarget);
         };
         let connected = async {
-            let established = establish(target).await?;
+            let (established, route) = establish(target).await?;
             let cancel = Arc::new(MySqlCancelHandle::new(
                 target.clone(),
-                established.addr,
+                route,
                 established.connection_id,
             ));
             let mut conn = MySqlConnection::new(established, cancel);

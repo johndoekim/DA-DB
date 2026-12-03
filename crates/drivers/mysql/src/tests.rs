@@ -15,13 +15,14 @@ use crate::test_support::{
 async fn connect(running: &Running, tls: TlsMode) -> Established {
     let mut config = running.config(USER, PASSWORD).await;
     config.tls = tls;
-    establish(&config).await.expect("연결해야 한다")
+    establish(&config).await.expect("연결해야 한다").0
 }
 
 async fn root(running: &Running) -> Established {
     establish(&running.config("root", "").await)
         .await
         .expect("root로 연결해야 한다")
+        .0
 }
 
 async fn command(conn: &mut Established, sql: &str) -> Result<u64, QueryError> {
@@ -44,7 +45,6 @@ async fn basic_checks(server: Server) {
     let mut conn = connect(&running, TlsMode::Disable).await;
     assert_eq!(conn.transport, Transport::Plain);
     assert!(conn.connection_id > 0);
-    assert_eq!(conn.addr.port(), running.config(USER, PASSWORD).await.port);
     let expected_auth = if server.is_mariadb() {
         AuthPath::Native
     } else {
@@ -210,7 +210,7 @@ async fn tls_modes_and_failures() {
     // 호스트 이름을 보지 않는 모드는 IP로도 된다.
     by_ip.tls = TlsMode::VerifyCa { ca_file };
     assert_eq!(
-        establish(&by_ip).await.expect("CA만 검증한다").transport,
+        establish(&by_ip).await.expect("CA만 검증한다").0.transport,
         Transport::Tls
     );
 }
@@ -269,6 +269,7 @@ async fn socket_path_is_unreachable() {
         password: dadb_core::Password::new(PASSWORD),
         database: String::new(),
         tls: TlsMode::Disable,
+        route: dadb_core::Route::Direct,
     };
 
     assert!(matches!(

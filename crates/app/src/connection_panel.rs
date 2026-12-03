@@ -122,6 +122,7 @@ pub fn connect_error_text(err: &ConnectError) -> String {
             supported.join(", ")
         ),
         ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
+        ConnectError::Ssh(failure) => failure.to_string(),
         ConnectError::ReadOnlyNotApplied => concat!(
             "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 ",
             "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"

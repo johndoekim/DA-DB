@@ -14,10 +14,10 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use dadb_core::{
-    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, SqlDialect,
-    Target, TargetForm, Transport,
+    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
+    Route, SqlDialect, Target, TargetForm, Transport,
 };
-use tokio::net::TcpStream;
+use dadb_driver_net::NetStream;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -94,26 +94,24 @@ impl Driver for PostgresDriver {
         let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
         let connected = async {
             // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
-            let (client, cancel_target) = if target.host.starts_with('/') {
+            let (client, cancel_target) = if is_unix_socket(target) {
                 // Unix 소켓은 tokio-postgres가 맺고, 취소도 tokio-postgres가 기억한 곳으로 보낸다.
                 let (client, connection) = pg_config.connect(tracked).await.map_err(failure)?;
                 tokio::spawn(connection);
                 (client, CancelTarget::Driver)
             } else {
-                // TCP는 직접 맺어 연결한 주소를 안다. 취소 요청을 같은 주소로 보낸다(`net` 모듈 설명).
-                let (stream, addr) = dadb_driver_net::connect_tcp(&target.host, target.port)
-                    .await
-                    .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+                // 직접 맺어 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
+                let (stream, route) = dadb_driver_net::dial(target).await?;
                 // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
                 let Ok(tls_connect) =
-                    MakeTlsConnect::<TcpStream>::make_tls_connect(&mut tracked, &target.host);
+                    MakeTlsConnect::<NetStream>::make_tls_connect(&mut tracked, &target.host);
                 let (client, connection) = pg_config
                     .connect_raw(stream, tls_connect)
                     .await
                     .map_err(failure)?;
                 tokio::spawn(connection);
-                let cancel_target = CancelTarget::Tcp {
-                    addr,
+                let cancel_target = CancelTarget::Route {
+                    route,
                     host: target.host.clone(),
                 };
                 (client, cancel_target)
@@ -139,6 +137,11 @@ impl Driver for PostgresDriver {
             cancel_target,
         )))
     }
+}
+
+/// 이 PC의 Unix 소켓(`/`로 시작하는 호스트)으로 가는지. 터널을 쓰는 연결은 호스트가 무엇이든 터널로만 간다.
+fn is_unix_socket(target: &NetworkTarget) -> bool {
+    matches!(target.route, Route::Direct) && target.host.starts_with('/')
 }
 
 /// 읽기 전용이 실제로 걸렸는지 서버에 묻는다. 연결 풀러가 시작 매개변수를 버리면 `off`가 나온다.

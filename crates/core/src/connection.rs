@@ -2,6 +2,9 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::tunnel::Tunnel;
 
 /// 비밀번호. `Debug`로 찍어도 내용이 나오지 않는다.
 ///
@@ -118,6 +121,17 @@ pub struct NetworkTarget {
     pub database: String,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// 서버까지 가는 길. 본 연결과 취소 연결이 모두 이 길로 간다.
+    pub route: Route,
+}
+
+/// DB 서버까지 가는 길.
+#[derive(Debug, Clone)]
+pub enum Route {
+    /// 바로 연결한다.
+    Direct,
+    /// SSH 터널을 거친다. [`NetworkTarget`]의 호스트와 포트는 SSH 서버에서 본 주소다.
+    Tunnel(Arc<dyn Tunnel>),
 }
 
 /// 파일 DB의 경로. 비밀번호는 받지 않는다.
@@ -130,8 +144,8 @@ pub struct FileTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind,
-        TlsMode,
+        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target,
+        TargetKind, TlsMode,
     };
 
     fn config() -> ConnectionConfig {
@@ -143,6 +157,7 @@ mod tests {
                 password: Password::new("s3cr3t-pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         }

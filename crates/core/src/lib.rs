@@ -23,7 +23,8 @@ pub use complete::{
     suggest_alias,
 };
 pub use connection::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Target, TargetKind, TlsMode,
+    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target, TargetKind,
+    TlsMode,
 };
 pub use driver::{
     CancelHandle, ChunkLimit, Connection, Driver, Execution, NetworkDefaults, ResultStream,

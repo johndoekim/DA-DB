@@ -3,7 +3,7 @@
 //! 연결 정보는 저장하지 않는다. 비밀번호는 환경변수에서 읽어 [`ConnectionConfig`]로만 넘기고 어디에도
 //! 기록하지 않는다. 측정에는 테스트 컨테이너만 쓴다.
 
-use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Target, TlsMode};
+use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Route, Target, TlsMode};
 
 /// 연결 대상 `사용자@호스트:포트/DB`.
 pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
@@ -36,6 +36,7 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
             password: Password::new(password),
             database: database.to_owned(),
             tls: TlsMode::Disable,
+            route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
     })

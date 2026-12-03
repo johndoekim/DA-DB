@@ -793,7 +793,7 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
-        QueryError, RelationKind, Target, TlsMode,
+        QueryError, RelationKind, Route, Target, TlsMode,
     };
 
     use super::FakeDriver;
@@ -807,6 +807,7 @@ mod tests {
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         }

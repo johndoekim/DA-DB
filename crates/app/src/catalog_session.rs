@@ -213,7 +213,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, QueryError, Target, TlsMode,
+        AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, QueryError, Route, Target,
+        TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -229,6 +230,7 @@ mod tests {
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         }

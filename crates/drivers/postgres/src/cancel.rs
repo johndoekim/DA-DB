@@ -1,26 +1,24 @@
 //! 서버에 취소 요청(CancelRequest)을 보내는 핸들.
 
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use dadb_core::{CancelError, CancelHandle};
+use dadb_driver_net::{CancelRoute, NetStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_postgres::CancelToken;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::CONNECT_TIMEOUT;
 use crate::error::cancel_error;
-use dadb_driver_net::open_tcp;
 
 /// 취소 요청을 보낼 곳. 본 연결이 붙은 곳과 같아야 한다.
 pub(crate) enum CancelTarget {
-    /// 본 연결이 붙은 TCP 주소. `host`는 TLS로 보낼 때 서버 이름을 확인하는 데 쓴다.
-    Tcp { addr: SocketAddr, host: String },
+    /// 본 연결과 같은 길. `host`는 TLS로 보낼 때 서버 이름을 확인하는 데 쓴다.
+    Route { route: CancelRoute, host: String },
     /// Unix 소켓. tokio-postgres가 기억한 곳으로 보낸다.
     Driver,
 }
@@ -60,8 +58,8 @@ impl PgCancelHandle {
 
     /// 요청을 보내고 서버가 연결을 닫을 때까지 기다린다.
     async fn send(&self) -> Result<(), CancelError> {
-        let (addr, host) = match &self.target {
-            CancelTarget::Tcp { addr, host } => (*addr, host),
+        let (route, host) = match &self.target {
+            CancelTarget::Route { route, host } => (route, host),
             // Unix 소켓은 tokio-postgres에 맡긴다(서버가 처리하기 전에 돌아올 수 있다).
             CancelTarget::Driver => {
                 return self
@@ -71,12 +69,10 @@ impl PgCancelHandle {
                     .map_err(cancel_error);
             }
         };
-        let stream = open_tcp(addr)
-            .await
-            .map_err(|err| CancelError::Unreachable(Box::new(err)))?;
+        let stream = route.open().await.map_err(CancelError::Unreachable)?;
         // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
         let Ok(tls) =
-            MakeTlsConnect::<UntilClosed<TcpStream>>::make_tls_connect(&mut self.tls.clone(), host);
+            MakeTlsConnect::<UntilClosed<NetStream>>::make_tls_connect(&mut self.tls.clone(), host);
         self.token
             .cancel_query_raw(UntilClosed::new(stream), tls)
             .await
