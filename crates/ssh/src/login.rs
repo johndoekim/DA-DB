@@ -314,7 +314,7 @@ impl Drop for SshClient {
     /// `russh`는 소켓을 닫다 실패하면 `disconnected`를 부르지 않는다. 세션이 끝나면 늘 버려지므로 여기서도 알린다.
     /// 채널보다 먼저 버려져, 채널이 끝난 것을 본 쪽은 까닭을 볼 수 있다.
     fn drop(&mut self) {
-        self.lost("SSH 서버와의 연결이 끊겼다");
+        self.lost("네트워크나 SSH 서버가 연결을 끊었다");
     }
 }
 
@@ -353,7 +353,7 @@ impl client::Handler for SshClient {
             // 소켓의 에러는 받는 버퍼를 거치며 끝(EOF)이 된다.
             DisconnectReason::Error(ClientError::Ssh(
                 russh::Error::IO(_) | russh::Error::Disconnect | russh::Error::HUP,
-            )) => "SSH 서버와의 연결이 끊겼다".to_owned(),
+            )) => "네트워크나 SSH 서버가 연결을 끊었다".to_owned(),
             DisconnectReason::Error(ClientError::Ssh(err)) => err.to_string(),
             DisconnectReason::Error(ClientError::HostKey(failure)) => failure.to_string(),
         };
