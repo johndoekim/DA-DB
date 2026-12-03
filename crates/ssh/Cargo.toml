@@ -1,0 +1,21 @@
+[package]
+name = "dadb-ssh"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dadb-core = { path = "../core" }
+async-trait.workspace = true
+bytes.workspace = true
+ring.workspace = true
+russh.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+testcontainers-modules.workspace = true
+tempfile.workspace = true

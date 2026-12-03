@@ -8,6 +8,7 @@ members = [
     "crates/drivers/postgres",
     "crates/drivers/registry",
     "crates/drivers/sqlite",
+    "crates/ssh",
 ]
 resolver = "3"
 
@@ -45,6 +46,13 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # SQLite 드라이버(#28). bundled가 SQLite C 소스를 함께 빌드한다(C 컴파일러는 ring이 이미 쓴다). hooks는 취소를 보는
 # progress_handler에 쓴다. 0.x라 정확한 버전으로 고정하고 올릴 때는 따로 커밋한다.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }
+# SSH 터널(#29). 암호 구현을 TLS와 같은 ring으로 맞추고 aws-lc-rs와 압축은 끈다. 0.x라 정확한 버전으로 고정하고 올릴 때는
+# 따로 커밋한다. 올릴 때 확인할 것은 mydocs/tech/tech_stack.md에 있다.
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
+# known_hosts의 감춘 이름(HMAC-SHA1). rustls와 russh가 이미 같은 버전을 쓴다.
+ring = "0.17"
+# russh가 채널 데이터를 주는 타입. tokio가 이미 같은 버전을 쓴다.
+bytes = "1"
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app이 Windows에서 시작 실패 메시지 상자에 늘 쓰고(#26),
 # 측정용 빌드(frame-probe)가 기능을 더 켠다(#17).
 windows = "0.62"
