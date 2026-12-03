@@ -100,6 +100,12 @@ impl SshServer {
         }]
     }
 
+    /// `sshd`의 로그. 시험이 실패한 까닭을 볼 때 쓴다.
+    pub async fn log(&self) -> String {
+        let log = self.container.stderr_to_vec().await.unwrap_or_default();
+        String::from_utf8_lossy(&log).into_owned()
+    }
+
     /// 컨테이너를 멈춘다(SSH 서버가 갑자기 없어진다).
     pub async fn stop(&self) {
         self.container

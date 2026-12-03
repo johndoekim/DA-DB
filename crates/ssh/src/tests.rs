@@ -233,6 +233,30 @@ async fn unknown_host_key_stops_before_auth() {
     assert!(server.log().is_empty(), "{:?}", server.log());
 }
 
+/// 사용자가 믿겠다고 해서 저장한 키(`dadb-config`)로 다시 연결된다.
+#[tokio::test]
+async fn trusted_host_is_known() {
+    let server = password_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let known = || {
+        dadb_config::read_known_hosts(dir.path(), None)
+            .unwrap()
+            .into_iter()
+            .map(|(path, text)| KnownHostsFile { path, text })
+            .collect::<Vec<_>>()
+    };
+    let config = config(server.port, password_auth(PASSWORD));
+    let failure = expect_failure(open(config.clone(), known()).await);
+    let SshFailure::UnknownHostKey(key) = failure else {
+        panic!("처음 보는 호스트여야 한다: {failure:?}");
+    };
+
+    dadb_config::trust_host(dir.path(), &key).unwrap();
+
+    let tunnel = open(config, known()).await.unwrap();
+    tunnel.ready().await.unwrap();
+}
+
 #[tokio::test]
 async fn changed_host_key_is_refused() {
     let server = password_server().await;

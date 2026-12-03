@@ -43,13 +43,16 @@ async fn ping(tunnel: &Arc<dyn Tunnel>) -> Duration {
     start.elapsed()
 }
 
-async fn read_zeros(stream: &mut Box<dyn TunnelStream>, mut bytes: usize) {
+async fn read_zeros(server: &SshServer, stream: &mut Box<dyn TunnelStream>, mut bytes: usize) {
     let mut buf = vec![1; 64 << 10];
     while bytes > 0 {
         let read = timeout(Duration::from_secs(10), stream.read(&mut buf))
             .await
-            .expect("이어서 와야 한다")
-            .expect("끊기지 않아야 한다");
+            .expect("이어서 와야 한다");
+        let read = match read {
+            Ok(read) => read,
+            Err(err) => panic!("끊기지 않아야 한다: {err}\n{}", server.log().await),
+        };
         assert_ne!(read, 0, "서버가 닫지 않아야 한다");
         assert!(buf[..read].iter().all(|byte| *byte == 0));
         bytes = bytes.saturating_sub(read);
@@ -185,7 +188,7 @@ async fn pause_and_continue(settings: &str, paused: Duration) -> Duration {
         .connect("127.0.0.1", FLOOD_PORT)
         .await
         .expect("채널이 열려야 한다");
-    read_zeros(&mut result, 1 << 20).await;
+    read_zeros(&server, &mut result, 1 << 20).await;
 
     let start = Instant::now();
     let mut slowest = Duration::ZERO;
@@ -199,7 +202,7 @@ async fn pause_and_continue(settings: &str, paused: Duration) -> Duration {
         slowest < Duration::from_secs(1),
         "멈춘 동안 가장 느린 왕복 {slowest:?}"
     );
-    read_zeros(&mut result, 64 << 20).await;
+    read_zeros(&server, &mut result, 64 << 20).await;
     slowest
 }
 

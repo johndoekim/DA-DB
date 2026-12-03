@@ -1407,6 +1407,7 @@ mod tests {
                 database: "app".into(),
                 password: PasswordStorage::Ask,
                 tls: TlsMode::Prefer,
+                ssh: None,
             }),
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Production,

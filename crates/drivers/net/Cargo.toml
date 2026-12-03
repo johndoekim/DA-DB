@@ -15,6 +15,6 @@ tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 async-trait.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "macros", "rt"] }
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt", "time"] }
 rcgen.workspace = true
 tempfile.workspace = true

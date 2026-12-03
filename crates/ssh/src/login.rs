@@ -29,6 +29,9 @@ const KEEPALIVE_MAX: usize = 3;
 
 /// 보낼 것을 담는 버퍼의 상한. 흔한 SSH 서버의 채널 창(2 MiB)보다 넉넉하다.
 const OUTGOING_BYTES: usize = 16 << 20;
+/// 받아 둔 것을 담는 버퍼의 상한. 우리가 알린 채널 창(2 MiB)과 그 밖의 패킷을 담는다. 서버는 창보다 많이 보내지
+/// 못하므로 멈춘 동안에도 다 차지 않는다.
+const INCOMING_BYTES: usize = 4 << 20;
 
 pub(crate) type Session = client::Handle<SshClient>;
 
@@ -113,19 +116,29 @@ impl Login {
     }
 }
 
-/// 쓰기가 막히지 않는 소켓. `russh`의 세션은 소켓에 쓰는 동안 읽지 않는다. 상대(SSH 서버나 중간의 포트 포워딩)도
-/// 보내는 동안 읽지 않으면 큰 데이터를 보내며 받을 때 서로 기다리다 멈춘다. 보낼 것을 버퍼에 두고 따로 보내면
-/// 세션은 늘 읽는다. 보내는 양은 SSH 창이 막으므로 버퍼가 끝없이 커지지 않는다.
+/// 어느 방향도 막히지 않는 소켓. 방향마다 작업 하나가 버퍼와 소켓 사이를 옮긴다. 양은 SSH 창이 막으므로 버퍼가
+/// 끝없이 커지지 않는다.
+///
+/// - 보내는 쪽: `russh`의 세션은 소켓에 쓰는 동안 읽지 않는다. 상대도 그러면 큰 데이터를 보내며 받을 때 서로
+///   기다리다 멈춘다.
+/// - 받는 쪽: 다 받지 않은 결과를 열어 두면 세션이 멈춰 소켓을 읽지 않는다. 그 방향이 막히면 중간의 포트 포워딩이
+///   반대 방향(생존 신호)까지 붙잡는 일이 있다(Docker Desktop에서 확인). 소켓을 늘 비워 막지 않는다.
 fn buffered(socket: TcpStream) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static {
-    let (from_server, mut to_server) = socket.into_split();
-    let (mut outgoing, session) = tokio::io::simplex(OUTGOING_BYTES);
+    let (mut from_server, mut to_server) = socket.into_split();
+    let (mut outgoing, session_write) = tokio::io::simplex(OUTGOING_BYTES);
+    let (session_read, mut incoming) = tokio::io::simplex(INCOMING_BYTES);
     tokio::spawn(async move {
         // 소켓이 끊기면 세션의 쓰기도 실패한다(받는 쪽이 버려진다).
         if tokio::io::copy(&mut outgoing, &mut to_server).await.is_ok() {
             let _ = to_server.shutdown().await;
         }
     });
-    tokio::io::join(from_server, session)
+    tokio::spawn(async move {
+        // 세션이 먼저 끝나면 쓰기가 실패해 소켓을 놓는다. 소켓이 끊기면 세션이 끝을 읽는다.
+        let _ = tokio::io::copy(&mut from_server, &mut incoming).await;
+        let _ = incoming.shutdown().await;
+    });
+    tokio::io::join(session_read, session_write)
 }
 
 /// 비밀번호로 로그인한다. `none`으로 서버가 받는 방식을 먼저 묻는다. 묻지 않고 `password`를 보내면
@@ -337,9 +350,9 @@ impl client::Handler for SshClient {
             DisconnectReason::Error(ClientError::Ssh(russh::Error::KeepaliveTimeout)) => {
                 "SSH 서버가 응답하지 않는다".to_owned()
             }
-            DisconnectReason::Error(ClientError::Ssh(russh::Error::IO(err))) => err.to_string(),
+            // 소켓의 에러는 받는 버퍼를 거치며 끝(EOF)이 된다.
             DisconnectReason::Error(ClientError::Ssh(
-                russh::Error::Disconnect | russh::Error::HUP,
+                russh::Error::IO(_) | russh::Error::Disconnect | russh::Error::HUP,
             )) => "SSH 서버와의 연결이 끊겼다".to_owned(),
             DisconnectReason::Error(ClientError::Ssh(err)) => err.to_string(),
             DisconnectReason::Error(ClientError::HostKey(failure)) => failure.to_string(),

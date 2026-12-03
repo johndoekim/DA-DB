@@ -52,5 +52,5 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [Phase 0 판정 (2026-11-22)](tech/phase0_verdict.md) | snapshot | active | `mydocs/tech/phase0_verdict.md` | 2026-11-23 |
 | [배경 조사 요약 (2026-11 기준)](tech/background_research.md) | snapshot | active | `mydocs/tech/background_research.md` | 2026-11-23 |
 | [GitHub 이슈 템플릿이 인식되지 않음](troubleshootings/github_issue_template_name.md) | investigation | active | `mydocs/troubleshootings/github_issue_template_name.md` | 2026-11-20 |
-| [Docker Desktop의 포트 중계가 양방향으로 크게 주고받을 때 가끔 멈춤](troubleshootings/docker_desktop_relay.md) | investigation | active | `mydocs/troubleshootings/docker_desktop_relay.md` | 2026-12-03 |
+| [Docker Desktop의 포트 중계가 한 방향이 막히거나 양방향으로 크게 주고받을 때 멈춤](troubleshootings/docker_desktop_relay.md) | investigation | active | `mydocs/troubleshootings/docker_desktop_relay.md` | 2026-12-03 |
 | [큰 창에서 매 프레임 새 행이 보이게 스크롤하면 프레임이 가끔 16.7ms를 넘음](troubleshootings/datatable_large_window_scroll.md) | investigation | active | `mydocs/troubleshootings/datatable_large_window_scroll.md` | 2026-11-23 |

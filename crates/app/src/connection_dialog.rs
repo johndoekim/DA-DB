@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    ProfileTarget, SecretChange, TlsKind, build_profile, secret_change,
+    ProfileTarget, SecretChanges, SshInput, TlsKind, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{AccessMode, Password, TargetForm, TargetKind, TlsMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -85,8 +85,8 @@ pub struct ConnectionForm {
     database: Entity<InputState>,
     save_password: bool,
     keychain_supported: bool,
-    /// 편집이면 원래 비밀번호 저장 방식, 새 연결이면 `None`.
-    previous: Option<PasswordStorage>,
+    /// 편집이면 원래 프로필, 새 연결이면 `None`. 저장할 때 키체인에 할 일을 정한다.
+    original: Option<ConnectionProfile>,
     tls_select: Entity<NameSelect>,
     /// 고른 TLS 모드의 종류. 선택 상자의 값과 같다.
     tls: TlsKind,
@@ -204,7 +204,7 @@ impl ConnectionForm {
             database: input(&database, false, None, window, cx),
             save_password,
             keychain_supported,
-            previous,
+            original: profile.cloned(),
             tls_select,
             tls,
             ca_file,
@@ -239,6 +239,7 @@ impl ConnectionForm {
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
+            ssh: SshInput::off(),
         }
     }
 
@@ -820,7 +821,7 @@ impl Render for ConnectionForm {
 }
 
 /// 편집 대화상자에서 저장을 눌렀고 검증을 통과했다: 저장할 프로필과 키체인에 할 일.
-pub type OnSave = Rc<dyn Fn(ConnectionProfile, SecretChange, &mut App)>;
+pub type OnSave = Rc<dyn Fn(ConnectionProfile, SecretChanges, &mut App)>;
 /// 삭제 확인에서 삭제를 눌렀다.
 pub type OnConfirm = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -860,15 +861,19 @@ pub fn open_connection_dialog(
                     ),
             )
             .on_ok(move |_, _, cx| {
-                let (input, driver, typed, previous) = {
+                let (input, driver, password) = {
                     let form = form.read(cx);
-                    let typed = form.typed_password(cx);
-                    (form.input(cx), form.driver_id(), typed, form.previous)
+                    (form.input(cx), form.driver_id(), form.typed_password(cx))
                 };
                 match build_profile(id, &driver, &input) {
                     Ok(profile) => {
-                        let secret = secret_change(previous, profile.password_storage(), &typed);
-                        on_save(profile, secret, cx);
+                        let typed = TypedSecrets {
+                            password: &password,
+                            ssh: "",
+                        };
+                        let original = form.read(cx).original.as_ref();
+                        let secrets = secret_changes(original, &profile, &typed);
+                        on_save(profile, secrets, cx);
                         true
                     }
                     Err(error) => {

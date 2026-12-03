@@ -16,11 +16,12 @@ use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
     TlsKind,
 };
+use crate::ssh::{SshAuthKind, SshAuthProfile, SshProfile};
 
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -128,6 +129,59 @@ struct ProfileRecord {
     path: Option<String>,
     access: AccessValue,
     tag: ConnectionTag,
+    /// SSH 터널(형식 5). TOML은 표를 다른 칸 뒤에 쓰므로 마지막에 둔다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh: Option<SshRecord>,
+}
+
+/// 네트워크 항목의 SSH 터널 표. `key_file`은 `auth = "key"`에서만, 그때는 반드시 둔다.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshRecord {
+    host: String,
+    port: u16,
+    user: String,
+    auth: SshAuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_file: Option<String>,
+    secret: PasswordStorage,
+}
+
+impl SshRecord {
+    fn from_profile(ssh: &SshProfile) -> Self {
+        Self {
+            host: ssh.host.clone(),
+            port: ssh.port,
+            user: ssh.user.clone(),
+            auth: SshAuthKind::of(&ssh.auth),
+            key_file: match &ssh.auth {
+                SshAuthProfile::Password => None,
+                SshAuthProfile::KeyFile { path } => Some(path.to_string_lossy().into_owned()),
+            },
+            secret: ssh.secret,
+        }
+    }
+
+    fn into_profile(self, number: usize) -> Result<SshProfile, LoadError> {
+        let auth = match (self.auth, self.key_file) {
+            (SshAuthKind::Password, None) => SshAuthProfile::Password,
+            (SshAuthKind::Key, Some(path)) => SshAuthProfile::KeyFile {
+                path: PathBuf::from(path),
+            },
+            (SshAuthKind::Password, Some(_)) | (SshAuthKind::Key, None) => {
+                return Err(LoadError::Format(format!(
+                    "{number}번째 연결: ssh의 key_file은 auth = \"key\"에서만, 그때는 반드시 쓴다"
+                )));
+            }
+        };
+        Ok(SshProfile {
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            auth,
+            secret: self.secret,
+        })
+    }
 }
 
 impl ProfileRecord {
@@ -146,6 +200,7 @@ impl ProfileRecord {
             path: None,
             access: profile.access.into(),
             tag: profile.tag,
+            ssh: profile.ssh().map(SshRecord::from_profile),
         };
         match &profile.target {
             ProfileTarget::Network(network) => {
@@ -183,10 +238,11 @@ impl ProfileRecord {
                 || self.database.is_some()
                 || self.password.is_some()
                 || self.tls.is_some()
-                || self.tls_ca_file.is_some();
+                || self.tls_ca_file.is_some()
+                || self.ssh.is_some();
             if network_fields {
                 return Err(format(
-                    "path와 host를 함께 쓸 수 없다(파일 항목에는 host, port, user, database, password, tls가 없다)",
+                    "path와 host를 함께 쓸 수 없다(파일 항목에는 host, port, user, database, password, tls, ssh가 없다)",
                 ));
             }
             ProfileTarget::File {
@@ -194,13 +250,19 @@ impl ProfileRecord {
             }
         } else {
             let missing = |field: &str| format(&format!("{field} 칸이 없다"));
+            let ssh = self.ssh.map(|ssh| ssh.into_profile(number)).transpose()?;
+            let host = self.host.ok_or_else(|| missing("host"))?;
+            if ssh.is_some() && host.starts_with('/') {
+                return Err(format("소켓 경로(host)와 ssh를 함께 쓸 수 없다"));
+            }
             ProfileTarget::Network(NetworkProfile {
                 tls: network_tls(
                     self.tls.ok_or_else(|| missing("tls"))?,
                     self.tls_ca_file,
                     number,
                 )?,
-                host: self.host.ok_or_else(|| missing("host"))?,
+                host,
+                ssh,
                 port: self.port.ok_or_else(|| missing("port"))?,
                 user: self.user.ok_or_else(|| missing("user"))?,
                 database: self.database.ok_or_else(|| missing("database"))?,
@@ -275,7 +337,10 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
         Some(toml::Value::Integer(found)) => *found,
         Some(_) => return Err(LoadError::Format("version은 정수다".into())),
     };
-    check_password_fields(&table)?;
+    check_secret_fields(&table)?;
+    if version < 5 {
+        refuse_ssh(&table, version)?;
+    }
     if version == 1 {
         upgrade_v1(&mut table)?;
     }
@@ -348,28 +413,54 @@ fn upgrade_v2(table: &mut toml::Table) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// `password` 칸은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른 값이면 그 값을 담지 않은 문구로
-/// 거른다. 사용자가 비밀번호를 직접 써 넣은 경우 serde 오류("unknown variant `…`")가 그 값을 화면에
-/// 보이기 때문이다.
-fn check_password_fields(table: &toml::Table) -> Result<(), LoadError> {
+/// 비밀값을 두는 곳을 적는 칸(`password`, `ssh`의 `secret`)은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른
+/// 값이면 그 값을 담지 않은 문구로 거른다. 사용자가 비밀번호를 직접 써 넣은 경우 serde 오류("unknown variant
+/// `…`")가 그 값을 화면에 보이기 때문이다.
+fn check_secret_fields(table: &toml::Table) -> Result<(), LoadError> {
     let Some(toml::Value::Array(connections)) = table.get("connections") else {
         return Ok(());
     };
     for (index, connection) in connections.iter().enumerate() {
-        let password = connection.as_table().and_then(|c| c.get("password"));
-        let valid = match password {
-            None => true,
-            Some(toml::Value::String(value)) => value == "keychain" || value == "ask",
-            Some(_) => false,
-        };
-        if !valid {
-            return Err(LoadError::Format(format!(
-                "{}번째 연결의 password는 \"keychain\" 또는 \"ask\"만 쓴다. 비밀번호 자체는 이 파일에 두지 않는다",
-                index + 1
-            )));
+        let connection = connection.as_table();
+        let ssh = connection
+            .and_then(|c| c.get("ssh"))
+            .and_then(toml::Value::as_table);
+        for (field, value) in [
+            ("password", connection.and_then(|c| c.get("password"))),
+            ("ssh의 secret", ssh.and_then(|ssh| ssh.get("secret"))),
+        ] {
+            let valid = match value {
+                None => true,
+                Some(toml::Value::String(value)) => value == "keychain" || value == "ask",
+                Some(_) => false,
+            };
+            if !valid {
+                return Err(LoadError::Format(format!(
+                    "{}번째 연결의 {field}은(는) \"keychain\" 또는 \"ask\"만 쓴다. 비밀번호 자체는 이 파일에 두지 않는다",
+                    index + 1
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// 형식 5보다 앞의 파일에 터널이 있으면 손으로 잘못 고친 파일이라 읽지 않는다. 터널을 무시하고 연결하는 일을
+/// 막는다.
+fn refuse_ssh(table: &toml::Table, version: i64) -> Result<(), LoadError> {
+    let Some(toml::Value::Array(connections)) = table.get("connections") else {
+        return Ok(());
+    };
+    match connections
+        .iter()
+        .position(|connection| connection.get("ssh").is_some())
+    {
+        Some(index) => Err(LoadError::Format(format!(
+            "{}번째 연결: version {version} 파일에는 ssh 칸이 없다",
+            index + 1
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// 연결 목록을 파일 내용으로 만든다.
@@ -446,6 +537,7 @@ mod tests {
         ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
         ProfileTarget,
     };
+    use crate::ssh::{SshAuthProfile, SshProfile};
 
     fn profile(id: u64, name: &str, password: PasswordStorage) -> ConnectionProfile {
         ConnectionProfile {
@@ -459,6 +551,7 @@ mod tests {
                 database: "postgres".into(),
                 password,
                 tls: TlsMode::Disable,
+                ssh: None,
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
@@ -589,13 +682,13 @@ tls = "disable"
             (AccessMode::ReadWrite, ConnectionTag::Untagged)
         );
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 4"), "{text}");
+        assert!(text.contains("version = 5"), "{text}");
         assert!(text.contains(r#"access = "read-write""#), "{text}");
         assert!(text.contains(r#"tag = "none""#), "{text}");
     }
 
     #[test]
-    fn version_1_file_becomes_version_4() {
+    fn version_1_file_becomes_current_version() {
         let parsed = parse_connections(ONE_PROFILE).unwrap();
 
         assert_eq!(
@@ -678,7 +771,7 @@ tls = "disable"
 
         assert_eq!(tls_of(&parsed[0]), TlsMode::Disable);
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 4"), "{text}");
+        assert!(text.contains("version = 5"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
@@ -744,7 +837,7 @@ tls = "disable"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 4"), "{text}");
+        assert!(text.contains("version = 5"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -769,17 +862,17 @@ tls = "disable"
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 5\n").unwrap_err();
+        let err = parse_connections("version = 6\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 5 }),
+            matches!(err, LoadError::NewerVersion { found: 6 }),
             "{err:?}"
         );
     }
 
-    /// 형식 3 파일의 연결은 모두 네트워크 항목이다. 다음 저장 때 형식 4로 쓴다.
+    /// 형식 3 파일의 연결은 모두 네트워크 항목이다. 다음 저장 때 지금 형식으로 쓴다.
     #[test]
-    fn version_3_file_becomes_version_4() {
+    fn version_3_file_becomes_current_version() {
         let parsed =
             parse_connections(&v3_with("access = \"read-write\"\ntag = \"none\"")).unwrap();
 
@@ -788,7 +881,7 @@ tls = "disable"
             vec![profile(7, "로컬 PG", PasswordStorage::Keychain)]
         );
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 4"), "{text}");
+        assert!(text.contains("version = 5"), "{text}");
         assert!(!text.contains("path"), "{text}");
     }
 
@@ -814,6 +907,163 @@ tag = "none"
             assert!(!text.contains(&format!("{absent} =")), "{absent}: {text}");
         }
         assert_eq!(parse_connections(&text).unwrap(), parsed);
+    }
+
+    /// 형식 5의 연결 하나와 SSH 표. `{ssh}` 자리에 표의 줄을 넣는다.
+    const ONE_PROFILE_V5: &str = r#"version = 5
+
+[[connections]]
+id = "7"
+name = "운영 DB"
+driver = "postgres"
+host = "db.internal"
+port = 5432
+user = "dev"
+database = "app"
+password = "keychain"
+tls = "verify-full"
+access = "read-only"
+tag = "production"
+
+[connections.ssh]
+host = "bastion.example.com"
+port = 22
+user = "dev"
+{ssh}
+"#;
+
+    fn v5_with(ssh_lines: &str) -> String {
+        ONE_PROFILE_V5.replace("{ssh}", ssh_lines)
+    }
+
+    const KEY_LINES: &str =
+        "auth = \"key\"\nkey_file = 'C:\\keys\\id_ed25519'\nsecret = \"keychain\"";
+
+    #[test]
+    fn round_trip_keeps_ssh() {
+        for auth in [
+            SshAuthProfile::Password,
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("C:\\keys\\id 키"),
+            },
+        ] {
+            for secret in [PasswordStorage::Keychain, PasswordStorage::Ask] {
+                let mut with_ssh = profile(7, "운영", PasswordStorage::Ask);
+                let ProfileTarget::Network(network) = &mut with_ssh.target else {
+                    panic!("네트워크 대상이어야 한다");
+                };
+                network.ssh = Some(SshProfile {
+                    host: "bastion.example.com".into(),
+                    port: 2222,
+                    user: "dev".into(),
+                    auth: auth.clone(),
+                    secret,
+                });
+                let profiles = vec![with_ssh, profile(8, "바로", PasswordStorage::Ask)];
+
+                let text = render_connections(&profiles);
+
+                assert_eq!(parse_connections(&text).unwrap(), profiles, "{text}");
+                assert_eq!(text.matches("[connections.ssh]").count(), 1, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn hand_written_ssh_entry_is_read() {
+        let profiles = parse_connections(&v5_with(KEY_LINES)).unwrap();
+
+        assert_eq!(
+            profiles[0].ssh(),
+            Some(&SshProfile {
+                host: "bastion.example.com".into(),
+                port: 22,
+                user: "dev".into(),
+                auth: SshAuthProfile::KeyFile {
+                    path: PathBuf::from("C:\\keys\\id_ed25519"),
+                },
+                secret: PasswordStorage::Keychain,
+            })
+        );
+    }
+
+    #[test]
+    fn version_4_file_becomes_version_5() {
+        let old = v5_with("").replace("version = 5", "version = 4");
+        let old = old.split("[connections.ssh]").next().unwrap();
+
+        let profiles = parse_connections(old).unwrap();
+        let text = render_connections(&profiles);
+
+        assert_eq!(profiles[0].ssh(), None);
+        assert!(text.contains("version = 5"), "{text}");
+        assert_eq!(parse_connections(&text).unwrap(), profiles);
+    }
+
+    /// 옛 형식의 파일에 터널이 있으면 손으로 잘못 고친 파일이다. 터널을 무시하고 연결하지 않게 읽지 않는다.
+    #[test]
+    fn version_4_with_ssh_is_refused() {
+        let text = v5_with(KEY_LINES).replace("version = 5", "version = 4");
+
+        let err = parse_connections(&text).unwrap_err();
+
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+        assert!(err.to_string().contains("ssh"), "{err}");
+    }
+
+    #[test]
+    fn bad_ssh_tables_are_refused() {
+        let cases = [
+            (
+                "키 방식인데 키 파일이 없다",
+                "auth = \"key\"\nsecret = \"ask\"",
+            ),
+            (
+                "비밀번호 방식인데 키 파일이 있다",
+                "auth = \"password\"\nkey_file = \"id\"\nsecret = \"ask\"",
+            ),
+            ("secret이 없다", "auth = \"password\""),
+            ("모르는 방식", "auth = \"agent\"\nsecret = \"ask\""),
+            (
+                "모르는 칸",
+                "auth = \"password\"\nsecret = \"ask\"\njump = \"x\"",
+            ),
+        ];
+        for (name, lines) in cases {
+            let err = parse_connections(&v5_with(lines)).unwrap_err();
+
+            assert!(matches!(err, LoadError::Format(_)), "{name}: {err:?}");
+        }
+        let socket = v5_with(KEY_LINES).replace("db.internal", "/var/run/postgresql");
+        let err = parse_connections(&socket).unwrap_err();
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn file_entry_with_ssh_is_refused() {
+        let text = ONE_FILE_V4
+            .replace("version = 4", "version = 5")
+            .replace("{extra}", "")
+            + "\n[connections.ssh]\nhost = \"b\"\nport = 22\nuser = \"u\"\nauth = \"password\"\nsecret = \"ask\"\n";
+
+        let err = parse_connections(&text).unwrap_err();
+
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn ssh_secret_written_in_file_is_not_echoed() {
+        for line in [
+            "secret = \"s3cr3t-ssh\"",
+            "secret = { value = \"s3cr3t-ssh\" }",
+            "secret = \"ask\"\npassword = \"s3cr3t-ssh\"",
+        ] {
+            let err =
+                parse_connections(&v5_with(&format!("auth = \"password\"\n{line}"))).unwrap_err();
+
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("s3cr3t-ssh"), "{line}: {shown}");
+        }
     }
 
     #[test]

@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target, TargetKind,
-    TlsMode,
+    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, SshConfig,
+    Target, TargetKind, TlsMode,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::keychain::SecretKind;
+use crate::ssh::{SshAuthProfile, SshInput, SshProfile, ssh_profile};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
 ///
@@ -209,6 +212,8 @@ pub struct NetworkProfile {
     pub password: PasswordStorage,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// SSH 터널. 있으면 `host`와 `port`는 SSH 서버에서 본 주소다.
+    pub ssh: Option<SshProfile>,
 }
 
 impl ConnectionProfile {
@@ -236,14 +241,62 @@ impl ConnectionProfile {
         }
     }
 
+    /// SSH 터널 설정.
+    #[must_use]
+    pub fn ssh(&self) -> Option<&SshProfile> {
+        self.network().and_then(|network| network.ssh.as_ref())
+    }
+
     /// 비밀번호를 두는 곳. 파일 대상은 비밀번호가 없어 `None`이다.
     #[must_use]
     pub fn password_storage(&self) -> Option<PasswordStorage> {
         self.network().map(|network| network.password)
     }
 
+    /// 이 연결이 쓰는 SSH 비밀값의 종류. 터널을 쓰지 않으면 `None`이다.
+    #[must_use]
+    pub fn ssh_secret_kind(&self) -> Option<SecretKind> {
+        self.ssh().map(|ssh| match ssh.auth {
+            SshAuthProfile::Password => SecretKind::SshPassword,
+            SshAuthProfile::KeyFile { .. } => SecretKind::SshPassphrase,
+        })
+    }
+
+    /// `kind`의 비밀값을 두는 곳. 이 연결이 쓰지 않는 종류면 `None`이다.
+    #[must_use]
+    pub fn secret_storage(&self, kind: SecretKind) -> Option<PasswordStorage> {
+        if kind == SecretKind::Password {
+            return self.password_storage();
+        }
+        self.ssh()
+            .filter(|_| self.ssh_secret_kind() == Some(kind))
+            .map(|ssh| ssh.secret)
+    }
+
+    /// 터널을 열 때 쓸 설정. `secret`은 SSH 비밀번호나 키 암호다(`None`이면 빈 값). 터널을 쓰지 않으면 `None`이다.
+    #[must_use]
+    pub fn ssh_config(&self, secret: Option<Password>) -> Option<SshConfig> {
+        let ssh = self.ssh()?;
+        let secret = secret.unwrap_or_else(|| Password::new(""));
+        Some(SshConfig {
+            host: ssh.host.clone(),
+            port: ssh.port,
+            user: ssh.user.clone(),
+            auth: match &ssh.auth {
+                SshAuthProfile::Password => SshAuth::Password(secret),
+                SshAuthProfile::KeyFile { path } => SshAuth::KeyFile {
+                    path: path.clone(),
+                    passphrase: secret,
+                },
+            },
+        })
+    }
+
     /// 드라이버에 넘길 연결 설정. 네트워크 대상은 `password`를 쓰고(`None`이면 빈 비밀번호), 파일 대상은
     /// 비밀번호를 받지 않는다.
+    ///
+    /// 터널을 쓰는 연결의 길은 [`Route::Unopened`]다. 부르는 쪽이 터널을 열어 길을 바꾼다. 바꾸지 않으면
+    /// 드라이버가 연결하지 않는다.
     #[must_use]
     pub fn config(&self, password: Option<Password>) -> ConnectionConfig {
         let target = match &self.target {
@@ -254,7 +307,10 @@ impl ConnectionProfile {
                 password: password.unwrap_or_else(|| Password::new("")),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
-                route: Route::Direct,
+                route: match network.ssh {
+                    Some(_) => Route::Unopened,
+                    None => Route::Direct,
+                },
             }),
             ProfileTarget::File { path } => Target::File(FileTarget { path: path.clone() }),
         };
@@ -292,6 +348,8 @@ pub struct ProfileInput {
     pub access: AccessMode,
     /// 연결 표시.
     pub tag: ConnectionTag,
+    /// SSH 터널 칸. 네트워크 모양에서만 쓴다.
+    pub ssh: SshInput,
 }
 
 /// 입력값이 연결 정보로 맞지 않는다.
@@ -307,6 +365,18 @@ pub enum FieldError {
     CaFileRequired,
     /// 파일 DB 경로가 비었다.
     EmptyPath,
+    /// SSH 호스트가 비었다.
+    EmptySshHost,
+    /// SSH 호스트에 접속 주소(`…://`)나 계정(`…@`)이 들어 있다.
+    BadSshHost,
+    /// SSH 포트가 1~65535 숫자가 아니다.
+    BadSshPort,
+    /// SSH 사용자가 비었다.
+    EmptySshUser,
+    /// 개인 키 방식인데 키 파일이 없다.
+    EmptyKeyFile,
+    /// 유닉스 소켓 경로를 SSH 터널과 함께 썼다.
+    SocketWithSsh,
 }
 
 impl FieldError {
@@ -319,6 +389,30 @@ impl FieldError {
             Self::BadPort => "포트는 1~65535 숫자다",
             Self::CaFileRequired => "CA만 검증하려면 CA 파일을 지정한다",
             Self::EmptyPath => "파일 경로를 입력한다",
+            Self::EmptySshHost => "SSH 호스트를 입력한다",
+            Self::BadSshHost => "SSH 호스트에는 주소만 쓴다(사용자와 '://' 없이)",
+            Self::BadSshPort => "SSH 포트는 1~65535 숫자다",
+            Self::EmptySshUser => "SSH 사용자를 입력한다",
+            Self::EmptyKeyFile => "개인 키 파일을 지정한다",
+            Self::SocketWithSsh => "SSH 터널로는 소켓 경로에 연결할 수 없다. 호스트 이름을 쓴다",
+        }
+    }
+
+    /// SSH 칸의 오류인지. 화면이 그 탭을 열어 보인다.
+    #[must_use]
+    pub fn is_ssh(self) -> bool {
+        match self {
+            Self::EmptySshHost
+            | Self::BadSshHost
+            | Self::BadSshPort
+            | Self::EmptySshUser
+            | Self::EmptyKeyFile => true,
+            Self::EmptyHost
+            | Self::BadHost
+            | Self::BadPort
+            | Self::CaFileRequired
+            | Self::EmptyPath
+            | Self::SocketWithSsh => false,
         }
     }
 }
@@ -333,8 +427,8 @@ impl FieldError {
 /// # Errors
 ///
 /// 네트워크 모양: 호스트가 비었거나 접속 주소·계정이 들어 있거나, 포트가 1~65535 숫자가 아니거나,
-/// "인증서 검증(CA만)"인데 CA 파일이 없으면 [`FieldError`]. 파일 모양: 경로가 비었으면
-/// [`FieldError::EmptyPath`].
+/// "인증서 검증(CA만)"인데 CA 파일이 없으면 [`FieldError`]. 터널을 켰으면 SSH 칸도 본다. 파일 모양: 경로가
+/// 비었으면 [`FieldError::EmptyPath`].
 pub fn build_profile(
     id: ConnectionId,
     driver: &str,
@@ -374,13 +468,7 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
     if host.contains('@') || host.contains("://") {
         return Err(FieldError::BadHost);
     }
-    let port = input
-        .port
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or(FieldError::BadPort)?;
+    let port = parse_port(&input.port).ok_or(FieldError::BadPort)?;
     let ca_file = input.ca_file.trim();
     let ca_path = (!ca_file.is_empty()).then(|| PathBuf::from(ca_file));
     let tls = match input.tls {
@@ -399,7 +487,13 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
         database: input.database.trim().to_owned(),
         password: input.password,
         tls,
+        ssh: ssh_profile(&input.ssh, host)?,
     })
+}
+
+/// 포트 칸의 값. 1~65535 숫자가 아니면 `None`이다.
+pub(crate) fn parse_port(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|port| *port != 0)
 }
 
 /// 연결을 보여 주는 라벨. 네트워크는 `사용자@호스트:포트/DB`(DB가 비면 `/DB` 없음), 파일은 경로다.
@@ -425,7 +519,7 @@ fn target_text(user: &str, host: &str, port: u16, database: &str) -> String {
     }
 }
 
-/// 프로필을 저장할 때 키체인에 할 일.
+/// 프로필을 저장할 때 키체인의 항목 하나에 할 일.
 pub enum SecretChange {
     /// 그대로 둔다.
     Keep,
@@ -435,7 +529,7 @@ pub enum SecretChange {
     Delete,
 }
 
-/// 저장할 때 키체인에 할 일을 정한다. `previous`가 `None`이면 새 연결(또는 비밀번호가 없던 대상)이고,
+/// 저장할 때 비밀값 하나에 할 일을 정한다. `previous`가 `None`이면 새 연결(또는 비밀번호가 없던 대상)이고,
 /// `next`가 `None`이면 비밀번호가 없는 대상(파일)이다.
 ///
 /// 편집에서 원래 키체인 방식이었는데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 그 밖에 키체인 방식이면
@@ -460,21 +554,76 @@ pub fn secret_change(
     }
 }
 
+/// 편집 대화상자에서 친 비밀값.
+#[derive(Clone, Copy)]
+pub struct TypedSecrets<'a> {
+    /// DB 비밀번호.
+    pub password: &'a str,
+    /// SSH 비밀번호나 키 암호. 어느 쪽인지는 프로필의 인증 방식이 정한다.
+    pub ssh: &'a str,
+}
+
+/// 프로필을 저장할 때 종류마다 키체인에 할 일.
+pub struct SecretChanges([SecretChange; 3]);
+
+impl SecretChanges {
+    /// DB 비밀번호만 바꾼다.
+    #[must_use]
+    pub fn password(change: SecretChange) -> Self {
+        Self([change, SecretChange::Keep, SecretChange::Keep])
+    }
+
+    /// `kind`에 할 일.
+    #[must_use]
+    pub fn get(&self, kind: SecretKind) -> &SecretChange {
+        let [password, ssh_password, ssh_passphrase] = &self.0;
+        match kind {
+            SecretKind::Password => password,
+            SecretKind::SshPassword => ssh_password,
+            SecretKind::SshPassphrase => ssh_passphrase,
+        }
+    }
+}
+
+/// 저장할 때 종류마다 키체인에 할 일을 정한다. `previous`가 `None`이면 새 연결이다.
+///
+/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널을 끄면 쓰지 않는 종류의 항목을 지운다.
+#[must_use]
+pub fn secret_changes(
+    previous: Option<&ConnectionProfile>,
+    next: &ConnectionProfile,
+    typed: &TypedSecrets<'_>,
+) -> SecretChanges {
+    SecretChanges(SecretKind::ALL.map(|kind| {
+        let typed = match kind {
+            SecretKind::Password => typed.password,
+            SecretKind::SshPassword | SecretKind::SshPassphrase => typed.ssh,
+        };
+        secret_change(
+            previous.and_then(|profile| profile.secret_storage(kind)),
+            next.secret_storage(kind),
+            typed,
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target,
+        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, Target,
         TargetKind, TlsMode,
     };
 
     use super::{
         ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile,
-        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, build_profile,
-        connection_label, secret_change,
+        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedSecrets,
+        build_profile, connection_label, secret_change, secret_changes,
     };
+    use crate::keychain::SecretKind;
+    use crate::ssh::{SshAuthKind, SshAuthProfile, SshInput, SshProfile};
 
     fn input(host: &str, port: &str) -> ProfileInput {
         ProfileInput {
@@ -490,6 +639,23 @@ mod tests {
             path: String::new(),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
+            ssh: SshInput::off(),
+        }
+    }
+
+    /// 터널을 켠 입력값(비밀번호 방식).
+    fn ssh_input(host: &str) -> ProfileInput {
+        ProfileInput {
+            ssh: SshInput {
+                enabled: true,
+                host: " bastion.example.com ".into(),
+                port: " 2222 ".into(),
+                user: " dev ".into(),
+                auth: SshAuthKind::Password,
+                key_file: " C:\\keys\\id_ed25519 ".into(),
+                secret: PasswordStorage::Keychain,
+            },
+            ..input(host, "5432")
         }
     }
 
@@ -676,6 +842,155 @@ mod tests {
     }
 
     #[test]
+    fn ssh_input_becomes_profile() {
+        let mut typed = ssh_input("db.internal");
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+        assert_eq!(
+            profile.ssh(),
+            Some(&SshProfile {
+                host: "bastion.example.com".into(),
+                port: 2222,
+                user: "dev".into(),
+                auth: SshAuthProfile::Password,
+                secret: PasswordStorage::Keychain,
+            })
+        );
+
+        typed.ssh.auth = SshAuthKind::Key;
+        typed.ssh.secret = PasswordStorage::Ask;
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+        let ssh = profile.ssh().unwrap();
+        assert_eq!(
+            ssh.auth,
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("C:\\keys\\id_ed25519")
+            }
+        );
+        assert_eq!(ssh.secret, PasswordStorage::Ask);
+    }
+
+    #[test]
+    fn disabled_ssh_is_dropped() {
+        let mut typed = ssh_input("db.internal");
+        typed.ssh.enabled = false;
+        typed.ssh.port = "틀린 포트".into();
+
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+
+        assert_eq!(profile.ssh(), None);
+    }
+
+    #[test]
+    fn file_profile_has_no_ssh() {
+        let typed = ProfileInput {
+            ssh: ssh_input("x").ssh,
+            ..file_input("app.db")
+        };
+
+        let profile = build_profile(ConnectionId(1), "sqlite", &typed).unwrap();
+
+        assert_eq!(profile.ssh(), None);
+    }
+
+    #[test]
+    fn bad_ssh_fields_are_refused() {
+        type Change = fn(&mut ProfileInput);
+        let cases: [(Change, FieldError); 9] = [
+            (|i| i.ssh.host = "  ".into(), FieldError::EmptySshHost),
+            (
+                |i| i.ssh.host = "dev@bastion".into(),
+                FieldError::BadSshHost,
+            ),
+            (
+                |i| i.ssh.host = "ssh://bastion".into(),
+                FieldError::BadSshHost,
+            ),
+            (|i| i.ssh.port = "0".into(), FieldError::BadSshPort),
+            (|i| i.ssh.port = "abc".into(), FieldError::BadSshPort),
+            (|i| i.ssh.user = " ".into(), FieldError::EmptySshUser),
+            (
+                |i| {
+                    i.ssh.auth = SshAuthKind::Key;
+                    i.ssh.key_file = " ".into();
+                },
+                FieldError::EmptyKeyFile,
+            ),
+            (
+                |i| i.host = "/var/run/postgresql".into(),
+                FieldError::SocketWithSsh,
+            ),
+            (|i| i.port = "0".into(), FieldError::BadPort),
+        ];
+        for (change, expected) in cases {
+            let mut typed = ssh_input("db.internal");
+            change(&mut typed);
+
+            assert_eq!(
+                build_profile(ConnectionId(1), "postgres", &typed).unwrap_err(),
+                expected
+            );
+        }
+        // 화면이 오류가 난 칸의 탭을 연다.
+        for error in [
+            FieldError::EmptySshHost,
+            FieldError::BadSshHost,
+            FieldError::BadSshPort,
+            FieldError::EmptySshUser,
+            FieldError::EmptyKeyFile,
+        ] {
+            assert!(error.is_ssh(), "{error:?}");
+        }
+        for error in [
+            FieldError::EmptyHost,
+            FieldError::BadPort,
+            FieldError::SocketWithSsh,
+            FieldError::CaFileRequired,
+        ] {
+            assert!(!error.is_ssh(), "{error:?}");
+        }
+    }
+
+    /// 터널을 쓰는 연결의 설정은 터널을 열기 전에 드라이버가 받지 않는다.
+    #[test]
+    fn ssh_config_is_not_direct() {
+        let route = |typed: &ProfileInput| {
+            let profile = build_profile(ConnectionId(1), "postgres", typed).unwrap();
+            match profile.config(None).target {
+                Target::Network(network) => network.route,
+                Target::File(_) => panic!("네트워크 대상이어야 한다"),
+            }
+        };
+
+        assert!(matches!(route(&ssh_input("db")), Route::Unopened));
+        assert!(matches!(route(&input("db", "5432")), Route::Direct));
+    }
+
+    #[test]
+    fn ssh_config_uses_secret() {
+        let mut typed = ssh_input("db.internal");
+        let secret = || Password::new("ssh-s3cr3t");
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+        let config = profile.ssh_config(Some(secret())).unwrap();
+        assert_eq!(
+            (config.host.as_str(), config.port, config.user.as_str()),
+            ("bastion.example.com", 2222, "dev")
+        );
+        assert!(matches!(config.auth, SshAuth::Password(p) if p.expose() == "ssh-s3cr3t"));
+
+        typed.ssh.auth = SshAuthKind::Key;
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+        let config = profile.ssh_config(Some(secret())).unwrap();
+        assert!(matches!(
+            config.auth,
+            SshAuth::KeyFile { path, passphrase }
+                if path == *"C:\\keys\\id_ed25519" && passphrase.expose() == "ssh-s3cr3t"
+        ));
+
+        let plain = build_profile(ConnectionId(1), "postgres", &input("db", "5432")).unwrap();
+        assert!(plain.ssh_config(Some(secret())).is_none());
+    }
+
+    #[test]
     fn empty_name_becomes_target() {
         let mut blank = input("localhost", "5432");
         blank.name = "  ".into();
@@ -813,6 +1128,55 @@ mod tests {
             SecretChange::Keep => "keep".into(),
             SecretChange::Delete => "delete".into(),
             SecretChange::Set(password) => format!("set:{}", password.expose()),
+        }
+    }
+
+    /// 저장할 때 세 항목에 하는 일. 앞은 DB 비밀번호, 뒤는 SSH 비밀번호와 키 암호다.
+    fn planned(previous: Option<&ProfileInput>, next: &ProfileInput, typed_ssh: &str) -> String {
+        let build = |input| build_profile(ConnectionId(1), "postgres", input).unwrap();
+        let previous = previous.map(build);
+        let typed = TypedSecrets {
+            password: "db-pw",
+            ssh: typed_ssh,
+        };
+        let changes = secret_changes(previous.as_ref(), &build(next), &typed);
+        SecretKind::ALL
+            .map(|kind| shown(changes.get(kind)))
+            .join(" ")
+    }
+
+    #[test]
+    fn ssh_secrets_follow_the_profile() {
+        let password = ssh_input("db");
+        let mut key = password.clone();
+        key.ssh.auth = SshAuthKind::Key;
+        let mut ask = key.clone();
+        ask.ssh.secret = PasswordStorage::Ask;
+        let plain = input("db", "5432");
+
+        let cases = [
+            (None, &password, "pw", "set:db-pw set:pw keep"),
+            (None, &key, "", "set:db-pw keep set:"),
+            (None, &ask, "x", "set:db-pw keep keep"),
+            (None, &plain, "x", "set:db-pw keep keep"),
+            // 비워 두면 바꾸지 않는다.
+            (Some(&key), &key, "", "set:db-pw keep keep"),
+            // 방식을 바꾸면 쓰지 않는 항목을 지운다.
+            (Some(&password), &key, "pass", "set:db-pw delete set:pass"),
+            (Some(&key), &password, "pw", "set:db-pw set:pw delete"),
+            // "묻기"로 바꾸거나 터널을 끄면 지운다.
+            (Some(&key), &ask, "x", "set:db-pw keep delete"),
+            (Some(&password), &plain, "", "set:db-pw delete keep"),
+            (Some(&plain), &password, "pw", "set:db-pw set:pw keep"),
+        ];
+        for (previous, next, typed, expected) in cases {
+            assert_eq!(
+                planned(previous, next, typed),
+                expected,
+                "{:?} -> {:?}, {typed:?}",
+                previous.map(|input| &input.ssh),
+                next.ssh
+            );
         }
     }
 

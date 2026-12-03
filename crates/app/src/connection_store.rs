@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use dadb_config::{
     CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SecretChange,
-    load_connections, save_connections,
+    SecretChanges, SecretKind, load_connections, save_connections,
 };
 use dadb_core::Password;
 use gpui_kit::{Context, Task};
@@ -94,11 +94,11 @@ impl ConnectionStore {
         )
     }
 
-    /// 프로필을 더하거나(새 id) 바꾼다(같은 id, 같은 자리). 파일을 쓴 뒤 키체인을 바꾼다.
+    /// 프로필을 더하거나(새 id) 바꾼다(같은 id, 같은 자리). 파일을 쓴 뒤 키체인의 비밀값들을 바꾼다.
     pub fn upsert(
         &mut self,
         profile: ConnectionProfile,
-        secret: SecretChange,
+        secrets: SecretChanges,
         cx: &mut Context<Self>,
     ) {
         if self.state != StoreState::Ready {
@@ -110,12 +110,17 @@ impl ConnectionStore {
             None => self.profiles.push(profile),
         }
         let keychain = Arc::clone(&self.keychain);
-        self.persist(cx, move || match secret {
-            SecretChange::Keep => Ok(()),
-            SecretChange::Set(password) => keychain.set_password(id, &password).map_err(|err| {
-                format!("비밀번호를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다")
-            }),
-            SecretChange::Delete => delete_secret(&keychain, id),
+        self.persist(cx, move || {
+            for_each_secret(|kind| match secrets.get(kind) {
+                SecretChange::Keep => Ok(()),
+                SecretChange::Set(secret) => keychain.set_secret(id, kind, secret).map_err(|err| {
+                    format!(
+                        "{}를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다",
+                        kind.label()
+                    )
+                }),
+                SecretChange::Delete => delete_secret(&keychain, id, kind),
+            })
         });
     }
 
@@ -126,7 +131,9 @@ impl ConnectionStore {
         }
         self.profiles.retain(|profile| profile.id != id);
         let keychain = Arc::clone(&self.keychain);
-        self.persist(cx, move || delete_secret(&keychain, id));
+        self.persist(cx, move || {
+            for_each_secret(|kind| delete_secret(&keychain, id, kind))
+        });
     }
 
     /// 연결의 비밀번호를 키체인에서 읽는다. 파일·키체인 쓰기와 같은 줄에 서므로 방금 저장한 값을 읽는다.
@@ -138,7 +145,7 @@ impl ConnectionStore {
         let read = self
             .io
             .as_ref()
-            .map(|io| io.run(move || keychain.get_password(id)));
+            .map(|io| io.run(move || keychain.get_secret(id, SecretKind::Password)));
         async move {
             match read {
                 Some(read) => read.await.unwrap_or_else(|| Err(worker_stopped())),
@@ -215,10 +222,16 @@ fn start_loading(
     Ok((io, task))
 }
 
-fn delete_secret(keychain: &Keychain, id: ConnectionId) -> Result<(), String> {
+/// 비밀값 종류마다 `change`를 한다. 하나가 실패해도 나머지를 하고, 처음 실패를 돌려준다.
+fn for_each_secret(change: impl Fn(SecretKind) -> Result<(), String>) -> Result<(), String> {
+    // 배열의 `map`이 모두 하고, `collect`가 처음 실패를 고른다.
+    SecretKind::ALL.map(change).into_iter().collect()
+}
+
+fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Result<(), String> {
     keychain
-        .delete_password(id)
-        .map_err(|err| format!("비밀번호를 키체인에서 지우지 못했다: {err}"))
+        .delete_secret(id, kind)
+        .map_err(|err| format!("{}를 키체인에서 지우지 못했다: {err}", kind.label()))
 }
 
 fn worker_stopped() -> KeychainError {

@@ -1898,6 +1898,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "dadb-config",
  "dadb-core",
  "ring",
  "russh",

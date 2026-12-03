@@ -104,6 +104,7 @@ mod tests {
                 database: String::new(),
                 password: PasswordStorage::Ask,
                 tls: TlsMode::Disable,
+                ssh: None,
             }),
             access,
             tag: ConnectionTag::Untagged,

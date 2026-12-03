@@ -467,8 +467,8 @@ impl MainView {
             cx,
             &form,
             id,
-            Rc::new(move |profile, secret, cx| {
-                store.update(cx, |store, cx| store.upsert(profile, secret, cx));
+            Rc::new(move |profile, secrets, cx| {
+                store.update(cx, |store, cx| store.upsert(profile, secrets, cx));
             }),
         );
     }
@@ -875,7 +875,7 @@ mod tests {
     use dadb_config::{
         CONNECTIONS_FILE, ConnectionId, ConnectionProfile, ConnectionTag, FORMAT_VERSION,
         InjectedFailure, Keychain, NetworkProfile, PasswordStorage, ProfileTarget, SecretChange,
-        TlsKind,
+        SecretChanges, SecretKind, TlsKind,
     };
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
@@ -925,7 +925,7 @@ mod tests {
 
         fn password(&self, id: ConnectionId) -> Option<String> {
             self.keychain
-                .get_password(id)
+                .get_secret(id, SecretKind::Password)
                 .unwrap()
                 .map(|password| password.expose().to_owned())
         }
@@ -1160,13 +1160,18 @@ mod tests {
                     database: "postgres".into(),
                     password: PasswordStorage::Keychain,
                     tls: TlsMode::Prefer,
+                    ssh: None,
                 }),
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
             }
         });
         store.update(cx, |store, cx| {
-            store.upsert(profile, SecretChange::Set(Password::new(password)), cx);
+            store.upsert(
+                profile,
+                SecretChanges::password(SecretChange::Set(Password::new(password))),
+                cx,
+            );
         });
         wait_saved(cx, view);
         let before = state.connects.load(Ordering::SeqCst);
@@ -1613,7 +1618,7 @@ mod tests {
             for i in 1..=20 {
                 let mut edited = profile.clone();
                 edited.name = format!("이름 {i}");
-                store.upsert(edited, SecretChange::Keep, cx);
+                store.upsert(edited, SecretChanges::password(SecretChange::Keep), cx);
             }
         });
         wait_saved(cx, &view);
@@ -4269,6 +4274,7 @@ mod tests {
                 database: "postgres".into(),
                 password: storage,
                 tls: TlsMode::Prefer,
+                ssh: None,
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
@@ -4276,7 +4282,9 @@ mod tests {
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))
         });
-        store.update(cx, |store, cx| store.upsert(profile, secret, cx));
+        store.update(cx, |store, cx| {
+            store.upsert(profile, SecretChanges::password(secret), cx);
+        });
         wait_saved(cx, view);
         id
     }
@@ -4355,7 +4363,7 @@ mod tests {
     fn missing_keychain_entry_prompts(cx: &mut TestAppContext) {
         let (handle, view, state, fx) = open_main_view(cx);
         let id = save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, Some("pw"));
-        fx.keychain.delete_password(id).unwrap();
+        fx.keychain.delete_secret(id, SecretKind::Password).unwrap();
 
         double_click(cx, handle, 0);
         wait_prompt(cx, handle);
@@ -4371,7 +4379,8 @@ mod tests {
     fn keychain_read_failure_prompts_with_reason(cx: &mut TestAppContext) {
         let (handle, view, state, fx) = open_main_view(cx);
         let id = save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, Some("pw"));
-        fx.keychain.fail_next(id, InjectedFailure::Access);
+        fx.keychain
+            .fail_next(id, SecretKind::Password, InjectedFailure::Access);
 
         double_click(cx, handle, 0);
         wait_prompt(cx, handle);

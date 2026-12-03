@@ -1,7 +1,7 @@
-//! OS 키체인에 둔 연결 비밀번호.
+//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호.
 //!
-//! 항목 이름은 서비스 [`KEYCHAIN_SERVICE`], 사용자 `connection/{id}/password`다. 이름을 바꿔도
-//! 비밀번호가 따라가게 연결 id를 쓴다. 다른 비밀값(SSH 등)도 `connection/{id}/...`로 같은 규칙을 따른다.
+//! 항목 이름은 서비스 [`KEYCHAIN_SERVICE`], 사용자 `connection/{id}/{종류}`다([`SecretKind`]). 이름을 바꿔도
+//! 비밀값이 따라가게 연결 id를 쓴다.
 //!
 //! 호출은 OS 호출이라 막힐 수 있다. 부르는 쪽이 UI 스레드 밖에서, 한 번에 하나씩 부른다. Windows 저장소는
 //! 같은 항목을 여러 스레드에서 동시에 다루면 순서를 지키지 않는다.
@@ -16,6 +16,46 @@ use crate::profile::ConnectionId;
 
 /// 키체인 항목의 서비스 이름.
 pub const KEYCHAIN_SERVICE: &str = "DA-DB";
+
+/// 연결 하나가 키체인에 두는 비밀값의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKind {
+    /// DB 비밀번호.
+    Password,
+    /// SSH 비밀번호.
+    SshPassword,
+    /// SSH 개인 키의 암호.
+    SshPassphrase,
+}
+
+impl SecretKind {
+    /// 모든 종류. 연결을 지울 때 모두 지운다.
+    pub const ALL: [SecretKind; 3] = [
+        SecretKind::Password,
+        SecretKind::SshPassword,
+        SecretKind::SshPassphrase,
+    ];
+
+    /// 화면에 보일 이름.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "비밀번호",
+            Self::SshPassword => "SSH 비밀번호",
+            Self::SshPassphrase => "SSH 키 암호",
+        }
+    }
+
+    /// 키체인 항목의 사용자 이름. 저장된 항목과의 약속이라 바꾸지 않는다.
+    fn account(self, id: ConnectionId) -> String {
+        let name = match self {
+            Self::Password => "password",
+            Self::SshPassword => "ssh-password",
+            Self::SshPassphrase => "ssh-passphrase",
+        };
+        format!("connection/{id}/{name}")
+    }
+}
 
 /// 키체인을 쓰지 못했다. 비밀값을 담지 않는다.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -33,7 +73,7 @@ pub enum KeychainError {
 
 type MakeStore = fn() -> keyring_core::Result<Arc<CredentialStore>>;
 
-/// 연결 비밀번호를 두는 OS 키체인.
+/// 연결의 비밀값을 두는 OS 키체인.
 pub struct Keychain {
     /// 저장소를 만드는 함수. `None`이면 이 OS에서는 키체인을 쓰지 않는다.
     make: Option<MakeStore>,
@@ -93,37 +133,46 @@ impl Keychain {
         self.make.is_some()
     }
 
-    /// 연결의 비밀번호를 읽는다. 항목이 없으면 `None`이다.
+    /// 연결의 비밀값을 읽는다. 항목이 없으면 `None`이다.
     ///
     /// # Errors
     ///
     /// 키체인을 쓸 수 없거나 읽지 못하면 [`KeychainError`].
-    pub fn get_password(&self, id: ConnectionId) -> Result<Option<Password>, KeychainError> {
-        match self.entry(id)?.get_password() {
+    pub fn get_secret(
+        &self,
+        id: ConnectionId,
+        kind: SecretKind,
+    ) -> Result<Option<Password>, KeychainError> {
+        match self.entry(id, kind)?.get_password() {
             Ok(password) => Ok(Some(Password::new(password))),
             Err(Error::NoEntry) => Ok(None),
             Err(err) => Err(keychain_error(err)),
         }
     }
 
-    /// 연결의 비밀번호를 쓴다. 빈 비밀번호도 쓴다.
+    /// 연결의 비밀값을 쓴다. 빈 값도 쓴다.
     ///
     /// # Errors
     ///
     /// 키체인을 쓸 수 없거나 쓰지 못하면 [`KeychainError`].
-    pub fn set_password(&self, id: ConnectionId, password: &Password) -> Result<(), KeychainError> {
-        self.entry(id)?
-            .set_password(password.expose())
+    pub fn set_secret(
+        &self,
+        id: ConnectionId,
+        kind: SecretKind,
+        secret: &Password,
+    ) -> Result<(), KeychainError> {
+        self.entry(id, kind)?
+            .set_password(secret.expose())
             .map_err(keychain_error)
     }
 
-    /// 연결의 비밀번호 항목을 지운다. 항목이 없으면 그냥 넘어간다.
+    /// 연결의 비밀값 항목을 지운다. 항목이 없으면 그냥 넘어간다.
     ///
     /// # Errors
     ///
     /// 키체인을 쓸 수 없거나 지우지 못하면 [`KeychainError`].
-    pub fn delete_password(&self, id: ConnectionId) -> Result<(), KeychainError> {
-        match self.entry(id)?.delete_credential() {
+    pub fn delete_secret(&self, id: ConnectionId, kind: SecretKind) -> Result<(), KeychainError> {
+        match self.entry(id, kind)?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(err) => Err(keychain_error(err)),
         }
@@ -137,12 +186,12 @@ impl Keychain {
             .map_err(Clone::clone)
     }
 
-    fn entry(&self, id: ConnectionId) -> Result<Entry, KeychainError> {
+    fn entry(&self, id: ConnectionId, kind: SecretKind) -> Result<Entry, KeychainError> {
         let modifiers: HashMap<&str, &str> = self.modifiers.iter().copied().collect();
         self.store()?
             .build(
                 &self.service,
-                &password_account(id),
+                &kind.account(id),
                 (!modifiers.is_empty()).then_some(&modifiers),
             )
             .map_err(keychain_error)
@@ -181,8 +230,10 @@ impl Keychain {
     /// # Panics
     ///
     /// [`Keychain::in_memory`]가 아닌 키체인에 부르면 패닉한다(테스트의 잘못이다).
-    pub fn fail_next(&self, id: ConnectionId, failure: InjectedFailure) {
-        let entry = self.entry(id).expect("in_memory 키체인은 항목을 늘 만든다");
+    pub fn fail_next(&self, id: ConnectionId, kind: SecretKind, failure: InjectedFailure) {
+        let entry = self
+            .entry(id, kind)
+            .expect("in_memory 키체인은 항목을 늘 만든다");
         let credential = entry
             .as_any()
             .downcast_ref::<keyring_core::mock::Cred>()
@@ -192,10 +243,6 @@ impl Keychain {
             InjectedFailure::BadValue => Error::BadEncoding(b"s3cr3t-injected".to_vec()),
         });
     }
-}
-
-fn password_account(id: ConnectionId) -> String {
-    format!("connection/{id}/password")
 }
 
 /// `keyring_core` 에러를 비밀값 없는 에러로 바꾼다. 값을 담은 갈래(`BadEncoding`, `BadDataFormat`)는
@@ -224,14 +271,14 @@ fn keychain_error(err: Error) -> KeychainError {
 mod tests {
     use dadb_core::Password;
 
-    use super::{InjectedFailure, KEYCHAIN_SERVICE, Keychain, KeychainError};
+    use super::{InjectedFailure, KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
     use crate::profile::ConnectionId;
 
     const ID: ConnectionId = ConnectionId(7);
 
     fn read(keychain: &Keychain, id: ConnectionId) -> Option<String> {
         keychain
-            .get_password(id)
+            .get_secret(id, SecretKind::Password)
             .unwrap()
             .map(|password| password.expose().to_owned())
     }
@@ -241,7 +288,7 @@ mod tests {
         let keychain = Keychain::in_memory();
 
         keychain
-            .set_password(ID, &Password::new("pw 한글 1"))
+            .set_secret(ID, SecretKind::Password, &Password::new("pw 한글 1"))
             .unwrap();
 
         assert_eq!(read(&keychain, ID).as_deref(), Some("pw 한글 1"));
@@ -251,7 +298,9 @@ mod tests {
     fn empty_password_is_kept() {
         let keychain = Keychain::in_memory();
 
-        keychain.set_password(ID, &Password::new("")).unwrap();
+        keychain
+            .set_secret(ID, SecretKind::Password, &Password::new(""))
+            .unwrap();
 
         assert_eq!(read(&keychain, ID).as_deref(), Some(""));
     }
@@ -263,15 +312,19 @@ mod tests {
 
     #[test]
     fn delete_missing_entry_is_ok() {
-        Keychain::in_memory().delete_password(ID).unwrap();
+        Keychain::in_memory()
+            .delete_secret(ID, SecretKind::Password)
+            .unwrap();
     }
 
     #[test]
     fn delete_removes_entry() {
         let keychain = Keychain::in_memory();
-        keychain.set_password(ID, &Password::new("pw")).unwrap();
+        keychain
+            .set_secret(ID, SecretKind::Password, &Password::new("pw"))
+            .unwrap();
 
-        keychain.delete_password(ID).unwrap();
+        keychain.delete_secret(ID, SecretKind::Password).unwrap();
 
         assert_eq!(read(&keychain, ID), None);
     }
@@ -280,13 +333,15 @@ mod tests {
     fn entries_are_separate_per_connection() {
         let keychain = Keychain::in_memory();
         keychain
-            .set_password(ConnectionId(1), &Password::new("one"))
+            .set_secret(ConnectionId(1), SecretKind::Password, &Password::new("one"))
             .unwrap();
         keychain
-            .set_password(ConnectionId(2), &Password::new("two"))
+            .set_secret(ConnectionId(2), SecretKind::Password, &Password::new("two"))
             .unwrap();
 
-        keychain.delete_password(ConnectionId(1)).unwrap();
+        keychain
+            .delete_secret(ConnectionId(1), SecretKind::Password)
+            .unwrap();
 
         assert_eq!(read(&keychain, ConnectionId(1)), None);
         assert_eq!(read(&keychain, ConnectionId(2)).as_deref(), Some("two"));
@@ -296,7 +351,11 @@ mod tests {
     fn entries_are_named_by_connection_id() {
         let keychain = Keychain::in_memory();
         keychain
-            .set_password(ConnectionId(42), &Password::new("pw-42"))
+            .set_secret(
+                ConnectionId(42),
+                SecretKind::Password,
+                &Password::new("pw-42"),
+            )
             .unwrap();
 
         let entry = keychain
@@ -308,12 +367,45 @@ mod tests {
         assert_eq!(entry.get_password().unwrap(), "pw-42");
     }
 
+    /// 항목 이름은 저장된 키체인과의 약속이라 바꾸지 않는다.
+    #[test]
+    fn ssh_entries_have_their_own_names() {
+        let keychain = Keychain::in_memory();
+        for (kind, account) in [
+            (SecretKind::Password, "connection/42/password"),
+            (SecretKind::SshPassword, "connection/42/ssh-password"),
+            (SecretKind::SshPassphrase, "connection/42/ssh-passphrase"),
+        ] {
+            keychain
+                .set_secret(ConnectionId(42), kind, &Password::new(account))
+                .unwrap();
+
+            let entry = keychain
+                .store()
+                .unwrap()
+                .build(KEYCHAIN_SERVICE, account, None)
+                .unwrap();
+            assert_eq!(entry.get_password().unwrap(), account);
+        }
+        keychain
+            .delete_secret(ConnectionId(42), SecretKind::SshPassword)
+            .unwrap();
+        for (kind, left) in [
+            (SecretKind::Password, true),
+            (SecretKind::SshPassword, false),
+            (SecretKind::SshPassphrase, true),
+        ] {
+            let secret = keychain.get_secret(ConnectionId(42), kind).unwrap();
+            assert_eq!(secret.is_some(), left, "{kind:?}");
+        }
+    }
+
     #[test]
     fn bad_value_error_has_no_secret() {
         let keychain = Keychain::in_memory();
-        keychain.fail_next(ID, InjectedFailure::BadValue);
+        keychain.fail_next(ID, SecretKind::Password, InjectedFailure::BadValue);
 
-        let err = keychain.get_password(ID).unwrap_err();
+        let err = keychain.get_secret(ID, SecretKind::Password).unwrap_err();
 
         assert!(matches!(err, KeychainError::BadValue), "{err:?}");
         let shown = format!("{err} {err:?}");
@@ -324,9 +416,9 @@ mod tests {
     #[test]
     fn access_error_is_reported() {
         let keychain = Keychain::in_memory();
-        keychain.fail_next(ID, InjectedFailure::Access);
+        keychain.fail_next(ID, SecretKind::Password, InjectedFailure::Access);
 
-        let err = keychain.get_password(ID).unwrap_err();
+        let err = keychain.get_secret(ID, SecretKind::Password).unwrap_err();
 
         assert!(matches!(err, KeychainError::Access(_)), "{err:?}");
         assert!(
@@ -338,10 +430,12 @@ mod tests {
     #[test]
     fn injected_failure_happens_once() {
         let keychain = Keychain::in_memory();
-        keychain.set_password(ID, &Password::new("pw")).unwrap();
-        keychain.fail_next(ID, InjectedFailure::Access);
+        keychain
+            .set_secret(ID, SecretKind::Password, &Password::new("pw"))
+            .unwrap();
+        keychain.fail_next(ID, SecretKind::Password, InjectedFailure::Access);
 
-        assert!(keychain.get_password(ID).is_err());
+        assert!(keychain.get_secret(ID, SecretKind::Password).is_err());
         assert_eq!(read(&keychain, ID).as_deref(), Some("pw"));
     }
 
@@ -351,15 +445,15 @@ mod tests {
 
         assert!(!keychain.is_supported());
         assert!(matches!(
-            keychain.get_password(ID),
+            keychain.get_secret(ID, SecretKind::Password),
             Err(KeychainError::Unsupported)
         ));
         assert!(matches!(
-            keychain.set_password(ID, &Password::new("pw")),
+            keychain.set_secret(ID, SecretKind::Password, &Password::new("pw")),
             Err(KeychainError::Unsupported)
         ));
         assert!(matches!(
-            keychain.delete_password(ID),
+            keychain.delete_secret(ID, SecretKind::Password),
             Err(KeychainError::Unsupported)
         ));
         assert_eq!(
@@ -380,7 +474,7 @@ mod tests {
         struct Cleanup<'a>(&'a Keychain);
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
-                let _ = self.0.delete_password(ID);
+                let _ = self.0.delete_secret(ID, SecretKind::Password);
             }
         }
 
@@ -393,16 +487,22 @@ mod tests {
         assert!(keychain.is_supported());
 
         keychain
-            .set_password(ID, &Password::new("pw 한글 1"))
+            .set_secret(ID, SecretKind::Password, &Password::new("pw 한글 1"))
             .unwrap();
         assert_eq!(read(&keychain, ID).as_deref(), Some("pw 한글 1"));
-        let attributes = keychain.entry(ID).unwrap().get_attributes().unwrap();
+        let attributes = keychain
+            .entry(ID, SecretKind::Password)
+            .unwrap()
+            .get_attributes()
+            .unwrap();
         assert_eq!(attributes["persistence"], "Local");
 
-        keychain.set_password(ID, &Password::new("")).unwrap();
+        keychain
+            .set_secret(ID, SecretKind::Password, &Password::new(""))
+            .unwrap();
         assert_eq!(read(&keychain, ID).as_deref(), Some(""));
 
-        keychain.delete_password(ID).unwrap();
+        keychain.delete_secret(ID, SecretKind::Password).unwrap();
         assert_eq!(read(&keychain, ID), None);
     }
 }

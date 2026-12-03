@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use dadb_core::{BoxError, ConnectError, NetworkTarget, Route, Tunnel, TunnelStream};
+use dadb_core::{BoxError, ConnectError, NetworkTarget, Route, SshFailure, Tunnel, TunnelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -63,6 +63,9 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
             };
             Ok((NetStream::Tunnel(stream), CancelRoute(cancel)))
         }
+        Route::Unopened => Err(ConnectError::Ssh(SshFailure::Other(
+            "SSH 터널을 열지 않은 연결 설정이다".into(),
+        ))),
     }
 }
 
@@ -259,6 +262,22 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// 터널을 열지 않은 설정으로는 서버가 바로 닿는 곳에 있어도 연결하지 않는다.
+    #[tokio::test]
+    async fn unopened_tunnel_never_connects() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let err = dial(&target("127.0.0.1", port, Route::Unopened))
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, ConnectError::Ssh(_)), "{err:?}");
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept());
+        assert!(waited.await.is_err(), "연결이 오면 안 된다");
     }
 
     #[tokio::test]
