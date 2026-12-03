@@ -33,6 +33,7 @@
 | 1, 4 | `dadb-ssh`에 `bytes` 직접 의존성, app의 `async-trait`이 일반 의존성이 되었다 | 둘 다 이미 트리에 있다. 새 패키지는 아니다 |
 | 3 | `Route::Unopened`를 더했다 | 터널을 여는 일을 빠뜨리면 드라이버가 거절한다. 바로 연결되는 일을 타입으로 막는다 |
 | 4 | `TunnelOpener`를 `Storage`로 넘긴다 | 설정 폴더의 `known_hosts`를 함께 읽는다 |
+| PR | CI에 "디스크 비우기" 단계를 더했다(`.github/workflows/ci.yml`) | 첫 CI 실행은 fmt·clippy·test가 모두 통과했지만, 러너의 디스크가 차 캐시를 저장하다 실패했다. 러너는 여유 13 GB로 시작하고 빌드와 시험이 약 12 GB를 쓴다. 쓰지 않는 Android SDK(약 11 GB)를 지우고 남은 공간을 찍는다. 확인하는 것은 그대로다 |
 
 **최종 검토**(새 검토자, Opus, `15e7b6a..e573571`): "고치면 머지 가능". 치명적 없음, 중요 3, 사소 8이다. 검토자는 호스트 키 확인, 터널 우회 방지, 세션 둘의 설계를 좋게 봤고, 바로 연결하는 길의 회귀는 찾지 못했다. 고친 것은 모두 실패하는 시험으로 먼저 재현했다.
 
@@ -64,7 +65,7 @@
 
 ## 3. 테스트와 성능 측정값
 
-**테스트**(최종 검토 반영 뒤): `cargo fmt --all -- --check` 바뀐 것 없음, `cargo clippy --workspace --all-targets -- -D warnings` 경고 없음, `cargo test --workspace --no-fail-fast` 종료 코드 0(45개 실행 파일, 1,032 passed, 0 failed, 17 ignored. Docker 통합 테스트 포함).
+**테스트**(최종 검토 반영 뒤): `cargo fmt --all -- --check` 바뀐 것 없음, `cargo clippy --workspace --all-targets -- -D warnings` 경고 없음, `cargo test --workspace --no-fail-fast` 종료 코드 0(45개 실행 파일, 1,032 passed, 0 failed, 17 ignored. Docker 통합 테스트 포함). CI(Linux)는 `dd7e186`에서 통과했다(1,030 passed, 0 failed. [실행](https://github.com/johndoekim/DA-DB/actions/runs/47115167053)).
 
 **실제 앱**(release, 자식 세션, 배스천 컨테이너 뒤의 PostgreSQL과 MySQL): 비밀값 묻기, 지문 확인, 트리, 한글 값, 200만 행 결과 취소, 5분 멈춤, SSH 서버 멈춤과 재연결, 읽기 전용·운영 표시, 실패 문구([6단계 보고서](../working/task_29_stage6.md) 3.1절). 검토 반영 뒤 PostgreSQL 흐름을 처음부터 다시 보았고, DB로 가는 패킷을 버리게 해 새 문구를 확인했다(8.8초 뒤).
 
