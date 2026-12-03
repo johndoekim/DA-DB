@@ -17,6 +17,9 @@ mod driver_choice;
 mod fake_driver;
 #[cfg(test)]
 mod fake_result;
+#[cfg(test)]
+mod fake_tunnel;
+mod host_key_dialog;
 mod io_worker;
 mod local_zone;
 mod main_view;
@@ -34,6 +37,7 @@ mod sql_editor;
 mod startup_probe;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
+mod tunnel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +53,7 @@ use crate::probe_connect::{
     parse_probe_target, parse_probe_tls,
 };
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
+use crate::tunnel::SshOpener;
 
 const WINDOW_TITLE: &str = "DA-DB";
 
@@ -115,12 +120,14 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
     anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
+    let config_dir = std::env::var_os(CONFIG_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(dadb_config::default_config_dir);
     let storage = Storage {
-        config_dir: std::env::var_os(CONFIG_DIR_ENV)
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(dadb_config::default_config_dir),
+        config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),
+        tunnels: Arc::new(SshOpener { config_dir }),
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, Transport,
+    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure, Transport, Tunnel,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -23,6 +23,7 @@ use crate::cancel_gate::{Begin, CancelGate};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::runtime::{self, DbTask};
+use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
@@ -157,7 +158,7 @@ pub async fn connect(
     let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        Ok::<_, ConnectError>(start_session(connection, options))
+        Ok::<_, ConnectError>(start_session(connection, options, None))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
     let started = task.await.ok_or_else(aborted)??;
@@ -205,27 +206,52 @@ pub enum CatalogOpen {
 /// 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고, 트리 연결을 맺은 뒤(에디터
 /// 연결을 맺지 못하면 그때) 설정과 함께 버린다.
 ///
+/// `tunnel`이 있으면 먼저 SSH 터널을 열고 두 연결이 그 터널로 간다. 첫 로그인이 실패하면 드라이버는 연결하지
+/// 않는다. 취소는 두 번째 로그인이 맺는 세션으로 가므로, 에디터 연결을 맺는 동안 함께 하고 둘 다 되어야
+/// 성공이다.
+///
 /// # Errors
 ///
-/// 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 성공이고, 기다린
+/// 터널을 열지 못하면 [`ConnectError::Ssh`]다. 에디터 연결을 맺지 못하면 그 에러다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 성공이고, 기다린
 /// [`Opened::catalog`]가 [`CatalogOpen::Failed`]다. 런타임을 만들지 못했거나 작업이 중단되면
 /// [`ConnectError::Unreachable`]이다.
 pub async fn open(
     driver: Arc<dyn Driver>,
-    config: ConnectionConfig,
+    mut config: ConnectionConfig,
+    tunnel: Option<TunnelRequest>,
     options: SessionOptions,
 ) -> Result<Opened, ConnectError> {
     let dialect = driver.dialect();
     let access = config.access;
     let task = runtime::spawn(async move {
-        let editor = driver.connect(&config).await?;
-        let started = start_session(editor, options);
+        let (editor, editor_tunnel, tree_tunnel) = match tunnel {
+            None => (driver.connect(&config).await?, None, None),
+            Some(TunnelRequest {
+                opener,
+                config: ssh,
+            }) => {
+                let opened = opener.open(ssh).await.map_err(ConnectError::Ssh)?;
+                route_through(&mut config, &opened.editor);
+                let ready = async { opened.ready.await.map_err(ConnectError::Ssh) };
+                let connect = connect_through(&*driver, &config, &*opened.editor);
+                let (editor, ()) = tokio::try_join!(connect, ready)?;
+                (editor, Some(opened.editor), Some(opened.tree))
+            }
+        };
+        let started = start_session(editor, options, editor_tunnel);
         let catalog = runtime::spawn(async move {
-            let result = driver.connect(&config).await;
+            let result = match &tree_tunnel {
+                None => driver.connect(&config).await,
+                Some(tunnel) => {
+                    route_through(&mut config, tunnel);
+                    connect_through(&*driver, &config, &**tunnel).await
+                }
+            };
             drop(config);
             match result {
                 Ok(connection) => {
-                    let (session, events) = catalog_session::start(connection, options.cancel_wait);
+                    let (session, events) =
+                        catalog_session::start(connection, options.cancel_wait, tree_tunnel);
                     CatalogOpen::Open { session, events }
                 }
                 Err(err) => CatalogOpen::Failed(err),
@@ -241,6 +267,19 @@ pub async fn open(
         session,
         events,
         catalog,
+    })
+}
+
+/// 터널로 연결한다. 연결하는 동안 터널이 끊겼으면 드라이버의 에러 대신 터널의 까닭을 준다.
+async fn connect_through(
+    driver: &dyn Driver,
+    config: &ConnectionConfig,
+    tunnel: &dyn Tunnel,
+) -> Result<Box<dyn Connection>, ConnectError> {
+    driver.connect(config).await.map_err(|err| {
+        tunnel
+            .lost()
+            .map_or(err, |reason| ConnectError::Ssh(SshFailure::Lost(reason)))
     })
 }
 
@@ -277,8 +316,13 @@ impl Started {
     }
 }
 
-/// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다.
-fn start_session(connection: Box<dyn Connection>, options: SessionOptions) -> Started {
+/// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때
+/// 쓴다.
+fn start_session(
+    connection: Box<dyn Connection>,
+    options: SessionOptions,
+    tunnel: Option<Arc<dyn Tunnel>>,
+) -> Started {
     let gate = CancelGate::new(connection.cancel_handle());
     let transport = connection.transport();
     let (commands, command_rx) = unbounded_channel();
@@ -289,6 +333,7 @@ fn start_session(connection: Box<dyn Connection>, options: SessionOptions) -> St
         event_tx,
         Arc::clone(&gate),
         options,
+        tunnel,
     ));
     Started {
         commands,
@@ -413,10 +458,18 @@ struct Exchange<'a> {
     events: &'a UnboundedSender<SessionEvent>,
     gate: &'a Arc<CancelGate>,
     options: SessionOptions,
+    tunnel: Option<&'a dyn Tunnel>,
 }
 
 impl Exchange<'_> {
     fn send(&self, event: SessionEvent) {
+        let event = match event {
+            SessionEvent::Failed { run, error } => SessionEvent::Failed {
+                run,
+                error: explain_lost(error, self.tunnel),
+            },
+            event => event,
+        };
         // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
         let _ = self.events.send(event);
     }
@@ -428,12 +481,14 @@ async fn run_session(
     events: UnboundedSender<SessionEvent>,
     gate: Arc<CancelGate>,
     options: SessionOptions,
+    tunnel: Option<Arc<dyn Tunnel>>,
 ) {
     let mut exchange = Exchange {
         commands: &mut commands,
         events: &events,
         gate: &gate,
         options,
+        tunnel: tunnel.as_deref(),
     };
     let mut pending = None;
     loop {
@@ -798,7 +853,8 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ChunkLimit, ConnectError, ConnectionConfig, NetworkTarget, Password,
-        QueryError, ResultChunk, Route, SqlDialect, Target, TlsMode, Transport,
+        QueryError, ResultChunk, Route, SqlDialect, SshAuth, SshConfig, SshFailure, Target,
+        TlsMode, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -808,7 +864,9 @@ mod tests {
     };
     use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
+    use crate::fake_tunnel::FakeOpener;
     use crate::query_state::{CHUNK, EARLIER_TABS};
+    use crate::tunnel::{TunnelOpener, TunnelRequest};
 
     const RUN: RunId = RunId(1);
 
@@ -1652,9 +1710,14 @@ mod tests {
             session,
             mut events,
             catalog,
-        } = open(Arc::new(driver), config("pw"), SessionOptions::default())
-            .await
-            .unwrap();
+        } = open(
+            Arc::new(driver),
+            config("pw"),
+            None,
+            SessionOptions::default(),
+        )
+        .await
+        .unwrap();
 
         let CatalogOpen::Open {
             session: catalog,
@@ -1690,9 +1753,14 @@ mod tests {
         let driver = FakeDriver::default();
         driver.state.refuse_catalog.store(true, Ordering::SeqCst);
 
-        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
-            .await
-            .unwrap();
+        let opened = open(
+            Arc::new(driver),
+            config("pw"),
+            None,
+            SessionOptions::default(),
+        )
+        .await
+        .unwrap();
 
         assert!(rejected_with(&opened.catalog.await, "53300"));
     }
@@ -1702,6 +1770,7 @@ mod tests {
         let result = open(
             Arc::new(FakeDriver::default()),
             config("wrong-pw"),
+            None,
             SessionOptions::default(),
         )
         .await;
@@ -1720,7 +1789,7 @@ mod tests {
         let mut read_only = config("pw");
         read_only.access = AccessMode::ReadOnly;
 
-        let opened = open(Arc::new(driver), read_only, SessionOptions::default())
+        let opened = open(Arc::new(driver), read_only, None, SessionOptions::default())
             .await
             .unwrap();
         let _catalog = opened.catalog.await;
@@ -1737,9 +1806,14 @@ mod tests {
         let driver = FakeDriver::default();
         *driver.state.connection_limit.lock().unwrap() = Some(1);
 
-        let opened = open(Arc::new(driver), config("pw"), SessionOptions::default())
-            .await
-            .expect("한도가 1이면 에디터 연결은 맺어지고 트리 연결만 거절되어야 한다");
+        let opened = open(
+            Arc::new(driver),
+            config("pw"),
+            None,
+            SessionOptions::default(),
+        )
+        .await
+        .expect("한도가 1이면 에디터 연결은 맺어지고 트리 연결만 거절되어야 한다");
 
         assert!(rejected_with(&opened.catalog.await, "53300"));
     }
@@ -1752,7 +1826,12 @@ mod tests {
 
         let opened = tokio::time::timeout(
             Duration::from_secs(2),
-            open(Arc::new(driver), config("pw"), SessionOptions::default()),
+            open(
+                Arc::new(driver),
+                config("pw"),
+                None,
+                SessionOptions::default(),
+            ),
         )
         .await
         .expect("에디터 연결은 트리 연결을 기다리지 않아야 한다")
@@ -1760,5 +1839,171 @@ mod tests {
         state.connect_release.notify_one();
 
         assert!(matches!(opened.catalog.await, CatalogOpen::Open { .. }));
+    }
+
+    /// 터널을 쓰는 설정과 여는 쪽.
+    fn tunneled(opener: &Arc<FakeOpener>) -> (ConnectionConfig, TunnelRequest) {
+        let mut config = config("pw");
+        if let Target::Network(network) = &mut config.target {
+            network.host = "db.internal".into();
+            network.route = Route::Unopened;
+        }
+        let request = TunnelRequest {
+            opener: Arc::clone(opener) as Arc<dyn TunnelOpener>,
+            config: SshConfig {
+                host: "bastion".into(),
+                port: 22,
+                user: "dev".into(),
+                auth: SshAuth::Password(Password::new("ssh-pw")),
+            },
+        };
+        (config, request)
+    }
+
+    async fn open_tunneled(
+        opener: &Arc<FakeOpener>,
+        driver: FakeDriver,
+    ) -> Result<Opened, ConnectError> {
+        let (config, request) = tunneled(opener);
+        open(
+            Arc::new(driver),
+            config,
+            Some(request),
+            SessionOptions::default(),
+        )
+        .await
+    }
+
+    /// 로그인한 뒤에 드라이버가 연결하고, 에디터와 트리는 각자의 길로 간다.
+    #[tokio::test]
+    async fn editor_and_tree_use_their_tunnels() {
+        let opener = Arc::new(FakeOpener::default());
+
+        let Opened { catalog, .. } = open_tunneled(&opener, FakeDriver::default()).await.unwrap();
+
+        assert!(matches!(catalog.await, CatalogOpen::Open { .. }));
+        assert_eq!(
+            opener.log(),
+            [
+                "open",
+                "editor main db.internal:5432",
+                "ready",
+                "tree main db.internal:5432"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn first_login_failure_stops_before_driver() {
+        let opener = Arc::new(FakeOpener::default());
+        opener.fail_with(SshFailure::MoreStepsRequired);
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        let result = open_tunneled(&opener, driver).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ConnectError::Ssh(SshFailure::MoreStepsRequired))
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    /// 제어 세션이 없으면 취소할 수 없는 연결이다. 에디터 연결을 돌려주지 않고 트리 연결도 맺지 않는다.
+    #[tokio::test]
+    async fn control_login_failure_fails_connect() {
+        let opener = Arc::new(FakeOpener::default());
+        *opener.ready_failure.lock().unwrap() = Some(SshFailure::ForwardingRefused);
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        let result = open_tunneled(&opener, driver).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ConnectError::Ssh(SshFailure::ForwardingRefused))
+            ),
+            "{:?}",
+            result.err()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// 터널이 끊겨 드라이버가 실패하면 드라이버의 원인 대신 터널의 까닭을 알린다.
+    #[tokio::test]
+    async fn lost_tunnel_reason_replaces_cause() {
+        let opener = Arc::new(FakeOpener::default());
+        let Opened {
+            session,
+            mut events,
+            catalog,
+        } = open_tunneled(&opener, FakeDriver::default()).await.unwrap();
+        let CatalogOpen::Open {
+            session: catalog,
+            events: mut catalog_events,
+        } = catalog.await
+        else {
+            panic!("트리 연결이 열려야 한다");
+        };
+        let reason = "SSH 터널이 끊겼다: 응답이 없다";
+        *opener.lost.lock().unwrap() = Some(reason.into());
+
+        session
+            .handle()
+            .execute(RUN, vec!["fake lost".into()], CHUNK, EARLIER_TABS);
+        let SessionEvent::Failed {
+            error: QueryError::ConnectionLost(cause),
+            ..
+        } = next_event(&mut events).await
+        else {
+            panic!("연결 끊김이어야 한다");
+        };
+        assert_eq!(cause.to_string(), reason);
+
+        catalog.handle().load(
+            LoadId(1),
+            LoadTarget::Relations {
+                schema: "gone".into(),
+            },
+        );
+        let lost = tokio::time::timeout(Duration::from_secs(5), catalog_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Err(QueryError::ConnectionLost(cause)) = lost.result else {
+            panic!("연결 끊김이어야 한다: {:?}", lost.result);
+        };
+        assert_eq!(cause.to_string(), reason);
+    }
+
+    /// 드라이버가 연결하다 터널이 끊긴 것도 터널의 까닭으로 알린다.
+    #[tokio::test]
+    async fn tunnel_lost_while_connecting_is_reported() {
+        let opener = Arc::new(FakeOpener::default());
+        *opener.lost.lock().unwrap() = Some("SSH 터널이 끊겼다: 응답이 없다".into());
+        let (mut config, request) = tunneled(&opener);
+        if let Target::Network(network) = &mut config.target {
+            network.host = "unreachable".into();
+        }
+
+        let result = open(
+            Arc::new(FakeDriver::default()),
+            config,
+            Some(request),
+            SessionOptions::default(),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(ConnectError::Ssh(SshFailure::Lost(_)))),
+            "{:?}",
+            result.err()
+        );
     }
 }

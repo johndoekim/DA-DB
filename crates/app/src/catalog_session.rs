@@ -12,13 +12,14 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dadb_core::{ColumnMeta, Connection, QueryError, RelationInfo, SchemaInfo};
+use dadb_core::{ColumnMeta, Connection, QueryError, RelationInfo, SchemaInfo, Tunnel};
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
 use crate::session::RunId;
+use crate::tunnel::explain_lost;
 
 /// 불러오기 요청 하나의 번호. 늘기만 한다. 늦게 온 응답을 가려낼 때와 [`CancelGate`]의 실행 번호로 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -109,10 +110,11 @@ impl CatalogHandle {
     }
 }
 
-/// 트리 작업을 띄운다. tokio 런타임 안에서 부른다.
+/// 트리 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때 쓴다.
 pub(crate) fn start(
     connection: Box<dyn Connection>,
     cancel_wait: Duration,
+    tunnel: Option<Arc<dyn Tunnel>>,
 ) -> (CatalogSession, UnboundedReceiver<CatalogEvent>) {
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
@@ -123,6 +125,7 @@ pub(crate) fn start(
         event_tx,
         Arc::clone(&gate),
         cancel_wait,
+        tunnel,
     ));
     let session = CatalogSession {
         handle: CatalogHandle {
@@ -140,6 +143,7 @@ async fn run(
     events: UnboundedSender<CatalogEvent>,
     gate: Arc<CancelGate>,
     cancel_wait: Duration,
+    tunnel: Option<Arc<dyn Tunnel>>,
 ) {
     let mut queue: VecDeque<(LoadId, LoadTarget)> = VecDeque::new();
     let mut closed = false;
@@ -186,6 +190,7 @@ async fn run(
             return;
         }
         if !withdrawn {
+            let result = result.map_err(|error| explain_lost(error, tunnel.as_deref()));
             // 화면이 없어졌으면 보낼 곳이 없다. 트리 작업은 명령 채널이 닫힐 때 끝난다.
             let _ = events.send(CatalogEvent { id, result });
         }
@@ -244,7 +249,7 @@ mod tests {
         let driver = FakeDriver::default();
         let state = Arc::clone(&driver.state);
         let connection = driver.connect(&config()).await.unwrap();
-        let (session, events) = start(connection, Duration::from_secs(5));
+        let (session, events) = start(connection, Duration::from_secs(5), None);
         (session, events, state)
     }
 

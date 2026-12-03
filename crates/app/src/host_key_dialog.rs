@@ -1,0 +1,63 @@
+//! 처음 보는 SSH 서버의 호스트 키 확인 창.
+//!
+//! 실행 전 확인 창처럼 Enter로는 아무것도 하지 않는다([`crate::confirm_dialog`]). 믿는 일은 버튼을 눌러야 한다.
+
+use std::rc::Rc;
+
+use dadb_core::HostKey;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
+use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, px};
+
+use crate::connection_dialog::OnConfirm;
+
+const HELP: &str =
+    "관리자에게 받은 지문과 같은지 확인한다. 다르면 다른 서버가 가로채고 있을 수 있다";
+
+/// 확인 창을 연다. "신뢰하고 연결"을 누르면 창을 닫고 `on_trust`를 부른다.
+pub fn open_host_key_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    key: &HostKey,
+    on_trust: OnConfirm,
+) {
+    let server = SharedString::from(format!(
+        "{}:{}의 호스트 키를 확인한 적이 없다.",
+        key.host, key.port
+    ));
+    let fingerprint = SharedString::from(format!("{}  {}", key.key_type, key.fingerprint));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let muted = cx.theme().muted_foreground;
+        let on_trust = Rc::clone(&on_trust);
+        dialog
+            .title("처음 보는 SSH 서버")
+            .w(px(520.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new(server.clone()).id("host-key-server"))
+                    .child(Label::new(fingerprint.clone()).id("host-key-fingerprint"))
+                    .child(Label::new(HELP).text_color(muted)),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("host-key-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("host-key-trust")
+                            .danger()
+                            .label("신뢰하고 연결")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_trust(window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(|_, _, _| false)
+    });
+}

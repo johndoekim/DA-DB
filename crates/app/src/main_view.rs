@@ -5,9 +5,13 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, connection_label,
+    ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, SecretKind,
+    connection_label,
 };
-use dadb_core::{ConnectError, ConnectionConfig, Driver, QueryError, statements_to_run};
+use dadb_core::{
+    ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SshConfig, SshFailure,
+    statements_to_run,
+};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -20,8 +24,8 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::confirm_dialog::{RunningAction, open_risk_confirm, open_running_write_confirm};
 use crate::connection_dialog::{
-    ConnectionForm, OnConfirm, PasswordPrompt, open_connection_dialog, open_delete_confirm,
-    open_password_prompt,
+    ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
+    open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
@@ -29,12 +33,14 @@ use crate::connection_panel::{
 };
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
+use crate::host_key_dialog::open_host_key_confirm;
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
 use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::startup_probe::record_ready;
+use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 
 /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
 struct LastRun {
@@ -48,6 +54,7 @@ struct LastRun {
 }
 
 /// 연결 상태에 보일 이름과 표시. 연결할 때의 값이고, 연결한 뒤 편집해도 다시 연결하기 전까지 그대로다.
+#[derive(Clone)]
 struct ConnectLabel {
     name: String,
     tag: ConnectionTag,
@@ -58,6 +65,46 @@ impl ConnectLabel {
         Self {
             name: profile.name.clone(),
             tag: profile.tag,
+        }
+    }
+}
+
+/// 연결 한 번에 필요한 것. 처음 보는 SSH 서버를 믿은 뒤 같은 값으로 다시 연결할 때까지 든다.
+#[derive(Clone)]
+struct ConnectRequest {
+    driver: Arc<dyn Driver>,
+    config: ConnectionConfig,
+    /// SSH 터널을 쓰면 그 설정.
+    ssh: Option<SshConfig>,
+    label: ConnectLabel,
+    /// 저장된 연결이면 그 id.
+    active: Option<ConnectionId>,
+}
+
+impl ConnectRequest {
+    fn saved(profile: &ConnectionProfile, driver: Arc<dyn Driver>, secrets: Secrets) -> Self {
+        let mut password = None;
+        let mut ssh_secret = None;
+        for (kind, secret) in secrets {
+            match kind {
+                SecretKind::Password => password = Some(secret),
+                // 프로필이 쓰는 종류 하나만 얻는다.
+                SecretKind::SshPassword | SecretKind::SshPassphrase => ssh_secret = Some(secret),
+            }
+        }
+        Self {
+            driver,
+            config: profile.config(password),
+            ssh: profile.ssh_config(ssh_secret),
+            label: ConnectLabel::of(profile),
+            active: Some(profile.id),
+        }
+    }
+
+    fn path(&self) -> ConnectPath {
+        match self.ssh {
+            Some(_) => ConnectPath::Ssh,
+            None => ConnectPath::Direct,
         }
     }
 }
@@ -79,11 +126,12 @@ pub struct Probes {
     pub scroll: Option<crate::scroll_probe::ScrollProbe>,
 }
 
-/// 연결 목록 파일을 두는 폴더와 비밀번호를 두는 키체인.
+/// 연결 목록 파일을 두는 폴더, 비밀값을 두는 키체인, 그 폴더의 호스트 키로 SSH 터널을 여는 쪽.
 pub struct Storage {
     /// 설정 폴더. 찾지 못했으면 `None`이고 연결 목록을 읽지도 쓰지도 않는다.
     pub config_dir: Option<PathBuf>,
     pub keychain: Arc<Keychain>,
+    pub tunnels: Arc<dyn TunnelOpener>,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -94,11 +142,13 @@ pub struct MainView {
     results: Entity<ResultPanel>,
     /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
     drivers: Vec<Arc<dyn Driver>>,
+    /// SSH 터널을 여는 쪽.
+    tunnels: Arc<dyn TunnelOpener>,
     /// 지금 연결. 버리면 실행 중인 쿼리를 취소하고 연결을 닫는다.
     session: Option<Session>,
     /// 지금 연결의 스키마 트리 모델(트리 전용 연결 포함). 연결을 버리면 함께 버린다.
     catalog: Option<Entity<CatalogModel>>,
-    /// 연결하기 전에 비밀번호를 얻는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
+    /// 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
     pending: Option<Task<()>>,
     /// 진행 중인 연결 시도. 다시 연결하면 버려서 멈춘다.
     connecting: Option<Task<()>>,
@@ -111,8 +161,8 @@ pub struct MainView {
     connects: u64,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
-    /// 마지막으로 연 비밀번호 묻기 폼. 화면 테스트가 값을 채운다.
-    prompt: Option<Entity<PasswordPrompt>>,
+    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
+    prompt: Option<Entity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
     /// 측정 모드에서 연결되면 실행할 쿼리.
@@ -197,6 +247,7 @@ impl MainView {
             editor,
             results,
             drivers,
+            tunnels: storage.tunnels,
             session: None,
             catalog: None,
             pending: None,
@@ -221,7 +272,14 @@ impl MainView {
             let (target, expand) = (label.name.clone(), probes.expand);
             view.panel
                 .update(cx, |panel, cx| panel.set_probe(target, expand, cx));
-            view.start_connect(config, driver, label, None, window, cx);
+            let request = ConnectRequest {
+                driver,
+                config,
+                ssh: None,
+                label,
+                active: None,
+            };
+            view.start_connect(request, window, cx);
         }
         view
     }
@@ -499,7 +557,7 @@ impl MainView {
         self.store.update(cx, |store, cx| store.remove(id, cx));
     }
 
-    /// 저장된 연결로 연결한다. 실행 중인 쓰기가 있으면 비밀번호를 얻기 전에 그 문장을 취소할지 묻는다.
+    /// 저장된 연결로 연결한다. 실행 중인 쓰기가 있으면 비밀값을 얻기 전에 그 문장을 취소할지 묻는다.
     fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.running_write_preview(cx) else {
             self.connect_saved_now(id, window, cx);
@@ -518,7 +576,7 @@ impl MainView {
         );
     }
 
-    /// 저장된 연결로 연결한다. 비밀번호를 얻은 뒤에 지금 연결을 닫는다.
+    /// 저장된 연결로 연결한다. 비밀값을 모두 얻은 뒤에 지금 연결을 닫는다.
     fn connect_saved_now(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.store.read(cx).profile(id).cloned() else {
             return;
@@ -533,69 +591,80 @@ impl MainView {
         else {
             return;
         };
-        match profile.password_storage() {
-            Some(PasswordStorage::Keychain) => {
-                // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
-                let read = self.store.read(cx).read_password(id);
-                self.pending = Some(cx.spawn_in(window, async move |this, cx| {
-                    let password = read.await;
-                    this.update_in(cx, |view, window, cx| {
-                        view.pending = None;
-                        match password {
-                            Ok(Some(password)) => {
-                                let config = profile.config(Some(password));
-                                let label = ConnectLabel::of(&profile);
-                                view.start_connect(config, driver, label, Some(id), window, cx);
-                            }
-                            Ok(None) => view.ask_password(profile, driver, None, window, cx),
-                            Err(err) => {
-                                let reason = format!("키체인에서 비밀번호를 읽지 못했다: {err}");
-                                view.ask_password(profile, driver, Some(reason), window, cx);
-                            }
-                        }
-                    })
-                    .ok();
-                }));
-            }
-            Some(PasswordStorage::Ask) => {
-                self.pending = None;
-                self.ask_password(profile, driver, None, window, cx);
-            }
-            // 파일 대상은 비밀번호가 없다. 묻지 않고 바로 연결한다.
-            None => {
-                self.pending = None;
-                let config = profile.config(None);
-                let label = ConnectLabel::of(&profile);
-                self.start_connect(config, driver, label, Some(id), window, cx);
-            }
+        // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
+        self.pending = None;
+        let stored_in = |storage| {
+            SecretKind::ALL
+                .into_iter()
+                .filter(|kind| profile.secret_storage(*kind) == Some(storage))
+                .collect::<Vec<_>>()
+        };
+        let asked = stored_in(PasswordStorage::Ask)
+            .into_iter()
+            .map(|kind| MissingSecret { kind, reason: None })
+            .collect();
+        let kept = stored_in(PasswordStorage::Keychain);
+        if kept.is_empty() {
+            self.connect_or_ask(profile, driver, Vec::new(), asked, window, cx);
+            return;
         }
+        let read = self.store.read(cx).read_secrets(id, kept);
+        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |view, window, cx| {
+                view.pending = None;
+                let mut found = Vec::new();
+                let mut missing: Vec<MissingSecret> = asked;
+                for (kind, result) in read {
+                    match result {
+                        Ok(Some(secret)) => found.push((kind, secret)),
+                        Ok(None) => missing.push(MissingSecret { kind, reason: None }),
+                        Err(err) => missing.push(MissingSecret {
+                            kind,
+                            reason: Some(format!(
+                                "키체인에서 {}를 읽지 못했다: {err}",
+                                kind.label()
+                            )),
+                        }),
+                    }
+                }
+                view.connect_or_ask(profile, driver, found, missing, window, cx);
+            })
+            .ok();
+        }));
     }
 
-    /// 비밀번호를 묻는다. 연결을 누르면 그 비밀번호로 연결하고, 취소하면 지금 연결을 그대로 둔다.
-    /// 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지 않았다).
-    fn ask_password(
+    /// 비밀값이 모두 있으면 연결하고, 없는 것이 있으면 한 대화상자에서 묻는다. 연결을 누르면 그 값으로
+    /// 연결하고, 취소하면 지금 연결을 그대로 둔다. 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지
+    /// 않았다).
+    fn connect_or_ask(
         &mut self,
         profile: ConnectionProfile,
         driver: Arc<dyn Driver>,
-        reason: Option<String>,
+        found: Secrets,
+        mut missing: Vec<MissingSecret>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prompt = cx.new(|cx| PasswordPrompt::new(profile.name.clone(), reason, window, cx));
+        if missing.is_empty() {
+            let request = ConnectRequest::saved(&profile, driver, found);
+            self.start_connect(request, window, cx);
+            return;
+        }
+        // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
+        missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
+        let prompt = cx.new(|cx| SecretPrompt::new(profile.name.clone(), missing, window, cx));
         self.prompt = Some(prompt.clone());
         let view = cx.entity().downgrade();
-        open_password_prompt(
+        open_secret_prompt(
             window,
             cx,
             &prompt,
-            Rc::new(move |password, window, cx| {
-                let config = profile.config(Some(password));
-                let (label, id) = (ConnectLabel::of(&profile), profile.id);
-                let driver = Arc::clone(&driver);
-                view.update(cx, |view, cx| {
-                    view.start_connect(config, driver, label, Some(id), window, cx);
-                })
-                .ok();
+            Rc::new(move |typed, window, cx| {
+                let secrets = found.iter().cloned().chain(typed).collect();
+                let request = ConnectRequest::saved(&profile, Arc::clone(&driver), secrets);
+                view.update(cx, |view, cx| view.start_connect(request, window, cx))
+                    .ok();
             }),
         );
     }
@@ -603,24 +672,79 @@ impl MainView {
     /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다).
     fn start_connect(
         &mut self,
-        config: ConnectionConfig,
-        driver: Arc<dyn Driver>,
-        label: ConnectLabel,
-        active: Option<ConnectionId>,
+        request: ConnectRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.disconnect(
             ConnectionStatus::Connecting {
-                name: label.name.clone(),
+                name: request.label.name.clone(),
             },
-            active,
+            request.active,
             cx,
         );
+        let tunnel = request.ssh.clone().map(|config| TunnelRequest {
+            opener: Arc::clone(&self.tunnels),
+            config,
+        });
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = session::open(driver, config, SessionOptions::default()).await;
+            let result = session::open(
+                Arc::clone(&request.driver),
+                request.config.clone(),
+                tunnel,
+                SessionOptions::default(),
+            )
+            .await;
             this.update_in(cx, |view, window, cx| {
-                view.on_connected(result, label, active, window, cx);
+                view.on_connected(result, request, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// 처음 보는 SSH 서버다. 지문을 보이고 묻는다. 믿겠다고 하면 호스트 키를 저장하고 같은 비밀값으로 다시
+    /// 연결한다. 취소하면 아무것도 저장하지 않는다.
+    fn ask_host_key(
+        key: HostKey,
+        request: ConnectRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let shown = key.clone();
+        open_host_key_confirm(
+            window,
+            cx,
+            &shown,
+            Rc::new(move |window, cx| {
+                let (key, request) = (key.clone(), request.clone());
+                view.update(cx, |view, cx| {
+                    view.trust_and_connect(key, request, window, cx);
+                })
+                .ok();
+            }),
+        );
+    }
+
+    fn trust_and_connect(
+        &mut self,
+        key: HostKey,
+        request: ConnectRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = self.store.read(cx).trust_host(key);
+        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = saved.await;
+            this.update_in(cx, |view, window, cx| {
+                view.pending = None;
+                match saved {
+                    Ok(()) => view.start_connect(request, window, cx),
+                    // 저장하지 못한 키로 연결하면 다음에 바뀐 것을 알 수 없다.
+                    Err(message) => {
+                        view.disconnect(ConnectionStatus::Failed { message }, None, cx);
+                    }
+                }
             })
             .ok();
         }));
@@ -629,12 +753,15 @@ impl MainView {
     fn on_connected(
         &mut self,
         result: Result<Opened, ConnectError>,
-        label: ConnectLabel,
-        active: Option<ConnectionId>,
+        request: ConnectRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.connecting = None;
+        let unknown_host = match &result {
+            Err(ConnectError::Ssh(SshFailure::UnknownHostKey(key))) => Some(HostKey::clone(key)),
+            _ => None,
+        };
         let (status, active) = match result {
             Ok(Opened {
                 session,
@@ -669,12 +796,13 @@ impl MainView {
                 }
                 (
                     ConnectionStatus::Connected {
-                        name: label.name,
+                        name: request.label.name.clone(),
                         transport,
                         access,
-                        tag: label.tag,
+                        tag: request.label.tag,
+                        path: request.path(),
                     },
-                    active,
+                    request.active,
                 )
             }
             Err(err) => (
@@ -693,6 +821,9 @@ impl MainView {
             panel.set_status(status, active, cx);
             panel.set_catalog(catalog, cx);
         });
+        if let Some(key) = unknown_host {
+            Self::ask_host_key(key, request, window, cx);
+        }
     }
 
     fn on_session_event(
@@ -898,16 +1029,21 @@ mod tests {
     use crate::csv_export::part_path;
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
+    use crate::fake_tunnel::FakeOpener;
     use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
     use crate::result_panel::{
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
     };
     use crate::session::SessionEvent;
+    use crate::tunnel::{ConnectPath, TunnelOpener};
+
+    mod ssh;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
         dir: TempDir,
         keychain: Arc<Keychain>,
+        tunnels: Arc<FakeOpener>,
     }
 
     impl Fixture {
@@ -915,6 +1051,7 @@ mod tests {
             Self {
                 dir: tempfile::tempdir().unwrap(),
                 keychain: Arc::new(Keychain::in_memory()),
+                tunnels: Arc::default(),
             }
         }
 
@@ -942,6 +1079,7 @@ mod tests {
         let storage = Storage {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
+            tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -969,6 +1107,7 @@ mod tests {
         let storage = Storage {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
+            tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -1680,6 +1819,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -4352,6 +4492,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -4411,6 +4552,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -4485,6 +4627,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         click(cx, handle, "conn-form-cancel");
@@ -4510,6 +4653,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -4564,6 +4708,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         assert_eq!(
@@ -4591,6 +4736,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -4626,6 +4772,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
     }
@@ -4663,6 +4810,7 @@ mod tests {
                 transport: Transport::Plain,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);

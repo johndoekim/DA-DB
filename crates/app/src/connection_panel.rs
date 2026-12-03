@@ -31,6 +31,7 @@ use crate::panel_rows::{
     LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
     panel_rows, relation_kind_text,
 };
+use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
 const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
@@ -86,12 +87,13 @@ pub enum ConnectionStatus {
         name: String,
     },
     /// `name`, `access`, `tag`는 연결할 때의 값이다(연결한 뒤 편집해도 다시 연결하기 전까지 그대로다).
-    /// `transport`는 연결이 실제로 암호화됐는지다.
+    /// `transport`는 연결이 실제로 암호화됐는지, `path`는 터널을 거치는지다.
     Connected {
         name: String,
         transport: Transport,
         access: AccessMode,
         tag: ConnectionTag,
+        path: ConnectPath,
     },
     Failed {
         message: String,
@@ -122,7 +124,7 @@ pub fn connect_error_text(err: &ConnectError) -> String {
             supported.join(", ")
         ),
         ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
-        ConnectError::Ssh(failure) => failure.to_string(),
+        ConnectError::Ssh(failure) => ssh_failure_text(failure),
         ConnectError::ReadOnlyNotApplied => concat!(
             "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 ",
             "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
@@ -195,15 +197,21 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             name,
             transport,
             access,
+            path,
             ..
         } => {
-            // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다.
-            let transport = match transport {
-                Transport::Tls => Some("TLS"),
-                Transport::Plain => Some("암호화 안 됨"),
-                Transport::Local => None,
+            // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다. 터널은 SSH 서버까지만
+            // 암호화하므로 그 뒤(DB 구간)가 평문인지를 보인다.
+            let transport = match (transport, path) {
+                (Transport::Tls, _) => Some("TLS"),
+                (Transport::Plain, ConnectPath::Direct) => Some("암호화 안 됨"),
+                (Transport::Plain, ConnectPath::Ssh) => Some("DB 구간 암호화 안 됨"),
+                (Transport::Local, _) => None,
             };
             let mut text = format!("연결됨: {name}");
+            if *path == ConnectPath::Ssh {
+                text.push_str(" · SSH 터널");
+            }
             if let Some(transport) = transport {
                 text.push_str(" · ");
                 text.push_str(transport);
@@ -1340,6 +1348,7 @@ mod tests {
     use dadb_core::{AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, Transport};
 
     use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
+    use crate::tunnel::ConnectPath;
 
     #[test]
     fn status_texts() {
@@ -1356,6 +1365,7 @@ mod tests {
                 transport: Transport::Plain,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨"
         );
@@ -1365,6 +1375,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Production,
+                path: ConnectPath::Direct,
             }),
             "연결됨: 운영 PG · TLS"
         );
@@ -1374,6 +1385,7 @@ mod tests {
                 transport: Transport::Tls,
                 access: AccessMode::ReadOnly,
                 tag: ConnectionTag::Production,
+                path: ConnectPath::Direct,
             }),
             "연결됨: 운영 PG · TLS · 읽기 전용"
         );
@@ -1383,6 +1395,7 @@ mod tests {
                 transport: Transport::Plain,
                 access: AccessMode::ReadOnly,
                 tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨 · 읽기 전용"
         );
@@ -1391,6 +1404,33 @@ mod tests {
                 message: "서버에 연결하지 못했습니다".into()
             }),
             "연결 실패: 서버에 연결하지 못했습니다"
+        );
+    }
+
+    #[test]
+    fn status_shows_ssh_tunnel() {
+        let connected = |transport, access| {
+            status_text(&ConnectionStatus::Connected {
+                name: "운영".into(),
+                transport,
+                access,
+                tag: ConnectionTag::Untagged,
+                path: ConnectPath::Ssh,
+            })
+        };
+
+        assert_eq!(
+            connected(Transport::Tls, AccessMode::ReadWrite),
+            "연결됨: 운영 · SSH 터널 · TLS"
+        );
+        assert_eq!(
+            connected(Transport::Tls, AccessMode::ReadOnly),
+            "연결됨: 운영 · SSH 터널 · TLS · 읽기 전용"
+        );
+        // SSH 서버와 DB 사이는 암호화되지 않는다.
+        assert_eq!(
+            connected(Transport::Plain, AccessMode::ReadWrite),
+            "연결됨: 운영 · SSH 터널 · DB 구간 암호화 안 됨"
         );
     }
 
@@ -1417,6 +1457,7 @@ mod tests {
             transport: Transport::Tls,
             access,
             tag,
+            path: ConnectPath::Direct,
         };
 
         assert!(!needs_reconnect(
@@ -1570,6 +1611,7 @@ mod tests {
             transport: Transport::Local,
             access,
             tag: ConnectionTag::Untagged,
+            path: ConnectPath::Direct,
         };
 
         assert_eq!(

@@ -14,6 +14,10 @@ dadb-core = { path = "../core" }
 dadb-drivers = { path = "../drivers/registry" }
 # 연결 목록 파일과 키체인. app은 toml·키체인 크레이트를 직접 의존하지 않는다.
 dadb-config = { path = "../config" }
+# SSH 터널. 드라이버는 이 크레이트를 모르고 core의 터널 trait만 안다.
+dadb-ssh = { path = "../ssh" }
+# dyn으로 쓰는 비동기 trait(터널을 여는 쪽). 컴파일할 때만 쓰는 매크로다.
+async-trait.workspace = true
 # PC 시간대 조회(timestamptz 표시). 이미 GPUI Kit이 링크하는 것이다.
 chrono.workspace = true
 # 드라이버용 tokio 런타임. 첫 연결 때 만든다. macros는 세션 작업의 select!에 쓴다(컴파일 때만 쓴다).
@@ -29,8 +33,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 # 메모리 키체인. 헤드리스 테스트가 실제 키체인을 건드리지 않는다.
 dadb-config = { path = "../config", features = ["test-support"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros"] }
-async-trait.workspace = true
+tokio = { workspace = true, features = ["macros", "io-util"] }
 
 [lints]
 workspace = true

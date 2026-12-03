@@ -1789,6 +1789,7 @@ dependencies = [
  "dadb-config",
  "dadb-core",
  "dadb-drivers",
+ "dadb-ssh",
  "gpui-kit",
  "lsp-types",
  "tempfile",

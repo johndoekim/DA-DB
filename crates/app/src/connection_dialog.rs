@@ -9,7 +9,8 @@ use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    ProfileTarget, SecretChanges, SshInput, TlsKind, TypedSecrets, build_profile, secret_changes,
+    ProfileTarget, SecretChanges, SecretKind, SshInput, TlsKind, TypedSecrets, build_profile,
+    secret_changes,
 };
 use dadb_core::{AccessMode, Password, TargetForm, TargetKind, TlsMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -886,55 +887,104 @@ pub fn open_connection_dialog(
     form.update(cx, |form, cx| form.focus_name(window, cx));
 }
 
-/// 비밀번호 묻기에서 연결을 눌렀다.
-pub type OnPassword = Rc<dyn Fn(Password, &mut Window, &mut App)>;
+/// 묻기에서 얻은 비밀값들.
+pub type Secrets = Vec<(SecretKind, Password)>;
+/// 비밀값 묻기에서 연결을 눌렀다.
+pub type OnSecrets = Rc<dyn Fn(Secrets, &mut Window, &mut App)>;
 
-/// 연결할 때 비밀번호를 묻는 폼. 여기서 친 비밀번호는 저장하지 않는다.
-pub struct PasswordPrompt {
-    name: String,
-    password: Entity<InputState>,
-    /// 묻는 이유(키체인 읽기 실패 등). 비밀값을 담지 않는다.
-    reason: Option<String>,
+/// 묻는 비밀값 하나.
+pub struct MissingSecret {
+    pub kind: SecretKind,
+    /// 묻는 이유(키체인 읽기 실패). 비밀값을 담지 않는다.
+    pub reason: Option<String>,
 }
 
-impl PasswordPrompt {
+/// 연결할 때 비밀값(DB 비밀번호, SSH 비밀번호나 키 암호)을 묻는 폼. 필요한 칸만 보인다. 여기서 친 값은 저장하지
+/// 않는다.
+pub struct SecretPrompt {
+    name: String,
+    fields: Vec<(MissingSecret, Entity<InputState>)>,
+}
+
+impl SecretPrompt {
     pub fn new(
         name: String,
-        reason: Option<String>,
+        missing: Vec<MissingSecret>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             name,
-            password: input("", true, None, window, cx),
-            reason,
+            fields: missing
+                .into_iter()
+                .map(|missing| (missing, input("", true, None, window, cx)))
+                .collect(),
         }
     }
 
-    fn password(&self, cx: &App) -> Password {
-        Password::new(self.password.read(cx).value().to_string())
+    fn secrets(&self, cx: &App) -> Secrets {
+        self.fields
+            .iter()
+            .map(|(missing, state)| {
+                let typed = Password::new(state.read(cx).value().to_string());
+                (missing.kind, typed)
+            })
+            .collect()
+    }
+
+    /// 처음 칸을 채운다. 칸이 하나인 테스트가 쓴다.
+    #[cfg(test)]
+    pub fn fill(&mut self, secret: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((first, _)) = self.fields.first() {
+            self.fill_secret(first.kind, secret, window, cx);
+        }
     }
 
     #[cfg(test)]
-    pub fn fill(&mut self, password: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let value = SharedString::from(password.to_owned());
-        self.password
-            .update(cx, |state, cx| state.set_value(value, window, cx));
+    pub fn fill_secret(
+        &mut self,
+        kind: SecretKind,
+        secret: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = SharedString::from(secret.to_owned());
+        for (_, state) in self.fields.iter().filter(|(field, _)| field.kind == kind) {
+            let value = value.clone();
+            state.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
     }
 }
 
-impl Render for PasswordPrompt {
+/// 묻는 칸의 요소 id.
+fn secret_field_id(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::Password => "conn-prompt-password",
+        SecretKind::SshPassword => "conn-prompt-ssh-password",
+        SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase",
+    }
+}
+
+impl Render for SecretPrompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
+        let reasons: Vec<&str> = self
+            .fields
+            .iter()
+            .filter_map(|(missing, _)| missing.reason.as_deref())
+            .collect();
+        let reason = (!reasons.is_empty()).then(|| SharedString::from(reasons.join("\n")));
         v_flex()
             .gap_2()
-            .child(field(
-                "비밀번호",
-                "conn-prompt-password",
-                &self.password,
-                false,
-            ))
-            .when_some(self.reason.clone(), |prompt, reason| {
+            .children(self.fields.iter().map(|(missing, state)| {
+                field(
+                    missing.kind.label(),
+                    secret_field_id(missing.kind),
+                    state,
+                    false,
+                )
+            }))
+            .when_some(reason, |prompt, reason| {
                 prompt.child(
                     Label::new(reason)
                         .id("conn-prompt-reason")
@@ -944,13 +994,12 @@ impl Render for PasswordPrompt {
     }
 }
 
-/// 비밀번호 묻기 대화상자를 연다. 연결을 누르면 친 비밀번호로 `on_connect`를 부른다. 취소하면 아무것도
-/// 바꾸지 않는다.
-pub fn open_password_prompt(
+/// 비밀값 묻기 대화상자를 연다. 연결을 누르면 친 값들로 `on_connect`를 부른다. 취소하면 아무것도 바꾸지 않는다.
+pub fn open_secret_prompt(
     window: &mut Window,
     cx: &mut App,
-    prompt: &Entity<PasswordPrompt>,
-    on_connect: OnPassword,
+    prompt: &Entity<SecretPrompt>,
+    on_connect: OnSecrets,
 ) {
     let title = SharedString::from(format!("{}에 연결", prompt.read(cx).name));
     let content = prompt.clone();
@@ -975,13 +1024,15 @@ pub fn open_password_prompt(
                     ),
             )
             .on_ok(move |_, window, cx| {
-                let password = prompt.read(cx).password(cx);
-                on_connect(password, window, cx);
+                let secrets = prompt.read(cx).secrets(cx);
+                on_connect(secrets, window, cx);
                 true
             })
     });
-    let state = prompt.read(cx).password.clone();
-    state.update(cx, |state, cx| state.focus(window, cx));
+    if let Some((_, state)) = prompt.read(cx).fields.first() {
+        let state = state.clone();
+        state.update(cx, |state, cx| state.focus(window, cx));
+    }
 }
 
 /// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다. `running_write`면 실행 중인 쓰기

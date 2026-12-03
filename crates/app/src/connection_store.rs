@@ -11,9 +11,9 @@ use std::time::SystemTime;
 
 use dadb_config::{
     CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SecretChange,
-    SecretChanges, SecretKind, load_connections, save_connections,
+    SecretChanges, SecretKind, load_connections, save_connections, trust_host,
 };
-use dadb_core::Password;
+use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
 
 use crate::io_worker::IoWorker;
@@ -31,6 +31,9 @@ pub enum StoreState {
     /// 읽지 못했다. 파일을 덮어쓰지 않으려고 고칠 수 없다. `message`는 화면에 보일 문구 전체다.
     Unreadable { message: String },
 }
+
+/// 키체인에서 비밀값 하나를 읽은 결과. 항목이 없으면 `Ok(None)`이다.
+pub type SecretRead = Result<Option<Password>, KeychainError>;
 
 /// 저장된 연결 목록과 그 파일·키체인.
 pub struct ConnectionStore {
@@ -136,20 +139,49 @@ impl ConnectionStore {
         });
     }
 
-    /// 연결의 비밀번호를 키체인에서 읽는다. 파일·키체인 쓰기와 같은 줄에 서므로 방금 저장한 값을 읽는다.
-    pub fn read_password(
+    /// 연결의 비밀값들을 키체인에서 읽는다. 결과는 `kinds`의 순서다. 파일·키체인 쓰기와 같은 줄에 서므로 방금
+    /// 저장한 값을 읽는다.
+    pub fn read_secrets(
         &self,
         id: ConnectionId,
-    ) -> impl Future<Output = Result<Option<Password>, KeychainError>> + use<> {
+        kinds: Vec<SecretKind>,
+    ) -> impl Future<Output = Vec<(SecretKind, SecretRead)>> + use<> {
         let keychain = Arc::clone(&self.keychain);
-        let read = self
-            .io
-            .as_ref()
-            .map(|io| io.run(move || keychain.get_secret(id, SecretKind::Password)));
+        let stopped: Vec<(SecretKind, SecretRead)> = kinds
+            .iter()
+            .map(|kind| (*kind, Err(worker_stopped())))
+            .collect();
+        let read = self.io.as_ref().map(|io| {
+            io.run(move || {
+                kinds
+                    .into_iter()
+                    .map(|kind| (kind, keychain.get_secret(id, kind)))
+                    .collect()
+            })
+        });
         async move {
             match read {
-                Some(read) => read.await.unwrap_or_else(|| Err(worker_stopped())),
-                None => Err(worker_stopped()),
+                Some(read) => read.await.unwrap_or(stopped),
+                None => stopped,
+            }
+        }
+    }
+
+    /// 사용자가 믿은 SSH 호스트 키를 설정 폴더의 `known_hosts`에 더한다. 실패하면 화면에 보일 문구다.
+    pub fn trust_host(&self, key: HostKey) -> impl Future<Output = Result<(), String>> + use<> {
+        let saved = match (self.io.as_ref(), self.dir.clone()) {
+            (Some(io), Some(dir)) => Some(io.run(move || trust_host(&dir, &key))),
+            _ => None,
+        };
+        async move {
+            let result = match saved {
+                Some(saved) => saved.await,
+                None => None,
+            };
+            match result {
+                Some(Ok(())) => Ok(()),
+                Some(Err(err)) => Err(format!("SSH 호스트 키를 저장하지 못했다: {err}")),
+                None => Err("SSH 호스트 키를 저장하지 못했다: 작업 스레드가 멈췄다".to_owned()),
             }
         }
     }
