@@ -1694,6 +1694,7 @@ dependencies = [
  "dadb-core",
  "dadb-driver-mysql",
  "dadb-driver-postgres",
+ "dadb-driver-sqlite",
 ]
 
 [[package]]

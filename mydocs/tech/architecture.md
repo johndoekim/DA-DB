@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 ---
 
 # 아키텍처
@@ -17,15 +17,15 @@ crates/
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait
   config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, 연결 입력값 검증
   drivers/
-    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql)
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
     net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 TCP 연결과 TLS 설정·인증서 실패 분류(#27)
     postgres/   # dadb-driver-postgres
     mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
-    sqlite/     # (#28)
+    sqlite/     # dadb-driver-sqlite. SQLite 파일(#28)
     ...         # DB별 구현(dadb-driver-*)
 ```
 
-DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절). 목록 순서가 새 연결 대화상자의 DB 칸 순서이고, 첫 드라이버가 처음 값이자 측정 모드 연결(`DADB_PROBE_CONNECT`)의 드라이버다.
+DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절). #28(SQLite)에서 app과 config를 한 줄도 고치지 않고 파일 DB가 붙는 것을 확인했다(core에는 방언, SQLSTATE 없는 에러 표시, 정수·실수 정렬을 더했다). 목록 순서가 새 연결 대화상자의 DB 칸 순서이고, 첫 드라이버가 처음 값이자 측정 모드 연결(`DADB_PROBE_CONNECT`)의 드라이버다.
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 모든 크레이트를 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
@@ -85,7 +85,7 @@ pub trait CancelHandle: Send + Sync {
 - **취소 요청과 다음 문장의 순서**(#22). 서버는 취소가 성공했는지 알려 주지 않는다. PostgreSQL 취소는 쿼리가 아니라 백엔드(연결)를 가리켜서, 쿼리가 끝난 뒤 늦게 닿은 취소는 그사이 시작된 다음 쿼리를 멈춘다(서버 에러 57014). 쉬는 백엔드에 닿은 취소는 서버가 버린다. 그래서 두 가지를 약속한다.
   - `CancelHandle::cancel`은 **서버가 요청을 처리한 뒤에 돌아온다.** 세션은 나가 있는 취소가 모두 돌아온 뒤에 다음 문장을 보낸다(아래 "app과 드라이버 연결"의 `CancelGate`).
   - 드라이버는 취소 요청 표시(사용자 취소와 시간 초과를 가리는 표시)를 `execute`에서 지우지 않는다. 세션이 문장을 시작하기 직전에 `reset`으로 지운다. 실행을 시작한 뒤에 지우면 그사이 온 취소 표시가 지워진다.
-  - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 interrupt는 같은 프로세스 안에서 바로 걸리지만, 실행 중인 문장이 없을 때의 동작을 그때 확인한다.
+  - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 `sqlite3_interrupt`는 같은 프로세스 안에서 바로 걸리고, 실행 중인 문장이 없으면 아무 일도 하지 않는다(확인함). 드라이버는 취소를 문장 번호에 묶어, `reset` 뒤 아직 시작하지 않은 문장도 멈추고 다음 문장에는 걸리지 않게 한다(아래 "SQLite 드라이버의 연결과 실행").
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
 - **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
@@ -110,7 +110,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 드라이버는 자기 모양이 아닌 대상을 받으면 `ConnectError::UnsupportedTarget`으로 실패한다. app은 연결하기 전에 프로필 모양과 드라이버 모양을 맞춰 보므로 보통은 닿지 않는다(아래 "연결 저장"의 모양 불일치).
 - 네트워크를 거치지 않는 연결(파일)의 `Connection::transport`는 `Transport::Local`이다. 상태 줄은 암호화 표시 없이 `연결됨: 이름`이다.
 - `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB다.
-- 파일 모양 드라이버는 아직 없다(#28 SQLite). app은 가짜 파일 드라이버로 시험한다.
+- 파일 모양 드라이버는 SQLite다(#28). app의 화면 시험은 가짜 파일 드라이버로 한다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
 
@@ -146,7 +146,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답 |
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
-`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터), DB 고유 에러 번호(`native_code: Option<i32>`, MySQL의 `1146` 등, #27)를 담는다. 화면 문구는 `{메시지} (SQLSTATE {sqlstate})`이고 번호가 있으면 `(SQLSTATE 42S02, 에러 1146)`처럼 붙인다. MySQL은 에러 위치를 주지 않는다.
+`ServerError`는 SQLSTATE, 메시지, 자세한 설명, 힌트, 에러가 난 곳(SQL 안의 글자 위치, 1부터), DB 고유 에러 번호(`native_code: Option<i32>`, MySQL의 `1146` 등, #27)를 담는다. 화면 문구는 `{메시지} (SQLSTATE {sqlstate})`이고 번호가 있으면 `(SQLSTATE 42S02, 에러 1146)`처럼 붙인다. MySQL은 에러 위치를 주지 않는다. SQLite는 SQLSTATE가 없어 `sqlstate`가 빈 글자이고 `{메시지} (에러 1)`로 보인다. 번호도 없으면 메시지만이다(#28).
 
 ## app과 드라이버 연결
 
@@ -227,7 +227,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 탭은 앞 결과 19개와 마지막 결과 하나로 20개까지다. 앞 탭은 묶음 하나(최대 4 MiB)를 들어 최악 80 MiB다. 넘친 앞 결과는 상태 줄에 센다.
   - 결과가 하나면 탭 줄을 그리지 않는다. 새 탭이 생기면 그 탭을 보이고, 새로 실행하면 탭을 모두 바꾼다.
   - 정렬, 열 순서, 선택, 복사, CSV는 탭마다 따로다. 상태 줄은 실행 전체, 탭 안내(`tab-status`)는 보이는 탭(앞 탭의 행 수, 받은 행만 정렬, 정렬 중)이다.
-- **정렬**: 머리글의 정렬 아이콘을 누른다(GPUI Kit: 내림차순 → 오름차순 → 원래 순서). core `ResultRows::sorted_order`가 순서 배열(보이는 행 → 받은 행 번호, `Vec<u32>`)을 만든다. 비교는 core `compare_values`이고 안정 정렬이다(NULL이 가장 크다).
+- **정렬**: 머리글의 정렬 아이콘을 누른다(GPUI Kit: 내림차순 → 오름차순 → 원래 순서). core `ResultRows::sorted_order`가 순서 배열(보이는 행 → 받은 행 번호, `Vec<u32>`)을 만든다. 비교는 core `compare_values`이고 안정 정렬이다(NULL이 가장 크다). 정수와 실수는 수로 비교한다. SQLite는 한 열(`DECIMAL` 등)에 둘을 섞어 저장하기 때문이다(#28). 그 밖에 종류가 다른 값은 종류 순서로 가른다.
   - 문자열은 유니코드 코드 포인트 순서다. DB의 정렬 규칙(collation, 예: ICU, `ko_KR`)과 다를 수 있다.
   - 백그라운드 실행기에서 정렬한다. 10만 행에서 한 프레임을 넘기 때문이다(release 중앙값: 정수 26 ms, 문자열 75 ms, numeric 177 ms). 그동안 앞 순서를 보이고 `정렬 중…`을 알린다. 늦게 끝난 앞 정렬은 번호로 버린다.
   - 더 받을 행이 남은 결과는 받은 행만 정렬하고, 정렬한 동안은 다음 묶음을 요청하지 않는다. 새 행이 정렬된 행 사이에 끼면 보던 자리가 흔들리기 때문이다. 원래 순서로 돌리면 이어 받는다. 정렬 전에 요청한 묶음이 뒤에 오면 붙이고 다시 정렬한다.
@@ -433,7 +433,7 @@ tag = "none"
   - `MERGE`는 잡지 않는다. 늘 `ON` 조건이 있어 "WHERE 없는" 문장이 아니다.
   - 판별은 PostgreSQL 기본값 `standard_conforming_strings = on`을 기준으로 한다.
   - 그래서 운영 DB는 읽기 전용 연결로 막는다.
-- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`와 `SqlDialect::MySql`(MySQL과 MariaDB, #27)이 있다. SQLite(#28)는 방언 규칙을 더한다.
+- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`, `SqlDialect::MySql`(MySQL과 MariaDB, #27), `SqlDialect::Sqlite`(#28)가 있다.
 - **MySQL 방언**(#27, [수행계획서](../plans/task_27.md) 3.9절): MySQL 기본 `sql_mode`(백슬래시 이스케이프 켬, `ANSI_QUOTES` 끔)를 기준으로 한다. 낱말 나누기는 `core/src/sql_check/lexer/mysql.rs`다.
   - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
   - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
@@ -442,6 +442,14 @@ tag = "none"
   - 잘못 나눠도 서버가 문법 오류로 거절할 뿐이다. 드라이버가 다중 문장을 켜지 않기 때문이다(아래 "MySQL 드라이버의 연결과 실행").
   - 따옴표(`quote_identifier`)는 `[A-Za-z_][A-Za-z0-9_$]*`이고 예약어가 아니면 그대로, 아니면 백틱이다. 대문자도 그대로 둔다. 예약어는 MySQL 8.4·9.7과 MariaDB 11.8·12.3 예약어의 합집합(`core/src/ident/keywords.rs`), 자동완성 키워드는 네 서버 `information_schema.KEYWORDS`의 합집합이다. 통합 테스트가 네 서버에서 확인한다.
   - 자동완성의 이름 비교(`same_name`)는 ASCII 대소문자를 가리지 않는다. 미리 보기 SQL은 ``SELECT * FROM `db`.`t` LIMIT 200;``이다.
+
+- **SQLite 방언**(#28, [수행계획서](../plans/task_28.md) 3.8절): SQLite 3.54.1의 토크나이저와 문법을 따른다. 낱말 나누기는 `core/src/sql_check/lexer/sqlite.rs`다.
+  - 문자열 `'…'`(백슬래시 이스케이프 없음)·`X'…'`, 식별자 `"…"`·`` `…` ``·`[…]`, 주석 `--`(`\n`까지)·`/* */`(중첩 없음). 파일 앞의 BOM은 공백이다.
+  - `CREATE [TEMP|TEMPORARY] TRIGGER`의 `BEGIN … END` 안의 `;`에서는 나누지 않는다. 본문은 `;` 바로 뒤의 `END`에서 닫힌다.
+  - 위험 SQL 종류는 같고 `DoBlock`과 `Truncate`는 문법에 없다. `EXPLAIN`·`EXPLAIN QUERY PLAN`은 실행하지 않는다. 값 없이 쓴 `PRAGMA`와 `table_info(…)` 같은 조회용 `PRAGMA`는 읽기 문장이고, 값을 넣는 `PRAGMA`와 `optimize`·`wal_checkpoint` 등은 쓰기다.
+  - `lifts_read_only`는 늘 거짓이다(아래 읽기 전용 연결).
+  - 잘못 나눠도 드라이버가 둘째 문장이 든 SQL을 실행하지 않고 거절한다(아래 "SQLite 드라이버의 연결과 실행").
+  - 따옴표는 `"…"`이고 그대로 두는 글자는 MySQL과 같다. 예약어 73개와 자동완성 키워드 147개는 내장한 SQLite에서 뽑았고 드라이버 테스트가 맞는지 본다. 이름 비교는 ASCII 대소문자를 가리지 않는다.
 
 **읽기 전용 연결**(`ConnectionConfig.access`)
 - 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 쓰기가 되는 연결을 조용히 돌려주지 않는다.
@@ -453,6 +461,9 @@ tag = "none"
   - 인증한 뒤 `SET SESSION TRANSACTION READ ONLY`를 보내고 `SELECT @@SESSION.transaction_read_only`가 1인지 본다(MariaDB 11.1 앞은 이 변수가 없어 1193이면 `tx_read_only`로 본다. MySQL은 8.0.3부터 반대로 그 이름이 없다). MySQL에는 시작 매개변수처럼 연결과 함께 거는 길이 없어 `SET`으로 건다. 그래서 `SET TRANSACTION READ WRITE` 같은 문장으로 풀 수 있고, core `lifts_read_only`가 보내기 전에 막는다.
   - 쓰기는 서버가 1792(SQLSTATE `25006`)로 거절한다. 네 버전(MySQL 8.4·9.7, MariaDB 11.8·12.3)에서 `INSERT`·`UPDATE`·`DELETE`·`REPLACE`, `CREATE`·`ALTER`·`DROP TABLE`, `TRUNCATE`, `CREATE`·`DROP DATABASE`, `CREATE TEMPORARY TABLE`, `CREATE USER`·`GRANT`가 거절되는 것을 확인했다.
   - **한계**: 서버 관리 문장 `SET GLOBAL`·`SET PERSIST`·`FLUSH`는 막지 않는다. MariaDB는 `SELECT … INTO OUTFILE`로 서버에 파일을 쓸 수 있다(MySQL은 기본 `secure_file_priv`가 막는다). 저장 프로그램 안에서 푸는 것은 막지 못한다. 새 연결의 기본 사용자가 `root`라 권한이 넓다.
+- **SQLite**(#28)
+  - 파일을 읽기 전용으로 열고(`SQLITE_OPEN_READ_ONLY`) `sqlite3_db_readonly`로 확인한다. SQL로 풀 수 없다. DML, DDL, `PRAGMA user_version`·`journal_mode` 바꾸기, `VACUUM`, `ANALYZE`와 `ATTACH`한 DB의 쓰기가 에러 8로 거절되는 것을 테스트로 고정했다.
+  - **한계**: 임시 테이블 쓰기는 된다(DB 파일은 그대로다). `VACUUM INTO '경로'`는 새 파일을 만든다. WAL 모드 DB는 읽기 전용으로 열어도 옆에 `-wal`·`-shm` 파일이 생기고 닫은 뒤에도 남을 수 있다.
 - **`SET`으로 걸지 않는 이유**(PostgreSQL): `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
 - **연결 풀러**: 시작 매개변수를 버리는 풀러(PgBouncer `ignore_startup_parameters = options`)를 거치면 확인에서 걸려 연결이 실패한다. 실패하는 쪽으로 둔 것은 의도다.
 - **권한 경계가 아니다**: 실수를 막는 장치다. 다른 도구나 의도적인 우회는 막지 못한다. 진짜로 막으려면 DB 계정 권한을 쓴다.
@@ -654,3 +665,52 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - **표시가 서버 문자열과 다른 경우**: 값은 타입대로 넣고 표시는 core 규칙을 따른다. 정렬과 `ColumnKind`가 DB마다 같게 동작하게 하려는 것이다.
   - 소수 초는 끝의 0을 지운다(`DATETIME(3)`의 `.500`은 `.5`, `.000`은 없음). MySQL은 열의 자릿수만큼 채운다.
   - `ZEROFILL` 정수(`00042`는 `42`), `YEAR`의 `0000`(`0`), `FLOAT`·`DOUBLE`의 지수 표기.
+
+## SQLite 드라이버의 연결과 실행
+
+#28에서 정했다. 정한 이유와 검토한 안은 [Task #28 수행계획서](../plans/task_28.md) 3~4절에 있다. `dadb-driver-sqlite`(`Driver::id` `sqlite`)가 `rusqlite`(=0.43.0, SQLite 3.54.1 내장)로 파일을 연다.
+
+- **연결 하나가 OS 스레드 하나다**(`dadb-sqlite`, `worker.rs`). SQLite는 동기 라이브러리이고 열린 결과가 연결을 빌려서, 연결과 열린 결과를 한 스레드에 두고 채널로 요청을 주고받는다. tokio 작업 스레드는 막지 않는다. 앱의 연결 하나는 에디터와 트리로 스레드 둘이다.
+  - 연결을 버리면 실행 중인 문장을 멈추고 파일을 닫는다. 커밋하지 않은 트랜잭션은 되돌린다.
+  - **스택은 8 MiB다.** SQLite는 `LIKE`·`GLOB` 패턴의 `%`·`*`마다 재귀해, 허용하는 가장 긴 패턴(50,000바이트)에서 Rust 스레드 기본값(2 MiB)을 넘기고 앱 전체가 죽는다(재현함, 4 MiB에서는 넘치지 않는다). 쓰지 않은 스택은 메모리를 쓰지 않는다.
+- **열기**(`open.rs`)
+  - 절대 경로로 바꿔 열어 `:memory:`와 `file:…`도 파일 이름으로 읽는다. 메모리 DB는 연결마다 따로라 에디터와 트리가 다른 DB를 보게 된다.
+  - 없는 파일은 만들지 않고 거절한다(작업지시자 결정). 오타로 빈 DB가 생기지 않게 하려는 것이다. 앱에서 새 DB 파일을 만들 수는 없다.
+  - 연결할 때 `PRAGMA schema_version`으로 파일을 실제로 읽는다. SQLite는 열기만 해서는 파일을 읽지 않아 DB가 아닌 파일도 열린다.
+  - 열지 못한 에러는 `ConnectError::Rejected`다. `Unreachable`은 화면이 "서버에 연결하지 못했습니다"를 붙인다.
+  - **외래 키를 켠다.** SQLite 기본값은 꺼짐이고 sqlite3 CLI도 같다. 끈 채 부모 행을 지우면 고아 행이 조용히 생겨서 PostgreSQL·MySQL과 같게 했다. `PRAGMA foreign_keys = OFF`로 끌 수 있다.
+  - 확장 로드(`load_extension`)는 꺼져 있다.
+- **실행**: 준비한 문장을 첫 행까지(열이 없으면 끝까지) 실행한 뒤 답한다. 둘째 문장이 든 SQL은 첫 문장도 실행하지 않고 거절한다. 매개변수가 든 SQL은 `ParametersUnsupported`다. 행 수는 그 문장이 바꾼 행이고(트리거가 바꾼 행은 빼고), DDL은 0이다.
+- **미리 읽기**(`ahead.rs`): SQLite 기본 저널 모드에서는 읽는 중인 문장이 공유 잠금을 쥐어 **다른 프로그램의 쓰기가 `database is locked`로 실패한다**(WAL 모드는 막지 않는다). 세션은 다 받지 않은 결과를 최대 5분 열어 두므로, 드라이버가 화면의 요청과 상관없이 이어 읽어 쌓아 둔다. 쌓은 값의 메모리 어림이 16 MiB(`READ_AHEAD_BYTES`)에 닿으면 멈추고, 끝까지 읽으면 문장을 닫아 잠금을 놓는다. 실제 앱에서 10만 행(세 열) 결과를 연 동안 Private Bytes가 약 21 MB 늘었다(#28 3단계).
+  - 16 MiB를 넘는 결과는 닫을 때까지(최대 5분, 그 뒤 세션이 남은 행을 받아서 버리는 동안까지) 잠금을 쥔다. 취소 버튼을 누르면 바로 놓는다.
+  - 읽다가 난 에러는 쌓아 둔 행을 다 돌려준 다음에 돌려준다. 취소하면 쌓아 둔 행을 버리고 바로 `Cancelled`다.
+  - 다 받지 않은 결과를 버리면 문장을 바로 닫는다. 남은 행을 받아서 버리지 않는다. `INSERT … RETURNING`은 첫 행을 내기 전에 변경을 마치므로 버려도 커밋된다.
+- **잠금 기다리기**: 다른 연결(다른 프로그램, 트리 연결)의 잠금을 최대 5초(`BUSY_WAIT`) 기다리고 `database is locked (에러 5)`로 끝난다. SQLite의 기본 대기는 취소를 보지 않아, 10 ms마다 취소를 보는 처리기를 둔다. `PRAGMA busy_timeout`을 실행하면 그 처리기가 SQLite 기본 대기로 바뀌어 기다리는 동안 취소가 걸리지 않는다.
+- **취소**(`cancel.rs`): 문장마다 번호를 붙이고 "이 번호까지 취소"를 남긴 뒤 `sqlite3_interrupt`를 부른다. 실행 중인 문장은 `progress_handler`(1만 명령마다)와 잠금 대기 처리기에서도 그 표시를 본다. 로컬 release 측정에서 취소부터 문장이 끝날 때까지 20회 중앙값 0.1 ms, 최대 0.35 ms다.
+  - **트랜잭션 안의 쓰기를 취소하면 SQLite가 트랜잭션 전체를 되돌리고 끝낸다.** 그 뒤의 문장은 하나씩 바로 커밋된다. PostgreSQL은 `ROLLBACK`까지 다음 문장을 거절하므로 다르다. 앱은 아직 트랜잭션 상태를 모른다(#35). 조회를 취소하면 트랜잭션은 남는다.
+- **에러 대응**
+
+  | SQLite | core |
+  |---|---|
+  | 열지 못함(14), DB 파일이 아님(26), 연결 중 잠김(5) | `ConnectError::Rejected` |
+  | 실행 중 에러 | `QueryError::Server`. `native_code`에 확장 번호(2067 UNIQUE 등), 문법 오류는 글자 위치 |
+  | 취소한 문장의 중단(9)이나 잠김(5) | `QueryError::Cancelled` |
+  | 연결 스레드가 끝남 | `QueryError::ConnectionLost` |
+
+- **카탈로그**(`catalog.rs`): 스키마는 붙인 DB에서 `temp`를 뺀 것이다. 트리 연결은 `ATTACH`하지 않으므로 늘 `main` 하나이고, 에디터 연결에서 `ATTACH`한 DB는 트리에 보이지 않는다. 관계는 테이블·가상 테이블(`Table`)과 뷰이고 `sqlite_` 내부 테이블과 그림자 테이블은 뺀다. 열은 숨은 열을 빼고 생성 열을 넣는다. `INTEGER PRIMARY KEY`는 NOT NULL로 보고, 그 밖의 기본 키 열은 SQLite가 NULL을 받으므로 선언대로다. 1만 테이블의 관계 목록은 31 ms다(release, 연결 뒤 첫 조회).
+- **테스트**는 임시 폴더의 파일로 하고 Docker가 필요 없다. 10만 행을 받는 시간은 정수 열 하나 17 ms, 여섯 열 56 ms다(release).
+
+## SQLite 드라이버의 타입 대응
+
+SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다. 값은 저장된 타입 그대로 바꾼다(`value.rs`).
+
+| SQLite 값 | `Value` | 비고 |
+|---|---|---|
+| NULL | `Null` | |
+| INTEGER | `Int` | `BOOLEAN` 열도 `0`/`1`로 보인다 |
+| REAL | `Float` | 표시가 sqlite3 CLI와 다르다: `1.0`은 `1`, `Inf`는 `Infinity`, 지수 표기 |
+| TEXT | `Text` | UTF-8이 아니면 `Bytes`. 날짜·시각·JSON도 저장한 글자 그대로다 |
+| BLOB | `Bytes` | |
+
+- **`ColumnKind`**: 선언 타입이 정수·실수·글자·BLOB 친화도면 그것, 아니면(`DECIMAL`, `DATE`, 계산식) 첫 행의 값, 그것도 없으면 `Text`다. 열 너비와 정렬(맞춤)에만 쓰므로 다른 타입의 값이 섞여도 된다.
+- **DB 타입 이름**: 선언 타입 그대로, 없으면 첫 행 값의 타입 이름(`integer`, `real`, `text`, `blob`), 그것도 없으면 빈 글자다.

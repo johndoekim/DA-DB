@@ -7,12 +7,13 @@
 release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
 입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
 
-대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일. 비밀번호 입력란은
+대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일, 파일. 비밀번호 입력란은
 한글 조합을 받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에
 확인한다. 버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
 CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 열면 TLS 선택 상자를 펼쳐 키보드(아래 화살표 3번, Enter)로
 "인증서 검증(전체)"를 고른다. 펼친 목록의 항목은 UI Automation에 보이지 않는다. 경로에는
-사용자 폴더 이름처럼 한글이 들어갈 수 있다.
+사용자 폴더 이름처럼 한글이 들어갈 수 있다. 파일 칸(#28)은 파일로 여는 DB에만 있으므로, DB 선택 상자에서 키보드(아래 화살표
+2번, Enter)로 SQLite를 고른 뒤 맨 마지막에 확인한다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다. C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -56,7 +57,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일'),
+  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -67,7 +68,7 @@ param(
 )
 if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(C9에서 서버가 실행한 SQL을 읽는다)' }
 # 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
-$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB 이름', 'CA 파일')
+$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB 이름', 'CA 파일', '파일')
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -234,6 +235,18 @@ function Open-ConnectionDialog {
   }
 }
 
+# 대상이 파일 칸이면 DB 선택 상자에서 SQLite를 골라 파일 모양으로 바꾼다(PostgreSQL에서 시작: MySQL/MariaDB → SQLite).
+function Select-DialogForm([string]$target) {
+  if ($target -ne '파일' -or (Find-Named '파일')) { return }
+  $db = Find-Named 'DB'
+  if (-not $db) { throw 'DB 선택 상자를 찾지 못했다' }
+  Invoke-Element $db
+  foreach ($step in 1..2) { Send-Vk $VK.DOWN }
+  Send-Vk $VK.RETURN
+  Start-Sleep -Milliseconds 300
+  if (-not (Find-Named '파일')) { throw 'DB를 SQLite로 바꿨지만 파일 칸이 없다' }
+}
+
 # 요소를 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 가운데를 마우스로 누른다.
 function Invoke-Element($element) {
   $pattern = $null
@@ -256,7 +269,7 @@ function Invoke-Named([string]$name) {
 }
 
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
-$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file' }
+$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file'; '파일' = 'path' }
 
 # 임시 연결 파일에서 `key = "value"`(또는 홑따옴표) 줄 수를 센다.
 function Measure-Saved([string]$key, [string]$value) {
@@ -283,6 +296,7 @@ function Invoke-DialogEnterCase([string]$target) {
   $script:report += $line
   if (-not $ok) { $script:failed++ }
   Open-ConnectionDialog
+  Select-DialogForm $target
 }
 
 function Get-Value($element) {
@@ -399,11 +413,12 @@ try {
     "연결됨: 측정 연결" | Out-Host
   }
 
-  # 대화상자가 열리면 뒤의 에디터를 가리므로 에디터를 먼저 확인한다.
-  $ordered = @($Targets | Where-Object { $DialogFields -notcontains $_ }) + @($Targets | Where-Object { $DialogFields -contains $_ })
+  # 대화상자가 열리면 뒤의 에디터를 가리므로 에디터를 먼저 확인한다. 파일 칸은 대화상자 모양을 바꾸므로 맨 뒤다.
+  $ordered = @($Targets | Where-Object { $DialogFields -notcontains $_ }) +
+    @($Targets | Where-Object { $DialogFields -contains $_ -and $_ -ne '파일' }) + @($Targets | Where-Object { $_ -eq '파일' })
   foreach ($target in $ordered) {
     $isEditor = $target -eq 'SQL 에디터'
-    if ($DialogFields -contains $target) { Open-ConnectionDialog }
+    if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
       Send-Text 'gks'; [void](Save-Capture "$target-C1-gks")
