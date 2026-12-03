@@ -1038,6 +1038,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod ssh;
+    mod ssh_form;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {

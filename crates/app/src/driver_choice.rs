@@ -53,7 +53,7 @@ pub fn match_driver<'a>(
     }
 }
 
-/// 연결 목록 행의 둘째 줄. 긴 줄은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
+/// 연결 목록 행의 둘째 줄. 긴 줄은 패널 폭에서 끝이 잘리므로 읽기 전용과 SSH 터널 표시는 줄 앞에 둔다.
 pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) -> String {
     let target = match matched {
         DriverMatch::Usable(choice) => format!("{} · {}", choice.name, profile.target()),
@@ -61,6 +61,10 @@ pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) ->
         DriverMatch::Mismatch => {
             format!("연결 설정이 드라이버와 맞지 않는다: {}", profile.driver)
         }
+    };
+    let target = match profile.ssh() {
+        Some(_) => format!("SSH · {target}"),
+        None => target,
     };
     match profile.access {
         AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
@@ -72,6 +76,7 @@ pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) ->
 mod tests {
     use dadb_config::{
         ConnectionId, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
+        SshAuthProfile, SshProfile,
     };
     use dadb_core::{NetworkDefaults, TlsMode};
 
@@ -159,6 +164,20 @@ mod tests {
         assert_eq!(
             text(&network_profile("net", AccessMode::ReadOnly)),
             "읽기 전용 · 네트워크 DB · root@localhost:3306"
+        );
+        let mut tunneled = network_profile("net", AccessMode::ReadOnly);
+        if let ProfileTarget::Network(network) = &mut tunneled.target {
+            network.ssh = Some(SshProfile {
+                host: "bastion".into(),
+                port: 22,
+                user: "dev".into(),
+                auth: SshAuthProfile::Password,
+                secret: PasswordStorage::Ask,
+            });
+        }
+        assert_eq!(
+            text(&tunneled),
+            "읽기 전용 · SSH · 네트워크 DB · root@localhost:3306"
         );
         assert_eq!(text(&file_profile("file")), r"파일 DB · C:\data\app.db");
         assert_eq!(

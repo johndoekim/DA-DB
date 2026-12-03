@@ -1,0 +1,333 @@
+//! 연결 편집 대화상자의 "SSH 터널" 탭.
+
+use dadb_config::{
+    ConnectionProfile, PasswordStorage, SSH_DEFAULT_PORT, SecretKind, SshAuthKind, SshAuthProfile,
+    SshInput,
+};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
+    Window, div,
+};
+
+use super::{
+    INDENT, KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, LABEL_WIDTH, NameSelect, NameSelectEvent,
+    PORT_WIDTH, browse_file, field, input,
+};
+
+/// 새 키 암호 칸의 안내.
+const NO_PASSPHRASE_HINT: &str = "암호 없는 키면 비운다";
+const TARGET_HELP: &str = "\"연결\" 탭의 호스트와 포트는 SSH 서버에서 본 DB 주소다";
+
+/// SSH 탭의 입력란. 터널을 껐다 켜거나 인증 방식을 바꿔도 친 값은 남는다.
+pub struct SshForm {
+    enabled: bool,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    auth: SshAuthKind,
+    auth_select: Entity<NameSelect>,
+    key_file: Entity<InputState>,
+    /// SSH 비밀번호나 키 암호.
+    secret: Entity<InputState>,
+    save_secret: bool,
+    keychain_supported: bool,
+    /// 편집이면 키체인에 이미 있는 비밀값의 종류. 같은 방식이면 비워 두어도 남는다.
+    kept: Option<SecretKind>,
+    _auth_events: Subscription,
+}
+
+impl SshForm {
+    pub fn new(
+        profile: Option<&ConnectionProfile>,
+        keychain_supported: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let ssh = profile.and_then(ConnectionProfile::ssh);
+        let auth = ssh.map_or(SshAuthKind::Password, |ssh| SshAuthKind::of(&ssh.auth));
+        let key_file = match ssh.map(|ssh| &ssh.auth) {
+            Some(SshAuthProfile::KeyFile { path }) => path.display().to_string(),
+            Some(SshAuthProfile::Password) | None => String::new(),
+        };
+        let port = ssh.map_or(SSH_DEFAULT_PORT, |ssh| ssh.port).to_string();
+        let host = ssh.map_or("", |ssh| ssh.host.as_str());
+        let user = ssh.map_or("", |ssh| ssh.user.as_str());
+        let storage = ssh.map(|ssh| ssh.secret);
+        let kept = profile
+            .filter(|_| storage == Some(PasswordStorage::Keychain))
+            .and_then(ConnectionProfile::ssh_secret_kind);
+        let (auth_select, auth_events) = auth_select(auth, window, cx);
+        let form = Self {
+            enabled: ssh.is_some(),
+            host: input(host, false, None, window, cx),
+            port: input(&port, false, None, window, cx),
+            user: input(user, false, None, window, cx),
+            auth,
+            auth_select,
+            key_file: input(&key_file, false, None, window, cx),
+            secret: input("", true, None, window, cx),
+            save_secret: keychain_supported && storage != Some(PasswordStorage::Ask),
+            keychain_supported,
+            kept,
+            _auth_events: auth_events,
+        };
+        form.apply_states(window, cx);
+        form
+    }
+
+    /// 지금 입력값.
+    pub fn input(&self, cx: &App) -> SshInput {
+        let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
+        SshInput {
+            enabled: self.enabled,
+            host: value(&self.host),
+            port: value(&self.port),
+            user: value(&self.user),
+            auth: self.auth,
+            key_file: value(&self.key_file),
+            secret: if self.save_secret {
+                PasswordStorage::Keychain
+            } else {
+                PasswordStorage::Ask
+            },
+        }
+    }
+
+    /// 친 SSH 비밀번호나 키 암호.
+    pub fn typed_secret(&self, cx: &App) -> SharedString {
+        self.secret.read(cx).value()
+    }
+
+    /// 지금 방식이 쓰는 비밀값의 종류.
+    fn secret_kind(&self) -> SecretKind {
+        match self.auth {
+            SshAuthKind::Password => SecretKind::SshPassword,
+            SshAuthKind::Key => SecretKind::SshPassphrase,
+        }
+    }
+
+    fn set_enabled(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.enabled = on;
+        self.apply_states(window, cx);
+        cx.notify();
+    }
+
+    fn set_save_secret(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_secret = on && self.keychain_supported;
+        self.apply_states(window, cx);
+        cx.notify();
+    }
+
+    fn apply_auth(&mut self, auth: SshAuthKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.auth = auth;
+        self.apply_states(window, cx);
+        cx.notify();
+    }
+
+    /// 칸을 쓸 수 있는지와 비밀값 칸의 안내를 맞춘다.
+    fn apply_states(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let off = !self.enabled;
+        for state in [&self.host, &self.port, &self.user, &self.key_file] {
+            state.update(cx, |state, cx| state.set_disabled(off, cx));
+        }
+        let hint = if self.kept == Some(self.secret_kind()) {
+            KEEP_PASSWORD_HINT
+        } else if self.auth == SshAuthKind::Key {
+            NO_PASSPHRASE_HINT
+        } else {
+            ""
+        };
+        let secret_off = off || !self.save_secret;
+        self.secret.update(cx, |state, cx| {
+            state.set_disabled(secret_off, cx);
+            state.set_placeholder(hint, window, cx);
+        });
+    }
+
+    #[cfg(test)]
+    pub fn set_auth(&mut self, kind: SshAuthKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.auth_select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(auth_index(kind))), window, cx);
+        });
+        self.apply_auth(kind, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn secret_placeholder(&self, cx: &App) -> String {
+        let state = self.secret.read(cx);
+        state.presentation().placeholder().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn field_state(&self, field: super::FormField) -> Option<&Entity<InputState>> {
+        use super::FormField;
+
+        match field {
+            FormField::SshHost => Some(&self.host),
+            FormField::SshPort => Some(&self.port),
+            FormField::SshUser => Some(&self.user),
+            FormField::SshKeyFile => Some(&self.key_file),
+            FormField::SshSecret => Some(&self.secret),
+            _ => None,
+        }
+    }
+
+    /// 키 파일 칸과 찾아보기.
+    fn render_key_file(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let off = !self.enabled;
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().child(field(
+                "키 파일",
+                "conn-form-ssh-key-file",
+                &self.key_file,
+                off,
+            )))
+            .child(
+                Button::new("conn-form-ssh-key-browse")
+                    .label("찾아보기…")
+                    .disabled(off)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        browse_file(&this.key_file.clone(), window, cx);
+                    })),
+            )
+    }
+
+    /// 비밀번호나 키 암호 칸과 키체인에 저장할지.
+    fn render_secret(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let (label, save_label) = match self.auth {
+            SshAuthKind::Password => ("비밀번호", "비밀번호를 키체인에 저장"),
+            SshAuthKind::Key => ("키 암호", "키 암호를 키체인에 저장"),
+        };
+        let save = Checkbox::new("conn-form-ssh-save-secret")
+            .label(save_label)
+            .checked(self.save_secret)
+            .disabled(!self.enabled || !self.keychain_supported)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_save_secret(*checked, window, cx);
+            }));
+        v_flex()
+            .gap_2()
+            .child(field(
+                label,
+                "conn-form-ssh-secret",
+                &self.secret,
+                !self.enabled || !self.save_secret,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pl(INDENT)
+                    .child(save)
+                    .when(!self.keychain_supported, |row| {
+                        row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
+                    }),
+            )
+    }
+}
+
+impl Render for SshForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let off = !self.enabled;
+        let key_file =
+            (self.auth == SshAuthKind::Key).then(|| self.render_key_file(cx).into_any_element());
+        v_flex()
+            .gap_2()
+            .child(
+                Checkbox::new("conn-form-ssh-enabled")
+                    .label("SSH 터널로 연결")
+                    .checked(self.enabled)
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.set_enabled(*checked, window, cx);
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(field(
+                        "SSH 호스트",
+                        "conn-form-ssh-host",
+                        &self.host,
+                        off,
+                    )))
+                    .child(
+                        h_flex().gap_2().items_center().child("포트").child(
+                            div()
+                                .id("conn-form-ssh-port")
+                                .w(PORT_WIDTH)
+                                .child(Input::new(&self.port).aria_label("SSH 포트").disabled(off))
+                                .test_support(),
+                        ),
+                    ),
+            )
+            .child(field("SSH 사용자", "conn-form-ssh-user", &self.user, off))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(LABEL_WIDTH).flex_none().child("인증"))
+                    .child(
+                        div().flex_1().child(
+                            Select::new(&self.auth_select)
+                                .id("conn-form-ssh-auth")
+                                .accessibility_label("SSH 인증")
+                                .disabled(off),
+                        ),
+                    ),
+            )
+            .children(key_file)
+            .child(self.render_secret(cx))
+            .child(Label::new(TARGET_HELP).text_xs().text_color(muted))
+    }
+}
+
+/// 인증 방식 선택 상자. 고르면 폼에 적용한다.
+fn auth_select(
+    auth: SshAuthKind,
+    window: &mut Window,
+    cx: &mut Context<SshForm>,
+) -> (Entity<NameSelect>, Subscription) {
+    let select = cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(SshAuthKind::ALL.map(SshAuthKind::label).to_vec()),
+            Some(IndexPath::new(auth_index(auth))),
+            window,
+            cx,
+        )
+    });
+    let events = cx.subscribe_in(
+        &select,
+        window,
+        |this, _, event: &NameSelectEvent, window, cx| {
+            let SelectEvent::Confirm(Some(label)) = event else {
+                return;
+            };
+            let chosen = SshAuthKind::ALL
+                .into_iter()
+                .find(|kind| kind.label() == *label);
+            if let Some(kind) = chosen {
+                this.apply_auth(kind, window, cx);
+            }
+        },
+    );
+    (select, events)
+}
+
+/// 선택 상자에서 `kind`의 자리.
+fn auth_index(kind: SshAuthKind) -> usize {
+    SshAuthKind::ALL
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .expect("SshAuthKind::ALL에는 모든 종류가 있다")
+}

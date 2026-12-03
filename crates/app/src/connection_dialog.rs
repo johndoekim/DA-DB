@@ -5,12 +5,13 @@
 //!
 //! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
 
+mod ssh;
+
 use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    ProfileTarget, SecretChanges, SecretKind, SshInput, TlsKind, TypedSecrets, build_profile,
-    secret_changes,
+    ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{AccessMode, Password, TargetForm, TargetKind, TlsMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,17 +20,29 @@ use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
+    ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px,
 };
 
 use crate::driver_choice::DriverChoice;
+
+use self::ssh::SshForm;
+
+/// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자")가 들어간다.
+const LABEL_WIDTH: Pixels = px(88.);
+/// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("SSH 비밀번호")가 들어간다.
+const PROMPT_LABEL_WIDTH: Pixels = px(108.);
+/// 이름표 칸과 간격만큼 들여 쓴 자리(입력란의 왼쪽 끝).
+const INDENT: Pixels = px(96.);
+/// 포트 칸의 폭.
+const PORT_WIDTH: Pixels = px(70.);
 
 const DEFAULT_HOST: &str = "localhost";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
@@ -54,6 +67,30 @@ pub enum FormField {
     Database,
     CaFile,
     Path,
+    SshHost,
+    SshPort,
+    SshUser,
+    SshKeyFile,
+    SshSecret,
+}
+
+/// 네트워크 DB 폼의 탭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormTab {
+    Connection,
+    Ssh,
+}
+
+impl FormTab {
+    /// 화면에 보이는 순서.
+    const ALL: [FormTab; 2] = [FormTab::Connection, FormTab::Ssh];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connection => "연결",
+            Self::Ssh => "SSH 터널",
+        }
+    }
 }
 
 /// 대화상자의 DB 칸.
@@ -99,6 +136,10 @@ pub struct ConnectionForm {
     access: AccessMode,
     /// 연결 표시. 편집이면 프로필의 값, 새 연결이면 표시 없음이다.
     tag: ConnectionTag,
+    /// SSH 터널 탭.
+    ssh: Entity<SshForm>,
+    /// 네트워크 DB에서 보이는 탭.
+    tab: FormTab,
     error: Option<FieldError>,
     _tls_events: Subscription,
 }
@@ -212,6 +253,8 @@ impl ConnectionForm {
             path: input(&path, false, None, window, cx),
             access: profile.map_or(AccessMode::ReadWrite, |p| p.access),
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
+            ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
+            tab: FormTab::Connection,
             error: None,
             _tls_events: tls_events,
         };
@@ -240,7 +283,7 @@ impl ConnectionForm {
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
-            ssh: SshInput::off(),
+            ssh: self.ssh.read(cx).input(cx),
         }
     }
 
@@ -345,12 +388,26 @@ impl ConnectionForm {
 
     #[cfg(test)]
     pub fn field_text(&self, field: FormField, cx: &App) -> String {
-        self.field_state(field).read(cx).value().to_string()
+        self.field_state(field, cx).read(cx).value().to_string()
     }
 
     #[cfg(test)]
-    fn field_state(&self, field: FormField) -> &Entity<InputState> {
-        match field {
+    pub fn field_enabled(&self, field: FormField, cx: &App) -> bool {
+        let state = self.field_state(field, cx).read(cx);
+        !state.presentation().is_disabled()
+    }
+
+    #[cfg(test)]
+    pub fn ssh_form(&self) -> &Entity<SshForm> {
+        &self.ssh
+    }
+
+    #[cfg(test)]
+    fn field_state(&self, field: FormField, cx: &App) -> Entity<InputState> {
+        if let Some(state) = self.ssh.read(cx).field_state(field) {
+            return state.clone();
+        }
+        let state = match field {
             FormField::Name => &self.name,
             FormField::Host => &self.host,
             FormField::Port => &self.port,
@@ -359,15 +416,29 @@ impl ConnectionForm {
             FormField::Database => &self.database,
             FormField::CaFile => &self.ca_file,
             FormField::Path => &self.path,
-        }
+            FormField::SshHost
+            | FormField::SshPort
+            | FormField::SshUser
+            | FormField::SshKeyFile
+            | FormField::SshSecret => panic!("SSH 칸은 위에서 찾는다"),
+        };
+        state.clone()
     }
 
     pub fn typed_password(&self, cx: &App) -> SharedString {
         self.password.read(cx).value()
     }
 
+    /// 검증 오류를 보인다. 오류가 난 칸의 탭을 연다.
     pub fn set_error(&mut self, error: Option<FieldError>, cx: &mut Context<Self>) {
         self.error = error;
+        if let Some(error) = error {
+            self.tab = if error.is_ssh() {
+                FormTab::Ssh
+            } else {
+                FormTab::Connection
+            };
+        }
         cx.notify();
     }
 
@@ -426,31 +497,6 @@ impl ConnectionForm {
         });
     }
 
-    /// OS 파일 선택 창으로 파일 하나를 고른다. 고르면 `target` 입력란에 경로를 넣는다.
-    fn browse_file(target: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        let target = target.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let value = SharedString::from(path.display().to_string());
-            cx.update(|window, cx| {
-                target.update(cx, |state, cx| state.set_value(value, window, cx));
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     #[cfg(test)]
     pub fn set_tls(&mut self, kind: TlsKind, window: &mut Window, cx: &mut Context<Self>) {
         self.tls_select.update(cx, |select, cx| {
@@ -489,7 +535,7 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         for (field, value) in values {
-            let state = self.field_state(*field);
+            let state = self.field_state(*field, cx);
             let value = SharedString::from((*value).to_owned());
             state.update(cx, |state, cx| state.set_value(value, window, cx));
         }
@@ -510,6 +556,31 @@ impl ConnectionForm {
             .to_string();
         (!placeholder.is_empty()).then_some(placeholder)
     }
+}
+
+/// OS 파일 선택 창으로 파일 하나를 고른다. 고르면 `target` 입력란에 경로를 넣는다.
+fn browse_file<T: 'static>(target: &Entity<InputState>, window: &mut Window, cx: &mut Context<T>) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    let target = target.clone();
+    cx.spawn_in(window, async move |_, cx| {
+        let Ok(Ok(Some(paths))) = paths.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let value = SharedString::from(path.display().to_string());
+        cx.update(|window, cx| {
+            target.update(cx, |state, cx| state.set_value(value, window, cx));
+        })
+        .ok();
+    })
+    .detach();
 }
 
 /// TLS 모드 선택 상자. 고르면 폼에 적용한다.
@@ -611,10 +682,21 @@ fn field(
     state: &Entity<InputState>,
     disabled: bool,
 ) -> impl IntoElement {
+    wide_field(LABEL_WIDTH, label, id, state, disabled)
+}
+
+/// 이름표 칸의 폭을 정한 [`field`].
+fn wide_field(
+    label_width: Pixels,
+    label: &'static str,
+    id: &'static str,
+    state: &Entity<InputState>,
+    disabled: bool,
+) -> impl IntoElement {
     h_flex()
         .gap_2()
         .items_center()
-        .child(div().w(px(70.)).flex_none().child(label))
+        .child(div().w(label_width).flex_none().child(label))
         .child(
             div()
                 .id(id)
@@ -642,7 +724,7 @@ impl ConnectionForm {
             }));
         v_flex()
             .gap_1()
-            .pl(px(78.))
+            .pl(INDENT)
             .child(production)
             .child(Label::new(PRODUCTION_HELP).text_xs().text_color(muted))
             .child(read_only)
@@ -665,8 +747,22 @@ impl ConnectionForm {
         h_flex()
             .gap_2()
             .items_center()
-            .child(div().w(px(70.)).flex_none().child("DB"))
+            .child(div().w(LABEL_WIDTH).flex_none().child("DB"))
             .child(div().flex_1().child(value))
+    }
+
+    /// 네트워크 DB의 탭 줄. 터널을 쓰지 않는 연결의 화면이 길어지지 않게 나눈다.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = FormTab::ALL.iter().position(|tab| *tab == self.tab);
+        TabBar::new("conn-form-tabs")
+            .selected_index(selected.unwrap_or_default())
+            .children(FormTab::ALL.map(|tab| Tab::new().label(tab.label())))
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(tab) = FormTab::ALL.get(*index) {
+                    this.tab = *tab;
+                    cx.notify();
+                }
+            }))
     }
 
     /// 네트워크 DB의 서버 칸: 호스트, 포트, 사용자, 비밀번호, DB 이름.
@@ -694,7 +790,7 @@ impl ConnectionForm {
                         h_flex().gap_2().items_center().child("포트").child(
                             div()
                                 .id("conn-form-port")
-                                .w(px(70.))
+                                .w(PORT_WIDTH)
                                 .child(Input::new(&self.port).aria_label("포트"))
                                 .test_support(),
                         ),
@@ -710,7 +806,7 @@ impl ConnectionForm {
             .child(
                 h_flex()
                     .gap_2()
-                    .pl(px(78.))
+                    .pl(INDENT)
                     .child(save_password)
                     .when(!self.keychain_supported, |row| {
                         row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
@@ -733,7 +829,7 @@ impl ConnectionForm {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(70.)).flex_none().child("TLS"))
+                    .child(div().w(LABEL_WIDTH).flex_none().child("TLS"))
                     .child(
                         div().flex_1().child(
                             Select::new(&self.tls_select)
@@ -743,7 +839,7 @@ impl ConnectionForm {
                     ),
             )
             .child(
-                h_flex().pl(px(78.)).child(
+                h_flex().pl(INDENT).child(
                     Label::new(self.tls.description())
                         .id("conn-form-tls-help")
                         .text_color(muted),
@@ -764,7 +860,7 @@ impl ConnectionForm {
                             .label("찾아보기…")
                             .disabled(!self.tls.uses_ca_file())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                Self::browse_file(&this.ca_file.clone(), window, cx);
+                                browse_file(&this.ca_file.clone(), window, cx);
                             })),
                     ),
             )
@@ -784,7 +880,7 @@ impl ConnectionForm {
                 Button::new("conn-form-browse")
                     .label("찾아보기…")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        Self::browse_file(&this.path.clone(), window, cx);
+                        browse_file(&this.path.clone(), window, cx);
                     })),
             )
     }
@@ -793,31 +889,32 @@ impl ConnectionForm {
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
-        let network = self.kind == TargetKind::Network;
-        let (server, tls, path) = if network {
-            (
-                Some(self.render_server(cx).into_any_element()),
-                Some(self.render_tls(cx).into_any_element()),
-                None,
-            )
-        } else {
-            (None, None, Some(self.render_path(cx).into_any_element()))
+        let form = v_flex().gap_2().child(self.render_driver()).child(field(
+            "연결 이름",
+            "conn-form-name",
+            &self.name,
+            false,
+        ));
+        let form = match (self.kind, self.tab) {
+            (TargetKind::File, _) => form
+                .child(self.render_path(cx))
+                .child(self.render_marks(cx)),
+            (TargetKind::Network, FormTab::Connection) => form
+                .child(self.render_tabs(cx))
+                .child(self.render_server(cx))
+                .child(self.render_marks(cx))
+                .child(self.render_tls(cx)),
+            (TargetKind::Network, FormTab::Ssh) => {
+                form.child(self.render_tabs(cx)).child(self.ssh.clone())
+            }
         };
-        v_flex()
-            .gap_2()
-            .child(self.render_driver())
-            .child(field("연결 이름", "conn-form-name", &self.name, false))
-            .children(server)
-            .children(path)
-            .child(self.render_marks(cx))
-            .children(tls)
-            .when_some(self.error, |form, error| {
-                form.child(
-                    Label::new(error.text())
-                        .id("conn-form-error")
-                        .text_color(danger),
-                )
-            })
+        form.when_some(self.error, |form, error| {
+            form.child(
+                Label::new(error.text())
+                    .id("conn-form-error")
+                    .text_color(danger),
+            )
+        })
     }
 }
 
@@ -862,15 +959,20 @@ pub fn open_connection_dialog(
                     ),
             )
             .on_ok(move |_, _, cx| {
-                let (input, driver, password) = {
+                let (input, driver, password, ssh_secret) = {
                     let form = form.read(cx);
-                    (form.input(cx), form.driver_id(), form.typed_password(cx))
+                    (
+                        form.input(cx),
+                        form.driver_id(),
+                        form.typed_password(cx),
+                        form.ssh.read(cx).typed_secret(cx),
+                    )
                 };
                 match build_profile(id, &driver, &input) {
                     Ok(profile) => {
                         let typed = TypedSecrets {
                             password: &password,
-                            ssh: "",
+                            ssh: &ssh_secret,
                         };
                         let original = form.read(cx).original.as_ref();
                         let secrets = secret_changes(original, &profile, &typed);
@@ -977,7 +1079,8 @@ impl Render for SecretPrompt {
         v_flex()
             .gap_2()
             .children(self.fields.iter().map(|(missing, state)| {
-                field(
+                wide_field(
+                    PROMPT_LABEL_WIDTH,
                     missing.kind.label(),
                     secret_field_id(missing.kind),
                     state,
