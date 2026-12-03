@@ -336,6 +336,58 @@ async fn non_ssh_server_is_unreachable() {
     assert!(matches!(failure, SshFailure::Unreachable(_)), "{failure:?}");
 }
 
+/// 인사를 보내지 않는 서버에 로그인하다 버리면 소켓이 남지 않는다. 남으면 SSH 서버가 로그인 시간 초과로 세어 이 PC의
+/// 주소를 막을 수 있다(OpenSSH `PerSourcePenalties`).
+#[tokio::test]
+async fn abandoned_login_closes_socket() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let login = tokio::spawn(open(config(port, password_auth(PASSWORD)), Vec::new()));
+    let (socket, _) = listener.accept().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    login.abort();
+
+    assert_fully_closed(socket).await;
+}
+
+/// SSH가 아닌 서버에서 실패한 로그인도 소켓을 남기지 않는다.
+#[tokio::test]
+async fn failed_handshake_closes_socket() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let login = tokio::spawn(open(config(port, password_auth(PASSWORD)), Vec::new()));
+    let (mut socket, _) = listener.accept().await.unwrap();
+
+    // 서버는 연결을 열어 둔다. 인사에 맞지 않는 글을 계속 받으면 로그인이 먼저 실패한다.
+    let line = [b'x'; 1024];
+    while !login.is_finished() {
+        let _ = socket.write_all(&line).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    expect_failure(login.await.unwrap());
+    assert_fully_closed(socket).await;
+}
+
+/// 상대가 두 방향을 모두 닫았는지. 보내는 쪽만 닫고 읽기를 쥐고 있으면 쓰기가 계속된다.
+async fn assert_fully_closed(mut socket: tokio::net::TcpStream) {
+    let closed = async {
+        let mut buf = [0; 1024];
+        while socket.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+        while socket.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("5초 안에 소켓이 닫혀야 한다");
+}
+
 #[tokio::test]
 async fn open_failures_are_told_apart() {
     let server = password_server().await;

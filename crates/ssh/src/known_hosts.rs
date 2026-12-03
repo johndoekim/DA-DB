@@ -46,13 +46,15 @@ pub(crate) fn known_keys<'a>(
     files
         .iter()
         .flat_map(|file| {
+            // Windows의 편집기가 파일 앞에 넣는 표시(BOM)는 첫 줄의 이름이 아니다.
             file.text
+                .trim_start_matches('\u{feff}')
                 .lines()
                 .zip(1..)
                 .map(move |(text, line)| (file, text, line))
         })
         .filter_map(|(file, text, line)| {
-            let entry: Entry = text.trim().parse().ok()?;
+            let entry: Entry = single_spaced(text).parse().ok()?;
             let usable = entry.marker().is_none() && matches_name(entry.host_patterns(), &name);
             usable.then(|| KnownKey {
                 file: &file.path,
@@ -61,6 +63,11 @@ pub(crate) fn known_keys<'a>(
             })
         })
         .collect()
+}
+
+/// 칸 사이를 공백 하나로 맞춘 줄. `ssh`는 탭과 여러 칸도 받지만 `Entry`는 공백 하나만 받는다.
+fn single_spaced(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `known_hosts`에 적는 이름. 기본 포트가 아니면 `[호스트]:포트`다. `ssh`처럼 소문자로 본다.
@@ -276,6 +283,31 @@ mod tests {
 
         for host in ["bastion", "a.example.com"] {
             assert_eq!(judge(&text, host, 22, ED25519), Verdict::New, "{host}");
+        }
+    }
+
+    /// `ssh`처럼 탭과 여러 칸으로 나눈 줄도 읽는다. 건너뛰면 바뀐 키를 처음 보는 키로 묻는다.
+    #[test]
+    fn any_whitespace_separates_fields() {
+        let tabbed = ED25519.replace(' ', "\t");
+        let cases = [
+            format!("bastion\t{tabbed}\n"),
+            format!("bastion  {ED25519}\n"),
+            format!("bastion {ED25519}\t내 서버 설명\n"),
+            format!("  bastion {ED25519}  \r\n"),
+            format!("\u{feff}bastion {ED25519}\n"),
+        ];
+        for text in cases {
+            assert_eq!(
+                judge(&text, "bastion", 22, ED25519),
+                Verdict::Trusted,
+                "{text:?}"
+            );
+            assert_eq!(
+                judge(&text, "bastion", 22, OTHER),
+                changed("known_hosts", 1),
+                "{text:?}"
+            );
         }
     }
 

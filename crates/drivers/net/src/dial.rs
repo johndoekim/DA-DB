@@ -7,12 +7,16 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use dadb_core::{BoxError, ConnectError, NetworkTarget, Route, SshFailure, Tunnel, TunnelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::tcp::{connect_tcp, open_tcp};
+
+/// SSH 서버가 DB에 닿기를 기다리는 시간. 드라이버의 연결 제한(10초)보다 짧아야 어디서 막혔는지 알릴 수 있다.
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(9);
 
 /// DB 서버와의 바이트 스트림.
 pub enum NetStream {
@@ -37,7 +41,8 @@ enum CancelTo {
     },
 }
 
-/// `target`의 길로 본 연결을 맺는다. 시간 제한은 부르는 쪽이 건다.
+/// `target`의 길로 본 연결을 맺는다. 시간 제한은 부르는 쪽이 건다. 터널은 여기서도 조금 짧게 제한한다. 방화벽이
+/// 패킷을 버리면 SSH 서버가 오래 답하지 않는데, 부르는 쪽은 그것이 어디서 막힌 것인지 모른다.
 ///
 /// # Errors
 ///
@@ -52,9 +57,14 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
             Ok((NetStream::Tcp(stream), CancelRoute(CancelTo::Address(addr))))
         }
         Route::Tunnel(tunnel) => {
-            let stream = tunnel
-                .connect(host, *port)
+            let stream = tokio::time::timeout(TUNNEL_TIMEOUT, tunnel.connect(host, *port))
                 .await
+                .unwrap_or_else(|_| {
+                    Err(SshFailure::TargetUnreachable {
+                        host: host.clone(),
+                        port: *port,
+                    })
+                })
                 .map_err(ConnectError::Ssh)?;
             let cancel = CancelTo::Tunnel {
                 tunnel: Arc::clone(tunnel),
@@ -128,6 +138,7 @@ impl AsyncWrite for NetStream {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use dadb_core::{
         ConnectError, NetworkTarget, Password, Route, SshFailure, TlsMode, Tunnel, TunnelStream,
@@ -142,6 +153,7 @@ mod tests {
     struct FakeTunnel {
         opened: Mutex<Vec<String>>,
         refuse: bool,
+        silent: bool,
     }
 
     impl FakeTunnel {
@@ -175,6 +187,9 @@ mod tests {
             host: &str,
             port: u16,
         ) -> Result<Box<dyn TunnelStream>, SshFailure> {
+            if self.silent {
+                std::future::pending::<()>().await;
+            }
             self.open("main", host, port)
         }
 
@@ -264,6 +279,30 @@ mod tests {
         );
     }
 
+    /// SSH 서버가 DB에 닿으려고 기다리기만 하면 시간 제한 뒤에 그 까닭으로 실패한다.
+    #[tokio::test(start_paused = true)]
+    async fn silent_tunnel_target_is_unreachable() {
+        let tunnel = Arc::new(FakeTunnel {
+            silent: true,
+            ..FakeTunnel::default()
+        });
+
+        let target = target("db.internal", 5432, Route::Tunnel(tunnel));
+        let err = tokio::time::timeout(Duration::from_secs(60), dial(&target))
+            .await
+            .expect("시간 제한이 있어야 한다")
+            .err()
+            .unwrap();
+
+        assert!(
+            matches!(
+                err,
+                ConnectError::Ssh(SshFailure::TargetUnreachable { port: 5432, .. })
+            ),
+            "{err:?}"
+        );
+    }
+
     /// 터널을 열지 않은 설정으로는 서버가 바로 닿는 곳에 있어도 연결하지 않는다.
     #[tokio::test]
     async fn unopened_tunnel_never_connects() {
@@ -276,7 +315,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(err, ConnectError::Ssh(_)), "{err:?}");
-        let waited = tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept());
+        let waited = tokio::time::timeout(Duration::from_millis(100), listener.accept());
         assert!(waited.await.is_err(), "연결이 오면 안 된다");
     }
 

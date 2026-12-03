@@ -216,8 +216,8 @@ async fn paused_channel_survives_server_keepalive() {
     .await;
 }
 
-/// 세션이 결과를 열어 두는 시간(5분)과 CIS 권고 수준의 생존 확인.
-#[tokio::test]
+/// 세션이 결과를 열어 두는 시간(5분)과 CIS 권고 수준의 생존 확인. 앱의 런타임처럼 작업 스레드 둘로 돌린다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "측정용: 5분이 걸린다. cargo test -p dadb-ssh --release --test openssh -- --ignored --nocapture"]
 async fn five_minutes_paused() {
     let slowest = pause_and_continue(

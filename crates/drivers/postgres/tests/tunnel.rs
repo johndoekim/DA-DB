@@ -16,8 +16,8 @@ use common::{
     wait_until,
 };
 use dadb_core::{
-    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, QueryError, Route,
-    SshFailure, TlsMode, Tunnel, Value,
+    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, NetworkTarget, Password,
+    QueryError, Route, SshFailure, Target, TlsMode, Tunnel, TunnelStream, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use ssh_server::{SshServer, password_auth};
@@ -30,6 +30,53 @@ const CANCEL_LIMIT: Duration = Duration::from_secs(1);
 const DB_HOST: &str = "db.internal";
 /// 다 받지 않고 멈추면 SSH 창과 버퍼를 모두 채우는 결과(약 2 GB).
 const BIG: &str = "SELECT g, repeat(md5(g::text), 30) FROM generate_series(1, 2000000) g";
+
+/// SSH 서버가 DB에 닿지 못하고 답도 없는 터널(방화벽이 패킷을 버린다).
+struct SilentTunnel;
+
+#[async_trait::async_trait]
+impl Tunnel for SilentTunnel {
+    async fn connect(&self, _: &str, _: u16) -> Result<Box<dyn TunnelStream>, SshFailure> {
+        std::future::pending().await
+    }
+
+    async fn connect_cancel(&self, _: &str, _: u16) -> Result<Box<dyn TunnelStream>, SshFailure> {
+        std::future::pending().await
+    }
+
+    fn lost(&self) -> Option<String> {
+        None
+    }
+}
+
+/// 그 경우 시간 초과가 아니라, SSH 서버에서 DB에 닿지 못했다고 알린다. 드라이버의 연결 제한보다 먼저 알아야 한다.
+#[tokio::test(start_paused = true)]
+async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
+    let config = ConnectionConfig {
+        target: Target::Network(NetworkTarget {
+            host: DB_HOST.into(),
+            port: 5432,
+            user: "u".into(),
+            password: Password::new("pw"),
+            database: String::new(),
+            tls: TlsMode::Disable,
+            route: Route::Tunnel(Arc::new(SilentTunnel)),
+        }),
+        access: AccessMode::ReadWrite,
+    };
+
+    let Err(err) = PostgresDriver.connect(&config).await else {
+        panic!("실패해야 한다");
+    };
+
+    assert!(
+        matches!(
+            &err,
+            ConnectError::Ssh(SshFailure::TargetUnreachable { host, port: 5432 }) if host == DB_HOST
+        ),
+        "{err:?}"
+    );
+}
 
 struct Tunneled {
     ssh: SshServer,

@@ -12,7 +12,7 @@ use russh::client::{
 use russh::keys::{
     Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
-use russh::{Channel, MethodKind, MethodSet, Preferred};
+use russh::{Channel, Limits, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -32,6 +32,8 @@ const OUTGOING_BYTES: usize = 16 << 20;
 /// 받아 둔 것을 담는 버퍼의 상한. 우리가 알린 채널 창(2 MiB)과 그 밖의 패킷을 담는다. 서버는 창보다 많이 보내지
 /// 못하므로 멈춘 동안에도 다 차지 않는다.
 const INCOMING_BYTES: usize = 4 << 20;
+/// 세션이 끝난 뒤 서버가 닫기를 기다리는 시간. 그 뒤에는 우리가 소켓을 놓는다.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) type Session = client::Handle<SshClient>;
 
@@ -64,15 +66,6 @@ impl Login {
         // 실패해도 느려질 뿐이다.
         let _ = socket.set_nodelay(true);
         let algorithms = host_key_algorithms(&known_keys(&self.known_hosts, host, *port));
-        let config = client::Config {
-            preferred: Preferred {
-                key: Cow::Owned(algorithms),
-                ..Preferred::DEFAULT
-            },
-            keepalive_interval: Some(KEEPALIVE_INTERVAL),
-            keepalive_max: KEEPALIVE_MAX,
-            ..client::Config::default()
-        };
         let logged_in = Arc::new(AtomicBool::new(false));
         let client = SshClient {
             host: host.clone(),
@@ -81,9 +74,10 @@ impl Login {
             link: Arc::clone(&self.link),
             logged_in: Arc::clone(&logged_in),
         };
-        let mut session = client::connect_stream(Arc::new(config), buffered(socket), client)
-            .await
-            .map_err(handshake_failure)?;
+        let mut session =
+            client::connect_stream(client_config(algorithms), buffered(socket), client)
+                .await
+                .map_err(handshake_failure)?;
         self.authenticate(&mut session).await?;
         logged_in.store(true, Ordering::SeqCst);
         Ok(session)
@@ -116,6 +110,25 @@ impl Login {
     }
 }
 
+/// `algorithms`는 서버에 요구할 호스트 키 종류다.
+fn client_config(algorithms: Vec<Algorithm>) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        preferred: Preferred {
+            key: Cow::Owned(algorithms),
+            ..Preferred::DEFAULT
+        },
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
+        // 시간만으로는 키를 다시 교환하지 않는다(OpenSSH의 기본값과 같다). 교환하는 동안 생존 신호가 나가지 않아, 다
+        // 받지 않은 결과를 열어 둔 때와 겹치면 서버가 끊는다. 양으로 하는 교환과 서버가 시작하는 교환은 그대로다.
+        limits: Limits {
+            rekey_time_limit: Duration::MAX,
+            ..Limits::default()
+        },
+        ..client::Config::default()
+    })
+}
+
 /// 어느 방향도 막히지 않는 소켓. 방향마다 작업 하나가 버퍼와 소켓 사이를 옮긴다. 양은 SSH 창이 막으므로 버퍼가
 /// 끝없이 커지지 않는다.
 ///
@@ -123,20 +136,26 @@ impl Login {
 ///   기다리다 멈춘다.
 /// - 받는 쪽: 다 받지 않은 결과를 열어 두면 세션이 멈춰 소켓을 읽지 않는다. 그 방향이 막히면 중간의 포트 포워딩이
 ///   반대 방향(생존 신호)까지 붙잡는 일이 있다(Docker Desktop에서 확인). 소켓을 늘 비워 막지 않는다.
+///
+/// 로그인하다 버려도 소켓이 남지 않아야 한다. 남으면 SSH 서버가 로그인 시간 초과로 세어 이 PC의 주소를 막을 수
+/// 있다(OpenSSH `PerSourcePenalties`). 그래서 방향마다 `duplex`를 쓴다. `simplex`는 한쪽을 버려도 다른 쪽이 모른다.
 fn buffered(socket: TcpStream) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static {
     let (mut from_server, mut to_server) = socket.into_split();
-    let (mut outgoing, session_write) = tokio::io::simplex(OUTGOING_BYTES);
-    let (session_read, mut incoming) = tokio::io::simplex(INCOMING_BYTES);
-    tokio::spawn(async move {
-        // 소켓이 끊기면 세션의 쓰기도 실패한다(받는 쪽이 버려진다).
-        if tokio::io::copy(&mut outgoing, &mut to_server).await.is_ok() {
-            let _ = to_server.shutdown().await;
-        }
-    });
-    tokio::spawn(async move {
-        // 세션이 먼저 끝나면 쓰기가 실패해 소켓을 놓는다. 소켓이 끊기면 세션이 끝을 읽는다.
+    let (session_write, mut outgoing) = tokio::io::duplex(OUTGOING_BYTES);
+    let (session_read, mut incoming) = tokio::io::duplex(INCOMING_BYTES);
+    let receiving = tokio::spawn(async move {
+        // 소켓이 끊기면 여기서 `incoming`이 버려져 세션이 끝을 읽는다.
         let _ = tokio::io::copy(&mut from_server, &mut incoming).await;
-        let _ = incoming.shutdown().await;
+    })
+    .abort_handle();
+    tokio::spawn(async move {
+        // 세션이 끝나거나 버려지면 `outgoing`이 끝난다. 소켓에 쓰지 못하면 여기서 버려져 세션의 쓰기도 실패한다.
+        let _ = tokio::io::copy(&mut outgoing, &mut to_server).await;
+        let _ = to_server.shutdown().await;
+        drop(outgoing);
+        // 서버가 닫지 않아도 소켓을 놓는다. 서버가 남긴 말(끊은 까닭)은 그동안 읽힌다.
+        tokio::time::sleep(CLOSE_WAIT).await;
+        receiving.abort();
     });
     tokio::io::join(session_read, session_write)
 }
@@ -436,5 +455,26 @@ impl client::Handler for SshClient {
         _: &mut client::Session,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::client_config;
+
+    /// 키를 다시 교환하는 동안에는 생존 신호가 나가지 않는다. 다 받지 않은 결과를 열어 둔 때와 겹치면 서버가 끊는다.
+    /// 보내고 받은 양으로 하는 교환은 암호의 안전에 필요하므로 그대로 둔다.
+    #[test]
+    fn time_alone_does_not_start_key_exchange() {
+        let limits = &client_config(Vec::new()).limits;
+
+        assert!(
+            limits.rekey_time_limit > Duration::from_hours(365 * 24),
+            "{limits:?}"
+        );
+        assert!(limits.rekey_write_limit <= 1 << 30, "{limits:?}");
+        assert!(limits.rekey_read_limit <= 1 << 30, "{limits:?}");
     }
 }
