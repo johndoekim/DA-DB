@@ -9,7 +9,7 @@
 | 구현계획서 | [task_29_impl.md](../plans/task_29_impl.md) |
 | 단계 보고서 | [1](../working/task_29_stage1.md), [2](../working/task_29_stage2.md), [3](../working/task_29_stage3.md), [4](../working/task_29_stage4.md), [5](../working/task_29_stage5.md), [6](../working/task_29_stage6.md) |
 | 작성일 | 2026-12-03 |
-| 승인 | 작업지시자 지시 "승인 후 추천대로 쭉 진행"(2026-12-03)에 따라 G1~G4(push와 PR 생성 포함)를 멈추지 않고 진행(작업 절차 1절 예외). G5(머지)는 따로 승인받는다 |
+| 승인 | 작업지시자 지시 "승인 후 추천대로 쭉 진행"(2026-12-03)에 따라 G1~G4(push와 PR 생성 포함)를 멈추지 않고 진행(작업 절차 1절 예외). G5(머지) 승인 2026-12-04: "머지해줘" |
 
 ## 1. 결과 요약
 
