@@ -6,6 +6,7 @@
 //! 바이트 단위로 읽지만 ASCII 문자에서만 자르므로 토큰 범위는 늘 UTF-8 글자 경계에 있다.
 
 mod mysql;
+mod sqlite;
 
 use std::ops::Range;
 
@@ -16,10 +17,10 @@ use super::SqlDialect;
 pub(crate) enum TokenKind {
     /// 키워드나 따옴표 없는 식별자.
     Word,
-    /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``.
+    /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``, SQLite 방언은 `"…"`, `` `…` ``, `[…]`.
     QuotedIdent,
-    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`. `body`는 따옴표 안쪽
-    /// 범위다.
+    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`.
+    /// `body`는 따옴표 안쪽 범위다.
     Str {
         body: Range<usize>,
     },
@@ -76,6 +77,7 @@ pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
         }
         .run(),
         SqlDialect::MySql => mysql::lex_mysql(sql),
+        SqlDialect::Sqlite => sqlite::lex_sqlite(sql),
     }
 }
 

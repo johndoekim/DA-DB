@@ -8,7 +8,7 @@ mod keywords;
 use std::borrow::Cow;
 
 use crate::sql_check::SqlDialect;
-use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS};
+use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED};
 
 /// `SELECT` 미리 보기가 가져오는 행 수.
 pub const PREVIEW_ROWS: u32 = 200;
@@ -22,6 +22,8 @@ pub const PREVIEW_ROWS: u32 = 200;
 /// MySQL 규칙: 영문자나 `_`로 시작하고 영문자·숫자·`_`·`$`로만 되어 있으며 예약어가 아니면 그대로 쓴다.
 /// MySQL 서버는 따옴표 없는 이름을 소문자로 바꾸지 않으므로 대문자도 그대로다. 아니면 백틱으로 감싸고 안의 백틱은
 /// 둘로 쓴다. 빈 이름은 ``` `` ```다.
+///
+/// SQLite 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 `"`로 감싼다.
 #[must_use]
 pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
     match dialect {
@@ -29,17 +31,28 @@ pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
             if is_bare_postgres(name) {
                 Cow::Borrowed(name)
             } else {
-                Cow::Owned(format!("\"{}\"", name.replace('"', "\"\"")))
+                Cow::Owned(double_quoted(name))
+            }
+        }
+        SqlDialect::Sqlite => {
+            if is_bare_any_case(name, SQLITE_RESERVED) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(double_quoted(name))
             }
         }
         SqlDialect::MySql => {
-            if is_bare_mysql(name) {
+            if is_bare_any_case(name, MYSQL_RESERVED) {
                 Cow::Borrowed(name)
             } else {
                 Cow::Owned(format!("`{}`", name.replace('`', "``")))
             }
         }
     }
+}
+
+fn double_quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// `스키마.이름`. 둘 다 [`quote_identifier`]를 거친다.
@@ -56,7 +69,7 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Postgres | SqlDialect::MySql => format!(
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => format!(
             "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
             qualified_name(schema, relation, dialect)
         ),
@@ -74,15 +87,16 @@ fn is_bare_postgres(name: &str) -> bool {
         && QUOTED_KEYWORDS.binary_search(&name).is_err()
 }
 
-/// 따옴표 없이 써도 같은 이름으로 읽히는지(MySQL).
-fn is_bare_mysql(name: &str) -> bool {
+/// 따옴표 없이 써도 같은 이름으로 읽히는지(따옴표 없는 이름의 대소문자를 바꾸지 않는 DB). `reserved`는 소문자이고
+/// 정렬되어 있다.
+fn is_bare_any_case(name: &str, reserved: &[&str]) -> bool {
     let mut bytes = name.bytes();
     let starts_well = bytes
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_');
     starts_well
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        && MYSQL_RESERVED
+        && reserved
             .binary_search(&name.to_ascii_lowercase().as_str())
             .is_err()
 }
@@ -93,6 +107,7 @@ pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
     match dialect {
         SqlDialect::Postgres => QUOTED_KEYWORDS.binary_search(&word).is_ok(),
         SqlDialect::MySql => MYSQL_RESERVED.binary_search(&word).is_ok(),
+        SqlDialect::Sqlite => SQLITE_RESERVED.binary_search(&word).is_ok(),
     }
 }
 
@@ -220,5 +235,52 @@ mod tests {
         for word in ["users", "name", "status"] {
             assert!(MYSQL_RESERVED.binary_search(&word).is_err(), "{word}");
         }
+    }
+
+    const LITE: SqlDialect = SqlDialect::Sqlite;
+
+    #[test]
+    fn sqlite_quote_identifier() {
+        let cases = [
+            ("users", "users"),
+            ("Users", "Users"),
+            ("a$1", "a$1"),
+            ("key", "key"),
+            ("order", "\"order\""),
+            ("Left", "\"Left\""),
+            ("a\"b", "\"a\"\"b\""),
+            ("a]b", "\"a]b\""),
+            ("한글", "\"한글\""),
+            ("1a", "\"1a\""),
+            ("", "\"\""),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, LITE), expected, "{name}");
+        }
+        assert!(matches!(quote_identifier("users", LITE), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn sqlite_preview_select() {
+        assert_eq!(
+            preview_select("main", "order", LITE),
+            "SELECT * FROM main.\"order\" LIMIT 200;"
+        );
+    }
+
+    #[test]
+    fn sqlite_reserved_list_is_sorted_lowercase() {
+        use super::keywords::SQLITE_RESERVED;
+
+        assert!(
+            SQLITE_RESERVED.windows(2).all(|pair| pair[0] < pair[1]),
+            "정렬되어 있고 겹치지 않아야 한다"
+        );
+        assert!(
+            SQLITE_RESERVED
+                .iter()
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+            "소문자와 _만 있어야 한다"
+        );
     }
 }
