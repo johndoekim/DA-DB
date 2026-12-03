@@ -26,6 +26,8 @@
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
 //! 연결한 것으로 본다. `FakeState.connection_limit`를 두면 맺는 중인 연결까지 세어 넘는 연결을 거절하고(53300),
 //! `hold_catalog_connect`를 켜면 트리 연결이 `connect_release`를 받을 때까지 기다린다.
+//! 길이 터널이면 실제 드라이버처럼 그 터널의 본 연결을 하나 연다. 터널을 열지 않은 설정(`Route::Unopened`)은
+//! 거절한다.
 //! [`FakeDriver::with_form`]으로 이름과 모양을 바꿀 수 있다. 파일 모양이면 경로만 받아 `Transport::Local`로
 //! 연결하고, 모양이 다른 연결 설정은 `UnsupportedTarget`으로 거절한다.
 //!
@@ -48,8 +50,8 @@ use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
     ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution,
     NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
-    ResultStream, SchemaInfo, ServerError, SqlDialect, Target, TargetForm, Time, TimestampTz,
-    TlsFailure, TlsMode, Transport, Value,
+    ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time,
+    TimestampTz, TlsFailure, TlsMode, Transport, Value,
 };
 use tokio::sync::Notify;
 
@@ -316,6 +318,18 @@ impl Driver for FakeDriver {
             .last_access
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
+        match &target.route {
+            Route::Direct => {}
+            Route::Tunnel(tunnel) => {
+                tunnel
+                    .connect(&target.host, target.port)
+                    .await
+                    .map_err(ConnectError::Ssh)?;
+            }
+            Route::Unopened => {
+                return Err(ConnectError::Ssh(SshFailure::Other("unopened".into())));
+            }
+        }
         if target.host == "unreachable" {
             return Err(ConnectError::Unreachable("fake unreachable".into()));
         }
@@ -793,7 +807,7 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
-        QueryError, RelationKind, Target, TlsMode,
+        QueryError, RelationKind, Route, Target, TlsMode,
     };
 
     use super::FakeDriver;
@@ -807,6 +821,7 @@ mod tests {
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         }

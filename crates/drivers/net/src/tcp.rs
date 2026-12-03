@@ -14,7 +14,7 @@ use tokio::net::{TcpSocket, TcpStream};
 /// # Errors
 ///
 /// 주소를 찾지 못했거나 모든 주소에 연결하지 못하면 마지막 I/O 에러.
-pub async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream, SocketAddr)> {
+pub(crate) async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream, SocketAddr)> {
     let mut last = None;
     for addr in tokio::net::lookup_host((host, port)).await? {
         match open_tcp(addr).await {
@@ -32,7 +32,7 @@ pub async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream, Socket
 /// # Errors
 ///
 /// 소켓을 만들거나 연결하지 못하면 I/O 에러.
-pub async fn open_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
+pub(crate) async fn open_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {

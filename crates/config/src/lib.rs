@@ -1,13 +1,15 @@
 //! DA-DB의 설정 파일과 비밀값.
 //!
 //! 저장된 연결 목록(`connections.toml`)을 읽고 쓰고, 연결 입력값을 검증한다. 비밀번호는 이 파일에
-//! 두지 않는다. 화면(`dadb-app`)은 파일과 키체인을 이 크레이트를 통해서만 다룬다.
+//! 두지 않는다. SSH 호스트 키는 같은 폴더의 `known_hosts`에 둔다. 화면(`dadb-app`)은 파일과 키체인을 이 크레이트를 통해서만 다룬다.
 
 #![warn(missing_docs)]
 
 mod file;
 mod keychain;
+mod known_hosts;
 mod profile;
+mod ssh;
 
 pub use file::{
     CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
@@ -15,9 +17,13 @@ pub use file::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::InjectedFailure;
-pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError};
+pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
+pub use known_hosts::{
+    KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
+};
 pub use profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
-    ProfileInput, ProfileTarget, SecretChange, TlsKind, build_profile, connection_label,
-    secret_change,
+    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedSecrets, build_profile,
+    connection_label, secret_change, secret_changes,
 };
+pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};

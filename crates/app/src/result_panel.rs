@@ -1749,7 +1749,9 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Target, TlsMode};
+        use dadb_core::{
+            AccessMode, ConnectionConfig, NetworkTarget, Password, Route, Target, TlsMode,
+        };
 
         use crate::fake_driver::FakeDriver;
         use crate::query_state::{CHUNK, EARLIER_TABS, QueryState};
@@ -1766,6 +1768,7 @@ mod tests {
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         };

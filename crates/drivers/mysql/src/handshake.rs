@@ -10,10 +10,10 @@
 //! 막으려면 "필수" 이상을 쓴다(Task #27 수행계획서 3.4절).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use dadb_core::{AuthFailure, ConnectError, NetworkTarget, TlsFailure, TlsMode, Transport};
+use dadb_core::{AuthFailure, ConnectError, NetworkTarget, Route, TlsFailure, TlsMode, Transport};
+use dadb_driver_net::{CancelRoute, NetStream};
 use mysql_common::constants::CapabilityFlags;
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{
@@ -21,7 +21,6 @@ use mysql_common::packets::{
 };
 use mysql_common::proto::MySerialize as _;
 use rustls::pki_types::ServerName;
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::PROGRAM_NAME;
@@ -66,32 +65,29 @@ pub(crate) struct Established {
         )
     )]
     pub auth: AuthPath,
-    /// 연결한 주소. 취소 연결을 같은 주소로 맺는다.
-    pub addr: SocketAddr,
 }
 
-/// 호스트에 TCP로 연결하고 인증까지 마친다. 시간 제한은 부르는 쪽이 건다.
+/// 서버에 연결하고 인증까지 마친다. 같은 길로 취소 연결을 여는 손잡이를 함께 준다. 시간 제한은 부르는 쪽이 건다.
 ///
-/// `/`로 시작하는 호스트(유닉스 소켓)는 받지 않는다. 이 드라이버는 TCP만 쓴다.
-pub(crate) async fn establish(config: &NetworkTarget) -> Result<Established, ConnectError> {
-    if config.host.starts_with('/') {
+/// `/`로 시작하는 호스트(유닉스 소켓)는 바로 연결할 때 받지 않는다. 이 드라이버는 TCP만 쓴다.
+pub(crate) async fn establish(
+    config: &NetworkTarget,
+) -> Result<(Established, CancelRoute), ConnectError> {
+    if matches!(config.route, Route::Direct) && config.host.starts_with('/') {
         return Err(unreachable(
             "MySQL 드라이버는 소켓 경로를 쓰지 않는다(TCP 호스트를 넣는다)",
         ));
     }
-    let (tcp, addr) = dadb_driver_net::connect_tcp(&config.host, config.port)
-        .await
-        .map_err(unreachable)?;
-    handshake(tcp, addr, config).await
+    let (stream, cancel) = dadb_driver_net::dial(config).await?;
+    Ok((handshake(stream, config).await?, cancel))
 }
 
-/// 이미 맺은 TCP 연결로 인사와 인증을 한다.
+/// 이미 맺은 연결로 인사와 인증을 한다.
 pub(crate) async fn handshake(
-    tcp: TcpStream,
-    addr: SocketAddr,
+    stream: NetStream,
     config: &NetworkTarget,
 ) -> Result<Established, ConnectError> {
-    let mut packets = Packets::new(Stream::Plain(tcp));
+    let mut packets = Packets::new(Stream::Plain(stream));
     let greeting = packets.read().await.map_err(unreachable)?;
     if greeting.first() == Some(&0xFF) {
         return Err(ConnectError::Rejected(server_error(
@@ -156,7 +152,6 @@ pub(crate) async fn handshake(
             Transport::Plain
         },
         auth,
-        addr,
     })
 }
 
@@ -171,14 +166,14 @@ async fn start_tls(
     SslRequest::new(capabilities, MAX_PACKET, UTF8MB4_GENERAL_CI).serialize(&mut request);
     packets.write(&request).await.map_err(unreachable)?;
     let (stream, seq) = packets.into_parts().map_err(unreachable)?;
-    let Stream::Plain(tcp) = stream else {
+    let Stream::Plain(plain) = stream else {
         return Err(unreachable("이미 TLS인 연결이다"));
     };
     let tls_config = dadb_driver_net::client_config(&config.tls).map_err(tls_failed)?;
     let server_name = ServerName::try_from(config.host.clone())
         .map_err(|err| tls_failed(dadb_driver_net::other_failure(err, &config.tls)))?;
     let stream = TlsConnector::from(Arc::new(tls_config))
-        .connect(server_name, tcp)
+        .connect(server_name, plain)
         .await
         .map_err(|err| tls_failed(tls_failure(&err, &config.host, &config.tls)))?;
     Ok(Packets::with_seq(Stream::Tls(Box::new(stream)), seq))

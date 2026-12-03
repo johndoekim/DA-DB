@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, FixedOffset, QueryError, Value};
+use dadb_core::{ChunkLimit, FixedOffset, QueryError, SshFailure, Value};
 
 use crate::session::{RunId, SessionEvent};
 
@@ -647,7 +647,11 @@ impl QueryState {
 pub fn query_error_text(err: &QueryError) -> String {
     match err {
         QueryError::Server(server) => server.to_string(),
-        QueryError::ConnectionLost(_) => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+        // 터널이 끊긴 것이면 그 까닭을 보인다(`tunnel::explain_lost`가 바꿔 담는다).
+        QueryError::ConnectionLost(cause) => match cause.downcast_ref::<SshFailure>() {
+            Some(lost) => format!("{lost}. 다시 연결한다"),
+            None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+        },
         QueryError::ParametersUnsupported { .. } => {
             "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다".to_owned()
         }
@@ -721,7 +725,9 @@ fn group_digits(digits: &str) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use dadb_core::{ColumnInfo, ColumnKind, QueryError, ResultChunk, ServerError, Value};
+    use dadb_core::{
+        ColumnInfo, ColumnKind, QueryError, ResultChunk, ServerError, SshFailure, Value,
+    };
 
     use super::{QueryState, line_col, query_error_text, with_commas};
     use crate::session::{RunId, SessionEvent};
@@ -1049,6 +1055,11 @@ mod tests {
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost("x".into())),
             "연결이 끊겼습니다. 다시 연결한다"
+        );
+        let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
+        assert_eq!(
+            query_error_text(&QueryError::ConnectionLost(Box::new(lost))),
+            "SSH 터널이 끊겼다: 응답이 없다. 다시 연결한다"
         );
         assert_eq!(
             query_error_text(&QueryError::Unexpected("x".into())),

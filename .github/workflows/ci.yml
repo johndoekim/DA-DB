@@ -33,6 +33,13 @@ jobs:
           # 빌드 스크립트와 테스트가 git 설정에 남은 토큰 옆에서 돌지 않게 한다.
           persist-credentials: false
 
+      # 러너의 디스크 여유가 빌드 결과와 DB 이미지로 다 찬 일이 있다(#29, 캐시를 저장하다 실패). 쓰지 않는 SDK를 지운다.
+      - name: 디스크 비우기
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android
+          df -h /
+
       - name: GPUI가 Linux에서 쓰는 시스템 패키지
         run: |
           sudo apt-get update
@@ -53,3 +60,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: 남은 디스크
+        if: always()
+        run: df -h /

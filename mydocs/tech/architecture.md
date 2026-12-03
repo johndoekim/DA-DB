@@ -13,12 +13,13 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 
 ```
 crates/
-  app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
-  core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait
-  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, 연결 입력값 검증
+  app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, ssh, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
+  core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait, Tunnel trait
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증
+  ssh/          # dadb-ssh. SSH 터널(#29). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
     registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
-    net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 TCP 연결과 TLS 설정·인증서 실패 분류(#27)
+    net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 연결 맺기(TCP, SSH 터널)와 TLS 설정·인증서 실패 분류(#27, #29)
     postgres/   # dadb-driver-postgres
     mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
     sqlite/     # dadb-driver-sqlite. SQLite 파일(#28)
@@ -99,9 +100,10 @@ pub trait CancelHandle: Send + Sync {
 ```rust
 pub struct ConnectionConfig { pub target: Target, pub access: AccessMode }  // 접근 방식(#20)
 pub enum Target {
-    Network(NetworkTarget),  // host, port, user, password, database, tls
+    Network(NetworkTarget),  // host, port, user, password, database, tls, route
     File(FileTarget),        // path
 }
+pub enum Route { Direct, Tunnel(Arc<dyn Tunnel>), Unopened }  // DB까지 가는 길(#29, 아래 "SSH 터널")
 pub enum TargetForm { Network(NetworkDefaults), File }   // 드라이버가 받는 모양
 pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database: &'static str }
 ```
@@ -162,6 +164,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
                ◀── 이벤트 채널(CatalogEvent) ──┘
 ```
 
+- **SSH 터널**(#29): 연결에 SSH 설정이 있으면 `session::open`이 터널을 먼저 연다. 에디터 연결과 두 번째 SSH 로그인을 함께 하고 둘 다 되어야 연결됨이다. 취소는 두 번째 로그인이 맺는 세션으로 가기 때문이다. 터널이 끊기면 세션과 트리 작업이 연결 끊김의 원인을 터널의 까닭(`Tunnel::lost`)으로 바꿔 보낸다(`app/src/tunnel.rs`의 `explain_lost`). 자세한 것은 아래 "SSH 터널" 절에 있다.
 - **연결 둘**(#24): 연결할 때 에디터 연결과 스키마 트리 전용 연결을 맺는다(`session::open`). 에디터 연결은 실행 중인 쿼리나 다 받지 않은 결과(최대 5분)가 빌리고 있을 수 있어, 그동안에도 트리를 펼치려면 연결이 따로 있어야 한다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.4절, 4.1절에 있다.
   - **차례로 맺는다.** 에디터 연결을 맺으면 바로 연결됨이고(연결 시간은 #24 전과 같은 연결 하나), 트리 연결은 그 뒤 따로 맺는다(`Opened::catalog`, `CatalogConnect`). 맺는 동안 트리 자리는 `불러오는 중…`이다. 처음에는 둘을 동시에 맺었으나, 서버 연결 한도에 자리가 하나 남았을 때 에디터 연결이 거절될 수 있어 바꿨다. PostgreSQL의 역할 한도(`CONNECTION LIMIT`)는 맺는 중인 연결까지 세어, 한도 1에서 3회 중 1회는 에디터 연결이 졌다(#24 6단계, 작업지시자 결정).
   - 두 연결은 같은 설정(TLS, 읽기 전용, 시간 제한)이다. 비밀번호는 한 번만 받고 트리 연결을 맺은 뒤(에디터 연결이 실패하면 그때) 설정과 함께 버린다.
@@ -330,7 +333,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 ```toml
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-version = 4
+version = 5
 
 [[connections]]
 id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
@@ -346,6 +349,14 @@ tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드�
 access = "read-only"         # read-write, read-only(#20)
 tag = "production"           # none, production(#20)
 
+[connections.ssh]              # SSH 터널(#29). 있으면 터널로 연결하고 host, port는 SSH 서버에서 본 주소다
+host = "bastion.example.com"
+port = 22
+user = "dev"
+auth = "key"                   # password, key
+key_file = 'C:\Users\me\.ssh\id_ed25519'  # auth = "key"에서만, 그때는 반드시
+secret = "keychain"            # SSH 비밀번호나 키 암호를 두는 곳: keychain, ask
+
 [[connections]]                # 파일 DB 항목(#27). 네트워크 칸 없이 path만 둔다
 id = "1764000000000000001"
 name = "로컬 파일"
@@ -358,6 +369,7 @@ tag = "none"
 - **형식 2**(#19): `tls`는 반드시 있어야 한다(빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 평문이 된다). `tls_ca_file`은 검증 모드에서만 받는다(libpq는 `require`에 루트 인증서가 있으면 CA를 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다). 형식 1 파일은 연결마다 `tls = "disable"`을 넣어 읽고 다음 저장 때 형식 2로 쓴다. 형식을 올리면서 연결 동작이 바뀌지 않게 하려는 것이다.
 - **형식 3**(#20): `access`와 `tag`는 반드시 있어야 한다. 빠진 칸을 기본값으로 채우면 손으로 고친 파일이 조용히 쓰기 가능이 된다. 형식 2 파일은 연결마다 `access = "read-write"`, `tag = "none"`을 넣어 읽고(형식 1은 1 → 2 → 3), 다음 저장 때 형식 3으로 쓴다. 형식 2에 이 칸이 이미 있으면 읽지 않는다.
 - **형식 4**(#27): 항목은 네트워크 항목(`host`, `port`, `user`, `database`, `password`, `tls`, `tls_ca_file`)이거나 파일 항목(`path`)이다. 둘을 섞은 항목과 네트워크 칸이 빠진 네트워크 항목은 읽지 않는다. 형식 3 파일은 모든 항목을 네트워크 항목으로 읽고 다음 저장 때 형식 4로 쓴다. 연결 행의 대상은 네트워크면 `사용자@호스트:포트/DB`(DB가 비면 `/DB`를 붙이지 않는다), 파일이면 경로다.
+- **형식 5**(#29): 네트워크 항목에 `ssh` 표를 둘 수 있다. 파일 항목, 소켓 경로(`host = "/…"`)와 함께 쓴 항목, 형식 4 이하에 있는 `ssh`는 읽지 않는다. 터널을 무시하고 바로 연결하는 일을 막으려는 것이다. 형식 4 파일은 모두 터널 없이 읽고 다음 저장 때 형식 5로 쓴다.
 - **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 `access`)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
@@ -365,7 +377,7 @@ tag = "none"
 - 측정 스크립트의 예시 파일(`scripts/fixtures/measure_connections.toml`)은 `dadb-config` 테스트가 지금 형식으로 읽는지 확인한다. 형식 버전을 올리면 이 파일도 고친다.
 
 **키체인**: `keyring-core`와 OS별 저장소 크레이트를 직접 쓴다. 저장소를 주입받아 테스트는 메모리 키체인(`test-support` 기능)을 쓴다.
-- 항목: 서비스 `DA-DB`, 사용자 `connection/{id}/password`. Windows 자격 증명 관리자에는 `connection/{id}/password.DA-DB`로 보인다. 다른 비밀값(SSH 등)도 `connection/{id}/...`로 같은 규칙을 따른다.
+- 항목: 서비스 `DA-DB`, 사용자 `connection/{id}/{종류}`. 종류는 `password`(DB), `ssh-password`, `ssh-passphrase`(SSH 키 암호)다(`SecretKind`, #29). Windows 자격 증명 관리자에는 `connection/{id}/password.DA-DB`처럼 보인다. 쓰지 않게 된 종류(인증 방식을 바꿈, 터널을 끔, 연결을 지움)의 항목은 지운다(`secret_changes`).
 - Windows는 보관 범위를 `Local`(이 PC에만)로 쓴다. macOS·Linux 저장소는 아직 없어서 그 OS에서는 "연결할 때 묻기"만 쓴다.
 - 저장소는 처음 쓸 때 만든다(앱을 띄울 때 만들지 않는다).
 - 키체인 에러는 비밀값 없는 `KeychainError`로 바꾼다. `keyring-core`의 `BadEncoding`처럼 읽은 바이트를 담은 에러는 그 바이트를 버린다.
@@ -376,13 +388,14 @@ tag = "none"
 **연결 흐름**
 
 ```
-목록에서 연결 ─▶ 드라이버 찾기 ──▶ 비밀번호 얻기 ──────────────────▶ 지금 연결을 닫음 ─▶ session::connect
+목록에서 연결 ─▶ 드라이버 찾기 ──▶ 비밀값 얻기 ────────────────────▶ 지금 연결을 닫음 ─▶ session::connect
                  (없거나 모양이     keychain: 키체인에서 읽기(dadb-io)     (실행 중이면 취소)
                   다르면 멈춤)        └ 항목 없음, 읽기 실패 ─┐                ▲
-                                    ask ──────────────────────┴▶ 비밀번호 묻기 대화상자
+                                    ask ──────────────────────┴▶ 비밀값 묻기 대화상자
                                     파일 대상: 얻지 않음 ──────────────────────┘ └ 취소 ─▶ 아무것도 바꾸지 않음
 ```
 
+- **비밀값 여럿**(#29): 터널을 쓰는 연결은 DB 비밀번호와 SSH 비밀값(비밀번호나 키 암호)이 필요하다. 키체인에 둔 것을 한 번에 읽고, 없는 것과 "묻기"인 것만 대화상자 하나에서 묻는다.
 - **모양 불일치**(#27): 손으로 고친 파일에서 프로필 모양이 드라이버 모양과 다르면 연결 버튼을 끄고 연결 행에 `연결 설정이 드라이버와 맞지 않는다: {driver}`를 보인다. 이 빌드에 없는 드라이버(`이 빌드에 없는 드라이버: {driver}`)와 같은 자리다. 연결 행 둘째 줄은 `{Driver::name} · {연결 대상}`이다.
 - **DB 고르기**(#27): 새 연결 대화상자 맨 위의 DB 칸에서 드라이버를 고른다(처음 값은 목록의 첫 드라이버). 드라이버 모양대로 칸을 그린다. 네트워크는 호스트·포트·사용자·비밀번호·DB 이름·TLS·CA 파일, 파일은 경로와 찾아보기다. 운영 DB·읽기 전용은 두 모양에 같다. DB를 바꾸면 포트·사용자·DB 이름 칸 가운데 앞 드라이버의 기본값 그대로인 칸만 새 기본값으로 바꾸고, 사용자가 고친 값과 다른 모양에서 친 값은 대화상자를 닫을 때까지 남는다. 편집 대화상자의 DB 칸은 드라이버 이름만 보인다(바꿀 수 없다).
 
@@ -392,6 +405,29 @@ tag = "none"
 - 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 연결된 항목을 지우면 먼저 연결을 끊는다.
 - 측정 모드 연결(`DADB_PROBE_CONNECT`, TLS 모드는 `DADB_PROBE_TLS`)은 목록과 키체인을 거치지 않는다.
 - 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
+
+## SSH 터널
+
+#29에서 정했다. 정한 이유와 검토한 안은 [Task #29 수행계획서](../plans/task_29.md) 3절과 4절에 있다.
+
+```
+에디터 DB 연결 ─▶ SSH 채널(direct-tcpip) ─▶ SSH 세션 1(데이터) ─┐
+트리 DB 연결, 두 연결의 취소 ─▶ SSH 채널 ─▶ SSH 세션 2(제어) ───┴▶ SSH 서버 ─▶ DB
+```
+
+- **드라이버가 보는 것**: core의 `Tunnel` trait과 바이트 스트림(`TunnelStream`)이다. `dadb-driver-net`의 `dial(target)`이 길(`Route`)에 따라 TCP나 터널로 연결하고, 같은 길로 취소 연결을 여는 `CancelRoute`를 함께 준다. 바로 갈 때의 취소는 본 연결이 붙은 주소로 간다(이름을 다시 찾지 않는다).
+- **터널을 쓰는 연결은 터널 없이 연결하지 않는다.** 프로필이 만든 설정은 `Route::Unopened`로 시작하고, app이 터널을 열어 길을 바꾸지 않으면 드라이버가 거절한다. 호스트가 `/…`여도 이 PC의 소켓으로 가지 않는다.
+- **로컬 포트를 열지 않는다.** 그래서 DB 호스트 이름으로 TLS를 검증한다("인증서 검증(전체)"가 된다). DB 호스트와 이름 찾기는 SSH 서버 기준이다.
+- **SSH 세션이 둘인 까닭**: `russh`는 받은 데이터를 앱이 가져가기 전에 SSH 창을 다시 채운다. 다 받지 않은 결과를 열어 두면 채널 버퍼가 차고 그 세션 전체가 멈춰, 같은 세션의 트리 조회와 취소도 막힌다. 그래서 에디터 연결만 데이터 세션을 쓴다. 업스트림이 흐름 제어를 고치면 세션 하나로 줄일 수 있다([#730](https://github.com/warp-tech/russh/pull/730), [#840](https://github.com/warp-tech/russh/pull/840)).
+- **멈춘 동안 살아 있기**(`ssh/src/receive.rs`, `stream.rs`): 채널마다 tokio 작업 하나가 1 MiB까지 받아 쌓고 멈춘다. 멈춘 동안 10초마다 256 KiB를 더 받으며 생존 신호를 보낸다. 완전히 멈추면 서버의 생존 확인(`ClientAliveInterval`)에 답하지 못해 끊긴다. 5분 멈춤에서 쌓이는 상한은 약 14 MiB다(계산값: 받는 작업 8.5, `russh` 채널 버퍼 3, 소켓에서 받아 둔 것 2).
+- **시간만으로는 키를 다시 교환하지 않는다**(`rekey_time_limit`, 최종 검토). `russh`의 기본값은 1시간이고, 교환하는 동안 생존 신호가 나가지 않아 멈춘 때와 겹치면 서버가 끊는다. OpenSSH의 기본값도 시간 제한이 없다. 1 GiB마다 하는 교환과 서버가 시작하는 교환은 그대로다. 1 GiB를 받는 때와 멈춤이 겹치면 같은 일이 날 수 있다(드물어 한계로 둔다).
+- **소켓은 두 방향 모두 막지 않는다**(`ssh/src/login.rs`의 `buffered`). `russh`는 소켓에 쓰는 동안 읽지 않고, 한 방향이 막히면 반대 방향도 붙잡는 중계가 있다([기록](../troubleshootings/docker_desktop_relay.md)). 세션이 끝나거나 로그인하다 버리면 1초 안팎에 소켓을 놓는다. 남으면 OpenSSH(`PerSourcePenalties`)가 로그인 시간 초과로 세어 이 PC의 주소를 막을 수 있다(최종 검토).
+- **수명**: 에디터 연결, 트리 연결, 나가 있는 취소가 모두 없어지면 두 세션을 닫는다. 한쪽 세션이 끊기면 다른 쪽도 닫는다. 쉬는 중에 끊기면 다음 실행에서 알린다. 저절로 다시 잇지 않는다. SSH 생존 확인은 15초 × 3이다.
+- **스트림을 버리면** 이미 쓴 것을 보내고(2초까지) 채널을 닫는다. 여는 도중에 버린 채널은 열린 뒤 닫는다. DB 서버에 연결이 남지 않는다.
+- **로그인**: 세션마다 10초. 첫 로그인이 실패하면 두 번째는 하지 않아 실패가 한 번만 남는다. 비밀번호는 `none`으로 받는 방식을 물은 뒤 `password`, 없으면 `keyboard-interactive`(글자를 숨기는 질문 하나)로 한다. 개인 키는 OpenSSH, PEM, PKCS#8, `.ppk`이고 RSA는 SHA-2로만 서명한다. 로그인에 쓴 비밀값은 두 번째 로그인이 끝나면 버린다(처음 보는 서버를 확인하는 동안에는 다시 연결하려고 app이 든다). 대화상자에 친 값은 DB 비밀번호처럼 다음 대화상자를 열거나 창을 닫을 때까지 화면 상태에 남는다.
+- **호스트 키**: `{설정 폴더}/known_hosts`와 `~/.ssh/known_hosts`를 읽고, 새 키는 앞의 파일에만 쓴다. 저장된 종류의 키를 먼저 요구하고, 저장된 키가 있는데 같은 것이 없으면 종류가 달라도 바뀐 것으로 보고 연결하지 않는다. 처음 보는 호스트는 지문을 보이고 묻는다. 확인을 끄는 설정은 없다. `@cert-authority`, `@revoked`, 와일드카드 줄은 보지 않는다(같은 키의 보통 줄이 함께 있으면 그 줄로 믿는다). SHA-1 `ssh-rsa` 서명은 받지 않는다.
+- **에러**: `ConnectError::Ssh(SshFailure)`. 화면 문구는 `app/src/tunnel.rs`의 `ssh_failure_text`다. SSH 서버가 DB에 닿으려고 9초 넘게 기다리면(방화벽이 패킷을 버리는 경우) `dial`이 `TargetUnreachable`로 끝낸다. 드라이버의 연결 제한(10초)이 먼저 걸리면 어디서 막혔는지 알릴 수 없다.
+- **범위 밖**: 점프 호스트, ssh-agent, 하드웨어 키, OTP, `~/.ssh/config`, 측정 모드 연결의 SSH.
 
 ## 안전 장치
 
@@ -605,7 +641,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 #27에서 정했다. 정한 이유와 검토한 안은 [Task #27 수행계획서](../plans/task_27.md) 3.4~3.10절과 4.1~4.4절에 있다. `dadb-driver-mysql` 하나가 MySQL과 MariaDB를 맡는다(`Driver::id` `mysql`, 이름 `MySQL/MariaDB`).
 
 - **통신은 드라이버가 직접 한다.** 패킷 틀, 인증, 결과 읽기는 `mysql_common`(=0.38.2, 기본 기능 끔)의 패킷 타입과 인증 함수를 쓰고, 연결 흐름과 소켓은 드라이버가 tokio로 쓴다(`handshake.rs`, `packet.rs`, `connection.rs`). 결과를 `next_chunk`가 당길 때만 읽으려는 것이다(완성된 비동기 클라이언트는 결과를 끝까지 받거나 스트림을 연결에 묶어 둔다, 4.1절).
-- **연결 순서**: TCP(`dadb-driver-net`) → 서버 인사 → 모드에 따라 TLS 요청 → 인증 → `SET NAMES utf8mb4` → `SET SESSION net_write_timeout = 600` → 읽기 전용 걸기. 전체 10초(`CONNECT_TIMEOUT`). 연결 속성 `program_name=DA-DB`를 보낸다(`performance_schema.session_connect_attrs`에서 이 앱의 연결을 알아볼 수 있다).
+- **연결 순서**: TCP나 SSH 터널(`dadb-driver-net`의 `dial`) → 서버 인사 → 모드에 따라 TLS 요청 → 인증 → `SET NAMES utf8mb4` → `SET SESSION net_write_timeout = 600` → 읽기 전용 걸기. 전체 10초(`CONNECT_TIMEOUT`). 연결 속성 `program_name=DA-DB`를 보낸다(`performance_schema.session_connect_attrs`에서 이 앱의 연결을 알아볼 수 있다).
   - **`SET NAMES utf8mb4`**: 인사 응답의 문자셋 번호는 `mysql_common`이 정한 `utf8mb4_general_ci`다. MySQL 8+ 열의 기본 정렬 규칙(`utf8mb4_0900_ai_ci`)과 사용자 변수·문자열 상수를 비교하면 1267("Illegal mix of collations")로 실패해서, 서버의 utf8mb4 기본 규칙으로 바꾼다(mysql CLI와 같다, 최종 검토).
   - **`net_write_timeout`**: 서버는 클라이언트가 결과를 읽지 않으면 이 시간(기본 60초) 뒤 연결을 끊는다. app은 다 받지 않은 결과를 최대 5분 열어 두고, 보기만 하는 동안에는 다음 묶음을 당기지 않으므로 600초로 올린다(MySQL JDBC가 스트리밍할 때 쓰는 값). 사용자가 `SHOW VARIABLES`로 이 세션 값을 보면 600이다.
   - 쉬는 연결은 서버의 `wait_timeout`(기본 8시간) 뒤 끊긴다. 다음 실행이 `ConnectionLost`가 되고 화면은 다시 연결하게 한다.

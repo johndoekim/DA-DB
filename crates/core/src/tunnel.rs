@@ -1,0 +1,205 @@
+//! DB 서버까지 가는 SSH 터널. core는 SSH 구현을 모르고, 터널이 주는 바이트 스트림만 안다.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::connection::Password;
+use crate::error::BoxError;
+
+/// SSH 서버의 주소와 계정.
+#[derive(Debug, Clone)]
+pub struct SshConfig {
+    /// 호스트 이름이나 IP 주소.
+    pub host: String,
+    /// 포트.
+    pub port: u16,
+    /// 사용자 이름.
+    pub user: String,
+    /// 인증 방식과 비밀값.
+    pub auth: SshAuth,
+}
+
+/// SSH 인증 방식. `Debug`에 비밀값은 나오지 않는다([`Password`]가 가린다).
+#[derive(Debug, Clone)]
+pub enum SshAuth {
+    /// 비밀번호.
+    Password(Password),
+    /// 개인 키 파일.
+    KeyFile {
+        /// 키 파일 경로.
+        path: PathBuf,
+        /// 키 암호. 빈 값이면 암호 없는 키다.
+        passphrase: Password,
+    },
+}
+
+/// SSH 서버가 내민 호스트 키. 모두 공개 정보다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKey {
+    /// 연결하려던 호스트.
+    pub host: String,
+    /// 연결하려던 포트.
+    pub port: u16,
+    /// 화면에 보일 키 종류(예: `ED25519`).
+    pub key_type: String,
+    /// 지문(`SHA256:…`). `ssh-keygen -l`이 보이는 것과 같다.
+    pub fingerprint: String,
+    /// 공개 키 한 줄(`ssh-ed25519 AAAA…`). `known_hosts`에 쓰는 모양이다.
+    pub openssh: String,
+}
+
+/// SSH 터널을 열지 못했거나 터널로 DB에 닿지 못한 까닭. 화면이 다르게 안내하는 단위로 나눈다.
+///
+/// 비밀값은 담지 않는다. 호스트, 키 파일 경로, 지문은 공개 정보라 화면에 보여도 된다.
+#[derive(Debug, thiserror::Error)]
+pub enum SshFailure {
+    /// SSH 서버에 닿지 못했다(주소, 포트, 시간 초과).
+    #[error("SSH 서버에 연결하지 못했습니다: {0}")]
+    Unreachable(#[source] BoxError),
+    /// 처음 보는 호스트 키다. 사용자가 믿겠다고 하면 저장하고 다시 연결한다.
+    #[error("처음 보는 SSH 서버입니다")]
+    UnknownHostKey(Box<HostKey>),
+    /// 저장된 호스트 키와 다르다. 중간자일 수 있어 연결하지 않는다.
+    #[error("SSH 서버의 호스트 키가 바뀌었습니다")]
+    HostKeyChanged {
+        /// 서버가 내민 키.
+        key: Box<HostKey>,
+        /// 다른 키가 저장된 파일.
+        file: PathBuf,
+        /// 그 파일의 줄 번호(1부터).
+        line: usize,
+    },
+    /// 서버가 인증을 거절했다.
+    #[error("SSH 서버가 인증을 거절했습니다")]
+    AuthRejected {
+        /// 서버가 받는 방식 이름(`publickey`, `password` 등). 알 수 없으면 비어 있다.
+        accepted: Vec<String>,
+    },
+    /// 서버가 이 앱이 지원하지 않는 추가 인증(OTP 등)을 요구했다.
+    #[error("SSH 서버가 추가 인증을 요구했습니다")]
+    MoreStepsRequired,
+    /// 개인 키 파일을 쓸 수 없다.
+    #[error("SSH 키 파일을 쓸 수 없습니다")]
+    KeyFile {
+        /// 키 파일 경로.
+        path: PathBuf,
+        /// 까닭.
+        problem: KeyFileProblem,
+    },
+    /// 서버가 포트 포워딩을 막았다.
+    #[error("SSH 서버가 포트 포워딩을 막았습니다")]
+    ForwardingRefused,
+    /// SSH 서버에서 DB 서버에 닿지 못했다.
+    #[error("SSH 서버에서 {host}:{port}에 연결하지 못했습니다")]
+    TargetUnreachable {
+        /// DB 호스트(SSH 서버에서 본 주소).
+        host: String,
+        /// DB 포트.
+        port: u16,
+    },
+    /// 열려 있던 터널이 끊겼다. 문구는 까닭까지 담고 "SSH 터널이 끊겼다"로 시작한다.
+    #[error("{0}")]
+    Lost(String),
+    /// 그 밖의 실패(함께 쓰는 알고리즘이 없음 등).
+    #[error("SSH 연결에 실패했습니다: {0}")]
+    Other(#[source] BoxError),
+}
+
+/// 개인 키 파일을 쓸 수 없는 까닭.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyFileProblem {
+    /// 파일을 읽지 못했다. 까닭을 담는다.
+    Unreadable(String),
+    /// 지원하는 개인 키 형식이 아니다.
+    BadFormat,
+    /// 암호가 있는 키인데 암호를 받지 않았다.
+    PassphraseNeeded,
+    /// 암호가 틀렸다.
+    WrongPassphrase,
+}
+
+/// 터널을 지나는 바이트 스트림. 드라이버가 TCP 연결 대신 쓴다.
+pub trait TunnelStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelStream for T {}
+
+/// 열린 SSH 터널. 연결 하나(에디터나 트리)의 본 연결과 취소 연결을 연다.
+///
+/// 구현은 본 연결의 결과를 받다 멈춘 동안에도 취소 연결이 열리게 해야 한다. tokio 런타임 안에서 부른다.
+#[async_trait::async_trait]
+pub trait Tunnel: Send + Sync {
+    /// 본 연결을 연다. `host`와 `port`는 SSH 서버에서 본 주소이고, 이름도 SSH 서버가 찾는다.
+    ///
+    /// # Errors
+    ///
+    /// SSH 서버가 포워딩을 막았거나 DB에 닿지 못했거나 터널이 끊겼으면 [`SshFailure`].
+    async fn connect(&self, host: &str, port: u16) -> Result<Box<dyn TunnelStream>, SshFailure>;
+
+    /// 취소 연결을 연다. 본 연결이 막혀 있어도 열린다.
+    ///
+    /// # Errors
+    ///
+    /// [`Tunnel::connect`]와 같다.
+    async fn connect_cancel(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn TunnelStream>, SshFailure>;
+
+    /// 터널이 끊겼으면 그 까닭. "SSH 터널이 끊겼다"로 시작한다. 드라이버의 에러에는 터널의 사정이 나오지 않아
+    /// 화면이 이것으로 원인을 바꿔 보인다.
+    fn lost(&self) -> Option<String>;
+}
+
+impl fmt::Debug for dyn Tunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tunnel")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SshAuth, SshConfig, SshFailure, Tunnel};
+    use crate::connection::Password;
+
+    #[test]
+    fn ssh_config_debug_hides_secrets() {
+        for auth in [
+            SshAuth::Password(Password::new("s3cr3t-ssh")),
+            SshAuth::KeyFile {
+                path: "id_ed25519".into(),
+                passphrase: Password::new("s3cr3t-ssh"),
+            },
+        ] {
+            let shown = format!(
+                "{:?}",
+                SshConfig {
+                    host: "bastion".into(),
+                    port: 22,
+                    user: "dev".into(),
+                    auth,
+                }
+            );
+
+            assert!(!shown.contains("s3cr3t-ssh"), "{shown}");
+            assert!(shown.contains("bastion"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn lost_shows_its_reason_as_is() {
+        let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
+
+        assert_eq!(lost.to_string(), "SSH 터널이 끊겼다: 응답이 없다");
+    }
+
+    /// dyn으로 쓸 수 있는지와 작업 사이에 넘길 수 있는지를 컴파일러가 확인한다.
+    #[test]
+    fn tunnel_objects_are_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<std::sync::Arc<dyn Tunnel>>();
+    }
+}

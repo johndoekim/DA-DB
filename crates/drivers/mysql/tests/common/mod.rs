@@ -1,10 +1,11 @@
 //! 통합 테스트 도우미: MySQL·MariaDB 컨테이너와 드라이버 호출. Docker가 필요하다.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, NetworkTarget,
-    Password, QueryError, Target, TlsMode, Value,
+    Password, QueryError, Route, Target, TlsMode, Value,
 };
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
@@ -54,6 +55,15 @@ impl Running {
         .expect("3306 포트가 열려 있어야 한다")
     }
 
+    /// 같은 Docker 네트워크의 다른 컨테이너가 보는 주소.
+    pub async fn bridge_ip(&self) -> IpAddr {
+        match self {
+            Self::MySql(container) => container.get_bridge_ip_address().await,
+            Self::MariaDb(container) => container.get_bridge_ip_address().await,
+        }
+        .expect("컨테이너의 주소를 알아야 한다")
+    }
+
     /// 시험 사용자(`dadb`)로 DB `test`에 붙는 설정.
     pub async fn config(&self) -> ConnectionConfig {
         self.config_as(USER, PASSWORD).await
@@ -73,6 +83,7 @@ impl Running {
                 password: Password::new(password),
                 database: DATABASE.into(),
                 tls: TlsMode::Disable,
+                route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
         }
