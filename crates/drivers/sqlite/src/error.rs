@@ -51,6 +51,11 @@ fn position(sql: &str, part: &str, offset: i32) -> Option<u32> {
     u32::try_from(before.chars().count() + 1).ok()
 }
 
+/// 드라이버가 실행하지 않고 거절한 SQL.
+pub(crate) fn refused_sql(message: &str) -> QueryError {
+    QueryError::Server(refused(message))
+}
+
 /// 실행 중 에러. 취소한 문장이 중단되거나 잠금을 기다리다 끝났으면 취소다.
 pub(crate) fn query_error(err: Error, sql: &str, cancelled: bool) -> QueryError {
     let stopped = matches!(

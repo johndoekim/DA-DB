@@ -8,6 +8,7 @@ mod cancel;
 mod catalog;
 mod connection;
 mod error;
+mod names;
 mod open;
 mod value;
 mod worker;

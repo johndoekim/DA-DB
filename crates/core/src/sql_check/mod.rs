@@ -749,15 +749,19 @@ impl<'a> Statement<'a> {
         Some(start)
     }
 
-    /// `WITH` 절 뒤의 본문 문장 시작: 같은 깊이에서 `)` 뒤에 처음 나오는 본문 단어.
+    /// `WITH` 절 뒤의 본문 문장 시작: 같은 깊이에서 `)` 뒤에 처음 나오는 본문 단어. 쉼표 바로 뒤의 단어는 CTE 이름이다
+    /// (`merge`는 예약어가 아니라 이름이 될 수 있다).
     fn with_main(&self, from: usize, end: usize) -> Option<usize> {
         let mut seen_group = false;
+        let mut after_comma = false;
         for index in self.same_depth(from, end) {
-            if self.tokens[index].kind == TokenKind::LParen {
+            let kind = &self.tokens[index].kind;
+            if *kind == TokenKind::LParen {
                 seen_group = true;
-            } else if seen_group && self.is_any(index, &MAIN_STATEMENT_WORDS) {
+            } else if seen_group && !after_comma && self.is_any(index, &MAIN_STATEMENT_WORDS) {
                 return Some(index);
             }
+            after_comma = *kind == TokenKind::Comma;
         }
         None
     }
@@ -847,9 +851,15 @@ impl<'a> Statement<'a> {
             }
             SqlDialect::Sqlite => self.is_any(index, &SQLITE_NOT_COLUMN_DROP),
         };
+        // SQLite 문법은 이름 자리에 작은따옴표 문자열도 받는다.
+        let is_name = |token: &Token| {
+            token.is_name()
+                || (self.dialect == SqlDialect::Sqlite
+                    && matches!(token.kind, TokenKind::Str { .. }))
+        };
         self.same_depth(from, end).any(|index| {
             self.is(index, "DROP")
-                && self.tokens.get(index + 1).is_some_and(Token::is_name)
+                && self.tokens.get(index + 1).is_some_and(is_name)
                 && !not_column(index + 1)
         })
     }
@@ -925,7 +935,8 @@ impl<'a> Statement<'a> {
         self.is_any(start, &["VALUES", "TABLE", "SHOW"])
     }
 
-    /// SQLite `PRAGMA` 뒤(`[스키마.]이름 …`)가 조회인지. 값을 넣으면 [`SQLITE_QUERY_PRAGMAS`]만 조회다.
+    /// SQLite `PRAGMA` 뒤(`[스키마.]이름 …`)가 조회인지. 값을 넣으면 [`SQLITE_QUERY_PRAGMAS`]만 조회다. 따옴표로 쓴 이름은
+    /// 쓰기로 본다.
     fn sqlite_pragma_reads(&self, from: usize, end: usize) -> bool {
         let kind = |index: usize| self.tokens.get(index).map(|token| &token.kind);
         let name = if kind(from + 1) == Some(&TokenKind::Dot) {
@@ -933,6 +944,9 @@ impl<'a> Statement<'a> {
         } else {
             from
         };
+        if kind(name) != Some(&TokenKind::Word) {
+            return false;
+        }
         if name + 1 >= end {
             return !self.is_any(name, &SQLITE_ACTION_PRAGMAS);
         }

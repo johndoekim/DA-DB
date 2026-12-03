@@ -15,7 +15,8 @@ use tokio::sync::oneshot;
 
 use crate::ahead::ReadAhead;
 use crate::cancel::{CancelMarks, StatementId};
-use crate::error::query_error;
+use crate::error::{query_error, refused_sql};
+use crate::names::describe;
 use crate::value::{Described, column_info, value};
 
 /// 연결을 빌려 하는 일(스키마 트리 조회).
@@ -159,13 +160,13 @@ impl Running<'_> {
             let _ = reply.send(done);
             return None;
         }
-        let empty = describe(&statement);
+        let width = statement.column_count();
         let mut source = Source {
             rows: Some(statement.raw_query()),
-            ahead: ReadAhead::new(empty.len()),
+            ahead: ReadAhead::new(width),
             error: None,
         };
-        let columns = match self.open(&mut source, empty) {
+        let columns = match self.open(&mut source, width) {
             Ok(columns) => columns,
             Err(err) => {
                 drop(source);
@@ -179,11 +180,21 @@ impl Running<'_> {
     }
 
     /// 문장을 준비한다. 시작하기 전에 취소했으면 실행하지 않는다.
+    ///
+    /// SQLite 엔진은 NUL에서 읽기를 멈추고 뒤를 버린다. 화면은 뒤의 글(`WHERE` 등)까지 보고 확인을 건너뛰었을 수 있으므로
+    /// NUL이 든 글은 실행하지 않는다.
     fn prepare(&self) -> Result<Statement<'_>, QueryError> {
         if self.marks.is_cancelled(self.id) {
             return Err(QueryError::Cancelled);
         }
+        if self.sql.contains('\0') {
+            return Err(refused_sql("SQL에 NUL 글자가 있어 실행하지 않았다"));
+        }
         let statement = self.conn.prepare(self.sql).map_err(|err| self.error(err))?;
+        // 준비하는 동안 온 취소. 실행을 시작할 때 SQLite 엔진이 앞서 온 interrupt를 지운다.
+        if self.marks.is_cancelled(self.id) {
+            return Err(QueryError::Cancelled);
+        }
         match statement.parameter_count() {
             0 => Ok(statement),
             count => Err(QueryError::ParametersUnsupported { count }),
@@ -202,12 +213,9 @@ impl Running<'_> {
         Ok(Executed::Command { rows_affected })
     }
 
-    /// 첫 행까지 실행하고 열 정보를 만든다. `described`는 실행하기 전의 열이다.
-    fn open(
-        &self,
-        source: &mut Source<'_>,
-        described: Vec<Described>,
-    ) -> Result<Arc<[ColumnInfo]>, QueryError> {
+    /// 첫 행까지 실행하고 열 정보를 만든다. `width`는 실행하기 전의 열 수다.
+    fn open(&self, source: &mut Source<'_>, width: usize) -> Result<Arc<[ColumnInfo]>, QueryError> {
+        let described = self.describe(width)?;
         let Some(rows) = &mut source.rows else {
             return Ok(Arc::from([]));
         };
@@ -219,7 +227,7 @@ impl Running<'_> {
                 .collect());
         };
         // 준비한 뒤 다른 프로그램이 스키마를 바꿨으면 SQLite가 다시 준비해 열이 달라질 수 있다.
-        let described = describe(row.as_ref());
+        let described = self.describe(row.as_ref().column_count())?;
         let first: Vec<Value> = (0..described.len())
             .map(|index| row.get_ref(index).map(value))
             .collect::<Result<_, _>>()
@@ -234,14 +242,43 @@ impl Running<'_> {
         Ok(columns)
     }
 
-    /// 열린 결과의 요청을 받는다. 결과를 끝낸 다음 요청을 돌려준다. 닫으라는 요청이거나 보내는 쪽이 사라졌으면 `None`이다.
+    fn describe(&self, width: usize) -> Result<Vec<Described>, QueryError> {
+        describe(self.conn, self.sql, width)
+            .ok_or_else(|| QueryError::Unexpected("준비한 문장을 연결에서 찾지 못했다".into()))
+    }
+
+    /// 열린 결과가 닫힐 때까지 요청을 받는다. 결과를 끝낸 다음 요청을 돌려준다.
     fn stream(&self, source: &mut Source<'_>) -> Option<Request> {
+        let next = self.answer_until_closed(source);
+        if self.marks.is_cancelled(self.id) {
+            self.abort(source);
+        }
+        next
+    }
+
+    /// 취소한 문장을 에러로 끝낸다. 읽다 만 문장을 그냥 닫으면 SQLite 엔진은 성공으로 보고 커밋한다. `RETURNING` 쓰기는 첫
+    /// 행을 낼 때 이미 변경을 마쳐서, 화면은 "취소됨"인데 변경이 남게 된다.
+    fn abort(&self, source: &mut Source<'_>) {
+        if let Some(rows) = &mut source.rows {
+            // 취소 표시를 먼저 보고 왔으면 취소한 쪽의 interrupt가 아직 오지 않았을 수 있다.
+            self.conn.get_interrupt_handle().interrupt();
+            // 중단 에러가 나면서 이 문장(명시적 트랜잭션이면 트랜잭션)이 되돌려진다.
+            let _ = rows.next();
+        }
+        source.rows = None;
+    }
+
+    /// 열린 결과의 요청에 답한다. 닫으라는 요청이거나 보내는 쪽이 사라졌으면 `None`이다.
+    fn answer_until_closed(&self, source: &mut Source<'_>) -> Option<Request> {
         let mut waiting: Option<(ChunkLimit, oneshot::Sender<Result<Chunk, QueryError>>)> = None;
         loop {
             // 기다리던 쪽이 사라졌으면 행을 꺼내지 않고 다음 요청을 위해 둔다.
             waiting = waiting.filter(|(_, reply)| !reply.is_closed());
-            if self.marks.is_cancelled(self.id) {
-                source.cancel();
+            // 아직 돌려주지 않은 것이 있으면 버리고 취소로 끝낸다.
+            if self.marks.is_cancelled(self.id) && !(source.ended() && source.ahead.is_empty()) {
+                self.abort(source);
+                source.ahead.clear();
+                source.fail(QueryError::Cancelled);
             }
             if let Some((limit, reply)) =
                 waiting.take_if(|(limit, _)| source.ended() || source.ahead.fills(*limit))
@@ -306,7 +343,7 @@ struct Source<'stmt> {
     /// 끝까지 읽었거나 실패했으면 `None`이다.
     rows: Option<Rows<'stmt>>,
     ahead: ReadAhead,
-    /// 쌓아 둔 행을 다 돌려준 뒤에 돌려줄 에러.
+    /// 채운 묶음을 다 돌려준 뒤에 돌려줄 에러.
     error: Option<QueryError>,
 }
 
@@ -321,36 +358,20 @@ impl Source<'_> {
         self.error = Some(err);
     }
 
-    /// 취소했다. 아직 돌려주지 않은 것이 있으면 버리고 취소로 끝낸다.
-    fn cancel(&mut self) {
-        if !self.ended() || !self.ahead.is_empty() {
-            self.ahead = ReadAhead::new(1);
-            self.fail(QueryError::Cancelled);
-        }
-    }
-
-    /// 쌓아 둔 행을 `limit`까지 돌려준다. 다 돌려주었으면 에러나 끝이다.
+    /// 쌓아 둔 행을 `limit`까지 돌려준다. 다 돌려주었으면 끝이다.
+    ///
+    /// 묶음을 채우지 못하고 에러로 끝났으면 그 행은 버리고 바로 에러를 돌려준다(다른 드라이버와 같다). 행을 먼저 주면 화면은
+    /// 다음 묶음을 요청할 때까지 실패를 모른다. 커밋하지 못한 `RETURNING` 쓰기가 성공으로 보인다.
     fn answer(&mut self, limit: ChunkLimit) -> Result<Chunk, QueryError> {
-        let rows = self.ahead.take(limit);
-        if rows.is_none()
+        if !self.ahead.fills(limit)
             && let Some(err) = self.error.take()
         {
+            self.ahead.clear();
             return Err(err);
         }
         Ok(Chunk {
-            rows,
+            rows: self.ahead.take(limit),
             finished: self.ended() && self.ahead.is_empty() && self.error.is_none(),
         })
     }
-}
-
-/// 문장의 열 이름과 선언 타입.
-fn describe(statement: &Statement<'_>) -> Vec<Described> {
-    statement
-        .columns()
-        .map(|column| Described {
-            name: column.name().into(),
-            declared: column.decl_type().map(Into::into),
-        })
-        .collect()
 }

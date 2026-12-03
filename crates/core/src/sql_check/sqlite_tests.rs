@@ -216,3 +216,40 @@ fn nothing_lifts_read_only() {
 fn no_client_copy() {
     assert_eq!(client_copy("COPY t FROM STDIN", LITE), None);
 }
+
+/// SQLite 문법은 이름 자리에 작은따옴표 문자열을 받는다.
+#[test]
+fn string_column_name_is_a_column_drop() {
+    assert_eq!(kinds("ALTER TABLE t DROP 'c'"), [RiskKind::DropColumn]);
+    assert_eq!(
+        kinds("ALTER TABLE t DROP COLUMN 'c'"),
+        [RiskKind::DropColumn]
+    );
+}
+
+/// `PRAGMA` 이름은 따옴표로도 쓸 수 있다.
+#[test]
+fn quoted_pragma_name_is_not_read() {
+    for sql in [
+        "PRAGMA \"optimize\"",
+        "PRAGMA [wal_checkpoint]",
+        "PRAGMA 'incremental_vacuum'",
+        "PRAGMA main.\"optimize\"",
+    ] {
+        assert!(!is_read_only_sql(sql, LITE), "{sql}");
+    }
+}
+
+/// 문장을 여는 낱말과 이름이 같은 CTE가 본문 문장을 가리지 않는다.
+#[test]
+fn cte_named_like_a_statement_does_not_hide_the_main_one() {
+    let sql = "WITH a AS (SELECT 1), merge AS (SELECT 2) DELETE FROM t";
+    for dialect in [LITE, SqlDialect::Postgres, SqlDialect::MySql] {
+        let found: Vec<_> = find_risks(sql, dialect)
+            .into_iter()
+            .map(|risk| risk.kind)
+            .collect();
+        assert_eq!(found, [RiskKind::DeleteWithoutWhere], "{dialect:?}");
+        assert!(!is_read_only_sql(sql, dialect), "{dialect:?}");
+    }
+}

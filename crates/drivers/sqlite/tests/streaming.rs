@@ -84,8 +84,10 @@ async fn finished_is_known_at_the_last_chunk() {
     assert!(stream.finished());
 }
 
+/// 묶음을 채우지 못하고 난 에러는 바로 돌려준다(다른 드라이버와 같다). 행을 먼저 주면 화면은 다음 묶음을 요청할 때까지
+/// 실패를 모른다. 채운 묶음은 먼저 준다.
 #[tokio::test]
-async fn error_after_rows_comes_next() {
+async fn error_ends_the_chunk_it_happens_in() {
     let db = Db::new("");
     let mut conn = connect(&db.config()).await;
     // 3번째 행에서 실패한다.
@@ -94,8 +96,12 @@ async fn error_after_rows_comes_next() {
         numbers(5)
     );
     let mut stream = open(conn.as_mut(), &sql).await;
+    assert!(stream.next_chunk(CHUNK).await.is_err());
+    assert!(stream.finished());
+    drop(stream);
 
-    assert_eq!(rows(&mut *stream, CHUNK).await, 2);
+    let mut stream = open(conn.as_mut(), &sql).await;
+    assert_eq!(rows(&mut *stream, limit(2, usize::MAX)).await, 2);
     assert!(!stream.finished());
     let err = stream.next_chunk(CHUNK).await;
     assert!(
@@ -193,4 +199,32 @@ async fn dropped_result_releases_lock_before_next_write() {
                 .is_ok()
         );
     }
+}
+
+/// 다른 프로그램이 읽는 중이라 커밋하지 못한 쓰기. 되돌려졌는데 새 행을 돌려주면 성공으로 보인다.
+#[tokio::test]
+async fn failed_commit_of_returning_is_an_error() {
+    let db = Db::new("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)");
+    let mut conn = connect(&db.config()).await;
+    let other = db.other_program();
+    other.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+    let held: i64 = other
+        .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(held, 3, "읽기 잠금을 쥐고 있다");
+    let sql = format!("{} INSERT INTO t SELECT i FROM n RETURNING a", numbers(800));
+    let mut stream = open(conn.as_mut(), &sql).await;
+
+    let result = stream.next_chunk(CHUNK).await;
+
+    assert!(
+        matches!(&result, Err(QueryError::Server(err)) if err.native_code == Some(5)),
+        "{result:?}"
+    );
+    drop(stream);
+    other.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        single(conn.as_mut(), "SELECT count(*) FROM t").await,
+        Value::Int(3)
+    );
 }

@@ -1,7 +1,7 @@
 //! 스키마 트리 조회. SQLite 엔진의 표 모양 `PRAGMA`(`pragma_table_list` 등)를 읽는다.
 
 use dadb_core::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
-use rusqlite::Connection;
+use rusqlite::{Connection, Row};
 
 /// 붙인 DB. 임시 테이블이 사는 `temp`는 뺀다.
 const SCHEMAS_SQL: &str = "SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq";
@@ -19,9 +19,20 @@ const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", pk FROM pragma_table_
 const SCHEMA_EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ?1 COLLATE NOCASE)";
 
+/// 이름 칸. SQLite 엔진은 이름이 UTF-8인지 검사하지 않으므로 깨진 글자는 `U+FFFD`로 바꾼다. 하나 때문에 목록 전체가
+/// 실패하면 안 된다.
+fn name(row: &Row<'_>, index: usize) -> rusqlite::Result<Box<str>> {
+    let bytes = row.get_ref(index)?.as_bytes()?;
+    Ok(String::from_utf8_lossy(bytes).into())
+}
+
 pub(crate) fn schemas(conn: &Connection) -> rusqlite::Result<Vec<SchemaInfo>> {
     conn.prepare(SCHEMAS_SQL)?
-        .query_map([], |row| Ok(SchemaInfo { name: row.get(0)? }))?
+        .query_map([], |row| {
+            Ok(SchemaInfo {
+                name: name(row, 0)?,
+            })
+        })?
         .collect()
 }
 
@@ -30,7 +41,7 @@ pub(crate) fn relations(conn: &Connection, schema: &str) -> rusqlite::Result<Vec
         .query_map([schema], |row| {
             let kind: Box<str> = row.get(1)?;
             Ok(RelationInfo {
-                name: row.get(0)?,
+                name: name(row, 0)?,
                 kind: if &*kind == "view" {
                     RelationKind::View
                 } else {
@@ -54,8 +65,8 @@ pub(crate) fn columns(
         .prepare(COLUMNS_SQL)?
         .query_map([schema, relation], |row| {
             Ok(ColumnMeta {
-                name: row.get(0)?,
-                type_name: row.get(1)?,
+                name: name(row, 0)?,
+                type_name: name(row, 1)?,
                 nullability: if row.get(2)? {
                     Nullability::NotNull
                 } else {

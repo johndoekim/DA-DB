@@ -43,8 +43,8 @@ mysql_common = { version = "=0.38.2", default-features = false }
 # 백엔드를 켠다(GPUI가 이미 같은 flate2를 실행 파일에 넣고 있다). mysql_async의 minimal-rust 기능과 같은 방법이다.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # SQLite 드라이버(#28). bundled가 SQLite C 소스를 함께 빌드한다(C 컴파일러는 ring이 이미 쓴다). hooks는 취소를 보는
-# progress_handler, column_decltype은 열의 선언 타입에 쓴다. 0.x라 정확한 버전으로 고정하고 올릴 때는 따로 커밋한다.
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks", "column_decltype"] }
+# progress_handler에 쓴다. 0.x라 정확한 버전으로 고정하고 올릴 때는 따로 커밋한다.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks"] }
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app이 Windows에서 시작 실패 메시지 상자에 늘 쓰고(#26),
 # 측정용 빌드(frame-probe)가 기능을 더 켠다(#17).
 windows = "0.62"

@@ -210,3 +210,70 @@ async fn cancelled_read_keeps_the_transaction() {
         Value::Int(1)
     );
 }
+
+/// 한도를 넘겨 미리 읽기가 끝나지 않은 `RETURNING` 결과. 첫 행을 낼 때 이미 모든 행을 지웠고 아직 커밋하지 않았다.
+const DELETE_ALL: &str = "DELETE FROM t WHERE id > 0 RETURNING id, a";
+
+fn big_table() -> Db {
+    Db::new(&format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+         {} INSERT INTO t SELECT i, printf('%.1000c', 'x') FROM n",
+        numbers(30_000)
+    ))
+}
+
+/// 열린 쓰기 결과를 취소하면 되돌린다. 화면이 "취소됨"인데 커밋되면 안 된다.
+#[tokio::test]
+async fn cancelled_returning_is_rolled_back() {
+    let db = big_table();
+    let mut conn = connect(&db.config()).await;
+    let handle = conn.cancel_handle();
+    for ask_again in [false, true] {
+        handle.reset();
+        let Execution::Rows(mut stream) = conn.execute(DELETE_ALL).await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        stream.next_chunk(CHUNK).await.unwrap();
+        // 미리 읽기가 한도에서 멈출 때까지 기다린다.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        handle.cancel().await.unwrap();
+        if ask_again {
+            let next = stream.next_chunk(CHUNK).await;
+            assert!(matches!(next, Err(QueryError::Cancelled)), "{next:?}");
+        }
+        drop(stream);
+        handle.reset();
+
+        assert_eq!(
+            single(conn.as_mut(), "SELECT count(*) FROM t").await,
+            Value::Int(30_000),
+            "다시 요청함: {ask_again}"
+        );
+    }
+}
+
+/// 트랜잭션 안에서는 다른 쓰기의 취소와 같이 트랜잭션 전체가 되돌려진다.
+#[tokio::test]
+async fn cancelled_returning_rolls_back_the_transaction() {
+    let db = big_table();
+    let mut conn = connect(&db.config()).await;
+    let handle = conn.cancel_handle();
+    command(conn.as_mut(), "BEGIN").await;
+    command(conn.as_mut(), "INSERT INTO t VALUES (0, 'a')").await;
+    let Execution::Rows(mut stream) = conn.execute(DELETE_ALL).await.unwrap() else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    stream.next_chunk(CHUNK).await.unwrap();
+
+    handle.cancel().await.unwrap();
+    drop(stream);
+    handle.reset();
+
+    assert_eq!(
+        single(conn.as_mut(), "SELECT count(*) FROM t").await,
+        Value::Int(30_000)
+    );
+    let err = common::server_error(conn.as_mut(), "COMMIT").await;
+    assert!(err.message.contains("no transaction is active"), "{err}");
+}
