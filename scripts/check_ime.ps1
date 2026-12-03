@@ -7,7 +7,7 @@
 release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
 입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
 
-대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB, CA 파일. 비밀번호 입력란은
+대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일. 비밀번호 입력란은
 한글 조합을 받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에
 확인한다. 버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
 CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 열면 TLS 선택 상자를 펼쳐 키보드(아래 화살표 3번, Enter)로
@@ -56,7 +56,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB', 'CA 파일'),
+  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -67,7 +67,7 @@ param(
 )
 if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(C9에서 서버가 실행한 SQL을 읽는다)' }
 # 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
-$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB', 'CA 파일')
+$DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB 이름', 'CA 파일')
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -256,7 +256,7 @@ function Invoke-Named([string]$name) {
 }
 
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
-$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB' = 'database'; 'CA 파일' = 'tls_ca_file' }
+$FieldKeys = @{ '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file' }
 
 # 임시 연결 파일에서 `key = "value"`(또는 홑따옴표) 줄 수를 센다.
 function Measure-Saved([string]$key, [string]$value) {

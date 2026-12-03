@@ -8,7 +8,7 @@ mod keywords;
 use std::borrow::Cow;
 
 use crate::sql_check::SqlDialect;
-use keywords::QUOTED_KEYWORDS;
+use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS};
 
 /// `SELECT` 미리 보기가 가져오는 행 수.
 pub const PREVIEW_ROWS: u32 = 200;
@@ -18,6 +18,10 @@ pub const PREVIEW_ROWS: u32 = 200;
 /// PostgreSQL 규칙은 서버의 `quote_ident()`와 같다. 소문자나 `_`로 시작하고 소문자·숫자·`_`로만 되어
 /// 있으며 비예약어가 아닌 키워드가 아니면 그대로 쓴다. 아니면 `"`로 감싸고 안의 `"`는 `""`로 쓴다.
 /// 빈 이름은 `""`다.
+///
+/// MySQL 규칙: 영문자나 `_`로 시작하고 영문자·숫자·`_`·`$`로만 되어 있으며 예약어가 아니면 그대로 쓴다.
+/// MySQL 서버는 따옴표 없는 이름을 소문자로 바꾸지 않으므로 대문자도 그대로다. 아니면 백틱으로 감싸고 안의 백틱은
+/// 둘로 쓴다. 빈 이름은 ``` `` ```다.
 #[must_use]
 pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
     match dialect {
@@ -26,6 +30,13 @@ pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 Cow::Borrowed(name)
             } else {
                 Cow::Owned(format!("\"{}\"", name.replace('"', "\"\"")))
+            }
+        }
+        SqlDialect::MySql => {
+            if is_bare_mysql(name) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(format!("`{}`", name.replace('`', "``")))
             }
         }
     }
@@ -45,7 +56,7 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Postgres => format!(
+        SqlDialect::Postgres | SqlDialect::MySql => format!(
             "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
             qualified_name(schema, relation, dialect)
         ),
@@ -63,11 +74,25 @@ fn is_bare_postgres(name: &str) -> bool {
         && QUOTED_KEYWORDS.binary_search(&name).is_err()
 }
 
-/// 따옴표 없이 쓰면 식별자로 읽히지 않는 키워드인지(PostgreSQL). `word`는 소문자로 넘긴다. 자동완성이 별칭을
+/// 따옴표 없이 써도 같은 이름으로 읽히는지(MySQL).
+fn is_bare_mysql(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let starts_well = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_');
+    starts_well
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && MYSQL_RESERVED
+            .binary_search(&name.to_ascii_lowercase().as_str())
+            .is_err()
+}
+
+/// 따옴표 없이 쓰면 식별자로 읽히지 않는 키워드인지. `word`는 소문자로 넘긴다. 자동완성이 별칭을
 /// 고르거나 문장에서 별칭을 가릴 때 쓴다.
 pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
     match dialect {
         SqlDialect::Postgres => QUOTED_KEYWORDS.binary_search(&word).is_ok(),
+        SqlDialect::MySql => MYSQL_RESERVED.binary_search(&word).is_ok(),
     }
 }
 
@@ -142,5 +167,58 @@ mod tests {
             preview_select("public", "orders", PG),
             "SELECT * FROM public.orders LIMIT 200;"
         );
+    }
+
+    const MY: SqlDialect = SqlDialect::MySql;
+
+    #[test]
+    fn mysql_quote_identifier() {
+        let cases = [
+            ("users", "users"),
+            ("Users", "Users"),
+            ("_tmp$1", "_tmp$1"),
+            ("select", "`select`"),
+            ("SELECT", "`SELECT`"),
+            ("a`b", "`a``b`"),
+            ("1abc", "`1abc`"),
+            ("a b", "`a b`"),
+            ("한글", "`한글`"),
+            ("", "``"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, MY), expected, "{name}");
+        }
+        assert!(matches!(quote_identifier("orders", MY), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn mysql_preview_select() {
+        assert_eq!(
+            preview_select("shop", "order", MY),
+            "SELECT * FROM shop.`order` LIMIT 200;"
+        );
+        assert_eq!(qualified_name("Shop", "Orders", MY), "Shop.Orders");
+    }
+
+    #[test]
+    fn mysql_reserved_list_is_sorted_lowercase() {
+        use super::keywords::MYSQL_RESERVED;
+
+        assert!(
+            MYSQL_RESERVED.windows(2).all(|pair| pair[0] < pair[1]),
+            "정렬되어 있고 겹치지 않아야 한다"
+        );
+        assert!(
+            MYSQL_RESERVED.iter().all(|word| word
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
+            "소문자, 숫자, _만 있어야 한다"
+        );
+        for word in ["select", "order", "key", "interval"] {
+            assert!(MYSQL_RESERVED.binary_search(&word).is_ok(), "{word}");
+        }
+        for word in ["users", "name", "status"] {
+            assert!(MYSQL_RESERVED.binary_search(&word).is_err(), "{word}");
+        }
     }
 }

@@ -1,12 +1,15 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use common::{all_rows, connect, start_postgres};
 use dadb_core::{
-    AccessMode, AuthFailure, ConnectError, ConnectionConfig, Driver, Password, TlsMode, Value,
+    AccessMode, AuthFailure, ConnectError, ConnectionConfig, Driver, NetworkTarget, Password,
+    Target, TlsMode, Value,
 };
 use dadb_driver_postgres::{CONNECT_TIMEOUT, PostgresDriver};
 
@@ -25,7 +28,7 @@ async fn connects_and_runs_a_query() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_is_rejected_without_leaking_it() {
     let (_pg, mut config) = start_postgres().await;
-    config.password = Password::new("wrong-pw-7f3a");
+    config.net().password = Password::new("wrong-pw-7f3a");
 
     let Err(err) = PostgresDriver.connect(&config).await else {
         panic!("연결이 실패해야 한다");
@@ -42,7 +45,7 @@ async fn wrong_password_is_rejected_without_leaking_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_database_is_rejected() {
     let (_pg, mut config) = start_postgres().await;
-    config.database = "no_such_db".into();
+    config.net().database = "no_such_db".into();
 
     let Err(err) = PostgresDriver.connect(&config).await else {
         panic!("연결이 실패해야 한다");
@@ -58,8 +61,8 @@ async fn missing_database_is_rejected() {
 async fn closed_port_is_unreachable() {
     let (_pg, mut config) = start_postgres().await;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    config.host = "127.0.0.1".into();
-    config.port = listener.local_addr().unwrap().port();
+    config.net().host = "127.0.0.1".into();
+    config.net().port = listener.local_addr().unwrap().port();
     drop(listener);
 
     let start = Instant::now();
@@ -84,12 +87,14 @@ async fn unresponsive_server_times_out() {
         }
     });
     let config = ConnectionConfig {
-        host: "127.0.0.1".into(),
-        port,
-        user: "postgres".into(),
-        password: Password::new("postgres"),
-        database: "postgres".into(),
-        tls: TlsMode::Prefer,
+        target: Target::Network(NetworkTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "postgres".into(),
+            password: Password::new("postgres"),
+            database: "postgres".into(),
+            tls: TlsMode::Prefer,
+        }),
         access: AccessMode::ReadWrite,
     };
 
@@ -176,12 +181,14 @@ async fn unsupported_auth_method_is_reported() {
 
     for reply in [gss, unknown_sasl] {
         let config = ConnectionConfig {
-            host: "127.0.0.1".into(),
-            port: auth_requesting_server(vec![reply.clone()]).await,
-            user: "postgres".into(),
-            password: Password::new("postgres"),
-            database: "postgres".into(),
-            tls: TlsMode::Disable,
+            target: Target::Network(NetworkTarget {
+                host: "127.0.0.1".into(),
+                port: auth_requesting_server(vec![reply.clone()]).await,
+                user: "postgres".into(),
+                password: Password::new("postgres"),
+                database: "postgres".into(),
+                tls: TlsMode::Disable,
+            }),
             access: AccessMode::ReadWrite,
         };
 
@@ -205,12 +212,14 @@ async fn auth_failure_keeps_its_reason() {
     // AuthenticationSASLContinue: 'R', 길이 15, 코드 11, 형식에 맞지 않는 서버 첫 메시지
     let garbage = b"R\0\0\0\x0f\0\0\0\x0bgarbage".to_vec();
     let config = ConnectionConfig {
-        host: "127.0.0.1".into(),
-        port: auth_requesting_server(vec![sasl, garbage]).await,
-        user: "postgres".into(),
-        password: Password::new("postgres"),
-        database: "postgres".into(),
-        tls: TlsMode::Disable,
+        target: Target::Network(NetworkTarget {
+            host: "127.0.0.1".into(),
+            port: auth_requesting_server(vec![sasl, garbage]).await,
+            user: "postgres".into(),
+            password: Password::new("postgres"),
+            database: "postgres".into(),
+            tls: TlsMode::Disable,
+        }),
         access: AccessMode::ReadWrite,
     };
 
@@ -230,4 +239,21 @@ async fn auth_failure_keeps_its_reason() {
         !reason.contains("postgres"),
         "비밀번호를 담지 않는다: {reason}"
     );
+}
+
+/// 파일 대상은 네트워크 드라이버가 받지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_target_is_unsupported() {
+    let config = ConnectionConfig {
+        target: Target::File(dadb_core::FileTarget {
+            path: "app.db".into(),
+        }),
+        access: AccessMode::ReadWrite,
+    };
+
+    let Err(err) = PostgresDriver.connect(&config).await else {
+        panic!("연결이 실패해야 한다");
+    };
+
+    assert!(matches!(err, ConnectError::UnsupportedTarget), "{err:?}");
 }

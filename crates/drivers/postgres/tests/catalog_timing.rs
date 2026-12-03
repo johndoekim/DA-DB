@@ -4,6 +4,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use std::time::{Duration, Instant};
 
 use common::{connect, observer, start_postgres};
@@ -26,8 +28,8 @@ async fn connect_and_catalog_timing() {
     let (_pg, mut config) = start_postgres().await;
     // Windows에서 `localhost`는 `::1`부터 시도해 약 2초를 기다린다(아키텍처 문서 "PostgreSQL 드라이버의 연결과
     // 실행"). 연결 시간을 그 기다림 없이 재려고 IPv4 주소로 붙는다.
-    if config.host == "localhost" {
-        config.host = "127.0.0.1".into();
+    if config.net_ref().host == "localhost" {
+        config.net().host = "127.0.0.1".into();
     }
     // 한 트랜잭션에서 테이블 수천 개를 만들면 잠금 테이블이 넘쳐, 프로시저에서 500개마다 커밋한다. 여러
     // 문장을 한 번에 보내면 트랜잭션 블록이 되어 COMMIT이 거절되므로 CALL은 따로 보낸다.

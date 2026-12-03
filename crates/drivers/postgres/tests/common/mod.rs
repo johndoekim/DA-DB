@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, Connection, ConnectionConfig, Driver, Execution,
-    Password, QueryError, ResultChunk, TlsMode, Value,
+    NetworkTarget, Password, QueryError, ResultChunk, Target, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -57,12 +57,14 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
         .await
         .expect("5432 포트가 열려 있어야 한다");
     ConnectionConfig {
-        host,
-        port,
-        user: "postgres".into(),
-        password: Password::new("postgres"),
-        database: "postgres".into(),
-        tls: TlsMode::Prefer,
+        target: Target::Network(NetworkTarget {
+            host,
+            port,
+            user: "postgres".into(),
+            password: Password::new("postgres"),
+            database: "postgres".into(),
+            tls: TlsMode::Prefer,
+        }),
         access: AccessMode::ReadWrite,
     }
 }
@@ -78,11 +80,11 @@ pub async fn connect(config: &ConnectionConfig) -> Box<dyn Connection> {
 /// 서버 상태를 지켜보는 연결. 드라이버를 거치지 않고 `tokio-postgres`로 바로 연다.
 pub async fn observer(config: &ConnectionConfig) -> tokio_postgres::Client {
     let (client, connection) = tokio_postgres::Config::new()
-        .host(&config.host)
-        .port(config.port)
-        .user(&config.user)
-        .password(config.password.expose())
-        .dbname(&config.database)
+        .host(&config.net_ref().host)
+        .port(config.net_ref().port)
+        .user(&config.net_ref().user)
+        .password(config.net_ref().password.expose())
+        .dbname(&config.net_ref().database)
         .connect(tokio_postgres::NoTls)
         .await
         .expect("관찰용 연결이 되어야 한다");
@@ -215,4 +217,26 @@ pub async fn cancel_during<F: Future>(
         start.elapsed()
     };
     tokio::join!(work, canceller)
+}
+
+/// 시험이 연결 설정의 네트워크 칸을 바꾸고 읽는다. 시험 설정은 모두 네트워크 대상이다.
+pub trait NetConfig {
+    fn net(&mut self) -> &mut NetworkTarget;
+    fn net_ref(&self) -> &NetworkTarget;
+}
+
+impl NetConfig for ConnectionConfig {
+    fn net(&mut self) -> &mut NetworkTarget {
+        match &mut self.target {
+            Target::Network(network) => network,
+            Target::File(_) => panic!("시험 설정은 네트워크 대상이어야 한다"),
+        }
+    }
+
+    fn net_ref(&self) -> &NetworkTarget {
+        match &self.target {
+            Target::Network(network) => network,
+            Target::File(_) => panic!("시험 설정은 네트워크 대상이어야 한다"),
+        }
+    }
 }

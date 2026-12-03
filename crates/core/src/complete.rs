@@ -55,7 +55,8 @@ pub enum RelationPlace {
     Plain,
 }
 
-/// 문장에 나온 관계 하나. 이름은 서버가 읽는 이름이다(따옴표 없는 이름은 소문자).
+/// 문장에 나온 관계 하나. 이름은 서버가 읽는 이름이다(PostgreSQL 방언은 따옴표 없는 이름을 소문자로 바꾸고, MySQL 방언은
+/// 그대로 둔다). 트리 이름과는 [`same_name`]으로 비교한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationRef {
     /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
@@ -133,6 +134,19 @@ pub enum CandidateGroup {
 pub fn completion_keywords(dialect: SqlDialect) -> &'static [&'static str] {
     match dialect {
         SqlDialect::Postgres => keywords::COMPLETION_KEYWORDS,
+        SqlDialect::MySql => keywords::MYSQL_COMPLETION_KEYWORDS,
+    }
+}
+
+/// 자동완성 맥락이 준 이름(서버가 읽는 이름)과 트리의 이름이 같은 대상을 가리키는지.
+///
+/// PostgreSQL 방언은 맥락이 이미 서버처럼 이름을 바꿔 주므로 글자가 같아야 한다. MySQL 방언은 열 이름이 대소문자를 가리지
+/// 않고 테이블 이름은 서버 설정(`lower_case_table_names`)에 따라 다르므로 ASCII 대소문자를 가리지 않는다.
+#[must_use]
+pub fn same_name(name: &str, stored: &str, dialect: SqlDialect) -> bool {
+    match dialect {
+        SqlDialect::Postgres => name == stored,
+        SqlDialect::MySql => name.eq_ignore_ascii_case(stored),
     }
 }
 

@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::catalog::{ColumnMeta, RelationInfo, SchemaInfo};
-use crate::connection::ConnectionConfig;
+use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
 use crate::sql_check::SqlDialect;
@@ -15,8 +15,14 @@ use crate::sql_check::SqlDialect;
 /// DB 종류 하나의 드라이버.
 #[async_trait::async_trait]
 pub trait Driver: Send + Sync {
-    /// 드라이버를 구분하는 이름(예: `postgres`).
+    /// 드라이버를 구분하는 이름(예: `postgres`). 연결 목록 파일에 쓴다.
     fn id(&self) -> &'static str;
+
+    /// 화면에 보일 DB 이름(예: `PostgreSQL`).
+    fn name(&self) -> &'static str;
+
+    /// 연결 설정의 모양과 새 연결 폼의 처음 값. 화면은 이 모양대로 입력 칸을 그린다.
+    fn target_form(&self) -> TargetForm;
 
     /// 이 DB의 SQL 방언. 화면은 실행 전 판별([`crate::find_risks`] 등)에 이 값을 넘긴다.
     fn dialect(&self) -> SqlDialect;
@@ -36,6 +42,37 @@ pub trait Driver: Send + Sync {
     -> Result<Box<dyn Connection>, ConnectError>;
 }
 
+/// 드라이버가 받는 연결 설정의 모양.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetForm {
+    /// 네트워크 서버: 호스트, 포트, 사용자, 비밀번호, DB, TLS. 새 연결 폼의 처음 값을 함께 준다.
+    Network(NetworkDefaults),
+    /// 파일 DB: 경로.
+    File,
+}
+
+impl TargetForm {
+    /// 모양의 종류.
+    #[must_use]
+    pub fn kind(self) -> TargetKind {
+        match self {
+            Self::Network(_) => TargetKind::Network,
+            Self::File => TargetKind::File,
+        }
+    }
+}
+
+/// 네트워크 서버 연결 폼의 처음 값.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkDefaults {
+    /// 포트.
+    pub port: u16,
+    /// 사용자 이름.
+    pub user: &'static str,
+    /// DB 이름. 빈 값이면 기본 DB 없이 연결한다.
+    pub database: &'static str,
+}
+
 /// 서버와 주고받는 내용이 암호화되는지. 설정한 모드가 아니라 실제로 맺은 연결의 값이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
@@ -43,6 +80,8 @@ pub enum Transport {
     Plain,
     /// TLS로 암호화한다.
     Tls,
+    /// 네트워크를 거치지 않는다(파일 DB). 암호화 표시가 필요 없다.
+    Local,
 }
 
 /// 서버와의 연결 하나.
@@ -170,6 +209,10 @@ pub trait ResultStream: Send {
     /// 결과가 끝났으면 `Ok(None)`이다. 에러를 한 번 돌려준 뒤와 끝난 뒤에는 계속 `Ok(None)`이다.
     /// 요청보다 적게 온 묶음이 결과의 끝을 뜻하지 않는다(바이트 한도에서 잘렸을 수 있다). 끝은
     /// [`ResultStream::finished`]로 안다.
+    ///
+    /// **어느 `await`에서 버려도 된다.** 세션은 다른 명령을 기다리며 이 future를 버린다(`select!`). 버린
+    /// 묶음의 행은 잃어도 되지만 연결이 어긋나면 안 된다. 같은 스트림의 다음 호출이나 스트림을 버린 뒤의
+    /// 다음 명령이 남은 것을 제대로 이어 받아야 한다(#27).
     ///
     /// # Errors
     ///

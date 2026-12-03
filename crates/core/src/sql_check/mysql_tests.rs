@@ -1,0 +1,349 @@
+//! MySQL·MariaDB 방언의 판정 표 테스트. 기대값은 모두 손으로 적은 값이다.
+
+use super::{
+    RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql, lifts_read_only,
+    split_statements, statements_to_run,
+};
+
+const MY: SqlDialect = SqlDialect::MySql;
+
+fn kinds(sql: &str) -> Vec<RiskKind> {
+    find_risks(sql, MY)
+        .into_iter()
+        .map(|risk| risk.kind)
+        .collect()
+}
+
+fn statements(sql: &str) -> Vec<&str> {
+    split_statements(sql, MY)
+        .into_iter()
+        .map(|range| &sql[range])
+        .collect()
+}
+
+#[test]
+fn mysql_backtick_and_hash_comment() {
+    let sql = "SELECT `a;b` # x;\nFROM t; SELECT 2";
+
+    assert_eq!(statements(sql), ["SELECT `a;b` # x;\nFROM t", "SELECT 2"]);
+}
+
+#[test]
+fn mysql_backslash_escape_keeps_string() {
+    let sql = r"SELECT 'a\';b'; SELECT 2";
+
+    assert_eq!(statements(sql), [r"SELECT 'a\';b'", "SELECT 2"]);
+}
+
+#[test]
+fn mysql_double_quote_is_string() {
+    let sql = r#"DELETE FROM t WHERE x = "a;b""#;
+
+    assert_eq!(statements(sql), [sql]);
+    assert_eq!(kinds(sql), []);
+    assert_eq!(kinds(r#"SELECT "DELETE FROM t""#), []);
+}
+
+#[test]
+fn mysql_dash_dash_needs_space() {
+    assert_eq!(
+        statements("SELECT 1--1; SELECT 2"),
+        ["SELECT 1--1", "SELECT 2"]
+    );
+    assert_eq!(
+        statements("SELECT 1 -- ;x\n; SELECT 2"),
+        ["SELECT 1", "SELECT 2"]
+    );
+    assert_eq!(
+        statements("SELECT 1 --\t;x\n; SELECT 2"),
+        ["SELECT 1", "SELECT 2"]
+    );
+}
+
+#[test]
+fn mysql_executable_comment_is_code() {
+    assert_eq!(kinds("/*!40101 DROP TABLE t */"), [RiskKind::Drop]);
+    assert_eq!(kinds("/*! DROP TABLE t */"), [RiskKind::Drop]);
+    assert_eq!(kinds("/*M!100101 TRUNCATE t */"), [RiskKind::Truncate]);
+    assert_eq!(kinds("/* DROP TABLE t */ SELECT 1"), []);
+    assert_eq!(kinds("SELECT /*+ NO_INDEX(t) */ * FROM t"), []);
+    assert_eq!(
+        statements("/*!40101 SET NAMES utf8mb4 */; SELECT 1"),
+        ["/*!40101 SET NAMES utf8mb4 */", "SELECT 1"]
+    );
+}
+
+#[test]
+fn mysql_prefixed_strings_are_one_token() {
+    assert_eq!(kinds("SELECT X'44524f50'"), []);
+    assert_eq!(
+        statements("SELECT N'a;b', B'0101', _utf8mb4'c;d'; SELECT 2"),
+        ["SELECT N'a;b', B'0101', _utf8mb4'c;d'", "SELECT 2"]
+    );
+}
+
+#[test]
+fn mysql_procedure_body_is_one_statement() {
+    let create = "CREATE PROCEDURE p() BEGIN DECLARE x INT; IF x THEN SET x = 1; END IF; \
+                  CASE x WHEN 1 THEN SET x = 2; END CASE; SELECT CASE WHEN x THEN 1 END; \
+                  lbl: LOOP LEAVE lbl; END LOOP lbl; WHILE x DO SET x = 0; END WHILE; \
+                  REPEAT SET x = 1; UNTIL x END REPEAT; BEGIN SELECT 1; END; END";
+    let sql = format!("{create}; SELECT 2");
+
+    assert_eq!(statements(&sql), [create, "SELECT 2"]);
+}
+
+#[test]
+fn mysql_trigger_and_event_bodies() {
+    let trigger = "CREATE DEFINER = CURRENT_USER TRIGGER tr BEFORE INSERT ON t FOR EACH ROW \
+                   BEGIN SET NEW.a = 1; SET NEW.b = 2; END";
+    let event = "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM t; END";
+    let one_line = "CREATE TRIGGER tr2 BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1";
+    let function = "CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1";
+    let sql = format!("{trigger}; {event}; {one_line}; {function}; SELECT 3");
+
+    assert_eq!(
+        statements(&sql),
+        [trigger, event, one_line, function, "SELECT 3"]
+    );
+}
+
+#[test]
+fn mysql_begin_not_atomic_block() {
+    let block = "BEGIN NOT ATOMIC DECLARE x INT DEFAULT 1; SELECT x; END";
+    let sql = format!("{block}; SELECT 2");
+
+    assert_eq!(statements(&sql), [block, "SELECT 2"]);
+}
+
+#[test]
+fn mysql_begin_transaction_is_not_block() {
+    assert_eq!(
+        statements("BEGIN; UPDATE t SET a = 1 WHERE b = 1; COMMIT"),
+        ["BEGIN", "UPDATE t SET a = 1 WHERE b = 1", "COMMIT"]
+    );
+    assert_eq!(
+        statements("BEGIN WORK; SELECT 1"),
+        ["BEGIN WORK", "SELECT 1"]
+    );
+}
+
+#[test]
+fn mysql_cursor_picks_procedure_as_one_statement() {
+    let sql = "SELECT 1;\nCREATE PROCEDURE p() BEGIN SELECT 2; SELECT 3; END;\nSELECT 4";
+    let cursor = sql.find("SELECT 3").expect("문장이 있다");
+
+    let picked = statements_to_run(sql, cursor..cursor, MY);
+
+    assert_eq!(picked.len(), 1);
+    assert_eq!(
+        &sql[picked[0].clone()],
+        "CREATE PROCEDURE p() BEGIN SELECT 2; SELECT 3; END"
+    );
+}
+
+#[test]
+fn mysql_multi_table_update_without_where() {
+    assert_eq!(
+        kinds("UPDATE a, b SET a.x = b.x"),
+        [RiskKind::UpdateWithoutWhere]
+    );
+    assert_eq!(
+        kinds("UPDATE a JOIN b ON a.id = b.id SET a.x = b.x"),
+        [RiskKind::UpdateWithoutWhere]
+    );
+    assert_eq!(kinds("UPDATE a, b SET a.x = b.x WHERE a.id = b.id"), []);
+}
+
+#[test]
+fn mysql_delete_join_without_where() {
+    assert_eq!(
+        kinds("DELETE a FROM a JOIN b ON a.id = b.id"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DELETE FROM t ORDER BY id LIMIT 10"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DELETE a FROM a JOIN b ON a.id = b.id WHERE b.x = 1"),
+        []
+    );
+}
+
+#[test]
+fn mysql_targets_skip_modifiers() {
+    let cases = [
+        (
+            "UPDATE LOW_PRIORITY IGNORE `shop`.`order` SET a = 1",
+            Some("`shop`.`order`"),
+        ),
+        ("DELETE LOW_PRIORITY QUICK IGNORE FROM t", Some("t")),
+        ("DROP TEMPORARY TABLE IF EXISTS tmp", Some("tmp")),
+        ("DROP EVENT e", Some("e")),
+    ];
+    for (sql, expected) in cases {
+        let risks = find_risks(sql, MY);
+        assert_eq!(risks.len(), 1, "{sql}");
+        assert_eq!(risks[0].target.as_deref(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn mysql_drop_column_variants() {
+    assert_eq!(kinds("ALTER TABLE t DROP c"), [RiskKind::DropColumn]);
+    assert_eq!(kinds("ALTER TABLE t DROP COLUMN c"), [RiskKind::DropColumn]);
+    assert_eq!(
+        kinds("ALTER TABLE t ADD d INT, DROP `c`"),
+        [RiskKind::DropColumn]
+    );
+    for safe in [
+        "ALTER TABLE t DROP INDEX i",
+        "ALTER TABLE t DROP KEY i",
+        "ALTER TABLE t DROP PRIMARY KEY",
+        "ALTER TABLE t DROP FOREIGN KEY f",
+        "ALTER TABLE t DROP CHECK c",
+        "ALTER TABLE t DROP CONSTRAINT c",
+        "ALTER TABLE t ALTER c DROP DEFAULT",
+        "ALTER TABLE t DROP SYSTEM VERSIONING",
+    ] {
+        assert_eq!(kinds(safe), [], "{safe}");
+    }
+    assert_eq!(kinds("ALTER TABLE t DROP PARTITION p0"), [RiskKind::Drop]);
+}
+
+#[test]
+fn mysql_prepare_from_string_is_checked() {
+    assert_eq!(
+        kinds("PREPARE s FROM 'DELETE FROM t'"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(kinds("PREPARE s FROM 'DELETE FROM t WHERE id = ?'"), []);
+    assert_eq!(kinds("PREPARE s FROM @sql"), []);
+}
+
+#[test]
+fn mariadb_analyze_statement_runs() {
+    assert_eq!(
+        kinds("ANALYZE DELETE FROM t"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(
+        kinds("ANALYZE FORMAT=JSON UPDATE t SET a = 1"),
+        [RiskKind::UpdateWithoutWhere]
+    );
+    assert_eq!(kinds("ANALYZE TABLE t"), []);
+    assert_eq!(kinds("ANALYZE NO_WRITE_TO_BINLOG TABLE t"), []);
+    assert_eq!(
+        kinds("EXPLAIN ANALYZE DELETE FROM t"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(kinds("EXPLAIN DELETE FROM t"), []);
+    // MySQL에서 DESCRIBE·DESC는 EXPLAIN과 같은 낱말이다. ANALYZE를 붙이면 뒤 문장을 실행한다.
+    assert_eq!(
+        kinds("DESC ANALYZE DELETE a FROM a JOIN b ON a.id = b.id"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DESCRIBE ANALYZE UPDATE a, b SET a.x = b.x"),
+        [RiskKind::UpdateWithoutWhere]
+    );
+    assert_eq!(
+        kinds("DESC ANALYZE FORMAT=TREE DELETE FROM t"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+    assert_eq!(kinds("DESC FORMAT=TREE DELETE FROM t"), []);
+    assert_eq!(kinds("DESCRIBE DELETE FROM t"), []);
+}
+
+#[test]
+fn mysql_do_is_not_a_block() {
+    assert_eq!(kinds("DO SLEEP(1)"), []);
+    assert_eq!(kinds("DO 'DELETE FROM t'"), []);
+}
+
+#[test]
+fn mysql_read_only_statements() {
+    let reads = [
+        "SHOW TABLES",
+        "DESC t",
+        "DESCRIBE t",
+        "SELECT 1",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN FORMAT=TREE SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+        "DESC ANALYZE SELECT 1",
+        "DESCRIBE FORMAT=TREE SELECT 1",
+        "DESC FORMAT=JSON DELETE FROM t",
+        "TABLE t",
+        "VALUES ROW(1)",
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "SELECT * FROM t FOR UPDATE",
+    ];
+    for sql in reads {
+        assert!(is_read_only_sql(sql, MY), "{sql}");
+    }
+    let writes = [
+        "SELECT 1 INTO OUTFILE '/tmp/x'",
+        "SELECT 1 INTO @x",
+        "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+        "DESC ANALYZE DELETE FROM t WHERE id = 1",
+        "DESCRIBE ANALYZE UPDATE t SET a = 1 WHERE id = 1",
+        "ANALYZE DELETE FROM t WHERE id = 1",
+        "REPLACE INTO t VALUES (1)",
+        "CALL p()",
+        "USE db",
+        "LOAD DATA INFILE '/tmp/x' INTO TABLE t",
+    ];
+    for sql in writes {
+        assert!(!is_read_only_sql(sql, MY), "{sql}");
+    }
+}
+
+#[test]
+fn mysql_lifts_read_only() {
+    let lifting = [
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET TRANSACTION READ WRITE",
+        "START TRANSACTION READ WRITE",
+        "SET tx_read_only = 0",
+        "SET @@transaction_read_only = OFF",
+        "SET @@SESSION.tx_read_only = 0",
+        "PREPARE s FROM 'SET SESSION transaction_read_only = 0'",
+        "/*!80000 SET SESSION TRANSACTION READ WRITE */",
+    ];
+    for sql in lifting {
+        assert!(lifts_read_only(sql, MY), "{sql}");
+    }
+    let harmless = [
+        "SHOW VARIABLES LIKE 'tx_read_only'",
+        "SELECT @@transaction_read_only",
+        "SET SESSION TRANSACTION READ ONLY",
+        "START TRANSACTION READ ONLY",
+        "SELECT 1 # READ WRITE",
+    ];
+    for sql in harmless {
+        assert!(!lifts_read_only(sql, MY), "{sql}");
+    }
+}
+
+#[test]
+fn mysql_has_no_client_copy() {
+    assert_eq!(
+        client_copy("LOAD DATA LOCAL INFILE 'x' INTO TABLE t", MY),
+        None
+    );
+    assert_eq!(client_copy("COPY t FROM STDIN", MY), None);
+}
+
+#[test]
+fn mysqldump_style_executable_comments() {
+    let risks = find_risks("DROP TABLE /*!32312 IF EXISTS*/ `t`", MY);
+    assert_eq!(risks.len(), 1);
+    assert_eq!(risks[0].kind, RiskKind::Drop);
+    assert_eq!(risks[0].target.as_deref(), Some("`t`"));
+
+    let create = "/*!50003 CREATE*/ /*!50003 PROCEDURE p() BEGIN SELECT 1; SELECT 2; END */";
+    let sql = format!("{create}; SELECT 3");
+    assert_eq!(statements(&sql), [create, "SELECT 3"]);
+}

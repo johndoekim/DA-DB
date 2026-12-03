@@ -3,6 +3,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use std::time::Duration;
 
 use common::tls::{ServerCert, TestCa, TlsProtocol, Validity, ssl_in_use, start_tls_postgres};
@@ -20,7 +22,7 @@ const SECRET: &str = "s3cr3t-tls-pw";
 
 /// 연결이 실패해야 한다. 에러의 `Debug`에 비밀번호가 나오지 않는다.
 async fn connect_err(config: &mut ConnectionConfig) -> ConnectError {
-    config.password = Password::new(SECRET);
+    config.net().password = Password::new(SECRET);
     let Err(err) = PostgresDriver.connect(config).await else {
         panic!("연결되면 안 된다");
     };
@@ -38,7 +40,7 @@ fn local_cert(ca: &TestCa) -> ServerCert {
 async fn disable_mode_connects_in_plaintext() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::Disable;
+    config.net().tls = TlsMode::Disable;
 
     let mut conn = connect(&config).await;
 
@@ -49,7 +51,7 @@ async fn disable_mode_connects_in_plaintext() {
 async fn prefer_uses_tls_when_server_offers_it() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    assert_eq!(config.tls, TlsMode::Prefer);
+    assert_eq!(config.net_ref().tls, TlsMode::Prefer);
 
     let mut conn = connect(&config).await;
 
@@ -59,7 +61,7 @@ async fn prefer_uses_tls_when_server_offers_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prefer_falls_back_to_plaintext_without_server_tls() {
     let (_pg, config) = start_postgres().await;
-    assert_eq!(config.tls, TlsMode::Prefer);
+    assert_eq!(config.net_ref().tls, TlsMode::Prefer);
 
     let mut conn = connect(&config).await;
 
@@ -70,7 +72,7 @@ async fn prefer_falls_back_to_plaintext_without_server_tls() {
 async fn require_accepts_self_signed_certificate() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::Require;
+    config.net().tls = TlsMode::Require;
 
     let mut conn = connect(&config).await;
 
@@ -82,7 +84,7 @@ async fn verify_full_with_ca_file_connects() {
     let ca = TestCa::new("테스트 CA");
     let dir = tempfile::tempdir().unwrap();
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyFull {
+    config.net().tls = TlsMode::VerifyFull {
         ca_file: Some(ca.write_pem(dir.path())),
     };
 
@@ -97,7 +99,7 @@ async fn verify_ca_accepts_other_name_with_ca_file() {
     let dir = tempfile::tempdir().unwrap();
     let cert = ca.issue(&["db.example.test"], Validity::Current);
     let (_pg, mut config) = start_tls_postgres(&cert, TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyCa {
+    config.net().tls = TlsMode::VerifyCa {
         ca_file: ca.write_pem(dir.path()),
     };
 
@@ -111,7 +113,7 @@ async fn missing_ca_file_is_ca_file_error() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("없는 CA.pem");
     let (_pg, mut config) = start_postgres().await;
-    config.tls = TlsMode::VerifyFull {
+    config.net().tls = TlsMode::VerifyFull {
         ca_file: Some(missing.clone()),
     };
 
@@ -128,7 +130,7 @@ async fn missing_ca_file_is_ca_file_error() {
 async fn cancel_works_over_tls() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::Require;
+    config.net().tls = TlsMode::Require;
     let observer = observer(&config).await;
     let mut conn = connect(&config).await;
     assert!(ssl_in_use(&mut *conn).await);
@@ -151,7 +153,7 @@ async fn cancel_works_over_tls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn require_fails_when_server_has_no_tls() {
     let (_pg, mut config) = start_postgres().await;
-    config.tls = TlsMode::Require;
+    config.net().tls = TlsMode::Require;
 
     let err = connect_err(&mut config).await;
 
@@ -165,7 +167,7 @@ async fn require_fails_when_server_has_no_tls() {
 async fn verify_full_without_ca_file_rejects_unknown_issuer() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyFull { ca_file: None };
+    config.net().tls = TlsMode::VerifyFull { ca_file: None };
 
     let err = connect_err(&mut config).await;
 
@@ -181,10 +183,10 @@ async fn verify_full_rejects_other_name() {
     let dir = tempfile::tempdir().unwrap();
     let cert = ca.issue(&["db.example.test"], Validity::Current);
     let (_pg, mut config) = start_tls_postgres(&cert, TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyFull {
+    config.net().tls = TlsMode::VerifyFull {
         ca_file: Some(ca.write_pem(dir.path())),
     };
-    let host = config.host.clone();
+    let host = config.net_ref().host.clone();
 
     let err = connect_err(&mut config).await;
 
@@ -209,7 +211,7 @@ async fn verify_full_rejects_expired_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let cert = ca.issue(&["localhost", "127.0.0.1"], Validity::Expired);
     let (_pg, mut config) = start_tls_postgres(&cert, TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyFull {
+    config.net().tls = TlsMode::VerifyFull {
         ca_file: Some(ca.write_pem(dir.path())),
     };
 
@@ -230,7 +232,7 @@ async fn verify_ca_rejects_certificate_from_other_ca() {
     let other = TestCa::new("다른 CA");
     let dir = tempfile::tempdir().unwrap();
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Any).await;
-    config.tls = TlsMode::VerifyCa {
+    config.net().tls = TlsMode::VerifyCa {
         ca_file: other.write_pem(dir.path()),
     };
 
@@ -248,8 +250,8 @@ async fn verify_full_accepts_ip_address_in_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let cert = ca.issue(&["127.0.0.1"], Validity::Current);
     let (_pg, mut config) = start_tls_postgres(&cert, TlsProtocol::Any).await;
-    config.host = "127.0.0.1".into();
-    config.tls = TlsMode::VerifyFull {
+    config.net().host = "127.0.0.1".into();
+    config.net().tls = TlsMode::VerifyFull {
         ca_file: Some(ca.write_pem(dir.path())),
     };
 
@@ -262,7 +264,7 @@ async fn verify_full_accepts_ip_address_in_certificate() {
 async fn tls12_only_server_is_accepted() {
     let ca = TestCa::new("테스트 CA");
     let (_pg, mut config) = start_tls_postgres(&local_cert(&ca), TlsProtocol::Tls12Only).await;
-    config.tls = TlsMode::Require;
+    config.net().tls = TlsMode::Require;
 
     let mut conn = connect(&config).await;
 
@@ -278,6 +280,6 @@ async fn transport_reports_actual_encryption() {
 
     assert_eq!(connect(&tls_config).await.transport(), Transport::Tls);
     assert_eq!(connect(&plain_config).await.transport(), Transport::Plain);
-    tls_config.tls = TlsMode::Disable;
+    tls_config.net().tls = TlsMode::Disable;
     assert_eq!(connect(&tls_config).await.transport(), Transport::Plain);
 }

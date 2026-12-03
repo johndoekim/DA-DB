@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/app", "crates/config", "crates/core", "crates/drivers/postgres", "crates/drivers/registry"]
+members = [
+    "crates/app",
+    "crates/config",
+    "crates/core",
+    "crates/drivers/mysql",
+    "crates/drivers/net",
+    "crates/drivers/postgres",
+    "crates/drivers/registry",
+]
 resolver = "3"
 
 [workspace.package]
@@ -25,6 +33,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 # OS 인증서 검증(Windows는 CertGetCertificateChain과 SSL 정책). OS가 내려받는 루트와 폐기 확인을 따른다.
 rustls-platform-verifier = "0.7"
+# TLS 스트림(dadb-driver-mysql). tokio-postgres-rustls가 이미 같은 버전을 가져온다. 기본 기능은 aws-lc-rs를 켜서 끈다.
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+# MySQL·MariaDB 패킷 해석과 인증 암호(#27). 연결과 주고받기는 드라이버가 직접 한다. 0.x라 버전마다 API가 바뀌어
+# 정확한 버전으로 고정하고, 기본 기능(C zlib, derive)은 끈다.
+mysql_common = { version = "=0.38.2", default-features = false }
+# mysql_common이 기본 기능을 끄면 flate2에 압축 백엔드가 없어 빌드되지 않는다. 압축 프로토콜은 쓰지 않지만 순수 Rust
+# 백엔드를 켠다(GPUI가 이미 같은 flate2를 실행 파일에 넣고 있다). mysql_async의 minimal-rust 기능과 같은 방법이다.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app이 Windows에서 시작 실패 메시지 상자에 늘 쓰고(#26),
 # 측정용 빌드(frame-probe)가 기능을 더 켠다(#17).
 windows = "0.62"

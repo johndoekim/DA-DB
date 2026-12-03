@@ -26,6 +26,7 @@ use gpui_kit::{
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_tree::{LoadState, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
+use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
 use crate::panel_rows::{
     LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
     panel_rows, relation_kind_text,
@@ -122,10 +123,13 @@ pub fn connect_error_text(err: &ConnectError) -> String {
         ),
         ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
         ConnectError::ReadOnlyNotApplied => concat!(
-            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 ",
-            "시작 매개변수(options)를 넘기도록 설정한다"
+            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 ",
+            "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
         )
         .to_owned(),
+        ConnectError::UnsupportedTarget => {
+            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다".to_owned()
+        }
     }
 }
 
@@ -192,14 +196,21 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             access,
             ..
         } => {
+            // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다.
             let transport = match transport {
-                Transport::Tls => "TLS",
-                Transport::Plain => "암호화 안 됨",
+                Transport::Tls => Some("TLS"),
+                Transport::Plain => Some("암호화 안 됨"),
+                Transport::Local => None,
             };
-            match access {
-                AccessMode::ReadWrite => format!("연결됨: {name} · {transport}"),
-                AccessMode::ReadOnly => format!("연결됨: {name} · {transport} · 읽기 전용"),
+            let mut text = format!("연결됨: {name}");
+            if let Some(transport) = transport {
+                text.push_str(" · ");
+                text.push_str(transport);
             }
+            if *access == AccessMode::ReadOnly {
+                text.push_str(" · 읽기 전용");
+            }
+            text
         }
         ConnectionStatus::Failed { message } => format!("연결 실패: {message}"),
     }
@@ -232,8 +243,8 @@ pub fn needs_reconnect(profile: &ConnectionProfile, status: &ConnectionStatus) -
 /// 보이는 행만 그린다.
 pub struct ConnectionPanel {
     store: Entity<ConnectionStore>,
-    /// 이 빌드에 있는 드라이버 id. 없는 드라이버의 연결은 연결할 수 없다.
-    driver_ids: Vec<&'static str>,
+    /// 이 빌드에 있는 드라이버. 없는 드라이버나 모양이 다른 연결은 연결할 수 없다.
+    drivers: Vec<DriverChoice>,
     /// 고른 행.
     selected: Option<RowKey>,
     status: ConnectionStatus,
@@ -285,7 +296,7 @@ pub fn bind_keys(cx: &mut App) {
 impl ConnectionPanel {
     pub fn new(
         store: Entity<ConnectionStore>,
-        driver_ids: Vec<&'static str>,
+        drivers: Vec<DriverChoice>,
         cx: &mut Context<Self>,
     ) -> Self {
         bind_keys(cx);
@@ -295,7 +306,7 @@ impl ConnectionPanel {
         });
         let mut panel = Self {
             store,
-            driver_ids,
+            drivers,
             selected: None,
             status: ConnectionStatus::Disconnected,
             active: None,
@@ -388,8 +399,8 @@ impl ConnectionPanel {
             )
     }
 
-    fn knows_driver(&self, driver: &str) -> bool {
-        self.driver_ids.contains(&driver)
+    fn driver_match(&self, profile: &ConnectionProfile) -> DriverMatch<'_> {
+        match_driver(&self.drivers, profile)
     }
 
     fn emit_for_selected(&mut self, event: fn(ConnectionId) -> PanelEvent, cx: &mut Context<Self>) {
@@ -642,7 +653,7 @@ impl ConnectionPanel {
                     .read(cx)
                     .profiles()
                     .get(index)
-                    .map(|profile| (profile.id, self.knows_driver(&profile.driver)))
+                    .map(|profile| (profile.id, self.driver_match(profile).usable()))
                 else {
                     return;
                 };
@@ -831,7 +842,6 @@ impl ConnectionPanel {
             theme.danger_foreground,
         );
         let id = profile.id;
-        let known = self.knows_driver(&profile.driver);
         let name = match (&self.status, self.active == Some(id)) {
             (ConnectionStatus::Connected { .. }, true) => format!("● {}", profile.name),
             (ConnectionStatus::Connecting { .. }, true) => {
@@ -839,16 +849,9 @@ impl ConnectionPanel {
             }
             _ => profile.name.clone(),
         };
-        let target = if known {
-            profile.target()
-        } else {
-            format!("이 빌드에 없는 드라이버: {}", profile.driver)
-        };
-        // 긴 연결 대상은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
-        let target = match profile.access {
-            AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
-            AccessMode::ReadWrite => target,
-        };
+        let matched = self.driver_match(profile);
+        let known = matched.usable();
+        let target = row_target_text(matched, profile);
         let production = profile.tag == ConnectionTag::Production;
         let live = self.live_row(cx) == Some(LiveRow::Saved(index));
         let toggle =
@@ -1208,7 +1211,7 @@ impl Render for ConnectionPanel {
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
         let selected = self.selected_connection().and_then(|id| store.profile(id));
         let can_act = ready && selected.is_some();
-        let can_connect = can_act && selected.is_some_and(|p| self.knows_driver(&p.driver));
+        let can_connect = can_act && selected.is_some_and(|p| self.driver_match(p).usable());
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
             .active
@@ -1329,7 +1332,10 @@ impl ConnectionPanel {
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage};
+    use dadb_config::{
+        ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
+        ProfileTarget,
+    };
     use dadb_core::{AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, Transport};
 
     use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
@@ -1393,12 +1399,14 @@ mod tests {
             id: ConnectionId(1),
             name: "운영 PG".into(),
             driver: "postgres".into(),
-            host: "db".into(),
-            port: 5432,
-            user: "app".into(),
-            database: "app".into(),
-            password: PasswordStorage::Ask,
-            tls: TlsMode::Prefer,
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "db".into(),
+                port: 5432,
+                user: "app".into(),
+                database: "app".into(),
+                password: PasswordStorage::Ask,
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Production,
         };
@@ -1518,6 +1526,7 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            native_code: None,
         });
         let unreachable = ConnectError::Unreachable("connection refused".into());
 
@@ -1543,7 +1552,31 @@ mod tests {
         );
         assert_eq!(
             connect_error_text(&ConnectError::ReadOnlyNotApplied),
-            "읽기 전용을 걸지 못했다. 연결 풀러를 거친다면 시작 매개변수(options)를 넘기도록 설정한다"
+            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
+        );
+        assert_eq!(
+            connect_error_text(&ConnectError::UnsupportedTarget),
+            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다"
+        );
+    }
+
+    /// 파일 DB 연결은 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다.
+    #[test]
+    fn local_transport_has_no_encryption_mark() {
+        let connected = |access| ConnectionStatus::Connected {
+            name: "로컬 파일".into(),
+            transport: Transport::Local,
+            access,
+            tag: ConnectionTag::Untagged,
+        };
+
+        assert_eq!(
+            status_text(&connected(AccessMode::ReadWrite)),
+            "연결됨: 로컬 파일"
+        );
+        assert_eq!(
+            status_text(&connected(AccessMode::ReadOnly)),
+            "연결됨: 로컬 파일 · 읽기 전용"
         );
     }
 }

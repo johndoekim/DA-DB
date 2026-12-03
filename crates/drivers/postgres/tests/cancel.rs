@@ -1,6 +1,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -176,7 +178,7 @@ async fn cancel_before_next_query_does_not_hit_it() {
     // 취소 요청을 보낸 뒤 서버가 처리하기까지의 틈이 가장 크다. 둘 다 본다.
     for tls in [TlsMode::Disable, TlsMode::Prefer] {
         let mut config = base.clone();
-        config.tls = tls.clone();
+        config.net().tls = tls.clone();
         let mut conn = connect(&config).await;
         let cancel = conn.cancel_handle();
 

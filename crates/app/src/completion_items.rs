@@ -14,7 +14,7 @@ use std::ops::Range;
 use dadb_core::{
     CandidateGroup, CompletionSite, Place, RelationKind, RelationPlace, SqlDialect,
     completion_keywords, completion_site, display_label, is_exact_match, quote_identifier,
-    rank_candidates, suggest_alias,
+    rank_candidates, same_name, suggest_alias,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -281,6 +281,7 @@ fn names_at<'a>(
                     tree,
                     schema,
                     *place == RelationPlace::WithAlias,
+                    dialect,
                     missing,
                     &mut out,
                 );
@@ -289,7 +290,7 @@ fn names_at<'a>(
         Place::Member {
             path,
             relation: None,
-        } => member_names(site, tree, path, missing, &mut out),
+        } => member_names(site, tree, path, dialect, missing, &mut out),
         Place::General | Place::RelationAlias => {
             statement_names(site, tree, dialect, missing, &mut out);
         }
@@ -337,11 +338,17 @@ fn root_ready(tree: &CatalogTree, missing: &mut Vec<Parent>) -> bool {
     }
 }
 
-fn find_child(tree: &CatalogTree, parent: Parent, name: &str) -> Option<NodeId> {
+/// 이름(자동완성 맥락이 준 서버가 읽는 이름)으로 자식을 찾는다. 비교는 방언 규칙을 따른다([`same_name`]).
+fn find_child(
+    tree: &CatalogTree,
+    parent: Parent,
+    name: &str,
+    dialect: SqlDialect,
+) -> Option<NodeId> {
     tree.children(parent)
         .iter()
         .copied()
-        .find(|id| &*tree.node(*id).name == name)
+        .find(|id| same_name(name, &tree.node(*id).name, dialect))
 }
 
 /// 관계를 트리에서 찾는다. 스키마가 없으면 `search_path` 순서로 찾고, 처음 찾은 것이다(서버와 같다).
@@ -352,6 +359,7 @@ fn find_relation(
     tree: &CatalogTree,
     schema: Option<&str>,
     name: &str,
+    dialect: SqlDialect,
     missing: &mut Vec<Parent>,
 ) -> Option<NodeId> {
     if !root_ready(tree, missing) {
@@ -362,7 +370,7 @@ fn find_relation(
         None => tree.search_path().iter().map(|schema| &**schema).collect(),
     };
     for schema in schemas {
-        let Some(id) = tree.find_schema(schema) else {
+        let Some(id) = find_child(tree, Parent::Root, schema, dialect) else {
             continue;
         };
         let parent = Parent::Node(id);
@@ -375,7 +383,7 @@ fn find_relation(
             }
             LoadState::Failed(_) => continue,
         }
-        if let Some(found) = find_child(tree, parent, name) {
+        if let Some(found) = find_child(tree, parent, name, dialect) {
             return Some(found);
         }
     }
@@ -446,13 +454,14 @@ fn schema_relations<'a>(
     tree: &'a CatalogTree,
     schema: &str,
     alias: bool,
+    dialect: SqlDialect,
     missing: &mut Vec<Parent>,
     out: &mut Vec<Candidate<'a>>,
 ) {
     if !root_ready(tree, missing) {
         return;
     }
-    if let Some(id) = tree.find_schema(schema) {
+    if let Some(id) = find_child(tree, Parent::Root, schema, dialect) {
         push_relations(
             tree,
             Parent::Node(id),
@@ -492,6 +501,7 @@ fn member_names<'a>(
     site: &CompletionSite,
     tree: &'a CatalogTree,
     path: &[Box<str>],
+    dialect: SqlDialect,
     missing: &mut Vec<Parent>,
     out: &mut Vec<Candidate<'a>>,
 ) {
@@ -500,24 +510,33 @@ fn member_names<'a>(
             let statement = site
                 .relations
                 .iter()
-                .find(|relation| relation.alias.as_deref() == Some(&**name))
+                .find(|relation| {
+                    relation
+                        .alias
+                        .as_deref()
+                        .is_some_and(|alias| same_name(name, alias, dialect))
+                })
                 .or_else(|| {
                     site.relations
                         .iter()
-                        .find(|relation| relation.name == *name)
+                        .find(|relation| same_name(name, &relation.name, dialect))
                 });
             if let Some(relation) = statement {
-                if let Some(id) =
-                    find_relation(tree, relation.schema.as_deref(), &relation.name, missing)
-                {
+                if let Some(id) = find_relation(
+                    tree,
+                    relation.schema.as_deref(),
+                    &relation.name,
+                    dialect,
+                    missing,
+                ) {
                     push_columns(tree, id, missing, out);
                 }
                 return;
             }
-            schema_relations(tree, name, false, missing, out);
+            schema_relations(tree, name, false, dialect, missing, out);
         }
         [schema, relation] => {
-            if let Some(id) = find_relation(tree, Some(schema), relation, missing) {
+            if let Some(id) = find_relation(tree, Some(schema), relation, dialect, missing) {
                 push_columns(tree, id, missing, out);
             }
         }
@@ -536,7 +555,15 @@ fn statement_names<'a>(
     let resolved: Vec<Option<NodeId>> = site
         .relations
         .iter()
-        .map(|relation| find_relation(tree, relation.schema.as_deref(), &relation.name, missing))
+        .map(|relation| {
+            find_relation(
+                tree,
+                relation.schema.as_deref(),
+                &relation.name,
+                dialect,
+                missing,
+            )
+        })
         .collect();
 
     // 열. 같은 이름의 열이 둘 이상의 관계에 있으면 이름만 넣을 때 서버가 모호하다고 거절하므로 앞에 별칭(없으면
@@ -1076,5 +1103,31 @@ mod tests {
                 times[times.len() - 1]
             );
         }
+    }
+
+    /// MySQL 방언은 따옴표 없는 이름을 바꾸지 않고 대소문자를 가리지 않고 트리 이름과 맞춘다.
+    #[test]
+    fn mysql_names_match_ignoring_case() {
+        let mut tree = tree(&["Shop"], &["Shop"]);
+        load_relations(&mut tree, "Shop", &[("Orders", RelationKind::Table)]);
+        load_columns(&mut tree, "Shop", "Orders", &[("Total", "decimal")]);
+        let suggest_my = |marked: &str| {
+            let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+            let text = marked.replacen('|', "", 1);
+            suggest(
+                &Rope::from(text.as_str()),
+                cursor,
+                Trigger::Invoked,
+                Some(&tree),
+                SqlDialect::MySql,
+            )
+        };
+
+        let found = suggest_my("SELECT o.| FROM orders o");
+        assert_eq!(labels(&found), ["Total"]);
+        let found = suggest_my("SELECT * FROM shop.|");
+        assert_eq!(labels(&found), ["Orders"]);
+        let found = suggest_my("SELECT ORDERS.| FROM orders");
+        assert_eq!(labels(&found), ["Total"]);
     }
 }

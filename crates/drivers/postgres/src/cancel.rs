@@ -15,7 +15,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::CONNECT_TIMEOUT;
 use crate::error::cancel_error;
-use crate::net::open_tcp;
+use dadb_driver_net::open_tcp;
 
 /// 취소 요청을 보낼 곳. 본 연결이 붙은 곳과 같아야 한다.
 pub(crate) enum CancelTarget {

@@ -9,10 +9,9 @@ use std::rc::Rc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    SecretChange, TlsKind, build_profile, secret_change,
+    ProfileTarget, SecretChange, TlsKind, build_profile, secret_change,
 };
-use dadb_core::TlsMode;
-use dadb_core::{AccessMode, Password};
+use dadb_core::{AccessMode, Password, TargetForm, TargetKind, TlsMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -25,36 +24,59 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
-    div, px,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 
+use crate::driver_choice::DriverChoice;
+
 const DEFAULT_HOST: &str = "localhost";
-const DEFAULT_PORT: &str = "5432";
-const DEFAULT_USER: &str = "postgres";
-const DEFAULT_DATABASE: &str = "postgres";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
 const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
 const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
 const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인다";
 const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
 
-/// TLS 모드 선택 상자의 상태. 항목은 [`TlsKind::ALL`]의 이름이다.
-type TlsSelect = SelectState<SearchableVec<&'static str>>;
+/// 이름 목록에서 하나를 고르는 상자의 상태. TLS 모드는 [`TlsKind::ALL`]의 이름, DB는 드라이버 이름이다.
+type NameSelect = SelectState<SearchableVec<&'static str>>;
+type NameSelectEvent = SelectEvent<SearchableVec<&'static str>>;
 
-/// 편집 폼의 입력란. 테스트가 값을 채울 때 쓴다.
+/// 편집 폼의 입력란. 테스트가 값을 채우고 읽을 때 쓴다.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub enum FormField {
     Name,
     Host,
     Port,
+    User,
     Password,
+    Database,
     CaFile,
+    Path,
+}
+
+/// 대화상자의 DB 칸.
+enum DriverField {
+    /// 새 연결: 드라이버를 고른다.
+    Choose {
+        drivers: Vec<DriverChoice>,
+        select: Entity<NameSelect>,
+        /// 고른 드라이버의 자리. 선택 상자의 값과 같다.
+        index: usize,
+        _events: Subscription,
+    },
+    /// 편집: 프로필의 드라이버를 보이기만 한다. 이 빌드에 없는 드라이버면 id를 이름으로 보인다.
+    Fixed { id: String, name: SharedString },
 }
 
 /// 연결 편집 폼(대화상자 내용).
 pub struct ConnectionForm {
+    driver: DriverField,
+    /// 지금 그리는 입력란의 모양. 새 연결은 고른 드라이버의 모양, 편집은 프로필의 모양이다.
+    kind: TargetKind,
+    /// 포트·사용자·DB 이름 칸에 마지막으로 넣은 드라이버 기본값. DB를 바꾸면 이 값 그대로인 칸만 새
+    /// 드라이버의 기본값으로 바꾼다(사용자가 고친 값은 둔다).
+    shown_defaults: [String; 3],
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -65,11 +87,13 @@ pub struct ConnectionForm {
     keychain_supported: bool,
     /// 편집이면 원래 비밀번호 저장 방식, 새 연결이면 `None`.
     previous: Option<PasswordStorage>,
-    tls_select: Entity<TlsSelect>,
+    tls_select: Entity<NameSelect>,
     /// 고른 TLS 모드의 종류. 선택 상자의 값과 같다.
     tls: TlsKind,
     /// CA 파일 경로. 검증 모드가 아니면 쓸 수 없지만 친 값은 지우지 않는다(모드를 다시 바꿀 때 남는다).
     ca_file: Entity<InputState>,
+    /// 파일 DB의 경로. 네트워크 모양으로 바꿔도 친 값은 대화상자를 닫을 때까지 남는다.
+    path: Entity<InputState>,
     /// 쓰기를 허용하는지. 편집이면 프로필의 값, 새 연결이면 읽기·쓰기다.
     access: AccessMode,
     /// 연결 표시. 편집이면 프로필의 값, 새 연결이면 표시 없음이다.
@@ -98,89 +122,93 @@ fn input(
 }
 
 impl ConnectionForm {
-    /// `profile`이 있으면 편집, 없으면 새 연결이다. 편집할 때 비밀번호는 키체인에서 읽지 않는다.
+    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `drivers`의 첫 드라이버로 시작한다.
+    /// 편집할 때 비밀번호는 키체인에서 읽지 않는다.
     pub fn new(
         profile: Option<&ConnectionProfile>,
+        drivers: Vec<DriverChoice>,
         keychain_supported: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let previous = profile.map(|profile| profile.password);
-        let port = profile.map(|profile| profile.port.to_string());
-        let text = |value: Option<&str>, default: &'static str| value.unwrap_or(default).to_owned();
+        let previous = profile.and_then(ConnectionProfile::password_storage);
+        let network = profile.and_then(ConnectionProfile::network);
+        let first = drivers.first().copied();
+        let kind = match (profile, first) {
+            (Some(profile), _) => profile.target.kind(),
+            (None, Some(first)) => first.form.kind(),
+            (None, None) => TargetKind::Network,
+        };
+        // 새 연결은 첫 드라이버의 기본값으로 시작한다. 파일 드라이버면 네트워크 칸은 비워 둔다.
+        let defaults = match first.map(|choice| choice.form) {
+            Some(TargetForm::Network(defaults)) if profile.is_none() => [
+                defaults.port.to_string(),
+                defaults.user.to_owned(),
+                defaults.database.to_owned(),
+            ],
+            _ => Default::default(),
+        };
+        let [port, user, database] = match network {
+            Some(n) => [n.port.to_string(), n.user.clone(), n.database.clone()],
+            None => defaults.clone(),
+        };
         let hint = (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT);
         let save_password = keychain_supported && previous != Some(PasswordStorage::Ask);
-        let tls = profile.map_or(TlsKind::NEW_CONNECTION, |p| TlsKind::of(&p.tls));
-        let tls_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(TlsKind::ALL.map(TlsKind::label).to_vec()),
-                Some(IndexPath::new(tls_index(tls))),
-                window,
-                cx,
-            )
-        });
-        let tls_events = cx.subscribe_in(
-            &tls_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
-                let SelectEvent::Confirm(Some(label)) = event else {
-                    return;
-                };
-                if let Some(kind) = TlsKind::ALL.into_iter().find(|kind| kind.label() == *label) {
-                    this.apply_tls(kind, window, cx);
+        let tls = network.map_or(TlsKind::NEW_CONNECTION, |n| TlsKind::of(&n.tls));
+        let (tls_select, tls_events) = tls_select(tls, window, cx);
+        let driver = match profile {
+            Some(profile) => {
+                let known = drivers.iter().find(|choice| choice.id == profile.driver);
+                DriverField::Fixed {
+                    id: profile.driver.clone(),
+                    name: known.map_or_else(
+                        || SharedString::from(profile.driver.clone()),
+                        |choice| SharedString::from(choice.name),
+                    ),
                 }
-            },
-        );
+            }
+            None => driver_select(drivers, window, cx),
+        };
         let ca_file = input(
-            &profile.map_or_else(String::new, |p| ca_file_text(&p.tls)),
+            &network.map_or_else(String::new, |n| ca_file_text(&n.tls)),
             false,
             None,
             window,
             cx,
         );
+        let path = match profile.map(|p| &p.target) {
+            Some(ProfileTarget::File { path }) => path.display().to_string(),
+            _ => String::new(),
+        };
         let form = Self {
+            driver,
+            kind,
+            shown_defaults: defaults,
             name: input(
-                &text(profile.map(|p| p.name.as_str()), ""),
+                profile.map_or("", |p| p.name.as_str()),
                 false,
                 None,
                 window,
                 cx,
             ),
             host: input(
-                &text(profile.map(|p| p.host.as_str()), DEFAULT_HOST),
+                network.map_or(DEFAULT_HOST, |n| n.host.as_str()),
                 false,
                 None,
                 window,
                 cx,
             ),
-            port: input(
-                port.as_deref().unwrap_or(DEFAULT_PORT),
-                false,
-                None,
-                window,
-                cx,
-            ),
-            user: input(
-                &text(profile.map(|p| p.user.as_str()), DEFAULT_USER),
-                false,
-                None,
-                window,
-                cx,
-            ),
+            port: input(&port, false, None, window, cx),
+            user: input(&user, false, None, window, cx),
             password: input("", true, hint, window, cx),
-            database: input(
-                &text(profile.map(|p| p.database.as_str()), DEFAULT_DATABASE),
-                false,
-                None,
-                window,
-                cx,
-            ),
+            database: input(&database, false, None, window, cx),
             save_password,
             keychain_supported,
             previous,
             tls_select,
             tls,
             ca_file,
+            path: input(&path, false, None, window, cx),
             access: profile.map_or(AccessMode::ReadWrite, |p| p.access),
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             error: None,
@@ -196,6 +224,7 @@ impl ConnectionForm {
         let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
         ProfileInput {
             name: value(&self.name),
+            kind: self.kind,
             host: value(&self.host),
             port: value(&self.port),
             user: value(&self.user),
@@ -207,8 +236,127 @@ impl ConnectionForm {
             },
             tls: self.tls,
             ca_file: value(&self.ca_file),
+            path: value(&self.path),
             access: self.access,
             tag: self.tag,
+        }
+    }
+
+    /// 저장할 연결의 드라이버 id. 새 연결은 고른 드라이버, 편집은 프로필의 드라이버다.
+    pub fn driver_id(&self) -> String {
+        match &self.driver {
+            DriverField::Choose { drivers, index, .. } => drivers
+                .get(*index)
+                .map_or_else(String::new, |choice| choice.id.to_owned()),
+            DriverField::Fixed { id, .. } => id.clone(),
+        }
+    }
+
+    fn is_edit(&self) -> bool {
+        matches!(self.driver, DriverField::Fixed { .. })
+    }
+
+    /// DB 칸에서 `index` 자리의 드라이버를 골랐다. 입력란을 그 모양으로 바꾸고, 포트·사용자·DB 이름 칸
+    /// 가운데 앞 드라이버의 기본값 그대로인 칸만 새 기본값으로 바꾼다. 파일 모양으로 바꿔도 네트워크 칸의
+    /// 값은 남는다.
+    fn apply_driver(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let DriverField::Choose {
+            drivers,
+            index: current,
+            ..
+        } = &mut self.driver
+        else {
+            return;
+        };
+        let Some(choice) = drivers.get(index).copied() else {
+            return;
+        };
+        *current = index;
+        self.kind = choice.form.kind();
+        if let TargetForm::Network(defaults) = choice.form {
+            let next = [
+                defaults.port.to_string(),
+                defaults.user.to_owned(),
+                defaults.database.to_owned(),
+            ];
+            let fields = [&self.port, &self.user, &self.database];
+            for ((state, shown), value) in fields.into_iter().zip(&self.shown_defaults).zip(&next) {
+                if state.read(cx).value().as_ref() == shown.as_str() {
+                    let value = SharedString::from(value.clone());
+                    state.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+            }
+            self.shown_defaults = next;
+        }
+        cx.notify();
+    }
+
+    /// DB 칸에서 이름이 `name`인 드라이버의 자리.
+    fn driver_index(&self, name: &str) -> Option<usize> {
+        match &self.driver {
+            DriverField::Choose { drivers, .. } => {
+                drivers.iter().position(|choice| choice.name == name)
+            }
+            DriverField::Fixed { .. } => None,
+        }
+    }
+
+    /// DB 칸에서 `index` 자리를 고른 것처럼 한다. 선택 상자가 고를 때처럼 값을 바꾸고 `Confirm`을 보내므로
+    /// 폼은 실제와 같은 구독으로 받는다(바뀐 칸은 이 갱신이 끝난 뒤에 보인다).
+    #[cfg(test)]
+    pub fn set_driver(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let DriverField::Choose {
+            drivers, select, ..
+        } = &self.driver
+        else {
+            return;
+        };
+        let name = drivers.get(index).map(|choice| choice.name);
+        select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(index)), window, cx);
+            cx.emit(SelectEvent::Confirm(name));
+        });
+    }
+
+    /// DB 칸의 목록. 편집이면 비어 있다.
+    #[cfg(test)]
+    pub fn driver_names(&self) -> Vec<&'static str> {
+        match &self.driver {
+            DriverField::Choose { drivers, .. } => {
+                drivers.iter().map(|choice| choice.name).collect()
+            }
+            DriverField::Fixed { .. } => Vec::new(),
+        }
+    }
+
+    /// DB 칸에 보이는 드라이버 이름.
+    #[cfg(test)]
+    pub fn selected_driver(&self, cx: &App) -> Option<String> {
+        match &self.driver {
+            DriverField::Choose { select, .. } => select
+                .read(cx)
+                .selected_value()
+                .map(|name| (*name).to_owned()),
+            DriverField::Fixed { name, .. } => Some(name.to_string()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn field_text(&self, field: FormField, cx: &App) -> String {
+        self.field_state(field).read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    fn field_state(&self, field: FormField) -> &Entity<InputState> {
+        match field {
+            FormField::Name => &self.name,
+            FormField::Host => &self.host,
+            FormField::Port => &self.port,
+            FormField::User => &self.user,
+            FormField::Password => &self.password,
+            FormField::Database => &self.database,
+            FormField::CaFile => &self.ca_file,
+            FormField::Path => &self.path,
         }
     }
 
@@ -276,15 +424,15 @@ impl ConnectionForm {
         });
     }
 
-    /// OS 파일 선택 창으로 CA 파일을 고른다. 고르면 입력란에 경로를 넣는다.
-    fn browse_ca_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// OS 파일 선택 창으로 파일 하나를 고른다. 고르면 `target` 입력란에 경로를 넣는다.
+    fn browse_file(target: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
-        let ca_file = self.ca_file.clone();
+        let target = target.clone();
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -294,7 +442,7 @@ impl ConnectionForm {
             };
             let value = SharedString::from(path.display().to_string());
             cx.update(|window, cx| {
-                ca_file.update(cx, |state, cx| state.set_value(value, window, cx));
+                target.update(cx, |state, cx| state.set_value(value, window, cx));
             })
             .ok();
         })
@@ -339,13 +487,7 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         for (field, value) in values {
-            let state = match field {
-                FormField::Name => &self.name,
-                FormField::Host => &self.host,
-                FormField::Port => &self.port,
-                FormField::Password => &self.password,
-                FormField::CaFile => &self.ca_file,
-            };
+            let state = self.field_state(*field);
             let value = SharedString::from((*value).to_owned());
             state.update(cx, |state, cx| state.set_value(value, window, cx));
         }
@@ -365,6 +507,64 @@ impl ConnectionForm {
             .placeholder()
             .to_string();
         (!placeholder.is_empty()).then_some(placeholder)
+    }
+}
+
+/// TLS 모드 선택 상자. 고르면 폼에 적용한다.
+fn tls_select(
+    tls: TlsKind,
+    window: &mut Window,
+    cx: &mut Context<ConnectionForm>,
+) -> (Entity<NameSelect>, Subscription) {
+    let select = cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(TlsKind::ALL.map(TlsKind::label).to_vec()),
+            Some(IndexPath::new(tls_index(tls))),
+            window,
+            cx,
+        )
+    });
+    let events = cx.subscribe_in(
+        &select,
+        window,
+        |this, _, event: &NameSelectEvent, window, cx| {
+            let SelectEvent::Confirm(Some(label)) = event else {
+                return;
+            };
+            if let Some(kind) = TlsKind::ALL.into_iter().find(|kind| kind.label() == *label) {
+                this.apply_tls(kind, window, cx);
+            }
+        },
+    );
+    (select, events)
+}
+
+/// 새 연결의 DB 칸. 처음 값은 첫 드라이버다.
+fn driver_select(
+    drivers: Vec<DriverChoice>,
+    window: &mut Window,
+    cx: &mut Context<ConnectionForm>,
+) -> DriverField {
+    let names: Vec<&'static str> = drivers.iter().map(|choice| choice.name).collect();
+    let first = (!drivers.is_empty()).then(|| IndexPath::new(0));
+    let select = cx.new(|cx| SelectState::new(SearchableVec::new(names), first, window, cx));
+    let events = cx.subscribe_in(
+        &select,
+        window,
+        |this, _, event: &NameSelectEvent, window, cx| {
+            let SelectEvent::Confirm(Some(name)) = event else {
+                return;
+            };
+            if let Some(index) = this.driver_index(name) {
+                this.apply_driver(index, window, cx);
+            }
+        },
+    );
+    DriverField::Choose {
+        drivers,
+        select,
+        index: 0,
+        _events: events,
     }
 }
 
@@ -417,7 +617,8 @@ fn field(
             div()
                 .id(id)
                 .flex_1()
-                .child(Input::new(state).aria_label(label).disabled(disabled)),
+                .child(Input::new(state).aria_label(label).disabled(disabled))
+                .test_support(),
         )
 }
 
@@ -447,10 +648,28 @@ impl ConnectionForm {
     }
 }
 
-impl Render for ConnectionForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
+impl ConnectionForm {
+    /// DB 칸. 새 연결은 선택 상자, 편집은 드라이버 이름만 보인다.
+    fn render_driver(&self) -> impl IntoElement {
+        let value = match &self.driver {
+            DriverField::Choose { select, .. } => Select::new(select)
+                .id("conn-form-driver")
+                .accessibility_label("DB")
+                .into_any_element(),
+            DriverField::Fixed { name, .. } => Label::new(name.clone())
+                .id("conn-form-driver-fixed")
+                .into_any_element(),
+        };
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().w(px(70.)).flex_none().child("DB"))
+            .child(div().flex_1().child(value))
+    }
+
+    /// 네트워크 DB의 서버 칸: 호스트, 포트, 사용자, 비밀번호, DB 이름.
+    fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         let save_password = Checkbox::new("conn-form-save-password")
             .label("비밀번호를 키체인에 저장")
             .checked(self.save_password)
@@ -460,7 +679,6 @@ impl Render for ConnectionForm {
             }));
         v_flex()
             .gap_2()
-            .child(field("연결 이름", "conn-form-name", &self.name, false))
             .child(
                 h_flex()
                     .gap_2()
@@ -475,7 +693,8 @@ impl Render for ConnectionForm {
                             div()
                                 .id("conn-form-port")
                                 .w(px(70.))
-                                .child(Input::new(&self.port).aria_label("포트")),
+                                .child(Input::new(&self.port).aria_label("포트"))
+                                .test_support(),
                         ),
                     ),
             )
@@ -495,8 +714,19 @@ impl Render for ConnectionForm {
                         row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
                     }),
             )
-            .child(field("DB", "conn-form-database", &self.database, false))
-            .child(self.render_marks(cx))
+            .child(field(
+                "DB 이름",
+                "conn-form-database",
+                &self.database,
+                false,
+            ))
+    }
+
+    /// 네트워크 DB의 TLS 칸과 CA 파일.
+    fn render_tls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_2()
             .child(
                 h_flex()
                     .gap_2()
@@ -532,10 +762,53 @@ impl Render for ConnectionForm {
                             .label("찾아보기…")
                             .disabled(!self.tls.uses_ca_file())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.browse_ca_file(window, cx);
+                                Self::browse_file(&this.ca_file.clone(), window, cx);
                             })),
                     ),
             )
+    }
+
+    /// 파일 DB의 경로 칸과 찾아보기.
+    fn render_path(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .child(field("파일", "conn-form-path", &self.path, false)),
+            )
+            .child(
+                Button::new("conn-form-browse")
+                    .label("찾아보기…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        Self::browse_file(&this.path.clone(), window, cx);
+                    })),
+            )
+    }
+}
+
+impl Render for ConnectionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let network = self.kind == TargetKind::Network;
+        let (server, tls, path) = if network {
+            (
+                Some(self.render_server(cx).into_any_element()),
+                Some(self.render_tls(cx).into_any_element()),
+                None,
+            )
+        } else {
+            (None, None, Some(self.render_path(cx).into_any_element()))
+        };
+        v_flex()
+            .gap_2()
+            .child(self.render_driver())
+            .child(field("연결 이름", "conn-form-name", &self.name, false))
+            .children(server)
+            .children(path)
+            .child(self.render_marks(cx))
+            .children(tls)
             .when_some(self.error, |form, error| {
                 form.child(
                     Label::new(error.text())
@@ -552,16 +825,15 @@ pub type OnSave = Rc<dyn Fn(ConnectionProfile, SecretChange, &mut App)>;
 pub type OnConfirm = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// 새 연결(`form`이 새 연결 폼)이나 연결 편집 대화상자를 연다. 저장을 누르면 검증하고, 통과하면
-/// `on_save`에 프로필과 키체인에 할 일을 넘긴 뒤 닫는다.
+/// `on_save`에 프로필과 키체인에 할 일을 넘긴 뒤 닫는다. 드라이버는 폼의 DB 칸 값이다.
 pub fn open_connection_dialog(
     window: &mut Window,
     cx: &mut App,
     form: &Entity<ConnectionForm>,
     id: ConnectionId,
-    driver: String,
     on_save: OnSave,
 ) {
-    let title = if form.read(cx).previous.is_some() {
+    let title = if form.read(cx).is_edit() {
         "연결 편집"
     } else {
         "새 연결"
@@ -570,7 +842,6 @@ pub fn open_connection_dialog(
     let dialog_form = form.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         let form = dialog_form.clone();
-        let driver = driver.clone();
         let on_save = Rc::clone(&on_save);
         dialog
             .title(title)
@@ -589,13 +860,14 @@ pub fn open_connection_dialog(
                     ),
             )
             .on_ok(move |_, _, cx| {
-                let (input, typed, previous) = {
+                let (input, driver, typed, previous) = {
                     let form = form.read(cx);
-                    (form.input(cx), form.typed_password(cx), form.previous)
+                    let typed = form.typed_password(cx);
+                    (form.input(cx), form.driver_id(), typed, form.previous)
                 };
                 match build_profile(id, &driver, &input) {
                     Ok(profile) => {
-                        let secret = secret_change(previous, profile.password, &typed);
+                        let secret = secret_change(previous, profile.password_storage(), &typed);
                         on_save(profile, secret, cx);
                         true
                     }

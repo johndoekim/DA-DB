@@ -1,0 +1,172 @@
+//! 이 빌드에 있는 드라이버 목록과, 저장된 연결이 어느 드라이버로 열리는지.
+//!
+//! 대화상자는 목록으로 DB 칸과 입력란 모양을 정하고, 패널과 연결 흐름은 [`match_driver`]로 연결할 수
+//! 있는지 본다. 드라이버 이름으로 분기하지 않는다.
+
+use dadb_config::ConnectionProfile;
+use dadb_core::{AccessMode, Driver, TargetForm};
+
+/// 대화상자와 패널에 넘기는 드라이버 하나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverChoice {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub form: TargetForm,
+}
+
+impl DriverChoice {
+    pub fn of(driver: &dyn Driver) -> Self {
+        Self {
+            id: driver.id(),
+            name: driver.name(),
+            form: driver.target_form(),
+        }
+    }
+}
+
+/// 저장된 연결과 드라이버를 맞춘 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverMatch<'a> {
+    /// 연결할 수 있다.
+    Usable(&'a DriverChoice),
+    /// 이 빌드에 없는 드라이버다.
+    Missing,
+    /// 드라이버는 있지만 연결 설정의 모양이 다르다(손으로 고친 연결 목록).
+    Mismatch,
+}
+
+impl DriverMatch<'_> {
+    pub fn usable(self) -> bool {
+        matches!(self, Self::Usable(_))
+    }
+}
+
+/// `profile`을 열 드라이버를 찾는다.
+pub fn match_driver<'a>(
+    drivers: &'a [DriverChoice],
+    profile: &ConnectionProfile,
+) -> DriverMatch<'a> {
+    match drivers.iter().find(|choice| choice.id == profile.driver) {
+        None => DriverMatch::Missing,
+        Some(choice) if choice.form.kind() != profile.target.kind() => DriverMatch::Mismatch,
+        Some(choice) => DriverMatch::Usable(choice),
+    }
+}
+
+/// 연결 목록 행의 둘째 줄. 긴 줄은 패널 폭에서 끝이 잘리므로 읽기 전용 표시는 줄 앞에 둔다.
+pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) -> String {
+    let target = match matched {
+        DriverMatch::Usable(choice) => format!("{} · {}", choice.name, profile.target()),
+        DriverMatch::Missing => format!("이 빌드에 없는 드라이버: {}", profile.driver),
+        DriverMatch::Mismatch => {
+            format!("연결 설정이 드라이버와 맞지 않는다: {}", profile.driver)
+        }
+    };
+    match profile.access {
+        AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
+        AccessMode::ReadWrite => target,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dadb_config::{
+        ConnectionId, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
+    };
+    use dadb_core::{NetworkDefaults, TlsMode};
+
+    use super::*;
+
+    const NETWORK: DriverChoice = DriverChoice {
+        id: "net",
+        name: "네트워크 DB",
+        form: TargetForm::Network(NetworkDefaults {
+            port: 3306,
+            user: "root",
+            database: "",
+        }),
+    };
+    const FILE: DriverChoice = DriverChoice {
+        id: "file",
+        name: "파일 DB",
+        form: TargetForm::File,
+    };
+
+    fn network_profile(driver: &str, access: AccessMode) -> ConnectionProfile {
+        ConnectionProfile {
+            id: ConnectionId(1),
+            name: "연결".into(),
+            driver: driver.into(),
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 3306,
+                user: "root".into(),
+                database: String::new(),
+                password: PasswordStorage::Ask,
+                tls: TlsMode::Disable,
+            }),
+            access,
+            tag: ConnectionTag::Untagged,
+        }
+    }
+
+    fn file_profile(driver: &str) -> ConnectionProfile {
+        ConnectionProfile {
+            target: ProfileTarget::File {
+                path: r"C:\data\app.db".into(),
+            },
+            ..network_profile(driver, AccessMode::ReadWrite)
+        }
+    }
+
+    #[test]
+    fn profile_opens_with_driver_of_same_id_and_shape() {
+        let drivers = [NETWORK, FILE];
+
+        assert_eq!(
+            match_driver(&drivers, &network_profile("net", AccessMode::ReadWrite)),
+            DriverMatch::Usable(&NETWORK)
+        );
+        assert_eq!(
+            match_driver(&drivers, &file_profile("file")),
+            DriverMatch::Usable(&FILE)
+        );
+        assert_eq!(
+            match_driver(&drivers, &network_profile("nope", AccessMode::ReadWrite)),
+            DriverMatch::Missing
+        );
+        assert_eq!(
+            match_driver(&drivers, &file_profile("net")),
+            DriverMatch::Mismatch
+        );
+        assert_eq!(
+            match_driver(&drivers, &network_profile("file", AccessMode::ReadWrite)),
+            DriverMatch::Mismatch
+        );
+    }
+
+    #[test]
+    fn row_text_names_driver_or_reason() {
+        let drivers = [NETWORK, FILE];
+        let text =
+            |profile: &ConnectionProfile| row_target_text(match_driver(&drivers, profile), profile);
+
+        assert_eq!(
+            text(&network_profile("net", AccessMode::ReadWrite)),
+            "네트워크 DB · root@localhost:3306"
+        );
+        assert_eq!(
+            text(&network_profile("net", AccessMode::ReadOnly)),
+            "읽기 전용 · 네트워크 DB · root@localhost:3306"
+        );
+        assert_eq!(text(&file_profile("file")), r"파일 DB · C:\data\app.db");
+        assert_eq!(
+            text(&network_profile("nope", AccessMode::ReadOnly)),
+            "읽기 전용 · 이 빌드에 없는 드라이버: nope"
+        );
+        assert_eq!(
+            text(&file_profile("net")),
+            "연결 설정이 드라이버와 맞지 않는다: net"
+        );
+    }
+}

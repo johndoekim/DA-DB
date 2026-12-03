@@ -1749,7 +1749,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        use dadb_core::{AccessMode, ConnectionConfig, Password, TlsMode};
+        use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Target, TlsMode};
 
         use crate::fake_driver::FakeDriver;
         use crate::query_state::{CHUNK, EARLIER_TABS, QueryState};
@@ -1759,12 +1759,14 @@ mod tests {
         let driver = FakeDriver::default();
         let state = Arc::clone(&driver.state);
         let config = ConnectionConfig {
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            password: Password::new("pw"),
-            database: "postgres".into(),
-            tls: TlsMode::Prefer,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("pw"),
+                database: "postgres".into(),
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
         };
         let (session, mut events) = connect(Arc::new(driver), config, SessionOptions::default())

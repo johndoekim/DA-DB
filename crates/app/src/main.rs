@@ -12,6 +12,7 @@ mod connection_dialog;
 mod connection_panel;
 mod connection_store;
 mod csv_export;
+mod driver_choice;
 #[cfg(test)]
 mod fake_driver;
 #[cfg(test)]
@@ -76,7 +77,9 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
             let password = std::env::var(PROBE_PASSWORD_ENV).unwrap_or_default();
             let tls = parse_probe_tls(std::env::var(PROBE_TLS_ENV).ok().as_deref())?;
             let mut config = parse_probe_target(&target, &password)?;
-            config.tls = tls;
+            if let dadb_core::Target::Network(network) = &mut config.target {
+                network.tls = tls;
+            }
             Some(config)
         }),
         expand: parse_probe_expand(std::env::var(PROBE_EXPAND_ENV).ok().as_deref()),

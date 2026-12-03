@@ -1,6 +1,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use common::NetConfig as _;
+
 use common::{all_rows, command, connect, first_chunk, observer, start_postgres};
 use dadb_core::{
     AccessMode, ChunkLimit, ConnectError, Connection, ConnectionConfig, Driver, Execution,
@@ -164,9 +166,10 @@ fn startup_without_options(body: &[u8]) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn read_only_fails_through_pooler_that_ignores_options() {
     let (_pg, mut config) = start_postgres().await;
-    config.tls = TlsMode::Disable;
-    config.port = start_options_dropping_proxy(config.host.clone(), config.port).await;
-    config.host = "127.0.0.1".into();
+    config.net().tls = TlsMode::Disable;
+    config.net().port =
+        start_options_dropping_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
+    config.net().host = "127.0.0.1".into();
 
     // 프록시는 읽기·쓰기 연결을 그대로 잇는다.
     let mut plain = connect(&config).await;

@@ -797,8 +797,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ChunkLimit, ConnectError, ConnectionConfig, Password, QueryError, ResultChunk,
-        SqlDialect, TlsMode, Transport,
+        AccessMode, ChunkLimit, ConnectError, ConnectionConfig, NetworkTarget, Password,
+        QueryError, ResultChunk, SqlDialect, Target, TlsMode, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -814,12 +814,14 @@ mod tests {
 
     fn config(password: &str) -> ConnectionConfig {
         ConnectionConfig {
-            host: "localhost".into(),
-            port: 5432,
-            user: "postgres".into(),
-            password: Password::new(password),
-            database: "postgres".into(),
-            tls: TlsMode::Prefer,
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new(password),
+                database: "postgres".into(),
+                tls: TlsMode::Prefer,
+            }),
             access: AccessMode::ReadWrite,
         }
     }
@@ -900,7 +902,9 @@ mod tests {
     async fn session_keeps_connection_transport() {
         let driver = Arc::new(FakeDriver::default());
         let mut plain = config("pw");
-        plain.tls = TlsMode::Disable;
+        if let Target::Network(network) = &mut plain.target {
+            network.tls = TlsMode::Disable;
+        }
 
         let (plain_session, _plain_events) =
             connect(driver.clone(), plain, SessionOptions::default())
