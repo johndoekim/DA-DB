@@ -355,3 +355,64 @@ fn same_name_rules() {
     assert!(same_name("ORDERS", "orders", SqlDialect::MySql));
     assert!(!same_name("주문", "주문2", SqlDialect::MySql));
 }
+
+fn lite_site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::Sqlite)
+}
+
+#[test]
+fn sqlite_keyword_list_is_sorted_uppercase() {
+    let keywords = completion_keywords(SqlDialect::Sqlite);
+
+    assert_eq!(keywords.len(), 147);
+    assert!(keywords.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        keywords
+            .iter()
+            .all(|word| word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+    );
+}
+
+#[test]
+fn sqlite_completion_inside_quotes_and_comments_has_no_candidates() {
+    for marked in [
+        "SELECT [a b|",
+        "SELECT [a b|]",
+        "SELECT \"a|",
+        "SELECT `a|",
+        "SELECT 'a|",
+        "SELECT 1 --c|",
+    ] {
+        assert_eq!(lite_site(marked).place, Place::Nothing, "{marked}");
+    }
+    assert_eq!(lite_site("SELECT [a]|").place, Place::General);
+    assert_eq!(lite_site("SELECT 'a\'|").place, Place::General);
+}
+
+#[test]
+fn sqlite_bracket_names_are_unquoted() {
+    assert_eq!(
+        lite_site("SELECT * FROM main.[Order Items] AS OI WHERE |").relations,
+        [rel(Some("main"), "Order Items", Some("OI"))]
+    );
+    assert_eq!(lite_site("SELECT [a[b].|").place, member(&["a[b"], None));
+    assert_eq!(lite_site("SELECT `a``b`.|").place, member(&["a`b"], None));
+}
+
+#[test]
+fn sqlite_join_words_are_not_aliases() {
+    let site = lite_site("SELECT * FROM users LEFT JOIN |");
+
+    assert_eq!(site.place, Place::Relation(RelationPlace::WithAlias));
+    assert_eq!(site.relations, [rel(None, "users", None)]);
+}
+
+#[test]
+fn sqlite_names_ignore_ascii_case() {
+    use super::same_name;
+
+    assert!(same_name("users", "Users", SqlDialect::Sqlite));
+    assert!(!same_name("주문", "주문2", SqlDialect::Sqlite));
+}

@@ -9,11 +9,13 @@ workspace = true
 
 [features]
 # 기본 빌드에 들어가는 드라이버. DB를 더할 때는 여기와 lib.rs의 목록만 고친다(app은 고치지 않는다).
-default = ["postgres", "mysql"]
+default = ["postgres", "mysql", "sqlite"]
 postgres = ["dep:dadb-driver-postgres"]
 mysql = ["dep:dadb-driver-mysql"]
+sqlite = ["dep:dadb-driver-sqlite"]
 
 [dependencies]
 dadb-core = { path = "../../core" }
 dadb-driver-postgres = { path = "../postgres", optional = true }
 dadb-driver-mysql = { path = "../mysql", optional = true }
+dadb-driver-sqlite = { path = "../sqlite", optional = true }

@@ -16,8 +16,11 @@ const MICROS_PER_DAY: i128 = 86_400 * MICROS_PER_SECOND;
 ///
 /// 변형이 다르면 변형 순서(`Bool`, `Int`, `Float`, `Decimal`, `Text`, `Json`, `Bytes`, `Uuid`, `Date`,
 /// `Time`, `TimeTz`, `Timestamp`, `TimestampTz`, `Interval`, `Inet`, `Array`, `Range`, `Multirange`,
-/// `Composite`, `Other`, `Null`)로 가른다. 한 열에 다른 변형이 섞이는 것은 특수 값(`date`의 `infinity`가
-/// `Other`로 오는 것 등)뿐이고, 서로 다른 수 변형을 수로 비교하면 근삿값 때문에 전순서가 깨질 수 있어서다.
+/// `Composite`, `Other`, `Null`)로 가른다. 한 열에 다른 변형이 섞이는 것은 대개 특수 값(`date`의 `infinity`가
+/// `Other`로 오는 것 등)이다.
+///
+/// `Int`와 `Float`는 수로 비교한다. SQLite 파일은 한 열(`DECIMAL` 등)에 정수와 실수를 섞어 저장한다. 둘은 근삿값 없이
+/// 비교할 수 있어 전순서가 깨지지 않는다. `Decimal`과는 변형 순서로 가른다.
 ///
 /// 같은 변형끼리는 다음과 같다.
 /// - `Float`: `NaN`이 가장 크고 `NaN`끼리는 같다. `-0`과 `0`은 같다.
@@ -64,8 +67,8 @@ pub(crate) fn order_text(value: &Value, zone: &dyn UtcOffsetSource) -> Option<St
 fn rank(value: &Value) -> u8 {
     match value {
         Value::Bool(_) => 0,
-        Value::Int(_) => 1,
-        Value::Float(_) => 2,
+        // 정수와 실수는 같은 순위에서 수로 비교한다.
+        Value::Int(_) | Value::Float(_) => 1,
         Value::Decimal(_) => 3,
         Value::Text(_) => 4,
         Value::Json(_) => 5,
@@ -87,12 +90,14 @@ fn rank(value: &Value) -> u8 {
     }
 }
 
-/// 같은 변형끼리 비교한다. 변형이 다르면 `Equal`이다(순위가 이미 갈랐다).
+/// 같은 순위끼리 비교한다. 순위가 다르면 `Equal`이다(순위가 이미 갈랐다).
 fn compare_same(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
         (Value::Float(a), Value::Float(b)) => compare_float(*a, *b),
+        (Value::Int(a), Value::Float(b)) => compare_int_float(*a, *b),
+        (Value::Float(a), Value::Int(b)) => compare_int_float(*b, *a).reverse(),
         (Value::Decimal(a), Value::Decimal(b)) => decimal_key(a).cmp(&decimal_key(b)),
         (Value::Text(a), Value::Text(b))
         | (Value::Json(a), Value::Json(b))
@@ -124,6 +129,27 @@ fn compare_float(a: f64, b: f64) -> Ordering {
         // NaN이 아니면 순서가 있다. -0과 0은 같다.
         (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
     }
+}
+
+/// 정수와 실수를 근삿값 없이 비교한다. `NaN`이 가장 크다. 정수를 실수로 바꿔 비교하면 2^53을 넘는 이웃한 정수가 같은
+/// 실수가 되어 전순서가 깨진다.
+fn compare_int_float(int: i64, float: f64) -> Ordering {
+    /// `i64::MAX` 바로 다음 수(2^63). 실수로 정확히 나타낼 수 있다.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if float.is_nan() || float >= LIMIT {
+        return Ordering::Less;
+    }
+    if float < -LIMIT {
+        return Ordering::Greater;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "소수 자리를 버린 값이 i64 범위 안임을 위에서 확인했다"
+    )]
+    let whole = float.trunc() as i64;
+    // 정수 부분이 같으면 실수의 소수 부분이 순서를 정한다.
+    int.cmp(&whole)
+        .then_with(|| compare_float(0.0, float.fract()))
 }
 
 fn compare_timetz(a: TimeTz, b: TimeTz) -> Ordering {
@@ -349,6 +375,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn integers_and_floats_compare_as_numbers() {
+        // 오름차순. 이웃끼리만이 아니라 모든 쌍이 이 순서여야 한다.
+        let ascending = [
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-9_223_372_036_854_777_856.0),
+            Value::Int(i64::MIN),
+            Value::Int(-2),
+            Value::Float(-1.5),
+            Value::Int(-1),
+            Value::Float(-0.5),
+            Value::Int(0),
+            Value::Float(0.5),
+            Value::Int(10),
+            Value::Float(10.5),
+            Value::Int(11),
+            Value::Float(9_007_199_254_740_992.0),
+            Value::Int(9_007_199_254_740_993),
+            Value::Int(i64::MAX),
+            Value::Float(9_223_372_036_854_775_808.0),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            dec("1"),
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(compare_values(a, b), i.cmp(&j), "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(compare_values(&Value::Int(1), &Value::Float(1.0)), Equal);
+        assert_eq!(compare_values(&Value::Float(-0.0), &Value::Int(0)), Equal);
     }
 
     #[test]

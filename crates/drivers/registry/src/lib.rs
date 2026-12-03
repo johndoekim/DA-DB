@@ -18,10 +18,12 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
     drivers.push(Box::new(dadb_driver_postgres::PostgresDriver));
     #[cfg(feature = "mysql")]
     drivers.push(Box::new(dadb_driver_mysql::MySqlDriver));
+    #[cfg(feature = "sqlite")]
+    drivers.push(Box::new(dadb_driver_sqlite::SqliteDriver));
     drivers
 }
 
-#[cfg(all(test, feature = "postgres", feature = "mysql"))]
+#[cfg(all(test, feature = "postgres", feature = "mysql", feature = "sqlite"))]
 mod tests {
     use super::drivers;
 
@@ -30,7 +32,7 @@ mod tests {
         let ids: Vec<_> = drivers().iter().map(|driver| driver.id()).collect();
         let names: Vec<_> = drivers().iter().map(|driver| driver.name()).collect();
 
-        assert_eq!(ids, ["postgres", "mysql"]);
-        assert_eq!(names, ["PostgreSQL", "MySQL/MariaDB"]);
+        assert_eq!(ids, ["postgres", "mysql", "sqlite"]);
+        assert_eq!(names, ["PostgreSQL", "MySQL/MariaDB", "SQLite"]);
     }
 }

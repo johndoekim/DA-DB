@@ -11,9 +11,9 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// DB 서버가 돌려준 에러.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message} (SQLSTATE {sqlstate}{})", native_code_text(*.native_code))]
+#[error("{message}{}", codes_text(.sqlstate, *.native_code))]
 pub struct ServerError {
-    /// SQL 표준 에러 코드(예: `42601` 문법 오류).
+    /// SQL 표준 에러 코드(예: `42601` 문법 오류). SQLSTATE가 없는 DB(SQLite)는 빈 글자다.
     pub sqlstate: Box<str>,
     /// 서버가 준 메시지.
     pub message: Box<str>,
@@ -28,8 +28,14 @@ pub struct ServerError {
     pub native_code: Option<i32>,
 }
 
-fn native_code_text(code: Option<i32>) -> String {
-    code.map_or_else(String::new, |code| format!(", 에러 {code}"))
+/// 메시지 뒤에 붙일 에러 코드. 있는 것만 쓰고 둘 다 없으면 비어 있다.
+fn codes_text(sqlstate: &str, code: Option<i32>) -> String {
+    match (sqlstate, code) {
+        ("", None) => String::new(),
+        ("", Some(code)) => format!(" (에러 {code})"),
+        (sqlstate, None) => format!(" (SQLSTATE {sqlstate})"),
+        (sqlstate, Some(code)) => format!(" (SQLSTATE {sqlstate}, 에러 {code})"),
+    }
 }
 
 /// 연결하지 못했을 때의 에러.
@@ -183,6 +189,17 @@ mod tests {
             err.to_string(),
             "You have an error in your SQL syntax (SQLSTATE 42000, 에러 1064)"
         );
+    }
+
+    #[test]
+    fn server_error_without_sqlstate_shows_only_what_it_has() {
+        let err = ServerError {
+            native_code: Some(1),
+            ..server_error("", "near \"x\": syntax error")
+        };
+
+        assert_eq!(err.to_string(), "near \"x\": syntax error (에러 1)");
+        assert_eq!(server_error("", "no code").to_string(), "no code");
     }
 
     #[test]

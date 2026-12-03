@@ -19,6 +19,9 @@
 //! 실행 주석(`/*! … */`) 안은 코드로 본다. `NO_BACKSLASH_ESCAPES`·`ANSI_QUOTES`인 서버는 문자열을 다르게 읽는다.
 //! 드라이버가 다중 문장을 끄므로 잘못 나눈 문장은 서버가 문법 오류로 거절하지만, `\`로 끝나는 문자열은
 //! `WHERE` 판별을 속일 수 있다.
+//!
+//! SQLite([`SqlDialect::Sqlite`])는 `CREATE TRIGGER`의 `BEGIN … END` 본문 안에서 나누지 않는다. 드라이버가 둘째 문장이
+//! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
 
 pub(crate) mod lexer;
 
@@ -34,6 +37,8 @@ pub enum SqlDialect {
     Postgres,
     /// MySQL 서버와 MariaDB 서버.
     MySql,
+    /// SQLite.
+    Sqlite,
 }
 
 /// 실행 전에 확인을 받을 문장의 종류.
@@ -262,12 +267,13 @@ fn statements<'t>(sql: &str, tokens: &'t [Token], dialect: SqlDialect) -> Vec<&'
         .collect()
 }
 
-/// 문장마다 토큰 위치 범위. 괄호 안과 본문(PostgreSQL `BEGIN ATOMIC … END`, MySQL 저장 프로그램의
+/// 문장마다 토큰 위치 범위. 괄호 안과 본문(PostgreSQL `BEGIN ATOMIC … END`, MySQL 저장 프로그램과 SQLite 트리거의
 /// `BEGIN … END`) 안의 `;`에서는 나누지 않는다. 빈 문장은 버린다.
 fn statement_ranges(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Range<usize>> {
     match dialect {
         SqlDialect::Postgres => postgres_statement_ranges(sql, tokens),
         SqlDialect::MySql => mysql_statement_ranges(sql, tokens),
+        SqlDialect::Sqlite => sqlite_statement_ranges(sql, tokens),
     }
 }
 
@@ -396,6 +402,51 @@ fn mysql_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     out
 }
 
+/// SQLite. `CREATE [TEMP|TEMPORARY] TRIGGER` 문장의 `BEGIN`이 본문을 열고, `;` 바로 뒤의 `END`가 닫는다. 본문의 문장은
+/// 모두 `;`로 끝나야 하므로 `CASE … END`의 `END`와 섞이지 않는다. 문장을 시작하는 `BEGIN`은 트랜잭션 시작이다.
+fn sqlite_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
+    let is = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
+    let creates_trigger = |start: usize| {
+        let mut at = start;
+        if is(at, "EXPLAIN") {
+            at += 1;
+            if is(at, "QUERY") && is(at + 1, "PLAN") {
+                at += 2;
+            }
+        }
+        let modifier = usize::from(is(at + 1, "TEMP") || is(at + 1, "TEMPORARY"));
+        is(at, "CREATE") && is(at + 1 + modifier, "TRIGGER")
+    };
+    let mut out = Vec::new();
+    let mut parens = 0_usize;
+    let mut start = 0;
+    let mut in_body = false;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => parens += 1,
+            TokenKind::RParen => parens = parens.saturating_sub(1),
+            TokenKind::Semicolon if parens == 0 && !in_body => {
+                out.push(start..index);
+                start = index + 1;
+            }
+            TokenKind::Word if parens == 0 => {
+                if in_body {
+                    let after_semicolon = index
+                        .checked_sub(1)
+                        .is_some_and(|previous| tokens[previous].kind == TokenKind::Semicolon);
+                    in_body = !(after_semicolon && token.is_word(sql, "END"));
+                } else {
+                    in_body = token.is_word(sql, "BEGIN") && creates_trigger(start);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(start..tokens.len());
+    out.retain(|range| !range.is_empty());
+    out
+}
+
 /// 토큰들의 바이트 범위. 첫 토큰 시작부터 마지막 토큰 끝까지다.
 fn byte_span(tokens: &[Token]) -> Range<usize> {
     let start = tokens.first().map_or(0, |t| t.span.start);
@@ -443,6 +494,32 @@ const MYSQL_NOT_COLUMN_DROP: [&str; 8] = [
     "PARTITION",
     "SYSTEM",
     "PERIOD",
+];
+
+/// SQLite 방언에서 `ALTER TABLE … DROP` 뒤에 오면 열 삭제가 아닌 단어. 다른 방언의 단어(`IDENTITY` 등)는 이 방언에서 열
+/// 이름이 될 수 있어 따로 둔다. 셋 다 예약어라 따옴표 없는 열 이름이 될 수 없다.
+const SQLITE_NOT_COLUMN_DROP: [&str; 3] = ["CONSTRAINT", "DEFAULT", "NOT"];
+
+/// 값을 넣지 않고 부르면 무언가를 실행하는 SQLite `PRAGMA`. 그 밖의 `PRAGMA`는 이름만 쓰면 설정이나 상태를 읽는다.
+const SQLITE_ACTION_PRAGMAS: [&str; 4] = [
+    "incremental_vacuum",
+    "optimize",
+    "shrink_memory",
+    "wal_checkpoint",
+];
+
+/// 괄호로 넣은 값이 조회할 대상인 SQLite `PRAGMA`. 그 밖의 `PRAGMA`에 넣은 값은 설정을 바꾼다.
+const SQLITE_QUERY_PRAGMAS: [&str; 10] = [
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
 ];
 
 /// MySQL `UPDATE`·`DELETE` 뒤 대상 이름 앞에 올 수 있는 수식어.
@@ -585,12 +662,13 @@ impl<'a> Statement<'a> {
             if has_where {
                 return None;
             }
-            let modifiers = if mysql {
-                (start + 1..end)
+            let modifiers = match self.dialect {
+                SqlDialect::Postgres => 0,
+                SqlDialect::MySql => (start + 1..end)
                     .take_while(|&index| self.is_any(index, &MYSQL_DML_MODIFIERS))
-                    .count()
-            } else {
-                0
+                    .count(),
+                // `UPDATE OR IGNORE t`
+                SqlDialect::Sqlite => 2 * usize::from(self.is(start + 1, "OR")),
             };
             let after = start + 1 + modifiers;
             let (kind, name_at) = if self.is(start, "UPDATE") {
@@ -633,7 +711,10 @@ impl<'a> Statement<'a> {
                     .any(|index| self.is(index, "DROP") && self.is(index + 1, "PARTITION"));
             return drops_partition.then(|| (RiskKind::Drop, target()));
         }
-        if !mysql && self.is(start, "DO") && self.do_body_writes(start + 1, end) {
+        if self.dialect == SqlDialect::Postgres
+            && self.is(start, "DO")
+            && self.do_body_writes(start + 1, end)
+        {
             return Some((RiskKind::DoBlock, None));
         }
         None
@@ -668,15 +749,19 @@ impl<'a> Statement<'a> {
         Some(start)
     }
 
-    /// `WITH` 절 뒤의 본문 문장 시작: 같은 깊이에서 `)` 뒤에 처음 나오는 본문 단어.
+    /// `WITH` 절 뒤의 본문 문장 시작: 같은 깊이에서 `)` 뒤에 처음 나오는 본문 단어. 쉼표 바로 뒤의 단어는 CTE 이름이다
+    /// (`merge`는 예약어가 아니라 이름이 될 수 있다).
     fn with_main(&self, from: usize, end: usize) -> Option<usize> {
         let mut seen_group = false;
+        let mut after_comma = false;
         for index in self.same_depth(from, end) {
-            if self.tokens[index].kind == TokenKind::LParen {
+            let kind = &self.tokens[index].kind;
+            if *kind == TokenKind::LParen {
                 seen_group = true;
-            } else if seen_group && self.is_any(index, &MAIN_STATEMENT_WORDS) {
+            } else if seen_group && !after_comma && self.is_any(index, &MAIN_STATEMENT_WORDS) {
                 return Some(index);
             }
+            after_comma = *kind == TokenKind::Comma;
         }
         None
     }
@@ -689,8 +774,11 @@ impl<'a> Statement<'a> {
     }
 
     /// `EXPLAIN` 옵션을 읽고 (실행하는지, 옵션 다음 위치)를 돌려준다. `ANALYZE false`·`off`·`0`은 실행하지
-    /// 않는다.
+    /// 않는다. SQLite `EXPLAIN`에는 실행하는 옵션이 없다(`EXPLAIN ANALYZE t`는 `ANALYZE t`의 설명이다).
     fn explain_options(&self, from: usize, end: usize) -> (bool, usize) {
+        if self.dialect == SqlDialect::Sqlite {
+            return (false, from);
+        }
         let mut analyze = false;
         let mut index = from;
         while index < end {
@@ -756,12 +844,23 @@ impl<'a> Statement<'a> {
 
     /// `ALTER TABLE` 뒤 같은 깊이의 `DROP`이 열을 지우는지.
     fn drops_column(&self, from: usize, end: usize) -> bool {
-        let mysql = self.dialect == SqlDialect::MySql;
+        let not_column = |index: usize| match self.dialect {
+            SqlDialect::Postgres => self.is_any(index, &NOT_COLUMN_DROP),
+            SqlDialect::MySql => {
+                self.is_any(index, &NOT_COLUMN_DROP) || self.is_any(index, &MYSQL_NOT_COLUMN_DROP)
+            }
+            SqlDialect::Sqlite => self.is_any(index, &SQLITE_NOT_COLUMN_DROP),
+        };
+        // SQLite 문법은 이름 자리에 작은따옴표 문자열도 받는다.
+        let is_name = |token: &Token| {
+            token.is_name()
+                || (self.dialect == SqlDialect::Sqlite
+                    && matches!(token.kind, TokenKind::Str { .. }))
+        };
         self.same_depth(from, end).any(|index| {
             self.is(index, "DROP")
-                && self.tokens.get(index + 1).is_some_and(Token::is_name)
-                && !self.is_any(index + 1, &NOT_COLUMN_DROP)
-                && !(mysql && self.is_any(index + 1, &MYSQL_NOT_COLUMN_DROP))
+                && self.tokens.get(index + 1).is_some_and(is_name)
+                && !not_column(index + 1)
         })
     }
 
@@ -830,11 +929,33 @@ impl<'a> Statement<'a> {
                 .same_depth(start + 1, end)
                 .any(|index| self.is(index, "INTO"));
         }
+        if self.dialect == SqlDialect::Sqlite && self.is(start, "PRAGMA") {
+            return self.sqlite_pragma_reads(start + 1, end);
+        }
         self.is_any(start, &["VALUES", "TABLE", "SHOW"])
     }
 
+    /// SQLite `PRAGMA` 뒤(`[스키마.]이름 …`)가 조회인지. 값을 넣으면 [`SQLITE_QUERY_PRAGMAS`]만 조회다. 따옴표로 쓴 이름은
+    /// 쓰기로 본다.
+    fn sqlite_pragma_reads(&self, from: usize, end: usize) -> bool {
+        let kind = |index: usize| self.tokens.get(index).map(|token| &token.kind);
+        let name = if kind(from + 1) == Some(&TokenKind::Dot) {
+            from + 2
+        } else {
+            from
+        };
+        if kind(name) != Some(&TokenKind::Word) {
+            return false;
+        }
+        if name + 1 >= end {
+            return !self.is_any(name, &SQLITE_ACTION_PRAGMAS);
+        }
+        kind(name + 1) == Some(&TokenKind::LParen) && self.is_any(name, &SQLITE_QUERY_PRAGMAS)
+    }
+
     fn lifts_read_only(&self) -> bool {
-        if self.is(0, "SHOW") {
+        // SQLite는 파일을 읽기 전용으로 열어서 SQL로 풀 길이 없다.
+        if self.dialect == SqlDialect::Sqlite || self.is(0, "SHOW") {
             return false;
         }
         let read_write = (0..self.tokens.len())
@@ -900,3 +1021,6 @@ mod tests;
 
 #[cfg(test)]
 mod mysql_tests;
+
+#[cfg(test)]
+mod sqlite_tests;
