@@ -50,10 +50,15 @@ pub struct ConnectionStore {
 }
 
 impl ConnectionStore {
-    /// 목록을 만들고 `dir`의 파일 읽기를 뒤에서 시작한다. `dir`이 없거나 작업 스레드를 띄우지 못하면
-    /// 읽지 못한 상태다.
-    pub fn new(dir: Option<PathBuf>, keychain: Arc<Keychain>, cx: &mut Context<Self>) -> Self {
-        let (state, io, load) = match start_loading(dir.clone(), cx) {
+    /// 목록을 만들고 `dir`의 파일 읽기를 뒤에서 시작한다. 파일 일은 `io`(화면이 만들어 작업 공간과 나눠
+    /// 쓰는 `dadb-io` 스레드)에서 한다. `dir`이나 `io`가 없으면 읽지 못한 상태다.
+    pub fn new(
+        dir: Option<PathBuf>,
+        keychain: Arc<Keychain>,
+        io: Option<Arc<IoWorker>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (state, io, load) = match start_loading(dir.clone(), io, cx) {
             Ok((io, load)) => (StoreState::Loading, Some(io), Some(load)),
             Err(state) => (state, None, None),
         };
@@ -226,14 +231,14 @@ impl ConnectionStore {
     }
 }
 
-/// 작업 스레드를 띄우고 `dir`의 파일 읽기를 보낸다. 다 읽으면 상태를 바꾼다.
+/// `io`에 `dir`의 파일 읽기를 보낸다. 다 읽으면 상태를 바꾼다.
 fn start_loading(
     dir: Option<PathBuf>,
+    io: Option<Arc<IoWorker>>,
     cx: &mut Context<ConnectionStore>,
 ) -> Result<(Arc<IoWorker>, Task<()>), StoreState> {
     let dir = dir.ok_or_else(|| unreadable("OS 설정 폴더를 찾지 못했다", None))?;
-    let io = IoWorker::start()
-        .map_err(|err| unreadable(&format!("작업 스레드를 띄우지 못했다: {err}"), None))?;
+    let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했다", None))?;
     let path = dir.join(CONNECTIONS_FILE);
     let load = io.run(move || load_connections(&dir));
     let task = cx.spawn(async move |this, cx| {

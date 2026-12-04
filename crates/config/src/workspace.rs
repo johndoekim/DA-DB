@@ -1,0 +1,356 @@
+//! 에디터 작업 공간 파일(`editor/workspace.toml`과 탭마다 `tab-{id}.sql`).
+//!
+//! 앱을 다시 열면 에디터 내용을 되살리려고 둔다. 목록 파일에는 탭마다 연결된 SQL 파일, 그 파일과 내용이
+//! 다른지, 커서를 적고, 내용은 탭마다 따로 둔다. P2의 에디터 탭은 목록에 항목을 더한다.
+//!
+//! 호환 규칙은 연결 목록 파일과 같다. 칸을 더할 때마다 [`WORKSPACE_VERSION`]을 올리고, 더 높은 버전이나
+//! 모르는 칸이 있는 파일은 읽지 않는다.
+
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::file::write_synced;
+
+/// 설정 폴더 아래 작업 공간 폴더 이름.
+pub const WORKSPACE_DIR: &str = "editor";
+/// 작업 공간 목록 파일 이름.
+pub const WORKSPACE_FILE: &str = "workspace.toml";
+/// 이 빌드가 쓰는 작업 공간 형식 버전.
+pub const WORKSPACE_VERSION: u32 = 1;
+/// 작업 공간을 한 앱만 쓰게 잡는 잠금 파일 이름.
+pub const LOCK_FILE: &str = "workspace.lock";
+
+/// 탭 번호. 내용 파일 이름(`tab-{id}.sql`)에 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TabId(pub u32);
+
+/// 목록 파일의 탭 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTab {
+    /// 탭 번호.
+    pub id: TabId,
+    /// 탭이 연결된 SQL 파일. 파일에 저장한 적이 없으면 `None`이다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    /// 내용이 연결된 파일과 다르다. 파일이 없으면 `false`다.
+    pub modified: bool,
+    /// 커서의 바이트 위치.
+    pub cursor: usize,
+}
+
+/// 작업 공간 목록.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedWorkspace {
+    /// 탭들. 이 빌드는 하나만 쓴다.
+    pub tabs: Vec<SavedTab>,
+}
+
+/// 읽은 탭 하나와 그 내용.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedTab {
+    /// 목록의 탭.
+    pub tab: SavedTab,
+    /// 내용 파일의 글. 파일이 없으면 빈 글이다.
+    pub text: String,
+}
+
+/// 작업 공간을 읽거나 쓰지 못했다. 읽지 못한 파일은 덮어쓰지 않는다.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+    /// 파일을 읽거나 쓰지 못했다.
+    #[error("파일을 읽거나 쓰지 못했다: {0}")]
+    Io(#[source] io::Error),
+    /// TOML 문법이 틀렸다.
+    #[error("TOML 문법 오류: {0}")]
+    Syntax(String),
+    /// 이 앱보다 새 버전의 앱이 쓴 파일이다.
+    #[error("더 새 버전의 앱이 쓴 파일이다(version {found})")]
+    NewerVersion {
+        /// 파일의 `version`.
+        found: i64,
+    },
+    /// 문법은 맞지만 형식이 다르다(버전 없음, 모르는 칸, 파일에 쓸 수 없는 경로 등).
+    #[error("형식이 맞지 않는다: {0}")]
+    Format(String),
+}
+
+/// 작업 공간을 잡지 못했다.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    /// 다른 앱이 이미 잡고 있다.
+    #[error("다른 DA-DB 창이 SQL 보존을 쓰고 있다")]
+    Held,
+    /// 잠금 파일을 만들거나 열지 못했다.
+    #[error("잠금 파일을 열지 못했다: {0}")]
+    Io(#[source] io::Error),
+}
+
+/// 작업 공간을 잡고 있다. 버리면 놓는다.
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    _file: fs::File,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceFileIn {
+    #[expect(
+        dead_code,
+        reason = "버전은 구조체로 읽기 전에 따로 확인한다. 모르는 칸 검사를 위해 칸만 둔다"
+    )]
+    version: u32,
+    #[serde(default)]
+    tabs: Vec<SavedTab>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceFileOut<'a> {
+    version: u32,
+    tabs: &'a [SavedTab],
+}
+
+/// 목록 파일 내용을 읽는다.
+///
+/// # Errors
+///
+/// 문법 오류, 버전이 없거나 이 앱보다 높음, 모르는 칸이면 [`WorkspaceError`].
+pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
+    let table: toml::Table = toml::from_str(text).map_err(|err: toml::de::Error| {
+        let line = err
+            .span()
+            .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+        WorkspaceError::Syntax(match line {
+            Some(line) => format!("{}번째 줄: {}", line, err.message().trim()),
+            None => err.message().trim().to_owned(),
+        })
+    })?;
+    match table.get("version") {
+        None => return Err(WorkspaceError::Format("version이 없다".into())),
+        Some(toml::Value::Integer(found)) if *found > i64::from(WORKSPACE_VERSION) => {
+            return Err(WorkspaceError::NewerVersion { found: *found });
+        }
+        Some(toml::Value::Integer(found)) if *found < 1 => {
+            return Err(WorkspaceError::Format(format!(
+                "version은 1 이상이다: {found}"
+            )));
+        }
+        Some(toml::Value::Integer(_)) => {}
+        Some(_) => return Err(WorkspaceError::Format("version은 정수다".into())),
+    }
+    let file: WorkspaceFileIn = toml::Value::Table(table)
+        .try_into()
+        .map_err(|err: toml::de::Error| WorkspaceError::Format(err.to_string()))?;
+    Ok(SavedWorkspace { tabs: file.tabs })
+}
+
+/// 작업 공간 목록을 파일 내용으로 만든다.
+///
+/// # Errors
+///
+/// 유니코드가 아닌 경로처럼 TOML에 쓸 수 없는 값이 있으면 [`WorkspaceError::Format`].
+pub fn render_workspace(workspace: &SavedWorkspace) -> Result<String, WorkspaceError> {
+    toml::to_string(&WorkspaceFileOut {
+        version: WORKSPACE_VERSION,
+        tabs: &workspace.tabs,
+    })
+    .map_err(|err| WorkspaceError::Format(err.to_string()))
+}
+
+/// `config_dir`의 작업 공간을 읽는다. 목록 파일이 없으면 `None`이다.
+///
+/// # Errors
+///
+/// 파일을 읽지 못하거나 [`parse_workspace`]가 실패하면 [`WorkspaceError`].
+pub fn load_workspace(config_dir: &Path) -> Result<Option<Vec<LoadedTab>>, WorkspaceError> {
+    let dir = config_dir.join(WORKSPACE_DIR);
+    let text = match fs::read_to_string(dir.join(WORKSPACE_FILE)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    };
+    let workspace = parse_workspace(&text)?;
+    workspace
+        .tabs
+        .into_iter()
+        .map(|tab| {
+            let text = match fs::read_to_string(dir.join(tab_file_name(tab.id))) {
+                Ok(text) => text,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(WorkspaceError::Io(err)),
+            };
+            Ok(LoadedTab { tab, text })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// `config_dir`에 작업 공간을 저장한다. 폴더가 없으면 만든다.
+///
+/// 내용 파일을 먼저 쓰고 목록 파일을 쓴다. 파일마다 같은 폴더의 임시 파일에 다 쓴 뒤 이름을 바꾸므로,
+/// 쓰다가 실패하거나 앱이 죽어도 이전 파일이 남는다.
+///
+/// # Errors
+///
+/// 폴더를 만들거나 파일을 쓰지 못하면 [`WorkspaceError::Io`], 목록을 그리지 못하면
+/// [`WorkspaceError::Format`].
+pub fn save_workspace(
+    config_dir: &Path,
+    workspace: &SavedWorkspace,
+    texts: &[(TabId, &str)],
+) -> Result<(), WorkspaceError> {
+    let list = render_workspace(workspace)?;
+    let dir = config_dir.join(WORKSPACE_DIR);
+    fs::create_dir_all(&dir).map_err(WorkspaceError::Io)?;
+    for (id, text) in texts {
+        replace_file(&dir.join(tab_file_name(*id)), text.as_bytes()).map_err(WorkspaceError::Io)?;
+    }
+    replace_file(&dir.join(WORKSPACE_FILE), list.as_bytes()).map_err(WorkspaceError::Io)
+}
+
+/// `config_dir`의 작업 공간을 이 앱이 쓰도록 잡는다. 폴더가 없으면 만든다.
+///
+/// # Errors
+///
+/// 다른 앱이 잡고 있으면 [`LockError::Held`], 잠금 파일을 열지 못하면 [`LockError::Io`].
+pub fn lock_workspace(config_dir: &Path) -> Result<WorkspaceLock, LockError> {
+    let dir = config_dir.join(WORKSPACE_DIR);
+    fs::create_dir_all(&dir).map_err(LockError::Io)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))
+        .map_err(LockError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(WorkspaceLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(LockError::Held),
+        Err(TryLockError::Error(err)) => Err(LockError::Io(err)),
+    }
+}
+
+fn tab_file_name(id: TabId) -> String {
+    format!("tab-{}.sql", id.0)
+}
+
+/// `path`를 `bytes`로 바꾼다. 같은 폴더의 임시 파일(`{이름}.{pid}.tmp`)에 다 쓴 뒤 이름을 바꾼다.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let temp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    let result = write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        // 남은 임시 파일만 치운다. 실패해도 원래 에러를 알린다.
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{
+        LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR, WorkspaceError, load_workspace,
+        lock_workspace, parse_workspace, render_workspace, save_workspace,
+    };
+
+    fn one_tab(file: Option<&str>, modified: bool, cursor: usize) -> SavedWorkspace {
+        SavedWorkspace {
+            tabs: vec![SavedTab {
+                id: TabId(1),
+                file: file.map(PathBuf::from),
+                modified,
+                cursor,
+            }],
+        }
+    }
+
+    #[test]
+    fn workspace_round_trips_tab_fields() {
+        let workspace = one_tab(Some(r"C:\Users\me\쿼리 모음\report.sql"), true, 120);
+
+        let parsed = parse_workspace(&render_workspace(&workspace).unwrap()).unwrap();
+
+        assert_eq!(parsed, workspace);
+    }
+
+    #[test]
+    fn untitled_tab_has_no_file_field() {
+        let workspace = one_tab(None, false, 0);
+
+        let text = render_workspace(&workspace).unwrap();
+
+        assert!(!text.contains("file"), "{text}");
+        assert_eq!(parse_workspace(&text).unwrap(), workspace);
+    }
+
+    #[test]
+    fn newer_version_is_refused() {
+        let text = "version = 2\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
+
+        assert!(matches!(
+            parse_workspace(text),
+            Err(WorkspaceError::NewerVersion { found: 2 })
+        ));
+    }
+
+    #[test]
+    fn unknown_field_is_refused() {
+        let text = "version = 1\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\ncolor = 1\n";
+
+        assert!(matches!(
+            parse_workspace(text),
+            Err(WorkspaceError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn missing_workspace_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(load_workspace(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn save_then_load_returns_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = one_tab(None, false, 3);
+        let text = "SELECT '가';\r\n";
+
+        save_workspace(dir.path(), &workspace, &[(TabId(1), text)]).unwrap();
+        let loaded = load_workspace(dir.path()).unwrap().unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tab, workspace.tabs[0]);
+        assert_eq!(loaded[0].text.as_bytes(), text.as_bytes());
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(WORKSPACE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn second_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = lock_workspace(dir.path()).unwrap();
+
+        assert!(matches!(lock_workspace(dir.path()), Err(LockError::Held)));
+    }
+
+    #[test]
+    fn lock_is_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(lock_workspace(dir.path()).unwrap());
+
+        assert!(lock_workspace(dir.path()).is_ok());
+    }
+}

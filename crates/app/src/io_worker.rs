@@ -1,8 +1,12 @@
-//! 연결 파일과 키체인 작업을 차례로 하는 스레드.
+//! 파일과 키체인 작업을 차례로 하는 스레드.
 //!
 //! 파일 쓰기와 키체인 호출은 막힐 수 있어 UI 스레드에서 하지 않는다. 한 스레드가 받은 순서대로 하므로
 //! 연달아 저장해도 마지막 상태가 마지막에 쓰이고, 같은 키체인 항목을 두 스레드가 동시에 다루지 않는다
 //! (Windows 저장소는 그때 순서를 지키지 않는다).
+//!
+//! 앱은 둘을 띄운다. `dadb-io`는 설정 폴더(연결 목록, 에디터 작업 공간)와 키체인을, `dadb-files`는 사용자가
+//! 고른 SQL 파일을 맡는다(#50). 사용자 파일은 네트워크 드라이브처럼 오래 막힐 수 있어, 그동안 연결과
+//! 보존이 기다리지 않게 나눈다.
 
 use std::future::Future;
 use std::io;
@@ -10,7 +14,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
-const THREAD_NAME: &str = "dadb-io";
+/// 설정 폴더와 키체인을 맡는 스레드 이름.
+pub const SETTINGS_THREAD: &str = "dadb-io";
+/// 사용자가 고른 SQL 파일을 맡는 스레드 이름.
+pub const FILES_THREAD: &str = "dadb-files";
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -20,16 +27,19 @@ pub struct IoWorker {
 }
 
 impl IoWorker {
-    /// 스레드를 띄운다.
+    /// 설정 폴더와 키체인을 맡는 스레드를 띄운다.
     pub fn start() -> io::Result<Arc<Self>> {
+        Self::start_named(SETTINGS_THREAD)
+    }
+
+    /// `name` 스레드를 띄운다.
+    pub fn start_named(name: &str) -> io::Result<Arc<Self>> {
         let (jobs, queue) = channel::<Job>();
-        thread::Builder::new()
-            .name(THREAD_NAME.into())
-            .spawn(move || {
-                for job in queue {
-                    job();
-                }
-            })?;
+        thread::Builder::new().name(name.into()).spawn(move || {
+            for job in queue {
+                job();
+            }
+        })?;
         Ok(Arc::new(Self { jobs }))
     }
 

@@ -47,16 +47,28 @@ const PLACEHOLDER: &str = "여기에 SQL을 입력한다";
 /// 사용자가 실행을 요청했다(Ctrl+Enter).
 pub struct RunRequested;
 
+/// 사용자가 글을 바꿨다. 코드로 넣은 글(`restore`, `set_value`)에는 오지 않는다.
+pub struct Edited;
+
+/// 에디터가 입력을 받는지. 시작할 때 이전 SQL을 되살리는 동안 잠근다(#50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Open,
+    Locked,
+}
+
 /// SQL 문법 강조가 켜진 코드 에디터.
 pub struct SqlEditor {
     state: Entity<EditorState>,
     completion: Rc<SqlCompletion>,
     /// 지금 연결의 스키마 트리를 지켜본다. 불러오기가 끝나면 자동완성 메뉴를 다시 채운다.
     catalog_watch: Option<Subscription>,
+    lock: Lock,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<RunRequested> for SqlEditor {}
+impl EventEmitter<Edited> for SqlEditor {}
 
 impl SqlEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -76,16 +88,20 @@ impl SqlEditor {
         // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다. 자동완성 메뉴는
         // Ctrl+Enter를 받지 않고 넘기므로, 열린 메뉴를 닫고 실행한다.
         // 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
-        let run = cx.subscribe(&state, |editor, state, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                state.update(cx, EditorState::dismiss_completion_overlay);
-                editor.completion.abandon(cx);
-                cx.emit(RunRequested);
-            }
-        });
+        let run = cx.subscribe(
+            &state,
+            |editor, state, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    state.update(cx, EditorState::dismiss_completion_overlay);
+                    editor.completion.abandon(cx);
+                    cx.emit(RunRequested);
+                }
+                InputEvent::Change => cx.emit(Edited),
+                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         // GPUI Kit은 한글 조합 중에도 열린 메뉴를 닫지 않는다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로,
         // 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다. 조합이 시작되면 닫는다.
         let composing = cx.observe_in(&state, window, |_, state, window, cx| {
@@ -101,6 +117,7 @@ impl SqlEditor {
             state,
             completion,
             catalog_watch: None,
+            lock: Lock::Open,
             _subscriptions: vec![run, composing],
         }
     }
@@ -182,6 +199,45 @@ impl SqlEditor {
 
     pub fn text(&self, cx: &App) -> gpui_kit::SharedString {
         self.state.read(cx).value()
+    }
+
+    /// 보존할 글과 커서(바이트 위치).
+    pub fn snapshot(&self, cx: &App) -> (String, usize) {
+        let state = self.state.read(cx);
+        (state.value().to_string(), state.cursor())
+    }
+
+    /// 글을 `text`로 바꾸고 커서를 `cursor`(바이트, 글자 경계)에 둔다. 되돌리기 기록을 비우고 [`Edited`]를
+    /// 보내지 않는다(`EditorState::set_value`). 되살린 글이 되돌리기로 사라지지 않는다.
+    pub fn restore(&self, text: &str, cursor: usize, window: &mut Window, cx: &mut App) {
+        let text = text.to_owned();
+        self.state.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    }
+
+    /// 입력을 막는다. 그리기에서 에디터 요소에 넘긴다(상태에 걸면 요소가 그릴 때 덮어쓴다).
+    pub fn lock(&mut self, cx: &mut Context<Self>) {
+        self.lock = Lock::Locked;
+        cx.notify();
+    }
+
+    pub fn unlock(&mut self, cx: &mut Context<Self>) {
+        self.lock = Lock::Open;
+        cx.notify();
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock == Lock::Locked
+    }
+
+    /// 사용자가 친 것처럼 커서 자리에 `text`를 넣는다(입력 처리기 경로라 [`Edited`]가 온다).
+    #[cfg(test)]
+    pub fn type_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.replace_text_in_range(None, text, window, cx);
+        });
     }
 
     /// 선택 영역의 바이트 범위. 선택이 없으면 커서 위치의 빈 범위다. 커서가 여럿이면 활성 선택이다.
@@ -301,6 +357,7 @@ impl Render for SqlEditor {
             .child(
                 Editor::new(&self.state)
                     .aria_label("SQL 에디터")
+                    .disabled(self.is_locked())
                     .size_full(),
             )
     }
@@ -739,5 +796,24 @@ mod tests {
 
         assert_eq!(editor.text(cx), "한글 ");
         assert_eq!(editor.marked_range(cx), None);
+    }
+
+    /// 큰 SQL을 넣고 한 번 그리는 데 걸리는 시간. 열기 크기 한도(`sql_file::OPEN_LIMIT_BYTES`)를 정할 때 썼다(#50).
+    #[gpui_kit::test]
+    #[ignore = "측정용(#50): cargo test -p dadb-app --release -- --ignored large_sql_set_value_time --nocapture"]
+    fn large_sql_set_value_time(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        let line = "INSERT INTO t (id, name, memo) VALUES (1, '가나다', 'abcdefghij');\n";
+        for mb in [1_usize, 5, 10, 20] {
+            let text = line.repeat(mb * 1024 * 1024 / line.len());
+            let start = std::time::Instant::now();
+            editor.set(&text, 0..0, cx);
+            let set = start.elapsed();
+            let start = std::time::Instant::now();
+            cx.update_window(editor.handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            let draw = start.elapsed();
+            println!("{mb} MB: set_value {set:?}, 첫 그리기 {draw:?}");
+        }
     }
 }

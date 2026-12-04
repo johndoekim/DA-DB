@@ -510,7 +510,7 @@ pub fn save_connections(dir: &Path, profiles: &[ConnectionProfile]) -> Result<()
     result.map_err(SaveError::Io)
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()

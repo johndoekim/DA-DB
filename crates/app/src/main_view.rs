@@ -12,17 +12,20 @@ use dadb_core::{
     ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SshConfig, SshFailure,
     statements_to_run,
 };
+use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window, div, relative,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, relative,
 };
 
 use crate::catalog_model::CatalogModel;
-use crate::confirm_dialog::{RunningAction, open_risk_confirm, open_running_write_confirm};
+use crate::confirm_dialog::{
+    RunningAction, open_risk_confirm, open_running_write_confirm, open_unsaved_confirm,
+};
 use crate::connection_dialog::{
     ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
     open_delete_confirm, open_secret_prompt,
@@ -34,13 +37,74 @@ use crate::connection_panel::{
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::host_key_dialog::open_host_key_confirm;
+use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
 use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
+use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
 use crate::startup_probe::record_ready;
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
+
+gpui_kit::actions!(
+    main_view,
+    [
+        /// 빈 SQL로 바꾼다(파일 연결을 끊는다). 사라질 글이 있으면 먼저 묻는다.
+        NewSql,
+        /// 열기 창에서 고른 SQL 파일을 연다. 사라질 글이 있으면 먼저 묻는다.
+        OpenSql,
+        /// 연결된 파일에 저장한다. 파일이 없으면 저장 창을 띄운다.
+        SaveSql,
+        /// 저장 창에서 고른 파일에 저장하고 그 파일로 연결한다.
+        SaveSqlAs,
+    ]
+);
+
+/// 파일 단축키가 듣는 문맥. 창의 화면 전체(에디터, 결과 표, 연결 패널)다. 대화상자는 창 위 층이라 이 문맥
+/// 밖이고, 그 안에서는 듣지 않는다.
+const KEY_CONTEXT: &str = "MainView";
+
+#[cfg(target_os = "macos")]
+const FILE_KEYS: [&str; 4] = ["cmd-n", "cmd-o", "cmd-s", "cmd-shift-s"];
+#[cfg(not(target_os = "macos"))]
+const FILE_KEYS: [&str; 4] = ["ctrl-n", "ctrl-o", "ctrl-s", "ctrl-shift-s"];
+
+/// 파일 단축키(새로, 열기, 저장, 다른 이름으로)를 묶는다.
+pub fn bind_keys(cx: &mut App) {
+    let [new, open, save, save_as] = FILE_KEYS;
+    cx.bind_keys([
+        KeyBinding::new(new, NewSql, Some(KEY_CONTEXT)),
+        KeyBinding::new(open, OpenSql, Some(KEY_CONTEXT)),
+        KeyBinding::new(save, SaveSql, Some(KEY_CONTEXT)),
+        KeyBinding::new(save_as, SaveSqlAs, Some(KEY_CONTEXT)),
+    ]);
+}
+
+/// 지금 글을 통째로 바꾸는 동작. 바꾸기 전에 사라질 글이 있으면 묻는다.
+#[derive(Debug, Clone, Copy)]
+enum Replace {
+    New,
+    Open,
+}
+
+/// 창을 닫기 전에 차례로 거치는 확인. 앞의 확인을 지나면 다음으로 간다. #35가 트랜잭션 확인을 더한다.
+#[derive(Debug, Clone, Copy)]
+enum CloseStep {
+    /// 파일에 연결된 글이 바뀌었으면 저장할지 묻는다.
+    UnsavedFile,
+    /// 실행 중인 쓰기가 있으면 취소할지 묻는다.
+    RunningWrite,
+}
+
+/// 닫을 때 파일의 바뀐 내용을 어떻게 했는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileOnClose {
+    /// 바뀐 것이 없었거나 저장했다. 작업 공간 그대로 둔다.
+    Keep,
+    /// [저장 안 함]을 골랐다. 다음 실행은 파일에 저장된 글로 연다.
+    Discard,
+}
 
 /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
 struct LastRun {
@@ -139,6 +203,8 @@ pub struct MainView {
     panel: Entity<ConnectionPanel>,
     store: Entity<ConnectionStore>,
     editor: Entity<SqlEditor>,
+    /// 에디터 내용 보존과 되살리기(#50).
+    workspace: Entity<SqlWorkspace>,
     results: Entity<ResultPanel>,
     /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
     drivers: Vec<Arc<dyn Driver>>,
@@ -165,6 +231,8 @@ pub struct MainView {
     prompt: Option<Entity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
+    /// 마지막으로 정한 창 제목. 탭이 바뀌어 제목이 달라질 때만 창에 다시 넣는다.
+    title: String,
     /// 측정 모드에서 연결되면 실행할 쿼리.
     probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
@@ -180,12 +248,22 @@ impl MainView {
         drivers: Vec<Arc<dyn Driver>>,
         storage: Storage,
     ) -> Self {
-        let store = cx.new(|cx| ConnectionStore::new(storage.config_dir, storage.keychain, cx));
+        // 연결 목록과 에디터 작업 공간이 파일 일을 한 스레드에서 받은 순서대로 한다.
+        let io = IoWorker::start().ok();
+        let store = cx.new(|cx| {
+            ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
+        });
         let choices = driver_choices(&drivers);
         let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
+        bind_keys(cx);
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
-        // 창이 뜨자마자 입력할 수 있어야 한다(콜드 스타트의 끝점이 "입력할 수 있을 때"다).
-        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
+        // 있을 때")은 이 뒤다.
+        // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
+        let files = IoWorker::start_named(FILES_THREAD).ok();
+        let workspace =
+            cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, &editor, window, cx));
+        let (title, watchers) = Self::watch_window(&workspace, window, cx);
         let results = cx.new(|cx| ResultPanel::new(window, cx));
         let panel_events = cx.subscribe_in(
             &panel,
@@ -220,31 +298,12 @@ impl MainView {
             probe_query = Some((probe.sql.clone(), FetchMode::All));
             crate::scroll_probe::start(probe, results.clone(), window);
         }
-        // 창을 닫을 때 실행 중인 쿼리를 다룬다. 닫기를 한 번 멈추고, 취소가 서버에 닿은 뒤 코드로 닫는다.
-        let closer = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            closer
-                .update(cx, |view, cx| view.should_close(window, cx))
-                .unwrap_or(true)
-        });
-        // 창 닫기가 아닌 길로 앱이 끝날 때(로그오프 등). GPUI가 200 ms까지만 기다린다.
-        let quit = cx.on_app_quit(|view, cx| {
-            let wait = if view.closing {
-                None
-            } else {
-                view.active_run(cx)
-                    .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
-            };
-            async move {
-                if let Some(wait) = wait {
-                    wait.await;
-                }
-            }
-        });
+        let quit = Self::install_close_hooks(window, cx);
         let mut view = Self {
             panel,
             store,
             editor,
+            workspace,
             results,
             drivers,
             tunnels: storage.tunnels,
@@ -258,9 +317,13 @@ impl MainView {
             dialog_form: None,
             prompt: None,
             closing: false,
+            title,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![panel_events, run, run_from_results, quit],
+            _subscriptions: [panel_events, run, run_from_results, quit]
+                .into_iter()
+                .chain(watchers)
+                .collect(),
         };
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
@@ -416,44 +479,243 @@ impl MainView {
         Some((session.handle(), state.active_run()?))
     }
 
-    /// 사용자가 창을 닫으려 한다. 실행 중이 아니면 바로 닫는다(`true`). 실행 중인 쓰기가 있으면 먼저 묻고,
-    /// 실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린 뒤 코드로 닫는다(`false`).
+    /// 창 제목과 포커스를 지켜본다. 처음 창 제목과 구독을 돌려준다.
+    /// - 창 제목은 작업 공간의 탭이 바뀌어 제목이 달라질 때만 다시 넣는다.
+    /// - 포커스가 있던 요소가 사라지면(예: 포커스가 있던 결과 탭이 다시 실행으로 바뀜) 아무 데도 포커스가
+    ///   없어 창 전체 단축키(Ctrl+S 등)가 듣지 않는다. 에디터로 돌려준다.
+    fn watch_window(
+        workspace: &Entity<SqlWorkspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (String, Vec<Subscription>) {
+        let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+        window.set_window_title(&title);
+        let retitle = cx.observe_in(workspace, window, |view, workspace, window, cx| {
+            let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+            if title != view.title {
+                window.set_window_title(&title);
+                view.title = title;
+            }
+        });
+        let refocus = cx.on_focus_lost(window, |view, window, cx| {
+            if !view.closing && view.workspace.read(cx).is_settled() {
+                view.editor
+                    .update(cx, |editor, cx| editor.focus(window, cx));
+            }
+        });
+        (title, vec![retitle, refocus])
+    }
+
+    /// 창 닫기와 앱 끝내기를 받는다.
+    /// - 창을 닫을 때 실행 중인 쿼리와 보존할 에디터 변경을 다룬다([`Self::should_close`]).
+    /// - 창 닫기가 아닌 길로 앱이 끝날 때(로그오프 등)는 GPUI가 200 ms까지만 기다린다. 에디터 내용도 그 안에
+    ///   저장한다(입력이 멈출 때 이미 저장하므로 잃는 것은 마지막 1초 몫까지다).
+    fn install_close_hooks(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        let closer = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closer
+                .update(cx, |view, cx| view.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        cx.on_app_quit(|view, cx| {
+            let wait = if view.closing {
+                None
+            } else {
+                view.active_run(cx)
+                    .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
+            };
+            let flush = view.workspace.update(cx, SqlWorkspace::flush);
+            async move {
+                flush.await;
+                if let Some(wait) = wait {
+                    wait.await;
+                }
+            }
+        })
+    }
+
+    /// 사용자가 창을 닫으려 한다. 물을 것도, 기다릴 것도 없으면 바로 닫는다(`true`). 아니면 확인을 차례로
+    /// 거친 뒤 코드로 닫는다(`false`, [`Self::close_from`]).
+    /// - 파일에 연결된 글이 바뀌었으면 저장할지 먼저 묻는다(#50).
+    /// - 실행 중인 쓰기가 있으면 취소할지 묻고, 실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`])
+    ///   기다린다.
+    /// - 보존할 에디터 변경이 있으면 작업 공간 저장이 끝난 뒤 닫는다(#50).
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             return false;
         }
-        if self.active_run(cx).is_none() {
+        let workspace = self.workspace.read(cx);
+        let quiet = !workspace.asks_before_close(cx)
+            && !workspace.has_unsaved()
+            && self.active_run(cx).is_none();
+        if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
             self.results.update(cx, |panel, _| panel.discard_export());
             return true;
         }
-        match self.running_write_preview(cx) {
-            Some(preview) => {
-                let view = cx.entity().downgrade();
-                let close: OnConfirm = Rc::new(move |window, cx| {
-                    view.update(cx, |view, cx| view.begin_close(window, cx))
-                        .ok();
-                });
-                open_running_write_confirm(window, cx, &preview, RunningAction::Close, close);
-            }
-            None => self.begin_close(window, cx),
-        }
+        self.close_from(CloseStep::UnsavedFile, FileOnClose::Keep, window, cx);
         false
     }
 
+    /// 닫기 확인을 `step`부터 거친다. 묻는 창에서 취소하면 멈추고 창은 남는다. 마지막 확인을 지나면
+    /// [`Self::begin_close`]로 닫는다. 확인할 때마다 그때의 상태를 다시 본다(창이 떠 있는 사이 실행이
+    /// 끝났을 수 있다).
+    fn close_from(
+        &mut self,
+        step: CloseStep,
+        file: FileOnClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match step {
+            CloseStep::UnsavedFile => {
+                let workspace = self.workspace.read(cx);
+                if !workspace.asks_before_close(cx) {
+                    self.close_from(CloseStep::RunningWrite, file, window, cx);
+                    return;
+                }
+                let name = workspace.display_name();
+                let view = cx.entity().downgrade();
+                let on_save: OnConfirm = Rc::new(move |window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.save_then(window, cx, |view, window, cx| {
+                            view.close_from(CloseStep::RunningWrite, FileOnClose::Keep, window, cx);
+                        });
+                    })
+                    .ok();
+                });
+                let view = cx.entity().downgrade();
+                let on_discard: OnConfirm = Rc::new(move |window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.close_from(CloseStep::RunningWrite, FileOnClose::Discard, window, cx);
+                    })
+                    .ok();
+                });
+                open_unsaved_confirm(window, cx, &name, on_save, on_discard);
+            }
+            CloseStep::RunningWrite => match self.running_write_preview(cx) {
+                Some(preview) => {
+                    let view = cx.entity().downgrade();
+                    let close: OnConfirm = Rc::new(move |window, cx| {
+                        view.update(cx, |view, cx| view.begin_close(file, window, cx))
+                            .ok();
+                    });
+                    open_running_write_confirm(window, cx, &preview, RunningAction::Close, close);
+                }
+                None => self.begin_close(file, window, cx),
+            },
+        }
+    }
+
     /// 실행 중인 쿼리에 취소를 보내고, 서버에 닿으면(또는 [`CLOSE_WAIT`]이 지나면) 창을 닫는다. 그사이
-    /// 실행이 끝났으면 바로 닫는다.
-    fn begin_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 실행이 끝났으면 바로 닫는다. 에디터 내용 저장이 끝나기 전에는 닫지 않는다. `file`이
+    /// [`FileOnClose::Discard`]면 파일의 바뀐 내용을 버리고 작업 공간에 쓴다.
+    fn begin_close(&mut self, file: FileOnClose, window: &mut Window, cx: &mut Context<Self>) {
         self.closing = true;
+        if file == FileOnClose::Discard {
+            self.workspace.update(cx, SqlWorkspace::forget_file_changes);
+        }
         let wait = self
             .active_run(cx)
             .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT));
+        if wait.is_none() {
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
+            self.results.update(cx, |panel, _| panel.discard_export());
+        }
         self.results.update(cx, ResultPanel::show_closing);
+        // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
+        let flush = self.workspace.update(cx, SqlWorkspace::flush);
+        let limit = cx.background_executor().timer(FLUSH_WAIT);
         cx.spawn_in(window, async move |_, cx| {
             if let Some(wait) = wait {
                 wait.await;
             }
+            first_of(flush, limit).await;
             cx.update(|window, _| window.remove_window()).ok();
+        })
+        .detach();
+    }
+
+    /// 파일 동작을 받을 수 있는지. 되살리기가 끝나기 전과 창을 닫는 중에는 받지 않는다.
+    fn files_ready(&self, cx: &App) -> bool {
+        !self.closing && self.workspace.read(cx).is_settled()
+    }
+
+    fn new_sql(&mut self, _: &NewSql, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_after_asking(Replace::New, window, cx);
+    }
+
+    fn open_sql(&mut self, _: &OpenSql, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_after_asking(Replace::Open, window, cx);
+    }
+
+    fn save_sql(&mut self, _: &SaveSql, _: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            self.workspace.update(cx, SqlWorkspace::save).detach();
+        }
+    }
+
+    fn save_sql_as(&mut self, _: &SaveSqlAs, _: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            self.workspace.update(cx, SqlWorkspace::save_as).detach();
+        }
+    }
+
+    /// 지금 글을 `replace`로 바꾼다. 사라질 글이 있으면 먼저 묻는다: [저장]은 저장이 끝나면 바꾸고,
+    /// [저장 안 함]은 바로 바꾸고, [취소]는 아무것도 하지 않는다.
+    fn replace_after_asking(
+        &mut self,
+        replace: Replace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files_ready(cx) {
+            return;
+        }
+        let workspace = self.workspace.read(cx);
+        if !workspace.asks_before_discard(cx) {
+            self.replace_now(replace, window, cx);
+            return;
+        }
+        let name = workspace.display_name();
+        let view = cx.entity().downgrade();
+        let on_save: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.save_then(window, cx, move |view, window, cx| {
+                    view.replace_now(replace, window, cx);
+                });
+            })
+            .ok();
+        });
+        let view = cx.entity().downgrade();
+        let on_discard: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| view.replace_now(replace, window, cx))
+                .ok();
+        });
+        open_unsaved_confirm(window, cx, &name, on_save, on_discard);
+    }
+
+    fn replace_now(&mut self, replace: Replace, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| match replace {
+            Replace::New => workspace.new_untitled(window, cx),
+            Replace::Open => SqlWorkspace::prompt_open(window, cx),
+        });
+    }
+
+    /// 파일을 저장하고, 저장했으면 `then`을 한다. 저장 창을 닫았거나 쓰지 못했으면 멈춘다(이유는 에디터 위
+    /// 줄에 보인다).
+    fn save_then(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let saved = self.workspace.update(cx, SqlWorkspace::save);
+        cx.spawn_in(window, async move |view, cx| {
+            if saved.await == SaveOutcome::Saved {
+                view.update_in(cx, |view, window, cx| then(view, window, cx))
+                    .ok();
+            }
         })
         .detach();
     }
@@ -932,8 +1194,14 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.startup_probe.take() {
-            schedule_ready_record(window, self.editor.clone(), path);
+            schedule_ready_record(window, self.editor.clone(), self.workspace.clone(), path);
         }
+        let workspace = self.workspace.read(cx);
+        let notice = workspace.notice();
+        let (file, file_error) = (
+            file_label(workspace.tab()),
+            workspace.file_error().map(str::to_owned),
+        );
         // 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
         let band = match self.panel.read(cx).status() {
             ConnectionStatus::Connected {
@@ -946,6 +1214,7 @@ impl Render for MainView {
         };
         let theme = cx.theme();
         let (danger, danger_foreground) = (theme.danger, theme.danger_foreground);
+        let muted = theme.muted_foreground;
         let work = v_flex()
             .size_full()
             .min_w_0()
@@ -958,22 +1227,95 @@ impl Render for MainView {
                     ),
                 )
             })
+            .when_some(notice, |column, text| {
+                column.child(
+                    h_flex()
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .child(Label::new(text).id("editor-notice").text_color(muted)),
+                )
+            })
+            .child(Self::render_file_bar(file, file_error, danger, cx))
             .child(div().h(relative(0.35)).child(self.editor.clone()))
             .child(div().flex_1().min_h_0().child(self.results.clone()));
         // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
-        h_resizable("main-split")
+        let split = h_resizable("main-split")
             .child(
                 resizable_panel()
                     .size(PANEL_DEFAULT_WIDTH)
                     .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
                     .child(self.panel.clone()),
             )
-            .child(resizable_panel().child(work))
+            .child(resizable_panel().child(work));
+        div()
+            .size_full()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::new_sql))
+            .on_action(cx.listener(Self::open_sql))
+            .on_action(cx.listener(Self::save_sql))
+            .on_action(cx.listener(Self::save_sql_as))
+            .child(split)
     }
 }
 
-/// 이번 프레임을 그린 직후 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을 끝낸다.
-/// 포커스가 아직 없으면 다음 프레임으로 미룬다. 포커스 전 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
+impl MainView {
+    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 파일 버튼.
+    fn render_file_bar(
+        file: String,
+        file_error: Option<String>,
+        danger: gpui_kit::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .child(Label::new(file).id("editor-file"))
+            .when_some(file_error, |bar, text| {
+                bar.child(Label::new(text).id("editor-file-error").text_color(danger))
+            })
+            .child(div().flex_1())
+            .child(Button::new("file-new").label("새로").on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.replace_after_asking(Replace::New, window, cx);
+                },
+            )))
+            .child(Button::new("file-open").label("열기").on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.replace_after_asking(Replace::Open, window, cx);
+                },
+            )))
+            .child(Button::new("file-save").label("저장").on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.save_sql(&SaveSql, window, cx);
+                },
+            )))
+            .child(
+                Button::new("file-save-as")
+                    .label("다른 이름으로")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.save_sql_as(&SaveSqlAs, window, cx);
+                    })),
+            )
+    }
+}
+
+/// 두 future 가운데 먼저 끝나는 쪽을 기다린다.
+async fn first_of(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+    std::future::poll_fn(|cx| {
+        if first.as_mut().poll(cx).is_ready() || second.as_mut().poll(cx).is_ready() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// 대화상자와 패널에 넘기는 드라이버 목록. 순서는 `drivers`의 순서다.
 fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
     drivers
@@ -982,14 +1324,21 @@ fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
         .collect()
 }
 
-fn schedule_ready_record(window: &Window, editor: Entity<SqlEditor>, path: PathBuf) {
+/// 이번 프레임을 그린 직후 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을
+/// 끝낸다. 아직이면 다음 프레임으로 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
+fn schedule_ready_record(
+    window: &Window,
+    editor: Entity<SqlEditor>,
+    workspace: Entity<SqlWorkspace>,
+    path: PathBuf,
+) {
     window.on_next_frame(move |window, cx| {
-        if editor.read(cx).is_focused(window, cx) {
+        if workspace.read(cx).is_settled() && editor.read(cx).is_focused(window, cx) {
             // 쓰기에 실패해도 끝낸다. 스크립트가 결과 파일이 없는 것으로 실패를 알아챈다.
             let _ = record_ready(&path, SystemTime::now());
             cx.quit();
         } else {
-            schedule_ready_record(window, editor, path);
+            schedule_ready_record(window, editor, workspace, path);
         }
     });
 }
@@ -1037,8 +1386,10 @@ mod tests {
     use crate::session::SessionEvent;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
+    mod file;
     mod ssh;
     mod ssh_form;
+    mod workspace;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
     struct Fixture {
@@ -1069,8 +1420,36 @@ mod tests {
         }
     }
 
-    /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
+    /// [`open_raw`]로 창을 열고 에디터 되살리기(#50)가 끝날 때까지 기다린다. 그 전에는 에디터가 잠겨
+    /// 입력을 받지 않는다.
     fn open_with(
+        cx: &mut TestAppContext,
+        fixture: &Fixture,
+        probes: Probes,
+    ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>) {
+        let opened = open_raw(cx, fixture, probes);
+        wait_workspace(cx, &opened.1);
+        opened
+    }
+
+    /// 창을 열고 되살리기를 기다리지 않는다.
+    fn open_unsettled(
+        cx: &mut TestAppContext,
+        fixture: &Fixture,
+    ) -> (AnyWindowHandle, Entity<MainView>) {
+        let (handle, view, _) = open_raw(cx, fixture, Probes::default());
+        (handle, view)
+    }
+
+    /// 에디터 되살리기가 끝날 때까지 기다린다.
+    fn wait_workspace(cx: &mut TestAppContext, view: &Entity<MainView>) {
+        settle(cx, |cx| {
+            cx.update(|cx| view.read(cx).workspace.read(cx).is_settled())
+        });
+    }
+
+    /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
+    fn open_raw(
         cx: &mut TestAppContext,
         fixture: &Fixture,
         probes: Probes,
@@ -1114,7 +1493,7 @@ mod tests {
             .into_iter()
             .map(|driver| Arc::new(driver) as Arc<dyn Driver>)
             .collect();
-        cx.update(|cx| {
+        let opened = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
@@ -1126,7 +1505,9 @@ mod tests {
                 cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
             })
             .unwrap()
-        })
+        });
+        wait_workspace(cx, &opened.1);
+        opened
     }
 
     fn open_main_view(

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-02
+last_verified: 2026-12-04
 ---
 
 # GPUI 작업 시 주의
@@ -65,6 +65,13 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - **한글 조합 중에도 메뉴가 닫히지 않는다.** 에디터 상태를 `observe_in`해서 조합(`marked_text_range`)이 시작되면 닫는다. 새로 여는 요청은 GPUI Kit이 조합 중에 막는다.
   - `lsp-types`는 `Position` 말고는 다시 내보내지 않아 앱이 같은 버전(`=0.97.0`)을 직접 의존한다.
   - **헤드리스 테스트에서 Enter·Tab은 `window.press`로 누른다.** `simulate_keystrokes`는 동작을 처리한 뒤에도 흉내 낸 IME 글자(`\n`, `\t`)를 다시 넣는다. 메뉴가 Enter를 받아 넣은 뒤 줄바꿈이 하나 더 생긴다. 실제 Windows에서는 생기지 않는다(`check_ime.ps1` C10, #25).
+- **에디터 글을 통째로 바꿀 때는 `EditorState::set_value`**(#50, `SqlEditor::restore`). 되돌리기 기록을 비우고 `InputEvent::Change`를 보내지 않는다. 그래서 되살리거나 연 글이 Ctrl+Z로 사라지지 않고, 사용자가 고친 것(`Change`)과 코드로 넣은 것이 갈린다. 커서는 그 뒤 `set_selected_range(at..at)`로 둔다(바이트, 글자 경계여야 한다).
+- **에디터를 잠글 때도 요소에 넘긴다**(#50): 입력란과 같이 `Editor::new(&state).disabled(...)`로 넘긴다. 앱은 되살리기가 끝날 때까지 에디터를 잠근다.
+- **열기 창은 `cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None })`**(#50). 시작 폴더를 줄 수 없다. 헤드리스 테스트는 `did_prompt_for_paths`로 떴는지 보고 `simulate_path_prompt_response(|_| Some(vec![경로]))`로 고른다.
+- **창 제목은 `window.set_window_title`**(#50). 매 프레임 부르지 않고 바뀔 때만 부른다(앱은 작업 공간을 `observe_in`하고 이전 제목과 비교한다). 헤드리스 테스트는 `VisualTestContext::window_title()`로 읽는다.
+- **창 전체 단축키는 맨 바깥 `div`의 `key_context`**(#50, `MainView`). 포커스가 에디터·결과 표·연결 패널 어디에 있어도 그 경로에 있어 듣는다. GPUI Kit 대화상자는 `Root`가 창 위 층에 그려 이 문맥 밖이므로, 대화상자 안에서는 듣지 않는다. **포커스가 아무 데도 없으면 키는 루트로만 가서 듣지 않는다.** 포커스가 있던 요소가 그려지지 않게 되면(예: 포커스가 있던 결과 탭이 다시 실행으로 바뀜) 그렇게 된다. `cx.on_focus_lost(window, …)`로 에디터에 포커스를 돌려준다(#50 최종 검토).
+- **앱 종료 훅에서는 `cx.spawn` 작업을 기다리지 않는다**(#50 최종 검토). `cx.on_app_quit`가 돌려준 future는 GPUI가 메인 스레드를 세워 둔 채 최대 200 ms poll한다. 그동안 메인 스레드 작업(`cx.spawn`, `spawn_in`)은 돌지 않아, 그것을 기다리면 끝나지 않고 앱이 끝날 때마다 200 ms를 다 쓴다. 다른 스레드가 끝내는 future(tokio oneshot, `IoWorker::run`, `SessionHandle::cancel_and_wait`)만 기다린다. 헤드리스 테스트는 기다리는 동안에도 메인 스레드 작업을 돌려 이 문제를 잡지 못한다. 테스트는 future를 실행기 없이 직접 poll해서 끝나는지 본다(`flush_finishes_without_running_gpui_tasks`).
+- **헤드리스 테스트에서 엔티티는 효과를 처리할 때 정리된다**(#50). 창을 닫고 `Entity`를 놓아도 `run_until_parked`만으로는 정리되지 않아, 그 엔티티가 든 것(파일 잠금 등)이 남는다. `cx.update(|_| {})`로 효과를 처리한다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.

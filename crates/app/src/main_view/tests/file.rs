@@ -1,0 +1,337 @@
+//! SQL 파일 열기·저장과 묻기(#50): 단축키, 파일 창 흉내, 에디터 위 줄, 창 제목, 저장하지 않은 변경 묻기.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use tempfile::TempDir;
+
+use super::workspace::{open_fixture, prepare};
+use super::{
+    click, connected, editor_focused, editor_text, exists, let_settle, open_form, press,
+    press_and_settle, request_close, run_all_statements, select_shown, settle, shown, type_sql,
+    window_closed,
+};
+use crate::main_view::MainView;
+
+/// 사용자 파일을 둘 폴더와 그 안의 `a.sql`(CRLF로 끝나는 `SELECT 1;`).
+fn user_files() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    std::fs::write(&path, "SELECT 1;\r\n").unwrap();
+    (dir, path)
+}
+
+/// 에디터 위 줄의 파일 이름.
+fn file_label(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+    shown(cx, handle, "editor-file")
+}
+
+fn window_title(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+    VisualTestContext::from_window(handle, cx).window_title()
+}
+
+/// 떠 있는 열기 창에서 `path`를 고른다.
+fn answer_open(cx: &mut TestAppContext, path: &Path) {
+    let path = path.to_owned();
+    cx.simulate_path_prompt_response(move |_| Some(vec![path]));
+    cx.run_until_parked();
+}
+
+/// 떠 있는 저장 창에서 `path`를 고른다.
+fn answer_save(cx: &mut TestAppContext, path: &Path) {
+    let path = path.to_owned();
+    cx.simulate_new_path_selection(move |_| Some(path));
+    cx.run_until_parked();
+}
+
+/// Ctrl+O로 `path`를 열고 에디터 글이 `expected`가 될 때까지 기다린다. 묻지 않고 열리는 상황에서 쓴다.
+fn open_file(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    path: &Path,
+    expected: &str,
+) {
+    press(cx, handle, "ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    answer_open(cx, path);
+    settle(cx, |cx| editor_text(cx, view) == expected);
+}
+
+/// `a.sql`을 열고 글을 바꾼다.
+fn open_and_modify(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    path: &Path,
+) {
+    open_file(cx, handle, view, path, "SELECT 1;\n");
+    type_sql(cx, handle, view, "SELECT 'changed';");
+}
+
+#[gpui_kit::test]
+fn open_reads_file_into_editor(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert_eq!(window_title(cx, handle).as_deref(), Some("a.sql - DA-DB"));
+}
+
+#[gpui_kit::test]
+fn save_writes_crlf_back(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    type_sql(cx, handle, &view, "SELECT 2;\nSELECT 3;");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+    assert_eq!(window_title(cx, handle).as_deref(), Some("a.sql ● - DA-DB"));
+
+    press(cx, handle, "ctrl-s");
+
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 2;\r\nSELECT 3;");
+    assert_eq!(window_title(cx, handle).as_deref(), Some("a.sql - DA-DB"));
+}
+
+#[gpui_kit::test]
+fn save_untitled_asks_for_path(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let files = tempfile::tempdir().unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 1;");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("저장하지 않은 SQL"));
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
+    let path = files.path().join("b.sql");
+    answer_save(cx, &path);
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("b.sql"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 1;");
+}
+
+#[gpui_kit::test]
+fn save_as_keeps_line_endings_and_old_file(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    type_sql(cx, handle, &view, "SELECT 2;\nSELECT 3;");
+
+    press(cx, handle, "ctrl-shift-s");
+
+    assert!(cx.did_prompt_for_new_path());
+    let copy = files.path().join("c.sql");
+    answer_save(cx, &copy);
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("c.sql"));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"SELECT 2;\r\nSELECT 3;");
+    assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
+}
+
+#[gpui_kit::test]
+fn open_over_modified_file_asks(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    press(cx, handle, "ctrl-o");
+
+    assert!(exists(cx, handle, "unsaved-save"));
+    assert!(!cx.did_prompt_for_paths());
+    click(cx, handle, "unsaved-cancel");
+    let_settle(cx);
+    assert!(!exists(cx, handle, "unsaved-save"));
+    assert!(!cx.did_prompt_for_paths());
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+}
+
+#[gpui_kit::test]
+fn discard_then_open_replaces_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let other = files.path().join("b.sql");
+    std::fs::write(&other, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    press(cx, handle, "ctrl-o");
+    assert!(exists(cx, handle, "unsaved-discard"));
+    click(cx, handle, "unsaved-discard");
+    cx.run_until_parked();
+
+    assert!(cx.did_prompt_for_paths());
+    answer_open(cx, &other);
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'b';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("b.sql"));
+}
+
+#[gpui_kit::test]
+fn new_after_untitled_text_asks(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    // 열린 파일에서 새로 만든 뒤 글을 치면 파일 없는 글이다.
+    press(cx, handle, "ctrl-n");
+    assert_eq!(editor_text(cx, &view), "");
+    type_sql(cx, handle, &view, "SELECT 1;");
+
+    press(cx, handle, "ctrl-n");
+
+    assert!(exists(cx, handle, "unsaved-save"));
+    click(cx, handle, "unsaved-discard");
+    cx.run_until_parked();
+    assert_eq!(editor_text(cx, &view), "");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("저장하지 않은 SQL"));
+    assert_eq!(window_title(cx, handle).as_deref(), Some("DA-DB"));
+}
+
+#[gpui_kit::test]
+fn non_utf8_file_is_refused(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let bad = files.path().join("bad.sql");
+    std::fs::write(&bad, [0xB0, 0xA1]).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    press(cx, handle, "ctrl-o");
+    answer_open(cx, &bad);
+
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error")
+            .is_some_and(|text| text.contains("UTF-8 파일만 열 수 있다"))
+    });
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+}
+
+#[gpui_kit::test]
+fn closing_modified_file_asks_and_cancel_keeps_window(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    assert!(!request_close(cx, handle));
+
+    assert!(exists(cx, handle, "unsaved-save"));
+    click(cx, handle, "unsaved-cancel");
+    let_settle(cx);
+    assert!(!window_closed(cx));
+    assert!(!exists(cx, handle, "unsaved-save"));
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+}
+
+#[gpui_kit::test]
+fn close_discard_reopens_saved_file_next_time(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    assert!(!request_close(cx, handle));
+    assert!(exists(cx, handle, "unsaved-discard"));
+    click(cx, handle, "unsaved-discard");
+    settle(cx, window_closed);
+
+    // 앞 창의 화면을 놓아야 작업 공간 잠금이 풀린다(실제 앱은 프로세스가 끝난다). 놓은 엔티티는 효과를
+    // 처리할 때 정리된다.
+    drop(view);
+    cx.update(|_| {});
+
+    let (handle, view) = open_fixture(cx, &fixture);
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
+}
+
+#[gpui_kit::test]
+fn ctrl_s_from_results_saves(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 1;");
+    select_shown(cx, handle, &view, |_, _| {});
+    assert!(!editor_focused(cx, handle, &view));
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
+}
+
+#[gpui_kit::test]
+fn ctrl_n_in_connection_dialog_does_nothing(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 1;");
+    let _form = open_form(cx, handle, &view, "conn-new");
+
+    press(cx, handle, "ctrl-n");
+
+    assert_eq!(editor_text(cx, &view), "SELECT 1;");
+    assert!(!exists(cx, handle, "unsaved-save"));
+    // 대화상자를 닫으면 같은 키가 듣는다(대화상자 문맥이라 듣지 않았다는 것을 확인한다).
+    press(cx, handle, "escape");
+    settle(cx, |cx| !exists(cx, handle, "conn-form-save"));
+    press(cx, handle, "ctrl-n");
+    assert!(exists(cx, handle, "unsaved-save"));
+}
+
+#[gpui_kit::test]
+fn closing_unpreserved_untitled_text_asks(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    // 다른 창이 작업 공간을 잡고 있어 이 창은 보존하지 않는다.
+    let _other = dadb_config::lock_workspace(fixture.dir.path()).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 'long work';");
+
+    assert!(!request_close(cx, handle));
+
+    assert!(exists(cx, handle, "unsaved-save"));
+    click(cx, handle, "unsaved-cancel");
+    let_settle(cx);
+    assert!(!window_closed(cx));
+    assert_eq!(editor_text(cx, &view), "SELECT 'long work';");
+}
+
+#[gpui_kit::test]
+fn ctrl_s_works_after_focus_is_lost(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 1;");
+    cx.update_window(handle, |_, window, cx| {
+        window.blur(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
+}
+
+#[gpui_kit::test]
+fn ctrl_s_works_after_focused_result_tab_is_replaced(cx: &mut TestAppContext) {
+    let (handle, view, _, _fixture) = connected(cx);
+    run_all_statements(cx, handle, &view, "fake rows 10; fake rows 5");
+    // 앞 결과 탭의 표에 포커스를 준 채 다시 실행하면 그 표가 없어져 포커스가 사라진다.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("result-tabs").click(0usize, cx);
+    })
+    .unwrap();
+    select_shown(cx, handle, &view, |_, _| {});
+    assert!(!editor_focused(cx, handle, &view));
+    press_and_settle(cx, handle, &view, &["ctrl-enter"]);
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
+}
