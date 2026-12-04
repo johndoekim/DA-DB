@@ -1,6 +1,7 @@
 //! SQL 보존과 되살리기(#50): 작업 공간 파일, 에디터 잠금, 입력이 멈출 때 저장, 닫을 때 저장.
 
 use std::path::Path;
+use std::sync::mpsc::channel;
 
 use dadb_config::{SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR, WORKSPACE_FILE};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -10,7 +11,7 @@ use super::{
     shown, type_sql, window_closed,
 };
 use crate::main_view::{MainView, Probes};
-use crate::sql_workspace::SAVE_DELAY;
+use crate::sql_workspace::{FLUSH_WAIT, SAVE_DELAY};
 
 /// 작업 공간에 탭 하나를 써 둔다.
 fn write_workspace(dir: &Path, file: Option<&Path>, modified: bool, cursor: usize, text: &str) {
@@ -200,4 +201,25 @@ fn startup_has_no_notice(cx: &mut TestAppContext) {
     let (handle, _view) = open_fixture(cx, &fixture);
 
     assert_eq!(notice(cx, handle), None);
+}
+
+/// 작업 공간 저장이 막혀도(설정 폴더가 응답하지 않는 등) 창 닫기가 끝없이 기다리지 않는다.
+#[gpui_kit::test]
+fn closing_does_not_wait_forever_for_blocked_save(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (handle, view) = open_fixture(cx, &fixture);
+    let io = cx
+        .update(|cx| view.read(cx).workspace.read(cx).worker())
+        .unwrap();
+    let (release, held) = channel::<()>();
+    drop(io.run(move || {
+        held.recv().ok();
+    }));
+    type_sql(cx, handle, &view, "SELECT 'stuck';");
+
+    assert!(!request_close(cx, handle));
+    cx.executor().advance_clock(FLUSH_WAIT);
+
+    settle(cx, window_closed);
+    release.send(()).unwrap();
 }

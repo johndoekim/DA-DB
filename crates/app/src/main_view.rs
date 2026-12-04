@@ -37,13 +37,13 @@ use crate::connection_panel::{
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::host_key_dialog::open_host_key_confirm;
-use crate::io_worker::IoWorker;
+use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
 use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
-use crate::sql_workspace::{SaveOutcome, SqlWorkspace, file_label, window_title};
+use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
 use crate::startup_probe::record_ready;
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 
@@ -259,16 +259,11 @@ impl MainView {
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
-        let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, &editor, window, cx));
-        let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
-        window.set_window_title(&title);
-        let retitle = cx.observe_in(&workspace, window, |view, workspace, window, cx| {
-            let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
-            if title != view.title {
-                window.set_window_title(&title);
-                view.title = title;
-            }
-        });
+        // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
+        let files = IoWorker::start_named(FILES_THREAD).ok();
+        let workspace =
+            cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, &editor, window, cx));
+        let (title, watchers) = Self::watch_window(&workspace, window, cx);
         let results = cx.new(|cx| ResultPanel::new(window, cx));
         let panel_events = cx.subscribe_in(
             &panel,
@@ -325,7 +320,10 @@ impl MainView {
             title,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: vec![panel_events, run, run_from_results, quit, retitle],
+            _subscriptions: [panel_events, run, run_from_results, quit]
+                .into_iter()
+                .chain(watchers)
+                .collect(),
         };
         if let Some(config) = probes.connect
             && let Some(driver) = view.drivers.first().cloned()
@@ -481,6 +479,33 @@ impl MainView {
         Some((session.handle(), state.active_run()?))
     }
 
+    /// 창 제목과 포커스를 지켜본다. 처음 창 제목과 구독을 돌려준다.
+    /// - 창 제목은 작업 공간의 탭이 바뀌어 제목이 달라질 때만 다시 넣는다.
+    /// - 포커스가 있던 요소가 사라지면(예: 포커스가 있던 결과 탭이 다시 실행으로 바뀜) 아무 데도 포커스가
+    ///   없어 창 전체 단축키(Ctrl+S 등)가 듣지 않는다. 에디터로 돌려준다.
+    fn watch_window(
+        workspace: &Entity<SqlWorkspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (String, Vec<Subscription>) {
+        let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+        window.set_window_title(&title);
+        let retitle = cx.observe_in(workspace, window, |view, workspace, window, cx| {
+            let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+            if title != view.title {
+                window.set_window_title(&title);
+                view.title = title;
+            }
+        });
+        let refocus = cx.on_focus_lost(window, |view, window, cx| {
+            if !view.closing && view.workspace.read(cx).is_settled() {
+                view.editor
+                    .update(cx, |editor, cx| editor.focus(window, cx));
+            }
+        });
+        (title, vec![retitle, refocus])
+    }
+
     /// 창 닫기와 앱 끝내기를 받는다.
     /// - 창을 닫을 때 실행 중인 쿼리와 보존할 에디터 변경을 다룬다([`Self::should_close`]).
     /// - 창 닫기가 아닌 길로 앱이 끝날 때(로그오프 등)는 GPUI가 200 ms까지만 기다린다. 에디터 내용도 그 안에
@@ -520,7 +545,7 @@ impl MainView {
             return false;
         }
         let workspace = self.workspace.read(cx);
-        let quiet = !workspace.asks_before_close()
+        let quiet = !workspace.asks_before_close(cx)
             && !workspace.has_unsaved()
             && self.active_run(cx).is_none();
         if quiet {
@@ -545,7 +570,7 @@ impl MainView {
         match step {
             CloseStep::UnsavedFile => {
                 let workspace = self.workspace.read(cx);
-                if !workspace.asks_before_close() {
+                if !workspace.asks_before_close(cx) {
                     self.close_from(CloseStep::RunningWrite, file, window, cx);
                     return;
                 }
@@ -598,12 +623,14 @@ impl MainView {
             self.results.update(cx, |panel, _| panel.discard_export());
         }
         self.results.update(cx, ResultPanel::show_closing);
+        // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
+        let limit = cx.background_executor().timer(FLUSH_WAIT);
         cx.spawn_in(window, async move |_, cx| {
             if let Some(wait) = wait {
                 wait.await;
             }
-            flush.await;
+            first_of(flush, limit).await;
             cx.update(|window, _| window.remove_window()).ok();
         })
         .detach();
@@ -1274,6 +1301,19 @@ impl MainView {
                     })),
             )
     }
+}
+
+/// 두 future 가운데 먼저 끝나는 쪽을 기다린다.
+async fn first_of(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+    std::future::poll_fn(|cx| {
+        if first.as_mut().poll(cx).is_ready() || second.as_mut().poll(cx).is_ready() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// 대화상자와 패널에 넘기는 드라이버 목록. 순서는 `drivers`의 순서다.

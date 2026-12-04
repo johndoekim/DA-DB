@@ -2,13 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use tempfile::TempDir;
 
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, editor_focused, editor_text, exists, let_settle, open_form, press, request_close,
-    select_shown, settle, shown, type_sql, window_closed,
+    click, connected, editor_focused, editor_text, exists, let_settle, open_form, press,
+    press_and_settle, request_close, run_all_statements, select_shown, settle, shown, type_sql,
+    window_closed,
 };
 use crate::main_view::MainView;
 
@@ -280,4 +282,56 @@ fn ctrl_n_in_connection_dialog_does_nothing(cx: &mut TestAppContext) {
     settle(cx, |cx| !exists(cx, handle, "conn-form-save"));
     press(cx, handle, "ctrl-n");
     assert!(exists(cx, handle, "unsaved-save"));
+}
+
+#[gpui_kit::test]
+fn closing_unpreserved_untitled_text_asks(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    // 다른 창이 작업 공간을 잡고 있어 이 창은 보존하지 않는다.
+    let _other = dadb_config::lock_workspace(fixture.dir.path()).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 'long work';");
+
+    assert!(!request_close(cx, handle));
+
+    assert!(exists(cx, handle, "unsaved-save"));
+    click(cx, handle, "unsaved-cancel");
+    let_settle(cx);
+    assert!(!window_closed(cx));
+    assert_eq!(editor_text(cx, &view), "SELECT 'long work';");
+}
+
+#[gpui_kit::test]
+fn ctrl_s_works_after_focus_is_lost(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (handle, view) = open_fixture(cx, &fixture);
+    type_sql(cx, handle, &view, "SELECT 1;");
+    cx.update_window(handle, |_, window, cx| {
+        window.blur(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
+}
+
+#[gpui_kit::test]
+fn ctrl_s_works_after_focused_result_tab_is_replaced(cx: &mut TestAppContext) {
+    let (handle, view, _, _fixture) = connected(cx);
+    run_all_statements(cx, handle, &view, "fake rows 10; fake rows 5");
+    // 앞 결과 탭의 표에 포커스를 준 채 다시 실행하면 그 표가 없어져 포커스가 사라진다.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("result-tabs").click(0usize, cx);
+    })
+    .unwrap();
+    select_shown(cx, handle, &view, |_, _| {});
+    assert!(!editor_focused(cx, handle, &view));
+    press_and_settle(cx, handle, &view, &["ctrl-enter"]);
+
+    press(cx, handle, "ctrl-s");
+
+    assert!(cx.did_prompt_for_new_path());
 }
