@@ -17,7 +17,6 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// 열 수 있는 가장 큰 파일. 에디터에 넣고 한 번 그리는 데 300 ms 이하인 크기로 정했다(#50 1단계, release
 /// 헤드리스 `large_sql_set_value_time`: 5 MB 215 ms, 10 MB 471 ms).
-#[cfg_attr(test, expect(dead_code, reason = "#50 3단계의 파일 열기가 쓴다"))]
 pub const OPEN_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
 
 /// 파일의 줄바꿈.

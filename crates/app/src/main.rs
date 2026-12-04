@@ -35,6 +35,7 @@ mod scroll_probe;
 mod session;
 mod sql_editor;
 mod sql_file;
+mod sql_workspace;
 mod startup_probe;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
