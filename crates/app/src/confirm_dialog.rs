@@ -1,4 +1,4 @@
-//! 실행 전 확인 창: 위험한 SQL, 실행 중인 쓰기의 취소.
+//! 확인 창: 위험한 SQL, 실행 중인 쓰기의 취소, 저장하지 않은 변경(#50).
 //!
 //! GPUI Kit 대화상자는 Enter를 확인(`on_ok`)으로 보낸다. 이 창들은 Enter로 실행하거나 취소하면 안 된다.
 //! 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는 Ctrl+Enter로 실행되면 확인하는
@@ -162,6 +162,49 @@ pub fn open_running_write_confirm(
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 on_cancel_running(window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(|_, _, _| false)
+    });
+}
+
+/// 저장하지 않은 변경을 어떻게 할지 묻는 창을 연다(#50). 다른 파일을 열거나, 새로 만들거나, 창을 닫기 전에
+/// 띄운다. [저장]은 `on_save`, [저장 안 함]은 `on_discard`를 부르고, [취소]와 Esc는 아무것도 하지 않는다.
+pub fn open_unsaved_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    name: &str,
+    on_save: OnConfirm,
+    on_discard: OnConfirm,
+) {
+    let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았다"));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (on_save, on_discard) = (Rc::clone(&on_save), Rc::clone(&on_discard));
+        dialog
+            .title("저장하지 않은 변경")
+            .w(px(440.))
+            .child(Label::new(text.clone()).id("unsaved-text"))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("unsaved-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("unsaved-discard").label("저장 안 함").on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            on_discard(window, cx);
+                        },
+                    ))
+                    .child(
+                        Button::new("unsaved-save")
+                            .primary()
+                            .label("저장")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_save(window, cx);
                             }),
                     ),
             )

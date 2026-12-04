@@ -3,10 +3,6 @@
 //! 에디터에는 줄바꿈을 LF로 맞춘 글을 넣고, 파일의 줄바꿈(CRLF/LF)과 BOM은 [`FileFormat`]으로 기억했다가
 //! 저장할 때 되돌린다. 그래서 열고 저장하기만 하면 파일 바이트가 바뀌지 않는다. UTF-8만 연다.
 //! 이 함수들은 막힐 수 있으므로 `dadb-io` 스레드에서 부른다.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#50 3단계에서 파일 열기·저장이 쓴다")
-)]
 
 use std::fmt;
 use std::fs::{self, File};

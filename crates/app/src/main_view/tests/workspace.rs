@@ -33,12 +33,15 @@ fn saved_text(fixture: &Fixture) -> Option<String> {
         .map(|tab| tab.text)
 }
 
-fn open_fixture(cx: &mut TestAppContext, fixture: &Fixture) -> (AnyWindowHandle, Entity<MainView>) {
+pub(super) fn open_fixture(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+) -> (AnyWindowHandle, Entity<MainView>) {
     let (handle, view, _) = open_with(cx, fixture, Probes::default());
     (handle, view)
 }
 
-fn prepare(cx: &mut TestAppContext) -> Fixture {
+pub(super) fn prepare(cx: &mut TestAppContext) -> Fixture {
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     Fixture::new()
