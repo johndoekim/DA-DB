@@ -10,6 +10,7 @@ mod keychain;
 mod known_hosts;
 mod profile;
 mod ssh;
+mod workspace;
 
 pub use file::{
     CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
@@ -27,3 +28,8 @@ pub use profile::{
     connection_label, secret_change, secret_changes,
 };
 pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
+pub use workspace::{
+    LOCK_FILE, LoadedTab, LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR,
+    WORKSPACE_FILE, WORKSPACE_VERSION, WorkspaceError, WorkspaceLock, load_workspace,
+    lock_workspace, parse_workspace, render_workspace, save_workspace,
+};

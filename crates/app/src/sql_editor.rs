@@ -740,4 +740,23 @@ mod tests {
         assert_eq!(editor.text(cx), "한글 ");
         assert_eq!(editor.marked_range(cx), None);
     }
+
+    /// 큰 SQL을 넣고 한 번 그리는 데 걸리는 시간. 열기 크기 한도(`sql_file::OPEN_LIMIT_BYTES`)를 정할 때 썼다(#50).
+    #[gpui_kit::test]
+    #[ignore = "측정용(#50): cargo test -p dadb-app --release -- --ignored large_sql_set_value_time --nocapture"]
+    fn large_sql_set_value_time(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        let line = "INSERT INTO t (id, name, memo) VALUES (1, '가나다', 'abcdefghij');\n";
+        for mb in [1_usize, 5, 10, 20] {
+            let text = line.repeat(mb * 1024 * 1024 / line.len());
+            let start = std::time::Instant::now();
+            editor.set(&text, 0..0, cx);
+            let set = start.elapsed();
+            let start = std::time::Instant::now();
+            cx.update_window(editor.handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            let draw = start.elapsed();
+            println!("{mb} MB: set_value {set:?}, 첫 그리기 {draw:?}");
+        }
+    }
 }
