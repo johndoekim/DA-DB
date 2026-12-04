@@ -8,7 +8,7 @@
 | 수행계획서 | [task_50.md](../plans/task_50.md) |
 | 구현계획서 | [task_50_impl.md](../plans/task_50_impl.md) |
 | 작성일 | 2026-12-04 |
-| 승인 | 대기 중 |
+| 승인 | 2026-12-04 (G3) |
 
 ## 1. 한 일
 
@@ -92,7 +92,7 @@ test main_view::tests::file::ctrl_n_in_connection_dialog_does_nothing ... ok
 **전체 확인**
 - `cargo fmt --all`: 고친 곳 정리
 - `cargo clippy --workspace --all-targets -- -D warnings`: 처음에 `unused_self` 2개(`render_file_bar`, `prompt_open`)를 잡아 연관 함수로 바꿨다. 이제 경고 없음
-- `cargo test --workspace --no-fail-fast`: 테스트 결과 65묶음 모두 통과, 실패 0
+- `cargo test --workspace --no-fail-fast`: 테스트 바이너리 45개 모두 통과(1,076 통과, 실패 0)
   - app 473 통과·5 무시(2단계 456 + 새 순수 함수 5 + 파일 화면 12), core 177, config 88
   - 드라이버 통합 테스트도 모두 통과했다(2단계의 컨테이너 시작 시간 초과는 다시 나지 않았다)
 - C1~C4: C2·C3·C4는 출력 없음. C1은 7건으로, 모두 `main`에 원래 있던 것이다(템플릿 자리표시자 5건, `task_43_stage5.md`와 `task_49_stage2.md`의 인용 2건). 이번 단계 문서에서 나온 것은 없다.

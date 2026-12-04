@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-03
+last_verified: 2026-12-04
 ---
 
 # 아키텍처
@@ -15,7 +15,7 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 crates/
   app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, ssh, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait, Tunnel trait
-  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50)
   ssh/          # dadb-ssh. SSH 터널(#29). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
     registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
@@ -383,7 +383,7 @@ tag = "none"
 - 키체인 에러는 비밀값 없는 `KeychainError`로 바꾼다. `keyring-core`의 `BadEncoding`처럼 읽은 바이트를 담은 에러는 그 바이트를 버린다.
 - 빈 비밀번호도 비밀번호다. 편집에서 원래 키체인 방식인데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 키체인 방식에서 "연결할 때 묻기"로 바꾸면 항목을 지운다.
 
-**`dadb-io` 스레드**(`app/src/io_worker.rs`): 파일 읽기·쓰기와 키체인 호출을 받은 순서대로 하는 스레드 하나다. UI 스레드를 막지 않고, 연달아 저장해도 마지막 상태가 마지막에 쓰이며, 같은 키체인 항목을 두 스레드가 동시에 다루지 않는다(Windows 저장소는 그때 순서를 지키지 않는다). 목록은 메모리에서 바로 바꾸고, 저장이 실패하면 패널에 문구로 남긴다(다음 저장이 성공하면 지운다).
+**`dadb-io` 스레드**(`app/src/io_worker.rs`): 파일 읽기·쓰기와 키체인 호출을 받은 순서대로 하는 스레드 하나다. `MainView`가 한 번 띄워 연결 목록(`ConnectionStore`)과 에디터 작업 공간(`SqlWorkspace`, #50)에 나눠 준다. UI 스레드를 막지 않고, 연달아 저장해도 마지막 상태가 마지막에 쓰이며, 같은 키체인 항목을 두 스레드가 동시에 다루지 않는다(Windows 저장소는 그때 순서를 지키지 않는다). 목록은 메모리에서 바로 바꾸고, 저장이 실패하면 패널에 문구로 남긴다(다음 저장이 성공하면 지운다).
 
 **연결 흐름**
 
@@ -405,6 +405,34 @@ tag = "none"
 - 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 연결된 항목을 지우면 먼저 연결을 끊는다.
 - 측정 모드 연결(`DADB_PROBE_CONNECT`, TLS 모드는 `DADB_PROBE_TLS`)은 목록과 키체인을 거치지 않는다.
 - 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
+
+## 에디터 작업 공간
+
+#50에서 정했다. 정한 이유와 검토한 안은 [Task #50 수행계획서](../plans/task_50.md) 3절과 4절에 있다. 에디터 내용을 설정 폴더에 보존해 다시 열면 되살리고, 사용자가 고른 SQL 파일을 열고 저장한다. 에디터는 하나지만 저장 형식은 P2 탭이 항목을 더하기만 하면 되게 둔다.
+
+| 몫 | 하는 일 |
+|---|---|
+| `dadb-config` `workspace.rs` | 작업 공간 형식(`SavedWorkspace`, `SavedTab`), 읽기(`load_workspace`), 쓰기(`save_workspace`: 내용 파일 → 목록 파일, 각각 임시 파일 뒤 이름 바꾸기), 잠금(`lock_workspace`, `File::try_lock`). 막히는 호출을 그대로 내놓는다 |
+| app `sql_file.rs` | 사용자 SQL 파일의 바이트 ↔ 글(UTF-8만, BOM·CRLF는 `FileFormat`으로 기억했다가 되돌린다, 5 MB 한도), 읽기·쓰기(임시 파일 뒤 이름 바꾸기). 순수 함수와 막히는 호출 |
+| app `SqlWorkspace` | 보존 상태(`Restoring`, `Active`, `Off`), 탭이 연결된 파일(`TabFile`: 경로, 형식, 바뀜), 저장 시점, 열기·저장. 파일 일은 `dadb-io`에 보낸다 |
+| app `MainView` | 에디터 위 줄(파일 이름, ●, 버튼), 창 제목, 단축키, 묻는 창과 닫기 확인 차례(`CloseStep`) |
+
+**파일**(설정 폴더 아래 `editor/`)
+- `workspace.toml`: 형식 버전(1)과 탭 목록. 탭마다 `id`, 연결된 파일 `file`(없으면 칸이 없다), 파일과 내용이 다른지 `modified`, 커서 바이트 위치 `cursor`. 모르는 칸이나 더 높은 버전이면 읽지 않고, 그 실행에서는 덮어쓰지 않는다(연결 목록과 같다).
+- `tab-{id}.sql`: 탭의 내용(UTF-8). 앱이 망가져도 사람이 꺼낼 수 있다.
+- `workspace.lock`: 먼저 뜬 앱이 잡는다. 뒤에 뜬 앱은 되살리지도 저장하지도 않고 에디터 위에 그 사실을 보인다.
+
+**되살리기와 저장**
+- 시작할 때 에디터를 잠그고 `dadb-io`에서 잠금 → 읽기를 한다. 탭이 파일에 연결되어 있고 바뀌지 않았으면 그 파일을 다시 읽는다. 끝나면 글과 커서를 넣고(`set_value`라 되돌리기로 사라지지 않는다) 풀어 포커스를 준다. 콜드 스타트 끝점은 이 뒤다.
+- 2초 안에 끝나지 않거나, 읽지 못했거나, 잠금을 얻지 못하면 빈 에디터로 시작하고 그 실행에서는 저장하지 않는다. 보존한 내용을 빈 내용으로 덮어쓰지 않으려는 것이다.
+- 입력이 1초 멈추면 저장한다. 창을 닫거나 앱이 끝날 때(`on_app_quit`, 200 ms)는 저장이 끝난 뒤 닫는다. 파일을 열거나 저장하면 바로 저장한다.
+
+**파일 열기·저장과 묻기**
+- 새로·열기·저장·다른 이름으로(Ctrl+N/O/S/Shift+S, macOS Cmd). 단축키는 `MainView` 키 문맥이라 대화상자 안에서는 듣지 않는다.
+- 저장은 연 파일의 줄바꿈과 BOM을 지킨다. 새 파일은 Windows CRLF, 그 밖 LF다.
+- 새로·열기 전에는 사라질 글이 있으면 묻는다(파일에 연결된 글은 바뀌었을 때, 연결되지 않은 글은 비어 있지 않을 때). 창을 닫을 때는 파일에 연결된 글이 바뀌었을 때만 묻는다. 연결되지 않은 글은 묻지 않고 보존한다. 닫을 때 [저장 안 함]을 고르면 다음 실행은 파일에 저장된 글로 연다.
+- 닫기 확인은 `CloseStep` 차례로 거친다: 바뀐 파일 → 실행 중인 쓰기(#20) → 닫기. #35가 트랜잭션 확인을 더한다.
+- **범위 밖**: 에디터 탭 여러 개와 탭마다 연결(P2), 최근 파일, 끌어다 놓아 열기, 다른 프로그램이 파일을 바꿨을 때 알리기, UTF-8이 아닌 파일.
 
 ## SSH 터널
 
