@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Transport, client_copy,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport,
+    client_copy,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -27,6 +28,7 @@ pub(crate) struct PgConnection {
     client: Client,
     cancel: Arc<PgCancelHandle>,
     transport: Transport,
+    transaction: Arc<TransactionWatch>,
 }
 
 impl PgConnection {
@@ -41,6 +43,7 @@ impl PgConnection {
             client,
             cancel,
             transport,
+            transaction: Arc::new(TransactionWatch::new()),
         }
     }
 }
@@ -53,6 +56,10 @@ impl Connection for PgConnection {
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
+    }
+
+    fn transaction_watch(&self) -> Arc<TransactionWatch> {
+        Arc::clone(&self.transaction)
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {

@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_core::{CancelHandle, Connection, Execution, QueryError, Value};
+use dadb_core::{CancelHandle, Connection, Execution, QueryError, TransactionStatus, Value};
 
 use common::{CHUNK, Db, ENDLESS, command, connect, numbers, run, single};
 
@@ -179,6 +179,8 @@ async fn cancelled_write_rolls_back_the_transaction() {
     let result = run(conn.as_mut(), endless_rows).await;
 
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
+    // 엔진이 트랜잭션을 스스로 되돌렸으므로 트랜잭션 칸도 밖이다(#35).
+    assert_eq!(conn.transaction_watch().get(), TransactionStatus::Idle);
     pressed.await.unwrap();
     conn.cancel_handle().reset();
 
@@ -202,6 +204,10 @@ async fn cancelled_read_keeps_the_transaction() {
     let result = run(conn.as_mut(), ENDLESS).await;
 
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
+    assert_eq!(
+        conn.transaction_watch().get(),
+        TransactionStatus::InTransaction
+    );
     pressed.await.unwrap();
     conn.cancel_handle().reset();
     command(conn.as_mut(), "COMMIT").await;

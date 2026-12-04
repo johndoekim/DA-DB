@@ -18,6 +18,8 @@ pub(crate) const COM_QUERY: u8 = 0x03;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandOk {
     pub affected_rows: u64,
+    /// 마지막 OK 패킷의 상태 플래그.
+    pub status: StatusFlags,
 }
 
 /// 응답 패킷의 종류.
@@ -108,7 +110,10 @@ pub(crate) async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(
                 status,
             } => {
                 if !status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
-                    return Ok(CommandOk { affected_rows });
+                    return Ok(CommandOk {
+                        affected_rows,
+                        status,
+                    });
                 }
             }
             Reply::Err => return Err(query_error(server_error(payload, capabilities))),

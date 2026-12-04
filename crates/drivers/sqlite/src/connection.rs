@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, Transport,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, TransactionWatch, Transport,
 };
 use tokio::sync::oneshot;
 
@@ -17,11 +17,21 @@ use crate::worker::{Executed, OpenResult, Request};
 pub(crate) struct SqliteConnection {
     requests: Sender<Request>,
     cancel: Arc<SqliteCancelHandle>,
+    /// 연결 스레드가 답을 보내기 전마다 맞춘다.
+    transaction: Arc<TransactionWatch>,
 }
 
 impl SqliteConnection {
-    pub(crate) fn new(requests: Sender<Request>, cancel: Arc<SqliteCancelHandle>) -> Self {
-        Self { requests, cancel }
+    pub(crate) fn new(
+        requests: Sender<Request>,
+        cancel: Arc<SqliteCancelHandle>,
+        transaction: Arc<TransactionWatch>,
+    ) -> Self {
+        Self {
+            requests,
+            cancel,
+            transaction,
+        }
     }
 
     /// 연결 스레드에서 조회 하나를 한다. 시작하기 전에 취소했으면 하지 않는다.
@@ -63,6 +73,10 @@ impl Connection for SqliteConnection {
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
+    }
+
+    fn transaction_watch(&self) -> Arc<TransactionWatch> {
+        Arc::clone(&self.transaction)
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {

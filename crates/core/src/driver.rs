@@ -11,6 +11,7 @@ use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
 use crate::sql_check::SqlDialect;
+use crate::transaction::TransactionWatch;
 
 /// DB 종류 하나의 드라이버.
 #[async_trait::async_trait]
@@ -94,6 +95,15 @@ pub trait Connection: Send {
     ///
     /// 결과 스트림이 연결을 빌리고 있는 동안에도 부를 수 있도록 연결과 따로 둔다.
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
+
+    /// 이 연결의 트랜잭션 상태를 읽는 칸. 연결할 때 만들고 연결이 있는 동안 같은 칸이다.
+    ///
+    /// 취소 핸들처럼 연결과 따로 둔다. 화면이 다른 스레드에서, 결과 스트림이 연결을 빌리는 동안에도 읽는다.
+    ///
+    /// 드라이버는 [`Connection::execute`]와 [`ResultStream::next_chunk`]가 돌아오기 전에 칸을 그 응답까지의
+    /// 상태로 맞춘다. 에러를 돌려줄 때도 그렇다. 다만 다 받지 않은 결과를 버린 뒤 드라이버가 뒤에서 남은 응답을
+    /// 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
+    fn transaction_watch(&self) -> Arc<TransactionWatch>;
 
     /// 문장 하나를 실행한다.
     ///

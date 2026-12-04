@@ -13,6 +13,7 @@ mod export;
 mod ident;
 mod result;
 mod sql_check;
+mod transaction;
 mod tunnel;
 mod value;
 
@@ -40,6 +41,7 @@ pub use sql_check::{
     ClientCopy, Risk, RiskKind, SqlDialect, StatementInsertion, client_copy, find_risks,
     insert_after_statement, is_read_only_sql, lifts_read_only, split_statements, statements_to_run,
 };
+pub use transaction::{TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,

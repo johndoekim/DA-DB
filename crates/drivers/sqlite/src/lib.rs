@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use dadb_core::{
     ConnectError, Connection, ConnectionConfig, Driver, SqlDialect, Target, TargetForm,
+    TransactionWatch,
 };
 use tokio::sync::oneshot;
 
@@ -73,6 +74,8 @@ impl Driver for SqliteDriver {
         let (requests, queue) = mpsc::channel();
         let (opened, opening) = oneshot::channel();
         let thread_marks = Arc::clone(&marks);
+        let transaction = Arc::new(TransactionWatch::new());
+        let thread_transaction = Arc::clone(&transaction);
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .stack_size(THREAD_STACK_BYTES)
@@ -80,7 +83,7 @@ impl Driver for SqliteDriver {
                 Ok(conn) => {
                     // 기다리던 쪽이 사라졌으면(시간 초과) 여기서 연결을 닫는다.
                     if opened.send(Ok(conn.get_interrupt_handle())).is_ok() {
-                        worker::serve(&conn, &queue, &thread_marks);
+                        worker::serve(&conn, &queue, &thread_marks, &thread_transaction);
                     }
                 }
                 Err(err) => {
@@ -93,7 +96,11 @@ impl Driver for SqliteDriver {
             .map_err(|_| unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과")))?
             .map_err(unreachable)??;
         let cancel = Arc::new(SqliteCancelHandle::new(marks, interrupt));
-        Ok(Box::new(SqliteConnection::new(requests, cancel)))
+        Ok(Box::new(SqliteConnection::new(
+            requests,
+            cancel,
+            transaction,
+        )))
     }
 }
 

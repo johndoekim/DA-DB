@@ -9,7 +9,9 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
-use dadb_core::{ChunkLimit, ColumnInfo, QueryError, ResultChunk, Value};
+use dadb_core::{
+    ChunkLimit, ColumnInfo, QueryError, ResultChunk, TransactionStatus, TransactionWatch, Value,
+};
 use rusqlite::{Connection, Rows, Statement};
 use tokio::sync::oneshot;
 
@@ -96,7 +98,14 @@ impl Drop for OpenResult {
 }
 
 /// 요청을 처리한다. 보내는 쪽이 모두 사라지면 돌아온다.
-pub(crate) fn serve(conn: &Connection, requests: &Receiver<Request>, marks: &CancelMarks) {
+///
+/// 문장의 답을 보내기 직전마다 엔진의 자동 커밋 여부로 `transaction`을 맞춘다.
+pub(crate) fn serve(
+    conn: &Connection,
+    requests: &Receiver<Request>,
+    marks: &CancelMarks,
+    transaction: &TransactionWatch,
+) {
     let mut pending = None;
     while let Some(request) = pending.take().or_else(|| requests.recv().ok()) {
         match request {
@@ -111,6 +120,7 @@ pub(crate) fn serve(conn: &Connection, requests: &Receiver<Request>, marks: &Can
                     conn,
                     requests,
                     marks,
+                    transaction,
                     id,
                     sql: &sql,
                 };
@@ -136,6 +146,7 @@ struct Running<'a> {
     conn: &'a Connection,
     requests: &'a Receiver<Request>,
     marks: &'a CancelMarks,
+    transaction: &'a TransactionWatch,
     id: StatementId,
     sql: &'a str,
 }
@@ -150,6 +161,7 @@ impl Running<'_> {
         let mut statement = match self.prepare() {
             Ok(statement) => statement,
             Err(err) => {
+                self.note_transaction();
                 let _ = reply.send(Err(err));
                 return None;
             }
@@ -157,6 +169,7 @@ impl Running<'_> {
         if statement.column_count() == 0 {
             let done = self.command(&mut statement);
             drop(statement);
+            self.note_transaction();
             let _ = reply.send(done);
             return None;
         }
@@ -170,13 +183,25 @@ impl Running<'_> {
             Ok(columns) => columns,
             Err(err) => {
                 drop(source);
+                self.note_transaction();
                 let _ = reply.send(Err(err));
                 return None;
             }
         };
         // 받는 쪽이 사라졌으면 `result`도 버려져 곧 `Close`가 온다.
+        self.note_transaction();
         let _ = reply.send(Ok(Executed::Rows { columns, result }));
         self.stream(&mut source)
+    }
+
+    /// 엔진의 자동 커밋 여부를 트랜잭션 칸에 옮긴다. SQLite 엔진에는 실패한 트랜잭션 상태가 없다. 쓰기를 취소하는 등
+    /// 엔진이 트랜잭션을 스스로 되돌리면 자동 커밋으로 돌아간다.
+    fn note_transaction(&self) {
+        self.transaction.set(if self.conn.is_autocommit() {
+            TransactionStatus::Idle
+        } else {
+            TransactionStatus::InTransaction
+        });
     }
 
     /// 문장을 준비한다. 시작하기 전에 취소했으면 실행하지 않는다.
@@ -283,7 +308,9 @@ impl Running<'_> {
             if let Some((limit, reply)) =
                 waiting.take_if(|(limit, _)| source.ended() || source.ahead.fills(*limit))
             {
-                let _ = reply.send(source.answer(limit));
+                let answer = source.answer(limit);
+                self.note_transaction();
+                let _ = reply.send(answer);
             }
             let reading = !source.ended() && (waiting.is_some() || !source.ahead.is_full());
             let request = if reading {
