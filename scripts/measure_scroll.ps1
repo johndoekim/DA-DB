@@ -88,8 +88,15 @@ function Get-Percentile([double[]]$sorted, [double]$p) {
 
 function Format-Ms($us) { if ($null -eq $us) { '-' } else { '{0:N2}' -f ($us / 1000) } }
 
-# 잠금 화면(LogonUI)이 떠 있으면 잠긴 것이다. 잠겨 있어도 앱은 창이 활성이라고 보고하므로 따로 본다.
-function Test-SessionLocked { [bool](Get-Process LogonUI -ErrorAction SilentlyContinue) }
+# 이 세션에 잠금 화면(LogonUI)이 떠 있으면 잠긴 것이다. 잠겨 있어도 앱은 창이 활성이라고 보고하므로 따로 본다.
+# 다른 세션의 잠금 화면은 보지 않는다. 자식 세션에서 잴 때 원래 세션을 잠가도 측정은 그대로 돈다(#30).
+# -LogonUi는 시험에서 프로세스 목록을 넣으려고 둔다.
+function Test-SessionLocked(
+  [int]$SessionId = (Get-Process -Id $PID).SessionId,
+  [object[]]$LogonUi = @(Get-Process LogonUI -ErrorAction SilentlyContinue)
+) {
+  [bool]($LogonUi | Where-Object { $_.SessionId -eq $SessionId })
+}
 
 # 측정 창을 앞으로 가져온다. Windows는 뒤에서 띄운 프로세스가 창을 앞으로 가져오는 것을 막는다(전경 잠금).
 # 그래서 앱이 스스로 창을 활성화해도 비활성으로 남을 수 있다(#18). Alt 키를 한 번 보내면 풀린다(글자는 만들지 않는다).
