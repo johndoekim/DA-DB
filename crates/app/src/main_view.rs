@@ -10,7 +10,7 @@ use dadb_config::{
 };
 use dadb_core::{
     ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SshConfig, SshFailure,
-    statements_to_run,
+    TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -24,7 +24,7 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::confirm_dialog::{
-    RunningAction, open_risk_confirm, open_running_write_confirm, open_unsaved_confirm,
+    RunningAction, open_losing_work_confirm, open_risk_confirm, open_unsaved_confirm,
 };
 use crate::connection_dialog::{
     ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
@@ -40,7 +40,7 @@ use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
-use crate::run_guard::{RiskLine, RunCheck, check_run, running_write};
+use crate::run_guard::{LosingWork, RiskLine, RunCheck, check_run, losing_work};
 use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
@@ -93,8 +93,8 @@ enum Replace {
 enum CloseStep {
     /// 파일에 연결된 글이 바뀌었으면 저장할지 묻는다.
     UnsavedFile,
-    /// 실행 중인 쓰기가 있으면 취소할지 묻는다.
-    RunningWrite,
+    /// 연결을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면 받아들일지 묻는다.
+    LosingWork,
 }
 
 /// 닫을 때 파일의 바뀐 내용을 어떻게 했는지.
@@ -441,7 +441,12 @@ impl MainView {
         };
         match running_write {
             Some(preview) => {
-                open_running_write_confirm(window, cx, &preview, RunningAction::Run, ask_risks);
+                // 다시 실행은 같은 연결이라 트랜잭션은 남는다. 실행 중인 쓰기만 묻는다.
+                let work = LosingWork {
+                    running_write: Some(preview),
+                    transaction: None,
+                };
+                open_losing_work_confirm(window, cx, &work, RunningAction::Run, ask_risks);
             }
             None => ask_risks(window, cx),
         }
@@ -537,8 +542,8 @@ impl MainView {
     /// 사용자가 창을 닫으려 한다. 물을 것도, 기다릴 것도 없으면 바로 닫는다(`true`). 아니면 확인을 차례로
     /// 거친 뒤 코드로 닫는다(`false`, [`Self::close_from`]).
     /// - 파일에 연결된 글이 바뀌었으면 저장할지 먼저 묻는다(#50).
-    /// - 실행 중인 쓰기가 있으면 취소할지 묻고, 실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`])
-    ///   기다린다.
+    /// - 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션, #35)이 있으면 받아들일지 묻는다. 실행 중이면 취소가
+    ///   서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린다.
     /// - 보존할 에디터 변경이 있으면 작업 공간 저장이 끝난 뒤 닫는다(#50).
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
@@ -547,7 +552,8 @@ impl MainView {
         let workspace = self.workspace.read(cx);
         let quiet = !workspace.asks_before_close(cx)
             && !workspace.has_unsaved()
-            && self.active_run(cx).is_none();
+            && self.active_run(cx).is_none()
+            && self.losing_work(cx).is_none();
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
             self.results.update(cx, |panel, _| panel.discard_export());
@@ -571,7 +577,7 @@ impl MainView {
             CloseStep::UnsavedFile => {
                 let workspace = self.workspace.read(cx);
                 if !workspace.asks_before_close(cx) {
-                    self.close_from(CloseStep::RunningWrite, file, window, cx);
+                    self.close_from(CloseStep::LosingWork, file, window, cx);
                     return;
                 }
                 let name = workspace.display_name();
@@ -579,7 +585,7 @@ impl MainView {
                 let on_save: OnConfirm = Rc::new(move |window, cx| {
                     view.update(cx, |view, cx| {
                         view.save_then(window, cx, |view, window, cx| {
-                            view.close_from(CloseStep::RunningWrite, FileOnClose::Keep, window, cx);
+                            view.close_from(CloseStep::LosingWork, FileOnClose::Keep, window, cx);
                         });
                     })
                     .ok();
@@ -587,20 +593,20 @@ impl MainView {
                 let view = cx.entity().downgrade();
                 let on_discard: OnConfirm = Rc::new(move |window, cx| {
                     view.update(cx, |view, cx| {
-                        view.close_from(CloseStep::RunningWrite, FileOnClose::Discard, window, cx);
+                        view.close_from(CloseStep::LosingWork, FileOnClose::Discard, window, cx);
                     })
                     .ok();
                 });
                 open_unsaved_confirm(window, cx, &name, on_save, on_discard);
             }
-            CloseStep::RunningWrite => match self.running_write_preview(cx) {
-                Some(preview) => {
+            CloseStep::LosingWork => match self.losing_work(cx) {
+                Some(work) => {
                     let view = cx.entity().downgrade();
                     let close: OnConfirm = Rc::new(move |window, cx| {
                         view.update(cx, |view, cx| view.begin_close(file, window, cx))
                             .ok();
                     });
-                    open_running_write_confirm(window, cx, &preview, RunningAction::Close, close);
+                    open_losing_work_confirm(window, cx, &work, RunningAction::Close, close);
                 }
                 None => self.begin_close(file, window, cx),
             },
@@ -720,10 +726,27 @@ impl MainView {
         .detach();
     }
 
-    /// 지금 연결에서 실행 중인 쓰기 문장의 미리 보기. 연결을 바꾸거나 지우면 그 문장이 취소된다.
-    fn running_write_preview(&self, cx: &App) -> Option<String> {
+    /// 지금 연결을 버리면(다른 연결로 연결, 다시 연결, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기는 취소되고,
+    /// 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
+    fn losing_work(&self, cx: &App) -> Option<LosingWork> {
         let session = self.session.as_ref()?;
-        running_write(session.dialect(), session.access(), self.running_sql(cx))
+        losing_work(
+            session.dialect(),
+            session.access(),
+            self.running_sql(cx),
+            session.transaction(),
+        )
+    }
+
+    /// 상태 줄의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는 응답을
+    /// 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다.
+    fn sync_transaction(&self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let status = session.transaction();
+        self.panel
+            .update(cx, |panel, cx| panel.set_transaction(status, cx));
     }
 
     /// `source` 안의 `ranges` 문장들을 순서대로 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
@@ -798,14 +821,17 @@ impl MainView {
         let Some(name) = self.store.read(cx).profile(id).map(|p| p.name.clone()) else {
             return;
         };
-        let running_write =
-            self.panel.read(cx).active() == Some(id) && self.running_write_preview(cx).is_some();
+        let losing = if self.panel.read(cx).active() == Some(id) {
+            self.losing_work(cx)
+        } else {
+            None
+        };
         let view = cx.entity().downgrade();
         open_delete_confirm(
             window,
             cx,
             &name,
-            running_write,
+            losing.as_ref(),
             Rc::new(move |_, cx| {
                 view.update(cx, |view, cx| view.delete_saved(id, cx)).ok();
             }),
@@ -819,17 +845,18 @@ impl MainView {
         self.store.update(cx, |store, cx| store.remove(id, cx));
     }
 
-    /// 저장된 연결로 연결한다. 실행 중인 쓰기가 있으면 비밀값을 얻기 전에 그 문장을 취소할지 묻는다.
+    /// 저장된 연결로 연결한다. 지금 연결을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면
+    /// 비밀값을 얻기 전에 받아들일지 묻는다.
     fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(preview) = self.running_write_preview(cx) else {
+        let Some(work) = self.losing_work(cx) else {
             self.connect_saved_now(id, window, cx);
             return;
         };
         let view = cx.entity().downgrade();
-        open_running_write_confirm(
+        open_losing_work_confirm(
             window,
             cx,
-            &preview,
+            &work,
             RunningAction::Connect,
             Rc::new(move |window, cx| {
                 view.update(cx, |view, cx| view.connect_saved_now(id, window, cx))
@@ -1063,6 +1090,7 @@ impl MainView {
                         access,
                         tag: request.label.tag,
                         path: request.path(),
+                        transaction: TransactionStatus::Idle,
                     },
                     request.active,
                 )
@@ -1117,6 +1145,7 @@ impl MainView {
         // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다.
         self.results
             .update(cx, |results, cx| results.handle_event(event, window, cx));
+        self.sync_transaction(cx);
         if lost {
             self.disconnect(ConnectionStatus::Disconnected, None, cx);
         }
@@ -1359,7 +1388,7 @@ mod tests {
     };
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-        Nullability, Password, Route, Target, TargetForm, TlsMode, Transport,
+        Nullability, Password, Route, Target, TargetForm, TlsMode, TransactionStatus, Transport,
     };
     use gpui_kit::component::table::TableState;
     use gpui_kit::test::TestWindowExt as _;
@@ -2202,6 +2231,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -2447,19 +2477,19 @@ mod tests {
         start_write_sleep(cx, handle, &view, &state);
 
         type_and_run(cx, handle, &view, "select fake rows 10");
-        wait_shown(cx, handle, "running-keep");
+        wait_shown(cx, handle, "losing-keep");
         assert_eq!(
             shown(cx, handle, "running-preview").as_deref(),
             Some("update fake sleep where true")
         );
-        click(cx, handle, "running-keep");
-        wait_gone(cx, handle, "running-keep");
+        click(cx, handle, "losing-keep");
+        wait_gone(cx, handle, "losing-keep");
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
 
         type_and_run(cx, handle, &view, "select fake rows 10");
-        wait_shown(cx, handle, "running-cancel");
-        click(cx, handle, "running-cancel");
+        wait_shown(cx, handle, "losing-confirm");
+        click(cx, handle, "losing-confirm");
         settle(cx, |cx| {
             query_state(cx, &view) == QueryState::Done { rows: 10 }
         });
@@ -2473,7 +2503,7 @@ mod tests {
 
         run_sql(cx, handle, &view, "select fake rows 10");
 
-        assert!(!exists(cx, handle, "running-keep"));
+        assert!(!exists(cx, handle, "losing-keep"));
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
     }
@@ -2484,8 +2514,8 @@ mod tests {
         start_write_sleep(cx, handle, &view, &state);
 
         type_and_run(cx, handle, &view, "DELETE FROM orders");
-        wait_shown(cx, handle, "running-cancel");
-        click(cx, handle, "running-cancel");
+        wait_shown(cx, handle, "losing-confirm");
+        click(cx, handle, "losing-confirm");
         wait_shown(cx, handle, "risk-cancel");
         click(cx, handle, "risk-cancel");
         wait_gone(cx, handle, "risk-run");
@@ -2502,10 +2532,10 @@ mod tests {
         start_write_sleep(cx, handle, &view, &state);
 
         double_click(cx, handle, 1);
-        wait_shown(cx, handle, "running-keep");
+        wait_shown(cx, handle, "losing-keep");
         assert!(!exists(cx, handle, "conn-prompt-connect"));
-        click(cx, handle, "running-keep");
-        wait_gone(cx, handle, "running-keep");
+        click(cx, handle, "losing-keep");
+        wait_gone(cx, handle, "losing-keep");
 
         assert!(!exists(cx, handle, "conn-prompt-connect"));
         assert!(matches!(
@@ -2515,8 +2545,8 @@ mod tests {
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
 
         double_click(cx, handle, 1);
-        wait_shown(cx, handle, "running-cancel");
-        click(cx, handle, "running-cancel");
+        wait_shown(cx, handle, "losing-confirm");
+        click(cx, handle, "losing-confirm");
         wait_prompt(cx, handle);
     }
 
@@ -2533,7 +2563,7 @@ mod tests {
             shown(cx, handle, "conn-delete-running").as_deref(),
             Some("실행 중인 쓰기 문장이 취소된다")
         );
-        assert!(!exists(cx, handle, "running-keep"));
+        assert!(!exists(cx, handle, "losing-keep"));
     }
 
     #[gpui_kit::test]
@@ -2545,6 +2575,248 @@ mod tests {
         wait_shown(cx, handle, "conn-delete-confirm");
 
         assert!(!exists(cx, handle, "conn-delete-running"));
+    }
+
+    /// 버튼의 접근성 이름(보이는 글자).
+    fn button_label(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> Option<String> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(id.to_owned())
+                .and_then(|element| element.label().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    /// `index`번째 항목을 고르고 연결 버튼을 누른다. 기다리지 않는다.
+    fn press_connect(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("conn-item", index), cx);
+            window.click("conn-connect", cx);
+        })
+        .unwrap();
+    }
+
+    fn connected_name(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<String> {
+        match connection_status(cx, view) {
+            ConnectionStatus::Connected { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    const ROLLBACK_TEXT: &str = "커밋하지 않은 트랜잭션이 롤백된다";
+    const FAILED_ROLLBACK_TEXT: &str =
+        "실패한 트랜잭션이 롤백된다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라진다";
+
+    #[gpui_kit::test]
+    fn status_line_shows_transaction(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        run_sql(cx, handle, &view, "begin");
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(status.ends_with(" · 트랜잭션 안"), "{status}");
+
+        run_sql(cx, handle, &view, "fake error");
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(
+            status.ends_with(" · 실패한 트랜잭션(ROLLBACK 필요)"),
+            "{status}"
+        );
+
+        run_sql(cx, handle, &view, "rollback");
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(!status.contains("트랜잭션"), "{status}");
+    }
+
+    #[gpui_kit::test]
+    fn connect_in_transaction_asks_then_switches(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "losing-confirm");
+        assert_eq!(
+            shown(cx, handle, "losing-transaction").as_deref(),
+            Some(ROLLBACK_TEXT)
+        );
+        assert!(!exists(cx, handle, "running-preview"));
+        assert_eq!(
+            button_label(cx, handle, "losing-confirm").as_deref(),
+            Some("롤백하고 연결")
+        );
+        assert_eq!(
+            button_label(cx, handle, "losing-keep").as_deref(),
+            Some("돌아가기")
+        );
+        click(cx, handle, "losing-keep");
+        wait_gone(cx, handle, "losing-keep");
+        assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "losing-confirm");
+        click(cx, handle, "losing-confirm");
+        settle(cx, |cx| {
+            connected_name(cx, &view).as_deref() == Some("원격 PG")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_in_failed_transaction_mentions_savepoint(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "begin");
+        run_sql(cx, handle, &view, "fake error");
+
+        press_connect(cx, handle, 0);
+        wait_shown(cx, handle, "losing-confirm");
+
+        assert_eq!(
+            shown(cx, handle, "losing-transaction").as_deref(),
+            Some(FAILED_ROLLBACK_TEXT)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn running_write_in_transaction_shows_both_lines(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+        start_write_sleep(cx, handle, &view, &state);
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "losing-confirm");
+        assert_eq!(
+            shown(cx, handle, "running-preview").as_deref(),
+            Some("update fake sleep where true")
+        );
+        assert_eq!(
+            shown(cx, handle, "losing-transaction").as_deref(),
+            Some(ROLLBACK_TEXT)
+        );
+        click(cx, handle, "losing-keep");
+        wait_gone(cx, handle, "losing-keep");
+
+        assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+    }
+
+    #[gpui_kit::test]
+    fn enter_does_not_confirm_transaction(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+
+        double_click(cx, handle, 1);
+        wait_shown(cx, handle, "losing-confirm");
+        press(cx, handle, "enter");
+        for _ in 0..5 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+
+        assert!(exists(cx, handle, "losing-confirm"));
+        assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+    }
+
+    #[gpui_kit::test]
+    fn read_only_transaction_does_not_ask(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(status.ends_with(" · 트랜잭션 안"), "{status}");
+
+        double_click(cx, handle, 1);
+        settle(cx, |cx| {
+            connected_name(cx, &view).as_deref() == Some("원격 PG")
+        });
+        assert!(!exists(cx, handle, "losing-confirm"));
+    }
+
+    #[gpui_kit::test]
+    fn idle_after_commit_does_not_ask(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+        run_sql(cx, handle, &view, "commit");
+
+        double_click(cx, handle, 1);
+        settle(cx, |cx| {
+            connected_name(cx, &view).as_deref() == Some("원격 PG")
+        });
+        assert!(!exists(cx, handle, "losing-confirm"));
+    }
+
+    #[gpui_kit::test]
+    fn delete_in_transaction_ignores_enter(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "begin");
+
+        select(cx, handle, 0);
+        click(cx, handle, "conn-delete");
+        wait_shown(cx, handle, "conn-delete-confirm");
+        assert_eq!(
+            shown(cx, handle, "conn-delete-transaction").as_deref(),
+            Some(ROLLBACK_TEXT)
+        );
+        press(cx, handle, "enter");
+        for _ in 0..5 {
+            cx.run_until_parked();
+            render(cx, handle);
+        }
+        assert!(exists(cx, handle, "conn-delete-confirm"));
+        assert_eq!(profiles(cx, &view).len(), 1);
+
+        click(cx, handle, "conn-delete-confirm");
+        wait_saved(cx, &view);
+        assert_eq!(profiles(cx, &view).len(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn delete_idle_still_deletes_on_enter(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        select(cx, handle, 0);
+        click(cx, handle, "conn-delete");
+        wait_shown(cx, handle, "conn-delete-confirm");
+        assert!(!exists(cx, handle, "conn-delete-transaction"));
+        press(cx, handle, "enter");
+        wait_saved(cx, &view);
+
+        settle(cx, |cx| profiles(cx, &view).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn close_in_transaction_asks(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "begin");
+        // 친 SQL을 작업 공간에 써 두어, 닫기를 멈추는 이유가 열린 트랜잭션뿐이게 한다.
+        drop(cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.workspace
+                    .update(cx, crate::sql_workspace::SqlWorkspace::flush)
+            })
+        }));
+        settle(cx, |cx| {
+            cx.update(|cx| !view.read(cx).workspace.read(cx).has_unsaved())
+        });
+        assert!(!request_close(cx, handle));
+        wait_shown(cx, handle, "losing-confirm");
+        assert_eq!(
+            button_label(cx, handle, "losing-confirm").as_deref(),
+            Some("롤백하고 닫기")
+        );
+        click(cx, handle, "losing-keep");
+        cx.run_until_parked();
+        assert!(!window_closed(cx));
+
+        assert!(!request_close(cx, handle));
+        wait_shown(cx, handle, "losing-confirm");
+        click(cx, handle, "losing-confirm");
+        settle(cx, window_closed);
     }
 
     #[gpui_kit::test]
@@ -3157,8 +3429,8 @@ mod tests {
 
         type_and_run(cx, handle, &view, "select fake rows 5");
 
-        wait_shown(cx, handle, "running-keep");
-        click(cx, handle, "running-keep");
+        wait_shown(cx, handle, "losing-keep");
+        click(cx, handle, "losing-keep");
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
@@ -3181,7 +3453,7 @@ mod tests {
 
         run_sql(cx, handle, &view, "select fake rows 5");
 
-        assert!(!exists(cx, handle, "running-keep"));
+        assert!(!exists(cx, handle, "losing-keep"));
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 5 });
     }
 
@@ -4642,7 +4914,7 @@ mod tests {
 
         assert!(!request_close(cx, handle));
         wait_shown(cx, handle, "running-preview");
-        click(cx, handle, "running-keep");
+        click(cx, handle, "losing-keep");
         cx.run_until_parked();
 
         assert!(!window_closed(cx));
@@ -4654,9 +4926,9 @@ mod tests {
         let (handle, view, state, _fx) = connected(cx);
         start_write_sleep(cx, handle, &view, &state);
         assert!(!request_close(cx, handle));
-        wait_shown(cx, handle, "running-cancel");
+        wait_shown(cx, handle, "losing-confirm");
 
-        click(cx, handle, "running-cancel");
+        click(cx, handle, "losing-confirm");
 
         settle(cx, window_closed);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
@@ -4875,6 +5147,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -4935,6 +5208,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -5010,6 +5284,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         click(cx, handle, "conn-form-cancel");
@@ -5036,6 +5311,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -5091,6 +5367,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         assert_eq!(
@@ -5119,6 +5396,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -5155,6 +5433,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
     }
@@ -5193,6 +5472,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);

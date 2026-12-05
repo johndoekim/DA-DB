@@ -8,7 +8,7 @@ use dadb_config::{
     PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedSecrets,
     secret_changes,
 };
-use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, Transport};
+use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
@@ -156,6 +156,7 @@ fn ssh_connection_reads_both_secrets_from_keychain(cx: &mut TestAppContext) {
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
             path: ConnectPath::Ssh,
+            transaction: TransactionStatus::Idle,
         }
     );
     // 트리 연결은 자기 길로 간다.

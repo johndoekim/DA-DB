@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Transport, client_copy,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport,
+    client_copy,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -18,6 +19,7 @@ use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
+use crate::ready::ReadyLog;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
@@ -27,6 +29,8 @@ pub(crate) struct PgConnection {
     client: Client,
     cancel: Arc<PgCancelHandle>,
     transport: Transport,
+    /// 소켓에서 엿본 트랜잭션 상태(`ready.rs`).
+    ready: Arc<ReadyLog>,
 }
 
 impl PgConnection {
@@ -35,14 +39,26 @@ impl PgConnection {
         tls: MakeRustlsConnect,
         transport: Transport,
         target: CancelTarget,
+        ready: Arc<ReadyLog>,
     ) -> Self {
         let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls, target));
         Self {
             client,
             cancel,
             transport,
+            ready,
         }
     }
+}
+
+/// 서버가 돌려준 에러(취소 포함)면, 돌려주기 전에 그 에러 응답 뒤의 `ReadyForQuery`를 기다린다
+/// ([`ReadyLog::settle`]). 서버는 에러 응답을 먼저 내보내므로 `tokio-postgres`가 에러를 돌려줄 때 상태가 아직 오지
+/// 않았을 수 있다. 연결이 끊긴 에러처럼 더 올 것이 없는 에러는 기다리지 않는다.
+async fn settled<T>(result: Result<T, QueryError>, ready: &ReadyLog) -> Result<T, QueryError> {
+    if let Err(QueryError::Server(_) | QueryError::Cancelled) = &result {
+        ready.settle().await;
+    }
+    result
 }
 
 #[async_trait::async_trait]
@@ -53,6 +69,10 @@ impl Connection for PgConnection {
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
+    }
+
+    fn transaction_watch(&self) -> Arc<TransactionWatch> {
+        self.ready.watch()
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
@@ -69,7 +89,11 @@ impl Connection for PgConnection {
         //   서서 큰 결과(수만 행)에서 멈춘다.
         // - 결과 스트림이 열 정보를 내주지 않아, 행이 없는 결과는 열을 알 수 없다.
         // - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
-        let statement = self.client.prepare(sql).await.map_err(to_query_error)?;
+        let statement = settled(
+            self.client.prepare(sql).await.map_err(to_query_error),
+            &self.ready,
+        )
+        .await?;
         // 매개변수 값을 넣을 방법이 없다. 서버에서 실행하기 전에 막는다.
         if !statement.params().is_empty() {
             return Err(QueryError::ParametersUnsupported {
@@ -83,12 +107,13 @@ impl Connection for PgConnection {
             .iter()
             .any(|column| needs_money_scale(column.type_()))
         {
-            Some(money_scale(&self.client).await.map_err(|err| match err {
+            let scale = money_scale(&self.client).await.map_err(|err| match err {
                 MoneyScaleError::Query(err) => to_query_error(err),
                 MoneyScaleError::OutOfRange(scale) => {
                     unexpected(format!("money 소수 자리가 범위를 벗어났습니다: {scale}"))
                 }
-            })?)
+            });
+            Some(settled(scale, &self.ready).await?)
         } else {
             None
         };
@@ -105,16 +130,19 @@ impl Connection for PgConnection {
                 ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
             })
             .collect();
-        let rows = self
-            .client
-            .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
-            .await
-            .map_err(to_query_error)?;
+        let rows = settled(
+            self.client
+                .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
+                .await
+                .map_err(to_query_error),
+            &self.ready,
+        )
+        .await?;
 
         if columns.is_empty() {
             let mut rows = pin!(rows);
             while let Some(row) = rows.next().await {
-                row.map_err(to_query_error)?;
+                settled(row.map_err(to_query_error), &self.ready).await?;
             }
             return Ok(Execution::Command {
                 rows_affected: rows.rows_affected(),
@@ -125,6 +153,7 @@ impl Connection for PgConnection {
             columns,
             decoders,
             cancel: Arc::clone(&self.cancel),
+            ready: Arc::clone(&self.ready),
             state: StreamState::Open,
             _connection: PhantomData,
         })))
@@ -163,6 +192,7 @@ struct PgResultStream<'c> {
     columns: Arc<[ColumnInfo]>,
     decoders: Box<[Decoder]>,
     cancel: Arc<PgCancelHandle>,
+    ready: Arc<ReadyLog>,
     state: StreamState,
     /// 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못하게 연결을 빌린다.
     _connection: PhantomData<&'c mut ()>,
@@ -225,7 +255,7 @@ impl ResultStream for PgResultStream<'_> {
         if result.is_err() {
             self.state = StreamState::Finished;
         }
-        result
+        settled(result, &self.ready).await
     }
 
     fn finished(&self) -> bool {

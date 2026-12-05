@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError, Transport, Value,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError, TransactionStatus,
+    TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -70,6 +71,9 @@ pub(crate) struct MySqlConnection {
     transport: Transport,
     cancel: Arc<MySqlCancelHandle>,
     leftover: Leftover,
+    /// 서버가 마지막으로 알려 준 트랜잭션 상태. OK·EOF 패킷을 읽을 때 바꾼다. ERR 패킷에는 상태가 없어
+    /// 이전 값을 둔다.
+    transaction: Arc<TransactionWatch>,
 }
 
 impl MySqlConnection {
@@ -80,7 +84,19 @@ impl MySqlConnection {
             transport: established.transport,
             cancel,
             leftover: Leftover::Nothing,
+            transaction: Arc::new(TransactionWatch::new()),
         }
+    }
+
+    /// 서버가 알려 준 상태 플래그를 트랜잭션 칸에 옮긴다.
+    fn note(&self, status: StatusFlags) {
+        self.transaction.set(transaction_status(status));
+    }
+
+    /// 결과 하나가 끝났다(OK·EOF 패킷).
+    fn result_ended(&mut self, status: StatusFlags) {
+        self.note(status);
+        self.leftover = after_result(status);
     }
 
     /// 결과 없는 문장(연결 설정 등).
@@ -94,6 +110,9 @@ impl MySqlConnection {
             Err(QueryError::ConnectionLost(_) | QueryError::Unexpected(_))
         ) {
             self.leftover = Leftover::Nothing;
+        }
+        if let Ok(done) = &result {
+            self.note(done.status);
         }
         result
     }
@@ -132,7 +151,7 @@ impl MySqlConnection {
                 Leftover::Result => {
                     let payload = self.packets.read().await.map_err(lost)?;
                     match classify(payload, caps) {
-                        Ok(Reply::Ok { status, .. }) => self.leftover = after_result(status),
+                        Ok(Reply::Ok { status, .. }) => self.result_ended(status),
                         Ok(Reply::Err) => {
                             let err = server_error(payload, caps);
                             self.leftover = Leftover::Nothing;
@@ -178,7 +197,7 @@ impl MySqlConnection {
                         }
                     } else {
                         match terminator(payload, caps) {
-                            Ok(Some(status)) => self.leftover = after_result(status),
+                            Ok(Some(status)) => self.result_ended(status),
                             Ok(None) => {}
                             Err(err) => {
                                 self.leftover = Leftover::Broken;
@@ -207,6 +226,15 @@ impl MySqlConnection {
             }
         }
         Ok(defs.into())
+    }
+}
+
+/// 서버가 OK·EOF 패킷에 실어 보낸 상태 플래그의 트랜잭션 상태. MySQL 서버에는 실패한 트랜잭션 상태가 없다.
+fn transaction_status(status: StatusFlags) -> TransactionStatus {
+    if status.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+        TransactionStatus::InTransaction
+    } else {
+        TransactionStatus::Idle
     }
 }
 
@@ -250,6 +278,10 @@ impl Connection for MySqlConnection {
         Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
     }
 
+    fn transaction_watch(&self) -> Arc<TransactionWatch> {
+        Arc::clone(&self.transaction)
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         self.discard(Errors::Swallow).await?;
@@ -268,6 +300,7 @@ impl Connection for MySqlConnection {
                     affected_rows,
                     status,
                 }) => {
+                    self.note(status);
                     // 프로시저는 열 있는 결과마다 "뒤에 더 있음"을 단 OK를 보낸다. 열 있는 결과가 없이
                     // 끝나면 마지막 OK의 행 수다.
                     if !status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
@@ -431,7 +464,7 @@ impl ResultStream for MySqlResultStream<'_> {
             }
             match terminator(payload, caps) {
                 Ok(Some(status)) => {
-                    self.conn.leftover = after_result(status);
+                    self.conn.result_ended(status);
                     // 뒤 결과(`CALL`)는 지금 받아서 버리고, 그 에러는 알린다.
                     match self.conn.discard(Errors::Report).await {
                         Ok(()) => self.finished = true,
@@ -475,7 +508,35 @@ impl ResultStream for MySqlResultStream<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::column_count;
+    use dadb_core::TransactionStatus;
+    use mysql_common::constants::StatusFlags;
+
+    use super::{column_count, transaction_status};
+
+    /// `SERVER_STATUS_IN_TRANS`만 본다. 자동 커밋 여부나 다른 플래그와 함께 와도 같다.
+    #[test]
+    fn transaction_status_follows_in_trans_flag() {
+        assert_eq!(
+            transaction_status(StatusFlags::SERVER_STATUS_AUTOCOMMIT),
+            TransactionStatus::Idle
+        );
+        assert_eq!(
+            transaction_status(StatusFlags::empty()),
+            TransactionStatus::Idle
+        );
+        assert_eq!(
+            transaction_status(
+                StatusFlags::SERVER_STATUS_IN_TRANS | StatusFlags::SERVER_STATUS_AUTOCOMMIT
+            ),
+            TransactionStatus::InTransaction
+        );
+        assert_eq!(
+            transaction_status(
+                StatusFlags::SERVER_STATUS_IN_TRANS | StatusFlags::SERVER_MORE_RESULTS_EXISTS
+            ),
+            TransactionStatus::InTransaction
+        );
+    }
 
     /// 열 수는 서버가 보낸 길이 정수다. 엉뚱하게 큰 값으로 메모리를 잡거나 패닉하지 않는다.
     #[test]

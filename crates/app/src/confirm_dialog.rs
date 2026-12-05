@@ -1,4 +1,5 @@
-//! 확인 창: 위험한 SQL, 실행 중인 쓰기의 취소, 저장하지 않은 변경(#50).
+//! 확인 창: 위험한 SQL, 연결을 버리면 잃는 작업(실행 중인 쓰기의 취소, 커밋하지 않은 트랜잭션의 롤백, #35),
+//! 저장하지 않은 변경(#50).
 //!
 //! GPUI Kit 대화상자는 Enter를 확인(`on_ok`)으로 보낸다. 이 창들은 Enter로 실행하거나 취소하면 안 된다.
 //! 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는 Ctrl+Enter로 실행되면 확인하는
@@ -8,6 +9,7 @@
 use std::rc::Rc;
 
 use dadb_config::ConnectionTag;
+use dadb_core::TransactionStatus;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
@@ -16,16 +18,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, px};
 
 use crate::connection_dialog::OnConfirm;
-use crate::run_guard::RiskLine;
+use crate::run_guard::{LosingWork, RiskLine};
 
-/// 실행 중인 쓰기 확인 창의 본문.
+/// 실행 중인 쓰기 줄의 본문.
 const RUNNING_TEXT: &str =
     "실행 중인 쓰기 문장을 취소한다. 자동 커밋이면 되돌려지고, 트랜잭션 안이면 트랜잭션이 중단된다";
 
-/// 실행 중인 쓰기를 취소한 뒤 할 일. 확인 버튼의 문구가 달라진다.
+/// 잃는 작업을 받아들인 뒤 할 일. 확인 버튼의 문구가 달라진다.
 #[derive(Debug, Clone, Copy)]
 pub enum RunningAction {
-    /// 새 SQL을 실행한다.
+    /// 새 SQL을 실행한다(같은 연결이라 트랜잭션은 남는다).
     Run,
     /// 다른 연결로 연결한다(다시 연결 포함).
     Connect,
@@ -34,11 +36,26 @@ pub enum RunningAction {
 }
 
 impl RunningAction {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Run => "취소하고 실행",
-            Self::Connect => "취소하고 연결",
-            Self::Close => "취소하고 닫기",
+    /// 확인 버튼 문구. 트랜잭션이 롤백되면 "롤백하고", 실행 중인 쓰기만 취소되면 "취소하고"다.
+    fn label(self, rolls_back: bool) -> &'static str {
+        match (self, rolls_back) {
+            (Self::Run, _) => "취소하고 실행",
+            (Self::Connect, false) => "취소하고 연결",
+            (Self::Connect, true) => "롤백하고 연결",
+            (Self::Close, false) => "취소하고 닫기",
+            (Self::Close, true) => "롤백하고 닫기",
+        }
+    }
+}
+
+/// 롤백될 트랜잭션 줄의 문구. 실패한 트랜잭션도 저장점으로 앞의 변경을 되살릴 수 있어 잃는 것이 있다.
+pub fn rollback_text(transaction: TransactionStatus) -> &'static str {
+    match transaction {
+        TransactionStatus::Idle | TransactionStatus::InTransaction => {
+            "커밋하지 않은 트랜잭션이 롤백된다"
+        }
+        TransactionStatus::Failed => {
+            "실패한 트랜잭션이 롤백된다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라진다"
         }
     }
 }
@@ -126,42 +143,55 @@ pub fn open_risk_confirm(
     });
 }
 
-/// 실행 중인 쓰기를 취소할지 묻는 창을 연다. 확인 버튼을 누르면 창을 닫고 `on_cancel_running`을 부른다.
-/// 실행 중인 문장의 취소는 `on_cancel_running`이 이어서 하는 일(다시 실행, 연결)이 보낸다.
-pub fn open_running_write_confirm(
+/// 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)을 받아들일지 묻는 창을 연다. 잃는 것을 한 줄씩 적는다.
+/// 확인 버튼을 누르면 창을 닫고 `on_confirm`을 부른다. 실행 중인 문장의 취소는 `on_confirm`이 이어서 하는 일(다시
+/// 실행, 연결, 닫기)이 보낸다. [돌아가기]·[계속 기다림]과 Esc는 아무것도 하지 않는다.
+pub fn open_losing_work_confirm(
     window: &mut Window,
     cx: &mut App,
-    preview: &str,
+    work: &LosingWork,
     action: RunningAction,
-    on_cancel_running: OnConfirm,
+    on_confirm: OnConfirm,
 ) {
-    let preview = SharedString::from(preview.to_owned());
+    let preview = work
+        .running_write
+        .as_deref()
+        .map(|preview| SharedString::from(preview.to_owned()));
+    let rollback = work.transaction.map(rollback_text);
+    let (title, keep) = if rollback.is_some() {
+        ("커밋하지 않은 트랜잭션", "돌아가기")
+    } else {
+        ("실행 중인 쓰기", "계속 기다림")
+    };
+    let confirm = action.label(rollback.is_some());
     window.open_dialog(cx, move |dialog, _, cx| {
-        let muted = cx.theme().muted_foreground;
-        let on_cancel_running = Rc::clone(&on_cancel_running);
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let on_confirm = Rc::clone(&on_confirm);
         dialog
-            .title("실행 중인 쓰기")
+            .title(title)
             .w(px(480.))
-            .child(Label::new(RUNNING_TEXT))
-            .child(
-                Label::new(preview.clone())
-                    .id("running-preview")
-                    .text_color(muted),
-            )
+            .when_some(preview.clone(), |dialog, preview| {
+                dialog
+                    .child(Label::new(RUNNING_TEXT))
+                    .child(Label::new(preview).id("running-preview").text_color(muted))
+            })
+            .when_some(rollback, |dialog, text| {
+                dialog.child(Label::new(text).id("losing-transaction").text_color(danger))
+            })
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("running-keep")
-                            .label("계속 기다림")
+                        Button::new("losing-keep")
+                            .label(keep)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("running-cancel")
+                        Button::new("losing-confirm")
                             .danger()
-                            .label(action.label())
+                            .label(confirm)
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
-                                on_cancel_running(window, cx);
+                                on_confirm(window, cx);
                             }),
                     ),
             )

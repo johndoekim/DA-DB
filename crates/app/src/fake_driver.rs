@@ -16,7 +16,11 @@
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
-//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set`·`begin`·`start` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
+//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
+//! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
+//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다 |
+//!
+//! 트랜잭션 안에서 서버 에러나 취소로 끝난 문장은 PostgreSQL 서버처럼 트랜잭션을 실패 상태로 만든다.
 //!
 //! 앞의 `select `는 떼고 같은 규칙으로 처리한다. `select fake sleep`, `select fake rows N`은 실행 전 판별에서
 //! 읽기 문장으로 분류되게 쓰는 모양이다(`fake …`는 쓰기로 분류된다). 받은 SQL은 `FakeState.executed`에
@@ -51,7 +55,7 @@ use dadb_core::{
     ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution,
     NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
     ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time,
-    TimestampTz, TlsFailure, TlsMode, Transport, Value,
+    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, Value,
 };
 use tokio::sync::Notify;
 
@@ -301,6 +305,7 @@ impl Driver for FakeDriver {
                 conn: Arc::default(),
                 transport: Transport::Local,
                 access: config.access,
+                transaction: Arc::new(TransactionWatch::new()),
             }));
         };
         self.state
@@ -380,6 +385,7 @@ impl Driver for FakeDriver {
                 _ => Transport::Tls,
             },
             access: config.access,
+            transaction: Arc::new(TransactionWatch::new()),
         }))
     }
 }
@@ -398,6 +404,7 @@ struct FakeConnection {
     transport: Transport,
     /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
     access: AccessMode,
+    transaction: Arc<TransactionWatch>,
 }
 
 impl FakeConnection {
@@ -439,14 +446,33 @@ impl FakeConnection {
 }
 
 /// 열 없는 결과를 돌려주는 쓰기 문장의 첫 단어.
-const WRITE_WORDS: [&str; 10] = [
-    "insert", "update", "delete", "drop", "truncate", "alter", "create", "set", "begin", "start",
+const WRITE_WORDS: [&str; 8] = [
+    "insert", "update", "delete", "drop", "truncate", "alter", "create", "set",
 ];
+
+/// 트랜잭션을 여는 문장과 끝내는 문장의 첫 단어.
+const BEGIN_WORDS: [&str; 2] = ["begin", "start"];
+const END_WORDS: [&str; 3] = ["commit", "rollback", "end"];
+
+/// 첫 단어가 트랜잭션 문장이면 실행한 뒤의 상태.
+fn transaction_word(first: &str) -> Option<TransactionStatus> {
+    if BEGIN_WORDS.contains(&first) {
+        Some(TransactionStatus::InTransaction)
+    } else if END_WORDS.contains(&first) {
+        Some(TransactionStatus::Idle)
+    } else {
+        None
+    }
+}
 
 #[async_trait::async_trait]
 impl Connection for FakeConnection {
     fn transport(&self) -> Transport {
         self.transport
+    }
+
+    fn transaction_watch(&self) -> Arc<TransactionWatch> {
+        Arc::clone(&self.transaction)
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
@@ -500,6 +526,19 @@ impl Connection for FakeConnection {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
+        let transaction = Arc::clone(&self.transaction);
+        let result = self.run(sql).await;
+        if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
+            && transaction.get() != TransactionStatus::Idle
+        {
+            transaction.set(TransactionStatus::Failed);
+        }
+        result
+    }
+}
+
+impl FakeConnection {
+    async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.conn.claim(ROLE_EDITOR);
         self.state
             .executed
@@ -518,6 +557,12 @@ impl Connection for FakeConnection {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let writes = WRITE_WORDS.contains(&first.as_str());
+        if let Some(status) = transaction_word(&first) {
+            self.transaction.set(status);
+            return Ok(Execution::Command {
+                rows_affected: None,
+            });
+        }
         if writes && self.access == AccessMode::ReadOnly {
             return Err(QueryError::Server(server_error(
                 "25006",
@@ -807,7 +852,7 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
-        QueryError, RelationKind, Route, Target, TlsMode,
+        QueryError, RelationKind, Route, Target, TlsMode, TransactionStatus,
     };
 
     use super::FakeDriver;
@@ -939,5 +984,29 @@ mod tests {
         state.release_cancels();
         let done = tokio::time::timeout(Duration::from_secs(5), sent).await;
         assert!(matches!(done, Ok(Ok(()))), "{done:?}");
+    }
+
+    /// 트랜잭션 문장과 트랜잭션 안의 에러가 PostgreSQL 서버처럼 상태를 바꾼다. 읽기 전용이어도 된다.
+    #[tokio::test]
+    async fn fake_transaction_follows_begin_commit_and_error() {
+        for access in [AccessMode::ReadWrite, AccessMode::ReadOnly] {
+            let mut conn = FakeDriver::default()
+                .connect(&ConnectionConfig { access, ..config() })
+                .await
+                .unwrap();
+            let watch = conn.transaction_watch();
+            assert_eq!(watch.get(), TransactionStatus::Idle);
+
+            let mut step = async |sql: &str, expected: TransactionStatus| {
+                let _ = conn.execute(sql).await;
+                assert_eq!(watch.get(), expected, "{access:?} {sql}");
+            };
+            step("fake error", TransactionStatus::Idle).await;
+            step("begin", TransactionStatus::InTransaction).await;
+            step("fake error", TransactionStatus::Failed).await;
+            step("rollback", TransactionStatus::Idle).await;
+            step("start transaction", TransactionStatus::InTransaction).await;
+            step("commit", TransactionStatus::Idle).await;
+        }
     }
 }
