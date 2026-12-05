@@ -7,6 +7,7 @@ mod catalog;
 mod connection;
 mod decode;
 mod error;
+mod ready;
 mod tls;
 
 use std::time::Duration;
@@ -18,12 +19,14 @@ use dadb_core::{
     Route, SqlDialect, Target, TargetForm, Transport,
 };
 use dadb_driver_net::NetStream;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::cancel::CancelTarget;
 use crate::connection::PgConnection;
 use crate::error::connect_failure;
+use crate::ready::{Frames, ReadyLog, Watched};
 use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
 
 /// 연결 시간 제한. 주소 조회, TCP 연결, 인증까지 연결 전체에 건다.
@@ -90,21 +93,30 @@ impl Driver for PostgresDriver {
             pg_config.options(READ_ONLY_OPTIONS);
         }
         let progress = Arc::new(HandshakeProgress::new());
-        let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress));
+        // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
+        let log = Arc::new(ReadyLog::new());
+        let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress), Arc::clone(&log));
         let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
         let connected = async {
             // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
             let (client, cancel_target) = if is_unix_socket(target) {
-                // Unix 소켓은 tokio-postgres가 맺고, 취소도 tokio-postgres가 기억한 곳으로 보낸다.
+                // Unix 소켓은 tokio-postgres가 맺고, 취소도 tokio-postgres가 기억한 곳으로 보낸다. 소켓을 감쌀 수
+                // 없어 트랜잭션 상태를 보지 못한다. 에러 뒤에 기다리지 않게 한다.
+                log.go_blind();
                 let (client, connection) = pg_config.connect(tracked).await.map_err(failure)?;
                 tokio::spawn(connection);
                 (client, CancelTarget::Driver)
             } else {
                 // 직접 맺어 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
                 let (stream, route) = dadb_driver_net::dial(target).await?;
+                // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
+                let ssl_request = !matches!(tls::ssl_mode(&target.tls), SslMode::Disable);
+                let stream = Watched::new(stream, Frames::new(ssl_request), Arc::clone(&log));
                 // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
-                let Ok(tls_connect) =
-                    MakeTlsConnect::<NetStream>::make_tls_connect(&mut tracked, &target.host);
+                let Ok(tls_connect) = MakeTlsConnect::<Watched<NetStream>>::make_tls_connect(
+                    &mut tracked,
+                    &target.host,
+                );
                 let (client, connection) = pg_config
                     .connect_raw(stream, tls_connect)
                     .await
@@ -135,6 +147,7 @@ impl Driver for PostgresDriver {
             tls,
             transport,
             cancel_target,
+            log,
         )))
     }
 }

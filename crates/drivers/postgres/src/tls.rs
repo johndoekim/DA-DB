@@ -1,4 +1,4 @@
-//! tokio-postgres의 TLS 연결: 모드, 커넥터, 핸드셰이크 진행 기록.
+//! tokio-postgres의 TLS 연결: 모드, 커넥터, 핸드셰이크 진행 기록, 복호화된 스트림 관찰.
 //!
 //! 검증기와 인증서 에러 갈래는 `dadb-driver-net`에 있다.
 
@@ -13,6 +13,8 @@ use tokio_postgres::Socket;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::ready::{Frames, ReadyLog, Watched};
 
 /// `tokio-postgres`의 모드. 이 크레이트에는 검증 모드가 없어서 검증 여부는 [`connector`]가 가른다.
 pub(crate) fn ssl_mode(mode: &TlsMode) -> SslMode {
@@ -66,15 +68,24 @@ impl HandshakeProgress {
     }
 }
 
-/// 핸드셰이크 진행을 기록하는 커넥터. 연결마다 새로 만든다.
+/// 핸드셰이크 진행을 기록하고, 복호화된 스트림을 관찰기([`Watched`])로 감싸는 커넥터. 연결마다 새로 만든다.
 pub(crate) struct TrackedConnect {
     inner: MakeRustlsConnect,
     progress: Arc<HandshakeProgress>,
+    log: Arc<ReadyLog>,
 }
 
 impl TrackedConnect {
-    pub(crate) fn new(inner: MakeRustlsConnect, progress: Arc<HandshakeProgress>) -> Self {
-        Self { inner, progress }
+    pub(crate) fn new(
+        inner: MakeRustlsConnect,
+        progress: Arc<HandshakeProgress>,
+        log: Arc<ReadyLog>,
+    ) -> Self {
+        Self {
+            inner,
+            progress,
+            log,
+        }
     }
 }
 
@@ -86,7 +97,7 @@ impl<S> MakeTlsConnect<S> for TrackedConnect
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
+    type Stream = Watched<<MakeRustlsConnect as MakeTlsConnect<S>>::Stream>;
     type TlsConnect = TrackedTlsConnect;
     type Error = <MakeRustlsConnect as MakeTlsConnect<S>>::Error;
 
@@ -100,6 +111,7 @@ where
                 domain,
             )?,
             progress: Arc::clone(&self.progress),
+            log: Arc::clone(&self.log),
         })
     }
 }
@@ -107,26 +119,26 @@ where
 pub(crate) struct TrackedTlsConnect {
     inner: RustlsConnect,
     progress: Arc<HandshakeProgress>,
+    log: Arc<ReadyLog>,
 }
 
 impl<S> TlsConnect<S> for TrackedTlsConnect
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Stream = <RustlsConnect as TlsConnect<S>>::Stream;
+    type Stream = Watched<<RustlsConnect as TlsConnect<S>>::Stream>;
     type Error = <RustlsConnect as TlsConnect<S>>::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Stream, Self::Error>> + Send>>;
 
     fn connect(self, stream: S) -> Self::Future {
         self.progress.set(Handshake::Started);
-        let progress = self.progress;
+        let (progress, log) = (self.progress, self.log);
         let handshake = self.inner.connect(stream);
         Box::pin(async move {
-            let result = handshake.await;
-            if result.is_ok() {
-                progress.set(Handshake::Done);
-            }
-            result
+            let stream = handshake.await?;
+            progress.set(Handshake::Done);
+            // 소켓 층은 `SSLRequest`의 답 `S`에서 보기를 멈췄다. 여기서부터 복호화된 메시지를 본다.
+            Ok(Watched::new(stream, Frames::new(false), log))
         })
     }
 }
@@ -150,8 +162,11 @@ mod tests {
 
         let progress = Arc::new(HandshakeProgress::new());
         progress.set(Handshake::Done);
-        let mut tracked =
-            TrackedConnect::new(connector(&TlsMode::Prefer).unwrap(), Arc::clone(&progress));
+        let mut tracked = TrackedConnect::new(
+            connector(&TlsMode::Prefer).unwrap(),
+            Arc::clone(&progress),
+            Arc::new(crate::ready::ReadyLog::new()),
+        );
 
         let _attempt =
             MakeTlsConnect::<Socket>::make_tls_connect(&mut tracked, "localhost").unwrap();
