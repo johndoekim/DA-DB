@@ -19,8 +19,9 @@ use crate::error::cancel_error;
 pub(crate) enum CancelTarget {
     /// 본 연결과 같은 길. `host`는 TLS로 보낼 때 서버 이름을 확인하는 데 쓴다.
     Route { route: CancelRoute, host: String },
-    /// Unix 소켓. tokio-postgres가 기억한 곳으로 보낸다.
-    Driver,
+    /// 본 연결과 같은 Unix 소켓 파일.
+    #[cfg(unix)]
+    Unix { path: std::path::PathBuf },
 }
 
 /// 연결 하나의 취소 핸들. 연결과 결과 스트림이 함께 들고 있다.
@@ -60,11 +61,20 @@ impl PgCancelHandle {
     async fn send(&self) -> Result<(), CancelError> {
         let (route, host) = match &self.target {
             CancelTarget::Route { route, host } => (route, host),
-            // Unix 소켓은 tokio-postgres에 맡긴다(서버가 처리하기 전에 돌아올 수 있다).
-            CancelTarget::Driver => {
+            #[cfg(unix)]
+            CancelTarget::Unix { path } => {
+                let stream = tokio::net::UnixStream::connect(path)
+                    .await
+                    .map_err(|err| CancelError::Unreachable(Box::new(err)))?;
+                // Unix 소켓에서는 서버가 TLS를 받지 않는다(`SSLRequest`에 `N`). 서버 이름은 쓰이지 않는다.
+                let Ok(tls) =
+                    MakeTlsConnect::<UntilClosed<tokio::net::UnixStream>>::make_tls_connect(
+                        &mut self.tls.clone(),
+                        "localhost",
+                    );
                 return self
                     .token
-                    .cancel_query(self.tls.clone())
+                    .cancel_query_raw(UntilClosed::new(stream), tls)
                     .await
                     .map_err(cancel_error);
             }

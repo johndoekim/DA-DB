@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use dadb_core::{
     AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-    Route, SqlDialect, Target, TargetForm, Transport,
+    SqlDialect, Target, TargetForm, Transport,
 };
-use dadb_driver_net::NetStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -79,62 +79,50 @@ impl Driver for PostgresDriver {
         };
         // CA 파일을 읽지 못하면 서버에 닿기 전에 알린다.
         let tls = tls::connector(&target.tls).map_err(ConnectError::Tls)?;
-        let mut pg_config = tokio_postgres::Config::new();
-        pg_config
-            .ssl_mode(tls::ssl_mode(&target.tls))
-            .host(&target.host)
-            .port(target.port)
-            .user(&target.user)
-            .password(target.password.expose())
-            .dbname(&target.database)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .application_name(APPLICATION_NAME);
-        if config.access == AccessMode::ReadOnly {
-            pg_config.options(READ_ONLY_OPTIONS);
-        }
+        let pg_config = base_config(target, config.access);
         let progress = Arc::new(HandshakeProgress::new());
         // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
         let log = Arc::new(ReadyLog::new());
         let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress), Arc::clone(&log));
         let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
+        // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
+        let ssl_request = !matches!(pg_config.get_ssl_mode(), SslMode::Disable);
         let connected = async {
-            // 연결이 끊기면 클라이언트 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
-            let (client, cancel_target) = if is_unix_socket(target) {
-                // Unix 소켓은 tokio-postgres가 맺고, 취소도 tokio-postgres가 기억한 곳으로 보낸다. 소켓을 감쌀 수
-                // 없어 트랜잭션 상태를 보지 못한다. 에러 뒤에 기다리지 않게 한다.
-                log.go_blind();
-                let (client, connection) = pg_config.connect(tracked).await.map_err(failure)?;
-                tokio::spawn(connection);
-                (client, CancelTarget::Driver)
-            } else {
-                // 직접 맺어 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
+            // 소켓은 길마다 드라이버가 직접 맺는다. 그래야 관찰기(`ready.rs`)로 감싸고 취소 요청을 같은 곳으로
+            // 보낼 수 있다.
+            let opened = async {
+                #[cfg(unix)]
+                if is_unix_socket(target) {
+                    let path = std::path::Path::new(&target.host)
+                        .join(format!(".s.PGSQL.{}", target.port));
+                    let stream = tokio::net::UnixStream::connect(&path)
+                        .await
+                        .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+                    let client =
+                        handshake(&pg_config, stream, ssl_request, &log, &mut tracked, target)
+                            .await
+                            .map_err(failure)?;
+                    return Ok((client, CancelTarget::Unix { path }));
+                }
+                // 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
                 let (stream, route) = dadb_driver_net::dial(target).await?;
-                // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
-                let ssl_request = !matches!(tls::ssl_mode(&target.tls), SslMode::Disable);
-                let stream = Watched::new(stream, Frames::new(ssl_request), Arc::clone(&log));
-                // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
-                let Ok(tls_connect) = MakeTlsConnect::<Watched<NetStream>>::make_tls_connect(
-                    &mut tracked,
-                    &target.host,
-                );
-                let (client, connection) = pg_config
-                    .connect_raw(stream, tls_connect)
+                let client = handshake(&pg_config, stream, ssl_request, &log, &mut tracked, target)
                     .await
                     .map_err(failure)?;
-                tokio::spawn(connection);
                 let cancel_target = CancelTarget::Route {
                     route,
                     host: target.host.clone(),
                 };
-                (client, cancel_target)
+                Ok::<_, ConnectError>((client, cancel_target))
             };
+            let (client, cancel_target) = opened.await?;
             if config.access == AccessMode::ReadOnly {
                 verify_read_only(&client).await?;
             }
             Ok::<_, ConnectError>((client, cancel_target))
         };
-        // tokio-postgres의 connect_timeout은 주소마다 TCP 연결에만 걸린다. 주소 조회, 인증, 읽기 전용
-        // 확인까지 묶어서 다시 제한한다.
+        // 소켓 맺기(주소 조회, TCP·Unix 소켓·터널), 인증, 읽기 전용 확인까지 묶어서 제한한다. 소켓은 드라이버가
+        // 맺으므로 tokio-postgres의 `connect_timeout`은 쓰이지 않는다.
         let (client, cancel_target) = tokio::time::timeout(CONNECT_TIMEOUT, connected)
             .await
             .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))??;
@@ -152,9 +140,49 @@ impl Driver for PostgresDriver {
     }
 }
 
+/// 연결 설정. 호스트와 포트는 넣지만 소켓은 드라이버가 맺어 `connect_raw`에 넘긴다.
+fn base_config(target: &NetworkTarget, access: AccessMode) -> tokio_postgres::Config {
+    let mut pg_config = tokio_postgres::Config::new();
+    pg_config
+        .ssl_mode(tls::ssl_mode(&target.tls))
+        .host(&target.host)
+        .port(target.port)
+        .user(&target.user)
+        .password(target.password.expose())
+        .dbname(&target.database)
+        .application_name(APPLICATION_NAME);
+    if access == AccessMode::ReadOnly {
+        pg_config.options(READ_ONLY_OPTIONS);
+    }
+    pg_config
+}
+
+/// 맺은 소켓을 관찰기로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
+/// 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
+async fn handshake<S>(
+    pg_config: &tokio_postgres::Config,
+    stream: S,
+    ssl_request: bool,
+    log: &Arc<ReadyLog>,
+    tracked: &mut TrackedConnect,
+    target: &NetworkTarget,
+) -> Result<Client, tokio_postgres::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let stream = Watched::new(stream, Frames::new(ssl_request), Arc::clone(log));
+    // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
+    let Ok(tls_connect) = MakeTlsConnect::<Watched<S>>::make_tls_connect(tracked, &target.host);
+    let (client, connection) = pg_config.connect_raw(stream, tls_connect).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
 /// 이 PC의 Unix 소켓(`/`로 시작하는 호스트)으로 가는지. 터널을 쓰는 연결은 호스트가 무엇이든 터널로만 간다.
+/// Windows에서는 Unix 소켓 길이 없어, 그런 호스트도 TCP 호스트 이름으로 찾다가 닿지 못한다.
+#[cfg(unix)]
 fn is_unix_socket(target: &NetworkTarget) -> bool {
-    matches!(target.route, Route::Direct) && target.host.starts_with('/')
+    matches!(target.route, dadb_core::Route::Direct) && target.host.starts_with('/')
 }
 
 /// 읽기 전용이 실제로 걸렸는지 서버에 묻는다. 연결 풀러가 시작 매개변수를 버리면 `off`가 나온다.
@@ -171,5 +199,36 @@ async fn verify_read_only(client: &Client) -> Result<(), ConnectError> {
         Ok(())
     } else {
         Err(ConnectError::ReadOnlyNotApplied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dadb_core::{AccessMode, NetworkTarget, Password, Route, TlsMode};
+    use tokio_postgres::config::SslNegotiation;
+
+    use super::base_config;
+
+    /// 관찰기는 tokio-postgres가 `SSLRequest`로 TLS를 협상한다고 본다(`ready.rs`). 바로 TLS로 시작하면 서버가
+    /// 보내는 첫 바이트가 달라 상태를 읽지 못한다.
+    #[test]
+    fn config_uses_postgres_ssl_negotiation() {
+        for tls in [TlsMode::Disable, TlsMode::Prefer, TlsMode::Require] {
+            let target = NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("pw"),
+                database: "postgres".into(),
+                tls: tls.clone(),
+                route: Route::Direct,
+            };
+            let config = base_config(&target, AccessMode::ReadWrite);
+            assert_eq!(
+                config.get_ssl_negotiation(),
+                SslNegotiation::Postgres,
+                "{tls:?}"
+            );
+        }
     }
 }

@@ -92,7 +92,7 @@ impl TrackedConnect {
 /// rustls 커넥터. 스트림 타입과 상관없는 하나의 타입이라 아무 스트림으로나 이름을 붙인다.
 type RustlsConnect = <MakeRustlsConnect as MakeTlsConnect<Socket>>::TlsConnect;
 
-/// 본 연결은 직접 맺은 TCP 스트림(`connect_raw`)으로, Unix 소켓은 tokio-postgres의 소켓으로 쓴다.
+/// 본 연결은 드라이버가 직접 맺은 스트림(TCP, SSH 터널, Unix 소켓)을 `connect_raw`에 넘겨 쓴다.
 impl<S> MakeTlsConnect<S> for TrackedConnect
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

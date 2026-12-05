@@ -14,7 +14,8 @@ async-trait.workspace = true
 thiserror.workspace = true
 tokio-postgres.workspace = true
 # net: 취소 요청 연결을 직접 맺는다(tokio-postgres가 이미 켜는 기능이다).
-tokio = { workspace = true, features = ["rt", "time", "net"] }
+# sync: 에러 뒤 트랜잭션 상태를 기다리는 알림(`ready.rs`).
+tokio = { workspace = true, features = ["rt", "time", "net", "sync"] }
 futures-util.workspace = true
 rustls.workspace = true
 tokio-postgres-rustls.workspace = true

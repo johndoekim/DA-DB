@@ -318,3 +318,62 @@ async fn late_ready_after_error_is_awaited() {
     command(&mut *conn, "ROLLBACK").await;
     assert_eq!(watch.get(), TransactionStatus::Idle);
 }
+
+/// Unix 소켓 길도 상태를 보고, 취소는 서버가 처리한 뒤에 돌아온다. 컨테이너의 소켓 폴더를 임시 폴더에 묶어
+/// 이 PC에서 그 소켓으로 붙는다. 소켓 폴더를 묶을 수 있는 Linux(CI)에서만 돈다.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_tracks_status_and_cancels() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use dadb_core::{ConnectionConfig, NetworkTarget, Password, Route, Target, Value};
+    use testcontainers_modules::postgres::Postgres;
+    use testcontainers_modules::testcontainers::ImageExt as _;
+    use testcontainers_modules::testcontainers::core::Mount;
+    use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    // 컨테이너 안의 postgres 사용자가 소켓을 만들 수 있게 연다.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let socket_dir = dir.path().to_str().unwrap().to_owned();
+    let _pg = Postgres::default()
+        .with_tag(common::POSTGRES_TAG)
+        .with_mount(Mount::bind_mount(socket_dir.clone(), "/var/run/postgresql"))
+        .start()
+        .await
+        .unwrap();
+    let config = ConnectionConfig {
+        target: Target::Network(NetworkTarget {
+            host: socket_dir,
+            port: 5432,
+            user: "postgres".into(),
+            password: Password::new("postgres"),
+            database: "postgres".into(),
+            tls: TlsMode::Prefer,
+            route: Route::Direct,
+        }),
+        access: AccessMode::ReadWrite,
+    };
+    let mut conn = connect(&config).await;
+    let watch = conn.transaction_watch();
+
+    command(&mut *conn, "BEGIN").await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    command(&mut *conn, "ROLLBACK").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+
+    let cancel = conn.cancel_handle();
+    cancel.reset();
+    let canceller = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(first_chunk(&mut *conn, "SELECT pg_sleep(30)"), canceller);
+    assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
+    cancel.reset();
+    // 취소가 서버에 닿은 뒤에 돌아왔으므로 바로 다음 문장은 멈추지 않는다.
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT 1::int4").await,
+        vec![vec![Value::Int(1)]]
+    );
+}
