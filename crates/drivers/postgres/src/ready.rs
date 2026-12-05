@@ -8,6 +8,11 @@
 //! (`SSLRequest`의 답 `S`) 더 보지 않는다. `tokio-postgres`는 받은 메시지를 처리하기 전에 소켓에서 읽으므로,
 //! 결과 스트림이 끝나 `execute`·`next_chunk`가 돌아올 때 그 응답의 상태는 이미 기록되어 있다. 에러는 예외다.
 //! 서버는 에러 응답을 바로 내보내고 `ReadyForQuery`는 그 뒤에 보내므로 [`ReadyLog::settle`]로 기다린다.
+//!
+//! 기다리는 것은 "마지막 에러 응답 뒤의 `ReadyForQuery`"다. 요청을 보낸 뒤 처음 온 `ReadyForQuery`를 기다리면 안
+//! 된다. 버린 결과의 남은 응답이나 `prepare`가 읽지 않고 남긴 응답의 `ReadyForQuery`가 그 사이에 닿을 수 있다.
+//! 서버는 에러 뒤 `Sync`까지 받은 것을 버리고 `ReadyForQuery`를 보내므로, 에러 응답 다음의 `ReadyForQuery`가 그
+//! 요청의 답이다.
 
 use std::io;
 use std::pin::Pin;
@@ -27,6 +32,8 @@ pub(crate) const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
 /// `ReadyForQuery` 메시지의 종류 바이트.
 const READY_FOR_QUERY: u8 = b'Z';
+/// `ErrorResponse` 메시지의 종류 바이트.
+const ERROR_RESPONSE: u8 = b'E';
 /// 메시지 머리: 종류 1바이트와 길이(자신 포함) 4바이트.
 const HEADER_LEN: usize = 5;
 /// 길이 칸이 세는 자기 자신의 크기. 길이가 이보다 작으면 메시지가 아니다.
@@ -45,6 +52,15 @@ enum State {
     Handed,
     /// 경계를 잃었다(메시지가 될 수 없는 길이). 더 보지 않는다.
     Lost,
+}
+
+/// [`Frames`]가 알리는 메시지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// `ErrorResponse`의 머리를 읽었다.
+    Error,
+    /// `ReadyForQuery`를 다 읽었다. 본문의 상태 바이트다.
+    Ready(u8),
 }
 
 /// 서버가 보낸 바이트에서 메시지 경계를 따라간다. I/O가 없는 상태 기계다.
@@ -77,8 +93,8 @@ impl Frames {
         matches!(self.state, State::Lost)
     }
 
-    /// 읽은 바이트를 먹인다. 끝난 `ReadyForQuery`마다 상태 바이트로 `on_ready`를 부른다.
-    pub(crate) fn feed(&mut self, mut bytes: &[u8], mut on_ready: impl FnMut(u8)) {
+    /// 읽은 바이트를 먹인다. 에러 응답의 머리와 끝난 `ReadyForQuery`마다 `on_event`를 부른다.
+    pub(crate) fn feed(&mut self, mut bytes: &[u8], mut on_event: impl FnMut(Event)) {
         while let Some((&first, rest)) = bytes.split_first() {
             match &mut self.state {
                 State::Handed | State::Lost => return,
@@ -100,6 +116,9 @@ impl Frames {
                     bytes = &bytes[take..];
                     if *got == HEADER_LEN {
                         let [kind, len @ ..] = *buf;
+                        if kind == ERROR_RESPONSE {
+                            on_event(Event::Error);
+                        }
                         self.state = match usize::try_from(u32::from_be_bytes(len)) {
                             Ok(len) if len >= LENGTH_LEN => State::Body {
                                 left: len - LENGTH_LEN,
@@ -112,7 +131,7 @@ impl Frames {
                 }
                 State::Body { left, ready } => {
                     if *ready {
-                        on_ready(first);
+                        on_event(Event::Ready(first));
                     }
                     let take = (*left).min(bytes.len());
                     *left -= take;
@@ -135,11 +154,13 @@ impl Frames {
     }
 }
 
-/// 연결 하나의 상태 기록. 소켓 층과 TLS 층의 관찰기가 같이 쓴다.
+/// 연결 하나의 상태 기록. 소켓 층과 TLS 층의 관찰기가 같이 쓴다. 한 번에 한 층만 기록한다.
 pub(crate) struct ReadyLog {
     status: Arc<TransactionWatch>,
-    /// 지금까지 본 `ReadyForQuery` 수.
-    seen: AtomicU64,
+    /// 지금까지 본 에러 응답 수.
+    errors: AtomicU64,
+    /// 마지막 `ReadyForQuery`를 받을 때의 에러 응답 수. 이것이 `errors`보다 작으면 답을 받지 못한 에러가 있다.
+    answered: AtomicU64,
     arrived: Notify,
     /// 경계를 잃었거나 보지 않는 연결이라 더 기록되지 않는다.
     blind: AtomicBool,
@@ -149,7 +170,8 @@ impl ReadyLog {
     pub(crate) fn new() -> Self {
         Self {
             status: Arc::new(TransactionWatch::new()),
-            seen: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            answered: AtomicU64::new(0),
             arrived: Notify::new(),
             blind: AtomicBool::new(false),
         }
@@ -160,12 +182,12 @@ impl ReadyLog {
         Arc::clone(&self.status)
     }
 
-    /// 지금까지 본 `ReadyForQuery` 수. 요청을 보내기 전에 적어 두고 [`Self::settle`]에 넘긴다.
-    pub(crate) fn mark(&self) -> u64 {
-        self.seen.load(Ordering::SeqCst)
+    /// 에러 응답 하나를 센다.
+    pub(crate) fn record_error(&self) {
+        self.errors.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// `ReadyForQuery` 하나를 기록한다. 모르는 상태 바이트는 상태를 바꾸지 않고 수만 센다.
+    /// `ReadyForQuery` 하나를 기록한다. 그때까지 센 에러는 답을 받았다. 모르는 상태 바이트는 상태를 바꾸지 않는다.
     pub(crate) fn record(&self, status: u8) {
         let status = match status {
             b'I' => Some(TransactionStatus::Idle),
@@ -176,7 +198,9 @@ impl ReadyLog {
         if let Some(status) = status {
             self.status.set(status);
         }
-        self.seen.fetch_add(1, Ordering::SeqCst);
+        // 상태를 쓴 뒤에 답을 받았다고 적는다. 기다리던 쪽이 깨어날 때 상태가 이미 써져 있다.
+        self.answered
+            .store(self.errors.load(Ordering::SeqCst), Ordering::SeqCst);
         self.arrived.notify_waiters();
     }
 
@@ -186,13 +210,19 @@ impl ReadyLog {
         self.arrived.notify_waiters();
     }
 
-    /// `mark` 뒤에 `ReadyForQuery`가 올 때까지 기다린다. 최대 [`SETTLE_LIMIT`]이다.
-    pub(crate) async fn settle(&self, mark: u64) {
+    /// 지금까지 센 에러 응답이 모두 `ReadyForQuery`로 답을 받을 때까지 기다린다. 최대 [`SETTLE_LIMIT`]이다.
+    ///
+    /// 드라이버가 서버 에러를 받았다면 관찰기는 그 에러 응답을 이미 셌다(바이트를 해독하기 전에 본다). 그래서
+    /// 부를 때의 에러 수를 기준으로 삼으면 그 에러의 답을 기다리게 된다. 답을 받지 못한 에러가 없으면 바로 돌아온다.
+    pub(crate) async fn settle(&self) {
+        let target = self.errors.load(Ordering::SeqCst);
         let arrived = async {
             loop {
                 // 확인하기 전에 만들어 두어야 그사이 온 알림을 놓치지 않는다.
                 let notified = self.arrived.notified();
-                if self.seen.load(Ordering::SeqCst) > mark || self.blind.load(Ordering::SeqCst) {
+                if self.answered.load(Ordering::SeqCst) >= target
+                    || self.blind.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 notified.await;
@@ -226,7 +256,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         let log = &this.log;
         this.frames
-            .feed(&buf.filled()[before..], |status| log.record(status));
+            .feed(&buf.filled()[before..], |event| match event {
+                Event::Error => log.record_error(),
+                Event::Ready(status) => log.record(status),
+            });
         if this.frames.lost() {
             log.go_blind();
         }
@@ -280,7 +313,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::time::Instant;
 
-    use super::{Frames, ReadyLog, SETTLE_LIMIT, Watched};
+    use super::{Event, Frames, ReadyLog, SETTLE_LIMIT, Watched};
 
     /// 서버 메시지 하나: 종류 1바이트, 길이(자신 포함) 4바이트, 본문.
     fn msg(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -308,10 +341,16 @@ mod tests {
         msg(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
     }
 
+    /// 먹인 바이트에서 알린 것. `ReadyForQuery`는 상태 바이트, 에러 응답은 `!`.
     fn reported(frames: &mut Frames, reads: &[&[u8]]) -> Vec<u8> {
         let mut seen = Vec::new();
         for bytes in reads {
-            frames.feed(bytes, |status| seen.push(status));
+            frames.feed(bytes, |event| {
+                seen.push(match event {
+                    Event::Ready(status) => status,
+                    Event::Error => b'!',
+                });
+            });
         }
         seen
     }
@@ -335,7 +374,7 @@ mod tests {
     #[test]
     fn several_messages_in_one_read() {
         let stream = [ready(b'I'), row(), ready(b'T'), error(), ready(b'E')].concat();
-        assert_eq!(reported(&mut Frames::new(false), &[&stream]), b"ITE");
+        assert_eq!(reported(&mut Frames::new(false), &[&stream]), b"IT!E");
     }
 
     #[test]
@@ -363,10 +402,19 @@ mod tests {
         assert!(frames.lost());
     }
 
+    #[test]
+    fn error_header_is_reported_split_byte_by_byte() {
+        let stream = [row(), error(), ready(b'E')].concat();
+        let reads: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(reported(&mut Frames::new(false), &reads), b"!E");
+    }
+
+    /// 에러 응답을 셌는데 그 뒤 `ReadyForQuery`가 아직이면 그것이 올 때까지 기다린다.
     #[tokio::test(start_paused = true)]
-    async fn settle_returns_after_next_ready() {
+    async fn settle_waits_for_ready_after_error() {
         let log = Arc::new(ReadyLog::new());
-        let mark = log.mark();
+        log.record(b'T');
+        log.record_error();
         let recorder = {
             let log = Arc::clone(&log);
             tokio::spawn(async move {
@@ -375,26 +423,45 @@ mod tests {
             })
         };
         let start = Instant::now();
-        log.settle(mark).await;
+        log.settle().await;
         assert_eq!(start.elapsed(), Duration::from_millis(100));
         assert_eq!(log.watch().get(), TransactionStatus::Failed);
         recorder.await.unwrap();
+    }
 
-        // 더 오지 않으면 상한까지만 기다린다.
-        let mark = log.mark();
+    /// 에러 응답보다 먼저 온 `ReadyForQuery`(버린 결과, prepare가 읽지 않은 응답)는 그 에러의 답이 아니다.
+    #[tokio::test(start_paused = true)]
+    async fn ready_before_error_does_not_answer_it() {
+        let log = ReadyLog::new();
+        log.record_error();
+        log.record(b'T');
+        log.record_error();
         let start = Instant::now();
-        log.settle(mark).await;
-        assert_eq!(start.elapsed(), SETTLE_LIMIT);
+        log.settle().await;
+        assert_eq!(start.elapsed(), SETTLE_LIMIT, "답이 오지 않으면 상한까지");
+        assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
+    }
+
+    /// 답을 받지 못한 에러가 없으면 기다리지 않는다(서버 에러가 아닌 경로에서 불려도 멈추지 않는다).
+    #[tokio::test(start_paused = true)]
+    async fn settle_without_unanswered_error_returns_at_once() {
+        let log = ReadyLog::new();
+        let start = Instant::now();
+        log.settle().await;
+        log.record_error();
+        log.record(b'E');
+        log.settle().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     /// 경계를 잃은 연결에서는 기다리지 않는다. 에러마다 상한을 기다리게 되기 때문이다.
     #[tokio::test(start_paused = true)]
     async fn blind_log_does_not_wait() {
         let log = ReadyLog::new();
-        let mark = log.mark();
+        log.record_error();
         log.go_blind();
         let start = Instant::now();
-        log.settle(mark).await;
+        log.settle().await;
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
@@ -417,7 +484,6 @@ mod tests {
 
         assert_eq!(received, sent);
         assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
-        assert_eq!(log.mark(), 1);
     }
 
     #[tokio::test]
@@ -430,8 +496,9 @@ mod tests {
         let mut received = Vec::new();
         watched.read_to_end(&mut received).await.unwrap();
 
+        log.record_error();
         let start = std::time::Instant::now();
-        log.settle(log.mark()).await;
+        log.settle().await;
         assert!(start.elapsed() < Duration::from_millis(100));
     }
 }

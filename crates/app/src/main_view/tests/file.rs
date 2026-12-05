@@ -9,8 +9,8 @@ use tempfile::TempDir;
 use super::workspace::{open_fixture, prepare};
 use super::{
     click, connected, editor_focused, editor_text, exists, let_settle, open_form, press,
-    press_and_settle, request_close, run_all_statements, select_shown, settle, shown, type_sql,
-    window_closed,
+    press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle, shown,
+    type_sql, window_closed,
 };
 use crate::main_view::MainView;
 
@@ -251,6 +251,34 @@ fn close_discard_reopens_saved_file_next_time(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
     assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
+}
+
+/// 닫기 차례(#35): 바뀐 파일을 먼저 묻고, [저장 안 함] 뒤에 커밋하지 않은 트랜잭션을 묻는다. [롤백하고 닫기]로
+/// 닫힌다.
+#[gpui_kit::test]
+fn close_asks_file_then_transaction(cx: &mut TestAppContext) {
+    let (handle, view, _, _fixture) = connected(cx);
+    let (_files, path) = user_files();
+    open_file(
+        cx,
+        handle,
+        &view,
+        &path,
+        "SELECT 1;
+",
+    );
+    // 에디터 글이 `begin`으로 바뀌므로 파일과 달라진다.
+    run_sql(cx, handle, &view, "begin");
+
+    assert!(!request_close(cx, handle));
+    assert!(exists(cx, handle, "unsaved-discard"));
+    assert!(!exists(cx, handle, "losing-confirm"));
+    click(cx, handle, "unsaved-discard");
+    settle(cx, |cx| exists(cx, handle, "losing-confirm"));
+    assert!(!window_closed(cx));
+
+    click(cx, handle, "losing-confirm");
+    settle(cx, window_closed);
 }
 
 #[gpui_kit::test]

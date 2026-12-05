@@ -51,16 +51,12 @@ impl PgConnection {
     }
 }
 
-/// 서버가 돌려준 에러(취소 포함)면, 돌려주기 전에 그 요청의 `ReadyForQuery`를 기다린다. 서버는 에러 응답을 먼저
-/// 내보내므로 `tokio-postgres`가 에러를 돌려줄 때 상태가 아직 오지 않았을 수 있다. 연결이 끊긴 에러처럼 더 올 것이
-/// 없는 에러는 기다리지 않는다.
-async fn settled<T>(
-    result: Result<T, QueryError>,
-    ready: &ReadyLog,
-    mark: u64,
-) -> Result<T, QueryError> {
+/// 서버가 돌려준 에러(취소 포함)면, 돌려주기 전에 그 에러 응답 뒤의 `ReadyForQuery`를 기다린다
+/// ([`ReadyLog::settle`]). 서버는 에러 응답을 먼저 내보내므로 `tokio-postgres`가 에러를 돌려줄 때 상태가 아직 오지
+/// 않았을 수 있다. 연결이 끊긴 에러처럼 더 올 것이 없는 에러는 기다리지 않는다.
+async fn settled<T>(result: Result<T, QueryError>, ready: &ReadyLog) -> Result<T, QueryError> {
     if let Err(QueryError::Server(_) | QueryError::Cancelled) = &result {
-        ready.settle(mark).await;
+        ready.settle().await;
     }
     result
 }
@@ -93,11 +89,9 @@ impl Connection for PgConnection {
         //   서서 큰 결과(수만 행)에서 멈춘다.
         // - 결과 스트림이 열 정보를 내주지 않아, 행이 없는 결과는 열을 알 수 없다.
         // - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
-        let mark = self.ready.mark();
         let statement = settled(
             self.client.prepare(sql).await.map_err(to_query_error),
             &self.ready,
-            mark,
         )
         .await?;
         // 매개변수 값을 넣을 방법이 없다. 서버에서 실행하기 전에 막는다.
@@ -113,14 +107,13 @@ impl Connection for PgConnection {
             .iter()
             .any(|column| needs_money_scale(column.type_()))
         {
-            let mark = self.ready.mark();
             let scale = money_scale(&self.client).await.map_err(|err| match err {
                 MoneyScaleError::Query(err) => to_query_error(err),
                 MoneyScaleError::OutOfRange(scale) => {
                     unexpected(format!("money 소수 자리가 범위를 벗어났습니다: {scale}"))
                 }
             });
-            Some(settled(scale, &self.ready, mark).await?)
+            Some(settled(scale, &self.ready).await?)
         } else {
             None
         };
@@ -137,21 +130,19 @@ impl Connection for PgConnection {
                 ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
             })
             .collect();
-        let mark = self.ready.mark();
         let rows = settled(
             self.client
                 .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
                 .await
                 .map_err(to_query_error),
             &self.ready,
-            mark,
         )
         .await?;
 
         if columns.is_empty() {
             let mut rows = pin!(rows);
             while let Some(row) = rows.next().await {
-                settled(row.map_err(to_query_error), &self.ready, mark).await?;
+                settled(row.map_err(to_query_error), &self.ready).await?;
             }
             return Ok(Execution::Command {
                 rows_affected: rows.rows_affected(),
@@ -163,7 +154,6 @@ impl Connection for PgConnection {
             decoders,
             cancel: Arc::clone(&self.cancel),
             ready: Arc::clone(&self.ready),
-            mark,
             state: StreamState::Open,
             _connection: PhantomData,
         })))
@@ -203,8 +193,6 @@ struct PgResultStream<'c> {
     decoders: Box<[Decoder]>,
     cancel: Arc<PgCancelHandle>,
     ready: Arc<ReadyLog>,
-    /// 이 결과의 요청을 보내기 전까지 본 `ReadyForQuery` 수. 에러 뒤 기다릴 때 쓴다.
-    mark: u64,
     state: StreamState,
     /// 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못하게 연결을 빌린다.
     _connection: PhantomData<&'c mut ()>,
@@ -267,7 +255,7 @@ impl ResultStream for PgResultStream<'_> {
         if result.is_err() {
             self.state = StreamState::Finished;
         }
-        settled(result, &self.ready, self.mark).await
+        settled(result, &self.ready).await
     }
 
     fn finished(&self) -> bool {

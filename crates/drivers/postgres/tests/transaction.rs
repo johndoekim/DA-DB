@@ -297,15 +297,64 @@ async fn relay_late_ready(client: TcpStream, host: String, port: u16) {
     upstream.abort();
 }
 
-/// 에러 응답이 먼저 닿고 상태가 늦게 닿아도, 에러를 돌려받은 그때 칸은 실패 상태다.
-#[tokio::test(flavor = "multi_thread")]
-async fn late_ready_after_error_is_awaited() {
-    let (_pg, mut config) = start_postgres().await;
+/// [`start_late_ready_proxy`]를 거쳐 연결한다. 컨테이너를 버리면 지우므로 함께 돌려준다.
+async fn connect_with_late_ready() -> (
+    testcontainers_modules::testcontainers::ContainerAsync<
+        testcontainers_modules::postgres::Postgres,
+    >,
+    Box<dyn Connection>,
+) {
+    let (pg, mut config) = start_postgres().await;
     config.net().tls = TlsMode::Disable;
     config.net().port =
         start_late_ready_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
     config.net().host = "127.0.0.1".into();
-    let mut conn = connect(&config).await;
+    let conn = connect(&config).await;
+    (pg, conn)
+}
+
+/// 다 받지 않은 결과를 버린 뒤 다음 문장이 prepare에서 실패한다(앱에서 흔한 흐름). 버린 결과의 `ReadyForQuery`가
+/// 다음 문장의 요청을 보낸 뒤에 닿아도, 에러를 돌려받은 그때 칸은 실패 상태다.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_ready_after_dropped_result_and_prepare_error() {
+    let (_pg, mut conn) = connect_with_late_ready().await;
+    let watch = conn.transaction_watch();
+    let conn = &mut *conn;
+
+    command(conn, "BEGIN").await;
+    first_chunk(conn, WIDE_ROWS).await.expect("첫 묶음");
+    expect_server_error(conn, "SELEC 1").await;
+    assert_eq!(
+        watch.get(),
+        TransactionStatus::Failed,
+        "에러를 돌려받은 그때"
+    );
+}
+
+/// 지연 제약에 걸린 COMMIT의 에러 뒤 상태(밖)가 늦게 닿아도, 에러를 돌려받은 그때 칸은 밖이다. prepare가 읽지
+/// 않고 남긴 `ReadyForQuery`에 기다림이 풀리면 앞 상태(트랜잭션 안)가 남는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_ready_after_failed_commit_is_idle() {
+    let (_pg, mut conn) = connect_with_late_ready().await;
+    let watch = conn.transaction_watch();
+    let conn = &mut *conn;
+    command(conn, "CREATE TABLE parent (id int PRIMARY KEY)").await;
+    command(
+        conn,
+        "CREATE TABLE child (parent int REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO child VALUES (1)").await;
+    expect_server_error(conn, "COMMIT").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle, "에러를 돌려받은 그때");
+}
+
+/// 에러 응답이 먼저 닿고 상태가 늦게 닿아도, 에러를 돌려받은 그때 칸은 실패 상태다.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_ready_after_error_is_awaited() {
+    let (_pg, mut conn) = connect_with_late_ready().await;
     let watch = conn.transaction_watch();
 
     command(&mut *conn, "BEGIN").await;
