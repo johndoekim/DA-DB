@@ -65,7 +65,9 @@
 | app | 잃는 작업 판단, 상태 줄 문구, 헤드리스 11개(연결·다시 연결·삭제·창 닫기, Enter, 읽기 전용, 커밋 뒤, 두 줄, 파일 → 트랜잭션 차례) |
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p dadb-app --all-targets --features frame-probe -- -D warnings`: 통과(Windows)
-- **CI(Linux)**: push 뒤 PR의 CI로 확인한다. `cfg(unix)` 코드(Unix 소켓 연결·취소)와 Linux 전용 테스트는 CI에서 처음 컴파일되고 돈다.
+- **CI(Linux)**: PR #55의 [CI 실행](https://github.com/johndoekim/DA-DB/actions/runs/47509665412)(커밋 dad9bbc)에서 fmt, clippy, test 모두 통과(17분 17초).
+  - `cfg(unix)` 코드(Unix 소켓 연결·취소)가 처음 컴파일됐다.
+  - Linux 전용 `unix_socket_tracks_status_and_cancels`가 돌아 통과했다(`... ok`).
 - **변이 확인**: 핵심 동작마다 구현을 빼고 돌려 테스트가 실패하는 것을 봤다.
   - SQLite `note_transaction`
   - PostgreSQL `settle`
