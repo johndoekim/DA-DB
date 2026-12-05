@@ -31,7 +31,9 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
+use crate::confirm_dialog::rollback_text;
 use crate::driver_choice::DriverChoice;
+use crate::run_guard::LosingWork;
 
 use self::ssh::SshForm;
 
@@ -1138,16 +1140,20 @@ pub fn open_secret_prompt(
     }
 }
 
-/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다. `running_write`면 실행 중인 쓰기
-/// 문장이 취소된다는 줄을 더한다(지금 연결된 항목을 지우면 먼저 연결을 끊는다).
+/// 삭제 확인 대화상자를 연다. 삭제를 누르면 `on_confirm`을 부른다. `losing`이 있으면(지금 연결된 항목을 지우면 먼저
+/// 연결을 끊는다) 실행 중인 쓰기의 취소와 트랜잭션의 롤백을 한 줄씩 더하고, Enter로는 지우지 않는다.
 pub fn open_delete_confirm(
     window: &mut Window,
     cx: &mut App,
     name: &str,
-    running_write: bool,
+    losing: Option<&LosingWork>,
     on_confirm: OnConfirm,
 ) {
     let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
+    let running_write = losing.is_some_and(|work| work.running_write.is_some());
+    let rollback = losing.and_then(|work| work.transaction).map(rollback_text);
+    // 잃는 작업이 있으면 Enter로 지우지 않는다. 버튼을 눌러야 한다(확인 창들과 같다).
+    let enter_deletes = losing.is_none();
     window.open_dialog(cx, move |dialog, _, cx| {
         let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
@@ -1160,6 +1166,11 @@ pub fn open_delete_confirm(
                     .id("conn-delete-running")
                     .text_color(danger)
             }))
+            .children(rollback.map(|text| {
+                Label::new(text)
+                    .id("conn-delete-transaction")
+                    .text_color(danger)
+            }))
             .footer(
                 DialogFooter::new()
                     .child(
@@ -1168,11 +1179,22 @@ pub fn open_delete_confirm(
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        DialogAction::new()
-                            .child(Button::new("conn-delete-confirm").danger().label("삭제")),
+                        Button::new("conn-delete-confirm")
+                            .danger()
+                            .label("삭제")
+                            .on_click({
+                                let on_confirm = Rc::clone(&on_confirm);
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    on_confirm(window, cx);
+                                }
+                            }),
                     ),
             )
             .on_ok(move |_, window, cx| {
+                if !enter_deletes {
+                    return false;
+                }
                 on_confirm(window, cx);
                 true
             })

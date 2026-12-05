@@ -4,7 +4,8 @@
 //! 할 일과 화면 문구를 정한다.
 
 use dadb_core::{
-    AccessMode, Risk, RiskKind, SqlDialect, find_risks, is_read_only_sql, lifts_read_only,
+    AccessMode, Risk, RiskKind, SqlDialect, TransactionStatus, find_risks, is_read_only_sql,
+    lifts_read_only,
 };
 
 /// 확인 창에 보이는 문장 미리 보기의 줄 수.
@@ -91,6 +92,39 @@ pub fn running_write(
         .map(statement_preview)
 }
 
+/// 연결을 버리면(다른 연결로 연결, 다시 연결, 연결된 항목 삭제, 창 닫기) 잃는 작업.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LosingWork {
+    /// 취소될 실행 중인 쓰기 문장의 미리 보기.
+    pub running_write: Option<String>,
+    /// 롤백될 트랜잭션의 상태. [`TransactionStatus::Idle`]은 넣지 않는다.
+    pub transaction: Option<TransactionStatus>,
+}
+
+/// 연결을 버리면 잃는 작업. 없으면 `None`이다.
+///
+/// 읽기 전용 연결은 늘 `None`이다. 실행 중인 문장이 쓰기일 수 없고, 열린 트랜잭션에도 롤백될 쓰기가 없다.
+/// 실패한 트랜잭션도 넣는다. `ROLLBACK TO SAVEPOINT`로 앞의 변경을 되살릴 수 있기 때문이다.
+pub fn losing_work(
+    dialect: SqlDialect,
+    access: AccessMode,
+    running: Option<&str>,
+    transaction: TransactionStatus,
+) -> Option<LosingWork> {
+    if access == AccessMode::ReadOnly {
+        return None;
+    }
+    let running_write = running_write(dialect, access, running);
+    let transaction = match transaction {
+        TransactionStatus::Idle => None,
+        open @ (TransactionStatus::InTransaction | TransactionStatus::Failed) => Some(open),
+    };
+    (running_write.is_some() || transaction.is_some()).then_some(LosingWork {
+        running_write,
+        transaction,
+    })
+}
+
 /// 판정 하나의 확인 창 문구. 대상 이름을 알면 `: {대상}`을 붙인다.
 pub fn risk_text(risk: &Risk) -> String {
     let text = match risk.kind {
@@ -137,9 +171,56 @@ pub fn statement_preview(sql: &str) -> String {
 mod tests {
     use dadb_core::{AccessMode, Risk, RiskKind, SqlDialect};
 
-    use super::{RiskLine, RunCheck, check_run, risk_text, statement_preview};
+    use dadb_core::TransactionStatus;
+
+    use super::{
+        LosingWork, RiskLine, RunCheck, check_run, losing_work, risk_text, statement_preview,
+    };
 
     const PG: SqlDialect = SqlDialect::Postgres;
+
+    /// 연결을 버리면 잃는 것: 실행 중인 쓰기와 커밋하지 않은 트랜잭션. 읽기 전용 연결은 잃을 쓰기가 없다.
+    #[test]
+    fn losing_work_lists_what_is_lost() {
+        use AccessMode::{ReadOnly, ReadWrite};
+        use TransactionStatus::{Failed, Idle, InTransaction};
+        let write = Some("UPDATE t SET a = 1");
+        let read = Some("SELECT 1");
+
+        assert_eq!(losing_work(PG, ReadWrite, None, Idle), None);
+        assert_eq!(losing_work(PG, ReadWrite, read, Idle), None);
+        assert_eq!(
+            losing_work(PG, ReadWrite, None, InTransaction),
+            Some(LosingWork {
+                running_write: None,
+                transaction: Some(InTransaction),
+            })
+        );
+        assert_eq!(
+            losing_work(PG, ReadWrite, read, Failed),
+            Some(LosingWork {
+                running_write: None,
+                transaction: Some(Failed),
+            })
+        );
+        assert_eq!(
+            losing_work(PG, ReadWrite, write, Idle),
+            Some(LosingWork {
+                running_write: Some("UPDATE t SET a = 1".to_owned()),
+                transaction: None,
+            })
+        );
+        assert_eq!(
+            losing_work(PG, ReadWrite, write, InTransaction),
+            Some(LosingWork {
+                running_write: Some("UPDATE t SET a = 1".to_owned()),
+                transaction: Some(InTransaction),
+            })
+        );
+        for transaction in [Idle, InTransaction, Failed] {
+            assert_eq!(losing_work(PG, ReadOnly, write, transaction), None);
+        }
+    }
 
     #[test]
     fn check_run_follows_the_rules() {

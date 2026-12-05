@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure, Transport, Tunnel,
+    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure, TransactionStatus,
+    TransactionWatch, Transport, Tunnel,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -293,6 +294,7 @@ struct Started {
     gate: Arc<CancelGate>,
     events: UnboundedReceiver<SessionEvent>,
     transport: Transport,
+    transaction: Arc<TransactionWatch>,
 }
 
 impl Started {
@@ -309,6 +311,7 @@ impl Started {
             handle,
             _commands: self.commands,
             transport: self.transport,
+            transaction: self.transaction,
             dialect,
             access,
         };
@@ -325,6 +328,7 @@ fn start_session(
 ) -> Started {
     let gate = CancelGate::new(connection.cancel_handle());
     let transport = connection.transport();
+    let transaction = connection.transaction_watch();
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
     tokio::spawn(run_session(
@@ -340,6 +344,7 @@ fn start_session(
         gate,
         events,
         transport,
+        transaction,
     }
 }
 
@@ -350,6 +355,8 @@ pub struct Session {
     _commands: UnboundedSender<Command>,
     /// 연결이 실제로 암호화됐는지.
     transport: Transport,
+    /// 드라이버가 응답을 받을 때마다 맞추는 트랜잭션 상태. 연결을 버리기 전에 읽는다.
+    transaction: Arc<TransactionWatch>,
     /// 드라이버의 SQL 방언. 실행 전 판별에 쓴다.
     dialect: SqlDialect,
     /// 연결할 때 요청한 접근 방식. 드라이버가 걸었는지 확인한 값이다.
@@ -363,6 +370,11 @@ impl Session {
 
     pub fn transport(&self) -> Transport {
         self.transport
+    }
+
+    /// 드라이버가 마지막으로 본 트랜잭션 상태. 실행 중이면 그 문장 앞의 상태다.
+    pub fn transaction(&self) -> TransactionStatus {
+        self.transaction.get()
     }
 
     pub fn dialect(&self) -> SqlDialect {

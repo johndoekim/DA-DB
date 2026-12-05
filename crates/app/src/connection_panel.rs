@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
-    AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, Transport, display_label,
-    preview_select, qualified_name, quote_identifier,
+    AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, TransactionStatus, Transport,
+    display_label, preview_select, qualified_name, quote_identifier,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -87,13 +87,15 @@ pub enum ConnectionStatus {
         name: String,
     },
     /// `name`, `access`, `tag`는 연결할 때의 값이다(연결한 뒤 편집해도 다시 연결하기 전까지 그대로다).
-    /// `transport`는 연결이 실제로 암호화됐는지, `path`는 터널을 거치는지다.
+    /// `transport`는 연결이 실제로 암호화됐는지, `path`는 터널을 거치는지, `transaction`은 마지막으로 본
+    /// 트랜잭션 상태다.
     Connected {
         name: String,
         transport: Transport,
         access: AccessMode,
         tag: ConnectionTag,
         path: ConnectPath,
+        transaction: TransactionStatus,
     },
     Failed {
         message: String,
@@ -198,6 +200,7 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             transport,
             access,
             path,
+            transaction,
             ..
         } => {
             // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다. 터널은 SSH 서버까지만
@@ -218,6 +221,11 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             }
             if *access == AccessMode::ReadOnly {
                 text.push_str(" · 읽기 전용");
+            }
+            match transaction {
+                TransactionStatus::Idle => {}
+                TransactionStatus::InTransaction => text.push_str(" · 트랜잭션 안"),
+                TransactionStatus::Failed => text.push_str(" · 실패한 트랜잭션(ROLLBACK 필요)"),
             }
             text
         }
@@ -353,6 +361,16 @@ impl ConnectionPanel {
         self.active = active;
         self.rebuild_rows(cx);
         cx.notify();
+    }
+
+    /// 연결된 동안 마지막으로 본 트랜잭션 상태를 바꾼다. 연결되어 있지 않거나 같으면 아무것도 하지 않는다.
+    pub fn set_transaction(&mut self, status: TransactionStatus, cx: &mut Context<Self>) {
+        if let ConnectionStatus::Connected { transaction, .. } = &mut self.status
+            && *transaction != status
+        {
+            *transaction = status;
+            cx.notify();
+        }
     }
 
     /// 측정 모드 연결의 대상과, 스키마 목록을 불러오면 펼칠 스키마.
@@ -1345,7 +1363,9 @@ mod tests {
         ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
         ProfileTarget,
     };
-    use dadb_core::{AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, Transport};
+    use dadb_core::{
+        AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, TransactionStatus, Transport,
+    };
 
     use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
     use crate::tunnel::ConnectPath;
@@ -1366,6 +1386,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨"
         );
@@ -1376,6 +1397,7 @@ mod tests {
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Production,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }),
             "연결됨: 운영 PG · TLS"
         );
@@ -1386,6 +1408,7 @@ mod tests {
                 access: AccessMode::ReadOnly,
                 tag: ConnectionTag::Production,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }),
             "연결됨: 운영 PG · TLS · 읽기 전용"
         );
@@ -1396,6 +1419,7 @@ mod tests {
                 access: AccessMode::ReadOnly,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
+                transaction: TransactionStatus::Idle,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨 · 읽기 전용"
         );
@@ -1404,6 +1428,34 @@ mod tests {
                 message: "서버에 연결하지 못했습니다".into()
             }),
             "연결 실패: 서버에 연결하지 못했습니다"
+        );
+    }
+
+    /// 트랜잭션이 열려 있거나 실패했으면 상태 줄 끝에 붙인다(#35).
+    #[test]
+    fn status_shows_transaction() {
+        let connected = |access, transaction| {
+            status_text(&ConnectionStatus::Connected {
+                name: "로컬 PG".into(),
+                transport: Transport::Plain,
+                access,
+                tag: ConnectionTag::Untagged,
+                path: ConnectPath::Direct,
+                transaction,
+            })
+        };
+
+        assert_eq!(
+            connected(AccessMode::ReadWrite, TransactionStatus::Idle),
+            "연결됨: 로컬 PG · 암호화 안 됨"
+        );
+        assert_eq!(
+            connected(AccessMode::ReadWrite, TransactionStatus::InTransaction),
+            "연결됨: 로컬 PG · 암호화 안 됨 · 트랜잭션 안"
+        );
+        assert_eq!(
+            connected(AccessMode::ReadOnly, TransactionStatus::Failed),
+            "연결됨: 로컬 PG · 암호화 안 됨 · 읽기 전용 · 실패한 트랜잭션(ROLLBACK 필요)"
         );
     }
 
@@ -1416,6 +1468,7 @@ mod tests {
                 access,
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Ssh,
+                transaction: TransactionStatus::Idle,
             })
         };
 
@@ -1458,6 +1511,7 @@ mod tests {
             access,
             tag,
             path: ConnectPath::Direct,
+            transaction: TransactionStatus::Idle,
         };
 
         assert!(!needs_reconnect(
@@ -1612,6 +1666,7 @@ mod tests {
             access,
             tag: ConnectionTag::Untagged,
             path: ConnectPath::Direct,
+            transaction: TransactionStatus::Idle,
         };
 
         assert_eq!(
