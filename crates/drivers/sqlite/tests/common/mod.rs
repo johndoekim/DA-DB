@@ -119,7 +119,7 @@ pub async fn single(conn: &mut dyn Connection, sql: &str) -> Value {
 /// 열 없는 문장의 행 수.
 pub async fn command(conn: &mut dyn Connection, sql: &str) -> Option<u64> {
     match conn.execute(sql).await {
-        Ok(Execution::Command { rows_affected }) => rows_affected,
+        Ok(Execution::Command { rows_affected, .. }) => rows_affected,
         Ok(Execution::Rows(_)) => panic!("열이 없는 문장이어야 한다: {sql}"),
         Err(err) => panic!("실행되어야 한다: {err}: {sql}"),
     }

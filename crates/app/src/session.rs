@@ -12,9 +12,9 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use dadb_core::{
-    AccessMode, ChunkLimit, ColumnInfo, ConnectError, Connection, ConnectionConfig, Driver,
-    Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure, TransactionStatus,
-    TransactionWatch, Transport, Tunnel,
+    AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, ConnectError, Connection, ConnectionConfig,
+    Driver, Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure,
+    TransactionStatus, TransactionWatch, Transport, Tunnel,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -72,16 +72,17 @@ pub enum SessionEvent {
     Chunk { run: RunId, chunk: ResultChunk },
     /// 결과를 끝까지 받았다.
     End { run: RunId },
-    /// 열이 없는 문장이 끝났다.
+    /// 열이 없는 문장이 끝났다. 마지막이 아닌 문장에서는 커밋 문장이 롤백으로 끝났을 때만 보내고 실행을 멈춘다.
     Command {
         run: RunId,
         rows_affected: Option<u64>,
+        outcome: CommandOutcome,
     },
     /// 실행하거나 받는 중에 실패했다(취소 포함).
     Failed { run: RunId, error: QueryError },
     /// 다 받지 않은 결과를 닫았다.
     Closed { run: RunId },
-    /// 첫 문장을 보낸 때부터 마지막 문장의 첫 응답(또는 실패)까지 걸린 시간.
+    /// 첫 문장을 보낸 때부터 마지막 문장의 첫 응답(또는 실패, 멈춤)까지 걸린 시간.
     Timing { run: RunId, elapsed: Duration },
     /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 남은 행은 세션이 받아서 버린다.
     IdleClosed { run: RunId },
@@ -562,7 +563,7 @@ impl Clock {
 }
 
 /// 문장들을 순서대로 실행한다. 문장마다 [`CancelGate::begin`]으로 시작하고 끝나면 `end`를 부른다.
-/// 첫 에러나 취소에서 멈추고, 마지막 문장만 결과를 보낸다.
+/// 첫 에러나 취소, 롤백으로 끝난 커밋 문장에서 멈추고, 마지막 문장만 결과를 보낸다.
 async fn run_batch(
     connection: &mut dyn Connection,
     batch: &Batch,
@@ -633,6 +634,9 @@ struct PreviousStatement {
 /// [`SessionEvent::Earlier`]로 보내고(남은 수를 하나 줄인다), 남은 행은 끝까지 받아서 버린다. 문장을 하나씩
 /// 실행했을 때와 결과가 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를
 /// 보내고 `false`.
+///
+/// 커밋 문장이 롤백으로 끝났으면 `Command`를 보내고 `false`다. 에러는 아니지만, 커밋된 줄 알고 쓴 뒤 문장(작업용
+/// 테이블 지우기 등)이 트랜잭션 밖에서 실행되지 않게 멈춘다.
 async fn discard(
     connection: &mut dyn Connection,
     sql: &str,
@@ -652,7 +656,22 @@ async fn discard(
         false
     };
     let mut stream = match connection.execute(sql).await {
-        Ok(Execution::Command { .. }) => return true,
+        Ok(Execution::Command {
+            rows_affected,
+            outcome: outcome @ CommandOutcome::CommitRolledBack,
+        }) => {
+            exchange.send(clock.timing());
+            exchange.send(SessionEvent::Command {
+                run,
+                rows_affected,
+                outcome,
+            });
+            return false;
+        }
+        Ok(Execution::Command {
+            outcome: CommandOutcome::Done,
+            ..
+        }) => return true,
         Ok(Execution::Rows(stream)) => stream,
         Err(error) => return failed(error),
     };
@@ -740,9 +759,16 @@ async fn execute(
     let run = clock.run;
     let mut stream = match connection.execute(sql).await {
         Ok(Execution::Rows(stream)) => stream,
-        Ok(Execution::Command { rows_affected }) => {
+        Ok(Execution::Command {
+            rows_affected,
+            outcome,
+        }) => {
             exchange.send(clock.timing());
-            exchange.send(SessionEvent::Command { run, rows_affected });
+            exchange.send(SessionEvent::Command {
+                run,
+                rows_affected,
+                outcome,
+            });
             return Flow::Idle;
         }
         Err(error) => {
@@ -864,9 +890,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ChunkLimit, ConnectError, ConnectionConfig, NetworkTarget, Password,
-        QueryError, ResultChunk, Route, SqlDialect, SshAuth, SshConfig, SshFailure, Target,
-        TlsMode, Transport,
+        AccessMode, ChunkLimit, CommandOutcome, ConnectError, ConnectionConfig, NetworkTarget,
+        Password, QueryError, ResultChunk, Route, SqlDialect, SshAuth, SshConfig, SshFailure,
+        Target, TlsMode, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -1043,9 +1069,97 @@ mod tests {
             next_event(&mut events).await,
             SessionEvent::Command {
                 run: RUN,
-                rows_affected: Some(3)
+                rows_affected: Some(3),
+                outcome: CommandOutcome::Done
             }
         ));
+    }
+
+    /// 실패 상태로 만든다: `begin`, `fake error`를 [`RUN`] 앞의 실행으로 보내고 끝날 때까지 기다린다.
+    async fn fail_transaction(session: &Session, events: &mut UnboundedReceiver<SessionEvent>) {
+        session.handle().execute(
+            RunId(0),
+            sqls(&["begin", "fake error"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert!(matches!(
+            next_event(events).await,
+            SessionEvent::Failed { run: RunId(0), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn commit_rolled_back_is_reported() {
+        let (session, mut events, _) = connected().await;
+        fail_transaction(&session, &mut events).await;
+
+        session
+            .handle()
+            .execute(RUN, sqls(&["commit"]), CHUNK, EARLIER_TABS);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command {
+                run: RUN,
+                outcome: CommandOutcome::CommitRolledBack,
+                ..
+            }
+        ));
+    }
+
+    /// 앞 문장의 COMMIT이 롤백으로 끝나면 뒤 문장을 보내지 않는다.
+    #[tokio::test]
+    async fn batch_stops_at_rolled_back_commit() {
+        let (session, mut events, state) = connected().await;
+        fail_transaction(&session, &mut events).await;
+
+        session
+            .handle()
+            .execute(RUN, sqls(&["commit", "fake update"]), CHUNK, EARLIER_TABS);
+
+        assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::Timing { run: RUN, .. }
+        ));
+        assert!(matches!(
+            next_any_event(&mut events).await,
+            SessionEvent::Command {
+                run: RUN,
+                outcome: CommandOutcome::CommitRolledBack,
+                ..
+            }
+        ));
+        assert!(quiet_for(&mut events, Duration::from_millis(100)).await);
+        assert_eq!(
+            *state.executed.lock().unwrap(),
+            ["begin", "fake error", "commit"]
+        );
+    }
+
+    /// 커밋된 COMMIT 뒤에는 다음 문장으로 간다.
+    #[tokio::test]
+    async fn batch_goes_on_after_plain_commit() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RunId(0), sqls(&["begin"]), CHUNK, EARLIER_TABS);
+        next_event(&mut events).await;
+
+        handle.execute(RUN, sqls(&["commit", "fake update"]), CHUNK, EARLIER_TABS);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command {
+                run: RUN,
+                rows_affected: Some(3),
+                outcome: CommandOutcome::Done
+            }
+        ));
+        assert_eq!(
+            *state.executed.lock().unwrap(),
+            ["begin", "commit", "fake update"]
+        );
     }
 
     #[tokio::test]
@@ -1218,7 +1332,8 @@ mod tests {
             next_event(&mut events).await,
             SessionEvent::Command {
                 run: RUN,
-                rows_affected: Some(3)
+                rows_affected: Some(3),
+                outcome: CommandOutcome::Done
             }
         ));
         // 앞 문장의 남은 행은 받아서 버렸다(문장을 하나씩 실행했을 때와 같다).

@@ -11,9 +11,9 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError, TransactionStatus,
-    TransactionWatch, Transport, Value,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection, Execution,
+    QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -305,8 +305,11 @@ impl Connection for MySqlConnection {
                     // 끝나면 마지막 OK의 행 수다.
                     if !status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
                         self.leftover = Leftover::Nothing;
+                        // 문장 에러는 그 문장만 되돌리고, 트랜잭션 전체를 되돌리는 에러(교착)는 그 문장의
+                        // 에러로 알린다. 그래서 COMMIT이 에러 없이 롤백으로 바뀌는 일이 없다.
                         return Ok(Execution::Command {
                             rows_affected: Some(affected_rows),
+                            outcome: CommandOutcome::Done,
                         });
                     }
                 }

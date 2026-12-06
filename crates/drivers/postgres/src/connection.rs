@@ -6,9 +6,9 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport,
-    client_copy,
+    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection,
+    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
+    TransactionWatch, Transport, client_copy, is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -144,8 +144,17 @@ impl Connection for PgConnection {
             while let Some(row) = rows.next().await {
                 settled(row.map_err(to_query_error), &self.ready).await?;
             }
+            // 스트림은 이 문장의 `ReadyForQuery`에서 끝나므로 관찰기의 마지막 응답 주기가 이 문장의 실행 주기다.
+            // 태그 `ROLLBACK`은 롤백 문장도 내므로 커밋 문장일 때만 알린다.
+            let outcome =
+                if self.ready.last_cycle_rolled_back() && is_commit(sql, SqlDialect::Postgres) {
+                    CommandOutcome::CommitRolledBack
+                } else {
+                    CommandOutcome::Done
+                };
             return Ok(Execution::Command {
                 rows_affected: rows.rows_affected(),
+                outcome,
             });
         }
         Ok(Execution::Rows(Box::new(PgResultStream {

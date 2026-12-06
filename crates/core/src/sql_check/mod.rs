@@ -224,6 +224,20 @@ pub fn client_copy(sql: &str, dialect: SqlDialect) -> Option<ClientCopy> {
         .find_map(|statement| Statement::new(sql, &code_tokens(statement), dialect).client_copy())
 }
 
+/// 트랜잭션을 커밋하는 문장이면 `true`다. 첫 문장의 첫 단어로 본다.
+///
+/// `COMMIT`(`WORK`, `AND CHAIN` 등이 붙어도 된다)과 `END`다. MySQL 서버는 `END`를 커밋 문장으로 받지 않아 보지
+/// 않는다. 2단계 커밋의 `COMMIT PREPARED`(PostgreSQL 서버)는 다른 문장이라 아니다. 드라이버는 서버가 커밋 대신
+/// 롤백했다는 응답이 이 문장의 것일 때만
+/// [`CommandOutcome::CommitRolledBack`](crate::CommandOutcome::CommitRolledBack)으로 알린다.
+#[must_use]
+pub fn is_commit(sql: &str, dialect: SqlDialect) -> bool {
+    let tokens = tokenize(sql, dialect);
+    statements(sql, &tokens, dialect)
+        .first()
+        .is_some_and(|statement| Statement::new(sql, &code_tokens(statement), dialect).is_commit())
+}
+
 /// 확인을 받을 문장을 SQL에 나온 순서대로 찾는다.
 #[must_use]
 pub fn find_risks(sql: &str, dialect: SqlDialect) -> Vec<Risk> {
@@ -604,6 +618,15 @@ impl<'a> Statement<'a> {
             previous = Some(index);
         }
         None
+    }
+
+    /// 커밋 문장인지([`is_commit`]). MySQL 서버에서 문장 처음의 `END`는 저장 프로그램 본문 밖에서 쓸 수 없다.
+    fn is_commit(&self) -> bool {
+        let end = match self.dialect {
+            SqlDialect::Postgres | SqlDialect::Sqlite => self.is(0, "END"),
+            SqlDialect::MySql => false,
+        };
+        end || (self.is(0, "COMMIT") && !self.is(1, "PREPARED"))
     }
 
     /// `from`부터 `end` 앞까지, `from`과 같은 깊이의 토큰 위치들. 괄호 묶음은 건너뛴다.

@@ -3,11 +3,41 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    ClientCopy, RiskKind, SqlDialect, client_copy, find_risks, insert_after_statement,
+    ClientCopy, RiskKind, SqlDialect, client_copy, find_risks, insert_after_statement, is_commit,
     is_read_only_sql, lifts_read_only, split_statements, statements_to_run,
 };
 
 const PG: SqlDialect = SqlDialect::Postgres;
+
+#[test]
+fn commit_statements_are_recognized() {
+    for sql in [
+        "COMMIT",
+        "commit;",
+        "END",
+        "COMMIT WORK",
+        "END TRANSACTION",
+        "COMMIT AND CHAIN",
+        "/* 끝 */ COMMIT",
+        "-- 끝\nEND",
+    ] {
+        assert!(is_commit(sql, PG), "{sql}");
+    }
+    for sql in [
+        "COMMIT PREPARED 'x'",
+        "ROLLBACK",
+        "ABORT",
+        "ROLLBACK TO SAVEPOINT s",
+        "PREPARE TRANSACTION 'x'",
+        "BEGIN",
+        "SELECT 'COMMIT'",
+        "\"commit\"",
+        "",
+        "-- COMMIT",
+    ] {
+        assert!(!is_commit(sql, PG), "{sql}");
+    }
+}
 
 fn kinds(sql: &str) -> Vec<RiskKind> {
     find_risks(sql, PG)

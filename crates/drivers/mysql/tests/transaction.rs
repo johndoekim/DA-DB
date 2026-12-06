@@ -3,12 +3,103 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{Execution, TransactionStatus};
+use std::time::{Duration, Instant};
+
+use dadb_core::{CommandOutcome, Connection, Execution, TransactionStatus, Value};
 
 use common::{
-    CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, all_rows,
-    command, connect, numbers_sql, start,
+    CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Running, Server, WAIT,
+    all_rows, command, connect, native_code, numbers_sql, start,
 };
+
+/// 열 없는 문장을 실행하고 어떻게 끝났는지 돌려준다.
+async fn outcome(conn: &mut dyn Connection, sql: &str) -> CommandOutcome {
+    match conn.execute(sql).await.expect("실행해야 한다") {
+        Execution::Command { outcome, .. } => outcome,
+        Execution::Rows(_) => panic!("열 없는 결과여야 한다: {sql}"),
+    }
+}
+
+/// 열 없는 문장을 실행해 본다. 에러면 그 고유 번호.
+async fn try_command(conn: &mut dyn Connection, sql: &str) -> Result<(), Option<i32>> {
+    match conn.execute(sql).await {
+        Ok(Execution::Command { .. }) => Ok(()),
+        Ok(Execution::Rows(_)) => panic!("열 없는 결과여야 한다: {sql}"),
+        Err(err) => Err(native_code(&err)),
+    }
+}
+
+/// 잠금을 기다리는 트랜잭션이 생길 때까지 관리자 연결로 본다.
+async fn wait_for_lock_wait(root: &mut dyn Connection) {
+    let start = Instant::now();
+    while all_rows(
+        root,
+        "SELECT trx_id FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'",
+    )
+    .await
+    .is_empty()
+    {
+        assert!(
+            start.elapsed() < WAIT,
+            "잠금을 기다리는 트랜잭션이 생겨야 한다"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 문장 에러는 그 문장만 되돌린다. 뒤의 COMMIT은 앞의 변경을 커밋한다. PostgreSQL 서버처럼 롤백으로 바뀌지 않는다.
+async fn commit_after_statement_error(conn: &mut dyn Connection) {
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO tx VALUES (2)").await;
+    let err = conn
+        .execute("INSERT INTO tx VALUES (2)")
+        .await
+        .expect_err("중복 키");
+    assert_eq!(native_code(&err), Some(1062));
+    assert_eq!(outcome(conn, "COMMIT").await, CommandOutcome::Done);
+    assert_eq!(
+        all_rows(conn, "SELECT id FROM tx WHERE id = 2").await,
+        [[Value::Int(2)]]
+    );
+}
+
+/// 교착은 그 에러가 나는 때에 희생된 트랜잭션 전체를 되돌린다. 사용자는 그 에러로 알고, 뒤의 COMMIT은 에러 없이
+/// 끝난다(되돌릴 것이 없다).
+async fn commit_after_deadlock(running: &Running) {
+    let config = running.config().await;
+    let mut first = connect(&config).await;
+    let mut second = connect(&config).await;
+    let mut root = connect(&running.root_config().await).await;
+    let (a, b, root) = (first.as_mut(), second.as_mut(), root.as_mut());
+    command(a, "CREATE TABLE dl (id INT PRIMARY KEY, v INT)").await;
+    command(a, "INSERT INTO dl VALUES (1, 0), (2, 0)").await;
+
+    command(a, "BEGIN").await;
+    command(a, "UPDATE dl SET v = 10 WHERE id = 1").await;
+    command(b, "BEGIN").await;
+    command(b, "UPDATE dl SET v = 20 WHERE id = 2").await;
+    // a가 b의 행을 기다리는 것을 본 뒤 b가 a의 행을 잠근다. 서버가 한쪽을 골라 되돌린다.
+    let (a_result, b_result) =
+        tokio::join!(try_command(a, "UPDATE dl SET v = 11 WHERE id = 2"), async {
+            wait_for_lock_wait(root).await;
+            try_command(b, "UPDATE dl SET v = 21 WHERE id = 1").await
+        });
+    let expected = match (a_result, b_result) {
+        (Ok(()), Err(Some(1213))) => [[1, 10], [2, 11]],
+        (Err(Some(1213)), Ok(())) => [[1, 21], [2, 20]],
+        other => panic!("한쪽만 교착 에러여야 한다: {other:?}"),
+    };
+    assert_eq!(outcome(a, "COMMIT").await, CommandOutcome::Done);
+    assert_eq!(outcome(b, "COMMIT").await, CommandOutcome::Done);
+    let expected: Vec<Vec<Value>> = expected
+        .iter()
+        .map(|row| row.iter().map(|&v| Value::Int(v)).collect())
+        .collect();
+    assert_eq!(
+        all_rows(a, "SELECT id, v FROM dl ORDER BY id").await,
+        expected
+    );
+}
 
 async fn checks(server: Server) {
     let running = start(server).await;
@@ -70,6 +161,9 @@ async fn checks(server: Server) {
     );
     command(conn, "COMMIT").await;
     assert_eq!(watch.get(), TransactionStatus::Idle, "버린 결과 뒤 COMMIT");
+
+    commit_after_statement_error(conn).await;
+    commit_after_deadlock(&running).await;
 }
 
 #[tokio::test]

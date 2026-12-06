@@ -135,7 +135,7 @@ pub async fn all_rows(conn: &mut dyn Connection, sql: &str) -> Vec<Vec<Value>> {
 /// 열 없는 문장. 영향받은 행 수.
 pub async fn command(conn: &mut dyn Connection, sql: &str) -> Option<u64> {
     match conn.execute(sql).await.expect("실행해야 한다") {
-        Execution::Command { rows_affected } => rows_affected,
+        Execution::Command { rows_affected, .. } => rows_affected,
         Execution::Rows(_) => panic!("열 없는 결과여야 한다: {sql}"),
     }
 }

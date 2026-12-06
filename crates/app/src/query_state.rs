@@ -5,9 +5,12 @@
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, FixedOffset, QueryError, SshFailure, Value};
+use dadb_core::{ChunkLimit, CommandOutcome, FixedOffset, QueryError, SshFailure, Value};
 
 use crate::session::{RunId, SessionEvent};
+
+/// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
+pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
 
 /// 탭을 주는 앞 문장 결과의 최대 수. 앞 결과 19개와 마지막 결과 하나로 탭 20개다(수행계획서 3.6절).
 /// 앞 탭은 묶음 하나(최대 4 MB)를 들고 있어 최악 80 MB다.
@@ -218,8 +221,11 @@ pub enum QueryState {
     },
     /// 결과를 끝까지 받았다.
     Done { rows: usize },
-    /// 열이 없는 문장이 끝났다.
-    CommandDone { rows_affected: Option<u64> },
+    /// 열이 없는 문장이 끝났다. 여러 문장 실행의 중간이면 커밋 문장이 롤백으로 끝나 멈춘 것이다.
+    CommandDone {
+        rows_affected: Option<u64>,
+        outcome: CommandOutcome,
+    },
     /// 취소를 보냈고 응답을 기다린다. 이때 온 행은 붙이지 않는다.
     Cancelling { run: RunId, received: usize },
     /// 취소됐다. 그때까지 받은 행은 표에 남는다.
@@ -416,8 +422,16 @@ impl QueryState {
                 },
             ) => Self::Cancelled { received },
             // 취소를 보냈어도 문장이 먼저 끝났으면 변경은 이미 반영됐다. 취소됨이 아니라 완료로 보인다.
-            (_, SessionEvent::Command { rows_affected, .. }) => Self::CommandDone {
+            (
+                _,
+                SessionEvent::Command {
+                    rows_affected,
+                    outcome,
+                    ..
+                },
+            ) => Self::CommandDone {
                 rows_affected: *rows_affected,
+                outcome: *outcome,
             },
             (_, SessionEvent::Failed { error, .. }) => Self::Failed {
                 message: query_error_text(error),
@@ -509,7 +523,8 @@ impl QueryState {
     /// 상태 줄 문구. `columns`는 결과의 열 수, `progress`는 여러 문장 실행의 진행이다.
     ///
     /// 문장이 여럿이면 실행 중에는 몇 번째 문장인지, 끝나면 몇 개를 실행했는지 앞에 붙인다. 첫 문장이
-    /// 아닌 곳에서 실패하면 앞 문장들이 이미 실행됐다고 알린다.
+    /// 아닌 곳에서 실패하면 앞 문장들이 이미 실행됐다고 알린다. 마지막이 아닌 커밋 문장이 롤백으로 끝나 멈췄으면
+    /// 에러가 아니어도 뒤 문장을 실행하지 않았다고 알린다.
     ///
     /// `elapsed`가 `Waiting`이면 실행 중 문구에 기다린 시간을, `Took`이면 끝난 문구 뒤에 ` · 35 ms`처럼 걸린
     /// 시간을 붙인다.
@@ -524,6 +539,17 @@ impl QueryState {
             let number = progress.index + 1;
             match self {
                 Self::Running { .. } => format!("문장 {number}/{} {text}", progress.count),
+                Self::CommandDone {
+                    outcome: CommandOutcome::CommitRolledBack,
+                    ..
+                } if number < progress.count => {
+                    let ran = if progress.index > 0 {
+                        format!("(앞 {}개는 실행됨)", progress.index)
+                    } else {
+                        String::new()
+                    };
+                    format!("문장 {number}/{}에서 멈춤{ran}: {text}", progress.count)
+                }
                 Self::Streaming { .. }
                 | Self::Done { .. }
                 | Self::CommandDone { .. }
@@ -594,10 +620,16 @@ impl QueryState {
             ),
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
+                outcome: CommandOutcome::CommitRolledBack,
+                ..
+            } => COMMIT_ROLLED_BACK_TEXT.to_owned(),
+            Self::CommandDone {
                 rows_affected: Some(rows),
+                outcome: CommandOutcome::Done,
             } => format!("완료: 영향받은 행 {}", with_commas_u64(*rows)),
             Self::CommandDone {
                 rows_affected: None,
+                outcome: CommandOutcome::Done,
             } => "완료".to_owned(),
             Self::Cancelling { .. } => "취소 중…".to_owned(),
             Self::Cancelled { received } => format!("취소됨({}행 받음)", with_commas(*received)),
@@ -726,7 +758,8 @@ mod tests {
     use std::sync::Arc;
 
     use dadb_core::{
-        ColumnInfo, ColumnKind, QueryError, ResultChunk, ServerError, SshFailure, Value,
+        ColumnInfo, ColumnKind, CommandOutcome, QueryError, ResultChunk, ServerError, SshFailure,
+        Value,
     };
 
     use super::{QueryState, line_col, query_error_text, with_commas};
@@ -808,17 +841,21 @@ mod tests {
 
     #[test]
     fn command_is_command_done() {
-        let done = QueryState::Running { run: RUN }.on_event(&SessionEvent::Command {
-            run: RUN,
-            rows_affected: Some(3),
-        });
+        for outcome in [CommandOutcome::Done, CommandOutcome::CommitRolledBack] {
+            let done = QueryState::Running { run: RUN }.on_event(&SessionEvent::Command {
+                run: RUN,
+                rows_affected: Some(3),
+                outcome,
+            });
 
-        assert_eq!(
-            done,
-            QueryState::CommandDone {
-                rows_affected: Some(3)
-            }
-        );
+            assert_eq!(
+                done,
+                QueryState::CommandDone {
+                    rows_affected: Some(3),
+                    outcome
+                }
+            );
+        }
     }
 
     #[test]
@@ -847,6 +884,7 @@ mod tests {
             SessionEvent::Command {
                 run: OLD,
                 rows_affected: None,
+                outcome: CommandOutcome::Done,
             },
             SessionEvent::Failed {
                 run: OLD,
@@ -899,17 +937,27 @@ mod tests {
         );
         assert_eq!(
             QueryState::CommandDone {
-                rows_affected: Some(3)
+                rows_affected: Some(3),
+                outcome: CommandOutcome::Done
             }
             .status_text(0, ONE, UNKNOWN),
             "완료: 영향받은 행 3"
         );
         assert_eq!(
             QueryState::CommandDone {
-                rows_affected: None
+                rows_affected: None,
+                outcome: CommandOutcome::Done
             }
             .status_text(0, ONE, UNKNOWN),
             "완료"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: Some(0),
+                outcome: CommandOutcome::CommitRolledBack
+            }
+            .status_text(0, ONE, UNKNOWN),
+            "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
         );
         assert_eq!(
             QueryState::Failed {
@@ -952,10 +1000,19 @@ mod tests {
         let took = Elapsed::Took(Duration::from_millis(35));
         assert_eq!(
             QueryState::CommandDone {
-                rows_affected: Some(3)
+                rows_affected: Some(3),
+                outcome: CommandOutcome::Done
             }
             .status_text(0, ONE, took),
             "완료: 영향받은 행 3 · 35 ms"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: Some(0),
+                outcome: CommandOutcome::CommitRolledBack
+            }
+            .status_text(0, Progress { index: 0, count: 3 }, took),
+            "문장 1/3에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다) · 35 ms"
         );
         assert_eq!(
             QueryState::Running { run: RUN }.status_text(
@@ -1027,6 +1084,22 @@ mod tests {
         assert_eq!(
             QueryState::Done { rows: 10 }.status_text(20, at(0, 1), UNKNOWN),
             "10행 × 20열"
+        );
+        let rolled_back = QueryState::CommandDone {
+            rows_affected: Some(0),
+            outcome: CommandOutcome::CommitRolledBack,
+        };
+        assert_eq!(
+            rolled_back.status_text(0, at(0, 5), UNKNOWN),
+            "문장 1/5에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+        );
+        assert_eq!(
+            rolled_back.status_text(0, at(2, 5), UNKNOWN),
+            "문장 3/5에서 멈춤(앞 2개는 실행됨): 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+        );
+        assert_eq!(
+            rolled_back.status_text(0, at(4, 5), UNKNOWN),
+            "문장 5개 실행 · 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
         );
         assert_eq!(
             QueryState::NothingToRun.status_text(0, ONE, UNKNOWN),
@@ -1187,12 +1260,14 @@ mod tests {
         let done = cancelling.on_event(&SessionEvent::Command {
             run: RUN,
             rows_affected: Some(5),
+            outcome: CommandOutcome::Done,
         });
 
         assert_eq!(
             done,
             QueryState::CommandDone {
-                rows_affected: Some(5)
+                rows_affected: Some(5),
+                outcome: CommandOutcome::Done
             }
         );
     }

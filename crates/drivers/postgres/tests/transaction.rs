@@ -6,7 +6,8 @@ mod common;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, Connection, Execution, QueryError, TlsMode, TransactionStatus, TransactionWatch,
+    AccessMode, CommandOutcome, Connection, ConnectionConfig, Execution, QueryError, TlsMode,
+    TransactionStatus, TransactionWatch,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,7 +29,15 @@ async fn expect_server_error(conn: &mut dyn Connection, sql: &str) {
     );
 }
 
-/// BEGIN, 큰 결과, 트랜잭션 안의 에러, ROLLBACK 차례로 상태를 본다. 평문·TLS 테스트가 함께 쓴다.
+/// 열 없는 문장을 실행하고 어떻게 끝났는지 돌려준다.
+async fn outcome(conn: &mut dyn Connection, sql: &str) -> CommandOutcome {
+    match conn.execute(sql).await.expect("실행되어야 한다") {
+        Execution::Command { outcome, .. } => outcome,
+        Execution::Rows(_) => panic!("열이 없는 결과여야 한다: {sql}"),
+    }
+}
+
+/// BEGIN, 큰 결과, 트랜잭션 안의 에러, 롤백되는 COMMIT 차례로 본다. 평문·TLS 테스트가 함께 쓴다.
 async fn walk_through(conn: &mut dyn Connection, watch: &TransactionWatch) {
     assert_eq!(watch.get(), TransactionStatus::Idle, "연결 직후");
     command(conn, "BEGIN").await;
@@ -37,8 +46,96 @@ async fn walk_through(conn: &mut dyn Connection, watch: &TransactionWatch) {
     assert_eq!(watch.get(), TransactionStatus::InTransaction, "큰 결과 뒤");
     expect_server_error(conn, "SELECT 1/0").await;
     assert_eq!(watch.get(), TransactionStatus::Failed, "에러 뒤");
+    assert_eq!(
+        outcome(conn, "COMMIT").await,
+        CommandOutcome::CommitRolledBack
+    );
+    assert_eq!(watch.get(), TransactionStatus::Idle, "롤백된 COMMIT 뒤");
+}
+
+/// 트랜잭션을 열고 `kept`에 행 하나를 넣은 뒤 에러로 실패 상태를 만든다.
+async fn fail_transaction(conn: &mut dyn Connection, watch: &TransactionWatch) {
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO kept VALUES (1)").await;
+    expect_server_error(conn, "SELECT 1/0").await;
+    assert_eq!(watch.get(), TransactionStatus::Failed);
+}
+
+async fn kept_rows(conn: &mut dyn Connection) -> usize {
+    all_rows(conn, "SELECT id FROM kept").await.len()
+}
+
+/// 실패한 트랜잭션의 커밋 문장은 에러 없이 롤백으로 끝난다. 드라이버가 그렇게 알린다.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_of_failed_transaction_is_rolled_back() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let watch = conn.transaction_watch();
+    let conn = &mut *conn;
+    command(conn, "CREATE TABLE kept (id int)").await;
+
+    for commit in ["COMMIT", "END", "/* 끝 */ commit work"] {
+        fail_transaction(conn, &watch).await;
+        assert_eq!(
+            outcome(conn, commit).await,
+            CommandOutcome::CommitRolledBack,
+            "{commit}"
+        );
+        assert_eq!(watch.get(), TransactionStatus::Idle, "{commit}");
+    }
+    assert_eq!(kept_rows(conn).await, 0, "넣은 행은 모두 롤백됐다");
+
+    // 롤백한 뒤 새 트랜잭션을 연다.
+    fail_transaction(conn, &watch).await;
+    assert_eq!(
+        outcome(conn, "COMMIT AND CHAIN").await,
+        CommandOutcome::CommitRolledBack
+    );
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
     command(conn, "ROLLBACK").await;
-    assert_eq!(watch.get(), TransactionStatus::Idle, "ROLLBACK 뒤");
+}
+
+/// 커밋된 COMMIT, 태그가 `ROLLBACK`인 다른 문장, 그 뒤의 COMMIT은 알리지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_outcome_is_done_otherwise() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let watch = conn.transaction_watch();
+    let conn = &mut *conn;
+    command(conn, "CREATE TABLE kept (id int)").await;
+
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO kept VALUES (1)").await;
+    assert_eq!(outcome(conn, "COMMIT").await, CommandOutcome::Done);
+    assert_eq!(kept_rows(conn).await, 1);
+    assert_eq!(
+        outcome(conn, "COMMIT").await,
+        CommandOutcome::Done,
+        "트랜잭션 밖(경고만)"
+    );
+
+    fail_transaction(conn, &watch).await;
+    assert_eq!(
+        outcome(conn, "ROLLBACK").await,
+        CommandOutcome::Done,
+        "실패 상태의 ROLLBACK"
+    );
+    assert_eq!(
+        outcome(conn, "COMMIT").await,
+        CommandOutcome::Done,
+        "ROLLBACK 다음의 COMMIT"
+    );
+
+    command(conn, "BEGIN").await;
+    command(conn, "SAVEPOINT s").await;
+    expect_server_error(conn, "SELECT 1/0").await;
+    assert_eq!(
+        outcome(conn, "ROLLBACK TO SAVEPOINT s").await,
+        CommandOutcome::Done
+    );
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    assert_eq!(outcome(conn, "ABORT").await, CommandOutcome::Done);
+    assert_eq!(kept_rows(conn).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -297,20 +394,60 @@ async fn relay_late_ready(client: TcpStream, host: String, port: u16) {
     upstream.abort();
 }
 
-/// [`start_late_ready_proxy`]를 거쳐 연결한다. 컨테이너를 버리면 지우므로 함께 돌려준다.
-async fn connect_with_late_ready() -> (
-    testcontainers_modules::testcontainers::ContainerAsync<
-        testcontainers_modules::postgres::Postgres,
-    >,
-    Box<dyn Connection>,
-) {
+type PostgresContainer = testcontainers_modules::testcontainers::ContainerAsync<
+    testcontainers_modules::postgres::Postgres,
+>;
+
+/// [`start_late_ready_proxy`]를 거치는 연결 설정. 컨테이너를 버리면 지우므로 함께 돌려준다.
+async fn late_ready_config() -> (PostgresContainer, ConnectionConfig) {
     let (pg, mut config) = start_postgres().await;
     config.net().tls = TlsMode::Disable;
     config.net().port =
         start_late_ready_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
     config.net().host = "127.0.0.1".into();
+    (pg, config)
+}
+
+/// [`start_late_ready_proxy`]를 거쳐 연결한다.
+async fn connect_with_late_ready() -> (PostgresContainer, Box<dyn Connection>) {
+    let (pg, config) = late_ready_config().await;
     let conn = connect(&config).await;
     (pg, conn)
+}
+
+/// 첫 묶음은 바로 오고 그 뒤 서버가 잠드는 결과.
+const ROWS_THEN_SLEEP: &str =
+    "SELECT g FROM generate_series(1, 5000) g UNION ALL SELECT 0 FROM pg_sleep(30)";
+
+/// 결과를 연 채 다시 실행하는 앱의 차례다. 열린 결과를 버리고 취소한 뒤, 취소가 서버에 닿으면 COMMIT을 보낸다.
+/// 프록시가 취소 뒤의 실패 상태를 늦게 넘겨, COMMIT을 보낼 때 칸이 아직 "트랜잭션 안"인 경우를 만든다. 그 때를
+/// 맞추는지는 확인하지 않는다(시간에 기대게 된다). 어느 쪽이든 COMMIT은 롤백됐다고 알려야 한다.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_after_cancelled_result_is_rolled_back() {
+    let (_pg, config) = late_ready_config().await;
+    let observer = observer(&config).await;
+    let mut conn = connect(&config).await;
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    let pid = backend_pid(&mut *conn).await;
+
+    command(&mut *conn, "BEGIN").await;
+    cancel.reset();
+    let (first, _) = cancel_during(
+        first_chunk(&mut *conn, ROWS_THEN_SLEEP),
+        &*cancel,
+        &observer,
+        pid,
+    )
+    .await;
+    assert!(matches!(first, Ok(Some(_))), "{first:?}");
+    cancel.reset();
+
+    assert_eq!(
+        outcome(&mut *conn, "COMMIT").await,
+        CommandOutcome::CommitRolledBack
+    );
+    assert_eq!(watch.get(), TransactionStatus::Idle);
 }
 
 /// 다 받지 않은 결과를 버린 뒤 다음 문장이 prepare에서 실패한다(앱에서 흔한 흐름). 버린 결과의 `ReadyForQuery`가

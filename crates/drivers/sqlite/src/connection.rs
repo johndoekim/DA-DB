@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, Connection, Execution, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, TransactionWatch, Transport,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection, Execution,
+    QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, TransactionWatch, Transport,
 };
 use tokio::sync::oneshot;
 
@@ -97,8 +97,11 @@ impl Connection for SqliteConnection {
                 result,
                 finished: false,
             })),
+            // 트랜잭션 전체를 되돌리는 에러 뒤의 COMMIT은 "트랜잭션이 없다"는 에러다. 에러 없이 롤백으로
+            // 끝나는 COMMIT은 없다.
             Executed::Command { rows_affected } => Execution::Command {
                 rows_affected: Some(rows_affected),
+                outcome: CommandOutcome::Done,
             },
         })
     }

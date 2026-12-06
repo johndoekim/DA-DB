@@ -179,7 +179,7 @@ pub async fn first_chunk(
 /// 열이 없는 문장을 실행하고 영향받은 행 수를 돌려준다.
 pub async fn command(conn: &mut dyn Connection, sql: &str) -> Option<u64> {
     match conn.execute(sql).await.expect("실행되어야 한다") {
-        Execution::Command { rows_affected } => rows_affected,
+        Execution::Command { rows_affected, .. } => rows_affected,
         Execution::Rows(_) => panic!("열이 없는 결과여야 한다: {sql}"),
     }
 }

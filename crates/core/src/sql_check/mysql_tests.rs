@@ -1,11 +1,21 @@
 //! MySQL·MariaDB 방언의 판정 표 테스트. 기대값은 모두 손으로 적은 값이다.
 
 use super::{
-    RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql, lifts_read_only,
+    RiskKind, SqlDialect, client_copy, find_risks, is_commit, is_read_only_sql, lifts_read_only,
     split_statements, statements_to_run,
 };
 
 const MY: SqlDialect = SqlDialect::MySql;
+
+#[test]
+fn mysql_commit_statements() {
+    for sql in ["COMMIT", "COMMIT WORK AND NO CHAIN", "/*!40101 COMMIT */"] {
+        assert!(is_commit(sql, MY), "{sql}");
+    }
+    for sql in ["END", "XA COMMIT 'x'", "ROLLBACK", "`COMMIT`"] {
+        assert!(!is_commit(sql, MY), "{sql}");
+    }
+}
 
 fn kinds(sql: &str) -> Vec<RiskKind> {
     find_risks(sql, MY)
