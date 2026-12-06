@@ -57,7 +57,7 @@ PostgreSQL에서 실패한 트랜잭션의 `COMMIT`(`END` 포함)이 롤백으�
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p dadb-app --all-targets --features frame-probe -- -D warnings`: 통과(Windows)
 - 2단계에서 `main_view::tests::cancel_when_small_result_ends_shows_result`가 한 번 실패했다(`Cancelled { received: 0 }`). 혼자 6번 돌리면 모두 통과했고, #35 1단계 보고서에 같은 테스트·같은 메시지가 부하 때문으로 기록되어 있다. 열 있는 결과의 취소 경로라 이번 변경을 지나지 않는다.
 - **실제 앱**(release, 자식 세션, PostgreSQL 18): 결과를 연 채 COMMIT → 롤백 문구, 실패 상태에서 `COMMIT; SELECT 1` → 멈춤 문구, 정상 COMMIT → `완료`(3단계 보고서 3.1)
-- **CI(Linux)**: (push 뒤 적는다)
+- **CI(Linux)**: PR #56의 [CI 실행](https://github.com/johndoekim/DA-DB/actions/runs/47608159590)(커밋 7d1345f)에서 fmt, clippy, test 모두 통과(12분 8초). 새 PostgreSQL 통합 테스트와 Linux 전용 `unix_socket_tracks_status_and_cancels`가 돌아 통과했다(`... ok`).
 
 **성능**(3단계 보고서 3.2~3.4)
 
