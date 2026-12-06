@@ -16,7 +16,7 @@
 //!
 //! 명령이 끝났다는 응답(`CommandComplete`)의 태그도 `tokio-postgres`가 영향받은 행 수만 꺼내고 버린다. 실패한
 //! 트랜잭션의 `COMMIT`은 에러 없이 태그 `ROLLBACK`으로 끝나므로, 응답 주기(`ReadyForQuery`까지)마다 이 태그가
-//! 있었는지 적는다. 본문을 견주는 것은 길이가 이 태그와 같은 `CommandComplete`뿐이고, 다른 메시지는 지금처럼
+//! 있었는지 적는다. 본문을 견주는 것은 길이가 이 태그와 같은 `CommandComplete`뿐이고, 다른 메시지는 길이만큼
 //! 건너뛴다.
 
 use std::io;

@@ -420,8 +420,8 @@ const ROWS_THEN_SLEEP: &str =
     "SELECT g FROM generate_series(1, 5000) g UNION ALL SELECT 0 FROM pg_sleep(30)";
 
 /// 결과를 연 채 다시 실행하는 앱의 차례다. 열린 결과를 버리고 취소한 뒤, 취소가 서버에 닿으면 COMMIT을 보낸다.
-/// 취소로 트랜잭션이 실패 상태가 됐다는 응답이 COMMIT을 보낸 뒤에 닿아도(프록시가 늦게 넘김), COMMIT이 롤백됐다고
-/// 알린다.
+/// 프록시가 취소 뒤의 실패 상태를 늦게 넘겨, COMMIT을 보낼 때 칸이 아직 "트랜잭션 안"인 경우를 만든다. 그 때를
+/// 맞추는지는 확인하지 않는다(시간에 기대게 된다). 어느 쪽이든 COMMIT은 롤백됐다고 알려야 한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_after_cancelled_result_is_rolled_back() {
     let (_pg, config) = late_ready_config().await;

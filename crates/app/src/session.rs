@@ -1138,7 +1138,7 @@ mod tests {
         );
     }
 
-    /// 커밋된 COMMIT 뒤에는 지금처럼 다음 문장으로 간다.
+    /// 커밋된 COMMIT 뒤에는 다음 문장으로 간다.
     #[tokio::test]
     async fn batch_goes_on_after_plain_commit() {
         let (session, mut events, state) = connected().await;

@@ -176,11 +176,10 @@ pub enum Execution<'c> {
     },
 }
 
-/// 열 없는 문장이 어떻게 끝났는지.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 열 없는 문장이 어떻게 끝났는지. 기본값을 두지 않아 드라이버가 갈래를 직접 고르게 한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutcome {
     /// 보낸 대로 끝났다.
-    #[default]
     Done,
     /// 커밋 문장([`crate::is_commit`])을 보냈지만 서버가 트랜잭션을 롤백했다. 에러가 아니다.
     ///
