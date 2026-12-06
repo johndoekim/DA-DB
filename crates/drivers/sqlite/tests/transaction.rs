@@ -3,15 +3,51 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{Connection, Execution, TransactionStatus};
+use dadb_core::{CommandOutcome, Connection, Execution, QueryError, TransactionStatus, Value};
 
-use common::{CHUNK, Db, connect, numbers};
+use common::{CHUNK, Db, all_rows, connect, numbers};
 
 async fn command(conn: &mut dyn Connection, sql: &str) {
+    outcome(conn, sql).await;
+}
+
+/// 열 없는 문장을 실행하고 어떻게 끝났는지 돌려준다.
+async fn outcome(conn: &mut dyn Connection, sql: &str) -> CommandOutcome {
     match conn.execute(sql).await.expect("실행되어야 한다") {
-        Execution::Command { .. } => {}
+        Execution::Command { outcome, .. } => outcome,
         Execution::Rows(_) => panic!("열 없는 결과여야 한다: {sql}"),
     }
+}
+
+/// SQLite 엔진에는 에러 없이 롤백으로 끝나는 COMMIT이 없다. 문장 에러는 그 문장만 되돌리고, 트랜잭션 전체를
+/// 되돌리는 에러 뒤의 COMMIT은 에러다.
+#[tokio::test]
+async fn commit_after_errors_is_plain() {
+    let db = Db::new("CREATE TABLE tx (id INTEGER PRIMARY KEY);");
+    let mut conn = connect(&db.config()).await;
+    let conn = conn.as_mut();
+    let watch = conn.transaction_watch();
+
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO tx VALUES (1)").await;
+    conn.execute("INSERT INTO tx VALUES (1)")
+        .await
+        .expect_err("중복 키");
+    assert_eq!(outcome(conn, "COMMIT").await, CommandOutcome::Done);
+    assert_eq!(all_rows(conn, "SELECT id FROM tx").await, [[Value::Int(1)]]);
+
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO tx VALUES (2)").await;
+    conn.execute("INSERT OR ROLLBACK INTO tx VALUES (1)")
+        .await
+        .expect_err("중복 키로 트랜잭션 전체를 되돌린다");
+    assert_eq!(watch.get(), TransactionStatus::Idle, "되돌린 뒤");
+    let result = conn.execute("COMMIT").await.map(|_| ());
+    assert!(
+        matches!(result, Err(QueryError::Server(_))),
+        "트랜잭션이 없다는 에러여야 한다: {result:?}"
+    );
+    assert_eq!(all_rows(conn, "SELECT id FROM tx").await, [[Value::Int(1)]]);
 }
 
 #[tokio::test]

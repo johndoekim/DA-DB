@@ -740,7 +740,7 @@ async fn execute(
     let run = clock.run;
     let mut stream = match connection.execute(sql).await {
         Ok(Execution::Rows(stream)) => stream,
-        Ok(Execution::Command { rows_affected }) => {
+        Ok(Execution::Command { rows_affected, .. }) => {
             exchange.send(clock.timing());
             exchange.send(SessionEvent::Command { run, rows_affected });
             return Flow::Idle;

@@ -171,7 +171,22 @@ pub enum Execution<'c> {
     Command {
         /// 영향받은 행 수. 드라이버가 알 수 없으면 `None`.
         rows_affected: Option<u64>,
+        /// 어떻게 끝났는지. 에러가 아닌데 보낸 것과 다르게 끝나면 드라이버가 여기로 알린다.
+        outcome: CommandOutcome,
     },
+}
+
+/// 열 없는 문장이 어떻게 끝났는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandOutcome {
+    /// 보낸 대로 끝났다.
+    #[default]
+    Done,
+    /// 커밋 문장([`crate::is_commit`])을 보냈지만 서버가 트랜잭션을 롤백했다. 에러가 아니다.
+    ///
+    /// PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 롤백으로 끝낸다. 사용자는 커밋됐다고 볼 수
+    /// 있어서 화면이 따로 알린다.
+    CommitRolledBack,
 }
 
 impl fmt::Debug for Execution<'_> {
@@ -187,9 +202,13 @@ impl fmt::Debug for Execution<'_> {
                         .collect::<Vec<_>>(),
                 )
                 .finish(),
-            Self::Command { rows_affected } => f
+            Self::Command {
+                rows_affected,
+                outcome,
+            } => f
                 .debug_struct("Command")
                 .field("rows_affected", rows_affected)
+                .field("outcome", outcome)
                 .finish(),
         }
     }

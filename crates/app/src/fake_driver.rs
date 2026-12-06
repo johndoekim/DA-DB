@@ -52,8 +52,8 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, ConnectError, Connection, ConnectionConfig, Date, Driver, Execution,
-    NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
+    ColumnMeta, CommandOutcome, ConnectError, Connection, ConnectionConfig, Date, Driver,
+    Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
     ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time,
     TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, Value,
 };
@@ -561,6 +561,7 @@ impl FakeConnection {
             self.transaction.set(status);
             return Ok(Execution::Command {
                 rows_affected: None,
+                outcome: CommandOutcome::Done,
             });
         }
         if writes && self.access == AccessMode::ReadOnly {
@@ -612,6 +613,7 @@ impl FakeConnection {
             }
             "fake update" => Ok(Execution::Command {
                 rows_affected: Some(3),
+                outcome: CommandOutcome::Done,
             }),
             "fake tricky" => Ok(Execution::Rows(Box::new(TrickyStream::new()))),
             "fake error" => Err(QueryError::Server(server_error(
@@ -629,6 +631,7 @@ impl FakeConnection {
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             _ if writes => Ok(Execution::Command {
                 rows_affected: Some(1),
+                outcome: CommandOutcome::Done,
             }),
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),

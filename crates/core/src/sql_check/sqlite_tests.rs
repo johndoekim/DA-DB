@@ -1,11 +1,21 @@
 //! SQLite 방언의 판정 표 테스트. 기대값은 모두 손으로 적은 값이다.
 
 use super::{
-    RiskKind, SqlDialect, client_copy, find_risks, is_read_only_sql, lifts_read_only,
+    RiskKind, SqlDialect, client_copy, find_risks, is_commit, is_read_only_sql, lifts_read_only,
     split_statements, statements_to_run,
 };
 
 const LITE: SqlDialect = SqlDialect::Sqlite;
+
+#[test]
+fn commit_statements() {
+    for sql in ["COMMIT", "END", "END TRANSACTION", "commit transaction"] {
+        assert!(is_commit(sql, LITE), "{sql}");
+    }
+    for sql in ["ROLLBACK", "[COMMIT]", "BEGIN"] {
+        assert!(!is_commit(sql, LITE), "{sql}");
+    }
+}
 
 fn kinds(sql: &str) -> Vec<RiskKind> {
     find_risks(sql, LITE)

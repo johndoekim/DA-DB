@@ -13,6 +13,11 @@
 //! 된다. 버린 결과의 남은 응답이나 `prepare`가 읽지 않고 남긴 응답의 `ReadyForQuery`가 그 사이에 닿을 수 있다.
 //! 서버는 에러 뒤 `Sync`까지 받은 것을 버리고 `ReadyForQuery`를 보내므로, 에러 응답 다음의 `ReadyForQuery`가 그
 //! 요청의 답이다.
+//!
+//! 명령이 끝났다는 응답(`CommandComplete`)의 태그도 `tokio-postgres`가 영향받은 행 수만 꺼내고 버린다. 실패한
+//! 트랜잭션의 `COMMIT`은 에러 없이 태그 `ROLLBACK`으로 끝나므로, 응답 주기(`ReadyForQuery`까지)마다 이 태그가
+//! 있었는지 적는다. 본문을 견주는 것은 길이가 이 태그와 같은 `CommandComplete`뿐이고, 다른 메시지는 지금처럼
+//! 건너뛴다.
 
 use std::io;
 use std::pin::Pin;
@@ -34,6 +39,10 @@ pub(crate) const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 const READY_FOR_QUERY: u8 = b'Z';
 /// `ErrorResponse` 메시지의 종류 바이트.
 const ERROR_RESPONSE: u8 = b'E';
+/// `CommandComplete` 메시지의 종류 바이트.
+const COMMAND_COMPLETE: u8 = b'C';
+/// 트랜잭션을 롤백했다는 `CommandComplete`의 본문(태그와 끝의 NUL).
+const ROLLBACK_TAG: &[u8] = b"ROLLBACK\0";
 /// 메시지 머리: 종류 1바이트와 길이(자신 포함) 4바이트.
 const HEADER_LEN: usize = 5;
 /// 길이 칸이 세는 자기 자신의 크기. 길이가 이보다 작으면 메시지가 아니다.
@@ -48,6 +57,9 @@ enum State {
     Header { buf: [u8; HEADER_LEN], got: usize },
     /// 본문 `left`바이트가 남았다. `ready`면 `ReadyForQuery`의 상태 바이트 하나다.
     Body { left: usize, ready: bool },
+    /// 길이가 [`ROLLBACK_TAG`]와 같은 `CommandComplete`의 본문을 견준다. `got`바이트를 봤고, `same`이면 지금까지
+    /// 같다.
+    Tag { got: usize, same: bool },
     /// TLS 층이 맡았다. 더 보지 않는다.
     Handed,
     /// 경계를 잃었다(메시지가 될 수 없는 길이). 더 보지 않는다.
@@ -61,6 +73,8 @@ pub(crate) enum Event {
     Error,
     /// `ReadyForQuery`를 다 읽었다. 본문의 상태 바이트다.
     Ready(u8),
+    /// 태그가 `ROLLBACK`인 `CommandComplete`를 다 읽었다.
+    Rollback,
 }
 
 /// 서버가 보낸 바이트에서 메시지 경계를 따라간다. I/O가 없는 상태 기계다.
@@ -93,7 +107,7 @@ impl Frames {
         matches!(self.state, State::Lost)
     }
 
-    /// 읽은 바이트를 먹인다. 에러 응답의 머리와 끝난 `ReadyForQuery`마다 `on_event`를 부른다.
+    /// 읽은 바이트를 먹인다. 에러 응답의 머리, 끝난 `ReadyForQuery`, 끝난 `ROLLBACK` 태그마다 `on_event`를 부른다.
     pub(crate) fn feed(&mut self, mut bytes: &[u8], mut on_event: impl FnMut(Event)) {
         while let Some((&first, rest)) = bytes.split_first() {
             match &mut self.state {
@@ -120,6 +134,12 @@ impl Frames {
                             on_event(Event::Error);
                         }
                         self.state = match usize::try_from(u32::from_be_bytes(len)) {
+                            Ok(len)
+                                if kind == COMMAND_COMPLETE
+                                    && len == LENGTH_LEN + ROLLBACK_TAG.len() =>
+                            {
+                                State::Tag { got: 0, same: true }
+                            }
                             Ok(len) if len >= LENGTH_LEN => State::Body {
                                 left: len - LENGTH_LEN,
                                 ready: kind == READY_FOR_QUERY && len == LENGTH_LEN + 1,
@@ -138,6 +158,21 @@ impl Frames {
                     *ready = false;
                     bytes = &bytes[take..];
                     self.end_empty_body();
+                }
+                State::Tag { got, same } => {
+                    let take = (ROLLBACK_TAG.len() - *got).min(bytes.len());
+                    *same &= bytes[..take] == ROLLBACK_TAG[*got..*got + take];
+                    *got += take;
+                    bytes = &bytes[take..];
+                    if *got == ROLLBACK_TAG.len() {
+                        if *same {
+                            on_event(Event::Rollback);
+                        }
+                        self.state = State::Header {
+                            buf: [0; HEADER_LEN],
+                            got: 0,
+                        };
+                    }
                 }
             }
         }
@@ -164,6 +199,10 @@ pub(crate) struct ReadyLog {
     arrived: Notify,
     /// 경계를 잃었거나 보지 않는 연결이라 더 기록되지 않는다.
     blind: AtomicBool,
+    /// 지금 응답 주기(마지막 `ReadyForQuery` 뒤)에 `ROLLBACK` 태그를 봤다.
+    rollback_seen: AtomicBool,
+    /// 마지막으로 끝난 응답 주기에 `ROLLBACK` 태그가 있었다.
+    last_rolled_back: AtomicBool,
 }
 
 impl ReadyLog {
@@ -174,6 +213,8 @@ impl ReadyLog {
             answered: AtomicU64::new(0),
             arrived: Notify::new(),
             blind: AtomicBool::new(false),
+            rollback_seen: AtomicBool::new(false),
+            last_rolled_back: AtomicBool::new(false),
         }
     }
 
@@ -187,8 +228,27 @@ impl ReadyLog {
         self.errors.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// 지금 응답 주기에 `ROLLBACK` 태그를 봤다.
+    pub(crate) fn record_rollback(&self) {
+        self.rollback_seen.store(true, Ordering::SeqCst);
+    }
+
+    /// 마지막으로 끝난 응답 주기(`ReadyForQuery`까지)에 `ROLLBACK` 태그가 있었는지.
+    ///
+    /// 열 없는 결과를 `ReadyForQuery`까지 받은 `execute`가 읽으면 그 문장의 실행 주기다. 서버는 응답을 요청 순서대로
+    /// 보내므로 앞 주기(버린 결과의 남은 응답, prepare)는 모두 먼저 끝났다. 경계를 잃은 연결은 더 기록되지 않아
+    /// 앞 주기의 값이 남으므로 `false`다.
+    pub(crate) fn last_cycle_rolled_back(&self) -> bool {
+        !self.blind.load(Ordering::SeqCst) && self.last_rolled_back.load(Ordering::SeqCst)
+    }
+
     /// `ReadyForQuery` 하나를 기록한다. 그때까지 센 에러는 답을 받았다. 모르는 상태 바이트는 상태를 바꾸지 않는다.
+    /// 응답 주기가 끝났으므로 그 주기에 `ROLLBACK` 태그가 있었는지 옮겨 적고 다음 주기를 비운다.
     pub(crate) fn record(&self, status: u8) {
+        self.last_rolled_back.store(
+            self.rollback_seen.swap(false, Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         let status = match status {
             b'I' => Some(TransactionStatus::Idle),
             b'T' => Some(TransactionStatus::InTransaction),
@@ -259,6 +319,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
             .feed(&buf.filled()[before..], |event| match event {
                 Event::Error => log.record_error(),
                 Event::Ready(status) => log.record(status),
+                Event::Rollback => log.record_rollback(),
             });
         if this.frames.lost() {
             log.go_blind();
@@ -341,7 +402,11 @@ mod tests {
         msg(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
     }
 
-    /// 먹인 바이트에서 알린 것. `ReadyForQuery`는 상태 바이트, 에러 응답은 `!`.
+    fn tag(tag: &str) -> Vec<u8> {
+        msg(b'C', &[tag.as_bytes(), b"\0"].concat())
+    }
+
+    /// 먹인 바이트에서 알린 것. `ReadyForQuery`는 상태 바이트, 에러 응답은 `!`, `ROLLBACK` 태그는 `R`.
     fn reported(frames: &mut Frames, reads: &[&[u8]]) -> Vec<u8> {
         let mut seen = Vec::new();
         for bytes in reads {
@@ -349,10 +414,71 @@ mod tests {
                 seen.push(match event {
                     Event::Ready(status) => status,
                     Event::Error => b'!',
+                    Event::Rollback => b'R',
                 });
             });
         }
         seen
+    }
+
+    #[test]
+    fn rollback_tag_is_reported() {
+        let stream = [msg(b'2', b""), tag("ROLLBACK"), ready(b'I')].concat();
+        assert_eq!(reported(&mut Frames::new(false), &[&stream]), b"RI");
+        let reads: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(reported(&mut Frames::new(false), &reads), b"RI");
+        let (a, b) = stream.split_at(5 + 5 + 4);
+        assert_eq!(reported(&mut Frames::new(false), &[a, b]), b"RI");
+    }
+
+    /// 태그 길이가 같아도 본문이 다르면 아니다. 견준 뒤에도 메시지 경계를 따라간다.
+    #[test]
+    fn same_length_tags_are_not_rollback() {
+        for other in ["SELECT 1", "UPDATE 1", "DELETE 1", "ROLLBACX", "rollback"] {
+            assert_eq!(tag(other).len(), tag("ROLLBACK").len(), "{other}");
+            let stream = [tag(other), ready(b'T'), tag("ROLLBACK"), ready(b'I')].concat();
+            assert_eq!(
+                reported(&mut Frames::new(false), &[&stream]),
+                b"TRI",
+                "{other}"
+            );
+            let reads: Vec<&[u8]> = stream.chunks(3).collect();
+            assert_eq!(reported(&mut Frames::new(false), &reads), b"TRI", "{other}");
+        }
+    }
+
+    /// 다른 메시지 본문의 `ROLLBACK` 글자, 길이가 다른 태그는 아니다.
+    #[test]
+    fn other_messages_with_rollback_text_are_not_tags() {
+        let stream = [
+            msg(b'D', b"ROLLBACK\0"),
+            row(),
+            tag("ROLLBACK PREPARED"),
+            tag("COMMIT"),
+            tag("ROLLBACK\0"),
+            error(),
+            ready(b'E'),
+        ]
+        .concat();
+        assert_eq!(reported(&mut Frames::new(false), &[&stream]), b"!E");
+    }
+
+    /// 응답 주기마다 태그가 있었는지 적는다. 태그 없는 주기는 앞 주기의 값을 지운다.
+    #[test]
+    fn rollback_is_recorded_per_cycle() {
+        let log = ReadyLog::new();
+        assert!(!log.last_cycle_rolled_back(), "처음");
+        log.record(b'E');
+        log.record_rollback();
+        assert!(!log.last_cycle_rolled_back(), "주기가 끝나기 전");
+        log.record(b'I');
+        assert!(log.last_cycle_rolled_back(), "태그가 있던 주기");
+        log.record(b'I');
+        assert!(!log.last_cycle_rolled_back(), "태그 없는 다음 주기");
+        log.record_rollback();
+        log.record(b'I');
+        log.go_blind();
+        assert!(!log.last_cycle_rolled_back(), "경계를 잃은 연결");
     }
 
     #[test]

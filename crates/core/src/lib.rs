@@ -28,8 +28,8 @@ pub use connection::{
     TlsMode,
 };
 pub use driver::{
-    CancelHandle, ChunkLimit, Connection, Driver, Execution, NetworkDefaults, ResultStream,
-    TargetForm, Transport,
+    CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
+    ResultStream, TargetForm, Transport,
 };
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
@@ -39,7 +39,8 @@ pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
     ClientCopy, Risk, RiskKind, SqlDialect, StatementInsertion, client_copy, find_risks,
-    insert_after_statement, is_read_only_sql, lifts_read_only, split_statements, statements_to_run,
+    insert_after_statement, is_commit, is_read_only_sql, lifts_read_only, split_statements,
+    statements_to_run,
 };
 pub use transaction::{TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
