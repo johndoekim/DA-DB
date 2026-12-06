@@ -1408,7 +1408,7 @@ mod tests {
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::fake_tunnel::FakeOpener;
-    use crate::query_state::{CHUNK_ROWS, QueryState, SESSION_ENDED_TEXT};
+    use crate::query_state::{CHUNK_ROWS, COMMIT_ROLLED_BACK_TEXT, QueryState, SESSION_ENDED_TEXT};
     use crate::result_panel::{
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
     };
@@ -2626,6 +2626,45 @@ mod tests {
         run_sql(cx, handle, &view, "rollback");
         let status = shown(cx, handle, "conn-status").unwrap_or_default();
         assert!(!status.contains("트랜잭션"), "{status}");
+    }
+
+    #[gpui_kit::test]
+    fn rolled_back_commit_shows_in_status_line(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+
+        for commit in ["commit", "end"] {
+            run_sql(cx, handle, &view, "begin");
+            run_sql(cx, handle, &view, "fake error");
+            run_sql(cx, handle, &view, commit);
+            assert_eq!(
+                status_line(cx, handle).as_deref(),
+                Some(COMMIT_ROLLED_BACK_TEXT),
+                "{commit}"
+            );
+            let status = shown(cx, handle, "conn-status").unwrap_or_default();
+            assert!(!status.contains("트랜잭션"), "{commit}: {status}");
+        }
+
+        run_sql(cx, handle, &view, "begin");
+        run_sql(cx, handle, &view, "commit");
+        assert_eq!(status_line(cx, handle).as_deref(), Some("완료"));
+    }
+
+    /// 스크립트 앞의 COMMIT이 롤백으로 끝나면 뒤 문장을 실행하지 않고, 멈췄다고 보인다.
+    #[gpui_kit::test]
+    fn script_stops_at_rolled_back_commit(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "begin");
+        run_sql(cx, handle, &view, "fake error");
+        type_sql(cx, handle, &view, "commit;\nfake update;");
+
+        press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
+
+        assert_eq!(executed(&state), ["begin", "fake error", "commit"]);
+        assert_eq!(
+            status_line(cx, handle),
+            Some(format!("문장 1/2에서 멈춤: {COMMIT_ROLLED_BACK_TEXT}"))
+        );
     }
 
     #[gpui_kit::test]

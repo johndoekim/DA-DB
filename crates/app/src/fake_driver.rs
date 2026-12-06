@@ -18,7 +18,7 @@
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
-//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다 |
+//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다 |
 //!
 //! 트랜잭션 안에서 서버 에러나 취소로 끝난 문장은 PostgreSQL 서버처럼 트랜잭션을 실패 상태로 만든다.
 //!
@@ -453,6 +453,8 @@ const WRITE_WORDS: [&str; 8] = [
 /// 트랜잭션을 여는 문장과 끝내는 문장의 첫 단어.
 const BEGIN_WORDS: [&str; 2] = ["begin", "start"];
 const END_WORDS: [&str; 3] = ["commit", "rollback", "end"];
+/// 끝내는 문장 가운데 커밋하는 문장의 첫 단어.
+const COMMIT_WORDS: [&str; 2] = ["commit", "end"];
 
 /// 첫 단어가 트랜잭션 문장이면 실행한 뒤의 상태.
 fn transaction_word(first: &str) -> Option<TransactionStatus> {
@@ -538,6 +540,24 @@ impl Connection for FakeConnection {
 }
 
 impl FakeConnection {
+    /// 첫 단어가 트랜잭션 문장이면 상태를 바꾸고 결과를 돌려준다. PostgreSQL 서버처럼 실패한 트랜잭션의 커밋
+    /// 문장은 에러 없이 롤백으로 끝난다.
+    fn run_transaction_word(&self, first: &str) -> Option<Execution<'static>> {
+        let status = transaction_word(first)?;
+        let outcome = if COMMIT_WORDS.contains(&first)
+            && self.transaction.get() == TransactionStatus::Failed
+        {
+            CommandOutcome::CommitRolledBack
+        } else {
+            CommandOutcome::Done
+        };
+        self.transaction.set(status);
+        Some(Execution::Command {
+            rows_affected: None,
+            outcome,
+        })
+    }
+
     async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.conn.claim(ROLE_EDITOR);
         self.state
@@ -557,12 +577,8 @@ impl FakeConnection {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let writes = WRITE_WORDS.contains(&first.as_str());
-        if let Some(status) = transaction_word(&first) {
-            self.transaction.set(status);
-            return Ok(Execution::Command {
-                rows_affected: None,
-                outcome: CommandOutcome::Done,
-            });
+        if let Some(done) = self.run_transaction_word(&first) {
+            return Ok(done);
         }
         if writes && self.access == AccessMode::ReadOnly {
             return Err(QueryError::Server(server_error(
