@@ -60,7 +60,11 @@
 - 2단계에서 `main_view::tests::cancel_when_small_result_ends_shows_result`가 한 번 실패했다(`Cancelled { received: 0 }`). #23, #35, #53에 같은 테스트·같은 메시지가 부하 때문으로 기록돼 있고, 혼자 30번 돌리면 모두 통과했다. 실행 직후 취소하는 경로라 이번 변경을 지나지 않는다.
 - 변이 확인: 판단이 늘 `Drain`이거나 늘 `Cancel`이면 세션 테스트가 3개씩 실패한다(2단계 보고서 3절). 최종 검토 반영의 두 테스트도 변이로 실패를 확인했다(2절 표).
 - **실제 앱**(release, 자식 세션, PostgreSQL 18): 3단계 보고서 3.1
-- **CI(Linux)**: PR을 만든 뒤 머리 커밋의 실행 결과를 적는다.
+- **CI(Linux)**: PR #57의 [CI 실행](https://github.com/johndoekim/DA-DB/actions/runs/47733585169)(커밋 f775442)
+  - 1회째: fmt와 clippy는 통과했고, test에서 `dadb-driver-mysql`의 `transaction.rs` `mariadb_previous`(MariaDB 11.8) 하나가 실패했다. #53의 교착 테스트(`commit_after_deadlock`)가 "잠금을 기다리는 트랜잭션"을 10초 안에 보지 못했다(`잠금을 기다리는 트랜잭션이 생겨야 한다`).
+  - 이 테스트와 그것이 지나는 드라이버 코드는 이번에 바뀌지 않았다. #53의 CI에서는 통과했고, 로컬에서도 3번 모두 통과했다.
+  - 실패한 작업만 다시 돌린 2회째에서는 fmt, clippy, test가 모두 통과했다. 새 테스트(`blind_log_is_in_transaction`, `returning_rows_ignore_cancel_while_sending`, `open_result_cancel` 두 서버, 세션 테스트)도 돌아 통과했다(`... ok`).
+  - 교착 테스트가 CI에서 흔들린 일은 후속 제안에 적는다(4절).
 
 **성능**(3단계 보고서 3.2~3.3)
 
@@ -82,6 +86,7 @@
 - **닫은 까닭을 다르게 알리기**: 쓰는 함수를 부르는 `SELECT f()`나 행마다 부작용이 있는 조회는 읽기로 보여 취소로 닫힌다. 트랜잭션 밖이면 그 쓰기가 되돌려지거나 중간에 멈추는데, 상태 줄은 받아서 버린 경우와 같다. 취소로 닫았으면 그렇게 알리는 문구를 검토한다.
 - **MySQL·SQLite의 트랜잭션 안 읽기도 취소로 닫기**: 두 DB에서는 읽기를 취소해도 트랜잭션이 남는다(1단계 확인). 드라이버마다 다르게 하려면 core가 "취소가 트랜잭션을 깨는지"를 알려 줘야 한다.
 - **내보내기 실패로 닫는 결과**: 지금도 취소하지 않고 닫는다. 같은 기준을 쓰려면 화면의 닫기 명령도 고쳐야 한다.
+- **MySQL 교착 테스트가 CI에서 한 번 흔들렸다**(3절 CI): `commit_after_deadlock`(#53)은 관리자 연결로 `INNODB_TRX`의 `LOCK WAIT`를 10초까지 기다린다. CI 러너에서 컨테이너 네 개가 함께 도는 동안 한 번 못 봤다. 원인은 아직 모른다. 다시 나오면 그때의 서버 상태(`SHOW ENGINE INNODB STATUS`)를 남기게 고친다.
 
 **알려진 한계**(수행계획서와 아키텍처 문서에 적음)
 
