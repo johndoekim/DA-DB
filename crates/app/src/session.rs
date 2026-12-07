@@ -85,8 +85,9 @@ pub enum SessionEvent {
     Closed { run: RunId },
     /// 첫 문장을 보낸 때부터 마지막 문장의 첫 응답(또는 실패, 멈춤)까지 걸린 시간.
     Timing { run: RunId, elapsed: Duration },
-    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 트랜잭션 밖의 읽기 결과면 세션이 취소하고, 아니면
-    /// 남은 행을 받아서 버린다([`idle_close`]).
+    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 세션은 잃을 작업이 없으면(트랜잭션 밖의 읽기 결과나 읽기
+    /// 전용 연결, [`idle_close`]) 취소를 보낸 뒤, 아니면 취소하지 않고, 결과가 끝날 때까지 받아서 버린다. 이 뒤로
+    /// 이 실행의 이벤트는 오지 않는다.
     IdleClosed { run: RunId },
     /// 마지막이 아닌 `index`번째(0부터) 문장이 열 있는 결과를 냈다. 다음 문장을 같은 연결로 보내려면 이
     /// 결과를 끝내야 하므로, 첫 묶음까지만 보내고 남은 행은 세션이 받아서 버린다.
@@ -775,7 +776,7 @@ async fn first_rows(
 /// 마지막 문장을 실행하고, 열이 있는 결과면 닫힐 때까지 명령을 받아 묶음을 보낸다.
 /// 결과 스트림이 연결을 빌리므로 이 함수가 끝날 때 빌림도 끝난다.
 ///
-/// 더 받을 행이 남은 결과를 `idle_close` 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
+/// 더 받을 행이 남은 결과를 [`SessionOptions::idle_close`] 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
 /// 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다. 트랜잭션 밖의 읽기 결과면 취소를
 /// 보내고, 어느 쪽이든 결과가 끝날 때까지 받아서 버린다([`drain`]).
 async fn execute(
@@ -1443,15 +1444,17 @@ mod tests {
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
-    /// 트랜잭션 밖의 읽기 결과는 취소로 닫는다. 가짜 스트림은 취소에 멈추지 않으므로 취소 요청을 본다.
+    /// 트랜잭션 밖의 읽기 결과는 취소로 닫는다. 결과는 취소 에러로 일찍 끝나고, 화면에는 그 에러를 알리지 않는다
+    /// (상태 줄은 "결과를 닫았다"로 남는다).
     #[tokio::test]
     async fn idle_read_outside_transaction_is_cancelled() {
         let (session, mut events, state) =
             connected_with(idle_after(Duration::from_millis(200))).await;
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
 
         session.handle().execute(
             RUN,
-            vec!["select fake rows 5000".into()],
+            vec!["select fake slow rows 5000".into()],
             CHUNK,
             EARLIER_TABS,
         );
@@ -1463,6 +1466,8 @@ mod tests {
             SessionEvent::IdleClosed { run: RUN }
         ));
         wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
+        assert!(quiet_for(&mut events, Duration::from_millis(400)).await);
+        assert!(state.read_rows.load(Ordering::SeqCst) < 5_000);
     }
 
     /// 트랜잭션 안의 읽기 결과는 취소하지 않고 받아서 버린다.
@@ -1547,15 +1552,17 @@ mod tests {
         wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
     }
 
-    /// 취소한 뒤 남은 행을 받는 동안 새로 실행하면, 그 실행이 늦지 않게 돈다.
+    /// 취소한 뒤 남은 행을 받는 동안 새로 실행하면, 그 실행은 받기를 기다리지 않고, 나가 있는 취소 요청이 서버에
+    /// 닿은 뒤에 보낸다. 늦게 닿은 취소가 새 문장을 멈추지 않게 하려는 것이다.
     #[tokio::test]
-    async fn execute_after_idle_cancel_runs() {
+    async fn execute_after_idle_cancel_waits_for_cancels() {
         let (session, mut events, state) =
             connected_with(idle_after(Duration::from_millis(200))).await;
+        state.hold_cancels.store(true, Ordering::SeqCst);
         let handle = session.handle();
         handle.execute(
             RUN,
-            vec!["select fake slow rows 5000".into()],
+            vec!["select fake slow rows 50000".into()],
             CHUNK,
             EARLIER_TABS,
         );
@@ -1568,12 +1575,22 @@ mod tests {
 
         handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
 
+        assert!(
+            quiet_for(&mut events, Duration::from_millis(300)).await,
+            "취소 요청이 서버에 닿기 전에는 보내지 않는다"
+        );
+        state.release_cancels();
         assert!(matches!(
             next_event(&mut events).await,
             SessionEvent::Command { run: RunId(2), .. }
         ));
-        assert!(state.cancels.load(Ordering::SeqCst) >= 1);
-        assert!(state.read_rows.load(Ordering::SeqCst) < 5_000);
+        // 오래 열린 결과를 닫을 때 한 번, 버리는 중에 새 실행이 와서 한 번.
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 2);
+        let log = state.log.lock().unwrap().clone();
+        let last_cancel = log.iter().rposition(|e| e == "cancel-end").unwrap();
+        let next = log.iter().position(|e| e == "execute:fake update").unwrap();
+        assert!(last_cancel < next, "{log:?}");
+        assert!(state.read_rows.load(Ordering::SeqCst) < 50_000);
     }
 
     /// 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않아 "더 있음"으로 남는다. 오래

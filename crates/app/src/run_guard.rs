@@ -89,9 +89,15 @@ pub fn running_write(
         .map(statement_preview)
 }
 
-/// 쓰기일 수 있는 문장인지. 읽기 전용 연결에서는 쓰기가 없다. `SELECT f()`는 읽기로 본다(함수 안은 알 수 없다).
+/// 잃으면 안 되는 쓰기일 수 있는 문장인지. `SELECT f()`는 읽기로 본다(함수 안은 알 수 없다).
+///
+/// 읽기 전용 연결은 DB가 쓰기를 거절한다. 임시 테이블 쓰기는 허용하지만, 연결을 닫으면 사라지는 값이라 잃을
+/// 작업으로 보지 않는다.
 fn is_write(dialect: SqlDialect, access: AccessMode, sql: &str) -> bool {
-    access == AccessMode::ReadWrite && !is_read_only_sql(sql, dialect)
+    match access {
+        AccessMode::ReadWrite => !is_read_only_sql(sql, dialect),
+        AccessMode::ReadOnly => false,
+    }
 }
 
 /// 오래 열린 결과를 닫는 방법.

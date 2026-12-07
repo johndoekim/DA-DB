@@ -40,6 +40,9 @@
 //! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다. `hold_catalog_calls`를 켜면 조회가
 //! [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다(응답이 오는 때를 시간과 상관없이 정한다).
 //!
+//! 결과 스트림은 기본으로 취소에 멈추지 않는다. `FakeState.stop_streams_on_cancel`을 켜면 열린 뒤 온 취소 요청에
+//! 다음 묶음 요청에서 `Cancelled`로 끝난다.
+//!
 //! 연결은 처음 받은 호출로 역할을 정한다. `execute`면 에디터, 메타데이터 조회면 트리다. 트리 연결의 취소는
 //! `catalog_cancels`에, 그 밖은 `cancels`에 센다. `fake sleep`을 깨우는 신호는 연결마다 따로라서 트리
 //! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다. `hold_cancels`를 켜면 취소 요청은 센 뒤
@@ -176,6 +179,9 @@ pub struct FakeState {
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
+    /// 켜면 결과 스트림이 열린 뒤 취소 요청이 오면, 다음 묶음 요청에서 실제 드라이버처럼 `Cancelled`로 끝난다.
+    /// 끄면(기본) 취소에 멈추지 않는다.
+    pub stop_streams_on_cancel: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
@@ -619,6 +625,7 @@ impl FakeConnection {
                 later,
                 lazy_end,
                 end_read: false,
+                cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
                 state: Arc::clone(&self.state),
             })));
         }
@@ -753,6 +760,8 @@ struct FakeStream {
     lazy_end: bool,
     /// `next_chunk`가 끝(`None`)을 돌려줬는지.
     end_read: bool,
+    /// 결과를 열 때의 취소 요청 수. `stop_streams_on_cancel`이 켜져 있으면 이보다 늘었을 때 취소로 끝난다.
+    cancels_at_open: usize,
     state: Arc<FakeState>,
 }
 
@@ -765,6 +774,13 @@ impl ResultStream for FakeStream {
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
         self.state.chunk_requests.fetch_add(1, Ordering::SeqCst);
+        if self.state.stop_streams_on_cancel.load(Ordering::SeqCst)
+            && self.state.cancels.load(Ordering::SeqCst) > self.cancels_at_open
+        {
+            self.next = self.total;
+            self.end_read = true;
+            return Err(QueryError::Cancelled);
+        }
         let by_bytes = limit.bytes.div_ceil(FAKE_ROW_BYTES).max(1);
         let rows = limit.rows.max(1).min(by_bytes).min(self.total - self.next);
         if rows == 0 {
