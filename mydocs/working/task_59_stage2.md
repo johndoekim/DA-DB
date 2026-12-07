@@ -111,7 +111,7 @@ D:\BAK\Source\DA-DB\mydocs\working\task_59_stage2.md: tech_stack.md
 ```
 
 - 템플릿 다섯 줄은 자리표시자, #43·#49 두 줄은 1단계와 같은 지난 보고서의 인용이다.
-- 이 보고서의 한 줄은 위 diff 인용(코드 블록) 안의 `[기술 스택](tech_stack.md)`이다. 로드맵에서는 맞는 링크다. 남은 일 49-5(C1이 코드 블록 안을 잡음)와 같은 것이라 인용을 그대로 둔다.
+- 이 보고서의 한 줄은 위 diff 인용(코드 블록) 안의 기술 스택 링크(`tech_stack.md`)다. 로드맵에서는 맞는 링크다. 남은 일 49-5(C1이 코드 블록 안을 잡음)와 같은 것이라 인용을 그대로 둔다.
 - `git diff --name-only main`: `mydocs/README.md`, `mydocs/plans/task_59.md`, `mydocs/plans/task_59_impl.md`, `mydocs/tech/roadmap.md`, `mydocs/tech/tech_stack.md`, `mydocs/working/task_59_stage1.md`와 이 보고서. `mydocs/` 밖은 없다.
 - 새로 건 앵커: 로드맵의 `../working/task_59_stage1.md`, `../working/task_59_stage2.md`, `../plans/task_59.md`는 앵커 없는 파일 링크다. 이 보고서의 링크도 앵커가 없다.
 
