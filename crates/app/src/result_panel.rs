@@ -1135,9 +1135,16 @@ impl ResultPanel {
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
     /// 부른다(끊는 실행을 알아야 한다). 세션은 화면이 버리면서 취소하므로 여기서 취소를 보내지 않는다.
+    ///
+    /// 이미 비어 있으면(실행한 적이 없거나 앞서 비웠다) 아무것도 하지 않는다. 한 번 고른 연결로도 연결을 다시
+    /// 시작하는 일(처음 보는 SSH 서버를 믿은 뒤, 실패한 뒤 다시, 연결 중에 다른 연결)이 있는데, 그때 앞서 남긴
+    /// 알림(여러 문장 실행이 몇 번째에서 멈췄는지)이 지워지면 안 된다.
     pub fn clear_for_new_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
         let notice = {
             let delegate = self.live.read(cx).delegate();
+            if matches!(delegate.state, QueryState::Idle) {
+                return;
+            }
             connection_switched_text(previous, &delegate.state, delegate.progress)
         };
         self.forget_previous();
@@ -1200,7 +1207,8 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 세션을 버렸다(다시 연결, 연결 끊김). 지금 실행에는 이벤트가 더 오지 않으므로 끝낸다.
+    /// 세션을 버렸다(연결 끊김, 세션 종료, 쓰고 있는 연결 삭제). 지금 실행에는 이벤트가 더 오지 않으므로
+    /// 끝낸다. 새 연결을 시작할 때는 먼저 비우므로(`clear_for_new_connection`) 여기서 할 일이 없다.
     pub fn detach_session(&mut self, cx: &mut Context<Self>) {
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();

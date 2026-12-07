@@ -2,11 +2,13 @@
 //! 남긴다. 연결 끊김의 에러와 연결하지 않고 끝난 길(비밀번호 묻기 취소, 잃는 작업 확인에서 돌아가기)은
 //! 결과를 그대로 둔다.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dadb_config::PasswordStorage;
+use dadb_config::{PasswordStorage, SecretKind};
+use dadb_core::Password;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
     add_marked_connection, choose_path, click, click_export, connect_item, connect_with, connected,
@@ -17,6 +19,8 @@ use super::{
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::csv_export::part_path;
+use crate::fake_driver::FakeState;
+use crate::main_view::{ConnectRequest, MainView};
 use crate::query_state::QueryState;
 
 /// 결과가 없을 때의 상태 줄.
@@ -147,15 +151,21 @@ fn kept_running_write_keeps_results(cx: &mut TestAppContext) {
     assert!(!exists(cx, handle, "result-notice"));
 }
 
-/// 여러 문장 실행을 끊으면 몇 번째 문장에서 멈췄는지 이전 연결 이름과 함께 남긴다. 앞 문장은 이미 실행됐다.
-#[gpui_kit::test]
-fn switch_mid_script_reports_progress(cx: &mut TestAppContext) {
-    let (handle, view, state, _fx) = connected(cx);
-    save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+/// `로컬 PG`에서 세 문장 가운데 둘째(읽기 잠자기)를 실행하다 연결을 바꿨을 때의 알림.
+pub(super) const SCRIPT_CUT_TEXT: &str =
+    "이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했다(앞 1개는 실행됨)";
+
+/// 세 문장을 모두 실행하고 둘째 문장(읽기 잠자기)을 실행하는 중이 될 때까지 돌린다.
+pub(super) fn run_script_until_second(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    state: &FakeState,
+) {
     type_sql(
         cx,
         handle,
-        &view,
+        view,
         "fake update; select fake sleep; fake update",
     );
     cx.update_window(handle, |_, window, cx| {
@@ -163,22 +173,62 @@ fn switch_mid_script_reports_progress(cx: &mut TestAppContext) {
         window.press("ctrl-enter", cx);
     })
     .unwrap();
-    wait_executing(&state, "select fake sleep");
+    wait_executing(state, "select fake sleep");
     // 화면이 둘째 문장의 시작을 받아야 지금 문장이 읽기로 보인다. 첫 문장(`fake …`는 쓰기로 분류된다)으로
     // 보이면 잃는 작업 확인이 뜬다.
     settle(cx, |cx| {
         status_line(cx, handle).is_some_and(|status| status.starts_with("문장 2/3 "))
     });
+}
+
+/// 여러 문장 실행을 끊으면 몇 번째 문장에서 멈췄는지 이전 연결 이름과 함께 남긴다. 앞 문장은 이미 실행됐다.
+#[gpui_kit::test]
+fn switch_mid_script_reports_progress(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    run_script_until_second(cx, handle, &view, &state);
 
     connect_item(cx, handle, &view, &state, 1);
 
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했다(앞 1개는 실행됨)")
+        Some(SCRIPT_CUT_TEXT)
     );
     assert_eq!(query_state(cx, &view), QueryState::Idle);
     settle(cx, |_| state.cancels.load(Ordering::SeqCst) > 0);
     assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+}
+
+/// 연결에 실패한 뒤 다시 연결해도 앞서 남긴 알림이 남는다. 두 번째 연결 시작에는 비울 것이 없다.
+#[gpui_kit::test]
+fn retry_after_failed_connect_keeps_notice(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    save_profile(
+        cx,
+        &view,
+        "원격 PG",
+        PasswordStorage::Keychain,
+        Some("wrong pw"),
+    );
+    run_script_until_second(cx, handle, &view, &state);
+    let failed = connect_item(cx, handle, &view, &state, 1);
+    assert!(
+        matches!(failed, ConnectionStatus::Failed { .. }),
+        "{failed:?}"
+    );
+    assert_eq!(
+        shown(cx, handle, "result-notice").as_deref(),
+        Some(SCRIPT_CUT_TEXT)
+    );
+
+    connect_item(cx, handle, &view, &state, 0);
+
+    assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+    assert_eq!(
+        shown(cx, handle, "result-notice").as_deref(),
+        Some(SCRIPT_CUT_TEXT)
+    );
+    assert_eq!(status_line(cx, handle).as_deref(), Some(IDLE_TEXT));
 }
 
 /// 저장 창이 떠 있는 동안 연결을 바꾸면 이전 결과를 내보내지 않는다.
@@ -202,9 +252,24 @@ fn save_dialog_open_during_switch_skips_export(cx: &mut TestAppContext) {
     );
 }
 
+/// 목록의 첫 연결(`로컬 PG`, 비밀번호 `pw`)로 연결을 바로 시작한다. 키체인 읽기를 기다리지 않아, 시작하는
+/// 순간의 상태를 테스트가 정할 수 있다.
+fn start_connect_now(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let profile = view.store.read(cx).profiles()[0].clone();
+            let driver = Arc::clone(&view.drivers[0]);
+            let secrets = vec![(SecretKind::Password, Password::new("pw"))];
+            let request = ConnectRequest::saved(&profile, driver, secrets);
+            view.start_connect(request, window, cx);
+        });
+    })
+    .unwrap();
+}
+
 /// 결과를 끝까지 받고 파일을 끝내는 중에 연결을 바꾸면 파일은 끝까지 써진다(쓰는 작업이 끝 명령을 먼저
 /// 받았다. 다시 실행할 때와 같다). 취소했다고 알리지 않는다. 키체인 읽기를 기다리는 동안 파일이 끝나지
-/// 않게 결과 패널을 바로 부른다.
+/// 않게 연결을 바로 시작한다.
 #[gpui_kit::test]
 fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = connected(cx);
@@ -218,12 +283,10 @@ fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
     deliver_end(cx, handle, &view);
     assert!(part_path(&path).exists());
 
-    view.update(cx, |view, cx| {
-        view.results.update(cx, |results, cx| {
-            results.clear_for_new_connection("로컬 PG", cx);
-        });
+    start_connect_now(cx, handle, &view);
+    settle(cx, |cx| {
+        connected_name(cx, &view).as_deref() == Some("로컬 PG")
     });
-    cx.run_until_parked();
 
     assert_eq!(csv_ids(&path), ids(1..=1_000));
     assert!(!part_path(&path).exists());

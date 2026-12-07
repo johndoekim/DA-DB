@@ -11,10 +11,11 @@ use dadb_config::{
 use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
+use super::switch::{SCRIPT_CUT_TEXT, run_script_until_second};
 use super::{
-    Fixture, click, connection_status, double_click, exists, let_settle, open_main_view, press,
-    profiles, run_sql, settle, shown, status_line, wait_connected, wait_gone, wait_prompt,
-    wait_ready, wait_saved, wait_shown,
+    Fixture, click, connect_with, connection_status, double_click, exists, let_settle,
+    open_main_view, press, profiles, run_sql, settle, shown, status_line, wait_connected,
+    wait_gone, wait_prompt, wait_ready, wait_saved, wait_shown,
 };
 use crate::connection_panel::{ConnectionStatus, status_text};
 use crate::fake_driver::FakeState;
@@ -273,6 +274,33 @@ fn unknown_host_key_asks_then_reconnects(cx: &mut TestAppContext) {
     let configs = setup.opener().configs.lock().unwrap();
     assert_eq!(configs.len(), 2);
     assert!(matches!(&configs[1].auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET));
+}
+
+/// 처음 보는 SSH 서버를 믿으면 연결을 다시 시작한다. 그래도 연결을 바꾸며 남긴 알림(여러 문장 실행이 멈춘
+/// 곳)은 남는다. 사용자에게는 연결 한 번이다.
+#[gpui_kit::test]
+fn trusting_host_key_keeps_switch_notice(cx: &mut TestAppContext) {
+    let setup = setup(cx);
+    connect_with(cx, setup.handle, &setup.view, &setup.state, "pw");
+    save_default(cx, &setup);
+    run_script_until_second(cx, setup.handle, &setup.view, &setup.state);
+    setup
+        .opener()
+        .fail_with(SshFailure::UnknownHostKey(Box::new(fake_host_key())));
+
+    double_click(cx, setup.handle, 1);
+    wait_shown(cx, setup.handle, "host-key-trust");
+    assert_eq!(
+        shown(cx, setup.handle, "result-notice").as_deref(),
+        Some(SCRIPT_CUT_TEXT)
+    );
+    click(cx, setup.handle, "host-key-trust");
+    wait_connected(cx, &setup.view);
+
+    assert_eq!(
+        shown(cx, setup.handle, "result-notice").as_deref(),
+        Some(SCRIPT_CUT_TEXT)
+    );
 }
 
 #[gpui_kit::test]
