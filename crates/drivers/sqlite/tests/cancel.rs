@@ -162,6 +162,11 @@ async fn open_result_is_cancelled() {
         assert!(matches!(next, Err(QueryError::Cancelled)), "{next:?}");
         assert!(stream.finished());
         assert_eq!(stream.next_chunk(CHUNK).await.unwrap(), None);
+        drop(stream);
+        // 트랜잭션 밖의 읽기를 취소해도 상태는 유휴이고 연결은 그대로 쓴다(앱이 오래 열린 결과를 취소로 닫는 전제).
+        assert_eq!(conn.transaction_watch().get(), TransactionStatus::Idle);
+        handle.reset();
+        assert_eq!(single(conn.as_mut(), "SELECT 1").await, Value::Int(1));
     }
 }
 

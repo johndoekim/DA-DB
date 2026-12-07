@@ -7,7 +7,7 @@ use common::NetConfig as _;
 
 use std::time::{Duration, Instant};
 
-use dadb_core::{Connection, Execution, QueryError};
+use dadb_core::{Connection, Execution, QueryError, TransactionStatus, Value};
 
 use common::{
     MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, all_rows, connect,
@@ -180,6 +180,101 @@ async fn mysql_latest_server_stops() {
 #[tokio::test]
 async fn mariadb_latest_server_stops() {
     server_stops_are_not_cancelled(Server::MariaDb(MARIADB_LATEST)).await;
+}
+
+/// 넓은 10만 행(약 100 MB). 받는 쪽이 멈추면 서버도 보내다 멈춘다.
+async fn wide_rows_sql(conn: &mut dyn Connection) -> String {
+    let numbers = common::numbers_sql(conn, 100_000).await;
+    format!("SELECT n, REPEAT('x', 1000) AS pad FROM ({numbers}) AS t")
+}
+
+/// 열 있는 결과의 첫 묶음을 받고, 받기를 멈춘 채 잠깐 둔 뒤 취소하고 끝까지 읽는다. 어떻게 끝났는지와 받은 행 수.
+async fn cancel_open_result(
+    conn: &mut dyn Connection,
+    sql: &str,
+) -> (Result<(), QueryError>, usize) {
+    let cancel = conn.cancel_handle();
+    cancel.reset();
+    let Execution::Rows(mut stream) = conn.execute(sql).await.expect("실행해야 한다") else {
+        panic!("열 있는 결과여야 한다: {sql}");
+    };
+    let mut received = stream
+        .next_chunk(common::CHUNK)
+        .await
+        .expect("첫 묶음을 받아야 한다")
+        .expect("행이 있어야 한다")
+        .row_count();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    cancel.cancel().await.expect("취소 요청이 닿아야 한다");
+    let ended = loop {
+        match stream.next_chunk(common::CHUNK).await {
+            Ok(Some(chunk)) => received += chunk.row_count(),
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
+    cancel.reset();
+    (ended, received)
+}
+
+/// 앱이 오래 열린 결과를 취소로 닫는 전제(#54).
+/// - 트랜잭션 밖: 받기를 멈춘 큰 결과도 취소하면 남은 행을 다 받기 전에 취소로 끝난다. 상태는 유휴다.
+/// - 트랜잭션 안: 읽기를 취소해도(`KILL QUERY`) 그 문장만 멈춘다. 트랜잭션과 앞의 변경은 남는다.
+async fn open_result_cancel(server: Server) {
+    let running = start(server).await;
+    let mut conn = connect(&running.config().await).await;
+    let conn = conn.as_mut();
+    let watch = conn.transaction_watch();
+    let sql = wide_rows_sql(conn).await;
+
+    let (ended, received) = cancel_open_result(conn, &sql).await;
+    assert!(
+        matches!(ended, Err(QueryError::Cancelled)),
+        "{server:?} 트랜잭션 밖: {ended:?}"
+    );
+    assert!(received < 100_000, "{server:?}: {received}");
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(all_rows(conn, "SELECT 1").await.len(), 1);
+
+    common::command(conn, "CREATE TABLE kept (id INT PRIMARY KEY)").await;
+    common::command(conn, "BEGIN").await;
+    common::command(conn, "INSERT INTO kept VALUES (1)").await;
+    let (ended, received) = cancel_open_result(conn, &sql).await;
+    assert!(
+        matches!(ended, Err(QueryError::Cancelled)),
+        "{server:?} 트랜잭션 안: {ended:?}"
+    );
+    assert!(received < 100_000, "{server:?}: {received}");
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    common::command(conn, "COMMIT").await;
+    assert_eq!(
+        all_rows(conn, "SELECT id FROM kept").await,
+        [[Value::Int(1)]]
+    );
+
+    // MariaDB 서버의 `DELETE … RETURNING`은 지우면서 행을 보낸다. 트랜잭션 밖이어도 받는 도중에 취소하면 문장이
+    // 되돌려진다. 앱이 오래 열린 쓰기 결과를 취소하지 않는 까닭이다.
+    if server.is_mariadb() {
+        common::command(conn, &format!("CREATE TABLE wide AS {sql}")).await;
+        let (ended, received) = cancel_open_result(conn, "DELETE FROM wide RETURNING n, pad").await;
+        assert!(matches!(ended, Err(QueryError::Cancelled)), "{ended:?}");
+        assert!(received < 100_000, "{received}");
+        assert_eq!(
+            all_rows(conn, "SELECT count(*) FROM wide").await,
+            [[Value::Int(100_000)]],
+            "되돌려져야 한다"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mysql_latest_open_result_cancel() {
+    open_result_cancel(Server::MySql(MYSQL_LATEST)).await;
+}
+
+#[tokio::test]
+async fn mariadb_latest_open_result_cancel() {
+    open_result_cancel(Server::MariaDb(MARIADB_LATEST)).await;
 }
 
 /// 취소 요청 왕복 시간(새 연결 + `KILL QUERY`, 쉬는 연결 대상). 평문과 TLS, 20회 중앙값.

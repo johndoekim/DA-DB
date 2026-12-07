@@ -23,6 +23,7 @@ use tokio::sync::mpsc::{
 use crate::cancel_gate::{Begin, CancelGate};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
+use crate::run_guard::{IdleClose, idle_close};
 use crate::runtime::{self, DbTask};
 use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 
@@ -84,7 +85,9 @@ pub enum SessionEvent {
     Closed { run: RunId },
     /// 첫 문장을 보낸 때부터 마지막 문장의 첫 응답(또는 실패, 멈춤)까지 걸린 시간.
     Timing { run: RunId, elapsed: Duration },
-    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 남은 행은 세션이 받아서 버린다.
+    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 세션은 잃을 작업이 없으면(트랜잭션 밖의 읽기 결과나 읽기
+    /// 전용 연결, [`idle_close`]) 취소를 보낸 뒤, 아니면 취소하지 않고, 결과가 끝날 때까지 받아서 버린다. 이 뒤로
+    /// 이 실행의 이벤트는 오지 않는다.
     IdleClosed { run: RunId },
     /// 마지막이 아닌 `index`번째(0부터) 문장이 열 있는 결과를 냈다. 다음 문장을 같은 연결로 보내려면 이
     /// 결과를 끝내야 하므로, 첫 묶음까지만 보내고 남은 행은 세션이 받아서 버린다.
@@ -160,7 +163,7 @@ pub async fn connect(
     let access = config.access;
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        Ok::<_, ConnectError>(start_session(connection, options, None))
+        Ok::<_, ConnectError>(start_session(connection, options, None, dialect, access))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
     let started = task.await.ok_or_else(aborted)??;
@@ -240,7 +243,7 @@ pub async fn open(
                 (editor, Some(opened.editor), Some(opened.tree))
             }
         };
-        let started = start_session(editor, options, editor_tunnel);
+        let started = start_session(editor, options, editor_tunnel, dialect, access);
         let catalog = runtime::spawn(async move {
             let result = match &tree_tunnel {
                 None => driver.connect(&config).await,
@@ -321,17 +324,24 @@ impl Started {
 }
 
 /// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때
-/// 쓴다.
+/// 쓴다. `dialect`와 `access`는 오래 열린 결과를 닫는 방법을 정할 때 쓴다.
 fn start_session(
     connection: Box<dyn Connection>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
+    dialect: SqlDialect,
+    access: AccessMode,
 ) -> Started {
     let gate = CancelGate::new(connection.cancel_handle());
     let transport = connection.transport();
     let transaction = connection.transaction_watch();
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
+    let close_rule = CloseRule {
+        dialect,
+        access,
+        transaction: Arc::clone(&transaction),
+    };
     tokio::spawn(run_session(
         connection,
         command_rx,
@@ -339,6 +349,7 @@ fn start_session(
         Arc::clone(&gate),
         options,
         tunnel,
+        close_rule,
     ));
     Started {
         commands,
@@ -472,6 +483,22 @@ struct Exchange<'a> {
     gate: &'a Arc<CancelGate>,
     options: SessionOptions,
     tunnel: Option<&'a dyn Tunnel>,
+    close_rule: CloseRule,
+}
+
+/// 오래 열린 결과를 닫는 방법을 정할 때 보는 연결의 성질과 상태 칸.
+struct CloseRule {
+    dialect: SqlDialect,
+    access: AccessMode,
+    /// 결과를 받는 동안에는 그 문장 앞의 상태다.
+    transaction: Arc<TransactionWatch>,
+}
+
+impl CloseRule {
+    /// 지금 열린 결과(`sql`)를 닫는 방법.
+    fn for_result(&self, sql: &str) -> IdleClose {
+        idle_close(self.dialect, self.access, sql, self.transaction.get())
+    }
 }
 
 impl Exchange<'_> {
@@ -495,6 +522,7 @@ async fn run_session(
     gate: Arc<CancelGate>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
+    close_rule: CloseRule,
 ) {
     let mut exchange = Exchange {
         commands: &mut commands,
@@ -502,6 +530,7 @@ async fn run_session(
         gate: &gate,
         options,
         tunnel: tunnel.as_deref(),
+        close_rule,
     };
     let mut pending = None;
     loop {
@@ -747,8 +776,9 @@ async fn first_rows(
 /// 마지막 문장을 실행하고, 열이 있는 결과면 닫힐 때까지 명령을 받아 묶음을 보낸다.
 /// 결과 스트림이 연결을 빌리므로 이 함수가 끝날 때 빌림도 끝난다.
 ///
-/// 더 받을 행이 남은 결과를 `idle_close` 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
-/// 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다.
+/// 더 받을 행이 남은 결과를 [`SessionOptions::idle_close`] 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
+/// 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다. 트랜잭션 밖의 읽기 결과면 취소를
+/// 보내고, 어느 쪽이든 결과가 끝날 때까지 받아서 버린다([`drain`]).
 async fn execute(
     connection: &mut dyn Connection,
     sql: &str,
@@ -797,6 +827,10 @@ async fn execute(
                     Err(error) => exchange.send(SessionEvent::Failed { run, error }),
                     Ok(Some(_)) => {
                         exchange.send(SessionEvent::IdleClosed { run });
+                        match exchange.close_rule.for_result(sql) {
+                            IdleClose::Cancel => exchange.gate.cancel(run),
+                            IdleClose::Drain => {}
+                        }
                         return drain(&mut *stream, run, exchange).await;
                     }
                 }
@@ -831,9 +865,13 @@ async fn execute(
     }
 }
 
-/// 오래 열어 둔 결과의 남은 행을 받아서 버린다. 취소하지 않는 것은 `BEGIN` 뒤라면 취소가 트랜잭션을
-/// 실패 상태로 만들어, 사용자가 누르지 않은 일로 커밋하지 않은 변경을 잃기 때문이다. 버리는 동안 새
-/// 실행이 오면 그때는 다시 실행과 같이 취소한다.
+/// 오래 열어 둔 결과의 남은 행을 끝까지 받아서 버린다. 버리는 동안 새 실행이 오면 그때는 다시 실행과 같이
+/// 취소한다.
+///
+/// 트랜잭션 안의 결과와 쓰기 결과는 취소하지 않고 여기로 온다. `BEGIN` 뒤라면 취소가 트랜잭션을 실패 상태로
+/// 만들고, 쓰기 결과는 취소하면 되돌리는 서버가 있어, 사용자가 누르지 않은 일로 작업을 잃기 때문이다.
+/// 취소한 결과도 여기서 취소 에러가 올 때까지 이어 읽는다. 결과를 그냥 버리면 서버가 보내다 막힌 채 남을 수
+/// 있고(MySQL 드라이버는 버린 결과를 다음 명령 때에야 읽는다), 취소가 닿지 않으면 지금처럼 끝까지 받는다.
 async fn drain(stream: &mut dyn ResultStream, run: RunId, exchange: &mut Exchange<'_>) -> Flow {
     loop {
         tokio::select! {
@@ -1384,8 +1422,9 @@ mod tests {
         assert!(quiet_for(&mut events, Duration::from_millis(100)).await);
     }
 
+    /// `fake …`는 쓰기 문장으로 분류된다. 트랜잭션 밖이어도 쓰기 결과는 취소하지 않고 받아서 버린다.
     #[tokio::test]
-    async fn idle_close_drains_without_cancel() {
+    async fn idle_write_result_is_drained() {
         let (session, mut events, state) =
             connected_with(idle_after(Duration::from_millis(200))).await;
 
@@ -1400,7 +1439,158 @@ mod tests {
             SessionEvent::IdleClosed { run: RUN }
         ));
         wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
+        // 취소 요청은 다른 작업에서 센다. 보냈다면 셀 틈을 준다.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    /// 트랜잭션 밖의 읽기 결과는 취소로 닫는다. 결과는 취소 에러로 일찍 끝나고, 화면에는 그 에러를 알리지 않는다
+    /// (상태 줄은 "결과를 닫았다"로 남는다).
+    #[tokio::test]
+    async fn idle_read_outside_transaction_is_cancelled() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+
+        session.handle().execute(
+            RUN,
+            vec!["select fake slow rows 5000".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        next_event(&mut events).await;
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+        wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
+        assert!(quiet_for(&mut events, Duration::from_millis(400)).await);
+        assert!(state.read_rows.load(Ordering::SeqCst) < 5_000);
+    }
+
+    /// 트랜잭션 안의 읽기 결과는 취소하지 않고 받아서 버린다.
+    #[tokio::test]
+    async fn idle_read_inside_transaction_is_drained() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["begin".into()], CHUNK, EARLIER_TABS);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command { run: RUN, .. }
+        ));
+
+        handle.execute(
+            RunId(2),
+            vec!["select fake rows 5000".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RunId(2) }
+        ));
+        wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    /// 읽기 전용 연결은 쓸 수 없으므로 트랜잭션 밖이면 쓰기로 분류되는 결과도 취소로 닫는다.
+    #[tokio::test]
+    async fn idle_close_on_read_only_connection_cancels() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut read_only = config("pw");
+        read_only.access = AccessMode::ReadOnly;
+        let (session, mut events) = connect(
+            Arc::new(driver),
+            read_only,
+            idle_after(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+
+        session
+            .handle()
+            .execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
+
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+        wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
+    }
+
+    /// 취소가 서버에 닿지 않아도 남은 행을 끝까지 받아서 버린다.
+    #[tokio::test]
+    async fn idle_cancel_that_never_arrives_still_drains() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        *state.cancel_delay.lock().unwrap() = Duration::MAX;
+
+        session.handle().execute(
+            RUN,
+            vec!["select fake rows 5000".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+        wait_for(|| state.cancels.load(Ordering::SeqCst) == 1).await;
+        wait_for(|| state.read_rows.load(Ordering::SeqCst) == 5_000).await;
+    }
+
+    /// 취소한 뒤 남은 행을 받는 동안 새로 실행하면, 그 실행은 받기를 기다리지 않고, 나가 있는 취소 요청이 서버에
+    /// 닿은 뒤에 보낸다. 늦게 닿은 취소가 새 문장을 멈추지 않게 하려는 것이다.
+    #[tokio::test]
+    async fn execute_after_idle_cancel_waits_for_cancels() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        state.hold_cancels.store(true, Ordering::SeqCst);
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            vec!["select fake slow rows 50000".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::IdleClosed { run: RUN }
+        ));
+
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
+
+        assert!(
+            quiet_for(&mut events, Duration::from_millis(300)).await,
+            "취소 요청이 서버에 닿기 전에는 보내지 않는다"
+        );
+        state.release_cancels();
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Command { run: RunId(2), .. }
+        ));
+        // 오래 열린 결과를 닫을 때 한 번, 버리는 중에 새 실행이 와서 한 번.
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 2);
+        let log = state.log.lock().unwrap().clone();
+        let last_cancel = log.iter().rposition(|e| e == "cancel-end").unwrap();
+        let next = log.iter().position(|e| e == "execute:fake update").unwrap();
+        assert!(last_cancel < next, "{log:?}");
+        assert!(state.read_rows.load(Ordering::SeqCst) < 50_000);
     }
 
     /// 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않아 "더 있음"으로 남는다. 오래
