@@ -8,7 +8,7 @@ use common::{
 };
 use dadb_core::{
     Array, ArrayDim, ChunkLimit, Date, Execution, Interval, QueryError, ResultRows, Time,
-    Timestamp, TimestampTz, Value,
+    Timestamp, TimestampTz, TransactionStatus, Value,
 };
 
 /// 10만 행 × 20열. 값은 행 번호 `g`만으로 정해진다(기대값은 [`expected_row`]).
@@ -129,6 +129,7 @@ async fn large_result_is_not_read_ahead() {
     let mut conn = connect(&config).await;
     let pid = backend_pid(&mut *conn).await;
     let cancel = conn.cancel_handle();
+    let watch = conn.transaction_watch();
     // 서버가 만든 행 수를 관찰용 연결에서 세려고 행마다 시퀀스를 하나씩 올린다.
     observer
         .batch_execute("CREATE SEQUENCE produced")
@@ -158,6 +159,8 @@ async fn large_result_is_not_read_ahead() {
             "서버가 남은 행을 보내려고 기다려야 한다: {activity:?}"
         );
         println!("첫 묶음 뒤 서버가 만들고 멈춘 행: {stalled}");
+        // 결과를 받는 동안 칸은 문장 앞의 상태다. 앱은 이 값으로 오래 열린 결과를 취소해도 되는지 정한다.
+        assert_eq!(watch.get(), TransactionStatus::Idle, "받는 중");
 
         cancel.cancel().await.unwrap();
         received = first.row_count();
@@ -174,6 +177,7 @@ async fn large_result_is_not_read_ahead() {
             }
         }
         assert!(cancelled, "결과가 끝나기 전에 취소되어야 한다");
+        assert_eq!(watch.get(), TransactionStatus::Idle, "취소로 끝난 뒤");
     }
 
     assert!(received < 10_000_000, "{received}");

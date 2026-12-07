@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     CHUNK, all_rows, backend_pid, cancel_during, command, connect, first_chunk, observer,
-    start_postgres,
+    start_postgres, wait_until,
 };
 use dadb_core::{Execution, QueryError, TlsMode, Value};
 
@@ -128,6 +128,62 @@ async fn cancel_inside_transaction_aborts_it() {
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]]
+    );
+}
+
+/// 트랜잭션 밖의 `DELETE … RETURNING`을 첫 묶음 뒤(서버가 남은 행을 보내려고 기다리는 중)에 취소하고 이어 읽는다.
+///
+/// PostgreSQL 서버는 `RETURNING` 행을 문장을 끝까지 실행해 모아 둔 뒤 보낸다. 보내는 동안에는 취소를 받지 않아 결과는
+/// 끝까지 오고, 문장은 커밋된다(2026-12-07 PostgreSQL 18에서 확인). 앱은 오래 열린 쓰기 결과를 취소하지 않는다.
+/// 이 서버에서는 취소해도 잃지 않지만 멈추지도 않는다. 열린 `RETURNING`을 취소하면 SQLite 엔진은 되돌린다.
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_rows_ignore_cancel_while_sending() {
+    let (_pg, config) = start_postgres().await;
+    let observer = observer(&config).await;
+    let mut conn = connect(&config).await;
+    let pid = backend_pid(&mut *conn).await;
+    let cancel = conn.cancel_handle();
+    command(
+        &mut *conn,
+        "CREATE TABLE big AS \
+         SELECT g::int8 AS id, repeat('x', 100) AS pad FROM generate_series(1, 1000000) AS g",
+    )
+    .await;
+
+    let ended;
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("DELETE FROM big RETURNING id, pad")
+            .await
+            .unwrap()
+        else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        stream.next_chunk(CHUNK).await.unwrap().unwrap();
+        wait_until(
+            &observer,
+            pid,
+            |a| a.and_then(|a| a.wait_event.as_deref()) == Some("ClientWrite"),
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("서버가 남은 행을 보내려고 기다려야 한다");
+
+        cancel.cancel().await.unwrap();
+        ended = loop {
+            match stream.next_chunk(CHUNK).await {
+                Ok(Some(_)) => {}
+                other => break other,
+            }
+        };
+    }
+    cancel.reset();
+
+    assert!(matches!(ended, Ok(None)), "끝까지 와야 한다: {ended:?}");
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT count(*) FROM big").await,
+        vec![vec![Value::Int(0)]],
+        "커밋되어야 한다"
     );
 }
 

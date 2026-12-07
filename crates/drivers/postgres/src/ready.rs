@@ -265,7 +265,11 @@ impl ReadyLog {
     }
 
     /// 더 기록되지 않는다. 기다리는 쪽을 깨우고, 앞으로 기다리지 않게 한다.
+    ///
+    /// 상태 칸은 "트랜잭션 안"으로 둔다. 앞으로의 상태를 알 수 없으니 잃을 작업이 있다고 보는 쪽이 안전하다. 화면은
+    /// 연결을 버리기 전에 묻고, 오래 열린 결과를 취소하지 않고 받아서 버린다.
     pub(crate) fn go_blind(&self) {
+        self.status.set(TransactionStatus::InTransaction);
         self.blind.store(true, Ordering::SeqCst);
         self.arrived.notify_waiters();
     }
@@ -580,6 +584,17 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
+    /// 경계를 잃으면 상태를 더 알 수 없다. 칸은 마지막 값(유휴)에 머물지 않고 "트랜잭션 안"이 된다.
+    #[test]
+    fn blind_log_is_in_transaction() {
+        let log = ReadyLog::new();
+        log.record(b'I');
+
+        log.go_blind();
+
+        assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
+    }
+
     /// 경계를 잃은 연결에서는 기다리지 않는다. 에러마다 상한을 기다리게 되기 때문이다.
     #[tokio::test(start_paused = true)]
     async fn blind_log_does_not_wait() {
@@ -621,6 +636,7 @@ mod tests {
         drop(server);
         let mut received = Vec::new();
         watched.read_to_end(&mut received).await.unwrap();
+        assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
 
         log.record_error();
         let start = std::time::Instant::now();
