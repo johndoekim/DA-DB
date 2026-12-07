@@ -452,7 +452,7 @@ impl MainView {
         }
     }
 
-    /// 지금 연결의 이름과 표시(연결할 때의 값). 확인 창 첫 줄에 쓴다.
+    /// 지금 연결의 이름과 표시(연결할 때의 값). 확인 창 첫 줄과, 연결을 바꿀 때 결과 패널의 알림에 쓴다.
     fn connected_label(&self, cx: &App) -> (String, ConnectionTag) {
         match self.panel.read(cx).status() {
             ConnectionStatus::Connected { name, tag, .. } => (name.clone(), *tag),
@@ -958,13 +958,19 @@ impl MainView {
         );
     }
 
-    /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다).
+    /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다). 이전 연결의 결과는 새 연결의
+    /// 것으로 보이지 않게 비운다. 연결에 실패해도 비운 채다.
     fn start_connect(
         &mut self,
         request: ConnectRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 세션을 버리기 전에 비운다. 버린 뒤에는 끊은 실행도 "취소됨"이 되어 알릴 것을 가릴 수 없다.
+        let (previous, _) = self.connected_label(cx);
+        self.results.update(cx, |results, cx| {
+            results.clear_for_new_connection(&previous, cx);
+        });
         self.disconnect(
             ConnectionStatus::Connecting {
                 name: request.label.name.clone(),
@@ -1418,6 +1424,7 @@ mod tests {
     mod file;
     mod ssh;
     mod ssh_form;
+    mod switch;
     mod workspace;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
@@ -4520,15 +4527,14 @@ mod tests {
 
         assert!(!path.exists());
         assert!(!part_path(&path).exists());
-        assert_eq!(
-            query_state(cx, &view),
-            QueryState::Cancelled {
-                received: CHUNK_ROWS
-            }
-        );
+        assert_eq!(query_state(cx, &view), QueryState::Idle);
+        assert_eq!(row_count(cx, &view), 0);
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+            Some(
+                "이전 연결(로컬 PG)의 실행을 취소했다 · \
+                 CSV 내보내기를 취소했다. 파일은 남기지 않았다"
+            )
         );
     }
 
@@ -5053,7 +5059,8 @@ mod tests {
         assert!(!cancel_button_shown(cx, handle));
     }
 
-    /// 실행 중에 다시 연결하면 이전 실행은 취소됨으로 끝나고 취소 버튼이 사라진다.
+    /// 실행 중에 다시 연결하면 이전 실행을 취소하고 결과를 비운다. 취소 버튼이 사라지고, 끊은 실행은 알림
+    /// 줄에 남는다. 취소는 세션을 버릴 때 한 번만 보낸다.
     #[gpui_kit::test]
     fn reconnect_while_running_ends_previous_run(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
@@ -5062,11 +5069,14 @@ mod tests {
         let status = connect_with(cx, handle, &view, &state, "pw");
 
         assert!(matches!(status, ConnectionStatus::Connected { .. }));
-        assert_eq!(
-            query_state(cx, &view),
-            QueryState::Cancelled { received: 0 }
-        );
+        assert_eq!(query_state(cx, &view), QueryState::Idle);
         assert!(!cancel_button_shown(cx, handle));
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("이전 연결(로컬 PG)의 실행을 취소했다")
+        );
+        settle(cx, |_| state.cancels.load(Ordering::SeqCst) > 0);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
     }
 
     /// 연결이 끊기면 상태 줄에 그 사실이 남는다(세션을 버린 뒤에도 덮이지 않는다).

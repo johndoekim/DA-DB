@@ -99,6 +99,45 @@ pub fn export_failed_text(reason: &str) -> String {
 /// 내보내기를 취소했거나(취소, 연결 끊김) 결과를 받지 못해 그만뒀을 때의 알림 문구.
 pub const EXPORT_CANCELLED_TEXT: &str = "CSV 내보내기를 취소했다. 파일은 남기지 않았다";
 
+/// 연결을 바꾸며 버린 일을 알리는 문구. `previous`는 이전 연결 이름, `state`와 `progress`는 바꾸기 직전의
+/// 실행 상태다. 알릴 것이 없으면 `None`.
+///
+/// 결과는 비우므로, 취소 버튼이 보이던 실행(서버 쿼리가 아직 돌던 실행)만 알린다. 여러 문장이면 앞 문장은
+/// 이미 커밋됐으므로 몇 번째에서 멈췄는지 남겨, 스크립트를 처음부터 다시 돌리지 않게 한다. 남은 행을 이어
+/// 받으며 쓰던 CSV는 다시 실행할 때처럼 그만두므로 그것도 알린다. 결과를 끝까지 받아 파일을 끝내는 중이면
+/// 쓰는 작업이 이미 끝 명령을 받아 파일을 끝까지 쓰므로 알리지 않는다.
+pub fn connection_switched_text(
+    previous: &str,
+    state: &QueryState,
+    progress: Progress,
+) -> Option<String> {
+    let cut = state.can_cancel().then(|| {
+        if progress.count <= 1 {
+            format!("이전 연결({previous})의 실행을 취소했다")
+        } else {
+            let ran = if progress.index > 0 {
+                format!("(앞 {}개는 실행됨)", progress.index)
+            } else {
+                String::new()
+            };
+            format!(
+                "이전 연결({previous})의 실행을 문장 {}/{}에서 취소했다{ran}",
+                progress.index + 1,
+                progress.count
+            )
+        }
+    });
+    // 남은 행을 이어 받으며 쓰는 중이면 취소 버튼도 보이므로 `cut`이 있다.
+    let export = matches!(state, QueryState::Exporting { .. });
+    cut.map(|cut| {
+        if export {
+            format!("{cut} · {EXPORT_CANCELLED_TEXT}")
+        } else {
+            cut
+        }
+    })
+}
+
 /// 저장 창이 떠 있는 동안 결과가 바뀌어 내보내지 않았을 때의 알림 문구.
 pub const RESULT_CHANGED_TEXT: &str = "결과가 바뀌어 CSV로 내보내지 않았다";
 
@@ -1618,5 +1657,123 @@ mod export_tests {
             export_failed_text("디스크가 가득 찼다"),
             "CSV를 쓰지 못했다: 디스크가 가득 찼다"
         );
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use dadb_core::CommandOutcome;
+
+    use super::{Progress, QueryState, RestRows, connection_switched_text};
+    use crate::session::RunId;
+
+    const RUN: RunId = RunId(7);
+    const NAME: &str = "로컬 PG";
+
+    fn text(state: &QueryState, progress: Progress) -> Option<String> {
+        connection_switched_text(NAME, state, progress)
+    }
+
+    fn script(index: usize) -> Progress {
+        Progress { index, count: 3 }
+    }
+
+    #[test]
+    fn cut_run_names_previous_connection() {
+        let cut = "이전 연결(로컬 PG)의 실행을 취소했다";
+        for state in [
+            QueryState::Running { run: RUN },
+            QueryState::Streaming {
+                run: RUN,
+                received: 1_000,
+                more: true,
+                fetching: false,
+            },
+            QueryState::Cancelling {
+                run: RUN,
+                received: 0,
+            },
+        ] {
+            assert_eq!(
+                text(&state, Progress::ONE).as_deref(),
+                Some(cut),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_script_tells_where_it_stopped() {
+        let running = QueryState::Running { run: RUN };
+        assert_eq!(
+            text(&running, script(1)).as_deref(),
+            Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했다(앞 1개는 실행됨)")
+        );
+        assert_eq!(
+            text(&running, script(0)).as_deref(),
+            Some("이전 연결(로컬 PG)의 실행을 문장 1/3에서 취소했다")
+        );
+    }
+
+    #[test]
+    fn cut_export_mentions_file() {
+        let exporting = QueryState::Exporting {
+            run: RUN,
+            received: 1_000,
+            written: 1_000,
+        };
+        assert_eq!(
+            text(&exporting, Progress::ONE).as_deref(),
+            Some(
+                "이전 연결(로컬 PG)의 실행을 취소했다 · \
+                 CSV 내보내기를 취소했다. 파일은 남기지 않았다"
+            )
+        );
+    }
+
+    #[test]
+    fn finished_results_need_no_notice() {
+        for state in [
+            QueryState::Idle,
+            QueryState::NotConnected,
+            // 행을 다 받았고 끝(`End`)만 기다린다. 취소할 서버 쿼리가 없다.
+            QueryState::Streaming {
+                run: RUN,
+                received: 10,
+                more: false,
+                fetching: false,
+            },
+            QueryState::Done { rows: 10 },
+            QueryState::CommandDone {
+                rows_affected: Some(1),
+                outcome: CommandOutcome::Done,
+            },
+            // 사용자가 이미 취소했다.
+            QueryState::Cancelled { received: 10 },
+            QueryState::Failed {
+                message: "오류".into(),
+                position: None,
+            },
+            QueryState::ReadOnlyBlocked,
+            QueryState::NothingToRun,
+            QueryState::IdleClosed { received: 1_000 },
+            // 결과를 끝까지 받았다. 쓰는 작업은 파일을 끝까지 쓴다.
+            QueryState::ExportFinishing {
+                received: 1_000,
+                written: 1_000,
+            },
+            QueryState::Exported {
+                shown: 1_000,
+                written: 2_000,
+                sorted: false,
+            },
+            QueryState::ExportFailed {
+                message: "디스크가 가득 찼다".into(),
+                received: 1_000,
+                rest: RestRows::Discarded,
+            },
+        ] {
+            assert_eq!(text(&state, script(2)), None, "{state:?}");
+        }
     }
 }

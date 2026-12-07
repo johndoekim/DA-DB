@@ -36,8 +36,9 @@ use crate::csv_export::{self, FromWriter, ToWriter, check_target, default_file_n
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed, NOTHING_TO_COPY_TEXT,
-    Progress, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, closed_export_text, copied_text,
-    dropped_text, earlier_tab_text, export_failed_text, partial_sort_text, tab_label,
+    Progress, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, closed_export_text,
+    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
+    partial_sort_text, tab_label,
 };
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
@@ -1090,13 +1091,7 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
-        self.abort_export();
-        self.generation += 1;
-        self.earlier.clear();
-        self.dropped = 0;
-        self.shown = ShownTab::Live;
-        self.notice = None;
-        self.menu = None;
+        self.forget_previous();
         self.labels = statements
             .iter()
             .enumerate()
@@ -1124,6 +1119,44 @@ impl ResultPanel {
             cx.notify();
         });
         self.start_ticker(cx);
+    }
+
+    /// 이전 결과에 묶인 것(이어 받으며 쓰던 내보내기, 앞 문장 탭, 알림, 우클릭 메뉴)을 버린다. 떠 있는 저장
+    /// 창은 `generation`이 바뀌어 이전 결과를 내보내지 않는다. 새로 실행할 때와 연결을 바꿀 때 쓴다.
+    fn forget_previous(&mut self) {
+        self.abort_export();
+        self.generation += 1;
+        self.earlier.clear();
+        self.dropped = 0;
+        self.shown = ShownTab::Live;
+        self.notice = None;
+        self.menu = None;
+    }
+
+    /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
+    /// 부른다(끊는 실행을 알아야 한다). 세션은 화면이 버리면서 취소하므로 여기서 취소를 보내지 않는다.
+    pub fn clear_for_new_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
+        let notice = {
+            let delegate = self.live.read(cx).delegate();
+            connection_switched_text(previous, &delegate.state, delegate.progress)
+        };
+        self.forget_previous();
+        self.labels.clear();
+        self.ticker = None;
+        self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.set_rows(ResultRows::new(Arc::from([])));
+            delegate.state = QueryState::Idle;
+            delegate.progress = Progress::ONE;
+            delegate.started = None;
+            delegate.took = None;
+            delegate.session = None;
+            table.scroll_to_row(0, cx);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.notice = notice.map(Into::into);
+        cx.notify();
     }
 
     /// 첫 응답을 기다리는 동안 1초마다 상태 줄을 다시 그린다. 응답이 오거나 실행이 끝나면 멈춘다.
