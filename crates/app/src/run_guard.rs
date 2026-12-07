@@ -84,12 +84,43 @@ pub fn running_write(
     access: AccessMode,
     running: Option<&str>,
 ) -> Option<String> {
-    if access == AccessMode::ReadOnly {
-        return None;
-    }
     running
-        .filter(|sql| !is_read_only_sql(sql, dialect))
+        .filter(|sql| is_write(dialect, access, sql))
         .map(statement_preview)
+}
+
+/// 쓰기일 수 있는 문장인지. 읽기 전용 연결에서는 쓰기가 없다. `SELECT f()`는 읽기로 본다(함수 안은 알 수 없다).
+fn is_write(dialect: SqlDialect, access: AccessMode, sql: &str) -> bool {
+    access == AccessMode::ReadWrite && !is_read_only_sql(sql, dialect)
+}
+
+/// 오래 열린 결과를 닫는 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleClose {
+    /// 취소를 보내고 결과가 끝날 때까지 받는다. 잃을 작업이 없다.
+    Cancel,
+    /// 취소하지 않고 남은 행을 끝까지 받아서 버린다.
+    Drain,
+}
+
+/// 오래 열린 결과를 닫는 방법. `transaction`은 그 결과를 받는 동안의 상태 칸 값(문장 앞의 상태)이다.
+///
+/// 트랜잭션 밖의 읽기만 취소한다.
+/// - 트랜잭션 안에서 취소하면 PostgreSQL 서버는 트랜잭션을 실패 상태로 만들어 커밋하지 않은 변경을 잃는다.
+/// - 트랜잭션 밖이어도 쓰기 결과(`DELETE … RETURNING`, `CALL`)는 문장이 끝나야 커밋된다. 취소하면 되돌리는
+///   서버(SQLite, MariaDB)가 있고, 사용자는 첫 묶음을 보고 실행됐다고 알고 있다.
+pub fn idle_close(
+    dialect: SqlDialect,
+    access: AccessMode,
+    sql: &str,
+    transaction: TransactionStatus,
+) -> IdleClose {
+    match transaction {
+        TransactionStatus::Idle if !is_write(dialect, access, sql) => IdleClose::Cancel,
+        TransactionStatus::Idle | TransactionStatus::InTransaction | TransactionStatus::Failed => {
+            IdleClose::Drain
+        }
+    }
 }
 
 /// 연결을 버리면(다른 연결로 연결, 다시 연결, 연결된 항목 삭제, 창 닫기) 잃는 작업.
@@ -174,10 +205,72 @@ mod tests {
     use dadb_core::TransactionStatus;
 
     use super::{
-        LosingWork, RiskLine, RunCheck, check_run, losing_work, risk_text, statement_preview,
+        IdleClose, LosingWork, RiskLine, RunCheck, check_run, idle_close, losing_work, risk_text,
+        statement_preview,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
+
+    #[test]
+    fn idle_read_outside_transaction_is_cancelled() {
+        for sql in [
+            "SELECT * FROM t",
+            "/* 앞 주석 */ SELECT 1",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+            "SHOW search_path",
+            "EXPLAIN SELECT 1",
+        ] {
+            assert_eq!(
+                idle_close(PG, AccessMode::ReadWrite, sql, TransactionStatus::Idle),
+                IdleClose::Cancel,
+                "{sql}"
+            );
+        }
+    }
+
+    /// 트랜잭션 밖이어도 쓰기 결과는 취소하지 않는다. 문장이 끝나야 커밋되고, 취소하면 되돌리는 서버가 있다.
+    #[test]
+    fn write_result_outside_transaction_is_drained() {
+        for (dialect, sql) in [
+            (PG, "DELETE FROM t RETURNING *"),
+            (PG, "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"),
+            (PG, "EXPLAIN ANALYZE DELETE FROM t"),
+            (SqlDialect::MySql, "CALL p()"),
+            (SqlDialect::Sqlite, "INSERT INTO t VALUES (1) RETURNING *"),
+        ] {
+            assert_eq!(
+                idle_close(dialect, AccessMode::ReadWrite, sql, TransactionStatus::Idle),
+                IdleClose::Drain,
+                "{sql}"
+            );
+        }
+    }
+
+    /// 트랜잭션 안이면 취소가 트랜잭션을 깨뜨릴 수 있다(PostgreSQL 서버). 읽기 전용 연결이어도 같다.
+    #[test]
+    fn open_transaction_is_drained() {
+        for access in [AccessMode::ReadWrite, AccessMode::ReadOnly] {
+            for transaction in [TransactionStatus::InTransaction, TransactionStatus::Failed] {
+                assert_eq!(
+                    idle_close(PG, access, "SELECT * FROM t", transaction),
+                    IdleClose::Drain,
+                    "{access:?} {transaction:?}"
+                );
+            }
+        }
+    }
+
+    /// 읽기 전용 연결은 쓸 수 없어 문장을 가리지 않는다.
+    #[test]
+    fn read_only_connection_cancels_any_statement_outside_transaction() {
+        for (dialect, sql) in [(SqlDialect::MySql, "CALL p()"), (PG, "SELECT f()")] {
+            assert_eq!(
+                idle_close(dialect, AccessMode::ReadOnly, sql, TransactionStatus::Idle),
+                IdleClose::Cancel,
+                "{sql}"
+            );
+        }
+    }
 
     /// 연결을 버리면 잃는 것: 실행 중인 쓰기와 커밋하지 않은 트랜잭션. 읽기 전용 연결은 잃을 쓰기가 없다.
     #[test]
