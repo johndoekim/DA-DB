@@ -48,7 +48,7 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [자식 세션에서 UI 확인 돌리기](manual/child_session.md) | guide | active | `mydocs/manual/child_session.md` | 2026-12-02 |
 | [기술 스택](tech/tech_stack.md) | decision | active | `mydocs/tech/tech_stack.md` | 2026-12-07 |
 | [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-12-07 |
-| [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-12-04 |
+| [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-12-07 |
 | [Phase 0 판정 (2026-11-22)](tech/phase0_verdict.md) | snapshot | active | `mydocs/tech/phase0_verdict.md` | 2026-11-23 |
 | [배경 조사 요약 (2026-11 기준)](tech/background_research.md) | snapshot | active | `mydocs/tech/background_research.md` | 2026-11-23 |
 | [DBeaver 대비 기능 차이 (2026-12 기준)](tech/dbeaver_gap.md) | snapshot | active | `mydocs/tech/dbeaver_gap.md` | 2026-12-04 |
