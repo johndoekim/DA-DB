@@ -29,21 +29,24 @@ async fn try_command(conn: &mut dyn Connection, sql: &str) -> Result<(), Option<
     }
 }
 
+/// 잠금을 기다리는 트랜잭션.
+const LOCK_WAIT: &str =
+    "SELECT trx_id FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'";
+
+/// `INNODB_TRX`를 다시 읽기까지 쉬는 시간. `InnoDB` 엔진은 이 표를 캐시에서 보여 주고, 마지막으로 읽은 지 0.1초가 지나지
+/// 않았으면 캐시를 새로 채우지 않는다. 그보다 자주 읽으면 잠금 대기가 생기기 전에 채운 캐시를 계속 보게 된다
+/// (MySQL 8.4·9.7, MariaDB 11.8·12.3에서 확인).
+const LOCK_WAIT_POLL: Duration = Duration::from_millis(200);
+
 /// 잠금을 기다리는 트랜잭션이 생길 때까지 관리자 연결로 본다.
 async fn wait_for_lock_wait(root: &mut dyn Connection) {
     let start = Instant::now();
-    while all_rows(
-        root,
-        "SELECT trx_id FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT'",
-    )
-    .await
-    .is_empty()
-    {
+    while all_rows(root, LOCK_WAIT).await.is_empty() {
         assert!(
             start.elapsed() < WAIT,
             "잠금을 기다리는 트랜잭션이 생겨야 한다"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(LOCK_WAIT_POLL).await;
     }
 }
 
@@ -78,6 +81,8 @@ async fn commit_after_deadlock(running: &Running) {
     command(a, "UPDATE dl SET v = 10 WHERE id = 1").await;
     command(b, "BEGIN").await;
     command(b, "UPDATE dl SET v = 20 WHERE id = 2").await;
+    // 관리자 연결이 a보다 먼저 서버에 닿는 경우(CI에서 생긴다)를 늘 만든다. 잠금 대기가 생기기 전에 읽어 둔다.
+    assert_eq!(all_rows(root, LOCK_WAIT).await, Vec::<Vec<Value>>::new());
     // a가 b의 행을 기다리는 것을 본 뒤 b가 a의 행을 잠근다. 서버가 한쪽을 골라 되돌린다.
     let (a_result, b_result) =
         tokio::join!(try_command(a, "UPDATE dl SET v = 11 WHERE id = 2"), async {
