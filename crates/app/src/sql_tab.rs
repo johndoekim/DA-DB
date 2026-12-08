@@ -1,0 +1,195 @@
+//! 에디터 탭 하나(#61): 글(에디터 또는 아직 열지 않은 글), 연결된 파일, 결과 패널.
+//!
+//! 탭 목록과 보존은 [`crate::sql_workspace::SqlWorkspace`]가 든다. 여기에는 탭 하나의 상태와 이름을 정하는
+//! 순수 함수를 둔다.
+
+use std::path::{Path, PathBuf};
+
+use dadb_config::TabId;
+use gpui_kit::{App, Entity, SharedString, Subscription};
+
+use crate::result_panel::ResultPanel;
+use crate::sql_editor::SqlEditor;
+use crate::sql_file::FileFormat;
+
+/// 파일에 연결되지 않은 탭 이름의 앞부분. 뒤에 번호가 붙는다(`새 SQL 1`).
+pub const UNTITLED: &str = "새 SQL";
+/// 바뀐 파일 표시.
+pub const MODIFIED_MARK: &str = " ●";
+
+/// 화면의 탭 하나를 가리키는 값. 앱이 도는 동안만 쓴다. 내용 파일 번호([`TabId`])는 열기로 새 내용을 넣으면
+/// 바뀌지만 이 값은 탭이 닫힐 때까지 같다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabKey(pub u64);
+
+/// 에디터 탭이 연결된 파일.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabFile {
+    /// 연결된 SQL 파일. 파일에 저장한 적이 없으면 `None`이다.
+    pub path: Option<PathBuf>,
+    /// 파일을 다시 쓸 때 지킬 줄바꿈과 BOM.
+    pub format: FileFormat,
+    /// 내용이 파일과 다르다. 파일이 없으면 `false`다.
+    pub modified: bool,
+}
+
+/// 탭의 글.
+pub enum TabBody {
+    /// 되살렸지만 아직 고르지 않은 탭. 처음 고를 때 에디터와 결과 패널을 만든다(콜드 스타트와 대기 메모리).
+    Waiting { text: String, cursor: usize },
+    /// 에디터와 결과 패널이 있는 탭.
+    Open {
+        editor: Entity<SqlEditor>,
+        results: Entity<ResultPanel>,
+        _subscriptions: Vec<Subscription>,
+    },
+}
+
+/// 탭 하나.
+pub struct SqlTab {
+    pub key: TabKey,
+    /// 내용 파일 번호(`tab-{id}.sql`). 새 내용을 넣으면 새 번호를 받는다.
+    pub id: TabId,
+    /// 파일에 연결되지 않은 탭의 이름 번호(`새 SQL {n}`). 파일 탭은 `None`이다.
+    pub number: Option<u32>,
+    pub body: TabBody,
+    pub file: TabFile,
+    /// 사용자가 글을 바꾼 횟수. 파일을 쓰는 사이에 바뀌었으면 쓴 뒤에도 바뀐 것으로 둔다.
+    pub edits: u64,
+    /// 글을 통째로 바꾼 횟수(열기). 파일을 쓰는 사이에 바뀌었으면 쓴 결과를 탭에 얹지 않는다.
+    pub replaced: u64,
+    /// 마지막 열기·저장 실패나 되살릴 때의 알림. 다음에 열기·저장이 성공하면 지운다.
+    pub file_error: Option<String>,
+    /// 내용 파일에 아직 쓰지 않은 글이 있다.
+    pub dirty: bool,
+}
+
+impl SqlTab {
+    /// 탭 줄과 묻는 창에 보일 이름.
+    pub fn label(&self) -> String {
+        tab_label(&self.file, self.number)
+    }
+
+    pub fn editor(&self) -> Option<&Entity<SqlEditor>> {
+        match &self.body {
+            TabBody::Open { editor, .. } => Some(editor),
+            TabBody::Waiting { .. } => None,
+        }
+    }
+
+    pub fn results(&self) -> Option<&Entity<ResultPanel>> {
+        match &self.body {
+            TabBody::Open { results, .. } => Some(results),
+            TabBody::Waiting { .. } => None,
+        }
+    }
+
+    /// 글 전체. 에디터가 있으면 에디터의 글이다(복사하지 않는 공유 문자열).
+    pub fn text(&self, cx: &App) -> SharedString {
+        match &self.body {
+            TabBody::Open { editor, .. } => editor.read(cx).text(cx),
+            TabBody::Waiting { text, .. } => SharedString::from(text.clone()),
+        }
+    }
+
+    /// 커서의 바이트 위치.
+    pub fn cursor(&self, cx: &App) -> usize {
+        match &self.body {
+            TabBody::Open { editor, .. } => editor.read(cx).cursor_offset(cx),
+            TabBody::Waiting { cursor, .. } => *cursor,
+        }
+    }
+
+    /// 글이 비었는지. 공백만 있으면 빈 글로 본다.
+    pub fn text_is_empty(&self, cx: &App) -> bool {
+        match &self.body {
+            TabBody::Open { editor, .. } => editor.read(cx).text(cx).trim().is_empty(),
+            TabBody::Waiting { text, .. } => text.trim().is_empty(),
+        }
+    }
+}
+
+/// 탭 이름: 파일 이름(바뀌었으면 끝에 ●), 파일이 없으면 `새 SQL {n}`.
+pub fn tab_label(file: &TabFile, number: Option<u32>) -> String {
+    match &file.path {
+        Some(path) if file.modified => format!("{}{MODIFIED_MARK}", file_name(path)),
+        Some(path) => file_name(path),
+        None => format!("{UNTITLED} {}", number.unwrap_or(1)),
+    }
+}
+
+/// 새 `새 SQL` 탭의 번호: 다른 탭이 쓰지 않는 가장 작은 수(1부터).
+pub fn next_number(used: impl IntoIterator<Item = u32>) -> u32 {
+    let mut used: Vec<u32> = used.into_iter().collect();
+    used.sort_unstable();
+    used.dedup();
+    let mut next = 1;
+    for number in used {
+        if number == next {
+            next += 1;
+        } else if number > next {
+            break;
+        }
+    }
+    next
+}
+
+/// 새 내용 파일 번호: 지금까지 본 번호(되살린 탭, 열린 탭, 지울 탭)보다 큰 수. 늘기만 해서, 내용과 목록을
+/// 쓰는 사이에 앱이 죽어도 옛 목록이 새 내용을 가리키지 않는다.
+pub fn next_tab_id(seen: impl IntoIterator<Item = TabId>) -> TabId {
+    TabId(
+        seen.into_iter()
+            .map(|id| id.0)
+            .max()
+            .map_or(1, |max| max.saturating_add(1)),
+    )
+}
+
+/// 경로의 파일 이름. 이름이 없는 경로(드라이브 루트 등)면 경로 전체다.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dadb_config::TabId;
+
+    use super::{TabFile, next_number, next_tab_id, tab_label};
+
+    fn file(path: &str, modified: bool) -> TabFile {
+        TabFile {
+            path: Some(PathBuf::from(path)),
+            modified,
+            ..TabFile::default()
+        }
+    }
+
+    #[test]
+    fn label_shows_file_name_mark_or_number() {
+        assert_eq!(tab_label(&file(r"C:\q\a.sql", false), None), "a.sql");
+        assert_eq!(tab_label(&file(r"C:\q\a.sql", true), Some(3)), "a.sql ●");
+        assert_eq!(tab_label(&TabFile::default(), Some(2)), "새 SQL 2");
+        assert_eq!(tab_label(&TabFile::default(), None), "새 SQL 1");
+    }
+
+    #[test]
+    fn next_number_fills_the_smallest_gap() {
+        assert_eq!(next_number([]), 1);
+        assert_eq!(next_number([1, 2, 3]), 4);
+        assert_eq!(next_number([2, 3]), 1);
+        assert_eq!(next_number([1, 3, 3, 4]), 2);
+        assert_eq!(next_number([5, 1, 2]), 3);
+    }
+
+    #[test]
+    fn next_tab_id_is_larger_than_any_seen() {
+        assert_eq!(next_tab_id([]), TabId(1));
+        assert_eq!(next_tab_id([TabId(3), TabId(9), TabId(2)]), TabId(10));
+        assert_eq!(next_tab_id([TabId(u32::MAX)]), TabId(u32::MAX));
+    }
+}

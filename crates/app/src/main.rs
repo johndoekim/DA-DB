@@ -35,6 +35,7 @@ mod scroll_probe;
 mod session;
 mod sql_editor;
 mod sql_file;
+mod sql_tab;
 mod sql_workspace;
 mod startup_probe;
 mod theme;

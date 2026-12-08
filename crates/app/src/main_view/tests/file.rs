@@ -31,6 +31,19 @@ fn window_title(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<Stri
     VisualTestContext::from_window(handle, cx).window_title()
 }
 
+/// 탭 줄의 이름들(순서대로).
+fn tab_labels(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
+    cx.update(|cx| {
+        view.read(cx)
+            .workspace
+            .read(cx)
+            .tab_views()
+            .into_iter()
+            .map(|tab| tab.label)
+            .collect()
+    })
+}
+
 /// 떠 있는 열기 창에서 `path`를 고른다.
 fn answer_open(cx: &mut TestAppContext, path: &Path) {
     let path = path.to_owned();
@@ -105,7 +118,7 @@ fn save_untitled_asks_for_path(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     let (handle, view) = open_fixture(cx, &fixture);
     type_sql(cx, handle, &view, "SELECT 1;");
-    assert_eq!(file_label(cx, handle).as_deref(), Some("저장하지 않은 SQL"));
+    assert_eq!(file_label(cx, handle).as_deref(), Some("새 SQL 1"));
 
     press(cx, handle, "ctrl-s");
 
@@ -135,25 +148,7 @@ fn save_as_keeps_line_endings_and_old_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn open_over_modified_file_asks(cx: &mut TestAppContext) {
-    let fixture = prepare(cx);
-    let (_files, path) = user_files();
-    let (handle, view) = open_fixture(cx, &fixture);
-    open_and_modify(cx, handle, &view, &path);
-
-    press(cx, handle, "ctrl-o");
-
-    assert!(exists(cx, handle, "unsaved-save"));
-    assert!(!cx.did_prompt_for_paths());
-    click(cx, handle, "unsaved-cancel");
-    let_settle(cx);
-    assert!(!exists(cx, handle, "unsaved-save"));
-    assert!(!cx.did_prompt_for_paths());
-    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
-}
-
-#[gpui_kit::test]
-fn discard_then_open_replaces_text(cx: &mut TestAppContext) {
+fn open_while_modified_opens_new_tab(cx: &mut TestAppContext) {
     let fixture = prepare(cx);
     let (files, path) = user_files();
     let other = files.path().join("b.sql");
@@ -161,36 +156,65 @@ fn discard_then_open_replaces_text(cx: &mut TestAppContext) {
     let (handle, view) = open_fixture(cx, &fixture);
     open_and_modify(cx, handle, &view, &path);
 
+    // 지금 글을 버리지 않으므로 묻지 않고 열기 창이 뜬다. 고른 파일은 새 탭에 열린다.
     press(cx, handle, "ctrl-o");
-    assert!(exists(cx, handle, "unsaved-discard"));
-    click(cx, handle, "unsaved-discard");
-    cx.run_until_parked();
-
+    assert!(!exists(cx, handle, "unsaved-save"));
     assert!(cx.did_prompt_for_paths());
     answer_open(cx, &other);
     settle(cx, |cx| editor_text(cx, &view) == "SELECT 'b';");
+
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "b.sql"]);
     assert_eq!(file_label(cx, handle).as_deref(), Some("b.sql"));
+    press(cx, handle, "ctrl-shift-tab");
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
 }
 
 #[gpui_kit::test]
-fn new_after_untitled_text_asks(cx: &mut TestAppContext) {
+fn open_already_open_file_selects_its_tab(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let other = files.path().join("b.sql");
+    std::fs::write(&other, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    // 빈 `새 SQL` 탭에서 열면 그 탭에 열린다.
+    open_and_modify(cx, handle, &view, &path);
+    open_file(cx, handle, &view, &other, "SELECT 'b';");
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "b.sql"]);
+
+    press(cx, handle, "ctrl-o");
+    answer_open(cx, &path);
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'changed';");
+
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "b.sql"]);
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+}
+
+#[gpui_kit::test]
+fn new_opens_tab_and_keeps_text(cx: &mut TestAppContext) {
     let fixture = prepare(cx);
     let (_files, path) = user_files();
     let (handle, view) = open_fixture(cx, &fixture);
-    open_file(cx, handle, &view, &path, "SELECT 1;\n");
-    // 열린 파일에서 새로 만든 뒤 글을 치면 파일 없는 글이다.
-    press(cx, handle, "ctrl-n");
-    assert_eq!(editor_text(cx, &view), "");
-    type_sql(cx, handle, &view, "SELECT 1;");
+    open_file(
+        cx,
+        handle,
+        &view,
+        &path,
+        "SELECT 1;
+",
+    );
+    type_sql(cx, handle, &view, "SELECT 2;");
 
     press(cx, handle, "ctrl-n");
 
-    assert!(exists(cx, handle, "unsaved-save"));
-    click(cx, handle, "unsaved-discard");
-    cx.run_until_parked();
+    assert!(!exists(cx, handle, "unsaved-save"));
     assert_eq!(editor_text(cx, &view), "");
-    assert_eq!(file_label(cx, handle).as_deref(), Some("저장하지 않은 SQL"));
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "새 SQL 1"]);
+    assert_eq!(file_label(cx, handle).as_deref(), Some("새 SQL 1"));
     assert_eq!(window_title(cx, handle).as_deref(), Some("DA-DB"));
+    press(cx, handle, "ctrl-t");
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "새 SQL 1", "새 SQL 2"]);
+    press(cx, handle, "ctrl-tab");
+    assert_eq!(editor_text(cx, &view), "SELECT 2;");
 }
 
 #[gpui_kit::test]
@@ -304,12 +328,12 @@ fn ctrl_n_in_connection_dialog_does_nothing(cx: &mut TestAppContext) {
     press(cx, handle, "ctrl-n");
 
     assert_eq!(editor_text(cx, &view), "SELECT 1;");
-    assert!(!exists(cx, handle, "unsaved-save"));
+    assert_eq!(tab_labels(cx, &view).len(), 1);
     // 대화상자를 닫으면 같은 키가 듣는다(대화상자 문맥이라 듣지 않았다는 것을 확인한다).
     press(cx, handle, "escape");
     settle(cx, |cx| !exists(cx, handle, "conn-form-save"));
     press(cx, handle, "ctrl-n");
-    assert!(exists(cx, handle, "unsaved-save"));
+    assert_eq!(tab_labels(cx, &view).len(), 2);
 }
 
 #[gpui_kit::test]

@@ -55,7 +55,7 @@ fn notice(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
 }
 
 fn is_locked(cx: &mut TestAppContext, view: &Entity<MainView>) -> bool {
-    cx.update(|cx| view.read(cx).editor.read(cx).is_locked())
+    cx.update(|cx| view.read(cx).editor(cx).read(cx).is_locked())
 }
 
 /// 저장 지연이 지나게 한다.
@@ -73,7 +73,7 @@ fn restores_saved_text_and_cursor(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 1;\nSELECT 2;");
     let (cursor, focused) = cx
         .update_window(handle, |_, window, cx| {
-            let editor = view.read(cx).editor.read(cx);
+            let editor = view.read(cx).editor(cx).read(cx);
             (editor.cursor(cx), editor.is_focused(window, cx))
         })
         .unwrap();
