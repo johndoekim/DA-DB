@@ -1,4 +1,5 @@
-//! 여러 연결 동시 사용(#62): 탭마다 연결, 연결마다의 실행, 끊기, 고른 탭을 따르는 표시, 창 닫기.
+//! 여러 연결 동시 사용(#62): 탭마다 연결, 연결마다의 실행, 끊기, 고른 탭을 따르는 표시, 창 닫기. P1 남은 일:
+//! 연결 요청은 연결마다(18-13), 늦은 묻는 창(18-14), 결과 메모리 상한(22-10).
 
 use std::sync::atomic::Ordering;
 
@@ -9,15 +10,18 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
     Fixture, add_marked_connection, button_label, click, connect_item, connected, connected_name,
-    connection_status, double_click, exists, let_settle, open_main_view, press, profiles,
-    query_state, request_close, run_sql, save_profile, settle, shown, start_sleep,
-    start_write_sleep, type_and_run, wait_gone, wait_shown, window_closed,
+    connection_status, double_click, exists, hold_io, let_settle, open_form, open_main_view, press,
+    profiles, query_state, request_close, row_count, run_sql, save_profile, scroll_live_to, settle,
+    shown, start_sleep, start_write_sleep, status_line, type_and_run, wait_gone, wait_shown,
+    window_closed,
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::fake_driver::FakeState;
+use crate::fake_result::FAKE_ROWS;
 use crate::live::LiveKey;
-use crate::main_view::MainView;
-use crate::query_state::QueryState;
+use crate::main_view::{MainView, PROMPT_BLOCKED_TEXT};
+use crate::query_state::{CHUNK_ROWS, QueryState};
+use crate::result_budget::{BUDGET_HELD_TEXT, ResultBudget};
 use crate::session::RunId;
 
 /// `로컬 PG`(목록 0)에 연결한 첫 탭과, `원격 PG`(목록 1)에 연결한 둘째 탭. 둘째 탭이 골라져 있다.
@@ -375,4 +379,92 @@ fn switching_tab_connection_cancels_its_run(cx: &mut TestAppContext) {
             ..
         })
     ));
+}
+
+/// 한 연결의 끊기는 그 연결의 요청만 버린다. 다른 연결의 키체인 읽기를 기다리는 동안 끊어도 그 연결은
+/// 연결된다(18-13).
+#[gpui_kit::test]
+fn pending_request_survives_other_disconnect(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    let local = saved(cx, &view, 0);
+    let release = hold_io(cx, &view);
+    double_click(cx, handle, 1);
+    let_settle(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("conn-item", 0usize), cx);
+        window.click("conn-disconnect", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| status_of(cx, &view, local).is_none());
+    release.send(()).unwrap();
+
+    settle(cx, |cx| {
+        connected_name(cx, &view).as_deref() == Some("원격 PG")
+    });
+}
+
+/// 키체인 읽기가 끝난 사이 다른 대화상자가 떴으면 그 위에 비밀번호 묻기 창을 띄우지 않는다. 그 연결을
+/// 실패로 두고 다시 연결하라고 보인다(18-14).
+#[gpui_kit::test]
+fn late_prompt_does_not_open_over_another_dialog(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    // 키체인에 비밀번호가 없어 읽은 뒤 묻는다.
+    save_profile(cx, &view, "키체인 PG", PasswordStorage::Keychain, None);
+    let release = hold_io(cx, &view);
+    double_click(cx, handle, 0);
+    let_settle(cx);
+    open_form(cx, handle, &view, "conn-new");
+    release.send(()).unwrap();
+
+    settle(cx, |cx| {
+        connection_status(cx, &view)
+            == ConnectionStatus::Failed {
+                message: PROMPT_BLOCKED_TEXT.to_owned(),
+            }
+    });
+    assert!(!exists(cx, handle, "conn-prompt-connect"));
+    assert!(exists(cx, handle, "conn-form-save"));
+    assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+}
+
+/// 결과 메모리 한도에 닿으면 다음 묶음을 요청하지 않고 알린다. 한도 아래로 내려가면 다음 요청에서 이어 받는다.
+/// 다시 실행하면 앞 결과의 몫을, 탭을 닫으면 그 탭의 몫을 셈에서 뺀다(22-10).
+#[gpui_kit::test]
+fn result_budget_holds_back_next_chunk(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    let budget = cx.update(ResultBudget::global);
+    budget.set_limit(1);
+    run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
+    let first = budget.used();
+    assert!(first > 0);
+
+    scroll_live_to(cx, handle, &view, 600);
+    let_settle(cx);
+    assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+    let status = status_line(cx, handle).unwrap_or_default();
+    assert!(status.ends_with(BUDGET_HELD_TEXT), "{status}");
+
+    budget.set_limit(usize::MAX);
+    scroll_live_to(cx, handle, &view, 700);
+    settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
+    assert!(budget.used() > first);
+    let status = status_line(cx, handle).unwrap_or_default();
+    assert!(!status.contains(BUDGET_HELD_TEXT), "{status}");
+
+    // 열린 결과(`fake …`는 쓰기로 분류된다)를 닫아 다시 실행이 확인 없이 가게 한다. 받은 행은 남는다.
+    click(cx, handle, "cancel-query");
+    settle(cx, |cx| !query_state(cx, &view).can_cancel());
+    run_sql(cx, handle, &view, "fake rows 5");
+    let five = budget.used();
+    assert!(0 < five && five < first, "{five} / {first}");
+
+    press(cx, handle, "ctrl-t");
+    run_sql(cx, handle, &view, "fake rows 5");
+    assert_eq!(budget.used(), 2 * five);
+    press(cx, handle, "ctrl-w");
+    wait_shown(cx, handle, "unsaved-discard");
+    click(cx, handle, "unsaved-discard");
+    settle(cx, |_| budget.used() == five);
 }

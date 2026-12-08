@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -124,6 +125,12 @@ const CLOSED_BY_OTHER_TAB_TEXT: &str =
     "다른 탭에서 실행해 열린 결과를 닫았다. 받은 행은 남는다(연결 하나를 탭들이 나눠 쓴다)";
 /// 연결이 없는 탭의 연결 선택 상자 문구.
 const NO_CONNECTION_TEXT: &str = "연결 없음";
+/// 비밀값을 얻는 사이 다른 대화상자가 떠 있어 묻는 창을 띄우지 않았을 때(18-14)의 연결 실패 문구.
+const PROMPT_BLOCKED_TEXT: &str =
+    "다른 창이 떠 있어 비밀번호를 묻지 못했다. 그 창을 닫고 다시 연결한다";
+/// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
+const HOST_KEY_BLOCKED_TEXT: &str =
+    "다른 창이 떠 있어 처음 보는 SSH 서버를 믿을지 묻지 못했다. 그 창을 닫고 다시 연결한다";
 
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
 fn busy_elsewhere_text(label: &str) -> String {
@@ -253,8 +260,9 @@ pub struct MainView {
     /// 마지막으로 준 실행 번호. 모든 연결에 걸쳐 늘기만 해서, 연결이 달라도 실행 번호가 겹치지 않는다. 늦게 온
     /// 세션 이벤트는 그 실행을 든 결과 패널로만 간다.
     runs: u64,
-    /// 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
-    pending: Option<Task<()>>,
+    /// 연결마다 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업(18-13). 같은 연결의 새 요청이 오거나
+    /// 그 연결을 끊거나 지우면 버려서 멈춘다. 다른 연결의 일로는 버리지 않는다.
+    pending: HashMap<LiveKey, Task<()>>,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
     /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
@@ -343,7 +351,7 @@ impl MainView {
             lives: Vec::new(),
             connects: 0,
             runs: 0,
-            pending: None,
+            pending: HashMap::new(),
             dialog_form: None,
             prompt: None,
             closing: false,
@@ -1373,8 +1381,9 @@ impl MainView {
         else {
             return;
         };
-        // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
-        self.pending = None;
+        // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
+        let key = LiveKey::Saved(id);
+        self.pending.remove(&key);
         let stored_in = |storage| {
             SecretKind::ALL
                 .into_iter()
@@ -1391,10 +1400,10 @@ impl MainView {
             return;
         }
         let read = self.store.read(cx).read_secrets(id, kept);
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        let job = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |view, window, cx| {
-                view.pending = None;
+                view.pending.remove(&key);
                 let mut found = Vec::new();
                 let mut missing: Vec<MissingSecret> = asked;
                 for (kind, result) in read {
@@ -1413,7 +1422,8 @@ impl MainView {
                 view.connect_or_ask(profile, driver, (found, missing), tab, window, cx);
             })
             .ok();
-        }));
+        });
+        self.pending.insert(key, job);
     }
 
     /// 비밀값이 모두 있으면 연결하고, 없는 것이 있으면 한 대화상자에서 묻는다. 연결을 누르면 그 값으로
@@ -1431,6 +1441,12 @@ impl MainView {
         if missing.is_empty() {
             let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
             self.start_connect(request, window, cx);
+            return;
+        }
+        // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
+        if window.has_active_dialog(cx) {
+            let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
+            self.request_blocked(&request, PROMPT_BLOCKED_TEXT, window, cx);
             return;
         }
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
@@ -1547,10 +1563,11 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let saved = self.store.read(cx).trust_host(key);
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        let live = request.key;
+        let job = cx.spawn_in(window, async move |this, cx| {
             let saved = saved.await;
             this.update_in(cx, |view, window, cx| {
-                view.pending = None;
+                view.pending.remove(&live);
                 match saved {
                     Ok(()) => view.start_connect(request, window, cx),
                     // 저장하지 못한 키로 연결하면 다음에 바뀐 것을 알 수 없다.
@@ -1560,7 +1577,8 @@ impl MainView {
                 }
             })
             .ok();
-        }));
+        });
+        self.pending.insert(live, job);
     }
 
     /// 연결 시도가 끝났다. 그사이 그 연결을 다시 맺기 시작했거나 끊었으면(`generation`이 다르다) 결과를
@@ -1585,6 +1603,8 @@ impl MainView {
             Err(ConnectError::Ssh(SshFailure::UnknownHostKey(host))) => Some(HostKey::clone(host)),
             _ => None,
         };
+        // 연결하는 사이 다른 대화상자가 떴으면 그 위에 호스트 키 창을 띄우지 않고 실패로 둔다(29-5).
+        let blocked = unknown_host.is_some() && window.has_active_dialog(cx);
         let (status, catalog) = match result {
             Ok(Opened {
                 session,
@@ -1621,6 +1641,12 @@ impl MainView {
                 };
                 (status, Some(model))
             }
+            Err(_) if blocked => (
+                ConnectionStatus::Failed {
+                    message: HOST_KEY_BLOCKED_TEXT.to_owned(),
+                },
+                None,
+            ),
             Err(err) => (
                 ConnectionStatus::Failed {
                     message: connect_error_text(&err),
@@ -1646,9 +1672,46 @@ impl MainView {
             let whole = std::iter::once(0..sql.len()).collect();
             self.run(tab, sql, whole, mode, cx);
         }
-        if let Some(host) = unknown_host {
+        if let Some(host) = unknown_host.filter(|_| !blocked) {
             Self::ask_host_key(host, request, window, cx);
         }
+    }
+
+    /// 묻는 창을 띄울 수 없어(다른 대화상자가 떠 있다) 연결 요청을 멈췄다(18-14). 그 연결이 열려 있으면(다시
+    /// 연결 요청) 세션은 그대로 두고 요청한 탭의 알림 줄에 알린다. 아니면 그 연결을 `message`로 실패시키고 요청한
+    /// 탭이 그 연결을 쓰게 해 아래 상태 줄에 보인다.
+    fn request_blocked(
+        &mut self,
+        request: &ConnectRequest,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.key;
+        if self.live(key).is_some_and(LiveConnection::is_open) {
+            if let Some(results) = request.tab.and_then(|tab| self.results_of(tab, cx)) {
+                let message = message.to_owned();
+                results.update(cx, |results, cx| results.set_notice(message, cx));
+            }
+            return;
+        }
+        if self.live(key).is_none() {
+            self.connects += 1;
+            self.lives.push(LiveConnection::new(
+                key,
+                request.label.clone(),
+                self.connects,
+            ));
+        }
+        let status = ConnectionStatus::Failed {
+            message: message.to_owned(),
+        };
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(key, status, cx));
+        if let Some(tab) = request.tab {
+            self.attach_tab(tab, Some(key), window, cx);
+        }
+        self.sync_tabs(cx);
     }
 
     fn on_session_event(
@@ -1754,8 +1817,6 @@ impl MainView {
     /// `key` 연결의 세션과 트리, 진행 중인 연결 시도를 버린다. 연결 행은 남는다(상태는 부르는 쪽이 정한다). 그
     /// 연결을 쓰는 탭의 결과 패널은 세션을 놓는다(실행 중에 머물지 않는다).
     fn drop_session(&mut self, key: LiveKey, cx: &mut Context<Self>) {
-        // 앞서 기다리던 연결 요청도 버린다(18-13은 3단계에서 연결마다로 나눈다).
-        self.pending = None;
         let Some(live) = self.live_mut(key) else {
             return;
         };
@@ -1784,8 +1845,10 @@ impl MainView {
             .update(cx, |panel, cx| panel.set_status(key, status, cx));
     }
 
-    /// `key` 연결을 끊고 목록에서 뺀다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없어진다.
+    /// `key` 연결을 끊고 목록에서 뺀다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없어진다. 그 연결을 기다리던
+    /// 연결 요청(비밀값 읽기, 호스트 키 저장)도 버린다. 다른 연결의 요청은 그대로다(18-13).
     fn remove_live(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        self.pending.remove(&key);
         if self.live(key).is_none() {
             return;
         }
@@ -2278,6 +2341,19 @@ mod tests {
     /// 연결 목록을 다 읽을 때까지 기다린다.
     fn wait_ready(cx: &mut TestAppContext, view: &Entity<MainView>) {
         settle(cx, |cx| store_state(cx, view) == StoreState::Ready);
+    }
+
+    /// 연결 목록·키체인·작업 공간 일을 하는 스레드를 붙잡는다. 돌려준 송신자로 보내면(또는 버리면) 놓는다.
+    /// 그동안 보낸 키체인 읽기는 기다린다.
+    fn hold_io(cx: &mut TestAppContext, view: &Entity<MainView>) -> std::sync::mpsc::Sender<()> {
+        let io = cx
+            .update(|cx| view.read(cx).workspace.read(cx).worker())
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(io.run(move || {
+            held.recv().ok();
+        }));
+        release
     }
 
     /// 보낸 파일·키체인 작업이 모두 끝날 때까지 기다린다.
@@ -6124,11 +6200,12 @@ mod tests {
         }
     }
 
-    /// 키체인 읽기를 기다리는 동안 다른 연결을 누르면 나중 것만 연결한다.
+    /// 키체인 읽기를 기다리는 동안 다른 연결을 누르면 둘 다 연결하고(연결 요청은 연결마다다, 18-13), 고른
+    /// 탭은 나중에 누른 연결을 쓴다(읽기는 누른 차례로 끝난다).
     #[gpui_kit::test]
     fn later_connect_request_wins(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = open_main_view(cx);
-        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        let a = save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
         let b = save_profile(cx, &view, "B", PasswordStorage::Keychain, Some("pw-b"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -6136,7 +6213,19 @@ mod tests {
             window.double_click(("conn-item", 1usize), cx);
         })
         .unwrap();
-        wait_connected(cx, &view);
+        settle(cx, |cx| {
+            connected_name(cx, &view).as_deref() == Some("B")
+                && matches!(
+                    cx.update(|cx| {
+                        view.read(cx)
+                            .panel
+                            .read(cx)
+                            .status_of(LiveKey::Saved(a))
+                            .cloned()
+                    }),
+                    Some(ConnectionStatus::Connected { .. })
+                )
+        });
         let_settle(cx);
 
         assert_eq!(
@@ -6154,8 +6243,8 @@ mod tests {
             cx.update(|cx| view.read(cx).panel.read(cx).active()),
             Some(b)
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
-        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
+        // 연결마다 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 4);
     }
 
     /// 이미 연결된 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지
@@ -6185,13 +6274,22 @@ mod tests {
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
-    /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 누르면 앞 요청은 버린다. 묻는 동안 앞 연결이
-    /// 뒤에서 연결되면 상태 표시와 실제 세션이 어긋난다.
+    /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 눌러도 앞 요청은 버리지 않는다(연결 요청은
+    /// 연결마다다, 18-13). 앞 연결은 묻는 동안 제 연결로 맺어지고, 답하면 고른 탭은 뒤 연결을 쓴다.
     #[gpui_kit::test]
-    fn prompt_request_drops_pending_keychain_read(cx: &mut TestAppContext) {
+    fn prompt_request_keeps_other_pending_request(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = open_main_view(cx);
-        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        let a = save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
         save_profile(cx, &view, "B", PasswordStorage::Ask, None);
+        let status_of_a = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .panel
+                    .read(cx)
+                    .status_of(LiveKey::Saved(a))
+                    .cloned()
+            })
+        };
 
         cx.update_window(handle, |_, window, cx| {
             window.double_click(("conn-item", 0usize), cx);
@@ -6199,12 +6297,18 @@ mod tests {
         })
         .unwrap();
         wait_prompt(cx, handle);
-        let_settle(cx);
-
-        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
-        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+        settle(cx, |cx| {
+            matches!(status_of_a(cx), Some(ConnectionStatus::Connected { .. }))
+        });
+        assert!(exists(cx, handle, "conn-prompt-connect"));
         answer_prompt(cx, handle, &view, "pw-b");
-        wait_connected(cx, &view);
+        settle(cx, |cx| connected_name(cx, &view).as_deref() == Some("B"));
+
+        assert!(matches!(
+            status_of_a(cx),
+            Some(ConnectionStatus::Connected { .. })
+        ));
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 4);
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {

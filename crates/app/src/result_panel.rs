@@ -40,6 +40,7 @@ use crate::query_state::{
     connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
     partial_sort_text, tab_label,
 };
+use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
 
@@ -122,6 +123,9 @@ pub struct ResultTableDelegate {
     /// 이 결과의 남은 행을 CSV로 이어 받아 파일에 썼다(쓰는 중 포함). 그 뒤에 오는 행은 표에 붙이지
     /// 않는다. 붙이면 파일로 간 행만큼 표가 빈다.
     rows_to_file: bool,
+    /// 받은 묶음이 결과 메모리 셈(22-10)에 더한 몫. 마지막 문장의 결과 표만 든다(앞 문장 탭은 첫 묶음 하나라 세지
+    /// 않는다).
+    share: Option<BudgetShare>,
 }
 
 impl ResultTableDelegate {
@@ -145,6 +149,7 @@ impl ResultTableDelegate {
             session: None,
             mode: FetchMode::OnScroll,
             rows_to_file: false,
+            share: None,
         }
     }
 
@@ -167,6 +172,9 @@ impl ResultTableDelegate {
         self.col_order = (0..rows.columns().len()).collect();
         self.forget_sort();
         self.rows = rows;
+        if let Some(share) = &mut self.share {
+            share.clear();
+        }
         self.rows_to_file = false;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
@@ -377,6 +385,12 @@ impl ResultTableDelegate {
         self.converted_cells = 0;
     }
 
+    /// 더 받을 행이 있는데 결과 메모리 한도(22-10)에 닿아 받지 않는다. 다른 결과가 메모리를 놓으면 다음 요청에서
+    /// 이어 받는다.
+    fn budget_held(&self) -> bool {
+        self.state.wants_more() && self.share.as_ref().is_some_and(BudgetShare::exhausted)
+    }
+
     /// 첫 응답을 기다리는 중인지. 이 동안 상태 줄이 기다린 시간을 센다.
     fn waiting(&self) -> bool {
         self.took.is_none()
@@ -386,9 +400,9 @@ impl ResultTableDelegate {
             )
     }
 
-    /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없으면 아무 일도 하지 않는다.
+    /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없거나 결과 메모리 한도에 닿았으면 아무 일도 하지 않는다.
     fn request_more(&mut self) {
-        if !self.state.wants_more() {
+        if !self.state.wants_more() || self.budget_held() {
             return;
         }
         if let (Some(session), Some(run)) = (self.session.as_ref(), self.state.active_run()) {
@@ -554,9 +568,13 @@ impl TableDelegate for ResultTableDelegate {
         cell
     }
 
-    /// 정렬한 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리기 때문이다.
+    /// 정렬한 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리기 때문이다. 결과 메모리
+    /// 한도에 닿은 동안에도 더 받지 않는다(표가 그릴 때마다 `load_more`를 다시 부르지 않게 여기서 막는다).
     fn has_more(&self, _: &App) -> bool {
-        self.mode == FetchMode::OnScroll && self.sort.is_none() && self.state.wants_more()
+        self.mode == FetchMode::OnScroll
+            && self.sort.is_none()
+            && self.state.wants_more()
+            && !self.budget_held()
     }
 
     fn load_more_threshold(&self) -> usize {
@@ -749,6 +767,11 @@ impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         let (live, subscriptions) = new_table(window, cx);
+        // 마지막 문장의 결과 표가 받는 묶음을 앱 전체의 결과 메모리 셈에 더한다(22-10).
+        let budget = ResultBudget::global(cx);
+        live.update(cx, |table, _| {
+            table.delegate_mut().share = Some(BudgetShare::new(budget));
+        });
         Self {
             live,
             earlier: Vec::new(),
@@ -1336,6 +1359,7 @@ impl ResultPanel {
                 }
                 SessionEvent::Chunk { chunk, .. } if receiving => {
                     delegate.last_chunk_rows = chunk.row_count();
+                    let bytes = chunk.approx_bytes();
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {
@@ -1343,6 +1367,9 @@ impl ResultPanel {
                             position: None,
                         };
                     } else {
+                        if let Some(share) = &mut delegate.share {
+                            share.add(bytes);
+                        }
                         // 정렬하기 전에 요청해 둔 묶음이 정렬한 뒤에 오면 붙이고 다시 정렬한다.
                         delegate.resort(cx);
                         if delegate.mode == FetchMode::All {
@@ -1507,6 +1534,10 @@ impl ResultPanel {
                 .status_text(delegate.rows.columns().len(), delegate.progress, elapsed);
         if let Some(dropped) = dropped_text(self.dropped) {
             status.push_str(&dropped);
+        }
+        if delegate.budget_held() {
+            status.push_str(" · ");
+            status.push_str(BUDGET_HELD_TEXT);
         }
         status
     }
