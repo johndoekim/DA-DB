@@ -61,9 +61,23 @@ impl CancelGate {
     /// 다시 보낸다(문장이 시작되기 직전에 닿은 취소는 서버가 버린다).
     pub(crate) fn cancel(self: &Arc<Self>, run: RunId) {
         let mut state = self.lock();
+        self.cancel_locked(&mut state, run);
+    }
+
+    /// `run`을 아직 취소하지 않았으면 [`Self::cancel`]처럼 취소한다. 화면이 이미 취소한 실행의 결과를 세션이
+    /// 닫기 규칙으로 닫을 때 취소 요청을 두 번 보내지 않는다(#63).
+    pub(crate) fn cancel_once(self: &Arc<Self>, run: RunId) {
+        let mut state = self.lock();
+        if state.cancelled_upto.is_some_and(|upto| run <= upto) {
+            return;
+        }
+        self.cancel_locked(&mut state, run);
+    }
+
+    fn cancel_locked(self: &Arc<Self>, state: &mut GateState, run: RunId) {
         state.cancelled_upto = Some(state.cancelled_upto.map_or(run, |upto| upto.max(run)));
         if state.executing == Some(run) {
-            self.send(&mut state);
+            self.send(state);
         }
     }
 
@@ -268,6 +282,26 @@ mod tests {
 
         settle_cancels(&recorder, 1).await;
         assert_eq!(recorder.cancels(), 1);
+    }
+
+    /// 이미 취소한 실행은 `cancel_once`가 다시 보내지 않는다. 취소하지 않은 실행이면 보낸다(#63).
+    #[tokio::test]
+    async fn cancel_once_skips_cancelled_run() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+
+        gate.cancel_once(R1);
+        gate.cancel_once(R1);
+        settle_cancels(&recorder, 1).await;
+        gate.end();
+        assert_eq!(gate.begin(R2, WAIT).await, Begin::Go);
+        gate.cancel(R2);
+        gate.cancel_once(R2);
+        settle_cancels(&recorder, 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(recorder.cancels(), 2);
     }
 
     #[tokio::test]

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, SshConfig,
-    Target, TargetKind, TlsMode,
+    AccessMode, CommitMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth,
+    SshConfig, Target, TargetKind, TlsMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +172,8 @@ pub struct ConnectionProfile {
     pub access: AccessMode,
     /// 연결 표시.
     pub tag: ConnectionTag,
+    /// 커밋 방식(#63, 형식 6). 연결할 때의 처음 값이고, 연결한 동안 화면에서 바꿀 수 있다(저장하지 않는다).
+    pub commit: CommitMode,
 }
 
 /// 저장된 연결 대상의 두 모양. core [`Target`]과 같고, 비밀번호 대신 비밀번호를 두는 곳을 든다.
@@ -318,7 +320,7 @@ impl ConnectionProfile {
             target,
             access: self.access,
             purpose: dadb_core::ConnectionPurpose::Editor,
-            commit: dadb_core::CommitMode::Auto,
+            commit: self.commit,
         }
     }
 }
@@ -350,6 +352,8 @@ pub struct ProfileInput {
     pub access: AccessMode,
     /// 연결 표시.
     pub tag: ConnectionTag,
+    /// 커밋 방식(#63).
+    pub commit: CommitMode,
     /// SSH 터널 칸. 네트워크 모양에서만 쓴다.
     pub ssh: SshInput,
 }
@@ -455,6 +459,7 @@ pub fn build_profile(
         target,
         access: input.access,
         tag: input.tag,
+        commit: input.commit,
     };
     if profile.name.is_empty() {
         profile.name = profile.target();
@@ -641,6 +646,7 @@ mod tests {
             path: String::new(),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
             ssh: SshInput::off(),
         }
     }

@@ -13,7 +13,7 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
     ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedSecrets, build_profile, secret_changes,
 };
-use dadb_core::{AccessMode, Password, TargetForm, TargetKind, TlsMode};
+use dadb_core::{AccessMode, CommitMode, Password, TargetForm, TargetKind, TlsMode};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -52,6 +52,8 @@ const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
 const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
 const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인다";
 const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
+const MANUAL_COMMIT_HELP: &str =
+    "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남는다. 연결한 동안 에디터 위에서 바꿀 수 있다";
 
 /// 이름 목록에서 하나를 고르는 상자의 상태. TLS 모드는 [`TlsKind::ALL`]의 이름, DB는 드라이버 이름이다.
 type NameSelect = SelectState<SearchableVec<&'static str>>;
@@ -138,6 +140,8 @@ pub struct ConnectionForm {
     access: AccessMode,
     /// 연결 표시. 편집이면 프로필의 값, 새 연결이면 표시 없음이다.
     tag: ConnectionTag,
+    /// 커밋 방식(#63). 운영 DB를 켜면 수동이 된다.
+    commit: CommitMode,
     /// SSH 터널 탭.
     ssh: Entity<SshForm>,
     /// 네트워크 DB에서 보이는 탭.
@@ -255,6 +259,7 @@ impl ConnectionForm {
             path: input(&path, false, None, window, cx),
             access: profile.map_or(AccessMode::ReadWrite, |p| p.access),
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
+            commit: profile.map_or(CommitMode::Auto, |p| p.commit),
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
@@ -285,6 +290,7 @@ impl ConnectionForm {
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
+            commit: self.commit,
             ssh: self.ssh.read(cx).input(cx),
         }
     }
@@ -457,12 +463,13 @@ impl ConnectionForm {
             .update(cx, |state, cx| state.set_disabled(disabled, cx));
     }
 
-    /// "운영 DB"를 켜거나 끈다. 켜면 읽기 전용도 켠다(사용자가 다시 끌 수 있다). 끄면 읽기 전용은 그대로
+    /// "운영 DB"를 켜거나 끈다. 켜면 읽기 전용과 수동 커밋도 켠다(사용자가 다시 끌 수 있다). 끄면 둘 다 그대로
     /// 둔다. 안전한 쪽이다.
     pub fn set_production(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
         if on {
             self.tag = ConnectionTag::Production;
             self.access = AccessMode::ReadOnly;
+            self.commit = CommitMode::Manual;
         } else {
             self.tag = ConnectionTag::Untagged;
         }
@@ -482,6 +489,21 @@ impl ConnectionForm {
     #[cfg(test)]
     pub fn read_only_checked(&self) -> bool {
         self.access == AccessMode::ReadOnly
+    }
+
+    /// "수동 커밋"을 켜거나 끈다(#63).
+    pub fn set_manual_commit(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit = if on {
+            CommitMode::Manual
+        } else {
+            CommitMode::Auto
+        };
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn manual_commit_checked(&self) -> bool {
+        self.commit == CommitMode::Manual
     }
 
     /// 고른 TLS 모드를 적용한다. 검증 모드에서만 CA 파일 칸을 쓸 수 있다.
@@ -709,7 +731,7 @@ fn wide_field(
 }
 
 impl ConnectionForm {
-    /// "운영 DB"와 "읽기 전용" 체크 상자와 설명.
+    /// "운영 DB", "읽기 전용", "수동 커밋" 체크 상자와 설명.
     fn render_marks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let production = Checkbox::new("conn-form-production")
@@ -724,6 +746,12 @@ impl ConnectionForm {
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_read_only(*checked, window, cx);
             }));
+        let manual_commit = Checkbox::new("conn-form-manual-commit")
+            .label("수동 커밋")
+            .checked(self.commit == CommitMode::Manual)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_manual_commit(*checked, window, cx);
+            }));
         v_flex()
             .gap_1()
             .pl(INDENT)
@@ -731,6 +759,8 @@ impl ConnectionForm {
             .child(Label::new(PRODUCTION_HELP).text_xs().text_color(muted))
             .child(read_only)
             .child(Label::new(READ_ONLY_HELP).text_xs().text_color(muted))
+            .child(manual_commit)
+            .child(Label::new(MANUAL_COMMIT_HELP).text_xs().text_color(muted))
     }
 }
 

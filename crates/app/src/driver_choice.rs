@@ -113,6 +113,7 @@ mod tests {
             }),
             access,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 

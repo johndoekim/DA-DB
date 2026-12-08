@@ -7,10 +7,15 @@ use std::time::Duration;
 
 use dadb_core::{ChunkLimit, CommandOutcome, FixedOffset, QueryError, SshFailure, Value};
 
+use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
 
 /// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
 pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
+
+/// 앞 결과를 취소하지 않고 남은 행을 받아서 버린 뒤 실행할 때의 알림 줄(#63, 22-1·54-1). 큰 결과면 기다리는 까닭이다.
+pub const QUEUED_TEXT: &str =
+    "앞 결과의 남은 행을 받아서 버린 뒤 실행한다(취소하면 쓰기나 트랜잭션을 잃는다)";
 
 /// 탭을 주는 앞 문장 결과의 최대 수. 앞 결과 19개와 마지막 결과 하나로 탭 20개다(수행계획서 3.6절).
 /// 앞 탭은 묶음 하나(최대 4 MB)를 들고 있어 최악 80 MB다.
@@ -111,17 +116,29 @@ pub fn connection_switched_text(
     state: &QueryState,
     progress: Progress,
 ) -> Option<String> {
+    // 실행 중이면 취소한다. 더 받을 행이 남은 결과는 닫기만 한다. 취소할지는 세션이 열린 결과 닫기 규칙으로 정한다
+    // (#63).
+    let busy = state.is_busy();
     let cut = state.can_cancel().then(|| {
         if progress.count <= 1 {
-            format!("이전 연결({previous})의 실행을 취소했다")
+            if busy {
+                format!("이전 연결({previous})의 실행을 취소했다")
+            } else {
+                format!("이전 연결({previous})의 열린 결과를 닫았다")
+            }
         } else {
             let ran = if progress.index > 0 {
                 format!("(앞 {}개는 실행됨)", progress.index)
             } else {
                 String::new()
             };
+            let stopped = if busy {
+                "취소했다"
+            } else {
+                "멈추고 결과를 닫았다"
+            };
             format!(
-                "이전 연결({previous})의 실행을 문장 {}/{}에서 취소했다{ran}",
+                "이전 연결({previous})의 실행을 문장 {}/{}에서 {stopped}{ran}",
                 progress.index + 1,
                 progress.count
             )
@@ -278,8 +295,11 @@ pub enum QueryState {
     ReadOnlyBlocked,
     /// 커서나 선택 영역에 실행할 문장이 없었다(빈 에디터, 주석만).
     NothingToRun,
-    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 받은 행은 표에 남는다.
-    IdleClosed { received: usize },
+    /// 더 받을 행이 남은 결과를 오래 더 받지 않아 닫았다. 받은 행은 표에 남는다. `how`는 닫은 방법이다(54-2).
+    IdleClosed { received: usize, how: CloseHow },
+    /// 같은 연결의 다른 탭이 실행해 더 받을 행이 남은 결과를 닫았다(#61). 받은 행은 표에 남는다. 취소할지는 세션이
+    /// 열린 결과 닫기 규칙으로 정했다(#63).
+    Closed { received: usize },
     /// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는다. 이어 받은 행은 표에 붙이지 않으므로 `received`는
     /// 표의 행 수 그대로다. `written`은 파일에 쓴 행 수다.
     Exporting {
@@ -308,8 +328,9 @@ pub enum QueryState {
 /// 이어 받으며 내보내다 쓰지 못했을 때 결과에 남은 행.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestRows {
-    /// 결과를 취소하지 않고 닫았다. 남은 행은 세션이 받아서 버린다.
-    Discarded,
+    /// 결과를 닫았다. 취소할지는 세션이 열린 결과 닫기 규칙으로 정한다(#63): 트랜잭션 밖의 읽기는 취소하고, 쓰기나
+    /// PostgreSQL 트랜잭션 안의 결과는 남은 행을 받아서 버린다.
+    Closed,
     /// 결과를 끝까지 받은 뒤(파일을 끝내다) 실패했다. 남은 행이 없다.
     AllReceived,
 }
@@ -331,6 +352,7 @@ impl QueryState {
             | Self::ReadOnlyBlocked
             | Self::NothingToRun
             | Self::IdleClosed { .. }
+            | Self::Closed { .. }
             | Self::ExportFinishing { .. }
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => None,
@@ -403,7 +425,7 @@ impl QueryState {
             Self::Exporting { received, .. } => Self::ExportFailed {
                 message,
                 received,
-                rest: RestRows::Discarded,
+                rest: RestRows::Closed,
             },
             Self::ExportFinishing { received, .. } => Self::ExportFailed {
                 message,
@@ -449,8 +471,11 @@ impl QueryState {
             // 내보내는 중에는 다음 묶음을 곧바로 요청하므로 닫힐 일이 없지만, 닫혔으면 더 오지 않는다.
             (
                 Self::Streaming { received, .. } | Self::Exporting { received, .. },
-                SessionEvent::IdleClosed { .. },
-            ) => Self::IdleClosed { received },
+                SessionEvent::IdleClosed { how, .. },
+            ) => Self::IdleClosed {
+                received,
+                how: *how,
+            },
             (
                 Self::Cancelling { received, .. },
                 SessionEvent::Closed { .. }
@@ -522,6 +547,7 @@ impl QueryState {
             | Self::ReadOnlyBlocked
             | Self::NothingToRun
             | Self::IdleClosed { .. }
+            | Self::Closed { .. }
             | Self::ExportFinishing { .. }
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => false,
@@ -544,6 +570,7 @@ impl QueryState {
             | Self::ReadOnlyBlocked
             | Self::NothingToRun
             | Self::IdleClosed { .. }
+            | Self::Closed { .. }
             | Self::ExportFinishing { .. }
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => false,
@@ -675,10 +702,23 @@ impl QueryState {
                 "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫는다)",
                 with_commas(*received)
             ),
-            Self::IdleClosed { received } => format!(
-                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 닫았다({}행만 보인다)",
+            Self::IdleClosed {
+                received,
+                how: CloseHow::Cancel,
+            } => format!(
+                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 취소하고 닫았다({}행만 보인다)",
                 with_commas(*received)
             ),
+            Self::IdleClosed {
+                received,
+                how: CloseHow::Drain,
+            } => format!(
+                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 닫았다. 쓰기나 트랜잭션을 잃지 않게 취소하지 않고 남은 행을 받아서 버린다({}행만 보인다)",
+                with_commas(*received)
+            ),
+            Self::Closed { received } => {
+                format!("결과를 닫았다({}행만 보인다)", with_commas(*received))
+            }
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
                 outcome: CommandOutcome::CommitRolledBack,
@@ -723,9 +763,9 @@ impl QueryState {
             }
             Self::ExportFailed {
                 message,
-                rest: RestRows::Discarded,
+                rest: RestRows::Closed,
                 ..
-            } => format!("CSV를 쓰지 못했다: {message}. 남은 행은 받아서 버린다"),
+            } => format!("CSV를 쓰지 못했다: {message}. 결과를 닫았다"),
             Self::ExportFailed {
                 message,
                 rest: RestRows::AllReceived,
@@ -824,6 +864,7 @@ mod tests {
     };
 
     use super::{QueryState, line_col, query_error_text, with_commas};
+    use crate::run_guard::CloseHow;
     use crate::session::{RunId, SessionEvent};
 
     use dadb_core::ClientCopy;
@@ -1092,16 +1133,38 @@ mod tests {
             "문장 2/5 실행 중… 3초"
         );
         assert_eq!(
-            QueryState::IdleClosed { received: 1_000 }.status_text(20, ONE, took),
-            "5분 동안 더 받지 않아 결과를 닫았다(1,000행만 보인다)"
+            QueryState::IdleClosed {
+                received: 1_000,
+                how: CloseHow::Cancel
+            }
+            .status_text(20, ONE, took),
+            "5분 동안 더 받지 않아 결과를 취소하고 닫았다(1,000행만 보인다)"
+        );
+        // 취소하지 않고 받아서 버린 까닭을 알린다(54-2).
+        assert_eq!(
+            QueryState::IdleClosed {
+                received: 1_000,
+                how: CloseHow::Drain
+            }
+            .status_text(20, ONE, took),
+            "5분 동안 더 받지 않아 결과를 닫았다. 쓰기나 트랜잭션을 잃지 않게 취소하지 않고 남은 행을 받아서 버린다(1,000행만 보인다)"
         );
     }
 
     #[test]
     fn idle_close_ends_streaming() {
-        let closed = streaming(1_000).on_event(&SessionEvent::IdleClosed { run: RUN });
+        let closed = streaming(1_000).on_event(&SessionEvent::IdleClosed {
+            run: RUN,
+            how: CloseHow::Drain,
+        });
 
-        assert_eq!(closed, QueryState::IdleClosed { received: 1_000 });
+        assert_eq!(
+            closed,
+            QueryState::IdleClosed {
+                received: 1_000,
+                how: CloseHow::Drain
+            }
+        );
         assert_eq!(closed.active_run(), None);
         assert!(!closed.can_cancel());
     }
@@ -1454,6 +1517,7 @@ mod export_tests {
     use dadb_core::{QueryError, ResultChunk, Value};
 
     use super::{Elapsed, Progress, QueryState, RestRows, closed_export_text, export_failed_text};
+    use crate::run_guard::CloseHow;
     use crate::session::{RunId, SessionEvent};
 
     const RUN: RunId = RunId(7);
@@ -1525,8 +1589,14 @@ mod export_tests {
             QueryState::Cancelled { received: 1_000 }
         );
         assert_eq!(
-            exporting().on_event(&SessionEvent::IdleClosed { run: RUN }),
-            QueryState::IdleClosed { received: 1_000 }
+            exporting().on_event(&SessionEvent::IdleClosed {
+                run: RUN,
+                how: CloseHow::Drain,
+            }),
+            QueryState::IdleClosed {
+                received: 1_000,
+                how: CloseHow::Drain
+            }
         );
     }
 
@@ -1555,7 +1625,7 @@ mod export_tests {
             QueryState::ExportFailed {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
-                rest: RestRows::Discarded,
+                rest: RestRows::Closed,
             }
         );
         // 내보내는 중이 아니면(취소한 뒤 늦게 온 진행) 바꾸지 않는다.
@@ -1597,10 +1667,10 @@ mod export_tests {
             QueryState::ExportFailed {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
-                rest: RestRows::Discarded,
+                rest: RestRows::Closed,
             }
             .status_text(20, one, unknown),
-            "CSV를 쓰지 못했다: 디스크가 가득 찼다. 남은 행은 받아서 버린다"
+            "CSV를 쓰지 못했다: 디스크가 가득 찼다. 결과를 닫았다"
         );
         // 여러 문장이면 앞에 문장 수를, 첫 응답까지 걸린 시간은 뒤에 붙인다(받는 중과 같다).
         assert_eq!(
@@ -1687,6 +1757,7 @@ mod switch_tests {
     use dadb_core::CommandOutcome;
 
     use super::{Progress, QueryState, RestRows, connection_switched_text};
+    use crate::run_guard::CloseHow;
     use crate::session::RunId;
 
     const RUN: RunId = RunId(7);
@@ -1705,12 +1776,6 @@ mod switch_tests {
         let cut = "이전 연결(로컬 PG)의 실행을 취소했다";
         for state in [
             QueryState::Running { run: RUN },
-            QueryState::Streaming {
-                run: RUN,
-                received: 1_000,
-                more: true,
-                fetching: false,
-            },
             QueryState::Cancelling {
                 run: RUN,
                 received: 0,
@@ -1722,6 +1787,25 @@ mod switch_tests {
                 "{state:?}"
             );
         }
+    }
+
+    /// 더 받을 행이 남은 결과는 취소하지 않고 닫는다고 알린다. 취소할지는 세션의 닫기 규칙이 정한다(#63).
+    #[test]
+    fn open_result_is_closed_not_cancelled() {
+        let open = QueryState::Streaming {
+            run: RUN,
+            received: 1_000,
+            more: true,
+            fetching: false,
+        };
+        assert_eq!(
+            text(&open, Progress::ONE).as_deref(),
+            Some("이전 연결(로컬 PG)의 열린 결과를 닫았다")
+        );
+        assert_eq!(
+            text(&open, script(1)).as_deref(),
+            Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 멈추고 결과를 닫았다(앞 1개는 실행됨)")
+        );
     }
 
     #[test]
@@ -1778,7 +1862,10 @@ mod switch_tests {
             },
             QueryState::ReadOnlyBlocked,
             QueryState::NothingToRun,
-            QueryState::IdleClosed { received: 1_000 },
+            QueryState::IdleClosed {
+                received: 1_000,
+                how: CloseHow::Drain,
+            },
             // 결과를 끝까지 받았다. 쓰는 작업은 파일을 끝까지 쓴다.
             QueryState::ExportFinishing {
                 received: 1_000,
@@ -1792,7 +1879,7 @@ mod switch_tests {
             QueryState::ExportFailed {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
-                rest: RestRows::Discarded,
+                rest: RestRows::Closed,
             },
         ] {
             assert_eq!(text(&state, script(2)), None, "{state:?}");

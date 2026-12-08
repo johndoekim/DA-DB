@@ -1952,6 +1952,7 @@ mod tests {
             }),
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Production,
+            commit: dadb_core::CommitMode::Auto,
         };
         let connected = |access, tag| ConnectionStatus::Connected {
             name: "운영 PG".into(),

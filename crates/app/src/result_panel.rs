@@ -36,7 +36,7 @@ use crate::csv_export::{self, FromWriter, ToWriter, check_target, default_file_n
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed, NOTHING_TO_COPY_TEXT,
-    Progress, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, closed_export_text,
+    Progress, QUEUED_TEXT, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, closed_export_text,
     connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
     partial_sort_text, tab_label,
 };
@@ -153,11 +153,15 @@ impl ResultTableDelegate {
         }
     }
 
-    /// 지금 실행이 아직 실행 중이거나 결과를 받는 중이면 취소하고 닫는다. 다 받지 않은 결과를 그냥
-    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다.
-    fn cancel_active_run(&self) {
+    /// 지금 실행을 끝낸다. 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이면 취소하고 닫는다. 더 받을 행이 남은
+    /// 결과면 닫기만 한다. 세션이 열린 결과 닫기 규칙으로 취소하거나(트랜잭션 밖의 읽기) 남은 행을 받아서 버린다
+    /// (쓰기, PostgreSQL 트랜잭션 안의 읽기, #63). 다 받지 않은 결과를 그냥 버리면 서버 쿼리가 계속 돌고 남은 행을 모두
+    /// 받아서 버리기 때문이다.
+    fn stop_active_run(&self) {
         if let (Some(previous), Some(old)) = (self.state.active_run(), self.session.as_ref()) {
-            old.cancel(previous);
+            if self.state.is_busy() {
+                old.cancel(previous);
+            }
             old.close(previous);
         }
     }
@@ -1008,8 +1012,8 @@ impl ResultPanel {
                     cx.notify();
                 });
             }
-            // 사용자가 고르지 않은 이유로 멈췄다. 결과가 아직 열려 있으면 취소하지 않고 닫기만 한다(`BEGIN`
-            // 뒤라면 취소가 트랜잭션을 실패 상태로 만든다). 남은 행은 세션이 받아서 버린다.
+            // 사용자가 고르지 않은 이유로 멈췄다. 결과가 아직 열려 있으면 닫는다. 취소할지는 세션이 열린 결과 닫기
+            // 규칙으로 정한다(#63: 쓰기나 PostgreSQL 트랜잭션 안의 결과는 취소하지 않고 남은 행을 받아서 버린다).
             FromWriter::Failed(reason) => {
                 self.export = None;
                 self.live.update(cx, |table, cx| {
@@ -1112,8 +1116,8 @@ impl ResultPanel {
         }
     }
 
-    /// 새로 실행한다. 이전 실행이 아직 받는 중이면 먼저 취소하고 닫는다. 다 받지 않은 결과를 그냥
-    /// 버리면 서버 쿼리가 계속 돌고 남은 행을 모두 받아서 버리기 때문이다. 앞 문장 탭은 모두 버린다.
+    /// 새로 실행한다. 이전 실행이 아직 실행 중이면 취소하고 닫고, 더 받을 행이 남은 결과는 닫기 규칙으로 닫는다
+    /// ([`ResultDelegate::stop_active_run`]). 앞 문장 탭은 모두 버린다.
     pub fn run(
         &mut self,
         run: RunId,
@@ -1131,7 +1135,7 @@ impl ResultPanel {
             .collect();
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            delegate.cancel_active_run();
+            delegate.stop_active_run();
             delegate.set_rows(ResultRows::new(Arc::from([])));
             delegate.state = QueryState::Running { run };
             delegate.progress = Progress {
@@ -1175,8 +1179,9 @@ impl ResultPanel {
         self.clear_for_connection(previous, PreviousRun::DroppedWithSession, cx);
     }
 
-    /// 탭이 다른 연결을 쓰게 됐다(#62). 이전 연결은 그대로 열려 있으므로 실행 중이거나 열린 결과에 취소를 보내고
-    /// 닫은 뒤 [`Self::clear_for_new_connection`]처럼 비운다. 알림 줄에 이전 연결 이름으로 끊은 일을 남긴다.
+    /// 탭이 다른 연결을 쓰게 됐다(#62). 이전 연결은 그대로 열려 있으므로 실행 중이면 취소하고 닫고, 열린 결과는
+    /// 닫기 규칙으로 닫은 뒤(#63) [`Self::clear_for_new_connection`]처럼 비운다. 알림 줄에 이전 연결 이름으로 끊은
+    /// 일을 남긴다.
     pub fn switch_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
         self.clear_for_connection(previous, PreviousRun::Cancel, cx);
     }
@@ -1195,7 +1200,7 @@ impl ResultPanel {
             connection_switched_text(previous, &delegate.state, delegate.progress)
         };
         if previous_run == PreviousRun::Cancel {
-            self.live.read(cx).delegate().cancel_active_run();
+            self.live.read(cx).delegate().stop_active_run();
         }
         self.forget_previous();
         self.labels.clear();
@@ -1230,6 +1235,28 @@ impl ResultPanel {
                 }
             }
         }));
+    }
+
+    /// 같은 연결의 다른 탭이 실행하거나(#61) 탭을 닫아 이 탭의 결과를 끝낸다. 실행 중이면 [`Self::cancel`]처럼
+    /// 취소한다. 더 받을 행이 남은 결과는 닫기만 한다. 취소할지는 세션이 열린 결과 닫기 규칙으로 정한다(#63). 받은
+    /// 행은 남는다.
+    pub fn close_open(&mut self, cx: &mut Context<Self>) {
+        if self.state(cx).is_busy() {
+            self.cancel(cx);
+            return;
+        }
+        self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if !delegate.state.can_cancel() {
+                return;
+            }
+            delegate.stop_active_run();
+            let received = delegate.rows.row_count();
+            delegate.state = QueryState::Closed { received };
+            cx.notify();
+        });
+        self.stop_export_if_ended(cx);
+        cx.notify();
     }
 
     /// 취소 버튼을 눌렀다. 같은 처리 안에서 상태를 "취소 중"으로 바꾸고 다시 그리기를 요청한다.
@@ -1321,12 +1348,12 @@ impl ResultPanel {
         });
     }
 
-    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다. 새로 실행하려 한 것이므로 이전 실행이
-    /// 아직 받는 중이면 `run`처럼 먼저 취소하고 닫는다. 상태만 바꾸면 그 실행을 더는 취소할 수 없다.
+    /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다. 새로 실행하려 한 것이므로 이전 실행을 `run`처럼
+    /// 먼저 끝낸다. 상태만 바꾸면 그 실행을 더는 취소할 수 없다.
     pub fn show_read_only_blocked(&mut self, cx: &mut Context<Self>) {
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            delegate.cancel_active_run();
+            delegate.stop_active_run();
             delegate.state = QueryState::ReadOnlyBlocked;
             cx.notify();
         });
@@ -1345,6 +1372,12 @@ impl ResultPanel {
         }
         if let SessionEvent::Earlier { index, result, .. } = event {
             self.add_earlier(index, result, window, cx);
+            return;
+        }
+        // 앞 결과의 남은 행을 받아서 버린 뒤 실행한다(#63, 22-1·54-1).
+        if let SessionEvent::Queued { .. } = event {
+            self.notice = Some(QUEUED_TEXT.into());
+            cx.notify();
             return;
         }
         let Some(event) = self.route_to_file(event, cx) else {
@@ -1398,6 +1431,9 @@ impl ResultPanel {
                 | SessionEvent::Failed { .. }
                 | SessionEvent::Closed { .. }
                 | SessionEvent::IdleClosed { .. }
+                | SessionEvent::Queued { .. }
+                | SessionEvent::CommitModeSet { .. }
+                | SessionEvent::Finished { .. }
                 | SessionEvent::Earlier { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.

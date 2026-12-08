@@ -177,6 +177,8 @@ pub struct FakeState {
     pub cancel_delay: Mutex<Duration>,
     /// 켜면 취소 요청이 [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다. 받은 것은 바로 센다.
     pub hold_cancels: AtomicBool,
+    /// 드라이버 능력 "트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다"(#63). 연결하기 전에 정한다.
+    pub read_cancel_keeps_transaction: AtomicBool,
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
@@ -286,6 +288,12 @@ impl Driver for FakeDriver {
 
     fn target_form(&self) -> TargetForm {
         self.form
+    }
+
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        self.state
+            .read_cancel_keeps_transaction
+            .load(Ordering::SeqCst)
     }
 
     fn dialect(&self) -> SqlDialect {
@@ -657,6 +665,7 @@ impl FakeConnection {
                 end_read: false,
                 cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
                 state: Arc::clone(&self.state),
+                transaction: Arc::clone(&self.transaction),
             })));
         }
         match sql {
@@ -793,6 +802,8 @@ struct FakeStream {
     /// 결과를 열 때의 취소 요청 수. `stop_streams_on_cancel`이 켜져 있으면 이보다 늘었을 때 취소로 끝난다.
     cancels_at_open: usize,
     state: Arc<FakeState>,
+    /// 연결의 트랜잭션 상태. 받다가 실패하면 PostgreSQL 서버처럼 트랜잭션이 실패한다(35-5).
+    transaction: Arc<TransactionWatch>,
 }
 
 #[async_trait::async_trait]
@@ -802,6 +813,23 @@ impl ResultStream for FakeStream {
     }
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let result = self.read_chunk(limit).await;
+        // 실제 드라이버처럼 트랜잭션 안에서 받다가 실패(취소 포함)하면 실패한 트랜잭션이다(35-5).
+        if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
+            && self.transaction.get() != TransactionStatus::Idle
+        {
+            self.transaction.set(TransactionStatus::Failed);
+        }
+        result
+    }
+
+    fn finished(&self) -> bool {
+        self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+}
+
+impl FakeStream {
+    async fn read_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
         self.state.chunk_requests.fetch_add(1, Ordering::SeqCst);
         if self.state.stop_streams_on_cancel.load(Ordering::SeqCst)
@@ -837,10 +865,6 @@ impl ResultStream for FakeStream {
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
         Ok(Some(chunk))
-    }
-
-    fn finished(&self) -> bool {
-        self.next == self.total && (!self.lazy_end || self.end_read)
     }
 }
 

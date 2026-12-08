@@ -85,6 +85,7 @@ fn save_ssh_profile(
         }),
         access: AccessMode::ReadWrite,
         tag: ConnectionTag::Untagged,
+        commit: dadb_core::CommitMode::Auto,
     };
     let typed = TypedSecrets {
         password: DB_PASSWORD,

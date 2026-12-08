@@ -664,7 +664,7 @@ impl MainView {
         };
         for results in open {
             results.update(cx, |results, cx| {
-                results.cancel(cx);
+                results.close_open(cx);
                 results.set_notice(CLOSED_BY_OTHER_TAB_TEXT, cx);
             });
         }
@@ -1014,11 +1014,12 @@ impl MainView {
         open_losing_work_confirm(window, cx, &work, RunningAction::CloseTab, close);
     }
 
-    /// `tab`을 묻지 않고 닫는다. 그 탭의 결과가 실행 중이거나 열려 있으면 취소를 보낸다(결과 패널을 버리기 전에).
+    /// `tab`을 묻지 않고 닫는다. 결과 패널을 버리기 전에 그 탭의 결과가 실행 중이면 취소하고, 열려 있으면 닫기
+    /// 규칙으로 닫는다(#63).
     fn close_tab_now(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(results) = self.results_of(tab, cx) {
             results.update(cx, |results, cx| {
-                results.cancel(cx);
+                results.close_open(cx);
                 results.discard_export();
             });
         }
@@ -2185,6 +2186,7 @@ mod tests {
     use crate::session::SessionEvent;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
+    mod commit;
     mod file;
     mod multi;
     mod ssh;
@@ -2500,6 +2502,7 @@ mod tests {
                 }),
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
+                commit: dadb_core::CommitMode::Auto,
             }
         });
         store.update(cx, |store, cx| {
@@ -3734,6 +3737,7 @@ mod tests {
         wait_ready(cx, &view);
         let form = open_form(cx, handle, &view, "conn-new");
         assert!(!cx.update(|cx| form.read(cx).read_only_checked()));
+        assert!(!cx.update(|cx| form.read(cx).manual_commit_checked()));
         fill(
             cx,
             handle,
@@ -3746,6 +3750,8 @@ mod tests {
         })
         .unwrap();
         assert!(cx.update(|cx| form.read(cx).read_only_checked()));
+        // 운영 DB는 수동 커밋도 켠다(#63).
+        assert!(cx.update(|cx| form.read(cx).manual_commit_checked()));
         cx.update_window(handle, |_, window, cx| {
             form.update(cx, |form, cx| form.set_read_only(false, window, cx));
         })
@@ -3755,8 +3761,12 @@ mod tests {
 
         let saved = profiles(cx, &view);
         assert_eq!(
-            (saved[0].access, saved[0].tag),
-            (AccessMode::ReadWrite, ConnectionTag::Production)
+            (saved[0].access, saved[0].tag, saved[0].commit),
+            (
+                AccessMode::ReadWrite,
+                ConnectionTag::Production,
+                dadb_core::CommitMode::Manual
+            )
         );
         select(cx, handle, 0);
         let form = open_form(cx, handle, &view, "conn-edit");
@@ -3940,6 +3950,7 @@ mod tests {
             | QueryState::ReadOnlyBlocked
             | QueryState::NothingToRun
             | QueryState::IdleClosed { .. }
+            | QueryState::Closed { .. }
             | QueryState::Exported { .. }
             | QueryState::ExportFailed { .. } => true,
         }
@@ -5318,11 +5329,43 @@ mod tests {
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
         let status = status_line(cx, handle).unwrap_or_default();
         assert!(status.starts_with("CSV를 쓰지 못했다: "), "{status}");
-        assert!(status.ends_with(". 남은 행은 받아서 버린다"), "{status}");
+        assert!(status.ends_with(". 결과를 닫았다"), "{status}");
         assert!(!cancel_button_shown(cx, handle));
         // 결과를 닫았으므로 다음 실행이 그대로 돈다.
         run_sql(cx, handle, &view, "fake rows 3");
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+    }
+
+    /// 내보내기 실패로 닫는 결과도 닫기 규칙을 따른다. 트랜잭션 밖의 읽기는 취소하고, 트랜잭션 안이면
+    /// (PostgreSQL) 취소하지 않는다(#63).
+    #[gpui_kit::test]
+    fn write_failure_cancels_read_outside_transaction(cx: &mut TestAppContext) {
+        assert_eq!(export_failure_cancels(cx, false), 1);
+    }
+
+    #[gpui_kit::test]
+    fn write_failure_keeps_transaction(cx: &mut TestAppContext) {
+        assert_eq!(export_failure_cancels(cx, true), 0);
+    }
+
+    /// 읽기 결과를 없는 폴더로 내보내 실패시키고, 결과를 끝까지 받은 뒤 보낸 취소 요청 수를 돌려준다.
+    fn export_failure_cancels(cx: &mut TestAppContext, in_transaction: bool) -> usize {
+        let (handle, view, state, _fx) = connected(cx);
+        if in_transaction {
+            run_sql(cx, handle, &view, "begin");
+        }
+        run_sql(cx, handle, &view, "select fake rows 2500");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("없는 폴더").join("out.csv");
+
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::ExportFailed { .. })
+        });
+        // 세션이 결과를 다 닫으면 다음 실행이 돈다.
+        run_sql(cx, handle, &view, "fake rows 3");
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+        state.cancels.load(Ordering::SeqCst)
     }
 
     #[gpui_kit::test]
@@ -5955,6 +5998,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
         };
         let secret = password.map_or(SecretChange::Keep, |password| {
             SecretChange::Set(Password::new(password))

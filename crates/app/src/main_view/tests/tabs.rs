@@ -297,9 +297,10 @@ fn run_is_refused_while_another_tab_is_running(cx: &mut TestAppContext) {
 }
 
 /// 다른 탭이 결과를 열어 두기만 했으면 그 결과를 닫고 실행한다. 닫힌 탭에는 받은 행이 남고 이유가 보인다.
+/// 트랜잭션 밖의 읽기라서 세션이 닫기 규칙으로 취소를 한 번 보낸다(#63).
 #[gpui_kit::test]
 fn run_closes_result_left_open_in_another_tab(cx: &mut TestAppContext) {
-    let (handle, view, _state, _fixture) = connected(cx);
+    let (handle, view, state, _fixture) = connected(cx);
     run_sql(cx, handle, &view, "select fake rows 3000");
     assert!(matches!(
         query_state(cx, &view),
@@ -311,15 +312,13 @@ fn run_closes_result_left_open_in_another_tab(cx: &mut TestAppContext) {
 
     assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     press(cx, handle, "ctrl-shift-tab");
-    settle(cx, |cx| {
-        matches!(query_state(cx, &view), QueryState::Cancelled { .. })
-    });
     assert_eq!(
         query_state(cx, &view),
-        QueryState::Cancelled { received: 1000 }
+        QueryState::Closed { received: 1000 }
     );
     let notice = shown(cx, handle, "result-notice").unwrap_or_default();
     assert!(notice.contains("다른 탭에서 실행해"), "{notice}");
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }
 
 /// 실행하고 바로 다른 탭으로 옮겨도 결과는 실행한 탭에 채워진다(최종 검토 I2).
