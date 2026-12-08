@@ -184,9 +184,10 @@ mod tests {
 
     use super::{TabFile, next_number, next_tab_id, tab_label, tab_name};
 
-    fn file(path: &str, modified: bool) -> TabFile {
+    /// `q` 폴더의 `name` 파일. 경로 구분자는 OS를 따른다(CI는 Linux다).
+    fn file(name: &str, modified: bool) -> TabFile {
         TabFile {
-            path: Some(PathBuf::from(path)),
+            path: Some(PathBuf::from("q").join(name)),
             modified,
             ..TabFile::default()
         }
@@ -194,11 +195,11 @@ mod tests {
 
     #[test]
     fn label_shows_file_name_mark_or_number() {
-        assert_eq!(tab_label(&file(r"C:\q\a.sql", false), None), "a.sql");
-        assert_eq!(tab_label(&file(r"C:\q\a.sql", true), Some(3)), "a.sql ●");
+        assert_eq!(tab_label(&file("a.sql", false), None), "a.sql");
+        assert_eq!(tab_label(&file("a.sql", true), Some(3)), "a.sql ●");
         assert_eq!(tab_label(&TabFile::default(), Some(2)), "새 SQL 2");
         assert_eq!(tab_label(&TabFile::default(), None), "새 SQL 1");
-        assert_eq!(tab_name(&file(r"C:\q\a.sql", true), None), "a.sql");
+        assert_eq!(tab_name(&file("a.sql", true), None), "a.sql");
     }
 
     #[test]
