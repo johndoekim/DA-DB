@@ -10,7 +10,7 @@ use super::workspace::{open_fixture, prepare};
 use super::{
     button_label, click, connected, editor_focused, editor_text, executed, exists, let_settle,
     press, query_state, request_close, run_sql, settle, shown, start_write_sleep, type_and_run,
-    type_sql, wait_executing, wait_shown,
+    type_sql, wait_executing, wait_shown, window_closed,
 };
 use crate::main_view::MainView;
 use crate::query_state::QueryState;
@@ -216,6 +216,39 @@ fn each_tab_keeps_its_results(cx: &mut TestAppContext) {
     press(cx, handle, "ctrl-shift-tab");
 
     assert_eq!(query_state(cx, &view), first);
+}
+
+/// 창을 닫을 때 바뀐 파일 탭마다 차례로 하나씩 묻는다. [저장]은 저장하고 다음 탭으로, [저장 안 함]은 그 탭의
+/// 바뀐 내용을 버린다(50-14).
+#[gpui_kit::test]
+fn window_close_asks_each_modified_file_in_turn(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let files = tempfile::tempdir().unwrap();
+    let (a, b) = (files.path().join("a.sql"), files.path().join("b.sql"));
+    std::fs::write(&a, "SELECT 'a';").unwrap();
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_path(cx, handle, &view, &a);
+    type_sql(cx, handle, &view, "SELECT 'a2';");
+    open_path(cx, handle, &view, &b);
+    type_sql(cx, handle, &view, "SELECT 'b2';");
+    assert_eq!(labels(cx, &view), ["a.sql ●", "b.sql ●"]);
+
+    assert!(!request_close(cx, handle));
+    wait_shown(cx, handle, "unsaved-text");
+    assert_eq!(
+        shown(cx, handle, "unsaved-text").as_deref(),
+        Some("\"a.sql ●\"의 변경을 저장하지 않았다")
+    );
+    click(cx, handle, "unsaved-save");
+    settle(cx, |cx| {
+        shown(cx, handle, "unsaved-text").as_deref() == Some("\"b.sql ●\"의 변경을 저장하지 않았다")
+    });
+    click(cx, handle, "unsaved-discard");
+    settle(cx, window_closed);
+
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "SELECT 'a2';");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "SELECT 'b';");
 }
 
 /// 열기 창 없이 `path`를 연다(작업 공간에 바로).

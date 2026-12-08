@@ -155,7 +155,7 @@ fn unreadable_workspace_is_not_overwritten(cx: &mut TestAppContext) {
     let (handle, view) = open_fixture(cx, &fixture);
 
     let shown = notice(cx, handle).unwrap_or_default();
-    assert!(shown.contains("이전 SQL을 불러오지 못했다"), "{shown}");
+    assert!(shown.contains("이전 SQL 목록을 읽지 못했다"), "{shown}");
     type_sql(cx, handle, &view, "SELECT 1;");
     pass_save_delay(cx);
     let_settle(cx);

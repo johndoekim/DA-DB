@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedTab, LoadedWorkspace, LockError, SavedTab, SavedWorkspace, TabId, WorkspaceLock,
-    clean_workspace_dir, load_workspace, lock_workspace, save_workspace,
+    LoadedTab, LoadedWorkspace, LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR,
+    WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace, lock_workspace,
+    save_workspace,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -27,7 +28,7 @@ use crate::io_worker::IoWorker;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
-    FileFormat, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file, write_sql_file,
+    FileFormat, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file, write_sql_file,
 };
 use crate::sql_tab::{
     SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id, tab_label,
@@ -72,16 +73,35 @@ pub enum OffReason {
 }
 
 impl OffReason {
-    fn notice(&self) -> String {
+    /// 에디터 위 알림. `list`는 작업 공간 목록 파일 경로다(읽지 못했을 때 어느 파일인지 보인다).
+    fn notice(&self, list: Option<&Path>) -> String {
         const OFF: &str = "이 창의 SQL은 보존하지 않는다";
         match self {
             Self::NoConfigDir => format!("OS 설정 폴더를 찾지 못했다. {OFF}"),
             Self::NoWorker => format!("{NO_WORKER}. {OFF}"),
             Self::Held => format!("다른 DA-DB 창이 SQL 보존을 쓰고 있다. {OFF}"),
-            Self::Unreadable(why) => format!("이전 SQL을 불러오지 못했다({why}). {OFF}"),
+            Self::Unreadable(why) => {
+                let file = list.map_or_else(String::new, |list| format!(": {}", list.display()));
+                format!(
+                    "이전 SQL 목록을 읽지 못했다({why}){file}. {OFF}. 그 파일을 고치거나 다른 곳으로 옮기면 \
+                     다음 실행부터 보존한다"
+                )
+            }
             Self::TimedOut => format!("이전 SQL을 불러오는 데 너무 오래 걸렸다. {OFF}"),
         }
     }
+}
+
+/// 줄바꿈이 섞인 파일을 열었을 때 그 탭 위 줄의 알림.
+fn mixed_notice(path: &Path, format: FileFormat) -> String {
+    let unified = match format.line_ending {
+        LineEnding::Crlf => "CRLF",
+        LineEnding::Lf => "LF",
+    };
+    format!(
+        "줄바꿈이 섞여 있다({}). 저장하면 모두 {unified}로 맞춘다",
+        file_name(path)
+    )
 }
 
 /// 파일 저장이 끝났는지. 묻는 창에서 [저장]을 고른 뒤 다음 일(탭 닫기, 창 닫기)로 넘어갈지 정한다.
@@ -257,7 +277,13 @@ impl SqlWorkspace {
     /// 에디터 위에 보일 알림. 보존하지 않거나 마지막 저장이 실패했을 때만 있다.
     pub fn notice(&self) -> Option<String> {
         match &self.persistence {
-            Persistence::Off(reason) => Some(reason.notice()),
+            Persistence::Off(reason) => {
+                let list = self
+                    .config_dir
+                    .as_ref()
+                    .map(|dir| dir.join(WORKSPACE_DIR).join(WORKSPACE_FILE));
+                Some(reason.notice(list.as_deref()))
+            }
             Persistence::Restoring | Persistence::Active => self
                 .save_error
                 .as_ref()
@@ -272,11 +298,9 @@ impl SqlWorkspace {
     pub fn flush(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + 'static + use<> {
         // 저장 일은 여기서 줄 선다. 끝난 뒤 상태를 고치는 작업은 실행기가 돌 때 돈다.
         self.save_now(cx).detach();
-        // 작업 스레드는 받은 순서대로 하므로, 빈 일이 끝나면 앞의 일도 끝났다.
-        let workspace = match (&self.persistence, &self.io) {
-            (Persistence::Active, Some(io)) => Some(io.run(|| ())),
-            _ => None,
-        };
+        // 작업 스레드는 받은 순서대로 하므로, 빈 일이 끝나면 앞의 일도 끝났다. 보존하지 않는 실행이어도 기다린다.
+        // 같은 스레드가 연결 목록과 키체인 일도 한다(18-12).
+        let workspace = self.io.as_ref().map(|io| io.run(|| ()));
         let files = self.files.as_ref().map(|files| files.run(|| ()));
         async move {
             if let Some(barrier) = workspace {
@@ -670,6 +694,7 @@ impl SqlWorkspace {
             }
         };
         self.last_dir = path.parent().map(Path::to_owned);
+        let notice = sql.mixed.then(|| mixed_notice(&path, sql.format));
         let file = TabFile {
             path: Some(path),
             format: sql.format,
@@ -688,7 +713,7 @@ impl SqlWorkspace {
                 tab.number = None;
                 tab.file = file;
                 tab.replaced += 1;
-                tab.file_error = None;
+                tab.file_error = notice;
                 tab.dirty = true;
                 old
             };
@@ -704,6 +729,7 @@ impl SqlWorkspace {
             let id = self.take_id();
             let mut tab = new_tab(key, id, None, body, file);
             tab.dirty = true;
+            tab.file_error = notice;
             self.tabs.push(tab);
             self.show(self.tabs.len() - 1, window, cx);
         }
@@ -1223,22 +1249,22 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
         Ok(sql) if !tab.modified => ReopenedTab {
             text: sql.text,
             cursor,
+            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
                 modified: false,
             },
-            warning: None,
         },
         Ok(sql) => ReopenedTab {
             text,
             cursor,
+            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
                 modified: true,
             },
-            warning: None,
         },
         Err(why) => ReopenedTab {
             text,
@@ -1872,6 +1898,7 @@ mod tests {
                 let read = Ok(SqlText {
                     text: "SELECT 'fast disk';".into(),
                     format: FileFormat::default(),
+                    mixed: false,
                 });
                 workspace.reopened(0, read, window, cx);
             });
@@ -1896,5 +1923,176 @@ mod tests {
         assert_eq!(slow_text, "SELECT 'slow kept';");
         assert!(slow_error.unwrap_or_default().contains("slow.sql"));
         release.send(()).unwrap();
+    }
+
+    /// 바뀐 파일 탭을 되살리면 보존한 글이고, 줄바꿈과 BOM은 다시 읽은 파일에서 얻는다(50-14).
+    #[test]
+    fn modified_file_tab_keeps_saved_text_with_file_format() {
+        let loaded = LoadedTab {
+            tab: SavedTab {
+                modified: true,
+                cursor: 2,
+                ..saved(1, Some(Path::new("a.sql")), 0, None)
+            },
+            text: "SELECT 'kept';".into(),
+        };
+        let format = FileFormat {
+            line_ending: crate::sql_file::LineEnding::Crlf,
+            bom: true,
+        };
+        let read = Ok(SqlText {
+            text: "SELECT 'disk';".into(),
+            format,
+            mixed: false,
+        });
+
+        let reopened = reopen_tab(loaded, read);
+
+        assert_eq!(reopened.text, "SELECT 'kept';");
+        assert_eq!(reopened.cursor, 2);
+        assert!(reopened.tab.modified);
+        assert_eq!(reopened.tab.format, format);
+        assert_eq!(reopened.warning, None);
+    }
+
+    /// 줄바꿈이 섞인 파일을 열면 그 탭 위 줄에 저장하면 맞춘다는 알림이 있다(50-9).
+    #[gpui_kit::test]
+    fn mixed_line_endings_file_opens_with_notice(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.sql");
+        std::fs::write(&file, b"SELECT 1;\r\nSELECT 2;\n").unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(file.clone(), window, cx));
+        })
+        .unwrap();
+        let start = Instant::now();
+        while cx.update(|cx| workspace.read(cx).active_file().path.is_none()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let notice = cx.update(|cx| workspace.read(cx).active_file_error().map(str::to_owned));
+        assert_eq!(
+            notice.as_deref(),
+            Some("줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다")
+        );
+    }
+
+    /// 작업 공간 목록을 읽지 못하면 알림에 그 파일 경로와 할 일이 있다(50-12).
+    #[gpui_kit::test]
+    fn unreadable_workspace_notice_names_file_and_what_to_do(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let editor_dir = dir.path().join(WORKSPACE_DIR);
+        std::fs::create_dir_all(&editor_dir).unwrap();
+        std::fs::write(editor_dir.join("workspace.toml"), "version = 2\n[[tabs]\n").unwrap();
+        let (io, files) = workers();
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        let notice = cx
+            .update(|cx| workspace.read(cx).notice())
+            .unwrap_or_default();
+        assert!(notice.contains("TOML 문법 오류(2번째 줄)"), "{notice}");
+        assert!(
+            notice.contains(&editor_dir.join("workspace.toml").display().to_string()),
+            "{notice}"
+        );
+        assert!(notice.contains("다음 실행부터 보존한다"), "{notice}");
+    }
+
+    /// 보존하지 않는 실행(다른 앱이 작업 공간을 잡음)에서도 닫을 때 같은 작업 스레드의 일(연결 목록 저장 등)이
+    /// 끝나기를 기다린다(18-12).
+    #[gpui_kit::test]
+    fn flush_waits_for_io_even_when_not_preserved(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let _other = dadb_config::lock_workspace(dir.path()).unwrap();
+        let (io, files) = workers();
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        assert!(matches!(
+            cx.update(|cx| workspace.read(cx).persistence().clone()),
+            Persistence::Off(OffReason::Held)
+        ));
+        let release = hold(&io);
+
+        let mut flush = Box::pin(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
+        let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(flush.as_mut().poll(&mut poll).is_pending());
+        release.send(()).unwrap();
+        let start = Instant::now();
+        while flush.as_mut().poll(&mut poll).is_pending() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 파일을 쓰는 사이에 글을 고치면 쓴 파일에 연결하되 바뀐 것(●)으로 둔다(50-14).
+    #[gpui_kit::test]
+    fn typing_while_saving_keeps_the_mark(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        type_text(cx, handle, &workspace, "SELECT 1;");
+        let path = dir.path().join("a.sql");
+        let release = hold(&files);
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+        let written = cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.write_file(key, path.clone(), cx)
+            })
+        });
+        type_text(cx, handle, &workspace, " -- more");
+        release.send(()).unwrap();
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 1;");
+        assert_eq!(labels(cx, &workspace), ["a.sql ●"]);
+    }
+
+    /// 파일을 쓰지 못하면 그 탭 위 줄에 파일 이름과 이유가 보인다(50-14).
+    #[gpui_kit::test]
+    fn save_failure_shows_file_and_reason(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        type_text(cx, handle, &workspace, "SELECT 1;");
+        let path = dir.path().join("missing").join("a.sql");
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+
+        let written = cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.write_file(key, path.clone(), cx)
+            })
+        });
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let error = cx
+            .update(|cx| workspace.read(cx).active_file_error().map(str::to_owned))
+            .unwrap_or_default();
+        assert!(error.starts_with("저장하지 못했다(a.sql): "), "{error}");
+        assert_eq!(labels(cx, &workspace), ["새 SQL 1"]);
     }
 }

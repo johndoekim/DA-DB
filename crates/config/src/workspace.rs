@@ -80,9 +80,12 @@ pub enum WorkspaceError {
     /// 파일을 읽거나 쓰지 못했다.
     #[error("파일을 읽거나 쓰지 못했다: {0}")]
     Io(#[source] io::Error),
-    /// TOML 문법이 틀렸다.
-    #[error("TOML 문법 오류: {0}")]
-    Syntax(String),
+    /// TOML 문법이 틀렸다. 몇째 줄인지 안다면 그 줄이다.
+    #[error("{}", syntax_text(*.line))]
+    Syntax {
+        /// 틀린 곳의 줄(1부터).
+        line: Option<usize>,
+    },
     /// 이 앱보다 새 버전의 앱이 쓴 파일이다.
     #[error("더 새 버전의 앱이 쓴 파일이다(version {found})")]
     NewerVersion {
@@ -93,6 +96,17 @@ pub enum WorkspaceError {
     #[error("형식이 맞지 않는다: {0}")]
     Format(String),
 }
+
+/// 문법 오류 문구. TOML 라이브러리의 영어 설명은 넣지 않는다(화면에 보인다).
+fn syntax_text(line: Option<usize>) -> String {
+    match line {
+        Some(line) => format!("TOML 문법 오류({line}번째 줄)"),
+        None => "TOML 문법 오류".to_owned(),
+    }
+}
+
+/// 구조체로 읽지 못했을 때의 문구. 라이브러리의 영어 설명 대신 쓴다.
+const UNKNOWN_FIELD: &str = "모르는 칸이나 맞지 않는 값이 있다";
 
 /// 작업 공간을 잡지 못했다.
 #[derive(Debug, thiserror::Error)]
@@ -144,10 +158,7 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
         let line = err
             .span()
             .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
-        WorkspaceError::Syntax(match line {
-            Some(line) => format!("{}번째 줄: {}", line, err.message().trim()),
-            None => err.message().trim().to_owned(),
-        })
+        WorkspaceError::Syntax { line }
     })?;
     let version = match table.get("version") {
         None => return Err(WorkspaceError::Format("version이 없다".into())),
@@ -164,7 +175,7 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
     };
     let file: WorkspaceFileIn = toml::Value::Table(table)
         .try_into()
-        .map_err(|err: toml::de::Error| WorkspaceError::Format(err.to_string()))?;
+        .map_err(|_: toml::de::Error| WorkspaceError::Format(UNKNOWN_FIELD.into()))?;
     if version == 1 && (file.active.is_some() || file.tabs.iter().any(|tab| tab.number.is_some())) {
         return Err(WorkspaceError::Format(
             "version 1 파일에는 active, number 칸이 없다".into(),
@@ -455,6 +466,28 @@ mod tests {
             parse_workspace(text),
             Err(WorkspaceError::Format(_))
         ));
+    }
+
+    /// 화면에 보이는 문구에 TOML 라이브러리의 영어 설명이 섞이지 않는다(50-12).
+    #[test]
+    fn error_texts_are_korean_only() {
+        let syntax = parse_workspace("version = 2\n[[tabs]\n")
+            .unwrap_err()
+            .to_string();
+        let unknown = parse_workspace(
+            "version = 2\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\ncolor = 1\n",
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(syntax, "TOML 문법 오류(2번째 줄)");
+        assert_eq!(
+            unknown,
+            "형식이 맞지 않는다: 모르는 칸이나 맞지 않는 값이 있다"
+        );
+        for text in [syntax, unknown] {
+            assert!(!text.chars().any(|ch| ch.is_ascii_lowercase()), "{text}");
+        }
     }
 
     #[test]
