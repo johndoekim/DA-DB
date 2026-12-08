@@ -37,6 +37,7 @@ mod sql_editor;
 mod sql_file;
 mod sql_workspace;
 mod startup_probe;
+mod theme;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
 mod tunnel;
@@ -55,6 +56,7 @@ use crate::probe_connect::{
     parse_probe_target, parse_probe_tls,
 };
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
+use crate::theme::{PROBE_THEME_ENV, parse_probe_theme};
 use crate::tunnel::SshOpener;
 
 const WINDOW_TITLE: &str = "DA-DB";
@@ -91,6 +93,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
         }),
         expand: parse_probe_expand(std::env::var(PROBE_EXPAND_ENV).ok().as_deref()),
         cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
+        theme: parse_probe_theme(std::env::var(PROBE_THEME_ENV).ok().as_deref()),
         #[cfg(feature = "frame-probe")]
         scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {
             scroll_probe::ScrollProbe {

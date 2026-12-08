@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/child_session.md
-last_verified: 2026-12-02
+last_verified: 2026-12-08
 ---
 
 # 자식 세션에서 UI 확인 돌리기
@@ -126,6 +126,13 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
 4. 마지막 줄의 PNG(`target/screen/<시각>/<이름>.png`)를 읽고 판정한다.
 
 - `-Invoke`는 UI Automation 접근성 이름이다. 같은 폴더의 `elements.txt`에 창 안의 이름 있는 요소가 있다.
+  - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다).
+- `-Seed <폴더>`는 그 폴더의 파일을 앱의 임시 설정 폴더에 복사하고 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣는다. `connections.toml`의 `{{CONFIG_DIR}}`은 임시 설정 폴더 경로로 바뀐다. `scripts/fixtures/theme_seed`는 운영 태그를 단 SQLite 연결(`운영 확인`, 비밀번호가 필요 없다)과 문법 강조·위험 SQL 확인용 SQL을 담고 있다(#60).
+- `-Theme light|dark`는 앱을 그 테마로 고정해 띄운다(`DADB_PROBE_THEME`). **자식 세션은 같은 사용자라 OS 설정(`HKCU`)을 원래 세션과 함께 쓴다.** 자식 세션에서 Windows의 밝게·어둡게를 바꾸면 작업지시자의 화면도 바뀌므로 이 옵션을 쓴다. 기본값 `os`는 OS 설정을 따른다.
+
+```powershell
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/fixtures/theme_seed -Invoke '운영 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter' -Name dark-run
+```
 - 찍기는 `PrintWindow`로 앱 창만 찍는다. 다른 창이 끼지 않는다. 대화상자처럼 앱 창 안에 그려지는 것은 찍히지만, IME 후보창처럼 따로 뜨는 창은 찍히지 않는다.
 - 더 복잡한 조작(글자 치기 등)이 필요하면 그때그때 스크립트를 써서 `run_in_child.ps1`로 보낸다.
 - 화면 조작을 적는 시나리오 형식은 따로 두지 않는다(#43 작업지시자 결정).

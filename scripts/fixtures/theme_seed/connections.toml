@@ -1,0 +1,21 @@
+# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
+# 화면 확인용 예시(scripts/fixtures/theme_seed, capture_app.ps1 -Seed). 운영 태그를 단 SQLite 연결과 보통 연결 하나다.
+# {{CONFIG_DIR}}은 capture_app.ps1이 앱의 임시 설정 폴더(백슬래시가 든 경로)로 바꾸므로 작은따옴표 문자열 안에만 쓴다.
+# 빈 파일 theme.db는 SQLite가 빈 DB로 연다.
+version = 5
+
+[[connections]]
+id = "2001"
+name = "운영 확인"
+driver = "sqlite"
+path = '{{CONFIG_DIR}}\theme.db'
+access = "read-write"
+tag = "production"
+
+[[connections]]
+id = "2002"
+name = "개발 확인"
+driver = "sqlite"
+path = '{{CONFIG_DIR}}\theme.db'
+access = "read-only"
+tag = "none"

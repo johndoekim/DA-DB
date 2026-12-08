@@ -19,6 +19,7 @@ use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, px};
 
 use crate::connection_dialog::OnConfirm;
 use crate::run_guard::{LosingWork, RiskLine};
+use crate::theme::danger_text;
 
 /// 실행 중인 쓰기 줄의 본문.
 const RUNNING_TEXT: &str =
@@ -84,11 +85,7 @@ pub fn open_risk_confirm(
     let production = tag == ConnectionTag::Production;
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = cx.theme();
-        let (danger, danger_foreground, muted) = (
-            theme.danger,
-            theme.danger_foreground,
-            theme.muted_foreground,
-        );
+        let (danger, on_danger, muted) = (theme.danger, danger_text(theme), theme.muted_foreground);
         let on_run = Rc::clone(&on_run);
         let rows = lines.iter().enumerate().map(|(index, (text, preview))| {
             v_flex()
@@ -119,7 +116,7 @@ pub fn open_risk_confirm(
                                 .rounded_sm()
                                 .text_xs()
                                 .bg(danger)
-                                .text_color(danger_foreground),
+                                .text_color(on_danger),
                         )
                     })
                     .child(Label::new(connection.clone()).id("risk-connection")),

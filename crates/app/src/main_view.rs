@@ -15,11 +15,12 @@ use dadb_core::{
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, relative,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, WindowAppearance, div,
+    relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -45,6 +46,7 @@ use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, 
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
 use crate::startup_probe::record_ready;
+use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 
 gpui_kit::actions!(
@@ -173,7 +175,7 @@ impl ConnectRequest {
     }
 }
 
-/// 측정 모드 설정. 모두 결과 파일 경로이고, 측정이 아니면 `None`이다.
+/// 측정·화면 확인용 설정(환경 변수에서 읽는다). 측정이 아니면 모두 `None`이다.
 #[derive(Default)]
 pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
@@ -185,6 +187,8 @@ pub struct Probes {
     pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
     pub cancel: Option<PathBuf>,
+    /// 화면 확인용 테마 고정(`DADB_PROBE_THEME`). 있으면 OS 설정을 따르지 않는다.
+    pub theme: Option<ThemeMode>,
     /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일, 창 크기, 시나리오.
     #[cfg(feature = "frame-probe")]
     pub scroll: Option<crate::scroll_probe::ScrollProbe>,
@@ -237,6 +241,8 @@ pub struct MainView {
     probe_query: Option<(String, FetchMode)>,
     /// 콜드 스타트 측정 중이면 준비 시각을 쓸 파일. 첫 렌더에서 꺼내 한 번만 쓴다.
     startup_probe: Option<PathBuf>,
+    /// 고정한 테마. 있으면 OS의 밝게·어둡게가 바뀌어도 따르지 않는다.
+    fixed_theme: Option<ThemeMode>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -248,6 +254,7 @@ impl MainView {
         drivers: Vec<Arc<dyn Driver>>,
         storage: Storage,
     ) -> Self {
+        let appearance = Self::start_theme(probes.theme, window, cx);
         // 연결 목록과 에디터 작업 공간이 파일 일을 한 스레드에서 받은 순서대로 한다.
         let io = IoWorker::start().ok();
         let store = cx.new(|cx| {
@@ -320,7 +327,8 @@ impl MainView {
             title,
             probe_query,
             startup_probe: probes.startup,
-            _subscriptions: [panel_events, run, run_from_results, quit]
+            fixed_theme: probes.theme,
+            _subscriptions: [panel_events, run, run_from_results, quit, appearance]
                 .into_iter()
                 .chain(watchers)
                 .collect(),
@@ -345,6 +353,30 @@ impl MainView {
             view.start_connect(request, window, cx);
         }
         view
+    }
+
+    /// 첫 프레임을 그리기 전에 테마를 정하고, OS의 밝게·어둡게가 바뀌면 따르도록 구독한다. 창의 모양은
+    /// GPUI가 창을 만들 때 OS에서 읽어 둔 값이라 OS를 다시 읽지 않는다.
+    fn start_theme(
+        fixed: Option<ThemeMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        apply_theme(theme_mode(fixed, window.appearance()), window, cx);
+        cx.observe_window_appearance(window, |view, window, cx| {
+            view.follow_appearance(window.appearance(), window, cx);
+        })
+    }
+
+    /// OS의 밝게·어둡게가 바뀌면 테마를 따라 바꾼다. 테마를 고정했으면 그대로 둔다. 앱의 색은 그릴 때마다
+    /// 테마에서 읽으므로 따로 알릴 것이 없다.
+    fn follow_appearance(
+        &mut self,
+        appearance: WindowAppearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_theme(theme_mode(self.fixed_theme, appearance), window, cx);
     }
 
     /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
@@ -1248,18 +1280,19 @@ impl Render for MainView {
             _ => None,
         };
         let theme = cx.theme();
-        let (danger, danger_foreground) = (theme.danger, theme.danger_foreground);
+        let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
         let work = v_flex()
             .size_full()
             .min_w_0()
             .when_some(band, |column, text| {
                 column.child(
-                    h_flex().flex_none().px_2().py_1().bg(danger).child(
-                        Label::new(text)
-                            .id("prod-band")
-                            .text_color(danger_foreground),
-                    ),
+                    h_flex()
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .bg(danger)
+                        .child(Label::new(text).id("prod-band").text_color(on_danger)),
                 )
             })
             .when_some(notice, |column, text| {
@@ -1378,6 +1411,14 @@ fn schedule_ready_record(
     });
 }
 
+/// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
+/// 읽어 적용하고 모든 창을 다시 그린다.
+fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    if cx.theme().mode != mode {
+        Theme::change(mode, Some(window), cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -1397,10 +1438,12 @@ mod tests {
         Nullability, Password, Route, Target, TargetForm, TlsMode, TransactionStatus, Transport,
     };
     use gpui_kit::component::table::TableState;
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
-        Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size,
+        Point, TestAppContext, VisualTestContext, WindowAppearance, WindowBounds, WindowOptions,
+        px, size,
     };
     use tempfile::TempDir;
 
@@ -6923,5 +6966,109 @@ mod tests {
             shown(cx, handle, ("conn-target", 0usize)).as_deref(),
             Some("가짜 PG · postgres@localhost:5432/postgres")
         );
+    }
+
+    /// 지금 테마의 모드와 에디터 강조 테마의 모드.
+    fn theme_modes(cx: &mut TestAppContext) -> (ThemeMode, ThemeMode) {
+        cx.update(|cx| {
+            let theme = cx.theme();
+            (theme.mode, theme.highlight_theme.appearance)
+        })
+    }
+
+    fn follow(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        appearance: WindowAppearance,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.follow_appearance(appearance, window, cx);
+            });
+        })
+        .unwrap();
+    }
+
+    /// 창을 열고, `MainView::new`가 끝난 바로 그때(첫 프레임 전)의 테마 모드를 돌려준다. GPUI `open_window`는
+    /// 루트 뷰를 만든 뒤 모양 관찰자를 한 번 부르는데, 그것은 첫 그리기 뒤라서 창을 연 뒤의 테마만 보면
+    /// 첫 프레임의 테마를 알 수 없다.
+    fn theme_when_built(cx: &mut TestAppContext, fixture: &Fixture, probes: Probes) -> ThemeMode {
+        let storage = Storage {
+            config_dir: Some(fixture.dir.path().to_owned()),
+            keychain: Arc::clone(&fixture.keychain),
+            tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+        };
+        let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
+        cx.update(|cx| {
+            let mut built = None;
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| MainView::new(window, cx, probes, vec![driver], storage));
+                built = Some(cx.theme().mode);
+                view
+            })
+            .unwrap();
+            built.unwrap()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn fixed_dark_theme_applies_before_first_frame(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let probes = Probes {
+            theme: Some(ThemeMode::Dark),
+            ..Probes::default()
+        };
+
+        assert_eq!(theme_when_built(cx, &fx, probes), ThemeMode::Dark);
+        assert_eq!(theme_modes(cx), (ThemeMode::Dark, ThemeMode::Dark));
+    }
+
+    #[gpui_kit::test]
+    fn window_appearance_decides_theme_before_first_frame(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        // 앞의 테마가 어둡게여도, 고정하지 않았으면 창의 모양(테스트 창은 밝게)을 따른다.
+        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        let fx = Fixture::new();
+
+        assert_eq!(
+            theme_when_built(cx, &fx, Probes::default()),
+            ThemeMode::Light
+        );
+        assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+    }
+
+    #[gpui_kit::test]
+    fn theme_follows_appearance_change(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        // 테스트 창의 모양은 밝게다.
+        assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+
+        follow(cx, handle, &view, WindowAppearance::Dark);
+        render(cx, handle);
+        assert_eq!(theme_modes(cx), (ThemeMode::Dark, ThemeMode::Dark));
+
+        follow(cx, handle, &view, WindowAppearance::VibrantLight);
+        render(cx, handle);
+        assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+    }
+
+    #[gpui_kit::test]
+    fn fixed_theme_ignores_appearance_change(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let probes = Probes {
+            theme: Some(ThemeMode::Light),
+            ..Probes::default()
+        };
+        let (handle, view, _) = open_with(cx, &fx, probes);
+
+        follow(cx, handle, &view, WindowAppearance::Dark);
+
+        assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
     }
 }

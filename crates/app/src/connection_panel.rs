@@ -31,6 +31,7 @@ use crate::panel_rows::{
     LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
     panel_rows, relation_kind_text,
 };
+use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
@@ -863,11 +864,7 @@ impl ConnectionPanel {
             return div().into_any_element();
         };
         let theme = cx.theme();
-        let (muted, danger, danger_foreground) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.danger_foreground,
-        );
+        let (muted, danger, on_danger) = (theme.muted_foreground, theme.danger, danger_text(theme));
         let id = profile.id;
         let name = match (&self.status, self.active == Some(id)) {
             (ConnectionStatus::Connected { .. }, true) => format!("● {}", profile.name),
@@ -904,7 +901,7 @@ impl ConnectionPanel {
                                 .rounded_sm()
                                 .text_xs()
                                 .bg(danger)
-                                .text_color(danger_foreground),
+                                .text_color(on_danger),
                         )
                     })
                     .child(Label::new(name).id(("conn-name", index)).text_ellipsis()),
