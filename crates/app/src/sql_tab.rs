@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use dadb_config::TabId;
-use gpui_kit::{App, Entity, SharedString, Subscription};
+use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::SqlEditor;
@@ -36,7 +36,12 @@ pub struct TabFile {
 /// 탭의 글.
 pub enum TabBody {
     /// 되살렸지만 아직 고르지 않은 탭. 처음 고를 때 에디터와 결과 패널을 만든다(콜드 스타트와 대기 메모리).
-    Waiting { text: String, cursor: usize },
+    /// `reread`면 연결된 파일을 아직 다시 읽지 않았다. 처음 고를 때 읽는다(줄바꿈·BOM도 그때 안다).
+    Waiting {
+        text: String,
+        cursor: usize,
+        reread: bool,
+    },
     /// 에디터와 결과 패널이 있는 탭.
     Open {
         editor: Entity<SqlEditor>,
@@ -62,6 +67,10 @@ pub struct SqlTab {
     pub file_error: Option<String>,
     /// 내용 파일에 아직 쓰지 않은 글이 있다.
     pub dirty: bool,
+    /// 처음 고를 때 연결된 파일을 다시 읽는 중이면 그 보존한 글. 끝나면(또는 한도가 지나면) 비운다.
+    pub rereading: Option<String>,
+    /// 다시 읽기와 그 한도를 기다리는 작업. 들고만 있다(탭을 닫으면 함께 멈춘다).
+    pub jobs: Vec<Task<()>>,
 }
 
 impl SqlTab {

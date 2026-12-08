@@ -322,6 +322,23 @@ fn run_closes_result_left_open_in_another_tab(cx: &mut TestAppContext) {
     assert!(notice.contains("다른 탭에서 실행해"), "{notice}");
 }
 
+/// 실행하고 바로 다른 탭으로 옮겨도 결과는 실행한 탭에 채워진다(최종 검토 I2).
+#[gpui_kit::test]
+fn results_arrive_in_the_tab_that_ran(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fixture) = connected(cx);
+    type_and_run(cx, handle, &view, "select fake slow rows 10");
+    press(cx, handle, "ctrl-t");
+    assert_eq!(query_state(cx, &view), QueryState::Idle);
+
+    press(cx, handle, "ctrl-shift-tab");
+    settle(cx, |cx| {
+        matches!(query_state(cx, &view), QueryState::Done { .. })
+    });
+    assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
+    press(cx, handle, "ctrl-tab");
+    assert_eq!(query_state(cx, &view), QueryState::Idle);
+}
+
 /// 실행 중인 탭을 닫으면 취소를 보내고, 그 실행의 늦은 이벤트는 남은 탭에 붙지 않는다.
 #[gpui_kit::test]
 fn closing_running_tab_cancels_and_drops_late_events(cx: &mut TestAppContext) {

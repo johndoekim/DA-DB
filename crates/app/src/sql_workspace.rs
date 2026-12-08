@@ -38,6 +38,8 @@ use crate::sql_tab::{
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// 되살리기를 기다리는 한도. 넘으면 빈 에디터로 시작하고 그 실행에서는 보존하지 않는다.
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 작업 공간 저장이 실패하면 이만큼 뒤에 다시 쓴다.
+pub const SAVE_RETRY: Duration = Duration::from_secs(5);
 /// 창을 닫을 때 저장이 끝나기를 기다리는 한도.
 pub const FLUSH_WAIT: Duration = Duration::from_secs(3);
 /// 파일 없는 글을 처음 저장할 때 저장 창에 넣는 이름.
@@ -147,15 +149,12 @@ enum Restored {
 }
 
 /// 되살린 탭들의 연결된 파일을 다시 읽는 중.
+/// 되살린 탭 가운데 고른 탭의 연결된 파일을 다시 읽는 중. 고르지 않은 탭의 파일은 처음 고를 때 읽는다.
 struct Reopening {
     loaded: Vec<LoadedTab>,
     active: usize,
-    /// 탭마다 다시 읽은 결과. 파일이 없거나 아직 읽지 못했으면 `None`이다.
-    reads: Vec<Option<Result<SqlText, String>>>,
-    /// 아직 끝나지 않은 읽기 수.
-    waiting: usize,
     /// 읽기를 기다리는 작업. 들고만 있다(버리면 멈춘다).
-    jobs: Vec<Task<()>>,
+    job: Option<Task<()>>,
 }
 
 /// 탭 줄에 보일 탭 하나.
@@ -425,6 +424,9 @@ impl SqlWorkspace {
 
     /// 빈 `새 SQL` 탭을 끝에 만들고 고른다.
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> TabKey {
+        if !self.is_settled() {
+            return self.active_key();
+        }
         let key = self.new_key();
         let number = next_number(self.tabs.iter().filter_map(|tab| tab.number));
         let body = self.open_body(key, "", 0, window, cx);
@@ -438,6 +440,9 @@ impl SqlWorkspace {
 
     /// `key` 탭을 고른다. 아직 에디터가 없으면 만든다. 그 에디터에 포커스를 준다.
     pub fn activate(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_settled() {
+            return;
+        }
         if let Some(index) = self.index_of(key) {
             self.show(index, window, cx);
             self.changed(SaveWhen::Later, cx);
@@ -446,6 +451,9 @@ impl SqlWorkspace {
 
     /// 고른 탭에서 `step`만큼 옆 탭을 고른다. 끝을 넘으면 반대쪽 끝으로 돈다.
     pub fn activate_next(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_settled() {
+            return;
+        }
         let count = self.tabs.len();
         let index = wrap_index(self.active, step, count);
         if index != self.active {
@@ -456,6 +464,9 @@ impl SqlWorkspace {
 
     /// `key` 탭을 `to` 자리로 옮긴다(옮긴 뒤의 자리). 고른 탭은 그대로다.
     pub fn move_tab(&mut self, key: TabKey, to: usize, cx: &mut Context<Self>) {
+        if !self.is_settled() {
+            return;
+        }
         let Some(from) = self.index_of(key) else {
             return;
         };
@@ -483,6 +494,11 @@ impl SqlWorkspace {
     /// `key` 탭을 닫는다. 물어야 하는지와 실행 중인 일은 부르는 쪽이 먼저 본다. 마지막 탭이면 빈 탭 하나를
     /// 남긴다. 고른 탭을 닫으면 오른쪽(없으면 왼쪽) 탭을 고른다.
     pub fn close_tab(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        // 되살리는 동안에는 탭 목록이 아직 되살린 목록이 아니다. 여기서 닫으면 되살린 목록의 내용 파일을 지울
+        // 수 있다.
+        if !self.is_settled() {
+            return;
+        }
         let Some(index) = self.index_of(key) else {
             return;
         };
@@ -554,7 +570,7 @@ impl SqlWorkspace {
         cx.notify();
     }
 
-    /// `index` 탭이 글만 들고 있으면 에디터와 결과 패널을 만든다.
+    /// `index` 탭이 글만 들고 있으면 에디터와 결과 패널을 만든다. 연결된 파일을 아직 다시 읽지 않았으면 읽는다.
     fn ensure_open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.tabs[index].body, TabBody::Waiting { .. }) {
             return;
@@ -563,14 +579,113 @@ impl SqlWorkspace {
         let placeholder = TabBody::Waiting {
             text: String::new(),
             cursor: 0,
+            reread: false,
         };
-        let TabBody::Waiting { text, cursor } =
-            std::mem::replace(&mut self.tabs[index].body, placeholder)
+        let TabBody::Waiting {
+            text,
+            cursor,
+            reread,
+        } = std::mem::replace(&mut self.tabs[index].body, placeholder)
         else {
             return;
         };
         let body = self.open_body(key, &text, cursor, window, cx);
         self.tabs[index].body = body;
+        if reread {
+            self.reread_file(index, text, window, cx);
+        }
+    }
+
+    /// 처음 고른 되살린 탭의 연결된 파일을 다시 읽는다. 다 읽거나 한도가 지날 때까지 에디터를 잠근다. 끝나면
+    /// 되살릴 때와 같은 규칙([`reopen_tab`])으로 글과 형식을 정한다.
+    fn reread_file(
+        &mut self,
+        index: usize,
+        saved: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &mut self.tabs[index];
+        let (Some(path), Some(editor)) = (tab.file.path.clone(), tab.editor().cloned()) else {
+            return;
+        };
+        let key = tab.key;
+        tab.rereading = Some(saved);
+        editor.update(cx, SqlEditor::lock);
+        let Some(files) = self.files.clone() else {
+            self.reread_done(key, Err(NO_WORKER.into()), window, cx);
+            return;
+        };
+        let job = files.run(move || read_sql_file(&path, OPEN_LIMIT_BYTES));
+        let read = cx.spawn_in(window, async move |this, cx| {
+            let read = match job.await {
+                Some(read) => read.map_err(|err| err.to_string()),
+                None => Err(WORKER_STOPPED.into()),
+            };
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.reread_done(key, read, window, cx);
+            })
+            .ok();
+        });
+        let timer = cx.background_executor().timer(RESTORE_TIMEOUT);
+        let timeout = cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.reread_done(key, Err(REOPEN_TIMED_OUT.into()), window, cx);
+            })
+            .ok();
+        });
+        if let Some(tab) = self.tab_mut(key) {
+            tab.jobs = vec![read, timeout];
+        }
+    }
+
+    /// 처음 고른 탭의 파일 다시 읽기가 끝났다(또는 한도가 지났다). 먼저 온 쪽만 반영한다.
+    fn reread_done(
+        &mut self,
+        key: TabKey,
+        read: Result<SqlText, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_mut(key) else {
+            return;
+        };
+        let Some(saved) = tab.rereading.take() else {
+            return;
+        };
+        let Some(editor) = tab.editor().cloned() else {
+            return;
+        };
+        let cursor = editor.read(cx).cursor_offset(cx);
+        let loaded = LoadedTab {
+            tab: SavedTab {
+                id: tab.id,
+                file: tab.file.path.clone(),
+                modified: tab.file.modified,
+                cursor,
+                number: tab.number,
+            },
+            text: saved.clone(),
+        };
+        let reopened = reopen_tab(loaded, read);
+        let changed = reopened.text != saved;
+        tab.file = reopened.tab;
+        tab.file_error = reopened.warning;
+        tab.dirty |= changed;
+        editor.update(cx, |editor, cx| {
+            if changed {
+                editor.restore(
+                    &reopened.text,
+                    clamp_cursor(&reopened.text, reopened.cursor),
+                    window,
+                    cx,
+                );
+            }
+            editor.unlock(cx);
+        });
+        // 남은 쪽(읽기 또는 한도) 작업은 늦게 와도 `rereading`이 비어 아무것도 하지 않는다.
+        self.changed(SaveWhen::Later, cx);
     }
 
     /// 탭 `key`의 에디터와 결과 패널을 만든다. 글은 되돌리기로 사라지지 않게 넣는다.
@@ -649,6 +764,9 @@ impl SqlWorkspace {
     /// `path`를 연다. 이미 열린 파일이면 그 탭을 고른다. 아니면 파일 스레드에서 읽어 고른 탭이 빈 `새 SQL`이면
     /// 그 탭에, 아니면 새 탭에 넣는다. 지금 글은 버리지 않는다. 읽지 못하면 고른 탭의 에디터 위 줄에 알린다.
     pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_settled() {
+            return;
+        }
         if let Some(index) = self
             .tabs
             .iter()
@@ -788,13 +906,24 @@ impl SqlWorkspace {
         };
         let text = tab.text(cx);
         let format = tab.file.format;
+        // 처음 고르지 않아 아직 다시 읽지 않은 파일 탭은 줄바꿈과 BOM을 모른다. 쓰기 전에 그 파일에서 얻는다
+        // (창을 닫을 때 [저장]).
+        let format_from = match &tab.body {
+            TabBody::Waiting { reread: true, .. } => tab.file.path.clone(),
+            _ => None,
+        };
         let (edits, replaced) = (tab.edits, tab.replaced);
         let target = path.clone();
-        let job = files.run(move || write_sql_file(&target, &text, format));
+        let job = files.run(move || {
+            let format = format_from
+                .and_then(|from| read_sql_file(&from, OPEN_LIMIT_BYTES).ok())
+                .map_or(format, |sql| sql.format);
+            write_sql_file(&target, &text, format).map(|()| format)
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |workspace, cx| {
-                workspace.written(key, path, format, (edits, replaced), result, cx)
+                workspace.written(key, path, (edits, replaced), result, cx)
             })
             .unwrap_or(SaveOutcome::NotSaved)
         })
@@ -806,13 +935,12 @@ impl SqlWorkspace {
         &mut self,
         key: TabKey,
         path: PathBuf,
-        format: FileFormat,
         (edits, replaced): (u64, u64),
-        result: Option<io::Result<()>>,
+        result: Option<io::Result<FileFormat>>,
         cx: &mut Context<Self>,
     ) -> SaveOutcome {
         match result {
-            Some(Ok(())) => {
+            Some(Ok(format)) => {
                 self.last_dir = path.parent().map(Path::to_owned);
                 if let Some(tab) = self.tab_mut(key) {
                     if tab.replaced == replaced {
@@ -822,6 +950,10 @@ impl SqlWorkspace {
                             modified: tab.edits != edits,
                         };
                         tab.number = None;
+                        // 형식을 알았으니 처음 고를 때 다시 읽지 않아도 된다(쓴 글이 파일의 글이다).
+                        if let TabBody::Waiting { reread, .. } = &mut tab.body {
+                            *reread = false;
+                        }
                     }
                     tab.file_error = None;
                     self.changed(SaveWhen::Now, cx);
@@ -872,7 +1004,7 @@ impl SqlWorkspace {
                 }
                 // 작업 공간은 읽었고 연결된 파일만 늦으면 읽은 것까지로 연다. 아니면 이 실행은 보존하지 않는다.
                 match workspace.reopening.take() {
-                    Some(reopening) => workspace.finish_restore(reopening, window, cx),
+                    Some(reopening) => workspace.finish_restore(reopening, None, window, cx),
                     None => {
                         workspace.settle(Persistence::Off(OffReason::TimedOut), None, window, cx);
                     }
@@ -908,7 +1040,9 @@ impl SqlWorkspace {
         self.settle(persistence, None, window, cx);
     }
 
-    /// 되살린 탭들이 연결된 파일을 파일 스레드에서 다시 읽는다. 한도([`RESTORE_TIMEOUT`])는 그대로 돈다.
+    /// 되살린 탭 가운데 고른 탭이 연결된 파일만 파일 스레드에서 다시 읽는다. 한도([`RESTORE_TIMEOUT`])는 그대로
+    /// 돈다. 고르지 않은 탭의 파일은 처음 고를 때 읽는다. 보이지 않는 탭의 느린 파일(꺼진 네트워크 공유 등)이
+    /// 시작을 늦추거나, 한도에 걸려 손대지 않은 탭을 바뀐 것으로 굳히지 않게 하려는 것이다.
     fn reopen_files(
         &mut self,
         workspace: LoadedWorkspace,
@@ -919,118 +1053,110 @@ impl SqlWorkspace {
         let active = active
             .and_then(|id| tabs.iter().position(|loaded| loaded.tab.id == id))
             .unwrap_or(0);
+        let path = tabs.get(active).and_then(|loaded| loaded.tab.file.clone());
         let mut reopening = Reopening {
-            reads: tabs.iter().map(|_| None).collect(),
             loaded: tabs,
             active,
-            waiting: 0,
-            jobs: Vec::new(),
+            job: None,
         };
-        let paths: Vec<(usize, PathBuf)> = reopening
-            .loaded
-            .iter()
-            .enumerate()
-            .filter_map(|(index, loaded)| loaded.tab.file.clone().map(|path| (index, path)))
-            .collect();
-        for (index, path) in paths {
-            let Some(files) = self.files.clone() else {
-                reopening.reads[index] = Some(Err(NO_WORKER.into()));
-                continue;
-            };
-            reopening.waiting += 1;
-            let job = files.run(move || read_sql_file(&path, OPEN_LIMIT_BYTES));
-            reopening
-                .jobs
-                .push(cx.spawn_in(window, async move |this, cx| {
-                    let read = match job.await {
-                        Some(read) => read.map_err(|err| err.to_string()),
-                        None => Err(WORKER_STOPPED.into()),
-                    };
-                    this.update_in(cx, |workspace, window, cx| {
-                        workspace.reopened(index, read, window, cx);
-                    })
-                    .ok();
-                }));
-        }
-        if reopening.waiting == 0 {
+        let (Some(path), Some(files)) = (path, self.files.clone()) else {
+            // 파일이 없는 탭이거나 파일 스레드가 없다(없으면 마칠 때 그 이유를 알린다).
             self.restore_timeout = None;
-            self.finish_restore(reopening, window, cx);
-        } else {
-            self.reopening = Some(reopening);
-        }
+            let read = self.files.is_none().then(|| Err(NO_WORKER.into()));
+            self.finish_restore(reopening, read, window, cx);
+            return;
+        };
+        let job = files.run(move || read_sql_file(&path, OPEN_LIMIT_BYTES));
+        reopening.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let read = match job.await {
+                Some(read) => read.map_err(|err| err.to_string()),
+                None => Err(WORKER_STOPPED.into()),
+            };
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.reopened(read, window, cx);
+            })
+            .ok();
+        }));
+        self.reopening = Some(reopening);
     }
 
-    /// 되살린 `index`번째 탭의 파일을 다시 읽었다. 모두 읽었으면 되살리기를 마친다.
+    /// 고른 탭의 파일을 다시 읽었다. 되살리기를 마친다.
     fn reopened(
         &mut self,
-        index: usize,
         read: Result<SqlText, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 한도가 먼저 지났으면 이미 읽은 것까지로 열었다.
-        let Some(reopening) = self.reopening.as_mut() else {
-            return;
-        };
-        reopening.reads[index] = Some(read);
-        reopening.waiting -= 1;
-        if reopening.waiting == 0
-            && let Some(reopening) = self.reopening.take()
-        {
+        // 한도가 먼저 지났으면 이미 보존한 글로 열었다.
+        if let Some(reopening) = self.reopening.take() {
             self.restore_timeout = None;
-            self.finish_restore(reopening, window, cx);
+            self.finish_restore(reopening, Some(read), window, cx);
         }
     }
 
-    /// 읽은 탭들로 되살리기를 마친다([`reopen_tab`]). 처음 만든 빈 탭(에디터가 잠긴 탭)이 고른 탭이 되고,
-    /// 나머지 탭은 글만 든다. 보존은 켠다.
+    /// 되살리기를 마친다. 처음 만든 빈 탭(에디터가 잠긴 탭)이 고른 탭이 되고 `read`(고른 탭 파일을 다시 읽은
+    /// 결과, 없으면 시간 안에 읽지 못함)로 글을 정한다([`reopen_tab`]). 나머지 탭은 글만 든다. 보존은 켠다.
     fn finish_restore(
         &mut self,
         reopening: Reopening,
+        mut read: Option<Result<SqlText, String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Reopening {
-            loaded,
-            active,
-            mut reads,
-            ..
-        } = reopening;
-        self.next_id = next_tab_id(loaded.iter().map(|loaded| loaded.tab.id));
-        let mut numbers: Vec<Option<u32>> = loaded.iter().map(|loaded| loaded.tab.number).collect();
-        let mut first = self.tabs.pop();
+        let Reopening { loaded, active, .. } = reopening;
+        // 되살리기 전에는 작업 공간에 쓴 것이 없다. 그사이 쌓인 지울 번호(처음 빈 탭 등)는 되살린 목록의 번호와
+        // 겹칠 수 있어 버린다. 새 번호는 되살린 번호보다 크고 이미 준 번호보다 작지 않게 한다.
+        self.removed.clear();
+        let restored = next_tab_id(loaded.iter().map(|loaded| loaded.tab.id));
+        self.next_id = TabId(self.next_id.0.max(restored.0));
+        let mut initial = self.tabs.pop();
         let mut tabs = Vec::with_capacity(loaded.len());
         let mut active_content = None;
         for (index, loaded) in loaded.into_iter().enumerate() {
-            let read = match (&loaded.tab.file, reads[index].take()) {
-                (Some(_), Some(read)) => read,
-                (Some(_), None) => Err(REOPEN_TIMED_OUT.into()),
-                // 파일 없는 탭은 읽은 결과를 보지 않는다.
-                (None, _) => Err(String::new()),
-            };
-            let id = loaded.tab.id;
-            let reopened = reopen_tab(loaded, read);
-            if reopened.tab.path.is_some() {
-                numbers[index] = None;
-            }
-            let (key, body) = match (index == active, first.take()) {
-                (true, Some(initial)) => {
-                    active_content = Some((reopened.text, reopened.cursor));
+            let (id, number) = (loaded.tab.id, loaded.tab.number);
+            let tab = if index == active {
+                let read = match (&loaded.tab.file, read.take()) {
+                    (Some(_), Some(read)) => read,
+                    (Some(_), None) => Err(REOPEN_TIMED_OUT.into()),
+                    // 파일 없는 탭은 읽은 결과를 보지 않는다.
+                    (None, _) => Err(String::new()),
+                };
+                let saved = loaded.tab.file.is_some().then(|| loaded.text.clone());
+                let reopened = reopen_tab(loaded, read);
+                let (key, body) = if let Some(initial) = initial.take() {
                     (initial.key, initial.body)
-                }
-                (_, initial) => {
-                    first = initial;
+                } else {
                     let key = self.new_key();
-                    let body = TabBody::Waiting {
-                        text: reopened.text,
-                        cursor: reopened.cursor,
-                    };
-                    (key, body)
-                }
+                    (key, self.open_body(key, "", 0, window, cx))
+                };
+                let mut tab = new_tab(key, id, number, body, reopened.tab);
+                // 깨끗한 파일을 다시 읽어 글이 바뀌었으면(다른 프로그램이 고침) 보존한 글도 새로 쓴다.
+                tab.dirty = saved.is_some_and(|saved| saved != reopened.text);
+                tab.file_error = reopened.warning;
+                active_content = Some((reopened.text, reopened.cursor));
+                tab
+            } else {
+                let LoadedTab { tab: saved, text } = loaded;
+                let reread = saved.file.is_some();
+                let file = TabFile {
+                    modified: reread && saved.modified,
+                    path: saved.file,
+                    format: FileFormat::default(),
+                };
+                let key = self.new_key();
+                let body = TabBody::Waiting {
+                    text,
+                    cursor: saved.cursor,
+                    reread,
+                };
+                new_tab(key, id, number, body, file)
             };
-            let mut tab = new_tab(key, id, numbers[index], body, reopened.tab);
-            tab.file_error = reopened.warning;
             tabs.push(tab);
+        }
+        for tab in &mut tabs {
+            if tab.file.path.is_some() {
+                tab.number = None;
+            }
         }
         // 형식 1이나 손으로 고친 목록에는 번호가 없는 파일 없는 탭이 있을 수 있다. 다른 탭이 쓰지 않는 번호를 준다.
         for index in 0..tabs.len() {
@@ -1039,6 +1165,9 @@ impl SqlWorkspace {
                 tabs[index].number = Some(number);
                 self.pending = Pending::Changes;
             }
+        }
+        if tabs.iter().any(|tab| tab.dirty) {
+            self.pending = Pending::Changes;
         }
         self.tabs = tabs;
         self.active = active;
@@ -1103,6 +1232,16 @@ impl SqlWorkspace {
         }
     }
 
+    /// 작업 공간 저장이 실패했다. [`SAVE_RETRY`] 뒤에 다시 쓴다. 그사이 변경이 생기면 그 저장 시점으로 바뀐다.
+    fn retry_later(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(SAVE_RETRY);
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |workspace, cx| workspace.save_now(cx).detach())
+                .ok();
+        }));
+    }
+
     /// 걸린 변경이 있으면 지금 작업 공간에 보낸다: 목록, 바뀐 탭의 내용, 지울 옛 내용. 보존하지 않는 실행에서는
     /// 아무것도 하지 않는다.
     fn save_now(&mut self, cx: &mut Context<Self>) -> Task<()> {
@@ -1160,8 +1299,9 @@ impl SqlWorkspace {
                     None => Some(WORKER_STOPPED.into()),
                 };
                 if workspace.save_error.is_some() {
-                    // 다음 변경이나 닫기 때 다시 쓴다.
+                    // 잠시 뒤 다시 쓴다(다음 변경이나 닫기 때도 쓴다). 입력 없이 앱이 죽어도 글을 잃지 않게 한다.
                     workspace.pending = Pending::Changes;
+                    workspace.retry_later(cx);
                     for tab in &mut workspace.tabs {
                         if written.contains(&tab.id) {
                             tab.dirty = true;
@@ -1187,6 +1327,8 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         replaced: 0,
         file_error: None,
         dirty: false,
+        rereading: None,
+        jobs: Vec::new(),
     }
 }
 
@@ -1344,8 +1486,8 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
 
     use super::{
-        OffReason, OnClose, Persistence, RESTORE_TIMEOUT, SAVE_DELAY, SqlWorkspace, TabFile,
-        clamp_cursor, close_needs_confirm, discard_needs_confirm, reopen_tab, wrap_index,
+        OffReason, OnClose, Persistence, RESTORE_TIMEOUT, SAVE_DELAY, SAVE_RETRY, SqlWorkspace,
+        TabFile, clamp_cursor, close_needs_confirm, discard_needs_confirm, reopen_tab, wrap_index,
     };
     use crate::io_worker::IoWorker;
     use crate::sql_editor::SqlEditor;
@@ -1867,62 +2009,159 @@ mod tests {
         assert_eq!(cx.update(|cx| workspace.read(cx).tab_count()), 3);
     }
 
-    /// 파일 탭 둘 가운데 하나만 한도 안에 읽히면, 읽은 탭은 파일 글, 못 읽은 탭은 보존한 글과 이유로 연다.
+    /// 되살릴 때는 고른 탭의 파일만 읽는다. 고르지 않은 파일 탭은 처음 고를 때 읽고, 파일 글이 보존한 글과 다르면
+    /// (다른 프로그램이 고침) 보존한 글도 새로 쓴다.
     #[gpui_kit::test]
-    fn restore_timeout_keeps_files_read_so_far(cx: &mut TestAppContext) {
+    fn background_file_tab_is_read_when_first_opened(cx: &mut TestAppContext) {
         prepare(cx);
         let dir = tempfile::tempdir().unwrap();
-        let (fast, slow) = (dir.path().join("fast.sql"), dir.path().join("slow.sql"));
-        std::fs::write(&fast, "SELECT 'fast disk';").unwrap();
-        std::fs::write(&slow, "SELECT 'slow disk';").unwrap();
+        let file = dir.path().join("b.sql");
+        std::fs::write(&file, b"SELECT 'disk';\r\n").unwrap();
         write_tabs(
             dir.path(),
             &[
-                (saved(1, Some(&fast), 0, None), "SELECT 'fast kept';"),
-                (saved(2, Some(&slow), 0, None), "SELECT 'slow kept';"),
+                (saved(1, None, 0, Some(1)), "SELECT 'one';"),
+                (saved(2, Some(&file), 0, None), "SELECT 'old';"),
             ],
             Some(1),
         );
         let (io, files) = workers();
-        // 파일 스레드를 붙잡고, 첫 탭의 읽기만 끝난 것처럼 결과를 넣는다. 두 번째 읽기는 한도 안에 끝나지 않는다.
+        // 파일 스레드를 붙잡아도 되살리기는 한도 전에 끝난다(고른 탭에 파일이 없다).
         let release = hold(&files);
         let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        assert_eq!(text(cx, &workspace), "SELECT 'one';");
+        release.send(()).unwrap();
+
+        let second = cx.update(|cx| workspace.read(cx).tab_views()[1].key);
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.activate(second, window, cx));
+        })
+        .unwrap();
         let start = Instant::now();
-        while !cx.update(|cx| workspace.read(cx).reopening.is_some()) {
+        while text(cx, &workspace) != "SELECT 'disk';\n" {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
             cx.run_until_parked();
         }
+
+        let editor = editor(cx, &workspace);
+        assert!(!cx.update(|cx| editor.read(cx).is_locked()));
+        assert_eq!(labels(cx, &workspace), ["새 SQL 1", "b.sql"]);
+        flush(cx, &workspace);
+        let loaded = dadb_config::load_workspace(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.tabs[1].text, "SELECT 'disk';\n");
+    }
+
+    /// 되살리는 동안에는 탭을 닫지 못한다. 닫으면 되살린 목록이 가리키는 내용 파일을 지울 수 있다(최종 검토 C1).
+    #[gpui_kit::test]
+    fn tabs_cannot_change_while_restoring(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        write_tab(dir.path(), None, "SELECT 'keep';");
+        let (io, files) = workers();
+        let release = hold(&io);
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        let first = cx.update(|cx| workspace.read(cx).active_key());
+
         cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                let read = Ok(SqlText {
-                    text: "SELECT 'fast disk';".into(),
-                    format: FileFormat::default(),
-                    mixed: false,
-                });
-                workspace.reopened(0, read, window, cx);
+                workspace.close_tab(first, window, cx);
+                workspace.new_tab(window, cx);
             });
         })
         .unwrap();
-        assert!(!cx.update(|cx| workspace.read(cx).is_settled()));
-        cx.executor().advance_clock(RESTORE_TIMEOUT);
-        cx.run_until_parked();
-
-        assert!(cx.update(|cx| workspace.read(cx).is_settled()));
-        assert_eq!(text(cx, &workspace), "SELECT 'fast disk';");
-        let (slow_file, slow_error, slow_text) = cx.update(|cx| {
-            let workspace = workspace.read(cx);
-            let tab = &workspace.tabs[1];
-            (
-                tab.file.clone(),
-                tab.file_error.clone(),
-                tab.text(cx).to_string(),
-            )
-        });
-        assert!(slow_file.modified);
-        assert_eq!(slow_text, "SELECT 'slow kept';");
-        assert!(slow_error.unwrap_or_default().contains("slow.sql"));
+        assert_eq!(cx.update(|cx| workspace.read(cx).tab_count()), 1);
         release.send(()).unwrap();
+        settle(cx, &workspace);
+        flush(cx, &workspace);
+
+        assert_eq!(text(cx, &workspace), "SELECT 'keep';");
+        let loaded = dadb_config::load_workspace(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.tabs[0].text, "SELECT 'keep';");
+    }
+
+    /// 고르지 않은(다시 읽지 않은) 바뀐 파일 탭을 저장하면 파일의 줄바꿈과 BOM을 지킨다(창 닫기의 [저장]).
+    #[gpui_kit::test]
+    fn saving_unopened_file_tab_keeps_file_format(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.sql");
+        std::fs::write(&file, b"\xEF\xBB\xBFSELECT 1;\nSELECT 2;\n").unwrap();
+        write_tabs(
+            dir.path(),
+            &[
+                (saved(1, None, 0, Some(1)), ""),
+                (
+                    SavedTab {
+                        modified: true,
+                        ..saved(2, Some(&file), 0, None)
+                    },
+                    "SELECT 'kept';\nSELECT 3;",
+                ),
+            ],
+            Some(1),
+        );
+        let (io, files) = workers();
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        let second = cx.update(|cx| workspace.read(cx).tab_views()[1].key);
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).asks_before_close(cx)),
+            [second]
+        );
+
+        let saved_task =
+            cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.save(second, cx)));
+        let start = Instant::now();
+        while !saved_task.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"\xEF\xBB\xBFSELECT 'kept';\nSELECT 3;"
+        );
+        assert_eq!(labels(cx, &workspace), ["새 SQL 1", "b.sql"]);
+    }
+
+    /// 작업 공간 저장이 실패하면 알림을 보이고, 잠시 뒤 다시 써서 바뀐 글과 지울 파일을 마저 처리한다(I2, M4).
+    #[gpui_kit::test]
+    fn failed_workspace_save_is_retried(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+        // 목록 파일 자리에 폴더를 두어 쓰기가 실패하게 한다.
+        let list = dir.path().join(WORKSPACE_DIR).join("workspace.toml");
+        std::fs::create_dir_all(&list).unwrap();
+        type_text(cx, handle, &workspace, "SELECT 1;");
+        cx.executor().advance_clock(SAVE_DELAY);
+        let start = Instant::now();
+        while cx.update(|cx| workspace.read(cx).notice()).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        let notice = cx
+            .update(|cx| workspace.read(cx).notice())
+            .unwrap_or_default();
+        assert!(notice.starts_with("SQL을 보존하지 못했다"), "{notice}");
+
+        std::fs::remove_dir(&list).unwrap();
+        cx.executor().advance_clock(SAVE_RETRY);
+        let start = Instant::now();
+        while cx.update(|cx| workspace.read(cx).notice()).is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let loaded = dadb_config::load_workspace(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.tabs[0].text, "SELECT 1;");
     }
 
     /// 바뀐 파일 탭을 되살리면 보존한 글이고, 줄바꿈과 BOM은 다시 읽은 파일에서 얻는다(50-14).

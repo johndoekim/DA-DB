@@ -169,8 +169,9 @@ pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result
     let temp = target.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     let result =
         write_synced(&temp, &encode(text, format)).and_then(|()| replace_with(&target, &temp));
-    if result.is_err() {
-        // 남은 임시 파일만 치운다. 실패해도 원래 에러를 알린다.
+    // 남은 임시 파일만 치운다. 실패해도 원래 에러를 알린다. 다만 바꾸는 도중에 원래 파일이 없어졌으면(바꾸기가
+    // 원래 파일을 치운 뒤 실패) 다 쓴 임시 파일이 남은 유일한 사본이라 지우지 않는다.
+    if result.is_err() && target.exists() {
         let _ = fs::remove_file(&temp);
     }
     result
@@ -200,7 +201,7 @@ fn replace_with(target: &Path, temp: &Path) -> io::Result<()> {
 fn replace_file_keeping_metadata(target: &Path, temp: &Path) -> windows::core::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
     use windows::core::PCWSTR;
 
     let wide = |path: &Path| -> Vec<u16> {
@@ -216,7 +217,8 @@ fn replace_file_keeping_metadata(target: &Path, temp: &Path) -> windows::core::R
             PCWSTR(target.as_ptr()),
             PCWSTR(temp.as_ptr()),
             PCWSTR::null(),
-            REPLACEFILE_WRITE_THROUGH,
+            // 임시 파일은 이미 디스크에 맞춰 썼다(`sync_all`). WRITE_THROUGH 깃발은 문서상 지원하지 않는다.
+            REPLACE_FILE_FLAGS(0),
             None,
             None,
         )

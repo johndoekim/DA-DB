@@ -585,13 +585,17 @@ impl MainView {
         }
     }
 
-    /// `tab`이 아닌 탭 가운데 연결에서 일하는 중(첫 응답 대기, 취소 중, CSV로 이어 받기)인 탭의 이름.
+    /// 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중, CSV로 이어
+    /// 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다. 다른 탭이
+    /// 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
     fn busy_elsewhere(&self, tab: TabKey, cx: &App) -> Option<String> {
-        let workspace = self.workspace.read(cx);
-        workspace
-            .open_results()
-            .find(|(key, results)| *key != tab && results.read(cx).state(cx).is_busy())
-            .and_then(|(key, _)| workspace.name_of(key))
+        let last = self.last_run.as_ref()?;
+        if last.tab == tab {
+            return None;
+        }
+        let busy = self.results_of(last.tab, cx)?.read(cx).state(cx).is_busy();
+        busy.then(|| self.workspace.read(cx).name_of(last.tab))
+            .flatten()
     }
 
     /// `tab`에서 새로 실행하기 전에, 다른 탭이 열어 둔 결과(더 받을 행이 남은 결과)를 닫는다. 같은 탭에서 다시
@@ -892,7 +896,8 @@ impl MainView {
     /// `tab`을 닫는다. 사라질 글(바뀐 파일, 비지 않은 `새 SQL`)이 있으면 먼저 묻는다: [저장]은 저장이 끝나면
     /// 닫고, [저장 안 함]은 바로 닫고, [취소]는 그대로 둔다.
     fn close_tab_after_asking(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        // 되살리는 동안과 창을 닫는 중에는 받지 않는다(단축키뿐 아니라 탭의 닫기 단추로도 온다).
+        if !self.files_ready(cx) || window.has_active_dialog(cx) {
             return;
         }
         let workspace = self.workspace.read(cx);
