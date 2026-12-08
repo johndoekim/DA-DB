@@ -23,7 +23,6 @@ use mysql_common::proto::MySerialize as _;
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-use crate::PROGRAM_NAME;
 use crate::auth::{self, Method, method, method_name, scramble, xor_with_nonce};
 use crate::capabilities::client_capabilities;
 use crate::error::{server_error, tls_failure, unreachable};
@@ -70,8 +69,17 @@ pub(crate) struct Established {
 /// 서버에 연결하고 인증까지 마친다. 같은 길로 취소 연결을 여는 손잡이를 함께 준다. 시간 제한은 부르는 쪽이 건다.
 ///
 /// `/`로 시작하는 호스트(유닉스 소켓)는 바로 연결할 때 받지 않는다. 이 드라이버는 TCP만 쓴다.
+#[cfg(test)]
 pub(crate) async fn establish(
     config: &NetworkTarget,
+) -> Result<(Established, CancelRoute), ConnectError> {
+    establish_as(config, crate::PROGRAM_NAME).await
+}
+
+/// [`establish`]와 같고, 서버에 알리는 앱 이름(`program_name`)을 준다(연결 용도마다 다르다).
+pub(crate) async fn establish_as(
+    config: &NetworkTarget,
+    program_name: &str,
 ) -> Result<(Established, CancelRoute), ConnectError> {
     if matches!(config.route, Route::Direct) && config.host.starts_with('/') {
         return Err(unreachable(
@@ -79,13 +87,14 @@ pub(crate) async fn establish(
         ));
     }
     let (stream, cancel) = dadb_driver_net::dial(config).await?;
-    Ok((handshake(stream, config).await?, cancel))
+    Ok((handshake(stream, config, program_name).await?, cancel))
 }
 
 /// 이미 맺은 연결로 인사와 인증을 한다.
 pub(crate) async fn handshake(
     stream: NetStream,
     config: &NetworkTarget,
+    program_name: &str,
 ) -> Result<Established, ConnectError> {
     let mut packets = Packets::new(Stream::Plain(stream));
     let greeting = packets.read().await.map_err(unreachable)?;
@@ -133,7 +142,7 @@ pub(crate) async fn handshake(
         capabilities,
         Some(HashMap::from([(
             "program_name".to_owned(),
-            PROGRAM_NAME.to_owned(),
+            program_name.to_owned(),
         )])),
         MAX_PACKET,
     );

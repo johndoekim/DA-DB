@@ -179,7 +179,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 에디터 연결이 실패하면 연결 실패다(트리 연결은 맺지 않는다). 트리 연결만 실패하면 연결됨이고 트리 자리에 원인을 보인다(`CatalogOpen::Failed`). 서버 연결 수 한도가 흔한 원인이다. 다시 시도는 다시 연결로 한다(비밀번호를 남기지 않기 때문이다).
   - 트리 연결을 맺는 동안 끊거나 다시 연결하면 맺기를 멈춘다(모델을 버리면 기다리던 작업이 tokio 작업을 중단한다).
   - 상태 줄(`연결됨: 이름 · TLS`)은 에디터 연결을 따른다. 트리 연결은 에디터 연결과 수명이 같다(끊기, 다시 연결, 창 닫기). 창을 닫을 때 트리 조회는 기다리지 않는다.
-  - `pg_stat_activity`에서 두 연결의 앱 이름은 같은 `DA-DB`다(드라이버는 트리 연결인지 모른다). 측정·확인 스크립트는 이것을 안다(`check_cancel.ps1`은 `pg_sleep`을 실행한 백엔드를 보고, `measure_memory.ps1`은 연결이 2개인지 센다).
+  - 서버의 연결 목록에서 두 연결은 앱 이름으로 가린다(#62, 24-6): 에디터 연결은 `DA-DB`, 트리 연결은 `DA-DB tree`다. 연결 설정의 용도(`ConnectionConfig::purpose`, `ConnectionPurpose`)를 `session::open`이 트리 연결에 `Catalog`로 주고, 드라이버가 PostgreSQL `application_name`, MySQL 연결 속성 `program_name`에 넣는다. SQLite는 알릴 곳이 없다. MySQL의 취소 연결(`KILL QUERY`)은 `DA-DB`다. 측정·확인 스크립트는 이것을 안다(`check_cancel.ps1`은 `pg_sleep`을 실행한 백엔드를 보고, `measure_memory.ps1`은 두 이름의 연결이 2개인지 센다).
   - **커밋하지 않은 DDL은 트리에 보이지 않는다.** 연결이 다르기 때문이다. 커밋한 뒤 새로고침하면 보인다.
 - **트리 작업**(`app/src/catalog_session.rs`, #24): 트리 연결 하나를 든 tokio 작업이다. 요청(스키마, 관계, 열 목록)을 받은 순서대로 하나씩 처리한다.
   - 요청마다 번호(`LoadId`, 늘기만 한다)를 붙이고 `CancelGate::begin`으로 시작한다. 늦게 닿은 취소가 다음 조회를 멈추지 않게 하려는 것이다(아래 "취소 순서").

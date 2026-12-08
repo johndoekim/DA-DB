@@ -63,6 +63,7 @@ pub fn file_config(path: impl Into<PathBuf>, access: AccessMode) -> ConnectionCo
     ConnectionConfig {
         target: Target::File(FileTarget { path: path.into() }),
         access,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     }
 }
 

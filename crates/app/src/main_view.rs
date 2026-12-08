@@ -5861,6 +5861,7 @@ mod tests {
                     route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
+                purpose: dadb_core::ConnectionPurpose::Editor,
             }),
             ..Probes::default()
         };
@@ -6383,6 +6384,7 @@ mod tests {
                     route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
+                purpose: dadb_core::ConnectionPurpose::Editor,
             }),
             expand: Some("public".into()),
             ..Probes::default()

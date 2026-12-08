@@ -1818,6 +1818,7 @@ mod tests {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         };
         let (session, mut events) = connect(Arc::new(driver), config, SessionOptions::default())
             .await

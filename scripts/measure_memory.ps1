@@ -10,8 +10,8 @@
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 -Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
-값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결(application_name='DA-DB')이 둘(에디터 연결과 스키마 트리 연결, #24)
-있는지 확인한다. 둘이 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결이 둘(에디터 연결 application_name='DA-DB'와 스키마 트리 연결
+'DA-DB tree', #24·#62) 있는지 확인한다. 둘이 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 -Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결한 상태의 메모리를 잴 때는
 TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/perf_measurement.md 4절).
 
@@ -67,7 +67,7 @@ $probeDb = if ($Connect) { $Matches.db } else { '' }
 
 # 컨테이너의 pg_stat_activity에서 앱 연결 수를 센다.
 function Get-AppConnectionCount {
-  $count = docker exec $Container psql -U $probeUser -d $probeDb -Atc "select count(*) from pg_stat_activity where application_name = 'DA-DB'" 2>$null
+  $count = docker exec $Container psql -U $probeUser -d $probeDb -Atc "select count(*) from pg_stat_activity where application_name in ('DA-DB', 'DA-DB tree')" 2>$null
   if ($LASTEXITCODE -ne 0) { return -1 }
   return [int]($count | Select-Object -First 1)
 }

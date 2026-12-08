@@ -146,6 +146,13 @@ impl ResultChunk {
         let start = ix.checked_mul(self.width)?;
         self.values.get(start..start.checked_add(self.width)?)
     }
+
+    /// 이 묶음이 메모리에서 차지하는 대략의 바이트(값마다 [`Value::approx_bytes`]의 합). 결과 전체 메모리 상한을
+    /// 셀 때 쓴다. 받을 때 한 번 센다.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.values.iter().map(Value::approx_bytes).sum()
+    }
 }
 
 /// 정렬 방향.
@@ -297,6 +304,27 @@ mod tests {
 
     fn ints(values: impl IntoIterator<Item = i64>) -> Vec<Value> {
         values.into_iter().map(Value::Int).collect()
+    }
+
+    /// 묶음 크기는 값 자리와 문자열·바이트열 길이, 중첩 값을 더한다.
+    #[test]
+    fn chunk_approx_bytes_counts_text_and_nested_values() {
+        let slot = size_of::<Value>();
+        let chunk = ResultChunk::new(
+            2,
+            vec![
+                Value::Int(1),
+                Value::Text("가나".into()),
+                Value::Null,
+                Value::Bytes(vec![0; 10].into()),
+            ],
+        )
+        .unwrap();
+        // "가나"는 6바이트다.
+        assert_eq!(chunk.approx_bytes(), 4 * slot + 6 + 10);
+
+        let nested = Value::Composite(vec![Value::Text("abc".into()), Value::Int(2)].into());
+        assert_eq!(nested.approx_bytes(), slot + (slot + 3) + slot);
     }
 
     fn two_columns() -> Arc<[ColumnInfo]> {

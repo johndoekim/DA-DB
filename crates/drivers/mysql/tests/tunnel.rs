@@ -55,6 +55,7 @@ async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
             route: Route::Tunnel(Arc::new(SilentTunnel)),
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     let Err(err) = MySqlDriver.connect(&config).await else {

@@ -25,6 +25,27 @@ async fn connects_and_runs_a_query() {
     );
 }
 
+/// 에디터 연결과 트리 연결은 서버에 다른 앱 이름으로 알린다(`pg_stat_activity.application_name`).
+#[tokio::test(flavor = "multi_thread")]
+async fn application_name_follows_purpose() {
+    let (_pg, config) = start_postgres().await;
+    let mut editor = connect(&config).await;
+    let catalog_config = dadb_core::ConnectionConfig {
+        purpose: dadb_core::ConnectionPurpose::Catalog,
+        ..config.clone()
+    };
+    let mut catalog = connect(&catalog_config).await;
+
+    assert_eq!(
+        all_rows(&mut *editor, "SHOW application_name").await,
+        vec![vec![Value::Text("DA-DB".into())]]
+    );
+    assert_eq!(
+        all_rows(&mut *catalog, "SHOW application_name").await,
+        vec![vec![Value::Text("DA-DB tree".into())]]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_is_rejected_without_leaking_it() {
     let (_pg, mut config) = start_postgres().await;
@@ -97,6 +118,7 @@ async fn unresponsive_server_times_out() {
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     let start = Instant::now();
@@ -192,6 +214,7 @@ async fn unsupported_auth_method_is_reported() {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         };
 
         let Err(err) = PostgresDriver.connect(&config).await else {
@@ -224,6 +247,7 @@ async fn auth_failure_keeps_its_reason() {
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     let Err(err) = PostgresDriver.connect(&config).await else {
@@ -252,6 +276,7 @@ async fn file_target_is_unsupported() {
             path: "app.db".into(),
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     let Err(err) = PostgresDriver.connect(&config).await else {

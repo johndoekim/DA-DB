@@ -39,6 +39,7 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     })
 }
 

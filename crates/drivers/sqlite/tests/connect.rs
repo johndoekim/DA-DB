@@ -112,6 +112,7 @@ async fn network_target_is_unsupported() {
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     assert!(matches!(

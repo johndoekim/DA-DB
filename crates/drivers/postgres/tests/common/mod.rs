@@ -67,6 +67,7 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     }
 }
 
