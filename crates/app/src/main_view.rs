@@ -175,7 +175,7 @@ impl ConnectRequest {
     }
 }
 
-/// 측정 모드 설정. 모두 결과 파일 경로이고, 측정이 아니면 `None`이다.
+/// 측정·화면 확인용 설정(환경 변수에서 읽는다). 측정이 아니면 모두 `None`이다.
 #[derive(Default)]
 pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
@@ -362,21 +362,21 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        Theme::change(theme_mode(fixed, window.appearance()), Some(window), cx);
+        apply_theme(theme_mode(fixed, window.appearance()), window, cx);
         cx.observe_window_appearance(window, |view, window, cx| {
             view.follow_appearance(window.appearance(), window, cx);
         })
     }
 
-    /// OS의 밝게·어둡게가 바뀌면 테마를 따라 바꾼다. 테마를 고정했으면 그대로 둔다. `Theme::change`가 모든
-    /// 창을 다시 그린다. 앱의 색은 그릴 때마다 테마에서 읽으므로 따로 알릴 것이 없다.
+    /// OS의 밝게·어둡게가 바뀌면 테마를 따라 바꾼다. 테마를 고정했으면 그대로 둔다. 앱의 색은 그릴 때마다
+    /// 테마에서 읽으므로 따로 알릴 것이 없다.
     fn follow_appearance(
         &mut self,
         appearance: WindowAppearance,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        Theme::change(theme_mode(self.fixed_theme, appearance), Some(window), cx);
+        apply_theme(theme_mode(self.fixed_theme, appearance), window, cx);
     }
 
     /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
@@ -1411,6 +1411,14 @@ fn schedule_ready_record(
     });
 }
 
+/// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
+/// 읽어 적용하고 모든 창을 다시 그린다.
+fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    if cx.theme().mode != mode {
+        Theme::change(mode, Some(window), cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -1430,7 +1438,7 @@ mod tests {
         Nullability, Password, Route, Target, TargetForm, TlsMode, TransactionStatus, Transport,
     };
     use gpui_kit::component::table::TableState;
-    use gpui_kit::component::{ActiveTheme as _, ThemeMode};
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
@@ -6982,6 +6990,28 @@ mod tests {
         .unwrap();
     }
 
+    /// 창을 열고, `MainView::new`가 끝난 바로 그때(첫 프레임 전)의 테마 모드를 돌려준다. GPUI `open_window`는
+    /// 루트 뷰를 만든 뒤 모양 관찰자를 한 번 부르는데, 그것은 첫 그리기 뒤라서 창을 연 뒤의 테마만 보면
+    /// 첫 프레임의 테마를 알 수 없다.
+    fn theme_when_built(cx: &mut TestAppContext, fixture: &Fixture, probes: Probes) -> ThemeMode {
+        let storage = Storage {
+            config_dir: Some(fixture.dir.path().to_owned()),
+            keychain: Arc::clone(&fixture.keychain),
+            tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+        };
+        let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
+        cx.update(|cx| {
+            let mut built = None;
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| MainView::new(window, cx, probes, vec![driver], storage));
+                built = Some(cx.theme().mode);
+                view
+            })
+            .unwrap();
+            built.unwrap()
+        })
+    }
+
     #[gpui_kit::test]
     fn fixed_dark_theme_applies_before_first_frame(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -6991,10 +7021,24 @@ mod tests {
             theme: Some(ThemeMode::Dark),
             ..Probes::default()
         };
-        // 창을 여는 것만으로(첫 프레임을 그리기 전에) 어두운 테마여야 한다.
-        let _opened = open_raw(cx, &fx, probes);
 
+        assert_eq!(theme_when_built(cx, &fx, probes), ThemeMode::Dark);
         assert_eq!(theme_modes(cx), (ThemeMode::Dark, ThemeMode::Dark));
+    }
+
+    #[gpui_kit::test]
+    fn window_appearance_decides_theme_before_first_frame(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        // 앞의 테마가 어둡게여도, 고정하지 않았으면 창의 모양(테스트 창은 밝게)을 따른다.
+        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        let fx = Fixture::new();
+
+        assert_eq!(
+            theme_when_built(cx, &fx, Probes::default()),
+            ThemeMode::Light
+        );
+        assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
     }
 
     #[gpui_kit::test]

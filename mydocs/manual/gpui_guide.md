@@ -77,6 +77,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `Theme::change`가 모든 창을 다시 그린다. 창 바탕색·기본 글자색(`gpui-component` 루트), 에디터 문법 강조(그릴 때 `highlight_theme`를 읽는다)가 함께 바뀐다. **앱 코드는 색을 들고 있지 않고 그릴 때마다 `cx.theme()`에서 읽는다.** 직접 쓴 색(`rgb(…)`)도 두지 않는다. 그래야 테마를 바꿔도 남는 색이 없다.
   - **`danger` 바탕 위 글자에 `danger_foreground`를 그대로 쓰지 않는다.** 기본 어두운 테마는 red-400 바탕에 red-600 글자라 대비가 약 1.75:1이다. 칠한 바탕 위 글자는 `theme::danger_text`(대비 4.5:1 미만이면 바탕색·글자색 가운데 대비가 큰 쪽)를 쓴다.
   - 헤드리스 테스트는 OS 모양 바뀜을 흉내 낼 수 없다(`TestWindow::simulate_appearance_change`에 닿는 공개 API가 없다). 구독이 부르는 메서드(`follow_appearance`)를 직접 부른다. 테스트 창의 모양은 밝게다.
+  - **GPUI `open_window`는 루트 뷰를 만든 뒤 모양 관찰자를 한 번 부른다**(`window.defer`로 `appearance_changed`). 첫 그리기 뒤라서, 창을 연 뒤의 테마만 보는 테스트는 `new`에서 테마를 정했는지(첫 프레임이 맞는 테마인지) 가리지 못한다. 그래서 테스트는 `MainView::new`가 끝난 바로 그때의 테마를 본다(`theme_when_built`). 모드가 같으면 `Theme::change`를 부르지 않는다(모드가 같아도 테마를 다시 적용하고 모든 창을 다시 그린다).
   - 화면 확인은 `DADB_PROBE_THEME`(`light`, `dark`)으로 테마를 고정해 띄운다(`capture_app.ps1 -Theme`). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS 설정을 바꾸면 원래 세션 화면도 바뀐다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
