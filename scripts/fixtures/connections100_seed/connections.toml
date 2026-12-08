@@ -1,0 +1,1304 @@
+# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
+# 측정 스크립트용 예시 연결 100개(scripts/fixtures/connections100_seed, #62 18-3). 모두 "연결할 때 묻기"라 키체인을
+# 쓰지 않는다. measure_startup.ps1·measure_memory.ps1 -Seed로 넣어 연결 100개 패널의 콜드 스타트와 대기 메모리를 잰다.
+version = 5
+
+[[connections]]
+id = "3001"
+name = "측정용 001"
+driver = "postgres"
+host = "db001.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3002"
+name = "측정용 002"
+driver = "postgres"
+host = "db002.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3003"
+name = "측정용 003"
+driver = "postgres"
+host = "db003.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3004"
+name = "측정용 004"
+driver = "postgres"
+host = "db004.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3005"
+name = "측정용 005"
+driver = "postgres"
+host = "db005.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3006"
+name = "측정용 006"
+driver = "postgres"
+host = "db006.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3007"
+name = "측정용 007"
+driver = "postgres"
+host = "db007.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3008"
+name = "측정용 008"
+driver = "postgres"
+host = "db008.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3009"
+name = "측정용 009"
+driver = "postgres"
+host = "db009.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3010"
+name = "측정용 010"
+driver = "postgres"
+host = "db010.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3011"
+name = "측정용 011"
+driver = "postgres"
+host = "db011.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3012"
+name = "측정용 012"
+driver = "postgres"
+host = "db012.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3013"
+name = "측정용 013"
+driver = "postgres"
+host = "db013.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3014"
+name = "측정용 014"
+driver = "postgres"
+host = "db014.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3015"
+name = "측정용 015"
+driver = "postgres"
+host = "db015.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3016"
+name = "측정용 016"
+driver = "postgres"
+host = "db016.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3017"
+name = "측정용 017"
+driver = "postgres"
+host = "db017.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3018"
+name = "측정용 018"
+driver = "postgres"
+host = "db018.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3019"
+name = "측정용 019"
+driver = "postgres"
+host = "db019.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3020"
+name = "측정용 020"
+driver = "postgres"
+host = "db020.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3021"
+name = "측정용 021"
+driver = "postgres"
+host = "db021.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3022"
+name = "측정용 022"
+driver = "postgres"
+host = "db022.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3023"
+name = "측정용 023"
+driver = "postgres"
+host = "db023.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3024"
+name = "측정용 024"
+driver = "postgres"
+host = "db024.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3025"
+name = "측정용 025"
+driver = "postgres"
+host = "db025.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3026"
+name = "측정용 026"
+driver = "postgres"
+host = "db026.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3027"
+name = "측정용 027"
+driver = "postgres"
+host = "db027.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3028"
+name = "측정용 028"
+driver = "postgres"
+host = "db028.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3029"
+name = "측정용 029"
+driver = "postgres"
+host = "db029.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3030"
+name = "측정용 030"
+driver = "postgres"
+host = "db030.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3031"
+name = "측정용 031"
+driver = "postgres"
+host = "db031.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3032"
+name = "측정용 032"
+driver = "postgres"
+host = "db032.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3033"
+name = "측정용 033"
+driver = "postgres"
+host = "db033.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3034"
+name = "측정용 034"
+driver = "postgres"
+host = "db034.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3035"
+name = "측정용 035"
+driver = "postgres"
+host = "db035.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3036"
+name = "측정용 036"
+driver = "postgres"
+host = "db036.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3037"
+name = "측정용 037"
+driver = "postgres"
+host = "db037.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3038"
+name = "측정용 038"
+driver = "postgres"
+host = "db038.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3039"
+name = "측정용 039"
+driver = "postgres"
+host = "db039.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3040"
+name = "측정용 040"
+driver = "postgres"
+host = "db040.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3041"
+name = "측정용 041"
+driver = "postgres"
+host = "db041.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3042"
+name = "측정용 042"
+driver = "postgres"
+host = "db042.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3043"
+name = "측정용 043"
+driver = "postgres"
+host = "db043.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3044"
+name = "측정용 044"
+driver = "postgres"
+host = "db044.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3045"
+name = "측정용 045"
+driver = "postgres"
+host = "db045.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3046"
+name = "측정용 046"
+driver = "postgres"
+host = "db046.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3047"
+name = "측정용 047"
+driver = "postgres"
+host = "db047.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3048"
+name = "측정용 048"
+driver = "postgres"
+host = "db048.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3049"
+name = "측정용 049"
+driver = "postgres"
+host = "db049.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3050"
+name = "측정용 050"
+driver = "postgres"
+host = "db050.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3051"
+name = "측정용 051"
+driver = "postgres"
+host = "db051.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3052"
+name = "측정용 052"
+driver = "postgres"
+host = "db052.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3053"
+name = "측정용 053"
+driver = "postgres"
+host = "db053.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3054"
+name = "측정용 054"
+driver = "postgres"
+host = "db054.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3055"
+name = "측정용 055"
+driver = "postgres"
+host = "db055.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3056"
+name = "측정용 056"
+driver = "postgres"
+host = "db056.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3057"
+name = "측정용 057"
+driver = "postgres"
+host = "db057.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3058"
+name = "측정용 058"
+driver = "postgres"
+host = "db058.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3059"
+name = "측정용 059"
+driver = "postgres"
+host = "db059.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3060"
+name = "측정용 060"
+driver = "postgres"
+host = "db060.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3061"
+name = "측정용 061"
+driver = "postgres"
+host = "db061.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3062"
+name = "측정용 062"
+driver = "postgres"
+host = "db062.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3063"
+name = "측정용 063"
+driver = "postgres"
+host = "db063.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3064"
+name = "측정용 064"
+driver = "postgres"
+host = "db064.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3065"
+name = "측정용 065"
+driver = "postgres"
+host = "db065.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3066"
+name = "측정용 066"
+driver = "postgres"
+host = "db066.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3067"
+name = "측정용 067"
+driver = "postgres"
+host = "db067.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3068"
+name = "측정용 068"
+driver = "postgres"
+host = "db068.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3069"
+name = "측정용 069"
+driver = "postgres"
+host = "db069.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3070"
+name = "측정용 070"
+driver = "postgres"
+host = "db070.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3071"
+name = "측정용 071"
+driver = "postgres"
+host = "db071.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3072"
+name = "측정용 072"
+driver = "postgres"
+host = "db072.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3073"
+name = "측정용 073"
+driver = "postgres"
+host = "db073.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3074"
+name = "측정용 074"
+driver = "postgres"
+host = "db074.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3075"
+name = "측정용 075"
+driver = "postgres"
+host = "db075.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3076"
+name = "측정용 076"
+driver = "postgres"
+host = "db076.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3077"
+name = "측정용 077"
+driver = "postgres"
+host = "db077.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3078"
+name = "측정용 078"
+driver = "postgres"
+host = "db078.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3079"
+name = "측정용 079"
+driver = "postgres"
+host = "db079.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3080"
+name = "측정용 080"
+driver = "postgres"
+host = "db080.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3081"
+name = "측정용 081"
+driver = "postgres"
+host = "db081.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3082"
+name = "측정용 082"
+driver = "postgres"
+host = "db082.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3083"
+name = "측정용 083"
+driver = "postgres"
+host = "db083.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3084"
+name = "측정용 084"
+driver = "postgres"
+host = "db084.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3085"
+name = "측정용 085"
+driver = "postgres"
+host = "db085.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3086"
+name = "측정용 086"
+driver = "postgres"
+host = "db086.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3087"
+name = "측정용 087"
+driver = "postgres"
+host = "db087.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3088"
+name = "측정용 088"
+driver = "postgres"
+host = "db088.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3089"
+name = "측정용 089"
+driver = "postgres"
+host = "db089.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3090"
+name = "측정용 090"
+driver = "postgres"
+host = "db090.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3091"
+name = "측정용 091"
+driver = "postgres"
+host = "db091.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3092"
+name = "측정용 092"
+driver = "postgres"
+host = "db092.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3093"
+name = "측정용 093"
+driver = "postgres"
+host = "db093.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3094"
+name = "측정용 094"
+driver = "postgres"
+host = "db094.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3095"
+name = "측정용 095"
+driver = "postgres"
+host = "db095.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3096"
+name = "측정용 096"
+driver = "postgres"
+host = "db096.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3097"
+name = "측정용 097"
+driver = "postgres"
+host = "db097.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3098"
+name = "측정용 098"
+driver = "postgres"
+host = "db098.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3099"
+name = "측정용 099"
+driver = "postgres"
+host = "db099.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"
+
+[[connections]]
+id = "3100"
+name = "측정용 100"
+driver = "postgres"
+host = "db100.example.invalid"
+port = 5432
+user = "measure"
+database = "measure"
+password = "ask"
+tls = "disable"
+access = "read-write"
+tag = "none"

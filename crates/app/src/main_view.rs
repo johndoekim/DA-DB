@@ -221,9 +221,9 @@ impl ConnectRequest {
 pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
     pub startup: Option<PathBuf>,
-    /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 연결한다.
+    /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 대상마다 연결한다.
     /// 저장된 연결 목록과 키체인을 거치지 않는다.
-    pub connect: Option<ConnectionConfig>,
+    pub connect: Vec<ConnectionConfig>,
     /// 측정 모드 연결 뒤 스키마 트리에서 펼칠 스키마(`DADB_PROBE_EXPAND`).
     pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
@@ -364,29 +364,42 @@ impl MainView {
                 .chain(watchers)
                 .collect(),
         };
-        if let Some(config) = probes.connect
-            && let Some(driver) = view.drivers.first().cloned()
-        {
+        if let Some(driver) = view.drivers.first().cloned() {
+            let expand = probes.expand.as_deref();
+            view.start_probe_connections(probes.connect, expand, &driver, window, cx);
+        }
+        view
+    }
+
+    /// 측정 모드 연결들을 맺는다(#62). 첫 연결은 처음 탭이 쓰고 측정 쿼리를 실행한다. 나머지는 열기만 한다(연결
+    /// 수에 따른 대기 메모리를 잰다).
+    fn start_probe_connections(
+        &mut self,
+        configs: Vec<ConnectionConfig>,
+        expand: Option<&str>,
+        driver: &Arc<dyn Driver>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.workspace.read(cx).active_key();
+        for (index, config) in configs.into_iter().enumerate() {
             let label = ConnectLabel {
                 name: connection_label(&config),
                 tag: ConnectionTag::Untagged,
             };
-            let key = LiveKey::Probe(0);
-            let (target, expand) = (label.name.clone(), probes.expand);
-            view.panel
-                .update(cx, |panel, cx| panel.set_probe(0, target, expand, cx));
-            let tab = view.workspace.read(cx).active_key();
+            let (target, expand) = (label.name.clone(), expand.map(str::to_owned));
+            self.panel
+                .update(cx, |panel, cx| panel.set_probe(index, target, expand, cx));
             let request = ConnectRequest {
-                driver,
+                driver: Arc::clone(driver),
                 config,
                 ssh: None,
                 label,
-                key,
-                tab: Some(tab),
+                key: LiveKey::Probe(index),
+                tab: (index == 0).then_some(tab),
             };
-            view.start_connect(request, window, cx);
+            self.start_connect(request, window, cx);
         }
-        view
     }
 
     /// 첫 프레임을 그리기 전에 테마를 정하고, OS의 밝게·어둡게가 바뀌면 따르도록 구독한다. 창의 모양은
@@ -1665,7 +1678,7 @@ impl MainView {
             panel.set_catalog(key, catalog, cx);
         });
         if connected
-            && matches!(key, LiveKey::Probe(_))
+            && key == LiveKey::Probe(0)
             && let (Some(tab), Some((sql, mode))) = (request.tab, self.probe_query.take())
         {
             // 측정 쿼리는 나누지 않고 한 문장으로 보낸다.
@@ -2014,24 +2027,25 @@ impl MainView {
         } = bar;
         let view = cx.entity().downgrade();
         let choices = Rc::new(choices);
-        let selector =
-            Button::new("tab-connection")
-                .label(label)
-                .dropdown_menu(move |menu, _, _| {
-                    choices.iter().fold(menu, |menu, (key, name)| {
-                        let (key, view) = (*key, view.clone());
-                        menu.item(
-                            PopupMenuItem::new(name.clone())
-                                .checked(key == current)
-                                .on_click(move |_, window, cx| {
-                                    view.update(cx, |view, cx| {
-                                        view.choose_tab_connection(tab, key, window, cx);
-                                    })
-                                    .ok();
-                                }),
-                        )
-                    })
-                });
+        let selector = Button::new("tab-connection")
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip("이 탭이 쓰는 연결")
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, (key, name)| {
+                    let (key, view) = (*key, view.clone());
+                    menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(key == current)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| {
+                                    view.choose_tab_connection(tab, key, window, cx);
+                                })
+                                .ok();
+                            }),
+                    )
+                })
+            });
         h_flex()
             .flex_none()
             .px_2()
@@ -6328,7 +6342,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let probes = Probes {
-            connect: Some(ConnectionConfig {
+            connect: vec![ConnectionConfig {
                 target: Target::Network(NetworkTarget {
                     host: "localhost".into(),
                     port: 5432,
@@ -6340,7 +6354,7 @@ mod tests {
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
-            }),
+            }],
             ..Probes::default()
         };
 
@@ -6856,7 +6870,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let probes = Probes {
-            connect: Some(ConnectionConfig {
+            connect: vec![ConnectionConfig {
                 target: Target::Network(NetworkTarget {
                     host: "localhost".into(),
                     port: 5432,
@@ -6868,7 +6882,7 @@ mod tests {
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
-            }),
+            }],
             expand: Some("public".into()),
             ..Probes::default()
         };
@@ -6884,6 +6898,63 @@ mod tests {
         });
         let users = tree_node(cx, &view, &["public", "users"]);
         assert_eq!(wait_row(cx, handle, users), "users");
+    }
+
+    /// 측정 모드 연결을 여러 개 주면 대상마다 연결한다(#62). 첫 연결은 처음 탭이 쓰고 나머지는 열기만 한다.
+    #[gpui_kit::test]
+    fn probe_mode_opens_every_target(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let target = |database: &str| ConnectionConfig {
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("probe-pw"),
+                database: database.into(),
+                tls: TlsMode::Disable,
+                route: Route::Direct,
+            }),
+            access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
+        };
+        let probes = Probes {
+            connect: vec![target("first"), target("second"), target("third")],
+            ..Probes::default()
+        };
+
+        let (handle, view, state) = open_with(cx, &fx, probes);
+        let status_of = |cx: &mut TestAppContext, index| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .panel
+                    .read(cx)
+                    .status_of(LiveKey::Probe(index))
+                    .cloned()
+            })
+        };
+        settle(cx, |cx| {
+            (0..3).all(|index| {
+                matches!(
+                    status_of(cx, index),
+                    Some(ConnectionStatus::Connected { .. })
+                )
+            })
+        });
+
+        assert_eq!(
+            connected_name(cx, &view).as_deref(),
+            Some("postgres@localhost:5432/first")
+        );
+        assert!(exists(cx, handle, "conn-probe"));
+        assert!(exists(cx, handle, ("conn-probe", 2usize)));
+        assert_eq!(
+            shown(cx, handle, ("conn-probe-target", 2usize)).as_deref(),
+            Some("postgres@localhost:5432/third")
+        );
+        // 연결마다 에디터 연결과 트리 연결을 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 6);
     }
 
     /// 측정용: 관계 1만 개를 펼친 패널을 휠로 끝까지 내리며 그린 프레임의 시간. 헤드리스라 그리기(GPU)는

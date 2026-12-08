@@ -10,8 +10,9 @@
 측정 조건과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 -Connect를 주면 측정 모드 연결로 앱이 PostgreSQL에 연결한 상태에서 잰다(로드맵 합격 기준: 연결하고 결과가 없는 상태).
-값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결이 둘(에디터 연결 application_name='DA-DB'와 스키마 트리 연결
-'DA-DB tree', #24·#62) 있는지 확인한다. 둘이 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
+-Connect에 ;로 여러 대상을 주면 대상마다 연결한다(#62, 연결 수에 따른 메모리). 대상은 모두 -Container의 서버여야 한다.
+값을 읽은 뒤 -Container의 pg_stat_activity에 앱 연결이 대상마다 둘(에디터 연결 application_name='DA-DB'와 스키마 트리
+연결 'DA-DB tree', #24·#62) 있는지 확인한다. 그 수가 아니면 그 회는 무효다. 비밀번호는 앱의 환경변수에만 넣고 출력하지 않는다. 테스트 컨테이너에만 쓴다.
 -Tls로 측정 모드 연결의 TLS 모드(연결 파일의 값)를 정한다. 기본은 disable이다. TLS로 연결한 상태의 메모리를 잴 때는
 TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/perf_measurement.md 4절).
 
@@ -29,12 +30,13 @@ pwsh scripts/measure_memory.ps1
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure -Expand big
+pwsh scripts/measure_memory.ps1 -Connect 'postgres@localhost:55432/postgres;postgres@localhost:55432/postgres;postgres@localhost:55432/postgres' -Password <테스트 비밀번호> -Container dadb-measure
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(1, 100)] [int]$Runs = 5,
   [ValidateRange(1, 600)] [int]$WaitSeconds = 10,
-  # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
+  # 측정 모드 연결 대상(사용자@호스트:포트/DB). ;로 여러 대상을 준다. 비우면 연결하지 않는다.
   [string]$Connect = '',
   [string]$Password = '',
   # 연결을 확인할 Docker 컨테이너 이름. -Connect를 주면 필요하다.
@@ -58,12 +60,17 @@ if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) 
 $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
 New-Item -ItemType Directory $configDir | Out-Null
 $fixture = Join-Path $PSScriptRoot 'fixtures/measure_connections.toml'
-if ($Connect -and -not ($Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$')) {
-  throw "-Connect는 사용자@호스트:포트/DB 꼴이다: $Connect"
+$targets = @($Connect -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($target in $targets) {
+  if (-not ($target -match '^[^@]+@[^:/]+:\d+/.+$')) { throw "-Connect의 대상은 사용자@호스트:포트/DB 꼴이다: $target" }
 }
 if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(연결 확인용)' }
+# 연결 수는 첫 대상의 사용자와 DB로 센다(pg_stat_activity는 서버의 모든 DB를 보인다).
+$null = $Connect -and ($targets[0] -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$')
 $probeUser = if ($Connect) { $Matches.user } else { '' }
 $probeDb = if ($Connect) { $Matches.db } else { '' }
+# 대상마다 에디터 연결과 트리 연결이다.
+$expectedConnections = 2 * $targets.Count
 
 # 컨테이너의 pg_stat_activity에서 앱 연결 수를 센다.
 function Get-AppConnectionCount {
@@ -135,8 +142,8 @@ function Measure-Once {
       PrivateWorkingSet = $privateWorkingSet
       GpuDedicated = $gpu.Dedicated
       GpuShared = $gpu.Shared
-      # 연결 측정에서 앱 연결이 정확히 둘(에디터와 트리)이 아니면 무효다.
-      Valid = (-not $Connect) -or ($connections -eq 2)
+      # 연결 측정에서 앱 연결이 대상마다 정확히 둘(에디터와 트리)이 아니면 무효다.
+      Valid = (-not $Connect) -or ($connections -eq $expectedConnections)
       Connections = $connections
     }
   }
@@ -155,7 +162,7 @@ function Get-Median($values) {
   return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
-$condition = if ($Connect) { "연결함($Connect, TLS 모드 $Tls)" } else { '연결 안 함' }
+$condition = if ($Connect) { "연결함(대상 $($targets.Count)개: $Connect, TLS 모드 $Tls)" } else { '연결 안 함' }
 "조건: $condition" | Out-Host
 try {
   $all = for ($i = 1; $i -le $Runs; $i++) {
