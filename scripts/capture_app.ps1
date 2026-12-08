@@ -11,10 +11,19 @@
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. -Connect를 주면 측정 모드 연결
 (DADB_PROBE_CONNECT)로 띄우고 연결 패널의 측정 연결 행이 '● 측정 연결'이 될 때까지 기다린다. 비밀번호는 앱의 환경변수에만 넣는다.
 
+-Seed를 주면 그 폴더의 파일(하위 폴더 포함)을 임시 설정 폴더에 복사한 뒤 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣을 때
+쓴다(예: scripts/fixtures/theme_seed). 복사한 connections.toml의 {{CONFIG_DIR}}은 임시 설정 폴더 경로로 바꾼다.
+
+-Theme light|dark는 앱을 그 테마로 고정해 띄운다(DADB_PROBE_THEME). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS
+설정을 바꾸지 않고 다른 테마를 보려고 둔다. 기본값 os는 OS 설정을 따른다.
+
 순서
 1. 앱 창을 -Width x -Height로 맞추고 맨 앞으로 가져온다.
 2. -Invoke의 이름(UI Automation 접근성 이름)을 차례로 누른다. InvokePattern이 있으면 그것으로, 없으면 가운데를 마우스로 누른다.
+   같은 이름이 여럿이면 InvokePattern이 있는 요소를 먼저 고른다(패널 머리글 '연결'과 연결 버튼).
    요소가 5초 안에 나타나지 않으면 이름을 밝히고 실패한다. -File로는 배열 인자를 넘길 수 없어 '|'로도 나눈다('+ 새 연결|TLS').
+   'key:'로 시작하는 단계는 누르지 않고 키를 보낸다. '+'로 이은 키를 차례로 누르고 거꾸로 뗀다('key:ctrl+enter',
+   'key:ctrl+home'). 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, home, end, up, down, left, right와 영문자·숫자 한 글자다.
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
 4. 앱을 끝낸다.
@@ -29,6 +38,7 @@
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Invoke '+ 새 연결' -Name dialog
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Name connected
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/fixtures/theme_seed -Invoke '운영 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter' -Name dark-run
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -40,7 +50,10 @@ param(
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
-  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
+  [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
+  # 설정 폴더에 미리 넣을 파일이 든 폴더. 상대 경로는 지금 폴더를 기준으로 푼다.
+  [string]$Seed = '',
+  [ValidateSet('os', 'light', 'dark')] [string]$Theme = 'os'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -48,6 +61,20 @@ $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
 $steps = @($Invoke | ForEach-Object { $_ -split '\|' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Seed) } else { '' }
+if ($seedPath -and -not (Test-Path $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
+
+# 'key:' 단계의 키 이름 → 가상 키 코드. 탐색 키는 확장 키로 보낸다(숫자 패드 키로 읽히지 않게).
+$virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27 }
+$extendedKeys = @('home', 'end', 'up', 'down', 'left', 'right')
+function Get-KeyCodes([string]$combo) {
+  foreach ($name in ($combo.ToLowerInvariant() -split '\+')) {
+    if ($virtualKeys.ContainsKey($name)) { [pscustomobject]@{ Code = [byte]$virtualKeys[$name]; Extended = $extendedKeys -contains $name } }
+    elseif ($name -match '^[a-z0-9]$') { [pscustomobject]@{ Code = [byte][char]$name.ToUpperInvariant(); Extended = $false } }
+    else { throw "모르는 키 이름: $name ($combo)" }
+  }
+}
+foreach ($step in $steps | Where-Object { $_.StartsWith('key:') }) { Get-KeyCodes $step.Substring(4) | Out-Null }
 $outDir = Join-Path $repoRoot ("target/screen/" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
@@ -72,6 +99,8 @@ public static class CaptureApp {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     public static void LeftClick() { mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
+    // 키를 누르거나 뗀다. KEYEVENTF_EXTENDEDKEY(1), KEYEVENTF_KEYUP(2)
+    public static void Key(byte vk, bool extended, bool up) { keybd_event(vk, 0, (extended ? 1u : 0u) | (up ? 2u : 0u), IntPtr.Zero); }
     // 포그라운드 잠금을 피하려고 Alt를 한 번 눌렀다 뗀 뒤 맨 앞으로 가져온다(check_ime.ps1과 같다).
     public static void Front(IntPtr hwnd) { keybd_event(0x12, 0, 0, IntPtr.Zero); keybd_event(0x12, 0, 2, IntPtr.Zero); SetForegroundWindow(hwnd); }
     public static Bitmap Window(IntPtr hwnd) {
@@ -104,9 +133,12 @@ public static class CaptureApp {
 }
 '@
 
+# 이름이 같은 요소가 여럿이면(패널 머리글 '연결'과 연결 버튼) 누를 수 있는(InvokePattern) 요소를 먼저 고른다.
 function Find-Named([string]$name) {
   $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
-  $script:root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+  $found = @($script:root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition))
+  $invokable = $found | Where-Object { [bool]$_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) } | Select-Object -First 1
+  if ($invokable) { $invokable } else { $found | Select-Object -First 1 }
 }
 
 # 요소가 나타날 때까지 기다렸다가 누른다. 늦게 생긴 요소를 놓치지 않게 UI Automation 뿌리를 다시 잡는다.
@@ -132,6 +164,18 @@ function Invoke-Named([string]$name) {
   Start-Sleep -Milliseconds 400
 }
 
+# 키를 차례로 누르고 거꾸로 뗀다. 앱 창을 맨 앞으로 가져온 뒤 보낸다.
+function Send-Keys([string]$combo) {
+  $keys = @(Get-KeyCodes $combo)
+  [CaptureApp]::Front($script:hwnd)
+  Start-Sleep -Milliseconds 100
+  foreach ($key in $keys) { [CaptureApp]::Key($key.Code, $key.Extended, $false) }
+  [array]::Reverse($keys)
+  foreach ($key in $keys) { [CaptureApp]::Key($key.Code, $key.Extended, $true) }
+  "키: $combo"
+  Start-Sleep -Milliseconds 400
+}
+
 function Save-Elements([string]$path) {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   $all = $script:root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
@@ -147,9 +191,10 @@ function Save-Elements([string]$path) {
 # ---- 앱 띄우기(check_ime.ps1과 같다)
 $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
 $psi.UseShellExecute = $false
-foreach ($var in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD', 'DADB_PROBE_TLS') {
+foreach ($var in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD', 'DADB_PROBE_TLS', 'DADB_PROBE_THEME') {
   $psi.Environment.Remove($var) | Out-Null
 }
+if ($Theme -ne 'os') { $psi.Environment['DADB_PROBE_THEME'] = $Theme }
 if ($Connect) {
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
@@ -157,6 +202,14 @@ if ($Connect) {
 }
 $configDir = Join-Path $outDir 'config'
 New-Item -ItemType Directory -Force $configDir | Out-Null
+if ($seedPath) {
+  Copy-Item (Join-Path $seedPath '*') $configDir -Recurse -Force
+  $connections = Join-Path $configDir 'connections.toml'
+  if (Test-Path $connections) {
+    $text = [IO.File]::ReadAllText($connections).Replace('{{CONFIG_DIR}}', $configDir)
+    [IO.File]::WriteAllText($connections, $text, [Text.UTF8Encoding]::new($false))
+  }
+}
 $psi.Environment['DADB_CONFIG_DIR'] = $configDir
 $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
 $proc = [Diagnostics.Process]::Start($psi)
@@ -183,7 +236,9 @@ try {
     }
     '연결됨: 측정 연결'
   }
-  foreach ($step in $steps) { Invoke-Named $step }
+  foreach ($step in $steps) {
+    if ($step.StartsWith('key:')) { Send-Keys $step.Substring(4) } else { Invoke-Named $step }
+  }
   Start-Sleep -Seconds $WaitSeconds
 
   $png = Join-Path $outDir "$Name.png"

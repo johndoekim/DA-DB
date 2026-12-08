@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-12-04
+last_verified: 2026-12-08
 ---
 
 # 성능 측정
@@ -74,6 +74,8 @@ docker rm -f dadb-measure-tls
   - 앱은 같은 GPU로 그리지만 화면이 원격 데스크톱을 거친다. 자식 세션에는 시작 프로그램도 한 번 더 뜬다. 그래서 기준값과 비교할 수 없다.
   - 자식 세션으로 옮기는 일은 기준값을 다시 잡는 별도 이슈로 한다.
   - 쿼리 취소와 한글 입력 확인은 판정이 상태(다음 프레임의 상태 줄, 입력란 값)라 자식 세션에서 돌려도 된다. #43에서 원래 세션과 같은 결과를 확인했다.
+- **`main`과 비교할 실행 파일 만들기**(#60): `git worktree add --detach target/wt-main main`으로 `main`을 꺼내 빌드하고, 실행 파일을 다른 폴더(`target/measure-main/`)에 복사해 둔다. 브랜치 실행 파일도 `target/measure-branch/`에 복사해 두고 둘을 `-Exe`로 넘긴다.
+  - worktree에서 `--target-dir`를 저장소의 `target`으로 주면 의존성을 다시 빌드하지 않아 빠르다. **다만 그 뒤 브랜치를 빌드해도 `dadb-app`을 다시 컴파일하지 않는다.** 두 트리의 크레이트가 같은 지문을 써서, 방금 빌드한 `main`이 최신으로 보인다. `cargo clean --release -p dadb-app` 뒤 브랜치를 빌드하고, 두 실행 파일이 다른지(크기, 해시, 새 문자열) 확인한다.
 - **VM에서 재지 않는다**: Hyper-V 같은 VM에는 기본으로 GPU가 없어 GPUI가 CPU로 그린다(소프트웨어 렌더링). 호스트 프로세스의 CPU 부하도 VM 안에서 보이지 않아 스크롤 측정의 무효 판정(6절)이 동작하지 않는다(#18에서 검토).
 
 ## 3. 콜드 스타트
