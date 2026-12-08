@@ -238,6 +238,28 @@ pub fn is_commit(sql: &str, dialect: SqlDialect) -> bool {
         .is_some_and(|statement| Statement::new(sql, &code_tokens(statement), dialect).is_commit())
 }
 
+/// 수동 커밋(#63)에서 트랜잭션 밖의 이 문장 앞에 `BEGIN`을 보낼지. 첫 문장의 앞 단어로 본다.
+///
+/// psql `AUTOCOMMIT off`와 같은 규칙이다. 트랜잭션 명령(`BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`,
+/// `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`)과, 트랜잭션 블록 안에서 실행할 수 없는 문장은 붙이지 않는다.
+/// 그런 문장은 수동 커밋에서도 바로 커밋된다.
+/// - PostgreSQL: `VACUUM`, 대상 없는 `CLUSTER`, `CREATE`·`DROP DATABASE`, `CREATE`·`DROP TABLESPACE`,
+///   `ALTER SYSTEM`, `DISCARD ALL`, `CREATE`·`DROP INDEX CONCURRENTLY`, `REINDEX`의 `CONCURRENTLY`·`DATABASE`·
+///   `SYSTEM`, `CREATE`·`ALTER`·`DROP SUBSCRIPTION`
+/// - SQLite: `VACUUM`
+/// - MySQL 드라이버는 서버의 `autocommit`을 쓰므로 부르지 않는다(트랜잭션 명령만 거짓이다).
+///
+/// 빈 문장과 주석만 있는 문장은 거짓이다.
+#[must_use]
+pub fn begins_implicitly(sql: &str, dialect: SqlDialect) -> bool {
+    let tokens = tokenize(sql, dialect);
+    statements(sql, &tokens, dialect)
+        .first()
+        .is_some_and(|statement| {
+            Statement::new(sql, &code_tokens(statement), dialect).begins_implicitly()
+        })
+}
+
 /// 확인을 받을 문장을 SQL에 나온 순서대로 찾는다.
 #[must_use]
 pub fn find_risks(sql: &str, dialect: SqlDialect) -> Vec<Risk> {
@@ -618,6 +640,65 @@ impl<'a> Statement<'a> {
             previous = Some(index);
         }
         None
+    }
+
+    /// 수동 커밋에서 앞에 `BEGIN`을 붙일 문장인지([`begins_implicitly`]).
+    fn begins_implicitly(&self) -> bool {
+        if self.tokens.is_empty() {
+            return false;
+        }
+        let transaction_word = self.is_any(
+            0,
+            &[
+                "BEGIN",
+                "START",
+                "COMMIT",
+                "END",
+                "ROLLBACK",
+                "ABORT",
+                "SAVEPOINT",
+                "RELEASE",
+            ],
+        ) || (self.is(0, "PREPARE") && self.is(1, "TRANSACTION"));
+        if transaction_word {
+            return false;
+        }
+        match self.dialect {
+            SqlDialect::Postgres => !self.postgres_outside_block(),
+            SqlDialect::Sqlite => !self.is(0, "VACUUM"),
+            SqlDialect::MySql => true,
+        }
+    }
+
+    /// PostgreSQL 서버에서 트랜잭션 블록 안에 둘 수 없는 문장인지.
+    fn postgres_outside_block(&self) -> bool {
+        // 앞 몇 단어 안의 `CONCURRENTLY`(`CREATE UNIQUE INDEX CONCURRENTLY`, `REINDEX (VERBOSE) TABLE CONCURRENTLY`).
+        let concurrently = (1..6).any(|index| self.is(index, "CONCURRENTLY"));
+        if self.is(0, "VACUUM") || (self.is(0, "ALTER") && self.is(1, "SYSTEM")) {
+            return true;
+        }
+        if self.is(0, "DISCARD") && self.is(1, "ALL") {
+            return true;
+        }
+        // 대상 없는 `CLUSTER`(`CLUSTER`, `CLUSTER VERBOSE`)만 블록 밖이다.
+        if self.is(0, "CLUSTER")
+            && self
+                .same_depth(1, self.tokens.len())
+                .all(|index| self.is(index, "VERBOSE"))
+        {
+            return true;
+        }
+        if self.is_any(0, &["CREATE", "DROP"]) && self.is_any(1, &["DATABASE", "TABLESPACE"]) {
+            return true;
+        }
+        if self.is_any(0, &["CREATE", "ALTER", "DROP"]) && self.is(1, "SUBSCRIPTION") {
+            return true;
+        }
+        if self.is_any(0, &["CREATE", "DROP"]) && concurrently {
+            return true;
+        }
+        self.is(0, "REINDEX")
+            && (concurrently || (1..4).any(|index| self.is_any(index, &["DATABASE", "SYSTEM"])))
     }
 
     /// 커밋 문장인지([`is_commit`]). MySQL 서버에서 문장 처음의 `END`는 저장 프로그램 본문 밖에서 쓸 수 없다.

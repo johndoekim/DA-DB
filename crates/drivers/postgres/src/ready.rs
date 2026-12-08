@@ -16,8 +16,11 @@
 //!
 //! 명령이 끝났다는 응답(`CommandComplete`)의 태그도 `tokio-postgres`가 영향받은 행 수만 꺼내고 버린다. 실패한
 //! 트랜잭션의 `COMMIT`은 에러 없이 태그 `ROLLBACK`으로 끝나므로, 응답 주기(`ReadyForQuery`까지)마다 이 태그가
-//! 있었는지 적는다. 본문을 견주는 것은 길이가 이 태그와 같은 `CommandComplete`뿐이고, 다른 메시지는 길이만큼
+//! 있었는지 적는다. 행 수가 없는 태그(`COMMIT`, `CREATE TABLE` 등)도 `tokio-postgres`는 0행으로 바꾸므로 같은 주기에
+//! 적는다(#63, 53-1). 본문을 읽는 것은 [`TAG_MAX`]바이트 이하의 `CommandComplete`뿐이고, 다른 메시지는 길이만큼
 //! 건너뛴다.
+//!
+//! 읽기가 끝(0바이트)이나 에러로 끝나면 더 올 응답이 없으므로 기다리는 쪽을 깨운다(#63, 35-3).
 
 use std::io;
 use std::pin::Pin;
@@ -43,6 +46,12 @@ const ERROR_RESPONSE: u8 = b'E';
 const COMMAND_COMPLETE: u8 = b'C';
 /// 트랜잭션을 롤백했다는 `CommandComplete`의 본문(태그와 끝의 NUL).
 const ROLLBACK_TAG: &[u8] = b"ROLLBACK\0";
+/// 본문을 읽는 `CommandComplete`의 최대 길이(태그와 끝의 NUL). 서버 태그는 이보다 짧다(`INSERT 0 123456789` 등).
+const TAG_MAX: usize = 64;
+/// 영향받은 행 수를 싣는 태그의 첫 단어. 그 밖의 태그는 행 수가 없다.
+const COUNTED_TAGS: [&[u8]; 8] = [
+    b"INSERT", b"UPDATE", b"DELETE", b"SELECT", b"MERGE", b"COPY", b"FETCH", b"MOVE",
+];
 /// 메시지 머리: 종류 1바이트와 길이(자신 포함) 4바이트.
 const HEADER_LEN: usize = 5;
 /// 길이 칸이 세는 자기 자신의 크기. 길이가 이보다 작으면 메시지가 아니다.
@@ -57,9 +66,12 @@ enum State {
     Header { buf: [u8; HEADER_LEN], got: usize },
     /// 본문 `left`바이트가 남았다. `ready`면 `ReadyForQuery`의 상태 바이트 하나다.
     Body { left: usize, ready: bool },
-    /// 길이가 [`ROLLBACK_TAG`]와 같은 `CommandComplete`의 본문을 견준다. `got`바이트를 봤고, `same`이면 지금까지
-    /// 같다.
-    Tag { got: usize, same: bool },
+    /// [`TAG_MAX`] 이하인 `CommandComplete`의 본문을 모은다. `len`바이트 가운데 `got`바이트를 모았다.
+    Tag {
+        buf: [u8; TAG_MAX],
+        got: usize,
+        len: usize,
+    },
     /// TLS 층이 맡았다. 더 보지 않는다.
     Handed,
     /// 경계를 잃었다(메시지가 될 수 없는 길이). 더 보지 않는다.
@@ -75,6 +87,8 @@ pub(crate) enum Event {
     Ready(u8),
     /// 태그가 `ROLLBACK`인 `CommandComplete`를 다 읽었다.
     Rollback,
+    /// 행 수가 없는 태그(`COMMIT`, `CREATE TABLE` 등)의 `CommandComplete`를 다 읽었다.
+    Uncounted,
 }
 
 /// 서버가 보낸 바이트에서 메시지 경계를 따라간다. I/O가 없는 상태 기계다.
@@ -136,9 +150,14 @@ impl Frames {
                         self.state = match usize::try_from(u32::from_be_bytes(len)) {
                             Ok(len)
                                 if kind == COMMAND_COMPLETE
-                                    && len == LENGTH_LEN + ROLLBACK_TAG.len() =>
+                                    && len > LENGTH_LEN
+                                    && len - LENGTH_LEN <= TAG_MAX =>
                             {
-                                State::Tag { got: 0, same: true }
+                                State::Tag {
+                                    buf: [0; TAG_MAX],
+                                    got: 0,
+                                    len: len - LENGTH_LEN,
+                                }
                             }
                             Ok(len) if len >= LENGTH_LEN => State::Body {
                                 left: len - LENGTH_LEN,
@@ -159,14 +178,18 @@ impl Frames {
                     bytes = &bytes[take..];
                     self.end_empty_body();
                 }
-                State::Tag { got, same } => {
-                    let take = (ROLLBACK_TAG.len() - *got).min(bytes.len());
-                    *same &= bytes[..take] == ROLLBACK_TAG[*got..*got + take];
+                State::Tag { buf, got, len } => {
+                    let take = (*len - *got).min(bytes.len());
+                    buf[*got..*got + take].copy_from_slice(&bytes[..take]);
                     *got += take;
                     bytes = &bytes[take..];
-                    if *got == ROLLBACK_TAG.len() {
-                        if *same {
+                    if *got == *len {
+                        let body = &buf[..*len];
+                        if body == ROLLBACK_TAG {
                             on_event(Event::Rollback);
+                        }
+                        if !tag_has_count(body) {
+                            on_event(Event::Uncounted);
                         }
                         self.state = State::Header {
                             buf: [0; HEADER_LEN],
@@ -189,6 +212,15 @@ impl Frames {
     }
 }
 
+/// `CommandComplete` 본문(태그와 끝의 NUL)이 영향받은 행 수를 싣는지. 첫 단어로 본다.
+fn tag_has_count(body: &[u8]) -> bool {
+    let first = body
+        .split(|byte| *byte == b' ' || *byte == 0)
+        .next()
+        .unwrap_or_default();
+    COUNTED_TAGS.contains(&first)
+}
+
 /// 연결 하나의 상태 기록. 소켓 층과 TLS 층의 관찰기가 같이 쓴다. 한 번에 한 층만 기록한다.
 pub(crate) struct ReadyLog {
     status: Arc<TransactionWatch>,
@@ -203,6 +235,12 @@ pub(crate) struct ReadyLog {
     rollback_seen: AtomicBool,
     /// 마지막으로 끝난 응답 주기에 `ROLLBACK` 태그가 있었다.
     last_rolled_back: AtomicBool,
+    /// 지금 응답 주기에 행 수가 없는 태그를 봤다.
+    uncounted_seen: AtomicBool,
+    /// 마지막으로 끝난 응답 주기에 행 수가 없는 태그가 있었다.
+    last_uncounted: AtomicBool,
+    /// 읽기가 끝나거나(0바이트) 에러가 났다. 더 올 응답이 없다.
+    closed: AtomicBool,
 }
 
 impl ReadyLog {
@@ -215,6 +253,9 @@ impl ReadyLog {
             blind: AtomicBool::new(false),
             rollback_seen: AtomicBool::new(false),
             last_rolled_back: AtomicBool::new(false),
+            uncounted_seen: AtomicBool::new(false),
+            last_uncounted: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -233,6 +274,28 @@ impl ReadyLog {
         self.rollback_seen.store(true, Ordering::SeqCst);
     }
 
+    /// 지금 응답 주기에 행 수가 없는 태그를 봤다.
+    pub(crate) fn record_uncounted(&self) {
+        self.uncounted_seen.store(true, Ordering::SeqCst);
+    }
+
+    /// 마지막으로 끝난 응답 주기에 행 수가 없는 태그가 있었는지(#63, 53-1). 경계를 잃은 연결은 `false`다(행 수를
+    /// `tokio-postgres`의 값대로 둔다).
+    pub(crate) fn last_cycle_uncounted(&self) -> bool {
+        !self.blind.load(Ordering::SeqCst) && self.last_uncounted.load(Ordering::SeqCst)
+    }
+
+    /// 경계를 잃어 상태를 알 수 없다(그때 상태 칸은 "트랜잭션 안"이다, [`Self::go_blind`]).
+    pub(crate) fn is_blind(&self) -> bool {
+        self.blind.load(Ordering::SeqCst)
+    }
+
+    /// 읽기가 끝나거나 에러가 났다. 더 올 응답이 없으므로 기다리는 쪽을 깨우고 앞으로 기다리지 않게 한다.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.arrived.notify_waiters();
+    }
+
     /// 마지막으로 끝난 응답 주기(`ReadyForQuery`까지)에 `ROLLBACK` 태그가 있었는지.
     ///
     /// 열 없는 결과를 `ReadyForQuery`까지 받은 `execute`가 읽으면 그 문장의 실행 주기다. 서버는 응답을 요청 순서대로
@@ -247,6 +310,10 @@ impl ReadyLog {
     pub(crate) fn record(&self, status: u8) {
         self.last_rolled_back.store(
             self.rollback_seen.swap(false, Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.last_uncounted.store(
+            self.uncounted_seen.swap(false, Ordering::SeqCst),
             Ordering::SeqCst,
         );
         let status = match status {
@@ -286,6 +353,7 @@ impl ReadyLog {
                 let notified = self.arrived.notified();
                 if self.answered.load(Ordering::SeqCst) >= target
                     || self.blind.load(Ordering::SeqCst)
+                    || self.closed.load(Ordering::SeqCst)
                 {
                     return;
                 }
@@ -317,13 +385,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let room = buf.remaining() > 0;
+        let read = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
+        // 자리가 있는데 0바이트면 끝이다. 끝이나 에러 뒤로는 응답이 오지 않는다(35-3).
+        if read.is_err() || (room && buf.filled().len() == before) {
+            this.log.close();
+        }
+        read?;
         let log = &this.log;
         this.frames
             .feed(&buf.filled()[before..], |event| match event {
                 Event::Error => log.record_error(),
                 Event::Ready(status) => log.record(status),
                 Event::Rollback => log.record_rollback(),
+                Event::Uncounted => log.record_uncounted(),
             });
         if this.frames.lost() {
             log.go_blind();
@@ -415,14 +490,94 @@ mod tests {
         let mut seen = Vec::new();
         for bytes in reads {
             frames.feed(bytes, |event| {
-                seen.push(match event {
-                    Event::Ready(status) => status,
-                    Event::Error => b'!',
-                    Event::Rollback => b'R',
+                seen.extend(match event {
+                    Event::Ready(status) => Some(status),
+                    Event::Error => Some(b'!'),
+                    Event::Rollback => Some(b'R'),
+                    Event::Uncounted => None,
                 });
             });
         }
         seen
+    }
+
+    /// 먹인 바이트에서 행 수가 없는 태그를 몇 번 알렸는지.
+    fn uncounted(reads: &[&[u8]]) -> usize {
+        let mut frames = Frames::new(false);
+        let mut count = 0;
+        for bytes in reads {
+            frames.feed(bytes, |event| {
+                if event == Event::Uncounted {
+                    count += 1;
+                }
+            });
+        }
+        count
+    }
+
+    /// 행 수가 없는 태그만 알린다. 나뉘어 와도 같다(53-1).
+    #[test]
+    fn uncounted_tags_are_reported() {
+        for counted in [
+            "INSERT 0 3",
+            "UPDATE 2",
+            "DELETE 0",
+            "SELECT 10",
+            "MERGE 1",
+            "COPY 5",
+            "FETCH 1",
+            "MOVE 0",
+        ] {
+            assert_eq!(
+                uncounted(&[&[tag(counted), ready(b'I')].concat()]),
+                0,
+                "{counted}"
+            );
+        }
+        for plain in [
+            "COMMIT",
+            "BEGIN",
+            "CREATE TABLE",
+            "ROLLBACK",
+            "SET",
+            "VACUUM",
+            "CALL",
+        ] {
+            let stream = [tag(plain), ready(b'I')].concat();
+            assert_eq!(uncounted(&[&stream]), 1, "{plain}");
+            let reads: Vec<&[u8]> = stream.chunks(2).collect();
+            assert_eq!(uncounted(&reads), 1, "{plain}");
+        }
+        // 너무 긴 본문은 읽지 않는다(행 수는 `tokio-postgres`의 값대로).
+        let long = "X".repeat(super::TAG_MAX);
+        assert_eq!(uncounted(&[&[tag(&long), ready(b'I')].concat()]), 0);
+    }
+
+    /// 응답 주기마다 행 수 없는 태그가 있었는지 적는다.
+    #[test]
+    fn uncounted_is_recorded_per_cycle() {
+        let log = ReadyLog::new();
+        log.record_uncounted();
+        log.record(b'I');
+        assert!(log.last_cycle_uncounted());
+        log.record(b'I');
+        assert!(!log.last_cycle_uncounted());
+    }
+
+    /// 읽기가 끝(0바이트)나면 답을 받지 못한 에러를 기다리지 않는다(35-3).
+    #[tokio::test]
+    async fn end_of_stream_stops_waiting() {
+        use tokio::io::AsyncReadExt as _;
+
+        let log = std::sync::Arc::new(ReadyLog::new());
+        log.record_error();
+        let mut watched = Watched::new(&b""[..], Frames::new(false), std::sync::Arc::clone(&log));
+        let mut buf = [0_u8; 16];
+        assert_eq!(watched.read(&mut buf).await.unwrap(), 0);
+
+        let start = std::time::Instant::now();
+        log.settle().await;
+        assert!(start.elapsed() < SETTLE_LIMIT / 2, "{:?}", start.elapsed());
     }
 
     #[test]

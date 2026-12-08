@@ -487,3 +487,65 @@ fn inserted_statement_is_the_one_to_run() {
         assert_eq!(chosen, ["SELECT 3"], "{sql:?} → {edited:?}");
     }
 }
+
+/// 수동 커밋에서 `BEGIN`을 붙일지(#63). psql `AUTOCOMMIT off`와 같은 규칙이다.
+#[test]
+fn postgres_begins_implicitly_except_transaction_and_block_outside_statements() {
+    let begins = |sql| super::begins_implicitly(sql, SqlDialect::Postgres);
+    for sql in [
+        "SELECT 1",
+        "insert into t values (1)",
+        "UPDATE t SET a = 1",
+        "CREATE TABLE t (a int)",
+        "CREATE INDEX i ON t (a)",
+        "DROP INDEX i",
+        "REINDEX TABLE t",
+        "CLUSTER t USING i",
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "SET search_path = app",
+        "  -- 주석\n  select 1",
+    ] {
+        assert!(begins(sql), "{sql}");
+    }
+    for sql in [
+        "",
+        "-- 주석만",
+        "BEGIN",
+        "start transaction",
+        "COMMIT",
+        "end",
+        "ROLLBACK",
+        "ROLLBACK TO SAVEPOINT s",
+        "abort",
+        "SAVEPOINT s",
+        "RELEASE SAVEPOINT s",
+        "PREPARE TRANSACTION 'x'",
+        "COMMIT PREPARED 'x'",
+        "ROLLBACK PREPARED 'x'",
+        "VACUUM",
+        "vacuum analyze t",
+        "CLUSTER",
+        "CLUSTER VERBOSE",
+        "CREATE DATABASE d",
+        "DROP DATABASE d",
+        "CREATE TABLESPACE s LOCATION '/x'",
+        "DROP TABLESPACE s",
+        "ALTER SYSTEM SET work_mem = '4MB'",
+        "DISCARD ALL",
+        "CREATE INDEX CONCURRENTLY i ON t (a)",
+        "CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)",
+        "DROP INDEX CONCURRENTLY i",
+        "REINDEX TABLE CONCURRENTLY t",
+        "REINDEX (VERBOSE) TABLE CONCURRENTLY t",
+        "REINDEX DATABASE d",
+        "REINDEX SYSTEM d",
+        "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p",
+        "ALTER SUBSCRIPTION s REFRESH PUBLICATION",
+        "DROP SUBSCRIPTION s",
+    ] {
+        assert!(!begins(sql), "{sql}");
+    }
+    // 여러 문장이면 첫 문장으로 본다.
+    assert!(!begins("COMMIT; SELECT 1"));
+    assert!(begins("SELECT 1; COMMIT"));
+}

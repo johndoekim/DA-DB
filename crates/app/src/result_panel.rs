@@ -1877,6 +1877,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         };
         let (session, mut events) = connect(Arc::new(driver), config, SessionOptions::default())
             .await

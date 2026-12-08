@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection, Execution,
-    QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, TransactionWatch, Transport,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
+    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
+    TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -19,6 +20,8 @@ pub(crate) struct SqliteConnection {
     cancel: Arc<SqliteCancelHandle>,
     /// 연결 스레드가 답을 보내기 전마다 맞춘다.
     transaction: Arc<TransactionWatch>,
+    /// 커밋 방식(#63). 수동이면 트랜잭션 밖의 문장 앞에 연결 스레드가 `BEGIN`을 실행한다.
+    commit: CommitMode,
 }
 
 impl SqliteConnection {
@@ -26,11 +29,13 @@ impl SqliteConnection {
         requests: Sender<Request>,
         cancel: Arc<SqliteCancelHandle>,
         transaction: Arc<TransactionWatch>,
+        commit: CommitMode,
     ) -> Self {
         Self {
             requests,
             cancel,
             transaction,
+            commit,
         }
     }
 
@@ -79,13 +84,25 @@ impl Connection for SqliteConnection {
         Arc::clone(&self.transaction)
     }
 
+    fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        // 엔진에 알릴 것이 없다. 다음 문장부터 `BEGIN`을 붙이거나 붙이지 않는다.
+        self.commit = mode;
+        Ok(())
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let id = self.cancel.marks().issue();
         let (reply, answer) = oneshot::channel();
+        let begin = self.commit == CommitMode::Manual && begins_implicitly(sql, SqlDialect::Sqlite);
         self.requests
             .send(Request::Execute {
                 id,
                 sql: sql.to_owned(),
+                begin,
                 result: OpenResult::new(id, self.requests.clone()),
                 reply,
             })

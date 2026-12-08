@@ -326,6 +326,7 @@ async fn file_target_is_unsupported() {
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,
+        commit: dadb_core::CommitMode::Auto,
     };
 
     let result = dadb_driver_mysql::MySqlDriver.connect(&config).await;

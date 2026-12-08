@@ -6367,6 +6367,7 @@ mod tests {
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
+                commit: dadb_core::CommitMode::Auto,
             }],
             ..Probes::default()
         };
@@ -6895,6 +6896,7 @@ mod tests {
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
+                commit: dadb_core::CommitMode::Auto,
             }],
             expand: Some("public".into()),
             ..Probes::default()
@@ -6931,6 +6933,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         };
         let probes = Probes {
             connect: vec![target("first"), target("second"), target("third")],

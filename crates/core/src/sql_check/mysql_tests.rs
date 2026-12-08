@@ -357,3 +357,20 @@ fn mysqldump_style_executable_comments() {
     let sql = format!("{create}; SELECT 3");
     assert_eq!(statements(&sql), [create, "SELECT 3"]);
 }
+
+/// MySQL 드라이버는 서버의 `autocommit`을 쓴다. 트랜잭션 명령만 거짓이다(#63).
+#[test]
+fn mysql_begins_implicitly_only_skips_transaction_words() {
+    let begins = |sql| super::begins_implicitly(sql, SqlDialect::MySql);
+    assert!(begins("INSERT INTO t VALUES (1)"));
+    assert!(begins("CREATE TABLE t (a int)"));
+    for sql in [
+        "BEGIN",
+        "START TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+    ] {
+        assert!(!begins(sql), "{sql}");
+    }
+}

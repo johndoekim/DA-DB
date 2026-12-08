@@ -318,6 +318,7 @@ impl ConnectionProfile {
             target,
             access: self.access,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 }
@@ -1093,6 +1094,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         };
 
         let label = connection_label(&config);

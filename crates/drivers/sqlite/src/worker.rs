@@ -30,6 +30,9 @@ pub(crate) enum Request {
     Execute {
         id: StatementId,
         sql: String,
+        /// 수동 커밋(#63)이고 `BEGIN`을 붙일 문장이다. 엔진이 자동 커밋(트랜잭션 밖)이면 먼저 `BEGIN`을 실행한다.
+        /// 엔진 상태로 정해야 앞서 닫은 결과(취소로 트랜잭션이 되돌려졌을 수 있다)가 반영된 값을 본다.
+        begin: bool,
         /// 열 있는 결과면 답에 실어 돌려준다.
         result: OpenResult,
         reply: oneshot::Sender<Result<Executed, QueryError>>,
@@ -112,6 +115,7 @@ pub(crate) fn serve(
             Request::Execute {
                 id,
                 sql,
+                begin,
                 result,
                 reply,
             } => {
@@ -123,6 +127,7 @@ pub(crate) fn serve(
                     transaction,
                     id,
                     sql: &sql,
+                    begin,
                 };
                 pending = running.execute(result, reply);
                 marks.finish();
@@ -149,6 +154,7 @@ struct Running<'a> {
     transaction: &'a TransactionWatch,
     id: StatementId,
     sql: &'a str,
+    begin: bool,
 }
 
 impl Running<'_> {
@@ -158,6 +164,14 @@ impl Running<'_> {
         result: OpenResult,
         reply: oneshot::Sender<Result<Executed, QueryError>>,
     ) -> Option<Request> {
+        if self.begin
+            && self.conn.is_autocommit()
+            && let Err(err) = self.conn.execute_batch("BEGIN")
+        {
+            self.note_transaction();
+            let _ = reply.send(Err(self.error(err)));
+            return None;
+        }
         let mut statement = match self.prepare() {
             Ok(statement) => statement,
             Err(err) => {
@@ -278,6 +292,8 @@ impl Running<'_> {
         if self.marks.is_cancelled(self.id) {
             self.abort(source);
         }
+        // 취소로 닫으면 엔진이 트랜잭션을 되돌렸을 수 있다. 다음 문장을 기다리지 않고 상태 칸을 맞춘다(35-4).
+        self.note_transaction();
         next
     }
 

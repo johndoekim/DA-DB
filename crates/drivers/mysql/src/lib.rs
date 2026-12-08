@@ -80,6 +80,11 @@ impl Driver for MySqlDriver {
         SqlDialect::MySql
     }
 
+    /// `KILL QUERY`는 그 문장만 멈추고 트랜잭션과 앞의 변경을 남긴다.
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        true
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -109,6 +114,14 @@ impl Driver for MySqlDriver {
             .map_err(setup_failed)?;
             if config.access == AccessMode::ReadOnly {
                 apply_read_only(&mut conn).await?;
+            }
+            // 수동 커밋은 서버의 `autocommit = 0`으로 한다(#63). 트리 연결은 늘 자동 커밋이다.
+            if config.purpose == dadb_core::ConnectionPurpose::Editor
+                && config.commit == dadb_core::CommitMode::Manual
+            {
+                conn.apply_commit_mode(dadb_core::CommitMode::Manual)
+                    .await
+                    .map_err(setup_failed)?;
             }
             Ok::<_, ConnectError>(conn)
         };

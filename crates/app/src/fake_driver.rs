@@ -55,10 +55,11 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, ConnectError, Connection, ConnectionConfig, Date, Driver,
-    Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
-    ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time,
-    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, Value,
+    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date,
+    Driver, Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind,
+    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
+    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
+    Transport, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -312,6 +313,7 @@ impl Driver for FakeDriver {
                 transport: Transport::Local,
                 access: config.access,
                 transaction: Arc::new(TransactionWatch::new()),
+                commit: editor_commit(config),
             }));
         };
         self.state
@@ -392,7 +394,16 @@ impl Driver for FakeDriver {
             },
             access: config.access,
             transaction: Arc::new(TransactionWatch::new()),
+            commit: editor_commit(config),
         }))
+    }
+}
+
+/// 연결의 커밋 방식. 실제 드라이버처럼 트리 연결은 늘 자동 커밋이다.
+fn editor_commit(config: &ConnectionConfig) -> CommitMode {
+    match config.purpose {
+        dadb_core::ConnectionPurpose::Editor => config.commit,
+        dadb_core::ConnectionPurpose::Catalog => CommitMode::Auto,
     }
 }
 
@@ -411,6 +422,8 @@ struct FakeConnection {
     /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
     access: AccessMode,
     transaction: Arc<TransactionWatch>,
+    /// 커밋 방식(#63). 수동이면 PostgreSQL 드라이버처럼 트랜잭션 밖의 문장 앞에서 트랜잭션을 연다.
+    commit: CommitMode,
 }
 
 impl FakeConnection {
@@ -483,6 +496,16 @@ impl Connection for FakeConnection {
         Arc::clone(&self.transaction)
     }
 
+    fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        self.state.record(format!("commit-mode:{mode:?}"));
+        self.commit = mode;
+        Ok(())
+    }
+
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::new(FakeCancel {
             state: Arc::clone(&self.state),
@@ -535,6 +558,13 @@ impl Connection for FakeConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
+        if self.commit == CommitMode::Manual
+            && transaction.get() == TransactionStatus::Idle
+            && begins_implicitly(sql, SqlDialect::Postgres)
+        {
+            self.state.record("begin".to_owned());
+            transaction.set(TransactionStatus::InTransaction);
+        }
         let result = self.run(sql).await;
         if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
             && transaction.get() != TransactionStatus::Idle
@@ -905,6 +935,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 

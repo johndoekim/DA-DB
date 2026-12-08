@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection, Execution,
-    QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
+    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
     TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
@@ -74,6 +74,8 @@ pub(crate) struct MySqlConnection {
     /// 서버가 마지막으로 알려 준 트랜잭션 상태. OK·EOF 패킷을 읽을 때 바꾼다. ERR 패킷에는 상태가 없어
     /// 이전 값을 둔다.
     transaction: Arc<TransactionWatch>,
+    /// 커밋 방식(#63). 서버의 `autocommit`에 건 값이다.
+    commit: CommitMode,
 }
 
 impl MySqlConnection {
@@ -85,7 +87,20 @@ impl MySqlConnection {
             cancel,
             leftover: Leftover::Nothing,
             transaction: Arc::new(TransactionWatch::new()),
+            commit: CommitMode::Auto,
         }
+    }
+
+    /// 서버의 `autocommit`을 커밋 방식에 맞춘다. 수동이면 `0`이다(DDL은 그래도 저절로 커밋된다). 자동으로 바꾸면 서버가
+    /// 열린 트랜잭션을 커밋한다.
+    pub(crate) async fn apply_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        let value = match mode {
+            CommitMode::Auto => 1,
+            CommitMode::Manual => 0,
+        };
+        self.command(&format!("SET autocommit = {value}")).await?;
+        self.commit = mode;
+        Ok(())
     }
 
     /// 서버가 알려 준 상태 플래그를 트랜잭션 칸에 옮긴다.
@@ -280,6 +295,14 @@ impl Connection for MySqlConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         Arc::clone(&self.transaction)
+    }
+
+    fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        self.apply_commit_mode(mode).await
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {

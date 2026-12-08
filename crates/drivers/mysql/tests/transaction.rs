@@ -5,7 +5,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use dadb_core::{CommandOutcome, Connection, Execution, TransactionStatus, Value};
+use dadb_core::{
+    CommandOutcome, CommitMode, Connection, ConnectionConfig, ConnectionPurpose, Execution,
+    TransactionStatus, Value,
+};
 
 use common::{
     CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Running, Server, WAIT,
@@ -169,6 +172,7 @@ async fn checks(server: Server) {
 
     commit_after_statement_error(conn).await;
     commit_after_deadlock(&running).await;
+    manual_commit_mode(&running).await;
 }
 
 #[tokio::test]
@@ -189,4 +193,54 @@ async fn mariadb_latest() {
 #[tokio::test]
 async fn mariadb_previous() {
     checks(Server::MariaDb(MARIADB_PREVIOUS)).await;
+}
+
+/// 수동 커밋(#63): 연결 설정의 커밋 방식으로 서버의 `autocommit`을 끄고, 연결 중에 바꾼다. 트리 연결은 자동이다.
+async fn manual_commit_mode(running: &Running) {
+    let config = running.config().await;
+    let manual = ConnectionConfig {
+        commit: CommitMode::Manual,
+        ..config.clone()
+    };
+    let mut other = connect(&config).await;
+    command(other.as_mut(), "CREATE TABLE mc (id INT PRIMARY KEY)").await;
+    let mut conn = connect(&manual).await;
+    let watch = conn.transaction_watch();
+    assert_eq!(conn.commit_mode(), CommitMode::Manual);
+    let rows = |rows: Vec<Vec<Value>>| rows.len();
+
+    command(conn.as_mut(), "INSERT INTO mc VALUES (1)").await;
+    assert_eq!(
+        watch.get(),
+        TransactionStatus::InTransaction,
+        "수동 INSERT 뒤"
+    );
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 0);
+    command(conn.as_mut(), "COMMIT").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 1);
+
+    command(conn.as_mut(), "INSERT INTO mc VALUES (2)").await;
+    command(conn.as_mut(), "ROLLBACK").await;
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 1);
+
+    conn.set_commit_mode(CommitMode::Auto)
+        .await
+        .expect("자동으로 바꿔야 한다");
+    command(conn.as_mut(), "INSERT INTO mc VALUES (3)").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle, "자동 INSERT 뒤");
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 2);
+
+    let catalog = ConnectionConfig {
+        purpose: ConnectionPurpose::Catalog,
+        ..manual
+    };
+    let mut tree = connect(&catalog).await;
+    assert_eq!(tree.commit_mode(), CommitMode::Auto);
+    command(tree.as_mut(), "INSERT INTO mc VALUES (4)").await;
+    assert_eq!(tree.transaction_watch().get(), TransactionStatus::Idle);
+    // KILL QUERY는 그 문장만 멈춘다(54-3).
+    assert!(dadb_core::Driver::read_cancel_keeps_transaction(
+        &dadb_driver_mysql::MySqlDriver
+    ));
 }
