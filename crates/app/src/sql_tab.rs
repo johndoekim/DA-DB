@@ -1,4 +1,4 @@
-//! 에디터 탭 하나(#61): 글(에디터 또는 아직 열지 않은 글), 연결된 파일, 결과 패널.
+//! 에디터 탭 하나(#61): 글(에디터 또는 아직 열지 않은 글), 연결된 파일, 결과 패널, 쓰는 연결(#62).
 //!
 //! 탭 목록과 보존은 [`crate::sql_workspace::SqlWorkspace`]가 든다. 여기에는 탭 하나의 상태와 이름을 정하는
 //! 순수 함수를 둔다.
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use dadb_config::TabId;
 use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
+use crate::live::LiveKey;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::SqlEditor;
 use crate::sql_file::FileFormat;
@@ -71,6 +72,8 @@ pub struct SqlTab {
     pub rereading: Option<String>,
     /// 다시 읽기와 그 한도를 기다리는 작업. 들고만 있다(탭을 닫으면 함께 멈춘다).
     pub jobs: Vec<Task<()>>,
+    /// 이 탭이 쓰는 연결(#62). 작업 공간 파일에 쓰지 않는다(앱을 다시 열면 연결이 없다).
+    pub connection: Option<LiveKey>,
 }
 
 impl SqlTab {

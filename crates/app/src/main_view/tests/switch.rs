@@ -1,6 +1,6 @@
-//! 연결을 바꿀 때의 결과 패널(#36): 새 연결을 시작하면 이전 연결의 결과를 비우고, 끊은 실행은 알림 줄에
-//! 남긴다. 연결 끊김의 에러와 연결하지 않고 끝난 길(비밀번호 묻기 취소, 잃는 작업 확인에서 돌아가기)은
-//! 결과를 그대로 둔다.
+//! 연결을 바꿀 때의 결과 패널(#36): 탭이 새 연결을 쓰기 시작하면(그 연결을 다시 맺거나, 탭이 다른 연결로
+//! 옮김, #62) 그 탭의 이전 결과를 비우고, 끊은 실행은 알림 줄에 남긴다. 연결 끊김의 에러와 연결하지 않고 끝난
+//! 길(비밀번호 묻기 취소, 잃는 작업 확인에서 돌아가기)은 결과를 그대로 둔다. 탭이 떠난 연결은 열린 채다.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -221,9 +221,18 @@ fn retry_after_failed_connect_keeps_notice(cx: &mut TestAppContext) {
         Some(SCRIPT_CUT_TEXT)
     );
 
-    connect_item(cx, handle, &view, &state, 0);
+    // `로컬 PG`는 열린 채라 다시 연결하지 않고 탭만 그 연결을 쓴다(#62).
+    let before = state.connects.load(Ordering::SeqCst);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("conn-item", 0usize), cx);
+        window.click("conn-connect", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        connected_name(cx, &view).as_deref() == Some("로컬 PG")
+    });
 
-    assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+    assert_eq!(state.connects.load(Ordering::SeqCst), before);
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
         Some(SCRIPT_CUT_TEXT)

@@ -1140,6 +1140,16 @@ impl ResultPanel {
     /// 시작하는 일(처음 보는 SSH 서버를 믿은 뒤, 실패한 뒤 다시, 연결 중에 다른 연결)이 있는데, 그때 앞서 남긴
     /// 알림(여러 문장 실행이 몇 번째에서 멈췄는지)이 지워지면 안 된다.
     pub fn clear_for_new_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
+        self.clear_for_connection(previous, false, cx);
+    }
+
+    /// 탭이 다른 연결을 쓰게 됐다(#62). 이전 연결은 그대로 열려 있으므로 실행 중이거나 열린 결과에 취소를 보내고
+    /// 닫은 뒤 [`Self::clear_for_new_connection`]처럼 비운다. 알림 줄에 이전 연결 이름으로 끊은 일을 남긴다.
+    pub fn switch_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
+        self.clear_for_connection(previous, true, cx);
+    }
+
+    fn clear_for_connection(&mut self, previous: &str, cancel: bool, cx: &mut Context<Self>) {
         let notice = {
             let delegate = self.live.read(cx).delegate();
             if matches!(delegate.state, QueryState::Idle) {
@@ -1147,6 +1157,9 @@ impl ResultPanel {
             }
             connection_switched_text(previous, &delegate.state, delegate.progress)
         };
+        if cancel {
+            self.live.read(cx).delegate().cancel_active_run();
+        }
         self.forget_previous();
         self.labels.clear();
         self.ticker = None;

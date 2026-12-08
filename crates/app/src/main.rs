@@ -21,6 +21,7 @@ mod fake_result;
 mod fake_tunnel;
 mod host_key_dialog;
 mod io_worker;
+mod live;
 mod local_zone;
 mod main_view;
 mod panel_rows;

@@ -1,4 +1,5 @@
-//! 창 왼쪽의 연결 패널: 저장된 연결 목록, 새 연결·편집·삭제·연결 버튼, 연결 상태.
+//! 창 왼쪽의 연결 패널: 저장된 연결 목록, 새 연결·편집·삭제·연결·끊기 버튼, 열린 연결마다의 스키마 트리,
+//! 고른 에디터 탭이 쓰는 연결의 상태.
 //!
 //! 패널은 무엇을 할지 [`PanelEvent`]로 알리기만 하고, 대화상자와 연결은 `MainView`가 한다.
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
@@ -7,8 +8,8 @@ use std::collections::HashSet;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
-    AccessMode, AuthFailure, ConnectError, TlsFailure, TlsMode, TransactionStatus, Transport,
-    display_label, preview_select, qualified_name, quote_identifier,
+    AccessMode, AuthFailure, ConnectError, SqlDialect, TlsFailure, TlsMode, TransactionStatus,
+    Transport, display_label, preview_select, qualified_name, quote_identifier,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -24,12 +25,13 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
-use crate::catalog_tree::{LoadState, NodeId, NodeKind, Parent};
+use crate::catalog_tree::{CatalogTree, LoadState, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
+use crate::live::LiveKey;
 use crate::panel_rows::{
-    LiveRow, Nav, NavKey, PanelRow, TreeKey, changed_span, column_detail_text, navigate,
-    panel_rows, relation_kind_text,
+    LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span, column_detail_text,
+    navigate, panel_rows, relation_kind_text,
 };
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
@@ -66,6 +68,7 @@ const MENU_REFRESH: &str = "새로고침";
 const MENU_CONNECT: &str = "연결";
 const MENU_EDIT: &str = "편집";
 const MENU_DELETE: &str = "삭제";
+const MENU_DISCONNECT: &str = "끊기";
 
 gpui_kit::actions!(
     connection_panel,
@@ -110,10 +113,15 @@ pub enum PanelEvent {
     Edit(ConnectionId),
     Delete(ConnectionId),
     Connect(ConnectionId),
+    /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다).
+    Disconnect(LiveKey),
     /// 트리에서 고른 이름(따옴표를 붙인 글자)을 에디터 커서 자리에 넣는다.
     InsertName(String),
-    /// 미리 보기 `SELECT` 문장을 에디터의 커서가 있는 문장 뒤에 넣는다.
-    InsertSelect(String),
+    /// 미리 보기 `SELECT` 문장을 에디터의 커서가 있는 문장 뒤에 넣는다. `dialect`는 그 트리 연결의 방언이다.
+    InsertSelect {
+        sql: String,
+        dialect: SqlDialect,
+    },
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -255,34 +263,45 @@ pub fn needs_reconnect(profile: &ConnectionProfile, status: &ConnectionStatus) -
     }
 }
 
-/// 연결 패널 뷰. 저장된 연결 목록과, 연결된 행 아래의 스키마 트리를 가상 목록 하나로 그린다.
+/// 연결 패널 뷰. 저장된 연결 목록과, 열린 연결 행 아래의 스키마 트리를 가상 목록 하나로 그린다.
 ///
 /// 행은 [`panel_rows`]가 만들고, 바뀌면 바뀐 구간만 가상 목록에 알린다(보던 스크롤 자리를 잃지 않는다).
-/// 보이는 행만 그린다.
+/// 보이는 행만 그린다. 연결을 여러 개 열면(#62) 연결마다 상태와 트리가 있다. 아래 상태 줄은 고른 에디터
+/// 탭이 쓰는 연결의 것이다.
 pub struct ConnectionPanel {
     store: Entity<ConnectionStore>,
     /// 이 빌드에 있는 드라이버. 없는 드라이버나 모양이 다른 연결은 연결할 수 없다.
     drivers: Vec<DriverChoice>,
     /// 고른 행.
     selected: Option<RowKey>,
-    status: ConnectionStatus,
-    /// 지금 연결(또는 연결 중)인 저장된 연결. 측정 모드 연결은 `None`이다.
-    active: Option<ConnectionId>,
-    /// 측정 모드 연결의 대상(`사용자@호스트:포트/DB`). 있고 연결되면 목록 맨 위에 측정 연결 행을 둔다.
-    probe: Option<String>,
+    /// 열린 연결(연결 중, 연결됨, 실패, 끊김). 연 순서다.
+    lives: Vec<PanelLive>,
+    /// 고른 에디터 탭이 쓰는 연결. 아래 상태 줄과 다시 연결 안내가 이 연결을 따른다.
+    shown: Option<LiveKey>,
+    /// 측정 모드 연결의 대상(`사용자@호스트:포트/DB`). 자리가 [`LiveKey::Probe`]의 번호다.
+    probes: Vec<String>,
     /// 측정 모드에서 스키마 목록을 불러오면 펼칠 스키마.
     probe_expand: Option<String>,
-    /// 지금 연결의 스키마 트리 모델.
-    catalog: Option<Entity<CatalogModel>>,
-    /// 펼친 자리. 접어도 그 아래의 펼침은 남겨 두어, 다시 펼치면 되살린다.
-    expanded: HashSet<TreeKey>,
-    /// 스키마 목록을 처음 불러온 뒤의 펼치기(스키마가 하나뿐이면 그 스키마, 측정 모드의 스키마)를 했는지.
-    auto_expanded: bool,
     /// 지금 그리는 행.
     rows: Vec<PanelRow>,
     list: ListState,
     focus: FocusHandle,
     _observe: Subscription,
+}
+
+/// 패널이 보이는 열린 연결 하나.
+struct PanelLive {
+    key: LiveKey,
+    status: ConnectionStatus,
+    /// 스키마 트리 모델. 연결되기 전과 세션을 버린 뒤에는 없다.
+    catalog: Option<Entity<CatalogModel>>,
+    /// 펼친 자리. 접어도 그 아래의 펼침은 남겨 두어, 다시 펼치면 되살린다.
+    expanded: HashSet<TreeKey>,
+    /// 스키마 목록을 처음 불러온 뒤의 펼치기(스키마가 하나뿐이면 그 스키마, 측정 모드의 스키마)를 했는지.
+    auto_expanded: bool,
+    /// 이 연결을 쓰는 에디터 탭 수.
+    tabs: usize,
+    /// 트리 모델 구독. 들고만 있다(버리면 멈춘다).
     catalog_observer: Option<Subscription>,
 }
 
@@ -290,11 +309,17 @@ pub struct ConnectionPanel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKey {
     Connection(ConnectionId),
-    Probe,
-    Node(NodeId),
-    Placeholder(TreeKey),
-    Status,
+    Probe(usize),
+    Node(LiveKey, NodeId),
+    Placeholder(LiveKey, TreeKey),
+    Status(LiveKey),
 }
+
+/// 연결이 없는 탭의 상태.
+static DISCONNECTED: ConnectionStatus = ConnectionStatus::Disconnected;
+
+/// 목록에 없는 저장된 연결(지운 직후, 목록을 읽기 전)의 행 번호. 어떤 행과도 맞지 않는다.
+const UNLISTED: usize = usize::MAX;
 
 impl EventEmitter<PanelEvent> for ConnectionPanel {}
 
@@ -326,47 +351,73 @@ impl ConnectionPanel {
             store,
             drivers,
             selected: None,
-            status: ConnectionStatus::Disconnected,
-            active: None,
-            probe: None,
+            lives: Vec::new(),
+            shown: None,
+            probes: Vec::new(),
             probe_expand: None,
-            catalog: None,
-            expanded: HashSet::new(),
-            auto_expanded: false,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
             focus: cx.focus_handle(),
             _observe: observe,
-            catalog_observer: None,
         };
         panel.rebuild_rows(cx);
         panel
     }
 
+    /// 고른 탭이 쓰는 연결의 상태. 연결이 없으면 "연결 안 됨"이다.
     pub fn status(&self) -> &ConnectionStatus {
-        &self.status
+        self.shown
+            .and_then(|key| self.live(key))
+            .map_or(&DISCONNECTED, |live| &live.status)
     }
 
-    /// 지금 연결(또는 연결 중)인 저장된 연결.
+    /// `key` 연결의 상태. 열려 있지 않으면 없다.
+    pub fn status_of(&self, key: LiveKey) -> Option<&ConnectionStatus> {
+        self.live(key).map(|live| &live.status)
+    }
+
+    /// 고른 탭이 쓰는 저장된 연결.
     pub fn active(&self) -> Option<ConnectionId> {
-        self.active
+        self.shown.and_then(LiveKey::saved)
     }
 
-    pub fn set_status(
-        &mut self,
-        status: ConnectionStatus,
-        active: Option<ConnectionId>,
-        cx: &mut Context<Self>,
-    ) {
-        self.status = status;
-        self.active = active;
+    fn live(&self, key: LiveKey) -> Option<&PanelLive> {
+        self.lives.iter().find(|live| live.key == key)
+    }
+
+    fn live_mut(&mut self, key: LiveKey) -> Option<&mut PanelLive> {
+        self.lives.iter_mut().find(|live| live.key == key)
+    }
+
+    /// `key` 연결의 상태를 바꾼다. 처음 보는 연결이면 목록에 더한다(트리는 펼친 채로 시작한다).
+    pub fn set_status(&mut self, key: LiveKey, status: ConnectionStatus, cx: &mut Context<Self>) {
+        match self.live_mut(key) {
+            Some(live) => live.status = status,
+            None => self.lives.push(PanelLive {
+                key,
+                status,
+                catalog: None,
+                expanded: HashSet::from([TreeKey::Live]),
+                auto_expanded: false,
+                tabs: 0,
+                catalog_observer: None,
+            }),
+        }
         self.rebuild_rows(cx);
         cx.notify();
     }
 
     /// 연결된 동안 마지막으로 본 트랜잭션 상태를 바꾼다. 연결되어 있지 않거나 같으면 아무것도 하지 않는다.
-    pub fn set_transaction(&mut self, status: TransactionStatus, cx: &mut Context<Self>) {
-        if let ConnectionStatus::Connected { transaction, .. } = &mut self.status
+    pub fn set_transaction(
+        &mut self,
+        key: LiveKey,
+        status: TransactionStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(PanelLive {
+            status: ConnectionStatus::Connected { transaction, .. },
+            ..
+        }) = self.live_mut(key)
             && *transaction != status
         {
             *transaction = status;
@@ -374,32 +425,81 @@ impl ConnectionPanel {
         }
     }
 
-    /// 측정 모드 연결의 대상과, 스키마 목록을 불러오면 펼칠 스키마.
-    pub fn set_probe(&mut self, target: String, expand: Option<String>, cx: &mut Context<Self>) {
-        self.probe = Some(target);
+    /// 측정 모드 연결의 대상과, 스키마 목록을 불러오면 펼칠 스키마. `index`는 [`LiveKey::Probe`]의 번호다.
+    pub fn set_probe(
+        &mut self,
+        index: usize,
+        target: String,
+        expand: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.probes.len() <= index {
+            self.probes.resize(index + 1, String::new());
+        }
+        self.probes[index] = target;
         self.probe_expand = expand;
         self.rebuild_rows(cx);
         cx.notify();
     }
 
-    /// 지금 연결의 스키마 트리 모델. 펼침은 연결된 행(트리 전체)만 남기고 비운다.
-    pub fn set_catalog(&mut self, catalog: Option<Entity<CatalogModel>>, cx: &mut Context<Self>) {
-        self.catalog_observer = catalog
+    /// `key` 연결의 스키마 트리 모델. 펼침은 연결된 행(트리 전체)만 남기고 비운다.
+    pub fn set_catalog(
+        &mut self,
+        key: LiveKey,
+        catalog: Option<Entity<CatalogModel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let observer = catalog
             .as_ref()
-            .map(|model| cx.observe(model, |panel, _, cx| panel.on_catalog_changed(cx)));
-        self.catalog = catalog;
-        self.expanded.clear();
-        self.expanded.insert(TreeKey::Live);
-        self.auto_expanded = false;
+            .map(|model| cx.observe(model, move |panel, _, cx| panel.on_catalog_changed(key, cx)));
+        let Some(live) = self.live_mut(key) else {
+            return;
+        };
+        live.catalog_observer = observer;
+        live.catalog = catalog;
+        live.expanded = HashSet::from([TreeKey::Live]);
+        live.auto_expanded = false;
         self.rebuild_rows(cx);
         cx.notify();
+    }
+
+    /// `key` 연결을 목록에서 뺀다(끊기, 삭제). 그 트리도 사라진다.
+    pub fn remove(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        self.lives.retain(|live| live.key != key);
+        if self.shown == Some(key) {
+            self.shown = None;
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 고른 탭이 쓰는 연결과 연결마다 쓰는 탭 수(#62). 바뀐 것이 없으면 다시 그리지 않는다.
+    pub fn set_tabs(
+        &mut self,
+        shown: Option<LiveKey>,
+        counts: &[(LiveKey, usize)],
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = self.shown != shown;
+        self.shown = shown;
+        for live in &mut self.lives {
+            let tabs = counts
+                .iter()
+                .find(|(key, _)| *key == live.key)
+                .map_or(0, |(_, count)| *count);
+            changed |= live.tabs != tabs;
+            live.tabs = tabs;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 고른 트리 노드.
     #[cfg(test)]
     pub fn selected_node(&self) -> Option<NodeId> {
         match self.selected {
-            Some(RowKey::Node(id)) => Some(id),
+            Some(RowKey::Node(_, id)) => Some(id),
             _ => None,
         }
     }
@@ -418,13 +518,31 @@ impl ConnectionPanel {
         }
     }
 
-    /// `id`가 지금 연결됐거나 연결 중인 항목인지.
-    fn is_live(&self, id: ConnectionId) -> bool {
-        self.active == Some(id)
-            && matches!(
-                self.status,
+    /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
+    fn selected_live(&self) -> Option<LiveKey> {
+        let key = match self.selected? {
+            RowKey::Connection(id) => LiveKey::Saved(id),
+            RowKey::Probe(index) => LiveKey::Probe(index),
+            RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => return None,
+        };
+        self.live(key).map(|_| key)
+    }
+
+    /// `id`가 연결됐거나 연결 중인 항목인지.
+    fn is_open(&self, id: ConnectionId) -> bool {
+        self.live(LiveKey::Saved(id)).is_some_and(|live| {
+            matches!(
+                live.status,
                 ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
             )
+        })
+    }
+
+    /// 연결 행을 두 번 누르거나 Enter를 눌렀을 때 연결을 알릴지. 고른 탭이 이미 쓰는 열린 연결은 다시 연결하지
+    /// 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다. 일부러 다시 연결할
+    /// 때는 연결 버튼을 쓴다. 다른 탭이 쓰는 열린 연결이면 다시 연결하지 않고 고른 탭이 그 연결을 쓴다.
+    fn activates(&self, id: ConnectionId) -> bool {
+        !(self.is_open(id) && self.shown == Some(LiveKey::Saved(id)))
     }
 
     fn driver_match(&self, profile: &ConnectionProfile) -> DriverMatch<'_> {
@@ -437,19 +555,32 @@ impl ConnectionPanel {
         }
     }
 
-    /// 트리를 붙일 행. 트리 모델이 있을 때만이다.
-    fn live_row(&self, cx: &App) -> Option<LiveRow> {
-        self.catalog.as_ref()?;
-        match self.active {
-            Some(id) => self
-                .store
-                .read(cx)
-                .profiles()
-                .iter()
-                .position(|profile| profile.id == id)
-                .map(LiveRow::Saved),
-            None => self.probe.as_ref().map(|_| LiveRow::Probe),
-        }
+    /// 열린 연결마다 트리를 다는 행과 그 트리. 자리가 `lives`와 같다.
+    fn live_trees<'a>(&'a self, cx: &'a App) -> Vec<LiveTree<'a>> {
+        let profiles = self.store.read(cx).profiles();
+        self.lives
+            .iter()
+            .map(|live| {
+                let row = match live.key {
+                    LiveKey::Saved(id) => LiveRow::Saved(
+                        profiles
+                            .iter()
+                            .position(|profile| profile.id == id)
+                            .unwrap_or(UNLISTED),
+                    ),
+                    LiveKey::Probe(index) => LiveRow::Probe(index),
+                };
+                let tree = live.catalog.as_ref().map(|model| {
+                    let model = model.read(cx);
+                    (model.tree(), model.status())
+                });
+                LiveTree {
+                    row,
+                    tree,
+                    expanded: &live.expanded,
+                }
+            })
+            .collect()
     }
 
     fn rebuild_rows(&mut self, cx: &App) {
@@ -461,14 +592,7 @@ impl ConnectionPanel {
                 0
             }
         };
-        let live = self.live_row(cx);
-        let model = self.catalog.as_ref().map(|model| model.read(cx));
-        let rows = panel_rows(
-            connections,
-            live,
-            model.map(|model| (model.tree(), model.status())),
-            &self.expanded,
-        );
+        let rows = panel_rows(connections, &self.live_trees(cx));
         let (range, count) = changed_span(&self.rows, &rows);
         if !range.is_empty() || count > 0 {
             self.list.splice(range, count);
@@ -479,16 +603,19 @@ impl ConnectionPanel {
     }
 
     fn row_key(&self, row: PanelRow, cx: &App) -> Option<RowKey> {
+        let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         Some(match row {
             PanelRow::Connection { index } => {
                 RowKey::Connection(self.store.read(cx).profiles().get(index)?.id)
             }
-            PanelRow::Probe => RowKey::Probe,
-            PanelRow::Node { id, .. } => RowKey::Node(id),
-            PanelRow::Loading { parent, .. }
-            | PanelRow::Failed { parent, .. }
-            | PanelRow::Empty { parent, .. } => RowKey::Placeholder(tree_key(parent)),
-            PanelRow::TreeStatus => RowKey::Status,
+            PanelRow::Probe { index } => RowKey::Probe(index),
+            PanelRow::Node { live, id, .. } => RowKey::Node(key_of(live)?, id),
+            PanelRow::Loading { live, parent, .. }
+            | PanelRow::Failed { live, parent, .. }
+            | PanelRow::Empty { live, parent, .. } => {
+                RowKey::Placeholder(key_of(live)?, tree_key(parent))
+            }
+            PanelRow::TreeStatus { live } => RowKey::Status(key_of(live)?),
         })
     }
 
@@ -502,7 +629,7 @@ impl ConnectionPanel {
         self.row_index(self.selected?, cx)
     }
 
-    /// 고른 행이 목록에서 사라졌으면 가장 가까운 남은 조상(없으면 연결된 행)으로 옮긴다.
+    /// 고른 행이 목록에서 사라졌으면 가장 가까운 남은 조상(없으면 그 연결의 행)으로 옮긴다.
     fn reselect(&mut self, cx: &App) {
         let Some(key) = self.selected else {
             return;
@@ -513,31 +640,47 @@ impl ConnectionPanel {
     }
 
     fn fallback(&self, key: RowKey, cx: &App) -> Option<RowKey> {
-        let tree = self.catalog.as_ref().map(|model| model.read(cx).tree());
-        let mut parent = match key {
-            RowKey::Node(id) => tree.map(|tree| tree.parent(id)),
-            RowKey::Placeholder(TreeKey::Node(id)) => Some(Parent::Node(id)),
-            RowKey::Placeholder(TreeKey::Live) | RowKey::Status => Some(Parent::Root),
-            RowKey::Connection(_) | RowKey::Probe => return None,
+        let (live, mut parent) = match key {
+            RowKey::Node(live, id) => (live, self.tree(live, cx).map(|tree| tree.parent(id))),
+            RowKey::Placeholder(live, TreeKey::Node(id)) => (live, Some(Parent::Node(id))),
+            RowKey::Placeholder(live, TreeKey::Live) | RowKey::Status(live) => {
+                (live, Some(Parent::Root))
+            }
+            RowKey::Connection(_) | RowKey::Probe(_) => return None,
         };
+        let tree = self.tree(live, cx);
         while let (Some(Parent::Node(id)), Some(tree)) = (parent, tree) {
-            if self.row_index(RowKey::Node(id), cx).is_some() {
-                return Some(RowKey::Node(id));
+            if self.row_index(RowKey::Node(live, id), cx).is_some() {
+                return Some(RowKey::Node(live, id));
             }
             parent = Some(tree.parent(id));
         }
-        let live = match self.live_row(cx)? {
-            LiveRow::Saved(_) => RowKey::Connection(self.active?),
-            LiveRow::Probe => RowKey::Probe,
+        let row = match live {
+            LiveKey::Saved(id) => RowKey::Connection(id),
+            LiveKey::Probe(index) => RowKey::Probe(index),
         };
-        self.row_index(live, cx).map(|_| live)
+        self.row_index(row, cx).map(|_| row)
     }
 
-    fn on_catalog_changed(&mut self, cx: &mut Context<Self>) {
-        if !self.auto_expanded && self.schemas_loaded(cx) {
-            self.auto_expanded = true;
-            if let Some(id) = self.auto_expand_node(cx) {
-                self.expand(TreeKey::Node(id), cx);
+    /// `live` 연결의 트리 모델.
+    fn model(&self, live: LiveKey) -> Option<&Entity<CatalogModel>> {
+        self.live(live)?.catalog.as_ref()
+    }
+
+    fn tree<'a>(&'a self, live: LiveKey, cx: &'a App) -> Option<&'a CatalogTree> {
+        self.model(live).map(|model| model.read(cx).tree())
+    }
+
+    fn on_catalog_changed(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        let first_load = self
+            .live(key)
+            .is_some_and(|live| !live.auto_expanded && self.schemas_loaded(key, cx));
+        if first_load {
+            if let Some(live) = self.live_mut(key) {
+                live.auto_expanded = true;
+            }
+            if let Some(id) = self.auto_expand_node(key, cx) {
+                self.expand((key, TreeKey::Node(id)), cx);
                 return;
             }
         }
@@ -545,18 +688,17 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    fn schemas_loaded(&self, cx: &App) -> bool {
-        self.catalog
-            .as_ref()
-            .is_some_and(|model| *model.read(cx).tree().state(Parent::Root) == LoadState::Loaded)
+    fn schemas_loaded(&self, key: LiveKey, cx: &App) -> bool {
+        self.tree(key, cx)
+            .is_some_and(|tree| *tree.state(Parent::Root) == LoadState::Loaded)
     }
 
-    /// 스키마 목록을 처음 불러왔을 때 펼칠 스키마. 측정 모드면 `DADB_PROBE_EXPAND`의 스키마, 아니면 스키마가
-    /// 하나뿐일 때 그 스키마다.
-    fn auto_expand_node(&self, cx: &App) -> Option<NodeId> {
-        let tree = self.catalog.as_ref()?.read(cx).tree();
-        match &self.probe_expand {
-            Some(name) if self.active.is_none() => tree.find_schema(name),
+    /// 스키마 목록을 처음 불러왔을 때 펼칠 스키마. 측정 모드 연결이면 `DADB_PROBE_EXPAND`의 스키마, 아니면
+    /// 스키마가 하나뿐일 때 그 스키마다.
+    fn auto_expand_node(&self, key: LiveKey, cx: &App) -> Option<NodeId> {
+        let tree = self.tree(key, cx)?;
+        match (&self.probe_expand, key) {
+            (Some(name), LiveKey::Probe(_)) => tree.find_schema(name),
             _ => match tree.children(Parent::Root) {
                 [only] => Some(*only),
                 _ => None,
@@ -564,21 +706,29 @@ impl ConnectionPanel {
         }
     }
 
-    fn toggle(&mut self, key: TreeKey, cx: &mut Context<Self>) {
-        if self.expanded.contains(&key) {
-            self.collapse(key, cx);
+    fn is_expanded(&self, (live, key): (LiveKey, TreeKey)) -> bool {
+        self.live(live)
+            .is_some_and(|live| live.expanded.contains(&key))
+    }
+
+    fn toggle(&mut self, spot: (LiveKey, TreeKey), cx: &mut Context<Self>) {
+        if self.is_expanded(spot) {
+            self.collapse(spot, cx);
         } else {
-            self.expand(key, cx);
+            self.expand(spot, cx);
         }
     }
 
     /// 펼친다. 그 자리와, 그 아래에서 펼쳐 두었던 자리의 자식을 원한다(처음이면 불러온다).
-    fn expand(&mut self, key: TreeKey, cx: &mut Context<Self>) {
-        if !self.expanded.insert(key) {
+    fn expand(&mut self, (live, key): (LiveKey, TreeKey), cx: &mut Context<Self>) {
+        if !self
+            .live_mut(live)
+            .is_some_and(|entry| entry.expanded.insert(key))
+        {
             return;
         }
-        let parents = self.wanted_by(key, cx);
-        if let Some(model) = self.catalog.clone() {
+        let parents = self.wanted_by(live, key, cx);
+        if let Some(model) = self.model(live).cloned() {
             model.update(cx, |model, cx| {
                 for parent in parents {
                     model.request(parent, cx);
@@ -591,12 +741,15 @@ impl ConnectionPanel {
 
     /// 접는다. 그 자리와 그 아래에서 펼쳐 둔 자리를 더는 원하지 않는다(불러오는 중이면 거둔다). 아래의
     /// 펼침은 남겨 다시 펼치면 되살린다.
-    fn collapse(&mut self, key: TreeKey, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&key) {
+    fn collapse(&mut self, (live, key): (LiveKey, TreeKey), cx: &mut Context<Self>) {
+        if !self
+            .live_mut(live)
+            .is_some_and(|entry| entry.expanded.remove(&key))
+        {
             return;
         }
-        let parents = self.wanted_by(key, cx);
-        if let Some(model) = self.catalog.clone() {
+        let parents = self.wanted_by(live, key, cx);
+        if let Some(model) = self.model(live).cloned() {
             model.update(cx, |model, cx| {
                 for parent in parents {
                     model.withdraw(parent, cx);
@@ -609,19 +762,18 @@ impl ConnectionPanel {
 
     /// `key`를 펼쳤을 때 트리가 원하는 자리: `key` 자신(연결된 행이면 빼고, 스키마 목록은 모델이 원한다)과
     /// 그 아래에서 펼쳐 둔 노드들.
-    fn wanted_by(&self, key: TreeKey, cx: &App) -> Vec<Parent> {
+    fn wanted_by(&self, live: LiveKey, key: TreeKey, cx: &App) -> Vec<Parent> {
         let mut wanted = match key {
             TreeKey::Live => Vec::new(),
             TreeKey::Node(id) => vec![Parent::Node(id)],
         };
-        let Some(model) = &self.catalog else {
+        let (Some(tree), Some(entry)) = (self.tree(live, cx), self.live(live)) else {
             return wanted;
         };
-        let tree = model.read(cx).tree();
         let mut stack = vec![key.parent()];
         while let Some(parent) = stack.pop() {
             for &child in tree.children(parent) {
-                if self.expanded.contains(&TreeKey::Node(child)) {
+                if entry.expanded.contains(&TreeKey::Node(child)) {
                     wanted.push(Parent::Node(child));
                     stack.push(Parent::Node(child));
                 }
@@ -630,16 +782,15 @@ impl ConnectionPanel {
         wanted
     }
 
-    fn retry(&mut self, parent: Parent, cx: &mut Context<Self>) {
-        if let Some(model) = self.catalog.clone() {
+    fn retry(&mut self, live: LiveKey, parent: Parent, cx: &mut Context<Self>) {
+        if let Some(model) = self.model(live).cloned() {
             model.update(cx, |model, cx| model.retry(parent, cx));
         }
     }
 
-    fn is_schema(&self, id: NodeId, cx: &App) -> bool {
-        self.catalog
-            .as_ref()
-            .is_some_and(|model| model.read(cx).tree().node(id).kind == NodeKind::Schema)
+    fn is_schema(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
+        self.tree(live, cx)
+            .is_some_and(|tree| tree.node(id).kind == NodeKind::Schema)
     }
 
     fn select(&mut self, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -649,9 +800,10 @@ impl ConnectionPanel {
     }
 
     fn on_nav(&mut self, key: NavKey, cx: &mut Context<Self>) {
-        let live = self.live_row(cx);
         let current = self.selected_index(cx);
-        match navigate(&self.rows, current, key, &self.expanded, live) {
+        let nav = navigate(&self.rows, current, key, &self.live_trees(cx));
+        let spot = |spot: Spot| self.lives.get(spot.live).map(|live| (live.key, spot.key));
+        match nav {
             Nav::Select(ix) => {
                 if let Some(row) = self.rows.get(ix).copied() {
                     self.selected = self.row_key(row, cx);
@@ -659,14 +811,22 @@ impl ConnectionPanel {
                     cx.notify();
                 }
             }
-            Nav::Expand(key) => self.expand(key, cx),
-            Nav::Collapse(key) => self.collapse(key, cx),
+            Nav::Expand(at) => {
+                if let Some(at) = spot(at) {
+                    self.expand(at, cx);
+                }
+            }
+            Nav::Collapse(at) => {
+                if let Some(at) = spot(at) {
+                    self.collapse(at, cx);
+                }
+            }
             Nav::Stay => {}
         }
     }
 
-    /// Enter. 연결 행은 연결(이미 연결된 항목은 다시 연결하지 않는다), 스키마는 펼치기·접기, 실패 행은 다시
-    /// 불러오기다.
+    /// Enter. 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다), 스키마는 펼치기·접기,
+    /// 실패 행은 다시 불러오기다.
     fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self
             .selected_index(cx)
@@ -674,6 +834,7 @@ impl ConnectionPanel {
         else {
             return;
         };
+        let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         match row {
             PanelRow::Connection { index } => {
                 let Some((id, known)) = self
@@ -685,26 +846,36 @@ impl ConnectionPanel {
                 else {
                     return;
                 };
-                if known && !self.is_live(id) {
+                if known && self.activates(id) {
                     cx.emit(PanelEvent::Connect(id));
                 }
             }
-            PanelRow::Node { id, .. } if self.is_schema(id, cx) => {
-                self.toggle(TreeKey::Node(id), cx);
+            PanelRow::Node { live, id, .. } => {
+                let Some(live) = key_of(live) else {
+                    return;
+                };
+                if self.is_schema(live, id, cx) {
+                    self.toggle((live, TreeKey::Node(id)), cx);
+                } else {
+                    self.insert_name(live, id, cx);
+                }
             }
-            PanelRow::Node { id, .. } => self.insert_name(id, cx),
-            PanelRow::Failed { parent, .. } => self.retry(parent, cx),
-            PanelRow::Probe
+            PanelRow::Failed { live, parent, .. } => {
+                if let Some(live) = key_of(live) {
+                    self.retry(live, parent, cx);
+                }
+            }
+            PanelRow::Probe { .. }
             | PanelRow::Loading { .. }
             | PanelRow::Empty { .. }
-            | PanelRow::TreeStatus => {}
+            | PanelRow::TreeStatus { .. } => {}
         }
     }
 
-    /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 관계는 늘 `스키마.이름`이다(수행계획서 3.7절).
-    /// 이름 넣기와 이름 복사가 같은 글자를 쓴다.
-    fn name_text(&self, id: NodeId, cx: &App) -> Option<String> {
-        let model = self.catalog.as_ref()?.read(cx);
+    /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 관계는 늘 `스키마.이름`이다(Task #24 수행계획서
+    /// 3.7절). 이름 넣기와 이름 복사가 같은 글자를 쓴다.
+    fn name_text(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<String> {
+        let model = self.model(live)?.read(cx);
         let (tree, dialect) = (model.tree(), model.dialect());
         let node = tree.node(id);
         match &node.kind {
@@ -720,34 +891,34 @@ impl ConnectionPanel {
         }
     }
 
-    /// 관계의 미리 보기 `SELECT`. 관계가 아니면 `None`이다.
-    fn preview_text(&self, id: NodeId, cx: &App) -> Option<String> {
-        let model = self.catalog.as_ref()?.read(cx);
+    /// 관계의 미리 보기 `SELECT`와 그 방언. 관계가 아니면 `None`이다.
+    fn preview_text(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<(String, SqlDialect)> {
+        let model = self.model(live)?.read(cx);
         let tree = model.tree();
         let node = tree.node(id);
         let (NodeKind::Relation(_), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
             return None;
         };
-        Some(preview_select(
-            &tree.node(schema).name,
-            &node.name,
-            model.dialect(),
+        let dialect = model.dialect();
+        Some((
+            preview_select(&tree.node(schema).name, &node.name, dialect),
+            dialect,
         ))
     }
 
     /// 관계·열의 이름을 에디터에 넣게 한다. 실행하지 않는다.
-    fn insert_name(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if let Some(text) = self.name_text(id, cx) {
+    fn insert_name(&mut self, live: LiveKey, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(text) = self.name_text(live, id, cx) {
             cx.emit(PanelEvent::InsertName(text));
         }
     }
 
     /// 그 자리와, 그 아래에서 펼쳐 둔 자리를 다시 불러온다. 펼친 채로 둔다.
-    fn refresh(&mut self, parent: Parent, cx: &mut Context<Self>) {
-        let Some(model) = self.catalog.clone() else {
+    fn refresh(&mut self, live: LiveKey, parent: Parent, cx: &mut Context<Self>) {
+        let (Some(model), Some(entry)) = (self.model(live).cloned(), self.live(live)) else {
             return;
         };
-        let expanded = self.expanded.clone();
+        let expanded = entry.expanded.clone();
         model.update(cx, |model, cx| {
             model.refresh(parent, |parent| expanded.contains(&tree_key(parent)), cx);
         });
@@ -774,73 +945,68 @@ impl ConnectionPanel {
             .row_key(row, cx)
             .is_some_and(|key| self.selected == Some(key));
         let theme = cx.theme();
-        let selected_bg = theme.accent;
+        let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         match row {
             PanelRow::Connection { index } => {
                 self.render_connection(index, selected, entity, window, cx)
             }
-            PanelRow::Probe => self.render_probe(selected, entity, window, cx),
+            PanelRow::Probe { index } => self.render_probe(index, selected, entity, window, cx),
             PanelRow::Node {
+                live: slot,
                 id,
                 depth,
                 expandable,
-            } => self.render_node(id, depth, expandable, selected, entity, window, cx),
-            PanelRow::Loading { parent, depth } => indent(depth)
-                .when(selected, |row| row.bg(selected_bg))
-                .child(
-                    Label::new(LOADING_TEXT)
-                        .id(("tree-loading", parent_slot(parent)))
-                        .text_sm()
-                        .text_color(theme.muted_foreground),
-                )
-                .into_any_element(),
-            PanelRow::Empty { parent, depth } => indent(depth)
-                .when(selected, |row| row.bg(selected_bg))
-                .child(
-                    Label::new(EMPTY_TEXT)
-                        .id(("tree-empty", parent_slot(parent)))
-                        .text_sm()
-                        .text_color(theme.muted_foreground),
-                )
-                .into_any_element(),
-            PanelRow::Failed { parent, depth } => {
-                let reason = self.catalog.as_ref().and_then(|model| {
-                    match model.read(cx).tree().state(parent) {
-                        LoadState::Failed(message) => Some(failed_text(message)),
-                        _ => None,
-                    }
-                });
-                indent(depth)
-                    .id(("tree-failed-row", parent_slot(parent)))
-                    .cursor_pointer()
-                    .when(selected, |row| row.bg(selected_bg))
-                    .child(
-                        Label::new(reason.unwrap_or_default())
-                            .id(("tree-failed", parent_slot(parent)))
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(theme.danger),
-                    )
-                    .on_click(window.listener_for(
-                        entity,
-                        move |panel, _: &ClickEvent, window, cx| {
-                            panel.select(RowKey::Placeholder(tree_key(parent)), window, cx);
-                            panel.retry(parent, cx);
-                        },
-                    ))
-                    .test_support()
-                    .into_any_element()
-            }
-            PanelRow::TreeStatus => {
-                let text = self.catalog.as_ref().map_or_else(String::new, |model| {
-                    tree_status_text(model.read(cx).status())
-                });
+            } => match key_of(slot) {
+                Some(live) => self.render_node(
+                    (slot, live),
+                    id,
+                    depth,
+                    expandable,
+                    selected,
+                    entity,
+                    window,
+                    cx,
+                ),
+                None => div().into_any_element(),
+            },
+            PanelRow::Loading {
+                live: slot,
+                parent,
+                depth,
+            } => placeholder(
+                LOADING_TEXT,
+                ("tree-loading", element_slot(slot, parent_slot(parent))),
+                depth,
+                selected,
+                cx,
+            ),
+            PanelRow::Empty {
+                live: slot,
+                parent,
+                depth,
+            } => placeholder(
+                EMPTY_TEXT,
+                ("tree-empty", element_slot(slot, parent_slot(parent))),
+                depth,
+                selected,
+                cx,
+            ),
+            PanelRow::Failed {
+                live: slot,
+                parent,
+                depth,
+            } => self.render_failed((slot, parent, depth), selected, entity, window, cx),
+            PanelRow::TreeStatus { live: slot } => {
+                let text = key_of(slot)
+                    .and_then(|live| self.model(live))
+                    .map_or_else(String::new, |model| {
+                        tree_status_text(model.read(cx).status())
+                    });
                 indent(1)
-                    .when(selected, |row| row.bg(selected_bg))
+                    .when(selected, |row| row.bg(theme.accent))
                     .child(
                         Label::new(text)
-                            .id("tree-status")
+                            .id(slot_element("tree-status", slot))
                             .flex_1()
                             .min_w_0()
                             .text_sm()
@@ -849,6 +1015,48 @@ impl ConnectionPanel {
                     .into_any_element()
             }
         }
+    }
+
+    /// 펼친 자리의 자식을 불러오지 못한 행. 누르면 다시 불러온다.
+    fn render_failed(
+        &self,
+        (slot, parent, depth): (usize, Parent, usize),
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(live) = self.lives.get(slot).map(|live| live.key) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let reason = self
+            .tree(live, cx)
+            .and_then(|tree| match tree.state(parent) {
+                LoadState::Failed(message) => Some(failed_text(message)),
+                _ => None,
+            });
+        let at = element_slot(slot, parent_slot(parent));
+        indent(depth)
+            .id(("tree-failed-row", at))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.accent))
+            .child(
+                Label::new(reason.unwrap_or_default())
+                    .id(("tree-failed", at))
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(theme.danger),
+            )
+            .on_click(
+                window.listener_for(entity, move |panel, _: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Placeholder(live, tree_key(parent)), window, cx);
+                    panel.retry(live, parent, cx);
+                }),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     fn render_connection(
@@ -866,20 +1074,27 @@ impl ConnectionPanel {
         let theme = cx.theme();
         let (muted, danger, on_danger) = (theme.muted_foreground, theme.danger, danger_text(theme));
         let id = profile.id;
-        let name = match (&self.status, self.active == Some(id)) {
-            (ConnectionStatus::Connected { .. }, true) => format!("● {}", profile.name),
-            (ConnectionStatus::Connecting { .. }, true) => {
-                format!("{} 연결 중…", profile.name)
-            }
+        let key = LiveKey::Saved(id);
+        let live = self.live(key);
+        let name = match live.map(|live| &live.status) {
+            Some(ConnectionStatus::Connected { .. }) => format!("● {}", profile.name),
+            Some(ConnectionStatus::Connecting { .. }) => format!("{} 연결 중…", profile.name),
             _ => profile.name.clone(),
         };
+        let tabs = live.map_or(0, |live| live.tabs);
         let matched = self.driver_match(profile);
         let known = matched.usable();
         let target = row_target_text(matched, profile);
         let production = profile.tag == ConnectionTag::Production;
-        let live = self.live_row(cx) == Some(LiveRow::Saved(index));
-        let toggle =
-            live.then(|| self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window));
+        let slot = self.lives.iter().position(|live| live.key == key);
+        let toggle = slot.filter(|_| self.model(key).is_some()).map(|slot| {
+            self.render_toggle(
+                slot_element("conn-toggle", slot),
+                (key, TreeKey::Live),
+                entity,
+                window,
+            )
+        });
         let row = div()
             .id(("conn-item", index))
             .px_2()
@@ -904,7 +1119,16 @@ impl ConnectionPanel {
                                 .text_color(on_danger),
                         )
                     })
-                    .child(Label::new(name).id(("conn-name", index)).text_ellipsis()),
+                    .child(Label::new(name).id(("conn-name", index)).text_ellipsis())
+                    .when(tabs > 0, |row| {
+                        row.child(
+                            Label::new(tab_count_text(tabs))
+                                .id(("conn-tabs", index))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                    }),
             )
             .child(
                 Label::new(target)
@@ -916,58 +1140,74 @@ impl ConnectionPanel {
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
                     panel.select(RowKey::Connection(id), window, cx);
-                    // 이미 연결(또는 연결 중)인 항목은 두 번 클릭으로 다시 연결하지 않는다. 다시 연결하면 실행
-                    // 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다. 일부러 다시 연결할 때는 연결
-                    // 버튼을 쓴다.
-                    if event.click_count() >= 2 && known && !panel.is_live(id) {
+                    if event.click_count() >= 2 && known && panel.activates(id) {
                         cx.emit(PanelEvent::Connect(id));
                     }
                 }),
             )
             .test_support();
         let panel = entity.downgrade();
+        let menu = ConnectionMenu {
+            id,
+            known,
+            live: live.is_some(),
+            tree: self.model(key).is_some(),
+        };
         div()
             .child(row)
-            .context_menu(move |menu, _, cx| connection_menu(menu, &panel, id, known, live, cx))
+            .context_menu(move |menu_view, _, cx| connection_menu(menu_view, &panel, menu, cx))
             .into_any_element()
     }
 
     fn render_probe(
         &self,
+        index: usize,
         selected: bool,
         entity: &Entity<Self>,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let name = match self.status {
-            ConnectionStatus::Connected { .. } => format!("● {PROBE_NAME}"),
-            _ => PROBE_NAME.to_owned(),
+        let key = LiveKey::Probe(index);
+        let base = probe_name(index);
+        let name = match self.live(key).map(|live| &live.status) {
+            Some(ConnectionStatus::Connected { .. }) => format!("● {base}"),
+            Some(ConnectionStatus::Connecting { .. }) => format!("{base} 연결 중…"),
+            _ => base,
         };
+        let slot = self.lives.iter().position(|live| live.key == key);
+        let toggle = slot.filter(|_| self.model(key).is_some()).map(|slot| {
+            self.render_toggle(
+                slot_element("conn-toggle", slot),
+                (key, TreeKey::Live),
+                entity,
+                window,
+            )
+        });
         div()
-            .id("conn-probe")
+            .id(slot_element("conn-probe", index))
             .px_2()
             .py_1()
             .rounded_md()
             .overflow_hidden()
             .when(selected, |item| item.bg(cx.theme().accent))
             .child(
-                h_flex()
-                    .gap_1()
-                    .min_w_0()
-                    .child(self.render_toggle("conn-toggle".into(), TreeKey::Live, entity, window))
-                    .child(Label::new(name).id("conn-probe-name").text_ellipsis()),
+                h_flex().gap_1().min_w_0().children(toggle).child(
+                    Label::new(name)
+                        .id(slot_element("conn-probe-name", index))
+                        .text_ellipsis(),
+                ),
             )
             .child(
-                Label::new(self.probe.clone().unwrap_or_default())
-                    .id("conn-probe-target")
+                Label::new(self.probes.get(index).cloned().unwrap_or_default())
+                    .id(slot_element("conn-probe-target", index))
                     .text_xs()
                     .text_color(muted)
                     .text_ellipsis(),
             )
             .on_click(
-                window.listener_for(entity, |panel, _: &ClickEvent, window, cx| {
-                    panel.select(RowKey::Probe, window, cx);
+                window.listener_for(entity, move |panel, _: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Probe(index), window, cx);
                 }),
             )
             .test_support()
@@ -980,6 +1220,7 @@ impl ConnectionPanel {
     )]
     fn render_node(
         &self,
+        (slot, live): (usize, LiveKey),
         id: NodeId,
         depth: usize,
         expandable: bool,
@@ -988,7 +1229,7 @@ impl ConnectionPanel {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        let Some(model) = &self.catalog else {
+        let Some(model) = self.model(live) else {
             return div().into_any_element();
         };
         let theme = cx.theme();
@@ -1004,11 +1245,11 @@ impl ConnectionPanel {
             } => Some(column_detail_text(type_name, *nullability, *key)),
         };
         let schema = node.kind == NodeKind::Schema;
-        let slot = id.0 as usize;
+        let at = element_slot(slot, id.0 as usize);
         let key = TreeKey::Node(id);
-        let expanded = self.expanded.contains(&key);
+        let expanded = self.is_expanded((live, key));
         let row = indent(depth)
-            .id(("tree-node", slot))
+            .id(("tree-node", at))
             .gap_1()
             .when(selected, |row| row.bg(theme.accent))
             .role(Role::TreeItem)
@@ -1016,35 +1257,40 @@ impl ConnectionPanel {
             .when(expandable, |row| row.aria_expanded(expanded))
             .map(|row| {
                 if expandable {
-                    row.child(self.render_toggle(("tree-toggle", slot).into(), key, entity, window))
+                    row.child(self.render_toggle(
+                        ("tree-toggle", at).into(),
+                        (live, key),
+                        entity,
+                        window,
+                    ))
                 } else {
                     row.child(div().w(TOGGLE_WIDTH).flex_none())
                 }
             })
             .child(
                 Label::new(name)
-                    .id(("tree-name", slot))
+                    .id(("tree-name", at))
                     .text_sm()
                     .text_ellipsis(),
             )
             .children(detail.map(|detail| {
                 Label::new(detail)
-                    .id(("tree-detail", slot))
+                    .id(("tree-detail", at))
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
             }))
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
-                    panel.select(RowKey::Node(id), window, cx);
+                    panel.select(RowKey::Node(live, id), window, cx);
                     if event.click_count() < 2 {
                         return;
                     }
                     // 스키마는 두 번 누르면 펼치거나 접고, 관계·열은 이름을 에디터에 넣는다.
                     if schema {
-                        panel.toggle(key, cx);
+                        panel.toggle((live, key), cx);
                     } else {
-                        panel.insert_name(id, cx);
+                        panel.insert_name(live, id, cx);
                     }
                 }),
             )
@@ -1052,7 +1298,7 @@ impl ConnectionPanel {
         let panel = entity.downgrade();
         div()
             .child(row)
-            .context_menu(move |menu, _, cx| node_menu(menu, &panel, id, expandable, cx))
+            .context_menu(move |menu, _, cx| node_menu(menu, &panel, (live, id), expandable, cx))
             .into_any_element()
     }
 
@@ -1060,15 +1306,11 @@ impl ConnectionPanel {
     fn render_toggle(
         &self,
         id: ElementId,
-        key: TreeKey,
+        spot: (LiveKey, TreeKey),
         entity: &Entity<Self>,
         window: &mut Window,
     ) -> impl IntoElement {
-        let arrow = if self.expanded.contains(&key) {
-            "▾"
-        } else {
-            "▸"
-        };
+        let arrow = if self.is_expanded(spot) { "▾" } else { "▸" };
         div()
             .id(id)
             .w(TOGGLE_WIDTH)
@@ -1078,7 +1320,7 @@ impl ConnectionPanel {
             .on_click(
                 window.listener_for(entity, move |panel, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    panel.toggle(key, cx);
+                    panel.toggle(spot, cx);
                 }),
             )
             .test_support()
@@ -1090,17 +1332,22 @@ impl ConnectionPanel {
 fn node_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
-    id: NodeId,
+    (live, id): (LiveKey, NodeId),
     expandable: bool,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(entity) = panel.upgrade() else {
         return menu;
     };
-    entity.update(cx, |panel, cx| panel.mark_selected(RowKey::Node(id), cx));
+    entity.update(cx, |panel, cx| {
+        panel.mark_selected(RowKey::Node(live, id), cx);
+    });
     let (name, preview) = {
         let view = entity.read(cx);
-        (view.name_text(id, cx), view.preview_text(id, cx))
+        (
+            view.name_text(live, id, cx),
+            view.preview_text(live, id, cx),
+        )
     };
     let mut menu = menu;
     if let Some(name) = name {
@@ -1110,13 +1357,15 @@ fn node_menu(
             }),
         );
     }
-    if let Some(sql) = preview {
+    if let Some((sql, dialect)) = preview {
         let panel = panel.clone();
         menu = menu.item(
             PopupMenuItem::new(MENU_INSERT_SELECT).on_click(move |_, _, cx| {
                 let sql = sql.clone();
                 panel
-                    .update(cx, |_, cx| cx.emit(PanelEvent::InsertSelect(sql)))
+                    .update(cx, |_, cx| {
+                        cx.emit(PanelEvent::InsertSelect { sql, dialect });
+                    })
                     .ok();
             }),
         );
@@ -1125,23 +1374,39 @@ fn node_menu(
         let panel = panel.clone();
         menu = menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
             panel
-                .update(cx, |panel, cx| panel.refresh(Parent::Node(id), cx))
+                .update(cx, |panel, cx| panel.refresh(live, Parent::Node(id), cx))
                 .ok();
         }));
     }
     menu
 }
 
-/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 삭제(패널 아래 버튼과 같은 동작과 확인), 연결된 행이면 새로고침
-/// (스키마 목록). 메뉴를 열면 그 행을 고른다.
+/// 연결 행 메뉴에 필요한 것.
+#[derive(Clone, Copy)]
+struct ConnectionMenu {
+    id: ConnectionId,
+    /// 이 빌드의 드라이버로 연결할 수 있다.
+    known: bool,
+    /// 열린 연결이다(끊을 수 있다).
+    live: bool,
+    /// 트리가 있다(새로고침할 수 있다).
+    tree: bool,
+}
+
+/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 삭제(패널 아래 버튼과 같은 동작과 확인), 열린 연결이면 끊기,
+/// 트리가 있으면 새로고침(스키마 목록). 메뉴를 열면 그 행을 고른다.
 fn connection_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
-    id: ConnectionId,
-    known: bool,
-    live: bool,
+    row: ConnectionMenu,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let ConnectionMenu {
+        id,
+        known,
+        live,
+        tree,
+    } = row;
     if let Some(entity) = panel.upgrade() {
         entity.update(cx, |panel, cx| {
             panel.mark_selected(RowKey::Connection(id), cx);
@@ -1154,7 +1419,7 @@ fn connection_menu(
             panel.update(cx, |_, cx| cx.emit(event)).ok();
         }
     };
-    let menu = menu
+    let mut menu = menu
         .item(
             PopupMenuItem::new(MENU_CONNECT)
                 .disabled(!known)
@@ -1162,13 +1427,21 @@ fn connection_menu(
         )
         .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
         .item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
-    if !live {
+    if live {
+        menu = menu.item(
+            PopupMenuItem::new(MENU_DISCONNECT)
+                .on_click(emit(PanelEvent::Disconnect(LiveKey::Saved(id)))),
+        );
+    }
+    if !tree {
         return menu;
     }
     let panel = panel.clone();
     menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
         panel
-            .update(cx, |panel, cx| panel.refresh(Parent::Root, cx))
+            .update(cx, |panel, cx| {
+                panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
+            })
             .ok();
     }))
 }
@@ -1181,6 +1454,26 @@ fn connection_menu(
 fn hint_row_heights(list: &ListState) {
     // `with_uniform_item_height`는 같은 상태(`Rc`)를 바꾸고 그 손잡이를 돌려준다.
     let _hinted = list.clone().with_uniform_item_height(ROW_HEIGHT_HINT);
+}
+
+/// 불러오는 중·비어 있음 행.
+fn placeholder(
+    text: &'static str,
+    id: impl Into<ElementId>,
+    depth: usize,
+    selected: bool,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    indent(depth)
+        .when(selected, |row| row.bg(theme.accent))
+        .child(
+            Label::new(text)
+                .id(id)
+                .text_sm()
+                .text_color(theme.muted_foreground),
+        )
+        .into_any_element()
 }
 
 /// 트리 행의 들여쓰기. 깊이마다 [`INDENT`]다.
@@ -1201,6 +1494,35 @@ fn parent_slot(parent: Parent) -> usize {
         Parent::Root => 0,
         Parent::Node(id) => id.0 as usize + 1,
     }
+}
+
+/// 트리 행 id의 번호. 첫 트리(`live` 0)는 번호 그대로이고, 다음 트리부터는 위쪽 자리에 트리 자리를 넣어 겹치지
+/// 않게 한다(노드 번호는 트리마다 0부터 센다).
+fn element_slot(live: usize, number: usize) -> usize {
+    number + (live << 32)
+}
+
+/// 연결마다 하나인 요소의 id. 첫 자리(0)는 이름 그대로다(연결이 하나일 때와 같다).
+fn slot_element(name: &'static str, slot: usize) -> ElementId {
+    if slot == 0 {
+        name.into()
+    } else {
+        (name, slot).into()
+    }
+}
+
+/// 측정 모드 연결 행의 이름. 첫 연결은 번호를 붙이지 않는다.
+fn probe_name(index: usize) -> String {
+    if index == 0 {
+        PROBE_NAME.to_owned()
+    } else {
+        format!("{PROBE_NAME} {}", index + 1)
+    }
+}
+
+/// 연결 행의 탭 수 표시.
+fn tab_count_text(tabs: usize) -> String {
+    format!("탭 {tabs}")
 }
 
 fn tree_key(parent: Parent) -> TreeKey {
@@ -1236,11 +1558,12 @@ impl Render for ConnectionPanel {
         let selected = self.selected_connection().and_then(|id| store.profile(id));
         let can_act = ready && selected.is_some();
         let can_connect = can_act && selected.is_some_and(|p| self.driver_match(p).usable());
+        let can_disconnect = self.selected_live().is_some();
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
-            .active
+            .active()
             .and_then(|id| store.profile(id))
-            .is_some_and(|profile| needs_reconnect(profile, &self.status));
+            .is_some_and(|profile| needs_reconnect(profile, self.status()));
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
         let message = match store.state() {
@@ -1278,6 +1601,16 @@ impl Render for ConnectionPanel {
                     })),
             )
             .child(
+                Button::new("conn-disconnect")
+                    .label("끊기")
+                    .disabled(!can_disconnect)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(key) = this.selected_live() {
+                            cx.emit(PanelEvent::Disconnect(key));
+                        }
+                    })),
+            )
+            .child(
                 Button::new("conn-edit")
                     .label("편집")
                     .disabled(!can_act)
@@ -1303,7 +1636,7 @@ impl Render for ConnectionPanel {
                         .text_color(danger),
                 )
             })
-            .child(Label::new(status_text(&self.status)).id("conn-status"))
+            .child(Label::new(status_text(self.status())).id("conn-status"))
             .when(reconnect, |footer| {
                 footer.child(
                     Label::new(RECONNECT_HINT)

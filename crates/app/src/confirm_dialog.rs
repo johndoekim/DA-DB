@@ -36,6 +36,8 @@ pub enum RunningAction {
     Close,
     /// 에디터 탭을 닫는다(연결은 그대로라 트랜잭션은 남는다).
     CloseTab,
+    /// 연결을 끊는다(#62).
+    Disconnect,
 }
 
 impl RunningAction {
@@ -48,6 +50,8 @@ impl RunningAction {
             (Self::Close, false) => "취소하고 닫기",
             (Self::Close, true) => "롤백하고 닫기",
             (Self::CloseTab, _) => "취소하고 탭 닫기",
+            (Self::Disconnect, false) => "취소하고 끊기",
+            (Self::Disconnect, true) => "롤백하고 끊기",
         }
     }
 }
@@ -178,6 +182,94 @@ pub fn open_losing_work_confirm(
             .when_some(rollback, |dialog, text| {
                 dialog.child(Label::new(text).id("losing-transaction").text_color(danger))
             })
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("losing-keep")
+                            .label(keep)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("losing-confirm")
+                            .danger()
+                            .label(confirm)
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_confirm(window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(|_, _, _| false)
+    });
+}
+
+/// 여러 연결 확인 창에서 연결 하나의 줄들.
+struct LosingSection {
+    /// 연결 이름.
+    name: SharedString,
+    /// 취소될 실행 중인 쓰기의 미리 보기.
+    preview: Option<SharedString>,
+    /// 롤백될 트랜잭션의 문구.
+    rollback: Option<&'static str>,
+}
+
+/// 여러 연결의 잃는 작업을 한 창에서 묻는다(창 닫기, #62). 연결이 하나면 [`open_losing_work_confirm`]과 같다.
+/// 여럿이면 연결 이름 아래에 그 연결에서 잃는 것을 적는다. 하나라도 트랜잭션이 롤백되면 "롤백하고"다.
+pub fn open_losing_works_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    works: &[(String, LosingWork)],
+    action: RunningAction,
+    on_confirm: OnConfirm,
+) {
+    if let [(_, work)] = works {
+        open_losing_work_confirm(window, cx, work, action, on_confirm);
+        return;
+    }
+    let sections: Rc<[LosingSection]> = works
+        .iter()
+        .map(|(name, work)| LosingSection {
+            name: SharedString::from(name.clone()),
+            preview: work
+                .running_write
+                .as_deref()
+                .map(|preview| SharedString::from(preview.to_owned())),
+            rollback: work.transaction.map(rollback_text),
+        })
+        .collect();
+    let rolls_back = works.iter().any(|(_, work)| work.transaction.is_some());
+    let (title, keep) = if rolls_back {
+        ("커밋하지 않은 트랜잭션", "돌아가기")
+    } else {
+        ("실행 중인 쓰기", "계속 기다림")
+    };
+    let confirm = action.label(rolls_back);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let on_confirm = Rc::clone(&on_confirm);
+        let rows = sections.iter().enumerate().map(|(index, section)| {
+            v_flex()
+                .gap_1()
+                .child(Label::new(section.name.clone()).id(("losing-connection", index)))
+                .when_some(section.preview.clone(), |column, preview| {
+                    column.child(Label::new(RUNNING_TEXT)).child(
+                        Label::new(preview)
+                            .id(("running-preview", index))
+                            .text_color(muted),
+                    )
+                })
+                .when_some(section.rollback, |column, text| {
+                    column.child(
+                        Label::new(text)
+                            .id(("losing-transaction", index))
+                            .text_color(danger),
+                    )
+                })
+        });
+        dialog
+            .title(title)
+            .w(px(480.))
+            .child(v_flex().gap_3().children(rows))
             .footer(
                 DialogFooter::new()
                     .child(
