@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedTab, LockError, SavedTab, SavedWorkspace, TabId, WorkspaceLock, load_workspace,
-    lock_workspace, save_workspace,
+    LoadedTab, LockError, SavedTab, SavedWorkspace, TabId, WorkspaceLock, clean_workspace_dir,
+    load_workspace, lock_workspace, save_workspace,
 };
 use gpui_kit::{App, Context, Entity, PathPromptOptions, Subscription, Task, WeakEntity, Window};
 
@@ -665,11 +665,13 @@ impl SqlWorkspace {
                 file: self.tab.path.clone(),
                 modified: self.tab.modified,
                 cursor,
+                number: self.tab.path.is_none().then_some(1),
             }],
+            active: Some(TAB),
         };
         self.pending = Pending::Nothing;
         self.saving += 1;
-        let job = io.run(move || save_workspace(&dir, &workspace, &[(TAB, &text)]));
+        let job = io.run(move || save_workspace(&dir, &workspace, &[(TAB, &text)], &[]));
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |workspace, cx| {
@@ -700,10 +702,15 @@ fn restore_job(dir: &Path) -> Restored {
     };
     match load_workspace(dir) {
         Ok(None) => Restored::Empty(lock),
-        Ok(Some(tabs)) => match tabs.into_iter().next() {
-            None => Restored::Empty(lock),
-            Some(loaded) => Restored::Tab { lock, loaded },
-        },
+        Ok(Some(workspace)) => {
+            // 앞 실행이 쓰다가 죽어 남은 임시 파일과 목록에 없는 내용 파일을 치운다. 못 치워도 되살린다.
+            let keep: Vec<TabId> = workspace.tabs.iter().map(|loaded| loaded.tab.id).collect();
+            let _ = clean_workspace_dir(dir, &keep);
+            match workspace.tabs.into_iter().next() {
+                None => Restored::Empty(lock),
+                Some(loaded) => Restored::Tab { lock, loaded },
+            }
+        }
         Err(err) => Restored::Failed(err.to_string()),
     }
 }
@@ -917,9 +924,11 @@ mod tests {
                 file: file.map(Path::to_owned),
                 modified: false,
                 cursor: 0,
+                number: None,
             }],
+            active: None,
         };
-        dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)]).unwrap();
+        dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)], &[]).unwrap();
     }
 
     /// 창에 에디터를 열고 `dir`의 작업 공간 되살리기를 시작한다.
@@ -993,7 +1002,7 @@ mod tests {
         }
 
         let tabs = dadb_config::load_workspace(dir.path()).unwrap().unwrap();
-        assert_eq!(tabs[0].text, "SELECT 'quit';");
+        assert_eq!(tabs.tabs[0].text, "SELECT 'quit';");
     }
 
     /// 연결된 파일이 네트워크 드라이브처럼 닿지 않아도 보존한 글로 열고 보존을 켠다. 다음 실행도 같은
@@ -1045,6 +1054,7 @@ mod tests {
                 file: Some("gone.sql".into()),
                 modified: false,
                 cursor: 3,
+                number: None,
             },
             text: "SELECT 'kept';".into(),
         };
@@ -1081,9 +1091,11 @@ mod tests {
                 file: None,
                 modified: false,
                 cursor: 0,
+                number: None,
             }],
+            active: None,
         };
-        dadb_config::save_workspace(dir.path(), &workspace, &[(TabId(1), kept)]).unwrap();
+        dadb_config::save_workspace(dir.path(), &workspace, &[(TabId(1), kept)], &[]).unwrap();
         let (io, files) = (IoWorker::start().unwrap(), IoWorker::start().unwrap());
         // 작업 스레드를 붙잡아 되살리기가 한도 안에 끝나지 못하게 한다.
         let release = hold(&io);
@@ -1113,6 +1125,6 @@ mod tests {
         }
 
         let tabs = dadb_config::load_workspace(dir.path()).unwrap().unwrap();
-        assert_eq!(tabs[0].text, kept);
+        assert_eq!(tabs.tabs[0].text, kept);
     }
 }

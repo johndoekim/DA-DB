@@ -21,16 +21,18 @@ fn write_workspace(dir: &Path, file: Option<&Path>, modified: bool, cursor: usiz
             file: file.map(Path::to_owned),
             modified,
             cursor,
+            number: None,
         }],
+        active: None,
     };
-    dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)]).unwrap();
+    dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)], &[]).unwrap();
 }
 
 /// 작업 공간에 보존된 첫 탭의 글. 작업 공간이 없으면 `None`.
 fn saved_text(fixture: &Fixture) -> Option<String> {
     dadb_config::load_workspace(fixture.dir.path())
         .unwrap()
-        .and_then(|tabs| tabs.into_iter().next())
+        .and_then(|workspace| workspace.tabs.into_iter().next())
         .map(|tab| tab.text)
 }
 
