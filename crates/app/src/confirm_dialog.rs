@@ -34,6 +34,8 @@ pub enum RunningAction {
     Connect,
     /// 창을 닫는다.
     Close,
+    /// 에디터 탭을 닫는다(연결은 그대로라 트랜잭션은 남는다).
+    CloseTab,
 }
 
 impl RunningAction {
@@ -45,6 +47,7 @@ impl RunningAction {
             (Self::Connect, true) => "롤백하고 연결",
             (Self::Close, false) => "취소하고 닫기",
             (Self::Close, true) => "롤백하고 닫기",
+            (Self::CloseTab, _) => "취소하고 탭 닫기",
         }
     }
 }

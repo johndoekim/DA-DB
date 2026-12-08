@@ -21,16 +21,18 @@ fn write_workspace(dir: &Path, file: Option<&Path>, modified: bool, cursor: usiz
             file: file.map(Path::to_owned),
             modified,
             cursor,
+            number: None,
         }],
+        active: None,
     };
-    dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)]).unwrap();
+    dadb_config::save_workspace(dir, &workspace, &[(TabId(1), text)], &[]).unwrap();
 }
 
 /// 작업 공간에 보존된 첫 탭의 글. 작업 공간이 없으면 `None`.
 fn saved_text(fixture: &Fixture) -> Option<String> {
     dadb_config::load_workspace(fixture.dir.path())
         .unwrap()
-        .and_then(|tabs| tabs.into_iter().next())
+        .and_then(|workspace| workspace.tabs.into_iter().next())
         .map(|tab| tab.text)
 }
 
@@ -53,7 +55,7 @@ fn notice(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
 }
 
 fn is_locked(cx: &mut TestAppContext, view: &Entity<MainView>) -> bool {
-    cx.update(|cx| view.read(cx).editor.read(cx).is_locked())
+    cx.update(|cx| view.read(cx).editor(cx).read(cx).is_locked())
 }
 
 /// 저장 지연이 지나게 한다.
@@ -71,7 +73,7 @@ fn restores_saved_text_and_cursor(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 1;\nSELECT 2;");
     let (cursor, focused) = cx
         .update_window(handle, |_, window, cx| {
-            let editor = view.read(cx).editor.read(cx);
+            let editor = view.read(cx).editor(cx).read(cx);
             (editor.cursor(cx), editor.is_focused(window, cx))
         })
         .unwrap();
@@ -153,7 +155,7 @@ fn unreadable_workspace_is_not_overwritten(cx: &mut TestAppContext) {
     let (handle, view) = open_fixture(cx, &fixture);
 
     let shown = notice(cx, handle).unwrap_or_default();
-    assert!(shown.contains("이전 SQL을 불러오지 못했다"), "{shown}");
+    assert!(shown.contains("이전 SQL 목록을 읽지 못했다"), "{shown}");
     type_sql(cx, handle, &view, "SELECT 1;");
     pass_save_delay(cx);
     let_settle(cx);

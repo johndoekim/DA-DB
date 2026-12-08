@@ -528,6 +528,28 @@ impl QueryState {
         }
     }
 
+    /// 연결에서 일을 하는 중인지: 첫 응답을 기다리거나, 취소가 끝나기를 기다리거나, CSV로 내보내며 남은 행을
+    /// 이어 받는다. 연결 하나를 탭들이 나눠 쓸 때 다른 탭의 실행을 막는다(#61). 더 받을 행이 남은 결과를 열어
+    /// 두기만 했으면(묶음을 받는 중이어도) 아니다. 그 결과는 다른 탭이 실행하면 닫는다.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Running { .. } | Self::Cancelling { .. } | Self::Exporting { .. } => true,
+            Self::Idle
+            | Self::NotConnected
+            | Self::Streaming { .. }
+            | Self::Done { .. }
+            | Self::CommandDone { .. }
+            | Self::Cancelled { .. }
+            | Self::Failed { .. }
+            | Self::ReadOnlyBlocked
+            | Self::NothingToRun
+            | Self::IdleClosed { .. }
+            | Self::ExportFinishing { .. }
+            | Self::Exported { .. }
+            | Self::ExportFailed { .. } => false,
+        }
+    }
+
     /// 다음 묶음을 요청했다.
     #[must_use]
     pub fn fetch_requested(self) -> Self {
@@ -1774,6 +1796,41 @@ mod switch_tests {
             },
         ] {
             assert_eq!(text(&state, script(2)), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn busy_means_the_connection_is_working() {
+        let run = RunId(1);
+        for busy in [
+            QueryState::Running { run },
+            QueryState::Cancelling { run, received: 3 },
+            QueryState::Exporting {
+                run,
+                received: 3,
+                written: 2,
+            },
+        ] {
+            assert!(busy.is_busy(), "{busy:?}");
+        }
+        // 열어 두기만 한 결과는 받는 중이어도 다른 탭이 실행하면 닫는다.
+        for open in [
+            QueryState::Streaming {
+                run,
+                received: 1000,
+                more: true,
+                fetching: false,
+            },
+            QueryState::Streaming {
+                run,
+                received: 1000,
+                more: true,
+                fetching: true,
+            },
+            QueryState::Done { rows: 1 },
+            QueryState::Idle,
+        ] {
+            assert!(!open.is_busy(), "{open:?}");
         }
     }
 }

@@ -12,6 +12,9 @@
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
+-Seed를 주면 그 폴더의 파일(하위 폴더 포함)을 회마다 설정 폴더에 다시 넣는다. 되살릴 에디터 탭이 있는 시작을 잴 때 쓴다
+(scripts/fixtures/tabs10_seed, #61).
+
 .PARAMETER Exe
 실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
 
@@ -23,13 +26,17 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(1, 1000)] [int]$Runs = 10,
   [ValidateRange(0, 100)] [int]$Warmup = 1,
-  [ValidateRange(1, 600)] [int]$TimeoutSeconds = 30
+  [ValidateRange(1, 600)] [int]$TimeoutSeconds = 30,
+  # 설정 폴더에 회마다 미리 넣을 파일이 든 폴더(예: scripts/fixtures/tabs10_seed, 되살릴 탭 10개). 비우면 넣지 않는다.
+  [string]$Seed = ''
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+$seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Seed) } else { '' }
+if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
 
 # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
 $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
@@ -39,6 +46,8 @@ $fixture = Join-Path $PSScriptRoot 'fixtures/measure_connections.toml'
 function Measure-Once([int]$index) {
   $readyFile = Join-Path ([IO.Path]::GetTempPath()) "dadb_ready_$([guid]::NewGuid()).txt"
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
+  # 앱이 작업 공간을 고쳐 써도 회마다 같은 상태에서 시작한다.
+  if ($seedPath) { Get-ChildItem -LiteralPath $seedPath | Copy-Item -Destination $configDir -Recurse -Force }
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   $psi.Environment['DADB_STARTUP_PROBE'] = $readyFile

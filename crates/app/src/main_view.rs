@@ -13,14 +13,18 @@ use dadb_core::{
     TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, WindowAppearance, div,
-    relative,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, WindowAppearance, div, relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -43,8 +47,9 @@ use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{LosingWork, RiskLine, RunCheck, check_run, losing_work};
 use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
-use crate::sql_editor::{RunRequested, SqlEditor};
-use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
+use crate::sql_editor::SqlEditor;
+use crate::sql_tab::TabKey;
+use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
@@ -52,14 +57,24 @@ use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 gpui_kit::actions!(
     main_view,
     [
-        /// 빈 SQL로 바꾼다(파일 연결을 끊는다). 사라질 글이 있으면 먼저 묻는다.
+        /// 빈 `새 SQL` 탭을 연다.
         NewSql,
-        /// 열기 창에서 고른 SQL 파일을 연다. 사라질 글이 있으면 먼저 묻는다.
+        /// 열기 창에서 고른 SQL 파일을 새 탭에 연다(이미 열린 파일이면 그 탭을 고른다).
         OpenSql,
-        /// 연결된 파일에 저장한다. 파일이 없으면 저장 창을 띄운다.
+        /// 고른 탭을 연결된 파일에 저장한다. 파일이 없으면 저장 창을 띄운다.
         SaveSql,
-        /// 저장 창에서 고른 파일에 저장하고 그 파일로 연결한다.
+        /// 저장 창에서 고른 파일에 고른 탭을 저장하고 그 파일로 연결한다.
         SaveSqlAs,
+        /// 고른 탭을 닫는다. 사라질 글이 있으면 먼저 묻는다.
+        CloseTab,
+        /// 오른쪽 탭을 고른다(끝이면 처음으로).
+        NextTab,
+        /// 왼쪽 탭을 고른다(처음이면 끝으로).
+        PrevTab,
+        /// 고른 탭을 오른쪽으로 한 칸 옮긴다.
+        MoveTabRight,
+        /// 고른 탭을 왼쪽으로 한 칸 옮긴다.
+        MoveTabLeft,
     ]
 );
 
@@ -68,49 +83,82 @@ gpui_kit::actions!(
 const KEY_CONTEXT: &str = "MainView";
 
 #[cfg(target_os = "macos")]
-const FILE_KEYS: [&str; 4] = ["cmd-n", "cmd-o", "cmd-s", "cmd-shift-s"];
+const FILE_KEYS: [&str; 6] = ["cmd-n", "cmd-o", "cmd-s", "cmd-shift-s", "cmd-t", "cmd-w"];
 #[cfg(not(target_os = "macos"))]
-const FILE_KEYS: [&str; 4] = ["ctrl-n", "ctrl-o", "ctrl-s", "ctrl-shift-s"];
+const FILE_KEYS: [&str; 6] = [
+    "ctrl-n",
+    "ctrl-o",
+    "ctrl-s",
+    "ctrl-shift-s",
+    "ctrl-t",
+    "ctrl-w",
+];
 
-/// 파일 단축키(새로, 열기, 저장, 다른 이름으로)를 묶는다.
+/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기. 탭 이동은
+/// macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
-    let [new, open, save, save_as] = FILE_KEYS;
+    let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
     cx.bind_keys([
         KeyBinding::new(new, NewSql, Some(KEY_CONTEXT)),
+        KeyBinding::new(new_tab, NewSql, Some(KEY_CONTEXT)),
         KeyBinding::new(open, OpenSql, Some(KEY_CONTEXT)),
         KeyBinding::new(save, SaveSql, Some(KEY_CONTEXT)),
         KeyBinding::new(save_as, SaveSqlAs, Some(KEY_CONTEXT)),
+        KeyBinding::new(close_tab, CloseTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-tab", NextTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-pageup", PrevTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, Some(KEY_CONTEXT)),
     ]);
 }
 
-/// 지금 글을 통째로 바꾸는 동작. 바꾸기 전에 사라질 글이 있으면 묻는다.
-#[derive(Debug, Clone, Copy)]
-enum Replace {
-    New,
-    Open,
+/// 다른 탭이 열어 둔 결과를 새 실행이 닫았을 때 그 탭 알림 줄의 문구.
+const CLOSED_BY_OTHER_TAB_TEXT: &str =
+    "다른 탭에서 실행해 열린 결과를 닫았다. 받은 행은 남는다(연결 하나를 탭들이 나눠 쓴다)";
+
+/// 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
+fn busy_elsewhere_text(label: &str) -> String {
+    format!(
+        "{label} 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
+    )
+}
+
+/// 끌고 있는 에디터 탭. 다른 탭 위에 놓으면 그 자리로 옮긴다.
+#[derive(Clone)]
+struct DraggedTab {
+    key: TabKey,
+    label: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(self.label.clone())
+    }
 }
 
 /// 창을 닫기 전에 차례로 거치는 확인. 앞의 확인을 지나면 다음으로 간다. #35가 트랜잭션 확인을 더한다.
 #[derive(Debug, Clone, Copy)]
 enum CloseStep {
-    /// 파일에 연결된 글이 바뀌었으면 저장할지 묻는다.
+    /// 파일에 연결된 글이 바뀐 탭마다 저장할지 묻는다.
     UnsavedFile,
     /// 연결을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면 받아들일지 묻는다.
     LosingWork,
 }
 
-/// 닫을 때 파일의 바뀐 내용을 어떻게 했는지.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileOnClose {
-    /// 바뀐 것이 없었거나 저장했다. 작업 공간 그대로 둔다.
-    Keep,
-    /// [저장 안 함]을 골랐다. 다음 실행은 파일에 저장된 글로 연다.
-    Discard,
-}
-
 /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
 struct LastRun {
     run: RunId,
+    /// 실행을 시작한 탭.
+    tab: TabKey,
     /// 실행할 때의 에디터 글 전체.
     source: String,
     /// 보낸 문장들의 `source` 안 범위.
@@ -206,10 +254,8 @@ pub struct Storage {
 pub struct MainView {
     panel: Entity<ConnectionPanel>,
     store: Entity<ConnectionStore>,
-    editor: Entity<SqlEditor>,
-    /// 에디터 내용 보존과 되살리기(#50).
+    /// 에디터 탭들과 그 보존(#50, #61). 탭마다 에디터와 결과 패널이 있다.
     workspace: Entity<SqlWorkspace>,
-    results: Entity<ResultPanel>,
     /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
     drivers: Vec<Arc<dyn Driver>>,
     /// SSH 터널을 여는 쪽.
@@ -224,7 +270,8 @@ pub struct MainView {
     connecting: Option<Task<()>>,
     /// 지금 연결의 이벤트를 받는 작업.
     events: Option<Task<()>>,
-    /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
+    /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다. 연결 하나를 탭들이
+    /// 나눠 쓰므로 실행은 하나다.
     last_run: Option<LastRun>,
     /// 연결에 성공한 횟수. 확인 창이 떠 있는 동안 연결이 바뀌었는지 가린다. 바뀌었으면 확인한 SQL을
     /// 보내지 않는다(창에는 처음 연결의 이름이 보였다).
@@ -263,15 +310,14 @@ impl MainView {
         let choices = driver_choices(&drivers);
         let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
         bind_keys(cx);
-        let editor = cx.new(|cx| SqlEditor::new(window, cx));
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
         let files = IoWorker::start_named(FILES_THREAD).ok();
-        let workspace =
-            cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, &editor, window, cx));
+        let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
         let (title, watchers) = Self::watch_window(&workspace, window, cx);
-        let results = cx.new(|cx| ResultPanel::new(window, cx));
+        // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
+        let results = workspace.read(cx).active_results().clone();
         let panel_events = cx.subscribe_in(
             &panel,
             window,
@@ -284,14 +330,14 @@ impl MainView {
                 PanelEvent::InsertSelect(sql) => this.insert_statement(sql, window, cx),
             },
         );
-        let run = cx.subscribe_in(&editor, window, |this, _, _: &RunRequested, window, cx| {
-            this.run_from_editor(window, cx);
-        });
-        // 결과 표에서 누른 Ctrl+Enter도 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
-        let run_from_results =
-            cx.subscribe_in(&results, window, |this, _, _: &RunRequested, window, cx| {
-                this.run_from_editor(window, cx);
-            });
+        // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
+        let run = cx.subscribe_in(
+            &workspace,
+            window,
+            |this, _, event: &WorkspaceEvent, window, cx| match event {
+                WorkspaceEvent::Run(tab) => this.run_from_editor(*tab, window, cx),
+            },
+        );
         let mut probe_query = None;
         if let Some(path) = probes.cancel {
             crate::cancel_probe::start(path, results.clone(), window);
@@ -309,9 +355,7 @@ impl MainView {
         let mut view = Self {
             panel,
             store,
-            editor,
             workspace,
-            results,
             drivers,
             tunnels: storage.tunnels,
             session: None,
@@ -328,7 +372,7 @@ impl MainView {
             probe_query,
             startup_probe: probes.startup,
             fixed_theme: probes.theme,
-            _subscriptions: [panel_events, run, run_from_results, quit, appearance]
+            _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
                 .collect(),
@@ -381,7 +425,7 @@ impl MainView {
 
     /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
     fn insert_into_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| {
+        self.editor(cx).update(cx, |editor, cx| {
             editor.insert_text(text, window, cx);
             editor.focus(window, cx);
         });
@@ -393,19 +437,60 @@ impl MainView {
         let Some(dialect) = self.session.as_ref().map(Session::dialect) else {
             return;
         };
-        self.editor.update(cx, |editor, cx| {
+        self.editor(cx).update(cx, |editor, cx| {
             editor.insert_statement(sql, dialect, window, cx);
             editor.focus(window, cx);
         });
     }
 
-    /// 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
-    fn run_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `tab` 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
+    fn run_from_editor(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.workspace.read(cx).editor_of(tab).cloned() else {
+            return;
+        };
         let (source, selection) = {
-            let editor = self.editor.read(cx);
+            let editor = editor.read(cx);
             (editor.text(cx).to_string(), editor.selection(cx))
         };
-        self.request_run(source, selection, window, cx);
+        self.request_run(tab, source, selection, window, cx);
+    }
+
+    /// 고른 탭의 에디터.
+    fn editor(&self, cx: &App) -> Entity<SqlEditor> {
+        self.workspace.read(cx).active_editor().clone()
+    }
+
+    /// 고른 탭의 결과 패널.
+    #[cfg(test)]
+    fn results(&self, cx: &App) -> Entity<ResultPanel> {
+        self.workspace.read(cx).active_results().clone()
+    }
+
+    /// `tab`의 결과 패널. 탭이 닫혔으면 없다.
+    fn results_of(&self, tab: TabKey, cx: &App) -> Option<Entity<ResultPanel>> {
+        self.workspace.read(cx).results_of(tab).cloned()
+    }
+
+    /// 마지막 실행을 시작한 탭의 결과 패널. 그 탭이 닫혔으면 없다.
+    fn run_results(&self, cx: &App) -> Option<Entity<ResultPanel>> {
+        self.results_of(self.last_run.as_ref()?.tab, cx)
+    }
+
+    /// 에디터가 있는 모든 탭의 결과 패널에 `apply`를 한다. 패널은 저마다 자기 실행 상태를 보고 판단한다.
+    fn each_results(
+        &self,
+        cx: &mut Context<Self>,
+        apply: impl Fn(&mut ResultPanel, &mut Context<ResultPanel>),
+    ) {
+        let panels: Vec<Entity<ResultPanel>> = self
+            .workspace
+            .read(cx)
+            .open_results()
+            .map(|(_, results)| results.clone())
+            .collect();
+        for panel in panels {
+            panel.update(cx, |panel, cx| apply(panel, cx));
+        }
     }
 
     /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
@@ -413,19 +498,30 @@ impl MainView {
     /// 위험한 SQL)을 거쳐 보낸다. 확인 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
     fn request_run(
         &mut self,
+        tab: TabKey,
         source: String,
         selection: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
         let Some(session) = self.session.as_ref() else {
-            self.results.update(cx, ResultPanel::show_not_connected);
+            results.update(cx, ResultPanel::show_not_connected);
             return;
         };
         let (dialect, access) = (session.dialect(), session.access());
         let ranges = statements_to_run(&source, selection, dialect);
         if ranges.is_empty() {
-            self.results.update(cx, ResultPanel::show_nothing_to_run);
+            results.update(cx, ResultPanel::show_nothing_to_run);
+            return;
+        }
+        // 연결 하나를 탭들이 나눠 쓴다. 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고 이 탭에 알린다.
+        if let Some(label) = self.busy_elsewhere(tab, cx) {
+            results.update(cx, |results, cx| {
+                results.set_notice(busy_elsewhere_text(&label), cx);
+            });
             return;
         }
         let check = {
@@ -433,19 +529,24 @@ impl MainView {
             check_run(&statements, dialect, access, self.running_sql(cx))
         };
         match check {
-            RunCheck::Go => self.run(source, ranges, FetchMode::OnScroll, cx),
-            RunCheck::Blocked => self.results.update(cx, ResultPanel::show_read_only_blocked),
+            RunCheck::Go => self.run(tab, source, ranges, FetchMode::OnScroll, cx),
+            RunCheck::Blocked => results.update(cx, ResultPanel::show_read_only_blocked),
             RunCheck::Ask {
                 running_write,
                 risks,
-            } => self.confirm_then_run(source, ranges, running_write, risks, window, cx),
+            } => self.confirm_then_run(tab, source, ranges, running_write, risks, window, cx),
         }
     }
 
     /// 확인 창을 차례로 띄우고(실행 중인 쓰기, 그다음 위험한 SQL) 마지막 확인에서만 보낸다. 중간에 멈추면
     /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "확인 창에 넘길 실행 내용(탭, 글, 문장 범위, 확인할 것)을 그대로 받는다"
+    )]
     fn confirm_then_run(
         &mut self,
+        tab: TabKey,
         source: String,
         ranges: Vec<Range<usize>>,
         running_write: Option<String>,
@@ -459,7 +560,7 @@ impl MainView {
         let run: OnConfirm = Rc::new(move |_, cx| {
             view.update(cx, |view, cx| {
                 if view.connects == connects {
-                    view.run(source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
+                    view.run(tab, source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
                 }
             })
             .ok();
@@ -484,6 +585,37 @@ impl MainView {
         }
     }
 
+    /// 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중, CSV로 이어
+    /// 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다. 다른 탭이
+    /// 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
+    fn busy_elsewhere(&self, tab: TabKey, cx: &App) -> Option<String> {
+        let last = self.last_run.as_ref()?;
+        if last.tab == tab {
+            return None;
+        }
+        let busy = self.results_of(last.tab, cx)?.read(cx).state(cx).is_busy();
+        busy.then(|| self.workspace.read(cx).name_of(last.tab))
+            .flatten()
+    }
+
+    /// `tab`에서 새로 실행하기 전에, 다른 탭이 열어 둔 결과(더 받을 행이 남은 결과)를 닫는다. 같은 탭에서 다시
+    /// 실행할 때 열린 결과를 닫는 것과 같다. 받은 행은 남고 그 탭 알림 줄에 이유를 보인다.
+    fn close_results_elsewhere(&self, tab: TabKey, cx: &mut Context<Self>) {
+        let open: Vec<Entity<ResultPanel>> = self
+            .workspace
+            .read(cx)
+            .open_results()
+            .filter(|(key, results)| *key != tab && results.read(cx).state(cx).can_cancel())
+            .map(|(_, results)| results.clone())
+            .collect();
+        for results in open {
+            results.update(cx, |results, cx| {
+                results.cancel(cx);
+                results.set_notice(CLOSED_BY_OTHER_TAB_TEXT, cx);
+            });
+        }
+    }
+
     /// 지금 연결의 이름과 표시(연결할 때의 값). 확인 창 첫 줄과, 연결을 바꿀 때 결과 패널의 알림에 쓴다.
     fn connected_label(&self, cx: &App) -> (String, ConnectionTag) {
         match self.panel.read(cx).status() {
@@ -497,7 +629,7 @@ impl MainView {
     /// 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 지금 실행 중인 문장. 여러
     /// 문장이면 세션이 지금 보낸 문장이다. 아직 보내지 않은 문장은 취소하면 보내지 않으므로 넣지 않는다.
     fn running_sql(&self, cx: &App) -> Option<&str> {
-        if !self.results.read(cx).state(cx).can_cancel() {
+        if !self.run_results(cx)?.read(cx).state(cx).can_cancel() {
             return None;
         }
         let last = self.last_run.as_ref()?;
@@ -509,7 +641,7 @@ impl MainView {
     /// 취소 버튼이 보이는 실행과 그 세션의 손잡이.
     fn active_run(&self, cx: &App) -> Option<(SessionHandle, RunId)> {
         let session = self.session.as_ref()?;
-        let state = self.results.read(cx).state(cx);
+        let state = self.run_results(cx)?.read(cx).state(cx);
         if !state.can_cancel() {
             return None;
         }
@@ -525,10 +657,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (String, Vec<Subscription>) {
-        let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+        let title = window_title(workspace.read(cx).active_file(), crate::WINDOW_TITLE);
         window.set_window_title(&title);
         let retitle = cx.observe_in(workspace, window, |view, workspace, window, cx| {
-            let title = window_title(workspace.read(cx).tab(), crate::WINDOW_TITLE);
+            let title = window_title(workspace.read(cx).active_file(), crate::WINDOW_TITLE);
             if title != view.title {
                 window.set_window_title(&title);
                 view.title = title;
@@ -536,7 +668,7 @@ impl MainView {
         });
         let refocus = cx.on_focus_lost(window, |view, window, cx| {
             if !view.closing && view.workspace.read(cx).is_settled() {
-                view.editor
+                view.editor(cx)
                     .update(cx, |editor, cx| editor.focus(window, cx));
             }
         });
@@ -573,7 +705,7 @@ impl MainView {
 
     /// 사용자가 창을 닫으려 한다. 물을 것도, 기다릴 것도 없으면 바로 닫는다(`true`). 아니면 확인을 차례로
     /// 거친 뒤 코드로 닫는다(`false`, [`Self::close_from`]).
-    /// - 파일에 연결된 글이 바뀌었으면 저장할지 먼저 묻는다(#50).
+    /// - 파일에 연결된 글이 바뀐 탭마다 저장할지 차례로 묻는다(#50, #61).
     /// - 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션, #35)이 있으면 받아들일지 묻는다. 실행 중이면 취소가
     ///   서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린다.
     /// - 보존할 에디터 변경이 있으면 작업 공간 저장이 끝난 뒤 닫는다(#50).
@@ -582,50 +714,61 @@ impl MainView {
             return false;
         }
         let workspace = self.workspace.read(cx);
-        let quiet = !workspace.asks_before_close(cx)
+        let quiet = workspace.asks_before_close(cx).is_empty()
             && !workspace.has_unsaved()
             && self.active_run(cx).is_none()
             && self.losing_work(cx).is_none();
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.results.update(cx, |panel, _| panel.discard_export());
+            self.each_results(cx, |panel, _| panel.discard_export());
             return true;
         }
-        self.close_from(CloseStep::UnsavedFile, FileOnClose::Keep, window, cx);
+        // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않는다(22-5, 50-13).
+        if !window.has_active_dialog(cx) {
+            self.close_from(CloseStep::UnsavedFile, Vec::new(), window, cx);
+        }
         false
     }
 
     /// 닫기 확인을 `step`부터 거친다. 묻는 창에서 취소하면 멈추고 창은 남는다. 마지막 확인을 지나면
     /// [`Self::begin_close`]로 닫는다. 확인할 때마다 그때의 상태를 다시 본다(창이 떠 있는 사이 실행이
-    /// 끝났을 수 있다).
+    /// 끝났을 수 있다). `discards`는 [저장 안 함]을 고른 탭들이다.
     fn close_from(
         &mut self,
         step: CloseStep,
-        file: FileOnClose,
+        discards: Vec<TabKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match step {
             CloseStep::UnsavedFile => {
                 let workspace = self.workspace.read(cx);
-                if !workspace.asks_before_close(cx) {
-                    self.close_from(CloseStep::LosingWork, file, window, cx);
+                let next = workspace
+                    .asks_before_close(cx)
+                    .into_iter()
+                    .find(|key| !discards.contains(key));
+                let Some(tab) = next else {
+                    self.close_from(CloseStep::LosingWork, discards, window, cx);
                     return;
-                }
-                let name = workspace.display_name();
+                };
+                let name = workspace.name_of(tab).unwrap_or_default();
                 let view = cx.entity().downgrade();
+                let kept = discards.clone();
                 let on_save: OnConfirm = Rc::new(move |window, cx| {
+                    let discards = kept.clone();
                     view.update(cx, |view, cx| {
-                        view.save_then(window, cx, |view, window, cx| {
-                            view.close_from(CloseStep::LosingWork, FileOnClose::Keep, window, cx);
+                        view.save_then(tab, window, cx, move |view, window, cx| {
+                            view.close_from(CloseStep::UnsavedFile, discards, window, cx);
                         });
                     })
                     .ok();
                 });
                 let view = cx.entity().downgrade();
                 let on_discard: OnConfirm = Rc::new(move |window, cx| {
+                    let mut discards = discards.clone();
+                    discards.push(tab);
                     view.update(cx, |view, cx| {
-                        view.close_from(CloseStep::LosingWork, FileOnClose::Discard, window, cx);
+                        view.close_from(CloseStep::UnsavedFile, discards, window, cx);
                     })
                     .ok();
                 });
@@ -635,32 +778,35 @@ impl MainView {
                 Some(work) => {
                     let view = cx.entity().downgrade();
                     let close: OnConfirm = Rc::new(move |window, cx| {
-                        view.update(cx, |view, cx| view.begin_close(file, window, cx))
+                        let discards = discards.clone();
+                        view.update(cx, |view, cx| view.begin_close(&discards, window, cx))
                             .ok();
                     });
                     open_losing_work_confirm(window, cx, &work, RunningAction::Close, close);
                 }
-                None => self.begin_close(file, window, cx),
+                None => self.begin_close(&discards, window, cx),
             },
         }
     }
 
     /// 실행 중인 쿼리에 취소를 보내고, 서버에 닿으면(또는 [`CLOSE_WAIT`]이 지나면) 창을 닫는다. 그사이
-    /// 실행이 끝났으면 바로 닫는다. 에디터 내용 저장이 끝나기 전에는 닫지 않는다. `file`이
-    /// [`FileOnClose::Discard`]면 파일의 바뀐 내용을 버리고 작업 공간에 쓴다.
-    fn begin_close(&mut self, file: FileOnClose, window: &mut Window, cx: &mut Context<Self>) {
+    /// 실행이 끝났으면 바로 닫는다. 에디터 내용 저장이 끝나기 전에는 닫지 않는다. `discards` 탭은 파일의 바뀐
+    /// 내용을 버리고 작업 공간에 쓴다.
+    fn begin_close(&mut self, discards: &[TabKey], window: &mut Window, cx: &mut Context<Self>) {
         self.closing = true;
-        if file == FileOnClose::Discard {
-            self.workspace.update(cx, SqlWorkspace::forget_file_changes);
-        }
+        self.workspace.update(cx, |workspace, cx| {
+            for tab in discards {
+                workspace.forget_file_changes(*tab, cx);
+            }
+        });
         let wait = self
             .active_run(cx)
             .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT));
         if wait.is_none() {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.results.update(cx, |panel, _| panel.discard_export());
+            self.each_results(cx, |panel, _| panel.discard_export());
         }
-        self.results.update(cx, ResultPanel::show_closing);
+        self.each_results(cx, ResultPanel::show_closing);
         // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
         let limit = cx.background_executor().timer(FLUSH_WAIT);
@@ -679,76 +825,207 @@ impl MainView {
         !self.closing && self.workspace.read(cx).is_settled()
     }
 
+    /// 새 탭을 연다(#61). 지금 글은 그대로 둔다.
     fn new_sql(&mut self, _: &NewSql, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_after_asking(Replace::New, window, cx);
+        if self.files_ready(cx) {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.new_tab(window, cx);
+            });
+        }
     }
 
+    /// 열기 창에서 고른 파일을 연다. 새 탭에 열리므로 지금 글을 버리지 않는다(#61).
     fn open_sql(&mut self, _: &OpenSql, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_after_asking(Replace::Open, window, cx);
+        if self.files_ready(cx) {
+            self.workspace
+                .update(cx, |_, cx| SqlWorkspace::prompt_open(window, cx));
+        }
     }
 
     fn save_sql(&mut self, _: &SaveSql, _: &mut Window, cx: &mut Context<Self>) {
         if self.files_ready(cx) {
-            self.workspace.update(cx, SqlWorkspace::save).detach();
+            let tab = self.workspace.read(cx).active_key();
+            self.workspace
+                .update(cx, |workspace, cx| workspace.save(tab, cx))
+                .detach();
         }
     }
 
     fn save_sql_as(&mut self, _: &SaveSqlAs, _: &mut Window, cx: &mut Context<Self>) {
         if self.files_ready(cx) {
-            self.workspace.update(cx, SqlWorkspace::save_as).detach();
+            let tab = self.workspace.read(cx).active_key();
+            self.workspace
+                .update(cx, |workspace, cx| workspace.save_as(tab, cx))
+                .detach();
         }
     }
 
-    /// 지금 글을 `replace`로 바꾼다. 사라질 글이 있으면 먼저 묻는다: [저장]은 저장이 끝나면 바꾸고,
-    /// [저장 안 함]은 바로 바꾸고, [취소]는 아무것도 하지 않는다.
-    fn replace_after_asking(
-        &mut self,
-        replace: Replace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.files_ready(cx) {
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            let tab = self.workspace.read(cx).active_key();
+            self.close_tab_after_asking(tab, window, cx);
+        }
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(1, window, cx);
+    }
+
+    fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(-1, window, cx);
+    }
+
+    fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.activate_next(step, window, cx);
+            });
+        }
+    }
+
+    fn move_tab_right(&mut self, _: &MoveTabRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.move_active(1, cx));
+    }
+
+    fn move_tab_left(&mut self, _: &MoveTabLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.move_active(-1, cx));
+    }
+
+    /// `tab`을 닫는다. 사라질 글(바뀐 파일, 비지 않은 `새 SQL`)이 있으면 먼저 묻는다: [저장]은 저장이 끝나면
+    /// 닫고, [저장 안 함]은 바로 닫고, [취소]는 그대로 둔다.
+    fn close_tab_after_asking(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        // 되살리는 동안과 창을 닫는 중에는 받지 않는다(단축키뿐 아니라 탭의 닫기 단추로도 온다).
+        if !self.files_ready(cx) || window.has_active_dialog(cx) {
             return;
         }
         let workspace = self.workspace.read(cx);
-        if !workspace.asks_before_discard(cx) {
-            self.replace_now(replace, window, cx);
+        if !workspace.asks_before_discard(tab, cx) {
+            self.close_tab_checked(tab, window, cx);
             return;
         }
-        let name = workspace.display_name();
+        let name = workspace.name_of(tab).unwrap_or_default();
         let view = cx.entity().downgrade();
         let on_save: OnConfirm = Rc::new(move |window, cx| {
             view.update(cx, |view, cx| {
-                view.save_then(window, cx, move |view, window, cx| {
-                    view.replace_now(replace, window, cx);
+                view.save_then(tab, window, cx, move |view, window, cx| {
+                    view.close_tab_checked(tab, window, cx);
                 });
             })
             .ok();
         });
         let view = cx.entity().downgrade();
         let on_discard: OnConfirm = Rc::new(move |window, cx| {
-            view.update(cx, |view, cx| view.replace_now(replace, window, cx))
+            view.update(cx, |view, cx| view.close_tab_checked(tab, window, cx))
                 .ok();
         });
         open_unsaved_confirm(window, cx, &name, on_save, on_discard);
     }
 
-    fn replace_now(&mut self, replace: Replace, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |workspace, cx| match replace {
-            Replace::New => workspace.new_untitled(window, cx),
-            Replace::Open => SqlWorkspace::prompt_open(window, cx),
+    /// `tab`이 실행 중인 쓰기를 들고 있으면 취소할지 묻고 닫는다. 연결은 그대로라 트랜잭션은 묻지 않는다.
+    fn close_tab_checked(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let running_write = match (self.session.as_ref(), &self.last_run) {
+            (Some(session), Some(last)) if last.tab == tab => losing_work(
+                session.dialect(),
+                session.access(),
+                self.running_sql(cx),
+                TransactionStatus::Idle,
+            ),
+            _ => None,
+        };
+        let Some(work) = running_write else {
+            self.close_tab_now(tab, window, cx);
+            return;
+        };
+        let view = cx.entity().downgrade();
+        let close: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| view.close_tab_now(tab, window, cx))
+                .ok();
         });
+        open_losing_work_confirm(window, cx, &work, RunningAction::CloseTab, close);
     }
 
-    /// 파일을 저장하고, 저장했으면 `then`을 한다. 저장 창을 닫았거나 쓰지 못했으면 멈춘다(이유는 에디터 위
-    /// 줄에 보인다).
+    /// `tab`을 묻지 않고 닫는다. 그 탭의 결과가 실행 중이거나 열려 있으면 취소를 보낸다(결과 패널을 버리기 전에).
+    fn close_tab_now(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(results) = self.results_of(tab, cx) {
+            results.update(cx, |results, cx| {
+                results.cancel(cx);
+                results.discard_export();
+            });
+        }
+        self.workspace
+            .update(cx, |workspace, cx| workspace.close_tab(tab, window, cx));
+    }
+
+    /// 탭 줄: 탭마다 이름(바뀐 파일은 ●)과 닫기 단추, 끝에 새 탭 단추. 탭을 누르면 고르고, 끌어 다른 탭 위에
+    /// 놓으면 그 자리로 옮긴다.
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = self.workspace.read(cx).tab_views();
+        let selected = tabs.iter().position(|tab| tab.active).unwrap_or(0);
+        let items = tabs.into_iter().enumerate().map(|(index, tab)| {
+            let key = tab.key;
+            let dragged = DraggedTab {
+                key,
+                label: tab.label.clone().into(),
+            };
+            Tab::new()
+                .label(tab.label)
+                .suffix(
+                    Button::new(("tab-close", index))
+                        .ghost()
+                        .xsmall()
+                        .label("×")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.close_tab_after_asking(key, window, cx);
+                        })),
+                )
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .on_drop(cx.listener(move |view, dragged: &DraggedTab, _, cx| {
+                    let moved = dragged.key;
+                    view.workspace
+                        .update(cx, |workspace, cx| workspace.move_tab(moved, index, cx));
+                }))
+        });
+        TabBar::new("editor-tabs")
+            .selected_index(selected)
+            .children(items)
+            .suffix(
+                Button::new("tab-new")
+                    .ghost()
+                    .small()
+                    .label("+")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.new_sql(&NewSql, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(|view, index: &usize, window, cx| {
+                let key = view
+                    .workspace
+                    .read(cx)
+                    .tab_views()
+                    .get(*index)
+                    .map(|tab| tab.key);
+                if let Some(key) = key {
+                    view.workspace
+                        .update(cx, |workspace, cx| workspace.activate(key, window, cx));
+                }
+            }))
+    }
+
+    /// `tab` 파일을 저장하고, 저장했으면 `then`을 한다. 저장 창을 닫았거나 쓰지 못했으면 멈춘다(이유는 에디터
+    /// 위 줄에 보인다).
     fn save_then(
         &mut self,
+        tab: TabKey,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let saved = self.workspace.update(cx, SqlWorkspace::save);
+        let saved = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.save(tab, cx));
         cx.spawn_in(window, async move |view, cx| {
             if saved.await == SaveOutcome::Saved {
                 view.update_in(cx, |view, window, cx| then(view, window, cx))
@@ -781,20 +1058,26 @@ impl MainView {
             .update(cx, |panel, cx| panel.set_transaction(status, cx));
     }
 
-    /// `source` 안의 `ranges` 문장들을 순서대로 실행한다. 연결이 없으면 먼저 연결하라고 보여 준다.
+    /// `tab`에서 `source` 안의 `ranges` 문장들을 순서대로 실행한다. 결과는 그 탭의 결과 패널에 온다. 연결이
+    /// 없으면 먼저 연결하라고 보여 준다.
     pub fn run(
         &mut self,
+        tab: TabKey,
         source: String,
         ranges: Vec<Range<usize>>,
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
         let Some(session) = self.session.as_ref() else {
-            self.results.update(cx, ResultPanel::show_not_connected);
+            results.update(cx, ResultPanel::show_not_connected);
             return;
         };
         let run = RunId(self.last_run.as_ref().map_or(1, |last| last.run.0 + 1));
         let handle = session.handle();
+        self.close_results_elsewhere(tab, cx);
         let statements = ranges
             .iter()
             .filter_map(|range| source.get(range.clone()))
@@ -802,11 +1085,12 @@ impl MainView {
             .collect();
         self.last_run = Some(LastRun {
             run,
+            tab,
             source,
             ranges,
             current: 0,
         });
-        self.results.update(cx, |results, cx| {
+        results.update(cx, |results, cx| {
             results.run(run, statements, handle, mode, cx);
         });
     }
@@ -1000,7 +1284,7 @@ impl MainView {
     ) {
         // 세션을 버리기 전에 비운다. 버린 뒤에는 끊은 실행도 "취소됨"이 되어 알릴 것을 가릴 수 없다.
         let (previous, _) = self.connected_label(cx);
-        self.results.update(cx, |results, cx| {
+        self.each_results(cx, |results, cx| {
             results.clear_for_new_connection(&previous, cx);
         });
         self.disconnect(
@@ -1119,7 +1403,8 @@ impl MainView {
                 if let Some((sql, mode)) = self.probe_query.take() {
                     // 측정 쿼리는 나누지 않고 한 문장으로 보낸다.
                     let whole = std::iter::once(0..sql.len()).collect();
-                    self.run(sql, whole, mode, cx);
+                    let tab = self.workspace.read(cx).active_key();
+                    self.run(tab, sql, whole, mode, cx);
                 }
                 (
                     ConnectionStatus::Connected {
@@ -1141,9 +1426,8 @@ impl MainView {
             ),
         };
         let catalog = self.catalog.clone();
-        self.editor.update(cx, |editor, cx| match catalog.clone() {
-            Some(catalog) => editor.set_catalog(catalog, window, cx),
-            None => editor.clear_catalog(cx),
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_catalog(catalog.clone(), window, cx);
         });
         self.panel.update(cx, |panel, cx| {
             panel.set_status(status, active, cx);
@@ -1180,9 +1464,18 @@ impl MainView {
         {
             self.move_cursor_to_error(*run, server.position, window, cx);
         }
-        // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다.
-        self.results
-            .update(cx, |results, cx| results.handle_event(event, window, cx));
+        // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다. 이벤트는 그 실행을
+        // 들고 있는 탭의 결과 패널로 간다. 그 탭이 닫혔으면 버린다.
+        let run = event.run();
+        let target = self
+            .workspace
+            .read(cx)
+            .open_results()
+            .find(|(_, results)| results.read(cx).state(cx).active_run() == Some(run))
+            .map(|(_, results)| results.clone());
+        if let Some(results) = target {
+            results.update(cx, |results, cx| results.handle_event(event, window, cx));
+        }
         self.sync_transaction(cx);
         if lost {
             self.disconnect(ConnectionStatus::Disconnected, None, cx);
@@ -1195,7 +1488,7 @@ impl MainView {
         if connection != self.connects || self.session.is_none() {
             return;
         }
-        self.results.update(cx, |results, cx| {
+        self.each_results(cx, |results, cx| {
             results.session_failed(SESSION_ENDED_TEXT, cx);
         });
         self.disconnect(
@@ -1229,8 +1522,9 @@ impl MainView {
         let absolute =
             position.and_then(|position| u32::try_from(before).ok()?.checked_add(position));
         if let Some((line, column)) = absolute.and_then(|position| line_col(&last.source, position))
+            && let Some(editor) = self.workspace.read(cx).editor_of(last.tab).cloned()
         {
-            self.editor.update(cx, |editor, cx| {
+            editor.update(cx, |editor, cx| {
                 editor.move_cursor_to(line, column, window, cx);
             });
         }
@@ -1247,10 +1541,10 @@ impl MainView {
         self.connecting = None;
         self.events = None;
         self.session = None;
+        self.workspace.update(cx, SqlWorkspace::clear_catalog);
         self.catalog = None;
-        self.editor.update(cx, SqlEditor::clear_catalog);
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
-        self.results.update(cx, ResultPanel::detach_session);
+        self.each_results(cx, ResultPanel::detach_session);
         self.panel.update(cx, |panel, cx| {
             panel.set_catalog(None, cx);
             panel.set_status(status, active, cx);
@@ -1261,13 +1555,17 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.startup_probe.take() {
-            schedule_ready_record(window, self.editor.clone(), self.workspace.clone(), path);
+            schedule_ready_record(window, self.workspace.clone(), path);
         }
         let workspace = self.workspace.read(cx);
         let notice = workspace.notice();
         let (file, file_error) = (
-            file_label(workspace.tab()),
-            workspace.file_error().map(str::to_owned),
+            workspace.active_label(),
+            workspace.active_file_error().map(str::to_owned),
+        );
+        let (editor, results) = (
+            workspace.active_editor().clone(),
+            workspace.active_results().clone(),
         );
         // 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
         let band = match self.panel.read(cx).status() {
@@ -1304,9 +1602,10 @@ impl Render for MainView {
                         .child(Label::new(text).id("editor-notice").text_color(muted)),
                 )
             })
+            .child(self.render_tab_bar(cx))
             .child(Self::render_file_bar(file, file_error, danger, cx))
-            .child(div().h(relative(0.35)).child(self.editor.clone()))
-            .child(div().flex_1().min_h_0().child(self.results.clone()));
+            .child(div().h(relative(0.35)).child(editor))
+            .child(div().flex_1().min_h_0().child(results));
         // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
         let split = h_resizable("main-split")
             .child(
@@ -1323,6 +1622,11 @@ impl Render for MainView {
             .on_action(cx.listener(Self::open_sql))
             .on_action(cx.listener(Self::save_sql))
             .on_action(cx.listener(Self::save_sql_as))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::prev_tab))
+            .on_action(cx.listener(Self::move_tab_right))
+            .on_action(cx.listener(Self::move_tab_left))
             .child(split)
     }
 }
@@ -1348,12 +1652,12 @@ impl MainView {
             .child(div().flex_1())
             .child(Button::new("file-new").label("새로").on_click(cx.listener(
                 |view, _, window, cx| {
-                    view.replace_after_asking(Replace::New, window, cx);
+                    view.new_sql(&NewSql, window, cx);
                 },
             )))
             .child(Button::new("file-open").label("열기").on_click(cx.listener(
                 |view, _, window, cx| {
-                    view.replace_after_asking(Replace::Open, window, cx);
+                    view.open_sql(&OpenSql, window, cx);
                 },
             )))
             .child(Button::new("file-save").label("저장").on_click(cx.listener(
@@ -1394,19 +1698,20 @@ fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
 
 /// 이번 프레임을 그린 직후 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을
 /// 끝낸다. 아직이면 다음 프레임으로 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
-fn schedule_ready_record(
-    window: &Window,
-    editor: Entity<SqlEditor>,
-    workspace: Entity<SqlWorkspace>,
-    path: PathBuf,
-) {
+fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path: PathBuf) {
     window.on_next_frame(move |window, cx| {
-        if workspace.read(cx).is_settled() && editor.read(cx).is_focused(window, cx) {
+        let workspace_ready = workspace.read(cx);
+        if workspace_ready.is_settled()
+            && workspace_ready
+                .active_editor()
+                .read(cx)
+                .is_focused(window, cx)
+        {
             // 쓰기에 실패해도 끝낸다. 스크립트가 결과 파일이 없는 것으로 실패를 알아챈다.
             let _ = record_ready(&path, SystemTime::now());
             cx.quit();
         } else {
-            schedule_ready_record(window, editor, workspace, path);
+            schedule_ready_record(window, workspace, path);
         }
     });
 }
@@ -1468,6 +1773,7 @@ mod tests {
     mod ssh;
     mod ssh_form;
     mod switch;
+    mod tabs;
     mod workspace;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
@@ -3117,11 +3423,11 @@ mod tests {
     }
 
     fn query_state(cx: &mut TestAppContext, view: &Entity<MainView>) -> QueryState {
-        cx.update(|cx| view.read(cx).results.read(cx).state(cx))
+        cx.update(|cx| view.read(cx).results(cx).read(cx).state(cx))
     }
 
     fn row_count(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
-        cx.update(|cx| view.read(cx).results.read(cx).row_count(cx))
+        cx.update(|cx| view.read(cx).results(cx).read(cx).row_count(cx))
     }
 
     /// 창을 열고 가짜 드라이버에 연결한다.
@@ -3185,7 +3491,7 @@ mod tests {
         sql: &str,
     ) {
         cx.update_window(handle, |_, window, cx| {
-            let editor = view.read(cx).editor.clone();
+            let editor = view.read(cx).editor(cx).clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
             window.press("ctrl-a", cx);
             window.input(sql, cx);
@@ -3202,7 +3508,7 @@ mod tests {
         sql: &str,
     ) {
         cx.update_window(handle, |_, window, cx| {
-            let editor = view.read(cx).editor.clone();
+            let editor = view.read(cx).editor(cx).clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
             window.press("ctrl-a", cx);
             window.input(sql, cx);
@@ -3218,7 +3524,7 @@ mod tests {
         column: u32,
     ) {
         cx.update_window(handle, |_, window, cx| {
-            let editor = view.read(cx).editor.clone();
+            let editor = view.read(cx).editor(cx).clone();
             editor.update(cx, |editor, cx| {
                 editor.move_cursor_to(line, column, window, cx);
             });
@@ -3261,7 +3567,7 @@ mod tests {
     #[gpui_kit::test]
     fn waiting_redraws_every_second_until_response(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        let results = cx.update(|cx| view.read(cx).results.clone());
+        let results = cx.update(|cx| view.read(cx).results(cx).clone());
         let notified = Rc::new(Cell::new(0_usize));
         let counter = Rc::clone(&notified);
         let _observe =
@@ -3323,7 +3629,7 @@ mod tests {
     fn tab_labels(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
         cx.update(|cx| {
             view.read(cx)
-                .results
+                .results(cx)
                 .read(cx)
                 .tab_labels(cx)
                 .iter()
@@ -3333,7 +3639,7 @@ mod tests {
     }
 
     fn shown_tab(cx: &mut TestAppContext, view: &Entity<MainView>) -> ShownTab {
-        cx.update(|cx| view.read(cx).results.read(cx).shown_tab())
+        cx.update(|cx| view.read(cx).results(cx).read(cx).shown_tab())
     }
 
     /// 결과 탭 줄이 그려졌는지. 탭 줄 자체는 찾을 수 없고, 그 안의 탭(번호 id)이 탭 줄 경로 아래 있는지 본다.
@@ -3390,7 +3696,7 @@ mod tests {
             Some("처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열")
         );
         let rows = cx.update(|cx| {
-            let table = view.read(cx).results.read(cx).shown_table().clone();
+            let table = view.read(cx).results(cx).read(cx).shown_table().clone();
             table.read(cx).delegate().display_cell(999, 0)
         });
         assert!(rows.is_some());
@@ -3484,7 +3790,7 @@ mod tests {
 
         press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
 
-        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
         assert_eq!(cursor, (1, 5));
     }
 
@@ -3552,7 +3858,9 @@ mod tests {
     /// 5초를 넘을 때가 있어 30초까지 기다린다.
     fn run_all(cx: &mut TestAppContext, view: &Entity<MainView>, sql: &str) {
         view.update(cx, |view, cx| {
+            let tab = view.workspace.read(cx).active_key();
             view.run(
+                tab,
                 sql.into(),
                 std::iter::once(0..sql.len()).collect(),
                 FetchMode::All,
@@ -3587,7 +3895,7 @@ mod tests {
         let focused = cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                view.read(cx).editor.read(cx).is_focused(window, cx)
+                view.read(cx).editor(cx).read(cx).is_focused(window, cx)
             })
             .unwrap();
 
@@ -3601,7 +3909,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.input("SELECT 1", cx))
             .unwrap();
 
-        let text = cx.update(|cx| view.read(cx).editor.read(cx).text(cx));
+        let text = cx.update(|cx| view.read(cx).editor(cx).read(cx).text(cx));
         assert_eq!(text.as_ref(), "SELECT 1");
     }
 
@@ -3641,7 +3949,7 @@ mod tests {
     fn scrolling_near_end_requests_next_chunk_once(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
-        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).table().clone());
 
         cx.update_window(handle, |_, window, cx| {
             table.update(cx, |table, cx| table.scroll_to_row(600, cx));
@@ -3670,7 +3978,7 @@ mod tests {
         view: &Entity<MainView>,
         row: usize,
     ) {
-        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).table().clone());
         cx.update_window(handle, |_, window, cx| {
             table.update(cx, |table, cx| table.scroll_to_row(row, cx));
             window.render_frame(cx);
@@ -3718,7 +4026,7 @@ mod tests {
         col: usize,
     ) -> Option<String> {
         cx.update(|cx| {
-            let table = view.read(cx).results.read(cx).table().clone();
+            let table = view.read(cx).results(cx).read(cx).table().clone();
             table.read(cx).delegate().display_cell(row, col)
         })
     }
@@ -3782,7 +4090,7 @@ mod tests {
         assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
         assert_eq!(live_cell(cx, &view, 9, 0).as_deref(), Some("10"));
         let header = cx.update(|cx| {
-            let table = view.read(cx).results.read(cx).table().clone();
+            let table = view.read(cx).results(cx).read(cx).table().clone();
             table
                 .read(cx)
                 .delegate()
@@ -3800,7 +4108,7 @@ mod tests {
         let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, "fake rows 10");
         // 메모 열이 보이게 옆으로 스크롤한다.
-        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).table().clone());
         let bounds = cx
             .update_window(handle, |_, window, cx| {
                 table.update(cx, |table, cx| table.scroll_to_col(MEMO, cx));
@@ -3848,7 +4156,7 @@ mod tests {
             &mut Context<TableState<ResultTableDelegate>>,
         ),
     ) {
-        let table = cx.update(|cx| view.read(cx).results.read(cx).shown_table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).shown_table().clone());
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             table.update(cx, |table, cx| {
@@ -4024,7 +4332,7 @@ mod tests {
             Some("fake rows 5")
         );
         assert_eq!(row_count(cx, &view), 5);
-        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).table().clone());
         let focused = cx
             .update_window(handle, |_, window, cx| {
                 table.read(cx).focus_handle(cx).is_focused(window)
@@ -4294,7 +4602,7 @@ mod tests {
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 window.click("cancel-query", cx);
-                let state = view.read(cx).results.read(cx).state(cx);
+                let state = view.read(cx).results(cx).read(cx).state(cx);
                 window.render_frame(cx);
                 let notice = window
                     .try_find("result-notice")
@@ -4391,7 +4699,9 @@ mod tests {
             matches!(state, QueryState::Exporting { written: 1_000, .. })
         });
 
-        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        view.update(cx, |view, cx| {
+            view.results(cx).update(cx, ResultPanel::cancel);
+        });
         // 붙잡힌 마지막 묶음과 끝이 취소보다 먼저 온다.
         state.release.notify_one();
         wait_state(cx, &view, |state| {
@@ -4418,7 +4728,7 @@ mod tests {
             .expect("결과를 이어 받는 중이어야 한다");
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.results.update(cx, |panel, cx| {
+                view.results(cx).update(cx, |panel, cx| {
                     panel.handle_event(SessionEvent::End { run }, window, cx);
                 });
             });
@@ -4440,7 +4750,9 @@ mod tests {
         });
 
         deliver_end(cx, handle, &view);
-        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        view.update(cx, |view, cx| {
+            view.results(cx).update(cx, ResultPanel::cancel);
+        });
         let after_click = query_state(cx, &view);
         assert!(
             matches!(after_click, QueryState::ExportFinishing { .. }),
@@ -4701,7 +5013,7 @@ mod tests {
 
         let status = status_line(cx, handle).unwrap_or_default();
         assert!(status.contains("42601"), "{status}");
-        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
         assert_eq!(cursor, (0, 5));
     }
 
@@ -4712,7 +5024,7 @@ mod tests {
 
         run_sql(cx, handle, &view, "fake error end");
 
-        let cursor = cx.update(|cx| view.read(cx).editor.read(cx).cursor(cx));
+        let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
         assert_eq!(cursor, (0, 14));
     }
 
@@ -4771,7 +5083,7 @@ mod tests {
         run_sql(cx, handle, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
-            let table = view.read(cx).results.read(cx).table().clone();
+            let table = view.read(cx).results(cx).read(cx).table().clone();
             window.render_frame(cx);
             table.update(cx, |table, _| table.delegate_mut().reset_converted_cells());
 
@@ -4817,7 +5129,7 @@ mod tests {
     fn rerun_scrolls_back_to_top(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
-        let table = cx.update(|cx| view.read(cx).results.read(cx).table().clone());
+        let table = cx.update(|cx| view.read(cx).results(cx).read(cx).table().clone());
         cx.update_window(handle, |_, window, cx| {
             table.update(cx, |table, cx| table.scroll_to_row(50_000, cx));
             window.render_frame(cx);
@@ -4843,7 +5155,7 @@ mod tests {
         run_all(cx, &view, &format!("fake rows {FAKE_ROWS}"));
 
         cx.update_window(handle, |_, window, cx| {
-            let table = view.read(cx).results.read(cx).table().clone();
+            let table = view.read(cx).results(cx).read(cx).table().clone();
             table.update(cx, |table, cx| table.scroll_to_row(99_990, cx));
             window.render_frame(cx);
             window.render_frame(cx);
@@ -4912,7 +5224,7 @@ mod tests {
                 window.render_frame(cx);
                 window.click("cancel-query", cx);
                 // 세션 응답을 기다리지 않고 바로 다음 프레임을 그린다.
-                let state = view.read(cx).results.read(cx).state(cx);
+                let state = view.read(cx).results(cx).read(cx).state(cx);
                 window.render_frame(cx);
                 let shown = window.find("query-status").value().map(str::to_owned);
                 (state, shown)
@@ -5084,7 +5396,9 @@ mod tests {
     fn cancel_when_small_result_ends_shows_result(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         type_and_run(cx, handle, &view, "fake rows 10");
-        view.update(cx, |view, cx| view.results.update(cx, ResultPanel::cancel));
+        view.update(cx, |view, cx| {
+            view.results(cx).update(cx, ResultPanel::cancel);
+        });
         assert!(matches!(
             query_state(cx, &view),
             QueryState::Cancelling { .. }
@@ -5096,7 +5410,7 @@ mod tests {
 
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
         assert_eq!(
-            cx.update(|cx| view.read(cx).results.read(cx).row_count(cx)),
+            cx.update(|cx| view.read(cx).results(cx).read(cx).row_count(cx)),
             10
         );
         assert!(!cancel_button_shown(cx, handle));
@@ -6157,7 +6471,7 @@ mod tests {
     }
 
     fn editor_text(cx: &mut TestAppContext, view: &Entity<MainView>) -> String {
-        cx.update(|cx| view.read(cx).editor.read(cx).text(cx).to_string())
+        cx.update(|cx| view.read(cx).editor(cx).read(cx).text(cx).to_string())
     }
 
     fn editor_focused(
@@ -6166,7 +6480,7 @@ mod tests {
         view: &Entity<MainView>,
     ) -> bool {
         cx.update_window(handle, |_, window, cx| {
-            view.read(cx).editor.read(cx).is_focused(window, cx)
+            view.read(cx).editor(cx).read(cx).is_focused(window, cx)
         })
         .unwrap()
     }
@@ -6435,7 +6749,7 @@ mod tests {
         text: &str,
         cursor: usize,
     ) {
-        let editor = cx.update(|cx| view.read(cx).editor.clone());
+        let editor = cx.update(|cx| view.read(cx).editor(cx).clone());
         cx.update_window(handle, |_, window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.set_text(text, cursor, window, cx);
@@ -6454,13 +6768,13 @@ mod tests {
     }
 
     fn put_cursor(cx: &mut TestAppContext, view: &Entity<MainView>, cursor: usize) {
-        let editor = cx.update(|cx| view.read(cx).editor.clone());
+        let editor = cx.update(|cx| view.read(cx).editor(cx).clone());
         editor.update(cx, |editor, cx| editor.set_cursor(cursor, cx));
         cx.run_until_parked();
     }
 
     fn menu(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
-        cx.update(|cx| view.read(cx).editor.read(cx).menu_labels(cx))
+        cx.update(|cx| view.read(cx).editor(cx).read(cx).menu_labels(cx))
     }
 
     fn has(labels: &[String], label: &str) -> bool {

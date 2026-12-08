@@ -201,10 +201,9 @@ impl SqlEditor {
         self.state.read(cx).value()
     }
 
-    /// 보존할 글과 커서(바이트 위치).
-    pub fn snapshot(&self, cx: &App) -> (String, usize) {
-        let state = self.state.read(cx);
-        (state.value().to_string(), state.cursor())
+    /// 보존할 커서(바이트 위치). 글은 [`Self::text`]로 복사 없이 받는다.
+    pub fn cursor_offset(&self, cx: &App) -> usize {
+        self.state.read(cx).cursor()
     }
 
     /// 글을 `text`로 바꾸고 커서를 `cursor`(바이트, 글자 경계)에 둔다. 되돌리기 기록을 비우고 [`Edited`]를

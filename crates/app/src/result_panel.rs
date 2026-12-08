@@ -1257,6 +1257,12 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// 알림 줄에 `text`를 보인다. 다음 실행에서 지운다.
+    pub fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(text.into());
+        cx.notify();
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.live.update(cx, |table, cx| {
