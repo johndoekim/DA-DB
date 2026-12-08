@@ -46,7 +46,7 @@ use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, 
 use crate::sql_editor::{RunRequested, SqlEditor};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, file_label, window_title};
 use crate::startup_probe::record_ready;
-use crate::theme::theme_mode;
+use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 
 gpui_kit::actions!(
@@ -1280,18 +1280,19 @@ impl Render for MainView {
             _ => None,
         };
         let theme = cx.theme();
-        let (danger, danger_foreground) = (theme.danger, theme.danger_foreground);
+        let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
         let work = v_flex()
             .size_full()
             .min_w_0()
             .when_some(band, |column, text| {
                 column.child(
-                    h_flex().flex_none().px_2().py_1().bg(danger).child(
-                        Label::new(text)
-                            .id("prod-band")
-                            .text_color(danger_foreground),
-                    ),
+                    h_flex()
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .bg(danger)
+                        .child(Label::new(text).id("prod-band").text_color(on_danger)),
                 )
             })
             .when_some(notice, |column, text| {
