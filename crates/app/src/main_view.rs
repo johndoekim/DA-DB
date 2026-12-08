@@ -591,7 +591,7 @@ impl MainView {
         workspace
             .open_results()
             .find(|(key, results)| *key != tab && results.read(cx).state(cx).is_busy())
-            .and_then(|(key, _)| workspace.label_of(key))
+            .and_then(|(key, _)| workspace.name_of(key))
     }
 
     /// `tab`에서 새로 실행하기 전에, 다른 탭이 열어 둔 결과(더 받을 행이 남은 결과)를 닫는다. 같은 탭에서 다시
@@ -747,7 +747,7 @@ impl MainView {
                     self.close_from(CloseStep::LosingWork, discards, window, cx);
                     return;
                 };
-                let name = workspace.label_of(tab).unwrap_or_default();
+                let name = workspace.name_of(tab).unwrap_or_default();
                 let view = cx.entity().downgrade();
                 let kept = discards.clone();
                 let on_save: OnConfirm = Rc::new(move |window, cx| {
@@ -900,7 +900,7 @@ impl MainView {
             self.close_tab_checked(tab, window, cx);
             return;
         }
-        let name = workspace.label_of(tab).unwrap_or_default();
+        let name = workspace.name_of(tab).unwrap_or_default();
         let view = cx.entity().downgrade();
         let on_save: OnConfirm = Rc::new(move |window, cx| {
             view.update(cx, |view, cx| {

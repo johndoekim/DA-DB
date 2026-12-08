@@ -375,9 +375,9 @@ impl SqlWorkspace {
             .filter_map(|tab| tab.results().map(|results| (tab.key, results)))
     }
 
-    /// 묻는 창에 보일 이름.
-    pub fn label_of(&self, key: TabKey) -> Option<String> {
-        self.tab(key).map(SqlTab::label)
+    /// 묻는 창과 알림에 보일 이름(●를 붙이지 않는다).
+    pub fn name_of(&self, key: TabKey) -> Option<String> {
+        self.tab(key).map(SqlTab::name)
     }
 
     #[cfg(test)]

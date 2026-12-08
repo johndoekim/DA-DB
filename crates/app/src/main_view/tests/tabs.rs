@@ -238,11 +238,11 @@ fn window_close_asks_each_modified_file_in_turn(cx: &mut TestAppContext) {
     wait_shown(cx, handle, "unsaved-text");
     assert_eq!(
         shown(cx, handle, "unsaved-text").as_deref(),
-        Some("\"a.sql ●\"의 변경을 저장하지 않았다")
+        Some("\"a.sql\"의 변경을 저장하지 않았다")
     );
     click(cx, handle, "unsaved-save");
     settle(cx, |cx| {
-        shown(cx, handle, "unsaved-text").as_deref() == Some("\"b.sql ●\"의 변경을 저장하지 않았다")
+        shown(cx, handle, "unsaved-text").as_deref() == Some("\"b.sql\"의 변경을 저장하지 않았다")
     });
     click(cx, handle, "unsaved-discard");
     settle(cx, window_closed);

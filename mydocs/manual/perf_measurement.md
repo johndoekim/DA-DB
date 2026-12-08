@@ -75,7 +75,9 @@ docker rm -f dadb-measure-tls
   - 자식 세션으로 옮기는 일은 기준값을 다시 잡는 별도 이슈로 한다.
   - 쿼리 취소와 한글 입력 확인은 판정이 상태(다음 프레임의 상태 줄, 입력란 값)라 자식 세션에서 돌려도 된다. #43에서 원래 세션과 같은 결과를 확인했다.
 - **`main`과 비교할 실행 파일 만들기**(#60): `git worktree add --detach target/wt-main main`으로 `main`을 꺼내 빌드하고, 실행 파일을 다른 폴더(`target/measure-main/`)에 복사해 둔다. 브랜치 실행 파일도 `target/measure-branch/`에 복사해 두고 둘을 `-Exe`로 넘긴다.
-  - worktree에서 `--target-dir`를 저장소의 `target`으로 주면 의존성을 다시 빌드하지 않아 빠르다. **다만 그 뒤 브랜치를 빌드해도 `dadb-app`을 다시 컴파일하지 않는다.** 두 트리의 크레이트가 같은 지문을 써서, 방금 빌드한 `main`이 최신으로 보인다. `cargo clean --release -p dadb-app` 뒤 브랜치를 빌드하고, 두 실행 파일이 다른지(크기, 해시, 새 문자열) 확인한다.
+  - **worktree에서 `--target-dir`를 저장소의 `target`으로 주지 않는다.** 의존성을 다시 빌드하지 않아 빠르지만, 두 트리의 작업 공간 크레이트가 같은 지문을 써서 그 뒤 브랜치를 빌드해도 다시 컴파일하지 않는다(#60은 `dadb-app`이, #61은 `dadb-config`까지 `main` 것이 남아 빌드가 깨졌다). 고치려면 작업 공간 크레이트를 모두 지운다(`cargo clean --release -p dadb-app -p dadb-config -p dadb-core …`). `main`은 따로 `--target-dir target/wt-main-target`으로 빌드한다(처음 한 번만 오래 걸린다).
+  - 두 실행 파일이 다른지(크기, 해시, 브랜치에만 있는 문자열) 확인한다.
+- **되살릴 탭이 있는 상태**(#61): `measure_startup.ps1`·`measure_memory.ps1`의 `-Seed <폴더>`가 그 폴더의 파일을 회마다 설정 폴더에 넣는다. `scripts/fixtures/tabs10_seed`는 파일 없는 탭 10개(탭마다 31줄)다. 작업 공간 형식 2라 #61 앞의 빌드(`main`)는 읽지 않으므로 브랜치끼리만 비교한다.
 - **VM에서 재지 않는다**: Hyper-V 같은 VM에는 기본으로 GPU가 없어 GPUI가 CPU로 그린다(소프트웨어 렌더링). 호스트 프로세스의 CPU 부하도 VM 안에서 보이지 않아 스크롤 측정의 무효 판정(6절)이 동작하지 않는다(#18에서 검토).
 
 ## 3. 콜드 스타트

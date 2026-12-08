@@ -18,6 +18,9 @@ TLS를 켠 테스트 컨테이너에 -Tls require로 붙는다(mydocs/manual/per
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
 (DADB_CONFIG_DIR)로 띄운다. 측정값이 사용자 파일에 따라 달라지지 않고, 사용자 파일을 읽거나 쓰지 않는다.
 
+-Seed를 주면 그 폴더의 파일(하위 폴더 포함)을 회마다 설정 폴더에 다시 넣는다. 되살릴 에디터 탭이 있는 상태를 잴 때 쓴다
+(scripts/fixtures/tabs10_seed, #61).
+
 .PARAMETER Exe
 실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
 
@@ -39,13 +42,17 @@ param(
   # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
   [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
-  [string]$Expand = ''
+  [string]$Expand = '',
+  # 설정 폴더에 회마다 미리 넣을 파일이 든 폴더(예: scripts/fixtures/tabs10_seed, 되살릴 탭 10개). 비우면 넣지 않는다.
+  [string]$Seed = ''
 )
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app)" }
+$seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Seed) } else { '' }
+if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
 
 # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
 $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
@@ -109,6 +116,8 @@ function Measure-Once {
     if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }
   }
   Copy-Item $fixture (Join-Path $configDir 'connections.toml') -Force
+  # 앱이 작업 공간을 고쳐 써도 회마다 같은 상태에서 시작한다.
+  if ($seedPath) { Get-ChildItem -LiteralPath $seedPath | Copy-Item -Destination $configDir -Recurse -Force }
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
   # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자가 앱을 붙잡으면 실패한 앱을 잰다(#26).
   $psi.Environment['DADB_NO_ERROR_BOX'] = '1'

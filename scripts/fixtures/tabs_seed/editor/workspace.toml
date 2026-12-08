@@ -1,0 +1,21 @@
+# 화면 확인용 탭 셋(scripts/fixtures/tabs_seed). {{CONFIG_DIR}}은 capture_app.ps1이 바꾼다.
+version = 2
+active = 1
+
+[[tabs]]
+id = 1
+modified = false
+cursor = 0
+number = 1
+
+[[tabs]]
+id = 2
+file = '{{CONFIG_DIR}}\files\report.sql'
+modified = true
+cursor = 0
+
+[[tabs]]
+id = 3
+file = '{{CONFIG_DIR}}\files\daily.sql'
+modified = false
+cursor = 0

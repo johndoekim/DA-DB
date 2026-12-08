@@ -65,9 +65,14 @@ pub struct SqlTab {
 }
 
 impl SqlTab {
-    /// 탭 줄과 묻는 창에 보일 이름.
+    /// 탭 줄에 보일 이름(바뀐 파일은 ●).
     pub fn label(&self) -> String {
         tab_label(&self.file, self.number)
+    }
+
+    /// 묻는 창과 알림에 보일 이름(●를 붙이지 않는다).
+    pub fn name(&self) -> String {
+        tab_name(&self.file, self.number)
     }
 
     pub fn editor(&self) -> Option<&Entity<SqlEditor>> {
@@ -109,10 +114,19 @@ impl SqlTab {
     }
 }
 
-/// 탭 이름: 파일 이름(바뀌었으면 끝에 ●), 파일이 없으면 `새 SQL {n}`.
+/// 탭 줄의 이름: [`tab_name`]에 바뀐 파일이면 ●를 붙인다.
 pub fn tab_label(file: &TabFile, number: Option<u32>) -> String {
+    let name = tab_name(file, number);
+    if file.path.is_some() && file.modified {
+        format!("{name}{MODIFIED_MARK}")
+    } else {
+        name
+    }
+}
+
+/// 묻는 창과 알림에 쓰는 이름: 파일 이름, 파일이 없으면 `새 SQL {n}`.
+pub fn tab_name(file: &TabFile, number: Option<u32>) -> String {
     match &file.path {
-        Some(path) if file.modified => format!("{}{MODIFIED_MARK}", file_name(path)),
         Some(path) => file_name(path),
         None => format!("{UNTITLED} {}", number.unwrap_or(1)),
     }
@@ -159,7 +173,7 @@ mod tests {
 
     use dadb_config::TabId;
 
-    use super::{TabFile, next_number, next_tab_id, tab_label};
+    use super::{TabFile, next_number, next_tab_id, tab_label, tab_name};
 
     fn file(path: &str, modified: bool) -> TabFile {
         TabFile {
@@ -175,6 +189,7 @@ mod tests {
         assert_eq!(tab_label(&file(r"C:\q\a.sql", true), Some(3)), "a.sql ●");
         assert_eq!(tab_label(&TabFile::default(), Some(2)), "새 SQL 2");
         assert_eq!(tab_label(&TabFile::default(), None), "새 SQL 1");
+        assert_eq!(tab_name(&file(r"C:\q\a.sql", true), None), "a.sql");
     }
 
     #[test]

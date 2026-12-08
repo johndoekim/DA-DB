@@ -1,0 +1,62 @@
+version = 2
+active = 1
+
+[[tabs]]
+id = 1
+modified = false
+cursor = 0
+number = 1
+
+[[tabs]]
+id = 2
+modified = false
+cursor = 0
+number = 2
+
+[[tabs]]
+id = 3
+modified = false
+cursor = 0
+number = 3
+
+[[tabs]]
+id = 4
+modified = false
+cursor = 0
+number = 4
+
+[[tabs]]
+id = 5
+modified = false
+cursor = 0
+number = 5
+
+[[tabs]]
+id = 6
+modified = false
+cursor = 0
+number = 6
+
+[[tabs]]
+id = 7
+modified = false
+cursor = 0
+number = 7
+
+[[tabs]]
+id = 8
+modified = false
+cursor = 0
+number = 8
+
+[[tabs]]
+id = 9
+modified = false
+cursor = 0
+number = 9
+
+[[tabs]]
+id = 10
+modified = false
+cursor = 0
+number = 10
