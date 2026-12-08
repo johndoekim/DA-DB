@@ -77,6 +77,35 @@ pub enum Value {
 }
 
 impl Value {
+    /// 이 값이 메모리에서 차지하는 대략의 바이트: 값 자리(`size_of::<Value>()`)에 문자열·바이트열 길이와 중첩 값의
+    /// 크기를 더한다. 할당기의 여유와 배열 차원 정보는 세지 않는다. 결과 전체 메모리 상한을 셀 때 쓴다(#62).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let heap = match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::Timestamp(_)
+            | Self::TimestampTz(_)
+            | Self::TimeTz(_)
+            | Self::Interval(_)
+            | Self::Inet(_)
+            | Self::Uuid(_) => 0,
+            Self::Decimal(text) | Self::Text(text) | Self::Json(text) | Self::Other(text) => {
+                text.len()
+            }
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Array(array) => array.elements().iter().map(Self::approx_bytes).sum(),
+            Self::Range(range) => range_bytes(range),
+            Self::Multirange(ranges) => ranges.iter().map(range_bytes).sum(),
+            Self::Composite(fields) => fields.iter().map(Self::approx_bytes).sum(),
+        };
+        size_of::<Self>() + heap
+    }
+
     /// 셀에 보여 줄 문자열을 만든다.
     ///
     /// 문자열, 소수, JSON, 바이트처럼 길이가 정해지지 않은 값은 `max_chars`글자(`char` 개수)까지만
@@ -589,6 +618,18 @@ fn is_bidi_control(ch: char) -> bool {
 }
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// 범위 경계 값들의 대략 바이트([`Value::approx_bytes`]).
+fn range_bytes(range: &Range) -> usize {
+    let bound = |bound: &RangeBound| match bound {
+        RangeBound::Unbounded => 0,
+        RangeBound::Inclusive(value) | RangeBound::Exclusive(value) => value.approx_bytes(),
+    };
+    match range {
+        Range::Empty => 0,
+        Range::Bounded { lower, upper } => bound(lower) + bound(upper),
+    }
+}
 
 fn push_hex(out: &mut String, byte: u8) {
     out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));

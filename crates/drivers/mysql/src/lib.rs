@@ -36,13 +36,14 @@ pub use cancel::CANCEL_TIMEOUT;
 use crate::cancel::MySqlCancelHandle;
 use crate::connection::MySqlConnection;
 use crate::error::unreachable;
-use crate::handshake::establish;
+use crate::handshake::establish_as;
 
 /// 연결 시간 제한. PostgreSQL 드라이버와 같다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 서버에 알리는 앱 이름(연결 속성 `program_name`). `performance_schema.session_connect_attrs`에서 이 앱의
-/// 연결을 알아볼 수 있다.
+/// 취소 연결(`KILL QUERY`)이 서버에 알리는 앱 이름(연결 속성 `program_name`). 일반 연결은 연결 용도의 이름을
+/// 쓴다(`ConnectionPurpose::application_name`). `performance_schema.session_connect_attrs`에서 이 앱의 연결을
+/// 알아볼 수 있다.
 const PROGRAM_NAME: &str = "DA-DB";
 
 /// 서버가 클라이언트에 결과를 쓰다가 포기하는 시간(초). 앱은 다 받지 않은 결과를 최대 5분 열어 두고, 정렬하거나
@@ -87,7 +88,8 @@ impl Driver for MySqlDriver {
             return Err(ConnectError::UnsupportedTarget);
         };
         let connected = async {
-            let (established, route) = establish(target).await?;
+            let (established, route) =
+                establish_as(target, config.purpose.application_name()).await?;
             let cancel = Arc::new(MySqlCancelHandle::new(
                 target.clone(),
                 route,

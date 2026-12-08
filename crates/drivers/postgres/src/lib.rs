@@ -41,9 +41,6 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 건 값은 그 뒤에도 남는다.
 const READ_ONLY_OPTIONS: &str = "-c default_transaction_read_only=on";
 
-/// 서버에 알리는 앱 이름. `pg_stat_activity.application_name`에서 이 앱의 연결을 알아볼 수 있다.
-const APPLICATION_NAME: &str = "DA-DB";
-
 /// PostgreSQL 드라이버.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PostgresDriver;
@@ -79,7 +76,7 @@ impl Driver for PostgresDriver {
         };
         // CA 파일을 읽지 못하면 서버에 닿기 전에 알린다.
         let tls = tls::connector(&target.tls).map_err(ConnectError::Tls)?;
-        let pg_config = base_config(target, config.access);
+        let pg_config = base_config(target, config.access, config.purpose.application_name());
         let progress = Arc::new(HandshakeProgress::new());
         // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
         let log = Arc::new(ReadyLog::new());
@@ -141,7 +138,11 @@ impl Driver for PostgresDriver {
 }
 
 /// 연결 설정. 호스트와 포트는 넣지만 소켓은 드라이버가 맺어 `connect_raw`에 넘긴다.
-fn base_config(target: &NetworkTarget, access: AccessMode) -> tokio_postgres::Config {
+fn base_config(
+    target: &NetworkTarget,
+    access: AccessMode,
+    application_name: &str,
+) -> tokio_postgres::Config {
     let mut pg_config = tokio_postgres::Config::new();
     pg_config
         .ssl_mode(tls::ssl_mode(&target.tls))
@@ -150,7 +151,7 @@ fn base_config(target: &NetworkTarget, access: AccessMode) -> tokio_postgres::Co
         .user(&target.user)
         .password(target.password.expose())
         .dbname(&target.database)
-        .application_name(APPLICATION_NAME);
+        .application_name(application_name);
     if access == AccessMode::ReadOnly {
         pg_config.options(READ_ONLY_OPTIONS);
     }
@@ -223,7 +224,7 @@ mod tests {
                 tls: tls.clone(),
                 route: Route::Direct,
             };
-            let config = base_config(&target, AccessMode::ReadWrite);
+            let config = base_config(&target, AccessMode::ReadWrite, "DA-DB");
             assert_eq!(
                 config.get_ssl_negotiation(),
                 SslNegotiation::Postgres,

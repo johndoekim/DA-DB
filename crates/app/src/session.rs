@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, ConnectError, Connection, ConnectionConfig,
-    Driver, Execution, QueryError, ResultChunk, ResultStream, SqlDialect, SshFailure,
-    TransactionStatus, TransactionWatch, Transport, Tunnel,
+    ConnectionPurpose, Driver, Execution, QueryError, ResultChunk, ResultStream, SqlDialect,
+    SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -244,6 +244,8 @@ pub async fn open(
             }
         };
         let started = start_session(editor, options, editor_tunnel, dialect, access);
+        // 트리 연결은 서버에 다른 앱 이름으로 알린다(연결 목록에서 에디터 연결과 가린다).
+        config.purpose = ConnectionPurpose::Catalog;
         let catalog = runtime::spawn(async move {
             let result = match &tree_tunnel {
                 None => driver.connect(&config).await,
@@ -958,6 +960,7 @@ mod tests {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         }
     }
 

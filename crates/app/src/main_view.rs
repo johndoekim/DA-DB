@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,12 +10,13 @@ use dadb_config::{
     connection_label,
 };
 use dadb_core::{
-    ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SshConfig, SshFailure,
+    ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SqlDialect, SshConfig, SshFailure,
     TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -29,7 +31,8 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::confirm_dialog::{
-    RunningAction, open_losing_work_confirm, open_risk_confirm, open_unsaved_confirm,
+    RunningAction, open_losing_work_confirm, open_losing_works_confirm, open_risk_confirm,
+    open_unsaved_confirm,
 };
 use crate::connection_dialog::{
     ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
@@ -43,6 +46,9 @@ use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
+use crate::live::{
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, connect_plan, tab_counts,
+};
 use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{LosingWork, RiskLine, RunCheck, check_run, losing_work};
@@ -117,8 +123,16 @@ pub fn bind_keys(cx: &mut App) {
 /// 다른 탭이 열어 둔 결과를 새 실행이 닫았을 때 그 탭 알림 줄의 문구.
 const CLOSED_BY_OTHER_TAB_TEXT: &str =
     "다른 탭에서 실행해 열린 결과를 닫았다. 받은 행은 남는다(연결 하나를 탭들이 나눠 쓴다)";
+/// 연결이 없는 탭의 연결 선택 상자 문구.
+const NO_CONNECTION_TEXT: &str = "연결 없음";
+/// 비밀값을 얻는 사이 다른 대화상자가 떠 있어 묻는 창을 띄우지 않았을 때(18-14)의 연결 실패 문구.
+const PROMPT_BLOCKED_TEXT: &str =
+    "다른 창이 떠 있어 비밀번호를 묻지 못했다. 그 창을 닫고 다시 연결한다";
+/// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
+const HOST_KEY_BLOCKED_TEXT: &str =
+    "다른 창이 떠 있어 처음 보는 SSH 서버를 믿을지 묻지 못했다. 그 창을 닫고 다시 연결한다";
 
-/// 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
+/// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
 fn busy_elsewhere_text(label: &str) -> String {
     format!(
         "{label} 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
@@ -150,37 +164,8 @@ impl Render for DraggedTab {
 enum CloseStep {
     /// 파일에 연결된 글이 바뀐 탭마다 저장할지 묻는다.
     UnsavedFile,
-    /// 연결을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면 받아들일지 묻는다.
+    /// 연결들을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면 받아들일지 묻는다.
     LosingWork,
-}
-
-/// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다.
-struct LastRun {
-    run: RunId,
-    /// 실행을 시작한 탭.
-    tab: TabKey,
-    /// 실행할 때의 에디터 글 전체.
-    source: String,
-    /// 보낸 문장들의 `source` 안 범위.
-    ranges: Vec<Range<usize>>,
-    /// 세션이 지금(또는 마지막으로) 실행한 문장의 번호.
-    current: usize,
-}
-
-/// 연결 상태에 보일 이름과 표시. 연결할 때의 값이고, 연결한 뒤 편집해도 다시 연결하기 전까지 그대로다.
-#[derive(Clone)]
-struct ConnectLabel {
-    name: String,
-    tag: ConnectionTag,
-}
-
-impl ConnectLabel {
-    fn of(profile: &ConnectionProfile) -> Self {
-        Self {
-            name: profile.name.clone(),
-            tag: profile.tag,
-        }
-    }
 }
 
 /// 연결 한 번에 필요한 것. 처음 보는 SSH 서버를 믿은 뒤 같은 값으로 다시 연결할 때까지 든다.
@@ -191,8 +176,9 @@ struct ConnectRequest {
     /// SSH 터널을 쓰면 그 설정.
     ssh: Option<SshConfig>,
     label: ConnectLabel,
-    /// 저장된 연결이면 그 id.
-    active: Option<ConnectionId>,
+    key: LiveKey,
+    /// 연결을 시작하면 이 연결을 쓰게 할 탭(연결을 누를 때 고른 탭).
+    tab: Option<TabKey>,
 }
 
 impl ConnectRequest {
@@ -211,8 +197,15 @@ impl ConnectRequest {
             config: profile.config(password),
             ssh: profile.ssh_config(ssh_secret),
             label: ConnectLabel::of(profile),
-            active: Some(profile.id),
+            key: LiveKey::Saved(profile.id),
+            tab: None,
         }
+    }
+
+    /// 연결을 시작하면 `tab`이 이 연결을 쓴다.
+    fn for_tab(mut self, tab: Option<TabKey>) -> Self {
+        self.tab = tab;
+        self
     }
 
     fn path(&self) -> ConnectPath {
@@ -228,9 +221,9 @@ impl ConnectRequest {
 pub struct Probes {
     /// 콜드 스타트 측정(`DADB_STARTUP_PROBE`).
     pub startup: Option<PathBuf>,
-    /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 연결한다.
+    /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 대상마다 연결한다.
     /// 저장된 연결 목록과 키체인을 거치지 않는다.
-    pub connect: Option<ConnectionConfig>,
+    pub connect: Vec<ConnectionConfig>,
     /// 측정 모드 연결 뒤 스키마 트리에서 펼칠 스키마(`DADB_PROBE_EXPAND`).
     pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
@@ -254,28 +247,22 @@ pub struct Storage {
 pub struct MainView {
     panel: Entity<ConnectionPanel>,
     store: Entity<ConnectionStore>,
-    /// 에디터 탭들과 그 보존(#50, #61). 탭마다 에디터와 결과 패널이 있다.
+    /// 에디터 탭들과 그 보존(#50, #61). 탭마다 에디터, 결과 패널, 쓰는 연결(#62)이 있다.
     workspace: Entity<SqlWorkspace>,
     /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
     drivers: Vec<Arc<dyn Driver>>,
     /// SSH 터널을 여는 쪽.
     tunnels: Arc<dyn TunnelOpener>,
-    /// 지금 연결. 버리면 실행 중인 쿼리를 취소하고 연결을 닫는다.
-    session: Option<Session>,
-    /// 지금 연결의 스키마 트리 모델(트리 전용 연결 포함). 연결을 버리면 함께 버린다.
-    catalog: Option<Entity<CatalogModel>>,
-    /// 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업. 새 연결 요청이 오면 버려서 멈춘다.
-    pending: Option<Task<()>>,
-    /// 진행 중인 연결 시도. 다시 연결하면 버려서 멈춘다.
-    connecting: Option<Task<()>>,
-    /// 지금 연결의 이벤트를 받는 작업.
-    events: Option<Task<()>>,
-    /// 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다. 연결 하나를 탭들이
-    /// 나눠 쓰므로 실행은 하나다.
-    last_run: Option<LastRun>,
-    /// 연결에 성공한 횟수. 확인 창이 떠 있는 동안 연결이 바뀌었는지 가린다. 바뀌었으면 확인한 SQL을
-    /// 보내지 않는다(창에는 처음 연결의 이름이 보였다).
+    /// 열린 연결들(#62). 연 순서다.
+    lives: Vec<LiveConnection>,
+    /// 연결을 맺기 시작한 횟수. 연결마다 [`LiveConnection::generation`]으로 준다.
     connects: u64,
+    /// 마지막으로 준 실행 번호. 모든 연결에 걸쳐 늘기만 해서, 연결이 달라도 실행 번호가 겹치지 않는다. 늦게 온
+    /// 세션 이벤트는 그 실행을 든 결과 패널로만 간다.
+    runs: u64,
+    /// 연결마다 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업(18-13). 같은 연결의 새 요청이 오거나
+    /// 그 연결을 끊거나 지우면 버려서 멈춘다. 다른 연결의 일로는 버리지 않는다.
+    pending: HashMap<LiveKey, Task<()>>,
     /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
     dialog_form: Option<Entity<ConnectionForm>>,
     /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
@@ -326,8 +313,11 @@ impl MainView {
                 PanelEvent::Edit(id) => this.open_editor(Some(*id), window, cx),
                 PanelEvent::Delete(id) => this.confirm_delete(*id, window, cx),
                 PanelEvent::Connect(id) => this.connect_saved(*id, window, cx),
+                PanelEvent::Disconnect(key) => this.confirm_disconnect(*key, window, cx),
                 PanelEvent::InsertName(text) => this.insert_into_editor(text, window, cx),
-                PanelEvent::InsertSelect(sql) => this.insert_statement(sql, window, cx),
+                PanelEvent::InsertSelect { sql, dialect } => {
+                    this.insert_statement(sql, *dialect, window, cx);
+                }
             },
         );
         // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
@@ -358,13 +348,10 @@ impl MainView {
             workspace,
             drivers,
             tunnels: storage.tunnels,
-            session: None,
-            catalog: None,
-            pending: None,
-            connecting: None,
-            events: None,
-            last_run: None,
+            lives: Vec::new(),
             connects: 0,
+            runs: 0,
+            pending: HashMap::new(),
             dialog_form: None,
             prompt: None,
             closing: false,
@@ -377,26 +364,42 @@ impl MainView {
                 .chain(watchers)
                 .collect(),
         };
-        if let Some(config) = probes.connect
-            && let Some(driver) = view.drivers.first().cloned()
-        {
+        if let Some(driver) = view.drivers.first().cloned() {
+            let expand = probes.expand.as_deref();
+            view.start_probe_connections(probes.connect, expand, &driver, window, cx);
+        }
+        view
+    }
+
+    /// 측정 모드 연결들을 맺는다(#62). 첫 연결은 처음 탭이 쓰고 측정 쿼리를 실행한다. 나머지는 열기만 한다(연결
+    /// 수에 따른 대기 메모리를 잰다).
+    fn start_probe_connections(
+        &mut self,
+        configs: Vec<ConnectionConfig>,
+        expand: Option<&str>,
+        driver: &Arc<dyn Driver>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.workspace.read(cx).active_key();
+        for (index, config) in configs.into_iter().enumerate() {
             let label = ConnectLabel {
                 name: connection_label(&config),
                 tag: ConnectionTag::Untagged,
             };
-            let (target, expand) = (label.name.clone(), probes.expand);
-            view.panel
-                .update(cx, |panel, cx| panel.set_probe(target, expand, cx));
+            let (target, expand) = (label.name.clone(), expand.map(str::to_owned));
+            self.panel
+                .update(cx, |panel, cx| panel.set_probe(index, target, expand, cx));
             let request = ConnectRequest {
-                driver,
+                driver: Arc::clone(driver),
                 config,
                 ssh: None,
                 label,
-                active: None,
+                key: LiveKey::Probe(index),
+                tab: (index == 0).then_some(tab),
             };
-            view.start_connect(request, window, cx);
+            self.start_connect(request, window, cx);
         }
-        view
     }
 
     /// 첫 프레임을 그리기 전에 테마를 정하고, OS의 밝게·어둡게가 바뀌면 따르도록 구독한다. 창의 모양은
@@ -432,11 +435,18 @@ impl MainView {
     }
 
     /// 미리 보기 문장을 커서가 있는 문장 뒤에 넣고 에디터로 포커스를 옮긴다. 바로 Ctrl+Enter로 실행할 수
-    /// 있지만 실행하지는 않는다. 연결이 없으면(트리도 없다) 하지 않는다.
-    fn insert_statement(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialect) = self.session.as_ref().map(Session::dialect) else {
-            return;
-        };
+    /// 있지만 실행하지는 않는다. 문장 경계는 고른 탭의 연결 방언으로 찾는다(연결이 없으면 트리의 방언).
+    fn insert_statement(
+        &mut self,
+        sql: &str,
+        tree_dialect: SqlDialect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.workspace.read(cx).active_key();
+        let dialect = self
+            .tab_session(tab, cx)
+            .map_or(tree_dialect, Session::dialect);
         self.editor(cx).update(cx, |editor, cx| {
             editor.insert_statement(sql, dialect, window, cx);
             editor.focus(window, cx);
@@ -466,14 +476,41 @@ impl MainView {
         self.workspace.read(cx).active_results().clone()
     }
 
-    /// `tab`의 결과 패널. 탭이 닫혔으면 없다.
+    /// `tab`의 결과 패널. 탭이 닫혔거나 아직 열지 않았으면 없다.
     fn results_of(&self, tab: TabKey, cx: &App) -> Option<Entity<ResultPanel>> {
         self.workspace.read(cx).results_of(tab).cloned()
     }
 
-    /// 마지막 실행을 시작한 탭의 결과 패널. 그 탭이 닫혔으면 없다.
-    fn run_results(&self, cx: &App) -> Option<Entity<ResultPanel>> {
-        self.results_of(self.last_run.as_ref()?.tab, cx)
+    /// `key` 연결을 쓰는 탭들의 결과 패널.
+    fn results_on(&self, key: LiveKey, cx: &App) -> Vec<Entity<ResultPanel>> {
+        let workspace = self.workspace.read(cx);
+        workspace
+            .tabs_on(key)
+            .into_iter()
+            .filter_map(|tab| workspace.results_of(tab).cloned())
+            .collect()
+    }
+
+    fn live(&self, key: LiveKey) -> Option<&LiveConnection> {
+        self.lives.iter().find(|live| live.key == key)
+    }
+
+    fn live_mut(&mut self, key: LiveKey) -> Option<&mut LiveConnection> {
+        self.lives.iter_mut().find(|live| live.key == key)
+    }
+
+    /// `tab`이 쓰는 연결의 세션. 연결이 없거나 연결되지 않았으면 없다.
+    fn tab_session(&self, tab: TabKey, cx: &App) -> Option<&Session> {
+        let key = self.workspace.read(cx).connection_of(tab)?;
+        self.live(key)?.session.as_ref()
+    }
+
+    /// `key` 연결의 마지막 실행과, 그 실행을 아직 들고 있는 결과 패널. 그 탭이 닫혔거나 그 뒤에 다른 실행(다른
+    /// 연결 포함)을 했으면 없다.
+    fn last_run_results(&self, key: LiveKey, cx: &App) -> Option<(&LastRun, Entity<ResultPanel>)> {
+        let last = self.live(key)?.last_run.as_ref()?;
+        let results = self.results_of(last.tab, cx)?;
+        (results.read(cx).state(cx).active_run() == Some(last.run)).then_some((last, results))
     }
 
     /// 에디터가 있는 모든 탭의 결과 패널에 `apply`를 한다. 패널은 저마다 자기 실행 상태를 보고 판단한다.
@@ -495,7 +532,8 @@ impl MainView {
 
     /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
     /// 커서가 있는 문장을 고른다. 고른 문장에만 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기,
-    /// 위험한 SQL)을 거쳐 보낸다. 확인 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
+    /// 위험한 SQL)을 거쳐 보낸다. 확인은 탭이 쓰는 연결로 한다. 확인 창이 떠 있는 동안에는 창이 포커스를
+    /// 쥐고 있어 이 요청이 오지 않는다.
     fn request_run(
         &mut self,
         tab: TabKey,
@@ -507,7 +545,10 @@ impl MainView {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
+        let key = self.workspace.read(cx).connection_of(tab);
+        let Some((key, session)) =
+            key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?)))
+        else {
             results.update(cx, ResultPanel::show_not_connected);
             return;
         };
@@ -517,8 +558,9 @@ impl MainView {
             results.update(cx, ResultPanel::show_nothing_to_run);
             return;
         }
-        // 연결 하나를 탭들이 나눠 쓴다. 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고 이 탭에 알린다.
-        if let Some(label) = self.busy_elsewhere(tab, cx) {
+        // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
+        // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
+        if let Some(label) = self.busy_elsewhere(key, tab, cx) {
             results.update(cx, |results, cx| {
                 results.set_notice(busy_elsewhere_text(&label), cx);
             });
@@ -526,7 +568,7 @@ impl MainView {
         }
         let check = {
             let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
-            check_run(&statements, dialect, access, self.running_sql(cx))
+            check_run(&statements, dialect, access, self.running_sql(key, cx))
         };
         match check {
             RunCheck::Go => self.run(tab, source, ranges, FetchMode::OnScroll, cx),
@@ -534,19 +576,23 @@ impl MainView {
             RunCheck::Ask {
                 running_write,
                 risks,
-            } => self.confirm_then_run(tab, source, ranges, running_write, risks, window, cx),
+            } => {
+                self.confirm_then_run((tab, key), source, ranges, running_write, risks, window, cx);
+            }
         }
     }
 
     /// 확인 창을 차례로 띄우고(실행 중인 쓰기, 그다음 위험한 SQL) 마지막 확인에서만 보낸다. 중간에 멈추면
-    /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다.
+    /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다. 창이 떠
+    /// 있는 동안 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 보내지 않는다(창에는 처음 연결의 이름이
+    /// 보였다).
     #[expect(
         clippy::too_many_arguments,
-        reason = "확인 창에 넘길 실행 내용(탭, 글, 문장 범위, 확인할 것)을 그대로 받는다"
+        reason = "확인 창에 넘길 실행 내용(탭과 연결, 글, 문장 범위, 확인할 것)을 그대로 받는다"
     )]
     fn confirm_then_run(
         &mut self,
-        tab: TabKey,
+        (tab, key): (TabKey, LiveKey),
         source: String,
         ranges: Vec<Range<usize>>,
         running_write: Option<String>,
@@ -554,12 +600,18 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (name, tag) = self.connected_label(cx);
-        let connects = self.connects;
+        let Some(live) = self.live(key) else {
+            return;
+        };
+        let (label, generation) = (live.label.clone(), live.generation);
         let view = cx.entity().downgrade();
         let run: OnConfirm = Rc::new(move |_, cx| {
             view.update(cx, |view, cx| {
-                if view.connects == connects {
+                let same = view.workspace.read(cx).connection_of(tab) == Some(key)
+                    && view
+                        .live(key)
+                        .is_some_and(|live| live.generation == generation);
+                if same {
                     view.run(tab, source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
                 }
             })
@@ -569,7 +621,7 @@ impl MainView {
             run
         } else {
             Rc::new(move |window, cx| {
-                open_risk_confirm(window, cx, &name, tag, &risks, Rc::clone(&run));
+                open_risk_confirm(window, cx, &label.name, label.tag, &risks, Rc::clone(&run));
             })
         };
         match running_write {
@@ -585,29 +637,31 @@ impl MainView {
         }
     }
 
-    /// 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중, CSV로 이어
-    /// 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다. 다른 탭이
-    /// 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
-    fn busy_elsewhere(&self, tab: TabKey, cx: &App) -> Option<String> {
-        let last = self.last_run.as_ref()?;
-        if last.tab == tab {
+    /// `key` 연결의 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중,
+    /// CSV로 이어 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다.
+    /// 다른 탭이 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
+    fn busy_elsewhere(&self, key: LiveKey, tab: TabKey, cx: &App) -> Option<String> {
+        let (last, results) = self.last_run_results(key, cx)?;
+        if last.tab == tab || !results.read(cx).state(cx).is_busy() {
             return None;
         }
-        let busy = self.results_of(last.tab, cx)?.read(cx).state(cx).is_busy();
-        busy.then(|| self.workspace.read(cx).name_of(last.tab))
-            .flatten()
+        self.workspace.read(cx).name_of(last.tab)
     }
 
-    /// `tab`에서 새로 실행하기 전에, 다른 탭이 열어 둔 결과(더 받을 행이 남은 결과)를 닫는다. 같은 탭에서 다시
-    /// 실행할 때 열린 결과를 닫는 것과 같다. 받은 행은 남고 그 탭 알림 줄에 이유를 보인다.
-    fn close_results_elsewhere(&self, tab: TabKey, cx: &mut Context<Self>) {
-        let open: Vec<Entity<ResultPanel>> = self
-            .workspace
-            .read(cx)
-            .open_results()
-            .filter(|(key, results)| *key != tab && results.read(cx).state(cx).can_cancel())
-            .map(|(_, results)| results.clone())
-            .collect();
+    /// `tab`에서 `key` 연결로 새로 실행하기 전에, 같은 연결의 다른 탭이 열어 둔 결과(더 받을 행이 남은 결과)를
+    /// 닫는다. 같은 탭에서 다시 실행할 때 열린 결과를 닫는 것과 같다. 받은 행은 남고 그 탭 알림 줄에 이유를
+    /// 보인다.
+    fn close_results_elsewhere(&self, key: LiveKey, tab: TabKey, cx: &mut Context<Self>) {
+        let open: Vec<Entity<ResultPanel>> = {
+            let workspace = self.workspace.read(cx);
+            workspace
+                .tabs_on(key)
+                .into_iter()
+                .filter(|other| *other != tab)
+                .filter_map(|other| workspace.results_of(other).cloned())
+                .filter(|results| results.read(cx).state(cx).can_cancel())
+                .collect()
+        };
         for results in open {
             results.update(cx, |results, cx| {
                 results.cancel(cx);
@@ -616,40 +670,40 @@ impl MainView {
         }
     }
 
-    /// 지금 연결의 이름과 표시(연결할 때의 값). 확인 창 첫 줄과, 연결을 바꿀 때 결과 패널의 알림에 쓴다.
-    fn connected_label(&self, cx: &App) -> (String, ConnectionTag) {
-        match self.panel.read(cx).status() {
-            ConnectionStatus::Connected { name, tag, .. } => (name.clone(), *tag),
-            ConnectionStatus::Disconnected
-            | ConnectionStatus::Connecting { .. }
-            | ConnectionStatus::Failed { .. } => (String::new(), ConnectionTag::Untagged),
-        }
-    }
-
-    /// 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 지금 실행 중인 문장. 여러
-    /// 문장이면 세션이 지금 보낸 문장이다. 아직 보내지 않은 문장은 취소하면 보내지 않으므로 넣지 않는다.
-    fn running_sql(&self, cx: &App) -> Option<&str> {
-        if !self.run_results(cx)?.read(cx).state(cx).can_cancel() {
+    /// `key` 연결에서 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 지금 실행 중인 문장.
+    /// 여러 문장이면 세션이 지금 보낸 문장이다. 아직 보내지 않은 문장은 취소하면 보내지 않으므로 넣지 않는다.
+    fn running_sql(&self, key: LiveKey, cx: &App) -> Option<&str> {
+        let (last, results) = self.last_run_results(key, cx)?;
+        if !results.read(cx).state(cx).can_cancel() {
             return None;
         }
-        let last = self.last_run.as_ref()?;
         last.ranges
             .get(last.current)
             .and_then(|range| last.source.get(range.clone()))
     }
 
-    /// 취소 버튼이 보이는 실행과 그 세션의 손잡이.
-    fn active_run(&self, cx: &App) -> Option<(SessionHandle, RunId)> {
-        let session = self.session.as_ref()?;
-        let state = self.run_results(cx)?.read(cx).state(cx);
-        if !state.can_cancel() {
-            return None;
-        }
-        Some((session.handle(), state.active_run()?))
+    /// `key` 연결에서 취소 버튼이 보이는 실행과 그 세션의 손잡이.
+    fn active_run(&self, key: LiveKey, cx: &App) -> Option<(SessionHandle, RunId)> {
+        let session = self.live(key)?.session.as_ref()?;
+        let (last, results) = self.last_run_results(key, cx)?;
+        results
+            .read(cx)
+            .state(cx)
+            .can_cancel()
+            .then(|| (session.handle(), last.run))
     }
 
-    /// 창 제목과 포커스를 지켜본다. 처음 창 제목과 구독을 돌려준다.
+    /// 모든 연결에서 취소 버튼이 보이는 실행들.
+    fn active_runs(&self, cx: &App) -> Vec<(SessionHandle, RunId)> {
+        self.lives
+            .iter()
+            .filter_map(|live| self.active_run(live.key, cx))
+            .collect()
+    }
+
+    /// 창 제목과 포커스, 탭과 연결을 지켜본다. 처음 창 제목과 구독을 돌려준다.
     /// - 창 제목은 작업 공간의 탭이 바뀌어 제목이 달라질 때만 다시 넣는다.
+    /// - 고른 탭이나 탭의 연결이 바뀌면 연결 패널의 상태 줄과 연결마다의 탭 수를 맞춘다(#62).
     /// - 포커스가 있던 요소가 사라지면(예: 포커스가 있던 결과 탭이 다시 실행으로 바뀜) 아무 데도 포커스가
     ///   없어 창 전체 단축키(Ctrl+S 등)가 듣지 않는다. 에디터로 돌려준다.
     fn watch_window(
@@ -665,6 +719,7 @@ impl MainView {
                 window.set_window_title(&title);
                 view.title = title;
             }
+            view.sync_tabs(cx);
         });
         let refocus = cx.on_focus_lost(window, |view, window, cx| {
             if !view.closing && view.workspace.read(cx).is_settled() {
@@ -673,6 +728,19 @@ impl MainView {
             }
         });
         (title, vec![retitle, refocus])
+    }
+
+    /// 연결 패널에 고른 탭의 연결과 연결마다 쓰는 탭 수를 알린다.
+    fn sync_tabs(&self, cx: &mut Context<Self>) {
+        let (shown, counts) = {
+            let workspace = self.workspace.read(cx);
+            (
+                workspace.active_connection(),
+                tab_counts(workspace.connections()),
+            )
+        };
+        self.panel
+            .update(cx, |panel, cx| panel.set_tabs(shown, &counts, cx));
     }
 
     /// 창 닫기와 앱 끝내기를 받는다.
@@ -687,16 +755,19 @@ impl MainView {
                 .unwrap_or(true)
         });
         cx.on_app_quit(|view, cx| {
-            let wait = if view.closing {
-                None
+            let waits: Vec<_> = if view.closing {
+                Vec::new()
             } else {
-                view.active_run(cx)
+                view.active_runs(cx)
+                    .into_iter()
                     .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
+                    .collect()
             };
             let flush = view.workspace.update(cx, SqlWorkspace::flush);
             async move {
                 flush.await;
-                if let Some(wait) = wait {
+                // 기다림은 저마다 이미 돌고 있어 차례로 기다려도 가장 긴 것만큼 걸린다.
+                for wait in waits {
                     wait.await;
                 }
             }
@@ -706,8 +777,8 @@ impl MainView {
     /// 사용자가 창을 닫으려 한다. 물을 것도, 기다릴 것도 없으면 바로 닫는다(`true`). 아니면 확인을 차례로
     /// 거친 뒤 코드로 닫는다(`false`, [`Self::close_from`]).
     /// - 파일에 연결된 글이 바뀐 탭마다 저장할지 차례로 묻는다(#50, #61).
-    /// - 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션, #35)이 있으면 받아들일지 묻는다. 실행 중이면 취소가
-    ///   서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린다.
+    /// - 연결들의 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션, #35)이 있으면 한 창에서 받아들일지 묻는다.
+    ///   실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린다.
     /// - 보존할 에디터 변경이 있으면 작업 공간 저장이 끝난 뒤 닫는다(#50).
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
@@ -716,8 +787,8 @@ impl MainView {
         let workspace = self.workspace.read(cx);
         let quiet = workspace.asks_before_close(cx).is_empty()
             && !workspace.has_unsaved()
-            && self.active_run(cx).is_none()
-            && self.losing_work(cx).is_none();
+            && self.active_runs(cx).is_empty()
+            && self.losing_works(cx).is_empty();
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
             self.each_results(cx, |panel, _| panel.discard_export());
@@ -774,22 +845,26 @@ impl MainView {
                 });
                 open_unsaved_confirm(window, cx, &name, on_save, on_discard);
             }
-            CloseStep::LosingWork => match self.losing_work(cx) {
-                Some(work) => {
-                    let view = cx.entity().downgrade();
-                    let close: OnConfirm = Rc::new(move |window, cx| {
-                        let discards = discards.clone();
-                        view.update(cx, |view, cx| view.begin_close(&discards, window, cx))
-                            .ok();
-                    });
-                    open_losing_work_confirm(window, cx, &work, RunningAction::Close, close);
+            CloseStep::LosingWork => {
+                let works = self.losing_works(cx);
+                if works.is_empty() {
+                    self.begin_close(&discards, window, cx);
+                    return;
                 }
-                None => self.begin_close(&discards, window, cx),
-            },
+                let view = cx.entity().downgrade();
+                let close: OnConfirm = Rc::new(move |window, cx| {
+                    let discards = discards.clone();
+                    view.update(cx, |view, cx| view.begin_close(&discards, window, cx))
+                        .ok();
+                });
+                // 연결이 여럿이면 하나만 잃는 작업이 있어도 어느 연결인지 이름을 보인다.
+                let named = self.lives.len() > 1;
+                open_losing_works_confirm(window, cx, &works, named, RunningAction::Close, close);
+            }
         }
     }
 
-    /// 실행 중인 쿼리에 취소를 보내고, 서버에 닿으면(또는 [`CLOSE_WAIT`]이 지나면) 창을 닫는다. 그사이
+    /// 실행 중인 쿼리들에 취소를 보내고, 서버에 닿으면(또는 [`CLOSE_WAIT`]이 지나면) 창을 닫는다. 그사이
     /// 실행이 끝났으면 바로 닫는다. 에디터 내용 저장이 끝나기 전에는 닫지 않는다. `discards` 탭은 파일의 바뀐
     /// 내용을 버리고 작업 공간에 쓴다.
     fn begin_close(&mut self, discards: &[TabKey], window: &mut Window, cx: &mut Context<Self>) {
@@ -799,10 +874,12 @@ impl MainView {
                 workspace.forget_file_changes(*tab, cx);
             }
         });
-        let wait = self
-            .active_run(cx)
-            .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT));
-        if wait.is_none() {
+        let waits: Vec<_> = self
+            .active_runs(cx)
+            .into_iter()
+            .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
+            .collect();
+        if waits.is_empty() {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
             self.each_results(cx, |panel, _| panel.discard_export());
         }
@@ -811,7 +888,7 @@ impl MainView {
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
         let limit = cx.background_executor().timer(FLUSH_WAIT);
         cx.spawn_in(window, async move |_, cx| {
-            if let Some(wait) = wait {
+            for wait in waits {
                 wait.await;
             }
             first_of(flush, limit).await;
@@ -825,7 +902,7 @@ impl MainView {
         !self.closing && self.workspace.read(cx).is_settled()
     }
 
-    /// 새 탭을 연다(#61). 지금 글은 그대로 둔다.
+    /// 새 탭을 연다(#61). 지금 글은 그대로 둔다. 새 탭은 고른 탭의 연결을 쓴다(#62).
     fn new_sql(&mut self, _: &NewSql, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_ready(cx) {
             self.workspace.update(cx, |workspace, cx| {
@@ -925,16 +1002,7 @@ impl MainView {
 
     /// `tab`이 실행 중인 쓰기를 들고 있으면 취소할지 묻고 닫는다. 연결은 그대로라 트랜잭션은 묻지 않는다.
     fn close_tab_checked(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        let running_write = match (self.session.as_ref(), &self.last_run) {
-            (Some(session), Some(last)) if last.tab == tab => losing_work(
-                session.dialect(),
-                session.access(),
-                self.running_sql(cx),
-                TransactionStatus::Idle,
-            ),
-            _ => None,
-        };
-        let Some(work) = running_write else {
+        let Some(work) = self.tab_running_write(tab, cx) else {
             self.close_tab_now(tab, window, cx);
             return;
         };
@@ -1035,31 +1103,59 @@ impl MainView {
         .detach();
     }
 
-    /// 지금 연결을 버리면(다른 연결로 연결, 다시 연결, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기는 취소되고,
-    /// 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
-    fn losing_work(&self, cx: &App) -> Option<LosingWork> {
-        let session = self.session.as_ref()?;
+    /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기는 취소되고, 커밋하지 않은
+    /// 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
+    fn losing_work(&self, key: LiveKey, cx: &App) -> Option<LosingWork> {
+        let session = self.live(key)?.session.as_ref()?;
         losing_work(
             session.dialect(),
             session.access(),
-            self.running_sql(cx),
+            self.running_sql(key, cx),
             session.transaction(),
         )
     }
 
-    /// 상태 줄의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는 응답을
-    /// 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다.
-    fn sync_transaction(&self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_ref() else {
+    /// 모든 연결의 잃는 작업과 그 연결 이름(창 닫기).
+    fn losing_works(&self, cx: &App) -> Vec<(String, LosingWork)> {
+        self.lives
+            .iter()
+            .filter_map(|live| {
+                self.losing_work(live.key, cx)
+                    .map(|work| (live.label.name.clone(), work))
+            })
+            .collect()
+    }
+
+    /// `tab`의 결과 패널이 들고 있는 실행 중인 쓰기. 탭을 닫거나 탭의 연결을 바꾸면 취소된다. 연결은 그대로라
+    /// 트랜잭션은 넣지 않는다.
+    fn tab_running_write(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
+        let key = self.workspace.read(cx).connection_of(tab)?;
+        let session = self.live(key)?.session.as_ref()?;
+        let (last, _) = self.last_run_results(key, cx)?;
+        if last.tab != tab {
+            return None;
+        }
+        losing_work(
+            session.dialect(),
+            session.access(),
+            self.running_sql(key, cx),
+            TransactionStatus::Idle,
+        )
+    }
+
+    /// `key` 연결 행의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는
+    /// 응답을 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다.
+    fn sync_transaction(&self, key: LiveKey, cx: &mut Context<Self>) {
+        let Some(session) = self.live(key).and_then(|live| live.session.as_ref()) else {
             return;
         };
         let status = session.transaction();
         self.panel
-            .update(cx, |panel, cx| panel.set_transaction(status, cx));
+            .update(cx, |panel, cx| panel.set_transaction(key, status, cx));
     }
 
-    /// `tab`에서 `source` 안의 `ranges` 문장들을 순서대로 실행한다. 결과는 그 탭의 결과 패널에 온다. 연결이
-    /// 없으면 먼저 연결하라고 보여 준다.
+    /// `tab`에서 `source` 안의 `ranges` 문장들을 순서대로 실행한다. 탭이 쓰는 연결로 보내고 결과는 그 탭의 결과
+    /// 패널에 온다. 연결이 없으면 먼저 연결하라고 보여 준다.
     pub fn run(
         &mut self,
         tab: TabKey,
@@ -1071,25 +1167,30 @@ impl MainView {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
+        let key = self.workspace.read(cx).connection_of(tab);
+        let Some((key, handle)) =
+            key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?.handle())))
+        else {
             results.update(cx, ResultPanel::show_not_connected);
             return;
         };
-        let run = RunId(self.last_run.as_ref().map_or(1, |last| last.run.0 + 1));
-        let handle = session.handle();
-        self.close_results_elsewhere(tab, cx);
+        self.runs += 1;
+        let run = RunId(self.runs);
+        self.close_results_elsewhere(key, tab, cx);
         let statements = ranges
             .iter()
             .filter_map(|range| source.get(range.clone()))
             .map(str::to_owned)
             .collect();
-        self.last_run = Some(LastRun {
-            run,
-            tab,
-            source,
-            ranges,
-            current: 0,
-        });
+        if let Some(live) = self.live_mut(key) {
+            live.last_run = Some(LastRun {
+                run,
+                tab,
+                source,
+                ranges,
+                current: 0,
+            });
+        }
         results.update(cx, |results, cx| {
             results.run(run, statements, handle, mode, cx);
         });
@@ -1132,16 +1233,12 @@ impl MainView {
         );
     }
 
-    /// 삭제를 확인받고 지운다. 지금 연결된 항목이면 먼저 연결을 끊는다(실행 중이면 취소한다).
+    /// 삭제를 확인받고 지운다. 열린 항목이면 먼저 그 연결을 끊는다(실행 중이면 취소한다).
     fn confirm_delete(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.store.read(cx).profile(id).map(|p| p.name.clone()) else {
             return;
         };
-        let losing = if self.panel.read(cx).active() == Some(id) {
-            self.losing_work(cx)
-        } else {
-            None
-        };
+        let losing = self.losing_work(LiveKey::Saved(id), cx);
         let view = cx.entity().downgrade();
         open_delete_confirm(
             window,
@@ -1155,17 +1252,59 @@ impl MainView {
     }
 
     fn delete_saved(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
-        if self.panel.read(cx).active() == Some(id) {
-            self.disconnect(ConnectionStatus::Disconnected, None, cx);
-        }
+        self.remove_live(LiveKey::Saved(id), cx);
         self.store.update(cx, |store, cx| store.remove(id, cx));
     }
 
-    /// 저장된 연결로 연결한다. 지금 연결을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면
-    /// 비밀값을 얻기 전에 받아들일지 묻는다.
+    /// 연결을 끊을지 확인받고 끊는다(#62). 잃는 작업(그 연결의 실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 없으면
+    /// 묻지 않는다. 그 연결을 쓰던 탭은 연결이 없어진다.
+    fn confirm_disconnect(&mut self, key: LiveKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live(key).is_none() {
+            return;
+        }
+        let Some(work) = self.losing_work(key, cx) else {
+            self.remove_live(key, cx);
+            return;
+        };
+        let view = cx.entity().downgrade();
+        open_losing_work_confirm(
+            window,
+            cx,
+            &work,
+            RunningAction::Disconnect,
+            Rc::new(move |_, cx| {
+                view.update(cx, |view, cx| view.remove_live(key, cx)).ok();
+            }),
+        );
+    }
+
+    /// 저장된 연결로 연결한다(연결 버튼, 연결 행 두 번 누르기). 고른 탭이 그 연결을 쓰게 한다.
+    /// - 다른 탭이 쓰는 열린 연결이면 다시 연결하지 않고 고른 탭만 붙인다([`connect_plan`]).
+    /// - 아니면 연결을 맺는다. 고른 탭이 이미 쓰는 연결이면 다시 연결한다.
+    ///
+    /// 잃는 작업이 있으면 비밀값을 얻기 전에 받아들일지 묻는다: 다시 연결이면 그 연결의 실행 중인 쓰기와 커밋하지
+    /// 않은 트랜잭션, 탭의 연결을 바꾸면 그 탭이 들고 있는 실행 중인 쓰기(다른 연결은 그대로라 트랜잭션은 남는다).
     fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(work) = self.losing_work(cx) else {
-            self.connect_saved_now(id, window, cx);
+        let key = LiveKey::Saved(id);
+        let tab = self.workspace.read(cx).active_key();
+        let tab_uses = self.workspace.read(cx).connection_of(tab) == Some(key);
+        let losing = if tab_uses {
+            self.losing_work(key, cx)
+        } else {
+            self.tab_running_write(tab, cx)
+        };
+        // 할 일은 확인 창을 지난 뒤의 상태로 정한다. 창이 떠 있는 사이 그 연결이 끊겼거나(다시 맺어야 한다) 기다리던
+        // 요청이 그 연결을 열었을 수 있다(탭만 붙이면 된다).
+        let proceed = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let tab_uses = view.workspace.read(cx).connection_of(tab) == Some(key);
+            let open = view.live(key).is_some_and(LiveConnection::is_open);
+            match connect_plan(open, tab_uses) {
+                ConnectPlan::Attach => view.attach_tab(tab, Some(key), window, cx),
+                ConnectPlan::Connect => view.connect_saved_now(id, tab, window, cx),
+            }
+        };
+        let Some(work) = losing else {
+            proceed(self, window, cx);
             return;
         };
         let view = cx.entity().downgrade();
@@ -1175,14 +1314,78 @@ impl MainView {
             &work,
             RunningAction::Connect,
             Rc::new(move |window, cx| {
-                view.update(cx, |view, cx| view.connect_saved_now(id, window, cx))
+                view.update(cx, |view, cx| proceed(view, window, cx)).ok();
+            }),
+        );
+    }
+
+    /// 탭 연결 선택 상자에서 `tab`의 연결을 `key`로 바꾼다(#62). 그 탭이 실행 중인 쓰기를 들고 있으면 취소할지
+    /// 먼저 묻는다.
+    fn choose_tab_connection(
+        &mut self,
+        tab: TabKey,
+        key: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.read(cx).connection_of(tab) == key {
+            return;
+        }
+        let Some(work) = self.tab_running_write(tab, cx) else {
+            self.attach_tab(tab, key, window, cx);
+            return;
+        };
+        let view = cx.entity().downgrade();
+        open_losing_work_confirm(
+            window,
+            cx,
+            &work,
+            RunningAction::Connect,
+            Rc::new(move |window, cx| {
+                view.update(cx, |view, cx| view.attach_tab(tab, key, window, cx))
                     .ok();
             }),
         );
     }
 
-    /// 저장된 연결로 연결한다. 비밀값을 모두 얻은 뒤에 지금 연결을 닫는다.
-    fn connect_saved_now(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+    /// `tab`이 `key` 연결을 쓰게 한다. 탭의 결과 패널은 이전 연결의 것이므로 비운다(실행 중이면 취소한다).
+    fn attach_tab(
+        &mut self,
+        tab: TabKey,
+        key: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = {
+            let workspace = self.workspace.read(cx);
+            if workspace.name_of(tab).is_none() {
+                return;
+            }
+            workspace.connection_of(tab)
+        };
+        if current == key {
+            return;
+        }
+        let previous = current
+            .and_then(|current| self.live(current))
+            .map_or_else(String::new, |live| live.label.name.clone());
+        if let Some(results) = self.results_of(tab, cx) {
+            results.update(cx, |results, cx| results.switch_connection(&previous, cx));
+        }
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_connection(tab, key, window, cx);
+        });
+    }
+
+    /// 저장된 연결로 연결을 맺는다. 비밀값을 모두 얻은 뒤에 그 연결의 지금 세션을 닫는다. 연결을 시작하면
+    /// `tab`이 그 연결을 쓴다.
+    fn connect_saved_now(
+        &mut self,
+        id: ConnectionId,
+        tab: TabKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.store.read(cx).profile(id).cloned() else {
             return;
         };
@@ -1196,8 +1399,9 @@ impl MainView {
         else {
             return;
         };
-        // 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 연결만 연결한다.
-        self.pending = None;
+        // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
+        let key = LiveKey::Saved(id);
+        self.pending.remove(&key);
         let stored_in = |storage| {
             SecretKind::ALL
                 .into_iter()
@@ -1210,14 +1414,14 @@ impl MainView {
             .collect();
         let kept = stored_in(PasswordStorage::Keychain);
         if kept.is_empty() {
-            self.connect_or_ask(profile, driver, Vec::new(), asked, window, cx);
+            self.connect_or_ask(profile, driver, (Vec::new(), asked), tab, window, cx);
             return;
         }
         let read = self.store.read(cx).read_secrets(id, kept);
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        let job = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |view, window, cx| {
-                view.pending = None;
+                view.pending.remove(&key);
                 let mut found = Vec::new();
                 let mut missing: Vec<MissingSecret> = asked;
                 for (kind, result) in read {
@@ -1233,27 +1437,34 @@ impl MainView {
                         }),
                     }
                 }
-                view.connect_or_ask(profile, driver, found, missing, window, cx);
+                view.connect_or_ask(profile, driver, (found, missing), tab, window, cx);
             })
             .ok();
-        }));
+        });
+        self.pending.insert(key, job);
     }
 
     /// 비밀값이 모두 있으면 연결하고, 없는 것이 있으면 한 대화상자에서 묻는다. 연결을 누르면 그 값으로
     /// 연결하고, 취소하면 지금 연결을 그대로 둔다. 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지
-    /// 않았다).
+    /// 않았다). `secrets`는 얻은 비밀값과 없는 비밀값이다.
     fn connect_or_ask(
         &mut self,
         profile: ConnectionProfile,
         driver: Arc<dyn Driver>,
-        found: Secrets,
-        mut missing: Vec<MissingSecret>,
+        (found, mut missing): (Secrets, Vec<MissingSecret>),
+        tab: TabKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if missing.is_empty() {
-            let request = ConnectRequest::saved(&profile, driver, found);
+            let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
             self.start_connect(request, window, cx);
+            return;
+        }
+        // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
+        if window.has_active_dialog(cx) {
+            let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
+            self.request_blocked(&request, PROMPT_BLOCKED_TEXT, window, cx);
             return;
         }
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
@@ -1267,38 +1478,60 @@ impl MainView {
             &prompt,
             Rc::new(move |typed, window, cx| {
                 let secrets = found.iter().cloned().chain(typed).collect();
-                let request = ConnectRequest::saved(&profile, Arc::clone(&driver), secrets);
+                let request = ConnectRequest::saved(&profile, Arc::clone(&driver), secrets)
+                    .for_tab(Some(tab));
                 view.update(cx, |view, cx| view.start_connect(request, window, cx))
                     .ok();
             }),
         );
     }
 
-    /// 새로 연결한다. 지금 연결은 버린다(실행 중이면 세션이 먼저 취소한다). 이전 연결의 결과는 새 연결의
-    /// 것으로 보이지 않게 비운다. 연결에 실패해도 비운 채다.
+    /// `request.key` 연결을 새로 맺는다. 그 연결의 지금 세션은 버린다(실행 중이면 세션이 먼저 취소한다). 그
+    /// 연결을 쓰던 탭의 결과는 새 연결의 것으로 보이지 않게 비운다. 연결에 실패해도 비운 채다. `request.tab`은
+    /// 이 연결을 쓰게 된다. 다른 연결은 그대로다(#62).
     fn start_connect(
         &mut self,
         request: ConnectRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = request.key;
         // 세션을 버리기 전에 비운다. 버린 뒤에는 끊은 실행도 "취소됨"이 되어 알릴 것을 가릴 수 없다.
-        let (previous, _) = self.connected_label(cx);
-        self.each_results(cx, |results, cx| {
-            results.clear_for_new_connection(&previous, cx);
-        });
-        self.disconnect(
-            ConnectionStatus::Connecting {
-                name: request.label.name.clone(),
-            },
-            request.active,
-            cx,
-        );
+        let previous = self
+            .live(key)
+            .map_or_else(String::new, |live| live.label.name.clone());
+        for results in self.results_on(key, cx) {
+            results.update(cx, |results, cx| {
+                results.clear_for_new_connection(&previous, cx);
+            });
+        }
+        self.drop_session(key, cx);
+        self.connects += 1;
+        let generation = self.connects;
+        match self.live_mut(key) {
+            Some(live) => {
+                live.label = request.label.clone();
+                live.generation = generation;
+                live.last_run = None;
+            }
+            None => self
+                .lives
+                .push(LiveConnection::new(key, request.label.clone(), generation)),
+        }
+        let status = ConnectionStatus::Connecting {
+            name: request.label.name.clone(),
+        };
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(key, status, cx));
+        if let Some(tab) = request.tab {
+            self.attach_tab(tab, Some(key), window, cx);
+        }
+        self.sync_tabs(cx);
         let tunnel = request.ssh.clone().map(|config| TunnelRequest {
             opener: Arc::clone(&self.tunnels),
             config,
         });
-        self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
+        let connecting = cx.spawn_in(window, async move |this, cx| {
             let result = session::open(
                 Arc::clone(&request.driver),
                 request.config.clone(),
@@ -1307,10 +1540,13 @@ impl MainView {
             )
             .await;
             this.update_in(cx, |view, window, cx| {
-                view.on_connected(result, request, window, cx);
+                view.on_connected(generation, result, request, window, cx);
             })
             .ok();
-        }));
+        });
+        if let Some(live) = self.live_mut(key) {
+            live.connecting = Some(connecting);
+        }
     }
 
     /// 처음 보는 SSH 서버다. 지문을 보이고 묻는다. 믿겠다고 하면 호스트 키를 저장하고 같은 비밀값으로 다시
@@ -1345,35 +1581,49 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let saved = self.store.read(cx).trust_host(key);
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        let live = request.key;
+        let job = cx.spawn_in(window, async move |this, cx| {
             let saved = saved.await;
             this.update_in(cx, |view, window, cx| {
-                view.pending = None;
+                view.pending.remove(&live);
                 match saved {
                     Ok(()) => view.start_connect(request, window, cx),
                     // 저장하지 못한 키로 연결하면 다음에 바뀐 것을 알 수 없다.
                     Err(message) => {
-                        view.disconnect(ConnectionStatus::Failed { message }, None, cx);
+                        view.lose_session(request.key, ConnectionStatus::Failed { message }, cx);
                     }
                 }
             })
             .ok();
-        }));
+        });
+        self.pending.insert(live, job);
     }
 
+    /// 연결 시도가 끝났다. 그사이 그 연결을 다시 맺기 시작했거나 끊었으면(`generation`이 다르다) 결과를
+    /// 버린다(세션을 버리면 연결을 닫는다).
     fn on_connected(
         &mut self,
+        generation: u64,
         result: Result<Opened, ConnectError>,
         request: ConnectRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.connecting = None;
+        let key = request.key;
+        let Some(live) = self
+            .live_mut(key)
+            .filter(|live| live.generation == generation)
+        else {
+            return;
+        };
+        live.connecting = None;
         let unknown_host = match &result {
-            Err(ConnectError::Ssh(SshFailure::UnknownHostKey(key))) => Some(HostKey::clone(key)),
+            Err(ConnectError::Ssh(SshFailure::UnknownHostKey(host))) => Some(HostKey::clone(host)),
             _ => None,
         };
-        let (status, active) = match result {
+        // 연결하는 사이 다른 대화상자가 떴으면 그 위에 호스트 키 창을 띄우지 않고 실패로 둔다(29-5).
+        let blocked = unknown_host.is_some() && window.has_active_dialog(cx);
+        let (status, catalog) = match result {
             Ok(Opened {
                 session,
                 mut events,
@@ -1381,15 +1631,14 @@ impl MainView {
             }) => {
                 let (transport, access) = (session.transport(), session.access());
                 let dialect = session.dialect();
-                self.connects += 1;
-                let connection = self.connects;
-                self.session = Some(session);
-                self.catalog = Some(cx.new(|cx| CatalogModel::new(catalog, dialect, cx)));
-                self.events = Some(cx.spawn_in(window, async move |this, cx| {
+                let model = cx.new(|cx| CatalogModel::new(catalog, dialect, cx));
+                live.session = Some(session);
+                live.catalog = Some(model.clone());
+                live.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = events.recv().await {
                         if this
                             .update_in(cx, |view, window, cx| {
-                                view.on_session_event(event, window, cx);
+                                view.on_session_event(key, event, window, cx);
                             })
                             .is_err()
                         {
@@ -1397,27 +1646,25 @@ impl MainView {
                         }
                     }
                     // 세션 작업이 끝나 이벤트 채널이 닫혔다. 화면이 세션을 버렸으면 이 작업도 이미 멈췄다.
-                    this.update(cx, |view, cx| view.on_session_ended(connection, cx))
+                    this.update(cx, |view, cx| view.on_session_ended(key, generation, cx))
                         .ok();
                 }));
-                if let Some((sql, mode)) = self.probe_query.take() {
-                    // 측정 쿼리는 나누지 않고 한 문장으로 보낸다.
-                    let whole = std::iter::once(0..sql.len()).collect();
-                    let tab = self.workspace.read(cx).active_key();
-                    self.run(tab, sql, whole, mode, cx);
-                }
-                (
-                    ConnectionStatus::Connected {
-                        name: request.label.name.clone(),
-                        transport,
-                        access,
-                        tag: request.label.tag,
-                        path: request.path(),
-                        transaction: TransactionStatus::Idle,
-                    },
-                    request.active,
-                )
+                let status = ConnectionStatus::Connected {
+                    name: request.label.name.clone(),
+                    transport,
+                    access,
+                    tag: request.label.tag,
+                    path: request.path(),
+                    transaction: TransactionStatus::Idle,
+                };
+                (status, Some(model))
             }
+            Err(_) if blocked => (
+                ConnectionStatus::Failed {
+                    message: HOST_KEY_BLOCKED_TEXT.to_owned(),
+                },
+                None,
+            ),
             Err(err) => (
                 ConnectionStatus::Failed {
                     message: connect_error_text(&err),
@@ -1425,28 +1672,77 @@ impl MainView {
                 None,
             ),
         };
-        let catalog = self.catalog.clone();
-        self.workspace.update(cx, |workspace, cx| {
-            workspace.set_catalog(catalog.clone(), window, cx);
-        });
-        self.panel.update(cx, |panel, cx| {
-            panel.set_status(status, active, cx);
-            panel.set_catalog(catalog, cx);
-        });
-        if let Some(key) = unknown_host {
-            Self::ask_host_key(key, request, window, cx);
+        let connected = catalog.is_some();
+        if let Some(catalog) = &catalog {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.set_catalog(key, catalog, window, cx);
+            });
         }
+        self.panel.update(cx, |panel, cx| {
+            panel.set_status(key, status, cx);
+            panel.set_catalog(key, catalog, cx);
+        });
+        if connected
+            && key == LiveKey::Probe(0)
+            && let (Some(tab), Some((sql, mode))) = (request.tab, self.probe_query.take())
+        {
+            // 측정 쿼리는 나누지 않고 한 문장으로 보낸다.
+            let whole = std::iter::once(0..sql.len()).collect();
+            self.run(tab, sql, whole, mode, cx);
+        }
+        if let Some(host) = unknown_host.filter(|_| !blocked) {
+            Self::ask_host_key(host, request, window, cx);
+        }
+    }
+
+    /// 묻는 창을 띄울 수 없어(다른 대화상자가 떠 있다) 연결 요청을 멈췄다(18-14). 그 연결이 열려 있으면(다시
+    /// 연결 요청) 세션은 그대로 두고 요청한 탭의 알림 줄에 알린다. 아니면 그 연결을 `message`로 실패시키고 요청한
+    /// 탭이 그 연결을 쓰게 해 아래 상태 줄에 보인다.
+    fn request_blocked(
+        &mut self,
+        request: &ConnectRequest,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.key;
+        if self.live(key).is_some_and(LiveConnection::is_open) {
+            if let Some(results) = request.tab.and_then(|tab| self.results_of(tab, cx)) {
+                let message = message.to_owned();
+                results.update(cx, |results, cx| results.set_notice(message, cx));
+            }
+            return;
+        }
+        if self.live(key).is_none() {
+            self.connects += 1;
+            self.lives.push(LiveConnection::new(
+                key,
+                request.label.clone(),
+                self.connects,
+            ));
+        }
+        let status = ConnectionStatus::Failed {
+            message: message.to_owned(),
+        };
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(key, status, cx));
+        if let Some(tab) = request.tab {
+            self.attach_tab(tab, Some(key), window, cx);
+        }
+        self.sync_tabs(cx);
     }
 
     fn on_session_event(
         &mut self,
+        key: LiveKey,
         event: SessionEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let (SessionEvent::Statement { run, index, .. }, Some(last)) =
-            (&event, self.last_run.as_mut())
-            && last.run == *run
+        if let (SessionEvent::Statement { run, index, .. }, Some(last)) = (
+            &event,
+            self.live_mut(key).and_then(|live| live.last_run.as_mut()),
+        ) && last.run == *run
         {
             last.current = *index;
         }
@@ -1457,15 +1753,10 @@ impl MainView {
                 ..
             }
         );
-        if let SessionEvent::Failed {
-            run,
-            error: QueryError::Server(server),
-        } = &event
-        {
-            self.move_cursor_to_error(*run, server.position, window, cx);
-        }
         // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다. 이벤트는 그 실행을
-        // 들고 있는 탭의 결과 패널로 간다. 그 탭이 닫혔으면 버린다.
+        // 들고 있는 탭의 결과 패널로 간다(실행 번호는 연결이 달라도 겹치지 않는다). 그 탭이 닫혔거나 그 실행을 놓았으면
+        // 버린다. 서버 에러 위치로 커서를 옮기는 것도 그 실행을 든 결과 패널이 있을 때만이다(탭이 다른 연결로 옮겨
+        // 갔으면 그 탭의 글은 이 실행의 글이 아니다).
         let run = event.run();
         let target = self
             .workspace
@@ -1474,28 +1765,40 @@ impl MainView {
             .find(|(_, results)| results.read(cx).state(cx).active_run() == Some(run))
             .map(|(_, results)| results.clone());
         if let Some(results) = target {
+            if let SessionEvent::Failed {
+                run,
+                error: QueryError::Server(server),
+            } = &event
+            {
+                self.move_cursor_to_error(key, *run, server.position, window, cx);
+            }
             results.update(cx, |results, cx| results.handle_event(event, window, cx));
         }
-        self.sync_transaction(cx);
+        self.sync_transaction(key, cx);
         if lost {
-            self.disconnect(ConnectionStatus::Disconnected, None, cx);
+            self.lose_session(key, ConnectionStatus::Disconnected, cx);
         }
     }
 
-    /// 세션 작업이 끝났다(패닉 포함). `connection`번째 연결을 아직 쥐고 있을 때만 연결을 버리고 실패로
-    /// 보인다. 화면이 먼저 버린 세션이면 할 일이 없다.
-    fn on_session_ended(&mut self, connection: u64, cx: &mut Context<Self>) {
-        if connection != self.connects || self.session.is_none() {
+    /// `key` 연결의 세션 작업이 끝났다(패닉 포함). `generation`번째 연결을 아직 쥐고 있을 때만 세션을 버리고
+    /// 실패로 보인다. 화면이 먼저 버린 세션이면 할 일이 없다.
+    fn on_session_ended(&mut self, key: LiveKey, generation: u64, cx: &mut Context<Self>) {
+        let current = self
+            .live(key)
+            .is_some_and(|live| live.generation == generation && live.session.is_some());
+        if !current {
             return;
         }
-        self.each_results(cx, |results, cx| {
-            results.session_failed(SESSION_ENDED_TEXT, cx);
-        });
-        self.disconnect(
+        for results in self.results_on(key, cx) {
+            results.update(cx, |results, cx| {
+                results.session_failed(SESSION_ENDED_TEXT, cx);
+            });
+        }
+        self.lose_session(
+            key,
             ConnectionStatus::Failed {
                 message: SESSION_ENDED_TEXT.to_owned(),
             },
-            None,
             cx,
         );
     }
@@ -1503,12 +1806,13 @@ impl MainView {
     /// 서버 에러 위치로 에디터 커서를 옮긴다. 그 실행의 SQL로 위치를 센다.
     fn move_cursor_to_error(
         &mut self,
+        key: LiveKey,
         run: RunId,
         position: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(last) = self.last_run.as_ref() else {
+        let Some(last) = self.live(key).and_then(|live| live.last_run.as_ref()) else {
             return;
         };
         if last.run != run {
@@ -1530,25 +1834,73 @@ impl MainView {
         }
     }
 
-    /// 지금 연결을 버리고 연결 상태를 `status`로 바꾼다. `active`는 그 상태의 저장된 연결이다.
-    fn disconnect(
-        &mut self,
-        status: ConnectionStatus,
-        active: Option<ConnectionId>,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending = None;
-        self.connecting = None;
-        self.events = None;
-        self.session = None;
-        self.workspace.update(cx, SqlWorkspace::clear_catalog);
-        self.catalog = None;
+    /// `key` 연결의 세션과 트리, 진행 중인 연결 시도를 버린다. 연결 행은 남는다(상태는 부르는 쪽이 정한다). 그
+    /// 연결을 쓰는 탭의 결과 패널은 세션을 놓는다(실행 중에 머물지 않는다).
+    fn drop_session(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut(key) else {
+            return;
+        };
+        live.connecting = None;
+        live.events = None;
+        live.session = None;
+        live.catalog = None;
+        self.workspace
+            .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
-        self.each_results(cx, ResultPanel::detach_session);
-        self.panel.update(cx, |panel, cx| {
-            panel.set_catalog(None, cx);
-            panel.set_status(status, active, cx);
-        });
+        for results in self.results_on(key, cx) {
+            results.update(cx, ResultPanel::detach_session);
+        }
+        self.panel
+            .update(cx, |panel, cx| panel.set_catalog(key, None, cx));
+    }
+
+    /// `key` 연결의 세션을 잃었다(연결 끊김, 세션 종료, 호스트 키 저장 실패). 세션을 버리고 상태를 `status`로
+    /// 바꾼다. 그 연결을 쓰던 탭은 계속 그 연결을 가리킨다(다시 연결하면 그대로 쓴다).
+    fn lose_session(&mut self, key: LiveKey, status: ConnectionStatus, cx: &mut Context<Self>) {
+        if self.live(key).is_none() {
+            return;
+        }
+        self.drop_session(key, cx);
+        self.panel
+            .update(cx, |panel, cx| panel.set_status(key, status, cx));
+    }
+
+    /// `key` 연결을 끊고 목록에서 뺀다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없어진다. 그 연결을 기다리던
+    /// 연결 요청(비밀값 읽기, 호스트 키 저장)도 버린다. 다른 연결의 요청은 그대로다(18-13).
+    fn remove_live(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        self.pending.remove(&key);
+        if self.live(key).is_none() {
+            return;
+        }
+        self.drop_session(key, cx);
+        self.lives.retain(|live| live.key != key);
+        self.workspace
+            .update(cx, |workspace, cx| workspace.forget_connection(key, cx));
+        self.panel.update(cx, |panel, cx| panel.remove(key, cx));
+        self.sync_tabs(cx);
+    }
+
+    /// 에디터 위 줄 연결 선택 상자의 문구와 고를 것: 고른 탭의 연결 이름(없으면 "연결 없음")과, "연결 없음"과
+    /// 열린 연결들(연결됨, 연결 중).
+    fn connection_choices(&self, cx: &App) -> ConnectionChoices {
+        let current = self.workspace.read(cx).active_connection();
+        let label = current.and_then(|key| self.live(key)).map_or_else(
+            || NO_CONNECTION_TEXT.to_owned(),
+            |live| live.label.name.clone(),
+        );
+        let choices = std::iter::once((None, NO_CONNECTION_TEXT.to_owned()))
+            .chain(
+                self.lives
+                    .iter()
+                    .filter(|live| live.is_open())
+                    .map(|live| (Some(live.key), live.label.name.clone())),
+            )
+            .collect();
+        ConnectionChoices {
+            label,
+            current,
+            choices,
+        }
     }
 }
 
@@ -1567,16 +1919,18 @@ impl Render for MainView {
             workspace.active_editor().clone(),
             workspace.active_results().clone(),
         );
-        // 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
-        let band = match self.panel.read(cx).status() {
-            ConnectionStatus::Connected {
+        let (tab, shown) = (workspace.active_key(), workspace.active_connection());
+        // 고른 탭이 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
+        let band = match shown.and_then(|key| self.panel.read(cx).status_of(key)) {
+            Some(ConnectionStatus::Connected {
                 name,
                 access,
                 tag: ConnectionTag::Production,
                 ..
-            } => Some(production_band_text(name, *access)),
+            }) => Some(production_band_text(name, *access)),
             _ => None,
         };
+        let connection = self.connection_choices(cx);
         let theme = cx.theme();
         let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
@@ -1603,7 +1957,16 @@ impl Render for MainView {
                 )
             })
             .child(self.render_tab_bar(cx))
-            .child(Self::render_file_bar(file, file_error, danger, cx))
+            .child(Self::render_file_bar(
+                FileBar {
+                    file,
+                    file_error,
+                    tab,
+                    connection,
+                },
+                danger,
+                cx,
+            ))
             .child(div().h(relative(0.35)).child(editor))
             .child(div().flex_1().min_h_0().child(results));
         // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
@@ -1631,14 +1994,65 @@ impl Render for MainView {
     }
 }
 
+/// 에디터 위 줄에 보일 것.
+struct FileBar {
+    /// 고른 탭의 이름(바뀐 파일은 ●).
+    file: String,
+    /// 마지막 열기·저장 실패.
+    file_error: Option<String>,
+    tab: TabKey,
+    connection: ConnectionChoices,
+}
+
+/// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
+struct ConnectionChoices {
+    /// 상자에 보일 문구: 고른 탭의 연결 이름, 없으면 `연결 없음`.
+    label: String,
+    /// 고른 탭의 연결.
+    current: Option<LiveKey>,
+    /// 고를 것: `연결 없음`과 열린 연결들(연결됨, 연결 중).
+    choices: Vec<(Option<LiveKey>, String)>,
+}
+
 impl MainView {
-    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 파일 버튼.
+    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 파일 버튼.
     fn render_file_bar(
-        file: String,
-        file_error: Option<String>,
+        bar: FileBar,
         danger: gpui_kit::Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let FileBar {
+            file,
+            file_error,
+            tab,
+            connection:
+                ConnectionChoices {
+                    label,
+                    current,
+                    choices,
+                },
+        } = bar;
+        let view = cx.entity().downgrade();
+        let choices = Rc::new(choices);
+        let selector = Button::new("tab-connection")
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip("이 탭이 쓰는 연결")
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, (key, name)| {
+                    let (key, view) = (*key, view.clone());
+                    menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(key == current)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| {
+                                    view.choose_tab_connection(tab, key, window, cx);
+                                })
+                                .ok();
+                            }),
+                    )
+                })
+            });
         h_flex()
             .flex_none()
             .px_2()
@@ -1650,6 +2064,7 @@ impl MainView {
                 bar.child(Label::new(text).id("editor-file-error").text_color(danger))
             })
             .child(div().flex_1())
+            .child(selector)
             .child(Button::new("file-new").label("새로").on_click(cx.listener(
                 |view, _, window, cx| {
                     view.new_sql(&NewSql, window, cx);
@@ -1762,6 +2177,7 @@ mod tests {
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::fake_tunnel::FakeOpener;
+    use crate::live::LiveKey;
     use crate::query_state::{CHUNK_ROWS, COMMIT_ROLLED_BACK_TEXT, QueryState, SESSION_ENDED_TEXT};
     use crate::result_panel::{
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
@@ -1770,6 +2186,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod file;
+    mod multi;
     mod ssh;
     mod ssh_form;
     mod switch;
@@ -1945,6 +2362,19 @@ mod tests {
     /// 연결 목록을 다 읽을 때까지 기다린다.
     fn wait_ready(cx: &mut TestAppContext, view: &Entity<MainView>) {
         settle(cx, |cx| store_state(cx, view) == StoreState::Ready);
+    }
+
+    /// 연결 목록·키체인·작업 공간 일을 하는 스레드를 붙잡는다. 돌려준 송신자로 보내면(또는 버리면) 놓는다.
+    /// 그동안 보낸 키체인 읽기는 기다린다.
+    fn hold_io(cx: &mut TestAppContext, view: &Entity<MainView>) -> std::sync::mpsc::Sender<()> {
+        let io = cx
+            .update(|cx| view.read(cx).workspace.read(cx).worker())
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(io.run(move || {
+            held.recv().ok();
+        }));
+        release
     }
 
     /// 보낸 파일·키체인 작업이 모두 끝날 때까지 기다린다.
@@ -2802,7 +3232,10 @@ mod tests {
         wait_shown(cx, handle, "risk-run");
 
         cx.update_window(handle, |_, window, cx| {
-            view.update(cx, |view, cx| view.connect_saved_now(other, window, cx));
+            view.update(cx, |view, cx| {
+                let tab = view.workspace.read(cx).active_key();
+                view.connect_saved_now(other, tab, window, cx);
+            });
         })
         .unwrap();
         settle(cx, |cx| {
@@ -3023,13 +3456,13 @@ mod tests {
         );
     }
 
+    /// 트랜잭션 안에서 같은 연결을 다시 연결하면(연결 버튼) 롤백될 트랜잭션을 묻는다.
     #[gpui_kit::test]
-    fn connect_in_transaction_asks_then_switches(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    fn reconnect_in_transaction_asks_then_reconnects(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
         run_sql(cx, handle, &view, "begin");
 
-        double_click(cx, handle, 1);
+        press_connect(cx, handle, 0);
         wait_shown(cx, handle, "losing-confirm");
         assert_eq!(
             shown(cx, handle, "losing-transaction").as_deref(),
@@ -3046,14 +3479,58 @@ mod tests {
         );
         click(cx, handle, "losing-keep");
         wait_gone(cx, handle, "losing-keep");
-        assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(status.ends_with(" · 트랜잭션 안"), "{status}");
 
-        double_click(cx, handle, 1);
+        let before = state.connects.load(Ordering::SeqCst);
+        press_connect(cx, handle, 0);
         wait_shown(cx, handle, "losing-confirm");
         click(cx, handle, "losing-confirm");
         settle(cx, |cx| {
+            state.connects.load(Ordering::SeqCst) > before
+                && connected_name(cx, &view).as_deref() == Some("로컬 PG")
+        });
+        let status = shown(cx, handle, "conn-status").unwrap_or_default();
+        assert!(!status.contains("트랜잭션"), "{status}");
+    }
+
+    /// 다른 연결로 연결해도 지금 연결은 남는다(#62). 트랜잭션도 그대로라 묻지 않는다. 고른 탭만 새 연결을 쓴다.
+    #[gpui_kit::test]
+    fn connecting_other_keeps_transaction(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        let local = profiles(cx, &view)[0].id;
+        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        run_sql(cx, handle, &view, "begin");
+
+        double_click(cx, handle, 1);
+        settle(cx, |cx| {
             connected_name(cx, &view).as_deref() == Some("원격 PG")
         });
+
+        assert!(!exists(cx, handle, "losing-confirm"));
+        let local_status = cx.update(|cx| {
+            view.read(cx)
+                .panel
+                .read(cx)
+                .status_of(LiveKey::Saved(local))
+                .cloned()
+        });
+        assert!(
+            matches!(
+                local_status,
+                Some(ConnectionStatus::Connected {
+                    transaction: TransactionStatus::InTransaction,
+                    ..
+                })
+            ),
+            "{local_status:?}"
+        );
+        // 아래 상태 줄은 원격 PG를 보이므로, 로컬 PG의 열린 트랜잭션은 그 연결 행에 보인다(#62 최종 검토).
+        assert_eq!(
+            shown(cx, handle, ("conn-tx", 0usize)).as_deref(),
+            Some("트랜잭션 안")
+        );
+        assert!(!exists(cx, handle, ("conn-tx", 1usize)));
     }
 
     #[gpui_kit::test]
@@ -3074,11 +3551,10 @@ mod tests {
     #[gpui_kit::test]
     fn running_write_in_transaction_shows_both_lines(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
         run_sql(cx, handle, &view, "begin");
         start_write_sleep(cx, handle, &view, &state);
 
-        double_click(cx, handle, 1);
+        press_connect(cx, handle, 0);
         wait_shown(cx, handle, "losing-confirm");
         assert_eq!(
             shown(cx, handle, "running-preview").as_deref(),
@@ -3098,11 +3574,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn enter_does_not_confirm_transaction(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+        let (handle, view, state, _fx) = connected(cx);
         run_sql(cx, handle, &view, "begin");
+        let before = state.connects.load(Ordering::SeqCst);
 
-        double_click(cx, handle, 1);
+        press_connect(cx, handle, 0);
         wait_shown(cx, handle, "losing-confirm");
         press(cx, handle, "enter");
         for _ in 0..5 {
@@ -3112,6 +3588,7 @@ mod tests {
 
         assert!(exists(cx, handle, "losing-confirm"));
         assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+        assert_eq!(state.connects.load(Ordering::SeqCst), before);
     }
 
     #[gpui_kit::test]
@@ -5750,11 +6227,12 @@ mod tests {
         }
     }
 
-    /// 키체인 읽기를 기다리는 동안 다른 연결을 누르면 나중 것만 연결한다.
+    /// 키체인 읽기를 기다리는 동안 다른 연결을 누르면 둘 다 연결하고(연결 요청은 연결마다다, 18-13), 고른
+    /// 탭은 나중에 누른 연결을 쓴다(읽기는 누른 차례로 끝난다).
     #[gpui_kit::test]
     fn later_connect_request_wins(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = open_main_view(cx);
-        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        let a = save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
         let b = save_profile(cx, &view, "B", PasswordStorage::Keychain, Some("pw-b"));
 
         cx.update_window(handle, |_, window, cx| {
@@ -5762,7 +6240,19 @@ mod tests {
             window.double_click(("conn-item", 1usize), cx);
         })
         .unwrap();
-        wait_connected(cx, &view);
+        settle(cx, |cx| {
+            connected_name(cx, &view).as_deref() == Some("B")
+                && matches!(
+                    cx.update(|cx| {
+                        view.read(cx)
+                            .panel
+                            .read(cx)
+                            .status_of(LiveKey::Saved(a))
+                            .cloned()
+                    }),
+                    Some(ConnectionStatus::Connected { .. })
+                )
+        });
         let_settle(cx);
 
         assert_eq!(
@@ -5780,8 +6270,8 @@ mod tests {
             cx.update(|cx| view.read(cx).panel.read(cx).active()),
             Some(b)
         );
-        // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
-        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 2);
+        // 연결마다 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 4);
     }
 
     /// 이미 연결된 항목을 두 번 클릭해도 다시 연결하지 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지
@@ -5811,13 +6301,22 @@ mod tests {
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
-    /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 누르면 앞 요청은 버린다. 묻는 동안 앞 연결이
-    /// 뒤에서 연결되면 상태 표시와 실제 세션이 어긋난다.
+    /// 키체인 읽기를 기다리는 동안 "연결할 때 묻기" 연결을 눌러도 앞 요청은 버리지 않는다(연결 요청은
+    /// 연결마다다, 18-13). 앞 연결은 묻는 동안 제 연결로 맺어지고, 답하면 고른 탭은 뒤 연결을 쓴다.
     #[gpui_kit::test]
-    fn prompt_request_drops_pending_keychain_read(cx: &mut TestAppContext) {
+    fn prompt_request_keeps_other_pending_request(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = open_main_view(cx);
-        save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
+        let a = save_profile(cx, &view, "A", PasswordStorage::Keychain, Some("pw-a"));
         save_profile(cx, &view, "B", PasswordStorage::Ask, None);
+        let status_of_a = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .panel
+                    .read(cx)
+                    .status_of(LiveKey::Saved(a))
+                    .cloned()
+            })
+        };
 
         cx.update_window(handle, |_, window, cx| {
             window.double_click(("conn-item", 0usize), cx);
@@ -5825,12 +6324,18 @@ mod tests {
         })
         .unwrap();
         wait_prompt(cx, handle);
-        let_settle(cx);
-
-        assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
-        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+        settle(cx, |cx| {
+            matches!(status_of_a(cx), Some(ConnectionStatus::Connected { .. }))
+        });
+        assert!(exists(cx, handle, "conn-prompt-connect"));
         answer_prompt(cx, handle, &view, "pw-b");
-        wait_connected(cx, &view);
+        settle(cx, |cx| connected_name(cx, &view).as_deref() == Some("B"));
+
+        assert!(matches!(
+            status_of_a(cx),
+            Some(ConnectionStatus::Connected { .. })
+        ));
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 4);
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Connected {
@@ -5850,7 +6355,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let probes = Probes {
-            connect: Some(ConnectionConfig {
+            connect: vec![ConnectionConfig {
                 target: Target::Network(NetworkTarget {
                     host: "localhost".into(),
                     port: 5432,
@@ -5861,7 +6366,8 @@ mod tests {
                     route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
-            }),
+                purpose: dadb_core::ConnectionPurpose::Editor,
+            }],
             ..Probes::default()
         };
 
@@ -5885,8 +6391,13 @@ mod tests {
         assert!(!fx.dir.path().join(CONNECTIONS_FILE).exists());
     }
 
+    /// 고른 탭이 쓰는 연결의 트리 모델.
     fn catalog(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<Entity<CatalogModel>> {
-        cx.update(|cx| view.read(cx).catalog.clone())
+        cx.update(|cx| {
+            let view = view.read(cx);
+            let key = view.workspace.read(cx).active_connection()?;
+            view.live(key)?.catalog.clone()
+        })
     }
 
     /// 트리 모델의 스키마 이름. 스키마 목록을 다 불러왔을 때만 `Some`이다.
@@ -6372,7 +6883,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let fx = Fixture::new();
         let probes = Probes {
-            connect: Some(ConnectionConfig {
+            connect: vec![ConnectionConfig {
                 target: Target::Network(NetworkTarget {
                     host: "localhost".into(),
                     port: 5432,
@@ -6383,7 +6894,8 @@ mod tests {
                     route: Route::Direct,
                 }),
                 access: AccessMode::ReadWrite,
-            }),
+                purpose: dadb_core::ConnectionPurpose::Editor,
+            }],
             expand: Some("public".into()),
             ..Probes::default()
         };
@@ -6399,6 +6911,63 @@ mod tests {
         });
         let users = tree_node(cx, &view, &["public", "users"]);
         assert_eq!(wait_row(cx, handle, users), "users");
+    }
+
+    /// 측정 모드 연결을 여러 개 주면 대상마다 연결한다(#62). 첫 연결은 처음 탭이 쓰고 나머지는 열기만 한다.
+    #[gpui_kit::test]
+    fn probe_mode_opens_every_target(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let target = |database: &str| ConnectionConfig {
+            target: Target::Network(NetworkTarget {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                password: Password::new("probe-pw"),
+                database: database.into(),
+                tls: TlsMode::Disable,
+                route: Route::Direct,
+            }),
+            access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
+        };
+        let probes = Probes {
+            connect: vec![target("first"), target("second"), target("third")],
+            ..Probes::default()
+        };
+
+        let (handle, view, state) = open_with(cx, &fx, probes);
+        let status_of = |cx: &mut TestAppContext, index| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .panel
+                    .read(cx)
+                    .status_of(LiveKey::Probe(index))
+                    .cloned()
+            })
+        };
+        settle(cx, |cx| {
+            (0..3).all(|index| {
+                matches!(
+                    status_of(cx, index),
+                    Some(ConnectionStatus::Connected { .. })
+                )
+            })
+        });
+
+        assert_eq!(
+            connected_name(cx, &view).as_deref(),
+            Some("postgres@localhost:5432/first")
+        );
+        assert!(exists(cx, handle, "conn-probe"));
+        assert!(exists(cx, handle, ("conn-probe", 2usize)));
+        assert_eq!(
+            shown(cx, handle, ("conn-probe-target", 2usize)).as_deref(),
+            Some("postgres@localhost:5432/third")
+        );
+        // 연결마다 에디터 연결과 트리 연결을 맺는다.
+        settle(cx, |_| state.connects.load(Ordering::SeqCst) == 6);
     }
 
     /// 측정용: 관계 1만 개를 펼친 패널을 휠로 끝까지 내리며 그린 프레임의 시간. 헤드리스라 그리기(GPU)는
@@ -6715,7 +7284,8 @@ mod tests {
         let (handle, view, state, _fx) = connected(cx);
         wait_tree(cx, handle, &view);
 
-        menu_item(cx, handle, ("conn-item", 0usize), 3);
+        // 연결, 편집, 삭제, 끊기, 새로고침
+        menu_item(cx, handle, ("conn-item", 0usize), 4);
         settle(cx, |_| calls(&state, "schemas") == 2);
 
         menu_item(cx, handle, ("conn-item", 0usize), 1);

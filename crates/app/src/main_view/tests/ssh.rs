@@ -13,14 +13,14 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::switch::{SCRIPT_CUT_TEXT, run_script_until_second};
 use super::{
-    Fixture, click, connect_with, connection_status, double_click, exists, let_settle,
-    open_main_view, press, profiles, run_sql, settle, shown, status_line, wait_connected,
-    wait_gone, wait_prompt, wait_ready, wait_saved, wait_shown,
+    Fixture, click, connect_with, connection_status, double_click, exists, hold_io, let_settle,
+    open_form, open_main_view, press, profiles, run_sql, settle, shown, status_line,
+    wait_connected, wait_gone, wait_prompt, wait_ready, wait_saved, wait_shown,
 };
 use crate::connection_panel::{ConnectionStatus, status_text};
 use crate::fake_driver::FakeState;
 use crate::fake_tunnel::{FakeOpener, fake_host_key};
-use crate::main_view::MainView;
+use crate::main_view::{HOST_KEY_BLOCKED_TEXT, MainView};
 use crate::tunnel::ConnectPath;
 
 const DB_PASSWORD: &str = "db-pw";
@@ -274,6 +274,28 @@ fn unknown_host_key_asks_then_reconnects(cx: &mut TestAppContext) {
     let configs = setup.opener().configs.lock().unwrap();
     assert_eq!(configs.len(), 2);
     assert!(matches!(&configs[1].auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET));
+}
+
+/// 연결하는 사이 다른 대화상자가 떴으면 그 위에 호스트 키 창을 띄우지 않고 연결을 실패로 둔다(29-5).
+#[gpui_kit::test]
+fn host_key_is_not_asked_over_another_dialog(cx: &mut TestAppContext) {
+    let setup = setup(cx);
+    save_default(cx, &setup);
+    setup
+        .opener()
+        .fail_with(SshFailure::UnknownHostKey(Box::new(fake_host_key())));
+    let release = hold_io(cx, &setup.view);
+    double_click(cx, setup.handle, 0);
+    let_settle(cx);
+    open_form(cx, setup.handle, &setup.view, "conn-new");
+    release.send(()).unwrap();
+
+    let message = failed_message(cx, &setup);
+
+    assert_eq!(message, format!("연결 실패: {HOST_KEY_BLOCKED_TEXT}"));
+    assert!(!exists(cx, setup.handle, "host-key-trust"));
+    assert!(exists(cx, setup.handle, "conn-form-save"));
+    assert_eq!(setup.known_hosts(), None);
 }
 
 /// 처음 보는 SSH 서버를 믿으면 연결을 다시 시작한다. 그래도 연결을 바꾸며 남긴 알림(여러 문장 실행이 멈춘

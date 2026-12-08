@@ -74,6 +74,30 @@ pub struct ConnectionConfig {
     pub target: Target,
     /// 쓰기를 허용하는지.
     pub access: AccessMode,
+    /// 이 연결을 무엇에 쓰는지. 드라이버는 서버에 알리는 앱 이름을 이것으로 고른다(지원하는 DB만).
+    pub purpose: ConnectionPurpose,
+}
+
+/// 연결의 용도. 앱은 연결마다 에디터 연결과 스키마 트리 전용 연결을 맺는다. 서버의 연결 목록에서 둘을 가리려고
+/// 앱 이름을 다르게 알린다([`ConnectionPurpose::application_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionPurpose {
+    /// SQL을 실행하는 연결.
+    #[default]
+    Editor,
+    /// 스키마 트리를 읽는 연결.
+    Catalog,
+}
+
+impl ConnectionPurpose {
+    /// 서버에 알리는 앱 이름. PostgreSQL `application_name`, MySQL 연결 속성 `program_name`에 쓴다.
+    #[must_use]
+    pub fn application_name(self) -> &'static str {
+        match self {
+            Self::Editor => "DA-DB",
+            Self::Catalog => "DA-DB tree",
+        }
+    }
 }
 
 /// 연결 대상의 두 모양. 드라이버는 자기 모양([`TargetForm`](crate::TargetForm))이 아닌 대상을 받으면
@@ -163,6 +187,7 @@ mod tests {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: crate::ConnectionPurpose::Editor,
         }
     }
 

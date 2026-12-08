@@ -45,7 +45,7 @@ impl MySqlCancelHandle {
         let unreachable =
             |err: Box<dyn std::error::Error + Send + Sync>| CancelError::Unreachable(err);
         let stream = self.route.open().await.map_err(unreachable)?;
-        let mut killer = handshake(stream, &self.config)
+        let mut killer = handshake(stream, &self.config, crate::PROGRAM_NAME)
             .await
             .map_err(|err| unreachable(Box::new(err)))?;
         let sql = format!("KILL QUERY {}", self.connection_id);

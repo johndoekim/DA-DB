@@ -24,8 +24,8 @@ pub use complete::{
     suggest_alias,
 };
 pub use connection::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target, TargetKind,
-    TlsMode,
+    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,
+    Target, TargetKind, TlsMode,
 };
 pub use driver::{
     CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,

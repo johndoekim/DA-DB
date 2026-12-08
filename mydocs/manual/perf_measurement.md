@@ -107,7 +107,15 @@ pwsh scripts/measure_memory.ps1                       # 연결하지 않은 상�
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 ```
 
-판정은 연결한 상태로 한다(로드맵 합격 기준: PostgreSQL에 연결하고 결과가 없는 상태). 값을 읽은 뒤 `-Container`의 `pg_stat_activity`에 앱 연결(`application_name='DA-DB'`)이 둘(에디터 연결과 스키마 트리 연결, #24) 있는지 확인하고, 아니면 그 회는 무효다. 연결하지 않은 값도 함께 기록한다.
+판정은 연결한 상태로 한다(로드맵 합격 기준: PostgreSQL에 연결하고 결과가 없는 상태). 값을 읽은 뒤 `-Container`의 `pg_stat_activity`에 앱 연결이 둘(에디터 연결 `application_name='DA-DB'`와 스키마 트리 연결 `'DA-DB tree'`, #24·#62) 있는지 확인하고, 아니면 그 회는 무효다. 연결하지 않은 값도 함께 기록한다.
+
+**연결 여러 개**(#62): `-Connect`에 `;`로 여러 대상을 주면 대상마다 연결한다(`DADB_PROBE_CONNECT`). 같은 대상을 되풀이해도 된다(측정 모드 연결은 대상마다 따로 연다). 대상은 모두 `-Container`의 서버여야 하고, 앱 연결이 대상마다 둘인지 센다. 연결 수에 따른 증가량을 기록할 때 쓴다(#62: 연결 1·3·5개에 106.2·107.1·108.0 MB, 연결마다 약 0.45 MB).
+
+```powershell
+pwsh scripts/measure_memory.ps1 -Connect 'postgres@localhost:55432/postgres;postgres@localhost:55432/postgres;postgres@localhost:55432/postgres' -Password <테스트 비밀번호> -Container dadb-measure
+```
+
+**저장된 연결 100개**(#62, 18-3·18-6): `-Seed scripts/fixtures/connections100_seed`로 연결 목록에 연결 100개를 넣고 콜드 스타트(`measure_startup.ps1 -Seed`도 같다)와 대기 메모리를 잰다.
 
 **큰 스키마를 펼친 상태**(#24): 스키마 트리가 큰 스키마에서도 대기 메모리 목표를 지키는지 잰다. 측정 DB에 큰 스키마를 한 번 만들고, `-Expand`로 그 스키마를 펼친 채 잰다. 앱은 연결한 뒤 스키마 목록을 불러오면 `DADB_PROBE_EXPAND`의 스키마를 펼친다.
 

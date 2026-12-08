@@ -904,6 +904,7 @@ mod tests {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         }
     }
 

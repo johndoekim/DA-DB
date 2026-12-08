@@ -5,7 +5,7 @@
 
 use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Route, Target, TlsMode};
 
-/// 연결 대상 `사용자@호스트:포트/DB`.
+/// 연결 대상 `사용자@호스트:포트/DB`. `;`로 여러 대상을 주면 대상마다 연결한다(#62, 비밀번호는 같다).
 pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
 /// 연결 비밀번호.
 pub const PROBE_PASSWORD_ENV: &str = "DADB_PROBE_PASSWORD";
@@ -39,7 +39,20 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
             route: Route::Direct,
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     })
+}
+
+/// `;`로 나눈 여러 대상을 읽는다. 빈 칸은 건너뛴다. 하나라도 모양이 맞지 않거나 대상이 없으면 `None`이다(측정 모드
+/// 연결을 하지 않는다).
+pub fn parse_probe_targets(text: &str, password: &str) -> Option<Vec<ConnectionConfig>> {
+    let targets: Option<Vec<ConnectionConfig>> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .map(|target| parse_probe_target(target, password))
+        .collect();
+    targets.filter(|targets| !targets.is_empty())
 }
 
 /// TLS 모드를 읽는다. 값은 연결 파일과 같다(`disable`, `prefer`, `require`, `verify-full`). 없으면
@@ -60,7 +73,7 @@ pub fn parse_probe_tls(text: Option<&str>) -> Option<TlsMode> {
 mod tests {
     use dadb_core::{Target, TlsMode};
 
-    use super::{parse_probe_expand, parse_probe_target, parse_probe_tls};
+    use super::{parse_probe_expand, parse_probe_target, parse_probe_targets, parse_probe_tls};
 
     #[test]
     fn probe_expand_reads_schema_name() {
@@ -97,6 +110,23 @@ mod tests {
             ("postgres", "localhost", 55432, "postgres")
         );
         assert_eq!(config.password.expose(), "pw");
+    }
+
+    #[test]
+    fn parse_probe_targets_splits_on_semicolons() {
+        let configs =
+            parse_probe_targets("a@h:1/d; b@h:2/e;;", "pw").expect("대상 둘을 읽어야 한다");
+        let users: Vec<String> = configs
+            .iter()
+            .map(|config| match &config.target {
+                Target::Network(network) => network.user.clone(),
+                Target::File(_) => panic!("네트워크 대상이어야 한다"),
+            })
+            .collect();
+
+        assert_eq!(users, ["a", "b"]);
+        assert!(parse_probe_targets("a@h:1/d;bad", "pw").is_none());
+        assert!(parse_probe_targets(" ; ", "pw").is_none());
     }
 
     #[test]

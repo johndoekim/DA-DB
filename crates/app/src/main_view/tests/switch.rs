@@ -1,6 +1,6 @@
-//! 연결을 바꿀 때의 결과 패널(#36): 새 연결을 시작하면 이전 연결의 결과를 비우고, 끊은 실행은 알림 줄에
-//! 남긴다. 연결 끊김의 에러와 연결하지 않고 끝난 길(비밀번호 묻기 취소, 잃는 작업 확인에서 돌아가기)은
-//! 결과를 그대로 둔다.
+//! 연결을 바꿀 때의 결과 패널(#36): 탭이 새 연결을 쓰기 시작하면(그 연결을 다시 맺거나, 탭이 다른 연결로
+//! 옮김, #62) 그 탭의 이전 결과를 비우고, 끊은 실행은 알림 줄에 남긴다. 연결 끊김의 에러와 연결하지 않고 끝난
+//! 길(비밀번호 묻기 취소, 잃는 작업 확인에서 돌아가기)은 결과를 그대로 둔다. 탭이 떠난 연결은 열린 채다.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -199,7 +199,8 @@ fn switch_mid_script_reports_progress(cx: &mut TestAppContext) {
     assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }
 
-/// 연결에 실패한 뒤 다시 연결해도 앞서 남긴 알림이 남는다. 두 번째 연결 시작에는 비울 것이 없다.
+/// 연결에 실패한 뒤 열려 있는 처음 연결로 탭을 되돌려도 앞서 남긴 알림이 남는다. 탭을 붙일 때(#62) 결과 패널은
+/// 이미 비어 있어 비울 것이 없다.
 #[gpui_kit::test]
 fn retry_after_failed_connect_keeps_notice(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = connected(cx);
@@ -221,9 +222,18 @@ fn retry_after_failed_connect_keeps_notice(cx: &mut TestAppContext) {
         Some(SCRIPT_CUT_TEXT)
     );
 
-    connect_item(cx, handle, &view, &state, 0);
+    // `로컬 PG`는 열린 채라 다시 연결하지 않고 탭만 그 연결을 쓴다(#62).
+    let before = state.connects.load(Ordering::SeqCst);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("conn-item", 0usize), cx);
+        window.click("conn-connect", cx);
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        connected_name(cx, &view).as_deref() == Some("로컬 PG")
+    });
 
-    assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+    assert_eq!(state.connects.load(Ordering::SeqCst), before);
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
         Some(SCRIPT_CUT_TEXT)

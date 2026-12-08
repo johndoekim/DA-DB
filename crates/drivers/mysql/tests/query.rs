@@ -27,6 +27,10 @@ async fn checks(server: Server) {
     dropped_chunk_read_keeps_connection_usable(conn).await;
     user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
+    // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
+    if !server.is_mariadb() {
+        program_name_follows_purpose(conn, &running).await;
+    }
 
     // 다른 연결이 이 세션을 끝내면 다음 실행은 연결 끊김이다.
     let id = match all_rows(conn, "SELECT CONNECTION_ID()").await.as_slice() {
@@ -44,6 +48,48 @@ async fn checks(server: Server) {
         .map(|_| ())
         .expect_err("실패해야 한다");
     assert!(matches!(err, QueryError::ConnectionLost(_)), "{err:?}");
+}
+
+/// 에디터 연결과 트리 연결은 연결 속성 `program_name`을 다르게 알린다.
+async fn program_name_follows_purpose(conn: &mut dyn Connection, running: &common::Running) {
+    async fn connection_id(conn: &mut dyn Connection) -> i64 {
+        match all_rows(conn, "SELECT CONNECTION_ID()").await.as_slice() {
+            [row] => match row.as_slice() {
+                [Value::Int(id)] => *id,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    let catalog_config = dadb_core::ConnectionConfig {
+        purpose: dadb_core::ConnectionPurpose::Catalog,
+        ..running.config().await
+    };
+    let mut catalog = connect(&catalog_config).await;
+    let ids = [
+        connection_id(conn).await,
+        connection_id(catalog.as_mut()).await,
+    ];
+    // 일반 사용자는 performance_schema를 읽지 못해 root로 본다.
+    let mut admin = connect(&running.root_config().await).await;
+    let names: Vec<Vec<Value>> = {
+        let mut names = Vec::new();
+        for id in ids {
+            let sql = format!(
+                "SELECT ATTR_VALUE FROM performance_schema.session_connect_attrs \
+                 WHERE PROCESSLIST_ID = {id} AND ATTR_NAME = 'program_name'"
+            );
+            names.extend(all_rows(admin.as_mut(), &sql).await);
+        }
+        names
+    };
+    assert_eq!(
+        names,
+        vec![
+            vec![Value::Text("DA-DB".into())],
+            vec![Value::Text("DA-DB tree".into())]
+        ]
+    );
 }
 
 async fn select_returns_rows(conn: &mut dyn Connection) {
@@ -279,6 +325,7 @@ async fn file_target_is_unsupported() {
             path: "app.db".into(),
         }),
         access: AccessMode::ReadWrite,
+        purpose: dadb_core::ConnectionPurpose::Editor,
     };
 
     let result = dadb_driver_mysql::MySqlDriver.connect(&config).await;

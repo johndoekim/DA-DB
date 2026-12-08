@@ -21,12 +21,14 @@ mod fake_result;
 mod fake_tunnel;
 mod host_key_dialog;
 mod io_worker;
+mod live;
 mod local_zone;
 mod main_view;
 mod panel_rows;
 mod probe_connect;
 mod probe_file;
 mod query_state;
+mod result_budget;
 mod result_panel;
 mod run_guard;
 mod runtime;
@@ -54,7 +56,7 @@ use crate::connection_store::CONFIG_DIR_ENV;
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
     PROBE_CONNECT_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_expand,
-    parse_probe_target, parse_probe_tls,
+    parse_probe_targets, parse_probe_tls,
 };
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 use crate::theme::{PROBE_THEME_ENV, parse_probe_theme};
@@ -83,15 +85,20 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
     let probes = Probes {
         startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
-        connect: std::env::var(PROBE_CONNECT_ENV).ok().and_then(|target| {
-            let password = std::env::var(PROBE_PASSWORD_ENV).unwrap_or_default();
-            let tls = parse_probe_tls(std::env::var(PROBE_TLS_ENV).ok().as_deref())?;
-            let mut config = parse_probe_target(&target, &password)?;
-            if let dadb_core::Target::Network(network) = &mut config.target {
-                network.tls = tls;
-            }
-            Some(config)
-        }),
+        connect: std::env::var(PROBE_CONNECT_ENV)
+            .ok()
+            .and_then(|targets| {
+                let password = std::env::var(PROBE_PASSWORD_ENV).unwrap_or_default();
+                let tls = parse_probe_tls(std::env::var(PROBE_TLS_ENV).ok().as_deref())?;
+                let mut configs = parse_probe_targets(&targets, &password)?;
+                for config in &mut configs {
+                    if let dadb_core::Target::Network(network) = &mut config.target {
+                        network.tls = tls.clone();
+                    }
+                }
+                Some(configs)
+            })
+            .unwrap_or_default(),
         expand: parse_probe_expand(std::env::var(PROBE_EXPAND_ENV).ok().as_deref()),
         cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
         theme: parse_probe_theme(std::env::var(PROBE_THEME_ENV).ok().as_deref()),

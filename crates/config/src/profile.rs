@@ -317,6 +317,7 @@ impl ConnectionProfile {
         ConnectionConfig {
             target,
             access: self.access,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         }
     }
 }
@@ -1091,6 +1092,7 @@ mod tests {
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
+            purpose: dadb_core::ConnectionPurpose::Editor,
         };
 
         let label = connection_label(&config);

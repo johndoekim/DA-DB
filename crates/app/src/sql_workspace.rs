@@ -8,6 +8,7 @@
 //! 있다가 처음 고를 때 에디터와 결과 패널을 만든다. 사용자가 고른 SQL 파일 열기·저장도 여기서 한다. 사용자
 //! 파일은 네트워크 드라이브처럼 막힐 수 있어 작업 공간·연결 목록·키체인과 다른 스레드에서 읽고 쓴다.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
+use crate::live::LiveKey;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
@@ -195,8 +197,8 @@ pub struct SqlWorkspace {
     reopening: Option<Reopening>,
     /// 이번 실행에서 마지막으로 열거나 저장한 폴더. 파일 없는 글의 저장 창이 여기서 열린다.
     last_dir: Option<PathBuf>,
-    /// 지금 연결의 스키마 트리. 새로 만드는 에디터에도 넣는다(자동완성).
-    catalog: Option<Entity<CatalogModel>>,
+    /// 열린 연결의 스키마 트리. 그 연결을 쓰는 탭의 에디터에 넣는다(자동완성). 새로 만드는 에디터에도 넣는다.
+    catalogs: HashMap<LiveKey, Entity<CatalogModel>>,
 }
 
 impl SqlWorkspace {
@@ -228,10 +230,10 @@ impl SqlWorkspace {
             restore_timeout: None,
             reopening: None,
             last_dir: None,
-            catalog: None,
+            catalogs: HashMap::new(),
         };
         let key = workspace.new_key();
-        let body = workspace.open_body(key, "", 0, window, cx);
+        let body = workspace.open_body(key, "", 0, None, window, cx);
         if let TabBody::Open { editor, .. } = &body {
             editor.update(cx, SqlEditor::lock);
         }
@@ -379,6 +381,30 @@ impl SqlWorkspace {
         self.tab(key).map(SqlTab::name)
     }
 
+    /// `key` 탭이 쓰는 연결.
+    pub fn connection_of(&self, key: TabKey) -> Option<LiveKey> {
+        self.tab(key).and_then(|tab| tab.connection)
+    }
+
+    /// 고른 탭이 쓰는 연결.
+    pub fn active_connection(&self) -> Option<LiveKey> {
+        self.active_tab().connection
+    }
+
+    /// 탭마다 쓰는 연결(탭 순서).
+    pub fn connections(&self) -> impl Iterator<Item = Option<LiveKey>> + '_ {
+        self.tabs.iter().map(|tab| tab.connection)
+    }
+
+    /// `connection`을 쓰는 탭들(탭 순서).
+    pub fn tabs_on(&self, connection: LiveKey) -> Vec<TabKey> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.connection == Some(connection))
+            .map(|tab| tab.key)
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
@@ -429,10 +455,13 @@ impl SqlWorkspace {
         }
         let key = self.new_key();
         let number = next_number(self.tabs.iter().filter_map(|tab| tab.number));
-        let body = self.open_body(key, "", 0, window, cx);
+        // 새 탭은 고른 탭의 연결을 이어받는다(#62).
+        let connection = self.active_connection();
+        let body = self.open_body(key, "", 0, connection, window, cx);
         let id = self.take_id();
-        self.tabs
-            .push(new_tab(key, id, Some(number), body, TabFile::default()));
+        let mut tab = new_tab(key, id, Some(number), body, TabFile::default());
+        tab.connection = connection;
+        self.tabs.push(tab);
         self.show(self.tabs.len() - 1, window, cx);
         self.changed(SaveWhen::Now, cx);
         key
@@ -506,11 +535,13 @@ impl SqlWorkspace {
         let closed = self.tabs.remove(index);
         self.removed.push(closed.id);
         if self.tabs.is_empty() {
+            // 마지막 탭 대신 남기는 빈 탭은 닫은 탭의 연결을 이어받는다.
             let key = self.new_key();
-            let body = self.open_body(key, "", 0, window, cx);
+            let body = self.open_body(key, "", 0, closed.connection, window, cx);
             let id = self.take_id();
-            self.tabs
-                .push(new_tab(key, id, Some(1), body, TabFile::default()));
+            let mut tab = new_tab(key, id, Some(1), body, TabFile::default());
+            tab.connection = closed.connection;
+            self.tabs.push(tab);
             self.show(0, window, cx);
         } else if active == key {
             self.show(index.min(self.tabs.len() - 1), window, cx);
@@ -532,32 +563,80 @@ impl SqlWorkspace {
         }
     }
 
-    /// 연결의 스키마 트리(자동완성)를 모든 에디터에 넣는다. 나중에 만드는 에디터에도 넣는다.
+    /// `connection`의 스키마 트리(자동완성)를 그 연결을 쓰는 탭의 에디터에 넣는다. 나중에 만드는 에디터에도
+    /// 넣는다. 세션을 버리면 [`Self::clear_catalog`]로 뺀다.
     pub fn set_catalog(
         &mut self,
-        catalog: Option<Entity<CatalogModel>>,
+        connection: LiveKey,
+        catalog: &Entity<CatalogModel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.catalogs.insert(connection, catalog.clone());
         for tab in &self.tabs {
+            if tab.connection != Some(connection) {
+                continue;
+            }
             if let Some(editor) = tab.editor() {
-                editor.update(cx, |editor, cx| match catalog.clone() {
-                    Some(catalog) => editor.set_catalog(catalog, window, cx),
-                    None => editor.clear_catalog(cx),
+                editor.update(cx, |editor, cx| {
+                    editor.set_catalog(catalog.clone(), window, cx);
                 });
             }
         }
-        self.catalog = catalog;
     }
 
-    /// 연결을 버렸다. 모든 에디터의 자동완성이 키워드만 낸다.
-    pub fn clear_catalog(&mut self, cx: &mut Context<Self>) {
+    /// `connection`의 세션을 버렸다. 그 연결을 쓰는 탭의 자동완성이 키워드만 낸다. 탭은 그 연결을 계속 쓴다.
+    pub fn clear_catalog(&mut self, connection: LiveKey, cx: &mut Context<Self>) {
+        self.catalogs.remove(&connection);
         for tab in &self.tabs {
+            if tab.connection != Some(connection) {
+                continue;
+            }
             if let Some(editor) = tab.editor() {
                 editor.update(cx, SqlEditor::clear_catalog);
             }
         }
-        self.catalog = None;
+    }
+
+    /// `tab`이 `connection`을 쓰게 한다. 에디터의 자동완성도 그 연결의 트리로 바꾼다. 결과 패널은 부르는 쪽이
+    /// 먼저 비운다.
+    pub fn set_connection(
+        &mut self,
+        tab: TabKey,
+        connection: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = connection.and_then(|key| self.catalogs.get(&key).cloned());
+        let Some(tab) = self.tab_mut(tab) else {
+            return;
+        };
+        if tab.connection == connection {
+            return;
+        }
+        tab.connection = connection;
+        if let Some(editor) = tab.editor() {
+            editor.update(cx, |editor, cx| match catalog {
+                Some(catalog) => editor.set_catalog(catalog, window, cx),
+                None => editor.clear_catalog(cx),
+            });
+        }
+        cx.notify();
+    }
+
+    /// `connection`을 버렸다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없고 자동완성이 키워드만 낸다.
+    pub fn forget_connection(&mut self, connection: LiveKey, cx: &mut Context<Self>) {
+        self.catalogs.remove(&connection);
+        for tab in &mut self.tabs {
+            if tab.connection != Some(connection) {
+                continue;
+            }
+            tab.connection = None;
+            if let Some(editor) = tab.editor() {
+                editor.update(cx, SqlEditor::clear_catalog);
+            }
+        }
+        cx.notify();
     }
 
     /// `index` 탭을 고르고(에디터가 없으면 만든다) 그 에디터에 포커스를 준다.
@@ -575,7 +654,7 @@ impl SqlWorkspace {
         if !matches!(self.tabs[index].body, TabBody::Waiting { .. }) {
             return;
         }
-        let key = self.tabs[index].key;
+        let (key, connection) = (self.tabs[index].key, self.tabs[index].connection);
         let placeholder = TabBody::Waiting {
             text: String::new(),
             cursor: 0,
@@ -589,7 +668,7 @@ impl SqlWorkspace {
         else {
             return;
         };
-        let body = self.open_body(key, &text, cursor, window, cx);
+        let body = self.open_body(key, &text, cursor, connection, window, cx);
         self.tabs[index].body = body;
         if reread {
             self.reread_file(index, text, window, cx);
@@ -688,22 +767,25 @@ impl SqlWorkspace {
         self.changed(SaveWhen::Later, cx);
     }
 
-    /// 탭 `key`의 에디터와 결과 패널을 만든다. 글은 되돌리기로 사라지지 않게 넣는다.
+    /// 탭 `key`의 에디터와 결과 패널을 만든다. 글은 되돌리기로 사라지지 않게 넣는다. 자동완성은 탭이 쓰는
+    /// `connection`의 트리를 쓴다.
     fn open_body(
         &mut self,
         key: TabKey,
         text: &str,
         cursor: usize,
+        connection: Option<LiveKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TabBody {
         let editor = cx.new(|cx| SqlEditor::new(window, cx));
         let results = cx.new(|cx| ResultPanel::new(window, cx));
+        let catalog = connection.and_then(|key| self.catalogs.get(&key).cloned());
         editor.update(cx, |editor, cx| {
             if !text.is_empty() {
                 editor.restore(text, clamp_cursor(text, cursor), window, cx);
             }
-            if let Some(catalog) = self.catalog.clone() {
+            if let Some(catalog) = catalog {
                 editor.set_catalog(catalog, window, cx);
             }
         });
@@ -843,9 +925,11 @@ impl SqlWorkspace {
             });
         } else {
             let key = self.new_key();
-            let body = self.open_body(key, &sql.text, 0, window, cx);
+            let connection = self.active_connection();
+            let body = self.open_body(key, &sql.text, 0, connection, window, cx);
             let id = self.take_id();
             let mut tab = new_tab(key, id, None, body, file);
+            tab.connection = connection;
             tab.dirty = true;
             tab.file_error = notice;
             self.tabs.push(tab);
@@ -1123,13 +1207,15 @@ impl SqlWorkspace {
                 };
                 let saved = loaded.tab.file.is_some().then(|| loaded.text.clone());
                 let reopened = reopen_tab(loaded, read);
-                let (key, body) = if let Some(initial) = initial.take() {
-                    (initial.key, initial.body)
+                // 처음 빈 탭이 되살리는 동안 연결을 얻었으면(측정 모드 연결) 고른 탭이 이어받는다.
+                let (key, body, connection) = if let Some(initial) = initial.take() {
+                    (initial.key, initial.body, initial.connection)
                 } else {
                     let key = self.new_key();
-                    (key, self.open_body(key, "", 0, window, cx))
+                    (key, self.open_body(key, "", 0, None, window, cx), None)
                 };
                 let mut tab = new_tab(key, id, number, body, reopened.tab);
+                tab.connection = connection;
                 // 깨끗한 파일을 다시 읽어 글이 바뀌었으면(다른 프로그램이 고침) 보존한 글도 새로 쓴다.
                 tab.dirty = saved.is_some_and(|saved| saved != reopened.text);
                 tab.file_error = reopened.warning;
@@ -1329,6 +1415,7 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         dirty: false,
         rereading: None,
         jobs: Vec::new(),
+        connection: None,
     }
 }
 
