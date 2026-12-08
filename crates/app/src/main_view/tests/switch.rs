@@ -199,7 +199,8 @@ fn switch_mid_script_reports_progress(cx: &mut TestAppContext) {
     assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }
 
-/// 연결에 실패한 뒤 다시 연결해도 앞서 남긴 알림이 남는다. 두 번째 연결 시작에는 비울 것이 없다.
+/// 연결에 실패한 뒤 열려 있는 처음 연결로 탭을 되돌려도 앞서 남긴 알림이 남는다. 탭을 붙일 때(#62) 결과 패널은
+/// 이미 비어 있어 비울 것이 없다.
 #[gpui_kit::test]
 fn retry_after_failed_connect_keeps_notice(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = connected(cx);

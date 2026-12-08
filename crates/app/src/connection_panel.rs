@@ -1082,6 +1082,7 @@ impl ConnectionPanel {
             _ => profile.name.clone(),
         };
         let tabs = live.map_or(0, |live| live.tabs);
+        let marks = row_marks(live.map(|live| &live.status));
         let matched = self.driver_match(profile);
         let known = matched.usable();
         let target = row_target_text(matched, profile);
@@ -1128,6 +1129,9 @@ impl ConnectionPanel {
                                 .text_xs()
                                 .text_color(muted),
                         )
+                    })
+                    .when_some(marks.transaction, |row, text| {
+                        row.child(transaction_badge(text, ("conn-tx", index), cx))
                     }),
             )
             .child(
@@ -1137,6 +1141,9 @@ impl ConnectionPanel {
                     .text_color(muted)
                     .text_ellipsis(),
             )
+            .when_some(marks.error, |row, text| {
+                row.child(error_line(text, ("conn-error", index), cx))
+            })
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
                     panel.select(RowKey::Connection(id), window, cx);
@@ -1169,6 +1176,7 @@ impl ConnectionPanel {
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let key = LiveKey::Probe(index);
+        let marks = row_marks(self.live(key).map(|live| &live.status));
         let base = probe_name(index);
         let name = match self.live(key).map(|live| &live.status) {
             Some(ConnectionStatus::Connected { .. }) => format!("● {base}"),
@@ -1192,11 +1200,22 @@ impl ConnectionPanel {
             .overflow_hidden()
             .when(selected, |item| item.bg(cx.theme().accent))
             .child(
-                h_flex().gap_1().min_w_0().children(toggle).child(
-                    Label::new(name)
-                        .id(slot_element("conn-probe-name", index))
-                        .text_ellipsis(),
-                ),
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .children(toggle)
+                    .child(
+                        Label::new(name)
+                            .id(slot_element("conn-probe-name", index))
+                            .text_ellipsis(),
+                    )
+                    .when_some(marks.transaction, |row, text| {
+                        row.child(transaction_badge(
+                            text,
+                            slot_element("conn-probe-tx", index),
+                            cx,
+                        ))
+                    }),
             )
             .child(
                 Label::new(self.probes.get(index).cloned().unwrap_or_default())
@@ -1205,6 +1224,13 @@ impl ConnectionPanel {
                     .text_color(muted)
                     .text_ellipsis(),
             )
+            .when_some(marks.error, |row, text| {
+                row.child(error_line(
+                    text,
+                    slot_element("conn-probe-error", index),
+                    cx,
+                ))
+            })
             .on_click(
                 window.listener_for(entity, move |panel, _: &ClickEvent, window, cx| {
                     panel.select(RowKey::Probe(index), window, cx);
@@ -1525,6 +1551,58 @@ fn tab_count_text(tabs: usize) -> String {
     format!("탭 {tabs}")
 }
 
+/// 연결 행 이름 옆의 트랜잭션 표시. 운영 표시와 같은 색이다.
+fn transaction_badge(text: &'static str, id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    Label::new(text)
+        .id(id)
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(theme.danger)
+        .text_color(danger_text(theme))
+}
+
+/// 연결 행 대상 아래의 연결 실패 까닭.
+fn error_line(text: String, id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    Label::new(text)
+        .id(id)
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .text_ellipsis()
+}
+
+/// 연결 행에 붙이는 표시. 아래 상태 줄은 고른 탭의 연결만 보이므로, 탭이 보이지 않는 연결의 열린 트랜잭션(잠금을
+/// 쥐고 있다)과 연결 실패 까닭은 그 연결 행에서 보여야 한다(#62).
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowMarks {
+    /// 이름 옆 표시: 열린 트랜잭션, 실패한 트랜잭션.
+    pub transaction: Option<&'static str>,
+    /// 대상 아래 줄: 연결 실패와 그 까닭.
+    pub error: Option<String>,
+}
+
+/// 연결 상태로 연결 행의 표시를 정한다. 열려 있지 않은 연결(`None`)은 표시가 없다.
+pub fn row_marks(status: Option<&ConnectionStatus>) -> RowMarks {
+    let transaction = match status {
+        Some(ConnectionStatus::Connected {
+            transaction: TransactionStatus::InTransaction,
+            ..
+        }) => Some("트랜잭션 안"),
+        Some(ConnectionStatus::Connected {
+            transaction: TransactionStatus::Failed,
+            ..
+        }) => Some("실패한 트랜잭션"),
+        _ => None,
+    };
+    let error = match status {
+        Some(failed @ ConnectionStatus::Failed { .. }) => Some(status_text(failed)),
+        _ => None,
+    };
+    RowMarks { transaction, error }
+}
+
 fn tree_key(parent: Parent) -> TreeKey {
     match parent {
         Parent::Root => TreeKey::Live,
@@ -1697,7 +1775,9 @@ mod tests {
         AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, TransactionStatus, Transport,
     };
 
-    use super::{ConnectionStatus, connect_error_text, needs_reconnect, status_text};
+    use super::{
+        ConnectionStatus, RowMarks, connect_error_text, needs_reconnect, row_marks, status_text,
+    };
     use crate::tunnel::ConnectPath;
 
     #[test]
@@ -1815,6 +1895,44 @@ mod tests {
             connected(Transport::Plain, AccessMode::ReadWrite),
             "연결됨: 운영 · SSH 터널 · DB 구간 암호화 안 됨"
         );
+    }
+
+    /// 탭이 보이지 않는 연결도 행에서 열린 트랜잭션과 실패 까닭이 보인다(#62).
+    #[test]
+    fn row_marks_show_transaction_and_failure() {
+        let connected = |transaction| ConnectionStatus::Connected {
+            name: "운영 PG".into(),
+            transport: Transport::Tls,
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Production,
+            path: ConnectPath::Direct,
+            transaction,
+        };
+        let none = RowMarks {
+            transaction: None,
+            error: None,
+        };
+
+        assert_eq!(row_marks(None), none);
+        assert_eq!(row_marks(Some(&connected(TransactionStatus::Idle))), none);
+        assert_eq!(
+            row_marks(Some(&connected(TransactionStatus::InTransaction))).transaction,
+            Some("트랜잭션 안")
+        );
+        assert_eq!(
+            row_marks(Some(&connected(TransactionStatus::Failed))).transaction,
+            Some("실패한 트랜잭션")
+        );
+        assert_eq!(
+            row_marks(Some(&ConnectionStatus::Failed {
+                message: "거절".into()
+            })),
+            RowMarks {
+                transaction: None,
+                error: Some("연결 실패: 거절".into()),
+            }
+        );
+        assert_eq!(row_marks(Some(&ConnectionStatus::Disconnected)), none);
     }
 
     #[test]

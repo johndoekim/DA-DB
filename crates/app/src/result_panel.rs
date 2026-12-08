@@ -717,6 +717,15 @@ pub fn bind_keys(cx: &mut App) {
 
 impl EventEmitter<RunRequested> for ResultPanel {}
 
+/// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousRun {
+    /// 세션을 버리므로 세션이 취소한다(그 연결을 다시 맺음).
+    DroppedWithSession,
+    /// 이전 연결은 열린 채라 취소를 보내고 닫는다(탭이 다른 연결로 옮김).
+    Cancel,
+}
+
 /// 결과 표 하나와, 그 표를 지켜보는 구독(열 너비, 다시 그리기, 우클릭)을 만든다.
 fn new_table(
     window: &mut Window,
@@ -1163,16 +1172,21 @@ impl ResultPanel {
     /// 시작하는 일(처음 보는 SSH 서버를 믿은 뒤, 실패한 뒤 다시, 연결 중에 다른 연결)이 있는데, 그때 앞서 남긴
     /// 알림(여러 문장 실행이 몇 번째에서 멈췄는지)이 지워지면 안 된다.
     pub fn clear_for_new_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
-        self.clear_for_connection(previous, false, cx);
+        self.clear_for_connection(previous, PreviousRun::DroppedWithSession, cx);
     }
 
     /// 탭이 다른 연결을 쓰게 됐다(#62). 이전 연결은 그대로 열려 있으므로 실행 중이거나 열린 결과에 취소를 보내고
     /// 닫은 뒤 [`Self::clear_for_new_connection`]처럼 비운다. 알림 줄에 이전 연결 이름으로 끊은 일을 남긴다.
     pub fn switch_connection(&mut self, previous: &str, cx: &mut Context<Self>) {
-        self.clear_for_connection(previous, true, cx);
+        self.clear_for_connection(previous, PreviousRun::Cancel, cx);
     }
 
-    fn clear_for_connection(&mut self, previous: &str, cancel: bool, cx: &mut Context<Self>) {
+    fn clear_for_connection(
+        &mut self,
+        previous: &str,
+        previous_run: PreviousRun,
+        cx: &mut Context<Self>,
+    ) {
         let notice = {
             let delegate = self.live.read(cx).delegate();
             if matches!(delegate.state, QueryState::Idle) {
@@ -1180,7 +1194,7 @@ impl ResultPanel {
             }
             connection_switched_text(previous, &delegate.state, delegate.progress)
         };
-        if cancel {
+        if previous_run == PreviousRun::Cancel {
             self.live.read(cx).delegate().cancel_active_run();
         }
         self.forget_previous();

@@ -213,16 +213,18 @@ struct LosingSection {
     rollback: Option<&'static str>,
 }
 
-/// 여러 연결의 잃는 작업을 한 창에서 묻는다(창 닫기, #62). 연결이 하나면 [`open_losing_work_confirm`]과 같다.
-/// 여럿이면 연결 이름 아래에 그 연결에서 잃는 것을 적는다. 하나라도 트랜잭션이 롤백되면 "롤백하고"다.
+/// 여러 연결의 잃는 작업을 한 창에서 묻는다(창 닫기, #62). 연결 이름 아래에 그 연결에서 잃는 것을 적는다. 하나라도
+/// 트랜잭션이 롤백되면 "롤백하고"다. 잃는 작업이 한 연결뿐이고 `named`가 거짓이면(연결이 하나만 열려 있다)
+/// 이름 없이 [`open_losing_work_confirm`]과 같다.
 pub fn open_losing_works_confirm(
     window: &mut Window,
     cx: &mut App,
     works: &[(String, LosingWork)],
+    named: bool,
     action: RunningAction,
     on_confirm: OnConfirm,
 ) {
-    if let [(_, work)] = works {
+    if let ([(_, work)], false) = (works, named) {
         open_losing_work_confirm(window, cx, work, action, on_confirm);
         return;
     }

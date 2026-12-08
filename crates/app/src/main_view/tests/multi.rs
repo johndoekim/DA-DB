@@ -9,11 +9,11 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
-    Fixture, add_marked_connection, button_label, click, connect_item, connected, connected_name,
-    connection_status, double_click, exists, hold_io, let_settle, open_form, open_main_view, press,
-    profiles, query_state, request_close, row_count, run_sql, save_profile, scroll_live_to, settle,
-    shown, start_sleep, start_write_sleep, status_line, type_and_run, wait_gone, wait_shown,
-    window_closed,
+    Fixture, add_marked_connection, answer_prompt, button_label, click, connect_item, connected,
+    connected_name, connection_status, double_click, executed, exists, hold_io, let_settle,
+    open_form, open_main_view, press, profiles, query_state, request_close, row_count, run_sql,
+    save_profile, scroll_live_to, settle, shown, start_sleep, start_write_sleep, status_line,
+    type_and_run, wait_gone, wait_prompt, wait_shown, window_closed,
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::fake_driver::FakeState;
@@ -467,4 +467,122 @@ fn result_budget_holds_back_next_chunk(cx: &mut TestAppContext) {
     wait_shown(cx, handle, "unsaved-discard");
     click(cx, handle, "unsaved-discard");
     settle(cx, |_| budget.used() == five);
+}
+
+/// 위험한 SQL 확인 창이 떠 있는 동안 같은 연결을 다시 맺었으면 확인한 SQL을 보내지 않는다(연결 번호,
+/// `generation`). 창에 보인 것은 앞 세션이었다(CLAUDE.md 7절).
+#[gpui_kit::test]
+fn confirmed_sql_is_not_sent_after_same_connection_reconnected(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    let local = profiles(cx, &view)[0].id;
+    type_and_run(cx, handle, &view, "DELETE FROM orders");
+    wait_shown(cx, handle, "risk-run");
+    let before = state.connects.load(Ordering::SeqCst);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let tab = view.workspace.read(cx).active_key();
+            view.connect_saved_now(local, tab, window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, |cx| {
+        state.connects.load(Ordering::SeqCst) > before
+            && connected_name(cx, &view).as_deref() == Some("로컬 PG")
+    });
+    click(cx, handle, "risk-run");
+    wait_gone(cx, handle, "risk-run");
+    let_settle(cx);
+
+    assert!(
+        !executed(&state)
+            .iter()
+            .any(|sql| sql == "DELETE FROM orders"),
+        "{:?}",
+        executed(&state)
+    );
+}
+
+/// 키체인 읽기만 기다리는 연결(행 없음)을 지우면 그 요청도 버린다. 지운 연결로 나중에 연결되지 않는다(18-13).
+#[gpui_kit::test]
+fn deleting_connection_drops_its_pending_request(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    let id = save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    let release = hold_io(cx, &view);
+    double_click(cx, handle, 0);
+    let_settle(cx);
+
+    view.update(cx, |view, cx| view.delete_saved(id, cx));
+    release.send(()).unwrap();
+    let_settle(cx);
+
+    assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    assert_eq!(status_of(cx, &view, LiveKey::Saved(id)), None);
+    assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+}
+
+/// 열린 연결을 다시 연결하려는데 묻는 창을 띄울 수 없으면(다른 대화상자) 세션은 그대로 두고 탭의 알림 줄에
+/// 남긴다(18-14).
+#[gpui_kit::test]
+fn blocked_prompt_on_open_connection_keeps_session(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    // 키체인에 비밀번호가 없어 연결할 때마다 묻는다.
+    save_profile(cx, &view, "키체인 PG", PasswordStorage::Keychain, None);
+    double_click(cx, handle, 0);
+    wait_prompt(cx, handle);
+    answer_prompt(cx, handle, &view, "pw");
+    settle(cx, |cx| {
+        connected_name(cx, &view).as_deref() == Some("키체인 PG")
+    });
+    let before = state.connects.load(Ordering::SeqCst);
+
+    let release = hold_io(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("conn-item", 0usize), cx);
+        window.click("conn-connect", cx);
+    })
+    .unwrap();
+    let_settle(cx);
+    open_form(cx, handle, &view, "conn-new");
+    release.send(()).unwrap();
+
+    settle(cx, |cx| {
+        shown(cx, handle, "result-notice").as_deref() == Some(PROMPT_BLOCKED_TEXT)
+    });
+    assert_eq!(connected_name(cx, &view).as_deref(), Some("키체인 PG"));
+    assert!(!exists(cx, handle, "conn-prompt-connect"));
+    assert_eq!(state.connects.load(Ordering::SeqCst), before);
+}
+
+/// 마지막 탭을 닫으면 남는 빈 탭이 닫은 탭의 연결을 쓴다.
+#[gpui_kit::test]
+fn last_tab_replacement_keeps_connection(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    let local = saved(cx, &view, 0);
+
+    press(cx, handle, "ctrl-w");
+
+    assert_eq!(tab_connection(cx, &view, 0), Some(local));
+    assert_eq!(connected_name(cx, &view).as_deref(), Some("로컬 PG"));
+}
+
+/// 실행 중인 쓰기를 든 탭을 다른 탭이 쓰는 열린 연결로 붙일 때도(다시 연결하지 않음) 먼저 묻는다.
+#[gpui_kit::test]
+fn attaching_tab_with_running_write_asks(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = two_connections(cx);
+    start_write_sleep(cx, handle, &view, &state);
+    let before = state.connects.load(Ordering::SeqCst);
+
+    double_click(cx, handle, 0);
+    wait_shown(cx, handle, "losing-confirm");
+    assert_eq!(
+        button_label(cx, handle, "losing-confirm").as_deref(),
+        Some("취소하고 연결")
+    );
+    click(cx, handle, "losing-keep");
+    wait_gone(cx, handle, "losing-keep");
+
+    assert_eq!(connected_name(cx, &view).as_deref(), Some("원격 PG"));
+    assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+    assert_eq!(state.connects.load(Ordering::SeqCst), before);
 }

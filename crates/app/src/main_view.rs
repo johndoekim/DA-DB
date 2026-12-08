@@ -857,7 +857,9 @@ impl MainView {
                     view.update(cx, |view, cx| view.begin_close(&discards, window, cx))
                         .ok();
                 });
-                open_losing_works_confirm(window, cx, &works, RunningAction::Close, close);
+                // 연결이 여럿이면 하나만 잃는 작업이 있어도 어느 연결인지 이름을 보인다.
+                let named = self.lives.len() > 1;
+                open_losing_works_confirm(window, cx, &works, named, RunningAction::Close, close);
             }
         }
     }
@@ -1286,17 +1288,20 @@ impl MainView {
         let key = LiveKey::Saved(id);
         let tab = self.workspace.read(cx).active_key();
         let tab_uses = self.workspace.read(cx).connection_of(tab) == Some(key);
-        let open = self.live(key).is_some_and(LiveConnection::is_open);
-        let plan = connect_plan(open, tab_uses);
         let losing = if tab_uses {
             self.losing_work(key, cx)
         } else {
             self.tab_running_write(tab, cx)
         };
-        let proceed = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| match plan
-        {
-            ConnectPlan::Attach => view.attach_tab(tab, Some(key), window, cx),
-            ConnectPlan::Connect => view.connect_saved_now(id, tab, window, cx),
+        // 할 일은 확인 창을 지난 뒤의 상태로 정한다. 창이 떠 있는 사이 그 연결이 끊겼거나(다시 맺어야 한다) 기다리던
+        // 요청이 그 연결을 열었을 수 있다(탭만 붙이면 된다).
+        let proceed = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let tab_uses = view.workspace.read(cx).connection_of(tab) == Some(key);
+            let open = view.live(key).is_some_and(LiveConnection::is_open);
+            match connect_plan(open, tab_uses) {
+                ConnectPlan::Attach => view.attach_tab(tab, Some(key), window, cx),
+                ConnectPlan::Connect => view.connect_saved_now(id, tab, window, cx),
+            }
         };
         let Some(work) = losing else {
             proceed(self, window, cx);
@@ -1748,15 +1753,10 @@ impl MainView {
                 ..
             }
         );
-        if let SessionEvent::Failed {
-            run,
-            error: QueryError::Server(server),
-        } = &event
-        {
-            self.move_cursor_to_error(key, *run, server.position, window, cx);
-        }
         // 에러를 먼저 보이고 세션을 버린다. 반대로 하면 실행이 취소됨으로 끝나 에러가 묻힌다. 이벤트는 그 실행을
-        // 들고 있는 탭의 결과 패널로 간다(실행 번호는 연결이 달라도 겹치지 않는다). 그 탭이 닫혔으면 버린다.
+        // 들고 있는 탭의 결과 패널로 간다(실행 번호는 연결이 달라도 겹치지 않는다). 그 탭이 닫혔거나 그 실행을 놓았으면
+        // 버린다. 서버 에러 위치로 커서를 옮기는 것도 그 실행을 든 결과 패널이 있을 때만이다(탭이 다른 연결로 옮겨
+        // 갔으면 그 탭의 글은 이 실행의 글이 아니다).
         let run = event.run();
         let target = self
             .workspace
@@ -1765,6 +1765,13 @@ impl MainView {
             .find(|(_, results)| results.read(cx).state(cx).active_run() == Some(run))
             .map(|(_, results)| results.clone());
         if let Some(results) = target {
+            if let SessionEvent::Failed {
+                run,
+                error: QueryError::Server(server),
+            } = &event
+            {
+                self.move_cursor_to_error(key, *run, server.position, window, cx);
+            }
             results.update(cx, |results, cx| results.handle_event(event, window, cx));
         }
         self.sync_transaction(key, cx);
@@ -3518,6 +3525,12 @@ mod tests {
             ),
             "{local_status:?}"
         );
+        // 아래 상태 줄은 원격 PG를 보이므로, 로컬 PG의 열린 트랜잭션은 그 연결 행에 보인다(#62 최종 검토).
+        assert_eq!(
+            shown(cx, handle, ("conn-tx", 0usize)).as_deref(),
+            Some("트랜잭션 안")
+        );
+        assert!(!exists(cx, handle, ("conn-tx", 1usize)));
     }
 
     #[gpui_kit::test]
