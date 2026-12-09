@@ -20,6 +20,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex,
     v_flex,
@@ -2501,6 +2502,26 @@ impl Render for MainView {
     }
 }
 
+/// 에디터 위 줄의 알림(열기·저장 실패, 인코딩, 다른 프로그램의 변경). 길면 단추를 밀어내지 않고 끝을 줄인다.
+/// 다 읽으려면 올려 둔다(툴팁).
+fn file_notice(text: String, danger: gpui_kit::Hsla) -> impl IntoElement {
+    let tip = SharedString::from(text.clone());
+    div()
+        .id("editor-file-error-tip")
+        .min_w_0()
+        .overflow_hidden()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(
+            Label::new(text)
+                .id("editor-file-error")
+                .text_color(danger)
+                .truncate(),
+        )
+}
+
+/// 최근 파일 메뉴에 보일 폴더 경로의 최대 글자 수. 넘으면 가운데를 줄인다([`short_folder`]).
+const RECENT_FOLDER_CHARS: usize = 40;
+
 /// 최근 파일 메뉴 한 줄: 파일 이름과 폴더.
 fn recent_label(path: &Path) -> String {
     let name = path.file_name().map_or_else(
@@ -2511,9 +2532,35 @@ fn recent_label(path: &Path) -> String {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        Some(folder) => format!("{name} — {}", folder.display()),
+        Some(folder) => format!("{name} — {}", short_folder(folder, RECENT_FOLDER_CHARS)),
         None => name,
     }
+}
+
+/// `folder`가 `max`자를 넘으면 맨 앞 마디(드라이브)와 들어가는 만큼의 뒤 폴더만 두고 가운데를 `…`로 줄인다.
+/// 마지막 폴더는 길어도 둔다. 긴 경로가 메뉴를 창 밖으로 밀어내지 않게 하려는 것이다(#81).
+fn short_folder(folder: &Path, max: usize) -> String {
+    let full = folder.display().to_string();
+    if full.chars().count() <= max {
+        return full;
+    }
+    let parts: Vec<&str> = full.split(['\\', '/']).collect();
+    let (Some((head, rest)), sep) = (parts.split_first(), std::path::MAIN_SEPARATOR) else {
+        return full;
+    };
+    // 앞 마디, 구분자, `…`, 구분자를 뺀 만큼 뒤 폴더를 넣는다.
+    let mut budget = max.saturating_sub(head.chars().count() + 3);
+    let mut tail = Vec::new();
+    for part in rest.iter().rev() {
+        let len = part.chars().count() + 1;
+        if !tail.is_empty() && len > budget {
+            break;
+        }
+        budget = budget.saturating_sub(len);
+        tail.push(*part);
+    }
+    tail.reverse();
+    format!("{head}{sep}…{sep}{}", tail.join(&sep.to_string()))
 }
 
 /// 에디터 위 줄에 보일 것.
@@ -2603,6 +2650,41 @@ mod transaction_bar_tests {
     }
 }
 
+#[cfg(test)]
+mod recent_label_tests {
+    use std::path::{MAIN_SEPARATOR as S, PathBuf};
+
+    use super::short_folder;
+
+    fn folder(parts: &[&str]) -> PathBuf {
+        parts.iter().collect()
+    }
+
+    #[test]
+    fn short_folder_is_kept() {
+        let path = folder(&["/", "work", "sql"]);
+        assert_eq!(short_folder(&path, 40), path.display().to_string());
+    }
+
+    /// 긴 경로는 맨 앞 마디와 뒤 폴더만 둔다.
+    #[test]
+    fn long_folder_keeps_head_and_tail() {
+        let path = folder(&["/", "aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dd", "ee"]);
+        assert_eq!(
+            short_folder(&path, 20),
+            format!("{S}…{S}cccccccccc{S}dd{S}ee")
+        );
+    }
+
+    /// 마지막 폴더는 한도보다 길어도 둔다.
+    #[test]
+    fn last_folder_is_kept_even_if_long() {
+        let last = "x".repeat(50);
+        let path = folder(&["/", "a", "b", &last]);
+        assert_eq!(short_folder(&path, 20), format!("{S}…{S}{last}"));
+    }
+}
+
 /// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
 struct ConnectionChoices {
     /// 상자에 보일 문구: 고른 탭의 연결 이름, 없으면 `연결 없음`.
@@ -2664,18 +2746,17 @@ impl MainView {
             .py_1()
             .gap_2()
             .items_center()
-            .child(Label::new(file).id("editor-file"))
+            .child(Label::new(file).id("editor-file").flex_none())
             .when_some(encoding, |bar, encoding| {
                 bar.child(
                     Label::new(encoding)
                         .id("editor-encoding")
+                        .flex_none()
                         .text_xs()
                         .text_color(muted),
                 )
             })
-            .when_some(file_error, |bar, text| {
-                bar.child(Label::new(text).id("editor-file-error").text_color(danger))
-            })
+            .when_some(file_error, |bar, text| bar.child(file_notice(text, danger)))
             .when(reload, |bar| bar.child(Self::render_reload_button(cx)))
             .child(div().flex_1())
             .child(selector)

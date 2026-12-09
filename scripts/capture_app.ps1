@@ -26,6 +26,8 @@
    'key:'로 시작하는 단계는 누르지 않고 키를 보낸다. '+'로 이은 키를 차례로 누르고 거꾸로 뗀다('key:ctrl+enter',
    'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, up, down, left, right와 영문자·숫자 한 글자다.
    'wait:'로 시작하는 단계는 그 밀리초만큼 기다린다('wait:1500'). 메뉴가 늦게 채워지는 것을 기다릴 때 쓴다.
+   'append:'로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다('append:files\shared.sql').
+   다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
 4. 앱을 끝낸다.
@@ -41,6 +43,7 @@ pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Invoke '+ 새 연결' -Name dialog
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Name connected
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/fixtures/theme_seed -Invoke '운영 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter' -Name dark-run
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Seed scripts/fixtures/files_seed -Invoke 'shared.sql ●|append:files\shared.sql|other.sql|shared.sql ●' -Name external
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -80,6 +83,10 @@ foreach ($step in $steps | Where-Object { $_.StartsWith('key:') }) { Get-KeyCode
 foreach ($step in $steps | Where-Object { $_.StartsWith('wait:') }) {
   $ms = 0
   if (-not [int]::TryParse($step.Substring(5), [ref]$ms) -or $ms -lt 0 -or $ms -gt 60000) { throw "wait 단계는 0~60000 밀리초다: $step" }
+}
+foreach ($step in $steps | Where-Object { $_.StartsWith('append:') }) {
+  $relative = $step.Substring(7)
+  if (-not $relative -or [IO.Path]::IsPathRooted($relative) -or $relative -match '\.\.') { throw "append 단계는 설정 폴더 안의 상대 경로다: $step" }
 }
 $outDir = Join-Path $repoRoot ("target/screen/" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -188,6 +195,15 @@ function Send-Keys([string]$combo) {
   Start-Sleep -Milliseconds 400
 }
 
+# 다른 프로그램이 파일을 바꾼 것처럼 임시 설정 폴더 안의 파일 끝에 한 줄을 붙인다(#81). 인코딩과 상관없게 ASCII만 쓴다.
+function Add-ExternalLine([string]$relative) {
+  $path = Join-Path $configDir $relative
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "append 단계의 파일이 없다: $relative" }
+  [IO.File]::AppendAllText($path, "-- changed by another program`n", [Text.Encoding]::ASCII)
+  "덧붙임: $relative"
+  Start-Sleep -Milliseconds 200
+}
+
 function Save-Elements([string]$path) {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   $all = $script:root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
@@ -250,6 +266,7 @@ try {
   foreach ($step in $steps) {
     if ($step.StartsWith('key:')) { Send-Keys $step.Substring(4) }
     elseif ($step.StartsWith('wait:')) { Start-Sleep -Milliseconds ([int]$step.Substring(5)) }
+    elseif ($step.StartsWith('append:')) { Add-ExternalLine $step.Substring(7) }
     else { Invoke-Named $step }
   }
   Start-Sleep -Seconds $WaitSeconds

@@ -1,0 +1,7 @@
+# 화면 확인용 최근 파일 목록(#81). {{CONFIG_DIR}}은 capture_app.ps1이 바꾼다.
+version = 1
+files = [
+    '{{CONFIG_DIR}}\files\korean.sql',
+    '{{CONFIG_DIR}}\files\shared.sql',
+    '{{CONFIG_DIR}}\files\other.sql',
+]

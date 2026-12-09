@@ -169,10 +169,7 @@ impl SqlWorkspace {
                 (Verdict::Notify | Verdict::Reload, _) => {
                     tab.file.stamp = now.ok();
                     tab.external = ExternalChange::Waiting;
-                    tab.file_error = Some(format!(
-                        "다른 프로그램이 파일을 바꿨다({name}). [다시 읽기]를 누르면 고친 내용을 버리고 \
-                         파일을 읽는다"
-                    ));
+                    tab.file_error = Some(format!("다른 프로그램이 파일을 바꿨다({name})"));
                 }
             }
         }
