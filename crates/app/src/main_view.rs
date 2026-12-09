@@ -2368,9 +2368,10 @@ impl Render for MainView {
         }
         let workspace = self.workspace.read(cx);
         let notice = workspace.notice();
-        let (file, file_error) = (
+        let (file, file_error, encoding) = (
             workspace.active_label(),
             workspace.active_file_error().map(str::to_owned),
+            workspace.active_encoding(),
         );
         let (editor, results) = (
             workspace.active_editor().clone(),
@@ -2418,6 +2419,7 @@ impl Render for MainView {
             .child(Self::render_file_bar(
                 FileBar {
                     file,
+                    encoding,
                     file_error,
                     tab,
                     connection,
@@ -2460,6 +2462,8 @@ impl Render for MainView {
 struct FileBar {
     /// 고른 탭의 이름(바뀐 파일은 ●).
     file: String,
+    /// 파일의 인코딩. UTF-8이면 없다(#81).
+    encoding: Option<&'static str>,
     /// 마지막 열기·저장 실패.
     file_error: Option<String>,
     tab: TabKey,
@@ -2555,8 +2559,10 @@ impl MainView {
         danger: gpui_kit::Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         let FileBar {
             file,
+            encoding,
             file_error,
             tab,
             connection:
@@ -2595,6 +2601,14 @@ impl MainView {
             .gap_2()
             .items_center()
             .child(Label::new(file).id("editor-file"))
+            .when_some(encoding, |bar, encoding| {
+                bar.child(
+                    Label::new(encoding)
+                        .id("editor-encoding")
+                        .text_xs()
+                        .text_color(muted),
+                )
+            })
             .when_some(file_error, |bar, text| {
                 bar.child(Label::new(text).id("editor-file-error").text_color(danger))
             })

@@ -96,6 +96,21 @@ impl OffReason {
     }
 }
 
+/// 파일을 열었을 때 그 탭 위 줄의 알림. UTF-8이 아닌 인코딩(#81)과 섞인 줄바꿈을 알린다. 알릴 것이 없으면 없다.
+fn open_notice(path: &Path, sql: &SqlText) -> Option<String> {
+    let encoding = sql.format.encoding.shown().map(|encoding| {
+        format!(
+            "{}을 {encoding}로 열었다. 저장도 {encoding}로 한다",
+            file_name(path)
+        )
+    });
+    let mixed = sql.mixed.then(|| mixed_notice(path, sql.format));
+    match (encoding, mixed) {
+        (Some(encoding), Some(mixed)) => Some(format!("{encoding}. {mixed}")),
+        (encoding, mixed) => encoding.or(mixed),
+    }
+}
+
 /// 줄바꿈이 섞인 파일을 열었을 때 그 탭 위 줄의 알림.
 fn mixed_notice(path: &Path, format: FileFormat) -> String {
     let unified = match format.line_ending {
@@ -359,6 +374,11 @@ impl SqlWorkspace {
     /// 고른 탭의 이름.
     pub fn active_label(&self) -> String {
         self.active_tab().label()
+    }
+
+    /// 고른 탭 파일의 인코딩 이름. UTF-8이면 없다(#81).
+    pub fn active_encoding(&self) -> Option<&'static str> {
+        self.active_tab().file.format.encoding.shown()
     }
 
     pub fn editor_of(&self, key: TabKey) -> Option<&Entity<SqlEditor>> {
@@ -894,7 +914,7 @@ impl SqlWorkspace {
             }
         };
         self.last_dir = path.parent().map(Path::to_owned);
-        let notice = sql.mixed.then(|| mixed_notice(&path, sql.format));
+        let notice = open_notice(&path, &sql);
         let file = TabFile {
             path: Some(path),
             format: sql.format,
@@ -1476,9 +1496,9 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
     };
     match read {
         Ok(sql) if !tab.modified => ReopenedTab {
+            warning: open_notice(&path, &sql),
             text: sql.text,
             cursor,
-            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
@@ -1488,7 +1508,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
         Ok(sql) => ReopenedTab {
             text,
             cursor,
-            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
+            warning: open_notice(&path, &sql),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
@@ -2265,6 +2285,7 @@ mod tests {
         let format = FileFormat {
             line_ending: crate::sql_file::LineEnding::Crlf,
             bom: true,
+            encoding: crate::sql_file::Encoding::Utf8,
         };
         let read = Ok(SqlText {
             text: "SELECT 'disk';".into(),
@@ -2308,6 +2329,57 @@ mod tests {
             notice.as_deref(),
             Some("줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다")
         );
+    }
+
+    /// CP949 파일을 열면 인코딩을 알리고 보이며, 고쳐 저장해도 CP949로 쓴다(#81).
+    #[gpui_kit::test]
+    fn cp949_file_opens_and_saves_in_cp949(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("korean.sql");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '주문';\r\n");
+        std::fs::write(&file, &bytes).unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(file.clone(), window, cx));
+        })
+        .unwrap();
+        let start = Instant::now();
+        while cx.update(|cx| workspace.read(cx).active_file().path.is_none()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let notice = cx.update(|cx| workspace.read(cx).active_file_error().map(str::to_owned));
+        assert_eq!(
+            notice.as_deref(),
+            Some("korean.sql을 CP949로 열었다. 저장도 CP949로 한다")
+        );
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).active_encoding()),
+            Some("CP949")
+        );
+        assert_eq!(text(cx, &workspace), "SELECT '주문';\n");
+
+        type_text(cx, handle, &workspace, "SELECT '고객';\n");
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+        let written = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.save(key, cx)));
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let saved = std::fs::read(&file).unwrap();
+        let written_text = text(cx, &workspace).replace('\n', "\r\n");
+        let (expected, _, _) = encoding_rs::EUC_KR.encode(&written_text);
+        assert_eq!(saved, expected.into_owned());
+        assert!(written_text.contains("고객"), "{written_text}");
     }
 
     /// 작업 공간 목록을 읽지 못하면 알림에 그 파일 경로와 할 일이 있다(50-12).

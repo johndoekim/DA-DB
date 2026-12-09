@@ -217,12 +217,13 @@ fn new_opens_tab_and_keeps_text(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 2;");
 }
 
+/// UTF-8, UTF-16(BOM), CP949로 풀리지 않는 파일은 열지 않는다(#81 전에는 UTF-8만 열었다).
 #[gpui_kit::test]
-fn non_utf8_file_is_refused(cx: &mut TestAppContext) {
+fn unknown_encoding_file_is_refused(cx: &mut TestAppContext) {
     let fixture = prepare(cx);
     let (files, path) = user_files();
     let bad = files.path().join("bad.sql");
-    std::fs::write(&bad, [0xB0, 0xA1]).unwrap();
+    std::fs::write(&bad, [0x80, 0xFF, 0xFF]).unwrap();
     let (handle, view) = open_fixture(cx, &fixture);
     open_file(cx, handle, &view, &path, "SELECT 1;\n");
 
@@ -231,7 +232,7 @@ fn non_utf8_file_is_refused(cx: &mut TestAppContext) {
 
     settle(cx, |cx| {
         shown(cx, handle, "editor-file-error")
-            .is_some_and(|text| text.contains("UTF-8 파일만 열 수 있다"))
+            .is_some_and(|text| text.contains("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"))
     });
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));

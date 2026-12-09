@@ -1790,6 +1790,7 @@ dependencies = [
  "dadb-core",
  "dadb-drivers",
  "dadb-ssh",
+ "encoding_rs",
  "gpui-kit",
  "lsp-types",
  "tempfile",
