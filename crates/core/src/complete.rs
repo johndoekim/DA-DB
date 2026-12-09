@@ -4,6 +4,7 @@
 //! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
 
 mod keywords;
+mod scope;
 mod site;
 
 use std::cmp::Ordering;
@@ -19,7 +20,8 @@ pub struct CompletionSite {
     pub typed: Range<usize>,
     /// 커서 자리의 종류
     pub place: Place,
-    /// 커서가 있는 문장에 나온 관계. 나온 순서다. 괄호 깊이와 상관없이 모은다.
+    /// 커서에서 보이는 관계. 커서가 든 쿼리 블록부터 바깥으로, 블록 안에서는 나온 순서다. 안쪽 서브쿼리, 다른
+    /// `UNION` 가지의 관계는 보이지 않는다. CTE 본문과 파생 테이블 안에서는 바깥 관계를 보지 않는다(`LATERAL`은 본다).
     pub relations: Vec<RelationRef>,
 }
 
@@ -65,10 +67,35 @@ pub enum RelationPlace {
 pub struct RelationRef {
     /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
     pub schema: Option<Box<str>>,
-    /// 관계 이름
+    /// 관계 이름. 파생 테이블은 그 별칭이다.
     pub name: Box<str>,
     /// 별칭
     pub alias: Option<Box<str>>,
+    /// 열을 어디서 찾는지
+    pub source: RelationSource,
+}
+
+/// 관계의 열을 어디서 찾는지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationSource {
+    /// 스키마 트리에서 찾는 관계(테이블, 뷰 등)
+    Catalog,
+    /// 문장 안에서 만든 관계(CTE, `FROM (…) 별칭`). 트리에서 찾지 않는다. 같은 이름의 테이블을 가린다.
+    Derived(DerivedColumns),
+}
+
+/// CTE나 파생 테이블의 열. 그 `SELECT` 목록에서 뽑는다(#65 25-14).
+///
+/// 열 목록(`WITH c(a, b)`, `AS v(a, b)`)이 있으면 그것이다. 아니면 항목마다 `AS` 별칭, 별칭, 열 참조의 마지막
+/// 이름이다. 별칭 없는 식(`count(*)`)은 이름을 모르므로 넣지 않는다. `*`와 `t.*`는 `stars`의 관계 열로 펼친다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedColumns {
+    /// CTE다(아니면 파생 테이블)
+    pub cte: bool,
+    /// 이름을 아는 열. 나온 순서다.
+    pub columns: Vec<Box<str>>,
+    /// 모든 열을 내는 관계(`*`, `t.*`). 트리에서 열을 읽는다. 중첩된 파생 테이블은 그 열을 `columns`에 펼쳐 넣는다.
+    pub stars: Vec<RelationRef>,
 }
 
 /// `cursor`(바이트) 자리의 맥락을 판정한다.

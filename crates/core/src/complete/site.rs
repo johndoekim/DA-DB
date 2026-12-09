@@ -1,11 +1,12 @@
 //! 커서 자리의 맥락 판정([`completion_site`](super::completion_site)).
 //!
 //! 문법을 다 알지 못하는 근사다. 위험 SQL 판별과 같은 토크나이저를 써서 문자열·주석 안의 글자는 보지 않고,
-//! 관계가 오는 자리는 바로 앞 키워드와 절로 가린다. 서브쿼리·CTE의 범위는 가리지 않는다.
+//! 관계가 오는 자리는 바로 앞 키워드와 절로 가린다. 서브쿼리·CTE의 범위는 [`super::scope`]가 가린다.
 
 use std::ops::Range;
 
-use super::{CompletionSite, Place, RelationPlace, RelationRef};
+use super::scope::{blocks, visible_relations};
+use super::{CompletionSite, Place, RelationPlace};
 use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex};
@@ -91,7 +92,17 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         .take_while(|token| token.span.end <= typed.start)
         .count();
     let place = place_at(sql, statement, &slots, before, dialect);
-    let relations = collect_relations(sql, statement, &slots.relation, &typed, dialect);
+    let blocks = blocks(sql, statement, &slots.relation);
+    let relations = visible_relations(
+        sql,
+        statement,
+        &slots.relation,
+        &blocks,
+        before,
+        &typed,
+        cursor,
+        dialect,
+    );
     CompletionSite {
         typed,
         place,
@@ -314,7 +325,7 @@ fn is_alias_slot(
         == Some(RelationPlace::WithAlias)
 }
 
-fn is_prefix(sql: &str, token: &Token) -> bool {
+pub(super) fn is_prefix(sql: &str, token: &Token) -> bool {
     RELATION_PREFIXES
         .iter()
         .any(|word| token.is_word(sql, word))
@@ -369,78 +380,8 @@ fn place_at(
     Place::Member { path, relation }
 }
 
-/// 관계 자리 뒤의 `[스키마 .] 이름 [AS] [별칭]`을 나온 순서대로 모은다. 친 단어와 겹치는 토큰은 모으지 않는다.
-fn collect_relations(
-    sql: &str,
-    tokens: &[Token],
-    slots: &[Option<RelationPlace>],
-    typed: &Range<usize>,
-    dialect: SqlDialect,
-) -> Vec<RelationRef> {
-    let usable = |token: &Token| !overlaps(&token.span, typed);
-    let mut found = Vec::new();
-    for (slot, place) in slots
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, place)| place.map(|place| (slot, place)))
-    {
-        let mut at = slot + 1;
-        while tokens.get(at).is_some_and(|token| is_prefix(sql, token)) {
-            at += 1;
-        }
-        let Some(first) = tokens
-            .get(at)
-            .filter(|token| is_identifier(sql, token, dialect) && usable(token))
-        else {
-            continue;
-        };
-        let mut schema = None;
-        let mut name = identifier_name(sql, first, dialect);
-        at += 1;
-        if tokens
-            .get(at)
-            .is_some_and(|token| token.kind == TokenKind::Dot)
-        {
-            let Some(second) = tokens
-                .get(at + 1)
-                .filter(|token| is_identifier(sql, token, dialect) && usable(token))
-            else {
-                continue;
-            };
-            schema = Some(name);
-            name = identifier_name(sql, second, dialect);
-            at += 2;
-        }
-        // `FROM f(…)`는 함수다. `INTO t (열…)`, `TABLE t (…)`의 괄호는 열 목록이라 관계다.
-        if place == RelationPlace::WithAlias
-            && tokens
-                .get(at)
-                .is_some_and(|token| token.kind == TokenKind::LParen)
-        {
-            continue;
-        }
-        if tokens.get(at).is_some_and(|token| token.is_word(sql, "as")) {
-            at += 1;
-        }
-        let alias = tokens
-            .get(at)
-            .filter(|token| is_alias(sql, token, dialect) && usable(token))
-            .map(|token| identifier_name(sql, token, dialect));
-        found.push(RelationRef {
-            schema,
-            name,
-            alias,
-        });
-    }
-    found
-}
-
-fn overlaps(span: &Range<usize>, typed: &Range<usize>) -> bool {
-    span.start < typed.end && typed.start < span.end
-}
-
 /// 관계 이름으로 읽을 수 있는 토큰. 따옴표 식별자이거나 예약어가 아닌 단어다.
-fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
+pub(super) fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     match token.kind {
         TokenKind::QuotedIdent => true,
         TokenKind::Word => {
@@ -450,13 +391,13 @@ fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     }
 }
 
-fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
+pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     is_identifier(sql, token, dialect) && !NOT_ALIASES.iter().any(|word| token.is_word(sql, word))
 }
 
 /// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
 /// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL·SQLite 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
-fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
+pub(super) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
     let text = &sql[token.span.clone()];
     if token.kind == TokenKind::QuotedIdent {
         if let Some(inner) = text.strip_prefix('[') {

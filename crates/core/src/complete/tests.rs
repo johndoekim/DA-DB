@@ -76,7 +76,10 @@ fn exact_match_ignores_ascii_case() {
 
 // ---- 맥락 판정. `|`는 커서 자리다.
 
-use super::{CompletionSite, Place, RelationPlace, RelationRef, completion_site, suggest_alias};
+use super::{
+    CompletionSite, DerivedColumns, Place, RelationPlace, RelationRef, RelationSource,
+    completion_site, suggest_alias,
+};
 
 fn site(marked: &str) -> CompletionSite {
     let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
@@ -93,6 +96,7 @@ fn rel(schema: Option<&str>, name: &str, alias: Option<&str>) -> RelationRef {
         schema: schema.map(Into::into),
         name: name.into(),
         alias: alias.map(Into::into),
+        source: RelationSource::Catalog,
     }
 }
 
@@ -206,8 +210,9 @@ fn names_fold_like_postgres() {
     );
 }
 
+/// 관계는 나온 순서다. 안쪽 서브쿼리의 관계는 바깥에서 보이지 않고, 안에서는 바깥 관계도 보인다(#65 25-14).
 #[test]
-fn relations_are_collected_at_any_depth() {
+fn relations_follow_query_blocks() {
     let found = site(
         "SELECT * FROM public.orders o JOIN users AS u ON o.uid = u.id, items \
          WHERE x IN (SELECT 1 FROM audit.log) AND |",
@@ -219,14 +224,31 @@ fn relations_are_collected_at_any_depth() {
             rel(Some("public"), "orders", Some("o")),
             rel(None, "users", Some("u")),
             rel(None, "items", None),
+        ]
+    );
+    let inner = site(
+        "SELECT * FROM public.orders o JOIN users AS u ON o.uid = u.id, items \
+         WHERE x IN (SELECT 1 FROM audit.log WHERE |)",
+    )
+    .relations;
+    assert_eq!(
+        inner,
+        [
             rel(Some("audit"), "log", None),
+            rel(Some("public"), "orders", Some("o")),
+            rel(None, "users", Some("u")),
+            rel(None, "items", None),
         ]
     );
 }
 
 #[test]
 fn subqueries_and_keywords_are_not_relations() {
-    assert_eq!(site("SELECT * FROM (SELECT 1) s, ONLY t|").relations, []);
+    // 파생 테이블은 열 이름을 모르는 관계다(`SELECT 1`은 이름이 없다).
+    assert_eq!(
+        site("SELECT * FROM (SELECT 1) s, ONLY t|").relations,
+        [derived("s", false, &[], vec![])]
+    );
     assert_eq!(
         site("SELECT * FROM ONLY t WHERE |").relations,
         [rel(None, "t", None)]
@@ -528,4 +550,193 @@ fn alias_starts_with_a_letter() {
     assert_eq!(suggest_alias("2024", &[], pg), "t");
     assert_eq!(suggest_alias("sales_2024", &[], pg), "s");
     assert_eq!(suggest_alias("q1_2024_report", &[], pg), "qr");
+}
+
+// ---- #65 25-14 서브쿼리·CTE 범위
+
+fn derived(name: &str, cte: bool, columns: &[&str], stars: Vec<RelationRef>) -> RelationRef {
+    RelationRef {
+        schema: None,
+        name: name.into(),
+        alias: None,
+        source: RelationSource::Derived(DerivedColumns {
+            cte,
+            columns: columns.iter().map(|column| (*column).into()).collect(),
+            stars,
+        }),
+    }
+}
+
+/// 안쪽 서브쿼리의 관계는 바깥에서 보이지 않는다. 바깥 관계는 안에서 보인다(가까운 블록 먼저).
+#[test]
+fn subquery_relations_are_scoped() {
+    assert_eq!(
+        site("SELECT | FROM a WHERE id IN (SELECT a_id FROM b)").relations,
+        [rel(None, "a", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = |)").relations,
+        [rel(None, "b", None), rel(None, "a", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a WHERE x IN (SELECT y FROM b WHERE z IN (SELECT w FROM c WHERE |))")
+            .relations,
+        [
+            rel(None, "c", None),
+            rel(None, "b", None),
+            rel(None, "a", None)
+        ]
+    );
+    // 조인 괄호는 쿼리 블록이 아니다.
+    assert_eq!(
+        site("SELECT | FROM (a JOIN b ON true) JOIN c ON true").relations,
+        [
+            rel(None, "a", None),
+            rel(None, "b", None),
+            rel(None, "c", None)
+        ]
+    );
+}
+
+/// `UNION`의 둘째 `SELECT`는 자기 관계만 본다.
+#[test]
+fn union_branches_are_separate_blocks() {
+    assert_eq!(
+        site("SELECT a FROM t UNION SELECT | FROM u").relations,
+        [rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("SELECT | FROM t UNION ALL SELECT b FROM u").relations,
+        [rel(None, "t", None)]
+    );
+}
+
+/// CTE는 `SELECT` 목록의 열 이름을 가진 관계다. 열 목록을 쓰면 그것이다.
+#[test]
+fn cte_columns_come_from_select_list() {
+    assert_eq!(
+        site("WITH c AS (SELECT id, name AS n, count(*), t.k FROM t GROUP BY 1) SELECT | FROM c")
+            .relations,
+        [derived("c", true, &["id", "n", "k"], vec![])]
+    );
+    assert_eq!(
+        site("WITH c(a, b) AS (SELECT 1, 2) SELECT | FROM c").relations,
+        [derived("c", true, &["a", "b"], vec![])]
+    );
+    assert_eq!(
+        site("WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) SELECT | FROM c")
+            .relations,
+        [derived("c", true, &["n"], vec![])]
+    );
+    // 별칭을 붙여 쓰면 별칭으로 찾는다.
+    let site = site("WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT | FROM c AS cc");
+    let [found] = site.relations.as_slice() else {
+        panic!("{:?}", site.relations);
+    };
+    assert_eq!(found.alias.as_deref(), Some("cc"));
+    assert!(
+        matches!(&found.source, RelationSource::Derived(d) if d.cte && d.columns == [Box::from("x")])
+    );
+}
+
+/// CTE 안의 `*`는 그 안의 관계 열로 펼친다(app이 트리에서 읽는다).
+#[test]
+fn cte_star_points_to_inner_relations() {
+    assert_eq!(
+        site("WITH c AS (SELECT * FROM public.t x) SELECT | FROM c").relations,
+        [derived(
+            "c",
+            true,
+            &[],
+            vec![rel(Some("public"), "t", Some("x"))]
+        )]
+    );
+    assert_eq!(
+        site("WITH c AS (SELECT u.*, o.id FROM users u JOIN orders o ON true) SELECT | FROM c")
+            .relations,
+        [derived(
+            "c",
+            true,
+            &["id"],
+            vec![rel(None, "users", Some("u"))]
+        )]
+    );
+}
+
+/// 파생 테이블(`FROM (…) 별칭`)도 열 이름을 가진 관계다. 별칭 뒤 열 목록이 있으면 그것이다.
+#[test]
+fn derived_tables_have_select_list_columns() {
+    assert_eq!(
+        site("SELECT x.| FROM (SELECT u.id, u.name FROM users u) x").relations,
+        [derived("x", false, &["id", "name"], vec![])]
+    );
+    assert_eq!(
+        site("SELECT | FROM (VALUES (1, 2)) AS v(a, b)").relations,
+        [derived("v", false, &["a", "b"], vec![])]
+    );
+    assert_eq!(
+        site("SELECT | FROM t, (SELECT 1 AS one) s").relations,
+        [rel(None, "t", None), derived("s", false, &["one"], vec![])]
+    );
+}
+
+/// CTE 본문과 파생 테이블 안에서는 바깥 관계를 보지 않는다. `LATERAL`은 본다.
+#[test]
+fn cte_and_derived_bodies_do_not_see_outer_relations() {
+    assert_eq!(
+        site("WITH c AS (SELECT | FROM t) SELECT * FROM c").relations,
+        [rel(None, "t", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a, (SELECT | FROM b) s").relations,
+        [rel(None, "b", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a, LATERAL (SELECT | FROM b) s").relations,
+        [rel(None, "b", None), rel(None, "a", None)]
+    );
+}
+
+/// 쓰기 문장의 관계는 그대로 보인다. `INSERT … SELECT`의 `SELECT`는 같은 블록이다.
+#[test]
+fn write_statements_keep_their_relations() {
+    assert_eq!(
+        site("INSERT INTO t (a) SELECT | FROM u").relations,
+        [rel(None, "t", None), rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("UPDATE t SET a = u.| FROM u WHERE t.id = u.id").relations,
+        [rel(None, "t", None), rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("DELETE FROM t WHERE id IN (SELECT t_id FROM u WHERE |)").relations,
+        [rel(None, "u", None), rel(None, "t", None)]
+    );
+}
+
+/// CTE 이름은 같은 이름의 테이블을 가린다. 스키마를 붙이면 테이블이다.
+#[test]
+fn cte_shadows_table_of_same_name() {
+    let found =
+        site("WITH users AS (SELECT 1 AS one) SELECT | FROM users, public.users p").relations;
+    assert_eq!(
+        found,
+        [
+            derived("users", true, &["one"], vec![]),
+            rel(Some("public"), "users", Some("p")),
+        ]
+    );
+}
+
+/// MySQL 방언도 같은 범위 규칙이다. 이름은 바꾸지 않는다.
+#[test]
+fn mysql_cte_and_derived_tables() {
+    assert_eq!(
+        my_site("WITH `C` AS (SELECT Id FROM T) SELECT | FROM c").relations,
+        [derived("c", true, &["Id"], vec![])]
+    );
+    assert_eq!(
+        my_site("SELECT | FROM (SELECT Name FROM T) AS D").relations,
+        [derived("D", false, &["Name"], vec![])]
+    );
 }
