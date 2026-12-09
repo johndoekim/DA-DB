@@ -22,7 +22,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
     FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
     ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, WeakEntity, Window, div, list, px,
+    Subscription, TestSupportExt as _, WeakEntity, Window, div, list, px, relative,
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
@@ -1343,17 +1343,27 @@ impl ConnectionPanel {
                     row.child(div().w(TOGGLE_WIDTH).flex_none())
                 }
             })
+            // 넘치는 글은 패널 끝에서 잘리지 않고 말줄임표로 끝난다. 흐린 글이 있으면 그것이 먼저 줄고, 이름은 행의
+            // 70%를 넘을 때만 준다(열이 많은 인덱스에서도 이름이 보이게). 흐린 글이 없으면(이름 없는 제약) 이름이 줄어든다.
             .child(
                 Label::new(name)
                     .id(("tree-name", at))
+                    .map(|label| {
+                        if detail.is_some() {
+                            label.flex_none().max_w(relative(0.7))
+                        } else {
+                            label.min_w_0()
+                        }
+                    })
                     .text_sm()
                     .text_ellipsis(),
             )
             .children(detail.map(|detail| {
                 Label::new(detail)
                     .id(("tree-detail", at))
-                    .flex_none()
+                    .min_w_0()
                     .text_xs()
+                    .text_ellipsis()
                     .text_color(theme.muted_foreground)
             }))
             .on_click(

@@ -10,6 +10,7 @@ use dadb_core::{
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppContext};
 
+use super::tree_gaps::menu_texts;
 use super::{
     Fixture, calls, catalog, child_count, click, clipboard, connect_with, editor_text, exists,
     let_settle, menu_item, open_main_view, press, render, set_catalog, settle, shown, toggle,
@@ -195,6 +196,11 @@ fn unnamed_constraint_has_nothing_to_insert(cx: &mut TestAppContext) {
     assert_eq!(wait_row(cx, handle, primary), "기본 키 (id)");
     assert!(!exists(cx, handle, ("tree-detail", primary as usize)));
 
+    // 이름 복사는 꺼진 채로 보인다. 꺼졌는지는 눌러도 클립보드가 그대로인 것으로 본다.
+    assert_eq!(
+        menu_texts(cx, handle, ("tree-node", primary as usize)),
+        ["이름 복사"]
+    );
     cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
     double_click_node(cx, handle, primary);
     click(cx, handle, ("tree-node", primary as usize));
@@ -217,6 +223,10 @@ fn refresh_reloads_open_folders(cx: &mut TestAppContext) {
     let indexes = child_at(cx, &view, users, 4);
     open(cx, handle, &view, indexes, 1);
 
+    assert_eq!(
+        menu_texts(cx, handle, ("tree-node", functions as usize)),
+        ["새로고침"]
+    );
     // 폴더 메뉴: 새로고침
     menu_item(cx, handle, ("tree-node", functions as usize), 0);
     settle(cx, |_| calls(&state, "objects:public:Functions") == 2);

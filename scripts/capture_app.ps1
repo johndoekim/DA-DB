@@ -28,6 +28,9 @@
    'wait:'로 시작하는 단계는 그 밀리초만큼 기다린다('wait:1500'). 메뉴가 늦게 채워지는 것을 기다릴 때 쓴다.
    'append:'로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다('append:files\shared.sql').
    다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
+   'rclick:'로 시작하는 단계는 그 이름의 요소 가운데를 마우스 오른쪽 단추로 누른다(오른쪽 클릭 메뉴, #68). 'dclick:'은
+   왼쪽 단추로 두 번 누른다('dclick:orders'). 둘은 InvokePattern을 쓰지 않는다.
+   'clipboard' 단계는 그때 클립보드에 든 글을 출력한다. 앱이 복사한 글을 다른 프로그램이 읽는지 볼 때 쓴다(#68).
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
 4. 앱을 끝낸다.
@@ -114,6 +117,7 @@ public static class CaptureApp {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     public static void LeftClick() { mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
+    public static void RightClick() { mouse_event(8, 0, 0, 0, IntPtr.Zero); mouse_event(16, 0, 0, 0, IntPtr.Zero); }
     // 키를 누르거나 뗀다. KEYEVENTF_EXTENDEDKEY(1), KEYEVENTF_KEYUP(2)
     public static void Key(byte vk, bool extended, bool up) { keybd_event(vk, 0, (extended ? 1u : 0u) | (up ? 2u : 0u), IntPtr.Zero); }
     // 포그라운드 잠금을 피하려고 Alt를 한 번 눌렀다 뗀 뒤 맨 앞으로 가져온다(check_ime.ps1과 같다).
@@ -159,14 +163,32 @@ function Find-Named([string]$name) {
   if ($invokable) { $invokable } else { $found | Select-Object -First 1 }
 }
 
-# 요소가 나타날 때까지 기다렸다가 누른다. 늦게 생긴 요소를 놓치지 않게 UI Automation 뿌리를 다시 잡는다.
-function Invoke-Named([string]$name) {
+# 요소가 나타날 때까지 기다린다. 늦게 생긴 요소를 놓치지 않게 UI Automation 뿌리를 다시 잡는다.
+function Wait-Named([string]$name) {
   $deadline = (Get-Date).AddSeconds(5)
   while (-not ($element = Find-Named $name) -or -not $element.Current.IsEnabled) {
     if ((Get-Date) -gt $deadline) { throw "찾지 못했거나 누를 수 없다: $name" }
     Start-Sleep -Milliseconds 200
     $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   }
+  $element
+}
+
+# 요소 가운데를 마우스로 누른다. 'rclick:'은 오른쪽 단추, 'dclick:'은 왼쪽 단추 두 번이다.
+function Invoke-MouseOn([string]$name, [string]$how) {
+  $element = Wait-Named $name
+  [CaptureApp]::Front($script:hwnd)
+  $rect = $element.Current.BoundingRectangle
+  [void][CaptureApp]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+  if ($how -eq 'rclick') { [CaptureApp]::RightClick() }
+  else { [CaptureApp]::LeftClick(); [CaptureApp]::LeftClick() }
+  "누름($how): $name"
+  Start-Sleep -Milliseconds 400
+}
+
+# 요소가 나타날 때까지 기다렸다가 누른다.
+function Invoke-Named([string]$name) {
+  $element = Wait-Named $name
   [CaptureApp]::Front($script:hwnd)
   $pattern = $null
   if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -268,6 +290,9 @@ try {
     if ($step.StartsWith('key:')) { Send-Keys $step.Substring(4) }
     elseif ($step.StartsWith('wait:')) { Start-Sleep -Milliseconds ([int]$step.Substring(5)) }
     elseif ($step.StartsWith('append:')) { Add-ExternalLine $step.Substring(7) }
+    elseif ($step.StartsWith('rclick:')) { Invoke-MouseOn $step.Substring(7) 'rclick' }
+    elseif ($step.StartsWith('dclick:')) { Invoke-MouseOn $step.Substring(7) 'dclick' }
+    elseif ($step -eq 'clipboard') { "클립보드: $(Get-Clipboard -Raw)" }
     else { Invoke-Named $step }
   }
   Start-Sleep -Seconds $WaitSeconds

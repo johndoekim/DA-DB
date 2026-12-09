@@ -128,6 +128,8 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
 - `-Invoke`는 UI Automation 접근성 이름이다. 같은 폴더의 `elements.txt`에 창 안의 이름 있는 요소가 있다.
   - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`, `key:ctrl+pageup`, `key:ctrl+space`, `key:period`로 `.`, #65, `key:f7`처럼 F1~F12, #66). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다.
   - `append:`로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다(`append:files\shared.sql`, #81). 다른 프로그램이 열린 파일을 바꾼 상황을 만든다. 앱은 탭을 고를 때 파일을 보므로 다른 탭을 눌렀다가 돌아온다.
+  - `rclick:`로 시작하는 단계는 그 이름의 요소를 마우스 오른쪽 단추로 누르고(`rclick:orders`, 오른쪽 클릭 메뉴), `dclick:`은 왼쪽 단추로 두 번 누른다(#68). 메뉴 항목은 이어서 이름으로 누른다(`rclick:orders|SELECT 넣기`).
+  - `clipboard` 단계는 그때 클립보드에 든 글을 출력한다(#68). 앱이 복사한 글을 다른 프로그램이 읽는지 본다.
 - `-Seed <폴더>`는 그 폴더의 파일을 앱의 임시 설정 폴더에 복사하고 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣는다. `.toml` 파일의 `{{CONFIG_DIR}}`은 임시 설정 폴더 경로로 바뀐다(TOML 작은따옴표 문자열 안에만 쓴다).
   - `scripts/fixtures/theme_seed`: 운영 태그를 단 SQLite 연결(`운영 확인`, 비밀번호가 필요 없다)과 문법 강조·위험 SQL 확인용 SQL(#60)
   - `scripts/fixtures/tabs_seed`: 같은 연결과 에디터 탭 셋(`새 SQL 1`, 바뀐 파일 탭 `report.sql`, 깨끗한 파일 탭 `daily.sql`). 탭 1의 첫 문장은 몇 초 걸리는 SQLite 쿼리라 다른 탭 실행 중 알림을 볼 수 있다(#61)
@@ -135,6 +137,7 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
   - `scripts/fixtures/commit_seed`: 수동 커밋으로 저장한 운영 SQLite 연결(`운영 확인`)과 쓰기 두 문장(#63). `key:ctrl+a|key:ctrl+enter`로 실행하면 트랜잭션이 열리고, `커밋`·`롤백`을 누르거나 `key:ctrl+shift+c`·`key:ctrl+shift+r`로 끝낸다
   - `scripts/fixtures/value_seed`: 빈 SQLite 연결(`값 확인`)과 값 패널 확인용 SQL 둘(#66). 첫 문장은 40행에 JSON 글자·바이트·NULL·빈 문자열, 둘째 문장은 8번째 행에 큰 값(약 3.6 MB 한 줄 글자, 70,000바이트)이다. `'값 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|쿼리 결과|key:left|key:f7'`로 첫 문장을 실행하고 표 가운데 셀(8번째 행)의 왼쪽 셀을 골라 값 패널을 연다. 둘째 문장은 `key:ctrl+end`로 실행한다. `key:shift+f7`은 `행` 탭이다
   - `scripts/fixtures/files_seed`: 파일 탭 셋과 최근 목록(#81). 탭 1 `korean.sql`은 CP949 파일(에디터 위 줄의 `CP949`), 탭 2 `shared.sql`은 고친 내용이 있는 탭, 탭 3 `other.sql`은 깨끗한 탭이다. `-Invoke '최근'`으로 최근 메뉴를, `'shared.sql ●|append:files\shared.sql|other.sql|shared.sql ●'`로 다른 프로그램의 변경 알림과 `다시 읽기`를 본다
+  - `scripts/fixtures/tree_seed`: 같은 SQLite 파일(`tree.db`, `tree.sql`로 만들었다)에 연결 둘과 탭 둘(#68). `트리 운영`은 읽기 전용·운영 태그, `트리 쓰기`는 쓸 수 있다. DB에는 제약·인덱스(식 인덱스 포함)·트리거(한글 이름 포함)가 든 테이블, `WITHOUT ROWID` 테이블, `INSTEAD OF` 트리거가 든 뷰가 있다. `'트리 운영|연결|wait:1500|orders|key:right|wait:800|인덱스|key:right'`로 폴더를 펼친다. 탭 2(`새 SQL 2`)의 `CREATE TABLE refunds …`를 `트리 쓰기`로 실행한 뒤 `트리 운영`의 `main`을 새로고침하면 새 테이블이 보인다(`'트리 운영|연결|wait:1500|새 SQL 2|트리 쓰기|연결|wait:1500|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|rclick:main|새로고침'`)
 - 찍을 때의 메모리(Private Bytes, `measure_memory.ps1`의 판정 값과 같은 값)도 한 줄 출력한다(#64). 창을 연 상태를 한 번 볼 때 쓴다. 판정은 `measure_memory.ps1`로 한다.
 - `-Theme light|dark`는 앱을 그 테마로 고정해 띄운다(`DADB_PROBE_THEME`). **자식 세션은 같은 사용자라 OS 설정(`HKCU`)을 원래 세션과 함께 쓴다.** 자식 세션에서 Windows의 밝게·어둡게를 바꾸면 작업지시자의 화면도 바뀌므로 이 옵션을 쓴다. 기본값 `os`는 OS 설정을 따른다.
 
