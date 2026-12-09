@@ -41,9 +41,10 @@ async fn commands_report_rows_affected() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
 
+    // 행 수가 없는 명령은 행 수 없이 알린다(#63, 53-1).
     assert_eq!(
         command(&mut *conn, "CREATE TEMP TABLE t (x int4)").await,
-        Some(0)
+        None
     );
     assert_eq!(
         command(&mut *conn, "INSERT INTO t SELECT generate_series(1, 3)").await,

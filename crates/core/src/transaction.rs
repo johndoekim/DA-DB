@@ -34,6 +34,21 @@ impl TransactionStatus {
     }
 }
 
+/// 커밋 방식(#63).
+///
+/// 자동 커밋은 트랜잭션 밖의 문장마다 커밋된다. 수동 커밋은 트랜잭션 밖에서 문장을 실행하면 트랜잭션이 열리고,
+/// `COMMIT`이나 `ROLLBACK`으로 끝낼 때까지 이어진다. PostgreSQL 서버와 SQLite 엔진에는 자동 커밋 끄기가 없어
+/// 드라이버가 문장 앞에 `BEGIN`을 보낸다([`crate::begins_implicitly`]). MySQL 드라이버는 `SET autocommit`을 쓴다(DDL은
+/// 그래도 저절로 커밋된다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitMode {
+    /// 자동 커밋. 트랜잭션 밖의 문장마다 커밋된다.
+    #[default]
+    Auto,
+    /// 수동 커밋. `COMMIT`이나 `ROLLBACK`까지 트랜잭션이 이어진다.
+    Manual,
+}
+
 /// 연결과 따로 트랜잭션 상태를 읽는 칸. [`Connection::transaction_watch`](crate::Connection::transaction_watch)로
 /// 받는다.
 ///

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, SshConfig,
-    Target, TargetKind, TlsMode,
+    AccessMode, CommitMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth,
+    SshConfig, Target, TargetKind, TlsMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +172,8 @@ pub struct ConnectionProfile {
     pub access: AccessMode,
     /// 연결 표시.
     pub tag: ConnectionTag,
+    /// 커밋 방식(#63, 형식 6). 연결할 때의 처음 값이고, 연결한 동안 화면에서 바꿀 수 있다(저장하지 않는다).
+    pub commit: CommitMode,
 }
 
 /// 저장된 연결 대상의 두 모양. core [`Target`]과 같고, 비밀번호 대신 비밀번호를 두는 곳을 든다.
@@ -318,6 +320,18 @@ impl ConnectionProfile {
             target,
             access: self.access,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: self.effective_commit(),
+        }
+    }
+
+    /// 연결할 때 쓰는 커밋 방식(#63). 읽기 전용 연결은 늘 자동 커밋이다. 커밋할 쓰기가 없는데 수동 커밋이면 조회 한 번에
+    /// 트랜잭션이 열려 누를 때까지 잠금(PostgreSQL `AccessShareLock`, MySQL 메타데이터 잠금)과 스냅숏을 쥐고, 운영 DB의
+    /// `ALTER TABLE`과 그 뒤 쿼리를 막는다(최종 검토). 저장한 값은 그대로라 읽기 전용을 끄면 저장한 방식으로 연결한다.
+    #[must_use]
+    pub fn effective_commit(&self) -> CommitMode {
+        match self.access {
+            AccessMode::ReadOnly => CommitMode::Auto,
+            AccessMode::ReadWrite => self.commit,
         }
     }
 }
@@ -349,6 +363,8 @@ pub struct ProfileInput {
     pub access: AccessMode,
     /// 연결 표시.
     pub tag: ConnectionTag,
+    /// 커밋 방식(#63).
+    pub commit: CommitMode,
     /// SSH 터널 칸. 네트워크 모양에서만 쓴다.
     pub ssh: SshInput,
 }
@@ -454,6 +470,7 @@ pub fn build_profile(
         target,
         access: input.access,
         tag: input.tag,
+        commit: input.commit,
     };
     if profile.name.is_empty() {
         profile.name = profile.target();
@@ -640,6 +657,7 @@ mod tests {
             path: String::new(),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
             ssh: SshInput::off(),
         }
     }
@@ -1057,6 +1075,21 @@ mod tests {
         }
     }
 
+    /// 읽기 전용 연결은 저장한 커밋 방식과 상관없이 자동 커밋으로 연결한다. 저장한 값은 그대로다(#63 최종 검토).
+    #[test]
+    fn read_only_connects_with_auto_commit() {
+        use dadb_core::CommitMode;
+
+        let mut profile =
+            build_profile(ConnectionId(1), "postgres", &input("localhost", "5432")).unwrap();
+        profile.commit = CommitMode::Manual;
+
+        assert_eq!(profile.config(None).commit, CommitMode::Manual);
+        profile.access = AccessMode::ReadOnly;
+        assert_eq!(profile.config(None).commit, CommitMode::Auto);
+        assert_eq!(profile.commit, CommitMode::Manual);
+    }
+
     #[test]
     fn config_keeps_password_as_typed() {
         let profile =
@@ -1093,6 +1126,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         };
 
         let label = connection_label(&config);

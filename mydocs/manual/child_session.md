@@ -130,6 +130,7 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
 - `-Seed <폴더>`는 그 폴더의 파일을 앱의 임시 설정 폴더에 복사하고 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣는다. `.toml` 파일의 `{{CONFIG_DIR}}`은 임시 설정 폴더 경로로 바뀐다(TOML 작은따옴표 문자열 안에만 쓴다).
   - `scripts/fixtures/theme_seed`: 운영 태그를 단 SQLite 연결(`운영 확인`, 비밀번호가 필요 없다)과 문법 강조·위험 SQL 확인용 SQL(#60)
   - `scripts/fixtures/tabs_seed`: 같은 연결과 에디터 탭 셋(`새 SQL 1`, 바뀐 파일 탭 `report.sql`, 깨끗한 파일 탭 `daily.sql`). 탭 1의 첫 문장은 몇 초 걸리는 SQLite 쿼리라 다른 탭 실행 중 알림을 볼 수 있다(#61)
+  - `scripts/fixtures/commit_seed`: 수동 커밋으로 저장한 운영 SQLite 연결(`운영 확인`)과 쓰기 두 문장(#63). `key:ctrl+a|key:ctrl+enter`로 실행하면 트랜잭션이 열리고, `커밋`·`롤백`을 누르거나 `key:ctrl+shift+c`·`key:ctrl+shift+r`로 끝낸다
 - `-Theme light|dark`는 앱을 그 테마로 고정해 띄운다(`DADB_PROBE_THEME`). **자식 세션은 같은 사용자라 OS 설정(`HKCU`)을 원래 세션과 함께 쓴다.** 자식 세션에서 Windows의 밝게·어둡게를 바꾸면 작업지시자의 화면도 바뀌므로 이 옵션을 쓴다. 기본값 `os`는 OS 설정을 따른다.
 
 ```powershell

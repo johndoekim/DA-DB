@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use dadb_core::{AccessMode, TlsMode};
+use dadb_core::{AccessMode, CommitMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{
@@ -21,7 +21,7 @@ use crate::ssh::{SshAuthKind, SshAuthProfile, SshProfile};
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -100,6 +100,32 @@ impl From<AccessValue> for AccessMode {
     }
 }
 
+/// 파일의 `commit` 칸(형식 6). core는 serde를 쓰지 않으므로 파일 값은 여기서 정한다.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CommitValue {
+    Auto,
+    Manual,
+}
+
+impl From<CommitMode> for CommitValue {
+    fn from(commit: CommitMode) -> Self {
+        match commit {
+            CommitMode::Auto => Self::Auto,
+            CommitMode::Manual => Self::Manual,
+        }
+    }
+}
+
+impl From<CommitValue> for CommitMode {
+    fn from(commit: CommitValue) -> Self {
+        match commit {
+            CommitValue::Auto => Self::Auto,
+            CommitValue::Manual => Self::Manual,
+        }
+    }
+}
+
 /// 파일의 연결 하나. 프로필과 칸이 같고, TLS 모드는 종류(`tls`)와 CA 파일 경로(`tls_ca_file`) 두 칸으로
 /// 쓴다.
 ///
@@ -129,6 +155,8 @@ struct ProfileRecord {
     path: Option<String>,
     access: AccessValue,
     tag: ConnectionTag,
+    /// 커밋 방식(형식 6).
+    commit: CommitValue,
     /// SSH 터널(형식 5). TOML은 표를 다른 칸 뒤에 쓰므로 마지막에 둔다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<SshRecord>,
@@ -200,6 +228,7 @@ impl ProfileRecord {
             path: None,
             access: profile.access.into(),
             tag: profile.tag,
+            commit: profile.commit.into(),
             ssh: profile.ssh().map(SshRecord::from_profile),
         };
         match &profile.target {
@@ -276,6 +305,7 @@ impl ProfileRecord {
             target,
             access: self.access.into(),
             tag: self.tag,
+            commit: self.commit.into(),
         })
     }
 }
@@ -347,6 +377,9 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
     if version <= 2 {
         upgrade_v2(&mut table)?;
     }
+    if version <= 5 {
+        upgrade_v5(&mut table, version)?;
+    }
     let file: ConnectionsFile = toml::Value::Table(table)
         .try_into()
         .map_err(|err: toml::de::Error| LoadError::Format(err.to_string()))?;
@@ -409,6 +442,29 @@ fn upgrade_v2(table: &mut toml::Table) -> Result<(), LoadError> {
         }
         connection.insert("access".into(), toml::Value::String("read-write".into()));
         connection.insert("tag".into(), toml::Value::String("none".into()));
+    }
+    Ok(())
+}
+
+/// 형식 5 이하를 형식 6으로 바꾼다. 그 연결은 자동 커밋으로 만들어졌으므로 `commit = "auto"`를 넣는다. 형식을 올리면서
+/// 연결 동작이 바뀌지 않게 한다.
+///
+/// 형식 5 이하에 이 칸이 이미 있으면 손으로 잘못 고친 파일이라 읽지 않는다.
+fn upgrade_v5(table: &mut toml::Table, version: i64) -> Result<(), LoadError> {
+    let Some(toml::Value::Array(connections)) = table.get_mut("connections") else {
+        return Ok(());
+    };
+    for (connection, number) in connections.iter_mut().zip(1..) {
+        // 표가 아닌 값은 구조체로 읽을 때 형식 오류가 된다.
+        let Some(connection) = connection.as_table_mut() else {
+            continue;
+        };
+        if connection.contains_key("commit") {
+            return Err(LoadError::Format(format!(
+                "{number}번째 연결: version {version} 파일에는 commit 칸이 없다"
+            )));
+        }
+        connection.insert("commit".into(), toml::Value::String("auto".into()));
     }
     Ok(())
 }
@@ -531,7 +587,7 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    use dadb_core::{AccessMode, TlsMode};
+    use dadb_core::{AccessMode, CommitMode, TlsMode};
 
     use crate::profile::{
         ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage,
@@ -555,6 +611,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 
@@ -581,6 +638,7 @@ mod tests {
             target: ProfileTarget::File { path: path.into() },
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 
@@ -682,7 +740,7 @@ tls = "disable"
             (AccessMode::ReadWrite, ConnectionTag::Untagged)
         );
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert!(text.contains(r#"access = "read-write""#), "{text}");
         assert!(text.contains(r#"tag = "none""#), "{text}");
     }
@@ -727,6 +785,39 @@ tls = "disable"
         }
     }
 
+    /// 커밋 방식(형식 6, #63)은 읽고 쓴 뒤에도 같다.
+    #[test]
+    fn round_trip_keeps_commit_mode() {
+        let profiles = vec![
+            ConnectionProfile {
+                commit: CommitMode::Manual,
+                ..profile(1, "수동", PasswordStorage::Ask)
+            },
+            profile(2, "자동", PasswordStorage::Ask),
+        ];
+
+        let text = render_connections(&profiles);
+
+        assert_eq!(parse_connections(&text).unwrap(), profiles);
+        assert!(text.contains(r#"commit = "manual""#), "{text}");
+        assert!(text.contains(r#"commit = "auto""#), "{text}");
+    }
+
+    /// 형식 5 이하의 연결은 자동 커밋이다. 형식 5에 `commit` 칸이 있으면 손으로 고친 파일이라 읽지 않는다.
+    #[test]
+    fn version_5_file_is_auto_commit() {
+        let current = render_connections(&[profile(1, "연결", PasswordStorage::Ask)]);
+        let v5 = current
+            .replace("version = 6", "version = 5")
+            .replace("commit = \"auto\"\n", "");
+
+        let parsed = parse_connections(&v5).unwrap();
+
+        assert_eq!(parsed[0].commit, CommitMode::Auto);
+        let with_field = current.replace("version = 6", "version = 5");
+        let err = parse_connections(&with_field).unwrap_err();
+        assert!(matches!(err, LoadError::Format(_)), "{err:?}");
+    }
     #[test]
     fn version_2_with_access_field_is_refused() {
         for lines in [
@@ -771,7 +862,7 @@ tls = "disable"
 
         assert_eq!(tls_of(&parsed[0]), TlsMode::Disable);
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
@@ -837,7 +928,7 @@ tls = "disable"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -862,10 +953,10 @@ tls = "disable"
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 6\n").unwrap_err();
+        let err = parse_connections("version = 7\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 6 }),
+            matches!(err, LoadError::NewerVersion { found: 7 }),
             "{err:?}"
         );
     }
@@ -881,7 +972,7 @@ tls = "disable"
             vec![profile(7, "로컬 PG", PasswordStorage::Keychain)]
         );
         let text = render_connections(&parsed);
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert!(!text.contains("path"), "{text}");
     }
 
@@ -996,7 +1087,7 @@ user = "dev"
         let text = render_connections(&profiles);
 
         assert_eq!(profiles[0].ssh(), None);
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert_eq!(parse_connections(&text).unwrap(), profiles);
     }
 

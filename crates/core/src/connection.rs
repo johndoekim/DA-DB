@@ -76,6 +76,8 @@ pub struct ConnectionConfig {
     pub access: AccessMode,
     /// 이 연결을 무엇에 쓰는지. 드라이버는 서버에 알리는 앱 이름을 이것으로 고른다(지원하는 DB만).
     pub purpose: ConnectionPurpose,
+    /// 커밋 방식(#63). 에디터 연결에만 쓴다. 트리 연결은 드라이버가 늘 자동 커밋으로 연다.
+    pub commit: crate::CommitMode,
 }
 
 /// 연결의 용도. 앱은 연결마다 에디터 연결과 스키마 트리 전용 연결을 맺는다. 서버의 연결 목록에서 둘을 가리려고
@@ -188,6 +190,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: crate::ConnectionPurpose::Editor,
+            commit: crate::CommitMode::Auto,
         }
     }
 

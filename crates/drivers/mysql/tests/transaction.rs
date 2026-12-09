@@ -5,7 +5,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use dadb_core::{CommandOutcome, Connection, Execution, TransactionStatus, Value};
+use dadb_core::{
+    CommandOutcome, CommitMode, Connection, ConnectionConfig, ConnectionPurpose, Execution,
+    TransactionStatus, Value,
+};
 
 use common::{
     CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Running, Server, WAIT,
@@ -169,6 +172,67 @@ async fn checks(server: Server) {
 
     commit_after_statement_error(conn).await;
     commit_after_deadlock(&running).await;
+    manual_commit_mode(&running).await;
+    read_cancel_keeps_transaction(&running).await;
+}
+
+/// 서버가 KILL을 받으면 1317로 멈추는, 오래 걸리는 읽기(행마다 5초). `tests/cancel.rs`의 문장과 같은 꼴이다.
+const LONG_READ: &str = "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 \
+     UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6) AS t WHERE SLEEP(5) = 0";
+
+/// 트랜잭션 안의 읽기를 취소해도(KILL QUERY) 트랜잭션과 앞의 쓰기가 남는다. 열린 결과 닫기 규칙이 MySQL·MariaDB 서버에서
+/// 트랜잭션 안 읽기를 취소하는 근거다(`read_cancel_keeps_transaction`, 54-3, #63 최종 검토).
+async fn read_cancel_keeps_transaction(running: &Running) {
+    let config = running.config().await;
+    let mut conn = connect(&config).await;
+    let mut other = connect(&config).await;
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    command(conn.as_mut(), "CREATE TABLE rc (id INT PRIMARY KEY)").await;
+    command(conn.as_mut(), "BEGIN").await;
+    command(conn.as_mut(), "INSERT INTO rc VALUES (1)").await;
+    cancel.reset();
+
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel().await
+    });
+    let read = async {
+        if let Execution::Rows(mut stream) = conn.execute(LONG_READ).await? {
+            while stream.next_chunk(CHUNK).await?.is_some() {}
+        }
+        Ok::<_, dadb_core::QueryError>(())
+    }
+    .await;
+    canceller
+        .await
+        .expect("취소 작업이 끝나야 한다")
+        .expect("취소 요청이 닿아야 한다");
+
+    assert!(
+        matches!(read, Err(dadb_core::QueryError::Cancelled)),
+        "{read:?}"
+    );
+    assert_eq!(
+        watch.get(),
+        TransactionStatus::InTransaction,
+        "읽기 취소 뒤"
+    );
+    conn.cancel_handle().reset();
+    // 같은 트랜잭션에서 앞의 쓰기가 보이고, 다른 연결에서는 커밋 전이라 보이지 않는다.
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT id FROM rc").await,
+        [[Value::Int(1)]]
+    );
+    assert_eq!(
+        all_rows(other.as_mut(), "SELECT id FROM rc").await,
+        Vec::<Vec<Value>>::new()
+    );
+    command(conn.as_mut(), "COMMIT").await;
+    assert_eq!(
+        all_rows(other.as_mut(), "SELECT id FROM rc").await,
+        [[Value::Int(1)]]
+    );
 }
 
 #[tokio::test]
@@ -189,4 +253,54 @@ async fn mariadb_latest() {
 #[tokio::test]
 async fn mariadb_previous() {
     checks(Server::MariaDb(MARIADB_PREVIOUS)).await;
+}
+
+/// 수동 커밋(#63): 연결 설정의 커밋 방식으로 서버의 `autocommit`을 끄고, 연결 중에 바꾼다. 트리 연결은 자동이다.
+async fn manual_commit_mode(running: &Running) {
+    let config = running.config().await;
+    let manual = ConnectionConfig {
+        commit: CommitMode::Manual,
+        ..config.clone()
+    };
+    let mut other = connect(&config).await;
+    command(other.as_mut(), "CREATE TABLE mc (id INT PRIMARY KEY)").await;
+    let mut conn = connect(&manual).await;
+    let watch = conn.transaction_watch();
+    assert_eq!(conn.commit_mode(), CommitMode::Manual);
+    let rows = |rows: Vec<Vec<Value>>| rows.len();
+
+    command(conn.as_mut(), "INSERT INTO mc VALUES (1)").await;
+    assert_eq!(
+        watch.get(),
+        TransactionStatus::InTransaction,
+        "수동 INSERT 뒤"
+    );
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 0);
+    command(conn.as_mut(), "COMMIT").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 1);
+
+    command(conn.as_mut(), "INSERT INTO mc VALUES (2)").await;
+    command(conn.as_mut(), "ROLLBACK").await;
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 1);
+
+    conn.set_commit_mode(CommitMode::Auto)
+        .await
+        .expect("자동으로 바꿔야 한다");
+    command(conn.as_mut(), "INSERT INTO mc VALUES (3)").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle, "자동 INSERT 뒤");
+    assert_eq!(rows(all_rows(other.as_mut(), "SELECT id FROM mc").await), 2);
+
+    let catalog = ConnectionConfig {
+        purpose: ConnectionPurpose::Catalog,
+        ..manual
+    };
+    let mut tree = connect(&catalog).await;
+    assert_eq!(tree.commit_mode(), CommitMode::Auto);
+    command(tree.as_mut(), "INSERT INTO mc VALUES (4)").await;
+    assert_eq!(tree.transaction_watch().get(), TransactionStatus::Idle);
+    // KILL QUERY는 그 문장만 멈춘다(54-3).
+    assert!(dadb_core::Driver::read_cancel_keeps_transaction(
+        &dadb_driver_mysql::MySqlDriver
+    ));
 }

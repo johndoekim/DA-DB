@@ -67,6 +67,11 @@ impl Driver for PostgresDriver {
         SqlDialect::Postgres
     }
 
+    /// 트랜잭션 안의 취소는 읽기라도 트랜잭션 전체를 실패시킨다(`57014` 뒤 `E` 상태).
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        false
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -127,12 +132,18 @@ impl Driver for PostgresDriver {
             Handshake::Done => Transport::Tls,
             Handshake::NotStarted | Handshake::Started => Transport::Plain,
         };
+        // 트리 연결은 늘 자동 커밋이다(#63).
+        let commit = match config.purpose {
+            dadb_core::ConnectionPurpose::Editor => config.commit,
+            dadb_core::ConnectionPurpose::Catalog => dadb_core::CommitMode::Auto,
+        };
         Ok(Box::new(PgConnection::new(
             client,
             tls,
             transport,
             cancel_target,
             log,
+            commit,
         )))
     }
 }

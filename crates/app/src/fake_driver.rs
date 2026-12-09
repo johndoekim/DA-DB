@@ -55,10 +55,11 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, ConnectError, Connection, ConnectionConfig, Date, Driver,
-    Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind, ResultChunk,
-    ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time,
-    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, Value,
+    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date,
+    Driver, Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind,
+    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
+    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
+    Transport, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -176,6 +177,11 @@ pub struct FakeState {
     pub cancel_delay: Mutex<Duration>,
     /// 켜면 취소 요청이 [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다. 받은 것은 바로 센다.
     pub hold_cancels: AtomicBool,
+    /// 드라이버 능력 "트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다"(#63). 연결하기 전에 정한다.
+    pub read_cancel_keeps_transaction: AtomicBool,
+    /// 켜면 트랜잭션 안의 문장을 취소했을 때 SQLite 엔진처럼 트랜잭션 전체를 되돌린다(28-1). 끄면 PostgreSQL 서버처럼
+    /// 실패한 트랜잭션이 된다.
+    pub cancel_rolls_back: AtomicBool,
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
@@ -287,6 +293,12 @@ impl Driver for FakeDriver {
         self.form
     }
 
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        self.state
+            .read_cancel_keeps_transaction
+            .load(Ordering::SeqCst)
+    }
+
     fn dialect(&self) -> SqlDialect {
         SqlDialect::Postgres
     }
@@ -312,6 +324,7 @@ impl Driver for FakeDriver {
                 transport: Transport::Local,
                 access: config.access,
                 transaction: Arc::new(TransactionWatch::new()),
+                commit: editor_commit(config),
             }));
         };
         self.state
@@ -392,7 +405,31 @@ impl Driver for FakeDriver {
             },
             access: config.access,
             transaction: Arc::new(TransactionWatch::new()),
+            commit: editor_commit(config),
         }))
+    }
+}
+
+/// 트랜잭션 안의 문장이 `result`로 끝났을 때 바뀐 트랜잭션 상태. 서버 에러나 취소면 실패한 트랜잭션이고,
+/// [`FakeState::cancel_rolls_back`]이 켜져 있으면 취소는 트랜잭션 전체를 되돌린다(28-1).
+fn after_failure<T>(
+    state: &FakeState,
+    result: &Result<T, QueryError>,
+) -> Option<TransactionStatus> {
+    match result {
+        Err(QueryError::Cancelled) if state.cancel_rolls_back.load(Ordering::SeqCst) => {
+            Some(TransactionStatus::Idle)
+        }
+        Err(QueryError::Server(_) | QueryError::Cancelled) => Some(TransactionStatus::Failed),
+        _ => None,
+    }
+}
+
+/// 연결의 커밋 방식. 실제 드라이버처럼 트리 연결은 늘 자동 커밋이다.
+fn editor_commit(config: &ConnectionConfig) -> CommitMode {
+    match config.purpose {
+        dadb_core::ConnectionPurpose::Editor => config.commit,
+        dadb_core::ConnectionPurpose::Catalog => CommitMode::Auto,
     }
 }
 
@@ -411,6 +448,8 @@ struct FakeConnection {
     /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
     access: AccessMode,
     transaction: Arc<TransactionWatch>,
+    /// 커밋 방식(#63). 수동이면 PostgreSQL 드라이버처럼 트랜잭션 밖의 문장 앞에서 트랜잭션을 연다.
+    commit: CommitMode,
 }
 
 impl FakeConnection {
@@ -483,6 +522,16 @@ impl Connection for FakeConnection {
         Arc::clone(&self.transaction)
     }
 
+    fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        self.state.record(format!("commit-mode:{mode:?}"));
+        self.commit = mode;
+        Ok(())
+    }
+
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
         Arc::new(FakeCancel {
             state: Arc::clone(&self.state),
@@ -535,11 +584,19 @@ impl Connection for FakeConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
-        let result = self.run(sql).await;
-        if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
-            && transaction.get() != TransactionStatus::Idle
+        let state = Arc::clone(&self.state);
+        if self.commit == CommitMode::Manual
+            && transaction.get() == TransactionStatus::Idle
+            && begins_implicitly(sql, SqlDialect::Postgres)
         {
-            transaction.set(TransactionStatus::Failed);
+            state.record("begin".to_owned());
+            transaction.set(TransactionStatus::InTransaction);
+        }
+        let result = self.run(sql).await;
+        if transaction.get() != TransactionStatus::Idle
+            && let Some(after) = after_failure(&state, &result)
+        {
+            transaction.set(after);
         }
         result
     }
@@ -627,6 +684,7 @@ impl FakeConnection {
                 end_read: false,
                 cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
                 state: Arc::clone(&self.state),
+                transaction: Arc::clone(&self.transaction),
             })));
         }
         match sql {
@@ -763,6 +821,8 @@ struct FakeStream {
     /// 결과를 열 때의 취소 요청 수. `stop_streams_on_cancel`이 켜져 있으면 이보다 늘었을 때 취소로 끝난다.
     cancels_at_open: usize,
     state: Arc<FakeState>,
+    /// 연결의 트랜잭션 상태. 받다가 실패하면 PostgreSQL 서버처럼 트랜잭션이 실패한다(35-5).
+    transaction: Arc<TransactionWatch>,
 }
 
 #[async_trait::async_trait]
@@ -772,6 +832,23 @@ impl ResultStream for FakeStream {
     }
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let result = self.read_chunk(limit).await;
+        // 실제 드라이버처럼 트랜잭션 안에서 받다가 실패(취소 포함)하면 실패한 트랜잭션이다(35-5).
+        if self.transaction.get() != TransactionStatus::Idle
+            && let Some(after) = after_failure(&self.state, &result)
+        {
+            self.transaction.set(after);
+        }
+        result
+    }
+
+    fn finished(&self) -> bool {
+        self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+}
+
+impl FakeStream {
+    async fn read_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         // 행 하나를 FAKE_ROW_BYTES로 센다. 합이 한도 이상이 되는 행까지 넣는다.
         self.state.chunk_requests.fetch_add(1, Ordering::SeqCst);
         if self.state.stop_streams_on_cancel.load(Ordering::SeqCst)
@@ -807,10 +884,6 @@ impl ResultStream for FakeStream {
         let chunk = fake_chunk(self.next, rows);
         self.next += rows;
         Ok(Some(chunk))
-    }
-
-    fn finished(&self) -> bool {
-        self.next == self.total && (!self.lazy_end || self.end_read)
     }
 }
 
@@ -905,6 +978,7 @@ mod tests {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         }
     }
 

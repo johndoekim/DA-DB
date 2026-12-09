@@ -119,6 +119,7 @@ async fn unresponsive_server_times_out() {
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,
+        commit: dadb_core::CommitMode::Auto,
     };
 
     let start = Instant::now();
@@ -215,6 +216,7 @@ async fn unsupported_auth_method_is_reported() {
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
+            commit: dadb_core::CommitMode::Auto,
         };
 
         let Err(err) = PostgresDriver.connect(&config).await else {
@@ -248,6 +250,7 @@ async fn auth_failure_keeps_its_reason() {
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,
+        commit: dadb_core::CommitMode::Auto,
     };
 
     let Err(err) = PostgresDriver.connect(&config).await else {
@@ -277,6 +280,7 @@ async fn file_target_is_unsupported() {
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,
+        commit: dadb_core::CommitMode::Auto,
     };
 
     let Err(err) = PostgresDriver.connect(&config).await else {

@@ -6,9 +6,10 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, Connection,
-    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
-    TransactionWatch, Transport, client_copy, is_commit,
+    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
+    Connection, Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
+    is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -31,6 +32,8 @@ pub(crate) struct PgConnection {
     transport: Transport,
     /// 소켓에서 엿본 트랜잭션 상태(`ready.rs`).
     ready: Arc<ReadyLog>,
+    /// 커밋 방식(#63). 수동이면 트랜잭션 밖의 문장 앞에 `BEGIN`을 보낸다.
+    commit: CommitMode,
 }
 
 impl PgConnection {
@@ -40,6 +43,7 @@ impl PgConnection {
         transport: Transport,
         target: CancelTarget,
         ready: Arc<ReadyLog>,
+        commit: CommitMode,
     ) -> Self {
         let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls, target));
         Self {
@@ -47,7 +51,17 @@ impl PgConnection {
             cancel,
             transport,
             ready,
+            commit,
         }
+    }
+
+    /// 수동 커밋에서 이 문장 앞에 `BEGIN`을 보낼지(psql `AUTOCOMMIT off`와 같다). 트랜잭션 밖(`I`)이거나 상태를 알 수
+    /// 없을 때(경계를 잃음) 보낸다. 이미 트랜잭션 안이면 서버는 `BEGIN`에 경고만 낸다. 실패한 트랜잭션에서는
+    /// 보내지 않는다(어차피 거절된다).
+    fn needs_begin(&self, sql: &str) -> bool {
+        self.commit == CommitMode::Manual
+            && (self.ready.is_blind() || self.ready.watch().get() == TransactionStatus::Idle)
+            && begins_implicitly(sql, SqlDialect::Postgres)
     }
 }
 
@@ -75,6 +89,16 @@ impl Connection for PgConnection {
         self.ready.watch()
     }
 
+    fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
+        // 서버에 알릴 것이 없다. 다음 문장부터 `BEGIN`을 붙이거나 붙이지 않는다.
+        self.commit = mode;
+        Ok(())
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         // STDIN·STDOUT COPY는 일반 실행 경로로 받을 수 없어, 보내면 연결이 COPY 상태에 묶인다.
@@ -83,6 +107,16 @@ impl Connection for PgConnection {
         }
         let cancel = &self.cancel;
         let to_query_error = |err| query_error(err, cancel.was_requested());
+        if self.needs_begin(sql) {
+            settled(
+                self.client
+                    .batch_execute("BEGIN")
+                    .await
+                    .map_err(to_query_error),
+                &self.ready,
+            )
+            .await?;
+        }
 
         // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 쓰지 않는다.
         // - 처음 보는 사용자 정의 타입의 열이 있으면, 같은 연결로 타입을 조회하는 응답이 이 결과 뒤에 줄을
@@ -152,8 +186,14 @@ impl Connection for PgConnection {
                 } else {
                     CommandOutcome::Done
                 };
+            // 행 수가 없는 태그(`COMMIT`, `CREATE TABLE` 등)는 `tokio-postgres`가 0행으로 바꾼다. 행 수 없이 알린다(53-1).
+            let rows_affected = if self.ready.last_cycle_uncounted() {
+                None
+            } else {
+                rows.rows_affected()
+            };
             return Ok(Execution::Command {
-                rows_affected: rows.rows_affected(),
+                rows_affected,
                 outcome,
             });
         }

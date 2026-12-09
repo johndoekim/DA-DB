@@ -62,6 +62,12 @@ impl Driver for SqliteDriver {
         SqlDialect::Sqlite
     }
 
+    /// 읽기 문장의 취소는 그 문장만 멈추고 트랜잭션을 남긴다. 쓰기 취소는 트랜잭션 전체를 되돌리지만, 화면은 쓰기를 취소로
+    /// 닫지 않는다.
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        true
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -96,10 +102,16 @@ impl Driver for SqliteDriver {
             .map_err(|_| unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과")))?
             .map_err(unreachable)??;
         let cancel = Arc::new(SqliteCancelHandle::new(marks, interrupt));
+        // 트리 연결은 늘 자동 커밋이다(#63).
+        let commit = match config.purpose {
+            dadb_core::ConnectionPurpose::Editor => config.commit,
+            dadb_core::ConnectionPurpose::Catalog => dadb_core::CommitMode::Auto,
+        };
         Ok(Box::new(SqliteConnection::new(
             requests,
             cancel,
             transaction,
+            commit,
         )))
     }
 }

@@ -11,7 +11,7 @@ use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
 use crate::sql_check::SqlDialect;
-use crate::transaction::TransactionWatch;
+use crate::transaction::{CommitMode, TransactionWatch};
 
 /// DB 종류 하나의 드라이버.
 #[async_trait::async_trait]
@@ -41,6 +41,16 @@ pub trait Driver: Send + Sync {
     /// [`ConnectError::ReadOnlyNotApplied`].
     async fn connect(&self, config: &ConnectionConfig)
     -> Result<Box<dyn Connection>, ConnectError>;
+
+    /// 트랜잭션 안에서 읽기 문장을 취소해도 트랜잭션이 남는지(#63, 54-3). 화면은 트랜잭션 안의 열린 결과를
+    /// 닫을 때 이 값이 참이면 취소하고, 거짓이면 남은 행을 받아서 버린다. 쓰기 문장은 이 값과 상관없이 취소하지
+    /// 않는다(쓰기를 잃는다).
+    ///
+    /// 기본값은 거짓(받아서 버린다, 안전 쪽)이다. PostgreSQL 서버는 트랜잭션 안의 취소가 트랜잭션 전체를 실패시켜
+    /// 거짓이다. MySQL·SQLite는 읽기 취소가 그 문장만 멈춰 참이다.
+    fn read_cancel_keeps_transaction(&self) -> bool {
+        false
+    }
 }
 
 /// 드라이버가 받는 연결 설정의 모양.
@@ -104,6 +114,18 @@ pub trait Connection: Send {
     /// 상태로 맞춘다. 에러를 돌려줄 때도 그렇다. 다만 다 받지 않은 결과를 버린 뒤 드라이버가 뒤에서 남은 응답을
     /// 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
     fn transaction_watch(&self) -> Arc<TransactionWatch>;
+
+    /// 지금 커밋 방식. 연결할 때 [`ConnectionConfig::commit`]으로 시작한다.
+    fn commit_mode(&self) -> CommitMode;
+
+    /// 커밋 방식을 바꾼다(#63). 열린 결과가 연결을 빌리는 동안에는 부를 수 없다. 열린 트랜잭션은 그대로 둔다
+    /// (MySQL 서버는 자동 커밋으로 바꾸며 열린 트랜잭션을 커밋한다. 화면은 트랜잭션이 열려 있으면 자동으로
+    /// 바꾸지 않는다).
+    ///
+    /// # Errors
+    ///
+    /// 서버에 알리지 못하면(MySQL `SET autocommit`) 그 에러. 그때 커밋 방식은 그대로다.
+    async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
 
     /// 문장 하나를 실행한다.
     ///

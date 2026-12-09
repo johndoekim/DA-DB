@@ -100,33 +100,60 @@ fn is_write(dialect: SqlDialect, access: AccessMode, sql: &str) -> bool {
     }
 }
 
-/// 오래 열린 결과를 닫는 방법.
+/// 열린 결과(더 받을 행이 남은 결과)를 닫는 방법.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleClose {
+pub enum CloseHow {
     /// 취소를 보내고 결과가 끝날 때까지 받는다. 잃을 작업이 없다.
     Cancel,
     /// 취소하지 않고 남은 행을 끝까지 받아서 버린다.
     Drain,
 }
 
-/// 오래 열린 결과를 닫는 방법. `transaction`은 그 결과를 받는 동안의 상태 칸 값(문장 앞의 상태)이다.
+/// 열린 결과를 닫는 방법(#63, 수행계획서 4절). 오래 열린 결과, 다시 실행과 같은 연결의 다른 탭 실행, 내보내기 실패,
+/// 커밋 앞에서 세션이 이 규칙으로 닫는다. 사용자가 누른 취소와 연결을 버리는 일은 늘 취소한다(잃는 작업 확인을
+/// 거친다). `transaction`은 그 결과를 받는 동안의 상태 칸 값(문장 앞의 상태)이고, `read_cancel_keeps_transaction`은
+/// 드라이버 능력([`dadb_core::Driver::read_cancel_keeps_transaction`])이다.
 ///
-/// 트랜잭션 밖의 읽기만 취소한다.
-/// - 트랜잭션 안에서 취소하면 PostgreSQL 서버는 트랜잭션을 실패 상태로 만들어 커밋하지 않은 변경을 잃는다.
-/// - 트랜잭션 밖이어도 쓰기 결과(`DELETE … RETURNING`, `CALL`)는 문장이 끝나야 커밋된다. 취소하면 되돌리는
-///   서버(SQLite, MariaDB)가 있고, 사용자는 첫 묶음을 보고 실행됐다고 알고 있다.
-pub fn idle_close(
+/// - 쓰기 결과(`DELETE … RETURNING`, `CALL`)는 취소하지 않는다. 문장이 끝나야 커밋되고, 취소하면 되돌리는 서버(SQLite,
+///   MariaDB)가 있으며, 사용자는 첫 묶음을 보고 실행됐다고 알고 있다(22-1).
+/// - 읽기는 트랜잭션 밖이면 취소한다. 트랜잭션 안이면 드라이버가 읽기 취소에도 트랜잭션이 남는다고 할 때만 취소한다
+///   (54-3). PostgreSQL 서버는 트랜잭션 안의 취소가 트랜잭션을 실패 상태로 만들어 커밋하지 않은 변경을 잃는다(54-1).
+pub fn close_rule(
     dialect: SqlDialect,
     access: AccessMode,
     sql: &str,
     transaction: TransactionStatus,
-) -> IdleClose {
-    match transaction {
-        TransactionStatus::Idle if !is_write(dialect, access, sql) => IdleClose::Cancel,
-        TransactionStatus::Idle | TransactionStatus::InTransaction | TransactionStatus::Failed => {
-            IdleClose::Drain
-        }
+    read_cancel_keeps_transaction: bool,
+) -> CloseHow {
+    if is_write(dialect, access, sql) {
+        return CloseHow::Drain;
     }
+    match transaction {
+        TransactionStatus::Idle => CloseHow::Cancel,
+        TransactionStatus::InTransaction | TransactionStatus::Failed
+            if read_cancel_keeps_transaction =>
+        {
+            CloseHow::Cancel
+        }
+        TransactionStatus::InTransaction | TransactionStatus::Failed => CloseHow::Drain,
+    }
+}
+
+/// 실행 중인 문장을 취소하면 트랜잭션을 잃는지(#63 최종 검토). 잃으면 그 트랜잭션 상태다. 다시 실행과 탭 닫기·옮기기는
+/// 실행 중인 문장을 취소한다. 드라이버가 트랜잭션 안의 읽기 취소에도 트랜잭션이 남는다고 하지 않으면(PostgreSQL) 읽기를
+/// 취소해도 트랜잭션이 실패해 커밋하지 않은 변경을 잃으므로 묻는다. 쓰기는 실행 중인 쓰기 확인이 따로 묻지만, 같은
+/// 드라이버에서는 트랜잭션도 잃으므로 함께 적는다. 읽기 전용 연결은 잃을 쓰기가 없다.
+pub fn cancel_loses_transaction(
+    access: AccessMode,
+    running: Option<&str>,
+    transaction: TransactionStatus,
+    read_cancel_keeps_transaction: bool,
+) -> Option<TransactionStatus> {
+    (running.is_some()
+        && access == AccessMode::ReadWrite
+        && transaction != TransactionStatus::Idle
+        && !read_cancel_keeps_transaction)
+        .then_some(transaction)
 }
 
 /// 연결을 버리면(다른 연결로 연결, 다시 연결, 연결된 항목 삭제, 창 닫기) 잃는 작업.
@@ -138,20 +165,23 @@ pub struct LosingWork {
     pub transaction: Option<TransactionStatus>,
 }
 
-/// 연결을 버리면 잃는 작업. 없으면 `None`이다.
+/// 연결을 버리면 잃는 작업. 없으면 `None`이다. `running`은 연결에서 돌고 있는 문장들이다: 실행 중인 문장과, 취소하지
+/// 않고 남은 행을 받아서 버리는 중인 결과의 문장(22-1). 그 가운데 첫 쓰기를 넣는다.
 ///
 /// 읽기 전용 연결은 늘 `None`이다. 실행 중인 문장이 쓰기일 수 없고, 열린 트랜잭션에도 롤백될 쓰기가 없다.
 /// 실패한 트랜잭션도 넣는다. `ROLLBACK TO SAVEPOINT`로 앞의 변경을 되살릴 수 있기 때문이다.
-pub fn losing_work(
+pub fn losing_work<'a>(
     dialect: SqlDialect,
     access: AccessMode,
-    running: Option<&str>,
+    running: impl IntoIterator<Item = &'a str>,
     transaction: TransactionStatus,
 ) -> Option<LosingWork> {
     if access == AccessMode::ReadOnly {
         return None;
     }
-    let running_write = running_write(dialect, access, running);
+    let running_write = running
+        .into_iter()
+        .find_map(|sql| running_write(dialect, access, Some(sql)));
     let transaction = match transaction {
         TransactionStatus::Idle => None,
         open @ (TransactionStatus::InTransaction | TransactionStatus::Failed) => Some(open),
@@ -211,8 +241,8 @@ mod tests {
     use dadb_core::TransactionStatus;
 
     use super::{
-        IdleClose, LosingWork, RiskLine, RunCheck, check_run, idle_close, losing_work, risk_text,
-        statement_preview,
+        CloseHow, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, close_rule,
+        losing_work, risk_text, statement_preview,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -227,8 +257,14 @@ mod tests {
             "EXPLAIN SELECT 1",
         ] {
             assert_eq!(
-                idle_close(PG, AccessMode::ReadWrite, sql, TransactionStatus::Idle),
-                IdleClose::Cancel,
+                close_rule(
+                    PG,
+                    AccessMode::ReadWrite,
+                    sql,
+                    TransactionStatus::Idle,
+                    false
+                ),
+                CloseHow::Cancel,
                 "{sql}"
             );
         }
@@ -245,8 +281,14 @@ mod tests {
             (SqlDialect::Sqlite, "INSERT INTO t VALUES (1) RETURNING *"),
         ] {
             assert_eq!(
-                idle_close(dialect, AccessMode::ReadWrite, sql, TransactionStatus::Idle),
-                IdleClose::Drain,
+                close_rule(
+                    dialect,
+                    AccessMode::ReadWrite,
+                    sql,
+                    TransactionStatus::Idle,
+                    false
+                ),
+                CloseHow::Drain,
                 "{sql}"
             );
         }
@@ -258,9 +300,41 @@ mod tests {
         for access in [AccessMode::ReadWrite, AccessMode::ReadOnly] {
             for transaction in [TransactionStatus::InTransaction, TransactionStatus::Failed] {
                 assert_eq!(
-                    idle_close(PG, access, "SELECT * FROM t", transaction),
-                    IdleClose::Drain,
+                    close_rule(PG, access, "SELECT * FROM t", transaction, false),
+                    CloseHow::Drain,
                     "{access:?} {transaction:?}"
+                );
+            }
+        }
+    }
+
+    /// 드라이버가 읽기 취소에도 트랜잭션이 남는다고 하면(MySQL, SQLite) 트랜잭션 안의 읽기도 취소한다. 쓰기는 그래도
+    /// 받아서 버린다(54-3).
+    #[test]
+    fn read_inside_transaction_is_cancelled_when_driver_keeps_it() {
+        for dialect in [SqlDialect::MySql, SqlDialect::Sqlite] {
+            for transaction in [TransactionStatus::InTransaction, TransactionStatus::Failed] {
+                assert_eq!(
+                    close_rule(
+                        dialect,
+                        AccessMode::ReadWrite,
+                        "SELECT * FROM t",
+                        transaction,
+                        true
+                    ),
+                    CloseHow::Cancel,
+                    "{dialect:?} {transaction:?}"
+                );
+                assert_eq!(
+                    close_rule(
+                        dialect,
+                        AccessMode::ReadWrite,
+                        "DELETE FROM t RETURNING *",
+                        transaction,
+                        true
+                    ),
+                    CloseHow::Drain,
+                    "{dialect:?} {transaction:?}"
                 );
             }
         }
@@ -271,8 +345,14 @@ mod tests {
     fn read_only_connection_cancels_any_statement_outside_transaction() {
         for (dialect, sql) in [(SqlDialect::MySql, "CALL p()"), (PG, "SELECT f()")] {
             assert_eq!(
-                idle_close(dialect, AccessMode::ReadOnly, sql, TransactionStatus::Idle),
-                IdleClose::Cancel,
+                close_rule(
+                    dialect,
+                    AccessMode::ReadOnly,
+                    sql,
+                    TransactionStatus::Idle,
+                    false
+                ),
+                CloseHow::Cancel,
                 "{sql}"
             );
         }
@@ -319,6 +399,61 @@ mod tests {
         for transaction in [Idle, InTransaction, Failed] {
             assert_eq!(losing_work(PG, ReadOnly, write, transaction), None);
         }
+    }
+
+    /// 실행 중인 문장을 취소하면 트랜잭션을 잃는 경우: 트랜잭션 안이고, 드라이버가 읽기 취소에도 트랜잭션이 남는다고
+    /// 하지 않으며(PostgreSQL), 쓰기 연결일 때(#63 최종 검토).
+    #[test]
+    fn cancel_loses_transaction_only_where_cancel_fails_it() {
+        use AccessMode::{ReadOnly, ReadWrite};
+        use TransactionStatus::{Failed, Idle, InTransaction};
+        let read = Some("SELECT pg_sleep(10)");
+
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, InTransaction, false),
+            Some(InTransaction)
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, Failed, false),
+            Some(Failed)
+        );
+        assert_eq!(cancel_loses_transaction(ReadWrite, read, Idle, false), None);
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, InTransaction, true),
+            None
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadOnly, read, InTransaction, false),
+            None
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, None, InTransaction, false),
+            None
+        );
+    }
+
+    /// 실행 중인 읽기 뒤에 받아서 버리는 중인 쓰기가 있으면 그 쓰기를 넣는다(#63, 22-1).
+    #[test]
+    fn losing_work_takes_first_write_among_running() {
+        use AccessMode::ReadWrite;
+        use TransactionStatus::Idle;
+
+        assert_eq!(
+            losing_work(
+                PG,
+                ReadWrite,
+                ["SELECT 1", "DELETE FROM t RETURNING id"],
+                Idle
+            ),
+            Some(LosingWork {
+                running_write: Some("DELETE FROM t RETURNING id".to_owned()),
+                transaction: None,
+            })
+        );
+        assert_eq!(
+            losing_work(PG, ReadWrite, ["SELECT 1", "SELECT 2"], Idle),
+            None
+        );
     }
 
     #[test]

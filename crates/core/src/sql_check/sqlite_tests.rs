@@ -263,3 +263,31 @@ fn cte_named_like_a_statement_does_not_hide_the_main_one() {
         assert!(!is_read_only_sql(sql, dialect), "{dialect:?}");
     }
 }
+
+/// SQLite 엔진에서는 `VACUUM`만 트랜잭션 밖에서 실행한다(#63).
+#[test]
+fn sqlite_begins_implicitly_except_transaction_vacuum_attach_and_pragma() {
+    let begins = |sql| super::begins_implicitly(sql, SqlDialect::Sqlite);
+    assert!(begins("INSERT INTO t VALUES (1)"));
+    assert!(begins("SELECT 1"));
+    assert!(begins("CREATE TABLE t (a)"));
+    for sql in [
+        "BEGIN",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        // 트랜잭션 안에서 에러가 나거나(ATTACH, DETACH, journal_mode) 아무 일도 하지 않는다(foreign_keys).
+        "ATTACH DATABASE 'other.db' AS other",
+        "DETACH other",
+        "PRAGMA journal_mode = WAL",
+        "pragma foreign_keys = on",
+        "PRAGMA table_info(t)",
+        "",
+    ] {
+        assert!(!begins(sql), "{sql}");
+    }
+}

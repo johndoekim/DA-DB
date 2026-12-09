@@ -540,6 +540,7 @@ async fn unix_socket_tracks_status_and_cancels() {
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,
+        commit: dadb_core::CommitMode::Auto,
     };
     let mut conn = connect(&config).await;
     let watch = conn.transaction_watch();
