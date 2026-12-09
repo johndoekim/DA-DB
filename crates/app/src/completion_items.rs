@@ -12,10 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use dadb_core::{
-    CandidateGroup, CompletionSite, DerivedColumns, KeywordCase, Place, RelationKind,
-    RelationPlace, RelationRef, RelationSource, SqlDialect, StatementIndex, completion_keywords,
-    completion_site, display_label, is_exact_match, quote_identifier, rank_candidates, same_name,
-    suggest_alias,
+    CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, KeywordCase, Place,
+    RelationKind, RelationPlace, RelationRef, RelationRole, RelationSource, SqlDialect,
+    StarSources, StatementIndex, completion_keywords, completion_site, display_label,
+    is_exact_match, quote_identifier, rank_candidates, same_name, suggest_alias,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -113,7 +113,7 @@ pub fn suggest(
     )
 }
 
-/// [`suggest`]와 같지만 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
+/// 커서 자리의 후보. 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
 /// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다.
 pub fn suggest_in(
     text: &Rope,
@@ -442,11 +442,10 @@ fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
 }
 
 /// CTE·파생 테이블의 설명.
-fn derived_detail(columns: &DerivedColumns) -> &'static str {
-    if columns.cte {
-        CTE_DETAIL
-    } else {
-        DERIVED_DETAIL
+fn derived_detail(kind: DerivedKind) -> &'static str {
+    match kind {
+        DerivedKind::Cte => CTE_DETAIL,
+        DerivedKind::Subquery => DERIVED_DETAIL,
     }
 }
 
@@ -467,19 +466,23 @@ fn push_relation_columns<'a>(
             }
         }
         RelationSource::Derived(columns) => {
-            out.extend(columns.columns.iter().map(|name| Candidate {
-                name,
-                kind: Kind::Column {
-                    type_name: derived_detail(columns),
-                    relation: &relation.name,
-                    qualifier: None,
-                },
-            }));
-            for star in &columns.stars {
-                if let Some(id) =
-                    find_relation(tree, star.schema.as_deref(), &star.name, dialect, missing)
-                {
-                    push_columns(tree, id, missing, out);
+            for column in &columns.columns {
+                match column {
+                    DerivedColumn::Name(name) => out.push(Candidate {
+                        name,
+                        kind: Kind::Column {
+                            type_name: derived_detail(columns.kind),
+                            relation: &relation.name,
+                            qualifier: None,
+                        },
+                    }),
+                    DerivedColumn::AllOf(all) => {
+                        if let Some(id) =
+                            find_relation(tree, all.schema.as_deref(), &all.name, dialect, missing)
+                        {
+                            push_columns(tree, id, missing, out);
+                        }
+                    }
                 }
             }
         }
@@ -709,7 +712,7 @@ fn statement_names<'a>(
     for (relation, id) in site.relations.iter().zip(&resolved) {
         if seen.insert(&*relation.name) {
             let detail = match &relation.source {
-                RelationSource::Derived(columns) => derived_detail(columns),
+                RelationSource::Derived(columns) => derived_detail(columns.kind),
                 RelationSource::Catalog => id
                     .and_then(|id| relation_kind(tree, id))
                     .map_or(UNKNOWN_RELATION_DETAIL, relation_kind_text),
@@ -725,8 +728,9 @@ fn statement_names<'a>(
 /// `*` 펼치기(#65 25-12). 요청할 때만 후보 하나("열 N개로 펼치기")를 낸다. 넣으면 `*`나 `이름.*`를 열 목록으로
 /// 바꾼다. 관계가 여럿이면 열 앞에 별칭(없으면 관계 이름)을, `이름.*`면 그 이름을 붙인다.
 ///
-/// 열을 아직 불러오지 않았으면 기다린다(`missing`). 트리에서 찾지 못한 관계가 있으면 틀린 목록을 넣지 않게 후보를
-/// 내지 않는다.
+/// 열을 아직 불러오지 않았으면 기다린다(`missing`). 서버의 `*`와 같은 목록을 만들 수 없으면 틀린 목록을 넣지 않게
+/// 후보를 내지 않는다: 트리에서 찾지 못한 관계, 이름을 모르는 열이 있는 CTE·파생 테이블, 읽지 못한 `FROM` 항목이나
+/// `NATURAL`·`USING` 조인이 있는 블록이다. 쓰는 대상(`INSERT INTO t`)은 넣지 않는다(최종 검토).
 #[expect(
     clippy::too_many_arguments,
     reason = "suggest_in의 같은 값들(문장 글과 그 자리)을 넘긴다"
@@ -747,21 +751,30 @@ fn star_suggestions(
         items: Vec::new(),
         missing,
     };
-    let (Place::Star { qualifier }, Trigger::Invoked, Some(tree)) = (&site.place, trigger, names)
+    let (
+        Place::Star {
+            qualifier,
+            sources: StarSources::Known,
+        },
+        Trigger::Invoked,
+        Some(tree),
+    ) = (&site.place, trigger, names)
     else {
         return none(Vec::new());
     };
+    let sources = site
+        .relations
+        .iter()
+        .filter(|relation| relation.role == RelationRole::Source);
     let chosen: Vec<&RelationRef> = match qualifier {
-        Some(qualifier) => site
-            .relations
-            .iter()
+        Some(qualifier) => sources
             .filter(|relation| {
                 let name = relation.alias.as_deref().unwrap_or(&relation.name);
                 same_name(qualifier, name, dialect)
             })
             .take(1)
             .collect(),
-        None => site.relations.iter().collect(),
+        None => sources.collect(),
     };
     if chosen.is_empty() {
         return none(Vec::new());
@@ -770,7 +783,24 @@ fn star_suggestions(
     let mut columns: Vec<String> = Vec::new();
     for relation in &chosen {
         let resolved = resolve(relation, tree, dialect, &mut missing);
-        if matches!(relation.source, RelationSource::Catalog) && resolved.is_none() {
+        let known = match &relation.source {
+            RelationSource::Catalog => resolved.is_some(),
+            RelationSource::Derived(derived) => {
+                derived.completeness == Completeness::Complete
+                    && derived.columns.iter().all(|column| match column {
+                        DerivedColumn::Name(_) => true,
+                        DerivedColumn::AllOf(all) => find_relation(
+                            tree,
+                            all.schema.as_deref(),
+                            &all.name,
+                            dialect,
+                            &mut missing,
+                        )
+                        .is_some(),
+                    })
+            }
+        };
+        if !known {
             return none(missing);
         }
         let mut found = Vec::new();
@@ -1353,6 +1383,32 @@ mod tests {
         assert_eq!(waiting.missing.len(), 1);
         let unknown = named(&fixture(), "SELECT *| FROM users, nope", Trigger::Invoked);
         assert_eq!(unknown.items, [] as [CompletionItem; 0]);
+    }
+
+    /// `*` 펼치기는 쓰는 대상을 넣지 않고, CTE의 열은 서버 순서로 펼친다. 서버의 `*`와 같은 목록을 만들 수 없으면
+    /// 내지 않는다(최종 검토).
+    #[test]
+    fn star_matches_server_columns_or_stays_quiet() {
+        let expand = |marked: &str| {
+            let found = named(&fixture(), marked, Trigger::Invoked);
+            found.items.first().map(|item| edit(item).2.to_owned())
+        };
+        assert_eq!(
+            expand("INSERT INTO archive SELECT *| FROM orders").as_deref(),
+            Some("id, user_id, total")
+        );
+        assert_eq!(
+            expand("WITH c AS (SELECT *, 1 AS extra FROM users) SELECT *| FROM c").as_deref(),
+            Some("id, email, note, extra")
+        );
+        for marked in [
+            "WITH c AS (SELECT id, count(*) FROM orders GROUP BY 1) SELECT *| FROM c",
+            "SELECT *| FROM users u JOIN orders o USING (id)",
+            "SELECT *| FROM users u, generate_series(1, 3) g",
+            "WITH c AS (SELECT * FROM nope) SELECT *| FROM c",
+        ] {
+            assert_eq!(expand(marked), None, "{marked}");
+        }
     }
 
     /// 25-14: CTE와 파생 테이블의 열을 낸다. CTE는 같은 이름의 테이블을 가린다.

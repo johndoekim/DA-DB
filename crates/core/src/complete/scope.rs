@@ -9,11 +9,16 @@
 //!
 //! CTE와 파생 테이블은 그 `SELECT` 목록이 내는 열 이름을 가진 관계다([`DerivedColumns`]).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use super::site::{identifier_name, is_alias, is_identifier, is_prefix};
-use super::{DerivedColumns, RelationPlace, RelationRef, RelationSource, same_name};
+use super::{
+    Completeness, DerivedColumn, DerivedColumns, DerivedKind, RelationPlace, RelationRef,
+    RelationRole, RelationSource, StarSources, same_name,
+};
+use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Token, TokenKind};
 
@@ -184,8 +189,14 @@ impl Blocks {
 pub(super) enum Reach {
     /// 커서 블록과 그 블록이 보는 바깥 블록
     Visible,
-    /// 커서 블록만(`*` 펼치기)
+    /// 커서 블록만(`*` 펼치기). 쓰는 대상(`INSERT INTO t`)은 뺀다.
     OwnBlock,
+}
+
+/// 커서에서 보이는 관계와, 커서 블록의 `FROM` 항목을 다 읽었는지.
+pub(super) struct Visible {
+    pub relations: Vec<RelationRef>,
+    pub sources: StarSources,
 }
 
 /// 커서에서 보이는 관계. 커서 블록부터 바깥으로, 블록 안에서는 나온 순서다. `before`는 친 단어 앞의 토큰 수다.
@@ -203,7 +214,7 @@ pub(super) fn visible_relations(
     cursor: usize,
     dialect: SqlDialect,
     reach: Reach,
-) -> Vec<RelationRef> {
+) -> Visible {
     let mut finder = Finder {
         sql,
         tokens,
@@ -213,17 +224,30 @@ pub(super) fn visible_relations(
         cursor,
         dialect,
         ctes: Vec::new(),
+        select_lists: RefCell::default(),
     };
     finder.define_ctes();
     let block = blocks.at(before);
-    let chosen = match reach {
-        Reach::Visible => blocks.visible(block),
-        Reach::OwnBlock => vec![block],
+    let (relations, sources) = match reach {
+        Reach::Visible => (
+            blocks
+                .visible(block)
+                .into_iter()
+                .flat_map(|block| finder.relations_in(block).relations)
+                .collect(),
+            StarSources::Known,
+        ),
+        Reach::OwnBlock => {
+            let found = finder.relations_in(block);
+            let relations = found
+                .relations
+                .into_iter()
+                .filter(|relation| relation.role == RelationRole::Source)
+                .collect();
+            (relations, found.sources)
+        }
     };
-    chosen
-        .into_iter()
-        .flat_map(|block| finder.relations_in(block))
-        .collect()
+    Visible { relations, sources }
 }
 
 /// 관계를 찾는 데 쓰는 값.
@@ -237,6 +261,23 @@ struct Finder<'a> {
     dialect: SqlDialect,
     /// 문장의 CTE. 정의한 순서다.
     ctes: Vec<(Box<str>, DerivedColumns)>,
+    /// 블록마다 계산한 `SELECT` 목록의 열. 중첩된 파생 테이블의 `*`가 안쪽을 거듭 다시 계산하지 않게 한다(최종 검토).
+    select_lists: RefCell<HashMap<usize, DerivedColumns>>,
+}
+
+/// 블록 하나의 관계.
+struct InBlock {
+    relations: Vec<RelationRef>,
+    sources: StarSources,
+}
+
+/// 관계 자리 하나를 읽은 것.
+enum Read {
+    Relation(RelationRef),
+    /// 관계로 읽지 못한 `FROM` 항목(함수, 별칭 없는 서브쿼리)
+    Unknown,
+    /// 읽을 것이 없다(치는 중, 글 끝)
+    Nothing,
 }
 
 /// `SELECT` 목록 항목 하나.
@@ -245,6 +286,9 @@ enum Item {
     /// `*`나 `이름.*`
     Star(Option<Box<str>>),
 }
+
+/// 이 예약어 뒤의 이름은 별칭(식 뒤의 이름)이다. 그 밖의 예약어 뒤 이름(`a AND b`, `COLLATE "C"`)은 식의 일부다.
+const ALIAS_AFTER_KEYWORDS: &[&str] = &["as", "distinct", "all", "end"];
 
 impl Finder<'_> {
     /// 친 단어와 겹치지 않는 토큰.
@@ -258,19 +302,36 @@ impl Finder<'_> {
             .is_some_and(|token| token.is_word(self.sql, word))
     }
 
-    /// `block`에 든 관계 자리의 관계. 나온 순서다.
-    fn relations_in(&self, block: usize) -> Vec<RelationRef> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(slot, _)| self.blocks.after[*slot] == block)
-            .filter_map(|(slot, place)| place.and_then(|place| self.relation_at(slot, place)))
-            .collect()
+    /// `block`에 든 관계 자리의 관계(나온 순서)와 `FROM` 항목을 다 읽었는지. `NATURAL`·`USING` 조인이 있으면
+    /// 서버의 `*`가 같은 열을 한 번만 내므로 다 읽지 못한 것으로 본다.
+    fn relations_in(&self, block: usize) -> InBlock {
+        let mut found = InBlock {
+            relations: Vec::new(),
+            sources: StarSources::Known,
+        };
+        for (slot, place) in self.slots.iter().enumerate() {
+            if self.blocks.after[slot] != block {
+                continue;
+            }
+            let token = &self.tokens[slot];
+            if token.is_word(self.sql, "natural") || token.is_word(self.sql, "using") {
+                found.sources = StarSources::Unknown;
+            }
+            let Some(place) = place else {
+                continue;
+            };
+            match self.read_slot(slot, *place) {
+                Read::Relation(relation) => found.relations.push(relation),
+                Read::Unknown => found.sources = StarSources::Unknown,
+                Read::Nothing => {}
+            }
+        }
+        found
     }
 
     /// 관계 자리 `slot` 뒤의 `[스키마 .] 이름 [AS] [별칭]`이나 파생 테이블. 조인 묶음 괄호(`FROM (a JOIN b)`)는
     /// 들어가서 읽는다.
-    fn relation_at(&self, slot: usize, place: RelationPlace) -> Option<RelationRef> {
+    fn read_slot(&self, slot: usize, place: RelationPlace) -> Read {
         let (sql, tokens, dialect) = (self.sql, self.tokens, self.dialect);
         let mut at = slot + 1;
         while tokens.get(at).is_some_and(|token| is_prefix(sql, token)) {
@@ -286,9 +347,20 @@ impl Finder<'_> {
             }
             at += 1;
         }
-        let first = tokens
-            .get(at)
-            .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))?;
+        let Some(first) = tokens.get(at) else {
+            return Read::Nothing;
+        };
+        if !self.usable(first) {
+            return Read::Nothing;
+        }
+        if !is_identifier(sql, first, dialect) {
+            // `FROM unnest(…)`처럼 예약어 함수이거나 읽지 못하는 항목이다.
+            return if place == RelationPlace::WithAlias {
+                Read::Unknown
+            } else {
+                Read::Nothing
+            };
+        }
         let mut schema = None;
         let mut name = identifier_name(sql, first, dialect);
         at += 1;
@@ -296,9 +368,12 @@ impl Finder<'_> {
             .get(at)
             .is_some_and(|token| token.kind == TokenKind::Dot)
         {
-            let second = tokens
+            let Some(second) = tokens
                 .get(at + 1)
-                .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))?;
+                .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))
+            else {
+                return Read::Nothing;
+            };
             schema = Some(name);
             name = identifier_name(sql, second, dialect);
             at += 2;
@@ -309,7 +384,7 @@ impl Finder<'_> {
                 .get(at)
                 .is_some_and(|token| token.kind == TokenKind::LParen)
         {
-            return None;
+            return Read::Unknown;
         }
         if self.word_at(at, "as") {
             at += 1;
@@ -324,46 +399,65 @@ impl Finder<'_> {
             }),
             Some(_) => RelationSource::Catalog,
         };
-        Some(RelationRef {
+        Read::Relation(RelationRef {
             schema,
             name,
             alias,
             source,
+            role: self.role_of(slot),
         })
     }
 
-    /// `open` 괄호로 연 파생 테이블 `(…) [AS] 별칭 [(열…)]`. 커서가 그 안이면 아직 만드는 중이라 없다
-    /// (`LATERAL (SELECT |`). 별칭이 없으면 없다.
-    fn derived_at(&self, open: usize) -> Option<RelationRef> {
-        let body = *self.blocks.opened.get(&open)?;
+    /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`)와 문장 첫 낱말이 아닌
+    /// `TABLE`(`CREATE TABLE`)이다. 문장 첫 `TABLE t`(PostgreSQL)는 읽는다.
+    fn role_of(&self, slot: usize) -> RelationRole {
+        let target = self.word_at(slot, "into") || (slot > 0 && self.word_at(slot, "table"));
+        if target {
+            RelationRole::Target
+        } else {
+            RelationRole::Source
+        }
+    }
+
+    /// `open` 괄호로 연 파생 테이블 `(…) [AS] 별칭 [(열…)]`. 커서가 그 안이면 아직 만드는 중이라 읽을 것이 없다
+    /// (`LATERAL (SELECT |`). 별칭이 없으면 읽지 못한 항목이다.
+    fn derived_at(&self, open: usize) -> Read {
+        let Some(&body) = self.blocks.opened.get(&open) else {
+            return Read::Unknown;
+        };
         let close = self.blocks.closing.get(&open).copied();
         let inside = self.tokens[open].span.start < self.cursor
             && close.is_none_or(|close| self.cursor <= self.tokens[close].span.start);
-        if inside {
-            return None;
-        }
-        let mut at = close? + 1;
+        let Some(close) = close.filter(|_| !inside) else {
+            return Read::Nothing;
+        };
+        let mut at = close + 1;
         if self.word_at(at, "as") {
             at += 1;
         }
-        let alias = self
+        let Some(alias) = self
             .tokens
             .get(at)
-            .filter(|token| is_alias(self.sql, token, self.dialect) && self.usable(token))?;
+            .filter(|token| is_alias(self.sql, token, self.dialect) && self.usable(token))
+        else {
+            return Read::Unknown;
+        };
         let name = identifier_name(self.sql, alias, self.dialect);
-        let columns = match self.column_list(at + 1) {
-            Some((columns, _)) => DerivedColumns {
-                cte: false,
-                columns,
-                stars: Vec::new(),
+        let mut columns = match self.column_list(at + 1) {
+            Some((names, _)) => DerivedColumns {
+                kind: DerivedKind::Subquery,
+                columns: names.into_iter().map(DerivedColumn::Name).collect(),
+                completeness: Completeness::Complete,
             },
             None => self.select_list(body),
         };
-        Some(RelationRef {
+        columns.kind = DerivedKind::Subquery;
+        Read::Relation(RelationRef {
             schema: None,
             name,
             alias: None,
             source: RelationSource::Derived(columns),
+            role: RelationRole::Source,
         })
     }
 
@@ -435,58 +529,84 @@ impl Finder<'_> {
             return None;
         }
         let mut columns = match (explicit, self.blocks.opened.get(&at)) {
-            (Some(columns), _) => DerivedColumns {
-                cte: true,
-                columns,
-                stars: Vec::new(),
+            (Some(names), _) => DerivedColumns {
+                kind: DerivedKind::Cte,
+                columns: names.into_iter().map(DerivedColumn::Name).collect(),
+                completeness: Completeness::Complete,
             },
             (None, Some(&body)) => self.select_list(body),
             (None, None) => DerivedColumns {
-                cte: true,
+                kind: DerivedKind::Cte,
                 columns: Vec::new(),
-                stars: Vec::new(),
+                completeness: Completeness::Partial,
             },
         };
-        columns.cte = true;
+        columns.kind = DerivedKind::Cte;
         self.ctes.push((name, columns));
         let close = self.blocks.closing.get(&at).copied()?;
         (self.tokens.get(close + 1)?.kind == TokenKind::Comma).then_some(close + 2)
     }
 
-    /// `block`의 첫 `SELECT` 목록이 내는 열.
+    /// `block`의 첫 `SELECT` 목록이 내는 열. 블록마다 한 번만 계산한다.
     fn select_list(&self, block: usize) -> DerivedColumns {
+        if let Some(found) = self.select_lists.borrow().get(&block) {
+            return found.clone();
+        }
+        let found = self.compute_select_list(block);
+        self.select_lists.borrow_mut().insert(block, found.clone());
+        found
+    }
+
+    fn compute_select_list(&self, block: usize) -> DerivedColumns {
         let mut columns = DerivedColumns {
-            cte: false,
+            kind: DerivedKind::Subquery,
             columns: Vec::new(),
-            stars: Vec::new(),
+            completeness: Completeness::Complete,
         };
         let Some(select) = (0..self.tokens.len())
             .find(|at| self.blocks.after[*at] == block && self.word_at(*at, "select"))
         else {
+            // `VALUES`처럼 열 이름을 모르는 본문이다.
+            columns.completeness = Completeness::Partial;
             return columns;
         };
+        // 블록의 관계는 `*` 항목이 있을 때 한 번만 모은다.
+        let mut in_block: Option<InBlock> = None;
         for item in self.select_items(select) {
             match self.item(&self.tokens[item]) {
-                Some(Item::Name(name)) => columns.columns.push(name),
+                Some(Item::Name(name)) => columns.columns.push(DerivedColumn::Name(name)),
                 Some(Item::Star(qualifier)) => {
-                    for relation in self.relations_in(block) {
-                        let matches = qualifier.as_deref().is_none_or(|qualifier| {
-                            let name = relation.alias.as_deref().unwrap_or(&relation.name);
-                            same_name(qualifier, name, self.dialect)
-                        });
-                        if !matches {
+                    let found = in_block.get_or_insert_with(|| self.relations_in(block));
+                    if found.sources == StarSources::Unknown && qualifier.is_none() {
+                        columns.completeness = Completeness::Partial;
+                    }
+                    let mut matched = false;
+                    for relation in &found.relations {
+                        let name = relation.alias.as_deref().unwrap_or(&relation.name);
+                        if qualifier
+                            .as_deref()
+                            .is_some_and(|qualifier| !same_name(qualifier, name, self.dialect))
+                        {
                             continue;
                         }
-                        match relation.source {
+                        matched = true;
+                        match &relation.source {
                             RelationSource::Derived(inner) => {
-                                columns.columns.extend(inner.columns);
-                                columns.stars.extend(inner.stars);
+                                columns.columns.extend(inner.columns.iter().cloned());
+                                if inner.completeness == Completeness::Partial {
+                                    columns.completeness = Completeness::Partial;
+                                }
                             }
-                            RelationSource::Catalog => columns.stars.push(relation),
+                            RelationSource::Catalog => {
+                                columns.columns.push(DerivedColumn::AllOf(relation.clone()));
+                            }
                         }
                     }
+                    if !matched {
+                        columns.completeness = Completeness::Partial;
+                    }
                 }
-                None => {}
+                None => columns.completeness = Completeness::Partial,
             }
         }
         columns
@@ -523,8 +643,8 @@ impl Finder<'_> {
         items
     }
 
-    /// 목록 항목이 내는 열. `AS 별칭`, 별칭(식 뒤의 이름), 열 참조의 마지막 이름 순서로 본다. 연산자 뒤의 이름
-    /// (`a + b`)과 별칭 없는 식은 이름을 모른다.
+    /// 목록 항목이 내는 열. `AS 별칭`, 별칭(식 뒤의 이름), 열 참조의 마지막 이름 순서로 본다. 연산자나 예약어 뒤의
+    /// 이름(`a + b`, `a AND b`, `COLLATE "C"`)과 별칭 없는 식은 이름을 모른다.
     fn item(&self, item: &[Token]) -> Option<Item> {
         let (sql, dialect) = (self.sql, self.dialect);
         let last = item.last()?;
@@ -545,6 +665,10 @@ impl Finder<'_> {
             [.., previous, _] => match previous.kind {
                 TokenKind::Other => {
                     sql[previous.span.clone()].starts_with(|c: char| c.is_ascii_digit())
+                }
+                TokenKind::Word => {
+                    let word = sql[previous.span.clone()].to_ascii_lowercase();
+                    !is_quoted_keyword(&word, dialect) || ALIAS_AFTER_KEYWORDS.contains(&&*word)
                 }
                 _ => true,
             },

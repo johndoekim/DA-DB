@@ -1,6 +1,6 @@
 //! 에디터의 자동완성 공급자. GPUI Kit 에디터가 글자를 칠 때와 Ctrl+Space를 누를 때 부른다.
 //!
-//! 후보는 [`suggest`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
+//! 후보는 [`suggest_in`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
 //! 저장소의 불러오기로 요청한다(관심은 자동완성 몫으로 센다). 메뉴는 불러오기를 기다리지 않는다. 지금 있는
 //! 후보로 바로 보이고, 기다리던 자리가 오면 글과 커서가 그대로일 때 다시 채운다([`SqlCompletion::refill`]).
 
@@ -269,7 +269,7 @@ impl CompletionProvider for SqlCompletion {
 
     /// 영문 글자, 숫자, `_`, `.`을 하나 칠 때만 띄운다. 한글은 띄우지 않는다. 한국어 IME는 조합을 확정하면서 Enter도
     /// 넘기는데, 그때 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다(Task #25 수행계획서 3.6절). 숫자는 단어를
-    /// 이어 칠 때(`c01`) 메뉴를 이어 가려고 받고, 숫자로 시작하는 단어는 [`suggest`]가 후보를 내지 않는다.
+    /// 이어 칠 때(`c01`) 메뉴를 이어 가려고 받고, 숫자로 시작하는 단어는 [`suggest_in`]가 후보를 내지 않는다.
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         let mut chars = new_text.chars();
         matches!(
