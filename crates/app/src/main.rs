@@ -20,6 +20,7 @@ mod fake_result;
 #[cfg(test)]
 mod fake_tunnel;
 mod history_recorder;
+mod history_view;
 mod history_writer;
 mod host_key_dialog;
 mod io_worker;

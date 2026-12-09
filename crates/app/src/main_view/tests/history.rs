@@ -1,12 +1,17 @@
-//! 실행 기록(#64): 실행하면 문장마다 설정 폴더의 기록 파일에 남는다.
+//! 실행 기록(#64): 실행하면 문장마다 설정 폴더의 기록 파일에 남는다. 기록 창에서 찾아 에디터에 넣는다.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult, HistorySettings};
-use gpui_kit::TestAppContext;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-use super::{click, connected, press, run_sql, settle, start_sleep, type_sql};
+use super::{
+    click, connected, editor_text, exists, let_settle, press, run_sql, settle, shown, start_sleep,
+    type_sql,
+};
+use crate::history_view::HistoryView;
+use crate::main_view::MainView;
 
 /// 기록 파일에 `count`개가 남을 때까지 기다린다(`dadb-io` 스레드가 덧붙인다).
 fn wait_history(cx: &mut TestAppContext, dir: &Path, count: usize) -> Vec<HistoryEntry> {
@@ -115,4 +120,144 @@ fn disabled_history_records_nothing(cx: &mut TestAppContext) {
         dadb_config::read_history(fixture.dir.path()).unwrap(),
         Vec::<HistoryEntry>::new()
     );
+}
+
+/// 열린 기록 창의 본문. 닫혔으면 없다.
+fn history_view(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<Entity<HistoryView>> {
+    cx.update(|cx| {
+        view.read(cx)
+            .history_view
+            .as_ref()
+            .and_then(|(view, _)| view.upgrade())
+    })
+}
+
+/// 단축키로 기록 창을 열고 다 읽을 때까지 기다린다.
+fn open_history(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+) -> Entity<HistoryView> {
+    press(cx, handle, "ctrl-shift-h");
+    settle(cx, |cx| {
+        history_view(cx, view)
+            .is_some_and(|history| cx.update(|cx| history.read(cx).enabled().is_some()))
+    });
+    history_view(cx, view).unwrap()
+}
+
+fn shown_sql(cx: &mut TestAppContext, history: &Entity<HistoryView>) -> Vec<String> {
+    cx.update(|cx| history.read(cx).shown_sql())
+}
+
+/// 기록 창은 최근 것부터 보이고, 글과 연결로 거른다.
+#[gpui_kit::test]
+fn window_lists_recent_first_and_filters(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, "fake update");
+    run_sql(cx, handle, &view, "select fake rows 3");
+    wait_history(cx, fixture.dir.path(), 2);
+
+    let history = open_history(cx, handle, &view);
+
+    assert_eq!(
+        shown_sql(cx, &history),
+        ["select fake rows 3", "fake update"]
+    );
+    let status = shown(cx, handle, "history-status").unwrap_or_default();
+    assert!(status.starts_with("2개 중 2개"), "{status}");
+    assert_eq!(
+        shown(cx, handle, ("history-sql", 0usize)).as_deref(),
+        Some("select fake rows 3")
+    );
+    cx.update_window(handle, |_, window, cx| {
+        history.update(cx, |history, cx| history.search("UPDATE", window, cx));
+    })
+    .unwrap();
+    assert_eq!(shown_sql(cx, &history), ["fake update"]);
+    cx.update_window(handle, |_, window, cx| {
+        history.update(cx, |history, cx| history.search("", window, cx));
+    })
+    .unwrap();
+    cx.update(|cx| {
+        history.update(cx, |history, cx| {
+            history.choose_connection(Some("다른 PG"), cx);
+        });
+    });
+    assert_eq!(shown_sql(cx, &history), Vec::<String>::new());
+}
+
+/// 고른 기록을 에디터에 넣고 창을 닫는다. 실행하지 않는다.
+#[gpui_kit::test]
+fn insert_puts_sql_into_editor(cx: &mut TestAppContext) {
+    let (handle, view, state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, "fake update");
+    run_sql(cx, handle, &view, "select fake rows 3");
+    wait_history(cx, fixture.dir.path(), 2);
+    let executed_before = state.executed.lock().unwrap().len();
+    open_history(cx, handle, &view);
+
+    click(cx, handle, ("history-row", 1usize));
+    click(cx, handle, "history-insert");
+    let_settle(cx);
+
+    assert!(editor_text(cx, &view).contains("fake update"));
+    assert!(!exists(cx, handle, "history-status"));
+    assert_eq!(state.executed.lock().unwrap().len(), executed_before);
+}
+
+/// 기록을 끄면 그 뒤 실행은 남지 않는다. 다시 열어도 꺼져 있다.
+#[gpui_kit::test]
+fn turning_off_stops_recording(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, "fake update");
+    wait_history(cx, fixture.dir.path(), 1);
+    let history = open_history(cx, handle, &view);
+
+    click(cx, handle, "history-toggle");
+    settle(cx, |cx| {
+        cx.update(|cx| history.read(cx).enabled()) == Some(false)
+    });
+    click(cx, handle, "history-close");
+    let_settle(cx);
+    run_sql(cx, handle, &view, "select fake rows 1");
+
+    let history = open_history(cx, handle, &view);
+    assert_eq!(cx.update(|cx| history.read(cx).enabled()), Some(false));
+    assert_eq!(shown_sql(cx, &history), ["fake update"]);
+}
+
+/// 모두 지우기는 한 번 더 확인한 뒤 지운다.
+#[gpui_kit::test]
+fn clear_asks_then_removes_all(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, "fake update");
+    wait_history(cx, fixture.dir.path(), 1);
+    let history = open_history(cx, handle, &view);
+
+    click(cx, handle, "history-clear");
+    assert!(exists(cx, handle, "history-clear-confirm"));
+    click(cx, handle, "history-clear-confirm");
+    settle(cx, |cx| {
+        cx.update(|cx| history.read(cx).shown_sql().is_empty())
+    });
+
+    assert_eq!(
+        dadb_config::read_history(fixture.dir.path()).unwrap(),
+        Vec::<HistoryEntry>::new()
+    );
+    assert!(!exists(cx, handle, "history-clear-confirm"));
+}
+
+/// 창을 닫으면 읽은 기록을 놓는다(대기 메모리).
+#[gpui_kit::test]
+fn closing_window_releases_history(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fixture) = connected(cx);
+    open_history(cx, handle, &view);
+
+    click(cx, handle, "history-close");
+    let_settle(cx);
+    cx.update(|_| {});
+
+    assert!(history_view(cx, &view).is_none());
 }

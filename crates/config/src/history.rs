@@ -509,7 +509,10 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_history(dir.path()).unwrap(), Vec::<HistoryEntry>::new());
+        assert_eq!(
+            read_history(dir.path()).unwrap(),
+            Vec::<HistoryEntry>::new()
+        );
     }
 
     /// 깨진 줄, 더 높은 버전, 모르는 칸, 결과와 맞지 않는 칸은 그 줄만 건너뛴다.
@@ -609,7 +612,10 @@ mod tests {
         log.clear().unwrap();
         log.clear().unwrap();
 
-        assert_eq!(read_history(dir.path()).unwrap(), Vec::<HistoryEntry>::new());
+        assert_eq!(
+            read_history(dir.path()).unwrap(),
+            Vec::<HistoryEntry>::new()
+        );
         log.append(&[rows(2)]).unwrap();
         assert_eq!(read_history(dir.path()).unwrap(), vec![rows(2)]);
     }

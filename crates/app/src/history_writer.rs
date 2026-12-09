@@ -2,11 +2,17 @@
 //! I/O를 하지 않는다).
 //!
 //! 기록을 켰는지는 처음 덧붙일 때 그 스레드가 설정 파일을 읽어 정한다. 앱을 띄울 때는 기록 파일도 설정도 읽지 않는다.
+//! 기록 창의 읽기, 켜고 끄기, 지우기도 같은 스레드에서 해서 덧붙이기와 순서가 섞이지 않는다.
 
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use dadb_config::{HistoryEntry, HistoryLog, read_history_settings};
+use dadb_config::{
+    HistoryEntry, HistoryLog, HistorySettings, read_history, read_history_settings,
+    write_history_settings,
+};
 
 use crate::io_worker::IoWorker;
 
@@ -54,6 +60,52 @@ impl HistoryWriter {
                 let _ = state.log.append(&entries);
             }
         }));
+    }
+}
+
+/// 기록 창이 열 때 읽은 것.
+#[derive(Debug)]
+pub struct LoadedHistory {
+    /// 기록. 파일 순서(오래된 것부터)다.
+    pub entries: Vec<HistoryEntry>,
+    /// 기록을 켰는지.
+    pub enabled: bool,
+}
+
+impl HistoryWriter {
+    /// 기록과 설정을 읽는다(기록 창을 열 때). 덧붙이기가 기억한 켜짐도 파일 값으로 맞춘다. 스레드가 없어졌으면
+    /// `None`이다.
+    pub fn load(&self) -> impl Future<Output = Option<io::Result<LoadedHistory>>> + 'static {
+        let (state, config_dir) = (Arc::clone(&self.state), self.config_dir.clone());
+        self.io.run(move || {
+            let enabled = read_history_settings(&config_dir).settings.enabled;
+            lock(&state).enabled = Some(enabled);
+            read_history(&config_dir).map(|entries| LoadedHistory { entries, enabled })
+        })
+    }
+
+    /// 기록을 켜거나 끈다. 설정 파일을 이 빌드가 고칠 수 없으면(더 높은 버전, 읽지 못함) 고치지 않고 에러다.
+    pub fn set_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl Future<Output = Option<io::Result<()>>> + 'static {
+        let (state, config_dir) = (Arc::clone(&self.state), self.config_dir.clone());
+        self.io.run(move || {
+            if !read_history_settings(&config_dir).writable {
+                return Err(io::Error::other(
+                    "기록 설정 파일을 이 앱이 고칠 수 없다(더 새 앱이 썼거나 읽지 못했다)",
+                ));
+            }
+            write_history_settings(&config_dir, HistorySettings { enabled })?;
+            lock(&state).enabled = Some(enabled);
+            Ok(())
+        })
+    }
+
+    /// 기록을 모두 지운다.
+    pub fn clear(&self) -> impl Future<Output = Option<io::Result<()>>> + 'static {
+        let state = Arc::clone(&self.state);
+        self.io.run(move || lock(&state).log.clear())
     }
 }
 
