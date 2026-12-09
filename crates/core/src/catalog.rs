@@ -249,8 +249,8 @@ pub enum TriggerTiming {
     InsteadOf,
 }
 
-/// 트리거가 도는 일.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 트리거가 도는 일. 순서(`Ord`)는 트리거 정보에 놓는 순서다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TriggerEvent {
     /// `INSERT`.
     Insert,

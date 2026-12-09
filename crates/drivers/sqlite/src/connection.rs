@@ -149,16 +149,22 @@ impl Connection for SqliteConnection {
         self.lookup(catalog::schemas).await
     }
 
-    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
-        &[]
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
     }
 
     async fn objects(
         &mut self,
-        _scope: ObjectScope<'_>,
-        _group: ObjectGroup,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
-        Ok(Vec::new())
+        // SQLite에는 스키마 묶음(함수 등)이 없다.
+        let ObjectScope::Relation { schema, relation } = scope else {
+            return Ok(Vec::new());
+        };
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| catalog::objects(conn, &schema, &relation, group))
+            .await
     }
 }
 

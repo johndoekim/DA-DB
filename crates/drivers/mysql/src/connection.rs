@@ -24,7 +24,7 @@ use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
 use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
-use crate::handshake::Established;
+use crate::handshake::{Established, Flavor};
 use crate::packet::Packets;
 use crate::stream::Stream;
 
@@ -68,6 +68,10 @@ enum Errors {
 
 pub(crate) struct MySqlConnection {
     packets: Packets<Stream>,
+    /// 서버 종류. 묶음 표(MariaDB에만 시퀀스)와 조회 모양(식 인덱스 열)이 다르다.
+    flavor: Flavor,
+    /// 서버가 인덱스의 식(`STATISTICS.EXPRESSION`)을 알려 주는지.
+    index_expressions: bool,
     capabilities: CapabilityFlags,
     transport: Transport,
     cancel: Arc<MySqlCancelHandle>,
@@ -91,6 +95,8 @@ impl MySqlConnection {
     pub(crate) fn new(established: Established, cancel: Arc<MySqlCancelHandle>) -> Self {
         Self {
             packets: established.packets,
+            flavor: established.flavor,
+            index_expressions: catalog::index_expressions(established.flavor, established.version),
             capabilities: established.capabilities,
             transport: established.transport,
             cancel,
@@ -412,16 +418,17 @@ impl Connection for MySqlConnection {
         catalog::search_path(self).await
     }
 
-    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
-        &[]
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(self.flavor, parent)
     }
 
     async fn objects(
         &mut self,
-        _scope: ObjectScope<'_>,
-        _group: ObjectGroup,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
-        Ok(Vec::new())
+        let expressions = self.index_expressions;
+        catalog::objects(self, expressions, scope, group).await
     }
 }
 

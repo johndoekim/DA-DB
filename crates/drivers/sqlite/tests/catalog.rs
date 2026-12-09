@@ -4,7 +4,9 @@
 mod common;
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo,
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo, RelationKind,
+    SchemaInfo, TriggerEvent, TriggerTiming,
 };
 
 use common::{Db, command, connect};
@@ -119,4 +121,231 @@ async fn cancelled_lookup_is_cancelled() {
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
     handle.reset();
     assert_eq!(conn.schemas().await.unwrap().len(), 1);
+}
+
+fn texts(items: &[&str]) -> Box<[Box<str>]> {
+    items.iter().map(|item| (*item).into()).collect()
+}
+
+fn index(name: &str, key: IndexKey, columns: &[&str]) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Index {
+            key,
+            columns: texts(columns),
+        },
+    }
+}
+
+fn unnamed(kind: ConstraintKind, columns: &[&str]) -> ObjectInfo {
+    ObjectInfo {
+        name: None,
+        detail: ObjectDetail::Constraint {
+            kind,
+            columns: texts(columns),
+        },
+    }
+}
+
+fn foreign(relation: &str, to: &[&str]) -> ConstraintKind {
+    ConstraintKind::ForeignKey(ForeignTarget {
+        schema: "main".into(),
+        relation: relation.into(),
+        columns: texts(to),
+    })
+}
+
+fn trigger(name: &str, timing: TriggerTiming, event: TriggerEvent) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Trigger {
+            timing,
+            events: Box::new([event]),
+        },
+    }
+}
+
+const OBJECT_SEED: &str = "CREATE TABLE p(a, b, PRIMARY KEY (a, b));
+     CREATE TABLE q(x INTEGER PRIMARY KEY);
+     CREATE TABLE child(
+         id INTEGER PRIMARY KEY,
+         code TEXT UNIQUE,
+         other TEXT,
+         pa, pb, qx,
+         qty INT CHECK (qty > 0),
+         UNIQUE (other, code),
+         FOREIGN KEY (pb, pa) REFERENCES p (b, a),
+         CONSTRAINT named_fk FOREIGN KEY (qx) REFERENCES q
+     );
+     CREATE INDEX \"child(expr)\" ON child (lower(code) COLLATE NOCASE DESC, pa);
+     CREATE INDEX child_pa ON child (pa) WHERE pa > 0;
+     CREATE TRIGGER child_before BEFORE INSERT ON child BEGIN SELECT 1; END;
+     CREATE TRIGGER \"after update\" AFTER UPDATE OF code ON child BEGIN SELECT 1; END;
+     CREATE TRIGGER child_default DELETE ON child BEGIN SELECT 1; END;
+     CREATE VIEW v AS SELECT id FROM child;
+     CREATE TRIGGER v_instead INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+     CREATE TABLE pair(a TEXT, b INT, PRIMARY KEY (b, a)) WITHOUT ROWID;";
+
+/// 제약은 이름이 없고(검사 제약은 빠진다) 기본 키, 고유, 외래 키 순이다. 인덱스는 자동 인덱스(고유·기본 키)를 포함하고
+/// 식 항목은 저장된 글의 식이다.
+#[tokio::test]
+async fn table_objects_list_constraints_indexes_and_triggers() {
+    use TriggerEvent::{Delete, Insert, Update};
+    use TriggerTiming::{After, Before};
+    let db = Db::new(OBJECT_SEED);
+    let mut conn = connect(&db.config()).await;
+    let child = ObjectScope::Relation {
+        schema: "main",
+        relation: "child",
+    };
+
+    assert_eq!(
+        conn.objects(child, ObjectGroup::Constraints).await.unwrap(),
+        [
+            unnamed(ConstraintKind::PrimaryKey, &["id"]),
+            unnamed(ConstraintKind::Unique, &["code"]),
+            unnamed(ConstraintKind::Unique, &["other", "code"]),
+            unnamed(foreign("p", &["b", "a"]), &["pb", "pa"]),
+            unnamed(foreign("q", &[]), &["qx"]),
+        ]
+    );
+    assert_eq!(
+        conn.objects(child, ObjectGroup::Indexes).await.unwrap(),
+        [
+            index("child(expr)", IndexKey::Plain, &["lower(code)", "pa"]),
+            index("child_pa", IndexKey::Plain, &["pa"]),
+            index("sqlite_autoindex_child_1", IndexKey::Unique, &["code"]),
+            index(
+                "sqlite_autoindex_child_2",
+                IndexKey::Unique,
+                &["other", "code"]
+            ),
+        ]
+    );
+    assert_eq!(
+        conn.objects(child, ObjectGroup::Triggers).await.unwrap(),
+        [
+            trigger("after update", After, Update),
+            trigger("child_before", Before, Insert),
+            trigger("child_default", Before, Delete),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn views_and_without_rowid_tables_show_their_objects() {
+    let db = Db::new(OBJECT_SEED);
+    let mut conn = connect(&db.config()).await;
+    let pair = ObjectScope::Relation {
+        schema: "main",
+        relation: "pair",
+    };
+
+    assert_eq!(
+        conn.objects(
+            ObjectScope::Relation {
+                schema: "main",
+                relation: "V"
+            },
+            ObjectGroup::Triggers
+        )
+        .await
+        .unwrap(),
+        [trigger(
+            "v_instead",
+            TriggerTiming::InsteadOf,
+            TriggerEvent::Insert
+        )]
+    );
+    assert_eq!(
+        conn.objects(pair, ObjectGroup::Constraints).await.unwrap(),
+        [unnamed(ConstraintKind::PrimaryKey, &["b", "a"])]
+    );
+    assert_eq!(
+        conn.objects(pair, ObjectGroup::Indexes).await.unwrap(),
+        [index(
+            "sqlite_autoindex_pair_1",
+            IndexKey::Primary,
+            &["b", "a"]
+        )]
+    );
+}
+
+/// 붙인 DB의 객체도 그 스키마로 찾는다. 이름에 따옴표가 든 스키마도 된다. 없는 스키마·관계와 스키마 묶음은 빈 목록이다.
+#[tokio::test]
+async fn attached_schemas_and_missing_places() {
+    let db = Db::new("");
+    let other = Db::new(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+         CREATE INDEX t_v ON t (v);
+         CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT 1; END;",
+    );
+    let mut conn = connect(&db.config()).await;
+    command(
+        conn.as_mut(),
+        &format!(
+            "ATTACH '{}' AS \"o\"\"x\"",
+            other.path.display().to_string().replace('\'', "''")
+        ),
+    )
+    .await;
+    let t = ObjectScope::Relation {
+        schema: "o\"x",
+        relation: "t",
+    };
+
+    assert_eq!(
+        conn.objects(t, ObjectGroup::Indexes).await.unwrap(),
+        [index("t_v", IndexKey::Plain, &["v"])]
+    );
+    assert_eq!(
+        conn.objects(t, ObjectGroup::Triggers).await.unwrap(),
+        [trigger("t_ins", TriggerTiming::After, TriggerEvent::Insert)]
+    );
+    let missing = [
+        ObjectScope::Relation {
+            schema: "nowhere",
+            relation: "t",
+        },
+        ObjectScope::Relation {
+            schema: "main",
+            relation: "t",
+        },
+        ObjectScope::Schema("main"),
+    ];
+    for scope in missing {
+        for group in [
+            ObjectGroup::Functions,
+            ObjectGroup::Constraints,
+            ObjectGroup::Indexes,
+            ObjectGroup::Triggers,
+        ] {
+            assert_eq!(
+                conn.objects(scope, group).await.unwrap(),
+                [],
+                "{scope:?} {group:?}"
+            );
+        }
+    }
+}
+
+/// #68 수행계획서 3.2절의 SQLite 줄.
+#[tokio::test]
+async fn object_groups_follow_relation_kind() {
+    let db = Db::new("");
+    let conn = connect(&db.config()).await;
+
+    assert_eq!(conn.object_groups(GroupParent::Schema), []);
+    assert_eq!(
+        conn.object_groups(GroupParent::Relation(RelationKind::Table)),
+        [
+            ObjectGroup::Constraints,
+            ObjectGroup::Indexes,
+            ObjectGroup::Triggers
+        ]
+    );
+    assert_eq!(
+        conn.object_groups(GroupParent::Relation(RelationKind::View)),
+        [ObjectGroup::Triggers]
+    );
 }

@@ -23,9 +23,11 @@
 //! SQLite([`SqlDialect::Sqlite`])는 `CREATE TRIGGER`의 `BEGIN … END` 본문 안에서 나누지 않는다. 드라이버가 둘째 문장이
 //! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
 
+mod ddl;
 pub(crate) mod lexer;
 mod secrets;
 
+pub use ddl::{create_index_terms, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
 
 use std::borrow::Cow;

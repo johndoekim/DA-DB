@@ -10,12 +10,15 @@
 use std::fmt::Write as _;
 
 use dadb_core::{
-    ChunkLimit, ColumnKey, ColumnMeta, Connection, Execution, Nullability, QueryError,
-    RelationInfo, RelationKind, SchemaInfo, Value,
+    ChunkLimit, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
+    GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    Value, sort_objects,
 };
 
 use crate::connection::MySqlConnection;
 use crate::error::unexpected;
+use crate::handshake::Flavor;
 
 /// 트리에 보이지 않는 시스템 DB.
 const SCHEMAS_SQL: &str = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
@@ -56,10 +59,7 @@ fn columns_sql(schema: &str, relation: &str) -> String {
 }
 
 /// 결과의 모든 행을 글자로 받는다. NULL은 `None`이다.
-async fn text_rows(
-    conn: &mut MySqlConnection,
-    sql: &str,
-) -> Result<Vec<Vec<Option<Box<str>>>>, QueryError> {
+async fn text_rows(conn: &mut MySqlConnection, sql: &str) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
         return Err(unexpected("조회가 열 있는 결과를 내지 않았다"));
     };
@@ -160,11 +160,508 @@ pub(crate) async fn search_path(conn: &mut MySqlConnection) -> Result<Vec<Schema
         .collect())
 }
 
+/// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절). 시퀀스는 MariaDB 서버에만 있다. 뷰에는 트리거를 걸 수 없다.
+pub(crate) fn object_groups(flavor: Flavor, parent: GroupParent) -> &'static [ObjectGroup] {
+    match (parent, flavor) {
+        (GroupParent::Schema, Flavor::MySql) => &[ObjectGroup::Functions, ObjectGroup::Procedures],
+        (GroupParent::Schema, Flavor::MariaDb) => &[
+            ObjectGroup::Functions,
+            ObjectGroup::Procedures,
+            ObjectGroup::Sequences,
+        ],
+        (GroupParent::Relation(RelationKind::Table), _) => &[
+            ObjectGroup::Constraints,
+            ObjectGroup::Indexes,
+            ObjectGroup::Triggers,
+        ],
+        // 뷰와, 이 서버에 없는 관계 종류.
+        (GroupParent::Relation(_), _) => &[],
+    }
+}
+
+/// 스키마 안의 함수나 프로시저와 그 매개변수. 매개변수가 없는 것도 한 줄 나오게 `LEFT JOIN`한다. 함수의 반환 값
+/// (`ORDINAL_POSITION` 0)은 뺀다.
+fn routines_sql(schema: &str, routine_type: &str) -> String {
+    format!(
+        "SELECT r.ROUTINE_NAME, p.PARAMETER_MODE, p.PARAMETER_NAME, p.DTD_IDENTIFIER \
+         FROM information_schema.ROUTINES r \
+         LEFT JOIN information_schema.PARAMETERS p \
+           ON p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
+          AND p.ROUTINE_TYPE = r.ROUTINE_TYPE AND p.ORDINAL_POSITION > 0 \
+         WHERE r.ROUTINE_SCHEMA = {} AND r.ROUTINE_TYPE = '{routine_type}' \
+         ORDER BY r.ROUTINE_NAME, p.ORDINAL_POSITION",
+        name_literal(schema)
+    )
+}
+
+fn sequences_sql(schema: &str) -> String {
+    format!(
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = {} AND TABLE_TYPE = 'SEQUENCE'",
+        name_literal(schema)
+    )
+}
+
+/// 서버가 인덱스의 식을 알려 주는지. 식 인덱스는 MySQL 8.0.13부터이고 그때 `STATISTICS.EXPRESSION` 열이 생겼다.
+/// MariaDB 서버에는 식 인덱스도 그 열도 없다.
+pub(crate) fn index_expressions(flavor: Flavor, version: (u16, u16, u16)) -> bool {
+    flavor == Flavor::MySql && version >= (8, 0, 13)
+}
+
+/// 인덱스의 열. 식 인덱스는 `COLUMN_NAME`이 NULL이고 `EXPRESSION`에 식이 든다. 그 열이 없는 서버에서는 NULL을
+/// 고른다([`index_expressions`]).
+fn indexes_sql(expressions: bool, schema: &str, relation: &str) -> String {
+    let expression = if expressions { "EXPRESSION" } else { "NULL" };
+    format!(
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, {expression} \
+         FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+         ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+        name_literal(schema),
+        name_literal(relation)
+    )
+}
+
+/// 제약과 그 열. 검사 제약은 열이 없어 `KEY_COLUMN_USAGE`에 줄이 없다.
+fn constraints_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.COLUMN_NAME, \
+                k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME \
+         FROM information_schema.TABLE_CONSTRAINTS tc \
+         LEFT JOIN information_schema.KEY_COLUMN_USAGE k \
+           ON k.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+          AND k.TABLE_SCHEMA = tc.TABLE_SCHEMA AND k.TABLE_NAME = tc.TABLE_NAME \
+         WHERE tc.TABLE_SCHEMA = {} AND tc.TABLE_NAME = {} \
+         ORDER BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.ORDINAL_POSITION",
+        name_literal(schema),
+        name_literal(relation)
+    )
+}
+
+fn triggers_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION FROM information_schema.TRIGGERS \
+         WHERE EVENT_OBJECT_SCHEMA = {} AND EVENT_OBJECT_TABLE = {} \
+         ORDER BY TRIGGER_NAME",
+        name_literal(schema),
+        name_literal(relation)
+    )
+}
+
+pub(crate) async fn objects(
+    conn: &mut MySqlConnection,
+    index_expressions: bool,
+    scope: ObjectScope<'_>,
+    group: ObjectGroup,
+) -> Result<Vec<ObjectInfo>, QueryError> {
+    let mut found = match (scope, group) {
+        (ObjectScope::Schema(schema), ObjectGroup::Functions) => routines_from(
+            &text_rows(conn, &routines_sql(schema, "FUNCTION")).await?,
+            RoutineKind::Function,
+        ),
+        (ObjectScope::Schema(schema), ObjectGroup::Procedures) => routines_from(
+            &text_rows(conn, &routines_sql(schema, "PROCEDURE")).await?,
+            RoutineKind::Procedure,
+        ),
+        // MySQL 서버에는 시퀀스가 없어 빈 목록이다(트리는 묶음 표를 보고 부르지 않는다).
+        (ObjectScope::Schema(schema), ObjectGroup::Sequences) => {
+            text_rows(conn, &sequences_sql(schema))
+                .await?
+                .iter()
+                .filter_map(|row| cell(row, 0))
+                .map(|name| ObjectInfo {
+                    name: Some(name.into()),
+                    detail: ObjectDetail::Sequence,
+                })
+                .collect()
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Constraints) => {
+            constraints_from(&text_rows(conn, &constraints_sql(schema, relation)).await?)
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Indexes) => {
+            indexes_from(&text_rows(conn, &indexes_sql(index_expressions, schema, relation)).await?)
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Triggers) => {
+            triggers_from(&text_rows(conn, &triggers_sql(schema, relation)).await?)
+        }
+        // 자리에 없는 묶음(스키마의 인덱스 등)은 빈 목록이다.
+        _ => Vec::new(),
+    };
+    // `information_schema`의 이름 정렬은 대소문자를 무시한다. 바이트 순으로 다시 놓는다.
+    sort_objects(&mut found);
+    Ok(found)
+}
+
+type TextRow = Vec<Option<Box<str>>>;
+
+/// 같은 열쇠가 이어진 줄끼리 묶는다. 조회가 열쇠 순으로 정렬해 두었다.
+fn runs<'a, K: PartialEq>(
+    rows: &'a [TextRow],
+    key: impl Fn(&'a TextRow) -> Option<K>,
+) -> Vec<(K, Vec<&'a TextRow>)> {
+    let mut found: Vec<(K, Vec<&TextRow>)> = Vec::new();
+    for row in rows {
+        let Some(this) = key(row) else {
+            continue;
+        };
+        match found.last_mut() {
+            Some((last, members)) if *last == this => members.push(row),
+            _ => found.push((this, vec![row])),
+        }
+    }
+    found
+}
+
+/// 함수·프로시저 줄(이름, 매개변수 방식, 매개변수 이름, 타입)을 객체로. 인자 표기는 `IN n int, OUT s varchar(20)`처럼
+/// 방식, 이름, 타입을 띄어 쓴다. 함수의 매개변수는 늘 `IN`이라(서버는 그래도 알려 준다) 방식을 뺀다.
+fn routines_from(rows: &[TextRow], kind: RoutineKind) -> Vec<ObjectInfo> {
+    runs(rows, |row| cell(row, 0))
+        .into_iter()
+        .map(|(name, members)| {
+            let arguments: Vec<String> = members
+                .iter()
+                .filter(|row| cell(row, 3).is_some())
+                .map(|row| {
+                    let mode = cell(row, 1).filter(|_| kind == RoutineKind::Procedure);
+                    [mode, cell(row, 2), cell(row, 3)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            ObjectInfo {
+                name: Some(name.into()),
+                detail: ObjectDetail::Routine {
+                    kind,
+                    arguments: arguments.join(", ").into(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// 인덱스 줄(이름, `NON_UNIQUE`, 열, 식)을 객체로. 기본 키 인덱스의 이름은 늘 `PRIMARY`다.
+fn indexes_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
+    runs(rows, |row| cell(row, 0))
+        .into_iter()
+        .map(|(name, members)| {
+            let key = if name == "PRIMARY" {
+                IndexKey::Primary
+            } else if members.first().and_then(|row| cell(row, 1)) == Some("0") {
+                IndexKey::Unique
+            } else {
+                IndexKey::Plain
+            };
+            ObjectInfo {
+                name: Some(name.into()),
+                detail: ObjectDetail::Index {
+                    key,
+                    columns: members
+                        .iter()
+                        .filter_map(|row| cell(row, 2).or_else(|| cell(row, 3)))
+                        .map(Into::into)
+                        .collect(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// 제약 줄(이름, 종류, 열, 대상 스키마, 대상 테이블, 대상 열)을 객체로. 종류가 다르면 이름이 같아도 다른 제약이다.
+fn constraints_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
+    runs(rows, |row| Some((cell(row, 0)?, cell(row, 1)?)))
+        .into_iter()
+        .filter_map(|((name, kind), members)| {
+            let columns = |index: usize| -> Box<[Box<str>]> {
+                members
+                    .iter()
+                    .filter_map(|row| cell(row, index))
+                    .map(Into::into)
+                    .collect()
+            };
+            let kind = match kind {
+                "PRIMARY KEY" => ConstraintKind::PrimaryKey,
+                "UNIQUE" => ConstraintKind::Unique,
+                "FOREIGN KEY" => {
+                    let first = members.first()?;
+                    ConstraintKind::ForeignKey(ForeignTarget {
+                        schema: cell(first, 3)?.into(),
+                        relation: cell(first, 4)?.into(),
+                        columns: columns(5),
+                    })
+                }
+                "CHECK" => ConstraintKind::Check,
+                _ => return None,
+            };
+            Some(ObjectInfo {
+                name: Some(name.into()),
+                detail: ObjectDetail::Constraint {
+                    kind,
+                    columns: columns(2),
+                },
+            })
+        })
+        .collect()
+}
+
+/// 트리거 줄(이름, 때, 사건)을 객체로. 사건은 줄마다 하나지만, 한 트리거가 여러 줄이거나 한 칸에 여럿이어도
+/// 모은다.
+fn triggers_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
+    runs(rows, |row| cell(row, 0))
+        .into_iter()
+        .filter_map(|(name, members)| {
+            let timing = match members.first().and_then(|row| cell(row, 1))? {
+                "BEFORE" => TriggerTiming::Before,
+                "AFTER" => TriggerTiming::After,
+                _ => return None,
+            };
+            let mut events: Vec<TriggerEvent> = members
+                .iter()
+                .filter_map(|row| cell(row, 2))
+                .flat_map(|text| text.split(|c: char| !c.is_ascii_alphabetic()))
+                .filter_map(trigger_event)
+                .collect();
+            events.sort_unstable();
+            events.dedup();
+            Some(ObjectInfo {
+                name: Some(name.into()),
+                detail: ObjectDetail::Trigger {
+                    timing,
+                    events: events.into(),
+                },
+            })
+        })
+        .collect()
+}
+
+fn trigger_event(word: &str) -> Option<TriggerEvent> {
+    match word {
+        "INSERT" => Some(TriggerEvent::Insert),
+        "UPDATE" => Some(TriggerEvent::Update),
+        "DELETE" => Some(TriggerEvent::Delete),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use dadb_core::RelationKind;
+    use dadb_core::{
+        ConstraintKind, ForeignTarget, GroupParent, IndexKey, ObjectDetail, ObjectGroup,
+        ObjectInfo, RelationKind, RoutineKind, TriggerEvent, TriggerTiming,
+    };
 
-    use super::{name_literal, relation_kind};
+    use super::{
+        TextRow, constraints_from, index_expressions, indexes_from, name_literal, object_groups,
+        relation_kind, routines_from, triggers_from,
+    };
+    use crate::handshake::Flavor;
+
+    fn rows(cells: &[&[Option<&str>]]) -> Vec<TextRow> {
+        cells
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.map(Into::into)).collect())
+            .collect()
+    }
+
+    fn texts(items: &[&str]) -> Box<[Box<str>]> {
+        items.iter().map(|item| (*item).into()).collect()
+    }
+
+    #[test]
+    fn flavor_comes_from_server_version() {
+        assert_eq!(Flavor::of(b"9.7.0"), Flavor::MySql);
+        assert_eq!(Flavor::of(b"8.4.6-log"), Flavor::MySql);
+        assert_eq!(Flavor::of(b"11.8.2-MariaDB-ubu2404"), Flavor::MariaDb);
+        assert_eq!(Flavor::of(b"5.5.5-10.11.6-MariaDB-log"), Flavor::MariaDb);
+    }
+
+    #[test]
+    fn index_expressions_start_at_mysql_8_0_13() {
+        assert!(!index_expressions(Flavor::MySql, (5, 7, 44)));
+        assert!(!index_expressions(Flavor::MySql, (8, 0, 12)));
+        assert!(index_expressions(Flavor::MySql, (8, 0, 13)));
+        assert!(index_expressions(Flavor::MySql, (9, 7, 0)));
+        assert!(!index_expressions(Flavor::MariaDb, (11, 8, 2)));
+    }
+
+    /// #68 수행계획서 3.2절의 MySQL·MariaDB 줄.
+    #[test]
+    fn object_groups_follow_flavor_and_relation_kind() {
+        use ObjectGroup::{Constraints, Functions, Indexes, Procedures, Sequences, Triggers};
+        assert_eq!(
+            object_groups(Flavor::MySql, GroupParent::Schema),
+            [Functions, Procedures]
+        );
+        assert_eq!(
+            object_groups(Flavor::MariaDb, GroupParent::Schema),
+            [Functions, Procedures, Sequences]
+        );
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            assert_eq!(
+                object_groups(flavor, GroupParent::Relation(RelationKind::Table)),
+                [Constraints, Indexes, Triggers]
+            );
+            assert_eq!(
+                object_groups(flavor, GroupParent::Relation(RelationKind::View)),
+                []
+            );
+        }
+    }
+
+    #[test]
+    fn function_arguments_drop_the_mode() {
+        let found = routines_from(
+            &rows(&[
+                &[Some("touch"), Some("IN"), Some("a"), Some("int")],
+                &[Some("touch"), Some("IN"), Some("s"), Some("varchar(10)")],
+            ]),
+            RoutineKind::Function,
+        );
+        assert_eq!(
+            found,
+            [ObjectInfo {
+                name: Some("touch".into()),
+                detail: ObjectDetail::Routine {
+                    kind: RoutineKind::Function,
+                    arguments: "a int, s varchar(10)".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn routine_rows_gather_arguments() {
+        let found = routines_from(
+            &rows(&[
+                &[Some("none"), None, None, None],
+                &[Some("reset"), Some("IN"), Some("n"), Some("int")],
+                &[Some("reset"), Some("OUT"), Some("m"), Some("varchar(10)")],
+            ]),
+            RoutineKind::Procedure,
+        );
+        let arguments: Vec<(&str, &str)> = found
+            .iter()
+            .map(|object| match &object.detail {
+                ObjectDetail::Routine { arguments, .. } => {
+                    (object.name.as_deref().unwrap_or_default(), &**arguments)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            arguments,
+            [("none", ""), ("reset", "IN n int, OUT m varchar(10)")]
+        );
+    }
+
+    #[test]
+    fn index_rows_gather_columns_and_key() {
+        let found = indexes_from(&rows(&[
+            &[Some("PRIMARY"), Some("0"), Some("id"), None],
+            &[Some("by_expr"), Some("1"), None, Some("lower(`code`)")],
+            &[Some("pair"), Some("0"), Some("a"), None],
+            &[Some("pair"), Some("0"), Some("b"), None],
+        ]));
+        let index = |name: &str, key, columns: &[&str]| ObjectInfo {
+            name: Some(name.into()),
+            detail: ObjectDetail::Index {
+                key,
+                columns: texts(columns),
+            },
+        };
+        assert_eq!(
+            found,
+            [
+                index("PRIMARY", IndexKey::Primary, &["id"]),
+                index("by_expr", IndexKey::Plain, &["lower(`code`)"]),
+                index("pair", IndexKey::Unique, &["a", "b"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn constraint_rows_keep_kind_and_targets() {
+        let found = constraints_from(&rows(&[
+            &[
+                Some("fk"),
+                Some("FOREIGN KEY"),
+                Some("pb"),
+                Some("s"),
+                Some("p"),
+                Some("b"),
+            ],
+            &[
+                Some("fk"),
+                Some("FOREIGN KEY"),
+                Some("pa"),
+                Some("s"),
+                Some("p"),
+                Some("a"),
+            ],
+            // 이름이 같아도 종류가 다르면 다른 제약이다.
+            &[Some("fk"), Some("UNIQUE"), Some("pb"), None, None, None],
+            &[Some("ck"), Some("CHECK"), None, None, None, None],
+            &[Some("odd"), Some("SOMETHING"), None, None, None, None],
+        ]));
+        let constraint = |name: &str, kind, columns: &[&str]| ObjectInfo {
+            name: Some(name.into()),
+            detail: ObjectDetail::Constraint {
+                kind,
+                columns: texts(columns),
+            },
+        };
+        assert_eq!(
+            found,
+            [
+                constraint(
+                    "fk",
+                    ConstraintKind::ForeignKey(ForeignTarget {
+                        schema: "s".into(),
+                        relation: "p".into(),
+                        columns: texts(&["b", "a"]),
+                    }),
+                    &["pb", "pa"]
+                ),
+                constraint("fk", ConstraintKind::Unique, &["pb"]),
+                constraint("ck", ConstraintKind::Check, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn trigger_rows_map_timing_and_events() {
+        let found = triggers_from(&rows(&[
+            &[Some("a"), Some("AFTER"), Some("DELETE")],
+            &[Some("b"), Some("BEFORE"), Some("UPDATE")],
+            &[Some("b"), Some("BEFORE"), Some("INSERT")],
+            &[Some("c"), Some("BEFORE"), Some("UPDATE,INSERT")],
+            &[Some("d"), Some("SOMETIME"), Some("INSERT")],
+        ]));
+        let trigger = |name: &str, timing, events: &[TriggerEvent]| ObjectInfo {
+            name: Some(name.into()),
+            detail: ObjectDetail::Trigger {
+                timing,
+                events: events.into(),
+            },
+        };
+        assert_eq!(
+            found,
+            [
+                trigger("a", TriggerTiming::After, &[TriggerEvent::Delete]),
+                trigger(
+                    "b",
+                    TriggerTiming::Before,
+                    &[TriggerEvent::Insert, TriggerEvent::Update]
+                ),
+                trigger(
+                    "c",
+                    TriggerTiming::Before,
+                    &[TriggerEvent::Insert, TriggerEvent::Update]
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn names_are_hex_literals() {
