@@ -24,7 +24,8 @@
    같은 이름이 여럿이면 InvokePattern이 있고 켜진 요소를 먼저 고른다(패널 머리글 '연결'과 연결 버튼).
    요소가 5초 안에 나타나지 않으면 이름을 밝히고 실패한다. -File로는 배열 인자를 넘길 수 없어 '|'로도 나눈다('+ 새 연결|TLS').
    'key:'로 시작하는 단계는 누르지 않고 키를 보낸다. '+'로 이은 키를 차례로 누르고 거꾸로 뗀다('key:ctrl+enter',
-   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, home, end, pageup, pagedown, up, down, left, right와 영문자·숫자 한 글자다.
+   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, up, down, left, right와 영문자·숫자 한 글자다.
+   'wait:'로 시작하는 단계는 그 밀리초만큼 기다린다('wait:1500'). 메뉴가 늦게 채워지는 것을 기다릴 때 쓴다.
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
 4. 앱을 끝낸다.
@@ -66,7 +67,7 @@ $seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProvid
 if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
 
 # 'key:' 단계의 키 이름 → 가상 키 코드. 탐색 키는 확장 키로 보낸다(숫자 패드 키로 읽히지 않게).
-$virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27; pageup = 0x21; pagedown = 0x22 }
+$virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; space = 0x20; period = 0xBE; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27; pageup = 0x21; pagedown = 0x22 }
 $extendedKeys = @('home', 'end', 'up', 'down', 'left', 'right', 'pageup', 'pagedown')
 function Get-KeyCodes([string]$combo) {
   foreach ($name in ($combo.ToLowerInvariant() -split '\+')) {
@@ -76,6 +77,10 @@ function Get-KeyCodes([string]$combo) {
   }
 }
 foreach ($step in $steps | Where-Object { $_.StartsWith('key:') }) { Get-KeyCodes $step.Substring(4) | Out-Null }
+foreach ($step in $steps | Where-Object { $_.StartsWith('wait:') }) {
+  $ms = 0
+  if (-not [int]::TryParse($step.Substring(5), [ref]$ms) -or $ms -lt 0 -or $ms -gt 60000) { throw "wait 단계는 0~60000 밀리초다: $step" }
+}
 $outDir = Join-Path $repoRoot ("target/screen/" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
@@ -243,7 +248,9 @@ try {
     '연결됨: 측정 연결'
   }
   foreach ($step in $steps) {
-    if ($step.StartsWith('key:')) { Send-Keys $step.Substring(4) } else { Invoke-Named $step }
+    if ($step.StartsWith('key:')) { Send-Keys $step.Substring(4) }
+    elseif ($step.StartsWith('wait:')) { Start-Sleep -Milliseconds ([int]$step.Substring(5)) }
+    else { Invoke-Named $step }
   }
   Start-Sleep -Seconds $WaitSeconds
 

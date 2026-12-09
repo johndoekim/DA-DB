@@ -126,7 +126,7 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
 4. 마지막 줄의 PNG(`target/screen/<시각>/<이름>.png`)를 읽고 판정한다.
 
 - `-Invoke`는 UI Automation 접근성 이름이다. 같은 폴더의 `elements.txt`에 창 안의 이름 있는 요소가 있다.
-  - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`, `key:ctrl+pageup`). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다.
+  - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`, `key:ctrl+pageup`, `key:ctrl+space`, `key:period`로 `.`, #65). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다.
 - `-Seed <폴더>`는 그 폴더의 파일을 앱의 임시 설정 폴더에 복사하고 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣는다. `.toml` 파일의 `{{CONFIG_DIR}}`은 임시 설정 폴더 경로로 바뀐다(TOML 작은따옴표 문자열 안에만 쓴다).
   - `scripts/fixtures/theme_seed`: 운영 태그를 단 SQLite 연결(`운영 확인`, 비밀번호가 필요 없다)과 문법 강조·위험 SQL 확인용 SQL(#60)
   - `scripts/fixtures/tabs_seed`: 같은 연결과 에디터 탭 셋(`새 SQL 1`, 바뀐 파일 탭 `report.sql`, 깨끗한 파일 탭 `daily.sql`). 탭 1의 첫 문장은 몇 초 걸리는 SQLite 쿼리라 다른 탭 실행 중 알림을 볼 수 있다(#61)
