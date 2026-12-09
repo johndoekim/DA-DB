@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
-    TransactionStatus, TransactionWatch, Transport, Value,
+    Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, ServerError, TransactionStatus, TransactionWatch,
+    Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -409,6 +410,18 @@ impl Connection for MySqlConnection {
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(self).await
+    }
+
+    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
+        &[]
+    }
+
+    async fn objects(
+        &mut self,
+        _scope: ObjectScope<'_>,
+        _group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        Ok(Vec::new())
     }
 }
 

@@ -17,7 +17,11 @@ mod transaction;
 mod tunnel;
 mod value;
 
-pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
+pub use catalog::{
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupLevel, GroupParent, IndexKey,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationInfo, RelationKind,
+    RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, sort_objects,
+};
 pub use complete::{
     CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn, DerivedColumns,
     DerivedKind, KeywordCase, MatchRank, Place, RelationPlace, RelationRef, RelationRole,

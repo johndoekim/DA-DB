@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
-    is_commit,
+    Connection, Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
+    TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -226,6 +226,18 @@ impl Connection for PgConnection {
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(&self.client, &self.cancel).await
+    }
+
+    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
+        &[]
+    }
+
+    async fn objects(
+        &mut self,
+        _scope: ObjectScope<'_>,
+        _group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        Ok(Vec::new())
     }
 }
 

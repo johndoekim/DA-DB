@@ -1,4 +1,4 @@
-//! DB 구조(스키마, 관계, 열)를 나타내는 타입. 드라이버가 카탈로그를 읽어 이 타입으로 넘기고, 화면은 이
+//! DB 구조(스키마, 관계, 열과 함수·시퀀스·제약·인덱스·트리거)를 나타내는 타입. 드라이버가 카탈로그를 읽어 이 타입으로 넘기고, 화면은 이
 //! 타입으로 스키마 트리를 그린다.
 //!
 //! 이름은 DB가 준 원래 이름이다. 따옴표를 붙이지 않는다. SQL에 넣을 때는
@@ -21,7 +21,7 @@ pub struct RelationInfo {
 }
 
 /// 관계 종류. 파티션은 부모만 보이므로 따로 두지 않는다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelationKind {
     /// 보통 테이블.
     Table,
@@ -64,4 +64,365 @@ pub enum ColumnKey {
     Primary,
     /// 기본 키가 아니다.
     Plain,
+}
+
+/// 스키마나 관계 아래의 객체 묶음. 트리의 폴더 하나다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectGroup {
+    /// 함수(집계·윈도 함수 포함). 스키마 아래.
+    Functions,
+    /// 프로시저. 스키마 아래.
+    Procedures,
+    /// 시퀀스. 스키마 아래.
+    Sequences,
+    /// 제약(기본 키, 고유, 외래 키, 검사, 배제). 관계 아래.
+    Constraints,
+    /// 인덱스. 관계 아래.
+    Indexes,
+    /// 트리거. 관계 아래.
+    Triggers,
+}
+
+/// 묶음이 놓이는 높이.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupLevel {
+    /// 스키마 바로 아래.
+    Schema,
+    /// 관계 바로 아래.
+    Relation,
+}
+
+impl ObjectGroup {
+    /// 이 묶음이 놓이는 높이.
+    #[must_use]
+    pub fn level(self) -> GroupLevel {
+        match self {
+            Self::Functions | Self::Procedures | Self::Sequences => GroupLevel::Schema,
+            Self::Constraints | Self::Indexes | Self::Triggers => GroupLevel::Relation,
+        }
+    }
+}
+
+/// 묶음을 둘 부모. 관계는 종류마다 가질 수 있는 묶음이 다르다(뷰에는 인덱스가 없다 등).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupParent {
+    /// 스키마.
+    Schema,
+    /// 이 종류의 관계.
+    Relation(RelationKind),
+}
+
+/// 객체를 읽을 자리.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectScope<'a> {
+    /// 스키마 안(함수, 프로시저, 시퀀스).
+    Schema(&'a str),
+    /// 관계 안(제약, 인덱스, 트리거).
+    Relation {
+        /// 관계가 있는 스키마.
+        schema: &'a str,
+        /// 관계 이름.
+        relation: &'a str,
+    },
+}
+
+/// 객체 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    /// DB가 준 원래 이름. DB가 이름을 알려 주지 않는 객체(SQLite 제약)는 `None`이다.
+    pub name: Option<Box<str>>,
+    /// 종류별 정보.
+    pub detail: ObjectDetail,
+}
+
+/// 객체 종류별 정보. 트리 행에 보일 만큼이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectDetail {
+    /// 함수나 프로시저.
+    Routine {
+        /// 종류.
+        kind: RoutineKind,
+        /// 인자 표기(예: `integer, text`). 같은 이름으로 겹쳐 정의한 함수를 가른다. 인자가 없으면 빈 글자다.
+        arguments: Box<str>,
+    },
+    /// 시퀀스.
+    Sequence,
+    /// 인덱스.
+    Index {
+        /// 기본 키·고유 여부.
+        key: IndexKey,
+        /// 인덱스의 열. 식 인덱스는 그 자리에 식 글자가 온다.
+        columns: Box<[Box<str>]>,
+    },
+    /// 제약.
+    Constraint {
+        /// 종류.
+        kind: ConstraintKind,
+        /// 제약이 거는 열. 검사 제약처럼 DB가 열을 알려 주지 않으면 비어 있다.
+        columns: Box<[Box<str>]>,
+    },
+    /// 트리거.
+    Trigger {
+        /// 언제 도는지.
+        timing: TriggerTiming,
+        /// 어떤 일에 도는지. `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` 순이다.
+        events: Box<[TriggerEvent]>,
+    },
+}
+
+impl ObjectDetail {
+    /// 이 정보가 드는 묶음.
+    #[must_use]
+    pub fn group(&self) -> ObjectGroup {
+        match self {
+            Self::Routine {
+                kind: RoutineKind::Procedure,
+                ..
+            } => ObjectGroup::Procedures,
+            Self::Routine { .. } => ObjectGroup::Functions,
+            Self::Sequence => ObjectGroup::Sequences,
+            Self::Index { .. } => ObjectGroup::Indexes,
+            Self::Constraint { .. } => ObjectGroup::Constraints,
+            Self::Trigger { .. } => ObjectGroup::Triggers,
+        }
+    }
+}
+
+/// 함수·프로시저 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineKind {
+    /// 보통 함수.
+    Function,
+    /// 집계 함수.
+    Aggregate,
+    /// 윈도 함수.
+    Window,
+    /// 프로시저.
+    Procedure,
+}
+
+/// 인덱스가 키인지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKey {
+    /// 기본 키 인덱스.
+    Primary,
+    /// 고유 인덱스.
+    Unique,
+    /// 고유하지 않다.
+    Plain,
+}
+
+/// 제약 종류.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstraintKind {
+    /// 기본 키.
+    PrimaryKey,
+    /// 고유.
+    Unique,
+    /// 외래 키와 그 대상.
+    ForeignKey(ForeignTarget),
+    /// 검사(CHECK).
+    Check,
+    /// 배제(PostgreSQL `EXCLUDE`).
+    Exclusion,
+}
+
+/// 외래 키가 가리키는 관계와 열.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignTarget {
+    /// 대상 관계의 스키마.
+    pub schema: Box<str>,
+    /// 대상 관계.
+    pub relation: Box<str>,
+    /// 대상 열. 제약의 열과 같은 순서다. DB가 알려 주지 않으면(SQLite에서 대상의 기본 키를 쓰는 경우) 비어 있다.
+    pub columns: Box<[Box<str>]>,
+}
+
+/// 트리거가 도는 때.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    /// 일 앞.
+    Before,
+    /// 일 뒤.
+    After,
+    /// 일 대신(뷰).
+    InsteadOf,
+}
+
+/// 트리거가 도는 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    /// `INSERT`.
+    Insert,
+    /// `UPDATE`.
+    Update,
+    /// `DELETE`.
+    Delete,
+    /// `TRUNCATE`.
+    Truncate,
+}
+
+/// 객체를 이름순으로 놓는다: 이름은 바이트 순, 같은 이름은 함수 인자 순이다. 이름이 없는 것은 뒤에 원래
+/// 순서대로 둔다. 드라이버가 받은 순서가 이름순이 아닐 때 쓴다.
+pub fn sort_objects(objects: &mut [ObjectInfo]) {
+    objects.sort_by(|a, b| match (&a.name, &b.name) {
+        (Some(left), Some(right)) => left
+            .as_bytes()
+            .cmp(right.as_bytes())
+            .then_with(|| routine_arguments(a).cmp(routine_arguments(b))),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+}
+
+fn routine_arguments(object: &ObjectInfo) -> &[u8] {
+    match &object.detail {
+        ObjectDetail::Routine { arguments, .. } => arguments.as_bytes(),
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConstraintKind, ForeignTarget, GroupLevel, IndexKey, ObjectDetail, ObjectGroup, ObjectInfo,
+        RoutineKind, TriggerEvent, TriggerTiming, sort_objects,
+    };
+
+    fn routine(name: &str, kind: RoutineKind, arguments: &str) -> ObjectInfo {
+        ObjectInfo {
+            name: Some(name.into()),
+            detail: ObjectDetail::Routine {
+                kind,
+                arguments: arguments.into(),
+            },
+        }
+    }
+
+    fn constraint(name: Option<&str>, kind: ConstraintKind) -> ObjectInfo {
+        ObjectInfo {
+            name: name.map(Into::into),
+            detail: ObjectDetail::Constraint {
+                kind,
+                columns: Box::new([]),
+            },
+        }
+    }
+
+    #[test]
+    fn groups_sit_under_schema_or_relation() {
+        for group in [
+            ObjectGroup::Functions,
+            ObjectGroup::Procedures,
+            ObjectGroup::Sequences,
+        ] {
+            assert_eq!(group.level(), GroupLevel::Schema, "{group:?}");
+        }
+        for group in [
+            ObjectGroup::Constraints,
+            ObjectGroup::Indexes,
+            ObjectGroup::Triggers,
+        ] {
+            assert_eq!(group.level(), GroupLevel::Relation, "{group:?}");
+        }
+    }
+
+    #[test]
+    fn detail_tells_its_group() {
+        let cases = [
+            (
+                ObjectDetail::Routine {
+                    kind: RoutineKind::Function,
+                    arguments: "".into(),
+                },
+                ObjectGroup::Functions,
+            ),
+            (
+                ObjectDetail::Routine {
+                    kind: RoutineKind::Aggregate,
+                    arguments: "integer".into(),
+                },
+                ObjectGroup::Functions,
+            ),
+            (
+                ObjectDetail::Routine {
+                    kind: RoutineKind::Window,
+                    arguments: "".into(),
+                },
+                ObjectGroup::Functions,
+            ),
+            (
+                ObjectDetail::Routine {
+                    kind: RoutineKind::Procedure,
+                    arguments: "".into(),
+                },
+                ObjectGroup::Procedures,
+            ),
+            (ObjectDetail::Sequence, ObjectGroup::Sequences),
+            (
+                ObjectDetail::Index {
+                    key: IndexKey::Unique,
+                    columns: Box::new(["a".into()]),
+                },
+                ObjectGroup::Indexes,
+            ),
+            (
+                ObjectDetail::Constraint {
+                    kind: ConstraintKind::ForeignKey(ForeignTarget {
+                        schema: "s".into(),
+                        relation: "t".into(),
+                        columns: Box::new([]),
+                    }),
+                    columns: Box::new(["a".into()]),
+                },
+                ObjectGroup::Constraints,
+            ),
+            (
+                ObjectDetail::Trigger {
+                    timing: TriggerTiming::Before,
+                    events: Box::new([TriggerEvent::Insert]),
+                },
+                ObjectGroup::Triggers,
+            ),
+        ];
+        for (detail, group) in cases {
+            assert_eq!(detail.group(), group, "{detail:?}");
+        }
+    }
+
+    #[test]
+    fn objects_sort_by_name_then_arguments_with_unnamed_last() {
+        let mut objects = vec![
+            constraint(None, ConstraintKind::Check),
+            routine("b", RoutineKind::Function, ""),
+            routine("a", RoutineKind::Function, "text"),
+            constraint(None, ConstraintKind::Unique),
+            routine("B", RoutineKind::Function, ""),
+            routine("a", RoutineKind::Function, "integer"),
+        ];
+        sort_objects(&mut objects);
+        let shown: Vec<_> = objects
+            .iter()
+            .map(|object| {
+                let arguments = match &object.detail {
+                    ObjectDetail::Routine { arguments, .. } => arguments.to_string(),
+                    ObjectDetail::Constraint { kind, .. } => format!("{kind:?}"),
+                    _ => String::new(),
+                };
+                (object.name.as_deref().map(str::to_owned), arguments)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some("B".into()), String::new()),
+                (Some("a".into()), "integer".into()),
+                (Some("a".into()), "text".into()),
+                (Some("b".into()), String::new()),
+                (None, "Check".into()),
+                (None, "Unique".into()),
+            ]
+        );
+    }
 }
