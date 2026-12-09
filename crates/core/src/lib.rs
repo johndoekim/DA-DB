@@ -46,6 +46,8 @@ pub use sql_check::{
 pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{
-    Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,
-    Timestamp, TimestampTz, UtcOffsetSource, Value, compare_values, display_label,
+    Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
+    Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, VIEW_LIMITS, Value, ValueSize,
+    ValueView, ViewFormat, ViewLimits, compare_values, display_label, hex_dump, pretty_json,
+    pretty_xml,
 };
