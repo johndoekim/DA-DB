@@ -5,8 +5,8 @@
 
 use std::ops::Range;
 
-use super::scope::{blocks, visible_relations};
-use super::{CompletionSite, Place, RelationPlace};
+use super::scope::{Reach, blocks, visible_relations};
+use super::{CompletionSite, KeywordCase, Place, RelationPlace};
 use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex};
@@ -56,6 +56,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         typed: cursor..cursor,
         place: Place::Nothing,
         relations: Vec::new(),
+        keyword_case: KeywordCase::Upper,
     };
     if !sql.is_char_boundary(cursor) {
         return nothing;
@@ -70,7 +71,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
     {
         return nothing;
     }
-    let typed = typed_word(sql, cursor);
+    let mut typed = typed_word(sql, cursor);
     if sql[typed.clone()].starts_with(|c: char| c.is_ascii_digit()) {
         return nothing;
     }
@@ -91,7 +92,22 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         .iter()
         .take_while(|token| token.span.end <= typed.start)
         .count();
-    let place = place_at(sql, statement, &slots, before, dialect);
+    let keyword_case = keyword_case(sql, &statement[..before], &sql[typed.clone()], dialect);
+    let (place, reach) = match star_at(sql, statement, before, cursor, dialect) {
+        Some((span, qualifier)) if typed.is_empty() => {
+            typed = span;
+            let reach = if qualifier.is_some() {
+                Reach::Visible
+            } else {
+                Reach::OwnBlock
+            };
+            (Place::Star { qualifier }, reach)
+        }
+        _ => (
+            place_at(sql, statement, &slots, before, dialect),
+            Reach::Visible,
+        ),
+    };
     let blocks = blocks(sql, statement, &slots.relation);
     let relations = visible_relations(
         sql,
@@ -102,12 +118,87 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         &typed,
         cursor,
         dialect,
+        reach,
     );
     CompletionSite {
         typed,
         place,
         relations,
+        keyword_case,
     }
+}
+
+/// 키워드를 넣을 대소문자.
+///
+/// - 친 단어에 대문자가 있으면 대문자다.
+/// - 아니면 `before`(커서 앞 토큰)에서 가장 가까운 예약어를 따른다. 대문자로 키워드를 쓰는 사람도 열 이름은
+///   소문자로 치므로(`SELECT e`) 친 소문자만 보면 키워드가 소문자로 바뀐다. `name` 같은 비예약 키워드는 이름으로
+///   흔히 써서 보지 않는다.
+/// - 앞 예약어가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자, 아니면 대문자다.
+fn keyword_case(sql: &str, before: &[Token], typed: &str, dialect: SqlDialect) -> KeywordCase {
+    let case_of = |word: &str| {
+        let mut letters = word.bytes().filter(u8::is_ascii_alphabetic).peekable();
+        letters.peek()?;
+        Some(if letters.all(|byte| byte.is_ascii_lowercase()) {
+            KeywordCase::Lower
+        } else {
+            KeywordCase::Upper
+        })
+    };
+    let typed_case = case_of(typed);
+    if typed_case == Some(KeywordCase::Upper) {
+        return KeywordCase::Upper;
+    }
+    before
+        .iter()
+        .rev()
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| &sql[token.span.clone()])
+        .find(|word| is_quoted_keyword(&word.to_ascii_lowercase(), dialect))
+        .and_then(case_of)
+        .or(typed_case)
+        .unwrap_or_default()
+}
+
+/// 커서 바로 앞이 `SELECT` 목록의 `*`나 `이름.*`이면 그 범위(바이트)와 이름. 목록 자리는 `*`(또는 이름) 앞이
+/// `SELECT`·`DISTINCT`·`ALL`이나 쉼표인 것으로 본다. 곱하기(`a *`)와 `count(*)`는 아니다.
+fn star_at(
+    sql: &str,
+    tokens: &[Token],
+    before: usize,
+    cursor: usize,
+    dialect: SqlDialect,
+) -> Option<(Range<usize>, Option<Box<str>>)> {
+    let star_index = before.checked_sub(1)?;
+    let star = &tokens[star_index];
+    if star.kind != TokenKind::Other || &sql[star.span.clone()] != "*" || star.span.end != cursor {
+        return None;
+    }
+    let list_start = |at: Option<usize>| {
+        at.is_some_and(|at| {
+            let token = &tokens[at];
+            token.kind == TokenKind::Comma
+                || ["select", "distinct", "all"]
+                    .iter()
+                    .any(|word| token.is_word(sql, word))
+        })
+    };
+    let previous = star_index.checked_sub(1);
+    if list_start(previous) {
+        return Some((star.span.clone(), None));
+    }
+    let dot = previous?;
+    let name = dot.checked_sub(1)?;
+    if tokens[dot].kind != TokenKind::Dot
+        || !tokens[name].is_name()
+        || !list_start(name.checked_sub(1))
+    {
+        return None;
+    }
+    Some((
+        tokens[name].span.start..star.span.end,
+        Some(identifier_name(sql, &tokens[name], dialect)),
+    ))
 }
 
 /// 커서가 주석 안인지. 줄 주석은 줄 끝(주석 끝)도 안이고, 블록 주석은 닫혔으면 끝이 밖이다. 닫히지 않은 블록

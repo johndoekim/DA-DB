@@ -179,6 +179,15 @@ impl Blocks {
     }
 }
 
+/// 관계를 모을 블록.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// 커서 블록과 그 블록이 보는 바깥 블록
+    Visible,
+    /// 커서 블록만(`*` 펼치기)
+    OwnBlock,
+}
+
 /// 커서에서 보이는 관계. 커서 블록부터 바깥으로, 블록 안에서는 나온 순서다. `before`는 친 단어 앞의 토큰 수다.
 #[expect(
     clippy::too_many_arguments,
@@ -193,6 +202,7 @@ pub(super) fn visible_relations(
     typed: &Range<usize>,
     cursor: usize,
     dialect: SqlDialect,
+    reach: Reach,
 ) -> Vec<RelationRef> {
     let mut finder = Finder {
         sql,
@@ -205,8 +215,12 @@ pub(super) fn visible_relations(
         ctes: Vec::new(),
     };
     finder.define_ctes();
-    blocks
-        .visible(blocks.at(before))
+    let block = blocks.at(before);
+    let chosen = match reach {
+        Reach::Visible => blocks.visible(block),
+        Reach::OwnBlock => vec![block],
+    };
+    chosen
         .into_iter()
         .flat_map(|block| finder.relations_in(block))
         .collect()

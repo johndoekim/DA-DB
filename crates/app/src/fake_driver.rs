@@ -218,6 +218,8 @@ pub struct FakeState {
     /// 켜면 메타데이터 조회가 [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다. 부른 것은
     /// 바로 남긴다.
     pub hold_catalog_calls: AtomicBool,
+    /// 이 조회(`catalog_calls`와 같은 이름)는 서버 에러로 실패한다. 연결은 그대로다(그 자리만 실패).
+    pub fail_catalog_calls: Mutex<Vec<String>>,
     catalog_release: Notify,
 }
 
@@ -467,6 +469,12 @@ impl FakeConnection {
             return Err(QueryError::ConnectionLost("fake catalog lost".into()));
         }
         wait_while_held(&self.state.hold_catalog_calls, &self.state.catalog_release).await;
+        let fails = self
+            .state
+            .fail_catalog_calls
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .contains(&call);
         let delay = *self
             .state
             .catalog_delay
@@ -478,6 +486,13 @@ impl FakeConnection {
         }
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+        if fails {
+            return Err(QueryError::Server(server_error(
+                "42501",
+                "permission denied (fake)",
+                None,
+            )));
         }
         Ok(())
     }

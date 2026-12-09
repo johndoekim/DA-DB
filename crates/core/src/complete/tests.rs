@@ -740,3 +740,65 @@ fn mysql_cte_and_derived_tables() {
         [derived("D", false, &["Name"], vec![])]
     );
 }
+
+// ---- #65 25-12 `*` 펼치기, 25-13 키워드 대소문자
+
+/// `SELECT` 목록의 `*`, `이름.*` 바로 뒤는 펼치기 자리다. 바꿀 범위는 `*`나 `이름.*`다. 한정자 없는 `*`는 커서 블록의
+/// 관계만 본다.
+#[test]
+fn star_slots() {
+    let star = site("SELECT *| FROM users u JOIN orders o ON true");
+    assert_eq!(star.place, Place::Star { qualifier: None });
+    assert_eq!(star.typed, 7..8);
+    assert_eq!(
+        star.relations,
+        [
+            rel(None, "users", Some("u")),
+            rel(None, "orders", Some("o"))
+        ]
+    );
+    let qualified = site("SELECT a, u.*| FROM users u");
+    assert_eq!(
+        qualified.place,
+        Place::Star {
+            qualifier: Some("u".into())
+        }
+    );
+    assert_eq!(qualified.typed, 10..13);
+    // 안쪽 블록의 `*`는 바깥 관계를 펼치지 않는다.
+    assert_eq!(
+        site("SELECT * FROM a WHERE x IN (SELECT *| FROM b)").relations,
+        [rel(None, "b", None)]
+    );
+    for marked in [
+        "SELECT count(*|",
+        "SELECT a *|",
+        "SELECT * |",
+        "SELECT 2 * 3|",
+    ] {
+        assert!(!matches!(place(marked), Place::Star { .. }), "{marked}");
+    }
+    assert_eq!(
+        place("SELECT DISTINCT *| FROM t"),
+        Place::Star { qualifier: None }
+    );
+}
+
+/// 키워드 대소문자: 친 단어에 대문자가 있으면 대문자, 아니면 커서 앞의 가장 가까운 예약어를 따른다. 앞 예약어가 없으면
+/// 친 단어를 따른다. 기본은 대문자다.
+#[test]
+fn keyword_case_follows_typing() {
+    use super::KeywordCase::{Lower, Upper};
+    assert_eq!(site("sel|").keyword_case, Lower);
+    assert_eq!(site("SEL|").keyword_case, Upper);
+    assert_eq!(site("Sel|").keyword_case, Upper);
+    assert_eq!(site("select * from t |").keyword_case, Lower);
+    assert_eq!(site("SELECT * FROM t |").keyword_case, Upper);
+    // `name`은 비예약 키워드라 보지 않는다. 그 앞의 `SELECT`를 따른다.
+    assert_eq!(site("SELECT id, name |").keyword_case, Upper);
+    assert_eq!(site("|").keyword_case, Upper);
+    assert_eq!(site("select 1;\nSELECT 2 |").keyword_case, Upper);
+    // 대문자 키워드를 쓰며 소문자로 열 이름을 치는 중이다.
+    assert_eq!(site("SELECT e|").keyword_case, Upper);
+    assert_eq!(site("select * from t WH|").keyword_case, Upper);
+}

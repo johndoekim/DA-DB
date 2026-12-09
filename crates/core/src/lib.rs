@@ -19,8 +19,8 @@ mod value;
 
 pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
 pub use complete::{
-    CandidateGroup, CompletionSite, DerivedColumns, MatchRank, Place, RelationPlace, RelationRef,
-    RelationSource, completion_keywords, completion_site, is_exact_match, match_rank,
+    CandidateGroup, CompletionSite, DerivedColumns, KeywordCase, MatchRank, Place, RelationPlace,
+    RelationRef, RelationSource, completion_keywords, completion_site, is_exact_match, match_rank,
     rank_candidates, same_name, suggest_alias,
 };
 pub use connection::{

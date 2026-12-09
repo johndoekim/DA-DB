@@ -100,12 +100,16 @@ impl SqlCompletion {
             return;
         }
 
-        let (finished, in_flight): (Vec<Parent>, Vec<Parent>) = {
+        let (finished, in_flight, arrived) = {
             let tree = catalog.read(cx).tree();
-            pending
+            let (finished, in_flight): (Vec<Parent>, Vec<Parent>) = pending
                 .waiting
                 .iter()
-                .partition(|parent| !is_loading(tree.state(**parent)))
+                .partition(|parent| !is_loading(tree.state(**parent)));
+            let arrived = finished
+                .iter()
+                .any(|parent| !matches!(tree.state(*parent), LoadState::Failed(_)));
+            (finished, in_flight, arrived)
         };
         if finished.is_empty() {
             self.state.borrow_mut().pending = Some(pending);
@@ -113,6 +117,14 @@ impl SqlCompletion {
         }
         withdraw(&catalog, &finished, cx);
         pending.waiting = in_flight;
+        if !arrived {
+            // 끝난 자리가 모두 실패했다. 새 이름이 없으니 메뉴를 다시 채우지 않는다. 채우면 고른 줄이 첫 행으로
+            // 돌아간다(#65 25-8).
+            if !pending.waiting.is_empty() {
+                self.state.borrow_mut().pending = Some(pending);
+            }
+            return;
+        }
 
         if !open && pending.started.elapsed() > LATE_OPEN_LIMIT {
             withdraw(&catalog, &pending.waiting, cx);

@@ -22,7 +22,32 @@ pub struct CompletionSite {
     pub place: Place,
     /// 커서에서 보이는 관계. 커서가 든 쿼리 블록부터 바깥으로, 블록 안에서는 나온 순서다. 안쪽 서브쿼리, 다른
     /// `UNION` 가지의 관계는 보이지 않는다. CTE 본문과 파생 테이블 안에서는 바깥 관계를 보지 않는다(`LATERAL`은 본다).
+    /// [`Place::Star`]에서 한정자 없는 `*`면 커서 블록의 관계만이다.
     pub relations: Vec<RelationRef>,
+    /// 키워드를 넣을 대소문자
+    pub keyword_case: KeywordCase,
+}
+
+/// 키워드를 넣을 대소문자(#65 25-13). 친 단어를 따른다. 친 글자가 없으면 커서 앞의 가장 가까운 예약어를 따른다.
+/// 기본은 대문자다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeywordCase {
+    /// 대문자(`SELECT`)
+    #[default]
+    Upper,
+    /// 소문자(`select`)
+    Lower,
+}
+
+impl KeywordCase {
+    /// `keyword`(대문자)를 이 대소문자로 쓴다.
+    #[must_use]
+    pub fn apply(self, keyword: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Upper => std::borrow::Cow::Borrowed(keyword),
+            Self::Lower => std::borrow::Cow::Owned(keyword.to_ascii_lowercase()),
+        }
+    }
 }
 
 /// 커서 자리의 종류.
@@ -48,6 +73,12 @@ pub enum Place {
     /// 않는다(`SELECT 1 AS x` + Enter가 키워드를 넣지 않게, #65 25-10). 요청할 때만 [`Place::General`]처럼 후보를 낸다.
     /// `CAST(… AS 타입)`과 `WITH c AS`는 아니다.
     ColumnAlias,
+    /// `SELECT` 목록의 `*`나 `이름.*` 바로 뒤(#65 25-12). 요청할 때(Ctrl+Space) 열 목록으로 펼치는 후보 하나를 낸다.
+    /// 바꿀 범위(`typed`)는 `*`나 `이름.*`다.
+    Star {
+        /// `이름.*`의 이름(서버가 읽는 이름)
+        qualifier: Option<Box<str>>,
+    },
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
 }
