@@ -24,6 +24,9 @@
 //! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
 
 pub(crate) mod lexer;
+mod secrets;
+
+pub use secrets::{MASKED_VALUE, mask_secrets};
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -1134,3 +1137,6 @@ mod mysql_tests;
 
 #[cfg(test)]
 mod sqlite_tests;
+
+#[cfg(test)]
+mod secrets_tests;

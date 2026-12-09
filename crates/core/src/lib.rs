@@ -38,9 +38,9 @@ pub use export::{CSV_BOM, TextTable, write_field, write_name};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
-    ClientCopy, Risk, RiskKind, SqlDialect, StatementInsertion, begins_implicitly, client_copy,
-    find_risks, insert_after_statement, is_commit, is_read_only_sql, lifts_read_only,
-    split_statements, statements_to_run,
+    ClientCopy, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion, begins_implicitly,
+    client_copy, find_risks, insert_after_statement, is_commit, is_read_only_sql, lifts_read_only,
+    mask_secrets, split_statements, statements_to_run,
 };
 pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};

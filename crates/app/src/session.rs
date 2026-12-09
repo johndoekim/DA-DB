@@ -193,7 +193,8 @@ pub enum FinishKind {
 }
 
 impl FinishKind {
-    fn sql(self) -> &'static str {
+    /// 보내는 문장.
+    pub fn sql(self) -> &'static str {
         match self {
             Self::Commit => "COMMIT",
             Self::Rollback => "ROLLBACK",

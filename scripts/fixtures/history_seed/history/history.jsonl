@@ -1,0 +1,13 @@
+{"v": 1, "at": 1796778000000, "connection": "운영 PG", "sql": "SELECT id, name, created_at FROM customers WHERE name LIKE '%김%' ORDER BY created_at DESC", "result": "rows", "rows": 1000, "more": true, "ms": 42}
+{"v": 1, "at": 1796778060000, "connection": "운영 PG", "sql": "SELECT count(*) FROM orders WHERE status = '배송 중'", "result": "rows", "rows": 1, "ms": 18}
+{"v": 1, "at": 1796778120000, "connection": "로컬 확인", "sql": "CREATE TABLE IF NOT EXISTS 주문 (id integer PRIMARY KEY, 상품 text, 수량 integer)", "result": "command", "id": "2201", "ms": 3}
+{"v": 1, "at": 1796778180000, "connection": "로컬 확인", "sql": "INSERT INTO 주문 (상품, 수량) VALUES ('사과', 3), ('배', 5)", "result": "command", "id": "2201", "rows": 2, "ms": 2}
+{"v": 1, "at": 1796778240000, "connection": "로컬 확인", "sql": "SELECT * FROM 주문", "result": "rows", "id": "2201", "rows": 2, "ms": 1}
+{"v": 1, "at": 1796778300000, "connection": "운영 PG", "sql": "UPDATE orders SET status = '완료' WHERE id = 1042", "result": "command", "rows": 1, "ms": 9}
+{"v": 1, "at": 1796778360000, "connection": "운영 PG", "sql": "SELECT * FROM order_items oi JOIN products p ON p.id = oi.product_id", "result": "cancelled", "rows": 0}
+{"v": 1, "at": 1796778420000, "connection": "운영 PG", "sql": "SELECT * FROM missing_table", "result": "failed", "error": "relation \"missing_table\" does not exist (42P01)", "ms": 5}
+{"v": 1, "at": 1796778480000, "connection": "운영 PG", "sql": "ALTER ROLE report_reader PASSWORD '***'", "result": "command", "ms": 4}
+{"v": 1, "at": 1796778540000, "connection": "분석 MySQL", "sql": "SELECT DATE(created_at) AS 일자, COUNT(*) AS 건수\nFROM events\nGROUP BY 일자\nORDER BY 일자 DESC", "result": "rows", "rows": 30, "ms": 120}
+{"v": 1, "at": 1796778600000, "connection": "분석 MySQL", "sql": "DELETE FROM events WHERE created_at < NOW() - INTERVAL 90 DAY", "result": "command", "rows": 15234, "ms": 870}
+{"v": 1, "at": 1796778660000, "connection": "로컬 확인", "sql": "VACUUM", "result": "command", "id": "2201", "ms": 12}
+{"v": 1, "at": 1796778330000, "connection": "운영 PG", "sql": "COMMIT", "result": "rolledback", "ms": 2}

@@ -59,6 +59,8 @@ windows = "0.62"
 # 연결 목록 파일(dadb-config). serde는 이미 GPUI가 실행 파일에 넣고 있다.
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+# 실행 기록 파일(dadb-config, #64). GPUI가 이미 같은 버전을 실행 파일에 넣고 있다.
+serde_json = "1"
 # OS 설정 폴더(Windows는 알려진 폴더 API).
 dirs = "6"
 # OS 키체인. keyring 묶음 크레이트 대신 공통 크레이트와 OS별 저장소를 직접 쓴다(#18 수행계획서 4.3절).
