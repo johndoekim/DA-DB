@@ -6,6 +6,9 @@
 mod keywords;
 mod scope;
 mod site;
+mod statement_index;
+
+pub use statement_index::{CursorStatement, StatementIndex};
 
 use std::cmp::Ordering;
 use std::ops::Range;

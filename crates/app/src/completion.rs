@@ -7,14 +7,14 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use dadb_core::SqlDialect;
+use dadb_core::{SqlDialect, StatementIndex};
 use gpui_kit::component::input::{CompletionProvider, EditorState, Rope};
 use gpui_kit::{App, Entity, EntityInputHandler as _, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_tree::{LoadState, Parent};
-use crate::completion_items::{Suggestions, Trigger, suggest};
+use crate::completion_items::{Suggestions, Trigger, suggest_in};
 
 /// 닫혀 있던 메뉴를 늦게 온 이름으로 여는 한도. 그보다 늦으면 열지 않는다. 사용자가 그사이 줄을 바꾸려고 친
 /// Enter를 늦게 뜬 메뉴가 가로채지 않게 하려는 것이다. 이미 열린 메뉴는 늦어도 채운다.
@@ -32,6 +32,9 @@ struct CompletionState {
     catalog: Option<Entity<CatalogModel>>,
     /// 이름을 기다리는 요청.
     pending: Option<Pending>,
+    /// 지난번 후보를 만든 글과 그 문장 검사점(#65 25-4). 키마다 글 전체를 나누지 않게 한다. 방언이 바뀌면 새로
+    /// 만든다.
+    index: Option<(Rope, StatementIndex)>,
 }
 
 /// 불러오기를 기다리는 자동완성 요청 하나.
@@ -73,7 +76,7 @@ impl SqlCompletion {
         cx: &App,
     ) -> Suggestions {
         let catalog = self.state.borrow().catalog.clone();
-        suggest_with(catalog.as_ref(), text, cursor, trigger, cx)
+        self.suggest_with(catalog.as_ref(), text, cursor, trigger, cx)
     }
 
     /// 스키마 트리가 바뀌었을 때 부른다. 기다리던 자리가 오면 후보를 다시 만들어 메뉴를 채운다.
@@ -130,7 +133,7 @@ impl SqlCompletion {
             withdraw(&catalog, &pending.waiting, cx);
             return;
         }
-        let suggestions = suggest_with(
+        let suggestions = self.suggest_with(
             Some(&catalog),
             &pending.text,
             pending.cursor,
@@ -209,6 +212,40 @@ impl SqlCompletion {
             started: Instant::now(),
         });
     }
+
+    /// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다. 커서의
+    /// 문장만 나누도록 지난 글과의 같은 앞부분으로 검사점을 맞춘다.
+    fn suggest_with(
+        &self,
+        catalog: Option<&Entity<CatalogModel>>,
+        text: &Rope,
+        cursor: usize,
+        trigger: Trigger,
+        cx: &App,
+    ) -> Suggestions {
+        let model = catalog.map(|catalog| catalog.read(cx));
+        let (names, dialect) = match model {
+            None => (None, SqlDialect::Postgres),
+            Some(model) => {
+                let names = match model.status() {
+                    CatalogStatus::Open | CatalogStatus::Connecting => Some(model.tree()),
+                    CatalogStatus::Unavailable(_) | CatalogStatus::Lost(_) => None,
+                };
+                (names, model.dialect())
+            }
+        };
+        let previous = self.state.borrow_mut().index.take();
+        let mut index = match previous {
+            Some((old, mut index)) if index.dialect() == dialect => {
+                index.keep_prefix(same_prefix(&old, text));
+                index
+            }
+            _ => StatementIndex::new(dialect),
+        };
+        let found = suggest_in(text, cursor, trigger, names, &mut index);
+        self.state.borrow_mut().index = Some((text.clone(), index));
+        found
+    }
 }
 
 impl CompletionProvider for SqlCompletion {
@@ -242,22 +279,36 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
-/// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다.
-fn suggest_with(
-    catalog: Option<&Entity<CatalogModel>>,
-    text: &Rope,
-    cursor: usize,
-    trigger: Trigger,
-    cx: &App,
-) -> Suggestions {
-    let Some(model) = catalog.map(|catalog| catalog.read(cx)) else {
-        return suggest(text, cursor, trigger, None, SqlDialect::Postgres);
-    };
-    let names = match model.status() {
-        CatalogStatus::Open | CatalogStatus::Connecting => Some(model.tree()),
-        CatalogStatus::Unavailable(_) | CatalogStatus::Lost(_) => None,
-    };
-    suggest(text, cursor, trigger, names, model.dialect())
+/// 두 글이 앞에서부터 같은 바이트 수. 고친 글은 고치지 않은 조각을 지난 글과 함께 쓰므로(로프), 같은 조각은
+/// 주소만 보고 넘어간다. 글 크기만큼 비교하지 않는다.
+pub fn same_prefix(old: &Rope, new: &Rope) -> usize {
+    let (mut olds, mut news) = (old.chunks(), new.chunks());
+    let (mut a, mut b): (&[u8], &[u8]) = (&[], &[]);
+    let mut same = 0;
+    loop {
+        if a.is_empty() {
+            match olds.next() {
+                Some(chunk) => a = chunk.as_bytes(),
+                None => return same,
+            }
+            continue;
+        }
+        if b.is_empty() {
+            match news.next() {
+                Some(chunk) => b = chunk.as_bytes(),
+                None => return same,
+            }
+            continue;
+        }
+        let n = a.len().min(b.len());
+        let equal = std::ptr::eq(a.as_ptr(), b.as_ptr()) || a[..n] == b[..n];
+        if !equal {
+            return same + a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        }
+        same += n;
+        a = &a[n..];
+        b = &b[n..];
+    }
 }
 
 /// 아직 오지 않은 자리. 새로고침 중인 자리는 이미 자식이 있어 후보를 냈지만, 새 자식이 오면 다시 채운다.
@@ -285,4 +336,26 @@ fn withdraw(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
             model.withdraw(*parent, cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::input::Rope;
+
+    use super::same_prefix;
+
+    /// 같은 앞부분은 고친 자리까지다. 조각이 나뉜 큰 글에서도 같다.
+    #[test]
+    fn same_prefix_stops_at_first_change() {
+        let text = "SELECT 12345;\n".repeat(20_000);
+        let old = Rope::from(text.as_str());
+        let mut new = old.clone();
+        new.insert(150_000, "x");
+        assert_eq!(same_prefix(&old, &new), 150_000);
+        assert_eq!(same_prefix(&old, &old.clone()), text.len());
+        let shorter = Rope::from(&text[..1000]);
+        assert_eq!(same_prefix(&old, &shorter), 1000);
+        // 바이트 수라 글자 중간일 수 있다(`글`과 `국`은 첫 바이트가 같다). 검사점은 `;` 바로 뒤라 상관없다.
+        assert_eq!(same_prefix(&Rope::from("한글"), &Rope::from("한국")), 4);
+    }
 }

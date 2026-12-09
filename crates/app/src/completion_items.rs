@@ -13,8 +13,9 @@ use std::ops::Range;
 
 use dadb_core::{
     CandidateGroup, CompletionSite, DerivedColumns, KeywordCase, Place, RelationKind,
-    RelationPlace, RelationRef, RelationSource, SqlDialect, completion_keywords, completion_site,
-    display_label, is_exact_match, quote_identifier, rank_candidates, same_name, suggest_alias,
+    RelationPlace, RelationRef, RelationSource, SqlDialect, StatementIndex, completion_keywords,
+    completion_site, display_label, is_exact_match, quote_identifier, rank_candidates, same_name,
+    suggest_alias,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -95,6 +96,7 @@ enum Kind<'a> {
 ///
 /// `names`가 없으면(연결이 없거나 트리 연결을 쓸 수 없음) 키워드만 낸다. 있으면 관계 자리와 `이름.` 뒤에서는
 /// 이름만, 그 밖에서는 키워드와 문장의 관계에 딸린 이름을 낸다.
+#[cfg(test)]
 pub fn suggest(
     text: &Rope,
     cursor: usize,
@@ -102,9 +104,32 @@ pub fn suggest(
     names: Option<&CatalogTree>,
     dialect: SqlDialect,
 ) -> Suggestions {
-    let sql = text.to_string();
-    let site = completion_site(&sql, cursor, dialect);
-    let typed = site.typed.clone();
+    suggest_in(
+        text,
+        cursor,
+        trigger,
+        names,
+        &mut StatementIndex::new(dialect),
+    )
+}
+
+/// [`suggest`]와 같지만 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
+/// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다.
+pub fn suggest_in(
+    text: &Rope,
+    cursor: usize,
+    trigger: Trigger,
+    names: Option<&CatalogTree>,
+    index: &mut StatementIndex,
+) -> Suggestions {
+    let dialect = index.dialect();
+    let statement = index.statement_at(text.len(), cursor, |range| rope_text(text, range));
+    // 아래에서 `sql`과 `site`의 자리는 문장 안의 자리(`local`)다. 글 전체의 자리는 `base`를 더한다.
+    let base = statement.range.start;
+    let sql = statement.text;
+    let local = cursor.saturating_sub(base).min(sql.len());
+    let site = completion_site(&sql, local, dialect);
+    let typed = site.typed.start + base..site.typed.end + base;
     let member = matches!(site.place, Place::Member { .. });
     // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
     // 별칭을 치는 자리(`FROM users u`, `SELECT 1 AS x`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 후보를 넣는다.
@@ -117,7 +142,7 @@ pub fn suggest(
         };
     }
     if matches!(site.place, Place::Star { .. }) {
-        return star_suggestions(text, &sql, cursor, trigger, &site, names, dialect);
+        return star_suggestions(text, &sql, base, local, trigger, &site, names, dialect);
     }
 
     let mut missing = Vec::new();
@@ -139,7 +164,7 @@ pub fn suggest(
                 }),
         );
     }
-    let word = &sql[typed.clone()];
+    let word = &sql[site.typed.clone()];
     rank_candidates(
         &mut candidates,
         word,
@@ -163,7 +188,7 @@ pub fn suggest(
         start: text.offset_to_position(typed.start),
         end: text.offset_to_position(cursor),
     };
-    let space = if needs_space_after(&sql[cursor..]) {
+    let space = if needs_space_after(&sql[local..]) {
         " "
     } else {
         ""
@@ -200,6 +225,12 @@ pub fn suggest(
         items,
         missing,
     }
+}
+
+/// 글의 `range` 바이트. 끝이 글자 중간이면 글자 경계로 줄인다.
+fn rope_text(text: &Rope, range: Range<usize>) -> String {
+    let end = text.floor_char_boundary(range.end.min(text.len()));
+    text.slice(range.start.min(end)..end).to_string()
 }
 
 fn group(candidate: &Candidate<'_>) -> CandidateGroup {
@@ -696,16 +727,21 @@ fn statement_names<'a>(
 ///
 /// 열을 아직 불러오지 않았으면 기다린다(`missing`). 트리에서 찾지 못한 관계가 있으면 틀린 목록을 넣지 않게 후보를
 /// 내지 않는다.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "suggest_in의 같은 값들(문장 글과 그 자리)을 넘긴다"
+)]
 fn star_suggestions(
     text: &Rope,
     sql: &str,
-    cursor: usize,
+    base: usize,
+    local: usize,
     trigger: Trigger,
     site: &CompletionSite,
     names: Option<&CatalogTree>,
     dialect: SqlDialect,
 ) -> Suggestions {
-    let typed = site.typed.clone();
+    let typed = site.typed.start + base..site.typed.end + base;
     let none = |missing| Suggestions {
         typed: typed.clone(),
         items: Vec::new(),
@@ -741,7 +777,7 @@ fn star_suggestions(
         push_relation_columns(relation, resolved, tree, dialect, &mut missing, &mut found);
         let prefix = match qualifier {
             // 쓴 그대로(`u.*` → `u.`)
-            Some(_) => sql[typed.start..typed.end - 1].to_owned(),
+            Some(_) => sql[site.typed.start..site.typed.end - 1].to_owned(),
             None if chosen.len() > 1 => format!(
                 "{}.",
                 quote_identifier(relation.alias.as_deref().unwrap_or(&relation.name), dialect)
@@ -757,7 +793,7 @@ fn star_suggestions(
     if !missing.is_empty() || columns.is_empty() {
         return none(missing);
     }
-    let space = if needs_space_after(&sql[cursor..]) {
+    let space = if needs_space_after(&sql[local..]) {
         " "
     } else {
         ""
@@ -768,7 +804,7 @@ fn star_suggestions(
         text_edit: Some(CompletionTextEdit::Edit(TextEdit {
             range: lsp_types::Range {
                 start: text.offset_to_position(typed.start),
-                end: text.offset_to_position(cursor),
+                end: text.offset_to_position(base + local),
             },
             new_text: format!("{}{space}", columns.join(", ")),
         })),
@@ -1402,6 +1438,64 @@ mod tests {
             times.sort();
             println!(
                 "{marked}: 중앙값 {:?}, 최대 {:?}",
+                times[times.len() / 2],
+                times[times.len() - 1]
+            );
+        }
+    }
+
+    /// 측정용(#65 25-4): 큰 스크립트(1 MB, 10 MB)의 맨 끝 문장에서 키 한 번의 후보 만들기 시간.
+    /// `cargo test -p dadb-app --release -- --ignored big_script_suggest_time --nocapture`
+    #[test]
+    #[ignore = "측정용: 큰 스크립트 후보 만들기(release로 돌린다)"]
+    fn big_script_suggest_time() {
+        let tree = fixture();
+        let line = "INSERT INTO orders (id, user_id, total) VALUES (1, 2, 3.5); -- 주문\n";
+        for megabytes in [1, 10] {
+            let mut text = line.repeat(megabytes * 1024 * 1024 / line.len());
+            text.push_str("SELECT u. FROM users u");
+            let cursor = text.len() - " FROM users u".len();
+            let rope = Rope::from(text.as_str());
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let found = suggest(
+                    &rope,
+                    cursor,
+                    Trigger::Typed,
+                    Some(&tree),
+                    SqlDialect::Postgres,
+                );
+                times.push(start.elapsed());
+                assert_eq!(labels(&found), ["email", "id", "note"]);
+            }
+            times.sort();
+            println!(
+                "{megabytes} MB(검사점 없이 처음부터): 중앙값 {:?}, 최대 {:?}",
+                times[times.len() / 2],
+                times[times.len() - 1]
+            );
+
+            // 에디터처럼 검사점을 들고 맨 끝 문장에서 글자를 하나씩 친다(키마다 같은 앞부분 비교 포함).
+            let mut index = dadb_core::StatementIndex::new(SqlDialect::Postgres);
+            let mut old = rope.clone();
+            let mut rope = rope;
+            let mut cursor = cursor;
+            let mut times = Vec::new();
+            for key in "emailx".chars().cycle().take(40) {
+                rope.insert(cursor, &key.to_string());
+                cursor += 1;
+                let start = std::time::Instant::now();
+                index.keep_prefix(crate::completion::same_prefix(&old, &rope));
+                let found =
+                    super::suggest_in(&rope, cursor, Trigger::Typed, Some(&tree), &mut index);
+                times.push(start.elapsed());
+                drop(found);
+                old = rope.clone();
+            }
+            times.sort();
+            println!(
+                "{megabytes} MB(검사점, 키마다): 중앙값 {:?}, 최대 {:?}",
                 times[times.len() / 2],
                 times[times.len() - 1]
             );
