@@ -107,6 +107,8 @@ gpui_kit::actions!(
         RunScript,
         /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
         ToggleValuePanel,
+        /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
+        ToggleRecordView,
     ]
 );
 
@@ -139,7 +141,7 @@ const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
 const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
 
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
-/// 값 패널(F7).
+/// 값 패널(F7, 레코드 보기 Shift+F7).
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
@@ -162,6 +164,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
         KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -2502,9 +2505,8 @@ impl Render for MainView {
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::run_script))
-            .on_action(cx.listener(|_, _: &ToggleValuePanel, _, cx| {
-                ValuePanelState::toggle(PanelTab::Value, cx);
-            }))
+            .on_action(|_: &ToggleValuePanel, _, cx| ValuePanelState::toggle(PanelTab::Value, cx))
+            .on_action(|_: &ToggleRecordView, _, cx| ValuePanelState::toggle(PanelTab::Record, cx))
             .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }

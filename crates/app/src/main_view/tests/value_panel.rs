@@ -1,12 +1,15 @@
 //! 값 패널(#66): F7로 열고 닫는다. 결과 표에서 고른 셀의 값을 자르지 않고, JSON은 정리해서, 바이트는 16진으로
-//! 보인다. NULL과 빈 글자를 가르고, 큰 값은 앞부분만 보이며 알린다.
+//! 보인다. NULL과 빈 문자열을 가르고, 큰 값은 앞부분만 보이며 알린다. Shift+F7은 고른 행을 열 목록으로 보이는
+//! 레코드 보기(`행` 탭)다.
 
 use dadb_core::{VIEW_LIMITS, Value, hex_dump, pretty_json};
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext};
 
 use super::{
-    Fixture, click, click_sort, connected, exists, press, run_sql, select_shown, settle, shown,
+    Fixture, click, click_sort, connected, exists, press, run_all_statements, run_sql,
+    select_shown, settle, shown,
 };
 use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
@@ -301,4 +304,179 @@ fn typing_in_value_panel_changes_nothing(cx: &mut TestAppContext) {
     settle(cx, |_| true);
 
     assert_eq!(panel_text(cx, &view).as_deref(), Some("user1@example.com"));
+}
+
+/// 레코드 보기에서 보이는 `col`번째 줄의 값.
+fn record_value(cx: &mut TestAppContext, handle: AnyWindowHandle, col: usize) -> Option<String> {
+    shown(cx, handle, ("record-value", col))
+}
+
+/// 보이는 결과 탭 표의 선택.
+fn selection(cx: &mut TestAppContext, view: &Entity<MainView>) -> TableSelection {
+    cx.update(|cx| {
+        view.read(cx)
+            .results(cx)
+            .read(cx)
+            .shown_table()
+            .read(cx)
+            .selection()
+    })
+}
+
+#[gpui_kit::test]
+fn shift_f7_opens_record_view(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 3");
+    pick(cx, handle, &view, 1, EMAIL);
+
+    press(cx, handle, "shift-f7");
+
+    assert!(exists(cx, handle, "record-view"));
+    assert_eq!(
+        shown(cx, handle, "record-header").as_deref(),
+        Some("2번째 행")
+    );
+    assert_eq!(
+        shown(cx, handle, ("record-name", ID)).as_deref(),
+        Some("id")
+    );
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("2"));
+    assert_eq!(
+        record_value(cx, handle, EMAIL).as_deref(),
+        Some("user2@example.com")
+    );
+
+    // F7은 값 탭으로 바꾼다. Shift+F7은 행 탭으로 돌아가고, 한 번 더 누르면 닫는다.
+    press(cx, handle, "f7");
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "record-view"));
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user2@example.com"));
+    press(cx, handle, "shift-f7");
+    assert!(exists(cx, handle, "record-view"));
+    press(cx, handle, "shift-f7");
+    assert!(!exists(cx, handle, "value-panel"));
+}
+
+#[gpui_kit::test]
+fn record_view_follows_selected_row(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    press(cx, handle, "shift-f7");
+    assert_eq!(
+        shown(cx, handle, "record-hint").as_deref(),
+        Some("셀이나 행을 고르면 그 행이 보인다")
+    );
+
+    pick(cx, handle, &view, 2, ID);
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("3"));
+
+    // 행 머리를 눌러 행을 골라도 따른다.
+    select_shown(cx, handle, &view, |table, cx| table.set_selected_row(0, cx));
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("1"));
+}
+
+#[gpui_kit::test]
+fn next_and_previous_row_move_selection(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    pick(cx, handle, &view, 0, EMAIL);
+    press(cx, handle, "shift-f7");
+
+    click(cx, handle, "record-next");
+    cx.run_until_parked();
+    assert_eq!(selection(cx, &view), TableSelection::Cell(1, EMAIL));
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("2"));
+
+    press(cx, handle, "alt-down");
+    assert_eq!(selection(cx, &view), TableSelection::Cell(2, EMAIL));
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("3"));
+    // 마지막 행에서는 그대로다.
+    press(cx, handle, "alt-down");
+    assert_eq!(selection(cx, &view), TableSelection::Cell(2, EMAIL));
+
+    press(cx, handle, "alt-up");
+    assert_eq!(selection(cx, &view), TableSelection::Cell(1, EMAIL));
+    click(cx, handle, "record-previous");
+    cx.run_until_parked();
+    click(cx, handle, "record-previous");
+    cx.run_until_parked();
+    assert_eq!(selection(cx, &view), TableSelection::Cell(0, EMAIL));
+    assert_eq!(record_value(cx, handle, ID).as_deref(), Some("1"));
+}
+
+#[gpui_kit::test]
+fn clicking_record_row_shows_value(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    pick(cx, handle, &view, 0, ID);
+    press(cx, handle, "shift-f7");
+
+    click(cx, handle, ("record-row", EMAIL));
+    cx.run_until_parked();
+
+    assert_eq!(selection(cx, &view), TableSelection::Cell(0, EMAIL));
+    assert!(!exists(cx, handle, "record-view"));
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user1@example.com"));
+}
+
+#[gpui_kit::test]
+fn record_view_with_moved_columns(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    pick(cx, handle, &view, 0, ID);
+    press(cx, handle, "shift-f7");
+
+    select_shown(cx, handle, &view, |table, cx| {
+        table.delegate_mut().reorder_column(EMAIL, 0);
+        table.refresh(cx);
+        cx.notify();
+    });
+
+    assert_eq!(
+        shown(cx, handle, ("record-name", 0usize)).as_deref(),
+        Some("email")
+    );
+    assert_eq!(
+        shown(cx, handle, ("record-name", 1usize)).as_deref(),
+        Some("id")
+    );
+    assert_eq!(
+        record_value(cx, handle, 0).as_deref(),
+        Some("user1@example.com")
+    );
+}
+
+#[gpui_kit::test]
+fn close_button_closes_panel(cx: &mut TestAppContext) {
+    let (handle, _view, _fx) = opened("fake rows 3", cx);
+
+    click(cx, handle, "value-panel-close");
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "value-panel"));
+
+    press(cx, handle, "f7");
+    assert!(exists(cx, handle, "value-panel"));
+}
+
+/// 결과 탭을 바꾸면 그 탭에서 고른 셀을 보인다.
+#[gpui_kit::test]
+fn switching_result_tab_shows_its_selection(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fx) = connected(cx);
+    run_all_statements(cx, handle, &view, "fake rows 3; fake rows 5");
+    press(cx, handle, "f7");
+    pick(cx, handle, &view, 1, ID);
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("2"));
+
+    let click_tab = |cx: &mut TestAppContext, ix: usize| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("result-tabs").click(ix, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    click_tab(cx, 0);
+    assert_eq!(panel_text(cx, &view), None);
+    assert!(exists(cx, handle, "value-hint"));
+    pick(cx, handle, &view, 2, ID);
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("3"));
+
+    click_tab(cx, 1);
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("2"));
 }

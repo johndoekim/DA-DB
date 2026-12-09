@@ -1,23 +1,29 @@
-//! 값 패널(#66): 결과 표에서 고른 셀의 값을 표 오른쪽에 자르지 않고 보인다.
+//! 값 패널(#66): 결과 표 오른쪽에 고른 셀의 값을 자르지 않고 보이는 `값` 탭과, 고른 행을 열 목록으로 보이는
+//! `행` 탭(레코드 보기).
 //!
-//! 표의 셀은 열 너비만큼만 글자를 만든다(CLAUDE.md 5절). 패널은 고른 셀 하나만 [`ValueView`]로 바꾸고, 그 일은
-//! 백그라운드에서 한다. 큰 값은 [`VIEW_LIMITS`]까지만 보인다. 열림 상태는 창 전체에 하나이고 저장하지 않는다
-//! ([`ValuePanelState`]).
+//! 표의 셀은 열 너비만큼만 글자를 만든다(CLAUDE.md 5절). `값` 탭은 고른 셀 하나만 [`ValueView`]로 바꾸고, 그 일은
+//! 백그라운드에서 한다. 큰 값은 [`VIEW_LIMITS`]까지만 보인다. `행` 탭은 보이는 줄의 값만 한 줄 글자로 만든다.
+//! 열림 상태는 창 전체에 하나이고 저장하지 않는다([`ValuePanelState`]).
+
+use std::ops::Range;
 
 use dadb_core::{ResultRows, ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Global, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Task,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
+    Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
-use crate::local_zone::pc_time_zone;
+use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::with_commas;
+use crate::result_panel::CELL_TEXT_MAX_CHARS;
 
 /// 값 패널의 처음 너비. 표와의 경계를 끌어 바꾸고, 바꾼 너비는 저장하지 않는다.
 pub const VALUE_PANEL_WIDTH: Pixels = px(360.);
@@ -29,14 +35,20 @@ pub const VALUE_PANEL_MAX_WIDTH: Pixels = px(900.);
 /// 40 ms). 넘으면 줄을 바꾸지 않고 옆으로 스크롤한다.
 const WRAP_MAX_BYTES: usize = 64 << 10;
 
-/// 보이는 셀이 없을 때의 안내.
+/// `값` 탭에 보이는 셀이 없을 때의 안내.
 pub const VALUE_HINT_TEXT: &str = "셀을 고르면 값이 보인다";
+/// `행` 탭에 보이는 행이 없을 때의 안내.
+pub const RECORD_HINT_TEXT: &str = "셀이나 행을 고르면 그 행이 보인다";
+/// 레코드 보기 한 줄의 높이.
+const RECORD_ROW_HEIGHT: Pixels = px(24.);
 
 /// 값 패널의 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelTab {
     /// 고른 셀의 값.
     Value,
+    /// 고른 행의 열 목록(레코드 보기).
+    Record,
 }
 
 /// 값 패널을 열었는지와 보이는 탭. 창 전체(모든 SQL 탭)에 하나이고 저장하지 않는다.
@@ -58,6 +70,15 @@ impl ValuePanelState {
         let open = (Self::open(cx) != Some(tab)).then_some(tab);
         cx.set_global(Self { open });
     }
+
+    /// `tab`으로 연다.
+    pub fn show(tab: PanelTab, cx: &mut App) {
+        cx.set_global(Self { open: Some(tab) });
+    }
+
+    pub fn close(cx: &mut App) {
+        cx.set_global(Self { open: None });
+    }
 }
 
 /// 패널에 보일 셀: 받은 행과 그 안의 번호(받은 순서의 행, 결과 열). 행은 묶음을 `Arc`로 나눠 가진 것이라 값을
@@ -66,6 +87,35 @@ pub struct CellSource {
     pub rows: ResultRows,
     pub row: usize,
     pub col: usize,
+}
+
+/// 레코드 보기에 보일 행. 행은 묶음을 `Arc`로 나눠 가진 것이라 값을 복사하지 않는다.
+pub struct RecordSource {
+    pub rows: ResultRows,
+    /// 받은 순서의 행.
+    pub row: usize,
+    /// 표에 보이는 행 번호(0부터). 머리 줄에 쓴다.
+    pub shown_row: usize,
+    /// 보이는 순서의 결과 열.
+    pub cols: Vec<usize>,
+    /// 고른 셀의 보이는 열. 행을 골랐으면 `None`.
+    pub current: Option<usize>,
+}
+
+/// 패널이 결과 패널에 바라는 일. 표의 선택은 결과 패널이 바꾼다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelEvent {
+    /// 레코드 보기의 줄을 눌렀다: 고른 행의 이 보이는 열 셀을 고른다.
+    PickColumn(usize),
+    /// 앞이나 뒤 행으로 옮긴다.
+    MoveRow(RowStep),
+}
+
+/// 옮길 방향.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowStep {
+    Previous,
+    Next,
 }
 
 /// JSON·XML 값을 어떻게 보일지. 고른 것은 다음 셀에도 이어진다.
@@ -99,6 +149,12 @@ pub struct ValuePanel {
     fill: Option<Task<()>>,
     /// 에디터가 줄을 바꾸고 있다.
     wrapped: bool,
+    /// `행` 탭에 보이는 행. 없으면 안내를 보인다.
+    record: Option<RecordSource>,
+    record_scroll: UniformListScrollHandle,
+    /// `행` 탭의 `timestamptz`를 보일 PC 시간대.
+    zone: PcTimeZone,
+    _subscriptions: Vec<Subscription>,
     /// 시험 도구: 값을 만든 뒤 테스트가 놓을 때까지 붙잡는다(작업마다 하나).
     #[cfg(test)]
     held: Option<Vec<tokio::sync::oneshot::Sender<()>>>,
@@ -112,6 +168,8 @@ impl ValuePanel {
                 .soft_wrap(true)
                 .searchable(true)
         });
+        // 탭을 바꾸거나 닫으면 다시 그린다(패널은 캐시해 그려 알려야 다시 그린다).
+        let tab = cx.observe_global::<ValuePanelState>(|_, cx| cx.notify());
         Self {
             window: window.window_handle(),
             editor,
@@ -120,13 +178,18 @@ impl ValuePanel {
             job: None,
             fill: None,
             wrapped: true,
+            record: None,
+            record_scroll: UniformListScrollHandle::new(),
+            zone: pc_time_zone(),
+            _subscriptions: vec![tab],
             #[cfg(test)]
             held: None,
         }
     }
 
-    /// 셀 하나를 보인다. 값 글자는 백그라운드에서 만들고, 그동안은 앞 값을 그대로 둔다.
+    /// 셀 하나를 `값` 탭에 보인다. 값 글자는 백그라운드에서 만들고, 그동안은 앞 값을 그대로 둔다.
     pub fn show(&mut self, source: CellSource, cx: &mut Context<Self>) {
+        self.record = None;
         let Some(info) = source.rows.columns().get(source.col) else {
             self.clear(cx);
             return;
@@ -158,8 +221,26 @@ impl ValuePanel {
         }));
     }
 
-    /// 안내만 보이고 에디터 글을 비운다(값 글자의 메모리를 놓는다). 만드는 중인 값도 버린다.
+    /// 행 하나를 `행` 탭에 보인다. `값` 탭의 값은 비운다.
+    pub fn show_record(&mut self, source: RecordSource, cx: &mut Context<Self>) {
+        self.clear_value(cx);
+        if let Some(col) = source.current {
+            self.record_scroll
+                .scroll_to_item(col, ScrollStrategy::Nearest);
+        }
+        self.record = Some(source);
+        cx.notify();
+    }
+
+    /// 안내만 보인다. 에디터 글을 비우고(값 글자의 메모리를 놓는다) 만드는 중인 값도 버린다.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.clear_value(cx);
+        if self.record.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn clear_value(&mut self, cx: &mut Context<Self>) {
         self.job = None;
         if self.shown.is_some() {
             self.set_shown(None, cx);
@@ -312,29 +393,33 @@ fn format_name(format: ViewFormat) -> &'static str {
     }
 }
 
-impl Render for ValuePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl EventEmitter<PanelEvent> for ValuePanel {}
+
+impl ValuePanel {
+    /// `값` 탭: 머리 줄(열 · 타입 · 크기, 형식 단추)과 값.
+    fn render_value(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let header = self.shown.as_ref().map(|shown| shown.header.clone());
+        let Some(shown) = &self.shown else {
+            return Label::new(VALUE_HINT_TEXT)
+                .id("value-hint")
+                .text_color(muted)
+                .into_any_element();
+        };
         let pretty_format = self
             .shown_value()
             .filter(|value| value.pretty.is_some())
             .map(|value| value.format);
         let layout = self.layout;
-        let body = match self.shown.as_ref().map(|shown| &shown.view) {
-            None => Label::new(VALUE_HINT_TEXT)
-                .id("value-hint")
-                .text_color(muted)
-                .into_any_element(),
-            Some(ValueView::Null) => Label::new("NULL")
+        let body = match &shown.view {
+            ValueView::Null => Label::new("NULL")
                 .id("value-null")
                 .text_color(muted)
                 .into_any_element(),
-            Some(ValueView::Empty(size)) => Label::new(empty_text(*size))
+            ValueView::Empty(size) => Label::new(empty_text(*size))
                 .id("value-empty")
                 .text_color(muted)
                 .into_any_element(),
-            Some(ValueView::Shown(value)) => v_flex()
+            ValueView::Shown(value) => v_flex()
                 .size_full()
                 .gap_1()
                 .when(value.truncated, |this| {
@@ -356,56 +441,212 @@ impl Render for ValuePanel {
                 .into_any_element(),
         };
         v_flex()
+            .size_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        Label::new(shown.header.clone())
+                            .id("value-header")
+                            .text_color(muted)
+                            .truncate(),
+                    )
+                    .when_some(pretty_format, |this, format| {
+                        this.child(
+                            h_flex()
+                                .ml_auto()
+                                .gap_1()
+                                .child(
+                                    Button::new("value-pretty")
+                                        .label(format_name(format))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(layout == Layout::Pretty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_layout(Layout::Pretty, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("value-raw")
+                                        .label("원문")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(layout == Layout::Raw)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_layout(Layout::Raw, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// `행` 탭: 머리 줄(몇 번째 행, 앞뒤 단추)과 열 목록. 보이는 줄만 만든다.
+    fn render_record(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let Some(record) = &self.record else {
+            return Label::new(RECORD_HINT_TEXT)
+                .id("record-hint")
+                .text_color(muted)
+                .into_any_element();
+        };
+        let step = |id: &'static str, label: &'static str, step: RowStep| {
+            Button::new(id)
+                .label(label)
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(PanelEvent::MoveRow(step))))
+        };
+        v_flex()
+            .id("record-view")
+            .test_support()
+            .size_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        Label::new(format!("{}번째 행", with_commas(record.shown_row + 1)))
+                            .id("record-header")
+                            .text_color(muted),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .gap_1()
+                            .child(step("record-previous", "이전 행", RowStep::Previous))
+                            .child(step("record-next", "다음 행", RowStep::Next)),
+                    ),
+            )
+            .child(
+                uniform_list(
+                    "record-list",
+                    record.cols.len(),
+                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                        this.render_record_rows(range, cx)
+                    }),
+                )
+                .track_scroll(&self.record_scroll)
+                .flex_1()
+                .min_h_0(),
+            )
+            .into_any_element()
+    }
+
+    /// 레코드 보기의 `range` 줄: 열 이름, DB 타입, 값(셀처럼 한 줄로 자른 글자). 줄을 누르면 그 셀을 고른다.
+    fn render_record_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(record) = &self.record else {
+            return Vec::new();
+        };
+        let theme = cx.theme();
+        let (muted, current_bg) = (theme.muted_foreground, theme.accent);
+        let columns = record.rows.columns();
+        range
+            .filter_map(|ix| {
+                let col = *record.cols.get(ix)?;
+                let info = columns.get(col)?;
+                let value = record.rows.cell(record.row, col)?;
+                let null = matches!(value, dadb_core::Value::Null);
+                let text = value.display_text(CELL_TEXT_MAX_CHARS, &self.zone);
+                Some(
+                    h_flex()
+                        .id(("record-row", ix))
+                        .test_support()
+                        .w_full()
+                        .h(RECORD_ROW_HEIGHT)
+                        .px_1()
+                        .gap_2()
+                        .items_center()
+                        .text_sm()
+                        .when(record.current == Some(ix), |line| line.bg(current_bg))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(PanelEvent::PickColumn(ix));
+                        }))
+                        .child(
+                            Label::new(SharedString::from(info.name.to_string()))
+                                .id(("record-name", ix))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .flex_none()
+                                .w(px(120.)),
+                        )
+                        .child(
+                            Label::new(SharedString::from(info.db_type.to_string()))
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .flex_none()
+                                .w(px(64.)),
+                        )
+                        .child(
+                            Label::new(text)
+                                .id(("record-value", ix))
+                                .when(null, |label| label.text_color(muted))
+                                .truncate()
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Render for ValuePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = ValuePanelState::open(cx).unwrap_or(PanelTab::Value);
+        let body = match tab {
+            PanelTab::Value => self.render_value(cx),
+            PanelTab::Record => self.render_record(cx),
+        };
+        v_flex()
             .id("value-panel")
+            .test_support()
             .size_full()
             .p_2()
             .gap_2()
             .border_l_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .when_some(header, |this, header| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .text_sm()
-                        .child(
-                            Label::new(header)
-                                .id("value-header")
-                                .text_color(muted)
-                                .truncate(),
-                        )
-                        .when_some(pretty_format, |this, format| {
-                            this.child(
-                                h_flex()
-                                    .ml_auto()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("value-pretty")
-                                            .label(format_name(format))
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(layout == Layout::Pretty)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_layout(Layout::Pretty, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("value-raw")
-                                            .label("원문")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(layout == Layout::Raw)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_layout(Layout::Raw, cx);
-                                            })),
-                                    ),
-                            )
-                        }),
-                )
-            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        TabBar::new("value-panel-tabs")
+                            .selected_index(match tab {
+                                PanelTab::Value => 0,
+                                PanelTab::Record => 1,
+                            })
+                            .child(Tab::new().label("값"))
+                            .child(Tab::new().label("행"))
+                            .on_click(|ix: &usize, _, cx| {
+                                let tab = if *ix == 0 {
+                                    PanelTab::Value
+                                } else {
+                                    PanelTab::Record
+                                };
+                                ValuePanelState::show(tab, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("value-panel-close")
+                            .label("닫기")
+                            .ghost()
+                            .xsmall()
+                            .ml_auto()
+                            .on_click(|_, _, cx| ValuePanelState::close(cx)),
+                    ),
+            )
             .child(div().flex_1().min_h_0().child(body))
-            .test_support()
     }
 }
 

@@ -45,8 +45,8 @@ use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
 use crate::value_panel::{
-    CellSource, VALUE_PANEL_MAX_WIDTH, VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel,
-    ValuePanelState,
+    CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
+    VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
 };
 
 gpui_kit::actions!(
@@ -60,6 +60,10 @@ gpui_kit::actions!(
         CopyWithHeaders,
         /// 보이는 탭을 CSV 파일로 내보낸다.
         ExportCsv,
+        /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 위로 옮긴다(#66).
+        PreviousRow,
+        /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 아래로 옮긴다(#66).
+        NextRow,
     ]
 );
 
@@ -96,6 +100,8 @@ pub struct ResultTableDelegate {
     rows: ResultRows,
     /// 결과를 바꿀 때마다 는다. 값 패널이 같은 셀을 보이는지 가린다.
     rows_generation: u64,
+    /// 열을 옮길 때마다 는다. 레코드 보기가 같은 열 순서인지 가린다.
+    col_moves: u64,
     /// 보이는 행 → 받은 행 번호. 정렬하지 않았으면 `None`(받은 순서)이다. 값을 옮기지 않으려고 둔다.
     row_order: Option<Vec<u32>>,
     /// 보이는 열 → 결과 열 번호. 열을 옮기면 바뀐다.
@@ -140,6 +146,7 @@ impl ResultTableDelegate {
         Self {
             rows: ResultRows::new(Arc::from([])),
             rows_generation: 0,
+            col_moves: 0,
             row_order: None,
             col_order: Vec::new(),
             sort: None,
@@ -217,6 +224,7 @@ impl ResultTableDelegate {
         self.col_order.insert(to_ix, col);
         let limit = self.char_limits.remove(col_ix);
         self.char_limits.insert(to_ix, limit);
+        self.col_moves += 1;
     }
 
     /// 보이는 `col_ix`열로 정렬을 시작하거나(`Ascending`, `Descending`) 받은 순서로 돌린다(`Default`).
@@ -677,16 +685,84 @@ pub struct ResultPanel {
     export_dir: Option<PathBuf>,
     /// 값 패널(#66). 처음 열 때 만든다.
     value_panel: Option<Entity<ValuePanel>>,
-    /// 값 패널이 보이는(만드는 중 포함) 셀. 닫혀 있거나 안내를 보이면 `None`.
-    panel_cell: Option<PanelCell>,
+    /// 값 패널이 보이는(만드는 중 포함) 셀이나 행. 닫혀 있거나 안내를 보이면 `None`.
+    panel_cell: Option<PanelKey>,
     /// 값 패널을 마지막으로 그릴 때 열려 있었다.
     panel_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
-/// 값 패널이 보이는 셀: 표, 그 표의 결과 번호(`rows_generation`), 받은 행, 결과 열. 그릴 때마다 지금 고른 셀과
-/// 견주어, 같으면 값을 다시 만들지 않는다.
-type PanelCell = (EntityId, u64, usize, usize);
+/// 값 패널이 보이는 것. 그릴 때마다 지금 고른 것과 견주어, 같으면 다시 만들지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PanelKey {
+    /// `값` 탭의 셀: 표, 그 표의 결과 번호(`rows_generation`), 받은 행, 결과 열.
+    Cell(EntityId, u64, usize, usize),
+    /// `행` 탭의 행: 표, 결과 번호, 열 옮긴 수(`col_moves`), 받은 행, 보이는 행, 고른 셀의 보이는 열.
+    Record(EntityId, u64, u64, usize, usize, Option<usize>),
+}
+
+/// 값 패널에 새로 보일 것.
+enum PanelShow {
+    Cell(CellSource),
+    Record(RecordSource),
+}
+
+/// `tab`에 보일 것과 그 자리. 고른 것이 없으면(`값` 탭은 셀, `행` 탭은 셀이나 행) 둘 다 `None`이다. 자리가 앞서
+/// 보인 것과 같으면 보일 것은 버려진다(행은 `Arc`로 나눠 가져 만드는 값이 싸다).
+fn panel_target(
+    tab: PanelTab,
+    selection: TableSelection,
+    delegate: &ResultTableDelegate,
+    table: EntityId,
+) -> (Option<PanelKey>, Option<PanelShow>) {
+    let generation = delegate.rows_generation;
+    match tab {
+        PanelTab::Value => {
+            let TableSelection::Cell(row, col) = selection else {
+                return (None, None);
+            };
+            let Some((row, col)) = delegate.cell_key(row, col) else {
+                return (None, None);
+            };
+            let source = CellSource {
+                rows: delegate.rows.clone(),
+                row,
+                col,
+            };
+            (
+                Some(PanelKey::Cell(table, generation, row, col)),
+                Some(PanelShow::Cell(source)),
+            )
+        }
+        PanelTab::Record => {
+            let (shown_row, current) = match selection {
+                TableSelection::Cell(row, col) => (row, Some(col)),
+                TableSelection::Row(row) => (row, None),
+                TableSelection::Column(_) | TableSelection::None => return (None, None),
+            };
+            let row = delegate.received_row(shown_row);
+            if row >= delegate.rows.row_count() {
+                return (None, None);
+            }
+            let key = PanelKey::Record(
+                table,
+                generation,
+                delegate.col_moves,
+                row,
+                shown_row,
+                current,
+            );
+            let source = RecordSource {
+                rows: delegate.rows.clone(),
+                row,
+                shown_row,
+                cols: delegate.col_order.clone(),
+                current,
+            };
+            (Some(key), Some(PanelShow::Record(source)))
+        }
+    }
+}
 
 /// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는 중이다. 이어 받은 묶음은 표에 붙이지 않고 쓰는 작업에
 /// 넘긴다. 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다. 결과를 끝까지
@@ -741,11 +817,14 @@ const RUN_KEY: &str = "ctrl-enter";
 #[cfg(not(target_os = "macos"))]
 const COPY_KEY: &str = "ctrl-c";
 
-/// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다.
+/// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다. Alt+↑·Alt+↓는
+/// 값 패널이 열려 있을 때 앞뒤 행으로 옮긴다.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(RUN_KEY, RunFromResults, Some(KEY_CONTEXT)),
         KeyBinding::new(COPY_KEY, CopySelection, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-up", PreviousRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-down", NextRow, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -1667,15 +1746,15 @@ impl ResultPanel {
 }
 
 impl ResultPanel {
-    /// 값 패널을 열림 상태와 보이는 탭에서 고른 셀에 맞추고, 열려 있으면 패널을 돌려준다. 그릴 때마다 부른다.
-    /// 셀 고르기, 정렬, 열 옮기기, 탭 바꾸기, 새 결과가 모두 다시 그리기를 거치기 때문이다. 고른 셀이 그대로면
-    /// 셀 자리만 견주고 끝난다(스크롤마다 불려도 값을 다시 만들지 않는다).
+    /// 값 패널을 열림 상태와 보이는 탭에서 고른 것에 맞추고, 열려 있으면 패널을 돌려준다. 그릴 때마다 부른다.
+    /// 셀 고르기, 정렬, 열 옮기기, 탭 바꾸기, 새 결과가 모두 다시 그리기를 거치기 때문이다. 고른 것이 그대로면
+    /// 자리만 견주고 끝난다(스크롤마다 불려도 값을 다시 만들지 않는다).
     fn sync_value_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ValuePanel>> {
-        if ValuePanelState::open(cx).is_none() {
+        let Some(tab) = ValuePanelState::open(cx) else {
             // 닫으면 값 글자의 메모리를 놓는다. 패널(에디터)은 두었다가 다시 열 때 쓴다.
             if std::mem::take(&mut self.panel_open) {
                 self.panel_cell = None;
@@ -1684,37 +1763,84 @@ impl ResultPanel {
                 }
             }
             return None;
-        }
+        };
         self.panel_open = true;
-        let panel = self
-            .value_panel
-            .get_or_insert_with(|| cx.new(|cx| ValuePanel::new(window, cx)))
-            .clone();
+        let panel = match &self.value_panel {
+            Some(panel) => panel.clone(),
+            None => self.create_value_panel(window, cx),
+        };
         let shown = self.shown_table().clone();
-        let (cell, source) = {
+        let (key, show) = {
             let table = shown.read(cx);
             let delegate = table.delegate();
-            let cell = match table.selection() {
-                TableSelection::Cell(row, col) => delegate.cell_key(row, col),
-                TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => None,
-            }
-            .map(|(row, col)| (shown.entity_id(), delegate.rows_generation, row, col));
-            if cell == self.panel_cell {
+            let (key, show) = panel_target(tab, table.selection(), delegate, shown.entity_id());
+            if key == self.panel_cell {
                 return Some(panel);
             }
-            let source = cell.map(|(_, _, row, col)| CellSource {
-                rows: delegate.rows.clone(),
-                row,
-                col,
-            });
-            (cell, source)
+            (key, show)
         };
-        self.panel_cell = cell;
-        panel.update(cx, |panel, cx| match source {
-            Some(source) => panel.show(source, cx),
+        self.panel_cell = key;
+        panel.update(cx, |panel, cx| match show {
+            Some(PanelShow::Cell(source)) => panel.show(source, cx),
+            Some(PanelShow::Record(source)) => panel.show_record(source, cx),
             None => panel.clear(cx),
         });
         Some(panel)
+    }
+
+    /// 값 패널을 만들고 패널이 바라는 일을 받는다.
+    fn create_value_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ValuePanel> {
+        let panel = cx.new(|cx| ValuePanel::new(window, cx));
+        // 패널이 바라는 일(앞뒤 행, 레코드 보기의 열 고르기)을 받는다. 패널은 이 결과 패널만 들고 있어 함께
+        // 사라지고, 구독도 그때 끝난다.
+        cx.subscribe(&panel, |this, _, event: &PanelEvent, cx| match *event {
+            PanelEvent::PickColumn(col) => this.pick_column(col, cx),
+            PanelEvent::MoveRow(step) => this.move_row(step, cx),
+        })
+        .detach();
+        self.value_panel = Some(panel.clone());
+        panel
+    }
+
+    /// 보이는 탭에서 고른 셀(행)을 한 행 옮긴다. 값 패널이 닫혀 있거나 고른 것이 없거나 끝 행이면 그대로다.
+    fn move_row(&mut self, step: RowStep, cx: &mut Context<Self>) {
+        if ValuePanelState::open(cx).is_none() {
+            return;
+        }
+        self.shown_table().clone().update(cx, |table, cx| {
+            let (row, col) = match table.selection() {
+                TableSelection::Cell(row, col) => (row, Some(col)),
+                TableSelection::Row(row) => (row, None),
+                TableSelection::Column(_) | TableSelection::None => return,
+            };
+            let next = match step {
+                RowStep::Previous => row.checked_sub(1),
+                RowStep::Next => {
+                    Some(row + 1).filter(|&next| next < table.delegate().rows.row_count())
+                }
+            };
+            match (next, col) {
+                (Some(next), Some(col)) => table.set_selected_cell(next, col, cx),
+                (Some(next), None) => table.set_selected_row(next, cx),
+                (None, _) => {}
+            }
+        });
+    }
+
+    /// 레코드 보기에서 보이는 `col`열 줄을 눌렀다: 고른 행의 그 셀을 고르고 `값` 탭을 보인다.
+    fn pick_column(&mut self, col: usize, cx: &mut Context<Self>) {
+        self.shown_table().clone().update(cx, |table, cx| {
+            let row = match table.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+                TableSelection::Column(_) | TableSelection::None => return,
+            };
+            table.set_selected_cell(row, col, cx);
+        });
+        ValuePanelState::show(PanelTab::Value, cx);
     }
 
     /// 결과 표와, 열려 있으면 그 오른쪽의 값 패널. 패널을 닫았으면 표만 그린다(#66 전과 같은 화면과 비용).
@@ -1763,6 +1889,10 @@ impl Render for ResultPanel {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
             .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
             .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
+            .on_action(cx.listener(|this, _: &PreviousRow, _, cx| {
+                this.move_row(RowStep::Previous, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextRow, _, cx| this.move_row(RowStep::Next, cx)))
             .child(
                 h_flex()
                     .px_2()
