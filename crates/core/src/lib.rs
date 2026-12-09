@@ -48,6 +48,6 @@ pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
     Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, VIEW_LIMITS, Value, ValueSize,
-    ValueView, ViewFormat, ViewLimits, compare_values, display_label, hex_dump, pretty_json,
-    pretty_xml,
+    ValueView, ViewFormat, ViewLimits, compare_values, cut_long_line, display_label, hex_dump,
+    pretty_json, pretty_xml,
 };

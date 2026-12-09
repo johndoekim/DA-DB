@@ -7,7 +7,9 @@
 
 use std::ops::Range;
 
-use dadb_core::{ResultRows, ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat};
+use dadb_core::{
+    ResultRows, ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, cut_long_line,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::label::Label;
@@ -138,10 +140,16 @@ struct ShownCell {
 pub struct ValuePanel {
     /// 패널이 있는 창. 에디터 글은 창이 있어야 바꿀 수 있는데, 실행을 시작할 때처럼 창 없이 비우는 일이 있다.
     window: AnyWindowHandle,
-    /// 값 글자를 보이는 에디터. 읽기 전용으로 그려 고르기·복사·찾기만 된다.
-    editor: Entity<EditorState>,
+    /// 값 글자를 보이는 에디터. 읽기 전용으로 그려 고르기·복사·찾기만 된다. 보일 글자가 있을 때만 두고, 없으면
+    /// 버린다. 에디터는 마지막으로 그린 줄의 글자 모양을 들고 있어, 글을 비워도 그리지 않으면 큰 값의 메모리가
+    /// 남는다(#66 최종 검토).
+    editor: Option<Entity<EditorState>>,
     /// 보이는 셀. 없으면 안내를 보인다.
     shown: Option<ShownCell>,
+    /// 새로 고른 셀의 값을 만드는 중이다. 앞 값이 없으면 그동안 안내 대신 빈 칸을 보인다.
+    pending: bool,
+    /// 보이는 글자에 한도보다 긴 줄이 있어 앞부분만 넣었다(`VIEW_LIMITS.line_bytes`).
+    line_cut: bool,
     layout: Layout,
     /// 값을 만드는 작업. 새 셀을 고르면 바꿔 버리므로 앞 셀의 늦은 결과가 남지 않는다.
     job: Option<Task<()>>,
@@ -158,22 +166,21 @@ pub struct ValuePanel {
     /// 시험 도구: 값을 만든 뒤 테스트가 놓을 때까지 붙잡는다(작업마다 하나).
     #[cfg(test)]
     held: Option<Vec<tokio::sync::oneshot::Sender<()>>>,
+    /// 시험 도구: `render`를 부른 횟수.
+    #[cfg(test)]
+    renders: usize,
 }
 
 impl ValuePanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .line_number(false)
-                .soft_wrap(true)
-                .searchable(true)
-        });
         // 탭을 바꾸거나 닫으면 다시 그린다(패널은 캐시해 그려 알려야 다시 그린다).
         let tab = cx.observe_global::<ValuePanelState>(|_, cx| cx.notify());
         Self {
             window: window.window_handle(),
-            editor,
+            editor: None,
             shown: None,
+            pending: false,
+            line_cut: false,
             layout: Layout::Pretty,
             job: None,
             fill: None,
@@ -184,6 +191,8 @@ impl ValuePanel {
             _subscriptions: vec![tab],
             #[cfg(test)]
             held: None,
+            #[cfg(test)]
+            renders: 0,
         }
     }
 
@@ -195,6 +204,10 @@ impl ValuePanel {
             return;
         };
         let (name, db_type) = (info.name.clone(), info.db_type.clone());
+        if self.shown.is_none() && !self.pending {
+            self.pending = true;
+            cx.notify();
+        }
         let work = cx.background_spawn(async move {
             let CellSource { rows, row, col } = source;
             let db_type = rows.columns().get(col).map_or("", |info| &*info.db_type);
@@ -242,13 +255,15 @@ impl ValuePanel {
 
     fn clear_value(&mut self, cx: &mut Context<Self>) {
         self.job = None;
-        if self.shown.is_some() {
+        self.pending = false;
+        if self.shown.is_some() || self.editor.is_some() {
             self.set_shown(None, cx);
         }
     }
 
     fn set_shown(&mut self, shown: Option<ShownCell>, cx: &mut Context<Self>) {
         self.shown = shown;
+        self.pending = false;
         self.refill(cx);
         cx.notify();
     }
@@ -261,61 +276,78 @@ impl ValuePanel {
         }
     }
 
-    /// 에디터 글을 보이는 값의 글자(고른 형식)로 바꾼다. 보일 글자가 없으면 비운다. 에디터는 창이 있어야 글을
-    /// 바꾸므로 지금 일이 끝난 뒤 창에서 한다.
+    /// 에디터 글을 보이는 값의 글자(고른 형식, 긴 줄은 앞부분)로 바꾼다. 보일 글자가 없으면 에디터를 버린다.
+    /// 에디터는 창이 있어야 만들고 글을 바꾸므로 지금 일이 끝난 뒤 창에서 한다.
     fn refill(&mut self, cx: &mut Context<Self>) {
         let window = self.window;
         self.fill = Some(cx.spawn(async move |panel, cx| {
             let _ = cx.update_window(window, |_, window, cx| {
-                panel.update(cx, |panel, cx| {
-                    let (text, wrap) = match panel.shown_value() {
-                        Some(value) => {
-                            let text = panel.layout_text(value);
-                            (text, wraps(value.format, text))
-                        }
-                        None => ("", true),
-                    };
-                    let was = panel.wrapped;
-                    // 큰 글을 줄 바꿈한 채로 넣지 않도록, 끌 때는 글을 넣기 전에 끄고 켤 때는 글을 넣은 뒤에 켠다.
-                    panel.editor.update(cx, |editor, cx| {
-                        if !wrap && was {
-                            editor.set_soft_wrap(false, window, cx);
-                        }
-                        editor.set_value(text, window, cx);
-                        if wrap && !was {
-                            editor.set_soft_wrap(true, window, cx);
-                        }
-                    });
-                    panel.wrapped = wrap;
-                })
+                panel.update(cx, |panel, cx| panel.fill_editor(window, cx))
             });
         }));
     }
 
+    fn fill_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 필드를 따로 빌려, 값 글자를 복사하지 않고 에디터에 넣는다.
+        let Some(value) = shown_value(self.shown.as_ref()) else {
+            self.line_cut = false;
+            if self.editor.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let full = layout_text(self.layout, value);
+        let text = cut_long_line(full, VIEW_LIMITS.line_bytes);
+        let wrap = wraps(value.format, text);
+        self.line_cut = text.len() < full.len();
+        // 새 에디터는 줄을 바꾼다.
+        let (editor, was) = if let Some(editor) = &self.editor {
+            (editor.clone(), self.wrapped)
+        } else {
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(false)
+                    .soft_wrap(true)
+                    .searchable(true)
+            });
+            self.editor = Some(editor.clone());
+            (editor, true)
+        };
+        // 큰 글을 줄 바꿈한 채로 넣지 않도록, 끌 때는 글을 넣기 전에 끄고 켤 때는 글을 넣은 뒤에 켠다.
+        editor.update(cx, |editor, cx| {
+            if !wrap && was {
+                editor.set_soft_wrap(false, window, cx);
+            }
+            editor.set_value(text, window, cx);
+            if wrap && !was {
+                editor.set_soft_wrap(true, window, cx);
+            }
+        });
+        self.wrapped = wrap;
+        cx.notify();
+    }
+
     fn shown_value(&self) -> Option<&ShownValue> {
-        match self.shown.as_ref().map(|shown| &shown.view) {
-            Some(ValueView::Shown(value)) => Some(value),
-            Some(ValueView::Null | ValueView::Empty(_)) | None => None,
-        }
+        shown_value(self.shown.as_ref())
     }
 
-    fn layout_text<'a>(&self, value: &'a ShownValue) -> &'a str {
-        match (self.layout, &value.pretty) {
-            (Layout::Pretty, Some(pretty)) => pretty,
-            (Layout::Pretty | Layout::Raw, _) => &value.raw,
-        }
-    }
-
-    /// 에디터의 글. 보이는 값이 없으면 `None`.
+    /// 에디터의 글. 에디터가 없으면 `None`.
     #[cfg(test)]
     pub fn text(&self, cx: &App) -> Option<String> {
-        self.shown_value()
-            .map(|_| self.editor.read(cx).value().to_string())
+        self.editor
+            .as_ref()
+            .map(|editor| editor.read(cx).value().to_string())
     }
 
     #[cfg(test)]
-    pub fn editor(&self) -> &Entity<EditorState> {
-        &self.editor
+    pub fn editor(&self) -> Option<&Entity<EditorState>> {
+        self.editor.as_ref()
+    }
+
+    /// `render`를 부른 횟수.
+    #[cfg(test)]
+    pub fn renders(&self) -> usize {
+        self.renders
     }
 
     /// 이제부터 만드는 값을 [`Self::release_job`]까지 붙잡는다.
@@ -331,6 +363,22 @@ impl ValuePanel {
             let (dummy, _) = tokio::sync::oneshot::channel();
             let _ = std::mem::replace(release, dummy).send(());
         }
+    }
+}
+
+/// 보이는 셀의 값 글자. NULL·빈 값·없음은 `None`.
+fn shown_value(shown: Option<&ShownCell>) -> Option<&ShownValue> {
+    match shown.map(|shown| &shown.view) {
+        Some(ValueView::Shown(value)) => Some(value),
+        Some(ValueView::Null | ValueView::Empty(_)) | None => None,
+    }
+}
+
+/// 고른 형식의 값 글자. 정리할 수 없는 값은 원문이다.
+fn layout_text(layout: Layout, value: &ShownValue) -> &str {
+    match (layout, &value.pretty) {
+        (Layout::Pretty, Some(pretty)) => pretty,
+        (Layout::Pretty | Layout::Raw, _) => &value.raw,
     }
 }
 
@@ -384,6 +432,15 @@ fn truncated_text(value: &ShownValue) -> String {
     }
 }
 
+/// 긴 줄의 앞부분만 넣었을 때의 알림.
+fn line_cut_text(value: &ShownValue) -> String {
+    format!(
+        "줄이 길어 그 줄의 앞 {} KiB까지만 보인다(전체 {})",
+        VIEW_LIMITS.line_bytes >> 10,
+        size_text(value.size)
+    )
+}
+
 /// 형식 단추의 이름.
 fn format_name(format: ViewFormat) -> &'static str {
     match format {
@@ -400,6 +457,10 @@ impl ValuePanel {
     fn render_value(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let Some(shown) = &self.shown else {
+            if self.pending {
+                // 값을 만드는 동안 안내가 잠깐 보였다 사라지지 않게 한다.
+                return div().id("value-pending").test_support().into_any_element();
+            }
             return Label::new(VALUE_HINT_TEXT)
                 .id("value-hint")
                 .text_color(muted)
@@ -419,26 +480,37 @@ impl ValuePanel {
                 .id("value-empty")
                 .text_color(muted)
                 .into_any_element(),
-            ValueView::Shown(value) => v_flex()
-                .size_full()
-                .gap_1()
-                .when(value.truncated, |this| {
-                    this.child(
-                        Label::new(truncated_text(value))
-                            .id("value-truncated")
-                            .text_color(cx.theme().warning),
-                    )
-                })
-                .child(
-                    div().flex_1().min_h_0().child(
-                        Editor::new(&self.editor)
-                            .readonly(true)
-                            .bordered(false)
-                            .h_full()
-                            .aria_label("셀 값"),
-                    ),
-                )
-                .into_any_element(),
+            ValueView::Shown(value) => {
+                // 긴 줄을 자른 알림이 먼저다: 보이는 글은 1 MiB보다 훨씬 짧다.
+                let notice = if self.line_cut {
+                    Some(line_cut_text(value))
+                } else {
+                    value.truncated.then(|| truncated_text(value))
+                };
+                v_flex()
+                    .size_full()
+                    .gap_1()
+                    .when_some(notice, |this, notice| {
+                        this.child(
+                            Label::new(notice)
+                                .id("value-truncated")
+                                .text_color(cx.theme().warning),
+                        )
+                    })
+                    .child(div().flex_1().min_h_0().when_some(
+                        self.editor.as_ref(),
+                        |this, editor| {
+                            this.child(
+                                Editor::new(editor)
+                                    .readonly(true)
+                                    .bordered(false)
+                                    .h_full()
+                                    .aria_label("셀 값"),
+                            )
+                        },
+                    ))
+                    .into_any_element()
+            }
         };
         v_flex()
             .size_full()
@@ -602,6 +674,10 @@ impl ValuePanel {
 
 impl Render for ValuePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let tab = ValuePanelState::open(cx).unwrap_or(PanelTab::Value);
         let body = match tab {
             PanelTab::Value => self.render_value(cx),
@@ -649,7 +725,7 @@ impl Render for ValuePanel {
 mod tests {
     use dadb_core::{ShownValue, ValueSize, ValueView, ViewFormat};
 
-    use super::{WRAP_MAX_BYTES, header_text, truncated_text, wraps};
+    use super::{WRAP_MAX_BYTES, header_text, line_cut_text, truncated_text, wraps};
 
     fn shown(size: ValueSize) -> ValueView {
         ValueView::Shown(ShownValue {
@@ -700,6 +776,10 @@ mod tests {
         assert_eq!(
             truncated_text(&bytes),
             "값이 커서 앞 64 KiB만 16진으로 보인다(전체 100,000바이트)"
+        );
+        assert_eq!(
+            line_cut_text(&text),
+            "줄이 길어 그 줄의 앞 128 KiB까지만 보인다(전체 2,000,000자)"
         );
     }
 }

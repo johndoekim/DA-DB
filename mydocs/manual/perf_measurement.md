@@ -201,7 +201,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - `-Affinity`: 측정 프로세스 코어 마스크(예 `0xF`). 비우면 바꾸지 않는다.
   - `-NoThrottle`(조사용): 측정 프로세스와 UI 스레드의 실행 속도 전원 제한(EcoQoS)을 끈다. 앱에는 `DADB_SCROLL_PROBE_THROTTLE=off`로 넘긴다.
   - `-Sql`(조사용): 측정 쿼리를 바꾼다. 앱에는 `DADB_SCROLL_PROBE_SQL`로 넘긴다. 비우면 `scroll_probe.rs`의 `SCROLL_SQL`이다.
-  - `-ValuePanel value|record`(조사용, #66): 결과를 다 받은 뒤 첫 셀을 고르고 값 패널을 `값` 탭이나 `행` 탭으로 연 채 잰다. 앱에는 `DADB_SCROLL_PROBE_PANEL`로 넘긴다. 패널이 오른쪽 360 px를 차지해 표에 보이는 열이 줄어든다.
+  - `-ValuePanel value|record`(조사용, #66): 결과를 다 받은 뒤 첫 셀을 고르고 값 패널을 `값` 탭이나 `행` 탭으로 연 채 잰다. 앱에는 `DADB_SCROLL_PROBE_PANEL`로 넘긴다. 패널이 오른쪽 360 px를 차지해 표에 보이는 열이 줄어든다. 측정용 빌드는 매 프레임 `Window::refresh`로 다음 프레임을 부르는데, 이것이 모든 뷰의 캐시를 무시한다. 그래서 캐시한 패널도 매 프레임 다시 그리고, 잰 값은 실제 앱보다 나쁜 최악값이다(실제 앱에서 표를 스크롤해도 패널을 다시 그리지 않는 것은 화면 테스트가 본다). 뷰 기록(`V` 줄)에서 캐시한 뷰를 다시 그린 시간은 `request_layout`이 아니라 `prepaint`에 든다.
 - **결과 파일 보관**: `target/measure/scroll-<창>-<시각>-<회>.txt`
 - **결과 파일 형식 v4** (앱과 스크립트의 약속. v2·v3 줄은 앞 7칸·10칸이 같다)
 

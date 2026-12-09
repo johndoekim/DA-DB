@@ -687,18 +687,31 @@ pub struct ResultPanel {
     value_panel: Option<Entity<ValuePanel>>,
     /// 값 패널이 보이는(만드는 중 포함) 셀이나 행. 닫혀 있거나 안내를 보이면 `None`.
     panel_cell: Option<PanelKey>,
-    /// 값 패널을 마지막으로 그릴 때 열려 있었다.
-    panel_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 /// 값 패널이 보이는 것. 그릴 때마다 지금 고른 것과 견주어, 같으면 다시 만들지 않는다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PanelKey {
-    /// `값` 탭의 셀: 표, 그 표의 결과 번호(`rows_generation`), 받은 행, 결과 열.
-    Cell(EntityId, u64, usize, usize),
-    /// `행` 탭의 행: 표, 결과 번호, 열 옮긴 수(`col_moves`), 받은 행, 보이는 행, 고른 셀의 보이는 열.
-    Record(EntityId, u64, u64, usize, usize, Option<usize>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelKey {
+    /// 표. 결과 탭마다 다르다.
+    table: EntityId,
+    /// 그 표의 결과 번호(`rows_generation`). 새로 실행하면 바뀐다.
+    generation: u64,
+    target: PanelTarget,
+}
+
+/// 값 패널이 보이는 셀이나 행.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelTarget {
+    /// `값` 탭의 셀: 받은 행, 결과 열.
+    Cell { row: usize, col: usize },
+    /// `행` 탭의 행: 받은 행, 보이는 행, 고른 셀의 보이는 열, 열 옮긴 수(`col_moves`, 열 순서가 바뀌면 다시 만든다).
+    Record {
+        row: usize,
+        shown_row: usize,
+        current: Option<usize>,
+        col_moves: u64,
+    },
 }
 
 /// 값 패널에 새로 보일 것.
@@ -707,60 +720,58 @@ enum PanelShow {
     Record(RecordSource),
 }
 
-/// `tab`에 보일 것과 그 자리. 고른 것이 없으면(`값` 탭은 셀, `행` 탭은 셀이나 행) 둘 다 `None`이다. 자리가 앞서
-/// 보인 것과 같으면 보일 것은 버려진다(행은 `Arc`로 나눠 가져 만드는 값이 싸다).
+/// `tab`에 보일 셀이나 행. 고른 것이 없으면(`값` 탭은 셀, `행` 탭은 셀이나 행) `None`. 그릴 때마다 부르므로 값을
+/// 복사하지 않고 자리만 정한다.
 fn panel_target(
     tab: PanelTab,
     selection: TableSelection,
     delegate: &ResultTableDelegate,
-    table: EntityId,
-) -> (Option<PanelKey>, Option<PanelShow>) {
-    let generation = delegate.rows_generation;
+) -> Option<PanelTarget> {
     match tab {
         PanelTab::Value => {
             let TableSelection::Cell(row, col) = selection else {
-                return (None, None);
+                return None;
             };
-            let Some((row, col)) = delegate.cell_key(row, col) else {
-                return (None, None);
-            };
-            let source = CellSource {
-                rows: delegate.rows.clone(),
-                row,
-                col,
-            };
-            (
-                Some(PanelKey::Cell(table, generation, row, col)),
-                Some(PanelShow::Cell(source)),
-            )
+            let (row, col) = delegate.cell_key(row, col)?;
+            Some(PanelTarget::Cell { row, col })
         }
         PanelTab::Record => {
             let (shown_row, current) = match selection {
                 TableSelection::Cell(row, col) => (row, Some(col)),
                 TableSelection::Row(row) => (row, None),
-                TableSelection::Column(_) | TableSelection::None => return (None, None),
+                TableSelection::Column(_) | TableSelection::None => return None,
             };
             let row = delegate.received_row(shown_row);
-            if row >= delegate.rows.row_count() {
-                return (None, None);
-            }
-            let key = PanelKey::Record(
-                table,
-                generation,
-                delegate.col_moves,
+            (row < delegate.rows.row_count()).then_some(PanelTarget::Record {
                 row,
                 shown_row,
                 current,
-            );
-            let source = RecordSource {
-                rows: delegate.rows.clone(),
-                row,
-                shown_row,
-                cols: delegate.col_order.clone(),
-                current,
-            };
-            (Some(key), Some(PanelShow::Record(source)))
+                col_moves: delegate.col_moves,
+            })
         }
+    }
+}
+
+/// `target`을 보일 것. 자리가 바뀌었을 때만 만든다.
+fn panel_show(target: PanelTarget, delegate: &ResultTableDelegate) -> PanelShow {
+    match target {
+        PanelTarget::Cell { row, col } => PanelShow::Cell(CellSource {
+            rows: delegate.rows.clone(),
+            row,
+            col,
+        }),
+        PanelTarget::Record {
+            row,
+            shown_row,
+            current,
+            col_moves: _,
+        } => PanelShow::Record(RecordSource {
+            rows: delegate.rows.clone(),
+            row,
+            shown_row,
+            cols: delegate.col_order.clone(),
+            current,
+        }),
     }
 }
 
@@ -889,8 +900,14 @@ impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         let (live, mut subscriptions) = new_table(window, cx);
-        // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다.
-        subscriptions.push(cx.observe_global::<ValuePanelState>(|_, cx| cx.notify()));
+        // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다. 닫으면 가려진 SQL 탭의 패널도 바로 값을
+        // 놓는다(그리지 않는 결과 패널은 그릴 때 맞추지 못한다).
+        subscriptions.push(cx.observe_global::<ValuePanelState>(|this, cx| {
+            if ValuePanelState::open(cx).is_none() {
+                this.release_value_panel(cx);
+            }
+            cx.notify();
+        }));
         // 마지막 문장의 결과 표가 받는 묶음을 앱 전체의 결과 메모리 셈에 더한다(22-10).
         let budget = ResultBudget::global(cx);
         live.update(cx, |table, _| {
@@ -912,7 +929,6 @@ impl ResultPanel {
             export_dir: None,
             value_panel: None,
             panel_cell: None,
-            panel_open: false,
             _subscriptions: subscriptions,
         }
     }
@@ -1746,46 +1762,54 @@ impl ResultPanel {
 }
 
 impl ResultPanel {
-    /// 값 패널을 열림 상태와 보이는 탭에서 고른 것에 맞추고, 열려 있으면 패널을 돌려준다. 그릴 때마다 부른다.
-    /// 셀 고르기, 정렬, 열 옮기기, 탭 바꾸기, 새 결과가 모두 다시 그리기를 거치기 때문이다. 고른 것이 그대로면
-    /// 자리만 견주고 끝난다(스크롤마다 불려도 값을 다시 만들지 않는다).
+    /// 값 패널을 보이는 탭에서 고른 것에 맞추고, 열려 있으면 패널을 돌려준다. 그릴 때마다 부른다. 셀 고르기,
+    /// 정렬, 열 옮기기, 탭 바꾸기, 새 결과가 모두 다시 그리기를 거치기 때문이다. 고른 것이 그대로면 자리만 견주고
+    /// 끝난다(스크롤마다 불려도 값을 복사하지 않는다).
     fn sync_value_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ValuePanel>> {
-        let Some(tab) = ValuePanelState::open(cx) else {
-            // 닫으면 값 글자의 메모리를 놓는다. 패널(에디터)은 두었다가 다시 열 때 쓴다.
-            if std::mem::take(&mut self.panel_open) {
-                self.panel_cell = None;
-                if let Some(panel) = &self.value_panel {
-                    panel.update(cx, ValuePanel::clear);
-                }
-            }
-            return None;
-        };
-        self.panel_open = true;
+        let tab = ValuePanelState::open(cx)?;
         let panel = match &self.value_panel {
             Some(panel) => panel.clone(),
             None => self.create_value_panel(window, cx),
         };
         let shown = self.shown_table().clone();
-        let (key, show) = {
+        let show = {
             let table = shown.read(cx);
             let delegate = table.delegate();
-            let (key, show) = panel_target(tab, table.selection(), delegate, shown.entity_id());
+            let key = panel_target(tab, table.selection(), delegate).map(|target| PanelKey {
+                table: shown.entity_id(),
+                generation: delegate.rows_generation,
+                target,
+            });
             if key == self.panel_cell {
                 return Some(panel);
             }
-            (key, show)
+            self.panel_cell = key;
+            key.map(|key| panel_show(key.target, delegate))
         };
-        self.panel_cell = key;
-        panel.update(cx, |panel, cx| match show {
-            Some(PanelShow::Cell(source)) => panel.show(source, cx),
-            Some(PanelShow::Record(source)) => panel.show_record(source, cx),
-            None => panel.clear(cx),
+        // 패널은 캐시해 그린다. 이 패널을 그리는 동안 패널에 알리면 GPUI가 그 알림으로 프레임을 부르지 않아, 패널이
+        // 앞 것을 그린 채 남는다(#66 최종 검토). 이 프레임을 마친 뒤에 바꾸면 다음 프레임에 그린다.
+        let target = panel.clone();
+        cx.defer(move |cx| {
+            target.update(cx, |panel, cx| match show {
+                Some(PanelShow::Cell(source)) => panel.show(source, cx),
+                Some(PanelShow::Record(source)) => panel.show_record(source, cx),
+                None => panel.clear(cx),
+            });
         });
         Some(panel)
+    }
+
+    /// 값 패널이 든 값(글자, 에디터)을 놓는다. 패널을 닫았거나 이 결과 패널의 SQL 탭이 가려졌을 때 부른다. 다시
+    /// 그릴 때 패널이 열려 있으면 고른 것을 다시 만든다.
+    pub fn release_value_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_cell = None;
+        if let Some(panel) = &self.value_panel {
+            panel.update(cx, ValuePanel::clear);
+        }
     }
 
     /// 값 패널을 만들고 패널이 바라는 일을 받는다.

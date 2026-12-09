@@ -717,6 +717,13 @@ impl SqlWorkspace {
     /// 바꿨는지 본다(#81).
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_open(index, window, cx);
+        if index != self.active {
+            // 가려지는 탭의 값 패널이 든 값을 놓는다(#66). 큰 값의 글자와 에디터가 그 탭에 남지 않게 한다. 돌아오면
+            // 고른 셀을 다시 보인다.
+            if let Some(results) = self.tabs.get(self.active).and_then(SqlTab::results) {
+                results.update(cx, ResultPanel::release_value_panel);
+            }
+        }
         self.active = index;
         if let Some(editor) = self.tabs[index].editor() {
             editor.update(cx, |editor, cx| editor.focus(window, cx));

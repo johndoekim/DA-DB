@@ -19,8 +19,8 @@ pub use network::{Inet, InetKind};
 pub use order::compare_values;
 pub(crate) use order::order_text;
 pub use view::{
-    ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, hex_dump, pretty_json,
-    pretty_xml,
+    ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, cut_long_line, hex_dump,
+    pretty_json, pretty_xml,
 };
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};

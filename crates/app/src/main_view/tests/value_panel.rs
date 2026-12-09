@@ -3,17 +3,21 @@
 //! 레코드 보기(`행` 탭)다.
 
 use dadb_core::{VIEW_LIMITS, Value, hex_dump, pretty_json};
-use gpui_kit::component::table::TableSelection;
+use gpui_kit::component::table::{TableSelection, TableState};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, KeyUpEvent, Keystroke,
+    PlatformInput, TestAppContext,
+};
 
 use super::{
-    Fixture, click, click_sort, connected, exists, press, run_all_statements, run_sql,
+    Fixture, click, click_sort, connected, exists, press, render, run_all_statements, run_sql,
     select_shown, settle, shown,
 };
 use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
 use crate::result_panel::CELL_TEXT_MAX_CHARS;
+use crate::value_panel::ValuePanel;
 
 /// 가짜 결과 열(`fake rows`)의 번호.
 const ID: usize = 0;
@@ -176,10 +180,14 @@ fn bytes_cell_shows_hex(cx: &mut TestAppContext) {
 fn large_value_is_cut_and_told(cx: &mut TestAppContext) {
     let (handle, view, _fx) = opened("fake big", cx);
 
+    // 1 MiB가 넘는 한 줄 글자: 1 MiB까지 받고, 줄이 길어 그 줄의 앞부분만 넣는다.
     pick(cx, handle, &view, 0, 0);
     let text = panel_text(cx, &view).expect("앞부분을 보인다");
-    assert_eq!(text.len(), VIEW_LIMITS.text_bytes);
-    assert!(exists(cx, handle, "value-truncated"));
+    assert_eq!(text.len(), VIEW_LIMITS.line_bytes);
+    assert!(
+        shown(cx, handle, "value-truncated")
+            .is_some_and(|notice| notice.starts_with("줄이 길어 그 줄의 앞 128 KiB까지만"))
+    );
 
     // 한도 안의 JSON은 자르지 않고 정리한다.
     pick(cx, handle, &view, 0, 1);
@@ -290,6 +298,7 @@ fn typing_in_value_panel_changes_nothing(cx: &mut TestAppContext) {
             .expect("열었다")
             .read(cx)
             .editor()
+            .expect("값을 보인다")
             .clone()
     });
 
@@ -479,4 +488,196 @@ fn switching_result_tab_shows_its_selection(cx: &mut TestAppContext) {
 
     click_tab(cx, 1);
     assert_eq!(panel_text(cx, &view).as_deref(), Some("2"));
+}
+
+/// 실제 앱처럼, 창이 그려 달라고 했을 때만 프레임을 그린다(`frames`번). 다른 도우미(`shown`, `exists`, `press`)는
+/// `render_frame`으로 캐시를 모두 무시하고 다시 그려, 캐시한 패널이 바뀐 것을 그리지 못하는 문제를 보지 못한다.
+/// GPUI는 키 이벤트를 보내기 전에 그릴 일이 있으면 그린다. 그래서 아무것에도 묶이지 않은 키를 뗀다.
+fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle, frames: usize) {
+    for _ in 0..frames {
+        cx.update_window(handle, |_, window, cx| {
+            let keystroke = Keystroke::parse("f12").expect("키 이름이다");
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// 마지막에 그린 화면에서 `id`의 글. 새로 그리지 않는다.
+fn last_drawn(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    id: impl Into<ElementId>,
+) -> Option<String> {
+    let id = id.into();
+    cx.update_window(handle, |_, window, _| {
+        window
+            .try_find(id)
+            .and_then(|element| element.value().map(str::to_owned))
+    })
+    .unwrap()
+}
+
+/// 표에서 키보드로 선택을 옮기면(표만 바뀐다) 다음 프레임들에 레코드 보기가 그 행을 그린다. 패널은 캐시해
+/// 그리므로, 결과 패널이 그리는 동안 패널에 알리면 그 알림이 프레임을 부르지 않아 앞 행이 남았다(#66 최종 검토).
+#[gpui_kit::test]
+fn record_view_redraws_after_keyboard_move(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 3");
+    pick(cx, handle, &view, 0, EMAIL);
+    press(cx, handle, "shift-f7");
+    assert_eq!(
+        shown(cx, handle, "record-header").as_deref(),
+        Some("1번째 행")
+    );
+
+    let table = cx.update(|cx| view.read(cx).results(cx).read(cx).shown_table().clone());
+    cx.update(|cx| table.update(cx, |table, cx| table.set_selected_cell(1, EMAIL, cx)));
+    requested_frames(cx, handle, 3);
+
+    assert_eq!(
+        last_drawn(cx, handle, "record-header").as_deref(),
+        Some("2번째 행")
+    );
+    assert_eq!(
+        last_drawn(cx, handle, ("record-value", EMAIL)).as_deref(),
+        Some("user2@example.com")
+    );
+}
+
+/// 값 탭에서 NULL을 보이다가 선택이 풀리면(표만 바뀐다) 다음 프레임들에 안내를 그린다.
+#[gpui_kit::test]
+fn value_tab_redraws_after_selection_cleared(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake tricky", cx);
+    pick(cx, handle, &view, 1, 2);
+    assert_eq!(shown(cx, handle, "value-null").as_deref(), Some("NULL"));
+
+    let table = cx.update(|cx| view.read(cx).results(cx).read(cx).shown_table().clone());
+    cx.update(|cx| table.update(cx, TableState::clear_selection));
+    requested_frames(cx, handle, 3);
+
+    assert_eq!(last_drawn(cx, handle, "value-null"), None);
+    assert_eq!(
+        last_drawn(cx, handle, "value-hint").as_deref(),
+        Some("셀을 고르면 값이 보인다")
+    );
+}
+
+fn value_panel(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<ValuePanel> {
+    cx.update(|cx| {
+        view.read(cx)
+            .results(cx)
+            .read(cx)
+            .value_panel()
+            .expect("열었다")
+            .clone()
+    })
+}
+
+/// 보일 글자가 있을 때만 에디터를 둔다. 빈 값을 고르거나, 패널을 닫거나, SQL 탭을 옮기면 에디터(큰 값의 글자
+/// 모양 메모리)를 버린다(#66 최종 검토).
+#[gpui_kit::test]
+fn editor_is_dropped_when_nothing_is_shown(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    let panel = value_panel(cx, &view);
+    let has_editor = |cx: &mut TestAppContext| cx.update(|cx| panel.read(cx).editor().is_some());
+    pick(cx, handle, &view, 0, EMAIL);
+    assert!(has_editor(cx));
+
+    pick(cx, handle, &view, 0, NOTE);
+    assert!(exists(cx, handle, "value-empty"));
+    assert!(!has_editor(cx));
+
+    pick(cx, handle, &view, 0, EMAIL);
+    assert!(has_editor(cx));
+    press(cx, handle, "f7");
+    cx.run_until_parked();
+    assert!(!has_editor(cx));
+
+    // 다시 열면 고른 셀을 다시 보인다.
+    press(cx, handle, "f7");
+    cx.run_until_parked();
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user1@example.com"));
+
+    // 새 SQL 탭으로 옮기면 앞 탭의 패널이 에디터를 버리고, 돌아오면 다시 보인다.
+    press(cx, handle, "ctrl-t");
+    cx.run_until_parked();
+    assert!(!has_editor(cx));
+    press(cx, handle, "ctrl-tab");
+    cx.run_until_parked();
+    render(cx, handle);
+    cx.run_until_parked();
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user1@example.com"));
+}
+
+/// 처음 고른 값을 만드는 동안 안내 대신 빈 칸을 보인다. 안내가 잠깐 보였다 사라지지 않는다.
+#[gpui_kit::test]
+fn pending_value_shows_blank_not_hint(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    let panel = value_panel(cx, &view);
+    panel.update(cx, |panel, _| panel.hold_jobs());
+
+    pick(cx, handle, &view, 0, EMAIL);
+    assert!(exists(cx, handle, "value-pending"));
+    assert!(!exists(cx, handle, "value-hint"));
+
+    panel.update(cx, |panel, _| panel.release_job(0));
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "value-pending"));
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user1@example.com"));
+}
+
+/// 값 패널의 에디터에 포커스가 있을 때 패널을 닫으면(에디터를 버린다) SQL 에디터로 포커스가 돌아간다.
+#[gpui_kit::test]
+fn closing_focused_panel_returns_focus_to_sql_editor(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 3", cx);
+    pick(cx, handle, &view, 0, EMAIL);
+    let panel = value_panel(cx, &view);
+    let editor = cx.update(|cx| panel.read(cx).editor().expect("값을 보인다").clone());
+    let sql_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            view.read(cx).editor(cx).read(cx).is_focused(window, cx)
+        })
+        .unwrap()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        editor.read(cx).focus_handle(cx).focus(window, cx);
+    })
+    .unwrap();
+    assert!(!sql_focused(cx));
+    drop(editor);
+
+    press(cx, handle, "f7");
+    cx.run_until_parked();
+    render(cx, handle);
+    cx.run_until_parked();
+
+    assert!(sql_focused(cx));
+}
+
+/// 표를 스크롤해도(표만 바뀐다) 캐시한 패널은 다시 그리지 않는다. 두 탭 모두 본다. 측정 도구(frame-probe)는 매
+/// 프레임 창을 새로 고쳐(`Window::refresh`) 모든 캐시를 무시하므로 이것을 재지 못한다(#66 최종 보고서).
+#[gpui_kit::test]
+fn table_scroll_does_not_redraw_panel(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = opened("fake rows 300", cx);
+    pick(cx, handle, &view, 0, EMAIL);
+    let panel = value_panel(cx, &view);
+    let table = cx.update(|cx| view.read(cx).results(cx).read(cx).shown_table().clone());
+    let first_row =
+        |cx: &mut TestAppContext| cx.update(|cx| table.read(cx).visible_range().rows().start);
+
+    for (key, target) in [("shift-f7", 150), ("f7", 0)] {
+        press(cx, handle, key);
+        requested_frames(cx, handle, 2);
+        let renders = cx.update(|cx| panel.read(cx).renders());
+        let start = first_row(cx);
+
+        cx.update(|cx| table.update(cx, |table, cx| table.scroll_to_row(target, cx)));
+        requested_frames(cx, handle, 3);
+
+        assert_ne!(first_row(cx), start, "{key}: 표가 스크롤됐다");
+        assert_eq!(cx.update(|cx| panel.read(cx).renders()), renders, "{key}");
+    }
 }

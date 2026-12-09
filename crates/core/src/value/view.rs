@@ -14,12 +14,16 @@ pub struct ViewLimits {
     pub text_bytes: usize,
     /// 바이트열을 이 바이트까지만 16진으로 만든다.
     pub bytes: usize,
+    /// 보일 글자의 한 줄을 이 바이트까지만 보인다([`cut_long_line`]). 에디터는 줄 하나의 글자 모양을 통째로 만들어,
+    /// 1 MiB 한 줄은 보이는 동안 메모리를 약 48 MB 더 썼다(#66 최종 검토).
+    pub line_bytes: usize,
 }
 
-/// 값 패널의 한도: 글자 1 MiB, 바이트 64 KiB(16진 약 300 KB).
+/// 값 패널의 한도: 글자 1 MiB, 바이트 64 KiB(16진 약 300 KB), 한 줄 128 KiB.
 pub const VIEW_LIMITS: ViewLimits = ViewLimits {
     text_bytes: 1 << 20,
     bytes: 64 << 10,
+    line_bytes: 128 << 10,
 };
 
 /// 값 패널에 보일 것.
@@ -145,91 +149,217 @@ fn shown_text(text: &str, json: bool, db_type: &str, limits: ViewLimits) -> Show
 
 /// 들여 쓰기 한 단계.
 const INDENT: &str = "  ";
+/// 들여 쓰기를 이 단계까지만 한다. 더 깊은 줄도 이 만큼 들여 써, 정리한 글이 깊이의 제곱으로 커지지 않는다.
+const MAX_INDENT: usize = 32;
 
-fn new_line(out: &mut String, depth: usize) {
-    out.push('\n');
-    for _ in 0..depth {
-        out.push_str(INDENT);
-    }
+/// 정리한 글의 최대 크기. 넘으면 정리하지 않고 원문을 보인다. 들여 쓰기를 묶어도 괄호만 이어진 글은 수십 배가 된다.
+fn pretty_cap(input: &str) -> usize {
+    input.len().saturating_mul(8).saturating_add(4096)
 }
 
-/// JSON 글자를 두 칸씩 들여 쓴다. 키 순서, 수 표기, 문자열은 원래대로이고 문자열 밖의 공백은 다시 쓴다. 빈
-/// 객체·배열은 `{}`·`[]` 한 줄이다. 객체·배열이 아닌 값은 앞뒤 공백만 뗀다.
-///
-/// 괄호 짝이 맞지 않거나, 문자열이 닫히지 않았거나, 최상위 값 뒤에 글자가 더 있으면 `None`.
-#[must_use]
-pub fn pretty_json(text: &str) -> Option<String> {
-    let text = text.trim();
-    if !text.starts_with(['{', '[']) {
-        return Some(text.to_owned());
+/// 줄을 바꾸고 `depth`단계 들여 쓴다. 정리한 글이 `cap`을 넘으면 `None`.
+fn new_line(out: &mut String, depth: usize, cap: usize) -> Option<()> {
+    out.push('\n');
+    for _ in 0..depth.min(MAX_INDENT) {
+        out.push_str(INDENT);
     }
-    let mut out = String::with_capacity(text.len() + text.len() / 2);
-    let mut open: Vec<char> = Vec::new();
-    // 여는 괄호를 쓴 뒤 다음 글자를 아직 쓰지 않았다. 닫는 괄호가 바로 오면 한 줄(`{}`)로 둔다.
-    let mut just_opened = false;
-    let mut in_string = false;
+    (out.len() <= cap).then_some(())
+}
+
+/// JSON 글자에서 다음에 와야 하는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonExpect {
+    /// 값(최상위나 `:`·`,` 뒤).
+    Value,
+    /// `[` 바로 뒤: 첫 원소나 `]`.
+    FirstItem,
+    /// `{` 바로 뒤: 첫 키나 `}`.
+    FirstKey,
+    /// `,` 뒤의 키.
+    Key,
+    /// 키 뒤의 `:`.
+    Colon,
+    /// 값 뒤의 `,`나 닫는 괄호.
+    AfterValue,
+    /// 최상위 값이 끝났다. 공백만 올 수 있다.
+    End,
+}
+
+fn is_json_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+/// `"`로 시작하는 JSON 문자열의 길이(닫는 `"`까지). 닫히지 않았거나 제어 문자가 그대로 들었으면 `None`.
+fn json_string_len(rest: &str) -> Option<usize> {
     let mut escaped = false;
-    let mut done = false;
-    for ch in text.chars() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        if done {
+    for (ix, ch) in rest.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(ix + 1);
+        } else if ch < ' ' {
             return None;
         }
-        match ch {
-            '}' | ']' => {
-                let opener = open.pop()?;
-                if (opener, ch) != ('{', '}') && (opener, ch) != ('[', ']') {
-                    return None;
-                }
-                if !just_opened {
-                    new_line(&mut out, open.len());
-                }
-                just_opened = false;
-                out.push(ch);
-                done = open.is_empty();
-                continue;
-            }
-            _ if just_opened => {
-                new_line(&mut out, open.len());
-                just_opened = false;
-            }
-            _ => {}
+    }
+    None
+}
+
+/// JSON의 `true`·`false`·`null`이나 수(`-0.5e+3`)인지.
+fn is_json_literal(token: &str) -> bool {
+    if matches!(token, "true" | "false" | "null") {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    let digits_from = |mut ix: usize| {
+        while bytes.get(ix).is_some_and(u8::is_ascii_digit) {
+            ix += 1;
         }
-        match ch {
-            '{' | '[' => {
+        ix
+    };
+    let mut ix = usize::from(bytes.first() == Some(&b'-'));
+    match bytes.get(ix) {
+        Some(b'0') => ix += 1,
+        Some(b'1'..=b'9') => ix = digits_from(ix),
+        _ => return false,
+    }
+    if bytes.get(ix) == Some(&b'.') {
+        let end = digits_from(ix + 1);
+        if end == ix + 1 {
+            return false;
+        }
+        ix = end;
+    }
+    if matches!(bytes.get(ix), Some(b'e' | b'E')) {
+        ix += 1;
+        if matches!(bytes.get(ix), Some(b'+' | b'-')) {
+            ix += 1;
+        }
+        let end = digits_from(ix);
+        if end == ix {
+            return false;
+        }
+        ix = end;
+    }
+    ix == bytes.len()
+}
+
+/// JSON 객체·배열을 두 칸씩 들여 쓴다. 키 순서, 수 표기, 문자열은 원래대로이고 문자열 밖의 공백은 다시 쓴다. 빈
+/// 객체·배열은 `{}`·`[]` 한 줄이다.
+///
+/// 한 번 훑으며 문법(값, 키와 `:`, `,`, 괄호 짝, 문자열, 수와 `true`·`false`·`null`)을 따진다. JSON이 아니거나,
+/// 최상위 값이 객체·배열이 아니거나(정리할 것이 없다), 정리한 글이 너무 커지면 `None`.
+#[must_use]
+pub fn pretty_json(text: &str) -> Option<String> {
+    let text = text.trim_matches(is_json_space);
+    if !text.starts_with(['{', '[']) {
+        return None;
+    }
+    let cap = pretty_cap(text);
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    let mut open: Vec<char> = Vec::new();
+    let mut expect = JsonExpect::Value;
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if is_json_space(ch) {
+            rest = &rest[1..];
+            continue;
+        }
+        let after_value = |open: &[char]| {
+            if open.is_empty() {
+                JsonExpect::End
+            } else {
+                JsonExpect::AfterValue
+            }
+        };
+        // 첫 원소·첫 키는 새 줄에서 시작한다.
+        if matches!(expect, JsonExpect::FirstItem | JsonExpect::FirstKey)
+            && !matches!(ch, ']' | '}')
+        {
+            new_line(&mut out, open.len(), cap)?;
+        }
+        let len = match (expect, ch) {
+            (JsonExpect::Value | JsonExpect::FirstItem, '{' | '[') => {
                 out.push(ch);
                 open.push(ch);
-                just_opened = true;
+                expect = if ch == '{' {
+                    JsonExpect::FirstKey
+                } else {
+                    JsonExpect::FirstItem
+                };
+                1
             }
-            ',' => {
-                if open.is_empty() {
+            (JsonExpect::FirstItem | JsonExpect::FirstKey | JsonExpect::AfterValue, ']' | '}') => {
+                let opener = if ch == '}' { '{' } else { '[' };
+                if open.pop()? != opener {
                     return None;
                 }
+                if expect == JsonExpect::AfterValue {
+                    new_line(&mut out, open.len(), cap)?;
+                }
+                out.push(ch);
+                expect = after_value(&open);
+                1
+            }
+            (JsonExpect::AfterValue, ',') => {
                 out.push(',');
-                new_line(&mut out, open.len());
+                new_line(&mut out, open.len(), cap)?;
+                expect = if open.last() == Some(&'{') {
+                    JsonExpect::Key
+                } else {
+                    JsonExpect::Value
+                };
+                1
             }
-            ':' => out.push_str(": "),
-            '"' => {
-                out.push('"');
-                in_string = true;
+            (JsonExpect::Colon, ':') => {
+                out.push_str(": ");
+                expect = JsonExpect::Value;
+                1
             }
-            _ => out.push(ch),
-        }
+            (JsonExpect::FirstKey | JsonExpect::Key, '"') => {
+                let len = json_string_len(rest)?;
+                out.push_str(&rest[..len]);
+                expect = JsonExpect::Colon;
+                len
+            }
+            (JsonExpect::Value | JsonExpect::FirstItem, '"') => {
+                let len = json_string_len(rest)?;
+                out.push_str(&rest[..len]);
+                expect = after_value(&open);
+                len
+            }
+            (JsonExpect::Value | JsonExpect::FirstItem, _) => {
+                let len = rest
+                    .find(|ch: char| is_json_space(ch) || ",:[]{}\"".contains(ch))
+                    .unwrap_or(rest.len());
+                let token = &rest[..len];
+                if !is_json_literal(token) {
+                    return None;
+                }
+                out.push_str(token);
+                expect = after_value(&open);
+                len
+            }
+            _ => return None,
+        };
+        rest = &rest[len..];
     }
-    (done && !in_string).then_some(out)
+    (expect == JsonExpect::End).then_some(out)
+}
+
+/// 한도보다 긴 줄이 있으면 그 줄의 앞 `line_bytes`(글자 경계)까지만 남긴다. 그 뒤의 줄도 버려, 보이는 글은 늘
+/// 앞부분이다(일부를 골라 복사해도 원래 값의 앞부분과 같다). 긴 줄이 없으면 그대로다.
+#[must_use]
+pub fn cut_long_line(text: &str, line_bytes: usize) -> &str {
+    let mut start = 0;
+    for line in text.split('\n') {
+        if line.len() > line_bytes {
+            return &text[..start + line.floor_char_boundary(line_bytes)];
+        }
+        start += line.len() + 1;
+    }
+    text
 }
 
 /// XML 조각 하나.
@@ -316,10 +446,11 @@ fn push_xml_text<'a>(pieces: &mut Vec<XmlPiece<'a>>, text: &'a str) {
 /// XML 글자를 두 칸씩 들여 쓴다. 글자만 든 요소(`<a>x</a>`)와 빈 요소는 한 줄이고, 주석·CDATA·처리 지시는 줄
 /// 하나다. 글자와 요소가 섞이면 글자를 줄 하나로 두고 앞뒤 공백을 뗀다.
 ///
-/// 닫는 태그가 여는 태그와 맞지 않거나, 닫히지 않은 요소·태그가 있으면 `None`.
+/// 닫는 태그가 여는 태그와 맞지 않거나, 닫히지 않은 요소·태그가 있거나, 정리한 글이 너무 커지면 `None`.
 #[must_use]
 pub fn pretty_xml(text: &str) -> Option<String> {
     let pieces = xml_pieces(text)?;
+    let cap = pretty_cap(text);
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     let mut open: Vec<&str> = Vec::new();
     let mut ix = 0;
@@ -329,7 +460,8 @@ pub fn pretty_xml(text: &str) -> Option<String> {
                 &mut out,
                 open.len()
                     .saturating_sub(usize::from(matches!(piece, XmlPiece::Close(..)))),
-            );
+                cap,
+            )?;
         }
         match *piece {
             XmlPiece::Open(tag, name) => {
@@ -469,11 +601,82 @@ mod tests {
         }
     }
 
-    /// 객체·배열이 아닌 JSON 값은 앞뒤 공백만 떼고 그대로 둔다.
+    /// 객체·배열이 아닌 JSON 값은 정리할 것이 없다(형식 단추가 같은 글을 오가지 않게).
     #[test]
-    fn json_scalar_is_kept() {
-        assert_eq!(pretty_json(" \"x\" ").as_deref(), Some("\"x\""));
-        assert_eq!(pretty_json("12").as_deref(), Some("12"));
+    fn json_scalar_is_not_pretty() {
+        assert_eq!(pretty_json(" \"x\" "), None);
+        assert_eq!(pretty_json("12"), None);
+        let view = shown(of(&Value::Json("12".into()), "jsonb"));
+        assert_eq!(view.pretty, None);
+        assert_eq!(view.format, ViewFormat::Text);
+    }
+
+    /// `{`·`[`로 시작해 괄호 짝만 맞는 글자는 JSON이 아니면 정리하지 않는다. 정리하면 공백을 지워 다른 글이 된다.
+    #[test]
+    fn bracketed_text_that_is_not_json_is_kept() {
+        for text in [
+            "[TODO fix this]",
+            "[a b]",
+            "[1 2]",
+            "{1,2,3}",
+            "{{ name }}",
+            r#"{"a" 1}"#,
+            r#"{"a":1,}"#,
+            "[1,]",
+            "[01]",
+            "[1.]",
+            "[-]",
+            "[tru]",
+            "[1e]",
+            "{\"a\":\"x\ty\"}",
+        ] {
+            assert_eq!(pretty_json(text), None, "{text}");
+        }
+        let todo = shown(of(&Value::Text("[TODO fix this]".into()), "text"));
+        assert_eq!(todo.pretty, None);
+        assert_eq!(todo.format, ViewFormat::Text);
+        let array = crate::value::Array::new(
+            vec![crate::value::ArrayDim { lower: 1, len: 3 }],
+            vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+        )
+        .expect("차원과 원소 수가 맞다");
+        let array = Value::Array(Box::new(array));
+        assert_eq!(shown(of(&array, "_int4")).format, ViewFormat::Text);
+    }
+
+    #[test]
+    fn json_literals_and_numbers_are_kept() {
+        assert_eq!(
+            pretty_json(r#"[true,false,null,-0.5e+3,0,12,1E9,"a"]"#).as_deref(),
+            Some("[\n  true,\n  false,\n  null,\n  -0.5e+3,\n  0,\n  12,\n  1E9,\n  \"a\"\n]")
+        );
+    }
+
+    /// 아주 깊이 들어간 값도 정리한 글이 입력의 몇 배로 묶인다. 들여 쓰기는 32단계까지다.
+    #[test]
+    fn deep_nesting_output_is_bounded() {
+        let depth = 10_000;
+        let json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(pretty_json(&json).is_none_or(|out| out.len() <= json.len() * 8 + 4096));
+        let xml = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(pretty_xml(&xml).is_none_or(|out| out.len() <= xml.len() * 8 + 4096));
+
+        let json = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+        let out = pretty_json(&json).expect("40단계는 정리한다");
+        let widest = out
+            .lines()
+            .map(|line| line.len() - line.trim_start().len())
+            .max();
+        assert_eq!(widest, Some(64));
+    }
+
+    /// 한도보다 긴 줄이 있으면 그 줄의 한도(글자 경계)까지만 남긴다. 뒤의 줄도 버려 앞부분만 보인다.
+    #[test]
+    fn long_line_is_cut() {
+        assert_eq!(cut_long_line("ab\ncdefgh\nij", 3), "ab\ncde");
+        assert_eq!(cut_long_line("ab\ncde\nij", 3), "ab\ncde\nij");
+        assert_eq!(cut_long_line("가나다", 4), "가");
+        assert_eq!(cut_long_line("", 3), "");
     }
 
     #[test]
@@ -601,6 +804,7 @@ mod tests {
         let limits = ViewLimits {
             text_bytes: 5,
             bytes: 3,
+            line_bytes: 64,
         };
         let text = Value::Text("가나다".into()); // 9바이트
         let view = shown(ValueView::of(&text, "text", &UTC, limits));

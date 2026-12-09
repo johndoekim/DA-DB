@@ -56,7 +56,7 @@ param(
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
   [string]$Expand = '',
   # 조사용: 적재 뒤 첫 셀을 고르고 값 패널을 연 채 잰다(DADB_SCROLL_PROBE_PANEL, #66). value는 `값` 탭, record는 `행` 탭.
-  [ValidateSet('', 'value', 'record')] [string]$ValuePanel = ''
+  [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = ''
 )
 $ErrorActionPreference = 'Stop'
 
