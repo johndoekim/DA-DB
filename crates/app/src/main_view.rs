@@ -26,9 +26,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowAppearance, div, px, relative,
+    App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -101,6 +101,8 @@ gpui_kit::actions!(
         RollbackTransaction,
         /// 실행 기록 창을 연다(#64).
         OpenHistory,
+        /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
+        RunScript,
     ]
 );
 
@@ -153,6 +155,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -512,6 +515,25 @@ impl MainView {
             (editor.text(cx).to_string(), editor.selection(cx))
         };
         self.request_run(tab, source, selection, window, cx);
+    }
+
+    /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
+    /// 같다(`request_run`).
+    fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.workspace.read(cx).active_key();
+        let Some(editor) = self.workspace.read(cx).editor_of(tab).cloned() else {
+            return;
+        };
+        let source = editor.read(cx).text(cx).to_string();
+        let all = 0..source.len();
+        self.request_run(tab, source, all, window, cx);
+    }
+
+    /// 창에 끌어다 놓은 파일들을 차례로 연다(#81). 폴더는 파일 스레드가 "폴더는 열 수 없다"로 알린다.
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.paths() {
+            self.open_path(path.clone(), window, cx);
+        }
     }
 
     /// 고른 탭의 에디터.
@@ -2464,6 +2486,8 @@ impl Render for MainView {
             .on_action(cx.listener(Self::commit_transaction))
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::run_script))
+            .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }
 }

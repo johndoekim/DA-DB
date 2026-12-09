@@ -101,6 +101,8 @@ pub enum OpenError {
     Io(io::Error),
     /// UTF-8, UTF-16(BOM), CP949로 풀리지 않는다.
     UnknownEncoding,
+    /// 폴더다(끌어다 놓기, #81).
+    Directory,
     TooLarge {
         bytes: u64,
         limit: u64,
@@ -131,6 +133,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::Io(err) => write!(f, "파일을 읽지 못했다: {err}"),
             Self::UnknownEncoding => f.write_str("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"),
+            Self::Directory => f.write_str("폴더는 열 수 없다"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
                 "파일이 너무 크다({}). {}까지 연다",
@@ -267,7 +270,11 @@ pub fn encode(text: &str, format: FileFormat) -> Result<Vec<u8>, EncodeError> {
 
 /// `path`의 SQL 파일을 읽는다. `limit` 바이트보다 크면 읽기 전에 거절한다.
 pub fn read_sql_file(path: &Path, limit: u64) -> Result<SqlText, OpenError> {
-    let bytes = fs::metadata(path).map_err(OpenError::Io)?.len();
+    let meta = fs::metadata(path).map_err(OpenError::Io)?;
+    if meta.is_dir() {
+        return Err(OpenError::Directory);
+    }
+    let bytes = meta.len();
     if bytes > limit {
         return Err(OpenError::TooLarge { bytes, limit });
     }
@@ -483,6 +490,17 @@ mod tests {
         let sql = decode(&bytes).unwrap();
 
         assert_eq!(encode(&sql.text, sql.format).unwrap(), bytes);
+    }
+
+    /// 폴더는 열지 않는다(끌어다 놓기, #81).
+    #[test]
+    fn directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = read_sql_file(dir.path(), 100).unwrap_err();
+
+        assert!(matches!(err, OpenError::Directory));
+        assert_eq!(err.to_string(), "폴더는 열 수 없다");
     }
 
     #[test]

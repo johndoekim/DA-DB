@@ -3,14 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, ExternalPaths, FileDropEvent, TestAppContext,
+    VisualTestContext, point, px,
+};
 use tempfile::TempDir;
 
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, connected, editor_focused, editor_text, exists, let_settle, open_form, press,
+    click, connected, editor_focused, editor_text, executed, exists, let_settle, open_form, press,
     press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle, shown,
-    type_sql, window_closed,
+    type_sql, wait_shown, window_closed,
 };
 use crate::main_view::MainView;
 
@@ -453,4 +456,69 @@ fn missing_recent_file_is_removed(cx: &mut TestAppContext) {
             .paths()
             == [a.clone()]
     });
+}
+
+// ---- #81 끌어다 놓기와 전체 실행
+
+/// 창 가운데에 `paths`를 끌어다 놓는다.
+fn drop_paths(cx: &mut TestAppContext, handle: AnyWindowHandle, paths: Vec<PathBuf>) {
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    let position = point(px(800.), px(500.));
+    vcx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into()),
+    });
+    vcx.simulate_event(FileDropEvent::Submit { position });
+    vcx.run_until_parked();
+}
+
+/// 끌어다 놓은 파일들은 차례로 열린다. 폴더는 열지 않고 알린다.
+#[gpui_kit::test]
+fn dropped_files_open_in_tabs(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 2;\r\n").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    drop_paths(cx, handle, vec![a.clone(), b.clone()]);
+
+    settle(cx, |cx| tab_labels(cx, &view) == ["a.sql", "b.sql"]);
+    drop_paths(cx, handle, vec![files.path().to_owned()]);
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error")
+            .is_some_and(|text| text.contains("폴더는 열 수 없다"))
+    });
+    assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql"]);
+}
+
+/// Alt+X는 커서와 상관없이 에디터 글 전체의 문장을 보낸다.
+#[gpui_kit::test]
+fn alt_x_runs_whole_script(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    type_sql(cx, handle, &view, "fake update;\nselect fake rows 2;");
+    press(cx, handle, "ctrl-home");
+
+    press(cx, handle, "alt-x");
+
+    settle(cx, |_| executed(&state).len() >= 2);
+    assert_eq!(executed(&state), ["fake update", "select fake rows 2"]);
+}
+
+/// Alt+X도 실행 전 확인을 거친다(WHERE 없는 DELETE).
+#[gpui_kit::test]
+fn alt_x_still_asks_before_risky_sql(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    type_sql(
+        cx,
+        handle,
+        &view,
+        "select fake rows 1;\nDELETE FROM orders;",
+    );
+    press(cx, handle, "ctrl-home");
+
+    press(cx, handle, "alt-x");
+
+    wait_shown(cx, handle, "risk-run");
+    assert_eq!(executed(&state), [] as [String; 0]);
 }
