@@ -15,7 +15,8 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
 "인증서 검증(전체)"를 고른다. 펼친 목록의 항목은 UI Automation에 보이지 않는다. 경로에는
 사용자 폴더 이름처럼 한글이 들어갈 수 있다. 파일 칸(#28)은 파일로 여는 DB에만 있으므로, DB 선택 상자에서 키보드(아래 화살표
 2번, Enter)로 SQLite를 고른 뒤 맨 마지막에 확인한다. SSH 칸은 "SSH 터널" 탭을 열고 터널을 켠 뒤, 인증을 키보드(아래 화살표 1번,
-Enter)로 "개인 키 파일"로 바꿔 확인한다.
+Enter)로 "개인 키 파일"로 바꿔 확인한다. 기록 검색(#64)은 에디터 위 줄의 "기록" 단추로 연 실행 기록 창의 검색칸이다. 그 창의
+Enter는 고른 기록을 에디터에 넣는 키라 C3는 하지 않는다. 끝나면 Esc로 창을 닫고 대화상자 입력란으로 넘어간다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다(SSH 탭은 "키 암호를 키체인에 저장"도). C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -59,7 +60,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -310,6 +311,18 @@ function Invoke-Named([string]$name) {
   Invoke-Element $element
 }
 
+# 실행 기록 창을 연다(#64). 에디터 위 줄의 "기록" 단추를 누르고 검색칸이 나타날 때까지 기다린다.
+function Open-HistoryWindow {
+  if (Find-Named '기록 검색') { return }
+  Invoke-Named '기록'
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not (Find-Named '기록 검색')) {
+    if ((Get-Date) -gt $deadline) { throw '실행 기록 창이 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  '실행 기록 창을 열었다' | Out-Host
+}
+
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
 $FieldKeys = @{
   '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file'; '파일' = 'path'
@@ -466,6 +479,8 @@ try {
     @($Targets | Where-Object { $SshFields -contains $_ }) + @($Targets | Where-Object { $_ -eq '파일' })
   foreach ($target in $ordered) {
     $isEditor = $target -eq 'SQL 에디터'
+    $isHistory = $target -eq '기록 검색'
+    if ($isHistory) { Open-HistoryWindow }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
@@ -476,6 +491,9 @@ try {
     Invoke-Case $target 'C2' { Set-Hangul $true; Send-Text 'gksrmf dlqfur ' } { param($v) $v -eq '한글 입력 ' }
     if ($DialogFields -contains $target) {
       Invoke-DialogEnterCase $target
+    }
+    elseif ($isHistory) {
+      # 기록 창의 Enter는 고른 기록을 에디터에 넣고 창을 닫는다. 조합 확정은 C1·C2와 C4~C8이 본다.
     }
     else {
       Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
@@ -518,6 +536,12 @@ try {
         Start-Sleep -Milliseconds 400; [void](Save-Capture "$target-C10-menu")
         Send-Vk $VK.HANGUL; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
       } { param($v) ($v -replace "`r", '') -eq "sel한글`n" }
+    }
+    if ($isHistory) {
+      # 대화상자 입력란을 열기 전에 기록 창을 닫는다(Esc).
+      Clear-Target (Find-Named '기록 검색')
+      Send-Vk 0x1B
+      Start-Sleep -Milliseconds 300
     }
   }
 }

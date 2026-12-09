@@ -1,13 +1,19 @@
 //! 비밀값이 든 문장을 가린다(#64). 실행 기록처럼 SQL을 파일에 남기기 전에 부른다(CLAUDE.md 7절).
 //!
 //! 판별은 낱말로 한다. 비밀번호 낱말(`PASSWORD`, `…_PASSWORD`, MySQL `IDENTIFIED`, SQLite `PRAGMA key`·`rekey`·
-//! `hexkey`·`hexrekey`, `ATTACH … KEY`)이 있는 문장은 모든 문자열 값을 `'***'`로 바꾼다. 그 밖의 문장에서는 연결
-//! 문자열처럼 보이는 값(`password=`·`pwd=`가 들었거나 `scheme://user:secret@host` 꼴)만 바꾼다. 문장 꼴은 남아
-//! 다시 쓸 수 있다.
+//! `hexkey`·`hexrekey`, `ATTACH … KEY`)이 있는 문장은 모든 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표
+//! 값도). 그 밖의 문장에서는 다음 값만 바꾼다.
+//! - 연결 문자열처럼 보이는 값: `password=`·`pwd=`가 들었거나 `scheme://user:secret@host` 꼴
+//! - 안에 든 SQL이 비밀번호 값을 넘기는 값: `password`나 `identified by` 바로 뒤에 따옴표가 오는 문자열
+//!   (`dblink_exec` 안의 `ALTER ROLE … PASSWORD`). 그 값을 통째로 바꾼다.
+//! - PostgreSQL 달러 따옴표 본문(`DO $$ … $$`, 함수 본문)은 본문을 같은 규칙으로 가린다. 마이그레이션의
+//!   `DO $$ BEGIN CREATE ROLE … PASSWORD …; … $$`가 흔하다(최종 검토).
 //!
-//! 한계: 비밀번호 낱말 없이 값만 넘기는 경우(`SELECT set_secret('…')`)와 주석 안의 비밀번호는 가리지 않는다.
-//! `password`라는 열을 읽는 문장(`SELECT password FROM users WHERE name = 'kim'`)은 값을 가려 지나치게 가린다
-//! (안전한 쪽이다).
+//! 문장 꼴은 남아 다시 쓸 수 있다.
+//!
+//! 한계: 비밀번호 낱말 없이 값만 넘기는 경우(`SELECT set_secret('…')`), 주석 안의 비밀번호, 따옴표 없는 값(SQLite
+//! `PRAGMA key = word`)은 가리지 않는다. `password`라는 열을 읽는 문장(`SELECT password FROM users WHERE name =
+//! 'kim'`)은 값을 가려 지나치게 가린다(안전한 쪽이다).
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -21,32 +27,70 @@ pub const MASKED_VALUE: &str = "'***'";
 /// SQLite 확장(`SQLCipher` 등)에서 암호화 키를 넣는 `PRAGMA` 이름.
 const SQLITE_KEY_PRAGMAS: [&str; 4] = ["KEY", "REKEY", "HEXKEY", "HEXREKEY"];
 
+/// 비밀값이 들 수 있는 글에만 있는 조각. 하나도 없으면 낱말을 나누지 않고 그대로 돌려준다(큰 SQL의 빠른 길).
+const HINTS: [&str; 5] = ["password", "identified", "key", "pwd", "://"];
+
 /// `sql`에서 비밀값일 수 있는 문자열 값을 `'***'`로 바꾼다. 바꿀 것이 없으면 그대로 빌려 준다.
 #[must_use]
 pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
+    if !HINTS
+        .iter()
+        .any(|hint| contains_ignore_ascii_case(sql, hint))
+    {
+        return Cow::Borrowed(sql);
+    }
     let tokens = tokenize(sql, dialect);
-    let mut masked: Vec<Range<usize>> = Vec::new();
+    let mut replaced: Vec<(Range<usize>, Cow<'_, str>)> = Vec::new();
     for statement in tokens.split(|token| token.kind == TokenKind::Semicolon) {
         let secret = has_secret_word(sql, statement, dialect);
-        masked.extend(statement.iter().filter_map(|token| match &token.kind {
-            TokenKind::Str { body } if secret || looks_like_credentials(&sql[body.clone()]) => {
-                Some(token.span.clone())
+        for token in statement {
+            match &token.kind {
+                TokenKind::Str { body } => {
+                    let value = &sql[body.clone()];
+                    if secret {
+                        replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
+                    } else if sql[token.span.clone()].starts_with('$') {
+                        // 달러 따옴표 본문은 SQL이다. 본문을 가리고 따옴표는 둔다.
+                        if let Cow::Owned(inner) = mask_secrets(value, dialect) {
+                            let quoted = format!(
+                                "{}{inner}{}",
+                                &sql[token.span.start..body.start],
+                                &sql[body.end..token.span.end]
+                            );
+                            replaced.push((token.span.clone(), Cow::Owned(quoted)));
+                        }
+                    } else if looks_like_credentials(value) || passes_secret_value(value) {
+                        replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
+                    }
+                }
+                // SQLite 키 문장의 큰따옴표 값(SQLCipher 원시 키 `"x'…'"`).
+                TokenKind::QuotedIdent if secret && dialect == SqlDialect::Sqlite => {
+                    replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
+                }
+                _ => {}
             }
-            _ => None,
-        }));
+        }
     }
-    if masked.is_empty() {
+    if replaced.is_empty() {
         return Cow::Borrowed(sql);
     }
     let mut out = String::with_capacity(sql.len());
     let mut last = 0;
-    for span in masked {
+    for (span, text) in replaced {
         out.push_str(&sql[last..span.start]);
-        out.push_str(MASKED_VALUE);
+        out.push_str(&text);
         last = span.end;
     }
     out.push_str(&sql[last..]);
     Cow::Owned(out)
+}
+
+/// `haystack`에 `needle`(ASCII 소문자)이 드는지. ASCII 대소문자는 가리지 않는다.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// 문장에 비밀번호 낱말이 있는지.
@@ -93,6 +137,19 @@ fn looks_like_credentials(value: &str) -> bool {
             .any(|(at, _)| lower[at + key.len()..].trim_start().starts_with('='))
     });
     assigned || has_uri_credentials(&lower)
+}
+
+/// 문자열 값 안의 SQL이 비밀번호 값을 넘기는지: `password`나 `identified by` 바로 뒤(공백, `=` 허용)에 따옴표가 온다.
+/// `SELECT 'password'`처럼 낱말만 든 값은 아니다.
+fn passes_secret_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["password", "identified by"].iter().any(|key| {
+        lower.match_indices(key).any(|(at, _)| {
+            let rest = lower[at + key.len()..].trim_start();
+            let rest = rest.strip_prefix('=').map_or(rest, str::trim_start);
+            rest.starts_with(['\'', '"'])
+        })
+    })
 }
 
 /// `scheme://user:secret@host`처럼 주소에 비밀번호가 든 꼴인지.

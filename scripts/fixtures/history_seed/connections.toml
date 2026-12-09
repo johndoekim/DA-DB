@@ -1,0 +1,13 @@
+# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
+# 화면 확인용 예시(scripts/fixtures/history_seed, capture_app.ps1 -Seed). 실행 기록 창(#64)을 볼 때 쓴다.
+# {{CONFIG_DIR}}은 capture_app.ps1이 앱의 임시 설정 폴더(백슬래시가 든 경로)로 바꾸므로 작은따옴표 문자열 안에만 쓴다.
+version = 6
+
+[[connections]]
+id = "2201"
+name = "로컬 확인"
+driver = "sqlite"
+path = '{{CONFIG_DIR}}\history.db'
+access = "read-write"
+tag = "none"
+commit = "auto"

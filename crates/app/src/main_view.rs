@@ -46,8 +46,8 @@ use crate::connection_panel::{
 };
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
-use crate::history_recorder::{HistoryRecorder, RunStart};
-use crate::history_view::{HistoryEvent, HistoryView};
+use crate::history_recorder::{HistoryRecorder, RunInfo};
+use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
 use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
@@ -841,6 +841,7 @@ impl MainView {
             let waits: Vec<_> = if view.closing {
                 Vec::new()
             } else {
+                view.record_open_history();
                 view.active_runs(cx)
                     .into_iter()
                     .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
@@ -863,15 +864,18 @@ impl MainView {
     /// - 연결들의 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션, #35)이 있으면 한 창에서 받아들일지 묻는다.
     ///   실행 중이면 취소가 서버에 닿을 때까지(최대 [`CLOSE_WAIT`]) 기다린다.
     /// - 보존할 에디터 변경이 있으면 작업 공간 저장이 끝난 뒤 닫는다(#50).
+    /// - 결과가 정해지지 않은 문장(열린 결과 등)이 있으면 받은 만큼의 실행 기록을 쓴 뒤 닫는다(#64).
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             return false;
         }
         let workspace = self.workspace.read(cx);
+        // 결과가 정해지지 않은 문장이 있으면 그 기록을 쓴 뒤 닫는다(#64, 최종 검토).
         let quiet = workspace.asks_before_close(cx).is_empty()
             && !workspace.has_unsaved()
             && self.active_runs(cx).is_empty()
-            && self.losing_works(cx).is_empty();
+            && self.losing_works(cx).is_empty()
+            && !self.history.has_open_statement();
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
             self.each_results(cx, |panel, _| panel.discard_export());
@@ -952,6 +956,8 @@ impl MainView {
     /// 내용을 버리고 작업 공간에 쓴다.
     fn begin_close(&mut self, discards: &[TabKey], window: &mut Window, cx: &mut Context<Self>) {
         self.closing = true;
+        // 열린 결과와 실행 중인 문장은 받은 만큼으로 남긴다(#64). 닫는 동안 오는 세션 이벤트는 기록하지 않는다.
+        self.record_open_history();
         self.workspace.update(cx, |workspace, cx| {
             for tab in discards {
                 workspace.forget_file_changes(*tab, cx);
@@ -1281,17 +1287,8 @@ impl MainView {
         let before_statement = self
             .shown_transaction(key, cx)
             .unwrap_or(TransactionStatus::Idle);
-        if let Some(live) = self.live(key)
-            && let Some(session) = live.session.as_ref()
-        {
-            let start = RunStart {
-                run,
-                statements: statements.clone(),
-                connection: live.label.name.clone(),
-                connection_id: key.saved(),
-                dialect: session.dialect(),
-            };
-            let ended = self.history.start(key, start);
+        if let Some(info) = self.history_info(key, run) {
+            let ended = self.history.start(key, info, &statements);
             self.record_history(ended);
         }
         if let Some(live) = self.live_mut(key) {
@@ -1966,6 +1963,10 @@ impl MainView {
             return;
         };
         let loading = writer.load();
+        // 대화상자는 닫힌 뒤 열 때 포커스가 있던 곳으로 돌려준다(GPUI Kit). 단추로 열어도 에디터로 돌아가게 먼저 에디터에
+        // 포커스를 준다. 에디터에 넣은 뒤 바로 Ctrl+Enter로 실행할 수 있다.
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
         let view = cx.new(|cx| HistoryView::new(window, cx));
         let events = cx.subscribe_in(&view, window, Self::on_history_event);
         self.history_view = Some((view.downgrade(), events));
@@ -1985,72 +1986,12 @@ impl MainView {
         .detach();
         let main = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let (enabled, confirming) = {
-                let view = view.read(cx);
-                (view.enabled(), view.confirming_clear())
-            };
-            let toggle_label = if enabled == Some(false) {
-                "기록 켜기"
-            } else {
-                "기록 끄기"
-            };
-            let (toggle_view, clear_view, insert_view) = (view.clone(), view.clone(), view.clone());
-            let main = main.clone();
-            let footer = if confirming {
-                let (confirm_view, cancel_view) = (view.clone(), view.clone());
-                DialogFooter::new()
-                    .child(Label::new("기록을 모두 지운다. 되돌릴 수 없다"))
-                    .child(
-                        Button::new("history-clear-cancel")
-                            .label("그만두기")
-                            .on_click(move |_, _, cx| {
-                                cancel_view.update(cx, HistoryView::cancel_clear);
-                            }),
-                    )
-                    .child(
-                        Button::new("history-clear-confirm")
-                            .danger()
-                            .label("지우기")
-                            .on_click(move |_, _, cx| {
-                                confirm_view.update(cx, HistoryView::confirm_clear);
-                            }),
-                    )
-            } else {
-                DialogFooter::new()
-                    .child(
-                        Button::new("history-toggle")
-                            .label(toggle_label)
-                            .disabled(enabled.is_none())
-                            .on_click(move |_, _, cx| {
-                                toggle_view.update(cx, HistoryView::toggle_enabled);
-                            }),
-                    )
-                    .child(
-                        Button::new("history-clear")
-                            .label("모두 지우기")
-                            .disabled(enabled.is_none())
-                            .on_click(move |_, _, cx| {
-                                clear_view.update(cx, HistoryView::ask_clear);
-                            }),
-                    )
-                    .child(
-                        Button::new("history-close")
-                            .label("닫기")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("history-insert")
-                                .primary()
-                                .label("에디터에 넣기"),
-                        ),
-                    )
-            };
+            let (insert_view, main) = (view.clone(), main.clone());
             dialog
                 .title("실행 기록")
                 .w(px(900.))
                 .child(view.clone())
-                .footer(footer)
+                .footer(history_footer(&view, cx))
                 .on_ok(move |_, window, cx| {
                     let Some(sql) = insert_view.read(cx).selected_sql() else {
                         return false;
@@ -2107,16 +2048,41 @@ impl MainView {
         }
     }
 
-    /// 기록의 SQL을 고른 탭 에디터의 커서가 있는 문장 뒤에 새 줄로 넣는다. 실행은 사용자가 한다.
+    /// 기록의 SQL을 고른 탭 에디터의 커서가 있는 문장 뒤에 새 줄로 넣는다. 실행은 사용자가 한다. 가린 값이 든
+    /// 문장이면 그 탭의 알림 줄에 고치라고 보인다. `'***'`는 그대로 실행되는 값이라 뜻이 달라진다(최종 검토).
     fn insert_history(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_statement(sql, SqlDialect::Postgres, window, cx);
+        if has_masked_value(sql) {
+            let tab = self.workspace.read(cx).active_key();
+            if let Some(results) = self.results_of(tab, cx) {
+                results.update(cx, |results, cx| results.set_notice(MASKED_SQL_NOTE, cx));
+            }
+        }
     }
 
     /// 결과가 정해진 문장들의 실행 기록을 덧붙인다(#64). 기록을 껐거나 설정 폴더가 없으면 버린다.
-    fn record_history(&self, entries: Vec<dadb_config::HistoryEntry>) {
+    fn record_history(&self, entries: impl IntoIterator<Item = dadb_config::HistoryEntry>) {
         if let Some(writer) = &self.history_writer {
             writer.append(entries);
         }
+    }
+
+    /// `key` 연결에서 `run` 실행을 기록할 정보. 세션이 없으면 없다.
+    fn history_info(&self, key: LiveKey, run: RunId) -> Option<RunInfo> {
+        let live = self.live(key)?;
+        Some(RunInfo {
+            run,
+            connection: live.label.name.clone(),
+            connection_id: key.saved(),
+            dialect: live.session.as_ref()?.dialect(),
+        })
+    }
+
+    /// 모든 연결의 끝나지 않은 문장을 받은 만큼으로 기록한다(창 닫기, 앱 끝내기). `dadb-io`는 받은 순서대로 일하므로
+    /// 뒤에 넣는 작업 공간 저장 장벽보다 먼저 쓴다.
+    fn record_open_history(&mut self) {
+        let ended = self.history.abandon_all();
+        self.record_history(ended);
     }
 
     /// 연결 행이 보이는 `key` 연결의 트랜잭션 상태(마지막으로 맞춘 값). 연결되지 않았으면 없다.
@@ -2219,6 +2185,10 @@ impl MainView {
             });
         }
         let run = self.next_transaction_command(key, tab);
+        if let Some(info) = self.history_info(key, run) {
+            let ended = self.history.start_command(key, info, kind.sql(), now_ms());
+            self.record_history(ended);
+        }
         handle.finish(run, kind);
         cx.notify();
     }
@@ -2713,6 +2683,69 @@ impl MainView {
 const TRANSACTION_KEY_TEXT: [&str; 2] = ["Cmd+Shift+C", "Cmd+Shift+R"];
 #[cfg(not(target_os = "macos"))]
 const TRANSACTION_KEY_TEXT: [&str; 2] = ["Ctrl+Shift+C", "Ctrl+Shift+R"];
+
+/// 기록 창 아래 줄. 지우기 확인을 기다리면 확인 줄을, 아니면 켜고 끄기·지우기·닫기·에디터에 넣기를 둔다.
+fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
+    let (enabled, confirming) = {
+        let view = view.read(cx);
+        (view.enabled(), view.confirming_clear())
+    };
+    if confirming {
+        let (confirm_view, cancel_view) = (view.clone(), view.clone());
+        return DialogFooter::new()
+            .child(Label::new("기록을 모두 지운다. 되돌릴 수 없다"))
+            .child(
+                Button::new("history-clear-cancel")
+                    .label("그만두기")
+                    .on_click(move |_, _, cx| {
+                        cancel_view.update(cx, HistoryView::cancel_clear);
+                    }),
+            )
+            .child(
+                Button::new("history-clear-confirm")
+                    .danger()
+                    .label("지우기")
+                    .on_click(move |_, _, cx| {
+                        confirm_view.update(cx, HistoryView::confirm_clear);
+                    }),
+            );
+    }
+    let toggle_label = if enabled == Some(false) {
+        "기록 켜기"
+    } else {
+        "기록 끄기"
+    };
+    let (toggle_view, clear_view) = (view.clone(), view.clone());
+    DialogFooter::new()
+        .child(
+            Button::new("history-toggle")
+                .label(toggle_label)
+                .disabled(enabled.is_none())
+                .on_click(move |_, _, cx| {
+                    toggle_view.update(cx, HistoryView::toggle_enabled);
+                }),
+        )
+        .child(
+            Button::new("history-clear")
+                .label("모두 지우기")
+                .disabled(enabled.is_none())
+                .on_click(move |_, _, cx| {
+                    clear_view.update(cx, HistoryView::ask_clear);
+                }),
+        )
+        .child(
+            Button::new("history-close")
+                .label("닫기")
+                .on_click(|_, window, cx| window.close_dialog(cx)),
+        )
+        .child(
+            DialogAction::new().child(
+                Button::new("history-insert")
+                    .primary()
+                    .label("에디터에 넣기"),
+            ),
+        )
+}
 
 /// 지금 시각(유닉스 밀리초). 실행 기록의 시각이다.
 fn now_ms() -> i64 {

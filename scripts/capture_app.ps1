@@ -12,7 +12,7 @@
 (DADB_PROBE_CONNECT)로 띄우고 연결 패널의 측정 연결 행이 '● 측정 연결'이 될 때까지 기다린다. 비밀번호는 앱의 환경변수에만 넣는다.
 
 -Seed를 주면 그 폴더의 파일(하위 폴더 포함)을 임시 설정 폴더에 복사한 뒤 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣을 때
-쓴다(예: scripts/fixtures/theme_seed, tabs_seed, commit_seed). 복사한 .toml 파일(연결 목록, 작업 공간 목록)의 {{CONFIG_DIR}}은 임시
+쓴다(예: scripts/fixtures/theme_seed, tabs_seed, commit_seed, history_seed). 복사한 .toml 파일(연결 목록, 작업 공간 목록)의 {{CONFIG_DIR}}은 임시
 설정 폴더 경로(백슬래시가 든 Windows 경로)로 바꾼다. 그래서 {{CONFIG_DIR}}은 TOML 작은따옴표 문자열('...') 안에만 쓴다.
 
 -Theme light|dark는 앱을 그 테마로 고정해 띄운다(DADB_PROBE_THEME). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS
@@ -257,6 +257,9 @@ try {
     $bmp = [CaptureApp]::Screen([Windows.Forms.Screen]::PrimaryScreen.Bounds)
   }
   "찍음: $($bmp.Width)x$($bmp.Height), 색 $([CaptureApp]::Colors($bmp))개 이상"
+  # 찍을 때의 메모리(measure_memory.ps1의 판정 값과 같은 Private Bytes). 창을 연 상태를 한 번 볼 때 쓴다(#64).
+  $proc.Refresh()
+  "메모리: Private Bytes {0:N1} MB" -f ($proc.PrivateMemorySize64 / 1MB)
   $bmp.Save($png, [Drawing.Imaging.ImageFormat]::Png)
   $bmp.Dispose()
   Save-Elements (Join-Path $outDir 'elements.txt')

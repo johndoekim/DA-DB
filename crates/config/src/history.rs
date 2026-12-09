@@ -12,7 +12,7 @@
 //! 글은 앱이 비밀값을 가린 뒤에 넘긴다(`dadb_core::mask_secrets`). 이 모듈은 받은 글을 그대로 쓴다.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,9 @@ pub struct HistoryEntry {
     pub truncated: bool,
     /// 문장의 결과.
     pub result: HistoryResult,
-    /// 첫 응답(또는 실패)까지 걸린 밀리초. 여러 문장 실행의 마지막 문장에만 있다.
+    /// 실행 시간(밀리초): 실행의 첫 문장을 보낸 때부터 이 문장의 첫 응답(또는 실패, 멈춤)까지다. 실행이 끝난
+    /// 문장(마지막 문장, 실패하거나 롤백으로 끝나 실행이 멈춘 문장)에만 있다. 여러 문장 실행이면 앞 문장들의 시간도
+    /// 든다.
     pub elapsed_ms: Option<u64>,
 }
 
@@ -68,6 +70,9 @@ pub enum HistoryResult {
         /// 영향받은 행 수. 모르면 `None`이다.
         rows: Option<u64>,
     },
+    /// 커밋 문장(커밋 단추 포함)을 보냈지만 서버가 트랜잭션을 롤백했다(실패한 트랜잭션, #53). 커밋됐다고 보지 않게
+    /// 따로 남긴다(최종 검토).
+    CommitRolledBack,
     /// 열 있는 결과.
     Rows {
         /// 받은 행 수.
@@ -141,6 +146,8 @@ struct Version {
 #[serde(rename_all = "lowercase")]
 enum ResultKind {
     Command,
+    #[serde(rename = "rolledback")]
+    RolledBack,
     Rows,
     Failed,
     Cancelled,
@@ -158,6 +165,7 @@ impl From<&HistoryEntry> for Line {
     fn from(entry: &HistoryEntry) -> Self {
         let (result, rows, more, error) = match &entry.result {
             HistoryResult::Command { rows } => (ResultKind::Command, *rows, false, None),
+            HistoryResult::CommitRolledBack => (ResultKind::RolledBack, None, false, None),
             HistoryResult::Rows { rows, more } => (ResultKind::Rows, Some(*rows), *more, None),
             HistoryResult::Failed { message } => {
                 (ResultKind::Failed, None, false, Some(message.clone()))
@@ -185,6 +193,7 @@ impl Line {
     fn into_entry(self) -> Option<HistoryEntry> {
         let result = match (self.result, self.rows, self.error) {
             (ResultKind::Command, rows, None) => HistoryResult::Command { rows },
+            (ResultKind::RolledBack, None, None) => HistoryResult::CommitRolledBack,
             (ResultKind::Rows, Some(rows), None) => HistoryResult::Rows {
                 rows,
                 more: self.more,
@@ -262,7 +271,12 @@ pub struct HistoryLog {
     config_dir: PathBuf,
     /// 파일의 줄 수(깨진 줄 포함). 아직 세지 않았으면 `None`이다.
     lines: Option<usize>,
+    /// 줄이기에 실패한 뒤 다시 줄여 볼 줄 수. 실패할 때마다 덧붙일 때마다 줄이지 않게 한다.
+    retry_trim_at: Option<usize>,
 }
+
+/// 줄이기에 실패하면 이만큼 더 덧붙인 뒤 다시 줄여 본다.
+const TRIM_RETRY_LINES: usize = 1_000;
 
 impl HistoryLog {
     /// `config_dir`(설정 폴더) 아래 기록 파일을 쓰는 쪽을 만든다. 파일은 처음 덧붙일 때 연다.
@@ -271,6 +285,7 @@ impl HistoryLog {
         Self {
             config_dir,
             lines: None,
+            retry_trim_at: None,
         }
     }
 
@@ -287,11 +302,19 @@ impl HistoryLog {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let lines = match self.lines {
-            Some(lines) => lines,
-            None => count_lines(&path)?,
+        let (lines, ends_cleanly) = if let Some(lines) = self.lines {
+            (lines, true)
+        } else {
+            let counted = count_lines(&path)?;
+            // 센 값은 쓰기가 실패해도 남겨 다음 덧붙이기가 파일을 다시 세지 않게 한다.
+            self.lines = Some(counted.lines);
+            (counted.lines, counted.ends_with_newline)
         };
-        let bytes = render_lines(entries);
+        let mut bytes = render_lines(entries);
+        if !ends_cleanly {
+            // 앞서 쓰다 죽어 끊긴 마지막 줄에 이 줄이 붙어 함께 깨지지 않게 줄을 바꾸고 쓴다.
+            bytes.insert(0, b'\n');
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         // 한 번에 써서 다른 앱의 줄과 줄 가운데에서 섞이지 않게 한다.
         file.write_all(&bytes)?;
@@ -299,27 +322,46 @@ impl HistoryLog {
         drop(file);
         let lines = lines + entries.len();
         self.lines = Some(lines);
-        if lines > MAX_HISTORY_ENTRIES || size > MAX_HISTORY_BYTES {
-            self.trim()?;
+        let over = lines > MAX_HISTORY_ENTRIES || size > MAX_HISTORY_BYTES;
+        if over && self.retry_trim_at.is_none_or(|at| lines >= at) {
+            if let Err(err) = self.trim() {
+                self.retry_trim_at = Some(lines + TRIM_RETRY_LINES);
+                return Err(err);
+            }
+            self.retry_trim_at = None;
         }
         Ok(())
     }
 
-    /// 최근 [`KEEP_HISTORY_ENTRIES`]개만 남겨 다시 쓴다. 크기 한도도 넘지 않게 오래된 것을 더 뺀다.
+    /// 최근 [`KEEP_HISTORY_ENTRIES`]줄만 남겨 다시 쓴다. 크기 한도도 넘지 않게 오래된 줄을 더 뺀다. 줄을 해석하지 않고
+    /// 그대로 옮겨, 이 빌드가 모르는 줄(더 새 앱이 쓴 줄)도 남긴다(최종 검토).
     fn trim(&mut self) -> io::Result<()> {
-        let entries = read_history(&self.config_dir)?;
-        let mut keep = entries.len().saturating_sub(KEEP_HISTORY_ENTRIES);
-        let mut bytes = render_lines(&entries[keep..]);
-        // 큰 글이 많으면 개수로 줄여도 크기를 넘을 수 있다. 줄인 뒤 크기가 한도의 8할 아래가 될 때까지 더 뺀다.
-        while bytes.len() as u64 > MAX_HISTORY_BYTES / 10 * 8 && keep < entries.len() {
-            keep += (entries.len() - keep).div_ceil(10);
-            bytes = render_lines(&entries[keep..]);
-        }
         let path = history_path(&self.config_dir);
+        let content = fs::read(&path)?;
+        let lines: Vec<&[u8]> = content
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        let mut keep = lines.len().saturating_sub(KEEP_HISTORY_ENTRIES);
+        let size = |from: usize| {
+            lines[from..]
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>()
+        };
+        // 큰 글이 많으면 개수로 줄여도 크기를 넘을 수 있다. 크기가 한도의 8할 아래가 될 때까지 더 뺀다.
+        while size(keep) as u64 > MAX_HISTORY_BYTES / 10 * 8 && keep < lines.len() {
+            keep += (lines.len() - keep).div_ceil(10);
+        }
+        let mut bytes = Vec::with_capacity(size(keep));
+        for line in &lines[keep..] {
+            bytes.extend_from_slice(line);
+            bytes.push(b'\n');
+        }
         let temp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
         write_synced(&temp, &bytes)?;
         fs::rename(&temp, &path)?;
-        self.lines = Some(entries.len() - keep);
+        self.lines = Some(lines.len() - keep);
         Ok(())
     }
 
@@ -339,18 +381,42 @@ impl HistoryLog {
     }
 }
 
-/// 파일의 줄 수. 없으면 0이다.
-fn count_lines(path: &Path) -> io::Result<usize> {
+/// 센 줄.
+struct Counted {
+    /// 줄 수(마지막 끊긴 줄 포함).
+    lines: usize,
+    /// 파일이 비었거나 줄바꿈으로 끝난다.
+    ends_with_newline: bool,
+}
+
+/// 파일의 줄 수와 끝. 없으면 0줄이다.
+fn count_lines(path: &Path) -> io::Result<Counted> {
     match File::open(path) {
         Ok(file) => {
             let mut count = 0;
+            let mut ends_with_newline = true;
             for line in BufReader::new(file).split(b'\n') {
                 line?;
                 count += 1;
             }
-            Ok(count)
+            // `split`은 마지막 줄바꿈 뒤를 따로 내지 않는다. 끝 바이트를 따로 본다.
+            let size = fs::metadata(path)?.len();
+            if size > 0 {
+                let mut file = File::open(path)?;
+                let mut last = [0u8; 1];
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+                ends_with_newline = last[0] == b'\n';
+            }
+            Ok(Counted {
+                lines: count,
+                ends_with_newline,
+            })
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Counted {
+            lines: 0,
+            ends_with_newline: true,
+        }),
         Err(err) => Err(err),
     }
 }
@@ -384,10 +450,17 @@ pub struct LoadedHistorySettings {
     pub writable: bool,
 }
 
-/// 기록 설정을 읽는다. 없으면 기본값(켜짐)이다. 더 높은 버전이나 읽지 못한 파일은 켜짐으로 보고 고쳐 쓰지 않는다.
+/// 기록 설정을 읽는다. 없으면 기본값(켜짐)이다.
+///
+/// 끄기는 개인정보를 지키려는 설정이라 실패하면 꺼진 쪽으로 둔다(최종 검토). 읽지 못한 파일은 꺼짐으로 보고 고쳐
+/// 쓰지 않는다. 더 높은 버전은 `enabled` 칸만 읽고(없으면 꺼짐) 고쳐 쓰지 않는다.
 #[must_use]
 pub fn read_history_settings(config_dir: &Path) -> LoadedHistorySettings {
     let path = config_dir.join(HISTORY_DIR).join(HISTORY_SETTINGS_FILE);
+    let off = LoadedHistorySettings {
+        settings: HistorySettings { enabled: false },
+        writable: false,
+    };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -396,24 +469,32 @@ pub fn read_history_settings(config_dir: &Path) -> LoadedHistorySettings {
                 writable: true,
             };
         }
-        Err(_) => {
-            return LoadedHistorySettings {
-                settings: HistorySettings::default(),
-                writable: false,
-            };
-        }
+        Err(_) => return off,
     };
-    match toml::from_str::<SettingsFile>(&text) {
-        Ok(file) if file.version <= HISTORY_SETTINGS_VERSION => LoadedHistorySettings {
+    if let Ok(file) = toml::from_str::<SettingsFile>(&text)
+        && file.version <= HISTORY_SETTINGS_VERSION
+    {
+        return LoadedHistorySettings {
             settings: HistorySettings {
                 enabled: file.enabled,
             },
             writable: true,
-        },
-        _ => LoadedHistorySettings {
-            settings: HistorySettings::default(),
-            writable: false,
-        },
+        };
+    }
+    // 더 새 앱이 쓴 파일(칸이 늘었을 수 있다)에서는 `enabled`만 읽는다.
+    let enabled = toml::from_str::<toml::Table>(&text)
+        .ok()
+        .filter(|table| {
+            table
+                .get("version")
+                .and_then(toml::Value::as_integer)
+                .is_some_and(|version| version > i64::from(HISTORY_SETTINGS_VERSION))
+        })
+        .and_then(|table| table.get("enabled").and_then(toml::Value::as_bool))
+        .unwrap_or(false);
+    LoadedHistorySettings {
+        settings: HistorySettings { enabled },
+        writable: false,
     }
 }
 
@@ -498,6 +579,7 @@ mod tests {
                 elapsed_ms: None,
                 ..entry(5, HistoryResult::Cancelled { rows: 0 })
             },
+            entry(6, HistoryResult::CommitRolledBack),
         ];
 
         log.append(&written[..2]).unwrap();
@@ -634,17 +716,65 @@ mod tests {
         assert!(loaded.writable);
     }
 
-    /// 더 높은 버전이나 읽지 못한 설정은 켜짐으로 보고 고쳐 쓰지 않는다.
+    /// 읽지 못한 설정은 꺼짐으로 보고(실패하면 꺼진 쪽), 더 높은 버전은 `enabled`만 읽는다. 둘 다 고쳐 쓰지 않는다.
     #[test]
-    fn newer_or_broken_settings_are_enabled_and_read_only() {
+    fn newer_or_broken_settings_are_read_only_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HISTORY_DIR);
         fs::create_dir_all(&path).unwrap();
-        for text in ["version = 2\nenabled = false\n", "enabled = "] {
+        for (text, enabled) in [
+            ("version = 2\nenabled = true\nnew = 1\n", true),
+            ("version = 2\nenabled = false\n", false),
+            ("version = 2\n", false),
+            ("enabled = ", false),
+        ] {
             fs::write(path.join(HISTORY_SETTINGS_FILE), text).unwrap();
             let loaded = read_history_settings(dir.path());
-            assert!(loaded.settings.enabled, "{text}");
+            assert_eq!(loaded.settings.enabled, enabled, "{text}");
             assert!(!loaded.writable, "{text}");
         }
+    }
+
+    /// 줄이기는 이 빌드가 모르는 줄(더 새 앱이 쓴 줄)도 그대로 옮긴다.
+    #[test]
+    fn trim_keeps_unknown_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_DIR).join(HISTORY_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let newer = "{\"v\":2,\"at\":1,\"connection\":\"a\",\"sql\":\"x\",\"result\":\"command\"}";
+        let mut text = String::new();
+        for _ in 0..KEEP_HISTORY_ENTRIES {
+            text.push_str(newer);
+            text.push('\n');
+        }
+        fs::write(&path, text).unwrap();
+        let mut log = HistoryLog::new(dir.path().to_path_buf());
+        let all: Vec<HistoryEntry> = (0..i64::try_from(MAX_HISTORY_ENTRIES).unwrap())
+            .map(rows)
+            .collect();
+
+        log.append(&all[..10]).unwrap();
+        log.append(&all[10..]).unwrap();
+
+        let kept = fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.lines().count(), KEEP_HISTORY_ENTRIES);
+        assert_eq!(
+            read_history(dir.path()).unwrap().len(),
+            KEEP_HISTORY_ENTRIES
+        );
+    }
+
+    /// 쓰다 죽어 끊긴 마지막 줄 뒤에 덧붙여도 새 줄은 깨지지 않는다.
+    #[test]
+    fn append_after_truncated_line_keeps_new_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_DIR).join(HISTORY_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{\"v\":1,\"at\":1,\"conn").unwrap();
+        let mut log = HistoryLog::new(dir.path().to_path_buf());
+
+        log.append(&[rows(2)]).unwrap();
+
+        assert_eq!(read_history(dir.path()).unwrap(), vec![rows(2)]);
     }
 }

@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use chrono::{Local, LocalResult, TimeZone as _};
 use dadb_config::{HistoryEntry, HistoryResult};
+use dadb_core::MASKED_VALUE;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
@@ -29,6 +30,14 @@ const ROW_HEIGHT: f32 = 26.;
 const PREVIEW_CHARS: usize = 200;
 /// 비밀값 안내.
 pub const MASK_NOTE: &str = "비밀번호 낱말이 있는 문장의 값은 가려서 남긴다";
+/// 가린 값이 든 문장을 고르거나 넣었을 때의 안내. `'***'`는 그대로 실행되는 값이라 뜻이 달라진다(최종 검토).
+pub const MASKED_SQL_NOTE: &str = "가린 값('***')이 든 문장이다. 원래 값으로 고친 뒤 실행한다";
+
+/// `sql`에 가린 값이 드는지(사용자가 직접 쓴 `'***'`도 같이 본다).
+#[must_use]
+pub fn has_masked_value(sql: &str) -> bool {
+    sql.contains(MASKED_VALUE)
+}
 
 /// 기간 고르기.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,11 +98,12 @@ pub struct HistoryFilter<'a> {
     pub since_ms: Option<i64>,
 }
 
-/// `entries`(파일 순서, 오래된 것부터)에서 조건에 맞는 기록의 번호를 최근 것부터 돌려준다.
+/// `entries`(파일 순서, 오래된 것부터)에서 조건에 맞는 기록의 번호를 보낸 시각이 최근인 것부터 돌려준다. 파일
+/// 순서는 결과가 정해진 순서라 오래 열어 둔 결과는 뒤에 있다(최종 검토). 시각이 같으면 파일의 뒤쪽이 먼저다.
 #[must_use]
 pub fn filter_history(entries: &[HistoryEntry], filter: &HistoryFilter) -> Vec<usize> {
     let text = filter.text.trim();
-    entries
+    let mut shown: Vec<usize> = entries
         .iter()
         .enumerate()
         .rev()
@@ -105,7 +115,9 @@ pub fn filter_history(entries: &[HistoryEntry], filter: &HistoryFilter) -> Vec<u
                 && contains_ignore_ascii_case(&entry.sql, text)
         })
         .map(|(index, _)| index)
-        .collect()
+        .collect();
+    shown.sort_by_key(|index| std::cmp::Reverse(entries[*index].at_ms));
+    shown
 }
 
 /// `haystack`에 `needle`이 드는지. ASCII 대소문자는 가리지 않는다(SQL 키워드). 글마다 소문자 사본을 만들지 않는다.
@@ -124,6 +136,7 @@ pub fn result_text(result: &HistoryResult) -> String {
     match result {
         HistoryResult::Command { rows: Some(rows) } => format!("영향받은 행 {}", count(*rows)),
         HistoryResult::Command { rows: None } => "완료".to_owned(),
+        HistoryResult::CommitRolledBack => "커밋하지 못하고 롤백됨".to_owned(),
         HistoryResult::Rows { rows, more: false } => format!("{}행", count(*rows)),
         HistoryResult::Rows { rows, more: true } => format!("{}행(더 있음)", count(*rows)),
         HistoryResult::Failed { message } => format!("실패: {message}"),
@@ -442,11 +455,15 @@ impl HistoryView {
         range
             .filter_map(|row| {
                 let entry = entries.get(*self.shown.get(row)?)?;
-                let failed = matches!(entry.result, HistoryResult::Failed { .. });
+                let failed = matches!(
+                    entry.result,
+                    HistoryResult::Failed { .. } | HistoryResult::CommitRolledBack
+                );
                 Some(
                     h_flex()
                         .id(("history-row", row))
                         .test_support()
+                        .w_full()
                         .h(px(ROW_HEIGHT))
                         .px_2()
                         .gap_3()
@@ -509,6 +526,7 @@ impl Render for HistoryView {
             }
         };
         let selected = self.selected_sql();
+        let masked = selected.as_deref().is_some_and(has_masked_value);
         let truncated = match &self.loaded {
             Loaded::Ready { entries, .. } => self
                 .selected
@@ -556,19 +574,29 @@ impl Render for HistoryView {
                     .child(list),
             )
             .child(
+                // 긴 SQL도 끝까지 볼 수 있게 스크롤한다.
                 div()
+                    .id("history-preview-box")
                     .h(px(110.))
                     .p_2()
                     .border_1()
                     .border_color(border)
                     .rounded_sm()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(
                         Label::new(selected.unwrap_or_default())
                             .id("history-preview")
                             .text_xs(),
                     ),
             )
+            .when(masked, |column| {
+                column.child(
+                    Label::new(MASKED_SQL_NOTE)
+                        .id("history-masked")
+                        .text_xs()
+                        .text_color(danger),
+                )
+            })
             .when(truncated, |column| {
                 column.child(
                     Label::new("길어서 앞부분만 남긴 기록이다")
@@ -584,7 +612,7 @@ impl Render for HistoryView {
 mod tests {
     use dadb_config::{HistoryEntry, HistoryResult};
 
-    use super::{HistoryFilter, Period, filter_history, first_line, result_text};
+    use super::{HistoryFilter, Period, filter_history, first_line, has_masked_value, result_text};
 
     fn entry(at_ms: i64, connection: &str, sql: &str) -> HistoryEntry {
         HistoryEntry {
@@ -630,6 +658,28 @@ mod tests {
         assert_eq!(filter_history(&entries, &korean), [3]);
     }
 
+    /// 목록은 보낸 시각 순서다. 오래 열어 둔 결과가 나중에 덧붙여져도 제자리에 보인다(최종 검토).
+    #[test]
+    fn list_is_ordered_by_sent_time() {
+        let entries = [
+            entry(1_000, "로컬 PG", "SELECT 1"),
+            entry(3_000, "로컬 PG", "SELECT 3"),
+            // 2초에 보내고 오래 열어 둔 결과.
+            entry(2_000, "로컬 PG", "SELECT * FROM big"),
+            entry(3_000, "로컬 PG", "SELECT 4"),
+        ];
+        assert_eq!(
+            filter_history(&entries, &HistoryFilter::default()),
+            [3, 1, 2, 0]
+        );
+    }
+
+    #[test]
+    fn masked_values_are_noticed() {
+        assert!(has_masked_value("ALTER ROLE r PASSWORD '***'"));
+        assert!(!has_masked_value("SELECT '*'"));
+    }
+
     #[test]
     fn periods() {
         let now = 1_765_000_000_000;
@@ -647,6 +697,10 @@ mod tests {
             "영향받은 행 1,234"
         );
         assert_eq!(result_text(&HistoryResult::Command { rows: None }), "완료");
+        assert_eq!(
+            result_text(&HistoryResult::CommitRolledBack),
+            "커밋하지 못하고 롤백됨"
+        );
         assert_eq!(
             result_text(&HistoryResult::Rows {
                 rows: 1_000,

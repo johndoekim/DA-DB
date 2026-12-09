@@ -46,6 +46,39 @@ fn postgres_connection_strings_mask_that_value_only() {
     );
 }
 
+/// 달러 따옴표 본문(DO 블록, 함수 본문)은 본문을 같은 규칙으로 가리고, 문자열 안의 SQL이 비밀번호 값을 넘기면 그
+/// 값을 통째로 가린다(최종 검토).
+#[test]
+fn nested_sql_passing_passwords_is_masked() {
+    let pg = |sql| masked(sql, SqlDialect::Postgres);
+    assert_eq!(
+        pg("DO $$ BEGIN CREATE ROLE app LOGIN PASSWORD 's3cr3t'; \
+            EXCEPTION WHEN duplicate_object THEN NULL; END $$"),
+        "DO $$ BEGIN CREATE ROLE app LOGIN PASSWORD '***'; \
+            EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+    );
+    assert_eq!(
+        pg(
+            "CREATE FUNCTION f() RETURNS void AS $body$ ALTER ROLE r PASSWORD 'x' $body$ LANGUAGE sql"
+        ),
+        "CREATE FUNCTION f() RETURNS void AS $body$ ALTER ROLE r PASSWORD '***' $body$ LANGUAGE sql"
+    );
+    assert_eq!(
+        pg("SELECT dblink_exec('c', 'ALTER ROLE r PASSWORD ''x''')"),
+        "SELECT dblink_exec('c', '***')"
+    );
+    assert_eq!(
+        masked(
+            "SELECT 'CREATE USER u IDENTIFIED BY \"x\"'",
+            SqlDialect::MySql
+        ),
+        "SELECT '***'"
+    );
+    // 본문에 비밀이 없으면 그대로다.
+    let plain = "DO $$ BEGIN RAISE NOTICE 'password'; END $$";
+    assert_eq!(pg(plain), plain);
+}
+
 #[test]
 fn values_without_secret_words_stay() {
     let pg = |sql: &'static str| {
@@ -98,6 +131,11 @@ fn sqlite_key_forms() {
         "ATTACH DATABASE '***' AS a KEY '***'"
     );
     assert_eq!(lite("PRAGMA table_info('t')"), "PRAGMA table_info('t')");
+    // SQLCipher 원시 키는 큰따옴표로 쓴다.
+    assert_eq!(
+        lite("PRAGMA key = \"x'2DD29CA851E7B56E'\""),
+        "PRAGMA key = '***'"
+    );
     // `key`는 SQLite에서 흔한 열 이름이라 PRAGMA·ATTACH 밖에서는 보지 않는다.
     assert_eq!(
         lite("SELECT value FROM settings WHERE key = 'x'"),
