@@ -13,6 +13,7 @@
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
 //! | `fake tricky` | 열 4개(`id`, `memo`, `amount`, `at`) 3행. 감싸야 하는 글자, 한글, NULL, `timestamptz`가 든다 |
+//! | `fake big` | 열 4개(`big_text`, `big_json`, `big_bytes`, `small`) 1행. 값 패널 한도(#66)를 조금 넘는 한 줄 글자, 한도 안의 한 줄 JSON, 한도를 조금 넘는 바이트열, 짧은 글자 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
@@ -49,6 +50,7 @@
 //! [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -59,7 +61,7 @@ use dadb_core::{
     Driver, Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind,
     ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
     TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, Value, begins_implicitly,
+    Transport, VIEW_LIMITS, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -711,7 +713,8 @@ impl FakeConnection {
                 rows_affected: Some(3),
                 outcome: CommandOutcome::Done,
             }),
-            "fake tricky" => Ok(Execution::Rows(Box::new(TrickyStream::new()))),
+            "fake tricky" => Ok(Execution::Rows(Box::new(OneChunkStream::tricky()))),
+            "fake big" => Ok(Execution::Rows(Box::new(OneChunkStream::big()))),
             "fake error" => Err(QueryError::Server(server_error(
                 "42601",
                 "syntax error at or near \"fake\"",
@@ -902,14 +905,15 @@ impl FakeStream {
     }
 }
 
-/// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
-struct TrickyStream {
+/// 묶음 하나로 끝나는 결과.
+struct OneChunkStream {
     columns: Arc<[ColumnInfo]>,
     chunk: Option<ResultChunk>,
 }
 
-impl TrickyStream {
-    fn new() -> Self {
+impl OneChunkStream {
+    /// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
+    fn tricky() -> Self {
         let at = TimestampTz::from_utc(
             Date::from_ymd(2026, 11, 21).expect("있는 날짜다"),
             Time::from_hms_micro(2, 2, 53, 0).expect("있는 시각이다"),
@@ -939,10 +943,44 @@ impl TrickyStream {
             chunk: Some(ResultChunk::new(4, values).expect("값 12개는 열 4개로 나누어떨어진다")),
         }
     }
+
+    /// `fake big`: 값 패널 한도(`VIEW_LIMITS`)를 조금 넘는 한 줄 글자, 한도 안의 한 줄 JSON(정리하면 여러 줄),
+    /// 한도를 조금 넘는 바이트열, 짧은 글자 1행.
+    fn big() -> Self {
+        let text = "lorem ipsum dolor ".repeat(VIEW_LIMITS.text_bytes / 18 + 10);
+        let mut json = String::from("[");
+        let mut id = 0;
+        while json.len() < VIEW_LIMITS.text_bytes - 100 {
+            id += 1;
+            if id > 1 {
+                json.push(',');
+            }
+            let _ = write!(json, r#"{{"id":{id},"name":"user{id}","tags":["a","b"]}}"#);
+        }
+        json.push(']');
+        let bytes: Box<[u8]> = (0..VIEW_LIMITS.bytes + 100)
+            .map(|ix| u8::try_from(ix % 256).unwrap_or(0))
+            .collect();
+        let values = vec![
+            Value::Text(text.into()),
+            Value::Json(json.into()),
+            Value::Bytes(bytes),
+            Value::Text("small".into()),
+        ];
+        Self {
+            columns: Arc::from([
+                ColumnInfo::new("big_text", "text", ColumnKind::Text),
+                ColumnInfo::new("big_json", "jsonb", ColumnKind::Json),
+                ColumnInfo::new("big_bytes", "bytea", ColumnKind::Bytes),
+                ColumnInfo::new("small", "text", ColumnKind::Text),
+            ]),
+            chunk: Some(ResultChunk::new(4, values).expect("값 4개는 열 4개로 나누어떨어진다")),
+        }
+    }
 }
 
 #[async_trait::async_trait]
-impl ResultStream for TrickyStream {
+impl ResultStream for OneChunkStream {
     fn columns(&self) -> &Arc<[ColumnInfo]> {
         &self.columns
     }

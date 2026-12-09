@@ -24,7 +24,7 @@
    같은 이름이 여럿이면 InvokePattern이 있고 켜진 요소를 먼저 고른다(패널 머리글 '연결'과 연결 버튼).
    요소가 5초 안에 나타나지 않으면 이름을 밝히고 실패한다. -File로는 배열 인자를 넘길 수 없어 '|'로도 나눈다('+ 새 연결|TLS').
    'key:'로 시작하는 단계는 누르지 않고 키를 보낸다. '+'로 이은 키를 차례로 누르고 거꾸로 뗀다('key:ctrl+enter',
-   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, up, down, left, right와 영문자·숫자 한 글자다.
+   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, up, down, left, right, f1~f12와 영문자·숫자 한 글자다.
    'wait:'로 시작하는 단계는 그 밀리초만큼 기다린다('wait:1500'). 메뉴가 늦게 채워지는 것을 기다릴 때 쓴다.
    'append:'로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다('append:files\shared.sql').
    다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
@@ -76,6 +76,7 @@ function Get-KeyCodes([string]$combo) {
   foreach ($name in ($combo.ToLowerInvariant() -split '\+')) {
     if ($virtualKeys.ContainsKey($name)) { [pscustomobject]@{ Code = [byte]$virtualKeys[$name]; Extended = $extendedKeys -contains $name } }
     elseif ($name -match '^[a-z0-9]$') { [pscustomobject]@{ Code = [byte][char]$name.ToUpperInvariant(); Extended = $false } }
+    elseif ($name -match '^f([1-9]|1[0-2])$') { [pscustomobject]@{ Code = [byte](0x6F + [int]$Matches[1]); Extended = $false } }
     else { throw "모르는 키 이름: $name ($combo)" }
   }
 }

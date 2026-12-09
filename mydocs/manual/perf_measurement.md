@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/perf_measurement.md
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 ---
 
 # 성능 측정
@@ -185,9 +185,9 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - 결과 파일의 `scenarios=`가 요청과 다르거나, 다시 읽은 우선순위·코어 마스크가 요청과 다른 회도 무효다.
   - 다른 프로세스 CPU나 창 비활성으로 무효가 된 회만 다시 잰다(유효한 회가 `-Runs`개가 되거나 시도가 그 2배가 될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나, 요청과 다른 조건처럼 다시 재도 같은 이유로 무효이면 더 재지 않는다. 느린 회를 골라 버리면 판정이 통과 쪽으로 치우치기 때문이다. PC가 잠겨도 멈춘다.
   - 유효한 회가 모자라면 "판정 불가"로 끝난다. 무효인 회가 있으면 그 회까지 합친 놓친 갱신도 보인다. S1·S2를 모두 돌리지 않았으면 "판정 안 함"으로 끝난다.
-  - 결과 파일의 `throttle=`·`sql=`이 요청과 다른 회도 무효다.
+  - 결과 파일의 `throttle=`·`sql=`·`panel=`이 요청과 다른 회도 무효다.
   - 판정 측정에서는 측정하는 동안(적재 직후부터 앱이 끝날 때까지) 다른 프로세스가 쓴 CPU가 150%(코어 1.5개)를 넘은 회도 무효다. 성능 카운터로 모든 프로세스(서비스 포함)를 보고, 측정 앱, 스크립트, Idle, System은 뺀다.
-  - 조사용 실행(`-Scenarios`에 S0이나 S1b를 넣거나, `-NoThrottle`이나 `-Sql`을 준 실행)은 판정하지 않는다. 못 잰 프레임이나 다른 프로세스 부하가 있어도 무효로 하지 않고 개수와 값만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
+  - 조사용 실행(`-Scenarios`에 S0이나 S1b를 넣거나, `-NoThrottle`, `-Sql`, `-ValuePanel`을 준 실행)은 판정하지 않는다. 못 잰 프레임이나 다른 프로세스 부하가 있어도 무효로 하지 않고 개수와 값만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
 - **조건**: PC 잠금 해제, 측정 창 활성(도는 동안 다른 창을 누르지 않는다), AC 전원. GPUI는 비활성 창이나 저전력 상태에서 프레임을 늦춘다. 한 회에 몇 분 걸린다.
   - 스크립트는 측정 창이 뜰 때(세 번까지)와 적재가 끝났을 때 Alt 키를 한 번 보내고 창을 앞으로 가져온다(#18). 뒤에서 띄운 프로세스는 Windows가 창을 앞으로 가져오지 못하게 막아(전경 잠금) 창이 처음부터 비활성으로 남았기 때문이다.
   - #18에서 이렇게 고친 뒤 창은 활성이었지만, S1 시작 0.45초 안에 못 잰 프레임 5개가 나왔다. Alt 키가 창을 메뉴 상태로 만든 여파로 보지만 확인하지 않았다. #30에서 스크롤을 잴 때 적재 뒤의 Alt 키를 빼고 비교한다.
@@ -201,12 +201,13 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - `-Affinity`: 측정 프로세스 코어 마스크(예 `0xF`). 비우면 바꾸지 않는다.
   - `-NoThrottle`(조사용): 측정 프로세스와 UI 스레드의 실행 속도 전원 제한(EcoQoS)을 끈다. 앱에는 `DADB_SCROLL_PROBE_THROTTLE=off`로 넘긴다.
   - `-Sql`(조사용): 측정 쿼리를 바꾼다. 앱에는 `DADB_SCROLL_PROBE_SQL`로 넘긴다. 비우면 `scroll_probe.rs`의 `SCROLL_SQL`이다.
+  - `-ValuePanel value|record`(조사용, #66): 결과를 다 받은 뒤 첫 셀을 고르고 값 패널을 `값` 탭이나 `행` 탭으로 연 채 잰다. 앱에는 `DADB_SCROLL_PROBE_PANEL`로 넘긴다. 패널이 오른쪽 360 px를 차지해 표에 보이는 열이 줄어든다. 측정용 빌드는 매 프레임 `Window::refresh`로 다음 프레임을 부르는데, 이것이 모든 뷰의 캐시를 무시한다. 그래서 캐시한 패널도 매 프레임 다시 그리고, 잰 값은 실제 앱보다 나쁜 최악값이다(실제 앱에서 표를 스크롤해도 패널을 다시 그리지 않는 것은 화면 테스트가 본다). 뷰 기록(`V` 줄)에서 캐시한 뷰를 다시 그린 시간은 `request_layout`이 아니라 `prepaint`에 든다.
 - **결과 파일 보관**: `target/measure/scroll-<창>-<시각>-<회>.txt`
 - **결과 파일 형식 v4** (앱과 스크립트의 약속. v2·v3 줄은 앞 7칸·10칸이 같다)
 
   ```
   loaded <적재에 걸린 ms>
-  # frame-probe v4 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> anchor_unix_ms=<ms|->
+  # frame-probe v4 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> panel=<value|record|-> anchor_unix_ms=<ms|->
   <시나리오>	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>	<cpu_us|->	<faults|->	<at_us>	<processor|->
   ...
   # view <id> <뷰 타입 이름>
@@ -224,11 +225,12 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - `processor`: 그 프레임 draw 직전 표본 때 UI 스레드가 돌던 논리 프로세서 번호(`GetCurrentProcessorNumber`)
   - `throttle=`: 앱이 시작할 때 다시 읽은 실행 속도 전원 제한 상태. `default`(운영체제에 맡김), `off`, `on`. 읽지 못하면 `-`
   - `sql=`: 측정 쿼리가 `SCROLL_SQL`이면 `default`, 바꿨으면 `custom`
+  - `panel=`: 값 패널을 연 탭(`value`, `record`). 열지 않았으면 `-`. #66 이전 빌드의 파일에는 없고, 스크립트는 `-`로 본다
   - `anchor_unix_ms`: 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록(`typeperf`)과 맞출 때 쓴다.
   - `V` 줄: GPUI 프로파일러가 0.5 ms 넘게 걸렸다고 기록한 뷰 한 단계의 자기 시간. 프레임 번호는 그 시나리오의 기록 줄 순서(0부터)다. 뷰 이름은 `# view` 줄에 처음 나올 때 한 번 쓴다.
   - `journal_lost`: 프로파일러 저널에서 읽기 전에 덮어써진 항목 수. 0이 아니면 뷰 기록이 빠졌을 수 있다.
   - `# condition`·`# background` 줄은 앱이 끝난 뒤 스크립트가 붙인다. `other_cpu_pct`는 측정하는 동안 다른 프로세스가 쓴 CPU 평균이다(코어 하나 = 100).
-- **분석**: `pwsh scripts/analyze_scroll.ps1 -Path <결과 파일, 쉼표나 와일드카드>`. 튄 프레임(작업 시간 > 중앙값 + 5 ms)을 뽑아 CPU 비율, 페이지 폴트, 가장 긴 뷰와 함께 보이고, 조건 × 시나리오별로 요약한다. 못 잰 프레임은 튄 프레임으로 세고 "모름"으로 분류한다. `CPU>경과`는 CPU 시간이 다음 프레임까지의 경과 시간을 넘는 프레임 수로, 사이클 보정이 맞는지 본다(0.1% 이하여야 한다). `-PCores 0-7`처럼 P코어 번호를 주면 튀지 않은 프레임과 튄 프레임 가운데 E코어에서 돈 비율을 보인다. v4 파일은 `throttle=`·`sql=`도 조건으로 묶는다.
+- **분석**: `pwsh scripts/analyze_scroll.ps1 -Path <결과 파일, 쉼표나 와일드카드>`. 튄 프레임(작업 시간 > 중앙값 + 5 ms)을 뽑아 CPU 비율, 페이지 폴트, 가장 긴 뷰와 함께 보이고, 조건 × 시나리오별로 요약한다. 못 잰 프레임은 튄 프레임으로 세고 "모름"으로 분류한다. `CPU>경과`는 CPU 시간이 다음 프레임까지의 경과 시간을 넘는 프레임 수로, 사이클 보정이 맞는지 본다(0.1% 이하여야 한다). `-PCores 0-7`처럼 P코어 번호를 주면 튀지 않은 프레임과 튄 프레임 가운데 E코어에서 돈 비율을 보인다. v4 파일은 `throttle=`·`sql=`·`panel=`도 조건으로 묶는다.
 - **해석**(#17에서 정함)
   - CPU 비율(`cpu_us / work_us`)이 0.7 미만인 튄 프레임은 "실행 못 함"이다. UI 스레드가 그 프레임 동안 돌지 못했다(다른 스레드에 밀림, 기다림).
   - 0.9 이상은 "계산"이다. UI 스레드가 돌고 있었는데 오래 걸렸다. 일이 많았는지 같은 일이 느리게 돌았는지(클럭, 다른 프로세스와 자원 다툼)는 가르지 못한다. S0(같은 화면 다시 그리기)에서 단계별 시간이 함께 늘었는지, 프로세서 번호(`-PCores`), 1초 간격 시스템 기록으로 가른다.

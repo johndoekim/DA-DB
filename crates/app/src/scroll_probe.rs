@@ -22,6 +22,7 @@ use crate::probe_file::create_new;
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
 use crate::thread_usage::{self, PowerThrottling, UsageSample};
+use crate::value_panel::{PanelTab, ValuePanelState};
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const SCROLL_PROBE_ENV: &str = "DADB_SCROLL_PROBE";
@@ -46,6 +47,9 @@ pub const SCROLL_PROBE_SCENARIOS_ENV: &str = "DADB_SCROLL_PROBE_SCENARIOS";
 pub const SCROLL_PROBE_SQL_ENV: &str = "DADB_SCROLL_PROBE_SQL";
 /// 실행 속도 전원 제한을 끄는 환경변수 이름(조사용). 값이 `off`일 때만 끈다.
 pub const SCROLL_PROBE_THROTTLE_ENV: &str = "DADB_SCROLL_PROBE_THROTTLE";
+/// 값 패널을 연 채 재는 환경변수 이름(조사용, #66). `value`는 `값` 탭, `record`는 `행` 탭이다. 결과를 다 받은 뒤 첫
+/// 셀을 고르고 연다.
+pub const SCROLL_PROBE_PANEL_ENV: &str = "DADB_SCROLL_PROBE_PANEL";
 
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
@@ -144,6 +148,24 @@ pub fn throttling_request(value: Option<&OsStr>) -> ThrottlingRequest {
     }
 }
 
+/// 값 패널을 열 탭. 값이 정확히 `value`나 `record`일 때만 연다.
+pub fn probe_panel(value: Option<&OsStr>) -> Option<PanelTab> {
+    match value.and_then(OsStr::to_str) {
+        Some("value") => Some(PanelTab::Value),
+        Some("record") => Some(PanelTab::Record),
+        _ => None,
+    }
+}
+
+/// 결과 파일 머리 줄의 `panel=` 값.
+fn panel_label(panel: Option<PanelTab>) -> &'static str {
+    match panel {
+        Some(PanelTab::Value) => "value",
+        Some(PanelTab::Record) => "record",
+        None => "-",
+    }
+}
+
 /// 스크롤 측정 설정. `main.rs`가 환경변수로 만든다.
 pub struct ScrollProbe {
     /// 결과 파일 경로.
@@ -156,6 +178,8 @@ pub struct ScrollProbe {
     pub sql: String,
     /// 전원 제한 요청.
     pub throttling: ThrottlingRequest,
+    /// 결과를 다 받은 뒤 값 패널을 열 탭. `None`이면 열지 않는다.
+    pub panel: Option<PanelTab>,
 }
 
 /// 시나리오대로 다음 프레임에 맨 위에 둘 행을 정한다.
@@ -450,6 +474,7 @@ pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Wind
             "custom"
         },
         throttle,
+        panel: probe.panel,
         anchor_unix_ms: None,
         results,
         window_id: window.window_handle().window_id(),
@@ -506,6 +531,8 @@ struct Runner {
     sql: &'static str,
     /// 다시 읽은 전원 제한 상태(`프로세스/UI 스레드`). 읽지 못하면 `-`.
     throttle: String,
+    /// 결과를 다 받은 뒤 값 패널을 열 탭.
+    panel: Option<PanelTab>,
     /// 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록과 맞출 때 쓴다.
     anchor_unix_ms: Option<u128>,
     results: Entity<ResultPanel>,
@@ -641,10 +668,16 @@ impl Runner {
         }
     }
 
-    /// 결과를 다 받았으면 "loaded" 줄을 쓰고 잠깐 기다린다(이때 스크립트가 메모리를 읽는다).
-    fn loading(&mut self, window: &Window, cx: &App) -> Phase {
+    /// 결과를 다 받았으면 "loaded" 줄을 쓰고 잠깐 기다린다(이때 스크립트가 메모리를 읽는다). 값 패널을 열라고
+    /// 했으면 첫 셀을 고르고 연다. 기다리는 동안 패널이 값을 채운다.
+    fn loading(&mut self, window: &Window, cx: &mut App) -> Phase {
         if !matches!(self.results.read(cx).state(cx), QueryState::Done { .. }) {
             return Phase::Loading;
+        }
+        if let Some(tab) = self.panel {
+            let table = self.results.read(cx).table().clone();
+            table.update(cx, |table, cx| table.set_selected_cell(0, 0, cx));
+            ValuePanelState::show(tab, cx);
         }
         self.record_window(window);
         let loaded_ms = self.started.elapsed().as_millis();
@@ -766,7 +799,8 @@ impl Runner {
         let header = format!(
             "# frame-probe v4 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
              scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
-             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} anchor_unix_ms={anchor_unix_ms}",
+             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} \
+             anchor_unix_ms={anchor_unix_ms}",
             self.actual_window,
             self.active,
             self.results.read(cx).row_count(cx),
@@ -774,7 +808,8 @@ impl Runner {
             rate(self.cycles_per_us_end),
             self.journal_lost,
             self.throttle,
-            self.sql
+            self.sql,
+            panel_label(self.panel)
         );
         // 처음 만든 결과 파일에 이어 쓴다. 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
         if let Some(file) = self.file.as_mut() {
@@ -800,10 +835,12 @@ mod tests {
 
     use super::{
         FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan,
-        ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views, probe_sql,
-        records_from_events, scenarios, throttling_request, views_of_frames, window_size,
+        ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views, panel_label,
+        probe_panel, probe_sql, records_from_events, scenarios, throttling_request,
+        views_of_frames, window_size,
     };
     use crate::thread_usage::UsageSample;
+    use crate::value_panel::PanelTab;
 
     const WINDOW: u64 = 7;
 
@@ -1209,5 +1246,23 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn probe_panel_opens_only_known_tab() {
+        assert_eq!(
+            probe_panel(Some(OsStr::new("value"))),
+            Some(PanelTab::Value)
+        );
+        assert_eq!(
+            probe_panel(Some(OsStr::new("record"))),
+            Some(PanelTab::Record)
+        );
+        for value in [None, Some(""), Some("Value"), Some("x")] {
+            assert_eq!(probe_panel(value.map(OsStr::new)), None, "{value:?}");
+        }
+        assert_eq!(panel_label(None), "-");
+        assert_eq!(panel_label(Some(PanelTab::Value)), "value");
+        assert_eq!(panel_label(Some(PanelTab::Record)), "record");
     }
 }
