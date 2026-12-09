@@ -1805,6 +1805,7 @@ dependencies = [
  "dirs 6.0.0",
  "keyring-core",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",

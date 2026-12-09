@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 mod file;
+mod history;
 mod keychain;
 mod known_hosts;
 mod profile;
@@ -15,6 +16,12 @@ mod workspace;
 pub use file::{
     CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
     parse_connections, render_connections, save_connections,
+};
+pub use history::{
+    HISTORY_DIR, HISTORY_FILE, HISTORY_SETTINGS_FILE, HISTORY_VERSION, HistoryEntry, HistoryLog,
+    HistoryResult, HistorySettings, KEEP_HISTORY_ENTRIES, LoadedHistorySettings, MAX_HISTORY_BYTES,
+    MAX_HISTORY_ENTRIES, MAX_SQL_BYTES, read_history, read_history_settings,
+    write_history_settings,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::InjectedFailure;
