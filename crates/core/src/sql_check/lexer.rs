@@ -66,6 +66,17 @@ pub(crate) struct Lexed {
     pub tokens: Vec<Token>,
     /// 주석의 바이트 범위. 줄 주석은 줄바꿈을 넣지 않고, 닫히지 않은 블록 주석은 입력 끝까지다.
     pub comments: Vec<Range<usize>>,
+    /// 마지막 주석이 닫히지 않은 블록 주석이다(입력 끝까지). PostgreSQL 방언은 블록 주석이 중첩되어 `*/`로 끝나도 닫히지
+    /// 않았을 수 있다(`/* a /* b */`, #65 25-9).
+    pub open_comment: bool,
+}
+
+/// 중첩이 없는 방언(MySQL, SQLite)에서 마지막 주석이 닫히지 않은 블록 주석인지.
+fn last_flat_comment_open(sql: &[u8], comments: &[Range<usize>]) -> bool {
+    comments.last().is_some_and(|comment| {
+        let text = &sql[comment.clone()];
+        text.starts_with(b"/*") && !(text.len() >= 4 && text.ends_with(b"*/"))
+    })
 }
 
 /// SQL을 토큰으로 나누고 주석 범위도 남긴다.
@@ -98,6 +109,7 @@ impl Lexer<'_> {
     fn run(mut self) -> Lexed {
         let mut tokens = Vec::new();
         let mut comments = Vec::new();
+        let mut open_comment = false;
         while let Some(&byte) = self.sql.get(self.pos) {
             let start = self.pos;
             let kind = match byte {
@@ -111,7 +123,8 @@ impl Lexer<'_> {
                     continue;
                 }
                 b'/' if self.peek(1) == Some(b'*') => {
-                    self.skip_block_comment();
+                    // 닫히지 않은 블록 주석은 입력 끝까지라 늘 마지막 주석이다.
+                    open_comment = !self.skip_block_comment();
                     comments.push(start..self.pos);
                     continue;
                 }
@@ -140,7 +153,11 @@ impl Lexer<'_> {
                 span: start..self.pos,
             });
         }
-        Lexed { tokens, comments }
+        Lexed {
+            tokens,
+            comments,
+            open_comment,
+        }
     }
 
     fn peek(&self, ahead: usize) -> Option<u8> {
@@ -163,8 +180,8 @@ impl Lexer<'_> {
         self.skip_while(|b| b != b'\n' && b != b'\r');
     }
 
-    /// PostgreSQL 블록 주석은 중첩된다.
-    fn skip_block_comment(&mut self) {
+    /// PostgreSQL 블록 주석은 중첩된다. 닫혔으면 `true`다.
+    fn skip_block_comment(&mut self) -> bool {
         self.pos += 2;
         let mut depth = 1_usize;
         while depth > 0 && self.pos < self.sql.len() {
@@ -181,6 +198,7 @@ impl Lexer<'_> {
             }
         }
         self.pos = self.pos.min(self.sql.len());
+        depth == 0
     }
 
     /// `body_start`부터 닫는 `'`까지. `''`는 따옴표 하나다. `escapes`면 `\` 다음 글자를 건너뛴다(`E'…'`).
@@ -270,6 +288,20 @@ mod tests {
             TokenKind::Dot => ".",
             TokenKind::Other => "other",
             TokenKind::ExecutableComment => "exec",
+        }
+    }
+
+    /// 마지막 블록 주석이 닫혔는지. 중첩은 PostgreSQL 방언에만 있다(#65 25-9).
+    #[test]
+    fn open_block_comment_is_reported() {
+        let open = |sql: &str, dialect| lex(sql, dialect).open_comment;
+        assert!(open("SELECT 1 /* a /* b */", SqlDialect::Postgres));
+        assert!(!open("SELECT 1 /* a /* b */ */", SqlDialect::Postgres));
+        assert!(!open("SELECT 1 -- x", SqlDialect::Postgres));
+        for dialect in [SqlDialect::MySql, SqlDialect::Sqlite] {
+            assert!(!open("SELECT 1 /* a /* b */", dialect), "{dialect:?}");
+            assert!(open("SELECT 1 /* a", dialect), "{dialect:?}");
+            assert!(open("SELECT 1 /*/", dialect), "{dialect:?}");
         }
     }
 

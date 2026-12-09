@@ -416,3 +416,116 @@ fn sqlite_names_ignore_ascii_case() {
     assert!(same_name("users", "Users", SqlDialect::Sqlite));
     assert!(!same_name("주문", "주문2", SqlDialect::Sqlite));
 }
+
+// ---- #65 맥락 판정 고치기
+
+/// 25-3: 함수 괄호 안의 `FROM`, `IS [NOT] DISTINCT FROM`, `FOR [NO KEY] UPDATE`, `DO UPDATE`, `ON UPDATE`는 관계
+/// 자리가 아니다.
+#[test]
+fn from_and_update_outside_relation_clauses() {
+    for marked in [
+        "SELECT extract(year FROM |",
+        "SELECT extract(year FROM c|",
+        "SELECT trim(both 'x' FROM |",
+        "SELECT substring(s FROM |",
+        "SELECT overlay(s PLACING 'x' FROM n|",
+        "SELECT * FROM t WHERE a IS DISTINCT FROM |",
+        "SELECT * FROM t WHERE a IS NOT DISTINCT FROM b|",
+        "SELECT * FROM t FOR UPDATE |",
+        "SELECT * FROM t FOR NO KEY UPDATE |",
+        "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE |",
+        "CREATE TABLE t (u int REFERENCES u (id) ON UPDATE |",
+    ] {
+        assert_eq!(place(marked), Place::General, "{marked}");
+    }
+    // `FROM` 목록의 쉼표로 읽지 않는다.
+    assert_eq!(place("SELECT extract(year FROM ts), |"), Place::General);
+}
+
+/// 함수 괄호 규칙이 서브쿼리와 조인 괄호의 관계 자리를 깨뜨리지 않는다.
+#[test]
+fn subquery_and_join_parens_keep_relation_places() {
+    use RelationPlace::{Plain, WithAlias};
+    for (marked, expected) in [
+        ("SELECT * FROM (SELECT * FROM |", WithAlias),
+        ("SELECT (SELECT max(a) FROM |", WithAlias),
+        ("SELECT * FROM t WHERE x IN (SELECT y FROM |", WithAlias),
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM a, |",
+            WithAlias,
+        ),
+        ("SELECT ARRAY(SELECT x FROM |", WithAlias),
+        ("WITH c AS (SELECT 1 FROM |", WithAlias),
+        ("WITH c AS (DELETE FROM |", WithAlias),
+        ("DELETE FROM |", WithAlias),
+        ("SELECT * FROM a JOIN (b JOIN |", WithAlias),
+        ("UPDATE t SET a = 1 FROM |", WithAlias),
+        ("UPDATE |", Plain),
+        ("WITH c AS (SELECT 1) UPDATE |", Plain),
+        ("SELECT a FROM t, |", WithAlias),
+    ] {
+        assert_eq!(place(marked), Place::Relation(expected), "{marked}");
+    }
+    assert_eq!(
+        site("SELECT extract(year FROM ts) FROM orders o WHERE |").relations,
+        [rel(None, "orders", Some("o"))]
+    );
+}
+
+/// 25-2: `DISTINCT ON (…)`의 `ON`은 절을 바꾸지 않는다. 그 뒤의 쉼표는 `SELECT` 목록이다.
+#[test]
+fn distinct_on_stays_in_select_list() {
+    assert_eq!(
+        place("SELECT DISTINCT ON (u.id) u.name, u.| FROM users u"),
+        member(&["u"], None)
+    );
+    assert_eq!(place("SELECT DISTINCT ON (a) a, |"), Place::General);
+    assert_eq!(
+        site("SELECT DISTINCT ON (u.id) u.name FROM users u WHERE |").relations,
+        [rel(None, "users", Some("u"))]
+    );
+}
+
+/// 25-9: PostgreSQL 블록 주석은 중첩된다. 안쪽만 닫힌 주석 끝은 아직 주석 안이다. MySQL·SQLite는 중첩이 없다.
+#[test]
+fn unclosed_nested_comment_is_inside() {
+    assert_eq!(place("SELECT 1 /* a /* b */|"), Place::Nothing);
+    assert_eq!(place("SELECT 1 /* a /* b */ */|"), Place::General);
+    assert_eq!(my_site("SELECT 1 /* a /* b */|").place, Place::General);
+    assert_eq!(lite_site("SELECT 1 /* a /* b */|").place, Place::General);
+    assert_eq!(my_site("SELECT 1 /* a |").place, Place::Nothing);
+}
+
+/// 25-10: `SELECT` 목록의 `AS` 뒤는 열 별칭 자리다. `CAST(… AS 타입)`과 `WITH c AS`는 아니다.
+#[test]
+fn column_alias_slots() {
+    for marked in [
+        "SELECT 1 AS x|",
+        "SELECT a AS |",
+        "SELECT a, count(*) AS n|",
+        "SELECT CASE WHEN a THEN 1 END AS k|",
+        "SELECT * FROM t WHERE x IN (SELECT a AS b|",
+        "INSERT INTO t VALUES (1) RETURNING id AS n|",
+    ] {
+        assert_eq!(place(marked), Place::ColumnAlias, "{marked}");
+    }
+    for marked in [
+        "SELECT CAST(a AS |",
+        "SELECT CAST(a AS in|",
+        "WITH c AS |",
+        "CREATE TABLE t AS |",
+        "SELECT a AS x FROM t AS |",
+    ] {
+        assert_ne!(place(marked), Place::ColumnAlias, "{marked}");
+    }
+}
+
+/// 25-6: 별칭은 글자로 시작하는 낱말에서만 만든다. 숫자로 시작하는 별칭은 따옴표 없이는 식별자가 아니다.
+#[test]
+fn alias_starts_with_a_letter() {
+    let pg = SqlDialect::Postgres;
+    assert_eq!(suggest_alias("2024_sales", &[], pg), "s");
+    assert_eq!(suggest_alias("2024", &[], pg), "t");
+    assert_eq!(suggest_alias("sales_2024", &[], pg), "s");
+    assert_eq!(suggest_alias("q1_2024_report", &[], pg), "qr");
+}

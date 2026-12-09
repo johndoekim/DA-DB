@@ -102,9 +102,9 @@ pub fn suggest(
     let typed = site.typed.clone();
     let member = matches!(site.place, Place::Member { .. });
     // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
-    // 별칭을 치는 자리(`FROM users u`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 후보를 넣는다.
-    let quiet = trigger == Trigger::Typed
-        && ((typed.is_empty() && !member) || site.place == Place::RelationAlias);
+    // 별칭을 치는 자리(`FROM users u`, `SELECT 1 AS x`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 후보를 넣는다.
+    let alias = matches!(site.place, Place::RelationAlias | Place::ColumnAlias);
+    let quiet = trigger == Trigger::Typed && ((typed.is_empty() && !member) || alias);
     if site.place == Place::Nothing || quiet {
         return Suggestions {
             typed,
@@ -117,7 +117,7 @@ pub fn suggest(
         names_at(&site, tree, dialect, &mut missing)
     });
     let wants_keywords = match site.place {
-        Place::General | Place::RelationAlias => true,
+        Place::General | Place::RelationAlias | Place::ColumnAlias => true,
         Place::Relation(_) => names.is_none(),
         Place::Nothing | Place::Member { .. } => false,
     };
@@ -291,7 +291,7 @@ fn names_at<'a>(
             path,
             relation: None,
         } => member_names(site, tree, path, dialect, missing, &mut out),
-        Place::General | Place::RelationAlias => {
+        Place::General | Place::RelationAlias | Place::ColumnAlias => {
             statement_names(site, tree, dialect, missing, &mut out);
         }
     }
@@ -1069,6 +1069,23 @@ mod tests {
         let found = named(&fixture(), "SELECT * FROM users u|", Trigger::Invoked);
         assert!(labels(&found).contains(&"users"));
         assert!(labels(&found).contains(&"UNION"));
+    }
+
+    /// 열 별칭 자리(`SELECT 1 AS x`)도 저절로 띄우지 않는다. 별칭 뒤의 Enter가 키워드를 넣지 않게 한다(#65 25-10).
+    #[test]
+    fn column_alias_slot_opens_only_on_request() {
+        let found = named(&fixture(), "SELECT 1 AS f|", Trigger::Typed);
+        assert!(
+            found.items.is_empty(),
+            "열 별칭을 칠 때는 저절로 띄우지 않는다"
+        );
+        let found = named(&fixture(), "SELECT 1 AS f|", Trigger::Invoked);
+        assert!(labels(&found).contains(&"FROM"));
+        let found = named(&fixture(), "SELECT CAST(1 AS inte|", Trigger::Typed);
+        assert!(
+            labels(&found).contains(&"INTEGER"),
+            "타입 자리는 그대로 띄운다"
+        );
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub enum Place {
     /// Enter가 후보를 넣는다(`FROM users u` + Enter → `users users`). 요청할 때(Ctrl+Space)만 [`Place::General`]처럼
     /// 후보를 낸다.
     RelationAlias,
+    /// `SELECT`·`RETURNING` 목록의 `AS` 뒤(열 별칭 자리). [`Place::RelationAlias`]처럼 글자를 칠 때 저절로 띄우지
+    /// 않는다(`SELECT 1 AS x` + Enter가 키워드를 넣지 않게, #65 25-10). 요청할 때만 [`Place::General`]처럼 후보를 낸다.
+    /// `CAST(… AS 타입)`과 `WITH c AS`는 아니다.
+    ColumnAlias,
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
 }
@@ -77,7 +81,8 @@ pub fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> Complet
 }
 
 /// 관계에 붙일 별칭. 이름을 `_`로 나눈 낱말마다 첫 글자를 소문자로 잇는다(`order_items` → `oi`). 영문이 아닌
-/// 글자는 그대로 쓰고, 비면 `t`다.
+/// 글자는 그대로 쓰고, 글자(한글 포함)로 시작하지 않는 낱말(`2024`)은 건너뛴다. 숫자로 시작하는 별칭은 따옴표 없이는
+/// 식별자가 아니기 때문이다(#65 25-6). 비면 `t`다.
 ///
 /// `taken`(대소문자 무시)이나 예약어와 겹치면 `2`부터 번호를 붙여 처음 비는 것을 쓴다(`o2`). `taken`에는 문장의
 /// 별칭과 관계 이름을 넣는다.
@@ -86,6 +91,7 @@ pub fn suggest_alias(relation: &str, taken: &[&str], dialect: SqlDialect) -> Str
     let mut base: String = relation
         .split('_')
         .filter_map(|part| part.chars().next())
+        .filter(|first| first.is_alphabetic())
         .flat_map(char::to_lowercase)
         .collect();
     if base.is_empty() {
