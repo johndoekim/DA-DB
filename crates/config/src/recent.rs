@@ -57,8 +57,10 @@ impl RecentFiles {
     }
 }
 
-/// 같은 파일을 가리키는 경로인지. Windows는 대소문자를 가리지 않는다(ASCII).
-fn same_path(a: &Path, b: &Path) -> bool {
+/// 같은 파일을 가리키는 경로인지. Windows는 대소문자를 가리지 않는다(ASCII). 앱이 이미 열린 파일을 찾을 때도
+/// 같은 판정을 쓴다(최근 목록과 열린 탭이 어긋나지 않게).
+#[must_use]
+pub fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
     } else {

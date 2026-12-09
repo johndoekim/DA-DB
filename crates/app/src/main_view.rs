@@ -2559,6 +2559,10 @@ fn short_folder(folder: &Path, max: usize) -> String {
         budget = budget.saturating_sub(len);
         tail.push(*part);
     }
+    // 뺀 폴더가 없으면(앞 마디 뒤 긴 폴더 하나) 줄이지 않는다.
+    if tail.len() == rest.len() {
+        return full;
+    }
     tail.reverse();
     format!("{head}{sep}…{sep}{}", tail.join(&sep.to_string()))
 }
@@ -2676,12 +2680,14 @@ mod recent_label_tests {
         );
     }
 
-    /// 마지막 폴더는 한도보다 길어도 둔다.
+    /// 마지막 폴더는 한도보다 길어도 둔다. 뺀 폴더가 없으면 `…`를 넣지 않는다.
     #[test]
     fn last_folder_is_kept_even_if_long() {
         let last = "x".repeat(50);
         let path = folder(&["/", "a", "b", &last]);
         assert_eq!(short_folder(&path, 20), format!("{S}…{S}{last}"));
+        let alone = folder(&["/", &last]);
+        assert_eq!(short_folder(&alone, 20), alone.display().to_string());
     }
 }
 

@@ -10,7 +10,7 @@
 //!
 //! 쓸 때는 같은 폴더의 임시 파일에 다 쓴 뒤 바꾼다. Windows에서 있던 파일은 `ReplaceFileW`로 바꿔 그 파일의
 //! 접근 권한, 대체 스트림, 특성을 지킨다. 심볼릭 링크는 가리키는 파일을 바꾼다.
-//! 이 함수들은 막힐 수 있으므로 `dadb-io` 스레드에서 부른다.
+//! 이 함수들은 막힐 수 있으므로 사용자 파일 스레드(`dadb-files`)에서 부른다.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -104,7 +104,7 @@ impl FileStamp {
     }
 }
 
-/// `path`의 지금 수정 시각과 크기. 막힐 수 있으므로 `dadb-io` 스레드에서 부른다.
+/// `path`의 지금 수정 시각과 크기. 막힐 수 있으므로 `dadb-files` 스레드에서 부른다.
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     fs::metadata(path).map(|meta| FileStamp::of(&meta))
 }
@@ -146,7 +146,8 @@ impl fmt::Display for EncodeError {
         match self {
             Self::Unmappable { encoding, ch } => write!(
                 f,
-                "{}로 쓸 수 없는 글자('{ch}')가 있다. 그 글자를 지우거나 다른 파일에 저장한다",
+                "{}로 쓸 수 없는 글자('{ch}')가 있다. 다른 이름으로 저장해도 같은 인코딩이다. 그 글자를 \
+                 지우거나, 글을 새 탭에 붙여 넣어 UTF-8로 저장한다",
                 encoding.shown().unwrap_or("UTF-8")
             ),
         }
@@ -311,8 +312,13 @@ pub fn read_sql_file(path: &Path, limit: u64) -> Result<SqlText, OpenError> {
 
 /// `path`에 글을 쓴다. 같은 폴더의 임시 파일(`{이름}.{pid}.tmp`)에 다 쓴 뒤 바꾸므로, 쓰다가 실패하거나 앱이
 /// 죽어도 이전 파일이 남는다. `path`가 심볼릭 링크면 링크는 두고 가리키는 파일을 바꾼다. 쓴 뒤의 수정 시각과
-/// 크기를 돌려준다(우리가 쓴 것을 다른 프로그램의 변경으로 보지 않게, #81).
-pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result<FileStamp> {
+/// 크기를 돌려준다(우리가 쓴 것을 다른 프로그램의 변경으로 보지 않게, #81). 다 쓴 뒤 그 값을 읽지 못해도 저장은
+/// 된 것이라 에러가 아니고 값만 없다.
+pub fn write_sql_file(
+    path: &Path,
+    text: &str,
+    format: FileFormat,
+) -> io::Result<Option<FileStamp>> {
     let target = resolve_link(path)?;
     let name = target
         .file_name()
@@ -326,7 +332,7 @@ pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result
     if result.is_err() && target.exists() {
         let _ = fs::remove_file(&temp);
     }
-    result.and_then(|()| file_stamp(&target))
+    result.map(|()| file_stamp(&target).ok())
 }
 
 /// 심볼릭 링크면 가리키는 파일의 경로, 아니면(없는 파일 포함) 그대로다.
@@ -465,6 +471,18 @@ mod tests {
             assert_eq!(sql.format.line_ending, LineEnding::Crlf);
             assert_eq!(encode(&sql.text, sql.format).unwrap(), bytes);
         }
+    }
+
+    /// UTF-16 BOM 뒤가 홀수 바이트이거나 짝 없는 서로게이트가 있으면 열지 않는다(깨진 글을 열어 저장하지 않게).
+    #[test]
+    fn broken_utf16_is_refused() {
+        let odd = [0xFF, 0xFE, b'S', 0x00, b'E'];
+        assert!(matches!(decode(&odd), Err(OpenError::UnknownEncoding)));
+        let lone_surrogate = [0xFF, 0xFE, 0x00, 0xD8, b'S', 0x00];
+        assert!(matches!(
+            decode(&lone_surrogate),
+            Err(OpenError::UnknownEncoding)
+        ));
     }
 
     /// CP949 파일은 CP949로 되돌린다. 쓸 수 없는 글자가 있으면 쓰지 않는다.

@@ -36,13 +36,15 @@ pub struct TabFile {
     pub stamp: Option<FileStamp>,
 }
 
-/// 다른 프로그램이 파일을 바꿨는데 고친 내용이 있어 다시 읽지 않은 탭인지(#81).
+/// 다른 프로그램이 탭의 파일을 바꾸거나 지웠다고 알린 상태(#81).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExternalChange {
     #[default]
     None,
-    /// 다시 읽기를 기다린다. 에디터 위 줄에 `다시 읽기` 단추를 보인다.
+    /// 고친 내용이 있어 다시 읽지 않았다. 에디터 위 줄에 `다시 읽기` 단추를 보인다.
     Waiting,
+    /// 파일이 없어졌다고 알렸다. 볼 때마다 되풀이하지 않는다. 파일이 돌아오면 다시 비교한다.
+    Missing,
 }
 
 /// 탭의 글.

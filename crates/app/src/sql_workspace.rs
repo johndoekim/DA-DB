@@ -8,7 +8,7 @@
 //! 있다가 처음 고를 때 에디터와 결과 패널을 만든다. 사용자가 고른 SQL 파일 열기·저장도 여기서 한다. 사용자
 //! 파일은 네트워크 드라이브처럼 막힐 수 있어 작업 공간·연결 목록·키체인과 다른 스레드에서 읽고 쓴다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use dadb_config::{
     LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles, SavedTab, SavedWorkspace,
     TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace,
-    lock_workspace, read_recent_files, save_workspace, write_recent_files,
+    lock_workspace, read_recent_files, same_path, save_workspace, write_recent_files,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -234,6 +234,12 @@ pub struct SqlWorkspace {
     /// 최근 연 파일(#81). 되살리기 일에서 읽고 열기·저장 때 고친다.
     recent: RecentFiles,
     recent_writes: RecentWrites,
+    /// 파일 스레드에서 다른 프로그램의 변경을 보는 중인 탭(#81). 한 탭에 하나만 보낸다. 막힌 네트워크 경로가
+    /// 창을 오갈 때마다 쌓여 사용자의 열기·저장을 더 늦추지 않게 하려는 것이다.
+    checking: HashSet<TabKey>,
+    /// 보낸 확인 일 수(테스트가 쌓이지 않는 것을 본다).
+    #[cfg(test)]
+    check_jobs: usize,
 }
 
 impl SqlWorkspace {
@@ -268,6 +274,9 @@ impl SqlWorkspace {
             catalogs: HashMap::new(),
             recent: RecentFiles::default(),
             recent_writes: RecentWrites::Refused,
+            checking: HashSet::new(),
+            #[cfg(test)]
+            check_jobs: 0,
         };
         let key = workspace.new_key();
         let body = workspace.open_body(key, "", 0, None, window, cx);
@@ -455,6 +464,24 @@ impl SqlWorkspace {
     #[cfg(test)]
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// 사용자 파일 스레드(테스트에서 붙잡을 때 쓴다).
+    #[cfg(test)]
+    pub fn files_worker(&self) -> Option<Arc<IoWorker>> {
+        self.files.clone()
+    }
+
+    /// 다른 프로그램의 변경을 보는 중인 탭 수(#81).
+    #[cfg(test)]
+    pub fn checks_in_flight(&self) -> usize {
+        self.checking.len()
+    }
+
+    /// 지금까지 파일 스레드에 보낸 확인 일 수(#81).
+    #[cfg(test)]
+    pub fn check_jobs(&self) -> usize {
+        self.check_jobs
     }
 
     /// 탭을 닫으면 글이 사라지므로 먼저 물어야 하는지([`discard_needs_confirm`]).
@@ -898,11 +925,12 @@ impl SqlWorkspace {
         if !self.is_settled() {
             return;
         }
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.file.path.as_deref() == Some(path.as_path()))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.file
+                .path
+                .as_deref()
+                .is_some_and(|open| same_path(open, &path))
+        }) {
             self.note_recent(&path);
             self.show(index, window, cx);
             self.changed(SaveWhen::Later, cx);
@@ -1047,11 +1075,13 @@ impl SqlWorkspace {
         };
         let text = tab.text(cx);
         let format = tab.file.format;
-        // 처음 고르지 않아 아직 다시 읽지 않은 파일 탭은 줄바꿈과 BOM을 모른다. 쓰기 전에 그 파일에서 얻는다
-        // (창을 닫을 때 [저장]).
-        let format_from = match &tab.body {
-            TabBody::Waiting { reread: true, .. } => tab.file.path.clone(),
-            _ => None,
+        // 이번 실행에서 아직 읽지도 쓰지도 못한 파일 탭(`stamp`가 없다)은 줄바꿈, BOM, 인코딩을 모른다. 쓰기
+        // 전에 그 파일에서 얻는다. 처음 고르지 않아 다시 읽지 않은 탭(창을 닫을 때 [저장])과 다시 읽기에 실패한
+        // 탭이 그렇다. 모르는 채로 쓰면 CP949 파일이 UTF-8로 바뀐다(#81 최종 검토).
+        let format_from = if tab.file.stamp.is_none() {
+            tab.file.path.clone()
+        } else {
+            None
         };
         let (edits, replaced) = (tab.edits, tab.replaced);
         let target = path.clone();
@@ -1078,7 +1108,7 @@ impl SqlWorkspace {
         key: TabKey,
         path: PathBuf,
         (edits, replaced): (u64, u64),
-        result: Option<io::Result<(FileFormat, FileStamp)>>,
+        result: Option<io::Result<(FileFormat, Option<FileStamp>)>>,
         cx: &mut Context<Self>,
     ) -> SaveOutcome {
         match result {
@@ -1091,7 +1121,7 @@ impl SqlWorkspace {
                             path: Some(path),
                             format,
                             modified: tab.edits != edits,
-                            stamp: Some(stamp),
+                            stamp,
                         };
                         tab.external = ExternalChange::None;
                         tab.number = None;
@@ -1947,6 +1977,41 @@ mod tests {
         let error = error.unwrap_or_default();
         assert!(error.contains("a.sql"), "{error}");
         release.send(()).unwrap();
+    }
+
+    /// 다시 읽지 못한 탭(형식을 모름)은 저장할 때 그 파일에서 인코딩을 얻는다. CP949 파일이 UTF-8로 바뀌지
+    /// 않는다(#81 최종 검토).
+    #[gpui_kit::test]
+    fn unread_cp949_file_saves_in_cp949(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sql");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '디스크';\n");
+        std::fs::write(&file, &bytes).unwrap();
+        write_tab(dir.path(), Some(&file), "SELECT '보존';");
+        let (io, files) = workers();
+        let release = hold(&files);
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.executor().advance_clock(RESTORE_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(text(cx, &workspace), "SELECT '보존';");
+        release.send(()).unwrap();
+
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+        let written = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.save(key, cx)));
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let (expected, _, _) = encoding_rs::EUC_KR.encode("SELECT '보존';");
+        assert_eq!(std::fs::read(&file).unwrap(), expected.as_ref());
     }
 
     #[test]

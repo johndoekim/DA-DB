@@ -632,4 +632,103 @@ fn missing_file_is_reported(cx: &mut TestAppContext) {
     wait_file_notice(cx, handle, "파일이 없어졌다");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+
+    // 파일이 다른 글로 돌아오면 고친 탭처럼 알린다(꺼졌던 드라이브, 다시 받은 파일).
+    std::fs::write(&path, "SELECT 'back';\r\n").unwrap();
+    come_back(cx, handle);
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert!(exists(cx, handle, "file-reload"));
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+}
+
+/// 사용자 파일 스레드를 `release`를 보낼 때까지 붙잡는다.
+fn hold_files(cx: &mut TestAppContext, view: &Entity<MainView>) -> std::sync::mpsc::Sender<()> {
+    let files = cx
+        .update(|cx| view.read(cx).workspace.read(cx).files_worker())
+        .unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(files.run(move || {
+        held.recv().ok();
+    }));
+    release
+}
+
+fn checks_in_flight(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+    cx.update(|cx| view.read(cx).workspace.read(cx).checks_in_flight())
+}
+
+fn check_jobs(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+    cx.update(|cx| view.read(cx).workspace.read(cx).check_jobs())
+}
+
+/// 파일을 보는 동안 친 글은 다시 읽기로 사라지지 않는다. 볼 때는 고친 내용이 없었어도 고친 탭으로 알린다.
+#[gpui_kit::test]
+fn typing_while_checking_keeps_typed_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    let release = hold_files(cx, &view);
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    type_sql(cx, handle, &view, "SELECT 'typed';");
+    release.send(()).unwrap();
+
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert_eq!(editor_text(cx, &view), "SELECT 'typed';");
+    assert!(exists(cx, handle, "file-reload"));
+}
+
+/// 파일 스레드가 막혀 있으면 창을 오가거나 탭을 골라도 같은 탭을 또 보내지 않는다(#81 최종 검토).
+#[gpui_kit::test]
+fn checks_do_not_pile_up_behind_slow_files(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+    settle(cx, |cx| checks_in_flight(cx, &view) == 0);
+    let release = hold_files(cx, &view);
+    let before = check_jobs(cx, &view);
+
+    for _ in 0..3 {
+        come_back(cx, handle);
+    }
+    press(cx, handle, "ctrl-shift-tab");
+
+    // 처음 돌아올 때 두 탭을 한 일로 보냈고, 그 뒤로는 보내지 않았다.
+    assert_eq!(check_jobs(cx, &view) - before, 1);
+    assert_eq!(checks_in_flight(cx, &view), 2);
+    release.send(()).unwrap();
+    settle(cx, |cx| checks_in_flight(cx, &view) == 0);
+    // 끝나면 다시 볼 수 있다.
+    come_back(cx, handle);
+    assert_eq!(check_jobs(cx, &view) - before, 2);
+}
+
+/// 다른 이름으로 저장해도 연 인코딩(CP949)으로 쓴다.
+#[gpui_kit::test]
+fn save_as_keeps_cp949(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("k.sql");
+    let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '한글';");
+    std::fs::write(&path, &bytes).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT '한글';");
+    type_sql(cx, handle, &view, "SELECT '두번째';");
+
+    press(cx, handle, "ctrl-shift-s");
+    let copy = files.path().join("copy.sql");
+    answer_save(cx, &copy);
+
+    settle(cx, |cx| {
+        file_label(cx, handle).as_deref() == Some("copy.sql")
+    });
+    let (expected, _, _) = encoding_rs::EUC_KR.encode("SELECT '두번째';");
+    assert_eq!(std::fs::read(&copy).unwrap(), expected.as_ref());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_ref());
 }

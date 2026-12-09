@@ -5,7 +5,11 @@
 //!
 //! - 고친 내용이 없는 탭은 다시 읽어 바꾸고 알린다.
 //! - 고친 내용이 있는 탭은 알리고 `다시 읽기`를 기다린다(누르면 고친 내용을 버리고 읽는다).
-//! - 파일이 없어졌으면 알리고 바뀐 것으로 둔다(닫을 때 묻고, 저장하면 다시 만든다).
+//! - 파일이 없어졌으면 알리고 바뀐 것으로 둔다(닫을 때 묻고, 저장하면 다시 만든다). 기억한 값은 지켜 파일이
+//!   돌아오면 다시 비교한다(Windows는 빠진 USB 드라이브나 끊긴 공유도 없는 경로로 알린다).
+//!
+//! 한 탭은 한 번에 하나만 본다. 막힌 네트워크 경로를 보는 일이 창을 오갈 때마다 파일 스레드에 쌓이면 그 뒤의
+//! 열기·저장이 그만큼 더 늦어진다.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,8 +34,8 @@ enum Verdict {
 }
 
 /// 마지막으로 읽거나 쓴 때의 값 `known`과 지금 값 `now`, 탭에 고친 내용이 있는지(`modified`)로 할 일을 정한다.
-/// 없는 파일이 아닌 다른 이유로 보지 못했으면(권한, 잠깐 끊긴 네트워크 드라이브) 그대로로 본다. 볼 때마다
-/// 알림이 되풀이되지 않게 하려는 것이다.
+/// 없는 경로(`NotFound`)가 아닌 다른 이유로 보지 못했으면(권한, 시간 초과) 그대로로 본다. 볼 때마다 알림이
+/// 되풀이되지 않게 하려는 것이다.
 fn verdict(known: FileStamp, now: &io::Result<FileStamp>, modified: bool) -> Verdict {
     match now {
         Ok(now) if *now == known => Verdict::Same,
@@ -72,6 +76,7 @@ impl SqlWorkspace {
             .iter()
             .filter(|tab| only.is_none_or(|key| key == tab.key))
             .filter(|tab| matches!(tab.body, TabBody::Open { .. }) && tab.rereading.is_none())
+            .filter(|tab| !self.checking.contains(&tab.key))
             .filter_map(|tab| {
                 let (path, stamp) = (tab.file.path.clone()?, tab.file.stamp?);
                 Some((tab.key, path, stamp, tab.file.modified))
@@ -79,6 +84,12 @@ impl SqlWorkspace {
             .collect();
         if targets.is_empty() {
             return;
+        }
+        let keys: Vec<TabKey> = targets.iter().map(|(key, ..)| *key).collect();
+        self.checking.extend(keys.iter().copied());
+        #[cfg(test)]
+        {
+            self.check_jobs += 1;
         }
         let job = files.run(move || {
             targets
@@ -98,24 +109,28 @@ impl SqlWorkspace {
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(checked) = job.await else {
-                return;
-            };
+            // 작업 스레드가 멈췄으면 결과 없이 본 탭만 푼다.
+            let checked = job.await.unwrap_or_default();
             this.update_in(cx, |workspace, window, cx| {
-                workspace.files_checked(checked, window, cx);
+                workspace.files_checked(&keys, checked, window, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    /// 파일을 다 봤다. 그사이 탭이 다른 파일이 됐거나 저장해 기억한 값이 바뀌었으면 그 탭의 결과는 버린다.
+    /// `keys` 탭의 파일을 다 봤다. 그사이 탭이 다른 파일이 됐거나 저장해 기억한 값이 바뀌었으면 그 탭의 결과는
+    /// 버린다.
     fn files_checked(
         &mut self,
+        keys: &[TabKey],
         checked: Vec<Checked>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        for key in keys {
+            self.checking.remove(key);
+        }
         let mut changed = false;
         for Checked {
             key,
@@ -137,10 +152,11 @@ impl SqlWorkspace {
             let name = file_name(&path);
             match (verdict(known, &now, tab.file.modified), read) {
                 (Verdict::Same, _) => {}
+                // 이미 알렸다.
+                (Verdict::Missing, _) if tab.external == ExternalChange::Missing => {}
                 (Verdict::Missing, _) => {
-                    tab.file.stamp = None;
                     tab.file.modified = true;
-                    tab.external = ExternalChange::None;
+                    tab.external = ExternalChange::Missing;
                     tab.file_error = Some(format!("파일이 없어졌다({name}). 저장하면 다시 만든다"));
                     changed = true;
                 }
