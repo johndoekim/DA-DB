@@ -331,7 +331,7 @@ fn tab_file_name(id: TabId) -> String {
 }
 
 /// `path`를 `bytes`로 바꾼다. 같은 폴더의 임시 파일(`{이름}.{pid}.tmp`)에 다 쓴 뒤 이름을 바꾼다.
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());

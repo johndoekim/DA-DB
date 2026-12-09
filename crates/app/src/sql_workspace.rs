@@ -8,16 +8,16 @@
 //! 있다가 처음 고를 때 에디터와 결과 패널을 만든다. 사용자가 고른 SQL 파일 열기·저장도 여기서 한다. 사용자
 //! 파일은 네트워크 드라이브처럼 막힐 수 있어 작업 공간·연결 목록·키체인과 다른 스레드에서 읽고 쓴다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedTab, LoadedWorkspace, LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR,
-    WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace, lock_workspace,
-    save_workspace,
+    LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles, SavedTab, SavedWorkspace,
+    TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace,
+    lock_workspace, read_recent_files, same_path, save_workspace, write_recent_files,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -30,11 +30,15 @@ use crate::live::LiveKey;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
-    FileFormat, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file, write_sql_file,
+    FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file,
+    write_sql_file,
 };
 use crate::sql_tab::{
-    SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id, tab_label,
+    ExternalChange, SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id,
+    tab_label,
 };
+
+mod external;
 
 /// 마지막 변경 뒤 이만큼 입력이 없으면 저장한다.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -96,6 +100,21 @@ impl OffReason {
     }
 }
 
+/// 파일을 열었을 때 그 탭 위 줄의 알림. UTF-8이 아닌 인코딩(#81)과 섞인 줄바꿈을 알린다. 알릴 것이 없으면 없다.
+fn open_notice(path: &Path, sql: &SqlText) -> Option<String> {
+    let encoding = sql.format.encoding.shown().map(|encoding| {
+        format!(
+            "{}을 {encoding}로 열었다. 저장도 {encoding}로 한다",
+            file_name(path)
+        )
+    });
+    let mixed = sql.mixed.then(|| mixed_notice(path, sql.format));
+    match (encoding, mixed) {
+        (Some(encoding), Some(mixed)) => Some(format!("{encoding}. {mixed}")),
+        (encoding, mixed) => encoding.or(mixed),
+    }
+}
+
 /// 줄바꿈이 섞인 파일을 열었을 때 그 탭 위 줄의 알림.
 fn mixed_notice(path: &Path, format: FileFormat) -> String {
     let unified = match format.line_ending {
@@ -150,6 +169,19 @@ enum Restored {
     Failed(String),
 }
 
+/// 되살리기 일의 결과. 최근 파일 목록(#81)도 같은 일에서 읽는다.
+struct RestoreResult {
+    restored: Restored,
+    recent: LoadedRecent,
+}
+
+/// 최근 파일 목록을 파일에 써도 되는지(#81). 작업 공간을 잡은 앱만, 그리고 이 빌드가 읽은 파일일 때만 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentWrites {
+    Allowed,
+    Refused,
+}
+
 /// 되살린 탭들의 연결된 파일을 다시 읽는 중.
 /// 되살린 탭 가운데 고른 탭의 연결된 파일을 다시 읽는 중. 고르지 않은 탭의 파일은 처음 고를 때 읽는다.
 struct Reopening {
@@ -199,6 +231,15 @@ pub struct SqlWorkspace {
     last_dir: Option<PathBuf>,
     /// 열린 연결의 스키마 트리. 그 연결을 쓰는 탭의 에디터에 넣는다(자동완성). 새로 만드는 에디터에도 넣는다.
     catalogs: HashMap<LiveKey, Entity<CatalogModel>>,
+    /// 최근 연 파일(#81). 되살리기 일에서 읽고 열기·저장 때 고친다.
+    recent: RecentFiles,
+    recent_writes: RecentWrites,
+    /// 파일 스레드에서 다른 프로그램의 변경을 보는 중인 탭(#81). 한 탭에 하나만 보낸다. 막힌 네트워크 경로가
+    /// 창을 오갈 때마다 쌓여 사용자의 열기·저장을 더 늦추지 않게 하려는 것이다.
+    checking: HashSet<TabKey>,
+    /// 보낸 확인 일 수(테스트가 쌓이지 않는 것을 본다).
+    #[cfg(test)]
+    check_jobs: usize,
 }
 
 impl SqlWorkspace {
@@ -231,6 +272,11 @@ impl SqlWorkspace {
             reopening: None,
             last_dir: None,
             catalogs: HashMap::new(),
+            recent: RecentFiles::default(),
+            recent_writes: RecentWrites::Refused,
+            checking: HashSet::new(),
+            #[cfg(test)]
+            check_jobs: 0,
         };
         let key = workspace.new_key();
         let body = workspace.open_body(key, "", 0, None, window, cx);
@@ -361,6 +407,16 @@ impl SqlWorkspace {
         self.active_tab().label()
     }
 
+    /// 고른 탭 파일의 인코딩 이름. UTF-8이면 없다(#81).
+    pub fn active_encoding(&self) -> Option<&'static str> {
+        self.active_tab().file.format.encoding.shown()
+    }
+
+    /// 고른 탭이 다른 프로그램이 바꾼 파일의 다시 읽기를 기다리는지(#81).
+    pub fn active_external(&self) -> ExternalChange {
+        self.active_tab().external
+    }
+
     pub fn editor_of(&self, key: TabKey) -> Option<&Entity<SqlEditor>> {
         self.tab(key).and_then(SqlTab::editor)
     }
@@ -408,6 +464,24 @@ impl SqlWorkspace {
     #[cfg(test)]
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// 사용자 파일 스레드(테스트에서 붙잡을 때 쓴다).
+    #[cfg(test)]
+    pub fn files_worker(&self) -> Option<Arc<IoWorker>> {
+        self.files.clone()
+    }
+
+    /// 다른 프로그램의 변경을 보는 중인 탭 수(#81).
+    #[cfg(test)]
+    pub fn checks_in_flight(&self) -> usize {
+        self.checking.len()
+    }
+
+    /// 지금까지 파일 스레드에 보낸 확인 일 수(#81).
+    #[cfg(test)]
+    pub fn check_jobs(&self) -> usize {
+        self.check_jobs
     }
 
     /// 탭을 닫으면 글이 사라지므로 먼저 물어야 하는지([`discard_needs_confirm`]).
@@ -639,13 +713,15 @@ impl SqlWorkspace {
         cx.notify();
     }
 
-    /// `index` 탭을 고르고(에디터가 없으면 만든다) 그 에디터에 포커스를 준다.
+    /// `index` 탭을 고르고(에디터가 없으면 만든다) 그 에디터에 포커스를 준다. 연결된 파일을 다른 프로그램이
+    /// 바꿨는지 본다(#81).
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_open(index, window, cx);
         self.active = index;
         if let Some(editor) = self.tabs[index].editor() {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
+        self.check_files(Some(self.tabs[index].key), window, cx);
         cx.notify();
     }
 
@@ -849,11 +925,13 @@ impl SqlWorkspace {
         if !self.is_settled() {
             return;
         }
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.file.path.as_deref() == Some(path.as_path()))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.file
+                .path
+                .as_deref()
+                .is_some_and(|open| same_path(open, &path))
+        }) {
+            self.note_recent(&path);
             self.show(index, window, cx);
             self.changed(SaveWhen::Later, cx);
             return;
@@ -885,7 +963,12 @@ impl SqlWorkspace {
         let sql = match result {
             Some(Ok(sql)) => sql,
             Some(Err(err)) => {
+                // 최근 목록의 없는 파일은 목록에서 뺀다(#81).
+                if matches!(&err, OpenError::Io(io) if io.kind() == io::ErrorKind::NotFound) {
+                    self.forget_recent(&path);
+                }
                 self.fail(self.active_key(), open_failed(&path, &err.to_string()), cx);
+                cx.notify();
                 return;
             }
             None => {
@@ -894,11 +977,13 @@ impl SqlWorkspace {
             }
         };
         self.last_dir = path.parent().map(Path::to_owned);
-        let notice = sql.mixed.then(|| mixed_notice(&path, sql.format));
+        self.note_recent(&path);
+        let notice = open_notice(&path, &sql);
         let file = TabFile {
             path: Some(path),
             format: sql.format,
             modified: false,
+            stamp: sql.stamp,
         };
         let reuse = {
             let tab = self.active_tab();
@@ -990,11 +1075,13 @@ impl SqlWorkspace {
         };
         let text = tab.text(cx);
         let format = tab.file.format;
-        // 처음 고르지 않아 아직 다시 읽지 않은 파일 탭은 줄바꿈과 BOM을 모른다. 쓰기 전에 그 파일에서 얻는다
-        // (창을 닫을 때 [저장]).
-        let format_from = match &tab.body {
-            TabBody::Waiting { reread: true, .. } => tab.file.path.clone(),
-            _ => None,
+        // 이번 실행에서 아직 읽지도 쓰지도 못한 파일 탭(`stamp`가 없다)은 줄바꿈, BOM, 인코딩을 모른다. 쓰기
+        // 전에 그 파일에서 얻는다. 처음 고르지 않아 다시 읽지 않은 탭(창을 닫을 때 [저장])과 다시 읽기에 실패한
+        // 탭이 그렇다. 모르는 채로 쓰면 CP949 파일이 UTF-8로 바뀐다(#81 최종 검토).
+        let format_from = if tab.file.stamp.is_none() {
+            tab.file.path.clone()
+        } else {
+            None
         };
         let (edits, replaced) = (tab.edits, tab.replaced);
         let target = path.clone();
@@ -1002,7 +1089,7 @@ impl SqlWorkspace {
             let format = format_from
                 .and_then(|from| read_sql_file(&from, OPEN_LIMIT_BYTES).ok())
                 .map_or(format, |sql| sql.format);
-            write_sql_file(&target, &text, format).map(|()| format)
+            write_sql_file(&target, &text, format).map(|stamp| (format, stamp))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1014,25 +1101,29 @@ impl SqlWorkspace {
     }
 
     /// 파일 쓰기가 끝났다. 쓰는 사이에 글을 통째로 바꿨으면(열기) 탭은 그대로 둔다. 글을 고쳤으면 쓴 파일에
-    /// 연결하되 바뀐 것으로 둔다. 그사이 탭을 닫았으면 파일만 써졌다.
+    /// 연결하되 바뀐 것으로 둔다. 그사이 탭을 닫았으면 파일만 써졌다. 다른 프로그램이 바꾼 파일을 기다리던
+    /// 탭이면(#81) 우리 글로 덮어썼으니 더 기다리지 않는다.
     fn written(
         &mut self,
         key: TabKey,
         path: PathBuf,
         (edits, replaced): (u64, u64),
-        result: Option<io::Result<FileFormat>>,
+        result: Option<io::Result<(FileFormat, Option<FileStamp>)>>,
         cx: &mut Context<Self>,
     ) -> SaveOutcome {
         match result {
-            Some(Ok(format)) => {
+            Some(Ok((format, stamp))) => {
                 self.last_dir = path.parent().map(Path::to_owned);
+                self.note_recent(&path);
                 if let Some(tab) = self.tab_mut(key) {
                     if tab.replaced == replaced {
                         tab.file = TabFile {
                             path: Some(path),
                             format,
                             modified: tab.edits != edits,
+                            stamp,
                         };
+                        tab.external = ExternalChange::None;
                         tab.number = None;
                         // 형식을 알았으니 처음 고를 때 다시 읽지 않아도 된다(쓴 글이 파일의 글이다).
                         if let TabBody::Waiting { reread, .. } = &mut tab.body {
@@ -1055,6 +1146,41 @@ impl SqlWorkspace {
         }
     }
 
+    // ---- 최근 파일(#81)
+
+    /// 최근 연 파일. 최근 것부터다.
+    pub fn recent_files(&self) -> &[PathBuf] {
+        self.recent.paths()
+    }
+
+    /// 열거나 저장한 파일을 최근 목록 맨 앞에 둔다.
+    fn note_recent(&mut self, path: &Path) {
+        if self.recent.touch(path) {
+            self.write_recent();
+        }
+    }
+
+    /// 없는 파일을 최근 목록에서 뺀다.
+    fn forget_recent(&mut self, path: &Path) {
+        if self.recent.remove(path) {
+            self.write_recent();
+        }
+    }
+
+    /// 최근 목록을 설정 폴더에 쓴다(`dadb-io`). 쓰지 못해도 목록은 이번 실행 동안 그대로다(잃어도 되는 값이다).
+    fn write_recent(&self) {
+        if self.recent_writes == RecentWrites::Refused {
+            return;
+        }
+        let (Some(dir), Some(io)) = (self.config_dir.clone(), self.io.as_ref()) else {
+            return;
+        };
+        let files = self.recent.clone();
+        drop(io.run(move || {
+            let _ = write_recent_files(&dir, &files);
+        }));
+    }
+
     fn fail(&mut self, key: TabKey, text: String, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(key) {
             tab.file_error = Some(text);
@@ -1071,7 +1197,15 @@ impl SqlWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let job = io.run(move || restore_job(&dir));
+        let job = io.run(move || {
+            let restored = restore_job(&dir);
+            let mut recent = read_recent_files(&dir);
+            // 작업 공간을 잡지 못한 앱(다른 창이 쓰는 중)은 목록을 보이기만 하고 쓰지 않는다.
+            if !matches!(restored, Restored::Loaded { .. } | Restored::Empty(_)) {
+                recent.writable = false;
+            }
+            RestoreResult { restored, recent }
+        });
         self.restore = Some(cx.spawn_in(window, async move |this, cx| {
             let outcome = job.await;
             this.update_in(cx, |workspace, window, cx| {
@@ -1099,10 +1233,24 @@ impl SqlWorkspace {
     }
 
     /// 되살리기 일이 끝났다. 한도가 먼저 지났으면 결과를 버린다(잡은 잠금도 함께 놓는다).
-    fn restored(&mut self, outcome: Option<Restored>, window: &mut Window, cx: &mut Context<Self>) {
+    fn restored(
+        &mut self,
+        outcome: Option<RestoreResult>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.persistence != Persistence::Restoring {
             return;
         }
+        let outcome = outcome.map(|RestoreResult { restored, recent }| {
+            self.recent = recent.files;
+            self.recent_writes = if recent.writable {
+                RecentWrites::Allowed
+            } else {
+                RecentWrites::Refused
+            };
+            restored
+        });
         let persistence = match outcome {
             Some(Restored::Loaded { lock, workspace }) => {
                 self.lock = Some(lock);
@@ -1228,6 +1376,7 @@ impl SqlWorkspace {
                     modified: reread && saved.modified,
                     path: saved.file,
                     format: FileFormat::default(),
+                    stamp: None,
                 };
                 let key = self.new_key();
                 let body = TabBody::Waiting {
@@ -1416,6 +1565,7 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         rereading: None,
         jobs: Vec::new(),
         connection: None,
+        external: ExternalChange::None,
     }
 }
 
@@ -1476,23 +1626,25 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
     };
     match read {
         Ok(sql) if !tab.modified => ReopenedTab {
+            warning: open_notice(&path, &sql),
             text: sql.text,
             cursor,
-            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
                 modified: false,
+                stamp: sql.stamp,
             },
         },
         Ok(sql) => ReopenedTab {
             text,
             cursor,
-            warning: sql.mixed.then(|| mixed_notice(&path, sql.format)),
+            warning: open_notice(&path, &sql),
             tab: TabFile {
                 path: Some(path),
                 format: sql.format,
                 modified: true,
+                stamp: sql.stamp,
             },
         },
         Err(why) => ReopenedTab {
@@ -1506,6 +1658,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
                 path: Some(path),
                 format: FileFormat::default(),
                 modified: true,
+                stamp: None,
             },
         },
     }
@@ -1824,6 +1977,41 @@ mod tests {
         let error = error.unwrap_or_default();
         assert!(error.contains("a.sql"), "{error}");
         release.send(()).unwrap();
+    }
+
+    /// 다시 읽지 못한 탭(형식을 모름)은 저장할 때 그 파일에서 인코딩을 얻는다. CP949 파일이 UTF-8로 바뀌지
+    /// 않는다(#81 최종 검토).
+    #[gpui_kit::test]
+    fn unread_cp949_file_saves_in_cp949(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sql");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '디스크';\n");
+        std::fs::write(&file, &bytes).unwrap();
+        write_tab(dir.path(), Some(&file), "SELECT '보존';");
+        let (io, files) = workers();
+        let release = hold(&files);
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.executor().advance_clock(RESTORE_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(text(cx, &workspace), "SELECT '보존';");
+        release.send(()).unwrap();
+
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+        let written = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.save(key, cx)));
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let (expected, _, _) = encoding_rs::EUC_KR.encode("SELECT '보존';");
+        assert_eq!(std::fs::read(&file).unwrap(), expected.as_ref());
     }
 
     #[test]
@@ -2265,10 +2453,12 @@ mod tests {
         let format = FileFormat {
             line_ending: crate::sql_file::LineEnding::Crlf,
             bom: true,
+            encoding: crate::sql_file::Encoding::Utf8,
         };
         let read = Ok(SqlText {
             text: "SELECT 'disk';".into(),
             format,
+            stamp: None,
             mixed: false,
         });
 
@@ -2308,6 +2498,80 @@ mod tests {
             notice.as_deref(),
             Some("줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다")
         );
+    }
+
+    /// 되살릴 때 최근 파일 목록도 읽는다(#81).
+    #[gpui_kit::test]
+    fn restore_reads_recent_files(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut listed = dadb_config::RecentFiles::default();
+        listed.touch(Path::new("a.sql"));
+        listed.touch(Path::new("b.sql"));
+        dadb_config::write_recent_files(dir.path(), &listed).unwrap();
+        let (io, files) = workers();
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        let recent = cx.update(|cx| workspace.read(cx).recent_files().to_vec());
+        assert_eq!(
+            recent,
+            [
+                std::path::PathBuf::from("b.sql"),
+                std::path::PathBuf::from("a.sql")
+            ]
+        );
+    }
+
+    /// CP949 파일을 열면 인코딩을 알리고 보이며, 고쳐 저장해도 CP949로 쓴다(#81).
+    #[gpui_kit::test]
+    fn cp949_file_opens_and_saves_in_cp949(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("korean.sql");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '주문';\r\n");
+        std::fs::write(&file, &bytes).unwrap();
+        let (io, files) = workers();
+        let (handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(file.clone(), window, cx));
+        })
+        .unwrap();
+        let start = Instant::now();
+        while cx.update(|cx| workspace.read(cx).active_file().path.is_none()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let notice = cx.update(|cx| workspace.read(cx).active_file_error().map(str::to_owned));
+        assert_eq!(
+            notice.as_deref(),
+            Some("korean.sql을 CP949로 열었다. 저장도 CP949로 한다")
+        );
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).active_encoding()),
+            Some("CP949")
+        );
+        assert_eq!(text(cx, &workspace), "SELECT '주문';\n");
+
+        type_text(cx, handle, &workspace, "SELECT '고객';\n");
+        let key = cx.update(|cx| workspace.read(cx).active_key());
+        let written = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.save(key, cx)));
+        let start = Instant::now();
+        while !written.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+
+        let saved = std::fs::read(&file).unwrap();
+        let written_text = text(cx, &workspace).replace('\n', "\r\n");
+        let (expected, _, _) = encoding_rs::EUC_KR.encode(&written_text);
+        assert_eq!(saved, expected.into_owned());
+        assert!(written_text.contains("고객"), "{written_text}");
     }
 
     /// 작업 공간 목록을 읽지 못하면 알림에 그 파일 경로와 할 일이 있다(50-12).

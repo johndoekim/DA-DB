@@ -3,14 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, ExternalPaths, FileDropEvent, TestAppContext,
+    VisualTestContext, point, px,
+};
 use tempfile::TempDir;
 
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, connected, editor_focused, editor_text, exists, let_settle, open_form, press,
+    click, connected, editor_focused, editor_text, executed, exists, let_settle, open_form, press,
     press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle, shown,
-    type_sql, window_closed,
+    type_sql, wait_shown, window_closed,
 };
 use crate::main_view::MainView;
 
@@ -217,12 +220,13 @@ fn new_opens_tab_and_keeps_text(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 2;");
 }
 
+/// UTF-8, UTF-16(BOM), CP949로 풀리지 않는 파일은 열지 않는다(#81 전에는 UTF-8만 열었다).
 #[gpui_kit::test]
-fn non_utf8_file_is_refused(cx: &mut TestAppContext) {
+fn unknown_encoding_file_is_refused(cx: &mut TestAppContext) {
     let fixture = prepare(cx);
     let (files, path) = user_files();
     let bad = files.path().join("bad.sql");
-    std::fs::write(&bad, [0xB0, 0xA1]).unwrap();
+    std::fs::write(&bad, [0x80, 0xFF, 0xFF]).unwrap();
     let (handle, view) = open_fixture(cx, &fixture);
     open_file(cx, handle, &view, &path, "SELECT 1;\n");
 
@@ -231,7 +235,7 @@ fn non_utf8_file_is_refused(cx: &mut TestAppContext) {
 
     settle(cx, |cx| {
         shown(cx, handle, "editor-file-error")
-            .is_some_and(|text| text.contains("UTF-8 파일만 열 수 있다"))
+            .is_some_and(|text| text.contains("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"))
     });
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
@@ -386,4 +390,345 @@ fn ctrl_s_works_after_focused_result_tab_is_replaced(cx: &mut TestAppContext) {
     press(cx, handle, "ctrl-s");
 
     assert!(cx.did_prompt_for_new_path());
+}
+
+// ---- #81 최근 파일
+
+/// 작업 공간의 최근 파일 목록.
+fn recent(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<PathBuf> {
+    cx.update(|cx| view.read(cx).workspace.read(cx).recent_files().to_vec())
+}
+
+/// 연 파일은 최근 목록 맨 앞에 남고 설정 폴더에도 쓴다. 이미 열린 파일을 다시 열어도 앞으로 온다.
+#[gpui_kit::test]
+fn opened_files_become_recent(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 2;\r\n").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 2;\n");
+
+    assert_eq!(recent(cx, &view), [b.clone(), a.clone()]);
+    settle(cx, |_| {
+        dadb_config::read_recent_files(fixture.dir.path())
+            .files
+            .paths()
+            == [b.clone(), a.clone()]
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.open_path(a.clone(), window, cx));
+    })
+    .unwrap();
+    let_settle(cx);
+    assert_eq!(recent(cx, &view), [a.clone(), b.clone()]);
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+}
+
+/// 최근 목록의 없는 파일을 고르면 열지 못한다고 알리고 목록에서 뺀다.
+#[gpui_kit::test]
+fn missing_recent_file_is_removed(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let gone = files.path().join("gone.sql");
+    let mut listed = dadb_config::RecentFiles::default();
+    listed.touch(&a);
+    listed.touch(&gone);
+    dadb_config::write_recent_files(fixture.dir.path(), &listed).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    settle(cx, |cx| recent(cx, &view).len() == 2);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.open_path(gone.clone(), window, cx));
+    })
+    .unwrap();
+
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error").is_some_and(|text| text.contains("gone.sql"))
+    });
+    assert_eq!(recent(cx, &view), std::slice::from_ref(&a));
+    settle(cx, |_| {
+        dadb_config::read_recent_files(fixture.dir.path())
+            .files
+            .paths()
+            == [a.clone()]
+    });
+}
+
+// ---- #81 끌어다 놓기와 전체 실행
+
+/// 창 가운데에 `paths`를 끌어다 놓는다.
+fn drop_paths(cx: &mut TestAppContext, handle: AnyWindowHandle, paths: Vec<PathBuf>) {
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    let position = point(px(800.), px(500.));
+    vcx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into()),
+    });
+    vcx.simulate_event(FileDropEvent::Submit { position });
+    vcx.run_until_parked();
+}
+
+/// 끌어다 놓은 파일들은 차례로 열린다. 폴더는 열지 않고 알린다.
+#[gpui_kit::test]
+fn dropped_files_open_in_tabs(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 2;\r\n").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    drop_paths(cx, handle, vec![a.clone(), b.clone()]);
+
+    settle(cx, |cx| tab_labels(cx, &view) == ["a.sql", "b.sql"]);
+    drop_paths(cx, handle, vec![files.path().to_owned()]);
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error")
+            .is_some_and(|text| text.contains("폴더는 열 수 없다"))
+    });
+    assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql"]);
+}
+
+/// Alt+X는 커서와 상관없이 에디터 글 전체의 문장을 보낸다.
+#[gpui_kit::test]
+fn alt_x_runs_whole_script(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    type_sql(cx, handle, &view, "fake update;\nselect fake rows 2;");
+    press(cx, handle, "ctrl-home");
+
+    press(cx, handle, "alt-x");
+
+    settle(cx, |_| executed(&state).len() >= 2);
+    assert_eq!(executed(&state), ["fake update", "select fake rows 2"]);
+}
+
+/// Alt+X도 실행 전 확인을 거친다(WHERE 없는 DELETE).
+#[gpui_kit::test]
+fn alt_x_still_asks_before_risky_sql(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    type_sql(
+        cx,
+        handle,
+        &view,
+        "select fake rows 1;\nDELETE FROM orders;",
+    );
+    press(cx, handle, "ctrl-home");
+
+    press(cx, handle, "alt-x");
+
+    wait_shown(cx, handle, "risk-run");
+    assert_eq!(executed(&state), [] as [String; 0]);
+}
+
+// ---- #81 다른 프로그램의 변경
+
+/// 다른 프로그램으로 갔다가 창으로 돌아온다(창 활성화).
+fn come_back(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.deactivate_window();
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+}
+
+/// 에디터 위 줄의 알림에 `part`가 보일 때까지 기다린다.
+fn wait_file_notice(cx: &mut TestAppContext, handle: AnyWindowHandle, part: &str) {
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error").is_some_and(|text| text.contains(part))
+    });
+}
+
+/// 고친 내용이 없는 탭은 다른 프로그램이 파일을 바꾼 뒤 창으로 돌아오면 새 글로 바뀌고 알린다.
+#[gpui_kit::test]
+fn clean_tab_reloads_when_window_comes_back(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    wait_file_notice(cx, handle, "다시 읽었다");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert!(!exists(cx, handle, "file-reload"));
+}
+
+/// 탭을 고를 때도 그 탭의 파일을 본다.
+#[gpui_kit::test]
+fn selecting_tab_reloads_changed_file(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+
+    std::fs::write(&a, "SELECT 'other';\r\n").unwrap();
+    press(cx, handle, "ctrl-shift-tab");
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql"]);
+}
+
+/// 고친 내용이 있는 탭은 글을 그대로 두고 알린다. `다시 읽기`를 누르면 고친 내용을 버리고 파일을 읽는다.
+#[gpui_kit::test]
+fn modified_tab_waits_for_reload_button(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+
+    click(cx, handle, "file-reload");
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert!(!exists(cx, handle, "file-reload"));
+    assert_eq!(shown(cx, handle, "editor-file-error"), None);
+}
+
+/// 우리가 저장한 파일은 다른 프로그램의 변경으로 보지 않는다. 저장 뒤 더 고친 탭도 알리지 않는다.
+#[gpui_kit::test]
+fn own_save_is_not_reported(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    press(cx, handle, "ctrl-s");
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    type_sql(cx, handle, &view, "SELECT 'more';");
+
+    come_back(cx, handle);
+    let_settle(cx);
+
+    assert_eq!(shown(cx, handle, "editor-file-error"), None);
+    assert!(!exists(cx, handle, "file-reload"));
+    assert_eq!(editor_text(cx, &view), "SELECT 'more';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+}
+
+/// 파일이 없어지면 알리고 바뀐 것으로 둔다(닫을 때 묻는다).
+#[gpui_kit::test]
+fn missing_file_is_reported(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    std::fs::remove_file(&path).unwrap();
+    come_back(cx, handle);
+
+    wait_file_notice(cx, handle, "파일이 없어졌다");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+
+    // 파일이 다른 글로 돌아오면 고친 탭처럼 알린다(꺼졌던 드라이브, 다시 받은 파일).
+    std::fs::write(&path, "SELECT 'back';\r\n").unwrap();
+    come_back(cx, handle);
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert!(exists(cx, handle, "file-reload"));
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+}
+
+/// 사용자 파일 스레드를 `release`를 보낼 때까지 붙잡는다.
+fn hold_files(cx: &mut TestAppContext, view: &Entity<MainView>) -> std::sync::mpsc::Sender<()> {
+    let files = cx
+        .update(|cx| view.read(cx).workspace.read(cx).files_worker())
+        .unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(files.run(move || {
+        held.recv().ok();
+    }));
+    release
+}
+
+fn checks_in_flight(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+    cx.update(|cx| view.read(cx).workspace.read(cx).checks_in_flight())
+}
+
+fn check_jobs(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+    cx.update(|cx| view.read(cx).workspace.read(cx).check_jobs())
+}
+
+/// 파일을 보는 동안 친 글은 다시 읽기로 사라지지 않는다. 볼 때는 고친 내용이 없었어도 고친 탭으로 알린다.
+#[gpui_kit::test]
+fn typing_while_checking_keeps_typed_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    let release = hold_files(cx, &view);
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    type_sql(cx, handle, &view, "SELECT 'typed';");
+    release.send(()).unwrap();
+
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert_eq!(editor_text(cx, &view), "SELECT 'typed';");
+    assert!(exists(cx, handle, "file-reload"));
+}
+
+/// 파일 스레드가 막혀 있으면 창을 오가거나 탭을 골라도 같은 탭을 또 보내지 않는다(#81 최종 검토).
+#[gpui_kit::test]
+fn checks_do_not_pile_up_behind_slow_files(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+    settle(cx, |cx| checks_in_flight(cx, &view) == 0);
+    let release = hold_files(cx, &view);
+    let before = check_jobs(cx, &view);
+
+    for _ in 0..3 {
+        come_back(cx, handle);
+    }
+    press(cx, handle, "ctrl-shift-tab");
+
+    // 처음 돌아올 때 두 탭을 한 일로 보냈고, 그 뒤로는 보내지 않았다.
+    assert_eq!(check_jobs(cx, &view) - before, 1);
+    assert_eq!(checks_in_flight(cx, &view), 2);
+    release.send(()).unwrap();
+    settle(cx, |cx| checks_in_flight(cx, &view) == 0);
+    // 끝나면 다시 볼 수 있다.
+    come_back(cx, handle);
+    assert_eq!(check_jobs(cx, &view) - before, 2);
+}
+
+/// 다른 이름으로 저장해도 연 인코딩(CP949)으로 쓴다.
+#[gpui_kit::test]
+fn save_as_keeps_cp949(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("k.sql");
+    let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '한글';");
+    std::fs::write(&path, &bytes).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT '한글';");
+    type_sql(cx, handle, &view, "SELECT '두번째';");
+
+    press(cx, handle, "ctrl-shift-s");
+    let copy = files.path().join("copy.sql");
+    answer_save(cx, &copy);
+
+    settle(cx, |cx| {
+        file_label(cx, handle).as_deref() == Some("copy.sql")
+    });
+    let (expected, _, _) = encoding_rs::EUC_KR.encode("SELECT '두번째';");
+    assert_eq!(std::fs::read(&copy).unwrap(), expected.as_ref());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_ref());
 }

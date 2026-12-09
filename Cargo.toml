@@ -56,6 +56,8 @@ bytes = "1"
 # Windows API. GPUI가 이미 쓰는 버전이라 새 패키지는 없다. app이 Windows에서 시작 실패 메시지 상자에 늘 쓰고(#26),
 # 측정용 빌드(frame-probe)가 기능을 더 켠다(#17).
 windows = "0.62"
+# UTF-8이 아닌 SQL 파일(#81): CP949(windows-949)와 UTF-16 풀기, CP949 쓰기. 쓰지 않는 인코딩 표는 링크에서 빠진다.
+encoding_rs = "0.8"
 # 연결 목록 파일(dadb-config). serde는 이미 GPUI가 실행 파일에 넣고 있다.
 serde = { version = "1", features = ["derive"] }
 toml = "1"

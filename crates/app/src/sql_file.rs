@@ -1,19 +1,27 @@
 //! 사용자가 고른 SQL 파일 읽기와 쓰기.
 //!
-//! 에디터에는 줄바꿈을 LF로 맞춘 글을 넣고, 파일의 줄바꿈(CRLF/LF)과 BOM은 [`FileFormat`]으로 기억했다가
+//! 에디터에는 줄바꿈을 LF로 맞춘 글을 넣고, 파일의 줄바꿈(CRLF/LF), BOM, 인코딩은 [`FileFormat`]으로 기억했다가
 //! 저장할 때 되돌린다. 그래서 한 가지 줄바꿈만 쓰는 파일은 열고 저장하기만 하면 바이트가 바뀌지 않는다. 줄바꿈이
-//! 섞인 파일은 열 때 알린다([`SqlText::mixed`]). UTF-8만 연다.
+//! 섞인 파일은 열 때 알린다([`SqlText::mixed`]).
+//!
+//! 인코딩은 UTF-8, UTF-16(BOM이 있을 때), CP949(Windows 한국어 기본, EUC-KR 확장)를 연다(#81). 판정 순서는 UTF-8
+//! BOM, UTF-16 BOM, UTF-8, CP949다. UTF-8로 풀리는 파일(ASCII만 든 파일 포함)은 늘 UTF-8이다. 저장할 때는 연
+//! 인코딩으로 쓴다. CP949로 쓸 수 없는 글자가 있으면 쓰지 않는다.
 //!
 //! 쓸 때는 같은 폴더의 임시 파일에 다 쓴 뒤 바꾼다. Windows에서 있던 파일은 `ReplaceFileW`로 바꿔 그 파일의
 //! 접근 권한, 대체 스트림, 특성을 지킨다. 심볼릭 링크는 가리키는 파일을 바꾼다.
-//! 이 함수들은 막힐 수 있으므로 `dadb-io` 스레드에서 부른다.
+//! 이 함수들은 막힐 수 있으므로 사용자 파일 스레드(`dadb-files`)에서 부른다.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
+const UTF16_BE_BOM: &[u8] = &[0xFE, 0xFF];
 /// 크기 문구의 단위.
 const MEGABYTE: f64 = 1024.0 * 1024.0;
 
@@ -35,12 +43,38 @@ impl LineEnding {
     }
 }
 
+/// 파일의 글자 인코딩(#81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    /// UTF-16 리틀 엔디언. 늘 BOM과 함께 쓴다.
+    Utf16Le,
+    /// UTF-16 빅 엔디언. 늘 BOM과 함께 쓴다.
+    Utf16Be,
+    /// CP949(windows-949, EUC-KR 확장)
+    Cp949,
+}
+
+impl Encoding {
+    /// 에디터 위 줄과 알림에 보일 이름. UTF-8은 보이지 않는다(`None`).
+    pub fn shown(self) -> Option<&'static str> {
+        match self {
+            Self::Utf8 => None,
+            Self::Utf16Le => Some("UTF-16 LE"),
+            Self::Utf16Be => Some("UTF-16 BE"),
+            Self::Cp949 => Some("CP949"),
+        }
+    }
+}
+
 /// 파일을 다시 쓸 때 지킬 형식.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileFormat {
     pub line_ending: LineEnding,
-    /// 파일이 UTF-8 BOM으로 시작했다.
+    /// 파일이 UTF-8 BOM으로 시작했다. UTF-16은 늘 BOM을 쓰므로 보지 않는다.
     pub bom: bool,
+    pub encoding: Encoding,
 }
 
 impl Default for FileFormat {
@@ -48,8 +82,31 @@ impl Default for FileFormat {
         Self {
             line_ending: LineEnding::platform_default(),
             bom: false,
+            encoding: Encoding::Utf8,
         }
     }
+}
+
+/// 파일의 수정 시각과 크기(#81). 다른 프로그램이 파일을 바꿨는지 볼 때 비교한다. 수정 시각을 주지 않는 파일
+/// 시스템이 있어 크기도 함께 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+/// `path`의 지금 수정 시각과 크기. 막힐 수 있으므로 `dadb-files` 스레드에서 부른다.
+pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    fs::metadata(path).map(|meta| FileStamp::of(&meta))
 }
 
 /// 파일에서 읽은 글(줄바꿈은 LF)과 그 형식.
@@ -57,6 +114,8 @@ impl Default for FileFormat {
 pub struct SqlText {
     pub text: String,
     pub format: FileFormat,
+    /// 읽을 때의 수정 시각과 크기. 바이트에서 바로 푼 글([`decode`])은 없다.
+    pub stamp: Option<FileStamp>,
     /// 줄바꿈이 섞여 있거나(CRLF, LF, CR 가운데 둘 이상) CR만 쓴다. 저장하면 한 가지로 바뀐다.
     pub mixed: bool,
 }
@@ -65,15 +124,42 @@ pub struct SqlText {
 #[derive(Debug)]
 pub enum OpenError {
     Io(io::Error),
-    NotUtf8,
-    TooLarge { bytes: u64, limit: u64 },
+    /// UTF-8, UTF-16(BOM), CP949로 풀리지 않는다.
+    UnknownEncoding,
+    /// 폴더다(끌어다 놓기, #81).
+    Directory,
+    TooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+}
+
+/// 글을 파일의 인코딩으로 바꾸지 못했다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// 그 인코딩으로 쓸 수 없는 글자가 있다. 처음 것이다.
+    Unmappable { encoding: Encoding, ch: char },
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unmappable { encoding, ch } => write!(
+                f,
+                "{}로 쓸 수 없는 글자('{ch}')가 있다. 다른 이름으로 저장해도 같은 인코딩이다. 그 글자를 \
+                 지우거나, 글을 새 탭에 붙여 넣어 UTF-8로 저장한다",
+                encoding.shown().unwrap_or("UTF-8")
+            ),
+        }
+    }
 }
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "파일을 읽지 못했다: {err}"),
-            Self::NotUtf8 => f.write_str("UTF-8 파일만 열 수 있다"),
+            Self::UnknownEncoding => f.write_str("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"),
+            Self::Directory => f.write_str("폴더는 열 수 없다"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
                 "파일이 너무 크다({}). {}까지 연다",
@@ -84,24 +170,53 @@ impl fmt::Display for OpenError {
     }
 }
 
-/// 파일 바이트를 글로 바꾼다. BOM은 떼고, `\r\n`이 하나라도 있으면 CRLF 파일로 보고 모두 `\n`으로 바꾼다.
+/// 파일 바이트를 글로 바꾼다. 인코딩을 판정하고(모듈 문서) BOM은 뗀다. `\r\n`이 하나라도 있으면 CRLF 파일로 보고
+/// 모두 `\n`으로 바꾼다.
 pub fn decode(bytes: &[u8]) -> Result<SqlText, OpenError> {
-    let (bytes, bom) = match bytes.strip_prefix(BOM) {
-        Some(rest) => (rest, true),
-        None => (bytes, false),
-    };
-    let text = std::str::from_utf8(bytes).map_err(|_| OpenError::NotUtf8)?;
-    let mixed = mixed_line_endings(text);
+    let (text, bom, encoding) = decode_text(bytes)?;
+    let mixed = mixed_line_endings(&text);
     let (text, line_ending) = if text.contains("\r\n") {
         (text.replace("\r\n", "\n"), LineEnding::Crlf)
     } else {
-        (text.to_owned(), LineEnding::Lf)
+        (text.into_owned(), LineEnding::Lf)
     };
     Ok(SqlText {
         text,
-        format: FileFormat { line_ending, bom },
+        format: FileFormat {
+            line_ending,
+            bom,
+            encoding,
+        },
+        stamp: None,
         mixed,
     })
+}
+
+/// 인코딩을 판정해 푼 글, UTF-8 BOM이 있었는지, 인코딩.
+fn decode_text(bytes: &[u8]) -> Result<(Cow<'_, str>, bool, Encoding), OpenError> {
+    if let Some(rest) = bytes.strip_prefix(BOM) {
+        let text = std::str::from_utf8(rest).map_err(|_| OpenError::UnknownEncoding)?;
+        return Ok((Cow::Borrowed(text), true, Encoding::Utf8));
+    }
+    let utf16 = [
+        (UTF16_LE_BOM, encoding_rs::UTF_16LE, Encoding::Utf16Le),
+        (UTF16_BE_BOM, encoding_rs::UTF_16BE, Encoding::Utf16Be),
+    ];
+    for (bom, decoder, encoding) in utf16 {
+        if let Some(rest) = bytes.strip_prefix(bom) {
+            let text = decoder
+                .decode_without_bom_handling_and_without_replacement(rest)
+                .ok_or(OpenError::UnknownEncoding)?;
+            return Ok((text, false, encoding));
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok((Cow::Borrowed(text), false, Encoding::Utf8));
+    }
+    let text = encoding_rs::EUC_KR
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or(OpenError::UnknownEncoding)?;
+    Ok((text, false, Encoding::Cp949))
 }
 
 /// 줄바꿈이 섞였거나(CRLF, LF, CR 가운데 둘 이상) CR만 쓰는지.
@@ -131,50 +246,93 @@ fn megabytes(bytes: u64) -> String {
     format!("{} MB", text.strip_suffix(".0").unwrap_or(&text))
 }
 
-/// 글을 파일 바이트로 바꾼다. 줄마다 `format`의 줄바꿈으로 잇는다(글에 붙여 넣은 `\r\n`도 맞춘다).
-pub fn encode(text: &str, format: FileFormat) -> Vec<u8> {
-    let separator: &[u8] = match format.line_ending {
-        LineEnding::Lf => b"\n",
-        LineEnding::Crlf => b"\r\n",
+/// 글을 파일 바이트로 바꾼다. 줄마다 `format`의 줄바꿈으로 잇고(글에 붙여 넣은 `\r\n`도 맞춘다) `format`의
+/// 인코딩으로 쓴다.
+///
+/// # Errors
+///
+/// 그 인코딩으로 쓸 수 없는 글자가 있으면(CP949의 이모지 등) [`EncodeError::Unmappable`]이다.
+pub fn encode(text: &str, format: FileFormat) -> Result<Vec<u8>, EncodeError> {
+    let separator = match format.line_ending {
+        LineEnding::Lf => "\n",
+        LineEnding::Crlf => "\r\n",
     };
-    let mut out = Vec::with_capacity(text.len() + text.len() / 32 + BOM.len());
-    if format.bom {
-        out.extend_from_slice(BOM);
-    }
+    let mut joined = String::with_capacity(text.len() + text.len() / 32);
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
-            out.extend_from_slice(separator);
+            joined.push_str(separator);
         }
-        out.extend_from_slice(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+        joined.push_str(line.strip_suffix('\r').unwrap_or(line));
     }
-    out
+    let utf16 = |bom: &[u8], unit: fn(u16) -> [u8; 2]| {
+        let mut out = Vec::with_capacity(joined.len() * 2 + bom.len());
+        out.extend_from_slice(bom);
+        out.extend(joined.encode_utf16().flat_map(unit));
+        out
+    };
+    Ok(match format.encoding {
+        Encoding::Utf8 if format.bom => [BOM, joined.as_bytes()].concat(),
+        Encoding::Utf8 => joined.into_bytes(),
+        Encoding::Utf16Le => utf16(UTF16_LE_BOM, u16::to_le_bytes),
+        Encoding::Utf16Be => utf16(UTF16_BE_BOM, u16::to_be_bytes),
+        Encoding::Cp949 => {
+            let (bytes, _, unmappable) = encoding_rs::EUC_KR.encode(&joined);
+            if unmappable {
+                let ch = joined
+                    .chars()
+                    .find(|ch| {
+                        let mut buffer = [0; 4];
+                        encoding_rs::EUC_KR.encode(ch.encode_utf8(&mut buffer)).2
+                    })
+                    .unwrap_or(char::REPLACEMENT_CHARACTER);
+                return Err(EncodeError::Unmappable {
+                    encoding: Encoding::Cp949,
+                    ch,
+                });
+            }
+            bytes.into_owned()
+        }
+    })
 }
 
 /// `path`의 SQL 파일을 읽는다. `limit` 바이트보다 크면 읽기 전에 거절한다.
 pub fn read_sql_file(path: &Path, limit: u64) -> Result<SqlText, OpenError> {
-    let bytes = fs::metadata(path).map_err(OpenError::Io)?.len();
+    let meta = fs::metadata(path).map_err(OpenError::Io)?;
+    if meta.is_dir() {
+        return Err(OpenError::Directory);
+    }
+    let bytes = meta.len();
     if bytes > limit {
         return Err(OpenError::TooLarge { bytes, limit });
     }
-    decode(&fs::read(path).map_err(OpenError::Io)?)
+    let mut sql = decode(&fs::read(path).map_err(OpenError::Io)?)?;
+    sql.stamp = Some(FileStamp::of(&meta));
+    Ok(sql)
 }
 
 /// `path`에 글을 쓴다. 같은 폴더의 임시 파일(`{이름}.{pid}.tmp`)에 다 쓴 뒤 바꾸므로, 쓰다가 실패하거나 앱이
-/// 죽어도 이전 파일이 남는다. `path`가 심볼릭 링크면 링크는 두고 가리키는 파일을 바꾼다.
-pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
+/// 죽어도 이전 파일이 남는다. `path`가 심볼릭 링크면 링크는 두고 가리키는 파일을 바꾼다. 쓴 뒤의 수정 시각과
+/// 크기를 돌려준다(우리가 쓴 것을 다른 프로그램의 변경으로 보지 않게, #81). 다 쓴 뒤 그 값을 읽지 못해도 저장은
+/// 된 것이라 에러가 아니고 값만 없다.
+pub fn write_sql_file(
+    path: &Path,
+    text: &str,
+    format: FileFormat,
+) -> io::Result<Option<FileStamp>> {
     let target = resolve_link(path)?;
     let name = target
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let temp = target.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-    let result =
-        write_synced(&temp, &encode(text, format)).and_then(|()| replace_with(&target, &temp));
+    let bytes = encode(text, format)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let result = write_synced(&temp, &bytes).and_then(|()| replace_with(&target, &temp));
     // 남은 임시 파일만 치운다. 실패해도 원래 에러를 알린다. 다만 바꾸는 도중에 원래 파일이 없어졌으면(바꾸기가
     // 원래 파일을 치운 뒤 실패) 다 쓴 임시 파일이 남은 유일한 사본이라 지우지 않는다.
     if result.is_err() && target.exists() {
         let _ = fs::remove_file(&temp);
     }
-    result
+    result.map(|()| file_stamp(&target).ok())
 }
 
 /// 심볼릭 링크면 가리키는 파일의 경로, 아니면(없는 파일 포함) 그대로다.
@@ -235,7 +393,10 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use std::fs;
 
-    use super::{FileFormat, LineEnding, OpenError, decode, encode, read_sql_file, write_sql_file};
+    use super::{
+        EncodeError, Encoding, FileFormat, LineEnding, OpenError, decode, encode, read_sql_file,
+        write_sql_file,
+    };
 
     const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
@@ -266,10 +427,107 @@ mod tests {
         assert!(!sql.format.bom);
     }
 
+    /// UTF-8이 아니면 CP949로 푼다. CP949로도 풀리지 않으면 거절한다(#81).
     #[test]
-    fn invalid_utf8_is_refused() {
+    fn cp949_is_detected_and_unknown_is_refused() {
         // CP949의 "가".
-        assert!(matches!(decode(&[0xB0, 0xA1]), Err(OpenError::NotUtf8)));
+        let sql = decode(&[0xB0, 0xA1]).unwrap();
+        assert_eq!(sql.text, "가");
+        assert_eq!(sql.format.encoding, Encoding::Cp949);
+        // CP949에 없는 바이트 줄기.
+        assert!(matches!(
+            decode(&[0x80, 0xFF, 0xFF]),
+            Err(OpenError::UnknownEncoding)
+        ));
+        // UTF-8 BOM 뒤가 UTF-8이 아니면 거절한다.
+        assert!(matches!(
+            decode(&[0xEF, 0xBB, 0xBF, 0xB0, 0xA1]),
+            Err(OpenError::UnknownEncoding)
+        ));
+    }
+
+    /// UTF-16 코드 단위를 바이트로 쓰는 함수.
+    type Unit = fn(u16) -> [u8; 2];
+
+    /// UTF-16은 BOM으로 판정하고, 같은 인코딩과 BOM으로 되돌린다.
+    #[test]
+    fn utf16_round_trips() {
+        let cases: [(&[u8], Encoding, Unit); 2] = [
+            (&[0xFF, 0xFE], Encoding::Utf16Le, u16::to_le_bytes),
+            (&[0xFE, 0xFF], Encoding::Utf16Be, u16::to_be_bytes),
+        ];
+        for (bom, encoding, unit) in cases {
+            let text = "SELECT '한글';\r\nSELECT 2;\r\n";
+            let bytes: Vec<u8> = bom
+                .iter()
+                .copied()
+                .chain(text.encode_utf16().flat_map(unit))
+                .collect();
+
+            let sql = decode(&bytes).unwrap();
+
+            assert_eq!(sql.text, "SELECT '한글';\nSELECT 2;\n");
+            assert_eq!(sql.format.encoding, encoding);
+            assert_eq!(sql.format.line_ending, LineEnding::Crlf);
+            assert_eq!(encode(&sql.text, sql.format).unwrap(), bytes);
+        }
+    }
+
+    /// UTF-16 BOM 뒤가 홀수 바이트이거나 짝 없는 서로게이트가 있으면 열지 않는다(깨진 글을 열어 저장하지 않게).
+    #[test]
+    fn broken_utf16_is_refused() {
+        let odd = [0xFF, 0xFE, b'S', 0x00, b'E'];
+        assert!(matches!(decode(&odd), Err(OpenError::UnknownEncoding)));
+        let lone_surrogate = [0xFF, 0xFE, 0x00, 0xD8, b'S', 0x00];
+        assert!(matches!(
+            decode(&lone_surrogate),
+            Err(OpenError::UnknownEncoding)
+        ));
+    }
+
+    /// CP949 파일은 CP949로 되돌린다. 쓸 수 없는 글자가 있으면 쓰지 않는다.
+    #[test]
+    fn cp949_round_trips_and_refuses_unmappable() {
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("SELECT '주문' FROM 고객;\r\n");
+        let bytes = bytes.into_owned();
+
+        let sql = decode(&bytes).unwrap();
+
+        assert_eq!(sql.text, "SELECT '주문' FROM 고객;\n");
+        assert_eq!(encode(&sql.text, sql.format).unwrap(), bytes);
+        assert_eq!(
+            encode("SELECT '😀';", sql.format),
+            Err(EncodeError::Unmappable {
+                encoding: Encoding::Cp949,
+                ch: '😀'
+            })
+        );
+    }
+
+    /// ASCII만 든 파일은 UTF-8이다.
+    #[test]
+    fn ascii_is_utf8() {
+        assert_eq!(
+            decode(b"SELECT 1;").unwrap().format.encoding,
+            Encoding::Utf8
+        );
+    }
+
+    /// 쓸 수 없는 글자가 있으면 파일을 바꾸지 않고 에러다.
+    #[test]
+    fn unmappable_write_keeps_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.sql");
+        fs::write(&path, b"old").unwrap();
+        let format = FileFormat {
+            encoding: Encoding::Cp949,
+            ..FileFormat::default()
+        };
+
+        let err = write_sql_file(&path, "SELECT '😀';", format).unwrap_err();
+
+        assert!(err.to_string().contains("CP949로 쓸 수 없는 글자"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 
     #[test]
@@ -278,7 +536,18 @@ mod tests {
 
         let sql = decode(&bytes).unwrap();
 
-        assert_eq!(encode(&sql.text, sql.format), bytes);
+        assert_eq!(encode(&sql.text, sql.format).unwrap(), bytes);
+    }
+
+    /// 폴더는 열지 않는다(끌어다 놓기, #81).
+    #[test]
+    fn directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = read_sql_file(dir.path(), 100).unwrap_err();
+
+        assert!(matches!(err, OpenError::Directory));
+        assert_eq!(err.to_string(), "폴더는 열 수 없다");
     }
 
     #[test]
@@ -304,6 +573,7 @@ mod tests {
         let format = FileFormat {
             line_ending: LineEnding::Lf,
             bom: false,
+            encoding: Encoding::Utf8,
         };
 
         write_sql_file(&path, "SELECT 1;\n", format).unwrap();

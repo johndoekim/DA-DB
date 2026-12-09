@@ -1,0 +1,22 @@
+# 화면 확인용 파일 탭 셋(#81, scripts/fixtures/files_seed). {{CONFIG_DIR}}은 capture_app.ps1이 바꾼다.
+# 1: CP949 파일, 2: 고친 내용이 있는 파일 탭, 3: 고친 내용이 없는 파일 탭
+version = 2
+active = 1
+
+[[tabs]]
+id = 1
+file = '{{CONFIG_DIR}}\files\korean.sql'
+modified = false
+cursor = 0
+
+[[tabs]]
+id = 2
+file = '{{CONFIG_DIR}}\files\shared.sql'
+modified = true
+cursor = 0
+
+[[tabs]]
+id = 3
+file = '{{CONFIG_DIR}}\files\other.sql'
+modified = false
+cursor = 0

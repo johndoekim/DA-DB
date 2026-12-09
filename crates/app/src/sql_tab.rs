@@ -11,7 +11,7 @@ use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 use crate::live::LiveKey;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::SqlEditor;
-use crate::sql_file::FileFormat;
+use crate::sql_file::{FileFormat, FileStamp};
 
 /// 파일에 연결되지 않은 탭 이름의 앞부분. 뒤에 번호가 붙는다(`새 SQL 1`).
 pub const UNTITLED: &str = "새 SQL";
@@ -32,6 +32,19 @@ pub struct TabFile {
     pub format: FileFormat,
     /// 내용이 파일과 다르다. 파일이 없으면 `false`다.
     pub modified: bool,
+    /// 마지막으로 읽거나 쓴 때의 파일 수정 시각과 크기(#81). 모르면(되살렸지만 아직 읽지 않음) `None`이다.
+    pub stamp: Option<FileStamp>,
+}
+
+/// 다른 프로그램이 탭의 파일을 바꾸거나 지웠다고 알린 상태(#81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalChange {
+    #[default]
+    None,
+    /// 고친 내용이 있어 다시 읽지 않았다. 에디터 위 줄에 `다시 읽기` 단추를 보인다.
+    Waiting,
+    /// 파일이 없어졌다고 알렸다. 볼 때마다 되풀이하지 않는다. 파일이 돌아오면 다시 비교한다.
+    Missing,
 }
 
 /// 탭의 글.
@@ -74,6 +87,8 @@ pub struct SqlTab {
     pub jobs: Vec<Task<()>>,
     /// 이 탭이 쓰는 연결(#62). 작업 공간 파일에 쓰지 않는다(앱을 다시 열면 연결이 없다).
     pub connection: Option<LiveKey>,
+    /// 다른 프로그램의 변경(#81).
+    pub external: ExternalChange,
 }
 
 impl SqlTab {

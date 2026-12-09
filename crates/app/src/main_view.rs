@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -20,15 +20,16 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowAppearance, div, px, relative,
+    App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -68,7 +69,7 @@ use crate::session::{
     SetModeError,
 };
 use crate::sql_editor::SqlEditor;
-use crate::sql_tab::TabKey;
+use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
@@ -101,6 +102,8 @@ gpui_kit::actions!(
         RollbackTransaction,
         /// 실행 기록 창을 연다(#64).
         OpenHistory,
+        /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
+        RunScript,
     ]
 );
 
@@ -153,6 +156,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -514,6 +518,25 @@ impl MainView {
         self.request_run(tab, source, selection, window, cx);
     }
 
+    /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
+    /// 같다(`request_run`).
+    fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.workspace.read(cx).active_key();
+        let Some(editor) = self.workspace.read(cx).editor_of(tab).cloned() else {
+            return;
+        };
+        let source = editor.read(cx).text(cx).to_string();
+        let all = 0..source.len();
+        self.request_run(tab, source, all, window, cx);
+    }
+
+    /// 창에 끌어다 놓은 파일들을 차례로 연다(#81). 폴더는 파일 스레드가 "폴더는 열 수 없다"로 알린다.
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.paths() {
+            self.open_path(path.clone(), window, cx);
+        }
+    }
+
     /// 고른 탭의 에디터.
     fn editor(&self, cx: &App) -> Entity<SqlEditor> {
         self.workspace.read(cx).active_editor().clone()
@@ -810,7 +833,14 @@ impl MainView {
                     .update(cx, |editor, cx| editor.focus(window, cx));
             }
         });
-        (title, vec![retitle, refocus])
+        // 다른 프로그램에서 돌아오면 열린 파일이 바뀌었는지 본다(#81).
+        let reactivated = cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() && !view.closing {
+                view.workspace
+                    .update(cx, |workspace, cx| workspace.check_files(None, window, cx));
+            }
+        });
+        (title, vec![retitle, refocus, reactivated])
     }
 
     /// 연결 패널에 고른 탭의 연결과 연결마다 쓰는 탭 수를 알린다.
@@ -1005,6 +1035,14 @@ impl MainView {
         if self.files_ready(cx) {
             self.workspace
                 .update(cx, |_, cx| SqlWorkspace::prompt_open(window, cx));
+        }
+    }
+
+    /// `path`를 연다(최근 파일 메뉴, 끌어다 놓기, #81). 이미 열린 파일이면 그 탭을 고른다.
+    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.open(path, window, cx));
         }
     }
 
@@ -2368,10 +2406,13 @@ impl Render for MainView {
         }
         let workspace = self.workspace.read(cx);
         let notice = workspace.notice();
-        let (file, file_error) = (
+        let (file, file_error, encoding) = (
             workspace.active_label(),
             workspace.active_file_error().map(str::to_owned),
+            workspace.active_encoding(),
         );
+        let reload = workspace.active_external() == ExternalChange::Waiting;
+        let recent = workspace.recent_files().to_vec();
         let (editor, results) = (
             workspace.active_editor().clone(),
             workspace.active_results().clone(),
@@ -2418,7 +2459,10 @@ impl Render for MainView {
             .child(Self::render_file_bar(
                 FileBar {
                     file,
+                    encoding,
+                    recent,
                     file_error,
+                    reload,
                     tab,
                     connection,
                     transaction,
@@ -2452,16 +2496,89 @@ impl Render for MainView {
             .on_action(cx.listener(Self::commit_transaction))
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::run_script))
+            .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }
+}
+
+/// 에디터 위 줄의 알림(열기·저장 실패, 인코딩, 다른 프로그램의 변경). 길면 단추를 밀어내지 않고 끝을 줄인다.
+/// 다 읽으려면 올려 둔다(툴팁).
+fn file_notice(text: String, danger: gpui_kit::Hsla) -> impl IntoElement {
+    let tip = SharedString::from(text.clone());
+    div()
+        .id("editor-file-error-tip")
+        .min_w_0()
+        .overflow_hidden()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(
+            Label::new(text)
+                .id("editor-file-error")
+                .text_color(danger)
+                .truncate(),
+        )
+}
+
+/// 최근 파일 메뉴에 보일 폴더 경로의 최대 글자 수. 넘으면 가운데를 줄인다([`short_folder`]).
+const RECENT_FOLDER_CHARS: usize = 40;
+
+/// 최근 파일 메뉴 한 줄: 파일 이름과 폴더.
+fn recent_label(path: &Path) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(folder) => format!("{name} — {}", short_folder(folder, RECENT_FOLDER_CHARS)),
+        None => name,
+    }
+}
+
+/// `folder`가 `max`자를 넘으면 맨 앞 마디(드라이브)와 들어가는 만큼의 뒤 폴더만 두고 가운데를 `…`로 줄인다.
+/// 마지막 폴더는 길어도 둔다. 긴 경로가 메뉴를 창 밖으로 밀어내지 않게 하려는 것이다(#81).
+fn short_folder(folder: &Path, max: usize) -> String {
+    let full = folder.display().to_string();
+    if full.chars().count() <= max {
+        return full;
+    }
+    let parts: Vec<&str> = full.split(['\\', '/']).collect();
+    let (Some((head, rest)), sep) = (parts.split_first(), std::path::MAIN_SEPARATOR) else {
+        return full;
+    };
+    // 앞 마디, 구분자, `…`, 구분자를 뺀 만큼 뒤 폴더를 넣는다.
+    let mut budget = max.saturating_sub(head.chars().count() + 3);
+    let mut tail = Vec::new();
+    for part in rest.iter().rev() {
+        let len = part.chars().count() + 1;
+        if !tail.is_empty() && len > budget {
+            break;
+        }
+        budget = budget.saturating_sub(len);
+        tail.push(*part);
+    }
+    // 뺀 폴더가 없으면(앞 마디 뒤 긴 폴더 하나) 줄이지 않는다.
+    if tail.len() == rest.len() {
+        return full;
+    }
+    tail.reverse();
+    format!("{head}{sep}…{sep}{}", tail.join(&sep.to_string()))
 }
 
 /// 에디터 위 줄에 보일 것.
 struct FileBar {
     /// 고른 탭의 이름(바뀐 파일은 ●).
     file: String,
+    /// 파일의 인코딩. UTF-8이면 없다(#81).
+    encoding: Option<&'static str>,
+    /// 최근 연 파일. 최근 것부터다(#81).
+    recent: Vec<PathBuf>,
     /// 마지막 열기·저장 실패.
     file_error: Option<String>,
+    /// 다른 프로그램이 바꾼 파일의 `다시 읽기` 단추를 보인다(#81).
+    reload: bool,
     tab: TabKey,
     connection: ConnectionChoices,
     /// 고른 탭이 쓰는 연결의 트랜잭션 단추들. 연결되지 않았으면 없다.
@@ -2537,6 +2654,43 @@ mod transaction_bar_tests {
     }
 }
 
+#[cfg(test)]
+mod recent_label_tests {
+    use std::path::{MAIN_SEPARATOR as S, PathBuf};
+
+    use super::short_folder;
+
+    fn folder(parts: &[&str]) -> PathBuf {
+        parts.iter().collect()
+    }
+
+    #[test]
+    fn short_folder_is_kept() {
+        let path = folder(&["/", "work", "sql"]);
+        assert_eq!(short_folder(&path, 40), path.display().to_string());
+    }
+
+    /// 긴 경로는 맨 앞 마디와 뒤 폴더만 둔다.
+    #[test]
+    fn long_folder_keeps_head_and_tail() {
+        let path = folder(&["/", "aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dd", "ee"]);
+        assert_eq!(
+            short_folder(&path, 20),
+            format!("{S}…{S}cccccccccc{S}dd{S}ee")
+        );
+    }
+
+    /// 마지막 폴더는 한도보다 길어도 둔다. 뺀 폴더가 없으면 `…`를 넣지 않는다.
+    #[test]
+    fn last_folder_is_kept_even_if_long() {
+        let last = "x".repeat(50);
+        let path = folder(&["/", "a", "b", &last]);
+        assert_eq!(short_folder(&path, 20), format!("{S}…{S}{last}"));
+        let alone = folder(&["/", &last]);
+        assert_eq!(short_folder(&alone, 20), alone.display().to_string());
+    }
+}
+
 /// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
 struct ConnectionChoices {
     /// 상자에 보일 문구: 고른 탭의 연결 이름, 없으면 `연결 없음`.
@@ -2555,9 +2709,13 @@ impl MainView {
         danger: gpui_kit::Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         let FileBar {
             file,
+            encoding,
             file_error,
+            reload,
+            recent,
             tab,
             connection:
                 ConnectionChoices {
@@ -2594,10 +2752,18 @@ impl MainView {
             .py_1()
             .gap_2()
             .items_center()
-            .child(Label::new(file).id("editor-file"))
-            .when_some(file_error, |bar, text| {
-                bar.child(Label::new(text).id("editor-file-error").text_color(danger))
+            .child(Label::new(file).id("editor-file").flex_none())
+            .when_some(encoding, |bar, encoding| {
+                bar.child(
+                    Label::new(encoding)
+                        .id("editor-encoding")
+                        .flex_none()
+                        .text_xs()
+                        .text_color(muted),
+                )
             })
+            .when_some(file_error, |bar, text| bar.child(file_notice(text, danger)))
+            .when(reload, |bar| bar.child(Self::render_reload_button(cx)))
             .child(div().flex_1())
             .child(selector)
             .when_some(transaction, |row, bar| {
@@ -2621,6 +2787,7 @@ impl MainView {
                     view.open_sql(&OpenSql, window, cx);
                 },
             )))
+            .child(Self::render_recent_button(recent, cx))
             .child(Button::new("file-save").label("저장").on_click(cx.listener(
                 |view, _, window, cx| {
                     view.save_sql(&SaveSql, window, cx);
@@ -2637,6 +2804,45 @@ impl MainView {
 }
 
 impl MainView {
+    /// 다른 프로그램이 바꾼 파일을 다시 읽는 단추(#81). 고친 내용이 있어 다시 읽지 않은 탭에서만 보인다.
+    fn render_reload_button(cx: &mut Context<Self>) -> Button {
+        Button::new("file-reload")
+            .label("다시 읽기")
+            .tooltip("고친 내용을 버리고 파일을 다시 읽는다")
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.workspace
+                    .update(cx, |workspace, cx| workspace.reload_active(window, cx));
+            }))
+    }
+
+    /// 최근 파일 단추(#81). 누르면 최근 연 파일을 최근 것부터 보이고, 고르면 연다. 목록이 비면 꺼 둔다.
+    fn render_recent_button(recent: Vec<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let empty = recent.is_empty();
+        let recent = Rc::new(recent);
+        Button::new("file-recent")
+            .label("최근")
+            .dropdown_caret(true)
+            .disabled(empty)
+            .tooltip(if empty {
+                "최근 연 파일이 없다"
+            } else {
+                "최근 연 파일"
+            })
+            .dropdown_menu(move |menu, _, _| {
+                recent.iter().fold(menu, |menu, path| {
+                    let (path, view) = (path.clone(), view.clone());
+                    menu.item(PopupMenuItem::new(recent_label(&path)).on_click(
+                        move |_, window, cx| {
+                            let path = path.clone();
+                            view.update(cx, |view, cx| view.open_path(path, window, cx))
+                                .ok();
+                        },
+                    ))
+                })
+            })
+    }
+
     /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 둔다.
     fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
         let (mode_label, mode_tip) = match bar.commit {
