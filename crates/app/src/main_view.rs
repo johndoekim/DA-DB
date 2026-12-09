@@ -74,6 +74,7 @@ use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
+use crate::value_panel::{PanelTab, ValuePanelState};
 
 gpui_kit::actions!(
     main_view,
@@ -104,6 +105,8 @@ gpui_kit::actions!(
         OpenHistory,
         /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
         RunScript,
+        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
+        ToggleValuePanel,
     ]
 );
 
@@ -135,7 +138,8 @@ const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
 #[cfg(not(target_os = "macos"))]
 const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
 
-/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백.
+/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
+/// 값 패널(F7).
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
@@ -157,6 +161,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
+        KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -2497,6 +2502,9 @@ impl Render for MainView {
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(|_, _: &ToggleValuePanel, _, cx| {
+                ValuePanelState::toggle(PanelTab::Value, cx);
+            }))
             .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }
@@ -3065,6 +3073,7 @@ mod tests {
     mod ssh_form;
     mod switch;
     mod tabs;
+    mod value_panel;
     mod workspace;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.

@@ -17,6 +17,7 @@ use dadb_core::{
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
@@ -24,10 +25,10 @@ use gpui_kit::component::table::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity, EntityId,
     EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, Styled as _, Subscription,
-    Task, Window, anchored, deferred, div, px,
+    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, StyleRefinement,
+    Styled as _, Subscription, Task, Window, anchored, deferred, div, px,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -43,6 +44,10 @@ use crate::query_state::{
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
+use crate::value_panel::{
+    CellSource, VALUE_PANEL_MAX_WIDTH, VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel,
+    ValuePanelState,
+};
 
 gpui_kit::actions!(
     result_panel,
@@ -89,6 +94,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// `DataTable`에 결과 저장소를 잇는 delegate.
 pub struct ResultTableDelegate {
     rows: ResultRows,
+    /// 결과를 바꿀 때마다 는다. 값 패널이 같은 셀을 보이는지 가린다.
+    rows_generation: u64,
     /// 보이는 행 → 받은 행 번호. 정렬하지 않았으면 `None`(받은 순서)이다. 값을 옮기지 않으려고 둔다.
     row_order: Option<Vec<u32>>,
     /// 보이는 열 → 결과 열 번호. 열을 옮기면 바뀐다.
@@ -132,6 +139,7 @@ impl ResultTableDelegate {
     fn new() -> Self {
         Self {
             rows: ResultRows::new(Arc::from([])),
+            rows_generation: 0,
             row_order: None,
             col_order: Vec::new(),
             sort: None,
@@ -176,6 +184,7 @@ impl ResultTableDelegate {
         self.col_order = (0..rows.columns().len()).collect();
         self.forget_sort();
         self.rows = rows;
+        self.rows_generation += 1;
         if let Some(share) = &mut self.share {
             share.clear();
         }
@@ -367,14 +376,25 @@ impl ResultTableDelegate {
         self.rows.columns().get(*self.col_order.get(col_ix)?)
     }
 
-    /// 보이는 `row`행 `col`열의 값. 행 순서를 만든 뒤에 붙은 행(다시 정렬하는 중)은 맨 뒤에 받은 순서로
+    /// 보이는 `row`행의 받은 행 번호. 행 순서를 만든 뒤에 붙은 행(다시 정렬하는 중)은 맨 뒤에 받은 순서로
     /// 보인다.
-    fn value_at(&self, row: usize, col: usize) -> Option<&Value> {
-        let row = match &self.row_order {
+    fn received_row(&self, row: usize) -> usize {
+        match &self.row_order {
             Some(order) => order.get(row).map_or(row, |&ordered| ordered as usize),
             None => row,
-        };
-        self.rows.cell(row, *self.col_order.get(col)?)
+        }
+    }
+
+    /// 보이는 `row`행 `col`열의 값.
+    fn value_at(&self, row: usize, col: usize) -> Option<&Value> {
+        self.rows
+            .cell(self.received_row(row), *self.col_order.get(col)?)
+    }
+
+    /// 보이는 `row`행 `col`열 셀의 자리(받은 행, 결과 열). 범위 밖이면 `None`.
+    fn cell_key(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        let (row, col) = (self.received_row(row), *self.col_order.get(col)?);
+        self.rows.cell(row, col).map(|_| (row, col))
     }
 
     /// 셀 값을 문자열로 바꾼 횟수.
@@ -655,8 +675,18 @@ pub struct ResultPanel {
     exports: u64,
     /// 이번 실행 중 마지막으로 내보낸 폴더. 저장 창이 여기서 열린다.
     export_dir: Option<PathBuf>,
+    /// 값 패널(#66). 처음 열 때 만든다.
+    value_panel: Option<Entity<ValuePanel>>,
+    /// 값 패널이 보이는(만드는 중 포함) 셀. 닫혀 있거나 안내를 보이면 `None`.
+    panel_cell: Option<PanelCell>,
+    /// 값 패널을 마지막으로 그릴 때 열려 있었다.
+    panel_open: bool,
     _subscriptions: Vec<Subscription>,
 }
+
+/// 값 패널이 보이는 셀: 표, 그 표의 결과 번호(`rows_generation`), 받은 행, 결과 열. 그릴 때마다 지금 고른 셀과
+/// 견주어, 같으면 값을 다시 만들지 않는다.
+type PanelCell = (EntityId, u64, usize, usize);
 
 /// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는 중이다. 이어 받은 묶음은 표에 붙이지 않고 쓰는 작업에
 /// 넘긴다. 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다. 결과를 끝까지
@@ -779,7 +809,9 @@ fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut 
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
-        let (live, subscriptions) = new_table(window, cx);
+        let (live, mut subscriptions) = new_table(window, cx);
+        // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다.
+        subscriptions.push(cx.observe_global::<ValuePanelState>(|_, cx| cx.notify()));
         // 마지막 문장의 결과 표가 받는 묶음을 앱 전체의 결과 메모리 셈에 더한다(22-10).
         let budget = ResultBudget::global(cx);
         live.update(cx, |table, _| {
@@ -799,6 +831,9 @@ impl ResultPanel {
             export: None,
             exports: 0,
             export_dir: None,
+            value_panel: None,
+            panel_cell: None,
+            panel_open: false,
             _subscriptions: subscriptions,
         }
     }
@@ -1149,7 +1184,8 @@ impl ResultPanel {
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
             session.execute(run, statements, CHUNK, EARLIER_TABS);
             delegate.session = Some(session);
-            // 새 결과는 맨 위부터 보여 준다.
+            // 새 결과는 맨 위부터, 고른 것 없이 보여 준다(값 패널도 안내로 돌아간다).
+            table.clear_selection(cx);
             table.scroll_to_row(0, cx);
             table.refresh(cx);
             cx.notify();
@@ -1213,6 +1249,7 @@ impl ResultPanel {
             delegate.started = None;
             delegate.took = None;
             delegate.session = None;
+            table.clear_selection(cx);
             table.scroll_to_row(0, cx);
             table.refresh(cx);
             cx.notify();
@@ -1537,6 +1574,17 @@ impl ResultPanel {
         self.shown
     }
 
+    #[cfg(test)]
+    pub fn value_panel(&self) -> Option<&Entity<ValuePanel>> {
+        self.value_panel.as_ref()
+    }
+
+    /// 값 패널 에디터의 글. 패널이 없거나 값 글자를 보이지 않으면 `None`.
+    #[cfg(test)]
+    pub fn value_panel_text(&self, cx: &App) -> Option<String> {
+        self.value_panel.as_ref()?.read(cx).text(cx)
+    }
+
     /// 지금까지 받은 행 수.
     #[cfg(any(test, feature = "frame-probe"))]
     pub fn row_count(&self, cx: &App) -> usize {
@@ -1618,8 +1666,86 @@ impl ResultPanel {
     }
 }
 
+impl ResultPanel {
+    /// 값 패널을 열림 상태와 보이는 탭에서 고른 셀에 맞추고, 열려 있으면 패널을 돌려준다. 그릴 때마다 부른다.
+    /// 셀 고르기, 정렬, 열 옮기기, 탭 바꾸기, 새 결과가 모두 다시 그리기를 거치기 때문이다. 고른 셀이 그대로면
+    /// 셀 자리만 견주고 끝난다(스크롤마다 불려도 값을 다시 만들지 않는다).
+    fn sync_value_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ValuePanel>> {
+        if ValuePanelState::open(cx).is_none() {
+            // 닫으면 값 글자의 메모리를 놓는다. 패널(에디터)은 두었다가 다시 열 때 쓴다.
+            if std::mem::take(&mut self.panel_open) {
+                self.panel_cell = None;
+                if let Some(panel) = &self.value_panel {
+                    panel.update(cx, ValuePanel::clear);
+                }
+            }
+            return None;
+        }
+        self.panel_open = true;
+        let panel = self
+            .value_panel
+            .get_or_insert_with(|| cx.new(|cx| ValuePanel::new(window, cx)))
+            .clone();
+        let shown = self.shown_table().clone();
+        let (cell, source) = {
+            let table = shown.read(cx);
+            let delegate = table.delegate();
+            let cell = match table.selection() {
+                TableSelection::Cell(row, col) => delegate.cell_key(row, col),
+                TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => None,
+            }
+            .map(|(row, col)| (shown.entity_id(), delegate.rows_generation, row, col));
+            if cell == self.panel_cell {
+                return Some(panel);
+            }
+            let source = cell.map(|(_, _, row, col)| CellSource {
+                rows: delegate.rows.clone(),
+                row,
+                col,
+            });
+            (cell, source)
+        };
+        self.panel_cell = cell;
+        panel.update(cx, |panel, cx| match source {
+            Some(source) => panel.show(source, cx),
+            None => panel.clear(cx),
+        });
+        Some(panel)
+    }
+
+    /// 결과 표와, 열려 있으면 그 오른쪽의 값 패널. 패널을 닫았으면 표만 그린다(#66 전과 같은 화면과 비용).
+    /// 패널은 캐시해 그려, 표를 스크롤해도 패널(에디터)을 다시 그리지 않는다.
+    fn render_results(&self, value_panel: Option<Entity<ValuePanel>>) -> Div {
+        let table = DataTable::new(self.shown_table())
+            .stripe(true)
+            .accessibility_label("쿼리 결과");
+        let area = div()
+            .flex_1()
+            .min_h_0()
+            .when_some(TABLE_FONT, gpui_kit::Styled::font_family);
+        match value_panel {
+            None => area.child(table),
+            Some(panel) => area.child(
+                h_resizable("result-split")
+                    .child(resizable_panel().child(table))
+                    .child(
+                        resizable_panel()
+                            .size(VALUE_PANEL_WIDTH)
+                            .size_range(VALUE_PANEL_MIN_WIDTH..VALUE_PANEL_MAX_WIDTH)
+                            .child(panel.cached(StyleRefinement::default().size_full())),
+                    ),
+            ),
+        }
+    }
+}
+
 impl Render for ResultPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let value_panel = self.sync_value_panel(window, cx);
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let status = self.status_text(cx);
         let tab_status = self.tab_status_text(cx);
@@ -1687,17 +1813,7 @@ impl Render for ResultPanel {
                         .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .when_some(TABLE_FONT, gpui_kit::Styled::font_family)
-                    .child(
-                        DataTable::new(self.shown_table())
-                            .stripe(true)
-                            .accessibility_label("쿼리 결과"),
-                    ),
-            )
+            .child(self.render_results(value_panel))
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
                     deferred(

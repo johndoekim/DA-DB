@@ -47,6 +47,7 @@ mod theme;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
 mod tunnel;
+mod value_panel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
