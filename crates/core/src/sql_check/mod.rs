@@ -665,26 +665,32 @@ impl<'a> Statement<'a> {
         }
         match self.dialect {
             SqlDialect::Postgres => !self.postgres_outside_block(),
-            SqlDialect::Sqlite => !self.is(0, "VACUUM"),
+            // `ATTACH`·`DETACH`와 `PRAGMA journal_mode`는 트랜잭션 안에서 에러가 나고, `PRAGMA foreign_keys`는 아무 일도
+            // 하지 않는다(최종 검토). 그래서 `PRAGMA`는 모두 트랜잭션 없이 실행한다.
+            SqlDialect::Sqlite => !self.is_any(0, &["VACUUM", "ATTACH", "DETACH", "PRAGMA"]),
             SqlDialect::MySql => true,
         }
     }
 
     /// PostgreSQL 서버에서 트랜잭션 블록 안에 둘 수 없는 문장인지.
     fn postgres_outside_block(&self) -> bool {
-        // 앞 몇 단어 안의 `CONCURRENTLY`(`CREATE UNIQUE INDEX CONCURRENTLY`, `REINDEX (VERBOSE) TABLE CONCURRENTLY`).
-        let concurrently = (1..6).any(|index| self.is(index, "CONCURRENTLY"));
+        // 같은 깊이의 앞 몇 단어 안의 `CONCURRENTLY`(`CREATE UNIQUE INDEX CONCURRENTLY`, `REINDEX (VERBOSE, TABLESPACE x)
+        // TABLE CONCURRENTLY`). 괄호 묶음은 한 단어로 센다.
+        let concurrently = self
+            .same_depth(1, self.tokens.len())
+            .take(4)
+            .any(|index| self.is(index, "CONCURRENTLY"));
         if self.is(0, "VACUUM") || (self.is(0, "ALTER") && self.is(1, "SYSTEM")) {
             return true;
         }
         if self.is(0, "DISCARD") && self.is(1, "ALL") {
             return true;
         }
-        // 대상 없는 `CLUSTER`(`CLUSTER`, `CLUSTER VERBOSE`)만 블록 밖이다.
+        // 대상 없는 `CLUSTER`(`CLUSTER`, `CLUSTER VERBOSE`, `CLUSTER (VERBOSE)`)만 블록 밖이다.
         if self.is(0, "CLUSTER")
-            && self
-                .same_depth(1, self.tokens.len())
-                .all(|index| self.is(index, "VERBOSE"))
+            && self.same_depth(1, self.tokens.len()).all(|index| {
+                self.is(index, "VERBOSE") || self.tokens[index].kind == TokenKind::LParen
+            })
         {
             return true;
         }

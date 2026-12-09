@@ -139,6 +139,23 @@ pub fn close_rule(
     }
 }
 
+/// 실행 중인 문장을 취소하면 트랜잭션을 잃는지(#63 최종 검토). 잃으면 그 트랜잭션 상태다. 다시 실행과 탭 닫기·옮기기는
+/// 실행 중인 문장을 취소한다. 드라이버가 트랜잭션 안의 읽기 취소에도 트랜잭션이 남는다고 하지 않으면(PostgreSQL) 읽기를
+/// 취소해도 트랜잭션이 실패해 커밋하지 않은 변경을 잃으므로 묻는다. 쓰기는 실행 중인 쓰기 확인이 따로 묻지만, 같은
+/// 드라이버에서는 트랜잭션도 잃으므로 함께 적는다. 읽기 전용 연결은 잃을 쓰기가 없다.
+pub fn cancel_loses_transaction(
+    access: AccessMode,
+    running: Option<&str>,
+    transaction: TransactionStatus,
+    read_cancel_keeps_transaction: bool,
+) -> Option<TransactionStatus> {
+    (running.is_some()
+        && access == AccessMode::ReadWrite
+        && transaction != TransactionStatus::Idle
+        && !read_cancel_keeps_transaction)
+        .then_some(transaction)
+}
+
 /// 연결을 버리면(다른 연결로 연결, 다시 연결, 연결된 항목 삭제, 창 닫기) 잃는 작업.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LosingWork {
@@ -224,8 +241,8 @@ mod tests {
     use dadb_core::TransactionStatus;
 
     use super::{
-        CloseHow, LosingWork, RiskLine, RunCheck, check_run, close_rule, losing_work, risk_text,
-        statement_preview,
+        CloseHow, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, close_rule,
+        losing_work, risk_text, statement_preview,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -382,6 +399,37 @@ mod tests {
         for transaction in [Idle, InTransaction, Failed] {
             assert_eq!(losing_work(PG, ReadOnly, write, transaction), None);
         }
+    }
+
+    /// 실행 중인 문장을 취소하면 트랜잭션을 잃는 경우: 트랜잭션 안이고, 드라이버가 읽기 취소에도 트랜잭션이 남는다고
+    /// 하지 않으며(PostgreSQL), 쓰기 연결일 때(#63 최종 검토).
+    #[test]
+    fn cancel_loses_transaction_only_where_cancel_fails_it() {
+        use AccessMode::{ReadOnly, ReadWrite};
+        use TransactionStatus::{Failed, Idle, InTransaction};
+        let read = Some("SELECT pg_sleep(10)");
+
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, InTransaction, false),
+            Some(InTransaction)
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, Failed, false),
+            Some(Failed)
+        );
+        assert_eq!(cancel_loses_transaction(ReadWrite, read, Idle, false), None);
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, read, InTransaction, true),
+            None
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadOnly, read, InTransaction, false),
+            None
+        );
+        assert_eq!(
+            cancel_loses_transaction(ReadWrite, None, InTransaction, false),
+            None
+        );
     }
 
     /// 실행 중인 읽기 뒤에 받아서 버리는 중인 쓰기가 있으면 그 쓰기를 넣는다(#63, 22-1).

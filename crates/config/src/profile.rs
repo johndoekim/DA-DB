@@ -320,7 +320,18 @@ impl ConnectionProfile {
             target,
             access: self.access,
             purpose: dadb_core::ConnectionPurpose::Editor,
-            commit: self.commit,
+            commit: self.effective_commit(),
+        }
+    }
+
+    /// 연결할 때 쓰는 커밋 방식(#63). 읽기 전용 연결은 늘 자동 커밋이다. 커밋할 쓰기가 없는데 수동 커밋이면 조회 한 번에
+    /// 트랜잭션이 열려 누를 때까지 잠금(PostgreSQL `AccessShareLock`, MySQL 메타데이터 잠금)과 스냅숏을 쥐고, 운영 DB의
+    /// `ALTER TABLE`과 그 뒤 쿼리를 막는다(최종 검토). 저장한 값은 그대로라 읽기 전용을 끄면 저장한 방식으로 연결한다.
+    #[must_use]
+    pub fn effective_commit(&self) -> CommitMode {
+        match self.access {
+            AccessMode::ReadOnly => CommitMode::Auto,
+            AccessMode::ReadWrite => self.commit,
         }
     }
 }
@@ -1062,6 +1073,21 @@ mod tests {
             Target::File(FileTarget { path }) => assert_eq!(path, PathBuf::from("app.db")),
             Target::Network(_) => panic!("파일 대상이어야 한다"),
         }
+    }
+
+    /// 읽기 전용 연결은 저장한 커밋 방식과 상관없이 자동 커밋으로 연결한다. 저장한 값은 그대로다(#63 최종 검토).
+    #[test]
+    fn read_only_connects_with_auto_commit() {
+        use dadb_core::CommitMode;
+
+        let mut profile =
+            build_profile(ConnectionId(1), "postgres", &input("localhost", "5432")).unwrap();
+        profile.commit = CommitMode::Manual;
+
+        assert_eq!(profile.config(None).commit, CommitMode::Manual);
+        profile.access = AccessMode::ReadOnly;
+        assert_eq!(profile.config(None).commit, CommitMode::Auto);
+        assert_eq!(profile.commit, CommitMode::Manual);
     }
 
     #[test]

@@ -54,6 +54,9 @@ const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인
 const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
 const MANUAL_COMMIT_HELP: &str =
     "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남는다. 연결한 동안 에디터 위에서 바꿀 수 있다";
+/// 읽기 전용이면 수동 커밋 칸 아래에 보인다(#63 최종 검토). 칸의 값은 남아 읽기 전용을 끄면 그 값으로 연결한다.
+const MANUAL_COMMIT_READ_ONLY_HELP: &str =
+    "읽기 전용 연결은 자동 커밋으로 연결한다. 조회가 트랜잭션을 열어 잠금을 쥔 채 남지 않게 한다";
 
 /// 이름 목록에서 하나를 고르는 상자의 상태. TLS 모드는 [`TlsKind::ALL`]의 이름, DB는 드라이버 이름이다.
 type NameSelect = SelectState<SearchableVec<&'static str>>;
@@ -746,12 +749,19 @@ impl ConnectionForm {
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_read_only(*checked, window, cx);
             }));
+        let read_only_access = self.access == AccessMode::ReadOnly;
         let manual_commit = Checkbox::new("conn-form-manual-commit")
             .label("수동 커밋")
             .checked(self.commit == CommitMode::Manual)
+            .disabled(read_only_access)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_manual_commit(*checked, window, cx);
             }));
+        let manual_commit_help = if read_only_access {
+            MANUAL_COMMIT_READ_ONLY_HELP
+        } else {
+            MANUAL_COMMIT_HELP
+        };
         v_flex()
             .gap_1()
             .pl(INDENT)
@@ -760,7 +770,12 @@ impl ConnectionForm {
             .child(read_only)
             .child(Label::new(READ_ONLY_HELP).text_xs().text_color(muted))
             .child(manual_commit)
-            .child(Label::new(MANUAL_COMMIT_HELP).text_xs().text_color(muted))
+            .child(
+                Label::new(manual_commit_help)
+                    .id("conn-form-manual-commit-help")
+                    .text_xs()
+                    .text_color(muted),
+            )
     }
 }
 

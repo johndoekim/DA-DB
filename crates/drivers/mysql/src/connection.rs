@@ -78,6 +78,14 @@ pub(crate) struct MySqlConnection {
     commit: CommitMode,
 }
 
+/// 커밋 방식의 `autocommit` 값. 수동이면 `0`이다.
+pub(crate) fn autocommit_value(mode: CommitMode) -> u8 {
+    match mode {
+        CommitMode::Auto => 1,
+        CommitMode::Manual => 0,
+    }
+}
+
 impl MySqlConnection {
     pub(crate) fn new(established: Established, cancel: Arc<MySqlCancelHandle>) -> Self {
         Self {
@@ -94,13 +102,15 @@ impl MySqlConnection {
     /// 서버의 `autocommit`을 커밋 방식에 맞춘다. 수동이면 `0`이다(DDL은 그래도 저절로 커밋된다). 자동으로 바꾸면 서버가
     /// 열린 트랜잭션을 커밋한다.
     pub(crate) async fn apply_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
-        let value = match mode {
-            CommitMode::Auto => 1,
-            CommitMode::Manual => 0,
-        };
-        self.command(&format!("SET autocommit = {value}")).await?;
+        self.command(&format!("SET autocommit = {}", autocommit_value(mode)))
+            .await?;
         self.commit = mode;
         Ok(())
+    }
+
+    /// 연결할 때 `SET`으로 건 커밋 방식을 적는다([`autocommit_value`]).
+    pub(crate) fn commit_applied(&mut self, mode: CommitMode) {
+        self.commit = mode;
     }
 
     /// 서버가 알려 준 상태 플래그를 트랜잭션 칸에 옮긴다.

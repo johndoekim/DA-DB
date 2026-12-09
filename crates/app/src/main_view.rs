@@ -10,8 +10,8 @@ use dadb_config::{
     connection_label,
 };
 use dadb_core::{
-    CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SqlDialect, SshConfig,
-    SshFailure, TransactionStatus, statements_to_run,
+    AccessMode, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError,
+    SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -56,9 +56,12 @@ use crate::query_state::{
     finish_text, line_col,
 };
 use crate::result_panel::{FetchMode, ResultPanel};
-use crate::run_guard::{LosingWork, RiskLine, RunCheck, check_run, losing_work};
+use crate::run_guard::{
+    LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
+};
 use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
+    SetModeError,
 };
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::TabKey;
@@ -586,18 +589,39 @@ impl MainView {
             });
             return;
         }
-        let check = {
+        let (check, losing_transaction) = {
             let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
-            check_run(&statements, dialect, access, self.busy_sql(key, cx))
+            let busy = self.busy_sql(key, cx);
+            // 다시 실행은 실행 중인 문장을 취소한다. PostgreSQL 트랜잭션 안이면 트랜잭션도 잃는다(#63 최종 검토).
+            let losing = cancel_loses_transaction(
+                access,
+                busy,
+                session.transaction(),
+                session.read_cancel_keeps_transaction(),
+            );
+            (check_run(&statements, dialect, access, busy), losing)
+        };
+        let losing = |running_write: Option<String>| {
+            (running_write.is_some() || losing_transaction.is_some()).then_some(LosingWork {
+                running_write,
+                transaction: losing_transaction,
+            })
         };
         match check {
-            RunCheck::Go => self.run(tab, source, ranges, FetchMode::OnScroll, cx),
+            RunCheck::Go if losing_transaction.is_none() => {
+                self.run(tab, source, ranges, FetchMode::OnScroll, cx);
+            }
+            RunCheck::Go => {
+                let work = losing(None);
+                self.confirm_then_run((tab, key), source, ranges, work, Vec::new(), window, cx);
+            }
             RunCheck::Blocked => results.update(cx, ResultPanel::show_read_only_blocked),
             RunCheck::Ask {
                 running_write,
                 risks,
             } => {
-                self.confirm_then_run((tab, key), source, ranges, running_write, risks, window, cx);
+                let work = losing(running_write);
+                self.confirm_then_run((tab, key), source, ranges, work, risks, window, cx);
             }
         }
     }
@@ -615,7 +639,7 @@ impl MainView {
         (tab, key): (TabKey, LiveKey),
         source: String,
         ranges: Vec<Range<usize>>,
-        running_write: Option<String>,
+        losing: Option<LosingWork>,
         risks: Vec<RiskLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -644,13 +668,10 @@ impl MainView {
                 open_risk_confirm(window, cx, &label.name, label.tag, &risks, Rc::clone(&run));
             })
         };
-        match running_write {
-            Some(preview) => {
-                // 다시 실행은 같은 연결이라 트랜잭션은 남는다. 실행 중인 쓰기만 묻는다.
-                let work = LosingWork {
-                    running_write: Some(preview),
-                    transaction: None,
-                };
+        match losing {
+            // 다시 실행은 같은 연결이라 트랜잭션은 남는다. 실행 중인 쓰기와, 그 문장을 취소해 트랜잭션이 실패하는
+            // 경우(PostgreSQL)만 묻는다.
+            Some(work) => {
                 open_losing_work_confirm(window, cx, &work, RunningAction::Run, ask_risks);
             }
             None => ask_risks(window, cx),
@@ -1168,7 +1189,8 @@ impl MainView {
     }
 
     /// `tab`의 결과 패널이 들고 있는 실행 중인 쓰기. 탭을 닫거나 탭의 연결을 바꾸면 취소된다. 연결은 그대로라
-    /// 트랜잭션은 넣지 않는다. 더 받을 행이 남은 쓰기 결과는 닫기 규칙이 취소하지 않으므로 넣지 않는다(#63).
+    /// 트랜잭션은 넣지 않는다. 다만 그 문장을 취소해 트랜잭션이 실패하면(PostgreSQL) 넣는다(#63 최종 검토). 더 받을 행이
+    /// 남은 쓰기 결과는 닫기 규칙이 취소하지 않으므로 넣지 않는다(#63).
     fn tab_running_write(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
         let key = self.workspace.read(cx).connection_of(tab)?;
         let session = self.live(key)?.session.as_ref()?;
@@ -1176,11 +1198,18 @@ impl MainView {
         if last.tab != tab {
             return None;
         }
+        let busy = self.busy_sql(key, cx);
+        let transaction = cancel_loses_transaction(
+            session.access(),
+            busy,
+            session.transaction(),
+            session.read_cancel_keeps_transaction(),
+        );
         losing_work(
             session.dialect(),
             session.access(),
-            self.busy_sql(key, cx),
-            TransactionStatus::Idle,
+            busy,
+            transaction.unwrap_or(TransactionStatus::Idle),
         )
     }
 
@@ -1795,7 +1824,11 @@ impl MainView {
                     self.panel
                         .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
                 }
-                Some((*run, commit_mode_text(*mode, result), result.as_ref().err()))
+                let error = match result {
+                    Err(SetModeError::Query(error)) => Some(error),
+                    Ok(()) | Err(SetModeError::TransactionOpen) => None,
+                };
+                Some((*run, commit_mode_text(*mode, result), error))
             }
             _ => None,
         };
@@ -1808,17 +1841,21 @@ impl MainView {
             }
             return;
         }
-        // 아래 상태 줄의 값은 앞 이벤트까지 맞춘 값이다. 문장을 보내기 직전(`Statement`)이면 그 문장 앞의 상태다.
-        let shown = self
-            .shown_transaction(key, cx)
-            .unwrap_or(TransactionStatus::Idle);
-        if let (SessionEvent::Statement { run, index, .. }, Some(last)) = (
+        if let (
+            SessionEvent::Statement {
+                run,
+                index,
+                transaction,
+                ..
+            },
+            Some(last),
+        ) = (
             &event,
             self.live_mut(key).and_then(|live| live.last_run.as_mut()),
         ) && last.run == *run
         {
             last.current = *index;
-            last.before_statement = shown;
+            last.before_statement = *transaction;
         }
         let lost = matches!(
             &event,
@@ -1907,7 +1944,9 @@ impl MainView {
         let Some(command) = live.transaction_command.take() else {
             return;
         };
-        if let Some(results) = self.results_of(command.tab, cx) {
+        // 기다리는 동안 그 탭이 다른 연결로 옮겼으면 그 탭에 보이지 않는다(그 연결의 일이 아니다).
+        let same = self.workspace.read(cx).connection_of(command.tab) == Some(key);
+        if same && let Some(results) = self.results_of(command.tab, cx) {
             results.update(cx, |results, cx| results.set_notice(text, cx));
         }
         cx.notify();
@@ -1921,6 +1960,7 @@ impl MainView {
         let Some(ConnectionStatus::Connected {
             transaction,
             commit,
+            access,
             ..
         }) = self.panel.read(cx).status_of(key)
         else {
@@ -1932,7 +1972,12 @@ impl MainView {
                 .results_on(key, cx)
                 .iter()
                 .any(|results| results.read(cx).state(cx).is_busy());
-        Some(TransactionBar::of(*commit, *transaction, working))
+        Some(TransactionBar::of(
+            *commit,
+            *transaction,
+            working,
+            *access == AccessMode::ReadOnly,
+        ))
     }
 
     fn commit_transaction(
@@ -2249,7 +2294,9 @@ struct FileBar {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TransactionBar {
     commit: CommitMode,
-    /// 커밋 방식을 바꿀 수 있다: 트랜잭션 밖이고 연결이 일하지 않는다.
+    /// 읽기 전용 연결이다. 늘 자동 커밋이고 바꿀 수 없다(#63 최종 검토).
+    read_only: bool,
+    /// 커밋 방식을 바꿀 수 있다: 쓰기 연결이고, 트랜잭션 밖이고, 연결이 일하지 않는다.
     can_switch: bool,
     /// 커밋·롤백할 수 있다: 트랜잭션이 열려 있고(실패 포함) 연결이 일하지 않는다.
     can_finish: bool,
@@ -2257,11 +2304,18 @@ struct TransactionBar {
 
 impl TransactionBar {
     /// `working`: 연결이 실행 중이거나(첫 응답 대기, 취소 중, CSV로 이어 받는 중) 앞 커밋·롤백의 답을 기다린다.
-    fn of(commit: CommitMode, transaction: TransactionStatus, working: bool) -> Self {
+    /// `read_only`: 읽기 전용 연결이다. 수동 커밋이면 조회 한 번에 트랜잭션이 열려 잠금을 쥔 채 남으므로 늘 자동이다.
+    fn of(
+        commit: CommitMode,
+        transaction: TransactionStatus,
+        working: bool,
+        read_only: bool,
+    ) -> Self {
         let open = transaction != TransactionStatus::Idle;
         Self {
             commit,
-            can_switch: !working && !open,
+            read_only,
+            can_switch: !working && !open && !read_only,
             can_finish: !working && open,
         }
     }
@@ -2278,7 +2332,7 @@ mod transaction_bar_tests {
     fn buttons_follow_transaction_and_work() {
         use TransactionStatus::{Failed, Idle, InTransaction};
         let bar = |transaction, working| {
-            let bar = TransactionBar::of(CommitMode::Manual, transaction, working);
+            let bar = TransactionBar::of(CommitMode::Manual, transaction, working, false);
             (bar.can_switch, bar.can_finish)
         };
 
@@ -2288,6 +2342,20 @@ mod transaction_bar_tests {
         for transaction in [Idle, InTransaction, Failed] {
             assert_eq!(bar(transaction, true), (false, false));
         }
+    }
+
+    /// 읽기 전용 연결은 커밋 방식을 바꿀 수 없다. 직접 연 트랜잭션은 끝낼 수 있다(#63 최종 검토).
+    #[test]
+    fn read_only_cannot_switch() {
+        let idle = TransactionBar::of(CommitMode::Auto, TransactionStatus::Idle, false, true);
+        assert!(!idle.can_switch);
+        let open = TransactionBar::of(
+            CommitMode::Auto,
+            TransactionStatus::InTransaction,
+            false,
+            true,
+        );
+        assert!(open.can_finish);
     }
 }
 
@@ -2386,6 +2454,10 @@ impl MainView {
     /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 둔다.
     fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
         let (mode_label, mode_tip) = match bar.commit {
+            CommitMode::Auto if bar.read_only => (
+                "자동 커밋",
+                "읽기 전용 연결은 늘 자동 커밋이다(조회가 트랜잭션을 열어 잠금을 쥔 채 남지 않게)",
+            ),
             CommitMode::Auto => (
                 "자동 커밋",
                 "문장마다 바로 커밋한다. 누르면 수동 커밋으로 바꾼다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없다)",
@@ -4086,8 +4158,14 @@ mod tests {
         })
         .unwrap();
         assert!(cx.update(|cx| form.read(cx).read_only_checked()));
-        // 운영 DB는 수동 커밋도 켠다(#63).
+        // 운영 DB는 수동 커밋도 켠다(#63). 읽기 전용인 동안은 자동 커밋으로 연결하고 칸을 끈다(최종 검토).
         assert!(cx.update(|cx| form.read(cx).manual_commit_checked()));
+        assert!(disabled(cx, handle, "conn-form-manual-commit"));
+        let help = shown(cx, handle, "conn-form-manual-commit-help").unwrap_or_default();
+        assert!(
+            help.starts_with("읽기 전용 연결은 자동 커밋으로 연결한다"),
+            "{help}"
+        );
         cx.update_window(handle, |_, window, cx| {
             form.update(cx, |form, cx| form.set_read_only(false, window, cx));
         })

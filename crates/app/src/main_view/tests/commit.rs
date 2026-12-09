@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dadb_config::{PasswordStorage, SecretChange, SecretChanges};
-use dadb_core::CommitMode;
+use dadb_core::{AccessMode, CommitMode};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
 use super::{
     Fixture, button_label, click, connect_with, connected, disabled, executed, open_main_view,
-    press, press_connect, profiles, query_state, run_sql, save_profile, settle, shown,
-    start_write_sleep, wait_saved, wait_shown,
+    press, press_connect, profiles, query_state, run_sql, save_profile, settle, shown, start_sleep,
+    start_write_sleep, type_and_run, type_sql, wait_executing, wait_saved, wait_shown,
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::fake_driver::FakeState;
@@ -24,10 +24,20 @@ use crate::query_state::{
 fn connected_manual(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
+    connected_saved(cx, CommitMode::Manual, AccessMode::ReadWrite)
+}
+
+/// `commit`, `access`로 저장한 `로컬 PG`에 연결한다.
+fn connected_saved(
+    cx: &mut TestAppContext,
+    commit: CommitMode,
+    access: AccessMode,
+) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
     let (handle, view, state, fixture) = open_main_view(cx);
     save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, None);
     let mut profile = profiles(cx, &view)[0].clone();
-    profile.commit = CommitMode::Manual;
+    profile.commit = commit;
+    profile.access = access;
     let store = cx.update(|cx| view.read(cx).store.clone());
     store.update(cx, |store, cx| {
         store.upsert(profile, SecretChanges::password(SecretChange::Keep), cx);
@@ -354,4 +364,89 @@ fn draining_write_is_losing_work(cx: &mut TestAppContext) {
         matches!(query_state(cx, &view), QueryState::Done { .. })
     });
     assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+}
+
+/// 읽기 전용 연결은 수동 커밋으로 저장했어도 자동 커밋으로 연결하고 바꿀 수 없다. 조회가 트랜잭션을 열어 잠금을 쥔 채
+/// 남지 않는다(최종 검토).
+#[gpui_kit::test]
+fn read_only_connection_is_auto_commit(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected_saved(cx, CommitMode::Manual, AccessMode::ReadOnly);
+
+    run_sql(cx, handle, &view, "select fake rows 3");
+
+    assert!(
+        !log(&state).iter().any(|e| e == "begin"),
+        "{:?}",
+        log(&state)
+    );
+    let status = conn_status(cx, handle);
+    assert!(!status.contains("수동 커밋"), "{status}");
+    assert!(!status.contains("트랜잭션"), "{status}");
+    assert_eq!(
+        button_label(cx, handle, "commit-mode").as_deref(),
+        Some("자동 커밋")
+    );
+    assert!(disabled(cx, handle, "commit-mode"));
+}
+
+/// PostgreSQL 트랜잭션 안에서 실행 중인 읽기를 다시 실행으로 취소하면 트랜잭션이 실패하므로 묻는다. [계속 기다림]이면
+/// 취소하지 않는다(최종 검토 C1).
+#[gpui_kit::test]
+fn rerun_over_running_read_in_transaction_asks(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "begin");
+    start_sleep(cx, handle, &view, &state);
+
+    type_and_run(cx, handle, &view, "select fake rows 1");
+    wait_shown(cx, handle, "losing-confirm");
+
+    let line = shown(cx, handle, "losing-transaction").unwrap_or_default();
+    assert!(line.contains("롤백"), "{line}");
+    click(cx, handle, "losing-keep");
+    cx.run_until_parked();
+    assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+}
+
+/// 드라이버가 읽기 취소에도 트랜잭션이 남는다고 하면(MySQL·SQLite) 묻지 않고 다시 실행한다.
+#[gpui_kit::test]
+fn rerun_over_running_read_keeps_transaction_without_asking(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    state
+        .read_cancel_keeps_transaction
+        .store(true, Ordering::SeqCst);
+    let status = connect_with(cx, handle, &view, &state, "pw");
+    assert!(matches!(status, ConnectionStatus::Connected { .. }));
+    run_sql(cx, handle, &view, "begin");
+    start_sleep(cx, handle, &view, &state);
+
+    run_sql(cx, handle, &view, "select fake rows 1");
+
+    assert_eq!(query_state(cx, &view), QueryState::Done { rows: 1 });
+    assert!(shown(cx, handle, "losing-confirm").is_none());
+}
+
+/// 여러 문장 실행에서 앞 문장이 커밋한 뒤 취소된 문장은 트랜잭션을 되돌리지 않았으므로 알리지 않는다. 문장 앞의 상태를
+/// 세션이 싣는다(최종 검토 I4).
+#[gpui_kit::test]
+fn cancel_after_commit_in_script_is_not_told(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    state.cancel_rolls_back.store(true, Ordering::SeqCst);
+    run_sql(cx, handle, &view, "begin");
+    type_sql(
+        cx,
+        handle,
+        &view,
+        "fake update;\ncommit;\nupdate fake sleep where true;",
+    );
+    press(cx, handle, "ctrl-a");
+    press(cx, handle, "ctrl-enter");
+    wait_executing(&state, "update fake sleep where true");
+
+    click(cx, handle, "cancel-query");
+    settle(cx, |cx| {
+        matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+    });
+
+    assert!(notice(cx, handle).is_none(), "{:?}", notice(cx, handle));
 }

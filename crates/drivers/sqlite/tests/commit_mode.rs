@@ -83,6 +83,43 @@ async fn catalog_connection_is_always_auto() {
     ));
 }
 
+/// 트랜잭션 안의 읽기를 취소해도 트랜잭션과 앞의 쓰기가 남는다. 열린 결과 닫기 규칙이 SQLite 엔진에서 트랜잭션 안 읽기를
+/// 취소하는 근거다(`read_cancel_keeps_transaction`, 54-3, #63 최종 검토).
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_read_keeps_transaction_and_earlier_write() {
+    let db = Db::new(&format!(
+        "CREATE TABLE t (a INTEGER); {} INSERT INTO t SELECT i FROM n",
+        numbers(30_000)
+    ));
+    let mut conn = connect(&db.config()).await;
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    command(conn.as_mut(), "BEGIN").await;
+    command(conn.as_mut(), "INSERT INTO t VALUES (-1)").await;
+    {
+        let Execution::Rows(mut stream) = conn.execute("SELECT a FROM t").await.unwrap() else {
+            panic!("열 있는 결과여야 한다");
+        };
+        stream.next_chunk(CHUNK).await.unwrap();
+        cancel.cancel().await.unwrap();
+        drop(stream);
+    }
+    cancel.reset();
+
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT count(*) FROM t WHERE a = -1").await,
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    assert_eq!(
+        rows_in_t(&db),
+        30_000,
+        "커밋 전이라 다른 프로그램은 보지 못한다"
+    );
+    command(conn.as_mut(), "COMMIT").await;
+    assert_eq!(rows_in_t(&db), 30_001);
+}
+
 /// 트랜잭션 안의 쓰기 결과를 취소로 닫으면 엔진이 트랜잭션을 되돌린다. 다음 문장을 기다리지 않고 상태 칸이 맞는다
 /// (35-4).
 #[tokio::test(flavor = "multi_thread")]

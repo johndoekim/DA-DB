@@ -42,8 +42,9 @@ pub fn finish_text(
 /// 커밋 방식 단추의 결과(#63). 알림 줄에 보인다.
 pub fn commit_mode_text(
     mode: dadb_core::CommitMode,
-    result: &Result<(), dadb_core::QueryError>,
+    result: &Result<(), crate::session::SetModeError>,
 ) -> String {
+    use crate::session::SetModeError;
     match (mode, result) {
         (dadb_core::CommitMode::Manual, Ok(())) => {
             "수동 커밋으로 바꿨다. 커밋하거나 롤백할 때까지 변경이 트랜잭션에 남는다".to_owned()
@@ -51,7 +52,12 @@ pub fn commit_mode_text(
         (dadb_core::CommitMode::Auto, Ok(())) => {
             "자동 커밋으로 바꿨다. 문장마다 바로 커밋한다".to_owned()
         }
-        (_, Err(error)) => format!("커밋 방식을 바꾸지 못했다: {}", query_error_text(error)),
+        (_, Err(SetModeError::TransactionOpen)) => {
+            "트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았다. 먼저 커밋하거나 롤백한다".to_owned()
+        }
+        (_, Err(SetModeError::Query(error))) => {
+            format!("커밋 방식을 바꾸지 못했다: {}", query_error_text(error))
+        }
     }
 }
 
@@ -1799,7 +1805,7 @@ mod transaction_text_tests {
     use dadb_core::{CommandOutcome, CommitMode, QueryError};
 
     use super::{COMMIT_ROLLED_BACK_TEXT, commit_mode_text, finish_text};
-    use crate::session::FinishKind;
+    use crate::session::{FinishKind, SetModeError};
 
     #[test]
     fn finish_tells_what_happened() {
@@ -1834,8 +1840,15 @@ mod transaction_text_tests {
         assert!(commit_mode_text(CommitMode::Manual, &Ok(())).starts_with("수동 커밋으로 바꿨다"));
         assert!(commit_mode_text(CommitMode::Auto, &Ok(())).starts_with("자동 커밋으로 바꿨다"));
         assert!(
-            commit_mode_text(CommitMode::Auto, &Err(QueryError::Cancelled))
-                .starts_with("커밋 방식을 바꾸지 못했다: ")
+            commit_mode_text(
+                CommitMode::Auto,
+                &Err(SetModeError::Query(QueryError::Cancelled))
+            )
+            .starts_with("커밋 방식을 바꾸지 못했다: ")
+        );
+        assert!(
+            commit_mode_text(CommitMode::Auto, &Err(SetModeError::TransactionOpen))
+                .starts_with("트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았다")
         );
     }
 }

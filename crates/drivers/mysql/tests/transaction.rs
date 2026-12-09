@@ -173,6 +173,66 @@ async fn checks(server: Server) {
     commit_after_statement_error(conn).await;
     commit_after_deadlock(&running).await;
     manual_commit_mode(&running).await;
+    read_cancel_keeps_transaction(&running).await;
+}
+
+/// 서버가 KILL을 받으면 1317로 멈추는, 오래 걸리는 읽기(행마다 5초). `tests/cancel.rs`의 문장과 같은 꼴이다.
+const LONG_READ: &str = "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 \
+     UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6) AS t WHERE SLEEP(5) = 0";
+
+/// 트랜잭션 안의 읽기를 취소해도(KILL QUERY) 트랜잭션과 앞의 쓰기가 남는다. 열린 결과 닫기 규칙이 MySQL·MariaDB 서버에서
+/// 트랜잭션 안 읽기를 취소하는 근거다(`read_cancel_keeps_transaction`, 54-3, #63 최종 검토).
+async fn read_cancel_keeps_transaction(running: &Running) {
+    let config = running.config().await;
+    let mut conn = connect(&config).await;
+    let mut other = connect(&config).await;
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    command(conn.as_mut(), "CREATE TABLE rc (id INT PRIMARY KEY)").await;
+    command(conn.as_mut(), "BEGIN").await;
+    command(conn.as_mut(), "INSERT INTO rc VALUES (1)").await;
+    cancel.reset();
+
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel().await
+    });
+    let read = async {
+        if let Execution::Rows(mut stream) = conn.execute(LONG_READ).await? {
+            while stream.next_chunk(CHUNK).await?.is_some() {}
+        }
+        Ok::<_, dadb_core::QueryError>(())
+    }
+    .await;
+    canceller
+        .await
+        .expect("취소 작업이 끝나야 한다")
+        .expect("취소 요청이 닿아야 한다");
+
+    assert!(
+        matches!(read, Err(dadb_core::QueryError::Cancelled)),
+        "{read:?}"
+    );
+    assert_eq!(
+        watch.get(),
+        TransactionStatus::InTransaction,
+        "읽기 취소 뒤"
+    );
+    conn.cancel_handle().reset();
+    // 같은 트랜잭션에서 앞의 쓰기가 보이고, 다른 연결에서는 커밋 전이라 보이지 않는다.
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT id FROM rc").await,
+        [[Value::Int(1)]]
+    );
+    assert_eq!(
+        all_rows(other.as_mut(), "SELECT id FROM rc").await,
+        Vec::<Vec<Value>>::new()
+    );
+    command(conn.as_mut(), "COMMIT").await;
+    assert_eq!(
+        all_rows(other.as_mut(), "SELECT id FROM rc").await,
+        [[Value::Int(1)]]
+    );
 }
 
 #[tokio::test]

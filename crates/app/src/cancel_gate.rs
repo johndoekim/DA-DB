@@ -35,6 +35,9 @@ struct GateState {
     executing: Option<RunId>,
     /// 이 번호 이하의 실행은 취소됐다. 실행 번호는 늘기만 한다.
     cancelled_upto: Option<RunId>,
+    /// 지금 문장에 취소 요청을 보낸 실행. 문장을 시작하면 지운다. 뒤 실행을 취소해 `cancelled_upto`가 올라도 이
+    /// 실행에는 보내지 않았을 수 있어 따로 든다(#63 최종 검토).
+    cancel_sent: Option<RunId>,
     /// 보냈지만 아직 끝나지 않은 취소 요청 수.
     in_flight: usize,
     closed: bool,
@@ -46,6 +49,8 @@ pub(crate) struct CancelGate {
     state: Mutex<GateState>,
     /// 나가 있는 취소 요청이 하나 끝날 때마다 깨운다.
     settled: Notify,
+    /// 실행을 취소할 때마다 깨운다([`CancelGate::wait_cancelled`]).
+    cancelled: Notify,
 }
 
 impl CancelGate {
@@ -54,6 +59,7 @@ impl CancelGate {
             handle,
             state: Mutex::new(GateState::default()),
             settled: Notify::new(),
+            cancelled: Notify::new(),
         })
     }
 
@@ -64,11 +70,11 @@ impl CancelGate {
         self.cancel_locked(&mut state, run);
     }
 
-    /// `run`을 아직 취소하지 않았으면 [`Self::cancel`]처럼 취소한다. 화면이 이미 취소한 실행의 결과를 세션이
-    /// 닫기 규칙으로 닫을 때 취소 요청을 두 번 보내지 않는다(#63).
+    /// 지금 문장에 `run`의 취소를 아직 보내지 않았으면 [`Self::cancel`]처럼 취소한다. 화면이 이미 취소한 실행의 결과를
+    /// 세션이 닫기 규칙으로 닫을 때 취소 요청을 두 번 보내지 않는다(#63).
     pub(crate) fn cancel_once(self: &Arc<Self>, run: RunId) {
         let mut state = self.lock();
-        if state.cancelled_upto.is_some_and(|upto| run <= upto) {
+        if state.cancel_sent == Some(run) {
             return;
         }
         self.cancel_locked(&mut state, run);
@@ -77,7 +83,22 @@ impl CancelGate {
     fn cancel_locked(self: &Arc<Self>, state: &mut GateState, run: RunId) {
         state.cancelled_upto = Some(state.cancelled_upto.map_or(run, |upto| upto.max(run)));
         if state.executing == Some(run) {
+            state.cancel_sent = Some(run);
             self.send(state);
+        }
+        self.cancelled.notify_waiters();
+    }
+
+    /// `run`이 취소될 때까지 기다린다. 이미 취소됐으면 바로 돌아온다.
+    pub(crate) async fn wait_cancelled(&self, run: RunId) {
+        loop {
+            let mut cancelled = pin!(self.cancelled.notified());
+            // 상태를 보기 전에 알림을 받을 준비를 해서, 그사이 온 취소를 놓치지 않는다.
+            cancelled.as_mut().enable();
+            if self.lock().cancelled_upto.is_some_and(|upto| run <= upto) {
+                return;
+            }
+            cancelled.await;
         }
     }
 
@@ -87,6 +108,17 @@ impl CancelGate {
     /// 시작하면 같은 잠금 안에서 드라이버의 취소 표시를 지우고 "실행 중"을 기록한다. 그래서 이 뒤에 온
     /// 취소만 이 문장의 표시를 남긴다.
     pub(crate) async fn begin(&self, run: RunId, wait: Duration) -> Begin {
+        self.begin_with(run, wait, true).await
+    }
+
+    /// 커밋·롤백과 커밋 방식 바꾸기를 시작하기 전에 부른다. [`Self::begin`]과 같지만 뒤 실행의 취소(`cancelled_upto`)를
+    /// 보지 않는다. 화면은 이 명령을 취소하지 않으므로, 줄 서 있는 동안 뒤 실행을 취소했다고 커밋을 건너뛰지 않는다(#63
+    /// 최종 검토).
+    pub(crate) async fn begin_command(&self, run: RunId, wait: Duration) -> Begin {
+        self.begin_with(run, wait, false).await
+    }
+
+    async fn begin_with(&self, run: RunId, wait: Duration, honor_cancel: bool) -> Begin {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let mut settled = pin!(self.settled.notified());
@@ -97,12 +129,13 @@ impl CancelGate {
                 if state.closed {
                     return Begin::Closed;
                 }
-                if state.cancelled_upto.is_some_and(|upto| run <= upto) {
+                if honor_cancel && state.cancelled_upto.is_some_and(|upto| run <= upto) {
                     return Begin::Cancelled;
                 }
                 if state.in_flight == 0 || tokio::time::Instant::now() >= deadline {
                     self.handle.reset();
                     state.executing = Some(run);
+                    state.cancel_sent = None;
                     return Begin::Go;
                 }
             }
@@ -138,8 +171,10 @@ impl CancelGate {
         state.closed = true;
         if let Some(run) = state.executing {
             state.cancelled_upto = Some(state.cancelled_upto.map_or(run, |upto| upto.max(run)));
+            state.cancel_sent = Some(run);
             self.send(&mut state);
         }
+        self.cancelled.notify_waiters();
     }
 
     fn send(self: &Arc<Self>, state: &mut GateState) {
@@ -282,6 +317,55 @@ mod tests {
 
         settle_cancels(&recorder, 1).await;
         assert_eq!(recorder.cancels(), 1);
+    }
+
+    /// 뒤 실행을 먼저 취소했어도(지금 문장에는 보내지 않음) `cancel_once`는 지금 실행에 보낸다(#63 최종 검토).
+    #[tokio::test]
+    async fn cancel_once_sends_after_later_run_was_cancelled() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Go);
+
+        gate.cancel(R2);
+        gate.cancel_once(R1);
+        settle_cancels(&recorder, 1).await;
+
+        assert_eq!(recorder.cancels(), 1);
+    }
+
+    /// 커밋·롤백은 뒤 실행의 취소에 걸리지 않는다. 닫힌 세션이면 시작하지 않는다.
+    #[tokio::test]
+    async fn begin_command_ignores_later_cancel() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        gate.cancel(R2);
+
+        assert_eq!(gate.begin(R1, WAIT).await, Begin::Cancelled);
+        assert_eq!(gate.begin_command(R1, WAIT).await, Begin::Go);
+        gate.end();
+        gate.close();
+        assert_eq!(gate.begin_command(R2, WAIT).await, Begin::Closed);
+    }
+
+    /// 취소를 기다리는 쪽은 그 실행(이나 뒤 실행)이 취소되면 깨어난다.
+    #[tokio::test]
+    async fn wait_cancelled_wakes_on_cancel() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.wait_cancelled(R1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+
+        gate.cancel(R2);
+
+        tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        // 이미 취소된 실행은 바로 돌아온다.
+        tokio::time::timeout(WAIT, gate.wait_cancelled(R1))
+            .await
+            .unwrap();
     }
 
     /// 이미 취소한 실행은 `cancel_once`가 다시 보내지 않는다. 취소하지 않은 실행이면 보낸다(#63).

@@ -59,10 +59,12 @@ impl Default for SessionOptions {
 pub enum SessionEvent {
     /// 실행의 `index`번째(0부터) 문장의 차례가 됐다. 문장은 모두 `count`개다. 보내기 직전에 보낸다. 그
     /// 실행이 이미 취소됐으면 그 문장은 보내지 않고, 이 이벤트 뒤에 취소로 끝난다(앞 문장들은 실행됐다).
+    /// `transaction`은 이 문장을 보내기 직전의 트랜잭션 상태다(앞 문장까지 반영, #63 28-1).
     Statement {
         run: RunId,
         index: usize,
         count: usize,
+        transaction: TransactionStatus,
     },
     /// 열이 있는 결과가 열렸다.
     Columns {
@@ -96,7 +98,7 @@ pub enum SessionEvent {
     CommitModeSet {
         run: RunId,
         mode: CommitMode,
-        result: Result<(), QueryError>,
+        result: Result<(), SetModeError>,
     },
     /// 커밋이나 롤백이 끝났다(#63). 트랜잭션이 없었으면 보내지 않고 `Ok(Done)`이다.
     Finished {
@@ -171,6 +173,16 @@ enum Command {
         run: RunId,
         kind: FinishKind,
     },
+}
+
+/// 커밋 방식을 바꾸지 못한 까닭(#63).
+#[derive(Debug)]
+pub enum SetModeError {
+    /// 트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았다. MySQL 서버는 `autocommit`을 켜면서 열린 트랜잭션을 커밋해
+    /// 버린다(수행계획서 3.5). 화면도 막지만 상태 칸이 늦을 수 있어 세션이 다시 본다(최종 검토).
+    TransactionOpen,
+    /// 드라이버가 실패했다.
+    Query(QueryError),
 }
 
 /// 트랜잭션을 끝내는 방법(#63).
@@ -352,6 +364,7 @@ struct Started {
     transaction: Arc<TransactionWatch>,
     commit: CommitMode,
     draining: Arc<Draining>,
+    read_cancel_keeps_transaction: bool,
 }
 
 impl Started {
@@ -373,6 +386,7 @@ impl Started {
             access,
             commit: self.commit,
             draining: self.draining,
+            read_cancel_keeps_transaction: self.read_cancel_keeps_transaction,
         };
         (session, self.events)
     }
@@ -416,6 +430,7 @@ fn start_session(
         transaction,
         commit,
         draining,
+        read_cancel_keeps_transaction,
     }
 }
 
@@ -436,6 +451,8 @@ pub struct Session {
     commit: CommitMode,
     /// 취소하지 않고 남은 행을 받아서 버리는 중인 결과의 SQL(22-1).
     draining: Arc<Draining>,
+    /// 드라이버 능력: 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다(#63).
+    read_cancel_keeps_transaction: bool,
 }
 
 impl Session {
@@ -469,6 +486,12 @@ impl Session {
     /// 취소되므로 잃는 작업 확인에 넣는다(22-1).
     pub fn draining(&self) -> Option<String> {
         self.draining.get()
+    }
+
+    /// 드라이버 능력([`dadb_core::Driver::read_cancel_keeps_transaction`]). 실행 중인 문장을 취소하면 트랜잭션을
+    /// 잃는지 볼 때 쓴다.
+    pub fn read_cancel_keeps_transaction(&self) -> bool {
+        self.read_cancel_keeps_transaction
     }
 }
 
@@ -680,7 +703,7 @@ async fn run_session(
                 earlier,
             } => (run, statements, first, earlier),
             Command::SetCommitMode { run, mode } => {
-                let result = connection.set_commit_mode(mode).await;
+                let result = set_commit_mode(&mut *connection, run, mode, &exchange).await;
                 exchange.send(SessionEvent::CommitModeSet { run, mode, result });
                 continue;
             }
@@ -705,8 +728,42 @@ async fn run_session(
     }
 }
 
+/// 커밋 방식을 바꾼다. 트랜잭션이 열려 있으면 자동으로 바꾸지 않는다. 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은
+/// 뒤에 하고(MySQL `KILL QUERY`가 `SET`에 닿지 않게), 세션을 닫았으면 하지 않는다(최종 검토).
+async fn set_commit_mode(
+    connection: &mut dyn Connection,
+    run: RunId,
+    mode: CommitMode,
+    exchange: &Exchange<'_>,
+) -> Result<(), SetModeError> {
+    if mode == CommitMode::Auto && exchange.close_rule.transaction.get() != TransactionStatus::Idle
+    {
+        return Err(SetModeError::TransactionOpen);
+    }
+    match exchange
+        .gate
+        .begin_command(run, exchange.options.cancel_wait)
+        .await
+    {
+        Begin::Go => {}
+        Begin::Cancelled => return Err(SetModeError::Query(QueryError::Cancelled)),
+        Begin::Closed => {
+            return Err(SetModeError::Query(QueryError::ConnectionLost(
+                "세션을 닫았다".into(),
+            )));
+        }
+    }
+    let result = connection
+        .set_commit_mode(mode)
+        .await
+        .map_err(SetModeError::Query);
+    exchange.gate.end();
+    result
+}
+
 /// 트랜잭션을 커밋하거나 롤백한다. 트랜잭션 밖이면 보내지 않는다(SQLite는 트랜잭션 없는 `COMMIT`을 에러로 낸다).
-/// 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은 뒤에 보낸다.
+/// 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은 뒤에 보낸다. 뒤 실행의 취소에는 걸리지 않는다
+/// ([`CancelGate::begin_command`]).
 async fn finish(
     connection: &mut dyn Connection,
     run: RunId,
@@ -716,7 +773,11 @@ async fn finish(
     if exchange.close_rule.transaction.get() == TransactionStatus::Idle {
         return Ok(CommandOutcome::Done);
     }
-    match exchange.gate.begin(run, exchange.options.cancel_wait).await {
+    match exchange
+        .gate
+        .begin_command(run, exchange.options.cancel_wait)
+        .await
+    {
         Begin::Go => {}
         Begin::Cancelled => return Err(QueryError::Cancelled),
         Begin::Closed => return Err(QueryError::ConnectionLost("세션을 닫았다".into())),
@@ -780,7 +841,12 @@ async fn run_batch(
                 // 보내기 전에 취소됐다. 화면은 이 실행을 취소 중으로 보고 있다. 앞 문장들이 이미 실행됐으면
                 // 이 문장의 차례를 알려, 화면이 몇 개가 실행됐는지 보이게 한다.
                 if index > 0 {
-                    exchange.send(SessionEvent::Statement { run, index, count });
+                    exchange.send(SessionEvent::Statement {
+                        run,
+                        index,
+                        count,
+                        transaction: exchange.close_rule.transaction.get(),
+                    });
                 }
                 exchange.send(SessionEvent::Failed {
                     run,
@@ -795,7 +861,12 @@ async fn run_batch(
             run,
             started: *started.get_or_insert_with(Instant::now),
         };
-        exchange.send(SessionEvent::Statement { run, index, count });
+        exchange.send(SessionEvent::Statement {
+            run,
+            index,
+            count,
+            transaction: exchange.close_rule.transaction.get(),
+        });
         if index + 1 == count {
             let flow = execute(connection, sql, first, clock, exchange).await;
             exchange.gate.end();
@@ -1038,12 +1109,17 @@ async fn execute(
 ///
 /// 받아서 버리는 동안 다음 명령(실행, 커밋 방식 바꾸기, 커밋·롤백)이 오면 그때 규칙이 취소면 취소하고 바로 넘긴다.
 /// 받아서 버리는 결과면 끝까지 버린 뒤 넘긴다. 실행이면 기다린다고 알린다([`SessionEvent::Queued`]). 트랜잭션 안의
-/// 결과나 쓰기 결과를 사용자가 누르지 않은 일로 취소하지 않으려는 것이다(22-1, 54-1).
+/// 결과나 쓰기 결과를 사용자가 누르지 않은 일로 취소하지 않으려는 것이다(22-1, 54-1). 다음 명령을 든 동안에는 명령
+/// 채널을 보지 않는다(뒤 명령은 채널에 남는다). 사용자의 취소와 창 닫기는 채널을 거치지 않아 그대로 닿는다.
+///
+/// 버리기를 기다리지 않는 두 경우(최종 검토):
+/// - 줄 선 실행을 사용자가 취소하면 그 실행은 바로 취소로 끝낸다. 받아서 버리기는 이어 간다(트랜잭션을 지킨다).
+/// - 트랜잭션 안에서 롤백이 오면 받아서 버리던 결과를 취소한다. 어차피 버릴 트랜잭션이다.
 async fn close_open(
     stream: &mut dyn ResultStream,
     (run, sql): (RunId, &str),
     how: CloseHow,
-    next: Option<Command>,
+    mut next: Option<Command>,
     exchange: &mut Exchange<'_>,
 ) -> Flow {
     // 받아서 버리는 동안 연결을 버리면(다시 연결, 끊기, 창 닫기) 취소되므로 화면이 묻는다(22-1).
@@ -1056,27 +1132,53 @@ async fn close_open(
             return Flow::Next(next);
         }
     }
-    if let Some(next) = next {
-        return drain_then(stream, next, exchange).await;
+    if let Some(command) = &next {
+        note_queued(command, exchange);
     }
+    let gate = Arc::clone(exchange.gate);
     loop {
+        if matches!(
+            next,
+            Some(Command::Finish {
+                kind: FinishKind::Rollback,
+                ..
+            })
+        ) && exchange.close_rule.transaction.get() != TransactionStatus::Idle
+        {
+            exchange.gate.cancel_once(run);
+            return next.map_or(Flow::Idle, Flow::Next);
+        }
+        let queued = match &next {
+            Some(Command::Execute { run, .. }) => Some(*run),
+            _ => None,
+        };
         tokio::select! {
             chunk = stream.next_chunk(CHUNK) => {
                 if !matches!(chunk, Ok(Some(_))) {
-                    return Flow::Idle;
+                    return next.map_or(Flow::Idle, Flow::Next);
                 }
             }
-            command = exchange.commands.recv() => match command {
+            () = wait_queued_cancel(&gate, queued) => {
+                if let Some(run) = queued {
+                    exchange.send(SessionEvent::Failed {
+                        run,
+                        error: QueryError::Cancelled,
+                    });
+                }
+                next = None;
+            }
+            command = exchange.commands.recv(), if next.is_none() => match command {
                 None => return Flow::Closed,
-                Some(next @ (Command::Execute { .. }
+                Some(command @ (Command::Execute { .. }
                 | Command::SetCommitMode { .. }
                 | Command::Finish { .. })) => {
                     if how == CloseHow::Cancel {
                         // 취소는 위에서 보냈다. 다음 문장은 그 취소가 서버에 닿은 뒤에 시작하고(CancelGate::begin), 남은
                         // 행은 드라이버가 버린다.
-                        return Flow::Next(next);
+                        return Flow::Next(command);
                     }
-                    return drain_then(stream, next, exchange).await;
+                    note_queued(&command, exchange);
+                    next = Some(command);
                 }
                 Some(Command::NextChunk { .. } | Command::Close { .. }) => {}
             },
@@ -1084,14 +1186,19 @@ async fn close_open(
     }
 }
 
-/// 남은 행을 끝까지 받아서 버린 뒤 `next`를 넘긴다. 그동안 명령 채널은 보지 않는다(뒤 명령은 채널에 남는다).
-/// 취소는 채널을 거치지 않아(창 닫기, 사용자의 취소) 그대로 닿는다.
-async fn drain_then(stream: &mut dyn ResultStream, next: Command, exchange: &Exchange<'_>) -> Flow {
-    if let Command::Execute { run, .. } = &next {
+/// 받아서 버리기를 기다리는 명령이 실행이면 화면에 알린다([`SessionEvent::Queued`]).
+fn note_queued(command: &Command, exchange: &Exchange<'_>) {
+    if let Command::Execute { run, .. } = command {
         exchange.send(SessionEvent::Queued { run: *run });
     }
-    while let Ok(Some(_)) = stream.next_chunk(CHUNK).await {}
-    Flow::Next(next)
+}
+
+/// 줄 선 실행(`queued`)이 취소될 때까지 기다린다. 줄 선 실행이 없으면 끝나지 않는다.
+async fn wait_queued_cancel(gate: &CancelGate, queued: Option<RunId>) {
+    match queued {
+        Some(run) => gate.wait_cancelled(run).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// 묶음 하나를 받아 보낸다. 결과가 아직 열려 있으면 `true`.
@@ -1137,7 +1244,7 @@ mod tests {
 
     use super::{
         CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
-        SessionOptions, connect, open,
+        SessionOptions, SetModeError, connect, open,
     };
     use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
@@ -1491,7 +1598,7 @@ mod tests {
     fn is_statement(event: &SessionEvent, index: usize, count: usize) -> bool {
         matches!(
             event,
-            SessionEvent::Statement { run: RUN, index: i, count: n } if *i == index && *n == count
+            SessionEvent::Statement { run: RUN, index: i, count: n, .. } if *i == index && *n == count
         )
     }
 
@@ -2042,6 +2149,158 @@ mod tests {
         next_event(&mut events).await;
 
         assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+    }
+
+    /// 트랜잭션이 열려 있으면 자동 커밋으로 바꾸지 않는다. MySQL 서버는 바꾸면서 열린 트랜잭션을 커밋해 버린다
+    /// (#63 최종 검토).
+    #[tokio::test]
+    async fn switching_to_auto_is_refused_in_transaction() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["begin".into()], CHUNK, EARLIER_TABS);
+        next_event(&mut events).await;
+
+        handle.set_commit_mode(RunId(2), CommitMode::Auto);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::CommitModeSet {
+                run: RunId(2),
+                result: Err(SetModeError::TransactionOpen),
+                ..
+            }
+        ));
+        let log = state.log.lock().unwrap().clone();
+        assert!(
+            !log.iter().any(|e| e.starts_with("commit-mode:")),
+            "{log:?}"
+        );
+        assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+    }
+
+    /// 문장마다 보내기 직전의 트랜잭션 상태를 싣는다. 화면이 취소로 롤백된 트랜잭션을 알릴 때 본다(28-1, 최종 검토).
+    #[tokio::test]
+    async fn statement_carries_transaction_before_it() {
+        let (session, mut events, _) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["begin".into()], CHUNK, EARLIER_TABS);
+        next_event(&mut events).await;
+
+        handle.execute(
+            RunId(2),
+            vec!["fake update".into(), "commit".into(), "fake update".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+
+        let mut before = Vec::new();
+        while before.len() < 3 {
+            if let SessionEvent::Statement {
+                run: RunId(2),
+                transaction,
+                ..
+            } = next_any_event(&mut events).await
+            {
+                before.push(transaction);
+            }
+        }
+        assert_eq!(
+            before,
+            [
+                TransactionStatus::InTransaction,
+                TransactionStatus::InTransaction,
+                TransactionStatus::Idle
+            ]
+        );
+    }
+
+    /// 받아서 버리는 동안 줄 선 실행을 사용자가 취소하면 버리기를 기다리지 않고 바로 취소로 끝낸다. 버리던 결과는
+    /// 취소하지 않는다(최종 검토).
+    #[tokio::test]
+    async fn queued_run_is_cancelled_without_waiting_for_drain() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        // `fake …`는 쓰기라 받아서 버린다. 남은 묶음은 붙잡혀 버리기가 끝나지 않는다.
+        handle.execute(RUN, vec!["fake held rows 3000".into()], CHUNK, EARLIER_TABS);
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+        handle.close(RUN);
+        handle.execute(RunId(2), vec!["select 1".into()], CHUNK, EARLIER_TABS);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Closed { run: RUN }
+        ));
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Queued { run: RunId(2) }
+        ));
+
+        handle.cancel(RunId(2));
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Failed {
+                run: RunId(2),
+                error: QueryError::Cancelled
+            }
+        ));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(session.draining().as_deref(), Some("fake held rows 3000"));
+        // 다 버린 뒤에는 다음 실행이 돈다.
+        let release = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    state.release.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        // 아직 버리는 중이라 다음 실행도 기다린다고 알린 뒤, 다 버리면 실행한다.
+        handle.execute(RunId(3), vec!["select 1".into()], CHUNK, EARLIER_TABS);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Queued { run: RunId(3) }
+        ));
+        assert_eq!(next_event(&mut events).await.run(), RunId(3));
+        release.await.unwrap();
+        assert_eq!(session.draining(), None);
+    }
+
+    /// 트랜잭션 안에서 롤백이 오면 받아서 버리던 결과를 취소한다. 어차피 버릴 트랜잭션이라 다 받기를 기다리지 않는다
+    /// (최종 검토).
+    #[tokio::test]
+    async fn rollback_cancels_drained_result() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(RUN, vec!["begin".into()], CHUNK, EARLIER_TABS);
+        next_event(&mut events).await;
+        handle.execute(
+            RunId(2),
+            vec!["select fake held rows 3000".into()],
+            CHUNK,
+            EARLIER_TABS,
+        );
+        next_event(&mut events).await;
+        next_event(&mut events).await;
+
+        handle.close(RunId(2));
+        handle.finish(RunId(3), FinishKind::Rollback);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Closed { run: RunId(2) }
+        ));
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Finished {
+                run: RunId(3),
+                kind: FinishKind::Rollback,
+                result: Ok(_)
+            }
+        ));
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(session.transaction(), TransactionStatus::Idle);
     }
 
     fn kind(event: &SessionEvent) -> &'static str {
