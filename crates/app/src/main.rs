@@ -19,6 +19,8 @@ mod fake_driver;
 mod fake_result;
 #[cfg(test)]
 mod fake_tunnel;
+mod history_recorder;
+mod history_writer;
 mod host_key_dialog;
 mod io_worker;
 mod live;

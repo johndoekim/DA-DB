@@ -45,6 +45,8 @@ use crate::connection_panel::{
 };
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
+use crate::history_recorder::{HistoryRecorder, RunStart};
+use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
@@ -300,6 +302,10 @@ pub struct MainView {
     startup_probe: Option<PathBuf>,
     /// 고정한 테마. 있으면 OS의 밝게·어둡게가 바뀌어도 따르지 않는다.
     fixed_theme: Option<ThemeMode>,
+    /// 실행 기록 상태 기계(#64). 연결마다 지금 실행의 문장별 결과를 모은다.
+    history: HistoryRecorder,
+    /// 실행 기록을 설정 폴더에 덧붙이는 쪽. 설정 폴더가 없거나 `dadb-io` 스레드를 띄우지 못했으면 없다.
+    history_writer: Option<HistoryWriter>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -314,6 +320,10 @@ impl MainView {
         let appearance = Self::start_theme(probes.theme, window, cx);
         // 연결 목록과 에디터 작업 공간이 파일 일을 한 스레드에서 받은 순서대로 한다.
         let io = IoWorker::start().ok();
+        let history_writer = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .map(|(io, dir)| HistoryWriter::new(io, dir));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
@@ -382,6 +392,8 @@ impl MainView {
             probe_query,
             startup_probe: probes.startup,
             fixed_theme: probes.theme,
+            history: HistoryRecorder::default(),
+            history_writer,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -1247,7 +1259,7 @@ impl MainView {
         self.runs += 1;
         let run = RunId(self.runs);
         self.close_results_elsewhere(key, tab, cx);
-        let statements = ranges
+        let statements: Vec<String> = ranges
             .iter()
             .filter_map(|range| source.get(range.clone()))
             .map(str::to_owned)
@@ -1255,6 +1267,19 @@ impl MainView {
         let before_statement = self
             .shown_transaction(key, cx)
             .unwrap_or(TransactionStatus::Idle);
+        if let Some(live) = self.live(key)
+            && let Some(session) = live.session.as_ref()
+        {
+            let start = RunStart {
+                run,
+                statements: statements.clone(),
+                connection: live.label.name.clone(),
+                connection_id: key.saved(),
+                dialect: session.dialect(),
+            };
+            let ended = self.history.start(key, start);
+            self.record_history(ended);
+        }
         if let Some(live) = self.live_mut(key) {
             live.last_run = Some(LastRun {
                 run,
@@ -1814,6 +1839,8 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let entries = self.history.on_event(key, &event, now_ms());
+        self.record_history(entries);
         // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
         let answer = match &event {
             SessionEvent::Finished { run, kind, result } => {
@@ -1912,6 +1939,13 @@ impl MainView {
         self.sync_transaction(key, cx);
         if lost {
             self.lose_session(key, ConnectionStatus::Disconnected, cx);
+        }
+    }
+
+    /// 결과가 정해진 문장들의 실행 기록을 덧붙인다(#64). 기록을 껐거나 설정 폴더가 없으면 버린다.
+    fn record_history(&self, entries: Vec<dadb_config::HistoryEntry>) {
+        if let Some(writer) = &self.history_writer {
+            writer.append(entries);
         }
     }
 
@@ -2116,6 +2150,9 @@ impl MainView {
     /// `key` 연결의 세션과 트리, 진행 중인 연결 시도를 버린다. 연결 행은 남는다(상태는 부르는 쪽이 정한다). 그
     /// 연결을 쓰는 탭의 결과 패널은 세션을 놓는다(실행 중에 머물지 않는다).
     fn drop_session(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        // 결과를 다 받지 않은 문장은 받은 만큼으로 남긴다(#64).
+        let ended = self.history.abandon(key);
+        self.record_history(ended);
         let Some(live) = self.live_mut(key) else {
             return;
         };
@@ -2498,6 +2535,15 @@ const TRANSACTION_KEY_TEXT: [&str; 2] = ["Cmd+Shift+C", "Cmd+Shift+R"];
 #[cfg(not(target_os = "macos"))]
 const TRANSACTION_KEY_TEXT: [&str; 2] = ["Ctrl+Shift+C", "Ctrl+Shift+R"];
 
+/// 지금 시각(유닉스 밀리초). 실행 기록의 시각이다.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
 /// 두 future 가운데 먼저 끝나는 쪽을 기다린다.
 async fn first_of(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
     let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
@@ -2595,6 +2641,7 @@ mod tests {
 
     mod commit;
     mod file;
+    mod history;
     mod multi;
     mod ssh;
     mod ssh_form;

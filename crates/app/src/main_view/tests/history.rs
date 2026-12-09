@@ -1,0 +1,118 @@
+//! 실행 기록(#64): 실행하면 문장마다 설정 폴더의 기록 파일에 남는다.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use dadb_config::{ConnectionId, HistoryEntry, HistoryResult, HistorySettings};
+use gpui_kit::TestAppContext;
+
+use super::{click, connected, press, run_sql, settle, start_sleep, type_sql};
+
+/// 기록 파일에 `count`개가 남을 때까지 기다린다(`dadb-io` 스레드가 덧붙인다).
+fn wait_history(cx: &mut TestAppContext, dir: &Path, count: usize) -> Vec<HistoryEntry> {
+    settle(cx, |_| {
+        dadb_config::read_history(dir).is_ok_and(|entries| entries.len() >= count)
+    });
+    dadb_config::read_history(dir).unwrap()
+}
+
+/// 실행한 문장이 결과와 함께 남는다. 연결 이름과 id, 첫 응답까지의 시간이 붙는다.
+#[gpui_kit::test]
+fn runs_are_recorded(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+
+    run_sql(cx, handle, &view, "fake update");
+    run_sql(cx, handle, &view, "select fake rows 3");
+
+    let entries = wait_history(cx, fixture.dir.path(), 2);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.sql.as_str(), entry.result.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("fake update", HistoryResult::Command { rows: Some(3) }),
+            (
+                "select fake rows 3",
+                HistoryResult::Rows {
+                    rows: 3,
+                    more: false
+                }
+            ),
+        ]
+    );
+    let first = &entries[0];
+    assert_eq!(first.connection, "로컬 PG");
+    assert!(matches!(first.connection_id, Some(ConnectionId(_))));
+    assert!(first.elapsed_ms.is_some());
+    assert!(first.at_ms > 0);
+}
+
+/// 여러 문장을 실행하면 실행된 문장마다 남는다.
+#[gpui_kit::test]
+fn script_records_each_statement(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    type_sql(cx, handle, &view, "fake update;\nselect fake rows 2;");
+
+    press(cx, handle, "ctrl-a");
+    press(cx, handle, "ctrl-enter");
+
+    let entries = wait_history(cx, fixture.dir.path(), 2);
+    assert_eq!(entries[0].sql, "fake update");
+    assert_eq!(entries[0].result, HistoryResult::Command { rows: None });
+    assert_eq!(entries[1].sql, "select fake rows 2");
+}
+
+/// 비밀번호 낱말이 있는 문장은 값을 가려 남긴다.
+#[gpui_kit::test]
+fn password_values_are_masked(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+
+    run_sql(cx, handle, &view, "alter role app password 's3cr3t'");
+
+    let entries = wait_history(cx, fixture.dir.path(), 1);
+    assert_eq!(entries[0].sql, "alter role app password '***'");
+    let text = std::fs::read_to_string(
+        fixture
+            .dir
+            .path()
+            .join(dadb_config::HISTORY_DIR)
+            .join(dadb_config::HISTORY_FILE),
+    )
+    .unwrap();
+    assert!(!text.contains("s3cr3t"), "{text}");
+}
+
+/// 끊어서 버린 세션의 실행 중인 문장은 취소로 남는다.
+#[gpui_kit::test]
+fn disconnect_records_running_statement(cx: &mut TestAppContext) {
+    let (handle, view, state, fixture) = connected(cx);
+    start_sleep(cx, handle, &view, &state);
+
+    click(cx, handle, "conn-disconnect");
+
+    let entries = wait_history(cx, fixture.dir.path(), 1);
+    assert_eq!(entries[0].sql, "select fake sleep");
+    assert_eq!(entries[0].result, HistoryResult::Cancelled { rows: 0 });
+}
+
+/// 기록을 껐으면 남기지 않는다.
+#[gpui_kit::test]
+fn disabled_history_records_nothing(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    dadb_config::write_history_settings(fixture.dir.path(), HistorySettings { enabled: false })
+        .unwrap();
+
+    run_sql(cx, handle, &view, "fake update");
+
+    // 덧붙이는 일은 다른 스레드에서 한다. 잠깐 기다려도 파일이 생기지 않는다.
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        dadb_config::read_history(fixture.dir.path()).unwrap(),
+        Vec::<HistoryEntry>::new()
+    );
+}
