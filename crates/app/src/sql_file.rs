@@ -17,6 +17,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
@@ -86,11 +87,35 @@ impl Default for FileFormat {
     }
 }
 
+/// 파일의 수정 시각과 크기(#81). 다른 프로그램이 파일을 바꿨는지 볼 때 비교한다. 수정 시각을 주지 않는 파일
+/// 시스템이 있어 크기도 함께 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+/// `path`의 지금 수정 시각과 크기. 막힐 수 있으므로 `dadb-io` 스레드에서 부른다.
+pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    fs::metadata(path).map(|meta| FileStamp::of(&meta))
+}
+
 /// 파일에서 읽은 글(줄바꿈은 LF)과 그 형식.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlText {
     pub text: String,
     pub format: FileFormat,
+    /// 읽을 때의 수정 시각과 크기. 바이트에서 바로 푼 글([`decode`])은 없다.
+    pub stamp: Option<FileStamp>,
     /// 줄바꿈이 섞여 있거나(CRLF, LF, CR 가운데 둘 이상) CR만 쓴다. 저장하면 한 가지로 바뀐다.
     pub mixed: bool,
 }
@@ -161,6 +186,7 @@ pub fn decode(bytes: &[u8]) -> Result<SqlText, OpenError> {
             bom,
             encoding,
         },
+        stamp: None,
         mixed,
     })
 }
@@ -278,12 +304,15 @@ pub fn read_sql_file(path: &Path, limit: u64) -> Result<SqlText, OpenError> {
     if bytes > limit {
         return Err(OpenError::TooLarge { bytes, limit });
     }
-    decode(&fs::read(path).map_err(OpenError::Io)?)
+    let mut sql = decode(&fs::read(path).map_err(OpenError::Io)?)?;
+    sql.stamp = Some(FileStamp::of(&meta));
+    Ok(sql)
 }
 
 /// `path`에 글을 쓴다. 같은 폴더의 임시 파일(`{이름}.{pid}.tmp`)에 다 쓴 뒤 바꾸므로, 쓰다가 실패하거나 앱이
-/// 죽어도 이전 파일이 남는다. `path`가 심볼릭 링크면 링크는 두고 가리키는 파일을 바꾼다.
-pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
+/// 죽어도 이전 파일이 남는다. `path`가 심볼릭 링크면 링크는 두고 가리키는 파일을 바꾼다. 쓴 뒤의 수정 시각과
+/// 크기를 돌려준다(우리가 쓴 것을 다른 프로그램의 변경으로 보지 않게, #81).
+pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result<FileStamp> {
     let target = resolve_link(path)?;
     let name = target
         .file_name()
@@ -297,7 +326,7 @@ pub fn write_sql_file(path: &Path, text: &str, format: FileFormat) -> io::Result
     if result.is_err() && target.exists() {
         let _ = fs::remove_file(&temp);
     }
-    result
+    result.and_then(|()| file_stamp(&target))
 }
 
 /// 심볼릭 링크면 가리키는 파일의 경로, 아니면(없는 파일 포함) 그대로다.

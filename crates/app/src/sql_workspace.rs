@@ -30,11 +30,15 @@ use crate::live::LiveKey;
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
-    FileFormat, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file, write_sql_file,
+    FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file,
+    write_sql_file,
 };
 use crate::sql_tab::{
-    SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id, tab_label,
+    ExternalChange, SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id,
+    tab_label,
 };
+
+mod external;
 
 /// 마지막 변경 뒤 이만큼 입력이 없으면 저장한다.
 pub const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -399,6 +403,11 @@ impl SqlWorkspace {
         self.active_tab().file.format.encoding.shown()
     }
 
+    /// 고른 탭이 다른 프로그램이 바꾼 파일의 다시 읽기를 기다리는지(#81).
+    pub fn active_external(&self) -> ExternalChange {
+        self.active_tab().external
+    }
+
     pub fn editor_of(&self, key: TabKey) -> Option<&Entity<SqlEditor>> {
         self.tab(key).and_then(SqlTab::editor)
     }
@@ -677,13 +686,15 @@ impl SqlWorkspace {
         cx.notify();
     }
 
-    /// `index` 탭을 고르고(에디터가 없으면 만든다) 그 에디터에 포커스를 준다.
+    /// `index` 탭을 고르고(에디터가 없으면 만든다) 그 에디터에 포커스를 준다. 연결된 파일을 다른 프로그램이
+    /// 바꿨는지 본다(#81).
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_open(index, window, cx);
         self.active = index;
         if let Some(editor) = self.tabs[index].editor() {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
+        self.check_files(Some(self.tabs[index].key), window, cx);
         cx.notify();
     }
 
@@ -944,6 +955,7 @@ impl SqlWorkspace {
             path: Some(path),
             format: sql.format,
             modified: false,
+            stamp: sql.stamp,
         };
         let reuse = {
             let tab = self.active_tab();
@@ -1047,7 +1059,7 @@ impl SqlWorkspace {
             let format = format_from
                 .and_then(|from| read_sql_file(&from, OPEN_LIMIT_BYTES).ok())
                 .map_or(format, |sql| sql.format);
-            write_sql_file(&target, &text, format).map(|()| format)
+            write_sql_file(&target, &text, format).map(|stamp| (format, stamp))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -1059,17 +1071,18 @@ impl SqlWorkspace {
     }
 
     /// 파일 쓰기가 끝났다. 쓰는 사이에 글을 통째로 바꿨으면(열기) 탭은 그대로 둔다. 글을 고쳤으면 쓴 파일에
-    /// 연결하되 바뀐 것으로 둔다. 그사이 탭을 닫았으면 파일만 써졌다.
+    /// 연결하되 바뀐 것으로 둔다. 그사이 탭을 닫았으면 파일만 써졌다. 다른 프로그램이 바꾼 파일을 기다리던
+    /// 탭이면(#81) 우리 글로 덮어썼으니 더 기다리지 않는다.
     fn written(
         &mut self,
         key: TabKey,
         path: PathBuf,
         (edits, replaced): (u64, u64),
-        result: Option<io::Result<FileFormat>>,
+        result: Option<io::Result<(FileFormat, FileStamp)>>,
         cx: &mut Context<Self>,
     ) -> SaveOutcome {
         match result {
-            Some(Ok(format)) => {
+            Some(Ok((format, stamp))) => {
                 self.last_dir = path.parent().map(Path::to_owned);
                 self.note_recent(&path);
                 if let Some(tab) = self.tab_mut(key) {
@@ -1078,7 +1091,9 @@ impl SqlWorkspace {
                             path: Some(path),
                             format,
                             modified: tab.edits != edits,
+                            stamp: Some(stamp),
                         };
+                        tab.external = ExternalChange::None;
                         tab.number = None;
                         // 형식을 알았으니 처음 고를 때 다시 읽지 않아도 된다(쓴 글이 파일의 글이다).
                         if let TabBody::Waiting { reread, .. } = &mut tab.body {
@@ -1331,6 +1346,7 @@ impl SqlWorkspace {
                     modified: reread && saved.modified,
                     path: saved.file,
                     format: FileFormat::default(),
+                    stamp: None,
                 };
                 let key = self.new_key();
                 let body = TabBody::Waiting {
@@ -1519,6 +1535,7 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         rereading: None,
         jobs: Vec::new(),
         connection: None,
+        external: ExternalChange::None,
     }
 }
 
@@ -1586,6 +1603,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
                 path: Some(path),
                 format: sql.format,
                 modified: false,
+                stamp: sql.stamp,
             },
         },
         Ok(sql) => ReopenedTab {
@@ -1596,6 +1614,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
                 path: Some(path),
                 format: sql.format,
                 modified: true,
+                stamp: sql.stamp,
             },
         },
         Err(why) => ReopenedTab {
@@ -1609,6 +1628,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
                 path: Some(path),
                 format: FileFormat::default(),
                 modified: true,
+                stamp: None,
             },
         },
     }
@@ -2373,6 +2393,7 @@ mod tests {
         let read = Ok(SqlText {
             text: "SELECT 'disk';".into(),
             format,
+            stamp: None,
             mixed: false,
         });
 

@@ -68,7 +68,7 @@ use crate::session::{
     SetModeError,
 };
 use crate::sql_editor::SqlEditor;
-use crate::sql_tab::TabKey;
+use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
@@ -832,7 +832,14 @@ impl MainView {
                     .update(cx, |editor, cx| editor.focus(window, cx));
             }
         });
-        (title, vec![retitle, refocus])
+        // 다른 프로그램에서 돌아오면 열린 파일이 바뀌었는지 본다(#81).
+        let reactivated = cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() && !view.closing {
+                view.workspace
+                    .update(cx, |workspace, cx| workspace.check_files(None, window, cx));
+            }
+        });
+        (title, vec![retitle, refocus, reactivated])
     }
 
     /// 연결 패널에 고른 탭의 연결과 연결마다 쓰는 탭 수를 알린다.
@@ -2403,6 +2410,7 @@ impl Render for MainView {
             workspace.active_file_error().map(str::to_owned),
             workspace.active_encoding(),
         );
+        let reload = workspace.active_external() == ExternalChange::Waiting;
         let recent = workspace.recent_files().to_vec();
         let (editor, results) = (
             workspace.active_editor().clone(),
@@ -2453,6 +2461,7 @@ impl Render for MainView {
                     encoding,
                     recent,
                     file_error,
+                    reload,
                     tab,
                     connection,
                     transaction,
@@ -2517,6 +2526,8 @@ struct FileBar {
     recent: Vec<PathBuf>,
     /// 마지막 열기·저장 실패.
     file_error: Option<String>,
+    /// 다른 프로그램이 바꾼 파일의 `다시 읽기` 단추를 보인다(#81).
+    reload: bool,
     tab: TabKey,
     connection: ConnectionChoices,
     /// 고른 탭이 쓰는 연결의 트랜잭션 단추들. 연결되지 않았으면 없다.
@@ -2615,6 +2626,7 @@ impl MainView {
             file,
             encoding,
             file_error,
+            reload,
             recent,
             tab,
             connection:
@@ -2664,6 +2676,7 @@ impl MainView {
             .when_some(file_error, |bar, text| {
                 bar.child(Label::new(text).id("editor-file-error").text_color(danger))
             })
+            .when(reload, |bar| bar.child(Self::render_reload_button(cx)))
             .child(div().flex_1())
             .child(selector)
             .when_some(transaction, |row, bar| {
@@ -2704,6 +2717,17 @@ impl MainView {
 }
 
 impl MainView {
+    /// 다른 프로그램이 바꾼 파일을 다시 읽는 단추(#81). 고친 내용이 있어 다시 읽지 않은 탭에서만 보인다.
+    fn render_reload_button(cx: &mut Context<Self>) -> Button {
+        Button::new("file-reload")
+            .label("다시 읽기")
+            .tooltip("고친 내용을 버리고 파일을 다시 읽는다")
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.workspace
+                    .update(cx, |workspace, cx| workspace.reload_active(window, cx));
+            }))
+    }
+
     /// 최근 파일 단추(#81). 누르면 최근 연 파일을 최근 것부터 보이고, 고르면 연다. 목록이 비면 꺼 둔다.
     fn render_recent_button(recent: Vec<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();

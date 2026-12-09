@@ -522,3 +522,114 @@ fn alt_x_still_asks_before_risky_sql(cx: &mut TestAppContext) {
     wait_shown(cx, handle, "risk-run");
     assert_eq!(executed(&state), [] as [String; 0]);
 }
+
+// ---- #81 다른 프로그램의 변경
+
+/// 다른 프로그램으로 갔다가 창으로 돌아온다(창 활성화).
+fn come_back(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.deactivate_window();
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+}
+
+/// 에디터 위 줄의 알림에 `part`가 보일 때까지 기다린다.
+fn wait_file_notice(cx: &mut TestAppContext, handle: AnyWindowHandle, part: &str) {
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error").is_some_and(|text| text.contains(part))
+    });
+}
+
+/// 고친 내용이 없는 탭은 다른 프로그램이 파일을 바꾼 뒤 창으로 돌아오면 새 글로 바뀌고 알린다.
+#[gpui_kit::test]
+fn clean_tab_reloads_when_window_comes_back(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    wait_file_notice(cx, handle, "다시 읽었다");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert!(!exists(cx, handle, "file-reload"));
+}
+
+/// 탭을 고를 때도 그 탭의 파일을 본다.
+#[gpui_kit::test]
+fn selecting_tab_reloads_changed_file(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+
+    std::fs::write(&a, "SELECT 'other';\r\n").unwrap();
+    press(cx, handle, "ctrl-shift-tab");
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql"]);
+}
+
+/// 고친 내용이 있는 탭은 글을 그대로 두고 알린다. `다시 읽기`를 누르면 고친 내용을 버리고 파일을 읽는다.
+#[gpui_kit::test]
+fn modified_tab_waits_for_reload_button(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+
+    std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
+    come_back(cx, handle);
+
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+
+    click(cx, handle, "file-reload");
+
+    settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert!(!exists(cx, handle, "file-reload"));
+    assert_eq!(shown(cx, handle, "editor-file-error"), None);
+}
+
+/// 우리가 저장한 파일은 다른 프로그램의 변경으로 보지 않는다. 저장 뒤 더 고친 탭도 알리지 않는다.
+#[gpui_kit::test]
+fn own_save_is_not_reported(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    press(cx, handle, "ctrl-s");
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    type_sql(cx, handle, &view, "SELECT 'more';");
+
+    come_back(cx, handle);
+    let_settle(cx);
+
+    assert_eq!(shown(cx, handle, "editor-file-error"), None);
+    assert!(!exists(cx, handle, "file-reload"));
+    assert_eq!(editor_text(cx, &view), "SELECT 'more';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+}
+
+/// 파일이 없어지면 알리고 바뀐 것으로 둔다(닫을 때 묻는다).
+#[gpui_kit::test]
+fn missing_file_is_reported(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+
+    std::fs::remove_file(&path).unwrap();
+    come_back(cx, handle);
+
+    wait_file_notice(cx, handle, "파일이 없어졌다");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+    assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
+}

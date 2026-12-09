@@ -1,0 +1,315 @@
+//! 다른 프로그램이 바꾼 파일 알아채기(#81).
+//!
+//! 파일을 열거나 저장할 때 수정 시각과 크기([`FileStamp`])를 탭에 둔다. 창이 다시 활성화되거나 탭을 고르면
+//! 파일 스레드에서 지금 값을 읽어 비교한다. 감시 스레드는 두지 않는다(대기 메모리와 스레드를 늘리지 않게).
+//!
+//! - 고친 내용이 없는 탭은 다시 읽어 바꾸고 알린다.
+//! - 고친 내용이 있는 탭은 알리고 `다시 읽기`를 기다린다(누르면 고친 내용을 버리고 읽는다).
+//! - 파일이 없어졌으면 알리고 바뀐 것으로 둔다(닫을 때 묻고, 저장하면 다시 만든다).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{Context, Window};
+
+use super::{SaveWhen, SqlWorkspace, WORKER_STOPPED, clamp_cursor, open_notice};
+use crate::sql_file::{FileStamp, OPEN_LIMIT_BYTES, OpenError, SqlText, file_stamp, read_sql_file};
+use crate::sql_tab::{ExternalChange, TabBody, TabFile, TabKey, file_name};
+
+/// 파일을 다시 보고 정한 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// 그대로다.
+    Same,
+    /// 다른 프로그램이 바꿨고 탭에 고친 내용이 없다. 다시 읽는다.
+    Reload,
+    /// 다른 프로그램이 바꿨는데 탭에 고친 내용이 있다. 알리고 기다린다.
+    Notify,
+    /// 파일이 없어졌다.
+    Missing,
+}
+
+/// 마지막으로 읽거나 쓴 때의 값 `known`과 지금 값 `now`, 탭에 고친 내용이 있는지(`modified`)로 할 일을 정한다.
+/// 없는 파일이 아닌 다른 이유로 보지 못했으면(권한, 잠깐 끊긴 네트워크 드라이브) 그대로로 본다. 볼 때마다
+/// 알림이 되풀이되지 않게 하려는 것이다.
+fn verdict(known: FileStamp, now: &io::Result<FileStamp>, modified: bool) -> Verdict {
+    match now {
+        Ok(now) if *now == known => Verdict::Same,
+        Ok(_) if modified => Verdict::Notify,
+        Ok(_) => Verdict::Reload,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Verdict::Missing,
+        Err(_) => Verdict::Same,
+    }
+}
+
+/// 탭 하나의 파일을 본 결과. 파일 스레드에서 만든다.
+struct Checked {
+    key: TabKey,
+    path: PathBuf,
+    known: FileStamp,
+    now: io::Result<FileStamp>,
+    /// 다시 읽을 탭이면 읽은 글.
+    read: Option<Result<SqlText, OpenError>>,
+}
+
+impl SqlWorkspace {
+    /// 파일에 연결된 탭(`only`면 그 탭만)의 파일을 다른 프로그램이 바꿨는지 파일 스레드에서 본다. 에디터가 없는
+    /// 탭(처음 고를 때 본다)과 되살린 파일을 다시 읽는 중인 탭은 보지 않는다.
+    pub fn check_files(
+        &mut self,
+        only: Option<TabKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        if !self.is_settled() {
+            return;
+        }
+        let targets: Vec<(TabKey, PathBuf, FileStamp, bool)> = self
+            .tabs
+            .iter()
+            .filter(|tab| only.is_none_or(|key| key == tab.key))
+            .filter(|tab| matches!(tab.body, TabBody::Open { .. }) && tab.rereading.is_none())
+            .filter_map(|tab| {
+                let (path, stamp) = (tab.file.path.clone()?, tab.file.stamp?);
+                Some((tab.key, path, stamp, tab.file.modified))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let job = files.run(move || {
+            targets
+                .into_iter()
+                .map(|(key, path, known, modified)| {
+                    let now = file_stamp(&path);
+                    let read = (verdict(known, &now, modified) == Verdict::Reload)
+                        .then(|| read_sql_file(&path, OPEN_LIMIT_BYTES));
+                    Checked {
+                        key,
+                        path,
+                        known,
+                        now,
+                        read,
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(checked) = job.await else {
+                return;
+            };
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.files_checked(checked, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 파일을 다 봤다. 그사이 탭이 다른 파일이 됐거나 저장해 기억한 값이 바뀌었으면 그 탭의 결과는 버린다.
+    fn files_checked(
+        &mut self,
+        checked: Vec<Checked>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for Checked {
+            key,
+            path,
+            known,
+            now,
+            read,
+        } in checked
+        {
+            let Some(tab) = self.tab_mut(key) else {
+                continue;
+            };
+            if tab.file.path.as_deref() != Some(path.as_path())
+                || tab.file.stamp != Some(known)
+                || tab.rereading.is_some()
+            {
+                continue;
+            }
+            let name = file_name(&path);
+            match (verdict(known, &now, tab.file.modified), read) {
+                (Verdict::Same, _) => {}
+                (Verdict::Missing, _) => {
+                    tab.file.stamp = None;
+                    tab.file.modified = true;
+                    tab.external = ExternalChange::None;
+                    tab.file_error = Some(format!("파일이 없어졌다({name}). 저장하면 다시 만든다"));
+                    changed = true;
+                }
+                (Verdict::Reload, Some(Ok(sql))) => {
+                    let reloaded = format!("다른 프로그램이 바꾼 파일을 다시 읽었다({name})");
+                    let warning = open_notice(&path, &sql);
+                    if self.apply_reload(key, &path, &sql, window, cx) {
+                        let notice = match warning {
+                            Some(warning) => format!("{reloaded}. {warning}"),
+                            None => reloaded,
+                        };
+                        if let Some(tab) = self.tab_mut(key) {
+                            tab.file_error = Some(notice);
+                        }
+                        changed = true;
+                    }
+                }
+                (Verdict::Reload, Some(Err(err))) => {
+                    tab.file.stamp = now.ok();
+                    tab.external = ExternalChange::Waiting;
+                    tab.file_error = Some(format!(
+                        "다른 프로그램이 바꾼 파일을 다시 읽지 못했다({name}): {err}"
+                    ));
+                }
+                // 고친 내용이 생겼다(다시 읽을 때는 없었다). 읽은 글은 버린다.
+                (Verdict::Notify | Verdict::Reload, _) => {
+                    tab.file.stamp = now.ok();
+                    tab.external = ExternalChange::Waiting;
+                    tab.file_error = Some(format!(
+                        "다른 프로그램이 파일을 바꿨다({name}). [다시 읽기]를 누르면 고친 내용을 버리고 \
+                         파일을 읽는다"
+                    ));
+                }
+            }
+        }
+        if changed {
+            self.changed(SaveWhen::Later, cx);
+        }
+        cx.notify();
+    }
+
+    /// 고른 탭의 파일을 다시 읽는다(`다시 읽기` 단추). 고친 내용은 버린다.
+    pub fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.active_tab();
+        let (key, Some(path)) = (tab.key, tab.file.path.clone()) else {
+            return;
+        };
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        let source = path.clone();
+        let job = files.run(move || read_sql_file(&source, OPEN_LIMIT_BYTES));
+        cx.spawn_in(window, async move |this, cx| {
+            let read = job.await;
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.reloaded(key, &path, read, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `다시 읽기`의 읽기가 끝났다. 그사이 탭이 다른 파일이 됐으면 버린다.
+    fn reloaded(
+        &mut self,
+        key: TabKey,
+        path: &Path,
+        read: Option<Result<SqlText, OpenError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab(key).and_then(|tab| tab.file.path.as_deref()) != Some(path) {
+            return;
+        }
+        let why = match read {
+            Some(Ok(sql)) => {
+                let warning = open_notice(path, &sql);
+                self.apply_reload(key, path, &sql, window, cx);
+                if let Some(tab) = self.tab_mut(key) {
+                    tab.file_error = warning;
+                }
+                self.changed(SaveWhen::Later, cx);
+                return;
+            }
+            Some(Err(err)) => err.to_string(),
+            None => WORKER_STOPPED.to_owned(),
+        };
+        let text = format!("다시 읽지 못했다({}): {why}", file_name(path));
+        self.fail(key, text, cx);
+    }
+
+    /// `key` 탭을 다시 읽은 파일 `sql`로 바꾼다. 글이 바뀌었으면 `true`다. 글이 같으면(다른 프로그램이 시각만
+    /// 바꿈) 기억한 값만 고친다.
+    fn apply_reload(
+        &mut self,
+        key: TabKey,
+        path: &Path,
+        sql: &SqlText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.tab_mut(key) else {
+            return false;
+        };
+        let Some(editor) = tab.editor().cloned() else {
+            return false;
+        };
+        tab.file = TabFile {
+            path: Some(path.to_owned()),
+            format: sql.format,
+            modified: false,
+            stamp: sql.stamp,
+        };
+        tab.external = ExternalChange::None;
+        if tab.text(cx).as_ref() == sql.text {
+            return false;
+        }
+        // 글을 통째로 바꿨다. 그 전에 시작한 저장이 늦게 끝나도 이 탭의 파일 정보를 덮지 않는다.
+        tab.replaced += 1;
+        tab.dirty = true;
+        editor.update(cx, |editor, cx| {
+            let cursor = clamp_cursor(&sql.text, editor.cursor_offset(cx));
+            editor.restore(&sql.text, cursor, window, cx);
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::{Duration, SystemTime};
+
+    use super::{Verdict, verdict};
+    use crate::sql_file::FileStamp;
+
+    fn stamp(seconds: u64, len: u64) -> FileStamp {
+        FileStamp {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
+            len,
+        }
+    }
+
+    #[test]
+    fn same_stamp_is_left_alone() {
+        assert_eq!(
+            verdict(stamp(1, 10), &Ok(stamp(1, 10)), false),
+            Verdict::Same
+        );
+        assert_eq!(
+            verdict(stamp(1, 10), &Ok(stamp(1, 10)), true),
+            Verdict::Same
+        );
+    }
+
+    /// 시각이나 크기 어느 하나만 바뀌어도 바뀐 것이다(시각을 주지 않는 파일 시스템이 있다).
+    #[test]
+    fn changed_stamp_reloads_clean_tab_and_notifies_modified_tab() {
+        for now in [stamp(2, 10), stamp(1, 11)] {
+            assert_eq!(verdict(stamp(1, 10), &Ok(now), false), Verdict::Reload);
+            assert_eq!(verdict(stamp(1, 10), &Ok(now), true), Verdict::Notify);
+        }
+    }
+
+    #[test]
+    fn missing_file_is_reported_and_other_errors_are_ignored() {
+        let missing = Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(verdict(stamp(1, 10), &missing, false), Verdict::Missing);
+        let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(verdict(stamp(1, 10), &denied, true), Verdict::Same);
+    }
+}
