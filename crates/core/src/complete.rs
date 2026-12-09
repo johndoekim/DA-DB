@@ -4,7 +4,11 @@
 //! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
 
 mod keywords;
+mod scope;
 mod site;
+mod statement_index;
+
+pub use statement_index::{CursorStatement, StatementIndex};
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -19,8 +23,35 @@ pub struct CompletionSite {
     pub typed: Range<usize>,
     /// 커서 자리의 종류
     pub place: Place,
-    /// 커서가 있는 문장에 나온 관계. 나온 순서다. 괄호 깊이와 상관없이 모은다.
+    /// 커서에서 보이는 관계. 커서가 든 쿼리 블록부터 바깥으로, 블록 안에서는 나온 순서다. 안쪽 서브쿼리, 다른
+    /// `UNION` 가지의 관계는 보이지 않는다. CTE 본문과 파생 테이블 안에서는 바깥 관계를 보지 않는다(`LATERAL`은 본다).
+    /// [`Place::Star`]에서 한정자 없는 `*`면 커서 블록의 관계만이다.
     pub relations: Vec<RelationRef>,
+    /// 키워드를 넣을 대소문자
+    pub keyword_case: KeywordCase,
+}
+
+/// 키워드를 넣을 대소문자(#65 25-13). 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자
+/// 키워드(`SELECT`, `FROM`, `AND` 등. 리터럴·타입·함수 키워드는 보지 않는다)를 따른다. 그것도 없으면(문장 맨 앞)
+/// 친 단어가 소문자일 때 소문자다. 기본은 대문자다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeywordCase {
+    /// 대문자(`SELECT`)
+    #[default]
+    Upper,
+    /// 소문자(`select`)
+    Lower,
+}
+
+impl KeywordCase {
+    /// `keyword`(대문자)를 이 대소문자로 쓴다.
+    #[must_use]
+    pub fn apply(self, keyword: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Upper => std::borrow::Cow::Borrowed(keyword),
+            Self::Lower => std::borrow::Cow::Owned(keyword.to_ascii_lowercase()),
+        }
+    }
 }
 
 /// 커서 자리의 종류.
@@ -42,8 +73,30 @@ pub enum Place {
     /// Enter가 후보를 넣는다(`FROM users u` + Enter → `users users`). 요청할 때(Ctrl+Space)만 [`Place::General`]처럼
     /// 후보를 낸다.
     RelationAlias,
+    /// `SELECT`·`RETURNING` 목록의 `AS` 뒤(열 별칭 자리). [`Place::RelationAlias`]처럼 글자를 칠 때 저절로 띄우지
+    /// 않는다(`SELECT 1 AS x` + Enter가 키워드를 넣지 않게, #65 25-10). 요청할 때만 [`Place::General`]처럼 후보를 낸다.
+    /// `CAST(… AS 타입)`과 `WITH c AS`는 아니다.
+    ColumnAlias,
+    /// `SELECT`·`RETURNING` 목록의 `*`나 `[스키마.]이름.*` 바로 뒤(#65 25-12). 요청할 때(Ctrl+Space) 열 목록으로
+    /// 펼치는 후보 하나를 낸다. 바꿀 범위(`typed`)는 `*`나 `이름.*`다.
+    Star {
+        /// `이름.*`의 이름(서버가 읽는 이름)
+        qualifier: Option<Box<str>>,
+        /// 커서 블록의 `FROM` 항목을 다 읽었는지. 함수(`FROM f(…)`), 별칭 없는 서브쿼리, `NATURAL`·`USING` 조인이 있으면
+        /// 서버의 `*`와 같은 목록을 만들 수 없다.
+        sources: StarSources,
+    },
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
+}
+
+/// `*` 펼치기 자리의 `FROM` 항목을 다 읽었는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarSources {
+    /// 모두 관계로 읽었다.
+    Known,
+    /// 읽지 못한 항목(함수, 별칭 없는 서브쿼리)이나 `NATURAL`·`USING` 조인이 있다.
+    Unknown,
 }
 
 /// 관계 자리의 종류.
@@ -61,10 +114,73 @@ pub enum RelationPlace {
 pub struct RelationRef {
     /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
     pub schema: Option<Box<str>>,
-    /// 관계 이름
+    /// 관계 이름. 파생 테이블은 그 별칭이다.
     pub name: Box<str>,
     /// 별칭
     pub alias: Option<Box<str>>,
+    /// 열을 어디서 찾는지
+    pub source: RelationSource,
+    /// 문장에서 읽는 관계인지 쓰는 대상인지
+    pub role: RelationRole,
+}
+
+/// 관계가 문장에서 맡는 몫(#65 최종 검토).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationRole {
+    /// 읽는 관계(`FROM`, `JOIN`, `UPDATE`)
+    Source,
+    /// 쓰는 대상(`INSERT INTO`, `SELECT … INTO`, `CREATE TABLE … AS`). `*` 펼치기에 넣지 않는다.
+    Target,
+}
+
+/// 관계의 열을 어디서 찾는지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationSource {
+    /// 스키마 트리에서 찾는 관계(테이블, 뷰 등)
+    Catalog,
+    /// 문장 안에서 만든 관계(CTE, `FROM (…) 별칭`). 트리에서 찾지 않는다. 같은 이름의 테이블을 가린다.
+    Derived(DerivedColumns),
+}
+
+/// CTE나 파생 테이블의 열. 그 `SELECT` 목록에서 뽑는다(#65 25-14).
+///
+/// 열 목록(`WITH c(a, b)`, `AS v(a, b)`)이 있으면 그것이다. 아니면 항목마다 `AS` 별칭, 별칭, 열 참조의 마지막
+/// 이름이다. `*`와 `t.*`는 그 자리에 그 관계의 모든 열이 온다. 서버가 내는 순서다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedColumns {
+    /// CTE인지 파생 테이블인지
+    pub kind: DerivedKind,
+    /// 열. 서버가 내는 순서다.
+    pub columns: Vec<DerivedColumn>,
+    /// 열을 다 아는지. 별칭 없는 식(`count(*)`), 읽지 못한 `*`가 있으면 모르는 열이 있다.
+    pub completeness: Completeness,
+}
+
+/// CTE와 파생 테이블.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedKind {
+    /// `WITH 이름 AS (…)`
+    Cte,
+    /// `FROM (…) 별칭`
+    Subquery,
+}
+
+/// 파생 관계의 열 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DerivedColumn {
+    /// 이름을 아는 열
+    Name(Box<str>),
+    /// 이 트리 관계의 모든 열(`*`, `t.*`). 중첩된 파생 관계는 그 열을 펼쳐 넣는다.
+    AllOf(RelationRef),
+}
+
+/// 열을 다 아는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completeness {
+    /// 모든 열의 이름을 안다.
+    Complete,
+    /// 이름을 모르는 열이 있다. `*` 펼치기에 쓰지 않는다.
+    Partial,
 }
 
 /// `cursor`(바이트) 자리의 맥락을 판정한다.
@@ -77,7 +193,8 @@ pub fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> Complet
 }
 
 /// 관계에 붙일 별칭. 이름을 `_`로 나눈 낱말마다 첫 글자를 소문자로 잇는다(`order_items` → `oi`). 영문이 아닌
-/// 글자는 그대로 쓰고, 비면 `t`다.
+/// 글자는 그대로 쓰고, 글자(한글 포함)로 시작하지 않는 낱말(`2024`)은 건너뛴다. 숫자로 시작하는 별칭은 따옴표 없이는
+/// 식별자가 아니기 때문이다(#65 25-6). 비면 `t`다.
 ///
 /// `taken`(대소문자 무시)이나 예약어와 겹치면 `2`부터 번호를 붙여 처음 비는 것을 쓴다(`o2`). `taken`에는 문장의
 /// 별칭과 관계 이름을 넣는다.
@@ -86,6 +203,7 @@ pub fn suggest_alias(relation: &str, taken: &[&str], dialect: SqlDialect) -> Str
     let mut base: String = relation
         .split('_')
         .filter_map(|part| part.chars().next())
+        .filter(|first| first.is_alphabetic())
         .flat_map(char::to_lowercase)
         .collect();
     if base.is_empty() {

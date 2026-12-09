@@ -323,6 +323,12 @@ impl SqlEditor {
             .update(cx, |state, cx| state.set_selected_range(cursor..cursor, cx));
     }
 
+    /// 자동완성 메뉴의 판. 메뉴를 다시 채울 때마다 는다.
+    #[cfg(test)]
+    pub fn menu_revision(&self, cx: &App) -> u64 {
+        self.state.read(cx).completion_menu_state().revision()
+    }
+
     /// 열린 자동완성 메뉴의 후보 글자. 닫혀 있으면 빈 목록이다.
     #[cfg(test)]
     pub fn menu_labels(&self, cx: &App) -> Vec<String> {
@@ -579,7 +585,8 @@ mod tests {
         editor.type_text("sel", cx);
         assert!(editor.menu_open(cx));
         editor.keys("tab", cx);
-        assert_eq!(editor.text(cx), "SELECT ");
+        // 문장 맨 앞에서 소문자로 쳤으니 소문자로 넣는다(#65 25-13).
+        assert_eq!(editor.text(cx), "select ");
         assert!(!editor.menu_open(cx));
 
         editor.set("", 0..0, cx);
@@ -673,7 +680,7 @@ mod tests {
         editor.type_text("el", cx);
 
         let labels = editor.menu_labels(cx);
-        assert_eq!(labels[0], "SELECT");
+        assert_eq!(labels[0], "select");
         assert!(
             labels
                 .iter()
@@ -689,7 +696,7 @@ mod tests {
         editor.type_text("sel", cx);
         editor.keys("enter", cx);
 
-        assert_eq!(editor.text(cx), "SELECT ");
+        assert_eq!(editor.text(cx), "select ");
         assert!(!editor.menu_open(cx));
     }
 
@@ -738,7 +745,7 @@ mod tests {
 
         editor.keys("ctrl-space", cx);
 
-        assert_eq!(editor.text(cx), "SELECT ");
+        assert_eq!(editor.text(cx), "select ");
         assert!(!editor.menu_open(cx));
     }
 

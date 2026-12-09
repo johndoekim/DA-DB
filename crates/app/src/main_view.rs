@@ -8130,6 +8130,73 @@ mod tests {
         assert_eq!(calls(&state, "columns:public.users"), 1);
     }
 
+    /// 기다리던 자리가 실패로 끝나면 메뉴를 다시 채우지 않는다. 다시 채우면 고른 줄이 첫 행으로 돌아간다(#65 25-8).
+    ///
+    /// 관계 목록과 열을 모두 실패하게 해, 트리가 어디까지 불러 두었든 기다리던 자리가 실패로만 끝나게 한다. 판은 키
+    /// 처리가 끝난 뒤(GPUI Kit이 처음 후보를 넣은 뒤) 읽는다. 조회는 그때까지 붙잡아 둔다.
+    #[gpui_kit::test]
+    fn failed_names_do_not_refill_menu(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        state.fail_catalog_calls.lock().unwrap().extend([
+            "relations:public".to_owned(),
+            "columns:public.users".to_owned(),
+        ]);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
+        type_keys(cx, handle, "n");
+        let_settle(cx);
+        assert!(has(&menu(cx, &view), "NOT"));
+        let revision = cx.update(|cx| view.read(cx).editor(cx).read(cx).menu_revision(cx));
+        state.release_catalog_calls();
+
+        settle(cx, |_| {
+            calls(&state, "relations:public") + calls(&state, "columns:public.users") >= 1
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let_settle(cx);
+
+        assert!(has(&menu(cx, &view), "NOT"), "메뉴는 그대로 열려 있다");
+        assert_eq!(
+            cx.update(|cx| view.read(cx).editor(cx).read(cx).menu_revision(cx)),
+            revision,
+            "실패한 자리로 메뉴를 다시 채우지 않는다"
+        );
+    }
+
+    /// 다시 연결하면 옛 트리에서 기다리던 자동완성 요청을 버린다. 옛 트리의 늦은 응답이 메뉴를 바꾸지 않고, 새
+    /// 트리에 그 요청을 넘기지 않는다(#65 25-11).
+    #[gpui_kit::test]
+    fn reconnect_drops_waiting_completion(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "n");
+        assert!(!has(&menu(cx, &view), "note"));
+        settle(cx, |_| {
+            calls(&state, "relations:public") + calls(&state, "columns:public.users") >= 1
+        });
+        let old = catalog(cx, &view).unwrap().downgrade();
+
+        connect_with(cx, handle, &view, &state, "pw");
+        *state.catalog_delay.lock().unwrap() = Duration::ZERO;
+        settle(cx, |cx| loaded_schemas(cx, &view).is_some());
+        let before = calls(&state, "columns:public.users");
+        std::thread::sleep(Duration::from_millis(500));
+        let_settle(cx);
+
+        assert!(old.upgrade().is_none(), "옛 트리 모델은 버려진다");
+        assert!(
+            !has(&menu(cx, &view), "note"),
+            "옛 트리의 응답으로 채우지 않는다"
+        );
+        assert_eq!(
+            calls(&state, "columns:public.users"),
+            before,
+            "새 트리에 옛 요청을 넘기지 않는다"
+        );
+    }
+
     #[gpui_kit::test]
     fn closed_menu_does_not_open_late(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);

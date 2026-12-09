@@ -76,7 +76,10 @@ fn exact_match_ignores_ascii_case() {
 
 // ---- 맥락 판정. `|`는 커서 자리다.
 
-use super::{CompletionSite, Place, RelationPlace, RelationRef, completion_site, suggest_alias};
+use super::{
+    Completeness, CompletionSite, DerivedColumn, DerivedColumns, DerivedKind, Place, RelationPlace,
+    RelationRef, RelationRole, RelationSource, StarSources, completion_site, suggest_alias,
+};
 
 fn site(marked: &str) -> CompletionSite {
     let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
@@ -93,6 +96,16 @@ fn rel(schema: Option<&str>, name: &str, alias: Option<&str>) -> RelationRef {
         schema: schema.map(Into::into),
         name: name.into(),
         alias: alias.map(Into::into),
+        source: RelationSource::Catalog,
+        role: RelationRole::Source,
+    }
+}
+
+/// 쓰는 대상 관계(`INSERT INTO t`).
+fn target(relation: RelationRef) -> RelationRef {
+    RelationRef {
+        role: RelationRole::Target,
+        ..relation
     }
 }
 
@@ -206,8 +219,9 @@ fn names_fold_like_postgres() {
     );
 }
 
+/// 관계는 나온 순서다. 안쪽 서브쿼리의 관계는 바깥에서 보이지 않고, 안에서는 바깥 관계도 보인다(#65 25-14).
 #[test]
-fn relations_are_collected_at_any_depth() {
+fn relations_follow_query_blocks() {
     let found = site(
         "SELECT * FROM public.orders o JOIN users AS u ON o.uid = u.id, items \
          WHERE x IN (SELECT 1 FROM audit.log) AND |",
@@ -219,14 +233,36 @@ fn relations_are_collected_at_any_depth() {
             rel(Some("public"), "orders", Some("o")),
             rel(None, "users", Some("u")),
             rel(None, "items", None),
+        ]
+    );
+    let inner = site(
+        "SELECT * FROM public.orders o JOIN users AS u ON o.uid = u.id, items \
+         WHERE x IN (SELECT 1 FROM audit.log WHERE |)",
+    )
+    .relations;
+    assert_eq!(
+        inner,
+        [
             rel(Some("audit"), "log", None),
+            rel(Some("public"), "orders", Some("o")),
+            rel(None, "users", Some("u")),
+            rel(None, "items", None),
         ]
     );
 }
 
 #[test]
 fn subqueries_and_keywords_are_not_relations() {
-    assert_eq!(site("SELECT * FROM (SELECT 1) s, ONLY t|").relations, []);
+    // 파생 테이블은 열 이름을 모르는 관계다(`SELECT 1`은 이름이 없다).
+    assert_eq!(
+        site("SELECT * FROM (SELECT 1) s, ONLY t|").relations,
+        [derived(
+            "s",
+            DerivedKind::Subquery,
+            Vec::new(),
+            Completeness::Partial
+        )]
+    );
     assert_eq!(
         site("SELECT * FROM ONLY t WHERE |").relations,
         [rel(None, "t", None)]
@@ -278,7 +314,7 @@ fn functions_in_from_are_not_relations() {
     );
     assert_eq!(
         site("INSERT INTO t (a, |").relations,
-        [rel(None, "t", None)]
+        [target(rel(None, "t", None))]
     );
 }
 
@@ -415,4 +451,567 @@ fn sqlite_names_ignore_ascii_case() {
 
     assert!(same_name("users", "Users", SqlDialect::Sqlite));
     assert!(!same_name("주문", "주문2", SqlDialect::Sqlite));
+}
+
+// ---- #65 맥락 판정 고치기
+
+/// 25-3: 함수 괄호 안의 `FROM`, `IS [NOT] DISTINCT FROM`, `FOR [NO KEY] UPDATE`, `DO UPDATE`, `ON UPDATE`는 관계
+/// 자리가 아니다.
+#[test]
+fn from_and_update_outside_relation_clauses() {
+    for marked in [
+        "SELECT extract(year FROM |",
+        "SELECT extract(year FROM c|",
+        "SELECT trim(both 'x' FROM |",
+        "SELECT substring(s FROM |",
+        "SELECT overlay(s PLACING 'x' FROM n|",
+        "SELECT * FROM t WHERE a IS DISTINCT FROM |",
+        "SELECT * FROM t WHERE a IS NOT DISTINCT FROM b|",
+        "SELECT * FROM t FOR UPDATE |",
+        "SELECT * FROM t FOR NO KEY UPDATE |",
+        "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE |",
+        "CREATE TABLE t (u int REFERENCES u (id) ON UPDATE |",
+    ] {
+        assert_eq!(place(marked), Place::General, "{marked}");
+    }
+    // `FROM` 목록의 쉼표로 읽지 않는다.
+    assert_eq!(place("SELECT extract(year FROM ts), |"), Place::General);
+}
+
+/// 함수 괄호 규칙이 서브쿼리와 조인 괄호의 관계 자리를 깨뜨리지 않는다.
+#[test]
+fn subquery_and_join_parens_keep_relation_places() {
+    use RelationPlace::{Plain, WithAlias};
+    for (marked, expected) in [
+        ("SELECT * FROM (SELECT * FROM |", WithAlias),
+        ("SELECT (SELECT max(a) FROM |", WithAlias),
+        ("SELECT * FROM t WHERE x IN (SELECT y FROM |", WithAlias),
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM a, |",
+            WithAlias,
+        ),
+        ("SELECT ARRAY(SELECT x FROM |", WithAlias),
+        ("WITH c AS (SELECT 1 FROM |", WithAlias),
+        ("WITH c AS (DELETE FROM |", WithAlias),
+        ("DELETE FROM |", WithAlias),
+        ("SELECT * FROM a JOIN (b JOIN |", WithAlias),
+        ("UPDATE t SET a = 1 FROM |", WithAlias),
+        ("UPDATE |", Plain),
+        ("WITH c AS (SELECT 1) UPDATE |", Plain),
+        ("SELECT a FROM t, |", WithAlias),
+    ] {
+        assert_eq!(place(marked), Place::Relation(expected), "{marked}");
+    }
+    assert_eq!(
+        site("SELECT extract(year FROM ts) FROM orders o WHERE |").relations,
+        [rel(None, "orders", Some("o"))]
+    );
+}
+
+/// 25-2: `DISTINCT ON (…)`의 `ON`은 절을 바꾸지 않는다. 그 뒤의 쉼표는 `SELECT` 목록이다.
+#[test]
+fn distinct_on_stays_in_select_list() {
+    assert_eq!(
+        place("SELECT DISTINCT ON (u.id) u.name, u.| FROM users u"),
+        member(&["u"], None)
+    );
+    assert_eq!(place("SELECT DISTINCT ON (a) a, |"), Place::General);
+    assert_eq!(
+        site("SELECT DISTINCT ON (u.id) u.name FROM users u WHERE |").relations,
+        [rel(None, "users", Some("u"))]
+    );
+}
+
+/// 25-9: PostgreSQL 블록 주석은 중첩된다. 안쪽만 닫힌 주석 끝은 아직 주석 안이다. MySQL·SQLite는 중첩이 없다.
+#[test]
+fn unclosed_nested_comment_is_inside() {
+    assert_eq!(place("SELECT 1 /* a /* b */|"), Place::Nothing);
+    assert_eq!(place("SELECT 1 /* a /* b */ */|"), Place::General);
+    assert_eq!(my_site("SELECT 1 /* a /* b */|").place, Place::General);
+    assert_eq!(lite_site("SELECT 1 /* a /* b */|").place, Place::General);
+    assert_eq!(my_site("SELECT 1 /* a |").place, Place::Nothing);
+}
+
+/// 25-10: `SELECT` 목록의 `AS` 뒤는 열 별칭 자리다. `CAST(… AS 타입)`과 `WITH c AS`는 아니다.
+#[test]
+fn column_alias_slots() {
+    for marked in [
+        "SELECT 1 AS x|",
+        "SELECT a AS |",
+        "SELECT a, count(*) AS n|",
+        "SELECT CASE WHEN a THEN 1 END AS k|",
+        "SELECT * FROM t WHERE x IN (SELECT a AS b|",
+        "INSERT INTO t VALUES (1) RETURNING id AS n|",
+    ] {
+        assert_eq!(place(marked), Place::ColumnAlias, "{marked}");
+    }
+    for marked in [
+        "SELECT CAST(a AS |",
+        "SELECT CAST(a AS in|",
+        "WITH c AS |",
+        "CREATE TABLE t AS |",
+        "SELECT a AS x FROM t AS |",
+    ] {
+        assert_ne!(place(marked), Place::ColumnAlias, "{marked}");
+    }
+}
+
+/// 25-6: 별칭은 글자로 시작하는 낱말에서만 만든다. 숫자로 시작하는 별칭은 따옴표 없이는 식별자가 아니다.
+#[test]
+fn alias_starts_with_a_letter() {
+    let pg = SqlDialect::Postgres;
+    assert_eq!(suggest_alias("2024_sales", &[], pg), "s");
+    assert_eq!(suggest_alias("2024", &[], pg), "t");
+    assert_eq!(suggest_alias("sales_2024", &[], pg), "s");
+    assert_eq!(suggest_alias("q1_2024_report", &[], pg), "qr");
+}
+
+// ---- #65 25-14 서브쿼리·CTE 범위
+
+fn derived(
+    name: &str,
+    kind: DerivedKind,
+    columns: Vec<DerivedColumn>,
+    completeness: Completeness,
+) -> RelationRef {
+    RelationRef {
+        schema: None,
+        name: name.into(),
+        alias: None,
+        source: RelationSource::Derived(DerivedColumns {
+            kind,
+            columns,
+            completeness,
+        }),
+        role: RelationRole::Source,
+    }
+}
+
+fn names(columns: &[&str]) -> Vec<DerivedColumn> {
+    columns
+        .iter()
+        .map(|column| DerivedColumn::Name((*column).into()))
+        .collect()
+}
+
+use Completeness::{Complete, Partial};
+use DerivedKind::{Cte, Subquery};
+
+/// 안쪽 서브쿼리의 관계는 바깥에서 보이지 않는다. 바깥 관계는 안에서 보인다(가까운 블록 먼저).
+#[test]
+fn subquery_relations_are_scoped() {
+    assert_eq!(
+        site("SELECT | FROM a WHERE id IN (SELECT a_id FROM b)").relations,
+        [rel(None, "a", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = |)").relations,
+        [rel(None, "b", None), rel(None, "a", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a WHERE x IN (SELECT y FROM b WHERE z IN (SELECT w FROM c WHERE |))")
+            .relations,
+        [
+            rel(None, "c", None),
+            rel(None, "b", None),
+            rel(None, "a", None)
+        ]
+    );
+    // 조인 괄호는 쿼리 블록이 아니다.
+    assert_eq!(
+        site("SELECT | FROM (a JOIN b ON true) JOIN c ON true").relations,
+        [
+            rel(None, "a", None),
+            rel(None, "b", None),
+            rel(None, "c", None)
+        ]
+    );
+}
+
+/// `UNION`의 둘째 `SELECT`는 자기 관계만 본다.
+#[test]
+fn union_branches_are_separate_blocks() {
+    assert_eq!(
+        site("SELECT a FROM t UNION SELECT | FROM u").relations,
+        [rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("SELECT | FROM t UNION ALL SELECT b FROM u").relations,
+        [rel(None, "t", None)]
+    );
+}
+
+/// CTE는 `SELECT` 목록의 열 이름을 가진 관계다. 열 목록을 쓰면 그것이다.
+#[test]
+fn cte_columns_come_from_select_list() {
+    assert_eq!(
+        site("WITH c AS (SELECT id, name AS n, count(*), t.k FROM t GROUP BY 1) SELECT | FROM c")
+            .relations,
+        // `count(*)`는 이름을 모른다.
+        [derived("c", Cte, names(&["id", "n", "k"]), Partial)]
+    );
+    assert_eq!(
+        site("WITH c(a, b) AS (SELECT 1, 2) SELECT | FROM c").relations,
+        [derived("c", Cte, names(&["a", "b"]), Complete)]
+    );
+    assert_eq!(
+        site("WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) SELECT | FROM c")
+            .relations,
+        [derived("c", Cte, names(&["n"]), Complete)]
+    );
+    // 별칭을 붙여 쓰면 별칭으로 찾는다.
+    let site = site("WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT | FROM c AS cc");
+    let [found] = site.relations.as_slice() else {
+        panic!("{:?}", site.relations);
+    };
+    assert_eq!(found.alias.as_deref(), Some("cc"));
+    assert!(
+        matches!(&found.source, RelationSource::Derived(d) if d.kind == Cte && d.columns == names(&["x"]))
+    );
+}
+
+/// CTE 안의 `*`는 그 안의 관계 열로 펼친다(app이 트리에서 읽는다).
+#[test]
+fn cte_star_points_to_inner_relations() {
+    assert_eq!(
+        site("WITH c AS (SELECT * FROM public.t x) SELECT | FROM c").relations,
+        [derived(
+            "c",
+            Cte,
+            vec![DerivedColumn::AllOf(rel(Some("public"), "t", Some("x")))],
+            Complete
+        )]
+    );
+    assert_eq!(
+        site("WITH c AS (SELECT u.*, o.id FROM users u JOIN orders o ON true) SELECT | FROM c")
+            .relations,
+        [derived(
+            "c",
+            Cte,
+            vec![
+                DerivedColumn::AllOf(rel(None, "users", Some("u"))),
+                DerivedColumn::Name("id".into())
+            ],
+            Complete
+        )]
+    );
+}
+
+/// 파생 테이블(`FROM (…) 별칭`)도 열 이름을 가진 관계다. 별칭 뒤 열 목록이 있으면 그것이다.
+#[test]
+fn derived_tables_have_select_list_columns() {
+    assert_eq!(
+        site("SELECT x.| FROM (SELECT u.id, u.name FROM users u) x").relations,
+        [derived("x", Subquery, names(&["id", "name"]), Complete)]
+    );
+    assert_eq!(
+        site("SELECT | FROM (VALUES (1, 2)) AS v(a, b)").relations,
+        [derived("v", Subquery, names(&["a", "b"]), Complete)]
+    );
+    assert_eq!(
+        site("SELECT | FROM t, (SELECT 1 AS one) s").relations,
+        [
+            rel(None, "t", None),
+            derived("s", Subquery, names(&["one"]), Complete)
+        ]
+    );
+}
+
+/// CTE 본문과 파생 테이블 안에서는 바깥 관계를 보지 않는다. `LATERAL`은 본다.
+#[test]
+fn cte_and_derived_bodies_do_not_see_outer_relations() {
+    assert_eq!(
+        site("WITH c AS (SELECT | FROM t) SELECT * FROM c").relations,
+        [rel(None, "t", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a, (SELECT | FROM b) s").relations,
+        [rel(None, "b", None)]
+    );
+    assert_eq!(
+        site("SELECT * FROM a, LATERAL (SELECT | FROM b) s").relations,
+        [rel(None, "b", None), rel(None, "a", None)]
+    );
+}
+
+/// 쓰기 문장의 관계는 그대로 보인다. `INSERT … SELECT`의 `SELECT`는 같은 블록이다.
+#[test]
+fn write_statements_keep_their_relations() {
+    assert_eq!(
+        site("INSERT INTO t (a) SELECT | FROM u").relations,
+        [target(rel(None, "t", None)), rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("UPDATE t SET a = u.| FROM u WHERE t.id = u.id").relations,
+        [rel(None, "t", None), rel(None, "u", None)]
+    );
+    assert_eq!(
+        site("DELETE FROM t WHERE id IN (SELECT t_id FROM u WHERE |)").relations,
+        [rel(None, "u", None), rel(None, "t", None)]
+    );
+}
+
+/// CTE 이름은 같은 이름의 테이블을 가린다. 스키마를 붙이면 테이블이다.
+#[test]
+fn cte_shadows_table_of_same_name() {
+    let found =
+        site("WITH users AS (SELECT 1 AS one) SELECT | FROM users, public.users p").relations;
+    assert_eq!(
+        found,
+        [
+            derived("users", Cte, names(&["one"]), Complete),
+            rel(Some("public"), "users", Some("p")),
+        ]
+    );
+}
+
+/// MySQL 방언도 같은 범위 규칙이다. 이름은 바꾸지 않는다.
+#[test]
+fn mysql_cte_and_derived_tables() {
+    assert_eq!(
+        my_site("WITH `C` AS (SELECT Id FROM T) SELECT | FROM c").relations,
+        [derived("c", Cte, names(&["Id"]), Complete)]
+    );
+    assert_eq!(
+        my_site("SELECT | FROM (SELECT Name FROM T) AS D").relations,
+        [derived("D", Subquery, names(&["Name"]), Complete)]
+    );
+}
+
+// ---- #65 25-12 `*` 펼치기, 25-13 키워드 대소문자
+
+/// `SELECT` 목록의 `*`, `이름.*` 바로 뒤는 펼치기 자리다. 바꿀 범위는 `*`나 `이름.*`다. 한정자 없는 `*`는 커서 블록의
+/// 관계만 본다.
+#[test]
+fn star_slots() {
+    let star = site("SELECT *| FROM users u JOIN orders o ON true");
+    assert_eq!(
+        star.place,
+        Place::Star {
+            qualifier: None,
+            sources: StarSources::Known
+        }
+    );
+    assert_eq!(star.typed, 7..8);
+    assert_eq!(
+        star.relations,
+        [
+            rel(None, "users", Some("u")),
+            rel(None, "orders", Some("o"))
+        ]
+    );
+    let qualified = site("SELECT a, u.*| FROM users u");
+    assert_eq!(
+        qualified.place,
+        Place::Star {
+            qualifier: Some("u".into()),
+            sources: StarSources::Known
+        }
+    );
+    assert_eq!(qualified.typed, 10..13);
+    // 안쪽 블록의 `*`는 바깥 관계를 펼치지 않는다.
+    assert_eq!(
+        site("SELECT * FROM a WHERE x IN (SELECT *| FROM b)").relations,
+        [rel(None, "b", None)]
+    );
+    for marked in [
+        "SELECT count(*|",
+        "SELECT a *|",
+        "SELECT * |",
+        "SELECT 2 * 3|",
+    ] {
+        assert!(!matches!(place(marked), Place::Star { .. }), "{marked}");
+    }
+    assert_eq!(
+        place("SELECT DISTINCT *| FROM t"),
+        Place::Star {
+            qualifier: None,
+            sources: StarSources::Known
+        }
+    );
+}
+
+/// 키워드 대소문자: 친 단어에 대문자가 있으면 대문자, 아니면 커서 앞의 가장 가까운 예약어를 따른다. 앞 예약어가 없으면
+/// 친 단어를 따른다. 기본은 대문자다.
+#[test]
+fn keyword_case_follows_typing() {
+    use super::KeywordCase::{Lower, Upper};
+    assert_eq!(site("sel|").keyword_case, Lower);
+    assert_eq!(site("SEL|").keyword_case, Upper);
+    assert_eq!(site("Sel|").keyword_case, Upper);
+    assert_eq!(site("select * from t |").keyword_case, Lower);
+    assert_eq!(site("SELECT * FROM t |").keyword_case, Upper);
+    // `name`은 비예약 키워드라 보지 않는다. 그 앞의 `SELECT`를 따른다.
+    assert_eq!(site("SELECT id, name |").keyword_case, Upper);
+    assert_eq!(site("|").keyword_case, Upper);
+    assert_eq!(site("select 1;\nSELECT 2 |").keyword_case, Upper);
+    // 대문자 키워드를 쓰며 소문자로 열 이름을 치는 중이다.
+    assert_eq!(site("SELECT e|").keyword_case, Upper);
+    assert_eq!(site("select * from t WH|").keyword_case, Upper);
+}
+
+// ---- #65 최종 검토 반영
+
+fn star_place(marked: &str) -> (Place, Vec<RelationRef>) {
+    let found = site(marked);
+    (found.place, found.relations)
+}
+
+/// `*` 펼치기는 쓰는 대상(`INSERT INTO`, `CREATE TABLE … AS`, `SELECT … INTO`)을 넣지 않는다.
+#[test]
+fn star_skips_target_relations() {
+    let source = |name: &str| rel(None, name, None);
+    for (marked, expected) in [
+        ("INSERT INTO archive SELECT *| FROM orders", "orders"),
+        ("CREATE TABLE t2 AS SELECT *| FROM t1", "t1"),
+        ("SELECT *| INTO newt FROM t1", "t1"),
+    ] {
+        let (place, relations) = star_place(marked);
+        assert!(matches!(place, Place::Star { .. }), "{marked}");
+        assert_eq!(relations, [source(expected)], "{marked}");
+    }
+    let (_, relations) = star_place("WITH c AS (SELECT 1 AS x) INSERT INTO t SELECT *| FROM c");
+    assert_eq!(relations.len(), 1);
+    assert_eq!(&*relations[0].name, "c");
+}
+
+/// 읽지 못한 `FROM` 항목이나 `NATURAL`·`USING` 조인이 있으면 서버의 `*`와 같은 목록을 만들 수 없다.
+#[test]
+fn star_sources_unknown_for_functions_and_using() {
+    for marked in [
+        "SELECT *| FROM users u, LATERAL unnest(u.tags) AS t(tag)",
+        "SELECT *| FROM users u CROSS JOIN generate_series(1, 3) g",
+        "SELECT *| FROM users u, (SELECT 1)",
+        "SELECT *| FROM users u JOIN orders o USING (id)",
+        "SELECT *| FROM users NATURAL JOIN orders",
+    ] {
+        assert!(
+            matches!(
+                place(marked),
+                Place::Star {
+                    sources: StarSources::Unknown,
+                    ..
+                }
+            ),
+            "{marked}"
+        );
+    }
+    assert!(matches!(
+        place("SELECT *| FROM users u JOIN orders o ON o.uid = u.id"),
+        Place::Star {
+            sources: StarSources::Known,
+            ..
+        }
+    ));
+}
+
+/// 파생 열은 서버가 내는 순서다. 이름 없는 식, 예약어 뒤의 이름, 읽지 못한 원본이 있으면 모르는 열이 있다.
+#[test]
+fn derived_columns_keep_order_and_completeness() {
+    let source_of = |marked: &str| {
+        let found = site(marked);
+        match found
+            .relations
+            .into_iter()
+            .next()
+            .map(|relation| relation.source)
+        {
+            Some(RelationSource::Derived(columns)) => columns,
+            other => panic!("{marked}: {other:?}"),
+        }
+    };
+    let ordered = source_of("WITH c AS (SELECT *, 1 AS extra FROM users) SELECT | FROM c");
+    assert_eq!(
+        ordered.columns,
+        [
+            DerivedColumn::AllOf(rel(None, "users", None)),
+            DerivedColumn::Name("extra".into())
+        ]
+    );
+    assert_eq!(ordered.completeness, Complete);
+    for marked in [
+        "WITH c AS (SELECT user_id, count(*) FROM orders GROUP BY 1) SELECT | FROM c",
+        "WITH c AS (SELECT id::text FROM t) SELECT | FROM c",
+        "WITH c AS (SELECT a AND b FROM t) SELECT | FROM c",
+        "WITH c AS (SELECT name COLLATE \"C\" FROM t) SELECT | FROM c",
+        "WITH c AS (SELECT * FROM t, generate_series(1, 2) g) SELECT | FROM c",
+        "SELECT | FROM (VALUES (1)) v",
+    ] {
+        assert_eq!(source_of(marked).completeness, Partial, "{marked}");
+    }
+    // `CASE … END x`, `DISTINCT x`의 이름은 별칭이다.
+    assert_eq!(
+        source_of("WITH c AS (SELECT DISTINCT a, CASE WHEN b THEN 1 END k FROM t) SELECT | FROM c")
+            .columns,
+        names(&["a", "k"])
+    );
+}
+
+/// 중첩된 파생 테이블의 `*`는 블록마다 한 번만 계산한다. 깊이 20이면 거듭 계산할 때 끝나지 않는다(최종 검토).
+#[test]
+fn nested_derived_stars_are_computed_once() {
+    let mut sql = String::from("SELECT 1 AS x");
+    for _ in 0..20 {
+        sql = format!("SELECT s.*, s.* FROM ({sql}) s");
+    }
+    sql.push_str(" WHERE |");
+    let start = std::time::Instant::now();
+    let found = site(&sql);
+    assert_eq!(found.relations.len(), 1);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// `*` 자리는 `DISTINCT ON (…)` 뒤와 `스키마.관계.*`도 된다.
+#[test]
+fn more_star_slots() {
+    assert!(matches!(
+        place("SELECT DISTINCT ON (u.id) *| FROM users u"),
+        Place::Star {
+            qualifier: None,
+            ..
+        }
+    ));
+    let found = site("SELECT public.users.*| FROM public.users");
+    assert!(
+        matches!(&found.place, Place::Star { qualifier: Some(name), .. } if &**name == "users"),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(found.typed, 7..21);
+}
+
+/// 키워드 대소문자는 절·연산자 키워드만 따른다. 소문자로 쓴 리터럴·타입·함수 키워드는 보지 않는다.
+#[test]
+fn keyword_case_ignores_literal_and_type_keywords() {
+    use super::KeywordCase::Upper;
+    for marked in [
+        "SELECT * FROM t WHERE flag = true |",
+        "SELECT * FROM t WHERE a IS NOT null |",
+        "SELECT * FROM t WHERE c > now() - interval '1 day' a|",
+        "CREATE TABLE t (id int, name varchar(20), c|",
+        "SELECT cast(a AS int) |",
+    ] {
+        assert_eq!(site(marked).keyword_case, Upper, "{marked}");
+    }
+}
+
+/// `SELECT DISTINCT FROM`은 관계 자리다(목록을 나중에 채운다). MERGE `THEN UPDATE`, 트리거의 `UPDATE`는 아니다.
+#[test]
+fn more_from_and_update_rules() {
+    assert_eq!(
+        place("SELECT DISTINCT FROM |"),
+        Place::Relation(RelationPlace::WithAlias)
+    );
+    for marked in [
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE |",
+        "CREATE TRIGGER g BEFORE UPDATE |",
+        "CREATE TRIGGER g AFTER INSERT OR UPDATE |",
+        "GRANT UPDATE |",
+    ] {
+        assert_eq!(place(marked), Place::General, "{marked}");
+    }
 }

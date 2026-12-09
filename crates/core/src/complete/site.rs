@@ -1,11 +1,12 @@
 //! 커서 자리의 맥락 판정([`completion_site`](super::completion_site)).
 //!
 //! 문법을 다 알지 못하는 근사다. 위험 SQL 판별과 같은 토크나이저를 써서 문자열·주석 안의 글자는 보지 않고,
-//! 관계가 오는 자리는 바로 앞 키워드와 절로 가린다. 서브쿼리·CTE의 범위는 가리지 않는다.
+//! 관계가 오는 자리는 바로 앞 키워드와 절로 가린다. 서브쿼리·CTE의 범위는 [`super::scope`]가 가린다.
 
 use std::ops::Range;
 
-use super::{CompletionSite, Place, RelationPlace, RelationRef};
+use super::scope::{Reach, blocks, visible_relations};
+use super::{CompletionSite, KeywordCase, Place, RelationPlace, StarSources};
 use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex};
@@ -44,20 +45,92 @@ const RELATION_PREFIXES: &[&str] = &["only", "lateral"];
 /// 예약어가 아니지만 관계 뒤에 와서 별칭으로 읽으면 안 되는 단어(`UPDATE t SET …`).
 const NOT_ALIASES: &[&str] = &["set"];
 
+/// 이 단어 뒤의 `UPDATE`는 문장이 아니다(`FOR UPDATE`, `FOR NO KEY UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE
+/// `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`INSERT OR UPDATE`, `GRANT UPDATE`).
+const NOT_UPDATE_STATEMENT_AFTER: &[&str] = &[
+    "for", "key", "do", "on", "then", "before", "after", "or", "grant", "revoke",
+];
+
+/// 키워드 대소문자를 정할 때 보는 낱말. 절과 연산자 키워드만이다. 리터럴(`true`, `null`), 타입(`int`, `varchar`),
+/// 함수형 키워드(`cast`, `interval`)는 대문자로 키워드를 쓰는 사람도 흔히 소문자로 쓴다(최종 검토).
+const CASE_KEYWORDS: &[&str] = &[
+    "select",
+    "from",
+    "where",
+    "and",
+    "or",
+    "not",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "outer",
+    "cross",
+    "on",
+    "using",
+    "group",
+    "by",
+    "order",
+    "having",
+    "limit",
+    "offset",
+    "as",
+    "in",
+    "is",
+    "like",
+    "between",
+    "exists",
+    "union",
+    "intersect",
+    "except",
+    "all",
+    "distinct",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "returning",
+    "with",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "create",
+    "alter",
+    "drop",
+    "table",
+    "view",
+    "index",
+];
+
+/// 이 절의 `AS` 뒤는 열 별칭 자리다.
+const COLUMN_ALIAS_CLAUSES: &[&str] = &["select", "returning"];
+
 pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> CompletionSite {
     let nothing = CompletionSite {
         typed: cursor..cursor,
         place: Place::Nothing,
         relations: Vec::new(),
+        keyword_case: KeywordCase::Upper,
     };
     if !sql.is_char_boundary(cursor) {
         return nothing;
     }
-    let Lexed { tokens, comments } = lex(sql, dialect);
-    if inside_comment(sql, &comments, cursor) || inside_quoted_token(sql, &tokens, cursor) {
+    let Lexed {
+        tokens,
+        comments,
+        open_comment,
+    } = lex(sql, dialect);
+    if inside_comment(sql, &comments, open_comment, cursor)
+        || inside_quoted_token(sql, &tokens, cursor)
+    {
         return nothing;
     }
-    let typed = typed_word(sql, cursor);
+    let mut typed = typed_word(sql, cursor);
     if sql[typed.clone()].starts_with(|c: char| c.is_ascii_digit()) {
         return nothing;
     }
@@ -78,20 +151,160 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         .iter()
         .take_while(|token| token.span.end <= typed.start)
         .count();
-    let place = place_at(sql, statement, &slots, before, dialect);
-    let relations = collect_relations(sql, statement, &slots, &typed, dialect);
+    let keyword_case = keyword_case(sql, &statement[..before], &sql[typed.clone()]);
+    let star = star_at(sql, statement, before, cursor, dialect).filter(|_| typed.is_empty());
+    let (mut place, reach) = match star {
+        Some((span, qualifier)) => {
+            typed = span;
+            let reach = if qualifier.is_some() {
+                Reach::Visible
+            } else {
+                Reach::OwnBlock
+            };
+            let place = Place::Star {
+                qualifier,
+                sources: StarSources::Known,
+            };
+            (place, reach)
+        }
+        None => (
+            place_at(sql, statement, &slots, before, dialect),
+            Reach::Visible,
+        ),
+    };
+    let blocks = blocks(sql, statement, &slots.relation);
+    let visible = visible_relations(
+        sql,
+        statement,
+        &slots.relation,
+        &blocks,
+        before,
+        &typed,
+        cursor,
+        dialect,
+        reach,
+    );
+    if let Place::Star { sources, .. } = &mut place {
+        *sources = visible.sources;
+    }
+    let relations = visible.relations;
     CompletionSite {
         typed,
         place,
         relations,
+        keyword_case,
     }
 }
 
-/// 커서가 주석 안인지. 줄 주석은 줄 끝(주석 끝)도 안이고, 블록 주석은 닫혔으면 끝이 밖이다.
-fn inside_comment(sql: &str, comments: &[Range<usize>], cursor: usize) -> bool {
-    comments.iter().any(|comment| {
-        let text = &sql[comment.clone()];
-        let closed = text.starts_with("/*") && text.len() >= 4 && text.ends_with("*/");
+/// 키워드를 넣을 대소문자.
+///
+/// - 친 단어에 대문자가 있으면 대문자다.
+/// - 아니면 `before`(커서 앞 토큰)에서 가장 가까운 절·연산자 키워드([`CASE_KEYWORDS`])를 따른다. 대문자로 키워드를
+///   쓰는 사람도 열 이름은 소문자로 치므로(`SELECT e`) 친 소문자만 보면 키워드가 소문자로 바뀐다. 리터럴·타입·함수
+///   키워드(`true`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다.
+/// - 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자, 아니면 대문자다.
+fn keyword_case(sql: &str, before: &[Token], typed: &str) -> KeywordCase {
+    let case_of = |word: &str| {
+        let mut letters = word.bytes().filter(u8::is_ascii_alphabetic).peekable();
+        letters.peek()?;
+        Some(if letters.all(|byte| byte.is_ascii_lowercase()) {
+            KeywordCase::Lower
+        } else {
+            KeywordCase::Upper
+        })
+    };
+    let typed_case = case_of(typed);
+    if typed_case == Some(KeywordCase::Upper) {
+        return KeywordCase::Upper;
+    }
+    before
+        .iter()
+        .rev()
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| &sql[token.span.clone()])
+        .find(|word| {
+            CASE_KEYWORDS
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
+        .and_then(case_of)
+        .or(typed_case)
+        .unwrap_or_default()
+}
+
+/// 커서 바로 앞이 `SELECT` 목록의 `*`나 `[스키마.]이름.*`이면 그 범위(바이트)와 이름. 목록 자리는 `*`(또는 이름)
+/// 앞이 `SELECT`·`DISTINCT`·`ALL`·쉼표이거나 `DISTINCT ON (…)`의 닫는 괄호인 것으로 본다. 곱하기(`a *`)와
+/// `count(*)`는 아니다.
+fn star_at(
+    sql: &str,
+    tokens: &[Token],
+    before: usize,
+    cursor: usize,
+    dialect: SqlDialect,
+) -> Option<(Range<usize>, Option<Box<str>>)> {
+    let star_index = before.checked_sub(1)?;
+    let star = &tokens[star_index];
+    if star.kind != TokenKind::Other || &sql[star.span.clone()] != "*" || star.span.end != cursor {
+        return None;
+    }
+    let list_start = |at: Option<usize>| {
+        at.is_some_and(|at| {
+            let token = &tokens[at];
+            token.kind == TokenKind::Comma
+                || ["select", "distinct", "all"]
+                    .iter()
+                    .any(|word| token.is_word(sql, word))
+                || (token.kind == TokenKind::RParen && closes_distinct_on(sql, tokens, at))
+        })
+    };
+    let previous = star_index.checked_sub(1);
+    if list_start(previous) {
+        return Some((star.span.clone(), None));
+    }
+    let dot = previous?;
+    let name = dot.checked_sub(1)?;
+    if tokens[dot].kind != TokenKind::Dot || !tokens[name].is_name() {
+        return None;
+    }
+    // `스키마.이름.*`면 스키마 앞을 본다. 한정자는 마지막 이름이다.
+    let mut start = name;
+    if start >= 2 && tokens[start - 1].kind == TokenKind::Dot && tokens[start - 2].is_name() {
+        start -= 2;
+    }
+    if !list_start(start.checked_sub(1)) {
+        return None;
+    }
+    Some((
+        tokens[start].span.start..star.span.end,
+        Some(identifier_name(sql, &tokens[name], dialect)),
+    ))
+}
+
+/// `close`(닫는 괄호)가 `DISTINCT ON (…)`의 괄호를 닫는지.
+fn closes_distinct_on(sql: &str, tokens: &[Token], close: usize) -> bool {
+    let mut depth = 0_usize;
+    for at in (0..close).rev() {
+        match tokens[at].kind {
+            TokenKind::RParen => depth += 1,
+            TokenKind::LParen if depth == 0 => {
+                return at >= 2
+                    && tokens[at - 1].is_word(sql, "on")
+                    && tokens[at - 2].is_word(sql, "distinct");
+            }
+            TokenKind::LParen => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 커서가 주석 안인지. 줄 주석은 줄 끝(주석 끝)도 안이고, 블록 주석은 닫혔으면 끝이 밖이다. 닫히지 않은 블록
+/// 주석은 늘 마지막 주석이다(`open_comment`).
+fn inside_comment(sql: &str, comments: &[Range<usize>], open_comment: bool, cursor: usize) -> bool {
+    let last = comments.len().checked_sub(1);
+    comments.iter().enumerate().any(|(index, comment)| {
+        let block = sql[comment.clone()].starts_with("/*");
+        let closed = block && !(open_comment && Some(index) == last);
         comment.start < cursor && (cursor < comment.end || (cursor == comment.end && !closed))
     })
 }
@@ -144,60 +357,120 @@ fn typed_word(sql: &str, cursor: usize) -> Range<usize> {
     start..cursor
 }
 
-/// 토큰마다, 그 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류. 괄호 깊이마다 지금 절을 들고 앞에서부터 본다.
+/// 토큰마다의 자리. [`relation_slots`]가 만든다.
+struct Slots {
+    /// 토큰 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류.
+    relation: Vec<Option<RelationPlace>>,
+    /// 토큰(`AS`) 바로 뒤가 열 별칭 자리다.
+    column_alias: Vec<bool>,
+}
+
+/// 괄호 깊이 하나의 상태.
+struct Frame {
+    /// 가장 가까운 절 키워드.
+    clause: Option<&'static str>,
+    /// 이 깊이에 쿼리(`SELECT`, `DELETE`, 문장 `UPDATE`)가 나왔다. 맨 바깥은 늘 참이다. 함수 괄호(`extract(… FROM`,
+    /// `trim(… FROM`)에는 쿼리가 없어 그 안의 `FROM`을 관계 자리로 보지 않는다(#65 25-3).
+    query: bool,
+}
+
+/// 토큰마다, 그 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류와 열 별칭 자리. 괄호 깊이마다 지금 절과 쿼리가
+/// 나왔는지를 들고 앞에서부터 본다.
 ///
-/// MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
-/// 자리다. 문장 중간의 `DESC`는 정렬 방향이다.
-fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Option<RelationPlace>> {
+/// - `FROM`은 같은 깊이에 쿼리가 있을 때만 관계 자리다. `IS [NOT] DISTINCT FROM`은 아니다.
+/// - `UPDATE`는 `FOR`·`KEY`·`DO`·`ON` 뒤가 아닐 때만 관계 자리다.
+/// - 관계 자리가 아닌 `FROM`·`UPDATE`와 `DISTINCT ON`의 `ON`은 절을 바꾸지 않는다(#65 25-2).
+/// - MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
+///   자리다. 문장 중간의 `DESC`는 정렬 방향이다.
+fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     let mysql = dialect == SqlDialect::MySql;
-    let mut clauses: Vec<Option<&str>> = vec![None];
-    tokens
-        .iter()
-        .enumerate()
-        .map(|(index, token)| match token.kind {
+    let mut frames = vec![Frame {
+        clause: None,
+        query: true,
+    }];
+    let mut relation = Vec::with_capacity(tokens.len());
+    let mut column_alias = vec![false; tokens.len()];
+    for (index, token) in tokens.iter().enumerate() {
+        let after = |word: &str| {
+            index
+                .checked_sub(1)
+                .is_some_and(|before| tokens[before].is_word(sql, word))
+        };
+        let place = match token.kind {
             TokenKind::LParen => {
-                clauses.push(None);
+                frames.push(Frame {
+                    clause: None,
+                    query: false,
+                });
                 None
             }
             TokenKind::RParen => {
-                if clauses.len() > 1 {
-                    clauses.pop();
+                if frames.len() > 1 {
+                    frames.pop();
                 }
                 None
             }
-            TokenKind::Comma => clauses
+            TokenKind::Comma => frames
                 .last()
-                .copied()
-                .flatten()
+                .and_then(|frame| frame.clause)
                 .filter(|clause| FROM_LIST_WORDS.contains(clause))
                 .map(|_| RelationPlace::WithAlias),
             TokenKind::Word => {
-                if let Some(clause) = CLAUSE_WORDS.iter().find(|word| token.is_word(sql, word))
-                    && let Some(top) = clauses.last_mut()
-                {
-                    *top = Some(clause);
-                }
+                let Some(frame) = frames.last_mut() else {
+                    relation.push(None);
+                    continue;
+                };
+                let from = token.is_word(sql, "from");
+                let update = token.is_word(sql, "update");
                 let describes = mysql
                     && index == 0
                     && (token.is_word(sql, "describe") || token.is_word(sql, "desc"));
-                if token.is_word(sql, "from")
-                    || token.is_word(sql, "join")
+                // `IS [NOT] DISTINCT FROM`은 비교다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다.
+                let distinct_from = after("distinct")
+                    && index.checked_sub(2).is_some_and(|at| {
+                        tokens[at].is_word(sql, "is") || tokens[at].is_word(sql, "not")
+                    });
+                let place = if from {
+                    (frame.query && !distinct_from).then_some(RelationPlace::WithAlias)
+                } else if token.is_word(sql, "join")
                     || (mysql && token.is_word(sql, "straight_join"))
                 {
                     Some(RelationPlace::WithAlias)
-                } else if describes
-                    || ["update", "into", "table"]
-                        .iter()
-                        .any(|word| token.is_word(sql, word))
-                {
+                } else if update {
+                    (!NOT_UPDATE_STATEMENT_AFTER.iter().any(|word| after(word)))
+                        .then_some(RelationPlace::Plain)
+                } else if describes || token.is_word(sql, "into") || token.is_word(sql, "table") {
                     Some(RelationPlace::Plain)
                 } else {
                     None
+                };
+                let keeps_clause = ((from || update) && place.is_none())
+                    || (token.is_word(sql, "on") && after("distinct"));
+                if !keeps_clause
+                    && let Some(clause) = CLAUSE_WORDS.iter().find(|word| token.is_word(sql, word))
+                {
+                    frame.clause = Some(clause);
                 }
+                if token.is_word(sql, "select")
+                    || token.is_word(sql, "delete")
+                    || (update && place.is_some())
+                {
+                    frame.query = true;
+                }
+                column_alias[index] = token.is_word(sql, "as")
+                    && frame
+                        .clause
+                        .is_some_and(|clause| COLUMN_ALIAS_CLAUSES.contains(&clause));
+                place
             }
             _ => None,
-        })
-        .collect()
+        };
+        relation.push(place);
+    }
+    Slots {
+        relation,
+        column_alias,
+    }
 }
 
 /// `at` 토큰 바로 뒤가 관계 자리인지. `ONLY`, `LATERAL`은 건너뛰고 그 앞을 본다.
@@ -218,7 +491,7 @@ fn slot_before(
 fn is_alias_slot(
     sql: &str,
     tokens: &[Token],
-    slots: &[Option<RelationPlace>],
+    slots: &Slots,
     mut at: usize,
     dialect: SqlDialect,
 ) -> bool {
@@ -241,11 +514,11 @@ fn is_alias_slot(
     };
     start
         .checked_sub(1)
-        .and_then(|before| slot_before(sql, tokens, slots, before))
+        .and_then(|before| slot_before(sql, tokens, &slots.relation, before))
         == Some(RelationPlace::WithAlias)
 }
 
-fn is_prefix(sql: &str, token: &Token) -> bool {
+pub(super) fn is_prefix(sql: &str, token: &Token) -> bool {
     RELATION_PREFIXES
         .iter()
         .any(|word| token.is_word(sql, word))
@@ -255,7 +528,7 @@ fn is_prefix(sql: &str, token: &Token) -> bool {
 fn place_at(
     sql: &str,
     tokens: &[Token],
-    slots: &[Option<RelationPlace>],
+    slots: &Slots,
     before: usize,
     dialect: SqlDialect,
 ) -> Place {
@@ -266,7 +539,10 @@ fn place_at(
         if is_alias_slot(sql, tokens, slots, last, dialect) {
             return Place::RelationAlias;
         }
-        return match slot_before(sql, tokens, slots, last) {
+        if slots.column_alias[last] {
+            return Place::ColumnAlias;
+        }
+        return match slot_before(sql, tokens, &slots.relation, last) {
             Some(place) => Place::Relation(place),
             None => Place::General,
         };
@@ -293,82 +569,12 @@ fn place_at(
     path.reverse();
     let relation = first
         .checked_sub(1)
-        .and_then(|at| slot_before(sql, tokens, slots, at));
+        .and_then(|at| slot_before(sql, tokens, &slots.relation, at));
     Place::Member { path, relation }
 }
 
-/// 관계 자리 뒤의 `[스키마 .] 이름 [AS] [별칭]`을 나온 순서대로 모은다. 친 단어와 겹치는 토큰은 모으지 않는다.
-fn collect_relations(
-    sql: &str,
-    tokens: &[Token],
-    slots: &[Option<RelationPlace>],
-    typed: &Range<usize>,
-    dialect: SqlDialect,
-) -> Vec<RelationRef> {
-    let usable = |token: &Token| !overlaps(&token.span, typed);
-    let mut found = Vec::new();
-    for (slot, place) in slots
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, place)| place.map(|place| (slot, place)))
-    {
-        let mut at = slot + 1;
-        while tokens.get(at).is_some_and(|token| is_prefix(sql, token)) {
-            at += 1;
-        }
-        let Some(first) = tokens
-            .get(at)
-            .filter(|token| is_identifier(sql, token, dialect) && usable(token))
-        else {
-            continue;
-        };
-        let mut schema = None;
-        let mut name = identifier_name(sql, first, dialect);
-        at += 1;
-        if tokens
-            .get(at)
-            .is_some_and(|token| token.kind == TokenKind::Dot)
-        {
-            let Some(second) = tokens
-                .get(at + 1)
-                .filter(|token| is_identifier(sql, token, dialect) && usable(token))
-            else {
-                continue;
-            };
-            schema = Some(name);
-            name = identifier_name(sql, second, dialect);
-            at += 2;
-        }
-        // `FROM f(…)`는 함수다. `INTO t (열…)`, `TABLE t (…)`의 괄호는 열 목록이라 관계다.
-        if place == RelationPlace::WithAlias
-            && tokens
-                .get(at)
-                .is_some_and(|token| token.kind == TokenKind::LParen)
-        {
-            continue;
-        }
-        if tokens.get(at).is_some_and(|token| token.is_word(sql, "as")) {
-            at += 1;
-        }
-        let alias = tokens
-            .get(at)
-            .filter(|token| is_alias(sql, token, dialect) && usable(token))
-            .map(|token| identifier_name(sql, token, dialect));
-        found.push(RelationRef {
-            schema,
-            name,
-            alias,
-        });
-    }
-    found
-}
-
-fn overlaps(span: &Range<usize>, typed: &Range<usize>) -> bool {
-    span.start < typed.end && typed.start < span.end
-}
-
 /// 관계 이름으로 읽을 수 있는 토큰. 따옴표 식별자이거나 예약어가 아닌 단어다.
-fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
+pub(super) fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     match token.kind {
         TokenKind::QuotedIdent => true,
         TokenKind::Word => {
@@ -378,13 +584,13 @@ fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     }
 }
 
-fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
+pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     is_identifier(sql, token, dialect) && !NOT_ALIASES.iter().any(|word| token.is_word(sql, word))
 }
 
 /// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
 /// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL·SQLite 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
-fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
+pub(super) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
     let text = &sql[token.span.clone()];
     if token.kind == TokenKind::QuotedIdent {
         if let Some(inner) = text.strip_prefix('[') {

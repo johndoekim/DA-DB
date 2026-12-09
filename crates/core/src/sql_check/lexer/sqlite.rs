@@ -89,7 +89,12 @@ impl SqliteLexer<'_> {
                 span: start..self.pos,
             });
         }
-        Lexed { tokens, comments }
+        let open_comment = super::last_flat_comment_open(self.sql, &comments);
+        Lexed {
+            tokens,
+            comments,
+            open_comment,
+        }
     }
 
     fn peek(&self, ahead: usize) -> Option<u8> {

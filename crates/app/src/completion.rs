@@ -1,20 +1,20 @@
 //! 에디터의 자동완성 공급자. GPUI Kit 에디터가 글자를 칠 때와 Ctrl+Space를 누를 때 부른다.
 //!
-//! 후보는 [`suggest`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
+//! 후보는 [`suggest_in`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
 //! 저장소의 불러오기로 요청한다(관심은 자동완성 몫으로 센다). 메뉴는 불러오기를 기다리지 않는다. 지금 있는
 //! 후보로 바로 보이고, 기다리던 자리가 오면 글과 커서가 그대로일 때 다시 채운다([`SqlCompletion::refill`]).
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use dadb_core::SqlDialect;
+use dadb_core::{SqlDialect, StatementIndex};
 use gpui_kit::component::input::{CompletionProvider, EditorState, Rope};
 use gpui_kit::{App, Entity, EntityInputHandler as _, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_tree::{LoadState, Parent};
-use crate::completion_items::{Suggestions, Trigger, suggest};
+use crate::completion_items::{Suggestions, Trigger, suggest_in};
 
 /// 닫혀 있던 메뉴를 늦게 온 이름으로 여는 한도. 그보다 늦으면 열지 않는다. 사용자가 그사이 줄을 바꾸려고 친
 /// Enter를 늦게 뜬 메뉴가 가로채지 않게 하려는 것이다. 이미 열린 메뉴는 늦어도 채운다.
@@ -32,6 +32,9 @@ struct CompletionState {
     catalog: Option<Entity<CatalogModel>>,
     /// 이름을 기다리는 요청.
     pending: Option<Pending>,
+    /// 지난번 후보를 만든 글과 그 문장 검사점(#65 25-4). 키마다 글 전체를 나누지 않게 한다. 방언이 바뀌면 새로
+    /// 만든다.
+    index: Option<(Rope, StatementIndex)>,
 }
 
 /// 불러오기를 기다리는 자동완성 요청 하나.
@@ -73,7 +76,7 @@ impl SqlCompletion {
         cx: &App,
     ) -> Suggestions {
         let catalog = self.state.borrow().catalog.clone();
-        suggest_with(catalog.as_ref(), text, cursor, trigger, cx)
+        self.suggest_with(catalog.as_ref(), text, cursor, trigger, cx)
     }
 
     /// 스키마 트리가 바뀌었을 때 부른다. 기다리던 자리가 오면 후보를 다시 만들어 메뉴를 채운다.
@@ -100,12 +103,16 @@ impl SqlCompletion {
             return;
         }
 
-        let (finished, in_flight): (Vec<Parent>, Vec<Parent>) = {
+        let (finished, in_flight, arrived) = {
             let tree = catalog.read(cx).tree();
-            pending
+            let (finished, in_flight): (Vec<Parent>, Vec<Parent>) = pending
                 .waiting
                 .iter()
-                .partition(|parent| !is_loading(tree.state(**parent)))
+                .partition(|parent| !is_loading(tree.state(**parent)));
+            let arrived = finished
+                .iter()
+                .any(|parent| !matches!(tree.state(*parent), LoadState::Failed(_)));
+            (finished, in_flight, arrived)
         };
         if finished.is_empty() {
             self.state.borrow_mut().pending = Some(pending);
@@ -113,12 +120,20 @@ impl SqlCompletion {
         }
         withdraw(&catalog, &finished, cx);
         pending.waiting = in_flight;
+        if !arrived {
+            // 끝난 자리가 모두 실패했다. 새 이름이 없으니 메뉴를 다시 채우지 않는다. 채우면 고른 줄이 첫 행으로
+            // 돌아간다(#65 25-8).
+            if !pending.waiting.is_empty() {
+                self.state.borrow_mut().pending = Some(pending);
+            }
+            return;
+        }
 
         if !open && pending.started.elapsed() > LATE_OPEN_LIMIT {
             withdraw(&catalog, &pending.waiting, cx);
             return;
         }
-        let suggestions = suggest_with(
+        let suggestions = self.suggest_with(
             Some(&catalog),
             &pending.text,
             pending.cursor,
@@ -197,6 +212,40 @@ impl SqlCompletion {
             started: Instant::now(),
         });
     }
+
+    /// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다. 커서의
+    /// 문장만 나누도록 지난 글과의 같은 앞부분으로 검사점을 맞춘다.
+    fn suggest_with(
+        &self,
+        catalog: Option<&Entity<CatalogModel>>,
+        text: &Rope,
+        cursor: usize,
+        trigger: Trigger,
+        cx: &App,
+    ) -> Suggestions {
+        let model = catalog.map(|catalog| catalog.read(cx));
+        let (names, dialect) = match model {
+            None => (None, SqlDialect::Postgres),
+            Some(model) => {
+                let names = match model.status() {
+                    CatalogStatus::Open | CatalogStatus::Connecting => Some(model.tree()),
+                    CatalogStatus::Unavailable(_) | CatalogStatus::Lost(_) => None,
+                };
+                (names, model.dialect())
+            }
+        };
+        let previous = self.state.borrow_mut().index.take();
+        let mut index = match previous {
+            Some((old, mut index)) if index.dialect() == dialect => {
+                index.keep_prefix(same_prefix(&old, text));
+                index
+            }
+            _ => StatementIndex::new(dialect),
+        };
+        let found = suggest_in(text, cursor, trigger, names, &mut index);
+        self.state.borrow_mut().index = Some((text.clone(), index));
+        found
+    }
 }
 
 impl CompletionProvider for SqlCompletion {
@@ -220,7 +269,7 @@ impl CompletionProvider for SqlCompletion {
 
     /// 영문 글자, 숫자, `_`, `.`을 하나 칠 때만 띄운다. 한글은 띄우지 않는다. 한국어 IME는 조합을 확정하면서 Enter도
     /// 넘기는데, 그때 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다(Task #25 수행계획서 3.6절). 숫자는 단어를
-    /// 이어 칠 때(`c01`) 메뉴를 이어 가려고 받고, 숫자로 시작하는 단어는 [`suggest`]가 후보를 내지 않는다.
+    /// 이어 칠 때(`c01`) 메뉴를 이어 가려고 받고, 숫자로 시작하는 단어는 [`suggest_in`]가 후보를 내지 않는다.
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         let mut chars = new_text.chars();
         matches!(
@@ -230,22 +279,36 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
-/// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다.
-fn suggest_with(
-    catalog: Option<&Entity<CatalogModel>>,
-    text: &Rope,
-    cursor: usize,
-    trigger: Trigger,
-    cx: &App,
-) -> Suggestions {
-    let Some(model) = catalog.map(|catalog| catalog.read(cx)) else {
-        return suggest(text, cursor, trigger, None, SqlDialect::Postgres);
-    };
-    let names = match model.status() {
-        CatalogStatus::Open | CatalogStatus::Connecting => Some(model.tree()),
-        CatalogStatus::Unavailable(_) | CatalogStatus::Lost(_) => None,
-    };
-    suggest(text, cursor, trigger, names, model.dialect())
+/// 두 글이 앞에서부터 같은 바이트 수. 고친 글은 고치지 않은 조각을 지난 글과 함께 쓰므로(로프), 같은 조각은
+/// 주소만 보고 넘어간다. 글 크기만큼 비교하지 않는다.
+pub fn same_prefix(old: &Rope, new: &Rope) -> usize {
+    let (mut olds, mut news) = (old.chunks(), new.chunks());
+    let (mut a, mut b): (&[u8], &[u8]) = (&[], &[]);
+    let mut same = 0;
+    loop {
+        if a.is_empty() {
+            match olds.next() {
+                Some(chunk) => a = chunk.as_bytes(),
+                None => return same,
+            }
+            continue;
+        }
+        if b.is_empty() {
+            match news.next() {
+                Some(chunk) => b = chunk.as_bytes(),
+                None => return same,
+            }
+            continue;
+        }
+        let n = a.len().min(b.len());
+        let equal = std::ptr::eq(a.as_ptr(), b.as_ptr()) || a[..n] == b[..n];
+        if !equal {
+            return same + a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        }
+        same += n;
+        a = &a[n..];
+        b = &b[n..];
+    }
 }
 
 /// 아직 오지 않은 자리. 새로고침 중인 자리는 이미 자식이 있어 후보를 냈지만, 새 자식이 오면 다시 채운다.
@@ -273,4 +336,26 @@ fn withdraw(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
             model.withdraw(*parent, cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::input::Rope;
+
+    use super::same_prefix;
+
+    /// 같은 앞부분은 고친 자리까지다. 조각이 나뉜 큰 글에서도 같다.
+    #[test]
+    fn same_prefix_stops_at_first_change() {
+        let text = "SELECT 12345;\n".repeat(20_000);
+        let old = Rope::from(text.as_str());
+        let mut new = old.clone();
+        new.insert(150_000, "x");
+        assert_eq!(same_prefix(&old, &new), 150_000);
+        assert_eq!(same_prefix(&old, &old.clone()), text.len());
+        let shorter = Rope::from(&text[..1000]);
+        assert_eq!(same_prefix(&old, &shorter), 1000);
+        // 바이트 수라 글자 중간일 수 있다(`글`과 `국`은 첫 바이트가 같다). 검사점은 `;` 바로 뒤라 상관없다.
+        assert_eq!(same_prefix(&Rope::from("한글"), &Rope::from("한국")), 4);
+    }
 }
