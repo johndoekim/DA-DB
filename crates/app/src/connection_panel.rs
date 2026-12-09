@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
-    AccessMode, AuthFailure, ConnectError, SqlDialect, TlsFailure, TlsMode, TransactionStatus,
-    Transport, display_label, preview_select, qualified_name, quote_identifier,
+    AccessMode, AuthFailure, CommitMode, ConnectError, SqlDialect, TlsFailure, TlsMode,
+    TransactionStatus, Transport, display_label, preview_select, qualified_name, quote_identifier,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -92,7 +92,7 @@ pub enum ConnectionStatus {
     },
     /// `name`, `access`, `tag`는 연결할 때의 값이다(연결한 뒤 편집해도 다시 연결하기 전까지 그대로다).
     /// `transport`는 연결이 실제로 암호화됐는지, `path`는 터널을 거치는지, `transaction`은 마지막으로 본
-    /// 트랜잭션 상태다.
+    /// 트랜잭션 상태, `commit`은 지금 커밋 방식이다(연결한 뒤 바꿀 수 있다, #63).
     Connected {
         name: String,
         transport: Transport,
@@ -100,6 +100,7 @@ pub enum ConnectionStatus {
         tag: ConnectionTag,
         path: ConnectPath,
         transaction: TransactionStatus,
+        commit: CommitMode,
     },
     Failed {
         message: String,
@@ -210,6 +211,7 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             access,
             path,
             transaction,
+            commit,
             ..
         } => {
             // 파일 DB(`Local`)는 네트워크를 거치지 않아 암호화 표시를 붙이지 않는다. 터널은 SSH 서버까지만
@@ -230,6 +232,9 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             }
             if *access == AccessMode::ReadOnly {
                 text.push_str(" · 읽기 전용");
+            }
+            if *commit == CommitMode::Manual {
+                text.push_str(" · 수동 커밋");
             }
             match transaction {
                 TransactionStatus::Idle => {}
@@ -421,6 +426,19 @@ impl ConnectionPanel {
             && *transaction != status
         {
             *transaction = status;
+            cx.notify();
+        }
+    }
+
+    /// `key` 연결의 커밋 방식을 바꾼다(#63). 연결됐을 때만 바꾼다.
+    pub fn set_commit_mode(&mut self, key: LiveKey, mode: CommitMode, cx: &mut Context<Self>) {
+        if let Some(PanelLive {
+            status: ConnectionStatus::Connected { commit, .. },
+            ..
+        }) = self.live_mut(key)
+            && *commit != mode
+        {
+            *commit = mode;
             cx.notify();
         }
     }
@@ -1797,6 +1815,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨"
         );
@@ -1808,6 +1827,7 @@ mod tests {
                 tag: ConnectionTag::Production,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }),
             "연결됨: 운영 PG · TLS"
         );
@@ -1819,6 +1839,7 @@ mod tests {
                 tag: ConnectionTag::Production,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }),
             "연결됨: 운영 PG · TLS · 읽기 전용"
         );
@@ -1830,6 +1851,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }),
             "연결됨: 로컬 PG · 암호화 안 됨 · 읽기 전용"
         );
@@ -1852,6 +1874,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction,
+                commit: dadb_core::CommitMode::Auto,
             })
         };
 
@@ -1869,6 +1892,31 @@ mod tests {
         );
     }
 
+    /// 수동 커밋이면 읽기 전용 표시 뒤, 트랜잭션 표시 앞에 붙인다(#63).
+    #[test]
+    fn status_shows_manual_commit() {
+        let connected = |access, transaction| {
+            status_text(&ConnectionStatus::Connected {
+                name: "운영 PG".into(),
+                transport: Transport::Tls,
+                access,
+                tag: ConnectionTag::Production,
+                path: ConnectPath::Direct,
+                transaction,
+                commit: dadb_core::CommitMode::Manual,
+            })
+        };
+
+        assert_eq!(
+            connected(AccessMode::ReadWrite, TransactionStatus::Idle),
+            "연결됨: 운영 PG · TLS · 수동 커밋"
+        );
+        assert_eq!(
+            connected(AccessMode::ReadOnly, TransactionStatus::InTransaction),
+            "연결됨: 운영 PG · TLS · 읽기 전용 · 수동 커밋 · 트랜잭션 안"
+        );
+    }
+
     #[test]
     fn status_shows_ssh_tunnel() {
         let connected = |transport, access| {
@@ -1879,6 +1927,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Ssh,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             })
         };
 
@@ -1907,6 +1956,7 @@ mod tests {
             tag: ConnectionTag::Production,
             path: ConnectPath::Direct,
             transaction,
+            commit: dadb_core::CommitMode::Auto,
         };
         let none = RowMarks {
             transaction: None,
@@ -1961,6 +2011,7 @@ mod tests {
             tag,
             path: ConnectPath::Direct,
             transaction: TransactionStatus::Idle,
+            commit: dadb_core::CommitMode::Auto,
         };
 
         assert!(!needs_reconnect(
@@ -2116,6 +2167,7 @@ mod tests {
             tag: ConnectionTag::Untagged,
             path: ConnectPath::Direct,
             transaction: TransactionStatus::Idle,
+            commit: dadb_core::CommitMode::Auto,
         };
 
         assert_eq!(

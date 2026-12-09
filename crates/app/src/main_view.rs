@@ -10,8 +10,8 @@ use dadb_config::{
     connection_label,
 };
 use dadb_core::{
-    ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SqlDialect, SshConfig, SshFailure,
-    TransactionStatus, statements_to_run,
+    CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError, SqlDialect, SshConfig,
+    SshFailure, TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -20,7 +20,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -47,12 +48,18 @@ use crate::driver_choice::DriverChoice;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
-    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, connect_plan, tab_counts,
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, TransactionCommand, connect_plan,
+    tab_counts,
 };
-use crate::query_state::{CLOSE_WAIT, SESSION_ENDED_TEXT, line_col};
+use crate::query_state::{
+    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, QueryState, SESSION_ENDED_TEXT, commit_mode_text,
+    finish_text, line_col,
+};
 use crate::result_panel::{FetchMode, ResultPanel};
 use crate::run_guard::{LosingWork, RiskLine, RunCheck, check_run, losing_work};
-use crate::session::{self, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions};
+use crate::session::{
+    self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
+};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::TabKey;
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
@@ -81,6 +88,10 @@ gpui_kit::actions!(
         MoveTabRight,
         /// 고른 탭을 왼쪽으로 한 칸 옮긴다.
         MoveTabLeft,
+        /// 고른 탭이 쓰는 연결의 트랜잭션을 커밋한다(#63).
+        CommitTransaction,
+        /// 고른 탭이 쓰는 연결의 트랜잭션을 롤백한다(#63).
+        RollbackTransaction,
     ]
 );
 
@@ -100,10 +111,17 @@ const FILE_KEYS: [&str; 6] = [
     "ctrl-w",
 ];
 
-/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기. 탭 이동은
-/// macOS에서도 Ctrl이다(다른 편집기와 같다).
+/// 커밋·롤백 단축키(#63).
+#[cfg(target_os = "macos")]
+const TRANSACTION_KEYS: [&str; 2] = ["cmd-shift-c", "cmd-shift-r"];
+#[cfg(not(target_os = "macos"))]
+const TRANSACTION_KEYS: [&str; 2] = ["ctrl-shift-c", "ctrl-shift-r"];
+
+/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백.
+/// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
+    let [commit, rollback] = TRANSACTION_KEYS;
     cx.bind_keys([
         KeyBinding::new(new, NewSql, Some(KEY_CONTEXT)),
         KeyBinding::new(new_tab, NewSql, Some(KEY_CONTEXT)),
@@ -117,6 +135,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pageup", PrevTab, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
+        KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -568,7 +588,7 @@ impl MainView {
         }
         let check = {
             let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
-            check_run(&statements, dialect, access, self.running_sql(key, cx))
+            check_run(&statements, dialect, access, self.busy_sql(key, cx))
         };
         match check {
             RunCheck::Go => self.run(tab, source, ranges, FetchMode::OnScroll, cx),
@@ -673,8 +693,24 @@ impl MainView {
     /// `key` 연결에서 취소 버튼이 보이는 동안(실행 중이거나 다 받지 않은 결과가 열려 있음) 지금 실행 중인 문장.
     /// 여러 문장이면 세션이 지금 보낸 문장이다. 아직 보내지 않은 문장은 취소하면 보내지 않으므로 넣지 않는다.
     fn running_sql(&self, key: LiveKey, cx: &App) -> Option<&str> {
+        self.last_sql_when(key, cx, QueryState::can_cancel)
+    }
+
+    /// `key` 연결에서 실행 중인(첫 응답 대기, 취소 중, CSV로 이어 받는 중) 문장. 다시 실행과 탭 닫기·옮기기가
+    /// 취소하는 것은 이것뿐이다. 더 받을 행이 남은 결과는 닫기 규칙으로 닫아 쓰기를 취소하지 않는다(#63, 22-1).
+    fn busy_sql(&self, key: LiveKey, cx: &App) -> Option<&str> {
+        self.last_sql_when(key, cx, QueryState::is_busy)
+    }
+
+    /// `key` 연결의 마지막 실행이 `state`를 만족하면 지금 실행 중인 문장.
+    fn last_sql_when(
+        &self,
+        key: LiveKey,
+        cx: &App,
+        state: impl Fn(&QueryState) -> bool,
+    ) -> Option<&str> {
         let (last, results) = self.last_run_results(key, cx)?;
-        if !results.read(cx).state(cx).can_cancel() {
+        if !state(&results.read(cx).state(cx)) {
             return None;
         }
         last.ranges
@@ -1108,10 +1144,14 @@ impl MainView {
     /// 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
     fn losing_work(&self, key: LiveKey, cx: &App) -> Option<LosingWork> {
         let session = self.live(key)?.session.as_ref()?;
+        // 취소하지 않고 받아서 버리는 중인 쓰기도 연결을 버리면 취소된다(22-1).
+        let draining = session.draining();
         losing_work(
             session.dialect(),
             session.access(),
-            self.running_sql(key, cx),
+            self.running_sql(key, cx)
+                .into_iter()
+                .chain(draining.as_deref()),
             session.transaction(),
         )
     }
@@ -1128,7 +1168,7 @@ impl MainView {
     }
 
     /// `tab`의 결과 패널이 들고 있는 실행 중인 쓰기. 탭을 닫거나 탭의 연결을 바꾸면 취소된다. 연결은 그대로라
-    /// 트랜잭션은 넣지 않는다.
+    /// 트랜잭션은 넣지 않는다. 더 받을 행이 남은 쓰기 결과는 닫기 규칙이 취소하지 않으므로 넣지 않는다(#63).
     fn tab_running_write(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
         let key = self.workspace.read(cx).connection_of(tab)?;
         let session = self.live(key)?.session.as_ref()?;
@@ -1139,7 +1179,7 @@ impl MainView {
         losing_work(
             session.dialect(),
             session.access(),
-            self.running_sql(key, cx),
+            self.busy_sql(key, cx),
             TransactionStatus::Idle,
         )
     }
@@ -1183,6 +1223,9 @@ impl MainView {
             .filter_map(|range| source.get(range.clone()))
             .map(str::to_owned)
             .collect();
+        let before_statement = self
+            .shown_transaction(key, cx)
+            .unwrap_or(TransactionStatus::Idle);
         if let Some(live) = self.live_mut(key) {
             live.last_run = Some(LastRun {
                 run,
@@ -1190,6 +1233,7 @@ impl MainView {
                 source,
                 ranges,
                 current: 0,
+                before_statement,
             });
         }
         results.update(cx, |results, cx| {
@@ -1631,7 +1675,7 @@ impl MainView {
                 catalog,
             }) => {
                 let (transport, access) = (session.transport(), session.access());
-                let dialect = session.dialect();
+                let (dialect, commit) = (session.dialect(), session.commit_mode());
                 let model = cx.new(|cx| CatalogModel::new(catalog, dialect, cx));
                 live.session = Some(session);
                 live.catalog = Some(model.clone());
@@ -1657,6 +1701,7 @@ impl MainView {
                     tag: request.label.tag,
                     path: request.path(),
                     transaction: TransactionStatus::Idle,
+                    commit,
                 };
                 (status, Some(model))
             }
@@ -1740,12 +1785,40 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
+        let answer = match &event {
+            SessionEvent::Finished { run, kind, result } => {
+                Some((*run, finish_text(*kind, result), result.as_ref().err()))
+            }
+            SessionEvent::CommitModeSet { run, mode, result } => {
+                if result.is_ok() {
+                    self.panel
+                        .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
+                }
+                Some((*run, commit_mode_text(*mode, result), result.as_ref().err()))
+            }
+            _ => None,
+        };
+        if let Some((run, text, error)) = answer {
+            let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
+            self.answer_transaction_command(key, run, text, cx);
+            self.sync_transaction(key, cx);
+            if lost {
+                self.lose_session(key, ConnectionStatus::Disconnected, cx);
+            }
+            return;
+        }
+        // 아래 상태 줄의 값은 앞 이벤트까지 맞춘 값이다. 문장을 보내기 직전(`Statement`)이면 그 문장 앞의 상태다.
+        let shown = self
+            .shown_transaction(key, cx)
+            .unwrap_or(TransactionStatus::Idle);
         if let (SessionEvent::Statement { run, index, .. }, Some(last)) = (
             &event,
             self.live_mut(key).and_then(|live| live.last_run.as_mut()),
         ) && last.run == *run
         {
             last.current = *index;
+            last.before_statement = shown;
         }
         let lost = matches!(
             &event,
@@ -1773,12 +1846,172 @@ impl MainView {
             {
                 self.move_cursor_to_error(key, *run, server.position, window, cx);
             }
+            let cancelled = matches!(
+                &event,
+                SessionEvent::Failed {
+                    error: QueryError::Cancelled,
+                    ..
+                }
+            );
             results.update(cx, |results, cx| results.handle_event(event, window, cx));
+            // 취소로 끝난 실행이 트랜잭션 전체를 되돌렸으면 알린다(28-1). 트랜잭션 안에 있던 앞의 변경도 사라졌다.
+            let live = self.live(key);
+            let before = live
+                .and_then(|live| live.last_run.as_ref())
+                .filter(|last| last.run == run)
+                .map(|last| last.before_statement);
+            let after = live
+                .and_then(|live| live.session.as_ref())
+                .map(Session::transaction);
+            if cancelled
+                && before.is_some_and(|before| before != TransactionStatus::Idle)
+                && after == Some(TransactionStatus::Idle)
+            {
+                results.update(cx, |results, cx| {
+                    results.set_notice(CANCEL_ROLLED_BACK_TEXT, cx);
+                });
+            }
         }
         self.sync_transaction(key, cx);
         if lost {
             self.lose_session(key, ConnectionStatus::Disconnected, cx);
         }
+    }
+
+    /// 연결 행이 보이는 `key` 연결의 트랜잭션 상태(마지막으로 맞춘 값). 연결되지 않았으면 없다.
+    fn shown_transaction(&self, key: LiveKey, cx: &App) -> Option<TransactionStatus> {
+        match self.panel.read(cx).status_of(key) {
+            Some(ConnectionStatus::Connected { transaction, .. }) => Some(*transaction),
+            _ => None,
+        }
+    }
+
+    /// 커밋·롤백이나 커밋 방식 바꾸기의 답이 왔다. 기다리던 명령이면 그 탭의 알림 줄에 `text`를 보인다(#63).
+    fn answer_transaction_command(
+        &mut self,
+        key: LiveKey,
+        run: RunId,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.live_mut(key) else {
+            return;
+        };
+        if live
+            .transaction_command
+            .as_ref()
+            .is_none_or(|command| command.run != run)
+        {
+            return;
+        }
+        let Some(command) = live.transaction_command.take() else {
+            return;
+        };
+        if let Some(results) = self.results_of(command.tab, cx) {
+            results.update(cx, |results, cx| results.set_notice(text, cx));
+        }
+        cx.notify();
+    }
+
+    /// 고른 탭이 쓰는 연결의 트랜잭션 단추들(#63). 연결되지 않았으면 없다.
+    fn transaction_bar(&self, cx: &App) -> Option<TransactionBar> {
+        let key = self.workspace.read(cx).active_connection()?;
+        let live = self.live(key)?;
+        live.session.as_ref()?;
+        let Some(ConnectionStatus::Connected {
+            transaction,
+            commit,
+            ..
+        }) = self.panel.read(cx).status_of(key)
+        else {
+            return None;
+        };
+        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령의 답을 기다리면 누를 수 없다.
+        let working = live.transaction_command.is_some()
+            || self
+                .results_on(key, cx)
+                .iter()
+                .any(|results| results.read(cx).state(cx).is_busy());
+        Some(TransactionBar::of(*commit, *transaction, working))
+    }
+
+    fn commit_transaction(
+        &mut self,
+        _: &CommitTransaction,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_transaction(FinishKind::Commit, cx);
+    }
+
+    fn rollback_transaction(
+        &mut self,
+        _: &RollbackTransaction,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_transaction(FinishKind::Rollback, cx);
+    }
+
+    /// 고른 탭이 쓰는 연결의 트랜잭션을 끝낸다(#63). 트랜잭션이 없거나 연결이 일하는 중이면 하지 않는다. 그 연결의
+    /// 열린 결과는 먼저 끝낸다: 커밋은 닫기 규칙으로 닫고(PostgreSQL 트랜잭션 안의 결과는 취소하면 커밋이 롤백되므로
+    /// 받아서 버린다), 롤백은 버릴 트랜잭션이라 취소한다.
+    fn finish_transaction(&mut self, kind: FinishKind, cx: &mut Context<Self>) {
+        if !self.transaction_bar(cx).is_some_and(|bar| bar.can_finish) {
+            return;
+        }
+        let Some((tab, key, handle)) = self.active_session_handle(cx) else {
+            return;
+        };
+        for results in self.results_on(key, cx) {
+            results.update(cx, |results, cx| match kind {
+                FinishKind::Commit => results.close_open(cx),
+                FinishKind::Rollback => results.cancel(cx),
+            });
+        }
+        let run = self.next_transaction_command(key, tab);
+        handle.finish(run, kind);
+        cx.notify();
+    }
+
+    /// 고른 탭이 쓰는 연결의 커밋 방식을 바꾼다(#63). 트랜잭션이 열려 있거나 연결이 일하는 중이면 하지 않는다.
+    /// 자동으로 바꾸면 MySQL 서버는 열린 트랜잭션을 커밋해 버린다. 열린 결과는 닫기 규칙으로 닫는다.
+    fn toggle_commit_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.transaction_bar(cx).filter(|bar| bar.can_switch) else {
+            return;
+        };
+        let Some((tab, key, handle)) = self.active_session_handle(cx) else {
+            return;
+        };
+        for results in self.results_on(key, cx) {
+            results.update(cx, ResultPanel::close_open);
+        }
+        let mode = match bar.commit {
+            CommitMode::Auto => CommitMode::Manual,
+            CommitMode::Manual => CommitMode::Auto,
+        };
+        let run = self.next_transaction_command(key, tab);
+        handle.set_commit_mode(run, mode);
+        cx.notify();
+    }
+
+    /// 고른 탭과 그 탭이 쓰는 연결, 그 연결의 세션 손잡이. 연결되지 않았으면 없다.
+    fn active_session_handle(&self, cx: &App) -> Option<(TabKey, LiveKey, SessionHandle)> {
+        let workspace = self.workspace.read(cx);
+        let tab = workspace.active_key();
+        let key = workspace.connection_of(tab)?;
+        let handle = self.live(key)?.session.as_ref()?.handle();
+        Some((tab, key, handle))
+    }
+
+    /// 커밋·롤백이나 커밋 방식 바꾸기에 새 실행 번호를 주고, 답을 기다린다고 적는다.
+    fn next_transaction_command(&mut self, key: LiveKey, tab: TabKey) -> RunId {
+        self.runs += 1;
+        let run = RunId(self.runs);
+        if let Some(live) = self.live_mut(key) {
+            live.transaction_command = Some(TransactionCommand { run, tab });
+        }
+        run
     }
 
     /// `key` 연결의 세션 작업이 끝났다(패닉 포함). `generation`번째 연결을 아직 쥐고 있을 때만 세션을 버리고
@@ -1845,6 +2078,7 @@ impl MainView {
         live.events = None;
         live.session = None;
         live.catalog = None;
+        live.transaction_command = None;
         self.workspace
             .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
@@ -1932,6 +2166,7 @@ impl Render for MainView {
             _ => None,
         };
         let connection = self.connection_choices(cx);
+        let transaction = self.transaction_bar(cx);
         let theme = cx.theme();
         let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
@@ -1964,6 +2199,7 @@ impl Render for MainView {
                     file_error,
                     tab,
                     connection,
+                    transaction,
                 },
                 danger,
                 cx,
@@ -1991,6 +2227,8 @@ impl Render for MainView {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::move_tab_right))
             .on_action(cx.listener(Self::move_tab_left))
+            .on_action(cx.listener(Self::commit_transaction))
+            .on_action(cx.listener(Self::rollback_transaction))
             .child(split)
     }
 }
@@ -2003,6 +2241,54 @@ struct FileBar {
     file_error: Option<String>,
     tab: TabKey,
     connection: ConnectionChoices,
+    /// 고른 탭이 쓰는 연결의 트랜잭션 단추들. 연결되지 않았으면 없다.
+    transaction: Option<TransactionBar>,
+}
+
+/// 에디터 위 줄의 커밋 방식 단추와 커밋·롤백 버튼(#63, [`MainView::transaction_bar`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransactionBar {
+    commit: CommitMode,
+    /// 커밋 방식을 바꿀 수 있다: 트랜잭션 밖이고 연결이 일하지 않는다.
+    can_switch: bool,
+    /// 커밋·롤백할 수 있다: 트랜잭션이 열려 있고(실패 포함) 연결이 일하지 않는다.
+    can_finish: bool,
+}
+
+impl TransactionBar {
+    /// `working`: 연결이 실행 중이거나(첫 응답 대기, 취소 중, CSV로 이어 받는 중) 앞 커밋·롤백의 답을 기다린다.
+    fn of(commit: CommitMode, transaction: TransactionStatus, working: bool) -> Self {
+        let open = transaction != TransactionStatus::Idle;
+        Self {
+            commit,
+            can_switch: !working && !open,
+            can_finish: !working && open,
+        }
+    }
+}
+
+#[cfg(test)]
+mod transaction_bar_tests {
+    use dadb_core::{CommitMode, TransactionStatus};
+
+    use super::TransactionBar;
+
+    /// 트랜잭션 밖이면 커밋 방식만, 안(실패 포함)이면 커밋·롤백만 누를 수 있다. 연결이 일하는 중이면 다 꺼진다.
+    #[test]
+    fn buttons_follow_transaction_and_work() {
+        use TransactionStatus::{Failed, Idle, InTransaction};
+        let bar = |transaction, working| {
+            let bar = TransactionBar::of(CommitMode::Manual, transaction, working);
+            (bar.can_switch, bar.can_finish)
+        };
+
+        assert_eq!(bar(Idle, false), (true, false));
+        assert_eq!(bar(InTransaction, false), (false, true));
+        assert_eq!(bar(Failed, false), (false, true));
+        for transaction in [Idle, InTransaction, Failed] {
+            assert_eq!(bar(transaction, true), (false, false));
+        }
+    }
 }
 
 /// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
@@ -2016,7 +2302,8 @@ struct ConnectionChoices {
 }
 
 impl MainView {
-    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 파일 버튼.
+    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 커밋 방식 단추와
+    /// 커밋·롤백 버튼(#63), 파일 버튼.
     fn render_file_bar(
         bar: FileBar,
         danger: gpui_kit::Hsla,
@@ -2032,6 +2319,7 @@ impl MainView {
                     current,
                     choices,
                 },
+            transaction,
         } = bar;
         let view = cx.entity().downgrade();
         let choices = Rc::new(choices);
@@ -2066,6 +2354,9 @@ impl MainView {
             })
             .child(div().flex_1())
             .child(selector)
+            .when_some(transaction, |row, bar| {
+                row.children(Self::render_transaction_buttons(bar, cx))
+            })
             .child(Button::new("file-new").label("새로").on_click(cx.listener(
                 |view, _, window, cx| {
                     view.new_sql(&NewSql, window, cx);
@@ -2090,6 +2381,50 @@ impl MainView {
             )
     }
 }
+
+impl MainView {
+    /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 둔다.
+    fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
+        let (mode_label, mode_tip) = match bar.commit {
+            CommitMode::Auto => (
+                "자동 커밋",
+                "문장마다 바로 커밋한다. 누르면 수동 커밋으로 바꾼다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없다)",
+            ),
+            CommitMode::Manual => (
+                "수동 커밋",
+                "커밋하거나 롤백할 때까지 변경이 트랜잭션에 남는다. 누르면 자동 커밋으로 바꾼다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없다)",
+            ),
+        };
+        let [commit_key, rollback_key] = TRANSACTION_KEY_TEXT;
+        vec![
+            Button::new("commit-mode")
+                .label(mode_label)
+                .tooltip(mode_tip)
+                .disabled(!bar.can_switch)
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_commit_mode(cx))),
+            Button::new("tx-commit")
+                .label("커밋")
+                .tooltip(format!("트랜잭션을 커밋한다({commit_key})"))
+                .disabled(!bar.can_finish)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.finish_transaction(FinishKind::Commit, cx);
+                })),
+            Button::new("tx-rollback")
+                .label("롤백")
+                .tooltip(format!("트랜잭션을 롤백한다({rollback_key})"))
+                .disabled(!bar.can_finish)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.finish_transaction(FinishKind::Rollback, cx);
+                })),
+        ]
+    }
+}
+
+/// 커밋·롤백 단축키의 화면 문구.
+#[cfg(target_os = "macos")]
+const TRANSACTION_KEY_TEXT: [&str; 2] = ["Cmd+Shift+C", "Cmd+Shift+R"];
+#[cfg(not(target_os = "macos"))]
+const TRANSACTION_KEY_TEXT: [&str; 2] = ["Ctrl+Shift+C", "Ctrl+Shift+R"];
 
 /// 두 future 가운데 먼저 끝나는 쪽을 기다린다.
 async fn first_of(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
@@ -3021,6 +3356,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -6075,6 +6411,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -6136,6 +6473,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -6212,6 +6550,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         click(cx, handle, "conn-form-cancel");
@@ -6239,6 +6578,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         // 연결 한 번에 에디터 연결과 트리 연결을 맺는다. 트리 연결은 연결됨 뒤에 맺는다.
@@ -6308,6 +6648,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         assert_eq!(
@@ -6337,6 +6678,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
@@ -6389,6 +6731,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
     }
@@ -6430,6 +6773,7 @@ mod tests {
                 tag: ConnectionTag::Untagged,
                 path: ConnectPath::Direct,
                 transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
             }
         );
         assert_eq!(cx.update(|cx| view.read(cx).panel.read(cx).active()), None);

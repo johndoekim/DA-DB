@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
+use dadb_core::TransactionStatus;
 use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
@@ -59,6 +60,16 @@ pub struct LastRun {
     pub ranges: Vec<Range<usize>>,
     /// 세션이 지금(또는 마지막으로) 실행한 문장의 번호.
     pub current: usize,
+    /// 그 문장을 보내기 전의 트랜잭션 상태. 취소로 끝난 문장이 트랜잭션 전체를 되돌렸는지 볼 때 쓴다(28-1).
+    pub before_statement: TransactionStatus,
+}
+
+/// 커밋·롤백이나 커밋 방식 바꾸기를 세션에 보내고 답을 기다리는 중(#63). 답이 오면 `tab`의 알림 줄에 결과를
+/// 보인다. 기다리는 동안 커밋·롤백 단추와 커밋 방식 단추는 꺼진다.
+pub struct TransactionCommand {
+    pub run: RunId,
+    /// 단추를 누른 탭(그때 고른 탭).
+    pub tab: TabKey,
 }
 
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
@@ -78,6 +89,8 @@ pub struct LiveConnection {
     /// 세션 이벤트를 받는 작업.
     pub events: Option<Task<()>>,
     pub last_run: Option<LastRun>,
+    /// 답을 기다리는 커밋·롤백이나 커밋 방식 바꾸기(#63).
+    pub transaction_command: Option<TransactionCommand>,
 }
 
 impl LiveConnection {
@@ -91,6 +104,7 @@ impl LiveConnection {
             connecting: None,
             events: None,
             last_run: None,
+            transaction_command: None,
         }
     }
 

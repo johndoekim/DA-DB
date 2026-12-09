@@ -179,6 +179,9 @@ pub struct FakeState {
     pub hold_cancels: AtomicBool,
     /// 드라이버 능력 "트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다"(#63). 연결하기 전에 정한다.
     pub read_cancel_keeps_transaction: AtomicBool,
+    /// 켜면 트랜잭션 안의 문장을 취소했을 때 SQLite 엔진처럼 트랜잭션 전체를 되돌린다(28-1). 끄면 PostgreSQL 서버처럼
+    /// 실패한 트랜잭션이 된다.
+    pub cancel_rolls_back: AtomicBool,
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
@@ -407,6 +410,21 @@ impl Driver for FakeDriver {
     }
 }
 
+/// 트랜잭션 안의 문장이 `result`로 끝났을 때 바뀐 트랜잭션 상태. 서버 에러나 취소면 실패한 트랜잭션이고,
+/// [`FakeState::cancel_rolls_back`]이 켜져 있으면 취소는 트랜잭션 전체를 되돌린다(28-1).
+fn after_failure<T>(
+    state: &FakeState,
+    result: &Result<T, QueryError>,
+) -> Option<TransactionStatus> {
+    match result {
+        Err(QueryError::Cancelled) if state.cancel_rolls_back.load(Ordering::SeqCst) => {
+            Some(TransactionStatus::Idle)
+        }
+        Err(QueryError::Server(_) | QueryError::Cancelled) => Some(TransactionStatus::Failed),
+        _ => None,
+    }
+}
+
 /// 연결의 커밋 방식. 실제 드라이버처럼 트리 연결은 늘 자동 커밋이다.
 fn editor_commit(config: &ConnectionConfig) -> CommitMode {
     match config.purpose {
@@ -566,18 +584,19 @@ impl Connection for FakeConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
+        let state = Arc::clone(&self.state);
         if self.commit == CommitMode::Manual
             && transaction.get() == TransactionStatus::Idle
             && begins_implicitly(sql, SqlDialect::Postgres)
         {
-            self.state.record("begin".to_owned());
+            state.record("begin".to_owned());
             transaction.set(TransactionStatus::InTransaction);
         }
         let result = self.run(sql).await;
-        if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
-            && transaction.get() != TransactionStatus::Idle
+        if transaction.get() != TransactionStatus::Idle
+            && let Some(after) = after_failure(&state, &result)
         {
-            transaction.set(TransactionStatus::Failed);
+            transaction.set(after);
         }
         result
     }
@@ -815,10 +834,10 @@ impl ResultStream for FakeStream {
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         let result = self.read_chunk(limit).await;
         // 실제 드라이버처럼 트랜잭션 안에서 받다가 실패(취소 포함)하면 실패한 트랜잭션이다(35-5).
-        if matches!(result, Err(QueryError::Server(_) | QueryError::Cancelled))
-            && self.transaction.get() != TransactionStatus::Idle
+        if self.transaction.get() != TransactionStatus::Idle
+            && let Some(after) = after_failure(&self.state, &result)
         {
-            self.transaction.set(TransactionStatus::Failed);
+            self.transaction.set(after);
         }
         result
     }

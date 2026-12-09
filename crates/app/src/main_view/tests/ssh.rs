@@ -159,6 +159,7 @@ fn ssh_connection_reads_both_secrets_from_keychain(cx: &mut TestAppContext) {
             tag: ConnectionTag::Untagged,
             path: ConnectPath::Ssh,
             transaction: TransactionStatus::Idle,
+            commit: dadb_core::CommitMode::Auto,
         }
     );
     // 트리 연결은 자기 길로 간다.

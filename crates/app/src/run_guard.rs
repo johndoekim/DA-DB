@@ -148,20 +148,23 @@ pub struct LosingWork {
     pub transaction: Option<TransactionStatus>,
 }
 
-/// 연결을 버리면 잃는 작업. 없으면 `None`이다.
+/// 연결을 버리면 잃는 작업. 없으면 `None`이다. `running`은 연결에서 돌고 있는 문장들이다: 실행 중인 문장과, 취소하지
+/// 않고 남은 행을 받아서 버리는 중인 결과의 문장(22-1). 그 가운데 첫 쓰기를 넣는다.
 ///
 /// 읽기 전용 연결은 늘 `None`이다. 실행 중인 문장이 쓰기일 수 없고, 열린 트랜잭션에도 롤백될 쓰기가 없다.
 /// 실패한 트랜잭션도 넣는다. `ROLLBACK TO SAVEPOINT`로 앞의 변경을 되살릴 수 있기 때문이다.
-pub fn losing_work(
+pub fn losing_work<'a>(
     dialect: SqlDialect,
     access: AccessMode,
-    running: Option<&str>,
+    running: impl IntoIterator<Item = &'a str>,
     transaction: TransactionStatus,
 ) -> Option<LosingWork> {
     if access == AccessMode::ReadOnly {
         return None;
     }
-    let running_write = running_write(dialect, access, running);
+    let running_write = running
+        .into_iter()
+        .find_map(|sql| running_write(dialect, access, Some(sql)));
     let transaction = match transaction {
         TransactionStatus::Idle => None,
         open @ (TransactionStatus::InTransaction | TransactionStatus::Failed) => Some(open),
@@ -379,6 +382,30 @@ mod tests {
         for transaction in [Idle, InTransaction, Failed] {
             assert_eq!(losing_work(PG, ReadOnly, write, transaction), None);
         }
+    }
+
+    /// 실행 중인 읽기 뒤에 받아서 버리는 중인 쓰기가 있으면 그 쓰기를 넣는다(#63, 22-1).
+    #[test]
+    fn losing_work_takes_first_write_among_running() {
+        use AccessMode::ReadWrite;
+        use TransactionStatus::Idle;
+
+        assert_eq!(
+            losing_work(
+                PG,
+                ReadWrite,
+                ["SELECT 1", "DELETE FROM t RETURNING id"],
+                Idle
+            ),
+            Some(LosingWork {
+                running_write: Some("DELETE FROM t RETURNING id".to_owned()),
+                transaction: None,
+            })
+        );
+        assert_eq!(
+            losing_work(PG, ReadWrite, ["SELECT 1", "SELECT 2"], Idle),
+            None
+        );
     }
 
     #[test]

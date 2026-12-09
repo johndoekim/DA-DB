@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -93,26 +93,12 @@ pub enum SessionEvent {
     /// 22-1·54-1).
     Queued { run: RunId },
     /// 커밋 방식을 바꿨다(#63). 실패하면 커밋 방식은 그대로다.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     CommitModeSet {
         run: RunId,
         mode: CommitMode,
         result: Result<(), QueryError>,
     },
     /// 커밋이나 롤백이 끝났다(#63). 트랜잭션이 없었으면 보내지 않고 `Ok(Done)`이다.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     Finished {
         run: RunId,
         kind: FinishKind,
@@ -177,24 +163,10 @@ enum Command {
     Close {
         run: RunId,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     SetCommitMode {
         run: RunId,
         mode: CommitMode,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     Finish {
         run: RunId,
         kind: FinishKind,
@@ -203,13 +175,6 @@ enum Command {
 
 /// 트랜잭션을 끝내는 방법(#63).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-    )
-)]
 pub enum FinishKind {
     Commit,
     Rollback,
@@ -385,6 +350,8 @@ struct Started {
     events: UnboundedReceiver<SessionEvent>,
     transport: Transport,
     transaction: Arc<TransactionWatch>,
+    commit: CommitMode,
+    draining: Arc<Draining>,
 }
 
 impl Started {
@@ -404,6 +371,8 @@ impl Started {
             transaction: self.transaction,
             dialect,
             access,
+            commit: self.commit,
+            draining: self.draining,
         };
         (session, self.events)
     }
@@ -420,6 +389,8 @@ fn start_session(
     let gate = CancelGate::new(connection.cancel_handle());
     let transport = connection.transport();
     let transaction = connection.transaction_watch();
+    let commit = connection.commit_mode();
+    let draining = Arc::new(Draining::default());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
     let close_rule = CloseRule {
@@ -435,7 +406,7 @@ fn start_session(
         Arc::clone(&gate),
         options,
         tunnel,
-        close_rule,
+        (close_rule, Arc::clone(&draining)),
     ));
     Started {
         commands,
@@ -443,6 +414,8 @@ fn start_session(
         events,
         transport,
         transaction,
+        commit,
+        draining,
     }
 }
 
@@ -459,6 +432,10 @@ pub struct Session {
     dialect: SqlDialect,
     /// 연결할 때 요청한 접근 방식. 드라이버가 걸었는지 확인한 값이다.
     access: AccessMode,
+    /// 연결할 때 드라이버가 건 커밋 방식(#63). 바꾸면 [`SessionEvent::CommitModeSet`]으로 알린다.
+    commit: CommitMode,
+    /// 취소하지 않고 남은 행을 받아서 버리는 중인 결과의 SQL(22-1).
+    draining: Arc<Draining>,
 }
 
 impl Session {
@@ -481,6 +458,50 @@ impl Session {
 
     pub fn access(&self) -> AccessMode {
         self.access
+    }
+
+    /// 연결할 때의 커밋 방식. 지금 커밋 방식은 화면이 [`SessionEvent::CommitModeSet`]으로 맞춘다.
+    pub fn commit_mode(&self) -> CommitMode {
+        self.commit
+    }
+
+    /// 취소하지 않고 남은 행을 받아서 버리는 중인 결과의 SQL(쓰기이거나 트랜잭션 안의 결과, #63). 연결을 버리면
+    /// 취소되므로 잃는 작업 확인에 넣는다(22-1).
+    pub fn draining(&self) -> Option<String> {
+        self.draining.get()
+    }
+}
+
+/// 받아서 버리는 중인 결과의 SQL 칸. 세션 작업이 쓰고 화면이 읽는다.
+#[derive(Default)]
+struct Draining(Mutex<Option<String>>);
+
+impl Draining {
+    fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, sql: Option<&str>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = sql.map(str::to_owned);
+    }
+}
+
+/// 받아서 버리는 동안 [`Draining`]에 SQL을 적어 두고, 끝나면(어느 길로 나가든) 지운다.
+struct DrainMark(Arc<Draining>);
+
+impl DrainMark {
+    fn new(draining: &Arc<Draining>, sql: &str) -> Self {
+        draining.set(Some(sql));
+        Self(Arc::clone(draining))
+    }
+}
+
+impl Drop for DrainMark {
+    fn drop(&mut self) {
+        self.0.set(None);
     }
 }
 
@@ -527,26 +548,12 @@ impl SessionHandle {
 
     /// 커밋 방식을 바꾼다(#63). 앞 명령이 끝난 뒤 하고 [`SessionEvent::CommitModeSet`]으로 알린다. 열린 결과가 있으면
     /// 닫기 규칙대로 닫은 뒤 한다.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     pub fn set_commit_mode(&self, run: RunId, mode: CommitMode) {
         self.send(Command::SetCommitMode { run, mode });
     }
 
     /// 트랜잭션을 커밋하거나 롤백한다(#63). 열린 결과가 있으면 닫기 규칙대로 닫은 뒤 한다(커밋 앞에서 PostgreSQL
     /// 결과는 취소하지 않고 받아서 버린다. 롤백은 화면이 먼저 취소한다). [`SessionEvent::Finished`]로 알린다.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "3단계에서 화면의 커밋·롤백과 커밋 방식 단추에 연결한다"
-        )
-    )]
     pub fn finish(&self, run: RunId, kind: FinishKind) {
         self.send(Command::Finish { run, kind });
     }
@@ -597,6 +604,7 @@ struct Exchange<'a> {
     options: SessionOptions,
     tunnel: Option<&'a dyn Tunnel>,
     close_rule: CloseRule,
+    draining: Arc<Draining>,
 }
 
 /// 열린 결과를 닫는 방법을 정할 때 보는 연결의 성질과 상태 칸.
@@ -643,7 +651,7 @@ async fn run_session(
     gate: Arc<CancelGate>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
-    close_rule: CloseRule,
+    (close_rule, draining): (CloseRule, Arc<Draining>),
 ) {
     let mut exchange = Exchange {
         commands: &mut commands,
@@ -652,6 +660,7 @@ async fn run_session(
         options,
         tunnel: tunnel.as_deref(),
         close_rule,
+        draining,
     };
     let mut pending = None;
     loop {
@@ -985,7 +994,7 @@ async fn execute(
                     Ok(Some(_)) => {
                         let how = exchange.close_rule.for_result(sql);
                         exchange.send(SessionEvent::IdleClosed { run, how });
-                        return close_open(&mut *stream, run, how, None, exchange).await;
+                        return close_open(&mut *stream, (run, sql), how, None, exchange).await;
                     }
                 }
                 return Flow::Idle;
@@ -1007,7 +1016,7 @@ async fn execute(
                 if asked == run {
                     exchange.send(SessionEvent::Closed { run });
                     let how = exchange.close_rule.for_result(sql);
-                    return close_open(&mut *stream, run, how, None, exchange).await;
+                    return close_open(&mut *stream, (run, sql), how, None, exchange).await;
                 }
             }
             next @ (Command::Execute { .. }
@@ -1015,7 +1024,7 @@ async fn execute(
             | Command::Finish { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
-                return close_open(&mut *stream, run, how, Some(next), exchange).await;
+                return close_open(&mut *stream, (run, sql), how, Some(next), exchange).await;
             }
         }
     }
@@ -1032,11 +1041,13 @@ async fn execute(
 /// 결과나 쓰기 결과를 사용자가 누르지 않은 일로 취소하지 않으려는 것이다(22-1, 54-1).
 async fn close_open(
     stream: &mut dyn ResultStream,
-    run: RunId,
+    (run, sql): (RunId, &str),
     how: CloseHow,
     next: Option<Command>,
     exchange: &mut Exchange<'_>,
 ) -> Flow {
+    // 받아서 버리는 동안 연결을 버리면(다시 연결, 끊기, 창 닫기) 취소되므로 화면이 묻는다(22-1).
+    let _mark = (how == CloseHow::Drain).then(|| DrainMark::new(&exchange.draining, sql));
     if how == CloseHow::Cancel {
         // 화면이 실행 중인 결과를 취소한 뒤 닫았으면 이미 보냈다.
         exchange.gate.cancel_once(run);

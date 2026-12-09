@@ -13,6 +13,48 @@ use crate::session::{RunId, SessionEvent};
 /// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
 pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
 
+/// 취소로 끝난 실행 뒤 연결의 트랜잭션이 없어졌을 때(서버가 트랜잭션 전체를 되돌림, 28-1)의 알림 줄. SQLite 엔진은
+/// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
+pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
+
+/// 커밋·롤백 단추의 결과(#63). 알림 줄에 보인다.
+pub fn finish_text(
+    kind: crate::session::FinishKind,
+    result: &Result<dadb_core::CommandOutcome, dadb_core::QueryError>,
+) -> String {
+    use crate::session::FinishKind;
+    use dadb_core::CommandOutcome;
+    match (kind, result) {
+        (FinishKind::Commit, Ok(CommandOutcome::Done)) => "커밋했다".to_owned(),
+        (FinishKind::Commit, Ok(CommandOutcome::CommitRolledBack)) => {
+            COMMIT_ROLLED_BACK_TEXT.to_owned()
+        }
+        (FinishKind::Rollback, Ok(_)) => "롤백했다".to_owned(),
+        (FinishKind::Commit, Err(error)) => {
+            format!("커밋하지 못했다: {}", query_error_text(error))
+        }
+        (FinishKind::Rollback, Err(error)) => {
+            format!("롤백하지 못했다: {}", query_error_text(error))
+        }
+    }
+}
+
+/// 커밋 방식 단추의 결과(#63). 알림 줄에 보인다.
+pub fn commit_mode_text(
+    mode: dadb_core::CommitMode,
+    result: &Result<(), dadb_core::QueryError>,
+) -> String {
+    match (mode, result) {
+        (dadb_core::CommitMode::Manual, Ok(())) => {
+            "수동 커밋으로 바꿨다. 커밋하거나 롤백할 때까지 변경이 트랜잭션에 남는다".to_owned()
+        }
+        (dadb_core::CommitMode::Auto, Ok(())) => {
+            "자동 커밋으로 바꿨다. 문장마다 바로 커밋한다".to_owned()
+        }
+        (_, Err(error)) => format!("커밋 방식을 바꾸지 못했다: {}", query_error_text(error)),
+    }
+}
+
 /// 앞 결과를 취소하지 않고 남은 행을 받아서 버린 뒤 실행할 때의 알림 줄(#63, 22-1·54-1). 큰 결과면 기다리는 까닭이다.
 pub const QUEUED_TEXT: &str =
     "앞 결과의 남은 행을 받아서 버린 뒤 실행한다(취소하면 쓰기나 트랜잭션을 잃는다)";
@@ -1748,6 +1790,52 @@ mod export_tests {
         assert_eq!(
             export_failed_text("디스크가 가득 찼다"),
             "CSV를 쓰지 못했다: 디스크가 가득 찼다"
+        );
+    }
+}
+
+#[cfg(test)]
+mod transaction_text_tests {
+    use dadb_core::{CommandOutcome, CommitMode, QueryError};
+
+    use super::{COMMIT_ROLLED_BACK_TEXT, commit_mode_text, finish_text};
+    use crate::session::FinishKind;
+
+    #[test]
+    fn finish_tells_what_happened() {
+        assert_eq!(
+            finish_text(FinishKind::Commit, &Ok(CommandOutcome::Done)),
+            "커밋했다"
+        );
+        // 실패한 트랜잭션의 커밋은 롤백으로 끝났다고 알린다.
+        assert_eq!(
+            finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitRolledBack)),
+            COMMIT_ROLLED_BACK_TEXT
+        );
+        assert_eq!(
+            finish_text(FinishKind::Rollback, &Ok(CommandOutcome::Done)),
+            "롤백했다"
+        );
+        assert_eq!(
+            finish_text(
+                FinishKind::Commit,
+                &Err(QueryError::ConnectionLost("끊김".into()))
+            ),
+            "커밋하지 못했다: 연결이 끊겼습니다. 다시 연결한다"
+        );
+        assert!(
+            finish_text(FinishKind::Rollback, &Err(QueryError::Cancelled))
+                .starts_with("롤백하지 못했다: ")
+        );
+    }
+
+    #[test]
+    fn commit_mode_tells_what_changed() {
+        assert!(commit_mode_text(CommitMode::Manual, &Ok(())).starts_with("수동 커밋으로 바꿨다"));
+        assert!(commit_mode_text(CommitMode::Auto, &Ok(())).starts_with("자동 커밋으로 바꿨다"));
+        assert!(
+            commit_mode_text(CommitMode::Auto, &Err(QueryError::Cancelled))
+                .starts_with("커밋 방식을 바꾸지 못했다: ")
         );
     }
 }
