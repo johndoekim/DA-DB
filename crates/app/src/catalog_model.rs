@@ -84,6 +84,8 @@ impl CatalogModel {
         cx.notify();
         match open {
             CatalogOpen::Open { session, events } => {
+                // 기다리던 불러오기는 스키마 목록과 `search_path`뿐이라, 관계 목록이 오기 전에 묶음 표가 들어 있다.
+                self.tree.set_groups(session.groups());
                 if let CatalogLink::Connecting(waiting) = &mut self.link {
                     let handle = session.handle();
                     for (id, target) in waiting.drain(..) {

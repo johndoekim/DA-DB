@@ -3075,6 +3075,7 @@ mod tests {
     mod ssh_form;
     mod switch;
     mod tabs;
+    mod tree_objects;
     mod value_panel;
     mod workspace;
 

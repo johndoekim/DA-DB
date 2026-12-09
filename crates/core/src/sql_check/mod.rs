@@ -161,7 +161,10 @@ pub fn insert_after_statement(
     let tokens = tokenize(sql, dialect);
     let areas = statement_areas(sql, &tokens, dialect);
     if let Some(area) = area_at(&areas, cursor) {
-        let separator = if area.terminated { "\n" } else { ";\n" };
+        let separator = match area.ending {
+            Ending::Semicolon => "\n",
+            Ending::Open => ";\n",
+        };
         return StatementInsertion {
             at: area.end,
             text: format!("{separator}{statement}"),
@@ -188,7 +191,16 @@ struct StatementArea {
     /// 영역 끝. 문장이 `;`로 끝나면 그 `;` 뒤, 아니면 `span.end`다.
     end: usize,
     /// 문장이 `;`로 끝나는지.
-    terminated: bool,
+    ending: Ending,
+}
+
+/// 문장 끝의 모양.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// `;`로 끝난다.
+    Semicolon,
+    /// `;` 없이 끝난다(글 끝의 문장).
+    Open,
 }
 
 /// 문장마다의 영역. 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
@@ -202,7 +214,11 @@ fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Stat
                 .filter(|token| token.kind == TokenKind::Semicolon);
             StatementArea {
                 end: semicolon.map_or(span.end, |semicolon| semicolon.span.end),
-                terminated: semicolon.is_some(),
+                ending: if semicolon.is_some() {
+                    Ending::Semicolon
+                } else {
+                    Ending::Open
+                },
                 span,
             }
         })

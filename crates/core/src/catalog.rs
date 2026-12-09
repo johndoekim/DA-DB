@@ -135,8 +135,8 @@ pub struct ObjectInfo {
     pub detail: ObjectDetail,
 }
 
-/// 객체 종류별 정보. 트리 행에 보일 만큼이다.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 객체 종류별 정보. 트리 행에 보일 만큼이다. 트리가 이름 없는 객체를 새로고침 앞뒤로 맞출 때 열쇠로 쓴다(`Hash`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ObjectDetail {
     /// 함수나 프로시저.
     Routine {
@@ -189,7 +189,7 @@ impl ObjectDetail {
 }
 
 /// 함수·프로시저 종류.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoutineKind {
     /// 보통 함수.
     Function,
@@ -202,7 +202,7 @@ pub enum RoutineKind {
 }
 
 /// 인덱스가 키인지.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IndexKey {
     /// 기본 키 인덱스.
     Primary,
@@ -213,7 +213,7 @@ pub enum IndexKey {
 }
 
 /// 제약 종류.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConstraintKind {
     /// 기본 키.
     PrimaryKey,
@@ -228,7 +228,7 @@ pub enum ConstraintKind {
 }
 
 /// 외래 키가 가리키는 관계와 열.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForeignTarget {
     /// 대상 관계의 스키마.
     pub schema: Box<str>,
@@ -239,7 +239,7 @@ pub struct ForeignTarget {
 }
 
 /// 트리거가 도는 때.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TriggerTiming {
     /// 일 앞.
     Before,
@@ -250,7 +250,7 @@ pub enum TriggerTiming {
 }
 
 /// 트리거가 도는 일. 순서(`Ord`)는 트리거 정보에 놓는 순서다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TriggerEvent {
     /// `INSERT`.
     Insert,

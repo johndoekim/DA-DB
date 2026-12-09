@@ -8,8 +8,9 @@ use std::collections::HashSet;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
-    AccessMode, AuthFailure, CommitMode, ConnectError, SqlDialect, TlsFailure, TlsMode,
-    TransactionStatus, Transport, display_label, preview_select, qualified_name, quote_identifier,
+    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
+    TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
+    quote_identifier,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -25,13 +26,13 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
-use crate::catalog_tree::{CatalogTree, LoadState, NodeId, NodeKind, Parent};
+use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
 use crate::live::LiveKey;
 use crate::panel_rows::{
-    LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span, column_detail_text,
-    navigate, panel_rows, relation_kind_text,
+    Fold, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span,
+    column_detail_text, group_text, navigate, object_detail_text, panel_rows, relation_kind_text,
 };
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
@@ -294,6 +295,15 @@ pub struct ConnectionPanel {
     _observe: Subscription,
 }
 
+/// 스키마 목록을 처음 불러온 뒤의 펼치기.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoExpand {
+    /// 스키마 목록이 오기를 기다린다.
+    Waiting,
+    /// 했다(펼칠 스키마가 없었어도). 다시 하지 않는다.
+    Done,
+}
+
 /// 패널이 보이는 열린 연결 하나.
 struct PanelLive {
     key: LiveKey,
@@ -303,7 +313,7 @@ struct PanelLive {
     /// 펼친 자리. 접어도 그 아래의 펼침은 남겨 두어, 다시 펼치면 되살린다.
     expanded: HashSet<TreeKey>,
     /// 스키마 목록을 처음 불러온 뒤의 펼치기(스키마가 하나뿐이면 그 스키마, 측정 모드의 스키마)를 했는지.
-    auto_expanded: bool,
+    auto_expand: AutoExpand,
     /// 이 연결을 쓰는 에디터 탭 수.
     tabs: usize,
     /// 트리 모델 구독. 들고만 있다(버리면 멈춘다).
@@ -403,7 +413,7 @@ impl ConnectionPanel {
                 status,
                 catalog: None,
                 expanded: HashSet::from([TreeKey::Live]),
-                auto_expanded: false,
+                auto_expand: AutoExpand::Waiting,
                 tabs: 0,
                 catalog_observer: None,
             }),
@@ -476,7 +486,7 @@ impl ConnectionPanel {
         live.catalog_observer = observer;
         live.catalog = catalog;
         live.expanded = HashSet::from([TreeKey::Live]);
-        live.auto_expanded = false;
+        live.auto_expand = AutoExpand::Waiting;
         self.rebuild_rows(cx);
         cx.notify();
     }
@@ -690,12 +700,12 @@ impl ConnectionPanel {
     }
 
     fn on_catalog_changed(&mut self, key: LiveKey, cx: &mut Context<Self>) {
-        let first_load = self
-            .live(key)
-            .is_some_and(|live| !live.auto_expanded && self.schemas_loaded(key, cx));
+        let first_load = self.live(key).is_some_and(|live| {
+            live.auto_expand == AutoExpand::Waiting && self.schemas_loaded(key, cx)
+        });
         if first_load {
             if let Some(live) = self.live_mut(key) {
-                live.auto_expanded = true;
+                live.auto_expand = AutoExpand::Done;
             }
             if let Some(id) = self.auto_expand_node(key, cx) {
                 self.expand((key, TreeKey::Node(id)), cx);
@@ -806,9 +816,23 @@ impl ConnectionPanel {
         }
     }
 
-    fn is_schema(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
+    /// Enter·두 번 누르기가 펼치거나 접는 노드인지(스키마, 폴더). 아니면 이름을 넣는다.
+    fn toggles_on_activate(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
         self.tree(live, cx)
-            .is_some_and(|tree| tree.node(id).kind == NodeKind::Schema)
+            .is_some_and(|tree| matches!(tree.node(id).kind, NodeKind::Schema | NodeKind::Group(_)))
+    }
+
+    /// 이름이 없는 객체(SQLite 제약)인지. 이름 복사를 끈 채로 보인다.
+    fn is_unnamed(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
+        self.tree(live, cx).is_some_and(|tree| {
+            matches!(
+                tree.node(id).kind,
+                NodeKind::Object {
+                    naming: Naming::Unnamed,
+                    ..
+                }
+            )
+        })
     }
 
     fn select(&mut self, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -872,7 +896,7 @@ impl ConnectionPanel {
                 let Some(live) = key_of(live) else {
                     return;
                 };
-                if self.is_schema(live, id, cx) {
+                if self.toggles_on_activate(live, id, cx) {
                     self.toggle((live, TreeKey::Node(id)), cx);
                 } else {
                     self.insert_name(live, id, cx);
@@ -890,22 +914,45 @@ impl ConnectionPanel {
         }
     }
 
-    /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 관계는 늘 `스키마.이름`이다(Task #24 수행계획서
-    /// 3.7절). 이름 넣기와 이름 복사가 같은 글자를 쓴다.
+    /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 이름 넣기와 이름 복사가 같은 글자를 쓴다.
+    ///
+    /// 관계는 늘 `스키마.이름`이다(Task #24 수행계획서 3.7절). 함수·프로시저·시퀀스도 `스키마.이름`이고, 제약·
+    /// 인덱스·트리거는 이름만이다(Task #68 수행계획서 3.5절). 폴더와 이름이 없는 객체는 `None`이다.
     fn name_text(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<String> {
         let model = self.model(live)?.read(cx);
         let (tree, dialect) = (model.tree(), model.dialect());
         let node = tree.node(id);
+        let qualified = |owner: Parent| {
+            let Parent::Node(schema) = owner else {
+                return None;
+            };
+            Some(qualified_name(&tree.node(schema).name, &node.name, dialect))
+        };
         match &node.kind {
             NodeKind::Schema | NodeKind::Column { .. } => {
                 Some(quote_identifier(&node.name, dialect).into_owned())
             }
-            NodeKind::Relation(_) => {
-                let Parent::Node(schema) = tree.parent(id) else {
-                    return None;
-                };
-                Some(qualified_name(&tree.node(schema).name, &node.name, dialect))
-            }
+            NodeKind::Relation(_) => qualified(tree.parent(id)),
+            NodeKind::Group(_)
+            | NodeKind::Object {
+                naming: Naming::Unnamed,
+                ..
+            } => None,
+            NodeKind::Object {
+                detail,
+                naming: Naming::Named,
+            } => match **detail {
+                // 객체의 부모는 폴더이고, 폴더의 부모가 스키마다.
+                ObjectDetail::Routine { .. } | ObjectDetail::Sequence => match tree.parent(id) {
+                    Parent::Node(folder) => qualified(tree.parent(folder)),
+                    Parent::Root => None,
+                },
+                ObjectDetail::Index { .. }
+                | ObjectDetail::Constraint { .. }
+                | ObjectDetail::Trigger { .. } => {
+                    Some(quote_identifier(&node.name, dialect).into_owned())
+                }
+            },
         }
     }
 
@@ -924,7 +971,7 @@ impl ConnectionPanel {
         ))
     }
 
-    /// 관계·열의 이름을 에디터에 넣게 한다. 실행하지 않는다.
+    /// 관계·열·객체의 이름을 에디터에 넣게 한다. 실행하지 않는다. 이름이 없으면 아무것도 하지 않는다.
     fn insert_name(&mut self, live: LiveKey, id: NodeId, cx: &mut Context<Self>) {
         if let Some(text) = self.name_text(live, id, cx) {
             cx.emit(PanelEvent::InsertName(text));
@@ -973,18 +1020,11 @@ impl ConnectionPanel {
                 live: slot,
                 id,
                 depth,
-                expandable,
+                fold,
             } => match key_of(slot) {
-                Some(live) => self.render_node(
-                    (slot, live),
-                    id,
-                    depth,
-                    expandable,
-                    selected,
-                    entity,
-                    window,
-                    cx,
-                ),
+                Some(live) => {
+                    self.render_node((slot, live), id, depth, fold, selected, entity, window, cx)
+                }
                 None => div().into_any_element(),
             },
             PanelRow::Loading {
@@ -1267,7 +1307,7 @@ impl ConnectionPanel {
         (slot, live): (usize, LiveKey),
         id: NodeId,
         depth: usize,
-        expandable: bool,
+        fold: Fold,
         selected: bool,
         entity: &Entity<Self>,
         window: &mut Window,
@@ -1278,17 +1318,9 @@ impl ConnectionPanel {
         };
         let theme = cx.theme();
         let node = model.read(cx).tree().node(id);
-        let name = display_label(&node.name, NAME_CHARS);
-        let detail = match &node.kind {
-            NodeKind::Schema => None,
-            NodeKind::Relation(kind) => Some(relation_kind_text(*kind).to_owned()),
-            NodeKind::Column {
-                type_name,
-                nullability,
-                key,
-            } => Some(column_detail_text(type_name, *nullability, *key)),
-        };
-        let schema = node.kind == NodeKind::Schema;
+        let (name, detail) = node_texts(&node.name, &node.kind);
+        let toggles = matches!(node.kind, NodeKind::Schema | NodeKind::Group(_));
+        let expandable = fold == Fold::Expandable;
         let at = element_slot(slot, id.0 as usize);
         let key = TreeKey::Node(id);
         let expanded = self.is_expanded((live, key));
@@ -1330,8 +1362,8 @@ impl ConnectionPanel {
                     if event.click_count() < 2 {
                         return;
                     }
-                    // 스키마는 두 번 누르면 펼치거나 접고, 관계·열은 이름을 에디터에 넣는다.
-                    if schema {
+                    // 스키마·폴더는 두 번 누르면 펼치거나 접고, 관계·열·객체는 이름을 에디터에 넣는다.
+                    if toggles {
                         panel.toggle((live, key), cx);
                     } else {
                         panel.insert_name(live, id, cx);
@@ -1342,7 +1374,7 @@ impl ConnectionPanel {
         let panel = entity.downgrade();
         div()
             .child(row)
-            .context_menu(move |menu, _, cx| node_menu(menu, &panel, (live, id), expandable, cx))
+            .context_menu(move |menu, _, cx| node_menu(menu, &panel, (live, id), fold, cx))
             .into_any_element()
     }
 
@@ -1372,12 +1404,13 @@ impl ConnectionPanel {
 }
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 새로고침. 스키마: 이름 복사, 새로고침.
-/// 열: 이름 복사. 메뉴를 열면 그 행을 고른다. 모든 항목은 글을 넣거나 복사하기만 하고 실행하지 않는다.
+/// 폴더: 새로고침. 열·객체: 이름 복사(이름이 없는 객체는 꺼 둔다). 메뉴를 열면 그 행을 고른다. 모든 항목은
+/// 글을 넣거나 복사하기만 하고 실행하지 않는다.
 fn node_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
     (live, id): (LiveKey, NodeId),
-    expandable: bool,
+    fold: Fold,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(entity) = panel.upgrade() else {
@@ -1386,10 +1419,11 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (name, preview) = {
+    let (name, unnamed, preview) = {
         let view = entity.read(cx);
         (
             view.name_text(live, id, cx),
+            view.is_unnamed(live, id, cx),
             view.preview_text(live, id, cx),
         )
     };
@@ -1400,6 +1434,8 @@ fn node_menu(
                 cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
             }),
         );
+    } else if unnamed {
+        menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME).disabled(true));
     }
     if let Some((sql, dialect)) = preview {
         let panel = panel.clone();
@@ -1414,7 +1450,7 @@ fn node_menu(
             }),
         );
     }
-    if expandable {
+    if fold == Fold::Expandable {
         let panel = panel.clone();
         menu = menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
             panel
@@ -1625,6 +1661,38 @@ fn tree_key(parent: Parent) -> TreeKey {
     match parent {
         Parent::Root => TreeKey::Live,
         Parent::Node(id) => TreeKey::Node(id),
+    }
+}
+
+/// 트리 노드 행의 이름과 오른쪽의 흐린 글. 폴더는 묶음 이름이고, 이름이 없는 객체는 이름 자리에 종류와 열을
+/// 보인다.
+fn node_texts(name: &str, kind: &NodeKind) -> (String, Option<String>) {
+    match kind {
+        NodeKind::Schema => (display_label(name, NAME_CHARS), None),
+        NodeKind::Relation(kind) => (
+            display_label(name, NAME_CHARS),
+            Some(relation_kind_text(*kind).to_owned()),
+        ),
+        NodeKind::Column {
+            type_name,
+            nullability,
+            key,
+        } => (
+            display_label(name, NAME_CHARS),
+            Some(column_detail_text(type_name, *nullability, *key)),
+        ),
+        NodeKind::Group(group) => (group_text(*group).to_owned(), None),
+        NodeKind::Object {
+            detail,
+            naming: Naming::Named,
+        } => (display_label(name, NAME_CHARS), object_detail_text(detail)),
+        NodeKind::Object {
+            detail,
+            naming: Naming::Unnamed,
+        } => (
+            display_label(&object_detail_text(detail).unwrap_or_default(), NAME_CHARS),
+            None,
+        ),
     }
 }
 

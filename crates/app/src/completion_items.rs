@@ -382,17 +382,19 @@ fn root_ready(tree: &CatalogTree, missing: &mut Vec<Parent>) -> bool {
     }
 }
 
-/// 이름(자동완성 맥락이 준 서버가 읽는 이름)으로 자식을 찾는다. 비교는 방언 규칙을 따른다([`same_name`]).
+/// 이름(자동완성 맥락이 준 서버가 읽는 이름)으로 스키마나 관계 자식을 찾는다. 비교는 방언 규칙을
+/// 따른다([`same_name`]). 폴더(이름이 비어 있다)는 찾지 않는다.
 fn find_child(
     tree: &CatalogTree,
     parent: Parent,
     name: &str,
     dialect: SqlDialect,
 ) -> Option<NodeId> {
-    tree.children(parent)
-        .iter()
-        .copied()
-        .find(|id| same_name(name, &tree.node(*id).name, dialect))
+    tree.children(parent).iter().copied().find(|id| {
+        let node = tree.node(*id);
+        matches!(node.kind, NodeKind::Schema | NodeKind::Relation(_))
+            && same_name(name, &node.name, dialect)
+    })
 }
 
 /// 관계를 트리에서 찾는다. 스키마가 없으면 `search_path` 순서로 찾고, 처음 찾은 것이다(서버와 같다).
@@ -437,7 +439,10 @@ fn find_relation(
 fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
     match tree.node(id).kind {
         NodeKind::Relation(kind) => Some(kind),
-        NodeKind::Schema | NodeKind::Column { .. } => None,
+        NodeKind::Schema
+        | NodeKind::Column { .. }
+        | NodeKind::Group(_)
+        | NodeKind::Object { .. } => None,
     }
 }
 
@@ -998,12 +1003,13 @@ mod tests {
     // ---- 이름 후보(스키마 트리)
 
     use dadb_core::{
-        ColumnKey, ColumnMeta, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo,
+        ColumnKey, ColumnMeta, GroupParent, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+        QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
     };
 
     use super::{MAX_ITEMS, Suggestions};
     use crate::catalog_session::{CatalogEvent, Loaded};
-    use crate::catalog_tree::{CatalogTree, NodeId, Parent};
+    use crate::catalog_tree::{CatalogTree, GroupTable, NodeId, Parent};
 
     fn schema_infos(names: &[&str]) -> Vec<SchemaInfo> {
         names
@@ -1185,6 +1191,39 @@ mod tests {
         assert_eq!(rows(&found, "orders"), [("테이블", "orders o ")]);
         let found = named(&fixture(), "UPDATE o|", Trigger::Typed);
         assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    /// 폴더(이름이 빈 노드)와 그 안의 객체는 관계·열 후보와 `이름.` 뒤 찾기에 섞이지 않는다. 관계 이름이
+    /// `함수`이고 같은 이름의 함수가 있어도 그렇다(Task #68).
+    #[test]
+    fn folders_and_objects_stay_out_of_names() {
+        let mut tree = tree(&["public"], &["public"]);
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[ObjectGroup::Indexes],
+        }));
+        load_relations(&mut tree, "public", &[("함수", RelationKind::Table)]);
+        load_columns(&mut tree, "public", "함수", &[("id", "int8")]);
+        let public = child(&tree, Parent::Root, "public");
+        let functions = tree.children(Parent::Node(public))[0];
+        let (id, _) = tree.request(Parent::Node(functions)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Objects(vec![ObjectInfo {
+                name: Some("함수".into()),
+                detail: ObjectDetail::Routine {
+                    kind: RoutineKind::Function,
+                    arguments: "".into(),
+                },
+            }])),
+        });
+
+        let found = named(&tree, "SELECT * FROM 함|", Trigger::Typed);
+        assert_eq!(labels(&found), ["함수"]);
+        let found = named(&tree, "SELECT 함수.| FROM 함수", Trigger::Typed);
+        assert_eq!(labels(&found), ["id"]);
+        let found = named(&tree, "SELECT public.함수.| FROM x", Trigger::Typed);
+        assert_eq!(labels(&found), ["id"]);
     }
 
     #[test]
