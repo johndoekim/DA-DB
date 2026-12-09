@@ -16,7 +16,7 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
 - E코어 비율(-PCores를 주었을 때, v4 파일): draw 직전 표본 때 UI 스레드가 P코어 밖(E코어)에 있던 프레임의 비율을
   튀지 않은 프레임과 튄 프레임으로 나눠 보인다.
 실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다. v4 파일은 헤더의
-throttle=, sql=도 조건에 넣는다.
+throttle=, sql=, panel=(#66)도 조건에 넣는다.
 done 줄이 없거나 active=true가 아닌 파일은 이유를 보이고 뺀다.
 
 .EXAMPLE
@@ -80,7 +80,7 @@ function Read-ResultFile([string]$file, [int]$number) {
   if ($fields['active'] -ne 'true') { $reasons += 'active=true 아님' }
   $conditionLine = $lines | Where-Object { $_ -like '# condition *' } | Select-Object -Last 1
   $condition = if ($conditionLine) { $conditionLine -replace '^# condition ', '' } else { 'priority=- affinity=-' }
-  foreach ($name in 'throttle', 'sql') {
+  foreach ($name in 'throttle', 'sql', 'panel') {
     if ($fields.ContainsKey($name)) { $condition += " $name=$($fields[$name])" }
   }
 

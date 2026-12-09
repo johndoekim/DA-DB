@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-08
+last_verified: 2026-12-10
 ---
 
 # GPUI 작업 시 주의
@@ -84,6 +84,12 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `TabBar`에는 끌어 옮기기가 없다. `Tab`은 `StatefulInteractiveElement`라 `on_drag(값, |값, _, _, cx| cx.new(|_| 미리보기))`와 `on_drop(cx.listener(|view, 값: &T, …|))`를 붙인다. 미리보기 뷰는 `Render`를 구현한다(`DraggedTab`). 헤드리스 테스트는 `window.within("editor-tabs").drag_to(0usize, 2usize, cx)`로 끈다.
   - 탭 안 닫기 단추(`Tab::suffix(Button…)`)의 `on_click`에서는 `cx.stop_propagation()`을 부른다. 부르지 않으면 탭 누르기(고르기)까지 간다.
 - **묻는 창이 떠 있는지는 `window.has_active_dialog(cx)`**(#61, `WindowExt`). 창 닫기를 두 번 누르면 확인 창이 쌓이던 것을 이것으로 막는다. GPUI Kit 확인 창의 단추는 창을 닫은 뒤 콜백을 부르므로, 차례로 묻는 창(앞 창의 [저장] 뒤 다음 창)은 막히지 않는다.
+- **읽기 전용 에디터와 캐시한 뷰**(#66, `value_panel.rs`)
+  - 값을 보이기만 할 때는 `Editor::new(&state).readonly(true)`. 고르기·복사·찾기(`searchable(true)`)는 되고 글을 바꾸는 키는 먹지 않는다.
+  - `EditorState::set_value`와 `set_soft_wrap`은 창(`&mut Window`)이 필요하다. 백그라운드 작업 결과로 채울 때는 뷰를 만들 때 `window.window_handle()`을 들어 두고 `cx.spawn` 안에서 `cx.update_window(창, |_, window, cx| …)`로 부른다.
+  - **줄 바꿈(soft wrap)을 켠 에디터에 긴 줄을 넣으면 느리다.** 1 MiB 한 줄 글자를 여는 데 켜면 214 ms, 끄면 38 ms였다(release, 화면 없는 테스트). 긴 글자에서는 끈다. 켜고 끌 때는 큰 글자에 줄 바꿈을 걸지 않게, 끌 때는 `set_value` 앞에서, 켤 때는 뒤에서 부른다.
+  - `Entity::cached(스타일)`로 그린 뷰는 그 뷰가 `notify`하거나 그 뷰가 읽은 엔티티가 `notify`할 때만 다시 그린다. 둘레의 뷰(결과 표)를 스크롤해도 다시 그리지 않는다. `Global`은 따라가지 않으므로 캐시한 뷰는 `cx.observe_global::<T>(|_, cx| cx.notify())`로 스스로 관찰한다.
+  - 표 선택은 `TableState::selection()`(`TableSelection::{None, Row, Column, Cell}`)으로 읽는다. `set_selected_cell`은 셀을 가운데로 스크롤하고, `refresh`는 선택을 풀지 않는다. 결과를 바꿀 때는 `clear_selection`을 부른다. 열 옮기기(`move_column`)는 공개되지 않아, 테스트는 delegate를 바꾼 뒤 `refresh`한다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.

@@ -616,35 +616,30 @@ impl Render for ValuePanel {
             .border_l_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
+            // 탭 줄을 패널 너비로 칠한다. 탭 둘만 칠하면 고르지 않은 탭이 칠한 상자로 보여 고른 탭처럼 보인다.
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        TabBar::new("value-panel-tabs")
-                            .selected_index(match tab {
-                                PanelTab::Value => 0,
-                                PanelTab::Record => 1,
-                            })
-                            .child(Tab::new().label("값"))
-                            .child(Tab::new().label("행"))
-                            .on_click(|ix: &usize, _, cx| {
-                                let tab = if *ix == 0 {
-                                    PanelTab::Value
-                                } else {
-                                    PanelTab::Record
-                                };
-                                ValuePanelState::show(tab, cx);
-                            }),
-                    )
-                    .child(
+                TabBar::new("value-panel-tabs")
+                    .selected_index(match tab {
+                        PanelTab::Value => 0,
+                        PanelTab::Record => 1,
+                    })
+                    .child(Tab::new().label("값"))
+                    .child(Tab::new().label("행"))
+                    .suffix(
                         Button::new("value-panel-close")
                             .label("닫기")
                             .ghost()
                             .xsmall()
-                            .ml_auto()
                             .on_click(|_, _, cx| ValuePanelState::close(cx)),
-                    ),
+                    )
+                    .on_click(|ix: &usize, _, cx| {
+                        let tab = if *ix == 0 {
+                            PanelTab::Value
+                        } else {
+                            PanelTab::Record
+                        };
+                        ValuePanelState::show(tab, cx);
+                    }),
             )
             .child(div().flex_1().min_h_0().child(body))
     }

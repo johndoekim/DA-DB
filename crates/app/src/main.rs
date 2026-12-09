@@ -122,6 +122,9 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
                 throttling: scroll_probe::throttling_request(
                     std::env::var_os(scroll_probe::SCROLL_PROBE_THROTTLE_ENV).as_deref(),
                 ),
+                panel: scroll_probe::probe_panel(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_PANEL_ENV).as_deref(),
+                ),
             }
         }),
     };
