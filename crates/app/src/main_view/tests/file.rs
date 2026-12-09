@@ -388,3 +388,69 @@ fn ctrl_s_works_after_focused_result_tab_is_replaced(cx: &mut TestAppContext) {
 
     assert!(cx.did_prompt_for_new_path());
 }
+
+// ---- #81 최근 파일
+
+/// 작업 공간의 최근 파일 목록.
+fn recent(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<PathBuf> {
+    cx.update(|cx| view.read(cx).workspace.read(cx).recent_files().to_vec())
+}
+
+/// 연 파일은 최근 목록 맨 앞에 남고 설정 폴더에도 쓴다. 이미 열린 파일을 다시 열어도 앞으로 온다.
+#[gpui_kit::test]
+fn opened_files_become_recent(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 2;\r\n").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    open_file(cx, handle, &view, &a, "SELECT 1;\n");
+    open_file(cx, handle, &view, &b, "SELECT 2;\n");
+
+    assert_eq!(recent(cx, &view), [b.clone(), a.clone()]);
+    settle(cx, |_| {
+        dadb_config::read_recent_files(fixture.dir.path())
+            .files
+            .paths()
+            == [b.clone(), a.clone()]
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.open_path(a.clone(), window, cx));
+    })
+    .unwrap();
+    let_settle(cx);
+    assert_eq!(recent(cx, &view), [a.clone(), b.clone()]);
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+}
+
+/// 최근 목록의 없는 파일을 고르면 열지 못한다고 알리고 목록에서 뺀다.
+#[gpui_kit::test]
+fn missing_recent_file_is_removed(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let gone = files.path().join("gone.sql");
+    let mut listed = dadb_config::RecentFiles::default();
+    listed.touch(&a);
+    listed.touch(&gone);
+    dadb_config::write_recent_files(fixture.dir.path(), &listed).unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    settle(cx, |cx| recent(cx, &view).len() == 2);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.open_path(gone.clone(), window, cx));
+    })
+    .unwrap();
+
+    settle(cx, |cx| {
+        shown(cx, handle, "editor-file-error").is_some_and(|text| text.contains("gone.sql"))
+    });
+    assert_eq!(recent(cx, &view), std::slice::from_ref(&a));
+    settle(cx, |_| {
+        dadb_config::read_recent_files(fixture.dir.path())
+            .files
+            .paths()
+            == [a.clone()]
+    });
+}

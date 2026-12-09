@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedTab, LoadedWorkspace, LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR,
-    WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace, lock_workspace,
-    save_workspace,
+    LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles, SavedTab, SavedWorkspace,
+    TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace,
+    lock_workspace, read_recent_files, save_workspace, write_recent_files,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -165,6 +165,19 @@ enum Restored {
     Failed(String),
 }
 
+/// 되살리기 일의 결과. 최근 파일 목록(#81)도 같은 일에서 읽는다.
+struct RestoreResult {
+    restored: Restored,
+    recent: LoadedRecent,
+}
+
+/// 최근 파일 목록을 파일에 써도 되는지(#81). 작업 공간을 잡은 앱만, 그리고 이 빌드가 읽은 파일일 때만 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecentWrites {
+    Allowed,
+    Refused,
+}
+
 /// 되살린 탭들의 연결된 파일을 다시 읽는 중.
 /// 되살린 탭 가운데 고른 탭의 연결된 파일을 다시 읽는 중. 고르지 않은 탭의 파일은 처음 고를 때 읽는다.
 struct Reopening {
@@ -214,6 +227,9 @@ pub struct SqlWorkspace {
     last_dir: Option<PathBuf>,
     /// 열린 연결의 스키마 트리. 그 연결을 쓰는 탭의 에디터에 넣는다(자동완성). 새로 만드는 에디터에도 넣는다.
     catalogs: HashMap<LiveKey, Entity<CatalogModel>>,
+    /// 최근 연 파일(#81). 되살리기 일에서 읽고 열기·저장 때 고친다.
+    recent: RecentFiles,
+    recent_writes: RecentWrites,
 }
 
 impl SqlWorkspace {
@@ -246,6 +262,8 @@ impl SqlWorkspace {
             reopening: None,
             last_dir: None,
             catalogs: HashMap::new(),
+            recent: RecentFiles::default(),
+            recent_writes: RecentWrites::Refused,
         };
         let key = workspace.new_key();
         let body = workspace.open_body(key, "", 0, None, window, cx);
@@ -874,6 +892,7 @@ impl SqlWorkspace {
             .iter()
             .position(|tab| tab.file.path.as_deref() == Some(path.as_path()))
         {
+            self.note_recent(&path);
             self.show(index, window, cx);
             self.changed(SaveWhen::Later, cx);
             return;
@@ -905,7 +924,12 @@ impl SqlWorkspace {
         let sql = match result {
             Some(Ok(sql)) => sql,
             Some(Err(err)) => {
+                // 최근 목록의 없는 파일은 목록에서 뺀다(#81).
+                if matches!(&err, OpenError::Io(io) if io.kind() == io::ErrorKind::NotFound) {
+                    self.forget_recent(&path);
+                }
                 self.fail(self.active_key(), open_failed(&path, &err.to_string()), cx);
+                cx.notify();
                 return;
             }
             None => {
@@ -914,6 +938,7 @@ impl SqlWorkspace {
             }
         };
         self.last_dir = path.parent().map(Path::to_owned);
+        self.note_recent(&path);
         let notice = open_notice(&path, &sql);
         let file = TabFile {
             path: Some(path),
@@ -1046,6 +1071,7 @@ impl SqlWorkspace {
         match result {
             Some(Ok(format)) => {
                 self.last_dir = path.parent().map(Path::to_owned);
+                self.note_recent(&path);
                 if let Some(tab) = self.tab_mut(key) {
                     if tab.replaced == replaced {
                         tab.file = TabFile {
@@ -1075,6 +1101,41 @@ impl SqlWorkspace {
         }
     }
 
+    // ---- 최근 파일(#81)
+
+    /// 최근 연 파일. 최근 것부터다.
+    pub fn recent_files(&self) -> &[PathBuf] {
+        self.recent.paths()
+    }
+
+    /// 열거나 저장한 파일을 최근 목록 맨 앞에 둔다.
+    fn note_recent(&mut self, path: &Path) {
+        if self.recent.touch(path) {
+            self.write_recent();
+        }
+    }
+
+    /// 없는 파일을 최근 목록에서 뺀다.
+    fn forget_recent(&mut self, path: &Path) {
+        if self.recent.remove(path) {
+            self.write_recent();
+        }
+    }
+
+    /// 최근 목록을 설정 폴더에 쓴다(`dadb-io`). 쓰지 못해도 목록은 이번 실행 동안 그대로다(잃어도 되는 값이다).
+    fn write_recent(&self) {
+        if self.recent_writes == RecentWrites::Refused {
+            return;
+        }
+        let (Some(dir), Some(io)) = (self.config_dir.clone(), self.io.as_ref()) else {
+            return;
+        };
+        let files = self.recent.clone();
+        drop(io.run(move || {
+            let _ = write_recent_files(&dir, &files);
+        }));
+    }
+
     fn fail(&mut self, key: TabKey, text: String, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(key) {
             tab.file_error = Some(text);
@@ -1091,7 +1152,15 @@ impl SqlWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let job = io.run(move || restore_job(&dir));
+        let job = io.run(move || {
+            let restored = restore_job(&dir);
+            let mut recent = read_recent_files(&dir);
+            // 작업 공간을 잡지 못한 앱(다른 창이 쓰는 중)은 목록을 보이기만 하고 쓰지 않는다.
+            if !matches!(restored, Restored::Loaded { .. } | Restored::Empty(_)) {
+                recent.writable = false;
+            }
+            RestoreResult { restored, recent }
+        });
         self.restore = Some(cx.spawn_in(window, async move |this, cx| {
             let outcome = job.await;
             this.update_in(cx, |workspace, window, cx| {
@@ -1119,10 +1188,24 @@ impl SqlWorkspace {
     }
 
     /// 되살리기 일이 끝났다. 한도가 먼저 지났으면 결과를 버린다(잡은 잠금도 함께 놓는다).
-    fn restored(&mut self, outcome: Option<Restored>, window: &mut Window, cx: &mut Context<Self>) {
+    fn restored(
+        &mut self,
+        outcome: Option<RestoreResult>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.persistence != Persistence::Restoring {
             return;
         }
+        let outcome = outcome.map(|RestoreResult { restored, recent }| {
+            self.recent = recent.files;
+            self.recent_writes = if recent.writable {
+                RecentWrites::Allowed
+            } else {
+                RecentWrites::Refused
+            };
+            restored
+        });
         let persistence = match outcome {
             Some(Restored::Loaded { lock, workspace }) => {
                 self.lock = Some(lock);
@@ -2328,6 +2411,29 @@ mod tests {
         assert_eq!(
             notice.as_deref(),
             Some("줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다")
+        );
+    }
+
+    /// 되살릴 때 최근 파일 목록도 읽는다(#81).
+    #[gpui_kit::test]
+    fn restore_reads_recent_files(cx: &mut TestAppContext) {
+        prepare(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut listed = dadb_config::RecentFiles::default();
+        listed.touch(Path::new("a.sql"));
+        listed.touch(Path::new("b.sql"));
+        dadb_config::write_recent_files(dir.path(), &listed).unwrap();
+        let (io, files) = workers();
+        let (_handle, workspace) = open_workspace(cx, dir.path(), &io, &files);
+        settle(cx, &workspace);
+
+        let recent = cx.update(|cx| workspace.read(cx).recent_files().to_vec());
+        assert_eq!(
+            recent,
+            [
+                std::path::PathBuf::from("b.sql"),
+                std::path::PathBuf::from("a.sql")
+            ]
         );
     }
 

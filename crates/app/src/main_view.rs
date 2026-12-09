@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -1005,6 +1005,14 @@ impl MainView {
         if self.files_ready(cx) {
             self.workspace
                 .update(cx, |_, cx| SqlWorkspace::prompt_open(window, cx));
+        }
+    }
+
+    /// `path`를 연다(최근 파일 메뉴, 끌어다 놓기, #81). 이미 열린 파일이면 그 탭을 고른다.
+    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_ready(cx) {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.open(path, window, cx));
         }
     }
 
@@ -2373,6 +2381,7 @@ impl Render for MainView {
             workspace.active_file_error().map(str::to_owned),
             workspace.active_encoding(),
         );
+        let recent = workspace.recent_files().to_vec();
         let (editor, results) = (
             workspace.active_editor().clone(),
             workspace.active_results().clone(),
@@ -2420,6 +2429,7 @@ impl Render for MainView {
                 FileBar {
                     file,
                     encoding,
+                    recent,
                     file_error,
                     tab,
                     connection,
@@ -2458,12 +2468,29 @@ impl Render for MainView {
     }
 }
 
+/// 최근 파일 메뉴 한 줄: 파일 이름과 폴더.
+fn recent_label(path: &Path) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(folder) => format!("{name} — {}", folder.display()),
+        None => name,
+    }
+}
+
 /// 에디터 위 줄에 보일 것.
 struct FileBar {
     /// 고른 탭의 이름(바뀐 파일은 ●).
     file: String,
     /// 파일의 인코딩. UTF-8이면 없다(#81).
     encoding: Option<&'static str>,
+    /// 최근 연 파일. 최근 것부터다(#81).
+    recent: Vec<PathBuf>,
     /// 마지막 열기·저장 실패.
     file_error: Option<String>,
     tab: TabKey,
@@ -2564,6 +2591,7 @@ impl MainView {
             file,
             encoding,
             file_error,
+            recent,
             tab,
             connection:
                 ConnectionChoices {
@@ -2635,6 +2663,7 @@ impl MainView {
                     view.open_sql(&OpenSql, window, cx);
                 },
             )))
+            .child(Self::render_recent_button(recent, cx))
             .child(Button::new("file-save").label("저장").on_click(cx.listener(
                 |view, _, window, cx| {
                     view.save_sql(&SaveSql, window, cx);
@@ -2651,6 +2680,34 @@ impl MainView {
 }
 
 impl MainView {
+    /// 최근 파일 단추(#81). 누르면 최근 연 파일을 최근 것부터 보이고, 고르면 연다. 목록이 비면 꺼 둔다.
+    fn render_recent_button(recent: Vec<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let empty = recent.is_empty();
+        let recent = Rc::new(recent);
+        Button::new("file-recent")
+            .label("최근")
+            .dropdown_caret(true)
+            .disabled(empty)
+            .tooltip(if empty {
+                "최근 연 파일이 없다"
+            } else {
+                "최근 연 파일"
+            })
+            .dropdown_menu(move |menu, _, _| {
+                recent.iter().fold(menu, |menu, path| {
+                    let (path, view) = (path.clone(), view.clone());
+                    menu.item(PopupMenuItem::new(recent_label(&path)).on_click(
+                        move |_, window, cx| {
+                            let path = path.clone();
+                            view.update(cx, |view, cx| view.open_path(path, window, cx))
+                                .ok();
+                        },
+                    ))
+                })
+            })
+    }
+
     /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 둔다.
     fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
         let (mode_label, mode_tip) = match bar.commit {
