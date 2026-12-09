@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use common::{backend_pid, connect, observer, start_postgres, wait_until};
 use dadb_core::{
-    AccessMode, ColumnKey, ColumnMeta, Nullability, QueryError, RelationKind, SqlDialect,
-    completion_keywords, quote_identifier,
+    AccessMode, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationKind, RoutineKind,
+    SqlDialect, TriggerEvent, TriggerTiming, completion_keywords, quote_identifier,
 };
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
@@ -283,4 +284,275 @@ async fn search_path_follows_set_and_skips_missing() {
     let path = names(&conn.search_path().await.unwrap(), |schema| &schema.name);
 
     assert_eq!(path, ["app", "public"]);
+}
+
+fn routine(name: &str, kind: RoutineKind, arguments: &str) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Routine {
+            kind,
+            arguments: arguments.into(),
+        },
+    }
+}
+
+fn sequence(name: &str) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Sequence,
+    }
+}
+
+fn texts(items: &[&str]) -> Box<[Box<str>]> {
+    items.iter().map(|item| (*item).into()).collect()
+}
+
+fn index(name: &str, key: IndexKey, columns: &[&str]) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Index {
+            key,
+            columns: texts(columns),
+        },
+    }
+}
+
+fn constraint(name: &str, kind: ConstraintKind, columns: &[&str]) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Constraint {
+            kind,
+            columns: texts(columns),
+        },
+    }
+}
+
+fn trigger(name: &str, timing: TriggerTiming, events: &[TriggerEvent]) -> ObjectInfo {
+    ObjectInfo {
+        name: Some(name.into()),
+        detail: ObjectDetail::Trigger {
+            timing,
+            events: events.into(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_objects_list_routines_and_sequences() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE FUNCTION app.touch(a integer) RETURNS integer LANGUAGE sql AS 'SELECT a';
+             CREATE FUNCTION app.touch(a text, b integer) RETURNS text LANGUAGE sql AS 'SELECT a';
+             CREATE FUNCTION app.\"한글\"() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+             CREATE AGGREGATE app.total(integer) (SFUNC = int4pl, STYPE = integer);
+             CREATE PROCEDURE app.reset(n integer) LANGUAGE sql AS 'SELECT 1';
+             CREATE SEQUENCE app.seq;
+             CREATE SEQUENCE app.\"a\"\"b\";
+             CREATE TABLE app.t (id serial PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let app = ObjectScope::Schema("app");
+
+    let functions = conn.objects(app, ObjectGroup::Functions).await.unwrap();
+    let procedures = conn.objects(app, ObjectGroup::Procedures).await.unwrap();
+    let sequences = conn.objects(app, ObjectGroup::Sequences).await.unwrap();
+
+    assert_eq!(
+        functions,
+        [
+            routine("total", RoutineKind::Aggregate, "integer"),
+            routine("touch", RoutineKind::Function, "a integer"),
+            routine("touch", RoutineKind::Function, "a text, b integer"),
+            routine("한글", RoutineKind::Function, ""),
+        ]
+    );
+    assert_eq!(
+        procedures,
+        [routine("reset", RoutineKind::Procedure, "IN n integer")]
+    );
+    assert_eq!(
+        sequences,
+        [sequence("a\"b"), sequence("seq"), sequence("t_id_seq")]
+    );
+}
+
+/// 관계 묶음 테스트의 준비: 테이블 둘(외래 키로 잇는다), 뷰, 구체화 뷰.
+const RELATION_SEED: &str = "CREATE SCHEMA app;
+     CREATE TABLE app.parent (a int, b int, PRIMARY KEY (a, b));
+     CREATE TABLE app.child (
+         id int PRIMARY KEY,
+         code text UNIQUE,
+         pa int,
+         pb int,
+         qty int CHECK (qty > 0),
+         CONSTRAINT child_parent_fk FOREIGN KEY (pb, pa) REFERENCES app.parent (b, a),
+         CONSTRAINT child_pa_excl EXCLUDE USING btree (pa WITH =)
+     );
+     CREATE INDEX child_lower_code ON app.child (lower(code));
+     CREATE INDEX child_partial ON app.child (qty) WHERE qty > 10;
+     CREATE INDEX child_multi ON app.child (pa, pb) INCLUDE (qty);
+     CREATE FUNCTION app.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+     CREATE TRIGGER child_before BEFORE INSERT OR UPDATE ON app.child
+         FOR EACH ROW EXECUTE FUNCTION app.noop();
+     CREATE TRIGGER child_after AFTER DELETE OR TRUNCATE ON app.child
+         FOR EACH STATEMENT EXECUTE FUNCTION app.noop();
+     CREATE VIEW app.v AS SELECT id FROM app.child;
+     CREATE TRIGGER v_instead INSTEAD OF INSERT ON app.v
+         FOR EACH ROW EXECUTE FUNCTION app.noop();
+     CREATE MATERIALIZED VIEW app.m AS SELECT id FROM app.child;
+     CREATE UNIQUE INDEX m_id ON app.m (id);";
+
+fn app_relation(relation: &str) -> ObjectScope<'_> {
+    ObjectScope::Relation {
+        schema: "app",
+        relation,
+    }
+}
+
+/// 제약은 적은 열 순서(여러 열 외래 키의 대상 열 포함), 인덱스는 키 열만(식 인덱스는 식, `INCLUDE` 열은 뺀다)이다.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_objects_list_constraints_indexes_and_triggers() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(RELATION_SEED)
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let child = app_relation("child");
+
+    let constraints = conn.objects(child, ObjectGroup::Constraints).await.unwrap();
+    let indexes = conn.objects(child, ObjectGroup::Indexes).await.unwrap();
+    let triggers = conn.objects(child, ObjectGroup::Triggers).await.unwrap();
+
+    assert_eq!(
+        constraints,
+        [
+            constraint("child_code_key", ConstraintKind::Unique, &["code"]),
+            constraint("child_pa_excl", ConstraintKind::Exclusion, &["pa"]),
+            constraint(
+                "child_parent_fk",
+                ConstraintKind::ForeignKey(ForeignTarget {
+                    schema: "app".into(),
+                    relation: "parent".into(),
+                    columns: texts(&["b", "a"]),
+                }),
+                &["pb", "pa"],
+            ),
+            constraint("child_pkey", ConstraintKind::PrimaryKey, &["id"]),
+            constraint("child_qty_check", ConstraintKind::Check, &["qty"]),
+        ]
+    );
+    assert_eq!(
+        indexes,
+        [
+            index("child_code_key", IndexKey::Unique, &["code"]),
+            index("child_lower_code", IndexKey::Plain, &["lower(code)"]),
+            index("child_multi", IndexKey::Plain, &["pa", "pb"]),
+            index("child_pa_excl", IndexKey::Plain, &["pa"]),
+            index("child_partial", IndexKey::Plain, &["qty"]),
+            index("child_pkey", IndexKey::Primary, &["id"]),
+        ]
+    );
+    assert_eq!(
+        triggers,
+        [
+            trigger(
+                "child_after",
+                TriggerTiming::After,
+                &[TriggerEvent::Delete, TriggerEvent::Truncate]
+            ),
+            trigger(
+                "child_before",
+                TriggerTiming::Before,
+                &[TriggerEvent::Insert, TriggerEvent::Update]
+            ),
+        ]
+    );
+}
+
+/// 외래 키가 대상 관계에 만든 내부 트리거는 보이지 않는다. 뷰의 `INSTEAD OF` 트리거와 구체화 뷰의 인덱스가 보인다.
+#[tokio::test(flavor = "multi_thread")]
+async fn internal_triggers_hide_and_views_show_their_objects() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(RELATION_SEED)
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        conn.objects(app_relation("parent"), ObjectGroup::Triggers)
+            .await
+            .unwrap(),
+        []
+    );
+    assert_eq!(
+        conn.objects(app_relation("v"), ObjectGroup::Triggers)
+            .await
+            .unwrap(),
+        [trigger(
+            "v_instead",
+            TriggerTiming::InsteadOf,
+            &[TriggerEvent::Insert]
+        )]
+    );
+    assert_eq!(
+        conn.objects(app_relation("m"), ObjectGroup::Indexes)
+            .await
+            .unwrap(),
+        [index("m_id", IndexKey::Unique, &["id"])]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn object_names_arrive_unquoted_and_missing_places_are_empty() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA \"Mixed Case\";
+             CREATE TABLE \"Mixed Case\".\"한 글\" (id int CONSTRAINT \"pk\"\"x\" PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let table = ObjectScope::Relation {
+        schema: "Mixed Case",
+        relation: "한 글",
+    };
+
+    assert_eq!(
+        conn.objects(table, ObjectGroup::Constraints).await.unwrap(),
+        [constraint("pk\"x", ConstraintKind::PrimaryKey, &["id"])]
+    );
+    assert_eq!(
+        conn.objects(table, ObjectGroup::Indexes).await.unwrap(),
+        [index("pk\"x", IndexKey::Primary, &["id"])]
+    );
+    let missing_schema = ObjectScope::Schema("nope");
+    let missing_relation = ObjectScope::Relation {
+        schema: "public",
+        relation: "nope",
+    };
+    for group in [
+        ObjectGroup::Functions,
+        ObjectGroup::Procedures,
+        ObjectGroup::Sequences,
+    ] {
+        assert_eq!(conn.objects(missing_schema, group).await.unwrap(), []);
+    }
+    for group in [
+        ObjectGroup::Constraints,
+        ObjectGroup::Indexes,
+        ObjectGroup::Triggers,
+    ] {
+        assert_eq!(conn.objects(missing_relation, group).await.unwrap(), []);
+    }
 }

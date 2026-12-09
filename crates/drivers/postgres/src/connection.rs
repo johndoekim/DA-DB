@@ -228,16 +228,16 @@ impl Connection for PgConnection {
         catalog::search_path(&self.client, &self.cancel).await
     }
 
-    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
-        &[]
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
     }
 
     async fn objects(
         &mut self,
-        _scope: ObjectScope<'_>,
-        _group: ObjectGroup,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::objects(&self.client, &self.cancel, scope, group).await
     }
 }
 
