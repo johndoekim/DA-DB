@@ -541,6 +541,31 @@ impl SqlWorkspace {
         key
     }
 
+    /// `text`를 넣은 새 편집 탭을 열고 고른다(#69 객체 패널의 `새 탭에 열기`). 탭은 `connection`을 쓰고, 커서는
+    /// 맨 앞이며, 실행하지 않는다. 빈 탭이 있어도 새로 연다(쓰던 탭을 건드리지 않는다).
+    pub fn new_tab_with_text(
+        &mut self,
+        text: &str,
+        connection: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabKey {
+        if !self.is_settled() {
+            return self.active_key();
+        }
+        let key = self.new_key();
+        let number = next_number(self.tabs.iter().filter_map(|tab| tab.number));
+        let body = self.open_body(key, text, 0, connection, window, cx);
+        let id = self.take_id();
+        let mut tab = new_tab(key, id, Some(number), body, TabFile::default());
+        tab.connection = connection;
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.show(self.tabs.len() - 1, window, cx);
+        self.changed(SaveWhen::Now, cx);
+        key
+    }
+
     /// `key` 탭을 고른다. 아직 에디터가 없으면 만든다. 그 에디터에 포커스를 준다.
     pub fn activate(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_settled() {

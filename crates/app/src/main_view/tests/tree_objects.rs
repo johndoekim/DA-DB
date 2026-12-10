@@ -22,7 +22,7 @@ use crate::main_view::MainView;
 
 /// 기본 가짜 카탈로그에 폴더를 더한 것. 스키마에 함수 폴더, 테이블에 제약·인덱스 폴더가 있다. `public`에는
 /// 함수 `add_one`, `users`에는 인덱스 `users_pkey`와 이름 없는 기본 키 제약이 있다.
-fn object_catalog() -> FakeCatalog {
+pub(super) fn object_catalog() -> FakeCatalog {
     let mut catalog = FakeCatalog::default();
     catalog
         .groups
@@ -196,10 +196,10 @@ fn unnamed_constraint_has_nothing_to_insert(cx: &mut TestAppContext) {
     assert_eq!(wait_row(cx, handle, primary), "기본 키 (id)");
     assert!(!exists(cx, handle, ("tree-detail", primary as usize)));
 
-    // 이름 복사는 꺼진 채로 보인다. 꺼졌는지는 눌러도 클립보드가 그대로인 것으로 본다.
+    // 이름 복사는 꺼진 채로 보인다. 꺼졌는지는 눌러도 클립보드가 그대로인 것으로 본다. DDL 보기는 있다(#69).
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", primary as usize)),
-        ["이름 복사"]
+        ["이름 복사", "DDL 보기"]
     );
     cx.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
     double_click_node(cx, handle, primary);
@@ -231,8 +231,8 @@ fn refresh_reloads_open_folders(cx: &mut TestAppContext) {
     menu_item(cx, handle, ("tree-node", functions as usize), 0);
     settle(cx, |_| calls(&state, "objects:public:Functions") == 2);
 
-    // 관계 메뉴: 이름 복사, SELECT 넣기, 새로고침
-    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    // 관계 메뉴: 이름 복사, SELECT 넣기, 정보 보기, DDL 보기, 새로고침
+    menu_item(cx, handle, ("tree-node", users as usize), 4);
     settle(cx, |_| {
         calls(&state, "columns:public.users") == 2
             && calls(&state, "objects:public.users:Indexes") == 2

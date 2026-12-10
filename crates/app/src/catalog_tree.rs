@@ -12,11 +12,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dadb_core::{
-    ColumnKey, GroupParent, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, QueryError,
-    RelationKind,
+    ColumnKey, GroupLevel, GroupParent, NameScope, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, QueryError, RelationKind,
 };
 
-use crate::catalog_session::{CatalogEvent, LoadId, LoadTarget, Loaded};
+use crate::catalog_session::{CatalogEvent, InspectTarget, LoadId, LoadTarget, Loaded};
 use crate::query_state::query_error_text;
 
 /// 노드 하나의 번호. 노드가 사라져도 다시 쓰지 않는다. 새로고침 뒤에도 이름이 남은 노드는 같은 번호다.
@@ -57,16 +57,42 @@ pub enum Naming {
     Unnamed,
 }
 
-/// 부모마다의 객체 묶음(폴더)과 그 순서. 트리 연결을 맺을 때 드라이버에게 읽는다
-/// (`Connection::object_groups`). 기본값은 어느 부모에도 묶음이 없다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GroupTable([&'static [ObjectGroup]; 6]);
+/// 부모마다의 객체 묶음(폴더)과 그 순서, 묶음마다 이름의 범위(#69). 트리 연결을 맺을 때 드라이버에게 읽는다
+/// (`Connection::object_groups`, `Connection::name_scope`). 기본값은 어느 부모에도 묶음이 없고, 이름의 범위는 묶음이
+/// 사는 높이다(스키마 묶음은 스키마, 관계 묶음은 관계).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupTable {
+    groups: [&'static [ObjectGroup]; 6],
+    scopes: [NameScope; 6],
+}
+
+/// 묶음 여섯 가지. [`GroupTable`]의 이름 범위 자리 순서다.
+const ALL_GROUPS: [ObjectGroup; 6] = [
+    ObjectGroup::Functions,
+    ObjectGroup::Procedures,
+    ObjectGroup::Sequences,
+    ObjectGroup::Constraints,
+    ObjectGroup::Indexes,
+    ObjectGroup::Triggers,
+];
+
+impl Default for GroupTable {
+    fn default() -> Self {
+        Self {
+            groups: [&[]; 6],
+            scopes: ALL_GROUPS.map(|group| match group.level() {
+                GroupLevel::Schema => NameScope::Schema,
+                GroupLevel::Relation => NameScope::Relation,
+            }),
+        }
+    }
+}
 
 impl GroupTable {
-    /// 부모 여섯 가지(스키마와 관계 종류 다섯)의 묶음을 `groups`로 읽는다.
+    /// 부모 여섯 가지(스키마와 관계 종류 다섯)의 묶음을 `groups`로 읽는다. 이름의 범위는 기본값이다.
     pub fn read(groups: impl Fn(GroupParent) -> &'static [ObjectGroup]) -> Self {
-        Self(
-            [
+        Self {
+            groups: [
                 GroupParent::Schema,
                 GroupParent::Relation(RelationKind::Table),
                 GroupParent::Relation(RelationKind::PartitionedTable),
@@ -75,7 +101,30 @@ impl GroupTable {
                 GroupParent::Relation(RelationKind::ForeignTable),
             ]
             .map(groups),
-        )
+            ..Self::default()
+        }
+    }
+
+    /// 묶음마다의 이름 범위를 `scope`로 읽어 넣는다.
+    #[must_use]
+    pub fn with_scopes(self, scope: impl Fn(ObjectGroup) -> NameScope) -> Self {
+        Self {
+            scopes: ALL_GROUPS.map(scope),
+            ..self
+        }
+    }
+
+    /// 그 묶음의 이름이 스키마 안의 이름인지 관계 안의 이름인지.
+    pub fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        let at = match group {
+            ObjectGroup::Functions => 0,
+            ObjectGroup::Procedures => 1,
+            ObjectGroup::Sequences => 2,
+            ObjectGroup::Constraints => 3,
+            ObjectGroup::Indexes => 4,
+            ObjectGroup::Triggers => 5,
+        };
+        self.scopes[at]
     }
 
     pub fn groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
@@ -87,7 +136,7 @@ impl GroupTable {
             GroupParent::Relation(RelationKind::MaterializedView) => 4,
             GroupParent::Relation(RelationKind::ForeignTable) => 5,
         };
-        self.0[at]
+        self.groups[at]
     }
 }
 
@@ -184,6 +233,25 @@ impl CatalogTree {
         self.groups = groups;
     }
 
+    /// 그 묶음의 이름 범위(묶음 표에서 읽은 것).
+    pub fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        self.groups.name_scope(group)
+    }
+
+    /// 트리 자리에 붙지 않는 요청(객체 패널, #69)의 번호. 트리의 요청과 같은 차례로 늘기만 한다(트리 작업이
+    /// 기대는 불변식).
+    pub fn issue_load(&mut self) -> LoadId {
+        let id = LoadId(self.next_load);
+        self.next_load += 1;
+        id
+    }
+
+    /// 트리 자리에 붙지 않는 요청이 실패했다. 연결이 끊긴 에러면 트리 연결이 끊긴 것으로 둔다([`Self::apply`]의
+    /// 실패와 같다).
+    pub fn note_failure(&mut self, err: &QueryError) {
+        self.lose(err);
+    }
+
     /// 서버가 스키마 없이 쓴 이름을 찾는 스키마. 찾는 순서다. 읽기 전이나 읽지 못했으면 비어 있다.
     pub fn search_path(&self) -> &[Box<str>] {
         &self.search_path
@@ -262,6 +330,48 @@ impl CatalogTree {
                 }
             }
             NodeKind::Column { .. } | NodeKind::Object { .. } => None,
+        }
+    }
+
+    /// 노드를 객체 패널(#69)에 열 대상과, 관계면 그 관계 종류의 묶음(패널의 탭). 관계와 객체가 아니면 `None`이다.
+    /// 이름이 없는 객체(SQLite 제약)는 이름이 빈 글인 대상이다.
+    pub fn inspect_target(&self, id: NodeId) -> Option<(InspectTarget, &'static [ObjectGroup])> {
+        let slot = self.slot(id);
+        match &slot.node.kind {
+            NodeKind::Relation(kind) => {
+                let Parent::Node(schema) = slot.parent else {
+                    return None;
+                };
+                let target = InspectTarget::Relation {
+                    schema: Arc::from(&*self.node(schema).name),
+                    name: Arc::from(&*slot.node.name),
+                    kind: *kind,
+                };
+                Some((target, self.groups.groups(GroupParent::Relation(*kind))))
+            }
+            NodeKind::Object { detail, .. } => {
+                let Some(LoadTarget::Objects {
+                    schema,
+                    relation,
+                    group,
+                }) = self.target(slot.parent)
+                else {
+                    return None;
+                };
+                let arguments = match &**detail {
+                    ObjectDetail::Routine { arguments, .. } => Some(Arc::from(&**arguments)),
+                    _ => None,
+                };
+                let target = InspectTarget::Object {
+                    schema,
+                    relation,
+                    group,
+                    name: Arc::from(&*slot.node.name),
+                    arguments,
+                };
+                Some((target, &[]))
+            }
+            NodeKind::Schema | NodeKind::Column { .. } | NodeKind::Group(_) => None,
         }
     }
 
@@ -502,8 +612,9 @@ impl CatalogTree {
                     .collect()
             }
             Loaded::Objects(objects) => objects.into_iter().map(object_node).collect(),
-            // 노드 자리의 조회는 `search_path`를 돌려주지 않는다. 그런 응답이 오면 자식을 건드리지 않는다.
-            Loaded::SearchPath(_) => return,
+            // 노드 자리의 조회는 `search_path`와 객체 패널의 결과를 돌려주지 않는다. 그런 응답이 오면 자식을
+            // 건드리지 않는다.
+            Loaded::SearchPath(_) | Loaded::Ddl(_) | Loaded::Details(_) => return,
         };
         let old = std::mem::take(&mut self.branch_mut(parent).children);
         let matched: Vec<Option<NodeId>> = {
@@ -674,13 +785,13 @@ fn object_node(object: ObjectInfo) -> Node {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ColumnKey, ColumnMeta, ConstraintKind, GroupParent, IndexKey, Nullability, ObjectDetail,
-        ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-        ServerError,
+        ColumnKey, ColumnMeta, ConstraintKind, GroupParent, IndexKey, NameScope, Nullability,
+        ObjectDetail, ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind,
+        SchemaInfo, ServerError,
     };
 
-    use super::{CatalogTree, GroupTable, LoadState, Naming, NodeId, NodeKind, Parent};
-    use crate::catalog_session::{CatalogEvent, LoadId, LoadTarget, Loaded};
+    use super::{ALL_GROUPS, CatalogTree, GroupTable, LoadState, Naming, NodeId, NodeKind, Parent};
+    use crate::catalog_session::{CatalogEvent, InspectTarget, LoadId, LoadTarget, Loaded};
     use crate::query_state::query_error_text;
 
     fn schemas(names: &[&str]) -> Loaded {
@@ -1348,6 +1459,151 @@ mod tests {
             assert_eq!(table.groups(parent).len(), at, "{parent:?}");
         }
         assert_eq!(GroupTable::default().groups(GroupParent::Schema), []);
+    }
+
+    /// 이름 범위(#69)는 읽기 전에는 묶음이 사는 높이고, 읽으면 묶음마다 제 값이다.
+    #[test]
+    fn group_table_reads_name_scopes() {
+        let levels = GroupTable::default();
+        for group in ALL_GROUPS {
+            let expected = match group {
+                ObjectGroup::Functions | ObjectGroup::Procedures | ObjectGroup::Sequences => {
+                    NameScope::Schema
+                }
+                ObjectGroup::Constraints | ObjectGroup::Indexes | ObjectGroup::Triggers => {
+                    NameScope::Relation
+                }
+            };
+            assert_eq!(levels.name_scope(group), expected, "{group:?}");
+        }
+        // 묶음마다 다른 값을 주어, 묶음마다 제 자리를 읽는지 본다(PostgreSQL 인덱스, MySQL 트리거처럼 높이와
+        // 다른 범위도 있다).
+        let flipped = table_groups().with_scopes(|group| match levels.name_scope(group) {
+            NameScope::Schema => NameScope::Relation,
+            NameScope::Relation => NameScope::Schema,
+        });
+        for group in ALL_GROUPS {
+            assert_ne!(
+                flipped.name_scope(group),
+                levels.name_scope(group),
+                "{group:?}"
+            );
+        }
+        assert_eq!(
+            flipped.groups(GroupParent::Schema),
+            table_groups().groups(GroupParent::Schema),
+            "묶음 표는 그대로다"
+        );
+    }
+
+    /// 객체 패널의 요청(#69)은 트리의 요청과 같은 차례로 늘기만 하는 번호를 받는다. 트리는 그 결과를 제 것으로
+    /// 보지 않는다.
+    #[test]
+    fn panel_loads_share_increasing_numbers() {
+        let (mut tree, public) = loaded_public(&["orders"]);
+        let orders = child(&tree, Parent::Node(public), "orders");
+
+        let panel = tree.issue_load();
+        let (load, _) = tree.request(Parent::Node(orders)).unwrap();
+        let next = tree.issue_load();
+
+        assert!(panel < load && load < next, "{panel:?} {load:?} {next:?}");
+        tree.apply(ok(panel, columns(&["id"])));
+        assert_eq!(
+            *tree.state(Parent::Node(orders)),
+            LoadState::Loading(load),
+            "패널 번호의 결과는 트리 자리에 붙지 않는다"
+        );
+    }
+
+    /// 패널 요청이 연결 끊김으로 실패하면 트리도 끊긴 것으로 둔다. 다른 실패는 트리에 남기지 않는다.
+    #[test]
+    fn panel_failure_marks_lost_connection() {
+        let (mut tree, _) = loaded_public(&["orders"]);
+
+        tree.note_failure(&denied());
+        assert_eq!(tree.lost(), None);
+
+        tree.note_failure(&QueryError::ConnectionLost("server closed".into()));
+        assert_eq!(tree.lost(), Some("server closed"));
+        let audit = child(&tree, Parent::Root, "audit");
+        assert_eq!(
+            tree.request(Parent::Node(audit)),
+            None,
+            "끊긴 뒤에는 보내지 않는다"
+        );
+    }
+
+    /// 객체 패널에 열 대상(#69): 관계는 그 종류의 묶음과 함께, 객체는 자리와 함수 인자와 함께다. 스키마, 열,
+    /// 폴더는 열지 않는다.
+    #[test]
+    fn inspect_target_of_relations_and_objects() {
+        let (mut tree, public) = grouped_public();
+        let (orders, totals) = (
+            child(&tree, Parent::Node(public), "orders"),
+            child(&tree, Parent::Node(public), "totals"),
+        );
+        load(&mut tree, orders, columns(&["id"]));
+        let functions = tree.children(Parent::Node(public))[0];
+        load(
+            &mut tree,
+            functions,
+            Loaded::Objects(vec![function("touch", "integer")]),
+        );
+        let constraints = tree.children(Parent::Node(orders))[1];
+        load(
+            &mut tree,
+            constraints,
+            Loaded::Objects(vec![unnamed(ConstraintKind::Check, &[])]),
+        );
+        let touch = tree.children(Parent::Node(functions))[0];
+        let check = tree.children(Parent::Node(constraints))[0];
+
+        assert_eq!(
+            tree.inspect_target(orders),
+            Some((
+                InspectTarget::Relation {
+                    schema: "public".into(),
+                    name: "orders".into(),
+                    kind: RelationKind::Table,
+                },
+                &[ObjectGroup::Constraints, ObjectGroup::Indexes][..]
+            ))
+        );
+        assert_eq!(
+            tree.inspect_target(totals).map(|(_, groups)| groups),
+            Some(&[][..])
+        );
+        assert_eq!(
+            tree.inspect_target(touch),
+            Some((
+                InspectTarget::Object {
+                    schema: "public".into(),
+                    relation: None,
+                    group: ObjectGroup::Functions,
+                    name: "touch".into(),
+                    arguments: Some("integer".into()),
+                },
+                &[][..]
+            ))
+        );
+        assert_eq!(
+            tree.inspect_target(check),
+            Some((
+                InspectTarget::Object {
+                    schema: "public".into(),
+                    relation: Some("orders".into()),
+                    group: ObjectGroup::Constraints,
+                    name: "".into(),
+                    arguments: None,
+                },
+                &[][..]
+            ))
+        );
+        let id = tree.children(Parent::Node(orders))[0];
+        for node in [public, functions, id] {
+            assert_eq!(tree.inspect_target(node), None, "{node:?}");
+        }
     }
 
     fn search_path(names: &[&str]) -> Loaded {

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnMeta, Connection, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    SchemaInfo, Tunnel,
+    ColumnMeta, Connection, Ddl, DdlTarget, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, Tunnel,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -49,6 +49,67 @@ pub enum LoadTarget {
         relation: Option<Arc<str>>,
         group: ObjectGroup,
     },
+    /// 관계나 객체 하나의 DDL(객체 패널, #69)
+    Ddl(InspectTarget),
+    /// 관계 정보와 그 관계 종류의 묶음마다 객체 목록(객체 패널, #69)
+    Details {
+        schema: Arc<str>,
+        relation: Arc<str>,
+        groups: &'static [ObjectGroup],
+    },
+}
+
+/// 객체 패널이 보이는 대상(#69). 트리 노드에서 만든다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectTarget {
+    Relation {
+        schema: Arc<str>,
+        name: Arc<str>,
+        kind: RelationKind,
+    },
+    /// 스키마(`relation`이 `None`)나 관계 아래의 객체. 이름이 없는 객체(SQLite 제약)는 이름이 빈 글이다.
+    Object {
+        schema: Arc<str>,
+        relation: Option<Arc<str>>,
+        group: ObjectGroup,
+        name: Arc<str>,
+        /// 함수·프로시저의 인자 표기. 같은 이름으로 겹쳐 정의한 함수를 가른다.
+        arguments: Option<Arc<str>>,
+    },
+}
+
+impl InspectTarget {
+    pub fn ddl_target(&self) -> DdlTarget<'_> {
+        match self {
+            Self::Relation { schema, name, kind } => DdlTarget::Relation {
+                schema,
+                name,
+                kind: *kind,
+            },
+            Self::Object {
+                schema,
+                relation,
+                group,
+                name,
+                arguments,
+            } => DdlTarget::Object {
+                scope: match relation {
+                    Some(relation) => ObjectScope::Relation { schema, relation },
+                    None => ObjectScope::Schema(schema),
+                },
+                group: *group,
+                name,
+                arguments: arguments.as_deref(),
+            },
+        }
+    }
+}
+
+/// 관계 정보와 묶음마다의 객체 목록. 관계가 없으면(지워졌다) `details`가 `None`이다.
+#[derive(Debug)]
+pub struct DetailsLoaded {
+    pub details: Option<RelationDetails>,
+    pub objects: Vec<(ObjectGroup, Vec<ObjectInfo>)>,
 }
 
 /// 불러온 것.
@@ -60,6 +121,8 @@ pub enum Loaded {
     /// 서버가 이름을 찾는 스키마(`search_path`). 찾는 순서다.
     SearchPath(Vec<SchemaInfo>),
     Objects(Vec<ObjectInfo>),
+    Ddl(Ddl),
+    Details(Box<DetailsLoaded>),
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -135,7 +198,8 @@ pub(crate) fn start(
     cancel_wait: Duration,
     tunnel: Option<Arc<dyn Tunnel>>,
 ) -> (CatalogSession, UnboundedReceiver<CatalogEvent>) {
-    let groups = GroupTable::read(|parent| connection.object_groups(parent));
+    let groups = GroupTable::read(|parent| connection.object_groups(parent))
+        .with_scopes(|group| connection.name_scope(group));
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -251,6 +315,26 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             };
             connection.objects(scope, *group).await.map(Loaded::Objects)
         }
+        LoadTarget::Ddl(target) => connection.ddl(target.ddl_target()).await.map(Loaded::Ddl),
+        LoadTarget::Details {
+            schema,
+            relation,
+            groups,
+        } => {
+            let details = connection.relation_details(schema, relation).await?;
+            let mut objects = Vec::with_capacity(groups.len());
+            // 관계가 없으면 묶음을 읽지 않는다.
+            if details.is_some() {
+                for group in *groups {
+                    let scope = ObjectScope::Relation { schema, relation };
+                    objects.push((*group, connection.objects(scope, *group).await?));
+                }
+            }
+            Ok(Loaded::Details(Box::new(DetailsLoaded {
+                details,
+                objects,
+            })))
+        }
     }
 }
 
@@ -261,13 +345,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, Driver, GroupParent, NetworkTarget, ObjectDetail,
-        ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError, RelationKind, Route, Target,
-        TlsMode,
+        AccessMode, ConnectionConfig, Ddl, DdlTarget, Driver, GroupParent, NameScope,
+        NetworkTarget, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError,
+        RelationDetails, RelationKind, Route, Target, TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{CatalogEvent, CatalogSession, LoadId, LoadTarget, Loaded, start};
+    use super::{CatalogEvent, CatalogSession, InspectTarget, LoadId, LoadTarget, Loaded, start};
     use crate::fake_driver::{FakeDriver, FakeState};
 
     fn config() -> ConnectionConfig {
@@ -506,6 +590,122 @@ mod tests {
         assert_eq!(
             calls(&state),
             ["objects:public.users:Indexes", "objects:public:Functions"]
+        );
+    }
+
+    /// 객체 패널 요청의 가짜 카탈로그: `public.users`의 DDL과 정보, 인덱스 하나, 스키마 안의 이름인 인덱스.
+    /// 넣은 관계 정보를 돌려준다.
+    fn inspect_catalog(state: &FakeState) -> RelationDetails {
+        let details = RelationDetails {
+            columns: Vec::new(),
+            estimated_rows: Some(3),
+            sizes: None,
+            storage: None,
+            comment: None,
+        };
+        let mut catalog = state.catalog.lock().unwrap();
+        catalog.set_ddl(
+            DdlTarget::Relation {
+                schema: "public",
+                name: "users",
+                kind: RelationKind::Table,
+            },
+            Ddl::Text("CREATE TABLE public.users ();".into()),
+        );
+        catalog
+            .details
+            .insert(("public".into(), "users".into()), details.clone());
+        catalog
+            .name_scopes
+            .insert(ObjectGroup::Indexes, NameScope::Schema);
+        catalog.set_objects(
+            ObjectScope::Relation {
+                schema: "public",
+                relation: "users",
+            },
+            ObjectGroup::Indexes,
+            vec![ObjectInfo {
+                name: Some("users_pkey".into()),
+                detail: ObjectDetail::Sequence,
+            }],
+        );
+        details
+    }
+
+    /// 객체 패널 요청(#69): DDL, 관계 정보와 그 묶음의 객체. 없는 관계는 묶음을 읽지 않는다. 이름 범위는 묶음
+    /// 표와 함께 연결을 맺을 때 읽는다.
+    #[tokio::test]
+    async fn loads_ddl_details_and_name_scopes() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let details = inspect_catalog(&state);
+        let connection = driver.connect(&config()).await.unwrap();
+        let (session, mut events) = start(connection, Duration::from_secs(5), None);
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Indexes),
+            NameScope::Schema
+        );
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Triggers),
+            NameScope::Relation
+        );
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Functions),
+            NameScope::Schema
+        );
+
+        let handle = session.handle();
+        handle.load(
+            LoadId(1),
+            LoadTarget::Ddl(InspectTarget::Relation {
+                schema: "public".into(),
+                name: "users".into(),
+                kind: RelationKind::Table,
+            }),
+        );
+        let groups: &'static [ObjectGroup] = &[ObjectGroup::Constraints, ObjectGroup::Indexes];
+        for (id, relation) in [(2, "users"), (3, "nope")] {
+            handle.load(
+                LoadId(id),
+                LoadTarget::Details {
+                    schema: "public".into(),
+                    relation: relation.into(),
+                    groups,
+                },
+            );
+        }
+
+        let Ok(Loaded::Ddl(ddl)) = next(&mut events).await.result else {
+            panic!("DDL 결과여야 한다");
+        };
+        assert_eq!(ddl, Ddl::Text("CREATE TABLE public.users ();".into()));
+        let Ok(Loaded::Details(found)) = next(&mut events).await.result else {
+            panic!("관계 정보 결과여야 한다");
+        };
+        assert_eq!(found.details, Some(details));
+        let counts: Vec<(ObjectGroup, usize)> = found
+            .objects
+            .iter()
+            .map(|(group, objects)| (*group, objects.len()))
+            .collect();
+        assert_eq!(
+            counts,
+            [(ObjectGroup::Constraints, 0), (ObjectGroup::Indexes, 1)]
+        );
+        let Ok(Loaded::Details(missing)) = next(&mut events).await.result else {
+            panic!("관계 정보 결과여야 한다");
+        };
+        assert_eq!(missing.details, None);
+        assert_eq!(missing.objects.len(), 0);
+        assert_eq!(
+            calls(&state),
+            [
+                "ddl:public.users",
+                "details:public.users",
+                "objects:public.users:Constraints",
+                "objects:public.users:Indexes",
+                "details:public.nope",
+            ]
         );
     }
 }
