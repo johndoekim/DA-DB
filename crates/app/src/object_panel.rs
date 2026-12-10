@@ -1,4 +1,4 @@
-//! 객체 패널(#69): 트리에서 연 관계·객체의 정보와 DDL. 작업 영역 오른쪽의 세 번째 칸이다.
+//! 객체 패널(#69): 트리에서 연 관계·객체의 정보와 DDL. 작업 영역 오른쪽에 붙는 `work-split`의 둘째 칸이다.
 //!
 //! 패널은 트리에서 일부러 연 객체 하나를 보이고 트리 선택을 따라 바뀌지 않는다. 조회는 그 연결의 트리 작업에 보낸다
 //! ([`CatalogModel::inspect`]). 관계는 `열`·묶음(그 DB의 묶음 표)·`DDL` 탭이고, 탭을 처음 볼 때 불러온다. 다른
@@ -79,6 +79,7 @@ pub struct InspectRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectPanelEvent {
     /// DDL을 새 편집 탭에 연다. 그 객체의 연결이 열려 있으면 그 연결을 쓴다. 실행하지 않는다.
+    /// `text`는 새 탭이 가질 사본이다. 탭은 고쳐 쓰는 글이라 패널의 글을 나눠 들 수 없어, 누를 때마다 한 번 복사한다.
     OpenInTab {
         text: String,
         live: LiveKey,

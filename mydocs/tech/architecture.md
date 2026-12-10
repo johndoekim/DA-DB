@@ -479,7 +479,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 #69에서 정했다. 정한 이유와 검토한 안은 [Task #69 수행계획서](../plans/task_69.md) 3절에 있다. 트리에서 고른 관계·객체의 DDL과 관계의 열·제약·인덱스·트리거·크기를 작업 영역 오른쪽의 객체 패널에 보인다. 글을 복사하거나 새 편집 탭에 열 뿐이고 실행하지 않는다.
 
-**DDL을 얻는 곳**: DB의 DDL 기능을 쓰고, 없으면 드라이버가 카탈로그로 짓는다. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다(core `Ddl::from_statements`). 그래서 새 탭에 열면 에디터의 문장 나누기(#22)가 그대로 나눈다. 조회는 모두 트리 연결에서 한다.
+**DDL을 얻는 곳**: DB의 DDL 기능을 쓰고, 없으면 드라이버가 카탈로그로 짓는다. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다(core `Ddl::from_statements`. 문장이 줄 주석으로 끝나면 `;`를 다음 줄에 붙여 주석에 묻히지 않게 한다). 그래서 새 탭에 열면 에디터의 문장 나누기(#22)가 그대로 나눈다. 조회는 모두 트리 연결에서 한다.
 
 | 대상 | PostgreSQL | MySQL·MariaDB | SQLite |
 |---|---|---|---|
@@ -491,10 +491,10 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | 제약 | `ALTER TABLE … ADD CONSTRAINT` + `pg_get_constraintdef` | 인덱스와 같다(줄이 없는 MariaDB 열 검사 제약은 테이블 정의의 일부) | 테이블 정의의 일부 |
 | 트리거 | `pg_get_triggerdef` | `SHOW CREATE TRIGGER` | `sqlite_schema`의 글 |
 
-- **PostgreSQL 테이블**(`drivers/postgres/src/ddl.rs`): `CREATE [UNLOGGED | FOREIGN] TABLE`에 열(`format_type`, 기본과 다른 `COLLATE`, identity, 생성 열, `DEFAULT`, `NOT NULL`. 물려받기만 한 열은 뺀다)과 테이블 제약(기본 키, 고유, 배제, 검사, 외래 키 순. `NOT VALID`는 뒤의 `ALTER TABLE`), `INHERITS`, `PARTITION BY`, 기본이 아닌 `USING`, `WITH (저장 옵션)`, 외부 테이블의 `SERVER`·`OPTIONS`를 쓴다. 그 뒤에 주석, 파티션(`pg_partition_tree`의 깊이 순과 경계), 제약이 만들지 않은 인덱스, 내부가 아닌 트리거를 붙인다. 파티션 테이블의 인덱스는 `pg_get_indexdef`가 쓰는 `ON ONLY`를 `ON`으로 바꾼다. 그대로 실행하면 파티션에 인덱스가 생기지 않는다.
+- **PostgreSQL 테이블**(`drivers/postgres/src/ddl.rs`): `CREATE [UNLOGGED | FOREIGN] TABLE`에 열(`format_type`, 기본과 다른 `COLLATE`, identity(기본과 다른 시퀀스 값과 이름은 괄호 안 `START WITH`·`SEQUENCE NAME` 등), 생성 열, `DEFAULT`, `NOT NULL`. 물려받기만 한 열은 뺀다)과 테이블 제약(기본 키, 고유, 배제, 검사, 외래 키 순. `NOT VALID`는 뒤의 `ALTER TABLE`), `INHERITS`, `PARTITION BY`, 기본이 아닌 `USING`, `WITH (저장 옵션)`, 외부 테이블의 `SERVER`·`OPTIONS`를 쓴다. 그 뒤에 주석, 파티션(`pg_partition_tree`의 깊이 순과 경계, 파티션마다 `UNLOGGED`·기본이 아닌 `USING`·`WITH`), 제약이 만들지 않은 인덱스, 내부가 아닌 트리거를 붙인다. 파티션 테이블의 인덱스는 `pg_get_indexdef`가 쓰는 `ON ONLY`를 `ON`으로 바꾼다. 그대로 실행하면 파티션에 인덱스가 생기지 않는다.
   - 서버 함수가 쓰는 이름(외래 키 대상, 뷰 본문, 타입, 식)은 트리 연결의 `search_path`에서 보이면 스키마가 없다(psql `\d+`와 같다). 드라이버가 짓는 이름(테이블, 인덱스, 시퀀스, 주석 대상)은 늘 스키마가 붙는다.
   - 카탈로그와 `pg_get_*def`는 권한 없이 읽혀 권한 없음은 나지 않는다.
-- **MySQL·MariaDB**(`drivers/mysql/src/ddl.rs`): 있는지는 `information_schema`에서 이름을 바이트로 견줘 먼저 본다(대소문자만 다른 테이블을 가른다). 앞의 `DEFINER=…`는 뺀다(다른 서버나 사용자에게 옮겨 실행할 때 걸린다). 인덱스·제약의 줄 찾기는 순수 함수다. 서버의 권한 에러는 권한 없음, 없음 에러는 없음이다.
+- **MySQL·MariaDB**(`drivers/mysql/src/ddl.rs`): 있는지는 `information_schema`에서 이름을 바이트로 견줘 먼저 본다(대소문자만 다른 테이블을 가른다). 앞의 `DEFINER=…`는 뺀다(다른 서버나 사용자에게 옮겨 실행할 때 걸린다). 인덱스·제약의 줄 찾기는 순수 함수다(백틱 이름과, `ANSI_QUOTES`일 때의 큰따옴표 이름을 모두 읽는다). 서버의 권한 에러는 권한 없음, 없음 에러는 없음이다.
 - **MySQL·MariaDB와 SQLite의 이름**: DDL에 스키마를 붙이지 않는다(`mysqldump`, SQLite `.schema`와 같다). 지금 DB(붙인 SQLite DB는 `main`)에서 실행하는 글이다.
 - **넣지 않는 것**: 소유자, 권한(`GRANT`), 행 보안 정책, 규칙, 확장 통계, 발행. PostgreSQL은 더해 테이블스페이스, 파티션에만 있는 인덱스·제약·트리거, `serial` 열의 시퀀스(시퀀스 DDL로 본다), 18의 NOT NULL 제약 이름, 꺼 둔 트리거, `REPLICA IDENTITY`, `CLUSTER ON`. 패널의 `DDL` 탭에 `소유자·권한·정책은 넣지 않는다`를 한 줄로 알린다.
 - **되돌려 확인**: 드라이버 통합 테스트는 DDL을 읽고 지운 뒤 그 글을 실행해, 다시 읽은 DDL과 트리(열, 묶음의 객체)를 처음과 견준다. PostgreSQL은 서버 함수로 적은 스키마 목록(열 속성, 저장 옵션, 파티션 경계, 인덱스 정의, 시퀀스 값, 주석)까지 견준다.

@@ -4,6 +4,9 @@
 //! 이름은 DB가 준 원래 이름이다. 따옴표를 붙이지 않는다. SQL에 넣을 때는
 //! [`quote_identifier`](crate::quote_identifier)가 붙인다.
 
+use crate::SqlDialect;
+use crate::sql_check::lexer::{TokenKind, lex};
+
 /// 스키마 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaInfo {
@@ -311,22 +314,40 @@ pub enum Ddl {
 }
 
 impl Ddl {
-    /// 문장들로 DDL 글을 만든다. 문장마다 끝의 공백을 지우고 `;`로 끝내며(이미 있으면 그대로), 문장 사이에 빈 줄
-    /// 하나를 둔다. 에디터의 문장 나누기(#22)가 그대로 나눈다.
+    /// 문장들로 DDL 글을 만든다. 문장마다 끝의 공백을 지우고 `;`로 끝내며(마지막 토큰이 이미 `;`면 그대로), 문장
+    /// 사이에 빈 줄 하나를 둔다. 에디터의 문장 나누기(#22)가 그대로 나눈다.
+    ///
+    /// 끝에 주석이 있으면 `;`를 다음 줄에 둔다. DB에 저장된 글(SQLite 뷰·인덱스 등)은 줄 주석으로 끝날 수 있고, 그
+    /// 뒤에 붙인 `;`는 주석 안에 들어 다음 문장과 합쳐진다. 그래서 `dialect`로 토큰을 나눠 본다.
     #[must_use]
-    pub fn from_statements<S: AsRef<str>>(statements: impl IntoIterator<Item = S>) -> Self {
+    pub fn from_statements<S: AsRef<str>>(
+        dialect: SqlDialect,
+        statements: impl IntoIterator<Item = S>,
+    ) -> Self {
         let statements: Vec<String> = statements
             .into_iter()
-            .map(|statement| {
-                let statement = statement.as_ref().trim_end();
-                if statement.ends_with(';') {
-                    statement.to_owned()
-                } else {
-                    format!("{statement};")
-                }
-            })
+            .map(|statement| ended_statement(statement.as_ref().trim_end(), dialect))
             .collect();
         Self::Text(statements.join("\n\n"))
+    }
+}
+
+/// `statement`를 `;`로 끝낸 글. 마지막 토큰 뒤에 주석이 있으면 줄을 바꿔 붙인다.
+fn ended_statement(statement: &str, dialect: SqlDialect) -> String {
+    let lexed = lex(statement, dialect);
+    let last = lexed.tokens.last();
+    if last.is_some_and(|token| token.kind == TokenKind::Semicolon) {
+        return statement.to_owned();
+    }
+    let end = last.map_or(0, |token| token.span.end);
+    if lexed
+        .comments
+        .last()
+        .is_some_and(|comment| comment.start >= end)
+    {
+        format!("{statement}\n;")
+    } else {
+        format!("{statement};")
     }
 }
 
@@ -432,16 +453,20 @@ mod tests {
         ConstraintKind, Ddl, ForeignTarget, GroupLevel, IndexKey, ObjectDetail, ObjectGroup,
         ObjectInfo, RoutineKind, TriggerEvent, TriggerTiming, sort_objects,
     };
+    use crate::SqlDialect;
 
     /// 문장마다 끝의 공백을 지우고 `;`로 끝낸다(이미 있으면 그대로). 문장 사이는 빈 줄 하나다.
     #[test]
     fn ddl_text_ends_statements_and_separates_them() {
         assert_eq!(
-            Ddl::from_statements([
-                "CREATE FUNCTION f()\nAS $$x$$\n",
-                "CREATE TABLE t (a int);",
-                "  CREATE TRIGGER tg BEFORE INSERT ON t BEGIN SELECT 1; END  ",
-            ]),
+            Ddl::from_statements(
+                SqlDialect::Postgres,
+                [
+                    "CREATE FUNCTION f()\nAS $$x$$\n",
+                    "CREATE TABLE t (a int);",
+                    "  CREATE TRIGGER tg BEFORE INSERT ON t BEGIN SELECT 1; END  ",
+                ]
+            ),
             Ddl::Text(
                 "CREATE FUNCTION f()\nAS $$x$$;\n\nCREATE TABLE t (a int);\n\n  \
                  CREATE TRIGGER tg BEFORE INSERT ON t BEGIN SELECT 1; END;"
@@ -449,9 +474,34 @@ mod tests {
             )
         );
         assert_eq!(
-            Ddl::from_statements(Vec::<String>::new()),
+            Ddl::from_statements(SqlDialect::Postgres, Vec::<String>::new()),
             Ddl::Text(String::new())
         );
+    }
+
+    /// 저장된 글이 주석으로 끝나면 `;`를 다음 줄에 둬, 에디터의 문장 나누기가 문장을 합치지 않는다.
+    #[test]
+    fn ddl_text_ends_after_a_trailing_comment() {
+        let text = |statements: &[&str]| match Ddl::from_statements(SqlDialect::Sqlite, statements)
+        {
+            Ddl::Text(text) => text,
+            other => panic!("글이어야 한다: {other:?}"),
+        };
+        let joined = text(&[
+            "CREATE VIEW v AS SELECT * FROM t -- 활성만",
+            "CREATE INDEX i ON t (a) /* 메모; */",
+            "CREATE VIEW w AS SELECT '-- 글' -- 끝;",
+            "CREATE VIEW x AS SELECT ';'",
+        ]);
+        assert_eq!(
+            joined,
+            "CREATE VIEW v AS SELECT * FROM t -- 활성만\n;\n\n\
+             CREATE INDEX i ON t (a) /* 메모; */\n;\n\n\
+             CREATE VIEW w AS SELECT '-- 글' -- 끝;\n;\n\n\
+             CREATE VIEW x AS SELECT ';';"
+        );
+        let statements = crate::split_statements(&joined, SqlDialect::Sqlite);
+        assert_eq!(statements.len(), 4, "{statements:?}");
     }
 
     fn routine(name: &str, kind: RoutineKind, arguments: &str) -> ObjectInfo {

@@ -135,7 +135,7 @@ async fn relation_ddl(
         Some("VIEW" | "SYSTEM VIEW") => Ok(shown(conn, &format!("SHOW CREATE VIEW {target}"), 1)
             .await?
             .map_or(Ddl::Missing, |create| {
-                Ddl::from_statements([without_definer(&create)])
+                Ddl::from_statements(SqlDialect::MySql, [without_definer(&create)])
             })),
         Some(_) => {
             let Some(table) = shown(conn, &format!("SHOW CREATE TABLE {target}"), 1).await? else {
@@ -156,7 +156,7 @@ async fn relation_ddl(
                     statements.push(without_definer(&create).into_owned());
                 }
             }
-            Ok(Ddl::from_statements(statements))
+            Ok(Ddl::from_statements(SqlDialect::MySql, statements))
         }
     }
 }
@@ -180,7 +180,7 @@ async fn routine_ddl(
     }
     let sql = format!("SHOW CREATE {kind} {}", qualified(schema, name));
     Ok(match shown(conn, &sql, 2).await? {
-        Some(create) => Ddl::from_statements([without_definer(&create)]),
+        Some(create) => Ddl::from_statements(SqlDialect::MySql, [without_definer(&create)]),
         None => Ddl::Unavailable(DdlGap::NoPrivilege),
     })
 }
@@ -195,9 +195,9 @@ async fn sequence_ddl(
         return Ok(Ddl::Missing);
     }
     let sql = format!("SHOW CREATE SEQUENCE {}", qualified(schema, name));
-    Ok(shown(conn, &sql, 1)
-        .await?
-        .map_or(Ddl::Missing, |create| Ddl::from_statements([create])))
+    Ok(shown(conn, &sql, 1).await?.map_or(Ddl::Missing, |create| {
+        Ddl::from_statements(SqlDialect::MySql, [create])
+    }))
 }
 
 /// 인덱스나 제약: `SHOW CREATE TABLE` 글에서 그 이름의 줄마다 `ALTER TABLE 관계 ADD 줄`이다. 줄이 없는 제약은
@@ -215,7 +215,7 @@ async fn key_ddl(
     };
     let statements = key_statements(&create, relation, keys, name);
     if !statements.is_empty() {
-        return Ok(Ddl::from_statements(statements));
+        return Ok(Ddl::from_statements(SqlDialect::MySql, statements));
     }
     // MySQL 서버는 `CONSTRAINT_NAME`의 정렬을 못박아 두어(`utf8mb3_tolower_ci`) 이름 리터럴과 바로 견줄 수 없다.
     if keys == Keys::Constraint {
@@ -252,7 +252,7 @@ async fn trigger_ddl(
     }
     let sql = format!("SHOW CREATE TRIGGER {}", qualified(schema, name));
     Ok(shown(conn, &sql, 2).await?.map_or(Ddl::Missing, |create| {
-        Ddl::from_statements([without_definer(&create)])
+        Ddl::from_statements(SqlDialect::MySql, [without_definer(&create)])
     }))
 }
 
@@ -411,7 +411,7 @@ fn key_statements(create: &str, relation: &str, keys: Keys, wanted: &str) -> Vec
 }
 
 /// 첫 줄(`CREATE TABLE 이름 (`) 뒤부터 `)`로 시작하는 줄 앞까지에서 키·제약 줄과 그 글(끝의 `,`를 뺀). 열 줄은
-/// 이름(백틱)으로 시작해 건너뛴다. 서버는 주석과 식 안의 줄바꿈을 `\n`으로 적어 한 줄이 한 항목이다.
+/// 이름(따옴표)으로 시작해 건너뛴다. 서버는 주석과 식 안의 줄바꿈을 `\n`으로 적어 한 줄이 한 항목이다.
 fn key_lines(create: &str) -> impl Iterator<Item = (KeyLine, &str)> {
     create
         .lines()
@@ -429,7 +429,7 @@ fn key_line(line: &str) -> Option<KeyLine> {
         return Some(KeyLine::Primary);
     }
     if let Some(rest) = line.strip_prefix("CONSTRAINT ") {
-        let (name, _) = backticked(rest)?;
+        let (name, _) = quoted_name(rest)?;
         return Some(KeyLine::Constraint { name });
     }
     let (unique, rest) = match line.strip_prefix("UNIQUE ") {
@@ -442,17 +442,21 @@ fn key_line(line: &str) -> Option<KeyLine> {
                 .unwrap_or(line),
         ),
     };
-    let (name, _) = backticked(rest.strip_prefix("KEY ")?)?;
+    let (name, _) = quoted_name(rest.strip_prefix("KEY ")?)?;
     Some(KeyLine::Index { name, unique })
 }
 
-/// 백틱으로 감싼 이름(안의 백틱은 둘)과 그 뒤.
-fn backticked(text: &str) -> Option<(String, &str)> {
-    if !text.starts_with('`') {
-        return None;
-    }
-    let end = quoted_end(text, '`')?;
-    let name = text.get(1..end - 1)?.replace("``", "`");
+/// 따옴표로 감싼 이름(안의 따옴표는 둘)과 그 뒤. 서버는 백틱으로 감싸고, `sql_mode`에 `ANSI_QUOTES`가 있으면
+/// 큰따옴표로 감싼다.
+fn quoted_name(text: &str) -> Option<(String, &str)> {
+    let quote = text
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '`' | '"'))?;
+    let end = quoted_end(text, quote)?;
+    let name = text
+        .get(1..end - 1)?
+        .replace(&format!("{quote}{quote}"), &quote.to_string());
     Some((name, text.get(end..)?))
 }
 
@@ -509,7 +513,7 @@ mod tests {
     use dadb_core::{ColumnSource, IdentityKind};
 
     use super::{
-        KeyLine, Keys, backticked, column_source, key_line, key_lines, key_statements,
+        KeyLine, Keys, column_source, key_line, key_lines, key_statements, quoted_name,
         without_definer,
     };
     use crate::handshake::Flavor;
@@ -639,9 +643,44 @@ mod tests {
                 unique: false
             })
         );
-        assert_eq!(backticked("`a``b` rest"), Some(("a`b".into(), " rest")));
-        assert_eq!(backticked("``"), Some((String::new(), "")));
-        assert_eq!(backticked("a"), None);
+        assert_eq!(quoted_name("`a``b` rest"), Some(("a`b".into(), " rest")));
+        assert_eq!(quoted_name("``"), Some((String::new(), "")));
+        assert_eq!(quoted_name("a"), None);
+    }
+
+    /// `sql_mode`에 `ANSI_QUOTES`가 있으면 `SHOW CREATE TABLE`이 이름을 큰따옴표로 감싼다. 그래도 키 줄을 찾는다.
+    #[test]
+    fn key_lines_read_ansi_quoted_names() {
+        let create = "CREATE TABLE \"t\" (\n\
+            \x20 \"KEY x\" int DEFAULT NULL,\n\
+            \x20 PRIMARY KEY (\"id\"),\n\
+            \x20 UNIQUE KEY \"a\"\"b\" (\"KEY x\"),\n\
+            \x20 KEY \"idx_email\" (\"email\"),\n\
+            \x20 CONSTRAINT \"fk_x\" FOREIGN KEY (\"KEY x\") REFERENCES \"p\" (\"id\")\n\
+            )";
+        let names: Vec<_> = key_lines(create).map(|(key, _)| key).collect();
+        assert_eq!(
+            names,
+            [
+                KeyLine::Primary,
+                KeyLine::Index {
+                    name: "a\"b".into(),
+                    unique: true
+                },
+                KeyLine::Index {
+                    name: "idx_email".into(),
+                    unique: false
+                },
+                KeyLine::Constraint {
+                    name: "fk_x".into()
+                },
+            ]
+        );
+        assert_eq!(
+            key_statements(create, "t", Keys::Index, "idx_email"),
+            ["ALTER TABLE t ADD KEY \"idx_email\" (\"email\")"]
+        );
+        assert_eq!(quoted_name("'a' rest"), None);
     }
 
     #[test]

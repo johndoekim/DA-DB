@@ -51,7 +51,8 @@ const RELATION_SQL: &str = "SELECT c.oid, c.relkind, c.relpersistence = 'u', \
      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')";
 
 /// 관계의 열(DDL과 관계 정보). 정의 순서이고, 지운 열과 시스템 열은 뺀다. 앞 넷은 트리의 열 조회
-/// (`catalog.rs`)와 같다. 정렬은 타입의 기본과 다를 때만 온다.
+/// (`catalog.rs`)와 같다. 정렬은 타입의 기본과 다를 때만 온다. identity 열이면 그 시퀀스(`pg_depend`의 `i`)의 이름과
+/// 값이 오고, 이름이 서버가 지었을 기본 이름(`테이블_열_seq`)인지도 온다.
 const COLUMNS_SQL: &str = "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), \
         a.attnotnull, \
         EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
@@ -60,12 +61,29 @@ const COLUMNS_SQL: &str = "SELECT a.attname::text, pg_catalog.format_type(a.attt
         CASE WHEN a.attcollation <> t.typcollation THEN cn.nspname::text END, \
         CASE WHEN a.attcollation <> t.typcollation THEN co.collname::text END, \
         a.attislocal, COALESCE(a.attfdwoptions, '{}'::text[]), \
-        pg_catalog.col_description(a.attrelid, a.attnum) \
+        pg_catalog.col_description(a.attrelid, a.attnum), \
+        seq.default_name, seq.schema, seq.name, seq.type_name, seq.seqstart, seq.seqincrement, \
+        seq.seqmin, seq.seqmax, seq.seqcache, seq.seqcycle \
      FROM pg_catalog.pg_attribute a \
      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
      LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
      LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace \
+     LEFT JOIN LATERAL (SELECT sc.relnamespace = tc.relnamespace \
+                AND sc.relname::text = tc.relname::text || '_' || a.attname::text || '_seq' AS default_name, \
+              sn.nspname::text AS schema, sc.relname::text AS name, \
+              pg_catalog.format_type(s.seqtypid, NULL) AS type_name, s.seqstart, s.seqincrement, \
+              s.seqmin, s.seqmax, s.seqcache, s.seqcycle \
+         FROM pg_catalog.pg_depend sd \
+         JOIN pg_catalog.pg_sequence s ON s.seqrelid = sd.objid \
+         JOIN pg_catalog.pg_class sc ON sc.oid = s.seqrelid \
+         JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace \
+         JOIN pg_catalog.pg_class tc ON tc.oid = a.attrelid \
+        WHERE a.attidentity IN ('a', 'd') \
+          AND sd.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND sd.objsubid = 0 \
+          AND sd.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+          AND sd.refobjid = a.attrelid AND sd.refobjsubid = a.attnum AND sd.deptype = 'i' \
+        LIMIT 1) seq ON true \
      WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
      ORDER BY a.attnum";
 
@@ -79,17 +97,20 @@ const CONSTRAINTS_SQL: &str = "SELECT con.conname::text, con.contype, \
        AND con.conparentid = 0 AND con.conislocal \
      ORDER BY con.conname";
 
-/// 파티션 트리(`pg_partition_tree`, 12+)의 파티션. 부모가 먼저 오게 깊이 순이다.
+/// 파티션 트리(`pg_partition_tree`, 12+)의 파티션. 부모가 먼저 오게 깊이 순이다. 파티션마다 저장 방식(UNLOGGED,
+/// 저장 옵션, 접근 방법)이 부모와 다를 수 있다.
 const PARTITIONS_SQL: &str = "SELECT n.nspname::text, c.relname::text, c.relkind, \
         pg_catalog.pg_get_expr(c.relpartbound, c.oid), \
         CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END, \
         pn.nspname::text, pc.relname::text, \
-        fs.srvname::text, COALESCE(ft.ftoptions, '{}'::text[]) \
+        fs.srvname::text, COALESCE(ft.ftoptions, '{}'::text[]), \
+        c.relpersistence = 'u', COALESCE(c.reloptions, '{}'::text[]), am.amname::text \
      FROM pg_catalog.pg_partition_tree($1::pg_catalog.regclass) t \
      JOIN pg_catalog.pg_class c ON c.oid = t.relid \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      JOIN pg_catalog.pg_class pc ON pc.oid = t.parentrelid \
      JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace \
+     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam \
      LEFT JOIN pg_catalog.pg_foreign_table ft ON ft.ftrelid = c.oid \
      LEFT JOIN pg_catalog.pg_foreign_server fs ON fs.oid = ft.ftserver \
      WHERE t.level > 0 \
@@ -377,6 +398,22 @@ struct ColumnRow {
     /// `k=v` 꼴의 외부 테이블 열 옵션
     fdw_options: Vec<String>,
     comment: Option<String>,
+    /// identity 열의 시퀀스. identity 열이 아니면 `None`이다.
+    identity: Option<IdentitySequence>,
+}
+
+/// identity 열의 시퀀스(`CREATE TABLE`의 `AS IDENTITY ( … )`에 적는다).
+#[derive(Debug)]
+struct IdentitySequence {
+    /// 서버가 지었을 기본 이름이 아니면 스키마를 붙이고 따옴표로 감싼 이름. 기본 이름이면 `None`이다.
+    name: Option<String>,
+    type_name: String,
+    start: i64,
+    increment: i64,
+    min: i64,
+    max: i64,
+    cache: i64,
+    cycle: bool,
 }
 
 async fn columns(
@@ -420,7 +457,27 @@ fn column_row(row: &Row) -> Result<ColumnRow, QueryError> {
         local: get(row, 9)?,
         fdw_options: get(row, 10)?,
         comment: get(row, 11)?,
+        identity: identity_sequence(row)?,
     })
+}
+
+/// [`COLUMNS_SQL`]의 identity 시퀀스 칸(12~21).
+fn identity_sequence(row: &Row) -> Result<Option<IdentitySequence>, QueryError> {
+    let Some(default_name) = get::<Option<bool>>(row, 12)? else {
+        return Ok(None);
+    };
+    let schema: String = get(row, 13)?;
+    let name: String = get(row, 14)?;
+    Ok(Some(IdentitySequence {
+        name: (!default_name).then(|| qualified(&schema, &name)),
+        type_name: get(row, 15)?,
+        start: get(row, 16)?,
+        increment: get(row, 17)?,
+        min: get(row, 18)?,
+        max: get(row, 19)?,
+        cache: get(row, 20)?,
+        cycle: get(row, 21)?,
+    }))
 }
 
 /// `attidentity`(`a` 늘, `d` 기본), `attgenerated`(`s` 저장, `v` 가상, 18+), 기본값 식으로 값의 출처를 정한다.
@@ -472,6 +529,44 @@ struct PartitionRow {
     parent: String,
     server: Option<String>,
     server_options: Vec<String>,
+    unlogged: bool,
+    /// `k=v` 꼴의 저장 옵션(`reloptions`)
+    options: Vec<String>,
+    access_method: Option<String>,
+}
+
+impl PartitionRow {
+    fn partition(&self) -> Partition<'_> {
+        Partition {
+            name: &self.name,
+            foreign: self.foreign,
+            unlogged: self.unlogged,
+            bound: &self.bound,
+            key: self.partition_key.as_deref(),
+            parent: &self.parent,
+            access_method: self.access_method.as_deref(),
+            options: &self.options,
+            server: self.server.as_deref(),
+            server_options: &self.server_options,
+        }
+    }
+}
+
+/// `CREATE … PARTITION OF`로 적을 파티션 하나(빌린 값).
+#[derive(Debug)]
+struct Partition<'a> {
+    /// 스키마를 붙이고 따옴표로 감싼 이름
+    name: &'a str,
+    foreign: bool,
+    unlogged: bool,
+    bound: &'a str,
+    /// 이 파티션을 다시 나누는 키(`PARTITION BY` 뒤)
+    key: Option<&'a str>,
+    parent: &'a str,
+    access_method: Option<&'a str>,
+    options: &'a [String],
+    server: Option<&'a str>,
+    server_options: &'a [String],
 }
 
 async fn relation_ddl(
@@ -550,13 +645,13 @@ async fn relation_ddl(
     }
     if relation.kind == 'p' {
         for row in query(client, cancel, PARTITIONS_SQL, &oid).await? {
-            script.push(partition_of(&partition_row(&row)?));
+            script.push(partition_of(&partition_row(&row)?.partition()));
         }
     }
     if matches!(relation.kind, 'r' | 'p' | 'm') {
         for row in query(client, cancel, INDEXES_SQL, &oid).await? {
             let index: String = get(&row, 0)?;
-            script.push(index_statement(&index, &get::<String>(&row, 1)?));
+            script.push(index_statement(&get::<String>(&row, 1)?));
             script.comment(
                 &format!("INDEX {}", qualified(schema, &index)),
                 get::<Option<String>>(&row, 2)?.as_deref(),
@@ -589,6 +684,9 @@ fn partition_row(row: &Row) -> Result<PartitionRow, QueryError> {
         parent: qualified(&parent_schema, &parent_name),
         server: get(row, 7)?,
         server_options: get(row, 8)?,
+        unlogged: get(row, 9)?,
+        options: get(row, 10)?,
+        access_method: get(row, 11)?,
     })
 }
 
@@ -669,10 +767,11 @@ fn create_table(
 
 /// 기본(`heap`)이 아닌 접근 방법. 접근 방법이 없는 관계(외부 테이블, 17 앞의 파티션 테이블)는 `None`이다.
 fn table_access_method(relation: &RelationRow) -> Option<&str> {
-    relation
-        .access_method
-        .as_deref()
-        .filter(|method| *method != "heap")
+    non_default_method(relation.access_method.as_deref())
+}
+
+fn non_default_method(method: Option<&str>) -> Option<&str> {
+    method.filter(|method| *method != "heap")
 }
 
 /// 외부 테이블의 `SERVER`와 `OPTIONS` 줄.
@@ -700,11 +799,17 @@ fn column_line(column: &ColumnRow) -> String {
         parts.push(format!("COLLATE {collation}"));
     }
     match &column.source {
-        Some(ColumnSource::Identity(IdentityKind::Always)) => {
-            parts.push("GENERATED ALWAYS AS IDENTITY".to_owned());
-        }
-        Some(ColumnSource::Identity(IdentityKind::ByDefault | IdentityKind::AutoIncrement)) => {
-            parts.push("GENERATED BY DEFAULT AS IDENTITY".to_owned());
+        Some(ColumnSource::Identity(kind)) => {
+            let when = if *kind == IdentityKind::Always {
+                "ALWAYS"
+            } else {
+                "BY DEFAULT"
+            };
+            let options = column
+                .identity
+                .as_ref()
+                .map_or_else(String::new, identity_options);
+            parts.push(format!("GENERATED {when} AS IDENTITY{options}"));
         }
         Some(ColumnSource::Generated { expression, stored }) => {
             let storage = if *stored { "STORED" } else { "VIRTUAL" };
@@ -719,35 +824,95 @@ fn column_line(column: &ColumnRow) -> String {
     parts.join(" ")
 }
 
+/// identity 시퀀스의 옵션 가운데 서버 기본과 다른 것(` ( … )`). 모두 기본이면 빈 글이다. 서버 기본: 증가 1,
+/// 오름차순이면 최솟값 1·최댓값 타입의 최대, 내림차순이면 최솟값 타입의 최소·최댓값 -1, 시작은 오름차순이면
+/// 최솟값·내림차순이면 최댓값, 캐시 1, 순환 없음. 이름은 기본 이름이 아닐 때만 적는다.
+fn identity_options(sequence: &IdentitySequence) -> String {
+    let (type_min, type_max) = match sequence.type_name.as_str() {
+        "smallint" => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        "integer" => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => (i64::MIN, i64::MAX),
+    };
+    let ascending = sequence.increment > 0;
+    let (min, max) = if ascending {
+        (1, type_max)
+    } else {
+        (type_min, -1)
+    };
+    let start = if ascending {
+        sequence.min
+    } else {
+        sequence.max
+    };
+    let mut options = Vec::new();
+    if let Some(name) = &sequence.name {
+        options.push(format!("SEQUENCE NAME {name}"));
+    }
+    if sequence.start != start {
+        options.push(format!("START WITH {}", sequence.start));
+    }
+    if sequence.increment != 1 {
+        options.push(format!("INCREMENT BY {}", sequence.increment));
+    }
+    if sequence.min != min {
+        options.push(format!("MINVALUE {}", sequence.min));
+    }
+    if sequence.max != max {
+        options.push(format!("MAXVALUE {}", sequence.max));
+    }
+    if sequence.cache != 1 {
+        options.push(format!("CACHE {}", sequence.cache));
+    }
+    if sequence.cycle {
+        options.push("CYCLE".to_owned());
+    }
+    if options.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", options.join(" "))
+    }
+}
+
 /// 대상이 파티션이면 부모에 붙는 꼴의 머리 문장. 파티션이 아니면 `None`이다.
 fn partition_of_parent(table: &str, relation: &RelationRow) -> Option<String> {
-    let bound = relation.partition_bound.as_ref()?;
-    let parent = relation.parents.first()?;
-    Some(partition_of(&PartitionRow {
-        name: table.to_owned(),
+    Some(partition_of(&Partition {
+        name: table,
         foreign: relation.kind == 'f',
-        bound: bound.clone(),
-        partition_key: relation.partition_key.clone(),
-        parent: parent.clone(),
-        server: relation.server.clone(),
-        server_options: relation.server_options.clone(),
+        unlogged: relation.unlogged,
+        bound: relation.partition_bound.as_deref()?,
+        key: relation.partition_key.as_deref(),
+        parent: relation.parents.first()?,
+        access_method: relation.access_method.as_deref(),
+        options: &relation.options,
+        server: relation.server.as_deref(),
+        server_options: &relation.server_options,
     }))
 }
 
-/// `CREATE [FOREIGN] TABLE … PARTITION OF …`. 하위 파티션이 있으면 파티션 키를 붙인다.
-fn partition_of(partition: &PartitionRow) -> String {
-    let foreign = if partition.foreign { "FOREIGN " } else { "" };
+/// `CREATE [UNLOGGED | FOREIGN] TABLE … PARTITION OF …`. 하위 파티션이 있으면 파티션 키를 붙이고, 그 파티션의
+/// 접근 방법과 저장 옵션을 적는다.
+fn partition_of(partition: &Partition<'_>) -> String {
+    let kind = if partition.foreign {
+        "FOREIGN "
+    } else if partition.unlogged {
+        "UNLOGGED "
+    } else {
+        ""
+    };
     let mut clauses = vec![format!(
-        "CREATE {foreign}TABLE {} PARTITION OF {} {}",
+        "CREATE {kind}TABLE {} PARTITION OF {} {}",
         partition.name, partition.parent, partition.bound
     )];
-    if let Some(key) = &partition.partition_key {
+    if let Some(key) = partition.key {
         clauses.push(format!("PARTITION BY {key}"));
     }
-    clauses.extend(server_clauses(
-        partition.server.as_deref(),
-        &partition.server_options,
-    ));
+    if let Some(method) = non_default_method(partition.access_method) {
+        clauses.push(format!("USING {}", ident(method)));
+    }
+    if !partition.options.is_empty() {
+        clauses.push(format!("WITH ({})", storage_options(partition.options)));
+    }
+    clauses.extend(server_clauses(partition.server, partition.server_options));
     clauses.join("\n") + ";"
 }
 
@@ -785,10 +950,34 @@ fn create_view(view: &str, relation: &RelationRow) -> String {
 }
 
 /// 파티션 테이블의 인덱스는 `pg_get_indexdef`가 `ON ONLY`로 쓴다(파티션에 인덱스를 만들지 않는 꼴, `pg_dump`가
-/// 파티션 인덱스를 따로 붙일 때 쓴다). 이 DDL은 파티션을 먼저 만들므로 파티션까지 만드는 꼴로 바꾼다.
-fn index_statement(name: &str, definition: &str) -> String {
-    let only = format!("INDEX {} ON ONLY ", ident(name));
-    definition.replacen(&only, &format!("INDEX {} ON ", ident(name)), 1)
+/// 파티션 인덱스를 따로 붙일 때 쓴다). 이 DDL은 파티션을 먼저 만들므로 파티션까지 만드는 꼴로 바꾼다. 이름은
+/// 서버가 쓴 토큰 그대로 건너뛴다(`quote_all_identifiers`나 서버 버전의 키워드로 따옴표가 달라도 된다).
+fn index_statement(definition: &str) -> String {
+    const INDEX: &str = "INDEX ";
+    let Some(start) = definition.find(INDEX).map(|at| at + INDEX.len()) else {
+        return definition.to_owned();
+    };
+    let name_end = start + identifier_len(&definition[start..]);
+    match definition[name_end..].strip_prefix(" ON ONLY ") {
+        Some(rest) => format!("{} ON {rest}", &definition[..name_end]),
+        None => definition.to_owned(),
+    }
+}
+
+/// `text` 맨 앞 이름 토큰의 바이트 길이. 따옴표 이름은 닫는 따옴표까지(안의 `""`는 글자), 아니면 공백 앞까지다.
+fn identifier_len(text: &str) -> usize {
+    let Some(quoted) = text.strip_prefix('"') else {
+        return text.find(' ').unwrap_or(text.len());
+    };
+    let mut from = 0;
+    while let Some(at) = quoted[from..].find('"').map(|at| from + at) {
+        if quoted[at + 1..].starts_with('"') {
+            from = at + 2;
+        } else {
+            return at + 2;
+        }
+    }
+    text.len()
 }
 
 fn add_constraint(table: &str, name: &str, definition: &str) -> String {
@@ -961,7 +1150,7 @@ async fn index_ddl(
         Some((name, definition)) => {
             script.push(add_constraint(&place.table(), &name, &definition));
         }
-        None => script.push(index_statement(place.name, &get::<String>(&row, 0)?)),
+        None => script.push(index_statement(&get::<String>(&row, 0)?)),
     }
     script.comment(
         &format!("INDEX {}", qualified(place.schema, place.name)),
@@ -1024,7 +1213,7 @@ impl Script {
     }
 
     fn finish(self) -> Ddl {
-        Ddl::from_statements(self.0)
+        Ddl::from_statements(DIALECT, self.0)
     }
 }
 
@@ -1100,8 +1289,9 @@ mod tests {
     use dadb_core::{ColumnKey, ColumnMeta, ColumnSource, IdentityKind, Nullability};
 
     use super::{
-        ColumnRow, ConstraintRow, PartitionRow, RelationRow, Script, SequenceRow, column_source,
-        create_sequence, create_table, create_view, index_statement, literal, partition_of,
+        ColumnRow, ConstraintRow, IdentitySequence, Partition, RelationRow, Script, SequenceRow,
+        column_source, create_sequence, create_table, create_view, identity_options,
+        index_statement, literal, partition_of,
     };
 
     fn column(name: &str, type_name: &str) -> ColumnRow {
@@ -1117,6 +1307,7 @@ mod tests {
             local: true,
             fdw_options: Vec::new(),
             comment: None,
+            identity: None,
         }
     }
 
@@ -1258,27 +1449,93 @@ mod tests {
 
     #[test]
     fn partition_text_names_parent_bound_and_sub_key() {
-        let mut partition = PartitionRow {
-            name: "s.p1".into(),
+        let mut partition = Partition {
+            name: "s.p1",
             foreign: false,
-            bound: "FOR VALUES FROM (1) TO (10)".into(),
-            partition_key: Some("LIST (kind)".into()),
-            parent: "s.p".into(),
+            unlogged: false,
+            bound: "FOR VALUES FROM (1) TO (10)",
+            key: Some("LIST (kind)"),
+            parent: "s.p",
+            access_method: Some("heap"),
+            options: &[],
             server: None,
-            server_options: Vec::new(),
+            server_options: &[],
         };
         assert_eq!(
             partition_of(&partition),
             "CREATE TABLE s.p1 PARTITION OF s.p FOR VALUES FROM (1) TO (10)\nPARTITION BY LIST (kind);"
         );
+        // 파티션 자신의 UNLOGGED, 접근 방법, 저장 옵션(부모와 다를 수 있다).
+        let options = ["fillfactor=60".to_owned()];
+        partition.unlogged = true;
+        partition.key = None;
+        partition.access_method = Some("columnar");
+        partition.options = &options;
+        assert_eq!(
+            partition_of(&partition),
+            "CREATE UNLOGGED TABLE s.p1 PARTITION OF s.p FOR VALUES FROM (1) TO (10)\n\
+             USING columnar\nWITH (fillfactor='60');"
+        );
         partition.foreign = true;
-        partition.partition_key = None;
-        partition.bound = "DEFAULT".into();
-        partition.server = Some("remote".into());
+        partition.access_method = None;
+        partition.options = &[];
+        partition.bound = "DEFAULT";
+        partition.server = Some("remote");
         assert_eq!(
             partition_of(&partition),
             "CREATE FOREIGN TABLE s.p1 PARTITION OF s.p DEFAULT\nSERVER remote;"
         );
+    }
+
+    fn sequence(
+        type_name: &str,
+        start: i64,
+        increment: i64,
+        min: i64,
+        max: i64,
+    ) -> IdentitySequence {
+        IdentitySequence {
+            name: None,
+            type_name: type_name.into(),
+            start,
+            increment,
+            min,
+            max,
+            cache: 1,
+            cycle: false,
+        }
+    }
+
+    /// identity 시퀀스는 서버 기본과 다른 옵션만 적는다. 기본은 타입과 증가 방향을 따른다.
+    #[test]
+    fn identity_options_list_only_non_defaults() {
+        let int_max = i64::from(i32::MAX);
+        assert_eq!(identity_options(&sequence("integer", 1, 1, 1, int_max)), "");
+        assert_eq!(identity_options(&sequence("bigint", 1, 1, 1, i64::MAX)), "");
+        assert_eq!(
+            identity_options(&sequence("smallint", 1, 1, 1, i64::from(i16::MAX))),
+            ""
+        );
+        // 내림차순: 증가만 적는다. 최솟값(타입의 최소), 최댓값(-1), 시작(최댓값)은 기본이다
+        assert_eq!(
+            identity_options(&sequence("integer", -1, -1, i64::from(i32::MIN), -1)),
+            " (INCREMENT BY -1)"
+        );
+        let mut custom = sequence("bigint", 1000, 10, 1, i64::MAX);
+        custom.cycle = true;
+        custom.cache = 20;
+        assert_eq!(
+            identity_options(&custom),
+            " (START WITH 1000 INCREMENT BY 10 CACHE 20 CYCLE)"
+        );
+        // 최솟값을 바꾸면 시작의 기본도 그 값이다.
+        assert_eq!(
+            identity_options(&sequence("integer", 5, 1, 5, 100)),
+            " (MINVALUE 5 MAXVALUE 100)"
+        );
+        let mut renamed = sequence("integer", 1, 1, 1, int_max);
+        renamed.name = Some("s.\"Q\"".into());
+        assert_eq!(identity_options(&renamed), " (SEQUENCE NAME s.\"Q\")");
     }
 
     #[test]
@@ -1328,18 +1585,26 @@ mod tests {
     #[test]
     fn partitioned_index_drops_only() {
         assert_eq!(
-            index_statement("ix", "CREATE INDEX ix ON ONLY s.p USING btree (a)"),
+            index_statement("CREATE INDEX ix ON ONLY s.p USING btree (a)"),
             "CREATE INDEX ix ON s.p USING btree (a)"
         );
         assert_eq!(
-            index_statement(
-                "Ix ON ONLY",
-                "CREATE UNIQUE INDEX \"Ix ON ONLY\" ON ONLY s.p USING btree (a)"
-            ),
+            index_statement("CREATE UNIQUE INDEX \"Ix ON ONLY\" ON ONLY s.p USING btree (a)"),
             "CREATE UNIQUE INDEX \"Ix ON ONLY\" ON s.p USING btree (a)"
         );
+        // 서버가 우리와 다르게 따옴표를 붙여도(`quote_all_identifiers`, 버전마다 다른 키워드) 바꾼다.
+        assert_eq!(
+            index_statement("CREATE INDEX \"ix\" ON ONLY \"s\".\"p\" USING btree (a)"),
+            "CREATE INDEX \"ix\" ON \"s\".\"p\" USING btree (a)"
+        );
+        assert_eq!(
+            index_statement("CREATE INDEX \"a\"\" ON ONLY\" ON ONLY s.p USING btree (a)"),
+            "CREATE INDEX \"a\"\" ON ONLY\" ON s.p USING btree (a)"
+        );
         let plain = "CREATE INDEX ix ON s.t USING btree (a)";
-        assert_eq!(index_statement("ix", plain), plain);
+        assert_eq!(index_statement(plain), plain);
+        let quoted_plain = "CREATE INDEX \"ON ONLY\" ON s.t USING btree (a)";
+        assert_eq!(index_statement(quoted_plain), quoted_plain);
     }
 
     #[test]

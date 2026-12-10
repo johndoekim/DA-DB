@@ -458,7 +458,7 @@ fn long_ddl_is_cut_in_panel_only(cx: &mut TestAppContext) {
     settle(cx, |cx| editor_text(cx, &view).len() == long.len());
 }
 
-/// 다른 객체를 열면 앞 요청을 거둔다. 늦게 온 앞 결과는 패널에 붙지 않는다.
+/// 다른 객체를 열면 앞 요청을 거둔다(실행 중이면 취소한다). 늦게 온 앞 결과는 패널에 붙지 않는다.
 #[gpui_kit::test]
 fn opening_another_object_drops_late_result(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
@@ -469,9 +469,18 @@ fn opening_another_object_drops_late_result(cx: &mut TestAppContext) {
     settle(cx, |_| calls(&state, "ddl:public.users") == 1);
     assert!(exists(cx, handle, "object-loading"));
     menu_item(cx, handle, ("tree-node", orders as usize), 3);
+    settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
+    // 가짜 조회는 취소에도 답한다. 앞 결과가 뒤 결과보다 한참 먼저 오게 해, 그 사이 패널을 본다.
+    *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
     state.release_catalog_calls();
 
-    wait_panel_text(cx, handle, &view, ORDERS_DDL);
+    settle(cx, |cx| {
+        render(cx, handle);
+        let text = panel_text(cx, &view);
+        assert_ne!(text.as_deref(), Some(USERS_DDL), "늦게 온 앞 결과가 붙었다");
+        text.as_deref() == Some(ORDERS_DDL)
+    });
+    assert_eq!(calls(&state, "ddl:public.orders"), 1);
     let_settle(cx);
     assert_eq!(panel_text(cx, &view).as_deref(), Some(ORDERS_DDL));
     assert_eq!(

@@ -158,7 +158,7 @@ pub(crate) fn ddl(conn: &Connection, wanted: &Wanted) -> rusqlite::Result<Ddl> {
             relation,
             name,
         } => match stored(conn, schema, "index", relation, name)? {
-            Stored::Text(sql) => Ddl::from_statements([sql]),
+            Stored::Text(sql) => Ddl::from_statements(SqlDialect::Sqlite, [sql]),
             Stored::Implicit => Ddl::Unavailable(DdlGap::PartOfTable),
             Stored::Missing => Ddl::Missing,
         },
@@ -171,7 +171,7 @@ pub(crate) fn ddl(conn: &Connection, wanted: &Wanted) -> rusqlite::Result<Ddl> {
             relation,
             name,
         } => match stored(conn, schema, "trigger", relation, name)? {
-            Stored::Text(sql) => Ddl::from_statements([sql]),
+            Stored::Text(sql) => Ddl::from_statements(SqlDialect::Sqlite, [sql]),
             Stored::Implicit | Stored::Missing => Ddl::Missing,
         },
         Wanted::Nothing => Ddl::Missing,
@@ -200,7 +200,7 @@ fn relation_ddl(conn: &Connection, schema: &str, name: &str) -> rusqlite::Result
            AND sql IS NOT NULL ORDER BY rowid"
     );
     statements.extend(stored_list(conn, &sql, name)?);
-    Ok(Ddl::from_statements(statements))
+    Ok(Ddl::from_statements(SqlDialect::Sqlite, statements))
 }
 
 fn stored_list(conn: &Connection, sql: &str, relation: &str) -> rusqlite::Result<Vec<Box<str>>> {
