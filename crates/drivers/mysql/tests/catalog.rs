@@ -147,6 +147,9 @@ async fn names_survive_quoting(conn: &mut dyn Connection) {
     for name in ["주문", r"a'b\c", "Case", "case"] {
         assert!(names.iter().any(|found| found == name), "{name}: {names:?}");
     }
+    // 대소문자만 다른 이름은 읽을 때마다 같은 순서다(바이트 순서).
+    let at = |wanted: &str| names.iter().position(|found| found == wanted);
+    assert!(at("Case") < at("case"), "{names:?}");
     let column_names = |columns: Vec<ColumnMeta>| -> Vec<String> {
         columns.into_iter().map(|c| c.name.to_string()).collect()
     };
@@ -370,6 +373,16 @@ async fn schema_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
             &format!("IN n {int}, OUT m {int}")
         )]
     );
+    // 대소문자만 다른 DB는 늘 같은 순서다(바이트 순서).
+    let schemas: Vec<String> = conn
+        .schemas()
+        .await
+        .expect("읽어야 한다")
+        .into_iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    let at = |wanted: &str| schemas.iter().position(|found| found == wanted);
+    assert!(at("R").is_some() && at("R") < at("r"), "{schemas:?}");
     // 대소문자만 다른 DB의 같은 이름 함수는 제 DB의 인자만 갖는다.
     assert_eq!(
         conn.objects(ObjectScope::Schema("R"), ObjectGroup::Functions)

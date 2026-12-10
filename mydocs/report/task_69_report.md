@@ -78,6 +78,15 @@
     - 파티션 DDL을 지을 때 행의 글을 복사하던 것을 빌린 값(`Partition<'_>`)으로 바꿨다.
     - `새 탭에 열기`가 글을 한 번 복사하는 것은 남겼다. 새 탭은 고쳐 쓰는 글이라 제 사본이 필요하다. 그 까닭을 주석에 적었다.
 
+- **CI에서 찾은 것**(PR을 만든 뒤)
+  - 첫 실행은 `reconnect_during_export_removes_file`(CSV 내보내기, #23)로 실패했다.
+    - 이 테스트는 다시 연결이 내보내기(약 25초)보다 먼저 끝나기를 기대한다. 그런데 이 실행에서는 70초 넘게 걸렸다.
+    - 로컬에서는 3.5~6.8초에 통과한다. 실패한 job을 다시 돌리니 통과해, 러너 부하에 따른 흔들림으로 본다. 이 작업 범위 밖이라 고치지 않았다(4절).
+  - 다시 돌린 실행에서는 MariaDB DDL 되돌려 확인(`mariadb_latest`)이 트리 비교에서 실패했다. 대소문자만 다른 두 테이블(`Case`, `case`)의 순서가 처음 읽을 때와 다시 읽을 때 달랐다.
+    - MySQL 드라이버의 스키마·관계 조회가 `ORDER BY` 이름 하나뿐이었다. MariaDB 서버의 `information_schema` 이름 열은 대소문자를 무시해 견주므로 두 이름의 순서가 정해지지 않는다. 트리에서도 새로고침마다 순서가 바뀔 수 있다.
+    - 바이트 순서(`CAST(… AS BINARY)`)를 둘째 정렬 열로 더했다. `Case`가 `case` 앞, DB `R`이 `r` 앞이다.
+    - 시험: 카탈로그 통합 테스트(`names_survive_quoting`, 대소문자만 다른 DB)에 순서 확인을 더했다. 둘째 정렬 열을 빼면 MariaDB 서버가 `case`를 `Case` 앞에 주어 실패하는 것을 봤다.
+
 ## 3. 테스트와 성능 측정값
 
 **자동 확인**(최종 검토 반영 뒤)
@@ -89,6 +98,10 @@ cargo test --workspace --no-fail-fast -- --test-threads=4(Docker 켬): 54묶음,
 cargo clippy -p dadb-app --all-targets --features frame-probe --target-dir target/frame-probe -- -D warnings: 통과
 cargo test -p dadb-app --features frame-probe --target-dir target/frame-probe: 829 passed; 1 failed; 7 ignored
   실패 1은 typing_on_while_loading_keeps_the_load(5초 한도, #68·#81에도 있었다). 따로 세 번 통과
+
+CI에서 찾은 MySQL 순서를 고친 뒤
+cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings: 통과
+cargo test -p dadb-driver-mysql --test catalog --test ddl: 2 passed(catalog), 2 passed(ddl). MySQL·MariaDB 최신 서버
 ```
 
 - 이 작업의 새 테스트(자세한 것은 단계 보고서)
@@ -130,6 +143,7 @@ cargo test -p dadb-app --features frame-probe --target-dir target/frame-probe: 8
   - 자식 세션의 PostgreSQL·MySQL 서버 확인: 서버 DB는 통합 테스트(Docker)로 봤다.
 - **스크롤 다시 재기**: 6단계 스크롤 측정은 부하 아래였다. 조용한 조건에서 다시 재는 일과 측정 기준을 자식 세션 값으로 옮기는 일은 #45에서 한다.
 - **패널 너비와 열림 저장**: 저장하지 않는다(#85).
+- **CSV 내보내기 테스트의 흔들림**: `reconnect_during_export_removes_file`는 다시 연결이 약 25초 안에 끝나야 통과한다. CI 러너가 바쁘면 넘을 수 있다(이번 PR의 첫 CI). 내보내기를 붙잡아 두는 가짜 드라이버 설정으로 바꾸는 일을 새 이슈 후보로 둔다(이슈 없음).
 - **새 탭의 큰 DDL**: `새 탭에 열기`는 전체 글을 편집 에디터에 넣어, 큰 DDL이면 패널 한도를 넘는 메모리를 쓴다. 편집 탭은 파일을 여는 것과 같은 에디터라 이 작업에서 바꾸지 않았다.
 - **서버 함수가 쓰는 이름**(PostgreSQL): 외래 키 대상, 뷰 본문, 타입, 식은 `search_path`에서 보이면 스키마가 없다. 다른 `search_path`에서 실행하면 다른 객체를 가리킬 수 있다. 감싸는 트랜잭션이 pgbouncer statement 모드에서 막혀 두었다(2단계 보고서).
 - **MySQL·MariaDB와 SQLite DDL의 이름**: 스키마를 붙이지 않아, 그 DB를 지금 DB로 두고 실행하는 글이다.

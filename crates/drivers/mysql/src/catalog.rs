@@ -21,9 +21,12 @@ use crate::error::unexpected;
 use crate::handshake::Flavor;
 
 /// 트리에 보이지 않는 시스템 DB.
+///
+/// MariaDB 서버의 `information_schema` 이름 열은 대소문자를 무시해 견주므로, 대소문자만 다른 이름(`R`, `r`)은 순서가
+/// 정해지지 않아 읽을 때마다 바뀔 수 있다. 바이트 순서로 한 번 더 늘어놓아 트리의 순서를 고정한다(관계도 같다).
 const SCHEMAS_SQL: &str = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
      WHERE SCHEMA_NAME NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
-     ORDER BY SCHEMA_NAME";
+     ORDER BY SCHEMA_NAME, CAST(SCHEMA_NAME AS BINARY)";
 
 const SEARCH_PATH_SQL: &str = "SELECT DATABASE()";
 
@@ -44,7 +47,7 @@ pub(crate) fn name_literal(name: &str) -> String {
 fn relations_sql(schema: &str) -> String {
     format!(
         "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+         WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME, CAST(TABLE_NAME AS BINARY)",
         name_literal(schema)
     )
 }
