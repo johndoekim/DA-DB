@@ -7,7 +7,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::catalog::{
-    ColumnMeta, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, RelationInfo, SchemaInfo,
+    ColumnMeta, Ddl, DdlTarget, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
+    RelationDetails, RelationInfo, SchemaInfo,
 };
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
@@ -203,6 +204,30 @@ pub trait Connection: Send {
         scope: ObjectScope<'_>,
         group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError>;
+
+    /// `group` 객체의 이름이 스키마 안에서 하나인지 관계 안에서 하나인지. 화면이 이름을 넣을 때 스키마를
+    /// 붙일지 정한다([`scoped_name`](crate::scoped_name)). 연결을 맺은 뒤 바뀌지 않는다.
+    fn name_scope(&self, group: ObjectGroup) -> NameScope;
+
+    /// `target`의 DDL. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다. 이름은
+    /// [`quote_identifier`](crate::quote_identifier) 규칙으로 감싼다. 없는 대상은 [`Ddl::Missing`]이고, 글을
+    /// 보일 수 없으면 [`Ddl::Unavailable`]이다. 화면은 트리 연결에서만 부르고, 읽기만 한다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;
+
+    /// 관계 하나의 정보(열의 기본값과 주석, 행 수 어림, 크기, 저장 방식, 주석). 없는 관계는 `None`이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError>;
 }
 
 /// 문장을 실행한 결과.

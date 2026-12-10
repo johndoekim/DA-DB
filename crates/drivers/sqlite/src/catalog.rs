@@ -4,9 +4,9 @@
 //! 식 인덱스의 식도 저장된 `CREATE INDEX` 글에서 읽는다(core `create_trigger_shape`, `create_index_terms`).
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability,
-    ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind, SchemaInfo, SqlDialect,
-    TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind, SchemaInfo,
+    SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, Row};
@@ -90,6 +90,20 @@ pub(crate) fn columns(
         .collect::<rusqlite::Result<_>>()?;
     mark_rowid_key(&mut found);
     Ok(found)
+}
+
+/// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 인덱스와 트리거는 스키마(`sqlite_schema`) 안에서 하나다
+/// (`DROP INDEX 스키마.이름`). 제약은 이름이 없지만 테이블 정의 안의 것이다. 함수·프로시저·시퀀스는 SQLite
+/// 엔진에 없어 묶음 높이를 따른다.
+pub(crate) fn name_scope(group: ObjectGroup) -> NameScope {
+    match group {
+        ObjectGroup::Constraints => NameScope::Relation,
+        ObjectGroup::Functions
+        | ObjectGroup::Procedures
+        | ObjectGroup::Sequences
+        | ObjectGroup::Indexes
+        | ObjectGroup::Triggers => NameScope::Schema,
+    }
 }
 
 /// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절). SQLite 엔진에는 함수·프로시저·시퀀스가 없고, 뷰에는 트리거만 걸 수

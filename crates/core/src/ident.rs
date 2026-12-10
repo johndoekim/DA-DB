@@ -7,6 +7,7 @@ mod keywords;
 
 use std::borrow::Cow;
 
+use crate::catalog::NameScope;
 use crate::sql_check::SqlDialect;
 use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED};
 
@@ -65,6 +66,16 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
     )
 }
 
+/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름은
+/// 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
+#[must_use]
+pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDialect) -> String {
+    match scope {
+        NameScope::Schema => qualified_name(schema, name, dialect),
+        NameScope::Relation => quote_identifier(name, dialect).into_owned(),
+    }
+}
+
 /// 관계의 처음 [`PREVIEW_ROWS`]행을 보는 문장. 끝에 `;`를 붙인다.
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
@@ -116,7 +127,8 @@ mod tests {
     use std::borrow::Cow;
 
     use super::keywords::QUOTED_KEYWORDS;
-    use super::{preview_select, qualified_name, quote_identifier};
+    use super::{preview_select, qualified_name, quote_identifier, scoped_name};
+    use crate::catalog::NameScope;
     use crate::sql_check::SqlDialect;
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -181,6 +193,27 @@ mod tests {
         assert_eq!(
             preview_select("public", "orders", PG),
             "SELECT * FROM public.orders LIMIT 200;"
+        );
+    }
+
+    /// 스키마 안의 이름은 `스키마.이름`, 관계 안의 이름은 이름만이다. 둘 다 방언의 따옴표 규칙을 따른다.
+    #[test]
+    fn scoped_name_follows_name_scope() {
+        assert_eq!(
+            scoped_name(NameScope::Schema, "app", "Orders_idx", PG),
+            "app.\"Orders_idx\""
+        );
+        assert_eq!(
+            scoped_name(NameScope::Relation, "app", "orders_pkey", PG),
+            "orders_pkey"
+        );
+        assert_eq!(
+            scoped_name(NameScope::Schema, "my db", "trg", SqlDialect::MySql),
+            "`my db`.trg"
+        );
+        assert_eq!(
+            scoped_name(NameScope::Relation, "main", "a\"b", SqlDialect::Sqlite),
+            "\"a\"\"b\""
         );
     }
 

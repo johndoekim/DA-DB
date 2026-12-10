@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 
 use dadb_core::{
     ChunkLimit, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
-    GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
-    Value, sort_objects,
+    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
+    TriggerTiming, Value, sort_objects,
 };
 
 use crate::connection::MySqlConnection;
@@ -158,6 +158,18 @@ pub(crate) async fn search_path(conn: &mut MySqlConnection) -> Result<Vec<Schema
         .filter_map(|row| cell(row, 0))
         .map(|name| SchemaInfo { name: name.into() })
         .collect())
+}
+
+/// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 루틴·시퀀스·트리거는 DB(스키마) 안에서 하나고, 인덱스와 제약은
+/// 테이블마다 따로다(`ALTER TABLE … DROP INDEX 이름`). MariaDB 서버도 같다.
+pub(crate) fn name_scope(group: ObjectGroup) -> NameScope {
+    match group {
+        ObjectGroup::Functions
+        | ObjectGroup::Procedures
+        | ObjectGroup::Sequences
+        | ObjectGroup::Triggers => NameScope::Schema,
+        ObjectGroup::Constraints | ObjectGroup::Indexes => NameScope::Relation,
+    }
 }
 
 /// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절). 시퀀스는 MariaDB 서버에만 있다. 뷰에는 트리거를 걸 수 없다.
@@ -473,14 +485,26 @@ fn trigger_event(word: &str) -> Option<TriggerEvent> {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ConstraintKind, ForeignTarget, GroupParent, IndexKey, ObjectDetail, ObjectGroup,
+        ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope, ObjectDetail, ObjectGroup,
         ObjectInfo, RelationKind, RoutineKind, TriggerEvent, TriggerTiming,
     };
 
     use super::{
-        IndexExpressions, TextRow, constraints_from, indexes_from, name_literal, object_groups,
-        relation_kind, routines_from, triggers_from,
+        IndexExpressions, TextRow, constraints_from, indexes_from, name_literal, name_scope,
+        object_groups, relation_kind, routines_from, triggers_from,
     };
+
+    /// #69 수행계획서 3.5절의 MySQL·MariaDB 줄.
+    #[test]
+    fn name_scopes_follow_mysql_namespaces() {
+        use ObjectGroup::{Constraints, Functions, Indexes, Procedures, Sequences, Triggers};
+        for group in [Functions, Procedures, Sequences, Triggers] {
+            assert_eq!(name_scope(group), NameScope::Schema, "{group:?}");
+        }
+        for group in [Constraints, Indexes] {
+            assert_eq!(name_scope(group), NameScope::Relation, "{group:?}");
+        }
+    }
     use crate::handshake::Flavor;
 
     fn rows(cells: &[&[Option<&str>]]) -> Vec<TextRow> {

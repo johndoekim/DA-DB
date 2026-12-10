@@ -4,9 +4,9 @@
 mod common;
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability,
-    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo, RelationKind,
-    SchemaInfo, TriggerEvent, TriggerTiming,
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
+    RelationKind, SchemaInfo, TriggerEvent, TriggerTiming,
 };
 
 use common::{Db, command, connect};
@@ -347,5 +347,19 @@ async fn object_groups_follow_relation_kind() {
     assert_eq!(
         conn.object_groups(GroupParent::Relation(RelationKind::View)),
         [ObjectGroup::Triggers]
+    );
+}
+
+/// #69 수행계획서 3.5절의 SQLite 줄: 인덱스와 트리거는 스키마 안의 이름, 제약은 테이블 안의 것이다.
+#[tokio::test]
+async fn name_scopes_follow_sqlite_schema() {
+    let db = Db::new("");
+    let conn = connect(&db.config()).await;
+
+    assert_eq!(conn.name_scope(ObjectGroup::Indexes), NameScope::Schema);
+    assert_eq!(conn.name_scope(ObjectGroup::Triggers), NameScope::Schema);
+    assert_eq!(
+        conn.name_scope(ObjectGroup::Constraints),
+        NameScope::Relation
     );
 }

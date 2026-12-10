@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, ServerError, TransactionStatus, TransactionWatch,
-    Transport, Value,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
+    DdlGap, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
+    QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -429,6 +429,23 @@ impl Connection for MySqlConnection {
     ) -> Result<Vec<ObjectInfo>, QueryError> {
         let expressions = self.index_expressions;
         catalog::objects(self, expressions, scope, group).await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    // 2·3단계에서 채운다(#69 구현계획서).
+    async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        Ok(Ddl::Unavailable(DdlGap::Unsupported))
+    }
+
+    async fn relation_details(
+        &mut self,
+        _schema: &str,
+        _relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        Ok(None)
     }
 }
 

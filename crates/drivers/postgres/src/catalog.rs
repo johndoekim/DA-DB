@@ -10,8 +10,8 @@
 
 use dadb_core::{
     BoxError, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -130,6 +130,18 @@ pub(crate) async fn columns(
             })
         })
         .collect()
+}
+
+/// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 인덱스는 테이블과 같은 이름 공간(`pg_class`)이라 스키마 안에서
+/// 하나다. 제약과 트리거는 테이블마다 따로다.
+pub(crate) fn name_scope(group: ObjectGroup) -> NameScope {
+    match group {
+        ObjectGroup::Functions
+        | ObjectGroup::Procedures
+        | ObjectGroup::Sequences
+        | ObjectGroup::Indexes => NameScope::Schema,
+        ObjectGroup::Constraints | ObjectGroup::Triggers => NameScope::Relation,
+    }
 }
 
 /// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절).
@@ -427,11 +439,23 @@ fn unexpected(err: impl Into<BoxError>) -> QueryError {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        GroupParent, ObjectGroup, QueryError, RelationKind, RoutineKind, TriggerEvent,
+        GroupParent, NameScope, ObjectGroup, QueryError, RelationKind, RoutineKind, TriggerEvent,
         TriggerTiming,
     };
 
-    use super::{object_groups, relation_kind, routine_kind, trigger_shape};
+    use super::{name_scope, object_groups, relation_kind, routine_kind, trigger_shape};
+
+    /// #69 수행계획서 3.5절의 PostgreSQL 줄.
+    #[test]
+    fn name_scopes_follow_postgres_namespaces() {
+        use ObjectGroup::{Constraints, Functions, Indexes, Procedures, Sequences, Triggers};
+        for group in [Functions, Procedures, Sequences, Indexes] {
+            assert_eq!(name_scope(group), NameScope::Schema, "{group:?}");
+        }
+        for group in [Constraints, Triggers] {
+            assert_eq!(name_scope(group), NameScope::Relation, "{group:?}");
+        }
+    }
 
     /// #68 수행계획서 3.2절의 PostgreSQL 줄.
     #[test]
