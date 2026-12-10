@@ -5,6 +5,8 @@
 //! (`server_round_robin`). 그래서 한 연결의 조회가 여러 서버 연결에 흩어진다. 준비 문장이 다른 서버 연결로
 //! 가면 깨지는 경로를 드러낸다.
 //!
+//! DDL과 관계 정보 조회(#69)도 트리 연결이 하므로 같이 돈다.
+//!
 //! 에디터 실행은 이름 있는 준비 문장이라 pgbouncer가 준비 문장을 따라가지 않는 설정(`max_prepared_statements = 0`)
 //! 에서는 실패한다. 이 파일은 그 설정에서 트리만 확인한다(#68 최종 보고서의 남은 일).
 
@@ -15,8 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{POSTGRES_TAG, all_rows, command, connect, observer};
 use dadb_core::{
-    AccessMode, Connection, ConnectionConfig, ConnectionPurpose, Driver as _, GroupParent,
-    NetworkTarget, ObjectScope, Password, QueryError, RelationKind, Route, Target, TlsMode, Value,
+    AccessMode, Connection, ConnectionConfig, ConnectionPurpose, Ddl, DdlTarget, Driver as _,
+    GroupParent, NetworkTarget, ObjectGroup, ObjectScope, Password, QueryError, RelationKind,
+    Route, Target, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -110,8 +113,8 @@ const SEED: &str = "CREATE SCHEMA app;
      CREATE FUNCTION app.noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
      CREATE TRIGGER t_touch BEFORE UPDATE ON app.t FOR EACH ROW EXECUTE FUNCTION app.noop();";
 
-/// [`SEED`] 뒤 [`tree_round`]가 내는 요약.
-const TREE_ROUND: [&str; 10] = [
+/// [`SEED`] 뒤 [`tree_round`]가 내는 요약. DDL은 문장 수다(테이블, 인덱스, 트리거).
+const TREE_ROUND: [&str; 13] = [
     "schemas: 2",
     "relations: 1",
     "columns: 2",
@@ -122,6 +125,9 @@ const TREE_ROUND: [&str; 10] = [
     "Constraints: 1",
     "Indexes: 2",
     "Triggers: 1",
+    "ddl t: 3",
+    "ddl f: 1",
+    "details: 2",
 ];
 
 /// 트리 연결이 부르는 조회를 모두 한 번씩 부르고, 조회마다 개수나 에러 글을 적는다.
@@ -158,7 +164,34 @@ async fn tree_round(conn: &mut dyn Connection) -> Vec<String> {
         let result = conn.objects(table, *group).await;
         note(&format!("{group:?}"), result.map(|list| list.len()));
     }
+    let table_ddl = DdlTarget::Relation {
+        schema: "app",
+        name: "t",
+        kind: RelationKind::Table,
+    };
+    note("ddl t", conn.ddl(table_ddl).await.map(statements));
+    let function_ddl = DdlTarget::Object {
+        scope: ObjectScope::Schema("app"),
+        group: ObjectGroup::Functions,
+        name: "f",
+        arguments: Some("a integer"),
+    };
+    note("ddl f", conn.ddl(function_ddl).await.map(statements));
+    note(
+        "details",
+        conn.relation_details("app", "t")
+            .await
+            .map(|details| details.map_or(0, |details| details.columns.len())),
+    );
     seen
+}
+
+/// DDL 글의 문장 수. 글이 아니면 0이다.
+fn statements(ddl: Ddl) -> usize {
+    match ddl {
+        Ddl::Text(text) => text.split("\n\n").count(),
+        Ddl::Missing | Ddl::Unavailable(_) => 0,
+    }
 }
 
 /// 트리 조회를 세 번 돈다. 서버 연결이 셋이라 조회마다 다른 서버 연결로 간다.

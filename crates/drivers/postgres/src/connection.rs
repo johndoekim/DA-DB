@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlGap, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
+    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
     SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
     is_commit,
@@ -19,6 +19,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
+use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 use crate::ready::ReadyLog;
@@ -245,17 +246,16 @@ impl Connection for PgConnection {
         catalog::name_scope(group)
     }
 
-    // 2·3단계에서 채운다(#69 구현계획서).
-    async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
-        Ok(Ddl::Unavailable(DdlGap::Unsupported))
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(&self.client, &self.cancel, target).await
     }
 
     async fn relation_details(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
-        Ok(None)
+        ddl::relation_details(&self.client, &self.cancel, schema, relation).await
     }
 }
 

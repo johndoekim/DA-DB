@@ -408,7 +408,7 @@ fn relation_params<'a>(
 }
 
 /// 이름 없는 문장으로 한 번 왕복한다(모듈 설명). 매개변수 타입을 함께 넘긴다.
-async fn query(
+pub(crate) async fn query(
     client: &Client,
     cancel: &PgCancelHandle,
     sql: &str,
@@ -432,7 +432,7 @@ fn relation_kind(kind: i8) -> Result<RelationKind, QueryError> {
     }
 }
 
-fn unexpected(err: impl Into<BoxError>) -> QueryError {
+pub(crate) fn unexpected(err: impl Into<BoxError>) -> QueryError {
     QueryError::Unexpected(err.into())
 }
 
