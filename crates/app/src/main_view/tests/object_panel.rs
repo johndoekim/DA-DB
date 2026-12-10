@@ -433,7 +433,7 @@ fn type_into_editor(
     cx.run_until_parked();
 }
 
-/// `1 MiB`를 넘는 DDL은 패널에 앞부분만 넣고 알린다. 복사와 새 탭은 전체다.
+/// 패널 한도(`DDL_SHOWN_BYTES`)를 넘는 DDL은 패널에 앞부분만 넣고 알린다. 복사와 새 탭은 전체다.
 #[gpui_kit::test]
 fn long_ddl_is_cut_in_panel_only(cx: &mut TestAppContext) {
     let line = format!("    c{} text,\n", "x".repeat(60));

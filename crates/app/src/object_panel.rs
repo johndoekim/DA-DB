@@ -38,7 +38,9 @@ pub const OBJECT_PANEL_MIN_WIDTH: Pixels = px(300.);
 pub const OBJECT_PANEL_MAX_WIDTH: Pixels = px(900.);
 
 /// 패널 에디터에 넣는 DDL의 최대 크기(바이트). 넘으면 앞부분만 넣고 알린다. 복사와 새 탭은 전체를 쓴다.
-pub const DDL_SHOWN_BYTES: usize = 1 << 20;
+/// 에디터는 여러 줄 SQL 글 1바이트에 약 100바이트를 들어(구문 색 포함, #69 6단계 측정: 약 `450 KiB` DDL에
+/// +48 MB), 패널을 연 채로도 대기 메모리 목표(150 MB) 안에 두려고 `256 KiB`로 둔다.
+pub const DDL_SHOWN_BYTES: usize = 256 << 10;
 
 /// DDL에 넣지 않는 것(#69 수행계획서 2절).
 pub const DDL_OMISSION_TEXT: &str = "소유자·권한·정책은 넣지 않는다";
@@ -450,7 +452,8 @@ pub fn shown_ddl(full: &str) -> (&str, bool) {
 /// DDL을 앞부분만 보일 때의 알림.
 pub fn cut_text() -> String {
     format!(
-        "DDL이 길어 앞부분만 보인다(1 MiB, 한 줄은 {} KiB까지). 복사와 새 탭은 전체다",
+        "DDL이 길어 앞부분만 보인다({} KiB, 한 줄은 {} KiB까지). 복사와 새 탭은 전체다",
+        DDL_SHOWN_BYTES >> 10,
         VIEW_LIMITS.line_bytes >> 10
     )
 }
@@ -1055,7 +1058,7 @@ mod tests {
         assert!(texts[0].contains("권한"));
         assert!(texts[1].contains("테이블 정의의 일부다"));
         assert!(texts[2].contains("보이지 않는다"));
-        assert!(cut_text().contains("1 MiB"));
+        assert!(cut_text().contains("256 KiB"));
     }
 
     #[test]

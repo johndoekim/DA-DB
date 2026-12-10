@@ -59,6 +59,9 @@ pub trait Connection: Send {
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                // 자동완성(#25)
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];                // 트리 폴더(#68)
     async fn objects(&mut self, scope: ObjectScope<'_>, group: ObjectGroup) -> Result<Vec<ObjectInfo>, QueryError>;
+    fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
+    async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
 }
 
 pub enum Execution<'c> {
@@ -126,6 +129,7 @@ pub trait CancelHandle: Send + Sync {
 | 외부 테이블 | 제약, 트리거 | – | – | – |
 
   - 조회 방법과 한계(SQLite 검사 제약과 제약 이름은 `pragma`가 알려 주지 않아 보이지 않는다, pgbouncer 등)는 아래 각 드라이버 절과 [Task #68 수행계획서](../plans/task_68.md) 3.3~3.5절에 있다.
+- **DDL과 관계 정보**(#69): `ddl(대상)`은 관계나 객체 하나의 DDL 글(`Ddl::Text`), 없음(`Missing`), 보일 수 없음(`Unavailable(DdlGap)`: 권한 없음, 테이블 정의의 일부, 지원하지 않는 종류)이다. `relation_details`는 열의 기본값·주석과 행 수 어림, 크기, 저장 방식, 주석이다. `name_scope(묶음)`은 그 묶음의 이름이 스키마 안의 이름인지 관계 안의 이름인지다. 아래 "DDL 보기와 객체 정보".
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
 **연결 설정**(#27에서 두 모양으로 넓혔다. [Task #27 수행계획서](../plans/task_27.md) 3.11절, 4.5절)
@@ -462,14 +466,64 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **마우스**: 화살표는 펼치기·접기. 스키마·폴더를 두 번 누르면 펼치기·접기, 관계·열·객체를 두 번 누르면 이름 넣기다.
 
 **트리 동작**: 글을 넣거나 복사하기만 하고 실행하지 않는다. 실행은 사용자가 Ctrl+Enter로 하고 실행 전 확인을 그대로 거친다.
-- **이름 넣기**: 관계·함수·프로시저·시퀀스는 늘 `스키마.이름`(`public`도, 함수 인자는 넣지 않는다), 스키마·열·제약·인덱스·트리거는 이름이다(제약 등은 열처럼 관계 안에서 쓰는 이름이다, #68). `search_path`가 다른 세션에서도 같은 대상을 가리키게 하려는 것이다. 폴더와 이름 없는 객체는 넣을 이름이 없어 아무것도 하지 않는다. 에디터 커서 자리(선택 영역이 있으면 바꾼다)에 넣고 에디터로 포커스를 옮긴다. 한글 조합 중이면 먼저 확정한다.
+- **이름 넣기**: 관계와 스키마 안의 이름인 객체는 늘 `스키마.이름`(`public`도, 함수 인자는 넣지 않는다), 스키마·열과 관계 안의 이름인 객체는 이름이다. 객체의 이름 범위는 드라이버의 `name_scope`를 따른다(#69. 함수·프로시저·시퀀스는 모든 DB에서, 인덱스는 PostgreSQL·SQLite에서, 트리거는 MySQL·MariaDB·SQLite에서 스키마 안의 이름이다. 제약은 늘 관계 안의 이름이다). #68에서는 제약·인덱스·트리거를 모두 이름만 넣었다. `search_path`가 다른 세션에서도 같은 대상을 가리키게 하려는 것이다. 이름 복사도 같은 글이다. 폴더와 이름 없는 객체는 넣을 이름이 없어 아무것도 하지 않는다. 에디터 커서 자리(선택 영역이 있으면 바꾼다)에 넣고 에디터로 포커스를 옮긴다. 한글 조합 중이면 먼저 확정한다.
 - **따옴표**(core `quote_identifier`): 서버 `quote_ident()`와 같은 규칙이다. 키워드 목록(`ident/keywords.rs`)은 PostgreSQL 13~18의 `pg_get_keywords()`에서 비예약어가 아닌 단어의 합집합이다. 통합 테스트가 서버와 맞는지 본다.
 - **`SELECT` 넣기**(core `preview_select`, `insert_after_statement`): `SELECT * FROM 스키마.이름 LIMIT 200;`을 커서가 있는 문장(Ctrl+Enter가 고르는 문장)의 끝 뒤에 새 줄로 넣는다. 그 문장이 `;`로 끝나지 않으면 앞에 `;`를 붙인다(빈 줄은 문장 구분이 아니다). 커서는 넣은 문장 끝이라 바로 Ctrl+Enter로 실행한다.
-- **오른쪽 클릭 메뉴**: 관계는 이름 복사·`SELECT` 넣기·새로고침, 스키마는 이름 복사·새로고침, 열·객체는 이름 복사(이름 없는 객체는 꺼 둔 채로 보인다), 폴더는 새로고침, 연결 행은 연결·편집·삭제(열린 연결이면 끊기, 트리가 있으면 새로고침)다.
+- **오른쪽 클릭 메뉴**: 관계는 이름 복사·`SELECT` 넣기·정보 보기·DDL 보기·새로고침, 스키마는 이름 복사·새로고침, 열은 이름 복사, 객체는 이름 복사·DDL 보기(이름 없는 객체의 이름 복사는 꺼 둔 채로 보인다), 폴더는 새로고침, 연결 행은 연결·편집·삭제(열린 연결이면 끊기, 트리가 있으면 새로고침)다. 정보 보기·DDL 보기(#69)는 아래 "DDL 보기와 객체 정보"의 객체 패널을 연다. 트리에서 Alt+Enter도 연다(관계는 `열` 탭, 객체는 `DDL` 탭).
   - 꺼 둔 메뉴 항목은 GPUI Kit 0.10.0이 접근성 정보에 꺼짐을 싣지 않아, 화면 읽기 프로그램에는 켜진 항목처럼 읽힌다(#68 최종 보고서의 남은 일).
 - **새로고침**: 그 자리와, 그 아래에서 펼쳐 두고 불러온 자리를 다시 불러온다. 불러온 자식은 응답이 올 때까지 그대로 보인다. 접어 둔 채 불러온 자리(그 아래 포함)는 `Stale`로 두어 다시 펼칠 때 다시 불러온다. 실패해도(끊김 포함) 불러온 자식은 실패 행 뒤에 남는다(#24 최종 검토).
 
 **패널 너비**: 오른쪽 경계를 끌어 200~640px로 바꾼다. 처음은 300px이고 저장하지 않는다.
+
+## DDL 보기와 객체 정보
+
+#69에서 정했다. 정한 이유와 검토한 안은 [Task #69 수행계획서](../plans/task_69.md) 3절에 있다. 트리에서 고른 관계·객체의 DDL과 관계의 열·제약·인덱스·트리거·크기를 작업 영역 오른쪽의 객체 패널에 보인다. 글을 복사하거나 새 편집 탭에 열 뿐이고 실행하지 않는다.
+
+**DDL을 얻는 곳**: DB의 DDL 기능을 쓰고, 없으면 드라이버가 카탈로그로 짓는다. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다(core `Ddl::from_statements`). 그래서 새 탭에 열면 에디터의 문장 나누기(#22)가 그대로 나눈다. 조회는 모두 트리 연결에서 한다.
+
+| 대상 | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 테이블, 파티션 테이블, 외부 테이블 | 카탈로그로 짓는다(아래) | `SHOW CREATE TABLE`과 그 테이블의 트리거 | `sqlite_schema`의 글과 그 테이블의 인덱스(이름순)·트리거(만든 순서) |
+| 뷰, 구체화된 뷰 | `pg_get_viewdef` 앞뒤와 인덱스·트리거 | `SHOW CREATE VIEW` | `sqlite_schema`의 글과 트리거 |
+| 함수, 프로시저 | `pg_get_functiondef`(집계 함수는 지원하지 않음) | `SHOW CREATE FUNCTION`·`PROCEDURE`(남의 루틴은 권한 없음) | – |
+| 시퀀스 | `pg_sequence`로 짓는다(identity 열의 것은 테이블 정의의 일부) | MariaDB `SHOW CREATE SEQUENCE` | – |
+| 인덱스 | `pg_get_indexdef`(제약이 만든 것은 그 제약) | `SHOW CREATE TABLE`의 그 줄로 `ALTER TABLE … ADD …` | `sqlite_schema`의 글(테이블 정의가 만든 것은 테이블 정의의 일부) |
+| 제약 | `ALTER TABLE … ADD CONSTRAINT` + `pg_get_constraintdef` | 인덱스와 같다(줄이 없는 MariaDB 열 검사 제약은 테이블 정의의 일부) | 테이블 정의의 일부 |
+| 트리거 | `pg_get_triggerdef` | `SHOW CREATE TRIGGER` | `sqlite_schema`의 글 |
+
+- **PostgreSQL 테이블**(`drivers/postgres/src/ddl.rs`): `CREATE [UNLOGGED | FOREIGN] TABLE`에 열(`format_type`, 기본과 다른 `COLLATE`, identity, 생성 열, `DEFAULT`, `NOT NULL`. 물려받기만 한 열은 뺀다)과 테이블 제약(기본 키, 고유, 배제, 검사, 외래 키 순. `NOT VALID`는 뒤의 `ALTER TABLE`), `INHERITS`, `PARTITION BY`, 기본이 아닌 `USING`, `WITH (저장 옵션)`, 외부 테이블의 `SERVER`·`OPTIONS`를 쓴다. 그 뒤에 주석, 파티션(`pg_partition_tree`의 깊이 순과 경계), 제약이 만들지 않은 인덱스, 내부가 아닌 트리거를 붙인다. 파티션 테이블의 인덱스는 `pg_get_indexdef`가 쓰는 `ON ONLY`를 `ON`으로 바꾼다. 그대로 실행하면 파티션에 인덱스가 생기지 않는다.
+  - 서버 함수가 쓰는 이름(외래 키 대상, 뷰 본문, 타입, 식)은 트리 연결의 `search_path`에서 보이면 스키마가 없다(psql `\d+`와 같다). 드라이버가 짓는 이름(테이블, 인덱스, 시퀀스, 주석 대상)은 늘 스키마가 붙는다.
+  - 카탈로그와 `pg_get_*def`는 권한 없이 읽혀 권한 없음은 나지 않는다.
+- **MySQL·MariaDB**(`drivers/mysql/src/ddl.rs`): 있는지는 `information_schema`에서 이름을 바이트로 견줘 먼저 본다(대소문자만 다른 테이블을 가른다). 앞의 `DEFINER=…`는 뺀다(다른 서버나 사용자에게 옮겨 실행할 때 걸린다). 인덱스·제약의 줄 찾기는 순수 함수다. 서버의 권한 에러는 권한 없음, 없음 에러는 없음이다.
+- **MySQL·MariaDB와 SQLite의 이름**: DDL에 스키마를 붙이지 않는다(`mysqldump`, SQLite `.schema`와 같다). 지금 DB(붙인 SQLite DB는 `main`)에서 실행하는 글이다.
+- **넣지 않는 것**: 소유자, 권한(`GRANT`), 행 보안 정책, 규칙, 확장 통계, 발행. PostgreSQL은 더해 테이블스페이스, 파티션에만 있는 인덱스·제약·트리거, `serial` 열의 시퀀스(시퀀스 DDL로 본다), 18의 NOT NULL 제약 이름, 꺼 둔 트리거, `REPLICA IDENTITY`, `CLUSTER ON`. 패널의 `DDL` 탭에 `소유자·권한·정책은 넣지 않는다`를 한 줄로 알린다.
+- **되돌려 확인**: 드라이버 통합 테스트는 DDL을 읽고 지운 뒤 그 글을 실행해, 다시 읽은 DDL과 트리(열, 묶음의 객체)를 처음과 견준다. PostgreSQL은 서버 함수로 적은 스키마 목록(열 속성, 저장 옵션, 파티션 경계, 인덱스 정의, 시퀀스 값, 주석)까지 견준다.
+
+**관계 정보**(`relation_details`): 열(`ColumnMeta`에 값의 출처와 주석. 출처는 기본값, identity·자동 번호, 생성 열), 행 수 어림, 크기(테이블, 인덱스, 전체), 저장 방식, 주석이다. 트리의 `ColumnMeta`를 넓히지 않고 따로 읽어 트리 메모리를 늘리지 않는다.
+
+| | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 행 수 어림 | `reltuples`(`ANALYZE` 전은 없음, 파티션 테이블은 파티션 합) | `TABLE_ROWS` | `sqlite_stat1`이 있을 때만 |
+| 크기 | `pg_table_size`·`pg_indexes_size`·`pg_total_relation_size` | `DATA_LENGTH`·`INDEX_LENGTH` | 없음(`dbstat`·`count(*)`는 파일 전체를 읽어 트리 연결을 막는다) |
+| 저장 방식 | 접근 방법(`heap`) | 엔진 | 없음 |
+
+**이름 범위**(`name_scope`): 이름 넣기·복사와 패널 머리 줄이 쓴다(위 "스키마 트리"). 트리 작업이 연결을 맺을 때 묶음 표와 함께 한 번 읽는다(`GroupTable`).
+
+| 묶음 | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 함수, 프로시저, 시퀀스 | 스키마 | 스키마 | – |
+| 인덱스 | 스키마 | 관계 | 스키마 |
+| 제약 | 관계 | 관계 | 관계(이름 없음) |
+| 트리거 | 관계 | 스키마 | 스키마 |
+
+**요청**: 패널 요청도 트리 작업(`catalog_session.rs`)의 요청이다. `LoadTarget::Ddl(대상)`과 `LoadTarget::Details`(한 요청 안에서 `relation_details`와 그 관계 종류의 묶음마다 `objects`)이고, 트리 요청과 같은 차례로 늘기만 하는 번호를 받는다(취소 게이트의 불변식). 그동안 그 연결의 트리 펼치기는 기다린다. 테이블 1만 개 스키마 안 열 200개 테이블의 정보 탭 요청과 DDL은 각각 약 17~18 ms였다(PostgreSQL 로컬 컨테이너, `catalog_timing`). 모델(`CatalogModel`)은 결과를 들고 있다가 `Inspected(번호)` 이벤트를 내고, 패널이 꺼낸다(큰 DDL 글을 이벤트에 실어 복사하지 않는다). 패널 요청이 연결 끊김으로 실패하면 트리도 끊긴 것으로 둔다.
+
+**객체 패널**(`app/src/object_panel.rs`)
+- 자리: `MainView`가 처음 열 때 만들어 작업 영역 안의 나눔(`work-split`)의 오른쪽 칸에 둔다(처음 420 px, 300~900 px, `flex_none`). 연결 패널과 같은 나눔(`main-split`)에 셋째 칸으로 두면, GPUI Kit의 나눔이 칸 수가 바뀔 때 모든 칸을 비율대로 다시 나눠 연결 패널이 줄었다. `work-split`은 패널이 닫혀 있어도 작업 영역 한 칸으로 늘 그려, 여닫을 때 작업 영역 요소의 자리가 바뀌지 않는다. 너비와 열림은 저장하지 않는다(#85).
+- 캐시한 뷰로 그리고, 모델을 약하게 든다. 연결을 끊거나 다시 연결하면 읽어 둔 글은 남고 `새로고침`이 꺼진다. 그때 기다리던 요청은 `연결이 닫혀 새로고침할 수 없다`로 실패한다. 닫거나 다른 객체를 열면 앞 요청을 거둔다(줄에서 빼거나 서버에 취소). 트리 선택을 따라 바뀌지 않는다. 화살표로 지나갈 때마다 조회하지 않으려는 것이다.
+- 머리 줄: 종류와 이름(`테이블 public.users`, 함수는 인자 포함), 객체는 둘째 줄에 자리(`public.users`). `새로고침`(보이는 탭만), `닫기`
+- 탭: 관계는 `열`, 그 관계 종류의 묶음 탭(DB의 묶음 표에 있는 것), `DDL`이고, 다른 객체는 `DDL`뿐이라 탭 줄이 없다. 처음 볼 때 불러온다. `열` 탭은 머리 줄(`행 약 1,234 · 크기 96.0 KiB (테이블 64.0 KiB, 인덱스 32.0 KiB) · heap`, 모르면 `–`), 관계 주석, 열마다 이름·타입·출처·주석이다. 목록은 보이는 줄만 그린다(`uniform_list`). 이름 없는 객체는 설명을 줄 너비 전체에 보인다.
+- `DDL` 탭: 읽기 전용 GPUI Kit 에디터(SQL 색, 줄 번호, 찾기). 앞 256 KiB만, 한 줄은 128 KiB까지 넣고 알린다. 에디터가 여러 줄 글 1바이트에 약 100바이트를 들기 때문이다(약 450 KiB DDL을 연 채 +48 MB, 구문 색이 그중 13~20 MB, 줄 바꿈·접기는 몇 MB. 닫으면 거의 돌려준다. #69 6단계 보고서). 1 MiB였던 한도를 줄여 패널을 연 채로도 150 MB 안에 둔다. `복사`와 `새 탭에 열기`는 전체 글을 쓴다. 새 탭은 그 객체의 연결이 열려 있으면 그 연결을, 닫혔으면 연결 없이 열고 실행하지 않는다. DDL이 없으면 까닭(사라짐, 권한 없음, 테이블 정의의 일부, 지원하지 않는 종류)을 보인다.
 
 ## 자동완성
 
