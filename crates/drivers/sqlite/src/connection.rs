@@ -5,8 +5,9 @@ use std::sync::mpsc::Sender;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
-    TransactionWatch, Transport, begins_implicitly,
+    Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport,
+    begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -146,6 +147,24 @@ impl Connection for SqliteConnection {
     /// SQLite 엔진은 붙인 순서대로 모든 DB에서 이름을 찾는다.
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         self.lookup(catalog::schemas).await
+    }
+
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        // SQLite에는 스키마 묶음(함수 등)이 없다.
+        let ObjectScope::Relation { schema, relation } = scope else {
+            return Ok(Vec::new());
+        };
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| catalog::objects(conn, &schema, &relation, group))
+            .await
     }
 }
 

@@ -18,6 +18,7 @@ use gpui_kit::{
     App, Entity, FrameEvent, FrameTimingCollector, ViewPhase, ViewTiming, Window, WindowId,
 };
 
+use crate::connection_panel::ConnectionPanel;
 use crate::probe_file::create_new;
 use crate::query_state::QueryState;
 use crate::result_panel::ResultPanel;
@@ -53,6 +54,8 @@ pub const SCROLL_PROBE_PANEL_ENV: &str = "DADB_SCROLL_PROBE_PANEL";
 
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
+/// 트리 휠(`T2`)이 한 프레임에 내리는 행 수.
+const TREE_ROWS_PER_FRAME: usize = 1;
 const WHEEL_DURATION: Duration = Duration::from_secs(10);
 /// 맨 끝과 맨 앞을 20번 오간다.
 const JUMP_COUNT: usize = 40;
@@ -78,6 +81,17 @@ pub enum Scenario {
     Wheel,
     /// S3: 맨 끝과 맨 앞을 20번 왕복.
     Jump,
+    /// T2(조사용, #68): 연결 패널 목록을 한 프레임에 한 행씩 10초. 결과 표 대신 트리를 스크롤한다.
+    TreeWheel,
+}
+
+/// 시나리오가 스크롤하는 목록.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTarget {
+    /// 결과 표
+    Table,
+    /// 연결 패널의 트리 목록
+    Tree,
 }
 
 impl Scenario {
@@ -92,6 +106,17 @@ impl Scenario {
             Self::EndToEndAgain => "S1b",
             Self::Wheel => "S2",
             Self::Jump => "S3",
+            Self::TreeWheel => "T2",
+        }
+    }
+
+    /// 스크롤하는 목록.
+    pub const fn target(self) -> ScrollTarget {
+        match self {
+            Self::TreeWheel => ScrollTarget::Tree,
+            Self::Redraw | Self::EndToEnd | Self::EndToEndAgain | Self::Wheel | Self::Jump => {
+                ScrollTarget::Table
+            }
         }
     }
 
@@ -102,6 +127,7 @@ impl Scenario {
             "S1b" => Some(Self::EndToEndAgain),
             "S2" => Some(Self::Wheel),
             "S3" => Some(Self::Jump),
+            "T2" => Some(Self::TreeWheel),
             _ => None,
         }
     }
@@ -219,6 +245,9 @@ impl ScrollPlan {
             }
             Scenario::Wheel => {
                 (elapsed < WHEEL_DURATION).then(|| (current + WHEEL_ROWS_PER_FRAME).min(last_row))
+            }
+            Scenario::TreeWheel => {
+                (elapsed < WHEEL_DURATION).then(|| (current + TREE_ROWS_PER_FRAME).min(last_row))
             }
             Scenario::Jump => {
                 if self.steps >= JUMP_COUNT {
@@ -449,8 +478,13 @@ pub fn window_size(value: Option<&OsStr>) -> (f32, f32) {
 }
 
 /// 측정을 시작한다: 창을 앞으로 가져오고 매 프레임 진행한다. 연결과 실행은 `MainView`가 측정 모드
-/// 연결로 한다.
-pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Window) {
+/// 연결로 한다. 트리 시나리오(`T2`)는 `connections`의 목록을 스크롤한다.
+pub fn start(
+    probe: ScrollProbe,
+    results: Entity<ResultPanel>,
+    connections: Entity<ConnectionPanel>,
+    window: &mut Window,
+) {
     window.activate_window();
     let started = Instant::now();
     // UI 스레드에서 부른다. 끄기에 실패해도 다시 읽은 값이 결과 파일에 남아 스크립트가 알아챈다.
@@ -477,6 +511,7 @@ pub fn start(probe: ScrollProbe, results: Entity<ResultPanel>, window: &mut Wind
         panel: probe.panel,
         anchor_unix_ms: None,
         results,
+        connections,
         window_id: window.window_handle().window_id(),
         started,
         active: true,
@@ -536,6 +571,8 @@ struct Runner {
     /// 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록과 맞출 때 쓴다.
     anchor_unix_ms: Option<u128>,
     results: Entity<ResultPanel>,
+    /// 연결 패널. 트리 시나리오가 그 목록을 스크롤한다.
+    connections: Entity<ConnectionPanel>,
     window_id: WindowId,
     started: Instant,
     /// 시나리오를 시작하고 끝낼 때마다 창이 활성인지 본다. 한 번이라도 비활성이면 `false`.
@@ -614,12 +651,11 @@ impl Runner {
                 // 측정하는 동안 매 프레임 창이 활성인지 본다. 한 프레임이라도 비활성이면 그 회는 무효다.
                 self.active &= window.is_window_active();
                 events.extend(collector.collect_unseen());
-                let table = self.results.read(cx).table().clone();
-                let page_rows = table.read(cx).visible_range().rows().len().max(1);
-                let total_rows = self.results.read(cx).row_count(cx);
+                let target = self.scenarios[scenario_ix].target();
+                let (page_rows, total_rows) = self.rows(target, cx);
                 match plan.next_row(started.elapsed(), current, page_rows, total_rows) {
                     Some(row) => {
-                        table.update(cx, |table, cx| table.scroll_to_row(row, cx));
+                        self.scroll_to(target, row, cx);
                         Some(Phase::Run {
                             scenario_ix,
                             plan,
@@ -674,6 +710,14 @@ impl Runner {
         if !matches!(self.results.read(cx).state(cx), QueryState::Done { .. }) {
             return Phase::Loading;
         }
+        // 트리를 재면 펼친 스키마(`-Expand`)를 다 불러온 뒤에 시작한다.
+        let tree = self
+            .scenarios
+            .iter()
+            .any(|scenario| scenario.target() == ScrollTarget::Tree);
+        if tree && !self.connections.read(cx).probe_tree_settled() {
+            return Phase::Loading;
+        }
         if let Some(tab) = self.panel {
             let table = self.results.read(cx).table().clone();
             table.update(cx, |table, cx| table.set_selected_cell(0, 0, cx));
@@ -708,11 +752,35 @@ impl Runner {
 
     /// 시나리오 시작 위치(맨 위)로 옮기고, 기록 전에 몇 프레임을 흘려보낸다.
     fn prepare(&self, scenario_ix: usize, cx: &mut App) -> Phase {
-        let table = self.results.read(cx).table().clone();
-        table.update(cx, |table, cx| table.scroll_to_row(0, cx));
+        self.scroll_to(self.scenarios[scenario_ix].target(), 0, cx);
         Phase::Prepare {
             scenario_ix,
             frames_left: PREPARE_FRAMES,
+        }
+    }
+
+    /// `target`의 한 화면 행 수와 전체 행 수. 트리는 한 화면 행 수를 쓰지 않아 1이다.
+    fn rows(&self, target: ScrollTarget, cx: &App) -> (usize, usize) {
+        match target {
+            ScrollTarget::Table => {
+                let results = self.results.read(cx);
+                let page_rows = results.table().read(cx).visible_range().rows().len();
+                (page_rows.max(1), results.row_count(cx))
+            }
+            ScrollTarget::Tree => (1, self.connections.read(cx).probe_row_count()),
+        }
+    }
+
+    /// `target`의 맨 위에 `row`번 행을 둔다.
+    fn scroll_to(&self, target: ScrollTarget, row: usize, cx: &mut App) {
+        match target {
+            ScrollTarget::Table => {
+                let table = self.results.read(cx).table().clone();
+                table.update(cx, |table, cx| table.scroll_to_row(row, cx));
+            }
+            ScrollTarget::Tree => self
+                .connections
+                .update(cx, |panel, cx| panel.probe_scroll_to_row(row, cx)),
         }
     }
 
@@ -800,7 +868,7 @@ impl Runner {
             "# frame-probe v4 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
              scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
              qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} \
-             anchor_unix_ms={anchor_unix_ms}",
+             anchor_unix_ms={anchor_unix_ms} tree_rows={} tree_top={}",
             self.actual_window,
             self.active,
             self.results.read(cx).row_count(cx),
@@ -809,7 +877,9 @@ impl Runner {
             self.journal_lost,
             self.throttle,
             self.sql,
-            panel_label(self.panel)
+            panel_label(self.panel),
+            self.connections.read(cx).probe_row_count(),
+            self.connections.read(cx).probe_scroll_top()
         );
         // 처음 만든 결과 파일에 이어 쓴다. 쓰기에 실패하면 스크립트가 "done" 줄이 없는 것으로 알아챈다.
         if let Some(file) = self.file.as_mut() {
@@ -834,7 +904,7 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan,
+        FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan, ScrollTarget,
         ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views, panel_label,
         probe_panel, probe_sql, records_from_events, scenarios, throttling_request,
         views_of_frames, window_size,
@@ -952,6 +1022,23 @@ mod tests {
     }
 
     #[test]
+    fn tree_wheel_moves_one_tree_row_until_ten_seconds() {
+        let mut plan = ScrollPlan::new(Scenario::TreeWheel);
+
+        assert_eq!(
+            plan.next_row(Duration::from_millis(9_900), 10, 1, 10_000),
+            Some(11)
+        );
+        assert_eq!(
+            plan.next_row(Duration::from_millis(100), 9_999, 1, 10_000),
+            Some(9_999)
+        );
+        assert_eq!(plan.next_row(Duration::from_secs(10), 11, 1, 10_000), None);
+        assert_eq!(Scenario::TreeWheel.target(), ScrollTarget::Tree);
+        assert_eq!(Scenario::Wheel.target(), ScrollTarget::Table);
+    }
+
+    #[test]
     fn jump_alternates_last_and_first_row_twenty_times() {
         let rows = targets(Scenario::Jump, 100, 30);
 
@@ -984,6 +1071,8 @@ mod tests {
                 Scenario::Redraw
             ]
         );
+        assert_eq!(scenarios(Some(OsStr::new("T2"))), vec![Scenario::TreeWheel]);
+        assert_eq!(Scenario::TreeWheel.label(), "T2");
         assert_eq!(scenarios(None), default);
         assert_eq!(scenarios(Some(OsStr::new(""))), default);
         assert_eq!(scenarios(Some(OsStr::new("S1,S9"))), default);

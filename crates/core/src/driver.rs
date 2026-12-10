@@ -6,7 +6,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::catalog::{ColumnMeta, RelationInfo, SchemaInfo};
+use crate::catalog::{
+    ColumnMeta, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, RelationInfo, SchemaInfo,
+};
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
 use crate::result::{ColumnInfo, ResultChunk};
@@ -183,6 +185,24 @@ pub trait Connection: Send {
     ///
     /// [`Connection::schemas`]와 같다.
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;
+
+    /// `parent` 아래에 트리가 보일 객체 묶음과 그 순서. 이 DB에 없는 종류는 넣지 않는다(SQLite에는 함수가
+    /// 없다 등). 화면은 여기 없는 묶음을 [`Connection::objects`]로 부르지 않는다.
+    ///
+    /// 연결을 맺은 뒤 바뀌지 않는다. 서버 종류에 따라 다를 수 있다(MariaDB에만 시퀀스가 있다).
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];
+
+    /// `scope` 안의 `group` 객체. 이름순이고 이름이 없는 것은 뒤다. 없는 스키마나 관계, 그 자리에 없는
+    /// 묶음은 빈 목록이다. 정보([`ObjectInfo::detail`])는 늘 `group`의 것이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError>;
 }
 
 /// 문장을 실행한 결과.

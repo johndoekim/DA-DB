@@ -1,15 +1,20 @@
 //! 스키마 트리가 쓰는 카탈로그 조회. 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`,
-//! `pg_index`)를 직접 읽는다.
+//! `pg_index`, `pg_proc`, `pg_constraint`, `pg_trigger`)를 직접 읽는다.
 //!
 //! `information_schema`는 쓰지 않는다. 권한이 있는 객체만 보여 주고, 뷰가 무거워 큰 카탈로그에서 느리고,
 //! 구체화 뷰가 없다. 이름은 SQL에 붙이지 않고 매개변수로 넘긴다.
+//!
+//! 조회는 이름 없는 문장으로 한 번 왕복한다(`query_typed`). 이름 있는 준비 문장은 pgbouncer transaction 모드에서
+//! 준비 문장을 따라가지 않는 설정(`max_prepared_statements = 0`, 1.21 앞)이면 다음 트랜잭션이 다른 서버 연결로
+//! 가서 깨진다(#68).
 
 use dadb_core::{
-    BoxError, ColumnKey, ColumnMeta, Nullability, QueryError, RelationInfo, RelationKind,
-    SchemaInfo,
+    BoxError, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
+    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
 };
 use tokio_postgres::Client;
-use tokio_postgres::types::ToSql;
+use tokio_postgres::types::{ToSql, Type};
 
 use crate::cancel::PgCancelHandle;
 use crate::error::query_error;
@@ -77,7 +82,7 @@ pub(crate) async fn relations(
     cancel: &PgCancelHandle,
     schema: &str,
 ) -> Result<Vec<RelationInfo>, QueryError> {
-    let rows = query(client, cancel, RELATIONS_SQL, &[&schema]).await?;
+    let rows = query(client, cancel, RELATIONS_SQL, &[(&schema, Type::TEXT)]).await?;
     rows.iter()
         .map(|row| {
             let name: String = row.try_get(0).map_err(unexpected)?;
@@ -96,7 +101,13 @@ pub(crate) async fn columns(
     schema: &str,
     relation: &str,
 ) -> Result<Vec<ColumnMeta>, QueryError> {
-    let rows = query(client, cancel, COLUMNS_SQL, &[&schema, &relation]).await?;
+    let rows = query(
+        client,
+        cancel,
+        COLUMNS_SQL,
+        &[(&schema, Type::TEXT), (&relation, Type::TEXT)],
+    )
+    .await?;
     rows.iter()
         .map(|row| {
             let name: String = row.try_get(0).map_err(unexpected)?;
@@ -121,14 +132,278 @@ pub(crate) async fn columns(
         .collect()
 }
 
+/// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절).
+pub(crate) fn object_groups(parent: GroupParent) -> &'static [ObjectGroup] {
+    match parent {
+        GroupParent::Schema => &[
+            ObjectGroup::Functions,
+            ObjectGroup::Procedures,
+            ObjectGroup::Sequences,
+        ],
+        GroupParent::Relation(RelationKind::Table | RelationKind::PartitionedTable) => &[
+            ObjectGroup::Constraints,
+            ObjectGroup::Indexes,
+            ObjectGroup::Triggers,
+        ],
+        GroupParent::Relation(RelationKind::View) => &[ObjectGroup::Triggers],
+        GroupParent::Relation(RelationKind::MaterializedView) => &[ObjectGroup::Indexes],
+        GroupParent::Relation(RelationKind::ForeignTable) => {
+            &[ObjectGroup::Constraints, ObjectGroup::Triggers]
+        }
+    }
+}
+
+/// 스키마 안의 함수(`prokind` `f` 보통, `a` 집계, `w` 윈도)나 프로시저(`p`). `$2`가 참이면 프로시저다.
+/// `prokind`는 PostgreSQL 11+다. 인자는 겹쳐 정의한 함수를 가르는 표기(`pg_get_function_identity_arguments`)이고,
+/// 같은 이름 안에서도 바이트 순이 되게 `"C"` 정렬로 견준다.
+const ROUTINES_SQL: &str = "SELECT p.proname::text, p.prokind, \
+            pg_catalog.pg_get_function_identity_arguments(p.oid) \
+     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+     WHERE n.nspname = $1 AND (p.prokind = 'p') = $2 \
+     ORDER BY p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) COLLATE \"C\"";
+
+/// 스키마 안의 시퀀스.
+const SEQUENCES_SQL: &str = "SELECT c.relname::text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relkind = 'S' \
+     ORDER BY c.relname";
+
+/// 관계의 제약. NOT NULL 제약(`n`, PostgreSQL 18+)은 열에 보이므로 빼고, 제약 트리거(`t`)는 트리거에
+/// 보이므로 뺀다. 열은 제약에 적은 순서이고, 외래 키는 대상 관계와 대상 열도 같은 순서로 가져온다.
+/// 부모 제약이 있는 제약(`conparentid`)은 뺀다. 파티션 테이블을 가리키는 외래 키에 서버가 대상 파티션마다 더
+/// 만드는 자식 제약이다(psql `\d`와 같다, 11+). 파티션의 제약도 부모의 것이지만 파티션은 트리에 보이지 않는다.
+const CONSTRAINTS_SQL: &str = "SELECT con.conname::text, con.contype, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord), \
+            fn.nspname::text, fc.relname::text, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord) \
+     FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
+     LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('p', 'u', 'f', 'c', 'x') \
+       AND con.conparentid = 0 \
+     ORDER BY con.conname";
+
+/// 관계의 인덱스. 열은 키 열(`indnkeyatts`, `INCLUDE` 열은 뺀다)이고, 식 인덱스는 그 자리에 식 글자가 온다.
+/// 열은 따옴표 없는 원래 이름(`attname`)이다. `pg_get_indexdef`는 열 이름에도 따옴표를 붙여 식에만 쓴다
+/// (`indkey`의 그 자리가 0).
+const INDEXES_SQL: &str = "SELECT ic.relname::text, i.indisprimary, i.indisunique, \
+            ARRAY(SELECT CASE WHEN i.indkey[k - 1] <> 0 \
+                              THEN (SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+                                    WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1]) \
+                              ELSE pg_catalog.pg_get_indexdef(i.indexrelid, k, true) END \
+                  FROM generate_series(1, i.indnkeyatts) AS k ORDER BY k) \
+     FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+     JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 \
+     ORDER BY ic.relname";
+
+/// 관계의 트리거. 외래 키 등이 만든 내부 트리거(`tgisinternal`)는 뺀다.
+const TRIGGERS_SQL: &str = "SELECT t.tgname::text, t.tgtype \
+     FROM pg_catalog.pg_trigger t \
+     JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal \
+     ORDER BY t.tgname";
+
+pub(crate) async fn objects(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    scope: ObjectScope<'_>,
+    group: ObjectGroup,
+) -> Result<Vec<ObjectInfo>, QueryError> {
+    match (scope, group) {
+        (ObjectScope::Schema(schema), ObjectGroup::Functions | ObjectGroup::Procedures) => {
+            let procedures = group == ObjectGroup::Procedures;
+            let params: [(&(dyn ToSql + Sync), Type); 2] =
+                [(&schema, Type::TEXT), (&procedures, Type::BOOL)];
+            let rows = query(client, cancel, ROUTINES_SQL, &params).await?;
+            rows.iter().map(routine).collect()
+        }
+        (ObjectScope::Schema(schema), ObjectGroup::Sequences) => {
+            let rows = query(client, cancel, SEQUENCES_SQL, &[(&schema, Type::TEXT)]).await?;
+            rows.iter()
+                .map(|row| {
+                    Ok(ObjectInfo {
+                        name: Some(text(row, 0)?.into()),
+                        detail: ObjectDetail::Sequence,
+                    })
+                })
+                .collect()
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Constraints) => {
+            let rows = query(
+                client,
+                cancel,
+                CONSTRAINTS_SQL,
+                &relation_params(&schema, &relation),
+            )
+            .await?;
+            rows.iter().map(constraint).collect()
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Indexes) => {
+            let rows = query(
+                client,
+                cancel,
+                INDEXES_SQL,
+                &relation_params(&schema, &relation),
+            )
+            .await?;
+            rows.iter().map(index).collect()
+        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Triggers) => {
+            let rows = query(
+                client,
+                cancel,
+                TRIGGERS_SQL,
+                &relation_params(&schema, &relation),
+            )
+            .await?;
+            rows.iter()
+                .map(|row| {
+                    let (timing, events) = trigger_shape(row.try_get(1).map_err(unexpected)?);
+                    Ok(ObjectInfo {
+                        name: Some(text(row, 0)?.into()),
+                        detail: ObjectDetail::Trigger { timing, events },
+                    })
+                })
+                .collect()
+        }
+        // 자리에 없는 묶음(스키마의 인덱스 등)은 빈 목록이다.
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn routine(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
+    Ok(ObjectInfo {
+        name: Some(text(row, 0)?.into()),
+        detail: ObjectDetail::Routine {
+            kind: routine_kind(row.try_get(1).map_err(unexpected)?)?,
+            arguments: text(row, 2)?.into(),
+        },
+    })
+}
+
+fn constraint(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
+    let code: i8 = row.try_get(1).map_err(unexpected)?;
+    let kind = match u8::try_from(code).map(char::from) {
+        Ok('p') => ConstraintKind::PrimaryKey,
+        Ok('u') => ConstraintKind::Unique,
+        Ok('f') => ConstraintKind::ForeignKey(ForeignTarget {
+            schema: text(row, 3)?.into(),
+            relation: text(row, 4)?.into(),
+            columns: texts(row, 5)?,
+        }),
+        Ok('c') => ConstraintKind::Check,
+        Ok('x') => ConstraintKind::Exclusion,
+        _ => return Err(unexpected(format!("모르는 제약 종류(contype): {code}"))),
+    };
+    Ok(ObjectInfo {
+        name: Some(text(row, 0)?.into()),
+        detail: ObjectDetail::Constraint {
+            kind,
+            columns: texts(row, 2)?,
+        },
+    })
+}
+
+fn index(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
+    let primary: bool = row.try_get(1).map_err(unexpected)?;
+    let unique: bool = row.try_get(2).map_err(unexpected)?;
+    let key = if primary {
+        IndexKey::Primary
+    } else if unique {
+        IndexKey::Unique
+    } else {
+        IndexKey::Plain
+    };
+    Ok(ObjectInfo {
+        name: Some(text(row, 0)?.into()),
+        detail: ObjectDetail::Index {
+            key,
+            columns: texts(row, 3)?,
+        },
+    })
+}
+
+fn text(row: &tokio_postgres::Row, index: usize) -> Result<String, QueryError> {
+    row.try_get(index).map_err(unexpected)
+}
+
+fn texts(row: &tokio_postgres::Row, index: usize) -> Result<Box<[Box<str>]>, QueryError> {
+    let items: Vec<String> = row.try_get(index).map_err(unexpected)?;
+    Ok(items.into_iter().map(String::into_boxed_str).collect())
+}
+
+/// `pg_proc.prokind`(`"char"`)를 함수 종류로 바꾼다.
+fn routine_kind(kind: i8) -> Result<RoutineKind, QueryError> {
+    match u8::try_from(kind).map(char::from) {
+        Ok('f') => Ok(RoutineKind::Function),
+        Ok('a') => Ok(RoutineKind::Aggregate),
+        Ok('w') => Ok(RoutineKind::Window),
+        Ok('p') => Ok(RoutineKind::Procedure),
+        _ => Err(unexpected(format!("모르는 함수 종류(prokind): {kind}"))),
+    }
+}
+
+/// `pg_trigger.tgtype`의 비트(서버 `pg_trigger.h`의 `TRIGGER_TYPE_*`).
+const TRIGGER_BEFORE: i16 = 1 << 1;
+const TRIGGER_INSERT: i16 = 1 << 2;
+const TRIGGER_DELETE: i16 = 1 << 3;
+const TRIGGER_UPDATE: i16 = 1 << 4;
+const TRIGGER_TRUNCATE: i16 = 1 << 5;
+const TRIGGER_INSTEAD: i16 = 1 << 6;
+
+/// `tgtype`을 때와 사건으로 나눈다. 사건은 `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` 순이다.
+fn trigger_shape(tgtype: i16) -> (TriggerTiming, Box<[TriggerEvent]>) {
+    let timing = if tgtype & TRIGGER_INSTEAD != 0 {
+        TriggerTiming::InsteadOf
+    } else if tgtype & TRIGGER_BEFORE != 0 {
+        TriggerTiming::Before
+    } else {
+        TriggerTiming::After
+    };
+    let events = [
+        (TRIGGER_INSERT, TriggerEvent::Insert),
+        (TRIGGER_UPDATE, TriggerEvent::Update),
+        (TRIGGER_DELETE, TriggerEvent::Delete),
+        (TRIGGER_TRUNCATE, TriggerEvent::Truncate),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| tgtype & bit != 0)
+    .map(|(_, event)| event)
+    .collect();
+    (timing, events)
+}
+
+/// 관계 하나를 가리키는 매개변수(`$1` 스키마, `$2` 관계).
+fn relation_params<'a>(
+    schema: &'a &'a str,
+    relation: &'a &'a str,
+) -> [(&'a (dyn ToSql + Sync), Type); 2] {
+    [(schema, Type::TEXT), (relation, Type::TEXT)]
+}
+
+/// 이름 없는 문장으로 한 번 왕복한다(모듈 설명). 매개변수 타입을 함께 넘긴다.
 async fn query(
     client: &Client,
     cancel: &PgCancelHandle,
     sql: &str,
-    params: &[&(dyn ToSql + Sync)],
+    params: &[(&(dyn ToSql + Sync), Type)],
 ) -> Result<Vec<tokio_postgres::Row>, QueryError> {
     client
-        .query(sql, params)
+        .query_typed(sql, params)
         .await
         .map_err(|err| query_error(err, cancel.was_requested()))
 }
@@ -151,9 +426,93 @@ fn unexpected(err: impl Into<BoxError>) -> QueryError {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{QueryError, RelationKind};
+    use dadb_core::{
+        GroupParent, ObjectGroup, QueryError, RelationKind, RoutineKind, TriggerEvent,
+        TriggerTiming,
+    };
 
-    use super::relation_kind;
+    use super::{object_groups, relation_kind, routine_kind, trigger_shape};
+
+    /// #68 수행계획서 3.2절의 PostgreSQL 줄.
+    #[test]
+    fn object_groups_follow_relation_kind() {
+        use ObjectGroup::{Constraints, Functions, Indexes, Procedures, Sequences, Triggers};
+        let cases: [(GroupParent, &[ObjectGroup]); 6] = [
+            (GroupParent::Schema, &[Functions, Procedures, Sequences]),
+            (
+                GroupParent::Relation(RelationKind::Table),
+                &[Constraints, Indexes, Triggers],
+            ),
+            (
+                GroupParent::Relation(RelationKind::PartitionedTable),
+                &[Constraints, Indexes, Triggers],
+            ),
+            (GroupParent::Relation(RelationKind::View), &[Triggers]),
+            (
+                GroupParent::Relation(RelationKind::MaterializedView),
+                &[Indexes],
+            ),
+            (
+                GroupParent::Relation(RelationKind::ForeignTable),
+                &[Constraints, Triggers],
+            ),
+        ];
+        for (parent, groups) in cases {
+            assert_eq!(object_groups(parent), groups, "{parent:?}");
+        }
+    }
+
+    #[test]
+    fn routine_kinds_map_from_prokind() {
+        let cases = [
+            (b'f', RoutineKind::Function),
+            (b'a', RoutineKind::Aggregate),
+            (b'w', RoutineKind::Window),
+            (b'p', RoutineKind::Procedure),
+        ];
+        for (code, kind) in cases {
+            assert_eq!(routine_kind(i8::try_from(code).unwrap()).unwrap(), kind);
+        }
+        assert!(matches!(
+            routine_kind(i8::try_from(b'x').unwrap()),
+            Err(QueryError::Unexpected(_))
+        ));
+    }
+
+    /// 서버가 `CREATE TRIGGER`로 남기는 값: 행 단위 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16,
+    /// TRUNCATE 32, INSTEAD 64.
+    #[test]
+    fn trigger_type_bits() {
+        // BEFORE INSERT OR UPDATE FOR EACH ROW
+        assert_eq!(
+            trigger_shape(1 | 2 | 4 | 16),
+            (
+                TriggerTiming::Before,
+                [TriggerEvent::Insert, TriggerEvent::Update].into()
+            )
+        );
+        // AFTER DELETE OR TRUNCATE FOR EACH STATEMENT
+        assert_eq!(
+            trigger_shape(8 | 32),
+            (
+                TriggerTiming::After,
+                [TriggerEvent::Delete, TriggerEvent::Truncate].into()
+            )
+        );
+        // INSTEAD OF UPDATE OR DELETE OR INSERT FOR EACH ROW: 사건은 정한 순서다.
+        assert_eq!(
+            trigger_shape(1 | 64 | 16 | 8 | 4),
+            (
+                TriggerTiming::InsteadOf,
+                [
+                    TriggerEvent::Insert,
+                    TriggerEvent::Update,
+                    TriggerEvent::Delete
+                ]
+                .into()
+            )
+        );
+    }
 
     #[test]
     fn relation_kinds_map_from_relkind() {

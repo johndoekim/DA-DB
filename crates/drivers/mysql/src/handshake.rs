@@ -48,9 +48,35 @@ pub(crate) enum AuthPath {
     Sha2FullRsa,
 }
 
+/// 서버 종류. 핸드셰이크의 서버 버전 글자로 가른다. MariaDB 서버는 그 안에 이름을 넣는다(`11.8.2-MariaDB-ubu2404`,
+/// 옛 클라이언트용 머리를 붙인 `5.5.5-10.11.6-MariaDB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flavor {
+    MySql,
+    MariaDb,
+}
+
+impl Flavor {
+    pub(crate) fn of(server_version: &[u8]) -> Self {
+        const MARIADB: &[u8] = b"mariadb";
+        if server_version
+            .windows(MARIADB.len())
+            .any(|window| window.eq_ignore_ascii_case(MARIADB))
+        {
+            Self::MariaDb
+        } else {
+            Self::MySql
+        }
+    }
+}
+
 /// 인증을 마친 연결.
 pub(crate) struct Established {
     pub packets: Packets<Stream>,
+    /// 서버 종류.
+    pub flavor: Flavor,
+    /// 서버 버전. MariaDB 서버는 옛 클라이언트용 머리(`5.5.5`)일 수 있어 종류와 함께 본다.
+    pub version: (u16, u16, u16),
     /// 서버와 맞춘 능력.
     pub capabilities: CapabilityFlags,
     /// 서버의 연결 번호. `KILL QUERY`가 가리킨다.
@@ -153,6 +179,8 @@ pub(crate) async fn handshake(
     let auth = authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await?;
     Ok(Established {
         packets,
+        flavor: Flavor::of(hello.server_version_ref()),
+        version: hello.server_version_parsed().unwrap_or((0, 0, 0)),
         capabilities,
         connection_id: hello.connection_id(),
         transport: if use_tls {

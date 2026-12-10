@@ -8,12 +8,15 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use dadb_core::{ColumnKey, Nullability, RelationKind};
+use dadb_core::{
+    ColumnKey, ConstraintKind, IndexKey, Nullability, ObjectDetail, ObjectGroup, RelationKind,
+    RoutineKind, TriggerEvent, TriggerTiming,
+};
 
 use crate::catalog_model::CatalogStatus;
 use crate::catalog_tree::{CatalogTree, LoadState, NodeId, NodeKind, Parent};
 
-/// 트리 하나 안에서 펼칠 수 있는 것. 연결된 행(트리 전체)과 스키마·관계 노드다.
+/// 트리 하나 안에서 펼칠 수 있는 것. 연결된 행(트리 전체)과 스키마·관계·폴더 노드다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TreeKey {
     Live,
@@ -60,6 +63,15 @@ impl LiveTree<'_> {
     }
 }
 
+/// 트리 노드를 펼칠 수 있는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    /// 자식이 있는 자리다(스키마, 관계, 폴더).
+    Expandable,
+    /// 자식이 없다(열, 객체).
+    Leaf,
+}
+
 /// 패널 목록의 행 하나. `live`는 그 행이 속한 트리의 자리([`LiveTree`] 목록)다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelRow {
@@ -67,12 +79,12 @@ pub enum PanelRow {
     Connection { index: usize },
     /// 측정 모드 연결(번호)
     Probe { index: usize },
-    /// 트리 노드. 깊이는 스키마 1, 관계 2, 열 3이다.
+    /// 트리 노드. 깊이는 스키마 1, 관계와 스키마의 폴더 2, 열과 관계의 폴더 3이다(폴더 안의 객체는 한 칸 더).
     Node {
         live: usize,
         id: NodeId,
         depth: usize,
-        expandable: bool,
+        fold: Fold,
     },
     /// 펼친 자리의 자식을 불러오는 중
     Loading {
@@ -126,7 +138,7 @@ impl PanelRow {
             Self::Node {
                 live,
                 id,
-                expandable: true,
+                fold: Fold::Expandable,
                 ..
             } => Some(Spot {
                 live,
@@ -236,14 +248,17 @@ fn push_nodes(
     expanded: &HashSet<TreeKey>,
 ) {
     for &id in tree.children(parent) {
-        let expandable = !matches!(tree.node(id).kind, NodeKind::Column { .. });
+        let fold = match tree.node(id).kind {
+            NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Group(_) => Fold::Expandable,
+            NodeKind::Column { .. } | NodeKind::Object { .. } => Fold::Leaf,
+        };
         rows.push(PanelRow::Node {
             live,
             id,
             depth,
-            expandable,
+            fold,
         });
-        if expandable && expanded.contains(&TreeKey::Node(id)) {
+        if fold == Fold::Expandable && expanded.contains(&TreeKey::Node(id)) {
             push_children(rows, live, tree, Parent::Node(id), depth + 1, expanded);
         }
     }
@@ -336,6 +351,70 @@ pub fn column_detail_text(type_name: &str, nullability: Nullability, key: Column
     }
 }
 
+/// 폴더(객체 묶음)의 이름.
+pub fn group_text(group: ObjectGroup) -> &'static str {
+    match group {
+        ObjectGroup::Functions => "함수",
+        ObjectGroup::Procedures => "프로시저",
+        ObjectGroup::Sequences => "시퀀스",
+        ObjectGroup::Constraints => "제약",
+        ObjectGroup::Indexes => "인덱스",
+        ObjectGroup::Triggers => "트리거",
+    }
+}
+
+/// 객체 행 오른쪽의 흐린 글. 이름이 없는 객체(SQLite 제약)는 이 글을 이름 자리에 보인다. 보일 것이 없으면
+/// (시퀀스) `None`이다.
+pub fn object_detail_text(detail: &ObjectDetail) -> Option<String> {
+    let list = |items: &[Box<str>]| items.join(", ");
+    Some(match detail {
+        ObjectDetail::Routine { kind, arguments } => match kind {
+            RoutineKind::Function | RoutineKind::Procedure => format!("({arguments})"),
+            RoutineKind::Aggregate => format!("({arguments}) · 집계"),
+            RoutineKind::Window => format!("({arguments}) · 윈도"),
+        },
+        ObjectDetail::Sequence => return None,
+        ObjectDetail::Index { key, columns } => match key {
+            IndexKey::Primary => format!("기본 키 ({})", list(columns)),
+            IndexKey::Unique => format!("고유 ({})", list(columns)),
+            IndexKey::Plain => format!("({})", list(columns)),
+        },
+        ObjectDetail::Constraint { kind, columns } => match kind {
+            ConstraintKind::PrimaryKey => format!("기본 키 ({})", list(columns)),
+            ConstraintKind::Unique => format!("고유 ({})", list(columns)),
+            ConstraintKind::ForeignKey(target) => format!(
+                "외래 키 ({}) → {}.{}",
+                list(columns),
+                target.schema,
+                target.relation
+            ),
+            ConstraintKind::Check => "검사".to_owned(),
+            ConstraintKind::Exclusion => "배제".to_owned(),
+        },
+        ObjectDetail::Trigger { timing, events } => {
+            let timing = match timing {
+                TriggerTiming::Before => "BEFORE",
+                TriggerTiming::After => "AFTER",
+                TriggerTiming::InsteadOf => "INSTEAD OF",
+            };
+            let events: Vec<&str> = events
+                .iter()
+                .map(|event| match event {
+                    TriggerEvent::Insert => "INSERT",
+                    TriggerEvent::Update => "UPDATE",
+                    TriggerEvent::Delete => "DELETE",
+                    TriggerEvent::Truncate => "TRUNCATE",
+                })
+                .collect();
+            if events.is_empty() {
+                timing.to_owned()
+            } else {
+                format!("{timing} {}", events.join(", "))
+            }
+        }
+    })
+}
+
 /// 옛 행 목록에서 새 행 목록으로 바뀐 구간. 앞뒤의 같은 행은 두고, 옛 목록의 `range`를 새 행 `count`개로
 /// 바꾸면 된다. 가상 목록을 처음부터 다시 만들면 스크롤 자리를 잃어서, 바뀐 구간만 바꾸려고 쓴다.
 pub fn changed_span(old: &[PanelRow], new: &[PanelRow]) -> (Range<usize>, usize) {
@@ -355,15 +434,20 @@ pub fn changed_span(old: &[PanelRow], new: &[PanelRow]) -> (Range<usize>, usize)
 mod tests {
     use std::collections::HashSet;
 
-    use dadb_core::{ColumnKey, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo};
+    use dadb_core::{
+        ColumnKey, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability, ObjectDetail,
+        ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+        TriggerEvent, TriggerTiming,
+    };
 
     use super::{
-        LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span, column_detail_text,
-        navigate, panel_rows, relation_kind_text,
+        Fold, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span,
+        column_detail_text, group_text, navigate, object_detail_text, panel_rows,
+        relation_kind_text,
     };
     use crate::catalog_model::CatalogStatus;
     use crate::catalog_session::{CatalogEvent, Loaded};
-    use crate::catalog_tree::{CatalogTree, NodeId, Parent};
+    use crate::catalog_tree::{CatalogTree, GroupTable, NodeId, Parent};
 
     /// 스키마 `[audit, public]`을 불러 둔 트리.
     fn schemas() -> CatalogTree {
@@ -434,7 +518,7 @@ mod tests {
             live,
             id,
             depth,
-            expandable: true,
+            fold: Fold::Expandable,
         }
     }
 
@@ -774,7 +858,7 @@ mod tests {
                 live: 0,
                 id: column,
                 depth: 3,
-                expandable: false
+                fold: Fold::Leaf
             })
         );
     }
@@ -908,6 +992,186 @@ mod tests {
         assert_eq!(
             column_detail_text("text", Nullability::Nullable, ColumnKey::Plain),
             "text"
+        );
+    }
+
+    /// 폴더는 펼칠 수 있고, 그 안의 객체는 펼칠 수 없다.
+    #[test]
+    fn folders_expand_and_objects_do_not() {
+        let mut tree = CatalogTree::new();
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Sequences],
+            GroupParent::Relation(_) => &[],
+        }));
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Schemas(vec![SchemaInfo {
+                name: "public".into(),
+            }])),
+        });
+        let public = load_public(&mut tree, &["users"]);
+        let (sequences, users) = (
+            tree.children(Parent::Node(public))[0],
+            tree.children(Parent::Node(public))[1],
+        );
+        let (id, _) = tree.request(Parent::Node(sequences)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Objects(vec![ObjectInfo {
+                name: Some("users_id_seq".into()),
+                detail: ObjectDetail::Sequence,
+            }])),
+        });
+        let sequence = tree.children(Parent::Node(sequences))[0];
+        let expanded = keys(&[
+            TreeKey::Live,
+            TreeKey::Node(public),
+            TreeKey::Node(sequences),
+        ]);
+
+        let rows = panel_rows(
+            1,
+            &[live(
+                LiveRow::Saved(0),
+                &tree,
+                CatalogStatus::Open,
+                &expanded,
+            )],
+        );
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0 },
+                node(public, 1),
+                node(sequences, 2),
+                PanelRow::Node {
+                    live: 0,
+                    id: sequence,
+                    depth: 3,
+                    fold: Fold::Leaf
+                },
+                node(users, 2),
+            ]
+        );
+    }
+
+    fn cols(names: &[&str]) -> Box<[Box<str>]> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    #[test]
+    fn folder_routine_and_index_texts() {
+        assert_eq!(group_text(ObjectGroup::Functions), "함수");
+        assert_eq!(group_text(ObjectGroup::Procedures), "프로시저");
+        assert_eq!(group_text(ObjectGroup::Sequences), "시퀀스");
+        assert_eq!(group_text(ObjectGroup::Constraints), "제약");
+        assert_eq!(group_text(ObjectGroup::Indexes), "인덱스");
+        assert_eq!(group_text(ObjectGroup::Triggers), "트리거");
+
+        let routine = |kind, arguments: &str| ObjectDetail::Routine {
+            kind,
+            arguments: arguments.into(),
+        };
+        let text = |detail: ObjectDetail| object_detail_text(&detail);
+        assert_eq!(
+            text(routine(RoutineKind::Function, "a integer, b text")).as_deref(),
+            Some("(a integer, b text)")
+        );
+        assert_eq!(
+            text(routine(RoutineKind::Function, "")).as_deref(),
+            Some("()")
+        );
+        assert_eq!(
+            text(routine(RoutineKind::Aggregate, "numeric")).as_deref(),
+            Some("(numeric) · 집계")
+        );
+        assert_eq!(
+            text(routine(RoutineKind::Window, "")).as_deref(),
+            Some("() · 윈도")
+        );
+        assert_eq!(
+            text(routine(RoutineKind::Procedure, "IN n integer")).as_deref(),
+            Some("(IN n integer)")
+        );
+        assert_eq!(text(ObjectDetail::Sequence), None);
+
+        let index = |key, columns: &[&str]| ObjectDetail::Index {
+            key,
+            columns: cols(columns),
+        };
+        assert_eq!(
+            text(index(IndexKey::Primary, &["id"])).as_deref(),
+            Some("기본 키 (id)")
+        );
+        assert_eq!(
+            text(index(IndexKey::Unique, &["a", "lower(b)"])).as_deref(),
+            Some("고유 (a, lower(b))")
+        );
+        assert_eq!(text(index(IndexKey::Plain, &["a"])).as_deref(), Some("(a)"));
+    }
+
+    #[test]
+    fn constraint_and_trigger_texts() {
+        let text = |detail: ObjectDetail| object_detail_text(&detail);
+        let constraint = |kind, columns: &[&str]| ObjectDetail::Constraint {
+            kind,
+            columns: cols(columns),
+        };
+        assert_eq!(
+            text(constraint(ConstraintKind::PrimaryKey, &["a", "b"])).as_deref(),
+            Some("기본 키 (a, b)")
+        );
+        assert_eq!(
+            text(constraint(ConstraintKind::Unique, &["code"])).as_deref(),
+            Some("고유 (code)")
+        );
+        assert_eq!(
+            text(constraint(
+                ConstraintKind::ForeignKey(ForeignTarget {
+                    schema: "app".into(),
+                    relation: "parent".into(),
+                    columns: cols(&["x", "y"]),
+                }),
+                &["a", "b"]
+            ))
+            .as_deref(),
+            Some("외래 키 (a, b) → app.parent")
+        );
+        assert_eq!(
+            text(constraint(ConstraintKind::Check, &["a"])).as_deref(),
+            Some("검사")
+        );
+        assert_eq!(
+            text(constraint(ConstraintKind::Exclusion, &[])).as_deref(),
+            Some("배제")
+        );
+
+        let trigger = |timing, events: &[TriggerEvent]| ObjectDetail::Trigger {
+            timing,
+            events: events.into(),
+        };
+        assert_eq!(
+            text(trigger(
+                TriggerTiming::Before,
+                &[TriggerEvent::Insert, TriggerEvent::Update]
+            ))
+            .as_deref(),
+            Some("BEFORE INSERT, UPDATE")
+        );
+        assert_eq!(
+            text(trigger(TriggerTiming::InsteadOf, &[TriggerEvent::Delete])).as_deref(),
+            Some("INSTEAD OF DELETE")
+        );
+        assert_eq!(
+            text(trigger(TriggerTiming::After, &[TriggerEvent::Truncate])).as_deref(),
+            Some("AFTER TRUNCATE")
+        );
+        assert_eq!(
+            text(trigger(TriggerTiming::After, &[])).as_deref(),
+            Some("AFTER"),
+            "때만 아는 트리거"
         );
     }
 

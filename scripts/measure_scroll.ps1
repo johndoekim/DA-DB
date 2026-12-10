@@ -13,8 +13,11 @@
 될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나 다시 재도 같은 이유(요청과 다른 조건)로 무효이면 더 재지 않고,
 PC가 잠겨도 멈춘다.
 판정 측정에서는 측정하는 동안 다른 프로세스가 CPU를 150%(코어 1.5개) 넘게 쓴 회도 무효다.
-S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b, -NoThrottle, -Sql, -ValuePanel)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
+S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
 다른 프로세스 부하로 무효로 하지 않는다.
+T2(#68)는 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 내린다. 큰 스키마를 펼친 채(-Expand) 재고,
+앱은 펼친 자리를 다 불러온 뒤에 시작한다. 결과 파일 머리 줄의 tree_rows는 트리 목록의 행 수, tree_top은 끝날 때
+목록 맨 위 행 번호다(T2가 실제로 내렸는지 본다).
 측정 조건(잠금 해제, 창 활성, AC 전원)과 결과 기록 형식은 mydocs/manual/perf_measurement.md에 있다.
 
 앱은 사용자의 연결 목록 대신 예시 연결 파일(scripts/fixtures/measure_connections.toml, 연결 10개)을 복사한 임시 설정 폴더
@@ -30,6 +33,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1,S1b,S0 -Priority High
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1 -NoThrottle
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big -Scenarios T2
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Runs 1 -Window 2560x1440 -Scenarios S1,S0,S2 -ValuePanel value
 
 결과 파일은 target/measure/scroll-<창>-<시각>-<회>.txt로 보관한다. 분석은 scripts/analyze_scroll.ps1로 한다.
@@ -43,8 +47,8 @@ param(
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 테스트 컨테이너만 쓴다.
   [Parameter(Mandatory)] [ValidatePattern('^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect,
   [string]$Password = '',
-  # 돌릴 시나리오(쉼표로 나눈 이름). S0·S1b는 조사용이다.
-  [ValidatePattern('^(S0|S1|S1b|S2|S3)(,(S0|S1|S1b|S2|S3))*$')] [string]$Scenarios = 'S1,S2,S3',
+  # 돌릴 시나리오(쉼표로 나눈 이름). S0·S1b·T2는 조사용이다.
+  [ValidatePattern('^(S0|S1|S1b|S2|S3|T2)(,(S0|S1|S1b|S2|S3|T2))*$')] [string]$Scenarios = 'S1,S2,S3',
   # 측정 프로세스의 우선순위.
   [ValidateSet('Normal', 'AboveNormal', 'High')] [string]$Priority = 'Normal',
   # 측정 프로세스의 코어 마스크(0x로 시작하는 16진수). 비우면 바꾸지 않는다.
@@ -67,11 +71,11 @@ $MissedLimit = @{ S1 = 0.005; S2 = 0.001 }
 # 판정 측정에서 이보다 다른 프로세스 CPU(코어 하나 = 100)가 크면 그 회는 무효다.
 $OtherCpuLimit = 150
 # 프레임이 없거나 못 잰 프레임이 있으면 그 회를 무효로 하는 시나리오(S3는 참고라 보지 않는다).
-$Checked = @('S0', 'S1', 'S1b', 'S2')
+$Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
 $scenarioList = @($Scenarios -split ',')
-# 조사용 실행(S0·S1b, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
+# 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
 # 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
-$Investigation = $NoThrottle -or [bool]$Sql -or [bool]$ValuePanel -or @($scenarioList | Where-Object { $_ -in 'S0', 'S1b' }).Count -gt 0
+$Investigation = $NoThrottle -or [bool]$Sql -or [bool]$ValuePanel -or @($scenarioList | Where-Object { $_ -in 'S0', 'S1b', 'T2' }).Count -gt 0
 # 결과 파일 헤더에 앱이 다시 읽어 남기는 값의 기댓값. v2·v3 파일에는 없고 늘 기본값이다.
 $expectedThrottle = if ($NoThrottle) { 'off/off' } else { 'default/default' }
 $expectedSql = if ($Sql) { 'custom' } else { 'default' }
@@ -352,10 +356,12 @@ for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $R
   "== {0}회: window={1} actual={2} physical={3} scale={4} refresh_hz={5} active={6} rows={7} {8}" -f $i, $f['window'], $f['actual'],
     $f['physical'], $f['scale'], $f['refresh_hz'], $f['active'], $f['rows'],
     $(if ($r.Valid) { '유효' } else { "무효(" + ($r.InvalidReasons -join ', ') + ")" }) | Out-Host
-  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} throttle={4} sql={5} panel={8} {6} other_cpu={7}%" -f $f['scenarios'], $f['cycles_per_us'],
+  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} throttle={4} sql={5} panel={8} tree_rows={9} tree_top={10} {6} other_cpu={7}%" -f $f['scenarios'], $f['cycles_per_us'],
     $f['cycles_per_us_end'], $f['journal_lost'], $f['throttle'], $f['sql'], ($r.Condition -replace '^# condition ', ''),
     $(if ($null -ne $r.OtherCpu) { $r.OtherCpu } else { '-' }),
-    $(if ($f.ContainsKey('panel')) { $f['panel'] } else { '-' }) | Out-Host
+    $(if ($f.ContainsKey('panel')) { $f['panel'] } else { '-' }),
+    $(if ($f.ContainsKey('tree_rows')) { $f['tree_rows'] } else { '-' }),
+    $(if ($f.ContainsKey('tree_top')) { $f['tree_top'] } else { '-' }) | Out-Host
   if ($r.Memory) {
     "   적재 {0:N0} ms, 적재 후 메모리: Private Bytes {1:N1} MB, 개인 작업 집합 {2:N1} MB, Working Set {3:N1} MB" -f $r.Memory.LoadedMs,
       ($r.Memory.PrivateBytes / 1MB), ($r.Memory.PrivateWorkingSet / 1MB), ($r.Memory.WorkingSet / 1MB) | Out-Host
@@ -401,7 +407,7 @@ if ($results.Count -gt $valid.Count) {
   if ($cells) { "  모든 시도 합계(무효 포함) 놓친 갱신: $($cells -join ', ')" }
 }
 $verdict = if ($Investigation) {
-  # S0·S1b가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
+  # S0·S1b·T2가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
   '판정 안 함(조사용 실행이다)'
 }
 elseif (@($Judged | Where-Object { $_ -notin $scenarioList }).Count -gt 0) {

@@ -43,7 +43,7 @@ foreach ($range in ($PCores -split ',' | Where-Object { $_ })) {
 
 $StalledBelow = 0.7
 $ComputeFrom = 0.9
-$ScenarioNames = @('S0', 'S1', 'S1b', 'S2', 'S3')
+$ScenarioNames = @('S0', 'S1', 'S1b', 'S2', 'S3', 'T2')
 $Classes = @('실행 못 함', '섞임', '계산', '모름')
 $Buckets = 15
 $CpuSlack = 1.02

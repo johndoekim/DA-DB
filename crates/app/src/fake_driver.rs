@@ -37,7 +37,7 @@
 //! 연결하고, 모양이 다른 연결 설정은 `UnsupportedTarget`으로 거절한다.
 //!
 //! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
-//! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
+//! 관계·객체 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
 //! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다. `hold_catalog_calls`를 켜면 조회가
 //! [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다(응답이 오는 때를 시간과 상관없이 정한다).
 //!
@@ -58,10 +58,11 @@ use std::time::Duration;
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
     ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date,
-    Driver, Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind,
-    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
-    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, VIEW_LIMITS, Value, begins_implicitly,
+    Driver, Execution, GroupParent, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
+    SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz,
+    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
+    begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -75,6 +76,10 @@ pub struct FakeCatalog {
     pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
     /// `search_path` 조회의 결과
     pub search_path: Vec<SchemaInfo>,
+    /// 부모 → 그 아래 객체 묶음(`object_groups`). 없는 부모는 묶음이 없다.
+    pub groups: HashMap<GroupParent, &'static [ObjectGroup]>,
+    /// (스키마, 관계(스키마 묶음이면 `None`), 묶음) → 객체들
+    pub objects: HashMap<(String, Option<String>, ObjectGroup), Vec<ObjectInfo>>,
 }
 
 impl FakeCatalog {
@@ -92,7 +97,19 @@ impl FakeCatalog {
             search_path: vec![SchemaInfo {
                 name: "public".into(),
             }],
+            groups: HashMap::new(),
+            objects: HashMap::new(),
         }
+    }
+
+    /// `scope` 안의 `group` 객체들을 넣는다. 묶음 표(`groups`)는 따로 넣는다.
+    pub fn set_objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+        objects: Vec<ObjectInfo>,
+    ) {
+        self.objects.insert(scope_key(scope, group), objects);
     }
 
     /// `schema` 안의 관계들을 넣는다.
@@ -131,9 +148,19 @@ impl FakeCatalog {
     }
 }
 
+/// `FakeCatalog.objects`의 열쇠.
+fn scope_key(scope: ObjectScope<'_>, group: ObjectGroup) -> (String, Option<String>, ObjectGroup) {
+    match scope {
+        ObjectScope::Schema(schema) => (schema.to_owned(), None, group),
+        ObjectScope::Relation { schema, relation } => {
+            (schema.to_owned(), Some(relation.to_owned()), group)
+        }
+    }
+}
+
 impl Default for FakeCatalog {
     /// 스키마 `audit`(관계 `log` 파티션 테이블), `public`(관계 `active_users` 뷰, `orders`·`users`
-    /// 테이블). `users`의 열은 `id int8` PK, `email text` NOT NULL, `note text`.
+    /// 테이블). `users`의 열은 `id int8` PK, `email text` NOT NULL, `note text`. 객체 묶음은 없다.
     fn default() -> Self {
         let mut catalog = Self::with_schemas(&["audit", "public"]);
         catalog.set_relations("audit", &[("log", RelationKind::PartitionedTable)]);
@@ -599,6 +626,41 @@ impl Connection for FakeConnection {
         Ok(self.catalog().search_path.clone())
     }
 
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        self.catalog()
+            .groups
+            .get(&parent)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        let (schema, place) = match scope {
+            ObjectScope::Schema(schema) => (schema, schema.to_owned()),
+            ObjectScope::Relation { schema, relation } => (schema, format!("{schema}.{relation}")),
+        };
+        self.catalog_call(format!("objects:{place}:{group:?}"))
+            .await?;
+        match schema {
+            "broken" => Err(QueryError::Server(server_error(
+                "42501",
+                "permission denied for schema broken",
+                None,
+            ))),
+            "gone" => Err(QueryError::ConnectionLost("fake catalog lost".into())),
+            _ => Ok(self
+                .catalog()
+                .objects
+                .get(&scope_key(scope, group))
+                .cloned()
+                .unwrap_or_default()),
+        }
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
         let state = Arc::clone(&self.state);
@@ -1012,8 +1074,9 @@ mod tests {
     use std::time::Duration;
 
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
-        QueryError, RelationKind, Route, Target, TlsMode, TransactionStatus,
+        AccessMode, ColumnKey, ConnectionConfig, Driver, GroupParent, IndexKey, NetworkTarget,
+        Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError,
+        RelationKind, Route, RoutineKind, Target, TlsMode, TransactionStatus,
     };
 
     use super::FakeDriver;
@@ -1090,6 +1153,94 @@ mod tests {
                 "relations:public",
                 "columns:public.users",
                 "relations:broken"
+            ]
+        );
+    }
+
+    /// 시험이 넣은 묶음 표와 객체를 그대로 돌려준다. 넣지 않은 자리는 비어 있다.
+    #[tokio::test]
+    async fn fake_objects_return_what_the_test_set() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let function = ObjectInfo {
+            name: Some("touch".into()),
+            detail: ObjectDetail::Routine {
+                kind: RoutineKind::Function,
+                arguments: "integer".into(),
+            },
+        };
+        let index = ObjectInfo {
+            name: Some("users_pkey".into()),
+            detail: ObjectDetail::Index {
+                key: IndexKey::Primary,
+                columns: Box::new(["id".into()]),
+            },
+        };
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog
+                .groups
+                .insert(GroupParent::Schema, &[ObjectGroup::Functions]);
+            catalog.groups.insert(
+                GroupParent::Relation(RelationKind::Table),
+                &[ObjectGroup::Indexes, ObjectGroup::Triggers],
+            );
+            catalog.set_objects(
+                ObjectScope::Schema("public"),
+                ObjectGroup::Functions,
+                vec![function.clone()],
+            );
+            catalog.set_objects(
+                ObjectScope::Relation {
+                    schema: "public",
+                    relation: "users",
+                },
+                ObjectGroup::Indexes,
+                vec![index.clone()],
+            );
+        }
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        let users = ObjectScope::Relation {
+            schema: "public",
+            relation: "users",
+        };
+        assert_eq!(
+            conn.object_groups(GroupParent::Relation(RelationKind::Table)),
+            [ObjectGroup::Indexes, ObjectGroup::Triggers]
+        );
+        assert_eq!(
+            conn.object_groups(GroupParent::Relation(RelationKind::View)),
+            [] as [ObjectGroup; 0]
+        );
+        assert_eq!(
+            conn.objects(ObjectScope::Schema("public"), ObjectGroup::Functions)
+                .await
+                .unwrap(),
+            [function]
+        );
+        assert_eq!(
+            conn.objects(users, ObjectGroup::Indexes).await.unwrap(),
+            [index]
+        );
+        assert_eq!(
+            conn.objects(users, ObjectGroup::Triggers).await.unwrap(),
+            [] as [ObjectInfo; 0]
+        );
+        let broken = conn
+            .objects(ObjectScope::Schema("broken"), ObjectGroup::Functions)
+            .await;
+        assert!(
+            matches!(&broken, Err(QueryError::Server(err)) if &*err.sqlstate == "42501"),
+            "{broken:?}"
+        );
+        assert_eq!(
+            *state.catalog_calls.lock().unwrap(),
+            [
+                "objects:public:Functions",
+                "objects:public.users:Indexes",
+                "objects:public.users:Triggers",
+                "objects:broken:Functions",
             ]
         );
     }

@@ -12,12 +12,16 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dadb_core::{ColumnMeta, Connection, QueryError, RelationInfo, SchemaInfo, Tunnel};
+use dadb_core::{
+    ColumnMeta, Connection, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
+    SchemaInfo, Tunnel,
+};
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
+use crate::catalog_tree::GroupTable;
 use crate::session::RunId;
 use crate::tunnel::explain_lost;
 
@@ -39,6 +43,12 @@ pub enum LoadTarget {
     },
     /// 서버가 이름을 찾는 스키마(`search_path`). 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다.
     SearchPath,
+    /// 스키마(`relation`이 `None`)나 관계 아래 묶음 하나의 객체 목록
+    Objects {
+        schema: Arc<str>,
+        relation: Option<Arc<str>>,
+        group: ObjectGroup,
+    },
 }
 
 /// 불러온 것.
@@ -49,6 +59,7 @@ pub enum Loaded {
     Columns(Vec<ColumnMeta>),
     /// 서버가 이름을 찾는 스키마(`search_path`). 찾는 순서다.
     SearchPath(Vec<SchemaInfo>),
+    Objects(Vec<ObjectInfo>),
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -68,6 +79,8 @@ enum Command {
 /// 트리 연결 하나의 주인. 버리면 실행 중인 조회에 취소를 보내고 트리 작업을 끝낸다(연결이 닫힌다).
 pub struct CatalogSession {
     handle: CatalogHandle,
+    /// 부모마다의 객체 묶음. 연결을 맺을 때 드라이버에게 읽었다.
+    groups: GroupTable,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -75,6 +88,11 @@ pub struct CatalogSession {
 impl CatalogSession {
     pub fn handle(&self) -> CatalogHandle {
         self.handle.clone()
+    }
+
+    /// 부모마다의 객체 묶음(폴더)과 그 순서.
+    pub fn groups(&self) -> GroupTable {
+        self.groups
     }
 }
 
@@ -111,11 +129,13 @@ impl CatalogHandle {
 }
 
 /// 트리 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때 쓴다.
+/// 객체 묶음 표는 연결을 맺은 뒤 바뀌지 않으므로 여기서 한 번 읽는다.
 pub(crate) fn start(
     connection: Box<dyn Connection>,
     cancel_wait: Duration,
     tunnel: Option<Arc<dyn Tunnel>>,
 ) -> (CatalogSession, UnboundedReceiver<CatalogEvent>) {
+    let groups = GroupTable::read(|parent| connection.object_groups(parent));
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -132,6 +152,7 @@ pub(crate) fn start(
             commands: commands.downgrade(),
             gate,
         },
+        groups,
         _commands: commands,
     };
     (session, events)
@@ -147,6 +168,8 @@ async fn run(
 ) {
     let mut queue: VecDeque<(LoadId, LoadTarget)> = VecDeque::new();
     let mut closed = false;
+    // 시작한 마지막 요청. 아래 `Begin::Cancelled`가 기대는 불변식을 확인한다.
+    let mut last_begun: Option<LoadId> = None;
     loop {
         let (id, target) = match queue.pop_front() {
             Some(next) => next,
@@ -158,6 +181,15 @@ async fn run(
                 None => return,
             },
         };
+        // 불변식: 트리 저장소는 `LoadId`를 늘리기만 하며 매기고, 화면은 매긴 순서대로 보내며, 이 작업은 받은 순서대로
+        // 시작한다. 그래서 시작하는 번호는 늘기만 한다. 게이트는 취소한 실행 번호까지를 모두 취소된 것으로 보므로, 이
+        // 불변식이 깨지면 뒤에 보낸 요청이 앞 요청의 취소에 걸려 이벤트 없이 건너뛰어지고 트리 자리가 불러오는 중에
+        // 머문다. 지금은 거둔 요청만 취소하므로 `Begin::Cancelled`는 오지 않는다.
+        debug_assert!(
+            last_begun.is_none_or(|last| last < id),
+            "트리 요청 번호는 늘기만 해야 한다: {last_begun:?} 뒤 {id:?}"
+        );
+        last_begun = Some(id);
         match gate.begin(RunId(id.0), cancel_wait).await {
             Begin::Go => {}
             Begin::Cancelled => continue,
@@ -208,6 +240,17 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .await
             .map(Loaded::Columns),
         LoadTarget::SearchPath => connection.search_path().await.map(Loaded::SearchPath),
+        LoadTarget::Objects {
+            schema,
+            relation,
+            group,
+        } => {
+            let scope = match relation {
+                Some(relation) => ObjectScope::Relation { schema, relation },
+                None => ObjectScope::Schema(schema),
+            };
+            connection.objects(scope, *group).await.map(Loaded::Objects)
+        }
     }
 }
 
@@ -218,7 +261,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, QueryError, Route, Target,
+        AccessMode, ConnectionConfig, Driver, GroupParent, NetworkTarget, ObjectDetail,
+        ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError, RelationKind, Route, Target,
         TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -397,5 +441,71 @@ mod tests {
         let names: Vec<&str> = path.iter().map(|schema| &*schema.name).collect();
         assert_eq!(names, ["public"]);
         assert_eq!(calls(&state), ["search_path"]);
+    }
+
+    /// 묶음 표는 연결을 맺을 때 읽고, 객체는 스키마·관계 자리마다 불러온다.
+    #[tokio::test]
+    async fn reads_groups_and_loads_objects() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog
+                .groups
+                .insert(GroupParent::Schema, &[ObjectGroup::Functions]);
+            catalog.set_objects(
+                ObjectScope::Relation {
+                    schema: "public",
+                    relation: "users",
+                },
+                ObjectGroup::Indexes,
+                vec![ObjectInfo {
+                    name: Some("users_pkey".into()),
+                    detail: ObjectDetail::Sequence,
+                }],
+            );
+        }
+        let connection = driver.connect(&config()).await.unwrap();
+        let (session, mut events) = start(connection, Duration::from_secs(5), None);
+
+        assert_eq!(
+            session.groups().groups(GroupParent::Schema),
+            [ObjectGroup::Functions]
+        );
+        assert_eq!(
+            session
+                .groups()
+                .groups(GroupParent::Relation(RelationKind::Table)),
+            []
+        );
+        session.handle().load(
+            LoadId(1),
+            LoadTarget::Objects {
+                schema: "public".into(),
+                relation: Some("users".into()),
+                group: ObjectGroup::Indexes,
+            },
+        );
+        session.handle().load(
+            LoadId(2),
+            LoadTarget::Objects {
+                schema: "public".into(),
+                relation: None,
+                group: ObjectGroup::Functions,
+            },
+        );
+
+        let Ok(Loaded::Objects(indexes)) = next(&mut events).await.result else {
+            panic!("객체 결과여야 한다");
+        };
+        let Ok(Loaded::Objects(functions)) = next(&mut events).await.result else {
+            panic!("객체 결과여야 한다");
+        };
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(functions, []);
+        assert_eq!(
+            calls(&state),
+            ["objects:public.users:Indexes", "objects:public:Functions"]
+        );
     }
 }
