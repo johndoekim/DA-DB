@@ -48,6 +48,8 @@ pub const EMPTY_TEXT: &str = "(비어 있음)";
 
 /// 목록 한 줄의 높이.
 const ROW_HEIGHT: Pixels = px(24.);
+/// 설명이 있는 줄에서 이름이 쓸 수 있는 가장 큰 너비.
+const NAME_WIDTH: Pixels = px(160.);
 
 /// 보일 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -864,7 +866,8 @@ const OBJECT_IDS: [&str; 3] = [
     "object-object-detail",
 ];
 
-/// 목록 한 줄: 이름과 흐린 설명.
+/// 목록 한 줄: 이름과 흐린 설명. 이름은 설명에 자리를 남기도록 너비를 줄인다. 설명이 없으면(설명을 이름 자리에
+/// 둔 이름 없는 객체, 시퀀스) 이름이 줄 너비를 다 쓴다.
 fn list_row(
     [row, name_id, detail_id]: [&'static str; 3],
     ix: usize,
@@ -886,17 +889,24 @@ fn list_row(
                 .id((name_id, ix))
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
-                .flex_none()
-                .max_w(px(160.)),
+                .map(|label| {
+                    if detail.is_empty() {
+                        label.flex_1().min_w_0()
+                    } else {
+                        label.flex_none().max_w(NAME_WIDTH)
+                    }
+                }),
         )
-        .child(
-            Label::new(detail)
-                .id((detail_id, ix))
-                .text_color(muted)
-                .truncate()
-                .flex_1()
-                .min_w_0(),
-        )
+        .when(!detail.is_empty(), |row| {
+            row.child(
+                Label::new(detail)
+                    .id((detail_id, ix))
+                    .text_color(muted)
+                    .truncate()
+                    .flex_1()
+                    .min_w_0(),
+            )
+        })
 }
 
 /// 탭 자리에 보일 한 줄 글.

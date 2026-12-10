@@ -7,8 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
-    NameScope, Nullability, ObjectGroup, ObjectScope, RelationDetails, RelationKind, RelationSizes,
+    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap, DdlTarget,
+    IdentityKind, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    RelationDetails, RelationKind, RelationSizes,
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -19,9 +20,9 @@ use gpui_kit::{
 use super::tree_gaps::menu_texts;
 use super::tree_objects::object_catalog;
 use super::{
-    Fixture, calls, child_count, click, clipboard, connect_with, editor_text, exists, let_settle,
-    menu_item, open_main_view, press, render, set_catalog, settle, shown, toggle, tree_node,
-    wait_row, wait_tree,
+    Fixture, calls, child_count, click, clipboard, connect_with, editor_focused, editor_text,
+    exists, let_settle, menu_item, open_main_view, press, render, set_catalog, settle, shown,
+    toggle, tree_node, wait_row, wait_tree,
 };
 use crate::catalog_tree::{NodeId, Parent};
 use crate::fake_driver::{FakeCatalog, FakeState};
@@ -306,8 +307,23 @@ fn info_opens_columns_and_group_tabs(cx: &mut TestAppContext) {
 /// Alt+Enter는 고른 객체를 `DDL` 탭으로 연다. 객체는 탭 줄이 없고, 머리 줄에 자리를 보인다.
 #[gpui_kit::test]
 fn alt_enter_opens_object_ddl(cx: &mut TestAppContext) {
-    let (handle, view, _, _fx, users) = opened(cx);
+    let (handle, view, state, _fx, users) = opened(cx);
     let pkey = users_pkey(cx, handle, &view, users);
+
+    // 스키마는 열지 않는다.
+    let public = tree_node(cx, &view, &["public"]);
+    click(cx, handle, ("tree-node", public as usize));
+    press(cx, handle, "alt-enter");
+    let_settle(cx);
+    assert!(panel(cx, &view).is_none());
+    let inspected = state
+        .catalog_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.starts_with("ddl:") || call.starts_with("details:"))
+        .count();
+    assert_eq!(inspected, 0);
 
     click(cx, handle, ("tree-node", pkey as usize));
     press(cx, handle, "alt-enter");
@@ -382,6 +398,10 @@ fn copy_and_open_in_new_tab(cx: &mut TestAppContext) {
 
     assert_eq!(editor_text(cx, &view), USERS_DDL);
     assert_eq!(active_connection(cx, &view), live);
+    assert!(
+        editor_focused(cx, handle, &view),
+        "새 탭의 에디터로 포커스가 간다"
+    );
     let_settle(cx);
     assert_eq!(
         *state.executed.lock().unwrap(),
@@ -503,6 +523,13 @@ fn disconnect_keeps_text_without_refresh(cx: &mut TestAppContext) {
     click(cx, handle, "object-open-tab");
     settle(cx, |cx| editor_text(cx, &view) == USERS_DDL);
     assert_eq!(active_connection(cx, &view), None);
+
+    // 다시 연결해도 패널은 옛 연결의 것이라 새로고침되지 않는다. 트리에서 다시 열면 된다.
+    connect_with(cx, handle, &view, &state, "pw");
+    wait_tree(cx, handle, &view);
+    render(cx, handle);
+    assert!(!cx.update(|cx| panel.read(cx).refreshable()));
+    assert_eq!(panel_text(cx, &view).as_deref(), Some(USERS_DDL));
 }
 
 /// 새로고침은 보이는 탭을 다시 불러온다.
@@ -592,4 +619,102 @@ fn typing_in_panel_editor_changes_nothing(cx: &mut TestAppContext) {
     let_settle(cx);
 
     assert_eq!(panel_text(cx, &view).as_deref(), Some(USERS_DDL));
+}
+
+/// 함수는 인자 표기와 함께 연다. 같은 이름으로 겹쳐 정의한 함수를 가른다. 없는 DDL은 사라졌다고 알린다.
+#[gpui_kit::test]
+fn function_opens_with_its_arguments(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx, _) = opened(cx);
+    let public = tree_node(cx, &view, &["public"]);
+    let functions = child_at(cx, &view, public, 0);
+    toggle(cx, handle, functions);
+    settle(cx, |cx| child_count(cx, &view, functions) == 1);
+    render(cx, handle);
+    let add_one = child_at(cx, &view, functions, 0);
+    wait_row(cx, handle, add_one);
+
+    // 객체 메뉴: 이름 복사, DDL 보기
+    menu_item(cx, handle, ("tree-node", add_one as usize), 1);
+    settle(cx, |cx| exists(cx, handle, "object-missing"));
+
+    assert_eq!(calls(&state, "ddl:public:Functions:add_one(n integer)"), 1);
+    assert_eq!(
+        shown(cx, handle, "object-title").as_deref(),
+        Some("함수 add_one(n integer)")
+    );
+    assert_eq!(
+        shown(cx, handle, "object-subtitle").as_deref(),
+        Some("public")
+    );
+    assert_eq!(
+        shown(cx, handle, "object-missing").as_deref(),
+        Some("이 객체가 없다(지워졌거나 이름이 바뀌었다)")
+    );
+}
+
+/// 패널 요청이 연결 끊김으로 실패하면 그 에러를 보이고, 트리도 끊긴 것으로 둔다. 새로고침은 꺼진다.
+#[gpui_kit::test]
+fn lost_connection_fails_request_and_tree(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx, users) = opened(cx);
+    state.lose_catalog.store(true, Ordering::SeqCst);
+
+    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    settle(cx, |cx| exists(cx, handle, "object-error"));
+
+    let error = shown(cx, handle, "object-error").unwrap();
+    assert!(error.contains("연결이 끊겼습니다"), "{error}");
+    settle(cx, |cx| exists(cx, handle, "tree-status"));
+    let status = shown(cx, handle, "tree-status").unwrap();
+    assert!(status.starts_with("트리 연결이 끊겼다: "), "{status}");
+    let panel = panel(cx, &view).unwrap();
+    assert!(!cx.update(|cx| panel.read(cx).refreshable()));
+
+    // 끊긴 뒤 다른 탭을 열면 보내지 않고 끊긴 원인을 보인다.
+    let orders = tree_node(cx, &view, &["public", "orders"]);
+    menu_item(cx, handle, ("tree-node", orders as usize), 2);
+    settle(cx, |cx| exists(cx, handle, "object-error"));
+    assert_eq!(calls(&state, "details:public.orders"), 0);
+}
+
+/// 묶음 탭에서 이름 없는 객체는 설명을 이름 자리에 두고 줄 너비를 다 쓴다(실제 앱 확인에서 긴 외래 키 설명이
+/// 이름 너비에서 잘렸다).
+#[gpui_kit::test]
+fn unnamed_object_row_uses_full_width(cx: &mut TestAppContext) {
+    let mut catalog = panel_catalog();
+    catalog.set_objects(
+        ObjectScope::Relation {
+            schema: "public",
+            relation: "users",
+        },
+        ObjectGroup::Constraints,
+        vec![ObjectInfo {
+            name: None,
+            detail: ObjectDetail::Constraint {
+                kind: ConstraintKind::Unique,
+                columns: Box::new([
+                    "first_long_column_name".into(),
+                    "second_long_column_name".into(),
+                ]),
+            },
+        }],
+    );
+    let (handle, _view, _, _fx, users) = opened_with(cx, catalog);
+    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    settle(cx, |cx| exists(cx, handle, "object-summary"));
+
+    click_tab(cx, handle, 1);
+    let name = ("object-object-name", 0usize);
+    settle(cx, |cx| exists(cx, handle, name));
+    assert_eq!(
+        shown(cx, handle, name).as_deref(),
+        Some("고유 (first_long_column_name, second_long_column_name)")
+    );
+    let width = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(name).bounds().size.width
+        })
+        .unwrap();
+    assert!(width > gpui_kit::px(300.), "{width:?}");
+    assert!(!exists(cx, handle, ("object-object-detail", 0usize)));
 }
