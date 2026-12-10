@@ -18,9 +18,11 @@ mod tunnel;
 mod value;
 
 pub use catalog::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupLevel, GroupParent, IndexKey,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationInfo, RelationKind,
-    RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, sort_objects,
+    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap, DdlTarget,
+    ForeignTarget, GroupLevel, GroupParent, IdentityKind, IndexKey, NameScope, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationDetails, RelationInfo,
+    RelationKind, RelationSizes, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    sort_objects,
 };
 pub use complete::{
     CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn, DerivedColumns,
@@ -40,13 +42,13 @@ pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };
 pub use export::{CSV_BOM, TextTable, write_field, write_name};
-pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier};
+pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
-    ClientCopy, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion, begins_implicitly,
-    client_copy, create_index_terms, create_trigger_shape, find_risks, insert_after_statement,
-    is_commit, is_read_only_sql, lifts_read_only, mask_secrets, split_statements,
-    statements_to_run,
+    ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
+    begins_implicitly, client_copy, create_index_terms, create_table_columns, create_trigger_shape,
+    find_risks, insert_after_statement, is_commit, is_read_only_sql, lifts_read_only, mask_secrets,
+    split_statements, statements_to_run,
 };
 pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};

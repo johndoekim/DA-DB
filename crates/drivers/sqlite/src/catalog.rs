@@ -4,9 +4,9 @@
 //! 식 인덱스의 식도 저장된 `CREATE INDEX` 글에서 읽는다(core `create_trigger_shape`, `create_index_terms`).
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability,
-    ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind, SchemaInfo, SqlDialect,
-    TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind, SchemaInfo,
+    SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, Row};
@@ -24,7 +24,7 @@ const RELATIONS_SQL: &str = "SELECT name, type FROM pragma_table_list \
 const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?2, ?1) \
      WHERE hidden <> 1 ORDER BY cid";
 
-const SCHEMA_EXISTS_SQL: &str =
+pub(crate) const SCHEMA_EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ?1 COLLATE NOCASE)";
 
 /// 이름 칸. SQLite 엔진은 이름이 UTF-8인지 검사하지 않으므로 깨진 글자는 `U+FFFD`로 바꾼다. 하나 때문에 목록 전체가
@@ -92,6 +92,20 @@ pub(crate) fn columns(
     Ok(found)
 }
 
+/// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 인덱스와 트리거는 스키마(`sqlite_schema`) 안에서 하나다
+/// (`DROP INDEX 스키마.이름`). 제약은 이름이 없지만 테이블 정의 안의 것이다. 함수·프로시저·시퀀스는 SQLite
+/// 엔진에 없어 묶음 높이를 따른다.
+pub(crate) fn name_scope(group: ObjectGroup) -> NameScope {
+    match group {
+        ObjectGroup::Constraints => NameScope::Relation,
+        ObjectGroup::Functions
+        | ObjectGroup::Procedures
+        | ObjectGroup::Sequences
+        | ObjectGroup::Indexes
+        | ObjectGroup::Triggers => NameScope::Schema,
+    }
+}
+
 /// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절). SQLite 엔진에는 함수·프로시저·시퀀스가 없고, 뷰에는 트리거만 걸 수
 /// 있다. 가상 테이블도 테이블이라 폴더는 같지만 객체가 없다.
 pub(crate) fn object_groups(parent: GroupParent) -> &'static [ObjectGroup] {
@@ -144,12 +158,12 @@ pub(crate) fn objects(
 
 /// 이 스키마의 `sqlite_schema`. 스키마 이름은 매개변수로 넘길 수 없어 큰따옴표로 감싸 붙인다. `objects`가 먼저
 /// 있는 스키마인지 확인한다.
-fn schema_table(schema: &str) -> String {
+pub(crate) fn schema_table(schema: &str) -> String {
     format!("\"{}\".sqlite_schema", schema.replace('"', "\"\""))
 }
 
 /// 글 칸. 이름 칸처럼 깨진 UTF-8은 `U+FFFD`로 바꾼다. NULL은 `None`이다.
-fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Box<str>>> {
+pub(crate) fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Box<str>>> {
     match row.get_ref(index)? {
         ValueRef::Null => Ok(None),
         value => Ok(Some(String::from_utf8_lossy(value.as_bytes()?).into())),

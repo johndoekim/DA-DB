@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, ServerError, TransactionStatus, TransactionWatch,
-    Transport, Value,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
+    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -22,6 +22,7 @@ use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
 use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
+use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
 use crate::handshake::{Established, Flavor};
@@ -429,6 +430,23 @@ impl Connection for MySqlConnection {
     ) -> Result<Vec<ObjectInfo>, QueryError> {
         let expressions = self.index_expressions;
         catalog::objects(self, expressions, scope, group).await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(self, target).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        let flavor = self.flavor;
+        ddl::relation_details(self, flavor, schema, relation).await
     }
 }
 

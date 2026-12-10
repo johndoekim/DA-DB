@@ -122,7 +122,13 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
     );
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", orders as usize)),
-        ["이름 복사", "SELECT 넣기", "새로고침"]
+        [
+            "이름 복사",
+            "SELECT 넣기",
+            "정보 보기",
+            "DDL 보기",
+            "새로고침"
+        ]
     );
 }
 

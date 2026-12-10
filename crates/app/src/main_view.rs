@@ -29,7 +29,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
+    StyleRefinement, Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -55,6 +55,10 @@ use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, TransactionCommand, connect_plan,
     tab_counts,
+};
+use crate::object_panel::{
+    InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
+    ObjectPanel, ObjectPanelEvent,
 };
 use crate::query_state::{
     CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, QueryState, SESSION_ENDED_TEXT, commit_mode_text,
@@ -331,6 +335,8 @@ pub struct MainView {
     history_writer: Option<HistoryWriter>,
     /// 열린 기록 창. 창을 닫으면 대화상자가 본문을 버리므로 약한 참조만 든다(기록을 대기 메모리에 들지 않는다).
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
+    /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
+    object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -376,6 +382,7 @@ impl MainView {
                 PanelEvent::InsertSelect { sql, dialect } => {
                     this.insert_statement(sql, *dialect, window, cx);
                 }
+                PanelEvent::Inspect(request) => this.inspect(request.clone(), window, cx),
             },
         );
         // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
@@ -420,6 +427,7 @@ impl MainView {
             history: HistoryRecorder::default(),
             history_writer,
             history_view: None,
+            object_panel: None,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -543,6 +551,62 @@ impl MainView {
         for path in paths.paths() {
             self.open_path(path.clone(), window, cx);
         }
+    }
+
+    /// 관계나 객체를 객체 패널에 연다(#69). 패널이 닫혀 있으면 만든다. 조회는 그 연결의 트리 작업에 보낸다.
+    fn inspect(&mut self, request: InspectRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.panel.read(cx).catalog(request.live).cloned() else {
+            return;
+        };
+        let panel = if let Some((panel, _)) = &self.object_panel {
+            panel.clone()
+        } else {
+            let panel = cx.new(|cx| ObjectPanel::new(window, cx));
+            let events = cx.subscribe_in(
+                &panel,
+                window,
+                |this, _, event: &ObjectPanelEvent, window, cx| match event {
+                    ObjectPanelEvent::OpenInTab { text, live } => {
+                        this.open_ddl_tab(text, *live, window, cx);
+                    }
+                    ObjectPanelEvent::Close => this.close_object_panel(cx),
+                },
+            );
+            self.object_panel = Some((panel.clone(), events));
+            panel
+        };
+        panel.update(cx, |panel, cx| panel.open(request, &model, cx));
+        cx.notify();
+    }
+
+    /// 객체 패널을 닫는다. 기다리던 조회를 거두고 패널을 버린다.
+    fn close_object_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = self.object_panel.take() {
+            panel.update(cx, ObjectPanel::clear);
+            cx.notify();
+        }
+    }
+
+    /// DDL을 새 편집 탭에 연다. 그 객체의 연결이 열려 있으면 그 연결을 쓰고, 아니면 연결이 없다. 실행하지 않는다.
+    fn open_ddl_tab(
+        &mut self,
+        text: &str,
+        live: LiveKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files_ready(cx) {
+            return;
+        }
+        let connection = self
+            .live(live)
+            .filter(|live| live.is_open())
+            .map(|live| live.key);
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.new_tab_with_text(text, connection, window, cx);
+        });
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
     /// 고른 탭의 에디터.
@@ -2407,6 +2471,29 @@ impl MainView {
     }
 }
 
+impl MainView {
+    /// 작업 영역 오른쪽에 객체 패널(#69)을 둔 나눔. 패널이 닫혀 있으면 작업 영역 한 칸이다.
+    ///
+    /// GPUI Kit의 나눔은 칸 수가 바뀌면 모든 칸의 크기를 비율대로 다시 나누므로, `main-split`의 세 번째 칸으로
+    /// 두면 패널을 열 때 연결 패널이 줄어든다. 작업 영역은 크기를 정하지 않은 칸이라 다시 나눠도 괜찮다. 패널은
+    /// 캐시한 뷰라 패널이 바뀔 때만 다시 그린다.
+    fn with_object_panel(&self, work: impl IntoElement) -> impl IntoElement {
+        h_resizable("work-split")
+            .child(resizable_panel().child(work))
+            .when_some(self.object_panel.as_ref(), |split, (panel, _)| {
+                split.child(
+                    // 크기를 정한 칸 옆에 늘어나는 칸이 있으면 `flex_none`이다(GPUI Kit 안내). 아니면 작업 영역의
+                    // 잰 너비에 밀려 패널이 가장 작은 너비로 줄어든다.
+                    resizable_panel()
+                        .size(OBJECT_PANEL_WIDTH)
+                        .size_range(OBJECT_PANEL_MIN_WIDTH..OBJECT_PANEL_MAX_WIDTH)
+                        .flex_none()
+                        .child(panel.clone().cached(StyleRefinement::default().size_full())),
+                )
+            })
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.startup_probe.take() {
@@ -2481,6 +2568,7 @@ impl Render for MainView {
             .child(div().h(relative(0.35)).child(editor))
             .child(div().flex_1().min_h_0().child(results));
         // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
+        let work = self.with_object_panel(work);
         let split = h_resizable("main-split")
             .child(
                 resizable_panel()
@@ -3071,6 +3159,7 @@ mod tests {
     mod file;
     mod history;
     mod multi;
+    mod object_panel;
     mod ssh;
     mod ssh_form;
     mod switch;

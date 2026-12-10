@@ -12,6 +12,7 @@ mod catalog;
 mod columns;
 mod command;
 mod connection;
+mod ddl;
 mod decode;
 mod error;
 mod handshake;

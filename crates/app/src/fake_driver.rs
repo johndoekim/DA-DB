@@ -57,12 +57,12 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date,
-    Driver, Execution, GroupParent, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
-    SchemaInfo, ServerError, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz,
-    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
-    begins_implicitly,
+    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date, Ddl,
+    DdlTarget, Driver, Execution, GroupLevel, GroupParent, NameScope, NetworkDefaults, Nullability,
+    ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind,
+    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
+    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
+    Transport, VIEW_LIMITS, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -80,6 +80,12 @@ pub struct FakeCatalog {
     pub groups: HashMap<GroupParent, &'static [ObjectGroup]>,
     /// (스키마, 관계(스키마 묶음이면 `None`), 묶음) → 객체들
     pub objects: HashMap<(String, Option<String>, ObjectGroup), Vec<ObjectInfo>>,
+    /// DDL 대상의 열쇠([`ddl_key`]) → DDL. 없는 대상은 [`Ddl::Missing`]이다.
+    pub ddl: HashMap<String, Ddl>,
+    /// (스키마, 관계) → 관계 정보. 없는 관계는 `None`이다.
+    pub details: HashMap<(String, String), RelationDetails>,
+    /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
+    pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
 
 impl FakeCatalog {
@@ -99,7 +105,15 @@ impl FakeCatalog {
             }],
             groups: HashMap::new(),
             objects: HashMap::new(),
+            ddl: HashMap::new(),
+            details: HashMap::new(),
+            name_scopes: HashMap::new(),
         }
+    }
+
+    /// `target`의 DDL을 넣는다.
+    pub fn set_ddl(&mut self, target: DdlTarget<'_>, ddl: Ddl) {
+        self.ddl.insert(ddl_key(target), ddl);
     }
 
     /// `scope` 안의 `group` 객체들을 넣는다. 묶음 표(`groups`)는 따로 넣는다.
@@ -145,6 +159,42 @@ impl FakeCatalog {
                 })
                 .collect(),
         );
+    }
+}
+
+/// `FakeCatalog.ddl`의 열쇠이자 부른 기록의 글: 관계는 `스키마.이름`, 객체는 `자리:묶음:이름`이고 함수는
+/// `이름(인자)`다.
+fn ddl_key(target: DdlTarget<'_>) -> String {
+    match target {
+        DdlTarget::Relation { schema, name, .. } => format!("{schema}.{name}"),
+        DdlTarget::Object {
+            scope,
+            group,
+            name,
+            arguments,
+        } => {
+            let place = match scope {
+                ObjectScope::Schema(schema) => schema.to_owned(),
+                ObjectScope::Relation { schema, relation } => format!("{schema}.{relation}"),
+            };
+            match arguments {
+                Some(arguments) => format!("{place}:{group:?}:{name}({arguments})"),
+                None => format!("{place}:{group:?}:{name}"),
+            }
+        }
+    }
+}
+
+/// 스키마 이름으로 정한 실패: `broken`은 권한 에러, `gone`은 연결 끊김이다.
+fn failing_schema(schema: &str) -> Option<QueryError> {
+    match schema {
+        "broken" => Some(QueryError::Server(server_error(
+            "42501",
+            "permission denied for schema broken",
+            None,
+        ))),
+        "gone" => Some(QueryError::ConnectionLost("fake catalog lost".into())),
+        _ => None,
     }
 }
 
@@ -661,6 +711,55 @@ impl Connection for FakeConnection {
         }
     }
 
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        self.catalog()
+            .name_scopes
+            .get(&group)
+            .copied()
+            .unwrap_or(match group.level() {
+                GroupLevel::Schema => NameScope::Schema,
+                GroupLevel::Relation => NameScope::Relation,
+            })
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        let key = ddl_key(target);
+        self.catalog_call(format!("ddl:{key}")).await?;
+        let schema = match target {
+            DdlTarget::Relation { schema, .. }
+            | DdlTarget::Object {
+                scope: ObjectScope::Schema(schema) | ObjectScope::Relation { schema, .. },
+                ..
+            } => schema,
+        };
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        Ok(self
+            .catalog()
+            .ddl
+            .get(&key)
+            .cloned()
+            .unwrap_or(Ddl::Missing))
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        self.catalog_call(format!("details:{schema}.{relation}"))
+            .await?;
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        Ok(self
+            .catalog()
+            .details
+            .get(&(schema.to_owned(), relation.to_owned()))
+            .cloned())
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
         let state = Arc::clone(&self.state);
@@ -1074,9 +1173,10 @@ mod tests {
     use std::time::Duration;
 
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, GroupParent, IndexKey, NetworkTarget,
-        Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError,
-        RelationKind, Route, RoutineKind, Target, TlsMode, TransactionStatus,
+        AccessMode, ColumnKey, ConnectionConfig, Ddl, DdlGap, DdlTarget, Driver, GroupParent,
+        IndexKey, NameScope, NetworkTarget, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+        ObjectScope, Password, QueryError, RelationDetails, RelationKind, Route, RoutineKind,
+        Target, TlsMode, TransactionStatus,
     };
 
     use super::FakeDriver;
@@ -1241,6 +1341,88 @@ mod tests {
                 "objects:public.users:Indexes",
                 "objects:public.users:Triggers",
                 "objects:broken:Functions",
+            ]
+        );
+    }
+
+    /// 시험이 넣은 DDL·관계 정보·이름 범위를 그대로 돌려준다. 넣지 않은 대상은 없는 것이다.
+    #[tokio::test]
+    async fn fake_ddl_and_details_return_what_the_test_set() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let details = RelationDetails {
+            columns: Vec::new(),
+            estimated_rows: Some(3),
+            sizes: None,
+            storage: Some("heap".into()),
+            comment: None,
+        };
+        let users = DdlTarget::Relation {
+            schema: "public",
+            name: "users",
+            kind: RelationKind::Table,
+        };
+        let touch = DdlTarget::Object {
+            scope: ObjectScope::Schema("public"),
+            group: ObjectGroup::Functions,
+            name: "touch",
+            arguments: Some("integer"),
+        };
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog.set_ddl(users, Ddl::Text("CREATE TABLE public.users ();".into()));
+            catalog.set_ddl(touch, Ddl::Unavailable(DdlGap::Unsupported));
+            catalog
+                .details
+                .insert(("public".into(), "users".into()), details.clone());
+            catalog
+                .name_scopes
+                .insert(ObjectGroup::Triggers, NameScope::Schema);
+        }
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        assert_eq!(
+            conn.ddl(users).await.unwrap(),
+            Ddl::Text("CREATE TABLE public.users ();".into())
+        );
+        assert_eq!(
+            conn.ddl(touch).await.unwrap(),
+            Ddl::Unavailable(DdlGap::Unsupported)
+        );
+        let other = DdlTarget::Object {
+            scope: ObjectScope::Schema("public"),
+            group: ObjectGroup::Functions,
+            name: "touch",
+            arguments: Some("text"),
+        };
+        assert_eq!(
+            conn.ddl(other).await.unwrap(),
+            Ddl::Missing,
+            "인자가 다르다"
+        );
+        assert_eq!(
+            conn.relation_details("public", "users").await.unwrap(),
+            Some(details)
+        );
+        assert_eq!(conn.relation_details("public", "nope").await.unwrap(), None);
+        // 넣지 않은 묶음은 높이를 따른다.
+        assert_eq!(conn.name_scope(ObjectGroup::Triggers), NameScope::Schema);
+        assert_eq!(conn.name_scope(ObjectGroup::Indexes), NameScope::Relation);
+        assert_eq!(conn.name_scope(ObjectGroup::Sequences), NameScope::Schema);
+        let broken = conn.relation_details("broken", "t").await;
+        assert!(
+            matches!(&broken, Err(QueryError::Server(err)) if &*err.sqlstate == "42501"),
+            "{broken:?}"
+        );
+        assert_eq!(
+            *state.catalog_calls.lock().unwrap(),
+            [
+                "ddl:public.users",
+                "ddl:public:Functions:touch(integer)",
+                "ddl:public:Functions:touch(text)",
+                "details:public.users",
+                "details:public.nope",
+                "details:broken.t",
             ]
         );
     }

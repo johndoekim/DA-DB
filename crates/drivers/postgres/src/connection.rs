@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
-    TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
+    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
+    is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -18,6 +19,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
+use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
 use crate::ready::ReadyLog;
@@ -238,6 +240,22 @@ impl Connection for PgConnection {
         group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
         catalog::objects(&self.client, &self.cancel, scope, group).await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(&self.client, &self.cancel, target).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        ddl::relation_details(&self.client, &self.cancel, schema, relation).await
     }
 }
 

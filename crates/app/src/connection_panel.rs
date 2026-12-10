@@ -10,7 +10,7 @@ use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{
     AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
     TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
-    quote_identifier,
+    quote_identifier, scoped_name,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
@@ -26,10 +26,12 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
+use crate::catalog_session::InspectTarget;
 use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
 use crate::live::LiveKey;
+use crate::object_panel::{InspectRequest, ObjectTab};
 use crate::panel_rows::{
     Fold, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span,
     column_detail_text, group_text, navigate, object_detail_text, panel_rows, relation_kind_text,
@@ -66,6 +68,8 @@ const ROW_HEIGHT_HINT: Pixels = px(24.);
 const MENU_COPY_NAME: &str = "이름 복사";
 const MENU_INSERT_SELECT: &str = "SELECT 넣기";
 const MENU_REFRESH: &str = "새로고침";
+const MENU_INFO: &str = "정보 보기";
+const MENU_DDL: &str = "DDL 보기";
 const MENU_CONNECT: &str = "연결";
 const MENU_EDIT: &str = "편집";
 const MENU_DELETE: &str = "삭제";
@@ -80,7 +84,8 @@ gpui_kit::actions!(
         SelectLast,
         ExpandRow,
         CollapseRow,
-        ActivateRow
+        ActivateRow,
+        InspectRow
     ]
 );
 
@@ -124,6 +129,8 @@ pub enum PanelEvent {
         sql: String,
         dialect: SqlDialect,
     },
+    /// 관계나 객체를 객체 패널에 연다(#69).
+    Inspect(InspectRequest),
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -348,6 +355,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", ExpandRow, Some(KEY_CONTEXT)),
         KeyBinding::new("left", CollapseRow, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", ActivateRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-enter", InspectRow, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -951,8 +959,9 @@ impl ConnectionPanel {
 
     /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 이름 넣기와 이름 복사가 같은 글자를 쓴다.
     ///
-    /// 관계는 늘 `스키마.이름`이다(Task #24 수행계획서 3.7절). 함수·프로시저·시퀀스도 `스키마.이름`이고, 제약·
-    /// 인덱스·트리거는 이름만이다(Task #68 수행계획서 3.5절). 폴더와 이름이 없는 객체는 `None`이다.
+    /// 관계는 늘 `스키마.이름`이다(Task #24 수행계획서 3.7절). 객체는 그 DB의 이름 범위를 따른다: 스키마 안의
+    /// 이름(함수, PostgreSQL 인덱스, MySQL 트리거 등)은 `스키마.이름`, 관계 안의 이름은 이름만이다(Task #69
+    /// 수행계획서 3.5절). 폴더와 이름이 없는 객체는 `None`이다.
     fn name_text(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<String> {
         let model = self.model(live)?.read(cx);
         let (tree, dialect) = (model.tree(), model.dialect());
@@ -974,21 +983,87 @@ impl ConnectionPanel {
                 ..
             } => None,
             NodeKind::Object {
-                detail,
                 naming: Naming::Named,
-            } => match **detail {
-                // 객체의 부모는 폴더이고, 폴더의 부모가 스키마다.
-                ObjectDetail::Routine { .. } | ObjectDetail::Sequence => match tree.parent(id) {
-                    Parent::Node(folder) => qualified(tree.parent(folder)),
-                    Parent::Root => None,
-                },
-                ObjectDetail::Index { .. }
-                | ObjectDetail::Constraint { .. }
-                | ObjectDetail::Trigger { .. } => {
-                    Some(quote_identifier(&node.name, dialect).into_owned())
-                }
-            },
+                ..
+            } => {
+                let (InspectTarget::Object { schema, group, .. }, _) = tree.inspect_target(id)?
+                else {
+                    return None;
+                };
+                Some(scoped_name(
+                    tree.name_scope(group),
+                    &schema,
+                    &node.name,
+                    dialect,
+                ))
+            }
         }
+    }
+
+    /// 노드를 객체 패널에 열 요청. 관계는 `열` 탭, 다른 객체는 `DDL` 탭으로 연다. 관계와 객체가 아니면 `None`이다.
+    fn inspect_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<InspectRequest> {
+        let tree = self.tree(live, cx)?;
+        let (target, groups) = tree.inspect_target(id)?;
+        let (title, subtitle, tab) = match (&target, &tree.node(id).kind) {
+            (InspectTarget::Relation { schema, name, kind }, _) => (
+                format!("{} {schema}.{name}", relation_kind_text(*kind)),
+                None,
+                ObjectTab::Columns,
+            ),
+            (
+                InspectTarget::Object {
+                    schema,
+                    relation,
+                    group,
+                    name,
+                    ..
+                },
+                NodeKind::Object { detail, naming },
+            ) => {
+                // 이름이 없는 객체는 트리 행처럼 설명을 이름 자리에 두고, 함수는 인자를 붙여 겹친 정의를 가른다.
+                let text = object_detail_text(detail);
+                let shown = match (naming, &**detail) {
+                    (Naming::Unnamed, _) => text.unwrap_or_default(),
+                    (Naming::Named, ObjectDetail::Routine { .. }) => {
+                        format!("{name}{}", text.unwrap_or_default())
+                    }
+                    (Naming::Named, _) => name.to_string(),
+                };
+                let at = match relation {
+                    Some(relation) => format!("{schema}.{relation}"),
+                    None => schema.to_string(),
+                };
+                (
+                    format!("{} {shown}", group_text(*group)),
+                    Some(at),
+                    ObjectTab::Ddl,
+                )
+            }
+            _ => return None,
+        };
+        Some(InspectRequest {
+            live,
+            target,
+            groups,
+            title,
+            subtitle,
+            tab,
+        })
+    }
+
+    /// Alt+Enter. 고른 관계나 객체를 객체 패널에 연다.
+    fn inspect_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(RowKey::Node(live, id)) = self.selected else {
+            return;
+        };
+        if let Some(request) = self.inspect_request(live, id, cx) {
+            cx.emit(PanelEvent::Inspect(request));
+        }
+    }
+
+    /// `live` 연결의 트리 모델(객체 패널이 조회를 보낸다). 트리가 없으면 `None`이다.
+    pub fn catalog(&self, live: LiveKey) -> Option<&Entity<CatalogModel>> {
+        self.model(live)
     }
 
     /// 관계의 미리 보기 `SELECT`와 그 방언. 관계가 아니면 `None`이다.
@@ -1448,9 +1523,9 @@ impl ConnectionPanel {
     }
 }
 
-/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 새로고침. 스키마: 이름 복사, 새로고침.
-/// 폴더: 새로고침. 열·객체: 이름 복사(이름이 없는 객체는 꺼 둔다). 메뉴를 열면 그 행을 고른다. 모든 항목은
-/// 글을 넣거나 복사하기만 하고 실행하지 않는다.
+/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 정보 보기, DDL 보기, 새로고침. 스키마: 이름
+/// 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼 둔다), DDL 보기. 메뉴를
+/// 열면 그 행을 고른다. 모든 항목은 글을 넣거나 복사하거나 보이기만 하고 실행하지 않는다.
 fn node_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
@@ -1464,12 +1539,13 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (name, unnamed, preview) = {
+    let (name, unnamed, preview, inspect) = {
         let view = entity.read(cx);
         (
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
             view.preview_text(live, id, cx),
+            view.inspect_request(live, id, cx),
         )
     };
     let mut menu = menu;
@@ -1494,6 +1570,23 @@ fn node_menu(
                     .ok();
             }),
         );
+    }
+    if let Some(request) = inspect {
+        let emit = |request: InspectRequest| {
+            let panel = panel.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let event = PanelEvent::Inspect(request.clone());
+                panel.update(cx, |_, cx| cx.emit(event)).ok();
+            }
+        };
+        if request.tab == ObjectTab::Columns {
+            menu = menu.item(PopupMenuItem::new(MENU_INFO).on_click(emit(request.clone())));
+        }
+        let ddl = InspectRequest {
+            tab: ObjectTab::Ddl,
+            ..request
+        };
+        menu = menu.item(PopupMenuItem::new(MENU_DDL).on_click(emit(ddl)));
     }
     if fold == Fold::Expandable {
         let panel = panel.clone();
@@ -1877,6 +1970,7 @@ impl ConnectionPanel {
         .size_full();
         div()
             .id("conn-list")
+            .test_support()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .role(Role::Tree)
@@ -1888,6 +1982,7 @@ impl ConnectionPanel {
             .on_action(cx.listener(|this, _: &ExpandRow, _, cx| this.on_nav(NavKey::Right, cx)))
             .on_action(cx.listener(|this, _: &CollapseRow, _, cx| this.on_nav(NavKey::Left, cx)))
             .on_action(cx.listener(|this, _: &ActivateRow, _, cx| this.activate(cx)))
+            .on_action(cx.listener(|this, _: &InspectRow, _, cx| this.inspect_selected(cx)))
             .flex_1()
             .min_h_0()
             // 화면 테스트가 목록을 찾아 스크롤할 수 있게 감싸 둔다.

@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, GroupParent, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport,
-    begins_implicitly,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
+    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
+    TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
 use crate::cancel::SqliteCancelHandle;
 use crate::catalog;
+use crate::ddl;
 use crate::error::{query_error, worker_gone};
 use crate::worker::{Executed, OpenResult, Request};
 
@@ -164,6 +165,25 @@ impl Connection for SqliteConnection {
         };
         let (schema, relation) = (schema.to_owned(), relation.to_owned());
         self.lookup(move |conn| catalog::objects(conn, &schema, &relation, group))
+            .await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        let wanted = ddl::Wanted::of(target);
+        self.lookup(move |conn| ddl::ddl(conn, &wanted)).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| ddl::relation_details(conn, &schema, &relation))
             .await
     }
 }

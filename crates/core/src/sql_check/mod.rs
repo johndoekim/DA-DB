@@ -27,7 +27,7 @@ mod ddl;
 pub(crate) mod lexer;
 mod secrets;
 
-pub use ddl::{create_index_terms, create_trigger_shape};
+pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
 
 use std::borrow::Cow;

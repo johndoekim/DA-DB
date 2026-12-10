@@ -27,6 +27,7 @@ mod io_worker;
 mod live;
 mod local_zone;
 mod main_view;
+mod object_panel;
 mod panel_rows;
 mod probe_connect;
 mod probe_file;

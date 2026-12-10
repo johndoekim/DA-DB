@@ -7,6 +7,7 @@ mod ahead;
 mod cancel;
 mod catalog;
 mod connection;
+mod ddl;
 mod error;
 mod names;
 mod open;

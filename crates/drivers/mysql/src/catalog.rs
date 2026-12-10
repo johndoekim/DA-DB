@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 
 use dadb_core::{
     ChunkLimit, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
-    GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
-    Value, sort_objects,
+    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
+    TriggerTiming, Value, sort_objects,
 };
 
 use crate::connection::MySqlConnection;
@@ -21,9 +21,12 @@ use crate::error::unexpected;
 use crate::handshake::Flavor;
 
 /// 트리에 보이지 않는 시스템 DB.
+///
+/// MariaDB 서버의 `information_schema` 이름 열은 대소문자를 무시해 견주므로, 대소문자만 다른 이름(`R`, `r`)은 순서가
+/// 정해지지 않아 읽을 때마다 바뀔 수 있다. 바이트 순서로 한 번 더 늘어놓아 트리의 순서를 고정한다(관계도 같다).
 const SCHEMAS_SQL: &str = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
      WHERE SCHEMA_NAME NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
-     ORDER BY SCHEMA_NAME";
+     ORDER BY SCHEMA_NAME, CAST(SCHEMA_NAME AS BINARY)";
 
 const SEARCH_PATH_SQL: &str = "SELECT DATABASE()";
 
@@ -33,7 +36,7 @@ const ROWS: ChunkLimit = ChunkLimit {
 };
 
 /// 이름을 SQL에 넣을 리터럴.
-fn name_literal(name: &str) -> String {
+pub(crate) fn name_literal(name: &str) -> String {
     let mut hex = String::with_capacity(name.len() * 2);
     for byte in name.bytes() {
         let _ = write!(hex, "{byte:02X}");
@@ -44,7 +47,7 @@ fn name_literal(name: &str) -> String {
 fn relations_sql(schema: &str) -> String {
     format!(
         "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+         WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME, CAST(TABLE_NAME AS BINARY)",
         name_literal(schema)
     )
 }
@@ -59,7 +62,10 @@ fn columns_sql(schema: &str, relation: &str) -> String {
 }
 
 /// 결과의 모든 행을 글자로 받는다. NULL은 `None`이다.
-async fn text_rows(conn: &mut MySqlConnection, sql: &str) -> Result<Vec<TextRow>, QueryError> {
+pub(crate) async fn text_rows(
+    conn: &mut MySqlConnection,
+    sql: &str,
+) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
         return Err(unexpected("조회가 열 있는 결과를 내지 않았다"));
     };
@@ -76,14 +82,14 @@ async fn text_rows(conn: &mut MySqlConnection, sql: &str) -> Result<Vec<TextRow>
 fn text_of(value: &Value) -> Option<Box<str>> {
     match value {
         Value::Null => None,
-        Value::Text(text) => Some(text.clone()),
+        Value::Text(text) | Value::Decimal(text) => Some(text.clone()),
         Value::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into()),
         Value::Int(number) => Some(number.to_string().into()),
         other => Some(format!("{other:?}").into()),
     }
 }
 
-fn cell(row: &[Option<Box<str>>], index: usize) -> Option<&str> {
+pub(crate) fn cell(row: &[Option<Box<str>>], index: usize) -> Option<&str> {
     row.get(index).and_then(Option::as_deref)
 }
 
@@ -131,23 +137,26 @@ pub(crate) async fn columns(
     Ok(text_rows(conn, &columns_sql(schema, relation))
         .await?
         .iter()
-        .filter_map(|row| {
-            Some(ColumnMeta {
-                name: cell(row, 0)?.into(),
-                type_name: cell(row, 1).unwrap_or_default().into(),
-                nullability: if cell(row, 2) == Some("NO") {
-                    Nullability::NotNull
-                } else {
-                    Nullability::Nullable
-                },
-                key: if cell(row, 3) == Some("PRI") {
-                    ColumnKey::Primary
-                } else {
-                    ColumnKey::Plain
-                },
-            })
-        })
+        .filter_map(|row| column_meta(row))
         .collect())
+}
+
+/// `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_KEY`로 시작하는 줄의 열 정보. 관계 정보(`ddl.rs`)도 쓴다.
+pub(crate) fn column_meta(row: &[Option<Box<str>>]) -> Option<ColumnMeta> {
+    Some(ColumnMeta {
+        name: cell(row, 0)?.into(),
+        type_name: cell(row, 1).unwrap_or_default().into(),
+        nullability: if cell(row, 2) == Some("NO") {
+            Nullability::NotNull
+        } else {
+            Nullability::Nullable
+        },
+        key: if cell(row, 3) == Some("PRI") {
+            ColumnKey::Primary
+        } else {
+            ColumnKey::Plain
+        },
+    })
 }
 
 /// 스키마 없이 쓴 이름을 찾는 곳: 지금 DB(`DATABASE()`). 고른 DB가 없으면 빈 목록이다.
@@ -158,6 +167,18 @@ pub(crate) async fn search_path(conn: &mut MySqlConnection) -> Result<Vec<Schema
         .filter_map(|row| cell(row, 0))
         .map(|name| SchemaInfo { name: name.into() })
         .collect())
+}
+
+/// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 루틴·시퀀스·트리거는 DB(스키마) 안에서 하나고, 인덱스와 제약은
+/// 테이블마다 따로다(`ALTER TABLE … DROP INDEX 이름`). MariaDB 서버도 같다.
+pub(crate) fn name_scope(group: ObjectGroup) -> NameScope {
+    match group {
+        ObjectGroup::Functions
+        | ObjectGroup::Procedures
+        | ObjectGroup::Sequences
+        | ObjectGroup::Triggers => NameScope::Schema,
+        ObjectGroup::Constraints | ObjectGroup::Indexes => NameScope::Relation,
+    }
 }
 
 /// 부모마다 트리에 보일 묶음(#68 수행계획서 3.2절). 시퀀스는 MariaDB 서버에만 있다. 뷰에는 트리거를 걸 수 없다.
@@ -318,7 +339,7 @@ pub(crate) async fn objects(
     Ok(found)
 }
 
-type TextRow = Vec<Option<Box<str>>>;
+pub(crate) type TextRow = Vec<Option<Box<str>>>;
 
 /// 같은 열쇠가 이어진 줄끼리 묶는다. 조회가 열쇠 순으로 정렬해 두었다.
 fn runs<'a, K: PartialEq>(
@@ -473,14 +494,26 @@ fn trigger_event(word: &str) -> Option<TriggerEvent> {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ConstraintKind, ForeignTarget, GroupParent, IndexKey, ObjectDetail, ObjectGroup,
+        ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope, ObjectDetail, ObjectGroup,
         ObjectInfo, RelationKind, RoutineKind, TriggerEvent, TriggerTiming,
     };
 
     use super::{
-        IndexExpressions, TextRow, constraints_from, indexes_from, name_literal, object_groups,
-        relation_kind, routines_from, triggers_from,
+        IndexExpressions, TextRow, constraints_from, indexes_from, name_literal, name_scope,
+        object_groups, relation_kind, routines_from, triggers_from,
     };
+
+    /// #69 수행계획서 3.5절의 MySQL·MariaDB 줄.
+    #[test]
+    fn name_scopes_follow_mysql_namespaces() {
+        use ObjectGroup::{Constraints, Functions, Indexes, Procedures, Sequences, Triggers};
+        for group in [Functions, Procedures, Sequences, Triggers] {
+            assert_eq!(name_scope(group), NameScope::Schema, "{group:?}");
+        }
+        for group in [Constraints, Indexes] {
+            assert_eq!(name_scope(group), NameScope::Relation, "{group:?}");
+        }
+    }
     use crate::handshake::Flavor;
 
     fn rows(cells: &[&[Option<&str>]]) -> Vec<TextRow> {
