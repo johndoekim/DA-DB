@@ -1007,19 +1007,13 @@ async fn trigger_ddl(
 
 // ---- 글 도우미 ----
 
-/// 문장 목록. 문장마다 `;`로 끝내고 문장 사이에 빈 줄 하나를 둔다(#69 구현계획서 공통 제약).
+/// 문장 목록. 글로 만들 때 문장마다 `;`로 끝내고 문장 사이에 빈 줄 하나를 둔다([`Ddl::from_statements`]).
 #[derive(Debug, Default)]
 struct Script(Vec<String>);
 
 impl Script {
     fn push(&mut self, statement: impl Into<String>) {
-        let mut statement = statement.into();
-        let end = statement.trim_end().len();
-        statement.truncate(end);
-        if !statement.ends_with(';') {
-            statement.push(';');
-        }
-        self.0.push(statement);
+        self.0.push(statement.into());
     }
 
     /// 주석이 있으면 `COMMENT ON {what} IS '…';`를 넣는다.
@@ -1030,7 +1024,7 @@ impl Script {
     }
 
     fn finish(self) -> Ddl {
-        Ddl::Text(self.0.join("\n\n"))
+        Ddl::from_statements(self.0)
     }
 }
 

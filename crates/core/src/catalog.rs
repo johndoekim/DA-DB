@@ -310,6 +310,26 @@ pub enum Ddl {
     Unavailable(DdlGap),
 }
 
+impl Ddl {
+    /// 문장들로 DDL 글을 만든다. 문장마다 끝의 공백을 지우고 `;`로 끝내며(이미 있으면 그대로), 문장 사이에 빈 줄
+    /// 하나를 둔다. 에디터의 문장 나누기(#22)가 그대로 나눈다.
+    #[must_use]
+    pub fn from_statements<S: AsRef<str>>(statements: impl IntoIterator<Item = S>) -> Self {
+        let statements: Vec<String> = statements
+            .into_iter()
+            .map(|statement| {
+                let statement = statement.as_ref().trim_end();
+                if statement.ends_with(';') {
+                    statement.to_owned()
+                } else {
+                    format!("{statement};")
+                }
+            })
+            .collect();
+        Self::Text(statements.join("\n\n"))
+    }
+}
+
 /// DDL을 보일 수 없는 까닭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DdlGap {
@@ -409,9 +429,30 @@ fn routine_arguments(object: &ObjectInfo) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstraintKind, ForeignTarget, GroupLevel, IndexKey, ObjectDetail, ObjectGroup, ObjectInfo,
-        RoutineKind, TriggerEvent, TriggerTiming, sort_objects,
+        ConstraintKind, Ddl, ForeignTarget, GroupLevel, IndexKey, ObjectDetail, ObjectGroup,
+        ObjectInfo, RoutineKind, TriggerEvent, TriggerTiming, sort_objects,
     };
+
+    /// 문장마다 끝의 공백을 지우고 `;`로 끝낸다(이미 있으면 그대로). 문장 사이는 빈 줄 하나다.
+    #[test]
+    fn ddl_text_ends_statements_and_separates_them() {
+        assert_eq!(
+            Ddl::from_statements([
+                "CREATE FUNCTION f()\nAS $$x$$\n",
+                "CREATE TABLE t (a int);",
+                "  CREATE TRIGGER tg BEFORE INSERT ON t BEGIN SELECT 1; END  ",
+            ]),
+            Ddl::Text(
+                "CREATE FUNCTION f()\nAS $$x$$;\n\nCREATE TABLE t (a int);\n\n  \
+                 CREATE TRIGGER tg BEFORE INSERT ON t BEGIN SELECT 1; END;"
+                    .into()
+            )
+        );
+        assert_eq!(
+            Ddl::from_statements(Vec::<String>::new()),
+            Ddl::Text(String::new())
+        );
+    }
 
     fn routine(name: &str, kind: RoutineKind, arguments: &str) -> ObjectInfo {
         ObjectInfo {

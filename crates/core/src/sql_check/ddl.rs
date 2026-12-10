@@ -1,5 +1,5 @@
-//! 저장된 `CREATE` 글에서 트리에 보일 정보를 읽는다(#68). DB가 표 모양으로 알려 주지 않는 것만 읽는다: SQLite
-//! 트리거의 때와 사건, 식 인덱스의 식.
+//! 저장된 `CREATE` 글에서 트리와 객체 정보에 보일 정보를 읽는다(#68, #69). DB가 표 모양으로 알려 주지 않는 것만
+//! 읽는다: SQLite 트리거의 때와 사건, 식 인덱스의 식, 생성 열의 식과 `AUTOINCREMENT`.
 //!
 //! I/O가 없는 순수 함수다. 낱말은 실행 전 판별과 같은 토큰 나누기로 나누므로 따옴표 안의 단어는 키워드로 보지 않는다.
 
@@ -90,6 +90,143 @@ pub fn create_index_terms(sql: &str, dialect: SqlDialect) -> Option<Vec<&str>> {
     None
 }
 
+/// `CREATE TABLE` 글의 열 정의 하나에서 읽은 것(#69). SQLite 엔진은 생성 열의 식과 `AUTOINCREMENT`를 표 모양으로
+/// 알려 주지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnClauses<'a> {
+    /// 열 이름 글(따옴표 포함).
+    pub name: &'a str,
+    /// `[GENERATED ALWAYS] AS (식)`의 괄호 안 글.
+    pub generated: Option<&'a str>,
+    /// `AUTOINCREMENT`가 있다.
+    pub autoincrement: bool,
+}
+
+/// `CREATE [TEMP] TABLE [IF NOT EXISTS] [스키마.]이름 (열 정의, 테이블 제약) …` 글의 열 정의를 적은 순서로 읽는다.
+/// 테이블 제약(`CONSTRAINT`, `PRIMARY KEY`, `UNIQUE`, `CHECK`, `FOREIGN KEY`)은 뺀다. 다른 문장, `CREATE TABLE … AS
+/// SELECT`, 괄호가 닫히지 않은 글은 `None`이다.
+#[must_use]
+pub fn create_table_columns(sql: &str, dialect: SqlDialect) -> Option<Vec<ColumnClauses<'_>>> {
+    let tokens = tokenize(sql, dialect);
+    let word = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
+    if !word(0, "CREATE") {
+        return None;
+    }
+    let mut at = 1;
+    if word(at, "TEMP") || word(at, "TEMPORARY") {
+        at += 1;
+    }
+    if !word(at, "TABLE") {
+        return None;
+    }
+    at += 1;
+    if word(at, "IF") {
+        if !(word(at + 1, "NOT") && word(at + 2, "EXISTS")) {
+            return None;
+        }
+        at += 3;
+    }
+    if !tokens.get(at)?.is_name() {
+        return None;
+    }
+    at += 1;
+    if tokens.get(at)?.kind == TokenKind::Dot {
+        if !tokens.get(at + 1)?.is_name() {
+            return None;
+        }
+        at += 2;
+    }
+    if tokens.get(at)?.kind != TokenKind::LParen {
+        return None;
+    }
+    let items = top_level_items(&tokens[at + 1..])?;
+    items
+        .into_iter()
+        .filter(|item| !is_table_constraint(sql, item))
+        .map(|item| column_clauses(sql, item))
+        .collect()
+}
+
+/// 여는 괄호 뒤의 토큰을 닫는 괄호까지 최상위 `,`로 나눈다. 닫히지 않으면 `None`.
+fn top_level_items(tokens: &[Token]) -> Option<Vec<&[Token]>> {
+    let mut depth = 0_usize;
+    let mut items = Vec::new();
+    let mut start = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen if depth == 0 => {
+                items.push(&tokens[start..index]);
+                return Some(items);
+            }
+            TokenKind::RParen => depth -= 1,
+            TokenKind::Comma if depth == 0 => {
+                items.push(&tokens[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_table_constraint(sql: &str, item: &[Token]) -> bool {
+    item.first().is_some_and(|first| {
+        ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
+            .into_iter()
+            .any(|word| first.is_word(sql, word))
+    })
+}
+
+/// 열 정의 하나. 최상위의 `AS (…)`가 생성 식이다(괄호 안의 `CAST(x AS …)`는 아니다).
+fn column_clauses<'a>(sql: &'a str, item: &[Token]) -> Option<ColumnClauses<'a>> {
+    let (name, rest) = item.split_first()?;
+    if !name.is_name() {
+        return None;
+    }
+    let mut generated = None;
+    let mut depth = 0_usize;
+    for (index, token) in rest.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && token.is_word(sql, "AS")
+                && rest
+                    .get(index + 1)
+                    .is_some_and(|next| next.kind == TokenKind::LParen) =>
+            {
+                generated = Some(parenthesized(sql, &rest[index + 1..])?);
+            }
+            _ => {}
+        }
+    }
+    Some(ColumnClauses {
+        name: sql.get(name.span.clone())?,
+        generated,
+        autoincrement: rest.iter().any(|token| token.is_word(sql, "AUTOINCREMENT")),
+    })
+}
+
+/// 여는 괄호 토큰부터 짝이 맞는 닫는 괄호 앞까지의 글.
+fn parenthesized<'a>(sql: &'a str, tokens: &[Token]) -> Option<&'a str> {
+    let open = tokens.first()?;
+    let mut depth = 0_usize;
+    for token in tokens {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return sql.get(open.span.end..token.span.start).map(str::trim);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 키 항목 하나의 글. 끝의 정렬 방향과 정렬 규칙은 뺀다.
 fn index_term<'a>(sql: &'a str, mut tokens: &[Token]) -> Option<&'a str> {
     if let [rest @ .., last] = tokens
@@ -109,7 +246,7 @@ fn index_term<'a>(sql: &'a str, mut tokens: &[Token]) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_index_terms, create_trigger_shape};
+    use super::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
     use crate::catalog::{TriggerEvent, TriggerTiming};
     use crate::sql_check::SqlDialect;
 
@@ -189,5 +326,60 @@ mod tests {
             create_index_terms("CREATE INDEX i ON t", SqlDialect::Sqlite),
             None
         );
+    }
+
+    fn clauses<'a>(
+        name: &'a str,
+        generated: Option<&'a str>,
+        autoincrement: bool,
+    ) -> ColumnClauses<'a> {
+        ColumnClauses {
+            name,
+            generated,
+            autoincrement,
+        }
+    }
+
+    /// 생성 식은 `AS` 뒤 괄호 안(겹친 괄호 포함), `AUTOINCREMENT`는 그 열에만 있다. 테이블 제약은 열이 아니다.
+    #[test]
+    fn table_columns_carry_generation_and_autoincrement() {
+        let sql = "CREATE TABLE IF NOT EXISTS main.\"주문\" (\n\
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+                   price REAL DEFAULT (1 + 2) CHECK (price > 0),\n\
+                   total REAL GENERATED ALWAYS AS (price * (1 + tax)) STORED,\n\
+                   [half price] REAL AS (price / 2),\n\
+                   `note` TEXT COLLATE NOCASE, -- AS (x) 주석은 보지 않는다\n\
+                   tax REAL DEFAULT 0.1,\n\
+                   CONSTRAINT price_ok CHECK (price < 1000),\n\
+                   UNIQUE (price, tax),\n\
+                   FOREIGN KEY (id) REFERENCES other (id)\n\
+                   ) WITHOUT ROWID";
+        assert_eq!(
+            create_table_columns(sql, SqlDialect::Sqlite),
+            Some(vec![
+                clauses("id", None, true),
+                clauses("price", None, false),
+                clauses("total", Some("price * (1 + tax)"), false),
+                clauses("[half price]", Some("price / 2"), false),
+                clauses("`note`", None, false),
+                clauses("tax", None, false),
+            ])
+        );
+        assert_eq!(
+            create_table_columns("create temp table t(a)", SqlDialect::Sqlite),
+            Some(vec![clauses("a", None, false)])
+        );
+    }
+
+    #[test]
+    fn other_statements_have_no_table_columns() {
+        for sql in [
+            "CREATE TABLE t AS SELECT (1) AS a",
+            "CREATE VIEW v (a) AS SELECT 1",
+            "CREATE VIRTUAL TABLE d USING fts5(body)",
+            "CREATE TABLE t (a, b",
+        ] {
+            assert_eq!(create_table_columns(sql, SqlDialect::Sqlite), None, "{sql}");
+        }
     }
 }

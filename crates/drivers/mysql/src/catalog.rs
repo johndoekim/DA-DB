@@ -33,7 +33,7 @@ const ROWS: ChunkLimit = ChunkLimit {
 };
 
 /// 이름을 SQL에 넣을 리터럴.
-fn name_literal(name: &str) -> String {
+pub(crate) fn name_literal(name: &str) -> String {
     let mut hex = String::with_capacity(name.len() * 2);
     for byte in name.bytes() {
         let _ = write!(hex, "{byte:02X}");
@@ -59,7 +59,10 @@ fn columns_sql(schema: &str, relation: &str) -> String {
 }
 
 /// 결과의 모든 행을 글자로 받는다. NULL은 `None`이다.
-async fn text_rows(conn: &mut MySqlConnection, sql: &str) -> Result<Vec<TextRow>, QueryError> {
+pub(crate) async fn text_rows(
+    conn: &mut MySqlConnection,
+    sql: &str,
+) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
         return Err(unexpected("조회가 열 있는 결과를 내지 않았다"));
     };
@@ -76,14 +79,14 @@ async fn text_rows(conn: &mut MySqlConnection, sql: &str) -> Result<Vec<TextRow>
 fn text_of(value: &Value) -> Option<Box<str>> {
     match value {
         Value::Null => None,
-        Value::Text(text) => Some(text.clone()),
+        Value::Text(text) | Value::Decimal(text) => Some(text.clone()),
         Value::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into()),
         Value::Int(number) => Some(number.to_string().into()),
         other => Some(format!("{other:?}").into()),
     }
 }
 
-fn cell(row: &[Option<Box<str>>], index: usize) -> Option<&str> {
+pub(crate) fn cell(row: &[Option<Box<str>>], index: usize) -> Option<&str> {
     row.get(index).and_then(Option::as_deref)
 }
 
@@ -131,23 +134,26 @@ pub(crate) async fn columns(
     Ok(text_rows(conn, &columns_sql(schema, relation))
         .await?
         .iter()
-        .filter_map(|row| {
-            Some(ColumnMeta {
-                name: cell(row, 0)?.into(),
-                type_name: cell(row, 1).unwrap_or_default().into(),
-                nullability: if cell(row, 2) == Some("NO") {
-                    Nullability::NotNull
-                } else {
-                    Nullability::Nullable
-                },
-                key: if cell(row, 3) == Some("PRI") {
-                    ColumnKey::Primary
-                } else {
-                    ColumnKey::Plain
-                },
-            })
-        })
+        .filter_map(|row| column_meta(row))
         .collect())
+}
+
+/// `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_KEY`로 시작하는 줄의 열 정보. 관계 정보(`ddl.rs`)도 쓴다.
+pub(crate) fn column_meta(row: &[Option<Box<str>>]) -> Option<ColumnMeta> {
+    Some(ColumnMeta {
+        name: cell(row, 0)?.into(),
+        type_name: cell(row, 1).unwrap_or_default().into(),
+        nullability: if cell(row, 2) == Some("NO") {
+            Nullability::NotNull
+        } else {
+            Nullability::Nullable
+        },
+        key: if cell(row, 3) == Some("PRI") {
+            ColumnKey::Primary
+        } else {
+            ColumnKey::Plain
+        },
+    })
 }
 
 /// 스키마 없이 쓴 이름을 찾는 곳: 지금 DB(`DATABASE()`). 고른 DB가 없으면 빈 목록이다.
@@ -330,7 +336,7 @@ pub(crate) async fn objects(
     Ok(found)
 }
 
-type TextRow = Vec<Option<Box<str>>>;
+pub(crate) type TextRow = Vec<Option<Box<str>>>;
 
 /// 같은 열쇠가 이어진 줄끼리 묶는다. 조회가 열쇠 순으로 정렬해 두었다.
 fn runs<'a, K: PartialEq>(

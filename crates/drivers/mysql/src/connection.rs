@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
-    DdlGap, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
-    QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
     TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
@@ -22,6 +22,7 @@ use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
 use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
+use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
 use crate::handshake::{Established, Flavor};
@@ -435,17 +436,17 @@ impl Connection for MySqlConnection {
         catalog::name_scope(group)
     }
 
-    // 2·3단계에서 채운다(#69 구현계획서).
-    async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
-        Ok(Ddl::Unavailable(DdlGap::Unsupported))
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(self, target).await
     }
 
     async fn relation_details(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
-        Ok(None)
+        let flavor = self.flavor;
+        ddl::relation_details(self, flavor, schema, relation).await
     }
 }
 

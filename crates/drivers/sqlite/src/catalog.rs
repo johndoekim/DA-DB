@@ -24,7 +24,7 @@ const RELATIONS_SQL: &str = "SELECT name, type FROM pragma_table_list \
 const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?2, ?1) \
      WHERE hidden <> 1 ORDER BY cid";
 
-const SCHEMA_EXISTS_SQL: &str =
+pub(crate) const SCHEMA_EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ?1 COLLATE NOCASE)";
 
 /// 이름 칸. SQLite 엔진은 이름이 UTF-8인지 검사하지 않으므로 깨진 글자는 `U+FFFD`로 바꾼다. 하나 때문에 목록 전체가
@@ -158,12 +158,12 @@ pub(crate) fn objects(
 
 /// 이 스키마의 `sqlite_schema`. 스키마 이름은 매개변수로 넘길 수 없어 큰따옴표로 감싸 붙인다. `objects`가 먼저
 /// 있는 스키마인지 확인한다.
-fn schema_table(schema: &str) -> String {
+pub(crate) fn schema_table(schema: &str) -> String {
     format!("\"{}\".sqlite_schema", schema.replace('"', "\"\""))
 }
 
 /// 글 칸. 이름 칸처럼 깨진 UTF-8은 `U+FFFD`로 바꾼다. NULL은 `None`이다.
-fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Box<str>>> {
+pub(crate) fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Box<str>>> {
     match row.get_ref(index)? {
         ValueRef::Null => Ok(None),
         value => Ok(Some(String::from_utf8_lossy(value.as_bytes()?).into())),
