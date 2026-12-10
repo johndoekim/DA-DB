@@ -121,6 +121,7 @@ pwsh scripts/measure_memory.ps1 -Connect 'postgres@localhost:55432/postgres;post
 
 ```powershell
 pwsh scripts/prepare_big_schema.ps1 -Container dadb-measure   # 스키마 500개, big에 테이블 1만 개(열 20개). 약 1분
+pwsh scripts/prepare_big_schema.ps1 -Container dadb-measure -Functions 1000   # big에 함수 1천 개도(#68, 함수 폴더)
 pwsh scripts/measure_memory.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure -Expand big
 ```
 
@@ -155,9 +156,11 @@ cargo build --release -p dadb-app --features frame-probe --target-dir target/fra
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호>
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Window 2560x1440
 pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big   # 스키마 트리를 펼친 채(#24, 4절의 큰 스키마)
+pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Expand big -Scenarios T2   # 트리를 스크롤(#68, 조사용)
 ```
 
-- **스키마 트리를 펼친 채**(#24): 왼쪽 패널은 결과 표를 스크롤하는 프레임마다 다시 그려진다. 그래서 트리를 펼친 상태(`-Expand big`)도 재어, 보이는 트리 행의 비용이 스크롤 여유를 줄이지 않는지 본다. 트리 자체를 스크롤하는 시나리오는 아직 없다(헤드리스 측정은 `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_frame_time --nocapture`).
+- **스키마 트리를 펼친 채**(#24): 왼쪽 패널은 결과 표를 스크롤하는 프레임마다 다시 그려진다. 그래서 트리를 펼친 상태(`-Expand big`)도 재어, 보이는 트리 행의 비용이 스크롤 여유를 줄이지 않는지 본다.
+- **트리를 스크롤**(#68, `T2`): 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 내린다. 큰 스키마를 펼친 채(`-Expand big`) 재고, 앱은 결과를 다 받고 펼친 자리를 다 불러온 뒤에 시작한다. 기준이 없어 조사용이다. 헤드리스 측정은 `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_frame_time --nocapture`다.
 - **지표**: 프레임 작업 시간. GPUI 프로파일러(`FrameTiming::work`)가 잰다.
   - 화면 갱신 신호를 받은 때(또는 창 내용이 바뀐 때 중 늦은 쪽)부터 그 프레임을 화면에 넘기기 시작할 때까지다. 화면 갱신을 기다리는 시간은 들어가지 않는다.
   - 함께 기록: 놓친 화면 갱신 수, 그리기 단계(layout, prepaint, paint) 시간
@@ -175,19 +178,20 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   | S1b | 같은 프로세스에서 S1을 한 번 더 돈다 | 조사용(#17) |
   | S2 | 한 프레임에 3행씩 10초 | 판정 |
   | S3 | 맨 끝과 맨 앞을 20번 오간다 | 참고 |
+  | T2 | 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 | 조사용(#68) |
 
   기본으로 S1·S2·S3을 이 순서로 돈다. `-Scenarios`로 고르면 적은 순서대로 돈다.
 
 - **판정**(2026-11-23 #17에서 바꿈): 창 1280×800(기본)과 2560×1440(`-Window 2560x1440`) 각각 유효한 5회를 합쳐, 놓친 화면 갱신이 S1 0.5% 이하, S2 0.1% 이하이면 통과다. 큰 창은 보이는 셀이 4배 넘게 많아 더 무겁다([Task #7 수행계획서](../plans/task_7.md) 8절).
   - 놓친 갱신은 그 프레임 때문에 건너뛴 화면 갱신(59 Hz) 수다. 작업 시간이 16.7ms를 조금 넘어도 놓치지 않을 수 있어, 사용자가 보는 끊김에 더 가깝다. 16.7ms 초과 수도 함께 보인다.
   - 이전 기준(#7~#16)은 "모든 프레임 작업 시간 16.7ms 이하"였다. 데스크톱 운영체제에서는 다른 프로세스 부하 때문에 평소에도 맞출 수 없어 바꿨다(평소 S1 놓친 갱신 0.13%, [#17 4단계](../working/task_17_stage4.md)).
-  - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S0·S1·S1b·S2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다.
+  - 창이 한 프레임이라도 비활성이었거나(시나리오를 도는 동안 매 프레임 확인), PC가 잠겼거나, S0·S1·S1b·S2·T2에 못 잰 프레임(화면 갱신 신호가 없는 프레임)이 있는 회는 무효다(조사용 실행은 아래처럼 예외).
   - 결과 파일의 `scenarios=`가 요청과 다르거나, 다시 읽은 우선순위·코어 마스크가 요청과 다른 회도 무효다.
   - 다른 프로세스 CPU나 창 비활성으로 무효가 된 회만 다시 잰다(유효한 회가 `-Runs`개가 되거나 시도가 그 2배가 될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나, 요청과 다른 조건처럼 다시 재도 같은 이유로 무효이면 더 재지 않는다. 느린 회를 골라 버리면 판정이 통과 쪽으로 치우치기 때문이다. PC가 잠겨도 멈춘다.
   - 유효한 회가 모자라면 "판정 불가"로 끝난다. 무효인 회가 있으면 그 회까지 합친 놓친 갱신도 보인다. S1·S2를 모두 돌리지 않았으면 "판정 안 함"으로 끝난다.
   - 결과 파일의 `throttle=`·`sql=`·`panel=`이 요청과 다른 회도 무효다.
   - 판정 측정에서는 측정하는 동안(적재 직후부터 앱이 끝날 때까지) 다른 프로세스가 쓴 CPU가 150%(코어 1.5개)를 넘은 회도 무효다. 성능 카운터로 모든 프로세스(서비스 포함)를 보고, 측정 앱, 스크립트, Idle, System은 뺀다.
-  - 조사용 실행(`-Scenarios`에 S0이나 S1b를 넣거나, `-NoThrottle`, `-Sql`, `-ValuePanel`을 준 실행)은 판정하지 않는다. 못 잰 프레임이나 다른 프로세스 부하가 있어도 무효로 하지 않고 개수와 값만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
+  - 조사용 실행(`-Scenarios`에 S0, S1b, T2를 넣거나, `-NoThrottle`, `-Sql`, `-ValuePanel`을 준 실행)은 판정하지 않는다. 못 잰 프레임이나 다른 프로세스 부하가 있어도 무효로 하지 않고 개수와 값만 보인다. 못 잰 프레임은 대개 draw만으로 한 화면 갱신 주기에 가까운 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
 - **조건**: PC 잠금 해제, 측정 창 활성(도는 동안 다른 창을 누르지 않는다), AC 전원. GPUI는 비활성 창이나 저전력 상태에서 프레임을 늦춘다. 한 회에 몇 분 걸린다.
   - 스크립트는 측정 창이 뜰 때(세 번까지)와 적재가 끝났을 때 Alt 키를 한 번 보내고 창을 앞으로 가져온다(#18). 뒤에서 띄운 프로세스는 Windows가 창을 앞으로 가져오지 못하게 막아(전경 잠금) 창이 처음부터 비활성으로 남았기 때문이다.
   - #18에서 이렇게 고친 뒤 창은 활성이었지만, S1 시작 0.45초 안에 못 잰 프레임 5개가 나왔다. Alt 키가 창을 메뉴 상태로 만든 여파로 보지만 확인하지 않았다. #30에서 스크롤을 잴 때 적재 뒤의 Alt 키를 빼고 비교한다.
@@ -207,7 +211,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
 
   ```
   loaded <적재에 걸린 ms>
-  # frame-probe v4 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> panel=<value|record|-> anchor_unix_ms=<ms|->
+  # frame-probe v4 window=<요청 가로>x<세로> actual=<실제 논리 가로>x<세로> physical=<물리 가로>x<세로> scale=<배율> refresh_hz=<수|-> active=<true|false> rows=<행 수> scenarios=<이름,…> cycles_per_us=<수|-> cycles_per_us_end=<수|-> qpc_anchor=<틱|-> qpc_freq=<Hz|-> journal_lost=<수> throttle=<프로세스>/<UI 스레드>|- sql=<default|custom> panel=<value|record|-> anchor_unix_ms=<ms|-> tree_rows=<수> tree_top=<수>
   <시나리오>	<work_us|->	<draw_us>	<missed|->	<layout_us>	<prepaint_us>	<paint_us>	<cpu_us|->	<faults|->	<at_us>	<processor|->
   ...
   # view <id> <뷰 타입 이름>
@@ -227,6 +231,7 @@ pwsh scripts/measure_scroll.ps1 -Connect postgres@localhost:55432/postgres -Pass
   - `sql=`: 측정 쿼리가 `SCROLL_SQL`이면 `default`, 바꿨으면 `custom`
   - `panel=`: 값 패널을 연 탭(`value`, `record`). 열지 않았으면 `-`. #66 이전 빌드의 파일에는 없고, 스크립트는 `-`로 본다
   - `anchor_unix_ms`: 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록(`typeperf`)과 맞출 때 쓴다.
+  - `tree_rows=`: 끝날 때 연결 패널 목록의 행 수(연결 행과 트리 행). `T2`가 스크롤한 목록의 크기다. `tree_top=`은 끝날 때 목록 맨 위 행 번호로, `T2`가 실제로 내렸는지 본다. 둘 다 #68 이전 빌드의 파일에는 없다
   - `V` 줄: GPUI 프로파일러가 0.5 ms 넘게 걸렸다고 기록한 뷰 한 단계의 자기 시간. 프레임 번호는 그 시나리오의 기록 줄 순서(0부터)다. 뷰 이름은 `# view` 줄에 처음 나올 때 한 번 쓴다.
   - `journal_lost`: 프로파일러 저널에서 읽기 전에 덮어써진 항목 수. 0이 아니면 뷰 기록이 빠졌을 수 있다.
   - `# condition`·`# background` 줄은 앱이 끝난 뒤 스크립트가 붙인다. `other_cpu_pct`는 측정하는 동안 다른 프로세스가 쓴 CPU 평균이다(코어 하나 = 100).

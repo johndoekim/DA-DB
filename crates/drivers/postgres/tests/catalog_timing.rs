@@ -1,4 +1,4 @@
-//! 기록용 측정(#24). 실행할 때만 돈다:
+//! 기록용 측정(#24, 함수 조회는 #68). 실행할 때만 돈다:
 //! `cargo test --release -p dadb-driver-postgres --test catalog_timing -- --ignored --nocapture`
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
@@ -9,11 +9,12 @@ use common::NetConfig as _;
 use std::time::{Duration, Instant};
 
 use common::{connect, observer, start_postgres};
-use dadb_core::Driver;
+use dadb_core::{Driver, ObjectGroup, ObjectScope};
 use dadb_driver_postgres::PostgresDriver;
 
 const ROUNDS: usize = 20;
 const TABLES: usize = 10_000;
+const FUNCTIONS: usize = 1_000;
 
 fn median(mut times: Vec<Duration>) -> Duration {
     times.sort();
@@ -21,9 +22,10 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 /// 연결 하나와 둘(차례로 맺기, 앱의 `session::open`과 같다. 에디터는 첫 연결 뒤 쓸 수 있고 트리는 둘째 연결
-/// 뒤에 뜬다)의 연결 시간, 관계 1만 개 스키마의 관계 목록 조회 시간. 로컬 컨테이너 기준이다.
+/// 뒤에 뜬다)의 연결 시간, 관계 1만 개 스키마의 관계 목록 조회 시간, 같은 스키마의 함수 1천 개 조회 시간(함수
+/// 폴더를 펼칠 때). 로컬 컨테이너 기준이다.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "기록용 측정: 연결 시간과 관계 1만 개 조회(release로 돌린다)"]
+#[ignore = "기록용 측정: 연결 시간, 관계 1만 개와 함수 1천 개 조회(release로 돌린다)"]
 async fn connect_and_catalog_timing() {
     let (_pg, mut config) = start_postgres().await;
     // Windows에서 `localhost`는 `::1`부터 시도해 약 2초를 기다린다(아키텍처 문서 "PostgreSQL 드라이버의 연결과
@@ -43,6 +45,13 @@ async fn connect_and_catalog_timing() {
                  EXECUTE format('CREATE TABLE big.%I (c01 int, c02 int)', 't' || lpad(i::text, 5, '0'));
                  IF i % 500 = 0 THEN COMMIT; END IF;
                END LOOP;
+             END $$;
+             CREATE PROCEDURE make_functions(n int) LANGUAGE plpgsql AS $$
+             BEGIN
+               FOR i IN 1..n LOOP
+                 EXECUTE format('CREATE FUNCTION big.%I(a int) RETURNS int LANGUAGE sql IMMUTABLE AS %L',
+                                'f' || lpad(i::text, 5, '0'), 'SELECT a + ' || i);
+               END LOOP;
              END $$;",
         )
         .await
@@ -51,6 +60,10 @@ async fn connect_and_catalog_timing() {
         .batch_execute(&format!("CALL make_big({TABLES})"))
         .await
         .expect("큰 스키마를 만들 수 있어야 한다");
+    setup
+        .batch_execute(&format!("CALL make_functions({FUNCTIONS})"))
+        .await
+        .expect("함수를 만들 수 있어야 한다");
 
     let driver = PostgresDriver;
     let mut single = Vec::with_capacity(ROUNDS);
@@ -76,11 +89,23 @@ async fn connect_and_catalog_timing() {
         relations.push(start.elapsed());
         assert_eq!(listed.len(), TABLES);
     }
+    let mut functions = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        let listed = conn
+            .objects(ObjectScope::Schema("big"), ObjectGroup::Functions)
+            .await
+            .expect("함수를 읽어야 한다");
+        functions.push(start.elapsed());
+        assert_eq!(listed.len(), FUNCTIONS);
+    }
 
     println!(
-        "연결 시간 중앙값: 하나 {:?}, 둘(차례로) {:?}. relations(big, {TABLES}개) 중앙값 {:?}",
+        "연결 시간 중앙값: 하나 {:?}, 둘(차례로) {:?}. relations(big, {TABLES}개) 중앙값 {:?}. \
+         objects(big, 함수 {FUNCTIONS}개) 중앙값 {:?}",
         median(single),
         median(double),
-        median(relations)
+        median(relations),
+        median(functions)
     );
 }

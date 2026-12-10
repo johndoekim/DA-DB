@@ -538,6 +538,41 @@ impl ConnectionPanel {
         (self.list.logical_scroll_top().item_ix, self.rows.len())
     }
 
+    /// 목록의 행 수(측정용 빌드의 트리 스크롤 `T2`).
+    #[cfg(feature = "frame-probe")]
+    pub fn probe_row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// 목록 맨 위에 보이는 행 번호(측정용 빌드). `T2`가 실제로 내렸는지 결과 파일에 남긴다.
+    #[cfg(feature = "frame-probe")]
+    pub fn probe_scroll_top(&self) -> usize {
+        self.list.logical_scroll_top().item_ix
+    }
+
+    /// 트리 노드가 보이고, 펼친 자리 가운데 불러오는 중인 곳이 없는지(측정용 빌드). 펼친 큰 스키마를 다 불러온 뒤에
+    /// 트리 스크롤을 재려고 본다.
+    #[cfg(feature = "frame-probe")]
+    pub fn probe_tree_settled(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| matches!(row, PanelRow::Node { .. }))
+            && !self
+                .rows
+                .iter()
+                .any(|row| matches!(row, PanelRow::Loading { .. }))
+    }
+
+    /// 목록 맨 위에 `row`번 행을 둔다(측정용 빌드). 휠처럼 한 행씩 내릴 때 쓴다.
+    #[cfg(feature = "frame-probe")]
+    pub fn probe_scroll_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(gpui_kit::ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
     /// 고른 연결 행. 패널 아래 버튼은 이것을 따른다. 트리 행을 고르면 `None`이다.
     fn selected_connection(&self) -> Option<ConnectionId> {
         match self.selected {

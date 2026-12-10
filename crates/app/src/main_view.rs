@@ -397,7 +397,7 @@ impl MainView {
         #[cfg(feature = "frame-probe")]
         if let Some(probe) = probes.scroll {
             probe_query = Some((probe.sql.clone(), FetchMode::All));
-            crate::scroll_probe::start(probe, results.clone(), window);
+            crate::scroll_probe::start(probe, results.clone(), panel.clone(), window);
         }
         let quit = Self::install_close_hooks(window, cx);
         let mut view = Self {
