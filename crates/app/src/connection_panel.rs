@@ -902,8 +902,8 @@ impl ConnectionPanel {
         }
     }
 
-    /// Enter. 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다), 스키마는 펼치기·접기,
-    /// 실패 행은 다시 불러오기다.
+    /// Enter. 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다), 스키마와 폴더는 펼치기·접기,
+    /// 관계·열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
     fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self
             .selected_index(cx)

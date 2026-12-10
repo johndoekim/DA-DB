@@ -109,7 +109,7 @@ pub trait CancelHandle: Send + Sync {
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
 - **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
 - **`search_path`**(#25): 스키마 없이 쓴 이름을 서버가 찾는 스키마, 찾는 순서대로다(PostgreSQL 서버는 `current_schemas(false)`. `$user`를 풀고 없는 스키마와 암묵적 `pg_catalog`는 뺀다). 트리 연결에서만 부르고, 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다. 이 연결의 설정이라 에디터 연결에서 `SET search_path`로 바꾼 것은 보이지 않는다.
-  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
+  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`, 객체 묶음(#68)은 더해 `pg_proc`, `pg_constraint`, `pg_trigger`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 파티션 테이블을 가리키는 외래 키가 파티션마다 만든 자식 제약(`conparentid` ≠ 0, 11+)도 빼고 부모 제약 하나만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
   - MySQL 드라이버는 `information_schema`를 읽는다. MySQL의 DB(`CREATE DATABASE`)를 스키마로 보인다(아래 "MySQL 드라이버의 연결과 실행").
 - **객체 묶음**(#68, [Task #68 수행계획서](../plans/task_68.md) 3절): 스키마와 관계 아래의 함수·프로시저·시퀀스·제약·인덱스·트리거다.
   - `object_groups(parent)`는 부모(`GroupParent`: 스키마, 또는 관계 종류) 아래에 보일 묶음(`ObjectGroup`)과 순서다. 그 DB에 없는 종류는 넣지 않는다. 연결을 맺은 뒤 바뀌지 않아(서버 종류에 따라 다를 수는 있다) 화면은 트리 연결을 맺을 때 부모 여섯 가지를 한 번 읽는다. 화면은 여기 없는 묶음을 조회하지 않는다.
@@ -119,7 +119,8 @@ pub trait CancelHandle: Send + Sync {
 | 부모 | PostgreSQL | MySQL | MariaDB | SQLite |
 |---|---|---|---|---|
 | 스키마 | 함수, 프로시저, 시퀀스 | 함수, 프로시저 | 함수, 프로시저, 시퀀스 | 없음 |
-| 테이블, 파티션 테이블 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 |
+| 테이블 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 |
+| 파티션 테이블 | 제약, 인덱스, 트리거 | – | – | – |
 | 뷰 | 트리거 | 없음 | 없음 | 트리거 |
 | 구체화된 뷰 | 인덱스 | – | – | – |
 | 외부 테이블 | 제약, 트리거 | – | – | – |
@@ -987,6 +988,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **한계**: 연결 수 한도(`max_connections`)에 닿으면 취소 연결을 맺지 못한다. 프록시(ProxySQL, MaxScale, RDS Proxy 등)를 거치면 연결 번호가 서버의 번호와 달라 취소가 닿지 않을 수 있다. 창을 닫을 때 app은 취소를 최대 1초, 앱 종료 훅은 약 200 ms 기다리므로, 그 안에 KILL이 닿지 않으면 실행 중이던 쓰기는 서버에서 끝까지 실행되어 커밋될 수 있다.
   - **MySQL의 `SELECT SLEEP(n)`**: KILL을 받으면 에러 없이 `1`을 돌려준다(MariaDB는 1317). 그래서 화면은 결과가 먼저 끝난 것으로 보고 "다 받음"을 보인다. 행마다 `SLEEP`을 부르는 쿼리나 실제 오래 걸리는 쿼리는 취소됨이다.
 - **카탈로그**(`catalog.rs`): 모두 `information_schema`를 읽는다. 이름은 `CONVERT(X'…' USING utf8mb4) COLLATE utf8mb4_bin`으로 넣는다(`sql_mode`와 상관없고 대소문자만 다른 이름을 가른다).
+  - 표 둘을 이을 때(함수와 매개변수, 제약과 그 열) 스키마·테이블 열끼리 잇지 않고 둘 다 이 리터럴과 비교한다. MariaDB의 `information_schema` 열은 대소문자를 무시하는 정렬이라, 열끼리 이으면 대소문자만 다른 DB나 테이블의 것이 섞였다(#68 최종 검토). 제약의 열(`KEY_COLUMN_USAGE`)에는 종류가 없어, 대상 테이블이 있는 줄은 외래 키에만, 없는 줄은 기본 키·고유에만 잇는다. 외래 키와 그 고유 인덱스, MySQL의 검사 제약과 인덱스는 이름이 같을 수 있다.
   - `schemas`: DB 목록에서 시스템 DB(`mysql`, `information_schema`, `performance_schema`, `sys`)를 뺀 이름순. `relations`: 테이블(`BASE TABLE`, MariaDB `SYSTEM VERSIONED`)과 뷰(`VIEW`, `SYSTEM VIEW`), MariaDB `SEQUENCE`는 넣지 않는다. `columns`: 정의 순서, 타입은 `COLUMN_TYPE`, 키는 `COLUMN_KEY = 'PRI'`. `search_path`: `DATABASE()`가 있으면 그 하나, 없으면 빈 목록.
   - **권한 있는 객체만 보인다.** MySQL에는 PostgreSQL 시스템 카탈로그처럼 권한과 상관없이 읽을 곳이 없다.
   - MariaDB의 열 타입은 표시 폭을 붙인다(`int(10) unsigned`). 서버 문자열을 그대로 보인다.

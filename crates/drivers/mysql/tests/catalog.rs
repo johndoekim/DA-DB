@@ -289,16 +289,33 @@ async fn objects_are_listed(server: Server, conn: &mut dyn Connection) {
         "CREATE TABLE objs.`Case` (x INT PRIMARY KEY)",
         "CREATE TABLE objs.`case` (y INT PRIMARY KEY, KEY k_y (y))",
         r"CREATE TABLE objs.`a'b\c` (x INT, KEY `k'\` (x))",
+        // 이름이 같은 다른 종류의 제약: 외래 키와 유일 인덱스(검사 제약은 아래 MySQL 서버에서).
+        "CREATE TABLE objs.target (id INT PRIMARY KEY)",
+        "CREATE TABLE objs.same (
+             id INT PRIMARY KEY,
+             pid INT,
+             UNIQUE KEY fk_p (pid),
+             CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES objs.target (id),
+             UNIQUE KEY u_id (id)
+         )",
+        // 대소문자만 다른 DB에 이름이 같은 함수.
+        "CREATE DATABASE `R`",
+        "CREATE DATABASE `r`",
+        "CREATE FUNCTION `R`.f(a INT) RETURNS INT DETERMINISTIC RETURN a",
+        "CREATE FUNCTION `r`.f(b VARCHAR(5)) RETURNS INT DETERMINISTIC RETURN 1",
     ];
     if mariadb {
         statements.push("CREATE SEQUENCE objs.s1");
     } else {
         // MariaDB에는 식 인덱스가 없다.
         statements.push("CREATE INDEX child_lower ON objs.child ((lower(code)))");
+        // MariaDB는 검사 제약 이름이 인덱스 이름과 겹치는 것을 막는다.
+        statements.push("ALTER TABLE objs.same ADD CONSTRAINT u_id CHECK (id > 0)");
     }
     setup(conn, &statements).await;
     schema_objects_are_listed(mariadb, conn).await;
     relation_objects_are_listed(mariadb, conn).await;
+    relation_names_are_kept_apart(mariadb, conn).await;
 }
 
 /// 스키마 묶음: 묶음 표는 서버 종류를 따르고, 함수 인자는 방식 없이, 프로시저 인자는 방식과 함께다.
@@ -353,6 +370,19 @@ async fn schema_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
             &format!("IN n {int}, OUT m {int}")
         )]
     );
+    // 대소문자만 다른 DB의 같은 이름 함수는 제 DB의 인자만 갖는다.
+    assert_eq!(
+        conn.objects(ObjectScope::Schema("R"), ObjectGroup::Functions)
+            .await
+            .expect("읽어야 한다"),
+        [routine("f", RoutineKind::Function, &format!("a {int}"))]
+    );
+    assert_eq!(
+        conn.objects(ObjectScope::Schema("r"), ObjectGroup::Functions)
+            .await
+            .expect("읽어야 한다"),
+        [routine("f", RoutineKind::Function, "b varchar(5)")]
+    );
     let sequences = conn
         .objects(objs, ObjectGroup::Sequences)
         .await
@@ -370,8 +400,7 @@ async fn schema_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
     }
 }
 
-/// 관계 묶음: 제약(외래 키 대상 열 순서 포함), 인덱스(식 인덱스는 식), 트리거. 대소문자만 다른 이름과 따옴표·백슬래시
-/// 이름도 그 관계만 찾는다.
+/// 관계 묶음: 제약(외래 키 대상 열 순서 포함), 인덱스(식 인덱스는 식), 트리거. 없는 자리는 빈 목록이다.
 async fn relation_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
     let child = relation_scope("child");
     assert_eq!(
@@ -418,7 +447,35 @@ async fn relation_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
         ]
     );
 
-    // 대소문자만 다른 이름, 따옴표·백슬래시 이름도 그 관계만 찾는다.
+    // 없는 자리는 빈 목록이다.
+    assert_eq!(
+        conn.objects(ObjectScope::Schema("nope"), ObjectGroup::Functions)
+            .await
+            .expect("읽어야 한다"),
+        []
+    );
+    assert_eq!(
+        conn.objects(relation_scope("nope"), ObjectGroup::Indexes)
+            .await
+            .expect("읽어야 한다"),
+        []
+    );
+}
+
+/// 대소문자만 다른 이름, 따옴표·백슬래시 이름도 그 관계만 찾는다. 이름이 같은 다른 종류의 제약도 섞이지 않는다.
+async fn relation_names_are_kept_apart(mariadb: bool, conn: &mut dyn Connection) {
+    assert_eq!(
+        conn.objects(relation_scope("Case"), ObjectGroup::Constraints)
+            .await
+            .expect("읽어야 한다"),
+        [constraint("PRIMARY", ConstraintKind::PrimaryKey, &["x"])]
+    );
+    assert_eq!(
+        conn.objects(relation_scope("case"), ObjectGroup::Constraints)
+            .await
+            .expect("읽어야 한다"),
+        [constraint("PRIMARY", ConstraintKind::PrimaryKey, &["y"])]
+    );
     assert_eq!(
         conn.objects(relation_scope("Case"), ObjectGroup::Indexes)
             .await
@@ -441,18 +498,29 @@ async fn relation_objects_are_listed(mariadb: bool, conn: &mut dyn Connection) {
         [index(r"k'\", IndexKey::Plain, &["x"])]
     );
 
-    // 없는 자리는 빈 목록이다.
+    // 이름이 같아도 종류가 다른 제약은 제 열과 대상만 갖는다.
+    let mut same = vec![
+        constraint("PRIMARY", ConstraintKind::PrimaryKey, &["id"]),
+        constraint(
+            "fk_p",
+            ConstraintKind::ForeignKey(ForeignTarget {
+                schema: "objs".into(),
+                relation: "target".into(),
+                columns: texts(&["id"]),
+            }),
+            &["pid"],
+        ),
+        constraint("fk_p", ConstraintKind::Unique, &["pid"]),
+        constraint("u_id", ConstraintKind::Unique, &["id"]),
+    ];
+    if !mariadb {
+        same.insert(3, constraint("u_id", ConstraintKind::Check, &[]));
+    }
     assert_eq!(
-        conn.objects(ObjectScope::Schema("nope"), ObjectGroup::Functions)
+        conn.objects(relation_scope("same"), ObjectGroup::Constraints)
             .await
             .expect("읽어야 한다"),
-        []
-    );
-    assert_eq!(
-        conn.objects(relation_scope("nope"), ObjectGroup::Indexes)
-            .await
-            .expect("읽어야 한다"),
-        []
+        same
     );
 }
 

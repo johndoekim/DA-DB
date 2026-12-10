@@ -170,6 +170,8 @@ const SEQUENCES_SQL: &str = "SELECT c.relname::text \
 
 /// 관계의 제약. NOT NULL 제약(`n`, PostgreSQL 18+)은 열에 보이므로 빼고, 제약 트리거(`t`)는 트리거에
 /// 보이므로 뺀다. 열은 제약에 적은 순서이고, 외래 키는 대상 관계와 대상 열도 같은 순서로 가져온다.
+/// 부모 제약이 있는 제약(`conparentid`)은 뺀다. 파티션 테이블을 가리키는 외래 키에 서버가 대상 파티션마다 더
+/// 만드는 자식 제약이다(psql `\d`와 같다, 11+). 파티션의 제약도 부모의 것이지만 파티션은 트리에 보이지 않는다.
 const CONSTRAINTS_SQL: &str = "SELECT con.conname::text, con.contype, \
             ARRAY(SELECT a.attname::text \
                   FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
@@ -188,11 +190,17 @@ const CONSTRAINTS_SQL: &str = "SELECT con.conname::text, con.contype, \
      LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
      LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('p', 'u', 'f', 'c', 'x') \
+       AND con.conparentid = 0 \
      ORDER BY con.conname";
 
 /// 관계의 인덱스. 열은 키 열(`indnkeyatts`, `INCLUDE` 열은 뺀다)이고, 식 인덱스는 그 자리에 식 글자가 온다.
+/// 열은 따옴표 없는 원래 이름(`attname`)이다. `pg_get_indexdef`는 열 이름에도 따옴표를 붙여 식에만 쓴다
+/// (`indkey`의 그 자리가 0).
 const INDEXES_SQL: &str = "SELECT ic.relname::text, i.indisprimary, i.indisunique, \
-            ARRAY(SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k, true) \
+            ARRAY(SELECT CASE WHEN i.indkey[k - 1] <> 0 \
+                              THEN (SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+                                    WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1]) \
+                              ELSE pg_catalog.pg_get_indexdef(i.indexrelid, k, true) END \
                   FROM generate_series(1, i.indnkeyatts) AS k ORDER BY k) \
      FROM pg_catalog.pg_index i \
      JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \

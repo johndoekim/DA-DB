@@ -1286,6 +1286,40 @@ mod tests {
         );
     }
 
+    /// 새로고침에서 관계 종류가 바뀌면(테이블을 지우고 같은 이름의 뷰를 만든 경우) 노드는 그대로이고, 폴더는 열을
+    /// 다시 불러올 때 새 종류를 따른다.
+    #[test]
+    fn relation_kind_change_follows_new_folders() {
+        let (mut tree, public) = grouped_public();
+        let orders = child(&tree, Parent::Node(public), "orders");
+        load(&mut tree, orders, columns(&["id"]));
+        assert_eq!(
+            shape(&tree, Parent::Node(orders)),
+            ["id", "[Constraints]", "[Indexes]"]
+        );
+
+        let loads = tree.refresh(Parent::Node(public), |parent| {
+            parent == Parent::Node(orders)
+        });
+        assert_eq!(loads.len(), 2, "관계 목록과 펼쳐 둔 관계의 열");
+        tree.apply(ok(
+            loads[0].0,
+            relations_of(&[("orders", RelationKind::View)]),
+        ));
+        tree.apply(ok(loads[1].0, columns(&["id"])));
+
+        assert_eq!(child(&tree, Parent::Node(public), "orders"), orders);
+        assert!(matches!(
+            tree.node(orders).kind,
+            NodeKind::Relation(RelationKind::View)
+        ));
+        assert_eq!(
+            shape(&tree, Parent::Node(orders)),
+            ["id"],
+            "뷰는 폴더가 없다"
+        );
+    }
+
     #[test]
     fn group_table_reads_each_parent() {
         static ALL: [ObjectGroup; 6] = [

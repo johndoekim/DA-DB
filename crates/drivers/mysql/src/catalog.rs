@@ -181,16 +181,19 @@ pub(crate) fn object_groups(flavor: Flavor, parent: GroupParent) -> &'static [Ob
 
 /// 스키마 안의 함수나 프로시저와 그 매개변수. 매개변수가 없는 것도 한 줄 나오게 `LEFT JOIN`한다. 함수의 반환 값
 /// (`ORDINAL_POSITION` 0)은 뺀다.
+///
+/// 두 표의 스키마 열끼리 잇지 않고 둘 다 이름 리터럴과 비교한다. MariaDB 서버의 `information_schema` 열은 대소문자를
+/// 무시하는 정렬이라, 열끼리 이으면 대소문자만 다른 DB(`R`, `r`)의 같은 이름 함수 인자가 섞인다.
 fn routines_sql(schema: &str, routine_type: &str) -> String {
+    let schema = name_literal(schema);
     format!(
         "SELECT r.ROUTINE_NAME, p.PARAMETER_MODE, p.PARAMETER_NAME, p.DTD_IDENTIFIER \
          FROM information_schema.ROUTINES r \
          LEFT JOIN information_schema.PARAMETERS p \
-           ON p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
+           ON p.SPECIFIC_SCHEMA = {schema} AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
           AND p.ROUTINE_TYPE = r.ROUTINE_TYPE AND p.ORDINAL_POSITION > 0 \
-         WHERE r.ROUTINE_SCHEMA = {} AND r.ROUTINE_TYPE = '{routine_type}' \
-         ORDER BY r.ROUTINE_NAME, p.ORDINAL_POSITION",
-        name_literal(schema)
+         WHERE r.ROUTINE_SCHEMA = {schema} AND r.ROUTINE_TYPE = '{routine_type}' \
+         ORDER BY r.ROUTINE_NAME, p.ORDINAL_POSITION"
     )
 }
 
@@ -202,16 +205,32 @@ fn sequences_sql(schema: &str) -> String {
     )
 }
 
-/// 서버가 인덱스의 식을 알려 주는지. 식 인덱스는 MySQL 8.0.13부터이고 그때 `STATISTICS.EXPRESSION` 열이 생겼다.
-/// MariaDB 서버에는 식 인덱스도 그 열도 없다.
-pub(crate) fn index_expressions(flavor: Flavor, version: (u16, u16, u16)) -> bool {
-    flavor == Flavor::MySql && version >= (8, 0, 13)
+/// 서버가 인덱스의 식(`STATISTICS.EXPRESSION` 열)을 알려 주는지.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexExpressions {
+    Listed,
+    Absent,
+}
+
+impl IndexExpressions {
+    /// 식 인덱스는 MySQL 8.0.13부터이고 그때 `STATISTICS.EXPRESSION` 열이 생겼다. MariaDB 서버에는 식 인덱스도 그
+    /// 열도 없다.
+    pub(crate) fn of(flavor: Flavor, version: (u16, u16, u16)) -> Self {
+        if flavor == Flavor::MySql && version >= (8, 0, 13) {
+            Self::Listed
+        } else {
+            Self::Absent
+        }
+    }
 }
 
 /// 인덱스의 열. 식 인덱스는 `COLUMN_NAME`이 NULL이고 `EXPRESSION`에 식이 든다. 그 열이 없는 서버에서는 NULL을
-/// 고른다([`index_expressions`]).
-fn indexes_sql(expressions: bool, schema: &str, relation: &str) -> String {
-    let expression = if expressions { "EXPRESSION" } else { "NULL" };
+/// 고른다.
+fn indexes_sql(expressions: IndexExpressions, schema: &str, relation: &str) -> String {
+    let expression = match expressions {
+        IndexExpressions::Listed => "EXPRESSION",
+        IndexExpressions::Absent => "NULL",
+    };
     format!(
         "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, {expression} \
          FROM information_schema.STATISTICS \
@@ -222,19 +241,26 @@ fn indexes_sql(expressions: bool, schema: &str, relation: &str) -> String {
     )
 }
 
-/// 제약과 그 열. 검사 제약은 열이 없어 `KEY_COLUMN_USAGE`에 줄이 없다.
+/// 제약과 그 열.
+///
+/// `KEY_COLUMN_USAGE`에는 제약 종류가 없어 이름으로 잇는데, 종류가 다른 제약은 이름이 같을 수 있다(외래 키와 그
+/// 유일 인덱스, MySQL 서버의 검사 제약과 인덱스). 그래서 대상 테이블이 있는 줄은 외래 키에만, 없는 줄은 기본 키와
+/// 유일 제약에만 잇는다. 검사 제약은 열이 없어 `KEY_COLUMN_USAGE`에 줄이 없으므로 잇지 않는다. 스키마와 테이블은
+/// 열끼리 잇지 않고 이름 리터럴과 비교한다([`routines_sql`]와 같은 까닭).
 fn constraints_sql(schema: &str, relation: &str) -> String {
+    let schema = name_literal(schema);
+    let relation = name_literal(relation);
     format!(
         "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.COLUMN_NAME, \
                 k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME \
          FROM information_schema.TABLE_CONSTRAINTS tc \
          LEFT JOIN information_schema.KEY_COLUMN_USAGE k \
-           ON k.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-          AND k.TABLE_SCHEMA = tc.TABLE_SCHEMA AND k.TABLE_NAME = tc.TABLE_NAME \
-         WHERE tc.TABLE_SCHEMA = {} AND tc.TABLE_NAME = {} \
-         ORDER BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.ORDINAL_POSITION",
-        name_literal(schema),
-        name_literal(relation)
+           ON k.CONSTRAINT_SCHEMA = {schema} AND k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+          AND k.TABLE_SCHEMA = {schema} AND k.TABLE_NAME = {relation} \
+          AND tc.CONSTRAINT_TYPE <> 'CHECK' \
+          AND (k.REFERENCED_TABLE_NAME IS NULL) = (tc.CONSTRAINT_TYPE <> 'FOREIGN KEY') \
+         WHERE tc.TABLE_SCHEMA = {schema} AND tc.TABLE_NAME = {relation} \
+         ORDER BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.ORDINAL_POSITION"
     )
 }
 
@@ -250,7 +276,7 @@ fn triggers_sql(schema: &str, relation: &str) -> String {
 
 pub(crate) async fn objects(
     conn: &mut MySqlConnection,
-    index_expressions: bool,
+    index_expressions: IndexExpressions,
     scope: ObjectScope<'_>,
     group: ObjectGroup,
 ) -> Result<Vec<ObjectInfo>, QueryError> {
@@ -452,7 +478,7 @@ mod tests {
     };
 
     use super::{
-        TextRow, constraints_from, index_expressions, indexes_from, name_literal, object_groups,
+        IndexExpressions, TextRow, constraints_from, indexes_from, name_literal, object_groups,
         relation_kind, routines_from, triggers_from,
     };
     use crate::handshake::Flavor;
@@ -478,11 +504,12 @@ mod tests {
 
     #[test]
     fn index_expressions_start_at_mysql_8_0_13() {
-        assert!(!index_expressions(Flavor::MySql, (5, 7, 44)));
-        assert!(!index_expressions(Flavor::MySql, (8, 0, 12)));
-        assert!(index_expressions(Flavor::MySql, (8, 0, 13)));
-        assert!(index_expressions(Flavor::MySql, (9, 7, 0)));
-        assert!(!index_expressions(Flavor::MariaDb, (11, 8, 2)));
+        use IndexExpressions::{Absent, Listed};
+        assert_eq!(IndexExpressions::of(Flavor::MySql, (5, 7, 44)), Absent);
+        assert_eq!(IndexExpressions::of(Flavor::MySql, (8, 0, 12)), Absent);
+        assert_eq!(IndexExpressions::of(Flavor::MySql, (8, 0, 13)), Listed);
+        assert_eq!(IndexExpressions::of(Flavor::MySql, (9, 7, 0)), Listed);
+        assert_eq!(IndexExpressions::of(Flavor::MariaDb, (11, 8, 2)), Absent);
     }
 
     /// #68 수행계획서 3.2절의 MySQL·MariaDB 줄.

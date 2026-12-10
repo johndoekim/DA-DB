@@ -511,6 +511,60 @@ async fn internal_triggers_hide_and_views_show_their_objects() {
     );
 }
 
+/// 파티션 테이블을 가리키는 외래 키는 하나다. 서버가 대상 파티션마다 더 만드는 자식 제약(`conparentid`)은
+/// 보이지 않는다. 파티션 테이블 자신의 제약도 하나씩이다.
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_key_to_partitioned_table_is_listed_once() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.events (id int, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+             CREATE TABLE app.events_2025 PARTITION OF app.events
+                 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+             CREATE TABLE app.events_2026 PARTITION OF app.events
+                 FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+             CREATE TABLE app.orders (
+                 id int PRIMARY KEY,
+                 ev int,
+                 ev_at date,
+                 CONSTRAINT orders_ev FOREIGN KEY (ev, ev_at) REFERENCES app.events (id, at)
+             );",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        conn.objects(app_relation("orders"), ObjectGroup::Constraints)
+            .await
+            .unwrap(),
+        [
+            constraint(
+                "orders_ev",
+                ConstraintKind::ForeignKey(ForeignTarget {
+                    schema: "app".into(),
+                    relation: "events".into(),
+                    columns: texts(&["id", "at"]),
+                }),
+                &["ev", "ev_at"],
+            ),
+            constraint("orders_pkey", ConstraintKind::PrimaryKey, &["id"]),
+        ]
+    );
+    assert_eq!(
+        conn.objects(app_relation("events"), ObjectGroup::Constraints)
+            .await
+            .unwrap(),
+        [constraint(
+            "events_pkey",
+            ConstraintKind::PrimaryKey,
+            &["id", "at"]
+        )]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn object_names_arrive_unquoted_and_missing_places_are_empty() {
     let (_pg, config) = start_postgres().await;
@@ -518,7 +572,7 @@ async fn object_names_arrive_unquoted_and_missing_places_are_empty() {
         .await
         .batch_execute(
             "CREATE SCHEMA \"Mixed Case\";
-             CREATE TABLE \"Mixed Case\".\"한 글\" (id int CONSTRAINT \"pk\"\"x\" PRIMARY KEY);",
+             CREATE TABLE \"Mixed Case\".\"한 글\" (\"Id\" int CONSTRAINT \"pk\"\"x\" PRIMARY KEY);",
         )
         .await
         .unwrap();
@@ -530,11 +584,12 @@ async fn object_names_arrive_unquoted_and_missing_places_are_empty() {
 
     assert_eq!(
         conn.objects(table, ObjectGroup::Constraints).await.unwrap(),
-        [constraint("pk\"x", ConstraintKind::PrimaryKey, &["id"])]
+        [constraint("pk\"x", ConstraintKind::PrimaryKey, &["Id"])]
     );
+    // 인덱스 열도 제약 열처럼 따옴표 없는 원래 이름이다(`pg_get_indexdef`는 열 이름에 따옴표를 붙인다).
     assert_eq!(
         conn.objects(table, ObjectGroup::Indexes).await.unwrap(),
-        [index("pk\"x", IndexKey::Primary, &["id"])]
+        [index("pk\"x", IndexKey::Primary, &["Id"])]
     );
     let missing_schema = ObjectScope::Schema("nope");
     let missing_relation = ObjectScope::Relation {

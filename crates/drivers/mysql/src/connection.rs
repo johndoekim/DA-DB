@@ -19,7 +19,7 @@ use dadb_core::{
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
 use crate::cancel::MySqlCancelHandle;
-use crate::catalog;
+use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
 use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
 use crate::decode::{column_kind, decode_text, type_name};
@@ -71,7 +71,7 @@ pub(crate) struct MySqlConnection {
     /// 서버 종류. 묶음 표(MariaDB에만 시퀀스)와 조회 모양(식 인덱스 열)이 다르다.
     flavor: Flavor,
     /// 서버가 인덱스의 식(`STATISTICS.EXPRESSION`)을 알려 주는지.
-    index_expressions: bool,
+    index_expressions: IndexExpressions,
     capabilities: CapabilityFlags,
     transport: Transport,
     cancel: Arc<MySqlCancelHandle>,
@@ -96,7 +96,7 @@ impl MySqlConnection {
         Self {
             packets: established.packets,
             flavor: established.flavor,
-            index_expressions: catalog::index_expressions(established.flavor, established.version),
+            index_expressions: IndexExpressions::of(established.flavor, established.version),
             capabilities: established.capabilities,
             transport: established.transport,
             cancel,
