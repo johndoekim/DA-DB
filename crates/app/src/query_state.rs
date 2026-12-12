@@ -9,6 +9,7 @@ use dadb_core::{
     ChunkLimit, ClientCopy, CommandOutcome, FixedOffset, QueryError, SshFailure, Value,
 };
 
+use crate::export::{ExportFormat, WriteNotes};
 use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
 
@@ -178,47 +179,88 @@ pub fn copied_text(copied: Copied) -> String {
 }
 
 /// 닫힌 결과(끝까지 받았거나 더 받을 수 없는 결과, 앞 문장 탭)를 내보낸 뒤의 알림 문구. `complete`이면
-/// 결과를 끝까지 받았다. `rows`는 파일에 쓴 행 수다.
-pub fn closed_export_text(rows: usize, complete: bool, filter: FileFilter) -> String {
+/// 결과를 끝까지 받았다. `rows`는 파일에 쓴 행 수다. 닫힌 결과는 보이는 순서로 쓰므로 `file.sort`는 보지 않는다.
+pub fn closed_export_text(rows: usize, complete: bool, file: FileRows) -> String {
     let rows = with_commas(rows);
-    match (complete, filter) {
-        (true, filter) => filter.append_note(format!("CSV로 {rows}행을 내보냈다")),
-        (false, FileFilter::All) => format!("받은 {rows}행만 CSV로 내보냈다"),
+    let to = file.format.with_ro();
+    let text = match (complete, file.filter) {
+        (true, filter) => filter.append_note(format!("{to} {rows}행을 내보냈다")),
+        (false, FileFilter::All) => format!("받은 {rows}행만 {to} 내보냈다"),
         // "받은 N행만"이라 하면 N을 받은 행 수로 읽는다.
         (false, FileFilter::Matching) => {
-            format!("받은 행 중 거르기에 맞는 {rows}행만 CSV로 내보냈다")
+            format!("받은 행 중 거르기에 맞는 {rows}행만 {to} 내보냈다")
         }
-    }
+    };
+    append_write_notes(text, file.notes)
 }
 
 /// 다시 실행하거나 연결을 바꾼 뒤에 앞 결과의 내보내기가 파일을 끝냈을 때의 알림 문구(36-1). 결과를 끝까지
 /// 받은 뒤 파일만 끝내던 내보내기라 새 실행이 그만두지 않는다.
 pub fn finished_export_text(rows: usize, file: FileRows) -> String {
-    file.append_notes(format!("앞 결과를 CSV로 {}행 내보냈다", with_commas(rows)))
+    file.append_notes(format!(
+        "앞 결과를 {} {}행 내보냈다",
+        file.format.with_ro(),
+        with_commas(rows)
+    ))
 }
 
-/// 내보낸 파일이 표와 다른 점. 알림 문구 뒤에 붙인다.
+/// 내보낸 파일의 형식과, 파일이 표와 다른 점. 알림 문구 뒤에 붙인다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileRows {
+    pub format: ExportFormat,
     pub sort: FileSort,
     pub filter: FileFilter,
+    /// 쓰면서 바꾼 것. 파일을 끝내야 안다.
+    pub notes: WriteNotes,
 }
 
 impl FileRows {
-    /// 표와 같다(정렬도 거르기도 하지 않았다).
+    /// 표와 같은 CSV(정렬도 거르기도 하지 않았다).
     #[cfg(test)]
     pub const PLAIN: Self = Self {
+        format: ExportFormat::Csv,
         sort: FileSort::Unsorted,
         filter: FileFilter::All,
+        notes: WriteNotes {
+            replaced: 0,
+            cut: 0,
+            sheets: 0,
+        },
     };
 
     fn append_notes(self, text: String) -> String {
         let text = self.filter.append_note(text);
-        match self.sort {
+        let text = match self.sort {
             FileSort::Unsorted => text,
             FileSort::Ignored => format!("{text} · 정렬은 반영하지 않았다"),
-        }
+        };
+        append_write_notes(text, self.notes)
     }
+}
+
+/// 쓰면서 바꾼 것을 알림 문구 뒤에 붙인다.
+fn append_write_notes(mut text: String, notes: WriteNotes) -> String {
+    use std::fmt::Write as _;
+    // String에 쓰기는 실패하지 않는다.
+    if notes.replaced > 0 {
+        let _ = write!(
+            text,
+            " · CP949로 바꿀 수 없는 글자 {}개를 ?로 썼다",
+            with_commas(notes.replaced)
+        );
+    }
+    if notes.cut > 0 {
+        let _ = write!(
+            text,
+            " · {}자를 넘는 칸 {}개를 잘랐다",
+            with_commas(dadb_core::XLSX_MAX_CELL_CHARS),
+            with_commas(notes.cut)
+        );
+    }
+    if notes.sheets > 1 {
+        let _ = write!(text, " · 시트 {}개로 나눴다", with_commas(notes.sheets));
+    }
+    text
 }
 
 /// 표의 정렬을 파일에 반영했는지(이어 받으며 내보낼 때).
@@ -252,12 +294,17 @@ impl FileFilter {
 pub const VIEW_PENDING_TEXT: &str = "정렬·거르기가 끝난 뒤에 다시 내보낸다";
 
 /// 닫힌 결과를 내보내다 쓰지 못했을 때의 알림 문구. `reason`은 `std::io::Error`의 글이다.
-pub fn export_failed_text(reason: &str) -> String {
-    format!("CSV를 쓰지 못했다: {reason}")
+pub fn export_failed_text(reason: &str, format: ExportFormat) -> String {
+    format!("{} 쓰지 못했다: {reason}", format.with_object())
 }
 
 /// 내보내기를 취소했거나(취소, 연결 끊김) 결과를 받지 못해 그만뒀을 때의 알림 문구.
-pub const EXPORT_CANCELLED_TEXT: &str = "CSV 내보내기를 취소했다. 파일은 남기지 않았다";
+pub fn export_cancelled_text(format: ExportFormat) -> String {
+    format!(
+        "{} 내보내기를 취소했다. 파일은 남기지 않았다",
+        format.name()
+    )
+}
 
 /// 연결을 바꾸며 버린 일을 알리는 문구. `previous`는 이전 연결 이름, `state`와 `progress`는 바꾸기 직전의
 /// 실행 상태다. 알릴 것이 없으면 `None`.
@@ -301,18 +348,20 @@ pub fn connection_switched_text(
         }
     });
     // 남은 행을 이어 받으며 쓰는 중이면 취소 버튼도 보이므로 `cut`이 있다.
-    let export = matches!(state, QueryState::Exporting { .. });
-    cut.map(|cut| {
-        if export {
-            format!("{cut} · {EXPORT_CANCELLED_TEXT}")
-        } else {
-            cut
-        }
+    let export = match state {
+        QueryState::Exporting { format, .. } => Some(*format),
+        _ => None,
+    };
+    cut.map(|cut| match export {
+        Some(format) => format!("{cut} · {}", export_cancelled_text(format)),
+        None => cut,
     })
 }
 
 /// 저장 창이 떠 있는 동안 결과가 바뀌어 내보내지 않았을 때의 알림 문구.
-pub const RESULT_CHANGED_TEXT: &str = "결과가 바뀌어 CSV로 내보내지 않았다";
+pub fn result_changed_text(format: ExportFormat) -> String {
+    format!("결과가 바뀌어 {} 내보내지 않았다", format.with_ro())
+}
 
 /// 고른 것 없이 복사하려 했을 때의 알림 문구.
 pub const NOTHING_TO_COPY_TEXT: &str = "복사할 셀, 행, 열을 먼저 고른다";
@@ -493,17 +542,22 @@ pub enum QueryState {
     /// 같은 연결의 다른 탭이 실행해 더 받을 행이 남은 결과를 닫았다(#61). 받은 행은 표에 남는다. 취소할지는 세션이
     /// 열린 결과 닫기 규칙으로 정했다(#63).
     Closed { received: usize },
-    /// 열린 결과를 CSV로 내보내며 남은 행을 이어 받는다. 이어 받은 행은 표에 붙이지 않으므로 `received`는
-    /// 표의 행 수 그대로다. `written`은 파일에 쓴 행 수다.
+    /// 열린 결과를 `format`으로 내보내며 남은 행을 이어 받는다. 이어 받은 행은 표에 붙이지 않으므로
+    /// `received`는 표의 행 수 그대로다. `written`은 파일에 쓴 행 수다.
     Exporting {
         run: RunId,
         received: usize,
         written: usize,
+        format: ExportFormat,
     },
     /// 이어 받던 결과를 끝까지 받았고, 쓰는 작업이 파일을 끝내기를 기다린다. 서버 쪽 실행은 끝나 취소할 것이
     /// 없다.
-    ExportFinishing { received: usize, written: usize },
-    /// 열린 결과를 끝까지 CSV로 내보냈다. 표에는 `shown`행만 있다. `file`은 파일이 표와 다른 점(정렬을
+    ExportFinishing {
+        received: usize,
+        written: usize,
+        format: ExportFormat,
+    },
+    /// 열린 결과를 끝까지 내보냈다. 표에는 `shown`행만 있다. `file`은 형식과, 파일이 표와 다른 점(정렬을
     /// 반영하지 않음, 맞는 행만 씀)이다.
     Exported {
         shown: usize,
@@ -515,6 +569,7 @@ pub enum QueryState {
         message: String,
         received: usize,
         rest: RestRows,
+        format: ExportFormat,
     },
 }
 
@@ -552,9 +607,10 @@ impl QueryState {
         }
     }
 
-    /// 열린 결과(더 받을 행이 남음)를 CSV로 내보내며 남은 행을 이어 받기 시작한다. 그 밖의 상태는 그대로다.
+    /// 열린 결과(더 받을 행이 남음)를 `format`으로 내보내며 남은 행을 이어 받기 시작한다. 그 밖의 상태는
+    /// 그대로다.
     #[must_use]
-    pub fn start_export(self) -> Self {
+    pub fn start_export(self, format: ExportFormat) -> Self {
         match self {
             Self::Streaming {
                 run,
@@ -565,6 +621,7 @@ impl QueryState {
                 run,
                 received,
                 written: 0,
+                format,
             },
             state => state,
         }
@@ -576,8 +633,15 @@ impl QueryState {
     pub fn export_received_all(self) -> Self {
         match self {
             Self::Exporting {
-                received, written, ..
-            } => Self::ExportFinishing { received, written },
+                received,
+                written,
+                format,
+                ..
+            } => Self::ExportFinishing {
+                received,
+                written,
+                format,
+            },
             state => state,
         }
     }
@@ -586,12 +650,24 @@ impl QueryState {
     #[must_use]
     pub fn export_wrote(self, written: usize) -> Self {
         match self {
-            Self::Exporting { run, received, .. } => Self::Exporting {
+            Self::Exporting {
+                run,
+                received,
+                format,
+                ..
+            } => Self::Exporting {
                 run,
                 received,
                 written,
+                format,
             },
-            Self::ExportFinishing { received, .. } => Self::ExportFinishing { received, written },
+            Self::ExportFinishing {
+                received, format, ..
+            } => Self::ExportFinishing {
+                received,
+                written,
+                format,
+            },
             state => state,
         }
     }
@@ -615,15 +691,21 @@ impl QueryState {
     #[must_use]
     pub fn export_failed(self, message: String) -> Self {
         match self {
-            Self::Exporting { received, .. } => Self::ExportFailed {
+            Self::Exporting {
+                received, format, ..
+            } => Self::ExportFailed {
                 message,
                 received,
                 rest: RestRows::Closed,
+                format,
             },
-            Self::ExportFinishing { received, .. } => Self::ExportFailed {
+            Self::ExportFinishing {
+                received, format, ..
+            } => Self::ExportFailed {
                 message,
                 received,
                 rest: RestRows::AllReceived,
+                format,
             },
             state => state,
         }
@@ -935,28 +1017,43 @@ impl QueryState {
                 message,
                 position: None,
             } => format!("오류: {message}"),
-            Self::Exporting { written, .. } | Self::ExportFinishing { written, .. } => {
-                format!("CSV로 내보내는 중… {}행", with_commas(*written))
+            Self::Exporting {
+                written, format, ..
+            }
+            | Self::ExportFinishing {
+                written, format, ..
+            } => {
+                format!(
+                    "{} 내보내는 중… {}행",
+                    format.with_ro(),
+                    with_commas(*written)
+                )
             }
             Self::Exported {
                 shown,
                 written,
                 file,
             } => file.append_notes(format!(
-                "CSV로 {}행을 내보냈다(표에는 {}행)",
+                "{} {}행을 내보냈다(표에는 {}행)",
+                file.format.with_ro(),
                 with_commas(*written),
                 with_commas(*shown)
             )),
             Self::ExportFailed {
                 message,
                 rest: RestRows::Closed,
+                format,
                 ..
-            } => format!("CSV를 쓰지 못했다: {message}. 결과를 닫았다"),
+            } => format!(
+                "{} 쓰지 못했다: {message}. 결과를 닫았다",
+                format.with_object()
+            ),
             Self::ExportFailed {
                 message,
                 rest: RestRows::AllReceived,
+                format,
                 ..
-            } => export_failed_text(message),
+            } => export_failed_text(message, *format),
         }
     }
 }
@@ -1739,12 +1836,21 @@ mod export_tests {
         Elapsed, FileFilter, FileRows, FileSort, Progress, QueryState, RestRows,
         closed_export_text, export_failed_text, finished_export_text,
     };
+    use crate::export::{ExportFormat, WriteNotes};
 
     /// 표는 정렬했지만 파일은 받은 순서다.
     const SORT_IGNORED: FileRows = FileRows {
         sort: FileSort::Ignored,
-        filter: FileFilter::All,
+        ..FileRows::PLAIN
     };
+
+    /// 닫힌 결과를 `filter`로 쓴 CSV.
+    const fn closed(filter: FileFilter) -> FileRows {
+        FileRows {
+            filter,
+            ..FileRows::PLAIN
+        }
+    }
     use crate::run_guard::CloseHow;
     use crate::session::{RunId, SessionEvent};
 
@@ -1764,15 +1870,19 @@ mod export_tests {
             run: RUN,
             received: 1_000,
             written: 0,
+            format: ExportFormat::Csv,
         }
     }
 
     #[test]
     fn export_continues_only_an_open_result() {
-        assert_eq!(streaming(false).start_export(), exporting());
-        assert_eq!(streaming(true).start_export(), exporting());
         assert_eq!(
-            QueryState::Done { rows: 10 }.start_export(),
+            streaming(false).start_export(ExportFormat::Csv),
+            exporting()
+        );
+        assert_eq!(streaming(true).start_export(ExportFormat::Csv), exporting());
+        assert_eq!(
+            QueryState::Done { rows: 10 }.start_export(ExportFormat::Csv),
             QueryState::Done { rows: 10 }
         );
     }
@@ -1836,7 +1946,8 @@ mod export_tests {
             QueryState::Exporting {
                 run: RUN,
                 received: 1_000,
-                written: 2_500
+                written: 2_500,
+                format: ExportFormat::Csv,
             }
         );
 
@@ -1854,6 +1965,7 @@ mod export_tests {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
                 rest: RestRows::Closed,
+                format: ExportFormat::Csv,
             }
         );
         // 내보내는 중이 아니면(취소한 뒤 늦게 온 진행) 바꾸지 않는다.
@@ -1898,6 +2010,7 @@ mod export_tests {
                 file: FileRows {
                     sort: FileSort::Ignored,
                     filter: FileFilter::Matching,
+                    ..FileRows::PLAIN
                 }
             }
             .status_text(20, one, unknown),
@@ -1908,6 +2021,7 @@ mod export_tests {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
                 rest: RestRows::Closed,
+                format: ExportFormat::Csv,
             }
             .status_text(20, one, unknown),
             "CSV를 쓰지 못했다: 디스크가 가득 찼다. 결과를 닫았다"
@@ -1932,7 +2046,8 @@ mod export_tests {
             finishing,
             QueryState::ExportFinishing {
                 received: 1_000,
-                written: 1_500
+                written: 1_500,
+                format: ExportFormat::Csv,
             }
         );
 
@@ -1972,6 +2087,7 @@ mod export_tests {
                 message: "파일을 다른 프로그램이 쓰고 있다".into(),
                 received: 1_000,
                 rest: RestRows::AllReceived,
+                format: ExportFormat::Csv,
             }
         );
         assert_eq!(
@@ -1983,11 +2099,11 @@ mod export_tests {
     #[test]
     fn closed_export_notices() {
         assert_eq!(
-            closed_export_text(10, true, FileFilter::All),
+            closed_export_text(10, true, closed(FileFilter::All)),
             "CSV로 10행을 내보냈다"
         );
         assert_eq!(
-            closed_export_text(3, true, FileFilter::Matching),
+            closed_export_text(3, true, closed(FileFilter::Matching)),
             "CSV로 3행을 내보냈다 · 거르기에 맞는 행만 썼다"
         );
         assert_eq!(
@@ -1995,16 +2111,76 @@ mod export_tests {
             "앞 결과를 CSV로 2,500행 내보냈다 · 정렬은 반영하지 않았다"
         );
         assert_eq!(
-            closed_export_text(1_000, false, FileFilter::All),
+            closed_export_text(1_000, false, closed(FileFilter::All)),
             "받은 1,000행만 CSV로 내보냈다"
         );
         assert_eq!(
-            closed_export_text(40, false, FileFilter::Matching),
+            closed_export_text(40, false, closed(FileFilter::Matching)),
             "받은 행 중 거르기에 맞는 40행만 CSV로 내보냈다"
         );
         assert_eq!(
-            export_failed_text("디스크가 가득 찼다"),
+            export_failed_text("디스크가 가득 찼다", ExportFormat::Csv),
             "CSV를 쓰지 못했다: 디스크가 가득 찼다"
+        );
+    }
+
+    /// 다른 형식은 그 이름으로 알리고, 쓰면서 바꾼 것을 덧붙인다(#83).
+    #[test]
+    fn export_notices_name_format_and_notes() {
+        let xlsx = FileRows {
+            format: ExportFormat::Xlsx,
+            notes: WriteNotes {
+                replaced: 0,
+                cut: 2,
+                sheets: 3,
+            },
+            ..FileRows::PLAIN
+        };
+        assert_eq!(
+            closed_export_text(1_500, true, xlsx),
+            "XLSX로 1,500행을 내보냈다 · 32,767자를 넘는 칸 2개를 잘랐다 · 시트 3개로 나눴다"
+        );
+        let cp949 = FileRows {
+            notes: WriteNotes {
+                replaced: 4,
+                ..WriteNotes::default()
+            },
+            ..FileRows::PLAIN
+        };
+        assert_eq!(
+            closed_export_text(10, true, cp949),
+            "CSV로 10행을 내보냈다 · CP949로 바꿀 수 없는 글자 4개를 ?로 썼다"
+        );
+        let json = FileRows {
+            format: ExportFormat::Json,
+            ..SORT_IGNORED
+        };
+        assert_eq!(
+            finished_export_text(2_500, json),
+            "앞 결과를 JSON으로 2,500행 내보냈다 · 정렬은 반영하지 않았다"
+        );
+        assert_eq!(
+            export_failed_text("디스크가 가득 찼다", ExportFormat::Sql),
+            "SQL INSERT를 쓰지 못했다: 디스크가 가득 찼다"
+        );
+        assert_eq!(
+            exporting()
+                .export_wrote(10)
+                .export_failed("x".into())
+                .status_text(20, Progress::ONE, Elapsed::Unknown),
+            "CSV를 쓰지 못했다: x. 결과를 닫았다"
+        );
+        let json_exporting = QueryState::Streaming {
+            run: RUN,
+            received: 0,
+            more: true,
+            fetching: true,
+        }
+        .start_export(ExportFormat::Json)
+        .export_wrote(7);
+        assert_eq!(
+            json_exporting.status_text(20, Progress::ONE, Elapsed::Unknown),
+            "JSON으로 내보내는 중… 7행"
         );
     }
 }
@@ -2064,6 +2240,7 @@ mod transaction_text_tests {
 
 #[cfg(test)]
 mod switch_tests {
+    use crate::export::ExportFormat;
     use dadb_core::CommandOutcome;
 
     use super::{FileRows, Progress, QueryState, RestRows, connection_switched_text};
@@ -2137,6 +2314,7 @@ mod switch_tests {
             run: RUN,
             received: 1_000,
             written: 1_000,
+            format: ExportFormat::Csv,
         };
         assert_eq!(
             text(&exporting, Progress::ONE).as_deref(),
@@ -2180,6 +2358,7 @@ mod switch_tests {
             QueryState::ExportFinishing {
                 received: 1_000,
                 written: 1_000,
+                format: ExportFormat::Csv,
             },
             QueryState::Exported {
                 shown: 1_000,
@@ -2190,6 +2369,7 @@ mod switch_tests {
                 message: "디스크가 가득 찼다".into(),
                 received: 1_000,
                 rest: RestRows::Closed,
+                format: ExportFormat::Csv,
             },
         ] {
             assert_eq!(text(&state, script(2)), None, "{state:?}");
@@ -2206,6 +2386,7 @@ mod switch_tests {
                 run,
                 received: 3,
                 written: 2,
+                format: ExportFormat::Csv,
             },
         ] {
             assert!(busy.is_busy(), "{busy:?}");

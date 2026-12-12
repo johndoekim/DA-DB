@@ -12,8 +12,8 @@ mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
 mod connection_store;
-mod csv_export;
 mod driver_choice;
+mod export;
 #[cfg(test)]
 mod fake_driver;
 #[cfg(test)]

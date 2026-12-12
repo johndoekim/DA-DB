@@ -3195,7 +3195,7 @@ mod tests {
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
-    use crate::csv_export::has_part;
+    use crate::export::has_part;
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::fake_tunnel::FakeOpener;

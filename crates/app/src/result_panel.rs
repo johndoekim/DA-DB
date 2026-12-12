@@ -36,17 +36,19 @@ use gpui_kit::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::cell_range::{RangeSelection, RangeStep};
-use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, default_file_name};
+use crate::export::{
+    self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
+    default_file_name,
+};
 use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT,
-    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState,
-    RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
-    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
-    filtered_text, finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
-    tab_label,
+    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, Elapsed, FILTERING_TEXT, FetchHeld,
+    FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT, PIN_MEMORY_TEXT,
+    PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT, VIEW_PENDING_TEXT,
+    closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
+    export_cancelled_text, export_failed_text, filtered_text, finished_export_text,
+    partial_sort_text, pinned_label, pinned_tab_text, result_changed_text, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -1212,8 +1214,8 @@ enum NextChunk {
 enum ExportKind {
     /// 열린 결과를 이어 받으며 쓴다.
     Live,
-    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다. `filter`는 거른 표를 썼는지다.
-    Closed { complete: bool, filter: FileFilter },
+    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다. `file`은 형식과 거른 표를 썼는지다.
+    Closed { complete: bool, file: FileRows },
 }
 
 /// 마지막 문장의 결과를 이어 받으며 내보내는 중인지(남은 행을 받는 중이거나 파일을 끝내는 중).
@@ -1519,6 +1521,12 @@ impl ResultPanel {
     /// 저장 창을 띄워 보이는 탭을 CSV로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
     /// 폴더에서 열린다.
     fn export_csv(&mut self, cx: &mut Context<Self>) {
+        self.choose_export_path(ExportSpec::CSV, cx);
+    }
+
+    /// 저장 창을 띄워 보이는 탭을 `spec`으로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
+    /// 폴더에서 열린다. 기본 이름의 확장자는 형식을 따른다.
+    fn choose_export_path(&mut self, spec: ExportSpec, cx: &mut Context<Self>) {
         if !self.can_export(cx) {
             return;
         }
@@ -1528,7 +1536,8 @@ impl ResultPanel {
             .clone()
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let name = default_file_name(chrono::Local::now().naive_local());
+        let format = spec.format();
+        let name = default_file_name(chrono::Local::now().naive_local(), format);
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn(async move |panel, cx| {
             // 고르지 않았거나 창이 없어졌으면 할 일이 없다.
@@ -1542,9 +1551,9 @@ impl ResultPanel {
                 .await;
             panel
                 .update(cx, |panel, cx| match checked {
-                    Ok(path) => panel.export_to(path, generation, shown, cx),
+                    Ok(path) => panel.export_to(path, spec, generation, shown, cx),
                     Err(err) => {
-                        panel.notice = Some(export_failed_text(&err.to_string()).into());
+                        panel.notice = Some(export_failed_text(&err.to_string(), format).into());
                         cx.notify();
                     }
                 })
@@ -1560,12 +1569,14 @@ impl ResultPanel {
     fn export_to(
         &mut self,
         path: PathBuf,
+        spec: ExportSpec,
         generation: u64,
         shown: ShownTab,
         cx: &mut Context<Self>,
     ) {
+        let format = spec.format();
         if generation != self.generation || shown != self.shown || !self.can_export(cx) {
-            self.notice = Some(RESULT_CHANGED_TEXT.into());
+            self.notice = Some(result_changed_text(format).into());
             cx.notify();
             return;
         }
@@ -1599,8 +1610,9 @@ impl ResultPanel {
         } else {
             Arc::from([])
         };
-        let Writer { to, from, part } = csv_export::start(
+        let Writer { to, from, part } = export::start(
             path,
+            spec,
             Arc::from(delegate.rows.columns()),
             delegate.col_order.clone(),
             filters,
@@ -1626,18 +1638,20 @@ impl ResultPanel {
                     NextChunk::Idle
                 },
                 file: FileRows {
+                    format,
                     sort: if delegate.sort.is_some() {
                         FileSort::Ignored
                     } else {
                         FileSort::Unsorted
                     },
                     filter,
+                    notes: WriteNotes::default(),
                 },
             });
             self.live.update(cx, |table, cx| {
                 let delegate = table.delegate_mut();
                 delegate.state =
-                    std::mem::replace(&mut delegate.state, QueryState::Idle).start_export();
+                    std::mem::replace(&mut delegate.state, QueryState::Idle).start_export(format);
                 delegate.rows_to_file = true;
                 cx.notify();
             });
@@ -1648,7 +1662,15 @@ impl ResultPanel {
             let view = delegate.view.clone();
             let _ = to.send(ToWriter::Rows { rows, view });
             let _ = to.send(ToWriter::Finish);
-            ExportKind::Closed { complete, filter }
+            ExportKind::Closed {
+                complete,
+                file: FileRows {
+                    format,
+                    sort: FileSort::Unsorted,
+                    filter,
+                    notes: WriteNotes::default(),
+                },
+            }
         };
         Self::watch_export(id, kind, from, cx);
         cx.notify();
@@ -1666,8 +1688,8 @@ impl ResultPanel {
             while let Some(message) = from.recv().await {
                 let handled = panel.update(cx, |panel, cx| match kind {
                     ExportKind::Live => panel.on_live_export(id, message, cx),
-                    ExportKind::Closed { complete, filter } => {
-                        panel.on_closed_export(message, complete, filter, cx);
+                    ExportKind::Closed { complete, file } => {
+                        panel.on_closed_export(message, complete, file, cx);
                     }
                 });
                 if handled.is_err() {
@@ -1710,8 +1732,11 @@ impl ResultPanel {
                     cx.notify();
                 });
             }
-            FromWriter::Done { path, rows } => {
-                let file = export.file;
+            FromWriter::Done { path, rows, notes } => {
+                let file = FileRows {
+                    notes,
+                    ..export.file
+                };
                 self.export = None;
                 self.export_dir = path.parent().map(Path::to_owned);
                 self.live.update(cx, |table, cx| {
@@ -1746,16 +1771,16 @@ impl ResultPanel {
         &mut self,
         message: FromWriter,
         complete: bool,
-        filter: FileFilter,
+        file: FileRows,
         cx: &mut Context<Self>,
     ) {
         self.notice = Some(match message {
             FromWriter::Wrote { .. } => return,
-            FromWriter::Done { path, rows } => {
+            FromWriter::Done { path, rows, notes } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                closed_export_text(rows, complete, filter).into()
+                closed_export_text(rows, complete, FileRows { notes, ..file }).into()
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason).into(),
+            FromWriter::Failed(reason) => export_failed_text(&reason, file.format).into(),
         });
         cx.notify();
     }
@@ -1771,11 +1796,11 @@ impl ResultPanel {
         }
         let file = self.finishing.remove(ix).file;
         let text = match message {
-            FromWriter::Done { path, rows } => {
+            FromWriter::Done { path, rows, notes } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                finished_export_text(rows, file)
+                finished_export_text(rows, FileRows { notes, ..file })
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason),
+            FromWriter::Failed(reason) => export_failed_text(&reason, file.format),
             FromWriter::Wrote { .. } => return,
         };
         self.notice = Some(match self.notice.take() {
@@ -1785,11 +1810,12 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 그만둔 내보내기 번호를 돌려준다.
-    fn abort_export(&mut self) -> Option<u64> {
+    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 그만둔 내보내기 번호와 형식을
+    /// 돌려준다.
+    fn abort_export(&mut self) -> Option<(u64, ExportFormat)> {
         let export = self.export.take()?;
         let _ = export.to.send(ToWriter::Abort);
-        Some(export.id)
+        Some((export.id, export.file.format))
     }
 
     /// 결과를 끝까지 받아 파일만 끝내던 내보내기를 지금 결과에서 떼어 끝까지 쓰게 둔다. 끝나면 알린다(36-1).
@@ -1815,7 +1841,7 @@ impl ResultPanel {
     /// `.part` 경로를 돌려준다. 끝나기 전에 창을 닫으면 화면이 지운다(23-1).
     pub fn discard_export(&mut self, cx: &App) -> Vec<PathBuf> {
         self.detach_finishing_export(cx);
-        if let Some(id) = self.abort_export()
+        if let Some((id, _)) = self.abort_export()
             && let Some(ix) = self.parts.iter().position(|&(part_id, _)| part_id == id)
         {
             let (_, part) = self.parts.swap_remove(ix);
@@ -1838,11 +1864,13 @@ impl ResultPanel {
     /// 열린 결과가 더는 내보내는 중이 아닌데(취소, 실패, 연결 끊김, 닫힘) 내보내기가 남아 있으면 그만두고
     /// 알린다.
     fn stop_export_if_ended(&mut self, cx: &mut Context<Self>) {
-        let exporting = live_exporting(&self.live.read(cx).delegate().state);
-        if exporting || self.abort_export().is_none() {
+        if live_exporting(&self.live.read(cx).delegate().state) {
             return;
         }
-        self.notice = Some(EXPORT_CANCELLED_TEXT.into());
+        let Some((_, format)) = self.abort_export() else {
+            return;
+        };
+        self.notice = Some(export_cancelled_text(format).into());
         cx.notify();
     }
 

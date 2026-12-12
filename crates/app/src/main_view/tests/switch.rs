@@ -18,7 +18,7 @@ use super::{
     wait_gone, wait_prompt, wait_shown, wait_state,
 };
 use crate::connection_panel::ConnectionStatus;
-use crate::csv_export::has_part;
+use crate::export::has_part;
 use crate::fake_driver::FakeState;
 use crate::main_view::{ConnectRequest, MainView};
 use crate::query_state::QueryState;
