@@ -17,6 +17,8 @@ tokio-postgres.workspace = true
 # sync: 에러 뒤 트랜잭션 상태를 기다리는 알림(`ready.rs`).
 tokio = { workspace = true, features = ["rt", "time", "net", "sync"] }
 futures-util.workspace = true
+# `COPY … TO STDOUT`의 줄(#82). tokio-postgres가 이미 쓰는 크레이트다.
+bytes.workspace = true
 rustls.workspace = true
 tokio-postgres-rustls.workspace = true
 

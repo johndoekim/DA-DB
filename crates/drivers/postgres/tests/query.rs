@@ -338,11 +338,7 @@ async fn client_copy_is_refused_and_connection_survives() {
         matches!(from, Some(QueryError::ClientCopy(ClientCopy::FromStdin))),
         "{from:?}"
     );
-    let to = conn.execute("COPY (SELECT 1) TO STDOUT").await.err();
-    assert!(
-        matches!(to, Some(QueryError::ClientCopy(ClientCopy::ToStdout))),
-        "{to:?}"
-    );
+    // `TO STDOUT`은 결과로 받는다(tests/copy_out.rs).
 
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,

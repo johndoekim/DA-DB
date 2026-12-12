@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, CommandOutcome, FixedOffset, QueryError, SshFailure, Value};
+use dadb_core::{
+    ChunkLimit, ClientCopy, CommandOutcome, FixedOffset, QueryError, SshFailure, Value,
+};
 
 use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
@@ -934,9 +936,16 @@ pub fn query_error_text(err: &QueryError) -> String {
         QueryError::Decode { column, source } => {
             format!("열 \"{column}\"의 값을 해석하지 못했다: {source}")
         }
-        QueryError::ClientCopy(_) => "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. \
-                                      서버 파일 경로를 쓰거나 SELECT로 조회한다"
-            .to_owned(),
+        QueryError::ClientCopy(copy) => match copy {
+            ClientCopy::FromStdin => {
+                "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+            }
+            ClientCopy::ToStdout => "COPY … TO STDOUT은 이 연결에서 쓸 수 없다. SELECT로 조회한다",
+            ClientCopy::BinaryToStdout => {
+                "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+            }
+        }
+        .to_owned(),
         QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다".to_owned(),
         QueryError::Cancelled => "취소됨".to_owned(),
     }
@@ -1407,7 +1416,11 @@ mod tests {
         );
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::FromStdin)),
-            "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓰거나 SELECT로 조회한다"
+            "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ClientCopy(ClientCopy::BinaryToStdout)),
+            "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(
