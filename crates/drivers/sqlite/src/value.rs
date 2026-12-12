@@ -3,7 +3,7 @@
 //! SQLite 엔진은 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다. 값은 저장된 타입 그대로 두고, 열의 값 종류
 //! ([`ColumnKind`], 화면이 열 너비와 정렬을 정할 때 쓴다)는 선언 타입으로, 모자라면 첫 행의 값으로 정한다.
 
-use dadb_core::{ColumnInfo, ColumnKind, Value};
+use dadb_core::{ColumnInfo, ColumnKind, ColumnOrigin, OriginName, Value};
 use rusqlite::types::ValueRef;
 
 /// 저장된 값 그대로. SQLite 엔진은 글자가 UTF-8인지 검사하지 않으므로 아니면 바이트로 보인다.
@@ -37,11 +37,12 @@ pub(crate) fn wire_bytes(value: &Value) -> usize {
     }
 }
 
-/// 열 이름과 선언 타입.
+/// 열 이름, 선언 타입, 출처.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Described {
     pub(crate) name: Box<str>,
     pub(crate) declared: Option<Box<str>>,
+    pub(crate) origin: Option<OriginName>,
 }
 
 /// 열 정보. `first`는 첫 행이다(없으면 행이 없는 결과다).
@@ -56,7 +57,7 @@ pub(crate) fn column_info(column: Described, first: Option<&Value>) -> ColumnInf
     let db_type = column
         .declared
         .unwrap_or_else(|| stored.map_or("", |(name, _)| name).into());
-    ColumnInfo::new(column.name, db_type, kind)
+    ColumnInfo::new(column.name, db_type, kind).with_origin(column.origin.map(ColumnOrigin::Named))
 }
 
 /// 값의 SQLite 타입 이름(`typeof()`와 같다)과 종류. NULL은 열을 알려 주지 않는다.
@@ -98,6 +99,7 @@ mod tests {
         let column = Described {
             name: "c".into(),
             declared: declared.map(Into::into),
+            origin: None,
         };
         column_info(column, first)
     }

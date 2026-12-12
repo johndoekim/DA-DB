@@ -2,6 +2,7 @@
 
 use std::io;
 
+use dadb_core::OriginName;
 use mysql_common::constants::{ColumnFlags, ColumnType};
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::Column;
@@ -14,6 +15,8 @@ pub(crate) struct ColumnDef {
     pub flags: ColumnFlags,
     /// 문자셋(콜레이션) 번호. 63(`binary`)이면 바이트열이다.
     pub charset: u16,
+    /// 원래 테이블 열(#70). 서버가 원래 이름을 보내지 않은 열(식, 집계 등)은 `None`이다.
+    pub origin: Option<OriginName>,
 }
 
 /// 열 정의 패킷을 해석한다.
@@ -24,6 +27,22 @@ pub(crate) fn column_def(payload: &[u8]) -> io::Result<ColumnDef> {
         column_type: column.column_type(),
         flags: column.flags(),
         charset: column.character_set(),
+        origin: origin(&column),
+    })
+}
+
+/// 열 정의의 스키마, 원래 테이블, 원래 열 이름. 하나라도 비었거나 UTF-8이 아니면 `None`이다.
+fn origin(column: &Column) -> Option<OriginName> {
+    let text = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(Box::<str>::from)
+    };
+    Some(OriginName {
+        schema: text(column.schema_ref())?,
+        relation: text(column.org_table_ref())?,
+        column: text(column.org_name_ref())?,
     })
 }
 

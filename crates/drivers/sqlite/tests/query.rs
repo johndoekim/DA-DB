@@ -4,14 +4,22 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, ColumnKind, Connection, Execution, FixedOffset, QueryError, SortDirection,
-    SqlDialect, Value, insert_prefix, server_sort_sql, split_statements, write_sql_literal,
+    ColumnInfo, ColumnKind, ColumnOrigin, Connection, Execution, FixedOffset, OriginName,
+    QueryError, SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, split_statements,
+    write_sql_literal,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run, server_error, single};
 
 fn text(value: &str) -> Value {
     Value::Text(value.into())
+}
+
+/// `main.t`의 같은 이름 열에서 온 결과 열.
+fn from_t(name: &str, db_type: &str, kind: ColumnKind) -> ColumnInfo {
+    ColumnInfo::new(name, db_type, kind).with_origin(Some(ColumnOrigin::Named(OriginName::new(
+        "main", "t", name,
+    ))))
 }
 
 #[tokio::test]
@@ -30,14 +38,14 @@ async fn values_and_columns() {
     assert_eq!(
         **stream.columns(),
         [
-            ColumnInfo::new("id", "INTEGER", ColumnKind::Int),
-            ColumnInfo::new("name", "VARCHAR(20)", ColumnKind::Text),
-            ColumnInfo::new("r", "REAL", ColumnKind::Float),
-            ColumnInfo::new("b", "BLOB", ColumnKind::Bytes),
-            ColumnInfo::new("price", "DECIMAL(10,2)", ColumnKind::Float),
-            ColumnInfo::new("day", "DATE", ColumnKind::Text),
-            ColumnInfo::new("untyped", "", ColumnKind::Text),
-            ColumnInfo::new("flag", "BOOLEAN", ColumnKind::Int),
+            from_t("id", "INTEGER", ColumnKind::Int),
+            from_t("name", "VARCHAR(20)", ColumnKind::Text),
+            from_t("r", "REAL", ColumnKind::Float),
+            from_t("b", "BLOB", ColumnKind::Bytes),
+            from_t("price", "DECIMAL(10,2)", ColumnKind::Float),
+            from_t("day", "DATE", ColumnKind::Text),
+            from_t("untyped", "", ColumnKind::Text),
+            from_t("flag", "BOOLEAN", ColumnKind::Int),
             ColumnInfo::new("id + 1", "integer", ColumnKind::Int),
             ColumnInfo::new("typeof(r)", "text", ColumnKind::Text),
             ColumnInfo::new("n", "", ColumnKind::Text),
@@ -73,8 +81,8 @@ async fn result_without_rows_has_columns() {
     assert_eq!(
         **stream.columns(),
         [
-            ColumnInfo::new("id", "INTEGER", ColumnKind::Int),
-            ColumnInfo::new("x", "", ColumnKind::Text),
+            from_t("id", "INTEGER", ColumnKind::Int),
+            from_t("x", "", ColumnKind::Text),
         ]
     );
     assert_eq!(stream.next_chunk(CHUNK).await.unwrap(), None);
@@ -310,6 +318,19 @@ async fn names_that_are_not_utf8_are_shown() {
     assert_eq!(
         shown,
         [("\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}"), ("b", "TEXT")]
+    );
+    // 깨진 이름의 열은 출처를 버린다(#70). 그 이름으로 SQL을 만들면 다른 열을 가리킬 수 있다.
+    let origins: Vec<_> = stream
+        .columns()
+        .iter()
+        .map(|column| column.origin.clone())
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            None,
+            Some(ColumnOrigin::Named(OriginName::new("main", "legacy", "b")))
+        ]
     );
     let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
     assert_eq!(chunk.row(0).unwrap(), [Value::Int(1), text("값")]);

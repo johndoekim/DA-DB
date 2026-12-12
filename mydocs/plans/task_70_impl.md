@@ -41,7 +41,7 @@
 
 ## 1단계: core 출처 타입
 
-- [ ] **1. 타입**: `crates/core/src/result.rs`
+- [x] **1. 타입**: `crates/core/src/result.rs`
   - `ColumnOrigin`
     - `Named(OriginName)`
     - `Numbered { relation: u32, column: i16 }`: PostgreSQL 테이블 OID와 열 번호
@@ -50,42 +50,42 @@
     - `origin: Option<ColumnOrigin>` 칸을 더한다.
     - `ColumnInfo::new`는 `None`이다.
     - `with_origin(self, Option<ColumnOrigin>) -> Self`를 더한다.
-- [ ] **2. trait**: `crates/core/src/driver.rs`
+- [x] **2. trait**: `crates/core/src/driver.rs`
   - `Connection::column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>`
   - 기본 구현: `Named`는 그대로, 번호와 `None`은 `None`.
   - `lib.rs`에서 내보낸다.
-- [ ] **3. 만드는 곳**: SQLite `value.rs`의 구조체 리터럴에 `origin: None`을 둔다(2단계에서 채운다).
-- [ ] **4. 테스트**: 기본 구현이 이름 출처만 돌려주는지(core 가짜 연결 없이 쓸 수 있는 자리면 core, 아니면 2단계 드라이버 테스트로).
-- [ ] **5. 보고서와 커밋**: `Task #70: 1단계 - core 출처 타입`
+- [x] **3. 만드는 곳**: SQLite `value.rs`의 구조체 리터럴에 `origin: None`을 둔다(2단계에서 채운다).
+- [x] **4. 테스트**: 기본 구현이 이름 출처만 돌려주는지(core 가짜 연결 없이 쓸 수 있는 자리면 core, 아니면 2단계 드라이버 테스트로).
+- [x] **5. 보고서와 커밋**: `Task #70: 1단계 - core 출처 타입`
 
 ## 2단계: 드라이버가 출처 채우기
 
-- [ ] **1. PostgreSQL**
+- [x] **1. PostgreSQL**
   - `connection.rs`의 열 정보에 `table_oid`·`column_id`가 둘 다 있으면 `Numbered`를 채운다.
   - `catalog.rs`에 `column_origins`를 더한다.
     - 번호 출처만 모아 `unnest($1::oid[], $2::int2[]) WITH ORDINALITY`로 `pg_class`·`pg_namespace`·`pg_attribute`를 한 번 조회한다.
     - `attnum > 0`, `NOT attisdropped`만 쓴다.
     - 번호 출처가 없으면 조회하지 않는다.
   - 취소는 다른 카탈로그 조회와 같은 `query` 도우미를 쓴다.
-- [ ] **2. MySQL**
+- [x] **2. MySQL**
   - `columns.rs`의 `ColumnDef`에 `origin: Option<OriginName>`을 둔다.
   - `schema_str`, `org_table_str`, `org_name_str`이 모두 비어 있지 않을 때만 채운다.
   - `connection.rs`는 `with_origin(Named)`으로 넘긴다.
-- [ ] **3. SQLite**
+- [x] **3. SQLite**
   - `names.rs`의 `describe`가 `sqlite3_column_database_name`, `_table_name`, `_origin_name`을 읽는다.
   - 셋 다 널이 아니고 UTF-8이면 `Named`다. 아니면 `None`이다(깨진 이름은 버린다).
   - `Described`에 `origin`을 더한다.
-- [ ] **4. 통합 테스트** (`crates/drivers/*/tests/origin.rs`, 새)
+- [x] **4. 통합 테스트** (`crates/drivers/*/tests/origin.rs`, 새)
   - 테이블 열(별칭, 스키마를 적은 이름 포함)은 출처가 있다.
   - 식·집계·상수·스칼라 서브쿼리는 출처가 없다.
   - 조인은 각 테이블 출처가 있다.
   - 뷰는 서버가 주는 대로 적는다.
   - PostgreSQL `ctid`는 출처가 없다.
   - 기존 테스트의 `ColumnInfo` 기대값에는 출처를 더한다.
-- [ ] **5. MySQL 함수 키 부분**
+- [x] **5. MySQL 함수 키 부분**
   - MySQL 8.4에서 `UNIQUE KEY u (a, (lower(b)))`의 제약 열을 `objects(Constraints)`로 확인한다.
   - 모자라면 `constraints_sql`이 기본 키·고유 제약의 열을 `STATISTICS`(식 포함)에서 읽게 고치고, 테스트를 더한다.
-- [ ] **6. 보고서와 커밋**: `Task #70: 2단계 - 드라이버가 출처 채우기`
+- [x] **6. 보고서와 커밋**: `Task #70: 2단계 - 드라이버가 출처 채우기`
 
 ## 3단계: core 편집 판별
 

@@ -9,9 +9,10 @@
 //! 가서 깨진다(#68).
 
 use dadb_core::{
-    BoxError, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
-    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    BoxError, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind, ForeignTarget,
+    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, OriginName, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+    TriggerEvent, TriggerTiming,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -42,6 +43,15 @@ const COLUMNS_SQL: &str = "SELECT a.attname::text, pg_catalog.format_type(a.attt
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
      ORDER BY a.attnum";
+
+/// 번호 출처의 이름(#70). `$1`·`$2`는 테이블 OID와 열 번호 배열이고, `ord`는 그 차례(1부터)다. 시스템 열(음수 번호)과
+/// 지운 열은 찾지 않는다.
+const COLUMN_ORIGINS_SQL: &str = "SELECT s.ord, n.nspname::text, c.relname::text, a.attname::text \
+     FROM unnest($1::pg_catalog.oid[], $2::pg_catalog.int2[]) WITH ORDINALITY AS s(rel, num, ord) \
+     JOIN pg_catalog.pg_class c ON c.oid = s.rel \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = s.rel AND a.attnum = s.num \
+     WHERE s.num > 0 AND NOT a.attisdropped";
 
 pub(crate) async fn schemas(
     client: &Client,
@@ -130,6 +140,46 @@ pub(crate) async fn columns(
             })
         })
         .collect()
+}
+
+/// 결과 열마다 출처의 이름(#70). 번호 출처만 카탈로그를 한 번 조회해 찾고, 번호 출처가 없으면 조회하지 않는다.
+pub(crate) async fn column_origins(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    columns: &[ColumnInfo],
+) -> Result<Vec<Option<OriginName>>, QueryError> {
+    let mut names: Vec<Option<OriginName>> = columns
+        .iter()
+        .map(|column| column.origin.as_ref().and_then(ColumnOrigin::name).cloned())
+        .collect();
+    let (wanted, (relations, numbers)): (Vec<usize>, (Vec<u32>, Vec<i16>)) = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| match column.origin {
+            Some(ColumnOrigin::Numbered { relation, column }) => Some((index, (relation, column))),
+            _ => None,
+        })
+        .unzip();
+    if wanted.is_empty() {
+        return Ok(names);
+    }
+    let rows = query(
+        client,
+        cancel,
+        COLUMN_ORIGINS_SQL,
+        &[(&relations, Type::OID_ARRAY), (&numbers, Type::INT2_ARRAY)],
+    )
+    .await?;
+    for row in &rows {
+        let ord: i64 = row.try_get(0).map_err(unexpected)?;
+        let index = usize::try_from(ord - 1)
+            .ok()
+            .and_then(|at| wanted.get(at))
+            .ok_or_else(|| unexpected(format!("출처 차례가 범위를 벗어났습니다: {ord}")))?;
+        let text = |at: usize| row.try_get::<_, String>(at).map_err(unexpected);
+        names[*index] = Some(OriginName::new(text(1)?, text(2)?, text(3)?));
+    }
+    Ok(names)
 }
 
 /// 묶음마다 이름의 범위(#69 수행계획서 3.5절). 인덱스는 테이블과 같은 이름 공간(`pg_class`)이라 스키마 안에서

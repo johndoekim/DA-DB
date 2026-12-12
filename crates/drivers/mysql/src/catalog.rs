@@ -264,24 +264,39 @@ fn indexes_sql(expressions: IndexExpressions, schema: &str, relation: &str) -> S
 
 /// 제약과 그 열.
 ///
-/// `KEY_COLUMN_USAGE`에는 제약 종류가 없어 이름으로 잇는데, 종류가 다른 제약은 이름이 같을 수 있다(외래 키와 그
-/// 유일 인덱스, MySQL 서버의 검사 제약과 인덱스). 그래서 대상 테이블이 있는 줄은 외래 키에만, 없는 줄은 기본 키와
-/// 유일 제약에만 잇는다. 검사 제약은 열이 없어 `KEY_COLUMN_USAGE`에 줄이 없으므로 잇지 않는다. 스키마와 테이블은
-/// 열끼리 잇지 않고 이름 리터럴과 비교한다([`routines_sql`]와 같은 까닭).
-fn constraints_sql(schema: &str, relation: &str) -> String {
+/// 외래 키의 열은 `KEY_COLUMN_USAGE`에서 읽는다. 거기에는 제약 종류가 없어 이름으로 잇는데, 종류가 다른 제약은 이름이
+/// 같을 수 있다(외래 키와 그 유일 인덱스, MySQL 서버의 검사 제약과 인덱스). 그래서 대상 테이블이 있는 줄을 외래 키에만
+/// 잇는다.
+///
+/// 기본 키와 유일 제약의 열은 같은 이름의 인덱스(`STATISTICS`)에서 읽는다. MySQL 서버는 `KEY_COLUMN_USAGE`에 함수 키
+/// 부분(`UNIQUE (a, (lower(b)))`의 `lower(b)`)을 넣지 않아(8.4·9.7에서 확인, #70) 열이 실제보다 적어 보인다. 셀 편집은
+/// 유일 제약을 행을 가리키는 키로 쓰므로 모자란 열 목록은 다른 행을 가리킨다. 인덱스에서는 함수 키 부분이 식 글자로
+/// 온다([`indexes_sql`]와 같다). 검사 제약은 열이 없어 잇지 않는다.
+///
+/// 스키마와 테이블은 열끼리 잇지 않고 이름 리터럴과 비교한다([`routines_sql`]와 같은 까닭).
+fn constraints_sql(expressions: IndexExpressions, schema: &str, relation: &str) -> String {
     let schema = name_literal(schema);
     let relation = name_literal(relation);
+    let expression = match expressions {
+        IndexExpressions::Listed => "s.EXPRESSION",
+        IndexExpressions::Absent => "NULL",
+    };
     format!(
-        "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.COLUMN_NAME, \
+        "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, \
+                COALESCE(k.COLUMN_NAME, s.COLUMN_NAME, {expression}), \
                 k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME \
          FROM information_schema.TABLE_CONSTRAINTS tc \
          LEFT JOIN information_schema.KEY_COLUMN_USAGE k \
-           ON k.CONSTRAINT_SCHEMA = {schema} AND k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+           ON tc.CONSTRAINT_TYPE = 'FOREIGN KEY' \
+          AND k.CONSTRAINT_SCHEMA = {schema} AND k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
           AND k.TABLE_SCHEMA = {schema} AND k.TABLE_NAME = {relation} \
-          AND tc.CONSTRAINT_TYPE <> 'CHECK' \
-          AND (k.REFERENCED_TABLE_NAME IS NULL) = (tc.CONSTRAINT_TYPE <> 'FOREIGN KEY') \
+          AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+         LEFT JOIN information_schema.STATISTICS s \
+           ON tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE') \
+          AND s.TABLE_SCHEMA = {schema} AND s.TABLE_NAME = {relation} \
+          AND s.INDEX_NAME = tc.CONSTRAINT_NAME \
          WHERE tc.TABLE_SCHEMA = {schema} AND tc.TABLE_NAME = {relation} \
-         ORDER BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.ORDINAL_POSITION"
+         ORDER BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.ORDINAL_POSITION, s.SEQ_IN_INDEX"
     )
 }
 
@@ -322,9 +337,9 @@ pub(crate) async fn objects(
                 })
                 .collect()
         }
-        (ObjectScope::Relation { schema, relation }, ObjectGroup::Constraints) => {
-            constraints_from(&text_rows(conn, &constraints_sql(schema, relation)).await?)
-        }
+        (ObjectScope::Relation { schema, relation }, ObjectGroup::Constraints) => constraints_from(
+            &text_rows(conn, &constraints_sql(index_expressions, schema, relation)).await?,
+        ),
         (ObjectScope::Relation { schema, relation }, ObjectGroup::Indexes) => {
             indexes_from(&text_rows(conn, &indexes_sql(index_expressions, schema, relation)).await?)
         }
