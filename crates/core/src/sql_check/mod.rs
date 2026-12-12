@@ -23,17 +23,22 @@
 //! SQLite([`SqlDialect::Sqlite`])는 `CREATE TRIGGER`의 `BEGIN … END` 본문 안에서 나누지 않는다. 드라이버가 둘째 문장이
 //! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
 
+mod copy;
 mod ddl;
 pub(crate) mod lexer;
 mod secrets;
+mod sort;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
+pub use sort::server_sort_sql;
 
 use std::borrow::Cow;
 use std::ops::Range;
 
 use lexer::{Token, TokenKind, tokenize};
+
+use crate::copy_out::CopyLayout;
 
 /// SQL 방언. 드라이버가 알려 주고, 화면은 받은 값을 판별 함수에 넘기기만 한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +85,12 @@ pub struct Risk {
 pub enum ClientCopy {
     /// `COPY … FROM STDIN`
     FromStdin,
-    /// `COPY … TO STDOUT`
+    /// `COPY … TO STDOUT`. PostgreSQL 드라이버는 받은 줄을 결과로 보인다(#82).
     ToStdout,
+    /// `binary` 형식의 `COPY … TO STDOUT`. 글자로 보일 수 없어 실행하지 않는다.
+    BinaryToStdout,
+    /// UTF8이 아닌 `ENCODING`의 `COPY … TO STDOUT`. 글자로 풀 수 없어 실행하지 않는다.
+    OtherEncodingToStdout,
 }
 
 /// SQL을 문장으로 나눈다. 범위는 첫 토큰 시작부터 마지막 토큰 끝까지이고 `;`는 넣지 않는다
@@ -245,6 +254,33 @@ pub fn client_copy(sql: &str, dialect: SqlDialect) -> Option<ClientCopy> {
         .find_map(|statement| Statement::new(sql, &code_tokens(statement), dialect).client_copy())
 }
 
+/// PostgreSQL `COPY … TO STDOUT` 문장이 보낼 줄의 모양. 처음 찾은 `COPY … TO STDOUT` 문장을 보고, 없으면 `None`이다.
+///
+/// 선택지는 새 문법(`WITH (FORMAT csv, HEADER)`)과 옛 문법(`WITH CSV HEADER`, `BINARY`)을 읽는다. 모르는 선택지가 있으면
+/// [`CopyLayout::Lines`]다.
+#[must_use]
+pub fn copy_layout(sql: &str) -> Option<CopyLayout> {
+    let dialect = SqlDialect::Postgres;
+    let tokens = tokenize(sql, dialect);
+    statements(sql, &tokens, dialect)
+        .into_iter()
+        .find_map(|statement| Statement::new(sql, &code_tokens(statement), dialect).copy_layout())
+}
+
+/// PostgreSQL `COPY … TO STDOUT`과 같은 열을 내는 조회. 드라이버가 열 이름을 얻으려고 준비만 한다. 처음 찾은
+/// `COPY … TO STDOUT` 문장을 본다.
+///
+/// `COPY (쿼리) TO STDOUT`은 그 쿼리, `COPY t (a, b) TO STDOUT`은 `SELECT a, b FROM t`, `COPY t TO STDOUT`은
+/// `SELECT * FROM t`다.
+#[must_use]
+pub fn copy_source_query(sql: &str) -> Option<String> {
+    let dialect = SqlDialect::Postgres;
+    let tokens = tokenize(sql, dialect);
+    statements(sql, &tokens, dialect)
+        .into_iter()
+        .find_map(|statement| Statement::new(sql, &code_tokens(statement), dialect).copy_source())
+}
+
 /// 트랜잭션을 커밋하는 문장이면 `true`다. 첫 문장의 첫 단어로 본다.
 ///
 /// `COMMIT`(`WORK`, `AND CHAIN` 등이 붙어도 된다)과 `END`다. MySQL 서버는 `END`를 커밋 문장으로 받지 않아 보지
@@ -294,7 +330,7 @@ pub fn find_risks(sql: &str, dialect: SqlDialect) -> Vec<Risk> {
 /// 모든 문장이 읽기 문장이면 `true`다. 문장이 없으면(빈 SQL, 주석만) `true`다.
 ///
 /// 읽기 문장은 `INTO` 없는 `SELECT`, `VALUES`, `TABLE`, `SHOW`, 실행하지 않는 `EXPLAIN`, 이들을 본문으로
-/// 하는 `WITH`다. 괄호 안에 `INSERT`·`UPDATE`·`DELETE`·`MERGE`가 있으면 읽기 문장이 아니다. 그 밖은 모두
+/// 하는 `WITH`, 그리고 테이블이나 읽기 쿼리를 내보내는 PostgreSQL `COPY … TO STDOUT`이다. 괄호 안에 `INSERT`·`UPDATE`·`DELETE`·`MERGE`가 있으면 읽기 문장이 아니다. 그 밖은 모두
 /// 쓰기로 본다. `SELECT f()`는 읽기로 본다(함수 안은 알 수 없다).
 #[must_use]
 pub fn is_read_only_sql(sql: &str, dialect: SqlDialect) -> bool {
@@ -655,7 +691,11 @@ impl<'a> Statement<'a> {
                     return Some(ClientCopy::FromStdin);
                 }
                 if self.is(previous, "TO") && self.is(index, "STDOUT") {
-                    return Some(ClientCopy::ToStdout);
+                    return Some(match self.copy_layout() {
+                        Some(CopyLayout::Binary) => ClientCopy::BinaryToStdout,
+                        Some(CopyLayout::OtherEncoding) => ClientCopy::OtherEncodingToStdout,
+                        _ => ClientCopy::ToStdout,
+                    });
                 }
             }
             previous = Some(index);
@@ -1063,6 +1103,9 @@ impl<'a> Statement<'a> {
         if self.dialect == SqlDialect::Sqlite && self.is(start, "PRAGMA") {
             return self.sqlite_pragma_reads(start + 1, end);
         }
+        if start == 0 && self.is(0, "COPY") {
+            return self.copy_reads();
+        }
         self.is_any(start, &["VALUES", "TABLE", "SHOW"])
     }
 
@@ -1155,6 +1198,9 @@ mod mysql_tests;
 
 #[cfg(test)]
 mod sqlite_tests;
+
+#[cfg(test)]
+mod copy_sort_tests;
 
 #[cfg(test)]
 mod secrets_tests;

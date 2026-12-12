@@ -7,6 +7,7 @@
 mod catalog;
 mod complete;
 mod connection;
+mod copy_out;
 mod driver;
 mod error;
 mod export;
@@ -35,6 +36,7 @@ pub use connection::{
     AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,
     Target, TargetKind, TlsMode,
 };
+pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
 pub use driver::{
     CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
     ResultStream, TargetForm, Transport,
@@ -48,9 +50,10 @@ pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, 
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{
     ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
-    begins_implicitly, client_copy, create_index_terms, create_table_columns, create_trigger_shape,
-    find_risks, insert_after_statement, is_commit, is_read_only_sql, lifts_read_only, mask_secrets,
-    split_statements, statements_to_run,
+    begins_implicitly, client_copy, copy_layout, copy_source_query, create_index_terms,
+    create_table_columns, create_trigger_shape, find_risks, insert_after_statement, is_commit,
+    is_read_only_sql, lifts_read_only, mask_secrets, server_sort_sql, split_statements,
+    statements_to_run,
 };
 pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};

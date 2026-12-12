@@ -29,7 +29,8 @@
    'append:'로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다('append:files\shared.sql').
    다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
    'rclick:'로 시작하는 단계는 그 이름의 요소 가운데를 마우스 오른쪽 단추로 누른다(오른쪽 클릭 메뉴, #68). 'dclick:'은
-   왼쪽 단추로 두 번 누른다('dclick:orders'). 둘은 InvokePattern을 쓰지 않는다.
+   왼쪽 단추로 두 번 누른다('dclick:orders'). 'sclick:'은 Shift를 누른 채 왼쪽 단추로 한 번 누른다(결과 표 범위 선택, #82).
+   셋은 InvokePattern을 쓰지 않는다.
    'clipboard' 단계는 그때 클립보드에 든 글을 출력한다. 앱이 복사한 글을 다른 프로그램이 읽는지 볼 때 쓴다(#68).
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
@@ -174,13 +175,19 @@ function Wait-Named([string]$name) {
   $element
 }
 
-# 요소 가운데를 마우스로 누른다. 'rclick:'은 오른쪽 단추, 'dclick:'은 왼쪽 단추 두 번이다.
+# 요소 가운데를 마우스로 누른다. 'rclick:'은 오른쪽 단추, 'dclick:'은 왼쪽 단추 두 번, 'sclick:'은 Shift를 누른 채 왼쪽 단추다.
 function Invoke-MouseOn([string]$name, [string]$how) {
   $element = Wait-Named $name
   [CaptureApp]::Front($script:hwnd)
   $rect = $element.Current.BoundingRectangle
   [void][CaptureApp]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
   if ($how -eq 'rclick') { [CaptureApp]::RightClick() }
+  elseif ($how -eq 'sclick') {
+    # VK_SHIFT(0x10)를 누른 채 누르고 뗀다.
+    [CaptureApp]::Key(0x10, $false, $false)
+    [CaptureApp]::LeftClick()
+    [CaptureApp]::Key(0x10, $false, $true)
+  }
   else { [CaptureApp]::LeftClick(); [CaptureApp]::LeftClick() }
   "누름($how): $name"
   Start-Sleep -Milliseconds 400
@@ -292,6 +299,7 @@ try {
     elseif ($step.StartsWith('append:')) { Add-ExternalLine $step.Substring(7) }
     elseif ($step.StartsWith('rclick:')) { Invoke-MouseOn $step.Substring(7) 'rclick' }
     elseif ($step.StartsWith('dclick:')) { Invoke-MouseOn $step.Substring(7) 'dclick' }
+    elseif ($step.StartsWith('sclick:')) { Invoke-MouseOn $step.Substring(7) 'sclick' }
     elseif ($step -eq 'clipboard') { "클립보드: $(Get-Clipboard -Raw)" }
     else { Invoke-Named $step }
   }

@@ -229,7 +229,7 @@ fn column_copy_shows_progress_until_done(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("열을 복사하는 중…")
+        Some("복사하는 중…")
     );
     assert_eq!(clipboard(cx).as_deref(), Some("그대로"));
     cx.run_until_parked();

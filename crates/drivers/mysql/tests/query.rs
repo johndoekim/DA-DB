@@ -5,7 +5,10 @@ mod common;
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, ColumnKind, Connection, Execution, QueryError, Transport, Value};
+use dadb_core::{
+    ChunkLimit, ColumnKind, Connection, Execution, QueryError, SortDirection, SqlDialect,
+    Transport, Value, server_sort_sql,
+};
 
 use common::{
     CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, WAIT, all_rows,
@@ -27,6 +30,7 @@ async fn checks(server: Server) {
     dropped_chunk_read_keeps_connection_usable(conn).await;
     user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
+    server_sort_sql_runs(conn, server).await;
     // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
     if !server.is_mariadb() {
         program_name_follows_purpose(conn, &running).await;
@@ -286,6 +290,70 @@ async fn call_returns_first_result_set(conn: &mut dyn Connection) {
         conn.execute("CALL none_()").await.expect("성공해야 한다"),
         Execution::Command { .. }
     ));
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::MySql, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류를 서버가 받아 정렬한다(#82). `TABLE`과 `VALUES ROW`는 `MySQL`만, 행 값 목록
+/// `VALUES (…)`는 `MariaDB`만 쓴다.
+async fn server_sort_sql_runs(conn: &mut dyn Connection, server: Server) {
+    command(conn, "CREATE TABLE sort_t (id INT, name VARCHAR(10))").await;
+    command(
+        conn,
+        "INSERT INTO sort_t VALUES (1, 'b'), (3, 'a'), (2, NULL)",
+    )
+    .await;
+    let text = |value: &str| Value::Text(value.into());
+
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다.
+    let rows = server_sorted(
+        conn,
+        "SELECT id, name -- 가운데 주석\nFROM sort_t",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+    // NULL 순서는 DB 기본값이다(MySQL 오름차순은 맨 앞).
+    let rows = server_sorted(conn, "SELECT * FROM sort_t", 1, SortDirection::Ascending).await;
+    assert_eq!(rows[0], [Value::Int(2), Value::Null]);
+    let rows = server_sorted(
+        conn,
+        "WITH x AS (SELECT id FROM sort_t) SELECT id FROM x",
+        0,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(1)]);
+
+    let values = if server.is_mariadb() {
+        "VALUES (1, 'b'), (3, 'a'), (2, 'c')"
+    } else {
+        let rows = server_sorted(conn, "TABLE sort_t", 0, SortDirection::Descending).await;
+        assert_eq!(rows[0], [Value::Int(3), text("a")]);
+        "VALUES ROW(1, 'b'), ROW(3, 'a'), ROW(2, 'c')"
+    };
+    let rows = server_sorted(conn, values, 1, SortDirection::Ascending).await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+    command(conn, "DROP TABLE sort_t").await;
 }
 
 async fn session_settings_are_applied(conn: &mut dyn Connection) {

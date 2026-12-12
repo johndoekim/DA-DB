@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, CommandOutcome, FixedOffset, QueryError, SshFailure, Value};
+use dadb_core::{
+    ChunkLimit, ClientCopy, CommandOutcome, FixedOffset, QueryError, SshFailure, Value,
+};
 
 use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
@@ -117,12 +119,48 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
     }
 }
 
+/// 고정 탭(#82) 상한.
+pub const PINNED_TABS: usize = 5;
+/// 고정 탭이 상한만큼 있어 고정하지 않았을 때의 알림.
+pub const PIN_LIMIT_TEXT: &str = "고정 탭은 5개까지다. 다른 고정 탭을 풀고 고정한다";
+/// 고정 탭 합계가 메모리 상한을 넘어 고정하지 않았을 때의 알림.
+pub const PIN_MEMORY_TEXT: &str =
+    "고정한 결과가 합계 256 MiB를 넘어 고정하지 않았다. 다른 고정 탭을 풀고 고정한다";
+
+/// `n`번째 고정 탭의 이름. 결과 탭 이름(`문장 번호: 글 머리`)의 문장 번호를 `고정 n`으로 바꾼다.
+pub fn pinned_label(n: usize, label: &str) -> String {
+    let head = label.split_once(": ").map_or(label, |(_, head)| head);
+    format!("고정 {n}: {head}")
+}
+
+/// 고정 탭의 탭 안내. 고정한 때의 연결 이름과 행·열 수. `partial`이면 더 받을 행이 남은 결과를 받은 행까지 고정했다.
+pub fn pinned_tab_text(connection: &str, rows: usize, columns: usize, partial: bool) -> String {
+    let rows = with_commas(rows);
+    let size = if partial {
+        format!("받은 {rows}행만 · {columns}열")
+    } else {
+        format!("{rows}행 × {columns}열")
+    };
+    if connection.is_empty() {
+        format!("고정한 결과 · {size}")
+    } else {
+        format!("고정한 결과({connection}) · {size}")
+    }
+}
+
 /// 복사한 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Copied {
     Cell,
     Row,
-    Column { rows: usize },
+    Column {
+        rows: usize,
+    },
+    /// 범위(#82).
+    Range {
+        rows: usize,
+        cols: usize,
+    },
 }
 
 /// 복사한 뒤의 알림 문구.
@@ -131,6 +169,11 @@ pub fn copied_text(copied: Copied) -> String {
         Copied::Cell => "셀을 복사했다".to_owned(),
         Copied::Row => "행을 복사했다".to_owned(),
         Copied::Column { rows } => format!("열을 복사했다({}행)", with_commas(rows)),
+        Copied::Range { rows, cols } => format!(
+            "범위를 복사했다({}행 × {}열)",
+            with_commas(rows),
+            with_commas(cols)
+        ),
     }
 }
 
@@ -280,8 +323,8 @@ pub const SORTING_TEXT: &str = "정렬 중…";
 /// 거르는 작업(정렬과 함께일 수도)이 도는 동안의 안내 문구.
 pub const FILTERING_TEXT: &str = "거르는 중…";
 
-/// 열 복사 글자를 만드는 동안의 알림 문구.
-pub const COPYING_TEXT: &str = "열을 복사하는 중…";
+/// 열·범위 복사 글자를 만드는 동안의 알림 문구.
+pub const COPYING_TEXT: &str = "복사하는 중…";
 
 /// 더 받을 행이 남은 결과를 이어 받지 않게 막는 것. 둘 다 풀어야 이어 받는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,9 +977,19 @@ pub fn query_error_text(err: &QueryError) -> String {
         QueryError::Decode { column, source } => {
             format!("열 \"{column}\"의 값을 해석하지 못했다: {source}")
         }
-        QueryError::ClientCopy(_) => "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. \
-                                      서버 파일 경로를 쓰거나 SELECT로 조회한다"
-            .to_owned(),
+        QueryError::ClientCopy(copy) => match copy {
+            ClientCopy::FromStdin => {
+                "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+            }
+            ClientCopy::ToStdout => "COPY … TO STDOUT은 이 연결에서 쓸 수 없다. SELECT로 조회한다",
+            ClientCopy::BinaryToStdout => {
+                "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+            }
+            ClientCopy::OtherEncodingToStdout => {
+                "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
+            }
+        }
+        .to_owned(),
         QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다".to_owned(),
         QueryError::Cancelled => "취소됨".to_owned(),
     }
@@ -1407,7 +1460,15 @@ mod tests {
         );
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::FromStdin)),
-            "COPY의 STDIN·STDOUT은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓰거나 SELECT로 조회한다"
+            "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ClientCopy(ClientCopy::BinaryToStdout)),
+            "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ClientCopy(ClientCopy::OtherEncodingToStdout)),
+            "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(
@@ -1603,7 +1664,7 @@ mod tests {
 
 #[cfg(test)]
 mod tab_tests {
-    use super::{dropped_text, earlier_tab_text, tab_label};
+    use super::{dropped_text, earlier_tab_text, pinned_label, pinned_tab_text, tab_label};
 
     #[test]
     fn tab_label_collapses_whitespace_and_cuts_at_graphemes() {
@@ -1641,6 +1702,21 @@ mod tab_tests {
             earlier_tab_text(1_000, 20, true),
             "처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열"
         );
+    }
+
+    #[test]
+    fn pinned_texts_name_tab_connection_and_rows() {
+        assert_eq!(pinned_label(2, "3: SELECT 1"), "고정 2: SELECT 1");
+        assert_eq!(pinned_label(1, "a: b: c"), "고정 1: b: c");
+        assert_eq!(
+            pinned_tab_text("운영 PG", 1_500, 3, false),
+            "고정한 결과(운영 PG) · 1,500행 × 3열"
+        );
+        assert_eq!(
+            pinned_tab_text("운영 PG", 1_000, 3, true),
+            "고정한 결과(운영 PG) · 받은 1,000행만 · 3열"
+        );
+        assert_eq!(pinned_tab_text("", 1, 1, false), "고정한 결과 · 1행 × 1열");
     }
 
     #[test]

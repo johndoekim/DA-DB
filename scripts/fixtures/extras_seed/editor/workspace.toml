@@ -1,0 +1,15 @@
+# 결과 표 다듬기 확인용 탭 둘(scripts/fixtures/extras_seed, #82). 탭 1은 화면 확인, 탭 2는 COPY 10만 행과 취소.
+version = 2
+active = 1
+
+[[tabs]]
+id = 1
+modified = false
+cursor = 0
+number = 1
+
+[[tabs]]
+id = 2
+modified = false
+cursor = 0
+number = 2

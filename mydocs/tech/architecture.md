@@ -181,7 +181,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21) |
 | | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 든 SQL. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다(#21) |
 | | `Decode { column, source }` | 결과를 받는 도중 어느 열의 값을 해석하지 못함. 그 뒤의 행은 받지 않는다(#21) |
-| | `ClientCopy(ClientCopy)` | 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`. 보내기 전에 막고 연결은 그대로다(#22). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
+| | `ClientCopy(ClientCopy)` | 보낼 수 없는 `COPY`(`FROM STDIN`, `binary` 형식이나 UTF8이 아닌 `ENCODING`의 `TO STDOUT`). 보내기 전에 막고 연결은 그대로다(#22, #82). text·csv 형식의 `TO STDOUT`은 결과로 받는다(아래 "PostgreSQL 드라이버의 연결과 실행"). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답 |
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
@@ -315,7 +315,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **결과 메모리 상한**(22-10, `app/src/result_budget.rs`)
 - 모든 결과 패널이 받은 묶음의 대략 크기(`ResultChunk::approx_bytes`: 값 자리와 문자열·바이트열 길이)를 앱에 하나인 셈(`ResultBudget`, GPUI 전역)에 더한다. 결과를 비우거나(새 실행, 탭 옮기기) 탭을 닫으면 뺀다(`BudgetShare`).
 - 한도(`RESULT_BUDGET_BYTES`, 1 GiB)에 닿으면 다음 묶음을 요청하지 않고 상태 줄에 알린다. 그동안 표의 `has_more`가 거짓이다(참이면 표가 그릴 때마다 `load_more`를 다시 부른다). 다른 탭을 닫거나 다른 탭에서 다시 실행해 한도 아래로 내려가면 다음에 그릴 때 이어 받는다. 결과를 닫기(취소)만 하면 받은 행이 남아 줄지 않는다.
-- 마지막 문장의 결과 표만 센다. 앞 문장 탭은 세지 않는다. 탭은 첫 묶음 하나씩이라 결과 패널 하나에 많아야 19개 × 4 MB(`EARLIER_TABS`, `CHUNK_BYTES`)다. 그래서 한도는 "앱 전체에서 마지막 문장 결과의 합"이다. CSV로 이어 받는 행은 표에 붙이지 않아 세지 않는다.
+- 마지막 문장의 결과 표와 고정 탭(#82)을 센다. 앞 문장 탭은 세지 않는다. 탭은 첫 묶음 하나씩이라 결과 패널 하나에 많아야 19개 × 4 MB(`EARLIER_TABS`, `CHUNK_BYTES`)다. 그래서 한도는 "앱 전체에서 마지막 문장 결과와 고정 탭의 합"이다. CSV로 이어 받는 행은 표에 붙이지 않아 세지 않는다.
+- 고정 탭은 따로 상한(`PINNED_BUDGET_BYTES`, 256 MiB)이 있다. 고정할 때 그 결과의 묶음 크기 합(`ResultRows::approx_bytes`)을 앱 전체 셈과 고정 셈에 함께 더하고(`ResultBudget::pin` → `PinnedShare`), 고정 셈이 상한을 넘으면 고정하지 않고 알린다. 고정 몫은 풀거나 그 결과 패널이 없어질 때 뺀다. 고정하는 순간에는 마지막 결과와 고정 탭이 같은 묶음을 함께 들어 두 번 세지만, 다시 실행하면 마지막 결과의 몫이 빠진다.
 
 ## 수동 커밋
 
@@ -406,12 +407,16 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 - **결과 탭**: 열 있는 결과를 낸 문장마다 탭 하나. 앞 문장의 탭은 첫 묶음까지만 든다(위 "앞 문장의 결과"). 마지막 문장의 결과만 열어 두고 스크롤로 이어 받는다.
   - 탭은 앞 결과 19개와 마지막 결과 하나로 20개까지다. 앞 탭은 묶음 하나(최대 4 MiB)를 들어 최악 80 MiB다. 넘친 앞 결과는 상태 줄에 센다.
-  - 결과가 하나면 탭 줄을 그리지 않는다. 새 탭이 생기면 그 탭을 보이고, 새로 실행하면 탭을 모두 바꾼다.
+  - 결과가 하나면 탭 줄을 그리지 않는다(고정 탭이 있으면 그린다). 새 탭이 생기면 그 탭을 보이고, 새로 실행하면 고정 탭 말고는 모두 바꾼다. 탭 줄 순서는 고정 탭, 앞 문장 탭, 마지막 결과다.
   - 정렬, 거르기, 열 순서, 선택, 복사, CSV는 탭마다 따로다. 상태 줄은 실행 전체, 탭 안내(`tab-status`)는 보이는 탭(앞 탭의 행 수, 받은 행만 정렬, 정렬 중, 거르는 중, `N행 중 M행이 맞는다`, 더 받을 행이 남았으면 `받은 N행 중 M행이 맞는다. 거르기를 풀면 이어 받는다`, 정렬도 했으면 `정렬과 거르기를 풀면`)이다.
 - **정렬**: 머리글의 정렬 아이콘을 누른다(GPUI Kit: 내림차순 → 오름차순 → 원래 순서). core `ResultRows::sorted_order`가 순서 배열(보이는 행 → 받은 행 번호, `Vec<u32>`)을 만든다. 비교는 core `compare_values`이고 안정 정렬이다(NULL이 가장 크다). 정수와 실수는 수로 비교한다. SQLite는 한 열(`DECIMAL` 등)에 둘을 섞어 저장하기 때문이다(#28). 그 밖에 종류가 다른 값은 종류 순서로 가른다.
   - 문자열은 유니코드 코드 포인트 순서다. DB의 정렬 규칙(collation, 예: ICU, `ko_KR`)과 다를 수 있다.
   - 백그라운드 실행기에서 정렬한다. 10만 행에서 한 프레임을 넘기 때문이다(release 중앙값: 정수 26 ms, 문자열 75 ms, numeric 177 ms). 그동안 앞 순서를 보이고 `정렬 중…`을 알린다. 늦게 끝난 앞 정렬은 번호로 버린다.
   - 더 받을 행이 남은 결과는 받은 행만 정렬하고, 정렬한 동안은 다음 묶음을 요청하지 않는다. 새 행이 정렬된 행 사이에 끼면 보던 자리가 흔들리기 때문이다. 원래 순서로 돌리면 이어 받는다. 정렬 전에 요청한 묶음이 뒤에 오면 붙이고 다시 정렬한다.
+  - **서버에서 정렬**(#82): 받은 행만 정렬했으면 탭 안내 옆에 `서버에서 정렬` 단추가 있다. 누르면 core `server_sort_sql`로 원래 문장을 감싼 글(`… ORDER BY 열번호 방향`)을 실행해 DB가 전체를 정렬한다. 열 순서와 NULL 위치, 글자 정렬 규칙(collation)이 DB와 같다. 그래서 받은 행을 DB의 collation으로 정렬하는 기능(ICU, 실행 파일 약 +1.2 MB)은 넣지 않았다([Task #82 수행계획서](../plans/task_82.md) 3.5절).
+    - 단추는 보이는 탭이 마지막 결과이고, 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이 아니고, `server_sort_sql`이 감쌀 수 있을 때만 있다. 감쌀 수 있는지는 결과마다 한 번만 판단한다(표는 스크롤할 때마다 다시 그린다). 열은 결과 열 번호라 열을 옮겨도 같다.
+    - 실행은 `ServerSortRequested` → `WorkspaceEvent::ServerSort` → `MainView::run_server_sort`가 감싼 글 전체를 고른 것으로 `request_run`에 보낸다. 읽기 전용 판정, 다른 탭 실행 중 알림, 잃는 작업 확인, 위험한 SQL 확인을 에디터 실행과 같게 거친다. 에디터 글은 그대로이고, 감싼 글이 실패해도 에러 위치로 커서를 옮기지 않는다(`RunOrigin::ServerSort`). 결과 탭 이름은 원래 문장으로 짓는다(감싼 머리가 이름 글자를 다 차지한다). 실행 기록에는 서버에 보낸 감싼 글이 남는다. 세 DB가 감싼 글(`SELECT`, `VALUES`, MySQL `TABLE`·`VALUES ROW`, `WITH`)을 받는 것은 드라이버 통합 테스트(`server_sort_sql_runs*`)가 본다.
+    - 서버에서 정렬한 결과를 다시 정렬해 맡기면 감싼 글이 아니라 원래 문장을 감싼다. 받은 행 정렬이 없는 동안 탭 안내에 `서버에서 정렬했다(id 내림차순)`를 보인다.
 - **거르기**(#67, 조건은 core `filter.rs`, 거르기 줄은 `app/src/result_filter.rs`): 받은 행 중 조건을 모두 맞는 행만 보인다. 정한 이유와 검토한 안은 [Task #67 수행계획서](../plans/task_67.md)에 있다.
   - 조건은 열 하나, 종류 하나(`=`, `≠`, `포함`, `포함 안 함`, `<`, `≤`, `>`, `≥`, `NULL`, `NULL 아님`), 값이다. 여러 조건은 모두 맞아야 한다. core `RowFilter`가 만들 때 값을 한 번 읽어 둔다(수, 소문자). 값이 필요한 조건에 빈 값을 넣거나, 수 열을 크기로 견주는데 수가 아닌 값을 넣으면 만들지 않고 까닭을 줄에 보인다(`FilterError`). core는 `=`·`≠`에 빈 글자를 받는다. 빈 글자 셀의 `이 값으로 거르기`·`이 값 빼고`가 쓴다. 줄에서는 빈 값을 실수로 보고 받지 않는다. 칩은 빈 글자를 `""`로 보인다.
   - 판정은 셀에 보이는 글자(`Value::write_plain`, 복사·CSV와 같은 글자)로 한다. 수끼리는 수로 견주고(`1`과 `1.00`이 같다), 그 밖은 코드 포인트 순서다. 날짜·시각은 글자 순서라 앞부분만 넣어도 된다(`≥ 2024-01`). `=`는 대소문자를 가리고 `포함`은 가리지 않는다. NULL은 `NULL` 조건에만 맞는다(SQL처럼 `≠`, `포함 안 함`에도 빠진다).
@@ -423,7 +428,17 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 복사, 값 패널, Ctrl+End·Ctrl+Home(맨 끝·맨 앞 행, macOS Cmd+↓·Cmd+↑)은 보이는 행을 따른다. GPUI Kit의 End·Home은 그 행의 끝·처음 열로 간다. 열린 결과에서 Ctrl+End는 다음 묶음도 요청한다.
 - **열 옮기기**: 머리글을 끈다. delegate가 열 순서(보이는 열 → 결과 열)를 들고 셀 글자 수 한도도 함께 옮긴다. 다시 실행하면 정렬과 열 순서가 풀린다.
 - **셀 글자 수**: 열 너비 ÷ 6px(8~200글자)만큼만 만든다. 경계선을 끄는 동안에도 너비에 맞춘다.
-- **복사**(Ctrl+C, 우클릭 메뉴): 셀 선택(셀, 행 머리, 머리글)으로 고른 셀·행·열 하나를 복사한다. 값은 자르지 않은 전체 값(`Value::write_plain`)이고, 칸은 core `write_field(TextTable::Tsv)`로 쓴다(탭·줄바꿈·`"`가 든 칸은 `"`로 감싼다). 행은 보이는 열 순서, 열은 보이는 행 순서(정렬·거르기 포함)다. 머리글과 함께 복사할 수도 있다. 열 복사는 글자를 백그라운드에서 만들고 그동안 `열을 복사하는 중…`을 알린다(#67). 그사이 다른 것을 복사하면 앞 열 복사는 버린다.
+- **복사**(Ctrl+C, 우클릭 메뉴): 셀 선택(셀, 행 머리, 머리글)으로 고른 셀·행·열 하나를 복사한다. 값은 자르지 않은 전체 값(`Value::write_plain`)이고, 칸은 core `write_field(TextTable::Tsv)`로 쓴다(탭·줄바꿈·`"`가 든 칸은 `"`로 감싼다). 행은 보이는 열 순서, 열은 보이는 행 순서(정렬·거르기 포함)다. 머리글과 함께 복사할 수도 있다. 열 복사와 범위 복사는 글자를 백그라운드에서 만들고 그동안 `복사하는 중…`을 알린다(#67, #82). 그사이 다른 것을 복사하면 앞 복사는 버린다.
+- **범위 선택**(#82, 판정은 `app/src/cell_range.rs`): 셀을 고른 뒤 Shift+클릭, Shift+방향키, Ctrl+Shift+Home·End(macOS Cmd+Shift+↑·↓, 맨 앞·맨 끝 행)로 처음 고른 셀(붙잡은 셀)과 지금 셀 사이의 사각형을 고른다. GPUI Kit 표는 셀 하나만 고르므로 delegate가 붙잡은 셀과 범위(`RangeSelection`)를 들고, 지금 셀은 표의 선택이다.
+  - 범위 안의 셀은 지금 셀을 빼고 `table_active` 덮개를 얹어 그린다(지금 셀은 GPUI Kit이 배경과 테두리로 그린다).
+  - 복사(Ctrl+C, 우클릭 메뉴, 머리글과 함께)는 범위를 보이는 행·열 순서로 TSV로 쓴다(`범위를 복사했다(4행 × 3열)`). 열 복사도 "보이는 행 전체 × 열 하나" 범위로 같은 코드(`BlockCopy`)가 만든다.
+  - Shift 없이 셀을 고르거나 행·열을 고르면 범위를 푼다. 정렬, 거르기, 열 옮기기, 새 실행도 보이는 셀이 바뀌므로 푼다. 정렬·거르기 작업은 시작할 때와, 도는 동안(앞 순서가 보임) 고른 범위가 남지 않게 끝낼 때 모두 푼다. 범위 안을 우클릭하면 범위를 두고 메뉴를 연다.
+  - Ctrl+Shift+End로 마지막 행까지 넓히면 표가 그 셀로 스크롤하므로 열린 결과는 다음 묶음을 받는다.
+- **고정 탭**(#82): 상태 줄의 `고정`은 보이는 결과(마지막 결과나 앞 문장 탭)를 다시 실행해도 남는 탭으로 만든다. 정한 이유와 검토한 안은 [Task #82 수행계획서](../plans/task_82.md) 3.6절에 있다.
+  - 새 표가 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열 순서와 정렬·거르기를 이어받는다. 고정 탭은 닫힌 결과라 더 받지 않는다. 마지막 결과를 다 받기 전에 고정했으면 탭 안내에 `받은 N행만`이라고 보인다.
+  - 이름은 `고정 n: 글 머리`, 탭 안내는 고정한 때의 연결 이름과 행·열 수(`고정한 결과(연결) · 10행 × 20열`)다. 한 결과 패널(에디터 탭)에 5개(`PINNED_TABS`)까지이고, 메모리 상한은 위 "결과 메모리 상한"이다.
+  - 고정 탭을 보이면 `고정 풀기`가 있다. 풀면 마지막 결과를 보이고 남은 탭의 번호를 다시 매긴다. 다시 실행과 연결 바꾸기는 고정 탭을 두고, 에디터 탭을 닫으면 함께 버린다.
+  - 정렬·거르기·복사·범위·값 패널·CSV는 앞 문장 탭과 같은 길이다. 10만 행 × 20열 결과를 고정하고 다시 실행하면 그 결과의 메모리(약 64 MB)가 남고, 풀면 고정하지 않은 것과 같아진다([6단계 보고서](../working/task_82_stage6.md)).
 - **CSV 내보내기**(`app/src/csv_export.rs`): UTF-8 BOM, 쉼표, CRLF, 첫 줄 열 이름, NULL은 빈 칸이다(core `write_field(TextTable::Csv)`, `CSV_BOM`). CSV 크레이트는 쓰지 않는다.
   - `{고른 이름}.{프로세스}-{번호}.part`에 쓰고 끝까지 쓴 뒤 고른 이름으로 바꾼다. 이름이 내보낼 때마다 달라, 같은 이름으로 두 번 내보내도(다른 탭, 앱 둘) 서로의 파일을 건드리지 않는다(#67). 취소·실패·버림은 `.part`를 지운다.
   - 저장 창에서 고른 파일이 이미 있으면 쓰기 전에 백그라운드에서 쓰기로 열어 본다(`check_target`). 다른 프로그램(엑셀 등)이 열어 두었거나 읽기 전용이면 끝의 이름 바꾸기가 실패해 받아 쓴 것을 잃으므로, 행을 받기 전에 알리고 결과는 그대로 둔다.
@@ -788,7 +803,9 @@ commit = "auto"
   - 선택이 있으면 선택한 글자만 나눈다(문장 중간부터 골라도 고른 그대로).
   - 선택이 없으면 커서가 있는 문장 하나다. 문장 영역(첫 토큰부터 끝 `;`까지) 안이면 그 문장이고, 두 영역에 걸치면 앞 문장이다. 문장 사이나 마지막 문장 뒤면 바로 앞 문장, 첫 문장 앞이면 첫 문장이다.
   - 화면은 아래 판별을 **보낼 문장에만** 한다. 에디터의 다른 문장에 위험한 SQL이 있어도 묻지 않는다.
-- `client_copy(sql, dialect)`(#22): 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`을 찾는다. PostgreSQL 드라이버가 보내기 전에 막는 데 쓴다.
+- `client_copy(sql, dialect)`(#22): 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`을 찾는다(`binary` 형식의 `TO STDOUT`은 `BinaryToStdout`, UTF8이 아닌 `ENCODING`은 `OtherEncodingToStdout`, #82). PostgreSQL 드라이버가 `FROM STDIN`과 글자로 풀 수 없는 `TO STDOUT`을 보내기 전에 막고, `TO STDOUT`을 결과로 받을지 정하는 데 쓴다.
+- `copy_layout(sql)`·`copy_source_query(sql)`(#82, `sql_check/copy.rs`): 처음 찾은 `COPY … TO STDOUT`의 출력 모양(`CopyLayout`: text·csv 선택지, 읽지 못한 선택지면 줄 통째, `binary`, UTF8이 아닌 `ENCODING`. 서버는 그 인코딩으로 바꿔 보낸다)과 같은 열을 내는 조회(`COPY (쿼리)`는 그 쿼리, `COPY t (a, b)`는 `SELECT a, b FROM t`). 새 문법 `WITH ( … )`과 옛 문법(`CSV`, `HEADER`, `DELIMITER 'c'` 등)을 읽는다. 줄 풀기는 `decode_copy_line`(`copy_out.rs`)이다. `COPY t TO STDOUT`과 `COPY (읽기 쿼리) TO STDOUT`은 읽기 문장이다(읽기 전용 연결에서 실행된다).
+- `server_sort_sql(sql, dialect, columns, col, direction)`(#82, `sql_check/sort.rs`): 결과를 서버에서 다시 정렬할 글. 문장 하나인 `SELECT`·`VALUES`·`TABLE`과 이들을 본문으로 하는 `WITH`만 `SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열번호 ASC|DESC`로 감싼다. 줄을 바꿔 감싸 끝 줄 주석이 `)`를 삼키지 않는다. `SELECT … INTO`, 괄호 안의 쓰기, 행을 잠그는 `FOR UPDATE`·`FOR SHARE` 등(MySQL `LOCK IN SHARE MODE` 포함), `EXPLAIN`·`SHOW`·`PRAGMA`·`COPY`, 문장 여럿, 결과 밖의 열, MySQL에서 이름이 겹치는 열(서버가 거절한다)은 감싸지 않는다(`None`).
 - `find_risks(sql, dialect)`는 `Risk { kind, statement, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `target`은 쓴 그대로의 대상 이름이다.
 
   | `RiskKind` | 잡는 경우 |
@@ -972,7 +989,12 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
 - **트리 조회는 이름 없는 문장으로 보낸다**(#68, `catalog.rs`, `query_typed`, 왕복 한 번). `client.query(&str, …)`는 이름 있는 준비 문장(`s0`, `s1`, …)을 만들고 다음 왕복에서 실행한다. 준비 문장을 따라가지 않는 pgbouncer(transaction 모드에서 1.21 앞이거나 `max_prepared_statements = 0`)는 두 왕복을 다른 서버 연결로 보낼 수 있어, 트리가 `prepared statement "s38" does not exist`로 실패했다([2단계 보고서](../working/task_68_stage2.md)). 매개변수 타입은 `text`(프로시저인지만 `bool`)다. 통합 테스트(`tests/pgbouncer.rs`)가 pgbouncer 앞에서 트리 조회를 세 바퀴 돈다.
   - 에디터 실행은 위처럼 `prepare` 뒤에 실행하므로, 그런 pgbouncer 앞에서는 모든 실행이 실패한다(#68 최종 보고서의 남은 일).
-- **`COPY … FROM STDIN`·`TO STDOUT`은 보내기 전에 막는다**(`ClientCopy`). tokio-postgres의 일반 실행 경로는 COPY 응답을 받지 않아, `FROM STDIN`은 연결이 끊기고 `TO STDOUT`은 처리하지 못한 응답이 됐다.
+- **`COPY … FROM STDIN`과 글자로 풀 수 없는 `TO STDOUT`(`binary` 형식, UTF8이 아닌 `ENCODING`)은 보내기 전에 막는다**(`ClientCopy`). tokio-postgres의 일반 실행 경로는 COPY 응답을 받지 않아 `FROM STDIN`은 연결이 끊긴다. SJIS 같은 인코딩은 글자 가운데 바이트가 `\`, `|`일 수 있어 칸도 잘못 나눈다.
+- **text·csv 형식의 `COPY … TO STDOUT`은 결과로 받는다**(#82, `copy_out.rs`). 정한 이유와 검토한 안은 [Task #82 수행계획서](../plans/task_82.md) 3.1절에 있다.
+  - `Client::copy_out`으로 실행하고 `CopyData` 하나를 줄 하나로 받는다. 첫 줄까지 읽어 열을 정한 뒤 묶음(`PgCopyStream::next_chunk`)으로 낸다. 행 수·바이트 한도와 취소, 에러 뒤 `ReadyForQuery` 기다리기는 일반 결과와 같다. 수동 커밋이면 먼저 `BEGIN`을 보낸다.
+  - 열 이름: `HEADER`면 첫 줄이다. 아니면 `copy_source_query`의 조회를 준비(`prepare`)해 이름을 얻는다. 준비가 실패하면 그 에러를 알린다(같은 까닭으로 `COPY`도 실패하고, 트랜잭션 안이면 실패한 준비가 트랜잭션을 깨서 `COPY`의 에러가 가려진다). 준비한 조회의 열 수가 첫 줄의 칸 수와 다르면(`COPY 표`는 생성 열을 빼지만 `SELECT *`는 넣는다) 이름을 버린다. 이름을 모르면 `1`, `2`, …, 선택지를 읽지 못하면 줄 통째를 열 하나(`COPY`)로 보인다.
+  - 열 타입은 `text`(`ColumnKind::Text`)다. 값은 서버가 글자로 보낸 그대로라 받은 행 정렬·거르기도 글자로 한다. 머리글에 원래 타입을 보이면 수처럼 정렬될 것으로 오해하게 된다.
+  - 실제 앱에서 10만 행 `COPY`의 첫 묶음은 18 ms였다. 행마다 서버가 자는 `COPY`를 도중에 취소하면 `취소됨`으로 끝나고 같은 연결이 그대로 쓰인다([6단계 보고서](../working/task_82_stage6.md)).
 - **묶음의 바이트**는 서버가 보낸 값의 바이트 길이 합이다. 행을 넣은 뒤 한도를 본다. 받는 시간은 바꾸기 전과 차이가 없다(번갈아 잰 중앙값 436.3 ms → 434.1 ms, 10만 행).
 
 ## PostgreSQL 드라이버의 타입 대응

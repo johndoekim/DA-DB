@@ -7,7 +7,10 @@ use common::{
     CHUNK, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
     wait_until,
 };
-use dadb_core::{ChunkLimit, ClientCopy, ColumnKind, Execution, QueryError, Value};
+use dadb_core::{
+    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, QueryError, SortDirection,
+    SqlDialect, Value, server_sort_sql,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn syntax_error_reports_sqlstate_and_position() {
@@ -338,11 +341,7 @@ async fn client_copy_is_refused_and_connection_survives() {
         matches!(from, Some(QueryError::ClientCopy(ClientCopy::FromStdin))),
         "{from:?}"
     );
-    let to = conn.execute("COPY (SELECT 1) TO STDOUT").await.err();
-    assert!(
-        matches!(to, Some(QueryError::ClientCopy(ClientCopy::ToStdout))),
-        "{to:?}"
-    );
+    // `TO STDOUT`은 결과로 받는다(tests/copy_out.rs).
 
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
@@ -362,4 +361,71 @@ async fn server_file_copy_runs_as_command() {
     .await;
 
     assert_eq!(rows, Some(2));
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::Postgres, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `TABLE`, `WITH`)를 서버가 받아 정렬한다(#82).
+#[tokio::test(flavor = "multi_thread")]
+async fn server_sort_sql_runs_on_postgres() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE TABLE sort_t (id int, name text)").await;
+    command(
+        &mut *conn,
+        "INSERT INTO sort_t VALUES (1, 'b'), (3, 'a'), (2, NULL)",
+    )
+    .await;
+
+    let first = |rows: &[Vec<Value>]| rows.first().and_then(|row| row.first()).cloned();
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다.
+    let rows = server_sorted(
+        &mut *conn,
+        "SELECT g::int4 AS id -- 가운데 주석\nFROM generate_series(1, 5) AS g",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(first(&rows), Some(Value::Int(5)));
+    assert_eq!(rows.len(), 5);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "VALUES (1::int4, 'b'), (3, 'a'), (2, 'c')",
+        1,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), Value::Text("a".into())]);
+
+    // NULL 순서는 DB 기본값이다(PostgreSQL 오름차순은 맨 뒤).
+    let rows = server_sorted(&mut *conn, "TABLE sort_t", 1, SortDirection::Ascending).await;
+    assert_eq!(rows[2], [Value::Int(2), Value::Null]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "WITH x AS (SELECT id FROM sort_t) SELECT id FROM x",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(first(&rows), Some(Value::Int(3)));
 }

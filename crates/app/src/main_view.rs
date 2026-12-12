@@ -53,8 +53,8 @@ use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
-    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, TransactionCommand, connect_plan,
-    tab_counts,
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RunOrigin, ServerSortRequested,
+    TransactionCommand, connect_plan, tab_counts,
 };
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
@@ -394,6 +394,9 @@ impl MainView {
             window,
             |this, _, event: &WorkspaceEvent, window, cx| match event {
                 WorkspaceEvent::Run(tab) => this.run_from_editor(*tab, window, cx),
+                WorkspaceEvent::ServerSort(tab, request) => {
+                    this.run_server_sort(*tab, request.clone(), window, cx);
+                }
             },
         );
         let mut probe_query = None;
@@ -535,7 +538,21 @@ impl MainView {
             let editor = editor.read(cx);
             (editor.text(cx).to_string(), editor.selection(cx))
         };
-        self.request_run(tab, source, selection, window, cx);
+        self.request_run(tab, source, selection, RunOrigin::Editor, window, cx);
+    }
+
+    /// 결과의 `서버에서 정렬`(#82): 원래 문장을 감싼 글을 에디터 실행과 같은 확인을 거쳐 실행한다. 에디터 글과
+    /// 커서는 그대로 둔다.
+    fn run_server_sort(
+        &mut self,
+        tab: TabKey,
+        request: ServerSortRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ServerSortRequested { sql, sort } = request;
+        let all = 0..sql.len();
+        self.request_run(tab, sql, all, RunOrigin::ServerSort(sort), window, cx);
     }
 
     /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
@@ -547,7 +564,7 @@ impl MainView {
         };
         let source = editor.read(cx).text(cx).to_string();
         let all = 0..source.len();
-        self.request_run(tab, source, all, window, cx);
+        self.request_run(tab, source, all, RunOrigin::Editor, window, cx);
     }
 
     /// 창에 끌어다 놓은 파일들을 차례로 연다(#81). 폴더는 파일 스레드가 "폴더는 열 수 없다"로 알린다.
@@ -687,6 +704,7 @@ impl MainView {
         tab: TabKey,
         source: String,
         selection: Range<usize>,
+        origin: RunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -734,11 +752,12 @@ impl MainView {
         };
         match check {
             RunCheck::Go if losing_transaction.is_none() => {
-                self.run(tab, source, ranges, FetchMode::OnScroll, cx);
+                self.run_as(tab, source, ranges, FetchMode::OnScroll, origin, cx);
             }
             RunCheck::Go => {
                 let work = losing(None);
-                self.confirm_then_run((tab, key), source, ranges, work, Vec::new(), window, cx);
+                let run = (source, ranges, origin);
+                self.confirm_then_run((tab, key), run, work, Vec::new(), window, cx);
             }
             RunCheck::Blocked => results.update(cx, ResultPanel::show_read_only_blocked),
             RunCheck::Ask {
@@ -746,7 +765,8 @@ impl MainView {
                 risks,
             } => {
                 let work = losing(running_write);
-                self.confirm_then_run((tab, key), source, ranges, work, risks, window, cx);
+                let run = (source, ranges, origin);
+                self.confirm_then_run((tab, key), run, work, risks, window, cx);
             }
         }
     }
@@ -755,15 +775,10 @@ impl MainView {
     /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다. 창이 떠
     /// 있는 동안 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 보내지 않는다(창에는 처음 연결의 이름이
     /// 보였다).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "확인 창에 넘길 실행 내용(탭과 연결, 글, 문장 범위, 확인할 것)을 그대로 받는다"
-    )]
     fn confirm_then_run(
         &mut self,
         (tab, key): (TabKey, LiveKey),
-        source: String,
-        ranges: Vec<Range<usize>>,
+        (source, ranges, origin): (String, Vec<Range<usize>>, RunOrigin),
         losing: Option<LosingWork>,
         risks: Vec<RiskLine>,
         window: &mut Window,
@@ -781,7 +796,8 @@ impl MainView {
                         .live(key)
                         .is_some_and(|live| live.generation == generation);
                 if same {
-                    view.run(tab, source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
+                    let (source, ranges) = (source.clone(), ranges.clone());
+                    view.run_as(tab, source, ranges, FetchMode::OnScroll, origin.clone(), cx);
                 }
             })
             .ok();
@@ -1394,6 +1410,19 @@ impl MainView {
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
+        self.run_as(tab, source, ranges, mode, RunOrigin::Editor, cx);
+    }
+
+    /// [`Self::run`]과 같고, 글이 어디서 왔는지(`origin`)를 마지막 실행과 결과 패널에 남긴다.
+    fn run_as(
+        &mut self,
+        tab: TabKey,
+        source: String,
+        ranges: Vec<Range<usize>>,
+        mode: FetchMode,
+        origin: RunOrigin,
+        cx: &mut Context<Self>,
+    ) {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
@@ -1419,7 +1448,9 @@ impl MainView {
             let ended = self.history.start(key, info, &statements);
             self.record_history(ended);
         }
+        let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
+            connection = live.label.name.clone().into();
             live.last_run = Some(LastRun {
                 run,
                 tab,
@@ -1427,10 +1458,12 @@ impl MainView {
                 ranges,
                 current: 0,
                 before_statement,
+                origin: origin.clone(),
             });
         }
         results.update(cx, |results, cx| {
-            results.run(run, statements, handle, mode, cx);
+            results.set_run_connection(connection);
+            results.run(run, statements, handle, mode, origin, cx);
         });
     }
 
@@ -2396,7 +2429,8 @@ impl MainView {
         let Some(last) = self.live(key).and_then(|live| live.last_run.as_ref()) else {
             return;
         };
-        if last.run != run {
+        // 서버에서 정렬한 실행은 감싼 글이라 에러 위치가 에디터 글의 위치가 아니다(#82).
+        if last.run != run || last.origin != RunOrigin::Editor {
             return;
         }
         let Some(statement) = last.ranges.get(last.current) else {
@@ -3179,6 +3213,9 @@ mod tests {
     mod history;
     mod multi;
     mod object_panel;
+    mod pinned;
+    mod range;
+    mod server_sort;
     mod ssh;
     mod ssh_form;
     mod switch;

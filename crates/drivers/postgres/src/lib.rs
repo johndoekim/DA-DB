@@ -5,6 +5,7 @@
 mod cancel;
 mod catalog;
 mod connection;
+mod copy_out;
 mod ddl;
 mod decode;
 mod error;

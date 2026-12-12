@@ -48,6 +48,31 @@ impl ConnectLabel {
     }
 }
 
+/// 실행한 글이 어디서 왔는지(#82).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOrigin {
+    /// 에디터 글. 서버 에러 위치로 에디터 커서를 옮긴다.
+    Editor,
+    /// 결과의 `서버에서 정렬`. 실행한 글은 원래 문장을 감싼 것이라 에러 위치가 에디터 글의 위치가 아니다.
+    ServerSort(ServerSort),
+}
+
+/// 서버에서 정렬해 다시 받는 실행(#82).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSort {
+    /// 감싼 원래 문장. 그 결과를 다시 정렬해 서버에 맡기면 감싼 글이 아니라 이 문장을 감싼다.
+    pub base: String,
+    /// 결과에 보일 안내(`서버에서 정렬했다(이름 내림차순)`).
+    pub notice: String,
+}
+
+/// 결과 패널이 서버에서 정렬해 달라고 한다(#82). `sql`은 원래 문장을 감싼 글이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSortRequested {
+    pub sql: String,
+    pub sort: ServerSort,
+}
+
 /// 연결 하나의 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다. 세션은 실행을
 /// 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다.
 pub struct LastRun {
@@ -62,6 +87,8 @@ pub struct LastRun {
     pub current: usize,
     /// 그 문장을 보내기 전의 트랜잭션 상태. 취소로 끝난 문장이 트랜잭션 전체를 되돌렸는지 볼 때 쓴다(28-1).
     pub before_statement: TransactionStatus,
+    /// 글이 어디서 왔는지. 에디터 글일 때만 에러 위치로 커서를 옮긴다.
+    pub origin: RunOrigin,
 }
 
 /// 커밋·롤백이나 커밋 방식 바꾸기를 세션에 보내고 답을 기다리는 중(#63). 답이 오면 `tab`의 알림 줄에 결과를

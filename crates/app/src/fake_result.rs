@@ -76,6 +76,16 @@ pub fn fake_chunk(start_row: usize, rows: usize) -> ResultChunk {
     ResultChunk::new(COLUMNS.len(), values).expect("가짜 묶음은 늘 열 20개씩 채운다")
 }
 
+/// 행이 `total`개인 결과를 `id` 내림차순으로 받을 때(서버에서 정렬, #82), `start_row`번째부터 `rows`행을 만든다.
+pub fn fake_chunk_descending(total: usize, start_row: usize, rows: usize) -> ResultChunk {
+    let mut values = Vec::with_capacity(rows * COLUMNS.len());
+    for shown in start_row..start_row + rows {
+        let row = total - 1 - shown;
+        values.extend((0..COLUMNS.len()).map(|col| fake_value(row, col)));
+    }
+    ResultChunk::new(COLUMNS.len(), values).expect("가짜 묶음은 늘 열 20개씩 채운다")
+}
+
 /// `SplitMix64`. 행·열 번호를 고르게 섞인 64비트 값으로 바꾼다.
 fn splitmix64(seed: u64) -> u64 {
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

@@ -6,11 +6,11 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
-    is_commit,
+    BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, CommandOutcome,
+    CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup,
+    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream,
+    SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly,
+    client_copy, is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
@@ -19,6 +19,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
+use crate::copy_out;
 use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::query_error;
@@ -26,7 +27,7 @@ use crate::ready::ReadyLog;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
-const PREALLOC_MAX_ROWS: usize = 10_000;
+pub(crate) const PREALLOC_MAX_ROWS: usize = 10_000;
 
 pub(crate) struct PgConnection {
     client: Client,
@@ -70,7 +71,10 @@ impl PgConnection {
 /// 서버가 돌려준 에러(취소 포함)면, 돌려주기 전에 그 에러 응답 뒤의 `ReadyForQuery`를 기다린다
 /// ([`ReadyLog::settle`]). 서버는 에러 응답을 먼저 내보내므로 `tokio-postgres`가 에러를 돌려줄 때 상태가 아직 오지
 /// 않았을 수 있다. 연결이 끊긴 에러처럼 더 올 것이 없는 에러는 기다리지 않는다.
-async fn settled<T>(result: Result<T, QueryError>, ready: &ReadyLog) -> Result<T, QueryError> {
+pub(crate) async fn settled<T>(
+    result: Result<T, QueryError>,
+    ready: &ReadyLog,
+) -> Result<T, QueryError> {
     if let Err(QueryError::Server(_) | QueryError::Cancelled) = &result {
         ready.settle().await;
     }
@@ -103,9 +107,16 @@ impl Connection for PgConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
-        // STDIN·STDOUT COPY는 일반 실행 경로로 받을 수 없어, 보내면 연결이 COPY 상태에 묶인다.
-        if let Some(copy) = client_copy(sql, SqlDialect::Postgres) {
-            return Err(QueryError::ClientCopy(copy));
+        // STDIN COPY는 보낼 데이터가 없고 binary STDOUT은 글자로 보일 수 없다. 일반 실행 경로로 보내면 연결이 COPY
+        // 상태에 묶인다. 글자 STDOUT은 따로 받는다(#82).
+        let copy = client_copy(sql, SqlDialect::Postgres);
+        if let Some(
+            refused @ (ClientCopy::FromStdin
+            | ClientCopy::BinaryToStdout
+            | ClientCopy::OtherEncodingToStdout),
+        ) = copy
+        {
+            return Err(QueryError::ClientCopy(refused));
         }
         let cancel = &self.cancel;
         let to_query_error = |err| query_error(err, cancel.was_requested());
@@ -118,6 +129,9 @@ impl Connection for PgConnection {
                 &self.ready,
             )
             .await?;
+        }
+        if copy == Some(ClientCopy::ToStdout) {
+            return copy_out::execute(&self.client, &self.cancel, &self.ready, sql).await;
         }
 
         // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 쓰지 않는다.
@@ -260,7 +274,7 @@ impl Connection for PgConnection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamState {
+pub(crate) enum StreamState {
     Open,
     Finished,
 }
@@ -359,7 +373,7 @@ async fn money_scale(client: &Client) -> Result<u8, MoneyScaleError> {
     u8::try_from(scale).map_err(|_| MoneyScaleError::OutOfRange(scale))
 }
 
-fn unexpected(err: impl Into<BoxError>) -> QueryError {
+pub(crate) fn unexpected(err: impl Into<BoxError>) -> QueryError {
     QueryError::Unexpected(err.into())
 }
 

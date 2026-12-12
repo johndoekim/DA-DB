@@ -6,13 +6,15 @@
 //! 여러 문장을 실행하면 열 있는 결과를 낸 문장마다 탭을 둔다. 앞 문장의 탭은 첫 묶음까지만 들고, 마지막
 //! 문장의 결과(`live`)만 열어 두고 스크롤로 이어 받는다.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
-    SortDirection, TextTable, UtcOffsetSource, Value, filter_order, write_field, write_name,
+    SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, server_sort_sql,
+    write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -33,16 +35,20 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::cell_range::{RangeSelection, RangeStep};
 use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, default_file_name};
+use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, Progress,
-    QUEUED_TEXT, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT,
-    closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
-    export_failed_text, filtered_text, finished_export_text, partial_sort_text, tab_label,
+    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT,
+    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState,
+    RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
+    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
+    filtered_text, finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
+    tab_label,
 };
-use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
+use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
@@ -79,6 +85,18 @@ gpui_kit::actions!(
         ExcludeValue,
         /// 보이는 탭의 거르기를 모두 푼다.
         ClearFilters,
+        /// 범위의 지금 셀을 한 칸 위로 옮긴다(Shift+↑, #82).
+        ExtendUp,
+        /// 범위의 지금 셀을 한 칸 아래로 옮긴다(Shift+↓).
+        ExtendDown,
+        /// 범위의 지금 셀을 한 칸 왼쪽으로 옮긴다(Shift+←).
+        ExtendLeft,
+        /// 범위의 지금 셀을 한 칸 오른쪽으로 옮긴다(Shift+→).
+        ExtendRight,
+        /// 범위를 같은 열의 첫 행까지 넓힌다.
+        ExtendToFirstRow,
+        /// 범위를 같은 열의 마지막 행까지 넓힌다. 표 끝이 보이므로 더 받을 행이 있으면 받는다.
+        ExtendToLastRow,
     ]
 );
 
@@ -156,6 +174,8 @@ pub struct ResultTableDelegate {
     /// 받은 묶음이 결과 메모리 셈(22-10)에 더한 몫. 마지막 문장의 결과 표만 든다(앞 문장 탭은 첫 묶음 하나라 세지
     /// 않는다).
     share: Option<BudgetShare>,
+    /// 붙잡은 셀과 고른 범위(#82). 보이는 번호라 보이는 순서가 바뀌면 푼다.
+    range: RangeSelection,
 }
 
 impl ResultTableDelegate {
@@ -183,6 +203,7 @@ impl ResultTableDelegate {
             mode: FetchMode::OnScroll,
             rows_to_file: false,
             share: None,
+            range: RangeSelection::default(),
         }
     }
 
@@ -218,6 +239,25 @@ impl ResultTableDelegate {
         self.zone = pc_time_zone();
     }
 
+    /// 고정 탭(#82): `source`의 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열 순서와 정렬·거르기를
+    /// 이어받는다. 닫힌 결과로 두어 더 받지 않는다. 보일 순서를 만들 작업을 돌려준다(정렬도 거르기도 없으면 `None`).
+    fn pin_from(&mut self, source: &Self) -> Option<ViewJob> {
+        self.set_rows(source.rows.clone());
+        let limits = std::mem::take(&mut self.char_limits);
+        self.char_limits = source
+            .col_order
+            .iter()
+            .filter_map(|&col| limits.get(col).copied())
+            .collect();
+        self.col_order.clone_from(&source.col_order);
+        self.sort = source.sort;
+        self.filters = Arc::clone(&source.filters);
+        self.state = QueryState::Done {
+            rows: self.rows.row_count(),
+        };
+        self.next_view_job()
+    }
+
     /// 보이는 열의 너비(보이는 순서)로 셀 글자 수를 다시 정한다. 바뀌었으면 `true`. 열 수가 다르면(표가
     /// 열 정의를 아직 다시 만들지 않음) 아무것도 하지 않는다.
     pub fn sync_widths(&mut self, widths: &[Pixels]) -> bool {
@@ -243,6 +283,7 @@ impl ResultTableDelegate {
         let limit = self.char_limits.remove(col_ix);
         self.char_limits.insert(to_ix, limit);
         self.col_moves += 1;
+        self.range.clear();
     }
 
     /// 보이는 `col_ix`열로 정렬을 시작하거나(`Ascending`, `Descending`) 풀고(`Default`) 보일 순서를 만들 작업을
@@ -272,9 +313,11 @@ impl ResultTableDelegate {
         &self.filters
     }
 
-    /// 지금 정렬·거르기로 보일 순서를 만들 작업. 둘 다 없으면 받은 순서로 바로 돌리고 `None`.
+    /// 지금 정렬·거르기로 보일 순서를 만들 작업. 둘 다 없으면 받은 순서로 바로 돌리고 `None`. 보이는 순서가
+    /// 바뀌므로 범위를 푼다.
     fn next_view_job(&mut self) -> Option<ViewJob> {
         self.view_generation += 1;
+        self.range.clear();
         if self.sort.is_none() && self.filters.is_empty() {
             self.view = RowView::Received;
             self.work = ViewWork::Idle;
@@ -293,10 +336,12 @@ impl ResultTableDelegate {
     }
 
     /// 작업이 만든 보일 순서를 넣는다. 그 뒤에 정렬·거르기를 바꿨으면(`generation`이 다르면) 버리고 `false`.
+    /// 작업이 도는 동안(앞 순서가 보임) 고른 범위는 보이는 행이 바뀌므로 푼다.
     fn finish_view(&mut self, generation: u64, order: Vec<u32>) -> bool {
         if self.work != (ViewWork::Pending { generation }) {
             return false;
         }
+        self.range.clear();
         self.view = if self.filters.is_empty() {
             RowView::Sorted(order.into())
         } else {
@@ -389,16 +434,19 @@ impl ResultTableDelegate {
         self.view.len(self.rows.row_count())
     }
 
-    /// 고른 것(보이는 번호)을 복사할 것. 값은 자르지 않은 전체 값이다. 행과 열은 칸을 탭 구분 규칙으로 감싸고,
-    /// 행은 보이는 열 순서, 열은 보이는 행 순서(정렬, 거르기)다. 끝에 줄 끝을 붙이지 않는다. 셀과 행은 바로
-    /// 글자를 만들고, 열은 행이 많을 수 있어 백그라운드에서 만들 작업을 돌려준다. 고른 것이 없거나 범위 밖이면
-    /// `None`.
+    /// 고른 것(보이는 번호)을 복사할 것. 값은 자르지 않은 전체 값이다. 행·열·범위는 칸을 탭 구분 규칙으로
+    /// 감싸고, 보이는 행 순서(정렬, 거르기)와 보이는 열 순서다. 끝에 줄 끝을 붙이지 않는다. 셀과 행은 바로 글자를
+    /// 만들고, 열과 범위는 행이 많을 수 있어 백그라운드에서 만들 작업을 돌려준다. 범위를 골랐으면(셀 선택) 범위를
+    /// 복사한다. 고른 것이 없거나 표 밖이면 `None`.
     fn copy_text(&self, selection: TableSelection, headers: bool) -> Option<CopyWork> {
         let table = TextTable::Tsv;
         let zone: &dyn UtcOffsetSource = &self.zone;
         let mut out = String::new();
         match selection {
             TableSelection::None => None,
+            TableSelection::Cell(..) if let Some(range) = self.range.range() => {
+                self.block_copy(range.rows(), range.cols(), headers, BlockKind::Range)
+            }
             TableSelection::Cell(row, col) => {
                 let value = self.value_at(row, col)?;
                 if headers {
@@ -421,17 +469,43 @@ impl ResultTableDelegate {
                 }
                 Some(CopyWork::Ready(out, Copied::Row))
             }
-            TableSelection::Column(col) => Some(CopyWork::Column(ColumnCopy {
-                rows: self.rows.clone(),
-                view: self.view.clone(),
-                col: *self.col_order.get(col)?,
-                name: if headers {
-                    Some(self.column_info(col)?.name.clone())
-                } else {
-                    None
-                },
-            })),
+            TableSelection::Column(col) => self.block_copy(
+                0..self.visible_rows(),
+                col..col + 1,
+                headers,
+                BlockKind::Column,
+            ),
         }
+    }
+
+    /// 보이는 `rows`행 × `cols`열을 백그라운드에서 복사할 작업. 열이 표 밖이면 `None`.
+    fn block_copy(
+        &self,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        headers: bool,
+        kind: BlockKind,
+    ) -> Option<CopyWork> {
+        let result_cols = cols
+            .clone()
+            .map(|col| self.col_order.get(col).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let names = if headers {
+            Some(
+                cols.map(|col| Some(self.column_info(col)?.name.clone()))
+                    .collect::<Option<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        Some(CopyWork::Block(BlockCopy {
+            rows: self.rows.clone(),
+            view: self.view.clone(),
+            shown: rows,
+            cols: result_cols,
+            names,
+            kind,
+        }))
     }
 
     /// 보이는 열 순서로 열 이름 줄을 쓴다(줄 끝은 붙이지 않는다).
@@ -521,6 +595,14 @@ impl ResultTableDelegate {
     fn cell_key(&self, row: usize, col: usize) -> Option<(usize, usize)> {
         let (row, col) = (self.received_row(row)?, *self.col_order.get(col)?);
         self.rows.cell(row, col).map(|_| (row, col))
+    }
+
+    /// 고른 범위의 크기(행, 열). 범위가 없으면 `None`.
+    #[cfg(test)]
+    pub fn range_size(&self) -> Option<(usize, usize)> {
+        self.range
+            .range()
+            .map(|range| (range.rows().len(), range.cols().len()))
     }
 
     /// 셀 값을 문자열로 바꾼 횟수.
@@ -620,45 +702,70 @@ impl ViewJob {
 enum CopyWork {
     /// 다 만든 글자(셀, 행).
     Ready(String, Copied),
-    /// 백그라운드에서 만들 열.
-    Column(ColumnCopy),
+    /// 백그라운드에서 만들 열이나 범위.
+    Block(BlockCopy),
 }
 
-/// 백그라운드에서 만들 열 복사. 받은 행과 보일 순서는 `Arc`로 나눠 가져 복사하지 않는다.
-struct ColumnCopy {
+/// 백그라운드에서 만드는 복사가 열인지 범위인지(알림 문구).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Column,
+    Range,
+}
+
+/// 백그라운드에서 만들 열·범위 복사. 받은 행과 보일 순서는 `Arc`로 나눠 가져 복사하지 않는다.
+struct BlockCopy {
     rows: ResultRows,
     view: RowView,
-    /// 결과 열 번호.
-    col: usize,
-    /// 머리글과 함께 복사하면 열 이름.
-    name: Option<Box<str>>,
+    /// 복사할 보이는 행.
+    shown: Range<usize>,
+    /// 복사할 결과 열 번호(보이는 순서).
+    cols: Vec<usize>,
+    /// 머리글과 함께 복사하면 열 이름(보이는 순서).
+    names: Option<Vec<Box<str>>>,
+    kind: BlockKind,
 }
 
-impl ColumnCopy {
-    /// 보이는 행 순서로 열 글자를 만든다. 만든 글자와 행 수를 돌려준다. 10만 행이면 UI 스레드를 100 ms 넘게
-    /// 멈추므로(23-10) 백그라운드에서 부른다.
-    fn text(&self) -> (String, usize) {
+impl BlockCopy {
+    /// 보이는 행·열 순서로 글자를 만든다. 만든 글자와 알림에 쓸 복사한 것을 돌려준다. 10만 행이면 UI 스레드를
+    /// 100 ms 넘게 멈추므로(23-10) 백그라운드에서 부른다.
+    fn text(&self) -> (String, Copied) {
         let table = TextTable::Tsv;
         let zone = pc_time_zone();
         let mut out = String::new();
-        if let Some(name) = &self.name {
-            write_name(&mut out, name, table);
+        if let Some(names) = &self.names {
+            for (ix, name) in names.iter().enumerate() {
+                if ix > 0 {
+                    out.push(table.separator());
+                }
+                write_name(&mut out, name, table);
+            }
         }
         let received = self.rows.row_count();
-        let shown = self.view.len(received);
-        for row in 0..shown {
-            if row > 0 || self.name.is_some() {
+        let shown = self.shown.start..self.shown.end.min(self.view.len(received));
+        for row in shown.clone() {
+            if row > shown.start || self.names.is_some() {
                 out.push_str(table.line_end());
             }
-            if let Some(value) = self
-                .view
-                .received(row, received)
-                .and_then(|row| self.rows.cell(row, self.col))
-            {
-                write_field(&mut out, value, table, &zone);
+            let received_row = self.view.received(row, received);
+            for (ix, &col) in self.cols.iter().enumerate() {
+                if ix > 0 {
+                    out.push(table.separator());
+                }
+                if let Some(value) = received_row.and_then(|row| self.rows.cell(row, col)) {
+                    write_field(&mut out, value, table, &zone);
+                }
             }
         }
-        (out, shown)
+        let rows = shown.len();
+        let copied = match self.kind {
+            BlockKind::Column => Copied::Column { rows },
+            BlockKind::Range => Copied::Range {
+                rows,
+                cols: self.cols.len(),
+            },
+        };
+        (out, copied)
     }
 }
 
@@ -729,10 +836,18 @@ impl TableDelegate for ResultTableDelegate {
         else {
             return Column::new(format!("col-{col_ix}"), "");
         };
+        // 정렬 아이콘은 표가 열 정의를 다시 만들 때(`refresh`) 여기서 읽는다. 정렬을 이어받은 고정 탭(#82)이 그
+        // 정렬을 보이도록 delegate의 정렬을 따른다.
+        let sort = match self.sort {
+            Some((sorted, SortDirection::Ascending)) if sorted == col => ColumnSort::Ascending,
+            Some((sorted, SortDirection::Descending)) if sorted == col => ColumnSort::Descending,
+            _ => ColumnSort::Default,
+        };
         Column::new(format!("col-{col}"), info.name.to_string())
             .width(px(column_width(info.kind)))
             .when(is_numeric(info.kind), Column::text_right)
             .sortable()
+            .sort(sort)
     }
 
     fn perform_sort(
@@ -791,7 +906,19 @@ impl TableDelegate for ResultTableDelegate {
         } else {
             text.into_any_element()
         };
-        cell
+        // 고른 범위의 셀은 칸을 채우는 덮개를 얹는다(셀 컨테이너가 `relative`다). 범위가 없으면 비교 하나다.
+        if self
+            .range
+            .range()
+            .is_some_and(|range| range.shades((row_ix, col_ix)))
+        {
+            div()
+                .child(cell)
+                .child(div().absolute().inset_0().bg(cx.theme().table_active))
+                .into_any_element()
+        } else {
+            cell
+        }
     }
 
     /// 정렬하거나 거른 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리고, 거른 채
@@ -843,9 +970,23 @@ struct ResultTab {
     _subscriptions: Vec<Subscription>,
 }
 
+/// 고정 탭(#82). 다시 실행해도, 연결을 바꿔도 남는다. `tab.label`은 탭 줄 이름(`고정 n: 글 머리`)이고,
+/// `tab.truncated`는 더 받을 행이 남은 결과를 받은 행까지 고정했는지다.
+struct PinnedTab {
+    tab: ResultTab,
+    /// 고정한 결과 탭의 이름. 고정을 풀어 번호가 바뀌면 이것으로 탭 줄 이름을 다시 만든다.
+    source_label: SharedString,
+    /// 고정한 때의 연결 이름.
+    connection: SharedString,
+    /// 결과 메모리 셈에 든 몫. 고정을 풀면(버리면) 뺀다.
+    _share: PinnedShare,
+}
+
 /// 보이는 결과 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShownTab {
+    /// `n`번째 고정 탭(#82).
+    Pinned(usize),
     /// `n`번째 앞 문장 탭.
     Earlier(usize),
     /// 마지막 문장의 결과.
@@ -858,6 +999,10 @@ pub struct ResultPanel {
     live: Entity<TableState<ResultTableDelegate>>,
     /// 앞 문장의 결과 탭. 새로 실행하면 버린다.
     earlier: Vec<ResultTab>,
+    /// 고정 탭(#82). 탭 줄 맨 앞에 있다. `고정 풀기`로 닫거나 결과 패널이 없어질 때 버린다.
+    pinned: Vec<PinnedTab>,
+    /// 지금 실행의 연결 이름. 고정 탭 안내에 남긴다.
+    run_connection: SharedString,
     shown: ShownTab,
     /// 탭 상한을 넘어 버린 앞 결과 수.
     dropped: usize,
@@ -896,7 +1041,20 @@ pub struct ResultPanel {
     filter_state: FilterBarState,
     /// 거르기 줄의 열 고르기를 채운 때의 표. 바뀌면 다시 채운다.
     filter_columns: Option<ColumnsKey>,
+    /// 서버에서 정렬할 때 감쌀 문장(#82). 마지막 실행의 마지막 문장이고, 서버에서 정렬한 결과면 원래 문장이다.
+    sort_base: Option<SortBase>,
+    /// 마지막 결과를 서버에서 정렬할 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시
+    /// 읽지 않으려고 둔다.
+    server_sortable: Option<(u64, bool)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 서버에서 정렬할 때 감쌀 문장(#82).
+struct SortBase {
+    statement: String,
+    dialect: SqlDialect,
+    /// 서버에서 정렬해 받은 결과면 그 안내(`서버에서 정렬했다(이름 내림차순)`).
+    notice: Option<String>,
 }
 
 /// 거르기 줄과, 줄이 더하라는 조건을 받는 구독.
@@ -1087,6 +1245,10 @@ const FIRST_ROW_KEY: &str = "cmd-up";
 const LAST_ROW_KEY: &str = "cmd-down";
 #[cfg(target_os = "macos")]
 const FILTER_KEY: &str = "cmd-f";
+#[cfg(target_os = "macos")]
+const EXTEND_FIRST_KEY: &str = "cmd-shift-up";
+#[cfg(target_os = "macos")]
+const EXTEND_LAST_KEY: &str = "cmd-shift-down";
 #[cfg(not(target_os = "macos"))]
 const RUN_KEY: &str = "ctrl-enter";
 #[cfg(not(target_os = "macos"))]
@@ -1097,10 +1259,15 @@ const FIRST_ROW_KEY: &str = "ctrl-home";
 const LAST_ROW_KEY: &str = "ctrl-end";
 #[cfg(not(target_os = "macos"))]
 const FILTER_KEY: &str = "ctrl-f";
+#[cfg(not(target_os = "macos"))]
+const EXTEND_FIRST_KEY: &str = "ctrl-shift-home";
+#[cfg(not(target_os = "macos"))]
+const EXTEND_LAST_KEY: &str = "ctrl-shift-end";
 
 /// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다. Alt+↑·Alt+↓는
 /// 값 패널이 열려 있을 때 앞뒤 행으로 옮긴다. Ctrl+Home·Ctrl+End는 같은 열의 첫·마지막 행으로 간다. End·Home은
-/// GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다). Ctrl+F는 거르기 줄을 연다.
+/// GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다). Ctrl+F는 거르기 줄을 연다. Shift+방향키와
+/// Ctrl+Shift+End·Home은 범위를 넓히고 줄인다(#82).
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(RUN_KEY, RunFromResults, Some(KEY_CONTEXT)),
@@ -1110,10 +1277,27 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(FIRST_ROW_KEY, FirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(LAST_ROW_KEY, LastRow, Some(KEY_CONTEXT)),
         KeyBinding::new(FILTER_KEY, OpenFilter, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendUp, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendDown, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-left", ExtendLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-right", ExtendRight, Some(KEY_CONTEXT)),
+        KeyBinding::new(EXTEND_FIRST_KEY, ExtendToFirstRow, Some(KEY_CONTEXT)),
+        KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
     ]);
 }
 
 impl EventEmitter<RunRequested> for ResultPanel {}
+
+impl EventEmitter<ServerSortRequested> for ResultPanel {}
+
+/// 서버에서 정렬해 받은 결과의 탭 안내(#82).
+fn server_sorted_text(column: &str, direction: SortDirection) -> String {
+    let order = match direction {
+        SortDirection::Ascending => "오름차순",
+        SortDirection::Descending => "내림차순",
+    };
+    format!("서버에서 정렬했다({column} {order})")
+}
 
 /// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1139,19 +1323,42 @@ fn new_table(
         sync_column_widths(&table, cx);
         cx.notify();
     });
-    // 셀 선택을 켜면 GPUI Kit은 셀 우클릭에 delegate의 메뉴를 부르지 않고 이벤트만 낸다. 그 셀을 고르고
-    // 메뉴를 직접 연다.
-    let right_click = cx.subscribe_in(
+    // 셀을 고르면 범위를 맞춘다(Shift면 넓힌다, #82). 행·열을 고르거나 선택을 풀면 범위도 푼다. 셀 선택을 켜면
+    // GPUI Kit은 셀 우클릭에 delegate의 메뉴를 부르지 않고 이벤트만 낸다. 범위 밖이면 그 셀을 고르고 메뉴를 직접
+    // 연다. 범위 안이면 범위를 두고 메뉴만 연다.
+    let events = cx.subscribe_in(
         &table,
         window,
-        |panel, table, event: &TableEvent, window, cx| {
-            if let TableEvent::RightClickedCell(row, col) = *event {
-                table.update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+        |panel, table, event: &TableEvent, window, cx| match *event {
+            TableEvent::SelectCell(row, col) => {
+                let shift = window.modifiers().shift;
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().range.select((row, col), shift);
+                    cx.notify();
+                });
+            }
+            TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => {
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().range.clear();
+                    cx.notify();
+                });
+            }
+            TableEvent::RightClickedCell(row, col) => {
+                let inside = table
+                    .read(cx)
+                    .delegate()
+                    .range
+                    .range()
+                    .is_some_and(|range| range.contains((row, col)));
+                if !inside {
+                    table.update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                }
                 panel.open_menu(window, cx);
             }
+            _ => {}
         },
     );
-    (table, vec![redraw, right_click])
+    (table, vec![redraw, events])
 }
 
 /// 표의 지금 열 너비로 셀 글자 수를 맞춘다. `ColumnWidthsChanged`는 마우스를 놓을 때만 오지만,
@@ -1190,6 +1397,8 @@ impl ResultPanel {
         Self {
             live,
             earlier: Vec::new(),
+            pinned: Vec::new(),
+            run_connection: SharedString::default(),
             shown: ShownTab::Live,
             dropped: 0,
             labels: Vec::new(),
@@ -1209,6 +1418,8 @@ impl ResultPanel {
             filter_bar: None,
             filter_state: FilterBarState::Closed,
             filter_columns: None,
+            sort_base: None,
+            server_sortable: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1224,8 +1435,8 @@ impl ResultPanel {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 copied_text(what).into()
             }
-            Some(CopyWork::Column(job)) => {
-                self.copy_column(job, cx);
+            Some(CopyWork::Block(job)) => {
+                self.copy_block(job, cx);
                 COPYING_TEXT.into()
             }
             None => NOTHING_TO_COPY_TEXT.into(),
@@ -1233,15 +1444,15 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 열 글자를 백그라운드에서 만들고 끝나면 클립보드에 넣는다. 앞서 시작한 열 복사는 버린다.
-    fn copy_column(&mut self, job: ColumnCopy, cx: &mut Context<Self>) {
+    /// 열·범위 글자를 백그라운드에서 만들고 끝나면 클립보드에 넣는다. 앞서 시작한 복사는 버린다.
+    fn copy_block(&mut self, job: BlockCopy, cx: &mut Context<Self>) {
         let text = cx.background_executor().spawn(async move { job.text() });
         self.copying = Some(cx.spawn(async move |panel, cx| {
-            let (text, rows) = text.await;
+            let (text, copied) = text.await;
             // 패널이 없어졌으면 할 일이 없다.
             let _ = panel.update(cx, |panel, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                panel.notice = Some(copied_text(Copied::Column { rows }).into());
+                panel.notice = Some(copied_text(copied).into());
                 panel.copying = None;
                 cx.notify();
             });
@@ -1358,7 +1569,7 @@ impl ResultPanel {
             cx.notify();
             return;
         }
-        let earlier_complete = self.shown_earlier().map(|tab| !tab.truncated);
+        let earlier_complete = self.shown_closed().map(|tab| !tab.truncated);
         let delegate = self.shown_table().read(cx).delegate();
         // 열린 결과(마지막 문장의 결과에 더 받을 행이 남음)면 그 실행과, 다음 묶음을 이미 요청했는지.
         let open = match delegate.state {
@@ -1688,14 +1899,37 @@ impl ResultPanel {
         statements: Vec<String>,
         session: SessionHandle,
         mode: FetchMode,
+        origin: RunOrigin,
         cx: &mut Context<Self>,
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
+        let dialect = session.dialect();
+        let server_sorted = matches!(origin, RunOrigin::ServerSort(_));
+        self.sort_base = match origin {
+            RunOrigin::Editor => statements.last().map(|statement| SortBase {
+                statement: statement.clone(),
+                dialect,
+                notice: None,
+            }),
+            RunOrigin::ServerSort(ServerSort { base, notice }) => Some(SortBase {
+                statement: base,
+                dialect,
+                notice: Some(notice),
+            }),
+        };
         self.labels = statements
             .iter()
             .enumerate()
-            .map(|(index, sql)| tab_label(index, sql).into())
+            .map(|(index, sql)| {
+                // 서버에서 정렬한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
+                // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다.
+                let sql = match &self.sort_base {
+                    Some(base) if server_sorted => base.statement.as_str(),
+                    _ => sql.as_str(),
+                };
+                tab_label(index, sql).into()
+            })
             .collect();
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -1736,6 +1970,8 @@ impl ResultPanel {
         self.shown = ShownTab::Live;
         self.notice = None;
         self.menu = None;
+        self.sort_base = None;
+        self.server_sortable = None;
     }
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
@@ -2071,31 +2307,148 @@ impl ResultPanel {
         !self.live.read(cx).delegate().rows.columns().is_empty()
     }
 
-    /// 탭 이름들. 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
+    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
     pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
         let live = self
             .live_has_columns(cx)
             .then(|| self.labels.last().cloned().unwrap_or_default());
-        self.earlier
+        self.pinned
             .iter()
-            .map(|tab| tab.label.clone())
+            .map(|pinned| pinned.tab.label.clone())
+            .chain(self.earlier.iter().map(|tab| tab.label.clone()))
             .chain(live)
             .collect()
     }
 
     /// 탭 줄에서 `ix`번째 탭을 골랐다.
     fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.shown = if ix < self.earlier.len() {
-            ShownTab::Earlier(ix)
+        let pinned = self.pinned.len();
+        self.shown = if ix < pinned {
+            ShownTab::Pinned(ix)
+        } else if ix - pinned < self.earlier.len() {
+            ShownTab::Earlier(ix - pinned)
         } else {
             ShownTab::Live
         };
         cx.notify();
     }
 
-    /// 보이는 탭의 앞 문장 탭. 마지막 문장의 결과를 보고 있으면 `None`.
-    fn shown_earlier(&self) -> Option<&ResultTab> {
+    /// 탭 줄에서 보이는 탭의 자리.
+    fn shown_index(&self) -> usize {
         match self.shown {
+            ShownTab::Pinned(ix) => ix,
+            ShownTab::Earlier(ix) => self.pinned.len() + ix,
+            ShownTab::Live => self.pinned.len() + self.earlier.len(),
+        }
+    }
+
+    /// 실행할 연결의 이름을 정한다. 고정 탭 안내에 남긴다(#82). 화면이 실행하기 전에 부른다.
+    pub fn set_run_connection(&mut self, name: SharedString) {
+        self.run_connection = name;
+    }
+
+    /// 보이는 결과를 고정할 수 있는지: 고정 탭이 아니고 열이 있다.
+    fn can_pin(&self, cx: &App) -> bool {
+        !matches!(self.shown, ShownTab::Pinned(_))
+            && !self
+                .shown_table()
+                .read(cx)
+                .delegate()
+                .rows
+                .columns()
+                .is_empty()
+    }
+
+    /// `고정`(#82): 보이는 결과(마지막 문장의 결과나 앞 문장 탭)를 고정 탭으로 남기고 그 탭을 보인다. 받은 행을
+    /// 나눠 갖고 열 순서와 정렬·거르기를 이어받는다. 더 받을 행이 남은 결과면 받은 행까지다. 고정 탭이
+    /// [`PINNED_TABS`]개이거나 고정 탭 합계가 메모리 상한을 넘으면 고정하지 않고 알린다.
+    fn pin_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_pin(cx) {
+            return;
+        }
+        if self.pinned.len() >= PINNED_TABS {
+            self.notice = Some(PIN_LIMIT_TEXT.into());
+            cx.notify();
+            return;
+        }
+        let source = self.shown_table().clone();
+        let (label, truncated) = match self.shown_closed() {
+            Some(tab) => (tab.label.clone(), tab.truncated),
+            None => (
+                self.labels.last().cloned().unwrap_or_default(),
+                !matches!(source.read(cx).delegate().state, QueryState::Done { .. }),
+            ),
+        };
+        let bytes = source.read(cx).delegate().rows.approx_bytes();
+        let Some(share) = ResultBudget::global(cx).pin(bytes) else {
+            self.notice = Some(PIN_MEMORY_TEXT.into());
+            cx.notify();
+            return;
+        };
+        let (table, subscriptions) = new_table(window, cx);
+        table.update(cx, |table, cx| {
+            let job = table.delegate_mut().pin_from(source.read(cx).delegate());
+            table.refresh(cx);
+            if let Some(job) = job {
+                table.delegate_mut().run_view_job(job, cx);
+            }
+        });
+        self.pinned.push(PinnedTab {
+            tab: ResultTab {
+                table,
+                label: pinned_label(self.pinned.len() + 1, &label).into(),
+                truncated,
+                _subscriptions: subscriptions,
+            },
+            source_label: label,
+            connection: self.run_connection.clone(),
+            _share: share,
+        });
+        self.shown = ShownTab::Pinned(self.pinned.len() - 1);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// `고정 풀기`(#82): 보이는 고정 탭을 닫고 마지막 문장의 결과를 보인다. 결과 메모리 셈에서 뺀다. 탭 번호가
+    /// 바뀌므로 떠 있는 저장 창은 내보내지 않는다.
+    fn unpin_shown(&mut self, cx: &mut Context<Self>) {
+        let ShownTab::Pinned(ix) = self.shown else {
+            return;
+        };
+        if ix < self.pinned.len() {
+            self.pinned.remove(ix);
+        }
+        for (ix, pinned) in self.pinned.iter_mut().enumerate() {
+            pinned.tab.label = pinned_label(ix + 1, &pinned.source_label).into();
+        }
+        self.shown = ShownTab::Live;
+        self.generation += 1;
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// 상태 줄의 `고정`·`고정 풀기` 단추(#82). 고정 탭을 보이면 `고정 풀기`, 고정할 수 있으면 `고정`이다.
+    fn pin_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if matches!(self.shown, ShownTab::Pinned(_)) {
+            return Some(
+                Button::new("unpin-tab")
+                    .label("고정 풀기")
+                    .tooltip("이 고정 탭을 닫는다")
+                    .on_click(cx.listener(|this, _, _, cx| this.unpin_shown(cx))),
+            );
+        }
+        self.can_pin(cx).then(|| {
+            Button::new("pin-tab")
+                .label("고정")
+                .tooltip("이 결과를 다시 실행해도 남는 탭으로 남긴다")
+                .on_click(cx.listener(|this, _, window, cx| this.pin_shown(window, cx)))
+        })
+    }
+
+    /// 보이는 닫힌 탭(고정 탭, 앞 문장 탭). 마지막 문장의 결과를 보고 있으면 `None`.
+    fn shown_closed(&self) -> Option<&ResultTab> {
+        match self.shown {
+            ShownTab::Pinned(ix) => self.pinned.get(ix).map(|pinned| &pinned.tab),
             ShownTab::Earlier(ix) => self.earlier.get(ix),
             ShownTab::Live => None,
         }
@@ -2103,7 +2456,7 @@ impl ResultPanel {
 
     /// 보이는 탭의 표.
     pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
-        self.shown_earlier().map_or(&self.live, |tab| &tab.table)
+        self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
 
     #[cfg(test)]
@@ -2182,11 +2535,88 @@ impl ResultPanel {
         status
     }
 
-    /// 탭 안내(`tab-status`) 글자: 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
+    /// 보이는 마지막 결과를 정렬했고 그 문장을 감싸 서버에서 정렬할 수 있으면 `true`(#82). 실행 중이면 `false`다.
+    /// 문장은 결과마다 한 번만 읽는다.
+    fn can_server_sort(&mut self, cx: &App) -> bool {
+        if self.shown != ShownTab::Live {
+            return false;
+        }
+        let delegate = self.live.read(cx).delegate();
+        if delegate.sort.is_none() || delegate.state.is_busy() {
+            return false;
+        }
+        let generation = delegate.rows_generation;
+        if let Some((seen, sortable)) = self.server_sortable
+            && seen == generation
+        {
+            return sortable;
+        }
+        // 열 번호와 방향은 감쌀 수 있는지에 상관없다(MySQL 이름 겹침은 열 전체를 본다).
+        let sortable = self.sort_base.as_ref().is_some_and(|base| {
+            let columns = delegate.rows.columns();
+            server_sort_sql(
+                &base.statement,
+                base.dialect,
+                columns,
+                0,
+                SortDirection::Ascending,
+            )
+            .is_some()
+        });
+        self.server_sortable = Some((generation, sortable));
+        sortable
+    }
+
+    /// 탭 안내 옆의 `서버에서 정렬` 단추(#82). 보이는 마지막 결과를 감싸 정렬할 수 있을 때만 있다.
+    fn server_sort_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
+        self.can_server_sort(cx).then(|| {
+            Button::new("server-sort")
+                .label("서버에서 정렬")
+                .tooltip("문장을 감싸 DB가 모든 행을 이 정렬로 다시 보낸다")
+                .on_click(cx.listener(|this, _, _, cx| this.server_sort(cx)))
+        })
+    }
+
+    /// `서버에서 정렬`(#82): 마지막 결과의 정렬(결과 열, 방향)로 원래 문장을 감싸 다시 실행해 달라고 한다. 실행 전
+    /// 확인은 화면이 에디터 실행과 같게 한다.
+    fn server_sort(&mut self, cx: &mut Context<Self>) {
+        let request = {
+            let delegate = self.live.read(cx).delegate();
+            let (Some((col, direction)), Some(base)) = (delegate.sort, self.sort_base.as_ref())
+            else {
+                return;
+            };
+            let columns = delegate.rows.columns();
+            let Some(sql) = server_sort_sql(&base.statement, base.dialect, columns, col, direction)
+            else {
+                return;
+            };
+            let name = columns.get(col).map_or("", |column| &*column.name);
+            ServerSortRequested {
+                sql,
+                sort: ServerSort {
+                    base: base.statement.clone(),
+                    notice: server_sorted_text(name, direction),
+                },
+            }
+        };
+        cx.emit(request);
+    }
+
+    /// 탭 안내(`tab-status`) 글자: 고정 탭의 연결과 행 수, 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
     fn tab_status_text(&self, cx: &App) -> Option<String> {
         let shown = self.shown_table().read(cx).delegate();
         let mut parts: Vec<String> = Vec::new();
-        if let Some(tab) = self.shown_earlier() {
+        if let ShownTab::Pinned(ix) = self.shown
+            && let Some(pinned) = self.pinned.get(ix)
+        {
+            parts.push(pinned_tab_text(
+                &pinned.connection,
+                shown.rows.row_count(),
+                shown.rows.columns().len(),
+                pinned.tab.truncated,
+            ));
+        } else if let Some(tab) = self.shown_closed() {
             parts.push(earlier_tab_text(
                 shown.rows.row_count(),
                 shown.rows.columns().len(),
@@ -2194,6 +2624,10 @@ impl ResultPanel {
             ));
         } else if shown.sorted_partially() {
             parts.push(partial_sort_text(shown.rows.row_count()));
+        } else if shown.sort.is_none()
+            && let Some(notice) = self.sort_base.as_ref().and_then(|base| base.notice.clone())
+        {
+            parts.push(notice);
         }
         parts.extend(shown.filter_status());
         // 보이는 표가 정렬·거르기 중이면 알린다. 그동안은 앞 행 순서가 보인다.
@@ -2535,6 +2969,26 @@ impl ResultPanel {
         });
     }
 
+    /// Shift+방향키, Ctrl+Shift+End·Home: 범위의 지금 셀을 옮긴다(#82). 셀을 고르지 않았으면 그대로다. 고르면
+    /// GPUI Kit이 그 셀로 스크롤하므로, 마지막 행까지 넓히면 표 끝이 보여 더 받을 행을 받는다.
+    fn extend_range(&mut self, step: RangeStep, cx: &mut Context<Self>) {
+        self.shown_table().clone().update(cx, |table, cx| {
+            let TableSelection::Cell(row, col) = table.selection() else {
+                return;
+            };
+            let delegate = table.delegate();
+            let Some((to_row, to_col)) = step.apply(
+                (row, col),
+                delegate.visible_rows(),
+                delegate.col_order.len(),
+            ) else {
+                return;
+            };
+            table.delegate_mut().range.extend_from((row, col));
+            table.set_selected_cell(to_row, to_col, cx);
+        });
+    }
+
     /// 레코드 보기에서 보이는 `col`열 줄을 눌렀다: 고른 행의 그 셀을 고르고 `값` 탭을 보인다.
     fn pick_column(&mut self, col: usize, cx: &mut Context<Self>) {
         self.shown_table().clone().update(cx, |table, cx| {
@@ -2593,6 +3047,22 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
             this.filter_by_cell(CellMatch::Except, window, cx);
         }))
         .on_action(cx.listener(|this, _: &ClearFilters, _, cx| this.clear_filters(cx)))
+        .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend_range(RangeStep::Up, cx)))
+        .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
+            this.extend_range(RangeStep::Down, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
+            this.extend_range(RangeStep::Left, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
+            this.extend_range(RangeStep::Right, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExtendToFirstRow, _, cx| {
+            this.extend_range(RangeStep::FirstRow, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExtendToLastRow, _, cx| {
+            this.extend_range(RangeStep::LastRow, cx);
+        }))
 }
 
 impl Render for ResultPanel {
@@ -2610,13 +3080,14 @@ impl Render for ResultPanel {
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let status = self.status_text(cx);
         let tab_status = self.tab_status_text(cx);
+        let server_sort = self.server_sort_button(cx);
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
         let labels = self.tab_labels(cx);
-        let selected = match self.shown {
-            ShownTab::Earlier(ix) => ix,
-            ShownTab::Live => self.earlier.len(),
-        };
+        let selected = self.shown_index();
+        // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다.
+        let tab_bar = labels.len() > 1 || !self.pinned.is_empty();
+        let pin = self.pin_button(cx);
         with_actions(v_flex().size_full().key_context(KEY_CONTEXT), cx)
             .child(
                 h_flex()
@@ -2637,6 +3108,8 @@ impl Render for ResultPanel {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
+                    .children(server_sort)
+                    .children(pin)
                     .when_some(self.notice.clone(), |this, text| {
                         this.child(
                             Label::new(text)
@@ -2670,7 +3143,7 @@ impl Render for ResultPanel {
                     }),
             )
             // 결과가 하나면 탭 줄을 그리지 않는다. 문장 하나를 실행하는 흔한 경우의 화면과 비용이 같다.
-            .when(labels.len() > 1, |this| {
+            .when(tab_bar, |this| {
                 this.child(
                     TabBar::new("result-tabs")
                         .selected_index(selected)
@@ -2702,6 +3175,7 @@ mod tests {
 
     use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width};
     use crate::fake_result::{fake_chunk, fake_columns};
+    use crate::query_state::Copied;
 
     const MEMO: usize = 15;
 
@@ -2984,13 +3458,76 @@ mod tests {
         delegate.apply_sort(0, ColumnSort::Descending);
         delegate.apply_filters(vec![id_filter(FilterOp::LessOrEqual, "3")]);
 
-        let Some(super::CopyWork::Column(copy)) =
+        let Some(super::CopyWork::Block(copy)) =
             delegate.copy_text(TableSelection::Column(0), true)
         else {
             panic!("열 복사는 백그라운드 작업이다");
         };
 
-        assert_eq!(copy.text(), ("id\n3\n2\n1".to_owned(), 3));
+        assert_eq!(
+            copy.text(),
+            ("id\n3\n2\n1".to_owned(), Copied::Column { rows: 3 })
+        );
+    }
+
+    #[test]
+    fn range_copy_follows_visible_rows_and_columns() {
+        const EMAIL: usize = 3;
+        let mut delegate = loaded_delegate();
+        delegate.apply_filters(vec![id_filter(FilterOp::LessOrEqual, "6")]);
+        delegate.apply_sort(0, ColumnSort::Descending);
+        delegate.reorder_column(EMAIL, 0);
+        delegate.range.select((3, 1), false);
+        delegate.range.select((1, 0), true);
+
+        let Some(super::CopyWork::Block(copy)) =
+            delegate.copy_text(TableSelection::Cell(1, 0), true)
+        else {
+            panic!("범위 복사는 백그라운드 작업이다");
+        };
+
+        assert_eq!(
+            copy.text(),
+            (
+                "email\tid\nuser5@example.com\t5\nuser4@example.com\t4\nuser3@example.com\t3"
+                    .to_owned(),
+                Copied::Range { rows: 3, cols: 2 }
+            )
+        );
+    }
+
+    #[test]
+    fn view_change_and_column_move_clear_range() {
+        let mut delegate = loaded_delegate();
+        delegate.range.select((0, 0), false);
+        delegate.range.select((2, 1), true);
+        delegate.apply_sort(0, ColumnSort::Descending);
+        assert_eq!(delegate.range_size(), None, "정렬");
+
+        delegate.range.select((2, 1), true);
+        assert_eq!(delegate.range_size(), None, "붙잡은 셀도 푼다");
+        delegate.range.select((4, 2), true);
+        assert_eq!(delegate.range_size(), Some((3, 2)));
+        delegate.reorder_column(0, 1);
+        assert_eq!(delegate.range_size(), None, "열 옮기기");
+
+        delegate.range.select((0, 0), false);
+        delegate.range.select((1, 1), true);
+        delegate.set_rows(ResultRows::new(fake_columns()));
+        assert_eq!(delegate.range_size(), None, "새 결과");
+    }
+
+    #[test]
+    fn range_chosen_while_sorting_clears_when_order_lands() {
+        let mut delegate = loaded_delegate();
+        let job = delegate.begin_sort(0, ColumnSort::Descending).unwrap();
+        // 정렬이 도는 동안은 앞 순서가 보이고 범위를 고를 수 있다.
+        delegate.range.select((0, 0), false);
+        delegate.range.select((2, 1), true);
+        assert_eq!(delegate.range_size(), Some((3, 2)));
+
+        assert!(delegate.finish_view(job.generation, job.order()));
+        assert_eq!(delegate.range_size(), None);
     }
 
     #[test]
