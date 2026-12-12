@@ -321,6 +321,9 @@ pub struct MainView {
     prompt: Option<Entity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
+    /// 닫은 탭의 결과에서 아직 쓰는 중일 수 있는 CSV `.part`들. 탭이 없어도 끝까지 쓰지만, 그 전에 창을 닫으면
+    /// 지운다(23-1). 다 쓴 것은 이미 이름이 바뀌어 지울 것이 없다.
+    left_parts: Vec<PathBuf>,
     /// 마지막으로 정한 창 제목. 탭이 바뀌어 제목이 달라질 때만 창에 다시 넣는다.
     title: String,
     /// 측정 모드에서 연결되면 실행할 쿼리.
@@ -420,6 +423,7 @@ impl MainView {
             dialog_form: None,
             prompt: None,
             closing: false,
+            left_parts: Vec::new(),
             title,
             probe_query,
             startup_probe: probes.startup,
@@ -981,7 +985,7 @@ impl MainView {
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
             // `.part`를 모두 지운다(23-1).
-            self.each_results(cx, |panel, _| panel.discard_all_exports());
+            self.discard_all_exports(cx);
             return true;
         }
         // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않는다(22-5, 50-13).
@@ -1071,11 +1075,9 @@ impl MainView {
             .into_iter()
             .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
             .collect();
-        if waits.is_empty() {
-            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
-            // `.part`를 모두 지운다(23-1).
-            self.each_results(cx, |panel, _| panel.discard_all_exports());
-        }
+        // 서버 쪽 실행이 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
+        // `.part`를 모두 지운다(23-1). 결과 패널의 것은 아래 `show_closing`이 지운다.
+        self.discard_left_parts();
         self.each_results(cx, ResultPanel::show_closing);
         // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
@@ -1088,6 +1090,19 @@ impl MainView {
             cx.update(|window, _| window.remove_window()).ok();
         })
         .detach();
+    }
+
+    /// 창이 닫힌다. 모든 탭과 닫은 탭에서 쓰는 중인 CSV `.part`를 쓰는 작업을 기다리지 않고 지운다(23-1).
+    fn discard_all_exports(&mut self, cx: &mut Context<Self>) {
+        self.each_results(cx, |panel, _| panel.discard_all_exports());
+        self.discard_left_parts();
+    }
+
+    /// 닫은 탭에서 쓰는 중이던 CSV `.part`를 지운다. 다 쓴 것은 이름이 바뀌어 지울 것이 없다.
+    fn discard_left_parts(&mut self) {
+        for part in self.left_parts.drain(..) {
+            let _ = std::fs::remove_file(part);
+        }
     }
 
     /// 파일 동작을 받을 수 있는지. 되살리기가 끝나기 전과 창을 닫는 중에는 받지 않는다.
@@ -1219,10 +1234,11 @@ impl MainView {
     /// 규칙으로 닫는다(#63).
     fn close_tab_now(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(results) = self.results_of(tab, cx) {
-            results.update(cx, |results, cx| {
+            let left = results.update(cx, |results, cx| {
                 results.close_open(cx);
-                results.discard_export();
+                results.discard_export(cx)
             });
+            self.left_parts.extend(left);
         }
         self.workspace
             .update(cx, |workspace, cx| workspace.close_tab(tab, window, cx));
@@ -6317,6 +6333,130 @@ mod tests {
 
         assert!(!has_part(&path));
         // 붙잡아 둔 실행을 풀어 세션이 끝나게 한다.
+        state.release.notify_one();
+    }
+
+    /// 결과를 끝까지 받아 파일을 끝내기 전의 틈까지 간다(`fake held rows 2000`, 첫 1,000행을 썼다).
+    fn export_until_finishing(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+        path: &Path,
+    ) {
+        run_sql(cx, handle, view, sql);
+        export_to(cx, handle, path);
+        wait_state(cx, view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, view);
+        assert!(has_part(path));
+    }
+
+    /// 파일만 끝내던 앞 결과의 내보내기가 끝났다고 알릴 때까지 돌린다.
+    fn wait_finished_export(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice")
+                .is_some_and(|notice| notice.contains("앞 결과를 CSV로"))
+        });
+        shown(cx, handle, "result-notice")
+    }
+
+    /// 파일을 끝내는 중에 읽기 전용을 푸는 문장을 막아도 그 파일은 끝까지 쓰고 알린다(36-1, #67 최종 검토
+    /// 4번). 전에는 이어 받는 내보내기처럼 그만둬 다 받은 파일을 지웠다.
+    #[gpui_kit::test]
+    fn read_only_block_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "select fake held rows 2000", &path);
+
+        type_and_run(
+            cx,
+            handle,
+            &view,
+            "SELECT current_setting('transaction_read_only')",
+        );
+        assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        state.release.notify_one();
+
+        assert_eq!(
+            wait_finished_export(cx, handle).as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 파일을 끝내는 중에 실행할 문장이 없어도 그 파일이 끝나면 알린다(#67 최종 검토 4번).
+    #[gpui_kit::test]
+    fn nothing_to_run_while_export_finishes_tells_when_done(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+
+        type_and_run(cx, handle, &view, "-- x");
+        assert_eq!(query_state(cx, &view), QueryState::NothingToRun);
+        state.release.notify_one();
+
+        assert_eq!(
+            wait_finished_export(cx, handle).as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+    }
+
+    /// 지금 탭을 묻지 않고 닫는다. 실행기를 돌리지 않는다(쓰는 작업이 파일을 끝내기 전의 틈).
+    fn close_active_tab_now(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let tab = view.workspace.read(cx).active_key();
+                view.close_tab_now(tab, window, cx);
+            });
+        })
+        .unwrap();
+    }
+
+    /// 파일을 끝내는 중에 그 탭을 닫아도 파일은 끝까지 쓴다(#67 최종 검토 5번). 전에는 탭을 닫으며 다 받은
+    /// 파일의 `.part`를 지웠다.
+    #[gpui_kit::test]
+    fn closing_tab_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        press(cx, handle, "ctrl-t");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+
+        close_active_tab_now(cx, handle, &view);
+        state.release.notify_one();
+        cx.run_until_parked();
+
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 파일을 끝내는 중에 그 탭을 닫고, 끝나기 전에 창을 닫으면 그 `.part`를 남기지 않는다(23-1, #67 최종
+    /// 검토 5번). 탭이 없어도 화면이 경로를 들고 있다.
+    #[gpui_kit::test]
+    fn closing_window_after_closing_tab_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        press(cx, handle, "ctrl-t");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+        close_active_tab_now(cx, handle, &view);
+        assert!(has_part(&path));
+
+        request_close(cx, handle);
+
+        assert!(!has_part(&path));
         state.release.notify_one();
     }
 

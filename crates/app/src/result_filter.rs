@@ -1,7 +1,7 @@
 //! 결과 거르기 줄(#67): 열·조건을 고르고 값을 넣어 조건을 더한다. 줄은 고른 것만 들고, 건 조건은 결과 패널이
 //! 보이는 탭의 표에 든다(칩도 결과 패널이 그린다). 줄 뷰는 처음 열 때 만든다.
 
-use dadb_core::{ColumnKind, FilterOp, RowFilter};
+use dadb_core::{ColumnKind, FilterError, FilterOp, RowFilter};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -16,6 +16,10 @@ use gpui_kit::{
 
 /// 값 칸의 접근성 이름. 한글 입력 확인(`check_ime.ps1`)이 이 이름으로 칸을 찾는다.
 pub const VALUE_LABEL: &str = "거르기 값";
+/// 열 고르기의 접근성 이름.
+pub const COLUMN_LABEL: &str = "거르기 열";
+/// 조건 고르기의 접근성 이름.
+pub const OP_LABEL: &str = "거르기 조건";
 
 /// 칩에 보일 넣은 값의 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 const CHIP_OPERAND_MAX_CHARS: usize = 30;
@@ -36,7 +40,7 @@ pub struct ColumnChoice {
 }
 
 /// 열 고르기의 한 항목. 이름이 같은 열이 있어도 결과 열 번호로 가린다.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnItem {
     pub name: SharedString,
     pub choice: ColumnChoice,
@@ -76,8 +80,8 @@ type OpSelect = SelectState<SearchableVec<OpItem>>;
 /// 거르기 줄.
 pub struct FilterBar {
     column: Entity<ColumnSelect>,
-    /// 열 고르기 항목(보이는 열 순서). 같은 목록이면 다시 채우지 않는다.
-    choices: Vec<ColumnChoice>,
+    /// 열 고르기 항목(보이는 열 순서). 이름까지 같은 목록이면 다시 채우지 않는다.
+    columns: Vec<ColumnItem>,
     op: Entity<OpSelect>,
     value: Entity<InputState>,
     /// 조건을 만들지 못한 까닭.
@@ -123,7 +127,7 @@ impl FilterBar {
         ];
         Self {
             column,
-            choices: Vec::new(),
+            columns: Vec::new(),
             op,
             value,
             error: None,
@@ -138,15 +142,15 @@ impl FilterBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let choices: Vec<ColumnChoice> = items.iter().map(|item| item.choice).collect();
-        if choices == self.choices {
+        // 열 번호와 종류가 같아도 이름이 바뀌었으면(다른 쿼리) 다시 채운다.
+        if items == self.columns {
             return;
         }
         let kept = self.picked_column(cx);
         let pick = kept
-            .filter(|kept| choices.contains(kept))
-            .or_else(|| choices.first().copied());
-        self.choices = choices;
+            .filter(|kept| items.iter().any(|item| item.choice == *kept))
+            .or_else(|| items.first().map(|item| item.choice));
+        self.columns.clone_from(&items);
         self.column.update(cx, |select, cx| {
             select.set_items(SearchableVec::new(items), window, cx);
             match pick {
@@ -158,7 +162,12 @@ impl FilterBar {
 
     /// 결과 열 `col`을 고른다. 열 고르기에 없으면 그대로 둔다.
     pub fn pick_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(&choice) = self.choices.iter().find(|choice| choice.col == col) {
+        if let Some(choice) = self
+            .columns
+            .iter()
+            .map(|item| item.choice)
+            .find(|choice| choice.col == col)
+        {
             self.column.update(cx, |select, cx| {
                 select.set_selected_value(&choice, window, cx);
             });
@@ -218,7 +227,13 @@ impl FilterBar {
         };
         let op = self.picked_op(cx);
         let operand = self.value.read(cx).value();
-        match RowFilter::new(choice.col, op, &operand, choice.kind) {
+        // 줄에서 값을 비운 채 더하면 실수로 본다. 빈 글자로 거르기는 빈 셀의 우클릭 메뉴로 한다.
+        let made = if op.needs_operand() && operand.is_empty() {
+            Err(FilterError::Empty)
+        } else {
+            RowFilter::new(choice.col, op, &operand, choice.kind)
+        };
+        match made {
             Ok(filter) => {
                 self.error = None;
                 self.value
@@ -238,8 +253,16 @@ impl Render for FilterBar {
             .id("filter-bar")
             .gap_2()
             .items_center()
-            .child(div().w(px(160.)).child(Select::new(&self.column)))
-            .child(div().w(px(110.)).child(Select::new(&self.op)))
+            .child(
+                div()
+                    .w(px(160.))
+                    .child(Select::new(&self.column).accessibility_label(COLUMN_LABEL)),
+            )
+            .child(
+                div()
+                    .w(px(110.))
+                    .child(Select::new(&self.op).accessibility_label(OP_LABEL)),
+            )
             .child(
                 div().w(px(200.)).child(
                     Input::new(&self.value)
@@ -262,17 +285,18 @@ impl Render for FilterBar {
     }
 }
 
-/// 칩 글자: `이름 조건 값`. 수 열이 아니면 값을 따옴표로 감싼다. 줄바꿈 같은 제어 글자는 빈칸으로 바꾸고, 긴 값은
-/// 자른다.
+/// 칩 글자: `이름 조건 값`. 수 열이 아니거나 값이 빈 글자면 값을 따옴표로 감싼다. 줄바꿈 같은 제어 글자는
+/// 빈칸으로 바꾸고, 긴 값은 자른다.
 pub fn chip_text(name: &str, filter: &RowFilter, kind: ColumnKind) -> String {
     let mut text = format!("{name} {}", filter.op().label());
     if !filter.op().needs_operand() {
         return text;
     }
-    let quote = !matches!(
-        kind,
-        ColumnKind::Int | ColumnKind::Float | ColumnKind::Decimal
-    );
+    let quote = filter.operand().is_empty()
+        || !matches!(
+            kind,
+            ColumnKind::Int | ColumnKind::Float | ColumnKind::Decimal
+        );
     text.push(' ');
     if quote {
         text.push('"');
@@ -319,5 +343,9 @@ mod tests {
 
         let line = RowFilter::new(0, FilterOp::Equal, "a\nb", ColumnKind::Text).unwrap();
         assert_eq!(chip_text("메모", &line, ColumnKind::Text), "메모 = \"a b\"");
+
+        // 빈 글자는 수 열이어도 따옴표로 보인다(값이 없어 보이지 않게).
+        let empty = RowFilter::new(0, FilterOp::NotEqual, "", ColumnKind::Int).unwrap();
+        assert_eq!(chip_text("id", &empty, ColumnKind::Int), "id ≠ \"\"");
     }
 }

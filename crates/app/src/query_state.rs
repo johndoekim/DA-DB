@@ -135,14 +135,17 @@ pub fn copied_text(copied: Copied) -> String {
 }
 
 /// 닫힌 결과(끝까지 받았거나 더 받을 수 없는 결과, 앞 문장 탭)를 내보낸 뒤의 알림 문구. `complete`이면
-/// 결과를 끝까지 받았다.
+/// 결과를 끝까지 받았다. `rows`는 파일에 쓴 행 수다.
 pub fn closed_export_text(rows: usize, complete: bool, filter: FileFilter) -> String {
-    let text = if complete {
-        format!("CSV로 {}행을 내보냈다", with_commas(rows))
-    } else {
-        format!("받은 {}행만 CSV로 내보냈다", with_commas(rows))
-    };
-    filter.append_note(text)
+    let rows = with_commas(rows);
+    match (complete, filter) {
+        (true, filter) => filter.append_note(format!("CSV로 {rows}행을 내보냈다")),
+        (false, FileFilter::All) => format!("받은 {rows}행만 CSV로 내보냈다"),
+        // "받은 N행만"이라 하면 N을 받은 행 수로 읽는다.
+        (false, FileFilter::Matching) => {
+            format!("받은 행 중 거르기에 맞는 {rows}행만 CSV로 내보냈다")
+        }
+    }
 }
 
 /// 다시 실행하거나 연결을 바꾼 뒤에 앞 결과의 내보내기가 파일을 끝냈을 때의 알림 문구(36-1). 결과를 끝까지
@@ -280,12 +283,25 @@ pub const FILTERING_TEXT: &str = "거르는 중…";
 /// 열 복사 글자를 만드는 동안의 알림 문구.
 pub const COPYING_TEXT: &str = "열을 복사하는 중…";
 
-/// 거른 결과의 안내 문구. `shown`은 맞는 행, `received`는 받은 행 수다. `more`이면 더 받을 행이 남은 결과라,
-/// 거르는 동안 이어 받지 않는다고 알린다.
-pub fn filtered_text(shown: usize, received: usize, more: bool) -> String {
-    if more {
+/// 더 받을 행이 남은 결과를 이어 받지 않게 막는 것. 둘 다 풀어야 이어 받는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchHeld {
+    /// 거르기만 했다.
+    Filter,
+    /// 정렬도 했다.
+    SortAndFilter,
+}
+
+/// 거른 결과의 안내 문구. `shown`은 맞는 행, `received`는 받은 행 수다. `held`가 있으면 더 받을 행이 남은
+/// 결과라, 거르는(정렬하는) 동안 이어 받지 않는다고 알린다.
+pub fn filtered_text(shown: usize, received: usize, held: Option<FetchHeld>) -> String {
+    if let Some(held) = held {
+        let what = match held {
+            FetchHeld::Filter => "거르기를",
+            FetchHeld::SortAndFilter => "정렬과 거르기를",
+        };
         format!(
-            "받은 {}행 중 {}행이 맞는다. 거르기를 풀면 이어 받는다",
+            "받은 {}행 중 {}행이 맞는다. {what} 풀면 이어 받는다",
             with_commas(received),
             with_commas(shown)
         )
@@ -1905,6 +1921,10 @@ mod export_tests {
         assert_eq!(
             closed_export_text(1_000, false, FileFilter::All),
             "받은 1,000행만 CSV로 내보냈다"
+        );
+        assert_eq!(
+            closed_export_text(40, false, FileFilter::Matching),
+            "받은 행 중 거르기에 맞는 40행만 CSV로 내보냈다"
         );
         assert_eq!(
             export_failed_text("디스크가 가득 찼다"),

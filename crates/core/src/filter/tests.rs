@@ -192,11 +192,28 @@ fn new_rejects_missing_or_wrong_operand() {
     // 같다·포함은 수 열에도 아무 글자나 받는다(SQLite는 수 열에 글자를 담기도 한다).
     assert!(RowFilter::new(0, FilterOp::Equal, "없음", ColumnKind::Int).is_ok());
     assert!(RowFilter::new(0, FilterOp::Greater, "열", ColumnKind::Text).is_ok());
+    assert_eq!(
+        RowFilter::new(0, FilterOp::Less, "", ColumnKind::Text),
+        Err(FilterError::Empty)
+    );
     // NULL 조건은 값이 없어도 되고, 넣었어도 버린다.
     let null = RowFilter::new(3, FilterOp::IsNull, "무시", ColumnKind::Int).unwrap();
     assert_eq!(null.operand(), "");
     assert_eq!(null.col(), 3);
     assert_eq!(null.op(), FilterOp::IsNull);
+}
+
+#[test]
+fn equal_compares_with_empty_text() {
+    let empty = text("");
+    let filled = text("a");
+    assert!(passes(&empty, FilterOp::Equal, ""));
+    assert!(!passes(&filled, FilterOp::Equal, ""));
+    assert!(passes(&filled, FilterOp::NotEqual, ""));
+    assert!(!passes(&empty, FilterOp::NotEqual, ""));
+    // NULL은 빈 글자가 아니다.
+    assert!(!passes(&Value::Null, FilterOp::Equal, ""));
+    assert!(!passes(&Value::Null, FilterOp::NotEqual, ""));
 }
 
 fn rows(values: &[(i64, Option<&str>)]) -> ResultRows {

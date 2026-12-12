@@ -16,7 +16,7 @@ use super::{
 };
 use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
-use crate::result_filter::{FilterBar, VALUE_LABEL};
+use crate::result_filter::{COLUMN_LABEL, ColumnChoice, ColumnItem, FilterBar, VALUE_LABEL};
 use crate::result_panel::{ClearFilters, ExcludeValue, FilterByValue};
 
 /// 가짜 결과(`fake rows`)의 `id` 열. 값은 행 번호 + 1이다.
@@ -129,11 +129,11 @@ fn filtering_open_result_stops_fetching_until_cleared(cx: &mut TestAppContext) {
         Some("받은 1,000행 중 900행이 맞는다. 거르기를 풀면 이어 받는다")
     );
 
-    // 정렬도 했으면 정렬 안내 없이 거르기 안내만 보인다.
+    // 정렬도 했으면 정렬 안내 없이 거르기 안내 하나로 둘 다 풀어야 한다고 알린다.
     click_sort(cx, handle, ID);
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("받은 1,000행 중 900행이 맞는다. 거르기를 풀면 이어 받는다")
+        Some("받은 1,000행 중 900행이 맞는다. 정렬과 거르기를 풀면 이어 받는다")
     );
     assert_eq!(live_cell(cx, &view, 0, ID).as_deref(), Some("1000"));
 
@@ -236,6 +236,33 @@ fn column_copy_shows_progress_until_done(cx: &mut TestAppContext) {
     assert_eq!(
         clipboard(cx).as_deref(),
         Some("1\n2\n3\n4\n5\n6\n7\n8\n9\n10")
+    );
+}
+
+/// 열 복사가 끝나기 전에 셀을 복사하면 늦게 끝난 열 복사가 셀 복사를 덮지 않는다(최종 검토 3번).
+#[gpui_kit::test]
+fn cell_copy_drops_pending_column_copy(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+    select_shown(cx, handle, &view, |table, cx| {
+        table.set_selected_col(ID, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-c", cx);
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+
+    select_shown(cx, handle, &view, |table, cx| {
+        table.set_selected_cell(1, ID, cx);
+    });
+    press(cx, handle, "ctrl-c");
+    cx.run_until_parked();
+
+    assert_eq!(clipboard(cx).as_deref(), Some("2"));
+    assert_eq!(
+        shown(cx, handle, "result-notice").as_deref(),
+        Some("셀을 복사했다")
     );
 }
 
@@ -591,6 +618,38 @@ fn number_column_rejects_text(cx: &mut TestAppContext) {
     })
     .expect("창이 열려 있다");
     assert!(!exists(cx, handle, "filter-error"));
+}
+
+/// 열 번호와 종류가 같아도 이름이 바뀌면(다른 쿼리) 열 고르기를 다시 채운다(최종 검토 2번).
+#[gpui_kit::test]
+fn filter_bar_follows_renamed_columns(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+    select_shown(cx, handle, &view, |_, _| {});
+    press(cx, handle, "ctrl-f");
+    let bar = filter_bar(cx, &view);
+    let choice = ColumnChoice {
+        col: ID,
+        kind: ColumnKind::Int,
+    };
+
+    let picked = ["a", "b"].map(|name| {
+        cx.update_window(handle, |_, window, cx| {
+            let items = vec![ColumnItem {
+                name: name.into(),
+                choice,
+            }];
+            bar.update(cx, |bar, cx| bar.set_columns(items, window, cx));
+            window.render_frame(cx);
+            window
+                .find_by_label(COLUMN_LABEL)
+                .value()
+                .map(str::to_owned)
+        })
+        .expect("창이 열려 있다")
+    });
+
+    assert_eq!(picked, [Some("a".to_owned()), Some("b".to_owned())]);
 }
 
 #[gpui_kit::test]

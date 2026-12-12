@@ -121,8 +121,9 @@ impl RowFilter {
     ///
     /// # Errors
     ///
-    /// 값이 필요한 조건에 `operand`가 비었으면 [`FilterError::Empty`]. 수 열(`Int`, `Float`, `Decimal`)을 크기로
-    /// 견주는데(`<` 등) `operand`가 십진수가 아니면 [`FilterError::NotNumber`].
+    /// 값이 필요한 조건에 `operand`가 비었으면 [`FilterError::Empty`]. 다만 `=`·`≠`는 빈 글자와 견준다(빈 글자
+    /// 셀로 거를 수 있다). 수 열(`Int`, `Float`, `Decimal`)을 크기로 견주는데(`<` 등) `operand`가 십진수가
+    /// 아니면 [`FilterError::NotNumber`].
     pub fn new(
         col: usize,
         op: FilterOp,
@@ -138,7 +139,7 @@ impl RowFilter {
                 number: None,
             });
         }
-        if operand.is_empty() {
+        if operand.is_empty() && !matches!(op, FilterOp::Equal | FilterOp::NotEqual) {
             return Err(FilterError::Empty);
         }
         let trimmed = operand.trim();

@@ -37,10 +37,10 @@ use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, defaul
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, Progress, QUEUED_TEXT,
-    QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
-    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
-    filtered_text, finished_export_text, partial_sort_text, tab_label,
+    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, Progress,
+    QUEUED_TEXT, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT,
+    closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
+    export_failed_text, filtered_text, finished_export_text, partial_sort_text, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -375,11 +375,12 @@ impl ResultTableDelegate {
     /// 걸렀으면 탭 안내 문구(받은 행 중 맞는 행). 거르는 작업이 처음 끝나기 전에는 `None`.
     fn filter_status(&self) -> Option<String> {
         (!self.filters.is_empty() && self.view.is_filtered()).then(|| {
-            filtered_text(
-                self.visible_rows(),
-                self.rows.row_count(),
-                self.more_to_fetch(),
-            )
+            let held = self.more_to_fetch().then_some(if self.sort.is_some() {
+                FetchHeld::SortAndFilter
+            } else {
+                FetchHeld::Filter
+            });
+            filtered_text(self.visible_rows(), self.rows.row_count(), held)
         })
     }
 
@@ -1214,6 +1215,8 @@ impl ResultPanel {
 
     /// 보이는 탭에서 고른 것을 클립보드에 복사하고 알림을 남긴다. 글자는 들고 있지 않는다.
     fn copy(&mut self, headers: bool, cx: &mut Context<Self>) {
+        // 앞서 시작한 열 복사가 늦게 끝나 이번 복사를 덮지 않게 버린다.
+        self.copying = None;
         let table = self.shown_table().read(cx);
         let work = table.delegate().copy_text(table.selection(), headers);
         self.notice = Some(match work {
@@ -1557,7 +1560,10 @@ impl ResultPanel {
         }
         let file = self.finishing.remove(ix).file;
         let text = match message {
-            FromWriter::Done { rows, .. } => finished_export_text(rows, file),
+            FromWriter::Done { path, rows } => {
+                self.export_dir = path.parent().map(Path::to_owned);
+                finished_export_text(rows, file)
+            }
             FromWriter::Failed(reason) => export_failed_text(&reason),
             FromWriter::Wrote { .. } => return,
         };
@@ -1575,15 +1581,37 @@ impl ResultPanel {
         Some(export.id)
     }
 
+    /// 결과를 끝까지 받아 파일만 끝내던 내보내기를 지금 결과에서 떼어 끝까지 쓰게 둔다. 끝나면 알린다(36-1).
+    /// 지금 결과를 바꾸거나 버리기 전에 부른다. 떼지 않으면 그만두는 쪽([`Self::abort_export`])이 다 받은
+    /// 파일을 지운다.
+    fn detach_finishing_export(&mut self, cx: &App) {
+        if !matches!(
+            self.live.read(cx).delegate().state,
+            QueryState::ExportFinishing { .. }
+        ) {
+            return;
+        }
+        if let Some(export) = self.export.take() {
+            self.finishing.push(FinishingExport {
+                id: export.id,
+                file: export.file,
+            });
+        }
+    }
+
     /// 탭을 닫는다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 작업을 기다리지 않고 그 `.part`를 바로 지운다.
-    /// 닫힌 결과를 쓰는 작업은 받아 둔 행만 쓰므로 탭이 없어도 끝까지 쓴다.
-    pub fn discard_export(&mut self) {
+    /// 닫힌 결과를 쓰는 작업과 파일만 끝내던 내보내기는 받아 둔 행만 쓰므로 탭이 없어도 끝까지 쓴다. 그
+    /// `.part` 경로를 돌려준다. 끝나기 전에 창을 닫으면 화면이 지운다(23-1).
+    pub fn discard_export(&mut self, cx: &App) -> Vec<PathBuf> {
+        self.detach_finishing_export(cx);
         if let Some(id) = self.abort_export()
             && let Some(ix) = self.parts.iter().position(|&(part_id, _)| part_id == id)
         {
             let (_, part) = self.parts.swap_remove(ix);
             let _ = std::fs::remove_file(part);
         }
+        self.finishing.clear();
+        self.parts.drain(..).map(|(_, part)| part).collect()
     }
 
     /// 창이 닫힌다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 중인 모든 `.part`(닫힌 결과, 끝내는 중인 것
@@ -1699,20 +1727,8 @@ impl ResultPanel {
     ///
     /// 결과를 끝까지 받아 파일만 끝내던 내보내기는 그만두지 않는다. 끝나면 알린다(36-1).
     fn forget_previous(&mut self, cx: &App) {
-        let finishing = matches!(
-            self.live.read(cx).delegate().state,
-            QueryState::ExportFinishing { .. }
-        );
-        match self.export.take() {
-            Some(export) if finishing => self.finishing.push(FinishingExport {
-                id: export.id,
-                file: export.file,
-            }),
-            Some(export) => {
-                let _ = export.to.send(ToWriter::Abort);
-            }
-            None => {}
-        }
+        self.detach_finishing_export(cx);
+        self.abort_export();
         self.copying = None;
         self.generation += 1;
         self.earlier.clear();
@@ -1870,6 +1886,8 @@ impl ResultPanel {
     /// 커서나 선택 영역에 실행할 문장이 없었다. 보낸 것이 없으므로, 실행 중인 실행이 있으면 그대로 둔다
     /// (그 실행을 취소하려면 실행 중인 쓰기 확인을 거쳐야 한다).
     pub fn show_nothing_to_run(&mut self, cx: &mut Context<Self>) {
+        // 파일만 끝내던 내보내기는 상태가 바뀌어도 끝까지 쓰고 알린다.
+        self.detach_finishing_export(cx);
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             if delegate.state.active_run().is_none() {
@@ -1896,6 +1914,7 @@ impl ResultPanel {
 
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
+        self.detach_finishing_export(cx);
         self.live.update(cx, |table, cx| {
             table.delegate_mut().state = QueryState::NotConnected;
             cx.notify();
@@ -1905,6 +1924,7 @@ impl ResultPanel {
     /// 읽기 전용 연결에서 읽기 전용을 푸는 문장을 보내지 않았다. 새로 실행하려 한 것이므로 이전 실행을 `run`처럼
     /// 먼저 끝낸다. 상태만 바꾸면 그 실행을 더는 취소할 수 없다.
     pub fn show_read_only_blocked(&mut self, cx: &mut Context<Self>) {
+        self.detach_finishing_export(cx);
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.stop_active_run();
@@ -2927,6 +2947,35 @@ mod tests {
         assert!(delegate.filters().is_empty());
         assert_eq!(delegate.visible_rows(), 4);
         assert_eq!(delegate.filter_status(), None);
+    }
+
+    #[test]
+    fn empty_text_cell_filters_by_empty_text() {
+        let columns: std::sync::Arc<[dadb_core::ColumnInfo]> =
+            std::sync::Arc::from([dadb_core::ColumnInfo::new("memo", "text", ColumnKind::Text)]);
+        let mut rows = ResultRows::new(columns);
+        let values = ["", "a", ""].map(|text| dadb_core::Value::Text(text.into()));
+        rows.push_chunk(dadb_core::ResultChunk::new(1, values.to_vec()).unwrap())
+            .unwrap();
+        let mut delegate = ResultTableDelegate::new();
+        delegate.set_rows(rows);
+
+        let same = delegate
+            .cell_filter(0, 0, super::CellMatch::Same)
+            .unwrap()
+            .unwrap();
+        assert_eq!((same.op(), same.operand()), (FilterOp::Equal, ""));
+        delegate.apply_filters(vec![same]);
+        assert_eq!(delegate.visible_rows(), 2);
+
+        delegate.apply_filters(Vec::new());
+        let except = delegate
+            .cell_filter(0, 0, super::CellMatch::Except)
+            .unwrap()
+            .unwrap();
+        delegate.apply_filters(vec![except]);
+        assert_eq!(delegate.visible_rows(), 1);
+        assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("a"));
     }
 
     #[test]
