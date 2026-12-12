@@ -119,6 +119,35 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
     }
 }
 
+/// 고정 탭(#82) 상한.
+pub const PINNED_TABS: usize = 5;
+/// 고정 탭이 상한만큼 있어 고정하지 않았을 때의 알림.
+pub const PIN_LIMIT_TEXT: &str = "고정 탭은 5개까지다. 다른 고정 탭을 풀고 고정한다";
+/// 고정 탭 합계가 메모리 상한을 넘어 고정하지 않았을 때의 알림.
+pub const PIN_MEMORY_TEXT: &str =
+    "고정한 결과가 합계 256 MiB를 넘어 고정하지 않았다. 다른 고정 탭을 풀고 고정한다";
+
+/// `n`번째 고정 탭의 이름. 결과 탭 이름(`문장 번호: 글 머리`)의 문장 번호를 `고정 n`으로 바꾼다.
+pub fn pinned_label(n: usize, label: &str) -> String {
+    let head = label.split_once(": ").map_or(label, |(_, head)| head);
+    format!("고정 {n}: {head}")
+}
+
+/// 고정 탭의 탭 안내. 고정한 때의 연결 이름과 행·열 수. `partial`이면 더 받을 행이 남은 결과를 받은 행까지 고정했다.
+pub fn pinned_tab_text(connection: &str, rows: usize, columns: usize, partial: bool) -> String {
+    let rows = with_commas(rows);
+    let size = if partial {
+        format!("받은 {rows}행만 · {columns}열")
+    } else {
+        format!("{rows}행 × {columns}열")
+    };
+    if connection.is_empty() {
+        format!("고정한 결과 · {size}")
+    } else {
+        format!("고정한 결과({connection}) · {size}")
+    }
+}
+
 /// 복사한 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Copied {
@@ -1628,7 +1657,7 @@ mod tests {
 
 #[cfg(test)]
 mod tab_tests {
-    use super::{dropped_text, earlier_tab_text, tab_label};
+    use super::{dropped_text, earlier_tab_text, pinned_label, pinned_tab_text, tab_label};
 
     #[test]
     fn tab_label_collapses_whitespace_and_cuts_at_graphemes() {
@@ -1666,6 +1695,21 @@ mod tab_tests {
             earlier_tab_text(1_000, 20, true),
             "처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열"
         );
+    }
+
+    #[test]
+    fn pinned_texts_name_tab_connection_and_rows() {
+        assert_eq!(pinned_label(2, "3: SELECT 1"), "고정 2: SELECT 1");
+        assert_eq!(pinned_label(1, "a: b: c"), "고정 1: b: c");
+        assert_eq!(
+            pinned_tab_text("운영 PG", 1_500, 3, false),
+            "고정한 결과(운영 PG) · 1,500행 × 3열"
+        );
+        assert_eq!(
+            pinned_tab_text("운영 PG", 1_000, 3, true),
+            "고정한 결과(운영 PG) · 받은 1,000행만 · 3열"
+        );
+        assert_eq!(pinned_tab_text("", 1, 1, false), "고정한 결과 · 1행 × 1열");
     }
 
     #[test]

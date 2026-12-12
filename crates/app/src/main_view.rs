@@ -1448,7 +1448,9 @@ impl MainView {
             let ended = self.history.start(key, info, &statements);
             self.record_history(ended);
         }
+        let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
+            connection = live.label.name.clone().into();
             live.last_run = Some(LastRun {
                 run,
                 tab,
@@ -1460,6 +1462,7 @@ impl MainView {
             });
         }
         results.update(cx, |results, cx| {
+            results.set_run_connection(connection);
             results.run(run, statements, handle, mode, origin, cx);
         });
     }
@@ -3210,6 +3213,7 @@ mod tests {
     mod history;
     mod multi;
     mod object_panel;
+    mod pinned;
     mod range;
     mod server_sort;
     mod ssh;

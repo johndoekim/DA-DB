@@ -224,6 +224,12 @@ impl ResultRows {
         self.row_count
     }
 
+    /// 받은 묶음의 대략 크기(바이트) 합계([`ResultChunk::approx_bytes`]). 결과 하나를 통째로 셀 때 쓴다(고정 탭).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.approx_bytes()).sum()
+    }
+
     /// `row`행 `col`열의 값. 범위 밖이면 `None`.
     #[must_use]
     pub fn cell(&self, row: usize, col: usize) -> Option<&Value> {
@@ -339,6 +345,21 @@ mod tests {
 
         let nested = Value::Composite(vec![Value::Text("abc".into()), Value::Int(2)].into());
         assert_eq!(nested.approx_bytes(), slot + (slot + 3) + slot);
+    }
+
+    /// 결과 크기는 붙인 묶음 크기의 합이다.
+    #[test]
+    fn rows_approx_bytes_sums_chunks() {
+        let mut rows = ResultRows::new(two_columns());
+        assert_eq!(rows.approx_bytes(), 0);
+        let first = ResultChunk::new(2, ints([1, 2, 3, 4])).unwrap();
+        let second = ResultChunk::new(2, vec![Value::Int(5), Value::Text("abc".into())]).unwrap();
+        let expected = first.approx_bytes() + second.approx_bytes();
+
+        rows.push_chunk(first).unwrap();
+        rows.push_chunk(second).unwrap();
+
+        assert_eq!(rows.approx_bytes(), expected);
     }
 
     fn two_columns() -> Arc<[ColumnInfo]> {

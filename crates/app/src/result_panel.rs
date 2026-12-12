@@ -41,12 +41,14 @@ use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, Progress,
-    QUEUED_TEXT, QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT,
-    closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
-    export_failed_text, filtered_text, finished_export_text, partial_sort_text, tab_label,
+    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT,
+    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState,
+    RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
+    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
+    filtered_text, finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
+    tab_label,
 };
-use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
+use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
@@ -235,6 +237,25 @@ impl ResultTableDelegate {
         self.rows_to_file = false;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
+    }
+
+    /// 고정 탭(#82): `source`의 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열 순서와 정렬·거르기를
+    /// 이어받는다. 닫힌 결과로 두어 더 받지 않는다. 보일 순서를 만들 작업을 돌려준다(정렬도 거르기도 없으면 `None`).
+    fn pin_from(&mut self, source: &Self) -> Option<ViewJob> {
+        self.set_rows(source.rows.clone());
+        let limits = std::mem::take(&mut self.char_limits);
+        self.char_limits = source
+            .col_order
+            .iter()
+            .filter_map(|&col| limits.get(col).copied())
+            .collect();
+        self.col_order.clone_from(&source.col_order);
+        self.sort = source.sort;
+        self.filters = Arc::clone(&source.filters);
+        self.state = QueryState::Done {
+            rows: self.rows.row_count(),
+        };
+        self.next_view_job()
     }
 
     /// 보이는 열의 너비(보이는 순서)로 셀 글자 수를 다시 정한다. 바뀌었으면 `true`. 열 수가 다르면(표가
@@ -813,10 +834,18 @@ impl TableDelegate for ResultTableDelegate {
         else {
             return Column::new(format!("col-{col_ix}"), "");
         };
+        // 정렬 아이콘은 표가 열 정의를 다시 만들 때(`refresh`) 여기서 읽는다. 정렬을 이어받은 고정 탭(#82)이 그
+        // 정렬을 보이도록 delegate의 정렬을 따른다.
+        let sort = match self.sort {
+            Some((sorted, SortDirection::Ascending)) if sorted == col => ColumnSort::Ascending,
+            Some((sorted, SortDirection::Descending)) if sorted == col => ColumnSort::Descending,
+            _ => ColumnSort::Default,
+        };
         Column::new(format!("col-{col}"), info.name.to_string())
             .width(px(column_width(info.kind)))
             .when(is_numeric(info.kind), Column::text_right)
             .sortable()
+            .sort(sort)
     }
 
     fn perform_sort(
@@ -939,9 +968,23 @@ struct ResultTab {
     _subscriptions: Vec<Subscription>,
 }
 
+/// 고정 탭(#82). 다시 실행해도, 연결을 바꿔도 남는다. `tab.label`은 탭 줄 이름(`고정 n: 글 머리`)이고,
+/// `tab.truncated`는 더 받을 행이 남은 결과를 받은 행까지 고정했는지다.
+struct PinnedTab {
+    tab: ResultTab,
+    /// 고정한 결과 탭의 이름. 고정을 풀어 번호가 바뀌면 이것으로 탭 줄 이름을 다시 만든다.
+    source_label: SharedString,
+    /// 고정한 때의 연결 이름.
+    connection: SharedString,
+    /// 결과 메모리 셈에 든 몫. 고정을 풀면(버리면) 뺀다.
+    _share: PinnedShare,
+}
+
 /// 보이는 결과 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShownTab {
+    /// `n`번째 고정 탭(#82).
+    Pinned(usize),
     /// `n`번째 앞 문장 탭.
     Earlier(usize),
     /// 마지막 문장의 결과.
@@ -954,6 +997,10 @@ pub struct ResultPanel {
     live: Entity<TableState<ResultTableDelegate>>,
     /// 앞 문장의 결과 탭. 새로 실행하면 버린다.
     earlier: Vec<ResultTab>,
+    /// 고정 탭(#82). 탭 줄 맨 앞에 있다. `고정 풀기`로 닫거나 결과 패널이 없어질 때 버린다.
+    pinned: Vec<PinnedTab>,
+    /// 지금 실행의 연결 이름. 고정 탭 안내에 남긴다.
+    run_connection: SharedString,
     shown: ShownTab,
     /// 탭 상한을 넘어 버린 앞 결과 수.
     dropped: usize,
@@ -1348,6 +1395,8 @@ impl ResultPanel {
         Self {
             live,
             earlier: Vec::new(),
+            pinned: Vec::new(),
+            run_connection: SharedString::default(),
             shown: ShownTab::Live,
             dropped: 0,
             labels: Vec::new(),
@@ -1518,7 +1567,7 @@ impl ResultPanel {
             cx.notify();
             return;
         }
-        let earlier_complete = self.shown_earlier().map(|tab| !tab.truncated);
+        let earlier_complete = self.shown_closed().map(|tab| !tab.truncated);
         let delegate = self.shown_table().read(cx).delegate();
         // 열린 결과(마지막 문장의 결과에 더 받을 행이 남음)면 그 실행과, 다음 묶음을 이미 요청했는지.
         let open = match delegate.state {
@@ -2247,31 +2296,148 @@ impl ResultPanel {
         !self.live.read(cx).delegate().rows.columns().is_empty()
     }
 
-    /// 탭 이름들. 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
+    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
     pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
         let live = self
             .live_has_columns(cx)
             .then(|| self.labels.last().cloned().unwrap_or_default());
-        self.earlier
+        self.pinned
             .iter()
-            .map(|tab| tab.label.clone())
+            .map(|pinned| pinned.tab.label.clone())
+            .chain(self.earlier.iter().map(|tab| tab.label.clone()))
             .chain(live)
             .collect()
     }
 
     /// 탭 줄에서 `ix`번째 탭을 골랐다.
     fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.shown = if ix < self.earlier.len() {
-            ShownTab::Earlier(ix)
+        let pinned = self.pinned.len();
+        self.shown = if ix < pinned {
+            ShownTab::Pinned(ix)
+        } else if ix - pinned < self.earlier.len() {
+            ShownTab::Earlier(ix - pinned)
         } else {
             ShownTab::Live
         };
         cx.notify();
     }
 
-    /// 보이는 탭의 앞 문장 탭. 마지막 문장의 결과를 보고 있으면 `None`.
-    fn shown_earlier(&self) -> Option<&ResultTab> {
+    /// 탭 줄에서 보이는 탭의 자리.
+    fn shown_index(&self) -> usize {
         match self.shown {
+            ShownTab::Pinned(ix) => ix,
+            ShownTab::Earlier(ix) => self.pinned.len() + ix,
+            ShownTab::Live => self.pinned.len() + self.earlier.len(),
+        }
+    }
+
+    /// 실행할 연결의 이름을 정한다. 고정 탭 안내에 남긴다(#82). 화면이 실행하기 전에 부른다.
+    pub fn set_run_connection(&mut self, name: SharedString) {
+        self.run_connection = name;
+    }
+
+    /// 보이는 결과를 고정할 수 있는지: 고정 탭이 아니고 열이 있다.
+    fn can_pin(&self, cx: &App) -> bool {
+        !matches!(self.shown, ShownTab::Pinned(_))
+            && !self
+                .shown_table()
+                .read(cx)
+                .delegate()
+                .rows
+                .columns()
+                .is_empty()
+    }
+
+    /// `고정`(#82): 보이는 결과(마지막 문장의 결과나 앞 문장 탭)를 고정 탭으로 남기고 그 탭을 보인다. 받은 행을
+    /// 나눠 갖고 열 순서와 정렬·거르기를 이어받는다. 더 받을 행이 남은 결과면 받은 행까지다. 고정 탭이
+    /// [`PINNED_TABS`]개이거나 고정 탭 합계가 메모리 상한을 넘으면 고정하지 않고 알린다.
+    fn pin_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_pin(cx) {
+            return;
+        }
+        if self.pinned.len() >= PINNED_TABS {
+            self.notice = Some(PIN_LIMIT_TEXT.into());
+            cx.notify();
+            return;
+        }
+        let source = self.shown_table().clone();
+        let (label, truncated) = match self.shown_closed() {
+            Some(tab) => (tab.label.clone(), tab.truncated),
+            None => (
+                self.labels.last().cloned().unwrap_or_default(),
+                !matches!(source.read(cx).delegate().state, QueryState::Done { .. }),
+            ),
+        };
+        let bytes = source.read(cx).delegate().rows.approx_bytes();
+        let Some(share) = ResultBudget::global(cx).pin(bytes) else {
+            self.notice = Some(PIN_MEMORY_TEXT.into());
+            cx.notify();
+            return;
+        };
+        let (table, subscriptions) = new_table(window, cx);
+        table.update(cx, |table, cx| {
+            let job = table.delegate_mut().pin_from(source.read(cx).delegate());
+            table.refresh(cx);
+            if let Some(job) = job {
+                table.delegate_mut().run_view_job(job, cx);
+            }
+        });
+        self.pinned.push(PinnedTab {
+            tab: ResultTab {
+                table,
+                label: pinned_label(self.pinned.len() + 1, &label).into(),
+                truncated,
+                _subscriptions: subscriptions,
+            },
+            source_label: label,
+            connection: self.run_connection.clone(),
+            _share: share,
+        });
+        self.shown = ShownTab::Pinned(self.pinned.len() - 1);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// `고정 풀기`(#82): 보이는 고정 탭을 닫고 마지막 문장의 결과를 보인다. 결과 메모리 셈에서 뺀다. 탭 번호가
+    /// 바뀌므로 떠 있는 저장 창은 내보내지 않는다.
+    fn unpin_shown(&mut self, cx: &mut Context<Self>) {
+        let ShownTab::Pinned(ix) = self.shown else {
+            return;
+        };
+        if ix < self.pinned.len() {
+            self.pinned.remove(ix);
+        }
+        for (ix, pinned) in self.pinned.iter_mut().enumerate() {
+            pinned.tab.label = pinned_label(ix + 1, &pinned.source_label).into();
+        }
+        self.shown = ShownTab::Live;
+        self.generation += 1;
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// 상태 줄의 `고정`·`고정 풀기` 단추(#82). 고정 탭을 보이면 `고정 풀기`, 고정할 수 있으면 `고정`이다.
+    fn pin_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if matches!(self.shown, ShownTab::Pinned(_)) {
+            return Some(
+                Button::new("unpin-tab")
+                    .label("고정 풀기")
+                    .tooltip("이 고정 탭을 닫는다")
+                    .on_click(cx.listener(|this, _, _, cx| this.unpin_shown(cx))),
+            );
+        }
+        self.can_pin(cx).then(|| {
+            Button::new("pin-tab")
+                .label("고정")
+                .tooltip("이 결과를 다시 실행해도 남는 탭으로 남긴다")
+                .on_click(cx.listener(|this, _, window, cx| this.pin_shown(window, cx)))
+        })
+    }
+
+    /// 보이는 닫힌 탭(고정 탭, 앞 문장 탭). 마지막 문장의 결과를 보고 있으면 `None`.
+    fn shown_closed(&self) -> Option<&ResultTab> {
+        match self.shown {
+            ShownTab::Pinned(ix) => self.pinned.get(ix).map(|pinned| &pinned.tab),
             ShownTab::Earlier(ix) => self.earlier.get(ix),
             ShownTab::Live => None,
         }
@@ -2279,7 +2445,7 @@ impl ResultPanel {
 
     /// 보이는 탭의 표.
     pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
-        self.shown_earlier().map_or(&self.live, |tab| &tab.table)
+        self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
 
     #[cfg(test)]
@@ -2426,11 +2592,20 @@ impl ResultPanel {
         cx.emit(request);
     }
 
-    /// 탭 안내(`tab-status`) 글자: 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
+    /// 탭 안내(`tab-status`) 글자: 고정 탭의 연결과 행 수, 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
     fn tab_status_text(&self, cx: &App) -> Option<String> {
         let shown = self.shown_table().read(cx).delegate();
         let mut parts: Vec<String> = Vec::new();
-        if let Some(tab) = self.shown_earlier() {
+        if let ShownTab::Pinned(ix) = self.shown
+            && let Some(pinned) = self.pinned.get(ix)
+        {
+            parts.push(pinned_tab_text(
+                &pinned.connection,
+                shown.rows.row_count(),
+                shown.rows.columns().len(),
+                pinned.tab.truncated,
+            ));
+        } else if let Some(tab) = self.shown_closed() {
             parts.push(earlier_tab_text(
                 shown.rows.row_count(),
                 shown.rows.columns().len(),
@@ -2898,10 +3073,10 @@ impl Render for ResultPanel {
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
         let labels = self.tab_labels(cx);
-        let selected = match self.shown {
-            ShownTab::Earlier(ix) => ix,
-            ShownTab::Live => self.earlier.len(),
-        };
+        let selected = self.shown_index();
+        // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다.
+        let tab_bar = labels.len() > 1 || !self.pinned.is_empty();
+        let pin = self.pin_button(cx);
         with_actions(v_flex().size_full().key_context(KEY_CONTEXT), cx)
             .child(
                 h_flex()
@@ -2923,6 +3098,7 @@ impl Render for ResultPanel {
                         )
                     })
                     .children(server_sort)
+                    .children(pin)
                     .when_some(self.notice.clone(), |this, text| {
                         this.child(
                             Label::new(text)
@@ -2956,7 +3132,7 @@ impl Render for ResultPanel {
                     }),
             )
             // 결과가 하나면 탭 줄을 그리지 않는다. 문장 하나를 실행하는 흔한 경우의 화면과 비용이 같다.
-            .when(labels.len() > 1, |this| {
+            .when(tab_bar, |this| {
                 this.child(
                     TabBar::new("result-tabs")
                         .selected_index(selected)
