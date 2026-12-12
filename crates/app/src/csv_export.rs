@@ -19,6 +19,8 @@ use dadb_core::{
 use gpui_kit::BackgroundExecutor;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::row_view::RowView;
+
 use crate::local_zone::pc_time_zone;
 
 /// 쓰는 중인 CSV 파일. 버리면(끝내지 않고) `.part`를 지운다.
@@ -126,8 +128,7 @@ impl CsvFile {
         Ok(())
     }
 
-    /// 받아 둔 행을 쓴다. `order`는 보이는 행 → 받은 행 번호(정렬)이고, 없거나 짧으면 나머지는 받은 순서다.
-    /// 쓴 행 수를 돌려준다.
+    /// 받아 둔 행 가운데 보이는 행을 보이는 순서로 쓴다(`view`, 표와 같은 갈래). 쓴 행 수를 돌려준다.
     ///
     /// # Errors
     ///
@@ -135,16 +136,15 @@ impl CsvFile {
     pub fn write_rows(
         &mut self,
         rows: &ResultRows,
-        order: Option<&[u32]>,
+        view: &RowView,
         cols: &[usize],
         zone: &dyn UtcOffsetSource,
     ) -> io::Result<usize> {
-        let total = rows.row_count();
+        let received = rows.row_count();
+        let total = view.len(received);
         for shown in 0..total {
-            let row = order
-                .and_then(|order| order.get(shown))
-                .map_or(shown, |&row| row as usize);
-            self.write_values(|col| rows.cell(row, col), cols, zone)?;
+            let row = view.received(shown, received);
+            self.write_values(|col| rows.cell(row?, col), cols, zone)?;
         }
         Ok(total)
     }
@@ -218,11 +218,8 @@ fn closed() -> io::Error {
 
 /// 쓰는 작업에 보내는 명령.
 pub enum ToWriter {
-    /// 받아 둔 행. `order`는 보이는 순서다(이어 받을 때는 `None`).
-    Rows {
-        rows: ResultRows,
-        order: Option<Vec<u32>>,
-    },
+    /// 받아 둔 행. `view`는 보일 행과 순서다(이어 받을 때는 받은 순서).
+    Rows { rows: ResultRows, view: RowView },
     /// 이어 받은 묶음.
     Chunk(ResultChunk),
     /// 다 보냈다. 파일을 끝낸다.
@@ -270,9 +267,7 @@ pub fn start(
             let mut written = 0;
             while let Some(command) = commands.recv().await {
                 let wrote = match command {
-                    ToWriter::Rows { rows, order } => {
-                        file.write_rows(&rows, order.as_deref(), &cols, &zone)
-                    }
+                    ToWriter::Rows { rows, view } => file.write_rows(&rows, &view, &cols, &zone),
                     ToWriter::Chunk(chunk) => file.write_chunk(&chunk, &cols, &zone),
                     ToWriter::Finish => {
                         return send(match file.finish() {
@@ -310,6 +305,7 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::{CsvFile, FromWriter, ToWriter, check_target, default_file_name, part_path, start};
+    use crate::row_view::RowView;
 
     fn columns() -> Arc<[ColumnInfo]> {
         Arc::from([
@@ -360,7 +356,12 @@ mod tests {
         let mut file = CsvFile::create(&path).unwrap();
         file.write_header(&columns(), &[0, 1]).unwrap();
         let written = file
-            .write_rows(&rows(&[(1, "x,y")]), None, &[0, 1], &FixedOffset::UTC)
+            .write_rows(
+                &rows(&[(1, "x,y")]),
+                &RowView::Received,
+                &[0, 1],
+                &FixedOffset::UTC,
+            )
             .unwrap();
         let finished = file.finish().unwrap();
 
@@ -382,9 +383,14 @@ mod tests {
 
         let mut file = CsvFile::create(&path).unwrap();
         file.write_header(&columns(), &[1, 0]).unwrap();
-        // 순서가 행보다 짧으면(다시 정렬하는 중에 붙은 행) 나머지는 받은 순서로 뒤에 온다.
+        // 정렬 순서가 행보다 짧으면(다시 정렬하는 중에 붙은 행) 나머지는 받은 순서로 뒤에 온다.
         let written = file
-            .write_rows(&received, Some(&[1, 0]), &[1, 0], &FixedOffset::UTC)
+            .write_rows(
+                &received,
+                &RowView::Sorted(vec![1, 0].into()),
+                &[1, 0],
+                &FixedOffset::UTC,
+            )
             .unwrap();
         let written_chunk = file
             .write_chunk(&chunk(&[(4, "w")]), &[1, 0], &FixedOffset::UTC)
@@ -469,6 +475,31 @@ mod tests {
         std::iter::from_fn(|| from.try_recv().ok()).collect()
     }
 
+    #[test]
+    fn filtered_view_writes_only_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let received = rows(&[(1, "x"), (2, "y"), (3, "z")]);
+
+        let mut file = CsvFile::create(&path).unwrap();
+        file.write_header(&columns(), &[0, 1]).unwrap();
+        let written = file
+            .write_rows(
+                &received,
+                &RowView::Filtered(vec![2, 0].into()),
+                &[0, 1],
+                &FixedOffset::UTC,
+            )
+            .unwrap();
+        file.finish().unwrap();
+
+        assert_eq!(written, 2);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}a,b\r\n3,z\r\n1,x\r\n"
+        );
+    }
+
     #[gpui_kit::test]
     fn writer_reports_progress_then_done(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -477,7 +508,7 @@ mod tests {
 
         to.send(ToWriter::Rows {
             rows: rows(&[(1, "x"), (2, "y")]),
-            order: Some(vec![1, 0]),
+            view: RowView::Sorted(vec![1, 0].into()),
         })
         .unwrap();
         to.send(ToWriter::Chunk(chunk(&[(3, "z")]))).unwrap();
@@ -524,7 +555,7 @@ mod tests {
             let (to, mut from) = start(path.clone(), columns(), vec![0, 1], &cx.executor());
             to.send(ToWriter::Rows {
                 rows: rows(&[(1, "x")]),
-                order: None,
+                view: RowView::Received,
             })
             .unwrap();
             if abort {

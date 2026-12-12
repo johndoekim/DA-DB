@@ -212,6 +212,30 @@ pub const NOTHING_TO_COPY_TEXT: &str = "복사할 셀, 행, 열을 먼저 고른
 /// 정렬 작업이 도는 동안의 안내 문구.
 pub const SORTING_TEXT: &str = "정렬 중…";
 
+/// 거르는 작업(정렬과 함께일 수도)이 도는 동안의 안내 문구.
+pub const FILTERING_TEXT: &str = "거르는 중…";
+
+/// 열 복사 글자를 만드는 동안의 알림 문구.
+pub const COPYING_TEXT: &str = "열을 복사하는 중…";
+
+/// 거른 결과의 안내 문구. `shown`은 맞는 행, `received`는 받은 행 수다. `more`이면 더 받을 행이 남은 결과라,
+/// 거르는 동안 이어 받지 않는다고 알린다.
+pub fn filtered_text(shown: usize, received: usize, more: bool) -> String {
+    if more {
+        format!(
+            "받은 {}행 중 {}행이 맞는다. 거르기를 풀면 이어 받는다",
+            with_commas(received),
+            with_commas(shown)
+        )
+    } else {
+        format!(
+            "{}행 중 {}행이 맞는다",
+            with_commas(received),
+            with_commas(shown)
+        )
+    }
+}
+
 /// 더 받을 행이 남은 결과를 받은 행만 정렬했을 때의 안내 문구.
 pub fn partial_sort_text(received: usize) -> String {
     format!(

@@ -3157,6 +3157,7 @@ mod tests {
 
     mod commit;
     mod file;
+    mod filter;
     mod history;
     mod multi;
     mod object_panel;
