@@ -15,7 +15,7 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 crates/
   app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, ssh, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait, Tunnel trait
-  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50)
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84)
   ssh/          # dadb-ssh. SSH 터널(#29). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
     registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
@@ -366,7 +366,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - `rolledback`은 커밋 문장(커밋 단추 포함)을 보냈지만 서버가 트랜잭션을 롤백한 것이다(실패한 트랜잭션, #53). 커밋됐다고 보지 않게 `command`와 나눈다.
 - **호환 규칙**: 이 빌드보다 높은 `v`, 모르는 칸, 깨진 줄, 결과와 맞지 않는 칸은 그 줄만 건너뛴다. 연결 목록과 달리 파일 전체를 거절하지 않는다. 기록은 잃어도 되는 값이고, 옛 빌드가 새 줄 때문에 기록 전체를 못 보면 안 되기 때문이다.
 - **보존 한도**: 1만 개 또는 10 MiB를 넘으면 최근 8천 개로 줄여 다시 쓴다(임시 파일에 쓰고 이름 바꾸기). 줄이기는 원래 줄을 그대로 옮겨, 이 빌드가 모르는 줄(더 높은 `v`)도 남긴다. 처음 덧붙일 때 줄 수를 한 번 세고 그 뒤로는 더한다. 센 값은 쓰기 전에 저장하고, 줄이기가 실패하면 1천 줄을 더 덧붙인 뒤 다시 줄인다(계속 실패해도 덧붙일 때마다 파일 전체를 읽지 않는다). 마지막 줄이 끊겨 있으면(쓰다 죽음) 줄바꿈을 먼저 넣어 다음 기록이 함께 깨지지 않게 한다. 문장 글은 64 KiB까지 남기고 넘으면 앞부분만 남긴다(`truncated`).
-- **설정**: `history/settings.toml`(`version = 1`, `enabled`). 없으면 켜짐이다. 끄기는 개인정보를 지키려는 설정이라 실패하면 꺼진 쪽으로 둔다. 읽지 못한 파일은 꺼짐으로 보고, 더 높은 버전은 `enabled`만 읽는다(없으면 꺼짐). 둘 다 고쳐 쓰지 않는다. 앱 전체 설정 파일이 생기면(#84) 옮길지 정한다.
+- **설정**: `history/settings.toml`(`version = 1`, `enabled`). 없으면 켜짐이다. 끄기는 개인정보를 지키려는 설정이라 실패하면 꺼진 쪽으로 둔다. 읽지 못한 파일은 꺼짐으로 보고, 더 높은 버전은 `enabled`만 읽는다(없으면 꺼짐). 둘 다 고쳐 쓰지 않는다. #84의 앱 설정 파일(`settings.toml`)로 옮기지 않았다. 실패 규칙이 다르다(아래 [앱 설정](#앱-설정)).
 - 앱을 둘 띄워 함께 기록하면 줄 단위로 섞인다(한 번에 쓴다). 줄이는 동안 다른 앱이 덧붙인 줄은 잃을 수 있다.
 - **읽는 때**: 기록 파일과 설정은 앱을 띄울 때 읽지 않는다. 설정은 처음 덧붙일 때, 기록은 창을 열 때 `dadb-io` 스레드가 읽는다. 창을 닫으면 읽은 기록을 버린다(`MainView`는 창 본문을 약한 참조로만 든다).
 
@@ -563,21 +563,24 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 ## 자동완성
 
-#25에서 정했다. 동작은 DBeaver 기본값을 따르고, 정한 이유와 검토한 안은 [Task #25 수행계획서](../plans/task_25.md) 3~4절에 있다. 메뉴는 GPUI Kit 에디터의 자동완성 메뉴다. 우리는 후보만 만든다.
+#25에서 정했고 #65에서 다듬고 #84에서 함수·타입 후보와 설정을 더했다. 동작은 DBeaver 기본값을 따르고, 정한 이유와 검토한 안은 [Task #25 수행계획서](../plans/task_25.md) 3~4절, [Task #84 수행계획서](../plans/task_84.md) 3절에 있다. 메뉴는 GPUI Kit 에디터의 자동완성 메뉴다. 우리는 후보만 만든다.
 
 **구성**
-- **core `complete`**(순수): 커서 자리의 맥락(`completion_site`), 쿼리 블록과 보이는 관계(`scope`, #65), 커서 문장 찾기(`StatementIndex`, #65), 키워드 목록(`completion_keywords`, PostgreSQL 13~18 `pg_get_keywords()` 전부의 합집합), 별칭(`suggest_alias`), 키워드 대소문자(`KeywordCase`, #65), 거르기·정렬 규칙(`match_rank`, `rank_candidates`, `is_exact_match`).
-- **app `completion_items.rs`**(순수): 맥락과 트리 저장소로 후보(`CompletionItem`)를 만든다. 아직 불러오지 않은 트리 자리는 `missing`으로 알린다.
-- **app `completion.rs`**: GPUI Kit `CompletionProvider`. 연결의 트리 모델을 들고, 없는 이름을 요청하고, 불러오기가 끝나면 메뉴를 다시 채운다.
+- **core `complete`**(순수): 커서 자리의 맥락(`completion_site`), 쿼리 블록과 보이는 관계(`scope`, #65), 커서 문장 찾기(`StatementIndex`, #65), 키워드 목록(`completion_keywords`, PostgreSQL 13~18 `pg_get_keywords()` 전부의 합집합), 내장 함수·타입 목록(`builtin_functions`, `builtin_types`, #84), 별칭(`suggest_alias`), 키워드 대소문자(`KeywordCase`, #65, 설정 모드 `KeywordCaseMode`, #84), 거르기·정렬 규칙(`match_rank`, `rank_candidates`, `is_exact_match`).
+- **app `completion_items.rs`**(순수): 맥락, 트리 저장소, 자동완성 설정(`CompletionSettings`, #84)으로 후보(`CompletionItem`)를 만든다. 아직 불러오지 않은 트리 자리는 `missing`으로 알린다.
+- **app `completion.rs`**: GPUI Kit `CompletionProvider`. 연결의 트리 모델을 들고, 없는 이름을 요청하고, 불러오기가 끝나면 메뉴를 다시 채운다. 설정은 부를 때마다 앱 설정(`AppSettings`, 아래 [앱 설정](#앱-설정))에서 읽는다.
 - **app `sql_editor.rs`**: 공급자를 달고, Ctrl+Space·Tab 동작, 한글 조합과 Ctrl+Enter에서 메뉴 닫기, 연결의 트리 모델 지켜보기.
 
 **맥락**: 커서 앞의 마지막 `;`와 뒤의 첫 `;` 사이를 커서의 문장으로 본다. 문자열·주석·따옴표 식별자 안과 숫자를 치는 중이면 후보가 없다. PostgreSQL 블록 주석은 중첩되어, 안쪽만 닫힌 주석 끝(`/* a /* b */`)은 아직 주석 안이다(#65).
-- **관계 자리**(`FROM`, `JOIN`, `FROM` 목록의 쉼표 뒤에는 별칭을 붙인다. `UPDATE`, `INTO`, `TABLE` 뒤에는 붙이지 않는다): 스키마 이름(`스키마.`로 넣는다)과 `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
+- **관계 자리**(`FROM`, `JOIN`, `FROM` 목록의 쉼표 뒤에는 별칭을 붙인다(설정에서 끌 수 있다, #84). `UPDATE`, `INTO`, `TABLE` 뒤에는 붙이지 않는다): 스키마 이름(`스키마.`로 넣는다)과 `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
   - `FROM`은 같은 괄호 깊이에 쿼리(`SELECT`, `DELETE`, 문장 `UPDATE`)가 있을 때만 관계 자리다. 그래서 함수 괄호 안(`extract(year FROM`, `trim(… FROM`, `substring(s FROM`)은 아니다. `IS [NOT] DISTINCT FROM`도 아니다(#65).
   - `FOR [NO KEY] UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`OR UPDATE`, `GRANT UPDATE`의 `UPDATE`는 관계 자리가 아니다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다. 관계 자리가 아닌 `FROM`·`UPDATE`와 `DISTINCT ON`의 `ON`은 절을 바꾸지 않는다(그 뒤 쉼표를 `FROM` 목록으로 읽지 않는다, #65).
 - **`이름.` 뒤**: 문장의 별칭 → 문장의 관계 이름 → 스키마 → `스키마.관계` 순서로 찾아, 관계의 열이나 스키마의 관계를 낸다.
 - **`SELECT`·`RETURNING` 목록의 `*`·`[스키마.]이름.*` 바로 뒤**(#65, `DISTINCT ON (…)` 뒤 포함): Ctrl+Space로 "열 N개로 펼치기" 후보 하나를 낸다(아래 보이고 넣기).
-- **그 밖**: 키워드, 보이는 관계의 열, 보이는 별칭과 관계 이름. 같은 이름의 열이 관계 여럿에 있으면 그 열은 `별칭.열`로 넣는다. 같은 관계를 별칭 없이 다시 쓰면(바깥 쿼리와 서브쿼리의 `FROM t`) 열은 한 번만 낸다.
+- **타입 자리**(#84, `Place::Type(TypeSlot)`): 값을 바꾸는 자리(`Conversion`: `::` 바로 뒤(PostgreSQL), `CAST(… AS` 뒤, `ALTER [COLUMN] 이름 [SET DATA] TYPE` 뒤)와 열 정의(`Column`: `CREATE [낱말…] TABLE [IF NOT EXISTS] [스키마.]이름 (` 요소의 첫 낱말 뒤, `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] 이름` 뒤). 그 자리에서 서버가 받는 내장 타입만 낸다. SQLite 열 정의는 타입을 빼도 되어 열 제약 키워드도 낸다(`type_may_be_omitted`).
+  - 열 정의가 아닌 요소: 테이블 제약 낱말(`PRIMARY`, `UNIQUE`, `CONSTRAINT`, `FOREIGN`, `CHECK`)과 방언마다의 낱말(PostgreSQL `EXCLUDE`·`LIKE`, MySQL·MariaDB `INDEX`·`KEY`·`FULLTEXT`·`SPATIAL`·`LIKE`·`PERIOD`·`PARTITION`·`SYSTEM`)로 시작하는 요소. PostgreSQL·SQLite에서 `key`·`index`는 열 이름이다.
+  - 괄호 없는 `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`, 열을 고치는 `ALTER [COLUMN] 이름 ADD`(`ADD GENERATED`)는 타입 자리가 아니다. 함수 인자·반환 타입과 변수 선언은 보지 않는다.
+- **그 밖**: 키워드, 보이는 관계의 열, 보이는 별칭과 관계 이름, 내장 함수와 `search_path` 스키마의 사용자 함수(#84). 같은 이름의 열이 관계 여럿에 있으면 그 열은 `별칭.열`로 넣는다. 같은 관계를 별칭 없이 다시 쓰면(바깥 쿼리와 서브쿼리의 `FROM t`) 열은 한 번만 낸다. `스키마.` 뒤에는 그 스키마의 관계와 사용자 함수를 낸다. 관계 자리, 별칭 자리, `별칭.` 뒤에는 함수를 내지 않는다.
 - **보이는 관계**(#65, `scope`): 괄호로 쿼리 블록을 나눈다. `SELECT`·`WITH`·`VALUES`·`INSERT`·`UPDATE`·`DELETE`로 시작하는 괄호가 블록이고, 함수 인자·조인 묶음·열 목록 괄호는 감싼 블록에 든다. `UNION`·`INTERSECT`·`EXCEPT`는 같은 깊이에서 새 블록을 연다.
   - 커서 블록과, 그 블록이 바깥을 보면 바깥 블록의 관계가 보인다(가까운 블록부터). 식 안의 서브쿼리(`IN (…)`, `EXISTS (…)`)와 `LATERAL (…)`은 바깥을 보고, CTE 본문과 파생 테이블은 보지 않는다. 안쪽 서브쿼리와 다른 `UNION` 가지의 관계는 보이지 않는다.
   - CTE(`WITH 이름 [(열…)] AS (…)`)와 파생 테이블(`FROM (…) 별칭 [(열…)]`)은 트리에서 찾지 않는 관계다. 같은 이름의 테이블을 가린다. 열은 열 목록이 있으면 그것이고, 아니면 첫 `SELECT` 목록의 항목마다 `AS` 별칭, 별칭, 열 참조의 마지막 이름이다. 서버가 내는 순서로 들고, `*`·`t.*`는 그 자리에 그 관계의 트리 열이 온다. 설명은 "CTE"·"서브쿼리"다.
@@ -589,8 +592,15 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **보이고 넣기**
 - 포함 일치(ASCII 대소문자 무시)로 거른다.
 - 정렬은 앞글자 일치 → 이름이 키워드보다 앞 → 글자 순서다. 메뉴는 500행까지다.
-- 넣을 글자는 `quote_identifier`를 거친다. 뒤에 공백을 붙이되, 커서 바로 뒤가 공백·`)`·`,`·`;`·`.`·`(`·단어 글자(단어 중간)이면 붙이지 않는다(#65).
-- **키워드 대소문자**(#65): 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자 키워드(`SELECT`, `FROM`, `AND`, `ORDER` 등)를 따른다. 리터럴·타입·함수 키워드(`true`, `null`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다. 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자다. 기본은 대문자다. 고르는 설정은 #84의 설정 화면 후보다.
+- 넣을 글자는 `quote_identifier`를 거친다. 뒤에 공백을 붙이되, 커서 바로 뒤가 공백·`)`·`,`·`;`·`.`·`(`·단어 글자(단어 중간)이면 붙이지 않는다(#65). 공백 붙이기는 설정에서 끌 수 있다(#84).
+- **키워드 대소문자**(#65): 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자 키워드(`SELECT`, `FROM`, `AND`, `ORDER` 등)를 따른다. 리터럴·타입·함수 키워드(`true`, `null`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다. 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자다. 기본은 대문자다. 설정에서 대문자·소문자로 고정할 수 있다(#84). 내장 함수·타입 이름도 이 규칙을 따른다.
+- **함수·타입**(#84)
+  - 내장 함수·타입은 DB마다 고른 고정 목록이다(PostgreSQL 함수 198개·타입 52개, MySQL·MariaDB 함수 162개·열 타입 35개·`CAST` 타입 11개, SQLite 75개·11개). 서버 카탈로그를 읽지 않는다. PostgreSQL은 내부 함수까지 3,000개가 넘어 메뉴가 흐려지고, MySQL에는 내장 함수 목록 테이블이 없다. 새 버전의 함수는 손으로 더한다.
+  - 타입은 자리마다 다르다. PostgreSQL `SERIAL`·`BIGSERIAL`·`SMALLSERIAL`은 열 정의에만 낸다(`::`·`CAST`는 받지 않는다). MySQL·MariaDB `CAST`는 몇 가지 타입(`SIGNED`, `CHAR`, `DECIMAL` 등)만 받고, `SIGNED`·`UNSIGNED`는 열 타입이 아니다.
+  - 목록의 이름이 그 자리에서 서버에 있는지는 드라이버 통합 테스트가 확인한다. PostgreSQL은 `pg_proc`, 임시 테이블 열, `NULL::타입`이고 13에서도 한 번 확인했다. MySQL·MariaDB 네 서버는 `SELECT 이름()`의 에러 번호(없으면 1305), 임시 테이블 열, `CAST(1 AS 타입)`이다. SQLite는 `pragma_function_list`다.
+  - 내장 함수·타입은 키워드와 같은 묶음이라 이름 뒤에 줄 서고, 키워드로도 쓰는 같은 이름이면(`LEFT`, `REPLACE`) 키워드가 앞이다. 함수로만 쓰는 키워드(PostgreSQL `COALESCE`·`EXTRACT`, MySQL 창 함수 이름 등, `is_function_keyword`)는 함수를 내는 자리에서 함수 후보 하나로 둔다. 그래서 Ctrl+Space가 바로 `COALESCE(`를 넣는다. 설명은 `함수`·`집계 함수`·`창 함수`·`타입`이다.
+  - 사용자 함수는 트리의 `함수` 폴더(#68)에서 프로시저가 아닌 것을 낸다. 폴더를 아직 불러오지 않았으면 관계처럼 `missing`으로 원한다. 겹쳐 정의한 같은 이름은 한 후보로 모은다(스키마가 달라도. 서버가 모든 `search_path` 스키마에서 인자로 골라 부른다). 설명은 인자 표기(`(integer)`, 겹치면 `(integer) 외 1개`)다. SQLite에는 함수 폴더가 없다.
+  - 함수는 `이름(`으로 넣는다(사용자 함수는 `quote_identifier`). 커서 바로 뒤가 `(`이거나 단어 중간이면 괄호를 붙이지 않는다. 괄호를 닫는 것은 사용자 몫이다. 타입은 이름과 공백 규칙대로 넣는다. 여러 낱말 타입(`TIMESTAMP WITH TIME ZONE`, `DOUBLE PRECISION`)도 한 후보다.
 - **`*` 펼치기**(#65): Ctrl+Space에서만 낸다. 넣으면 `*`나 `이름.*`를 열 목록으로 바꾼다. 관계가 여럿이면 `별칭.열`, `이름.*`면 쓴 그대로의 `이름.`을 붙인다.
   - 한정자 없는 `*`는 커서 블록의 읽는 관계만 펼친다. 쓰는 대상(`INSERT INTO t`)은 넣지 않는다.
   - 열을 아직 불러오지 않았으면 기다렸다 채운다.
@@ -598,8 +608,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 넣을 범위는 `text_edit`로 준다.
 
 **띄우기**
-- 영문 글자·숫자·`_`·`.`을 하나 칠 때 자동으로 띄운다. 한글로는 띄우지 않는다(한국어 IME가 조합을 확정하며 넘기는 Enter가 후보를 넣지 않게).
-- Ctrl+Space(모든 OS)로 띄운다. 이미 있는 후보가 하나면 바로 넣는다.
+- 영문 글자·숫자·`_`·`.`을 하나 칠 때 자동으로 띄운다. 한글로는 띄우지 않는다(한국어 IME가 조합을 확정하며 넘기는 Enter가 후보를 넣지 않게). 설정에서 끄면(#84) Ctrl+Space만 메뉴를 연다. 그렇게 연 메뉴는 치는 대로 다시 거른다. GPUI Kit은 편집마다 메뉴를 닫고 요청한 메뉴 작업도 버린 뒤 띄울지 묻는다. 그래서 공급자가 편집 앞의 메뉴가 열려 있었는지를 기억하고, 글자로 요청한 메뉴가 열리기 전에 친 다음 글자도 열린 것으로 본다.
+- Ctrl+Space(모든 OS)로 띄운다. 이미 있는 후보가 하나이고 기다리는 자리가 없으면 바로 넣는다(설정에서 끄면 메뉴를 보인다, #84).
 - 자동으로 띄웠는데 친 단어가 후보와 똑같으면 띄우지 않는다. 그래서 `FROM`을 다 치고 누른 Enter는 줄을 바꾼다.
 - `FROM`·`JOIN` 관계 이름 바로 뒤와 그 뒤의 `AS` 뒤(별칭 자리)에서는 저절로 띄우지 않는다. 별칭을 치고 누른 Enter가 후보를 넣지 않게 하려는 것이다(`FROM users u` + Enter → `users users`, 최종 검토에서 찾아 작업지시자가 정했다). `SELECT`·`RETURNING` 목록의 `AS` 뒤(열 별칭 자리)도 같다(#65). `CAST(… AS 타입)`은 아니다. Ctrl+Space로는 띄운다.
 - Enter·Tab은 넣고, Esc는 닫는다. 메뉴가 열린 채 Ctrl+Enter를 누르면 닫고 실행한다. 한글 조합이 시작되면 닫는다.
@@ -776,6 +786,44 @@ commit = "auto"
 - 한 탭은 한 번에 하나만 본다(`checking`). 막힌 네트워크 경로를 보는 일이 창을 오갈 때마다 `dadb-files`에 쌓여 그 뒤의 열기·저장을 더 늦추지 않게 하려는 것이다(#81 최종 검토). 그래도 막힌 경로를 보는 동안에는 그 뒤의 열기·저장이 기다린다(파일 스레드가 하나다).
 - **알려진 한계**: 기억한 값은 이번 실행에서 읽거나 쓴 때의 값이다. 고친 탭을 보존한 채 앱이 비정상으로 끝나고(로그오프, 강제 종료) 그사이 파일이 바뀌면, 다음 실행은 바뀐 파일의 값을 기억해 알리지 않는다. 저장하면 그 변경을 덮어쓴다. 작업 공간에 값을 남겨야 고칠 수 있어 후속으로 둔다.
 - 에디터 위 줄의 알림은 길면 끝을 줄인다(단추를 밀어내지 않는다). 다 읽으려면 올려 둔다.
+
+## 앱 설정
+
+#84에서 정했다. 정한 이유와 검토한 안은 [Task #84 수행계획서](../plans/task_84.md) 3.3~3.5절에 있다. 지금은 자동완성 설정만 있고, 다른 설정은 묶음을 더해 붙는다.
+
+| 몫 | 하는 일 |
+|---|---|
+| `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
+| app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`, 지금은 `자동완성` 하나), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
+
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(1)과 묶음마다 표 하나(`[completion]`)다.
+
+```toml
+version = 1
+
+[completion]
+auto_popup = true      # 글자를 칠 때 저절로 띄우기
+single_insert = true   # 후보가 하나면 Ctrl+Space로 바로 넣기
+keyword_case = "auto"  # auto, upper, lower
+table_alias = true     # FROM·JOIN 관계에 별칭 붙이기
+space_after = true     # 넣은 뒤 공백 붙이기
+functions = true       # 함수·타입 후보
+```
+
+- 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.
+- **호환 규칙**은 연결 목록과 같다. 칸을 더하면 버전을 올린다. 더 높은 버전, 모르는 칸·값, 깨진 파일, 읽지 못한 파일은 기본값으로 쓰고 그 실행에서 덮어쓰지 않는다. 옛 빌드가 모르는 칸을 지우며 다시 저장하지 않게 하려는 것이다. 설정 화면이 그 까닭을 알리고, 바꾼 값은 그 실행에만 쓴다.
+- 실행 기록의 설정(`history/settings.toml`)은 옮기지 않았다. 실패하면 꺼진 쪽으로 두는 규칙(개인정보)이 이 파일(기본값)과 달라서다.
+
+**읽기와 저장**
+- 앱이 뜰 때 `dadb-io`에서 읽는다(작업 공간 되살리기 일 뒤에 줄 선다). 읽기 전에는 기본값이고, 기본값이 지금 동작이라 그 사이의 차이는 보이지 않는다. 설정 폴더를 쓸 수 없으면 읽지도 쓰지도 않고, 설정 화면이 그렇다고 알린다.
+- [저장]은 먼저 앱 전역 값을 바꿔 열린 모든 에디터에 바로 쓰고, `dadb-io`에서 파일을 다시 읽어 쓸 수 있는 파일일 때만 쓴다(그 사이 더 새 앱이 쓴 파일을 덮지 않는다). 대화상자를 연 뒤 파일이 그렇게 바뀌었으면 닫지 않고 그 사실을 알린다. 쓰기에 실패하면 대화상자를 닫지 않고 그 까닭을 보이며, [저장]으로 다시 쓸 수 있다.
+- 처음 읽기가 끝나기 전에 대화상자를 열면 "읽는 중"을 보이고 [저장]을 막는다. 다 읽으면 읽은 값으로 바꾼다. 기본값을 저장해 파일의 값을 덮지 않게 하려는 것이다(최종 검토).
+- 읽기가 늦게 끝나도 그 전에 사용자가 저장한 값을 되돌리지 않는다(파일 상태만 바꾼다).
+- 자동완성은 부를 때마다 앱 전역 값을 읽는다. 값은 몇 바이트의 `Copy` 값이다.
+
+**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)뿐이라 글을 치는 칸이 없다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
 
 ## SSH 터널
 

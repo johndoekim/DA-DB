@@ -209,4 +209,35 @@ mod tests {
             );
         });
     }
+
+    /// 파일을 다 읽기 전에 연 설정 창은 [저장]을 막고, 다 읽으면 읽은 값과 파일 상태로 바뀐다. 기본값을 저장해 파일의
+    /// 값을 덮지 않게 한다.
+    #[gpui_kit::test]
+    fn form_opened_before_load_takes_loaded_values(cx: &mut TestAppContext) {
+        use crate::settings_dialog::SettingsForm;
+
+        cx.update(gpui_kit::init);
+        let current = cx.update(|cx| AppSettings::get(cx));
+        assert_eq!(current.file, SettingsFile::Unread);
+        let window = cx
+            .add_window(|window, cx| SettingsForm::new(current.settings, current.file, window, cx));
+        let form = window.root(cx).unwrap();
+        form.read_with(cx, |form, _| assert!(!form.can_save()));
+
+        cx.update(|cx| {
+            AppSettings::loaded(
+                LoadedSettings {
+                    settings: settings(false),
+                    problem: None,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.settings(), settings(false));
+            assert_eq!(form.file(), SettingsFile::Writable);
+            assert!(form.can_save());
+        });
+    }
 }

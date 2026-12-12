@@ -31,6 +31,9 @@ pub struct SqlCompletion {
     /// 연 메뉴를 이어 치는 글자로 채우려고 본다. [`CompletionProvider::is_completion_trigger`]를 부를 때는 에디터를
     /// 빌려 쓰는 중이라 읽을 수 없다.
     menu_open: Cell<bool>,
+    /// 글자에 메뉴를 요청했고 아직 에디터가 바뀐 것을 적지 않았다. GPUI Kit은 요청한 메뉴를 따로 띄운 작업에서 열고,
+    /// 다음 편집은 그 작업을 버린다. 그사이 적는 "닫힘"으로 다음 글자가 메뉴를 놓치지 않게 한다.
+    requested: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -74,9 +77,12 @@ impl SqlCompletion {
         }
     }
 
-    /// 에디터의 자동완성 메뉴가 열렸는지 닫혔는지 적는다. 에디터가 바뀔 때마다 부른다.
+    /// 에디터의 자동완성 메뉴가 열렸는지 닫혔는지 적는다. 에디터가 바뀔 때마다 부른다. 방금 글자로 메뉴를 요청했으면
+    /// 아직 열리지 않았어도 열린 것으로 둔다(요청한 메뉴가 열리기 전에 친 다음 글자도 메뉴를 이어 간다). 후보가 없어
+    /// 열지 않았거나 Esc로 닫으면 다음에 적을 때 닫힌다.
     pub fn note_menu_open(&self, open: bool) {
-        self.menu_open.set(open);
+        let requested = self.requested.take();
+        self.menu_open.set(open || requested);
     }
 
     /// 지금 있는 후보. 불러오기를 요청하지 않는다(Ctrl+Space에서 후보가 하나인지 볼 때 쓴다).
@@ -293,7 +299,9 @@ impl CompletionProvider for SqlCompletion {
             (chars.next(), chars.next()),
             (Some(c), None) if c.is_ascii_alphanumeric() || c == '_' || c == '.'
         );
-        word && (AppSettings::completion(cx).auto_popup || self.menu_open.get())
+        let trigger = word && (AppSettings::completion(cx).auto_popup || self.menu_open.get());
+        self.requested.set(trigger);
+        trigger
     }
 }
 

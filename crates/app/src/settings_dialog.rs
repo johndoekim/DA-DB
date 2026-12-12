@@ -2,7 +2,8 @@
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
-//! Esc는 아무것도 바꾸지 않는다. 글을 치는 칸이 없어(켜고 끄기와 고르기뿐) 한글 입력 확인 대상이 아니다. Enter도
+//! Esc는 아무것도 바꾸지 않는다. 앱이 뜰 때 설정 파일을 다 읽기 전에 열면 [저장]을 막아 두고, 다 읽으면 읽은 값으로
+//! 바꾼다(기본값을 저장해 파일의 값을 덮지 않게). 글을 치는 칸이 없어(켜고 끄기와 고르기뿐) 한글 입력 확인 대상이 아니다. Enter도
 //! 아무것도 하지 않는다(고르는 상자의 Enter가 창을 닫지 않게).
 
 use std::rc::Rc;
@@ -22,7 +23,7 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::settings::SettingsFile;
+use crate::settings::{AppSettings, SettingsFile};
 
 /// 창의 너비와 왼쪽 묶음 목록의 너비.
 const DIALOG_WIDTH: Pixels = px(680.);
@@ -129,7 +130,8 @@ const KEYWORD_CASE_HELP: &str =
 fn file_notice(file: SettingsFile) -> Option<String> {
     const ONLY_THIS_RUN: &str = "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둔다";
     match file {
-        SettingsFile::Unread | SettingsFile::Writable => None,
+        SettingsFile::Unread => Some("설정 파일을 읽는 중이다".to_owned()),
+        SettingsFile::Writable => None,
         SettingsFile::Kept(SettingsProblem::NewerVersion { found }) => Some(format!(
             "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았다. {ONLY_THIS_RUN}"
         )),
@@ -149,7 +151,7 @@ fn file_notice(file: SettingsFile) -> Option<String> {
 pub struct SettingsForm {
     /// 고친 설정. [저장]을 누를 때 쓴다.
     draft: Settings,
-    /// 열 때의 설정 파일 상태.
+    /// 설정 파일 상태. 열 때 읽는 중이었으면 다 읽을 때 바꾼다. 저장하는 사이 쓰면 안 되는 파일이 되면 바꾼다.
     file: SettingsFile,
     section: SettingsSection,
     keyword_case: Entity<LabelSelect>,
@@ -198,6 +200,12 @@ impl SettingsForm {
                 }
             },
         );
+        let on_load = cx.observe_global_in::<AppSettings>(window, |form, window, cx| {
+            let current = AppSettings::get(cx);
+            if form.file == SettingsFile::Unread && current.file != SettingsFile::Unread {
+                form.loaded(current.settings, current.file, window, cx);
+            }
+        });
         Self {
             draft: settings,
             file,
@@ -205,8 +213,27 @@ impl SettingsForm {
             keyword_case,
             saving: false,
             error: None,
-            _subscriptions: vec![on_case],
+            _subscriptions: vec![on_case, on_load],
         }
+    }
+
+    /// 열 때 읽는 중이던 설정 파일을 다 읽었다. 읽은 값으로 바꾼다(읽기 전에는 저장할 수 없어 고친 것은 버린다).
+    fn loaded(
+        &mut self,
+        settings: Settings,
+        file: SettingsFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft = settings;
+        self.file = file;
+        let index = KEYWORD_CASES
+            .iter()
+            .position(|mode| *mode == settings.completion.keyword_case);
+        self.keyword_case.update(cx, |select, cx| {
+            select.set_selected_index(index.map(IndexPath::new), window, cx);
+        });
+        cx.notify();
     }
 
     /// 고친 설정.
@@ -221,6 +248,19 @@ impl SettingsForm {
         cx.notify();
     }
 
+    /// 저장하는 사이 설정 파일이 이 빌드가 쓰면 안 되는 파일이 되었다(더 새 앱이 썼다). 창에 알리고 열어 둔다. 바꾼
+    /// 설정은 이미 이번 실행에 쓰고 있다.
+    pub fn save_kept(&mut self, problem: SettingsProblem, cx: &mut Context<Self>) {
+        self.saving = false;
+        self.file = SettingsFile::Kept(problem);
+        cx.notify();
+    }
+
+    /// 설정 파일 상태.
+    pub fn file(&self) -> SettingsFile {
+        self.file
+    }
+
     /// 파일에 쓰지 못했다. 바꾼 설정은 이미 이번 실행에 쓰고 있다.
     pub fn save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.saving = false;
@@ -230,8 +270,9 @@ impl SettingsForm {
         cx.notify();
     }
 
-    fn can_save(&self) -> bool {
-        !self.saving
+    /// [저장]을 누를 수 있는지. 저장하는 중이거나 설정 파일을 아직 읽지 않았으면 막는다.
+    pub fn can_save(&self) -> bool {
+        !self.saving && self.file != SettingsFile::Unread
     }
 
     /// 키워드 대소문자 칸에서 `mode`를 고른 것처럼 한다. 고를 때처럼 `Confirm`을 보내 실제와 같은 구독으로 받는다.

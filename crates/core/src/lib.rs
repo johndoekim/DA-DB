@@ -30,8 +30,9 @@ pub use complete::{
     BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
     DerivedColumns, DerivedKind, FunctionKind, KeywordCase, KeywordCaseMode, MatchRank, Place,
     RelationPlace, RelationRef, RelationRole, RelationSource, StarSources, StatementIndex,
-    builtin_functions, builtin_types, completion_keywords, completion_site, is_exact_match,
-    match_rank, rank_candidates, same_name, suggest_alias,
+    TypeSlot, builtin_functions, builtin_types, completion_keywords, completion_site,
+    is_exact_match, is_function_keyword, match_rank, rank_candidates, same_name, suggest_alias,
+    type_may_be_omitted,
 };
 pub use connection::{
     AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,

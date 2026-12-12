@@ -10,8 +10,8 @@ mod common;
 use std::borrow::Cow;
 
 use dadb_core::{
-    Connection, Execution, QueryError, SqlDialect, Value, builtin_functions, builtin_types,
-    completion_keywords, quote_identifier,
+    Connection, Execution, QueryError, SqlDialect, TypeSlot, Value, builtin_functions,
+    builtin_types, completion_keywords, quote_identifier,
 };
 
 use common::{
@@ -79,7 +79,7 @@ async fn checks(server: Server) {
 const NO_SUCH_FUNCTION: i32 = 1305;
 
 /// 내장 함수는 인자 없이 불렀을 때 "없는 함수"가 아니다(인자 수가 틀리거나 문법 에러일 수는 있다). 없는 이름은
-/// 그 에러가 나는지 함께 보아 확인 방법을 시험한다. 내장 타입은 임시 테이블 열이나 `CAST` 대상으로 쓸 수 있다.
+/// 그 에러가 나는지 함께 보아 확인 방법을 시험한다. 내장 타입은 그 자리(임시 테이블 열, `CAST` 대상)에서 쓸 수 있다.
 async fn builtins(server: Server, conn: &mut dyn Connection) {
     let code = |result: Result<(), QueryError>| match result {
         Err(QueryError::Server(err)) => err.native_code,
@@ -97,8 +97,8 @@ async fn builtins(server: Server, conn: &mut dyn Connection) {
             broken.push(function.name);
         }
     }
-    for name in builtin_types(SqlDialect::MySql) {
-        let arguments = match *name {
+    for name in builtin_types(SqlDialect::MySql, TypeSlot::Column) {
+        let arguments = match name {
             "VARCHAR" | "VARBINARY" => "(10)",
             "ENUM" | "SET" => "('a')",
             _ => "",
@@ -109,10 +109,14 @@ async fn builtins(server: Server, conn: &mut dyn Connection) {
         )
         .await;
         let _ = run(conn, "DROP TEMPORARY TABLE IF EXISTS type_t").await;
-        if column.is_err()
-            && run(conn, &format!("SELECT CAST(1 AS {name})"))
-                .await
-                .is_err()
+        if column.is_err() {
+            broken.push(name);
+        }
+    }
+    for name in builtin_types(SqlDialect::MySql, TypeSlot::Conversion) {
+        if run(conn, &format!("SELECT CAST(1 AS {name})"))
+            .await
+            .is_err()
         {
             broken.push(name);
         }

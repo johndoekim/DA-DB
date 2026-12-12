@@ -78,7 +78,8 @@ fn exact_match_ignores_ascii_case() {
 
 use super::{
     Completeness, CompletionSite, DerivedColumn, DerivedColumns, DerivedKind, Place, RelationPlace,
-    RelationRef, RelationRole, RelationSource, StarSources, completion_site, suggest_alias,
+    RelationRef, RelationRole, RelationSource, StarSources, TypeSlot, completion_site,
+    suggest_alias,
 };
 
 fn site(marked: &str) -> CompletionSite {
@@ -1044,29 +1045,61 @@ fn builtin_lists_are_sorted_uppercase() {
                 function.name
             );
         }
-        let types = builtin_types(dialect);
-        assert!(types.len() > 8, "{dialect:?}: {}", types.len());
-        for pair in types.windows(2) {
-            assert!(pair[0] < pair[1], "{dialect:?}: {} < {}", pair[0], pair[1]);
-        }
-        for name in types {
-            assert!(
-                name.split(' ').all(|word| {
-                    word.starts_with(|c: char| c.is_ascii_uppercase())
-                        && word
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                }),
-                "{dialect:?}: {name:?}"
-            );
+        for slot in [TypeSlot::Column, TypeSlot::Conversion] {
+            let types: Vec<&str> = builtin_types(dialect, slot).collect();
+            assert!(types.len() > 8, "{dialect:?} {slot:?}: {}", types.len());
+            for pair in types.windows(2) {
+                assert!(pair[0] < pair[1], "{dialect:?}: {} < {}", pair[0], pair[1]);
+            }
+            for name in types {
+                assert!(
+                    name.split(' ').all(|word| {
+                        word.starts_with(|c: char| c.is_ascii_uppercase())
+                            && word
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    }),
+                    "{dialect:?}: {name:?}"
+                );
+            }
         }
     }
+}
+
+/// 함수로만 쓰는 키워드는 키워드 목록과 내장 함수 목록에 모두 있고, 정렬되어 있다(이진 검색).
+#[test]
+fn function_keywords_are_keywords_and_functions() {
+    use super::{builtin_functions, builtins, is_function_keyword};
+    for (dialect, list) in [
+        (SqlDialect::Postgres, builtins::POSTGRES_FUNCTION_KEYWORDS),
+        (SqlDialect::MySql, builtins::MYSQL_FUNCTION_KEYWORDS),
+        (SqlDialect::Sqlite, builtins::SQLITE_FUNCTION_KEYWORDS),
+    ] {
+        for pair in list.windows(2) {
+            assert!(pair[0] < pair[1], "{dialect:?}: {} < {}", pair[0], pair[1]);
+        }
+        for name in list {
+            assert!(
+                completion_keywords(dialect).contains(name),
+                "{dialect:?} {name}"
+            );
+            assert!(
+                builtin_functions(dialect)
+                    .iter()
+                    .any(|function| function.name == *name),
+                "{dialect:?} {name}"
+            );
+            assert!(is_function_keyword(dialect, name), "{dialect:?} {name}");
+        }
+    }
+    assert!(!is_function_keyword(SqlDialect::Postgres, "LEFT"));
+    assert!(!is_function_keyword(SqlDialect::MySql, "IF"));
 }
 
 /// 흔히 쓰는 함수와 그 종류, 타입이 목록에 있다.
 #[test]
 fn builtin_lists_hold_common_names() {
-    use super::{FunctionKind, builtin_functions, builtin_types};
+    use super::{FunctionKind, TypeSlot, builtin_functions, builtin_types};
     let kind = |dialect, name: &str| {
         builtin_functions(dialect)
             .iter()
@@ -1095,18 +1128,38 @@ fn builtin_lists_hold_common_names() {
     for (dialect, name, expected) in cases {
         assert_eq!(kind(dialect, name), Some(expected), "{dialect:?} {name}");
     }
-    for (dialect, name) in [
-        (SqlDialect::Postgres, "INTEGER"),
-        (SqlDialect::Postgres, "TIMESTAMP WITH TIME ZONE"),
-        (SqlDialect::Postgres, "DOUBLE PRECISION"),
-        (SqlDialect::Postgres, "JSONB"),
-        (SqlDialect::MySql, "VARCHAR"),
-        (SqlDialect::MySql, "DATETIME"),
-        (SqlDialect::MySql, "SIGNED"),
-        (SqlDialect::Sqlite, "INTEGER"),
-        (SqlDialect::Sqlite, "TEXT"),
+    let has = |dialect, slot, name| builtin_types(dialect, slot).any(|found| found == name);
+    for (dialect, slot, name) in [
+        (SqlDialect::Postgres, TypeSlot::Column, "INTEGER"),
+        (SqlDialect::Postgres, TypeSlot::Column, "SERIAL"),
+        (
+            SqlDialect::Postgres,
+            TypeSlot::Conversion,
+            "TIMESTAMP WITH TIME ZONE",
+        ),
+        (
+            SqlDialect::Postgres,
+            TypeSlot::Conversion,
+            "DOUBLE PRECISION",
+        ),
+        (SqlDialect::Postgres, TypeSlot::Conversion, "JSONB"),
+        (SqlDialect::MySql, TypeSlot::Column, "VARCHAR"),
+        (SqlDialect::MySql, TypeSlot::Column, "DATETIME"),
+        (SqlDialect::MySql, TypeSlot::Conversion, "SIGNED"),
+        (SqlDialect::MySql, TypeSlot::Conversion, "DATETIME"),
+        (SqlDialect::Sqlite, TypeSlot::Column, "INTEGER"),
+        (SqlDialect::Sqlite, TypeSlot::Conversion, "TEXT"),
     ] {
-        assert!(builtin_types(dialect).contains(&name), "{dialect:?} {name}");
+        assert!(has(dialect, slot, name), "{dialect:?} {slot:?} {name}");
+    }
+    // 그 자리에서 서버가 받지 않는 타입은 없다.
+    for (dialect, slot, name) in [
+        (SqlDialect::Postgres, TypeSlot::Conversion, "SERIAL"),
+        (SqlDialect::Postgres, TypeSlot::Conversion, "BIGSERIAL"),
+        (SqlDialect::MySql, TypeSlot::Column, "SIGNED"),
+        (SqlDialect::MySql, TypeSlot::Conversion, "VARCHAR"),
+    ] {
+        assert!(!has(dialect, slot, name), "{dialect:?} {slot:?} {name}");
     }
 }
 
@@ -1115,13 +1168,6 @@ fn builtin_lists_hold_common_names() {
 #[test]
 fn type_place() {
     for marked in [
-        "SELECT x::|",
-        "SELECT x::in|",
-        "SELECT a.b :: |",
-        "SELECT CAST(x AS |",
-        "SELECT CAST(x AS va|",
-        "SELECT cast((a + 1) * 2 AS |",
-        "SELECT f(CAST(x AS |",
         "CREATE TABLE t (id |",
         "CREATE TABLE t (id in|",
         "CREATE TABLE t(id int, name |",
@@ -1134,13 +1180,27 @@ fn type_place() {
         "ALTER TABLE t ADD COLUMN c |",
         "ALTER TABLE IF EXISTS ONLY s.t ADD COLUMN IF NOT EXISTS c |",
         "ALTER TABLE t ADD a int, ADD b |",
-        "ALTER TABLE t ALTER COLUMN c TYPE |",
-        "ALTER TABLE t ALTER c SET DATA TYPE |",
         "CREATE TABLE t (type |",
         "ALTER TABLE t ADD type |",
+        // PostgreSQL에서 `key`·`index`는 따옴표 없는 열 이름이다.
+        "CREATE TABLE kv (key |",
+        "CREATE TABLE t (index |",
+    ] {
+        assert_eq!(place(marked), Place::Type(TypeSlot::Column), "{marked}");
+    }
+    for marked in [
+        "SELECT x::|",
+        "SELECT x::in|",
+        "SELECT a.b :: |",
+        "SELECT CAST(x AS |",
+        "SELECT CAST(x AS va|",
+        "SELECT cast((a + 1) * 2 AS |",
+        "SELECT f(CAST(x AS |",
+        "ALTER TABLE t ALTER COLUMN c TYPE |",
+        "ALTER TABLE t ALTER c SET DATA TYPE |",
         "ALTER TABLE t ALTER COLUMN type TYPE |",
     ] {
-        assert_eq!(place(marked), Place::Type, "{marked}");
+        assert_eq!(place(marked), Place::Type(TypeSlot::Conversion), "{marked}");
     }
 }
 
@@ -1180,8 +1240,12 @@ fn not_type_place() {
         "ALTER TABLE t ALTER COLUMN c SET |",
         "ALTER TYPE |",
         "SELECT f(a, b AS |",
+        // 열을 고치는 `ADD`(식별 열)
+        "ALTER TABLE t ALTER COLUMN c ADD |",
+        "ALTER TABLE t ALTER COLUMN c ADD GENERATED |",
+        "ALTER TABLE t ALTER c ADD GENERATED |",
     ] {
-        assert_ne!(place(marked), Place::Type, "{marked}");
+        assert!(!matches!(place(marked), Place::Type(_)), "{marked}");
     }
     assert_eq!(place("SELECT '::|"), Place::Nothing);
     assert_eq!(place("SELECT CAST(x AS int), y AS |"), Place::ColumnAlias);
@@ -1193,7 +1257,7 @@ fn not_type_place() {
 #[test]
 fn type_place_range_and_case() {
     let site = site("create table t (id in|");
-    assert_eq!(site.place, Place::Type);
+    assert_eq!(site.place, Place::Type(TypeSlot::Column));
     assert_eq!(site.typed, 19..21);
     assert_eq!(site.keyword_case, super::KeywordCase::Lower);
     assert_eq!(super::KeywordCase::Upper, site_case("SELECT x::|"));
@@ -1204,16 +1268,25 @@ fn site_case(marked: &str) -> super::KeywordCase {
 }
 
 /// MySQL·SQLite 방언의 타입 자리. `::`는 PostgreSQL 방언에만 있다. MySQL 제약 낱말(`INDEX`, `KEY`, `FULLTEXT`,
-/// `SPATIAL`)로 시작하는 요소는 열 정의가 아니다.
+/// `SPATIAL`)과 MariaDB `ADD SYSTEM VERSIONING`·`PERIOD FOR`로 시작하는 요소는 열 정의가 아니다. SQLite 방언의
+/// `key`는 열 이름이다.
 #[test]
 fn type_place_in_other_dialects() {
+    let is_type = |place: &Place| matches!(place, Place::Type(_));
+    assert_eq!(
+        my_site("SELECT CAST(x AS |").place,
+        Place::Type(TypeSlot::Conversion)
+    );
     for marked in [
-        "SELECT CAST(x AS |",
         "CREATE TABLE t (id |",
         "CREATE TEMPORARY TABLE `t` (`id` |",
         "ALTER TABLE t ADD COLUMN c |",
     ] {
-        assert_eq!(my_site(marked).place, Place::Type, "{marked}");
+        assert_eq!(
+            my_site(marked).place,
+            Place::Type(TypeSlot::Column),
+            "{marked}"
+        );
     }
     for marked in [
         "SELECT x::|",
@@ -1221,17 +1294,27 @@ fn type_place_in_other_dialects() {
         "CREATE TABLE t (id INT, KEY |",
         "CREATE TABLE t (id INT, FULLTEXT |",
         "CREATE TABLE t (id INT, SPATIAL |",
+        "CREATE TABLE t (id INT, PERIOD |",
+        "ALTER TABLE t ADD SYSTEM |",
     ] {
-        assert_ne!(my_site(marked).place, Place::Type, "{marked}");
+        assert!(!is_type(&my_site(marked).place), "{marked}");
     }
+    assert_eq!(
+        lite_site("SELECT CAST(x AS |").place,
+        Place::Type(TypeSlot::Conversion)
+    );
     for marked in [
-        "SELECT CAST(x AS |",
         "CREATE TABLE t (id |",
         "ALTER TABLE t ADD COLUMN c |",
+        "CREATE TABLE kv (key |",
     ] {
-        assert_eq!(lite_site(marked).place, Place::Type, "{marked}");
+        assert_eq!(
+            lite_site(marked).place,
+            Place::Type(TypeSlot::Column),
+            "{marked}"
+        );
     }
-    assert_ne!(lite_site("SELECT x::|").place, Place::Type);
+    assert!(!is_type(&lite_site("SELECT x::|").place));
 }
 
 /// 키워드 대소문자 설정(#84): 자동이면 맥락이 정한 대로, 대문자·소문자면 늘 그것이다.

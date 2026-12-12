@@ -7,8 +7,8 @@ use common::{backend_pid, connect, observer, start_postgres, wait_until};
 use dadb_core::{
     AccessMode, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey, Nullability,
     ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationKind, RoutineKind,
-    SqlDialect, TriggerEvent, TriggerTiming, builtin_functions, builtin_types, completion_keywords,
-    quote_identifier,
+    SqlDialect, TriggerEvent, TriggerTiming, TypeSlot, builtin_functions, builtin_types,
+    completion_keywords, quote_identifier,
 };
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
@@ -257,8 +257,9 @@ async fn completion_keywords_cover_server() {
     );
 }
 
-/// 자동완성 내장 함수는 `pg_catalog`에 그 이름과 종류로 있고, 내장 타입은 열 타입으로 쓸 수 있다(#84).
-/// `pg_proc`에 없는 문법 함수(13의 `EXTRACT` 등)는 불러 본다.
+/// 자동완성 내장 함수는 `pg_catalog`에 그 이름과 종류로 있고, 내장 타입은 그 자리(열 타입, `::`)에서 쓸 수
+/// 있다(#84). 열 정의에만 내는 타입(`SERIAL`)은 `::`가 받지 않는다. `pg_proc`에 없는 문법 함수(13의 `EXTRACT` 등)는
+/// 불러 본다.
 #[tokio::test(flavor = "multi_thread")]
 async fn builtin_functions_and_types_exist() {
     use dadb_core::FunctionKind;
@@ -304,10 +305,29 @@ async fn builtin_functions_and_types_exist() {
             },
         }
     }
-    for name in builtin_types(SqlDialect::Postgres) {
+    for name in builtin_types(SqlDialect::Postgres, TypeSlot::Column) {
         let sql = format!("CREATE TEMP TABLE type_t (c {name}); DROP TABLE type_t");
         if let Err(err) = observer.batch_execute(&sql).await {
             broken.push(format!("{name}: {err}"));
+        }
+    }
+    let conversion: Vec<&str> = builtin_types(SqlDialect::Postgres, TypeSlot::Conversion).collect();
+    for name in &conversion {
+        if let Err(err) = observer
+            .batch_execute(&format!("SELECT NULL::{name}"))
+            .await
+        {
+            broken.push(format!("::{name}: {err}"));
+        }
+    }
+    for name in builtin_types(SqlDialect::Postgres, TypeSlot::Column) {
+        if !conversion.contains(&name)
+            && observer
+                .batch_execute(&format!("SELECT NULL::{name}"))
+                .await
+                .is_ok()
+        {
+            broken.push(format!("::{name}: 받는데 열 정의에만 낸다"));
         }
     }
     assert!(broken.is_empty(), "서버에 없는 내장 이름: {broken:?}");

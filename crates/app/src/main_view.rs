@@ -72,7 +72,9 @@ use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
     SetModeError,
 };
-use crate::settings::{AppSettings, Saved, SettingsStore, load_settings, save_settings};
+use crate::settings::{
+    AppSettings, Saved, SettingsFile, SettingsStore, load_settings, save_settings,
+};
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::{ExternalChange, TabKey};
@@ -2223,7 +2225,8 @@ impl MainView {
     }
 
     /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
-    /// 창에 알리고 열어 둔다(다시 저장할 수 있다).
+    /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
+    /// 안내를 보이고 열어 둔다.
     fn save_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let saving = save_settings(self.settings_store.as_ref(), settings, cx);
         let form = self.settings_form.clone();
@@ -2237,6 +2240,9 @@ impl MainView {
                 match saved {
                     Saved::Failed(reason) => {
                         form.update(cx, |form, cx| form.save_failed(&reason, cx));
+                    }
+                    Saved::Kept(problem) if form.read(cx).file() != SettingsFile::Kept(problem) => {
+                        form.update(cx, |form, cx| form.save_kept(problem, cx));
                     }
                     Saved::Written | Saved::Kept(_) | Saved::Unavailable => {
                         window.close_dialog(cx);

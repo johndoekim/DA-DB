@@ -17,7 +17,8 @@ use dadb_core::{
     KeywordCase, ObjectDetail, ObjectGroup, Place, RelationKind, RelationPlace, RelationRef,
     RelationRole, RelationSource, RoutineKind, SqlDialect, StarSources, StatementIndex,
     builtin_functions, builtin_types, completion_keywords, completion_site, display_label,
-    is_exact_match, quote_identifier, rank_candidates, same_name, suggest_alias,
+    is_exact_match, is_function_keyword, quote_identifier, rank_candidates, same_name,
+    suggest_alias, type_may_be_omitted,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -146,7 +147,7 @@ pub fn suggest_in(
     let local = cursor.saturating_sub(base).min(sql.len());
     let mut site = completion_site(&sql, local, dialect);
     // 함수·타입 후보를 끄면 타입 자리는 그 밖 자리로 본다(#84).
-    if !settings.functions && site.place == Place::Type {
+    if !settings.functions && matches!(site.place, Place::Type(_)) {
         site.place = Place::General;
     }
     let typed = site.typed.start + base..site.typed.end + base;
@@ -245,8 +246,9 @@ pub fn suggest_in(
     }
 }
 
-/// 거르기 전의 후보. 타입 자리는 내장 타입만, 식 자리는 이름·키워드·내장 함수, 그 밖은 자리에 맞는 이름과 키워드다.
-/// 함수·타입 후보를 끄면(`settings.functions`) 내장·사용자 함수를 내지 않는다.
+/// 거르기 전의 후보. 타입 자리는 그 자리의 내장 타입(타입을 빼도 되는 SQLite 열 정의는 키워드도), 식 자리는
+/// 이름·키워드·내장 함수, 그 밖은 자리에 맞는 이름과 키워드다. 함수·타입 후보를 끄면(`settings.functions`) 내장·사용자
+/// 함수를 내지 않는다.
 fn candidates_at<'a>(
     site: &'a CompletionSite,
     names: Option<&'a CatalogTree>,
@@ -255,8 +257,7 @@ fn candidates_at<'a>(
     missing: &mut Vec<Parent>,
 ) -> Vec<Candidate<'a>> {
     let mut candidates = match (&site.place, names) {
-        (Place::Type, _) => builtin_types(dialect)
-            .iter()
+        (Place::Type(slot), _) => builtin_types(dialect, *slot)
             .map(|name| Candidate {
                 name,
                 kind: Kind::Type,
@@ -268,20 +269,24 @@ fn candidates_at<'a>(
     let wants_keywords = match site.place {
         Place::General | Place::RelationAlias | Place::ColumnAlias => true,
         Place::Relation(_) => names.is_none(),
-        Place::Nothing | Place::Member { .. } | Place::Star { .. } | Place::Type => false,
+        Place::Type(slot) => type_may_be_omitted(dialect, slot),
+        Place::Nothing | Place::Member { .. } | Place::Star { .. } => false,
     };
+    let functions = settings.functions && site.place == Place::General;
     if wants_keywords {
+        // 함수를 내는 자리에서 함수로만 쓰는 키워드(`COALESCE`)는 함수 후보 하나로 둔다.
         candidates.extend(
             completion_keywords(dialect)
                 .iter()
+                .filter(|keyword| !(functions && is_function_keyword(dialect, keyword)))
                 .map(|keyword| Candidate {
                     name: keyword,
                     kind: Kind::Keyword,
                 }),
         );
     }
-    // 키워드 뒤에 둔다. 같은 이름(`LEFT`, `REPLACE`)이면 줄 세운 뒤에도 키워드가 앞이다.
-    if settings.functions && site.place == Place::General {
+    // 키워드 뒤에 둔다. 키워드로도 쓰는 같은 이름(`LEFT`, `REPLACE`)이면 줄 세운 뒤에도 키워드가 앞이다.
+    if functions {
         candidates.extend(builtin_functions(dialect).iter().map(|function| Candidate {
             name: function.name,
             kind: Kind::Function(function.kind),
@@ -436,7 +441,7 @@ fn names_at<'a>(
     let mut out = Vec::new();
     match &site.place {
         // `*` 펼치기는 `star_suggestions`가, 타입 자리의 내장 타입은 `candidates_at`이 만든다.
-        Place::Nothing | Place::Star { .. } | Place::Type => {}
+        Place::Nothing | Place::Star { .. } | Place::Type(_) => {}
         Place::Relation(place) => {
             schema_names(tree, missing, &mut out);
             search_path_relations(tree, *place == RelationPlace::WithAlias, missing, &mut out);
@@ -1991,6 +1996,66 @@ mod tests {
         );
     }
 
+    /// 타입 자리마다 서버가 받는 타입만 낸다. PostgreSQL `SERIAL`은 열 정의에만, MySQL `SIGNED`는 `CAST`에만 있고
+    /// MySQL `CAST`는 몇 가지 타입만 받는다.
+    #[test]
+    fn type_slots_offer_types_valid_there() {
+        let labels_in = |text: &str, dialect| -> Vec<String> {
+            items_in(text, dialect, Trigger::Invoked)
+                .into_iter()
+                .map(|item| item.label)
+                .collect()
+        };
+        let column = labels_in("CREATE TABLE t (id ", SqlDialect::Postgres);
+        assert!(column.contains(&"BIGSERIAL".to_owned()), "{column:?}");
+        for text in [
+            "SELECT x::",
+            "SELECT CAST(x AS ",
+            "ALTER TABLE t ALTER COLUMN c TYPE ",
+        ] {
+            let conversion = labels_in(text, SqlDialect::Postgres);
+            assert!(conversion.contains(&"INTEGER".to_owned()), "{text}");
+            assert!(
+                !conversion.iter().any(|label| label.ends_with("SERIAL")),
+                "{text}: {conversion:?}"
+            );
+        }
+        let column = labels_in("CREATE TABLE t (id ", SqlDialect::MySql);
+        assert!(column.contains(&"VARCHAR".to_owned()), "{column:?}");
+        assert!(!column.contains(&"SIGNED".to_owned()), "{column:?}");
+        let cast = labels_in("SELECT CAST(x AS ", SqlDialect::MySql);
+        assert!(cast.contains(&"UNSIGNED".to_owned()), "{cast:?}");
+        assert!(!cast.contains(&"VARCHAR".to_owned()), "{cast:?}");
+        assert!(!cast.contains(&"INT".to_owned()), "{cast:?}");
+    }
+
+    /// SQLite 열 정의는 타입을 빼도 되어 열 제약 키워드도 낸다. PostgreSQL 방언은 타입을 꼭 써서 타입만이다.
+    #[test]
+    fn sqlite_column_definition_offers_keywords_too() {
+        let found = items_in("CREATE TABLE t (id pri", SqlDialect::Sqlite, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "PRIMARY"),
+            [("키워드".to_owned(), "PRIMARY ".to_owned())]
+        );
+        let found = items_in(
+            "CREATE TABLE t (id inte",
+            SqlDialect::Sqlite,
+            Trigger::Typed,
+        );
+        assert_eq!(
+            item_rows(&found, "INTEGER"),
+            [("타입".to_owned(), "INTEGER ".to_owned())]
+        );
+        let found = items_in(
+            "CREATE TABLE t (id pri",
+            SqlDialect::Postgres,
+            Trigger::Typed,
+        );
+        assert_eq!(item_rows(&found, "PRIMARY"), [] as [(String, String); 0]);
+        let found = items_in("SELECT CAST(x AS pri", SqlDialect::Sqlite, Trigger::Typed);
+        assert_eq!(item_rows(&found, "PRIMARY"), [] as [(String, String); 0]);
+    }
+
     /// 트리에 함수 폴더가 있는 `public`(관계 `orders`). 함수 `fn_total`은 두 번 겹쳐 정의했고, 프로시저
     /// `fn_proc`과 대소문자가 섞인 `Fn_Mixed`가 있다.
     fn function_tree() -> CatalogTree {
@@ -2231,25 +2296,42 @@ mod tests {
         }
     }
 
-    /// 기본 설정은 설정이 생기기 전의 동작이다.
+    /// 함수로만 쓰는 키워드(`COALESCE`)는 함수를 내는 자리에서 함수 후보 하나다. 그래서 Ctrl+Space가 바로 넣는다.
+    /// 함수·타입 후보를 끄면 키워드로 낸다. 키워드로도 쓰는 이름(`LEFT`)은 둘 다다.
     #[test]
-    fn default_settings_keep_behavior() {
-        let tree = fixture();
-        for marked in [
-            "SELECT * FROM o|",
-            "select coun|",
-            "SELECT * FROM users u WHERE u.em|",
-            "sel|",
-            "select 1::inte|",
+    fn function_only_keyword_is_one_candidate() {
+        let found = with_settings(
+            None,
+            "select coales|",
+            Trigger::Invoked,
+            CompletionSettings::default(),
+        );
+        assert_eq!(rows(&found, "coalesce"), [("함수", "coalesce(")]);
+        assert_eq!(found.items.len(), 1, "{:?}", labels(&found));
+        for (dialect, text) in [
+            (SqlDialect::MySql, "SELECT coales"),
+            (SqlDialect::Sqlite, "SELECT coales"),
         ] {
-            let before = named(&tree, marked, Trigger::Typed);
-            let after = with_settings(
-                Some(&tree),
-                marked,
-                Trigger::Typed,
-                CompletionSettings::default(),
+            let found = items_in(text, dialect, Trigger::Invoked);
+            assert_eq!(
+                item_rows(&found, "COALESCE"),
+                [("함수".to_owned(), "COALESCE(".to_owned())],
+                "{dialect:?}"
             );
-            assert_eq!(before.items, after.items, "{marked}");
         }
+        let off = CompletionSettings {
+            functions: false,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(None, "select coales|", Trigger::Invoked, off);
+        assert_eq!(rows(&found, "coalesce"), [("키워드", "coalesce ")]);
+        // 함수를 내지 않는 자리(열 별칭)에서는 키워드다.
+        let found = with_settings(
+            None,
+            "select 1 as coales|",
+            Trigger::Invoked,
+            CompletionSettings::default(),
+        );
+        assert_eq!(rows(&found, "coalesce"), [("키워드", "coalesce ")]);
     }
 }

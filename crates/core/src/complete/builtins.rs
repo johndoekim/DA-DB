@@ -290,6 +290,24 @@ pub(super) const POSTGRES_TYPES: &[&str] = &[
     "XML",
 ];
 
+/// 열 정의에만 쓰는 PostgreSQL 타입. 실제 타입이 아니라 열과 시퀀스를 함께 만드는 표기라 `::`·`CAST`·`ALTER … TYPE`은
+/// 받지 않는다.
+pub(super) const POSTGRES_COLUMN_ONLY_TYPES: &[&str] = &["BIGSERIAL", "SERIAL", "SMALLSERIAL"];
+
+/// PostgreSQL 키워드 가운데 함수로만 쓰는 이름(`is_function_keyword`). 문법에 따로 적힌 함수다.
+pub(super) const POSTGRES_FUNCTION_KEYWORDS: &[&str] = &[
+    "COALESCE",
+    "EXTRACT",
+    "GREATEST",
+    "JSON_OBJECT",
+    "LEAST",
+    "NULLIF",
+    "OVERLAY",
+    "POSITION",
+    "SUBSTRING",
+    "TRIM",
+];
+
 pub(super) const MYSQL_FUNCTIONS: &[BuiltinFunction] = &[
     scalar("ABS"),
     scalar("ADDDATE"),
@@ -482,7 +500,6 @@ pub(super) const MYSQL_TYPES: &[&str] = &[
     "NUMERIC",
     "REAL",
     "SET",
-    "SIGNED",
     "SMALLINT",
     "TEXT",
     "TIME",
@@ -490,10 +507,38 @@ pub(super) const MYSQL_TYPES: &[&str] = &[
     "TINYBLOB",
     "TINYINT",
     "TINYTEXT",
-    "UNSIGNED",
     "VARBINARY",
     "VARCHAR",
     "YEAR",
+];
+
+/// MySQL·MariaDB `CAST(… AS`가 받는 타입. 열 타입과 다르다(`SIGNED`는 여기에만, `VARCHAR`·`INT`는 열에만). 네 서버가
+/// 모두 받는 것만 둔다(MySQL의 `JSON`·`REAL`·`YEAR`는 MariaDB 서버가 받지 않는다).
+pub(super) const MYSQL_CAST_TYPES: &[&str] = &[
+    "BINARY", "CHAR", "DATE", "DATETIME", "DECIMAL", "DOUBLE", "FLOAT", "NCHAR", "SIGNED", "TIME",
+    "UNSIGNED",
+];
+
+/// MySQL·MariaDB 키워드 가운데 함수로만 쓰는 이름(`is_function_keyword`). 창 함수와 집계 함수 이름이 키워드다.
+/// `MOD`(연산자), `REPEAT`(반복문), `WEEK`(간격 단위), `UTC_DATE`(괄호 없이도 부른다) 같은 이름은 키워드로도 쓴다.
+pub(super) const MYSQL_FUNCTION_KEYWORDS: &[&str] = &[
+    "AVG",
+    "COALESCE",
+    "CUME_DIST",
+    "DENSE_RANK",
+    "FIRST_VALUE",
+    "JSON_VALUE",
+    "LAG",
+    "LAST_VALUE",
+    "LEAD",
+    "NTH_VALUE",
+    "NTILE",
+    "PERCENT_RANK",
+    "RANK",
+    "ROW_NUMBER",
+    "SYSDATE",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
 ];
 
 pub(super) const SQLITE_FUNCTIONS: &[BuiltinFunction] = &[
@@ -573,6 +618,10 @@ pub(super) const SQLITE_FUNCTIONS: &[BuiltinFunction] = &[
     scalar("UPPER"),
     scalar("ZEROBLOB"),
 ];
+
+/// SQLite 키워드 가운데 함수로만 쓰는 이름(`is_function_keyword`). 키워드와 겹치는 내장 함수는 `REPLACE`(키워드로도
+/// 쓴다)뿐이다.
+pub(super) const SQLITE_FUNCTION_KEYWORDS: &[&str] = &[];
 
 pub(super) const SQLITE_TYPES: &[&str] = &[
     "ANY", "BLOB", "BOOLEAN", "DATE", "DATETIME", "INT", "INTEGER", "NUMERIC", "REAL", "TEXT",
