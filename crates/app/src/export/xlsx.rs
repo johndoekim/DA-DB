@@ -114,11 +114,13 @@ impl<W: Write> XlsxBody<W> {
         let row = self.row + 1;
         self.line.clear();
         let _ = write!(self.line, r#"<row r="{row}">"#);
+        // 다음 시트에서 다시 만들면 다시 세므로, 쓴 행의 것만 더한다.
+        let mut cut = 0;
         for (&col, letter) in cols.iter().zip(&self.letters) {
             if let Some(value) = value(col)
                 && write_xlsx_cell(&mut self.line, letter, row, value, zone) == XlsxCell::Cut
             {
-                self.cut += 1;
+                cut += 1;
             }
         }
         self.line.push_str("</row>");
@@ -134,6 +136,7 @@ impl<W: Write> XlsxBody<W> {
         }
         self.zip.write_all(self.line.as_bytes())?;
         self.row = row;
+        self.cut += cut;
         Ok(())
     }
 
@@ -169,7 +172,9 @@ impl<W: Write> XlsxBody<W> {
         self.line.push_str(XLSX_SHEET_START);
         self.line.push_str(r#"<row r="1">"#);
         for (name, letter) in self.names.iter().zip(&self.letters) {
-            if write_xlsx_header(&mut self.line, letter, name) == XlsxCell::Cut {
+            // 머리글은 시트마다 같으므로 자른 칸은 첫 시트에서만 센다.
+            if write_xlsx_header(&mut self.line, letter, name) == XlsxCell::Cut && self.sheets == 1
+            {
                 self.cut += 1;
             }
         }

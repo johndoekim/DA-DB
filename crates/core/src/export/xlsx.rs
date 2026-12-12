@@ -30,6 +30,9 @@ const SERIAL_1970: i64 = 25_569;
 /// (없는 1900-02-29) 그 앞 날짜의 일련번호가 하루 어긋나므로 그 앞은 글자로 쓴다.
 const FIRST_SERIAL_DAY: i64 = -25_508;
 const LAST_SERIAL_DAY: i64 = 2_932_896;
+/// 마지막 날(9999-12-31)에 일련번호로 쓰는 시각의 끝(하루 안의 마이크로초, 23:59:59.5 앞). 엑셀은 초로 반올림해
+/// 보이므로 그 뒤는 10000년이 되어 `####`로 보인다.
+const LAST_DAY_MICROS: i64 = MICROS_PER_DAY - 500_000;
 /// 엑셀이 지키는 수의 유효 자릿수.
 const EXCEL_DIGITS: usize = 15;
 /// 엑셀이 담는 가장 큰 수의 정수 자릿수(약 1.8e308).
@@ -246,14 +249,17 @@ fn write_datetime(
     zone: &dyn UtcOffsetSource,
 ) -> XlsxCell {
     let days = micros.div_euclid(MICROS_PER_DAY);
-    if !(FIRST_SERIAL_DAY..=LAST_SERIAL_DAY).contains(&days) {
+    let in_day = micros.rem_euclid(MICROS_PER_DAY);
+    if !(FIRST_SERIAL_DAY..=LAST_SERIAL_DAY).contains(&days)
+        || (days == LAST_SERIAL_DAY && in_day >= LAST_DAY_MICROS)
+    {
         return write_plain_cell(out, column, row, value, zone);
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "일련번호는 3백만보다 작아 정확하다. 하루 안의 몫은 마이크로초까지면 된다"
     )]
-    let serial = (days + SERIAL_1970) as f64 + fraction_of_day(micros.rem_euclid(MICROS_PER_DAY));
+    let serial = (days + SERIAL_1970) as f64 + fraction_of_day(in_day);
     write_value_cell(
         out,
         column,

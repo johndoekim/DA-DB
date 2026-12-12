@@ -1234,12 +1234,12 @@ struct FinishingExport {
     file: FileRows,
 }
 
-/// 다시 실행해 내보낼 파일과 방법(#83). 내보내기 창을 연 때의 열과 거르기다.
+/// 다시 실행해 내보낼 파일과 방법(#83). 저장 위치를 고른 때의 열과 거르기다(그새 결과가 바뀌었으면 내보내지 않는다).
 #[derive(Debug, PartialEq)]
 pub struct RerunFile {
     path: PathBuf,
     spec: ExportSpec,
-    /// 창을 연 때의 열 이름. 다시 실행한 결과의 열 이름이 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않는다.
+    /// 저장 위치를 고른 때의 열 이름. 다시 실행한 결과의 열 이름이 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않는다.
     names: Box<[Box<str>]>,
     col_order: Vec<usize>,
     filters: Arc<[RowFilter]>,
@@ -1754,7 +1754,7 @@ impl ResultPanel {
         }
     }
 
-    /// 다시 실행한 결과의 열 정보가 왔다(#83). 열 이름이 내보내기 창을 연 때와 같으면 표에 받지 않고 파일에 쓰기
+    /// 다시 실행한 결과의 열 정보가 왔다(#83). 열 이름이 저장 위치를 고른 때와 같으면 표에 받지 않고 파일에 쓰기
     /// 시작한다. 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않고 알린다. 결과는 표에 받는다.
     fn start_rerun_export(&mut self, cx: &mut Context<Self>) {
         let Some((run, file)) = self.pending_rerun.take() else {

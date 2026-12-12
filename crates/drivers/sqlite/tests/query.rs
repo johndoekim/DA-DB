@@ -505,12 +505,14 @@ async fn insert_export_round_trips() {
          INSERT INTO src VALUES
            (1, 'it''s \\ back\nslash 한글', x'00ff', 1.5, 10.25, 'x', 7),
            (2, '', x'', 9e999, -0.5, NULL, 'text'),
-           (3, NULL, NULL, -9e999, NULL, NULL, x'01');"
+           (3, NULL, NULL, -9e999, NULL, NULL, x'01'),
+           (4, 'a' || char(0) || 'b', NULL, 2.0, NULL, NULL, 2.0);"
     ));
     let mut conn = connect(&db.config()).await;
 
     let statements = insert_statements(&mut *conn, "SELECT * FROM src", "dst").await;
-    assert_eq!(statements.len(), 3);
+    // 4행: 글자 안의 NUL과, 타입 없는 열의 소수점 없는 실수(정수가 되면 안 된다)(#83 최종 검토).
+    assert_eq!(statements.len(), 4);
     for sql in &statements {
         assert_eq!(command(&mut *conn, sql).await, Some(1), "{sql}");
     }

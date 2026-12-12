@@ -106,18 +106,22 @@ impl ExportFile {
     /// 파일을 만들거나 쓰지 못하면 그 에러다.
     pub fn create(path: &Path, part: PathBuf, spec: &ExportSpec) -> io::Result<Self> {
         let out = BufWriter::new(File::create(&part)?);
-        // 만든 뒤 실패하면 `file`을 버리며 `.part`를 지운다.
-        let mut file = Self {
+        let body = match spec {
+            ExportSpec::Xlsx => {
+                XlsxBody::new(out, chrono::Local::now().naive_local()).map(Body::Xlsx)
+            }
+            spec => TextBody::new(out, spec).map(Body::Text),
+        };
+        // 앞부분을 쓰다 실패하면 몸통(과 파일)은 이미 버려졌으므로 `.part`만 지운다.
+        let body = body.inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        Ok(Self {
             target: path.to_owned(),
             part,
-            body: None,
+            body: Some(body),
             scratch: FilterScratch::default(),
-        };
-        file.body = Some(match spec {
-            ExportSpec::Xlsx => Body::Xlsx(XlsxBody::new(out, chrono::Local::now().naive_local())?),
-            spec => Body::Text(TextBody::new(out, spec)?),
-        });
-        Ok(file)
+        })
     }
 
     /// 열 이름(CSV 머리글 줄, JSON 키, SQL 열 목록, XLSX 머리글 행)을 `cols`(결과 열 번호) 순서로 쓴다.
@@ -954,6 +958,31 @@ mod tests {
         assert_eq!(notes.cut, 1);
         let sheet = xlsx_entry(&path, "xl/worksheets/sheet1.xml");
         assert!(sheet.contains(&format!("<t>{}</t>", "가".repeat(32_767))));
+    }
+
+    /// 시트마다 다시 쓰는 머리글의 잘린 칸은 한 번만 센다.
+    #[test]
+    fn xlsx_counts_cut_header_once() {
+        let long_name = "열".repeat(40_000);
+        let columns: Arc<[ColumnInfo]> = Arc::from([
+            ColumnInfo::new(long_name.as_str(), "int8", ColumnKind::Int),
+            ColumnInfo::new("b", "text", ColumnKind::Text),
+        ]);
+        let mut three = ResultRows::new(Arc::clone(&columns));
+        three
+            .push_chunk(chunk(&[(1, "a"), (2, "b"), (3, "c")]))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut file = ExportFile::create(&path, new_part_path(&path), &ExportSpec::Xlsx).unwrap();
+        file.set_sheet_rows(2);
+        file.write_header(&columns, &[0, 1]).unwrap();
+        file.write_rows(&three, &RowView::Received, &[], &[0, 1], &FixedOffset::UTC)
+            .unwrap();
+        let (_path, notes) = file.finish().unwrap();
+
+        assert_eq!(notes.sheets, 3);
+        assert_eq!(notes.cut, 1);
     }
 
     /// 쓰는 작업은 형식마다 끝 진행에 바꾼 것을 싣고, 그만두면 `.part`를 남기지 않는다.

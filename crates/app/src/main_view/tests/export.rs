@@ -541,6 +541,35 @@ fn rerun_export_without_rows_leaves_no_file(cx: &mut TestAppContext) {
     assert_eq!(super::editor_text(cx, &view), ROWS, "에디터 글은 그대로다");
 }
 
+/// 다시 실행한 결과의 열이 고를 때와 다르면(그새 테이블이 바뀜) 열 순서와 거르기가 다른 열에 걸리므로 쓰지 않고,
+/// 결과는 표에 받는다.
+#[gpui_kit::test]
+fn rerun_export_with_changed_columns_fills_table(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, ROWS);
+    state.rename_columns.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("changed.csv");
+
+    rerun_export_to(cx, handle, &view, &path);
+
+    assert_eq!(
+        wait_notice(cx, handle),
+        "다시 실행한 결과의 열이 달라 CSV로 내보내지 않았다. 결과는 표에 받는다"
+    );
+    settle(cx, |cx| super::row_count(cx, &view) > 0);
+    assert!(
+        !matches!(
+            query_state(cx, &view),
+            QueryState::Exporting { .. } | QueryState::Exported { .. }
+        ),
+        "{:?}",
+        query_state(cx, &view)
+    );
+    assert!(!path.exists());
+    assert!(!has_part(&path));
+}
+
 #[gpui_kit::test]
 fn rerun_export_of_server_sorted_result_reruns_wrapped_sql(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = connected(cx);

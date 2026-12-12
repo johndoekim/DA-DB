@@ -236,7 +236,7 @@ impl Default for FakeCatalog {
     }
 }
 
-use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns};
+use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns, renamed_fake_columns};
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
@@ -272,6 +272,8 @@ pub struct FakeState {
     pub refuse_server_sort: AtomicBool,
     /// 켜면 드라이버의 SQL 방언이 `MySQL`이다(#83 고정 탭의 방언). 연결하기 전에 정한다. 끄면(기본) `PostgreSQL`이다.
     pub mysql_dialect: AtomicBool,
+    /// 켜면 `fake rows` 결과의 첫 열 이름이 `renamed_id`다(#83 다시 실행해 내보낼 때 테이블이 바뀐 경우).
+    pub rename_columns: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
@@ -853,8 +855,13 @@ impl FakeConnection {
             let total = rows
                 .parse()
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
+            let columns = if self.state.rename_columns.load(Ordering::SeqCst) {
+                renamed_fake_columns()
+            } else {
+                fake_columns()
+            };
             return Ok(Execution::Rows(Box::new(FakeStream {
-                columns: fake_columns(),
+                columns,
                 next: 0,
                 total,
                 order,

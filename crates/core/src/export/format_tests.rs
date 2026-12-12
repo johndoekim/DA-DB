@@ -131,6 +131,9 @@ fn sql_literals_follow_dialect() {
     assert_eq!(sql(&text("a\\b"), Sqlite), "'a\\b'");
     assert_eq!(sql(&text("a\\b"), MySql), "'a\\\\b'");
     assert_eq!(sql(&text("x\0y"), MySql), "'x\\0y'");
+    // SQLite는 따옴표 글자 안의 NUL에서 문장을 끊어 읽는다.
+    assert_eq!(sql(&text("x\0y"), Sqlite), "'x' || char(0) || 'y'");
+    assert_eq!(sql(&text("\0"), Sqlite), "'' || char(0) || ''");
     assert_eq!(sql(&text("줄\n바꿈"), Postgres), "'줄\n바꿈'");
 
     let bytes = Value::Bytes(Box::new([1, 255]));
@@ -145,6 +148,11 @@ fn sql_literals_follow_dialect() {
     assert_eq!(sql(&Value::Float(f64::INFINITY), Sqlite), "9e999");
     assert_eq!(sql(&Value::Float(f64::NEG_INFINITY), Sqlite), "-9e999");
     assert_eq!(sql(&Value::Float(f64::NAN), Sqlite), "NULL");
+    // 타입 없는 SQLite 열에 넣어도 실수로 남게 소수점을 둔다.
+    assert_eq!(sql(&Value::Float(2.0), Sqlite), "2.0");
+    assert_eq!(sql(&Value::Float(-0.0), Sqlite), "-0.0");
+    assert_eq!(sql(&Value::Float(1e300), Sqlite), "1e+300");
+    assert_eq!(sql(&Value::Float(2.0), Postgres), "2");
 
     let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
     assert_eq!(
@@ -293,6 +301,27 @@ fn xlsx_dates_are_serial_numbers() {
     );
     let end_of_day = Time::from_micros(86_400_000_000).unwrap();
     assert_eq!(cell(&Value::Time(end_of_day)).0, text_cell("24:00:00"));
+
+    // 엑셀은 초로 반올림해 보이므로 9999-12-31 23:59:59.5부터는 10000년(`####`)이 된다. 그 시각은 글자로 쓴다.
+    let last_second = Timestamp::new(
+        date(9999, 12, 31),
+        Time::from_hms_micro(23, 59, 59, 0).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        cell(&Value::Timestamp(last_second))
+            .0
+            .contains("<v>2958465.99998")
+    );
+    let last_micro = Timestamp::new(
+        date(9999, 12, 31),
+        Time::from_micros(86_400_000_000 - 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cell(&Value::Timestamp(last_micro)).0,
+        text_cell("9999-12-31 23:59:59.999999")
+    );
 }
 
 #[test]

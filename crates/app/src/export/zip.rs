@@ -292,6 +292,65 @@ mod tests {
         assert_eq!(read("dir/big.bin"), big);
     }
 
+    /// 앞에서부터 차례로 읽는 쪽(중앙 디렉터리를 보지 않음)이 보는 것: 로컬 머리는 크기·CRC 없이 플래그 3번 비트를
+    /// 켜고, 압축한 데이터 바로 뒤의 데이터 서술자가 중앙 디렉터리와 같은 CRC·크기를 들며, 그 뒤에 다음 로컬 머리가
+    /// 온다(#83 최종 검토).
+    #[test]
+    fn local_headers_and_descriptors_walk_in_order() {
+        let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let u32_at = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let mut zip = ZipWriter::new(Vec::new(), at());
+        zip.start_entry("a.txt").unwrap();
+        zip.write_all("가나다".repeat(1_000).as_bytes()).unwrap();
+        zip.start_entry("empty").unwrap();
+        zip.start_entry("b.xml").unwrap();
+        zip.write_all(b"<x/>").unwrap();
+        let bytes = zip.finish().unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+        let mut at = 0;
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index).unwrap();
+            assert_eq!(u64::try_from(at).unwrap(), entry.header_start());
+            assert_eq!(u32_at(&bytes, at), 0x0403_4b50, "로컬 머리");
+            assert_eq!(
+                u16_at(&bytes, at + 6) & 0x0008,
+                0x0008,
+                "데이터 서술자 플래그"
+            );
+            assert_eq!(u16_at(&bytes, at + 8), 8, "deflate");
+            assert_eq!(
+                [
+                    u32_at(&bytes, at + 14),
+                    u32_at(&bytes, at + 18),
+                    u32_at(&bytes, at + 22)
+                ],
+                [0, 0, 0],
+                "CRC와 크기는 서술자에 쓴다"
+            );
+            let name_len = usize::from(u16_at(&bytes, at + 26));
+            let extra_len = usize::from(u16_at(&bytes, at + 28));
+            assert_eq!(&bytes[at + 30..at + 30 + name_len], entry.name_raw());
+            let data = at + 30 + name_len + extra_len;
+            let descriptor = data + usize::try_from(entry.compressed_size()).unwrap();
+            assert_eq!(u32_at(&bytes, descriptor), 0x0807_4b50, "데이터 서술자");
+            assert_eq!(u32_at(&bytes, descriptor + 4), entry.crc32());
+            assert_eq!(
+                u64::from(u32_at(&bytes, descriptor + 8)),
+                entry.compressed_size()
+            );
+            assert_eq!(u64::from(u32_at(&bytes, descriptor + 12)), entry.size());
+            at = descriptor + 16;
+        }
+        assert_eq!(
+            u32_at(&bytes, at),
+            0x0201_4b50,
+            "서술자 뒤는 중앙 디렉터리다"
+        );
+    }
+
     #[test]
     fn dos_stamp_packs_local_time() {
         let (time, date) = dos_stamp(at());
