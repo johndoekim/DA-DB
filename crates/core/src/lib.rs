@@ -10,6 +10,7 @@ mod connection;
 mod driver;
 mod error;
 mod export;
+mod filter;
 mod ident;
 mod result;
 mod sql_check;
@@ -42,6 +43,7 @@ pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };
 pub use export::{CSV_BOM, TextTable, write_field, write_name};
+pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
 pub use sql_check::{

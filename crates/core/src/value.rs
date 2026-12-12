@@ -17,7 +17,7 @@ pub use interval::Interval;
 pub use nested::{Array, ArrayDim, Range, RangeBound};
 pub use network::{Inet, InetKind};
 pub use order::compare_values;
-pub(crate) use order::order_text;
+pub(crate) use order::{compare_decimal_text, compare_float, is_finite_decimal, order_text};
 pub use view::{
     ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, cut_long_line, hex_dump,
     pretty_json, pretty_xml,

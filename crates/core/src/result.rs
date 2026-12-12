@@ -227,6 +227,12 @@ impl ResultRows {
     /// `row`행 `col`열의 값. 범위 밖이면 `None`.
     #[must_use]
     pub fn cell(&self, row: usize, col: usize) -> Option<&Value> {
+        self.row(row)?.get(col)
+    }
+
+    /// `row`행의 값(열 순서). 범위 밖이면 `None`. 한 행의 여러 칸을 읽을 때 묶음을 한 번만 찾는다.
+    #[must_use]
+    pub fn row(&self, row: usize) -> Option<&[Value]> {
         if row >= self.row_count {
             return None;
         }
@@ -235,7 +241,7 @@ impl ResultRows {
             .partition_point(|&start| start <= row)
             .checked_sub(1)?;
         let start = *self.chunk_starts.get(chunk_ix)?;
-        self.chunks.get(chunk_ix)?.row(row - start)?.get(col)
+        self.chunks.get(chunk_ix)?.row(row - start)
     }
 
     /// `col`열로 정렬한 행 순서. `i`번째 값은 정렬했을 때 `i`번째에 올 행의 번호(받은 순서)다.
@@ -252,12 +258,7 @@ impl ResultRows {
             return (0..total).collect();
         }
         // 셀을 찾는 이진 탐색을 비교마다 하지 않도록 열의 값 참조를 한 번 모은다.
-        let values: Vec<&Value> = self
-            .chunks
-            .iter()
-            .flat_map(|chunk| (0..chunk.row_count()).filter_map(move |row| chunk.row(row)))
-            .filter_map(|row| row.get(col))
-            .collect();
+        let values = self.column_values(col);
         // 출력 글자로 비교하는 값(배열 등)은 비교마다 글자를 만들지 않도록 행마다 한 번 만들어 둔다.
         // 그런 값이 없는 열(대부분)은 만들지 않는다.
         let texts: Vec<Option<String>> = if values.iter().any(|value| {
@@ -288,6 +289,19 @@ impl ResultRows {
             SortDirection::Descending => order.sort_by(|&a, &b| compare(b, a)),
         }
         order
+    }
+
+    /// `col`열 값의 참조를 받은 순서로 모은다. 행마다 셀을 찾는 이진 탐색을 하지 않으려고 쓴다(정렬, 거르기).
+    /// `col`이 범위 밖이면 빈 배열이다.
+    pub(crate) fn column_values(&self, col: usize) -> Vec<&Value> {
+        if col >= self.columns.len() {
+            return Vec::new();
+        }
+        let mut values = Vec::with_capacity(self.row_count);
+        for chunk in &self.chunks {
+            values.extend((0..chunk.row_count()).filter_map(|row| chunk.row(row)?.get(col)));
+        }
+        values
     }
 }
 
@@ -369,6 +383,11 @@ mod tests {
         assert_eq!(rows.cell(2, 0), Some(&Value::Int(4)));
         assert_eq!(rows.cell(5, 0), None);
         assert_eq!(rows.cell(0, 2), None);
+        assert_eq!(
+            rows.row(3),
+            Some([Value::Int(100), Value::Int(101)].as_slice())
+        );
+        assert_eq!(rows.row(5), None);
     }
 
     #[test]

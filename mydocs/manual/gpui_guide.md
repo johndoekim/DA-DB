@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-10
+last_verified: 2026-12-12
 ---
 
 # GPUI 작업 시 주의
@@ -32,7 +32,12 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **입력란을 쓸 수 없게 할 때는 요소에 넘긴다**: `Input` 요소는 그릴 때마다 요소의 `disabled` 값(기본 `false`)을 상태에 덮어쓴다(`gpui-component` `input/input.rs`의 `state.set_disabled(self.disabled, cx)`). 상태의 `set_disabled`만 부르면 다음 그리기에서 풀린다. `Input::new(&state).disabled(...)`로 넘긴다(#19에서 찾았다. #18의 비밀번호 입력란이 이 때문에 막히지 않았다).
 - **헤드리스 테스트에서 요소 찾기**: `find(id)`는 `Input`, `Button`, `Label` 같은 컴포넌트만 찾는다. 일반 `div`의 id는 경로에만 남는다. 화면 문구를 확인하려면 `Label`로 그리고 `find(id).value()`로 읽는다. 입력란은 `aria_label`로 이름을 붙이면 UI Automation(`scripts/check_ime.ps1`)에서도 찾을 수 있다.
   - 일반 `div`도 `.test_support()`를 달면 그 id로 찾힌다. 칸이 그려졌는지(있고 없음)를 시험하려면 달아야 한다. 달지 않으면 "없다"는 확인이 늘 참이라 아무것도 확인하지 못한다(#27, 연결 대화상자의 입력란 줄).
+  - 테스트 찾기(`try_find`, `exists`)도 같다. 접근성 노드가 있는 요소(단추, `Label`, 입력란)만 찾는다. 줄이 열렸는지는 그 안의 단추로 본다(#67 거르기 줄).
+  - 입력란의 `disabled`는 테스트 요소(`ElementSnapshot::disabled()`)에 나오지 않는다(`None`). 쓸 수 없는 입력란은 글자를 받지 않고 Enter 이벤트(`InputEvent::PressEnter`)도 내지 않으므로, 글자가 들어가지 않는지로 확인한다(#67).
+  - 메뉴 항목 이름은 `window.within("popup-menu").find_all_by_role(gpui_kit::Role::MenuItem)`의 `label()`로 읽는다. `within("popup-menu").click(번호)`의 번호는 구분선도 센다(#67).
   - `Select`의 펼친 목록 항목은 헤드리스 테스트의 id로도, UI Automation의 이름으로도 찾을 수 없다. 테스트는 선택 상자에 `set_selected_index`를 부르고 `SelectEvent::Confirm(Some(값))`을 `emit`해, 화면이 받는 구독을 그대로 지나게 한다(`ConnectionForm::set_driver`). 실제 앱에서는 선택 상자를 눌러 연 뒤 키보드(아래, Enter)로 고른다.
+- **찾기가 되는 `Select`는 고른 값으로 읽는다**(#67): `SelectState`의 `selected_index`는 목록 상태의 번호라 찾기로 줄어든 목록을 따라갈 수 있다. 항목은 값 타입을 가진 `SelectItem`(`type Value`, `title()`, `value()`)으로 만들고 `selected_value()`·`set_selected_value(&값, window, cx)`를 쓴다(`result_filter.rs`의 `ColumnItem`, 이름이 같은 열을 결과 열 번호로 가린다).
+- **입력란의 Ctrl+F는 찾기다**(#67): GPUI Kit 입력란은 `Input` 문맥에 `ctrl-f`(찾기)를 묶는다. 바깥 뷰에 같은 키를 묶어도 입력란에 포커스가 있으면 입력란이 받는다. 결과 패널의 Ctrl+F(거르기)는 포커스가 패널 안에 있을 때만 듣는다. 화면 테스트는 표에 먼저 포커스를 준다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
 - **`DataTable`의 정렬·열 옮기기·셀 선택**(#23, `result_panel.rs`)
   - 정렬 아이콘은 내림차순 → 오름차순 → 원래 순서로 돈다. delegate의 `perform_sort`가 불린다. 오래 걸리는 정렬은 백그라운드 실행기에서 하고 번호로 늦은 결과를 버린다.

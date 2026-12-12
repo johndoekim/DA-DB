@@ -17,6 +17,9 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
 2번, Enter)로 SQLite를 고른 뒤 맨 마지막에 확인한다. SSH 칸은 "SSH 터널" 탭을 열고 터널을 켠 뒤, 인증을 키보드(아래 화살표 1번,
 Enter)로 "개인 키 파일"로 바꿔 확인한다. 기록 검색(#64)은 에디터 위 줄의 "기록" 단추로 연 실행 기록 창의 검색칸이다. 그 창의
 Enter는 고른 기록을 에디터에 넣는 키라 C3는 하지 않는다. 끝나면 Esc로 창을 닫고 대화상자 입력란으로 넘어간다.
+거르기 값(#67)은 결과 표 거르기 줄의 값 칸이다. 결과가 있어야 줄이 열리므로 -Connect를 줄 때만 확인한다. 에디터에서
+SELECT 'x' AS name 을 실행하고 상태 줄의 "거르기" 단추로 줄을 연다. 그 칸의 Enter는 조건을 더하고 칸을 비우므로, C3는
+칸이 비고 칩 'name = "한글"'이 생겼는지 본다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다(SSH 탭은 "키 암호를 키체인에 저장"도). C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -60,7 +63,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -323,6 +326,30 @@ function Open-HistoryWindow {
   '실행 기록 창을 열었다' | Out-Host
 }
 
+# 결과 표의 거르기 줄을 연다(#67). 에디터에서 글자 열 하나짜리 결과를 실행하고 상태 줄의 "거르기" 단추를 누른다.
+function Open-FilterBar {
+  if (Find-Named '거르기 값') { return }
+  $editor = Find-Named 'SQL 에디터'
+  if (-not $editor) { throw 'SQL 에디터를 찾지 못했다' }
+  Clear-Target $editor
+  Set-Hangul $false
+  # 끝의 빈칸은 자동완성 메뉴를 닫는다.
+  Send-Text "SELECT 'x' AS name "
+  Send-Vk $VK.RETURN @($VK.CONTROL)
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not (Find-Named '거르기')) {
+    if ((Get-Date) -gt $deadline) { throw "결과가 나오지 않아 '거르기' 단추가 없다" }
+    Start-Sleep -Milliseconds 200
+  }
+  Invoke-Named '거르기'
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not (Find-Named '거르기 값')) {
+    if ((Get-Date) -gt $deadline) { throw '거르기 줄이 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  '거르기 줄을 열었다' | Out-Host
+}
+
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
 $FieldKeys = @{
   '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file'; '파일' = 'path'
@@ -480,7 +507,15 @@ try {
   foreach ($target in $ordered) {
     $isEditor = $target -eq 'SQL 에디터'
     $isHistory = $target -eq '기록 검색'
+    $isFilter = $target -eq '거르기 값'
+    if ($isFilter -and -not $Connect) {
+      $line = '거르기 값: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)'
+      $line | Out-Host
+      $script:report += $line
+      continue
+    }
     if ($isHistory) { Open-HistoryWindow }
+    if ($isFilter) { Open-FilterBar }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
@@ -494,6 +529,12 @@ try {
     }
     elseif ($isHistory) {
       # 기록 창의 Enter는 고른 기록을 에디터에 넣고 창을 닫는다. 조합 확정은 C1·C2와 C4~C8이 본다.
+    }
+    elseif ($isFilter) {
+      # 거르기 값 칸의 Enter는 조건을 더하고 칸을 비운다. 마지막 글자까지 들어갔는지는 칩 글자로 본다.
+      Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
+        param($v) (-not $v) -and [bool](Find-Named 'name = "한글"')
+      }
     }
     else {
       Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
