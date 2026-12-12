@@ -8,13 +8,14 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
     SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, server_sort_sql,
-    write_field, write_name,
+    source_relation, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -40,6 +41,7 @@ use crate::export::{
     self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
     default_file_name,
 };
+use crate::export_dialog::{ExportChoice, ExportForm, open_export_dialog};
 use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
@@ -69,8 +71,8 @@ gpui_kit::actions!(
         CopySelection,
         /// 고른 셀·행·열을 열 이름과 함께 복사한다.
         CopyWithHeaders,
-        /// 보이는 탭을 CSV 파일로 내보낸다.
-        ExportCsv,
+        /// 내보내기 창을 띄워 보이는 탭을 파일로 내보낸다(#83).
+        ExportResult,
         /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 위로 옮긴다(#66).
         PreviousRow,
         /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 아래로 옮긴다(#66).
@@ -969,7 +971,27 @@ struct ResultTab {
     label: SharedString,
     /// 첫 묶음 뒤에 행이 더 있었다(받아서 버렸다).
     truncated: bool,
+    /// 결과를 낸 문장. 모르면(실행한 문장이 없다) `None`.
+    source: Option<ResultSource>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 결과를 낸 문장의 방언과, 그 문장이 읽은 관계(#83). SQL `INSERT` 내보내기가 값을 쓸 방언과 테이블 이름의 처음
+/// 값이다. 고정 탭은 고정할 때의 것을 든다.
+#[derive(Debug, Clone)]
+struct ResultSource {
+    dialect: SqlDialect,
+    /// 문장이 관계 하나만 읽으면 그 이름 글자([`source_relation`]).
+    relation: Option<Box<str>>,
+}
+
+impl ResultSource {
+    fn of(statement: &str, dialect: SqlDialect) -> Self {
+        Self {
+            dialect,
+            relation: source_relation(statement, dialect).map(Into::into),
+        }
+    }
 }
 
 /// 고정 탭(#82). 다시 실행해도, 연결을 바꿔도 남는다. `tab.label`은 탭 줄 이름(`고정 n: 글 머리`)이고,
@@ -1031,6 +1053,13 @@ pub struct ResultPanel {
     parts: Vec<(u64, PathBuf)>,
     /// 다시 실행하거나 연결을 바꿀 때 파일을 끝내는 중이던 내보내기(36-1).
     finishing: Vec<FinishingExport>,
+    /// 내보내기 창에서 마지막으로 고른 것(#83). 앱을 끌 때까지 다음 창의 처음 값이다.
+    export_choice: ExportChoice,
+    /// 지금 실행의 문장들. 세션과 나눠 가진다. 앞 문장 탭이 결과를 낸 문장을 찾는다(#83).
+    run_statements: Arc<[String]>,
+    /// 마지막으로 띄운 내보내기 창의 내용. 테스트가 창에서 고른다.
+    #[cfg(test)]
+    export_form: Option<gpui_kit::WeakEntity<ExportForm>>,
     /// 값 패널(#66). 처음 열 때 만든다.
     value_panel: Option<Entity<ValuePanel>>,
     /// 값 패널이 보이는(만드는 중 포함) 셀이나 행. 닫혀 있거나 안내를 보이면 `None`.
@@ -1414,6 +1443,10 @@ impl ResultPanel {
             export_dir: None,
             parts: Vec::new(),
             finishing: Vec::new(),
+            export_choice: ExportChoice::default(),
+            run_statements: Arc::from([]),
+            #[cfg(test)]
+            export_form: None,
             value_panel: None,
             panel_cell: None,
             copying: None,
@@ -1487,7 +1520,7 @@ impl ResultPanel {
                 .menu("복사", Box::new(CopySelection))
                 .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
                 .when(can_export, |menu| {
-                    menu.menu("CSV로 내보내기…", Box::new(ExportCsv))
+                    menu.menu("내보내기…", Box::new(ExportResult))
                 })
                 .when(cell_null.is_some() || filtered, PopupMenu::separator)
                 .when(cell_null.is_some(), |menu| {
@@ -1518,25 +1551,77 @@ impl ResultPanel {
         !delegate.rows.columns().is_empty() && !live_exporting
     }
 
-    /// 저장 창을 띄워 보이는 탭을 CSV로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
-    /// 폴더에서 열린다.
-    fn export_csv(&mut self, cx: &mut Context<Self>) {
-        self.choose_export_path(ExportSpec::CSV, cx);
-    }
-
-    /// 저장 창을 띄워 보이는 탭을 `spec`으로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
-    /// 폴더에서 열린다. 기본 이름의 확장자는 형식을 따른다.
-    fn choose_export_path(&mut self, spec: ExportSpec, cx: &mut Context<Self>) {
+    /// 내보내기 창(#83)을 띄운다. 처음 값은 지난번에 고른 것이고, SQL `INSERT`의 방언과 테이블 이름은 보이는 탭의
+    /// 결과를 낸 문장에서 정한다. `저장 위치 고르기…`를 누르면 저장 창을 띄운다.
+    fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_export(cx) {
             return;
         }
         let (generation, shown) = (self.generation, self.shown);
+        let source = self.shown_source();
+        let dialect = source.as_ref().map(|source| source.dialect);
+        let relation = source
+            .as_ref()
+            .and_then(|source| source.relation.as_deref());
+        let form = cx.new(|cx| ExportForm::new(&self.export_choice, relation, dialect, window, cx));
+        #[cfg(test)]
+        {
+            self.export_form = Some(form.downgrade());
+        }
+        let panel = cx.entity().downgrade();
+        open_export_dialog(
+            window,
+            cx,
+            &form,
+            Rc::new(move |choice, _, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.chose_export(choice, dialect, generation, shown, cx);
+                    })
+                    .ok();
+            }),
+        );
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// 내보내기 창에서 `저장 위치 고르기…`를 눌렀다. 고른 것을 기억하고 저장 창을 띄운다.
+    fn chose_export(
+        &mut self,
+        choice: ExportChoice,
+        dialect: Option<SqlDialect>,
+        generation: u64,
+        shown: ShownTab,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = choice.spec(dialect);
+        self.export_choice = choice;
+        if let Some(spec) = spec {
+            self.choose_export_path(spec, generation, shown, cx);
+        }
+    }
+
+    /// 저장 창을 띄워 보이는 탭을 `spec`으로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
+    /// 폴더에서 열린다. 기본 이름의 확장자는 형식을 따른다. `generation`과 `shown`은 내보내기 창을 연 때의
+    /// 결과와 탭이다. 그새 바뀌었으면 저장 창을 띄우지 않고 알린다.
+    fn choose_export_path(
+        &mut self,
+        spec: ExportSpec,
+        generation: u64,
+        shown: ShownTab,
+        cx: &mut Context<Self>,
+    ) {
+        let format = spec.format();
+        if generation != self.generation || shown != self.shown || !self.can_export(cx) {
+            self.notice = Some(result_changed_text(format).into());
+            cx.notify();
+            return;
+        }
         let folder = self
             .export_dir
             .clone()
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let format = spec.format();
         let name = default_file_name(chrono::Local::now().naive_local(), format);
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn(async move |panel, cx| {
@@ -1932,6 +2017,9 @@ impl ResultPanel {
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
+        // 세션과 나눠 가져 문장 글을 복사하지 않는다.
+        let statements: Arc<[String]> = statements.into();
+        self.run_statements = Arc::clone(&statements);
         let dialect = session.dialect();
         let server_sorted = matches!(origin, RunOrigin::ServerSort(_));
         self.sort_base = match origin {
@@ -2000,6 +2088,7 @@ impl ResultPanel {
         self.menu = None;
         self.sort_base = None;
         self.server_sortable = None;
+        self.run_statements = Arc::from([]);
     }
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
@@ -2320,10 +2409,16 @@ impl ResultPanel {
             .get(index)
             .cloned()
             .unwrap_or_else(|| tab_label(index, "").into());
+        let source = self
+            .sort_base
+            .as_ref()
+            .zip(self.run_statements.get(index))
+            .map(|(base, statement)| ResultSource::of(statement, base.dialect));
         self.earlier.push(ResultTab {
             table,
             label,
             truncated,
+            source,
             _subscriptions: subscriptions,
         });
         self.shown = ShownTab::Earlier(self.earlier.len() - 1);
@@ -2408,6 +2503,7 @@ impl ResultPanel {
             ),
         };
         let bytes = source.read(cx).delegate().rows.approx_bytes();
+        let result_source = self.shown_source();
         let Some(share) = ResultBudget::global(cx).pin(bytes) else {
             self.notice = Some(PIN_MEMORY_TEXT.into());
             cx.notify();
@@ -2426,6 +2522,7 @@ impl ResultPanel {
                 table,
                 label: pinned_label(self.pinned.len() + 1, &label).into(),
                 truncated,
+                source: result_source,
                 _subscriptions: subscriptions,
             },
             source_label: label,
@@ -2487,9 +2584,26 @@ impl ResultPanel {
         self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
 
+    /// 보이는 탭의 결과를 낸 문장(#83). 마지막 문장의 결과는 서버에서 정렬했어도 원래 문장이다.
+    fn shown_source(&self) -> Option<ResultSource> {
+        match self.shown_closed() {
+            Some(tab) => tab.source.clone(),
+            None => self
+                .sort_base
+                .as_ref()
+                .map(|base| ResultSource::of(&base.statement, base.dialect)),
+        }
+    }
+
     #[cfg(test)]
     pub fn shown_tab(&self) -> ShownTab {
         self.shown
+    }
+
+    /// 떠 있는(또는 마지막으로 띄운) 내보내기 창의 내용.
+    #[cfg(test)]
+    pub fn export_form(&self) -> Option<Entity<ExportForm>> {
+        self.export_form.as_ref()?.upgrade()
     }
 
     #[cfg(test)]
@@ -3060,7 +3174,9 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
     root.on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
         .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
         .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
-        .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
+        .on_action(cx.listener(|this, _: &ExportResult, window, cx| {
+            this.open_export(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &PreviousRow, _, cx| {
             this.move_row(RowStep::Previous, cx);
         }))
@@ -3156,11 +3272,9 @@ impl Render for ResultPanel {
                         )
                     })
                     .when(can_export, |this| {
-                        this.child(
-                            Button::new("export-csv")
-                                .label("CSV로 내보내기")
-                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
-                        )
+                        this.child(Button::new("export-open").label("내보내기").on_click(
+                            cx.listener(|this, _, window, cx| this.open_export(window, cx)),
+                        ))
                     })
                     .when(can_cancel, |this| {
                         this.child(

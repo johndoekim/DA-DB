@@ -53,6 +53,18 @@ pub enum SqlDialect {
     Sqlite,
 }
 
+impl SqlDialect {
+    /// 화면에 보일 이름(#83 SQL `INSERT` 내보내기 창).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL·MariaDB",
+            Self::Sqlite => "SQLite",
+        }
+    }
+}
+
 /// 실행 전에 확인을 받을 문장의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiskKind {

@@ -121,7 +121,8 @@ pub enum ExportSpec {
 }
 
 impl ExportSpec {
-    /// 지금까지와 같은 CSV(쉼표, UTF-8 BOM).
+    /// 처음 값과 같은 CSV(쉼표, UTF-8 BOM). 테스트가 쓴다.
+    #[cfg(test)]
     pub const CSV: Self = Self::Csv {
         separator: CsvSeparator::Comma,
         encoding: CsvEncoding::Utf8Bom,

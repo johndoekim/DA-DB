@@ -7,7 +7,6 @@
 //! 쓰기는 백그라운드 작업([`start`])이 한다. UI 스레드는 명령([`ToWriter`])을 보내고 진행([`FromWriter`])을 받기만
 //! 한다. 작업은 줄(XLSX는 행) 하나 분량의 버퍼를 되쓰므로, 메모리는 받은 묶음과 압축기 상태보다 늘지 않는다.
 
-#[expect(dead_code, reason = "3단계의 내보내기 창이 형식과 선택지를 고른다")]
 mod format;
 mod text;
 mod xlsx;
@@ -26,7 +25,9 @@ use dadb_core::{
 use gpui_kit::BackgroundExecutor;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-pub use format::{ExportFormat, ExportSpec, WriteNotes, default_file_name};
+pub use format::{
+    CsvEncoding, ExportFormat, ExportSpec, WriteNotes, default_file_name, separator_label,
+};
 
 use crate::local_zone::pc_time_zone;
 use crate::row_view::RowView;

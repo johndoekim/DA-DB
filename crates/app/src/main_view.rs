@@ -3208,6 +3208,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod commit;
+    mod export;
     mod file;
     mod filter;
     mod history;
@@ -5921,14 +5922,30 @@ mod tests {
         assert!(!exists(cx, handle, "popup-menu"));
     }
 
-    /// 보이는 탭의 "CSV로 내보내기" 버튼을 누른다. 저장 창은 떠 있는 채로 둔다.
-    fn click_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    /// 보이는 탭의 "내보내기" 단추를 눌러 내보내기 창을 띄운다.
+    fn open_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click("export-csv", cx);
+            window.click("export-open", cx);
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    /// 떠 있는 내보내기 창에서 `저장 위치 고르기…`를 누른다. 저장 창은 떠 있는 채로 둔다.
+    fn click_export_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("export-save", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 보이는 탭을 내보내기 창의 처음 값(CSV)으로 내보내기 시작한다. 저장 창은 떠 있는 채로 둔다.
+    fn click_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        open_export(cx, handle);
+        click_export_save(cx, handle);
     }
 
     /// 떠 있는 저장 창에서 `path`를 고른다.
@@ -5987,7 +6004,7 @@ mod tests {
     fn export_open_result_continues_to_end(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         assert!(
-            !exists(cx, handle, "export-csv"),
+            !exists(cx, handle, "export-open"),
             "열이 없으면 내보낼 것이 없다"
         );
         run_sql(cx, handle, &view, "fake rows 2500");
@@ -6118,7 +6135,7 @@ mod tests {
             QueryState::Exporting { .. }
         ));
         assert!(
-            !exists(cx, handle, "export-csv"),
+            !exists(cx, handle, "export-open"),
             "내보내는 동안 다시 누를 수 없다"
         );
 
@@ -6690,6 +6707,10 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
+        // 메뉴의 `내보내기…`는 내보내기 창을 띄운다.
+        assert!(exists(cx, handle, "export-save"));
+        assert!(!cx.did_prompt_for_new_path());
+        click_export_save(cx, handle);
         assert!(cx.did_prompt_for_new_path());
         let dir = tempfile::tempdir().unwrap();
         choose_path(cx, &dir.path().join("out.csv"));

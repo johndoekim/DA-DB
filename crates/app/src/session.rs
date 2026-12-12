@@ -154,7 +154,7 @@ impl SessionEvent {
 enum Command {
     Execute {
         run: RunId,
-        statements: Vec<String>,
+        statements: Arc<[String]>,
         first: ChunkLimit,
         earlier: usize,
     },
@@ -557,10 +557,16 @@ impl SessionHandle {
     ///
     /// 앞 문장이 열 있는 결과를 내면 처음 `earlier`개까지는 첫 묶음을 [`SessionEvent::Earlier`]로
     /// 보내고, 넘는 것은 [`EarlierResult::Dropped`]로 알린다. 어느 쪽이든 남은 행은 받아서 버린다.
-    pub fn execute(&self, run: RunId, statements: Vec<String>, first: ChunkLimit, earlier: usize) {
+    pub fn execute(
+        &self,
+        run: RunId,
+        statements: impl Into<Arc<[String]>>,
+        first: ChunkLimit,
+        earlier: usize,
+    ) {
         self.send(Command::Execute {
             run,
-            statements,
+            statements: statements.into(),
             first,
             earlier,
         });
@@ -803,7 +809,7 @@ async fn finish(
 /// 실행 하나: 같은 실행 번호로 순서대로 보낼 문장들.
 struct Batch {
     run: RunId,
-    statements: Vec<String>,
+    statements: Arc<[String]>,
     first: ChunkLimit,
     /// 첫 묶음을 보낼 앞 결과의 최대 수.
     earlier: usize,
