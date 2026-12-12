@@ -89,13 +89,13 @@
 
 ## 3단계: core 편집 판별
 
-- [ ] **1. 모듈**: `crates/core/src/edit.rs`(새)와 `edit/target.rs`, `edit/tests.rs`
-- [ ] **2. 문장의 테이블**
+- [x] **1. 모듈**: `crates/core/src/edit.rs`(새)와 `edit/target.rs`, `edit/tests.rs`
+- [x] **2. 문장의 테이블**
   - `sql_check/source.rs`에 `source_relation_name(statement, dialect) -> Option<(Option<Box<str>>, Box<str>)>`를 더한다.
     - `source_relation`의 글자를 서버가 읽는 이름(따옴표 벗기기, PostgreSQL 방언은 접기)으로 나눈다.
     - 이름이 셋 이상이면 `None`이다.
   - 따옴표 벗기기는 `complete/site.rs`의 `identifier_name`을 `sql_check` 쪽에서 같이 쓰도록 옮기거나 부른다.
-- [ ] **3. 판별 함수**
+- [x] **3. 판별 함수**
   - `edit_relation(statement, dialect, origins: &[Option<OriginName>]) -> Result<EditRelation, NotEditable>`
     - 문장이 테이블 하나만 읽고, 출처가 하나 이상 있고, 모두 같은 테이블이며 그 테이블이 문장의 테이블(이름, 적었으면 스키마)과 같아야 한다.
     - `EditRelation { schema, relation }`은 출처의 이름이다.
@@ -105,20 +105,20 @@
   - `edit_target(relation: EditRelation, origins, keys, dialect) -> Result<EditTarget, NotEditable>`
     - 결과에 열이 모두 있는 첫 키를 쓴다.
     - `EditTarget { schema, relation, columns: Box<[Option<Box<str>>]>, key: Box<[usize]> }`
-- [ ] **4. `NotEditable`**(`thiserror`, 화면에 그대로 보일 글)
+- [x] **4. `NotEditable`**(`thiserror`, 화면에 그대로 보일 글)
   - `NotOneRelation`
   - `NoTableColumns`
   - `OtherRelation`
   - `NoKey`
   - `KeyNotInResult { key: Box<[Box<str>]> }`
-- [ ] **5. 단위 테스트**
+- [x] **5. 단위 테스트**
   - 단순 `SELECT`, 별칭, 스키마, 따옴표 이름, 방언별 대소문자
   - 조인·서브쿼리 `FROM`·`UNION`·`WITH`·여러 문장
   - 출처가 다른 테이블(뷰)
   - 식 열은 읽기 전용
   - 같은 열 두 번
   - 키 고르기: 기본 키 우선, 결과에 없는 기본 키와 있는 고유 제약, NULL을 받는 고유 제약 제외, 식 글자 제약 제외
-- [ ] **6. 보고서와 커밋**: `Task #70: 3단계 - core 편집 판별`
+- [x] **6. 보고서와 커밋**: `Task #70: 3단계 - core 편집 판별`
 
 ## 4단계: 바꾸는 SQL
 

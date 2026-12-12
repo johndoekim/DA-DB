@@ -271,6 +271,54 @@ impl Lexer<'_> {
     }
 }
 
+/// 따옴표 식별자(`"…"`, `` `…` ``, SQLite `[…]`)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다(`[…]`에는
+/// 이스케이프가 없다).
+pub(crate) fn quoted_ident_closed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return false;
+    };
+    if quote == b'[' {
+        return bytes.ends_with(b"]");
+    }
+    let mut at = 1;
+    while at < bytes.len() {
+        if bytes[at] == quote {
+            if bytes.get(at + 1) == Some(&quote) {
+                at += 2;
+                continue;
+            }
+            return at + 1 == bytes.len();
+        }
+        at += 1;
+    }
+    false
+}
+
+/// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
+/// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL·SQLite 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
+pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
+    let text = &sql[token.span.clone()];
+    if token.kind == TokenKind::QuotedIdent {
+        if let Some(inner) = text.strip_prefix('[') {
+            return inner.strip_suffix(']').unwrap_or(inner).into();
+        }
+        let quote = &text[..1];
+        let inner = &text[1..];
+        let inner = if quoted_ident_closed(text) {
+            inner.strip_suffix(quote).unwrap_or(inner)
+        } else {
+            inner
+        };
+        inner.replace(&quote.repeat(2), quote).into()
+    } else {
+        match dialect {
+            SqlDialect::Postgres => text.to_ascii_lowercase().into(),
+            SqlDialect::MySql | SqlDialect::Sqlite => text.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TokenKind, lex, tokenize};

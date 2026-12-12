@@ -9,6 +9,7 @@ mod complete;
 mod connection;
 mod copy_out;
 mod driver;
+mod edit;
 mod error;
 mod export;
 mod filter;
@@ -43,6 +44,7 @@ pub use driver::{
     CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
     ResultStream, TargetForm, Transport,
 };
+pub use edit::{EditRelation, EditTarget, NotEditable, edit_relation, edit_target, row_keys};
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };

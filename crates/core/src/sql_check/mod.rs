@@ -34,6 +34,7 @@ pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_tr
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use sort::server_sort_sql;
 pub use source::source_relation;
+pub(crate) use source::source_relation_name;
 
 use std::borrow::Cow;
 use std::ops::Range;
