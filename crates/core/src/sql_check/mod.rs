@@ -28,10 +28,12 @@ mod ddl;
 pub(crate) mod lexer;
 mod secrets;
 mod sort;
+mod source;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use sort::server_sort_sql;
+pub use source::source_relation;
 
 use std::borrow::Cow;
 use std::ops::Range;
