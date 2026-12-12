@@ -252,12 +252,7 @@ impl ResultRows {
             return (0..total).collect();
         }
         // 셀을 찾는 이진 탐색을 비교마다 하지 않도록 열의 값 참조를 한 번 모은다.
-        let values: Vec<&Value> = self
-            .chunks
-            .iter()
-            .flat_map(|chunk| (0..chunk.row_count()).filter_map(move |row| chunk.row(row)))
-            .filter_map(|row| row.get(col))
-            .collect();
+        let values = self.column_values(col);
         // 출력 글자로 비교하는 값(배열 등)은 비교마다 글자를 만들지 않도록 행마다 한 번 만들어 둔다.
         // 그런 값이 없는 열(대부분)은 만들지 않는다.
         let texts: Vec<Option<String>> = if values.iter().any(|value| {
@@ -288,6 +283,19 @@ impl ResultRows {
             SortDirection::Descending => order.sort_by(|&a, &b| compare(b, a)),
         }
         order
+    }
+
+    /// `col`열 값의 참조를 받은 순서로 모은다. 행마다 셀을 찾는 이진 탐색을 하지 않으려고 쓴다(정렬, 거르기).
+    /// `col`이 범위 밖이면 빈 배열이다.
+    pub(crate) fn column_values(&self, col: usize) -> Vec<&Value> {
+        if col >= self.columns.len() {
+            return Vec::new();
+        }
+        let mut values = Vec::with_capacity(self.row_count);
+        for chunk in &self.chunks {
+            values.extend((0..chunk.row_count()).filter_map(|row| chunk.row(row)?.get(col)));
+        }
+        values
     }
 }
 

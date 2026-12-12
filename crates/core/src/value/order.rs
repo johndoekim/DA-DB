@@ -121,7 +121,7 @@ fn compare_same(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn compare_float(a: f64, b: f64) -> Ordering {
+pub(crate) fn compare_float(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -241,6 +241,16 @@ impl Ord for Finite<'_> {
             (false, true) => Ordering::Greater,
         }
     }
+}
+
+/// `Decimal` 글자 둘을 수로 비교한다. [`compare_values`]가 `Decimal`끼리 쓰는 순서와 같다.
+pub(crate) fn compare_decimal_text(a: &str, b: &str) -> Ordering {
+    decimal_key(a).cmp(&decimal_key(b))
+}
+
+/// `text`가 유한한 십진수(`-12.50`, `+3`, `.5`)로 읽히는지. 지수(`1e5`)와 `NaN`·`Infinity`는 아니다.
+pub(crate) fn is_finite_decimal(text: &str) -> bool {
+    matches!(decimal_key(text), DecimalKey::Finite(_))
 }
 
 fn decimal_key(text: &str) -> DecimalKey<'_> {
