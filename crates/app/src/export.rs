@@ -1,43 +1,55 @@
-//! CSV 파일 쓰기. 결과 패널이 보이는 탭을 내보낼 때 쓴다(수행계획서 3.5절).
+//! 결과를 파일로 쓰기: CSV, JSON, SQL `INSERT`, XLSX(#83). 결과 패널이 보이는 탭을 내보낼 때 쓴다.
 //!
-//! 칸 만들기는 core의 [`write_field`]이고, 여기서는 파일만 다룬다. `{고른 이름}.{프로세스}-{번호}.part`에
-//! 쓰고 끝까지 쓴 뒤 고른 이름으로 바꾼다. 취소하거나 실패하면 `.part`를 지운다. 일부만 쓴 파일이 다 쓴
-//! 파일처럼 남지 않게 하기 위해서다.
+//! 값 글자는 core([`dadb_core::write_field`], `write_json_value`, `write_sql_literal`, `write_xlsx_cell`)가 만들고,
+//! 여기서는 파일과 인코딩, 압축을 다룬다. `{고른 이름}.{프로세스}-{번호}.part`에 쓰고 끝까지 쓴 뒤 고른 이름으로
+//! 바꾼다. 취소하거나 실패하면 `.part`를 지운다. 일부만 쓴 파일이 다 쓴 파일처럼 남지 않게 하기 위해서다.
 //!
-//! 글자 만들기와 파일 쓰기는 백그라운드 작업([`start`])이 한다. UI 스레드는 명령([`ToWriter`])을 보내고
-//! 진행([`FromWriter`])을 받기만 한다.
+//! 쓰기는 백그라운드 작업([`start`])이 한다. UI 스레드는 명령([`ToWriter`])을 보내고 진행([`FromWriter`])을 받기만
+//! 한다. 작업은 줄(XLSX는 행) 하나 분량의 버퍼를 되쓰므로, 메모리는 받은 묶음과 압축기 상태보다 늘지 않는다.
+
+mod format;
+mod text;
+mod xlsx;
+mod zip;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write as _};
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dadb_core::{
-    CSV_BOM, ColumnInfo, FilterScratch, ResultChunk, ResultRows, RowFilter, TextTable,
-    UtcOffsetSource, Value, row_matches, write_field, write_name,
+    ColumnInfo, FilterScratch, ResultChunk, ResultRows, RowFilter, UtcOffsetSource, Value,
+    row_matches,
 };
 use gpui_kit::BackgroundExecutor;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::row_view::RowView;
+pub use format::{
+    CsvEncoding, ExportFormat, ExportSpec, WriteNotes, default_file_name, separator_label,
+};
 
 use crate::local_zone::pc_time_zone;
+use crate::row_view::RowView;
+use text::TextBody;
+use xlsx::XlsxBody;
 
-/// 쓰는 중인 CSV 파일. 버리면(끝내지 않고) `.part`를 지운다.
-pub struct CsvFile {
-    target: PathBuf,
-    part: PathBuf,
-    out: Option<BufWriter<File>>,
-    /// 줄 하나를 모으는 곳. 줄마다 할당하지 않으려고 되쓴다.
-    line: String,
-    /// 거르기 판정에 되쓰는 버퍼.
-    scratch: FilterScratch,
+/// 파일에 쓰는 곳.
+type Out = BufWriter<File>;
+
+/// 형식마다의 몸통.
+enum Body {
+    Text(TextBody<Out>),
+    Xlsx(XlsxBody<Out>),
 }
 
-/// 저장 창의 기본 파일 이름: `result_{YYYYMMDD}_{HHMMSS}.csv`. `at`은 PC 시각이다.
-pub fn default_file_name(at: chrono::NaiveDateTime) -> String {
-    format!("result_{}.csv", at.format("%Y%m%d_%H%M%S"))
+/// 쓰는 중인 파일. 버리면(끝내지 않고) `.part`를 지운다.
+pub struct ExportFile {
+    target: PathBuf,
+    part: PathBuf,
+    body: Option<Body>,
+    /// 거르기 판정에 되쓰는 버퍼.
+    scratch: FilterScratch,
 }
 
 /// 내보내기마다 다른 `.part` 이름을 만드는 번호. 프로세스 안에서 늘어난다.
@@ -86,73 +98,55 @@ pub fn check_target(path: &Path) -> io::Result<()> {
     }
 }
 
-impl CsvFile {
-    /// `part`를 만들고 BOM을 쓴다. 끝내면 `path`로 이름을 바꾼다.
+impl ExportFile {
+    /// `part`를 만들고 `spec` 형식의 앞부분(CSV BOM, XLSX 고정 부분)을 쓴다. 끝내면 `path`로 이름을 바꾼다.
     ///
     /// # Errors
     ///
     /// 파일을 만들거나 쓰지 못하면 그 에러다.
-    pub fn create(path: &Path, part: PathBuf) -> io::Result<Self> {
+    pub fn create(path: &Path, part: PathBuf, spec: &ExportSpec) -> io::Result<Self> {
         let out = BufWriter::new(File::create(&part)?);
-        let mut file = Self {
+        let body = match spec {
+            ExportSpec::Xlsx => {
+                XlsxBody::new(out, chrono::Local::now().naive_local()).map(Body::Xlsx)
+            }
+            spec => TextBody::new(out, spec).map(Body::Text),
+        };
+        // 앞부분을 쓰다 실패하면 몸통(과 파일)은 이미 버려졌으므로 `.part`만 지운다.
+        let body = body.inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        Ok(Self {
             target: path.to_owned(),
             part,
-            out: Some(out),
-            line: String::new(),
+            body: Some(body),
             scratch: FilterScratch::default(),
-        };
-        file.line.push_str(CSV_BOM);
-        file.write_line()?;
-        Ok(file)
+        })
     }
 
-    /// 열 이름 줄을 `cols`(결과 열 번호) 순서로 쓴다.
+    /// 열 이름(CSV 머리글 줄, JSON 키, SQL 열 목록, XLSX 머리글 행)을 `cols`(결과 열 번호) 순서로 쓴다.
     ///
     /// # Errors
     ///
     /// 쓰지 못하면 그 에러다.
     pub fn write_header(&mut self, columns: &[ColumnInfo], cols: &[usize]) -> io::Result<()> {
-        for (ix, &col) in cols.iter().enumerate() {
-            if ix > 0 {
-                self.line.push(TABLE.separator());
-            }
-            if let Some(info) = columns.get(col) {
-                write_name(&mut self.line, &info.name, TABLE);
-            }
+        match self.body.as_mut().ok_or_else(closed)? {
+            Body::Text(body) => body.write_header(columns, cols),
+            Body::Xlsx(body) => body.write_header(columns, cols),
         }
-        self.end_line()
     }
 
-    /// 값 줄 하나를 `cols` 순서로 쓴다. 없는 값은 빈 칸이다.
+    /// 값 행 하나를 `cols` 순서로 쓴다.
     fn write_values<'v>(
         &mut self,
-        mut value: impl FnMut(usize) -> Option<&'v Value>,
+        value: impl FnMut(usize) -> Option<&'v Value>,
         cols: &[usize],
         zone: &dyn UtcOffsetSource,
     ) -> io::Result<()> {
-        for (ix, &col) in cols.iter().enumerate() {
-            if ix > 0 {
-                self.line.push(TABLE.separator());
-            }
-            if let Some(value) = value(col) {
-                write_field(&mut self.line, value, TABLE, zone);
-            }
+        match self.body.as_mut().ok_or_else(closed)? {
+            Body::Text(body) => body.write_row(value, cols, zone),
+            Body::Xlsx(body) => body.write_row(value, cols, zone),
         }
-        self.end_line()
-    }
-
-    /// 모은 줄에 줄 끝을 붙여 쓴다.
-    fn end_line(&mut self) -> io::Result<()> {
-        self.line.push_str(TABLE.line_end());
-        self.write_line()
-    }
-
-    /// 모은 글자를 쓰고 비운다.
-    fn write_line(&mut self) -> io::Result<()> {
-        let out = self.out.as_mut().ok_or_else(closed)?;
-        out.write_all(self.line.as_bytes())?;
-        self.line.clear();
-        Ok(())
     }
 
     /// 받아 둔 행 가운데 보이는 행을 보이는 순서로 쓴다(`view`, 표와 같은 갈래). `filters`가 있으면 그 조건을
@@ -216,22 +210,36 @@ impl CsvFile {
             || values.is_some_and(|values| row_matches(filters, values, &mut self.scratch, zone))
     }
 
-    /// 남은 글자를 내보내고 `.part`를 고른 이름으로 바꾼다. 같은 이름의 파일이 있으면 바꾼다. 실패하면
-    /// `.part`를 지운다.
+    /// 끝(JSON `]`, XLSX 통합 문서와 목차)을 쓰고 `.part`를 고른 이름으로 바꾼다. 같은 이름의 파일이 있으면
+    /// 바꾼다. 실패하면 `.part`를 지운다. 바꾼 이름과 쓰면서 바꾼 것을 돌려준다.
     ///
     /// # Errors
     ///
-    /// 내보내거나 이름을 바꾸지 못하면 그 에러다.
-    pub fn finish(mut self) -> io::Result<PathBuf> {
-        let out = self.out.take().ok_or_else(closed)?;
-        let renamed = out
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)
-            // 파일을 닫은 뒤에 이름을 바꾼다.
-            .map(drop)
-            .and_then(|()| std::fs::rename(&self.part, &self.target));
+    /// 끝을 쓰거나 이름을 바꾸지 못하면 그 에러다.
+    pub fn finish(mut self) -> io::Result<(PathBuf, WriteNotes)> {
+        let body = self.body.take().ok_or_else(closed)?;
+        let finished = match body {
+            Body::Text(body) => body.finish().map(|(out, replaced)| {
+                (
+                    out,
+                    WriteNotes {
+                        replaced,
+                        ..WriteNotes::default()
+                    },
+                )
+            }),
+            Body::Xlsx(body) => body.finish(),
+        };
+        let renamed = finished.and_then(|(out, notes)| {
+            out.into_inner()
+                .map_err(io::IntoInnerError::into_error)
+                // 파일을 닫은 뒤에 이름을 바꾼다.
+                .map(drop)
+                .and_then(|()| std::fs::rename(&self.part, &self.target))
+                .map(|()| notes)
+        });
         match renamed {
-            Ok(()) => Ok(std::mem::take(&mut self.target)),
+            Ok(notes) => Ok((std::mem::take(&mut self.target), notes)),
             Err(err) => {
                 let _ = std::fs::remove_file(&self.part);
                 Err(err)
@@ -243,25 +251,35 @@ impl CsvFile {
     pub fn abandon(self) {
         drop(self);
     }
-}
 
-impl Drop for CsvFile {
-    /// 끝내지 않고 버리면 `.part`를 지운다. 모은 글자는 내보내지 않는다.
-    fn drop(&mut self) {
-        if let Some(out) = self.out.take() {
-            let (file, _unwritten) = out.into_parts();
-            drop(file);
-            let _ = std::fs::remove_file(&self.part);
+    /// `path`를 쓸 새 XLSX 파일의 시트 행 한도를 바꾼다(테스트용).
+    #[cfg(test)]
+    fn set_sheet_rows(&mut self, rows: u32) {
+        if let Some(Body::Xlsx(body)) = self.body.as_mut() {
+            body.set_max_rows(rows);
         }
     }
 }
 
-/// CSV 형식(쉼표, CRLF).
-const TABLE: TextTable = TextTable::Csv;
+impl Drop for ExportFile {
+    /// 끝내지 않고 버리면 `.part`를 지운다. 모은 글자는 내보내지 않는다.
+    fn drop(&mut self) {
+        let Some(body) = self.body.take() else {
+            return;
+        };
+        let out = match body {
+            Body::Text(body) => body.into_inner(),
+            Body::Xlsx(body) => body.into_inner(),
+        };
+        let (file, _unwritten) = out.into_parts();
+        drop(file);
+        let _ = std::fs::remove_file(&self.part);
+    }
+}
 
 /// 이미 끝냈거나 버린 파일에 쓰려 했다. `finish`와 `abandon`이 `self`를 가져가므로 일어나지 않는다.
 fn closed() -> io::Error {
-    io::Error::other("이미 닫은 CSV 파일이다")
+    io::Error::other("이미 닫은 내보내기 파일이다")
 }
 
 /// 쓰는 작업에 보내는 명령.
@@ -281,8 +299,12 @@ pub enum ToWriter {
 pub enum FromWriter {
     /// 명령 하나를 썼다. `rows`는 지금까지 쓴 전체 행 수다.
     Wrote { rows: usize },
-    /// 파일을 끝냈다.
-    Done { path: PathBuf, rows: usize },
+    /// 파일을 끝냈다. `notes`는 쓰면서 바꾼 것이다(CP949로 바꿀 수 없던 글자, 자른 XLSX 칸, 시트 수).
+    Done {
+        path: PathBuf,
+        rows: usize,
+        notes: WriteNotes,
+    },
     /// 쓰지 못했다(`std::io::Error`의 글). `.part`는 지웠고 작업은 끝났다.
     Failed(String),
 }
@@ -297,11 +319,12 @@ pub struct Writer {
     pub part: PathBuf,
 }
 
-/// `path`에 CSV를 쓰는 백그라운드 작업을 띄운다. 열 이름 줄을 먼저 쓰고, 받은 명령을 차례로 처리한다.
+/// `path`에 `spec` 형식으로 쓰는 백그라운드 작업을 띄운다. 열 이름을 먼저 쓰고, 받은 명령을 차례로 처리한다.
 /// `cols`는 보이는 열 → 결과 열 번호다. `filters`가 있으면 받아 둔 행과 이어 받은 묶음 모두 그 조건을 맞는
 /// 행만 쓴다. 명령 송신자를 모두 버리면 `Abort`와 같다.
 pub fn start(
     path: PathBuf,
+    spec: ExportSpec,
     columns: Arc<[ColumnInfo]>,
     cols: Vec<usize>,
     filters: Arc<[RowFilter]>,
@@ -317,7 +340,7 @@ pub fn start(
             let send = |message| {
                 let _ = progress.send(message);
             };
-            let mut file = match CsvFile::create(&path, writing).and_then(|mut file| {
+            let mut file = match ExportFile::create(&path, writing, &spec).and_then(|mut file| {
                 file.write_header(&columns, &cols)?;
                 Ok(file)
             }) {
@@ -335,9 +358,10 @@ pub fn start(
                     ToWriter::Chunk(chunk) => file.write_chunk(&chunk, &filters, &cols, &zone),
                     ToWriter::Finish => {
                         return send(match file.finish() {
-                            Ok(path) => FromWriter::Done {
+                            Ok((path, notes)) => FromWriter::Done {
                                 path,
                                 rows: written,
+                                notes,
                             },
                             Err(err) => FromWriter::Failed(err.to_string()),
                         });
@@ -366,19 +390,21 @@ mod tests {
     use std::sync::Arc;
 
     use dadb_core::{
-        ColumnInfo, ColumnKind, FilterOp, FixedOffset, ResultChunk, ResultRows, RowFilter, Value,
+        ColumnInfo, ColumnKind, CsvSeparator, FilterOp, FixedOffset, ResultChunk, ResultRows,
+        RowFilter, SqlDialect, Value,
     };
     use gpui_kit::TestAppContext;
 
+    use super::format::CsvEncoding;
     use super::{
-        CsvFile, FromWriter, ToWriter, Writer, check_target, default_file_name, has_part,
-        new_part_path, start,
+        ExportFile, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer,
+        check_target, default_file_name, has_part, new_part_path, start,
     };
     use crate::row_view::RowView;
 
     /// `path`를 쓸 새 파일.
-    fn create(path: &std::path::Path) -> CsvFile {
-        CsvFile::create(path, new_part_path(path)).unwrap()
+    fn create(path: &std::path::Path) -> ExportFile {
+        ExportFile::create(path, new_part_path(path), &ExportSpec::CSV).unwrap()
     }
 
     /// 조건 없음.
@@ -414,7 +440,14 @@ mod tests {
             .and_hms_opt(9, 5, 3)
             .unwrap();
 
-        assert_eq!(default_file_name(at), "result_20261126_090503.csv");
+        assert_eq!(
+            default_file_name(at, ExportFormat::Csv),
+            "result_20261126_090503.csv"
+        );
+        assert_eq!(
+            default_file_name(at, ExportFormat::Xlsx),
+            "result_20261126_090503.xlsx"
+        );
     }
 
     /// 23-2: 같은 이름으로 두 번 내보내도 `.part`가 다르다.
@@ -466,7 +499,7 @@ mod tests {
                 &FixedOffset::UTC,
             )
             .unwrap();
-        let finished = file.finish().unwrap();
+        let (finished, _) = file.finish().unwrap();
 
         assert_eq!(written, 1);
         assert_eq!(finished, path);
@@ -609,8 +642,14 @@ mod tests {
     fn writer_reports_progress_then_done(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
-        let Writer { to, mut from, .. } =
-            start(path.clone(), columns(), vec![0, 1], all(), &cx.executor());
+        let Writer { to, mut from, .. } = start(
+            path.clone(),
+            ExportSpec::CSV,
+            columns(),
+            vec![0, 1],
+            all(),
+            &cx.executor(),
+        );
 
         to.send(ToWriter::Rows {
             rows: rows(&[(1, "x"), (2, "y")]),
@@ -627,7 +666,8 @@ mod tests {
                 FromWriter::Wrote { rows: 3 },
                 FromWriter::Done {
                     path: path.clone(),
-                    rows: 3
+                    rows: 3,
+                    notes: WriteNotes::default(),
                 },
             ]
         );
@@ -645,6 +685,7 @@ mod tests {
         let odd = RowFilter::new(1, FilterOp::Contains, "홀", ColumnKind::Text).unwrap();
         let Writer { to, mut from, part } = start(
             path.clone(),
+            ExportSpec::CSV,
             columns(),
             vec![0, 1],
             Arc::from([odd]),
@@ -667,7 +708,8 @@ mod tests {
                 FromWriter::Wrote { rows: 3 },
                 FromWriter::Done {
                     path: path.clone(),
-                    rows: 3
+                    rows: 3,
+                    notes: WriteNotes::default(),
                 },
             ]
         );
@@ -685,7 +727,14 @@ mod tests {
 
         let Writer {
             to: _to, mut from, ..
-        } = start(path.clone(), columns(), vec![0, 1], all(), &cx.executor());
+        } = start(
+            path.clone(),
+            ExportSpec::CSV,
+            columns(),
+            vec![0, 1],
+            all(),
+            &cx.executor(),
+        );
 
         let sent = drain(cx, &mut from);
         assert!(
@@ -701,8 +750,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for abort in [true, false] {
             let path = dir.path().join(format!("{abort}.csv"));
-            let Writer { to, mut from, .. } =
-                start(path.clone(), columns(), vec![0, 1], all(), &cx.executor());
+            let Writer { to, mut from, .. } = start(
+                path.clone(),
+                ExportSpec::CSV,
+                columns(),
+                vec![0, 1],
+                all(),
+                &cx.executor(),
+            );
             to.send(ToWriter::Rows {
                 rows: rows(&[(1, "x")]),
                 view: RowView::Received,
@@ -717,6 +772,283 @@ mod tests {
             assert_eq!(drain(cx, &mut from), vec![FromWriter::Wrote { rows: 1 }]);
             assert!(!path.exists());
             assert!(!has_part(&path));
+        }
+    }
+
+    /// `spec`으로 `rows`를 쓴 파일과 쓰면서 바꾼 것.
+    fn write_with(
+        spec: &ExportSpec,
+        rows: &ResultRows,
+        sheet_rows: Option<u32>,
+    ) -> (tempfile::TempDir, std::path::PathBuf, WriteNotes) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut file = ExportFile::create(&path, new_part_path(&path), spec).unwrap();
+        if let Some(sheet_rows) = sheet_rows {
+            file.set_sheet_rows(sheet_rows);
+        }
+        file.write_header(&columns(), &[0, 1]).unwrap();
+        file.write_rows(rows, &RowView::Received, &[], &[0, 1], &FixedOffset::UTC)
+            .unwrap();
+        let (path, notes) = file.finish().unwrap();
+        assert!(!has_part(&path));
+        (dir, path, notes)
+    }
+
+    #[test]
+    fn csv_uses_chosen_separator_and_encoding() {
+        let spec = ExportSpec::Csv {
+            separator: CsvSeparator::Semicolon,
+            encoding: CsvEncoding::Utf8,
+        };
+        let (_dir, path, notes) = write_with(&spec, &rows(&[(1, "a;b"), (2, "c,d")]), None);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a;b\r\n1;\"a;b\"\r\n2;c,d\r\n"
+        );
+        assert_eq!(notes, WriteNotes::default());
+    }
+
+    /// CP949로 바꿀 수 없는 글자(이모지)는 `?`로 쓰고 센다. 한글과 확장 완성형(똠)은 그대로다.
+    #[test]
+    fn cp949_csv_replaces_unmappable_characters() {
+        let spec = ExportSpec::Csv {
+            separator: CsvSeparator::Comma,
+            encoding: CsvEncoding::Cp949,
+        };
+        let (_dir, path, notes) = write_with(&spec, &rows(&[(1, "가똠😀"), (2, "😀😀")]), None);
+        let bytes = std::fs::read(&path).unwrap();
+        let (text, _, malformed) = encoding_rs::EUC_KR.decode(&bytes);
+        assert!(!malformed);
+        assert_eq!(text, "a,b\r\n1,가똠?\r\n2,??\r\n");
+        assert_eq!(notes.replaced, 3);
+    }
+
+    #[test]
+    fn json_file_is_an_array_of_objects() {
+        let (_dir, path, notes) =
+            write_with(&ExportSpec::Json, &rows(&[(1, "x\"y"), (2, "한글")]), None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "[\n{\"a\":1,\"b\":\"x\\\"y\"},\n{\"a\":2,\"b\":\"한글\"}\n]\n"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed[1]["b"], "한글");
+        assert_eq!(notes, WriteNotes::default());
+
+        let (_dir, path, _) = write_with(&ExportSpec::Json, &rows(&[]), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn sql_file_has_one_insert_per_row() {
+        let spec = ExportSpec::Sql {
+            table: "public.t".to_owned(),
+            dialect: SqlDialect::Postgres,
+        };
+        let (_dir, path, _) = write_with(&spec, &rows(&[(1, "it's"), (2, "b")]), None);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "INSERT INTO public.t (a, b) VALUES (1, 'it''s');\n\
+             INSERT INTO public.t (a, b) VALUES (2, 'b');\n"
+        );
+    }
+
+    /// XLSX 파일의 항목 하나를 글자로 읽는다.
+    fn xlsx_entry(path: &std::path::Path, name: &str) -> String {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut text = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn xlsx_file_reads_back_as_workbook() {
+        let (_dir, path, notes) =
+            write_with(&ExportSpec::Xlsx, &rows(&[(1, "x<y"), (2, "")]), None);
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "[Content_Types].xml",
+                "_rels/.rels",
+                "xl/styles.xml",
+                "xl/worksheets/sheet1.xml",
+                "xl/workbook.xml",
+                "xl/_rels/workbook.xml.rels",
+            ]
+        );
+        drop(archive.by_name("xl/styles.xml").unwrap());
+        let sheet = xlsx_entry(&path, "xl/worksheets/sheet1.xml");
+        assert!(sheet.starts_with("<?xml"), "{sheet}");
+        assert!(
+            sheet.contains(
+                "<row r=\"1\"><c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t>a</t></is></c>\
+                 <c r=\"B1\" s=\"1\" t=\"inlineStr\"><is><t>b</t></is></c></row>\
+                 <row r=\"2\"><c r=\"A2\"><v>1</v></c>\
+                 <c r=\"B2\" t=\"inlineStr\"><is><t>x&lt;y</t></is></c></row>\
+                 <row r=\"3\"><c r=\"A3\"><v>2</v></c>\
+                 <c r=\"B3\" t=\"inlineStr\"><is><t></t></is></c></row>"
+            ),
+            "{sheet}"
+        );
+        assert!(sheet.ends_with("</sheetData></worksheet>"), "{sheet}");
+        assert!(xlsx_entry(&path, "xl/workbook.xml").contains("<sheet name=\"결과\""));
+        assert_eq!(
+            notes,
+            WriteNotes {
+                replaced: 0,
+                cut: 0,
+                sheets: 1
+            }
+        );
+    }
+
+    /// 시트 행 한도에 닿으면 다음 시트를 열고 머리글부터 다시 쓴다.
+    #[test]
+    fn xlsx_splits_rows_across_sheets() {
+        let five = rows(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]);
+        let (_dir, path, notes) = write_with(&ExportSpec::Xlsx, &five, Some(3));
+
+        assert_eq!(notes.sheets, 3);
+        let ids = |sheet: &str| -> Vec<String> {
+            let text = xlsx_entry(&path, sheet);
+            assert!(text.contains("<row r=\"1\"><c r=\"A1\" s=\"1\""), "{text}");
+            text.split("<c r=\"A")
+                .skip(2)
+                .map(|cell| {
+                    cell.split("<v>")
+                        .nth(1)
+                        .unwrap()
+                        .split('<')
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(ids("xl/worksheets/sheet1.xml"), ["1", "2"]);
+        assert_eq!(ids("xl/worksheets/sheet2.xml"), ["3", "4"]);
+        assert_eq!(ids("xl/worksheets/sheet3.xml"), ["5"]);
+        let workbook = xlsx_entry(&path, "xl/workbook.xml");
+        assert!(
+            workbook.contains("name=\"결과 3\" sheetId=\"3\""),
+            "{workbook}"
+        );
+        let rels = xlsx_entry(&path, "xl/_rels/workbook.xml.rels");
+        assert!(rels.contains("worksheets/sheet3.xml"), "{rels}");
+    }
+
+    #[test]
+    fn xlsx_counts_cut_cells() {
+        let long = "가".repeat(40_000);
+        let (_dir, path, notes) =
+            write_with(&ExportSpec::Xlsx, &rows(&[(1, &long), (2, "짧다")]), None);
+        assert_eq!(notes.cut, 1);
+        let sheet = xlsx_entry(&path, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains(&format!("<t>{}</t>", "가".repeat(32_767))));
+    }
+
+    /// 시트마다 다시 쓰는 머리글의 잘린 칸은 한 번만 센다.
+    #[test]
+    fn xlsx_counts_cut_header_once() {
+        let long_name = "열".repeat(40_000);
+        let columns: Arc<[ColumnInfo]> = Arc::from([
+            ColumnInfo::new(long_name.as_str(), "int8", ColumnKind::Int),
+            ColumnInfo::new("b", "text", ColumnKind::Text),
+        ]);
+        let mut three = ResultRows::new(Arc::clone(&columns));
+        three
+            .push_chunk(chunk(&[(1, "a"), (2, "b"), (3, "c")]))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let mut file = ExportFile::create(&path, new_part_path(&path), &ExportSpec::Xlsx).unwrap();
+        file.set_sheet_rows(2);
+        file.write_header(&columns, &[0, 1]).unwrap();
+        file.write_rows(&three, &RowView::Received, &[], &[0, 1], &FixedOffset::UTC)
+            .unwrap();
+        let (_path, notes) = file.finish().unwrap();
+
+        assert_eq!(notes.sheets, 3);
+        assert_eq!(notes.cut, 1);
+    }
+
+    /// 쓰는 작업은 형식마다 끝 진행에 바꾼 것을 싣고, 그만두면 `.part`를 남기지 않는다.
+    #[gpui_kit::test]
+    fn writer_finishes_and_aborts_every_format(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let specs = [
+            ExportSpec::CSV,
+            ExportSpec::Json,
+            ExportSpec::Sql {
+                table: "t".to_owned(),
+                dialect: SqlDialect::Sqlite,
+            },
+            ExportSpec::Xlsx,
+        ];
+        for spec in specs {
+            let format = spec.format();
+            let path = dir.path().join(format!("done.{}", format.extension()));
+            let Writer { to, mut from, .. } = start(
+                path.clone(),
+                spec.clone(),
+                columns(),
+                vec![0, 1],
+                all(),
+                &cx.executor(),
+            );
+            to.send(ToWriter::Rows {
+                rows: rows(&[(1, "x")]),
+                view: RowView::Received,
+            })
+            .unwrap();
+            to.send(ToWriter::Chunk(chunk(&[(2, "y")]))).unwrap();
+            to.send(ToWriter::Finish).unwrap();
+            let sheets = usize::from(format == ExportFormat::Xlsx);
+            assert_eq!(
+                drain(cx, &mut from),
+                vec![
+                    FromWriter::Wrote { rows: 1 },
+                    FromWriter::Wrote { rows: 2 },
+                    FromWriter::Done {
+                        path: path.clone(),
+                        rows: 2,
+                        notes: WriteNotes {
+                            sheets,
+                            ..WriteNotes::default()
+                        },
+                    },
+                ],
+                "{format:?}"
+            );
+            assert!(path.exists());
+
+            let aborted = dir.path().join(format!("aborted.{}", format.extension()));
+            let Writer { to, mut from, .. } = start(
+                aborted.clone(),
+                spec,
+                columns(),
+                vec![0, 1],
+                all(),
+                &cx.executor(),
+            );
+            to.send(ToWriter::Chunk(chunk(&[(1, "x")]))).unwrap();
+            to.send(ToWriter::Abort).unwrap();
+            assert_eq!(drain(cx, &mut from), vec![FromWriter::Wrote { rows: 1 }]);
+            assert!(!aborted.exists());
+            assert!(!has_part(&aborted));
         }
     }
 }

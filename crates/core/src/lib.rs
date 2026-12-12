@@ -44,7 +44,13 @@ pub use driver::{
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
 };
-pub use export::{CSV_BOM, TextTable, write_field, write_name};
+pub use export::{
+    CSV_BOM, CsvSeparator, TextTable, XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS,
+    XLSX_MAX_ROWS, XLSX_ROOT_RELS, XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell,
+    insert_prefix, json_keys, write_field, write_json_string, write_json_value, write_name,
+    write_sql_literal, write_xlsx_cell, write_xlsx_header, xlsx_column_name, xlsx_workbook,
+    xlsx_workbook_rels,
+};
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
 pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
@@ -52,8 +58,8 @@ pub use sql_check::{
     ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
     begins_implicitly, client_copy, copy_layout, copy_source_query, create_index_terms,
     create_table_columns, create_trigger_shape, find_risks, insert_after_statement, is_commit,
-    is_read_only_sql, lifts_read_only, mask_secrets, server_sort_sql, split_statements,
-    statements_to_run,
+    is_read_only_sql, lifts_read_only, mask_secrets, server_sort_sql, source_relation,
+    split_statements, statements_to_run,
 };
 pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};

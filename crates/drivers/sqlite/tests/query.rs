@@ -4,8 +4,8 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, ColumnKind, Connection, Execution, QueryError, SortDirection, SqlDialect, Value,
-    server_sort_sql, split_statements,
+    ColumnInfo, ColumnKind, Connection, Execution, FixedOffset, QueryError, SortDirection,
+    SqlDialect, Value, insert_prefix, server_sort_sql, split_statements, write_sql_literal,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run, server_error, single};
@@ -465,4 +465,60 @@ async fn server_sort_sql_runs_on_sqlite() {
     )
     .await;
     assert_eq!(rows[0], [Value::Int(3)]);
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::Sqlite,
+    );
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::Sqlite, &FixedOffset::UTC);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 무한대는 `9e999`로 쓴다.
+#[tokio::test]
+async fn insert_export_round_trips() {
+    let table = "(id INTEGER PRIMARY KEY, t TEXT, b BLOB, r REAL, n DECIMAL(10,2), \"select\" TEXT, untyped)";
+    let db = Db::new(&format!(
+        "CREATE TABLE src{table};
+         CREATE TABLE dst{table};
+         INSERT INTO src VALUES
+           (1, 'it''s \\ back\nslash 한글', x'00ff', 1.5, 10.25, 'x', 7),
+           (2, '', x'', 9e999, -0.5, NULL, 'text'),
+           (3, NULL, NULL, -9e999, NULL, NULL, x'01'),
+           (4, 'a' || char(0) || 'b', NULL, 2.0, NULL, NULL, 2.0);"
+    ));
+    let mut conn = connect(&db.config()).await;
+
+    let statements = insert_statements(&mut *conn, "SELECT * FROM src", "dst").await;
+    // 4행: 글자 안의 NUL과, 타입 없는 열의 소수점 없는 실수(정수가 되면 안 된다)(#83 최종 검토).
+    assert_eq!(statements.len(), 4);
+    for sql in &statements {
+        assert_eq!(command(&mut *conn, sql).await, Some(1), "{sql}");
+    }
+
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT * FROM dst ORDER BY id").await,
+        all_rows(&mut *conn, "SELECT * FROM src ORDER BY id").await,
+    );
 }

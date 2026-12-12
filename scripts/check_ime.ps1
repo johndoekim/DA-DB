@@ -20,6 +20,10 @@ Enter는 고른 기록을 에디터에 넣는 키라 C3는 하지 않는다. 끝
 거르기 값(#67)은 결과 표 거르기 줄의 값 칸이다. 결과가 있어야 줄이 열리므로 -Connect를 줄 때만 확인한다. 에디터에서
 SELECT 'x' AS name 을 실행하고 상태 줄의 "거르기" 단추로 줄을 연다. 그 칸의 Enter는 조건을 더하고 칸을 비우므로, C3는
 칸이 비고 칩 'name = "한글"'이 생겼는지 본다.
+테이블 이름(#83)은 내보내기 창에서 형식을 SQL INSERT로 고르면 나오는 칸이다. 거르기 값처럼 -Connect를 줄 때만 확인한다. 결과가
+없으면 에디터에서 SELECT 'x' AS name 을 실행하고, 상태 줄의 "내보내기"로 창을 연 뒤 형식 선택 상자를 키보드(아래 화살표 2번,
+Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않으므로, C3는 칸 값이 '한글'이고 창이 그대로 떠 있는지 본다.
+끝나면 Esc로 창을 닫는다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다(SSH 탭은 "키 암호를 키체인에 저장"도). C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -63,7 +67,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -350,6 +354,41 @@ function Open-FilterBar {
   '거르기 줄을 열었다' | Out-Host
 }
 
+# 내보내기 창의 테이블 이름 칸을 연다(#83). 결과가 없으면 에디터에서 글자 열 하나짜리 결과를 실행하고, 상태 줄의 "내보내기"로
+# 창을 연 뒤 형식을 SQL INSERT로 고른다. 펼친 목록의 항목은 UI Automation에 보이지 않아 키보드로 고른다(CSV → JSON → SQL INSERT).
+function Open-ExportTable {
+  if (Find-Named '테이블 이름') { return }
+  if (-not (Find-Named '내보내기')) {
+    $editor = Find-Named 'SQL 에디터'
+    if (-not $editor) { throw 'SQL 에디터를 찾지 못했다' }
+    Clear-Target $editor
+    Set-Hangul $false
+    # 끝의 빈칸은 자동완성 메뉴를 닫는다.
+    Send-Text "SELECT 'x' AS name "
+    Send-Vk $VK.RETURN @($VK.CONTROL)
+    $deadline = (Get-Date).AddSeconds(10)
+    while (-not (Find-Named '내보내기')) {
+      if ((Get-Date) -gt $deadline) { throw "결과가 나오지 않아 '내보내기' 단추가 없다" }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+  Invoke-Named '내보내기'
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not ($format = Find-Named '형식')) {
+    if ((Get-Date) -gt $deadline) { throw '내보내기 창이 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  Invoke-Element $format
+  foreach ($step in 1..2) { Send-Vk $VK.DOWN }
+  Send-Vk $VK.RETURN
+  $deadline = (Get-Date).AddSeconds(3)
+  while (-not (Find-Named '테이블 이름')) {
+    if ((Get-Date) -gt $deadline) { throw '형식을 SQL INSERT로 바꿨지만 테이블 이름 칸이 없다' }
+    Start-Sleep -Milliseconds 150
+  }
+  '내보내기 창을 열고 형식을 SQL INSERT로 골랐다' | Out-Host
+}
+
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
 $FieldKeys = @{
   '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file'; '파일' = 'path'
@@ -508,14 +547,16 @@ try {
     $isEditor = $target -eq 'SQL 에디터'
     $isHistory = $target -eq '기록 검색'
     $isFilter = $target -eq '거르기 값'
-    if ($isFilter -and -not $Connect) {
-      $line = '거르기 값: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)'
+    $isTable = $target -eq '테이블 이름'
+    if (($isFilter -or $isTable) -and -not $Connect) {
+      $line = "${target}: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)"
       $line | Out-Host
       $script:report += $line
       continue
     }
     if ($isHistory) { Open-HistoryWindow }
     if ($isFilter) { Open-FilterBar }
+    if ($isTable) { Open-ExportTable }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
@@ -534,6 +575,12 @@ try {
       # 거르기 값 칸의 Enter는 조건을 더하고 칸을 비운다. 마지막 글자까지 들어갔는지는 칩 글자로 본다.
       Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
         param($v) (-not $v) -and [bool](Find-Named 'name = "한글"')
+      }
+    }
+    elseif ($isTable) {
+      # 내보내기 창의 Enter는 아무것도 하지 않는다. 조합을 확정한 Enter로 저장 창이 뜨지 않고 창이 그대로인지 본다.
+      Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
+        param($v) ($v -eq '한글') -and [bool](Find-Named '저장 위치 고르기…')
       }
     }
     else {
@@ -583,6 +630,12 @@ try {
       Clear-Target (Find-Named '기록 검색')
       Send-Vk 0x1B
       Start-Sleep -Milliseconds 300
+    }
+    if ($isTable) {
+      # 새 연결 대화상자를 열기 전에 내보내기 창을 닫는다(Esc).
+      Send-Vk 0x1B
+      Start-Sleep -Milliseconds 300
+      if (Find-Named '저장 위치 고르기…') { throw '내보내기 창이 Esc로 닫히지 않았다' }
     }
   }
 }

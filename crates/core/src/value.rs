@@ -26,7 +26,7 @@ use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
 
 /// 하루의 마이크로초 수.
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
 /// 결과 셀 하나의 값.
@@ -554,7 +554,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// PostgreSQL 출력과 같이 쓴다. 10의 지수가 -4보다 작거나 15 이상이면 지수 표기(`1.6e-19`, `6.02e+23`)를 쓴다.
 /// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다.
-fn display_float(value: f64) -> String {
+pub(crate) fn display_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }
@@ -636,7 +636,7 @@ fn range_bytes(range: &Range) -> usize {
     }
 }
 
-fn push_hex(out: &mut String, byte: u8) {
+pub(crate) fn push_hex(out: &mut String, byte: u8) {
     out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
     out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
 }

@@ -28,10 +28,12 @@ mod ddl;
 pub(crate) mod lexer;
 mod secrets;
 mod sort;
+mod source;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use sort::server_sort_sql;
+pub use source::source_relation;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -49,6 +51,18 @@ pub enum SqlDialect {
     MySql,
     /// SQLite.
     Sqlite,
+}
+
+impl SqlDialect {
+    /// 화면에 보일 이름(#83 SQL `INSERT` 내보내기 창).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL·MariaDB",
+            Self::Sqlite => "SQLite",
+        }
+    }
 }
 
 /// 실행 전에 확인을 받을 문장의 종류.

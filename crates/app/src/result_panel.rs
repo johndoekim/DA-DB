@@ -8,13 +8,14 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
-    SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, server_sort_sql,
-    write_field, write_name,
+    SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
+    server_sort_sql, source_relation, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -36,17 +37,23 @@ use gpui_kit::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::cell_range::{RangeSelection, RangeStep};
-use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, default_file_name};
-use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
+use crate::export::{
+    self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
+    default_file_name,
+};
+use crate::export_dialog::{
+    ExportChoice, ExportForm, ExportScope, RerunChoice, open_export_dialog,
+};
+use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT,
-    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState,
-    RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
-    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
-    filtered_text, finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
-    tab_label,
+    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, Elapsed, FILTERING_TEXT, FetchHeld,
+    FileFilter, FileRows, FileSort, FileSource, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT,
+    PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT,
+    VIEW_PENDING_TEXT, closed_export_text, connection_switched_text, copied_text, dropped_text,
+    earlier_tab_text, export_cancelled_text, export_failed_text, filtered_text,
+    finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
+    rerun_columns_changed_text, rerun_not_exported_text, result_changed_text, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -67,8 +74,8 @@ gpui_kit::actions!(
         CopySelection,
         /// 고른 셀·행·열을 열 이름과 함께 복사한다.
         CopyWithHeaders,
-        /// 보이는 탭을 CSV 파일로 내보낸다.
-        ExportCsv,
+        /// 내보내기 창을 띄워 보이는 탭을 파일로 내보낸다(#83).
+        ExportResult,
         /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 위로 옮긴다(#66).
         PreviousRow,
         /// 값 패널이 열려 있으면 고른 셀(행)을 한 행 아래로 옮긴다(#66).
@@ -967,7 +974,27 @@ struct ResultTab {
     label: SharedString,
     /// 첫 묶음 뒤에 행이 더 있었다(받아서 버렸다).
     truncated: bool,
+    /// 결과를 낸 문장. 모르면(실행한 문장이 없다) `None`.
+    source: Option<ResultSource>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 결과를 낸 문장의 방언과, 그 문장이 읽은 관계(#83). SQL `INSERT` 내보내기가 값을 쓸 방언과 테이블 이름의 처음
+/// 값이다. 고정 탭은 고정할 때의 것을 든다.
+#[derive(Debug, Clone)]
+struct ResultSource {
+    dialect: SqlDialect,
+    /// 문장이 관계 하나만 읽으면 그 이름 글자([`source_relation`]).
+    relation: Option<Box<str>>,
+}
+
+impl ResultSource {
+    fn of(statement: &str, dialect: SqlDialect) -> Self {
+        Self {
+            dialect,
+            relation: source_relation(statement, dialect).map(Into::into),
+        }
+    }
 }
 
 /// 고정 탭(#82). 다시 실행해도, 연결을 바꿔도 남는다. `tab.label`은 탭 줄 이름(`고정 n: 글 머리`)이고,
@@ -1029,6 +1056,15 @@ pub struct ResultPanel {
     parts: Vec<(u64, PathBuf)>,
     /// 다시 실행하거나 연결을 바꿀 때 파일을 끝내는 중이던 내보내기(36-1).
     finishing: Vec<FinishingExport>,
+    /// 내보내기 창에서 마지막으로 고른 것(#83). 앱을 끌 때까지 다음 창의 처음 값이다.
+    export_choice: ExportChoice,
+    /// 지금 실행의 문장들. 세션과 나눠 가진다. 앞 문장 탭이 결과를 낸 문장을 찾는다(#83).
+    run_statements: Arc<[String]>,
+    /// 다시 실행해 내보내는 실행과 쓸 파일(#83). 열 정보가 오면 파일에 쓰기 시작하고 비운다.
+    pending_rerun: Option<(RunId, Arc<RerunFile>)>,
+    /// 마지막으로 띄운 내보내기 창의 내용. 테스트가 창에서 고른다.
+    #[cfg(test)]
+    export_form: Option<gpui_kit::WeakEntity<ExportForm>>,
     /// 값 패널(#66). 처음 열 때 만든다.
     value_panel: Option<Entity<ValuePanel>>,
     /// 값 패널이 보이는(만드는 중 포함) 셀이나 행. 닫혀 있거나 안내를 보이면 `None`.
@@ -1198,6 +1234,19 @@ struct FinishingExport {
     file: FileRows,
 }
 
+/// 다시 실행해 내보낼 파일과 방법(#83). 저장 위치를 고른 때의 열과 거르기다(그새 결과가 바뀌었으면 내보내지 않는다).
+#[derive(Debug, PartialEq)]
+pub struct RerunFile {
+    path: PathBuf,
+    spec: ExportSpec,
+    /// 저장 위치를 고른 때의 열 이름. 다시 실행한 결과의 열 이름이 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않는다.
+    names: Box<[Box<str>]>,
+    col_order: Vec<usize>,
+    filters: Arc<[RowFilter]>,
+    /// 표를 정렬했으면 파일에는 반영하지 않는다고 알린다.
+    sort: FileSort,
+}
+
 /// 이어 받으며 내보내는 결과의 다음 묶음.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NextChunk {
@@ -1212,8 +1261,8 @@ enum NextChunk {
 enum ExportKind {
     /// 열린 결과를 이어 받으며 쓴다.
     Live,
-    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다. `filter`는 거른 표를 썼는지다.
-    Closed { complete: bool, filter: FileFilter },
+    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다. `file`은 형식과 거른 표를 썼는지다.
+    Closed { complete: bool, file: FileRows },
 }
 
 /// 마지막 문장의 결과를 이어 받으며 내보내는 중인지(남은 행을 받는 중이거나 파일을 끝내는 중).
@@ -1289,6 +1338,8 @@ pub fn bind_keys(cx: &mut App) {
 impl EventEmitter<RunRequested> for ResultPanel {}
 
 impl EventEmitter<ServerSortRequested> for ResultPanel {}
+
+impl EventEmitter<RerunExportRequested> for ResultPanel {}
 
 /// 서버에서 정렬해 받은 결과의 탭 안내(#82).
 fn server_sorted_text(column: &str, direction: SortDirection) -> String {
@@ -1412,6 +1463,11 @@ impl ResultPanel {
             export_dir: None,
             parts: Vec::new(),
             finishing: Vec::new(),
+            export_choice: ExportChoice::default(),
+            run_statements: Arc::from([]),
+            pending_rerun: None,
+            #[cfg(test)]
+            export_form: None,
             value_panel: None,
             panel_cell: None,
             copying: None,
@@ -1485,7 +1541,7 @@ impl ResultPanel {
                 .menu("복사", Box::new(CopySelection))
                 .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
                 .when(can_export, |menu| {
-                    menu.menu("CSV로 내보내기…", Box::new(ExportCsv))
+                    menu.menu("내보내기…", Box::new(ExportResult))
                 })
                 .when(cell_null.is_some() || filtered, PopupMenu::separator)
                 .when(cell_null.is_some(), |menu| {
@@ -1516,19 +1572,104 @@ impl ResultPanel {
         !delegate.rows.columns().is_empty() && !live_exporting
     }
 
-    /// 저장 창을 띄워 보이는 탭을 CSV로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
-    /// 폴더에서 열린다.
-    fn export_csv(&mut self, cx: &mut Context<Self>) {
+    /// 내보내기 창(#83)을 띄운다. 처음 값은 지난번에 고른 것이고, SQL `INSERT`의 방언과 테이블 이름은 보이는 탭의
+    /// 결과를 낸 문장에서 정한다. `저장 위치 고르기…`를 누르면 저장 창을 띄운다.
+    fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_export(cx) {
             return;
         }
         let (generation, shown) = (self.generation, self.shown);
+        let source = self.shown_source();
+        let dialect = source.as_ref().map(|source| source.dialect);
+        let relation = source
+            .as_ref()
+            .and_then(|source| source.relation.as_deref());
+        let rerun = if self.can_rerun() {
+            RerunChoice::Available
+        } else {
+            RerunChoice::Unavailable
+        };
+        let form =
+            cx.new(|cx| ExportForm::new(&self.export_choice, relation, dialect, rerun, window, cx));
+        #[cfg(test)]
+        {
+            self.export_form = Some(form.downgrade());
+        }
+        let panel = cx.entity().downgrade();
+        open_export_dialog(
+            window,
+            cx,
+            &form,
+            Rc::new(move |choice, _, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.chose_export(choice, dialect, generation, shown, cx);
+                    })
+                    .ok();
+            }),
+        );
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// 내보내기 창에서 `저장 위치 고르기…`를 눌렀다. 고른 것을 기억하고(범위는 빼고) 저장 창을 띄운다.
+    fn chose_export(
+        &mut self,
+        choice: ExportChoice,
+        dialect: Option<SqlDialect>,
+        generation: u64,
+        shown: ShownTab,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = choice.spec(dialect);
+        let scope = choice.scope;
+        self.export_choice = ExportChoice {
+            scope: ExportScope::Result,
+            ..choice
+        };
+        if let Some(spec) = spec {
+            self.choose_export_path(spec, scope, generation, shown, cx);
+        }
+    }
+
+    /// 보이는 결과를 다시 실행해 내보낼 수 있는지(#83): 마지막 문장의 결과이고 그 문장이 읽기다. 여러 문장을 실행했으면
+    /// 마지막 문장만 다시 실행한다.
+    fn can_rerun(&self) -> bool {
+        self.shown == ShownTab::Live
+            && !self.run_statements.is_empty()
+            && self
+                .sort_base
+                .as_ref()
+                .is_some_and(|base| is_read_only_sql(&base.statement, base.dialect))
+    }
+
+    /// 저장 창을 띄워 보이는 탭을 `spec`으로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
+    /// 폴더에서 열린다. 기본 이름의 확장자는 형식을 따른다. `generation`과 `shown`은 내보내기 창을 연 때의
+    /// 결과와 탭이다. 그새 바뀌었으면 저장 창을 띄우지 않고 알린다.
+    fn choose_export_path(
+        &mut self,
+        spec: ExportSpec,
+        scope: ExportScope,
+        generation: u64,
+        shown: ShownTab,
+        cx: &mut Context<Self>,
+    ) {
+        let format = spec.format();
+        if generation != self.generation
+            || shown != self.shown
+            || !self.can_export(cx)
+            || (scope == ExportScope::Rerun && !self.can_rerun())
+        {
+            self.notice = Some(result_changed_text(format).into());
+            cx.notify();
+            return;
+        }
         let folder = self
             .export_dir
             .clone()
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let name = default_file_name(chrono::Local::now().naive_local());
+        let name = default_file_name(chrono::Local::now().naive_local(), format);
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn(async move |panel, cx| {
             // 고르지 않았거나 창이 없어졌으면 할 일이 없다.
@@ -1541,16 +1682,152 @@ impl ResultPanel {
                 .spawn(async move { check_target(&path).map(|()| path) })
                 .await;
             panel
-                .update(cx, |panel, cx| match checked {
-                    Ok(path) => panel.export_to(path, generation, shown, cx),
-                    Err(err) => {
-                        panel.notice = Some(export_failed_text(&err.to_string()).into());
+                .update(cx, |panel, cx| match (checked, scope) {
+                    (Ok(path), ExportScope::Result) => {
+                        panel.export_to(path, spec, generation, shown, cx);
+                    }
+                    (Ok(path), ExportScope::Rerun) => {
+                        panel.rerun_export_to(path, spec, generation, cx);
+                    }
+                    (Err(err), _) => {
+                        panel.notice = Some(export_failed_text(&err.to_string(), format).into());
                         cx.notify();
                     }
                 })
                 .ok();
         })
         .detach();
+    }
+
+    /// 저장 창에서 고른 `path`로 마지막 문장을 다시 실행해 내보내 달라고 한다(#83). 창이 떠 있는 동안 결과가
+    /// 바뀌었으면 알리기만 한다. 실행 전 확인은 화면이 에디터 실행과 같게 한다. 열 정보가 오면
+    /// [`Self::start_rerun_export`]가 쓰기 시작한다. 그 전에는 `.part`를 만들지 않는다.
+    fn rerun_export_to(
+        &mut self,
+        path: PathBuf,
+        spec: ExportSpec,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let format = spec.format();
+        let request = (generation == self.generation
+            && self.shown == ShownTab::Live
+            && self.can_export(cx)
+            && self.can_rerun())
+        .then(|| {
+            let base = self.sort_base.as_ref()?;
+            // 서버에서 정렬한 결과면 감싼 글이다. 다시 실행해도 같은 순서로 받는다.
+            let sql = self.run_statements.last()?.clone();
+            let delegate = self.live.read(cx).delegate();
+            let file = RerunFile {
+                path,
+                spec,
+                names: delegate
+                    .rows
+                    .columns()
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+                col_order: delegate.col_order.clone(),
+                filters: Arc::clone(delegate.filters()),
+                sort: if delegate.sort.is_some() {
+                    FileSort::Ignored
+                } else {
+                    FileSort::Unsorted
+                },
+            };
+            Some(RerunExportRequested {
+                sql,
+                export: RerunExport {
+                    base: base.statement.clone(),
+                    notice: base.notice.clone(),
+                    file: Arc::new(file),
+                },
+            })
+        })
+        .flatten();
+        if let Some(request) = request {
+            cx.emit(request);
+        } else {
+            self.notice = Some(result_changed_text(format).into());
+            cx.notify();
+        }
+    }
+
+    /// 다시 실행한 결과의 열 정보가 왔다(#83). 열 이름이 저장 위치를 고른 때와 같으면 표에 받지 않고 파일에 쓰기
+    /// 시작한다. 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않고 알린다. 결과는 표에 받는다.
+    fn start_rerun_export(&mut self, cx: &mut Context<Self>) {
+        let Some((run, file)) = self.pending_rerun.take() else {
+            return;
+        };
+        let format = file.spec.format();
+        let delegate = self.live.read(cx).delegate();
+        // 취소 중에 온 열이면 실행이 곧 끝난다. 끝나면 [`Self::stop_export_if_ended`]가 알린다.
+        let fetching = match delegate.state {
+            QueryState::Streaming {
+                run: streaming,
+                more: true,
+                fetching,
+                ..
+            } if streaming == run => fetching,
+            _ => {
+                self.pending_rerun = Some((run, file));
+                return;
+            }
+        };
+        let columns = delegate.rows.columns();
+        let same = columns.len() == file.names.len()
+            && columns
+                .iter()
+                .zip(&file.names)
+                .all(|(column, name)| column.name == *name);
+        if !same {
+            self.notice = Some(rerun_columns_changed_text(format).into());
+            cx.notify();
+            return;
+        }
+        let Writer { to, from, part } = export::start(
+            file.path.clone(),
+            file.spec.clone(),
+            Arc::from(columns),
+            file.col_order.clone(),
+            Arc::clone(&file.filters),
+            cx.background_executor(),
+        );
+        self.exports += 1;
+        let id = self.exports;
+        self.parts.push((id, part));
+        self.export = Some(LiveExport {
+            id,
+            run,
+            to,
+            next: NextChunk::Requested,
+            file: FileRows {
+                format,
+                source: FileSource::Rerun,
+                sort: file.sort,
+                filter: if file.filters.is_empty() {
+                    FileFilter::All
+                } else {
+                    FileFilter::Matching
+                },
+                notes: WriteNotes::default(),
+            },
+        });
+        self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.state =
+                std::mem::replace(&mut delegate.state, QueryState::Idle).start_export(format);
+            delegate.rows_to_file = true;
+            // 세션은 열 정보 뒤에 첫 묶음을 받아 온다. 아직 요청하지 않았으면 여기서 요청한다. 쓰는 작업은 받아 둔
+            // 행이 없어 묶음을 받기 전에는 진행을 보내지 않는다.
+            if let (false, Some(session)) = (fetching, delegate.session.as_ref()) {
+                session.next_chunk(run, CHUNK);
+            }
+            cx.notify();
+        });
+        Self::watch_export(id, ExportKind::Live, from, cx);
+        cx.notify();
     }
 
     /// 저장 창에서 고른 `path`로 내보낸다. 창이 떠 있는 동안 결과나 보이는 탭이 바뀌었으면 알리기만 한다.
@@ -1560,12 +1837,14 @@ impl ResultPanel {
     fn export_to(
         &mut self,
         path: PathBuf,
+        spec: ExportSpec,
         generation: u64,
         shown: ShownTab,
         cx: &mut Context<Self>,
     ) {
+        let format = spec.format();
         if generation != self.generation || shown != self.shown || !self.can_export(cx) {
-            self.notice = Some(RESULT_CHANGED_TEXT.into());
+            self.notice = Some(result_changed_text(format).into());
             cx.notify();
             return;
         }
@@ -1599,8 +1878,9 @@ impl ResultPanel {
         } else {
             Arc::from([])
         };
-        let Writer { to, from, part } = csv_export::start(
+        let Writer { to, from, part } = export::start(
             path,
+            spec,
             Arc::from(delegate.rows.columns()),
             delegate.col_order.clone(),
             filters,
@@ -1626,18 +1906,21 @@ impl ResultPanel {
                     NextChunk::Idle
                 },
                 file: FileRows {
+                    format,
+                    source: FileSource::Table,
                     sort: if delegate.sort.is_some() {
                         FileSort::Ignored
                     } else {
                         FileSort::Unsorted
                     },
                     filter,
+                    notes: WriteNotes::default(),
                 },
             });
             self.live.update(cx, |table, cx| {
                 let delegate = table.delegate_mut();
                 delegate.state =
-                    std::mem::replace(&mut delegate.state, QueryState::Idle).start_export();
+                    std::mem::replace(&mut delegate.state, QueryState::Idle).start_export(format);
                 delegate.rows_to_file = true;
                 cx.notify();
             });
@@ -1648,7 +1931,16 @@ impl ResultPanel {
             let view = delegate.view.clone();
             let _ = to.send(ToWriter::Rows { rows, view });
             let _ = to.send(ToWriter::Finish);
-            ExportKind::Closed { complete, filter }
+            ExportKind::Closed {
+                complete,
+                file: FileRows {
+                    format,
+                    source: FileSource::Table,
+                    sort: FileSort::Unsorted,
+                    filter,
+                    notes: WriteNotes::default(),
+                },
+            }
         };
         Self::watch_export(id, kind, from, cx);
         cx.notify();
@@ -1666,8 +1958,8 @@ impl ResultPanel {
             while let Some(message) = from.recv().await {
                 let handled = panel.update(cx, |panel, cx| match kind {
                     ExportKind::Live => panel.on_live_export(id, message, cx),
-                    ExportKind::Closed { complete, filter } => {
-                        panel.on_closed_export(message, complete, filter, cx);
+                    ExportKind::Closed { complete, file } => {
+                        panel.on_closed_export(message, complete, file, cx);
                     }
                 });
                 if handled.is_err() {
@@ -1710,8 +2002,11 @@ impl ResultPanel {
                     cx.notify();
                 });
             }
-            FromWriter::Done { path, rows } => {
-                let file = export.file;
+            FromWriter::Done { path, rows, notes } => {
+                let file = FileRows {
+                    notes,
+                    ..export.file
+                };
                 self.export = None;
                 self.export_dir = path.parent().map(Path::to_owned);
                 self.live.update(cx, |table, cx| {
@@ -1746,16 +2041,16 @@ impl ResultPanel {
         &mut self,
         message: FromWriter,
         complete: bool,
-        filter: FileFilter,
+        file: FileRows,
         cx: &mut Context<Self>,
     ) {
         self.notice = Some(match message {
             FromWriter::Wrote { .. } => return,
-            FromWriter::Done { path, rows } => {
+            FromWriter::Done { path, rows, notes } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                closed_export_text(rows, complete, filter).into()
+                closed_export_text(rows, complete, FileRows { notes, ..file }).into()
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason).into(),
+            FromWriter::Failed(reason) => export_failed_text(&reason, file.format).into(),
         });
         cx.notify();
     }
@@ -1771,11 +2066,11 @@ impl ResultPanel {
         }
         let file = self.finishing.remove(ix).file;
         let text = match message {
-            FromWriter::Done { path, rows } => {
+            FromWriter::Done { path, rows, notes } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                finished_export_text(rows, file)
+                finished_export_text(rows, FileRows { notes, ..file })
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason),
+            FromWriter::Failed(reason) => export_failed_text(&reason, file.format),
             FromWriter::Wrote { .. } => return,
         };
         self.notice = Some(match self.notice.take() {
@@ -1785,11 +2080,12 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 그만둔 내보내기 번호를 돌려준다.
-    fn abort_export(&mut self) -> Option<u64> {
+    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 그만둔 내보내기 번호와 형식을
+    /// 돌려준다.
+    fn abort_export(&mut self) -> Option<(u64, ExportFormat)> {
         let export = self.export.take()?;
         let _ = export.to.send(ToWriter::Abort);
-        Some(export.id)
+        Some((export.id, export.file.format))
     }
 
     /// 결과를 끝까지 받아 파일만 끝내던 내보내기를 지금 결과에서 떼어 끝까지 쓰게 둔다. 끝나면 알린다(36-1).
@@ -1815,7 +2111,7 @@ impl ResultPanel {
     /// `.part` 경로를 돌려준다. 끝나기 전에 창을 닫으면 화면이 지운다(23-1).
     pub fn discard_export(&mut self, cx: &App) -> Vec<PathBuf> {
         self.detach_finishing_export(cx);
-        if let Some(id) = self.abort_export()
+        if let Some((id, _)) = self.abort_export()
             && let Some(ix) = self.parts.iter().position(|&(part_id, _)| part_id == id)
         {
             let (_, part) = self.parts.swap_remove(ix);
@@ -1837,12 +2133,24 @@ impl ResultPanel {
 
     /// 열린 결과가 더는 내보내는 중이 아닌데(취소, 실패, 연결 끊김, 닫힘) 내보내기가 남아 있으면 그만두고
     /// 알린다.
+    ///
+    /// 다시 실행해 내보내려던 실행이 열 정보 없이 끝났으면(실패, 취소, 열 없는 문장) 파일을 만들지 않았다고 알린다.
     fn stop_export_if_ended(&mut self, cx: &mut Context<Self>) {
-        let exporting = live_exporting(&self.live.read(cx).delegate().state);
-        if exporting || self.abort_export().is_none() {
+        let state = &self.live.read(cx).delegate().state;
+        if let Some((run, file)) = &self.pending_rerun
+            && state.active_run() != Some(*run)
+        {
+            self.notice = Some(rerun_not_exported_text(file.spec.format()).into());
+            self.pending_rerun = None;
+            cx.notify();
+        }
+        if live_exporting(&self.live.read(cx).delegate().state) {
             return;
         }
-        self.notice = Some(EXPORT_CANCELLED_TEXT.into());
+        let Some((_, format)) = self.abort_export() else {
+            return;
+        };
+        self.notice = Some(export_cancelled_text(format).into());
         cx.notify();
     }
 
@@ -1904,8 +2212,12 @@ impl ResultPanel {
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
+        // 세션과 나눠 가져 문장 글을 복사하지 않는다.
+        let statements: Arc<[String]> = statements.into();
+        self.run_statements = Arc::clone(&statements);
         let dialect = session.dialect();
-        let server_sorted = matches!(origin, RunOrigin::ServerSort(_));
+        // 서버에서 정렬하거나 다시 실행해 내보내는 실행은 에디터 글이 아니라 결과를 낸 글을 다시 보낸다.
+        let rerun = !matches!(origin, RunOrigin::Editor);
         self.sort_base = match origin {
             RunOrigin::Editor => statements.last().map(|statement| SortBase {
                 statement: statement.clone(),
@@ -1917,15 +2229,23 @@ impl ResultPanel {
                 dialect,
                 notice: Some(notice),
             }),
+            RunOrigin::Export(RerunExport { base, notice, file }) => {
+                self.pending_rerun = Some((run, file));
+                Some(SortBase {
+                    statement: base,
+                    dialect,
+                    notice,
+                })
+            }
         };
         self.labels = statements
             .iter()
             .enumerate()
             .map(|(index, sql)| {
                 // 서버에서 정렬한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
-                // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다.
+                // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다. 다시 실행해 내보내는 실행도 같다.
                 let sql = match &self.sort_base {
-                    Some(base) if server_sorted => base.statement.as_str(),
+                    Some(base) if rerun => base.statement.as_str(),
                     _ => sql.as_str(),
                 };
                 tab_label(index, sql).into()
@@ -1972,6 +2292,8 @@ impl ResultPanel {
         self.menu = None;
         self.sort_base = None;
         self.server_sortable = None;
+        self.run_statements = Arc::from([]);
+        self.pending_rerun = None;
     }
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
@@ -2255,6 +2577,8 @@ impl ResultPanel {
         // 마지막 문장의 결과가 열리면 그 탭을 보인다(취소 중에 온 열은 붙이지 않았으므로 열이 있을 때만).
         if columns_arrived && self.live_has_columns(cx) {
             self.shown = ShownTab::Live;
+            // 다시 실행해 내보내는 실행이면 행을 표에 받지 않고 파일에 쓴다(#83).
+            self.start_rerun_export(cx);
             cx.notify();
         }
         self.stop_export_if_ended(cx);
@@ -2292,10 +2616,16 @@ impl ResultPanel {
             .get(index)
             .cloned()
             .unwrap_or_else(|| tab_label(index, "").into());
+        let source = self
+            .sort_base
+            .as_ref()
+            .zip(self.run_statements.get(index))
+            .map(|(base, statement)| ResultSource::of(statement, base.dialect));
         self.earlier.push(ResultTab {
             table,
             label,
             truncated,
+            source,
             _subscriptions: subscriptions,
         });
         self.shown = ShownTab::Earlier(self.earlier.len() - 1);
@@ -2380,6 +2710,7 @@ impl ResultPanel {
             ),
         };
         let bytes = source.read(cx).delegate().rows.approx_bytes();
+        let result_source = self.shown_source();
         let Some(share) = ResultBudget::global(cx).pin(bytes) else {
             self.notice = Some(PIN_MEMORY_TEXT.into());
             cx.notify();
@@ -2398,6 +2729,7 @@ impl ResultPanel {
                 table,
                 label: pinned_label(self.pinned.len() + 1, &label).into(),
                 truncated,
+                source: result_source,
                 _subscriptions: subscriptions,
             },
             source_label: label,
@@ -2459,9 +2791,26 @@ impl ResultPanel {
         self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
 
+    /// 보이는 탭의 결과를 낸 문장(#83). 마지막 문장의 결과는 서버에서 정렬했어도 원래 문장이다.
+    fn shown_source(&self) -> Option<ResultSource> {
+        match self.shown_closed() {
+            Some(tab) => tab.source.clone(),
+            None => self
+                .sort_base
+                .as_ref()
+                .map(|base| ResultSource::of(&base.statement, base.dialect)),
+        }
+    }
+
     #[cfg(test)]
     pub fn shown_tab(&self) -> ShownTab {
         self.shown
+    }
+
+    /// 떠 있는(또는 마지막으로 띄운) 내보내기 창의 내용.
+    #[cfg(test)]
+    pub fn export_form(&self) -> Option<Entity<ExportForm>> {
+        self.export_form.as_ref()?.upgrade()
     }
 
     #[cfg(test)]
@@ -3032,7 +3381,9 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
     root.on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
         .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
         .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
-        .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
+        .on_action(cx.listener(|this, _: &ExportResult, window, cx| {
+            this.open_export(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &PreviousRow, _, cx| {
             this.move_row(RowStep::Previous, cx);
         }))
@@ -3128,11 +3479,9 @@ impl Render for ResultPanel {
                         )
                     })
                     .when(can_export, |this| {
-                        this.child(
-                            Button::new("export-csv")
-                                .label("CSV로 내보내기")
-                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
-                        )
+                        this.child(Button::new("export-open").label("내보내기").on_click(
+                            cx.listener(|this, _, window, cx| this.open_export(window, cx)),
+                        ))
                     })
                     .when(can_cancel, |this| {
                         this.child(

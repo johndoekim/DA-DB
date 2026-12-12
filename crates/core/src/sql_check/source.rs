@@ -1,0 +1,94 @@
+//! 결과를 낸 문장이 읽은 관계 하나의 이름(#83). SQL `INSERT`로 내보낼 때 테이블 이름 칸의 기본값이다.
+
+use super::lexer::{Token, TokenKind, tokenize};
+use super::{SqlDialect, Statement, code_tokens, statements};
+
+/// 관계 이름 뒤에 와도 되는 절의 첫 낱말. 이 밖의 낱말은 별칭으로 보고, 별칭 뒤에는 이 낱말이나 문장 끝만 온다.
+const CLAUSES: &[&str] = &[
+    "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "WINDOW", "FOR", "LOCK",
+];
+
+/// 관계를 더 잇는 낱말. 있으면 관계가 하나가 아니다.
+const JOINS: &[&str] = &[
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "NATURAL",
+    "STRAIGHT_JOIN",
+    "OUTER",
+    "TABLESAMPLE",
+];
+
+/// 결과를 여러 조회에서 모으는 낱말.
+const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT", "MINUS"];
+
+/// `statement`가 관계 하나만 읽는 문장이면 그 관계 이름의 글자(문장에 쓴 그대로, 따옴표·스키마 포함). 아니면 `None`.
+///
+/// 읽는 문장은 `SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`와 `TABLE <이름>`이다. 조인·쉼표·서브쿼리·함수(`FROM f()`)·
+/// `UNION`·`WITH`·`VALUES`·`FROM` 없는 `SELECT`·여러 문장이면 `None`이다.
+#[must_use]
+pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
+    let tokens = tokenize(statement, dialect);
+    let [raw] = statements(statement, &tokens, dialect)[..] else {
+        return None;
+    };
+    let code = code_tokens(raw);
+    let parsed = Statement::new(statement, &code, dialect);
+    if !parsed.is_read() {
+        return None;
+    }
+    let end = code.len();
+    let start = if parsed.is(0, "TABLE") {
+        1
+    } else if parsed.is(0, "SELECT") {
+        let mut top = parsed.same_depth(0, end);
+        if top.any(|index| parsed.is_any(index, SET_OPERATORS)) {
+            return None;
+        }
+        parsed
+            .same_depth(0, end)
+            .find(|&index| parsed.is(index, "FROM"))?
+            + 1
+    } else {
+        return None;
+    };
+    let (name, after) = qualified_name(&code, start)?;
+    let rest = parsed.same_depth(after, end).collect::<Vec<_>>();
+    let clean = match rest.first() {
+        None => true,
+        Some(&first) if parsed.is_any(first, CLAUSES) => true,
+        Some(&first) if parsed.is_any(first, JOINS) => false,
+        Some(&first) if parsed.is(first, "AS") => {
+            code.get(first + 1).is_some_and(Token::is_name) && ends_clean_after(&parsed, &rest, 2)
+        }
+        Some(&first) if code[first].is_name() => {
+            !parsed.is_any(first, SET_OPERATORS) && ends_clean_after(&parsed, &rest, 1)
+        }
+        Some(_) => false,
+    };
+    clean.then(|| &statement[name])
+}
+
+/// 별칭 뒤(`rest`의 `skip`번째부터)가 끝이거나 절로 시작하는지.
+fn ends_clean_after(parsed: &Statement<'_>, rest: &[usize], skip: usize) -> bool {
+    rest.get(skip)
+        .is_none_or(|&index| parsed.is_any(index, CLAUSES))
+}
+
+/// `start`부터의 `이름(.이름)*`. 그 바이트 범위와 다음 토큰 위치. 이름 바로 뒤가 `(`(함수)이면 `None`.
+fn qualified_name(tokens: &[Token], start: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let first = tokens.get(start).filter(|token| token.is_name())?;
+    let mut last = start;
+    while tokens.get(last + 1).map(|token| &token.kind) == Some(&TokenKind::Dot)
+        && tokens.get(last + 2).is_some_and(Token::is_name)
+    {
+        last += 2;
+    }
+    if tokens.get(last + 1).map(|token| &token.kind) == Some(&TokenKind::LParen) {
+        return None;
+    }
+    Some((first.span.start..tokens[last].span.end, last + 1))
+}

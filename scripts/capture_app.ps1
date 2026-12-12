@@ -32,6 +32,10 @@
    왼쪽 단추로 두 번 누른다('dclick:orders'). 'sclick:'은 Shift를 누른 채 왼쪽 단추로 한 번 누른다(결과 표 범위 선택, #82).
    셋은 InvokePattern을 쓰지 않는다.
    'clipboard' 단계는 그때 클립보드에 든 글을 출력한다. 앱이 복사한 글을 다른 프로그램이 읽는지 볼 때 쓴다(#68).
+   'save:'로 시작하는 단계는 앱이 띄운 OS 저장 창에 그 경로를 넣고 [저장]을 누른다('save:C:\out\rows.csv', #83). 절대
+   경로이고 아직 없는 파일이어야 한다(덮어쓰기 확인 창을 피한다). 저장 창이 10초 안에 뜨지 않으면 실패한다.
+   'until:'로 시작하는 단계는 이름에 그 글이 든 요소가 나타날 때까지 최대 180초 기다린다('until:내보냈다', #83). 오래 걸리는
+   일(파일 쓰기)이 끝나기를 기다릴 때 쓴다. 상태 줄 글은 이름이 그 글인 요소다.
 3. -WaitSeconds 기다린 뒤 앱 창을 찍는다(PrintWindow, PW_RENDERFULLCONTENT). 다른 창이 끼지 않고, 창이 가려져도 찍힌다.
    서로 다른 색이 100개 미만이면(빈 화면) 화면 전체를 다시 찍고 그 사실을 출력한다.
 4. 앱을 끝낸다.
@@ -89,6 +93,11 @@ foreach ($step in $steps | Where-Object { $_.StartsWith('wait:') }) {
   $ms = 0
   if (-not [int]::TryParse($step.Substring(5), [ref]$ms) -or $ms -lt 0 -or $ms -gt 60000) { throw "wait 단계는 0~60000 밀리초다: $step" }
 }
+foreach ($step in $steps | Where-Object { $_.StartsWith('save:') }) {
+  $target = $step.Substring(5)
+  if (-not [IO.Path]::IsPathRooted($target)) { throw "save 단계는 절대 경로다: $step" }
+  if (Test-Path -LiteralPath $target) { throw "save 단계의 파일이 이미 있다(덮어쓰기 확인 창을 피한다): $target" }
+}
 foreach ($step in $steps | Where-Object { $_.StartsWith('append:') }) {
   $relative = $step.Substring(7)
   if (-not $relative -or [IO.Path]::IsPathRooted($relative) -or $relative -match '\.\.') { throw "append 단계는 설정 폴더 안의 상대 경로다: $step" }
@@ -117,6 +126,12 @@ public static class CaptureApp {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, string lParam);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    // 다른 프로세스의 입력란 글을 바꾼다(WM_SETTEXT). OS 저장 창의 파일 이름 칸은 UI Automation 값 패턴이 없다(#83).
+    public static void SetText(IntPtr hwnd, string text) { SendMessage(hwnd, 0x000C, IntPtr.Zero, text); }
+    // 단추를 누른다(BM_CLICK). 저장 창이 닫히기를 기다리지 않게 보내기만 한다.
+    public static void Click(IntPtr hwnd) { PostMessage(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
     public static void LeftClick() { mouse_event(2, 0, 0, 0, IntPtr.Zero); mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     public static void RightClick() { mouse_event(8, 0, 0, 0, IntPtr.Zero); mouse_event(16, 0, 0, 0, IntPtr.Zero); }
     // 키를 누르거나 뗀다. KEYEVENTF_EXTENDEDKEY(1), KEYEVENTF_KEYUP(2)
@@ -234,6 +249,69 @@ function Add-ExternalLine([string]$relative) {
   Start-Sleep -Milliseconds 200
 }
 
+# 앱이 띄운 OS 저장 창(같은 프로세스의 대화상자 #32770)을 찾는다. UI Automation은 주인 창이 있는 대화상자를 주인(앱 창)
+# 아래에 두기도 해서 바탕 화면의 자식과 앱 창 아래를 모두 본다.
+function Find-SaveDialog {
+  $byProcess = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)
+  $isDialog = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty, '#32770')
+  $dialog = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children,
+    [Windows.Automation.AndCondition]::new($byProcess, $isDialog))
+  if ($dialog) { return $dialog }
+  [Windows.Automation.AutomationElement]::FromHandle($script:hwnd).FindFirst([Windows.Automation.TreeScope]::Children, $isDialog)
+}
+
+# 앱이 띄운 OS 저장 창에 경로를 넣고 [저장]을 누른다(#83). 파일 이름 칸은 자동화 ID 1001인 Edit 창, [저장] 단추는 ID 1인
+# Button 창이다(Windows 공용 파일 대화상자). 둘 다 UI Automation 패턴이 없어 창 메시지로 바꾸고 누른다. 저장 창이 닫힐 때까지
+# 기다린다.
+function Save-InDialog([string]$path) {
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not ($dialog = Find-SaveDialog)) {
+    if ((Get-Date) -gt $deadline) { throw '저장 창이 뜨지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  $control = {
+    param($id, $class)
+    [Windows.Automation.AndCondition]::new(
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $id),
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty, $class))
+  }
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not ($box = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants, (& $control '1001' 'Edit')))) {
+    if ((Get-Date) -gt $deadline) {
+      foreach ($element in $dialog.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        $c = $element.Current
+        "  {0}`t{1}`t{2}`t{3}" -f $c.ControlType.ProgrammaticName, $c.AutomationId, $c.Name, $c.ClassName
+      }
+      throw '저장 창의 파일 이름 칸(1001)을 찾지 못했다'
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  [CaptureApp]::SetText([IntPtr]$box.Current.NativeWindowHandle, $path)
+  $save = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants, (& $control '1' 'Button'))
+  if (-not $save) { throw '저장 창의 [저장] 단추(1)를 찾지 못했다' }
+  [CaptureApp]::Click([IntPtr]$save.Current.NativeWindowHandle)
+  $deadline = (Get-Date).AddSeconds(10)
+  while (Find-SaveDialog) {
+    if ((Get-Date) -gt $deadline) { throw '저장 창이 닫히지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  "저장 창: $path"
+  Start-Sleep -Milliseconds 400
+}
+
+# 이름에 $text가 든 요소가 나타날 때까지 기다린다(#83). 늦게 생긴 요소를 놓치지 않게 UI Automation 뿌리를 다시 잡는다.
+function Wait-Text([string]$text) {
+  $deadline = (Get-Date).AddSeconds(180)
+  while ($true) {
+    $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
+    $all = $script:root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    $hit = $all | Where-Object { try { $_.Current.Name.Contains($text) } catch { $false } } | Select-Object -First 1
+    if ($hit) { "나타남: $($hit.Current.Name)"; return }
+    if ((Get-Date) -gt $deadline) { throw "180초 안에 나타나지 않았다: $text" }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
 function Save-Elements([string]$path) {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   $all = $script:root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
@@ -301,6 +379,8 @@ try {
     elseif ($step.StartsWith('dclick:')) { Invoke-MouseOn $step.Substring(7) 'dclick' }
     elseif ($step.StartsWith('sclick:')) { Invoke-MouseOn $step.Substring(7) 'sclick' }
     elseif ($step -eq 'clipboard') { "클립보드: $(Get-Clipboard -Raw)" }
+    elseif ($step.StartsWith('save:')) { Save-InDialog $step.Substring(5) }
+    elseif ($step.StartsWith('until:')) { Wait-Text $step.Substring(6) }
     else { Invoke-Named $step }
   }
   Start-Sleep -Seconds $WaitSeconds

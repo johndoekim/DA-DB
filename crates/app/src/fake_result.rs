@@ -67,6 +67,17 @@ pub fn fake_columns() -> Arc<[ColumnInfo]> {
         .collect()
 }
 
+/// 첫 열 이름만 [`fake_columns`]와 다른 열(#83 다시 실행한 결과의 열이 바뀐 경우).
+pub fn renamed_fake_columns() -> Arc<[ColumnInfo]> {
+    COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(index, &(name, db_type, kind))| {
+            ColumnInfo::new(if index == 0 { "renamed_id" } else { name }, db_type, kind)
+        })
+        .collect()
+}
+
 /// `start_row`행부터 `rows`행을 만든다.
 pub fn fake_chunk(start_row: usize, rows: usize) -> ResultChunk {
     let mut values = Vec::with_capacity(rows * COLUMNS.len());

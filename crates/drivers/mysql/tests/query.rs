@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use dadb_core::{
-    ChunkLimit, ColumnKind, Connection, Execution, QueryError, SortDirection, SqlDialect,
-    Transport, Value, server_sort_sql,
+    ChunkLimit, ColumnKind, Connection, Execution, FixedOffset, QueryError, SortDirection,
+    SqlDialect, Transport, Value, insert_prefix, server_sort_sql, write_sql_literal,
 };
 
 use common::{
@@ -31,6 +31,7 @@ async fn checks(server: Server) {
     user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
     server_sort_sql_runs(conn, server).await;
+    insert_export_round_trips(conn).await;
     // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
     if !server.is_mariadb() {
         program_name_follows_purpose(conn, &running).await;
@@ -354,6 +355,69 @@ async fn server_sort_sql_runs(conn: &mut dyn Connection, server: Server) {
     let rows = server_sorted(conn, values, 1, SortDirection::Ascending).await;
     assert_eq!(rows[0], [Value::Int(3), text("a")]);
     command(conn, "DROP TABLE sort_t").await;
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::MySql,
+    );
+    let zone = FixedOffset::from_seconds(9 * 3600);
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::MySql, &zone);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 글자의 `\`와 NUL은 백슬래시 이스케이프로 쓴다.
+async fn insert_export_round_trips(conn: &mut dyn Connection) {
+    let table = "(id INT PRIMARY KEY, t TEXT, b BLOB, f DOUBLE, fl FLOAT, n DECIMAL(30,10),
+        flag BOOL, d DATE, dt DATETIME(6), ts TIMESTAMP(6) NULL, tm TIME(6), y YEAR, j JSON,
+        e ENUM('a','b'), s SET('x','y'), bits BIT(8), `select` VARCHAR(10),
+        big BIGINT UNSIGNED, vb VARBINARY(10))";
+    command(conn, &format!("CREATE TABLE export_src {table}")).await;
+    command(conn, &format!("CREATE TABLE export_dst {table}")).await;
+    command(
+        conn,
+        r#"INSERT INTO export_src VALUES
+          (1, 'it''s \\ back\nslash 한글 \0 nul', X'00FF', 1.5, 0.1,
+           12345678901234567890.0123456789, TRUE, '2026-12-03', '2026-12-03 10:20:30.123456',
+           '2026-12-03 10:20:30.5', '-01:02:03.5', 2026, '{"a": [1, "x\\"y"]}', 'b', 'x,y',
+           b'1011', 'x', 18446744073709551615, X''),
+          (2, '', X'', 1e308, 2.5, -0.5, FALSE, '1000-01-01', '1000-01-01 00:00:00',
+           '2000-01-01 00:00:00', '838:59:59', 1901, '[]', 'a', '', b'0', '', 0, X'00'),
+          (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL)"#,
+    )
+    .await;
+
+    let statements = insert_statements(conn, "SELECT * FROM export_src", "export_dst").await;
+    assert_eq!(statements.len(), 3);
+    for sql in &statements {
+        assert_eq!(command(conn, sql).await, Some(1), "{sql}");
+    }
+    assert_eq!(
+        all_rows(conn, "SELECT * FROM export_dst ORDER BY id").await,
+        all_rows(conn, "SELECT * FROM export_src ORDER BY id").await,
+    );
+    command(conn, "DROP TABLE export_src, export_dst").await;
 }
 
 async fn session_settings_are_applied(conn: &mut dyn Connection) {

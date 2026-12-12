@@ -8,8 +8,8 @@ use common::{
     wait_until,
 };
 use dadb_core::{
-    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, QueryError, SortDirection,
-    SqlDialect, Value, server_sort_sql,
+    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, FixedOffset, QueryError,
+    SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, write_sql_literal,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,4 +428,78 @@ async fn server_sort_sql_runs_on_postgres() {
     )
     .await;
     assert_eq!(first(&rows), Some(Value::Int(3)));
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+/// 시간대 있는 시각은 한국 시간(+09)으로 쓴다.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::Postgres,
+    );
+    let zone = FixedOffset::from_seconds(9 * 3600);
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::Postgres, &zone);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 배열, 범위, JSON 같은 값은 글자 리터럴을
+/// 서버가 열 타입으로 바꾼다.
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_export_round_trips() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let table = "(id int PRIMARY KEY, t text, b bytea, f float8, r float4, n numeric, flag bool,
+        d date, ts timestamp, tz timestamptz, tm time, tmz timetz, iv interval, u uuid, j jsonb,
+        js json, ia int[], ta text[], rg int4range, ip inet, \"select\" text, c char(3),
+        big bigint, small smallint)";
+    command(&mut *conn, &format!("CREATE TABLE src {table}")).await;
+    command(&mut *conn, &format!("CREATE TABLE dst {table}")).await;
+    command(
+        &mut *conn,
+        r#"INSERT INTO src VALUES
+          (1, E'it''s \\ back\nslash 한글', '\x00ff', 1.5, 0.1, 12345678901234567890.0123456789,
+           true, '2026-12-03', '2026-12-03 10:20:30.123456', '2026-12-03 10:20:30.5+09',
+           '23:59:59.999999', '10:20:30+05:30', '1 year 2 mons 3 days 04:05:06.5',
+           'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": [1, "x\"y"]}', '{"b":  2}',
+           '{1,NULL,3}', '{"a\"b","c,d",NULL,"NULL",""}', '[1,5)', '192.168.0.1/24',
+           'x', 'ab', 9223372036854775807, -32768),
+          (2, '', '', 'Infinity', 'NaN', 'NaN', false, '0044-03-15 BC', 'infinity',
+           '-infinity', '00:00', '00:00+00', '-1 days +02:00', NULL, '[]', 'null', '{}', '{}',
+           'empty', '::1', '', '', -9223372036854775808, 0),
+          (3, NULL, NULL, '-Infinity', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+    )
+    .await;
+
+    let statements = insert_statements(&mut *conn, "SELECT * FROM src", "dst").await;
+    assert_eq!(statements.len(), 3);
+    for sql in &statements {
+        assert_eq!(command(&mut *conn, sql).await, Some(1), "{sql}");
+    }
+
+    // NaN은 자신과 같지 않아 디버그 글로 견준다.
+    let src = all_rows(&mut *conn, "SELECT * FROM src ORDER BY id").await;
+    let dst = all_rows(&mut *conn, "SELECT * FROM dst ORDER BY id").await;
+    for (src, dst) in src.iter().zip(&dst) {
+        assert_eq!(format!("{dst:?}"), format!("{src:?}"));
+    }
+    assert_eq!(dst.len(), src.len());
 }

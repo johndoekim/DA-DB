@@ -9,6 +9,7 @@
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
+//! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -235,7 +236,7 @@ impl Default for FakeCatalog {
     }
 }
 
-use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns};
+use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns, renamed_fake_columns};
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
@@ -269,6 +270,10 @@ pub struct FakeState {
     pub stop_streams_on_cancel: AtomicBool,
     /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
     pub refuse_server_sort: AtomicBool,
+    /// 켜면 드라이버의 SQL 방언이 `MySQL`이다(#83 고정 탭의 방언). 연결하기 전에 정한다. 끄면(기본) `PostgreSQL`이다.
+    pub mysql_dialect: AtomicBool,
+    /// 켜면 `fake rows` 결과의 첫 열 이름이 `renamed_id`다(#83 다시 실행해 내보낼 때 테이블이 바뀐 경우).
+    pub rename_columns: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
@@ -383,7 +388,11 @@ impl Driver for FakeDriver {
     }
 
     fn dialect(&self) -> SqlDialect {
-        SqlDialect::Postgres
+        if self.state.mysql_dialect.load(Ordering::SeqCst) {
+            SqlDialect::MySql
+        } else {
+            SqlDialect::Postgres
+        }
     }
 
     async fn connect(
@@ -838,16 +847,7 @@ impl FakeConnection {
             self.conn.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        let (rows, delay, later) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
-            (Some(rows), Some(SLOW_CHUNK_DELAY), LaterChunks::Ready)
-        } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
-            (Some(rows), None, LaterChunks::Held)
-        } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
-            (Some(rows), None, LaterChunks::Broken)
-        } else {
-            (sql.strip_prefix("fake rows "), None, LaterChunks::Ready)
-        };
-        if let Some(rows) = rows {
+        if let Some((rows, delay, later)) = fake_rows(sql) {
             let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
                 Some(rows) => (rows, true),
                 None => (rows.trim(), false),
@@ -855,8 +855,13 @@ impl FakeConnection {
             let total = rows
                 .parse()
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
+            let columns = if self.state.rename_columns.load(Ordering::SeqCst) {
+                renamed_fake_columns()
+            } else {
+                fake_columns()
+            };
             return Ok(Execution::Rows(Box::new(FakeStream {
-                columns: fake_columns(),
+                columns,
                 next: 0,
                 total,
                 order,
@@ -1015,6 +1020,23 @@ impl FakeConnection {
             Some((inner, order)) => Ok((inner.trim(), order)),
             None => Ok((sql, FakeOrder::Received)),
         }
+    }
+}
+
+/// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).
+fn fake_rows(sql: &str) -> Option<(&str, Option<Duration>, LaterChunks)> {
+    if let Some(rows) = sql.strip_prefix("fake slow rows ") {
+        Some((rows, Some(SLOW_CHUNK_DELAY), LaterChunks::Ready))
+    } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
+        Some((rows, None, LaterChunks::Held))
+    } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
+        Some((rows, None, LaterChunks::Broken))
+    } else if let Some(rows) = sql.strip_prefix("* from fake_items limit ") {
+        // 관계 하나를 읽는 꼴의 `fake rows`(#83 테이블 이름 추정).
+        Some((rows, None, LaterChunks::Ready))
+    } else {
+        sql.strip_prefix("fake rows ")
+            .map(|rows| (rows, None, LaterChunks::Ready))
     }
 }
 

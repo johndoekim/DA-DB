@@ -81,6 +81,8 @@ tempfile = "3"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # 테스트용 인증서(dev 전용). 기본 기능이 ring이다.
 rcgen = "0.14"
+# 앱이 직접 쓴 XLSX(ZIP)를 다른 구현으로 읽어 보는 테스트(dev 전용, #83). 풀기만 하므로 flate2 백엔드만 켠다.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.clippy]
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.
