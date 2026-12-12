@@ -323,8 +323,8 @@ pub const SORTING_TEXT: &str = "정렬 중…";
 /// 거르는 작업(정렬과 함께일 수도)이 도는 동안의 안내 문구.
 pub const FILTERING_TEXT: &str = "거르는 중…";
 
-/// 열 복사 글자를 만드는 동안의 알림 문구.
-pub const COPYING_TEXT: &str = "열을 복사하는 중…";
+/// 열·범위 복사 글자를 만드는 동안의 알림 문구.
+pub const COPYING_TEXT: &str = "복사하는 중…";
 
 /// 더 받을 행이 남은 결과를 이어 받지 않게 막는 것. 둘 다 풀어야 이어 받는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -985,6 +985,9 @@ pub fn query_error_text(err: &QueryError) -> String {
             ClientCopy::BinaryToStdout => {
                 "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
             }
+            ClientCopy::OtherEncodingToStdout => {
+                "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
+            }
         }
         .to_owned(),
         QueryError::Unexpected(_) => "드라이버가 처리하지 못한 SQL입니다".to_owned(),
@@ -1462,6 +1465,10 @@ mod tests {
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::BinaryToStdout)),
             "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+        );
+        assert_eq!(
+            query_error_text(&QueryError::ClientCopy(ClientCopy::OtherEncodingToStdout)),
+            "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(

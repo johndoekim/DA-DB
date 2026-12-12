@@ -10,7 +10,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use super::{
     QueryState, add_marked_connection, click, click_sort, connect_item, connected, editor_text,
     executed, exists, live_cell, open_main_view, query_state, run_all_statements, run_sql, settle,
-    settled, shown,
+    settled, shown, tab_labels,
 };
 use crate::fake_driver::FakeState;
 use crate::main_view::MainView;
@@ -65,6 +65,11 @@ fn server_sort_reruns_wrapped_statement(cx: &mut TestAppContext) {
         "서버에서 받은 결과는 아직 정렬하지 않았다"
     );
     assert_eq!(editor_text(cx, &view), ROWS, "에디터 글은 그대로다");
+    assert_eq!(
+        tab_labels(cx, &view),
+        ["1: select fake rows 2500"],
+        "탭 이름은 감싼 글이 아니라 원래 문장이다"
+    );
 
     // 다시 정렬해 서버에 맡기면 감싼 글이 아니라 원래 문장을 감싼다.
     click_sort(cx, handle, 2); // 내림차순

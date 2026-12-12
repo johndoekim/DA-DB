@@ -63,22 +63,30 @@ pub(crate) async fn execute<'c>(
         names = Some(values.into_iter().map(header_name).collect());
         first = next_line(&mut lines, cancel, ready).await?;
     }
-    let names = match (names, &layout) {
+    // 첫 줄의 칸 수. 열로 나눌 때만 센다.
+    let fields = match (&layout, &first) {
+        (CopyLayout::Columns(_), Some(line)) => {
+            let mut values = Vec::new();
+            decode_copy_line(line, &layout, &mut values);
+            Some(values.len())
+        }
+        _ => None,
+    };
+    let names = match (names, fields) {
+        // 준비한 조회의 열이 칸 수와 다르면 이름을 버린다. `COPY 표`는 생성 열을 빼는데 `SELECT *`는 넣는다.
+        (Some(names), Some(fields)) if names.len() != fields => numbered(fields),
         (Some(names), _) => names,
-        (None, CopyLayout::Lines | CopyLayout::Binary) => vec![Box::from(LINE_COLUMN)],
-        // 이름을 모르면 첫 줄의 칸 수로 "1", "2", …를 붙인다. 줄이 없으면 열도 모른다.
-        (None, CopyLayout::Columns(_)) => {
-            let Some(line) = &first else {
+        // 이름을 모르면 첫 줄의 칸 수로 "1", "2", …를 붙인다.
+        (None, Some(fields)) => numbered(fields),
+        (None, None) => {
+            if matches!(layout, CopyLayout::Columns(_)) {
+                // 줄이 없으면 열도 모른다.
                 return Ok(Execution::Command {
                     rows_affected: Some(0),
                     outcome: CommandOutcome::Done,
                 });
-            };
-            let mut values = Vec::new();
-            decode_copy_line(line, &layout, &mut values);
-            (1..=values.len())
-                .map(|number| number.to_string().into_boxed_str())
-                .collect()
+            }
+            vec![Box::from(LINE_COLUMN)]
         }
     };
     let columns: Arc<[ColumnInfo]> = names
@@ -100,6 +108,13 @@ pub(crate) async fn execute<'c>(
         state,
         _connection: PhantomData,
     })))
+}
+
+/// 이름을 모르는 열 `count`개의 이름 "1", "2", ….
+fn numbered(count: usize) -> Vec<Box<str>> {
+    (1..=count)
+        .map(|number| number.to_string().into_boxed_str())
+        .collect()
 }
 
 /// 열을 정하기 전에 줄 하나를 읽는다. 에러면 `ReadyForQuery`까지 기다린다.

@@ -66,6 +66,9 @@ pub enum CopyLayout {
     Lines,
     /// `binary` 형식. 글자로 보일 수 없다.
     Binary,
+    /// `ENCODING`이 UTF8이 아니다. 서버가 그 인코딩으로 바꿔 보내 글자로 풀 수 없다(SJIS 등은 글자 가운데 바이트가
+    /// `\`, `|`일 수 있어 칸도 잘못 나눈다).
+    OtherEncoding,
 }
 
 /// 줄 하나(`\n`으로 끝날 수 있다)를 값으로 풀어 `out`에 더한다. `Lines`면 줄 전체가 한 값이다.
@@ -76,7 +79,9 @@ pub fn decode_copy_line(line: &[u8], layout: &CopyLayout, out: &mut Vec<Value>) 
             CopyFormat::Text => decode_text(line, options, out),
             CopyFormat::Csv => decode_csv(line, options, out),
         },
-        CopyLayout::Lines | CopyLayout::Binary => out.push(text_value(line)),
+        CopyLayout::Lines | CopyLayout::Binary | CopyLayout::OtherEncoding => {
+            out.push(text_value(line));
+        }
     }
 }
 

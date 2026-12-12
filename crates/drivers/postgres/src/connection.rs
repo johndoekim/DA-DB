@@ -110,7 +110,12 @@ impl Connection for PgConnection {
         // STDIN COPY는 보낼 데이터가 없고 binary STDOUT은 글자로 보일 수 없다. 일반 실행 경로로 보내면 연결이 COPY
         // 상태에 묶인다. 글자 STDOUT은 따로 받는다(#82).
         let copy = client_copy(sql, SqlDialect::Postgres);
-        if let Some(refused @ (ClientCopy::FromStdin | ClientCopy::BinaryToStdout)) = copy {
+        if let Some(
+            refused @ (ClientCopy::FromStdin
+            | ClientCopy::BinaryToStdout
+            | ClientCopy::OtherEncodingToStdout),
+        ) = copy
+        {
             return Err(QueryError::ClientCopy(refused));
         }
         let cancel = &self.cancel;

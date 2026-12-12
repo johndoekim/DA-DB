@@ -188,10 +188,48 @@ async fn copy_errors_keep_the_connection() {
             "{sql}: {result:?}"
         );
     }
+    // UTF8이 아닌 인코딩은 서버가 그 인코딩으로 보내 글자로 풀 수 없다.
+    let sql = "COPY (SELECT '한글') TO STDOUT (ENCODING 'EUC_KR')";
+    let result = conn.execute(sql).await.err();
+    assert!(
+        matches!(
+            result,
+            Some(QueryError::ClientCopy(ClientCopy::OtherEncodingToStdout))
+        ),
+        "{sql}: {result:?}"
+    );
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn table_copy_without_generated_columns_is_numbered() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(
+        &mut *conn,
+        "CREATE TABLE sizes (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c text)",
+    )
+    .await;
+    command(
+        &mut *conn,
+        "INSERT INTO sizes (a, c) VALUES (1, 'x'), (2, 'y')",
+    )
+    .await;
+
+    // `COPY 표`는 생성 열을 빼고 보낸다. `SELECT *`로 얻은 이름(a, b, c)은 칸 수와 달라 번호를 붙인다.
+    let sql = "COPY sizes TO STDOUT";
+    assert_eq!(column_names(&mut *conn, sql).await, ["1", "2"]);
+    assert_eq!(
+        all_rows(&mut *conn, sql).await,
+        [vec![text("1"), text("x")], vec![text("2"), text("y")]]
+    );
+    // 생성 열을 고르면 조회와 같은 열이라 이름이 있다.
+    let sql = "COPY (SELECT a, b FROM sizes) TO STDOUT";
+    assert_eq!(column_names(&mut *conn, sql).await, ["a", "b"]);
+    assert_eq!(all_rows(&mut *conn, sql).await[1], [text("2"), text("4")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

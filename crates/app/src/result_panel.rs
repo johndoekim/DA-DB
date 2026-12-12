@@ -336,10 +336,12 @@ impl ResultTableDelegate {
     }
 
     /// 작업이 만든 보일 순서를 넣는다. 그 뒤에 정렬·거르기를 바꿨으면(`generation`이 다르면) 버리고 `false`.
+    /// 작업이 도는 동안(앞 순서가 보임) 고른 범위는 보이는 행이 바뀌므로 푼다.
     fn finish_view(&mut self, generation: u64, order: Vec<u32>) -> bool {
         if self.work != (ViewWork::Pending { generation }) {
             return false;
         }
+        self.range.clear();
         self.view = if self.filters.is_empty() {
             RowView::Sorted(order.into())
         } else {
@@ -1903,6 +1905,7 @@ impl ResultPanel {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
         let dialect = session.dialect();
+        let server_sorted = matches!(origin, RunOrigin::ServerSort(_));
         self.sort_base = match origin {
             RunOrigin::Editor => statements.last().map(|statement| SortBase {
                 statement: statement.clone(),
@@ -1918,7 +1921,15 @@ impl ResultPanel {
         self.labels = statements
             .iter()
             .enumerate()
-            .map(|(index, sql)| tab_label(index, sql).into())
+            .map(|(index, sql)| {
+                // 서버에서 정렬한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
+                // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다.
+                let sql = match &self.sort_base {
+                    Some(base) if server_sorted => base.statement.as_str(),
+                    _ => sql.as_str(),
+                };
+                tab_label(index, sql).into()
+            })
             .collect();
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -3504,6 +3515,19 @@ mod tests {
         delegate.range.select((1, 1), true);
         delegate.set_rows(ResultRows::new(fake_columns()));
         assert_eq!(delegate.range_size(), None, "새 결과");
+    }
+
+    #[test]
+    fn range_chosen_while_sorting_clears_when_order_lands() {
+        let mut delegate = loaded_delegate();
+        let job = delegate.begin_sort(0, ColumnSort::Descending).unwrap();
+        // 정렬이 도는 동안은 앞 순서가 보이고 범위를 고를 수 있다.
+        delegate.range.select((0, 0), false);
+        delegate.range.select((2, 1), true);
+        assert_eq!(delegate.range_size(), Some((3, 2)));
+
+        assert!(delegate.finish_view(job.generation, job.order()));
+        assert_eq!(delegate.range_size(), None);
     }
 
     #[test]

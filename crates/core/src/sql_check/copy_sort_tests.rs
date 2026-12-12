@@ -143,6 +143,43 @@ fn copy_layout_finds_binary() {
 }
 
 #[test]
+fn copy_layout_refuses_other_encodings() {
+    // 서버는 `ENCODING`으로 바꿔 보낸다. UTF8이면(이름 쓰는 방법이 여럿) 그대로 나눈다.
+    for sql in [
+        "COPY t TO STDOUT (ENCODING 'utf-8')",
+        "COPY t TO STDOUT (ENCODING UTF8)",
+        "COPY t TO STDOUT (FORMAT csv, ENCODING 'Unicode')",
+    ] {
+        assert!(
+            matches!(copy_layout(sql), Some(CopyLayout::Columns(_))),
+            "{sql}"
+        );
+        assert_eq!(client_copy(sql, PG), Some(ClientCopy::ToStdout), "{sql}");
+    }
+    for sql in [
+        "COPY t TO STDOUT (ENCODING 'EUC_KR')",
+        "COPY t TO STDOUT WITH (FORMAT csv, HEADER, ENCODING 'SJIS')",
+        "COPY (SELECT 1) TO STDOUT (ENCODING latin1)",
+    ] {
+        assert_eq!(copy_layout(sql), Some(CopyLayout::OtherEncoding), "{sql}");
+        assert_eq!(
+            client_copy(sql, PG),
+            Some(ClientCopy::OtherEncodingToStdout),
+            "{sql}"
+        );
+    }
+    // binary가 먼저다. 값이 없는 `ENCODING`은 읽지 못한 선택지다.
+    assert_eq!(
+        copy_layout("COPY t TO STDOUT (FORMAT binary, ENCODING 'SJIS')"),
+        Some(CopyLayout::Binary)
+    );
+    assert_eq!(
+        copy_layout("COPY t TO STDOUT (ENCODING)"),
+        Some(CopyLayout::Lines)
+    );
+}
+
+#[test]
 fn unknown_copy_options_keep_whole_lines() {
     for sql in [
         "COPY t TO STDOUT (FORMAT xml)",

@@ -89,6 +89,8 @@ pub enum ClientCopy {
     ToStdout,
     /// `binary` 형식의 `COPY … TO STDOUT`. 글자로 보일 수 없어 실행하지 않는다.
     BinaryToStdout,
+    /// UTF8이 아닌 `ENCODING`의 `COPY … TO STDOUT`. 글자로 풀 수 없어 실행하지 않는다.
+    OtherEncodingToStdout,
 }
 
 /// SQL을 문장으로 나눈다. 범위는 첫 토큰 시작부터 마지막 토큰 끝까지이고 `;`는 넣지 않는다
@@ -691,6 +693,7 @@ impl<'a> Statement<'a> {
                 if self.is(previous, "TO") && self.is(index, "STDOUT") {
                     return Some(match self.copy_layout() {
                         Some(CopyLayout::Binary) => ClientCopy::BinaryToStdout,
+                        Some(CopyLayout::OtherEncoding) => ClientCopy::OtherEncodingToStdout,
                         _ => ClientCopy::ToStdout,
                     });
                 }

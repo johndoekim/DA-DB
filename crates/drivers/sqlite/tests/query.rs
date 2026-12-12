@@ -4,7 +4,8 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, ColumnKind, Execution, QueryError, SqlDialect, Value, split_statements,
+    ColumnInfo, ColumnKind, Connection, Execution, QueryError, SortDirection, SqlDialect, Value,
+    server_sort_sql, split_statements,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run, server_error, single};
@@ -405,4 +406,63 @@ async fn columns_are_found_for_every_kind_of_statement() {
             .collect();
         assert_eq!(names, expected, "{sql}");
     }
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::Sqlite, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `WITH`)를 서버(파일 DB)가 받아 정렬한다(#82).
+#[tokio::test]
+async fn server_sort_sql_runs_on_sqlite() {
+    let db = Db::new(
+        "CREATE TABLE t(id INTEGER, name TEXT);
+         INSERT INTO t VALUES (1, 'b'), (3, 'a'), (2, NULL);",
+    );
+    let mut conn = connect(&db.config()).await;
+
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다. NULL 순서는 DB 기본값이다(SQLite 오름차순은 맨 앞).
+    let rows = server_sorted(
+        &mut *conn,
+        "SELECT id, name -- 가운데 주석\nFROM t",
+        1,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(2), Value::Null]);
+    assert_eq!(rows[1], [Value::Int(3), text("a")]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "VALUES (1, 'b'), (3, 'a'), (2, 'c')",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "WITH x AS (SELECT id FROM t) SELECT id FROM x",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3)]);
 }

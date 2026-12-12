@@ -1,20 +1,20 @@
 //! `COPY … TO STDOUT` 문장 읽기(PostgreSQL, #82): 출력 형식 선택지와, 같은 행을 내는 조회.
 //!
 //! 선택지는 새 문법(`WITH (FORMAT csv, HEADER)`)과 옛 문법(`WITH CSV HEADER`, `BINARY`)을 모두 읽는다. 모르는 선택지가
-//! 있으면 줄을 나누지 않는다([`CopyLayout::Lines`]). 출력에 영향이 없는 선택지(`FREEZE`, `FORCE_QUOTE`, `ENCODING` 등)는
-//! 건너뛴다.
+//! 있으면 줄을 나누지 않는다([`CopyLayout::Lines`]). 출력에 영향이 없는 선택지(`FREEZE`, `FORCE_QUOTE` 등)는 건너뛴다.
+//! `ENCODING`은 UTF8일 때만 건너뛴다. 다른 인코딩이면 서버가 그 인코딩으로 보내 글자로 풀 수 없다
+//! ([`CopyLayout::OtherEncoding`]).
 
 use super::lexer::TokenKind;
 use super::{SqlDialect, Statement};
 use crate::copy_out::{CopyFormat, CopyLayout, CopyOptions};
 
 /// 출력 모양에 영향이 없어 건너뛰는 새 문법 선택지.
-const IGNORED_OPTIONS: [&str; 10] = [
+const IGNORED_OPTIONS: [&str; 9] = [
     "FREEZE",
     "FORCE_QUOTE",
     "FORCE_NOT_NULL",
     "FORCE_NULL",
-    "ENCODING",
     "ON_ERROR",
     "LOG_VERBOSITY",
     "REJECT_LIMIT",
@@ -31,6 +31,8 @@ struct Choices {
     header: bool,
     quote: Option<u8>,
     escape: Option<u8>,
+    /// `ENCODING`이 UTF8이 아니다.
+    other_encoding: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +49,9 @@ impl Choices {
             Format::Text => CopyFormat::Text,
             Format::Csv => CopyFormat::Csv,
         };
+        if self.other_encoding {
+            return CopyLayout::OtherEncoding;
+        }
         let defaults = CopyOptions::defaults(format);
         let quote = self.quote.unwrap_or(defaults.quote);
         CopyLayout::Columns(CopyOptions {
@@ -153,6 +158,12 @@ impl Statement<'_> {
         } else if self.is(*name, "NULL") {
             choices.null = value.and_then(|value| self.string_value(value));
             return choices.null.is_some() && one_value;
+        } else if self.is(*name, "ENCODING") {
+            let Some(encoding) = value.and_then(|value| self.word_or_string(value)) else {
+                return false;
+            };
+            choices.other_encoding = !is_utf8_name(&encoding);
+            return one_value;
         } else {
             return self.is_any(*name, &IGNORED_OPTIONS);
         };
@@ -356,6 +367,16 @@ impl Statement<'_> {
             None => false,
         }
     }
+}
+
+/// 인코딩 이름이 UTF8인지. 서버처럼 영문자·숫자만 남겨 대소문자 없이 견준다(`UTF-8`, `utf8`, `Unicode`).
+fn is_utf8_name(name: &str) -> bool {
+    let cleaned: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|letter| letter.to_ascii_lowercase())
+        .collect();
+    matches!(cleaned.as_str(), "utf8" | "unicode")
 }
 
 /// `E'…'` 문자열의 백슬래시 이스케이프를 푼다. `\b \f \n \r \t`, 8진수(세 자리까지), `\x`(두 자리까지), `\u`(네

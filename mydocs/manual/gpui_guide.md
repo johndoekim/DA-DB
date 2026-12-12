@@ -46,6 +46,8 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `cell_selectable(true)`를 켜면 셀 우클릭에 delegate의 `context_menu`가 불리지 않고 `TableEvent::RightClickedCell`만 온다. 그 셀을 고르고 `PopupMenu`를 직접 띄운다(`deferred(anchored())`, 위치는 그때의 `window.mouse_position()`).
   - 셀 라벨(`cell_label`)은 보조 기술이 붙어 있을 때만 불린다. 표 이름은 `DataTable::accessibility_label`.
   - 헤드리스 테스트의 셀 id는 `table-cell-{행}:{열}`(고정 열은 `table-cell:{행}:{열}`)이고, 정렬 아이콘은 `("icon-sort", 열)`, 머리글은 `("col-header", 열)`이다.
+  - 표는 셀 하나만 고른다(`TableSelection::Cell`). 범위 선택은 delegate가 붙잡은 셀을 들고 `TableEvent::SelectCell`을 받을 때 `window.modifiers().shift`를 본다(#82). 셀 선택 모드의 End·Home은 그 행의 끝·처음 열로 간다(`SelectLast`·`SelectFirst`).
+  - **헤드리스 테스트의 Shift+클릭**(#82): GPUI Kit의 `click_with_modifiers`는 같은 호출 안에서 수정 키를 되돌린다. 표의 `SelectCell`은 효과를 처리할 때(가장 바깥 `update_window`가 끝날 때) 오므로, 그때는 Shift가 풀려 있다. 실제 앱처럼 `ModifiersChangedEvent { modifiers, capslock: window.capslock() }.to_platform_input()`을 따로 보내 Shift를 누르고, 클릭하고, `run_until_parked` 뒤 따로 뗀다(`main_view/tests/range.rs`의 `hold_shift`).
 - **단축키 글자에 `secondary-`를 쓰지 않는다**(#23): `KeyBinding::new`는 `secondary-enter`를 거절한다. `secondary`는 키맵 파일을 읽을 때만 OS에 맞게 풀린다. 코드에서 묶을 때는 macOS `cmd-`, 그 밖 `ctrl-`로 나눈다.
 - **헤드리스 테스트에서 `TabBar`는 찾을 수 없다**(#23): 탭 줄 자체는 등록되지 않는다. 그 안의 탭(번호 id)의 경로에 탭 줄 id가 있는지로 본다. 탭은 `window.within("탭 줄 id").click(번호)`로 누른다. 메뉴 항목도 `within("popup-menu").click(번호)`다.
 - **저장 창은 `cx.prompt_for_new_path(폴더, Some(기본 이름))`**(#23): 헤드리스 테스트는 `simulate_new_path_selection`으로 경로를 고른다(받은 인자는 폴더).
