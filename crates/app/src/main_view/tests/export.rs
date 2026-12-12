@@ -570,3 +570,28 @@ fn rerun_export_of_server_sorted_result_reruns_wrapped_sql(cx: &mut TestAppConte
     assert_eq!(tab_labels(cx, &view), ["1: select fake rows 2500"]);
     assert_eq!(super::row_count(cx, &view), 0);
 }
+
+/// SQL `INSERT`의 테이블 이름은 넣은 그대로 쓴다. 한글 이름도 바꾸지 않는다. 칸에 한글을 조합해 넣는 것은 실제 앱에서
+/// `check_ime.ps1`의 `테이블 이름` 대상으로 본다.
+#[gpui_kit::test]
+fn sql_insert_writes_korean_table_name_as_typed(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 1");
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("rows.sql");
+
+    open_export(cx, handle);
+    edit_form(cx, handle, &view, |form, window, cx| {
+        form.choose_format(ExportFormat::Sql, window, cx);
+        form.set_table("  사용자_복사  ", window, cx);
+    });
+    click_export_save(cx, handle);
+    choose_path(cx, &path);
+
+    assert_eq!(wait_notice(cx, handle), "SQL INSERT로 1행을 내보냈다");
+    let text = std::fs::read_to_string(&path).expect("파일이 있다");
+    assert!(
+        text.starts_with("INSERT INTO 사용자_복사 (id, name_ko,"),
+        "앞뒤 공백만 뗀다: {text}"
+    );
+}

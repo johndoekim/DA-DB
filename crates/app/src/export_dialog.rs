@@ -393,7 +393,7 @@ impl Render for ExportForm {
                         div()
                             .id("export-table")
                             .flex_1()
-                            .child(Input::new(&self.table).aria_label("테이블")),
+                            .child(Input::new(&self.table).aria_label("테이블 이름")),
                     ),
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,
