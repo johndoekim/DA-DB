@@ -26,7 +26,7 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
-use crate::live::{LiveKey, ServerSortRequested};
+use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
@@ -156,6 +156,8 @@ pub enum WorkspaceEvent {
     Run(TabKey),
     /// 결과 패널이 서버에서 정렬해 달라고 했다(#82).
     ServerSort(TabKey, ServerSortRequested),
+    /// 결과 패널이 다시 실행해 내보내 달라고 했다(#83).
+    RerunExport(TabKey, RerunExportRequested),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -911,6 +913,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, request: &ServerSortRequested, cx| {
                 cx.emit(WorkspaceEvent::ServerSort(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, request: &RerunExportRequested, cx| {
+                cx.emit(WorkspaceEvent::RerunExport(key, request.clone()));
             }),
         ];
         TabBody::Open {

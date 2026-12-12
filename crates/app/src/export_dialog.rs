@@ -1,7 +1,8 @@
-//! 내보내기 창(#83): 형식과 형식별 선택지를 고른 뒤 `저장 위치 고르기…`로 OS 저장 창을 띄운다.
+//! 내보내기 창(#83): 형식과 형식별 선택지, 범위를 고른 뒤 `저장 위치 고르기…`로 OS 저장 창을 띄운다.
 //!
-//! 고른 것([`ExportChoice`])은 결과 패널이 앱을 끌 때까지 기억해 다음에 창을 열 때 처음 값으로 쓴다. SQL `INSERT`의
-//! 테이블 이름은 결과를 낸 문장이 관계 하나를 읽으면 그 이름을, 아니면 지난번에 넣은 이름을 처음 값으로 둔다.
+//! 고른 것([`ExportChoice`])은 결과 패널이 앱을 끌 때까지 기억해 다음에 창을 열 때 처음 값으로 쓴다. 범위는 기억하지
+//! 않는다(무거운 문장을 모르고 다시 실행하지 않게 늘 `지금 결과`로 연다). SQL `INSERT`의 테이블 이름은 결과를 낸
+//! 문장이 관계 하나를 읽으면 그 이름을, 아니면 지난번에 넣은 이름을 처음 값으로 둔다.
 //!
 //! Enter는 아무것도 하지 않는다. 테이블 이름 칸에서 한글 조합을 확정하는 Enter로 저장 창이 뜨지 않게 한다.
 
@@ -37,6 +38,49 @@ pub struct ExportChoice {
     pub encoding: CsvEncoding,
     /// SQL `INSERT`의 테이블 이름. 앞뒤 공백은 뗀 글자다.
     pub table: String,
+    pub scope: ExportScope,
+}
+
+/// 무엇을 내보낼지(#83 23-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportScope {
+    /// 지금 결과. 보이는 열 순서와 거르기대로 쓰고, 더 받을 행이 남은 결과는 받은 행에 이어 남은 행을 받아 쓴다.
+    #[default]
+    Result,
+    /// 마지막 문장을 다시 실행해 모든 행을 표에 받지 않고 파일로 쓴다.
+    Rerun,
+}
+
+impl ExportScope {
+    /// 고르는 상자의 순서.
+    pub const ALL: [Self; 2] = [Self::Result, Self::Rerun];
+
+    /// 고르는 상자의 이름.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Result => "지금 결과",
+            Self::Rerun => "다시 실행해 모든 행",
+        }
+    }
+
+    /// 고른 범위의 설명.
+    const fn help(self) -> &'static str {
+        match self {
+            Self::Result => {
+                "보이는 열 순서와 거르기대로 쓴다. 더 받을 행이 남았으면 이어 받아 쓴다"
+            }
+            Self::Rerun => {
+                "문장을 다시 실행해 모든 행을 표에 받지 않고 파일로 쓴다. 거르기는 적용하고 표의 정렬은 반영하지 않는다"
+            }
+        }
+    }
+}
+
+/// 다시 실행해 내보낼 수 있는지. 마지막 문장의 결과이고 그 문장이 읽기일 때만 할 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerunChoice {
+    Unavailable,
+    Available,
 }
 
 impl ExportChoice {
@@ -69,7 +113,9 @@ pub struct ExportForm {
     separator: Entity<LabelSelect>,
     encoding: Entity<LabelSelect>,
     table: Entity<InputState>,
-    /// 고른 형식, 구분자, 인코딩. 테이블 이름은 칸의 글자를 읽는다.
+    /// 범위 선택 상자. 다시 실행할 수 없으면 없다.
+    scope: Option<Entity<LabelSelect>>,
+    /// 고른 형식, 구분자, 인코딩, 범위. 테이블 이름은 칸의 글자를 읽는다.
     chosen: ExportChoice,
     /// 결과를 낸 연결의 방언. 모르면(결과를 낸 실행이 없다) SQL `INSERT`로 쓸 수 없다.
     dialect: Option<SqlDialect>,
@@ -77,101 +123,76 @@ pub struct ExportForm {
 }
 
 impl ExportForm {
-    /// `remembered`를 처음 값으로 창을 만든다. `relation`이 있으면 테이블 이름 칸의 처음 값이다.
+    /// `remembered`를 처음 값으로 창을 만든다. `relation`이 있으면 테이블 이름 칸의 처음 값이다. 범위는 늘
+    /// `지금 결과`로 연다.
     pub fn new(
         remembered: &ExportChoice,
         relation: Option<&str>,
         dialect: Option<SqlDialect>,
+        rerun: RerunChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let format = label_select(
-            &ExportFormat::ALL.map(ExportFormat::label),
-            ExportFormat::ALL
-                .iter()
-                .position(|format| *format == remembered.format),
+        let (format, on_format) = choice_select(
+            &ExportFormat::ALL,
+            Some(remembered.format),
+            ExportFormat::label,
+            |chosen, format| chosen.format = format,
             window,
             cx,
         );
-        let separator = label_select(
-            &CsvSeparator::ALL.map(separator_label),
-            CsvSeparator::ALL
-                .iter()
-                .position(|separator| *separator == remembered.separator),
+        let (separator, on_separator) = choice_select(
+            &CsvSeparator::ALL,
+            Some(remembered.separator),
+            separator_label,
+            |chosen, separator| chosen.separator = separator,
             window,
             cx,
         );
-        let encoding = label_select(
-            &CsvEncoding::ALL.map(CsvEncoding::label),
-            CsvEncoding::ALL
-                .iter()
-                .position(|encoding| *encoding == remembered.encoding),
+        let (encoding, on_encoding) = choice_select(
+            &CsvEncoding::ALL,
+            Some(remembered.encoding),
+            CsvEncoding::label,
+            |chosen, encoding| chosen.encoding = encoding,
             window,
             cx,
         );
+        let mut subscriptions = vec![on_format, on_separator, on_encoding];
+        let scope = (rerun == RerunChoice::Available).then(|| {
+            let (scope, on_scope) = choice_select(
+                &ExportScope::ALL,
+                Some(ExportScope::Result),
+                ExportScope::label,
+                |chosen, scope| chosen.scope = scope,
+                window,
+                cx,
+            );
+            subscriptions.push(on_scope);
+            scope
+        });
         let table_text = relation.unwrap_or(&remembered.table).to_owned();
         let table = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("테이블 이름")
                 .default_value(table_text)
         });
-        let subscriptions = vec![
-            cx.subscribe_in(
-                &format,
-                window,
-                |form, _, event: &LabelSelectEvent, _, cx| {
-                    if let SelectEvent::Confirm(Some(label)) = event
-                        && let Some(format) = ExportFormat::ALL
-                            .into_iter()
-                            .find(|format| format.label() == *label)
-                    {
-                        form.chosen.format = format;
-                        cx.notify();
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &separator,
-                window,
-                |form, _, event: &LabelSelectEvent, _, cx| {
-                    if let SelectEvent::Confirm(Some(label)) = event
-                        && let Some(separator) = CsvSeparator::ALL
-                            .into_iter()
-                            .find(|separator| separator_label(*separator) == *label)
-                    {
-                        form.chosen.separator = separator;
-                        cx.notify();
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &encoding,
-                window,
-                |form, _, event: &LabelSelectEvent, _, cx| {
-                    if let SelectEvent::Confirm(Some(label)) = event
-                        && let Some(encoding) = CsvEncoding::ALL
-                            .into_iter()
-                            .find(|encoding| encoding.label() == *label)
-                    {
-                        form.chosen.encoding = encoding;
-                        cx.notify();
-                    }
-                },
-            ),
-            // 테이블 이름이 비면 저장 단추를 막는다.
+        // 테이블 이름이 비면 저장 단추를 막는다.
+        subscriptions.push(
             cx.subscribe_in(&table, window, |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
-        ];
+        );
         Self {
             format,
             separator,
             encoding,
             table,
+            scope,
             chosen: ExportChoice {
                 table: String::new(),
+                scope: ExportScope::Result,
                 ..remembered.clone()
             },
             dialect,
@@ -234,6 +255,27 @@ impl ExportForm {
         confirm(&self.encoding, index, encoding.label(), window, cx);
     }
 
+    /// 범위 칸에서 `scope`를 고른 것처럼 한다. 범위 칸이 없으면 아무것도 하지 않는다.
+    #[cfg(test)]
+    pub fn choose_scope(
+        &mut self,
+        scope: ExportScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(select) = &self.scope else {
+            return;
+        };
+        let index = ExportScope::ALL.iter().position(|item| *item == scope);
+        confirm(select, index, scope.label(), window, cx);
+    }
+
+    /// 범위 칸이 있는지.
+    #[cfg(test)]
+    pub fn has_scope(&self) -> bool {
+        self.scope.is_some()
+    }
+
     /// 테이블 이름 칸의 글자를 `text`로 바꾼다.
     #[cfg(test)]
     pub fn set_table(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -266,21 +308,38 @@ impl ExportForm {
     }
 }
 
-/// `labels`를 고르는 상자. `selected`가 처음 고른 자리다.
-fn label_select(
-    labels: &[&'static str],
-    selected: Option<usize>,
+/// `items`를 이름표(`label`)로 고르는 상자와, 고르면 `set`으로 고른 것에 넣는 구독. `selected`가 처음 고른 것이다.
+fn choice_select<T: Copy + PartialEq + 'static>(
+    items: &'static [T],
+    selected: Option<T>,
+    label: fn(T) -> &'static str,
+    set: fn(&mut ExportChoice, T),
     window: &mut Window,
     cx: &mut Context<ExportForm>,
-) -> Entity<LabelSelect> {
-    cx.new(|cx| {
+) -> (Entity<LabelSelect>, Subscription) {
+    let labels: Vec<&'static str> = items.iter().map(|item| label(*item)).collect();
+    let index = selected.and_then(|selected| items.iter().position(|item| *item == selected));
+    let select = cx.new(|cx| {
         SelectState::new(
-            SearchableVec::new(labels.to_vec()),
-            selected.map(IndexPath::new),
+            SearchableVec::new(labels),
+            index.map(IndexPath::new),
             window,
             cx,
         )
-    })
+    });
+    let subscription = cx.subscribe_in(
+        &select,
+        window,
+        move |form, _, event: &LabelSelectEvent, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = event
+                && let Some(item) = items.iter().copied().find(|item| label(*item) == *chosen)
+            {
+                set(&mut form.chosen, item);
+                cx.notify();
+            }
+        },
+    );
+    (select, subscription)
 }
 
 /// 선택 상자에서 `index` 자리(`label`)를 고른 것처럼 한다.
@@ -339,7 +398,15 @@ impl Render for ExportForm {
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,
         };
-        form.child(Label::new(self.help()).id("export-help").text_color(muted))
+        let form = form.child(Label::new(self.help()).id("export-help").text_color(muted));
+        match &self.scope {
+            Some(scope) => form.child(select_row("범위", "export-scope", scope)).child(
+                Label::new(self.chosen.scope.help())
+                    .id("export-scope-help")
+                    .text_color(muted),
+            ),
+            None => form,
+        }
     }
 }
 

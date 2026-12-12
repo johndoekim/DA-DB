@@ -4,12 +4,14 @@
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::TransactionStatus;
 use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
+use crate::result_panel::RerunFile;
 use crate::session::{RunId, Session};
 use crate::sql_tab::TabKey;
 
@@ -49,12 +51,33 @@ impl ConnectLabel {
 }
 
 /// 실행한 글이 어디서 왔는지(#82).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunOrigin {
     /// 에디터 글. 서버 에러 위치로 에디터 커서를 옮긴다.
     Editor,
     /// 결과의 `서버에서 정렬`. 실행한 글은 원래 문장을 감싼 것이라 에러 위치가 에디터 글의 위치가 아니다.
     ServerSort(ServerSort),
+    /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬했으면 감싼 글)이라
+    /// 에러 위치가 에디터 글의 위치가 아니다.
+    Export(RerunExport),
+}
+
+/// 다시 실행해 내보내는 실행(#83). 결과는 표에 붙이지 않고, 열 정보가 오면 바로 파일에 쓴다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerunExport {
+    /// 원래 문장. 서버에서 정렬한 결과를 다시 실행해도 다음 정렬·내보내기의 바탕은 감싼 글이 아니라 이 문장이다.
+    pub base: String,
+    /// 서버에서 정렬한 결과면 그 안내.
+    pub notice: Option<String>,
+    /// 쓸 파일과 방법. 결과 패널만 읽는다.
+    pub file: Arc<RerunFile>,
+}
+
+/// 결과 패널이 다시 실행해 내보내 달라고 한다(#83). `sql`은 마지막 결과를 낸 글이다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerunExportRequested {
+    pub sql: String,
+    pub export: RerunExport,
 }
 
 /// 서버에서 정렬해 다시 받는 실행(#82).

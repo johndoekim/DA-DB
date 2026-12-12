@@ -1,22 +1,30 @@
 //! 내보내기 창(#83): `내보내기`를 누르면 형식과 선택지를 고르는 창이 뜨고, `저장 위치 고르기…`를 누르면 저장 창이
 //! 뜬다. 고른 것은 다음 창의 처음 값이다. SQL `INSERT`는 결과를 낸 연결의 방언으로 쓰고, 관계 하나를 읽은 문장이면
 //! 그 이름이 테이블 이름의 처음 값이다.
+//!
+//! 마지막 문장이 읽기면 범위를 `다시 실행해 모든 행`으로 골라, 문장을 다시 실행해 표에 받지 않고 파일로 쓴다.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use dadb_config::PasswordStorage;
-use dadb_core::CsvSeparator;
+use dadb_core::{ColumnKind, CsvSeparator, FilterOp, RowFilter};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, Window};
 
 use super::{
-    choose_path, click, click_export_save, connect_item, connected, exists, open_export,
-    run_all_statements, run_sql, save_profile, settle, shown, wait_notice,
+    QueryState, choose_path, click, click_export_save, click_sort, connect_item, connected,
+    csv_ids, executed, exists, has_part, ids, open_export, query_state, run_all_statements,
+    run_sql, save_profile, settle, settled, shown, status_line, tab_labels, wait_notice,
+    wait_state,
 };
 use crate::export::{CsvEncoding, ExportFormat};
-use crate::export_dialog::ExportForm;
+use crate::export_dialog::{ExportForm, ExportScope};
+use crate::fake_driver::FakeState;
 use crate::main_view::MainView;
+
+/// 읽기 문장이라 다시 실행할 수 있는 가짜 결과(`id`는 행 번호 + 1). 첫 묶음 1,000행만 표에 받는다.
+const ROWS: &str = "select fake rows 2500";
 
 /// 떠 있는 내보내기 창의 내용.
 fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<ExportForm> {
@@ -316,4 +324,249 @@ fn result_changed_while_export_dialog_open_skips_export(cx: &mut TestAppContext)
         shown(cx, handle, "result-notice").as_deref(),
         Some("결과가 바뀌어 CSV로 내보내지 않았다")
     );
+}
+
+/// 내보내기 창을 띄워 범위를 `다시 실행해 모든 행`으로 고르고 `path`에 저장한다.
+fn rerun_export_to(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    path: &Path,
+) {
+    open_export(cx, handle);
+    edit_form(cx, handle, view, |form, window, cx| {
+        form.choose_scope(ExportScope::Rerun, window, cx);
+    });
+    click_export_save(cx, handle);
+    choose_path(cx, path);
+}
+
+/// 다시 실행해 끝까지 내보낼 때까지 돌린다.
+fn wait_exported(cx: &mut TestAppContext, view: &Entity<MainView>) {
+    wait_state(cx, view, |state| {
+        matches!(state, QueryState::Exported { .. })
+    });
+}
+
+/// 받은 행으로 정렬한 마지막 결과의 `서버에서 정렬`을 누르고 다시 받을 때까지 돌린다(#82).
+fn server_sort(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    state: &FakeState,
+) {
+    let sent = executed(state).len();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("창이 열려 있다");
+    click(cx, handle, "server-sort");
+    settle(cx, |cx| {
+        executed(state).len() > sent && settled(&query_state(cx, view))
+    });
+}
+
+fn wrapped(base: &str, order: &str) -> String {
+    format!("SELECT * FROM (\n{base}\n) AS dadb_sorted ORDER BY {order}")
+}
+
+#[gpui_kit::test]
+fn rerun_export_writes_all_rows_without_table_rows(cx: &mut TestAppContext) {
+    let (handle, view, state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, ROWS);
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("all.csv");
+
+    open_export(cx, handle);
+    assert!(
+        shown(cx, handle, "export-scope-help").is_some_and(|text| text.contains("이어 받아")),
+        "처음 범위는 지금 결과다"
+    );
+    edit_form(cx, handle, &view, |form, window, cx| {
+        form.choose_scope(ExportScope::Rerun, window, cx);
+    });
+    assert!(
+        shown(cx, handle, "export-scope-help").is_some_and(|text| text.contains("다시 실행해")),
+        "{:?}",
+        shown(cx, handle, "export-scope-help")
+    );
+    click_export_save(cx, handle);
+    choose_path(cx, &path);
+    wait_exported(cx, &view);
+
+    assert_eq!(
+        executed(&state).iter().filter(|sql| *sql == ROWS).count(),
+        2,
+        "다시 실행했다"
+    );
+    assert_eq!(csv_ids(&path), ids(1..=2_500));
+    assert!(!has_part(&path));
+    assert_eq!(super::row_count(cx, &view), 0, "표에는 받지 않는다");
+    assert_eq!(
+        status_line(cx, handle).as_deref(),
+        Some("다시 실행해 CSV로 2,500행을 내보냈다")
+    );
+    settle(cx, |_| {
+        dadb_config::read_history(fixture.dir.path()).is_ok_and(|entries| entries.len() >= 2)
+    });
+    let history = dadb_config::read_history(fixture.dir.path()).expect("기록을 읽는다");
+    assert_eq!(
+        history
+            .iter()
+            .map(|entry| entry.sql.as_str())
+            .collect::<Vec<_>>(),
+        [ROWS, ROWS],
+        "다시 실행도 실행 기록에 남는다"
+    );
+
+    // 범위는 기억하지 않는다. 무거운 문장을 모르고 다시 실행하지 않게 늘 지금 결과로 연다.
+    open_export(cx, handle);
+    let shown_form = form(cx, &view);
+    assert_eq!(
+        cx.update(|cx| shown_form.read(cx).choice(cx).scope),
+        ExportScope::Result
+    );
+}
+
+#[gpui_kit::test]
+fn rerun_export_is_only_for_read_statements(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    // `fake …`는 실행 전 판별에서 쓰기 문장이다.
+    run_sql(cx, handle, &view, "fake rows 10");
+    open_export(cx, handle);
+    assert!(exists(cx, handle, "export-format"));
+    assert!(
+        !exists(cx, handle, "export-scope"),
+        "쓰기는 다시 실행하지 않는다"
+    );
+    let shown_form = form(cx, &view);
+    assert!(!cx.update(|cx| shown_form.read(cx).has_scope()));
+    click(cx, handle, "export-cancel");
+    cx.run_until_parked();
+
+    // 앞 문장의 결과는 다시 실행하지 않는다(마지막 문장만 다시 실행한다).
+    run_all_statements(cx, handle, &view, "select fake rows 2; select fake rows 3");
+    select_tab(cx, handle, 0);
+    open_export(cx, handle);
+    assert!(!exists(cx, handle, "export-scope"));
+    click(cx, handle, "export-cancel");
+    cx.run_until_parked();
+
+    select_tab(cx, handle, 1);
+    open_export(cx, handle);
+    assert!(exists(cx, handle, "export-scope"));
+}
+
+#[gpui_kit::test]
+fn rerun_export_keeps_filters_and_notes_sort(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, ROWS);
+    click_sort(cx, handle, 0);
+    let filter =
+        RowFilter::new(0, FilterOp::Greater, "2490", ColumnKind::Int).expect("수 조건이다");
+    cx.update_window(handle, |_, window, cx| {
+        let results = view.read(cx).results(cx).clone();
+        results.update(cx, |panel, cx| panel.set_filters(vec![filter], cx));
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("matching.csv");
+
+    rerun_export_to(cx, handle, &view, &path);
+    wait_exported(cx, &view);
+
+    // 받아 둔 1,000행에는 맞는 행이 없지만 다시 실행해 받은 행에서 거른다. 표의 정렬은 반영하지 않는다.
+    assert_eq!(csv_ids(&path), ids(2_491..=2_500));
+    assert_eq!(
+        status_line(cx, handle).as_deref(),
+        Some(
+            "다시 실행해 CSV로 10행을 내보냈다 · 거르기에 맞는 행만 썼다 · 정렬은 반영하지 않았다"
+        )
+    );
+}
+
+#[gpui_kit::test]
+fn rerun_export_cancel_leaves_no_part(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "select fake slow rows 500000");
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("out.csv");
+
+    rerun_export_to(cx, handle, &view, &path);
+    wait_state(cx, &view, |state| {
+        matches!(state, QueryState::Exporting { .. })
+    });
+    assert!(has_part(&path), "열 정보가 오면 쓰기 시작한다");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cancel-query", cx);
+    })
+    .expect("창이 열려 있다");
+    wait_state(cx, &view, |state| {
+        matches!(state, QueryState::Cancelled { .. })
+    });
+    cx.run_until_parked();
+
+    assert!(!path.exists());
+    assert!(!has_part(&path));
+    assert_eq!(
+        shown(cx, handle, "result-notice").as_deref(),
+        Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+    );
+}
+
+#[gpui_kit::test]
+fn rerun_export_without_rows_leaves_no_file(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, ROWS);
+    click_sort(cx, handle, 0);
+    server_sort(cx, handle, &view, &state);
+    // 다시 실행하면 감싼 글을 서버가 거절한다.
+    state.refuse_server_sort.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("out.csv");
+
+    rerun_export_to(cx, handle, &view, &path);
+
+    assert_eq!(
+        wait_notice(cx, handle),
+        "다시 실행해 결과를 받지 못해 CSV로 내보내지 않았다"
+    );
+    assert!(
+        matches!(query_state(cx, &view), QueryState::Failed { .. }),
+        "실패는 상태 줄에 보인다"
+    );
+    assert!(!path.exists());
+    assert!(!has_part(&path));
+    assert_eq!(super::editor_text(cx, &view), ROWS, "에디터 글은 그대로다");
+}
+
+#[gpui_kit::test]
+fn rerun_export_of_server_sorted_result_reruns_wrapped_sql(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    run_sql(cx, handle, &view, ROWS);
+    click_sort(cx, handle, 0); // 내림차순
+    server_sort(cx, handle, &view, &state);
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("sorted.csv");
+
+    rerun_export_to(cx, handle, &view, &path);
+    wait_exported(cx, &view);
+
+    assert_eq!(executed(&state).last(), Some(&wrapped(ROWS, "1 DESC")));
+    assert_eq!(
+        csv_ids(&path),
+        ids((1..=2_500).rev()),
+        "서버가 정렬한 순서다"
+    );
+    assert_eq!(
+        status_line(cx, handle).as_deref(),
+        Some("다시 실행해 CSV로 2,500행을 내보냈다")
+    );
+    assert_eq!(
+        shown(cx, handle, "tab-status").as_deref(),
+        Some("서버에서 정렬했다(id 내림차순)")
+    );
+    assert_eq!(tab_labels(cx, &view), ["1: select fake rows 2500"]);
+    assert_eq!(super::row_count(cx, &view), 0);
 }

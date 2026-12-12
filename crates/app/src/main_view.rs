@@ -53,8 +53,8 @@ use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
-    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RunOrigin, ServerSortRequested,
-    TransactionCommand, connect_plan, tab_counts,
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
+    ServerSortRequested, TransactionCommand, connect_plan, tab_counts,
 };
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
@@ -397,6 +397,9 @@ impl MainView {
                 WorkspaceEvent::ServerSort(tab, request) => {
                     this.run_server_sort(*tab, request.clone(), window, cx);
                 }
+                WorkspaceEvent::RerunExport(tab, request) => {
+                    this.run_rerun_export(*tab, request.clone(), window, cx);
+                }
             },
         );
         let mut probe_query = None;
@@ -553,6 +556,20 @@ impl MainView {
         let ServerSortRequested { sql, sort } = request;
         let all = 0..sql.len();
         self.request_run(tab, sql, all, RunOrigin::ServerSort(sort), window, cx);
+    }
+
+    /// 결과의 `다시 실행해 모든 행` 내보내기(#83): 마지막 결과를 낸 글을 에디터 실행과 같은 확인을 거쳐 다시 실행한다.
+    /// 결과 패널이 열 정보를 받으면 표 대신 파일에 쓴다. 에디터 글과 커서는 그대로 둔다.
+    fn run_rerun_export(
+        &mut self,
+        tab: TabKey,
+        request: RerunExportRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let RerunExportRequested { sql, export } = request;
+        let all = 0..sql.len();
+        self.request_run(tab, sql, all, RunOrigin::Export(export), window, cx);
     }
 
     /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
@@ -2429,8 +2446,8 @@ impl MainView {
         let Some(last) = self.live(key).and_then(|live| live.last_run.as_ref()) else {
             return;
         };
-        // 서버에서 정렬한 실행은 감싼 글이라 에러 위치가 에디터 글의 위치가 아니다(#82).
-        if last.run != run || last.origin != RunOrigin::Editor {
+        // 서버에서 정렬하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
+        if last.run != run || !matches!(last.origin, RunOrigin::Editor) {
             return;
         }
         let Some(statement) = last.ranges.get(last.current) else {

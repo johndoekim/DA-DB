@@ -194,6 +194,24 @@ pub fn closed_export_text(rows: usize, complete: bool, file: FileRows) -> String
     append_write_notes(text, file.notes)
 }
 
+/// 열린 결과를 끝까지 내보냈을 때의 상태 줄 글. 다시 실행해 내보냈으면(#83) 표에 받은 행이 없으므로 표의 행 수를
+/// 적지 않는다.
+fn exported_text(shown: usize, written: usize, file: FileRows) -> String {
+    file.append_notes(match file.source {
+        FileSource::Table => format!(
+            "{} {}행을 내보냈다(표에는 {}행)",
+            file.format.with_ro(),
+            with_commas(written),
+            with_commas(shown)
+        ),
+        FileSource::Rerun => format!(
+            "다시 실행해 {} {}행을 내보냈다",
+            file.format.with_ro(),
+            with_commas(written)
+        ),
+    })
+}
+
 /// 다시 실행하거나 연결을 바꾼 뒤에 앞 결과의 내보내기가 파일을 끝냈을 때의 알림 문구(36-1). 결과를 끝까지
 /// 받은 뒤 파일만 끝내던 내보내기라 새 실행이 그만두지 않는다.
 pub fn finished_export_text(rows: usize, file: FileRows) -> String {
@@ -208,10 +226,20 @@ pub fn finished_export_text(rows: usize, file: FileRows) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileRows {
     pub format: ExportFormat,
+    pub source: FileSource,
     pub sort: FileSort,
     pub filter: FileFilter,
     /// 쓰면서 바꾼 것. 파일을 끝내야 안다.
     pub notes: WriteNotes,
+}
+
+/// 파일에 쓴 행이 어디서 왔는지(#83).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSource {
+    /// 표의 결과(받아 둔 행과, 열린 결과면 이어 받은 행).
+    Table,
+    /// 마지막 문장을 다시 실행해 받은 행. 표에는 붙이지 않았다.
+    Rerun,
 }
 
 impl FileRows {
@@ -219,6 +247,7 @@ impl FileRows {
     #[cfg(test)]
     pub const PLAIN: Self = Self {
         format: ExportFormat::Csv,
+        source: FileSource::Table,
         sort: FileSort::Unsorted,
         filter: FileFilter::All,
         notes: WriteNotes {
@@ -292,6 +321,24 @@ impl FileFilter {
 
 /// 정렬·거르기가 끝나기 전에 닫힌 결과를 내보내려 했을 때의 알림 문구.
 pub const VIEW_PENDING_TEXT: &str = "정렬·거르기가 끝난 뒤에 다시 내보낸다";
+
+/// 다시 실행했지만 열 있는 결과를 받지 못해(실패, 취소, 열 없는 문장) 내보내지 않았을 때의 알림 문구(#83). 까닭은
+/// 상태 줄에 보인다.
+pub fn rerun_not_exported_text(format: ExportFormat) -> String {
+    format!(
+        "다시 실행해 결과를 받지 못해 {} 내보내지 않았다",
+        format.with_ro()
+    )
+}
+
+/// 다시 실행한 결과의 열 이름이 내보내기 창을 연 때와 달라 내보내지 않았을 때의 알림 문구(#83). 거르기와 열 순서가
+/// 열 번호로 걸려 있어 쓰지 않는다. 결과는 표에 받는다.
+pub fn rerun_columns_changed_text(format: ExportFormat) -> String {
+    format!(
+        "다시 실행한 결과의 열이 달라 {} 내보내지 않았다. 결과는 표에 받는다",
+        format.with_ro()
+    )
+}
 
 /// 닫힌 결과를 내보내다 쓰지 못했을 때의 알림 문구. `reason`은 `std::io::Error`의 글이다.
 pub fn export_failed_text(reason: &str, format: ExportFormat) -> String {
@@ -1033,12 +1080,7 @@ impl QueryState {
                 shown,
                 written,
                 file,
-            } => file.append_notes(format!(
-                "{} {}행을 내보냈다(표에는 {}행)",
-                file.format.with_ro(),
-                with_commas(*written),
-                with_commas(*shown)
-            )),
+            } => exported_text(*shown, *written, *file),
             Self::ExportFailed {
                 message,
                 rest: RestRows::Closed,
@@ -1833,8 +1875,9 @@ mod export_tests {
     use dadb_core::{QueryError, ResultChunk, Value};
 
     use super::{
-        Elapsed, FileFilter, FileRows, FileSort, Progress, QueryState, RestRows,
-        closed_export_text, export_failed_text, finished_export_text,
+        Elapsed, FileFilter, FileRows, FileSort, FileSource, Progress, QueryState, RestRows,
+        closed_export_text, export_failed_text, finished_export_text, rerun_columns_changed_text,
+        rerun_not_exported_text,
     };
     use crate::export::{ExportFormat, WriteNotes};
 
@@ -2034,6 +2077,47 @@ mod export_tests {
                 Elapsed::Took(Duration::from_millis(35))
             ),
             "문장 2개 실행 · CSV로 2,500행을 내보냈다(표에는 1,000행) · 35 ms"
+        );
+    }
+
+    /// 다시 실행해 내보낸 결과(#83)는 표에 받은 행이 없으므로 표의 행 수를 적지 않고, 다시 실행했다고 적는다.
+    #[test]
+    fn rerun_export_texts_name_the_rerun() {
+        let (one, unknown) = (Progress::ONE, Elapsed::Unknown);
+        let rerun = FileRows {
+            source: FileSource::Rerun,
+            ..FileRows::PLAIN
+        };
+        assert_eq!(
+            QueryState::Exported {
+                shown: 0,
+                written: 2_500,
+                file: rerun
+            }
+            .status_text(20, one, unknown),
+            "다시 실행해 CSV로 2,500행을 내보냈다"
+        );
+        assert_eq!(
+            QueryState::Exported {
+                shown: 0,
+                written: 300,
+                file: FileRows {
+                    format: ExportFormat::Xlsx,
+                    sort: FileSort::Ignored,
+                    filter: FileFilter::Matching,
+                    ..rerun
+                }
+            }
+            .status_text(20, one, unknown),
+            "다시 실행해 XLSX로 300행을 내보냈다 · 거르기에 맞는 행만 썼다 · 정렬은 반영하지 않았다"
+        );
+        assert_eq!(
+            rerun_not_exported_text(ExportFormat::Json),
+            "다시 실행해 결과를 받지 못해 JSON으로 내보내지 않았다"
+        );
+        assert_eq!(
+            rerun_columns_changed_text(ExportFormat::Sql),
+            "다시 실행한 결과의 열이 달라 SQL INSERT로 내보내지 않았다. 결과는 표에 받는다"
         );
     }
 
