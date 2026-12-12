@@ -1,15 +1,17 @@
-//! 설정 파일이 자동완성에 쓰인다(#84): 앱이 뜰 때 읽은 설정으로 저절로 띄우기와 하나면 바로 넣기가 바뀐다. 이
-//! 빌드가 쓰면 안 되는 파일이면 기본값으로 동작한다.
+//! 설정(#84): 앱이 뜰 때 읽은 설정 파일로 저절로 띄우기와 하나면 바로 넣기가 바뀐다. 이 빌드가 쓰면 안 되는 파일이면
+//! 기본값으로 동작한다. 설정 창(`설정` 단추, Ctrl+,)에서 바꾸고 저장하면 파일과 자동완성이 바뀐다.
 
-use dadb_config::{SETTINGS_FILE, SettingsProblem};
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use dadb_config::{SETTINGS_FILE, SettingsProblem, read_settings};
+use dadb_core::KeywordCaseMode;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
-    Fixture, edit_sql, editor_text, has, let_settle, menu, open_with, press, settle, type_keys,
+    Fixture, click, edit_sql, editor_text, exists, has, let_settle, menu, open_with, press, settle,
+    shown, type_keys,
 };
-use crate::main_view::MainView;
-use crate::main_view::Probes;
+use crate::main_view::{MainView, Probes, SETTINGS_KEY};
 use crate::settings::{AppSettings, SettingsFile};
+use crate::settings_dialog::SettingsForm;
 
 /// 설정 폴더에 `settings.toml`을 `text`로 둔 채 창을 열고, 설정을 읽을 때까지 기다린다.
 fn open_with_settings(
@@ -107,4 +109,158 @@ fn newer_settings_file_keeps_defaults(cx: &mut TestAppContext) {
         std::fs::read_to_string(fx.dir.path().join(SETTINGS_FILE)).unwrap(),
         text
     );
+}
+
+// ---- 설정 창
+
+/// 떠 있는 설정 창의 내용.
+fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<SettingsForm> {
+    cx.update(|cx| {
+        view.read(cx)
+            .settings_form
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+    })
+    .expect("설정 창이 떠 있다")
+}
+
+/// `설정` 단추로 창을 연다.
+fn open_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    click(cx, handle, "settings-open");
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "settings-save"), "설정 창이 뜬다");
+}
+
+/// [저장]을 누르고 창이 닫힐 때까지 기다린다.
+fn save_and_wait(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    click(cx, handle, "settings-save");
+    settle(cx, |cx| !exists(cx, handle, "settings-save"));
+}
+
+/// 단추와 단축키로 창을 열고, [취소]로 닫는다. 창 안에서는 단축키가 다시 열지 않는다.
+#[gpui_kit::test]
+fn settings_dialog_opens_by_button_and_key(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_with_settings(cx, "version = 1\n");
+    open_dialog(cx, handle);
+    assert!(exists(cx, handle, "settings-section-completion"));
+    assert!(!exists(cx, handle, "settings-file-notice"));
+    click(cx, handle, "settings-cancel");
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "settings-save"));
+
+    edit_sql(cx, handle, &view, "", 0);
+    press(cx, handle, SETTINGS_KEY.0);
+    assert!(exists(cx, handle, "settings-save"), "단축키로 뜬다");
+}
+
+/// 바꾸고 저장하면 파일에 쓰고, 열린 에디터의 자동완성이 바로 바뀐다.
+#[gpui_kit::test]
+fn saved_settings_change_file_and_completion(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_with_settings(cx, "version = 1\n");
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-auto-popup");
+    click(cx, handle, "settings-table-alias");
+    let form = form(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        form.update(cx, |form, cx| {
+            form.choose_keyword_case(KeywordCaseMode::Upper, window, cx);
+        });
+    })
+    .unwrap();
+    save_and_wait(cx, handle);
+
+    let saved = read_settings(fx.dir.path());
+    assert_eq!(saved.problem, None);
+    let completion = saved.settings.completion;
+    assert!(!completion.auto_popup);
+    assert!(!completion.table_alias);
+    assert_eq!(completion.keyword_case, KeywordCaseMode::Upper);
+    assert!(completion.single_insert && completion.space_after && completion.functions);
+    assert_eq!(cx.update(|cx| AppSettings::completion(cx)), completion);
+
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "s");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0], "저절로 띄우지 않는다");
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| has(&menu(cx, &view), "SELECT"));
+}
+
+/// [취소]는 고친 것을 버린다. 파일도 만들지 않는다.
+#[gpui_kit::test]
+fn cancel_keeps_settings(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let fixture = Fixture::new();
+    let (handle, view, _) = open_with(cx, &fixture, Probes::default());
+    settle(cx, |cx| {
+        cx.update(|cx| AppSettings::get(cx).file == SettingsFile::Writable)
+    });
+    let before = cx.update(|cx| AppSettings::get(cx));
+
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-auto-popup");
+    assert!(!form(cx, &view).read_with(cx, |form, _| form.settings().completion.auto_popup));
+    click(cx, handle, "settings-cancel");
+    let_settle(cx);
+
+    assert_eq!(cx.update(|cx| AppSettings::get(cx)), before);
+    assert!(!fixture.dir.path().join(SETTINGS_FILE).exists());
+    open_dialog(cx, handle);
+    assert!(
+        form(cx, &view).read_with(cx, |form, _| form.settings().completion.auto_popup),
+        "다시 열면 지금 설정이다"
+    );
+}
+
+/// 이 빌드가 쓰면 안 되는 파일이면 창이 그렇다고 알리고, 저장한 설정은 이번 실행에만 쓰고 파일은 두는 것을 확인한다.
+#[gpui_kit::test]
+fn kept_file_is_announced_and_not_written(cx: &mut TestAppContext) {
+    let text = "version = 2\n\n[completion]\nauto_popup = true\n";
+    let (handle, view, fx) = open_with_settings(cx, text);
+    open_dialog(cx, handle);
+    let notice = shown(cx, handle, "settings-file-notice").expect("안내가 보인다");
+    assert!(notice.contains("새 형식(2)"), "{notice}");
+    assert!(notice.contains("이번 실행에만"), "{notice}");
+
+    click(cx, handle, "settings-auto-popup");
+    save_and_wait(cx, handle);
+    assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
+    assert_eq!(
+        std::fs::read_to_string(fx.dir.path().join(SETTINGS_FILE)).unwrap(),
+        text
+    );
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "s");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0]);
+}
+
+/// 파일에 쓰지 못하면 창에 알리고 열어 둔다. 설정은 이번 실행에 쓴다. 다시 [저장]하면 쓴다.
+#[gpui_kit::test]
+fn failed_write_is_shown_and_can_retry(cx: &mut TestAppContext) {
+    let (handle, _view, fx) = open_with_settings(cx, "version = 1\n");
+    // 바꿔 쓰기의 임시 파일 자리에 폴더를 두어 쓰기가 실패하게 한다.
+    let blocker = fx
+        .dir
+        .path()
+        .join(format!("{SETTINGS_FILE}.{}.tmp", std::process::id()));
+    std::fs::create_dir(&blocker).unwrap();
+
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-space-after");
+    click(cx, handle, "settings-save");
+    settle(cx, |cx| exists(cx, handle, "settings-error"));
+    let error = shown(cx, handle, "settings-error").expect("까닭이 보인다");
+    assert!(error.starts_with("설정 파일에 쓰지 못했다"), "{error}");
+    assert!(exists(cx, handle, "settings-save"), "창은 열려 있다");
+    assert!(!cx.update(|cx| AppSettings::completion(cx).space_after));
+    assert!(
+        read_settings(fx.dir.path()).settings.completion.space_after,
+        "파일은 그대로다"
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    save_and_wait(cx, handle);
+    assert!(!read_settings(fx.dir.path()).settings.completion.space_after);
 }

@@ -3,11 +3,17 @@
 //! 앱이 뜰 때 `dadb-io`에서 설정 파일을 읽어 넣는다([`load_settings`]). 읽기 전에는 기본값이고, 기본값은 설정이
 //! 생기기 전의 동작이라 그 몇 ms 동안의 차이는 보이지 않는다. 설정을 쓰는 곳(자동완성)은 쓸 때마다 전역 값을
 //! 읽으므로, 바꾸면 열린 모든 에디터에 바로 쓰인다.
+//!
+//! 파일 쓰기([`save_settings`])는 같은 스레드에서 쓰기 바로 전에 파일을 다시 읽어, 이 빌드가 쓰면 안 되는
+//! 파일(더 높은 버전, 모르는 칸, 깨진 파일)이면 쓰지 않는다. 앱이 뜰 때 읽은 결과가 오기 전에 저장해도 그 규칙을
+//! 지킨다.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dadb_config::{CompletionSettings, LoadedSettings, Settings, SettingsProblem, read_settings};
+use dadb_config::{
+    CompletionSettings, LoadedSettings, Settings, SettingsProblem, read_settings, write_settings,
+};
 use gpui_kit::{App, Global, Task};
 
 use crate::io_worker::IoWorker;
@@ -31,6 +37,8 @@ pub enum SettingsFile {
 pub struct AppSettings {
     pub settings: Settings,
     pub file: SettingsFile,
+    /// 사용자가 이번 실행에서 설정을 바꿨다. 그 뒤에 온 처음 읽기 결과는 값을 덮지 않는다.
+    edited: bool,
 }
 
 impl Global for AppSettings {}
@@ -46,19 +54,39 @@ impl AppSettings {
         Self::get(cx).settings.completion
     }
 
-    /// 읽은 파일을 넣는다. 그사이 사용자가 설정을 바꿨으면(상태가 이미 정해졌으면) 값은 두고 상태만 넣는다.
+    /// 사용자가 바꾼 설정 값을 넣는다(파일은 쓰지 않는다).
+    pub fn set(settings: Settings, cx: &mut App) {
+        let current = Self::get(cx);
+        cx.set_global(Self {
+            settings,
+            edited: true,
+            ..current
+        });
+    }
+
+    /// 파일 상태를 넣는다.
+    fn set_file(file: SettingsFile, cx: &mut App) {
+        let current = Self::get(cx);
+        cx.set_global(Self { file, ..current });
+    }
+
+    /// 읽은 파일을 넣는다. 그사이 사용자가 설정을 바꿨으면 값은 두고 상태만 넣는다.
     fn loaded(loaded: LoadedSettings, cx: &mut App) {
         let current = Self::get(cx);
         let file = match loaded.problem {
             None => SettingsFile::Writable,
             Some(problem) => SettingsFile::Kept(problem),
         };
-        let settings = if current.file == SettingsFile::Unread {
-            loaded.settings
-        } else {
+        let settings = if current.edited {
             current.settings
+        } else {
+            loaded.settings
         };
-        cx.set_global(Self { settings, file });
+        cx.set_global(Self {
+            settings,
+            file,
+            ..current
+        });
     }
 }
 
@@ -78,10 +106,7 @@ impl SettingsStore {
 /// 앱이 뜰 때 설정 파일을 읽어 전역 설정에 넣는다. 읽을 곳이 없으면 기본값으로 두고 이 실행에만 쓴다.
 pub fn load_settings(store: Option<&SettingsStore>, cx: &mut App) -> Task<()> {
     let Some(store) = store else {
-        cx.set_global(AppSettings {
-            settings: Settings::default(),
-            file: SettingsFile::Unavailable,
-        });
+        AppSettings::set_file(SettingsFile::Unavailable, cx);
         return Task::ready(());
     };
     let dir = store.dir.clone();
@@ -93,4 +118,95 @@ pub fn load_settings(store: Option<&SettingsStore>, cx: &mut App) -> Task<()> {
         });
         cx.update(|cx| AppSettings::loaded(loaded, cx));
     })
+}
+
+/// 설정을 저장한 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    /// 파일에 썼다.
+    Written,
+    /// 이 빌드가 쓰면 안 되는 파일이라 쓰지 않았다. 바꾼 설정은 이 실행에만 쓴다.
+    Kept(SettingsProblem),
+    /// 쓰지 못했다(권한, 디스크). 바꾼 설정은 이 실행에만 쓴다.
+    Failed(String),
+    /// 설정 폴더가 없다. 바꾼 설정은 이 실행에만 쓴다.
+    Unavailable,
+}
+
+/// 설정을 전역에 바로 넣고(열린 모든 에디터에 쓰인다), 파일은 `dadb-io`에서 쓴다. 쓰기 바로 전에 파일을 다시 읽어
+/// 쓰면 안 되는 파일이면 두고, 그 상태를 전역에 넣는다. 돌려준 작업을 떼어 둬도(`detach`) 전역 상태는 넣는다.
+pub fn save_settings(
+    store: Option<&SettingsStore>,
+    settings: Settings,
+    cx: &mut App,
+) -> Task<Saved> {
+    AppSettings::set(settings, cx);
+    let Some(store) = store else {
+        return Task::ready(Saved::Unavailable);
+    };
+    let dir = store.dir.clone();
+    let job = store.io.run(move || match read_settings(&dir).problem {
+        Some(problem) => Saved::Kept(problem),
+        None => match write_settings(&dir, &settings) {
+            Ok(()) => Saved::Written,
+            Err(err) => Saved::Failed(err.to_string()),
+        },
+    });
+    cx.spawn(async move |cx| {
+        let saved = job
+            .await
+            .unwrap_or_else(|| Saved::Failed("파일 작업이 멈췄다".to_owned()));
+        let file = match &saved {
+            Saved::Written | Saved::Failed(_) => SettingsFile::Writable,
+            Saved::Kept(problem) => SettingsFile::Kept(*problem),
+            Saved::Unavailable => SettingsFile::Unavailable,
+        };
+        cx.update(|cx| AppSettings::set_file(file, cx));
+        saved
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use dadb_config::{LoadedSettings, Settings, SettingsProblem};
+    use gpui_kit::TestAppContext;
+
+    use super::{AppSettings, SettingsFile};
+
+    fn settings(auto_popup: bool) -> Settings {
+        let mut settings = Settings::default();
+        settings.completion.auto_popup = auto_popup;
+        settings
+    }
+
+    /// 처음 읽기 결과가 사용자가 바꾼 뒤에 오면 값은 두고 파일 상태만 넣는다. 바꾸기 전에 오면 읽은 값을 쓴다.
+    #[gpui_kit::test]
+    fn late_load_keeps_edited_values(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AppSettings::loaded(
+                LoadedSettings {
+                    settings: settings(false),
+                    problem: None,
+                },
+                cx,
+            );
+            assert!(!AppSettings::completion(cx).auto_popup);
+            assert_eq!(AppSettings::get(cx).file, SettingsFile::Writable);
+        });
+        cx.update(|cx| {
+            AppSettings::set(settings(true), cx);
+            AppSettings::loaded(
+                LoadedSettings {
+                    settings: settings(false),
+                    problem: Some(SettingsProblem::Invalid),
+                },
+                cx,
+            );
+            assert!(AppSettings::completion(cx).auto_popup);
+            assert_eq!(
+                AppSettings::get(cx).file,
+                SettingsFile::Kept(SettingsProblem::Invalid)
+            );
+        });
+    }
 }
