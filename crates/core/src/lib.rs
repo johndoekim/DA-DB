@@ -27,10 +27,11 @@ pub use catalog::{
     sort_objects,
 };
 pub use complete::{
-    CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn, DerivedColumns,
-    DerivedKind, KeywordCase, MatchRank, Place, RelationPlace, RelationRef, RelationRole,
-    RelationSource, StarSources, StatementIndex, completion_keywords, completion_site,
-    is_exact_match, match_rank, rank_candidates, same_name, suggest_alias,
+    BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
+    DerivedColumns, DerivedKind, FunctionKind, KeywordCase, KeywordCaseMode, MatchRank, Place,
+    RelationPlace, RelationRef, RelationRole, RelationSource, StarSources, StatementIndex,
+    builtin_functions, builtin_types, completion_keywords, completion_site, is_exact_match,
+    match_rank, rank_candidates, same_name, suggest_alias,
 };
 pub use connection::{
     AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,

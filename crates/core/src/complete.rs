@@ -3,6 +3,7 @@
 //! 커서 자리의 맥락([`completion_site`]), 무엇을 후보로 낼지(키워드, 별칭), 후보를 거르고 줄 세우는 규칙을 둔다.
 //! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
 
+mod builtins;
 mod keywords;
 mod scope;
 mod site;
@@ -54,6 +55,30 @@ impl KeywordCase {
     }
 }
 
+/// 키워드 대소문자 설정(#84). 내장 함수·타입 이름도 따른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeywordCaseMode {
+    /// 맥락을 따른다([`KeywordCase`]의 규칙).
+    #[default]
+    Auto,
+    /// 늘 대문자
+    Upper,
+    /// 늘 소문자
+    Lower,
+}
+
+impl KeywordCaseMode {
+    /// 맥락이 정한 대소문자(`auto`)에 이 설정을 적용한다.
+    #[must_use]
+    pub fn resolve(self, auto: KeywordCase) -> KeywordCase {
+        match self {
+            Self::Auto => auto,
+            Self::Upper => KeywordCase::Upper,
+            Self::Lower => KeywordCase::Lower,
+        }
+    }
+}
+
 /// 커서 자리의 종류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -86,6 +111,10 @@ pub enum Place {
         /// 서버의 `*`와 같은 목록을 만들 수 없다.
         sources: StarSources,
     },
+    /// 타입 이름이 오는 자리(#84). `::` 뒤(PostgreSQL 방언), `CAST(… AS` 뒤, `CREATE TABLE 이름 (`의 열 이름 뒤,
+    /// `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] 이름` 뒤, `ALTER [COLUMN] 이름 [SET DATA] TYPE` 뒤. 타입 낱말을
+    /// 하나 친 뒤(`int ` 다음)는 [`Place::General`]이다.
+    Type,
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
 }
@@ -245,6 +274,48 @@ pub enum CandidateGroup {
     Name,
     /// SQL 키워드
     Keyword,
+}
+
+/// 내장 함수의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    /// 일반 함수
+    Scalar,
+    /// 집계 함수(`count`, `sum`). 창 함수로도 쓸 수 있다.
+    Aggregate,
+    /// 창 함수(`row_number`, `lag`). `OVER`와 함께 쓴다.
+    Window,
+}
+
+/// 자동완성 후보로 내는 내장 함수 하나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinFunction {
+    /// 이름. 대문자다.
+    pub name: &'static str,
+    /// 종류
+    pub kind: FunctionKind,
+}
+
+/// 자동완성 후보로 내는 내장 함수(#84). 이름은 대문자이고 바이트 순서로 정렬되어 있다. DB마다 자주 쓰는 것을 고른
+/// 목록이고, 드라이버 통합 테스트가 서버에 있는지 확인한다.
+#[must_use]
+pub fn builtin_functions(dialect: SqlDialect) -> &'static [BuiltinFunction] {
+    match dialect {
+        SqlDialect::Postgres => builtins::POSTGRES_FUNCTIONS,
+        SqlDialect::MySql => builtins::MYSQL_FUNCTIONS,
+        SqlDialect::Sqlite => builtins::SQLITE_FUNCTIONS,
+    }
+}
+
+/// 타입 자리([`Place::Type`])에 내는 내장 타입(#84). 대문자이고 바이트 순서로 정렬되어 있다. 여러 낱말 타입
+/// (`DOUBLE PRECISION`)은 낱말 사이에 공백 하나를 둔다.
+#[must_use]
+pub fn builtin_types(dialect: SqlDialect) -> &'static [&'static str] {
+    match dialect {
+        SqlDialect::Postgres => builtins::POSTGRES_TYPES,
+        SqlDialect::MySql => builtins::MYSQL_TYPES,
+        SqlDialect::Sqlite => builtins::SQLITE_TYPES,
+    }
 }
 
 /// 자동완성 후보로 내는 키워드. 대문자이고 바이트 순서로 정렬되어 있다.

@@ -150,7 +150,7 @@ pub fn suggest_in(
         names_at(&site, tree, dialect, &mut missing)
     });
     let wants_keywords = match site.place {
-        Place::General | Place::RelationAlias | Place::ColumnAlias => true,
+        Place::General | Place::Type | Place::RelationAlias | Place::ColumnAlias => true,
         Place::Relation(_) => names.is_none(),
         Place::Nothing | Place::Member { .. } | Place::Star { .. } => false,
     };
@@ -335,7 +335,7 @@ fn names_at<'a>(
             path,
             relation: None,
         } => member_names(site, tree, path, dialect, missing, &mut out),
-        Place::General | Place::RelationAlias | Place::ColumnAlias => {
+        Place::General | Place::Type | Place::RelationAlias | Place::ColumnAlias => {
             statement_names(site, tree, dialect, missing, &mut out);
         }
     }
