@@ -1,11 +1,16 @@
-//! 셀 편집 1(#70): 결과 열의 출처.
+//! 셀 편집 1(#70): 결과 열의 출처와 바꾸는 SQL.
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{ColumnInfo, Connection, Execution, OriginName};
+use dadb_core::{
+    ColumnInfo, Connection, EditSqlError, EditTarget, Execution, FixedOffset, NotEditable,
+    ObjectGroup, ObjectScope, OriginName, SqlDialect, Value, edit_relation, edit_target, row_keys,
+};
 
-use common::{Db, connect, run};
+use common::{CHUNK, Db, all_rows, command, connect, run};
+
+const ZONE: FixedOffset = FixedOffset::UTC;
 
 const SETUP: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, \"Mixed Case\" INT);
      CREATE TABLE u (id INT, t_id INT);
@@ -93,4 +98,150 @@ async fn joins_views_and_temp_tables() {
         origins(conn.as_mut(), "SELECT rowid FROM u").await,
         [origin("main", "u", "rowid")]
     );
+}
+
+const EDIT_SETUP: &str = "CREATE TABLE e (id INTEGER PRIMARY KEY, name TEXT, data BLOB, r REAL);
+     INSERT INTO e VALUES (1, 'a', x'00', 1.5), (2, 'b', NULL, NULL);
+     CREATE TABLE n (k TEXT PRIMARY KEY, v INT);
+     INSERT INTO n VALUES (NULL, 1), ('x', 2);
+     CREATE TABLE plain (x INT);
+     INSERT INTO plain VALUES (1);
+     CREATE VIEW ev AS SELECT id, name FROM e;";
+
+/// 문장의 결과를 고칠 대상과 첫 행. 화면(#71)이 밟을 차례 그대로다: 출처 이름, 판별, 테이블의 열과 제약, 키.
+async fn edit_target_of(
+    conn: &mut dyn Connection,
+    sql: &str,
+) -> (Result<EditTarget, NotEditable>, Vec<Value>) {
+    let Execution::Rows(mut stream) = conn.execute(sql).await.expect("실행해야 한다") else {
+        panic!("열이 있는 결과여야 한다: {sql}");
+    };
+    let columns = stream.columns().to_vec();
+    let first = stream
+        .next_chunk(CHUNK)
+        .await
+        .expect("행을 받아야 한다")
+        .and_then(|chunk| chunk.row(0).map(<[Value]>::to_vec))
+        .unwrap_or_default();
+    drop(stream);
+    let origins = conn
+        .column_origins(&columns)
+        .await
+        .expect("출처를 찾아야 한다");
+    let target = match edit_relation(sql, SqlDialect::Sqlite, &origins) {
+        Err(reason) => Err(reason),
+        Ok(relation) => {
+            let scope = ObjectScope::Relation {
+                schema: &relation.schema,
+                relation: &relation.relation,
+            };
+            let constraints = conn
+                .objects(scope, ObjectGroup::Constraints)
+                .await
+                .expect("제약을 읽어야 한다");
+            let columns = conn
+                .columns(&relation.schema, &relation.relation)
+                .await
+                .expect("열을 읽어야 한다");
+            edit_target(
+                relation,
+                &origins,
+                &row_keys(&columns, &constraints),
+                SqlDialect::Sqlite,
+            )
+        }
+    };
+    (target, first)
+}
+
+/// 만든 `UPDATE`·`DELETE`·`INSERT`가 그 행만 바꾸고, 다시 읽은 값이 준 값과 같다. NUL이 든 글자도 그렇다.
+#[tokio::test]
+async fn built_statements_change_exactly_the_row() {
+    let db = Db::new(EDIT_SETUP);
+    let mut conn = connect(&db.config()).await;
+
+    let (target, row) = edit_target_of(
+        conn.as_mut(),
+        "SELECT id, name, data, r, id * 2 FROM e WHERE id = 1",
+    )
+    .await;
+    let target = target.unwrap();
+    assert_eq!(target.key(), [0]);
+    let name = Value::Text("O'Brien \\ 한글 😀\t\n\0끝".into());
+    let data = Value::Bytes([0x00, 0x5c, 0x27, 0xff].into());
+    let (new_id, r) = (Value::Int(5), Value::Float(0.1));
+    let sql = target
+        .update_sql(
+            &row,
+            &[(1, &name), (2, &data), (3, &r), (0, &new_id)],
+            SqlDialect::Sqlite,
+            &ZONE,
+        )
+        .unwrap();
+    assert_eq!(command(conn.as_mut(), &sql).await, Some(1), "{sql}");
+
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT id, name FROM e WHERE id = 2").await;
+    let target = target.unwrap();
+    let delete = target.delete_sql(&row, SqlDialect::Sqlite, &ZONE).unwrap();
+    assert_eq!(command(conn.as_mut(), &delete).await, Some(1), "{delete}");
+    let (id, other) = (Value::Int(7), Value::Text("c".into()));
+    let insert = target
+        .insert_sql(&[(0, &id), (1, &other)], SqlDialect::Sqlite, &ZONE)
+        .unwrap();
+    assert_eq!(command(conn.as_mut(), &insert).await, Some(1), "{insert}");
+
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT id, name, data, r FROM e ORDER BY id").await,
+        [
+            vec![new_id, name, data, r],
+            vec![id, other, Value::Null, Value::Null],
+        ]
+    );
+}
+
+/// SQLite 엔진은 `INTEGER PRIMARY KEY`가 아닌 기본 키 열에 NULL을 받는다. 그 행은 가리킬 수 없다.
+#[tokio::test]
+async fn null_primary_key_rows_cannot_be_addressed() {
+    let db = Db::new(EDIT_SETUP);
+    let mut conn = connect(&db.config()).await;
+
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT k, v FROM n ORDER BY v").await;
+    let v = Value::Int(9);
+    assert_eq!(
+        target
+            .unwrap()
+            .update_sql(&row, &[(1, &v)], SqlDialect::Sqlite, &ZONE),
+        Err(EditSqlError::NullKey { column: "k".into() })
+    );
+}
+
+/// 판별이 막는 결과들. 실제 엔진의 출처와 카탈로그로 본다.
+#[tokio::test]
+async fn results_that_cannot_be_edited() {
+    let db = Db::new(EDIT_SETUP);
+    let mut conn = connect(&db.config()).await;
+
+    let cases = [
+        (
+            "SELECT a.id, b.name FROM e a JOIN e b ON b.id = a.id",
+            NotEditable::NotOneRelation,
+        ),
+        ("SELECT count(*) FROM e", NotEditable::NoTableColumns),
+        // 엔진은 뷰를 지나 아래 테이블을 출처로 준다. 문장의 이름(뷰)과 다르다.
+        ("SELECT * FROM ev", NotEditable::OtherRelation),
+        ("SELECT x FROM plain", NotEditable::NoKey),
+        (
+            "SELECT name FROM e",
+            NotEditable::KeyNotInResult {
+                key: ["id".into()].into(),
+            },
+        ),
+    ];
+    for (sql, reason) in cases {
+        assert_eq!(
+            edit_target_of(conn.as_mut(), sql).await.0,
+            Err(reason),
+            "{sql}"
+        );
+    }
 }

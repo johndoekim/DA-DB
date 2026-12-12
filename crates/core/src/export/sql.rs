@@ -47,6 +47,30 @@ pub fn write_sql_literal(
     dialect: SqlDialect,
     zone: &dyn UtcOffsetSource,
 ) {
+    write_literal(out, value, dialect, zone, Escapes::Export);
+}
+
+/// 글자 값 안의 백슬래시와 NUL을 쓰는 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Escapes {
+    /// 서버 기본 설정을 따른다(내보내기 파일, [`write_sql_literal`]).
+    Export,
+    /// 서버 설정과 상관없이 같은 값이 되게 쓴다(셀 편집, #70). MySQL 서버의 `NO_BACKSLASH_ESCAPES`는 `\\`를 두 글자로,
+    /// PostgreSQL 서버의 `standard_conforming_strings = off`는 `'\x…'`의 `\`를 이스케이프로 읽는다. 그래서
+    /// - `PostgreSQL`: `\`가 든 글자와 바이트열은 `E'…'`로 쓰고 안의 `\`를 `\\`로 쓴다. `E'…'`는 두 설정에서 뜻이 같다.
+    /// - `MySQL`: `\`나 NUL이 든 글자는 `_utf8mb4 X'…'`(UTF-8 바이트의 16진)로 쓴다.
+    /// - 그 밖은 [`Escapes::Export`]와 같다.
+    ModeIndependent,
+}
+
+/// [`write_sql_literal`]과 같되 글자 안의 백슬래시·NUL은 `escapes`대로 쓴다.
+pub(crate) fn write_literal(
+    out: &mut String,
+    value: &Value,
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+    escapes: Escapes,
+) {
     match value {
         Value::Null => out.push_str("NULL"),
         Value::Bool(value) => out.push_str(if *value { "TRUE" } else { "FALSE" }),
@@ -66,33 +90,59 @@ pub fn write_sql_literal(
             SqlDialect::Sqlite if *value > 0.0 => out.push_str("9e999"),
             SqlDialect::Sqlite => out.push_str("-9e999"),
             SqlDialect::Postgres | SqlDialect::MySql => {
-                write_text_literal(out, &display_float(*value), dialect);
+                write_text_literal(out, &display_float(*value), dialect, escapes);
             }
         },
         Value::Decimal(text) if is_json_number(text) => out.push_str(text),
         Value::Bytes(bytes) => {
             out.reserve(bytes.len() * 2 + 5);
-            match dialect {
-                SqlDialect::Postgres => out.push_str("'\\x"),
-                SqlDialect::MySql | SqlDialect::Sqlite => out.push_str("X'"),
+            match (dialect, escapes) {
+                (SqlDialect::Postgres, Escapes::Export) => out.push_str("'\\x"),
+                (SqlDialect::Postgres, Escapes::ModeIndependent) => out.push_str("E'\\\\x"),
+                (SqlDialect::MySql | SqlDialect::Sqlite, _) => out.push_str("X'"),
             }
             bytes.iter().for_each(|&byte| push_hex(out, byte));
             out.push('\'');
         }
         Value::Decimal(text) | Value::Text(text) | Value::Json(text) | Value::Other(text) => {
-            write_text_literal(out, text, dialect);
+            write_text_literal(out, text, dialect, escapes);
         }
         other => {
             let start = out.len();
             other.write_plain(out, zone);
             let plain = out.split_off(start);
-            write_text_literal(out, &plain, dialect);
+            write_text_literal(out, &plain, dialect, escapes);
         }
     }
 }
 
-/// `text`를 `dialect`의 글자 리터럴(`'…'`)로 쓴다.
-fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect) {
+/// `text`를 `dialect`의 글자 리터럴(`'…'`)로 쓴다. 백슬래시·NUL은 `escapes`대로 쓴다.
+fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect, escapes: Escapes) {
+    if escapes == Escapes::ModeIndependent {
+        match dialect {
+            SqlDialect::Postgres if text.contains('\\') => {
+                out.reserve(text.len() + 4);
+                out.push_str("E'");
+                for ch in text.chars() {
+                    match ch {
+                        '\'' => out.push_str("''"),
+                        '\\' => out.push_str("\\\\"),
+                        ch => out.push(ch),
+                    }
+                }
+                out.push('\'');
+                return;
+            }
+            SqlDialect::MySql if text.contains(['\\', '\0']) => {
+                out.reserve(text.len() * 2 + 11);
+                out.push_str("_utf8mb4 X'");
+                text.bytes().for_each(|byte| push_hex(out, byte));
+                out.push('\'');
+                return;
+            }
+            _ => {}
+        }
+    }
     out.reserve(text.len() + 2);
     out.push('\'');
     for ch in text.chars() {

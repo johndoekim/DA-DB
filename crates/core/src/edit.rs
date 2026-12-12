@@ -19,8 +19,11 @@ use crate::complete::same_name;
 use crate::result::OriginName;
 use crate::sql_check::{SqlDialect, source_relation_name};
 
+mod sql;
 #[cfg(test)]
 mod tests;
+
+pub use sql::EditSqlError;
 
 /// 고칠 테이블. 이름은 출처의 이름(DB가 준 원래 이름)이다.
 #[derive(Debug, Clone, PartialEq, Eq)]

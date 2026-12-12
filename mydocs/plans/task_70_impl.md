@@ -122,34 +122,34 @@
 
 ## 4단계: 바꾸는 SQL
 
-- [ ] **1. 값 표기**
+- [x] **1. 값 표기**
   - `export/sql.rs`의 표기를 `TextEscapes { Export, ModeIndependent }`로 나눈다.
   - `write_sql_literal`은 지금 그대로 `Export`를 쓴다.
   - 편집은 `ModeIndependent`를 쓴다(수행계획서 3.4절 C).
-- [ ] **2. 문장 함수**(`edit/sql.rs`): `EditTarget`의 메서드로 둔다. `zone`은 `&dyn UtcOffsetSource`다.
+- [x] **2. 문장 함수**(`edit/sql.rs`): `EditTarget`의 메서드로 둔다. `zone`은 `&dyn UtcOffsetSource`다.
   - `update_sql(&self, row: &[Value], changes: &[(usize, &Value)], dialect, zone) -> Result<String, EditSqlError>`
   - `delete_sql(&self, row, dialect, zone)`
   - `insert_sql(&self, values: &[(usize, &Value)], dialect, zone)`
   - 테이블은 `qualified_name(schema, relation)`로 쓴다.
-- [ ] **3. `EditSqlError`**
+- [x] **3. `EditSqlError`**
   - `NothingToChange`
   - `ReadOnlyColumn { col }`(출처 없음, 범위 밖)
   - `SameColumnTwice { column }`
   - `NullKey { column }`
   - `RowWidth { expected, actual }`
-- [ ] **4. 단위 테스트**
+- [x] **4. 단위 테스트**
   - 방언별 문장 모양
   - 키를 고치는 `UPDATE`(`WHERE`는 원래 값)
   - 복합 키
   - 모든 에러
   - 백슬래시·NUL·따옴표·바이트열 표기, 내보내기 표기는 그대로
-- [ ] **5. 드라이버 실행 테스트**(`tests/origin.rs`에 더함)
+- [x] **5. 드라이버 실행 테스트**(`tests/origin.rs`에 더함)
   - 판별부터 `UPDATE`·`DELETE`·`INSERT` 실행까지 해 보고 다시 읽어 값이 같은지, 영향받은 행이 1인지 본다.
   - PostgreSQL은 `standard_conforming_strings = off`에서도 본다.
   - MySQL은 `NO_BACKSLASH_ESCAPES`를 켠 세션에서도 본다(네 서버).
   - SQLite는 NUL이 든 글자도 본다.
   - 자기 조인·뷰는 판별에서 막히는지 본다.
-- [ ] **6. 보고서와 커밋**: `Task #70: 4단계 - 바꾸는 SQL`
+- [x] **6. 보고서와 커밋**: `Task #70: 4단계 - 바꾸는 SQL`
 
 ## 5단계: 측정, 문서, 최종 검토
 
