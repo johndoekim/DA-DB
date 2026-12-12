@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
-    SortDirection, TextTable, UtcOffsetSource, Value, filter_order, write_field, write_name,
+    SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, server_sort_sql,
+    write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -34,6 +35,7 @@ use gpui_kit::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, default_file_name};
+use crate::live::{RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
@@ -896,7 +898,20 @@ pub struct ResultPanel {
     filter_state: FilterBarState,
     /// 거르기 줄의 열 고르기를 채운 때의 표. 바뀌면 다시 채운다.
     filter_columns: Option<ColumnsKey>,
+    /// 서버에서 정렬할 때 감쌀 문장(#82). 마지막 실행의 마지막 문장이고, 서버에서 정렬한 결과면 원래 문장이다.
+    sort_base: Option<SortBase>,
+    /// 마지막 결과를 서버에서 정렬할 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시
+    /// 읽지 않으려고 둔다.
+    server_sortable: Option<(u64, bool)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 서버에서 정렬할 때 감쌀 문장(#82).
+struct SortBase {
+    statement: String,
+    dialect: SqlDialect,
+    /// 서버에서 정렬해 받은 결과면 그 안내(`서버에서 정렬했다(이름 내림차순)`).
+    notice: Option<String>,
 }
 
 /// 거르기 줄과, 줄이 더하라는 조건을 받는 구독.
@@ -1115,6 +1130,17 @@ pub fn bind_keys(cx: &mut App) {
 
 impl EventEmitter<RunRequested> for ResultPanel {}
 
+impl EventEmitter<ServerSortRequested> for ResultPanel {}
+
+/// 서버에서 정렬해 받은 결과의 탭 안내(#82).
+fn server_sorted_text(column: &str, direction: SortDirection) -> String {
+    let order = match direction {
+        SortDirection::Ascending => "오름차순",
+        SortDirection::Descending => "내림차순",
+    };
+    format!("서버에서 정렬했다({column} {order})")
+}
+
 /// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviousRun {
@@ -1209,6 +1235,8 @@ impl ResultPanel {
             filter_bar: None,
             filter_state: FilterBarState::Closed,
             filter_columns: None,
+            sort_base: None,
+            server_sortable: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1688,10 +1716,24 @@ impl ResultPanel {
         statements: Vec<String>,
         session: SessionHandle,
         mode: FetchMode,
+        origin: RunOrigin,
         cx: &mut Context<Self>,
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
+        let dialect = session.dialect();
+        self.sort_base = match origin {
+            RunOrigin::Editor => statements.last().map(|statement| SortBase {
+                statement: statement.clone(),
+                dialect,
+                notice: None,
+            }),
+            RunOrigin::ServerSort(ServerSort { base, notice }) => Some(SortBase {
+                statement: base,
+                dialect,
+                notice: Some(notice),
+            }),
+        };
         self.labels = statements
             .iter()
             .enumerate()
@@ -1736,6 +1778,8 @@ impl ResultPanel {
         self.shown = ShownTab::Live;
         self.notice = None;
         self.menu = None;
+        self.sort_base = None;
+        self.server_sortable = None;
     }
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
@@ -2182,6 +2226,74 @@ impl ResultPanel {
         status
     }
 
+    /// 보이는 마지막 결과를 정렬했고 그 문장을 감싸 서버에서 정렬할 수 있으면 `true`(#82). 실행 중이면 `false`다.
+    /// 문장은 결과마다 한 번만 읽는다.
+    fn can_server_sort(&mut self, cx: &App) -> bool {
+        if self.shown != ShownTab::Live {
+            return false;
+        }
+        let delegate = self.live.read(cx).delegate();
+        if delegate.sort.is_none() || delegate.state.is_busy() {
+            return false;
+        }
+        let generation = delegate.rows_generation;
+        if let Some((seen, sortable)) = self.server_sortable
+            && seen == generation
+        {
+            return sortable;
+        }
+        // 열 번호와 방향은 감쌀 수 있는지에 상관없다(MySQL 이름 겹침은 열 전체를 본다).
+        let sortable = self.sort_base.as_ref().is_some_and(|base| {
+            let columns = delegate.rows.columns();
+            server_sort_sql(
+                &base.statement,
+                base.dialect,
+                columns,
+                0,
+                SortDirection::Ascending,
+            )
+            .is_some()
+        });
+        self.server_sortable = Some((generation, sortable));
+        sortable
+    }
+
+    /// 탭 안내 옆의 `서버에서 정렬` 단추(#82). 보이는 마지막 결과를 감싸 정렬할 수 있을 때만 있다.
+    fn server_sort_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
+        self.can_server_sort(cx).then(|| {
+            Button::new("server-sort")
+                .label("서버에서 정렬")
+                .tooltip("문장을 감싸 DB가 모든 행을 이 정렬로 다시 보낸다")
+                .on_click(cx.listener(|this, _, _, cx| this.server_sort(cx)))
+        })
+    }
+
+    /// `서버에서 정렬`(#82): 마지막 결과의 정렬(결과 열, 방향)로 원래 문장을 감싸 다시 실행해 달라고 한다. 실행 전
+    /// 확인은 화면이 에디터 실행과 같게 한다.
+    fn server_sort(&mut self, cx: &mut Context<Self>) {
+        let request = {
+            let delegate = self.live.read(cx).delegate();
+            let (Some((col, direction)), Some(base)) = (delegate.sort, self.sort_base.as_ref())
+            else {
+                return;
+            };
+            let columns = delegate.rows.columns();
+            let Some(sql) = server_sort_sql(&base.statement, base.dialect, columns, col, direction)
+            else {
+                return;
+            };
+            let name = columns.get(col).map_or("", |column| &*column.name);
+            ServerSortRequested {
+                sql,
+                sort: ServerSort {
+                    base: base.statement.clone(),
+                    notice: server_sorted_text(name, direction),
+                },
+            }
+        };
+        cx.emit(request);
+    }
+
     /// 탭 안내(`tab-status`) 글자: 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
     fn tab_status_text(&self, cx: &App) -> Option<String> {
         let shown = self.shown_table().read(cx).delegate();
@@ -2194,6 +2306,10 @@ impl ResultPanel {
             ));
         } else if shown.sorted_partially() {
             parts.push(partial_sort_text(shown.rows.row_count()));
+        } else if shown.sort.is_none()
+            && let Some(notice) = self.sort_base.as_ref().and_then(|base| base.notice.clone())
+        {
+            parts.push(notice);
         }
         parts.extend(shown.filter_status());
         // 보이는 표가 정렬·거르기 중이면 알린다. 그동안은 앞 행 순서가 보인다.
@@ -2610,6 +2726,7 @@ impl Render for ResultPanel {
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let status = self.status_text(cx);
         let tab_status = self.tab_status_text(cx);
+        let server_sort = self.server_sort_button(cx);
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
         let labels = self.tab_labels(cx);
@@ -2637,6 +2754,7 @@ impl Render for ResultPanel {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
+                    .children(server_sort)
                     .when_some(self.notice.clone(), |this, text| {
                         this.child(
                             Label::new(text)

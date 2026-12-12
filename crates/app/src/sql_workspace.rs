@@ -26,7 +26,7 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
-use crate::live::LiveKey;
+use crate::live::{LiveKey, ServerSortRequested};
 use crate::result_panel::ResultPanel;
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
@@ -151,9 +151,11 @@ enum SaveWhen {
     Now,
 }
 
-/// 탭에서 실행을 요청했다(에디터나 결과 표의 Ctrl+Enter).
+/// 탭에서 실행을 요청했다(에디터나 결과 표의 Ctrl+Enter, 결과의 `서버에서 정렬`).
 pub enum WorkspaceEvent {
     Run(TabKey),
+    /// 결과 패널이 서버에서 정렬해 달라고 했다(#82).
+    ServerSort(TabKey, ServerSortRequested),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -906,6 +908,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &RunRequested, cx| {
                 cx.emit(WorkspaceEvent::Run(key));
+            }),
+            cx.subscribe(&results, move |_, _, request: &ServerSortRequested, cx| {
+                cx.emit(WorkspaceEvent::ServerSort(key, request.clone()));
             }),
         ];
         TabBody::Open {

@@ -377,6 +377,7 @@ impl Started {
         let handle = SessionHandle {
             commands: self.commands.downgrade(),
             gate: self.gate,
+            dialect,
         };
         let session = Session {
             handle,
@@ -542,9 +543,15 @@ impl Drop for Session {
 pub struct SessionHandle {
     commands: WeakUnboundedSender<Command>,
     gate: Arc<CancelGate>,
+    /// 연결의 SQL 방언. 결과 패널이 서버에서 정렬할 글을 만들 때 쓴다(#82).
+    dialect: SqlDialect,
 }
 
 impl SessionHandle {
+    pub fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
     /// 문장들을 순서대로 실행하고 첫 에러에서 멈춘다. 마지막 문장의 결과는 열어 두고, 열이 있으면 첫
     /// 묶음(`first`)까지 받는다.
     ///

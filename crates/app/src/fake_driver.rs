@@ -235,7 +235,7 @@ impl Default for FakeCatalog {
     }
 }
 
-use crate::fake_result::{fake_chunk, fake_columns};
+use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns};
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
@@ -267,6 +267,8 @@ pub struct FakeState {
     /// 켜면 결과 스트림이 열린 뒤 취소 요청이 오면, 다음 묶음 요청에서 실제 드라이버처럼 `Cancelled`로 끝난다.
     /// 끄면(기본) 취소에 멈추지 않는다.
     pub stop_streams_on_cancel: AtomicBool,
+    /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
+    pub refuse_server_sort: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
@@ -808,6 +810,7 @@ impl FakeConnection {
             .push(sql.to_owned());
         self.state.record(format!("execute:{sql}"));
         let sql = sql.trim();
+        let (sql, order) = self.sorted_target(sql)?;
         let sql = sql
             .get(..7)
             .filter(|prefix| prefix.eq_ignore_ascii_case("select "))
@@ -856,6 +859,7 @@ impl FakeConnection {
                 columns: fake_columns(),
                 next: 0,
                 total,
+                order,
                 delay,
                 later,
                 lazy_end,
@@ -987,10 +991,51 @@ enum LaterChunks {
     Broken,
 }
 
+/// `fake rows`의 행 차례.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeOrder {
+    /// 행 번호 차례(`id` 오름차순과 같다).
+    Received,
+    /// 서버에서 내림차순으로 정렬했다.
+    Descending,
+}
+
+impl FakeConnection {
+    /// 서버에서 정렬(#82)이 감싼 `fake rows`는 `id`로 정렬한 행을 낸다(내림차순이면 거꾸로). 감싼 글이면 안의 문장과
+    /// 차례를, 아니면 그대로를 돌려준다. `refuse_server_sort`가 켜져 있으면 감싼 글을 거절한다.
+    fn sorted_target<'s>(&self, sql: &'s str) -> Result<(&'s str, FakeOrder), QueryError> {
+        match unwrap_server_sort(sql) {
+            Some(_) if self.state.refuse_server_sort.load(Ordering::SeqCst) => {
+                Err(QueryError::Server(server_error(
+                    "42601",
+                    "syntax error at or near \"dadb_sorted\"",
+                    Some(1),
+                )))
+            }
+            Some((inner, order)) => Ok((inner.trim(), order)),
+            None => Ok((sql, FakeOrder::Received)),
+        }
+    }
+}
+
+/// 서버에서 정렬(#82)이 감싼 글(`SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열 ASC|DESC`)이면 (문장, 차례).
+/// 가짜 결과는 어느 열로 정렬해도 `id` 차례로 낸다.
+fn unwrap_server_sort(sql: &str) -> Option<(&str, FakeOrder)> {
+    let rest = sql.strip_prefix("SELECT * FROM (\n")?;
+    let (inner, order) = rest.rsplit_once("\n) AS dadb_sorted ORDER BY ")?;
+    let order = if order.ends_with(" DESC") {
+        FakeOrder::Descending
+    } else {
+        FakeOrder::Received
+    };
+    Some((inner, order))
+}
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
+    order: FakeOrder,
     delay: Option<Duration>,
     later: LaterChunks,
     /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
@@ -1060,7 +1105,10 @@ impl FakeStream {
             }
         }
         self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
-        let chunk = fake_chunk(self.next, rows);
+        let chunk = match self.order {
+            FakeOrder::Received => fake_chunk(self.next, rows),
+            FakeOrder::Descending => fake_chunk_descending(self.total, self.next, rows),
+        };
         self.next += rows;
         Ok(Some(chunk))
     }
