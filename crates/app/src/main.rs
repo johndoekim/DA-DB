@@ -33,6 +33,7 @@ mod probe_connect;
 mod probe_file;
 mod query_state;
 mod result_budget;
+mod result_filter;
 mod result_panel;
 mod row_view;
 mod run_guard;

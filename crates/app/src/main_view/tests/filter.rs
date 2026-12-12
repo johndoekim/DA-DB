@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
-use dadb_core::{ColumnKind, FilterOp, RowFilter};
+use dadb_core::{ColumnKind, FilterOp, RowFilter, Value};
 use gpui_kit::component::table::TableSelection;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
@@ -14,11 +14,16 @@ use super::{
     export_to, ids, live_cell, press, query_state, row_count, run_sql, scroll_live_to,
     select_shown, settle, shown, wait_notice,
 };
+use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
+use crate::result_filter::{FilterBar, VALUE_LABEL};
+use crate::result_panel::{ClearFilters, ExcludeValue, FilterByValue};
 
 /// 가짜 결과(`fake rows`)의 `id` 열. 값은 행 번호 + 1이다.
 const ID: usize = 0;
 const EMAIL: usize = 3;
+
+const NAME_KO: usize = 1;
 
 /// `id` 열 조건.
 fn id_filter(op: FilterOp, operand: &str) -> RowFilter {
@@ -343,4 +348,323 @@ fn export_closed_filtered_result_writes_visible_rows(cx: &mut TestAppContext) {
         "보이는 행만 쓴다"
     );
     assert_eq!(csv_ids(&path), ids((1..=3).rev()));
+}
+
+/// 보이는 결과 패널의 거르기 줄.
+fn filter_bar(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<FilterBar> {
+    cx.update(|cx| view.read(cx).results(cx).read(cx).filter_bar().cloned())
+        .expect("거르기 줄을 열었다")
+}
+
+/// 거르기 줄에서 열(결과 열 번호, `None`이면 그대로)과 조건을 고르고, 값 칸에 `value`를 넣어 Enter를 누른다.
+/// 값이 없는 조건(`NULL`)은 값 칸을 쓸 수 없어 `더하기`를 누른다.
+fn add_with_bar(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    col: Option<usize>,
+    op: FilterOp,
+    value: &str,
+) {
+    let bar = filter_bar(cx, view);
+    cx.update_window(handle, |_, window, cx| {
+        bar.update(cx, |bar, cx| {
+            if let Some(col) = col {
+                bar.pick_column(col, window, cx);
+            }
+            bar.choose_op(op, window, cx);
+            bar.focus_value(window, cx);
+        });
+        window.render_frame(cx);
+        if op.needs_operand() {
+            window.input(value, cx);
+            window.press("enter", cx);
+        } else {
+            window.render_frame(cx);
+            window.click("filter-add", cx);
+        }
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    cx.run_until_parked();
+}
+
+/// 칩 글자(앞에서부터).
+fn chips(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
+    (0usize..)
+        .map_while(|ix| shown(cx, handle, ("filter-chip-text", ix)))
+        .collect()
+}
+
+/// 값 칸에 포커스가 있는지.
+fn value_focused(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find_by_label(VALUE_LABEL).focused() == Some(true)
+    })
+    .expect("창이 열려 있다")
+}
+
+/// 보이는 표에 포커스를 주고 `action`을 보낸다(우클릭 메뉴 항목과 같은 동작).
+fn dispatch_on_cell(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    row: usize,
+    col: usize,
+    action: Box<dyn gpui_kit::Action>,
+) {
+    select_shown(cx, handle, view, |table, cx| {
+        table.set_selected_cell(row, col, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(action, cx);
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    cx.run_until_parked();
+}
+
+/// 셀을 우클릭해 연 메뉴의 항목 이름(구분선 빼고).
+fn menu_labels(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    cell: &'static str,
+) -> Vec<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(cell, cx);
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let labels = window
+            .within("popup-menu")
+            .find_all_by_role(gpui_kit::Role::MenuItem)
+            .iter()
+            .filter_map(|item| item.label().map(str::to_owned))
+            .collect();
+        window.press("escape", cx);
+        labels
+    })
+    .expect("창이 열려 있다")
+}
+
+#[gpui_kit::test]
+fn ctrl_f_opens_bar_on_selected_column(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+    assert!(exists(cx, handle, "filter-open"));
+    assert!(!exists(cx, handle, "filter-close"));
+    select_shown(cx, handle, &view, |table, cx| {
+        table.set_selected_cell(0, EMAIL, cx);
+    });
+
+    press(cx, handle, "ctrl-f");
+
+    assert!(exists(cx, handle, "filter-add"));
+    assert!(!exists(cx, handle, "filter-open"));
+    let bar = filter_bar(cx, &view);
+    assert_eq!(
+        cx.update(|cx| bar.read(cx).picked(cx)),
+        (Some(EMAIL), FilterOp::Equal)
+    );
+    assert!(value_focused(cx, handle));
+
+    add_with_bar(cx, handle, &view, None, FilterOp::Contains, "USER1");
+
+    assert_eq!(chips(cx, handle), ["email 포함 \"USER1\""]);
+    assert_eq!(visible_rows(cx, &view), 2);
+    assert_eq!(live_cell(cx, &view, 1, ID).as_deref(), Some("10"));
+    assert_eq!(cx.update(|cx| bar.read(cx).value_text(cx)), "");
+}
+
+#[gpui_kit::test]
+fn filter_button_opens_bar_and_chips_come_off(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+
+    click(cx, handle, "filter-open");
+    cx.run_until_parked();
+    // 고른 셀이 없으면 첫 열이다.
+    let bar = filter_bar(cx, &view);
+    assert_eq!(cx.update(|cx| bar.read(cx).picked(cx)).0, Some(ID));
+    add_with_bar(cx, handle, &view, Some(ID), FilterOp::Greater, "3");
+    add_with_bar(cx, handle, &view, Some(ID), FilterOp::LessOrEqual, "8");
+    assert_eq!(chips(cx, handle), ["id > 3", "id ≤ 8"]);
+    assert_eq!(visible_rows(cx, &view), 5);
+
+    click(cx, handle, ("filter-chip-remove", 0usize));
+    cx.run_until_parked();
+    assert_eq!(chips(cx, handle), ["id ≤ 8"]);
+    assert_eq!(visible_rows(cx, &view), 8);
+
+    click(cx, handle, "filter-close");
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "filter-close"));
+    assert!(exists(cx, handle, "filter-open"));
+    assert_eq!(visible_rows(cx, &view), 10);
+}
+
+#[gpui_kit::test]
+fn null_condition_needs_no_value(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake tricky");
+    select_shown(cx, handle, &view, |_, _| {});
+    press(cx, handle, "ctrl-f");
+    let bar = filter_bar(cx, &view);
+
+    cx.update_window(handle, |_, window, cx| {
+        bar.update(cx, |bar, cx| bar.choose_op(FilterOp::IsNull, window, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        bar.update(cx, |bar, cx| bar.focus_value(window, cx));
+        window.render_frame(cx);
+        window.input("abc", cx);
+    })
+    .expect("창이 열려 있다");
+    assert_eq!(
+        cx.update(|cx| bar.read(cx).value_text(cx)),
+        "",
+        "NULL 조건은 값 칸을 쓸 수 없다"
+    );
+
+    // memo(1열)가 NULL인 행은 셋째 행이다.
+    add_with_bar(cx, handle, &view, Some(1), FilterOp::IsNull, "");
+    assert_eq!(chips(cx, handle), ["memo NULL"]);
+    assert_eq!(visible_rows(cx, &view), 1);
+    assert_eq!(live_cell(cx, &view, 0, ID).as_deref(), Some("3"));
+}
+
+#[gpui_kit::test]
+fn number_column_rejects_text(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+    select_shown(cx, handle, &view, |_, _| {});
+    press(cx, handle, "ctrl-f");
+
+    add_with_bar(cx, handle, &view, Some(ID), FilterOp::Greater, "열");
+
+    assert_eq!(
+        shown(cx, handle, "filter-error").as_deref(),
+        Some("수 열은 수로 견준다(예: 10, -2.5)")
+    );
+    assert_eq!(chips(cx, handle), Vec::<String>::new());
+    assert_eq!(visible_rows(cx, &view), 10);
+    // 값을 고치면 알림이 사라진다.
+    let bar = filter_bar(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        bar.update(cx, |bar, cx| bar.focus_value(window, cx));
+        window.render_frame(cx);
+        window.input("1", cx);
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    assert!(!exists(cx, handle, "filter-error"));
+}
+
+#[gpui_kit::test]
+fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 10");
+    assert_eq!(
+        menu_labels(cx, handle, "table-cell-2:0"),
+        [
+            "복사",
+            "머리글과 함께 복사",
+            "CSV로 내보내기…",
+            "이 값으로 거르기",
+            "이 값 빼고"
+        ]
+    );
+
+    dispatch_on_cell(cx, handle, &view, 2, ID, Box::new(FilterByValue));
+    assert_eq!(chips(cx, handle), ["id = 3"]);
+    assert_eq!(visible_rows(cx, &view), 1);
+    assert!(
+        menu_labels(cx, handle, "table-cell-0:0").contains(&"거르기 풀기".to_owned()),
+        "걸렀으면 풀 수 있다"
+    );
+
+    dispatch_on_cell(cx, handle, &view, 0, ID, Box::new(ClearFilters));
+    assert_eq!(chips(cx, handle), Vec::<String>::new());
+    assert_eq!(visible_rows(cx, &view), 10);
+
+    dispatch_on_cell(cx, handle, &view, 2, ID, Box::new(ExcludeValue));
+    assert_eq!(chips(cx, handle), ["id ≠ 3"]);
+    assert_eq!(visible_rows(cx, &view), 9);
+}
+
+#[gpui_kit::test]
+fn menu_on_null_cell_filters_null(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake tricky");
+    // amount(2열)는 둘째 행이 NULL이다.
+    let labels = menu_labels(cx, handle, "table-cell-1:2");
+    assert!(
+        labels.ends_with(&["NULL만".to_owned(), "NULL 빼고".to_owned()]),
+        "{labels:?}"
+    );
+
+    dispatch_on_cell(cx, handle, &view, 1, 2, Box::new(ExcludeValue));
+
+    assert_eq!(chips(cx, handle), ["amount NULL 아님"]);
+    assert_eq!(visible_rows(cx, &view), 2);
+}
+
+#[gpui_kit::test]
+fn chips_keep_column_names_and_follow_tabs(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    super::run_all_statements(cx, handle, &view, "fake rows 3; fake rows 5");
+    filter(cx, handle, &view, vec![id_filter(FilterOp::Greater, "2")]);
+    assert_eq!(chips(cx, handle), ["id > 2"]);
+
+    // 열을 옮겨도 칩은 같은 열 이름이다.
+    cx.update_window(handle, |_, window, cx| {
+        window.drag_to(("col-header", 0usize), ("col-header", 2usize), cx);
+        window.render_frame(cx);
+    })
+    .expect("창이 열려 있다");
+    assert_eq!(chips(cx, handle), ["id > 2"]);
+    assert_eq!(visible_rows(cx, &view), 3);
+
+    // 앞 탭에는 조건이 없다. 돌아오면 다시 보인다.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("result-tabs").click(0usize, cx);
+    })
+    .expect("창이 열려 있다");
+    assert_eq!(chips(cx, handle), Vec::<String>::new());
+    assert!(!exists(cx, handle, "filter-close"));
+    assert_eq!(visible_rows(cx, &view), 3);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("result-tabs").click(1usize, cx);
+    })
+    .expect("창이 열려 있다");
+    assert_eq!(chips(cx, handle), ["id > 2"]);
+}
+
+#[gpui_kit::test]
+fn korean_value_filters(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 100");
+    let expected = (0..100)
+        .filter(|&row| {
+            matches!(
+                fake_chunk(row, 1).row(0).and_then(|values| values.get(NAME_KO)),
+                Some(Value::Text(name)) if name.contains("민준")
+            )
+        })
+        .count();
+    assert!(expected > 0);
+    select_shown(cx, handle, &view, |_, _| {});
+    press(cx, handle, "ctrl-f");
+
+    add_with_bar(cx, handle, &view, Some(NAME_KO), FilterOp::Contains, "민준");
+
+    assert_eq!(chips(cx, handle), ["name_ko 포함 \"민준\""]);
+    assert_eq!(visible_rows(cx, &view), expected);
 }

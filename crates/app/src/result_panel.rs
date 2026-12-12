@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
-    ColumnInfo, ColumnKind, ResultChunk, ResultRows, RowFilter, SortDirection, TextTable,
-    UtcOffsetSource, Value, filter_order, write_field, write_name,
+    ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
+    SortDirection, TextTable, UtcOffsetSource, Value, filter_order, write_field, write_name,
 };
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -22,7 +22,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
 };
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity, EntityId,
@@ -42,6 +42,7 @@ use crate::query_state::{
     earlier_tab_text, export_failed_text, filtered_text, partial_sort_text, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
+use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
@@ -69,6 +70,14 @@ gpui_kit::actions!(
         FirstRow,
         /// 고른 셀(행)을 같은 열의 마지막 행으로 옮긴다. 표 끝이 보이므로 더 받을 행이 있으면 받는다.
         LastRow,
+        /// 거르기 줄을 열고 값 칸으로 간다(#67).
+        OpenFilter,
+        /// 고른 셀의 값과 같은 행만 보인다(NULL이면 NULL인 행).
+        FilterByValue,
+        /// 고른 셀의 값과 다른 행만 보인다(NULL이면 NULL이 아닌 행).
+        ExcludeValue,
+        /// 보이는 탭의 거르기를 모두 푼다.
+        ClearFilters,
     ]
 );
 
@@ -252,14 +261,12 @@ impl ResultTableDelegate {
 
     /// 거르기 조건을 `filters`로 바꾸고 보일 순서를 만들 작업을 돌려준다. 정렬도 거르기도 없으면 받은 순서로
     /// 바로 돌리고 `None`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "3단계 거르기 줄이 쓴다"))]
     pub fn set_filters(&mut self, filters: Arc<[RowFilter]>) -> Option<ViewJob> {
         self.filters = filters;
         self.next_view_job()
     }
 
     /// 건 거르기 조건.
-    #[cfg_attr(not(test), expect(dead_code, reason = "3단계 거르기 줄이 쓴다"))]
     pub fn filters(&self) -> &Arc<[RowFilter]> {
         &self.filters
     }
@@ -440,6 +447,60 @@ impl ResultTableDelegate {
     /// 보이는 `col_ix`열의 열 정보.
     pub fn column_info(&self, col_ix: usize) -> Option<&ColumnInfo> {
         self.rows.columns().get(*self.col_order.get(col_ix)?)
+    }
+
+    /// 거르기 줄의 열 고르기 항목(보이는 열 순서).
+    fn column_items(&self) -> Vec<ColumnItem> {
+        self.col_order
+            .iter()
+            .filter_map(|&col| {
+                let info = self.rows.columns().get(col)?;
+                Some(ColumnItem {
+                    name: info.name.to_string().into(),
+                    choice: ColumnChoice {
+                        col,
+                        kind: info.kind,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// 고른 셀이나 열의 결과 열 번호. 행을 골랐거나 고른 것이 없으면 `None`.
+    fn selected_result_col(&self, selection: TableSelection) -> Option<usize> {
+        match selection {
+            TableSelection::Cell(_, col) | TableSelection::Column(col) => {
+                self.col_order.get(col).copied()
+            }
+            TableSelection::Row(_) | TableSelection::None => None,
+        }
+    }
+
+    /// 보이는 `row`행 `col`열 셀의 값으로 거르는 조건. NULL이면 `NULL`·`NULL 아님`, 아니면 보이는 글자(복사와
+    /// 같은 글자)와 `=`·`≠`. 셀이 없으면 `None`.
+    fn cell_filter(
+        &self,
+        row: usize,
+        col: usize,
+        keep: CellMatch,
+    ) -> Option<Result<RowFilter, FilterError>> {
+        let value = self.value_at(row, col)?;
+        let kind = self.column_info(col)?.kind;
+        let result_col = *self.col_order.get(col)?;
+        let (op, operand) = match (value, keep) {
+            (Value::Null, CellMatch::Same) => (FilterOp::IsNull, String::new()),
+            (Value::Null, CellMatch::Except) => (FilterOp::IsNotNull, String::new()),
+            (value, keep) => {
+                let mut text = String::new();
+                value.write_plain(&mut text, &self.zone);
+                let op = match keep {
+                    CellMatch::Same => FilterOp::Equal,
+                    CellMatch::Except => FilterOp::NotEqual,
+                };
+                (op, text)
+            }
+        };
+        Some(RowFilter::new(result_col, op, &operand, kind))
     }
 
     /// 보이는 `row`행의 받은 행 번호. 보이는 행 수 밖이면 `None`. 정렬한 순서를 만든 뒤에 붙은 행(다시 정렬하는
@@ -822,7 +883,41 @@ pub struct ResultPanel {
     panel_cell: Option<PanelKey>,
     /// 글자를 만드는 중인 열 복사. 버리면 멈춘다(새로 실행할 때).
     copying: Option<Task<()>>,
+    /// 거르기 줄(#67). 처음 열 때 만든다.
+    filter_bar: Option<FilterBarView>,
+    /// 거르기 줄을 열었는지. 보이는 탭에 조건이 있으면 닫혀 있어도 보인다.
+    filter_state: FilterBarState,
+    /// 거르기 줄의 열 고르기를 채운 때의 표. 바뀌면 다시 채운다.
+    filter_columns: Option<ColumnsKey>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 거르기 줄과, 줄이 더하라는 조건을 받는 구독.
+struct FilterBarView {
+    bar: Entity<FilterBar>,
+    _events: Subscription,
+}
+
+/// 거르기 줄을 열었는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterBarState {
+    Closed,
+    Open,
+}
+
+/// 거르기 줄의 열 고르기를 채운 때의 표. 표(탭), 결과, 열 순서 가운데 하나라도 바뀌면 열 목록이 다르다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColumnsKey {
+    table: EntityId,
+    generation: u64,
+    col_moves: u64,
+}
+
+/// 셀 값으로 거를 때 그 값의 행을 남길지 뺄지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellMatch {
+    Same,
+    Except,
 }
 
 /// 표의 처음과 끝.
@@ -978,6 +1073,8 @@ const COPY_KEY: &str = "cmd-c";
 const FIRST_ROW_KEY: &str = "cmd-up";
 #[cfg(target_os = "macos")]
 const LAST_ROW_KEY: &str = "cmd-down";
+#[cfg(target_os = "macos")]
+const FILTER_KEY: &str = "cmd-f";
 #[cfg(not(target_os = "macos"))]
 const RUN_KEY: &str = "ctrl-enter";
 #[cfg(not(target_os = "macos"))]
@@ -986,10 +1083,12 @@ const COPY_KEY: &str = "ctrl-c";
 const FIRST_ROW_KEY: &str = "ctrl-home";
 #[cfg(not(target_os = "macos"))]
 const LAST_ROW_KEY: &str = "ctrl-end";
+#[cfg(not(target_os = "macos"))]
+const FILTER_KEY: &str = "ctrl-f";
 
 /// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다. Alt+↑·Alt+↓는
 /// 값 패널이 열려 있을 때 앞뒤 행으로 옮긴다. Ctrl+Home·Ctrl+End는 같은 열의 첫·마지막 행으로 간다. End·Home은
-/// GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다).
+/// GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다). Ctrl+F는 거르기 줄을 연다.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(RUN_KEY, RunFromResults, Some(KEY_CONTEXT)),
@@ -998,6 +1097,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-down", NextRow, Some(KEY_CONTEXT)),
         KeyBinding::new(FIRST_ROW_KEY, FirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(LAST_ROW_KEY, LastRow, Some(KEY_CONTEXT)),
+        KeyBinding::new(FILTER_KEY, OpenFilter, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -1092,6 +1192,9 @@ impl ResultPanel {
             value_panel: None,
             panel_cell: None,
             copying: None,
+            filter_bar: None,
+            filter_state: FilterBarState::Closed,
+            filter_columns: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1133,12 +1236,37 @@ impl ResultPanel {
     fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.shown_table().read(cx).focus_handle(cx);
         let can_export = self.can_export(cx);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+        // 고른 셀이 NULL인지(셀을 골랐을 때만), 걸렀는지.
+        let (cell_null, filtered) = {
+            let table = self.shown_table().read(cx);
+            let delegate = table.delegate();
+            let cell_null = match table.selection() {
+                TableSelection::Cell(row, col) => delegate
+                    .value_at(row, col)
+                    .map(|value| matches!(value, Value::Null)),
+                TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => None,
+            };
+            (cell_null, !delegate.filters().is_empty())
+        };
+        let (same, except) = if cell_null == Some(true) {
+            ("NULL만", "NULL 빼고")
+        } else {
+            ("이 값으로 거르기", "이 값 빼고")
+        };
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.action_context(focus)
                 .menu("복사", Box::new(CopySelection))
                 .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
                 .when(can_export, |menu| {
                     menu.menu("CSV로 내보내기…", Box::new(ExportCsv))
+                })
+                .when(cell_null.is_some() || filtered, PopupMenu::separator)
+                .when(cell_null.is_some(), |menu| {
+                    menu.menu(same, Box::new(FilterByValue))
+                        .menu(except, Box::new(ExcludeValue))
+                })
+                .when(filtered, |menu| {
+                    menu.menu("거르기 풀기", Box::new(ClearFilters))
                 })
         });
         menu.read(cx).focus_handle(cx).focus(window, cx);
@@ -1862,6 +1990,11 @@ impl ResultPanel {
     }
 
     #[cfg(test)]
+    pub fn filter_bar(&self) -> Option<&Entity<FilterBar>> {
+        self.filter_bar.as_ref().map(|view| &view.bar)
+    }
+
+    #[cfg(test)]
     pub fn value_panel(&self) -> Option<&Entity<ValuePanel>> {
         self.value_panel.as_ref()
     }
@@ -2052,7 +2185,6 @@ impl ResultPanel {
 
     /// 보이는 탭의 거르기 조건을 `filters`로 바꾼다. 보이는 행이 바뀌므로 고른 것을 풀고 맨 위로 스크롤한다.
     /// 맞는 행은 백그라운드에서 찾고, 그동안 탭 안내가 `거르는 중…`을 보인다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "3단계 거르기 줄이 쓴다"))]
     pub fn set_filters(&mut self, filters: Vec<RowFilter>, cx: &mut Context<Self>) {
         self.shown_table().clone().update(cx, |table, cx| {
             table.clear_selection(cx);
@@ -2063,6 +2195,200 @@ impl ResultPanel {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// 거르기 줄을 만든다(처음 한 번). 줄이 더하라는 조건을 보이는 탭에 건다.
+    fn ensure_filter_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FilterBar> {
+        if let Some(view) = &self.filter_bar {
+            return view.bar.clone();
+        }
+        let bar = cx.new(|cx| FilterBar::new(window, cx));
+        let events = cx.subscribe(&bar, |panel, _, event: &FilterBarEvent, cx| match event {
+            FilterBarEvent::Add(filter) => panel.add_filter(filter.clone(), cx),
+        });
+        self.filter_bar = Some(FilterBarView {
+            bar: bar.clone(),
+            _events: events,
+        });
+        bar
+    }
+
+    /// 거르기 줄을 연다.
+    fn show_filter_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FilterBar> {
+        self.filter_state = FilterBarState::Open;
+        cx.notify();
+        self.ensure_filter_bar(window, cx)
+    }
+
+    /// Ctrl+F·`거르기` 단추: 줄을 열고, 고른 셀(열)의 열을 고르고, 값 칸으로 간다.
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.show_filter_bar(window, cx);
+        self.sync_filter_columns(&bar, window, cx);
+        let picked = {
+            let table = self.shown_table().read(cx);
+            table.delegate().selected_result_col(table.selection())
+        };
+        bar.update(cx, |bar, cx| {
+            if let Some(col) = picked {
+                bar.pick_column(col, window, cx);
+            }
+            bar.focus_value(window, cx);
+        });
+    }
+
+    /// 거르기 줄의 열 고르기를 보이는 탭의 열(보이는 순서)로 맞춘다. 표·결과·열 순서가 그대로면 아무것도 하지
+    /// 않는다(그릴 때마다 부른다).
+    fn sync_filter_columns(
+        &mut self,
+        bar: &Entity<FilterBar>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.shown_table();
+        let delegate = shown.read(cx).delegate();
+        let key = ColumnsKey {
+            table: shown.entity_id(),
+            generation: delegate.rows_generation,
+            col_moves: delegate.col_moves,
+        };
+        if self.filter_columns == Some(key) {
+            return;
+        }
+        let items = delegate.column_items();
+        self.filter_columns = Some(key);
+        bar.update(cx, |bar, cx| bar.set_columns(items, window, cx));
+    }
+
+    /// 보이는 탭에 조건을 더한다. 같은 조건이 이미 있으면 그대로다.
+    fn add_filter(&mut self, filter: RowFilter, cx: &mut Context<Self>) {
+        let mut filters = self.shown_table().read(cx).delegate().filters().to_vec();
+        if filters.contains(&filter) {
+            return;
+        }
+        filters.push(filter);
+        self.set_filters(filters, cx);
+    }
+
+    /// 보이는 탭의 `ix`번째 조건을 뺀다.
+    fn remove_filter(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut filters = self.shown_table().read(cx).delegate().filters().to_vec();
+        if ix < filters.len() {
+            filters.remove(ix);
+            self.set_filters(filters, cx);
+        }
+    }
+
+    /// 보이는 탭의 조건을 모두 푼다. 조건이 없으면 그대로다.
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        if !self.shown_table().read(cx).delegate().filters().is_empty() {
+            self.set_filters(Vec::new(), cx);
+        }
+    }
+
+    /// `닫기`: 보이는 탭의 조건을 모두 풀고 줄을 닫는다. 포커스는 표로 돌아간다.
+    fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_state = FilterBarState::Closed;
+        self.clear_filters(cx);
+        let focus = self.shown_table().read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 우클릭 메뉴: 고른 셀의 값으로 거른다. 줄을 열어 칩을 보인다. 조건을 만들 수 없으면 알린다.
+    fn filter_by_cell(&mut self, keep: CellMatch, window: &mut Window, cx: &mut Context<Self>) {
+        let built = {
+            let table = self.shown_table().read(cx);
+            let TableSelection::Cell(row, col) = table.selection() else {
+                return;
+            };
+            table.delegate().cell_filter(row, col, keep)
+        };
+        match built {
+            Some(Ok(filter)) => {
+                self.show_filter_bar(window, cx);
+                self.add_filter(filter, cx);
+            }
+            Some(Err(error)) => {
+                self.notice = Some(error.to_string().into());
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// 거르기 줄과 칩. 줄을 열었거나 보이는 탭에 조건이 있을 때만 그린다(닫혀 있으면 아무것도 만들지 않는다).
+    fn render_filter_row(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let chips: Vec<String> = {
+            let delegate = self.shown_table().read(cx).delegate();
+            let columns = delegate.rows.columns();
+            delegate
+                .filters()
+                .iter()
+                .map(|filter| match columns.get(filter.col()) {
+                    Some(info) => chip_text(&info.name, filter, info.kind),
+                    None => chip_text("", filter, ColumnKind::Other),
+                })
+                .collect()
+        };
+        if self.filter_state == FilterBarState::Closed && chips.is_empty() {
+            return None;
+        }
+        let bar = self.ensure_filter_bar(window, cx);
+        self.sync_filter_columns(&bar, window, cx);
+        Some(
+            h_flex()
+                .id("filter-row")
+                .px_2()
+                .py_1()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .text_sm()
+                .child(bar)
+                .children(chips.into_iter().enumerate().map(|(ix, text)| {
+                    h_flex()
+                        .id(("filter-chip", ix))
+                        .gap_1()
+                        .pl_2()
+                        .items_center()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(Label::new(text).id(("filter-chip-text", ix)))
+                        .child(
+                            Button::new(("filter-chip-remove", ix))
+                                .label("×")
+                                .ghost()
+                                .xsmall()
+                                .tooltip("이 조건을 뺀다")
+                                .on_click(
+                                    cx.listener(move |panel, _, _, cx| panel.remove_filter(ix, cx)),
+                                ),
+                        )
+                }))
+                .child(
+                    Button::new("filter-close")
+                        .label("닫기")
+                        .ghost()
+                        .xsmall()
+                        .tooltip("거르기를 모두 풀고 줄을 닫는다")
+                        .on_click(
+                            cx.listener(|panel, _, window, cx| panel.close_filter(window, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 고른 셀(행)을 같은 열의 첫·마지막 행으로 옮긴다. 고른 것이 없으면 첫 열의 셀을 고른다. 고르면 GPUI Kit이 그
@@ -2125,9 +2451,40 @@ impl ResultPanel {
     }
 }
 
+/// 결과 패널의 동작(단축키, 우클릭 메뉴)을 받는다.
+fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
+    root.on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
+        .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
+        .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
+        .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
+        .on_action(cx.listener(|this, _: &PreviousRow, _, cx| {
+            this.move_row(RowStep::Previous, cx);
+        }))
+        .on_action(cx.listener(|this, _: &NextRow, _, cx| this.move_row(RowStep::Next, cx)))
+        .on_action(cx.listener(|this, _: &FirstRow, _, cx| this.jump_row(Edge::First, cx)))
+        .on_action(cx.listener(|this, _: &LastRow, _, cx| this.jump_row(Edge::Last, cx)))
+        .on_action(cx.listener(|this, _: &OpenFilter, window, cx| this.open_filter(window, cx)))
+        .on_action(cx.listener(|this, _: &FilterByValue, window, cx| {
+            this.filter_by_cell(CellMatch::Same, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ExcludeValue, window, cx| {
+            this.filter_by_cell(CellMatch::Except, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ClearFilters, _, cx| this.clear_filters(cx)))
+}
+
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let value_panel = self.sync_value_panel(window, cx);
+        let filter_row = self.render_filter_row(window, cx);
+        let can_filter = filter_row.is_none()
+            && !self
+                .shown_table()
+                .read(cx)
+                .delegate()
+                .rows
+                .columns()
+                .is_empty();
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
         let status = self.status_text(cx);
         let tab_status = self.tab_status_text(cx);
@@ -2138,19 +2495,7 @@ impl Render for ResultPanel {
             ShownTab::Earlier(ix) => ix,
             ShownTab::Live => self.earlier.len(),
         };
-        v_flex()
-            .size_full()
-            .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
-            .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
-            .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export_csv(cx)))
-            .on_action(cx.listener(|this, _: &PreviousRow, _, cx| {
-                this.move_row(RowStep::Previous, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NextRow, _, cx| this.move_row(RowStep::Next, cx)))
-            .on_action(cx.listener(|this, _: &FirstRow, _, cx| this.jump_row(Edge::First, cx)))
-            .on_action(cx.listener(|this, _: &LastRow, _, cx| this.jump_row(Edge::Last, cx)))
+        with_actions(v_flex().size_full().key_context(KEY_CONTEXT), cx)
             .child(
                 h_flex()
                     .px_2()
@@ -2177,6 +2522,16 @@ impl Render for ResultPanel {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
+                    .when(can_filter, |this| {
+                        this.child(
+                            Button::new("filter-open")
+                                .label("거르기")
+                                .tooltip("받은 행을 조건으로 거른다(Ctrl+F)")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_filter(window, cx)),
+                                ),
+                        )
+                    })
                     .when(can_export, |this| {
                         this.child(
                             Button::new("export-csv")
@@ -2201,6 +2556,7 @@ impl Render for ResultPanel {
                         .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
                 )
             })
+            .children(filter_row)
             .child(self.render_results(value_panel))
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
