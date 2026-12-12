@@ -12,6 +12,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::completion::SqlCompletion;
 use crate::completion_items::{Trigger, highlight_typed};
+use crate::settings::AppSettings;
 
 /// 자동완성 메뉴의 최대 너비. GPUI Kit 기본값(320px)은 긴 이름과 설명 글자(`timestamp with time zone · 테이블
 /// 이름`)를 자른다.
@@ -104,14 +105,17 @@ impl SqlEditor {
         );
         // GPUI Kit은 한글 조합 중에도 열린 메뉴를 닫지 않는다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로,
         // 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다. 조합이 시작되면 닫는다.
-        let composing = cx.observe_in(&state, window, |_, state, window, cx| {
-            state.update(cx, |state, cx| {
+        // 메뉴가 열려 있는지도 공급자에 적는다. 저절로 띄우기를 껐을 때 열린 메뉴만 이어 치는 글자로 채운다(#84).
+        let composing = cx.observe_in(&state, window, |editor, state, window, cx| {
+            let open = state.update(cx, |state, cx| {
                 if state.completion_menu_state().open
                     && state.marked_text_range(window, cx).is_some()
                 {
                     state.dismiss_completion_overlay(cx);
                 }
+                state.completion_menu_state().open
             });
+            editor.completion.note_menu_open(open);
         });
         Self {
             state,
@@ -164,8 +168,8 @@ impl SqlEditor {
         }
     }
 
-    /// Ctrl+Space. 이미 있는 후보가 하나뿐이면 메뉴 없이 바로 넣는다(DBeaver와 같다). 아니면 메뉴를 띄운다.
-    /// 한글을 조합하는 중이면 하지 않는다(GPUI Kit `show_completions`와 같다).
+    /// Ctrl+Space. 이미 있는 후보가 하나뿐이면 메뉴 없이 바로 넣는다(DBeaver와 같다, 설정에서 끌 수 있다 #84).
+    /// 아니면 메뉴를 띄운다. 한글을 조합하는 중이면 하지 않는다(GPUI Kit `show_completions`와 같다).
     fn trigger_completion(
         &mut self,
         _: &TriggerCompletion,
@@ -181,6 +185,7 @@ impl SqlEditor {
                 completion.suggest_now(state.text(), state.cursor(), Trigger::Invoked, cx);
             if let [item] = suggestions.items.as_slice()
                 && suggestions.missing.is_empty()
+                && AppSettings::completion(cx).single_insert
             {
                 state.insert_completion(item, suggestions.typed.clone(), window, cx);
             } else {

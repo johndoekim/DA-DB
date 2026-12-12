@@ -39,11 +39,11 @@
 
 ## 3단계: 설정 파일과 자동완성에 쓰기
 
-- [ ] **1. config**: `crates/config/src/settings.rs`(새). `Settings { completion: CompletionSettings }`, `CompletionSettings { auto_popup, single_insert, keyword_case, table_alias, space_after, functions }`, `read_settings(dir) -> LoadedSettings { settings, writable, problem }`, `write_settings(dir, &Settings)`. 형식 1, 호환 규칙(더 높은 버전·모르는 칸·깨진 파일 → 기본값, 쓰지 않음). 없는 칸은 기본값.
-- [ ] **2. 앱 상태**: `app/src/settings.rs`(새). 전역 `AppSettings`(`Global`): 지금 값, 쓸 수 있는지, 알림. 앱이 뜰 때 `dadb-io`에서 읽어 넣는다.
-- [ ] **3. 자동완성에 쓰기**: `completion.rs`의 `is_completion_trigger`(저절로 띄우기), `sql_editor.rs`(하나면 바로 넣기), `completion_items`에 설정 넘기기(대소문자 모드, 별칭, 공백, 함수·타입).
-- [ ] **4. 테스트**: config 단위 테스트(왕복, 없는 파일, 없는 칸, 더 높은 버전, 모르는 칸, 깨진 파일), 후보 단위 테스트(설정마다), 화면 테스트(설정 파일이 있으면 그대로 동작).
-- [ ] **5. 보고서와 커밋**: `Task #84: 3단계 - 설정 파일과 자동완성에 쓰기`
+- [x] **1. config**: `crates/config/src/settings.rs`(새). `Settings { completion: CompletionSettings }`, `CompletionSettings { auto_popup, single_insert, keyword_case, table_alias, space_after, functions }`, `read_settings(dir) -> LoadedSettings { settings, writable, problem }`, `write_settings(dir, &Settings)`. 형식 1, 호환 규칙(더 높은 버전·모르는 칸·깨진 파일 → 기본값, 쓰지 않음). 없는 칸은 기본값.
+- [x] **2. 앱 상태**: `app/src/settings.rs`(새). 전역 `AppSettings`(`Global`): 지금 값, 쓸 수 있는지, 알림. 앱이 뜰 때 `dadb-io`에서 읽어 넣는다.
+- [x] **3. 자동완성에 쓰기**: `completion.rs`의 `is_completion_trigger`(저절로 띄우기), `sql_editor.rs`(하나면 바로 넣기), `completion_items`에 설정 넘기기(대소문자 모드, 별칭, 공백, 함수·타입).
+- [x] **4. 테스트**: config 단위 테스트(왕복, 없는 파일, 없는 칸, 더 높은 버전, 모르는 칸, 깨진 파일), 후보 단위 테스트(설정마다), 화면 테스트(설정 파일이 있으면 그대로 동작).
+- [x] **5. 보고서와 커밋**: `Task #84: 3단계 - 설정 파일과 자동완성에 쓰기`
 
 ## 4단계: 설정 화면
 

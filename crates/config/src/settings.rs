@@ -1,0 +1,350 @@
+//! 앱 설정 파일(`settings.toml`, #84).
+//!
+//! 묶음마다 표 하나를 둔다(지금은 `[completion]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
+//! 생기기 전의 동작이다.
+//!
+//! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
+//! 파일, 문법이 틀린 파일, 읽지 못한 파일은 기본값으로 쓰고 덮어쓰지 않는다([`LoadedSettings::problem`]). 옛 빌드가
+//! 모르는 칸을 지우며 다시 저장하는 일을 막으려는 것이다.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use dadb_core::KeywordCaseMode;
+use serde::{Deserialize, Serialize};
+
+use crate::workspace::replace_file;
+
+/// 설정 파일 이름(설정 폴더 바로 아래).
+pub const SETTINGS_FILE: &str = "settings.toml";
+/// 이 빌드가 쓰는 설정 파일 형식 버전.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// 앱 설정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Settings {
+    /// 자동완성
+    pub completion: CompletionSettings,
+}
+
+/// 자동완성 설정. 기본값은 설정이 생기기 전의 동작이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "켜고 끄는 설정 항목이다. 파일에도 true·false로 쓴다"
+)]
+pub struct CompletionSettings {
+    /// 글자를 칠 때 메뉴를 저절로 띄운다. 끄면 Ctrl+Space로만 띄운다.
+    pub auto_popup: bool,
+    /// Ctrl+Space에서 후보가 하나면 메뉴 없이 바로 넣는다.
+    pub single_insert: bool,
+    /// 키워드(내장 함수·타입 포함)를 넣을 대소문자
+    pub keyword_case: KeywordCaseMode,
+    /// `FROM`·`JOIN` 관계를 넣을 때 별칭을 붙인다.
+    pub table_alias: bool,
+    /// 넣은 이름·키워드 뒤에 공백을 붙인다(커서 뒤가 공백·닫는 글자가 아닐 때).
+    pub space_after: bool,
+    /// 함수·타입 후보를 낸다. 끄면 함수를 내지 않고 타입 자리는 그 밖 자리로 본다.
+    pub functions: bool,
+}
+
+impl Default for CompletionSettings {
+    fn default() -> Self {
+        Self {
+            auto_popup: true,
+            single_insert: true,
+            keyword_case: KeywordCaseMode::Auto,
+            table_alias: true,
+            space_after: true,
+            functions: true,
+        }
+    }
+}
+
+/// 설정 파일을 쓰지 않는 까닭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsProblem {
+    /// 더 새 버전의 앱이 쓴 파일이다.
+    NewerVersion {
+        /// 파일의 `version`
+        found: i64,
+    },
+    /// 문법이 틀렸거나 모르는 칸·값이 있다.
+    Invalid,
+    /// 파일을 읽지 못했다(권한 등).
+    Unreadable,
+}
+
+/// 읽은 설정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoadedSettings {
+    /// 쓸 설정. 문제가 있으면 기본값이다.
+    pub settings: Settings,
+    /// 파일을 쓰지 않는 까닭. 없으면 이 빌드가 고쳐 써도 된다.
+    pub problem: Option<SettingsProblem>,
+}
+
+impl LoadedSettings {
+    /// 이 빌드가 파일을 고쳐 써도 되는지.
+    #[must_use]
+    pub fn writable(&self) -> bool {
+        self.problem.is_none()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    version: u32,
+    #[serde(default)]
+    completion: CompletionFile,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "파일의 [completion] 표다. 켜고 끄는 항목을 true·false로 쓴다"
+)]
+struct CompletionFile {
+    auto_popup: bool,
+    single_insert: bool,
+    keyword_case: KeywordCaseFile,
+    table_alias: bool,
+    space_after: bool,
+    functions: bool,
+}
+
+impl Default for CompletionFile {
+    fn default() -> Self {
+        CompletionSettings::default().into()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum KeywordCaseFile {
+    Auto,
+    Upper,
+    Lower,
+}
+
+impl From<CompletionSettings> for CompletionFile {
+    fn from(settings: CompletionSettings) -> Self {
+        Self {
+            auto_popup: settings.auto_popup,
+            single_insert: settings.single_insert,
+            keyword_case: match settings.keyword_case {
+                KeywordCaseMode::Auto => KeywordCaseFile::Auto,
+                KeywordCaseMode::Upper => KeywordCaseFile::Upper,
+                KeywordCaseMode::Lower => KeywordCaseFile::Lower,
+            },
+            table_alias: settings.table_alias,
+            space_after: settings.space_after,
+            functions: settings.functions,
+        }
+    }
+}
+
+impl From<CompletionFile> for CompletionSettings {
+    fn from(file: CompletionFile) -> Self {
+        Self {
+            auto_popup: file.auto_popup,
+            single_insert: file.single_insert,
+            keyword_case: match file.keyword_case {
+                KeywordCaseFile::Auto => KeywordCaseMode::Auto,
+                KeywordCaseFile::Upper => KeywordCaseMode::Upper,
+                KeywordCaseFile::Lower => KeywordCaseMode::Lower,
+            },
+            table_alias: file.table_alias,
+            space_after: file.space_after,
+            functions: file.functions,
+        }
+    }
+}
+
+/// 설정 파일 글을 읽는다. 버전을 먼저 본다. 더 높은 버전은 모르는 칸이 있어도 그 까닭으로 알린다.
+fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
+    let table: toml::Table = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
+    match table.get("version") {
+        Some(toml::Value::Integer(found)) if *found > i64::from(SETTINGS_VERSION) => {
+            return Err(SettingsProblem::NewerVersion { found: *found });
+        }
+        Some(toml::Value::Integer(found)) if *found >= 1 => {}
+        _ => return Err(SettingsProblem::Invalid),
+    }
+    let file: SettingsFile = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
+    Ok(Settings {
+        completion: file.completion.into(),
+    })
+}
+
+/// `config_dir`의 설정 파일을 읽는다. 없으면 기본값이다(고쳐 써도 된다).
+#[must_use]
+pub fn read_settings(config_dir: &Path) -> LoadedSettings {
+    let text = match fs::read_to_string(config_dir.join(SETTINGS_FILE)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LoadedSettings::default(),
+        Err(_) => {
+            return LoadedSettings {
+                settings: Settings::default(),
+                problem: Some(SettingsProblem::Unreadable),
+            };
+        }
+    };
+    match parse_settings(&text) {
+        Ok(settings) => LoadedSettings {
+            settings,
+            problem: None,
+        },
+        Err(problem) => LoadedSettings {
+            settings: Settings::default(),
+            problem: Some(problem),
+        },
+    }
+}
+
+/// `config_dir`에 설정 파일을 쓴다(임시 파일에 쓰고 이름 바꾸기). 모든 칸을 쓴다.
+///
+/// # Errors
+///
+/// 폴더를 만들거나 파일을 쓰지 못하면 그 에러.
+pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> {
+    fs::create_dir_all(config_dir)?;
+    let text = toml::to_string(&SettingsFile {
+        version: SETTINGS_VERSION,
+        completion: settings.completion.into(),
+    })
+    .map_err(io::Error::other)?;
+    replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use dadb_core::KeywordCaseMode;
+
+    use super::{
+        CompletionSettings, LoadedSettings, SETTINGS_FILE, Settings, SettingsProblem,
+        read_settings, write_settings,
+    };
+
+    fn changed() -> Settings {
+        Settings {
+            completion: CompletionSettings {
+                auto_popup: false,
+                single_insert: false,
+                keyword_case: KeywordCaseMode::Lower,
+                table_alias: false,
+                space_after: false,
+                functions: false,
+            },
+        }
+    }
+
+    #[test]
+    fn missing_file_gives_writable_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = read_settings(dir.path());
+        assert_eq!(loaded, LoadedSettings::default());
+        assert!(loaded.writable());
+        let defaults = loaded.settings.completion;
+        assert!(defaults.auto_popup && defaults.single_insert);
+        assert!(defaults.table_alias && defaults.space_after && defaults.functions);
+        assert_eq!(defaults.keyword_case, KeywordCaseMode::Auto);
+    }
+
+    #[test]
+    fn written_settings_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        write_settings(dir.path(), &changed()).unwrap();
+        let loaded = read_settings(dir.path());
+        assert_eq!(loaded.settings, changed());
+        assert!(loaded.writable());
+        let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(text.starts_with("version = 1\n"), "{text}");
+        assert!(text.contains("keyword_case = \"lower\""), "{text}");
+
+        write_settings(dir.path(), &Settings::default()).unwrap();
+        assert_eq!(read_settings(dir.path()).settings, Settings::default());
+    }
+
+    /// 없는 칸과 없는 표는 기본값이다.
+    #[test]
+    fn missing_fields_take_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(&path, "version = 1\n").unwrap();
+        assert_eq!(read_settings(dir.path()), LoadedSettings::default());
+
+        fs::write(
+            &path,
+            "version = 1\n[completion]\nauto_popup = false\nkeyword_case = \"upper\"\n",
+        )
+        .unwrap();
+        let loaded = read_settings(dir.path());
+        assert!(loaded.writable());
+        assert_eq!(
+            loaded.settings.completion,
+            CompletionSettings {
+                auto_popup: false,
+                keyword_case: KeywordCaseMode::Upper,
+                ..CompletionSettings::default()
+            }
+        );
+    }
+
+    /// 더 높은 버전, 모르는 칸·값, 틀린 문법, 버전 없음은 기본값으로 쓰고 덮어쓰지 않는다.
+    #[test]
+    fn unknown_files_are_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let cases = [
+            (
+                "version = 2\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 2 },
+            ),
+            (
+                "version = 1\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 1\n[theme]\ndark = true\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 1\n[completion]\nkeyword_case = \"title\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 1\n[completion]\nauto_popup = \"no\"\n",
+                SettingsProblem::Invalid,
+            ),
+            ("version = 1\n[completion\n", SettingsProblem::Invalid),
+            (
+                "[completion]\nauto_popup = false\n",
+                SettingsProblem::Invalid,
+            ),
+            ("version = 0\n", SettingsProblem::Invalid),
+        ];
+        for (text, problem) in cases {
+            fs::write(&path, text).unwrap();
+            let loaded = read_settings(dir.path());
+            assert_eq!(loaded.problem, Some(problem), "{text}");
+            assert!(!loaded.writable(), "{text}");
+            assert_eq!(loaded.settings, Settings::default(), "{text}");
+        }
+    }
+
+    /// 읽지 못한 파일(여기서는 같은 이름의 폴더)도 기본값으로 쓰고 덮어쓰지 않는다.
+    #[test]
+    fn unreadable_file_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(SETTINGS_FILE)).unwrap();
+        let loaded = read_settings(dir.path());
+        assert_eq!(loaded.problem, Some(SettingsProblem::Unreadable));
+        assert_eq!(loaded.settings, Settings::default());
+    }
+}

@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use dadb_config::CompletionSettings;
 use dadb_core::{
     CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, FunctionKind,
     KeywordCase, ObjectDetail, ObjectGroup, Place, RelationKind, RelationPlace, RelationRef,
@@ -107,7 +108,7 @@ enum Kind<'a> {
 ///
 /// `names`가 없으면(연결이 없거나 트리 연결을 쓸 수 없음) 키워드와 내장 함수만 낸다. 있으면 관계 자리와 `이름.`
 /// 뒤에서는 이름만, 그 밖에서는 키워드, 내장 함수, 문장의 관계에 딸린 이름, 사용자 함수를 낸다. 타입 자리에서는
-/// 내장 타입만 낸다.
+/// 내장 타입만 낸다. 설정은 기본값이다.
 #[cfg(test)]
 pub fn suggest(
     text: &Rope,
@@ -122,17 +123,20 @@ pub fn suggest(
         trigger,
         names,
         &mut StatementIndex::new(dialect),
+        CompletionSettings::default(),
     )
 }
 
 /// 커서 자리의 후보. 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
-/// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다.
+/// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다. `settings`는 자동완성 설정이다
+/// (#84). 저절로 띄우기와 하나면 바로 넣기는 부르는 쪽이 쓴다.
 pub fn suggest_in(
     text: &Rope,
     cursor: usize,
     trigger: Trigger,
     names: Option<&CatalogTree>,
     index: &mut StatementIndex,
+    settings: CompletionSettings,
 ) -> Suggestions {
     let dialect = index.dialect();
     let statement = index.statement_at(text.len(), cursor, |range| rope_text(text, range));
@@ -140,7 +144,11 @@ pub fn suggest_in(
     let base = statement.range.start;
     let sql = statement.text;
     let local = cursor.saturating_sub(base).min(sql.len());
-    let site = completion_site(&sql, local, dialect);
+    let mut site = completion_site(&sql, local, dialect);
+    // 함수·타입 후보를 끄면 타입 자리는 그 밖 자리로 본다(#84).
+    if !settings.functions && site.place == Place::Type {
+        site.place = Place::General;
+    }
     let typed = site.typed.start + base..site.typed.end + base;
     let member = matches!(site.place, Place::Member { .. });
     // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
@@ -154,11 +162,21 @@ pub fn suggest_in(
         };
     }
     if matches!(site.place, Place::Star { .. }) {
-        return star_suggestions(text, &sql, base, local, trigger, &site, names, dialect);
+        return star_suggestions(
+            text,
+            &sql,
+            base,
+            local,
+            trigger,
+            &site,
+            names,
+            dialect,
+            settings.space_after,
+        );
     }
 
     let mut missing = Vec::new();
-    let mut candidates = candidates_at(&site, names, dialect, &mut missing);
+    let mut candidates = candidates_at(&site, names, dialect, settings, &mut missing);
     let word = &sql[site.typed.clone()];
     rank_candidates(
         &mut candidates,
@@ -184,9 +202,15 @@ pub fn suggest_in(
         end: text.offset_to_position(cursor),
     };
     let rest = &sql[local..];
-    let after = After {
-        space: if needs_space_after(rest) { " " } else { "" },
+    let style = Style {
+        space: if settings.space_after && needs_space_after(rest) {
+            " "
+        } else {
+            ""
+        },
         paren: if needs_paren_after(rest) { "(" } else { "" },
+        keyword_case: settings.keyword_case.resolve(site.keyword_case),
+        table_alias: settings.table_alias,
     };
     let taken: Vec<&str> = site
         .relations
@@ -202,8 +226,7 @@ pub fn suggest_in(
     let items = candidates
         .iter()
         .map(|candidate| {
-            let (label, detail, insert) =
-                describe(candidate, &taken, after, site.keyword_case, dialect);
+            let (label, detail, insert) = describe(candidate, &taken, style, dialect);
             CompletionItem {
                 label,
                 detail: Some(detail),
@@ -223,10 +246,12 @@ pub fn suggest_in(
 }
 
 /// 거르기 전의 후보. 타입 자리는 내장 타입만, 식 자리는 이름·키워드·내장 함수, 그 밖은 자리에 맞는 이름과 키워드다.
+/// 함수·타입 후보를 끄면(`settings.functions`) 내장·사용자 함수를 내지 않는다.
 fn candidates_at<'a>(
     site: &'a CompletionSite,
     names: Option<&'a CatalogTree>,
     dialect: SqlDialect,
+    settings: CompletionSettings,
     missing: &mut Vec<Parent>,
 ) -> Vec<Candidate<'a>> {
     let mut candidates = match (&site.place, names) {
@@ -237,7 +262,7 @@ fn candidates_at<'a>(
                 kind: Kind::Type,
             })
             .collect(),
-        (_, Some(tree)) => names_at(site, tree, dialect, missing),
+        (_, Some(tree)) => names_at(site, tree, dialect, settings.functions, missing),
         (_, None) => Vec::new(),
     };
     let wants_keywords = match site.place {
@@ -256,7 +281,7 @@ fn candidates_at<'a>(
         );
     }
     // 키워드 뒤에 둔다. 같은 이름(`LEFT`, `REPLACE`)이면 줄 세운 뒤에도 키워드가 앞이다.
-    if site.place == Place::General {
+    if settings.functions && site.place == Place::General {
         candidates.extend(builtin_functions(dialect).iter().map(|function| Candidate {
             name: function.name,
             kind: Kind::Function(function.kind),
@@ -279,13 +304,17 @@ fn group(candidate: &Candidate<'_>) -> CandidateGroup {
     }
 }
 
-/// 넣은 이름 뒤에 붙일 글자.
+/// 넣을 글자의 모양. 자리와 설정에서 정한다.
 #[derive(Debug, Clone, Copy)]
-struct After {
-    /// 이름·키워드 뒤의 공백([`needs_space_after`])
+struct Style {
+    /// 이름·키워드 뒤의 공백([`needs_space_after`]). 설정에서 끄면 빈 글자다.
     space: &'static str,
     /// 함수 이름 뒤의 여는 괄호([`needs_paren_after`])
     paren: &'static str,
+    /// 키워드와 내장 함수·타입의 대소문자. 설정의 모드를 자리의 규칙에 맞춘 값이다.
+    keyword_case: KeywordCase,
+    /// `FROM`·`JOIN` 관계에 별칭을 붙일지
+    table_alias: bool,
 }
 
 fn function_kind_text(kind: FunctionKind) -> &'static str {
@@ -309,11 +338,15 @@ fn user_function_detail(arguments: &str, overloads: usize) -> String {
 fn describe(
     candidate: &Candidate<'_>,
     taken: &[&str],
-    after: After,
-    keyword_case: KeywordCase,
+    style: Style,
     dialect: SqlDialect,
 ) -> (String, String, String) {
-    let After { space, paren } = after;
+    let Style {
+        space,
+        paren,
+        keyword_case,
+        table_alias,
+    } = style;
     let name = candidate.name;
     let quoted = || quote_identifier(name, dialect);
     let label = || display_label(name, LABEL_CHARS);
@@ -352,7 +385,7 @@ fn describe(
         ),
         Kind::Schema => (label(), SCHEMA_DETAIL.to_owned(), format!("{}.", quoted())),
         Kind::Relation { kind, alias } => {
-            let insert = if *alias {
+            let insert = if *alias && table_alias {
                 format!(
                     "{} {}{space}",
                     quoted(),
@@ -391,11 +424,13 @@ fn describe(
     }
 }
 
-/// 커서 자리의 이름 후보. 아직 불러오지 않은 자리는 `missing`에 넣는다.
+/// 커서 자리의 이름 후보. 아직 불러오지 않은 자리는 `missing`에 넣는다. `functions`가 거짓이면 사용자 함수를 내지
+/// 않는다.
 fn names_at<'a>(
     site: &'a CompletionSite,
     tree: &'a CatalogTree,
     dialect: SqlDialect,
+    functions: bool,
     missing: &mut Vec<Parent>,
 ) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
@@ -424,10 +459,12 @@ fn names_at<'a>(
         Place::Member {
             path,
             relation: None,
-        } => member_names(site, tree, path, dialect, missing, &mut out),
+        } => member_names(site, tree, path, dialect, functions, missing, &mut out),
         Place::General => {
             statement_names(site, tree, dialect, missing, &mut out);
-            search_path_functions(tree, missing, &mut out);
+            if functions {
+                search_path_functions(tree, missing, &mut out);
+            }
         }
         Place::RelationAlias | Place::ColumnAlias => {
             statement_names(site, tree, dialect, missing, &mut out);
@@ -792,6 +829,7 @@ fn member_names<'a>(
     tree: &'a CatalogTree,
     path: &[Box<str>],
     dialect: SqlDialect,
+    functions: bool,
     missing: &mut Vec<Parent>,
     out: &mut Vec<Candidate<'a>>,
 ) {
@@ -817,7 +855,9 @@ fn member_names<'a>(
                 return;
             }
             schema_relations(tree, name, false, dialect, missing, out);
-            schema_functions(tree, name, dialect, missing, out);
+            if functions {
+                schema_functions(tree, name, dialect, missing, out);
+            }
         }
         [schema, relation] => {
             if let Some(id) = find_relation(tree, Some(schema), relation, dialect, missing) {
@@ -924,6 +964,7 @@ fn star_suggestions(
     site: &CompletionSite,
     names: Option<&CatalogTree>,
     dialect: SqlDialect,
+    space_after: bool,
 ) -> Suggestions {
     let typed = site.typed.start + base..site.typed.end + base;
     let none = |missing| Suggestions {
@@ -1003,7 +1044,7 @@ fn star_suggestions(
     if !missing.is_empty() || columns.is_empty() {
         return none(missing);
     }
-    let space = if needs_space_after(&sql[local..]) {
+    let space = if space_after && needs_space_after(&sql[local..]) {
         " "
     } else {
         ""
@@ -1764,8 +1805,14 @@ mod tests {
                 cursor += 1;
                 let start = std::time::Instant::now();
                 index.keep_prefix(crate::completion::same_prefix(&old, &rope));
-                let found =
-                    super::suggest_in(&rope, cursor, Trigger::Typed, Some(&tree), &mut index);
+                let found = super::suggest_in(
+                    &rope,
+                    cursor,
+                    Trigger::Typed,
+                    Some(&tree),
+                    &mut index,
+                    dadb_config::CompletionSettings::default(),
+                );
                 times.push(start.elapsed());
                 drop(found);
                 old = rope.clone();
@@ -2032,5 +2079,177 @@ mod tests {
             [] as [Parent; 0],
             "관계 자리는 함수를 원하지 않는다"
         );
+    }
+
+    // ---- 자동완성 설정(#84)
+
+    use dadb_config::CompletionSettings;
+    use dadb_core::{KeywordCaseMode, StatementIndex};
+
+    use super::suggest_in;
+
+    /// `|` 자리를 커서로, 설정 `settings`로 후보를 만든다. `tree`가 없으면 키워드와 내장 함수·타입만 낸다.
+    fn with_settings(
+        tree: Option<&CatalogTree>,
+        marked: &str,
+        trigger: Trigger,
+        settings: CompletionSettings,
+    ) -> Suggestions {
+        let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+        let text = marked.replacen('|', "", 1);
+        suggest_in(
+            &Rope::from(text.as_str()),
+            cursor,
+            trigger,
+            tree,
+            &mut StatementIndex::new(SqlDialect::Postgres),
+            settings,
+        )
+    }
+
+    fn details(found: &Suggestions) -> Vec<&str> {
+        found
+            .items
+            .iter()
+            .filter_map(|item| item.detail.as_deref())
+            .collect()
+    }
+
+    /// 키워드 대소문자 설정이 대문자·소문자면 앞 글자와 상관없이 그 대소문자로 넣는다. 내장 함수·타입도 같다.
+    #[test]
+    fn keyword_case_setting() {
+        let upper = CompletionSettings {
+            keyword_case: KeywordCaseMode::Upper,
+            ..CompletionSettings::default()
+        };
+        let lower = CompletionSettings {
+            keyword_case: KeywordCaseMode::Lower,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(None, "sel|", Trigger::Typed, upper);
+        assert_eq!(rows(&found, "SELECT"), [("키워드", "SELECT ")]);
+        let found = with_settings(None, "SEL|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "select"), [("키워드", "select ")]);
+        let found = with_settings(None, "SELECT coun|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "count"), [("집계 함수", "count(")]);
+        let found = with_settings(None, "select 1::inte|", Trigger::Typed, upper);
+        assert_eq!(rows(&found, "INTEGER"), [("타입", "INTEGER ")]);
+        let found = with_settings(None, "SELECT 1::INTE|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "integer"), [("타입", "integer ")]);
+    }
+
+    /// 별칭 붙이기를 끄면 관계 이름만 넣는다.
+    #[test]
+    fn table_alias_setting() {
+        let off = CompletionSettings {
+            table_alias: false,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(Some(&fixture()), "SELECT * FROM o|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+        let found = with_settings(
+            Some(&fixture()),
+            "SELECT * FROM public.o|",
+            Trigger::Typed,
+            off,
+        );
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    /// 공백 붙이기를 끄면 이름·키워드·타입·`*` 펼치기 뒤에 공백을 붙이지 않는다. 함수의 여는 괄호와 스키마 뒤의
+    /// `.`은 그대로다.
+    #[test]
+    fn space_after_setting() {
+        let off = CompletionSettings {
+            space_after: false,
+            ..CompletionSettings::default()
+        };
+        let tree = fixture();
+        let found = with_settings(Some(&tree), "SELECT * FROM o|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders o")]);
+        let found = with_settings(None, "sel|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "select"), [("키워드", "select")]);
+        let found = with_settings(None, "select coun|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "count"), [("집계 함수", "count(")]);
+        let found = with_settings(None, "select 1::inte|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "integer"), [("타입", "integer")]);
+        let found = with_settings(Some(&tree), "SELECT * FROM pub|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "public"), [("스키마", "public.")]);
+        let found = with_settings(Some(&tree), "SELECT *| FROM users", Trigger::Invoked, off);
+        assert_eq!(edit(&found.items[0]).2, "id, email, note");
+        let found = with_settings(
+            Some(&tree),
+            "SELECT * FROM users u WHERE u.em|",
+            Trigger::Typed,
+            off,
+        );
+        assert_eq!(rows(&found, "email"), [("text · users", "email")]);
+    }
+
+    /// 함수·타입 후보를 끄면 내장·사용자 함수를 내지 않고 함수 폴더도 원하지 않는다. 타입 자리는 그 밖 자리처럼
+    /// 키워드를 낸다.
+    #[test]
+    fn functions_setting_off() {
+        let off = CompletionSettings {
+            functions: false,
+            ..CompletionSettings::default()
+        };
+        let function_kinds = ["함수", "집계 함수", "창 함수", "타입"];
+        let found = with_settings(None, "select coun|", Trigger::Typed, off);
+        assert!(
+            details(&found)
+                .iter()
+                .all(|detail| !function_kinds.contains(detail)),
+            "{:?}",
+            details(&found)
+        );
+
+        let tree = function_tree();
+        let found = with_settings(Some(&tree), "SELECT fn|", Trigger::Typed, off);
+        assert!(!labels(&found).contains(&"fn_total"));
+        let found = with_settings(Some(&tree), "SELECT other.fn|", Trigger::Typed, off);
+        assert!(!labels(&found).contains(&"fn_other"));
+
+        let mut unloaded = self::tree(&["public"], &["public"]);
+        unloaded.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[],
+        }));
+        load_relations(&mut unloaded, "public", &[("orders", RelationKind::Table)]);
+        let found = with_settings(Some(&unloaded), "SELECT fn|", Trigger::Typed, off);
+        assert_eq!(found.missing, [] as [Parent; 0]);
+
+        // 친 단어와 똑같은 키워드(`IN`)가 있어 Ctrl+Space로 띄운다.
+        for marked in ["SELECT 1::in|", "CREATE TABLE t (id in|"] {
+            let found = with_settings(None, marked, Trigger::Invoked, off);
+            assert!(
+                details(&found).iter().all(|detail| *detail == "키워드"),
+                "{marked}: {:?}",
+                details(&found)
+            );
+            assert_ne!(found.items, [] as [CompletionItem; 0], "{marked}");
+        }
+    }
+
+    /// 기본 설정은 설정이 생기기 전의 동작이다.
+    #[test]
+    fn default_settings_keep_behavior() {
+        let tree = fixture();
+        for marked in [
+            "SELECT * FROM o|",
+            "select coun|",
+            "SELECT * FROM users u WHERE u.em|",
+            "sel|",
+            "select 1::inte|",
+        ] {
+            let before = named(&tree, marked, Trigger::Typed);
+            let after = with_settings(
+                Some(&tree),
+                marked,
+                Trigger::Typed,
+                CompletionSettings::default(),
+            );
+            assert_eq!(before.items, after.items, "{marked}");
+        }
     }
 }

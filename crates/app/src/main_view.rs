@@ -72,6 +72,7 @@ use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
     SetModeError,
 };
+use crate::settings::{SettingsStore, load_settings};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
@@ -358,6 +359,10 @@ impl MainView {
             .clone()
             .zip(storage.config_dir.clone())
             .map(|(io, dir)| HistoryWriter::new(io, dir));
+        let settings_store = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .map(|(io, dir)| SettingsStore::new(dir, io));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
@@ -369,6 +374,8 @@ impl MainView {
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
         let files = IoWorker::start_named(FILES_THREAD).ok();
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
+        // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
+        load_settings(settings_store.as_ref(), cx).detach();
         let (title, watchers) = Self::watch_window(&workspace, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
@@ -3234,6 +3241,7 @@ mod tests {
     mod pinned;
     mod range;
     mod server_sort;
+    mod settings;
     mod ssh;
     mod ssh_form;
     mod switch;
