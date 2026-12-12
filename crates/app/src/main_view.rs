@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, SecretKind,
-    connection_label,
+    Settings, connection_label,
 };
 use dadb_core::{
     AccessMode, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError,
@@ -72,6 +72,10 @@ use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
     SetModeError,
 };
+use crate::settings::{
+    AppSettings, Saved, SettingsFile, SettingsStore, load_settings, save_settings,
+};
+use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
@@ -109,6 +113,8 @@ gpui_kit::actions!(
         OpenHistory,
         /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
         RunScript,
+        /// 설정 창을 연다(#84).
+        OpenSettings,
         /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
         ToggleValuePanel,
         /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
@@ -144,8 +150,14 @@ const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
 #[cfg(not(target_os = "macos"))]
 const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
 
+/// 설정 창 단축키와 그 화면 문구(#84). 다른 편집기와 같은 키다.
+#[cfg(target_os = "macos")]
+const SETTINGS_KEY: (&str, &str) = ("cmd-,", "Cmd+,");
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
+
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
-/// 값 패널(F7, 레코드 보기 Shift+F7).
+/// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
@@ -166,6 +178,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
+        KeyBinding::new(SETTINGS_KEY.0, OpenSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
         KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
@@ -340,6 +353,10 @@ pub struct MainView {
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
     object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
+    /// 설정 파일을 읽고 쓸 곳(#84). 설정 폴더나 파일 스레드가 없으면 `None`이고, 설정은 이 실행에만 쓴다.
+    settings_store: Option<SettingsStore>,
+    /// 떠 있는 설정 창. 창을 닫으면 버려진다.
+    settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -358,6 +375,10 @@ impl MainView {
             .clone()
             .zip(storage.config_dir.clone())
             .map(|(io, dir)| HistoryWriter::new(io, dir));
+        let settings_store = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .map(|(io, dir)| SettingsStore::new(dir, io));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
@@ -369,6 +390,8 @@ impl MainView {
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
         let files = IoWorker::start_named(FILES_THREAD).ok();
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
+        // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
+        load_settings(settings_store.as_ref(), cx).detach();
         let (title, watchers) = Self::watch_window(&workspace, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
@@ -438,6 +461,8 @@ impl MainView {
             history_writer,
             history_view: None,
             object_panel: None,
+            settings_store,
+            settings_form: None,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -2180,6 +2205,55 @@ impl MainView {
         });
     }
 
+    /// 설정 창을 연다(#84). 다른 대화상자가 떠 있으면 열지 않는다. 창은 지금 설정과 파일 상태로 연다.
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        // 닫힌 뒤 포커스가 에디터로 돌아가게 한다(기록 창과 같다).
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        let current = AppSettings::get(cx);
+        let form = cx.new(|cx| SettingsForm::new(current.settings, current.file, window, cx));
+        self.settings_form = Some(form.downgrade());
+        let main = cx.entity().downgrade();
+        let on_save: OnSave = Rc::new(move |settings, window, cx| {
+            main.update(cx, |main, cx| main.save_settings(settings, window, cx))
+                .ok();
+        });
+        open_settings_dialog(window, cx, &form, on_save);
+    }
+
+    /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
+    /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
+    /// 안내를 보이고 열어 둔다.
+    fn save_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let saving = save_settings(self.settings_store.as_ref(), settings, cx);
+        let form = self.settings_form.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let saved = saving.await;
+            cx.update(|window, cx| {
+                // 그사이 창을 닫았으면(Esc) 할 일이 없다. 설정은 이미 썼다.
+                let Some(form) = form.and_then(|form| form.upgrade()) else {
+                    return;
+                };
+                match saved {
+                    Saved::Failed(reason) => {
+                        form.update(cx, |form, cx| form.save_failed(&reason, cx));
+                    }
+                    Saved::Kept(problem) if form.read(cx).file() != SettingsFile::Kept(problem) => {
+                        form.update(cx, |form, cx| form.save_kept(problem, cx));
+                    }
+                    Saved::Written | Saved::Kept(_) | Saved::Unavailable => {
+                        window.close_dialog(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 기록 창이 넘긴 일을 한다.
     fn on_history_event(
         &mut self,
@@ -2661,6 +2735,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::commit_transaction))
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::run_script))
             .on_action(|_: &ToggleValuePanel, _, cx| ValuePanelState::toggle(PanelTab::Value, cx))
             .on_action(|_: &ToggleRecordView, _, cx| ValuePanelState::toggle(PanelTab::Record, cx))
@@ -2967,6 +3042,14 @@ impl MainView {
                         view.save_sql_as(&SaveSqlAs, window, cx);
                     })),
             )
+            .child(
+                Button::new("settings-open")
+                    .label("설정")
+                    .tooltip(format!("설정({})", SETTINGS_KEY.1))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_settings(&OpenSettings, window, cx);
+                    })),
+            )
     }
 }
 
@@ -3234,6 +3317,7 @@ mod tests {
     mod pinned;
     mod range;
     mod server_sort;
+    mod settings;
     mod ssh;
     mod ssh_form;
     mod switch;
@@ -8825,7 +8909,10 @@ mod tests {
         settle(cx, |_| calls(&state, "relations:public") == 1);
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
         assert_eq!(calls(&state, "relations:public"), 1);
@@ -8842,7 +8929,10 @@ mod tests {
         type_keys(cx, handle, "e");
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         let_settle(cx);
         // 트리가 펼친 자리는 자동완성이 관심을 거둬도 계속 불러온다(취소되지 않고 불러오는 중이다). 늦게 끝나는

@@ -3,8 +3,10 @@
 //! 후보는 [`suggest_in`]가 만든다. 이름은 지금 연결의 스키마 트리 저장소에서 읽고, 아직 불러오지 않은 자리는 같은
 //! 저장소의 불러오기로 요청한다(관심은 자동완성 몫으로 센다). 메뉴는 불러오기를 기다리지 않는다. 지금 있는
 //! 후보로 바로 보이고, 기다리던 자리가 오면 글과 커서가 그대로일 때 다시 채운다([`SqlCompletion::refill`]).
+//!
+//! 자동완성 설정(#84)은 쓸 때마다 전역 설정([`AppSettings`])에서 읽는다. 바꾸면 열린 모든 에디터에 바로 쓰인다.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use dadb_core::{SqlDialect, StatementIndex};
@@ -15,6 +17,7 @@ use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_tree::{LoadState, Parent};
 use crate::completion_items::{Suggestions, Trigger, suggest_in};
+use crate::settings::AppSettings;
 
 /// 닫혀 있던 메뉴를 늦게 온 이름으로 여는 한도. 그보다 늦으면 열지 않는다. 사용자가 그사이 줄을 바꾸려고 친
 /// Enter를 늦게 뜬 메뉴가 가로채지 않게 하려는 것이다. 이미 열린 메뉴는 늦어도 채운다.
@@ -24,6 +27,13 @@ pub const LATE_OPEN_LIMIT: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub struct SqlCompletion {
     state: RefCell<CompletionState>,
+    /// 에디터의 자동완성 메뉴가 열려 있는지(에디터를 지켜보는 쪽이 적는다). 저절로 띄우기를 껐을 때 Ctrl+Space로
+    /// 연 메뉴를 이어 치는 글자로 채우려고 본다. [`CompletionProvider::is_completion_trigger`]를 부를 때는 에디터를
+    /// 빌려 쓰는 중이라 읽을 수 없다.
+    menu_open: Cell<bool>,
+    /// 글자에 메뉴를 요청했고 아직 에디터가 바뀐 것을 적지 않았다. GPUI Kit은 요청한 메뉴를 따로 띄운 작업에서 열고,
+    /// 다음 편집은 그 작업을 버린다. 그사이 적는 "닫힘"으로 다음 글자가 메뉴를 놓치지 않게 한다.
+    requested: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -65,6 +75,14 @@ impl SqlCompletion {
         if let (Some(old), Some(pending)) = (old, pending) {
             withdraw(&old, &pending.waiting, cx);
         }
+    }
+
+    /// 에디터의 자동완성 메뉴가 열렸는지 닫혔는지 적는다. 에디터가 바뀔 때마다 부른다. 방금 글자로 메뉴를 요청했으면
+    /// 아직 열리지 않았어도 열린 것으로 둔다(요청한 메뉴가 열리기 전에 친 다음 글자도 메뉴를 이어 간다). 후보가 없어
+    /// 열지 않았거나 Esc로 닫으면 다음에 적을 때 닫힌다.
+    pub fn note_menu_open(&self, open: bool) {
+        let requested = self.requested.take();
+        self.menu_open.set(open || requested);
     }
 
     /// 지금 있는 후보. 불러오기를 요청하지 않는다(Ctrl+Space에서 후보가 하나인지 볼 때 쓴다).
@@ -242,7 +260,8 @@ impl SqlCompletion {
             }
             _ => StatementIndex::new(dialect),
         };
-        let found = suggest_in(text, cursor, trigger, names, &mut index);
+        let settings = AppSettings::completion(cx);
+        let found = suggest_in(text, cursor, trigger, names, &mut index, settings);
         self.state.borrow_mut().index = Some((text.clone(), index));
         found
     }
@@ -270,12 +289,19 @@ impl CompletionProvider for SqlCompletion {
     /// 영문 글자, 숫자, `_`, `.`을 하나 칠 때만 띄운다. 한글은 띄우지 않는다. 한국어 IME는 조합을 확정하면서 Enter도
     /// 넘기는데, 그때 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다(Task #25 수행계획서 3.6절). 숫자는 단어를
     /// 이어 칠 때(`c01`) 메뉴를 이어 가려고 받고, 숫자로 시작하는 단어는 [`suggest_in`]가 후보를 내지 않는다.
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+    ///
+    /// 저절로 띄우기를 끄면(#84) 메뉴가 열려 있을 때만 받는다. Ctrl+Space로 연 메뉴는 이어 치는 글자로 좁혀지고,
+    /// 닫힌 메뉴는 글자로 열리지 않는다. GPUI Kit은 글을 고칠 때마다 메뉴를 닫은 뒤 이 함수를 부르므로, 열려 있는지는
+    /// 고치기 전에 적어 둔 값([`Self::note_menu_open`])으로 본다.
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, cx: &mut App) -> bool {
         let mut chars = new_text.chars();
-        matches!(
+        let word = matches!(
             (chars.next(), chars.next()),
             (Some(c), None) if c.is_ascii_alphanumeric() || c == '_' || c == '.'
-        )
+        );
+        let trigger = word && (AppSettings::completion(cx).auto_popup || self.menu_open.get());
+        self.requested.set(trigger);
+        trigger
     }
 }
 

@@ -43,6 +43,8 @@ mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
 mod session;
+mod settings;
+mod settings_dialog;
 mod sql_editor;
 mod sql_file;
 mod sql_tab;

@@ -1,0 +1,446 @@
+//! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 지금 묶음은 `자동완성` 하나다. 묶음을 더하려면
+//! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
+//!
+//! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
+//! Esc는 아무것도 바꾸지 않는다. 앱이 뜰 때 설정 파일을 다 읽기 전에 열면 [저장]을 막아 두고, 다 읽으면 읽은 값으로
+//! 바꾼다(기본값을 저장해 파일의 값을 덮지 않게). 글을 치는 칸이 없어(켜고 끄기와 고르기뿐) 한글 입력 확인 대상이 아니다. Enter도
+//! 아무것도 하지 않는다(고르는 상자의 Enter가 창을 닫지 않게).
+
+use std::rc::Rc;
+
+use dadb_config::{CompletionSettings, Settings, SettingsProblem};
+use dadb_core::KeywordCaseMode;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, Styled as _, Subscription, Window, div, px,
+};
+
+use crate::settings::{AppSettings, SettingsFile};
+
+/// 창의 너비와 왼쪽 묶음 목록의 너비.
+const DIALOG_WIDTH: Pixels = px(680.);
+const SECTION_WIDTH: Pixels = px(140.);
+
+type LabelSelect = SelectState<SearchableVec<&'static str>>;
+type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
+
+/// 설정 묶음. 왼쪽 목록의 한 줄이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Completion,
+}
+
+impl SettingsSection {
+    /// 목록 순서.
+    pub const ALL: [Self; 1] = [Self::Completion];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Completion => "자동완성",
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Completion => "settings-section-completion",
+        }
+    }
+}
+
+/// 자동완성의 켜고 끄는 항목 하나.
+struct Toggle {
+    id: &'static str,
+    label: &'static str,
+    help: &'static str,
+    get: fn(&CompletionSettings) -> bool,
+    set: fn(&mut CompletionSettings, bool),
+}
+
+/// 키워드 대소문자 앞의 항목(저절로 띄우기, 하나면 바로 넣기).
+const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
+    Toggle {
+        id: "settings-auto-popup",
+        label: "글자를 칠 때 저절로 띄우기",
+        help: "끄면 Ctrl+Space로만 띄운다. 띄운 메뉴는 이어 치는 글자로 좁혀진다",
+        get: |settings| settings.auto_popup,
+        set: |settings, on| settings.auto_popup = on,
+    },
+    Toggle {
+        id: "settings-single-insert",
+        label: "후보가 하나면 Ctrl+Space로 바로 넣기",
+        help: "끄면 후보가 하나여도 메뉴를 띄운다",
+        get: |settings| settings.single_insert,
+        set: |settings, on| settings.single_insert = on,
+    },
+];
+
+/// 키워드 대소문자 뒤의 항목(별칭, 공백, 함수·타입).
+const TOGGLES_AFTER_CASE: [Toggle; 3] = [
+    Toggle {
+        id: "settings-table-alias",
+        label: "FROM·JOIN 관계에 별칭 붙이기",
+        help: "users를 고르면 users u로 넣는다",
+        get: |settings| settings.table_alias,
+        set: |settings, on| settings.table_alias = on,
+    },
+    Toggle {
+        id: "settings-space-after",
+        label: "넣은 뒤 공백 붙이기",
+        help: "커서 뒤가 공백이나 닫는 글자면 켜 두어도 붙이지 않는다",
+        get: |settings| settings.space_after,
+        set: |settings, on| settings.space_after = on,
+    },
+    Toggle {
+        id: "settings-functions",
+        label: "함수·타입 후보",
+        help: "식에는 내장·사용자 함수를, ::와 CAST(… AS 뒤와 열 정의에는 타입을 낸다. 끄면 키워드와 이름만 낸다",
+        get: |settings| settings.functions,
+        set: |settings, on| settings.functions = on,
+    },
+];
+
+/// 키워드 대소문자 고르는 상자의 순서.
+const KEYWORD_CASES: [KeywordCaseMode; 3] = [
+    KeywordCaseMode::Auto,
+    KeywordCaseMode::Upper,
+    KeywordCaseMode::Lower,
+];
+
+const fn keyword_case_label(mode: KeywordCaseMode) -> &'static str {
+    match mode {
+        KeywordCaseMode::Auto => "자동",
+        KeywordCaseMode::Upper => "대문자",
+        KeywordCaseMode::Lower => "소문자",
+    }
+}
+
+const KEYWORD_CASE_HELP: &str =
+    "자동은 친 글자와 앞 키워드의 대소문자를 따른다. 내장 함수·타입 이름에도 쓴다";
+
+/// 이 빌드가 고쳐 쓸 수 없는 설정 파일이면 그 안내. 저장해도 이번 실행에만 쓴다.
+fn file_notice(file: SettingsFile) -> Option<String> {
+    const ONLY_THIS_RUN: &str = "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둔다";
+    match file {
+        SettingsFile::Unread => Some("설정 파일을 읽는 중이다".to_owned()),
+        SettingsFile::Writable => None,
+        SettingsFile::Kept(SettingsProblem::NewerVersion { found }) => Some(format!(
+            "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았다. {ONLY_THIS_RUN}"
+        )),
+        SettingsFile::Kept(SettingsProblem::Invalid) => Some(format!(
+            "설정 파일에 알 수 없는 칸이나 잘못된 값이 있어 기본값을 쓴다. {ONLY_THIS_RUN}"
+        )),
+        SettingsFile::Kept(SettingsProblem::Unreadable) => Some(format!(
+            "설정 파일을 읽지 못해 기본값을 쓴다. {ONLY_THIS_RUN}"
+        )),
+        SettingsFile::Unavailable => {
+            Some("설정 폴더를 쓸 수 없어 저장한 설정은 이번 실행에만 쓴다".to_owned())
+        }
+    }
+}
+
+/// 설정 창의 내용.
+pub struct SettingsForm {
+    /// 고친 설정. [저장]을 누를 때 쓴다.
+    draft: Settings,
+    /// 설정 파일 상태. 열 때 읽는 중이었으면 다 읽을 때 바꾼다. 저장하는 사이 쓰면 안 되는 파일이 되면 바꾼다.
+    file: SettingsFile,
+    section: SettingsSection,
+    keyword_case: Entity<LabelSelect>,
+    /// 저장하는 중이다. [저장]을 막는다.
+    saving: bool,
+    /// 파일에 쓰지 못한 까닭. 다시 [저장]할 수 있다.
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsForm {
+    /// 지금 설정 `settings`와 파일 상태 `file`로 창을 만든다.
+    pub fn new(
+        settings: Settings,
+        file: SettingsFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let labels: Vec<&'static str> = KEYWORD_CASES
+            .iter()
+            .map(|mode| keyword_case_label(*mode))
+            .collect();
+        let index = KEYWORD_CASES
+            .iter()
+            .position(|mode| *mode == settings.completion.keyword_case);
+        let keyword_case = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(labels),
+                index.map(IndexPath::new),
+                window,
+                cx,
+            )
+        });
+        let on_case = cx.subscribe_in(
+            &keyword_case,
+            window,
+            |form, _, event: &LabelSelectEvent, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = event
+                    && let Some(mode) = KEYWORD_CASES
+                        .iter()
+                        .copied()
+                        .find(|mode| keyword_case_label(*mode) == *chosen)
+                {
+                    form.draft.completion.keyword_case = mode;
+                    cx.notify();
+                }
+            },
+        );
+        let on_load = cx.observe_global_in::<AppSettings>(window, |form, window, cx| {
+            let current = AppSettings::get(cx);
+            if form.file == SettingsFile::Unread && current.file != SettingsFile::Unread {
+                form.loaded(current.settings, current.file, window, cx);
+            }
+        });
+        Self {
+            draft: settings,
+            file,
+            section: SettingsSection::Completion,
+            keyword_case,
+            saving: false,
+            error: None,
+            _subscriptions: vec![on_case, on_load],
+        }
+    }
+
+    /// 열 때 읽는 중이던 설정 파일을 다 읽었다. 읽은 값으로 바꾼다(읽기 전에는 저장할 수 없어 고친 것은 버린다).
+    fn loaded(
+        &mut self,
+        settings: Settings,
+        file: SettingsFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft = settings;
+        self.file = file;
+        let index = KEYWORD_CASES
+            .iter()
+            .position(|mode| *mode == settings.completion.keyword_case);
+        self.keyword_case.update(cx, |select, cx| {
+            select.set_selected_index(index.map(IndexPath::new), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 고친 설정.
+    pub fn settings(&self) -> Settings {
+        self.draft
+    }
+
+    /// 저장을 시작했다. 끝날 때까지 [저장]을 막는다.
+    pub fn start_saving(&mut self, cx: &mut Context<Self>) {
+        self.saving = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// 저장하는 사이 설정 파일이 이 빌드가 쓰면 안 되는 파일이 되었다(더 새 앱이 썼다). 창에 알리고 열어 둔다. 바꾼
+    /// 설정은 이미 이번 실행에 쓰고 있다.
+    pub fn save_kept(&mut self, problem: SettingsProblem, cx: &mut Context<Self>) {
+        self.saving = false;
+        self.file = SettingsFile::Kept(problem);
+        cx.notify();
+    }
+
+    /// 설정 파일 상태.
+    pub fn file(&self) -> SettingsFile {
+        self.file
+    }
+
+    /// 파일에 쓰지 못했다. 바꾼 설정은 이미 이번 실행에 쓰고 있다.
+    pub fn save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.saving = false;
+        self.error = Some(format!(
+            "설정 파일에 쓰지 못했다({reason}). 바꾼 설정은 이번 실행에만 쓴다"
+        ));
+        cx.notify();
+    }
+
+    /// [저장]을 누를 수 있는지. 저장하는 중이거나 설정 파일을 아직 읽지 않았으면 막는다.
+    pub fn can_save(&self) -> bool {
+        !self.saving && self.file != SettingsFile::Unread
+    }
+
+    /// 키워드 대소문자 칸에서 `mode`를 고른 것처럼 한다. 고를 때처럼 `Confirm`을 보내 실제와 같은 구독으로 받는다.
+    #[cfg(test)]
+    pub fn choose_keyword_case(
+        &mut self,
+        mode: KeywordCaseMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = KEYWORD_CASES.iter().position(|item| *item == mode);
+        self.keyword_case.update(cx, |select, cx| {
+            select.set_selected_index(index.map(IndexPath::new), window, cx);
+            cx.emit(SelectEvent::Confirm(Some(keyword_case_label(mode))));
+        });
+    }
+
+    fn render_toggle(
+        &self,
+        toggle: &'static Toggle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_0p5()
+            .child(
+                Checkbox::new(toggle.id)
+                    .label(toggle.label)
+                    .checked((toggle.get)(&self.draft.completion))
+                    .on_click(cx.listener(move |form, checked: &bool, _, cx| {
+                        (toggle.set)(&mut form.draft.completion, *checked);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Label::new(toggle.help)
+                    .text_xs()
+                    .text_color(muted)
+                    .pl(px(24.)),
+            )
+    }
+
+    fn render_toggles(
+        &self,
+        toggles: &'static [Toggle],
+        cx: &mut Context<Self>,
+    ) -> Vec<impl IntoElement + use<>> {
+        let mut rows = Vec::with_capacity(toggles.len());
+        for toggle in toggles {
+            rows.push(self.render_toggle(toggle, cx));
+        }
+        rows
+    }
+
+    /// 고른 묶음의 항목.
+    fn render_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.section {
+            SettingsSection::Completion => v_flex()
+                .gap_3()
+                .children(self.render_toggles(&TOGGLES_BEFORE_CASE, cx))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_none().child("키워드 대소문자"))
+                                .child(
+                                    div().w(px(160.)).child(
+                                        Select::new(&self.keyword_case)
+                                            .id("settings-keyword-case")
+                                            .accessibility_label("키워드 대소문자"),
+                                    ),
+                                ),
+                        )
+                        .child(Label::new(KEYWORD_CASE_HELP).text_xs().text_color(muted)),
+                )
+                .children(self.render_toggles(&TOGGLES_AFTER_CASE, cx)),
+        }
+    }
+}
+
+impl Render for SettingsForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let sections = v_flex().w(SECTION_WIDTH).flex_none().gap_1().children(
+            SettingsSection::ALL.iter().map(|section| {
+                let section = *section;
+                Button::new(section.id())
+                    .ghost()
+                    .label(section.label())
+                    .selected(section == self.section)
+                    .on_click(cx.listener(move |form, _, _, cx| {
+                        form.section = section;
+                        cx.notify();
+                    }))
+            }),
+        );
+        let notice = file_notice(self.file);
+        let error = self.error.clone();
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(sections)
+                    .child(div().flex_1().min_w_0().child(self.render_section(cx))),
+            )
+            .children(notice.map(|text| {
+                Label::new(text)
+                    .id("settings-file-notice")
+                    .text_color(muted)
+            }))
+            .children(error.map(|text| {
+                Label::new(SharedString::from(text))
+                    .id("settings-error")
+                    .text_color(danger)
+            }))
+    }
+}
+
+/// [저장]을 눌렀다: 고친 설정. 창을 닫는 것은 저장이 끝난 뒤 부르는 쪽이 한다.
+pub type OnSave = Rc<dyn Fn(Settings, &mut Window, &mut App)>;
+
+/// 설정 창을 연다. [저장]을 누르면 `on_save`에 고친 설정을 넘긴다. [취소]와 Esc는 아무것도 하지 않는다.
+pub fn open_settings_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    form: &Entity<SettingsForm>,
+    on_save: OnSave,
+) {
+    let content = form.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let form = content.clone();
+        let can_save = form.read(cx).can_save();
+        let on_save = Rc::clone(&on_save);
+        dialog
+            .title("설정")
+            .w(DIALOG_WIDTH)
+            .child(content.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("settings-cancel")
+                            .label("취소")
+                            .accessibility_label("설정 취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        // 에디터 위 줄의 파일 `저장`과 읽는 이름을 가른다.
+                        Button::new("settings-save")
+                            .primary()
+                            .label("저장")
+                            .accessibility_label("설정 저장")
+                            .disabled(!can_save)
+                            .on_click(move |_, window, cx| {
+                                let settings = form.update(cx, |form, cx| {
+                                    form.start_saving(cx);
+                                    form.settings()
+                                });
+                                on_save(settings, window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(|_, _, _| false)
+    });
+}

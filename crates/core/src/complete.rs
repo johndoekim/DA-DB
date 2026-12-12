@@ -3,6 +3,7 @@
 //! 커서 자리의 맥락([`completion_site`]), 무엇을 후보로 낼지(키워드, 별칭), 후보를 거르고 줄 세우는 규칙을 둔다.
 //! 이름(스키마, 관계, 열)은 화면이 스키마 트리에서 모아 같은 규칙으로 거른다.
 
+mod builtins;
 mod keywords;
 mod scope;
 mod site;
@@ -54,6 +55,30 @@ impl KeywordCase {
     }
 }
 
+/// 키워드 대소문자 설정(#84). 내장 함수·타입 이름도 따른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeywordCaseMode {
+    /// 맥락을 따른다([`KeywordCase`]의 규칙).
+    #[default]
+    Auto,
+    /// 늘 대문자
+    Upper,
+    /// 늘 소문자
+    Lower,
+}
+
+impl KeywordCaseMode {
+    /// 맥락이 정한 대소문자(`auto`)에 이 설정을 적용한다.
+    #[must_use]
+    pub fn resolve(self, auto: KeywordCase) -> KeywordCase {
+        match self {
+            Self::Auto => auto,
+            Self::Upper => KeywordCase::Upper,
+            Self::Lower => KeywordCase::Lower,
+        }
+    }
+}
+
 /// 커서 자리의 종류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -86,8 +111,21 @@ pub enum Place {
         /// 서버의 `*`와 같은 목록을 만들 수 없다.
         sources: StarSources,
     },
+    /// 타입 이름이 오는 자리(#84). `::` 뒤(PostgreSQL 방언), `CAST(… AS` 뒤, `CREATE TABLE 이름 (`의 열 이름 뒤,
+    /// `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] 이름` 뒤, `ALTER [COLUMN] 이름 [SET DATA] TYPE` 뒤. 타입 낱말을
+    /// 하나 친 뒤(`int ` 다음)는 [`Place::General`]이다. 자리마다 쓸 수 있는 타입이 달라 종류를 든다.
+    Type(TypeSlot),
     /// 그 밖. 키워드와 문장의 관계에 딸린 이름이 온다.
     General,
+}
+
+/// 타입 자리의 종류(#84). 서버가 받는 타입이 다르다(PostgreSQL `SERIAL`은 열 정의에만, MySQL `CAST`는 몇 가지만).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeSlot {
+    /// 열 정의: `CREATE TABLE … (이름`, `ADD [COLUMN] 이름`.
+    Column,
+    /// 값을 바꾸는 자리: `::`, `CAST(… AS`, `ALTER … TYPE`.
+    Conversion,
 }
 
 /// `*` 펼치기 자리의 `FROM` 항목을 다 읽었는지.
@@ -245,6 +283,76 @@ pub enum CandidateGroup {
     Name,
     /// SQL 키워드
     Keyword,
+}
+
+/// 내장 함수의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    /// 일반 함수
+    Scalar,
+    /// 집계 함수(`count`, `sum`). 창 함수로도 쓸 수 있다.
+    Aggregate,
+    /// 창 함수(`row_number`, `lag`). `OVER`와 함께 쓴다.
+    Window,
+}
+
+/// 자동완성 후보로 내는 내장 함수 하나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinFunction {
+    /// 이름. 대문자다.
+    pub name: &'static str,
+    /// 종류
+    pub kind: FunctionKind,
+}
+
+/// 자동완성 후보로 내는 내장 함수(#84). 이름은 대문자이고 바이트 순서로 정렬되어 있다. DB마다 자주 쓰는 것을 고른
+/// 목록이고, 드라이버 통합 테스트가 서버에 있는지 확인한다.
+#[must_use]
+pub fn builtin_functions(dialect: SqlDialect) -> &'static [BuiltinFunction] {
+    match dialect {
+        SqlDialect::Postgres => builtins::POSTGRES_FUNCTIONS,
+        SqlDialect::MySql => builtins::MYSQL_FUNCTIONS,
+        SqlDialect::Sqlite => builtins::SQLITE_FUNCTIONS,
+    }
+}
+
+/// 타입 자리([`Place::Type`]) `slot`에 내는 내장 타입(#84). 대문자이고 바이트 순서로 정렬되어 있다. 여러 낱말
+/// 타입(`DOUBLE PRECISION`)은 낱말 사이에 공백 하나를 둔다. 드라이버 통합 테스트가 그 자리에서 서버가 받는지
+/// 확인한다.
+pub fn builtin_types(dialect: SqlDialect, slot: TypeSlot) -> impl Iterator<Item = &'static str> {
+    let (list, column_only): (&'static [&'static str], &'static [&'static str]) =
+        match (dialect, slot) {
+            (SqlDialect::Postgres, TypeSlot::Column) => (builtins::POSTGRES_TYPES, &[]),
+            (SqlDialect::Postgres, TypeSlot::Conversion) => (
+                builtins::POSTGRES_TYPES,
+                builtins::POSTGRES_COLUMN_ONLY_TYPES,
+            ),
+            (SqlDialect::MySql, TypeSlot::Column) => (builtins::MYSQL_TYPES, &[]),
+            (SqlDialect::MySql, TypeSlot::Conversion) => (builtins::MYSQL_CAST_TYPES, &[]),
+            (SqlDialect::Sqlite, _) => (builtins::SQLITE_TYPES, &[]),
+        };
+    list.iter()
+        .copied()
+        .filter(move |name| !column_only.contains(name))
+}
+
+/// 타입 자리 `slot`에서 타입을 빼고 다음 낱말을 써도 되는지(#84). SQLite 방언은 열 타입이 없어도 되어 열 이름 뒤에
+/// 열 제약(`PRIMARY KEY`, `NOT NULL`)이 바로 올 수 있다. 그러면 타입과 함께 키워드도 낸다.
+#[must_use]
+pub fn type_may_be_omitted(dialect: SqlDialect, slot: TypeSlot) -> bool {
+    dialect == SqlDialect::Sqlite && slot == TypeSlot::Column
+}
+
+/// 키워드 목록에 있지만 함수로만 쓰는 이름인지(#84, `COALESCE`, `EXTRACT`). 내장 함수를 내는 자리에서는 이 키워드를
+/// 내지 않고 함수(`이름(`)만 낸다. `LEFT`·`REPLACE`처럼 키워드로도 쓰는 이름은 아니다.
+#[must_use]
+pub fn is_function_keyword(dialect: SqlDialect, keyword: &str) -> bool {
+    let list = match dialect {
+        SqlDialect::Postgres => builtins::POSTGRES_FUNCTION_KEYWORDS,
+        SqlDialect::MySql => builtins::MYSQL_FUNCTION_KEYWORDS,
+        SqlDialect::Sqlite => builtins::SQLITE_FUNCTION_KEYWORDS,
+    };
+    list.binary_search(&keyword).is_ok()
 }
 
 /// 자동완성 후보로 내는 키워드. 대문자이고 바이트 순서로 정렬되어 있다.

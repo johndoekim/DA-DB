@@ -12,9 +12,9 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppC
 
 use super::tree_gaps::menu_texts;
 use super::{
-    Fixture, calls, catalog, child_count, click, clipboard, connect_with, editor_text, exists,
-    let_settle, menu_item, open_main_view, press, render, set_catalog, settle, shown, toggle,
-    tree_node, type_sql, wait_row, wait_tree,
+    Fixture, calls, catalog, child_count, click, clipboard, connect_with, edit_sql, editor_text,
+    exists, has, let_settle, menu, menu_item, open_main_view, press, render, set_catalog, settle,
+    shown, toggle, tree_node, type_keys_then_names, type_sql, wait_row, wait_tree,
 };
 use crate::catalog_tree::{NodeId, Parent};
 use crate::fake_driver::{FakeCatalog, FakeState};
@@ -273,4 +273,22 @@ fn retry_after_lost_keeps_failure_text(cx: &mut TestAppContext) {
 
     assert!(first.contains("연결이 끊겼습니다"), "{first}");
     assert_eq!(shown(cx, handle, failed).unwrap(), first);
+}
+
+/// 자동완성이 함수 폴더를 불러와 사용자 함수를 낸다(#84). 폴더를 펼치지 않았어도 식 자리에서 친 글자로 불러오고,
+/// 넣으면 이름 뒤에 여는 괄호가 붙는다.
+#[gpui_kit::test]
+fn completion_offers_user_functions_from_folder(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    set_catalog(&state, object_catalog());
+    connect_with(cx, handle, &view, &state, "pw");
+    wait_tree(cx, handle, &view);
+    edit_sql(cx, handle, &view, "SELECT ", 7);
+
+    type_keys_then_names(cx, handle, &state, "add_");
+
+    settle(cx, |cx| has(&menu(cx, &view), "add_one"));
+    assert_eq!(calls(&state, "objects:public:Functions"), 1);
+    press(cx, handle, "enter");
+    assert_eq!(editor_text(cx, &view), "SELECT add_one(");
 }
