@@ -8825,7 +8825,10 @@ mod tests {
         settle(cx, |_| calls(&state, "relations:public") == 1);
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
         assert_eq!(calls(&state, "relations:public"), 1);
@@ -8842,7 +8845,10 @@ mod tests {
         type_keys(cx, handle, "e");
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         let_settle(cx);
         // 트리가 펼친 자리는 자동완성이 관심을 거둬도 계속 불러온다(취소되지 않고 불러오는 중이다). 늦게 끝나는

@@ -1,9 +1,12 @@
 //! core의 SQLite 키워드와 따옴표 규칙이 내장한 SQLite 엔진과 맞는지 본다. SQLite 엔진을 올려 키워드가 늘면 여기서 걸린다.
+//! 자동완성 내장 함수가 엔진에 있는지도 본다(#84).
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{SqlDialect, completion_keywords, quote_identifier};
+use dadb_core::{
+    FunctionKind, SqlDialect, builtin_functions, completion_keywords, quote_identifier,
+};
 use rusqlite::Connection;
 
 /// 내장한 SQLite 엔진이 키워드로 아는 단어. 키워드가 아니면 이름으로 쓸 때 따옴표가 필요 없다.
@@ -48,4 +51,34 @@ fn quoted_keywords_work_as_names() {
         assert_eq!(value, "값", "{name}");
         conn.execute_batch(&format!("DROP TABLE {name}")).unwrap();
     }
+}
+
+/// 자동완성 내장 함수는 엔진의 `pragma function_list`에 그 종류로 있다. 집계 함수는 창 함수로도 쓸 수 있으면
+/// `w`로 나온다.
+#[test]
+fn builtin_functions_are_in_the_bundled_library() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT upper(name), group_concat(DISTINCT type) FROM pragma_function_list GROUP BY 1",
+        )
+        .unwrap();
+    let kinds: std::collections::HashMap<String, String> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut broken = Vec::new();
+    for function in builtin_functions(SqlDialect::Sqlite) {
+        let letters = match function.kind {
+            FunctionKind::Scalar => "s",
+            FunctionKind::Aggregate => "aw",
+            FunctionKind::Window => "w",
+        };
+        let found = kinds.get(function.name);
+        if !found.is_some_and(|found| found.chars().any(|c| letters.contains(c))) {
+            broken.push(format!("{}: {found:?}", function.name));
+        }
+    }
+    assert!(broken.is_empty(), "엔진에 없는 내장 함수: {broken:?}");
 }

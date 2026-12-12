@@ -2,8 +2,9 @@
 //!
 //! - PostgreSQL: 13부터 있는 것만 둔다. 드라이버 통합 테스트가 18 서버의 `pg_proc`(이름과 종류)와 열 타입으로
 //!   확인하고, `COALESCE`처럼 `pg_proc`에 없는 문법 함수는 불러 보아 확인한다.
-//! - MySQL·MariaDB: MySQL 8.4·9.7, MariaDB 11.8·12.3 네 서버 모두에 있는 것만 둔다. 통합 테스트가 네 서버에서
-//!   `SELECT 이름()`의 에러가 "없는 함수"(1305)가 아닌지, 타입은 임시 테이블 열이나 `CAST` 대상으로 확인한다.
+//! - MySQL·MariaDB: MySQL 8.4·9.7, MariaDB 11.8·12.3 네 서버 모두에 있는 것만 둔다(MySQL 9.7에 없는 `MD5`·`SHA1`은
+//!   뺐다). 통합 테스트가 네 서버에서 `SELECT 이름()`의 에러가 "없는 함수"(1305)가 아닌지, 타입은 임시 테이블 열이나
+//!   `CAST` 대상으로 확인한다.
 //! - SQLite: 드라이버가 묶어 넣은 엔진(rusqlite `bundled`)의 함수다. 수학 함수는 빌드에서 켜지 않아 없다. 통합
 //!   테스트가 `pragma function_list`로 확인한다. SQLite 타입은 아무 이름이나 받으므로 관례 이름이다.
 //!
@@ -380,7 +381,6 @@ pub(super) const MYSQL_FUNCTIONS: &[BuiltinFunction] = &[
     scalar("LPAD"),
     scalar("LTRIM"),
     aggregate("MAX"),
-    scalar("MD5"),
     scalar("MID"),
     aggregate("MIN"),
     scalar("MINUTE"),
@@ -413,7 +413,6 @@ pub(super) const MYSQL_FUNCTIONS: &[BuiltinFunction] = &[
     scalar("RTRIM"),
     scalar("SCHEMA"),
     scalar("SECOND"),
-    scalar("SHA1"),
     scalar("SHA2"),
     scalar("SIGN"),
     scalar("SPACE"),
