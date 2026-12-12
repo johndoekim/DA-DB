@@ -56,11 +56,7 @@ pub(crate) fn column_info(column: Described, first: Option<&Value>) -> ColumnInf
     let db_type = column
         .declared
         .unwrap_or_else(|| stored.map_or("", |(name, _)| name).into());
-    ColumnInfo {
-        name: column.name,
-        db_type,
-        kind,
-    }
+    ColumnInfo::new(column.name, db_type, kind)
 }
 
 /// 값의 SQLite 타입 이름(`typeof()`와 같다)과 종류. NULL은 열을 알려 주지 않는다.

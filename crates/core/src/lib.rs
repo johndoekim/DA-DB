@@ -55,7 +55,10 @@ pub use export::{
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
-pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
+pub use result::{
+    ColumnInfo, ColumnKind, ColumnOrigin, OriginName, ResultChunk, ResultError, ResultRows,
+    SortDirection,
+};
 pub use sql_check::{
     ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
     begins_implicitly, client_copy, copy_layout, copy_source_query, create_index_terms,

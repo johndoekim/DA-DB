@@ -64,15 +64,76 @@ pub struct ColumnInfo {
     pub db_type: Box<str>,
     /// 값 종류. 드라이버가 DB 타입에서 정한다.
     pub kind: ColumnKind,
+    /// 이 열이 온 테이블 열(#70). 식·집계·상수처럼 테이블 열에서 오지 않았거나 드라이버가 모르면 `None`이다.
+    pub origin: Option<ColumnOrigin>,
 }
 
 impl ColumnInfo {
-    /// 열 이름, DB 타입 이름, 값 종류로 만든다.
+    /// 열 이름, DB 타입 이름, 값 종류로 만든다. 출처는 없다([`ColumnInfo::with_origin`]).
     pub fn new(name: impl Into<Box<str>>, db_type: impl Into<Box<str>>, kind: ColumnKind) -> Self {
         Self {
             name: name.into(),
             db_type: db_type.into(),
             kind,
+            origin: None,
+        }
+    }
+
+    /// 출처를 붙인다.
+    #[must_use]
+    pub fn with_origin(self, origin: Option<ColumnOrigin>) -> Self {
+        Self { origin, ..self }
+    }
+}
+
+/// 결과 열이 온 테이블 열. 드라이버는 프로토콜이 바로 주는 만큼 채운다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnOrigin {
+    /// 이름을 안다(MySQL 드라이버는 열 정의, SQLite 드라이버는 열 메타데이터).
+    Named(OriginName),
+    /// DB 안 번호만 안다(PostgreSQL 드라이버: 테이블 OID와 열 번호). 이름은
+    /// [`Connection::column_origins`](crate::Connection::column_origins)로 찾는다.
+    Numbered {
+        /// 테이블 번호(`pg_class.oid`).
+        relation: u32,
+        /// 열 번호(`pg_attribute.attnum`). 시스템 열은 음수다.
+        column: i16,
+    },
+}
+
+impl ColumnOrigin {
+    /// 이름을 아는 출처면 그 이름.
+    #[must_use]
+    pub fn name(&self) -> Option<&OriginName> {
+        match self {
+            Self::Named(name) => Some(name),
+            Self::Numbered { .. } => None,
+        }
+    }
+}
+
+/// 테이블 열의 이름. DB가 준 원래 이름이고 따옴표를 붙이지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OriginName {
+    /// 스키마. MySQL 서버는 데이터베이스, SQLite 엔진은 `main`·`temp`·붙인 DB 이름이다.
+    pub schema: Box<str>,
+    /// 테이블(뷰를 읽으면 서버에 따라 뷰나 그 아래 테이블).
+    pub relation: Box<str>,
+    /// 열.
+    pub column: Box<str>,
+}
+
+impl OriginName {
+    /// 스키마, 테이블, 열 이름으로 만든다.
+    pub fn new(
+        schema: impl Into<Box<str>>,
+        relation: impl Into<Box<str>>,
+        column: impl Into<Box<str>>,
+    ) -> Self {
+        Self {
+            schema: schema.into(),
+            relation: relation.into(),
+            column: column.into(),
         }
     }
 }
@@ -319,11 +380,36 @@ fn same_variant(a: &Value, b: &Value) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use super::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows};
+    use super::{
+        ColumnInfo, ColumnKind, ColumnOrigin, OriginName, ResultChunk, ResultError, ResultRows,
+    };
     use crate::value::Value;
 
     fn ints(values: impl IntoIterator<Item = i64>) -> Vec<Value> {
         values.into_iter().map(Value::Int).collect()
+    }
+
+    /// 출처는 드라이버가 따로 붙인다. 이름 출처만 이름을 바로 안다.
+    #[test]
+    fn origin_is_added_separately_and_named_only_when_known() {
+        let plain = ColumnInfo::new("id", "int4", ColumnKind::Int);
+        assert_eq!(plain.origin, None);
+
+        let name = OriginName::new("public", "users", "id");
+        let named = plain
+            .clone()
+            .with_origin(Some(ColumnOrigin::Named(name.clone())));
+        assert_eq!(
+            named.origin.as_ref().and_then(ColumnOrigin::name),
+            Some(&name)
+        );
+        assert_eq!((&*named.name, named.kind), ("id", ColumnKind::Int));
+
+        let numbered = plain.with_origin(Some(ColumnOrigin::Numbered {
+            relation: 16_384,
+            column: 1,
+        }));
+        assert_eq!(numbered.origin.as_ref().and_then(ColumnOrigin::name), None);
     }
 
     /// 묶음 크기는 값 자리와 문자열·바이트열 길이, 중첩 값을 더한다.
