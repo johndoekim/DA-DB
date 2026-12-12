@@ -25,7 +25,7 @@ use gpui_kit::{
 use crate::settings::SettingsFile;
 
 /// 창의 너비와 왼쪽 묶음 목록의 너비.
-const DIALOG_WIDTH: Pixels = px(640.);
+const DIALOG_WIDTH: Pixels = px(680.);
 const SECTION_WIDTH: Pixels = px(140.);
 
 type LabelSelect = SelectState<SearchableVec<&'static str>>;
@@ -101,7 +101,7 @@ const TOGGLES_AFTER_CASE: [Toggle; 3] = [
     Toggle {
         id: "settings-functions",
         label: "함수·타입 후보",
-        help: "식 자리의 내장·사용자 함수와 ::·CAST(… AS·열 정의 뒤의 타입. 끄면 키워드와 이름만 낸다",
+        help: "식에는 내장·사용자 함수를, ::와 CAST(… AS 뒤와 열 정의에는 타입을 낸다. 끄면 키워드와 이름만 낸다",
         get: |settings| settings.functions,
         set: |settings, on| settings.functions = on,
     },
@@ -342,7 +342,7 @@ impl Render for SettingsForm {
                     .gap_4()
                     .items_start()
                     .child(sections)
-                    .child(div().flex_1().child(self.render_section(cx))),
+                    .child(div().flex_1().min_w_0().child(self.render_section(cx))),
             )
             .children(notice.map(|text| {
                 Label::new(text)
@@ -381,12 +381,15 @@ pub fn open_settings_dialog(
                     .child(
                         Button::new("settings-cancel")
                             .label("취소")
+                            .accessibility_label("설정 취소")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
+                        // 에디터 위 줄의 파일 `저장`과 읽는 이름을 가른다.
                         Button::new("settings-save")
                             .primary()
                             .label("저장")
+                            .accessibility_label("설정 저장")
                             .disabled(!can_save)
                             .on_click(move |_, window, cx| {
                                 let settings = form.update(cx, |form, cx| {
