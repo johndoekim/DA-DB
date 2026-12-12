@@ -33,13 +33,14 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::csv_export::{self, FromWriter, ToWriter, check_target, default_file_name, part_path};
+use crate::csv_export::{self, FromWriter, ToWriter, Writer, check_target, default_file_name};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EXPORT_CANCELLED_TEXT, Elapsed,
-    FILTERING_TEXT, NOTHING_TO_COPY_TEXT, Progress, QUEUED_TEXT, QueryState, RESULT_CHANGED_TEXT,
-    SORTING_TEXT, closed_export_text, connection_switched_text, copied_text, dropped_text,
-    earlier_tab_text, export_failed_text, filtered_text, partial_sort_text, tab_label,
+    FILTERING_TEXT, FileFilter, FileRows, FileSort, NOTHING_TO_COPY_TEXT, Progress, QUEUED_TEXT,
+    QueryState, RESULT_CHANGED_TEXT, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
+    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_failed_text,
+    filtered_text, finished_export_text, partial_sort_text, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -877,6 +878,11 @@ pub struct ResultPanel {
     exports: u64,
     /// 이번 실행 중 마지막으로 내보낸 폴더. 저장 창이 여기서 열린다.
     export_dir: Option<PathBuf>,
+    /// 쓰는 중인 `.part`(내보내기 번호, 경로). 닫힌 결과를 쓰는 것과 끝내는 중인 것도 든다. 창을 닫으면 쓰는
+    /// 작업을 기다리지 않고 모두 지운다(23-1). 쓰는 작업이 끝나면(진행 채널이 닫히면) 뺀다.
+    parts: Vec<(u64, PathBuf)>,
+    /// 다시 실행하거나 연결을 바꿀 때 파일을 끝내는 중이던 내보내기(36-1).
+    finishing: Vec<FinishingExport>,
     /// 값 패널(#66). 처음 열 때 만든다.
     value_panel: Option<Entity<ValuePanel>>,
     /// 값 패널이 보이는(만드는 중 포함) 셀이나 행. 닫혀 있거나 안내를 보이면 `None`.
@@ -1020,12 +1026,17 @@ struct LiveExport {
     id: u64,
     run: RunId,
     to: UnboundedSender<ToWriter>,
-    /// 쓰는 중인 `.part`. 창을 닫을 때 쓰는 작업을 기다리지 않고 지운다.
-    part: PathBuf,
     /// 다음 묶음을 요청해 두었는지.
     next: NextChunk,
-    /// 표를 정렬해 두었다. 파일은 받은 순서다.
-    sorted: bool,
+    /// 파일이 표와 다른 점(정렬을 반영하지 않음, 맞는 행만 씀).
+    file: FileRows,
+}
+
+/// 다시 실행하거나 연결을 바꿀 때 파일을 끝내는 중이던 이어 받기 내보내기(36-1). 결과는 끝까지 받았으므로
+/// 그만두지 않고, 끝나면 알린다.
+struct FinishingExport {
+    id: u64,
+    file: FileRows,
 }
 
 /// 이어 받으며 내보내는 결과의 다음 묶음.
@@ -1040,10 +1051,10 @@ enum NextChunk {
 /// 쓰는 작업의 진행을 받을 곳.
 #[derive(Debug, Clone, Copy)]
 enum ExportKind {
-    /// 열린 결과를 이어 받으며 쓴다. 값은 내보내기 번호다.
-    Live(u64),
-    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다.
-    Closed { complete: bool },
+    /// 열린 결과를 이어 받으며 쓴다.
+    Live,
+    /// 닫힌 결과(받은 행만)를 쓴다. `complete`이면 결과를 끝까지 받았다. `filter`는 거른 표를 썼는지다.
+    Closed { complete: bool, filter: FileFilter },
 }
 
 /// 마지막 문장의 결과를 이어 받으며 내보내는 중인지(남은 행을 받는 중이거나 파일을 끝내는 중).
@@ -1189,6 +1200,8 @@ impl ResultPanel {
             export: None,
             exports: 0,
             export_dir: None,
+            parts: Vec::new(),
+            finishing: Vec::new(),
             value_panel: None,
             panel_cell: None,
             copying: None,
@@ -1354,14 +1367,34 @@ impl ResultPanel {
             } if shown == ShownTab::Live => Some((run, fetching)),
             _ => None,
         };
-        let part = part_path(&path);
-        let (to, from) = csv_export::start(
+        // 닫힌 결과는 보이는 순서로 쓰는데, 정렬·거르기 작업이 끝나기 전이면 그 순서가 아직 없다.
+        if open.is_none() && delegate.view_pending() {
+            self.notice = Some(VIEW_PENDING_TEXT.into());
+            cx.notify();
+            return;
+        }
+        let filter = if delegate.filters().is_empty() {
+            FileFilter::All
+        } else {
+            FileFilter::Matching
+        };
+        // 열린 결과는 받은 순서로 쓰므로 쓰는 작업이 거른다(받아 둔 행과 이어 받을 묶음 모두). 닫힌 결과는 이미
+        // 거른 보이는 순서를 쓴다.
+        let filters = if open.is_some() {
+            Arc::clone(delegate.filters())
+        } else {
+            Arc::from([])
+        };
+        let Writer { to, from, part } = csv_export::start(
             path,
             Arc::from(delegate.rows.columns()),
             delegate.col_order.clone(),
+            filters,
             cx.background_executor(),
         );
         self.exports += 1;
+        let id = self.exports;
+        self.parts.push((id, part));
         let rows = delegate.rows.clone();
         let kind = if let Some((run, fetching)) = open {
             // 이어 받을 행이 뒤에 오도록 받은 순서로 쓴다. 정렬은 반영하지 않는다.
@@ -1370,16 +1403,22 @@ impl ResultPanel {
                 view: RowView::Received,
             });
             self.export = Some(LiveExport {
-                id: self.exports,
+                id,
                 run,
                 to,
-                part,
                 next: if fetching {
                     NextChunk::Requested
                 } else {
                     NextChunk::Idle
                 },
-                sorted: delegate.sort.is_some(),
+                file: FileRows {
+                    sort: if delegate.sort.is_some() {
+                        FileSort::Ignored
+                    } else {
+                        FileSort::Unsorted
+                    },
+                    filter,
+                },
             });
             self.live.update(cx, |table, cx| {
                 let delegate = table.delegate_mut();
@@ -1388,21 +1427,23 @@ impl ResultPanel {
                 delegate.rows_to_file = true;
                 cx.notify();
             });
-            ExportKind::Live(self.exports)
+            ExportKind::Live
         } else {
             let complete =
                 earlier_complete.unwrap_or(matches!(delegate.state, QueryState::Done { .. }));
             let view = delegate.view.clone();
             let _ = to.send(ToWriter::Rows { rows, view });
             let _ = to.send(ToWriter::Finish);
-            ExportKind::Closed { complete }
+            ExportKind::Closed { complete, filter }
         };
-        Self::watch_export(kind, from, cx);
+        Self::watch_export(id, kind, from, cx);
         cx.notify();
     }
 
-    /// 쓰는 작업의 진행을 받아 패널에 넘긴다. 작업이 끝나면(진행 채널이 닫히면) 멈춘다.
+    /// 쓰는 작업의 진행을 받아 패널에 넘긴다. 작업이 끝나면(진행 채널이 닫히면) 쓰던 `.part`를 목록에서 빼고
+    /// 멈춘다. 그때는 작업이 `.part`를 고른 이름으로 바꿨거나 지웠다.
     fn watch_export(
+        id: u64,
         kind: ExportKind,
         mut from: UnboundedReceiver<FromWriter>,
         cx: &mut Context<Self>,
@@ -1410,15 +1451,19 @@ impl ResultPanel {
         cx.spawn(async move |panel, cx| {
             while let Some(message) = from.recv().await {
                 let handled = panel.update(cx, |panel, cx| match kind {
-                    ExportKind::Live(id) => panel.on_live_export(id, message, cx),
-                    ExportKind::Closed { complete } => {
-                        panel.on_closed_export(message, complete, cx);
+                    ExportKind::Live => panel.on_live_export(id, message, cx),
+                    ExportKind::Closed { complete, filter } => {
+                        panel.on_closed_export(message, complete, filter, cx);
                     }
                 });
                 if handled.is_err() {
                     return;
                 }
             }
+            // 패널이 없어졌으면 지울 목록도 없다.
+            let _ = panel.update(cx, |panel, _| {
+                panel.parts.retain(|&(part_id, _)| part_id != id);
+            });
         })
         .detach();
     }
@@ -1426,6 +1471,7 @@ impl ResultPanel {
     /// 이어 받으며 쓰는 내보내기의 진행. 묶음 하나를 다 썼으면 다음 묶음을 요청한다.
     fn on_live_export(&mut self, id: u64, message: FromWriter, cx: &mut Context<Self>) {
         let Some(export) = self.export.as_mut().filter(|export| export.id == id) else {
+            self.on_finishing_export(id, message, cx);
             return;
         };
         let run = export.run;
@@ -1451,13 +1497,13 @@ impl ResultPanel {
                 });
             }
             FromWriter::Done { path, rows } => {
-                let sorted = export.sorted;
+                let file = export.file;
                 self.export = None;
                 self.export_dir = path.parent().map(Path::to_owned);
                 self.live.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
                     delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
-                        .export_done(rows, sorted);
+                        .export_done(rows, file);
                     cx.notify();
                 });
             }
@@ -1482,29 +1528,70 @@ impl ResultPanel {
     }
 
     /// 닫힌 결과를 쓰는 내보내기의 진행. 끝나면 알림으로 보인다.
-    fn on_closed_export(&mut self, message: FromWriter, complete: bool, cx: &mut Context<Self>) {
+    fn on_closed_export(
+        &mut self,
+        message: FromWriter,
+        complete: bool,
+        filter: FileFilter,
+        cx: &mut Context<Self>,
+    ) {
         self.notice = Some(match message {
             FromWriter::Wrote { .. } => return,
             FromWriter::Done { path, rows } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                closed_export_text(rows, complete).into()
+                closed_export_text(rows, complete, filter).into()
             }
             FromWriter::Failed(reason) => export_failed_text(&reason).into(),
         });
         cx.notify();
     }
 
-    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 쓰던 `.part` 경로를 돌려준다.
-    fn abort_export(&mut self) -> Option<PathBuf> {
-        let export = self.export.take()?;
-        let _ = export.to.send(ToWriter::Abort);
-        Some(export.part)
+    /// 다시 실행하거나 연결을 바꾼 뒤에 앞 결과의 내보내기가 보낸 진행(36-1). 파일을 끝냈거나 실패했으면 알림에
+    /// 더한다. 새 실행의 알림은 지우지 않는다.
+    fn on_finishing_export(&mut self, id: u64, message: FromWriter, cx: &mut Context<Self>) {
+        let Some(ix) = self.finishing.iter().position(|export| export.id == id) else {
+            return;
+        };
+        if matches!(message, FromWriter::Wrote { .. }) {
+            return;
+        }
+        let file = self.finishing.remove(ix).file;
+        let text = match message {
+            FromWriter::Done { rows, .. } => finished_export_text(rows, file),
+            FromWriter::Failed(reason) => export_failed_text(&reason),
+            FromWriter::Wrote { .. } => return,
+        };
+        self.notice = Some(match self.notice.take() {
+            Some(notice) => format!("{notice} · {text}").into(),
+            None => text.into(),
+        });
+        cx.notify();
     }
 
-    /// 창이 닫힌다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 작업을 기다리지 않고 `.part`를 바로 지운다.
-    /// 창이 닫히면 앱이 끝나 작업이 돌지 않을 수 있다.
+    /// 이어 받으며 쓰는 내보내기를 그만둔다. 쓰는 작업이 `.part`를 지운다. 그만둔 내보내기 번호를 돌려준다.
+    fn abort_export(&mut self) -> Option<u64> {
+        let export = self.export.take()?;
+        let _ = export.to.send(ToWriter::Abort);
+        Some(export.id)
+    }
+
+    /// 탭을 닫는다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 작업을 기다리지 않고 그 `.part`를 바로 지운다.
+    /// 닫힌 결과를 쓰는 작업은 받아 둔 행만 쓰므로 탭이 없어도 끝까지 쓴다.
     pub fn discard_export(&mut self) {
-        if let Some(part) = self.abort_export() {
+        if let Some(id) = self.abort_export()
+            && let Some(ix) = self.parts.iter().position(|&(part_id, _)| part_id == id)
+        {
+            let (_, part) = self.parts.swap_remove(ix);
+            let _ = std::fs::remove_file(part);
+        }
+    }
+
+    /// 창이 닫힌다. 이어 받으며 쓰던 내보내기를 그만두고, 쓰는 중인 모든 `.part`(닫힌 결과, 끝내는 중인 것
+    /// 포함)를 쓰는 작업을 기다리지 않고 바로 지운다(23-1). 창이 닫히면 앱이 끝나 작업이 끝까지 돌지 않을 수 있다.
+    pub fn discard_all_exports(&mut self) {
+        self.abort_export();
+        self.finishing.clear();
+        for (_, part) in self.parts.drain(..) {
             let _ = std::fs::remove_file(part);
         }
     }
@@ -1576,7 +1663,7 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
-        self.forget_previous();
+        self.forget_previous(cx);
         self.labels = statements
             .iter()
             .enumerate()
@@ -1609,8 +1696,23 @@ impl ResultPanel {
 
     /// 이전 결과에 묶인 것(이어 받으며 쓰던 내보내기, 앞 문장 탭, 알림, 우클릭 메뉴)을 버린다. 떠 있는 저장
     /// 창은 `generation`이 바뀌어 이전 결과를 내보내지 않는다. 새로 실행할 때와 연결을 바꿀 때 쓴다.
-    fn forget_previous(&mut self) {
-        self.abort_export();
+    ///
+    /// 결과를 끝까지 받아 파일만 끝내던 내보내기는 그만두지 않는다. 끝나면 알린다(36-1).
+    fn forget_previous(&mut self, cx: &App) {
+        let finishing = matches!(
+            self.live.read(cx).delegate().state,
+            QueryState::ExportFinishing { .. }
+        );
+        match self.export.take() {
+            Some(export) if finishing => self.finishing.push(FinishingExport {
+                id: export.id,
+                file: export.file,
+            }),
+            Some(export) => {
+                let _ = export.to.send(ToWriter::Abort);
+            }
+            None => {}
+        }
         self.copying = None;
         self.generation += 1;
         self.earlier.clear();
@@ -1653,7 +1755,7 @@ impl ResultPanel {
         if previous_run == PreviousRun::Cancel {
             self.live.read(cx).delegate().stop_active_run();
         }
-        self.forget_previous();
+        self.forget_previous(cx);
         self.labels.clear();
         self.ticker = None;
         self.live.update(cx, |table, cx| {
@@ -1782,7 +1884,7 @@ impl ResultPanel {
     /// 받던 `.part`는 쓰는 작업을 기다리지 않고 바로 지운다. 창이 닫히면 앱이 끝나 작업이 돌지 않을 수 있다.
     pub fn show_closing(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
-        self.discard_export();
+        self.discard_all_exports();
         cx.notify();
     }
 

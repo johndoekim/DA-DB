@@ -227,6 +227,12 @@ impl ResultRows {
     /// `row`행 `col`열의 값. 범위 밖이면 `None`.
     #[must_use]
     pub fn cell(&self, row: usize, col: usize) -> Option<&Value> {
+        self.row(row)?.get(col)
+    }
+
+    /// `row`행의 값(열 순서). 범위 밖이면 `None`. 한 행의 여러 칸을 읽을 때 묶음을 한 번만 찾는다.
+    #[must_use]
+    pub fn row(&self, row: usize) -> Option<&[Value]> {
         if row >= self.row_count {
             return None;
         }
@@ -235,7 +241,7 @@ impl ResultRows {
             .partition_point(|&start| start <= row)
             .checked_sub(1)?;
         let start = *self.chunk_starts.get(chunk_ix)?;
-        self.chunks.get(chunk_ix)?.row(row - start)?.get(col)
+        self.chunks.get(chunk_ix)?.row(row - start)
     }
 
     /// `col`열로 정렬한 행 순서. `i`번째 값은 정렬했을 때 `i`번째에 올 행의 번호(받은 순서)다.
@@ -377,6 +383,11 @@ mod tests {
         assert_eq!(rows.cell(2, 0), Some(&Value::Int(4)));
         assert_eq!(rows.cell(5, 0), None);
         assert_eq!(rows.cell(0, 2), None);
+        assert_eq!(
+            rows.row(3),
+            Some([Value::Int(100), Value::Int(101)].as_slice())
+        );
+        assert_eq!(rows.row(5), None);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
     CHUNK_ROWS, FAKE_ROWS, QueryState, click, click_sort, clipboard, connected, csv_ids, exists,
-    export_to, ids, live_cell, press, query_state, row_count, run_sql, scroll_live_to,
-    select_shown, settle, shown, wait_notice,
+    export_to, has_part, ids, live_cell, press, query_state, row_count, run_sql, scroll_live_to,
+    select_shown, settle, shown, status_line, wait_notice, wait_state,
 };
 use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
@@ -343,11 +343,39 @@ fn export_closed_filtered_result_writes_visible_rows(cx: &mut TestAppContext) {
 
     export_to(cx, handle, &path);
 
-    assert!(
-        wait_notice(cx, handle).starts_with("CSV로 3행을 내보냈다"),
+    assert_eq!(
+        wait_notice(cx, handle),
+        "CSV로 3행을 내보냈다 · 거르기에 맞는 행만 썼다",
         "보이는 행만 쓴다"
     );
     assert_eq!(csv_ids(&path), ids((1..=3).rev()));
+}
+
+/// 거른 열린 결과를 내보내면 받아 둔 행과 이어 받는 묶음 모두 조건에 맞는 행만 받은 순서로 쓴다.
+#[gpui_kit::test]
+fn export_open_filtered_result_writes_matching_rows(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 2500");
+    click_sort(cx, handle, ID);
+    // 받아 둔 1,000행 중 끝의 5행과 이어 받을 1,500행이 맞는다.
+    filter(cx, handle, &view, vec![id_filter(FilterOp::Greater, "995")]);
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    let path = dir.path().join("out.csv");
+
+    export_to(cx, handle, &path);
+    wait_state(cx, &view, |state| {
+        matches!(state, QueryState::Exported { .. })
+    });
+
+    assert_eq!(csv_ids(&path), ids(996..=2_500));
+    assert_eq!(
+        status_line(cx, handle).as_deref(),
+        Some(
+            "CSV로 1,505행을 내보냈다(표에는 1,000행) · 거르기에 맞는 행만 썼다 · \
+             정렬은 반영하지 않았다"
+        )
+    );
+    assert!(!has_part(&path));
 }
 
 /// 보이는 결과 패널의 거르기 줄.

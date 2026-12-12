@@ -979,8 +979,9 @@ impl MainView {
             && self.losing_works(cx).is_empty()
             && !self.history.has_open_statement();
         if quiet {
-            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.each_results(cx, |panel, _| panel.discard_export());
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
+            // `.part`를 모두 지운다(23-1).
+            self.each_results(cx, |panel, _| panel.discard_all_exports());
             return true;
         }
         // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않는다(22-5, 50-13).
@@ -1071,8 +1072,9 @@ impl MainView {
             .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
             .collect();
         if waits.is_empty() {
-            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.each_results(cx, |panel, _| panel.discard_export());
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
+            // `.part`를 모두 지운다(23-1).
+            self.each_results(cx, |panel, _| panel.discard_all_exports());
         }
         self.each_results(cx, ResultPanel::show_closing);
         // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
@@ -3143,7 +3145,7 @@ mod tests {
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::StoreState;
-    use crate::csv_export::part_path;
+    use crate::csv_export::has_part;
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::fake_tunnel::FakeOpener;
@@ -5950,7 +5952,7 @@ mod tests {
             status_line(cx, handle).as_deref(),
             Some("CSV로 2,500행을 내보냈다(표에는 1,000행)")
         );
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     #[gpui_kit::test]
@@ -6094,7 +6096,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
@@ -6123,7 +6125,7 @@ mod tests {
 
         assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
@@ -6145,7 +6147,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             status_line(cx, handle).as_deref(),
             Some("오류: division by zero (SQLSTATE 22012)")
@@ -6187,7 +6189,7 @@ mod tests {
         assert_eq!(row_count(cx, &view), CHUNK_ROWS);
         cx.run_until_parked();
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     /// 지금 실행의 끝 이벤트를 결과 패널에 넣는다. 실행기를 돌리지 않으므로 쓰는 작업은 아직 파일을 끝내지
@@ -6235,7 +6237,7 @@ mod tests {
         });
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
         assert_eq!(csv_ids(&path), ids(1..=1_000));
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(shown(cx, handle, "result-notice"), None);
     }
 
@@ -6252,11 +6254,70 @@ mod tests {
             matches!(state, QueryState::Exporting { written: 1_000, .. })
         });
         deliver_end(cx, handle, &view);
-        assert!(part_path(&path).exists());
+        assert!(has_part(&path));
 
         request_close(cx, handle);
 
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
+    }
+
+    /// 결과를 끝까지 받아 파일을 끝내는 중에 다시 실행해도 그 파일은 끝까지 쓰고, 끝나면 알린다(36-1).
+    #[gpui_kit::test]
+    fn rerun_while_export_finishes_keeps_file_and_tells(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        // 세션이 붙잡아 둔 앞 실행이 끝나야 새 실행이 돈다. 그 행은 지난 실행의 것이라 버린다.
+        state.release.notify_one();
+
+        run_sql(cx, handle, &view, "fake rows 3");
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice")
+                .is_some_and(|notice| notice.contains("앞 결과를 CSV로"))
+        });
+
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 다시 실행한 뒤 앞 결과의 파일을 끝내는 중에 창을 닫아도 그 `.part`를 남기지 않는다(23-1). 이어 받는
+    /// 내보내기가 아니어도 쓰는 중인 `.part`는 모두 지운다.
+    #[gpui_kit::test]
+    fn closing_while_earlier_export_finishes_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        // 읽기라 창을 닫을 때 잃는 작업으로 묻지 않는다.
+        type_and_run(cx, handle, &view, "select fake rows 3");
+        let after_run = query_state(cx, &view);
+        assert!(
+            matches!(after_run, QueryState::Running { .. }),
+            "{after_run:?}"
+        );
+        assert!(has_part(&path));
+
+        request_close(cx, handle);
+
+        assert!(!has_part(&path));
+        // 붙잡아 둔 실행을 풀어 세션이 끝나게 한다.
+        state.release.notify_one();
     }
 
     /// 끝에 바꿀 수 없는 파일(엑셀이 열어 둔 파일, 읽기 전용)을 고르면 남은 행을 받기 전에 알린다. 열린
@@ -6292,7 +6353,7 @@ mod tests {
             "{after:?}"
         );
         assert_eq!(content, "옛 내용");
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
@@ -6357,14 +6418,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
-        assert!(part_path(&path).exists());
+        assert!(has_part(&path));
 
         run_sql(cx, handle, &view, "fake rows 3");
         cx.run_until_parked();
 
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
         assert_eq!(row_count(cx, &view), 3);
     }
@@ -6383,7 +6444,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(query_state(cx, &view), QueryState::Idle);
         assert_eq!(row_count(cx, &view), 0);
         assert_eq!(
@@ -6407,7 +6468,7 @@ mod tests {
         choose_path(cx, &path);
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("결과가 바뀌어 CSV로 내보내지 않았다")
@@ -6422,15 +6483,15 @@ mod tests {
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
         // `.part`는 쓰는 작업(다른 스레드)이 만든다. 테스트를 함께 돌려 바쁘면 늦게 생긴다.
-        settle(cx, |_| part_path(&path).exists());
+        settle(cx, |_| has_part(&path));
 
         assert!(!request_close(cx, handle));
 
         // 쓰는 작업을 기다리지 않고 지운다.
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         settle(cx, window_closed);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     #[gpui_kit::test]
