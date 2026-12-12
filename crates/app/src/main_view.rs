@@ -3210,6 +3210,7 @@ mod tests {
     mod history;
     mod multi;
     mod object_panel;
+    mod range;
     mod server_sort;
     mod ssh;
     mod ssh_form;
