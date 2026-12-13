@@ -1,12 +1,15 @@
-//! 창 왼쪽의 연결 패널: 저장된 연결 목록, 새 연결·편집·삭제·연결·끊기 버튼, 열린 연결마다의 스키마 트리,
-//! 고른 에디터 탭이 쓰는 연결의 상태.
+//! 창 왼쪽의 연결 패널: 연결 폴더(#73)와 저장된 연결 목록, 새 연결·편집·삭제·연결·끊기 버튼, 열린 연결마다의
+//! 스키마 트리, 고른 에디터 탭이 쓰는 연결의 상태.
 //!
 //! 패널은 무엇을 할지 [`PanelEvent`]로 알리기만 하고, 대화상자와 연결은 `MainView`가 한다.
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, ProfileTarget};
+use dadb_config::{
+    ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId, FolderItem,
+    MoveTarget, ProfileTarget,
+};
 use dadb_core::{
     AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
     TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
@@ -30,11 +33,17 @@ use crate::catalog_session::InspectTarget;
 use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
+#[cfg(test)]
+use crate::folder_dialog::FolderForm;
+use crate::folder_dialog::{
+    FolderRequest, TOP_PLACE, folder_delete_text, open_folder_delete_confirm, open_folder_dialog,
+};
 use crate::live::LiveKey;
 use crate::object_panel::{InspectRequest, ObjectTab};
 use crate::panel_rows::{
-    Fold, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey, changed_span,
-    column_detail_text, group_text, navigate, object_detail_text, panel_rows, relation_kind_text,
+    Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey,
+    changed_span, column_detail_text, group_text, navigate, object_detail_text, panel_rows,
+    relation_kind_text,
 };
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
@@ -74,6 +83,9 @@ const MENU_CONNECT: &str = "연결";
 const MENU_EDIT: &str = "편집";
 const MENU_DELETE: &str = "삭제";
 const MENU_DISCONNECT: &str = "끊기";
+const MENU_NEW_FOLDER: &str = "새 폴더";
+const MENU_RENAME_FOLDER: &str = "이름 바꾸기";
+const MENU_MOVE: &str = "폴더로 옮기기";
 
 gpui_kit::actions!(
     connection_panel,
@@ -116,7 +128,8 @@ pub enum ConnectionStatus {
 /// 패널이 `MainView`에 알리는 일.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEvent {
-    New,
+    /// 새 연결. 만들 폴더(고른 행의 폴더, #73)를 든다.
+    New(Option<FolderId>),
     Edit(ConnectionId),
     Delete(ConnectionId),
     Connect(ConnectionId),
@@ -295,6 +308,11 @@ pub struct ConnectionPanel {
     probes: Vec<String>,
     /// 측정 모드에서 스키마 목록을 불러오면 펼칠 스키마.
     probe_expand: Option<String>,
+    /// 접은 연결 폴더(#73). 처음엔 비어 모두 펼친다. 앱이 떠 있는 동안만 남는다(수행계획서 3.5절).
+    collapsed: HashSet<FolderId>,
+    /// 마지막으로 연 폴더 이름 대화상자의 폼. 테스트가 칸을 채운다.
+    #[cfg(test)]
+    folder_form: Option<WeakEntity<FolderForm>>,
     /// 지금 그리는 행.
     rows: Vec<PanelRow>,
     list: ListState,
@@ -330,6 +348,7 @@ struct PanelLive {
 /// 고른 행을 가리키는 키. 행 목록이 바뀌어도 같은 것을 다시 찾는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKey {
+    Folder(FolderId),
     Connection(ConnectionId),
     Probe(usize),
     Node(LiveKey, NodeId),
@@ -378,6 +397,9 @@ impl ConnectionPanel {
             shown: None,
             probes: Vec::new(),
             probe_expand: None,
+            collapsed: HashSet::new(),
+            #[cfg(test)]
+            folder_form: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
             focus: cx.focus_handle(),
@@ -540,6 +562,53 @@ impl ConnectionPanel {
         }
     }
 
+    /// 마지막으로 연 폴더 대화상자의 폼(#73 테스트). 닫혔으면 `None`이다.
+    #[cfg(test)]
+    pub fn folder_form(&self) -> Option<Entity<FolderForm>> {
+        self.folder_form.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// 행마다 깊이만큼 두 칸 들여쓴 글(#73 테스트). 폴더는 `▾ 이름`·`▸ 이름`, 연결은 이름, 트리 노드는 노드
+    /// 이름, 그 밖은 `…`다. 고른 행은 들여쓰기 뒤에 `*`가 붙는다.
+    #[cfg(test)]
+    pub fn outline(&self, cx: &App) -> Vec<String> {
+        let store = self.store.read(cx);
+        let list = store.list();
+        let selected = self.selected_index(cx);
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let text = match *row {
+                    PanelRow::Folder { index, .. } => {
+                        list.folders()
+                            .get(index)
+                            .map_or_else(String::new, |folder| {
+                                let arrow = if self.collapsed.contains(&folder.id) {
+                                    "▸"
+                                } else {
+                                    "▾"
+                                };
+                                format!("{arrow} {}", folder.name)
+                            })
+                    }
+                    PanelRow::Connection { index, .. } => list
+                        .connections()
+                        .get(index)
+                        .map_or_else(String::new, |profile| profile.name.clone()),
+                    PanelRow::Node { live, id, .. } => self
+                        .lives
+                        .get(live)
+                        .and_then(|live| self.tree(live.key, cx))
+                        .map_or_else(String::new, |tree| tree.node(id).name.to_string()),
+                    _ => "…".to_owned(),
+                };
+                let mark = if selected == Some(ix) { "*" } else { "" };
+                format!("{}{mark}{text}", "  ".repeat(row.depth()))
+            })
+            .collect()
+    }
+
     /// 목록 맨 위에 보이는 행 번호와 행 수.
     #[cfg(test)]
     pub fn scroll_top_row(&self) -> (usize, usize) {
@@ -589,12 +658,167 @@ impl ConnectionPanel {
         }
     }
 
+    /// 고른 폴더 행.
+    fn selected_folder(&self) -> Option<FolderId> {
+        match self.selected {
+            Some(RowKey::Folder(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// 새 연결과 새 폴더를 만들 곳(수행계획서 3.6절). 고른 행이 폴더면 그 폴더, 저장된 연결이나 그 트리 행이면 그
+    /// 연결이 든 폴더, 그 밖은 맨 위다.
+    fn place_for_new(&self, cx: &App) -> Option<FolderId> {
+        let list = self.store.read(cx).list();
+        let connection = match self.selected? {
+            RowKey::Folder(id) => return list.folder(id).map(|folder| folder.id),
+            RowKey::Connection(id)
+            | RowKey::Node(LiveKey::Saved(id), _)
+            | RowKey::Placeholder(LiveKey::Saved(id), _)
+            | RowKey::Status(LiveKey::Saved(id)) => id,
+            RowKey::Probe(_)
+            | RowKey::Node(LiveKey::Probe(_), _)
+            | RowKey::Placeholder(LiveKey::Probe(_), _)
+            | RowKey::Status(LiveKey::Probe(_)) => return None,
+        };
+        list.folder_of(connection)
+    }
+
+    /// 고른 폴더의 이름 바꾸기나 연결의 편집. 아래 편집 버튼이 부른다.
+    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_folder() {
+            Some(id) => self.open_rename_folder(id, window, cx),
+            None => self.emit_for_selected(PanelEvent::Edit, cx),
+        }
+    }
+
+    /// 고른 폴더나 연결의 삭제(확인을 받는다). 아래 삭제 버튼이 부른다.
+    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_folder() {
+            Some(id) => self.confirm_delete_folder(id, window, cx),
+            None => self.emit_for_selected(PanelEvent::Delete, cx),
+        }
+    }
+
+    /// 새 폴더 대화상자를 연다. 저장하면 `parent`를 펼치고 새 폴더를 고른다.
+    fn open_new_folder(
+        &mut self,
+        parent: Option<FolderId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = FolderRequest {
+            title: "새 폴더",
+            name: String::new(),
+            place: place_text(self.store.read(cx).list(), parent),
+        };
+        let (store, panel) = (self.store.clone(), cx.entity().downgrade());
+        let on_save = std::rc::Rc::new(move |name: &str, cx: &mut App| {
+            let id = store.update(cx, |store, cx| store.add_folder(name, parent, cx))?;
+            panel
+                .update(cx, |panel, cx| {
+                    if let Some(parent) = parent {
+                        panel.reveal_folder(parent, cx);
+                    }
+                    panel.mark_selected(RowKey::Folder(id), cx);
+                })
+                .ok();
+            Ok(())
+        });
+        let form = open_folder_dialog(window, cx, &request, on_save);
+        #[cfg(test)]
+        {
+            self.folder_form = Some(form.downgrade());
+        }
+        #[cfg(not(test))]
+        let _ = form;
+    }
+
+    /// 폴더 이름 바꾸기 대화상자를 연다.
+    fn open_rename_folder(&mut self, id: FolderId, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.store.read(cx).list();
+        let Some(folder) = list.folder(id) else {
+            return;
+        };
+        let request = FolderRequest {
+            title: "폴더 이름 바꾸기",
+            name: folder.name.clone(),
+            place: place_text(list, folder.parent),
+        };
+        let store = self.store.clone();
+        let on_save = std::rc::Rc::new(move |name: &str, cx: &mut App| {
+            store.update(cx, |store, cx| store.rename_folder(id, name, cx))
+        });
+        let form = open_folder_dialog(window, cx, &request, on_save);
+        #[cfg(test)]
+        {
+            self.folder_form = Some(form.downgrade());
+        }
+        #[cfg(not(test))]
+        let _ = form;
+    }
+
+    /// 폴더를 지울지 묻고 지운다. 안의 것은 위 폴더나 맨 위로 옮긴다.
+    fn confirm_delete_folder(&mut self, id: FolderId, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.store.read(cx).list();
+        let Some(folder) = list.folder(id) else {
+            return;
+        };
+        let detail = folder_delete_text(list.contents(id), &place_text(list, folder.parent));
+        let name = folder.name.clone();
+        let store = self.store.clone();
+        open_folder_delete_confirm(
+            window,
+            cx,
+            &name,
+            detail,
+            std::rc::Rc::new(move |_, cx| {
+                // 다른 곳에서 이미 지웠으면 할 일이 없다.
+                let _ = store.update(cx, |store, cx| store.remove_folder(id, cx));
+            }),
+        );
+    }
+
+    /// 연결이나 폴더를 옮긴다. 옮겨 간 폴더를 펼치고 옮긴 행을 고른다.
+    fn move_item(&mut self, item: FolderItem, to: Option<FolderId>, cx: &mut Context<Self>) {
+        if self
+            .store
+            .update(cx, |store, cx| store.move_item(item, to, cx))
+            .is_err()
+        {
+            return;
+        }
+        if let Some(to) = to {
+            self.reveal_folder(to, cx);
+        }
+        self.mark_selected(
+            match item {
+                FolderItem::Connection(id) => RowKey::Connection(id),
+                FolderItem::Folder(id) => RowKey::Folder(id),
+            },
+            cx,
+        );
+    }
+
+    /// `id` 폴더와 그 위 폴더를 모두 펼친다. 그 안에 연결이나 폴더를 만들거나 옮긴 뒤 부른다.
+    pub fn reveal_folder(&mut self, id: FolderId, cx: &mut Context<Self>) {
+        let list = self.store.read(cx).list();
+        let before = self.collapsed.len();
+        self.collapsed.retain(|folder| !list.is_within(id, *folder));
+        if self.collapsed.len() != before {
+            self.rebuild_rows(cx);
+            cx.notify();
+        }
+    }
+
     /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
     fn selected_live(&self) -> Option<LiveKey> {
         let key = match self.selected? {
             RowKey::Connection(id) => LiveKey::Saved(id),
             RowKey::Probe(index) => LiveKey::Probe(index),
-            RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => return None,
+            RowKey::Folder(_) | RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => {
+                return None;
+            }
         };
         self.live(key).map(|_| key)
     }
@@ -654,16 +878,43 @@ impl ConnectionPanel {
             .collect()
     }
 
+    /// 저장소 목록의 폴더와 연결 자리, 접은 폴더. 목록을 읽기 전이나 읽지 못했으면 비었다.
+    fn layout(&self, cx: &App) -> Layout {
+        let store = self.store.read(cx);
+        if *store.state() != StoreState::Ready {
+            return Layout::default();
+        }
+        let list = store.list();
+        let number: HashMap<FolderId, usize> = list
+            .folders()
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| (folder.id, index))
+            .collect();
+        let slot_of = |folder: Option<FolderId>| folder.and_then(|id| number.get(&id).copied());
+        Layout {
+            folders: list
+                .folders()
+                .iter()
+                .map(|folder| FolderSlot {
+                    parent: slot_of(folder.parent),
+                    fold: if self.collapsed.contains(&folder.id) {
+                        FolderFold::Closed
+                    } else {
+                        FolderFold::Open
+                    },
+                })
+                .collect(),
+            connections: list
+                .connections()
+                .iter()
+                .map(|profile| slot_of(list.folder_of(profile.id)))
+                .collect(),
+        }
+    }
+
     fn rebuild_rows(&mut self, cx: &App) {
-        let connections = {
-            let store = self.store.read(cx);
-            if *store.state() == StoreState::Ready {
-                store.profiles().len()
-            } else {
-                0
-            }
-        };
-        let rows = panel_rows(connections, &self.live_trees(cx));
+        let rows = panel_rows(&self.layout(cx), &self.live_trees(cx));
         let (range, count) = changed_span(&self.rows, &rows);
         if !range.is_empty() || count > 0 {
             self.list.splice(range, count);
@@ -676,7 +927,10 @@ impl ConnectionPanel {
     fn row_key(&self, row: PanelRow, cx: &App) -> Option<RowKey> {
         let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         Some(match row {
-            PanelRow::Connection { index } => {
+            PanelRow::Folder { index, .. } => {
+                RowKey::Folder(self.store.read(cx).list().folders().get(index)?.id)
+            }
+            PanelRow::Connection { index, .. } => {
                 RowKey::Connection(self.store.read(cx).profiles().get(index)?.id)
             }
             PanelRow::Probe { index } => RowKey::Probe(index),
@@ -686,7 +940,7 @@ impl ConnectionPanel {
             | PanelRow::Empty { live, parent, .. } => {
                 RowKey::Placeholder(key_of(live)?, tree_key(parent))
             }
-            PanelRow::TreeStatus { live } => RowKey::Status(key_of(live)?),
+            PanelRow::TreeStatus { live, .. } => RowKey::Status(key_of(live)?),
         })
     }
 
@@ -700,7 +954,8 @@ impl ConnectionPanel {
         self.row_index(self.selected?, cx)
     }
 
-    /// 고른 행이 목록에서 사라졌으면 가장 가까운 남은 조상(없으면 그 연결의 행)으로 옮긴다.
+    /// 고른 행이 목록에서 사라졌으면 가장 가까운 남은 조상(트리 노드, 그 연결의 행, 보이는 폴더)으로 옮긴다.
+    /// 지운 연결이나 폴더의 행이면 선택을 없앤다.
     fn reselect(&mut self, cx: &App) {
         let Some(key) = self.selected else {
             return;
@@ -711,13 +966,19 @@ impl ConnectionPanel {
     }
 
     fn fallback(&self, key: RowKey, cx: &App) -> Option<RowKey> {
+        let list = self.store.read(cx).list();
         let (live, mut parent) = match key {
             RowKey::Node(live, id) => (live, self.tree(live, cx).map(|tree| tree.parent(id))),
             RowKey::Placeholder(live, TreeKey::Node(id)) => (live, Some(Parent::Node(id))),
             RowKey::Placeholder(live, TreeKey::Live) | RowKey::Status(live) => {
                 (live, Some(Parent::Root))
             }
-            RowKey::Connection(_) | RowKey::Probe(_) => return None,
+            // 접은 폴더 안으로 숨었으면 보이는 폴더를 고른다. 지운 것이면 든 폴더가 없어 선택이 없어진다.
+            RowKey::Connection(id) => return self.visible_folder(list.folder_of(id), cx),
+            RowKey::Folder(id) => {
+                return self.visible_folder(list.folder(id).and_then(|folder| folder.parent), cx);
+            }
+            RowKey::Probe(_) => return None,
         };
         let tree = self.tree(live, cx);
         while let (Some(Parent::Node(id)), Some(tree)) = (parent, tree) {
@@ -730,7 +991,51 @@ impl ConnectionPanel {
             LiveKey::Saved(id) => RowKey::Connection(id),
             LiveKey::Probe(index) => RowKey::Probe(index),
         };
-        self.row_index(row, cx).map(|_| row)
+        match self.row_index(row, cx) {
+            Some(_) => Some(row),
+            None => self.fallback(row, cx),
+        }
+    }
+
+    /// `folder`나 그 위 폴더 가운데 목록에 보이는 가장 가까운 폴더 행.
+    fn visible_folder(&self, mut folder: Option<FolderId>, cx: &App) -> Option<RowKey> {
+        let list = self.store.read(cx).list();
+        for _ in 0..=list.folders().len() {
+            let id = folder?;
+            if self.row_index(RowKey::Folder(id), cx).is_some() {
+                return Some(RowKey::Folder(id));
+            }
+            folder = list.folder(id).and_then(|folder| folder.parent);
+        }
+        None
+    }
+
+    /// 폴더를 펼치거나 접는다. 접어도 그 안의 펼침(하위 폴더, 연결의 트리)은 남는다.
+    fn toggle_folder(&mut self, id: FolderId, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id);
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 접은 `folder` 안(아래 폴더 포함)의 열린 연결(연결 중, 연결됨) 수.
+    fn open_inside(&self, folder: FolderId, cx: &App) -> usize {
+        let list = self.store.read(cx).list();
+        self.lives
+            .iter()
+            .filter(|live| {
+                matches!(
+                    live.status,
+                    ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
+                )
+            })
+            .filter_map(|live| live.key.saved())
+            .filter(|id| {
+                list.folder_of(*id)
+                    .is_some_and(|inside| list.is_within(inside, folder))
+            })
+            .count()
     }
 
     /// `live` 연결의 트리 모델.
@@ -886,7 +1191,13 @@ impl ConnectionPanel {
 
     fn on_nav(&mut self, key: NavKey, cx: &mut Context<Self>) {
         let current = self.selected_index(cx);
-        let nav = navigate(&self.rows, current, key, &self.live_trees(cx));
+        let nav = navigate(
+            &self.rows,
+            current,
+            key,
+            &self.live_trees(cx),
+            &self.layout(cx),
+        );
         let spot = |spot: Spot| self.lives.get(spot.live).map(|live| (live.key, spot.key));
         match nav {
             Nav::Select(ix) => {
@@ -906,12 +1217,24 @@ impl ConnectionPanel {
                     self.collapse(at, cx);
                 }
             }
+            Nav::ExpandFolder(index) | Nav::CollapseFolder(index) => {
+                let id = self
+                    .store
+                    .read(cx)
+                    .list()
+                    .folders()
+                    .get(index)
+                    .map(|f| f.id);
+                if let Some(id) = id {
+                    self.toggle_folder(id, cx);
+                }
+            }
             Nav::Stay => {}
         }
     }
 
-    /// Enter. 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다), 스키마와 폴더는 펼치기·접기,
-    /// 관계·열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
+    /// Enter. 연결 폴더는 펼치기·접기, 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다),
+    /// 스키마와 객체 폴더는 펼치기·접기, 관계·열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
     fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self
             .selected_index(cx)
@@ -921,7 +1244,19 @@ impl ConnectionPanel {
         };
         let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         match row {
-            PanelRow::Connection { index } => {
+            PanelRow::Folder { index, .. } => {
+                let id = self
+                    .store
+                    .read(cx)
+                    .list()
+                    .folders()
+                    .get(index)
+                    .map(|f| f.id);
+                if let Some(id) = id {
+                    self.toggle_folder(id, cx);
+                }
+            }
+            PanelRow::Connection { index, .. } => {
                 let Some((id, known)) = self
                     .store
                     .read(cx)
@@ -1122,8 +1457,11 @@ impl ConnectionPanel {
         let theme = cx.theme();
         let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         match row {
-            PanelRow::Connection { index } => {
-                self.render_connection(index, selected, entity, window, cx)
+            PanelRow::Folder { index, depth } => {
+                self.render_folder((index, depth), selected, entity, window, cx)
+            }
+            PanelRow::Connection { index, depth } => {
+                self.render_connection((index, depth), selected, entity, window, cx)
             }
             PanelRow::Probe { index } => self.render_probe(index, selected, entity, window, cx),
             PanelRow::Node {
@@ -1164,13 +1502,13 @@ impl ConnectionPanel {
                 parent,
                 depth,
             } => self.render_failed((slot, parent, depth), selected, entity, window, cx),
-            PanelRow::TreeStatus { live: slot } => {
+            PanelRow::TreeStatus { live: slot, depth } => {
                 let text = key_of(slot)
                     .and_then(|live| self.model(live))
                     .map_or_else(String::new, |model| {
                         tree_status_text(model.read(cx).status())
                     });
-                indent(1)
+                indent(depth)
                     .when(selected, |row| row.bg(theme.accent))
                     .child(
                         Label::new(text)
@@ -1229,7 +1567,7 @@ impl ConnectionPanel {
 
     fn render_connection(
         &self,
-        index: usize,
+        (index, depth): (usize, usize),
         selected: bool,
         entity: &Entity<Self>,
         window: &mut Window,
@@ -1328,8 +1666,85 @@ impl ConnectionPanel {
             tree: self.model(key).is_some(),
         };
         div()
+            .pl(indent_width(depth))
             .child(row)
-            .context_menu(move |menu_view, _, cx| connection_menu(menu_view, &panel, menu, cx))
+            .context_menu(move |menu_view, window, cx| {
+                connection_menu(menu_view, &panel, menu, window, cx)
+            })
+            .into_any_element()
+    }
+
+    /// 연결 폴더 행(#73): 펼침 화살표, 이름, 접혀 있으면 안의 열린 연결 수. 누르면 고르고 두 번 누르면 펼치거나
+    /// 접는다.
+    fn render_folder(
+        &self,
+        (index, depth): (usize, usize),
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let store = self.store.read(cx);
+        let Some(folder) = store.list().folders().get(index) else {
+            return div().into_any_element();
+        };
+        let id = folder.id;
+        let theme = cx.theme();
+        let open = !self.collapsed.contains(&id);
+        let hidden_open = if open { 0 } else { self.open_inside(id, cx) };
+        let toggle = div()
+            .id(("folder-toggle", index))
+            .w(TOGGLE_WIDTH)
+            .flex_none()
+            .cursor_pointer()
+            .child(if open { "▾" } else { "▸" })
+            .on_click(
+                window.listener_for(entity, move |panel, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    panel.toggle_folder(id, cx);
+                }),
+            )
+            .test_support();
+        // 연결 행과 같은 모양(바깥 들여쓰기, 안쪽 여백)이라 화살표가 연결 행과 줄을 맞춘다.
+        let row = h_flex()
+            .id(("folder-item", index))
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.accent))
+            .child(toggle)
+            .child(
+                Label::new(folder.name.clone())
+                    .id(("folder-name", index))
+                    .min_w_0()
+                    .text_ellipsis(),
+            )
+            .when(hidden_open > 0, |row| {
+                row.child(
+                    Label::new(folder_open_text(hidden_open))
+                        .id(("folder-open", index))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                )
+            })
+            .on_click(
+                window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
+                    panel.select(RowKey::Folder(id), window, cx);
+                    if event.click_count() >= 2 {
+                        panel.toggle_folder(id, cx);
+                    }
+                }),
+            )
+            .test_support();
+        let panel = entity.downgrade();
+        div()
+            .pl(indent_width(depth))
+            .child(row)
+            .context_menu(move |menu, window, cx| folder_menu(menu, &panel, id, window, cx))
             .into_any_element()
     }
 
@@ -1616,6 +2031,7 @@ fn connection_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
     row: ConnectionMenu,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let ConnectionMenu {
@@ -1642,8 +2058,10 @@ fn connection_menu(
                 .disabled(!known)
                 .on_click(emit(PanelEvent::Connect(id))),
         )
-        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
-        .item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
+        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))));
+    menu = move_menu(menu, panel, FolderItem::Connection(id), window, cx);
+    let mut menu =
+        menu.item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
     if live {
         menu = menu.item(
             PopupMenuItem::new(MENU_DISCONNECT)
@@ -1661,6 +2079,82 @@ fn connection_menu(
             })
             .ok();
     }))
+}
+
+/// 폴더 행의 오른쪽 클릭 메뉴(#73): 새 폴더(이 폴더 안에), 이름 바꾸기, 폴더로 옮기기, 삭제. 메뉴를 열면 그 행을
+/// 고른다.
+fn folder_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    id: FolderId,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if let Some(entity) = panel.upgrade() {
+        entity.update(cx, |panel, cx| {
+            panel.mark_selected(RowKey::Folder(id), cx);
+        });
+    }
+    let act =
+        |f: fn(&mut ConnectionPanel, FolderId, &mut Window, &mut Context<ConnectionPanel>)| {
+            let panel = panel.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                panel.update(cx, |panel, cx| f(panel, id, window, cx)).ok();
+            }
+        };
+    let menu = menu
+        .item(
+            PopupMenuItem::new(MENU_NEW_FOLDER).on_click(act(|panel, id, window, cx| {
+                panel.open_new_folder(Some(id), window, cx);
+            })),
+        )
+        .item(
+            PopupMenuItem::new(MENU_RENAME_FOLDER)
+                .on_click(act(ConnectionPanel::open_rename_folder)),
+        );
+    move_menu(menu, panel, FolderItem::Folder(id), window, cx)
+        .item(PopupMenuItem::new(MENU_DELETE).on_click(act(ConnectionPanel::confirm_delete_folder)))
+}
+
+/// "폴더로 옮기기" 하위 메뉴: 맨 위와 옮길 수 있는 폴더(경로로 적는다). 지금 있는 곳은 표시하고 고를 수 없다.
+/// 폴더가 하나도 없으면 넣지 않는다.
+fn move_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    item: FolderItem,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = panel.upgrade() else {
+        return menu;
+    };
+    let targets: Vec<(String, MoveTarget)> = {
+        let list = entity.read(cx).store.read(cx).list();
+        if list.folders().is_empty() {
+            return menu;
+        }
+        list.move_targets(item)
+            .into_iter()
+            .map(|target| (place_text(list, target.to), target))
+            .collect()
+    };
+    let panel = panel.clone();
+    menu.submenu(MENU_MOVE, window, cx, move |mut menu, _, _| {
+        for (label, target) in &targets {
+            let (panel, to) = (panel.clone(), target.to);
+            menu = menu.item(
+                PopupMenuItem::new(label.clone())
+                    .checked(target.current)
+                    .disabled(target.current)
+                    .on_click(move |_, _, cx| {
+                        panel
+                            .update(cx, |panel, cx| panel.move_item(item, to, cx))
+                            .ok();
+                    }),
+            );
+        }
+        menu
+    })
 }
 
 /// 아직 재지 않은 행에 높이 힌트를 넣는다.
@@ -1691,6 +2185,55 @@ fn placeholder(
                 .text_color(theme.muted_foreground),
         )
         .into_any_element()
+}
+
+/// 깊이 `depth`의 들여쓰기 너비. 깊이마다 [`INDENT`]다.
+fn indent_width(depth: usize) -> Pixels {
+    INDENT * f32::from(u16::try_from(depth).unwrap_or(u16::MAX))
+}
+
+/// 패널 머리글: 제목, `+ 폴더`(#73), `+ 새 연결`. 둘 다 고른 행의 자리에 만든다([`ConnectionPanel::place_for_new`]).
+fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .child(Label::new("연결"))
+        .child(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("conn-new-folder")
+                        .label("+ 폴더")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let parent = this.place_for_new(cx);
+                            this.open_new_folder(parent, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("conn-new")
+                        .label("+ 새 연결")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let folder = this.place_for_new(cx);
+                            cx.emit(PanelEvent::New(folder));
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 접은 폴더 안에 열린 연결이 있다는 표시.
+fn folder_open_text(open: usize) -> String {
+    format!("열림 {open}")
+}
+
+/// 폴더가 있는 곳의 글: 폴더 경로(` / `로 잇는다), 맨 위면 [`TOP_PLACE`].
+fn place_text(list: &ConnectionList, folder: Option<FolderId>) -> String {
+    match folder {
+        Some(id) => list.path(id).join(" / "),
+        None => TOP_PLACE.to_owned(),
+    }
 }
 
 /// 트리 행의 들여쓰기. 깊이마다 [`INDENT`]다.
@@ -1876,8 +2419,12 @@ impl Render for ConnectionPanel {
         let ready = *store.state() == StoreState::Ready;
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
         let selected = self.selected_connection().and_then(|id| store.profile(id));
-        let can_act = ready && selected.is_some();
-        let can_connect = can_act && selected.is_some_and(|p| self.driver_match(p).usable());
+        let folder = self
+            .selected_folder()
+            .and_then(|id| store.list().folder(id));
+        // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
+        let can_act = ready && (selected.is_some() || folder.is_some());
+        let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
         let can_disconnect = self.selected_live().is_some();
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
@@ -1900,16 +2447,7 @@ impl Render for ConnectionPanel {
             StoreState::Loading | StoreState::Ready => None,
         };
 
-        let header = h_flex()
-            .justify_between()
-            .items_center()
-            .child(Label::new("연결"))
-            .child(
-                Button::new("conn-new")
-                    .label("+ 새 연결")
-                    .disabled(!ready)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::New))),
-            );
+        let header = render_header(ready, cx);
         let actions = h_flex()
             .gap_1()
             .child(
@@ -1934,16 +2472,16 @@ impl Render for ConnectionPanel {
                 Button::new("conn-edit")
                     .label("편집")
                     .disabled(!can_act)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit_for_selected(PanelEvent::Edit, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_selected(window, cx);
                     })),
             )
             .child(
                 Button::new("conn-delete")
                     .label("삭제")
                     .disabled(!can_act)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit_for_selected(PanelEvent::Delete, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.delete_selected(window, cx);
                     })),
             );
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 보이는 문구를 읽을 수 있다.
