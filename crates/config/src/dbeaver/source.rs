@@ -32,6 +32,8 @@ pub(super) struct SourceConnection {
     /// 연결 유형 id. 없으면 DBeaver 앱은 `dev`로 본다.
     pub connection_type: Option<String>,
     pub auth_model: Option<String>,
+    /// 네트워크 프로필 이름(`config-profile`). 있으면 네트워크 처리기 설정은 그 프로필에 있고, 연결에는 켜짐만 적힌다.
+    pub config_profile: Option<String>,
     /// `configuration`에 바로 쓴 사용자와 비밀번호(옛 판, DBeaver #6564).
     pub user: Option<String>,
     pub password: Option<Password>,
@@ -49,8 +51,8 @@ pub(super) struct Bootstrap {
     pub other: bool,
 }
 
-/// 네트워크 처리기(`handlers`) 하나.
-#[derive(Debug, Clone, PartialEq)]
+/// 네트워크 처리기(`handlers`) 하나. 속성은 SSH 키 글(`keyValue`)을 담을 수 있어 `Debug`를 두지 않고, 버릴 때
+/// 글을 0으로 덮는다.
 pub(super) struct Handler {
     pub id: String,
     pub enabled: bool,
@@ -62,6 +64,21 @@ impl Handler {
     /// 속성 글. 숫자로 저장된 값(포트)도 글로 돌려준다. 빈 글은 없는 것이다.
     pub fn text(&self, key: &str) -> Option<String> {
         value_text(self.properties.get(key)?)
+    }
+
+    /// 켜짐·꺼짐 속성. DBeaver 앱은 참·거짓이나 그 글(`"true"`)로 쓴다. 없거나 알 수 없으면 `None`이다.
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        match self.properties.get(key)? {
+            Value::Bool(flag) => Some(*flag),
+            Value::String(text) => text.trim().parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        self.properties.values_mut().for_each(super::wipe_json);
     }
 }
 
@@ -84,17 +101,24 @@ pub(super) struct JsonPosition {
 
 /// 파일 글을 읽는다.
 pub(super) fn parse_source(json: &str) -> Result<SourceFile, JsonPosition> {
-    let root: Value = serde_json::from_str(json).map_err(|err| JsonPosition {
+    let mut root: Value = serde_json::from_str(json).map_err(|err| JsonPosition {
         line: err.line(),
         column: err.column(),
     })?;
+    let file = source_file(&root);
+    // 옛 판의 비밀번호와 SSH 키 글을 다 옮겼으니 읽은 값을 지운다.
+    super::wipe_json(&mut root);
+    Ok(file)
+}
+
+fn source_file(root: &Value) -> SourceFile {
     let objects = |key: &str| {
         root.get(key)
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
     };
-    Ok(SourceFile {
+    SourceFile {
         connections: objects("connections")
             .map(|(id, value)| source_connection(id, value))
             .collect(),
@@ -107,7 +131,7 @@ pub(super) fn parse_source(json: &str) -> Result<SourceFile, JsonPosition> {
                 confirm_data_change: flag(value, "confirm-data-change"),
             })
             .collect(),
-    })
+    }
 }
 
 fn source_connection(id: &str, value: &Value) -> SourceConnection {
@@ -129,6 +153,7 @@ fn source_connection(id: &str, value: &Value) -> SourceConnection {
         configuration_type: text(config, "configurationType"),
         connection_type: text(config, "type"),
         auth_model: text(config, "auth-model"),
+        config_profile: text(config, "config-profile"),
         user: text(config, "user"),
         password: config
             .get("password")

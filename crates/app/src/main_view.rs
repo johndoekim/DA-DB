@@ -47,7 +47,7 @@ use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
     PanelEvent, connect_error_text, production_band_text,
 };
-use crate::connection_store::{ConnectionStore, Imported, StoreState};
+use crate::connection_store::{ConnectionStore, DbeaverDir, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
@@ -319,9 +319,9 @@ pub struct Storage {
     pub tunnels: Arc<dyn TunnelOpener>,
     /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72). 찾지 못했으면 `None`이고 `~` 경로로 연결하지 않는다.
     pub home: Option<PathBuf>,
-    /// DBeaver 가져오기(#74)가 처음 읽을 폴더(이 OS의 DBeaver 데이터 폴더). 모르면 `None`이고 사용자가 고른다.
-    /// 테스트는 임시 폴더를 주어 사용자의 DBeaver 파일을 읽지 않는다.
-    pub dbeaver: Option<PathBuf>,
+    /// DBeaver 가져오기(#74)가 처음 읽을 폴더. 앱은 OS 폴더([`DbeaverDir::Os`])를 준다. 테스트는 임시 폴더를 주어
+    /// 사용자의 DBeaver 파일을 읽지 않는다.
+    pub dbeaver: DbeaverDir,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -377,7 +377,7 @@ pub struct MainView {
     /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
     home: Option<PathBuf>,
     /// DBeaver 가져오기가 처음 읽을 폴더(#74).
-    dbeaver: Option<PathBuf>,
+    dbeaver: DbeaverDir,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -3693,7 +3693,7 @@ mod tests {
     use crate::catalog_tree::{LoadState, NodeId, Parent};
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
-    use crate::connection_store::StoreState;
+    use crate::connection_store::{DbeaverDir, StoreState};
     use crate::export::has_part;
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
@@ -3821,7 +3821,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
-            dbeaver: Some(fixture.dbeaver()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3851,7 +3851,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
-            dbeaver: Some(fixture.dbeaver()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -10201,7 +10201,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
-            dbeaver: Some(fixture.dbeaver()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {

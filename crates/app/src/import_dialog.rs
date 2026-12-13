@@ -7,7 +7,6 @@
 //!
 //! 읽은 목록(비밀번호 포함)은 이 폼만 든다. 대화상자를 닫으면 폼과 함께 버려진다(`Password`는 0으로 덮인다).
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use dadb_config::{
@@ -26,14 +25,11 @@ use gpui_kit::{
     Styled as _, Task, Window, div, px,
 };
 
-use crate::connection_store::{ConnectionStore, Imported};
+use crate::connection_store::{ConnectionStore, DbeaverDir, Imported};
 
 /// 창 제목.
 const TITLE: &str = "DBeaver에서 가져오기";
 const LOADING_TEXT: &str = "불러오는 중…";
-/// 기본 위치를 모를 때(OS 폴더를 찾지 못함).
-const NO_DEFAULT_DIR: &str =
-    "이 OS의 DBeaver 폴더를 찾지 못했다. `다른 폴더…`로 DBeaver 작업 공간을 고른다";
 const EMPTY_TEXT: &str = "DBeaver에 저장된 연결이 없다";
 const PICK_LABEL: &str = "다른 폴더…";
 const PICK_PROMPT: &str = "DBeaver 작업 공간 폴더";
@@ -51,8 +47,8 @@ pub struct ImportRequest {
     pub store: Entity<ConnectionStore>,
     /// 이 빌드의 드라이버(id, 연결 설정 모양).
     pub drivers: Vec<(&'static str, TargetForm)>,
-    /// 처음 읽을 폴더(이 OS의 DBeaver 데이터 폴더). 모르면 `None`이고 사용자가 고른다.
-    pub start: Option<PathBuf>,
+    /// 처음 읽을 폴더. 보통 이 OS의 DBeaver 데이터 폴더다.
+    pub start: DbeaverDir,
 }
 
 /// 대화상자의 단계.
@@ -118,17 +114,15 @@ impl ImportForm {
         let mut form = Self {
             store,
             drivers,
-            stage: Stage::Failed(NO_DEFAULT_DIR.into()),
+            stage: Stage::Loading,
             reading: None,
         };
-        if let Some(dir) = start {
-            form.read(dir, cx);
-        }
+        form.read(start, cx);
         form
     }
 
     /// `dir`을 읽는다. 읽는 동안은 `불러오는 중…`이다.
-    fn read(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    fn read(&mut self, dir: DbeaverDir, cx: &mut Context<Self>) {
         self.stage = Stage::Loading;
         let read = self.store.read(cx).read_dbeaver(dir);
         self.reading = Some(cx.spawn(async move |this, cx| {
@@ -171,7 +165,8 @@ impl ImportForm {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
-            this.update(cx, |form, cx| form.read(dir, cx)).ok();
+            this.update(cx, |form, cx| form.read(DbeaverDir::Given(dir), cx))
+                .ok();
         })
         .detach();
     }

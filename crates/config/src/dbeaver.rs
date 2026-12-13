@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+use zeroize::{Zeroize as _, Zeroizing};
+
 pub use plan::{
     ImportItem, ImportOutcome, ImportPlan, ItemState, apply_import, dbeaver_driver_ids, plan_import,
 };
@@ -171,10 +174,11 @@ fn read_storage(workspace: &mut DbeaverWorkspace, suffix: &str) -> Result<(), Db
     let path = workspace
         .dir
         .join(format!("{DATA_SOURCES_PREFIX}{suffix}{JSON_EXT}"));
-    let text = fs::read_to_string(&path).map_err(|err| DbeaverError::Io {
+    // 옛 판의 연결 파일은 비밀번호를 평문으로 담을 수 있어 다 읽은 글을 0으로 덮는다.
+    let text = Zeroizing::new(fs::read_to_string(&path).map_err(|err| DbeaverError::Io {
         path: path.clone(),
         message: err.to_string(),
-    })?;
+    })?);
     let file = parse_source(&text).map_err(|position| DbeaverError::Json {
         path: path.clone(),
         line: position.line,
@@ -182,28 +186,54 @@ fn read_storage(workspace: &mut DbeaverWorkspace, suffix: &str) -> Result<(), Db
     })?;
     let credentials_name = format!("{CREDENTIALS_PREFIX}{suffix}{JSON_EXT}");
     let secrets = read_credentials(workspace, &credentials_name, &file.connections);
-    add_file(workspace, file, secrets);
+    let skipped = add_file(workspace, file, secrets);
+    if skipped > 0 {
+        workspace.notices.push(format!(
+            "{}: 앞에서 읽은 파일과 id가 같은 연결 {skipped}개는 건너뛰었다",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
-/// 읽은 파일의 연결에 계정을 붙여 더한다. 연결 유형은 먼저 읽은 정의를 남긴다.
+/// 읽은 파일의 연결에 계정을 붙여 더한다. 앞에서 읽은 연결과 id가 같은 연결(백업 사본 파일 등)은 건너뛰고 그 수를
+/// 돌려준다. 연결 유형은 먼저 읽은 정의를 남긴다.
 fn add_file(
     workspace: &mut DbeaverWorkspace,
     file: source::SourceFile,
     mut secrets: HashMap<String, StoredSecrets>,
-) {
-    workspace.connections.extend(
-        file.connections
-            .into_iter()
-            .map(|source| WorkspaceConnection {
-                secrets: secrets.remove(&source.id).unwrap_or_default(),
-                source,
-            }),
-    );
+) -> usize {
+    let mut skipped = 0;
+    for source in file.connections {
+        if workspace
+            .connections
+            .iter()
+            .any(|known| known.source.id == source.id)
+        {
+            skipped += 1;
+            continue;
+        }
+        workspace.connections.push(WorkspaceConnection {
+            secrets: secrets.remove(&source.id).unwrap_or_default(),
+            source,
+        });
+    }
     for kind in file.types {
         if !workspace.types.iter().any(|known| known.id == kind.id) {
             workspace.types.push(kind);
         }
+    }
+    skipped
+}
+
+/// 읽은 JSON의 글을 모두 0으로 덮는다. `serde_json::Value`의 `String`은 버릴 때 덮지 않아, 비밀번호나 키 글을 담을
+/// 수 있는 값은 다 쓴 뒤 이것으로 지운다.
+fn wipe_json(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        Value::Object(fields) => fields.values_mut().for_each(wipe_json),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

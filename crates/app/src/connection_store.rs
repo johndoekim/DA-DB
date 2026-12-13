@@ -20,7 +20,7 @@ use dadb_config::{
     CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, DATA_SOURCES_FILE,
     DbeaverWorkspace, FolderId, FolderItem, ImportOutcome, ImportPlan, Keychain, KeychainError,
     SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections, apply_import,
-    find_dbeaver_dir, read_dbeaver, trust_host,
+    default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -32,6 +32,19 @@ pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
 /// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
 const NOT_EDITABLE: &str = "연결 목록을 고칠 수 없다(파일을 읽지 못했다)";
 const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했다: 작업 스레드가 멈췄다";
+/// 이 OS의 DBeaver 폴더를 모를 때. 가져오기 대화상자의 `다른 폴더…` 단추를 가리킨다.
+const NO_DBEAVER_DIR: &str =
+    "이 OS의 DBeaver 폴더를 찾지 못했다. `다른 폴더…`로 DBeaver 작업 공간을 고른다";
+
+/// DBeaver 가져오기(#74)가 읽을 폴더.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbeaverDir {
+    /// 이 OS의 DBeaver 데이터 폴더. 읽을 때 `dadb-io` 스레드에서 찾는다(앱을 시작할 때는 찾지 않는다).
+    Os,
+    /// 이 폴더: 환경변수 `DADB_DBEAVER_DIR`, 사용자가 고른 폴더, 테스트의 임시 폴더. DBeaver 데이터 폴더, 작업 공간,
+    /// 프로젝트, `.dbeaver` 가운데 하나다.
+    Given(PathBuf),
+}
 
 /// 연결 목록의 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,16 +203,16 @@ impl ConnectionStore {
         );
     }
 
-    /// `chosen`(DBeaver 데이터 폴더, 작업 공간, 프로젝트, `.dbeaver` 가운데 하나)에서 DBeaver 연결 파일을 찾아
-    /// `dadb-io` 스레드에서 읽는다(#74). 실패하면 화면 글이다.
+    /// `chosen`에서 DBeaver 연결 파일을 찾아 `dadb-io` 스레드에서 읽는다(#74). OS 폴더도 그 스레드에서 찾는다.
+    /// 실패하면 화면 글이다.
     pub fn read_dbeaver(
         &self,
-        chosen: PathBuf,
+        chosen: DbeaverDir,
     ) -> impl Future<Output = Result<DbeaverWorkspace, String>> + use<> {
         let read = self
             .io
             .as_ref()
-            .map(|io| io.run(move || read_dbeaver_at(&chosen)));
+            .map(|io| io.run(move || read_dbeaver_at(chosen)));
         async move {
             match read {
                 Some(read) => read
@@ -547,8 +560,12 @@ fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Res
 }
 
 /// `chosen`에서 DBeaver 연결 파일을 찾아 읽는다.
-fn read_dbeaver_at(chosen: &Path) -> Result<DbeaverWorkspace, String> {
-    let dir = find_dbeaver_dir(chosen).ok_or_else(|| {
+fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
+    let chosen = match chosen {
+        DbeaverDir::Given(dir) => dir,
+        DbeaverDir::Os => default_dbeaver_dir().ok_or_else(|| NO_DBEAVER_DIR.to_owned())?,
+    };
+    let dir = find_dbeaver_dir(&chosen).ok_or_else(|| {
         format!(
             "{}에서 DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했다",
             chosen.display()

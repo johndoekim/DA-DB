@@ -4,8 +4,8 @@
 //! `LOCAL_KEY_CACHE`), 파일 앞 16바이트가 IV다(`DefaultValueEncryptor`). 풀면 연결 id마다 `#connection`(DB 사용자와
 //! 비밀번호)과 `network/ssh_tunnel`(SSH 사용자와 비밀번호·키 암호)이 있는 JSON이다.
 //!
-//! 비밀번호를 지키려고: 푼 바이트는 [`Zeroizing`] 버퍼에 두고, 비밀번호는 [`Password`]로 옮기고, 오류 글은 고정
-//! 문구다(`serde_json`의 오류 글은 값을 담을 수 있다).
+//! 비밀번호를 지키려고: 푼 바이트는 [`Zeroizing`] 버퍼에 두고, 비밀번호는 [`Password`]로 옮긴 뒤 읽은 JSON 값의
+//! 글을 0으로 덮고, 오류 글은 고정 문구다(`serde_json`의 오류 글은 값을 담을 수 있다).
 
 use std::collections::HashMap;
 
@@ -73,14 +73,16 @@ pub(super) fn decrypt_credentials(
     let plain = decryptor
         .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| CredentialError::Decrypt)?;
-    let value: Value = serde_json::from_slice(plain).map_err(|_| CredentialError::Json)?;
-    let Value::Object(entries) = value else {
-        return Err(CredentialError::Json);
+    let mut value: Value = serde_json::from_slice(plain).map_err(|_| CredentialError::Json)?;
+    let secrets = match &value {
+        Value::Object(entries) => Ok(entries
+            .iter()
+            .map(|(id, entry)| (id.clone(), stored_secrets(entry)))
+            .collect()),
+        _ => Err(CredentialError::Json),
     };
-    Ok(entries
-        .into_iter()
-        .map(|(id, entry)| (id, stored_secrets(&entry)))
-        .collect())
+    super::wipe_json(&mut value);
+    secrets
 }
 
 fn stored_secrets(entry: &Value) -> StoredSecrets {

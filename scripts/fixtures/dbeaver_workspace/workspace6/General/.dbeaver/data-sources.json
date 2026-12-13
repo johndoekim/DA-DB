@@ -1,0 +1,133 @@
+{
+  "folders": {
+    "운영": {},
+    "운영/서울": {
+      "parent": "운영"
+    },
+    "개발": {}
+  },
+  "connection-types": {
+    "ops-check": {
+      "name": "운영 확인",
+      "color": "255,0,0",
+      "auto-commit": false,
+      "confirm-execute": true,
+      "confirm-data-change": true,
+      "auto-close-transactions": false
+    }
+  },
+  "connections": {
+    "postgres-jdbc-orders": {
+      "provider": "postgresql",
+      "driver": "postgres-jdbc",
+      "name": "주문 DB",
+      "folder": "운영/서울",
+      "save-password": false,
+      "configuration": {
+        "host": "orders.example.internal",
+        "port": "5432",
+        "database": "orders",
+        "url": "jdbc:postgresql://orders.example.internal:5432/orders",
+        "configurationType": "MANUAL",
+        "type": "prod",
+        "auth-model": "native"
+      }
+    },
+    "postgres-jdbc-billing": {
+      "provider": "postgresql",
+      "driver": "postgres-jdbc",
+      "name": "정산 DB",
+      "folder": "운영",
+      "read-only": true,
+      "configuration": {
+        "host": "billing.example.internal",
+        "port": "5432",
+        "database": "billing",
+        "type": "ops-check",
+        "auth-model": "native",
+        "properties": {
+          "loginTimeout": "10",
+          "ApplicationName": "dbeaver"
+        }
+      }
+    },
+    "mysql8-dev": {
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "개발 MySQL",
+      "folder": "개발",
+      "configuration": {
+        "host": "localhost",
+        "port": "3306",
+        "database": "app",
+        "type": "dev",
+        "auth-model": "native",
+        "handlers": {
+          "ssh_tunnel": {
+            "type": "TUNNEL",
+            "enabled": true,
+            "save-password": false,
+            "properties": {
+              "host": "bastion.example.internal",
+              "port": 22,
+              "authType": "PUBLIC_KEY",
+              "keyPath": "C:\\keys\\dev.pem"
+            }
+          }
+        }
+      }
+    },
+    "postgres-jdbc-agent": {
+      "provider": "postgresql",
+      "driver": "postgres-jdbc",
+      "name": "에이전트 터널",
+      "folder": "개발",
+      "configuration": {
+        "host": "10.0.0.5",
+        "database": "x",
+        "type": "dev",
+        "handlers": {
+          "ssh_tunnel": {
+            "type": "TUNNEL",
+            "enabled": true,
+            "properties": {
+              "host": "bastion.example.internal",
+              "port": 22,
+              "authType": "AGENT"
+            }
+          }
+        }
+      }
+    },
+    "postgres-jdbc-stats": {
+      "provider": "postgresql",
+      "driver": "postgres-jdbc",
+      "name": "분석",
+      "configuration": {
+        "host": "stats.example.internal",
+        "database": "stats",
+        "type": "dev"
+      }
+    },
+    "sqlserver-erp": {
+      "provider": "sqlserver",
+      "driver": "microsoft",
+      "name": "ERP",
+      "configuration": {
+        "host": "erp.example.internal",
+        "port": "1433",
+        "database": "erp",
+        "type": "dev"
+      }
+    },
+    "sqlite-local": {
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "로컬 파일",
+      "configuration": {
+        "database": "C:\\data\\local.db",
+        "type": "dev"
+      }
+    }
+  }
+}

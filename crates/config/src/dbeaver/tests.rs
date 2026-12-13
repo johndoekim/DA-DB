@@ -68,16 +68,17 @@ fn reads_connections_with_credentials() {
 fn reads_extra_storages_with_their_credentials() {
     let temp = TempDir::new().unwrap();
     write_dbeaver_fixture(temp.path(), ONE, Some(CREDENTIALS)).unwrap();
-    // 추가 저장소 `-team`과 그 비밀번호 파일. 같은 연결 id라도 저장소마다 따로 붙는다.
+    // 추가 저장소 `-team`과 그 비밀번호 파일. 비밀번호는 저장소마다 그 저장소의 파일에서 붙는다.
     fs::write(
         temp.path().join("data-sources-team.json"),
-        ONE.replace("회계", "팀"),
+        ONE.replace("회계", "팀").replace("pg-1", "pg-2"),
     )
     .unwrap();
     fs::write(
         temp.path().join("credentials-config-team.json"),
         credentials::encrypt_credentials(
-            br##"{"pg-1": {"#connection": {"user": "t", "password": "team-pw"}}}"##,
+            br##"{"pg-1": {"#connection": {"user": "x", "password": "other-pw"}},
+                 "pg-2": {"#connection": {"user": "t", "password": "team-pw"}}}"##,
             [1; 16],
         ),
     )
@@ -106,6 +107,52 @@ fn reads_extra_storages_with_their_credentials() {
     );
     assert_eq!(workspace.notices.len(), 1, "{:?}", workspace.notices);
     assert!(workspace.notices[0].contains("data-sources-broken.json"));
+}
+
+/// DBeaver 앱은 연결을 id로 하나만 둔다. 다른 저장소(백업 사본 등)에 같은 id가 또 있으면 처음 읽은 것만 남기고
+/// 알린다.
+#[test]
+fn same_id_in_later_storage_is_skipped() {
+    let temp = TempDir::new().unwrap();
+    write_dbeaver_fixture(temp.path(), ONE, Some(CREDENTIALS)).unwrap();
+    fs::write(
+        temp.path().join("data-sources - copy.json"),
+        ONE.replace("회계", "사본"),
+    )
+    .unwrap();
+
+    let workspace = read_dbeaver(temp.path()).unwrap();
+
+    let names: Vec<&str> = workspace
+        .connections
+        .iter()
+        .map(|connection| connection.source.name.as_str())
+        .collect();
+    assert_eq!(names, ["회계"]);
+    assert!(
+        workspace.notices.iter().any(|notice| {
+            notice.contains("data-sources - copy.json")
+                && notice.ends_with("id가 같은 연결 1개는 건너뛰었다")
+        }),
+        "{:?}",
+        workspace.notices
+    );
+}
+
+/// 비밀번호나 키 글을 담은 JSON 값을 다 쓰면 글을 모두 지운다.
+#[test]
+fn wipe_json_clears_every_text() {
+    let mut value: serde_json::Value = serde_json::from_str(
+        r#"{"password": "s3cret", "list": [1, "key", {"inner": "pw"}], "flag": true}"#,
+    )
+    .unwrap();
+
+    wipe_json(&mut value);
+
+    assert_eq!(
+        value,
+        serde_json::json!({"password": "", "list": [1, "", {"inner": ""}], "flag": true})
+    );
 }
 
 #[test]

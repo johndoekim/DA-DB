@@ -15,6 +15,9 @@
 쓴다(예: scripts/fixtures/theme_seed, tabs_seed, commit_seed, history_seed). 복사한 .toml 파일(연결 목록, 작업 공간 목록)의 {{CONFIG_DIR}}은 임시
 설정 폴더 경로(백슬래시가 든 Windows 경로)로 바꾼다. 그래서 {{CONFIG_DIR}}은 TOML 작은따옴표 문자열('...') 안에만 쓴다.
 
+-Dbeaver는 DBeaver 가져오기(#74)가 처음 읽을 폴더다(DADB_DBEAVER_DIR, 예: scripts/fixtures/dbeaver_workspace). 주지 않아도 빈 임시
+폴더를 넘긴다. 자식 세션은 같은 사용자라 넘기지 않으면 사용자의 실제 DBeaver 파일을 읽는다.
+
 -Theme light|dark는 앱을 그 테마로 고정해 띄운다(DADB_PROBE_THEME). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS
 설정을 바꾸지 않고 다른 테마를 보려고 둔다. 기본값 os는 OS 설정을 따른다.
 
@@ -30,7 +33,7 @@
    다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
    'rclick:'로 시작하는 단계는 그 이름의 요소 가운데를 마우스 오른쪽 단추로 누른다(오른쪽 클릭 메뉴, #68). 'dclick:'은
    왼쪽 단추로 두 번 누른다('dclick:orders'). 'sclick:'은 Shift를 누른 채 왼쪽 단추로 한 번 누른다(결과 표 범위 선택, #82).
-   셋은 InvokePattern을 쓰지 않는다.
+   'click:'은 왼쪽 단추로 한 번 누른다. 단추를 사람이 마우스로 누를 때와 같게 볼 때 쓴다(#74). 넷은 InvokePattern을 쓰지 않는다.
    'clipboard' 단계는 그때 클립보드에 든 글을 출력한다. 앱이 복사한 글을 다른 프로그램이 읽는지 볼 때 쓴다(#68).
    'save:'로 시작하는 단계는 앱이 띄운 OS 저장 창에 그 경로를 넣고 [저장]을 누른다('save:C:\out\rows.csv', #83). 절대
    경로이고 아직 없는 파일이어야 한다(덮어쓰기 확인 창을 피한다). 저장 창이 10초 안에 뜨지 않으면 실패한다.
@@ -66,7 +69,9 @@ param(
   [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
   # 설정 폴더에 미리 넣을 파일이 든 폴더. 상대 경로는 지금 폴더를 기준으로 푼다.
   [string]$Seed = '',
-  [ValidateSet('os', 'light', 'dark')] [string]$Theme = 'os'
+  [ValidateSet('os', 'light', 'dark')] [string]$Theme = 'os',
+  # DBeaver 가져오기가 처음 읽을 폴더(#74). 상대 경로는 지금 폴더를 기준으로 푼다. 비우면 빈 임시 폴더다.
+  [string]$Dbeaver = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -76,6 +81,8 @@ if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼�
 $steps = @($Invoke | ForEach-Object { $_ -split '\|' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Seed) } else { '' }
 if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
+$dbeaverPath = if ($Dbeaver) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dbeaver) } else { '' }
+if ($dbeaverPath -and -not (Test-Path -LiteralPath $dbeaverPath -PathType Container)) { throw "-Dbeaver 폴더가 없다: $dbeaverPath" }
 
 # 'key:' 단계의 키 이름 → 가상 키 코드. 탐색 키는 확장 키로 보낸다(숫자 패드 키로 읽히지 않게).
 $virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; space = 0x20; period = 0xBE; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27; pageup = 0x21; pagedown = 0x22 }
@@ -190,12 +197,13 @@ function Wait-Named([string]$name) {
   $element
 }
 
-# 요소 가운데를 마우스로 누른다. 'rclick:'은 오른쪽 단추, 'dclick:'은 왼쪽 단추 두 번, 'sclick:'은 Shift를 누른 채 왼쪽 단추다.
+# 요소 가운데를 마우스로 누른다. 'rclick:'은 오른쪽 단추, 'dclick:'은 왼쪽 단추 두 번, 'sclick:'은 Shift를 누른 채 왼쪽 단추, 'click:'은 왼쪽 단추 한 번이다.
 function Invoke-MouseOn([string]$name, [string]$how) {
   $element = Wait-Named $name
   [CaptureApp]::Front($script:hwnd)
   $rect = $element.Current.BoundingRectangle
   [void][CaptureApp]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+  Start-Sleep -Milliseconds 200
   if ($how -eq 'rclick') { [CaptureApp]::RightClick() }
   elseif ($how -eq 'sclick') {
     # VK_SHIFT(0x10)를 누른 채 누르고 뗀다.
@@ -203,6 +211,7 @@ function Invoke-MouseOn([string]$name, [string]$how) {
     [CaptureApp]::LeftClick()
     [CaptureApp]::Key(0x10, $false, $true)
   }
+  elseif ($how -eq 'click') { [CaptureApp]::LeftClick() }
   else { [CaptureApp]::LeftClick(); [CaptureApp]::LeftClick() }
   "누름($how): $name"
   Start-Sleep -Milliseconds 400
@@ -220,6 +229,7 @@ function Invoke-Named([string]$name) {
   else {
     $rect = $element.Current.BoundingRectangle
     [void][CaptureApp]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+    Start-Sleep -Milliseconds 200
     [CaptureApp]::LeftClick()
     "누름: $name (마우스)"
   }
@@ -346,6 +356,7 @@ if ($seedPath) {
   }
 }
 $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+$psi.Environment['DADB_DBEAVER_DIR'] = if ($dbeaverPath) { $dbeaverPath } else { Join-Path $outDir 'dbeaver' }
 $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
 $proc = [Diagnostics.Process]::Start($psi)
 try {
@@ -378,6 +389,7 @@ try {
     elseif ($step.StartsWith('rclick:')) { Invoke-MouseOn $step.Substring(7) 'rclick' }
     elseif ($step.StartsWith('dclick:')) { Invoke-MouseOn $step.Substring(7) 'dclick' }
     elseif ($step.StartsWith('sclick:')) { Invoke-MouseOn $step.Substring(7) 'sclick' }
+    elseif ($step.StartsWith('click:')) { Invoke-MouseOn $step.Substring(6) 'click' }
     elseif ($step -eq 'clipboard') { "클립보드: $(Get-Clipboard -Raw)" }
     elseif ($step.StartsWith('save:')) { Save-InDialog $step.Substring(5) }
     elseif ($step.StartsWith('until:')) { Wait-Text $step.Substring(6) }

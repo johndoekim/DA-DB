@@ -15,7 +15,7 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 crates/
   app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, ssh, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait, Tunnel trait
-  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84)
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84), DBeaver 가져오기(dbeaver/, #74)
   ssh/          # dadb-ssh. SSH 터널(#29). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
     registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
@@ -713,9 +713,9 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 | 곳 | 맡는 것 |
 |---|---|
-| `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기. 막히는 호출을 그대로 내놓는다 |
+| `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기, DBeaver 파일 읽기와 바꾸기(#74). 막히는 호출을 그대로 내놓는다 |
 | app `ConnectionStore` | 연결 목록과 폴더(메모리, `ConnectionList`), 상태(`Loading`, `Ready`, `Unreadable`). 파일·키체인 일은 `dadb-io` 스레드에 보낸다 |
-| app `ConnectionPanel`, `connection_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기. 입력값 검증은 편집 대화상자에서만 한다. 대화상자는 DB 칸(새 연결은 고르고, 편집은 보이기만 한다)과 드라이버 모양대로의 칸을 그린다(#27, 아래) |
+| app `ConnectionPanel`, `connection_dialog`, `import_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기, DBeaver 가져오기(#74). 입력값 검증은 편집 대화상자에서만 한다. 대화상자는 DB 칸(새 연결은 고르고, 편집은 보이기만 한다)과 드라이버 모양대로의 칸을 그린다(#27, 아래) |
 
 **파일**: OS 설정 폴더 아래 `DA-DB/connections.toml`(Windows `%APPDATA%\DA-DB\connections.toml`). 환경변수 `DADB_CONFIG_DIR`가 있으면 그 폴더를 쓴다(측정·확인 스크립트가 쓴다). OS 설정 폴더는 `main`의 처음에 `dadb-config-dir` 스레드에서 찾고 창을 열 때 받는다(Windows 셸 API의 첫 호출이 3~5 ms라 UI 스레드에서 부르지 않는다, #72 18-20). 스레드를 띄우지 못하면 그 자리에서 찾는다.
 
@@ -789,6 +789,13 @@ commit = "auto"
 - 앱 저장소(`ConnectionStore`)는 이 함수를 부른 뒤 키체인 일 없이 파일만 쓴다. 목록을 읽지 못한 실행에서는 거절한다(`연결 목록을 고칠 수 없다(파일을 읽지 못했다)`).
 - **패널**: 폴더 먼저, 연결 나중이고 같은 종류는 파일 순서다. 깊이만큼 들여쓰고, 연결의 트리는 그 연결 깊이 아래로 들여쓴다. 폴더 펼침은 앱이 떠 있는 동안만 남는다(처음엔 모두 펼침). 접어도 안의 연결은 끊지 않고 그 트리 펼침도 남는다. 접은 폴더 안에 열린 연결이 있으면 폴더 행에 `열림 N`을 보이고, 그 가운데 운영 태그 연결이 있으면 빨간 `운영` 표시를 함께 붙인다(7절 "항상 눈에 띄게"). 목록을 고치지 않은 조작(같은 이름으로 이름 바꾸기 등)은 파일을 쓰지 않는다. 고른 행이 접은 폴더 안으로 숨으면 가장 가까운 보이는 위 폴더를 고른다.
 - 새 연결과 새 폴더는 고른 행의 자리에 만든다: 폴더 행이면 그 안, 연결 행이나 그 트리 행이면 그 연결이 든 폴더, 그 밖은 맨 위. 옮기기는 연결·폴더 행 메뉴의 `폴더로 옮기기` 하위 메뉴다(맨 위와 폴더 경로 `운영 / 서울`. 지금 자리는 체크 표시로, 같은 이름의 폴더가 이미 있는 곳은 `(같은 이름이 있다)`를 붙여 둘 다 누를 수 없다. `move_targets`의 `TargetState`). 만들거나 옮긴 뒤 그 폴더와 위 폴더를 펼친다.
+
+**DBeaver 가져오기**(#74, `config/src/dbeaver.rs`와 그 아래, `app/src/import_dialog.rs`): 정한 이유와 검토한 안은 [Task #74 수행계획서](../plans/task_74.md) 3절에 있다. 파일 형식은 DBeaver 문서와 소스(`DataSourceSerializerModern`)에서 확인했고 DBeaver 25.3.2의 실제 작업 공간으로 맞춰 봤다.
+- **읽는 파일**: 프로젝트의 `.dbeaver` 폴더(기본 `DBeaverData/workspace6/General/.dbeaver`. `DBeaverData`는 Windows `%APPDATA%`, Linux `$XDG_DATA_HOME`, macOS `~/Library` 아래)의 `data-sources.json`과 추가 저장소 `data-sources-<이름>.json`, 저장소마다 비밀번호 파일 `credentials-config.json`·`credentials-config-<이름>.json`이다. 사용자가 `DBeaverData`, 작업 공간, 프로젝트, `.dbeaver` 어느 것을 골라도 찾는다. 기본 위치는 앱을 시작할 때가 아니라 대화상자를 열 때 `dadb-io` 스레드에서 찾고(환경변수 `DADB_DBEAVER_DIR`가 있으면 그 폴더. 화면 캡처가 쓴다), 파일도 그 스레드에서 읽는다. 다른 저장소(백업 사본 등)에 이미 읽은 연결과 같은 id가 있으면 처음 것만 남기고 알린다(DBeaver 앱도 연결을 id로 하나만 둔다).
+- **비밀번호 파일**: AES-128-CBC(PKCS#7 채우기), DBeaver 소스의 고정 키, 파일 앞 16바이트가 IV다. 푼 바이트는 `Zeroizing`에, 비밀번호는 `Password`에 두고, 다 읽은 JSON 값(비밀번호 파일, 옛 판의 평문 비밀번호를 담을 수 있는 연결 파일, SSH 키 글을 담을 수 있는 처리기 속성)은 글을 0으로 덮는다. 비밀번호나 키 글을 담는 형에는 `Debug`가 없고, 오류 글은 고정 문구(파일 모양, 풀기, JSON)다(`serde_json` 오류 글은 값을 담을 수 있다). 파일이 없거나 풀지 못하면 그 저장소는 비밀번호 없이 읽고 대화상자 위에 알린다.
+- **바꾸기**(`plan_import`, 순수): DB는 대응 표(PostgreSQL·MySQL·SQLite)로 드라이버 id에 맞춘다. 표에 없거나 이 빌드에 없는 드라이버는 막는다. 프로필은 연결 대화상자와 같은 `build_profile`로 만들고, 검증 실패 글이 막힌 까닭이 된다. 연결 유형은 파일의 `connection-types` 정의를 따른다. DBeaver 앱은 기본 유형(`dev`, `test`, `prod`)도 사용자가 바꾼 값 그대로 적기 때문이다. 정의가 없는 기본 유형만 DBeaver의 처음 값을 쓴다. 실행 확인이나 데이터 변경 확인이 켜진 유형, id·이름에 `prod`·`운영`이 든 유형, 정의를 찾지 못한 사용자 유형은 운영 태그다(7절 "운영 DB를 눈에 띄게"를 놓치지 않는 쪽으로 둔다). 커밋은 `bootstrap.autocommit`, 없으면 유형의 자동 커밋이다. 읽기 전용은 그대로다. SSH는 비밀번호·키 파일 방식만 옮기고, 에이전트, DBeaver 안에 저장한 키, 점프 서버(`jumpServer.count`가 없어도 켜진 `jumpServer{i}`가 있으면), 원격 주소 지정, 네트워크 프로필(`config-profile`, 설정이 연결 파일에 없다)은 막는다. SSH가 아닌 켜진 처리기는 이름에 `ssl`이 들면 TLS 처리기다. PostgreSQL의 `sslMode`(libpq 이름)는 그대로 옮기되 `verify-ca`·`verify-full`은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다. MySQL은 `ssl.verify.server`(없으면 켜짐)이면 같은 검증, 아니면 `필수`다. 검증하던 연결을 검증 없이 옮기지 않으려는 것이다. 그 밖(프록시 등)은 막는다. 비밀번호는 `save-password`이고 값이 있고 키체인을 쓸 수 있을 때만 키체인, 아니면 "연결할 때 묻기"다. 옮기지 않은 설정(드라이버 속성, 시작 설정, 인증 방식)은 행 알림으로 보인다.
+- **더하기**(`apply_import`): 고른 연결만 더한다. 폴더는 DBeaver 경로대로 맨 위부터 찾고 없으면 만든다(같은 위 폴더의 같은 이름은 다시 쓴다). 같은 이름의 연결이 있는 행은 처음에 고르지 않고, 고르면 `이름 (2)`부터 빈 번호를 붙인다. DBeaver 안에서 이름이 겹치는 행끼리는 골라 둔 채 함께 고르면 번호가 붙는다고 알린다. 파일에 한 번 쓰고 연결마다 키체인 일을 한다(파일 저장이 실패하면 아래 "파일 저장이 실패한 변경의 키체인 일"과 같다).
+- **화면**: 패널 머리글 `⋯` 메뉴의 `DBeaver에서 가져오기…`와 빈 목록의 `DBeaver에서 가져오기` 버튼(목록을 고칠 수 없으면 꺼지거나 없다). 대화상자는 행마다 고르기 칸, 이름, `운영`·`읽기 전용` 표시, `DB · 폴더 / 경로`, 알림이나 막힌 까닭을 보인다. `다른 폴더…`로 다른 작업 공간을 읽는다. 가져오면 알림을 띄우고 가져온 연결이 든 폴더를 펼친다. 읽은 목록(비밀번호 포함)은 대화상자 폼만 들어 닫으면 버려진다.
 
 **키체인**: `keyring-core`와 OS별 저장소 크레이트를 직접 쓴다. 저장소를 주입받아 테스트는 메모리 키체인(`test-support` 기능)을 쓴다.
 - 항목: 서비스 `DA-DB`, 사용자 `connection/{id}/{종류}`. 종류는 `password`(DB), `ssh-password`, `ssh-passphrase`(SSH 키 암호)다(`SecretKind`, #29). Windows 자격 증명 관리자에는 `connection/{id}/password.DA-DB`처럼 보인다. 쓰지 않게 된 종류(인증 방식을 바꿈, 터널을 끔, 연결을 지움)의 항목은 지운다(`secret_changes`).

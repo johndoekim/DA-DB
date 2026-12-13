@@ -49,14 +49,47 @@ const DATABASES: [Database; 3] = [
     },
 ];
 
-/// DBeaver 기본 연결 유형. `connection-types`에 같은 id가 있어도 DBeaver 앱처럼 기본값을 쓴다.
+/// 연결에 유형이 없을 때 DBeaver 앱이 보는 유형.
 const DEFAULT_TYPE: &str = "dev";
 
+/// DBeaver 기본 연결 유형(`DBPConnectionType`의 DEV, TEST, PROD)의 처음 값.
+struct BuiltinType {
+    id: &'static str,
+    production: bool,
+    auto_commit: bool,
+}
+
+/// 기본 유형도 사용자가 DBeaver 설정에서 확인과 자동 커밋을 바꿀 수 있고, DBeaver 앱은 연결이 쓰는 유형을 바꾼 값
+/// 그대로 `connection-types`에 적는다(`DataSourceSerializerModern`). 그래서 파일의 정의를 먼저 쓰고, 정의가 없을 때만
+/// 이 값을 쓴다.
+const BUILTIN_TYPES: [BuiltinType; 3] = [
+    BuiltinType {
+        id: "dev",
+        production: false,
+        auto_commit: true,
+    },
+    BuiltinType {
+        id: "test",
+        production: false,
+        auto_commit: true,
+    },
+    BuiltinType {
+        id: "prod",
+        production: true,
+        auto_commit: false,
+    },
+];
+
+/// DBeaver 앱이 `jumpServer.count`가 없을 때 읽는 점프 서버 수(`SSHUtils.MAX_JUMP_SERVERS`).
+const MAX_JUMP_SERVERS: u32 = 5;
+
 pub(super) const DUPLICATE_NOTE: &str = "같은 이름의 연결이 있다. 고르면 이름에 번호를 붙인다";
+pub(super) const SAME_NAME_NOTE: &str =
+    "DBeaver에 같은 이름의 연결이 더 있다. 함께 고르면 뒤의 것에 번호를 붙인다";
 const NO_PASSWORD_NOTE: &str = "DBeaver에 저장된 비밀번호가 없어 연결할 때 묻는다";
 const NO_SSH_PASSWORD_NOTE: &str = "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻는다";
-const TLS_NOTE: &str =
-    "TLS 설정(인증서 검증)은 옮기지 않고 '필수'로 두었다. 검증하려면 편집에서 CA 파일을 고른다";
+const TLS_VERIFY_NOTE: &str = "TLS 인증서 검증은 '인증서 검증(전체)'로 옮겼다. CA 파일은 옮기지 않아 OS 인증서 \
+     저장소로 검증한다. DBeaver에서 CA 파일을 썼다면 편집에서 고른다";
 const BOOTSTRAP_NOTE: &str =
     "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았다";
 const EMPTY_FOLDER_NOTE: &str = "빈 폴더 이름은 건너뛰었다";
@@ -175,6 +208,7 @@ pub fn plan_import(
         .into_iter()
         .map(|connection| plan_item(connection, &types, drivers, &existing, keychain))
         .collect();
+    note_same_names(&mut items);
     items.sort_by_cached_key(|item| {
         (
             item.folder
@@ -240,6 +274,19 @@ fn plan_item(
         }
     }
     item
+}
+
+/// 가져올 수 있는 행끼리 이름이 같으면 알린다. 함께 고르면 [`apply_import`]가 뒤의 것에 번호를 붙인다.
+fn note_same_names(items: &mut [ImportItem]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in items.iter().filter(|item| item.state.importable()) {
+        *counts.entry(item.name.clone()).or_default() += 1;
+    }
+    for item in items.iter_mut().filter(|item| item.state.importable()) {
+        if counts.get(&item.name).is_some_and(|count| *count > 1) {
+            item.notes.push(SAME_NAME_NOTE.to_owned());
+        }
+    }
 }
 
 /// 프로필에 바로 쓰는 값.
@@ -351,24 +398,78 @@ fn build(
     Ok((profile, secrets))
 }
 
-/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS를 `필수`로 둔다. 그 밖은 가져오지 못한다.
+/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS 방식을 옮긴다([`tls_kind`]). 그 밖은
+/// 가져오지 못한다. 네트워크 프로필을 쓰면 처리기 설정이 연결 파일에 없어 가져오지 못한다.
 fn network_handlers<'a>(
     source: &'a SourceConnection,
     input: &mut ProfileInput,
     notes: &mut Vec<String>,
 ) -> Result<Option<&'a Handler>, String> {
+    let mut enabled = source
+        .handlers
+        .iter()
+        .filter(|handler| handler.enabled)
+        .peekable();
+    if let Some(profile) = source.config_profile.as_deref()
+        && enabled.peek().is_some()
+    {
+        return Err(format!(
+            "DBeaver 네트워크 프로필('{profile}')의 설정은 옮기지 못한다"
+        ));
+    }
     let mut ssh = None;
-    for handler in source.handlers.iter().filter(|handler| handler.enabled) {
+    for handler in enabled {
         if handler.id == "ssh_tunnel" {
             ssh = Some(handler);
         } else if handler.id.to_lowercase().contains("ssl") {
-            input.tls = TlsKind::Require;
-            notes.push(TLS_NOTE.to_owned());
+            input.tls = tls_kind(source, handler);
+            notes.push(if input.tls == TlsKind::VerifyFull {
+                TLS_VERIFY_NOTE.to_owned()
+            } else {
+                format!(
+                    "TLS는 '{}'로 옮겼다. 인증서 파일(CA, 클라이언트 인증서)은 옮기지 않았다",
+                    input.tls.label()
+                )
+            });
         } else {
             return Err(format!("네트워크 처리기({})는 옮기지 못한다", handler.id));
         }
     }
     Ok(ssh)
+}
+
+/// 켜진 TLS 처리기의 방식. PostgreSQL 처리기는 libpq 이름의 `sslMode`를 쓰고, MySQL 처리기는 `ssl.verify.server`
+/// (없으면 켜짐)로 서버 인증서를 검증한다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로
+/// 옮긴다. 검증을 끈 채 옮기면 가로채기를 막지 못하고 알아채기도 어렵다. 모르는 꼴이면 `필수`다.
+fn tls_kind(source: &SourceConnection, handler: &Handler) -> TlsKind {
+    if let Some(mode) = handler.text("sslMode") {
+        return match mode.to_ascii_lowercase().as_str() {
+            "disable" => TlsKind::Disable,
+            "allow" | "prefer" => TlsKind::Prefer,
+            "verify-ca" | "verify-full" => TlsKind::VerifyFull,
+            _ => TlsKind::Require,
+        };
+    }
+    let mysql = source.provider.as_deref() == Some("mysql");
+    if handler.flag("ssl.verify.server").unwrap_or(mysql) {
+        TlsKind::VerifyFull
+    } else {
+        TlsKind::Require
+    }
+}
+
+/// SSH 터널이 점프 서버를 거치는지. DBeaver 앱(`SSHUtils.loadHostConfigurations`)은 `jumpServer.count`(없으면
+/// [`MAX_JUMP_SERVERS`])까지 `jumpServer{i}.enabled`가 켜진 동안 점프 서버를 읽는다. 수가 0보다 크면 켜짐 표시가
+/// 없어도 막는다(옛 꼴).
+fn uses_jump_server(handler: &Handler) -> bool {
+    match handler
+        .text("jumpServer.count")
+        .and_then(|count| count.parse::<u32>().ok())
+    {
+        Some(count) => count > 0,
+        None => (0..MAX_JUMP_SERVERS)
+            .any(|index| handler.flag(&format!("jumpServer{index}.enabled")) == Some(true)),
+    }
 }
 
 /// 서버 주소: 호스트, 포트(없으면 드라이버 기본값), DB. `URL` 방식이면 JDBC URL에서 읽는다.
@@ -427,11 +528,7 @@ fn ssh_input(
     keychain: bool,
     notes: &mut Vec<String>,
 ) -> Result<(SshInput, Option<Password>, Option<Password>), String> {
-    if handler
-        .text("jumpServer.count")
-        .and_then(|count| count.parse::<u32>().ok())
-        .is_some_and(|count| count > 0)
-    {
+    if uses_jump_server(handler) {
         return Err("SSH 점프 서버는 옮기지 못한다".to_owned());
     }
     if handler.text("remoteHost").is_some() || handler.text("remotePort").is_some() {
@@ -490,39 +587,46 @@ fn ssh_input(
     })
 }
 
-/// 연결 유형에서 운영 표시와 커밋 방식. 기본 유형이 아니면 판단 근거를 알림에 넣는다.
+/// 연결 유형에서 운영 표시와 커밋 방식. 파일의 정의를 먼저 쓰고([`BUILTIN_TYPES`]), 판단이 기본 유형의 처음 값과
+/// 다르거나 사용자가 만든 유형이면 근거를 알림에 넣는다.
 fn connection_type(
     source: &SourceConnection,
     types: &[ConnectionType],
     notes: &mut Vec<String>,
 ) -> (ConnectionTag, CommitMode) {
     let id = source.connection_type.as_deref().unwrap_or(DEFAULT_TYPE);
-    let (production, auto_commit) = match id {
-        "dev" | "test" => (false, true),
-        "prod" => (true, false),
-        _ => {
-            if let Some(kind) = types.iter().find(|kind| kind.id == id) {
-                let name = kind.name.as_deref().unwrap_or(id);
-                let reason = if kind.confirm_execute {
-                    Some("실행 확인이 켜져 있어")
-                } else if kind.confirm_data_change {
-                    Some("데이터 변경 확인이 켜져 있어")
-                } else if looks_production(id) || looks_production(name) {
-                    Some("이름에 운영 표시가 있어")
-                } else {
-                    None
-                };
+    let builtin = BUILTIN_TYPES.iter().find(|builtin| builtin.id == id);
+    let (production, auto_commit) = match (types.iter().find(|kind| kind.id == id), builtin) {
+        (Some(kind), _) => {
+            let name = kind.name.as_deref().unwrap_or(id);
+            let reason = if kind.confirm_execute {
+                Some("실행 확인이 켜져 있어")
+            } else if kind.confirm_data_change {
+                Some("데이터 변경 확인이 켜져 있어")
+            } else if looks_production(id) || looks_production(name) {
+                Some("이름에 운영 표시가 있어")
+            } else {
+                None
+            };
+            let production = reason.is_some();
+            if builtin.is_none_or(|builtin| builtin.production != production) {
                 notes.push(match reason {
                     Some(reason) => format!("연결 유형 '{name}': {reason} 운영으로 두었다"),
                     None => format!("연결 유형 '{name}': 확인 설정이 꺼져 있어 운영이 아니다"),
                 });
-                (reason.is_some(), kind.auto_commit.unwrap_or(true))
-            } else {
-                notes.push(format!(
-                    "연결 유형 '{id}'의 정의를 찾지 못해 운영으로 두었다"
-                ));
-                (true, true)
             }
+            let auto_commit = kind
+                .auto_commit
+                .or(builtin.map(|builtin| builtin.auto_commit))
+                .unwrap_or(true);
+            (production, auto_commit)
+        }
+        (None, Some(builtin)) => (builtin.production, builtin.auto_commit),
+        (None, None) => {
+            notes.push(format!(
+                "연결 유형 '{id}'의 정의를 찾지 못해 운영으로 두었다"
+            ));
+            (true, true)
         }
     };
     let tag = if production {

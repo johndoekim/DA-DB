@@ -279,9 +279,48 @@ fn connection_types_map_to_tag() {
     assert!(notes("safe").contains("운영이 아니다"));
     assert!(notes("my-prod").contains("이름에 운영 표시"));
     assert!(notes("ghost").contains("'ghost'의 정의를 찾지 못해 운영으로 두었다"));
-    // 기본 유형은 유형 알림이 없고, 파일에 다시 적힌 정의를 따르지 않는다.
+    // 판단이 기본 유형의 처음 값과 같으면 유형 알림이 없다. `prod`는 확인을 꺼도 이름으로 운영이다.
     assert!(!notes("prod").contains("연결 유형") && !notes("dev").contains("연결 유형"));
     assert_eq!(profile(&plan, "qa").tag, ConnectionTag::Production);
+}
+
+/// DBeaver 앱은 기본 유형(dev, test, prod)도 사용자가 바꾼 값 그대로 파일에 적는다. 그 정의를 따른다.
+#[test]
+fn builtin_types_follow_file_definition() {
+    let with_type = |name: &str, kind: &str| pg(name, &format!(r#", "type": "{kind}""#));
+    let plan = plan(
+        &source_with(
+            &[
+                ("a", &with_type("test-checked", "test")),
+                ("b", &with_type("prod-auto", "prod")),
+                ("c", &with_type("dev-plain", "dev")),
+            ],
+            r#", "connection-types": {
+                "test": {"name": "Test", "auto-commit": true, "confirm-execute": true},
+                "prod": {"name": "Production", "auto-commit": true, "confirm-execute": true},
+                "dev": {"name": "Development", "auto-commit": false}
+            }"#,
+        ),
+        None,
+    );
+
+    assert_eq!(item(&plan, "test-checked").tag, ConnectionTag::Production);
+    assert!(
+        item(&plan, "test-checked")
+            .notes
+            .join("\n")
+            .contains("연결 유형 'Test': 실행 확인이 켜져 있어 운영으로 두었다")
+    );
+    assert_eq!(profile(&plan, "prod-auto").commit, CommitMode::Auto);
+    assert_eq!(item(&plan, "prod-auto").tag, ConnectionTag::Production);
+    assert_eq!(profile(&plan, "dev-plain").commit, CommitMode::Manual);
+    assert_eq!(item(&plan, "dev-plain").tag, ConnectionTag::Untagged);
+    assert!(
+        !item(&plan, "dev-plain")
+            .notes
+            .join("\n")
+            .contains("연결 유형")
+    );
 }
 
 #[test]
@@ -474,36 +513,124 @@ fn unsupported_tunnels_are_blocked() {
     assert_eq!(blocked(&plan, "none"), "SSH 사용자를 입력한다");
 }
 
+/// 점프 서버 수가 없으면 DBeaver 앱은 켜진 점프 서버를 그대로 읽는다(`SSHUtils`). 수가 없어도 켜진 점프 서버가
+/// 있으면 막는다.
 #[test]
-fn tls_handler_sets_require_and_notes() {
+fn jump_servers_without_count_are_blocked() {
     let plan = plan(
         &source(&[
             (
                 "a",
                 &pg(
-                    "tls",
-                    r#", "handlers": {"postgre_ssl": {"enabled": true, "properties": {"sslMode": "verify-full"}}}"#,
+                    "jump-flag",
+                    &ssh(
+                        r#", "user": "u", "jumpServer0.enabled": true, "jumpServer0.host": "gate""#,
+                    ),
                 ),
             ),
-            ("b", &pg("plain", "")),
+            (
+                "b",
+                &pg(
+                    "jump-text",
+                    &ssh(r#", "user": "u", "jumpServer1.enabled": "true""#),
+                ),
+            ),
+            (
+                "c",
+                &pg(
+                    "jump-off",
+                    &ssh(
+                        r#", "user": "u", "jumpServer0.enabled": false, "jumpServer0.host": "gate""#,
+                    ),
+                ),
+            ),
+        ]),
+        None,
+    );
+
+    assert_eq!(blocked(&plan, "jump-flag"), "SSH 점프 서버는 옮기지 못한다");
+    assert_eq!(blocked(&plan, "jump-text"), "SSH 점프 서버는 옮기지 못한다");
+    assert_eq!(profile(&plan, "jump-off").ssh().unwrap().host, "bastion");
+}
+
+/// TLS 처리기의 검증 설정을 옮긴다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다.
+#[test]
+fn tls_handler_keeps_verification() {
+    let tls = |name: &str, properties: &str| {
+        pg(
+            name,
+            &format!(
+                r#", "handlers": {{"postgre_ssl": {{"enabled": true, "properties": {{{properties}}}}}}}"#
+            ),
+        )
+    };
+    let mysql = |name: &str, properties: &str| {
+        format!(
+            r#"{{"provider": "mysql", "driver": "mysql8", "name": "{name}",
+                "configuration": {{"host": "my.example", "database": "app", "user": "root",
+                "handlers": {{"mysql_ssl": {{"enabled": true, "properties": {{{properties}}}}}}}}}}}"#
+        )
+    };
+    let plan = plan(
+        &source(&[
+            ("a", &tls("full", r#""sslMode": "verify-full""#)),
+            ("b", &tls("ca", r#""sslMode": "VERIFY-CA""#)),
+            ("c", &tls("require", r#""sslMode": "require""#)),
+            ("d", &tls("prefer", r#""sslMode": "prefer""#)),
+            ("e", &tls("disable", r#""sslMode": "disable""#)),
+            ("f", &tls("unknown", "")),
+            ("g", &mysql("my-default", "")),
+            ("h", &mysql("my-verify", r#""ssl.verify.server": "true""#)),
+            ("i", &mysql("my-off", r#""ssl.verify.server": false"#)),
+            ("j", &pg("plain", "")),
+        ]),
+        None,
+    );
+
+    let mode = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
+    let notes = |name: &str| item(&plan, name).notes.join("\n");
+    for name in ["full", "ca", "my-default", "my-verify"] {
+        assert_eq!(mode(name), TlsMode::VerifyFull { ca_file: None }, "{name}");
+        assert!(notes(name).contains(TLS_VERIFY_NOTE), "{name}");
+    }
+    for name in ["require", "unknown", "my-off"] {
+        assert_eq!(mode(name), TlsMode::Require, "{name}");
+        assert!(notes(name).contains("TLS는 '필수'로 옮겼다"), "{name}");
+    }
+    assert_eq!(mode("prefer"), TlsMode::Prefer);
+    assert_eq!(mode("disable"), TlsMode::Disable);
+    assert_eq!(mode("plain"), TlsMode::Prefer);
+    assert!(!notes("plain").contains("TLS"));
+}
+
+/// 네트워크 프로필을 쓰는 연결은 처리기 설정이 연결 파일에 없어(켜짐만 적힌다) 프로필 이름을 들어 막는다.
+#[test]
+fn network_profile_handlers_are_blocked() {
+    let plan = plan(
+        &source(&[
+            (
+                "a",
+                &pg(
+                    "profiled",
+                    r#", "config-profile": "사무실", "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true}}"#,
+                ),
+            ),
+            (
+                "b",
+                &pg(
+                    "profile-off",
+                    r#", "config-profile": "사무실", "handlers": {"ssh_tunnel": {"enabled": false}}"#,
+                ),
+            ),
         ]),
         None,
     );
 
     assert_eq!(
-        profile(&plan, "tls").network().unwrap().tls,
-        TlsMode::Require
+        blocked(&plan, "profiled"),
+        "DBeaver 네트워크 프로필('사무실')의 설정은 옮기지 못한다"
     );
-    assert!(
-        item(&plan, "tls")
-            .notes
-            .iter()
-            .any(|note| note.contains("TLS"))
-    );
-    assert_eq!(
-        profile(&plan, "plain").network().unwrap().tls,
-        TlsMode::Prefer
-    );
+    assert!(profile(&plan, "profile-off").ssh().is_none());
 }
 
 #[test]
@@ -597,6 +724,44 @@ fn duplicate_names_start_unselected() {
         .map(|index| plan.items[index].name.as_str())
         .collect();
     assert_eq!(chosen, ["새것"]);
+}
+
+/// DBeaver 안에서 이름이 겹치는 행은 함께 골라져 있고, 함께 고르면 번호가 붙는다고 알린다. 막힌 행은 세지 않는다.
+#[test]
+fn same_names_in_workspace_are_noted() {
+    let plan = plan(
+        &source(&[
+            ("a", &pg("local", "")),
+            ("b", &pg("local", r#", "type": "dev""#)),
+            ("c", &pg("solo", "")),
+            (
+                "d",
+                r#"{"provider": "sqlserver", "driver": "microsoft", "name": "solo"}"#,
+            ),
+        ]),
+        None,
+    );
+
+    let noted: Vec<(&str, bool)> = plan
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.name.as_str(),
+                item.notes.contains(&SAME_NAME_NOTE.to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        noted,
+        [
+            ("local", true),
+            ("local", true),
+            ("solo", false),
+            ("solo", false)
+        ]
+    );
+    assert_eq!(plan.initially_chosen().len(), 3);
 }
 
 #[test]

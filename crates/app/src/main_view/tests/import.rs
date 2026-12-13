@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 
 use dadb_config::{
     ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, NetworkProfile,
-    PasswordStorage, ProfileTarget, SecretKind, plan_import, read_dbeaver, write_dbeaver_fixture,
+    PasswordStorage, ProfileTarget, SecretChange, SecretKind, plan_import, read_dbeaver,
+    write_dbeaver_fixture,
 };
 use dadb_core::{AccessMode, CommitMode, NetworkDefaults, TargetForm, TlsMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::{
-    Fixture, Probes, click, exists, open_with_drivers, profiles, settle, shown, wait_ready,
-    wait_saved,
+    Fixture, Probes, break_file, click, exists, open_with_drivers, profiles, resave, restore_file,
+    settle, shown, store_error, wait_ready, wait_saved,
 };
 use crate::connection_store::StoreState;
 use crate::fake_driver::FakeDriver;
@@ -435,6 +436,34 @@ fn answer(cx: &mut TestAppContext, path: &Path) {
     let path = path.to_owned();
     cx.simulate_path_prompt_response(move |_| Some(vec![path]));
     cx.run_until_parked();
+}
+
+/// 목록 파일을 쓰지 못하면 가져온 비밀번호를 키체인에 먼저 쓰지 않고 남긴다. 다음 저장이 되면 그때 쓴다.
+#[gpui_kit::test]
+fn failed_save_keeps_imported_passwords_for_next_save(cx: &mut TestAppContext) {
+    let seeded = ConnectionList::from_parts(vec![(local(1, "로컬"), None)], Vec::new()).unwrap();
+    let (handle, view, fx) = open(cx, &seeded, true);
+    open_dialog(cx, handle);
+    let text = break_file(&fx);
+
+    import(cx, handle, &view);
+
+    let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
+    assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+    let orders = list(cx, &view)
+        .connections()
+        .iter()
+        .find(|profile| profile.name == "주문 DB")
+        .map(|profile| profile.id)
+        .unwrap();
+    assert_eq!(fx.password(orders), None);
+
+    restore_file(&fx, &text);
+    resave(cx, &view, "로컬 2", SecretChange::Keep);
+
+    assert_eq!(store_error(cx, &view), None);
+    assert_eq!(fx.password(orders).as_deref(), Some("orders-pw"));
+    assert!(fx.file().contains("주문 DB"), "{}", fx.file());
 }
 
 /// 취소하면 아무것도 더하지 않고 파일도 쓰지 않는다.
