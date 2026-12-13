@@ -394,16 +394,24 @@ impl ResultRows {
                 saved.chunks.push(Arc::clone(chunk));
                 continue;
             }
-            let mut values = chunk.values.clone();
-            for (row, col, value) in changed {
-                values[row * chunk.width + col] = value;
+            // 남는 행만 한 번 복사하고 바뀐 칸을 덮는다(#71 최종 검토: 묶음을 통째로 복사한 뒤 다시 거르면 두 번 복사한다).
+            let mut changed = changed.into_iter().peekable();
+            let mut values =
+                Vec::with_capacity(chunk.row_count().saturating_sub(gone.len()) * chunk.width);
+            for (row, cells_of_row) in chunk.values.chunks(chunk.width).enumerate() {
+                let kept = gone.binary_search(&(start + row)).is_err();
+                let base = values.len();
+                if kept {
+                    values.extend(cells_of_row.iter().cloned());
+                }
+                while let Some((_, col, value)) =
+                    changed.next_if(|&(changed_row, _, _)| changed_row == row)
+                {
+                    if kept {
+                        values[base + col] = value;
+                    }
+                }
             }
-            let values: Vec<Value> = values
-                .chunks(chunk.width)
-                .enumerate()
-                .filter(|(row, _)| gone.binary_search(&(start + row)).is_err())
-                .flat_map(|(_, row)| row.iter().cloned())
-                .collect();
             if values.is_empty() {
                 continue;
             }

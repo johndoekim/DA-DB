@@ -24,7 +24,9 @@ use super::{
 use crate::confirm_dialog::SAVE_SQL_LABEL;
 use crate::fake_driver::{FakeCatalog, FakeState, FakeWrite};
 use crate::main_view::MainView;
-use crate::query_state::{EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, QueryState};
+use crate::query_state::{
+    EDIT_KEY_CLASH_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, QueryState,
+};
 use crate::result_panel::SaveEdits;
 
 /// `fake_items` 첫 행(id 1)의 `name_en`을 `renamed`로 바꾸는 저장 문장.
@@ -660,4 +662,23 @@ fn reconnect_during_save_frees_connection(cx: &mut TestAppContext) {
     open_save(cx, handle);
     confirm_save(cx, handle, &view);
     assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+}
+
+/// 키를 함께 저장할 다른 행의 키로 바꾸면 저장하지 않는다(#71 최종 검토). 그 행이 그사이 지워졌으면 그 행의
+/// `DELETE`가 키를 바꾼 행을 지운다.
+#[gpui_kit::test]
+fn key_moved_onto_other_touched_row_is_refused(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = items(cx);
+    select_cell(cx, handle, &view, 2, ID);
+    press(cx, handle, "delete");
+    edit(cx, handle, &view, (0, ID), "3");
+    assert_eq!(edit_count(cx, &view), 2);
+    let before = executed(&state).len();
+
+    click(cx, handle, "edit-save");
+
+    assert_eq!(wait_notice(cx, handle), EDIT_KEY_CLASH_TEXT);
+    assert!(!exists(cx, handle, "save-run"));
+    assert_eq!(executed_since(&state, before), Vec::<String>::new());
+    assert_eq!(edit_count(cx, &view), 2);
 }

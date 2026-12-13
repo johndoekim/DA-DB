@@ -339,6 +339,9 @@ pub struct FakeState {
     /// 켜면 `rollback to`가 서버 에러(3B001)로 실패한다. MySQL 교착 상태처럼 서버가 트랜잭션 전체를 되돌려 저장점이 없는
     /// 경우다(#71).
     pub fail_savepoint_rollback: AtomicBool,
+    /// 켜면 `savepoint`가 취소(57014)로 실패하고 트랜잭션이 실패 상태가 된다. `PostgreSQL`에서 저장점을 여는 문장이
+    /// 취소된 경우다(#71 최종 검토).
+    pub fail_savepoint_open: AtomicBool,
 }
 
 /// 쓰기 문장 하나의 가짜 결과(#71).
@@ -906,6 +909,10 @@ impl FakeConnection {
                 );
             }
             _ => {}
+        }
+        if first == "savepoint" && self.state.fail_savepoint_open.load(Ordering::SeqCst) {
+            self.transaction.set(TransactionStatus::Failed);
+            return refused("57014", "canceling statement due to user request");
         }
         if first == "rollback" {
             if self.state.fail_savepoint_rollback.load(Ordering::SeqCst) {

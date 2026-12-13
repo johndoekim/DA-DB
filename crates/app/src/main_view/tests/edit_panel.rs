@@ -382,6 +382,25 @@ fn null_cell_is_edited_in_panel(cx: &mut TestAppContext) {
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("back"));
     assert!(!exists(cx, handle, "value-null"));
     assert_eq!(edit_count(cx, &view), 1);
+
+    // NULL에서 글을 쓰고 지운 뒤 적용하면 빈 글자다(#71 최종 검토). 칸 입력란은 빈 글을 NULL 그대로로 본다.
+    // 적용한 뒤 포커스는 패널에 있어 표 칸을 다시 고른다.
+    pick(cx, handle, &view, 0, NAME_EN);
+    dispatch(cx, handle, &SetCellNull);
+    settle(cx, |cx| {
+        render(cx, handle);
+        exists(cx, handle, "value-null")
+    });
+    type_in_panel(cx, handle, &view, "x");
+    replace_in_panel(cx, handle, &view, |window, cx| {
+        window.press("backspace", cx);
+    });
+    assert!(!disabled(cx, handle, "value-apply"));
+    apply(cx, handle);
+
+    assert!(!exists(cx, handle, "value-null"));
+    assert!(exists(cx, handle, "value-empty"));
+    assert_eq!(edit_count(cx, &view), 1);
 }
 
 #[gpui_kit::test]

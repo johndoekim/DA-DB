@@ -468,6 +468,13 @@ impl ValuePanel {
             return None;
         }
         let text = self.editor.as_ref()?.state.read(cx).value();
+        // NULL은 빈 에디터로 보인다. 글을 바꿨다가 비우면 빈 글자로 바꾸려는 것이다(#71 최종 검토).
+        if matches!(
+            self.shown.as_ref().map(|shown| &shown.view),
+            Some(ValueView::Null)
+        ) {
+            return Some(text);
+        }
         let original =
             shown_value(self.shown.as_ref()).map_or("", |value| layout_text(self.layout, value));
         (text.as_ref() != original).then_some(text)

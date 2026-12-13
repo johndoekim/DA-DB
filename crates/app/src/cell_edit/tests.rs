@@ -200,3 +200,32 @@ fn fits_counts_only_new_rows() {
     assert!(buffer.fits([SAVE_LIMIT + 1, SAVE_LIMIT + 1]));
     assert!(!buffer.fits([SAVE_LIMIT + 1, SAVE_LIMIT + 2]));
 }
+
+/// 키를 바꾼 행의 새 키가 함께 저장할 다른 행의 원래 키와 같으면 찾는다(#71 최종 검토). 그 행이 그사이 지워졌으면 그
+/// 행의 문장이 키를 바꾼 행을 가리킨다.
+#[test]
+fn key_moved_onto_other_touched_row_is_found() {
+    let (target, columns, rows) = result(4);
+    let clash = |buffer: &EditBuffer| buffer.moves_key_onto_touched_row(&target, &columns, &rows);
+
+    let mut buffer = EditBuffer::default();
+    buffer.set((1, 1), Value::Int(5), &Value::Int(20), &columns);
+    assert!(!clash(&buffer), "키를 바꾸지 않았다");
+    // 함께 저장하지 않는 행(키 3)의 키로 바꾸면 서버의 고유 검사에 맡긴다.
+    buffer.set((0, 0), Value::Int(3), &Value::Int(1), &columns);
+    assert!(!clash(&buffer));
+    // 함께 저장할 행(키 2)의 키로 바꾼다.
+    buffer.set((0, 0), Value::Int(2), &Value::Int(1), &columns);
+    assert!(clash(&buffer));
+
+    // 지울 행의 키도 같다.
+    let mut buffer = EditBuffer::default();
+    buffer.set((0, 0), Value::Int(4), &Value::Int(1), &columns);
+    assert!(!clash(&buffer));
+    buffer.mark_deleted([3]);
+    assert!(clash(&buffer));
+    // 키를 바꾼 행 자신을 지우면 `DELETE`만 나가 키를 바꾸지 않는다.
+    buffer.unmark_deleted([3]);
+    buffer.mark_deleted([0]);
+    assert!(!clash(&buffer));
+}

@@ -29,6 +29,17 @@ pub(crate) enum Begin {
     Closed,
 }
 
+/// 문장을 시작할 때 취소를 어떻게 다루는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// 취소된 실행이면 시작하지 않는다. 실행 중에 온 취소는 서버에 보낸다.
+    Statement,
+    /// 취소된 실행이어도 시작한다. 실행 중에 온 취소는 서버에 보낸다.
+    Command,
+    /// 취소된 실행이어도 시작하고, 실행 중에 온 취소를 서버에 보내지 않는다.
+    Shielded,
+}
+
 #[derive(Default)]
 struct GateState {
     /// 지금 문장을 실행 중인(결과를 열고 있는 경우 포함) 실행.
@@ -108,17 +119,25 @@ impl CancelGate {
     /// 시작하면 같은 잠금 안에서 드라이버의 취소 표시를 지우고 "실행 중"을 기록한다. 그래서 이 뒤에 온
     /// 취소만 이 문장의 표시를 남긴다.
     pub(crate) async fn begin(&self, run: RunId, wait: Duration) -> Begin {
-        self.begin_with(run, wait, true).await
+        self.begin_with(run, wait, Start::Statement).await
     }
 
     /// 커밋·롤백과 커밋 방식 바꾸기를 시작하기 전에 부른다. [`Self::begin`]과 같지만 뒤 실행의 취소(`cancelled_upto`)를
     /// 보지 않는다. 화면은 이 명령을 취소하지 않으므로, 줄 서 있는 동안 뒤 실행을 취소했다고 커밋을 건너뛰지 않는다(#63
     /// 최종 검토).
     pub(crate) async fn begin_command(&self, run: RunId, wait: Duration) -> Begin {
-        self.begin_with(run, wait, false).await
+        self.begin_with(run, wait, Start::Command).await
     }
 
-    async fn begin_with(&self, run: RunId, wait: Duration, honor_cancel: bool) -> Begin {
+    /// 셀 편집 저장을 되돌리는 문장을 시작하기 전에 부른다(#71 최종 검토). [`Self::begin_command`]처럼 취소된 실행이어도
+    /// 시작하되 "실행 중"을 기록하지 않는다. 되돌리는 동안 그 저장을 다시 취소해도(취소 단추를 또 누름, 탭 닫기, 세션
+    /// 버리기) 서버에 취소를 보내지 않는다. `ROLLBACK TO SAVEPOINT`가 서버에서 취소되면 저장점까지가 아니라 앞서 열린
+    /// 트랜잭션 전체를 롤백하게 된다. 나가 있는 취소 요청은 다른 문장처럼 기다린다.
+    pub(crate) async fn begin_shielded(&self, run: RunId, wait: Duration) -> Begin {
+        self.begin_with(run, wait, Start::Shielded).await
+    }
+
+    async fn begin_with(&self, run: RunId, wait: Duration, start: Start) -> Begin {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let mut settled = pin!(self.settled.notified());
@@ -129,12 +148,13 @@ impl CancelGate {
                 if state.closed {
                     return Begin::Closed;
                 }
-                if honor_cancel && state.cancelled_upto.is_some_and(|upto| run <= upto) {
+                if start == Start::Statement && state.cancelled_upto.is_some_and(|upto| run <= upto)
+                {
                     return Begin::Cancelled;
                 }
                 if state.in_flight == 0 || tokio::time::Instant::now() >= deadline {
                     self.handle.reset();
-                    state.executing = Some(run);
+                    state.executing = (start != Start::Shielded).then_some(run);
                     state.cancel_sent = None;
                     return Begin::Go;
                 }
@@ -345,6 +365,25 @@ mod tests {
         gate.end();
         gate.close();
         assert_eq!(gate.begin_command(R2, WAIT).await, Begin::Closed);
+    }
+
+    /// 저장 되돌리기(#71 최종 검토)는 취소된 저장이어도 시작하고, 도는 동안 그 저장을 다시 취소하거나 세션을 버려도
+    /// 서버에 취소를 보내지 않는다. 끝난 뒤의 문장은 다시 보통대로 취소를 받는다.
+    #[tokio::test]
+    async fn shielded_undo_is_not_cancelled_on_server() {
+        let recorder = Recorder::with_delays(&[]);
+        let gate = gate(&recorder);
+        gate.cancel(R1);
+
+        assert_eq!(gate.begin_shielded(R1, WAIT).await, Begin::Go);
+        gate.cancel(R1);
+        gate.cancel_once(R1);
+        gate.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(recorder.cancels(), 0);
+        assert_eq!(recorder.log(), ["reset"]);
+        gate.end();
+        assert_eq!(gate.begin_shielded(R2, WAIT).await, Begin::Closed);
     }
 
     /// 취소를 기다리는 쪽은 그 실행(이나 뒤 실행)이 취소되면 깨어난다.

@@ -35,6 +35,13 @@ pub fn save_text(
         }
         Err(error) => error,
     };
+    // 커밋을 보낸 뒤 연결이 끊기면 서버가 커밋했는지 알 수 없다(#71 최종 검토). 되돌리기도 보내지 못한다.
+    if matches!(
+        &error.failure,
+        SaveFailure::Commit(dadb_core::QueryError::ConnectionLost(_))
+    ) {
+        return EDIT_SAVE_LOST_TEXT.to_owned();
+    }
     let failure = match &error.failure {
         SaveFailure::TransactionFailed => {
             "실패한 트랜잭션 안이라 저장하지 않았다. 먼저 롤백한다".to_owned()
@@ -73,6 +80,9 @@ pub fn save_text(
             "되돌리지 못했다: {}. 트랜잭션 상태를 보고 롤백한다",
             query_error_text(error)
         ),
+        Undo::LeftFailed => {
+            "앞서 열린 트랜잭션이 실패 상태가 됐다. 롤백해야 다음 문장을 실행할 수 있다".to_owned()
+        }
     };
     format!("{failure}. {undo}")
 }
@@ -1297,6 +1307,10 @@ pub const EDIT_SORTING_TEXT: &str = "정렬·거르기가 끝난 뒤 저장한�
 pub const EDIT_RUN_BUSY_TEXT: &str = "실행이 끝난 뒤 저장한다";
 /// 커밋·롤백이나 커밋 방식 바꾸기의 답을 기다리는 중에 저장하려 했다.
 pub const EDIT_COMMAND_BUSY_TEXT: &str = "커밋·롤백이 끝난 뒤 저장한다";
+/// 키를 바꾼 행의 새 키가 함께 저장할 다른 행의 원래 키와 같다(#71 최종 검토). 그 행이 그사이 지워졌으면 그 행의
+/// 문장이 키를 바꾼 행을 가리킨다.
+pub const EDIT_KEY_CLASH_TEXT: &str =
+    "바꾼 키가 함께 저장할 다른 행의 키와 같아 저장하지 않았다. 키를 바꾼 행을 따로 저장한다";
 /// 저장 확인 창이 떠 있는 사이 변경이 바뀌었다.
 pub const EDIT_CHANGED_TEXT: &str = "변경이 바뀌어 저장하지 않았다. 다시 저장한다";
 /// 저장을 취소하는 중이다.
@@ -1789,6 +1803,18 @@ mod tests {
             (
                 failed(SaveFailure::CommitRolledBack, Undo::RolledBack),
                 "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다). 저장하지 않고 되돌렸다",
+            ),
+            (
+                failed(SaveFailure::Wrap(server_error(None)), Undo::LeftFailed),
+                "트랜잭션을 열지 못해 저장하지 않았다: syntax error at or near \"fake\" (SQLSTATE 42601). 앞서 열린 트랜잭션이 실패 상태가 됐다. 롤백해야 다음 문장을 실행할 수 있다",
+            ),
+            // 커밋을 보낸 뒤 연결이 끊기면 커밋했는지 알 수 없다(#71 최종 검토).
+            (
+                failed(
+                    SaveFailure::Commit(QueryError::ConnectionLost("x".into())),
+                    Undo::Failed(QueryError::ConnectionLost("x".into())),
+                ),
+                super::EDIT_SAVE_LOST_TEXT,
             ),
         ];
         for (text, expected) in cases {

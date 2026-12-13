@@ -37,11 +37,11 @@ use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::cell_edit::{CELL_EDITOR_MAX_BYTES, EDITOR_LABEL, EditBuffer, EditColumns, SavedEdits};
 use crate::query_state::{
-    EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_LAST_RESULT_TEXT,
-    EDIT_LIMIT_TEXT, EDIT_LONG_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT,
-    EDIT_PANEL_DROPPED_TEXT, EDIT_SAVE_CANCELLING_TEXT, EDIT_SAVE_LOST_TEXT,
-    EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT, edit_count_text,
-    edit_target_failed_text, query_error_text, save_text, saving_text,
+    EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_KEY_CLASH_TEXT,
+    EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT, EDIT_LONG_TEXT, EDIT_MULTILINE_TEXT,
+    EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_PANEL_DROPPED_TEXT, EDIT_SAVE_CANCELLING_TEXT,
+    EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT,
+    edit_count_text, edit_target_failed_text, query_error_text, save_text, saving_text,
 };
 use crate::session::{RunId, SaveError, SaveOutcome, SessionHandle};
 use crate::value_panel::{CellEditing, ValuePanel};
@@ -1151,7 +1151,10 @@ impl ResultPanel {
             return Err(EDIT_SORTING_TEXT.into());
         }
         let TargetState::Ready {
-            target, dialect, ..
+            target,
+            columns,
+            dialect,
+            ..
         } = &edit.target
         else {
             return Err(EDIT_CHECKING_TEXT.into());
@@ -1160,6 +1163,12 @@ impl ResultPanel {
             .buffer
             .statements(target, &delegate.rows, *dialect, &delegate.zone)
             .map_err(|error| SharedString::from(error.to_string()))?;
+        if edit
+            .buffer
+            .moves_key_onto_touched_row(target, columns, &delegate.rows)
+        {
+            return Err(EDIT_KEY_CLASH_TEXT.into());
+        }
         Ok(SavePlan {
             count: statements.len(),
             statements,
@@ -1278,7 +1287,8 @@ impl ResultPanel {
     }
 
     /// 세션을 버렸다(연결 끊김, 끊기). 기다리던 저장은 답이 오지 않으니 끝내고, 저장한 변경이 든 트랜잭션은 서버가
-    /// 롤백하니 알린다. 저장하지 않은 변경은 남는다(다시 연결해 저장할 수 있다).
+    /// 롤백하니 알린다. 저장하지 않은 변경은 남아 보이고, 다시 연결·끊기·닫기 전에 버릴지 묻는다(다시 연결하면 결과를
+    /// 비우므로 그 변경을 저장할 수는 없다).
     pub(super) fn edit_session_dropped(&mut self, cx: &mut Context<Self>) {
         let (saving, uncommitted) = self.live.update(cx, |table, cx| {
             let edit = &mut table.delegate_mut().edit;

@@ -185,6 +185,8 @@ pub enum Undo {
     WholeTransaction,
     /// 되돌리기가 실패했다. 트랜잭션 상태는 상태 칸을 본다.
     Failed(QueryError),
+    /// 바꾼 것은 없지만 저장점을 열다 실패해 앞서 열린 트랜잭션이 실패 상태가 됐다(PostgreSQL, #71 최종 검토).
+    LeftFailed,
 }
 
 /// 마지막이 아닌 문장의 결과.
@@ -967,19 +969,27 @@ fn session_closed() -> QueryError {
     QueryError::ConnectionLost("세션을 닫았다".into())
 }
 
-/// 저장 문장 하나를 보낸다. 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은 뒤에 보낸다. `honor_cancel`이면 취소된
-/// 실행은 보내지 않는다. 되돌리기는 취소를 보지 않는다([`CancelGate::begin_command`]): 취소한 저장도 되돌려야 하기 때문이다.
+/// 저장 문장이 저장을 하는지, 되돌리는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveStep {
+    /// 감싸기·저장 문장·커밋. 취소된 저장이면 보내지 않고, 보내는 동안 온 취소는 서버에 보낸다.
+    Forward,
+    /// 되돌리기. 취소된 저장도 되돌려야 해서 보내고, 보내는 동안 온 취소는 서버에 보내지 않는다
+    /// ([`CancelGate::begin_shielded`]).
+    Undo,
+}
+
+/// 저장 문장 하나를 보낸다. 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은 뒤에 보낸다.
 async fn send_save_sql(
     connection: &mut dyn Connection,
     (run, sql): (RunId, &str),
-    honor_cancel: bool,
+    step: SaveStep,
     exchange: &Exchange<'_>,
 ) -> Result<Result<Sent, QueryError>, NotSent> {
     let wait = exchange.options.cancel_wait;
-    let begin = if honor_cancel {
-        exchange.gate.begin(run, wait).await
-    } else {
-        exchange.gate.begin_command(run, wait).await
+    let begin = match step {
+        SaveStep::Forward => exchange.gate.begin(run, wait).await,
+        SaveStep::Undo => exchange.gate.begin_shielded(run, wait).await,
     };
     match begin {
         Begin::Go => {}
@@ -1023,15 +1033,28 @@ async fn save(
         connection.commit_mode(),
     )
     .map_err(nothing)?;
-    match send_save_sql(connection, (run, wrap.open()), true, exchange).await {
+    match send_save_sql(connection, (run, wrap.open()), SaveStep::Forward, exchange).await {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => return Err(nothing(SaveFailure::Wrap(error))),
+        Ok(Err(error)) => {
+            // 저장점을 여는 문장이 실패하면(PostgreSQL에서 취소 등) 앞서 열린 트랜잭션이 실패 상태가 될 수 있다.
+            let undo = if matches!(wrap, SaveWrap::Savepoint)
+                && exchange.close_rule.transaction.get() == TransactionStatus::Failed
+            {
+                Undo::LeftFailed
+            } else {
+                Undo::Nothing
+            };
+            return Err(Box::new(SaveError {
+                failure: SaveFailure::Wrap(error),
+                undo,
+            }));
+        }
         Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
         Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
     }
     let failure = 'saving: {
         for (index, sql) in statements.iter().enumerate() {
-            match send_save_sql(connection, (run, sql), true, exchange).await {
+            match send_save_sql(connection, (run, sql), SaveStep::Forward, exchange).await {
                 Ok(Ok(Sent::Command {
                     rows_affected: Some(1),
                     ..
@@ -1060,7 +1083,7 @@ async fn save(
         let Some(close) = wrap.close() else {
             return Ok(wrap.outcome());
         };
-        match send_save_sql(connection, (run, close), true, exchange).await {
+        match send_save_sql(connection, (run, close), SaveStep::Forward, exchange).await {
             Ok(Ok(Sent::Command {
                 outcome: CommandOutcome::CommitRolledBack,
                 ..
@@ -1088,7 +1111,7 @@ async fn undo_save(
     let rollback = async |connection: &mut dyn Connection, done: Undo| match send_save_sql(
         connection,
         (run, "ROLLBACK"),
-        false,
+        SaveStep::Undo,
         exchange,
     )
     .await
@@ -1102,11 +1125,23 @@ async fn undo_save(
         SaveWrap::Transaction { .. } => rollback(connection, Undo::RolledBack).await,
         SaveWrap::Savepoint if gone() => Undo::WholeTransaction,
         SaveWrap::Savepoint => {
-            match send_save_sql(connection, (run, ROLLBACK_TO_SAVEPOINT), false, exchange).await {
+            match send_save_sql(
+                connection,
+                (run, ROLLBACK_TO_SAVEPOINT),
+                SaveStep::Undo,
+                exchange,
+            )
+            .await
+            {
                 Ok(Ok(_)) => {
                     // 되돌린 뒤에도 저장점은 남는다. 지우지 못해도 값은 되돌렸다.
-                    let _ =
-                        send_save_sql(connection, (run, RELEASE_SAVEPOINT), false, exchange).await;
+                    let _ = send_save_sql(
+                        connection,
+                        (run, RELEASE_SAVEPOINT),
+                        SaveStep::Undo,
+                        exchange,
+                    )
+                    .await;
                     Undo::ToSavepoint
                 }
                 Ok(Err(_)) if gone() => Undo::WholeTransaction,

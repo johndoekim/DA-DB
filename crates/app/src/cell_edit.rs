@@ -69,6 +69,23 @@ pub fn save_script(statements: &[String]) -> String {
         .join("\n")
 }
 
+/// 행의 키 값. `cells`(그 행의 변경)를 주면 바꾼 키 열은 새 값이다. 키 열이 행에 없으면 `None`.
+fn key_values<'a>(
+    key: &[usize],
+    columns: &EditColumns,
+    values: &'a [Value],
+    cells: Option<&'a BTreeMap<usize, Value>>,
+) -> Option<Vec<&'a Value>> {
+    key.iter()
+        .map(|&col| {
+            columns
+                .canonical(col)
+                .and_then(|canonical| cells?.get(&canonical))
+                .or_else(|| values.get(col))
+        })
+        .collect()
+}
+
 /// 저장하지 않은 변경.
 #[derive(Debug, Default, Clone)]
 pub struct EditBuffer {
@@ -217,6 +234,48 @@ impl EditBuffer {
                 target.update_sql(values, &changes, dialect, zone)
             })
             .collect()
+    }
+
+    /// 키를 바꾼 행의 새 키가 이번에 함께 저장할 다른 행(바꾸거나 지울 행)의 원래 키와 같은지(#71 최종 검토).
+    ///
+    /// 저장 문장은 받은 행 차례로 원래 키를 `WHERE`에 쓴다. 다른 행이 그사이 지워졌으면(다른 세션, 같은 저장의 앞
+    /// `DELETE`가 부른 `ON DELETE CASCADE`) 그 행의 문장이 키를 바꾼 행을 가리키고, 영향받은 행이 1이라 확인을 지난다.
+    /// 값은 그대로 견준다(대소문자를 가리지 않는 정렬로 같은 키는 보지 못한다).
+    pub fn moves_key_onto_touched_row(
+        &self,
+        target: &EditTarget,
+        columns: &EditColumns,
+        rows: &ResultRows,
+    ) -> bool {
+        let key = target.key();
+        let original = |row: usize| key_values(key, columns, rows.row(row)?, None);
+        let touched: Vec<(usize, Vec<&Value>)> = self
+            .cells
+            .keys()
+            .chain(&self.deleted)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|row| Some((row, original(row)?)))
+            .collect();
+        self.cells
+            .iter()
+            .filter(|(row, cells)| {
+                !self.deleted.contains(row)
+                    && key.iter().any(|&col| {
+                        columns
+                            .canonical(col)
+                            .is_some_and(|canonical| cells.contains_key(&canonical))
+                    })
+            })
+            .filter_map(|(&row, cells)| {
+                Some((row, key_values(key, columns, rows.row(row)?, Some(cells))?))
+            })
+            .any(|(row, new_key)| {
+                touched
+                    .iter()
+                    .any(|(other, old_key)| *other != row && *old_key == new_key)
+            })
     }
 
     /// 저장한 뒤 반영할 것. 같은 테이블 열의 칸은 모두 새 값이다.

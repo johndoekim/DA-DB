@@ -457,3 +457,20 @@ fn save_error_tells_connection_loss() {
         assert_eq!(error.connection_lost(), lost, "{error:?}");
     }
 }
+
+/// 저장점을 여는 문장이 취소되면(PostgreSQL) 앞서 열린 트랜잭션이 실패 상태가 된다. 바꾼 것은 없지만 그렇다고 알린다
+/// (#71 최종 검토).
+#[tokio::test]
+async fn failed_savepoint_open_reports_failed_transaction() {
+    let (session, mut events, state) = connected().await;
+    begin(&session, &mut events).await;
+    state.fail_savepoint_open.store(true, Ordering::SeqCst);
+
+    session.handle().save(SAVE, edits(1));
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.failure, SaveFailure::Wrap(_)), "{error:?}");
+    assert!(matches!(error.undo, Undo::LeftFailed), "{error:?}");
+    assert_eq!(executed_after(&state, 1), ["SAVEPOINT dadb_edit"]);
+    assert_eq!(session.transaction(), TransactionStatus::Failed);
+}
