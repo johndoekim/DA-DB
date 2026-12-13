@@ -3,15 +3,19 @@
 //! 목록은 메모리에서 바로 바꾸고, 파일과 키체인에는 `dadb-io` 스레드가 받은 순서대로 쓴다. 그래서
 //! 연달아 고쳐도 파일에는 마지막 상태가 남는다. 읽지 못한 파일은 덮어쓰지 않으려고 그 실행에서는
 //! 목록을 고칠 수 없게 둔다.
+//!
+//! 저장하기 전에 읽거나 쓴 뒤 다른 곳(다른 앱)에서 파일이 바뀌었는지 보고, 바뀌었으면 쓰지 않는다(#72).
+//! 파일 저장이 실패하면 그 변경의 키체인 일은 하지 않고 남겨 두었다가 다음에 저장이 성공하면 먼저 한다.
+//! 연결할 때 키체인을 읽는 일도 남긴 일을 먼저 본다.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use dadb_config::{
-    CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SecretChange,
-    SecretChanges, SecretKind, load_connections, save_connections, trust_host,
+    CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SaveError,
+    SecretChange, SecretChanges, SecretKind, StoredConnections, trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -35,9 +39,34 @@ pub enum StoreState {
 /// 키체인에서 비밀값 하나를 읽은 결과. 항목이 없으면 `Ok(None)`이다.
 pub type SecretRead = Result<Option<Password>, KeychainError>;
 
+/// 연결 하나의 키체인 일.
+struct SecretJob {
+    id: ConnectionId,
+    changes: SecretChanges,
+}
+
+/// 작업 스레드 쪽 상태(#72). 저장은 줄을 서서 차례로 도는데 UI는 앞 작업이 끝난 뒤에야 그 결과를 안다. 다음
+/// 작업이 바로 봐야 하는 것(읽은 파일 내용, 하지 못한 키체인 일)은 UI가 아니라 여기 둔다.
+#[derive(Default)]
+struct DiskState {
+    /// 읽은 연결 파일. 읽기 작업이 채운다.
+    file: Option<StoredConnections>,
+    /// 파일 저장이 실패해 하지 못한 키체인 일. 다음에 저장이 성공하면 먼저 한다.
+    pending: Vec<SecretJob>,
+}
+
+/// 작업들이 나눠 쓰는 [`DiskState`]. 앞 작업이 잠근 채 멈췄어도(독) 그 값을 그대로 쓴다. 상태는 파일 내용과
+/// 할 일 목록이라 반쯤 바뀐 값이 없다.
+type SharedDisk = Arc<Mutex<DiskState>>;
+
+fn lock_disk(disk: &Mutex<DiskState>) -> MutexGuard<'_, DiskState> {
+    disk.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 저장된 연결 목록과 그 파일·키체인.
 pub struct ConnectionStore {
     dir: Option<PathBuf>,
+    disk: SharedDisk,
     keychain: Arc<Keychain>,
     io: Option<Arc<IoWorker>>,
     state: StoreState,
@@ -58,12 +87,14 @@ impl ConnectionStore {
         io: Option<Arc<IoWorker>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (state, io, load) = match start_loading(dir.clone(), io, cx) {
+        let disk = SharedDisk::default();
+        let (state, io, load) = match start_loading(dir.clone(), io, Arc::clone(&disk), cx) {
             Ok((io, load)) => (StoreState::Loading, Some(io), Some(load)),
             Err(state) => (state, None, None),
         };
         Self {
             dir,
+            disk,
             keychain,
             io,
             state,
@@ -117,19 +148,13 @@ impl ConnectionStore {
             Some(slot) => *slot = profile,
             None => self.profiles.push(profile),
         }
-        let keychain = Arc::clone(&self.keychain);
-        self.persist(cx, move || {
-            for_each_secret(|kind| match secrets.get(kind) {
-                SecretChange::Keep => Ok(()),
-                SecretChange::Set(secret) => keychain.set_secret(id, kind, secret).map_err(|err| {
-                    format!(
-                        "{}를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다",
-                        kind.label()
-                    )
-                }),
-                SecretChange::Delete => delete_secret(&keychain, id, kind),
-            })
-        });
+        self.persist(
+            SecretJob {
+                id,
+                changes: secrets,
+            },
+            cx,
+        );
     }
 
     /// 프로필을 지운다. 파일을 쓴 뒤 키체인 항목을 지운다.
@@ -138,29 +163,38 @@ impl ConnectionStore {
             return;
         }
         self.profiles.retain(|profile| profile.id != id);
-        let keychain = Arc::clone(&self.keychain);
-        self.persist(cx, move || {
-            for_each_secret(|kind| delete_secret(&keychain, id, kind))
-        });
+        self.persist(
+            SecretJob {
+                id,
+                changes: SecretChanges::delete_all(),
+            },
+            cx,
+        );
     }
 
-    /// 연결의 비밀값들을 키체인에서 읽는다. 결과는 `kinds`의 순서다. 파일·키체인 쓰기와 같은 줄에 서므로 방금
-    /// 저장한 값을 읽는다.
+    /// 연결의 비밀값들을 읽는다. 결과는 `kinds`의 순서다. 파일·키체인 쓰기와 같은 줄에 서므로 방금 저장한 값을
+    /// 읽는다. 파일 저장이 실패해 남긴 키체인 일이 있으면 그 값이 먼저다(새 비밀번호, 지운 항목).
     pub fn read_secrets(
         &self,
         id: ConnectionId,
         kinds: Vec<SecretKind>,
     ) -> impl Future<Output = Vec<(SecretKind, SecretRead)>> + use<> {
         let keychain = Arc::clone(&self.keychain);
+        let disk = Arc::clone(&self.disk);
         let stopped: Vec<(SecretKind, SecretRead)> = kinds
             .iter()
             .map(|kind| (*kind, Err(worker_stopped())))
             .collect();
         let read = self.io.as_ref().map(|io| {
             io.run(move || {
+                let disk = lock_disk(&disk);
                 kinds
                     .into_iter()
-                    .map(|kind| (kind, keychain.get_secret(id, kind)))
+                    .map(|kind| {
+                        let read = pending_secret(&disk.pending, id, kind)
+                            .unwrap_or_else(|| keychain.get_secret(id, kind));
+                        (kind, read)
+                    })
                     .collect()
             })
         });
@@ -197,23 +231,16 @@ impl ConnectionStore {
         self.pending == 0 && self.state != StoreState::Loading
     }
 
-    /// 지금 목록을 파일에 쓰고 이어서 `secret`(키체인 일)을 한다. 실패 문구는 `save_error`에 둔다.
-    fn persist(
-        &mut self,
-        cx: &mut Context<Self>,
-        secret: impl FnOnce() -> Result<(), String> + Send + 'static,
-    ) {
-        let (Some(io), Some(dir)) = (self.io.as_ref(), self.dir.clone()) else {
+    /// 지금 목록을 파일에 쓰고 이어서 `secret`(키체인 일)을 한다([`save_and_sync`]). 실패 문구는 `save_error`에
+    /// 둔다.
+    fn persist(&mut self, secret: SecretJob, cx: &mut Context<Self>) {
+        let Some(io) = self.io.as_ref() else {
             return;
         };
         // 다른 스레드에 넘길 지금 목록의 사본. 연결 몇 개라 작다.
         let snapshot = self.profiles.clone();
-        let job = io.run(move || {
-            save_connections(&dir, &snapshot).map_err(|err| {
-                format!("연결 목록을 저장하지 못했다: {err}. 앱을 닫으면 이 변경은 사라진다")
-            })?;
-            secret()
-        });
+        let (disk, keychain) = (Arc::clone(&self.disk), Arc::clone(&self.keychain));
+        let job = io.run(move || save_and_sync(&disk, &keychain, &snapshot, secret));
         self.pending += 1;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -231,16 +258,22 @@ impl ConnectionStore {
     }
 }
 
-/// `io`에 `dir`의 파일 읽기를 보낸다. 다 읽으면 상태를 바꾼다.
+/// `io`에 `dir`의 파일 읽기를 보낸다. 읽은 파일은 `disk`에 두고, 다 읽으면 상태를 바꾼다.
 fn start_loading(
     dir: Option<PathBuf>,
     io: Option<Arc<IoWorker>>,
+    disk: SharedDisk,
     cx: &mut Context<ConnectionStore>,
 ) -> Result<(Arc<IoWorker>, Task<()>), StoreState> {
     let dir = dir.ok_or_else(|| unreadable("OS 설정 폴더를 찾지 못했다", None))?;
     let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했다", None))?;
     let path = dir.join(CONNECTIONS_FILE);
-    let load = io.run(move || load_connections(&dir));
+    let load = io.run(move || {
+        StoredConnections::load(dir).map(|(file, profiles)| {
+            lock_disk(&disk).file = Some(file);
+            profiles
+        })
+    });
     let task = cx.spawn(async move |this, cx| {
         let result = load.await;
         this.update(cx, |store, cx| {
@@ -257,6 +290,91 @@ fn start_loading(
         .ok();
     });
     Ok((io, task))
+}
+
+/// 목록을 파일에 쓰고, 성공하면 남긴 키체인 일과 `secret`을 차례로 한다. 실패하면 `secret`을 남긴다. 다시 한
+/// 일이 또 실패하면 남기지 않는다(끝없이 다시 하지 않는다). 처음 실패 문구를 돌려준다.
+fn save_and_sync(
+    disk: &Mutex<DiskState>,
+    keychain: &Keychain,
+    profiles: &[ConnectionProfile],
+    secret: SecretJob,
+) -> Result<(), String> {
+    let mut disk = lock_disk(disk);
+    let saved = match disk.file.as_mut() {
+        Some(file) => file.save(profiles).map_err(|err| save_error_text(&err)),
+        // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
+        None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
+    };
+    if let Err(err) = saved {
+        disk.pending.push(secret);
+        return Err(err);
+    }
+    let earlier = std::mem::take(&mut disk.pending);
+    earlier
+        .into_iter()
+        .chain(std::iter::once(secret))
+        .map(|job| apply_secrets(keychain, &job))
+        // 모두 하고 처음 실패를 고른다.
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn save_error_text(err: &SaveError) -> String {
+    match err {
+        SaveError::Changed => {
+            "다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다. 앱을 다시 열면 바뀐 \
+                               파일을 읽는다(이 창의 변경은 잃는다)"
+                .to_owned()
+        }
+        SaveError::Io(_) => {
+            format!("연결 목록을 저장하지 못했다: {err}. 앱을 닫으면 이 변경은 사라진다")
+        }
+    }
+}
+
+/// 연결 하나의 키체인 일을 한다.
+fn apply_secrets(keychain: &Keychain, job: &SecretJob) -> Result<(), String> {
+    let id = job.id;
+    for_each_secret(|kind| match job.changes.get(kind) {
+        SecretChange::Keep => Ok(()),
+        SecretChange::Set(secret) => set_secret(keychain, id, kind, secret),
+        SecretChange::Delete => delete_secret(keychain, id, kind),
+    })
+}
+
+/// 새 비밀값을 쓴다. 쓰지 못하면 옛 항목을 지워 연결할 때 묻게 한다(18-11). 남겨 두면 옛 값으로 연결한다.
+fn set_secret(
+    keychain: &Keychain,
+    id: ConnectionId,
+    kind: SecretKind,
+    secret: &Password,
+) -> Result<(), String> {
+    let Err(err) = keychain.set_secret(id, kind, secret) else {
+        return Ok(());
+    };
+    let label = kind.label();
+    Err(match keychain.delete_secret(id, kind) {
+        Ok(()) => format!("{label}를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다"),
+        Err(_) => format!(
+            "{label}를 키체인에 저장하지 못했고 옛 {label}도 지우지 못했다: {err}. 연결하면 옛 \
+             {label}를 쓴다"
+        ),
+    })
+}
+
+/// 파일 저장이 실패해 남긴 일 가운데 이 연결·종류의 마지막 일. 없거나 그대로 두는 일이면 `None`이다.
+fn pending_secret(pending: &[SecretJob], id: ConnectionId, kind: SecretKind) -> Option<SecretRead> {
+    pending
+        .iter()
+        .rev()
+        .filter(|job| job.id == id)
+        .find_map(|job| match job.changes.get(kind) {
+            SecretChange::Keep => None,
+            SecretChange::Set(secret) => Some(Ok(Some(secret.clone()))),
+            SecretChange::Delete => Some(Ok(None)),
+        })
 }
 
 /// 비밀값 종류마다 `change`를 한다. 하나가 실패해도 나머지를 하고, 처음 실패를 돌려준다.

@@ -315,6 +315,8 @@ pub struct Storage {
     pub config_dir: Option<PathBuf>,
     pub keychain: Arc<Keychain>,
     pub tunnels: Arc<dyn TunnelOpener>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72). 찾지 못했으면 `None`이고 `~` 경로로 연결하지 않는다.
+    pub home: Option<PathBuf>,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -337,10 +339,11 @@ pub struct MainView {
     /// 연결마다 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업(18-13). 같은 연결의 새 요청이 오거나
     /// 그 연결을 끊거나 지우면 버려서 멈춘다. 다른 연결의 일로는 버리지 않는다.
     pending: HashMap<LiveKey, Task<()>>,
-    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
-    dialog_form: Option<Entity<ConnectionForm>>,
-    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
-    prompt: Option<Entity<SecretPrompt>>,
+    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다. 대화상자를 닫으면 폼과 친 비밀번호가
+    /// 버려지게 약한 참조로 둔다(#72).
+    dialog_form: Option<gpui_kit::WeakEntity<ConnectionForm>>,
+    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다. 위와 같이 약한 참조다.
+    prompt: Option<gpui_kit::WeakEntity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
     /// 닫은 탭의 결과에서 아직 쓰는 중일 수 있는 CSV `.part`들. 탭이 없어도 끝까지 쓰지만, 그 전에 창을 닫으면
@@ -366,6 +369,8 @@ pub struct MainView {
     settings_store: Option<SettingsStore>,
     /// 떠 있는 설정 창. 창을 닫으면 버려진다.
     settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
+    home: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -391,8 +396,7 @@ impl MainView {
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
-        let choices = driver_choices(&drivers);
-        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
+        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), cx));
         bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
@@ -474,6 +478,7 @@ impl MainView {
             object_panel: None,
             settings_store,
             settings_form: None,
+            home: storage.home,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -1637,7 +1642,7 @@ impl MainView {
         let form = cx.new(|cx| {
             ConnectionForm::new(profile.as_ref(), choices, keychain_supported, window, cx)
         });
-        self.dialog_form = Some(form.clone());
+        self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
         open_connection_dialog(
             window,
@@ -1819,6 +1824,16 @@ impl MainView {
         // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
         let key = LiveKey::Saved(id);
         self.pending.remove(&key);
+        // 경로의 `~`를 풀고, 손으로 고친 상대 CA·키 경로는 비밀값을 읽거나 SSH에 로그인하기 전에 거절한다(#72).
+        let profile = match profile.with_home(self.home.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let request =
+                    ConnectRequest::saved(&profile, driver, Vec::new()).for_tab(Some(tab));
+                self.request_blocked(&request, &err.to_string(), window, cx);
+                return;
+            }
+        };
         let stored_in = |storage| {
             SecretKind::ALL
                 .into_iter()
@@ -1887,7 +1902,7 @@ impl MainView {
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
         missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
         let prompt = cx.new(|cx| SecretPrompt::new(profile.name.clone(), missing, window, cx));
-        self.prompt = Some(prompt.clone());
+        self.prompt = Some(prompt.downgrade());
         let view = cx.entity().downgrade();
         open_secret_prompt(
             window,
@@ -3666,6 +3681,11 @@ mod tests {
             }
         }
 
+        /// 테스트의 사용자 폴더(`~`). 만들지는 않는다.
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
         /// 연결 목록 파일 내용. 없으면 빈 문자열.
         fn file(&self) -> String {
             std::fs::read_to_string(self.dir.path().join(CONNECTIONS_FILE)).unwrap_or_default()
@@ -3676,6 +3696,16 @@ mod tests {
                 .get_secret(id, SecretKind::Password)
                 .unwrap()
                 .map(|password| password.expose().to_owned())
+        }
+    }
+
+    /// 이 OS의 절대 경로 글. Windows에서 `C:\dadb\{name}`, 그 밖에서 `/dadb/{name}`이다. 폼은 상대 경로의
+    /// CA·키 파일을 받지 않는데(#72), Linux에서 `C:\…`는 상대 경로다.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\dadb\{name}")
+        } else {
+            format!("/dadb/{name}")
         }
     }
 
@@ -3719,6 +3749,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3747,6 +3778,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -3885,7 +3917,13 @@ mod tests {
     ) -> Entity<ConnectionForm> {
         click(cx, handle, id);
         settle(cx, |cx| exists(cx, handle, "conn-form-save"));
-        cx.update(|cx| view.read(cx).dialog_form.clone().unwrap())
+        cx.update(|cx| {
+            view.read(cx)
+                .dialog_form
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        })
     }
 
     fn fill(
@@ -4139,9 +4177,10 @@ mod tests {
         assert!(!file.contains("tls_ca_file"), "{file}");
     }
 
+    /// 연결하기 전에 CA 경로의 `~`를 사용자 폴더로 푼다(#72). 파일에는 `~` 그대로다.
     #[gpui_kit::test]
     fn saved_tls_mode_reaches_driver(cx: &mut TestAppContext) {
-        let (handle, view, state, _fx) = open_main_view(cx);
+        let (handle, view, state, fx) = open_main_view(cx);
         add_tls_connection(
             cx,
             handle,
@@ -4149,9 +4188,14 @@ mod tests {
             &[
                 (FormField::Name, "검증 PG"),
                 (FormField::Password, "pw"),
-                (FormField::CaFile, r"C:\certs\ca.pem"),
+                (FormField::CaFile, "~/certs/ca.pem"),
             ],
             TlsKind::VerifyFull,
+        );
+        assert!(
+            fx.file().contains("tls_ca_file = \"~/certs/ca.pem\""),
+            "{}",
+            fx.file()
         );
 
         let status = connect_item(cx, handle, &view, &state, 0);
@@ -4163,9 +4207,62 @@ mod tests {
         assert_eq!(
             *state.last_tls.lock().unwrap(),
             Some(TlsMode::VerifyFull {
-                ca_file: Some(r"C:\certs\ca.pem".into())
+                ca_file: Some(fx.home().join("certs/ca.pem"))
             })
         );
+    }
+
+    /// 손으로 고친 파일의 상대 CA 경로는 비밀값을 읽기 전에 거절하고 까닭을 보인다(#72 19-4).
+    #[gpui_kit::test]
+    fn relative_ca_file_is_refused_before_connect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let id = ConnectionId(7);
+        let profile = ConnectionProfile {
+            id,
+            name: "손 PG".into(),
+            driver: "fake".into(),
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password: PasswordStorage::Keychain,
+                tls: TlsMode::VerifyFull {
+                    ca_file: Some("certs/ca.pem".into()),
+                },
+                ssh: None,
+            }),
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
+        };
+        dadb_config::save_connections(fx.dir.path(), &[profile]).unwrap();
+        // 키체인을 읽으면 이유를 단 묻는 창이 뜬다. 거절은 그 전이어야 한다.
+        fx.keychain.fail_always(id, SecretKind::Password);
+        let (handle, view, state) = open_with(cx, &fx, Probes::default());
+        wait_ready(cx, &view);
+
+        double_click(cx, handle, 0);
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Failed { .. }
+            )
+        });
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Failed {
+                message: "CA 파일 경로가 상대 경로라 연결하지 않았다: certs/ca.pem. 연결을 편집해 \
+                          절대 경로로 고친다"
+                    .into()
+            }
+        );
+        let_settle(cx);
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]
@@ -4177,7 +4274,7 @@ mod tests {
             &view,
             &[
                 (FormField::Name, "터널 PG"),
-                (FormField::CaFile, r"C:\certs\server-ca.pem"),
+                (FormField::CaFile, &abs("server-ca.pem")),
             ],
             TlsKind::VerifyCa,
         );
@@ -4195,7 +4292,7 @@ mod tests {
         });
         assert_eq!(selected, Some(TlsKind::VerifyCa));
         assert!(ca_enabled);
-        assert_eq!(ca_file, r"C:\certs\server-ca.pem");
+        assert_eq!(ca_file, abs("server-ca.pem"));
     }
 
     #[gpui_kit::test]
@@ -4345,6 +4442,126 @@ mod tests {
         assert_eq!(profiles(cx, &view).len(), 1);
     }
 
+    /// 저장된 비밀번호를 빈 비밀번호로 바꿀 수 있다(#72 18-24). 확인란은 키체인에 둔 연결의 편집에서만 보인다.
+    #[gpui_kit::test]
+    fn password_can_be_cleared_to_empty(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        assert!(exists(cx, handle, "conn-clear-password"));
+        fill(cx, handle, &form, &[(FormField::Password, "typed")]);
+
+        click(cx, handle, "conn-clear-password");
+
+        let (typed, enabled, hint) = cx.update(|cx| {
+            let form = form.read(cx);
+            (
+                form.typed_password(cx),
+                form.password_enabled(cx),
+                form.password_placeholder(cx),
+            )
+        });
+        assert_eq!(typed.as_ref(), "");
+        assert!(!enabled);
+        assert_eq!(hint, None);
+        // 키체인에 두지 않으면 확인란이 없다.
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(false, window, cx));
+        })
+        .unwrap();
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(true, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some(""));
+
+        // 새 연결과 "연결할 때 묻기" 연결의 편집에는 확인란이 없다.
+        wait_dialog_closed(cx, handle);
+        open_form(cx, handle, &view, "conn-new");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 1);
+        open_form(cx, handle, &view, "conn-edit");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+    }
+
+    /// 연결 대화상자와 묻는 창은 바깥을 눌러도 닫히지 않는다(#72 18-16).
+    #[gpui_kit::test]
+    fn outside_click_keeps_connection_dialog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 0);
+        open_form(cx, handle, &view, "conn-edit");
+
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-form-save"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        assert!(!exists(cx, handle, "conn-form-save"));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-prompt-connect"));
+    }
+
+    /// 닫는 애니메이션이 끝날 때까지 시계를 넘기고 그린다.
+    fn wait_dialog_closed(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        let_settle(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        let_settle(cx);
+        render(cx, handle);
+        let_settle(cx);
+    }
+
+    /// 대화상자를 닫으면 폼(친 비밀번호가 든 입력란)이 버려진다(#72 18-15, 29-4).
+    #[gpui_kit::test]
+    fn closed_dialog_drops_form(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        fill(cx, handle, &form, &[(FormField::Password, "typed-secret")]);
+        drop(form);
+
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+
+        let alive = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let form = view
+                    .dialog_form
+                    .as_ref()
+                    .and_then(gpui_kit::WeakEntity::upgrade);
+                let prompt = view.prompt.as_ref().and_then(gpui_kit::WeakEntity::upgrade);
+                (form.is_some(), prompt.is_some())
+            })
+        };
+        assert_eq!(alive(cx), (false, false));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        assert_eq!(alive(cx), (false, true));
+        click(cx, handle, "conn-prompt-cancel");
+        wait_dialog_closed(cx, handle);
+
+        assert_eq!(alive(cx), (false, false));
+    }
+
     #[gpui_kit::test]
     fn edit_form_shows_blank_password_hint(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = open_main_view(cx);
@@ -4421,6 +4638,224 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, id);
         assert_eq!(saved[0].name, "이름 20");
+    }
+
+    /// 저장소의 마지막 저장 실패 문구.
+    fn store_error(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<String> {
+        cx.update(|cx| view.read(cx).store.read(cx).save_error().map(str::to_owned))
+    }
+
+    /// 첫 프로필의 이름을 바꾸고 비밀번호 일 `change`와 함께 저장하고 끝나기를 기다린다.
+    fn resave(cx: &mut TestAppContext, view: &Entity<MainView>, name: &str, change: SecretChange) {
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let mut profile = profiles(cx, view)[0].clone();
+        profile.name = name.into();
+        store.update(cx, |store, cx| {
+            store.upsert(profile, SecretChanges::password(change), cx);
+        });
+        wait_saved(cx, view);
+    }
+
+    /// 연결 파일 자리에 폴더를 두어 읽기와 쓰기가 실패하게 한다. 돌려받은 내용으로 [`restore_file`]한다.
+    fn break_file(fx: &Fixture) -> String {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        text
+    }
+
+    fn restore_file(fx: &Fixture, text: &str) {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_save_keeps_keychain_work_for_next_save(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let text = break_file(&fx);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
+        assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+        // 파일에 없는 변경의 비밀번호를 키체인에 먼저 쓰지 않는다.
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "로컬 PG 3", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(id).as_deref(), Some("new-pw"));
+        assert!(fx.file().contains("로컬 PG 3"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn failed_remove_deletes_password_on_next_save(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let gone = save_profile(
+            cx,
+            &view,
+            "지울 PG",
+            PasswordStorage::Keychain,
+            Some("pw-1"),
+        );
+        save_profile(
+            cx,
+            &view,
+            "남길 PG",
+            PasswordStorage::Keychain,
+            Some("pw-2"),
+        );
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let text = break_file(&fx);
+
+        store.update(cx, |store, cx| store.remove(gone, cx));
+        wait_saved(cx, &view);
+
+        assert!(store_error(cx, &view).is_some());
+        // 파일에는 아직 그 연결이 있어, 다시 열면 그 비밀번호로 연결할 수 있어야 한다.
+        assert_eq!(fx.password(gone).as_deref(), Some("pw-1"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "남길 PG 2", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(gone), None);
+        assert!(!fx.file().contains("지울 PG"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn connect_after_failed_save_uses_pending_password(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        // 가짜 드라이버는 wrong으로 시작하는 비밀번호를 거절한다.
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("wrong-old"),
+        );
+        break_file(&fx);
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("pw-new")),
+        );
+        assert!(store_error(cx, &view).is_some());
+
+        double_click(cx, handle, 0);
+
+        wait_connected(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some("wrong-old"));
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_failure_removes_old_password(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        // 쓰기 한 번만 실패한다. 이어서 옛 항목을 지우는 일은 된다.
+        fx.keychain
+            .fail_next(id, SecretKind::Password, InjectedFailure::Access);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(fx.password(id), None);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결할 때 묻는다"), "{error}");
+        assert!(!error.contains("new-pw"), "{error}");
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_and_delete_failure_tells_old_password_stays(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        fx.keychain.fail_always(id, SecretKind::Password);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+        fx.keychain.stop_failing(id, SecretKind::Password);
+
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했고 옛 비밀번호도 지우지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결하면 옛 비밀번호를 쓴다"), "{error}");
+    }
+
+    #[gpui_kit::test]
+    fn file_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let elsewhere = format!("{}\n# 다른 앱이 고쳤다\n", fx.file());
+        std::fs::write(&path, &elsewhere).unwrap();
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), elsewhere);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다"),
+            "{error}"
+        );
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
     }
 
     #[gpui_kit::test]
@@ -7698,7 +8133,13 @@ mod tests {
         view: &Entity<MainView>,
         password: &str,
     ) {
-        let prompt = cx.update(|cx| view.read(cx).prompt.clone().unwrap());
+        let prompt = cx.update(|cx| {
+            view.read(cx)
+                .prompt
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        });
         cx.update_window(handle, |_, window, cx| {
             prompt.update(cx, |prompt, cx| prompt.fill(password, window, cx));
         })
@@ -9680,6 +10121,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {

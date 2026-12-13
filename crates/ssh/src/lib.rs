@@ -18,7 +18,7 @@ mod test_server;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use dadb_core::{SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
@@ -207,12 +207,20 @@ async fn open_stream(
         Lane::Control => control_session(core).await?,
     };
     let (mut reply, opened) = oneshot::channel();
-    let (task_core, target) = (Arc::clone(core), host.to_owned());
+    let (task_core, target) = (Arc::downgrade(core), host.to_owned());
     // 기다리던 쪽이 도중에 버려도(연결 시간 초과) 여는 일은 끝까지 한다. 늦게 열린 채널을 스트림으로 만들어 버려야
-    // 서버 쪽 DB 연결이 닫힌다.
+    // 서버 쪽 DB 연결이 닫힌다. 작업은 터널을 약하게 든다. 강하게 들면 버린 작업 둘이 서로를 터널을 쓰는 곳으로 세어
+    // 세션이 남는다.
     tokio::spawn(async move {
         tokio::select! {
             channel = session.channel_open_direct_tcpip(target, u32::from(port), "127.0.0.1", 0) => {
+                let Some(task_core) = task_core.upgrade() else {
+                    // 터널을 쓰는 곳이 모두 없어졌다. 세션과 함께 닫히지만 채널부터 닫는다.
+                    if let Ok(channel) = channel {
+                        let _ = channel.close().await;
+                    }
+                    return;
+                };
                 let stream = channel.map(|channel| stream::start(channel, Arc::clone(&session), task_core));
                 // 받을 쪽이 없으면 스트림이 여기서 버려진다.
                 let _ = reply.send(stream);
@@ -227,11 +235,11 @@ async fn open_stream(
     }
 }
 
-/// 채널을 기다리는 쪽이 없고 터널을 쓰는 곳도 이 작업뿐이면 돌아온다. SSH 서버가 DB에 닿으려고 오래 기다리는 동안
-/// 세션을 열어 두지 않는다.
-async fn unused<T>(reply: &mut oneshot::Sender<T>, core: &Arc<TunnelCore>) {
+/// 채널을 기다리는 쪽도 터널을 쓰는 곳도 없으면 돌아온다. SSH 서버가 DB에 닿으려고 오래 기다리는 동안 세션을 열어
+/// 두지 않는다.
+async fn unused<T>(reply: &mut oneshot::Sender<T>, core: &Weak<TunnelCore>) {
     reply.closed().await;
-    while Arc::strong_count(core) > 1 {
+    while core.strong_count() > 0 {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }

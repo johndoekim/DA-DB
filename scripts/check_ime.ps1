@@ -39,7 +39,9 @@ C3는 입력란이 닫히고 셀 이름이 '한글'인지 본 뒤 F2로 다시 �
   C1 gks → 캡처 → r → 캡처 → mf → 스페이스            기대: '한글 '
   C2 gksrmf 스페이스 dlqfur 스페이스                     기대: '한글 입력 '
   C3 gksrmf 엔터                                          기대: 에디터 '한글' + 줄바꿈. 대화상자 입력란은 Enter가 저장이라
-                                                          저장된 칸 값이 '한글'(마지막 글자가 사라지지 않음). 다시 연다
+                                                          저장된 칸 값이 '한글'(마지막 글자가 사라지지 않음). 다시 연다.
+                                                          CA 파일·키 파일은 상대 경로를 저장하지 않아(#72) 영문 ~/를 먼저
+                                                          넣고 '~/한글'을 본다
   C4~C6 gksrmf 뒤 , ; '                                  기대: '한글,' '한글;' "한글'"
   C7 영문·한글을 한/영 키로 6번 오가며                   기대: "SELECT '한글 입력 테스트', 이름 FROM 사용자;"
   C8 gks → 한자 키 → 캡처 → 1                           기대: 한자 한 글자
@@ -89,6 +91,8 @@ if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준
 $DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일')
 # 그 가운데 "SSH 터널" 탭에 있는 입력란.
 $SshFields = @('SSH 호스트', 'SSH 사용자', '키 파일')
+# 절대 경로나 ~로 시작해야 저장되는 칸(#72). C3은 ~/를 앞에 넣고, 다른 칸의 C3이 저장되도록 케이스가 끝나면 ~/x로 둔다.
+$PathFields = @('CA 파일', '키 파일')
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
@@ -145,7 +149,7 @@ public static class Keys {
 '@
 
 $VK = @{ SHIFT = 0x10; CONTROL = 0x11; MENU = 0x12; BACK = 0x08; RETURN = 0x0D; SPACE = 0x20; HANGUL = 0x15; HANJA = 0x19; DOWN = 0x28
-  A = 0x41; COMMA = 0xBC; SEMICOLON = 0xBA; QUOTE = 0xDE; DIGIT1 = 0x31 }
+  A = 0x41; COMMA = 0xBC; SEMICOLON = 0xBA; QUOTE = 0xDE; DIGIT1 = 0x31; SLASH = 0xBF; TILDE = 0xC0 }
 
 function Wait-Idle {
   $deadline = (Get-Date).AddMinutes(2)
@@ -178,6 +182,8 @@ function Send-Text([string]$text) {
       '^,$' { Send-Vk $VK.COMMA; break }
       '^;$' { Send-Vk $VK.SEMICOLON; break }
       "^'$" { Send-Vk $VK.QUOTE; break }
+      '^/$' { Send-Vk $VK.SLASH; break }
+      '^~$' { Send-Vk $VK.TILDE @($VK.SHIFT); break }
       default { throw "보낼 수 없는 글자: $ch" }
     }
   }
@@ -287,7 +293,7 @@ function Open-SshTab {
   foreach ($name in $SshFields) {
     Clear-Target (Find-Named $name)
     Set-Hangul $false
-    Send-Text 'x'
+    Send-Text $(if ($PathFields -contains $name) { '~/x' } else { 'x' })
   }
 }
 
@@ -484,15 +490,19 @@ function Measure-Saved([string]$key, [string]$value) {
 # 마지막 글자가 사라지지 않았는지는 저장된 값으로 본다. 대화상자가 닫히므로 다시 연다.
 function Invoke-DialogEnterCase([string]$target) {
   $key = $FieldKeys[$target]
-  $before = Measure-Saved $key '한글'
+  # 경로 칸은 상대 경로를 저장하지 않는다(#72). ~/를 영문으로 먼저 넣는다.
+  $prefix = if ($PathFields -contains $target) { '~/' } else { '' }
+  $saved = "${prefix}한글"
+  $before = Measure-Saved $key $saved
   $element = Find-Named $target
   if (-not $element) { throw "입력란을 찾지 못했다: $target" }
   Clear-Target $element
+  if ($prefix) { Set-Hangul $false; Send-Text $prefix }
   Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
   $deadline = (Get-Date).AddSeconds(3)
-  while ((Measure-Saved $key '한글') -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
-  $ok = (Measure-Saved $key '한글') -gt $before
-  $line = "{0} C3: {1} (Enter로 저장, {2} = '한글')" -f $target, $(if ($ok) { '통과' } else { '실패' }), $key
+  while ((Measure-Saved $key $saved) -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+  $ok = (Measure-Saved $key $saved) -gt $before
+  $line = "{0} C3: {1} (Enter로 저장, {2} = '{3}')" -f $target, $(if ($ok) { '통과' } else { '실패' }), $key, $saved
   $line | Out-Host
   $script:report += $line
   if (-not $ok) { $script:failed++ }
@@ -689,6 +699,11 @@ try {
       Start-Sleep -Milliseconds 400; [void](Save-Capture "$target-C8-hanja")
       Send-Vk $VK.DIGIT1
     } { param($v) $v -match '^\p{IsCJKUnifiedIdeographs}$' }
+    if ($PathFields -contains $target) {
+      # 남은 글(C8의 한자)은 상대 경로라 다음 칸의 C3 저장을 막는다.
+      Clear-Target (Find-Named $target)
+      Set-Hangul $false; Send-Text '~/x'
+    }
     if ($isEditor) {
       if ($Connect) {
         Invoke-Case $target 'C9' {

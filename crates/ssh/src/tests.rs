@@ -696,6 +696,59 @@ async fn abandoned_open_does_not_keep_sessions() {
     .await;
 }
 
+/// 여는 도중 버린 채널이 둘이어도 세션이 남지 않는다. 버린 작업끼리 서로를 터널을 쓰는 곳으로 세지 않는다.
+#[tokio::test]
+async fn two_abandoned_opens_do_not_keep_sessions() {
+    let server = password_server().await;
+    let (editor, tree) = tunnels(&server).await;
+    for tunnel in [&editor, &tree] {
+        let opened = timeout(Duration::from_millis(50), tunnel.connect("stuck", 5432)).await;
+        assert!(opened.is_err(), "열리지 않아야 한다");
+    }
+
+    drop((editor, tree));
+
+    wait_until("두 세션이 모두 닫힌다", || {
+        server.open_sessions() == 0
+    })
+    .await;
+}
+
+/// 인증 성공 직후 서버가 끊은 세션을 성공으로 보지 않는다. 끊김이 로그인 작업보다 먼저 닿으면 로그인이 실패하고,
+/// 나중에 닿으면 터널이 끊긴 것으로 알린다. 어느 쪽이든 죽은 세션을 쓰는 터널이 성공으로 남지 않는다.
+#[tokio::test]
+async fn drop_right_after_auth_is_a_failure() {
+    // 첫 로그인은 데이터 세션, 두 번째는 제어 세션이다.
+    for login in [1, 2] {
+        let server = TestServer::start(Options {
+            drop_after_auth: Some(login),
+            ..Options::new(Rule::Password(PASSWORD))
+        })
+        .await;
+
+        let failure = match try_open(&server, password_auth(PASSWORD)).await {
+            Err(failure) => failure,
+            Ok(tunnel) => {
+                let editor = tunnel.editor();
+                if let Err(failure) = tunnel.ready().await {
+                    failure
+                } else {
+                    wait_until("터널이 끊긴 것을 안다", || editor.lost().is_some()).await;
+                    SshFailure::Lost(editor.lost().unwrap_or_default())
+                }
+            }
+        };
+
+        assert_eq!(server.count("dropped after auth"), 1, "{login}");
+        let after_auth = matches!(&failure, SshFailure::Other(source)
+            if source.to_string() == "인증 직후 SSH 서버가 연결을 끊었다");
+        assert!(
+            after_auth || matches!(failure, SshFailure::Lost(_)),
+            "{login}: {failure:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn errors_have_no_secrets() {
     let server = password_server().await;

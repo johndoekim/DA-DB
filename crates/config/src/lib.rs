@@ -10,6 +10,7 @@ mod file;
 mod history;
 mod keychain;
 mod known_hosts;
+mod path;
 mod profile;
 mod recent;
 mod settings;
@@ -17,8 +18,8 @@ mod ssh;
 mod workspace;
 
 pub use file::{
-    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
-    parse_connections, render_connections, save_connections,
+    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections, default_config_dir,
+    load_connections, parse_connections, render_connections, save_connections,
 };
 pub use history::{
     HISTORY_DIR, HISTORY_FILE, HISTORY_SETTINGS_FILE, HISTORY_VERSION, HistoryEntry, HistoryLog,
@@ -32,10 +33,13 @@ pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
 pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
 };
+pub use path::{
+    PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
+};
 pub use profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
-    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedSecrets, build_profile,
-    connection_label, secret_change, secret_changes,
+    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedPassword, TypedSecrets,
+    build_profile, connection_label, secret_change, secret_changes,
 };
 pub use recent::{
     LoadedRecent, MAX_RECENT_FILES, RECENT_FILE, RECENT_VERSION, RecentFiles, read_recent_files,

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use dadb_core::{AccessMode, CommitMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
+use crate::path::clean_path;
 use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
     TlsKind,
@@ -54,6 +55,9 @@ pub enum SaveError {
     /// 파일을 쓰지 못했다.
     #[error("파일을 쓰지 못했다: {0}")]
     Io(#[source] io::Error),
+    /// 이 앱이 읽거나 쓴 뒤 다른 곳(다른 앱, 편집기)에서 파일이 바뀌었다. 덮어쓰지 않는다.
+    #[error("다른 곳에서 파일이 바뀌었다")]
+    Changed,
 }
 
 #[derive(Deserialize)]
@@ -191,7 +195,10 @@ impl SshRecord {
     }
 
     fn into_profile(self, number: usize) -> Result<SshProfile, LoadError> {
-        let auth = match (self.auth, self.key_file) {
+        // 손으로 고친 파일의 따옴표 한 쌍은 벗긴다(#72). 빈 경로는 그대로 읽어 연결할 때 그 연결만 거절한다. 없는 것으로
+        // 보면 키 방식에서 파일 전체를 읽지 못한다.
+        let key_file = self.key_file.map(|path| clean_path(&path).to_owned());
+        let auth = match (self.auth, key_file) {
             (SshAuthKind::Password, None) => SshAuthProfile::Password,
             (SshAuthKind::Key, Some(path)) => SshAuthProfile::KeyFile {
                 path: PathBuf::from(path),
@@ -275,7 +282,7 @@ impl ProfileRecord {
                 ));
             }
             ProfileTarget::File {
-                path: PathBuf::from(path),
+                path: PathBuf::from(clean_path(&path)),
             }
         } else {
             let missing = |field: &str| format(&format!("{field} 칸이 없다"));
@@ -287,7 +294,7 @@ impl ProfileRecord {
             ProfileTarget::Network(NetworkProfile {
                 tls: network_tls(
                     self.tls.ok_or_else(|| missing("tls"))?,
-                    self.tls_ca_file,
+                    self.tls_ca_file.as_deref(),
                     number,
                 )?,
                 host,
@@ -312,12 +319,12 @@ impl ProfileRecord {
 
 /// 네트워크 항목의 TLS 모드. CA 파일은 검증 모드에서만 받는다. libpq는 `require`에 루트 인증서가 있으면 CA를
 /// 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다.
-fn network_tls(
-    kind: TlsKind,
-    ca_file: Option<String>,
-    number: usize,
-) -> Result<TlsMode, LoadError> {
-    let ca_file = ca_file.map(PathBuf::from);
+fn network_tls(kind: TlsKind, ca_file: Option<&str>, number: usize) -> Result<TlsMode, LoadError> {
+    // 손으로 고친 파일의 따옴표 한 쌍은 벗기고, 빈 경로(`tls_ca_file = ""`)는 없는 것으로 본다(#72).
+    let ca_file = ca_file
+        .map(clean_path)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     match (kind, ca_file) {
         (TlsKind::Disable, None) => Ok(TlsMode::Disable),
         (TlsKind::Prefer, None) => Ok(TlsMode::Prefer),
@@ -540,11 +547,7 @@ pub fn render_connections(profiles: &[ConnectionProfile]) -> String {
 ///
 /// 파일을 읽지 못하거나 [`parse_connections`]가 실패하면 [`LoadError`].
 pub fn load_connections(dir: &Path) -> Result<Vec<ConnectionProfile>, LoadError> {
-    match fs::read_to_string(dir.join(CONNECTIONS_FILE)) {
-        Ok(text) => parse_connections(&text),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(LoadError::Io(err)),
-    }
+    StoredConnections::load(dir.to_owned()).map(|(_, profiles)| profiles)
 }
 
 /// `dir`에 연결 목록을 저장한다. 폴더가 없으면 만든다.
@@ -555,15 +558,88 @@ pub fn load_connections(dir: &Path) -> Result<Vec<ConnectionProfile>, LoadError>
 ///
 /// 폴더를 만들거나 파일을 쓰거나 이름을 바꾸지 못하면 [`SaveError`].
 pub fn save_connections(dir: &Path, profiles: &[ConnectionProfile]) -> Result<(), SaveError> {
+    write_connections(dir, render_connections(profiles).as_bytes())
+}
+
+/// `bytes`를 `dir`의 연결 목록 파일로 쓴다. 폴더가 없으면 만든다.
+fn write_connections(dir: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     fs::create_dir_all(dir).map_err(SaveError::Io)?;
     let temp = temp_path(dir);
-    let result = write_synced(&temp, render_connections(profiles).as_bytes())
-        .and_then(|()| fs::rename(&temp, dir.join(CONNECTIONS_FILE)));
+    let result =
+        write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, dir.join(CONNECTIONS_FILE)));
     if result.is_err() {
         // 남은 임시 파일만 치운다. 실패해도 원래 에러를 알린다.
         let _ = fs::remove_file(&temp);
     }
     result.map_err(SaveError::Io)
+}
+
+/// 연결 목록 파일과, 이 앱이 마지막으로 읽거나 쓴 그 내용(#72).
+///
+/// 저장하기 전에 지금 파일과 견주어, 다른 곳(같은 파일을 쓰는 다른 앱, 편집기)에서 고친 파일을 덮어쓰지
+/// 않는다. 견주는 것은 내용 전체다(수정 시각은 같은 초에 두 번 쓰면 같다). 견준 뒤 이름을 바꾸기 전의 짧은
+/// 틈에 다른 앱이 쓴 것은 막지 못한다.
+pub struct StoredConnections {
+    dir: PathBuf,
+    /// 마지막으로 읽거나 쓴 내용. 파일이 없었으면 `None`이다.
+    known: Option<Vec<u8>>,
+}
+
+/// 내용은 보이지 않는다. 사용자가 `password` 칸에 비밀번호를 직접 쓴 파일일 수 있다.
+impl std::fmt::Debug for StoredConnections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredConnections")
+            .field("dir", &self.dir)
+            .field("known_bytes", &self.known.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+impl StoredConnections {
+    /// `dir`의 연결 목록을 읽는다. 파일이 없으면 빈 목록이다.
+    ///
+    /// # Errors
+    ///
+    /// 파일을 읽지 못하거나 [`parse_connections`]가 실패하면 [`LoadError`].
+    pub fn load(dir: PathBuf) -> Result<(Self, Vec<ConnectionProfile>), LoadError> {
+        let known = read_if_exists(&dir.join(CONNECTIONS_FILE)).map_err(LoadError::Io)?;
+        let profiles = match &known {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(|err| {
+                    LoadError::Io(io::Error::new(io::ErrorKind::InvalidData, err))
+                })?;
+                parse_connections(text)?
+            }
+            None => Vec::new(),
+        };
+        Ok((Self { dir, known }, profiles))
+    }
+
+    /// 목록을 저장한다. 읽거나 쓴 뒤 파일이 바뀌었으면 쓰지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// 파일이 바뀌었으면 [`SaveError::Changed`], 읽거나 쓰지 못하면 [`SaveError::Io`]. 어느 쪽이든 기억한 내용은
+    /// 그대로다.
+    pub fn save(&mut self, profiles: &[ConnectionProfile]) -> Result<(), SaveError> {
+        let now = read_if_exists(&self.dir.join(CONNECTIONS_FILE)).map_err(SaveError::Io)?;
+        if now != self.known {
+            return Err(SaveError::Changed);
+        }
+        let text = render_connections(profiles);
+        write_connections(&self.dir, text.as_bytes())?;
+        self.known = Some(text.into_bytes());
+        Ok(())
+    }
+}
+
+/// 파일 내용. 파일이 없으면 `None`이다.
+fn read_if_exists(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -582,8 +658,8 @@ mod tests {
     use std::fs;
 
     use super::{
-        CONNECTIONS_FILE, FORMAT_VERSION, LoadError, load_connections, parse_connections,
-        render_connections, save_connections, temp_path,
+        CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections,
+        load_connections, parse_connections, render_connections, save_connections, temp_path,
     };
     use std::path::PathBuf;
 
@@ -880,6 +956,73 @@ tls = "disable"
                 ca_file: Some(PathBuf::from(r"C:\certs\rds-ca.pem"))
             }
         );
+    }
+
+    /// 손으로 고친 빈 CA 경로는 없는 것으로 읽는다(#72 19-2). "CA만 검증"이면 지금처럼 CA 파일이 있어야 한다.
+    #[test]
+    fn empty_ca_file_is_none() {
+        let parsed =
+            parse_connections(&v2_with("tls = \"verify-full\"\ntls_ca_file = \"\"")).unwrap();
+        assert_eq!(tls_of(&parsed[0]), TlsMode::VerifyFull { ca_file: None });
+
+        let err =
+            parse_connections(&v2_with("tls = \"verify-ca\"\ntls_ca_file = \"  \"")).unwrap_err();
+        assert!(err.to_string().contains("verify-ca"), "{err}");
+    }
+
+    /// 손으로 고친 경로의 따옴표 한 쌍을 벗겨 읽는다(#72 29-6). 앞의 `~`는 그대로 둔다.
+    #[test]
+    fn quoted_paths_in_file_are_cleaned() {
+        let parsed = parse_connections(&v2_with(
+            "tls = \"verify-full\"\ntls_ca_file = '\"C:\\certs\\ca 1.pem\"'",
+        ))
+        .unwrap();
+        assert_eq!(
+            tls_of(&parsed[0]),
+            TlsMode::VerifyFull {
+                ca_file: Some(PathBuf::from(r"C:\certs\ca 1.pem"))
+            }
+        );
+
+        let parsed = parse_connections(&v5_with(
+            "auth = \"key\"\nkey_file = \" '~/.ssh/id_ed25519' \"\nsecret = \"keychain\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed[0].ssh().unwrap().auth,
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("~/.ssh/id_ed25519")
+            }
+        );
+
+        let parsed = parse_connections(
+            &ONE_FILE_V4
+                .replace(r"path = 'C:\data\app.db'", r#"path = '"C:\data\app.db"'"#)
+                .replace("{extra}", ""),
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![file_profile(9, r"C:\data\app.db")]);
+    }
+
+    /// 손으로 비운 키 파일 칸은 그 연결만 연결할 때 거절한다. 파일 전체를 읽지 못하게 하지 않는다.
+    #[test]
+    fn empty_key_file_keeps_file_readable() {
+        for key_file in ["key_file = \"\"", "key_file = '\"\"'"] {
+            let parsed = parse_connections(&v5_with(&format!(
+                "auth = \"key\"\n{key_file}\nsecret = \"keychain\""
+            )))
+            .unwrap();
+
+            assert_eq!(
+                parsed[0].ssh().unwrap().auth,
+                SshAuthProfile::KeyFile {
+                    path: PathBuf::new()
+                },
+                "{key_file}"
+            );
+            let err = parsed[0].with_home(None).unwrap_err();
+            assert_eq!(err.field, crate::PathField::KeyFile, "{key_file}");
+        }
     }
 
     #[test]
@@ -1259,6 +1402,68 @@ user = "dev"
 
         assert!(result.is_err());
         assert_eq!(load_connections(dir.path()).unwrap(), first);
+    }
+
+    /// 읽은 뒤 다른 곳(다른 앱)이 파일을 바꿨으면 덮어쓰지 않는다(#72, 18-23).
+    #[test]
+    fn stale_save_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        save_connections(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
+        let (mut stored, loaded) = StoredConnections::load(dir.path().to_owned()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let elsewhere = two_profiles();
+        save_connections(dir.path(), &elsewhere).unwrap();
+
+        let result = stored.save(&[profile(3, "이 창", PasswordStorage::Ask)]);
+
+        assert!(matches!(result, Err(SaveError::Changed)), "{result:?}");
+        assert_eq!(load_connections(dir.path()).unwrap(), elsewhere);
+    }
+
+    /// 이 앱이 쓴 파일은 다음 저장이 바뀐 것으로 보지 않는다(연달아 줄 선 저장).
+    #[test]
+    fn saves_in_a_row_are_not_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut stored, loaded) = StoredConnections::load(dir.path().to_owned()).unwrap();
+        assert_eq!(loaded, []);
+
+        stored
+            .save(&[profile(1, "하나", PasswordStorage::Ask)])
+            .unwrap();
+        stored.save(&two_profiles()).unwrap();
+
+        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
+    }
+
+    /// 읽을 때 없던 파일이 그사이 생겼으면 덮어쓰지 않는다.
+    #[test]
+    fn missing_file_then_created_elsewhere_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut stored, _) = StoredConnections::load(dir.path().to_owned()).unwrap();
+        save_connections(dir.path(), &two_profiles()).unwrap();
+
+        let result = stored.save(&[profile(3, "이 창", PasswordStorage::Ask)]);
+
+        assert!(matches!(result, Err(SaveError::Changed)), "{result:?}");
+        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
+    }
+
+    /// 쓰지 못한 저장은 기억한 내용을 바꾸지 않는다. 막힌 것이 풀리면 다음 저장이 된다.
+    #[test]
+    fn failed_save_keeps_what_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        save_connections(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
+        let (mut stored, _) = StoredConnections::load(dir.path().to_owned()).unwrap();
+        fs::create_dir(temp_path(dir.path())).unwrap();
+
+        assert!(matches!(
+            stored.save(&two_profiles()),
+            Err(SaveError::Io(_))
+        ));
+        fs::remove_dir(temp_path(dir.path())).unwrap();
+        stored.save(&two_profiles()).unwrap();
+
+        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
     }
 
     /// 사용자가 `password` 칸에 비밀번호를 직접 쓰면 그 값이 오류 문구에 나오지 않는다. 오류 문구는

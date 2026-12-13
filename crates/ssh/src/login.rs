@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use dadb_core::{HostKey, Password, SshAuth, SshConfig, SshFailure};
@@ -16,7 +16,7 @@ use russh::{Channel, Limits, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::known_hosts::{KnownHostsFile, Verdict, host_key_algorithms, known_keys, verdict};
+use crate::known_hosts::{KnownHostsFile, Verdict, host_key_algorithms, host_keys, verdict};
 use crate::link::Link;
 
 /// SSH 로그인 하나의 시간 제한. 주소 조회부터 인증까지다.
@@ -65,21 +65,26 @@ impl Login {
             .map_err(|err| SshFailure::Unreachable(Box::new(err)))?;
         // 실패해도 느려질 뿐이다.
         let _ = socket.set_nodelay(true);
-        let algorithms = host_key_algorithms(&known_keys(&self.known_hosts, host, *port));
-        let logged_in = Arc::new(AtomicBool::new(false));
+        let algorithms = host_key_algorithms(&host_keys(&self.known_hosts, host, *port));
+        let state = Arc::new(LoginState::default());
         let client = SshClient {
             host: host.clone(),
             port: *port,
             known_hosts: Arc::clone(&self.known_hosts),
             link: Arc::clone(&self.link),
-            logged_in: Arc::clone(&logged_in),
+            state: Arc::clone(&state),
         };
         let mut session =
             client::connect_stream(client_config(algorithms), buffered(socket), client)
                 .await
                 .map_err(handshake_failure)?;
         self.authenticate(&mut session).await?;
-        logged_in.store(true, Ordering::SeqCst);
+        if !state.log_in() {
+            // 서버에는 닿았다. `Unreachable`의 "호스트와 포트를 확인한다"는 맞지 않는다.
+            return Err(SshFailure::Other(
+                "인증 직후 SSH 서버가 연결을 끊었다".into(),
+            ));
+        }
         Ok(session)
     }
 
@@ -276,28 +281,65 @@ impl From<russh::Error> for ClientError {
     }
 }
 
+/// 세션 하나의 로그인 상태. 로그인 작업과 끊김 알림(`disconnected`, `Drop`) 가운데 먼저 바꾼 쪽이 결과를 정한다.
+/// `russh`는 인증 성공을 알린 뒤 같은 차례에 끊김도 처리할 수 있어, 둘의 차례에 기대지 않는다.
+#[derive(Debug, Default)]
+struct LoginState(AtomicU8);
+
+impl LoginState {
+    const PENDING: u8 = 0;
+    const LOGGED_IN: u8 = 1;
+    const ENDED: u8 = 2;
+
+    /// 로그인을 마쳤다고 적는다. 그 전에 세션이 끝났으면 `false`다.
+    fn log_in(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::LOGGED_IN,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// 세션이 끝났다고 적는다. 로그인을 마친 뒤였으면 `true`다(터널이 끊긴 것이다). 그 전이면 로그인 실패다.
+    fn end(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PENDING,
+            Self::ENDED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => false,
+            Err(current) => current == Self::LOGGED_IN,
+        }
+    }
+}
+
 /// 세션 하나가 서버에서 받은 것을 다룬다.
 pub(crate) struct SshClient {
     host: String,
     port: u16,
     known_hosts: Arc<[KnownHostsFile]>,
     link: Arc<Link>,
-    /// 로그인을 마쳤다. 그 전의 끊김은 로그인 실패이지 터널이 끊긴 것이 아니다.
-    logged_in: Arc<AtomicBool>,
+    /// 로그인 상태. 로그인 전의 끊김은 로그인 실패이지 터널이 끊긴 것이 아니다.
+    state: Arc<LoginState>,
 }
 
 impl SshClient {
     fn lost(&self, reason: &str) {
-        if self.logged_in.load(Ordering::SeqCst) {
+        if self.state.end() {
             self.link.fail(reason);
         }
     }
 
     fn check(&self, offered: &PublicKey) -> Result<(), SshFailure> {
         match verdict(
-            &known_keys(&self.known_hosts, &self.host, self.port),
+            &host_keys(&self.known_hosts, &self.host, self.port),
             offered,
         ) {
+            Verdict::Revoked => Err(SshFailure::RevokedHostKey(self.host_key(offered)?)),
             Verdict::Trusted => Ok(()),
             Verdict::New => Err(SshFailure::UnknownHostKey(self.host_key(offered)?)),
             Verdict::Changed { file, line } => Err(SshFailure::HostKeyChanged {

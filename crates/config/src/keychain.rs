@@ -82,6 +82,9 @@ pub struct Keychain {
     service: Box<str>,
     /// 항목을 만들 때 넘기는 저장소별 설정.
     modifiers: &'static [(&'static str, &'static str)],
+    /// 테스트가 계속 실패하게 한 항목(#72).
+    #[cfg(any(test, feature = "test-support"))]
+    failing: std::sync::Mutex<Vec<(ConnectionId, SecretKind)>>,
 }
 
 /// Windows 자격 증명은 이 PC에만 둔다. 기본값(Enterprise)은 로밍 프로필로 다른 PC에 퍼진다.
@@ -110,6 +113,8 @@ impl Keychain {
             store: OnceLock::new(),
             service: KEYCHAIN_SERVICE.into(),
             modifiers: &[],
+            #[cfg(any(test, feature = "test-support"))]
+            failing: std::sync::Mutex::default(),
         }
     }
 
@@ -124,6 +129,8 @@ impl Keychain {
             store: OnceLock::new(),
             service: service.into(),
             modifiers: WINDOWS_MODIFIERS,
+            #[cfg(any(test, feature = "test-support"))]
+            failing: std::sync::Mutex::default(),
         }
     }
 
@@ -187,6 +194,8 @@ impl Keychain {
     }
 
     fn entry(&self, id: ConnectionId, kind: SecretKind) -> Result<Entry, KeychainError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.injected(id, kind)?;
         let modifiers: HashMap<&str, &str> = self.modifiers.iter().copied().collect();
         self.store()?
             .build(
@@ -222,7 +231,33 @@ impl Keychain {
             store: OnceLock::new(),
             service: KEYCHAIN_SERVICE.into(),
             modifiers: &[],
+            #[cfg(any(test, feature = "test-support"))]
+            failing: std::sync::Mutex::default(),
         }
+    }
+
+    /// 이 연결 항목의 호출(읽기, 쓰기, 지우기)이 [`Keychain::stop_failing`]까지 모두 접근 실패다(#72).
+    /// [`Keychain::fail_next`]와 달리 한 작업 안의 쓰기와 지우기를 함께 실패하게 할 수 있다.
+    pub fn fail_always(&self, id: ConnectionId, kind: SecretKind) {
+        self.failing().push((id, kind));
+    }
+
+    /// [`Keychain::fail_always`]를 멈춘다.
+    pub fn stop_failing(&self, id: ConnectionId, kind: SecretKind) {
+        self.failing().retain(|item| *item != (id, kind));
+    }
+
+    fn failing(&self) -> std::sync::MutexGuard<'_, Vec<(ConnectionId, SecretKind)>> {
+        self.failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn injected(&self, id: ConnectionId, kind: SecretKind) -> Result<(), KeychainError> {
+        if self.failing().contains(&(id, kind)) {
+            return Err(KeychainError::Access("injected failure".into()));
+        }
+        Ok(())
     }
 
     /// 이 연결 항목의 다음 호출 한 번을 `failure`로 실패하게 한다.
@@ -436,6 +471,33 @@ mod tests {
         keychain.fail_next(ID, SecretKind::Password, InjectedFailure::Access);
 
         assert!(keychain.get_secret(ID, SecretKind::Password).is_err());
+        assert_eq!(read(&keychain, ID).as_deref(), Some("pw"));
+    }
+
+    /// 계속 실패하게 하면 읽기·쓰기·지우기가 모두 실패하고, 멈추면 다시 된다(#72). 다른 항목은 그대로다.
+    #[test]
+    fn fail_always_fails_every_call_until_stopped() {
+        let keychain = Keychain::in_memory();
+        let other = ConnectionId(43);
+        keychain
+            .set_secret(ID, SecretKind::Password, &Password::new("pw"))
+            .unwrap();
+        keychain.fail_always(ID, SecretKind::Password);
+
+        assert!(keychain.get_secret(ID, SecretKind::Password).is_err());
+        assert!(
+            keychain
+                .set_secret(ID, SecretKind::Password, &Password::new("new"))
+                .is_err()
+        );
+        assert!(keychain.delete_secret(ID, SecretKind::Password).is_err());
+        assert!(keychain.get_secret(ID, SecretKind::Password).is_err());
+        keychain
+            .set_secret(other, SecretKind::Password, &Password::new("x"))
+            .unwrap();
+
+        keychain.stop_failing(ID, SecretKind::Password);
+
         assert_eq!(read(&keychain, ID).as_deref(), Some("pw"));
     }
 

@@ -120,21 +120,30 @@ pub fn other_failure(
 
 /// CA 인증서 파일(PEM)을 읽는다. 여러 인증서(중간과 루트를 이어 붙인 묶음)도 모두 읽는다.
 ///
+/// 묶음에 rustls가 받지 못하는 인증서가 있으면 libpq처럼 건너뛰고 나머지로 검증한다. 건너뛴 것이 바로 서버의
+/// CA였다면 핸드셰이크에서 "발급 기관을 모른다"로 실패한다.
+///
 /// # Errors
 ///
-/// 파일이 없거나 PEM 인증서가 없으면 [`TlsFailure::CaFile`].
+/// 파일이 없거나, PEM이 깨졌거나, 받을 수 있는 인증서가 하나도 없으면 [`TlsFailure::CaFile`].
 pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
     let failure = |reason: String| TlsFailure::CaFile {
         path: path.to_owned(),
         reason,
     };
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(path).map_err(|err| failure(pem_error_text(&err)))? {
-        let cert = cert.map_err(|err| failure(pem_error_text(&err)))?;
-        roots.add(cert).map_err(|err| failure(err.to_string()))?;
-    }
-    if roots.is_empty() {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|err| failure(pem_error_text(&err)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| failure(pem_error_text(&err)))?;
+    if certs.is_empty() {
         return Err(failure("PEM 인증서가 없다".to_owned()));
+    }
+    let mut roots = RootCertStore::empty();
+    let (_, skipped) = roots.add_parsable_certificates(certs);
+    if roots.is_empty() {
+        return Err(failure(format!(
+            "읽을 수 있는 인증서가 없다(읽지 못한 인증서 {skipped}개)"
+        )));
     }
     Ok(roots)
 }
@@ -313,6 +322,33 @@ mod tests {
         fs::write(&bundle, text).unwrap();
 
         assert_eq!(load_ca_roots(&bundle).unwrap().len(), 2);
+    }
+
+    /// base64는 맞지만 인증서가 아닌 블록. PEM으로는 읽히고 rustls가 받지 못한다.
+    const NOT_A_CERTIFICATE: &str =
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    /// libpq처럼 읽지 못하는 인증서는 건너뛰고 나머지로 검증한다.
+    #[test]
+    fn bundle_skips_unparsable_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle.pem");
+        let text = format!("{NOT_A_CERTIFICATE}{}", ca_certificate("루트 CA").pem());
+        fs::write(&bundle, text).unwrap();
+
+        assert_eq!(load_ca_roots(&bundle).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bundle_without_usable_certificate_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle.pem");
+        fs::write(&bundle, NOT_A_CERTIFICATE).unwrap();
+
+        let (_, reason) = ca_file_reason(load_ca_roots(&bundle));
+
+        assert!(reason.contains("읽을 수 있는 인증서가 없다"), "{reason}");
+        assert!(reason.contains("1개"), "{reason}");
     }
 
     #[test]

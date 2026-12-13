@@ -5,8 +5,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::{
-    Fixture, add_connection, click, disabled, exists, fill, open_form, open_main_view, open_three,
-    profiles, select, set_driver, settle, shown, wait_ready, wait_saved,
+    Fixture, abs, add_connection, click, disabled, exists, fill, open_form, open_main_view,
+    open_three, profiles, select, set_driver, settle, shown, wait_ready, wait_saved,
 };
 use crate::connection_dialog::{ConnectionForm, FormField};
 use crate::main_view::MainView;
@@ -63,7 +63,7 @@ fn fill_bastion(
             (FormField::SshHost, "bastion.example.com"),
             (FormField::SshPort, "2222"),
             (FormField::SshUser, "dev"),
-            (FormField::SshSecret, secret),
+            (FormField::SshPassword, secret),
         ],
     );
 }
@@ -86,13 +86,17 @@ fn add_key_connection(
             (FormField::Password, "db-pw"),
         ],
     );
-    fill_bastion(cx, handle, &form, "key-pass");
+    // 비밀번호 방식에서 친 값은 키 방식으로 저장하면 쓰지 않는다(#72 29-7).
+    fill_bastion(cx, handle, &form, "ssh-pw");
     set_auth(cx, handle, &form, SshAuthKind::Key);
     fill(
         cx,
         handle,
         &form,
-        &[(FormField::SshKeyFile, "C:\\keys\\id_ed25519")],
+        &[
+            (FormField::SshKeyFile, &abs("id_ed25519")),
+            (FormField::SshPassphrase, "key-pass"),
+        ],
     );
     click(cx, handle, "conn-form-save");
     wait_saved(cx, view);
@@ -136,7 +140,7 @@ fn ssh_fields_follow_checkbox_and_auth(cx: &mut TestAppContext) {
     click_tab(cx, handle, 1);
     let enabled =
         |cx: &mut TestAppContext, field| cx.update(|cx| form.read(cx).field_enabled(field, cx));
-    for field in [FormField::SshHost, FormField::SshSecret] {
+    for field in [FormField::SshHost, FormField::SshPassword] {
         assert!(!enabled(cx, field), "{field:?}");
     }
 
@@ -145,7 +149,7 @@ fn ssh_fields_follow_checkbox_and_auth(cx: &mut TestAppContext) {
         FormField::SshHost,
         FormField::SshPort,
         FormField::SshUser,
-        FormField::SshSecret,
+        FormField::SshPassword,
     ] {
         assert!(enabled(cx, field), "{field:?}");
     }
@@ -154,10 +158,58 @@ fn ssh_fields_follow_checkbox_and_auth(cx: &mut TestAppContext) {
     set_auth(cx, handle, &form, SshAuthKind::Key);
     assert!(exists(cx, handle, "conn-form-ssh-key-file"));
     assert!(!disabled(cx, handle, "conn-form-ssh-key-browse"));
+    // 지금 방식의 칸만 보인다.
+    assert!(exists(cx, handle, "conn-form-ssh-passphrase"));
+    assert!(!exists(cx, handle, "conn-form-ssh-password"));
+    assert!(enabled(cx, FormField::SshPassphrase));
 
     // 키체인에 두지 않으면 연결할 때 묻는다.
     click(cx, handle, "conn-form-ssh-save-secret");
-    assert!(!enabled(cx, FormField::SshSecret));
+    assert!(!enabled(cx, FormField::SshPassphrase));
+    assert!(!enabled(cx, FormField::SshPassword));
+}
+
+/// SSH 비밀번호와 키 암호는 칸이 따로다(#72 29-7). 방식을 오가도 각 칸의 값이 남고, 저장은 지금 방식의 칸만 쓴다.
+#[gpui_kit::test]
+fn ssh_secrets_keep_separate_fields(cx: &mut TestAppContext) {
+    let (handle, view, _, fx) = open_main_view(cx);
+    wait_ready(cx, &view);
+    let form = open_form(cx, handle, &view, "conn-new");
+    fill(
+        cx,
+        handle,
+        &form,
+        &[(FormField::Name, "터널 DB"), (FormField::Password, "db-pw")],
+    );
+    fill_bastion(cx, handle, &form, "pw");
+    set_auth(cx, handle, &form, SshAuthKind::Key);
+    fill(
+        cx,
+        handle,
+        &form,
+        &[
+            (FormField::SshKeyFile, &abs("id_ed25519")),
+            (FormField::SshPassphrase, "pp"),
+        ],
+    );
+    set_auth(cx, handle, &form, SshAuthKind::Password);
+
+    let text = |cx: &mut TestAppContext, field| cx.update(|cx| form.read(cx).field_text(field, cx));
+    assert_eq!(text(cx, FormField::SshPassword), "pw");
+    assert_eq!(text(cx, FormField::SshPassphrase), "pp");
+    assert!(exists(cx, handle, "conn-form-ssh-password"));
+    assert!(!exists(cx, handle, "conn-form-ssh-passphrase"));
+
+    set_auth(cx, handle, &form, SshAuthKind::Key);
+    click(cx, handle, "conn-form-save");
+    wait_saved(cx, &view);
+
+    let id = profiles(cx, &view)[0].id;
+    assert_eq!(
+        secret(&fx, id, SecretKind::SshPassphrase).as_deref(),
+        Some("pp")
+    );
+    assert_eq!(secret(&fx, id, SecretKind::SshPassword), None);
 }
 
 #[gpui_kit::test]
@@ -175,13 +227,13 @@ fn saving_ssh_connection_writes_file_and_keychain(cx: &mut TestAppContext) {
     assert_eq!(
         ssh.auth,
         SshAuthProfile::KeyFile {
-            path: "C:\\keys\\id_ed25519".into()
+            path: abs("id_ed25519").into()
         }
     );
     assert_eq!(ssh.secret, PasswordStorage::Keychain);
     let file = fx.file();
     assert!(file.contains("[connections.ssh]"), "{file}");
-    for leaked in ["key-pass", "db-pw"] {
+    for leaked in ["key-pass", "db-pw", "ssh-pw"] {
         assert!(!file.contains(leaked), "{file}");
     }
     assert_eq!(
@@ -276,8 +328,12 @@ fn editing_ssh_keeps_secret_when_left_blank(cx: &mut TestAppContext) {
     let text = |cx: &mut TestAppContext, field| cx.update(|cx| form.read(cx).field_text(field, cx));
     assert_eq!(text(cx, FormField::SshHost), "bastion.example.com");
     assert_eq!(text(cx, FormField::SshPort), "2222");
-    assert_eq!(text(cx, FormField::SshKeyFile), "C:\\keys\\id_ed25519");
-    assert_eq!(text(cx, FormField::SshSecret), "", "비밀값은 읽지 않는다");
+    assert_eq!(text(cx, FormField::SshKeyFile), abs("id_ed25519"));
+    assert_eq!(
+        text(cx, FormField::SshPassphrase),
+        "",
+        "비밀값은 읽지 않는다"
+    );
     let hint = cx.update(|cx| form.read(cx).ssh_form().read(cx).secret_placeholder(cx));
     assert_eq!(hint, "비워 두면 바꾸지 않는다");
 

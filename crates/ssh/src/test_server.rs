@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Response, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet};
+use russh::{Channel, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -48,6 +48,8 @@ pub(crate) struct Options {
     pub host_keys: Vec<Algorithm>,
     /// 이 수를 넘는 로그인은 거절한다.
     pub max_logins: usize,
+    /// 이 순번(1부터)의 로그인은 인증 성공을 보낸 직후 끊는다.
+    pub drop_after_auth: Option<usize>,
 }
 
 impl Options {
@@ -56,6 +58,7 @@ impl Options {
             rule,
             host_keys: vec![Algorithm::Ed25519],
             max_logins: usize::MAX,
+            drop_after_auth: None,
         }
     }
 }
@@ -114,6 +117,7 @@ impl TestServer {
             Arc::clone(&state),
             options.rule,
             options.max_logins,
+            options.drop_after_auth,
         ))
         .abort_handle();
         Self {
@@ -193,6 +197,7 @@ async fn accept_loop(
     state: Arc<State>,
     rule: Rule,
     max_logins: usize,
+    drop_after_auth: Option<usize>,
 ) {
     loop {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -206,6 +211,8 @@ async fn accept_loop(
             state: Arc::clone(&state),
             rule: rule.clone(),
             max_logins,
+            drop_after_auth,
+            login: None,
             answered: false,
         };
         let (config, state) = (Arc::clone(&config), Arc::clone(&state));
@@ -223,22 +230,27 @@ struct Peer {
     state: Arc<State>,
     rule: Rule,
     max_logins: usize,
+    drop_after_auth: Option<usize>,
+    /// 받아들인 로그인의 순번(1부터).
+    login: Option<usize>,
     /// `keyboard-interactive`의 첫 질문에 맞게 답했다.
     answered: bool,
 }
 
 impl Peer {
     /// 인증을 받아들인다. 로그인 수를 넘으면 거절한다.
-    fn accept(&self) -> Auth {
-        if self.state.logins.fetch_add(1, Ordering::SeqCst) < self.max_logins {
+    fn accept(&mut self) -> Auth {
+        let before = self.state.logins.fetch_add(1, Ordering::SeqCst);
+        if before < self.max_logins {
             self.state.record("login");
+            self.login = Some(before + 1);
             Auth::Accept
         } else {
             Auth::reject()
         }
     }
 
-    fn check(&self, expected: &str, given: &str) -> Auth {
+    fn check(&mut self, expected: &str, given: &str) -> Auth {
         if expected == given {
             self.accept()
         } else {
@@ -254,6 +266,15 @@ impl Peer {
 )]
 impl server::Handler for Peer {
     type Error = russh::Error;
+
+    /// 인증 성공을 보낸 뒤 불린다. 여기서 끊으면 클라이언트는 성공과 끊김을 잇달아 받는다.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if self.login.is_some() && self.login == self.drop_after_auth {
+            self.state.record("dropped after auth");
+            session.disconnect(Disconnect::ByApplication, "인증 직후 끊기", "")?;
+        }
+        Ok(())
+    }
 
     async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
         self.state.record("none");
