@@ -425,7 +425,8 @@ impl MainView {
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
-        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), cx));
+        let panel =
+            cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), window, cx));
         bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
@@ -3888,6 +3889,7 @@ mod tests {
     mod multi;
     mod new_file;
     mod object_panel;
+    mod panel_search;
     mod pinned;
     mod range;
     mod server_sort;
