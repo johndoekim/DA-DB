@@ -43,7 +43,11 @@
 //! [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다(응답이 오는 때를 시간과 상관없이 정한다).
 //!
 //! 결과 스트림은 기본으로 취소에 멈추지 않는다. `FakeState.stop_streams_on_cancel`을 켜면 열린 뒤 온 취소 요청에
-//! 다음 묶음 요청에서 `Cancelled`로 끝난다.
+//! 다음 묶음 요청에서 `Cancelled`로 끝난다. `fake held rows`가 붙잡은 묶음도 그 취소가 서버에 닿으면 깨어
+//! `Cancelled`로 끝난다(실제 드라이버의 기다리던 요청처럼).
+//!
+//! `fake slow rows`는 시간에 기댄다. 결과를 끝까지 받지 않은 동안을 확인하는 테스트에는 `fake held rows`를 쓴다.
+//! 바쁜 CI에서는 `run_until_parked`가 묶음을 계속 주고받아 몇십 초짜리 결과도 끝까지 받는다(#102).
 //!
 //! 연결은 처음 받은 호출로 역할을 정한다. `execute`면 에디터, 메타데이터 조회면 트리다. 트리 연결의 취소는
 //! `catalog_cancels`에, 그 밖은 `cancels`에 센다. `fake sleep`을 깨우는 신호는 연결마다 따로라서 트리
@@ -266,7 +270,7 @@ pub struct FakeState {
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
     /// 켜면 결과 스트림이 열린 뒤 취소 요청이 오면, 다음 묶음 요청에서 실제 드라이버처럼 `Cancelled`로 끝난다.
-    /// 끄면(기본) 취소에 멈추지 않는다.
+    /// `fake held rows`가 붙잡은 묶음은 취소가 서버에 닿을 때 끝난다. 끄면(기본) 취소에 멈추지 않는다.
     pub stop_streams_on_cancel: AtomicBool,
     /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
     pub refuse_server_sort: AtomicBool,
@@ -871,6 +875,7 @@ impl FakeConnection {
                 end_read: false,
                 cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
                 state: Arc::clone(&self.state),
+                conn: Arc::clone(&self.conn),
                 transaction: Arc::clone(&self.transaction),
             })));
         }
@@ -1067,6 +1072,8 @@ struct FakeStream {
     /// 결과를 열 때의 취소 요청 수. `stop_streams_on_cancel`이 켜져 있으면 이보다 늘었을 때 취소로 끝난다.
     cancels_at_open: usize,
     state: Arc<FakeState>,
+    /// 결과를 연 연결의 깨우기 신호. 취소가 서버에 닿으면 붙잡은 묶음을 깨운다.
+    conn: Arc<ConnState>,
     /// 연결의 트랜잭션 상태. 받다가 실패하면 PostgreSQL 서버처럼 트랜잭션이 실패한다(35-5).
     transaction: Arc<TransactionWatch>,
 }
@@ -1116,7 +1123,7 @@ impl FakeStream {
         if self.next > 0 {
             match self.later {
                 LaterChunks::Ready => {}
-                LaterChunks::Held => self.state.release.notified().await,
+                LaterChunks::Held => self.wait_release().await?,
                 LaterChunks::Broken => {
                     return Err(QueryError::Server(server_error(
                         "22012",
@@ -1133,6 +1140,27 @@ impl FakeStream {
         };
         self.next += rows;
         Ok(Some(chunk))
+    }
+
+    /// `FakeState.release`가 알릴 때까지 묶음을 붙잡는다. `stop_streams_on_cancel`이 켜져 있으면 결과를 연 뒤 온
+    /// 취소가 서버에 닿을 때도 깨어 `Cancelled`로 끝난다. 앞서 남은 깨우기(이 결과를 열기 전의 취소)에는 끝나지 않는다.
+    async fn wait_release(&mut self) -> Result<(), QueryError> {
+        if !self.state.stop_streams_on_cancel.load(Ordering::SeqCst) {
+            self.state.release.notified().await;
+            return Ok(());
+        }
+        loop {
+            tokio::select! {
+                () = self.state.release.notified() => return Ok(()),
+                () = self.conn.wake.notified() => {
+                    if self.state.cancels.load(Ordering::SeqCst) > self.cancels_at_open {
+                        self.next = self.total;
+                        self.end_read = true;
+                        return Err(QueryError::Cancelled);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1250,6 +1278,7 @@ mod tests {
     };
 
     use super::FakeDriver;
+    use crate::query_state::CHUNK;
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -1550,6 +1579,35 @@ mod tests {
         state.release_cancels();
         let done = tokio::time::timeout(Duration::from_secs(5), sent).await;
         assert!(matches!(done, Ok(Ok(()))), "{done:?}");
+    }
+
+    /// `stop_streams_on_cancel`이 켜져 있으면 `fake held rows`가 붙잡은 묶음은 서버에 닿은 취소에 `Cancelled`로
+    /// 끝난다. 결과를 열기 전의 취소가 남긴 깨우기에는 끝나지 않는다(#102).
+    #[tokio::test]
+    async fn held_chunk_ends_on_cancel_when_streams_stop() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut conn = driver.connect(&config()).await.unwrap();
+        let cancel = conn.cancel_handle();
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        cancel.cancel().await.unwrap();
+        let Ok(dadb_core::Execution::Rows(mut stream)) = conn.execute("fake held rows 3000").await
+        else {
+            panic!("결과를 연다");
+        };
+        assert!(matches!(stream.next_chunk(CHUNK).await, Ok(Some(_))));
+
+        let mut held = std::pin::pin!(stream.next_chunk(CHUNK));
+        let early = tokio::time::timeout(Duration::from_millis(100), held.as_mut()).await;
+        assert!(early.is_err(), "결과를 열기 전의 취소에 끝났다");
+
+        cancel.cancel().await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), held).await;
+        assert!(
+            matches!(ended, Ok(Err(QueryError::Cancelled))),
+            "{:?}",
+            ended.map(|chunk| chunk.map(|chunk| chunk.is_some()))
+        );
     }
 
     /// 트랜잭션 문장과 트랜잭션 안의 에러가 PostgreSQL 서버처럼 상태를 바꾼다. 읽기 전용이어도 된다.
