@@ -536,7 +536,7 @@ fn menus_show_folder_items(cx: &mut TestAppContext) {
     );
     assert_eq!(
         super::tree_gaps::menu_texts(cx, handle, ("conn-item", 2usize)),
-        ["연결", "편집", "폴더로 옮기기", "삭제"]
+        ["연결", "편집", "복제", "폴더로 옮기기", "삭제"]
     );
 }
 

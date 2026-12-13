@@ -14,7 +14,7 @@ use dadb_core::{
 };
 
 use crate::catalog_model::CatalogStatus;
-use crate::catalog_tree::{CatalogTree, LoadState, NodeId, NodeKind, Parent};
+use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
 
 /// 트리 하나 안에서 펼칠 수 있는 것. 연결된 행(트리 전체)과 스키마·관계·폴더 노드다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,6 +202,122 @@ impl PanelRow {
 ///   못했거나 끊겼으면 트리 맨 앞에 `TreeStatus` 행을 둔다. 열지 못했으면 그 행뿐이다.
 /// - 펼친 자리는 상태에 따라 자식 행, `Loading`, `Failed`, `Empty` 가운데 하나를 그 아래에 둔다.
 pub fn panel_rows(layout: &Layout, lives: &[LiveTree<'_>]) -> Vec<PanelRow> {
+    collect_rows(layout, lives, Walk::Shown)
+}
+
+/// 찾기 글(#85). 앞뒤 공백을 빼고 소문자로 바꿔 둔다. 빈 글은 없다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQuery(String);
+
+impl SearchQuery {
+    /// 앞뒤 공백을 뺀 글이 비었으면 `None`이다.
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self(text.to_lowercase()))
+    }
+
+    /// 이름에 찾기 글이 드는지. 대소문자는 가리지 않는다(유니코드 소문자로 견준다).
+    pub fn matches(&self, name: &str) -> bool {
+        name.to_lowercase().contains(&self.0)
+    }
+}
+
+/// 찾기 결과의 행(#85).
+///
+/// - 모든 폴더와 불러온 노드를 펼친 것처럼 행을 만들고, 이름에 찾기 글이 든 행과 그 조상만 남긴다. 맞는 행의
+///   자식은 맞지 않으면 남기지 않는다.
+/// - 불러오는 중·실패·빈 자리·트리 상태 행은 없다. 이름이 없고 아래에 자식 행을 두지 않아 맞지도, 조상으로 남지도
+///   않는다. 불러온 적 없는 자리는 찾지 않는다.
+/// - 묶음 폴더와 이름 없는 객체는 화면 글(묶음 이름, 종류와 열)로 맞추지 않는다. 자식이 맞을 때 조상으로만 남는다.
+/// - 펼침(`expanded`, 접은 폴더)은 읽지 않는다. 찾기 글을 지우면 [`panel_rows`]가 찾기 전 펼침 그대로 만든다.
+///
+/// 폴더·연결·측정 연결 행의 이름은 `name_of`가 준다(없으면 맞지 않는다). 행 순서와 깊이는 [`panel_rows`]와 같고,
+/// 행을 한 번 훑는다.
+pub fn search_rows<'n>(
+    layout: &Layout,
+    lives: &[LiveTree<'_>],
+    name_of: impl Fn(PanelRow) -> Option<&'n str>,
+    query: &SearchQuery,
+) -> Found {
+    let mut rows = Vec::new();
+    let mut first_match = None;
+    // 지금 행의 조상들(얕은 것부터). 앞의 `kept`개는 이미 남겼다.
+    let mut ancestors: Vec<PanelRow> = Vec::new();
+    let mut kept = 0;
+    for row in collect_rows(layout, lives, Walk::Everything) {
+        while ancestors
+            .last()
+            .is_some_and(|above| above.depth() >= row.depth())
+        {
+            ancestors.pop();
+        }
+        kept = kept.min(ancestors.len());
+        let name = match row {
+            PanelRow::Node { live, id, .. } => node_name(lives, live, id),
+            _ => name_of(row),
+        };
+        ancestors.push(row);
+        if name.is_some_and(|name| query.matches(name)) {
+            rows.extend_from_slice(&ancestors[kept..]);
+            kept = ancestors.len();
+            first_match.get_or_insert(rows.len() - 1);
+        }
+    }
+    Found { rows, first_match }
+}
+
+/// 찾기 결과(#85).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub rows: Vec<PanelRow>,
+    /// 이름이 맞는 첫 행의 자리. 그 앞의 행은 조상이다. 결과가 없으면 `None`이다.
+    pub first_match: Option<usize>,
+}
+
+/// 찾기에서 견줄 노드 이름. 묶음 폴더와 이름 없는 객체는 없다.
+fn node_name<'a>(lives: &[LiveTree<'a>], live: usize, id: NodeId) -> Option<&'a str> {
+    let (tree, _) = lives.get(live)?.tree?;
+    let node = tree.node(id);
+    match node.kind {
+        NodeKind::Group(_)
+        | NodeKind::Object {
+            naming: Naming::Unnamed,
+            ..
+        } => None,
+        NodeKind::Schema
+        | NodeKind::Relation(_)
+        | NodeKind::Column { .. }
+        | NodeKind::Object {
+            naming: Naming::Named,
+            ..
+        } => Some(&node.name),
+    }
+}
+
+/// 행을 만드는 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// 펼친 자리만 펼친다.
+    Shown,
+    /// 모든 폴더와 불러온 노드를 펼친 것처럼 만든다(찾기, #85).
+    Everything,
+}
+
+/// 트리 하나를 훑는 데 드는 것.
+struct TreeWalk<'a> {
+    live: usize,
+    tree: &'a CatalogTree,
+    expanded: &'a HashSet<TreeKey>,
+    walk: Walk,
+}
+
+impl TreeWalk<'_> {
+    fn opens(&self, key: TreeKey) -> bool {
+        self.walk == Walk::Everything || self.expanded.contains(&key)
+    }
+}
+
+fn collect_rows(layout: &Layout, lives: &[LiveTree<'_>], walk: Walk) -> Vec<PanelRow> {
     let mut rows =
         Vec::with_capacity(layout.folders.len() + layout.connections.len() + lives.len());
     let mut probes: Vec<(usize, usize)> = lives
@@ -215,10 +331,10 @@ pub fn panel_rows(layout: &Layout, lives: &[LiveTree<'_>]) -> Vec<PanelRow> {
     probes.sort_unstable();
     for (index, slot) in probes {
         rows.push(PanelRow::Probe { index });
-        push_tree(&mut rows, slot, &lives[slot], 0);
+        push_tree(&mut rows, slot, &lives[slot], 0, walk);
     }
     let shelves = Shelves::new(layout);
-    push_shelf(&mut rows, &shelves, lives, Shelf::Top, 0);
+    push_shelf(&mut rows, (&shelves, walk), lives, Shelf::Top, 0);
     rows
 }
 
@@ -270,7 +386,7 @@ impl<'a> Shelves<'a> {
 
 fn push_shelf(
     rows: &mut Vec<PanelRow>,
-    shelves: &Shelves<'_>,
+    (shelves, walk): (&Shelves<'_>, Walk),
     lives: &[LiveTree<'_>],
     shelf: Shelf,
     depth: usize,
@@ -282,8 +398,14 @@ fn push_shelf(
     let (folders, connections) = shelves.children(shelf);
     for &index in folders {
         rows.push(PanelRow::Folder { index, depth });
-        if shelves.layout.fold(index) == Some(FolderFold::Open) {
-            push_shelf(rows, shelves, lives, Shelf::Folder(index), depth + 1);
+        if walk == Walk::Everything || shelves.layout.fold(index) == Some(FolderFold::Open) {
+            push_shelf(
+                rows,
+                (shelves, walk),
+                lives,
+                Shelf::Folder(index),
+                depth + 1,
+            );
         }
     }
     for &index in connections {
@@ -292,17 +414,23 @@ fn push_shelf(
             .iter()
             .position(|live| live.row == LiveRow::Saved(index))
         {
-            push_tree(rows, slot, &lives[slot], depth);
+            push_tree(rows, slot, &lives[slot], depth, walk);
         }
     }
 }
 
 /// `base`는 연결 행의 깊이다. 트리 행은 그보다 1부터 깊다.
-fn push_tree(rows: &mut Vec<PanelRow>, live: usize, tree: &LiveTree<'_>, base: usize) {
+fn push_tree(rows: &mut Vec<PanelRow>, live: usize, tree: &LiveTree<'_>, base: usize, walk: Walk) {
     let Some((catalog, status)) = tree.tree else {
         return;
     };
-    if !tree.expanded.contains(&TreeKey::Live) {
+    let at = TreeWalk {
+        live,
+        tree: catalog,
+        expanded: tree.expanded,
+        walk,
+    };
+    if !at.opens(TreeKey::Live) {
         return;
     }
     let depth = base + 1;
@@ -314,18 +442,12 @@ fn push_tree(rows: &mut Vec<PanelRow>, live: usize, tree: &LiveTree<'_>, base: u
         }
         CatalogStatus::Lost(_) => rows.push(PanelRow::TreeStatus { live, depth }),
     }
-    push_children(rows, live, catalog, Parent::Root, depth, tree.expanded);
+    push_children(rows, &at, Parent::Root, depth);
 }
 
-fn push_children(
-    rows: &mut Vec<PanelRow>,
-    live: usize,
-    tree: &CatalogTree,
-    parent: Parent,
-    depth: usize,
-    expanded: &HashSet<TreeKey>,
-) {
-    match tree.state(parent) {
+fn push_children(rows: &mut Vec<PanelRow>, at: &TreeWalk<'_>, parent: Parent, depth: usize) {
+    let live = at.live;
+    match at.tree.state(parent) {
         // 펼쳤는데 아직 요청하지 않은 자리는 잠깐 생긴다(펼친 직후). 불러오는 중으로 보인다.
         LoadState::NotLoaded | LoadState::Loading(_) => {
             rows.push(PanelRow::Loading {
@@ -341,42 +463,35 @@ fn push_children(
                 parent,
                 depth,
             });
-            push_nodes(rows, live, tree, parent, depth, expanded);
+            push_nodes(rows, at, parent, depth);
         }
         LoadState::Loaded | LoadState::Refreshing(_) | LoadState::Stale => {
-            if tree.children(parent).is_empty() {
+            if at.tree.children(parent).is_empty() {
                 rows.push(PanelRow::Empty {
                     live,
                     parent,
                     depth,
                 });
             }
-            push_nodes(rows, live, tree, parent, depth, expanded);
+            push_nodes(rows, at, parent, depth);
         }
     }
 }
 
-fn push_nodes(
-    rows: &mut Vec<PanelRow>,
-    live: usize,
-    tree: &CatalogTree,
-    parent: Parent,
-    depth: usize,
-    expanded: &HashSet<TreeKey>,
-) {
-    for &id in tree.children(parent) {
-        let fold = match tree.node(id).kind {
+fn push_nodes(rows: &mut Vec<PanelRow>, at: &TreeWalk<'_>, parent: Parent, depth: usize) {
+    for &id in at.tree.children(parent) {
+        let fold = match at.tree.node(id).kind {
             NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Group(_) => Fold::Expandable,
             NodeKind::Column { .. } | NodeKind::Object { .. } => Fold::Leaf,
         };
         rows.push(PanelRow::Node {
-            live,
+            live: at.live,
             id,
             depth,
             fold,
         });
-        if fold == Fold::Expandable && expanded.contains(&TreeKey::Node(id)) {
-            push_children(rows, live, tree, Parent::Node(id), depth + 1, expanded);
+        if fold == Fold::Expandable && at.opens(TreeKey::Node(id)) {
+            push_children(rows, at, Parent::Node(id), depth + 1);
         }
     }
 }
@@ -461,6 +576,32 @@ pub fn navigate(
             (None, Some(spot)) if expanded(spot) => Nav::Collapse(spot),
             _ => to_parent(),
         },
+    }
+}
+
+/// 찾기 결과에서의 키 이동(#85). 찾기 결과는 펼침과 상관없이 모두 보이므로 펼치거나 접지 않는다. 위·아래,
+/// Home·End는 [`navigate`]와 같고, →는 바로 아래 자식 행으로, ←는 부모 행으로 간다.
+pub fn navigate_found(rows: &[PanelRow], selected: Option<usize>, key: NavKey) -> Nav {
+    let Some(last) = rows.len().checked_sub(1) else {
+        return Nav::Stay;
+    };
+    let Some(current) = selected.filter(|ix| *ix <= last) else {
+        return Nav::Select(0);
+    };
+    let depth = rows[current].depth();
+    match key {
+        NavKey::Up => Nav::Select(current.saturating_sub(1)),
+        NavKey::Down => Nav::Select((current + 1).min(last)),
+        NavKey::Home => Nav::Select(0),
+        NavKey::End => Nav::Select(last),
+        NavKey::Right => match rows.get(current + 1) {
+            Some(next) if next.depth() > depth => Nav::Select(current + 1),
+            _ => Nav::Stay,
+        },
+        NavKey::Left => rows[..current]
+            .iter()
+            .rposition(|above| above.depth() < depth)
+            .map_or(Nav::Stay, Nav::Select),
     }
 }
 
@@ -574,9 +715,9 @@ mod tests {
     };
 
     use super::{
-        Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot,
-        TreeKey, changed_span, column_detail_text, group_text, navigate, object_detail_text,
-        panel_rows, relation_kind_text,
+        Fold, FolderFold, FolderSlot, Found, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow,
+        SearchQuery, Spot, TreeKey, changed_span, column_detail_text, group_text, navigate,
+        navigate_found, object_detail_text, panel_rows, relation_kind_text, search_rows,
     };
     use crate::catalog_model::CatalogStatus;
     use crate::catalog_session::{CatalogEvent, Loaded};
@@ -1494,6 +1635,370 @@ mod tests {
         assert_eq!(changed_span(&[a, b], &[a, b]), (2..2, 0));
         assert_eq!(changed_span(&[], &[a, b]), (0..0, 2));
         assert_eq!(changed_span(&[a, a], &[a]), (1..2, 0));
+    }
+
+    /// 찾기 글 `text`로 `lives`를 거른다. 연결 이름은 `connections`, 폴더 이름은 `folders`(자리 순서)다.
+    fn found(
+        layout: &Layout,
+        lives: &[LiveTree<'_>],
+        (folders, connections): (&[&str], &[&str]),
+        text: &str,
+    ) -> Vec<PanelRow> {
+        found_all(layout, lives, (folders, connections), text).rows
+    }
+
+    fn found_all(
+        layout: &Layout,
+        lives: &[LiveTree<'_>],
+        (folders, connections): (&[&str], &[&str]),
+        text: &str,
+    ) -> Found {
+        let query = SearchQuery::new(text).expect("빈 찾기 글이 아니다");
+        search_rows(
+            layout,
+            lives,
+            |row| match row {
+                PanelRow::Folder { index, .. } => folders.get(index).copied(),
+                PanelRow::Connection { index, .. } => connections.get(index).copied(),
+                _ => None,
+            },
+            &query,
+        )
+    }
+
+    fn leaf(id: NodeId, depth: usize) -> PanelRow {
+        PanelRow::Node {
+            live: 0,
+            id,
+            depth,
+            fold: Fold::Leaf,
+        }
+    }
+
+    /// 이름이 맞는 행과 그 조상만 남는다. 맞지 않는 형제와 다른 연결은 빠진다.
+    #[test]
+    fn search_keeps_matches_and_ancestors() {
+        let mut tree = schemas();
+        let public = load_public(&mut tree, &["orders", "users", "order_items"]);
+        let children = tree.children(Parent::Node(public)).to_vec();
+        let expanded = keys(&[TreeKey::Live, TreeKey::Node(public)]);
+        let lives = [live(
+            LiveRow::Saved(1),
+            &tree,
+            CatalogStatus::Open,
+            &expanded,
+        )];
+
+        let found = found_all(&Layout::flat(2), &lives, (&[], &["local", "prod"]), "order");
+
+        assert_eq!(
+            found,
+            Found {
+                rows: vec![
+                    PanelRow::Connection { index: 1, depth: 0 },
+                    node(public, 1),
+                    node(children[0], 2),
+                    node(children[2], 2),
+                ],
+                first_match: Some(2),
+            }
+        );
+        assert_eq!(
+            found_all(&Layout::flat(2), &lives, (&[], &["local", "prod"]), "zzz"),
+            Found {
+                rows: Vec::new(),
+                first_match: None
+            }
+        );
+    }
+
+    /// 접은 연결, 접은 노드, 접은 폴더 안이라도 불러온 노드면 찾는다. 펼침은 바뀌지 않는다.
+    #[test]
+    fn search_reveals_collapsed_loaded_nodes() {
+        let mut tree = schemas();
+        let public = load_public(&mut tree, &["orders", "users"]);
+        let users = tree.children(Parent::Node(public))[1];
+        let collapsed = keys(&[]);
+        let layout = Layout {
+            folders: vec![FolderSlot {
+                parent: None,
+                fold: FolderFold::Closed,
+            }],
+            connections: vec![None, Some(0)],
+        };
+        let lives = [live(
+            LiveRow::Saved(1),
+            &tree,
+            CatalogStatus::Open,
+            &collapsed,
+        )];
+
+        let rows = found(&layout, &lives, (&["운영"], &["local", "prod"]), "users");
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Folder { index: 0, depth: 0 },
+                PanelRow::Connection { index: 1, depth: 1 },
+                node(public, 2),
+                node(users, 3),
+            ]
+        );
+        assert_eq!(
+            panel_rows(&layout, &lives),
+            [
+                PanelRow::Folder { index: 0, depth: 0 },
+                PanelRow::Connection { index: 0, depth: 0 },
+            ],
+            "찾은 뒤에도 접힌 그대로다"
+        );
+    }
+
+    /// 불러오는 중·실패·빈 자리·트리 상태 행은 찾기 결과에 없고, 불러온 적 없는 자리는 찾지 않는다.
+    #[test]
+    fn search_ignores_unloaded_and_placeholders() {
+        let mut tree = schemas();
+        let (audit, public) = (schema(&tree, "audit"), schema(&tree, "public"));
+        let (id, _) = tree.request(Parent::Node(audit)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Err(QueryError::Cancelled),
+        });
+        tree.request(Parent::Node(public)).unwrap();
+        let expanded = keys(&[TreeKey::Live, TreeKey::Node(audit), TreeKey::Node(public)]);
+        let lost = live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Lost("closed"),
+            &expanded,
+        );
+        assert!(
+            panel_rows(&Layout::flat(1), &[lost])
+                .iter()
+                .any(|row| matches!(row, PanelRow::TreeStatus { .. })),
+            "펼친 목록에는 상태 행이 있다"
+        );
+
+        let rows = found(&Layout::flat(1), &[lost], (&[], &["db"]), "u");
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                node(audit, 1),
+                node(public, 1),
+            ]
+        );
+        let unavailable = live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Unavailable("refused"),
+            &expanded,
+        );
+        assert_eq!(
+            found(&Layout::flat(1), &[unavailable], (&[], &["db"]), "u"),
+            [],
+            "열지 못한 트리는 찾지 않는다"
+        );
+        assert_eq!(
+            found(&Layout::flat(1), &[lost], (&[], &["db"]), "불러"),
+            [],
+            "상태 행의 화면 글(불러오는 중, 불러오지 못했다)로 맞추지 않는다"
+        );
+    }
+
+    /// 대소문자를 가리지 않고, 한글 이름도 찾는다. 앞뒤 공백은 뺀다.
+    #[test]
+    fn search_is_case_insensitive() {
+        let mut tree = schemas();
+        let public = load_public(&mut tree, &["ORDERS", "주문_내역", "Users"]);
+        let children = tree.children(Parent::Node(public)).to_vec();
+        let expanded = keys(&[]);
+        let lives = [live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Open,
+            &expanded,
+        )];
+        let last = |text: &str| {
+            found(&Layout::flat(1), &lives, (&[], &["db"]), text)
+                .last()
+                .copied()
+        };
+
+        assert_eq!(last("orders"), Some(node(children[0], 2)));
+        assert_eq!(last("  oRdErS "), Some(node(children[0], 2)));
+        assert_eq!(last("USERS"), Some(node(children[2], 2)));
+        assert_eq!(last("주문"), Some(node(children[1], 2)));
+        assert_eq!(SearchQuery::new("  "), None, "공백뿐이면 찾지 않는다");
+    }
+
+    /// 폴더와 연결도 이름으로 찾는다. 맞는 폴더의 안은 맞지 않으면 남기지 않는다.
+    #[test]
+    fn search_matches_folders_and_connections() {
+        let layout = Layout {
+            folders: vec![
+                FolderSlot {
+                    parent: None,
+                    fold: FolderFold::Open,
+                },
+                FolderSlot {
+                    parent: None,
+                    fold: FolderFold::Closed,
+                },
+                FolderSlot {
+                    parent: Some(1),
+                    fold: FolderFold::Open,
+                },
+            ],
+            connections: vec![Some(0), Some(2), None],
+        };
+        let names: (&[&str], &[&str]) = (&["운영", "개발", "팀"], &["prod-db", "dev-db", "local"]);
+
+        assert_eq!(
+            found(&layout, &[], names, "개발"),
+            [PanelRow::Folder { index: 1, depth: 0 }]
+        );
+        assert_eq!(
+            found(&layout, &[], names, "DB"),
+            [
+                PanelRow::Folder { index: 0, depth: 0 },
+                PanelRow::Connection { index: 0, depth: 1 },
+                PanelRow::Folder { index: 1, depth: 0 },
+                PanelRow::Folder { index: 2, depth: 1 },
+                PanelRow::Connection { index: 1, depth: 2 },
+            ]
+        );
+        assert_eq!(
+            found(&layout, &[], names, "loc"),
+            [PanelRow::Connection { index: 2, depth: 0 }]
+        );
+    }
+
+    /// 묶음 폴더와 이름 없는 객체는 화면 글로 맞추지 않고, 안의 객체가 맞을 때 조상으로만 남는다.
+    #[test]
+    fn empty_group_folder_kept_only_as_ancestor() {
+        let mut tree = CatalogTree::new();
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Constraints],
+            GroupParent::Relation(_) => &[],
+        }));
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Schemas(vec![SchemaInfo {
+                name: "public".into(),
+            }])),
+        });
+        let public = load_public(&mut tree, &[]);
+        let group = tree.children(Parent::Node(public))[0];
+        let (id, _) = tree.request(Parent::Node(group)).unwrap();
+        let constraint = |name: Option<&str>, kind| ObjectInfo {
+            name: name.map(Into::into),
+            detail: ObjectDetail::Constraint {
+                kind,
+                columns: cols(&["a"]),
+            },
+        };
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Objects(vec![
+                constraint(Some("users_pk"), ConstraintKind::PrimaryKey),
+                constraint(None, ConstraintKind::Check),
+            ])),
+        });
+        let named = tree.children(Parent::Node(group))[0];
+        let expanded = keys(&[]);
+        let lives = [live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Open,
+            &expanded,
+        )];
+        let search = |text: &str| found(&Layout::flat(1), &lives, (&[], &["db"]), text);
+
+        assert_eq!(search(group_text(ObjectGroup::Constraints)), []);
+        assert_eq!(search("검사"), [], "이름 없는 제약의 화면 글");
+        assert_eq!(
+            search("pk"),
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                node(public, 1),
+                node(group, 2),
+                leaf(named, 3),
+            ]
+        );
+    }
+
+    /// 찾기 결과에서 →는 자식으로, ←는 부모로만 간다. 펼치거나 접지 않는다.
+    #[test]
+    fn found_rows_move_without_folding() {
+        let rows = [
+            PanelRow::Folder { index: 0, depth: 0 },
+            PanelRow::Connection { index: 0, depth: 1 },
+            PanelRow::Connection { index: 1, depth: 0 },
+        ];
+
+        assert_eq!(navigate_found(&rows, None, NavKey::Down), Nav::Select(0));
+        assert_eq!(
+            navigate_found(&rows, Some(0), NavKey::Right),
+            Nav::Select(1)
+        );
+        assert_eq!(navigate_found(&rows, Some(1), NavKey::Right), Nav::Stay);
+        assert_eq!(navigate_found(&rows, Some(1), NavKey::Left), Nav::Select(0));
+        assert_eq!(navigate_found(&rows, Some(0), NavKey::Left), Nav::Stay);
+        assert_eq!(navigate_found(&rows, Some(2), NavKey::Right), Nav::Stay);
+        assert_eq!(navigate_found(&rows, Some(1), NavKey::End), Nav::Select(2));
+        assert_eq!(navigate_found(&[], None, NavKey::Down), Nav::Stay);
+    }
+
+    /// 측정용: 관계 1만 개 스키마와 열 5만 개를 불러 둔 트리에서 찾기 한 번의 시간(#85, 판정 16.7 ms 안).
+    /// `cargo test -p dadb-app --release -- --ignored search_ten_thousand_relations_time --nocapture`
+    #[test]
+    #[ignore = "측정용: 관계 1만 개와 열 5만 개 찾기(release로 돌린다)"]
+    fn search_ten_thousand_relations_time() {
+        let mut tree = schemas();
+        let names: Vec<String> = (0..10_000).map(|i| format!("t{i:05}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let public = load_public(&mut tree, &refs);
+        let relations = tree.children(Parent::Node(public)).to_vec();
+        for relation in relations.iter().take(10_000 / 2) {
+            let (id, _) = tree.request(Parent::Node(*relation)).unwrap();
+            tree.apply(CatalogEvent {
+                id,
+                result: Ok(Loaded::Columns(
+                    (0..10)
+                        .map(|i| dadb_core::ColumnMeta {
+                            name: format!("c{i}").into(),
+                            type_name: "int4".into(),
+                            nullability: Nullability::Nullable,
+                            key: ColumnKey::Plain,
+                        })
+                        .collect(),
+                )),
+            });
+        }
+        let expanded = keys(&[TreeKey::Live]);
+        let lives = [live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Open,
+            &expanded,
+        )];
+
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            let rows = found(&Layout::flat(10), &lives, (&[], &[]), "t0999");
+            times.push(start.elapsed());
+            assert_eq!(rows.len(), 1 + 1 + 10);
+        }
+        times.sort();
+        println!(
+            "관계 1만 개·열 5만 개 찾기: 중앙값 {:?}, 최대 {:?}",
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
     }
 
     /// 측정용: 관계 1만 개를 펼친 행 목록을 만드는 시간.

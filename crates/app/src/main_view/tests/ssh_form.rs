@@ -12,7 +12,7 @@ use crate::connection_dialog::{ConnectionForm, FormField};
 use crate::main_view::MainView;
 
 /// 대화상자의 탭을 누른다. 0은 "연결", 1은 "SSH 터널"이다.
-fn click_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+pub(super) fn click_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("conn-form-tabs").click(index, cx);
@@ -47,7 +47,7 @@ fn set_auth(
 }
 
 /// SSH 탭을 열어 터널을 켜고 배스천을 채운다.
-fn fill_bastion(
+pub(super) fn fill_bastion(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     form: &Entity<ConnectionForm>,

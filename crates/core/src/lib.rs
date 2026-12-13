@@ -49,7 +49,8 @@ pub use edit::{
     edit_target, edit_text, edit_value, row_keys,
 };
 pub use error::{
-    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
+    AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerError,
+    TlsFailure,
 };
 pub use export::{
     CSV_BOM, CsvSeparator, TextTable, XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS,

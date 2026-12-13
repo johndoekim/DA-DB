@@ -4,6 +4,7 @@
 //! 맡는 작업을 tokio에 띄우므로 런타임 밖에서 부르면 동작하지 않는다.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::{
@@ -11,7 +12,7 @@ use crate::catalog::{
     RelationDetails, RelationInfo, SchemaInfo,
 };
 use crate::connection::{ConnectionConfig, TargetKind};
-use crate::error::{CancelError, ConnectError, QueryError};
+use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
 use crate::transaction::{CommitMode, TransactionWatch};
@@ -53,6 +54,20 @@ pub trait Driver: Send + Sync {
     /// 거짓이다. MySQL·SQLite는 읽기 취소가 그 문장만 멈춰 참이다.
     fn read_cancel_keeps_transaction(&self) -> bool {
         false
+    }
+
+    /// `path`에 빈 DB 파일을 새로 만든다. 파일 DB 드라이버만 구현한다. 사용자가 새 파일을 고를 때만 부르고,
+    /// 연결할 때는 부르지 않는다(없는 파일로 연결하면 거절한다).
+    ///
+    /// 이미 있는 파일은 건드리지 않고 거절한다. 사용자가 OS 저장 창에서 바꾸기를 골라도 그렇다.
+    ///
+    /// # Errors
+    ///
+    /// 파일 DB 드라이버가 아니면 [`CreateFileError::Unsupported`](기본값), 파일이 이미 있으면
+    /// [`CreateFileError::Exists`], 만들거나 쓰지 못하면 [`CreateFileError::Io`].
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        let _ = path;
+        Err(CreateFileError::Unsupported)
     }
 }
 
@@ -367,9 +382,15 @@ pub trait CancelHandle: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
 
-    use super::{CancelHandle, Connection, Driver, Execution};
+    use super::{CancelHandle, Connection, Driver, Execution, TargetForm};
+    use crate::connection::ConnectionConfig;
+    use crate::error::{ConnectError, CreateFileError};
+    use crate::sql_check::SqlDialect;
 
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
@@ -381,5 +402,42 @@ mod tests {
         assert_send::<Box<dyn Connection>>();
         assert_send::<Execution<'static>>();
         assert_send_sync::<Arc<dyn CancelHandle>>();
+    }
+
+    /// 필수 함수만 구현한 드라이버.
+    struct Minimal;
+
+    #[async_trait::async_trait]
+    impl Driver for Minimal {
+        fn id(&self) -> &'static str {
+            "minimal"
+        }
+        fn name(&self) -> &'static str {
+            "Minimal"
+        }
+        fn target_form(&self) -> TargetForm {
+            TargetForm::File
+        }
+        fn dialect(&self) -> SqlDialect {
+            SqlDialect::Sqlite
+        }
+        async fn connect(
+            &self,
+            _config: &ConnectionConfig,
+        ) -> Result<Box<dyn Connection>, ConnectError> {
+            Err(ConnectError::UnsupportedTarget)
+        }
+    }
+
+    #[test]
+    fn default_create_file_is_unsupported() {
+        let driver = Minimal;
+        let created = driver.create_file(Path::new("new.db"));
+        let Poll::Ready(created) = pin!(created).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("기본 구현은 기다리지 않는다");
+        };
+
+        assert!(matches!(created, Err(CreateFileError::Unsupported)));
     }
 }

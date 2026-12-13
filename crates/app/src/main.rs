@@ -33,6 +33,7 @@ mod live;
 mod local_zone;
 mod main_view;
 mod object_panel;
+mod panel_layout;
 mod panel_rows;
 mod probe_connect;
 mod probe_file;
@@ -61,8 +62,10 @@ mod value_panel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
-use dadb_config::Keychain;
+use dadb_config::{Keychain, LoadedLayout, SettingsProblem, read_layout};
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::CANCEL_PROBE_ENV;
@@ -99,37 +102,92 @@ fn main() {
         });
 }
 
-/// 설정 폴더 찾기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른 스레드에서
-/// 찾는다(#72).
+/// 설정 폴더 찾기와 화면 배치 읽기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른
+/// 스레드에서 찾는다(#72). 같은 스레드가 화면 배치 파일도 읽어 첫 화면부터 남긴 패널 너비로 그린다(#85).
 enum ConfigDirLookup {
-    /// 환경변수로 받았거나, 스레드를 띄우지 못해 바로 찾은 폴더.
-    Ready(Option<PathBuf>),
-    Finding(std::thread::JoinHandle<Option<PathBuf>>),
+    /// 스레드를 띄우지 못해 바로 찾고 읽은 것.
+    Ready(StartupConfig),
+    Finding {
+        /// 찾은 설정 폴더. 찾자마자 보낸다.
+        dir: Receiver<Option<PathBuf>>,
+        /// 그 폴더의 화면 배치. 폴더를 찾은 뒤에 읽어 보낸다.
+        layout: Receiver<LoadedLayout>,
+        /// 환경변수로 받은 폴더. 스레드가 멈췄으면(패닉) 이것으로 다시 찾는다.
+        given: Option<PathBuf>,
+    },
+}
+
+/// 화면 배치 파일을 기다리는 한도. 작은 파일 하나라 보통 1 ms 안에 읽는다. 설정 폴더가 느리거나 끊긴 네트워크 폴더(로밍
+/// 프로필)여도 창을 늦게 열지 않으려는 것이다(#85 최종 검토).
+const LAYOUT_WAIT: Duration = Duration::from_millis(200);
+
+/// 시작할 때 설정 폴더에서 얻은 것.
+struct StartupConfig {
+    dir: Option<PathBuf>,
+    layout: LoadedLayout,
 }
 
 impl ConfigDirLookup {
     fn start() -> Self {
-        if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
-            return Self::Ready(Some(PathBuf::from(dir)));
-        }
-        std::thread::Builder::new()
+        let given = std::env::var_os(CONFIG_DIR_ENV)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let for_thread = given.clone();
+        let (dir_sender, dir) = mpsc::channel();
+        let (layout_sender, layout) = mpsc::channel();
+        match std::thread::Builder::new()
             .name("dadb-config-dir".into())
-            .spawn(dadb_config::default_config_dir)
-            .map_or_else(
-                |_| Self::Ready(dadb_config::default_config_dir()),
-                Self::Finding,
-            )
+            .spawn(move || {
+                let dir = config_dir(for_thread);
+                let _ = dir_sender.send(dir.clone());
+                if let Some(dir) = dir {
+                    let _ = layout_sender.send(read_layout(&dir));
+                }
+            }) {
+            Ok(_) => Self::Finding { dir, layout, given },
+            Err(_) => Self::Ready(startup_config(given)),
+        }
     }
 
-    fn finish(self) -> Option<PathBuf> {
+    fn finish(self) -> StartupConfig {
         match self {
-            Self::Ready(dir) => dir,
-            // 찾다가 멈췄으면(패닉) 여기서 다시 찾는다.
-            Self::Finding(handle) => handle
-                .join()
-                .unwrap_or_else(|_| dadb_config::default_config_dir()),
+            Self::Ready(config) => config,
+            Self::Finding { dir, layout, given } => match dir.recv() {
+                Ok(dir) => {
+                    let layout = wait_layout(dir.is_some(), &layout, LAYOUT_WAIT);
+                    StartupConfig { dir, layout }
+                }
+                // 찾다가 멈췄으면(패닉) 여기서 다시 찾는다.
+                Err(_) => startup_config(given),
+            },
         }
     }
+}
+
+/// 설정 폴더: 받은 폴더, 없으면 OS 폴더.
+fn config_dir(given: Option<PathBuf>) -> Option<PathBuf> {
+    given.or_else(dadb_config::default_config_dir)
+}
+
+/// 설정 폴더를 찾고 그 안의 화면 배치 파일을 읽는다(시작 스레드를 쓰지 못할 때).
+fn startup_config(given: Option<PathBuf>) -> StartupConfig {
+    let dir = config_dir(given);
+    let layout = dir
+        .as_deref()
+        .map_or_else(LoadedLayout::default, read_layout);
+    StartupConfig { dir, layout }
+}
+
+/// 시작 스레드가 읽는 화면 배치를 `limit`까지 기다린다. 늦거나 읽다 멈췄으면 처음 값으로 그리고, 읽지 못한 파일로 보아
+/// 그 실행에서는 쓰지 않는다. 설정 폴더가 없으면 읽을 파일도 없다.
+fn wait_layout(has_dir: bool, layout: &Receiver<LoadedLayout>, limit: Duration) -> LoadedLayout {
+    if !has_dir {
+        return LoadedLayout::default();
+    }
+    layout.recv_timeout(limit).unwrap_or(LoadedLayout {
+        layout: dadb_config::UiLayout::default(),
+        problem: Some(SettingsProblem::Unreadable),
+    })
 }
 
 /// DBeaver 가져오기가 처음 읽을 폴더. 환경변수로 받지 않았으면 OS 폴더이고, 대화상자를 열 때 찾는다(시작할 때는
@@ -195,7 +253,10 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
     anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
-    let config_dir = config_dir.finish();
+    let StartupConfig {
+        dir: config_dir,
+        layout,
+    } = config_dir.finish();
     let storage = Storage {
         config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),
@@ -203,6 +264,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         // Windows는 보통 환경 변수 `USERPROFILE`만 읽고, 없을 때만 Win32 API를 부른다(셸 API는 부르지 않는다).
         home: std::env::home_dir(),
         dbeaver: dbeaver_dir(),
+        layout,
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
@@ -296,7 +358,58 @@ fn show_error_box(title: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::startup_failure_text;
+    use dadb_config::{LAYOUT_FILE, PanelFold};
+
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use dadb_config::{LoadedLayout, SettingsProblem};
+
+    use super::{startup_config, startup_failure_text, wait_layout};
+
+    /// 받은 설정 폴더의 화면 배치 파일을 시작 스레드에서 읽는다.
+    #[test]
+    fn startup_config_reads_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(LAYOUT_FILE),
+            "version = 1\n[connection_panel]\nwidth = 410\ncollapsed = true\n",
+        )
+        .unwrap();
+        let config = startup_config(Some(dir.path().to_owned()));
+        assert_eq!(config.dir.as_deref(), Some(dir.path()));
+        assert_eq!(config.layout.problem, None);
+        assert_eq!(config.layout.layout.connection_panel.width, Some(410));
+        assert_eq!(
+            config.layout.layout.connection_panel.fold,
+            PanelFold::Collapsed
+        );
+    }
+
+    /// 화면 배치가 한도 안에 오면 그것을 쓴다. 늦으면 한도에서 멈추고 처음 값을 쓰며, 그 실행에서는 쓰지 않는다
+    /// (읽지 못한 파일). 설정 폴더가 없으면 기다리지 않는다.
+    #[test]
+    fn layout_wait_is_bounded() {
+        let (sender, layout) = mpsc::channel();
+        let mut read = LoadedLayout::default();
+        read.layout.connection_panel.width = Some(410);
+        sender.send(read).unwrap();
+        assert_eq!(wait_layout(true, &layout, Duration::from_secs(5)), read);
+
+        let start = Instant::now();
+        let late = wait_layout(true, &layout, Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(late.problem, Some(SettingsProblem::Unreadable));
+        assert_eq!(late.layout, dadb_config::UiLayout::default());
+
+        let start = Instant::now();
+        assert_eq!(
+            wait_layout(false, &layout, Duration::from_secs(5)),
+            LoadedLayout::default()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(sender);
+    }
 
     #[cfg(windows)]
     #[test]

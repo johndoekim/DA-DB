@@ -7,6 +7,7 @@ mod ahead;
 mod cancel;
 mod catalog;
 mod connection;
+mod create;
 mod ddl;
 mod error;
 mod names;
@@ -15,13 +16,14 @@ mod value;
 mod worker;
 
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use dadb_core::{
-    ConnectError, Connection, ConnectionConfig, Driver, SqlDialect, Target, TargetForm,
-    TransactionWatch,
+    ConnectError, Connection, ConnectionConfig, CreateFileError, Driver, SqlDialect, Target,
+    TargetForm, TransactionWatch,
 };
 use tokio::sync::oneshot;
 
@@ -36,6 +38,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 연결 스레드의 이름.
 const THREAD_NAME: &str = "dadb-sqlite";
+
+/// 새 파일을 만드는 스레드의 이름.
+const CREATE_THREAD_NAME: &str = "dadb-sqlite-create";
 
 /// 연결 스레드의 스택 크기. SQLite 엔진은 `LIKE`·`GLOB` 패턴의 `%`·`*`마다 재귀해, 허용하는 가장 긴 패턴(50,000바이트)에서
 /// Rust 기본값(2 MiB)을 넘기고 앱 전체가 죽는다. 4 MiB 스택에서는 넘치지 않아 두 배로 둔다. 쓰지 않은 스택은 주소만 잡고 메모리를
@@ -114,6 +119,28 @@ impl Driver for SqliteDriver {
             transaction,
             commit,
         )))
+    }
+
+    /// 빈 DB 파일을 만든다. 파일 일은 블로킹이라 따로 스레드에서 한다. 응답하지 않는 네트워크 드라이브에서는 연결과 같은
+    /// 시간에 포기한다.
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        let path = path.to_owned();
+        let (done, waiting) = oneshot::channel();
+        thread::Builder::new()
+            .name(CREATE_THREAD_NAME.into())
+            .spawn(move || {
+                let _ = done.send(create::create(&path));
+            })
+            .map_err(|err| CreateFileError::Io(Box::new(err)))?;
+        tokio::time::timeout(CONNECT_TIMEOUT, waiting)
+            .await
+            .map_err(|_| {
+                CreateFileError::Io(Box::new(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "파일 만들기 시간 초과",
+                )))
+            })?
+            .map_err(|err| CreateFileError::Io(Box::new(err)))?
     }
 }
 

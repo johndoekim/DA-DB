@@ -15,17 +15,21 @@ use dadb_core::{
     TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
     quote_identifier, scoped_name,
 };
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
-    ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, WeakEntity, Window, div, list, px, relative,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ListAlignment, ListState, ParentElement as _, Pixels, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window, div, list, px, relative,
 };
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
@@ -41,16 +45,16 @@ use crate::folder_dialog::{
 use crate::live::LiveKey;
 use crate::object_panel::{InspectRequest, ObjectTab};
 use crate::panel_rows::{
-    Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, Spot, TreeKey,
-    changed_span, column_detail_text, group_text, navigate, object_detail_text, panel_rows,
-    relation_kind_text,
+    Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, SearchQuery,
+    Spot, TreeKey, changed_span, column_detail_text, group_text, navigate, navigate_found,
+    object_detail_text, panel_rows, relation_kind_text, search_rows,
 };
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
 const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
-/// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 저장하지 않는다.
+/// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 바꾼 너비는 화면 배치 파일에 남는다.
 pub const PANEL_DEFAULT_WIDTH: Pixels = px(300.);
 /// 패널을 끌어 줄일 수 있는 가장 작은 너비.
 pub const PANEL_MIN_WIDTH: Pixels = px(200.);
@@ -58,6 +62,17 @@ pub const PANEL_MIN_WIDTH: Pixels = px(200.);
 pub const PANEL_MAX_WIDTH: Pixels = px(640.);
 /// 목록 키를 묶는 문맥.
 const KEY_CONTEXT: &str = "ConnectionPanel";
+/// 연결 패널 접기 단축키와 그 화면 문구(#85). 다른 편집기의 옆 막대 키와 같다. 창 전체 문맥에 묶는다(`MainView`).
+#[cfg(target_os = "macos")]
+pub const PANEL_KEY: (&str, &str) = ("cmd-b", "Cmd+B");
+#[cfg(not(target_os = "macos"))]
+pub const PANEL_KEY: (&str, &str) = ("ctrl-b", "Ctrl+B");
+#[cfg(target_os = "macos")]
+const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Cmd+B)";
+#[cfg(not(target_os = "macos"))]
+const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Ctrl+B)";
+/// 접기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
+const COLLAPSE_LABEL: &str = "연결 패널 접기";
 /// 목록의 접근성 이름.
 const LIST_LABEL: &str = "연결과 스키마";
 const LOADING_TEXT: &str = "불러오는 중…";
@@ -81,6 +96,7 @@ const MENU_INFO: &str = "정보 보기";
 const MENU_DDL: &str = "DDL 보기";
 const MENU_CONNECT: &str = "연결";
 const MENU_EDIT: &str = "편집";
+const MENU_DUPLICATE: &str = "복제";
 const MENU_DELETE: &str = "삭제";
 const MENU_DISCONNECT: &str = "끊기";
 const MENU_NEW_FOLDER: &str = "새 폴더";
@@ -90,6 +106,14 @@ const MENU_MOVE: &str = "폴더로 옮기기";
 pub const MENU_IMPORT: &str = "DBeaver에서 가져오기…";
 /// 옮길 곳에 같은 이름의 폴더가 있어 고를 수 없는 항목에 붙이는 글.
 const MOVE_NAME_TAKEN: &str = "같은 이름이 있다";
+/// 이름 찾기 칸의 자리표시 글과 접근성 이름(#85).
+const SEARCH_LABEL: &str = "이름 찾기";
+/// 찾기 결과가 없을 때 목록 자리에 보이는 글(#85).
+pub const NO_MATCH_TEXT: &str = "이름이 맞는 항목이 없다. 펼친 적 없는 노드는 찾지 않는다";
+/// 찾기 칸을 감싼 키 문맥.
+const SEARCH_CONTEXT: &str = "ConnectionSearch";
+/// 찾기 칸 안에서만 쓰는 키의 문맥. 입력란의 같은 키보다 먼저 맞는다.
+const SEARCH_KEYS: &str = "ConnectionSearch > Input";
 
 gpui_kit::actions!(
     connection_panel,
@@ -101,7 +125,8 @@ gpui_kit::actions!(
         ExpandRow,
         CollapseRow,
         ActivateRow,
-        InspectRow
+        InspectRow,
+        FocusFound
     ]
 );
 
@@ -135,6 +160,8 @@ pub enum PanelEvent {
     /// 새 연결. 만들 폴더(고른 행의 폴더, #73)를 든다.
     New(Option<FolderId>),
     Edit(ConnectionId),
+    /// 연결을 복제한다(#85).
+    Duplicate(ConnectionId),
     Delete(ConnectionId),
     Connect(ConnectionId),
     /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다).
@@ -150,6 +177,8 @@ pub enum PanelEvent {
     Inspect(InspectRequest),
     /// DBeaver 연결 가져오기 대화상자를 연다(#74).
     Import,
+    /// 패널을 접는다(#85).
+    Collapse,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -319,11 +348,18 @@ pub struct ConnectionPanel {
     /// 마지막으로 연 폴더 이름 대화상자의 폼. 테스트가 칸을 채운다.
     #[cfg(test)]
     folder_form: Option<WeakEntity<FolderForm>>,
+    /// 이름 찾기 칸(#85).
+    search: Entity<InputState>,
+    /// 찾기 글. 비었으면 `None`이고 목록은 펼침대로다. 있으면 목록은 찾기 결과([`search_rows`])다.
+    query: Option<SearchQuery>,
+    /// 찾기 결과에서 이름이 맞는 첫 행의 자리. 찾는 중이 아니거나 결과가 없으면 `None`이다.
+    first_match: Option<usize>,
     /// 지금 그리는 행.
     rows: Vec<PanelRow>,
     list: ListState,
     focus: FocusHandle,
     _observe: Subscription,
+    _search_events: Subscription,
 }
 
 /// 스키마 목록을 처음 불러온 뒤의 펼치기.
@@ -381,6 +417,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", CollapseRow, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", ActivateRow, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-enter", InspectRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", FocusFound, Some(SEARCH_KEYS)),
     ]);
 }
 
@@ -388,9 +425,16 @@ impl ConnectionPanel {
     pub fn new(
         store: Entity<ConnectionStore>,
         drivers: Vec<DriverChoice>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         bind_keys(cx);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(SEARCH_LABEL)
+                .clean_on_escape()
+        });
+        let search_events = cx.subscribe_in(&search, window, Self::on_search_event);
         let observe = cx.observe(&store, |panel, _, cx| {
             panel.forget_removed_folders(cx);
             panel.rebuild_rows(cx);
@@ -407,10 +451,14 @@ impl ConnectionPanel {
             collapsed: HashSet::new(),
             #[cfg(test)]
             folder_form: None,
+            search,
+            query: None,
+            first_match: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
             focus: cx.focus_handle(),
             _observe: observe,
+            _search_events: search_events,
         };
         panel.rebuild_rows(cx);
         panel
@@ -657,17 +705,25 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// 아래 버튼, 새 항목 자리, Alt+Enter가 따르는 선택. 찾는 동안 결과에서 빠져 보이지 않는 행은 고르지 않은 것으로
+    /// 본다(#85 최종 검토: 보이지 않는 운영 연결을 끊거나 연결하지 않게). 고른 행 자체는 남아, 찾기 글을 지우면 다시
+    /// 보이고 다시 듣는다.
+    fn acting(&self, cx: &App) -> Option<RowKey> {
+        let key = self.selected?;
+        (self.folds() || self.row_index(key, cx).is_some()).then_some(key)
+    }
+
     /// 고른 연결 행. 패널 아래 버튼은 이것을 따른다. 트리 행을 고르면 `None`이다.
-    fn selected_connection(&self) -> Option<ConnectionId> {
-        match self.selected {
+    fn selected_connection(&self, cx: &App) -> Option<ConnectionId> {
+        match self.acting(cx) {
             Some(RowKey::Connection(id)) => Some(id),
             _ => None,
         }
     }
 
     /// 고른 폴더 행.
-    fn selected_folder(&self) -> Option<FolderId> {
-        match self.selected {
+    fn selected_folder(&self, cx: &App) -> Option<FolderId> {
+        match self.acting(cx) {
             Some(RowKey::Folder(id)) => Some(id),
             _ => None,
         }
@@ -677,7 +733,7 @@ impl ConnectionPanel {
     /// 연결이 든 폴더, 그 밖은 맨 위다.
     fn place_for_new(&self, cx: &App) -> Option<FolderId> {
         let list = self.store.read(cx).list();
-        let connection = match self.selected? {
+        let connection = match self.acting(cx)? {
             RowKey::Folder(id) => return list.folder(id).map(|folder| folder.id),
             RowKey::Connection(id)
             | RowKey::Node(LiveKey::Saved(id), _)
@@ -693,7 +749,7 @@ impl ConnectionPanel {
 
     /// 고른 폴더의 이름 바꾸기나 연결의 편집. 아래 편집 버튼이 부른다.
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_folder() {
+        match self.selected_folder(cx) {
             Some(id) => self.open_rename_folder(id, window, cx),
             None => self.emit_for_selected(PanelEvent::Edit, cx),
         }
@@ -701,7 +757,7 @@ impl ConnectionPanel {
 
     /// 고른 폴더나 연결의 삭제(확인을 받는다). 아래 삭제 버튼이 부른다.
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_folder() {
+        match self.selected_folder(cx) {
             Some(id) => self.confirm_delete_folder(id, window, cx),
             None => self.emit_for_selected(PanelEvent::Delete, cx),
         }
@@ -818,9 +874,24 @@ impl ConnectionPanel {
         }
     }
 
+    /// `id` 연결을 고르고 목록에 보이게 한다(복제한 뒤, #85). 든 폴더와 그 위 폴더를 펼친다. 포커스는 옮기지 않는다.
+    pub fn reveal_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if let Some(folder) = self.store.read(cx).list().folder_of(id) {
+            self.reveal_folder(folder, cx);
+        }
+        // 저장소의 알림보다 먼저 올 수 있어 새 행이 든 목록으로 맞춘다. 바뀐 것이 없으면 아무것도 하지 않는다.
+        self.rebuild_rows(cx);
+        let key = RowKey::Connection(id);
+        if let Some(ix) = self.row_index(key, cx) {
+            self.selected = Some(key);
+            self.list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
+    }
+
     /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
-    fn selected_live(&self) -> Option<LiveKey> {
-        let key = match self.selected? {
+    fn selected_live(&self, cx: &App) -> Option<LiveKey> {
+        let key = match self.acting(cx)? {
             RowKey::Connection(id) => LiveKey::Saved(id),
             RowKey::Probe(index) => LiveKey::Probe(index),
             RowKey::Folder(_) | RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => {
@@ -852,7 +923,7 @@ impl ConnectionPanel {
     }
 
     fn emit_for_selected(&mut self, event: fn(ConnectionId) -> PanelEvent, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_connection() {
+        if let Some(id) = self.selected_connection(cx) {
             cx.emit(event(id));
         }
     }
@@ -921,7 +992,26 @@ impl ConnectionPanel {
     }
 
     fn rebuild_rows(&mut self, cx: &App) {
-        let rows = panel_rows(&self.layout(cx), &self.live_trees(cx));
+        let (layout, lives) = (self.layout(cx), self.live_trees(cx));
+        let (rows, first_match) = match &self.query {
+            None => (panel_rows(&layout, &lives), None),
+            Some(query) => {
+                let list = self.store.read(cx).list();
+                let name_of = |row| match row {
+                    PanelRow::Folder { index, .. } => {
+                        list.folders().get(index).map(|folder| folder.name.as_str())
+                    }
+                    PanelRow::Connection { index, .. } => list
+                        .connections()
+                        .get(index)
+                        .map(|profile| profile.name.as_str()),
+                    _ => None,
+                };
+                let found = search_rows(&layout, &lives, name_of, query);
+                (found.rows, found.first_match)
+            }
+        };
+        self.first_match = first_match;
         let (range, count) = changed_span(&self.rows, &rows);
         if !range.is_empty() || count > 0 {
             self.list.splice(range, count);
@@ -967,6 +1057,10 @@ impl ConnectionPanel {
         let Some(key) = self.selected else {
             return;
         };
+        // 찾는 동안 결과에서 빠진 행은 고른 채로 둔다. 찾기 글을 지우면 다시 보인다(#85).
+        if self.query.is_some() {
+            return;
+        }
         if self.row_index(key, cx).is_none() {
             self.selected = self.fallback(key, cx);
         }
@@ -1210,13 +1304,16 @@ impl ConnectionPanel {
 
     fn on_nav(&mut self, key: NavKey, cx: &mut Context<Self>) {
         let current = self.selected_index(cx);
-        let nav = navigate(
-            &self.rows,
-            current,
-            key,
-            &self.live_trees(cx),
-            &self.layout(cx),
-        );
+        let nav = match self.query {
+            Some(_) => navigate_found(&self.rows, current, key),
+            None => navigate(
+                &self.rows,
+                current,
+                key,
+                &self.live_trees(cx),
+                &self.layout(cx),
+            ),
+        };
         let spot = |spot: Spot| self.lives.get(spot.live).map(|live| (live.key, spot.key));
         match nav {
             Nav::Select(ix) => {
@@ -1263,6 +1360,7 @@ impl ConnectionPanel {
         };
         let key_of = |live: usize| self.lives.get(live).map(|live| live.key);
         match row {
+            PanelRow::Folder { .. } if !self.folds() => {}
             PanelRow::Folder { index, .. } => {
                 let id = self
                     .store
@@ -1294,7 +1392,9 @@ impl ConnectionPanel {
                     return;
                 };
                 if self.toggles_on_activate(live, id, cx) {
-                    self.toggle((live, TreeKey::Node(id)), cx);
+                    if self.folds() {
+                        self.toggle((live, TreeKey::Node(id)), cx);
+                    }
                 } else {
                     self.insert_name(live, id, cx);
                 }
@@ -1407,7 +1507,7 @@ impl ConnectionPanel {
 
     /// Alt+Enter. 고른 관계나 객체를 객체 패널에 연다.
     fn inspect_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(RowKey::Node(live, id)) = self.selected else {
+        let Some(RowKey::Node(live, id)) = self.acting(cx) else {
             return;
         };
         if let Some(request) = self.inspect_request(live, id, cx) {
@@ -1715,19 +1815,24 @@ impl ConnectionPanel {
         } else {
             self.open_inside(id, cx)
         };
-        let toggle = div()
-            .id(("folder-toggle", index))
-            .w(TOGGLE_WIDTH)
-            .flex_none()
-            .cursor_pointer()
-            .child(if open { "▾" } else { "▸" })
-            .on_click(
-                window.listener_for(entity, move |panel, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    panel.toggle_folder(id, cx);
-                }),
-            )
-            .test_support();
+        let toggle = if self.folds() {
+            div()
+                .id(("folder-toggle", index))
+                .w(TOGGLE_WIDTH)
+                .flex_none()
+                .cursor_pointer()
+                .child(if open { "▾" } else { "▸" })
+                .on_click(
+                    window.listener_for(entity, move |panel, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        panel.toggle_folder(id, cx);
+                    }),
+                )
+                .test_support()
+                .into_any_element()
+        } else {
+            toggle_space()
+        };
         // 연결 행과 같은 모양(바깥 들여쓰기, 안쪽 여백)이라 화살표가 연결 행과 줄을 맞춘다.
         let row = h_flex()
             .id(("folder-item", index))
@@ -1770,7 +1875,7 @@ impl ConnectionPanel {
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
                     panel.select(RowKey::Folder(id), window, cx);
-                    if event.click_count() >= 2 {
+                    if event.click_count() >= 2 && panel.folds() {
                         panel.toggle_folder(id, cx);
                     }
                 }),
@@ -1934,7 +2039,9 @@ impl ConnectionPanel {
                     }
                     // 스키마·폴더는 두 번 누르면 펼치거나 접고, 관계·열·객체는 이름을 에디터에 넣는다.
                     if toggles {
-                        panel.toggle((live, key), cx);
+                        if panel.folds() {
+                            panel.toggle((live, key), cx);
+                        }
                     } else {
                         panel.insert_name(live, id, cx);
                     }
@@ -1948,14 +2055,18 @@ impl ConnectionPanel {
             .into_any_element()
     }
 
-    /// 펼침 화살표. 누르면 펼치거나 접고, 행의 누르기(고르기, 두 번 누르기)로 넘기지 않는다.
+    /// 펼침 화살표. 누르면 펼치거나 접고, 행의 누르기(고르기, 두 번 누르기)로 넘기지 않는다. 찾는 동안에는
+    /// 화살표 없이 자리만 둔다(#85).
     fn render_toggle(
         &self,
         id: ElementId,
         spot: (LiveKey, TreeKey),
         entity: &Entity<Self>,
         window: &mut Window,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        if !self.folds() {
+            return toggle_space();
+        }
         let arrow = if self.is_expanded(spot) { "▾" } else { "▸" };
         div()
             .id(id)
@@ -1970,7 +2081,13 @@ impl ConnectionPanel {
                 }),
             )
             .test_support()
+            .into_any_element()
     }
+}
+
+/// 펼침 화살표 자리. 화살표가 없는 행도 이름이 같은 줄에 선다.
+fn toggle_space() -> AnyElement {
+    div().w(TOGGLE_WIDTH).flex_none().into_any_element()
 }
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 정보 보기, DDL 보기, 새로고침. 스키마: 이름
@@ -2061,7 +2178,7 @@ struct ConnectionMenu {
     tree: bool,
 }
 
-/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 삭제(패널 아래 버튼과 같은 동작과 확인), 열린 연결이면 끊기,
+/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 복제, 폴더로 옮기기, 삭제(패널 아래 버튼과 같은 동작과 확인), 열린 연결이면 끊기,
 /// 트리가 있으면 새로고침(스키마 목록). 메뉴를 열면 그 행을 고른다.
 fn connection_menu(
     menu: PopupMenu,
@@ -2094,7 +2211,8 @@ fn connection_menu(
                 .disabled(!known)
                 .on_click(emit(PanelEvent::Connect(id))),
         )
-        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))));
+        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
+        .item(PopupMenuItem::new(MENU_DUPLICATE).on_click(emit(PanelEvent::Duplicate(id))));
     menu = move_menu(menu, panel, FolderItem::Connection(id), window, cx);
     let mut menu =
         menu.item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
@@ -2275,7 +2393,21 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
     h_flex()
         .justify_between()
         .items_center()
-        .child(Label::new("연결"))
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new("conn-panel-collapse")
+                        .icon(IconName::PanelLeftClose)
+                        .accessibility_label(COLLAPSE_LABEL)
+                        .ghost()
+                        .small()
+                        .tooltip(COLLAPSE_TOOLTIP)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Collapse))),
+                )
+                .child(Label::new("연결")),
+        )
         .child(
             h_flex()
                 .gap_1()
@@ -2526,14 +2658,16 @@ impl Render for ConnectionPanel {
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
-        let selected = self.selected_connection().and_then(|id| store.profile(id));
+        let selected = self
+            .selected_connection(cx)
+            .and_then(|id| store.profile(id));
         let folder = self
-            .selected_folder()
+            .selected_folder(cx)
             .and_then(|id| store.list().folder(id));
         // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
         let can_act = ready && (selected.is_some() || folder.is_some());
         let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
-        let can_disconnect = self.selected_live().is_some();
+        let can_disconnect = self.selected_live(cx).is_some();
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
             .active()
@@ -2543,6 +2677,9 @@ impl Render for ConnectionPanel {
         let (danger, muted) = (theme.danger, theme.muted_foreground);
 
         let header = render_header(ready, cx);
+        let no_match = self.query.is_some() && self.rows.is_empty();
+        // 빈 목록에서도 둔다. 첫 연결을 더할 때 목록 자리가 밀리지 않는다.
+        let search = self.render_search(cx);
         let actions = h_flex()
             .gap_1()
             .child(
@@ -2558,7 +2695,7 @@ impl Render for ConnectionPanel {
                     .label("끊기")
                     .disabled(!can_disconnect)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(key) = this.selected_live() {
+                        if let Some(key) = this.selected_live(cx) {
                             cx.emit(PanelEvent::Disconnect(key));
                         }
                     })),
@@ -2603,7 +2740,16 @@ impl Render for ConnectionPanel {
             .p_2()
             .gap_2()
             .child(header)
+            .child(search)
             .children(message)
+            .when(no_match, |panel| {
+                panel.child(
+                    Label::new(NO_MATCH_TEXT)
+                        .id("conn-search-empty")
+                        .text_sm()
+                        .text_color(muted),
+                )
+            })
             .child(self.render_list(cx))
             .child(actions)
             .child(footer)
@@ -2611,6 +2757,85 @@ impl Render for ConnectionPanel {
 }
 
 impl ConnectionPanel {
+    /// 이름 찾기 칸(#85). ↓는 찾기 결과로 포커스를 옮긴다. Enter는 칸이 알리고([`Self::on_search_event`]), Esc는
+    /// 칸이 글을 지운다.
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .key_context(SEARCH_CONTEXT)
+            .on_action(cx.listener(|this, _: &FocusFound, window, cx| this.focus_found(window, cx)))
+            .child(
+                Input::new(&self.search)
+                    .id("conn-search")
+                    .aria_label(SEARCH_LABEL)
+                    .cleanable(true),
+            )
+            .into_any_element()
+    }
+
+    /// 찾기 칸의 글이 바뀌었거나 Enter를 눌렀다. GPUI Kit 0.10.0의 입력란은 한글을 조합하는 중에는 바뀜을 알리지
+    /// 않고 글자를 확정할 때 알린다. 그래서 조합 중인 글자로는 거르지 않는다(`composing_text_waits_for_commit`이
+    /// 지킨다).
+    fn on_search_event(
+        &mut self,
+        search: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let text = search.read(cx).value();
+                self.set_query(SearchQuery::new(&text), cx);
+            }
+            InputEvent::PressEnter { .. } => self.focus_found(window, cx),
+            InputEvent::Focus | InputEvent::Blur => {}
+        }
+    }
+
+    /// 찾기 글을 바꾼다. 같은 글이면 다시 거르지 않는다. 지우면 찾기 전 펼침 그대로의 목록으로 돌아간다.
+    fn set_query(&mut self, query: Option<SearchQuery>, cx: &mut Context<Self>) {
+        if self.query == query {
+            return;
+        }
+        self.query = query;
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// 찾기 칸에서 목록으로 간다(Enter, ↓). 찾는 중이면 이름이 맞는 첫 행을 고르고, 아니면 고른 행을 그대로
+    /// 둔다(없으면 첫 행). 행이 없으면 아무것도 하지 않는다.
+    fn focus_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = match (&self.query, self.selected_index(cx)) {
+            (Some(_), _) => self.first_match,
+            (None, Some(ix)) => Some(ix),
+            (None, None) => (!self.rows.is_empty()).then_some(0),
+        };
+        let Some((ix, row)) = ix.and_then(|ix| Some((ix, *self.rows.get(ix)?))) else {
+            return;
+        };
+        self.selected = self.row_key(row, cx);
+        self.list.scroll_to_reveal_item(ix);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 펼치거나 접을 수 있는지. 찾는 동안에는 결과가 펼침과 상관없이 모두 보이므로 펼치거나 접지 않는다(#85).
+    fn folds(&self) -> bool {
+        self.query.is_none()
+    }
+
+    /// 찾기 칸(테스트가 포커스를 주고 글을 넣는다).
+    #[cfg(test)]
+    pub fn search_input(&self) -> Entity<InputState> {
+        self.search.clone()
+    }
+
+    /// 고른 행을 바꾸지 않고 목록에 포커스를 준다(테스트).
+    #[cfg(test)]
+    pub fn focus_list(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
+    }
+
     /// 연결 행과 트리 행의 가상 목록. 키보드는 이 목록에 포커스가 있을 때 쓴다.
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();

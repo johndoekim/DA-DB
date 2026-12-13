@@ -5,16 +5,21 @@
 //!
 //! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
 
+mod connection_test;
 mod ssh;
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
     ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedPassword, TypedSecrets, build_profile,
     secret_changes,
 };
-use dadb_core::{AccessMode, CommitMode, Password, TargetForm, TargetKind, TlsMode};
+use dadb_core::{
+    AccessMode, CommitMode, CreateFileError, Driver, Password, TargetForm, TargetKind, TlsMode,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -29,13 +34,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    Task, TestSupportExt as _, Window, div, px,
 };
 
 use crate::confirm_dialog::{losing_edits_text, rollback_text};
+use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
+use crate::runtime;
+use crate::tunnel::TunnelOpener;
 
+use self::connection_test::{TestOutcome, TestState};
 use self::ssh::SshForm;
 
 /// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자")가 들어간다.
@@ -165,8 +174,41 @@ pub struct ConnectionForm {
     /// 네트워크 DB에서 보이는 탭.
     tab: FormTab,
     error: Option<FieldError>,
+    /// 드라이버와 연결 테스트에 드는 것(#85).
+    tools: FormTools,
+    /// `연결 테스트`의 진행과 결과.
+    test: TestState,
+    /// 마지막 `새 파일…`의 결과 줄.
+    file_note: Option<FileNote>,
+    /// 저장 창을 띄웠거나 파일을 만드는 중인 `새 파일…`. 그동안 버튼을 끈다.
+    creating: Option<Task<()>>,
     _tls_events: Subscription,
 }
+
+/// 폼이 드라이버를 쓰는 일(새 파일, 연결 테스트, #85)에 드는 것. 화면이 만들어 준다.
+pub struct FormTools {
+    /// 이 빌드의 드라이버. 폼의 DB 칸 목록이 된다.
+    pub engines: Vec<Arc<dyn Driver>>,
+    /// 편집에서 비워 둔 키체인 칸의 저장된 값을 연결 테스트가 읽는다.
+    pub store: Entity<ConnectionStore>,
+    pub tunnels: Arc<dyn TunnelOpener>,
+    /// 사용자 폴더. 연결 테스트가 경로의 앞 `~`를 연결할 때처럼 푼다.
+    pub home: Option<PathBuf>,
+}
+
+/// `새 파일…`(#85)의 결과 줄.
+enum FileNote {
+    /// 만들었다. 글에 경로가 든다(대화상자를 취소해도 파일은 남는다).
+    Created(SharedString),
+    /// 만들지 않았다.
+    Refused(SharedString),
+}
+
+/// `새 파일…` 저장 창의 처음 이름.
+const NEW_FILE_NAME: &str = "새 DB.sqlite";
+/// 고른 경로에 파일이 이미 있다. 그 파일은 건드리지 않았다.
+const FILE_EXISTS_TEXT: &str =
+    "이미 있는 파일이라 만들지 않았다. 그 파일을 쓰려면 찾아보기로 고른다";
 
 fn input(
     value: &str,
@@ -188,15 +230,20 @@ fn input(
 }
 
 impl ConnectionForm {
-    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `drivers`의 첫 드라이버로 시작한다.
+    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `tools.engines`의 첫 드라이버로 시작한다.
     /// 편집할 때 비밀번호는 키체인에서 읽지 않는다.
     pub fn new(
         profile: Option<&ConnectionProfile>,
-        drivers: Vec<DriverChoice>,
+        tools: FormTools,
         keychain_supported: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let drivers: Vec<DriverChoice> = tools
+            .engines
+            .iter()
+            .map(|driver| DriverChoice::of(driver.as_ref()))
+            .collect();
         let previous = profile.and_then(ConnectionProfile::password_storage);
         let network = profile.and_then(ConnectionProfile::network);
         let first = drivers.first().copied();
@@ -226,19 +273,7 @@ impl ConnectionForm {
         };
         let tls = network.map_or(TlsKind::NEW_CONNECTION, |n| TlsKind::of(&n.tls));
         let (tls_select, tls_events) = tls_select(tls, window, cx);
-        let driver = match profile {
-            Some(profile) => {
-                let known = drivers.iter().find(|choice| choice.id == profile.driver);
-                DriverField::Fixed {
-                    id: profile.driver.clone(),
-                    name: known.map_or_else(
-                        || SharedString::from(profile.driver.clone()),
-                        |choice| SharedString::from(choice.name),
-                    ),
-                }
-            }
-            None => driver_select(drivers, window, cx),
-        };
+        let driver = driver_field(profile, drivers, window, cx);
         let ca_file = input(
             &network.map_or_else(String::new, |n| ca_file_text(&n.tls)),
             false,
@@ -286,6 +321,10 @@ impl ConnectionForm {
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
+            tools,
+            test: TestState::Idle,
+            file_note: None,
+            creating: None,
             _tls_events: tls_events,
         };
         form.apply_password_state(window, cx);
@@ -659,6 +698,39 @@ impl ConnectionForm {
     }
 }
 
+/// DB 칸: 편집은 프로필의 드라이버를 보이기만 하고, 새 연결은 고르기 상자다.
+fn driver_field(
+    profile: Option<&ConnectionProfile>,
+    drivers: Vec<DriverChoice>,
+    window: &mut Window,
+    cx: &mut Context<ConnectionForm>,
+) -> DriverField {
+    match profile {
+        Some(profile) => {
+            let known = drivers.iter().find(|choice| choice.id == profile.driver);
+            DriverField::Fixed {
+                id: profile.driver.clone(),
+                name: known.map_or_else(
+                    || SharedString::from(profile.driver.clone()),
+                    |choice| SharedString::from(choice.name),
+                ),
+            }
+        }
+        None => driver_select(drivers, window, cx),
+    }
+}
+
+/// `새 파일…` 저장 창이 처음 보일 폴더. 경로 칸에 절대 경로가 있으면 그 폴더, 없으면 사용자 폴더다. 폴더가 있는지는
+/// 보지 않는다(UI 스레드에서 파일을 읽지 않는다). 없으면 OS 창이 알아서 고른다.
+fn start_folder(typed: &Path) -> PathBuf {
+    typed
+        .parent()
+        .filter(|_| typed.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// OS 파일 선택 창으로 파일 하나를 고른다. 고르면 `target` 입력란에 경로를 넣는다.
 fn browse_file<T: 'static>(target: &Entity<InputState>, window: &mut Window, cx: &mut Context<T>) {
     let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -996,9 +1068,9 @@ impl ConnectionForm {
             )
     }
 
-    /// 파일 DB의 경로 칸과 찾아보기.
+    /// 파일 DB의 경로 칸, 찾아보기, 새 파일과 그 결과 줄.
     fn render_path(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let row = h_flex()
             .gap_2()
             .items_center()
             .child(
@@ -1013,12 +1085,100 @@ impl ConnectionForm {
                         browse_file(&this.path.clone(), window, cx);
                     })),
             )
+            .child(
+                Button::new("conn-form-new-file")
+                    .label("새 파일…")
+                    .disabled(self.creating.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.new_file(window, cx))),
+            );
+        let theme = cx.theme();
+        let note = self.file_note.as_ref().map(|note| match note {
+            FileNote::Created(text) => Label::new(text.clone())
+                .id("conn-form-file-note")
+                .text_sm()
+                .text_color(theme.muted_foreground),
+            FileNote::Refused(text) => Label::new(text.clone())
+                .id("conn-form-file-note")
+                .text_sm()
+                .text_color(theme.danger),
+        });
+        v_flex().gap_1().child(row).children(note)
+    }
+
+    /// `새 파일…`(#85): 저장 창에서 고른 경로에 고른 드라이버가 빈 DB 파일을 만들고, 만들면 경로 칸에 넣는다. 이미 있는
+    /// 파일은 드라이버가 거절한다(저장 창에서 바꾸기를 골라도). 파일 일은 드라이버 런타임에서 한다.
+    fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.driver_id();
+        let Some(driver) = self
+            .tools
+            .engines
+            .iter()
+            .find(|driver| driver.id() == id)
+            .cloned()
+        else {
+            return;
+        };
+        let typed = PathBuf::from(self.path.read(cx).value().as_ref());
+        let folder = start_folder(&typed);
+        let chosen = cx.prompt_for_new_path(&folder, Some(NEW_FILE_NAME));
+        self.file_note = None;
+        self.creating = Some(cx.spawn_in(window, async move |form, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                form.update(cx, |form, cx| {
+                    form.creating = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            let target = path.clone();
+            let created = match runtime::spawn(async move { driver.create_file(&target).await }) {
+                Ok(task) => task
+                    .await
+                    .unwrap_or_else(|| Err(CreateFileError::Io("작업이 멈췄다".into()))),
+                Err(err) => Err(CreateFileError::Io(Box::new(err))),
+            };
+            form.update_in(cx, |form, window, cx| {
+                form.file_created(&path, created, window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 새 파일을 만든 결과를 보인다. 만들었으면 경로 칸에 넣는다.
+    fn file_created(
+        &mut self,
+        path: &Path,
+        created: Result<(), CreateFileError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.creating = None;
+        self.file_note = Some(match created {
+            Ok(()) => {
+                let value = SharedString::from(path.display().to_string());
+                self.path
+                    .update(cx, |state, cx| state.set_value(value, window, cx));
+                FileNote::Created(format!("빈 DB 파일을 만들었다: {}", path.display()).into())
+            }
+            Err(CreateFileError::Exists) => FileNote::Refused(FILE_EXISTS_TEXT.into()),
+            Err(CreateFileError::Unsupported) => {
+                FileNote::Refused("이 DB는 새 파일을 만들지 않는다".into())
+            }
+            Err(CreateFileError::Io(source)) => {
+                FileNote::Refused(format!("파일을 만들지 못했다: {source}").into())
+            }
+        });
+        cx.notify();
     }
 }
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_stale_test(cx);
         let danger = cx.theme().danger;
+        let success = cx.theme().success;
         let form = v_flex().gap_2().child(self.render_driver()).child(field(
             "연결 이름",
             "conn-form-name",
@@ -1038,7 +1198,15 @@ impl Render for ConnectionForm {
                 form.child(self.render_tabs(cx)).child(self.ssh.clone())
             }
         };
-        form.when_some(self.error, |form, error| {
+        let tested = self.test_outcome().map(|outcome| match outcome {
+            TestOutcome::Passed => Label::new(connection_test::TEST_PASSED_TEXT)
+                .id("conn-form-test-result")
+                .text_color(success),
+            TestOutcome::Failed(text) => Label::new(text.clone())
+                .id("conn-form-test-result")
+                .text_color(danger),
+        });
+        form.children(tested).when_some(self.error, |form, error| {
             form.child(
                 Label::new(error.text())
                     .id("conn-form-error")
@@ -1069,9 +1237,11 @@ pub fn open_connection_dialog(
     };
     let content = form.clone();
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
+        let testing = form.read(cx).testing(cx);
+        let test_form = form.clone();
         // 바깥을 눌러 닫히면 친 값이 사라진다(#72 18-16). Esc와 취소는 그대로 닫는다.
         dialog
             .title(title)
@@ -1080,6 +1250,20 @@ pub fn open_connection_dialog(
             .child(content.clone())
             .footer(
                 DialogFooter::new()
+                    .child(
+                        Button::new("conn-form-test")
+                            .label(if testing {
+                                "테스트 중…"
+                            } else {
+                                "연결 테스트"
+                            })
+                            .disabled(testing)
+                            .on_click(move |_, window, cx| {
+                                test_form.update(cx, |form, cx| form.run_test(window, cx));
+                            }),
+                    )
+                    // 연결 테스트는 왼쪽, 취소와 저장은 오른쪽에 둔다.
+                    .child(div().flex_1())
                     .child(
                         Button::new("conn-form-cancel")
                             .label("취소")

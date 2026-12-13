@@ -418,6 +418,39 @@ pub async fn open(
     })
 }
 
+/// 연결 테스트(#85): 연결 하나를 맺고 바로 닫는다. 세션과 트리 연결을 만들지 않는다.
+///
+/// `tunnel`이 있으면 SSH에 로그인하고 터널의 에디터 길로 연결한다. 두 번째 로그인(취소에 쓰는 세션)은 기다리지 않는다.
+/// 끝나면 연결과 터널을 버린다. 기다리는 쪽이 이 작업을 버리면 런타임의 작업도 멈춘다.
+///
+/// # Errors
+///
+/// 터널을 열지 못하면 [`ConnectError::Ssh`], 드라이버가 연결하지 못하면 그 에러다. 런타임을 만들지 못했거나 작업이
+/// 중단되면 [`ConnectError::Unreachable`]이다.
+pub async fn try_connect(
+    driver: Arc<dyn Driver>,
+    mut config: ConnectionConfig,
+    tunnel: Option<TunnelRequest>,
+) -> Result<(), ConnectError> {
+    let task = runtime::spawn(async move {
+        let connection = match tunnel {
+            None => driver.connect(&config).await?,
+            Some(TunnelRequest {
+                opener,
+                config: ssh,
+            }) => {
+                let opened = opener.open(ssh).await.map_err(ConnectError::Ssh)?;
+                route_through(&mut config, &opened.editor);
+                connect_through(&*driver, &config, &*opened.editor).await?
+            }
+        };
+        drop(connection);
+        Ok(())
+    })
+    .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
+    task.await.ok_or_else(aborted)?
+}
+
 /// 터널로 연결한다. 연결하는 동안 터널이 끊겼으면 드라이버의 에러 대신 터널의 까닭을 준다.
 async fn connect_through(
     driver: &dyn Driver,
@@ -1616,7 +1649,7 @@ mod tests {
 
     use super::{
         CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
-        SessionOptions, SetModeError, connect, open,
+        SessionOptions, SetModeError, connect, open, try_connect,
     };
     use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
@@ -3316,6 +3349,46 @@ mod tests {
 
         assert!(
             matches!(result, Err(ConnectError::Ssh(SshFailure::Lost(_)))),
+            "{:?}",
+            result.err()
+        );
+    }
+    /// 연결 테스트(#85)는 연결 하나를 맺고, 끝나면 그 연결을 닫는다. 트리 연결은 맺지 않는다.
+    #[tokio::test]
+    async fn try_connect_opens_one_connection_and_drops_it() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        try_connect(Arc::new(driver), config("pw"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// 터널이 있으면 로그인한 뒤 에디터 길로만 연결한다. 두 번째 로그인과 트리 길은 쓰지 않는다.
+    #[tokio::test]
+    async fn try_connect_through_tunnel() {
+        let opener = Arc::new(FakeOpener::default());
+        let (config, request) = tunneled(&opener);
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+
+        try_connect(Arc::new(driver), config, Some(request))
+            .await
+            .unwrap();
+
+        assert_eq!(opener.log(), ["open", "editor main db.internal:5432"]);
+        assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn try_connect_reports_driver_error() {
+        let result = try_connect(Arc::new(FakeDriver::default()), config("wrong-pw"), None).await;
+
+        assert!(
+            matches!(result, Err(ConnectError::Rejected(_))),
             "{:?}",
             result.err()
         );

@@ -159,6 +159,20 @@ pub enum QueryError {
     Unexpected(#[source] BoxError),
 }
 
+/// 새 DB 파일을 만들지 못했을 때의 에러. 글은 경로를 담지 않는다(화면이 경로를 따로 보인다).
+#[derive(Debug, thiserror::Error)]
+pub enum CreateFileError {
+    /// 파일 DB 드라이버가 아니라 파일을 만들지 않는다.
+    #[error("이 드라이버는 DB 파일을 만들지 않습니다")]
+    Unsupported,
+    /// 그 경로에 이미 파일이 있다. 그 파일은 건드리지 않았다.
+    #[error("이미 있는 파일입니다")]
+    Exists,
+    /// 파일을 만들거나 DB 머리를 쓰지 못했다(폴더가 없음, 권한 등).
+    #[error("파일을 만들지 못했습니다")]
+    Io(#[source] BoxError),
+}
+
 /// 취소 요청을 보내지 못했을 때의 에러.
 #[derive(Debug, thiserror::Error)]
 pub enum CancelError {
