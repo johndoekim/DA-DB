@@ -58,18 +58,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date, Ddl,
-    DdlTarget, Driver, Execution, GroupLevel, GroupParent, NameScope, NetworkDefaults, Nullability,
-    ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind,
-    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
-    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, VIEW_LIMITS, Value, begins_implicitly,
+    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
+    CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, NameScope,
+    NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
+    ServerError, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
+    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -447,6 +448,22 @@ impl Driver for FakeDriver {
         } else {
             SqlDialect::Postgres
         }
+    }
+
+    /// 파일 모양이면 빈 파일을 만든다(이미 있으면 거절한다). 네트워크 모양은 기본값처럼 만들지 않는다.
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        if self.form != TargetForm::File {
+            return Err(CreateFileError::Unsupported);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(drop)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => CreateFileError::Exists,
+                _ => CreateFileError::Io(Box::new(err)),
+            })
     }
 
     async fn connect(

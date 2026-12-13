@@ -441,6 +441,38 @@ impl ConnectionList {
         false
     }
 
+    /// `name`이 연결 이름으로 쓰이지 않았으면 그대로, 쓰였으면 `name (2)`, `name (3)`… 가운데 빈 첫 이름.
+    #[must_use]
+    pub fn unique_name(&self, name: &str) -> String {
+        if self.connection_name_taken(name) {
+            self.numbered_name(name)
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// `name` 연결을 복제할 때의 이름. 끝의 ` (번호)`를 떼고 `이름 (2)`부터 빈 첫 번호를 붙인다.
+    ///
+    /// `A`를 복제하면 `A (2)`, `A (2)`가 있으면 `A (3)`이다. `A (2)`를 복제해도 `A (3)`처럼 같은 줄기에서 번호를
+    /// 잇는다.
+    #[must_use]
+    pub fn copy_name(&self, name: &str) -> String {
+        self.numbered_name(copy_stem(name))
+    }
+
+    /// `stem (2)`, `stem (3)`… 가운데 연결 이름으로 쓰이지 않은 첫 이름.
+    fn numbered_name(&self, stem: &str) -> String {
+        // 연결 수보다 하나 많은 번호를 보면 그 가운데 빈 번호가 꼭 있다.
+        (2..=self.connections.len() + 2)
+            .map(|number| format!("{stem} ({number})"))
+            .find(|candidate| !self.connection_name_taken(candidate))
+            .expect("연결 수보다 많은 번호 가운데 하나는 비어 있다")
+    }
+
+    fn connection_name_taken(&self, name: &str) -> bool {
+        self.connections.iter().any(|profile| profile.name == name)
+    }
+
     /// `parent`가 `None`(맨 위)이거나 있는 폴더인지.
     fn check_folder(&self, parent: Option<FolderId>) -> Result<(), FolderError> {
         match parent {
@@ -477,6 +509,20 @@ impl ConnectionList {
 struct Moving<'a> {
     now: Option<FolderId>,
     folder: Option<(FolderId, &'a str)>,
+}
+
+/// 복제 이름의 줄기: 끝의 ` (번호)`를 뗀 이름. 떼면 비는 이름은 그대로 둔다.
+fn copy_stem(name: &str) -> &str {
+    let Some(inner) = name.strip_suffix(')') else {
+        return name;
+    };
+    let Some((stem, number)) = inner.rsplit_once(" (") else {
+        return name;
+    };
+    if stem.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return name;
+    }
+    stem
 }
 
 /// `id`에서 위 폴더를 따라가면 맨 위에 닿는지. 순환이 없으면 폴더 수만큼 올라가기 전에 닿는다. 자기가 순환에
@@ -554,6 +600,42 @@ mod tests {
             .iter()
             .map(|folder| (folder.name.as_str(), folder.parent.map(|p| p.0)))
             .collect()
+    }
+
+    fn named(names: &[&str]) -> ConnectionList {
+        ConnectionList::new(
+            names
+                .iter()
+                .zip(1..)
+                .map(|(name, id)| ConnectionProfile {
+                    name: (*name).into(),
+                    ..profile(id)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn copy_name_numbers_from_two() {
+        assert_eq!(named(&["A"]).copy_name("A"), "A (2)");
+        assert_eq!(named(&["A", "A (2)"]).copy_name("A"), "A (3)");
+        // 복제본을 복제해도 같은 줄기에서 번호를 잇는다.
+        assert_eq!(named(&["A", "A (2)"]).copy_name("A (2)"), "A (3)");
+        // 빈 번호를 먼저 쓴다.
+        assert_eq!(named(&["A", "A (3)"]).copy_name("A"), "A (2)");
+        assert_eq!(named(&["A", "A (3)"]).copy_name("A (3)"), "A (2)");
+        // 번호가 아닌 괄호, 떼면 비는 이름은 줄기 그대로다.
+        assert_eq!(named(&["B (운영)"]).copy_name("B (운영)"), "B (운영) (2)");
+        assert_eq!(named(&["(7)"]).copy_name("(7)"), "(7) (2)");
+        assert_eq!(named(&["C ()"]).copy_name("C ()"), "C () (2)");
+    }
+
+    #[test]
+    fn unique_name_keeps_free_name() {
+        let list = named(&["A", "A (2)"]);
+        assert_eq!(list.unique_name("B"), "B");
+        assert_eq!(list.unique_name("A"), "A (3)");
+        assert_eq!(list.unique_name("A (2)"), "A (2) (2)");
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //!
 //! DBeaver 가져오기(#74)도 이 모델을 거친다. DBeaver 파일은 `dadb-io` 스레드에서 읽고, 고른 연결은 한 번에 더해
 //! 파일에 한 번 쓴 뒤 연결마다 키체인 일을 한다.
+//!
+//! 복제(#85)는 원본의 비밀값을 같은 줄에서 읽은 뒤 새 연결로 더한다. 더하기는 새 연결 저장과 같다.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -19,8 +21,8 @@ use std::time::SystemTime;
 use dadb_config::{
     CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, DATA_SOURCES_FILE,
     DbeaverWorkspace, FolderId, FolderItem, ImportOutcome, ImportPlan, Keychain, KeychainError,
-    SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections, apply_import,
-    default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
+    PasswordStorage, SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections,
+    apply_import, default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -31,6 +33,8 @@ use crate::io_worker::IoWorker;
 pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
 /// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
 const NOT_EDITABLE: &str = "연결 목록을 고칠 수 없다(파일을 읽지 못했다)";
+/// 복제하려는 연결이 목록에 없다(그 사이 지웠다).
+const NO_SUCH_CONNECTION: &str = "복제할 연결이 목록에 없다";
 const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했다: 작업 스레드가 멈췄다";
 /// 이 OS의 DBeaver 폴더를 모를 때. 가져오기 대화상자의 `다른 폴더…` 단추를 가리킨다.
 const NO_DBEAVER_DIR: &str =
@@ -64,6 +68,15 @@ pub struct Imported {
     pub count: usize,
     /// 가져온 연결이 든 폴더(찾았거나 만들었다). 화면이 펼친다.
     pub folders: Vec<FolderId>,
+}
+
+/// 연결을 복제한 결과(#85).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duplicated {
+    /// 새 연결.
+    pub id: ConnectionId,
+    /// 키체인에서 읽지 못해 옮기지 못한 비밀값 종류. 새 연결은 그 값 없이 만들었다(연결할 때 묻는다).
+    pub missed: Vec<SecretKind>,
 }
 
 /// 키체인에서 비밀값 하나를 읽은 결과. 항목이 없으면 `Ok(None)`이다.
@@ -201,6 +214,82 @@ impl ConnectionStore {
             }],
             cx,
         );
+    }
+
+    /// `id` 연결을 복제한다(#85). 새 id와 [`ConnectionList::copy_name`] 이름으로 원본 폴더의 끝에 둔다. 대상, 드라이버,
+    /// 읽기 전용, 운영 표시, 커밋 방식, SSH 설정을 그대로 옮긴다.
+    ///
+    /// 원본이 키체인에 둔 비밀값은 `dadb-io`에서 읽어 새 id로 쓴다. 읽기가 끝난 뒤 목록에 더하므로, 그때까지 복제본은
+    /// 보이지 않는다. 키체인에 둔 값이 없으면 바로 더한다. 없는 항목은 건너뛰고, 읽지 못한 종류는
+    /// [`Duplicated::missed`]에 담아 그 값 없이 만든다.
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없거나 연결이 없으면 화면 글.
+    pub fn duplicate(
+        &mut self,
+        id: ConnectionId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Duplicated, String>> {
+        if self.state != StoreState::Ready {
+            return Task::ready(Err(NOT_EDITABLE.to_owned()));
+        }
+        let Some(source) = self.profile(id).cloned() else {
+            return Task::ready(Err(NO_SUCH_CONNECTION.to_owned()));
+        };
+        let folder = self.list.folder_of(id);
+        let kept: Vec<SecretKind> = SecretKind::ALL
+            .into_iter()
+            .filter(|kind| source.secret_storage(*kind) == Some(PasswordStorage::Keychain))
+            .collect();
+        if kept.is_empty() {
+            return Task::ready(self.add_copy(source, folder, Vec::new(), cx));
+        }
+        let read = self.read_secrets(id, kept);
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |store, cx| store.add_copy(source, folder, read, cx))
+                .unwrap_or_else(|_| Err(NOT_EDITABLE.to_owned()))
+        })
+    }
+
+    /// `source`의 사본을 새 id로 `folder`에 더하고, `read`(원본에서 읽은 비밀값) 가운데 읽은 값을 새 id로 쓴다.
+    fn add_copy(
+        &mut self,
+        source: ConnectionProfile,
+        folder: Option<FolderId>,
+        read: Vec<(SecretKind, SecretRead)>,
+        cx: &mut Context<Self>,
+    ) -> Result<Duplicated, String> {
+        if self.state != StoreState::Ready {
+            return Err(NOT_EDITABLE.to_owned());
+        }
+        let (mut password, mut ssh_password, mut ssh_passphrase) = (None, None, None);
+        let mut missed = Vec::new();
+        for (kind, result) in read {
+            let slot = match kind {
+                SecretKind::Password => &mut password,
+                SecretKind::SshPassword => &mut ssh_password,
+                SecretKind::SshPassphrase => &mut ssh_passphrase,
+            };
+            match result {
+                Ok(secret) => *slot = secret,
+                Err(_) => missed.push(kind),
+            }
+        }
+        let id = self.new_id();
+        let profile = ConnectionProfile {
+            id,
+            name: self.list.copy_name(&source.name),
+            ..source
+        };
+        self.upsert_in(
+            profile,
+            folder,
+            SecretChanges::set(password, ssh_password, ssh_passphrase),
+            cx,
+        );
+        Ok(Duplicated { id, missed })
     }
 
     /// `chosen`에서 DBeaver 연결 파일을 찾아 `dadb-io` 스레드에서 읽는다(#74). OS 폴더도 그 스레드에서 찾는다.

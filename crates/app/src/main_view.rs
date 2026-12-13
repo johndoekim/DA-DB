@@ -50,7 +50,7 @@ use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PANEL_KEY, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent,
     connect_error_text, production_band_text,
 };
-use crate::connection_store::{ConnectionStore, DbeaverDir, Imported, StoreState};
+use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
@@ -521,6 +521,7 @@ impl MainView {
         match event {
             PanelEvent::New(folder) => self.open_editor(None, *folder, window, cx),
             PanelEvent::Edit(id) => self.open_editor(Some(*id), None, window, cx),
+            PanelEvent::Duplicate(id) => self.duplicate_saved(*id, window, cx),
             PanelEvent::Delete(id) => self.confirm_delete(*id, window, cx),
             PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
             PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
@@ -1768,18 +1769,47 @@ impl MainView {
                     panel.reveal_folder(*folder, cx);
                 }
             });
-            let text = SharedString::from(imported_text(imported.count));
-            let note = Notification::new()
-                .with_type(NotificationType::Success)
-                .content(move |_, _, _| {
-                    Label::new(text.clone())
-                        .id("import-done")
-                        .text_sm()
-                        .into_any_element()
-                });
-            window.push_notification(note, cx);
+            let text = imported_text(imported.count);
+            push_note(NotificationType::Success, "import-done", text, window, cx);
         });
         open_import_dialog(window, cx, request, on_imported);
+    }
+
+    /// 연결을 복제한다(#85). 끝나면 새 행을 고르고, 옮기지 못한 비밀값이나 실패를 알린다.
+    fn duplicate_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let done = self.store.update(cx, |store, cx| store.duplicate(id, cx));
+        let panel = self.panel.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let done = done.await;
+            cx.update(|window, cx| match done {
+                Ok(Duplicated { id, missed }) => {
+                    panel
+                        .update(cx, |panel, cx| panel.reveal_connection(id, cx))
+                        .ok();
+                    if !missed.is_empty() {
+                        let text = missed_secrets_text(&missed);
+                        push_note(
+                            NotificationType::Warning,
+                            "duplicate-missed",
+                            text,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Err(text) => {
+                    push_note(
+                        NotificationType::Error,
+                        "duplicate-failed",
+                        text,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다. 새 연결은 `folder`에 두고 그 폴더를 펼친다(#73).
@@ -1804,9 +1834,9 @@ impl MainView {
         let id = profile
             .as_ref()
             .map_or_else(|| store.new_id(), |profile| profile.id);
-        let choices = driver_choices(&self.drivers);
+        let drivers = &self.drivers;
         let form = cx.new(|cx| {
-            ConnectionForm::new(profile.as_ref(), choices, keychain_supported, window, cx)
+            ConnectionForm::new(profile.as_ref(), drivers, keychain_supported, window, cx)
         });
         self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
@@ -3755,6 +3785,30 @@ fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path:
     });
 }
 
+/// 창 오른쪽 위에 글 한 줄의 알림을 띄운다. `id`는 테스트가 글을 찾는 이름이다.
+fn push_note(
+    kind: NotificationType,
+    id: &'static str,
+    text: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = SharedString::from(text);
+    let note = Notification::new()
+        .with_type(kind)
+        .content(move |_, _, _| Label::new(text.clone()).id(id).text_sm().into_any_element());
+    window.push_notification(note, cx);
+}
+
+/// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
+fn missed_secrets_text(missed: &[SecretKind]) -> String {
+    let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
+    format!(
+        "{}를 키체인에서 읽지 못해 복제본에 옮기지 못했다. 편집에서 다시 넣는다",
+        labels.join(", ")
+    )
+}
+
 /// DBeaver 가져오기를 마친 알림 글(#74).
 fn imported_text(count: usize) -> String {
     format!("DBeaver에서 연결 {count}개를 가져왔다")
@@ -3815,6 +3869,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod commit;
+    mod duplicate;
     mod edit;
     mod edit_panel;
     mod edit_save;
@@ -3826,6 +3881,7 @@ mod tests {
     mod import;
     mod layout;
     mod multi;
+    mod new_file;
     mod object_panel;
     mod pinned;
     mod range;
@@ -9640,8 +9696,8 @@ mod tests {
         let (handle, view, state, _fx) = connected(cx);
         wait_tree(cx, handle, &view);
 
-        // 연결, 편집, 삭제, 끊기, 새로고침
-        menu_item(cx, handle, ("conn-item", 0usize), 4);
+        // 연결, 편집, 복제, 삭제, 끊기, 새로고침
+        menu_item(cx, handle, ("conn-item", 0usize), 5);
         settle(cx, |_| calls(&state, "schemas") == 2);
 
         menu_item(cx, handle, ("conn-item", 0usize), 1);

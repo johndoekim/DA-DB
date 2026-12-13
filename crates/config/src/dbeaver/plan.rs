@@ -702,7 +702,7 @@ pub fn apply_import(
             continue;
         };
         let folder = ensure_folders(list, &item.folder, now, &mut outcome.folders);
-        profile.name = unique_name(list, &profile.name);
+        profile.name = list.unique_name(&profile.name);
         profile.id = ConnectionId::new_unique(list.connections().iter().map(|p| p.id), now);
         let id = profile.id;
         list.upsert(profile, folder);
@@ -748,26 +748,6 @@ fn ensure_folders(
         parent = Some(id);
     }
     parent
-}
-
-/// `name`이 이미 있으면 `name (2)`, `name (3)`… 가운데 빈 첫 이름.
-fn unique_name(list: &ConnectionList, name: &str) -> String {
-    let taken = |candidate: &str| {
-        list.connections()
-            .iter()
-            .any(|profile| profile.name == candidate)
-    };
-    if !taken(name) {
-        return name.to_owned();
-    }
-    let mut number = 2;
-    loop {
-        let candidate = format!("{name} ({number})");
-        if !taken(&candidate) {
-            return candidate;
-        }
-        number += 1;
-    }
 }
 
 #[cfg(test)]

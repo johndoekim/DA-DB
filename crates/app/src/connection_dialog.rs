@@ -7,14 +7,18 @@
 
 mod ssh;
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
     ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedPassword, TypedSecrets, build_profile,
     secret_changes,
 };
-use dadb_core::{AccessMode, CommitMode, Password, TargetForm, TargetKind, TlsMode};
+use dadb_core::{
+    AccessMode, CommitMode, CreateFileError, Driver, Password, TargetForm, TargetKind, TlsMode,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -29,12 +33,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    Task, TestSupportExt as _, Window, div, px,
 };
 
 use crate::confirm_dialog::{losing_edits_text, rollback_text};
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
+use crate::runtime;
 
 use self::ssh::SshForm;
 
@@ -165,8 +170,28 @@ pub struct ConnectionForm {
     /// 네트워크 DB에서 보이는 탭.
     tab: FormTab,
     error: Option<FieldError>,
+    /// 이 빌드의 드라이버. 새 파일(#85)을 고른 드라이버가 만든다.
+    engines: Vec<Arc<dyn Driver>>,
+    /// 마지막 `새 파일…`의 결과 줄.
+    file_note: Option<FileNote>,
+    /// 저장 창을 띄웠거나 파일을 만드는 중인 `새 파일…`. 그동안 버튼을 끈다.
+    creating: Option<Task<()>>,
     _tls_events: Subscription,
 }
+
+/// `새 파일…`(#85)의 결과 줄.
+enum FileNote {
+    /// 만들었다. 글에 경로가 든다(대화상자를 취소해도 파일은 남는다).
+    Created(SharedString),
+    /// 만들지 않았다.
+    Refused(SharedString),
+}
+
+/// `새 파일…` 저장 창의 처음 이름.
+const NEW_FILE_NAME: &str = "새 DB.sqlite";
+/// 고른 경로에 파일이 이미 있다. 그 파일은 건드리지 않았다.
+const FILE_EXISTS_TEXT: &str =
+    "이미 있는 파일이라 만들지 않았다. 그 파일을 쓰려면 찾아보기로 고른다";
 
 fn input(
     value: &str,
@@ -188,15 +213,19 @@ fn input(
 }
 
 impl ConnectionForm {
-    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `drivers`의 첫 드라이버로 시작한다.
+    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `engines`의 첫 드라이버로 시작한다.
     /// 편집할 때 비밀번호는 키체인에서 읽지 않는다.
     pub fn new(
         profile: Option<&ConnectionProfile>,
-        drivers: Vec<DriverChoice>,
+        engines: &[Arc<dyn Driver>],
         keychain_supported: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let drivers: Vec<DriverChoice> = engines
+            .iter()
+            .map(|driver| DriverChoice::of(driver.as_ref()))
+            .collect();
         let previous = profile.and_then(ConnectionProfile::password_storage);
         let network = profile.and_then(ConnectionProfile::network);
         let first = drivers.first().copied();
@@ -286,6 +315,9 @@ impl ConnectionForm {
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
+            engines: engines.to_vec(),
+            file_note: None,
+            creating: None,
             _tls_events: tls_events,
         };
         form.apply_password_state(window, cx);
@@ -659,6 +691,17 @@ impl ConnectionForm {
     }
 }
 
+/// `새 파일…` 저장 창이 처음 보일 폴더. 경로 칸에 절대 경로가 있으면 그 폴더, 없으면 사용자 폴더다. 폴더가 있는지는
+/// 보지 않는다(UI 스레드에서 파일을 읽지 않는다). 없으면 OS 창이 알아서 고른다.
+fn start_folder(typed: &Path) -> PathBuf {
+    typed
+        .parent()
+        .filter(|_| typed.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// OS 파일 선택 창으로 파일 하나를 고른다. 고르면 `target` 입력란에 경로를 넣는다.
 fn browse_file<T: 'static>(target: &Entity<InputState>, window: &mut Window, cx: &mut Context<T>) {
     let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -996,9 +1039,9 @@ impl ConnectionForm {
             )
     }
 
-    /// 파일 DB의 경로 칸과 찾아보기.
+    /// 파일 DB의 경로 칸, 찾아보기, 새 파일과 그 결과 줄.
     fn render_path(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let row = h_flex()
             .gap_2()
             .items_center()
             .child(
@@ -1013,6 +1056,91 @@ impl ConnectionForm {
                         browse_file(&this.path.clone(), window, cx);
                     })),
             )
+            .child(
+                Button::new("conn-form-new-file")
+                    .label("새 파일…")
+                    .disabled(self.creating.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.new_file(window, cx))),
+            );
+        let theme = cx.theme();
+        let note = self.file_note.as_ref().map(|note| match note {
+            FileNote::Created(text) => Label::new(text.clone())
+                .id("conn-form-file-note")
+                .text_sm()
+                .text_color(theme.muted_foreground),
+            FileNote::Refused(text) => Label::new(text.clone())
+                .id("conn-form-file-note")
+                .text_sm()
+                .text_color(theme.danger),
+        });
+        v_flex().gap_1().child(row).children(note)
+    }
+
+    /// `새 파일…`(#85): 저장 창에서 고른 경로에 고른 드라이버가 빈 DB 파일을 만들고, 만들면 경로 칸에 넣는다. 이미 있는
+    /// 파일은 드라이버가 거절한다(저장 창에서 바꾸기를 골라도). 파일 일은 드라이버 런타임에서 한다.
+    fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.driver_id();
+        let Some(driver) = self
+            .engines
+            .iter()
+            .find(|driver| driver.id() == id)
+            .cloned()
+        else {
+            return;
+        };
+        let typed = PathBuf::from(self.path.read(cx).value().as_ref());
+        let folder = start_folder(&typed);
+        let chosen = cx.prompt_for_new_path(&folder, Some(NEW_FILE_NAME));
+        self.file_note = None;
+        self.creating = Some(cx.spawn_in(window, async move |form, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                form.update(cx, |form, cx| {
+                    form.creating = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            let target = path.clone();
+            let created = match runtime::spawn(async move { driver.create_file(&target).await }) {
+                Ok(task) => task
+                    .await
+                    .unwrap_or_else(|| Err(CreateFileError::Io("작업이 멈췄다".into()))),
+                Err(err) => Err(CreateFileError::Io(Box::new(err))),
+            };
+            form.update_in(cx, |form, window, cx| {
+                form.file_created(&path, created, window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 새 파일을 만든 결과를 보인다. 만들었으면 경로 칸에 넣는다.
+    fn file_created(
+        &mut self,
+        path: &Path,
+        created: Result<(), CreateFileError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.creating = None;
+        self.file_note = Some(match created {
+            Ok(()) => {
+                let value = SharedString::from(path.display().to_string());
+                self.path
+                    .update(cx, |state, cx| state.set_value(value, window, cx));
+                FileNote::Created(format!("빈 DB 파일을 만들었다: {}", path.display()).into())
+            }
+            Err(CreateFileError::Exists) => FileNote::Refused(FILE_EXISTS_TEXT.into()),
+            Err(CreateFileError::Unsupported) => {
+                FileNote::Refused("이 DB는 새 파일을 만들지 않는다".into())
+            }
+            Err(CreateFileError::Io(source)) => {
+                FileNote::Refused(format!("파일을 만들지 못했다: {source}").into())
+            }
+        });
+        cx.notify();
     }
 }
 

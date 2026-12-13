@@ -92,6 +92,7 @@ const MENU_INFO: &str = "정보 보기";
 const MENU_DDL: &str = "DDL 보기";
 const MENU_CONNECT: &str = "연결";
 const MENU_EDIT: &str = "편집";
+const MENU_DUPLICATE: &str = "복제";
 const MENU_DELETE: &str = "삭제";
 const MENU_DISCONNECT: &str = "끊기";
 const MENU_NEW_FOLDER: &str = "새 폴더";
@@ -146,6 +147,8 @@ pub enum PanelEvent {
     /// 새 연결. 만들 폴더(고른 행의 폴더, #73)를 든다.
     New(Option<FolderId>),
     Edit(ConnectionId),
+    /// 연결을 복제한다(#85).
+    Duplicate(ConnectionId),
     Delete(ConnectionId),
     Connect(ConnectionId),
     /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다).
@@ -829,6 +832,21 @@ impl ConnectionPanel {
             self.rebuild_rows(cx);
             cx.notify();
         }
+    }
+
+    /// `id` 연결을 고르고 목록에 보이게 한다(복제한 뒤, #85). 든 폴더와 그 위 폴더를 펼친다. 포커스는 옮기지 않는다.
+    pub fn reveal_connection(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        if let Some(folder) = self.store.read(cx).list().folder_of(id) {
+            self.reveal_folder(folder, cx);
+        }
+        // 저장소의 알림보다 먼저 올 수 있어 새 행이 든 목록으로 맞춘다. 바뀐 것이 없으면 아무것도 하지 않는다.
+        self.rebuild_rows(cx);
+        let key = RowKey::Connection(id);
+        if let Some(ix) = self.row_index(key, cx) {
+            self.selected = Some(key);
+            self.list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
     }
 
     /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
@@ -2074,7 +2092,7 @@ struct ConnectionMenu {
     tree: bool,
 }
 
-/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 삭제(패널 아래 버튼과 같은 동작과 확인), 열린 연결이면 끊기,
+/// 연결 행의 오른쪽 클릭 메뉴: 연결, 편집, 복제, 폴더로 옮기기, 삭제(패널 아래 버튼과 같은 동작과 확인), 열린 연결이면 끊기,
 /// 트리가 있으면 새로고침(스키마 목록). 메뉴를 열면 그 행을 고른다.
 fn connection_menu(
     menu: PopupMenu,
@@ -2107,7 +2125,8 @@ fn connection_menu(
                 .disabled(!known)
                 .on_click(emit(PanelEvent::Connect(id))),
         )
-        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))));
+        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
+        .item(PopupMenuItem::new(MENU_DUPLICATE).on_click(emit(PanelEvent::Duplicate(id))));
     menu = move_menu(menu, panel, FolderItem::Connection(id), window, cx);
     let mut menu =
         menu.item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
