@@ -1,0 +1,670 @@
+//! 읽은 DBeaver 연결을 DA-DB 연결로 바꾸는 판단(순수 함수).
+//!
+//! 정한 이유는 Task #74 수행계획서 3절에 있다. 운영 표시는 안전 쪽으로 정한다: DBeaver 기본 유형 `prod`, 확인
+//! 설정이 켜졌거나 이름에 운영 표시가 있는 사용자 유형, 정의를 찾지 못한 유형은 운영이다(CLAUDE.md 7절). 옮기지 못하는
+//! 터널이나 처리기가 있으면 그 연결은 가져오지 않는다(터널 없이 들이면 다른 길로 연결한다).
+
+use std::collections::HashSet;
+use std::time::SystemTime;
+
+use dadb_core::{AccessMode, CommitMode, Password, TargetForm};
+
+use super::source::{ConnectionType, Handler, SourceConnection};
+use super::{DbeaverWorkspace, WorkspaceConnection};
+use crate::folder::{ConnectionList, FolderId};
+use crate::profile::{
+    ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, ProfileInput, SecretChanges,
+    TlsKind, build_profile,
+};
+use crate::ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshInput};
+
+/// DBeaver (provider, driver) → DA-DB 드라이버. DB를 더할 때는 여기에 한 줄을 더한다(앱은 고치지 않는다).
+struct Database {
+    providers: &'static [&'static str],
+    drivers: &'static [&'static str],
+    id: &'static str,
+    name: &'static str,
+}
+
+/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite 확장), 옛 SQLite 연결은 DBeaver 문서의
+/// `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB 등)는 이 드라이버로 확인하지 않아 넣지 않는다.
+const DATABASES: [Database; 3] = [
+    Database {
+        providers: &["postgresql"],
+        drivers: &["postgres-jdbc", "postgresql"],
+        id: "postgres",
+        name: "PostgreSQL",
+    },
+    Database {
+        providers: &["mysql"],
+        drivers: &["mysql8", "mysql5"],
+        id: "mysql",
+        name: "MySQL",
+    },
+    Database {
+        providers: &["sqlite", "generic"],
+        drivers: &["sqlite_jdbc"],
+        id: "sqlite",
+        name: "SQLite",
+    },
+];
+
+/// DBeaver 기본 연결 유형. `connection-types`에 같은 id가 있어도 DBeaver 앱처럼 기본값을 쓴다.
+const DEFAULT_TYPE: &str = "dev";
+
+pub(super) const DUPLICATE_NOTE: &str = "같은 이름의 연결이 있다. 고르면 이름에 번호를 붙인다";
+const NO_PASSWORD_NOTE: &str = "DBeaver에 저장된 비밀번호가 없어 연결할 때 묻는다";
+const NO_SSH_PASSWORD_NOTE: &str = "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻는다";
+const TLS_NOTE: &str =
+    "TLS 설정(인증서 검증)은 옮기지 않고 '필수'로 두었다. 검증하려면 편집에서 CA 파일을 고른다";
+const BOOTSTRAP_NOTE: &str =
+    "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았다";
+const EMPTY_FOLDER_NOTE: &str = "빈 폴더 이름은 건너뛰었다";
+
+/// 이 대응 표가 쓰는 DA-DB 드라이버 id. 앱 테스트가 빌드의 드라이버 id와 맞춰 본다.
+pub fn dbeaver_driver_ids() -> impl Iterator<Item = &'static str> {
+    DATABASES.iter().map(|database| database.id)
+}
+
+/// 가져오기 대화상자에 보일 목록.
+pub struct ImportPlan {
+    /// 읽은 DBeaver 폴더(`.dbeaver`).
+    pub dir: std::path::PathBuf,
+    /// 작업 공간 전체의 알림(비밀번호 파일을 풀지 못함, 키체인 없음 등).
+    pub notices: Vec<String>,
+    /// 폴더 경로, 이름 순.
+    pub items: Vec<ImportItem>,
+}
+
+impl ImportPlan {
+    /// 처음에 고를 행: 가져올 수 있고 이름이 겹치지 않는 것.
+    #[must_use]
+    pub fn initially_chosen(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.state == ItemState::Ready)
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+/// 연결 하나. 비밀번호를 들어 `Debug`를 두지 않는다.
+pub struct ImportItem {
+    /// 목록에 보일 이름(가져오면 겹칠 때 번호가 붙는다).
+    pub name: String,
+    /// DBeaver 폴더 경로의 이름들. 맨 위면 비었다.
+    pub folder: Vec<String>,
+    /// DB 이름(`PostgreSQL`, 지원하지 않으면 DBeaver 쪽 이름).
+    pub db: String,
+    /// 운영 표시.
+    pub tag: ConnectionTag,
+    /// 읽기 전용.
+    pub access: AccessMode,
+    /// 가져올 수 있는지.
+    pub state: ItemState,
+    /// 옮기지 않았거나 바꿔 옮긴 설정. 가져오지 못하면 비었다.
+    pub notes: Vec<String>,
+    profile: Option<ConnectionProfile>,
+    secrets: ItemSecrets,
+}
+
+/// 가져올 수 있는지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemState {
+    /// 가져올 수 있다.
+    Ready,
+    /// 가져올 수 있지만 같은 이름의 연결이 있어 처음에 고르지 않는다.
+    Duplicate,
+    /// 가져오지 못한다. 까닭.
+    Blocked(String),
+}
+
+impl ItemState {
+    /// 고를 수 있는지.
+    #[must_use]
+    pub fn importable(&self) -> bool {
+        !matches!(self, Self::Blocked(_))
+    }
+}
+
+/// 연결 하나의 옮길 비밀값.
+#[derive(Default)]
+struct ItemSecrets {
+    password: Option<Password>,
+    ssh_password: Option<Password>,
+    ssh_passphrase: Option<Password>,
+}
+
+/// 가져온 결과.
+#[derive(Default)]
+pub struct ImportOutcome {
+    /// 더한 연결(고른 순서).
+    pub imported: Vec<ConnectionId>,
+    /// 찾거나 만든 폴더(펼칠 것).
+    pub folders: Vec<FolderId>,
+    /// 연결마다 키체인에 쓸 것.
+    pub secrets: Vec<(ConnectionId, SecretChanges)>,
+}
+
+/// 읽은 작업 공간을 가져오기 목록으로 바꾼다. `drivers`는 이 빌드의 드라이버, `keychain`은 키체인을 쓸 수 있는지다.
+#[must_use]
+pub fn plan_import(
+    workspace: DbeaverWorkspace,
+    drivers: &[(&str, TargetForm)],
+    list: &ConnectionList,
+    keychain: bool,
+) -> ImportPlan {
+    let DbeaverWorkspace {
+        dir,
+        connections,
+        types,
+        mut notices,
+    } = workspace;
+    if !keychain {
+        notices.push(
+            "이 OS에서는 키체인을 쓰지 못해 비밀번호를 옮기지 않는다. 연결할 때 묻는다".to_owned(),
+        );
+    }
+    let existing: HashSet<&str> = list
+        .connections()
+        .iter()
+        .map(|profile| profile.name.as_str())
+        .collect();
+    let mut items: Vec<ImportItem> = connections
+        .into_iter()
+        .map(|connection| plan_item(connection, &types, drivers, &existing, keychain))
+        .collect();
+    items.sort_by_cached_key(|item| {
+        (
+            item.folder
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect::<Vec<_>>(),
+            item.name.to_lowercase(),
+        )
+    });
+    ImportPlan {
+        dir,
+        notices,
+        items,
+    }
+}
+
+fn plan_item(
+    connection: WorkspaceConnection,
+    types: &[ConnectionType],
+    drivers: &[(&str, TargetForm)],
+    existing: &HashSet<&str>,
+    keychain: bool,
+) -> ImportItem {
+    let WorkspaceConnection { source, secrets } = connection;
+    let mut notes = Vec::new();
+    let folder = folder_names(source.folder.as_deref(), &mut notes);
+    let (tag, commit) = connection_type(&source, types, &mut notes);
+    let access = if source.read_only {
+        AccessMode::ReadOnly
+    } else {
+        AccessMode::ReadWrite
+    };
+    let mut item = ImportItem {
+        name: source.name.trim().to_owned(),
+        folder,
+        db: db_name(&source),
+        tag,
+        access,
+        state: ItemState::Ready,
+        notes,
+        profile: None,
+        secrets: ItemSecrets::default(),
+    };
+    let settings = Settings {
+        tag,
+        commit,
+        access,
+        keychain,
+    };
+    match build(&source, secrets, drivers, settings, &mut item.notes) {
+        Ok((profile, secrets)) => {
+            item.name.clone_from(&profile.name);
+            if existing.contains(item.name.as_str()) {
+                item.state = ItemState::Duplicate;
+                item.notes.push(DUPLICATE_NOTE.to_owned());
+            }
+            item.profile = Some(profile);
+            item.secrets = secrets;
+        }
+        Err(reason) => {
+            item.notes.clear();
+            item.state = ItemState::Blocked(reason);
+        }
+    }
+    item
+}
+
+/// 프로필에 바로 쓰는 값.
+#[derive(Clone, Copy)]
+struct Settings {
+    tag: ConnectionTag,
+    commit: CommitMode,
+    access: AccessMode,
+    keychain: bool,
+}
+
+/// 프로필과 옮길 비밀값을 만든다. 가져오지 못하면 까닭.
+fn build(
+    source: &SourceConnection,
+    stored: super::credentials::StoredSecrets,
+    drivers: &[(&str, TargetForm)],
+    settings: Settings,
+    notes: &mut Vec<String>,
+) -> Result<(ConnectionProfile, ItemSecrets), String> {
+    let (Some(provider), Some(driver)) = (source.provider.as_deref(), source.driver.as_deref())
+    else {
+        return Err("DBeaver 연결 정보에 DB 종류(provider, driver)가 없다".to_owned());
+    };
+    let Some(database) = DATABASES.iter().find(|database| {
+        database.providers.contains(&provider) && database.drivers.contains(&driver)
+    }) else {
+        return Err(format!("지원하지 않는 DB({})", db_name(source)));
+    };
+    let Some(form) = drivers
+        .iter()
+        .find(|(id, _)| *id == database.id)
+        .map(|(_, form)| *form)
+    else {
+        return Err(format!("이 빌드에 {} 드라이버가 없다", database.name));
+    };
+    let mut input = ProfileInput {
+        name: source.name.clone(),
+        kind: form.kind(),
+        host: String::new(),
+        port: String::new(),
+        user: String::new(),
+        database: String::new(),
+        password: PasswordStorage::Ask,
+        tls: TlsKind::NEW_CONNECTION,
+        ca_file: String::new(),
+        path: String::new(),
+        access: settings.access,
+        tag: settings.tag,
+        commit: settings.commit,
+        ssh: SshInput::off(),
+    };
+    let mut secrets = ItemSecrets::default();
+    match form {
+        TargetForm::File => {
+            input.path = source
+                .database
+                .clone()
+                .or_else(|| {
+                    source
+                        .url
+                        .as_deref()
+                        .and_then(|url| url.strip_prefix("jdbc:sqlite:"))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+        }
+        TargetForm::Network(defaults) => {
+            let ssh = network_handlers(source, &mut input, notes)?;
+            let (host, port, name) = address(source)?;
+            input.host = host;
+            input.port = port.unwrap_or_else(|| defaults.port.to_string());
+            input.database = name;
+            input.user = stored
+                .user
+                .clone()
+                .or_else(|| source.user.clone())
+                .unwrap_or_default();
+            secrets.password = db_password(source, &stored, &mut input, settings.keychain, notes);
+            if let Some(handler) = ssh {
+                let (ssh, password, passphrase) =
+                    ssh_input(handler, stored, settings.keychain, notes)?;
+                input.ssh = ssh;
+                secrets.ssh_password = password;
+                secrets.ssh_passphrase = passphrase;
+            }
+            if let Some(model) = source
+                .auth_model
+                .as_deref()
+                .filter(|model| *model != "native")
+            {
+                notes.push(format!(
+                    "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었다"
+                ));
+            }
+        }
+    }
+    if !source.properties.is_empty() {
+        notes.push(format!(
+            "드라이버 속성 {}개({})는 옮기지 않았다",
+            source.properties.len(),
+            source.properties.join(", ")
+        ));
+    }
+    if source.bootstrap.other {
+        notes.push(BOOTSTRAP_NOTE.to_owned());
+    }
+    let profile =
+        build_profile(ConnectionId(0), database.id, &input).map_err(|err| err.text().to_owned())?;
+    Ok((profile, secrets))
+}
+
+/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS를 `필수`로 둔다. 그 밖은 가져오지 못한다.
+fn network_handlers<'a>(
+    source: &'a SourceConnection,
+    input: &mut ProfileInput,
+    notes: &mut Vec<String>,
+) -> Result<Option<&'a Handler>, String> {
+    let mut ssh = None;
+    for handler in source.handlers.iter().filter(|handler| handler.enabled) {
+        if handler.id == "ssh_tunnel" {
+            ssh = Some(handler);
+        } else if handler.id.to_lowercase().contains("ssl") {
+            input.tls = TlsKind::Require;
+            notes.push(TLS_NOTE.to_owned());
+        } else {
+            return Err(format!("네트워크 처리기({})는 옮기지 못한다", handler.id));
+        }
+    }
+    Ok(ssh)
+}
+
+/// 서버 주소: 호스트, 포트(없으면 드라이버 기본값), DB. `URL` 방식이면 JDBC URL에서 읽는다.
+fn address(source: &SourceConnection) -> Result<(String, Option<String>, String), String> {
+    if source.configuration_type.as_deref() == Some("URL") {
+        return source
+            .url
+            .as_deref()
+            .and_then(parse_jdbc_url)
+            .ok_or_else(|| "JDBC URL을 읽지 못했다".to_owned());
+    }
+    Ok((
+        source.host.clone().unwrap_or_default(),
+        source.port.clone(),
+        source.database.clone().unwrap_or_default(),
+    ))
+}
+
+/// `jdbc:<db>://호스트[:포트][/DB][?…]`.
+fn parse_jdbc_url(url: &str) -> Option<(String, Option<String>, String)> {
+    let (_, rest) = url.strip_prefix("jdbc:")?.split_once("://")?;
+    let rest = rest.split(['?', ';']).next().unwrap_or_default();
+    let (authority, database) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port.to_owned())),
+        None => (authority, None),
+    };
+    (!host.is_empty()).then(|| (host.to_owned(), port, database.to_owned()))
+}
+
+/// DB 비밀번호를 두는 곳을 정하고 옮길 비밀번호를 돌려준다.
+fn db_password(
+    source: &SourceConnection,
+    stored: &super::credentials::StoredSecrets,
+    input: &mut ProfileInput,
+    keychain: bool,
+    notes: &mut Vec<String>,
+) -> Option<Password> {
+    if !keychain || !source.save_password {
+        return None;
+    }
+    let password = stored.password.clone().or_else(|| source.password.clone());
+    if let Some(password) = password {
+        input.password = PasswordStorage::Keychain;
+        Some(password)
+    } else {
+        notes.push(NO_PASSWORD_NOTE.to_owned());
+        None
+    }
+}
+
+/// SSH 칸과 옮길 SSH 비밀번호, 키 암호. 옮기지 못하는 터널이면 까닭.
+fn ssh_input(
+    handler: &Handler,
+    stored: super::credentials::StoredSecrets,
+    keychain: bool,
+    notes: &mut Vec<String>,
+) -> Result<(SshInput, Option<Password>, Option<Password>), String> {
+    if handler
+        .text("jumpServer.count")
+        .and_then(|count| count.parse::<u32>().ok())
+        .is_some_and(|count| count > 0)
+    {
+        return Err("SSH 점프 서버는 옮기지 못한다".to_owned());
+    }
+    if handler.text("remoteHost").is_some() || handler.text("remotePort").is_some() {
+        return Err("SSH 터널의 원격 주소 지정(remoteHost, remotePort)은 옮기지 못한다".to_owned());
+    }
+    let auth_type = handler
+        .text("authType")
+        .unwrap_or_else(|| "PASSWORD".to_owned());
+    let (auth, key_file) = match auth_type.as_str() {
+        "PASSWORD" => (SshAuthKind::Password, String::new()),
+        "PUBLIC_KEY" => match handler.text("keyPath") {
+            Some(path) => (SshAuthKind::Key, path),
+            None if handler.text("keyValue").is_some() => {
+                return Err(
+                    "SSH 키가 파일이 아니라 DBeaver 안에 저장되어 있어 옮기지 못한다".to_owned(),
+                );
+            }
+            None => (SshAuthKind::Key, String::new()),
+        },
+        "AGENT" => return Err("SSH 에이전트 인증은 옮기지 못한다".to_owned()),
+        other => return Err(format!("SSH 인증 방식({other})은 옮기지 못한다")),
+    };
+    let user = stored
+        .ssh_user
+        .or_else(|| handler.text("user"))
+        .unwrap_or_default();
+    let saved = keychain && handler.save_password;
+    // 키 방식에서 저장했는데 키 암호가 없으면 암호 없는 키다. DA-DB 새 연결처럼 빈 키 암호를 키체인에 둔다.
+    let secret = match (auth, stored.ssh_password) {
+        (_, Some(secret)) if saved => Some(secret),
+        (SshAuthKind::Key, None) if saved => Some(Password::new("")),
+        (SshAuthKind::Password, None) if saved => {
+            notes.push(NO_SSH_PASSWORD_NOTE.to_owned());
+            None
+        }
+        _ => None,
+    };
+    let input = SshInput {
+        enabled: true,
+        host: handler.text("host").unwrap_or_default(),
+        port: handler
+            .text("port")
+            .unwrap_or_else(|| SSH_DEFAULT_PORT.to_string()),
+        user,
+        auth,
+        key_file,
+        secret: if secret.is_some() {
+            PasswordStorage::Keychain
+        } else {
+            PasswordStorage::Ask
+        },
+    };
+    Ok(match auth {
+        SshAuthKind::Password => (input, secret, None),
+        SshAuthKind::Key => (input, None, secret),
+    })
+}
+
+/// 연결 유형에서 운영 표시와 커밋 방식. 기본 유형이 아니면 판단 근거를 알림에 넣는다.
+fn connection_type(
+    source: &SourceConnection,
+    types: &[ConnectionType],
+    notes: &mut Vec<String>,
+) -> (ConnectionTag, CommitMode) {
+    let id = source.connection_type.as_deref().unwrap_or(DEFAULT_TYPE);
+    let (production, auto_commit) = match id {
+        "dev" | "test" => (false, true),
+        "prod" => (true, false),
+        _ => {
+            if let Some(kind) = types.iter().find(|kind| kind.id == id) {
+                let name = kind.name.as_deref().unwrap_or(id);
+                let reason = if kind.confirm_execute {
+                    Some("실행 확인이 켜져 있어")
+                } else if kind.confirm_data_change {
+                    Some("데이터 변경 확인이 켜져 있어")
+                } else if looks_production(id) || looks_production(name) {
+                    Some("이름에 운영 표시가 있어")
+                } else {
+                    None
+                };
+                notes.push(match reason {
+                    Some(reason) => format!("연결 유형 '{name}': {reason} 운영으로 두었다"),
+                    None => format!("연결 유형 '{name}': 확인 설정이 꺼져 있어 운영이 아니다"),
+                });
+                (reason.is_some(), kind.auto_commit.unwrap_or(true))
+            } else {
+                notes.push(format!(
+                    "연결 유형 '{id}'의 정의를 찾지 못해 운영으로 두었다"
+                ));
+                (true, true)
+            }
+        }
+    };
+    let tag = if production {
+        ConnectionTag::Production
+    } else {
+        ConnectionTag::Untagged
+    };
+    let commit = if source.bootstrap.autocommit.unwrap_or(auto_commit) {
+        CommitMode::Auto
+    } else {
+        CommitMode::Manual
+    };
+    (tag, commit)
+}
+
+fn looks_production(text: &str) -> bool {
+    text.to_lowercase().contains("prod") || text.contains("운영")
+}
+
+/// 폴더 경로를 이름들로. 빈 이름은 건너뛰고 알린다.
+fn folder_names(path: Option<&str>, notes: &mut Vec<String>) -> Vec<String> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = path.split('/').map(str::trim).collect();
+    let names: Vec<String> = parts
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| (*name).to_owned())
+        .collect();
+    if names.len() != parts.len() {
+        notes.push(EMPTY_FOLDER_NOTE.to_owned());
+    }
+    names
+}
+
+/// 화면에 보일 DB 이름. 표에 없으면 아는 이름이나 `provider/driver`다.
+fn db_name(source: &SourceConnection) -> String {
+    let provider = source.provider.as_deref().unwrap_or_default();
+    let driver = source.driver.as_deref().unwrap_or_default();
+    if let Some(database) = DATABASES.iter().find(|database| {
+        database.providers.contains(&provider) && database.drivers.contains(&driver)
+    }) {
+        return database.name.to_owned();
+    }
+    let known = match (provider, driver) {
+        ("sqlserver" | "mssql", _) => Some("SQL Server"),
+        ("oracle", _) => Some("Oracle"),
+        ("mysql", "mariaDB") => Some("MariaDB"),
+        _ => None,
+    };
+    match known {
+        Some(name) => name.to_owned(),
+        None if provider.is_empty() => "알 수 없음".to_owned(),
+        None => format!("{provider}/{driver}"),
+    }
+}
+
+/// 고른 행(`chosen`, 목록 번호)을 `list`에 더한다. DBeaver 폴더 경로의 폴더를 이름으로 찾고 없으면 만든다. 이름이 겹치면
+/// `이름 (2)`부터 빈 번호를 붙인다. 가져오지 못하는 행은 건너뛴다.
+pub fn apply_import(
+    list: &mut ConnectionList,
+    plan: ImportPlan,
+    chosen: &[usize],
+    now: SystemTime,
+) -> ImportOutcome {
+    let mut outcome = ImportOutcome::default();
+    for (index, item) in plan.items.into_iter().enumerate() {
+        if !chosen.contains(&index) {
+            continue;
+        }
+        let Some(mut profile) = item.profile else {
+            continue;
+        };
+        let folder = ensure_folders(list, &item.folder, now, &mut outcome.folders);
+        profile.name = unique_name(list, &profile.name);
+        profile.id = ConnectionId::new_unique(list.connections().iter().map(|p| p.id), now);
+        let id = profile.id;
+        list.upsert(profile, folder);
+        outcome.imported.push(id);
+        let ItemSecrets {
+            password,
+            ssh_password,
+            ssh_passphrase,
+        } = item.secrets;
+        outcome.secrets.push((
+            id,
+            SecretChanges::set(password, ssh_password, ssh_passphrase),
+        ));
+    }
+    outcome
+}
+
+/// 경로의 폴더를 맨 위부터 찾거나 만들고 마지막 폴더를 돌려준다. 찾거나 만든 폴더를 `touched`에 모은다.
+fn ensure_folders(
+    list: &mut ConnectionList,
+    path: &[String],
+    now: SystemTime,
+    touched: &mut Vec<FolderId>,
+) -> Option<FolderId> {
+    let mut parent = None;
+    for name in path {
+        let found = list
+            .folders()
+            .iter()
+            .find(|folder| folder.parent == parent && folder.name == *name)
+            .map(|folder| folder.id);
+        let id = match found {
+            Some(id) => id,
+            // 이름은 비지 않았고 같은 이름이 없어 실패하지 않는다. 실패하면 그 위에 둔다.
+            None => match list.add_folder(name, parent, now) {
+                Ok(id) => id,
+                Err(_) => break,
+            },
+        };
+        if !touched.contains(&id) {
+            touched.push(id);
+        }
+        parent = Some(id);
+    }
+    parent
+}
+
+/// `name`이 이미 있으면 `name (2)`, `name (3)`… 가운데 빈 첫 이름.
+fn unique_name(list: &ConnectionList, name: &str) -> String {
+    let taken = |candidate: &str| {
+        list.connections()
+            .iter()
+            .any(|profile| profile.name == candidate)
+    };
+    if !taken(name) {
+        return name.to_owned();
+    }
+    let mut number = 2;
+    loop {
+        let candidate = format!("{name} ({number})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests;

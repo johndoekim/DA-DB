@@ -686,6 +686,22 @@ impl SecretChanges {
         Self([change, SecretChange::Keep, SecretChange::Keep])
     }
 
+    /// 새 연결의 종류마다 쓸 비밀값. `None`인 종류는 그대로 둔다(가져오기, #74).
+    #[must_use]
+    pub fn set(
+        password: Option<Password>,
+        ssh_password: Option<Password>,
+        ssh_passphrase: Option<Password>,
+    ) -> Self {
+        let change =
+            |secret: Option<Password>| secret.map_or(SecretChange::Keep, SecretChange::Set);
+        Self([
+            change(password),
+            change(ssh_password),
+            change(ssh_passphrase),
+        ])
+    }
+
     /// 모든 종류의 항목을 지운다(연결을 지울 때).
     #[must_use]
     pub fn delete_all() -> Self {

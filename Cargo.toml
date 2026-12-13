@@ -75,6 +75,10 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 unicode-segmentation = "1.13"
 # 버린 비밀번호를 메모리에서 0으로 덮는다(core, #72). 키링·russh·rustls가 이미 같은 버전을 쓴다.
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# DBeaver 비밀번호 파일 풀기(dadb-config, #74): AES-128-CBC와 PKCS#7 채우기. russh가 이미 같은 버전을 쓴다(pkcs5,
+# aes-gcm)라 새 패키지는 없다.
+aes = "0.9"
+cbc = "0.2"
 # 자동완성 후보 타입(CompletionItem, app, #25). GPUI Kit이 쓰는 같은 버전이라 새 패키지가 아니다. GPUI Kit은
 # Position 말고는 다시 내보내지 않아 직접 의존한다. 버전은 GPUI Kit을 올릴 때 함께 맞춘다.
 lsp-types = "=0.97.0"
