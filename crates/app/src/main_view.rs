@@ -18,6 +18,7 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -46,12 +47,13 @@ use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
     PanelEvent, connect_error_text, production_band_text,
 };
-use crate::connection_store::ConnectionStore;
+use crate::connection_store::{ConnectionStore, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
 use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
+use crate::import_dialog::{ImportRequest, OnImported, open_import_dialog};
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
@@ -317,6 +319,9 @@ pub struct Storage {
     pub tunnels: Arc<dyn TunnelOpener>,
     /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72). 찾지 못했으면 `None`이고 `~` 경로로 연결하지 않는다.
     pub home: Option<PathBuf>,
+    /// DBeaver 가져오기(#74)가 처음 읽을 폴더(이 OS의 DBeaver 데이터 폴더). 모르면 `None`이고 사용자가 고른다.
+    /// 테스트는 임시 폴더를 주어 사용자의 DBeaver 파일을 읽지 않는다.
+    pub dbeaver: Option<PathBuf>,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -371,6 +376,8 @@ pub struct MainView {
     settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
     /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
     home: Option<PathBuf>,
+    /// DBeaver 가져오기가 처음 읽을 폴더(#74).
+    dbeaver: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -408,22 +415,9 @@ impl MainView {
         let (title, watchers) = Self::watch_window(&workspace, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
-        let panel_events = cx.subscribe_in(
-            &panel,
-            window,
-            |this, _, event: &PanelEvent, window, cx| match event {
-                PanelEvent::New(folder) => this.open_editor(None, *folder, window, cx),
-                PanelEvent::Edit(id) => this.open_editor(Some(*id), None, window, cx),
-                PanelEvent::Delete(id) => this.confirm_delete(*id, window, cx),
-                PanelEvent::Connect(id) => this.connect_saved(*id, window, cx),
-                PanelEvent::Disconnect(key) => this.confirm_disconnect(*key, window, cx),
-                PanelEvent::InsertName(text) => this.insert_into_editor(text, window, cx),
-                PanelEvent::InsertSelect { sql, dialect } => {
-                    this.insert_statement(sql, *dialect, window, cx);
-                }
-                PanelEvent::Inspect(request) => this.inspect(request.clone(), window, cx),
-            },
-        );
+        let panel_events = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
+            this.on_panel_event(event, window, cx);
+        });
         // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
         let run = cx.subscribe_in(
             &workspace,
@@ -479,6 +473,7 @@ impl MainView {
             settings_store,
             settings_form: None,
             home: storage.home,
+            dbeaver: storage.dbeaver,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -489,6 +484,23 @@ impl MainView {
             view.start_probe_connections(probes.connect, expand, &driver, window, cx);
         }
         view
+    }
+
+    /// 연결 패널의 요청을 처리한다.
+    fn on_panel_event(&mut self, event: &PanelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PanelEvent::New(folder) => self.open_editor(None, *folder, window, cx),
+            PanelEvent::Edit(id) => self.open_editor(Some(*id), None, window, cx),
+            PanelEvent::Delete(id) => self.confirm_delete(*id, window, cx),
+            PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
+            PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
+            PanelEvent::InsertName(text) => self.insert_into_editor(text, window, cx),
+            PanelEvent::InsertSelect { sql, dialect } => {
+                self.insert_statement(sql, *dialect, window, cx);
+            }
+            PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
+            PanelEvent::Import => self.open_import(window, cx),
+        }
     }
 
     /// 측정 모드 연결들을 맺는다(#62). 첫 연결은 처음 탭이 쓰고 측정 쿼리를 실행한다. 나머지는 열기만 한다(연결
@@ -1616,6 +1628,43 @@ impl MainView {
             results.set_run_connection(connection);
             results.run(run, statements, handle, mode, origin, cx);
         });
+    }
+
+    /// DBeaver 가져오기 대화상자를 연다(#74). 목록을 고칠 수 없으면 열지 않는다(패널도 버튼을 꺼 둔다). 가져오면
+    /// 알림을 띄우고 가져온 연결이 든 폴더를 펼친다.
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if *self.store.read(cx).state() != StoreState::Ready {
+            return;
+        }
+        let drivers = self
+            .drivers
+            .iter()
+            .map(|driver| (driver.id(), driver.target_form()))
+            .collect();
+        let request = ImportRequest {
+            store: self.store.clone(),
+            drivers,
+            start: self.dbeaver.clone(),
+        };
+        let panel = self.panel.clone();
+        let on_imported: OnImported = Rc::new(move |imported: Imported, window, cx| {
+            panel.update(cx, |panel, cx| {
+                for folder in &imported.folders {
+                    panel.reveal_folder(*folder, cx);
+                }
+            });
+            let text = SharedString::from(imported_text(imported.count));
+            let note = Notification::new()
+                .with_type(NotificationType::Success)
+                .content(move |_, _, _| {
+                    Label::new(text.clone())
+                        .id("import-done")
+                        .text_sm()
+                        .into_any_element()
+                });
+            window.push_notification(note, cx);
+        });
+        open_import_dialog(window, cx, request, on_imported);
     }
 
     /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다. 새 연결은 `folder`에 두고 그 폴더를 펼친다(#73).
@@ -3598,6 +3647,11 @@ fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path:
     });
 }
 
+/// DBeaver 가져오기를 마친 알림 글(#74).
+fn imported_text(count: usize) -> String {
+    format!("DBeaver에서 연결 {count}개를 가져왔다")
+}
+
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
 /// 읽어 적용하고 모든 창을 다시 그린다.
 fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
@@ -3661,6 +3715,7 @@ mod tests {
     mod filter;
     mod folders;
     mod history;
+    mod import;
     mod multi;
     mod object_panel;
     mod pinned;
@@ -3695,6 +3750,11 @@ mod tests {
         /// 테스트의 사용자 폴더(`~`). 만들지는 않는다.
         fn home(&self) -> PathBuf {
             self.dir.path().join("home")
+        }
+
+        /// 테스트의 DBeaver 데이터 폴더(#74). 만들지는 않는다. 사용자의 DBeaver 파일을 읽지 않게 늘 준다.
+        fn dbeaver(&self) -> PathBuf {
+            self.dir.path().join("DBeaverData")
         }
 
         /// 연결 목록 파일 내용. 없으면 빈 문자열.
@@ -3761,6 +3821,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
+            dbeaver: Some(fixture.dbeaver()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3790,6 +3851,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
+            dbeaver: Some(fixture.dbeaver()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -10139,6 +10201,7 @@ mod tests {
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
+            dbeaver: Some(fixture.dbeaver()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {

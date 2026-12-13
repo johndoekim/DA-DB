@@ -27,6 +27,7 @@ mod history_recorder;
 mod history_view;
 mod history_writer;
 mod host_key_dialog;
+mod import_dialog;
 mod io_worker;
 mod live;
 mod local_zone;
@@ -80,13 +81,16 @@ const WINDOW_TITLE: &str = "DA-DB";
 /// 창을 열지 못했을 때의 종료 코드.
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
 
+/// DBeaver 가져오기(#74)가 처음 읽을 폴더를 바꾸는 환경변수. 화면 캡처가 테스트용 DBeaver 폴더를 넘긴다.
+const DBEAVER_DIR_ENV: &str = "DADB_DBEAVER_DIR";
+
 fn main() {
-    let config_dir = ConfigDirLookup::start();
+    let dirs = DirLookup::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            if let Err(err) = open_main_window(config_dir, cx) {
+            if let Err(err) = open_main_window(dirs, cx) {
                 report_startup_failure(&err);
                 // 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고, `run`이
                 // 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
@@ -95,40 +99,73 @@ fn main() {
         });
 }
 
-/// 설정 폴더 찾기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른 스레드에서
-/// 찾는다(#72).
-enum ConfigDirLookup {
-    /// 환경변수로 받았거나, 스레드를 띄우지 못해 바로 찾은 폴더.
-    Ready(Option<PathBuf>),
-    Finding(std::thread::JoinHandle<Option<PathBuf>>),
+/// 시작할 때 찾는 OS 폴더.
+#[derive(Clone)]
+struct FoundDirs {
+    /// 설정 폴더.
+    config: Option<PathBuf>,
+    /// DBeaver 데이터 폴더(#74).
+    dbeaver: Option<PathBuf>,
 }
 
-impl ConfigDirLookup {
+/// 환경변수로 받은 폴더(없거나 비었으면 `None`).
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// 환경변수로 받지 않은 폴더를 OS에서 찾는다.
+fn find_dirs(config: Option<PathBuf>, dbeaver: Option<PathBuf>) -> FoundDirs {
+    FoundDirs {
+        config: config.or_else(dadb_config::default_config_dir),
+        dbeaver: dbeaver.or_else(dadb_config::default_dbeaver_dir),
+    }
+}
+
+/// 설정 폴더와 DBeaver 폴더 찾기. OS 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른
+/// 스레드에서 찾는다(#72).
+enum DirLookup {
+    /// 환경변수로 모두 받았거나, 스레드를 띄우지 못해 바로 찾은 폴더.
+    Ready(FoundDirs),
+    Finding {
+        handle: std::thread::JoinHandle<FoundDirs>,
+        /// 스레드가 멈췄을 때 다시 찾을 환경변수 값.
+        given: FoundDirs,
+    },
+}
+
+impl DirLookup {
     fn start() -> Self {
-        if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
-            return Self::Ready(Some(PathBuf::from(dir)));
+        let given = FoundDirs {
+            config: env_dir(CONFIG_DIR_ENV),
+            dbeaver: env_dir(DBEAVER_DIR_ENV),
+        };
+        if given.config.is_some() && given.dbeaver.is_some() {
+            return Self::Ready(given);
         }
-        std::thread::Builder::new()
+        let (config, dbeaver) = (given.config.clone(), given.dbeaver.clone());
+        match std::thread::Builder::new()
             .name("dadb-config-dir".into())
-            .spawn(dadb_config::default_config_dir)
-            .map_or_else(
-                |_| Self::Ready(dadb_config::default_config_dir()),
-                Self::Finding,
-            )
+            .spawn(move || find_dirs(config, dbeaver))
+        {
+            Ok(handle) => Self::Finding { handle, given },
+            Err(_) => Self::Ready(find_dirs(given.config, given.dbeaver)),
+        }
     }
 
-    fn finish(self) -> Option<PathBuf> {
+    fn finish(self) -> FoundDirs {
         match self {
-            Self::Ready(dir) => dir,
+            Self::Ready(dirs) => dirs,
             // 찾다가 멈췄으면(패닉) 여기서 다시 찾는다.
-            Self::Finding(handle) => handle
+            Self::Finding { handle, given } => handle
                 .join()
-                .unwrap_or_else(|_| dadb_config::default_config_dir()),
+                .unwrap_or_else(|_| find_dirs(given.config, given.dbeaver)),
         }
     }
 }
 
-fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result<()> {
+fn open_main_window(dirs: DirLookup, cx: &mut App) -> anyhow::Result<()> {
     // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
     let probes = Probes {
         startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
@@ -183,13 +220,17 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
     anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
-    let config_dir = config_dir.finish();
+    let FoundDirs {
+        config: config_dir,
+        dbeaver,
+    } = dirs.finish();
     let storage = Storage {
         config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),
         tunnels: Arc::new(SshOpener { config_dir }),
         // Windows는 보통 환경 변수 `USERPROFILE`만 읽고, 없을 때만 Win32 API를 부른다(셸 API는 부르지 않는다).
         home: std::env::home_dir(),
+        dbeaver,
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))

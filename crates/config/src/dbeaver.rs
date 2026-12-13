@@ -36,6 +36,16 @@ pub fn dbeaver_data_dir(home: Option<&Path>, data: Option<&Path>) -> Option<Path
     }
 }
 
+/// 이 OS의 DBeaver 데이터 폴더. 처음 부를 때 OS 셸 API가 몇 ms 걸릴 수 있어 앱은 UI 스레드에서 부르지 않는다.
+#[must_use]
+pub fn default_dbeaver_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        dbeaver_data_dir(dirs::home_dir().as_deref(), None)
+    } else {
+        dbeaver_data_dir(None, dirs::data_dir().as_deref())
+    }
+}
+
 /// `chosen`이나 그 아래의 `.dbeaver`, `General/.dbeaver`, `workspace6/General/.dbeaver` 가운데 연결 파일이 있는 첫
 /// 폴더. 사용자가 `DBeaverData`, 작업 공간, 프로젝트, `.dbeaver` 어느 것을 골라도 찾는다.
 #[must_use]
