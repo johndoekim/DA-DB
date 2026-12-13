@@ -24,6 +24,12 @@ SELECT 'x' AS name 을 실행하고 상태 줄의 "거르기" 단추로 줄을 �
 없으면 에디터에서 SELECT 'x' AS name 을 실행하고, 상태 줄의 "내보내기"로 창을 연 뒤 형식 선택 상자를 키보드(아래 화살표 2번,
 Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않으므로, C3는 칸 값이 '한글'이고 창이 그대로 떠 있는지 본다.
 끝나면 Esc로 창을 닫는다.
+셀 값 편집(#71)은 결과 표 칸 안의 입력란, 셀 값(#71)은 값 패널의 에디터다. 고칠 수 있는 결과가 있어야 하므로 -Connect를 줄 때만
+확인한다. 컨테이너의 psql로 기본 키가 있는 표 dadbime(값 'imecell' 한 행)를 만들고, 에디터에서 그 표를 읽은 뒤 셀을 눌러
+고르고 F2로 입력란을 연다(처음 F2는 트리 연결로 고칠 수 있는지 판별한다). 입력란의 Enter는 글을 셀에 적용하고 입력란을 닫으므로,
+C3는 입력란이 닫히고 셀 이름이 '한글'인지 본 뒤 F2로 다시 연다. 끝나면 Esc로 입력란을 닫는다. 셀 값은 같은 셀에서 F7로 값 패널을
+열고, '고치기' 단추가 있으면 누른다. 여러 줄 에디터라 C3는 SQL 에디터처럼 '한글' + 줄바꿈이다. 적용하지 않은 글과 셀 변경은
+저장하지 않고 앱을 끝낸다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다(SSH 탭은 "키 암호를 키체인에 저장"도). C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -67,7 +73,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -76,6 +82,8 @@ param(
   # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
   [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
 )
+# run_in_child.ps1은 배열을 쉼표로 이은 글 하나로 넘긴다(pwsh -File은 나누지 않는다). 대상 이름에는 쉼표가 없다.
+$Targets = @($Targets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Connect -and -not $Container) { throw '-Connect를 주면 -Container도 준다(C9에서 서버가 실행한 SQL을 읽는다)' }
 # 새 연결 대화상자 안에 있는 입력란. 이 대상 앞에서 대화상자를 연다.
 $DialogFields = @('연결 이름', '호스트', '포트', '사용자', '비밀번호', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일')
@@ -389,6 +397,75 @@ function Open-ExportTable {
   '내보내기 창을 열고 형식을 SQL INSERT로 골랐다' | Out-Host
 }
 
+# 셀 편집(#71)에 쓰는 표의 셀 값. 다른 요소 이름과 겹치지 않는 글이다.
+$CellValue = 'imecell'
+
+# 결과 표 칸 안의 입력란을 연다(#71). 측정 컨테이너에 기본 키가 있는 표를 만들고, 에디터에서 읽은 뒤 셀을 눌러 고르고 F2를 누른다.
+function Open-CellEditor {
+  if (Find-Named '셀 값 편집') { return }
+  $null = $Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$'
+  $sql = "CREATE TABLE IF NOT EXISTS dadbime (id int PRIMARY KEY, name text); " +
+    "INSERT INTO dadbime VALUES (1, '$CellValue') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
+  docker exec $Container psql -U $Matches.user -d $Matches.db -q -c $sql | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw '측정 컨테이너에 dadbime 표를 만들지 못했다' }
+  $editor = Find-Named 'SQL 에디터'
+  if (-not $editor) { throw 'SQL 에디터를 찾지 못했다' }
+  Clear-Target $editor
+  Set-Hangul $false
+  # 끝의 빈칸은 자동완성 메뉴를 닫는다.
+  Send-Text 'SELECT id, name FROM dadbime '
+  Send-Vk $VK.RETURN @($VK.CONTROL)
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not ($cell = Find-Named $CellValue)) {
+    if ((Get-Date) -gt $deadline) { throw "결과가 나오지 않아 셀 '$CellValue'이 없다" }
+    Start-Sleep -Milliseconds 200
+  }
+  Invoke-Element $cell
+  Open-CellEditorAgain
+  '칸 입력란을 열었다' | Out-Host
+}
+
+# 골라 둔 셀에서 F2로 칸 입력란을 연다. 처음에는 고칠 수 있는지 판별한 뒤 열린다.
+function Open-CellEditorAgain {
+  Send-Vk 0x71
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not (Find-Named '셀 값 편집')) {
+    if ((Get-Date) -gt $deadline) { throw 'F2로 칸 입력란이 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+}
+
+# 칸 입력란의 C3. Enter는 글을 셀에 적용하고 입력란을 닫는다. 마지막 글자까지 들어갔는지는 셀 이름으로 보고, 다시 연다.
+function Invoke-CellEnterCase([string]$target) {
+  $element = Find-Named $target
+  if (-not $element) { throw "입력란을 찾지 못했다: $target" }
+  Clear-Target $element
+  Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
+  $deadline = (Get-Date).AddSeconds(3)
+  while (((Find-Named $target) -or -not (Find-Named '한글')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+  $ok = (-not (Find-Named $target)) -and [bool](Find-Named '한글')
+  $line = "{0} C3: {1} (Enter로 적용, 셀 '한글')" -f $target, $(if ($ok) { '통과' } else { '실패' })
+  $line | Out-Host
+  $script:report += $line
+  if (-not $ok) { $script:failed++ }
+  Open-CellEditorAgain
+}
+
+# 값 패널의 에디터를 고칠 수 있게 연다(#71). 칸 입력란을 닫고(Esc) 같은 셀에서 F7로 패널을 연 뒤, '고치기'가 있으면 누른다.
+function Open-PanelEditor {
+  if (Find-Named '적용') { return }
+  if (Find-Named '셀 값 편집') { Send-Vk 0x1B; Start-Sleep -Milliseconds 300 }
+  if (-not (Find-Named '셀 값')) { Send-Vk 0x76 }
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not (Find-Named '적용')) {
+    if ((Get-Date) -gt $deadline) { throw '값 패널 에디터를 고칠 수 있게 열지 못했다' }
+    $ask = Find-Named '고치기'
+    if ($ask) { Invoke-Element $ask }
+    Start-Sleep -Milliseconds 300
+  }
+  '값 패널 에디터를 열었다' | Out-Host
+}
+
 # 연결 이름 등 대화상자 입력란과 연결 파일의 칸 이름.
 $FieldKeys = @{
   '연결 이름' = 'name'; '호스트' = 'host'; '사용자' = 'user'; 'DB 이름' = 'database'; 'CA 파일' = 'tls_ca_file'; '파일' = 'path'
@@ -548,7 +625,9 @@ try {
     $isHistory = $target -eq '기록 검색'
     $isFilter = $target -eq '거르기 값'
     $isTable = $target -eq '테이블 이름'
-    if (($isFilter -or $isTable) -and -not $Connect) {
+    $isCell = $target -eq '셀 값 편집'
+    $isPanel = $target -eq '셀 값'
+    if (($isFilter -or $isTable -or $isCell -or $isPanel) -and -not $Connect) {
       $line = "${target}: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)"
       $line | Out-Host
       $script:report += $line
@@ -557,6 +636,8 @@ try {
     if ($isHistory) { Open-HistoryWindow }
     if ($isFilter) { Open-FilterBar }
     if ($isTable) { Open-ExportTable }
+    if ($isCell) { Open-CellEditor }
+    if ($isPanel) { Open-PanelEditor }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
@@ -567,6 +648,9 @@ try {
     Invoke-Case $target 'C2' { Set-Hangul $true; Send-Text 'gksrmf dlqfur ' } { param($v) $v -eq '한글 입력 ' }
     if ($DialogFields -contains $target) {
       Invoke-DialogEnterCase $target
+    }
+    elseif ($isCell) {
+      Invoke-CellEnterCase $target
     }
     elseif ($isHistory) {
       # 기록 창의 Enter는 고른 기록을 에디터에 넣고 창을 닫는다. 조합 확정은 C1·C2와 C4~C8이 본다.
@@ -585,7 +669,7 @@ try {
     }
     else {
       Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
-        param($v) if ($isEditor) { $v -replace "`r", '' -eq "한글`n" } else { $v -eq '한글' }
+        param($v) if ($isEditor -or $isPanel) { $v -replace "`r", '' -eq "한글`n" } else { $v -eq '한글' }
       }
     }
     Invoke-Case $target 'C4' { Set-Hangul $true; Send-Text 'gksrmf,' } { param($v) $v -eq '한글,' }
@@ -636,6 +720,12 @@ try {
       Send-Vk 0x1B
       Start-Sleep -Milliseconds 300
       if (Find-Named '저장 위치 고르기…') { throw '내보내기 창이 Esc로 닫히지 않았다' }
+    }
+    if ($isCell) {
+      # 값 패널을 열기 전에 칸 입력란을 닫는다(Esc는 적지 않은 글을 버린다).
+      Send-Vk 0x1B
+      Start-Sleep -Milliseconds 300
+      if (Find-Named '셀 값 편집') { throw '칸 입력란이 Esc로 닫히지 않았다' }
     }
   }
 }

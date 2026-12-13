@@ -481,7 +481,7 @@ fn dispatch_on_cell(
 }
 
 /// 셀을 우클릭해 연 메뉴의 항목 이름(구분선 빼고).
-fn menu_labels(
+pub(super) fn menu_labels(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     cell: &'static str,

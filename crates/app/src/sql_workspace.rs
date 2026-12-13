@@ -27,7 +27,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
-use crate::result_panel::ResultPanel;
+use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ResultPanel};
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
     FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file,
@@ -158,6 +158,10 @@ pub enum WorkspaceEvent {
     ServerSort(TabKey, ServerSortRequested),
     /// 결과 패널이 다시 실행해 내보내 달라고 했다(#83).
     RerunExport(TabKey, RerunExportRequested),
+    /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
+    EditTarget(TabKey),
+    /// 결과 패널이 변경을 저장해 달라고 했다(#71).
+    SaveEdits(TabKey),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -916,6 +920,12 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, request: &RerunExportRequested, cx| {
                 cx.emit(WorkspaceEvent::RerunExport(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, _: &EditTargetNeeded, cx| {
+                cx.emit(WorkspaceEvent::EditTarget(key));
+            }),
+            cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
+                cx.emit(WorkspaceEvent::SaveEdits(key));
             }),
         ];
         TabBody::Open {

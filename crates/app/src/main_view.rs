@@ -10,8 +10,8 @@ use dadb_config::{
     Settings, connection_label,
 };
 use dadb_core::{
-    AccessMode, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError,
-    SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
+    AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
+    QueryError, SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -33,9 +33,10 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::CatalogModel;
+use crate::cell_edit::save_script;
 use crate::confirm_dialog::{
-    RunningAction, open_losing_work_confirm, open_losing_works_confirm, open_risk_confirm,
-    open_unsaved_confirm,
+    RunningAction, SavePreview, open_losing_work_confirm, open_losing_works_confirm,
+    open_risk_confirm, open_save_confirm, open_unsaved_confirm,
 };
 use crate::connection_dialog::{
     ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
@@ -54,17 +55,18 @@ use crate::host_key_dialog::open_host_key_confirm;
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
-    ServerSortRequested, TransactionCommand, connect_plan, tab_counts,
+    SaveCommand, ServerSortRequested, TransactionCommand, connect_plan, tab_counts,
 };
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
     ObjectPanel, ObjectPanelEvent,
 };
 use crate::query_state::{
-    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, QueryState, SESSION_ENDED_TEXT, commit_mode_text,
-    finish_text, line_col,
+    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_CHANGED_TEXT, EDIT_COMMAND_BUSY_TEXT,
+    EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT, EDIT_READ_ONLY_TEXT, EDIT_RUN_BUSY_TEXT,
+    EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, commit_mode_text, finish_text, line_col,
 };
-use crate::result_panel::{FetchMode, ResultPanel};
+use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
 };
@@ -201,6 +203,13 @@ const HOST_KEY_BLOCKED_TEXT: &str =
 fn busy_elsewhere_text(label: &str) -> String {
     format!(
         "{label} 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
+    )
+}
+
+/// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 셀 편집을 저장하지 않았을 때의 문구(#71).
+fn save_busy_elsewhere_text(label: &str) -> String {
+    format!(
+        "{label} 탭이 실행 중이라 저장하지 않았다. 그 탭에서 끝나거나 취소한 뒤 저장한다(연결 하나를 탭들이 나눠 쓴다)"
     )
 }
 
@@ -423,6 +432,8 @@ impl MainView {
                 WorkspaceEvent::RerunExport(tab, request) => {
                     this.run_rerun_export(*tab, request.clone(), window, cx);
                 }
+                WorkspaceEvent::EditTarget(tab) => this.edit_target(*tab, window, cx),
+                WorkspaceEvent::SaveEdits(tab) => this.save_edits(*tab, window, cx),
             },
         );
         let mut probe_query = None;
@@ -597,6 +608,38 @@ impl MainView {
         self.request_run(tab, sql, all, RunOrigin::Export(export), window, cx);
     }
 
+    /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71). 읽기 전용이거나 연결·트리 연결이 없으면 까닭으로 답하고, 아니면
+    /// 그 연결의 트리 연결을 준다. 판별은 트리 연결 작업에서 한다(UI 스레드에서 DB를 읽지 않는다).
+    fn edit_target(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let live = self
+            .workspace
+            .read(cx)
+            .connection_of(tab)
+            .and_then(|key| self.live(key));
+        let access = match live {
+            Some(LiveConnection {
+                session: Some(session),
+                catalog,
+                ..
+            }) => {
+                if session.access() == AccessMode::ReadOnly {
+                    EditAccess::Refused(EDIT_READ_ONLY_TEXT)
+                } else if let Some(model) = catalog {
+                    EditAccess::Catalog(model.clone())
+                } else {
+                    EditAccess::Refused(EDIT_NO_CATALOG_TEXT)
+                }
+            }
+            Some(_) | None => EditAccess::Refused(EDIT_NOT_CONNECTED_TEXT),
+        };
+        results.update(cx, |results, cx| {
+            results.edit_target_access(access, window, cx);
+        });
+    }
+
     /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
     /// 같다(`request_run`).
     fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,6 +809,11 @@ impl MainView {
             results.update(cx, ResultPanel::show_nothing_to_run);
             return;
         }
+        // 이 탭이 셀 편집을 저장하는 중이면 답이 올 때까지 실행하지 않는다(#71).
+        if self.saving_on(key).is_some_and(|saving| saving.tab == tab) {
+            results.update(cx, |results, cx| results.set_notice(EDIT_SAVING_TEXT, cx));
+            return;
+        }
         // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
         // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
@@ -786,14 +834,19 @@ impl MainView {
             );
             (check_run(&statements, dialect, access, busy), losing)
         };
+        // 다시 실행하면 이 탭의 저장하지 않은 셀 편집을 버린다(#71).
+        let edits = results.read(cx).edit_count(cx);
         let losing = |running_write: Option<String>| {
-            (running_write.is_some() || losing_transaction.is_some()).then_some(LosingWork {
-                running_write,
-                transaction: losing_transaction,
-            })
+            let work =
+                (running_write.is_some() || losing_transaction.is_some()).then_some(LosingWork {
+                    running_write,
+                    transaction: losing_transaction,
+                    unsaved_edits: 0,
+                });
+            LosingWork::with_edits(work, edits)
         };
         match check {
-            RunCheck::Go if losing_transaction.is_none() => {
+            RunCheck::Go if losing_transaction.is_none() && edits == 0 => {
                 self.run_as(tab, source, ranges, FetchMode::OnScroll, origin, cx);
             }
             RunCheck::Go => {
@@ -864,7 +917,16 @@ impl MainView {
     /// `key` 연결의 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중,
     /// CSV로 이어 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다.
     /// 다른 탭이 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
+    ///
+    /// 다른 탭이 셀 편집을 저장하는 중이어도 그 탭의 이름이다(#71). 그 탭이 닫혔으면 저장은 취소되는 중이고 세션이
+    /// 차례로 하므로 막지 않는다.
     fn busy_elsewhere(&self, key: LiveKey, tab: TabKey, cx: &App) -> Option<String> {
+        if let Some(saving) = self.saving_on(key)
+            && saving.tab != tab
+            && let Some(name) = self.workspace.read(cx).name_of(saving.tab)
+        {
+            return Some(name);
+        }
         let (last, results) = self.last_run_results(key, cx)?;
         if last.tab == tab || !results.read(cx).state(cx).is_busy() {
             return None;
@@ -933,12 +995,24 @@ impl MainView {
             .then(|| (session.handle(), last.run))
     }
 
-    /// 모든 연결에서 취소 버튼이 보이는 실행들.
+    /// 모든 연결에서 취소 버튼이 보이는 실행들과 답을 기다리는 셀 편집 저장(#71).
     fn active_runs(&self, cx: &App) -> Vec<(SessionHandle, RunId)> {
         self.lives
             .iter()
-            .filter_map(|live| self.active_run(live.key, cx))
+            .flat_map(|live| {
+                let saving = live
+                    .session
+                    .as_ref()
+                    .zip(live.saving.as_ref())
+                    .map(|(session, saving)| (session.handle(), saving.run));
+                self.active_run(live.key, cx).into_iter().chain(saving)
+            })
             .collect()
+    }
+
+    /// `key` 연결에서 답을 기다리는 셀 편집 저장(#71).
+    fn saving_on(&self, key: LiveKey) -> Option<&SaveCommand> {
+        self.live(key)?.saving.as_ref()
     }
 
     /// 창 제목과 포커스, 탭과 연결을 지켜본다. 처음 창 제목과 구독을 돌려준다.
@@ -1274,9 +1348,10 @@ impl MainView {
         open_unsaved_confirm(window, cx, &name, on_save, on_discard);
     }
 
-    /// `tab`이 실행 중인 쓰기를 들고 있으면 취소할지 묻고 닫는다. 연결은 그대로라 트랜잭션은 묻지 않는다.
+    /// `tab`이 실행 중인 쓰기나 저장하지 않은 셀 편집을 들고 있으면 버릴지 묻고 닫는다. 연결은 그대로라 트랜잭션은
+    /// 묻지 않는다.
     fn close_tab_checked(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(work) = self.tab_running_write(tab, cx) else {
+        let Some(work) = self.tab_losing_work(tab, cx) else {
             self.close_tab_now(tab, window, cx);
             return;
         };
@@ -1289,10 +1364,11 @@ impl MainView {
     }
 
     /// `tab`을 묻지 않고 닫는다. 결과 패널을 버리기 전에 그 탭의 결과가 실행 중이면 취소하고, 열려 있으면 닫기
-    /// 규칙으로 닫는다(#63).
+    /// 규칙으로 닫는다(#63). 셀 편집은 버리고, 저장 중이면 취소한다(#71).
     fn close_tab_now(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(results) = self.results_of(tab, cx) {
             let left = results.update(cx, |results, cx| {
+                results.discard_edits(cx);
                 results.close_open(cx);
                 results.discard_export(cx)
             });
@@ -1379,20 +1455,30 @@ impl MainView {
         .detach();
     }
 
-    /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기는 취소되고, 커밋하지 않은
-    /// 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
+    /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기(답을 기다리는 셀 편집 저장
+    /// 포함)는 취소되고, 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다. 그
+    /// 연결을 쓰는 탭들의 저장하지 않은 셀 편집도 버린다(#71). 연결이 끊긴 뒤에도 남은 편집이라 세션이 없어도 센다.
     fn losing_work(&self, key: LiveKey, cx: &App) -> Option<LosingWork> {
-        let session = self.live(key)?.session.as_ref()?;
-        // 취소하지 않고 받아서 버리는 중인 쓰기도 연결을 버리면 취소된다(22-1).
-        let draining = session.draining();
-        losing_work(
-            session.dialect(),
-            session.access(),
-            self.running_sql(key, cx)
-                .into_iter()
-                .chain(draining.as_deref()),
-            session.transaction(),
-        )
+        let live = self.live(key)?;
+        let work = live.session.as_ref().and_then(|session| {
+            // 취소하지 않고 받아서 버리는 중인 쓰기도 연결을 버리면 취소된다(22-1).
+            let draining = session.draining();
+            losing_work(
+                session.dialect(),
+                session.access(),
+                self.running_sql(key, cx)
+                    .into_iter()
+                    .chain(draining.as_deref())
+                    .chain(live.saving.as_ref().map(|saving| saving.first.as_str())),
+                session.transaction(),
+            )
+        });
+        let edits = self
+            .results_on(key, cx)
+            .iter()
+            .map(|results| results.read(cx).edit_count(cx))
+            .sum();
+        LosingWork::with_edits(work, edits)
     }
 
     /// 모든 연결의 잃는 작업과 그 연결 이름(창 닫기).
@@ -1409,14 +1495,23 @@ impl MainView {
     /// `tab`의 결과 패널이 들고 있는 실행 중인 쓰기. 탭을 닫거나 탭의 연결을 바꾸면 취소된다. 연결은 그대로라
     /// 트랜잭션은 넣지 않는다. 다만 그 문장을 취소해 트랜잭션이 실패하면(PostgreSQL) 넣는다(#63 최종 검토). 더 받을 행이
     /// 남은 쓰기 결과는 닫기 규칙이 취소하지 않으므로 넣지 않는다(#63).
+    ///
+    /// 이 탭이 답을 기다리는 셀 편집 저장도 취소되므로 넣는다(#71). 저장은 저장점이나 저장용 트랜잭션 안에서 하므로
+    /// 취소해도 앞서 열린 트랜잭션은 남는다.
     fn tab_running_write(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
         let key = self.workspace.read(cx).connection_of(tab)?;
-        let session = self.live(key)?.session.as_ref()?;
-        let (last, _) = self.last_run_results(key, cx)?;
-        if last.tab != tab {
-            return None;
-        }
-        let busy = self.busy_sql(key, cx);
+        let live = self.live(key)?;
+        let session = live.session.as_ref()?;
+        let busy = self
+            .last_run_results(key, cx)
+            .is_some_and(|(last, _)| last.tab == tab)
+            .then(|| self.busy_sql(key, cx))
+            .flatten();
+        let saving = live
+            .saving
+            .as_ref()
+            .filter(|saving| saving.tab == tab)
+            .map(|saving| saving.first.as_str());
         let transaction = cancel_loses_transaction(
             session.access(),
             busy,
@@ -1426,9 +1521,18 @@ impl MainView {
         losing_work(
             session.dialect(),
             session.access(),
-            busy,
+            busy.into_iter().chain(saving),
             transaction.unwrap_or(TransactionStatus::Idle),
         )
+    }
+
+    /// `tab`을 닫거나 탭의 연결을 바꾸면 잃는 작업: [`Self::tab_running_write`]와 그 탭의 저장하지 않은 셀
+    /// 편집(#71).
+    fn tab_losing_work(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
+        let edits = self
+            .results_of(tab, cx)
+            .map_or(0, |results| results.read(cx).edit_count(cx));
+        LosingWork::with_edits(self.tab_running_write(tab, cx), edits)
     }
 
     /// `key` 연결 행의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는
@@ -1604,7 +1708,7 @@ impl MainView {
         let losing = if tab_uses {
             self.losing_work(key, cx)
         } else {
-            self.tab_running_write(tab, cx)
+            self.tab_losing_work(tab, cx)
         };
         // 할 일은 확인 창을 지난 뒤의 상태로 정한다. 창이 떠 있는 사이 그 연결이 끊겼거나(다시 맺어야 한다) 기다리던
         // 요청이 그 연결을 열었을 수 있다(탭만 붙이면 된다).
@@ -1644,7 +1748,7 @@ impl MainView {
         if self.workspace.read(cx).connection_of(tab) == key {
             return;
         }
-        let Some(work) = self.tab_running_write(tab, cx) else {
+        let Some(work) = self.tab_losing_work(tab, cx) else {
             self.attach_tab(tab, key, window, cx);
             return;
         };
@@ -2055,31 +2159,7 @@ impl MainView {
     ) {
         let entries = self.history.on_event(key, &event, now_ms());
         self.record_history(entries);
-        // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
-        let answer = match &event {
-            SessionEvent::Finished { run, kind, result } => {
-                Some((*run, finish_text(*kind, result), result.as_ref().err()))
-            }
-            SessionEvent::CommitModeSet { run, mode, result } => {
-                if result.is_ok() {
-                    self.panel
-                        .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
-                }
-                let error = match result {
-                    Err(SetModeError::Query(error)) => Some(error),
-                    Ok(()) | Err(SetModeError::TransactionOpen) => None,
-                };
-                Some((*run, commit_mode_text(*mode, result), error))
-            }
-            _ => None,
-        };
-        if let Some((run, text, error)) = answer {
-            let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
-            self.answer_transaction_command(key, run, text, cx);
-            self.sync_transaction(key, cx);
-            if lost {
-                self.lose_session(key, ConnectionStatus::Disconnected, cx);
-            }
+        if self.answer_command(key, &event, cx) {
             return;
         }
         if let (
@@ -2345,6 +2425,238 @@ impl MainView {
         }
     }
 
+    /// 결과 패널의 실행이 아닌 일의 답(셀 편집 저장, 커밋·롤백, 커밋 방식 바꾸기)이면 받아 처리하고 `true`.
+    fn answer_command(
+        &mut self,
+        key: LiveKey,
+        event: &SessionEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let SessionEvent::Saved { run, result } = event {
+            self.answer_save(key, *run, result, cx);
+            return true;
+        }
+        // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
+        // 트랜잭션이 끝났으면 그 연결의 결과들에 알린다(저장한 셀 편집이 든 트랜잭션의 롤백, #71).
+        let mut rolled_back = None;
+        let answer = match event {
+            SessionEvent::Finished { run, kind, result } => {
+                if let Ok(outcome) = result {
+                    rolled_back = Some(
+                        *kind == FinishKind::Rollback
+                            || *outcome == CommandOutcome::CommitRolledBack,
+                    );
+                }
+                Some((*run, finish_text(*kind, result), result.as_ref().err()))
+            }
+            SessionEvent::CommitModeSet { run, mode, result } => {
+                if result.is_ok() {
+                    self.panel
+                        .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
+                }
+                let error = match result {
+                    Err(SetModeError::Query(error)) => Some(error),
+                    Ok(()) | Err(SetModeError::TransactionOpen) => None,
+                };
+                Some((*run, commit_mode_text(*mode, result), error))
+            }
+            _ => None,
+        };
+        let Some((run, text, error)) = answer else {
+            return false;
+        };
+        let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
+        self.answer_transaction_command(key, run, text, cx);
+        if let Some(rolled_back) = rolled_back {
+            for results in self.results_on(key, cx) {
+                results.update(cx, |results, cx| {
+                    results.transaction_finished(rolled_back, cx);
+                });
+            }
+        }
+        self.sync_transaction(key, cx);
+        if lost {
+            self.lose_session(key, ConnectionStatus::Disconnected, cx);
+        }
+        true
+    }
+
+    /// 셀 편집 저장의 답이 왔다(#71). 기다리던 저장이면 그 탭의 결과 패널에 넘긴다. 기다리는 동안 그 탭이 다른 연결로
+    /// 옮겼으면 넘기지 않는다(옮길 때 편집을 버렸다). 연결이 끊겼으면 세션을 버린다.
+    fn answer_save(
+        &mut self,
+        key: LiveKey,
+        run: RunId,
+        result: &Result<session::SaveOutcome, Box<session::SaveError>>,
+        cx: &mut Context<Self>,
+    ) {
+        let saving = self
+            .live_mut(key)
+            .and_then(|live| {
+                live.saving
+                    .as_ref()
+                    .is_some_and(|saving| saving.run == run)
+                    .then(|| live.saving.take())
+            })
+            .flatten();
+        if let Some(saving) = saving
+            && self.workspace.read(cx).connection_of(saving.tab) == Some(key)
+            && let Some(results) = self.results_of(saving.tab, cx)
+        {
+            results.update(cx, |results, cx| results.save_finished(run, result, cx));
+        }
+        self.sync_transaction(key, cx);
+        let lost = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.connection_lost());
+        if lost {
+            self.lose_session(key, ConnectionStatus::Disconnected, cx);
+        }
+        cx.notify();
+    }
+
+    /// `tab`의 결과 패널이 셀 편집 저장을 요청했다(#71). 연결과 바쁨을 본 뒤 저장할 SQL을 보여 확인받고 보낸다. 창이
+    /// 떠 있는 사이 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 보내지 않는다.
+    fn save_edits(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let (key, plan) = match self.save_check(tab, cx) {
+            Ok(checked) => checked,
+            Err(text) => {
+                results.update(cx, |results, cx| results.set_notice(text, cx));
+                return;
+            }
+        };
+        let Some(preview) = self.save_preview(key, &plan, cx) else {
+            return;
+        };
+        let Some(generation) = self.live(key).map(|live| live.generation) else {
+            return;
+        };
+        let shown = Rc::new(plan.statements);
+        let view = cx.entity().downgrade();
+        open_save_confirm(
+            window,
+            cx,
+            &preview,
+            Rc::new(move |_, cx| {
+                let shown = Rc::clone(&shown);
+                view.update(cx, |view, cx| {
+                    view.send_save(tab, (key, generation), &shown, cx);
+                })
+                .ok();
+            }),
+        );
+    }
+
+    /// 저장할 수 있는지 본다(#71). 되면 연결과 저장할 문장, 아니면 알림 줄에 보일 까닭.
+    fn save_check(&self, tab: TabKey, cx: &App) -> Result<(LiveKey, SavePlan), SharedString> {
+        let not_connected = || SharedString::from(EDIT_NOT_CONNECTED_TEXT);
+        let results = self.results_of(tab, cx).ok_or_else(not_connected)?;
+        let key = self
+            .workspace
+            .read(cx)
+            .connection_of(tab)
+            .ok_or_else(not_connected)?;
+        let live = self.live(key).ok_or_else(not_connected)?;
+        let session = live.session.as_ref().ok_or_else(not_connected)?;
+        if session.access() == AccessMode::ReadOnly {
+            return Err(EDIT_READ_ONLY_TEXT.into());
+        }
+        if live.saving.as_ref().is_some_and(|saving| saving.tab == tab) {
+            return Err(EDIT_SAVING_TEXT.into());
+        }
+        if let Some(label) = self.busy_elsewhere(key, tab, cx) {
+            return Err(save_busy_elsewhere_text(&label).into());
+        }
+        if live.transaction_command.is_some() {
+            return Err(EDIT_COMMAND_BUSY_TEXT.into());
+        }
+        if results.read(cx).state(cx).is_busy() {
+            return Err(EDIT_RUN_BUSY_TEXT.into());
+        }
+        let plan = results.read(cx).save_plan(cx)?;
+        Ok((key, plan))
+    }
+
+    /// 저장 확인 창에 보일 것(#71).
+    fn save_preview(&self, key: LiveKey, plan: &SavePlan, cx: &App) -> Option<SavePreview> {
+        let live = self.live(key)?;
+        let session = live.session.as_ref()?;
+        let closes_open = plan.closes_open
+            || self
+                .results_on(key, cx)
+                .iter()
+                .any(|results| results.read(cx).state(cx).can_cancel());
+        let stays_open = session.commit_mode() == CommitMode::Manual
+            || session.transaction() != TransactionStatus::Idle;
+        Some(SavePreview {
+            connection: live.label.name.clone(),
+            tag: live.label.tag,
+            count: plan.count,
+            sql: save_script(&plan.statements),
+            closes_open,
+            stays_open,
+        })
+    }
+
+    /// 확인 창에서 [저장]을 눌렀다(#71). 그사이 상태를 다시 보고, 저장할 문장이 창에 보인 것과 같을 때만 보낸다. 그
+    /// 연결의 열린 결과는 먼저 닫기 규칙으로 닫는다.
+    fn send_save(
+        &mut self,
+        tab: TabKey,
+        (key, generation): (LiveKey, u64),
+        shown: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.workspace.read(cx).connection_of(tab) == Some(key)
+            && self
+                .live(key)
+                .is_some_and(|live| live.generation == generation);
+        let Some(results) = self.results_of(tab, cx).filter(|_| same) else {
+            return;
+        };
+        let plan = match self.save_check(tab, cx) {
+            Ok((_, plan)) if plan.statements == shown => plan,
+            Ok(_) => {
+                results.update(cx, |results, cx| results.set_notice(EDIT_CHANGED_TEXT, cx));
+                return;
+            }
+            Err(text) => {
+                results.update(cx, |results, cx| results.set_notice(text, cx));
+                return;
+            }
+        };
+        let Some(handle) = self
+            .live(key)
+            .and_then(|live| live.session.as_ref())
+            .map(Session::handle)
+        else {
+            return;
+        };
+        self.close_results_elsewhere(key, tab, cx);
+        results.update(cx, ResultPanel::close_open);
+        self.runs += 1;
+        let run = RunId(self.runs);
+        let first = plan.statements.first().cloned().unwrap_or_default();
+        if let Some(live) = self.live_mut(key) {
+            live.saving = Some(SaveCommand { run, tab, first });
+        }
+        if let Some(info) = self.history_info(key, run) {
+            let ended = self
+                .history
+                .start_save(key, info, &plan.statements, now_ms());
+            self.record_history(ended);
+        }
+        results.update(cx, |results, cx| {
+            results.begin_save(run, handle.clone(), cx);
+        });
+        handle.save(run, plan.statements);
+        cx.notify();
+    }
+
     /// 커밋·롤백이나 커밋 방식 바꾸기의 답이 왔다. 기다리던 명령이면 그 탭의 알림 줄에 `text`를 보인다(#63).
     fn answer_transaction_command(
         &mut self,
@@ -2388,8 +2700,10 @@ impl MainView {
         else {
             return None;
         };
-        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령의 답을 기다리면 누를 수 없다.
+        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령이나 셀 편집 저장(#71)의 답을 기다리면 누를
+        // 수 없다.
         let working = live.transaction_command.is_some()
+            || live.saving.is_some()
             || self
                 .results_on(key, cx)
                 .iter()
@@ -2554,6 +2868,7 @@ impl MainView {
         live.session = None;
         live.catalog = None;
         live.transaction_command = None;
+        live.saving = None;
         self.workspace
             .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
@@ -2577,10 +2892,15 @@ impl MainView {
 
     /// `key` 연결을 끊고 목록에서 뺀다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없어진다. 그 연결을 기다리던
     /// 연결 요청(비밀값 읽기, 호스트 키 저장)도 버린다. 다른 연결의 요청은 그대로다(18-13).
+    ///
+    /// 그 연결을 쓰던 탭의 저장하지 않은 셀 편집은 버린다(끊기·삭제 확인에서 받아들였다, #71).
     fn remove_live(&mut self, key: LiveKey, cx: &mut Context<Self>) {
         self.pending.remove(&key);
         if self.live(key).is_none() {
             return;
+        }
+        for results in self.results_on(key, cx) {
+            results.update(cx, ResultPanel::discard_edits);
         }
         self.drop_session(key, cx);
         self.lives.retain(|live| live.key != key);
@@ -3308,6 +3628,9 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod commit;
+    mod edit;
+    mod edit_panel;
+    mod edit_save;
     mod export;
     mod file;
     mod filter;

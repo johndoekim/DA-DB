@@ -39,6 +39,10 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `Select`의 펼친 목록 항목은 헤드리스 테스트의 id로도, UI Automation의 이름으로도 찾을 수 없다. 테스트는 선택 상자에 `set_selected_index`를 부르고 `SelectEvent::Confirm(Some(값))`을 `emit`해, 화면이 받는 구독을 그대로 지나게 한다(`ConnectionForm::set_driver`). 실제 앱에서는 선택 상자를 눌러 연 뒤 키보드(아래, Enter)로 고른다.
 - **찾기가 되는 `Select`는 고른 값으로 읽는다**(#67): `SelectState`의 `selected_index`는 목록 상태의 번호라 찾기로 줄어든 목록을 따라갈 수 있다. 항목은 값 타입을 가진 `SelectItem`(`type Value`, `title()`, `value()`)으로 만들고 `selected_value()`·`set_selected_value(&값, window, cx)`를 쓴다(`result_filter.rs`의 `ColumnItem`, 이름이 같은 열을 결과 열 번호로 가린다).
 - **입력란의 Ctrl+F는 찾기다**(#67): GPUI Kit 입력란은 `Input` 문맥에 `ctrl-f`(찾기)를 묶는다. 바깥 뷰에 같은 키를 묶어도 입력란에 포커스가 있으면 입력란이 받는다. 결과 패널의 Ctrl+F(거르기)는 포커스가 패널 안에 있을 때만 듣는다. 화면 테스트는 표에 먼저 포커스를 준다.
+- **포커스가 있는 요소를 없앨 때는 포커스를 옮긴다**(#71): 값 패널의 `고치기` 단추를 누르면 단추에 포커스가 간다. 그 단추가 다음 그리기에서 사라지자(판별 뒤 `적용`·`되돌리기`로 바뀜) 실제 앱의 UI Automation 트리에서 패널 아래 요소가 모두 빠졌다(`셀 값`을 찾지 못함). 헤드리스 테스트의 찾기는 그대로 찾아 이것을 잡지 못한다.
+  - 고침: 판별하는 동안 단추를 남기고, 고칠 수 있게 되면 에디터에 포커스를 준다(`ValuePanel`의 `AfterFill::FocusEditor`). 헤드리스 테스트는 포커스가 옮겨졌는지(`FocusHandle::is_focused`)로 본다.
+  - 툴팁이 있는 단추인지에 따라 다른 셀로 옮긴 뒤 요소가 되살아나는지가 달랐다. `gpui-fast`의 접근성 트리 재사용 때문으로 보이나 원인은 확인하지 못했다.
+  - 누르면 그 단추가 사라지는 화면은 화면 찍기(`capture_app.ps1`이 남기는 `elements.txt`)로 요소가 남는지 본다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
 - **`DataTable`의 정렬·열 옮기기·셀 선택**(#23, `result_panel.rs`)
   - 정렬 아이콘은 내림차순 → 오름차순 → 원래 순서로 돈다. delegate의 `perform_sort`가 불린다. 오래 걸리는 정렬은 백그라운드 실행기에서 하고 번호로 늦은 결과를 버린다.
