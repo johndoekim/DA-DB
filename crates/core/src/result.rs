@@ -279,6 +279,12 @@ impl ResultRows {
         &self.columns
     }
 
+    /// 열 정보를 나눠 갖는다(복사하지 않는다). 다른 작업에 열 정보를 넘길 때 쓴다.
+    #[must_use]
+    pub fn shared_columns(&self) -> &Arc<[ColumnInfo]> {
+        &self.columns
+    }
+
     /// 지금까지 받은 행 수.
     #[must_use]
     pub const fn row_count(&self) -> usize {

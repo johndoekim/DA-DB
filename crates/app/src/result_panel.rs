@@ -36,6 +36,7 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::cell_edit::{EditBuffer, EditColumns};
 use crate::cell_range::{RangeSelection, RangeStep};
 use crate::export::{
     self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
@@ -64,6 +65,10 @@ use crate::value_panel::{
     CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
     VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
 };
+
+mod edit;
+
+pub use edit::{EditAccess, EditTargetNeeded};
 
 gpui_kit::actions!(
     result_panel,
@@ -104,6 +109,22 @@ gpui_kit::actions!(
         ExtendToFirstRow,
         /// 범위를 같은 열의 마지막 행까지 넓힌다. 표 끝이 보이므로 더 받을 행이 있으면 받는다.
         ExtendToLastRow,
+        /// 고른 셀을 칸 안 입력란으로 고친다(F2, #71).
+        EditCell,
+        /// 고른 셀을 NULL로 바꾼다.
+        SetCellNull,
+        /// 고른 셀의 변경을 되돌린다.
+        RevertCell,
+        /// 고른 행(범위가 걸친 행)에 지울 표시를 한다. 모두 지울 행이면 푼다(Delete).
+        MarkRowsDeleted,
+        /// 저장하지 않은 변경을 모두 되돌린다.
+        RevertEdits,
+        /// 칸 안 입력란을 적용하지 않고 닫는다(Esc).
+        CancelCellEdit,
+        /// 칸 안 입력란을 적용하고 한 행 위 셀을 고른다(↑).
+        ApplyCellEditUp,
+        /// 칸 안 입력란을 적용하고 한 행 아래 셀을 고른다(↓).
+        ApplyCellEditDown,
     ]
 );
 
@@ -183,6 +204,8 @@ pub struct ResultTableDelegate {
     share: Option<BudgetShare>,
     /// 붙잡은 셀과 고른 범위(#82). 보이는 번호라 보이는 순서가 바뀌면 푼다.
     range: RangeSelection,
+    /// 셀 편집(#71). 지금 결과의 표만 쓴다.
+    edit: edit::EditState,
 }
 
 impl ResultTableDelegate {
@@ -211,6 +234,7 @@ impl ResultTableDelegate {
             rows_to_file: false,
             share: None,
             range: RangeSelection::default(),
+            edit: edit::EditState::default(),
         }
     }
 
@@ -455,7 +479,7 @@ impl ResultTableDelegate {
                 self.block_copy(range.rows(), range.cols(), headers, BlockKind::Range)
             }
             TableSelection::Cell(row, col) => {
-                let value = self.value_at(row, col)?;
+                let value = self.shown_at(row, col)?;
                 if headers {
                     out.push_str(&self.column_info(col)?.name);
                     out.push('\n');
@@ -472,7 +496,7 @@ impl ResultTableDelegate {
                     if col > 0 {
                         out.push(table.separator());
                     }
-                    write_field(&mut out, self.value_at(row, col)?, table, zone);
+                    write_field(&mut out, self.shown_at(row, col)?, table, zone);
                 }
                 Some(CopyWork::Ready(out, Copied::Row))
             }
@@ -512,6 +536,7 @@ impl ResultTableDelegate {
             cols: result_cols,
             names,
             kind,
+            edits: self.edit_overlay(),
         }))
     }
 
@@ -661,7 +686,7 @@ impl ResultTableDelegate {
     /// 보이는 `row`행 `col`열 셀에 보여 줄 문자열. 범위 밖이면 `None`.
     #[cfg(test)]
     pub fn display_cell(&self, row: usize, col: usize) -> Option<String> {
-        self.value_at(row, col)
+        self.shown_at(row, col)
             .map(|value| value.display_text(self.char_limit(col), &self.zone))
     }
 }
@@ -731,6 +756,8 @@ struct BlockCopy {
     /// 머리글과 함께 복사하면 열 이름(보이는 순서).
     names: Option<Vec<Box<str>>>,
     kind: BlockKind,
+    /// 저장하지 않은 변경(#71). 보이는 값을 복사한다.
+    edits: Option<(EditBuffer, EditColumns)>,
 }
 
 impl BlockCopy {
@@ -759,7 +786,11 @@ impl BlockCopy {
                 if ix > 0 {
                     out.push(table.separator());
                 }
-                if let Some(value) = received_row.and_then(|row| self.rows.cell(row, col)) {
+                let value = received_row.and_then(|row| {
+                    edit::overlaid(self.edits.as_ref(), row, col)
+                        .or_else(|| self.rows.cell(row, col))
+                });
+                if let Some(value) = value {
                     write_field(&mut out, value, table, &zone);
                 }
             }
@@ -879,14 +910,20 @@ impl TableDelegate for ResultTableDelegate {
         self.reorder_column(col_ix, to_ix);
     }
 
-    /// 행에 말줄임 글자 스타일을 준다. 셀은 이 스타일을 물려받으므로 셀마다 감싸는 요소를 만들지 않는다.
+    /// 행에 말줄임 글자 스타일을 준다. 셀은 이 스타일을 물려받으므로 셀마다 감싸는 요소를 만들지 않는다. 지울 행(#71)은
+    /// 칠하고 글자에 줄을 긋는다.
     fn render_tr(
         &mut self,
         row_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div().id(("row", row_ix)).text_ellipsis()
+        div()
+            .id(("row", row_ix))
+            .text_ellipsis()
+            .when(self.is_marked_deleted(row_ix), |row| {
+                row.line_through().bg(edit::deleted_tint(cx))
+            })
     }
 
     fn render_td(
@@ -896,9 +933,13 @@ impl TableDelegate for ResultTableDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        // 셀은 한 번만 찾는다(정렬·열 순서를 거친다).
+        // 편집 중인 칸(#71)은 입력란을 그린다. 편집기가 없으면 비교 하나다.
+        if let Some(editor) = self.render_editor(row_ix, col_ix) {
+            return editor;
+        }
+        // 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
         let max_chars = self.char_limit(col_ix);
-        let value = self.value_at(row_ix, col_ix);
+        let value = self.shown_at(row_ix, col_ix);
         let is_null = matches!(value, Some(Value::Null));
         let text = value.map_or_else(String::new, |value| {
             value.display_text(max_chars, &self.zone)
@@ -913,15 +954,22 @@ impl TableDelegate for ResultTableDelegate {
         } else {
             text.into_any_element()
         };
-        // 고른 범위의 셀은 칸을 채우는 덮개를 얹는다(셀 컨테이너가 `relative`다). 범위가 없으면 비교 하나다.
-        if self
+        // 고른 범위의 셀과 바꾼 칸(#71)은 칸을 채우는 덮개를 얹는다(셀 컨테이너가 `relative`다). 범위도 변경도
+        // 없으면 비교 둘이다.
+        let shaded = self
             .range
             .range()
-            .is_some_and(|range| range.shades((row_ix, col_ix)))
-        {
+            .is_some_and(|range| range.shades((row_ix, col_ix)));
+        let edited = self.is_edited(row_ix, col_ix);
+        if shaded || edited {
             div()
                 .child(cell)
-                .child(div().absolute().inset_0().bg(cx.theme().table_active))
+                .when(edited, |this| {
+                    this.child(div().absolute().inset_0().bg(edit::edited_tint(cx)))
+                })
+                .when(shaded, |this| {
+                    this.child(div().absolute().inset_0().bg(cx.theme().table_active))
+                })
                 .into_any_element()
         } else {
             cell
@@ -951,7 +999,7 @@ impl TableDelegate for ResultTableDelegate {
     /// 화면 낭독기가 읽을 셀 글자. 화면에 그린 글자와 같다(NULL은 "NULL"). GPUI Kit은 보조 기술이 연결되어
     /// 있을 때만 부르므로 평소 스크롤 비용은 늘지 않는다.
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        self.value_at(row_ix, col_ix).map(|value| {
+        self.shown_at(row_ix, col_ix).map(|value| {
             value
                 .display_text(self.char_limit(col_ix), &self.zone)
                 .into()
@@ -1332,6 +1380,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", ExtendRight, Some(KEY_CONTEXT)),
         KeyBinding::new(EXTEND_FIRST_KEY, ExtendToFirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
+        KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
+        // 칸 안 입력란은 Esc·위·아래를 자기 동작(되돌리기 없음, 한 줄이라 움직이지 않음)으로 쓴다. 같은 깊이의 묶음은
+        // 나중에 묶은 것이 먼저라 입력란보다 먼저 받는다.
+        KeyBinding::new("escape", CancelCellEdit, Some(edit::EDITOR_KEYS)),
+        KeyBinding::new("up", ApplyCellEditUp, Some(edit::EDITOR_KEYS)),
+        KeyBinding::new("down", ApplyCellEditDown, Some(edit::EDITOR_KEYS)),
     ]);
 }
 
@@ -1340,6 +1395,8 @@ impl EventEmitter<RunRequested> for ResultPanel {}
 impl EventEmitter<ServerSortRequested> for ResultPanel {}
 
 impl EventEmitter<RerunExportRequested> for ResultPanel {}
+
+impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 
 /// 서버에서 정렬해 받은 결과의 탭 안내(#82).
 fn server_sorted_text(column: &str, direction: SortDirection) -> String {
@@ -1387,6 +1444,10 @@ fn new_table(
                     table.delegate_mut().range.select((row, col), shift);
                     cx.notify();
                 });
+                panel.cell_selected(table.entity_id(), (row, col), window, cx);
+            }
+            TableEvent::DoubleClickedCell(row, col) => {
+                panel.double_clicked(table.entity_id(), (row, col), window, cx);
             }
             TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => {
                 table.update(cx, |table, cx| {
@@ -1531,13 +1592,15 @@ impl ResultPanel {
             };
             (cell_null, !delegate.filters().is_empty())
         };
+        let edit = self.edit_menu(cx);
         let (same, except) = if cell_null == Some(true) {
             ("NULL만", "NULL 빼고")
         } else {
             ("이 값으로 거르기", "이 값 빼고")
         };
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            menu.action_context(focus)
+            let menu = menu
+                .action_context(focus)
                 .menu("복사", Box::new(CopySelection))
                 .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
                 .when(can_export, |menu| {
@@ -1550,7 +1613,8 @@ impl ResultPanel {
                 })
                 .when(filtered, |menu| {
                     menu.menu("거르기 풀기", Box::new(ClearFilters))
-                })
+                });
+            edit.add_to(menu)
         });
         menu.read(cx).focus_handle(cx).focus(window, cx);
         let dismiss = cx.subscribe_in(&menu, window, |panel, _, _: &DismissEvent, _, cx| {
@@ -2238,6 +2302,7 @@ impl ResultPanel {
                 })
             }
         };
+        self.reset_edit(cx);
         self.labels = statements
             .iter()
             .enumerate()
@@ -2330,6 +2395,7 @@ impl ResultPanel {
             self.live.read(cx).delegate().stop_active_run();
         }
         self.forget_previous(cx);
+        self.reset_edit(cx);
         self.labels.clear();
         self.ticker = None;
         self.live.update(cx, |table, cx| {
@@ -3415,6 +3481,24 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         .on_action(cx.listener(|this, _: &ExtendToLastRow, _, cx| {
             this.extend_range(RangeStep::LastRow, cx);
         }))
+        .on_action(cx.listener(|this, _: &EditCell, window, cx| this.edit_selected(window, cx)))
+        .on_action(cx.listener(|this, _: &SetCellNull, window, cx| {
+            this.null_selected(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &RevertCell, _, cx| this.revert_selected(cx)))
+        .on_action(cx.listener(|this, _: &MarkRowsDeleted, window, cx| {
+            this.delete_selected(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &RevertEdits, window, cx| this.revert_edits(window, cx)))
+        .on_action(cx.listener(|this, _: &CancelCellEdit, window, cx| {
+            this.cancel_editor(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ApplyCellEditUp, window, cx| {
+            this.apply_and_step(false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ApplyCellEditDown, window, cx| {
+            this.apply_and_step(true, window, cx);
+        }))
 }
 
 impl Render for ResultPanel {
@@ -3469,6 +3553,7 @@ impl Render for ResultPanel {
                                 .text_color(cx.theme().muted_foreground),
                         )
                     })
+                    .children(self.edit_bar(cx))
                     .when(can_filter, |this| {
                         this.child(
                             Button::new("filter-open")

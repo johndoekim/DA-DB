@@ -1,0 +1,1035 @@
+//! 셀 편집 2(#71): 결과 표에서 값을 고치고 행에 지울 표시를 한다.
+//!
+//! 고칠 수 있는지는 처음 고칠 때 그 연결의 트리 연결로 한 번 판별한다(`LoadTarget::EditTarget`). 결과 패널은 자기
+//! 연결을 모르므로 [`EditTargetNeeded`]를 내고, 화면(`MainView`)이 [`EditAccess`]로 답한다. 변경은
+//! [`EditBuffer`]에 쌓아 표에 덮어 그린다. 받은 행은 그대로다(수행계획서 3.2).
+//!
+//! 지금 결과(마지막 문장의 결과 표)만 고친다. 고정 탭과 앞 문장 탭은 고치지 않는다.
+
+use std::sync::Arc;
+
+use dadb_core::{ColumnKind, EditTarget, SqlDialect, Value, edit_kind, edit_text, edit_value};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::table::TableSelection;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, EntityId, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    Styled as _, Subscription, WeakEntity, Window, div,
+};
+
+use super::{
+    EditCell, MarkRowsDeleted, ResultPanel, ResultTableDelegate, RevertCell, SetCellNull, ShownTab,
+};
+use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
+use crate::catalog_session::{LoadId, LoadTarget, Loaded};
+use crate::cell_edit::{EDITOR_LABEL, EditBuffer, EditColumns};
+use crate::query_state::{
+    EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_LAST_RESULT_TEXT,
+    EDIT_LIMIT_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, edit_count_text,
+    edit_target_failed_text, query_error_text,
+};
+
+/// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
+pub(super) const EDITOR_CONTEXT: &str = "CellEditor";
+/// 칸 안 입력란에서만 쓰는 단축키의 문맥.
+pub(super) const EDITOR_KEYS: &str = "CellEditor > Input";
+
+/// 결과 패널이 고칠 대상을 물어 달라고 한다. 화면이 [`ResultPanel::edit_target_access`]로 답한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditTargetNeeded;
+
+/// 고칠 대상을 물을 곳. 결과 패널은 자기 연결을 모르므로 화면이 정해 준다.
+pub enum EditAccess {
+    /// 그 연결의 트리 연결.
+    Catalog(Entity<CatalogModel>),
+    /// 고칠 수 없다(읽기 전용, 연결 없음 등). 화면에 보일 까닭이다.
+    Refused(&'static str),
+}
+
+/// 고칠 대상을 알고 나서 할 일. 칸은 받은 행·결과 열이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EditIntent {
+    Open((usize, usize)),
+    Null((usize, usize)),
+    /// 받은 행들에 지울 표시를 한다. 모두 이미 표시했으면 푼다.
+    Delete(Vec<usize>),
+}
+
+/// 지금 결과를 고칠 수 있는지.
+#[derive(Default)]
+enum TargetState {
+    /// 아직 묻지 않았다. 묻다가 실패한 뒤에도 여기로 돌아와 다음에 다시 묻는다.
+    #[default]
+    Unknown,
+    /// 화면에 물을 곳을 묻는 중이다.
+    Asking(EditIntent),
+    /// 트리 연결에 물었다. 모델이 사라지거나 트리 연결을 잃으면 까닭을 보이고 [`Self::Unknown`]으로 돌아간다.
+    Loading {
+        id: LoadId,
+        model: WeakEntity<CatalogModel>,
+        then: EditIntent,
+        _watch: [Subscription; 3],
+    },
+    Ready {
+        #[expect(dead_code, reason = "저장할 문장을 만들 때(#71 4단계) 쓴다")]
+        target: EditTarget,
+        columns: EditColumns,
+        dialect: SqlDialect,
+    },
+    /// 이 결과는 고칠 수 없다. 화면에 보일 까닭이다.
+    NotEditable(SharedString),
+}
+
+/// 칸 안 입력란.
+pub(super) struct CellEditor {
+    /// 받은 행, 결과 열.
+    cell: (usize, usize),
+    input: Entity<InputState>,
+    /// 연 때의 글. 그대로 두고 적용하면 변경이 아니다.
+    original: SharedString,
+    /// 글을 읽을 값 종류([`edit_kind`]).
+    kind: ColumnKind,
+    /// 적용하지 못한 까닭을 알림 줄에 보였다. 닫히면 지운다.
+    failed: bool,
+    _events: Subscription,
+}
+
+/// 지금 결과의 편집 상태. 결과가 바뀌면(`set_rows`) 처음으로 돌아간다.
+#[derive(Default)]
+pub(super) struct EditState {
+    target: TargetState,
+    buffer: EditBuffer,
+    editor: Option<CellEditor>,
+}
+
+/// 편집기를 닫은 뒤 포커스를 어디에 둘지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterClose {
+    /// 표에 준다(Enter, Esc, 위·아래). 입력란이 사라지면 창의 포커스가 비어 SQL 에디터로 가기 때문이다.
+    FocusTable,
+    /// 그대로 둔다(포커스가 이미 다른 곳으로 갔다).
+    Keep,
+}
+
+/// 우클릭 메뉴의 셀 편집 항목.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellItems {
+    /// 셀을 고르지 않았다.
+    Hidden,
+    /// `고치기`, `NULL로 바꾸기`.
+    Unchanged,
+    /// 바꾼 셀이라 `이 셀 되돌리기`도 있다.
+    Edited,
+}
+
+/// 우클릭 메뉴의 지울 표시 항목.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowItems {
+    /// 고른 행이 없다.
+    Hidden,
+    /// `행 지우기`.
+    Mark,
+    /// 고른 행이 모두 지울 행이라 `지우기 취소`.
+    Unmark,
+}
+
+/// 우클릭 메뉴의 편집 항목. 지금 결과가 보일 때만 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditMenu {
+    cell: CellItems,
+    rows: RowItems,
+}
+
+impl EditMenu {
+    const NONE: Self = Self {
+        cell: CellItems::Hidden,
+        rows: RowItems::Hidden,
+    };
+
+    /// 메뉴 끝에 편집 항목을 더한다.
+    pub(super) fn add_to(self, menu: PopupMenu) -> PopupMenu {
+        let (cell, rows) = (
+            self.cell != CellItems::Hidden,
+            self.rows != RowItems::Hidden,
+        );
+        menu.when(cell || rows, PopupMenu::separator)
+            .when(cell, |menu| {
+                menu.menu("고치기", Box::new(EditCell))
+                    .menu("NULL로 바꾸기", Box::new(SetCellNull))
+            })
+            .when(self.cell == CellItems::Edited, |menu| {
+                menu.menu("이 셀 되돌리기", Box::new(RevertCell))
+            })
+            .when(rows, |menu| {
+                let label = if self.rows == RowItems::Unmark {
+                    "지우기 취소"
+                } else {
+                    "행 지우기"
+                };
+                menu.menu(label, Box::new(MarkRowsDeleted))
+            })
+    }
+}
+
+impl EditState {
+    fn columns(&self) -> Option<&EditColumns> {
+        match &self.target {
+            TargetState::Ready { columns, .. } => Some(columns),
+            TargetState::Unknown
+            | TargetState::Asking(_)
+            | TargetState::Loading { .. }
+            | TargetState::NotEditable(_) => None,
+        }
+    }
+
+    /// 받은 `row`행 결과 `col`열의 고친 값.
+    fn edited(&self, row: usize, col: usize) -> Option<&Value> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        self.buffer.cell(row, col, self.columns()?)
+    }
+}
+
+impl ResultTableDelegate {
+    /// 보이는 `row`행 `col`열에 보일 값: 고친 값이 있으면 그것, 아니면 받은 값.
+    pub(super) fn shown_at(&self, row: usize, col: usize) -> Option<&Value> {
+        let (row, col) = (self.received_row(row)?, *self.col_order.get(col)?);
+        self.edit
+            .edited(row, col)
+            .or_else(|| self.rows.cell(row, col))
+    }
+
+    /// 보이는 `row`행 `col`열을 고쳤는지.
+    pub(super) fn is_edited(&self, row: usize, col: usize) -> bool {
+        !self.edit.buffer.is_empty()
+            && self
+                .cell_key(row, col)
+                .is_some_and(|(row, col)| self.edit.edited(row, col).is_some())
+    }
+
+    /// 보이는 `row`행이 지울 행인지.
+    pub(super) fn is_marked_deleted(&self, row: usize) -> bool {
+        !self.edit.buffer.is_empty()
+            && self
+                .received_row(row)
+                .is_some_and(|row| self.edit.buffer.is_deleted(row))
+    }
+
+    /// 보이는 `row`행 `col`열에 열린 편집기를 그린다. 그 칸이 아니면 `None`.
+    pub(super) fn render_editor(&self, row: usize, col: usize) -> Option<AnyElement> {
+        let editor = self.edit.editor.as_ref()?;
+        if self.cell_key(row, col) != Some(editor.cell) {
+            return None;
+        }
+        // 입력란 안의 오른쪽 누름이 칸(GPUI Kit)에 닿으면 표 메뉴가 열려 포커스를 가져가고 편집기가 닫힌다.
+        // 누름을 여기서 멈춘다. 왼쪽 누름은 같은 칸을 다시 고를 뿐이라(행 머리가 있어 행으로 넓히지 않는다) 둔다.
+        Some(
+            div()
+                .key_context(EDITOR_CONTEXT)
+                .size_full()
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(&editor.input).xsmall().aria_label(EDITOR_LABEL))
+                .into_any_element(),
+        )
+    }
+
+    /// 열·범위 복사가 덮어 쓸 변경. 변경이 없으면 `None`(복사하지 않는다).
+    pub(super) fn edit_overlay(&self) -> Option<(EditBuffer, EditColumns)> {
+        if self.edit.buffer.is_empty() {
+            return None;
+        }
+        Some((self.edit.buffer.clone(), self.edit.columns()?.clone()))
+    }
+
+    /// 지금 결과의 편집을 처음으로 돌린다. 판별 중이었으면 그 요청을 돌려준다(거둘 수 있게).
+    pub(super) fn take_edit(&mut self) -> Option<(LoadId, WeakEntity<CatalogModel>)> {
+        match std::mem::take(&mut self.edit).target {
+            TargetState::Loading { id, model, .. } => Some((id, model)),
+            TargetState::Unknown
+            | TargetState::Asking(_)
+            | TargetState::Ready { .. }
+            | TargetState::NotEditable(_) => None,
+        }
+    }
+
+    /// 보이는 고른 것의 받은 행들: 범위가 있으면 그 행들, 셀이나 행을 골랐으면 그 행. 열을 골랐으면 없다.
+    fn selected_rows(&self, selection: TableSelection) -> Vec<usize> {
+        match selection {
+            TableSelection::Cell(..) if let Some(range) = self.range.range() => range
+                .rows()
+                .filter_map(|row| self.received_row(row))
+                .collect(),
+            TableSelection::Cell(row, _) | TableSelection::Row(row) => {
+                self.received_row(row).into_iter().collect()
+            }
+            TableSelection::Column(_) | TableSelection::None => Vec::new(),
+        }
+    }
+}
+
+/// 받은 행에 `edits`를 덮은 값(열·범위 복사).
+pub(super) fn overlaid(
+    edits: Option<&(EditBuffer, EditColumns)>,
+    row: usize,
+    col: usize,
+) -> Option<&Value> {
+    let (buffer, columns) = edits?;
+    buffer.cell(row, col, columns)
+}
+
+impl ResultPanel {
+    /// 보이는 탭이 지금 결과인지. 아니면 알림을 남긴다.
+    fn editing_live(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.shown == ShownTab::Live {
+            return true;
+        }
+        self.set_notice(EDIT_LAST_RESULT_TEXT, cx);
+        false
+    }
+
+    /// 표의 칸을 두 번 눌렀다. 지금 결과의 표면 그 칸을 고치기 시작한다.
+    pub(super) fn double_clicked(
+        &mut self,
+        table: EntityId,
+        (row, col): (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if table != self.live.entity_id() {
+            self.set_notice(EDIT_LAST_RESULT_TEXT, cx);
+            return;
+        }
+        let Some(cell) = self.live.read(cx).delegate().cell_key(row, col) else {
+            return;
+        };
+        self.begin_edit(EditIntent::Open(cell), window, cx);
+    }
+
+    /// 표에서 셀을 골랐다. 편집 중인 다른 칸이 있으면 적용한다.
+    pub(super) fn cell_selected(
+        &mut self,
+        table: EntityId,
+        (row, col): (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if table != self.live.entity_id() {
+            return;
+        }
+        let other = {
+            let delegate = self.live.read(cx).delegate();
+            delegate
+                .edit
+                .editor
+                .as_ref()
+                .is_some_and(|editor| delegate.cell_key(row, col) != Some(editor.cell))
+        };
+        if other {
+            self.apply_editor(AfterClose::FocusTable, window, cx);
+        }
+    }
+
+    /// 고른 셀을 고친다(F2, 메뉴 `고치기`).
+    pub(super) fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.selected_cell(cx) {
+            self.begin_edit(EditIntent::Open(cell), window, cx);
+        }
+    }
+
+    /// 고른 셀을 NULL로 바꾼다(메뉴).
+    pub(super) fn null_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.selected_cell(cx) {
+            self.begin_edit(EditIntent::Null(cell), window, cx);
+        }
+    }
+
+    /// 고른 행(범위가 걸친 행)에 지울 표시를 하거나, 모두 지울 행이면 푼다(Delete, 메뉴).
+    pub(super) fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_live(cx) {
+            return;
+        }
+        let table = self.live.read(cx);
+        let rows = table.delegate().selected_rows(table.selection());
+        if !rows.is_empty() {
+            self.begin_edit(EditIntent::Delete(rows), window, cx);
+        }
+    }
+
+    /// 고른 셀의 변경을 되돌린다(메뉴).
+    pub(super) fn revert_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.selected_cell(cx) else {
+            return;
+        };
+        self.live.update(cx, |table, cx| {
+            let edit = &mut table.delegate_mut().edit;
+            if let TargetState::Ready { columns, .. } = &edit.target {
+                edit.buffer.revert_cell(row, col, columns);
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    /// 변경을 모두 되돌린다(변경 줄의 `되돌리기`).
+    pub(super) fn revert_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_editor = self.close_editor(AfterClose::Keep, window, cx);
+        self.live.update(cx, |table, cx| {
+            table.delegate_mut().edit.buffer.clear();
+            cx.notify();
+        });
+        if had_editor {
+            self.focus_live(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 고른 셀의 받은 행·결과 열. 지금 결과가 아니면 알림을 남기고 `None`.
+    fn selected_cell(&mut self, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        if !self.editing_live(cx) {
+            return None;
+        }
+        let table = self.live.read(cx);
+        match table.selection() {
+            TableSelection::Cell(row, col) => table.delegate().cell_key(row, col),
+            TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => None,
+        }
+    }
+
+    /// 고칠 대상을 알면 `intent`를 하고, 모르면 묻는다.
+    fn begin_edit(&mut self, intent: EditIntent, window: &mut Window, cx: &mut Context<Self>) {
+        let mut ask = false;
+        let mut notice = None;
+        self.live.update(cx, |table, _| {
+            let target = &mut table.delegate_mut().edit.target;
+            match target {
+                TargetState::Ready { .. } => {}
+                TargetState::NotEditable(text) => notice = Some(text.clone()),
+                TargetState::Unknown => {
+                    *target = TargetState::Asking(intent.clone());
+                    ask = true;
+                }
+                TargetState::Asking(then) | TargetState::Loading { then, .. } => {
+                    *then = intent.clone();
+                }
+            }
+        });
+        if let Some(text) = notice {
+            self.set_notice(text, cx);
+        } else if ask {
+            self.set_notice(EDIT_CHECKING_TEXT, cx);
+            cx.emit(EditTargetNeeded);
+        } else if self.edit_ready(cx) {
+            self.perform(intent, window, cx);
+        }
+    }
+
+    fn edit_ready(&self, cx: &App) -> bool {
+        matches!(
+            self.live.read(cx).delegate().edit.target,
+            TargetState::Ready { .. }
+        )
+    }
+
+    /// 화면이 고칠 대상을 물을 곳을 알려 왔다([`EditTargetNeeded`]의 답). 그새 결과가 바뀌었으면 버린다.
+    pub fn edit_target_access(
+        &mut self,
+        access: EditAccess,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asking = self.live.update(cx, |table, _| {
+            let target = &mut table.delegate_mut().edit.target;
+            match std::mem::take(target) {
+                TargetState::Asking(then) => Some(then),
+                other => {
+                    *target = other;
+                    None
+                }
+            }
+        });
+        let Some(then) = asking else {
+            return;
+        };
+        let model = match access {
+            EditAccess::Refused(text) => {
+                self.set_notice(text, cx);
+                return;
+            }
+            EditAccess::Catalog(model) => model,
+        };
+        let Some(statement) = self.sort_base.as_ref().map(|base| base.statement.as_str()) else {
+            self.set_notice(edit_target_failed_text("결과를 낸 문장이 없다"), cx);
+            return;
+        };
+        let load = LoadTarget::EditTarget {
+            statement: statement.into(),
+            columns: Arc::clone(self.live.read(cx).delegate().rows.shared_columns()),
+            dialect: model.read(cx).dialect(),
+        };
+        let Some(id) = model.update(cx, |model, cx| model.inspect(load, cx)) else {
+            let text = catalog_failure(model.read(cx).status()).map_or_else(
+                || EDIT_CATALOG_CLOSED_TEXT.to_owned(),
+                edit_target_failed_text,
+            );
+            self.set_notice(text, cx);
+            return;
+        };
+        let watch = [
+            cx.subscribe_in(
+                &model,
+                window,
+                |panel, model, event: &Inspected, window, cx| {
+                    panel.edit_target_arrived(model, event.0, window, cx);
+                },
+            ),
+            cx.observe(&model, |panel, model, cx| {
+                if let Some(message) = catalog_failure(model.read(cx).status()) {
+                    let text = edit_target_failed_text(message);
+                    panel.edit_target_failed(text, cx);
+                }
+            }),
+            // 연결을 끊거나 지우면 모델이 사라진다. 기다리던 답은 오지 않는다.
+            cx.observe_release(&model, |panel, _, cx| {
+                panel.edit_target_failed(EDIT_CATALOG_CLOSED_TEXT, cx);
+            }),
+        ];
+        let model = model.downgrade();
+        self.live.update(cx, |table, _| {
+            table.delegate_mut().edit.target = TargetState::Loading {
+                id,
+                model,
+                then,
+                _watch: watch,
+            };
+        });
+    }
+
+    /// 트리 연결의 답이 왔다.
+    fn edit_target_arrived(
+        &mut self,
+        model: &Entity<CatalogModel>,
+        id: LoadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = matches!(
+            self.live.read(cx).delegate().edit.target,
+            TargetState::Loading { id: waiting, .. } if waiting == id
+        );
+        if !waiting {
+            return;
+        }
+        let Some(result) = model.update(cx, |model, _| model.take_inspected(id)) else {
+            return;
+        };
+        let dialect = model.read(cx).dialect();
+        let then = self.live.update(cx, |table, _| {
+            match std::mem::take(&mut table.delegate_mut().edit.target) {
+                TargetState::Loading { then, .. } => Some(then),
+                TargetState::Unknown
+                | TargetState::Asking(_)
+                | TargetState::Ready { .. }
+                | TargetState::NotEditable(_) => None,
+            }
+        });
+        let Some(then) = then else {
+            return;
+        };
+        match result {
+            Ok(Loaded::EditTarget(Ok(target))) => {
+                let columns = EditColumns::new(&target, dialect);
+                self.live.update(cx, |table, _| {
+                    table.delegate_mut().edit.target = TargetState::Ready {
+                        target,
+                        columns,
+                        dialect,
+                    };
+                });
+                if self.notice.as_deref() == Some(EDIT_CHECKING_TEXT) {
+                    self.notice = None;
+                }
+                self.perform(then, window, cx);
+            }
+            Ok(Loaded::EditTarget(Err(not))) => {
+                let text: SharedString = not.to_string().into();
+                self.live.update(cx, |table, _| {
+                    table.delegate_mut().edit.target = TargetState::NotEditable(text.clone());
+                });
+                self.set_notice(text, cx);
+            }
+            Ok(_) => self.set_notice(edit_target_failed_text("다른 답이 왔다"), cx),
+            Err(error) => self.set_notice(edit_target_failed_text(&query_error_text(&error)), cx),
+        }
+    }
+
+    /// 판별을 기다리던 중 트리 연결을 잃었다. 까닭을 보이고 다음에 다시 묻는다.
+    fn edit_target_failed(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let waiting = self.live.update(cx, |table, _| {
+            let target = &mut table.delegate_mut().edit.target;
+            match std::mem::take(target) {
+                TargetState::Loading { id, model, .. } => Some((id, model)),
+                other => {
+                    *target = other;
+                    None
+                }
+            }
+        });
+        let Some((id, model)) = waiting else {
+            return;
+        };
+        if let Some(model) = model.upgrade() {
+            model.update(cx, |model, _| model.withdraw_inspect(id));
+        }
+        self.set_notice(text, cx);
+    }
+
+    /// 지금 결과의 편집을 처음으로 돌린다(새 실행, 연결 바꿈). 판별 중이면 그 요청을 거둔다.
+    pub(super) fn reset_edit(&mut self, cx: &mut Context<Self>) {
+        let waiting = self
+            .live
+            .update(cx, |table, _| table.delegate_mut().take_edit());
+        if let Some((id, model)) = waiting
+            && let Some(model) = model.upgrade()
+        {
+            model.update(cx, |model, _| model.withdraw_inspect(id));
+        }
+    }
+
+    /// 고칠 대상을 아는 결과에 `intent`를 한다.
+    fn perform(&mut self, intent: EditIntent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            EditIntent::Open(cell) => self.open_editor(cell, window, cx),
+            EditIntent::Null(cell) => {
+                if self.close_editor_on(cell, window, cx) {
+                    self.set_cell(cell, Value::Null, cx);
+                }
+            }
+            EditIntent::Delete(rows) => self.mark_rows(&rows, window, cx),
+        }
+    }
+
+    /// `cell`에 편집기가 열려 있으면 닫는다. 다른 칸에 열려 있으면 적용한다. 적용하지 못하면 `false`.
+    fn close_editor_on(
+        &mut self,
+        cell: (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let open = self
+            .live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .map(|editor| editor.cell);
+        match open {
+            None => true,
+            Some(open) if open == cell => {
+                self.close_editor(AfterClose::FocusTable, window, cx);
+                true
+            }
+            Some(_) => self.apply_editor(AfterClose::FocusTable, window, cx),
+        }
+    }
+
+    /// `cell`의 값을 바꾼다. 고칠 수 없는 열, 지울 행, 건수 한도면 알림만 남긴다.
+    fn set_cell(&mut self, (row, col): (usize, usize), value: Value, cx: &mut Context<Self>) {
+        let refused = self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let refused = set_in(delegate, (row, col), value);
+            cx.notify();
+            refused
+        });
+        if let Some(text) = refused {
+            self.set_notice(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// 받은 행들에 지울 표시를 하거나(모두 지울 행이면) 푼다. 편집 중인 칸이 그 행에 있으면 편집을 그만둔다.
+    fn mark_rows(&mut self, rows: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        let editing_row = self
+            .live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .map(|editor| editor.cell.0);
+        if editing_row.is_some_and(|row| rows.contains(&row)) {
+            self.close_editor(AfterClose::FocusTable, window, cx);
+        }
+        let refused = self.live.update(cx, |table, cx| {
+            let buffer = &mut table.delegate_mut().edit.buffer;
+            if rows.iter().all(|&row| buffer.is_deleted(row)) {
+                buffer.unmark_deleted(rows.iter().copied());
+            } else if buffer.fits(rows.iter().copied()) {
+                buffer.mark_deleted(rows.iter().copied());
+            } else {
+                return true;
+            }
+            cx.notify();
+            false
+        });
+        if refused {
+            self.set_notice(EDIT_LIMIT_TEXT, cx);
+        }
+        cx.notify();
+    }
+
+    /// `cell`에 편집기를 연다. 다른 칸에 열려 있으면 먼저 적용한다.
+    fn open_editor(&mut self, cell: (usize, usize), window: &mut Window, cx: &mut Context<Self>) {
+        let open = self
+            .live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .map(|editor| (editor.cell, editor.input.clone()));
+        match open {
+            Some((open, input)) if open == cell => {
+                input.update(cx, |input, cx| input.focus(window, cx));
+                return;
+            }
+            Some(_) if !self.apply_editor(AfterClose::Keep, window, cx) => return,
+            Some(_) | None => {}
+        }
+        let opened = {
+            let delegate = self.live.read(cx).delegate();
+            editor_text(delegate, cell)
+        };
+        let (text, kind, is_null) = match opened {
+            Ok(opened) => opened,
+            Err(text) => {
+                self.set_notice(text, cx);
+                return;
+            }
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(if is_null { "NULL" } else { "" })
+                .default_value(text)
+        });
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |panel, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    panel.apply_editor(AfterClose::FocusTable, window, cx);
+                }
+                InputEvent::Blur => panel.editor_blurred(input, window, cx),
+                InputEvent::Change | InputEvent::Focus => {}
+            },
+        );
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let original = input.read(cx).value();
+        self.live.update(cx, |table, cx| {
+            table.delegate_mut().edit.editor = Some(CellEditor {
+                cell,
+                input,
+                original,
+                kind,
+                failed: false,
+                _events: events,
+            });
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 편집기의 글을 값으로 읽어 적용하고 닫는다. 연 때의 글 그대로면 변경 없이 닫는다. 읽지 못하면 편집기를 두고
+    /// 까닭을 알림 줄에 보인 뒤 `false`.
+    fn apply_editor(
+        &mut self,
+        after: AfterClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let refused = self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let Some(editor) = &delegate.edit.editor else {
+                return None;
+            };
+            let (cell, kind) = (editor.cell, editor.kind);
+            let text = editor.input.read(cx).value();
+            if text == editor.original {
+                return None;
+            }
+            let TargetState::Ready { dialect, .. } = &delegate.edit.target else {
+                return None;
+            };
+            let refused = match edit_value(&text, kind, *dialect) {
+                Ok(value) => set_in(delegate, cell, value),
+                Err(error) => Some(SharedString::from(error.to_string())),
+            };
+            if refused.is_some()
+                && let Some(editor) = &mut delegate.edit.editor
+            {
+                editor.failed = true;
+            }
+            cx.notify();
+            refused
+        });
+        if let Some(text) = refused {
+            self.set_notice(text, cx);
+            return false;
+        }
+        self.close_editor(after, window, cx);
+        true
+    }
+
+    /// 편집기를 적용하지 않고 닫는다. 열려 있었으면 `true`.
+    fn close_editor(
+        &mut self,
+        after: AfterClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let closed = self.live.update(cx, |table, cx| {
+            let editor = table.delegate_mut().edit.editor.take();
+            cx.notify();
+            editor
+        });
+        let Some(editor) = closed else {
+            return false;
+        };
+        if editor.failed {
+            self.notice = None;
+        }
+        if after == AfterClose::FocusTable {
+            self.focus_live(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// 편집기를 닫고 표에 포커스를 준다(Esc).
+    pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(AfterClose::FocusTable, window, cx);
+    }
+
+    /// 편집 중 위·아래 키: 적용하고 한 행 위·아래 셀을 고른다.
+    pub(super) fn apply_and_step(
+        &mut self,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self.live.read(cx).selection();
+        if !self.apply_editor(AfterClose::FocusTable, window, cx) {
+            return;
+        }
+        let TableSelection::Cell(row, col) = selection else {
+            return;
+        };
+        let rows = self.live.read(cx).delegate().visible_rows();
+        let next = if down {
+            (row + 1 < rows).then_some(row + 1)
+        } else {
+            row.checked_sub(1)
+        };
+        if let Some(next) = next {
+            self.live
+                .update(cx, |table, cx| table.set_selected_cell(next, col, cx));
+        }
+    }
+
+    /// 입력란이 포커스를 잃었다(다른 곳을 누름, 칸이 화면 밖으로 나감). 적용하고, 포커스가 비었으면 표에 준다.
+    fn editor_blurred(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self
+            .live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.input == *input);
+        if !same || input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if self.apply_editor(AfterClose::Keep, window, cx) && window.focused(cx).is_none() {
+            self.focus_live(window, cx);
+        }
+    }
+
+    fn focus_live(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// 우클릭 메뉴의 편집 항목. 지금 결과가 보일 때만 있다.
+    pub(super) fn edit_menu(&self, cx: &App) -> EditMenu {
+        if self.shown != ShownTab::Live {
+            return EditMenu::NONE;
+        }
+        let table = self.live.read(cx);
+        let delegate = table.delegate();
+        // 테이블 열에서 온 열이 하나도 없거나 이미 고칠 수 없다고 판별했으면 편집 항목을 두지 않는다.
+        let from_table = delegate
+            .rows
+            .columns()
+            .iter()
+            .any(|column| column.origin.is_some());
+        if !from_table || matches!(delegate.edit.target, TargetState::NotEditable(_)) {
+            return EditMenu::NONE;
+        }
+        let selection = table.selection();
+        let rows = delegate.selected_rows(selection);
+        let cell = match selection {
+            TableSelection::Cell(row, col) if delegate.is_edited(row, col) => CellItems::Edited,
+            TableSelection::Cell(..) => CellItems::Unchanged,
+            TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => {
+                CellItems::Hidden
+            }
+        };
+        let rows = if rows.is_empty() {
+            RowItems::Hidden
+        } else if rows.iter().all(|&row| delegate.edit.buffer.is_deleted(row)) {
+            RowItems::Unmark
+        } else {
+            RowItems::Mark
+        };
+        EditMenu { cell, rows }
+    }
+
+    /// 상태 줄의 변경 줄: 저장하지 않은 변경 건수와 `되돌리기`. 변경이 없으면 `None`.
+    pub(super) fn edit_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let edits = self.edit_count(cx);
+        (edits > 0).then(|| {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(Label::new(edit_count_text(edits)).id("edit-count"))
+                .child(
+                    Button::new("edit-revert")
+                        .label("되돌리기")
+                        .tooltip("저장하지 않은 변경을 모두 되돌린다")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.revert_edits(window, cx);
+                        })),
+                )
+        })
+    }
+
+    /// 저장하지 않은 변경 건수.
+    pub fn edit_count(&self, cx: &App) -> usize {
+        self.live.read(cx).delegate().edit.buffer.count()
+    }
+
+    /// 편집기가 열린 칸(받은 행, 결과 열).
+    #[cfg(test)]
+    pub fn editing_cell(&self, cx: &App) -> Option<(usize, usize)> {
+        self.live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .map(|editor| editor.cell)
+    }
+
+    /// 보이는 탭의 보이는 `row`행 `col`열을 고쳤는지.
+    #[cfg(test)]
+    pub fn cell_edited(&self, row: usize, col: usize, cx: &App) -> bool {
+        self.shown_table().read(cx).delegate().is_edited(row, col)
+    }
+
+    /// 보이는 탭의 보이는 `row`행이 지울 행인지.
+    #[cfg(test)]
+    pub fn row_deleted(&self, row: usize, cx: &App) -> bool {
+        self.shown_table()
+            .read(cx)
+            .delegate()
+            .is_marked_deleted(row)
+    }
+}
+
+/// 트리 연결을 쓸 수 없으면 그 원인.
+fn catalog_failure(status: CatalogStatus<'_>) -> Option<&str> {
+    match status {
+        CatalogStatus::Unavailable(message) | CatalogStatus::Lost(message) => Some(message),
+        CatalogStatus::Connecting | CatalogStatus::Open => None,
+    }
+}
+
+/// `cell`을 고칠 편집기의 처음 글, 읽을 값 종류, 보이는 값이 NULL인지. 고칠 수 없으면 그 까닭.
+fn editor_text(
+    delegate: &ResultTableDelegate,
+    (row, col): (usize, usize),
+) -> Result<(String, ColumnKind, bool), &'static str> {
+    let edit = &delegate.edit;
+    let columns = edit.columns().ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
+    if columns.canonical(col).is_none() {
+        return Err(EDIT_NOT_TABLE_COLUMN_TEXT);
+    }
+    if edit.buffer.is_deleted(row) {
+        return Err(EDIT_DELETED_ROW_TEXT);
+    }
+    let original = delegate
+        .rows
+        .cell(row, col)
+        .ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
+    let column_kind = delegate
+        .rows
+        .columns()
+        .get(col)
+        .map_or(ColumnKind::Other, |info| info.kind);
+    let shown = edit.edited(row, col).unwrap_or(original);
+    let text = edit_text(shown, &delegate.zone);
+    if text.contains(['\n', '\r']) {
+        return Err(EDIT_MULTILINE_TEXT);
+    }
+    Ok((
+        text,
+        edit_kind(original, column_kind),
+        matches!(shown, Value::Null),
+    ))
+}
+
+/// `delegate`의 `cell`을 `value`로 바꾼다. 고칠 수 없으면 그 까닭.
+fn set_in(
+    delegate: &mut ResultTableDelegate,
+    (row, col): (usize, usize),
+    value: Value,
+) -> Option<SharedString> {
+    let edit = &mut delegate.edit;
+    let TargetState::Ready { columns, .. } = &edit.target else {
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+    };
+    if columns.canonical(col).is_none() {
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+    }
+    if edit.buffer.is_deleted(row) {
+        return Some(EDIT_DELETED_ROW_TEXT.into());
+    }
+    if !edit.buffer.fits([row]) {
+        return Some(EDIT_LIMIT_TEXT.into());
+    }
+    let original = delegate.rows.cell(row, col)?;
+    edit.buffer.set((row, col), value, original, columns);
+    None
+}
+
+/// 바뀐 칸과 지울 행을 칠할 색.
+pub(super) fn edited_tint(cx: &App) -> gpui_kit::Hsla {
+    cx.theme().warning.opacity(0.22)
+}
+
+pub(super) fn deleted_tint(cx: &App) -> gpui_kit::Hsla {
+    cx.theme().danger.opacity(0.14)
+}

@@ -1228,6 +1228,34 @@ pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
 }
 
 /// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
+/// 셀 편집(#71): 고칠 대상을 트리 연결로 판별하는 중이다.
+pub const EDIT_CHECKING_TEXT: &str = "고칠 수 있는지 확인하는 중…";
+/// 고정 탭이나 앞 문장의 탭에서 고치려 했다.
+pub const EDIT_LAST_RESULT_TEXT: &str = "마지막 문장의 결과만 고칠 수 있다";
+/// 식·집계처럼 테이블 열이 아닌 결과 열이다.
+pub const EDIT_NOT_TABLE_COLUMN_TEXT: &str = "테이블 열이 아니라 고칠 수 없다";
+/// 줄바꿈이 든 값은 한 줄 입력란에서 고치지 않는다.
+pub const EDIT_MULTILINE_TEXT: &str = "여러 줄 값은 값 패널에서 고친다";
+/// 지울 표시를 한 행의 칸을 고치려 했다.
+pub const EDIT_DELETED_ROW_TEXT: &str = "지울 행이다. 지우기를 취소한 뒤 고친다";
+/// 변경 건수 한도([`crate::cell_edit::SAVE_LIMIT`])에 닿았다.
+pub const EDIT_LIMIT_TEXT: &str = "변경은 한 번에 1,000건까지 저장한다. 먼저 저장하거나 되돌린다";
+pub const EDIT_READ_ONLY_TEXT: &str = "읽기 전용 연결이라 고칠 수 없다";
+pub const EDIT_NOT_CONNECTED_TEXT: &str = "연결되어 있지 않아 고칠 수 없다";
+pub const EDIT_NO_CATALOG_TEXT: &str = "트리 연결이 없어 고칠 수 있는지 알 수 없다";
+/// 판별을 기다리던 중 트리 연결(모델)이 사라졌다(연결을 끊거나 지움).
+pub const EDIT_CATALOG_CLOSED_TEXT: &str = "트리 연결이 닫혀 고칠 수 있는지 알 수 없다";
+
+/// 고칠 대상을 판별하지 못했다. 다음에 고칠 때 다시 묻는다.
+pub fn edit_target_failed_text(message: &str) -> String {
+    format!("고칠 수 있는지 알 수 없다: {message}")
+}
+
+/// 변경 줄의 저장하지 않은 변경 건수.
+pub fn edit_count_text(count: usize) -> String {
+    format!("변경 {}건", with_commas(count))
+}
+
 pub fn with_commas(n: usize) -> String {
     group_digits(&n.to_string())
 }

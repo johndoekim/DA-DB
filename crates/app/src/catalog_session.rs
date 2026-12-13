@@ -60,7 +60,6 @@ pub enum LoadTarget {
     },
     /// 결과를 고칠 대상(셀 편집, #71). `statement`는 결과를 낸 문장, `columns`는 그 결과 열이다. 연결에는 방언을 읽는
     /// 길이 없어 요청한 쪽이 넣는다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "편집 화면(#71 3단계)에서 쓴다"))]
     EditTarget {
         statement: Arc<str>,
         columns: Arc<[ColumnInfo]>,
@@ -133,7 +132,6 @@ pub enum Loaded {
     Ddl(Ddl),
     Details(Box<DetailsLoaded>),
     /// 고칠 대상이나 고칠 수 없는 까닭(#71).
-    #[cfg_attr(not(test), expect(dead_code, reason = "편집 화면(#71 3단계)에서 쓴다"))]
     EditTarget(Result<EditTarget, NotEditable>),
 }
 

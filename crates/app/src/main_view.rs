@@ -61,10 +61,10 @@ use crate::object_panel::{
     ObjectPanel, ObjectPanelEvent,
 };
 use crate::query_state::{
-    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, QueryState, SESSION_ENDED_TEXT, commit_mode_text,
-    finish_text, line_col,
+    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT,
+    EDIT_READ_ONLY_TEXT, QueryState, SESSION_ENDED_TEXT, commit_mode_text, finish_text, line_col,
 };
-use crate::result_panel::{FetchMode, ResultPanel};
+use crate::result_panel::{EditAccess, FetchMode, ResultPanel};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
 };
@@ -423,6 +423,7 @@ impl MainView {
                 WorkspaceEvent::RerunExport(tab, request) => {
                     this.run_rerun_export(*tab, request.clone(), window, cx);
                 }
+                WorkspaceEvent::EditTarget(tab) => this.edit_target(*tab, window, cx),
             },
         );
         let mut probe_query = None;
@@ -595,6 +596,38 @@ impl MainView {
         let RerunExportRequested { sql, export } = request;
         let all = 0..sql.len();
         self.request_run(tab, sql, all, RunOrigin::Export(export), window, cx);
+    }
+
+    /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71). 읽기 전용이거나 연결·트리 연결이 없으면 까닭으로 답하고, 아니면
+    /// 그 연결의 트리 연결을 준다. 판별은 트리 연결 작업에서 한다(UI 스레드에서 DB를 읽지 않는다).
+    fn edit_target(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let live = self
+            .workspace
+            .read(cx)
+            .connection_of(tab)
+            .and_then(|key| self.live(key));
+        let access = match live {
+            Some(LiveConnection {
+                session: Some(session),
+                catalog,
+                ..
+            }) => {
+                if session.access() == AccessMode::ReadOnly {
+                    EditAccess::Refused(EDIT_READ_ONLY_TEXT)
+                } else if let Some(model) = catalog {
+                    EditAccess::Catalog(model.clone())
+                } else {
+                    EditAccess::Refused(EDIT_NO_CATALOG_TEXT)
+                }
+            }
+            Some(_) | None => EditAccess::Refused(EDIT_NOT_CONNECTED_TEXT),
+        };
+        results.update(cx, |results, cx| {
+            results.edit_target_access(access, window, cx);
+        });
     }
 
     /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
@@ -3308,6 +3341,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod commit;
+    mod edit;
     mod export;
     mod file;
     mod filter;
