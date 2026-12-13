@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
+use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag, ProfileTarget};
 use dadb_core::{
     AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
     TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
@@ -20,7 +20,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
     ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, WeakEntity, Window, div, list, px, relative,
 };
@@ -1253,7 +1253,12 @@ impl ConnectionPanel {
         let marks = row_marks(live.map(|live| &live.status));
         let matched = self.driver_match(profile);
         let known = matched.usable();
-        let target = row_target_text(matched, profile);
+        let target = target_line(
+            row_target_text(matched, profile),
+            matches!(profile.target, ProfileTarget::File { .. }),
+            index,
+            muted,
+        );
         let production = profile.tag == ConnectionTag::Production;
         let slot = self.lives.iter().position(|live| live.key == key);
         let toggle = slot.filter(|_| self.model(key).is_some()).map(|slot| {
@@ -1302,13 +1307,7 @@ impl ConnectionPanel {
                         row.child(transaction_badge(text, ("conn-tx", index), cx))
                     }),
             )
-            .child(
-                Label::new(target)
-                    .id(("conn-target", index))
-                    .text_xs()
-                    .text_color(muted)
-                    .text_ellipsis(),
-            )
+            .child(target)
             .when_some(marks.error, |row, text| {
                 row.child(error_line(text, ("conn-error", index), cx))
             })
@@ -1754,6 +1753,20 @@ fn transaction_badge(text: &'static str, id: impl Into<ElementId>, cx: &App) -> 
         .text_xs()
         .bg(theme.danger)
         .text_color(danger_text(theme))
+}
+
+/// 연결 행의 대상 줄. 긴 파일 DB 경로는 가운데를 줄여 끝의 파일 이름이 보이게 한다(#72). 네트워크 대상은 끝을
+/// 줄인다(앞의 사용자와 호스트가 중요하다).
+fn target_line(target: String, file: bool, index: usize, muted: Hsla) -> impl IntoElement {
+    let label = Label::new(target)
+        .id(("conn-target", index))
+        .text_xs()
+        .text_color(muted);
+    if file {
+        label.text_ellipsis_middle()
+    } else {
+        label.text_ellipsis()
+    }
 }
 
 /// 연결 행 대상 아래의 연결 실패 까닭.

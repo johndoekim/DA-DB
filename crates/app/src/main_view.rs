@@ -315,6 +315,8 @@ pub struct Storage {
     pub config_dir: Option<PathBuf>,
     pub keychain: Arc<Keychain>,
     pub tunnels: Arc<dyn TunnelOpener>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72). 찾지 못했으면 `None`이고 `~` 경로로 연결하지 않는다.
+    pub home: Option<PathBuf>,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -367,6 +369,8 @@ pub struct MainView {
     settings_store: Option<SettingsStore>,
     /// 떠 있는 설정 창. 창을 닫으면 버려진다.
     settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
+    home: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -392,8 +396,7 @@ impl MainView {
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
-        let choices = driver_choices(&drivers);
-        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
+        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), cx));
         bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
@@ -475,6 +478,7 @@ impl MainView {
             object_panel: None,
             settings_store,
             settings_form: None,
+            home: storage.home,
             _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
@@ -1820,6 +1824,16 @@ impl MainView {
         // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
         let key = LiveKey::Saved(id);
         self.pending.remove(&key);
+        // 경로의 `~`를 풀고, 손으로 고친 상대 CA·키 경로는 비밀값을 읽거나 SSH에 로그인하기 전에 거절한다(#72).
+        let profile = match profile.with_home(self.home.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let request =
+                    ConnectRequest::saved(&profile, driver, Vec::new()).for_tab(Some(tab));
+                self.request_blocked(&request, &err.to_string(), window, cx);
+                return;
+            }
+        };
         let stored_in = |storage| {
             SecretKind::ALL
                 .into_iter()
@@ -3667,6 +3681,11 @@ mod tests {
             }
         }
 
+        /// 테스트의 사용자 폴더(`~`). 만들지는 않는다.
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
         /// 연결 목록 파일 내용. 없으면 빈 문자열.
         fn file(&self) -> String {
             std::fs::read_to_string(self.dir.path().join(CONNECTIONS_FILE)).unwrap_or_default()
@@ -3677,6 +3696,16 @@ mod tests {
                 .get_secret(id, SecretKind::Password)
                 .unwrap()
                 .map(|password| password.expose().to_owned())
+        }
+    }
+
+    /// 이 OS의 절대 경로 글. Windows에서 `C:\dadb\{name}`, 그 밖에서 `/dadb/{name}`이다. 폼은 상대 경로의
+    /// CA·키 파일을 받지 않는데(#72), Linux에서 `C:\…`는 상대 경로다.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\dadb\{name}")
+        } else {
+            format!("/dadb/{name}")
         }
     }
 
@@ -3720,6 +3749,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3748,6 +3778,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -4146,9 +4177,10 @@ mod tests {
         assert!(!file.contains("tls_ca_file"), "{file}");
     }
 
+    /// 연결하기 전에 CA 경로의 `~`를 사용자 폴더로 푼다(#72). 파일에는 `~` 그대로다.
     #[gpui_kit::test]
     fn saved_tls_mode_reaches_driver(cx: &mut TestAppContext) {
-        let (handle, view, state, _fx) = open_main_view(cx);
+        let (handle, view, state, fx) = open_main_view(cx);
         add_tls_connection(
             cx,
             handle,
@@ -4156,9 +4188,14 @@ mod tests {
             &[
                 (FormField::Name, "검증 PG"),
                 (FormField::Password, "pw"),
-                (FormField::CaFile, r"C:\certs\ca.pem"),
+                (FormField::CaFile, "~/certs/ca.pem"),
             ],
             TlsKind::VerifyFull,
+        );
+        assert!(
+            fx.file().contains("tls_ca_file = \"~/certs/ca.pem\""),
+            "{}",
+            fx.file()
         );
 
         let status = connect_item(cx, handle, &view, &state, 0);
@@ -4170,9 +4207,62 @@ mod tests {
         assert_eq!(
             *state.last_tls.lock().unwrap(),
             Some(TlsMode::VerifyFull {
-                ca_file: Some(r"C:\certs\ca.pem".into())
+                ca_file: Some(fx.home().join("certs/ca.pem"))
             })
         );
+    }
+
+    /// 손으로 고친 파일의 상대 CA 경로는 비밀값을 읽기 전에 거절하고 까닭을 보인다(#72 19-4).
+    #[gpui_kit::test]
+    fn relative_ca_file_is_refused_before_connect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let id = ConnectionId(7);
+        let profile = ConnectionProfile {
+            id,
+            name: "손 PG".into(),
+            driver: "fake".into(),
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password: PasswordStorage::Keychain,
+                tls: TlsMode::VerifyFull {
+                    ca_file: Some("certs/ca.pem".into()),
+                },
+                ssh: None,
+            }),
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
+        };
+        dadb_config::save_connections(fx.dir.path(), &[profile]).unwrap();
+        // 키체인을 읽으면 이유를 단 묻는 창이 뜬다. 거절은 그 전이어야 한다.
+        fx.keychain.fail_always(id, SecretKind::Password);
+        let (handle, view, state) = open_with(cx, &fx, Probes::default());
+        wait_ready(cx, &view);
+
+        double_click(cx, handle, 0);
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Failed { .. }
+            )
+        });
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Failed {
+                message: "CA 파일 경로가 상대 경로라 연결하지 않았다: certs/ca.pem. 연결을 편집해 \
+                          절대 경로로 고친다"
+                    .into()
+            }
+        );
+        let_settle(cx);
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]
@@ -4184,7 +4274,7 @@ mod tests {
             &view,
             &[
                 (FormField::Name, "터널 PG"),
-                (FormField::CaFile, r"C:\certs\server-ca.pem"),
+                (FormField::CaFile, &abs("server-ca.pem")),
             ],
             TlsKind::VerifyCa,
         );
@@ -4202,7 +4292,7 @@ mod tests {
         });
         assert_eq!(selected, Some(TlsKind::VerifyCa));
         assert!(ca_enabled);
-        assert_eq!(ca_file, r"C:\certs\server-ca.pem");
+        assert_eq!(ca_file, abs("server-ca.pem"));
     }
 
     #[gpui_kit::test]
@@ -4399,6 +4489,32 @@ mod tests {
         select(cx, handle, 1);
         open_form(cx, handle, &view, "conn-edit");
         assert!(!exists(cx, handle, "conn-clear-password"));
+    }
+
+    /// 연결 대화상자와 묻는 창은 바깥을 눌러도 닫히지 않는다(#72 18-16).
+    #[gpui_kit::test]
+    fn outside_click_keeps_connection_dialog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 0);
+        open_form(cx, handle, &view, "conn-edit");
+
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-form-save"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        assert!(!exists(cx, handle, "conn-form-save"));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-prompt-connect"));
     }
 
     /// 닫는 애니메이션이 끝날 때까지 시계를 넘기고 그린다.
@@ -10005,6 +10121,7 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {

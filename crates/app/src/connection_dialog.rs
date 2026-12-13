@@ -1072,8 +1072,10 @@ pub fn open_connection_dialog(
     window.open_dialog(cx, move |dialog, _, _| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
+        // 바깥을 눌러 닫히면 친 값이 사라진다(#72 18-16). Esc와 취소는 그대로 닫는다.
         dialog
             .title(title)
+            .overlay_closable(false)
             .w(px(540.))
             .child(content.clone())
             .footer(
@@ -1245,6 +1247,7 @@ pub fn open_secret_prompt(
         let on_connect = Rc::clone(&on_connect);
         dialog
             .title(title.clone())
+            .overlay_closable(false)
             .w(px(420.))
             .child(content.clone())
             .footer(

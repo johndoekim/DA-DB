@@ -5,8 +5,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::{
-    Fixture, add_connection, click, disabled, exists, fill, open_form, open_main_view, open_three,
-    profiles, select, set_driver, settle, shown, wait_ready, wait_saved,
+    Fixture, abs, add_connection, click, disabled, exists, fill, open_form, open_main_view,
+    open_three, profiles, select, set_driver, settle, shown, wait_ready, wait_saved,
 };
 use crate::connection_dialog::{ConnectionForm, FormField};
 use crate::main_view::MainView;
@@ -94,7 +94,7 @@ fn add_key_connection(
         handle,
         &form,
         &[
-            (FormField::SshKeyFile, "C:\\keys\\id_ed25519"),
+            (FormField::SshKeyFile, &abs("id_ed25519")),
             (FormField::SshPassphrase, "key-pass"),
         ],
     );
@@ -188,7 +188,7 @@ fn ssh_secrets_keep_separate_fields(cx: &mut TestAppContext) {
         handle,
         &form,
         &[
-            (FormField::SshKeyFile, "C:\\keys\\id_ed25519"),
+            (FormField::SshKeyFile, &abs("id_ed25519")),
             (FormField::SshPassphrase, "pp"),
         ],
     );
@@ -227,7 +227,7 @@ fn saving_ssh_connection_writes_file_and_keychain(cx: &mut TestAppContext) {
     assert_eq!(
         ssh.auth,
         SshAuthProfile::KeyFile {
-            path: "C:\\keys\\id_ed25519".into()
+            path: abs("id_ed25519").into()
         }
     );
     assert_eq!(ssh.secret, PasswordStorage::Keychain);
@@ -328,7 +328,7 @@ fn editing_ssh_keeps_secret_when_left_blank(cx: &mut TestAppContext) {
     let text = |cx: &mut TestAppContext, field| cx.update(|cx| form.read(cx).field_text(field, cx));
     assert_eq!(text(cx, FormField::SshHost), "bastion.example.com");
     assert_eq!(text(cx, FormField::SshPort), "2222");
-    assert_eq!(text(cx, FormField::SshKeyFile), "C:\\keys\\id_ed25519");
+    assert_eq!(text(cx, FormField::SshKeyFile), abs("id_ed25519"));
     assert_eq!(
         text(cx, FormField::SshPassphrase),
         "",

@@ -10,6 +10,7 @@ mod file;
 mod history;
 mod keychain;
 mod known_hosts;
+mod path;
 mod profile;
 mod recent;
 mod settings;
@@ -31,6 +32,9 @@ pub use keychain::InjectedFailure;
 pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
 pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
+};
+pub use path::{
+    PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
 };
 pub use profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,

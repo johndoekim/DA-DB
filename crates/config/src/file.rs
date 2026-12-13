@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use dadb_core::{AccessMode, CommitMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
+use crate::path::clean_path;
 use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
     TlsKind,
@@ -194,7 +195,12 @@ impl SshRecord {
     }
 
     fn into_profile(self, number: usize) -> Result<SshProfile, LoadError> {
-        let auth = match (self.auth, self.key_file) {
+        // 손으로 고친 파일의 따옴표 한 쌍은 벗기고(#72), 빈 경로는 없는 것으로 본다.
+        let key_file = self
+            .key_file
+            .map(|path| clean_path(&path).to_owned())
+            .filter(|path| !path.is_empty());
+        let auth = match (self.auth, key_file) {
             (SshAuthKind::Password, None) => SshAuthProfile::Password,
             (SshAuthKind::Key, Some(path)) => SshAuthProfile::KeyFile {
                 path: PathBuf::from(path),
@@ -278,7 +284,7 @@ impl ProfileRecord {
                 ));
             }
             ProfileTarget::File {
-                path: PathBuf::from(path),
+                path: PathBuf::from(clean_path(&path)),
             }
         } else {
             let missing = |field: &str| format(&format!("{field} 칸이 없다"));
@@ -290,7 +296,7 @@ impl ProfileRecord {
             ProfileTarget::Network(NetworkProfile {
                 tls: network_tls(
                     self.tls.ok_or_else(|| missing("tls"))?,
-                    self.tls_ca_file,
+                    self.tls_ca_file.as_deref(),
                     number,
                 )?,
                 host,
@@ -315,12 +321,12 @@ impl ProfileRecord {
 
 /// 네트워크 항목의 TLS 모드. CA 파일은 검증 모드에서만 받는다. libpq는 `require`에 루트 인증서가 있으면 CA를
 /// 검증하는데, 이 앱에서 그 조합을 받으면 사용자는 검증된다고 믿지만 실제로는 검증하지 않는다.
-fn network_tls(
-    kind: TlsKind,
-    ca_file: Option<String>,
-    number: usize,
-) -> Result<TlsMode, LoadError> {
-    let ca_file = ca_file.map(PathBuf::from);
+fn network_tls(kind: TlsKind, ca_file: Option<&str>, number: usize) -> Result<TlsMode, LoadError> {
+    // 손으로 고친 파일의 따옴표 한 쌍은 벗기고, 빈 경로(`tls_ca_file = ""`)는 없는 것으로 본다(#72).
+    let ca_file = ca_file
+        .map(clean_path)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     match (kind, ca_file) {
         (TlsKind::Disable, None) => Ok(TlsMode::Disable),
         (TlsKind::Prefer, None) => Ok(TlsMode::Prefer),
@@ -943,6 +949,52 @@ tls = "disable"
                 ca_file: Some(PathBuf::from(r"C:\certs\rds-ca.pem"))
             }
         );
+    }
+
+    /// 손으로 고친 빈 CA 경로는 없는 것으로 읽는다(#72 19-2). "CA만 검증"이면 지금처럼 CA 파일이 있어야 한다.
+    #[test]
+    fn empty_ca_file_is_none() {
+        let parsed =
+            parse_connections(&v2_with("tls = \"verify-full\"\ntls_ca_file = \"\"")).unwrap();
+        assert_eq!(tls_of(&parsed[0]), TlsMode::VerifyFull { ca_file: None });
+
+        let err =
+            parse_connections(&v2_with("tls = \"verify-ca\"\ntls_ca_file = \"  \"")).unwrap_err();
+        assert!(err.to_string().contains("verify-ca"), "{err}");
+    }
+
+    /// 손으로 고친 경로의 따옴표 한 쌍을 벗겨 읽는다(#72 29-6). 앞의 `~`는 그대로 둔다.
+    #[test]
+    fn quoted_paths_in_file_are_cleaned() {
+        let parsed = parse_connections(&v2_with(
+            "tls = \"verify-full\"\ntls_ca_file = '\"C:\\certs\\ca 1.pem\"'",
+        ))
+        .unwrap();
+        assert_eq!(
+            tls_of(&parsed[0]),
+            TlsMode::VerifyFull {
+                ca_file: Some(PathBuf::from(r"C:\certs\ca 1.pem"))
+            }
+        );
+
+        let parsed = parse_connections(&v5_with(
+            "auth = \"key\"\nkey_file = \" '~/.ssh/id_ed25519' \"\nsecret = \"keychain\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed[0].ssh().unwrap().auth,
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("~/.ssh/id_ed25519")
+            }
+        );
+
+        let parsed = parse_connections(
+            &ONE_FILE_V4
+                .replace(r"path = 'C:\data\app.db'", r#"path = '"C:\data\app.db"'"#)
+                .replace("{extra}", ""),
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![file_profile(9, r"C:\data\app.db")]);
     }
 
     #[test]

@@ -193,8 +193,9 @@ fn ssh_connection_reads_both_secrets_from_keychain(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn missing_secrets_are_asked_together(cx: &mut TestAppContext) {
     let setup = setup(cx);
+    // 손으로 쓴 `~` 경로는 연결할 때 사용자 폴더로 푼다(#72).
     let key = SshAuthProfile::KeyFile {
-        path: "id_ed25519".into(),
+        path: "~/.ssh/id_ed25519".into(),
     };
     save_ssh_profile(
         cx,
@@ -224,7 +225,7 @@ fn missing_secrets_are_asked_together(cx: &mut TestAppContext) {
     assert!(matches!(
         &configs[0].auth,
         SshAuth::KeyFile { path, passphrase }
-            if path.to_str() == Some("id_ed25519") && passphrase.expose() == "typed-key"
+            if *path == setup.fx.home().join(".ssh/id_ed25519") && passphrase.expose() == "typed-key"
     ));
 }
 

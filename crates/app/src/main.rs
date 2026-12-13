@@ -187,6 +187,8 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),
         tunnels: Arc::new(SshOpener { config_dir }),
+        // 환경 변수만 읽는다(셸 API를 부르지 않는다).
+        home: std::env::home_dir(),
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
