@@ -2,8 +2,8 @@
 //!
 //! 이름이 그대로 적힌 줄(`호스트`, `[호스트]:포트`)과 감춘 줄(`|1|소금|해시`)을 본다. `@revoked` 줄의 키는 호스트
 //! 패턴과 상관없이 철회된 키로 보고 거절한다. `OpenSSH`는 패턴이 맞는 줄만 보지만, 철회된 키는 어느 호스트에서든 믿을 수
-//! 없다. `@cert-authority`와 와일드카드 줄은 보지 않는다. 그런 줄만 있는 호스트는 처음 보는 호스트다. 읽지 못하는 줄은
-//! 건너뛴다.
+//! 없다. 철회된 키의 보통 줄은 저장된 키로 세어, 서버가 다른 키를 내밀면 바뀐 키다(`OpenSSH`와 같다). `@cert-authority`와
+//! 와일드카드 줄은 보지 않는다. 그런 줄만 있는 호스트는 처음 보는 호스트다. 읽지 못하는 줄은 건너뛴다.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub(crate) struct KnownKey<'a> {
 
 /// 호스트 하나를 판단하는 데 쓰는 키.
 pub(crate) struct HostKeys<'a> {
-    /// 이 호스트에 저장된 키. 철회된 키는 빠진다.
+    /// 이 호스트에 저장된 키. 철회된 키의 줄도 들어 있다.
     known: Vec<KnownKey<'a>>,
     /// `@revoked` 줄의 키. 호스트 패턴은 보지 않는다.
     revoked: Vec<PublicKey>,
@@ -67,7 +67,6 @@ pub(crate) fn host_keys<'a>(files: &'a [KnownHostsFile], host: &str, port: u16) 
             _ => {}
         }
     }
-    known.retain(|known| !is_revoked(&revoked, &known.key));
     HostKeys { known, revoked }
 }
 
@@ -142,7 +141,11 @@ pub(crate) fn verdict(keys: &HostKeys<'_>, offered: &PublicKey) -> Verdict {
 /// 서버에 요구할 호스트 키 종류. 저장된 종류를 앞에 둔다(철회된 키는 치지 않는다). SHA-1로 서명하는 `ssh-rsa`는
 /// 넣지 않는다.
 pub(crate) fn host_key_algorithms(keys: &HostKeys<'_>) -> Vec<Algorithm> {
-    let known = &keys.known;
+    let known: Vec<_> = keys
+        .known
+        .iter()
+        .filter(|known| !is_revoked(&keys.revoked, &known.key))
+        .collect();
     let mut algorithms = vec![
         Algorithm::Ed25519,
         Algorithm::Ecdsa {
@@ -359,7 +362,8 @@ mod tests {
         );
     }
 
-    /// 철회된 키는 저장된 키로 치지 않는다. 그 종류를 앞에 두지 않고, 다른 키를 내밀면 처음 보는 키다.
+    /// 철회된 키의 종류는 앞에 두지 않는다. 그래도 그 줄은 저장된 키라 다른 키를 내밀면 바뀐 키다. 처음 보는 키로 물으면
+    /// 키가 털린 호스트에서 중간자가 확인 창을 띄울 수 있다.
     #[test]
     fn revoked_algorithm_is_not_preferred() {
         let text = format!("bastion {RSA}\n@revoked * {RSA}\n");
@@ -369,7 +373,10 @@ mod tests {
             host_key_algorithms(&host_keys(&files, "bastion", 22))[0],
             Algorithm::Ed25519
         );
-        assert_eq!(judge(&text, "bastion", 22, ED25519), Verdict::New);
+        assert_eq!(
+            judge(&text, "bastion", 22, ED25519),
+            changed("known_hosts", 1)
+        );
     }
 
     /// `ssh`처럼 탭과 여러 칸으로 나눈 줄도 읽는다. 건너뛰면 바뀐 키를 처음 보는 키로 묻는다.

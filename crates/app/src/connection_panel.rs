@@ -1255,7 +1255,7 @@ impl ConnectionPanel {
         let known = matched.usable();
         let target = target_line(
             row_target_text(matched, profile),
-            matches!(profile.target, ProfileTarget::File { .. }),
+            &profile.target,
             index,
             muted,
         );
@@ -1757,15 +1757,20 @@ fn transaction_badge(text: &'static str, id: impl Into<ElementId>, cx: &App) -> 
 
 /// 연결 행의 대상 줄. 긴 파일 DB 경로는 가운데를 줄여 끝의 파일 이름이 보이게 한다(#72). 네트워크 대상은 끝을
 /// 줄인다(앞의 사용자와 호스트가 중요하다).
-fn target_line(target: String, file: bool, index: usize, muted: Hsla) -> impl IntoElement {
-    let label = Label::new(target)
+/// 연결 행의 대상 줄. 파일 경로는 가운데를 줄여 끝의 파일 이름이 보이게 한다(#72 28-7).
+fn target_line(
+    text: String,
+    target: &ProfileTarget,
+    index: usize,
+    muted: Hsla,
+) -> impl IntoElement {
+    let label = Label::new(text)
         .id(("conn-target", index))
         .text_xs()
         .text_color(muted);
-    if file {
-        label.text_ellipsis_middle()
-    } else {
-        label.text_ellipsis()
+    match target {
+        ProfileTarget::File { .. } => label.text_ellipsis_middle(),
+        ProfileTarget::Network(_) => label.text_ellipsis(),
     }
 }
 

@@ -195,11 +195,9 @@ impl SshRecord {
     }
 
     fn into_profile(self, number: usize) -> Result<SshProfile, LoadError> {
-        // 손으로 고친 파일의 따옴표 한 쌍은 벗기고(#72), 빈 경로는 없는 것으로 본다.
-        let key_file = self
-            .key_file
-            .map(|path| clean_path(&path).to_owned())
-            .filter(|path| !path.is_empty());
+        // 손으로 고친 파일의 따옴표 한 쌍은 벗긴다(#72). 빈 경로는 그대로 읽어 연결할 때 그 연결만 거절한다. 없는 것으로
+        // 보면 키 방식에서 파일 전체를 읽지 못한다.
+        let key_file = self.key_file.map(|path| clean_path(&path).to_owned());
         let auth = match (self.auth, key_file) {
             (SshAuthKind::Password, None) => SshAuthProfile::Password,
             (SshAuthKind::Key, Some(path)) => SshAuthProfile::KeyFile {
@@ -581,11 +579,20 @@ fn write_connections(dir: &Path, bytes: &[u8]) -> Result<(), SaveError> {
 /// 저장하기 전에 지금 파일과 견주어, 다른 곳(같은 파일을 쓰는 다른 앱, 편집기)에서 고친 파일을 덮어쓰지
 /// 않는다. 견주는 것은 내용 전체다(수정 시각은 같은 초에 두 번 쓰면 같다). 견준 뒤 이름을 바꾸기 전의 짧은
 /// 틈에 다른 앱이 쓴 것은 막지 못한다.
-#[derive(Debug)]
 pub struct StoredConnections {
     dir: PathBuf,
     /// 마지막으로 읽거나 쓴 내용. 파일이 없었으면 `None`이다.
     known: Option<Vec<u8>>,
+}
+
+/// 내용은 보이지 않는다. 사용자가 `password` 칸에 비밀번호를 직접 쓴 파일일 수 있다.
+impl std::fmt::Debug for StoredConnections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredConnections")
+            .field("dir", &self.dir)
+            .field("known_bytes", &self.known.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl StoredConnections {
@@ -995,6 +1002,27 @@ tls = "disable"
         )
         .unwrap();
         assert_eq!(parsed, vec![file_profile(9, r"C:\data\app.db")]);
+    }
+
+    /// 손으로 비운 키 파일 칸은 그 연결만 연결할 때 거절한다. 파일 전체를 읽지 못하게 하지 않는다.
+    #[test]
+    fn empty_key_file_keeps_file_readable() {
+        for key_file in ["key_file = \"\"", "key_file = '\"\"'"] {
+            let parsed = parse_connections(&v5_with(&format!(
+                "auth = \"key\"\n{key_file}\nsecret = \"keychain\""
+            )))
+            .unwrap();
+
+            assert_eq!(
+                parsed[0].ssh().unwrap().auth,
+                SshAuthProfile::KeyFile {
+                    path: PathBuf::new()
+                },
+                "{key_file}"
+            );
+            let err = parsed[0].with_home(None).unwrap_err();
+            assert_eq!(err.field, crate::PathField::KeyFile, "{key_file}");
+        }
     }
 
     #[test]

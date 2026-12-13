@@ -80,7 +80,8 @@ impl Login {
                 .map_err(handshake_failure)?;
         self.authenticate(&mut session).await?;
         if !state.log_in() {
-            return Err(SshFailure::Unreachable(
+            // 서버에는 닿았다. `Unreachable`의 "호스트와 포트를 확인한다"는 맞지 않는다.
+            return Err(SshFailure::Other(
                 "인증 직후 SSH 서버가 연결을 끊었다".into(),
             ));
         }

@@ -740,7 +740,7 @@ async fn drop_right_after_auth_is_a_failure() {
         };
 
         assert_eq!(server.count("dropped after auth"), 1, "{login}");
-        let after_auth = matches!(&failure, SshFailure::Unreachable(source)
+        let after_auth = matches!(&failure, SshFailure::Other(source)
             if source.to_string() == "인증 직후 SSH 서버가 연결을 끊었다");
         assert!(
             after_auth || matches!(failure, SshFailure::Lost(_)),
