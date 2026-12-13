@@ -6,8 +6,8 @@ mod common;
 use common::{CHUNK, all_rows, command, connect, observer, start_postgres};
 use dadb_core::{
     ColumnInfo, ColumnOrigin, CommitMode, Connection, EditTarget, Execution, FixedOffset,
-    NotEditable, ObjectGroup, ObjectScope, OriginName, SqlDialect, TransactionStatus, Value,
-    edit_relation, edit_target, row_keys,
+    NotEditable, ObjectGroup, ObjectScope, OriginName, Reread, SqlDialect, TransactionStatus,
+    Value, edit_relation, edit_target, row_keys,
 };
 
 const ZONE: FixedOffset = FixedOffset::UTC;
@@ -427,4 +427,70 @@ async fn save_wrappers_run_in_each_mode() {
     conn.set_commit_mode(CommitMode::Auto)
         .await
         .expect("자동 커밋으로 바꿔야 한다");
+}
+
+/// 새 행(#104): `INSERT … RETURNING`이 넣은 행의 테이블 열을 돌려주고, 그 값이 서버의 행과 같다. 서버가 정한 키(시퀀스)와
+/// 기본값이 보인다. 트랜잭션·저장점 안에서도 같다.
+#[tokio::test(flavor = "multi_thread")]
+async fn inserted_rows_are_read_back() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.s (id serial PRIMARY KEY, name text, made text NOT NULL DEFAULT 'auto');",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let (target, _) =
+        edit_target_of(conn.as_mut(), "SELECT id, name, made, id * 2 FROM app.s").await;
+    let target = target.unwrap();
+    assert_eq!(target.reread_columns(SqlDialect::Postgres), [0, 1, 2]);
+    let text = |value: &str| Value::Text(value.into());
+    let auto = text("auto");
+
+    let mut inserted = Vec::new();
+    let (name, id, made) = (text("a"), Value::Int(10), text("m"));
+    for values in [vec![(1, &name)], vec![], vec![(0, &id), (2, &made)]] {
+        let sql = target
+            .insert_row_sql(&values, SqlDialect::Postgres, &ZONE)
+            .unwrap();
+        assert_eq!(sql.reread, Reread::Returning);
+        let rows = all_rows(conn.as_mut(), &sql.insert).await;
+        assert_eq!(rows.len(), 1, "{}", sql.insert);
+        inserted.extend(rows);
+    }
+    assert_eq!(
+        inserted,
+        [
+            vec![Value::Int(1), name, auto.clone()],
+            vec![Value::Int(2), Value::Null, auto.clone()],
+            vec![id, Value::Null, made],
+        ]
+    );
+    assert_eq!(
+        all_rows(
+            conn.as_mut(),
+            "SELECT id, name, made FROM app.s ORDER BY id"
+        )
+        .await,
+        inserted
+    );
+
+    // 저장(#71)이 감싸는 저장점 안에서도 돌려준다. 시퀀스는 되돌리지 않는다.
+    command(conn.as_mut(), "BEGIN").await;
+    command(conn.as_mut(), "SAVEPOINT dadb_edit").await;
+    let sql = target
+        .insert_row_sql(&[], SqlDialect::Postgres, &ZONE)
+        .unwrap();
+    assert_eq!(
+        all_rows(conn.as_mut(), &sql.insert).await,
+        [vec![Value::Int(3), Value::Null, auto]]
+    );
+    command(conn.as_mut(), "ROLLBACK").await;
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT count(*) FROM app.s").await,
+        [vec![Value::Int(3)]]
+    );
 }

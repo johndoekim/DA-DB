@@ -45,8 +45,8 @@ pub use driver::{
     ResultStream, TargetForm, Transport,
 };
 pub use edit::{
-    EditRelation, EditSqlError, EditTarget, EditValueError, NotEditable, edit_kind, edit_relation,
-    edit_target, edit_text, edit_value, row_keys,
+    EditRelation, EditSqlError, EditTarget, EditValueError, InsertSql, NotEditable, Reread,
+    edit_kind, edit_relation, edit_target, edit_text, edit_value, row_keys,
 };
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerError,

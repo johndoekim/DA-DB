@@ -3,7 +3,8 @@
 //! 테이블은 출처의 스키마와 이름을 [`quote_identifier`]로 쓰고, 값은 서버 설정과 상관없는 표기
 //! ([`Escapes::ModeIndependent`])로 쓴다. 문장 끝에 `;`를 붙이지 않는다.
 
-use super::EditTarget;
+use super::{AutoKey, EditTarget};
+use crate::complete::same_name;
 use crate::export::{Escapes, insert_prefix, write_literal};
 use crate::ident::{qualified_name, quote_identifier};
 use crate::sql_check::SqlDialect;
@@ -46,7 +47,123 @@ pub enum EditSqlError {
     },
 }
 
+/// 새 행을 넣는 문장과 넣은 행을 다시 읽는 방법(#104). 다시 읽은 행의 값은 [`EditTarget::reread_columns`]의 결과 열
+/// 차례다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertSql {
+    /// `INSERT`. [`Reread::Returning`]이면 끝에 `RETURNING …`이 있다.
+    pub insert: String,
+    /// 넣은 행을 다시 읽는 방법.
+    pub reread: Reread,
+}
+
+/// 넣은 행을 다시 읽는 방법(#104).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reread {
+    /// `INSERT … RETURNING`이 넣은 행을 돌려준다(`PostgreSQL`·`SQLite` 방언). 키를 서버가 정해도(시퀀스, 기본값 식,
+    /// 트리거) 읽는다.
+    Returning,
+    /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지
+    /// 않았으면(NULL도) `LAST_INSERT_ID()`로 가리킨다. 행이 하나가 아니면 다시 읽지 못한 것이다.
+    Select(String),
+    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL` 방언).
+    Unavailable,
+}
+
 impl EditTarget {
+    /// 다시 읽을 결과 열: 테이블 열에서 온 결과 열이고, 같은 테이블 열이 두 번 나오면 앞의 것이다. 결과 열 차례다.
+    #[must_use]
+    pub fn reread_columns(&self, dialect: SqlDialect) -> Vec<usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col, name)| {
+                let name = name.as_deref()?;
+                let first = self.columns[..col]
+                    .iter()
+                    .flatten()
+                    .all(|earlier| !same_name(earlier, name, dialect));
+                first.then_some(col)
+            })
+            .collect()
+    }
+
+    /// 새 행 하나를 넣고 다시 읽는 문장(#104). `values`는 [`EditTarget::insert_sql`]과 같다.
+    ///
+    /// # Errors
+    ///
+    /// [`EditTarget::insert_sql`]과 같다.
+    pub fn insert_row_sql(
+        &self,
+        values: &[(usize, &Value)],
+        dialect: SqlDialect,
+        zone: &dyn UtcOffsetSource,
+    ) -> Result<InsertSql, EditSqlError> {
+        let mut insert = self.insert_sql(values, dialect, zone)?;
+        let list = self
+            .reread_columns(dialect)
+            .into_iter()
+            .filter_map(|col| self.columns.get(col).and_then(Option::as_deref))
+            .map(|name| quote_identifier(name, dialect))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reread = match dialect {
+            SqlDialect::Postgres | SqlDialect::Sqlite => {
+                insert.push_str(" RETURNING ");
+                insert.push_str(&list);
+                Reread::Returning
+            }
+            SqlDialect::MySql => self.reread_select(values, &list, dialect, zone),
+        };
+        Ok(InsertSql { insert, reread })
+    }
+
+    /// `MySQL` 방언의 다시 읽는 `SELECT`. `list`는 다시 읽을 열 목록 글이다.
+    fn reread_select(
+        &self,
+        values: &[(usize, &Value)],
+        list: &str,
+        dialect: SqlDialect,
+        zone: &dyn UtcOffsetSource,
+    ) -> Reread {
+        // 키 열마다 준 값. 같은 테이블 열이 결과에 두 번 나와도 이름으로 찾는다.
+        let given: Vec<(&str, Option<&Value>)> = self
+            .key
+            .iter()
+            .map(|&key| {
+                let name = self.columns[key]
+                    .as_deref()
+                    .expect("키 열은 테이블 열에서 온 결과 열이다(edit_target)");
+                let value = values.iter().find_map(|&(col, value)| {
+                    self.columns
+                        .get(col)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|column| same_name(column, name, dialect))
+                        .then_some(value)
+                });
+                (name, value.filter(|value| !matches!(value, Value::Null)))
+            })
+            .collect();
+        let mut out = format!("SELECT {list} FROM {}", self.table(dialect));
+        if let Some(pairs) = given
+            .iter()
+            .map(|&(name, value)| Some((name, value?)))
+            .collect::<Option<Vec<_>>>()
+        {
+            write_key(&mut out, &pairs, dialect, zone);
+            return Reread::Select(out);
+        }
+        match (self.auto_key, given.as_slice()) {
+            (AutoKey::Single, [(name, None)]) => {
+                out.push_str(" WHERE ");
+                out.push_str(&quote_identifier(name, dialect));
+                out.push_str(" = LAST_INSERT_ID()");
+                Reread::Select(out)
+            }
+            _ => Reread::Unavailable,
+        }
+    }
+
     /// 결과 행 하나를 바꾸는 `UPDATE … SET … WHERE <키>`. `row`는 바꾸기 전 결과 행(결과 열 순서)이고, `changes`는 (결과 열
     /// 번호, 새 값)이다. 키 열을 바꿔도 `WHERE`는 `row`의 원래 값이다.
     ///
@@ -169,24 +286,41 @@ impl EditTarget {
                 actual: row.len(),
             });
         }
-        for (index, &col) in self.key.iter().enumerate() {
-            let name = self.columns[col]
-                .as_deref()
-                .expect("키 열은 테이블 열에서 온 결과 열이다(edit_target)");
-            let value = &row[col];
-            if matches!(value, Value::Null) {
-                return Err(EditSqlError::NullKey {
-                    column: name.into(),
-                });
-            }
-            out.push_str(if index == 0 { " WHERE " } else { " AND " });
-            out.push_str(&quote_identifier(name, dialect));
-            out.push_str(" = ");
-            write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
-            if dialect == SqlDialect::Sqlite && matches!(value, Value::Text(_)) {
-                out.push_str(" COLLATE BINARY");
-            }
-        }
+        let pairs = self
+            .key
+            .iter()
+            .map(|&col| {
+                let name = self.columns[col]
+                    .as_deref()
+                    .expect("키 열은 테이블 열에서 온 결과 열이다(edit_target)");
+                let value = &row[col];
+                if matches!(value, Value::Null) {
+                    return Err(EditSqlError::NullKey {
+                        column: name.into(),
+                    });
+                }
+                Ok((name, value))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        write_key(out, &pairs, dialect, zone);
         Ok(())
+    }
+}
+
+/// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값에는 `COLLATE BINARY`를 붙인다([`EditTarget`]의 `write_where`).
+fn write_key(
+    out: &mut String,
+    pairs: &[(&str, &Value)],
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) {
+    for (index, &(name, value)) in pairs.iter().enumerate() {
+        out.push_str(if index == 0 { " WHERE " } else { " AND " });
+        out.push_str(&quote_identifier(name, dialect));
+        out.push_str(" = ");
+        write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
+        if dialect == SqlDialect::Sqlite && matches!(value, Value::Text(_)) {
+            out.push_str(" COLLATE BINARY");
+        }
     }
 }

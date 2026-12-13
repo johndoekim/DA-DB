@@ -13,7 +13,8 @@
 //! 결과에 있으므로 `GROUP BY`·`DISTINCT`가 있어도 그렇다).
 
 use crate::catalog::{
-    ColumnKey, ColumnMeta, ConstraintKind, Nullability, ObjectDetail, ObjectInfo,
+    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Nullability, ObjectDetail,
+    ObjectInfo,
 };
 use crate::complete::same_name;
 use crate::result::OriginName;
@@ -24,7 +25,7 @@ mod sql;
 mod tests;
 mod value;
 
-pub use sql::EditSqlError;
+pub use sql::{EditSqlError, InsertSql, Reread};
 pub use value::{EditValueError, edit_kind, edit_text, edit_value};
 
 /// 고칠 테이블. 이름은 출처의 이름(DB가 준 원래 이름)이다.
@@ -44,6 +45,16 @@ pub struct EditTarget {
     relation: Box<str>,
     columns: Box<[Option<Box<str>>]>,
     key: Box<[usize]>,
+    auto_key: AutoKey,
+}
+
+/// 키를 서버가 번호로 매기는지(#104). `MySQL` 방언은 이 키를 주지 않은 새 행을 `LAST_INSERT_ID()`로 다시 읽는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoKey {
+    /// 모른다. 키가 여러 열이거나, 열 정보를 받지 않았거나, 키 열이 자동 번호가 아니다.
+    Unknown,
+    /// 키가 자동 번호 열 하나다.
+    Single,
 }
 
 impl EditTarget {
@@ -70,6 +81,32 @@ impl EditTarget {
     #[must_use]
     pub fn key(&self) -> &[usize] {
         &self.key
+    }
+
+    /// 테이블 열 정보([`Connection::relation_details`](crate::Connection::relation_details)의 열)로 키가 자동 번호 열
+    /// 하나인지 적는다(#104). 키가 한 열이고 그 열의 값이 자동 번호([`ColumnSource::Identity`])일 때만이다. 이름 비교는
+    /// [`same_name`](crate::same_name)을 따른다.
+    #[must_use]
+    pub fn with_column_sources(mut self, columns: &[ColumnDetail], dialect: SqlDialect) -> Self {
+        let auto = match *self.key {
+            [key] => self
+                .columns
+                .get(key)
+                .and_then(Option::as_deref)
+                .is_some_and(|name| {
+                    columns.iter().any(|column| {
+                        same_name(&column.meta.name, name, dialect)
+                            && matches!(column.source, Some(ColumnSource::Identity(_)))
+                    })
+                }),
+            _ => false,
+        };
+        self.auto_key = if auto {
+            AutoKey::Single
+        } else {
+            AutoKey::Unknown
+        };
+        self
     }
 }
 
@@ -213,6 +250,7 @@ pub fn edit_target(
             relation: relation.relation,
             columns,
             key,
+            auto_key: AutoKey::Unknown,
         }),
         (None, None) => Err(NotEditable::NoKey),
         (None, Some(&first)) => Err(NotEditable::KeyNotInResult { key: first.clone() }),
