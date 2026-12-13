@@ -71,6 +71,8 @@ pub const PANEL_KEY: (&str, &str) = ("ctrl-b", "Ctrl+B");
 const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Cmd+B)";
 #[cfg(not(target_os = "macos"))]
 const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Ctrl+B)";
+/// 접기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
+const COLLAPSE_LABEL: &str = "연결 패널 접기";
 /// 목록의 접근성 이름.
 const LIST_LABEL: &str = "연결과 스키마";
 const LOADING_TEXT: &str = "불러오는 중…";
@@ -703,17 +705,25 @@ impl ConnectionPanel {
         cx.notify();
     }
 
+    /// 아래 버튼, 새 항목 자리, Alt+Enter가 따르는 선택. 찾는 동안 결과에서 빠져 보이지 않는 행은 고르지 않은 것으로
+    /// 본다(#85 최종 검토: 보이지 않는 운영 연결을 끊거나 연결하지 않게). 고른 행 자체는 남아, 찾기 글을 지우면 다시
+    /// 보이고 다시 듣는다.
+    fn acting(&self, cx: &App) -> Option<RowKey> {
+        let key = self.selected?;
+        (self.folds() || self.row_index(key, cx).is_some()).then_some(key)
+    }
+
     /// 고른 연결 행. 패널 아래 버튼은 이것을 따른다. 트리 행을 고르면 `None`이다.
-    fn selected_connection(&self) -> Option<ConnectionId> {
-        match self.selected {
+    fn selected_connection(&self, cx: &App) -> Option<ConnectionId> {
+        match self.acting(cx) {
             Some(RowKey::Connection(id)) => Some(id),
             _ => None,
         }
     }
 
     /// 고른 폴더 행.
-    fn selected_folder(&self) -> Option<FolderId> {
-        match self.selected {
+    fn selected_folder(&self, cx: &App) -> Option<FolderId> {
+        match self.acting(cx) {
             Some(RowKey::Folder(id)) => Some(id),
             _ => None,
         }
@@ -723,7 +733,7 @@ impl ConnectionPanel {
     /// 연결이 든 폴더, 그 밖은 맨 위다.
     fn place_for_new(&self, cx: &App) -> Option<FolderId> {
         let list = self.store.read(cx).list();
-        let connection = match self.selected? {
+        let connection = match self.acting(cx)? {
             RowKey::Folder(id) => return list.folder(id).map(|folder| folder.id),
             RowKey::Connection(id)
             | RowKey::Node(LiveKey::Saved(id), _)
@@ -739,7 +749,7 @@ impl ConnectionPanel {
 
     /// 고른 폴더의 이름 바꾸기나 연결의 편집. 아래 편집 버튼이 부른다.
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_folder() {
+        match self.selected_folder(cx) {
             Some(id) => self.open_rename_folder(id, window, cx),
             None => self.emit_for_selected(PanelEvent::Edit, cx),
         }
@@ -747,7 +757,7 @@ impl ConnectionPanel {
 
     /// 고른 폴더나 연결의 삭제(확인을 받는다). 아래 삭제 버튼이 부른다.
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_folder() {
+        match self.selected_folder(cx) {
             Some(id) => self.confirm_delete_folder(id, window, cx),
             None => self.emit_for_selected(PanelEvent::Delete, cx),
         }
@@ -880,8 +890,8 @@ impl ConnectionPanel {
     }
 
     /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
-    fn selected_live(&self) -> Option<LiveKey> {
-        let key = match self.selected? {
+    fn selected_live(&self, cx: &App) -> Option<LiveKey> {
+        let key = match self.acting(cx)? {
             RowKey::Connection(id) => LiveKey::Saved(id),
             RowKey::Probe(index) => LiveKey::Probe(index),
             RowKey::Folder(_) | RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => {
@@ -913,7 +923,7 @@ impl ConnectionPanel {
     }
 
     fn emit_for_selected(&mut self, event: fn(ConnectionId) -> PanelEvent, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_connection() {
+        if let Some(id) = self.selected_connection(cx) {
             cx.emit(event(id));
         }
     }
@@ -1497,7 +1507,7 @@ impl ConnectionPanel {
 
     /// Alt+Enter. 고른 관계나 객체를 객체 패널에 연다.
     fn inspect_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(RowKey::Node(live, id)) = self.selected else {
+        let Some(RowKey::Node(live, id)) = self.acting(cx) else {
             return;
         };
         if let Some(request) = self.inspect_request(live, id, cx) {
@@ -2390,6 +2400,7 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                 .child(
                     Button::new("conn-panel-collapse")
                         .icon(IconName::PanelLeftClose)
+                        .accessibility_label(COLLAPSE_LABEL)
                         .ghost()
                         .small()
                         .tooltip(COLLAPSE_TOOLTIP)
@@ -2647,14 +2658,16 @@ impl Render for ConnectionPanel {
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
-        let selected = self.selected_connection().and_then(|id| store.profile(id));
+        let selected = self
+            .selected_connection(cx)
+            .and_then(|id| store.profile(id));
         let folder = self
-            .selected_folder()
+            .selected_folder(cx)
             .and_then(|id| store.list().folder(id));
         // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
         let can_act = ready && (selected.is_some() || folder.is_some());
         let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
-        let can_disconnect = self.selected_live().is_some();
+        let can_disconnect = self.selected_live(cx).is_some();
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
             .active()
@@ -2682,7 +2695,7 @@ impl Render for ConnectionPanel {
                     .label("끊기")
                     .disabled(!can_disconnect)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(key) = this.selected_live() {
+                        if let Some(key) = this.selected_live(cx) {
                             cx.emit(PanelEvent::Disconnect(key));
                         }
                     })),
@@ -2815,6 +2828,12 @@ impl ConnectionPanel {
     #[cfg(test)]
     pub fn search_input(&self) -> Entity<InputState> {
         self.search.clone()
+    }
+
+    /// 고른 행을 바꾸지 않고 목록에 포커스를 준다(테스트).
+    #[cfg(test)]
+    pub fn focus_list(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     /// 연결 행과 트리 행의 가상 목록. 키보드는 이 목록에 포커스가 있을 때 쓴다.

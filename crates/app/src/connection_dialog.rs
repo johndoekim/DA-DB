@@ -1240,7 +1240,7 @@ pub fn open_connection_dialog(
     window.open_dialog(cx, move |dialog, _, cx| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
-        let testing = form.read(cx).testing();
+        let testing = form.read(cx).testing(cx);
         let test_form = form.clone();
         // 바깥을 눌러 닫히면 친 값이 사라진다(#72 18-16). Esc와 취소는 그대로 닫는다.
         dialog

@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use dadb_config::KNOWN_HOSTS_FILE;
 use dadb_core::{AccessMode, SshFailure};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WeakEntity};
 
 use super::ssh_form::fill_bastion;
@@ -196,6 +197,34 @@ fn closing_dialog_drops_running_test(cx: &mut TestAppContext) {
     assert_eq!(state.opened.load(Ordering::SeqCst), 0);
     assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
     assert_eq!(profiles(cx, &view).len(), 0);
+}
+
+/// 테스트하는 동안 입력을 바꾸면 그 테스트를 버리고 단추를 바로 되살린다(최종 검토: 바닥 줄은 폼보다 먼저 그려진다).
+#[gpui_kit::test]
+fn edit_input_while_testing_restores_button(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    state.hold_connects.store(true, Ordering::SeqCst);
+    let form = new_form(cx, handle, &view, "pw");
+    click(cx, handle, "conn-form-test");
+    settle(cx, |_| state.connects.load(Ordering::SeqCst) == 1);
+    assert_eq!(
+        button_label(cx, handle, "conn-form-test").as_deref(),
+        Some("테스트 중…")
+    );
+
+    fill(cx, handle, &form, &[(FormField::Host, "db.internal")]);
+
+    // 입력을 바꾼 뒤 그려진 첫 프레임을 그대로 읽는다. 다시 그리면 폼이 이미 테스트를 버려 그 프레임은 맞다.
+    let drawn = cx
+        .update_window(handle, |_, window, _| {
+            window
+                .try_find("conn-form-test")
+                .and_then(|element| element.label().map(str::to_owned))
+        })
+        .unwrap();
+    assert_eq!(drawn.as_deref(), Some("연결 테스트"));
+    assert!(!disabled(cx, handle, "conn-form-test"));
+    state.connect_release.notify_waiters();
 }
 
 /// 입력을 바꾸면 결과를 지운다.

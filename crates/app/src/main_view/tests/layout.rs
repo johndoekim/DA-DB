@@ -177,6 +177,34 @@ fn fold_and_width_are_saved(cx: &mut TestAppContext) {
     settle(cx, |_| layout_text(&fixture).contains("collapsed = false"));
 }
 
+/// 시작할 때 쓰면 안 되던 파일은 그 실행에서 쓰지 않는다. 실행 중에 사용자가 고친 파일도 덮지 않는다(최종 검토).
+#[gpui_kit::test]
+fn broken_layout_at_start_is_not_written_later(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    write_layout(
+        &fixture,
+        "version = 1
+[connection_panel]
+width = \"wide\"
+",
+    );
+    let (handle, view) = open(cx, &fixture);
+    assert_eq!(panel_size(cx, &view), px(300.));
+
+    let fixed = "version = 1
+[connection_panel]
+width = 450
+";
+    write_layout(&fixture, fixed);
+    press(cx, handle, "ctrl-b");
+    press(cx, handle, "ctrl-b");
+    resize(cx, handle, &view, 400.);
+    cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(layout_text(&fixture), fixed);
+}
+
 /// 더 새 형식의 파일은 처음 값으로 그리고 덮어쓰지 않는다.
 #[gpui_kit::test]
 fn newer_layout_file_is_not_overwritten(cx: &mut TestAppContext) {

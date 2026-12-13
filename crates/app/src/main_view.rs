@@ -168,6 +168,8 @@ const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
 
 /// 접은 연결 패널 자리에 남는 띠의 너비.
 const RAIL_WIDTH: Pixels = px(32.);
+/// 펴기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
+const EXPAND_LABEL: &str = "연결 패널 펴기";
 
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
 /// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
@@ -421,7 +423,7 @@ impl MainView {
         let layout_store = io
             .clone()
             .zip(storage.config_dir.clone())
-            .map(|(io, dir)| LayoutStore::new(dir, io));
+            .and_then(|(io, dir)| LayoutStore::open(dir, io, &storage.layout));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
@@ -612,6 +614,7 @@ impl MainView {
             .child(
                 Button::new("conn-panel-expand")
                     .icon(IconName::PanelLeftOpen)
+                    .accessibility_label(EXPAND_LABEL)
                     .ghost()
                     .tooltip(format!("연결 패널 펴기 ({})", PANEL_KEY.1))
                     .on_click(cx.listener(|this, _, _, cx| {

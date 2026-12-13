@@ -10,8 +10,8 @@ use gpui_kit::{
 };
 
 use super::{
-    calls, child_count, click, connected, exists, expand_public, press, render, settle, shown,
-    toggle, tree_node, wait_tree,
+    calls, child_count, click, connected, disabled, exists, expand_public, press, render, settle,
+    shown, toggle, tree_node, wait_tree,
 };
 use crate::connection_panel::NO_MATCH_TEXT;
 use crate::main_view::MainView;
@@ -199,6 +199,59 @@ fn selection_survives_filter(cx: &mut TestAppContext) {
 
     search(cx, handle, &view, "");
     assert!(outline(cx, &view).contains(&"    *orders".to_owned()));
+}
+
+/// 찾는 동안 결과에서 빠져 보이지 않는 선택에는 아래 단추가 듣지 않는다(최종 검토). 보이는 선택과, 찾기 글을
+/// 지운 뒤의 선택에는 듣는다.
+#[gpui_kit::test]
+fn hidden_selection_does_not_act(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fx) = connected(cx);
+    click(cx, handle, ("conn-item", 0usize));
+    render(cx, handle);
+    let actions = [
+        "conn-connect",
+        "conn-disconnect",
+        "conn-edit",
+        "conn-delete",
+    ];
+    let enabled = |cx: &mut TestAppContext| actions.map(|id| !disabled(cx, handle, id));
+    assert_eq!(enabled(cx), [true; 4]);
+
+    search(cx, handle, &view, "로컬");
+    assert_eq!(enabled(cx), [true; 4], "보이는 선택은 그대로 듣는다");
+
+    search(cx, handle, &view, "zzz");
+    assert_eq!(enabled(cx), [false; 4]);
+
+    search(cx, handle, &view, "");
+    assert_eq!(enabled(cx), [true; 4]);
+}
+
+/// 찾는 동안 결과에서 빠진 관계에는 Alt+Enter가 듣지 않는다(최종 검토). 보이는 관계는 연다.
+#[gpui_kit::test]
+fn hidden_selection_is_not_inspected(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    expand_public(cx, handle, &view);
+    let orders = tree_node(cx, &view, &["public", "orders"]);
+    click(cx, handle, ("tree-name", orders as usize));
+    let focus_list = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let panel = view.read(cx).panel.clone();
+            panel.update(cx, |panel, cx| panel.focus_list(window, cx));
+        })
+        .unwrap();
+    };
+
+    search(cx, handle, &view, "users");
+    focus_list(cx);
+    press(cx, handle, "alt-enter");
+    cx.run_until_parked();
+    assert_eq!(calls(&state, "details:public.orders"), 0);
+
+    search(cx, handle, &view, "ord");
+    focus_list(cx);
+    press(cx, handle, "alt-enter");
+    settle(cx, |_| calls(&state, "details:public.orders") == 1);
 }
 
 /// 찾는 중에 불러온 자식도 찾기 글로 거른다.

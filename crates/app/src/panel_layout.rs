@@ -2,12 +2,13 @@
 //!
 //! 읽기는 앱이 뜰 때 설정 폴더를 찾는 시작 스레드가 한다(`main.rs`). 그래서 첫 화면부터 남긴 너비로 그린다. 쓰기는
 //! 끌기를 끝낼 때와 접고 펼 때 `dadb-io` 스레드에서 한다. 쓰기 바로 전에 파일을 다시 읽어, 이 빌드가 쓰면 안 되는
-//! 파일(더 높은 버전, 모르는 칸, 깨진 파일)이면 쓰지 않는다(설정 파일과 같은 규칙).
+//! 파일(더 높은 버전, 모르는 칸, 깨진 파일)이면 쓰지 않는다(설정 파일과 같은 규칙). 시작할 때 이미 그런 파일이었으면
+//! 그 실행에서는 아예 쓰지 않는다.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dadb_config::{SettingsProblem, UiLayout, read_layout, write_layout};
+use dadb_config::{LoadedLayout, SettingsProblem, UiLayout, read_layout, write_layout};
 use gpui_kit::{App, AppContext as _, Pixels, Task, px};
 
 use crate::connection_panel::{PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
@@ -21,8 +22,11 @@ pub struct LayoutStore {
 }
 
 impl LayoutStore {
-    pub fn new(dir: PathBuf, io: Arc<IoWorker>) -> Self {
-        Self { dir, io }
+    /// 시작할 때 읽은 결과가 `loaded`인 화면 배치 파일을 쓸 곳. 그 파일이 쓰면 안 되는 파일(더 새 버전, 모르는 칸,
+    /// 깨짐, 읽지 못함, 늦음)이었으면 `None`이라 그 실행에서는 쓰지 않는다(#85 최종 검토). 쓰기 전에 다시 읽기만 하면,
+    /// 시작할 때 잠깐 읽지 못했거나 실행 중에 고친 파일의 너비를 처음 값으로 덮는다.
+    pub fn open(dir: PathBuf, io: Arc<IoWorker>, loaded: &LoadedLayout) -> Option<Self> {
+        loaded.problem.is_none().then_some(Self { dir, io })
     }
 }
 

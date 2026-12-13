@@ -75,9 +75,10 @@ impl ConnectionForm {
         }
     }
 
-    /// 연결해 보는 중인지. 버튼을 끄고 글을 바꾼다.
-    pub fn testing(&self) -> bool {
-        matches!(self.test, TestState::Running { .. })
+    /// 지금 입력으로 연결해 보는 중인지. 버튼을 끄고 글을 바꾼다. 입력이 바뀐 테스트는 폼을 그릴 때 버리는데,
+    /// 대화상자 바닥 줄은 같은 프레임에 폼보다 먼저 그려져 여기서도 입력을 본다(#85 최종 검토).
+    pub fn testing(&self, cx: &App) -> bool {
+        matches!(&self.test, TestState::Running { key, .. } if *key == self.test_key(cx))
     }
 
     /// 보일 테스트 결과.
