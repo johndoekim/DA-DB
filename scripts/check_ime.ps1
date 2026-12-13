@@ -27,9 +27,12 @@ Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않�
 셀 값 편집(#71)은 결과 표 칸 안의 입력란, 셀 값(#71)은 값 패널의 에디터다. 고칠 수 있는 결과가 있어야 하므로 -Connect를 줄 때만
 확인한다. 컨테이너의 psql로 기본 키가 있는 표 dadbime(값 'imecell' 한 행)를 만들고, 에디터에서 그 표를 읽은 뒤 셀을 눌러
 고르고 F2로 입력란을 연다(처음 F2는 트리 연결로 고칠 수 있는지 판별한다). 입력란의 Enter는 글을 셀에 적용하고 입력란을 닫으므로,
-C3는 입력란이 닫히고 셀 이름이 '한글'인지 본 뒤 F2로 다시 연다. 끝나면 Esc로 입력란을 닫는다. 셀 값은 같은 셀에서 F7로 값 패널을
+C3는 입력란이 닫히고 '한글' 셀이 하나 늘었는지 본 뒤 F2로 다시 연다. 끝나면 Esc로 입력란을 닫는다. 셀 값은 같은 셀에서 F7로 값 패널을
 열고, '고치기' 단추가 있으면 누른다. 여러 줄 에디터라 C3는 SQL 에디터처럼 '한글' + 줄바꿈이다. 적용하지 않은 글과 셀 변경은
 저장하지 않고 앱을 끝낸다.
+새 행 값 편집(#104)은 표 끝에 더한 새 행의 칸 입력란이다. 셀 값 편집과 같은 결과(dadbime)를 쓴다. 표의 셀을 눌러 표에 포커스를
+주고 Alt+Insert로 새 행을 더한다. 입력란은 첫 고칠 수 있는 열(id)에서 열리므로 Esc로 닫고 오른쪽 화살표로 name 칸을 고른 뒤 F2로
+다시 연다. C3는 셀 값 편집과 같은 판정이다.
 이름 찾기(#85)는 연결 패널 머리글 아래의 찾기 칸이다. 빈 목록에서도 있다. 그 칸의 Enter는 이름이 맞는 첫 행으로 포커스를
 옮길 뿐 글을 바꾸지 않으므로 C3는 값이 '한글'인지 본다. 끝나면 칸을 비워 목록을 되돌린다.
 폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "+ 폴더" 버튼으로 연다. 그 창의 Enter는 저장이라 C3는 연결
@@ -79,7 +82,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '이름 찾기', '폴더 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '새 행 값 편집', '이름 찾기', '폴더 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -409,10 +412,13 @@ function Open-ExportTable {
 
 # 셀 편집(#71)에 쓰는 표의 셀 값. 다른 요소 이름과 겹치지 않는 글이다.
 $CellValue = 'imecell'
+# 셀 값 편집의 결과(dadbime)를 이미 만들었는지. 새 결과를 다시 실행하면 적용한 변경을 버릴지 묻는다.
+$script:cellReady = $false
 
 # 결과 표 칸 안의 입력란을 연다(#71). 측정 컨테이너에 기본 키가 있는 표를 만들고, 에디터에서 읽은 뒤 셀을 눌러 고르고 F2를 누른다.
 function Open-CellEditor {
   if (Find-Named '셀 값 편집') { return }
+  $script:cellReady = $true
   $null = $Connect -match '^(?<user>[^@]+)@[^:/]+:\d+/(?<db>.+)$'
   $sql = "CREATE TABLE IF NOT EXISTS dadbime (id int PRIMARY KEY, name text); " +
     "INSERT INTO dadbime VALUES (1, '$CellValue') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
@@ -435,14 +441,43 @@ function Open-CellEditor {
   '칸 입력란을 열었다' | Out-Host
 }
 
-# 골라 둔 셀에서 F2로 칸 입력란을 연다. 처음에는 고칠 수 있는지 판별한 뒤 열린다.
-function Open-CellEditorAgain {
+# 골라 둔 셀에서 F2로 칸 입력란을 연다. 처음에는 고칠 수 있는지 판별한 뒤 열린다. 새 행 칸이면 이름이 '새 행 값 편집'이다.
+function Open-CellEditorAgain([string]$label = '셀 값 편집') {
   Send-Vk 0x71
   $deadline = (Get-Date).AddSeconds(10)
-  while (-not (Find-Named '셀 값 편집')) {
-    if ((Get-Date) -gt $deadline) { throw 'F2로 칸 입력란이 열리지 않았다' }
+  while (-not (Find-Named $label)) {
+    if ((Get-Date) -gt $deadline) { throw "F2로 칸 입력란($label)이 열리지 않았다" }
     Start-Sleep -Milliseconds 200
   }
+}
+
+# 이름이 $name인 요소 수.
+function Measure-Named([string]$name) {
+  $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+  $script:root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition).Count
+}
+
+# 새 행(#104)의 name 칸 입력란을 연다. 셀 값 편집의 결과를 쓴다(없으면 먼저 만든다). 표의 셀을 눌러 표에 포커스를 주고
+# Alt+Insert로 새 행을 더한 뒤, id 칸에 열린 입력란을 닫고 오른쪽 name 칸에서 F2로 연다.
+function Open-NewRowEditor {
+  if (Find-Named '새 행 값 편집') { return }
+  if (-not $script:cellReady) { Open-CellEditor }
+  if (Find-Named '셀 값 편집') { Send-Vk 0x1B; Start-Sleep -Milliseconds 300 }
+  $cell = (Find-Named '한글') ?? (Find-Named $CellValue)
+  if (-not $cell) { throw '표의 셀을 찾지 못했다' }
+  Invoke-Element $cell
+  Start-Sleep -Milliseconds 300
+  Set-Hangul $false
+  Send-Vk 0x2D @($VK.MENU)
+  $deadline = (Get-Date).AddSeconds(10)
+  while (-not (Find-Named '새 행 값 편집')) {
+    if ((Get-Date) -gt $deadline) { throw 'Alt+Insert로 새 행 입력란이 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  Send-Vk 0x1B; Start-Sleep -Milliseconds 300
+  Send-Vk 0x27; Start-Sleep -Milliseconds 200
+  Open-CellEditorAgain '새 행 값 편집'
+  '새 행 입력란을 열었다' | Out-Host
 }
 
 # 연결 패널의 "+ 폴더"를 눌러 폴더 대화상자를 연다(#73). 이미 열려 있으면 그대로 둔다.
@@ -481,20 +516,22 @@ function Invoke-FolderEnterCase {
   Open-FolderDialog
 }
 
-# 칸 입력란의 C3. Enter는 글을 셀에 적용하고 입력란을 닫는다. 마지막 글자까지 들어갔는지는 셀 이름으로 보고, 다시 연다.
+# 칸 입력란의 C3. Enter는 글을 셀에 적용하고 입력란을 닫는다. 마지막 글자까지 들어갔는지는 '한글' 셀이 늘었는지로 보고(받은
+# 행의 칸이 이미 '한글'일 수 있다), 다시 연다.
 function Invoke-CellEnterCase([string]$target) {
   $element = Find-Named $target
   if (-not $element) { throw "입력란을 찾지 못했다: $target" }
   Clear-Target $element
+  $before = Measure-Named '한글'
   Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
   $deadline = (Get-Date).AddSeconds(3)
-  while (((Find-Named $target) -or -not (Find-Named '한글')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
-  $ok = (-not (Find-Named $target)) -and [bool](Find-Named '한글')
+  while (((Find-Named $target) -or (Measure-Named '한글') -le $before) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+  $ok = (-not (Find-Named $target)) -and ((Measure-Named '한글') -gt $before)
   $line = "{0} C3: {1} (Enter로 적용, 셀 '한글')" -f $target, $(if ($ok) { '통과' } else { '실패' })
   $line | Out-Host
   $script:report += $line
   if (-not $ok) { $script:failed++ }
-  Open-CellEditorAgain
+  Open-CellEditorAgain $target
 }
 
 # 값 패널의 에디터를 고칠 수 있게 연다(#71). 칸 입력란을 닫고(Esc) 같은 셀에서 F7로 패널을 연 뒤, '고치기'가 있으면 누른다.
@@ -676,10 +713,11 @@ try {
     $isFilter = $target -eq '거르기 값'
     $isTable = $target -eq '테이블 이름'
     $isCell = $target -eq '셀 값 편집'
+    $isNewRow = $target -eq '새 행 값 편집'
     $isPanel = $target -eq '셀 값'
     $isFolder = $target -eq '폴더 이름'
     $isSearch = $target -eq '이름 찾기'
-    if (($isFilter -or $isTable -or $isCell -or $isPanel) -and -not $Connect) {
+    if (($isFilter -or $isTable -or $isCell -or $isNewRow -or $isPanel) -and -not $Connect) {
       $line = "${target}: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)"
       $line | Out-Host
       $script:report += $line
@@ -689,6 +727,7 @@ try {
     if ($isFilter) { Open-FilterBar }
     if ($isTable) { Open-ExportTable }
     if ($isCell) { Open-CellEditor }
+    if ($isNewRow) { Open-NewRowEditor }
     if ($isPanel) { Open-PanelEditor }
     if ($isFolder) { Open-FolderDialog }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
@@ -702,7 +741,7 @@ try {
     if ($DialogFields -contains $target) {
       Invoke-DialogEnterCase $target
     }
-    elseif ($isCell) {
+    elseif ($isCell -or $isNewRow) {
       Invoke-CellEnterCase $target
     }
     elseif ($isFolder) {

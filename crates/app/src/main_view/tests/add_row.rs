@@ -1,8 +1,10 @@
 //! 행 추가(#104) 3단계: 표 끝의 새 행. 새 행은 보이는 받은 행 뒤에 그리고, 값을 주지 않은 칸은 `기본값`으로
-//! 흐리게 보인다. 저장은 [`super::edit_save`]에 있다.
+//! 흐리게 보인다. 저장은 [`super::add_row_save`]에 있다.
+
+use std::sync::atomic::Ordering;
 
 use gpui_kit::component::table::TableSelection;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::edit::{
@@ -14,10 +16,12 @@ use super::{
     add_marked_connection, button_label, click, click_sort, connect_item, exists, open_main_view,
     press, row_count, run_sql, scroll_live_to, set_catalog, settle, shown, wait_notice,
 };
-use crate::cell_edit::{ADD_ROW_LABEL, DEFAULT_CELL_TEXT};
+use crate::cell_edit::{ADD_ROW_LABEL, DEFAULT_CELL_TEXT, NEW_ROW_EDITOR_LABEL};
 use crate::fake_driver::FakeCatalog;
 use crate::main_view::MainView;
-use crate::query_state::{CHUNK_ROWS, EDIT_LAST_RESULT_TEXT, EDIT_READ_ONLY_TEXT};
+use crate::query_state::{
+    CHUNK_ROWS, EDIT_FETCHING_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_READ_ONLY_TEXT,
+};
 use crate::result_panel::{RevertCell, SetCellNull};
 
 /// `fake_items` 다섯 행 뒤 첫 새 행의 보이는 번호.
@@ -48,6 +52,17 @@ pub(super) fn new_cell(
 
 pub(super) fn new_rows(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
     cx.update(|cx| view.read(cx).results(cx).read(cx).new_row_count(cx))
+}
+
+/// 새 행 칸 입력란(접근성 이름이 받은 행의 칸과 다르다)에 든 글.
+fn new_editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find_by_label(NEW_ROW_EDITOR_LABEL)
+            .and_then(|editor| editor.value().map(str::to_owned))
+    })
+    .expect("창이 열려 있다")
 }
 
 /// `cell`을 오른쪽 눌러 연 메뉴에서 `label` 항목을 누른다.
@@ -113,7 +128,8 @@ fn add_row_appends_editable_row(cx: &mut TestAppContext) {
     // 첫 고칠 수 있는 열(`id`)을 고르고 편집기를 연다. 입력란은 비었고 안내 글이 `기본값`이다.
     assert_eq!(add_row(cx, handle, &view), (0, ID));
     assert_eq!(selection(cx, &view), TableSelection::Cell(FIRST_NEW, ID));
-    assert_eq!(editor_value(cx, handle).as_deref(), Some(""));
+    assert_eq!(new_editor_value(cx, handle).as_deref(), Some(""));
+    assert_eq!(editor_value(cx, handle), None);
     assert_eq!(
         new_cell(cx, &view, FIRST_NEW, NAME_EN),
         Some(default_cell())
@@ -280,10 +296,11 @@ fn open_result_stops_fetching_with_new_rows(cx: &mut TestAppContext) {
     run_sql(cx, handle, &view, "select * from fake_items limit 3000");
     assert_eq!(row_count(cx, &view), CHUNK_ROWS);
 
-    // 새 행은 표 끝이라 그 칸을 고르면 끝까지 스크롤한다. 그래도 더 받지 않는다.
+    // 새 행은 표 끝이라 그 칸을 고르면 끝까지 스크롤한다. 그래도 다음 묶음을 요청하지 않는다.
     assert_eq!(add_row(cx, handle, &view), (0, ID));
     press(cx, handle, "escape");
     scroll_live_to(cx, handle, &view, CHUNK_ROWS);
+    assert!(!chunk_pending(cx, &view));
     std::thread::sleep(std::time::Duration::from_millis(50));
     cx.run_until_parked();
     assert_eq!(row_count(cx, &view), CHUNK_ROWS);
@@ -297,6 +314,43 @@ fn open_result_stops_fetching_with_new_rows(cx: &mut TestAppContext) {
     press(cx, handle, "delete");
     scroll_live_to(cx, handle, &view, CHUNK_ROWS - 1);
     settle(cx, |cx| row_count(cx, &view) > CHUNK_ROWS);
+}
+
+/// 결과의 다음 묶음을 요청해 둔 동안인지.
+fn chunk_pending(cx: &mut TestAppContext, view: &Entity<MainView>) -> bool {
+    cx.update(|cx| view.read(cx).results(cx).read(cx).state(cx).chunk_pending())
+}
+
+/// 다음 묶음을 요청해 둔 동안에는 행을 더하지 않는다. 그 묶음이 새 행 앞에 붙으면 고른 칸(새 행)이 받은 행을
+/// 가리키게 된다. 묶음이 온 뒤에는 더한다.
+#[gpui_kit::test]
+fn add_row_waits_for_requested_chunk(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connect_items(cx);
+    state.hold_later_chunks.store(true, Ordering::SeqCst);
+    run_sql(cx, handle, &view, "select * from fake_items limit 3000");
+    assert_eq!(row_count(cx, &view), CHUNK_ROWS);
+    scroll_live_to(cx, handle, &view, CHUNK_ROWS - 1);
+    settle(cx, |cx| chunk_pending(cx, &view));
+
+    // 처음 고치려 하면 고칠 수 있는지 판별한 뒤에 더하려 한다. 그때 묶음을 기다리는 중이라 더하지 않는다.
+    click(cx, handle, "edit-add-row");
+    settle(cx, |cx| {
+        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_FETCHING_TEXT)
+    });
+    assert_eq!(new_rows(cx, &view), 0);
+    assert_eq!(editing_new(cx, &view), None);
+
+    // 묶음이 오면 더한다. 새 행은 그 묶음 뒤다.
+    scroll_live_to(cx, handle, &view, 0);
+    state.release.notify_one();
+    settle(cx, |cx| {
+        row_count(cx, &view) == 2 * CHUNK_ROWS && !chunk_pending(cx, &view)
+    });
+    assert_eq!(add_row(cx, handle, &view), (0, ID));
+    assert_eq!(
+        selection(cx, &view),
+        TableSelection::Cell(2 * CHUNK_ROWS, ID)
+    );
 }
 
 #[gpui_kit::test]

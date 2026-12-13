@@ -39,15 +39,15 @@ use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::cell_edit::{
     ADD_ROW_LABEL, CELL_EDITOR_MAX_BYTES, DEFAULT_CELL_TEXT, EDITOR_LABEL, EditBuffer, EditColumns,
-    NewCell, NewRowRead, ReadBack, SaveSql, SavedEdits, read_back,
+    NEW_ROW_EDITOR_LABEL, NewCell, NewRowRead, ReadBack, SaveSql, SavedEdits, read_back,
 };
 use crate::query_state::{
-    EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_KEY_CLASH_TEXT,
-    EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT, EDIT_LONG_TEXT, EDIT_MULTILINE_TEXT,
-    EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_PANEL_DROPPED_TEXT, EDIT_SAVE_CANCELLING_TEXT,
-    EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT,
-    edit_count_text, edit_target_failed_text, query_error_text, save_text, saving_text,
-    with_new_row_notes,
+    EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_FETCHING_TEXT,
+    EDIT_KEY_CLASH_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT, EDIT_LONG_TEXT,
+    EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_PANEL_DROPPED_TEXT,
+    EDIT_SAVE_CANCELLING_TEXT, EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT,
+    EDIT_SORTING_TEXT, edit_count_text, edit_target_failed_text, query_error_text, save_text,
+    saving_text, with_new_row_notes,
 };
 use crate::session::{RunId, SaveError, SaveOutcome, Saved, SessionHandle};
 use crate::value_panel::{CellEditing, ValuePanel};
@@ -451,6 +451,10 @@ impl ResultTableDelegate {
         if self.cell_ref(row, col) != Some(editor.cell) {
             return None;
         }
+        let label = match editor.cell.0 {
+            RowRef::Received(_) => EDITOR_LABEL,
+            RowRef::New(_) => NEW_ROW_EDITOR_LABEL,
+        };
         // 입력란 안의 오른쪽 누름이 칸(GPUI Kit)에 닿으면 표 메뉴가 열려 포커스를 가져가고 편집기가 닫힌다.
         // 누름을 여기서 멈춘다. 왼쪽 누름은 같은 칸을 다시 고를 뿐이라(행 머리가 있어 행으로 넓히지 않는다) 둔다.
         Some(
@@ -461,7 +465,7 @@ impl ResultTableDelegate {
                 .child(
                     Input::new(&editor.input)
                         .xsmall()
-                        .aria_label(EDITOR_LABEL)
+                        .aria_label(label)
                         .when(DRAWN_INPUT_MENU, |input| {
                             input.context_menu(|menu, _, _| menu)
                         }),
@@ -472,10 +476,11 @@ impl ResultTableDelegate {
 
     /// 열·범위 복사가 덮어 쓸 변경. 변경이 없으면 `None`(복사하지 않는다).
     pub(super) fn edit_overlay(&self) -> Option<(EditBuffer, EditColumns)> {
-        if self.edit.buffer.is_empty() {
+        let received = self.edit.buffer.received_only();
+        if received.is_empty() {
             return None;
         }
-        Some((self.edit.buffer.clone(), self.edit.columns()?.clone()))
+        Some((received, self.edit.columns()?.clone()))
     }
 
     /// 보이는 고른 것의 받은 행들: 범위가 있으면 그 행들, 셀이나 행을 골랐으면 그 행. 열을 골랐으면 없다.
@@ -622,8 +627,13 @@ impl ResultPanel {
         }
     }
 
-    /// 새 행을 더하고 그 행의 첫 고칠 수 있는 칸을 골라 편집기를 연다. 열린 편집기는 먼저 적용한다.
+    /// 새 행을 더하고 그 행의 첫 고칠 수 있는 칸을 골라 편집기를 연다. 열린 편집기는 먼저 적용한다. 요청해 둔 묶음이
+    /// 아직 오지 않았으면 더하지 않는다(그 묶음이 새 행 앞에 붙어 고른 칸이 받은 행을 가리킨다).
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.read(cx).delegate().state.chunk_pending() {
+            self.set_notice(EDIT_FETCHING_TEXT, cx);
+            return;
+        }
         let editing = self.live.read(cx).delegate().edit.editor.is_some();
         if editing && !self.apply_editor(AfterClose::Keep, window, cx) {
             return;
@@ -1470,7 +1480,8 @@ impl ResultPanel {
             let count = saving.count;
             let mut notes = (0, false);
             if let Ok(saved) = result {
-                let removed = !saving.saved.removed.is_empty();
+                // 지운 행이 빠지거나 새 행이 다시 읽은 행으로 바뀌면(읽지 못한 행은 빠진다) 보이는 번호가 달라진다.
+                let moved = !saving.saved.removed.is_empty() || !saving.new_rows.is_empty();
                 let back = delegate.read_back(&saving.new_rows, &saved.rows);
                 notes = (
                     back.unread,
@@ -1478,7 +1489,7 @@ impl ResultPanel {
                 );
                 apply_saved(delegate, saving.saved, back, cx);
                 delegate.edit.saved_uncommitted |= saved.outcome == SaveOutcome::InTransaction;
-                if removed {
+                if moved {
                     table.clear_selection(cx);
                 }
                 table.refresh(cx);

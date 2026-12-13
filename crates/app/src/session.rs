@@ -157,6 +157,7 @@ impl SaveError {
             SaveFailure::TransactionFailed
             | SaveFailure::Cancelled
             | SaveFailure::RowsAffected { .. }
+            | SaveFailure::NotReturned { .. }
             | SaveFailure::CommitRolledBack => false,
         };
         failure || matches!(&self.undo, Undo::Failed(error) if lost(error))
@@ -176,6 +177,8 @@ pub enum SaveFailure {
     Statement { index: usize, error: QueryError },
     /// 문장의 영향받은 행이 1이 아니다(행이 바뀌었거나 지워졌다).
     RowsAffected { index: usize, rows: Option<u64> },
+    /// 새 행의 `INSERT … RETURNING`(#104)이 행 하나를 돌려주지 않았다(트리거나 규칙이 넣을 행을 바꿨다).
+    NotReturned { index: usize, rows: Option<u64> },
     /// 커밋(`COMMIT`, `RELEASE SAVEPOINT`)이 실패했다.
     Commit(QueryError),
     /// 서버가 커밋 문장을 롤백으로 끝냈다.
@@ -1136,6 +1139,9 @@ async fn save(
             match checked(statement.check, sent) {
                 Ok(Checked::Read(row)) => rows.push(row),
                 Ok(Checked::Done) => {}
+                Err(rows) if matches!(statement.check, SaveCheck::ReturnsRow) => {
+                    break 'saving SaveFailure::NotReturned { index, rows };
+                }
                 Err(rows) => break 'saving SaveFailure::RowsAffected { index, rows },
             }
         }
@@ -1166,7 +1172,8 @@ enum Checked {
     Read(Option<Box<[Value]>>),
 }
 
-/// 저장 문장의 답을 확인 방법대로 본다. 맞지 않으면 영향받은 행 수([`SaveFailure::RowsAffected`]의 `rows`).
+/// 저장 문장의 답을 확인 방법대로 본다. 맞지 않으면 영향받은 행 수([`SaveFailure::RowsAffected`]·
+/// [`SaveFailure::NotReturned`]의 `rows`).
 fn checked(check: SaveCheck, sent: Sent) -> Result<Checked, Option<u64>> {
     match (check, sent) {
         (

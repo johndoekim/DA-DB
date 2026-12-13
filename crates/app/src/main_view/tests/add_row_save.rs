@@ -5,21 +5,25 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dadb_core::{SqlDialect, Value, quote_identifier};
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::add_row::{add_row, new_rows};
 use super::edit::{
-    ID, ITEMS, NAME_EN, dispatch, edit, edit_count, items, select_cell, type_in_editor,
+    ID, ITEMS, NAME_EN, connect_items, dispatch, edit, edit_count, items, select_cell, selection,
+    type_in_editor,
 };
 use super::{
     ConnectionStatus, Fixture, click, connect_with, executed, live_cell, open_main_view, press,
-    row_count, run_sql, set_catalog, settle, shown, wait_gone, wait_notice, wait_shown,
+    query_state, row_count, run_sql, set_catalog, settle, shown, wait_gone, wait_notice,
+    wait_shown,
 };
 use crate::confirm_dialog::SAVE_SQL_LABEL;
 use crate::fake_driver::{FakeCatalog, FakeState, FakeWrite};
 use crate::fake_result::fake_columns;
 use crate::main_view::MainView;
+use crate::query_state::QueryState;
 use crate::result_panel::FilterByValue;
 
 /// `fake_items`의 열 이름을 `dialect`대로 따옴표 쳐 `, `로 잇는다(다시 읽는 열 목록).
@@ -132,11 +136,48 @@ fn saved_new_row_is_read_back(cx: &mut TestAppContext) {
     assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
     assert_eq!(edit_count(cx, &view), 0);
     assert_eq!(new_rows(cx, &view), 0);
-    // 다시 읽은 행이 받은 행 끝에 붙는다. 주지 않은 칸은 서버가 정한 값이다.
+    // 다시 읽은 행이 받은 행 끝에 붙는다. 주지 않은 칸은 서버가 정한 값이다. 상태 줄의 행 수도 는다.
     assert_eq!(row_count(cx, &view), 6);
+    assert_eq!(query_state(cx, &view), QueryState::Done { rows: 6 });
     assert_eq!(live_cell(cx, &view, 5, ID).as_deref(), Some("77"));
     assert_eq!(live_cell(cx, &view, 5, NAME_EN).as_deref(), Some("server"));
     assert_eq!(live_cell(cx, &view, 5, 1).as_deref(), Some("NULL"));
+}
+
+/// 식 열(테이블 열이 아닌 열)이 든 결과: 다시 읽는 열은 테이블 열뿐이고, 다시 읽은 새 행의 식 열 칸은 NULL이다.
+/// 저장 글 뒤에 알린다.
+#[gpui_kit::test]
+fn saved_new_row_blanks_expression_column(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connect_items(cx);
+    run_sql(cx, handle, &view, "select * from fake_items calc limit 5");
+    add_row_with_id(cx, handle, &view, "77");
+    let calc = fake_columns().len() - 1;
+    let mut back = server_row(77, "server");
+    back.truncate(calc);
+    push_writes(&state, [FakeWrite::Returned(vec![back])]);
+    let list = fake_columns()
+        .iter()
+        .take(calc)
+        .map(|column| quote_identifier(&column.name, SqlDialect::Postgres))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    open_save(cx, handle);
+    assert_eq!(
+        shown_sql(cx, handle),
+        Some(format!(
+            "INSERT INTO public.fake_items (id) VALUES (77) RETURNING {list};"
+        ))
+    );
+    confirm_save(cx, handle, &view);
+
+    assert_eq!(
+        wait_notice(cx, handle),
+        "변경 1건을 저장했다. 새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)"
+    );
+    assert_eq!(row_count(cx, &view), 6);
+    assert_eq!(live_cell(cx, &view, 5, NAME_EN).as_deref(), Some("server"));
+    assert_eq!(live_cell(cx, &view, 5, calc).as_deref(), Some("NULL"));
 }
 
 #[gpui_kit::test]
@@ -233,6 +274,8 @@ fn mysql_rereads_given_key_and_leaves_out_unread_row(cx: &mut TestAppContext) {
     assert_eq!(row_count(cx, &view), 6);
     assert_eq!(live_cell(cx, &view, 5, ID).as_deref(), Some("77"));
     assert_eq!(new_rows(cx, &view), 0);
+    // 고른 칸(둘째 새 행, 보이는 6행)은 표 밖이 되므로 푼다.
+    assert_eq!(selection(cx, &view), TableSelection::None);
 }
 
 #[gpui_kit::test]
@@ -253,6 +296,7 @@ fn reread_finding_no_row_is_not_failure(cx: &mut TestAppContext) {
     );
     assert_eq!(row_count(cx, &view), 5);
     assert_eq!(edit_count(cx, &view), 0);
+    assert_eq!(selection(cx, &view), TableSelection::None);
 }
 
 #[gpui_kit::test]

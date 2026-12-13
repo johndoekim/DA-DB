@@ -548,7 +548,7 @@ async fn returning_must_give_one_row() {
         assert!(
             matches!(
                 error.failure,
-                SaveFailure::RowsAffected { index: 1, rows: Some(got) } if got == count
+                SaveFailure::NotReturned { index: 1, rows: Some(got) } if got == count
             ),
             "{count}: {error:?}"
         );
@@ -558,6 +558,29 @@ async fn returning_must_give_one_row() {
             Some("ROLLBACK")
         );
     }
+}
+
+/// 돌려받은 행을 받는 동안(`RETURNING`의 다음 묶음) 취소하면 다음 문장을 보내지 않고 되돌린다.
+#[tokio::test]
+async fn cancel_while_reading_returned_rows() {
+    let (session, mut events, state) = connected().await;
+    state.write_results.lock().unwrap().extend([
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::ReturnedThenWait(vec![row(&[7, 1])]),
+    ]);
+    session.handle().save(SAVE, insert_steps());
+    wait_for(|| executed(&state).len() == 3).await;
+
+    session.handle().cancel(SAVE);
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.failure, SaveFailure::Cancelled), "{error:?}");
+    assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
+    let sqls: Vec<String> = insert_steps().into_iter().map(|step| step.sql).collect();
+    assert_eq!(
+        executed(&state),
+        ["BEGIN", sqls[0].as_str(), sqls[1].as_str(), "ROLLBACK"]
+    );
 }
 
 /// 다시 읽는 `SELECT`가 행 하나를 내지 않으면 다시 읽지 못한 것으로 두고 저장은 마친다.

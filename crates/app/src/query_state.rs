@@ -37,6 +37,11 @@ pub fn with_new_row_notes(mut text: String, unread: usize, blank_expressions: bo
     text
 }
 
+/// 저장 실패 글의 행 수: `3개`, 모르면 `알 수 없는 수의`.
+fn row_count_text(rows: Option<u64>) -> String {
+    rows.map_or_else(|| "알 수 없는 수의".to_owned(), |rows| format!("{rows}개"))
+}
+
 /// 셀 편집 저장의 결과(#71). 알림 줄에 보인다. `count`는 저장한 변경 건수다.
 pub fn save_text(
     result: &Result<crate::session::Saved, Box<crate::session::SaveError>>,
@@ -81,14 +86,16 @@ pub fn save_text(
             index + 1,
             query_error_text(error)
         ),
-        SaveFailure::RowsAffected { index, rows } => {
-            let rows =
-                rows.map_or_else(|| "알 수 없는 수의".to_owned(), |rows| format!("{rows}개"));
-            format!(
-                "{}번째 문장이 {rows} 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다",
-                index + 1
-            )
-        }
+        SaveFailure::RowsAffected { index, rows } => format!(
+            "{}번째 문장이 {} 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다",
+            index + 1,
+            row_count_text(*rows)
+        ),
+        SaveFailure::NotReturned { index, rows } => format!(
+            "{}번째 문장(새 행)이 {} 행을 돌려줬다(1개여야 한다). 트리거나 규칙이 넣을 행을 바꿨을 수 있다",
+            index + 1,
+            row_count_text(*rows)
+        ),
         SaveFailure::Commit(error) => format!("커밋하지 못했다: {}", query_error_text(error)),
         SaveFailure::CommitRolledBack => COMMIT_ROLLED_BACK_TEXT.to_owned(),
     };
@@ -975,6 +982,15 @@ impl QueryState {
         }
     }
 
+    /// 요청해 둔 묶음이 아직 표에 붙을 수 있는지(#104). 다음 묶음을 요청해 두었거나, 취소를 보냈어도 그 묶음이 먼저 올
+    /// 수 있다.
+    pub fn chunk_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Streaming { fetching: true, .. } | Self::Cancelling { .. }
+        )
+    }
+
     /// 취소 버튼을 보여 줄 때인지. 다 받지 않은 결과가 열려 있으면 서버 쿼리가 아직 돌고 있다.
     pub fn can_cancel(&self) -> bool {
         match self {
@@ -1323,6 +1339,9 @@ pub fn edit_count_text(count: usize) -> String {
 
 /// 변경을 저장하는 동안 고치거나 다시 실행하려 했다.
 pub const EDIT_SAVING_TEXT: &str = "변경을 저장하는 중이다";
+/// 다음 묶음을 받는 중에 행을 더하려 했다(#104). 새 행은 받은 행 뒤라, 그 묶음이 오면 새 행이 밀려 고른 칸이 다른
+/// 행을 가리킨다.
+pub const EDIT_FETCHING_TEXT: &str = "받는 중인 행이 온 뒤 행을 더한다";
 /// 정렬·거르기 작업 중에 저장하려 했다. 저장 전 행으로 만든 순서가 반영한 뒤에 걸리면 다른 행이 보인다.
 pub const EDIT_SORTING_TEXT: &str = "정렬·거르기가 끝난 뒤 저장한다";
 /// 이 탭이 연결에서 일하는 중(실행, 취소, 내보내기)에 저장하려 했다.
@@ -1850,6 +1869,16 @@ mod tests {
                     Undo::Failed(QueryError::ConnectionLost("x".into())),
                 ),
                 "커밋하지 못했다: syntax error at or near \"fake\" (SQLSTATE 42601). 되돌리지 못했다: 연결이 끊겼습니다. 다시 연결한다. 트랜잭션 상태를 보고 롤백한다",
+            ),
+            (
+                failed(
+                    SaveFailure::NotReturned {
+                        index: 1,
+                        rows: Some(0),
+                    },
+                    Undo::RolledBack,
+                ),
+                "2번째 문장(새 행)이 0개 행을 돌려줬다(1개여야 한다). 트리거나 규칙이 넣을 행을 바꿨을 수 있다. 저장하지 않고 되돌렸다",
             ),
             (
                 failed(SaveFailure::CommitRolledBack, Undo::RolledBack),

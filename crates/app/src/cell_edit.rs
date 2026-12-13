@@ -13,7 +13,8 @@ use dadb_core::{
     same_name,
 };
 
-/// 한 번에 저장할 수 있는 변경 건수(문장 수). 범위 전체를 지울 표시하면 10만 개 `DELETE`가 될 수 있다.
+/// 한 번에 저장할 수 있는 변경 건수. 고친 행·지울 행·새 행을 하나씩 센다(`MySQL` 방언에서 다시 읽는 새 행은 문장이
+/// 둘이다). 범위 전체를 지울 표시하면 10만 개 `DELETE`가 될 수 있다.
 pub const SAVE_LIMIT: usize = 1_000;
 /// 칸 안 입력란에서 고치는 값 글의 최대 크기(바이트). 넘으면 값 패널에서 고친다. 한 줄 입력란은 글 전체의 모양을
 /// 한 번에 만든다.
@@ -21,6 +22,8 @@ pub const CELL_EDITOR_MAX_BYTES: usize = 4 << 10;
 
 /// 칸 안 입력란의 접근성 이름.
 pub const EDITOR_LABEL: &str = "셀 값 편집";
+/// 새 행(#104) 칸 입력란의 접근성 이름. 화면 낭독기가 받은 행의 칸과 구별하게 한다.
+pub const NEW_ROW_EDITOR_LABEL: &str = "새 행 값 편집";
 /// 새 행(#104)에서 값을 주지 않은 칸의 글. 그 열은 `INSERT`에서 빠져 DB 기본값이 된다.
 pub const DEFAULT_CELL_TEXT: &str = "기본값";
 /// 새 행을 더하는 단추와 메뉴 항목의 이름(#104).
@@ -218,6 +221,16 @@ pub struct SavedEdits {
 }
 
 impl EditBuffer {
+    /// 받은 행의 변경만 든 사본(#104). 받은 행만 보는 작업(복사)에 넘긴다. 새 행의 값은 베끼지 않는다.
+    pub fn received_only(&self) -> Self {
+        Self {
+            cells: self.cells.clone(),
+            deleted: self.deleted.clone(),
+            new_rows: Vec::new(),
+            revision: self.revision,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.deleted.is_empty() && self.new_rows.is_empty()
     }
