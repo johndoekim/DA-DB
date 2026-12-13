@@ -71,6 +71,9 @@ pub enum SshFailure {
         /// 그 파일의 줄 번호(1부터).
         line: usize,
     },
+    /// 서버가 내민 키가 `known_hosts`에서 철회(`@revoked`)된 키다. 묻지 않고 연결하지 않는다.
+    #[error("SSH 서버의 호스트 키가 철회되었습니다")]
+    RevokedHostKey(Box<HostKey>),
     /// 서버가 인증을 거절했다.
     #[error("SSH 서버가 인증을 거절했습니다")]
     AuthRejected {

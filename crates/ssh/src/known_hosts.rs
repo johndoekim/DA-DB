@@ -1,12 +1,14 @@
 //! `known_hosts` 내용으로 호스트 키를 판단한다. 파일은 부르는 쪽이 읽는다.
 //!
-//! 이름이 그대로 적힌 줄(`호스트`, `[호스트]:포트`)과 감춘 줄(`|1|소금|해시`)을 본다. `@cert-authority`와 `@revoked`,
-//! 와일드카드 줄은 보지 않는다. 그런 줄만 있는 호스트는 처음 보는 호스트다. 읽지 못하는 줄은 건너뛴다.
+//! 이름이 그대로 적힌 줄(`호스트`, `[호스트]:포트`)과 감춘 줄(`|1|소금|해시`)을 본다. `@revoked` 줄의 키는 호스트
+//! 패턴과 상관없이 철회된 키로 보고 거절한다. `OpenSSH`는 패턴이 맞는 줄만 보지만, 철회된 키는 어느 호스트에서든 믿을 수
+//! 없다. `@cert-authority`와 와일드카드 줄은 보지 않는다. 그런 줄만 있는 호스트는 처음 보는 호스트다. 읽지 못하는 줄은
+//! 건너뛴다.
 
 use std::path::{Path, PathBuf};
 
 use ring::hmac;
-use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns};
+use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns, Marker};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 
 /// `known_hosts` 파일 하나의 경로와 내용. 경로는 바뀐 키를 알릴 때 쓴다.
@@ -25,9 +27,19 @@ pub(crate) struct KnownKey<'a> {
     key: PublicKey,
 }
 
+/// 호스트 하나를 판단하는 데 쓰는 키.
+pub(crate) struct HostKeys<'a> {
+    /// 이 호스트에 저장된 키. 철회된 키는 빠진다.
+    known: Vec<KnownKey<'a>>,
+    /// `@revoked` 줄의 키. 호스트 패턴은 보지 않는다.
+    revoked: Vec<PublicKey>,
+}
+
 /// 서버가 내민 키의 판단.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
+    /// 철회된 키다. 같은 키가 저장되어 있어도 믿지 않는다.
+    Revoked,
     /// 저장된 키와 같다.
     Trusted,
     /// 이 호스트에 저장된 키가 없다.
@@ -36,33 +48,45 @@ pub(crate) enum Verdict {
     Changed { file: PathBuf, line: usize },
 }
 
-/// `files`에서 `host`의 `port`에 저장된 키를 모두 찾는다.
-pub(crate) fn known_keys<'a>(
-    files: &'a [KnownHostsFile],
-    host: &str,
-    port: u16,
-) -> Vec<KnownKey<'a>> {
+/// `files`에서 `host`의 `port`에 저장된 키와 철회된 키를 모두 찾는다.
+pub(crate) fn host_keys<'a>(files: &'a [KnownHostsFile], host: &str, port: u16) -> HostKeys<'a> {
     let name = known_name(host, port);
-    files
-        .iter()
-        .flat_map(|file| {
-            // Windows의 편집기가 파일 앞에 넣는 표시(BOM)는 첫 줄의 이름이 아니다.
-            file.text
-                .trim_start_matches('\u{feff}')
-                .lines()
-                .zip(1..)
-                .map(move |(text, line)| (file, text, line))
-        })
-        .filter_map(|(file, text, line)| {
-            let entry: Entry = single_spaced(text).parse().ok()?;
-            let usable = entry.marker().is_none() && matches_name(entry.host_patterns(), &name);
-            usable.then(|| KnownKey {
+    let mut known = Vec::new();
+    let mut revoked = Vec::new();
+    for (file, text, line) in lines(files) {
+        let Ok(entry) = single_spaced(text).parse::<Entry>() else {
+            continue;
+        };
+        match entry.marker() {
+            Some(Marker::Revoked) => revoked.push(entry.public_key().clone()),
+            None if matches_name(entry.host_patterns(), &name) => known.push(KnownKey {
                 file: &file.path,
                 line,
                 key: entry.public_key().clone(),
-            })
-        })
-        .collect()
+            }),
+            _ => {}
+        }
+    }
+    known.retain(|known| !is_revoked(&revoked, &known.key));
+    HostKeys { known, revoked }
+}
+
+/// 파일마다의 줄과 줄 번호(1부터).
+fn lines(files: &[KnownHostsFile]) -> impl Iterator<Item = (&KnownHostsFile, &str, usize)> {
+    files.iter().flat_map(|file| {
+        // Windows의 편집기가 파일 앞에 넣는 표시(BOM)는 첫 줄의 이름이 아니다.
+        file.text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .zip(1..)
+            .map(move |(text, line)| (file, text, line))
+    })
+}
+
+fn is_revoked(revoked: &[PublicKey], key: &PublicKey) -> bool {
+    revoked
+        .iter()
+        .any(|revoked| revoked.key_data() == key.key_data())
 }
 
 /// 칸 사이를 공백 하나로 맞춘 줄. `ssh`는 탭과 여러 칸도 받지만 `Entry`는 공백 하나만 받는다.
@@ -93,7 +117,11 @@ fn matches_name(patterns: &HostPatterns, name: &str) -> bool {
 
 /// 서버가 내민 키를 저장된 키와 견준다. 저장된 키가 있으면 종류가 달라도 같은 것이 없으면 바뀐 것이다.
 /// 종류만 다르다고 처음 보는 키로 묻으면, 중간자가 저장되지 않은 종류의 키를 내밀어 확인 창을 띄울 수 있다.
-pub(crate) fn verdict(known: &[KnownKey<'_>], offered: &PublicKey) -> Verdict {
+pub(crate) fn verdict(keys: &HostKeys<'_>, offered: &PublicKey) -> Verdict {
+    if is_revoked(&keys.revoked, offered) {
+        return Verdict::Revoked;
+    }
+    let known = &keys.known;
     if known
         .iter()
         .any(|known| known.key.key_data() == offered.key_data())
@@ -111,8 +139,10 @@ pub(crate) fn verdict(known: &[KnownKey<'_>], offered: &PublicKey) -> Verdict {
         })
 }
 
-/// 서버에 요구할 호스트 키 종류. 저장된 종류를 앞에 둔다. SHA-1로 서명하는 `ssh-rsa`는 넣지 않는다.
-pub(crate) fn host_key_algorithms(known: &[KnownKey<'_>]) -> Vec<Algorithm> {
+/// 서버에 요구할 호스트 키 종류. 저장된 종류를 앞에 둔다(철회된 키는 치지 않는다). SHA-1로 서명하는 `ssh-rsa`는
+/// 넣지 않는다.
+pub(crate) fn host_key_algorithms(keys: &HostKeys<'_>) -> Vec<Algorithm> {
+    let known = &keys.known;
     let mut algorithms = vec![
         Algorithm::Ed25519,
         Algorithm::Ecdsa {
@@ -151,7 +181,7 @@ mod tests {
 
     use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 
-    use super::{KnownHostsFile, Verdict, host_key_algorithms, known_keys, verdict};
+    use super::{KnownHostsFile, Verdict, host_key_algorithms, host_keys, verdict};
 
     const ED25519: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP6UG1Wpq02F8lMC+rri1kUIDh1weBR3IStdSwSRUxQH";
@@ -180,7 +210,7 @@ mod tests {
     }
 
     fn judge_all(files: &[KnownHostsFile], host: &str, port: u16, offered: &str) -> Verdict {
-        verdict(&known_keys(files, host, port), &key(offered))
+        verdict(&host_keys(files, host, port), &key(offered))
     }
 
     fn changed(path: &str, line: usize) -> Verdict {
@@ -278,12 +308,68 @@ mod tests {
     #[test]
     fn markers_and_wildcards_are_ignored() {
         let text = format!(
-            "@cert-authority bastion {ED25519}\n@revoked bastion {ED25519}\n*.example.com {ED25519}\nbast?on {ED25519}\n"
+            "@cert-authority bastion {ED25519}\n*.example.com {ED25519}\nbast?on {ED25519}\n"
         );
 
         for host in ["bastion", "a.example.com"] {
             assert_eq!(judge(&text, host, 22, ED25519), Verdict::New, "{host}");
         }
+    }
+
+    /// 철회된 키는 같은 키의 보통 줄이 있어도, 호스트 패턴이 달라도, 다른 파일에 있어도 믿지 않는다.
+    #[test]
+    fn revoked_key_is_refused_even_with_plain_line() {
+        let cases = [
+            format!("bastion {ED25519}\n@revoked bastion {ED25519}\n"),
+            format!("@revoked bastion {ED25519}\nbastion {ED25519}\n"),
+            format!("bastion {ED25519}\n@revoked other.example.com {ED25519}\n"),
+            format!("bastion {ED25519}\n@revoked  *\t{ED25519} 설명\n"),
+            format!("{HASHED}@revoked * {ED25519}\n"),
+        ];
+        for text in cases {
+            for host in ["bastion", "bastion.example.com"] {
+                assert_eq!(
+                    judge(&text, host, 22, ED25519),
+                    Verdict::Revoked,
+                    "{host}, {text}"
+                );
+            }
+        }
+        let files = [
+            file("app", &format!("bastion {ED25519}\n")),
+            file("user", &format!("@revoked * {ED25519}\n")),
+        ];
+        assert_eq!(judge_all(&files, "bastion", 22, ED25519), Verdict::Revoked);
+    }
+
+    /// `@revoked` 줄만 있는 호스트가 그 키를 내밀면 처음 보는 키로 묻지 않는다. 다른 키는 다른 줄로 판단한다.
+    #[test]
+    fn revoked_only_is_not_new() {
+        let revoked = format!("@revoked * {ED25519}\n");
+
+        assert_eq!(judge(&revoked, "bastion", 22, ED25519), Verdict::Revoked);
+        assert_eq!(judge(&revoked, "bastion", 22, OTHER), Verdict::New);
+
+        let with_other = format!("{revoked}bastion {OTHER}\n");
+        assert_eq!(judge(&with_other, "bastion", 22, ED25519), Verdict::Revoked);
+        assert_eq!(judge(&with_other, "bastion", 22, OTHER), Verdict::Trusted);
+        assert_eq!(
+            judge(&with_other, "bastion", 22, ECDSA),
+            changed("known_hosts", 2)
+        );
+    }
+
+    /// 철회된 키는 저장된 키로 치지 않는다. 그 종류를 앞에 두지 않고, 다른 키를 내밀면 처음 보는 키다.
+    #[test]
+    fn revoked_algorithm_is_not_preferred() {
+        let text = format!("bastion {RSA}\n@revoked * {RSA}\n");
+        let files = [file("known_hosts", &text)];
+
+        assert_eq!(
+            host_key_algorithms(&host_keys(&files, "bastion", 22))[0],
+            Algorithm::Ed25519
+        );
+        assert_eq!(judge(&text, "bastion", 22, ED25519), Verdict::New);
     }
 
     /// `ssh`처럼 탭과 여러 칸으로 나눈 줄도 읽는다. 건너뛰면 바뀐 키를 처음 보는 키로 묻는다.
@@ -328,7 +414,7 @@ mod tests {
     fn known_types_come_first() {
         let order = |text: &str| {
             let files = [file("known_hosts", text)];
-            host_key_algorithms(&known_keys(&files, "bastion", 22))
+            host_key_algorithms(&host_keys(&files, "bastion", 22))
         };
         let ecdsa = |curve| Algorithm::Ecdsa { curve };
         let rsa = |hash| Algorithm::Rsa { hash: Some(hash) };
