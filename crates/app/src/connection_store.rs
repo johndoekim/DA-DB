@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use dadb_config::{
-    CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SaveError,
-    SecretChange, SecretChanges, SecretKind, StoredConnections, trust_host,
+    CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, Keychain, KeychainError,
+    SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections, trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -70,7 +70,8 @@ pub struct ConnectionStore {
     keychain: Arc<Keychain>,
     io: Option<Arc<IoWorker>>,
     state: StoreState,
-    profiles: Vec<ConnectionProfile>,
+    /// 연결과 폴더(#73).
+    list: ConnectionList,
     /// 마지막 저장이 실패했으면 그 문구. 다음 저장이 성공하면 지운다.
     save_error: Option<String>,
     /// 보냈지만 아직 끝나지 않은 저장 수.
@@ -98,7 +99,7 @@ impl ConnectionStore {
             keychain,
             io,
             state,
-            profiles: Vec::new(),
+            list: ConnectionList::default(),
             save_error: None,
             pending: 0,
             _load: load,
@@ -110,11 +111,16 @@ impl ConnectionStore {
     }
 
     pub fn profiles(&self) -> &[ConnectionProfile] {
-        &self.profiles
+        self.list().connections()
+    }
+
+    /// 연결과 폴더.
+    pub fn list(&self) -> &ConnectionList {
+        &self.list
     }
 
     pub fn profile(&self, id: ConnectionId) -> Option<&ConnectionProfile> {
-        self.profiles.iter().find(|profile| profile.id == id)
+        self.profiles().iter().find(|profile| profile.id == id)
     }
 
     pub fn keychain_supported(&self) -> bool {
@@ -128,12 +134,13 @@ impl ConnectionStore {
     /// 지금 목록과 겹치지 않는 새 id.
     pub fn new_id(&self) -> ConnectionId {
         ConnectionId::new_unique(
-            self.profiles.iter().map(|profile| profile.id),
+            self.profiles().iter().map(|profile| profile.id),
             SystemTime::now(),
         )
     }
 
-    /// 프로필을 더하거나(새 id) 바꾼다(같은 id, 같은 자리). 파일을 쓴 뒤 키체인의 비밀값들을 바꾼다.
+    /// 프로필을 더하거나(새 id, 맨 위) 바꾼다(같은 id, 같은 자리, 같은 폴더). 파일을 쓴 뒤 키체인의 비밀값들을
+    /// 바꾼다.
     pub fn upsert(
         &mut self,
         profile: ConnectionProfile,
@@ -144,10 +151,7 @@ impl ConnectionStore {
             return;
         }
         let id = profile.id;
-        match self.profiles.iter_mut().find(|p| p.id == id) {
-            Some(slot) => *slot = profile,
-            None => self.profiles.push(profile),
-        }
+        self.list.upsert(profile, None);
         self.persist(
             SecretJob {
                 id,
@@ -162,7 +166,7 @@ impl ConnectionStore {
         if self.state != StoreState::Ready {
             return;
         }
-        self.profiles.retain(|profile| profile.id != id);
+        self.list.remove_connection(id);
         self.persist(
             SecretJob {
                 id,
@@ -237,8 +241,8 @@ impl ConnectionStore {
         let Some(io) = self.io.as_ref() else {
             return;
         };
-        // 다른 스레드에 넘길 지금 목록의 사본. 연결 몇 개라 작다.
-        let snapshot = self.profiles.clone();
+        // 다른 스레드에 넘길 지금 목록의 사본. 연결과 폴더 몇십 개라 작다.
+        let snapshot = self.list.clone();
         let (disk, keychain) = (Arc::clone(&self.disk), Arc::clone(&self.keychain));
         let job = io.run(move || save_and_sync(&disk, &keychain, &snapshot, secret));
         self.pending += 1;
@@ -269,17 +273,17 @@ fn start_loading(
     let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했다", None))?;
     let path = dir.join(CONNECTIONS_FILE);
     let load = io.run(move || {
-        StoredConnections::load(dir).map(|(file, profiles)| {
+        StoredConnections::load(dir).map(|(file, list)| {
             lock_disk(&disk).file = Some(file);
-            profiles
+            list
         })
     });
     let task = cx.spawn(async move |this, cx| {
         let result = load.await;
         this.update(cx, |store, cx| {
             store.state = match result {
-                Some(Ok(profiles)) => {
-                    store.profiles = profiles;
+                Some(Ok(list)) => {
+                    store.list = list;
                     StoreState::Ready
                 }
                 Some(Err(err)) => unreadable(&err.to_string(), Some(&path)),
@@ -297,12 +301,12 @@ fn start_loading(
 fn save_and_sync(
     disk: &Mutex<DiskState>,
     keychain: &Keychain,
-    profiles: &[ConnectionProfile],
+    list: &ConnectionList,
     secret: SecretJob,
 ) -> Result<(), String> {
     let mut disk = lock_disk(disk);
     let saved = match disk.file.as_mut() {
-        Some(file) => file.save(profiles).map_err(|err| save_error_text(&err)),
+        Some(file) => file.save(list).map_err(|err| save_error_text(&err)),
         // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
         None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
     };

@@ -28,16 +28,21 @@ impl ConnectionId {
     /// 지운 연결의 id를 다시 쓰지 않으려고 시각을 쓴다. 남아 있던 키체인 항목이 새 연결에 붙지 않는다.
     #[must_use]
     pub fn new_unique(existing: impl IntoIterator<Item = ConnectionId>, now: SystemTime) -> Self {
-        let taken: Vec<ConnectionId> = existing.into_iter().collect();
-        let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        });
-        let mut id = ConnectionId(nanos.max(1));
-        while taken.contains(&id) {
-            id = ConnectionId(id.0.wrapping_add(1).max(1));
-        }
-        id
+        let taken: Vec<u64> = existing.into_iter().map(|id| id.0).collect();
+        ConnectionId(unique_nanos(&taken, now))
     }
+}
+
+/// `now`의 epoch 나노초(0이면 1). `taken`에 있으면 겹치지 않을 때까지 1씩 올린다. 연결 id와 폴더 id가 쓴다.
+pub(crate) fn unique_nanos(taken: &[u64], now: SystemTime) -> u64 {
+    let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    });
+    let mut id = nanos.max(1);
+    while taken.contains(&id) {
+        id = id.wrapping_add(1).max(1);
+    }
+    id
 }
 
 impl fmt::Display for ConnectionId {

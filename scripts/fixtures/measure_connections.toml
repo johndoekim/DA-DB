@@ -1,6 +1,19 @@
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-# 측정 스크립트가 쓰는 예시 연결 10개(scripts/fixtures). 모두 "연결할 때 묻기"라 키체인을 쓰지 않는다.
-version = 6
+# 측정 스크립트가 쓰는 예시 연결 10개와 폴더 3개(scripts/fixtures). 모두 "연결할 때 묻기"라 키체인을 쓰지 않는다.
+version = 7
+
+[[folders]]
+id = "2001"
+name = "측정 폴더 A"
+
+[[folders]]
+id = "2002"
+name = "하위 폴더"
+parent = "2001"
+
+[[folders]]
+id = "2003"
+name = "측정 폴더 B"
 
 [[connections]]
 id = "1001"
@@ -15,6 +28,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2001"
 
 [[connections]]
 id = "1002"
@@ -29,6 +43,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2001"
 
 [[connections]]
 id = "1003"
@@ -43,6 +58,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2001"
 
 [[connections]]
 id = "1004"
@@ -57,6 +73,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2002"
 
 [[connections]]
 id = "1005"
@@ -71,6 +88,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2002"
 
 [[connections]]
 id = "1006"
@@ -85,6 +103,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2003"
 
 [[connections]]
 id = "1007"
@@ -99,6 +118,7 @@ tls = "disable"
 access = "read-write"
 tag = "none"
 commit = "auto"
+folder = "2003"
 
 [[connections]]
 id = "1008"

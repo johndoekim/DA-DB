@@ -3649,6 +3649,7 @@ mod tests {
     mod export;
     mod file;
     mod filter;
+    mod folders;
     mod history;
     mod multi;
     mod object_panel;
@@ -4238,7 +4239,11 @@ mod tests {
             tag: ConnectionTag::Untagged,
             commit: dadb_core::CommitMode::Auto,
         };
-        dadb_config::save_connections(fx.dir.path(), &[profile]).unwrap();
+        dadb_config::save_connections(
+            fx.dir.path(),
+            &dadb_config::ConnectionList::new(vec![profile]),
+        )
+        .unwrap();
         // 키체인을 읽으면 이유를 단 묻는 창이 뜬다. 거절은 그 전이어야 한다.
         fx.keychain.fail_always(id, SecretKind::Password);
         let (handle, view, state) = open_with(cx, &fx, Probes::default());
@@ -4634,7 +4639,9 @@ mod tests {
         });
         wait_saved(cx, &view);
 
-        let saved = dadb_config::parse_connections(&fx.file()).unwrap();
+        let saved = dadb_config::parse_connections(&fx.file())
+            .unwrap()
+            .into_connections();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, id);
         assert_eq!(saved[0].name, "이름 20");
