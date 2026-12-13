@@ -488,7 +488,8 @@ fn clicking_inside_editor_keeps_it_open(cx: &mut TestAppContext) {
 
     click_cell(cx, handle, 0, NAME_EN);
     double_click(cx, handle, 0, NAME_EN);
-    // 오른쪽 누름은 표 메뉴를 열지 않는다(메뉴가 포커스를 가져가 편집기가 닫히지 않게).
+    // 오른쪽 누름은 표 메뉴를 열지 않는다(메뉴가 포커스를 가져가 편집기가 닫히지 않게). 입력란 자체의 메뉴는
+    // Windows·macOS에서 OS 메뉴라 그려지지 않고, 그 밖의 OS에서는 띄우지 않는다(Linux CI가 본다).
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(cell_id(0, NAME_EN), cx);

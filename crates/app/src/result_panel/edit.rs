@@ -48,6 +48,11 @@ use crate::value_panel::{CellEditing, ValuePanel};
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
 pub(super) const EDITOR_CONTEXT: &str = "CellEditor";
+
+/// 입력란의 오른쪽 누름 메뉴를 GPUI Kit이 그리는지. Windows·macOS는 OS 메뉴라 포커스가 입력란에 남지만, 그 밖의
+/// OS는 그린 메뉴가 포커스를 가져가 편집기가 닫힌다. 그때는 칸 입력란에 메뉴를 띄우지 않는다(빈 메뉴는 뜨지 않는다).
+/// 잘라내기·복사·붙여넣기는 키로 한다.
+const DRAWN_INPUT_MENU: bool = !cfg!(any(target_os = "macos", target_os = "windows"));
 /// 칸 안 입력란에서만 쓰는 단축키의 문맥.
 pub(super) const EDITOR_KEYS: &str = "CellEditor > Input";
 
@@ -326,7 +331,14 @@ impl ResultTableDelegate {
                 .key_context(EDITOR_CONTEXT)
                 .size_full()
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&editor.input).xsmall().aria_label(EDITOR_LABEL))
+                .child(
+                    Input::new(&editor.input)
+                        .xsmall()
+                        .aria_label(EDITOR_LABEL)
+                        .when(DRAWN_INPUT_MENU, |input| {
+                            input.context_menu(|menu, _, _| menu)
+                        }),
+                )
                 .into_any_element(),
         )
     }
