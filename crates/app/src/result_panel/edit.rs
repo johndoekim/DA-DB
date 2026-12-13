@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ColumnKind, EditTarget, SqlDialect, Value, edit_kind, edit_text, edit_value};
+use dadb_core::{
+    ColumnKind, EditTarget, ResultChunk, SqlDialect, Value, edit_kind, edit_text, edit_value,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -30,20 +32,24 @@ use gpui_kit::{
 };
 
 use super::{
-    EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate, RevertCell,
-    SetCellNull, ShownTab,
+    AddRow, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate,
+    RevertCell, SetCellNull, ShownTab,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
-use crate::cell_edit::{CELL_EDITOR_MAX_BYTES, EDITOR_LABEL, EditBuffer, EditColumns, SavedEdits};
+use crate::cell_edit::{
+    ADD_ROW_LABEL, CELL_EDITOR_MAX_BYTES, DEFAULT_CELL_TEXT, EDITOR_LABEL, EditBuffer, EditColumns,
+    NewCell, NewRowRead, ReadBack, SaveSql, SavedEdits, read_back,
+};
 use crate::query_state::{
     EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_KEY_CLASH_TEXT,
     EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT, EDIT_LONG_TEXT, EDIT_MULTILINE_TEXT,
     EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_PANEL_DROPPED_TEXT, EDIT_SAVE_CANCELLING_TEXT,
     EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT,
     edit_count_text, edit_target_failed_text, query_error_text, save_text, saving_text,
+    with_new_row_notes,
 };
-use crate::session::{RunId, SaveError, SaveOutcome, SessionHandle};
+use crate::session::{RunId, SaveError, SaveOutcome, Saved, SessionHandle};
 use crate::value_panel::{CellEditing, ValuePanel};
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
@@ -75,21 +81,37 @@ pub struct EditSaveRequested;
 /// 저장할 것. 화면이 확인 창에 보이고 세션에 보낸다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePlan {
-    /// 받은 행 차례의 `UPDATE`·`DELETE`.
-    pub statements: Vec<String>,
-    /// 변경 건수(문장 수와 같다).
+    /// 보낼 문장. 받은 행 차례의 `UPDATE`·`DELETE`, 그 뒤 새 행의 `INSERT`와 다시 읽는 `SELECT`(#104).
+    pub statements: Vec<SaveSql>,
+    /// 새 행마다 다시 읽는지(#104).
+    pub new_rows: Vec<NewRowRead>,
+    /// 변경 건수. 다시 읽는 `SELECT`는 세지 않는다.
     pub count: usize,
     /// 지금 결과가 더 받을 행이 남아 열려 있다. 저장하기 전에 닫는다.
     pub closes_open: bool,
 }
 
-/// 고칠 대상을 알고 나서 할 일. 칸은 받은 행·결과 열이다.
+/// 칸이 든 행(#104): 받은 행이나 새 행.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowRef {
+    /// 받은 행 번호.
+    Received(usize),
+    /// 새 행 번호(만든 차례).
+    New(usize),
+}
+
+/// 고칠 칸: 행과 결과 열.
+pub(super) type CellRef = (RowRef, usize);
+
+/// 고칠 대상을 알고 나서 할 일.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EditIntent {
-    Open((usize, usize)),
-    Null((usize, usize)),
+    Open(CellRef),
+    Null(CellRef),
     /// 받은 행들에 지울 표시를 한다. 모두 이미 표시했으면 푼다.
     Delete(Vec<usize>),
+    /// 표 끝에 새 행을 더한다(#104).
+    AddRow,
     /// 판별만 한다(값 패널의 `고치기`). 판별되면 패널이 고칠 수 있게 된다.
     Check,
 }
@@ -120,8 +142,7 @@ enum TargetState {
 
 /// 칸 안 입력란.
 pub(super) struct CellEditor {
-    /// 받은 행, 결과 열.
-    cell: (usize, usize),
+    cell: CellRef,
     input: Entity<InputState>,
     /// 연 때의 글. 그대로 두고 적용하면 변경이 아니다.
     original: SharedString,
@@ -151,6 +172,8 @@ struct Saving {
     handle: SessionHandle,
     /// 보낼 때의 변경. 저장하는 동안 고치지 못하므로 답이 올 때도 같다.
     saved: SavedEdits,
+    /// 새 행마다 다시 읽는지(#104).
+    new_rows: Vec<NewRowRead>,
     count: usize,
 }
 
@@ -188,12 +211,15 @@ enum RowItems {
 /// 우클릭 메뉴의 편집 항목. 지금 결과가 보일 때만 있다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EditMenu {
+    /// `행 추가`(#104).
+    add_row: bool,
     cell: CellItems,
     rows: RowItems,
 }
 
 impl EditMenu {
     const NONE: Self = Self {
+        add_row: false,
         cell: CellItems::Hidden,
         rows: RowItems::Hidden,
     };
@@ -204,7 +230,10 @@ impl EditMenu {
             self.cell != CellItems::Hidden,
             self.rows != RowItems::Hidden,
         );
-        menu.when(cell || rows, PopupMenu::separator)
+        menu.when(self.add_row || cell || rows, PopupMenu::separator)
+            .when(self.add_row, |menu| {
+                menu.menu(ADD_ROW_LABEL, Box::new(AddRow))
+            })
             .when(cell, |menu| {
                 menu.menu("고치기", Box::new(EditCell))
                     .menu("NULL로 바꾸기", Box::new(SetCellNull))
@@ -310,6 +339,104 @@ impl ResultTableDelegate {
         }
     }
 
+    /// 세션이 다시 읽어 온 행을 새 행에 맞춰 결과 열 차례로 편다(#104). 고칠 대상을 모르면 모두 다시 읽지 못한 것이다.
+    fn read_back(&self, new_rows: &[NewRowRead], rows: &[Option<Box<[Value]>>]) -> ReadBack {
+        let width = self.rows.columns().len();
+        match &self.edit.target {
+            TargetState::Ready {
+                target,
+                columns,
+                dialect,
+                ..
+            } => read_back(
+                new_rows,
+                rows,
+                &target.reread_columns(*dialect),
+                columns,
+                width,
+            ),
+            _ => ReadBack {
+                values: Vec::new(),
+                rows: 0,
+                unread: new_rows.len(),
+            },
+        }
+    }
+
+    /// 결과에 테이블 열이 아닌 열(식·집계)이 있는지. 다시 읽은 새 행의 그 칸은 NULL이다(#104).
+    fn has_expression_columns(&self) -> bool {
+        self.edit.columns().is_some_and(|columns| {
+            (0..self.rows.columns().len()).any(|col| columns.canonical(col).is_none())
+        })
+    }
+
+    /// 이 결과에 편집 항목(행 추가 포함)을 둘지: 테이블 열에서 온 열이 있고, 고칠 수 없다고 판별하지 않았다.
+    fn can_add_rows(&self) -> bool {
+        self.rows
+            .columns()
+            .iter()
+            .any(|column| column.origin.is_some())
+            && !matches!(self.edit.target, TargetState::NotEditable(_))
+    }
+
+    /// 새 행(#104) 수.
+    pub(super) fn new_rows(&self) -> usize {
+        self.edit.buffer.new_rows()
+    }
+
+    /// 보이는 `row`행이 새 행(#104)이면 그 번호. 새 행은 보이는 받은 행 뒤다. 받은 행이면 뺄셈 하나다.
+    pub(super) fn new_row_at(&self, row: usize) -> Option<usize> {
+        row.checked_sub(self.visible_rows())
+            .filter(|&ix| ix < self.edit.buffer.new_rows())
+    }
+
+    /// 보이는 `row`행 `col`열 칸의 행과 결과 열. 표 밖이면 `None`.
+    pub(super) fn cell_ref(&self, row: usize, col: usize) -> Option<CellRef> {
+        if let Some((row, col)) = self.cell_key(row, col) {
+            return Some((RowRef::Received(row), col));
+        }
+        Some((
+            RowRef::New(self.new_row_at(row)?),
+            *self.col_order.get(col)?,
+        ))
+    }
+
+    /// 보이는 고른 것의 새 행들(#104). 범위가 있으면 그 행들, 셀이나 행을 골랐으면 그 행.
+    fn selected_new_rows(&self, selection: TableSelection) -> Vec<usize> {
+        match selection {
+            TableSelection::Cell(..) if let Some(range) = self.range.range() => range
+                .rows()
+                .filter_map(|row| self.new_row_at(row))
+                .collect(),
+            TableSelection::Cell(row, _) | TableSelection::Row(row) => {
+                self.new_row_at(row).into_iter().collect()
+            }
+            TableSelection::Column(_) | TableSelection::None => Vec::new(),
+        }
+    }
+
+    /// 새 행 `ix`의 결과 `col`열 칸. 고칠 수 없는 열이면 `None`.
+    fn new_cell(&self, ix: usize, col: usize) -> Option<NewCell<'_>> {
+        self.edit.buffer.new_cell(ix, col, self.edit.columns()?)
+    }
+
+    /// 새 행 `ix`의 보이는 `col_ix`열 칸의 글과 흐리게 그릴지. 준 값은 받은 값처럼, 주지 않은 칸은 `기본값`,
+    /// 고칠 수 없는 열은 빈 칸이다.
+    pub(super) fn new_cell_text(&self, ix: usize, col_ix: usize) -> (String, bool) {
+        let cell = self
+            .col_order
+            .get(col_ix)
+            .and_then(|&col| self.new_cell(ix, col));
+        match cell {
+            Some(NewCell::Given(value)) => (
+                value.display_text(self.char_limit(col_ix), &self.zone),
+                matches!(value, Value::Null),
+            ),
+            Some(NewCell::Default) => (DEFAULT_CELL_TEXT.to_owned(), true),
+            None => (String::new(), false),
+        }
+    }
+
     /// 보이는 `row`행이 지울 행인지.
     pub(super) fn is_marked_deleted(&self, row: usize) -> bool {
         !self.edit.buffer.is_empty()
@@ -321,7 +448,7 @@ impl ResultTableDelegate {
     /// 보이는 `row`행 `col`열에 열린 편집기를 그린다. 그 칸이 아니면 `None`.
     pub(super) fn render_editor(&self, row: usize, col: usize) -> Option<AnyElement> {
         let editor = self.edit.editor.as_ref()?;
-        if self.cell_key(row, col) != Some(editor.cell) {
+        if self.cell_ref(row, col) != Some(editor.cell) {
             return None;
         }
         // 입력란 안의 오른쪽 누름이 칸(GPUI Kit)에 닿으면 표 메뉴가 열려 포커스를 가져가고 편집기가 닫힌다.
@@ -398,7 +525,7 @@ impl ResultPanel {
             self.set_notice(EDIT_LAST_RESULT_TEXT, cx);
             return;
         }
-        let Some(cell) = self.live.read(cx).delegate().cell_key(row, col) else {
+        let Some(cell) = self.live.read(cx).delegate().cell_ref(row, col) else {
             return;
         };
         self.begin_edit(EditIntent::Open(cell), window, cx);
@@ -421,7 +548,7 @@ impl ResultPanel {
                 .edit
                 .editor
                 .as_ref()
-                .is_some_and(|editor| delegate.cell_key(row, col) != Some(editor.cell))
+                .is_some_and(|editor| delegate.cell_ref(row, col) != Some(editor.cell))
         };
         if other {
             self.apply_editor(AfterClose::FocusTable, window, cx);
@@ -442,16 +569,91 @@ impl ResultPanel {
         }
     }
 
-    /// 고른 행(범위가 걸친 행)에 지울 표시를 하거나, 모두 지울 행이면 푼다(Delete, 메뉴).
+    /// 고른 행(범위가 걸친 행)에 지울 표시를 하거나, 모두 지울 행이면 푼다(Delete, 메뉴). 고른 새 행(#104)은 바로
+    /// 뺀다.
     pub(super) fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_live(cx) {
+        if !self.editing_live(cx) || self.refuse_while_saving(cx) {
             return;
         }
-        let table = self.live.read(cx);
-        let rows = table.delegate().selected_rows(table.selection());
+        let (rows, new_rows) = {
+            let table = self.live.read(cx);
+            let selection = table.selection();
+            let delegate = table.delegate();
+            (
+                delegate.selected_rows(selection),
+                delegate.selected_new_rows(selection),
+            )
+        };
+        if !new_rows.is_empty() {
+            self.remove_new_rows(&new_rows, window, cx);
+        }
         if !rows.is_empty() {
             self.begin_edit(EditIntent::Delete(rows), window, cx);
         }
+    }
+
+    /// 새 행들을 뺀다(#104). 새 행에 열린 편집기는 닫는다(뒤 새 행의 번호가 당겨진다). 고른 것은 푼다.
+    fn remove_new_rows(&mut self, rows: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        let on_new = self
+            .live
+            .read(cx)
+            .delegate()
+            .edit
+            .editor
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.cell.0, RowRef::New(_)));
+        if on_new {
+            self.close_editor(AfterClose::FocusTable, window, cx);
+        }
+        self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.edit.buffer.remove_new(rows.iter().copied());
+            delegate.range.clear();
+            table.clear_selection(cx);
+            table.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    /// 표 끝에 새 행을 더한다(`행 추가` 단추·메뉴, Alt+Insert, #104).
+    pub(super) fn add_row_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_live(cx) {
+            self.begin_edit(EditIntent::AddRow, window, cx);
+        }
+    }
+
+    /// 새 행을 더하고 그 행의 첫 고칠 수 있는 칸을 골라 편집기를 연다. 열린 편집기는 먼저 적용한다.
+    fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editing = self.live.read(cx).delegate().edit.editor.is_some();
+        if editing && !self.apply_editor(AfterClose::Keep, window, cx) {
+            return;
+        }
+        let added = self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let columns = delegate.edit.columns()?;
+            let first = delegate
+                .col_order
+                .iter()
+                .position(|&col| columns.canonical(col).is_some());
+            let ix = delegate.edit.buffer.add_row()?;
+            let row = delegate.visible_rows() + ix;
+            table.refresh(cx);
+            cx.notify();
+            Some((ix, row, first))
+        });
+        let Some((ix, row, first)) = added else {
+            self.set_notice(EDIT_LIMIT_TEXT, cx);
+            return;
+        };
+        let Some(col_ix) = first else {
+            self.live
+                .update(cx, |table, cx| table.scroll_to_row(row, cx));
+            return;
+        };
+        let col = self.live.read(cx).delegate().col_order[col_ix];
+        self.live
+            .update(cx, |table, cx| table.set_selected_cell(row, col_ix, cx));
+        self.open_editor((RowRef::New(ix), col), window, cx);
     }
 
     /// 고른 셀의 변경을 되돌린다(메뉴).
@@ -465,7 +667,10 @@ impl ResultPanel {
         self.live.update(cx, |table, cx| {
             let edit = &mut table.delegate_mut().edit;
             if let TargetState::Ready { columns, .. } = &edit.target {
-                edit.buffer.revert_cell(row, col, columns);
+                match row {
+                    RowRef::Received(row) => edit.buffer.revert_cell(row, col, columns),
+                    RowRef::New(ix) => edit.buffer.revert_new(ix, col, columns),
+                }
                 cx.notify();
             }
         });
@@ -488,14 +693,14 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 고른 셀의 받은 행·결과 열. 지금 결과가 아니면 알림을 남기고 `None`.
-    fn selected_cell(&mut self, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+    /// 고른 셀의 행·결과 열. 지금 결과가 아니면 알림을 남기고 `None`.
+    fn selected_cell(&mut self, cx: &mut Context<Self>) -> Option<CellRef> {
         if !self.editing_live(cx) {
             return None;
         }
         let table = self.live.read(cx);
         match table.selection() {
-            TableSelection::Cell(row, col) => table.delegate().cell_key(row, col),
+            TableSelection::Cell(row, col) => table.delegate().cell_ref(row, col),
             TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => None,
         }
     }
@@ -717,13 +922,14 @@ impl ResultPanel {
                 }
             }
             EditIntent::Delete(rows) => self.mark_rows(&rows, window, cx),
+            EditIntent::AddRow => self.add_row(window, cx),
             EditIntent::Check => {}
         }
     }
 
     /// 값 패널의 `고치기`: 고른 셀의 고칠 대상을 판별한다.
     pub(super) fn panel_begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_cell(cx).is_some() {
+        if matches!(self.selected_cell(cx), Some((RowRef::Received(_), _))) {
             self.begin_edit(EditIntent::Check, window, cx);
         }
     }
@@ -755,7 +961,9 @@ impl ResultPanel {
                     return true;
                 }
             };
-            if self.refuse_while_saving(cx) || !self.close_editor_on(cell, window, cx) {
+            if self.refuse_while_saving(cx)
+                || !self.close_editor_on((RowRef::Received(cell.0), cell.1), window, cx)
+            {
                 return false;
             }
             let refused = self.live.update(cx, |table, cx| {
@@ -783,7 +991,7 @@ impl ResultPanel {
     /// `cell`에 편집기가 열려 있으면 닫는다. 다른 칸에 열려 있으면 적용한다. 적용하지 못하면 `false`.
     fn close_editor_on(
         &mut self,
-        cell: (usize, usize),
+        cell: CellRef,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -806,10 +1014,10 @@ impl ResultPanel {
     }
 
     /// `cell`의 값을 바꾼다. 고칠 수 없는 열, 지울 행, 건수 한도면 알림만 남긴다.
-    fn set_cell(&mut self, (row, col): (usize, usize), value: Value, cx: &mut Context<Self>) {
+    fn set_cell(&mut self, cell: CellRef, value: Value, cx: &mut Context<Self>) {
         let refused = self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            let refused = set_in(delegate, (row, col), value);
+            let refused = set_in(delegate, cell, value);
             cx.notify();
             refused
         });
@@ -829,7 +1037,9 @@ impl ResultPanel {
             .editor
             .as_ref()
             .map(|editor| editor.cell.0);
-        if editing_row.is_some_and(|row| rows.contains(&row)) {
+        if editing_row
+            .is_some_and(|row| matches!(row, RowRef::Received(row) if rows.contains(&row)))
+        {
             self.close_editor(AfterClose::FocusTable, window, cx);
         }
         let refused = self.live.update(cx, |table, cx| {
@@ -851,7 +1061,7 @@ impl ResultPanel {
     }
 
     /// `cell`에 편집기를 연다. 다른 칸에 열려 있으면 먼저 적용한다.
-    fn open_editor(&mut self, cell: (usize, usize), window: &mut Window, cx: &mut Context<Self>) {
+    fn open_editor(&mut self, cell: CellRef, window: &mut Window, cx: &mut Context<Self>) {
         let open = self
             .live
             .read(cx)
@@ -872,7 +1082,7 @@ impl ResultPanel {
             let delegate = self.live.read(cx).delegate();
             editor_text(delegate, cell)
         };
-        let (text, kind, is_null) = match opened {
+        let (text, kind, placeholder) = match opened {
             Ok(opened) => opened,
             Err(text) => {
                 self.set_notice(text, cx);
@@ -881,7 +1091,7 @@ impl ResultPanel {
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(if is_null { "NULL" } else { "" })
+                .placeholder(placeholder)
                 .default_value(text)
         });
         let events = cx.subscribe_in(
@@ -999,7 +1209,10 @@ impl ResultPanel {
         let TableSelection::Cell(row, col) = selection else {
             return;
         };
-        let rows = self.live.read(cx).delegate().visible_rows();
+        let rows = {
+            let delegate = self.live.read(cx).delegate();
+            delegate.visible_rows() + delegate.edit.buffer.new_rows()
+        };
         let next = if down {
             (row + 1 < rows).then_some(row + 1)
         } else {
@@ -1046,31 +1259,49 @@ impl ResultPanel {
         let table = self.live.read(cx);
         let delegate = table.delegate();
         // 테이블 열에서 온 열이 하나도 없거나 이미 고칠 수 없다고 판별했으면 편집 항목을 두지 않는다.
-        let from_table = delegate
-            .rows
-            .columns()
-            .iter()
-            .any(|column| column.origin.is_some());
-        if !from_table || matches!(delegate.edit.target, TargetState::NotEditable(_)) {
+        if !delegate.can_add_rows() {
             return EditMenu::NONE;
         }
         let selection = table.selection();
         let rows = delegate.selected_rows(selection);
+        let new_rows = delegate.selected_new_rows(selection);
         let cell = match selection {
             TableSelection::Cell(row, col) if delegate.is_edited(row, col) => CellItems::Edited,
-            TableSelection::Cell(..) => CellItems::Unchanged,
+            TableSelection::Cell(row, col) => match delegate.cell_ref(row, col) {
+                Some((RowRef::New(ix), col))
+                    if matches!(delegate.new_cell(ix, col), Some(NewCell::Given(_))) =>
+                {
+                    CellItems::Edited
+                }
+                _ => CellItems::Unchanged,
+            },
             TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => {
                 CellItems::Hidden
             }
         };
-        let rows = if rows.is_empty() {
+        let rows = if rows.is_empty() && new_rows.is_empty() {
             RowItems::Hidden
-        } else if rows.iter().all(|&row| delegate.edit.buffer.is_deleted(row)) {
+        } else if new_rows.is_empty()
+            && rows.iter().all(|&row| delegate.edit.buffer.is_deleted(row))
+        {
             RowItems::Unmark
         } else {
             RowItems::Mark
         };
-        EditMenu { cell, rows }
+        EditMenu {
+            add_row: true,
+            cell,
+            rows,
+        }
+    }
+
+    /// `행 추가` 단추를 둘지(#104): 지금 결과가 보이고, 테이블 열에서 온 열이 있고, 고칠 수 없다고 판별하지 않았고,
+    /// 저장하는 중이 아니다.
+    pub(super) fn can_add_row(&self, cx: &App) -> bool {
+        self.shown == ShownTab::Live && {
+            let delegate = self.live.read(cx).delegate();
+            delegate.can_add_rows() && delegate.edit.saving.is_none()
+        }
     }
 
     /// 상태 줄의 변경 줄: 저장하지 않은 변경 건수와 `저장`·`되돌리기`. 저장하는 동안은 `취소`다. 변경이 없으면 `None`.
@@ -1182,14 +1413,21 @@ impl ResultPanel {
             return Err(EDIT_KEY_CLASH_TEXT.into());
         }
         Ok(SavePlan {
-            count: statements.len(),
-            statements,
+            statements: statements.statements,
+            new_rows: statements.new_rows,
+            count: edit.buffer.count(),
             closes_open: delegate.state.can_cancel(),
         })
     }
 
-    /// 저장을 보냈다. 답이 올 때까지 고치지 못한다.
-    pub fn begin_save(&mut self, run: RunId, handle: SessionHandle, cx: &mut Context<Self>) {
+    /// 저장을 보냈다. 답이 올 때까지 고치지 못한다. `new_rows`는 보낸 계획의 새 행마다 다시 읽는지다.
+    pub fn begin_save(
+        &mut self,
+        run: RunId,
+        handle: SessionHandle,
+        new_rows: Vec<NewRowRead>,
+        cx: &mut Context<Self>,
+    ) {
         let count = self.live.update(cx, |table, cx| {
             let edit = &mut table.delegate_mut().edit;
             let saved = edit.buffer.saved(edit.columns()?);
@@ -1198,6 +1436,7 @@ impl ResultPanel {
                 run,
                 handle,
                 saved,
+                new_rows,
                 count,
             });
             cx.notify();
@@ -1209,11 +1448,12 @@ impl ResultPanel {
     }
 
     /// 저장의 답이 왔다. 이 패널이 보낸 저장이 아니면(그사이 결과가 바뀌었다) `false`. 성공이면 고친 값을 받은 행에
-    /// 넣고 지운 행을 뺀다. 정렬·거르기는 다시 하지 않는다(보이는 차례 그대로). 실패면 변경을 그대로 둔다.
+    /// 넣고 지운 행을 빼고, 다시 읽은 새 행(#104)을 받은 행 끝에 붙인다. 정렬·거르기는 다시 하지 않는다(보이는 차례
+    /// 그대로, 붙인 행은 맨 뒤). 실패면 변경을 그대로 둔다.
     pub fn save_finished(
         &mut self,
         run: RunId,
-        result: &Result<SaveOutcome, Box<SaveError>>,
+        result: &Result<Saved, Box<SaveError>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let saving = self.live.update(cx, |table, cx| {
@@ -1228,22 +1468,29 @@ impl ResultPanel {
             }
             let saving = delegate.edit.saving.take()?;
             let count = saving.count;
-            if let Ok(outcome) = result {
+            let mut notes = (0, false);
+            if let Ok(saved) = result {
                 let removed = !saving.saved.removed.is_empty();
-                apply_saved(delegate, saving.saved, cx);
-                delegate.edit.saved_uncommitted |= *outcome == SaveOutcome::InTransaction;
+                let back = delegate.read_back(&saving.new_rows, &saved.rows);
+                notes = (
+                    back.unread,
+                    back.rows > 0 && delegate.has_expression_columns(),
+                );
+                apply_saved(delegate, saving.saved, back, cx);
+                delegate.edit.saved_uncommitted |= saved.outcome == SaveOutcome::InTransaction;
                 if removed {
                     table.clear_selection(cx);
                 }
                 table.refresh(cx);
             }
             cx.notify();
-            Some(count)
+            Some((count, notes))
         });
-        let Some(count) = saving else {
+        let Some((count, (unread, blank_expressions))) = saving else {
             return false;
         };
-        self.set_notice(save_text(result, count), cx);
+        let text = with_new_row_notes(save_text(result, count), unread, blank_expressions);
+        self.set_notice(text, cx);
         true
     }
 
@@ -1322,16 +1569,37 @@ impl ResultPanel {
         self.live.read(cx).delegate().edit.buffer.count()
     }
 
-    /// 편집기가 열린 칸(받은 행, 결과 열).
+    /// 받은 행에서 편집기가 열린 칸(받은 행, 결과 열).
     #[cfg(test)]
     pub fn editing_cell(&self, cx: &App) -> Option<(usize, usize)> {
-        self.live
-            .read(cx)
-            .delegate()
-            .edit
-            .editor
-            .as_ref()
-            .map(|editor| editor.cell)
+        match self.live.read(cx).delegate().edit.editor.as_ref()?.cell {
+            (RowRef::Received(row), col) => Some((row, col)),
+            (RowRef::New(_), _) => None,
+        }
+    }
+
+    /// 새 행(#104)에서 편집기가 열린 칸(새 행 번호, 결과 열).
+    #[cfg(test)]
+    pub fn editing_new_cell(&self, cx: &App) -> Option<(usize, usize)> {
+        match self.live.read(cx).delegate().edit.editor.as_ref()?.cell {
+            (RowRef::New(ix), col) => Some((ix, col)),
+            (RowRef::Received(_), _) => None,
+        }
+    }
+
+    /// 보이는 탭의 보이는 `row`행이 새 행이면 `col`열 칸의 글과 흐리게 그리는지.
+    #[cfg(test)]
+    pub fn new_cell_shown(&self, row: usize, col: usize, cx: &App) -> Option<(String, bool)> {
+        let delegate = self.shown_table().read(cx).delegate();
+        delegate
+            .new_row_at(row)
+            .map(|ix| delegate.new_cell_text(ix, col))
+    }
+
+    /// 지금 결과의 새 행 수(#104).
+    #[cfg(test)]
+    pub fn new_row_count(&self, cx: &App) -> usize {
+        self.live.read(cx).delegate().edit.buffer.new_rows()
     }
 
     /// 보이는 탭의 보이는 `row`행 `col`열을 고쳤는지.
@@ -1358,16 +1626,45 @@ fn catalog_failure(status: CatalogStatus<'_>) -> Option<&str> {
     }
 }
 
-/// `cell`을 고칠 편집기의 처음 글, 읽을 값 종류, 보이는 값이 NULL인지. 고칠 수 없으면 그 까닭.
+/// `cell`을 고칠 편집기의 처음 글, 읽을 값 종류, 빈 입력란의 안내 글(NULL이면 `NULL`, 새 행의 주지 않은 칸이면
+/// `기본값`). 고칠 수 없으면 그 까닭.
 fn editor_text(
     delegate: &ResultTableDelegate,
-    (row, col): (usize, usize),
-) -> Result<(String, ColumnKind, bool), &'static str> {
+    (row, col): CellRef,
+) -> Result<(String, ColumnKind, &'static str), &'static str> {
     let edit = &delegate.edit;
     let columns = edit.columns().ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
     if columns.canonical(col).is_none() {
         return Err(EDIT_NOT_TABLE_COLUMN_TEXT);
     }
+    let column_kind = delegate
+        .rows
+        .columns()
+        .get(col)
+        .map_or(ColumnKind::Other, |info| info.kind);
+    let row = match row {
+        RowRef::Received(row) => row,
+        RowRef::New(ix) => {
+            // 새 행(#104)의 값은 열의 종류로 읽는다.
+            let kind = edit_kind(&Value::Null, column_kind);
+            return match edit.buffer.new_cell(ix, col, columns) {
+                Some(NewCell::Given(value)) => {
+                    let text = one_line(edit_text(value, &delegate.zone))?;
+                    Ok((
+                        text,
+                        kind,
+                        if matches!(value, Value::Null) {
+                            "NULL"
+                        } else {
+                            ""
+                        },
+                    ))
+                }
+                Some(NewCell::Default) => Ok((String::new(), kind, DEFAULT_CELL_TEXT)),
+                None => Err(EDIT_NOT_TABLE_COLUMN_TEXT),
+            };
+        }
+    };
     if edit.buffer.is_deleted(row) {
         return Err(EDIT_DELETED_ROW_TEXT);
     }
@@ -1375,30 +1672,34 @@ fn editor_text(
         .rows
         .cell(row, col)
         .ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
-    let column_kind = delegate
-        .rows
-        .columns()
-        .get(col)
-        .map_or(ColumnKind::Other, |info| info.kind);
     let shown = edit.edited(row, col).unwrap_or(original);
-    let text = edit_text(shown, &delegate.zone);
+    let text = one_line(edit_text(shown, &delegate.zone))?;
+    Ok((
+        text,
+        edit_kind(original, column_kind),
+        if matches!(shown, Value::Null) {
+            "NULL"
+        } else {
+            ""
+        },
+    ))
+}
+
+/// 칸 안 입력란에 넣을 수 있는 글(한 줄, 한도 안)인지. 아니면 그 까닭.
+fn one_line(text: String) -> Result<String, &'static str> {
     if text.contains(['\n', '\r']) {
         return Err(EDIT_MULTILINE_TEXT);
     }
     if text.len() > CELL_EDITOR_MAX_BYTES {
         return Err(EDIT_LONG_TEXT);
     }
-    Ok((
-        text,
-        edit_kind(original, column_kind),
-        matches!(shown, Value::Null),
-    ))
+    Ok(text)
 }
 
 /// `delegate`의 `cell`을 `value`로 바꾼다. 고칠 수 없으면 그 까닭.
 fn set_in(
     delegate: &mut ResultTableDelegate,
-    (row, col): (usize, usize),
+    (row, col): CellRef,
     value: Value,
 ) -> Option<SharedString> {
     let edit = &mut delegate.edit;
@@ -1408,6 +1709,13 @@ fn set_in(
     if columns.canonical(col).is_none() {
         return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
     }
+    let row = match row {
+        RowRef::Received(row) => row,
+        RowRef::New(ix) => {
+            return (!edit.buffer.set_new((ix, col), value, columns))
+                .then(|| EDIT_NOT_TABLE_COLUMN_TEXT.into());
+        }
+    };
     if edit.buffer.is_deleted(row) {
         return Some(EDIT_DELETED_ROW_TEXT.into());
     }
@@ -1436,7 +1744,7 @@ fn read_into(
         .map_or(ColumnKind::Other, |info| info.kind);
     let kind = edit_kind(delegate.rows.cell(row, col)?, column);
     match edit_value(text, kind, dialect) {
-        Ok(value) => set_in(delegate, (row, col), value),
+        Ok(value) => set_in(delegate, (RowRef::Received(row), col), value),
         Err(error) => Some(error.to_string().into()),
     }
 }
@@ -1450,16 +1758,30 @@ pub(super) fn deleted_tint(cx: &App) -> gpui_kit::Hsla {
     cx.theme().danger.opacity(0.14)
 }
 
+/// 새 행(#104)을 칠할 색.
+pub(super) fn new_tint(cx: &App) -> gpui_kit::Hsla {
+    cx.theme().success.opacity(0.12)
+}
+
 /// 저장한 변경을 받은 행과 보이는 차례에 넣는다. 바뀐 묶음만 새로 만들어(고정 탭·복사·내보내기가 나눠 가진 묶음은 그대로)
 /// 메모리 셈의 몫을 새 크기로 맞춘다. 지운 행이 있으면 범위를 푼다.
 fn apply_saved(
     delegate: &mut ResultTableDelegate,
     saved: SavedEdits,
+    back: ReadBack,
     cx: &mut Context<gpui_kit::component::table::TableState<ResultTableDelegate>>,
 ) {
     let SavedEdits { cells, removed } = saved;
     delegate.rows = delegate.rows.with_saved_edits(cells, &removed);
     delegate.view = delegate.view.without_rows(&removed);
+    // 다시 읽은 새 행(#104)은 묶음 하나로 받은 행 끝에 붙인다. 붙이지 못하면(열 수가 다름) 넣지 않는다.
+    let first = delegate.rows.row_count();
+    let width = delegate.rows.columns().len();
+    let appended = match ResultChunk::new(width, back.values) {
+        Ok(chunk) if back.rows > 0 => delegate.rows.push_chunk(chunk).map_or(0, |()| back.rows),
+        Ok(_) | Err(_) => 0,
+    };
+    delegate.view = delegate.view.with_appended(first, appended);
     delegate.rows_generation += 1;
     delegate.edit.buffer.clear();
     if let Some(share) = &mut delegate.share {
@@ -1468,8 +1790,10 @@ fn apply_saved(
     }
     if !removed.is_empty() {
         delegate.range.clear();
+    }
+    if !removed.is_empty() || appended > 0 {
         delegate.state = std::mem::replace(&mut delegate.state, super::QueryState::Idle)
-            .rows_removed(removed.len());
+            .rows_changed(removed.len(), appended);
     }
     // 저장하는 사이 정렬·거르기를 바꿨으면 새 행으로 다시 만든다(앞 행으로 만든 차례는 번호가 어긋난다).
     if delegate.view_pending()

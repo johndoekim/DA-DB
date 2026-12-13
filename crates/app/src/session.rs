@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
     ConnectionConfig, ConnectionPurpose, Driver, Execution, QueryError, ResultChunk, ResultStream,
-    SqlDialect, SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel,
+    SqlDialect, SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel, Value,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -22,6 +22,7 @@ use tokio::sync::mpsc::{
 
 use crate::cancel_gate::{Begin, CancelGate};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
+use crate::cell_edit::{SaveCheck, SaveSql};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::run_guard::{CloseHow, close_rule};
 use crate::runtime::{self, DbTask};
@@ -116,8 +117,17 @@ pub enum SessionEvent {
     /// 셀 편집 저장이 끝났다(#71). 실패면 되돌린 결과도 든다.
     Saved {
         run: RunId,
-        result: Result<SaveOutcome, Box<SaveError>>,
+        result: Result<Saved, Box<SaveError>>,
     },
+}
+
+/// 저장한 결과(#71, #104).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub outcome: SaveOutcome,
+    /// 새 행을 다시 읽은 문장([`SaveCheck::ReturnsRow`], [`SaveCheck::Reread`])마다 그 행. 문장 차례다. 다시 읽는
+    /// `SELECT`가 행 하나를 내지 않았으면 `None`이다.
+    pub rows: Vec<Option<Box<[Value]>>>,
 }
 
 /// 저장한 뒤의 트랜잭션(#71).
@@ -250,7 +260,7 @@ enum Command {
     },
     Save {
         run: RunId,
-        statements: Arc<[String]>,
+        statements: Arc<[SaveSql]>,
     },
 }
 
@@ -708,8 +718,8 @@ impl SessionHandle {
     }
 
     /// 셀 편집 문장들을 트랜잭션 안에서 저장한다(#71). 앞 명령이 끝난 뒤 하고, 열린 결과가 있으면 닫기 규칙대로 닫은 뒤
-    /// 한다. 문장마다 영향받은 행이 1이어야 하고, 아니면 되돌린다. [`SessionEvent::Saved`]로 알린다.
-    pub fn save(&self, run: RunId, statements: impl Into<Arc<[String]>>) {
+    /// 한다. 문장마다 확인 방법([`SaveCheck`])대로 보고, 맞지 않으면 되돌린다. [`SessionEvent::Saved`]로 알린다.
+    pub fn save(&self, run: RunId, statements: impl Into<Arc<[SaveSql]>>) {
         self.send(Command::Save {
             run,
             statements: statements.into(),
@@ -988,8 +998,11 @@ enum Sent {
         rows_affected: Option<u64>,
         outcome: CommandOutcome,
     },
-    /// 열 있는 결과(닫았다). 저장 문장은 열을 내지 않는다.
-    Rows,
+    /// 열 있는 결과(`RETURNING`, 다시 읽는 `SELECT`, #104). 끝까지 받았다. `count`는 행 수, `first`는 첫 행이다.
+    Rows {
+        count: u64,
+        first: Option<Box<[Value]>>,
+    },
 }
 
 /// 저장 문장을 보내지 않은 까닭.
@@ -1037,11 +1050,23 @@ async fn send_save_sql(
             rows_affected,
             outcome,
         }),
-        Ok(Execution::Rows(_)) => Ok(Sent::Rows),
+        Ok(Execution::Rows(stream)) => read_all(stream).await,
         Err(error) => Err(error),
     };
     exchange.gate.end();
     Ok(result)
+}
+
+/// 저장 문장의 열 있는 결과를 끝까지 받는다(다음 문장을 같은 연결로 보내려면 끝내야 한다). 첫 행만 든다.
+async fn read_all(mut stream: Box<dyn ResultStream + '_>) -> Result<Sent, QueryError> {
+    let (mut count, mut first) = (0_u64, None);
+    while let Some(chunk) = stream.next_chunk(CHUNK).await? {
+        if first.is_none() {
+            first = chunk.row(0).map(Box::<[Value]>::from);
+        }
+        count += chunk.row_count() as u64;
+    }
+    Ok(Sent::Rows { count, first })
 }
 
 /// 셀 편집 문장들을 저장한다(#71, 수행계획서 3.5).
@@ -1052,9 +1077,9 @@ async fn send_save_sql(
 async fn save(
     connection: &mut dyn Connection,
     run: RunId,
-    statements: &[String],
+    statements: &[SaveSql],
     exchange: &Exchange<'_>,
-) -> Result<SaveOutcome, Box<SaveError>> {
+) -> Result<Saved, Box<SaveError>> {
     let nothing = |failure| {
         Box::new(SaveError {
             failure,
@@ -1085,22 +1110,18 @@ async fn save(
         Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
         Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
     }
+    let mut rows = Vec::new();
     let failure = 'saving: {
-        for (index, sql) in statements.iter().enumerate() {
-            match send_save_sql(connection, (run, sql), SaveStep::Forward, exchange).await {
-                Ok(Ok(Sent::Command {
-                    rows_affected: Some(1),
-                    ..
-                })) => {}
-                Ok(Ok(Sent::Command { rows_affected, .. })) => {
-                    break 'saving SaveFailure::RowsAffected {
-                        index,
-                        rows: rows_affected,
-                    };
-                }
-                Ok(Ok(Sent::Rows)) => {
-                    break 'saving SaveFailure::RowsAffected { index, rows: None };
-                }
+        for (index, statement) in statements.iter().enumerate() {
+            let sent = match send_save_sql(
+                connection,
+                (run, &statement.sql),
+                SaveStep::Forward,
+                exchange,
+            )
+            .await
+            {
+                Ok(Ok(sent)) => sent,
                 Ok(Err(QueryError::Cancelled)) | Err(NotSent::Cancelled) => {
                     break 'saving SaveFailure::Cancelled;
                 }
@@ -1111,17 +1132,23 @@ async fn save(
                         error: session_closed(),
                     };
                 }
+            };
+            match checked(statement.check, sent) {
+                Ok(Checked::Read(row)) => rows.push(row),
+                Ok(Checked::Done) => {}
+                Err(rows) => break 'saving SaveFailure::RowsAffected { index, rows },
             }
         }
+        let saved = |outcome| Saved { outcome, rows };
         let Some(close) = wrap.close() else {
-            return Ok(wrap.outcome());
+            return Ok(saved(wrap.outcome()));
         };
         match send_save_sql(connection, (run, close), SaveStep::Forward, exchange).await {
             Ok(Ok(Sent::Command {
                 outcome: CommandOutcome::CommitRolledBack,
                 ..
             })) => SaveFailure::CommitRolledBack,
-            Ok(Ok(_)) => return Ok(wrap.outcome()),
+            Ok(Ok(_)) => return Ok(saved(wrap.outcome())),
             Ok(Err(error)) => SaveFailure::Commit(error),
             Err(NotSent::Cancelled) => SaveFailure::Cancelled,
             Err(NotSent::Closed) => SaveFailure::Commit(session_closed()),
@@ -1129,6 +1156,36 @@ async fn save(
     };
     let undo = undo_save(connection, run, wrap, exchange).await;
     Err(Box::new(SaveError { failure, undo }))
+}
+
+/// 확인 방법대로 본 저장 문장의 답.
+enum Checked {
+    /// 맞다. 다시 읽는 문장이 아니다.
+    Done,
+    /// 새 행을 다시 읽는 문장이다. 행 하나를 읽었으면 `Some`.
+    Read(Option<Box<[Value]>>),
+}
+
+/// 저장 문장의 답을 확인 방법대로 본다. 맞지 않으면 영향받은 행 수([`SaveFailure::RowsAffected`]의 `rows`).
+fn checked(check: SaveCheck, sent: Sent) -> Result<Checked, Option<u64>> {
+    match (check, sent) {
+        (
+            SaveCheck::OneRow,
+            Sent::Command {
+                rows_affected: Some(1),
+                ..
+            },
+        ) => Ok(Checked::Done),
+        (SaveCheck::OneRow | SaveCheck::ReturnsRow, Sent::Command { rows_affected, .. }) => {
+            Err(rows_affected)
+        }
+        (SaveCheck::OneRow, Sent::Rows { .. }) => Err(None),
+        (SaveCheck::ReturnsRow | SaveCheck::Reread, Sent::Rows { count: 1, first }) => {
+            Ok(Checked::Read(first))
+        }
+        (SaveCheck::ReturnsRow, Sent::Rows { count, .. }) => Err(Some(count)),
+        (SaveCheck::Reread, Sent::Rows { .. } | Sent::Command { .. }) => Ok(Checked::Read(None)),
+    }
 }
 
 /// 실패한 저장을 되돌린다. 먼저 트랜잭션 상태를 다시 읽는다: 트랜잭션이 이미 없으면(SQLite 중단·I/O 에러, PostgreSQL 지연

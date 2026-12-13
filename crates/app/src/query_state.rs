@@ -20,15 +20,38 @@ pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(�
 /// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
 pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
 
+/// 저장한 새 행(#104) 가운데 표에 다 보이지 못한 것을 저장 글 뒤에 붙인다. `unread`는 다시 읽지 못해 넣지 않은 새
+/// 행 수, `blank_expressions`는 다시 읽은 새 행에 식·집계 열이 있어 NULL로 둔 것이다.
+pub fn with_new_row_notes(mut text: String, unread: usize, blank_expressions: bool) -> String {
+    use std::fmt::Write as _;
+    if unread > 0 {
+        // String에 쓰기는 실패하지 않는다.
+        let _ = write!(
+            text,
+            ". 새 행 {unread}개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다)"
+        );
+    }
+    if blank_expressions {
+        text.push_str(". 새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)");
+    }
+    text
+}
+
 /// 셀 편집 저장의 결과(#71). 알림 줄에 보인다. `count`는 저장한 변경 건수다.
 pub fn save_text(
-    result: &Result<crate::session::SaveOutcome, Box<crate::session::SaveError>>,
+    result: &Result<crate::session::Saved, Box<crate::session::SaveError>>,
     count: usize,
 ) -> String {
-    use crate::session::{SaveFailure, SaveOutcome, Undo};
+    use crate::session::{SaveFailure, SaveOutcome, Saved, Undo};
     let error = match result {
-        Ok(SaveOutcome::Committed) => return format!("변경 {count}건을 저장했다"),
-        Ok(SaveOutcome::InTransaction) => {
+        Ok(Saved {
+            outcome: SaveOutcome::Committed,
+            ..
+        }) => return format!("변경 {count}건을 저장했다"),
+        Ok(Saved {
+            outcome: SaveOutcome::InTransaction,
+            ..
+        }) => {
             return format!(
                 "변경 {count}건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
             );
@@ -698,22 +721,21 @@ pub enum RestRows {
 }
 
 impl QueryState {
-    /// 받은 행에서 `removed`행을 지운 뒤의 상태(#71 저장한 삭제). 끝난 결과의 행 수를 줄인다. 받는 중인 결과는
-    /// 저장 전에 닫으므로 그대로 둔다.
+    /// 받은 행에서 `removed`행을 지우고 `added`행(#104 다시 읽은 새 행)을 붙인 뒤의 상태(#71 저장). 끝난 결과의 행 수를
+    /// 바꾼다. 받는 중인 결과는 저장 전에 닫으므로 그대로 둔다.
     #[must_use]
-    pub fn rows_removed(self, removed: usize) -> Self {
+    pub fn rows_changed(self, removed: usize, added: usize) -> Self {
+        let change = |rows: usize| rows.saturating_sub(removed) + added;
         match self {
-            Self::Done { rows } => Self::Done {
-                rows: rows.saturating_sub(removed),
-            },
+            Self::Done { rows } => Self::Done { rows: change(rows) },
             Self::Cancelled { received } => Self::Cancelled {
-                received: received.saturating_sub(removed),
+                received: change(received),
             },
             Self::Closed { received } => Self::Closed {
-                received: received.saturating_sub(removed),
+                received: change(received),
             },
             Self::IdleClosed { received, how } => Self::IdleClosed {
-                received: received.saturating_sub(removed),
+                received: change(received),
                 how,
             },
             Self::Exported {
@@ -721,7 +743,7 @@ impl QueryState {
                 written,
                 file,
             } => Self::Exported {
-                shown: shown.saturating_sub(removed),
+                shown: change(shown),
                 written,
                 file,
             },
@@ -1738,16 +1760,45 @@ mod tests {
 
     /// 저장 알림(#71)은 실패한 까닭과 되돌린 결과를 함께 말한다.
     #[test]
+    fn new_row_notes_follow_save_text() {
+        let saved = || "변경 2건을 저장했다".to_owned();
+        assert_eq!(super::with_new_row_notes(saved(), 0, false), saved());
+        assert_eq!(
+            super::with_new_row_notes(saved(), 1, true),
+            "변경 2건을 저장했다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다). \
+             새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)"
+        );
+    }
+
+    #[test]
+    fn rows_changed_counts_removed_and_added() {
+        assert_eq!(
+            QueryState::Done { rows: 5 }.rows_changed(2, 3),
+            QueryState::Done { rows: 6 }
+        );
+        assert_eq!(
+            QueryState::Closed { received: 1 }.rows_changed(2, 1),
+            QueryState::Closed { received: 1 }
+        );
+    }
+
+    #[test]
     fn save_texts() {
-        use crate::session::{SaveError, SaveFailure, SaveOutcome, Undo};
+        use crate::session::{SaveError, SaveFailure, SaveOutcome, Saved, Undo};
         let failed =
             |failure, undo| super::save_text(&Err(Box::new(SaveError { failure, undo })), 3);
+        let ok = |outcome| {
+            Ok(Saved {
+                outcome,
+                rows: Vec::new(),
+            })
+        };
         assert_eq!(
-            super::save_text(&Ok(SaveOutcome::Committed), 3),
+            super::save_text(&ok(SaveOutcome::Committed), 3),
             "변경 3건을 저장했다"
         );
         assert_eq!(
-            super::save_text(&Ok(SaveOutcome::InTransaction), 1),
+            super::save_text(&ok(SaveOutcome::InTransaction), 1),
             "변경 1건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
         );
         let cases = [

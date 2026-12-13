@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dadb_core::{
-    EditSqlError, EditTarget, ResultRows, SqlDialect, UtcOffsetSource, Value, same_name,
+    EditSqlError, EditTarget, InsertSql, Reread, ResultRows, SqlDialect, UtcOffsetSource, Value,
+    same_name,
 };
 
 /// 한 번에 저장할 수 있는 변경 건수(문장 수). 범위 전체를 지울 표시하면 10만 개 `DELETE`가 될 수 있다.
@@ -20,6 +21,10 @@ pub const CELL_EDITOR_MAX_BYTES: usize = 4 << 10;
 
 /// 칸 안 입력란의 접근성 이름.
 pub const EDITOR_LABEL: &str = "셀 값 편집";
+/// 새 행(#104)에서 값을 주지 않은 칸의 글. 그 열은 `INSERT`에서 빠져 DB 기본값이 된다.
+pub const DEFAULT_CELL_TEXT: &str = "기본값";
+/// 새 행을 더하는 단추와 메뉴 항목의 이름(#104).
+pub const ADD_ROW_LABEL: &str = "행 추가";
 
 /// 결과 열마다 변경을 쌓을 열 번호. 고칠 수 없는 열(테이블 열이 아님)은 `None`이고, 같은 테이블 열이 여럿이면 앞 열
 /// 번호다.
@@ -60,11 +65,106 @@ impl EditColumns {
     }
 }
 
+/// 저장 문장 하나와 세션이 그 답을 보는 방법(#104).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveSql {
+    pub sql: String,
+    pub check: SaveCheck,
+}
+
+impl SaveSql {
+    /// 영향받은 행이 1이어야 하는 문장.
+    pub fn one_row(sql: String) -> Self {
+        Self {
+            sql,
+            check: SaveCheck::OneRow,
+        }
+    }
+}
+
+/// 저장 문장의 답을 보는 방법(#104).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveCheck {
+    /// 영향받은 행이 1이어야 한다(`UPDATE`, `DELETE`, `RETURNING` 없는 `INSERT`). 아니면 되돌린다.
+    OneRow,
+    /// 행 하나를 돌려줘야 한다(`INSERT … RETURNING`). 아니면 되돌린다. 그 행이 다시 읽은 새 행이다.
+    ReturnsRow,
+    /// 바로 앞 `INSERT`가 넣은 행을 읽는 `SELECT`. 행이 하나면 다시 읽은 새 행이고, 아니면 다시 읽지 못한 것이다
+    /// (되돌리지 않는다).
+    Reread,
+}
+
+/// 새 행(#104)을 저장한 뒤 다시 읽는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewRowRead {
+    /// 다시 읽는 문장이 있다(`INSERT … RETURNING`, 뒤 `SELECT`).
+    Reread,
+    /// 다시 읽을 길이 없다(서버가 정한 키를 알 수 없다). 표에 넣지 않는다.
+    Unavailable,
+}
+
+/// 저장할 문장과 새 행마다 다시 읽는지(#104).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveStatements {
+    /// `UPDATE`·`DELETE`(받은 행 차례) 다음 `INSERT`(만든 차례). 다시 읽는 `SELECT`는 그 `INSERT` 바로 뒤다.
+    pub statements: Vec<SaveSql>,
+    /// 새 행마다(만든 차례) 다시 읽는지.
+    pub new_rows: Vec<NewRowRead>,
+}
+
+/// 저장한 뒤 다시 읽은 새 행(#104). [`read_back`]이 만든다.
+#[derive(Debug, PartialEq)]
+pub struct ReadBack {
+    /// 다시 읽은 행들의 값. 결과 열 차례로 행마다 결과 열 수만큼이다.
+    pub values: Vec<Value>,
+    /// 다시 읽은 행 수.
+    pub rows: usize,
+    /// 다시 읽지 못한 새 행 수.
+    pub unread: usize,
+}
+
+/// 세션이 다시 읽어 온 행(`rows`, 다시 읽는 문장마다 하나)을 새 행에 맞춰 결과 열 차례의 값으로 편다(#104).
+/// 다시 읽은 행의 값은 `reread`(다시 읽은 결과 열) 차례다. 같은 테이블 열인 결과 열에는 같은 값을, 테이블 열이 아닌
+/// 열(식·집계)에는 NULL을 둔다. 다시 읽지 못한 새 행(다시 읽을 길이 없거나 `SELECT`가 행 하나를 내지 않음)은 센다.
+pub fn read_back(
+    new_rows: &[NewRowRead],
+    rows: &[Option<Box<[Value]>>],
+    reread: &[usize],
+    columns: &EditColumns,
+    width: usize,
+) -> ReadBack {
+    let mut read = rows.iter();
+    let mut back = ReadBack {
+        values: Vec::new(),
+        rows: 0,
+        unread: 0,
+    };
+    for new_row in new_rows {
+        let row = match new_row {
+            NewRowRead::Reread => read.next().and_then(Option::as_deref),
+            NewRowRead::Unavailable => None,
+        };
+        let Some(row) = row else {
+            back.unread += 1;
+            continue;
+        };
+        back.values.extend((0..width).map(|col| {
+            columns
+                .canonical(col)
+                .and_then(|canonical| reread.iter().position(|&read| read == canonical))
+                .and_then(|at| row.get(at))
+                .map_or(Value::Null, Value::clone)
+        }));
+        back.rows += 1;
+    }
+    back
+}
+
 /// 저장할 문장들을 한 글로 잇는다: 문장마다 끝에 `;`을 붙여 줄을 바꾼다. 저장 확인 창과 실행 기록에 쓴다.
-pub fn save_script(statements: &[String]) -> String {
+pub fn save_script(statements: &[SaveSql]) -> String {
     statements
         .iter()
-        .map(|sql| format!("{sql};"))
+        .map(|statement| format!("{};", statement.sql))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -86,6 +186,15 @@ fn key_values<'a>(
         .collect()
 }
 
+/// 새 행 칸의 값(#104).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NewCell<'a> {
+    /// 값을 줬다(NULL 포함).
+    Given(&'a Value),
+    /// 주지 않았다. `INSERT`에서 빠져 DB 기본값이 된다.
+    Default,
+}
+
 /// 저장하지 않은 변경.
 #[derive(Debug, Default, Clone)]
 pub struct EditBuffer {
@@ -93,6 +202,8 @@ pub struct EditBuffer {
     cells: BTreeMap<usize, BTreeMap<usize, Value>>,
     /// 지울 받은 행.
     deleted: BTreeSet<usize>,
+    /// 새 행(#104). 만든 차례이고, 행마다 쌓는 열 → 준 값이다.
+    new_rows: Vec<BTreeMap<usize, Value>>,
     /// 바꾼 횟수. 바꿀 때마다 늘고 비워도 줄지 않는다. 값 패널이 보이는 값을 다시 만들지 정한다.
     revision: u64,
 }
@@ -108,16 +219,17 @@ pub struct SavedEdits {
 
 impl EditBuffer {
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.deleted.is_empty()
+        self.cells.is_empty() && self.deleted.is_empty() && self.new_rows.is_empty()
     }
 
-    /// 변경 건수: 바꾼 칸이 있는 행(지울 행 빼고)과 지울 행. 저장할 문장 수와 같다.
+    /// 변경 건수: 바꾼 칸이 있는 행(지울 행 빼고), 지울 행, 새 행. 바꾸는 문장(`UPDATE`·`DELETE`·`INSERT`) 수와 같다.
     pub fn count(&self) -> usize {
         self.cells
             .keys()
             .filter(|row| !self.deleted.contains(row))
             .count()
             + self.deleted.len()
+            + self.new_rows.len()
     }
 
     /// `rows`를 더 건드려도(바꾸거나 지울 표시) 건수가 [`SAVE_LIMIT`] 안인지. 이미 변경이 있는 행은 건수를 늘리지
@@ -201,9 +313,69 @@ impl EditBuffer {
         self.revision += 1;
         self.cells.clear();
         self.deleted.clear();
+        self.new_rows.clear();
+    }
+
+    /// 새 행 수(#104).
+    pub fn new_rows(&self) -> usize {
+        self.new_rows.len()
+    }
+
+    /// 값을 주지 않은 새 행을 끝에 더하고 그 번호를 돌려준다. 건수가 [`SAVE_LIMIT`]에 닿았으면 더하지 않고 `None`.
+    pub fn add_row(&mut self) -> Option<usize> {
+        if self.count() >= SAVE_LIMIT {
+            return None;
+        }
+        self.revision += 1;
+        self.new_rows.push(BTreeMap::new());
+        Some(self.new_rows.len() - 1)
+    }
+
+    /// `ix`번째 새 행 `col`칸. 새 행이 없거나 고칠 수 없는 열이면 `None`.
+    pub fn new_cell(&self, ix: usize, col: usize, columns: &EditColumns) -> Option<NewCell<'_>> {
+        let cells = self.new_rows.get(ix)?;
+        let col = columns.canonical(col)?;
+        Some(cells.get(&col).map_or(NewCell::Default, NewCell::Given))
+    }
+
+    /// `ix`번째 새 행 `col`칸에 값을 준다. 새 행이 없거나 고칠 수 없는 열이면 `false`.
+    pub fn set_new(
+        &mut self,
+        (ix, col): (usize, usize),
+        value: Value,
+        columns: &EditColumns,
+    ) -> bool {
+        let (Some(cells), Some(col)) = (self.new_rows.get_mut(ix), columns.canonical(col)) else {
+            return false;
+        };
+        self.revision += 1;
+        cells.insert(col, value);
+        true
+    }
+
+    /// `ix`번째 새 행 `col`칸의 값을 뺀다(다시 기본값).
+    pub fn revert_new(&mut self, ix: usize, col: usize, columns: &EditColumns) {
+        if let (Some(cells), Some(col)) = (self.new_rows.get_mut(ix), columns.canonical(col)) {
+            self.revision += 1;
+            cells.remove(&col);
+        }
+    }
+
+    /// 새 행들을 뺀다. 뒤 새 행의 번호는 뺀 만큼 당겨진다. 없는 번호는 건너뛴다.
+    pub fn remove_new(&mut self, rows: impl IntoIterator<Item = usize>) {
+        let rows: BTreeSet<usize> = rows.into_iter().collect();
+        self.revision += 1;
+        let mut ix = 0;
+        self.new_rows.retain(|_| {
+            let keep = !rows.contains(&ix);
+            ix += 1;
+            keep
+        });
     }
 
     /// 저장할 문장. 받은 행 차례로, 바꾼 칸이 있는 행은 `UPDATE` 하나(그 행의 바꾼 칸을 모두), 지울 행은 `DELETE` 하나다.
+    /// 그 뒤 새 행마다 만든 차례로 `INSERT` 하나와, 방언에 따라 다시 읽는 `SELECT`다(#104). `INSERT`를 뒤에 두어 지운
+    /// 행의 키로 새 행을 넣을 수 있고, 앞 문장의 `WHERE`가 새 행을 가리키지 않는다.
     ///
     /// # Errors
     ///
@@ -214,13 +386,13 @@ impl EditBuffer {
         rows: &ResultRows,
         dialect: SqlDialect,
         zone: &dyn UtcOffsetSource,
-    ) -> Result<Vec<String>, EditSqlError> {
+    ) -> Result<SaveStatements, EditSqlError> {
         let missing = || EditSqlError::RowWidth {
             expected: rows.columns().len(),
             actual: 0,
         };
         let touched: BTreeSet<usize> = self.cells.keys().chain(&self.deleted).copied().collect();
-        touched
+        let touched = touched
             .into_iter()
             .map(|row| {
                 let values = rows.row(row).ok_or_else(missing)?;
@@ -233,7 +405,40 @@ impl EditBuffer {
                     .collect();
                 target.update_sql(values, &changes, dialect, zone)
             })
-            .collect()
+            .map(|sql| sql.map(SaveSql::one_row))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut statements = SaveStatements {
+            statements: touched,
+            new_rows: Vec::with_capacity(self.new_rows.len()),
+        };
+        for cells in &self.new_rows {
+            let values: Vec<(usize, &Value)> =
+                cells.iter().map(|(&col, value)| (col, value)).collect();
+            let InsertSql { insert, reread } = target.insert_row_sql(&values, dialect, zone)?;
+            let read = match reread {
+                Reread::Returning => {
+                    statements.statements.push(SaveSql {
+                        sql: insert,
+                        check: SaveCheck::ReturnsRow,
+                    });
+                    NewRowRead::Reread
+                }
+                Reread::Select(select) => {
+                    statements.statements.push(SaveSql::one_row(insert));
+                    statements.statements.push(SaveSql {
+                        sql: select,
+                        check: SaveCheck::Reread,
+                    });
+                    NewRowRead::Reread
+                }
+                Reread::Unavailable => {
+                    statements.statements.push(SaveSql::one_row(insert));
+                    NewRowRead::Unavailable
+                }
+            };
+            statements.new_rows.push(read);
+        }
+        Ok(statements)
     }
 
     /// 키를 바꾼 행의 새 키가 이번에 함께 저장할 다른 행(바꾸거나 지울 행)의 원래 키와 같은지(#71 최종 검토).

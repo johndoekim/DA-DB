@@ -76,7 +76,7 @@ pub(super) fn double_click(
     cx.run_until_parked();
 }
 
-fn click_cell(cx: &mut TestAppContext, handle: AnyWindowHandle, row: usize, col: usize) {
+pub(super) fn click_cell(cx: &mut TestAppContext, handle: AnyWindowHandle, row: usize, col: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(cell_id(row, col), cx);
@@ -130,7 +130,7 @@ pub(super) fn wait_editing(
 }
 
 /// 편집기에 든 글.
-fn editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+pub(super) fn editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
@@ -153,7 +153,7 @@ fn editor_focused(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
 }
 
 /// 편집기의 글을 모두 `text`로 바꾼다.
-fn type_in_editor(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+pub(super) fn type_in_editor(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.press("ctrl-a", cx);
         window.input(text, cx);

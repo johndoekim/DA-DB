@@ -19,6 +19,8 @@
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. `FakeState.write_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다(#71). 읽기 전용 연결이면 서버 에러 25006 |
+//! | `fake returned` | 새 행을 다시 읽는 `SELECT`(#104) 흉내. 쓰기 문장처럼 `FakeState.write_results`에서 꺼낸다. 비었으면 영향받은 행 1의 열 없는 결과다 |
+//! | `select … from public.fake_items where …` | MySQL 방언이 새 행을 다시 읽는 `SELECT`(#104). `fake returned`와 같다 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
 //! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다. `FakeState.fail_commit`을 켜면 커밋은 서버 에러(23503)이고 트랜잭션은 롤백된다(PostgreSQL 지연 제약) |
 //! | `savepoint …`·`release …` | 열 없는 결과. 상태는 그대로다. 트랜잭션 밖이면 서버 에러 25P01, 실패한 트랜잭션이면 25P02 |
@@ -363,6 +365,8 @@ pub enum FakeWrite {
     /// `FakeState.release`를 받을 때까지 기다린 뒤 이 영향받은 행 수로 끝난다. 취소에는 깨지 않는다(취소가 늦게 닿아 문장이
     /// 끝까지 실행된 경우).
     Held(Option<u64>),
+    /// 이 행들을 열 있는 결과로 돌려준다(`INSERT … RETURNING`, 다시 읽는 `SELECT`, #104). 행마다 값 수가 같다.
+    Returned(Vec<Vec<Value>>),
 }
 
 /// 서버 에러(테스트가 `FakeWrite::Fail`에 넣는다).
@@ -982,6 +986,9 @@ impl FakeConnection {
                     outcome: CommandOutcome::Done,
                 })
             }
+            Some(FakeWrite::Returned(rows)) => {
+                Ok(Execution::Rows(Box::new(OneChunkStream::returned(rows))))
+            }
         }
     }
 
@@ -1075,6 +1082,8 @@ impl FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            "fake returned" => self.write_result().await,
+            _ if rereads_fake_items(sql) => self.write_result().await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             _ if writes => self.write_result().await,
             other => Err(QueryError::Unexpected(
@@ -1196,6 +1205,12 @@ impl FakeConnection {
             None => Ok((sql, FakeOrder::Received)),
         }
     }
+}
+
+/// 앞 `select `를 뗀 글이 새 행을 다시 읽는 `SELECT`(#104, `… FROM public.fake_items WHERE …`)인지.
+fn rereads_fake_items(sql: &str) -> bool {
+    sql.to_ascii_lowercase()
+        .contains(" from public.fake_items where ")
 }
 
 /// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).
@@ -1341,6 +1356,18 @@ struct OneChunkStream {
 }
 
 impl OneChunkStream {
+    /// `FakeWrite::Returned`: 준 행들. 열 이름은 `c1`, `c2`, …이다. 행이 없으면 열 하나의 빈 결과다.
+    fn returned(rows: Vec<Vec<Value>>) -> Self {
+        let width = rows.first().map_or(1, Vec::len);
+        let columns: Arc<[ColumnInfo]> = (1..=width)
+            .map(|ix| ColumnInfo::new(format!("c{ix}"), "text", ColumnKind::Other))
+            .collect();
+        let values: Vec<Value> = rows.into_iter().flatten().collect();
+        let chunk = (!values.is_empty())
+            .then(|| ResultChunk::new(width, values).expect("행마다 값 수가 같다"));
+        Self { columns, chunk }
+    }
+
     /// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
     fn tricky() -> Self {
         let at = TimestampTz::from_utc(
