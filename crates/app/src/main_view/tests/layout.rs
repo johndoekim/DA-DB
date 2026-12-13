@@ -1,0 +1,197 @@
+//! 연결 패널 접기와 화면 배치 파일(#85): 남긴 너비로 시작하기, 접고 펴기, 저장, 쓰면 안 되는 파일.
+
+use dadb_config::LAYOUT_FILE;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, px};
+
+use super::{
+    Fixture, Probes, add_connection, click, exists, open_with, press, render, select, settle,
+};
+use crate::main_view::MainView;
+
+fn write_layout(fixture: &Fixture, text: &str) {
+    std::fs::write(fixture.dir.path().join(LAYOUT_FILE), text).unwrap();
+}
+
+fn layout_text(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.dir.path().join(LAYOUT_FILE)).unwrap_or_default()
+}
+
+fn open(cx: &mut TestAppContext, fixture: &Fixture) -> (AnyWindowHandle, Entity<MainView>) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let (handle, view, _) = open_with(cx, fixture, Probes::default());
+    render(cx, handle);
+    (handle, view)
+}
+
+/// 패널 너비 상태의 첫 크기(연결 패널).
+fn panel_size(cx: &mut TestAppContext, view: &Entity<MainView>) -> Pixels {
+    cx.update(|cx| view.read(cx).panel_split.read(cx).sizes()[0])
+}
+
+/// 그려진 연결 패널 목록의 너비.
+fn list_width(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Pixels {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find("conn-list").bounds().size.width
+    })
+    .unwrap()
+}
+
+fn panel_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    exists(cx, handle, "conn-new")
+}
+
+fn rail_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    exists(cx, handle, "conn-panel-expand")
+}
+
+fn editor_focused(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        view.read(cx).editor(cx).read(cx).is_focused(window, cx)
+    })
+    .unwrap()
+}
+
+/// 끌기를 끝낸 것처럼 연결 패널 너비를 바꾼다(끌기 끝과 같은 `Resized` 이벤트를 낸다).
+fn resize(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>, width: f32) {
+    let state = cx.update(|cx| view.read(cx).panel_split.clone());
+    cx.update_window(handle, |_, window, cx| {
+        state.update(cx, |state, cx| state.resize_panel(0, px(width), window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// 파일이 없으면 처음 너비(300 px)로 시작하고 펼쳐 있다.
+#[gpui_kit::test]
+fn default_width_without_file(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (handle, view) = open(cx, &fixture);
+    assert_eq!(panel_size(cx, &view), px(300.));
+    assert!(panel_shown(cx, handle));
+    assert!(!rail_shown(cx, handle));
+}
+
+/// 남긴 너비로 첫 화면부터 그린다.
+#[gpui_kit::test]
+fn saved_width_is_used_at_start(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    write_layout(&fixture, "version = 1\n[connection_panel]\nwidth = 420\n");
+    let (handle, view) = open(cx, &fixture);
+    assert_eq!(panel_size(cx, &view), px(420.));
+    assert!(
+        list_width(cx, handle) > px(380.),
+        "{:?}",
+        list_width(cx, handle)
+    );
+}
+
+/// 범위를 넘는 너비는 범위로 자른다.
+#[gpui_kit::test]
+fn saved_width_is_clamped(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    write_layout(&fixture, "version = 1\n[connection_panel]\nwidth = 9000\n");
+    let (_, view) = open(cx, &fixture);
+    assert_eq!(panel_size(cx, &view), px(640.));
+}
+
+/// Ctrl+B로 접으면 패널이 사라지고 띠가 남는다. 다시 누르면 이전 너비로 펴진다.
+#[gpui_kit::test]
+fn ctrl_b_collapses_and_expands(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    write_layout(&fixture, "version = 1\n[connection_panel]\nwidth = 360\n");
+    let (handle, view) = open(cx, &fixture);
+    let before = list_width(cx, handle);
+
+    press(cx, handle, "ctrl-b");
+    assert!(!panel_shown(cx, handle));
+    assert!(rail_shown(cx, handle));
+
+    press(cx, handle, "ctrl-b");
+    assert!(panel_shown(cx, handle));
+    assert!(!rail_shown(cx, handle));
+    assert_eq!(list_width(cx, handle), before);
+    assert_eq!(panel_size(cx, &view), px(360.));
+}
+
+/// 머리글의 접기 단추와 띠의 펴기 단추.
+#[gpui_kit::test]
+fn header_and_rail_buttons(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (handle, _) = open(cx, &fixture);
+
+    click(cx, handle, "conn-panel-collapse");
+    render(cx, handle);
+    assert!(!panel_shown(cx, handle));
+    click(cx, handle, "conn-panel-expand");
+    render(cx, handle);
+    assert!(panel_shown(cx, handle));
+}
+
+/// 포커스가 패널 안에 있을 때 접으면 에디터로 간다(창의 `on_focus_lost`). 펴도 연결은 그대로다.
+#[gpui_kit::test]
+fn collapse_moves_focus_to_editor(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (handle, view) = open(cx, &fixture);
+    add_connection(cx, handle, &view, "로컬", "pw");
+    select(cx, handle, 0);
+    assert!(!editor_focused(cx, handle, &view));
+
+    press(cx, handle, "ctrl-b");
+    assert!(editor_focused(cx, handle, &view));
+    // 에디터에 포커스가 있어 창 단축키를 다시 듣는다.
+    press(cx, handle, "ctrl-b");
+    assert!(panel_shown(cx, handle));
+    assert!(exists(cx, handle, ("conn-item", 0usize)));
+}
+
+/// 접힘과 끌어 바꾼 너비를 파일에 남기고, 다시 열면 그대로다.
+#[gpui_kit::test]
+fn fold_and_width_are_saved(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    {
+        let (handle, view) = open(cx, &fixture);
+        resize(cx, handle, &view, 450.);
+        settle(cx, |_| layout_text(&fixture).contains("width = 450"));
+        press(cx, handle, "ctrl-b");
+        settle(cx, |_| layout_text(&fixture).contains("collapsed = true"));
+        assert!(layout_text(&fixture).contains("width = 450"));
+        drop(view);
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+    let (handle, view) = open(cx, &fixture);
+    assert!(!panel_shown(cx, handle));
+    assert!(rail_shown(cx, handle));
+    click(cx, handle, "conn-panel-expand");
+    render(cx, handle);
+    assert_eq!(panel_size(cx, &view), px(450.));
+    settle(cx, |_| layout_text(&fixture).contains("collapsed = false"));
+}
+
+/// 더 새 형식의 파일은 처음 값으로 그리고 덮어쓰지 않는다.
+#[gpui_kit::test]
+fn newer_layout_file_is_not_overwritten(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let text = "version = 2\n[connection_panel]\nwidth = 500\n[window]\nwidth = 900\n";
+    write_layout(&fixture, text);
+    let (handle, view) = open(cx, &fixture);
+    assert_eq!(panel_size(cx, &view), px(300.));
+
+    press(cx, handle, "ctrl-b");
+    resize(cx, handle, &view, 0.);
+    press(cx, handle, "ctrl-b");
+    resize(cx, handle, &view, 400.);
+    cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(layout_text(&fixture), text);
+}

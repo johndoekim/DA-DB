@@ -1,7 +1,7 @@
 //! DA-DB의 설정 파일과 비밀값.
 //!
 //! 저장된 연결 목록(`connections.toml`)을 읽고 쓰고, 연결 입력값을 검증한다. 비밀번호는 이 파일에
-//! 두지 않는다. SSH 호스트 키는 같은 폴더의 `known_hosts`에, 앱 설정은 `settings.toml`에 둔다. 화면(`dadb-app`)은 파일과
+//! 두지 않는다. SSH 호스트 키는 같은 폴더의 `known_hosts`에, 앱 설정은 `settings.toml`에, 화면 배치는 `layout.toml`에 둔다. 화면(`dadb-app`)은 파일과
 //! 키체인을 이 크레이트를 통해서만 다룬다.
 
 #![warn(missing_docs)]
@@ -12,6 +12,7 @@ mod folder;
 mod history;
 mod keychain;
 mod known_hosts;
+mod layout;
 mod path;
 mod profile;
 mod recent;
@@ -45,6 +46,10 @@ pub use keychain::InjectedFailure;
 pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
 pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
+};
+pub use layout::{
+    LAYOUT_FILE, LAYOUT_VERSION, LoadedLayout, PanelFold, PanelLayout, UiLayout, read_layout,
+    write_layout,
 };
 pub use path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,

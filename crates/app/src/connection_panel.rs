@@ -15,11 +15,13 @@ use dadb_core::{
     TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
     quote_identifier, scoped_name,
 };
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
@@ -50,7 +52,7 @@ use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
 const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
-/// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 저장하지 않는다.
+/// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 바꾼 너비는 화면 배치 파일에 남는다.
 pub const PANEL_DEFAULT_WIDTH: Pixels = px(300.);
 /// 패널을 끌어 줄일 수 있는 가장 작은 너비.
 pub const PANEL_MIN_WIDTH: Pixels = px(200.);
@@ -58,6 +60,15 @@ pub const PANEL_MIN_WIDTH: Pixels = px(200.);
 pub const PANEL_MAX_WIDTH: Pixels = px(640.);
 /// 목록 키를 묶는 문맥.
 const KEY_CONTEXT: &str = "ConnectionPanel";
+/// 연결 패널 접기 단축키와 그 화면 문구(#85). 다른 편집기의 옆 막대 키와 같다. 창 전체 문맥에 묶는다(`MainView`).
+#[cfg(target_os = "macos")]
+pub const PANEL_KEY: (&str, &str) = ("cmd-b", "Cmd+B");
+#[cfg(not(target_os = "macos"))]
+pub const PANEL_KEY: (&str, &str) = ("ctrl-b", "Ctrl+B");
+#[cfg(target_os = "macos")]
+const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Cmd+B)";
+#[cfg(not(target_os = "macos"))]
+const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Ctrl+B)";
 /// 목록의 접근성 이름.
 const LIST_LABEL: &str = "연결과 스키마";
 const LOADING_TEXT: &str = "불러오는 중…";
@@ -150,6 +161,8 @@ pub enum PanelEvent {
     Inspect(InspectRequest),
     /// DBeaver 연결 가져오기 대화상자를 연다(#74).
     Import,
+    /// 패널을 접는다(#85).
+    Collapse,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -2275,7 +2288,20 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
     h_flex()
         .justify_between()
         .items_center()
-        .child(Label::new("연결"))
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new("conn-panel-collapse")
+                        .icon(IconName::PanelLeftClose)
+                        .ghost()
+                        .small()
+                        .tooltip(COLLAPSE_TOOLTIP)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Collapse))),
+                )
+                .child(Label::new("연결")),
+        )
         .child(
             h_flex()
                 .gap_1()

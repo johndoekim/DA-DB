@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FolderId, Keychain, PasswordStorage,
-    SecretKind, Settings, connection_label,
+    ConnectionId, ConnectionProfile, ConnectionTag, FolderId, Keychain, LoadedLayout, PanelFold,
+    PasswordStorage, SecretKind, Settings, UiLayout, connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
@@ -19,18 +19,21 @@ use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{
+    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
+};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
+    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window,
+    WindowAppearance, div, px, relative,
 };
 
 use crate::catalog_model::CatalogModel;
@@ -44,8 +47,8 @@ use crate::connection_dialog::{
     open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
-    PanelEvent, connect_error_text, production_band_text,
+    ConnectionPanel, ConnectionStatus, PANEL_KEY, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent,
+    connect_error_text, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
@@ -63,6 +66,7 @@ use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
     ObjectPanel, ObjectPanelEvent,
 };
+use crate::panel_layout::{LayoutStore, panel_width, save_layout, saved_width};
 use crate::query_state::{
     CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_CHANGED_TEXT, EDIT_COMMAND_BUSY_TEXT,
     EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT, EDIT_READ_ONLY_TEXT, EDIT_RUN_BUSY_TEXT,
@@ -123,6 +127,8 @@ gpui_kit::actions!(
         ToggleValuePanel,
         /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
         ToggleRecordView,
+        /// 왼쪽 연결 패널을 접고 편다(#85).
+        TogglePanel,
     ]
 );
 
@@ -160,6 +166,9 @@ const SETTINGS_KEY: (&str, &str) = ("cmd-,", "Cmd+,");
 #[cfg(not(target_os = "macos"))]
 const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
 
+/// 접은 연결 패널 자리에 남는 띠의 너비.
+const RAIL_WIDTH: Pixels = px(32.);
+
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
 /// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
@@ -186,6 +195,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
         KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
+        KeyBinding::new(PANEL_KEY.0, TogglePanel, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -322,6 +332,8 @@ pub struct Storage {
     /// DBeaver 가져오기(#74)가 처음 읽을 폴더. 앱은 OS 폴더([`DbeaverDir::Os`])를 준다. 테스트는 임시 폴더를 주어
     /// 사용자의 DBeaver 파일을 읽지 않는다.
     pub dbeaver: DbeaverDir,
+    /// 시작할 때 읽은 화면 배치(#85). 앱은 설정 폴더를 찾는 시작 스레드에서 읽는다.
+    pub layout: LoadedLayout,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -378,6 +390,12 @@ pub struct MainView {
     home: Option<PathBuf>,
     /// DBeaver 가져오기가 처음 읽을 폴더(#74).
     dbeaver: DbeaverDir,
+    /// 연결 패널의 너비 상태(#85). 뷰가 들어, 접은 동안 패널을 그리지 않아도 너비가 남는다.
+    panel_split: Entity<ResizableState>,
+    /// 화면 배치(패널 너비와 접힘). 바뀌면 파일에 쓴다.
+    layout: UiLayout,
+    /// 화면 배치 파일을 쓸 곳. 설정 폴더나 파일 스레드가 없으면 `None`이고 이 실행에만 쓴다.
+    layout_store: Option<LayoutStore>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -400,6 +418,10 @@ impl MainView {
             .clone()
             .zip(storage.config_dir.clone())
             .map(|(io, dir)| SettingsStore::new(dir, io));
+        let layout_store = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .map(|(io, dir)| LayoutStore::new(dir, io));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
@@ -448,6 +470,11 @@ impl MainView {
             crate::scroll_probe::start(probe, results.clone(), panel.clone(), window);
         }
         let quit = Self::install_close_hooks(window, cx);
+        // 끌기를 끝낼 때 한 번 온다(끄는 동안에는 오지 않는다).
+        let panel_split = cx.new(|_| ResizableState::default());
+        let resized = cx.subscribe(&panel_split, |this, _, _: &ResizablePanelEvent, cx| {
+            this.panel_resized(cx);
+        });
         let mut view = Self {
             panel,
             store,
@@ -474,7 +501,10 @@ impl MainView {
             settings_form: None,
             home: storage.home,
             dbeaver: storage.dbeaver,
-            _subscriptions: [panel_events, run, quit, appearance]
+            panel_split,
+            layout: storage.layout.layout,
+            layout_store,
+            _subscriptions: [panel_events, run, quit, appearance, resized]
                 .into_iter()
                 .chain(watchers)
                 .collect(),
@@ -500,7 +530,92 @@ impl MainView {
             }
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::Import => self.open_import(window, cx),
+            PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
         }
+    }
+
+    fn toggle_panel(&mut self, _: &TogglePanel, _: &mut Window, cx: &mut Context<Self>) {
+        let fold = match self.layout.connection_panel.fold {
+            PanelFold::Open => PanelFold::Collapsed,
+            PanelFold::Collapsed => PanelFold::Open,
+        };
+        self.set_panel_fold(fold, cx);
+    }
+
+    /// 연결 패널을 접거나 편다. 패널의 열린 연결과 트리 펼침은 그대로 남는다. 접을 때 포커스가 패널 안이었으면 그
+    /// 요소가 그려지지 않아 포커스를 잃고, 창의 `on_focus_lost`가 에디터로 돌려준다(창 단축키를 계속 듣는다).
+    fn set_panel_fold(&mut self, fold: PanelFold, cx: &mut Context<Self>) {
+        if self.layout.connection_panel.fold == fold {
+            return;
+        }
+        self.layout.connection_panel.fold = fold;
+        self.save_layout(cx);
+        cx.notify();
+    }
+
+    /// 패널 경계 끌기를 끝냈다. 너비가 바뀌었으면 남긴다. 접은 동안에는 남기지 않는다(숨은 패널의 크기다).
+    fn panel_resized(&mut self, cx: &mut Context<Self>) {
+        if self.layout.connection_panel.fold == PanelFold::Collapsed {
+            return;
+        }
+        let Some(width) = self.panel_split.read(cx).sizes().first().copied() else {
+            return;
+        };
+        let width = Some(saved_width(width));
+        if self.layout.connection_panel.width != width {
+            self.layout.connection_panel.width = width;
+            self.save_layout(cx);
+        }
+    }
+
+    fn save_layout(&self, cx: &mut Context<Self>) {
+        save_layout(self.layout_store.as_ref(), self.layout, cx).detach();
+    }
+
+    /// 왼쪽에 연결 패널을 둔다. 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 끌기를 끝내면 너비를, 접고 펴면 접힘을 화면
+    /// 배치 파일에 남긴다(#85).
+    ///
+    /// 접은 동안에도 같은 나누기를 그리고 패널만 숨긴다. 요소 경로가 그대로라 객체 패널 너비 같은 안쪽 상태가 남는다.
+    /// 띠는 오른쪽 패널 안에 둔다. 나누기 밖에 두면 나누기의 폭이 띠만큼 바뀌어 GPUI Kit이 두 패널 너비를 비율로 다시
+    /// 나누고, 펼 때 연결 패널 너비가 남긴 값과 달라진다.
+    fn with_connection_panel(&self, work: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.layout.connection_panel.fold == PanelFold::Collapsed;
+        let work = h_flex()
+            .size_full()
+            .when(collapsed, |row| row.child(Self::render_panel_rail(cx)))
+            .child(div().flex_1().min_w_0().h_full().child(work));
+        h_resizable("main-split")
+            .with_state(&self.panel_split)
+            .child(
+                resizable_panel()
+                    .visible(!collapsed)
+                    .size(panel_width(self.layout.connection_panel.width))
+                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
+                    .child(self.panel.clone()),
+            )
+            .child(resizable_panel().child(work))
+            .into_any_element()
+    }
+
+    /// 접은 연결 패널 자리의 띠. 펴기 단추가 있다.
+    fn render_panel_rail(cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .h_full()
+            .w(RAIL_WIDTH)
+            .flex_none()
+            .items_center()
+            .pt_1()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("conn-panel-expand")
+                    .icon(IconName::PanelLeftOpen)
+                    .ghost()
+                    .tooltip(format!("연결 패널 펴기 ({})", PANEL_KEY.1))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_panel_fold(PanelFold::Open, cx);
+                    })),
+            )
     }
 
     /// 측정 모드 연결들을 맺는다(#62). 첫 연결은 처음 탭이 쓰고 측정 쿼리를 실행한다. 나머지는 열기만 한다(연결
@@ -3104,19 +3219,12 @@ impl Render for MainView {
             ))
             .child(div().h(relative(0.35)).child(editor))
             .child(div().flex_1().min_h_0().child(results));
-        // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
         let work = self.with_object_panel(work);
-        let split = h_resizable("main-split")
-            .child(
-                resizable_panel()
-                    .size(PANEL_DEFAULT_WIDTH)
-                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
-                    .child(self.panel.clone()),
-            )
-            .child(resizable_panel().child(work));
+        let split = self.with_connection_panel(work, cx);
         div()
             .size_full()
             .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::new_sql))
             .on_action(cx.listener(Self::open_sql))
             .on_action(cx.listener(Self::save_sql))
@@ -3716,6 +3824,7 @@ mod tests {
     mod folders;
     mod history;
     mod import;
+    mod layout;
     mod multi;
     mod object_panel;
     mod pinned;
@@ -3822,6 +3931,7 @@ mod tests {
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3852,6 +3962,7 @@ mod tests {
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -10202,6 +10313,7 @@ mod tests {
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {
