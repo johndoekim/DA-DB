@@ -6226,8 +6226,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn cancel_during_export_removes_file(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "fake slow rows 500000");
+        let (handle, view, state, _fx) = connected(cx);
+        // 첫 묶음 뒤를 붙잡아 내보내기가 시간과 상관없이 끝나지 않게 하고, 붙잡은 묶음은 취소에 끝나게 한다(#102).
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        run_sql(cx, handle, &view, "fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -6281,7 +6283,7 @@ mod tests {
         let (handle, view, state, _fx) = open_main_view(cx);
         add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
         connect_item(cx, handle, &view, &state, 0);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -6709,7 +6711,9 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_during_export_aborts_export(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        // 첫 묶음 뒤를 붙잡아 내보내기가 시간과 상관없이 끝나지 않게 하고, 붙잡은 묶음은 취소에 끝나게 한다(#102).
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -6729,11 +6733,13 @@ mod tests {
     fn reconnect_during_export_removes_file(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         // 다시 연결(키체인 저장, 두 연결)은 테스트를 함께 돌려 바쁘면 몇 초 걸린다. 그동안 내보내기가 끝나지
-        // 않게 넉넉한 결과(묶음마다 50 ms, 약 25초)를 쓴다. 다시 연결하면 바로 취소된다.
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        // 않게 첫 묶음 뒤를 붙잡는 결과를 쓴다(#102). 묶음마다 기다리는 결과(약 25초)는 CI에서 다시 연결보다
+        // 먼저 끝나기도 했다. 다시 연결하면 바로 취소된다.
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
+        assert!(has_part(&path));
 
         connect_with(cx, handle, &view, &state, "pw");
         cx.run_until_parked();
@@ -6773,12 +6779,11 @@ mod tests {
     #[gpui_kit::test]
     fn closing_during_export_removes_part_file(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
-        // `.part`는 쓰는 작업(다른 스레드)이 만든다. 테스트를 함께 돌려 바쁘면 늦게 생긴다.
-        settle(cx, |_| has_part(&path));
+        assert!(has_part(&path));
 
         assert!(!request_close(cx, handle));
 

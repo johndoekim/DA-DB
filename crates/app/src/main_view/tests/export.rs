@@ -487,8 +487,10 @@ fn rerun_export_keeps_filters_and_notes_sort(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn rerun_export_cancel_leaves_no_part(cx: &mut TestAppContext) {
-    let (handle, view, _, _fx) = connected(cx);
-    run_sql(cx, handle, &view, "select fake slow rows 500000");
+    let (handle, view, state, _fx) = connected(cx);
+    // 첫 묶음 뒤를 붙잡아 내보내기가 시간과 상관없이 끝나지 않게 하고, 붙잡은 묶음은 취소에 끝나게 한다(#102).
+    state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+    run_sql(cx, handle, &view, "select fake held rows 500000");
     let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
     let path = dir.path().join("out.csv");
 
