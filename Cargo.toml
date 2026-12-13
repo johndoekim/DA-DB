@@ -73,6 +73,8 @@ windows-native-keyring-store = { version = "1", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 셀 글자를 글자 묶음(grapheme) 경계에서 자른다(core, #23). GPUI가 이미 같은 버전을 실행 파일에 넣고 있다.
 unicode-segmentation = "1.13"
+# 버린 비밀번호를 메모리에서 0으로 덮는다(core, #72). 키링·russh·rustls가 이미 같은 버전을 쓴다.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 # 자동완성 후보 타입(CompletionItem, app, #25). GPUI Kit이 쓰는 같은 버전이라 새 패키지가 아니다. GPUI Kit은
 # Position 말고는 다시 내보내지 않아 직접 의존한다. 버전은 GPUI Kit을 올릴 때 함께 맞춘다.
 lsp-types = "=0.97.0"

@@ -337,10 +337,11 @@ pub struct MainView {
     /// 연결마다 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업(18-13). 같은 연결의 새 요청이 오거나
     /// 그 연결을 끊거나 지우면 버려서 멈춘다. 다른 연결의 일로는 버리지 않는다.
     pending: HashMap<LiveKey, Task<()>>,
-    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
-    dialog_form: Option<Entity<ConnectionForm>>,
-    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
-    prompt: Option<Entity<SecretPrompt>>,
+    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다. 대화상자를 닫으면 폼과 친 비밀번호가
+    /// 버려지게 약한 참조로 둔다(#72).
+    dialog_form: Option<gpui_kit::WeakEntity<ConnectionForm>>,
+    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다. 위와 같이 약한 참조다.
+    prompt: Option<gpui_kit::WeakEntity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
     /// 닫은 탭의 결과에서 아직 쓰는 중일 수 있는 CSV `.part`들. 탭이 없어도 끝까지 쓰지만, 그 전에 창을 닫으면
@@ -1637,7 +1638,7 @@ impl MainView {
         let form = cx.new(|cx| {
             ConnectionForm::new(profile.as_ref(), choices, keychain_supported, window, cx)
         });
-        self.dialog_form = Some(form.clone());
+        self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
         open_connection_dialog(
             window,
@@ -1887,7 +1888,7 @@ impl MainView {
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
         missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
         let prompt = cx.new(|cx| SecretPrompt::new(profile.name.clone(), missing, window, cx));
-        self.prompt = Some(prompt.clone());
+        self.prompt = Some(prompt.downgrade());
         let view = cx.entity().downgrade();
         open_secret_prompt(
             window,
@@ -3885,7 +3886,13 @@ mod tests {
     ) -> Entity<ConnectionForm> {
         click(cx, handle, id);
         settle(cx, |cx| exists(cx, handle, "conn-form-save"));
-        cx.update(|cx| view.read(cx).dialog_form.clone().unwrap())
+        cx.update(|cx| {
+            view.read(cx)
+                .dialog_form
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        })
     }
 
     fn fill(
@@ -4343,6 +4350,100 @@ mod tests {
         assert_eq!(fx.password(id).as_deref(), Some("s3cr3t-77"));
         assert!(fx.file().contains("로컬 PG 2"), "{}", fx.file());
         assert_eq!(profiles(cx, &view).len(), 1);
+    }
+
+    /// 저장된 비밀번호를 빈 비밀번호로 바꿀 수 있다(#72 18-24). 확인란은 키체인에 둔 연결의 편집에서만 보인다.
+    #[gpui_kit::test]
+    fn password_can_be_cleared_to_empty(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        assert!(exists(cx, handle, "conn-clear-password"));
+        fill(cx, handle, &form, &[(FormField::Password, "typed")]);
+
+        click(cx, handle, "conn-clear-password");
+
+        let (typed, enabled, hint) = cx.update(|cx| {
+            let form = form.read(cx);
+            (
+                form.typed_password(cx),
+                form.password_enabled(cx),
+                form.password_placeholder(cx),
+            )
+        });
+        assert_eq!(typed.as_ref(), "");
+        assert!(!enabled);
+        assert_eq!(hint, None);
+        // 키체인에 두지 않으면 확인란이 없다.
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(false, window, cx));
+        })
+        .unwrap();
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(true, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some(""));
+
+        // 새 연결과 "연결할 때 묻기" 연결의 편집에는 확인란이 없다.
+        wait_dialog_closed(cx, handle);
+        open_form(cx, handle, &view, "conn-new");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 1);
+        open_form(cx, handle, &view, "conn-edit");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+    }
+
+    /// 닫는 애니메이션이 끝날 때까지 시계를 넘기고 그린다.
+    fn wait_dialog_closed(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        let_settle(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        let_settle(cx);
+        render(cx, handle);
+        let_settle(cx);
+    }
+
+    /// 대화상자를 닫으면 폼(친 비밀번호가 든 입력란)이 버려진다(#72 18-15, 29-4).
+    #[gpui_kit::test]
+    fn closed_dialog_drops_form(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        fill(cx, handle, &form, &[(FormField::Password, "typed-secret")]);
+        drop(form);
+
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+
+        let alive = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let form = view
+                    .dialog_form
+                    .as_ref()
+                    .and_then(gpui_kit::WeakEntity::upgrade);
+                let prompt = view.prompt.as_ref().and_then(gpui_kit::WeakEntity::upgrade);
+                (form.is_some(), prompt.is_some())
+            })
+        };
+        assert_eq!(alive(cx), (false, false));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        assert_eq!(alive(cx), (false, true));
+        click(cx, handle, "conn-prompt-cancel");
+        wait_dialog_closed(cx, handle);
+
+        assert_eq!(alive(cx), (false, false));
     }
 
     #[gpui_kit::test]
@@ -7916,7 +8017,13 @@ mod tests {
         view: &Entity<MainView>,
         password: &str,
     ) {
-        let prompt = cx.update(|cx| view.read(cx).prompt.clone().unwrap());
+        let prompt = cx.update(|cx| {
+            view.read(cx)
+                .prompt
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        });
         cx.update_window(handle, |_, window, cx| {
             prompt.update(cx, |prompt, cx| prompt.fill(password, window, cx));
         })

@@ -550,19 +550,22 @@ pub enum SecretChange {
 /// 저장할 때 비밀값 하나에 할 일을 정한다. `previous`가 `None`이면 새 연결(또는 비밀번호가 없던 대상)이고,
 /// `next`가 `None`이면 비밀번호가 없는 대상(파일)이다.
 ///
-/// 편집에서 원래 키체인 방식이었는데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 그 밖에 키체인 방식이면
-/// 친 값(빈 값 포함)을 쓴다. 키체인에서 "연결할 때 묻기"나 비밀번호 없는 대상으로 바꾸면 항목을 지운다.
+/// 편집에서 원래 키체인 방식이었는데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 빈 비밀번호로 바꾸려면
+/// [`TypedPassword::ClearToEmpty`]다(#72). 그 밖에 키체인 방식이면 친 값(빈 값 포함)을 쓴다. 키체인에서
+/// "연결할 때 묻기"나 비밀번호 없는 대상으로 바꾸면 항목을 지운다.
 #[must_use]
 pub fn secret_change(
     previous: Option<PasswordStorage>,
     next: Option<PasswordStorage>,
-    typed: &str,
+    typed: TypedPassword<'_>,
 ) -> SecretChange {
     match (previous, next) {
-        (Some(PasswordStorage::Keychain), Some(PasswordStorage::Keychain)) if typed.is_empty() => {
+        (Some(PasswordStorage::Keychain), Some(PasswordStorage::Keychain))
+            if matches!(typed, TypedPassword::Typed("")) =>
+        {
             SecretChange::Keep
         }
-        (_, Some(PasswordStorage::Keychain)) => SecretChange::Set(Password::new(typed)),
+        (_, Some(PasswordStorage::Keychain)) => SecretChange::Set(Password::new(typed.text())),
         (Some(PasswordStorage::Keychain), Some(PasswordStorage::Ask) | None) => {
             SecretChange::Delete
         }
@@ -572,13 +575,35 @@ pub fn secret_change(
     }
 }
 
+/// 편집 대화상자의 비밀번호 칸. 비밀번호가 보이지 않게 `Debug`를 두지 않는다.
+#[derive(Clone, Copy)]
+pub enum TypedPassword<'a> {
+    /// 친 글. 원래 키체인 방식이던 편집에서 빈 글은 "바꾸지 않는다"다.
+    Typed(&'a str),
+    /// 저장된 비밀번호를 빈 비밀번호로 바꾼다(#72).
+    ClearToEmpty,
+}
+
+impl<'a> TypedPassword<'a> {
+    /// 키체인에 쓸 글.
+    #[must_use]
+    pub fn text(self) -> &'a str {
+        match self {
+            Self::Typed(text) => text,
+            Self::ClearToEmpty => "",
+        }
+    }
+}
+
 /// 편집 대화상자에서 친 비밀값.
 #[derive(Clone, Copy)]
 pub struct TypedSecrets<'a> {
     /// DB 비밀번호.
-    pub password: &'a str,
-    /// SSH 비밀번호나 키 암호. 어느 쪽인지는 프로필의 인증 방식이 정한다.
-    pub ssh: &'a str,
+    pub password: TypedPassword<'a>,
+    /// SSH 비밀번호 칸(#72 전에는 키 암호와 한 칸이었다).
+    pub ssh_password: &'a str,
+    /// SSH 키 암호 칸.
+    pub ssh_passphrase: &'a str,
 }
 
 /// 프로필을 저장할 때 종류마다 키체인에 할 일.
@@ -625,7 +650,8 @@ pub fn secret_changes(
     SecretChanges(SecretKind::ALL.map(|kind| {
         let typed = match kind {
             SecretKind::Password => typed.password,
-            SecretKind::SshPassword | SecretKind::SshPassphrase => typed.ssh,
+            SecretKind::SshPassword => TypedPassword::Typed(typed.ssh_password),
+            SecretKind::SshPassphrase => TypedPassword::Typed(typed.ssh_passphrase),
         };
         secret_change(
             previous.and_then(|profile| profile.secret_storage(kind)),
@@ -647,8 +673,8 @@ mod tests {
 
     use super::{
         ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile,
-        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedSecrets,
-        build_profile, connection_label, secret_change, secret_changes,
+        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedPassword,
+        TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
     };
     use crate::keychain::SecretKind;
     use crate::ssh::{SshAuthKind, SshAuthProfile, SshInput, SshProfile};
@@ -1177,13 +1203,19 @@ mod tests {
         }
     }
 
-    /// 저장할 때 세 항목에 하는 일. 앞은 DB 비밀번호, 뒤는 SSH 비밀번호와 키 암호다.
-    fn planned(previous: Option<&ProfileInput>, next: &ProfileInput, typed_ssh: &str) -> String {
+    /// 저장할 때 세 항목에 하는 일. 앞은 DB 비밀번호, 뒤는 SSH 비밀번호와 키 암호다. `typed_ssh`는 SSH
+    /// 비밀번호 칸과 키 암호 칸이다.
+    fn planned(
+        previous: Option<&ProfileInput>,
+        next: &ProfileInput,
+        typed_ssh: (&str, &str),
+    ) -> String {
         let build = |input| build_profile(ConnectionId(1), "postgres", input).unwrap();
         let previous = previous.map(build);
         let typed = TypedSecrets {
-            password: "db-pw",
-            ssh: typed_ssh,
+            password: TypedPassword::Typed("db-pw"),
+            ssh_password: typed_ssh.0,
+            ssh_passphrase: typed_ssh.1,
         };
         let changes = secret_changes(previous.as_ref(), &build(next), &typed);
         SecretKind::ALL
@@ -1201,19 +1233,24 @@ mod tests {
         let plain = input("db", "5432");
 
         let cases = [
-            (None, &password, "pw", "set:db-pw set:pw keep"),
-            (None, &key, "", "set:db-pw keep set:"),
-            (None, &ask, "x", "set:db-pw keep keep"),
-            (None, &plain, "x", "set:db-pw keep keep"),
+            (None, &password, ("pw", ""), "set:db-pw set:pw keep"),
+            (None, &key, ("", ""), "set:db-pw keep set:"),
+            (None, &ask, ("x", "x"), "set:db-pw keep keep"),
+            (None, &plain, ("x", "x"), "set:db-pw keep keep"),
             // 비워 두면 바꾸지 않는다.
-            (Some(&key), &key, "", "set:db-pw keep keep"),
+            (Some(&key), &key, ("", ""), "set:db-pw keep keep"),
             // 방식을 바꾸면 쓰지 않는 항목을 지운다.
-            (Some(&password), &key, "pass", "set:db-pw delete set:pass"),
-            (Some(&key), &password, "pw", "set:db-pw set:pw delete"),
+            (
+                Some(&password),
+                &key,
+                ("", "pass"),
+                "set:db-pw delete set:pass",
+            ),
+            (Some(&key), &password, ("pw", ""), "set:db-pw set:pw delete"),
             // "묻기"로 바꾸거나 터널을 끄면 지운다.
-            (Some(&key), &ask, "x", "set:db-pw keep delete"),
-            (Some(&password), &plain, "", "set:db-pw delete keep"),
-            (Some(&plain), &password, "pw", "set:db-pw set:pw keep"),
+            (Some(&key), &ask, ("x", "x"), "set:db-pw keep delete"),
+            (Some(&password), &plain, ("", ""), "set:db-pw delete keep"),
+            (Some(&plain), &password, ("pw", ""), "set:db-pw set:pw keep"),
         ];
         for (previous, next, typed, expected) in cases {
             assert_eq!(
@@ -1224,6 +1261,24 @@ mod tests {
                 next.ssh
             );
         }
+    }
+
+    /// 두 칸 가운데 지금 인증 방식의 칸만 쓴다(#72 29-7). 다른 칸에 남은 글은 키체인에 가지 않는다.
+    #[test]
+    fn ssh_kinds_use_their_own_typed_secret() {
+        let password = ssh_input("db");
+        let mut key = password.clone();
+        key.ssh.auth = SshAuthKind::Key;
+
+        assert_eq!(planned(None, &key, ("pw", "pp")), "set:db-pw keep set:pp");
+        assert_eq!(
+            planned(None, &password, ("pw", "pp")),
+            "set:db-pw set:pw keep"
+        );
+        assert_eq!(
+            planned(Some(&password), &key, ("pw", "pp")),
+            "set:db-pw delete set:pp"
+        );
     }
 
     #[test]
@@ -1246,9 +1301,52 @@ mod tests {
         ];
         for (previous, next, typed, expected) in cases {
             assert_eq!(
-                shown(&secret_change(previous, next, typed)),
+                shown(&secret_change(previous, next, TypedPassword::Typed(typed))),
                 expected,
                 "{previous:?} -> {next:?}, typed {typed:?}"
+            );
+        }
+    }
+
+    /// 빈 비밀번호로 바꾸기는 키체인 방식이면 늘 빈 비밀번호를 쓴다(#72 18-24). 비워 둔 칸은 지금처럼
+    /// 바꾸지 않는다.
+    #[test]
+    fn clear_to_empty_sets_empty_password() {
+        use PasswordStorage::{Ask, Keychain};
+
+        let cases = [
+            (
+                Some(Keychain),
+                Some(Keychain),
+                TypedPassword::ClearToEmpty,
+                "set:",
+            ),
+            (
+                Some(Keychain),
+                Some(Keychain),
+                TypedPassword::Typed(""),
+                "keep",
+            ),
+            (
+                Some(Ask),
+                Some(Keychain),
+                TypedPassword::ClearToEmpty,
+                "set:",
+            ),
+            (None, Some(Keychain), TypedPassword::ClearToEmpty, "set:"),
+            // 키체인에 두지 않으면 빈 비밀번호도 쓰지 않는다.
+            (
+                Some(Keychain),
+                Some(Ask),
+                TypedPassword::ClearToEmpty,
+                "delete",
+            ),
+        ];
+        for (previous, next, typed, expected) in cases {
+            assert_eq!(
+                shown(&secret_change(previous, next, typed)),
+                expected,
+                "{previous:?} -> {next:?}"
             );
         }
     }
