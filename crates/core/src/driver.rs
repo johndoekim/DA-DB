@@ -12,7 +12,7 @@ use crate::catalog::{
 };
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, QueryError};
-use crate::result::{ColumnInfo, ResultChunk};
+use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
 use crate::transaction::{CommitMode, TransactionWatch};
 
@@ -229,6 +229,25 @@ pub trait Connection: Send {
         schema: &str,
         relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError>;
+
+    /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
+    /// `None`이다. 번호 출처([`ColumnOrigin::Numbered`])를 이름으로 바꾸는 드라이버가 구현한다. 기본 구현은 이름 출처를
+    /// 그대로 돌려주고 번호 출처는 `None`으로 둔다.
+    ///
+    /// 화면은 편집을 시작할 때 트리 연결에서 부른다. 번호는 같은 DB의 어느 연결에서나 같다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn column_origins(
+        &mut self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Option<OriginName>>, QueryError> {
+        Ok(columns
+            .iter()
+            .map(|column| column.origin.as_ref().and_then(ColumnOrigin::name).cloned())
+            .collect())
+    }
 }
 
 /// 문장을 실행한 결과.

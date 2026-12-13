@@ -1,6 +1,6 @@
 //! 결과를 낸 문장이 읽은 관계 하나의 이름(#83). SQL `INSERT`로 내보낼 때 테이블 이름 칸의 기본값이다.
 
-use super::lexer::{Token, TokenKind, tokenize};
+use super::lexer::{Token, TokenKind, identifier_name, tokenize};
 use super::{SqlDialect, Statement, code_tokens, statements};
 
 /// 관계 이름 뒤에 와도 되는 절의 첫 낱말. 이 밖의 낱말은 별칭으로 보고, 별칭 뒤에는 이 낱말이나 문장 끝만 온다.
@@ -70,6 +70,46 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
         Some(_) => false,
     };
     clean.then(|| &statement[name])
+}
+
+/// [`source_relation`]의 이름을 서버가 읽는 이름([`identifier_name`])으로 나눈 것: (스키마, 관계). 스키마를 적지 않았으면
+/// 스키마는 `None`이다. 이름이 셋 이상(`db.schema.t`)이면 `None`이다(#70).
+///
+/// 결과 열 자리(맨 바깥 `FROM` 앞)에 서브쿼리가 있어도 `None`이다. 결과 행 하나가 테이블 행 하나에 대응하지 않는다. SQLite
+/// 엔진은 `(SELECT name FROM t x WHERE x.id = t.id + 1)` 같은 열에도 `t.name`을 출처로 준다(#70 최종 검토).
+pub(crate) fn source_relation_name(
+    statement: &str,
+    dialect: SqlDialect,
+) -> Option<(Option<Box<str>>, Box<str>)> {
+    if select_list_has_subquery(statement, dialect) {
+        return None;
+    }
+    let text = source_relation(statement, dialect)?;
+    let mut names = tokenize(text, dialect)
+        .into_iter()
+        .filter(Token::is_name)
+        .map(|token| identifier_name(text, &token, dialect));
+    match (names.next(), names.next(), names.next()) {
+        (Some(relation), None, None) => Some((None, relation)),
+        (Some(schema), Some(relation), None) => Some((Some(schema), relation)),
+        _ => None,
+    }
+}
+
+/// 문장 하나의 맨 바깥 `FROM` 앞(`SELECT`의 결과 열 자리)에 `SELECT`가 또 있는지.
+fn select_list_has_subquery(statement: &str, dialect: SqlDialect) -> bool {
+    let tokens = tokenize(statement, dialect);
+    let [raw] = statements(statement, &tokens, dialect)[..] else {
+        return false;
+    };
+    let code = code_tokens(raw);
+    let parsed = Statement::new(statement, &code, dialect);
+    let end = code.len();
+    let from = parsed
+        .same_depth(0, end)
+        .find(|&index| parsed.is(index, "FROM"))
+        .unwrap_or(end);
+    (1..from).any(|index| parsed.is(index, "SELECT"))
 }
 
 /// 별칭 뒤(`rest`의 `skip`번째부터)가 끝이거나 절로 시작하는지.

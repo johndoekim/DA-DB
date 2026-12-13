@@ -237,6 +237,7 @@ mod tests {
             column_type,
             flags,
             charset,
+            origin: None,
         }
     }
 

@@ -6,15 +6,15 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, CommandOutcome,
-    CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream,
-    SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly,
-    client_copy, is_commit,
+    BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
+    CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
+    Transport, begins_implicitly, client_copy, is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{Client, RowStream};
+use tokio_postgres::{Client, Column, RowStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
@@ -172,14 +172,7 @@ impl Connection for PgConnection {
             .iter()
             .map(|column| decoder_for(column.type_(), money_scale))
             .collect();
-        let columns: Arc<[ColumnInfo]> = statement
-            .columns()
-            .iter()
-            .zip(&decoders)
-            .map(|(column, decoder)| {
-                ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
-            })
-            .collect();
+        let columns = result_columns(statement.columns(), &decoders);
         let rows = settled(
             self.client
                 .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
@@ -271,6 +264,33 @@ impl Connection for PgConnection {
     ) -> Result<Option<RelationDetails>, QueryError> {
         ddl::relation_details(&self.client, &self.cancel, schema, relation).await
     }
+
+    async fn column_origins(
+        &mut self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Option<OriginName>>, QueryError> {
+        catalog::column_origins(&self.client, &self.cancel, columns).await
+    }
+}
+
+/// 결과 열 정보. 값 종류는 해석기가 정한다.
+fn result_columns(columns: &[Column], decoders: &[Decoder]) -> Arc<[ColumnInfo]> {
+    columns
+        .iter()
+        .zip(decoders)
+        .map(|(column, decoder)| {
+            ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
+                .with_origin(origin(column))
+        })
+        .collect()
+}
+
+/// 열이 테이블 열에서 왔으면 그 번호(#70). 서버는 식·집계 열에 테이블을 알려 주지 않는다.
+fn origin(column: &Column) -> Option<ColumnOrigin> {
+    Some(ColumnOrigin::Numbered {
+        relation: column.table_oid()?,
+        column: column.column_id()?,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

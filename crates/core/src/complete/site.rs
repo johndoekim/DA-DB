@@ -9,7 +9,8 @@ use super::scope::{Reach, blocks, visible_relations};
 use super::{CompletionSite, KeywordCase, Place, RelationPlace, StarSources, TypeSlot};
 use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
-use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex};
+pub(super) use crate::sql_check::lexer::identifier_name;
+use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex, quoted_ident_closed};
 
 /// 절을 여는 키워드. 쉼표가 `FROM` 목록 안인지 가릴 때 같은 괄호 깊이에서 가장 가까운 것을 본다.
 const CLAUSE_WORDS: &[&str] = &[
@@ -352,30 +353,6 @@ fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize) -> bool {
         token.span.start < cursor
             && (cursor < token.span.end || (cursor == token.span.end && !closed))
     })
-}
-
-/// 따옴표 식별자(`"…"`, `` `…` ``, SQLite `[…]`)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다(`[…]`에는
-/// 이스케이프가 없다).
-fn quoted_ident_closed(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let Some(&quote) = bytes.first() else {
-        return false;
-    };
-    if quote == b'[' {
-        return bytes.ends_with(b"]");
-    }
-    let mut at = 1;
-    while at < bytes.len() {
-        if bytes[at] == quote {
-            if bytes.get(at + 1) == Some(&quote) {
-                at += 2;
-                continue;
-            }
-            return at + 1 == bytes.len();
-        }
-        at += 1;
-    }
-    false
 }
 
 /// 커서 바로 앞의 단어 글자 범위. 단어 글자는 토크나이저와 같다(ASCII 영숫자, `_`, `$`, 비ASCII).
@@ -799,28 +776,4 @@ pub(super) fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bo
 
 pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     is_identifier(sql, token, dialect) && !NOT_ALIASES.iter().any(|word| token.is_word(sql, word))
-}
-
-/// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
-/// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL·SQLite 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
-pub(super) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
-    let text = &sql[token.span.clone()];
-    if token.kind == TokenKind::QuotedIdent {
-        if let Some(inner) = text.strip_prefix('[') {
-            return inner.strip_suffix(']').unwrap_or(inner).into();
-        }
-        let quote = &text[..1];
-        let inner = &text[1..];
-        let inner = if quoted_ident_closed(text) {
-            inner.strip_suffix(quote).unwrap_or(inner)
-        } else {
-            inner
-        };
-        inner.replace(&quote.repeat(2), quote).into()
-    } else {
-        match dialect {
-            SqlDialect::Postgres => text.to_ascii_lowercase().into(),
-            SqlDialect::MySql | SqlDialect::Sqlite => text.into(),
-        }
-    }
 }

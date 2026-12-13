@@ -1,0 +1,347 @@
+use super::{EditRelation, EditTarget, NotEditable, edit_relation, edit_target, row_keys};
+use crate::catalog::{
+    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey, Nullability, ObjectDetail,
+    ObjectInfo,
+};
+use crate::result::OriginName;
+use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "출처 목록의 한 칸을 만든다. 출처 없는 칸(None)과 나란히 쓴다"
+)]
+fn from(schema: &str, relation: &str, column: &str) -> Option<OriginName> {
+    Some(OriginName::new(schema, relation, column))
+}
+
+/// `app.t`의 열들.
+fn app_t(columns: &[&str]) -> Vec<Option<OriginName>> {
+    columns
+        .iter()
+        .map(|column| from("app", "t", column))
+        .collect()
+}
+
+fn relation(schema: &str, relation: &str) -> EditRelation {
+    EditRelation {
+        schema: schema.into(),
+        relation: relation.into(),
+    }
+}
+
+fn names(names: &[&str]) -> Box<[Box<str>]> {
+    names.iter().map(|&name| name.into()).collect()
+}
+
+fn column(name: &str, nullability: Nullability, key: ColumnKey) -> ColumnMeta {
+    ColumnMeta {
+        name: name.into(),
+        type_name: "int".into(),
+        nullability,
+        key,
+    }
+}
+
+fn constraint(kind: ConstraintKind, columns: &[&str]) -> ObjectInfo {
+    ObjectInfo {
+        name: Some("c".into()),
+        detail: ObjectDetail::Constraint {
+            kind,
+            columns: names(columns),
+        },
+    }
+}
+
+#[test]
+fn single_relation_select_is_editable() {
+    let origins = app_t(&["id", "name"]);
+    let cases: [(&str, SqlDialect); 9] = [
+        (
+            "SELECT id, name FROM app.t WHERE id > 1 ORDER BY 2",
+            Postgres,
+        ),
+        ("SELECT x.id, x.name FROM t x", Postgres),
+        ("select id, name from T as x limit 5", Postgres),
+        ("SELECT id, name FROM \"t\"", Postgres),
+        ("TABLE app.t", Postgres),
+        ("SELECT id, name FROM `APP`.`T`", MySql),
+        ("SELECT id, name FROM T", Sqlite),
+        // 키가 결과에 있으면 결과 행 하나가 테이블 행 하나다.
+        (
+            "SELECT DISTINCT id, name FROM t GROUP BY id, name",
+            Postgres,
+        ),
+        // 결과 열 자리 밖의 서브쿼리는 행을 거르기만 한다.
+        (
+            "SELECT id, name FROM t WHERE id IN (SELECT id FROM t WHERE name > 'a')",
+            Sqlite,
+        ),
+    ];
+    for (sql, dialect) in cases {
+        assert_eq!(
+            edit_relation(sql, dialect, &origins),
+            Ok(relation("app", "t")),
+            "{sql}"
+        );
+    }
+}
+
+/// 따옴표 없는 이름은 PostgreSQL 방언에서 소문자로 읽히고, 따옴표 이름은 글자가 같아야 한다. MySQL·SQLite 방언은 대소문자를
+/// 가리지 않는다.
+#[test]
+fn relation_names_follow_the_dialect() {
+    let mixed = vec![from("app", "My T", "id")];
+    assert_eq!(
+        edit_relation("SELECT id FROM \"My T\"", Postgres, &mixed),
+        Ok(relation("app", "My T"))
+    );
+    assert_eq!(
+        edit_relation("SELECT id FROM \"T\"", Postgres, &app_t(&["id"])),
+        Err(NotEditable::OtherRelation)
+    );
+    assert_eq!(
+        edit_relation(
+            "SELECT id FROM My_T",
+            Postgres,
+            &[from("app", "My_T", "id")]
+        ),
+        Err(NotEditable::OtherRelation)
+    );
+    assert_eq!(
+        edit_relation("SELECT id FROM my_t", MySql, &[from("db", "My_T", "id")]),
+        Ok(relation("db", "My_T"))
+    );
+    // 적은 스키마도 같아야 한다.
+    assert_eq!(
+        edit_relation("SELECT id FROM other.t", Postgres, &app_t(&["id"])),
+        Err(NotEditable::OtherRelation)
+    );
+    assert_eq!(
+        edit_relation("SELECT id FROM main.t", Sqlite, &[from("main", "t", "id")]),
+        Ok(relation("main", "t"))
+    );
+}
+
+#[test]
+fn joins_subqueries_and_set_operations_are_not_editable() {
+    let origins = app_t(&["id", "name"]);
+    let cases = [
+        "SELECT a.id, b.name FROM t a JOIN t b ON a.parent = b.id",
+        "SELECT a.id, b.name FROM t a, t b",
+        // 결과 열 자리의 서브쿼리는 다른 행을 읽는다. SQLite 엔진은 이 열에도 `t.name`을 출처로 준다.
+        "SELECT id, (SELECT name FROM t x WHERE x.id = t.id + 1) FROM t",
+        "SELECT id, coalesce((select name from t x limit 1), '') AS n FROM t",
+        "SELECT id, name FROM (SELECT id, name FROM t) s",
+        "WITH s AS (SELECT id, name FROM t) SELECT id, name FROM s",
+        "SELECT id, name FROM t UNION SELECT id, name FROM t",
+        "SELECT id, name FROM t; SELECT 1",
+        "SELECT id, name FROM db.app.t",
+        "SELECT id, name FROM f()",
+        "SELECT 1, 2",
+        "UPDATE t SET name = 'a' RETURNING id, name",
+    ];
+    for sql in cases {
+        assert_eq!(
+            edit_relation(sql, Postgres, &origins),
+            Err(NotEditable::NotOneRelation),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn origins_must_all_be_the_named_relation() {
+    // 식만 있는 결과.
+    assert_eq!(
+        edit_relation("SELECT count(*), 1 FROM t", Postgres, &[None, None]),
+        Err(NotEditable::NoTableColumns)
+    );
+    // 식 열은 건너뛴다.
+    assert_eq!(
+        edit_relation(
+            "SELECT id, id + 1 FROM t",
+            Postgres,
+            &[from("app", "t", "id"), None]
+        ),
+        Ok(relation("app", "t"))
+    );
+    // SQLite 엔진은 뷰를 지나 아래 테이블을 준다. 조인한 뷰도, 테이블 하나를 읽는 뷰도 문장의 이름과 다르다.
+    assert_eq!(
+        edit_relation(
+            "SELECT * FROM v",
+            Sqlite,
+            &[from("main", "t", "id"), from("main", "u", "id")]
+        ),
+        Err(NotEditable::OtherRelation)
+    );
+    assert_eq!(
+        edit_relation("SELECT * FROM v", Sqlite, &[from("main", "t", "id")]),
+        Err(NotEditable::OtherRelation)
+    );
+    // 스키마가 다른 같은 이름의 테이블.
+    assert_eq!(
+        edit_relation(
+            "SELECT * FROM t",
+            Postgres,
+            &[from("app", "t", "id"), from("public", "t", "id")]
+        ),
+        Err(NotEditable::OtherRelation)
+    );
+}
+
+#[test]
+fn keys_are_primary_then_not_null_unique_constraints() {
+    use ColumnKey::{Plain, Primary};
+    use Nullability::{NotNull, Nullable};
+    let columns = [
+        column("b", NotNull, Primary),
+        column("a", NotNull, Primary),
+        column("code", NotNull, Plain),
+        column("email", Nullable, Plain),
+        column("x", NotNull, Plain),
+        column("y", NotNull, Plain),
+    ];
+    let constraints = [
+        constraint(ConstraintKind::Check, &[]),
+        constraint(ConstraintKind::Unique, &["email"]),
+        constraint(ConstraintKind::Unique, &["code"]),
+        // 기본 키와 같은 열 집합.
+        constraint(ConstraintKind::Unique, &["a", "b"]),
+        // MySQL 함수 키 부분은 식 글자로 온다.
+        constraint(ConstraintKind::Unique, &["x", "lower(`y`)"]),
+        constraint(ConstraintKind::Unique, &["y", "x"]),
+        constraint(ConstraintKind::Unique, &["x", "y"]),
+        constraint(
+            ConstraintKind::ForeignKey(ForeignTarget {
+                schema: "app".into(),
+                relation: "u".into(),
+                columns: names(&["id"]),
+            }),
+            &["x"],
+        ),
+        ObjectInfo {
+            name: Some("i".into()),
+            detail: ObjectDetail::Index {
+                key: IndexKey::Unique,
+                columns: names(&["x"]),
+            },
+        },
+    ];
+
+    assert_eq!(
+        row_keys(&columns, &constraints),
+        [names(&["b", "a"]), names(&["code"]), names(&["y", "x"])]
+    );
+    assert_eq!(
+        row_keys(&[column("id", NotNull, Plain)], &[]),
+        Vec::<Box<[Box<str>]>>::new()
+    );
+}
+
+#[test]
+fn target_uses_the_first_key_found_in_the_result() {
+    let keys = [names(&["id"]), names(&["code"])];
+    let origins = vec![
+        from("app", "t", "name"),
+        None,
+        from("app", "t", "id"),
+        from("app", "t", "name"),
+    ];
+
+    assert_eq!(
+        edit_target(relation("app", "t"), &origins, &keys, Postgres),
+        Ok(EditTarget {
+            schema: "app".into(),
+            relation: "t".into(),
+            columns: [
+                Some("name".into()),
+                None,
+                Some("id".into()),
+                Some("name".into())
+            ]
+            .into(),
+            key: [2].into(),
+        })
+    );
+
+    // 기본 키가 결과에 없으면 다음 키.
+    let target = edit_target(
+        relation("app", "t"),
+        &[from("app", "t", "code"), from("app", "t", "name")],
+        &keys,
+        Postgres,
+    );
+    assert_eq!(target.map(|target| target.key), Ok([0].into()));
+}
+
+#[test]
+fn composite_keys_need_every_column() {
+    let keys = [names(&["a", "b"])];
+    assert_eq!(
+        edit_target(
+            relation("main", "t"),
+            &[
+                from("main", "t", "B"),
+                from("main", "t", "x"),
+                from("main", "t", "A")
+            ],
+            &keys,
+            Sqlite,
+        )
+        .map(|target| target.key),
+        Ok([2, 0].into())
+    );
+    assert_eq!(
+        edit_target(
+            relation("main", "t"),
+            &[from("main", "t", "a"), from("main", "t", "x")],
+            &keys,
+            Sqlite,
+        ),
+        Err(NotEditable::KeyNotInResult {
+            key: names(&["a", "b"])
+        })
+    );
+    assert_eq!(
+        edit_target(
+            relation("main", "t"),
+            &[from("main", "t", "a")],
+            &[],
+            Sqlite
+        ),
+        Err(NotEditable::NoKey)
+    );
+    // 빈 키로는 `WHERE` 없는 문장이 되므로 키로 치지 않는다.
+    assert_eq!(
+        edit_target(
+            relation("main", "t"),
+            &[from("main", "t", "a")],
+            &[names(&[])],
+            Sqlite
+        ),
+        Err(NotEditable::NoKey)
+    );
+    // PostgreSQL 방언은 열 이름도 글자가 같아야 한다.
+    assert_eq!(
+        edit_target(
+            relation("app", "t"),
+            &[from("app", "t", "ID")],
+            &[names(&["id"])],
+            Postgres,
+        ),
+        Err(NotEditable::KeyNotInResult {
+            key: names(&["id"])
+        })
+    );
+}
+
+#[test]
+fn reasons_read_as_sentences() {
+    assert_eq!(
+        NotEditable::KeyNotInResult {
+            key: names(&["a", "b"])
+        }
+        .to_string(),
+        "행을 가리킬 키 열이 결과에 모두 있어야 한다: a, b"
+    );
+}

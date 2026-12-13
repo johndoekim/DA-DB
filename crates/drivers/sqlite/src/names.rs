@@ -1,4 +1,4 @@
-//! 문장의 열 이름과 선언 타입을 읽는다.
+//! 문장의 열 이름, 선언 타입, 출처를 읽는다.
 //!
 //! SQLite 엔진은 이름이 UTF-8인지 검사하지 않아, 옛 프로그램이 CP949로 쓴 이름이 든 DB가 있다. `rusqlite`의 안전한 함수
 //! (`column_name`, `columns`, `decl_type`)는 그런 이름에서 패닉하고, 그러면 연결 스레드가 죽어 커밋하지 않은 변경까지
@@ -7,6 +7,7 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr;
 
+use dadb_core::OriginName;
 use rusqlite::{Connection, ffi};
 
 use crate::value::Described;
@@ -44,10 +45,41 @@ pub(crate) fn describe(conn: &Connection, sql: &str, width: usize) -> Option<Vec
             Described {
                 name: lossy(ffi::sqlite3_column_name(statement, index)).unwrap_or_default(),
                 declared: lossy(ffi::sqlite3_column_decltype(statement, index)),
+                origin: origin(statement, index),
             }
         }
     });
     Some(columns.collect())
+}
+
+/// 열이 온 테이블 열(#70). 엔진은 테이블 열에서 오지 않은 열(식, 서브쿼리 등)에 널을 준다. 이름이 UTF-8이 아니면
+/// 버린다. 깨진 글자로 바꾼 이름으로 SQL을 만들면 다른 테이블을 가리킬 수 있다.
+///
+/// 번들 빌드는 `SQLITE_ENABLE_COLUMN_METADATA`를 켜고 컴파일한다(`libsqlite3-sys`).
+///
+/// # Safety
+///
+/// `statement`는 닫지 않은 문장이고 `index`는 열 수보다 작아야 한다.
+unsafe fn origin(statement: *mut ffi::sqlite3_stmt, index: c_int) -> Option<OriginName> {
+    // SAFETY: 부르는 쪽이 문장과 번호를 지킨다. 돌려받은 글은 문장이 사는 동안 유효하고 바로 복사한다.
+    unsafe {
+        Some(OriginName {
+            schema: exact(ffi::sqlite3_column_database_name(statement, index))?,
+            relation: exact(ffi::sqlite3_column_table_name(statement, index))?,
+            column: exact(ffi::sqlite3_column_origin_name(statement, index))?,
+        })
+    }
+}
+
+/// C 문자열을 복사한다. 널이거나 UTF-8이 아니면 `None`이다.
+///
+/// # Safety
+///
+/// [`bytes`]와 같다.
+unsafe fn exact(text: *const c_char) -> Option<Box<str>> {
+    // SAFETY: 부르는 쪽이 같은 조건을 지킨다. 바로 복사한다.
+    let bytes = unsafe { bytes(text) }?;
+    std::str::from_utf8(bytes).ok().map(Box::from)
 }
 
 /// C 문자열의 바이트. 널이면 `None`이다.

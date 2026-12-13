@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
-    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
-    TransactionStatus, TransactionWatch, Transport, Value,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
+    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    ServerError, TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -381,6 +381,7 @@ impl Connection for MySqlConnection {
                         .iter()
                         .map(|def| {
                             ColumnInfo::new(def.name.clone(), type_name(def), column_kind(def))
+                                .with_origin(def.origin.clone().map(ColumnOrigin::Named))
                         })
                         .collect();
                     return Ok(Execution::Rows(Box::new(MySqlResultStream {
