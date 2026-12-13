@@ -43,8 +43,8 @@ use crate::confirm_dialog::{
     open_risk_confirm, open_save_confirm, open_unsaved_confirm,
 };
 use crate::connection_dialog::{
-    ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
-    open_delete_confirm, open_secret_prompt,
+    ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, Secrets,
+    open_connection_dialog, open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, PANEL_KEY, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent,
@@ -1834,10 +1834,14 @@ impl MainView {
         let id = profile
             .as_ref()
             .map_or_else(|| store.new_id(), |profile| profile.id);
-        let drivers = &self.drivers;
-        let form = cx.new(|cx| {
-            ConnectionForm::new(profile.as_ref(), drivers, keychain_supported, window, cx)
-        });
+        let tools = FormTools {
+            engines: self.drivers.clone(),
+            store: self.store.clone(),
+            tunnels: Arc::clone(&self.tunnels),
+            home: self.home.clone(),
+        };
+        let form = cx
+            .new(|cx| ConnectionForm::new(profile.as_ref(), tools, keychain_supported, window, cx));
         self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
         let panel = self.panel.downgrade();
@@ -3869,6 +3873,7 @@ mod tests {
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod commit;
+    mod connection_test;
     mod duplicate;
     mod edit;
     mod edit_panel;

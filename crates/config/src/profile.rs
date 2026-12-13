@@ -377,7 +377,7 @@ impl ConnectionProfile {
 }
 
 /// 편집 대화상자의 입력값 그대로.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileInput {
     /// 이름. 비우면 연결 대상을 이름으로 쓴다.
     pub name: String,

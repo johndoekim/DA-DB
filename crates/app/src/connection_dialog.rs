@@ -5,6 +5,7 @@
 //!
 //! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
 
+mod connection_test;
 mod ssh;
 
 use std::path::{Path, PathBuf};
@@ -37,10 +38,13 @@ use gpui_kit::{
 };
 
 use crate::confirm_dialog::{losing_edits_text, rollback_text};
+use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
 use crate::runtime;
+use crate::tunnel::TunnelOpener;
 
+use self::connection_test::{TestOutcome, TestState};
 use self::ssh::SshForm;
 
 /// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자")가 들어간다.
@@ -170,13 +174,26 @@ pub struct ConnectionForm {
     /// 네트워크 DB에서 보이는 탭.
     tab: FormTab,
     error: Option<FieldError>,
-    /// 이 빌드의 드라이버. 새 파일(#85)을 고른 드라이버가 만든다.
-    engines: Vec<Arc<dyn Driver>>,
+    /// 드라이버와 연결 테스트에 드는 것(#85).
+    tools: FormTools,
+    /// `연결 테스트`의 진행과 결과.
+    test: TestState,
     /// 마지막 `새 파일…`의 결과 줄.
     file_note: Option<FileNote>,
     /// 저장 창을 띄웠거나 파일을 만드는 중인 `새 파일…`. 그동안 버튼을 끈다.
     creating: Option<Task<()>>,
     _tls_events: Subscription,
+}
+
+/// 폼이 드라이버를 쓰는 일(새 파일, 연결 테스트, #85)에 드는 것. 화면이 만들어 준다.
+pub struct FormTools {
+    /// 이 빌드의 드라이버. 폼의 DB 칸 목록이 된다.
+    pub engines: Vec<Arc<dyn Driver>>,
+    /// 편집에서 비워 둔 키체인 칸의 저장된 값을 연결 테스트가 읽는다.
+    pub store: Entity<ConnectionStore>,
+    pub tunnels: Arc<dyn TunnelOpener>,
+    /// 사용자 폴더. 연결 테스트가 경로의 앞 `~`를 연결할 때처럼 푼다.
+    pub home: Option<PathBuf>,
 }
 
 /// `새 파일…`(#85)의 결과 줄.
@@ -213,16 +230,17 @@ fn input(
 }
 
 impl ConnectionForm {
-    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `engines`의 첫 드라이버로 시작한다.
+    /// `profile`이 있으면 편집, 없으면 새 연결이다. 새 연결의 DB는 `tools.engines`의 첫 드라이버로 시작한다.
     /// 편집할 때 비밀번호는 키체인에서 읽지 않는다.
     pub fn new(
         profile: Option<&ConnectionProfile>,
-        engines: &[Arc<dyn Driver>],
+        tools: FormTools,
         keychain_supported: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let drivers: Vec<DriverChoice> = engines
+        let drivers: Vec<DriverChoice> = tools
+            .engines
             .iter()
             .map(|driver| DriverChoice::of(driver.as_ref()))
             .collect();
@@ -255,19 +273,7 @@ impl ConnectionForm {
         };
         let tls = network.map_or(TlsKind::NEW_CONNECTION, |n| TlsKind::of(&n.tls));
         let (tls_select, tls_events) = tls_select(tls, window, cx);
-        let driver = match profile {
-            Some(profile) => {
-                let known = drivers.iter().find(|choice| choice.id == profile.driver);
-                DriverField::Fixed {
-                    id: profile.driver.clone(),
-                    name: known.map_or_else(
-                        || SharedString::from(profile.driver.clone()),
-                        |choice| SharedString::from(choice.name),
-                    ),
-                }
-            }
-            None => driver_select(drivers, window, cx),
-        };
+        let driver = driver_field(profile, drivers, window, cx);
         let ca_file = input(
             &network.map_or_else(String::new, |n| ca_file_text(&n.tls)),
             false,
@@ -315,7 +321,8 @@ impl ConnectionForm {
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
-            engines: engines.to_vec(),
+            tools,
+            test: TestState::Idle,
             file_note: None,
             creating: None,
             _tls_events: tls_events,
@@ -688,6 +695,28 @@ impl ConnectionForm {
             .placeholder()
             .to_string();
         (!placeholder.is_empty()).then_some(placeholder)
+    }
+}
+
+/// DB 칸: 편집은 프로필의 드라이버를 보이기만 하고, 새 연결은 고르기 상자다.
+fn driver_field(
+    profile: Option<&ConnectionProfile>,
+    drivers: Vec<DriverChoice>,
+    window: &mut Window,
+    cx: &mut Context<ConnectionForm>,
+) -> DriverField {
+    match profile {
+        Some(profile) => {
+            let known = drivers.iter().find(|choice| choice.id == profile.driver);
+            DriverField::Fixed {
+                id: profile.driver.clone(),
+                name: known.map_or_else(
+                    || SharedString::from(profile.driver.clone()),
+                    |choice| SharedString::from(choice.name),
+                ),
+            }
+        }
+        None => driver_select(drivers, window, cx),
     }
 }
 
@@ -1081,6 +1110,7 @@ impl ConnectionForm {
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.driver_id();
         let Some(driver) = self
+            .tools
             .engines
             .iter()
             .find(|driver| driver.id() == id)
@@ -1146,7 +1176,9 @@ impl ConnectionForm {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_stale_test(cx);
         let danger = cx.theme().danger;
+        let success = cx.theme().success;
         let form = v_flex().gap_2().child(self.render_driver()).child(field(
             "연결 이름",
             "conn-form-name",
@@ -1166,7 +1198,15 @@ impl Render for ConnectionForm {
                 form.child(self.render_tabs(cx)).child(self.ssh.clone())
             }
         };
-        form.when_some(self.error, |form, error| {
+        let tested = self.test_outcome().map(|outcome| match outcome {
+            TestOutcome::Passed => Label::new(connection_test::TEST_PASSED_TEXT)
+                .id("conn-form-test-result")
+                .text_color(success),
+            TestOutcome::Failed(text) => Label::new(text.clone())
+                .id("conn-form-test-result")
+                .text_color(danger),
+        });
+        form.children(tested).when_some(self.error, |form, error| {
             form.child(
                 Label::new(error.text())
                     .id("conn-form-error")
@@ -1197,9 +1237,11 @@ pub fn open_connection_dialog(
     };
     let content = form.clone();
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
+        let testing = form.read(cx).testing();
+        let test_form = form.clone();
         // 바깥을 눌러 닫히면 친 값이 사라진다(#72 18-16). Esc와 취소는 그대로 닫는다.
         dialog
             .title(title)
@@ -1208,6 +1250,20 @@ pub fn open_connection_dialog(
             .child(content.clone())
             .footer(
                 DialogFooter::new()
+                    .child(
+                        Button::new("conn-form-test")
+                            .label(if testing {
+                                "테스트 중…"
+                            } else {
+                                "연결 테스트"
+                            })
+                            .disabled(testing)
+                            .on_click(move |_, window, cx| {
+                                test_form.update(cx, |form, cx| form.run_test(window, cx));
+                            }),
+                    )
+                    // 연결 테스트는 왼쪽, 취소와 저장은 오른쪽에 둔다.
+                    .child(div().flex_1())
                     .child(
                         Button::new("conn-form-cancel")
                             .label("취소")

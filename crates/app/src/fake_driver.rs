@@ -324,6 +324,12 @@ pub struct FakeState {
     pub live_connections: AtomicUsize,
     /// 켜면 둘째 연결 시도(`session::open`의 트리 연결)가 `connect_release`를 받을 때까지 기다린다.
     pub hold_catalog_connect: AtomicBool,
+    /// 켜면 모든 연결 시도가 `connect_release`를 받을 때까지 기다린다(#85 연결 테스트를 버리는 경우).
+    pub hold_connects: AtomicBool,
+    /// 마지막 네트워크 연결 시도가 받은 비밀번호(#85 연결 테스트). 가짜 드라이버만 남긴다.
+    pub last_password: Mutex<Option<String>>,
+    /// 맺기를 마친 네트워크 연결 수(닫은 것 포함). 연결 시도를 도중에 버리면 늘지 않는다.
+    pub opened: AtomicUsize,
     pub connect_release: Notify,
     /// 켜면 메타데이터 조회가 모두 연결 끊김(`ConnectionLost`)이다. 트리 연결이 서버에서 끊긴 것을 흉내 낸다.
     pub lose_catalog: AtomicBool,
@@ -490,21 +496,10 @@ impl Driver for FakeDriver {
                 commit: editor_commit(config),
             }));
         };
-        self.state
-            .connect_accesses
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
-            .push(config.access);
-        *self
-            .state
-            .last_tls
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(target.tls.clone());
-        *self
-            .state
-            .last_access
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
+        self.state.note_attempt(config, target);
+        if self.state.hold_connects.load(Ordering::SeqCst) {
+            self.state.connect_release.notified().await;
+        }
         match &target.route {
             Route::Direct => {}
             Route::Tunnel(tunnel) => {
@@ -559,6 +554,7 @@ impl Driver for FakeDriver {
                 None,
             )));
         }
+        self.state.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
             conn: Arc::default(),
@@ -570,6 +566,20 @@ impl Driver for FakeDriver {
             transaction: Arc::new(TransactionWatch::new()),
             commit: editor_commit(config),
         }))
+    }
+}
+
+impl FakeState {
+    /// 네트워크 연결 시도의 접근 방식, TLS 모드, 비밀번호를 남긴다.
+    fn note_attempt(&self, config: &ConnectionConfig, target: &dadb_core::NetworkTarget) {
+        const HELD: &str = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
+        self.connect_accesses
+            .lock()
+            .expect(HELD)
+            .push(config.access);
+        *self.last_tls.lock().expect(HELD) = Some(target.tls.clone());
+        *self.last_access.lock().expect(HELD) = Some(config.access);
+        *self.last_password.lock().expect(HELD) = Some(target.password.expose().to_owned());
     }
 }
 

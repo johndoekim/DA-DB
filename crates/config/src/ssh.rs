@@ -71,7 +71,7 @@ impl SshAuthKind {
 }
 
 /// 편집 대화상자의 SSH 칸 그대로.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshInput {
     /// 터널로 연결하는지. 끄면 나머지 칸은 쓰지 않는다.
     pub enabled: bool,
