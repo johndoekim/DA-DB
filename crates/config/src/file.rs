@@ -1,4 +1,4 @@
-//! 연결 목록 파일(`connections.toml`) 읽기와 쓰기.
+//! 연결 목록 파일(`connections.toml`) 읽기와 쓰기. 연결과 폴더(형식 7, #73)를 담는다.
 //!
 //! 호환 규칙: 칸을 더할 때마다 [`FORMAT_VERSION`]을 올린다. 이 앱보다 높은 버전이나 모르는 칸이 있는
 //! 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 표시)을 무시하고 연결하거나, 다시 저장하며
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use dadb_core::{AccessMode, CommitMode, TlsMode};
 use serde::{Deserialize, Serialize};
 
+use crate::folder::{ConnectionFolder, ConnectionList, FolderId};
 use crate::path::clean_path;
 use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
@@ -22,7 +23,7 @@ use crate::ssh::{SshAuthKind, SshAuthProfile, SshProfile};
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -68,6 +69,9 @@ struct ConnectionsFile {
         reason = "버전은 구조체로 읽기 전에 따로 확인한다. 모르는 칸 검사를 위해 칸만 둔다"
     )]
     version: u32,
+    /// 폴더(형식 7).
+    #[serde(default)]
+    folders: Vec<FolderRecord>,
     #[serde(default)]
     connections: Vec<ProfileRecord>,
 }
@@ -75,7 +79,38 @@ struct ConnectionsFile {
 #[derive(Serialize)]
 struct ConnectionsFileOut {
     version: u32,
+    /// 폴더가 없으면 쓰지 않는다. TOML은 표 배열을 칸 순서대로 쓰므로 폴더가 연결 앞에 온다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<FolderRecord>,
     connections: Vec<ProfileRecord>,
+}
+
+/// 파일의 폴더 하나(형식 7). 맨 위 폴더는 `parent`가 없다.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderRecord {
+    id: FolderId,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<FolderId>,
+}
+
+impl FolderRecord {
+    fn from_folder(folder: &ConnectionFolder) -> Self {
+        Self {
+            id: folder.id,
+            name: folder.name.clone(),
+            parent: folder.parent,
+        }
+    }
+
+    fn into_folder(self) -> ConnectionFolder {
+        ConnectionFolder {
+            id: self.id,
+            name: self.name,
+            parent: self.parent,
+        }
+    }
 }
 
 /// 파일의 `access` 칸. core는 serde를 쓰지 않으므로 파일 값은 여기서 정한다.
@@ -161,6 +196,9 @@ struct ProfileRecord {
     tag: ConnectionTag,
     /// 커밋 방식(형식 6).
     commit: CommitValue,
+    /// 든 폴더(형식 7). 맨 위 연결은 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<FolderId>,
     /// SSH 터널(형식 5). TOML은 표를 다른 칸 뒤에 쓰므로 마지막에 둔다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<SshRecord>,
@@ -220,7 +258,7 @@ impl SshRecord {
 }
 
 impl ProfileRecord {
-    fn from_profile(profile: &ConnectionProfile) -> Self {
+    fn from_profile(profile: &ConnectionProfile, folder: Option<FolderId>) -> Self {
         let mut record = Self {
             id: profile.id,
             name: profile.name.clone(),
@@ -236,6 +274,7 @@ impl ProfileRecord {
             access: profile.access.into(),
             tag: profile.tag,
             commit: profile.commit.into(),
+            folder,
             ssh: profile.ssh().map(SshRecord::from_profile),
         };
         match &profile.target {
@@ -350,8 +389,9 @@ pub fn default_config_dir() -> Option<PathBuf> {
 ///
 /// # Errors
 ///
-/// 문법 오류, 버전이 없거나 이 앱보다 높음, 모르는 칸, 겹치는 id이면 [`LoadError`].
-pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError> {
+/// 문법 오류, 버전이 없거나 이 앱보다 높음, 모르는 칸, 겹치는 id, 폴더 나무 오류(없는 폴더, 순환)이면
+/// [`LoadError`].
+pub fn parse_connections(text: &str) -> Result<ConnectionList, LoadError> {
     // 오류 문구는 화면에 그대로 보인다. `Display`는 틀린 줄의 원문을 함께 보여 주므로, 사용자가 칸에
     // 직접 쓴 비밀번호가 나올 수 있다. 원문 없이 설명과 줄 번호만 쓴다.
     let mut table: toml::Table = toml::from_str(text).map_err(|err: toml::de::Error| {
@@ -378,6 +418,9 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
     if version < 5 {
         refuse_ssh(&table, version)?;
     }
+    if version < 7 {
+        refuse_folders(&table, version)?;
+    }
     if version == 1 {
         upgrade_v1(&mut table)?;
     }
@@ -390,20 +433,28 @@ pub fn parse_connections(text: &str) -> Result<Vec<ConnectionProfile>, LoadError
     let file: ConnectionsFile = toml::Value::Table(table)
         .try_into()
         .map_err(|err: toml::de::Error| LoadError::Format(err.to_string()))?;
-    let profiles = file
+    let entries = file
         .connections
         .into_iter()
         .zip(1..)
-        .map(|(record, number)| record.into_profile(number))
+        .map(|(record, number)| {
+            let folder = record.folder;
+            record.into_profile(number).map(|profile| (profile, folder))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut seen = HashSet::new();
-    if let Some(profile) = profiles.iter().find(|p| !seen.insert(p.id)) {
+    if let Some((profile, _)) = entries.iter().find(|(p, _)| !seen.insert(p.id)) {
         return Err(LoadError::Format(format!(
             "id {}가 두 번 나온다",
             profile.id
         )));
     }
-    Ok(profiles)
+    let folders = file
+        .folders
+        .into_iter()
+        .map(FolderRecord::into_folder)
+        .collect();
+    ConnectionList::from_parts(entries, folders).map_err(LoadError::Format)
 }
 
 /// 형식 1을 형식 2로 바꾼다. 형식 1의 연결은 TLS 없이 만들어졌으므로 `tls = "disable"`을 넣는다. 형식을
@@ -526,16 +577,48 @@ fn refuse_ssh(table: &toml::Table, version: i64) -> Result<(), LoadError> {
     }
 }
 
+/// 형식 7보다 앞의 파일에 폴더 칸이 있으면 손으로 잘못 고친 파일이라 읽지 않는다. 폴더를 무시하고 다시 저장하며
+/// 지우는 일을 막는다.
+fn refuse_folders(table: &toml::Table, version: i64) -> Result<(), LoadError> {
+    if table.contains_key("folders") {
+        return Err(LoadError::Format(format!(
+            "version {version} 파일에는 folders 표가 없다"
+        )));
+    }
+    let Some(toml::Value::Array(connections)) = table.get("connections") else {
+        return Ok(());
+    };
+    match connections
+        .iter()
+        .position(|connection| connection.get("folder").is_some())
+    {
+        Some(index) => Err(LoadError::Format(format!(
+            "{}번째 연결: version {version} 파일에는 folder 칸이 없다",
+            index + 1
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// 연결 목록을 파일 내용으로 만든다.
 ///
 /// # Panics
 ///
 /// 패닉하지 않는다. 파일 한 줄은 문자열, 정수, 열거형만 담아 TOML로 바꾸는 일이 실패하지 않는다.
 #[must_use]
-pub fn render_connections(profiles: &[ConnectionProfile]) -> String {
+pub fn render_connections(list: &ConnectionList) -> String {
     let body = toml::to_string(&ConnectionsFileOut {
         version: FORMAT_VERSION,
-        connections: profiles.iter().map(ProfileRecord::from_profile).collect(),
+        folders: list
+            .folders()
+            .iter()
+            .map(FolderRecord::from_folder)
+            .collect(),
+        connections: list
+            .connections()
+            .iter()
+            .map(|profile| ProfileRecord::from_profile(profile, list.folder_of(profile.id)))
+            .collect(),
     })
     .expect("연결 목록은 문자열, 정수, 열거형만 담아 늘 TOML로 바꿀 수 있다");
     format!("{NOTICE}\n{body}")
@@ -546,8 +629,8 @@ pub fn render_connections(profiles: &[ConnectionProfile]) -> String {
 /// # Errors
 ///
 /// 파일을 읽지 못하거나 [`parse_connections`]가 실패하면 [`LoadError`].
-pub fn load_connections(dir: &Path) -> Result<Vec<ConnectionProfile>, LoadError> {
-    StoredConnections::load(dir.to_owned()).map(|(_, profiles)| profiles)
+pub fn load_connections(dir: &Path) -> Result<ConnectionList, LoadError> {
+    StoredConnections::load(dir.to_owned()).map(|(_, list)| list)
 }
 
 /// `dir`에 연결 목록을 저장한다. 폴더가 없으면 만든다.
@@ -557,8 +640,8 @@ pub fn load_connections(dir: &Path) -> Result<Vec<ConnectionProfile>, LoadError>
 /// # Errors
 ///
 /// 폴더를 만들거나 파일을 쓰거나 이름을 바꾸지 못하면 [`SaveError`].
-pub fn save_connections(dir: &Path, profiles: &[ConnectionProfile]) -> Result<(), SaveError> {
-    write_connections(dir, render_connections(profiles).as_bytes())
+pub fn save_connections(dir: &Path, list: &ConnectionList) -> Result<(), SaveError> {
+    write_connections(dir, render_connections(list).as_bytes())
 }
 
 /// `bytes`를 `dir`의 연결 목록 파일로 쓴다. 폴더가 없으면 만든다.
@@ -601,18 +684,18 @@ impl StoredConnections {
     /// # Errors
     ///
     /// 파일을 읽지 못하거나 [`parse_connections`]가 실패하면 [`LoadError`].
-    pub fn load(dir: PathBuf) -> Result<(Self, Vec<ConnectionProfile>), LoadError> {
+    pub fn load(dir: PathBuf) -> Result<(Self, ConnectionList), LoadError> {
         let known = read_if_exists(&dir.join(CONNECTIONS_FILE)).map_err(LoadError::Io)?;
-        let profiles = match &known {
+        let list = match &known {
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes).map_err(|err| {
                     LoadError::Io(io::Error::new(io::ErrorKind::InvalidData, err))
                 })?;
                 parse_connections(text)?
             }
-            None => Vec::new(),
+            None => ConnectionList::default(),
         };
-        Ok((Self { dir, known }, profiles))
+        Ok((Self { dir, known }, list))
     }
 
     /// 목록을 저장한다. 읽거나 쓴 뒤 파일이 바뀌었으면 쓰지 않는다.
@@ -621,12 +704,12 @@ impl StoredConnections {
     ///
     /// 파일이 바뀌었으면 [`SaveError::Changed`], 읽거나 쓰지 못하면 [`SaveError::Io`]. 어느 쪽이든 기억한 내용은
     /// 그대로다.
-    pub fn save(&mut self, profiles: &[ConnectionProfile]) -> Result<(), SaveError> {
+    pub fn save(&mut self, list: &ConnectionList) -> Result<(), SaveError> {
         let now = read_if_exists(&self.dir.join(CONNECTIONS_FILE)).map_err(SaveError::Io)?;
         if now != self.known {
             return Err(SaveError::Changed);
         }
-        let text = render_connections(profiles);
+        let text = render_connections(list);
         write_connections(&self.dir, text.as_bytes())?;
         self.known = Some(text.into_bytes());
         Ok(())
@@ -661,6 +744,7 @@ mod tests {
         CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections,
         load_connections, parse_connections, render_connections, save_connections, temp_path,
     };
+    use crate::folder::{ConnectionFolder, ConnectionList, FolderId};
     use std::path::PathBuf;
 
     use dadb_core::{AccessMode, CommitMode, TlsMode};
@@ -670,6 +754,30 @@ mod tests {
         ProfileTarget,
     };
     use crate::ssh::{SshAuthProfile, SshProfile};
+
+    // 폴더를 보지 않는 테스트는 연결만 다룬다(폴더 없는 목록).
+    fn parse_profiles(text: &str) -> Result<Vec<ConnectionProfile>, LoadError> {
+        parse_connections(text).map(ConnectionList::into_connections)
+    }
+
+    fn render_profiles(profiles: &[ConnectionProfile]) -> String {
+        render_connections(&list_of(profiles))
+    }
+
+    fn load_profiles(dir: &std::path::Path) -> Result<Vec<ConnectionProfile>, LoadError> {
+        load_connections(dir).map(ConnectionList::into_connections)
+    }
+
+    fn save_profiles(
+        dir: &std::path::Path,
+        profiles: &[ConnectionProfile],
+    ) -> Result<(), SaveError> {
+        save_connections(dir, &list_of(profiles))
+    }
+
+    fn list_of(profiles: &[ConnectionProfile]) -> ConnectionList {
+        ConnectionList::new(profiles.to_vec())
+    }
 
     fn profile(id: u64, name: &str, password: PasswordStorage) -> ConnectionProfile {
         ConnectionProfile {
@@ -799,8 +907,8 @@ tls = "disable"
             })
             .collect();
 
-        let text = render_connections(&profiles);
-        let parsed = parse_connections(&text).unwrap();
+        let text = render_profiles(&profiles);
+        let parsed = parse_profiles(&text).unwrap();
 
         assert_eq!(parsed, profiles);
         assert!(text.contains(r#"access = "read-only""#), "{text}");
@@ -809,21 +917,21 @@ tls = "disable"
 
     #[test]
     fn version_2_file_becomes_read_write_untagged() {
-        let parsed = parse_connections(&v2_with("tls = \"disable\"")).unwrap();
+        let parsed = parse_profiles(&v2_with("tls = \"disable\"")).unwrap();
 
         assert_eq!(
             (parsed[0].access, parsed[0].tag),
             (AccessMode::ReadWrite, ConnectionTag::Untagged)
         );
-        let text = render_connections(&parsed);
-        assert!(text.contains("version = 6"), "{text}");
+        let text = render_profiles(&parsed);
+        assert!(text.contains("version = 7"), "{text}");
         assert!(text.contains(r#"access = "read-write""#), "{text}");
         assert!(text.contains(r#"tag = "none""#), "{text}");
     }
 
     #[test]
     fn version_1_file_becomes_current_version() {
-        let parsed = parse_connections(ONE_PROFILE).unwrap();
+        let parsed = parse_profiles(ONE_PROFILE).unwrap();
 
         assert_eq!(
             (tls_of(&parsed[0]), parsed[0].access, parsed[0].tag),
@@ -838,7 +946,7 @@ tls = "disable"
     #[test]
     fn version_3_file_is_read() {
         let parsed =
-            parse_connections(&v3_with("access = \"read-only\"\ntag = \"production\"")).unwrap();
+            parse_profiles(&v3_with("access = \"read-only\"\ntag = \"production\"")).unwrap();
 
         assert_eq!(
             (parsed[0].access, parsed[0].tag),
@@ -855,7 +963,7 @@ tls = "disable"
             "access = \"rw\"\ntag = \"none\"",
             "access = \"read-only\"\ntag = \"staging\"",
         ] {
-            let err = parse_connections(&v3_with(lines)).unwrap_err();
+            let err = parse_profiles(&v3_with(lines)).unwrap_err();
 
             assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
         }
@@ -872,9 +980,9 @@ tls = "disable"
             profile(2, "자동", PasswordStorage::Ask),
         ];
 
-        let text = render_connections(&profiles);
+        let text = render_profiles(&profiles);
 
-        assert_eq!(parse_connections(&text).unwrap(), profiles);
+        assert_eq!(parse_profiles(&text).unwrap(), profiles);
         assert!(text.contains(r#"commit = "manual""#), "{text}");
         assert!(text.contains(r#"commit = "auto""#), "{text}");
     }
@@ -882,16 +990,16 @@ tls = "disable"
     /// 형식 5 이하의 연결은 자동 커밋이다. 형식 5에 `commit` 칸이 있으면 손으로 고친 파일이라 읽지 않는다.
     #[test]
     fn version_5_file_is_auto_commit() {
-        let current = render_connections(&[profile(1, "연결", PasswordStorage::Ask)]);
+        let current = render_profiles(&[profile(1, "연결", PasswordStorage::Ask)]);
         let v5 = current
-            .replace("version = 6", "version = 5")
+            .replace("version = 7", "version = 5")
             .replace("commit = \"auto\"\n", "");
 
-        let parsed = parse_connections(&v5).unwrap();
+        let parsed = parse_profiles(&v5).unwrap();
 
         assert_eq!(parsed[0].commit, CommitMode::Auto);
-        let with_field = current.replace("version = 6", "version = 5");
-        let err = parse_connections(&with_field).unwrap_err();
+        let with_field = current.replace("version = 7", "version = 5");
+        let err = parse_profiles(&with_field).unwrap_err();
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
     #[test]
@@ -900,7 +1008,7 @@ tls = "disable"
             "tls = \"disable\"\naccess = \"read-only\"",
             "tls = \"disable\"\ntag = \"production\"",
         ] {
-            let err = parse_connections(&v2_with(lines)).unwrap_err();
+            let err = parse_profiles(&v2_with(lines)).unwrap_err();
 
             assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
         }
@@ -927,25 +1035,25 @@ tls = "disable"
             .map(|(tls, id)| with_tls(profile(id, "연결", PasswordStorage::Ask), tls))
             .collect();
 
-        let parsed = parse_connections(&render_connections(&profiles)).unwrap();
+        let parsed = parse_profiles(&render_profiles(&profiles)).unwrap();
 
         assert_eq!(parsed, profiles);
     }
 
     #[test]
     fn version_1_file_becomes_disable() {
-        let parsed = parse_connections(ONE_PROFILE).unwrap();
+        let parsed = parse_profiles(ONE_PROFILE).unwrap();
 
         assert_eq!(tls_of(&parsed[0]), TlsMode::Disable);
-        let text = render_connections(&parsed);
-        assert!(text.contains("version = 6"), "{text}");
+        let text = render_profiles(&parsed);
+        assert!(text.contains("version = 7"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
 
     #[test]
     fn version_2_file_is_read() {
-        let parsed = parse_connections(&v2_with(
+        let parsed = parse_profiles(&v2_with(
             "tls = \"verify-full\"\ntls_ca_file = 'C:\\certs\\rds-ca.pem'",
         ))
         .unwrap();
@@ -961,19 +1069,18 @@ tls = "disable"
     /// 손으로 고친 빈 CA 경로는 없는 것으로 읽는다(#72 19-2). "CA만 검증"이면 지금처럼 CA 파일이 있어야 한다.
     #[test]
     fn empty_ca_file_is_none() {
-        let parsed =
-            parse_connections(&v2_with("tls = \"verify-full\"\ntls_ca_file = \"\"")).unwrap();
+        let parsed = parse_profiles(&v2_with("tls = \"verify-full\"\ntls_ca_file = \"\"")).unwrap();
         assert_eq!(tls_of(&parsed[0]), TlsMode::VerifyFull { ca_file: None });
 
         let err =
-            parse_connections(&v2_with("tls = \"verify-ca\"\ntls_ca_file = \"  \"")).unwrap_err();
+            parse_profiles(&v2_with("tls = \"verify-ca\"\ntls_ca_file = \"  \"")).unwrap_err();
         assert!(err.to_string().contains("verify-ca"), "{err}");
     }
 
     /// 손으로 고친 경로의 따옴표 한 쌍을 벗겨 읽는다(#72 29-6). 앞의 `~`는 그대로 둔다.
     #[test]
     fn quoted_paths_in_file_are_cleaned() {
-        let parsed = parse_connections(&v2_with(
+        let parsed = parse_profiles(&v2_with(
             "tls = \"verify-full\"\ntls_ca_file = '\"C:\\certs\\ca 1.pem\"'",
         ))
         .unwrap();
@@ -984,7 +1091,7 @@ tls = "disable"
             }
         );
 
-        let parsed = parse_connections(&v5_with(
+        let parsed = parse_profiles(&v5_with(
             "auth = \"key\"\nkey_file = \" '~/.ssh/id_ed25519' \"\nsecret = \"keychain\"",
         ))
         .unwrap();
@@ -995,7 +1102,7 @@ tls = "disable"
             }
         );
 
-        let parsed = parse_connections(
+        let parsed = parse_profiles(
             &ONE_FILE_V4
                 .replace(r"path = 'C:\data\app.db'", r#"path = '"C:\data\app.db"'"#)
                 .replace("{extra}", ""),
@@ -1008,7 +1115,7 @@ tls = "disable"
     #[test]
     fn empty_key_file_keeps_file_readable() {
         for key_file in ["key_file = \"\"", "key_file = '\"\"'"] {
-            let parsed = parse_connections(&v5_with(&format!(
+            let parsed = parse_profiles(&v5_with(&format!(
                 "auth = \"key\"\n{key_file}\nsecret = \"keychain\""
             )))
             .unwrap();
@@ -1036,7 +1143,7 @@ tls = "disable"
             "tls = \"prefer\"\ntls_ca_file = 'C:\\ca.pem'",
             "tls = \"verify-ca\"",
         ] {
-            let err = parse_connections(&v2_with(lines)).unwrap_err();
+            let err = parse_profiles(&v2_with(lines)).unwrap_err();
 
             assert!(matches!(err, LoadError::Format(_)), "{lines:?}: {err:?}");
         }
@@ -1049,7 +1156,7 @@ tls = "disable"
             "password = \"keychain\"\ntls = \"require\"\n",
         );
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
@@ -1058,20 +1165,20 @@ tls = "disable"
     fn round_trip_keeps_every_field() {
         let profiles = two_profiles();
 
-        let parsed = parse_connections(&render_connections(&profiles)).unwrap();
+        let parsed = parse_profiles(&render_profiles(&profiles)).unwrap();
 
         assert_eq!(parsed, profiles);
     }
 
     #[test]
     fn rendered_file_starts_with_notice_and_version() {
-        let text = render_connections(&two_profiles());
+        let text = render_profiles(&two_profiles());
 
         assert_eq!(
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
         );
-        assert!(text.contains("version = 6"), "{text}");
+        assert!(text.contains("version = 7"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -1079,7 +1186,7 @@ tls = "disable"
 
     #[test]
     fn hand_written_file_is_read() {
-        let parsed = parse_connections(ONE_PROFILE).unwrap();
+        let parsed = parse_profiles(ONE_PROFILE).unwrap();
 
         assert_eq!(
             parsed,
@@ -1091,31 +1198,207 @@ tls = "disable"
     fn missing_file_is_empty_list() {
         let dir = tempfile::tempdir().unwrap();
 
-        assert_eq!(load_connections(dir.path()).unwrap(), vec![]);
+        assert_eq!(load_profiles(dir.path()).unwrap(), vec![]);
     }
 
     #[test]
     fn newer_version_is_refused() {
-        let err = parse_connections("version = 7\n").unwrap_err();
+        let err = parse_profiles("version = 8\n").unwrap_err();
 
         assert!(
-            matches!(err, LoadError::NewerVersion { found: 7 }),
+            matches!(err, LoadError::NewerVersion { found: 8 }),
             "{err:?}"
         );
+    }
+
+    /// 운영(10) ⊃ 서울(11) ⊃ 연결 2, 운영 ⊃ 연결 1, 맨 위 연결 3.
+    fn foldered() -> ConnectionList {
+        let folder = |id: u64, name: &str, parent: Option<u64>| ConnectionFolder {
+            id: FolderId(id),
+            name: name.into(),
+            parent: parent.map(FolderId),
+        };
+        ConnectionList::from_parts(
+            vec![
+                (
+                    profile(1, "운영 PG", PasswordStorage::Ask),
+                    Some(FolderId(10)),
+                ),
+                (
+                    profile(2, "서울 PG", PasswordStorage::Ask),
+                    Some(FolderId(11)),
+                ),
+                (profile(3, "로컬", PasswordStorage::Ask), None),
+            ],
+            vec![folder(10, "운영", None), folder(11, "서울", Some(10))],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn folders_round_trip() {
+        let list = foldered();
+
+        let text = render_connections(&list);
+
+        assert_eq!(parse_connections(&text).unwrap(), list);
+        assert!(text.contains("version = 7"), "{text}");
+        let folders = text.find("[[folders]]").expect("폴더 표");
+        assert!(folders < text.find("[[connections]]").unwrap(), "{text}");
+        assert_eq!(
+            text.matches("parent = ").count(),
+            1,
+            "맨 위 폴더는 parent가 없다: {text}"
+        );
+        assert_eq!(
+            text.matches("folder = ").count(),
+            2,
+            "맨 위 연결은 folder가 없다: {text}"
+        );
+        assert!(text.contains("parent = \"10\""), "{text}");
+    }
+
+    /// 처음 하는 일이 폴더 만들기일 수 있다. 연결 없이 폴더만 있는 목록도 쓰고 다시 읽는다.
+    #[test]
+    fn folders_without_connections_round_trip() {
+        let list = ConnectionList::from_parts(
+            Vec::new(),
+            vec![ConnectionFolder {
+                id: FolderId(10),
+                name: "운영".into(),
+                parent: None,
+            }],
+        )
+        .unwrap();
+
+        let text = render_connections(&list);
+
+        assert_eq!(parse_connections(&text).unwrap(), list, "{text}");
+    }
+
+    #[test]
+    fn folder_field_comes_before_ssh_table() {
+        let mut ssh = profile(1, "터널", PasswordStorage::Ask);
+        if let ProfileTarget::Network(network) = &mut ssh.target {
+            network.ssh = Some(SshProfile {
+                host: "bastion".into(),
+                port: 22,
+                user: "me".into(),
+                auth: SshAuthProfile::Password,
+                secret: PasswordStorage::Ask,
+            });
+        }
+        let mut list = ConnectionList::new(Vec::new());
+        let folder = list
+            .add_folder("운영", None, std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        list.upsert(ssh, Some(folder));
+
+        let text = render_connections(&list);
+
+        assert_eq!(parse_connections(&text).unwrap(), list);
+        assert!(
+            text.find("folder = ").unwrap() < text.find("[connections.ssh]").unwrap(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn file_without_folders_has_no_folder_table() {
+        let text = render_profiles(&two_profiles());
+
+        assert!(!text.contains("folders"), "{text}");
+        assert!(!text.contains("folder ="), "{text}");
+    }
+
+    #[test]
+    fn version_6_file_is_read_without_folders() {
+        let v6 = render_profiles(&two_profiles()).replace("version = 7", "version = 6");
+
+        let list = parse_connections(&v6).unwrap();
+
+        assert_eq!(list.connections(), two_profiles());
+        assert_eq!(list.folders(), []);
+    }
+
+    #[test]
+    fn version_6_with_folder_fields_is_refused() {
+        let v6 = render_connections(&foldered()).replace("version = 7", "version = 6");
+        let err = parse_profiles(&v6).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::Format(text) if text == "version 6 파일에는 folders 표가 없다"),
+            "{err:?}"
+        );
+
+        let without_table = render_profiles(&two_profiles())
+            .replace("version = 7", "version = 6")
+            .replace(
+                "commit = \"auto\"\n\n[[connections]]",
+                "commit = \"auto\"\nfolder = \"10\"\n\n[[connections]]",
+            );
+        assert!(without_table.contains("folder = "), "{without_table}");
+        let err = parse_profiles(&without_table).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::Format(text) if text == "1번째 연결: version 6 파일에는 folder 칸이 없다"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn folder_errors_are_format_errors() {
+        let text = render_connections(&foldered());
+        let cases = [
+            (
+                text.replace("parent = \"10\"", "parent = \"99\""),
+                "2번째 폴더: 위 폴더 99가 없다",
+            ),
+            (
+                text.replace("parent = \"10\"", "parent = \"11\""),
+                "2번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)",
+            ),
+            (
+                text.replacen("folder = \"10\"", "folder = \"77\"", 1),
+                "1번째 연결: 폴더 77가 없다",
+            ),
+            (
+                text.replace("id = \"11\"", "id = \"10\""),
+                "폴더 id 10가 두 번 나온다",
+            ),
+            (
+                text.replacen("name = \"운영\"", "name = \"운영\"\ncolor = \"red\"", 1),
+                "unknown field",
+            ),
+        ];
+        for (broken, expected) in cases {
+            assert_ne!(broken, text, "바꿀 글이 있어야 한다: {expected}");
+            let err = parse_profiles(&broken).unwrap_err();
+            assert!(
+                matches!(&err, LoadError::Format(found) if found.contains(expected)),
+                "{expected}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_folder_names_are_read() {
+        let text = render_connections(&foldered()).replace("name = \"서울\"", "name = \"운영\"");
+
+        let list = parse_connections(&text).unwrap();
+
+        assert_eq!(list.folders().len(), 2);
     }
 
     /// 형식 3 파일의 연결은 모두 네트워크 항목이다. 다음 저장 때 지금 형식으로 쓴다.
     #[test]
     fn version_3_file_becomes_current_version() {
-        let parsed =
-            parse_connections(&v3_with("access = \"read-write\"\ntag = \"none\"")).unwrap();
+        let parsed = parse_profiles(&v3_with("access = \"read-write\"\ntag = \"none\"")).unwrap();
 
         assert_eq!(
             parsed,
             vec![profile(7, "로컬 PG", PasswordStorage::Keychain)]
         );
-        let text = render_connections(&parsed);
-        assert!(text.contains("version = 6"), "{text}");
+        let text = render_profiles(&parsed);
+        assert!(text.contains("version = 7"), "{text}");
         assert!(!text.contains("path"), "{text}");
     }
 
@@ -1133,14 +1416,14 @@ tag = "none"
 
     #[test]
     fn version_4_file_with_file_entry_is_read() {
-        let parsed = parse_connections(&ONE_FILE_V4.replace("{extra}", "")).unwrap();
+        let parsed = parse_profiles(&ONE_FILE_V4.replace("{extra}", "")).unwrap();
 
         assert_eq!(parsed, vec![file_profile(9, r"C:\data\app.db")]);
-        let text = render_connections(&parsed);
+        let text = render_profiles(&parsed);
         for absent in ["host", "port", "user", "database", "password", "tls"] {
             assert!(!text.contains(&format!("{absent} =")), "{absent}: {text}");
         }
-        assert_eq!(parse_connections(&text).unwrap(), parsed);
+        assert_eq!(parse_profiles(&text).unwrap(), parsed);
     }
 
     /// 형식 5의 연결 하나와 SSH 표. `{ssh}` 자리에 표의 줄을 넣는다.
@@ -1195,9 +1478,9 @@ user = "dev"
                 });
                 let profiles = vec![with_ssh, profile(8, "바로", PasswordStorage::Ask)];
 
-                let text = render_connections(&profiles);
+                let text = render_profiles(&profiles);
 
-                assert_eq!(parse_connections(&text).unwrap(), profiles, "{text}");
+                assert_eq!(parse_profiles(&text).unwrap(), profiles, "{text}");
                 assert_eq!(text.matches("[connections.ssh]").count(), 1, "{text}");
             }
         }
@@ -1205,7 +1488,7 @@ user = "dev"
 
     #[test]
     fn hand_written_ssh_entry_is_read() {
-        let profiles = parse_connections(&v5_with(KEY_LINES)).unwrap();
+        let profiles = parse_profiles(&v5_with(KEY_LINES)).unwrap();
 
         assert_eq!(
             profiles[0].ssh(),
@@ -1226,12 +1509,12 @@ user = "dev"
         let old = v5_with("").replace("version = 5", "version = 4");
         let old = old.split("[connections.ssh]").next().unwrap();
 
-        let profiles = parse_connections(old).unwrap();
-        let text = render_connections(&profiles);
+        let profiles = parse_profiles(old).unwrap();
+        let text = render_profiles(&profiles);
 
         assert_eq!(profiles[0].ssh(), None);
-        assert!(text.contains("version = 6"), "{text}");
-        assert_eq!(parse_connections(&text).unwrap(), profiles);
+        assert!(text.contains("version = 7"), "{text}");
+        assert_eq!(parse_profiles(&text).unwrap(), profiles);
     }
 
     /// 옛 형식의 파일에 터널이 있으면 손으로 잘못 고친 파일이다. 터널을 무시하고 연결하지 않게 읽지 않는다.
@@ -1239,7 +1522,7 @@ user = "dev"
     fn version_4_with_ssh_is_refused() {
         let text = v5_with(KEY_LINES).replace("version = 5", "version = 4");
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
         assert!(err.to_string().contains("ssh"), "{err}");
@@ -1264,12 +1547,12 @@ user = "dev"
             ),
         ];
         for (name, lines) in cases {
-            let err = parse_connections(&v5_with(lines)).unwrap_err();
+            let err = parse_profiles(&v5_with(lines)).unwrap_err();
 
             assert!(matches!(err, LoadError::Format(_)), "{name}: {err:?}");
         }
         let socket = v5_with(KEY_LINES).replace("db.internal", "/var/run/postgresql");
-        let err = parse_connections(&socket).unwrap_err();
+        let err = parse_profiles(&socket).unwrap_err();
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
 
@@ -1280,7 +1563,7 @@ user = "dev"
             .replace("{extra}", "")
             + "\n[connections.ssh]\nhost = \"b\"\nport = 22\nuser = \"u\"\nauth = \"password\"\nsecret = \"ask\"\n";
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
@@ -1293,7 +1576,7 @@ user = "dev"
             "secret = \"ask\"\npassword = \"s3cr3t-ssh\"",
         ] {
             let err =
-                parse_connections(&v5_with(&format!("auth = \"password\"\n{line}"))).unwrap_err();
+                parse_profiles(&v5_with(&format!("auth = \"password\"\n{line}"))).unwrap_err();
 
             let shown = format!("{err} {err:?}");
             assert!(!shown.contains("s3cr3t-ssh"), "{line}: {shown}");
@@ -1308,7 +1591,7 @@ user = "dev"
             "password = \"ask\"",
             "tls = \"disable\"",
         ] {
-            let err = parse_connections(&ONE_FILE_V4.replace("{extra}", extra)).unwrap_err();
+            let err = parse_profiles(&ONE_FILE_V4.replace("{extra}", extra)).unwrap_err();
 
             assert!(matches!(err, LoadError::Format(_)), "{extra}: {err:?}");
         }
@@ -1320,7 +1603,7 @@ user = "dev"
             .replace("version = 3", "version = 4")
             .replace("port = 5432\n", "");
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
         assert!(err.to_string().contains("port"), "{err}");
@@ -1330,7 +1613,7 @@ user = "dev"
     fn unknown_field_is_refused() {
         let text = format!("{ONE_PROFILE}read_only = true\n");
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
@@ -1339,7 +1622,7 @@ user = "dev"
     fn unknown_top_level_field_is_refused() {
         let text = format!("theme = \"dark\"\n{ONE_PROFILE}");
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
@@ -1352,14 +1635,14 @@ user = "dev"
             "version = \"1\"\n",
             "version = 0\n",
         ] {
-            let err = parse_connections(text).unwrap_err();
+            let err = parse_profiles(text).unwrap_err();
             assert!(matches!(err, LoadError::Format(_)), "{text:?}: {err:?}");
         }
     }
 
     #[test]
     fn syntax_error_is_refused() {
-        let err = parse_connections("version = 1\n[[connections]\n").unwrap_err();
+        let err = parse_profiles("version = 1\n[[connections]\n").unwrap_err();
 
         assert!(matches!(err, LoadError::Syntax(_)), "{err:?}");
     }
@@ -1371,7 +1654,7 @@ user = "dev"
             ONE_PROFILE.trim_start_matches("version = 1\n")
         );
 
-        let err = parse_connections(&text).unwrap_err();
+        let err = parse_profiles(&text).unwrap_err();
 
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
         assert!(err.to_string().contains('7'), "{err}");
@@ -1383,9 +1666,9 @@ user = "dev"
         let dir = root.path().join("DA-DB");
         let profiles = two_profiles();
 
-        save_connections(&dir, &profiles).unwrap();
+        save_profiles(&dir, &profiles).unwrap();
 
-        assert_eq!(load_connections(&dir).unwrap(), profiles);
+        assert_eq!(load_profiles(&dir).unwrap(), profiles);
         assert!(dir.join(CONNECTIONS_FILE).is_file());
         assert!(!temp_path(&dir).exists());
     }
@@ -1394,30 +1677,30 @@ user = "dev"
     fn save_failure_keeps_previous_file() {
         let dir = tempfile::tempdir().unwrap();
         let first = vec![profile(1, "처음", PasswordStorage::Keychain)];
-        save_connections(dir.path(), &first).unwrap();
+        save_profiles(dir.path(), &first).unwrap();
         // 임시 파일 자리에 폴더가 있으면 임시 파일을 쓸 수 없다.
         fs::create_dir(temp_path(dir.path())).unwrap();
 
-        let result = save_connections(dir.path(), &two_profiles());
+        let result = save_profiles(dir.path(), &two_profiles());
 
         assert!(result.is_err());
-        assert_eq!(load_connections(dir.path()).unwrap(), first);
+        assert_eq!(load_profiles(dir.path()).unwrap(), first);
     }
 
     /// 읽은 뒤 다른 곳(다른 앱)이 파일을 바꿨으면 덮어쓰지 않는다(#72, 18-23).
     #[test]
     fn stale_save_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        save_connections(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
+        save_profiles(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
         let (mut stored, loaded) = StoredConnections::load(dir.path().to_owned()).unwrap();
-        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.connections().len(), 1);
         let elsewhere = two_profiles();
-        save_connections(dir.path(), &elsewhere).unwrap();
+        save_profiles(dir.path(), &elsewhere).unwrap();
 
-        let result = stored.save(&[profile(3, "이 창", PasswordStorage::Ask)]);
+        let result = stored.save(&list_of(&[profile(3, "이 창", PasswordStorage::Ask)]));
 
         assert!(matches!(result, Err(SaveError::Changed)), "{result:?}");
-        assert_eq!(load_connections(dir.path()).unwrap(), elsewhere);
+        assert_eq!(load_profiles(dir.path()).unwrap(), elsewhere);
     }
 
     /// 이 앱이 쓴 파일은 다음 저장이 바뀐 것으로 보지 않는다(연달아 줄 선 저장).
@@ -1425,14 +1708,14 @@ user = "dev"
     fn saves_in_a_row_are_not_stale() {
         let dir = tempfile::tempdir().unwrap();
         let (mut stored, loaded) = StoredConnections::load(dir.path().to_owned()).unwrap();
-        assert_eq!(loaded, []);
+        assert_eq!(loaded, ConnectionList::default());
 
         stored
-            .save(&[profile(1, "하나", PasswordStorage::Ask)])
+            .save(&list_of(&[profile(1, "하나", PasswordStorage::Ask)]))
             .unwrap();
-        stored.save(&two_profiles()).unwrap();
+        stored.save(&list_of(&two_profiles())).unwrap();
 
-        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
+        assert_eq!(load_profiles(dir.path()).unwrap(), two_profiles());
     }
 
     /// 읽을 때 없던 파일이 그사이 생겼으면 덮어쓰지 않는다.
@@ -1440,30 +1723,30 @@ user = "dev"
     fn missing_file_then_created_elsewhere_is_stale() {
         let dir = tempfile::tempdir().unwrap();
         let (mut stored, _) = StoredConnections::load(dir.path().to_owned()).unwrap();
-        save_connections(dir.path(), &two_profiles()).unwrap();
+        save_profiles(dir.path(), &two_profiles()).unwrap();
 
-        let result = stored.save(&[profile(3, "이 창", PasswordStorage::Ask)]);
+        let result = stored.save(&list_of(&[profile(3, "이 창", PasswordStorage::Ask)]));
 
         assert!(matches!(result, Err(SaveError::Changed)), "{result:?}");
-        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
+        assert_eq!(load_profiles(dir.path()).unwrap(), two_profiles());
     }
 
     /// 쓰지 못한 저장은 기억한 내용을 바꾸지 않는다. 막힌 것이 풀리면 다음 저장이 된다.
     #[test]
     fn failed_save_keeps_what_was_read() {
         let dir = tempfile::tempdir().unwrap();
-        save_connections(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
+        save_profiles(dir.path(), &[profile(1, "처음", PasswordStorage::Ask)]).unwrap();
         let (mut stored, _) = StoredConnections::load(dir.path().to_owned()).unwrap();
         fs::create_dir(temp_path(dir.path())).unwrap();
 
         assert!(matches!(
-            stored.save(&two_profiles()),
+            stored.save(&list_of(&two_profiles())),
             Err(SaveError::Io(_))
         ));
         fs::remove_dir(temp_path(dir.path())).unwrap();
-        stored.save(&two_profiles()).unwrap();
+        stored.save(&list_of(&two_profiles())).unwrap();
 
-        assert_eq!(load_connections(dir.path()).unwrap(), two_profiles());
+        assert_eq!(load_profiles(dir.path()).unwrap(), two_profiles());
     }
 
     /// 사용자가 `password` 칸에 비밀번호를 직접 쓰면 그 값이 오류 문구에 나오지 않는다. 오류 문구는
@@ -1482,7 +1765,7 @@ user = "dev"
         for (secret, line) in cases {
             let text = ONE_PROFILE.replace(r#"password = "keychain""#, line);
 
-            let err = parse_connections(&text).unwrap_err();
+            let err = parse_profiles(&text).unwrap_err();
 
             let shown = format!("{err} {err:?}");
             assert!(!shown.contains(secret), "{line}: {shown}");
@@ -1494,7 +1777,14 @@ user = "dev"
     fn measurement_fixture_is_readable() {
         let text = include_str!("../../../scripts/fixtures/measure_connections.toml");
 
-        let profiles = parse_connections(text).unwrap();
+        let list = parse_connections(text).unwrap();
+        // 패널이 폴더 행과 들여쓴 연결 행을 그리는 모양으로 잰다(#73).
+        assert_eq!(list.folders().len(), 3);
+        assert_eq!(
+            list.folder(FolderId(2002)).unwrap().parent,
+            Some(FolderId(2001))
+        );
+        let profiles = list.into_connections();
 
         // 옛 형식도 읽히지만, 측정이 이전 코드를 거치지 않게 지금 형식으로 둔다.
         assert!(
@@ -1526,7 +1816,7 @@ user = "dev"
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(CONNECTIONS_FILE), "version = 9\n").unwrap();
 
-        let err = load_connections(dir.path()).unwrap_err();
+        let err = load_profiles(dir.path()).unwrap_err();
 
         assert!(err.to_string().contains('9'), "{err}");
     }

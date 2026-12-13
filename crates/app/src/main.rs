@@ -22,6 +22,7 @@ mod fake_driver;
 mod fake_result;
 #[cfg(test)]
 mod fake_tunnel;
+mod folder_dialog;
 mod history_recorder;
 mod history_view;
 mod history_writer;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, SecretKind,
-    Settings, connection_label,
+    ConnectionId, ConnectionProfile, ConnectionTag, FolderId, Keychain, PasswordStorage,
+    SecretKind, Settings, connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
@@ -412,8 +412,8 @@ impl MainView {
             &panel,
             window,
             |this, _, event: &PanelEvent, window, cx| match event {
-                PanelEvent::New => this.open_editor(None, window, cx),
-                PanelEvent::Edit(id) => this.open_editor(Some(*id), window, cx),
+                PanelEvent::New(folder) => this.open_editor(None, *folder, window, cx),
+                PanelEvent::Edit(id) => this.open_editor(Some(*id), None, window, cx),
                 PanelEvent::Delete(id) => this.confirm_delete(*id, window, cx),
                 PanelEvent::Connect(id) => this.connect_saved(*id, window, cx),
                 PanelEvent::Disconnect(key) => this.confirm_disconnect(*key, window, cx),
@@ -1618,10 +1618,12 @@ impl MainView {
         });
     }
 
-    /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다.
+    /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다. 새 연결은 `folder`에 두고 그 폴더를 펼친다(#73).
+    /// 편집하는 연결은 있던 폴더에 그대로 둔다.
     fn open_editor(
         &mut self,
         id: Option<ConnectionId>,
+        folder: Option<FolderId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1644,13 +1646,21 @@ impl MainView {
         });
         self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
+        let panel = self.panel.downgrade();
         open_connection_dialog(
             window,
             cx,
             &form,
             id,
             Rc::new(move |profile, secrets, cx| {
-                store.update(cx, |store, cx| store.upsert(profile, secrets, cx));
+                store.update(cx, |store, cx| {
+                    store.upsert_in(profile, folder, secrets, cx);
+                });
+                if let Some(folder) = folder {
+                    panel
+                        .update(cx, |panel, cx| panel.reveal_folder(folder, cx))
+                        .ok();
+                }
             }),
         );
     }
@@ -3649,6 +3659,7 @@ mod tests {
     mod export;
     mod file;
     mod filter;
+    mod folders;
     mod history;
     mod multi;
     mod object_panel;
@@ -4238,7 +4249,11 @@ mod tests {
             tag: ConnectionTag::Untagged,
             commit: dadb_core::CommitMode::Auto,
         };
-        dadb_config::save_connections(fx.dir.path(), &[profile]).unwrap();
+        dadb_config::save_connections(
+            fx.dir.path(),
+            &dadb_config::ConnectionList::new(vec![profile]),
+        )
+        .unwrap();
         // 키체인을 읽으면 이유를 단 묻는 창이 뜬다. 거절은 그 전이어야 한다.
         fx.keychain.fail_always(id, SecretKind::Password);
         let (handle, view, state) = open_with(cx, &fx, Probes::default());
@@ -4634,7 +4649,9 @@ mod tests {
         });
         wait_saved(cx, &view);
 
-        let saved = dadb_config::parse_connections(&fx.file()).unwrap();
+        let saved = dadb_config::parse_connections(&fx.file())
+            .unwrap()
+            .into_connections();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, id);
         assert_eq!(saved[0].name, "이름 20");

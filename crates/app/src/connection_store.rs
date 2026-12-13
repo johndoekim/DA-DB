@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use dadb_config::{
-    CONNECTIONS_FILE, ConnectionId, ConnectionProfile, Keychain, KeychainError, SaveError,
-    SecretChange, SecretChanges, SecretKind, StoredConnections, trust_host,
+    CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, FolderId, FolderItem,
+    Keychain, KeychainError, SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections,
+    trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -24,6 +25,8 @@ use crate::io_worker::IoWorker;
 
 /// 설정 폴더를 바꾸는 환경변수. 측정·확인 스크립트가 사용자 파일 대신 임시 폴더를 넘긴다.
 pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
+/// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
+const NOT_EDITABLE: &str = "연결 목록을 고칠 수 없다(파일을 읽지 못했다)";
 
 /// 연결 목록의 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +73,8 @@ pub struct ConnectionStore {
     keychain: Arc<Keychain>,
     io: Option<Arc<IoWorker>>,
     state: StoreState,
-    profiles: Vec<ConnectionProfile>,
+    /// 연결과 폴더(#73).
+    list: ConnectionList,
     /// 마지막 저장이 실패했으면 그 문구. 다음 저장이 성공하면 지운다.
     save_error: Option<String>,
     /// 보냈지만 아직 끝나지 않은 저장 수.
@@ -98,7 +102,7 @@ impl ConnectionStore {
             keychain,
             io,
             state,
-            profiles: Vec::new(),
+            list: ConnectionList::default(),
             save_error: None,
             pending: 0,
             _load: load,
@@ -110,11 +114,16 @@ impl ConnectionStore {
     }
 
     pub fn profiles(&self) -> &[ConnectionProfile] {
-        &self.profiles
+        self.list().connections()
+    }
+
+    /// 연결과 폴더.
+    pub fn list(&self) -> &ConnectionList {
+        &self.list
     }
 
     pub fn profile(&self, id: ConnectionId) -> Option<&ConnectionProfile> {
-        self.profiles.iter().find(|profile| profile.id == id)
+        self.profiles().iter().find(|profile| profile.id == id)
     }
 
     pub fn keychain_supported(&self) -> bool {
@@ -128,15 +137,28 @@ impl ConnectionStore {
     /// 지금 목록과 겹치지 않는 새 id.
     pub fn new_id(&self) -> ConnectionId {
         ConnectionId::new_unique(
-            self.profiles.iter().map(|profile| profile.id),
+            self.profiles().iter().map(|profile| profile.id),
             SystemTime::now(),
         )
     }
 
-    /// 프로필을 더하거나(새 id) 바꾼다(같은 id, 같은 자리). 파일을 쓴 뒤 키체인의 비밀값들을 바꾼다.
+    /// 프로필을 더하거나(새 id, 맨 위) 바꾼다(같은 id, 같은 자리, 같은 폴더). 파일을 쓴 뒤 키체인의 비밀값들을
+    /// 바꾼다. 앱은 폴더를 받는 [`Self::upsert_in`]을 쓴다.
+    #[cfg(test)]
     pub fn upsert(
         &mut self,
         profile: ConnectionProfile,
+        secrets: SecretChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.upsert_in(profile, None, secrets, cx);
+    }
+
+    /// [`Self::upsert`]와 같고, 새 프로필은 `folder`에 둔다(#73). 있는 프로필의 폴더는 바꾸지 않는다.
+    pub fn upsert_in(
+        &mut self,
+        profile: ConnectionProfile,
+        folder: Option<FolderId>,
         secrets: SecretChanges,
         cx: &mut Context<Self>,
     ) {
@@ -144,17 +166,85 @@ impl ConnectionStore {
             return;
         }
         let id = profile.id;
-        match self.profiles.iter_mut().find(|p| p.id == id) {
-            Some(slot) => *slot = profile,
-            None => self.profiles.push(profile),
-        }
+        self.list.upsert(profile, folder);
         self.persist(
-            SecretJob {
+            Some(SecretJob {
                 id,
                 changes: secrets,
-            },
+            }),
             cx,
         );
+    }
+
+    /// `parent` 안에 폴더를 만든다(#73).
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없거나, 이름이 비었거나, 같은 곳에 같은 이름이 있으면 화면 글.
+    pub fn add_folder(
+        &mut self,
+        name: &str,
+        parent: Option<FolderId>,
+        cx: &mut Context<Self>,
+    ) -> Result<FolderId, String> {
+        self.change_folders(cx, |list| list.add_folder(name, parent, SystemTime::now()))
+    }
+
+    /// 폴더 이름을 바꾼다.
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없거나, 폴더가 없거나, 이름이 비었거나, 같은 곳에 같은 이름이 있으면 화면 글.
+    pub fn rename_folder(
+        &mut self,
+        id: FolderId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.change_folders(cx, |list| list.rename_folder(id, name))
+    }
+
+    /// 폴더를 지운다. 안의 것은 위 폴더나 맨 위로 옮긴다.
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없거나 폴더가 없으면 화면 글.
+    pub fn remove_folder(&mut self, id: FolderId, cx: &mut Context<Self>) -> Result<(), String> {
+        self.change_folders(cx, |list| list.remove_folder(id))
+    }
+
+    /// 연결이나 폴더를 `to`(없으면 맨 위)로 옮긴다.
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없거나 [`ConnectionList::move_item`]이 거절하면 화면 글.
+    pub fn move_item(
+        &mut self,
+        item: FolderItem,
+        to: Option<FolderId>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.change_folders(cx, |list| list.move_item(item, to))
+    }
+
+    /// 폴더 일 하나를 하고 목록이 바뀌었으면 저장한다(키체인 일은 없다).
+    fn change_folders<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut ConnectionList) -> Result<T, dadb_config::FolderError>,
+    ) -> Result<T, String> {
+        if self.state != StoreState::Ready {
+            return Err(NOT_EDITABLE.to_owned());
+        }
+        let before = self.list.clone();
+        let done = change(&mut self.list).map_err(|err| err.text().to_owned())?;
+        // 같은 이름으로 바꾸거나 지금 자리로 옮기면 바뀐 것이 없다. 파일을 다시 쓰지 않는다(다른 곳에서 바뀐 파일이면
+        // 아무것도 바꾸지 않은 조작에 저장 실패가 뜨지 않게).
+        if self.list != before {
+            self.persist(None, cx);
+            cx.notify();
+        }
+        Ok(done)
     }
 
     /// 프로필을 지운다. 파일을 쓴 뒤 키체인 항목을 지운다.
@@ -162,12 +252,12 @@ impl ConnectionStore {
         if self.state != StoreState::Ready {
             return;
         }
-        self.profiles.retain(|profile| profile.id != id);
+        self.list.remove_connection(id);
         self.persist(
-            SecretJob {
+            Some(SecretJob {
                 id,
                 changes: SecretChanges::delete_all(),
-            },
+            }),
             cx,
         );
     }
@@ -231,14 +321,14 @@ impl ConnectionStore {
         self.pending == 0 && self.state != StoreState::Loading
     }
 
-    /// 지금 목록을 파일에 쓰고 이어서 `secret`(키체인 일)을 한다([`save_and_sync`]). 실패 문구는 `save_error`에
-    /// 둔다.
-    fn persist(&mut self, secret: SecretJob, cx: &mut Context<Self>) {
+    /// 지금 목록을 파일에 쓰고 이어서 `secret`(키체인 일, 폴더 일이면 없다)을 한다([`save_and_sync`]). 실패
+    /// 문구는 `save_error`에 둔다.
+    fn persist(&mut self, secret: Option<SecretJob>, cx: &mut Context<Self>) {
         let Some(io) = self.io.as_ref() else {
             return;
         };
-        // 다른 스레드에 넘길 지금 목록의 사본. 연결 몇 개라 작다.
-        let snapshot = self.profiles.clone();
+        // 다른 스레드에 넘길 지금 목록의 사본. 연결과 폴더 몇십 개라 작다.
+        let snapshot = self.list.clone();
         let (disk, keychain) = (Arc::clone(&self.disk), Arc::clone(&self.keychain));
         let job = io.run(move || save_and_sync(&disk, &keychain, &snapshot, secret));
         self.pending += 1;
@@ -269,17 +359,17 @@ fn start_loading(
     let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했다", None))?;
     let path = dir.join(CONNECTIONS_FILE);
     let load = io.run(move || {
-        StoredConnections::load(dir).map(|(file, profiles)| {
+        StoredConnections::load(dir).map(|(file, list)| {
             lock_disk(&disk).file = Some(file);
-            profiles
+            list
         })
     });
     let task = cx.spawn(async move |this, cx| {
         let result = load.await;
         this.update(cx, |store, cx| {
             store.state = match result {
-                Some(Ok(profiles)) => {
-                    store.profiles = profiles;
+                Some(Ok(list)) => {
+                    store.list = list;
                     StoreState::Ready
                 }
                 Some(Err(err)) => unreadable(&err.to_string(), Some(&path)),
@@ -297,23 +387,23 @@ fn start_loading(
 fn save_and_sync(
     disk: &Mutex<DiskState>,
     keychain: &Keychain,
-    profiles: &[ConnectionProfile],
-    secret: SecretJob,
+    list: &ConnectionList,
+    secret: Option<SecretJob>,
 ) -> Result<(), String> {
     let mut disk = lock_disk(disk);
     let saved = match disk.file.as_mut() {
-        Some(file) => file.save(profiles).map_err(|err| save_error_text(&err)),
+        Some(file) => file.save(list).map_err(|err| save_error_text(&err)),
         // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
         None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
     };
     if let Err(err) = saved {
-        disk.pending.push(secret);
+        disk.pending.extend(secret);
         return Err(err);
     }
     let earlier = std::mem::take(&mut disk.pending);
     earlier
         .into_iter()
-        .chain(std::iter::once(secret))
+        .chain(secret)
         .map(|job| apply_secrets(keychain, &job))
         // 모두 하고 처음 실패를 고른다.
         .collect::<Vec<_>>()
