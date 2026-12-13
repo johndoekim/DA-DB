@@ -2566,7 +2566,8 @@ impl ResultPanel {
                 | SessionEvent::Queued { .. }
                 | SessionEvent::CommitModeSet { .. }
                 | SessionEvent::Finished { .. }
-                | SessionEvent::Earlier { .. } => {}
+                | SessionEvent::Earlier { .. }
+                | SessionEvent::Saved { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
             if columns_changed {

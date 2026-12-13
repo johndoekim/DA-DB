@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ColumnInfo, ColumnKind, Date, ResultChunk, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{
+    ColumnInfo, ColumnKind, ColumnOrigin, Date, OriginName, ResultChunk, Time, Timestamp,
+    TimestampTz, Value,
+};
 
 /// 가짜 결과의 행 수.
 pub const FAKE_ROWS: usize = 100_000;
@@ -64,6 +67,18 @@ pub fn fake_columns() -> Arc<[ColumnInfo]> {
     COLUMNS
         .iter()
         .map(|&(name, db_type, kind)| ColumnInfo::new(name, db_type, kind))
+        .collect()
+}
+
+/// [`fake_columns`]에 출처(`public.fake_items.<열>`)를 붙인 열(#71). `select * from fake_items …`의 열이다.
+pub fn fake_item_columns() -> Arc<[ColumnInfo]> {
+    COLUMNS
+        .iter()
+        .map(|&(name, db_type, kind)| {
+            ColumnInfo::new(name, db_type, kind).with_origin(Some(ColumnOrigin::Named(
+                OriginName::new("public", "fake_items", name),
+            )))
+        })
         .collect()
 }
 

@@ -20,6 +20,64 @@ pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(�
 /// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
 pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
 
+/// 셀 편집 저장의 결과(#71). 알림 줄에 보인다. `count`는 저장한 변경 건수다.
+#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+pub fn save_text(
+    result: &Result<crate::session::SaveOutcome, Box<crate::session::SaveError>>,
+    count: usize,
+) -> String {
+    use crate::session::{SaveFailure, SaveOutcome, Undo};
+    let error = match result {
+        Ok(SaveOutcome::Committed) => return format!("변경 {count}건을 저장했다"),
+        Ok(SaveOutcome::InTransaction) => {
+            return format!(
+                "변경 {count}건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
+            );
+        }
+        Err(error) => error,
+    };
+    let failure = match &error.failure {
+        SaveFailure::TransactionFailed => {
+            "실패한 트랜잭션 안이라 저장하지 않았다. 먼저 롤백한다".to_owned()
+        }
+        SaveFailure::Cancelled => "저장을 취소했다".to_owned(),
+        SaveFailure::Wrap(error) => {
+            format!(
+                "트랜잭션을 열지 못해 저장하지 않았다: {}",
+                query_error_text(error)
+            )
+        }
+        SaveFailure::Statement { index, error } => format!(
+            "{}번째 문장이 실패했다: {}",
+            index + 1,
+            query_error_text(error)
+        ),
+        SaveFailure::RowsAffected { index, rows } => {
+            let rows =
+                rows.map_or_else(|| "알 수 없는 수의".to_owned(), |rows| format!("{rows}개"));
+            format!(
+                "{}번째 문장이 {rows} 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다",
+                index + 1
+            )
+        }
+        SaveFailure::Commit(error) => format!("커밋하지 못했다: {}", query_error_text(error)),
+        SaveFailure::CommitRolledBack => COMMIT_ROLLED_BACK_TEXT.to_owned(),
+    };
+    let undo = match &error.undo {
+        Undo::Nothing => "바꾼 것은 없다".to_owned(),
+        Undo::RolledBack => "저장하지 않고 되돌렸다".to_owned(),
+        Undo::ToSavepoint => "이번 저장만 되돌렸다. 앞서 열린 트랜잭션은 그대로다".to_owned(),
+        Undo::WholeTransaction => {
+            "트랜잭션 전체가 롤백됐다. 이번 저장 앞의 변경도 되돌려졌다".to_owned()
+        }
+        Undo::Failed(error) => format!(
+            "되돌리지 못했다: {}. 트랜잭션 상태를 보고 롤백한다",
+            query_error_text(error)
+        ),
+    };
+    format!("{failure}. {undo}")
+}
+
 /// 커밋·롤백 단추의 결과(#63). 알림 줄에 보인다.
 pub fn finish_text(
     kind: crate::session::FinishKind,
@@ -1576,6 +1634,80 @@ mod tests {
             QueryState::Cancelled { received: 0 }.status_text(0, at(0, 5), UNKNOWN),
             "취소됨(0행 받음)"
         );
+    }
+
+    /// 저장 알림(#71)은 실패한 까닭과 되돌린 결과를 함께 말한다.
+    #[test]
+    fn save_texts() {
+        use crate::session::{SaveError, SaveFailure, SaveOutcome, Undo};
+        let failed =
+            |failure, undo| super::save_text(&Err(Box::new(SaveError { failure, undo })), 3);
+        assert_eq!(
+            super::save_text(&Ok(SaveOutcome::Committed), 3),
+            "변경 3건을 저장했다"
+        );
+        assert_eq!(
+            super::save_text(&Ok(SaveOutcome::InTransaction), 1),
+            "변경 1건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
+        );
+        let cases = [
+            (
+                failed(SaveFailure::TransactionFailed, Undo::Nothing),
+                "실패한 트랜잭션 안이라 저장하지 않았다. 먼저 롤백한다. 바꾼 것은 없다",
+            ),
+            (
+                failed(SaveFailure::Cancelled, Undo::RolledBack),
+                "저장을 취소했다. 저장하지 않고 되돌렸다",
+            ),
+            (
+                failed(SaveFailure::Wrap(server_error(None)), Undo::Nothing),
+                "트랜잭션을 열지 못해 저장하지 않았다: syntax error at or near \"fake\" (SQLSTATE 42601). 바꾼 것은 없다",
+            ),
+            (
+                failed(
+                    SaveFailure::Statement {
+                        index: 1,
+                        error: server_error(None),
+                    },
+                    Undo::ToSavepoint,
+                ),
+                "2번째 문장이 실패했다: syntax error at or near \"fake\" (SQLSTATE 42601). 이번 저장만 되돌렸다. 앞서 열린 트랜잭션은 그대로다",
+            ),
+            (
+                failed(
+                    SaveFailure::RowsAffected {
+                        index: 0,
+                        rows: Some(0),
+                    },
+                    Undo::RolledBack,
+                ),
+                "1번째 문장이 0개 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다. 저장하지 않고 되돌렸다",
+            ),
+            (
+                failed(
+                    SaveFailure::RowsAffected {
+                        index: 2,
+                        rows: None,
+                    },
+                    Undo::WholeTransaction,
+                ),
+                "3번째 문장이 알 수 없는 수의 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다. 트랜잭션 전체가 롤백됐다. 이번 저장 앞의 변경도 되돌려졌다",
+            ),
+            (
+                failed(
+                    SaveFailure::Commit(server_error(None)),
+                    Undo::Failed(QueryError::ConnectionLost("x".into())),
+                ),
+                "커밋하지 못했다: syntax error at or near \"fake\" (SQLSTATE 42601). 되돌리지 못했다: 연결이 끊겼습니다. 다시 연결한다. 트랜잭션 상태를 보고 롤백한다",
+            ),
+            (
+                failed(SaveFailure::CommitRolledBack, Undo::RolledBack),
+                "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다). 저장하지 않고 되돌렸다",
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

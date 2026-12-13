@@ -9,7 +9,7 @@
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
-//! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83) |
+//! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -18,9 +18,11 @@
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
-//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
+//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. `FakeState.write_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다(#71). 읽기 전용 연결이면 서버 에러 25006 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
-//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다 |
+//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다. `FakeState.fail_commit`을 켜면 커밋은 서버 에러(23503)이고 트랜잭션은 롤백된다(PostgreSQL 지연 제약) |
+//! | `savepoint …`·`release …` | 열 없는 결과. 상태는 그대로다. 트랜잭션 밖이면 서버 에러 25P01, 실패한 트랜잭션이면 25P02 |
+//! | `rollback to …` | 열 없는 결과. 실패한 트랜잭션도 트랜잭션 안으로 돌아온다. 트랜잭션 밖이면 25P01. `FakeState.fail_savepoint_rollback`을 켜면 서버 에러 3B001(저장점 없음) |
 //!
 //! 트랜잭션 안에서 서버 에러나 취소로 끝난 문장은 PostgreSQL 서버처럼 트랜잭션을 실패 상태로 만든다.
 //!
@@ -54,7 +56,7 @@
 //! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다. `hold_cancels`를 켜면 취소 요청은 센 뒤
 //! [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -165,6 +167,23 @@ impl FakeCatalog {
                 .collect(),
         );
     }
+
+    /// `public.fake_items`의 열을 넣는다(#71 고칠 대상 판별). `select * from fake_items …`의 열과 같고 `id`가 기본 키다.
+    pub fn add_fake_items(&mut self) {
+        let columns = fake_columns();
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|column| {
+                let (nullability, key) = if &*column.name == "id" {
+                    (Nullability::NotNull, ColumnKey::Primary)
+                } else {
+                    (Nullability::Nullable, ColumnKey::Plain)
+                };
+                (&*column.name, &*column.db_type, nullability, key)
+            })
+            .collect();
+        self.set_columns("public", "fake_items", &columns);
+    }
 }
 
 /// `FakeCatalog.ddl`의 열쇠이자 부른 기록의 글: 관계는 `스키마.이름`, 객체는 `자리:묶음:이름`이고 함수는
@@ -240,7 +259,9 @@ impl Default for FakeCatalog {
     }
 }
 
-use crate::fake_result::{fake_chunk, fake_chunk_descending, fake_columns, renamed_fake_columns};
+use crate::fake_result::{
+    fake_chunk, fake_chunk_descending, fake_columns, fake_item_columns, renamed_fake_columns,
+};
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
@@ -311,6 +332,32 @@ pub struct FakeState {
     /// 이 조회(`catalog_calls`와 같은 이름)는 서버 에러로 실패한다. 연결은 그대로다(그 자리만 실패).
     pub fail_catalog_calls: Mutex<Vec<String>>,
     catalog_release: Notify,
+    /// 쓰기 문장마다 앞에서부터 꺼내 쓸 결과(#71). 비면 영향받은 행 1이다.
+    pub write_results: Mutex<VecDeque<FakeWrite>>,
+    /// 켜면 트랜잭션 안의 커밋이 서버 에러(23503)로 실패하고 트랜잭션은 롤백된다(PostgreSQL 지연 제약, #71).
+    pub fail_commit: AtomicBool,
+    /// 켜면 `rollback to`가 서버 에러(3B001)로 실패한다. MySQL 교착 상태처럼 서버가 트랜잭션 전체를 되돌려 저장점이 없는
+    /// 경우다(#71).
+    pub fail_savepoint_rollback: AtomicBool,
+}
+
+/// 쓰기 문장 하나의 가짜 결과(#71).
+#[derive(Debug)]
+pub enum FakeWrite {
+    /// 영향받은 행 수.
+    Rows(Option<u64>),
+    /// 이 에러로 실패한다.
+    Fail(QueryError),
+    /// 취소될 때까지 기다린 뒤 `Cancelled`다(행 잠금을 기다리는 문장).
+    Wait,
+    /// `FakeState.release`를 받을 때까지 기다린 뒤 이 영향받은 행 수로 끝난다. 취소에는 깨지 않는다(취소가 늦게 닿아 문장이
+    /// 끝까지 실행된 경우).
+    Held(Option<u64>),
+}
+
+/// 서버 에러(테스트가 `FakeWrite::Fail`에 넣는다).
+pub fn fake_server_error(sqlstate: &str, message: &str) -> QueryError {
+    QueryError::Server(server_error(sqlstate, message, None))
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -797,21 +844,111 @@ impl Connection for FakeConnection {
 
 impl FakeConnection {
     /// 첫 단어가 트랜잭션 문장이면 상태를 바꾸고 결과를 돌려준다. PostgreSQL 서버처럼 실패한 트랜잭션의 커밋
-    /// 문장은 에러 없이 롤백으로 끝난다.
-    fn run_transaction_word(&self, first: &str) -> Option<Execution<'static>> {
+    /// 문장은 에러 없이 롤백으로 끝난다. 저장점 문장(`savepoint`, `release`, `rollback to`)도 여기서 한다.
+    fn run_transaction_word(
+        &self,
+        sql: &str,
+        first: &str,
+    ) -> Option<Result<Execution<'static>, QueryError>> {
+        let to = sql
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|word| word.eq_ignore_ascii_case("to"));
+        if first == "savepoint" || first == "release" || (first == "rollback" && to) {
+            return Some(self.run_savepoint_word(first));
+        }
         let status = transaction_word(first)?;
-        let outcome = if COMMIT_WORDS.contains(&first)
-            && self.transaction.get() == TransactionStatus::Failed
+        let now = self.transaction.get();
+        let commits = COMMIT_WORDS.contains(&first);
+        if commits
+            && now != TransactionStatus::Idle
+            && self.state.fail_commit.load(Ordering::SeqCst)
         {
+            self.transaction.set(TransactionStatus::Idle);
+            return Some(Err(QueryError::Server(server_error(
+                "23503",
+                "insert or update on table \"fake_items\" violates foreign key constraint",
+                None,
+            ))));
+        }
+        let outcome = if commits && now == TransactionStatus::Failed {
             CommandOutcome::CommitRolledBack
         } else {
             CommandOutcome::Done
         };
         self.transaction.set(status);
-        Some(Execution::Command {
+        Some(Ok(Execution::Command {
             rows_affected: None,
             outcome,
+        }))
+    }
+
+    /// 저장점 문장(`first`는 `savepoint`, `release`, `rollback`). PostgreSQL 서버처럼 트랜잭션 밖이면 거절하고, 실패한
+    /// 트랜잭션에서는 `rollback to`만 받는다.
+    fn run_savepoint_word(&self, first: &str) -> Result<Execution<'static>, QueryError> {
+        let refused = |sqlstate: &str, message: &str| {
+            Err(QueryError::Server(server_error(sqlstate, message, None)))
+        };
+        match self.transaction.get() {
+            TransactionStatus::Idle => {
+                return refused(
+                    "25P01",
+                    &format!(
+                        "{} can only be used in transaction blocks",
+                        first.to_ascii_uppercase()
+                    ),
+                );
+            }
+            TransactionStatus::Failed if first != "rollback" => {
+                return refused(
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                );
+            }
+            _ => {}
+        }
+        if first == "rollback" {
+            if self.state.fail_savepoint_rollback.load(Ordering::SeqCst) {
+                return refused("3B001", "savepoint \"dadb_edit\" does not exist");
+            }
+            self.transaction.set(TransactionStatus::InTransaction);
+        }
+        Ok(Execution::Command {
+            rows_affected: None,
+            outcome: CommandOutcome::Done,
         })
+    }
+
+    /// 쓰기 문장의 결과. `FakeState.write_results`에서 앞의 것을 꺼내고, 비었으면 영향받은 행 1이다.
+    async fn write_result(&self) -> Result<Execution<'static>, QueryError> {
+        let next = self
+            .state
+            .write_results
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .pop_front();
+        match next {
+            None => Ok(Execution::Command {
+                rows_affected: Some(1),
+                outcome: CommandOutcome::Done,
+            }),
+            Some(FakeWrite::Rows(rows_affected)) => Ok(Execution::Command {
+                rows_affected,
+                outcome: CommandOutcome::Done,
+            }),
+            Some(FakeWrite::Fail(error)) => Err(error),
+            Some(FakeWrite::Wait) => {
+                self.conn.wake.notified().await;
+                Err(QueryError::Cancelled)
+            }
+            Some(FakeWrite::Held(rows_affected)) => {
+                self.state.release.notified().await;
+                Ok(Execution::Command {
+                    rows_affected,
+                    outcome: CommandOutcome::Done,
+                })
+            }
+        }
     }
 
     async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
@@ -834,8 +971,8 @@ impl FakeConnection {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let writes = WRITE_WORDS.contains(&first.as_str());
-        if let Some(done) = self.run_transaction_word(&first) {
-            return Ok(done);
+        if let Some(done) = self.run_transaction_word(sql, &first) {
+            return done;
         }
         if writes && self.access == AccessMode::ReadOnly {
             return Err(QueryError::Server(server_error(
@@ -861,6 +998,8 @@ impl FakeConnection {
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
             let columns = if self.state.rename_columns.load(Ordering::SeqCst) {
                 renamed_fake_columns()
+            } else if sql.starts_with("* from fake_items ") {
+                fake_item_columns()
             } else {
                 fake_columns()
             };
@@ -903,10 +1042,7 @@ impl FakeConnection {
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
-            _ if writes => Ok(Execution::Command {
-                rows_affected: Some(1),
-                outcome: CommandOutcome::Done,
-            }),
+            _ if writes => self.write_result().await,
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
             )),
@@ -1632,5 +1768,51 @@ mod tests {
             step("start transaction", TransactionStatus::InTransaction).await;
             step("commit", TransactionStatus::Idle).await;
         }
+    }
+
+    /// 저장점 문장(#71)은 PostgreSQL 서버처럼 트랜잭션 안에서만 받고, `rollback to`는 실패한 트랜잭션을 되살린다.
+    #[tokio::test]
+    async fn fake_savepoints_follow_postgres() {
+        let mut conn = FakeDriver::default().connect(&config()).await.unwrap();
+        let watch = conn.transaction_watch();
+        let mut step = async |sql: &str, ok: bool, expected: TransactionStatus| {
+            let result = conn.execute(sql).await;
+            assert_eq!(result.is_ok(), ok, "{sql}");
+            assert_eq!(watch.get(), expected, "{sql}");
+        };
+        step("SAVEPOINT dadb_edit", false, TransactionStatus::Idle).await;
+        step(
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            false,
+            TransactionStatus::Idle,
+        )
+        .await;
+        step("BEGIN", true, TransactionStatus::InTransaction).await;
+        step(
+            "SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step("fake error", false, TransactionStatus::Failed).await;
+        step(
+            "RELEASE SAVEPOINT dadb_edit",
+            false,
+            TransactionStatus::Failed,
+        )
+        .await;
+        step(
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step(
+            "RELEASE SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step("COMMIT", true, TransactionStatus::Idle).await;
     }
 }

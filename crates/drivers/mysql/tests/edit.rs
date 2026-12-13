@@ -4,9 +4,9 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, Connection, ConstraintKind, EditTarget, Execution, FixedOffset, NotEditable,
-    ObjectDetail, ObjectGroup, ObjectScope, OriginName, SqlDialect, Value, edit_relation,
-    edit_target, row_keys,
+    ColumnInfo, CommitMode, Connection, ConstraintKind, EditTarget, Execution, FixedOffset,
+    NotEditable, ObjectDetail, ObjectGroup, ObjectScope, OriginName, SqlDialect, TransactionStatus,
+    Value, edit_relation, edit_target, row_keys,
 };
 
 use common::{
@@ -133,6 +133,28 @@ async fn checks(server: Server) {
     }
 
     edits(server, conn.as_mut()).await;
+    same_value_update_counts_matched_row(server, conn.as_mut()).await;
+    save_wrappers_run_in_each_mode(conn.as_mut()).await;
+}
+
+/// 같은 값으로 고쳐도 영향받은 행은 맞은 행 수라 1이다(`CLIENT_FOUND_ROWS`, #71). 셀 편집 저장은 1이 아니면 되돌린다.
+async fn same_value_update_counts_matched_row(server: Server, conn: &mut dyn Connection) {
+    command(
+        conn,
+        "CREATE TABLE w (id INT PRIMARY KEY, v INT) ENGINE = InnoDB",
+    )
+    .await;
+    command(conn, "INSERT INTO w VALUES (1, 0), (2, 0)").await;
+    assert_eq!(
+        command(conn, "UPDATE w SET v = 0 WHERE id = 1").await,
+        Some(1),
+        "{server:?}"
+    );
+    assert_eq!(
+        command(conn, "UPDATE w SET v = 0 WHERE id = 3").await,
+        Some(0),
+        "{server:?}"
+    );
 }
 
 const EDIT_SETUP: &[&str] = &[
@@ -199,7 +221,8 @@ async fn edits(server: Server, conn: &mut dyn Connection) {
     }
 
     // 텍스트 키에 백슬래시와 따옴표가 든 행(고유 제약 키). 모드마다 그 행을 고치고 지운 뒤 새 행을 넣는다. 다음 모드는
-    // 앞에서 넣은 행을 키로 가리킨다. 같은 값으로 고친 행은 영향받은 행으로 세지 않아 모드마다 값을 바꾼다.
+    // 앞에서 넣은 행을 키로 가리킨다. 모드마다 값을 바꾸는 것은 앞 행과 섞이지 않게 하려는 것이다(같은 값도 1로 센다,
+    // `same_value_update_counts_matched_row`).
     let mut last = Vec::new();
     for (added_mode, inserted, v) in [
         (None, "a\\b", 9),
@@ -339,4 +362,83 @@ async fn mariadb_latest_origins() {
 #[tokio::test]
 async fn mariadb_previous_origins() {
     checks(Server::MariaDb(MARIADB_PREVIOUS)).await;
+}
+
+/// 셀 편집 저장(#71)이 보내는 감싸기 문장이 모드마다 돈다. 자동 커밋은 `BEGIN`…`COMMIT`·`ROLLBACK`, 열린 트랜잭션은
+/// 저장점(실패하면 `ROLLBACK TO SAVEPOINT` 뒤 앞서 한 일이 남는다), 수동 커밋은 `BEGIN` 뒤 열어 둔다(드라이버가 `BEGIN`을
+/// 한 번 더 붙이지 않는다). 테이블 `w`는 [`same_value_update_counts_matched_row`]가 만든다.
+async fn save_wrappers_run_in_each_mode(conn: &mut dyn Connection) {
+    let watch = conn.transaction_watch();
+    let values = async |conn: &mut dyn Connection| -> Vec<Value> {
+        all_rows(conn, "SELECT v FROM w ORDER BY id")
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    let run_all = async |conn: &mut dyn Connection, sqls: &[&str]| {
+        for sql in sqls {
+            command(conn, sql).await;
+        }
+    };
+
+    // 자동 커밋: 새 트랜잭션으로 감싸고 커밋하거나 롤백한다.
+    run_all(
+        conn,
+        &["BEGIN", "UPDATE w SET v = 1 WHERE id = 1", "COMMIT"],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    run_all(
+        conn,
+        &["BEGIN", "UPDATE w SET v = 9 WHERE id = 1", "ROLLBACK"],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(values(conn).await, [Value::Int(1), Value::Int(0)]);
+
+    // 열린 트랜잭션: 저장점 안에서 하고, 실패하면 저장점까지 되돌린다. 앞서 한 일은 남는다.
+    run_all(conn, &["BEGIN", "UPDATE w SET v = 5 WHERE id = 2"]).await;
+    run_all(
+        conn,
+        &[
+            "SAVEPOINT dadb_edit",
+            "UPDATE w SET v = 2 WHERE id = 1",
+            "RELEASE SAVEPOINT dadb_edit",
+        ],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    command(conn, "SAVEPOINT dadb_edit").await;
+    assert!(
+        conn.execute("UPDATE w SET id = 2 WHERE id = 1")
+            .await
+            .is_err()
+    );
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    run_all(
+        conn,
+        &[
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            "RELEASE SAVEPOINT dadb_edit",
+        ],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    assert_eq!(values(conn).await, [Value::Int(2), Value::Int(5)]);
+    command(conn, "COMMIT").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+
+    // 수동 커밋: 새 트랜잭션을 열어 둔다. 사용자가 롤백하면 값이 돌아온다.
+    conn.set_commit_mode(CommitMode::Manual)
+        .await
+        .expect("수동 커밋으로 바꿔야 한다");
+    run_all(conn, &["BEGIN", "UPDATE w SET v = 3 WHERE id = 1"]).await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    command(conn, "ROLLBACK").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(values(conn).await, [Value::Int(2), Value::Int(5)]);
+    conn.set_commit_mode(CommitMode::Auto)
+        .await
+        .expect("자동 커밋으로 바꿔야 한다");
 }

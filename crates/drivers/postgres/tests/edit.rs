@@ -5,8 +5,9 @@ mod common;
 
 use common::{CHUNK, all_rows, command, connect, observer, start_postgres};
 use dadb_core::{
-    ColumnInfo, ColumnOrigin, Connection, EditTarget, Execution, FixedOffset, NotEditable,
-    ObjectGroup, ObjectScope, OriginName, SqlDialect, Value, edit_relation, edit_target, row_keys,
+    ColumnInfo, ColumnOrigin, CommitMode, Connection, EditTarget, Execution, FixedOffset,
+    NotEditable, ObjectGroup, ObjectScope, OriginName, SqlDialect, TransactionStatus, Value,
+    edit_relation, edit_target, row_keys,
 };
 
 const ZONE: FixedOffset = FixedOffset::UTC;
@@ -335,4 +336,95 @@ async fn partitions_and_included_columns() {
 
     let (target, _) = edit_target_of(conn.as_mut(), "SELECT id FROM app.inc").await;
     assert_eq!(target.unwrap().key(), [0]);
+}
+
+/// 셀 편집 저장(#71)이 보내는 감싸기 문장이 모드마다 돈다. 자동 커밋은 `BEGIN`…`COMMIT`·`ROLLBACK`, 열린 트랜잭션은
+/// 저장점(실패하면 `ROLLBACK TO SAVEPOINT` 뒤 앞서 한 일이 남는다), 수동 커밋은 `BEGIN` 뒤 열어 둔다(드라이버가 `BEGIN`을
+/// 한 번 더 붙이지 않는다).
+#[tokio::test(flavor = "multi_thread")]
+async fn save_wrappers_run_in_each_mode() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE TABLE w (id int PRIMARY KEY, v int); INSERT INTO w VALUES (1, 0), (2, 0);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+
+    let watch = conn.transaction_watch();
+    let values = async |conn: &mut dyn Connection| -> Vec<Value> {
+        all_rows(conn, "SELECT v FROM w ORDER BY id")
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    let run_all = async |conn: &mut dyn Connection, sqls: &[&str]| {
+        for sql in sqls {
+            command(conn, sql).await;
+        }
+    };
+
+    // 자동 커밋: 새 트랜잭션으로 감싸고 커밋하거나 롤백한다.
+    run_all(
+        conn,
+        &["BEGIN", "UPDATE w SET v = 1 WHERE id = 1", "COMMIT"],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    run_all(
+        conn,
+        &["BEGIN", "UPDATE w SET v = 9 WHERE id = 1", "ROLLBACK"],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(values(conn).await, [Value::Int(1), Value::Int(0)]);
+
+    // 열린 트랜잭션: 저장점 안에서 하고, 실패하면 저장점까지 되돌린다. 앞서 한 일은 남는다.
+    run_all(conn, &["BEGIN", "UPDATE w SET v = 5 WHERE id = 2"]).await;
+    run_all(
+        conn,
+        &[
+            "SAVEPOINT dadb_edit",
+            "UPDATE w SET v = 2 WHERE id = 1",
+            "RELEASE SAVEPOINT dadb_edit",
+        ],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    command(conn, "SAVEPOINT dadb_edit").await;
+    assert!(
+        conn.execute("UPDATE w SET id = 2 WHERE id = 1")
+            .await
+            .is_err()
+    );
+    assert_eq!(watch.get(), TransactionStatus::Failed);
+    run_all(
+        conn,
+        &[
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            "RELEASE SAVEPOINT dadb_edit",
+        ],
+    )
+    .await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    assert_eq!(values(conn).await, [Value::Int(2), Value::Int(5)]);
+    command(conn, "COMMIT").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+
+    // 수동 커밋: 새 트랜잭션을 열어 둔다. 사용자가 롤백하면 값이 돌아온다.
+    conn.set_commit_mode(CommitMode::Manual)
+        .await
+        .expect("수동 커밋으로 바꿔야 한다");
+    run_all(conn, &["BEGIN", "UPDATE w SET v = 3 WHERE id = 1"]).await;
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
+    command(conn, "ROLLBACK").await;
+    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(values(conn).await, [Value::Int(2), Value::Int(5)]);
+    conn.set_commit_mode(CommitMode::Auto)
+        .await
+        .expect("자동 커밋으로 바꿔야 한다");
 }

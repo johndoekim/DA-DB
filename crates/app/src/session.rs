@@ -113,6 +113,65 @@ pub enum SessionEvent {
         index: usize,
         result: EarlierResult,
     },
+    /// 셀 편집 저장이 끝났다(#71). 실패면 되돌린 결과도 든다.
+    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+    Saved {
+        run: RunId,
+        result: Result<SaveOutcome, Box<SaveError>>,
+    },
+}
+
+/// 저장한 뒤의 트랜잭션(#71).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// 커밋했다(자동 커밋).
+    Committed,
+    /// 트랜잭션 안에 남았다(수동 커밋이거나 이미 열린 트랜잭션). 커밋·롤백은 사용자가 한다.
+    InTransaction,
+}
+
+/// 저장하지 못한 까닭과 되돌린 결과(#71).
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+pub struct SaveError {
+    pub failure: SaveFailure,
+    pub undo: Undo,
+}
+
+/// 저장하지 못한 까닭(#71). 문장 번호는 저장 문장(감싸기 빼고)의 0부터다.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+pub enum SaveFailure {
+    /// 실패한 트랜잭션 안이라 저장하지 않았다.
+    TransactionFailed,
+    /// 사용자가 취소했다.
+    Cancelled,
+    /// 트랜잭션이나 저장점을 열지 못했다.
+    Wrap(QueryError),
+    /// 문장이 실패했다.
+    Statement { index: usize, error: QueryError },
+    /// 문장의 영향받은 행이 1이 아니다(행이 바뀌었거나 지워졌다).
+    RowsAffected { index: usize, rows: Option<u64> },
+    /// 커밋(`COMMIT`, `RELEASE SAVEPOINT`)이 실패했다.
+    Commit(QueryError),
+    /// 서버가 커밋 문장을 롤백으로 끝냈다.
+    CommitRolledBack,
+}
+
+/// 실패한 저장을 되돌린 결과(#71).
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+pub enum Undo {
+    /// 되돌릴 것이 없다(아무것도 바꾸지 않았다).
+    Nothing,
+    /// 저장하려고 연 트랜잭션을 롤백했다(서버가 이미 되돌렸으면 그대로 둔다).
+    RolledBack,
+    /// 저장점까지 되돌렸다. 앞서 열린 트랜잭션은 그대로다.
+    ToSavepoint,
+    /// 앞서 열린 트랜잭션까지 전체가 되돌려졌다(서버가 되돌렸거나 저장점까지 되돌리지 못해 롤백했다).
+    WholeTransaction,
+    /// 되돌리기가 실패했다. 트랜잭션 상태는 상태 칸을 본다.
+    Failed(QueryError),
 }
 
 /// 마지막이 아닌 문장의 결과.
@@ -144,7 +203,8 @@ impl SessionEvent {
             | Self::Queued { run }
             | Self::CommitModeSet { run, .. }
             | Self::Finished { run, .. }
-            | Self::Earlier { run, .. } => *run,
+            | Self::Earlier { run, .. }
+            | Self::Saved { run, .. } => *run,
         }
     }
 }
@@ -172,6 +232,11 @@ enum Command {
     Finish {
         run: RunId,
         kind: FinishKind,
+    },
+    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+    Save {
+        run: RunId,
+        statements: Arc<[String]>,
     },
 }
 
@@ -595,6 +660,16 @@ impl SessionHandle {
         self.send(Command::Finish { run, kind });
     }
 
+    /// 셀 편집 문장들을 트랜잭션 안에서 저장한다(#71). 앞 명령이 끝난 뒤 하고, 열린 결과가 있으면 닫기 규칙대로 닫은 뒤
+    /// 한다. 문장마다 영향받은 행이 1이어야 하고, 아니면 되돌린다. [`SessionEvent::Saved`]로 알린다.
+    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
+    pub fn save(&self, run: RunId, statements: impl Into<Arc<[String]>>) {
+        self.send(Command::Save {
+            run,
+            statements: statements.into(),
+        });
+    }
+
     /// `run` 실행을 취소하고, 나간 취소 요청이 서버에 닿을 때까지 최대 `limit` 기다린다. 창을 닫을 때
     /// 쓴다. 돌려준 future는 어느 실행기에서나 기다릴 수 있다(기다리는 일은 tokio에서 한다).
     pub fn cancel_and_wait(&self, run: RunId, limit: Duration) -> impl Future<Output = ()> + use<> {
@@ -726,6 +801,11 @@ async fn run_session(
                 exchange.send(SessionEvent::Finished { run, kind, result });
                 continue;
             }
+            Command::Save { run, statements } => {
+                let result = save(&mut *connection, run, &statements, &exchange).await;
+                exchange.send(SessionEvent::Saved { run, result });
+                continue;
+            }
             Command::NextChunk { .. } | Command::Close { .. } => continue,
         };
         let batch = Batch {
@@ -804,6 +884,226 @@ async fn finish(
     };
     exchange.gate.end();
     result
+}
+
+/// 저장을 감싸는 방법(#71).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveWrap {
+    /// 새 트랜잭션(`BEGIN`). `commit`이면 끝에 커밋한다(자동 커밋). 아니면 트랜잭션을 열어 둔다(수동 커밋).
+    Transaction { commit: bool },
+    /// 이미 열린 트랜잭션 안의 저장점. 실패하면 저장점까지만 되돌린다.
+    Savepoint,
+}
+
+/// 저장점 이름. 사용자의 저장점과 겹치지 않을 이름이다.
+const SAVEPOINT: &str = "SAVEPOINT dadb_edit";
+const RELEASE_SAVEPOINT: &str = "RELEASE SAVEPOINT dadb_edit";
+const ROLLBACK_TO_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT dadb_edit";
+
+/// 지금 트랜잭션 상태와 커밋 방식으로 저장을 감싸는 방법. 실패한 트랜잭션에서는 저장하지 않는다(서버가 문장을 거절한다).
+fn save_wrap(status: TransactionStatus, mode: CommitMode) -> Result<SaveWrap, SaveFailure> {
+    match status {
+        TransactionStatus::Idle => Ok(SaveWrap::Transaction {
+            commit: mode == CommitMode::Auto,
+        }),
+        TransactionStatus::InTransaction => Ok(SaveWrap::Savepoint),
+        TransactionStatus::Failed => Err(SaveFailure::TransactionFailed),
+    }
+}
+
+impl SaveWrap {
+    fn open(self) -> &'static str {
+        match self {
+            Self::Transaction { .. } => "BEGIN",
+            Self::Savepoint => SAVEPOINT,
+        }
+    }
+
+    /// 저장 문장이 모두 맞았을 때 보낼 문장. 수동 커밋의 새 트랜잭션은 열어 둔다.
+    fn close(self) -> Option<&'static str> {
+        match self {
+            Self::Transaction { commit: true } => Some("COMMIT"),
+            Self::Transaction { commit: false } => None,
+            Self::Savepoint => Some(RELEASE_SAVEPOINT),
+        }
+    }
+
+    fn outcome(self) -> SaveOutcome {
+        match self {
+            Self::Transaction { commit: true } => SaveOutcome::Committed,
+            Self::Transaction { commit: false } | Self::Savepoint => SaveOutcome::InTransaction,
+        }
+    }
+}
+
+/// 저장 문장 하나의 답.
+enum Sent {
+    Command {
+        rows_affected: Option<u64>,
+        outcome: CommandOutcome,
+    },
+    /// 열 있는 결과(닫았다). 저장 문장은 열을 내지 않는다.
+    Rows,
+}
+
+/// 저장 문장을 보내지 않은 까닭.
+enum NotSent {
+    Cancelled,
+    Closed,
+}
+
+fn session_closed() -> QueryError {
+    QueryError::ConnectionLost("세션을 닫았다".into())
+}
+
+/// 저장 문장 하나를 보낸다. 다른 문장처럼 나가 있는 취소 요청이 서버에 닿은 뒤에 보낸다. `honor_cancel`이면 취소된
+/// 실행은 보내지 않는다. 되돌리기는 취소를 보지 않는다([`CancelGate::begin_command`]): 취소한 저장도 되돌려야 하기 때문이다.
+async fn send_save_sql(
+    connection: &mut dyn Connection,
+    (run, sql): (RunId, &str),
+    honor_cancel: bool,
+    exchange: &Exchange<'_>,
+) -> Result<Result<Sent, QueryError>, NotSent> {
+    let wait = exchange.options.cancel_wait;
+    let begin = if honor_cancel {
+        exchange.gate.begin(run, wait).await
+    } else {
+        exchange.gate.begin_command(run, wait).await
+    };
+    match begin {
+        Begin::Go => {}
+        Begin::Cancelled => return Err(NotSent::Cancelled),
+        Begin::Closed => return Err(NotSent::Closed),
+    }
+    let result = match connection.execute(sql).await {
+        Ok(Execution::Command {
+            rows_affected,
+            outcome,
+        }) => Ok(Sent::Command {
+            rows_affected,
+            outcome,
+        }),
+        Ok(Execution::Rows(_)) => Ok(Sent::Rows),
+        Err(error) => Err(error),
+    };
+    exchange.gate.end();
+    Ok(result)
+}
+
+/// 셀 편집 문장들을 저장한다(#71, 수행계획서 3.5).
+///
+/// 트랜잭션 밖이면 `BEGIN`으로 열고(자동 커밋이면 끝에 `COMMIT`), 트랜잭션 안이면 저장점 안에서 한다. 문장마다 영향받은
+/// 행이 1이어야 한다. 실패하거나 취소되면 되돌린다([`undo_save`]). 감싸기와 저장 문장은 사용자의 취소를 받고, 커밋 앞에서
+/// 취소를 한 번 더 본다.
+async fn save(
+    connection: &mut dyn Connection,
+    run: RunId,
+    statements: &[String],
+    exchange: &Exchange<'_>,
+) -> Result<SaveOutcome, Box<SaveError>> {
+    let nothing = |failure| {
+        Box::new(SaveError {
+            failure,
+            undo: Undo::Nothing,
+        })
+    };
+    let wrap = save_wrap(
+        exchange.close_rule.transaction.get(),
+        connection.commit_mode(),
+    )
+    .map_err(nothing)?;
+    match send_save_sql(connection, (run, wrap.open()), true, exchange).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(nothing(SaveFailure::Wrap(error))),
+        Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
+        Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
+    }
+    let failure = 'saving: {
+        for (index, sql) in statements.iter().enumerate() {
+            match send_save_sql(connection, (run, sql), true, exchange).await {
+                Ok(Ok(Sent::Command {
+                    rows_affected: Some(1),
+                    ..
+                })) => {}
+                Ok(Ok(Sent::Command { rows_affected, .. })) => {
+                    break 'saving SaveFailure::RowsAffected {
+                        index,
+                        rows: rows_affected,
+                    };
+                }
+                Ok(Ok(Sent::Rows)) => {
+                    break 'saving SaveFailure::RowsAffected { index, rows: None };
+                }
+                Ok(Err(QueryError::Cancelled)) | Err(NotSent::Cancelled) => {
+                    break 'saving SaveFailure::Cancelled;
+                }
+                Ok(Err(error)) => break 'saving SaveFailure::Statement { index, error },
+                Err(NotSent::Closed) => {
+                    break 'saving SaveFailure::Statement {
+                        index,
+                        error: session_closed(),
+                    };
+                }
+            }
+        }
+        let Some(close) = wrap.close() else {
+            return Ok(wrap.outcome());
+        };
+        match send_save_sql(connection, (run, close), true, exchange).await {
+            Ok(Ok(Sent::Command {
+                outcome: CommandOutcome::CommitRolledBack,
+                ..
+            })) => SaveFailure::CommitRolledBack,
+            Ok(Ok(_)) => return Ok(wrap.outcome()),
+            Ok(Err(error)) => SaveFailure::Commit(error),
+            Err(NotSent::Cancelled) => SaveFailure::Cancelled,
+            Err(NotSent::Closed) => SaveFailure::Commit(session_closed()),
+        }
+    };
+    let undo = undo_save(connection, run, wrap, exchange).await;
+    Err(Box::new(SaveError { failure, undo }))
+}
+
+/// 실패한 저장을 되돌린다. 먼저 트랜잭션 상태를 다시 읽는다: 트랜잭션이 이미 없으면(SQLite 중단·I/O 에러, PostgreSQL 지연
+/// 제약의 `COMMIT` 실패) 서버가 되돌렸으므로 보내지 않는다. 저장점까지 되돌리지 못하면(MySQL 교착 상태는 트랜잭션 전체를
+/// 되돌리고 저장점도 없앤다) 반쯤 저장한 트랜잭션이 커밋되지 않게 롤백한다.
+async fn undo_save(
+    connection: &mut dyn Connection,
+    run: RunId,
+    wrap: SaveWrap,
+    exchange: &Exchange<'_>,
+) -> Undo {
+    let gone = || exchange.close_rule.transaction.get() == TransactionStatus::Idle;
+    let rollback = async |connection: &mut dyn Connection, done: Undo| match send_save_sql(
+        connection,
+        (run, "ROLLBACK"),
+        false,
+        exchange,
+    )
+    .await
+    {
+        Ok(Ok(_)) => done,
+        Ok(Err(error)) => Undo::Failed(error),
+        Err(_) => Undo::Failed(session_closed()),
+    };
+    match wrap {
+        SaveWrap::Transaction { .. } if gone() => Undo::RolledBack,
+        SaveWrap::Transaction { .. } => rollback(connection, Undo::RolledBack).await,
+        SaveWrap::Savepoint if gone() => Undo::WholeTransaction,
+        SaveWrap::Savepoint => {
+            match send_save_sql(connection, (run, ROLLBACK_TO_SAVEPOINT), false, exchange).await {
+                Ok(Ok(_)) => {
+                    // 되돌린 뒤에도 저장점은 남는다. 지우지 못해도 값은 되돌렸다.
+                    let _ =
+                        send_save_sql(connection, (run, RELEASE_SAVEPOINT), false, exchange).await;
+                    Undo::ToSavepoint
+                }
+                Ok(Err(_)) if gone() => Undo::WholeTransaction,
+                Ok(Err(_)) => rollback(connection, Undo::WholeTransaction).await,
+                Err(_) => Undo::Failed(session_closed()),
+            }
+        }
+    }
 }
 
 /// 실행 하나: 같은 실행 번호로 순서대로 보낼 문장들.
@@ -1106,7 +1406,8 @@ async fn execute(
             }
             next @ (Command::Execute { .. }
             | Command::SetCommitMode { .. }
-            | Command::Finish { .. }) => {
+            | Command::Finish { .. }
+            | Command::Save { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
                 return close_open(&mut *stream, (run, sql), how, Some(next), exchange).await;
@@ -1162,8 +1463,9 @@ async fn close_open(
             exchange.gate.cancel_once(run);
             return next.map_or(Flow::Idle, Flow::Next);
         }
+        // 줄 선 실행과 저장은 사용자가 취소할 수 있다(저장 단추 옆 취소, #71).
         let queued = match &next {
-            Some(Command::Execute { run, .. }) => Some(*run),
+            Some(Command::Execute { run, .. } | Command::Save { run, .. }) => Some(*run),
             _ => None,
         };
         tokio::select! {
@@ -1174,9 +1476,18 @@ async fn close_open(
             }
             () = wait_queued_cancel(&gate, queued) => {
                 if let Some(run) = queued {
-                    exchange.send(SessionEvent::Failed {
-                        run,
-                        error: QueryError::Cancelled,
+                    exchange.send(match next {
+                        Some(Command::Save { .. }) => SessionEvent::Saved {
+                            run,
+                            result: Err(Box::new(SaveError {
+                                failure: SaveFailure::Cancelled,
+                                undo: Undo::Nothing,
+                            })),
+                        },
+                        _ => SessionEvent::Failed {
+                            run,
+                            error: QueryError::Cancelled,
+                        },
                     });
                 }
                 next = None;
@@ -1185,7 +1496,8 @@ async fn close_open(
                 None => return Flow::Closed,
                 Some(command @ (Command::Execute { .. }
                 | Command::SetCommitMode { .. }
-                | Command::Finish { .. })) => {
+                | Command::Finish { .. }
+                | Command::Save { .. })) => {
                     if how == CloseHow::Cancel {
                         // 취소는 위에서 보냈다. 다음 문장은 그 취소가 서버에 닿은 뒤에 시작하고(CancelGate::begin), 남은
                         // 행은 드라이버가 버린다.
@@ -1266,6 +1578,8 @@ mod tests {
     use crate::query_state::{CHUNK, EARLIER_TABS};
     use crate::run_guard::CloseHow;
     use crate::tunnel::{TunnelOpener, TunnelRequest};
+
+    mod save;
 
     const RUN: RunId = RunId(1);
 
@@ -2332,6 +2646,7 @@ mod tests {
             SessionEvent::CommitModeSet { .. } => "commit-mode",
             SessionEvent::Finished { .. } => "finished",
             SessionEvent::Earlier { .. } => "earlier",
+            SessionEvent::Saved { .. } => "saved",
         }
     }
 

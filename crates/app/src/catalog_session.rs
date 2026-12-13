@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnMeta, Connection, Ddl, DdlTarget, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, Tunnel,
+    ColumnInfo, ColumnMeta, Connection, Ddl, DdlTarget, EditTarget, NotEditable, ObjectGroup,
+    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo,
+    SqlDialect, Tunnel, edit_relation, edit_target, row_keys,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -56,6 +57,14 @@ pub enum LoadTarget {
         schema: Arc<str>,
         relation: Arc<str>,
         groups: &'static [ObjectGroup],
+    },
+    /// 결과를 고칠 대상(셀 편집, #71). `statement`는 결과를 낸 문장, `columns`는 그 결과 열이다. 연결에는 방언을 읽는
+    /// 길이 없어 요청한 쪽이 넣는다.
+    #[cfg_attr(not(test), expect(dead_code, reason = "편집 화면(#71 3단계)에서 쓴다"))]
+    EditTarget {
+        statement: Arc<str>,
+        columns: Arc<[ColumnInfo]>,
+        dialect: SqlDialect,
     },
 }
 
@@ -123,6 +132,9 @@ pub enum Loaded {
     Objects(Vec<ObjectInfo>),
     Ddl(Ddl),
     Details(Box<DetailsLoaded>),
+    /// 고칠 대상이나 고칠 수 없는 까닭(#71).
+    #[cfg_attr(not(test), expect(dead_code, reason = "편집 화면(#71 3단계)에서 쓴다"))]
+    EditTarget(Result<EditTarget, NotEditable>),
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -335,7 +347,38 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
                 objects,
             })))
         }
+        LoadTarget::EditTarget {
+            statement,
+            columns,
+            dialect,
+        } => fetch_edit_target(connection, statement, columns, *dialect)
+            .await
+            .map(Loaded::EditTarget),
     }
+}
+
+/// 결과를 고칠 대상을 정한다(core `edit` 모듈의 차례): 출처 이름, 판별, 테이블의 열과 제약, 키.
+async fn fetch_edit_target(
+    connection: &mut dyn Connection,
+    statement: &str,
+    columns: &[ColumnInfo],
+    dialect: SqlDialect,
+) -> Result<Result<EditTarget, NotEditable>, QueryError> {
+    let origins = connection.column_origins(columns).await?;
+    let relation = match edit_relation(statement, dialect, &origins) {
+        Ok(relation) => relation,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let table = connection
+        .columns(&relation.schema, &relation.relation)
+        .await?;
+    let scope = ObjectScope::Relation {
+        schema: &relation.schema,
+        relation: &relation.relation,
+    };
+    let constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
+    let keys = row_keys(&table, &constraints);
+    Ok(edit_target(relation, &origins, &keys, dialect))
 }
 
 #[cfg(test)]
@@ -346,13 +389,14 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ConnectionConfig, Ddl, DdlTarget, Driver, GroupParent, NameScope,
-        NetworkTarget, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password, QueryError,
-        RelationDetails, RelationKind, Route, Target, TlsMode,
+        NetworkTarget, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password,
+        QueryError, RelationDetails, RelationKind, Route, SqlDialect, Target, TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{CatalogEvent, CatalogSession, InspectTarget, LoadId, LoadTarget, Loaded, start};
     use crate::fake_driver::{FakeDriver, FakeState};
+    use crate::fake_result::fake_item_columns;
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -705,6 +749,43 @@ mod tests {
                 "objects:public.users:Constraints",
                 "objects:public.users:Indexes",
                 "details:public.nope",
+            ]
+        );
+    }
+
+    /// 고칠 대상(#71)은 출처 이름, 판별, 테이블의 열과 제약, 키 차례로 정한다. 요청에 든 방언을 쓴다.
+    #[tokio::test]
+    async fn edit_target_load_runs_origin_key_steps() {
+        let (session, mut events, state) = started().await;
+        state.catalog.lock().unwrap().add_fake_items();
+        let edit_target = |statement: &str| LoadTarget::EditTarget {
+            statement: statement.into(),
+            columns: fake_item_columns(),
+            dialect: SqlDialect::Postgres,
+        };
+        let handle = session.handle();
+        handle.load(LoadId(1), edit_target("select * from fake_items limit 5"));
+        handle.load(
+            LoadId(2),
+            edit_target("select * from fake_items a join fake_items b on true"),
+        );
+
+        let Ok(Loaded::EditTarget(Ok(target))) = next(&mut events).await.result else {
+            panic!("고칠 대상이어야 한다");
+        };
+        assert_eq!(
+            (target.schema(), target.relation(), target.key()),
+            ("public", "fake_items", &[0][..])
+        );
+        let Ok(Loaded::EditTarget(not)) = next(&mut events).await.result else {
+            panic!("판별 결과여야 한다");
+        };
+        assert_eq!(not, Err(NotEditable::NotOneRelation));
+        assert_eq!(
+            calls(&state),
+            [
+                "columns:public.fake_items",
+                "objects:public.fake_items:Constraints",
             ]
         );
     }

@@ -287,7 +287,9 @@ impl RunState {
                 }
                 return (None, After::Running);
             }
-            SessionEvent::Queued { .. } | SessionEvent::CommitModeSet { .. } => {
+            SessionEvent::Queued { .. }
+            | SessionEvent::CommitModeSet { .. }
+            | SessionEvent::Saved { .. } => {
                 return (None, After::Running);
             }
             SessionEvent::End { .. } => self.finish(|pending, _| HistoryResult::Rows {
