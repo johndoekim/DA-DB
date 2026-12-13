@@ -122,6 +122,16 @@ pub struct TransactionCommand {
     pub tab: TabKey,
 }
 
+/// 셀 편집 저장을 세션에 보내고 답을 기다리는 중(#71). 그동안 연결은 바쁘다: 다른 실행, 커밋·롤백, 커밋 방식
+/// 바꾸기를 받지 않는다. 답은 `tab`의 결과 패널이 받는다.
+pub struct SaveCommand {
+    pub run: RunId,
+    /// 저장한 결과의 탭.
+    pub tab: TabKey,
+    /// 첫 문장. "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
+    pub first: String,
+}
+
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
 /// 연결 상태 문구는 연결 패널이 든다.
 pub struct LiveConnection {
@@ -141,6 +151,8 @@ pub struct LiveConnection {
     pub last_run: Option<LastRun>,
     /// 답을 기다리는 커밋·롤백이나 커밋 방식 바꾸기(#63).
     pub transaction_command: Option<TransactionCommand>,
+    /// 답을 기다리는 셀 편집 저장(#71).
+    pub saving: Option<SaveCommand>,
 }
 
 impl LiveConnection {
@@ -155,6 +167,7 @@ impl LiveConnection {
             events: None,
             last_run: None,
             transaction_command: None,
+            saving: None,
         }
     }
 

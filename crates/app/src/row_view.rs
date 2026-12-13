@@ -46,10 +46,6 @@ impl RowView {
 
     /// 받은 행에서 `removed`(오름차순 받은 행 번호)를 뺀 뒤의 보기(#71 저장한 삭제). 정렬·거르기를 다시 하지 않는다.
     /// 남은 행의 차례는 그대로이고, 뒤 번호는 뺀 만큼 당긴다.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "저장한 뒤 반영(#71 4단계)에서 쓴다")
-    )]
     pub fn without_rows(&self, removed: &[usize]) -> Self {
         let keep = |order: &[u32]| -> Arc<[u32]> {
             order

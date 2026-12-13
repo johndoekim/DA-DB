@@ -114,7 +114,6 @@ pub enum SessionEvent {
         result: EarlierResult,
     },
     /// 셀 편집 저장이 끝났다(#71). 실패면 되돌린 결과도 든다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
     Saved {
         run: RunId,
         result: Result<SaveOutcome, Box<SaveError>>,
@@ -132,15 +131,30 @@ pub enum SaveOutcome {
 
 /// 저장하지 못한 까닭과 되돌린 결과(#71).
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
 pub struct SaveError {
     pub failure: SaveFailure,
     pub undo: Undo,
 }
 
+impl SaveError {
+    /// 저장하거나 되돌리다 연결이 끊겼다. 화면은 세션을 버린다.
+    pub fn connection_lost(&self) -> bool {
+        let lost = |error: &QueryError| matches!(error, QueryError::ConnectionLost(_));
+        let failure = match &self.failure {
+            SaveFailure::Wrap(error)
+            | SaveFailure::Statement { error, .. }
+            | SaveFailure::Commit(error) => lost(error),
+            SaveFailure::TransactionFailed
+            | SaveFailure::Cancelled
+            | SaveFailure::RowsAffected { .. }
+            | SaveFailure::CommitRolledBack => false,
+        };
+        failure || matches!(&self.undo, Undo::Failed(error) if lost(error))
+    }
+}
+
 /// 저장하지 못한 까닭(#71). 문장 번호는 저장 문장(감싸기 빼고)의 0부터다.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
 pub enum SaveFailure {
     /// 실패한 트랜잭션 안이라 저장하지 않았다.
     TransactionFailed,
@@ -160,7 +174,6 @@ pub enum SaveFailure {
 
 /// 실패한 저장을 되돌린 결과(#71).
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
 pub enum Undo {
     /// 되돌릴 것이 없다(아무것도 바꾸지 않았다).
     Nothing,
@@ -233,7 +246,6 @@ enum Command {
         run: RunId,
         kind: FinishKind,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
     Save {
         run: RunId,
         statements: Arc<[String]>,
@@ -662,7 +674,6 @@ impl SessionHandle {
 
     /// 셀 편집 문장들을 트랜잭션 안에서 저장한다(#71). 앞 명령이 끝난 뒤 하고, 열린 결과가 있으면 닫기 규칙대로 닫은 뒤
     /// 한다. 문장마다 영향받은 행이 1이어야 하고, 아니면 되돌린다. [`SessionEvent::Saved`]로 알린다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
     pub fn save(&self, run: RunId, statements: impl Into<Arc<[String]>>) {
         self.send(Command::Save {
             run,

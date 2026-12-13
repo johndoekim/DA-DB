@@ -11,7 +11,9 @@ use dadb_core::{
 use super::{HIDDEN_ERROR, HistoryRecorder, MAX_RECORDED_STATEMENTS, RunInfo};
 use crate::live::LiveKey;
 use crate::run_guard::CloseHow;
-use crate::session::{EarlierResult, FinishKind, RunId, SessionEvent};
+use crate::session::{
+    EarlierResult, FinishKind, RunId, SaveError, SaveFailure, SaveOutcome, SessionEvent, Undo,
+};
 
 const KEY: LiveKey = LiveKey::Saved(ConnectionId(7));
 const RUN: RunId = RunId(1);
@@ -534,4 +536,120 @@ fn big_script_records_first_statements_and_where_it_ended() {
             message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 에러 1064)")
         }
     );
+}
+
+fn saved(result: Result<SaveOutcome, SaveError>) -> SessionEvent {
+    SessionEvent::Saved {
+        run: RUN,
+        result: result.map_err(Box::new),
+    }
+}
+
+fn save_error(failure: SaveFailure, undo: Undo) -> SaveError {
+    SaveError { failure, undo }
+}
+
+/// 셀 편집 저장(#71)은 문장들을 이은 글 하나로 남고, 성공이면 저장한 건수가 영향받은 행이다.
+#[test]
+fn save_is_one_entry_with_saved_count() {
+    let mut recorder = HistoryRecorder::default();
+    recorder.start_save(
+        KEY,
+        info(RUN),
+        &sqls(&[
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "DELETE FROM t WHERE id = 2",
+        ]),
+        42,
+    );
+
+    let entries = feed(&mut recorder, &[saved(Ok(SaveOutcome::Committed))]);
+
+    assert_eq!(
+        results(&entries),
+        [(
+            "UPDATE t SET a = 1 WHERE id = 1;\nDELETE FROM t WHERE id = 2;",
+            HistoryResult::Command { rows: Some(2) }
+        )]
+    );
+    assert_eq!(entries[0].at_ms, 42);
+    assert!(!recorder.has_open_statement());
+}
+
+/// 실패한 저장은 알림 줄과 같은 문구로, 취소와 롤백으로 끝난 커밋은 그대로 남는다.
+#[test]
+fn save_failures_are_recorded() {
+    let cases = [
+        (
+            save_error(SaveFailure::Cancelled, Undo::RolledBack),
+            HistoryResult::Cancelled { rows: 0 },
+        ),
+        (
+            save_error(SaveFailure::CommitRolledBack, Undo::Nothing),
+            HistoryResult::CommitRolledBack,
+        ),
+        (
+            save_error(
+                SaveFailure::RowsAffected {
+                    index: 0,
+                    rows: Some(0),
+                },
+                Undo::RolledBack,
+            ),
+            HistoryResult::Failed {
+                message:
+                    "1번째 문장이 0개 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 \
+                          있다. 저장하지 않고 되돌렸다"
+                        .into(),
+            },
+        ),
+    ];
+    for (error, expected) in cases {
+        let mut recorder = HistoryRecorder::default();
+        recorder.start_save(
+            KEY,
+            info(RUN),
+            &sqls(&["UPDATE t SET a = 1 WHERE id = 1"]),
+            0,
+        );
+
+        let entries = feed(&mut recorder, &[saved(Err(error))]);
+
+        assert_eq!(
+            results(&entries),
+            [("UPDATE t SET a = 1 WHERE id = 1;", expected)]
+        );
+    }
+}
+
+/// 값을 가린 저장은 서버 문구 대신 에러 코드만 남긴다. 서버 문구가 SQL을 되풀이할 수 있다.
+#[test]
+fn masked_save_keeps_only_error_codes() {
+    let mut recorder = HistoryRecorder::default();
+    recorder.start_save(
+        KEY,
+        info(RUN),
+        &sqls(&["UPDATE users SET password = 's3cr3t' WHERE id = 1"]),
+        0,
+    );
+    let error = save_error(
+        SaveFailure::Statement {
+            index: 0,
+            error: server_error("near 's3cr3t'"),
+        },
+        Undo::RolledBack,
+    );
+
+    let entries = feed(&mut recorder, &[saved(Err(error))]);
+
+    assert_eq!(
+        results(&entries),
+        [(
+            "UPDATE users SET password = '***' WHERE id = 1;",
+            HistoryResult::Failed {
+                message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 에러 1064)")
+            }
+        )]
+    );
+    assert!(!format!("{entries:?}").contains("s3cr3t"));
 }

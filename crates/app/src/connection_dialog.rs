@@ -31,7 +31,7 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm_dialog::rollback_text;
+use crate::confirm_dialog::{losing_edits_text, rollback_text};
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
 
@@ -1197,6 +1197,7 @@ pub fn open_delete_confirm(
     let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
     let running_write = losing.is_some_and(|work| work.running_write.is_some());
     let rollback = losing.and_then(|work| work.transaction).map(rollback_text);
+    let edits = losing.and_then(|work| losing_edits_text(work.unsaved_edits));
     // 잃는 작업이 있으면 Enter로 지우지 않는다. 버튼을 눌러야 한다(확인 창들과 같다).
     let enter_deletes = losing.is_none();
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -1216,6 +1217,11 @@ pub fn open_delete_confirm(
                     .id("conn-delete-transaction")
                     .text_color(danger)
             }))
+            .children(
+                edits
+                    .clone()
+                    .map(|text| Label::new(text).id("conn-delete-edits").text_color(danger)),
+            )
             .footer(
                 DialogFooter::new()
                     .child(

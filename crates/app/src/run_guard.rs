@@ -163,6 +163,47 @@ pub struct LosingWork {
     pub running_write: Option<String>,
     /// 롤백될 트랜잭션의 상태. [`TransactionStatus::Idle`]은 넣지 않는다.
     pub transaction: Option<TransactionStatus>,
+    /// 버려질 저장하지 않은 셀 편집 건수(#71). 0이면 없다.
+    pub unsaved_edits: usize,
+}
+
+/// 잃는 것 가운데 가장 무거운 것. 확인 창의 제목과 단추 문구를 정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Losing {
+    /// 트랜잭션이 롤백된다.
+    Rollback,
+    /// 실행 중인 쓰기가 취소된다.
+    Cancel,
+    /// 저장하지 않은 셀 편집만 버린다.
+    Discard,
+}
+
+impl LosingWork {
+    /// `work`에 버려질 셀 편집 `edits`건을 더한다. 둘 다 없으면 `None`.
+    pub fn with_edits(work: Option<Self>, edits: usize) -> Option<Self> {
+        match work {
+            Some(work) => Some(Self {
+                unsaved_edits: work.unsaved_edits + edits,
+                ..work
+            }),
+            None => (edits > 0).then_some(Self {
+                running_write: None,
+                transaction: None,
+                unsaved_edits: edits,
+            }),
+        }
+    }
+
+    /// 잃는 것 가운데 가장 무거운 것.
+    pub fn losing(&self) -> Losing {
+        if self.transaction.is_some() {
+            Losing::Rollback
+        } else if self.running_write.is_some() {
+            Losing::Cancel
+        } else {
+            Losing::Discard
+        }
+    }
 }
 
 /// 연결을 버리면 잃는 작업. 없으면 `None`이다. `running`은 연결에서 돌고 있는 문장들이다: 실행 중인 문장과, 취소하지
@@ -189,6 +230,7 @@ pub fn losing_work<'a>(
     (running_write.is_some() || transaction.is_some()).then_some(LosingWork {
         running_write,
         transaction,
+        unsaved_edits: 0,
     })
 }
 
@@ -241,8 +283,8 @@ mod tests {
     use dadb_core::TransactionStatus;
 
     use super::{
-        CloseHow, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, close_rule,
-        losing_work, risk_text, statement_preview,
+        CloseHow, Losing, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run,
+        close_rule, losing_work, risk_text, statement_preview,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -373,6 +415,7 @@ mod tests {
             Some(LosingWork {
                 running_write: None,
                 transaction: Some(InTransaction),
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -380,6 +423,7 @@ mod tests {
             Some(LosingWork {
                 running_write: None,
                 transaction: Some(Failed),
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -387,6 +431,7 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("UPDATE t SET a = 1".to_owned()),
                 transaction: None,
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -394,6 +439,7 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("UPDATE t SET a = 1".to_owned()),
                 transaction: Some(InTransaction),
+                unsaved_edits: 0,
             })
         );
         for transaction in [Idle, InTransaction, Failed] {
@@ -448,12 +494,41 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("DELETE FROM t RETURNING id".to_owned()),
                 transaction: None,
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
             losing_work(PG, ReadWrite, ["SELECT 1", "SELECT 2"], Idle),
             None
         );
+    }
+
+    /// 저장하지 않은 셀 편집(#71)을 더한다. 편집만 있으면 버리기, 쓰기나 트랜잭션이 있으면 그것이 먼저다.
+    #[test]
+    fn unsaved_edits_join_losing_work() {
+        use TransactionStatus::InTransaction;
+
+        assert_eq!(LosingWork::with_edits(None, 0), None);
+        let edits = LosingWork::with_edits(None, 3).expect("편집이 있다");
+        assert_eq!(edits.unsaved_edits, 3);
+        assert_eq!(edits.losing(), Losing::Discard);
+
+        let write = LosingWork {
+            running_write: Some("UPDATE t SET a = 1".to_owned()),
+            transaction: None,
+            unsaved_edits: 0,
+        };
+        let both = LosingWork::with_edits(Some(write.clone()), 2).expect("쓰기가 있다");
+        assert_eq!(both.unsaved_edits, 2);
+        assert_eq!(both.losing(), Losing::Cancel);
+        assert_eq!(LosingWork::with_edits(Some(write.clone()), 0), Some(write));
+
+        let open = LosingWork {
+            running_write: Some("UPDATE t SET a = 1".to_owned()),
+            transaction: Some(InTransaction),
+            unsaved_edits: 1,
+        };
+        assert_eq!(open.losing(), Losing::Rollback);
     }
 
     #[test]

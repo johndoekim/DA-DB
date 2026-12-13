@@ -5,11 +5,15 @@
 //! [`EditBuffer`]에 쌓아 표에 덮어 그린다. 받은 행은 그대로다(수행계획서 3.2).
 //!
 //! 지금 결과(마지막 문장의 결과 표)만 고친다. 고정 탭과 앞 문장 탭은 고치지 않는다.
+//!
+//! 저장은 `저장` 단추나 Ctrl+S로 [`EditSaveRequested`]를 내면 화면이 확인 창을 띄우고 세션에 보낸다
+//! ([`ResultPanel::begin_save`]). 답([`ResultPanel::save_finished`])이 성공이면 받은 행에 반영한다. 저장하는 동안은
+//! 고치지 못한다.
 
 use std::sync::Arc;
 
 use dadb_core::{ColumnKind, EditTarget, SqlDialect, Value, edit_kind, edit_text, edit_value};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
@@ -27,12 +31,14 @@ use super::{
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
-use crate::cell_edit::{EDITOR_LABEL, EditBuffer, EditColumns};
+use crate::cell_edit::{EDITOR_LABEL, EditBuffer, EditColumns, SavedEdits};
 use crate::query_state::{
     EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_LAST_RESULT_TEXT,
-    EDIT_LIMIT_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, edit_count_text,
-    edit_target_failed_text, query_error_text,
+    EDIT_LIMIT_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_SAVE_CANCELLING_TEXT,
+    EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT,
+    edit_count_text, edit_target_failed_text, query_error_text, save_text, saving_text,
 };
+use crate::session::{RunId, SaveError, SaveOutcome, SessionHandle};
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
 pub(super) const EDITOR_CONTEXT: &str = "CellEditor";
@@ -49,6 +55,21 @@ pub enum EditAccess {
     Catalog(Entity<CatalogModel>),
     /// 고칠 수 없다(읽기 전용, 연결 없음 등). 화면에 보일 까닭이다.
     Refused(&'static str),
+}
+
+/// 결과 패널이 변경을 저장해 달라고 한다(`저장` 단추, Ctrl+S). 화면이 확인 창을 띄운다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditSaveRequested;
+
+/// 저장할 것. 화면이 확인 창에 보이고 세션에 보낸다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePlan {
+    /// 받은 행 차례의 `UPDATE`·`DELETE`.
+    pub statements: Vec<String>,
+    /// 변경 건수(문장 수와 같다).
+    pub count: usize,
+    /// 지금 결과가 더 받을 행이 남아 열려 있다. 저장하기 전에 닫는다.
+    pub closes_open: bool,
 }
 
 /// 고칠 대상을 알고 나서 할 일. 칸은 받은 행·결과 열이다.
@@ -76,7 +97,6 @@ enum TargetState {
         _watch: [Subscription; 3],
     },
     Ready {
-        #[expect(dead_code, reason = "저장할 문장을 만들 때(#71 4단계) 쓴다")]
         target: EditTarget,
         columns: EditColumns,
         dialect: SqlDialect,
@@ -99,12 +119,26 @@ pub(super) struct CellEditor {
     _events: Subscription,
 }
 
-/// 지금 결과의 편집 상태. 결과가 바뀌면(`set_rows`) 처음으로 돌아간다.
+/// 지금 결과의 편집 상태. 새로 실행하거나 연결을 바꾸면([`ResultPanel::reset_edit`]) 처음으로 돌아간다.
 #[derive(Default)]
 pub(super) struct EditState {
     target: TargetState,
     buffer: EditBuffer,
     editor: Option<CellEditor>,
+    /// 보내고 답을 기다리는 저장.
+    saving: Option<Saving>,
+    /// 저장한 변경이 커밋하지 않은 트랜잭션 안에 있다(수동 커밋, 이미 열린 트랜잭션). 그 트랜잭션이 롤백되면 알린다.
+    saved_uncommitted: bool,
+}
+
+/// 보내고 답을 기다리는 저장.
+struct Saving {
+    run: RunId,
+    /// 저장을 보낸 세션. 취소를 보낸다.
+    handle: SessionHandle,
+    /// 보낼 때의 변경. 저장하는 동안 고치지 못하므로 답이 올 때도 같다.
+    saved: SavedEdits,
+    count: usize,
 }
 
 /// 편집기를 닫은 뒤 포커스를 어디에 둘지.
@@ -247,17 +281,6 @@ impl ResultTableDelegate {
         Some((self.edit.buffer.clone(), self.edit.columns()?.clone()))
     }
 
-    /// 지금 결과의 편집을 처음으로 돌린다. 판별 중이었으면 그 요청을 돌려준다(거둘 수 있게).
-    pub(super) fn take_edit(&mut self) -> Option<(LoadId, WeakEntity<CatalogModel>)> {
-        match std::mem::take(&mut self.edit).target {
-            TargetState::Loading { id, model, .. } => Some((id, model)),
-            TargetState::Unknown
-            | TargetState::Asking(_)
-            | TargetState::Ready { .. }
-            | TargetState::NotEditable(_) => None,
-        }
-    }
-
     /// 보이는 고른 것의 받은 행들: 범위가 있으면 그 행들, 셀이나 행을 골랐으면 그 행. 열을 골랐으면 없다.
     fn selected_rows(&self, selection: TableSelection) -> Vec<usize> {
         match selection {
@@ -363,6 +386,9 @@ impl ResultPanel {
 
     /// 고른 셀의 변경을 되돌린다(메뉴).
     pub(super) fn revert_selected(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_saving(cx) {
+            return;
+        }
         let Some((row, col)) = self.selected_cell(cx) else {
             return;
         };
@@ -378,6 +404,9 @@ impl ResultPanel {
 
     /// 변경을 모두 되돌린다(변경 줄의 `되돌리기`).
     pub(super) fn revert_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_while_saving(cx) {
+            return;
+        }
         let had_editor = self.close_editor(AfterClose::Keep, window, cx);
         self.live.update(cx, |table, cx| {
             table.delegate_mut().edit.buffer.clear();
@@ -403,6 +432,9 @@ impl ResultPanel {
 
     /// 고칠 대상을 알면 `intent`를 하고, 모르면 묻는다.
     fn begin_edit(&mut self, intent: EditIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_while_saving(cx) {
+            return;
+        }
         let mut ask = false;
         let mut notice = None;
         self.live.update(cx, |table, _| {
@@ -591,10 +623,14 @@ impl ResultPanel {
 
     /// 지금 결과의 편집을 처음으로 돌린다(새 실행, 연결 바꿈). 판별 중이면 그 요청을 거둔다.
     pub(super) fn reset_edit(&mut self, cx: &mut Context<Self>) {
-        let waiting = self
-            .live
-            .update(cx, |table, _| table.delegate_mut().take_edit());
-        if let Some((id, model)) = waiting
+        let old = self.live.update(cx, |table, _| {
+            std::mem::take(&mut table.delegate_mut().edit)
+        });
+        // 결과가 바뀌면 기다리던 저장은 반영할 곳이 없다. 취소를 보내 세션이 되돌리게 한다.
+        if let Some(saving) = &old.saving {
+            saving.handle.cancel(saving.run);
+        }
+        if let TargetState::Loading { id, model, .. } = old.target
             && let Some(model) = model.upgrade()
         {
             model.update(cx, |model, _| model.withdraw_inspect(id));
@@ -907,23 +943,231 @@ impl ResultPanel {
         EditMenu { cell, rows }
     }
 
-    /// 상태 줄의 변경 줄: 저장하지 않은 변경 건수와 `되돌리기`. 변경이 없으면 `None`.
+    /// 상태 줄의 변경 줄: 저장하지 않은 변경 건수와 `저장`·`되돌리기`. 저장하는 동안은 `취소`다. 변경이 없으면 `None`.
     pub(super) fn edit_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let edits = self.edit_count(cx);
+        let saving = self.saving_run(cx).is_some();
         (edits > 0).then(|| {
-            h_flex()
+            let bar = h_flex()
                 .gap_3()
                 .items_center()
-                .child(Label::new(edit_count_text(edits)).id("edit-count"))
-                .child(
-                    Button::new("edit-revert")
-                        .label("되돌리기")
-                        .tooltip("저장하지 않은 변경을 모두 되돌린다")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.revert_edits(window, cx);
-                        })),
-                )
+                .child(Label::new(edit_count_text(edits)).id("edit-count"));
+            if saving {
+                return bar.child(
+                    Button::new("edit-save-cancel")
+                        .label("취소")
+                        .tooltip("저장을 멈추고 되돌린다")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_save(cx))),
+                );
+            }
+            bar.child(
+                Button::new("edit-save")
+                    .primary()
+                    .label("저장")
+                    .tooltip("변경을 DB에 저장한다(Ctrl+S). 실행할 SQL을 먼저 보인다")
+                    .on_click(cx.listener(|this, _, window, cx| this.request_save(window, cx))),
+            )
+            .child(
+                Button::new("edit-revert")
+                    .label("되돌리기")
+                    .tooltip("저장하지 않은 변경을 모두 되돌린다")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.revert_edits(window, cx);
+                    })),
+            )
         })
+    }
+
+    /// 저장하는 중이면 알림을 남기고 `true`.
+    fn refuse_while_saving(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.saving_run(cx).is_none() {
+            return false;
+        }
+        self.set_notice(EDIT_SAVING_TEXT, cx);
+        true
+    }
+
+    /// 저장을 요청한다(`저장` 단추, Ctrl+S). 열린 입력란은 먼저 적용하고, 적용하지 못하면 요청하지 않는다.
+    pub(super) fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_while_saving(cx) {
+            return;
+        }
+        let editing = self.live.read(cx).delegate().edit.editor.is_some();
+        if editing && !self.apply_editor(AfterClose::FocusTable, window, cx) {
+            return;
+        }
+        if self.edit_count(cx) > 0 {
+            cx.emit(EditSaveRequested);
+        }
+    }
+
+    /// Ctrl+S. 지금 결과에 저장할 변경(또는 열린 입력란)이 있으면 저장을 요청하고, 없으면 SQL 파일 저장으로
+    /// 넘긴다.
+    pub(super) fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.shown == ShownTab::Live && {
+            let edit = &self.live.read(cx).delegate().edit;
+            !edit.buffer.is_empty() || edit.editor.is_some() || edit.saving.is_some()
+        };
+        if !pending {
+            cx.propagate();
+            return;
+        }
+        self.request_save(window, cx);
+    }
+
+    /// 저장할 문장과 건수. 저장하는 중이거나, 정렬·거르기 작업 중이거나, 고칠 대상을 모르거나, 문장을 만들지
+    /// 못하면 까닭.
+    pub fn save_plan(&self, cx: &App) -> Result<SavePlan, SharedString> {
+        let delegate = self.live.read(cx).delegate();
+        let edit = &delegate.edit;
+        if edit.saving.is_some() {
+            return Err(EDIT_SAVING_TEXT.into());
+        }
+        if delegate.view_pending() {
+            return Err(EDIT_SORTING_TEXT.into());
+        }
+        let TargetState::Ready {
+            target, dialect, ..
+        } = &edit.target
+        else {
+            return Err(EDIT_CHECKING_TEXT.into());
+        };
+        let statements = edit
+            .buffer
+            .statements(target, &delegate.rows, *dialect, &delegate.zone)
+            .map_err(|error| SharedString::from(error.to_string()))?;
+        Ok(SavePlan {
+            count: statements.len(),
+            statements,
+            closes_open: delegate.state.can_cancel(),
+        })
+    }
+
+    /// 저장을 보냈다. 답이 올 때까지 고치지 못한다.
+    pub fn begin_save(&mut self, run: RunId, handle: SessionHandle, cx: &mut Context<Self>) {
+        let count = self.live.update(cx, |table, cx| {
+            let edit = &mut table.delegate_mut().edit;
+            let saved = edit.buffer.saved(edit.columns()?);
+            let count = edit.buffer.count();
+            edit.saving = Some(Saving {
+                run,
+                handle,
+                saved,
+                count,
+            });
+            cx.notify();
+            Some(count)
+        });
+        if let Some(count) = count {
+            self.set_notice(saving_text(count), cx);
+        }
+    }
+
+    /// 저장의 답이 왔다. 이 패널이 보낸 저장이 아니면(그사이 결과가 바뀌었다) `false`. 성공이면 고친 값을 받은 행에
+    /// 넣고 지운 행을 뺀다. 정렬·거르기는 다시 하지 않는다(보이는 차례 그대로). 실패면 변경을 그대로 둔다.
+    pub fn save_finished(
+        &mut self,
+        run: RunId,
+        result: &Result<SaveOutcome, Box<SaveError>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saving = self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if delegate
+                .edit
+                .saving
+                .as_ref()
+                .is_none_or(|saving| saving.run != run)
+            {
+                return None;
+            }
+            let saving = delegate.edit.saving.take()?;
+            let count = saving.count;
+            if let Ok(outcome) = result {
+                let removed = !saving.saved.removed.is_empty();
+                apply_saved(delegate, saving.saved, cx);
+                delegate.edit.saved_uncommitted |= *outcome == SaveOutcome::InTransaction;
+                if removed {
+                    table.clear_selection(cx);
+                }
+                table.refresh(cx);
+            }
+            cx.notify();
+            Some(count)
+        });
+        let Some(count) = saving else {
+            return false;
+        };
+        self.set_notice(save_text(result, count), cx);
+        true
+    }
+
+    /// 저장을 취소한다(변경 줄의 `취소`). 세션이 되돌리고 `Cancelled`로 답한다.
+    pub(super) fn cancel_save(&mut self, cx: &mut Context<Self>) {
+        let sent = {
+            let delegate = self.live.read(cx).delegate();
+            delegate.edit.saving.as_ref().map(|saving| {
+                saving.handle.cancel(saving.run);
+            })
+        };
+        if sent.is_some() {
+            self.set_notice(EDIT_SAVE_CANCELLING_TEXT, cx);
+        }
+    }
+
+    /// 답을 기다리는 저장의 실행 번호.
+    pub fn saving_run(&self, cx: &App) -> Option<RunId> {
+        self.live
+            .read(cx)
+            .delegate()
+            .edit
+            .saving
+            .as_ref()
+            .map(|saving| saving.run)
+    }
+
+    /// 저장하지 않은 변경과 열린 입력란을 버린다(연결 끊기·지우기를 받아들임, 탭 닫기). 저장 중이면 취소를 보낸다. 고칠
+    /// 대상은 그대로다(결과는 같다).
+    pub fn discard_edits(&mut self, cx: &mut Context<Self>) {
+        let saving = self.live.update(cx, |table, cx| {
+            let edit = &mut table.delegate_mut().edit;
+            edit.buffer = EditBuffer::default();
+            edit.editor = None;
+            cx.notify();
+            edit.saving.take()
+        });
+        if let Some(saving) = saving {
+            saving.handle.cancel(saving.run);
+        }
+        cx.notify();
+    }
+
+    /// 이 결과의 연결에서 트랜잭션이 끝났다(커밋·롤백 단추). 저장한 변경이 든 트랜잭션이 롤백됐으면 알린다.
+    pub fn transaction_finished(&mut self, rolled_back: bool, cx: &mut Context<Self>) {
+        let was = self.live.update(cx, |table, _| {
+            std::mem::take(&mut table.delegate_mut().edit.saved_uncommitted)
+        });
+        if was && rolled_back {
+            self.set_notice(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
+        }
+    }
+
+    /// 세션을 버렸다(연결 끊김, 끊기). 기다리던 저장은 답이 오지 않으니 끝내고, 저장한 변경이 든 트랜잭션은 서버가
+    /// 롤백하니 알린다. 저장하지 않은 변경은 남는다(다시 연결해 저장할 수 있다).
+    pub(super) fn edit_session_dropped(&mut self, cx: &mut Context<Self>) {
+        let (saving, uncommitted) = self.live.update(cx, |table, cx| {
+            let edit = &mut table.delegate_mut().edit;
+            cx.notify();
+            (
+                edit.saving.take().is_some(),
+                std::mem::take(&mut edit.saved_uncommitted),
+            )
+        });
+        if saving {
+            self.set_notice(EDIT_SAVE_LOST_TEXT, cx);
+        } else if uncommitted {
+            self.set_notice(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
+        }
     }
 
     /// 저장하지 않은 변경 건수.
@@ -1032,4 +1276,33 @@ pub(super) fn edited_tint(cx: &App) -> gpui_kit::Hsla {
 
 pub(super) fn deleted_tint(cx: &App) -> gpui_kit::Hsla {
     cx.theme().danger.opacity(0.14)
+}
+
+/// 저장한 변경을 받은 행과 보이는 차례에 넣는다. 바뀐 묶음만 새로 만들어(고정 탭·복사·내보내기가 나눠 가진 묶음은 그대로)
+/// 메모리 셈의 몫을 새 크기로 맞춘다. 지운 행이 있으면 범위를 푼다.
+fn apply_saved(
+    delegate: &mut ResultTableDelegate,
+    saved: SavedEdits,
+    cx: &mut Context<gpui_kit::component::table::TableState<ResultTableDelegate>>,
+) {
+    let SavedEdits { cells, removed } = saved;
+    delegate.rows = delegate.rows.with_saved_edits(cells, &removed);
+    delegate.view = delegate.view.without_rows(&removed);
+    delegate.rows_generation += 1;
+    delegate.edit.buffer.clear();
+    if let Some(share) = &mut delegate.share {
+        share.clear();
+        share.add(delegate.rows.approx_bytes());
+    }
+    if !removed.is_empty() {
+        delegate.range.clear();
+        delegate.state = std::mem::replace(&mut delegate.state, super::QueryState::Idle)
+            .rows_removed(removed.len());
+    }
+    // 저장하는 사이 정렬·거르기를 바꿨으면 새 행으로 다시 만든다(앞 행으로 만든 차례는 번호가 어긋난다).
+    if delegate.view_pending()
+        && let Some(job) = delegate.next_view_job()
+    {
+        delegate.run_view_job(job, cx);
+    }
 }

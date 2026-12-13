@@ -407,3 +407,53 @@ async fn cancel_queued_save_while_draining() {
     assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(session.draining().as_deref(), Some("fake held rows 3000"));
 }
+
+/// 저장하거나 되돌리다 연결이 끊겼는지(화면이 세션을 버린다). 서버 에러나 행 수 실패는 아니다.
+#[test]
+fn save_error_tells_connection_loss() {
+    let lost = || QueryError::ConnectionLost("끊겼다".into());
+    let server = || fake_server_error("40001", "교착");
+    let error = |failure, undo| SaveError { failure, undo };
+    let cases = [
+        (error(SaveFailure::Wrap(lost()), Undo::Nothing), true),
+        (
+            error(
+                SaveFailure::Statement {
+                    index: 0,
+                    error: lost(),
+                },
+                Undo::RolledBack,
+            ),
+            true,
+        ),
+        (error(SaveFailure::Commit(lost()), Undo::RolledBack), true),
+        (
+            error(
+                SaveFailure::RowsAffected {
+                    index: 0,
+                    rows: Some(0),
+                },
+                Undo::Failed(lost()),
+            ),
+            true,
+        ),
+        (
+            error(
+                SaveFailure::Statement {
+                    index: 0,
+                    error: server(),
+                },
+                Undo::RolledBack,
+            ),
+            false,
+        ),
+        (
+            error(SaveFailure::Commit(server()), Undo::Failed(server())),
+            false,
+        ),
+        (error(SaveFailure::Cancelled, Undo::RolledBack), false),
+    ];
+    for (error, lost) in cases {
+        assert_eq!(error.connection_lost(), lost, "{error:?}");
+    }
+}

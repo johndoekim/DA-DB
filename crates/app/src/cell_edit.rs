@@ -48,7 +48,6 @@ impl EditColumns {
     }
 
     /// `canonical`과 같은 테이블 열인 결과 열들(그 열 포함).
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장(#71 4단계)에서 쓴다"))]
     fn twins(&self, canonical: usize) -> impl Iterator<Item = usize> + '_ {
         self.canonical
             .iter()
@@ -56,6 +55,15 @@ impl EditColumns {
             .filter(move |(_, of)| **of == Some(canonical))
             .map(|(col, _)| col)
     }
+}
+
+/// 저장할 문장들을 한 글로 잇는다: 문장마다 끝에 `;`을 붙여 줄을 바꾼다. 저장 확인 창과 실행 기록에 쓴다.
+pub fn save_script(statements: &[String]) -> String {
+    statements
+        .iter()
+        .map(|sql| format!("{sql};"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 저장하지 않은 변경.
@@ -68,7 +76,6 @@ pub struct EditBuffer {
 }
 
 /// 저장한 뒤 결과에 반영할 것([`ResultRows::with_saved_edits`]).
-#[cfg_attr(not(test), expect(dead_code, reason = "저장(#71 4단계)에서 쓴다"))]
 #[derive(Debug, PartialEq)]
 pub struct SavedEdits {
     /// (받은 행, 결과 열, 새 값). 같은 테이블 열의 칸이 모두 든다. 지운 행은 없다.
@@ -169,7 +176,6 @@ impl EditBuffer {
     /// # Errors
     ///
     /// 문장을 만들지 못하면(키 값이 NULL 등) 그 에러. 받은 행이 없으면 [`EditSqlError::RowWidth`]다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장(#71 4단계)에서 쓴다"))]
     pub fn statements(
         &self,
         target: &EditTarget,
@@ -199,7 +205,6 @@ impl EditBuffer {
     }
 
     /// 저장한 뒤 반영할 것. 같은 테이블 열의 칸은 모두 새 값이다.
-    #[cfg_attr(not(test), expect(dead_code, reason = "저장(#71 4단계)에서 쓴다"))]
     pub fn saved(&self, columns: &EditColumns) -> SavedEdits {
         let cells = self
             .cells

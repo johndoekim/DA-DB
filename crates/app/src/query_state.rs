@@ -21,7 +21,6 @@ pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(�
 pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
 
 /// 셀 편집 저장의 결과(#71). 알림 줄에 보인다. `count`는 저장한 변경 건수다.
-#[cfg_attr(not(test), expect(dead_code, reason = "저장 화면(#71 4단계)에서 쓴다"))]
 pub fn save_text(
     result: &Result<crate::session::SaveOutcome, Box<crate::session::SaveError>>,
     count: usize,
@@ -689,6 +688,37 @@ pub enum RestRows {
 }
 
 impl QueryState {
+    /// 받은 행에서 `removed`행을 지운 뒤의 상태(#71 저장한 삭제). 끝난 결과의 행 수를 줄인다. 받는 중인 결과는
+    /// 저장 전에 닫으므로 그대로 둔다.
+    #[must_use]
+    pub fn rows_removed(self, removed: usize) -> Self {
+        match self {
+            Self::Done { rows } => Self::Done {
+                rows: rows.saturating_sub(removed),
+            },
+            Self::Cancelled { received } => Self::Cancelled {
+                received: received.saturating_sub(removed),
+            },
+            Self::Closed { received } => Self::Closed {
+                received: received.saturating_sub(removed),
+            },
+            Self::IdleClosed { received, how } => Self::IdleClosed {
+                received: received.saturating_sub(removed),
+                how,
+            },
+            Self::Exported {
+                shown,
+                written,
+                file,
+            } => Self::Exported {
+                shown: shown.saturating_sub(removed),
+                written,
+                file,
+            },
+            other => other,
+        }
+    }
+
     /// 지금 실행의 번호. 끝났거나 실행 중이 아니면 `None`이다.
     pub fn active_run(&self) -> Option<RunId> {
         match self {
@@ -1227,7 +1257,6 @@ pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
     (index == count).then_some((line, column))
 }
 
-/// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
 /// 셀 편집(#71): 고칠 대상을 트리 연결로 판별하는 중이다.
 pub const EDIT_CHECKING_TEXT: &str = "고칠 수 있는지 확인하는 중…";
 /// 고정 탭이나 앞 문장의 탭에서 고치려 했다.
@@ -1256,6 +1285,31 @@ pub fn edit_count_text(count: usize) -> String {
     format!("변경 {}건", with_commas(count))
 }
 
+/// 변경을 저장하는 동안 고치거나 다시 실행하려 했다.
+pub const EDIT_SAVING_TEXT: &str = "변경을 저장하는 중이다";
+/// 정렬·거르기 작업 중에 저장하려 했다. 저장 전 행으로 만든 순서가 반영한 뒤에 걸리면 다른 행이 보인다.
+pub const EDIT_SORTING_TEXT: &str = "정렬·거르기가 끝난 뒤 저장한다";
+/// 이 탭이 연결에서 일하는 중(실행, 취소, 내보내기)에 저장하려 했다.
+pub const EDIT_RUN_BUSY_TEXT: &str = "실행이 끝난 뒤 저장한다";
+/// 커밋·롤백이나 커밋 방식 바꾸기의 답을 기다리는 중에 저장하려 했다.
+pub const EDIT_COMMAND_BUSY_TEXT: &str = "커밋·롤백이 끝난 뒤 저장한다";
+/// 저장 확인 창이 떠 있는 사이 변경이 바뀌었다.
+pub const EDIT_CHANGED_TEXT: &str = "변경이 바뀌어 저장하지 않았다. 다시 저장한다";
+/// 저장을 취소하는 중이다.
+pub const EDIT_SAVE_CANCELLING_TEXT: &str = "저장을 취소하는 중…";
+/// 저장하는 동안 연결이 끊겼다. 저장했는지 알 수 없다.
+pub const EDIT_SAVE_LOST_TEXT: &str =
+    "연결이 끊겨 저장했는지 알 수 없다. 다시 연결해 실행하면 DB의 값이 보인다";
+/// 저장한 변경이 든 트랜잭션이 롤백됐다(롤백 단추, 연결 끊김).
+pub const EDIT_SAVED_ROLLED_BACK_TEXT: &str =
+    "저장한 변경이 든 트랜잭션이 롤백됐다. 표의 값이 DB와 다를 수 있다";
+
+/// 변경을 저장하는 중이다.
+pub fn saving_text(count: usize) -> String {
+    format!("변경 {}건을 저장하는 중…", with_commas(count))
+}
+
+/// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".
 pub fn with_commas(n: usize) -> String {
     group_digits(&n.to_string())
 }

@@ -11,6 +11,7 @@
 //!   버리다 실패해도 그 문장의 실패로 남는다.
 //! - 마지막 문장: `Command`, `End`(끝까지 받음), `Closed`·`IdleClosed`(받은 만큼, 남은 행 있음), `Failed`.
 //! - 커밋·롤백 단추: `Finished`.
+//! - 셀 편집 저장(#71): 문장들을 이은 글 하나로 남기고 `Saved`로 정한다. 성공은 저장한 건수를 영향받은 행으로 남긴다.
 //!
 //! 실행되지 않은 문장(앞 문장에서 멈춤, 줄 서 있다 취소된 실행)은 남기지 않는다. 글은 비밀값을 가리고
 //! ([`mask_secrets`]) [`dadb_config::MAX_SQL_BYTES`]까지 자른다. 값을 가린 문장은 실패 문구를 남기지 않는다. 서버
@@ -22,9 +23,10 @@
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult};
 use dadb_core::{CommandOutcome, QueryError, SqlDialect, mask_secrets};
 
+use crate::cell_edit::save_script;
 use crate::live::LiveKey;
-use crate::query_state::query_error_text;
-use crate::session::{EarlierResult, RunId, SessionEvent};
+use crate::query_state::{query_error_text, save_text};
+use crate::session::{EarlierResult, RunId, SaveError, SaveFailure, SaveOutcome, SessionEvent};
 
 /// 실행 하나에서 글을 남기는 문장 수.
 pub const MAX_RECORDED_STATEMENTS: usize = 1_000;
@@ -57,7 +59,7 @@ struct RunState {
     info: RunInfo,
     /// 앞 [`MAX_RECORDED_STATEMENTS`]개 문장의 남길 글.
     statements: Vec<Prepared>,
-    /// 실행의 문장 수.
+    /// 실행의 문장 수. 셀 편집 저장이면 저장하는 변경 건수다(글은 이어 하나로 남긴다).
     count: usize,
     /// 보냈지만 결과가 아직 정해지지 않은 문장.
     current: Option<Pending>,
@@ -163,6 +165,23 @@ impl HistoryRecorder {
         let prepared = vec![Prepared::new(sql, info.dialect)];
         let current = Some(Pending::new(0, now_ms));
         self.push(key, RunState::new(info, prepared, 1, current))
+    }
+
+    /// 셀 편집 저장을 시작한다(#71). `statements`를 이은 글 하나로 남기고, 결과는 `Saved`로 온다. `now_ms`는 보낸
+    /// 시각이다.
+    pub fn start_save(
+        &mut self,
+        key: LiveKey,
+        info: RunInfo,
+        statements: &[String],
+        now_ms: i64,
+    ) -> Vec<HistoryEntry> {
+        let prepared = vec![Prepared::new(&save_script(statements), info.dialect)];
+        let current = Some(Pending::new(0, now_ms));
+        self.push(
+            key,
+            RunState::new(info, prepared, statements.len(), current),
+        )
     }
 
     fn push(&mut self, key: LiveKey, state: RunState) -> Vec<HistoryEntry> {
@@ -287,10 +306,12 @@ impl RunState {
                 }
                 return (None, After::Running);
             }
-            SessionEvent::Queued { .. }
-            | SessionEvent::CommitModeSet { .. }
-            | SessionEvent::Saved { .. } => {
+            SessionEvent::Queued { .. } | SessionEvent::CommitModeSet { .. } => {
                 return (None, After::Running);
+            }
+            SessionEvent::Saved { result, .. } => {
+                let count = self.count;
+                self.finish(|_, text| saved(result, count, text))
             }
             SessionEvent::End { .. } => self.finish(|pending, _| HistoryResult::Rows {
                 rows: pending.rows,
@@ -398,6 +419,33 @@ fn command_result(rows: Option<u64>, outcome: CommandOutcome) -> HistoryResult {
     match outcome {
         CommandOutcome::Done => HistoryResult::Command { rows },
         CommandOutcome::CommitRolledBack => HistoryResult::CommitRolledBack,
+    }
+}
+
+/// 셀 편집 저장의 결과(#71). 성공은 저장한 건수를 영향받은 행으로 남긴다(문장마다 한 행이어야 한다). 실패는 알림
+/// 줄과 같은 문구다. 값을 가린 글이면 서버 문구 대신 에러 코드만 남긴다.
+fn saved(
+    result: &Result<SaveOutcome, Box<SaveError>>,
+    count: usize,
+    text: ErrorText,
+) -> HistoryResult {
+    let Err(error) = result else {
+        return HistoryResult::Command {
+            rows: Some(count as u64),
+        };
+    };
+    match (&error.failure, text) {
+        (SaveFailure::Cancelled, _) => HistoryResult::Cancelled { rows: 0 },
+        (SaveFailure::CommitRolledBack, _) => HistoryResult::CommitRolledBack,
+        (
+            SaveFailure::Wrap(error)
+            | SaveFailure::Statement { error, .. }
+            | SaveFailure::Commit(error),
+            ErrorText::CodesOnly,
+        ) => failure(error, 0, text),
+        _ => HistoryResult::Failed {
+            message: HistoryEntry::clip_error(&save_text(result, count)),
+        },
     }
 }
 

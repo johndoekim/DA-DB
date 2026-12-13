@@ -1,5 +1,5 @@
 //! 셀 편집 2(#71) 3단계: 결과 표에서 고치기. 고칠 대상은 처음 고칠 때 트리 연결로 한 번 판별한다. 고친 값은
-//! 표에 덮어 보이고 받은 행은 그대로다. 저장은 4단계다.
+//! 표에 덮어 보이고 받은 행은 그대로다. 저장은 [`super::edit_save`]에 있다.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,28 +12,28 @@ use gpui_kit::{Action, AnyWindowHandle, AppContext as _, Entity, Focusable as _,
 use super::filter::menu_labels;
 use super::{
     ConnectionStatus, Fixture, add_marked_connection, calls, click, connect_item, connect_with,
-    exists, live_cell, open_main_view, press, render, row_count, run_sql, select_shown,
-    set_catalog, settle, shown, wait_notice, wait_saved,
+    exists, live_cell, open_main_view, press, query_state, render, row_count, run_sql,
+    select_shown, set_catalog, settle, shown, type_and_run, wait_notice, wait_saved, wait_shown,
 };
 use crate::cell_edit::EDITOR_LABEL;
 use crate::fake_driver::{FakeCatalog, FakeState};
 use crate::main_view::MainView;
 use crate::query_state::{
     EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT,
-    EDIT_MULTILINE_TEXT, EDIT_READ_ONLY_TEXT,
+    EDIT_MULTILINE_TEXT, EDIT_READ_ONLY_TEXT, QueryState,
 };
 use crate::result_panel::{RevertCell, SetCellNull};
 
-const ITEMS: &str = "select * from fake_items limit 5";
+pub(super) const ITEMS: &str = "select * from fake_items limit 5";
 /// `fake_items`의 열. 값은 [`crate::fake_result`]가 행 번호로 정한다.
-const ID: usize = 0;
-const NAME_EN: usize = 2;
+pub(super) const ID: usize = 0;
+pub(super) const NAME_EN: usize = 2;
 const MEMO: usize = 15;
 /// 고칠 대상을 판별할 때 부르는 카탈로그 조회.
 const COLUMNS_CALL: &str = "columns:public.fake_items";
 
 /// 가짜 카탈로그에 `fake_items`를 넣고 연결한다.
-fn connect_items(
+pub(super) fn connect_items(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
     let (handle, view, state, fixture) = open_main_view(cx);
@@ -49,7 +49,9 @@ fn connect_items(
 }
 
 /// [`connect_items`]하고 `fake_items` 다섯 행을 받는다.
-fn items(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
+pub(super) fn items(
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
     let (handle, view, state, fixture) = connect_items(cx);
     run_sql(cx, handle, &view, ITEMS);
     (handle, view, state, fixture)
@@ -59,7 +61,12 @@ fn cell_id(row: usize, col: usize) -> String {
     format!("table-cell-{row}:{col}")
 }
 
-fn double_click(cx: &mut TestAppContext, handle: AnyWindowHandle, row: usize, col: usize) {
+pub(super) fn double_click(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    row: usize,
+    col: usize,
+) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.double_click(cell_id(row, col), cx);
@@ -80,7 +87,7 @@ fn click_cell(cx: &mut TestAppContext, handle: AnyWindowHandle, row: usize, col:
 }
 
 /// 보이는 탭에서 `row`행 `col`열 셀을 고르고 표에 포커스를 준다.
-fn select_cell(
+pub(super) fn select_cell(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
@@ -93,7 +100,7 @@ fn select_cell(
 }
 
 /// 포커스가 있는 곳에 동작을 보낸다.
-fn dispatch(cx: &mut TestAppContext, handle: AnyWindowHandle, action: &dyn Action) {
+pub(super) fn dispatch(cx: &mut TestAppContext, handle: AnyWindowHandle, action: &dyn Action) {
     cx.update_window(handle, |_, window, cx| {
         window.dispatch_action(action.boxed_clone(), cx);
         window.render_frame(cx);
@@ -103,12 +110,12 @@ fn dispatch(cx: &mut TestAppContext, handle: AnyWindowHandle, action: &dyn Actio
 }
 
 /// 편집기가 열린 칸(받은 행, 결과 열).
-fn editing(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<(usize, usize)> {
+pub(super) fn editing(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<(usize, usize)> {
     cx.update(|cx| view.read(cx).results(cx).read(cx).editing_cell(cx))
 }
 
 /// 편집기가 열릴 때까지(고칠 대상 판별을 기다린다) 돌리고 그 칸을 돌려준다.
-fn wait_editing(
+pub(super) fn wait_editing(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
@@ -157,21 +164,26 @@ fn type_in_editor(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) 
 }
 
 /// 저장하지 않은 변경 건수.
-fn edit_count(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
+pub(super) fn edit_count(cx: &mut TestAppContext, view: &Entity<MainView>) -> usize {
     cx.update(|cx| view.read(cx).results(cx).read(cx).edit_count(cx))
 }
 
 /// 보이는 `row`행 `col`열이 바뀐 칸으로 보이는지.
-fn cell_edited(cx: &mut TestAppContext, view: &Entity<MainView>, row: usize, col: usize) -> bool {
+pub(super) fn cell_edited(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    row: usize,
+    col: usize,
+) -> bool {
     cx.update(|cx| view.read(cx).results(cx).read(cx).cell_edited(row, col, cx))
 }
 
 /// 보이는 `row`행이 지울 행으로 보이는지.
-fn row_deleted(cx: &mut TestAppContext, view: &Entity<MainView>, row: usize) -> bool {
+pub(super) fn row_deleted(cx: &mut TestAppContext, view: &Entity<MainView>, row: usize) -> bool {
     cx.update(|cx| view.read(cx).results(cx).read(cx).row_deleted(row, cx))
 }
 
-fn selection(cx: &mut TestAppContext, view: &Entity<MainView>) -> TableSelection {
+pub(super) fn selection(cx: &mut TestAppContext, view: &Entity<MainView>) -> TableSelection {
     cx.update(|cx| {
         view.read(cx)
             .results(cx)
@@ -197,7 +209,7 @@ fn table_focused(
 }
 
 /// `row`행 `col`열을 두 번 눌러 편집기를 열고 `text`로 바꾼 뒤 Enter.
-fn edit(
+pub(super) fn edit(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
@@ -452,7 +464,13 @@ fn new_run_drops_edit_target_and_buffer(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = items(cx);
     edit(cx, handle, &view, (0, NAME_EN), "gone");
 
-    run_sql(cx, handle, &view, ITEMS);
+    // 저장하지 않은 변경을 버릴지 묻는다(4단계).
+    type_and_run(cx, handle, &view, ITEMS);
+    wait_shown(cx, handle, "losing-confirm");
+    click(cx, handle, "losing-confirm");
+    settle(cx, |cx| {
+        edit_count(cx, &view) == 0 && matches!(query_state(cx, &view), QueryState::Done { .. })
+    });
 
     assert_eq!(edit_count(cx, &view), 0);
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("user1"));

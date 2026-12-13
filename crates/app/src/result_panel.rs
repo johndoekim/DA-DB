@@ -68,7 +68,7 @@ use crate::value_panel::{
 
 mod edit;
 
-pub use edit::{EditAccess, EditTargetNeeded};
+pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 
 gpui_kit::actions!(
     result_panel,
@@ -125,6 +125,8 @@ gpui_kit::actions!(
         ApplyCellEditUp,
         /// 칸 안 입력란을 적용하고 한 행 아래 셀을 고른다(↓).
         ApplyCellEditDown,
+        /// 저장하지 않은 변경을 저장한다(Ctrl+S). 변경이 없으면 SQL 파일 저장으로 넘긴다.
+        SaveEdits,
     ]
 );
 
@@ -1346,6 +1348,10 @@ const FILTER_KEY: &str = "cmd-f";
 const EXTEND_FIRST_KEY: &str = "cmd-shift-up";
 #[cfg(target_os = "macos")]
 const EXTEND_LAST_KEY: &str = "cmd-shift-down";
+#[cfg(target_os = "macos")]
+const SAVE_KEY: &str = "cmd-s";
+#[cfg(not(target_os = "macos"))]
+const SAVE_KEY: &str = "ctrl-s";
 #[cfg(not(target_os = "macos"))]
 const RUN_KEY: &str = "ctrl-enter";
 #[cfg(not(target_os = "macos"))]
@@ -1382,8 +1388,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
         KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
-        // 칸 안 입력란은 Esc·위·아래를 자기 동작(되돌리기 없음, 한 줄이라 움직이지 않음)으로 쓴다. 같은 깊이의 묶음은
-        // 나중에 묶은 것이 먼저라 입력란보다 먼저 받는다.
+        // 결과 표에 포커스가 있으면 Ctrl+S가 변경 저장이다. 변경이 없으면 화면의 SQL 파일 저장으로 넘긴다.
+        KeyBinding::new(SAVE_KEY, SaveEdits, Some(KEY_CONTEXT)),
+        // 칸 안 입력란의 Esc는 입력란이 받아 넘기고, 위·아래는 한 줄 입력란이 처리하지 않아 표가 받는다. 여기서 먼저
+        // 받아 Esc는 취소, 위·아래는 적용한 뒤 옮긴다(적용하지 못하면 옮기지 않는다). 같은 깊이의 묶음은 나중에 묶은
+        // 것이 먼저라 입력란보다 먼저 받는다.
         KeyBinding::new("escape", CancelCellEdit, Some(edit::EDITOR_KEYS)),
         KeyBinding::new("up", ApplyCellEditUp, Some(edit::EDITOR_KEYS)),
         KeyBinding::new("down", ApplyCellEditDown, Some(edit::EDITOR_KEYS)),
@@ -1397,6 +1406,8 @@ impl EventEmitter<ServerSortRequested> for ResultPanel {}
 impl EventEmitter<RerunExportRequested> for ResultPanel {}
 
 impl EventEmitter<EditTargetNeeded> for ResultPanel {}
+
+impl EventEmitter<EditSaveRequested> for ResultPanel {}
 
 /// 서버에서 정렬해 받은 결과의 탭 안내(#82).
 fn server_sorted_text(column: &str, direction: SortDirection) -> String {
@@ -2488,6 +2499,7 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+        self.edit_session_dropped(cx);
         self.stop_export_if_ended(cx);
     }
 
@@ -3499,6 +3511,7 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         .on_action(cx.listener(|this, _: &ApplyCellEditDown, window, cx| {
             this.apply_and_step(true, window, cx);
         }))
+        .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_key(window, cx)))
 }
 
 impl Render for ResultPanel {
