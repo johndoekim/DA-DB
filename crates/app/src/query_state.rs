@@ -1265,6 +1265,10 @@ pub const EDIT_LAST_RESULT_TEXT: &str = "마지막 문장의 결과만 고칠 �
 pub const EDIT_NOT_TABLE_COLUMN_TEXT: &str = "테이블 열이 아니라 고칠 수 없다";
 /// 줄바꿈이 든 값은 한 줄 입력란에서 고치지 않는다.
 pub const EDIT_MULTILINE_TEXT: &str = "여러 줄 값은 값 패널에서 고친다";
+/// 긴 값([`crate::cell_edit::CELL_EDITOR_MAX_BYTES`] 넘음)은 한 줄 입력란에서 고치지 않는다.
+pub const EDIT_LONG_TEXT: &str = "긴 값(4 KiB 넘음)은 값 패널에서 고친다";
+/// 값 패널에서 적용하지 않은 글이 있는데 다른 셀을 골랐거나 셀 값이 바뀌었다.
+pub const EDIT_PANEL_DROPPED_TEXT: &str = "값 패널에서 적용하지 않은 글을 버렸다";
 /// 지울 표시를 한 행의 칸을 고치려 했다.
 pub const EDIT_DELETED_ROW_TEXT: &str = "지울 행이다. 지우기를 취소한 뒤 고친다";
 /// 변경 건수 한도([`crate::cell_edit::SAVE_LIMIT`])에 닿았다.

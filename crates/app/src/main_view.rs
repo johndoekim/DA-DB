@@ -3629,6 +3629,7 @@ mod tests {
 
     mod commit;
     mod edit;
+    mod edit_panel;
     mod edit_save;
     mod export;
     mod file;

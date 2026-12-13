@@ -92,6 +92,37 @@ fn same_value_drops_the_edit_and_revert_undoes() {
     assert_eq!(buffer.count(), 0);
 }
 
+/// 바꿀 때마다 바꾼 횟수가 늘고, 비워도 줄지 않는다(값 패널이 같은 횟수를 다른 내용으로 보지 않는다).
+#[test]
+fn revision_grows_with_every_change() {
+    let (_, columns, _) = result(2);
+    let mut buffer = EditBuffer::default();
+    let mut seen = vec![buffer.revision()];
+    let mut changed = |buffer: &EditBuffer| {
+        assert!(!seen.contains(&buffer.revision()), "{seen:?}");
+        seen.push(buffer.revision());
+    };
+
+    buffer.set((0, 1), Value::Int(5), &Value::Int(10), &columns);
+    changed(&buffer);
+    // 원래 값으로 돌려 변경이 빠져도 바뀐 것이다.
+    buffer.set((0, 1), Value::Int(10), &Value::Int(10), &columns);
+    changed(&buffer);
+    buffer.mark_deleted([1]);
+    changed(&buffer);
+    buffer.unmark_deleted([1]);
+    changed(&buffer);
+    buffer.set((1, 1), Value::Int(3), &Value::Int(20), &columns);
+    buffer.revert_cell(1, 1, &columns);
+    changed(&buffer);
+    buffer.clear();
+    changed(&buffer);
+    // 식 열은 고치지 못해 바뀌지 않는다.
+    let before = buffer.revision();
+    buffer.set((0, 3), Value::Int(7), &Value::Int(11), &columns);
+    assert_eq!(buffer.revision(), before);
+}
+
 /// 지울 행은 `DELETE`만 낸다. 표시를 풀면 그 행의 바꾼 칸이 되살아난다.
 #[test]
 fn deleted_rows_keep_their_edits_until_unmarked() {

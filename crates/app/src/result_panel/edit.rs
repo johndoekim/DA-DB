@@ -9,6 +9,9 @@
 //! 저장은 `저장` 단추나 Ctrl+S로 [`EditSaveRequested`]를 내면 화면이 확인 창을 띄우고 세션에 보낸다
 //! ([`ResultPanel::begin_save`]). 답([`ResultPanel::save_finished`])이 성공이면 받은 행에 반영한다. 저장하는 동안은
 //! 고치지 못한다.
+//!
+//! 값 패널도 지금 결과의 고를 수 있는 셀을 고친다. 패널의 `적용`은 칸 안 입력란과 같은 길(값 읽기, [`set_in`])로
+//! 변경 목록에 넣는다([`ResultPanel::apply_panel`]).
 
 use std::sync::Arc;
 
@@ -27,18 +30,21 @@ use gpui_kit::{
 };
 
 use super::{
-    EditCell, MarkRowsDeleted, ResultPanel, ResultTableDelegate, RevertCell, SetCellNull, ShownTab,
+    EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate, RevertCell,
+    SetCellNull, ShownTab,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
-use crate::cell_edit::{EDITOR_LABEL, EditBuffer, EditColumns, SavedEdits};
+use crate::cell_edit::{CELL_EDITOR_MAX_BYTES, EDITOR_LABEL, EditBuffer, EditColumns, SavedEdits};
 use crate::query_state::{
     EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_LAST_RESULT_TEXT,
-    EDIT_LIMIT_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_SAVE_CANCELLING_TEXT,
-    EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT,
-    edit_count_text, edit_target_failed_text, query_error_text, save_text, saving_text,
+    EDIT_LIMIT_TEXT, EDIT_LONG_TEXT, EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT,
+    EDIT_PANEL_DROPPED_TEXT, EDIT_SAVE_CANCELLING_TEXT, EDIT_SAVE_LOST_TEXT,
+    EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, EDIT_SORTING_TEXT, edit_count_text,
+    edit_target_failed_text, query_error_text, save_text, saving_text,
 };
 use crate::session::{RunId, SaveError, SaveOutcome, SessionHandle};
+use crate::value_panel::{CellEditing, ValuePanel};
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
 pub(super) const EDITOR_CONTEXT: &str = "CellEditor";
@@ -79,6 +85,8 @@ pub(super) enum EditIntent {
     Null((usize, usize)),
     /// 받은 행들에 지울 표시를 한다. 모두 이미 표시했으면 푼다.
     Delete(Vec<usize>),
+    /// 판별만 한다(값 패널의 `고치기`). 판별되면 패널이 고칠 수 있게 된다.
+    Check,
 }
 
 /// 지금 결과를 고칠 수 있는지.
@@ -245,6 +253,56 @@ impl ResultTableDelegate {
             && self
                 .cell_key(row, col)
                 .is_some_and(|(row, col)| self.edit.edited(row, col).is_some())
+    }
+
+    /// 값 패널: 받은 `row`행 결과 `col`열의 고친 값. 셀 하나라 복사한다.
+    pub(super) fn edited_value(&self, row: usize, col: usize) -> Option<Value> {
+        self.edit.edited(row, col).cloned()
+    }
+
+    /// 레코드 보기: 받은 `row`행의 고친 칸들(결과 열, 값).
+    pub(super) fn edited_row(&self, row: usize) -> Vec<(usize, Value)> {
+        if self.edit.buffer.is_empty() {
+            return Vec::new();
+        }
+        (0..self.rows.columns().len())
+            .filter_map(|col| Some((col, self.edit.edited(row, col)?.clone())))
+            .collect()
+    }
+
+    /// 변경 목록을 바꾼 횟수. 값 패널이 다시 보일지 정한다.
+    pub(super) fn edit_revision(&self) -> u64 {
+        self.edit.buffer.revision()
+    }
+
+    /// 값 패널이 받은 `row`행 결과 `col`열을 고칠 수 있는지. `live`는 이 표가 보이는 지금 결과인지다.
+    pub(super) fn cell_editing(&self, live: bool, (row, col): (usize, usize)) -> CellEditing {
+        let edit = &self.edit;
+        if !live || edit.saving.is_some() {
+            return CellEditing::ReadOnly;
+        }
+        match &edit.target {
+            TargetState::Ready { columns, .. }
+                if columns.canonical(col).is_some() && !edit.buffer.is_deleted(row) =>
+            {
+                CellEditing::Editable
+            }
+            // 판별하는 동안에도 `고치기`를 둔다(다시 눌러도 같은 판별을 기다린다).
+            TargetState::Unknown | TargetState::Asking(_) | TargetState::Loading { .. }
+                if self
+                    .rows
+                    .columns()
+                    .get(col)
+                    .is_some_and(|column| column.origin.is_some()) =>
+            {
+                CellEditing::CanAsk
+            }
+            TargetState::Unknown
+            | TargetState::Asking(_)
+            | TargetState::Loading { .. }
+            | TargetState::Ready { .. }
+            | TargetState::NotEditable(_) => CellEditing::ReadOnly,
+        }
     }
 
     /// 보이는 `row`행이 지울 행인지.
@@ -647,7 +705,67 @@ impl ResultPanel {
                 }
             }
             EditIntent::Delete(rows) => self.mark_rows(&rows, window, cx),
+            EditIntent::Check => {}
         }
+    }
+
+    /// 값 패널의 `고치기`: 고른 셀의 고칠 대상을 판별한다.
+    pub(super) fn panel_begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_cell(cx).is_some() {
+            self.begin_edit(EditIntent::Check, window, cx);
+        }
+    }
+
+    /// 값 패널에서 적용하지 않은 글을 그 셀 값으로 적용한다(패널의 `적용`, 저장 전). 적용할 글이 없으면 `true`.
+    /// 읽지 못하면 까닭을 알리고 `false`(글은 패널에 남는다). 같은 칸에 열린 입력란은 닫고, 다른 칸의 입력란은
+    /// 먼저 적용한다.
+    pub(super) fn apply_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = self.value_panel.clone() else {
+            return true;
+        };
+        if !panel.read(cx).is_dirty() {
+            return true;
+        }
+        if let Some(text) = panel.read(cx).unapplied(cx) {
+            let generation = self.live.read(cx).delegate().rows_generation;
+            let cell = match self.panel_cell {
+                Some(PanelKey {
+                    table,
+                    generation: shown,
+                    target: PanelTarget::Cell { row, col },
+                    editing: CellEditing::Editable,
+                    ..
+                }) if table == self.live.entity_id() && shown == generation => (row, col),
+                // 고칠 수 있는 셀이 바뀌면 패널이 글을 버리므로 여기 오지 않는다.
+                _ => {
+                    panel.update(cx, ValuePanel::revert);
+                    self.set_notice(EDIT_PANEL_DROPPED_TEXT, cx);
+                    return true;
+                }
+            };
+            if self.refuse_while_saving(cx) || !self.close_editor_on(cell, window, cx) {
+                return false;
+            }
+            let refused = self.live.update(cx, |table, cx| {
+                let refused = read_into(table.delegate_mut(), cell, &text);
+                cx.notify();
+                refused
+            });
+            if let Some(text) = refused {
+                self.set_notice(text, cx);
+                return false;
+            }
+        }
+        panel.update(cx, ValuePanel::applied);
+        cx.notify();
+        true
+    }
+
+    /// 값 패널에 적용하지 않은 글이 있는지.
+    fn panel_dirty(&self, cx: &App) -> bool {
+        self.value_panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).is_dirty())
     }
 
     /// `cell`에 편집기가 열려 있으면 닫는다. 다른 칸에 열려 있으면 적용한다. 적용하지 못하면 `false`.
@@ -996,17 +1114,23 @@ impl ResultPanel {
         if editing && !self.apply_editor(AfterClose::FocusTable, window, cx) {
             return;
         }
+        if !self.apply_panel(window, cx) {
+            return;
+        }
         if self.edit_count(cx) > 0 {
             cx.emit(EditSaveRequested);
         }
     }
 
-    /// Ctrl+S. 지금 결과에 저장할 변경(또는 열린 입력란)이 있으면 저장을 요청하고, 없으면 SQL 파일 저장으로
-    /// 넘긴다.
+    /// Ctrl+S. 지금 결과에 저장할 변경(또는 열린 입력란, 값 패널의 적용하지 않은 글)이 있으면 저장을 요청하고,
+    /// 없으면 SQL 파일 저장으로 넘긴다.
     pub(super) fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.shown == ShownTab::Live && {
             let edit = &self.live.read(cx).delegate().edit;
-            !edit.buffer.is_empty() || edit.editor.is_some() || edit.saving.is_some()
+            !edit.buffer.is_empty()
+                || edit.editor.is_some()
+                || edit.saving.is_some()
+                || self.panel_dirty(cx)
         };
         if !pending {
             cx.propagate();
@@ -1131,7 +1255,8 @@ impl ResultPanel {
     pub fn discard_edits(&mut self, cx: &mut Context<Self>) {
         let saving = self.live.update(cx, |table, cx| {
             let edit = &mut table.delegate_mut().edit;
-            edit.buffer = EditBuffer::default();
+            // 비워도 바꾼 횟수는 이어 간다(값 패널이 다시 보인다).
+            edit.buffer.clear();
             edit.editor = None;
             cx.notify();
             edit.saving.take()
@@ -1238,6 +1363,9 @@ fn editor_text(
     if text.contains(['\n', '\r']) {
         return Err(EDIT_MULTILINE_TEXT);
     }
+    if text.len() > CELL_EDITOR_MAX_BYTES {
+        return Err(EDIT_LONG_TEXT);
+    }
     Ok((
         text,
         edit_kind(original, column_kind),
@@ -1267,6 +1395,28 @@ fn set_in(
     let original = delegate.rows.cell(row, col)?;
     edit.buffer.set((row, col), value, original, columns);
     None
+}
+
+/// 값 패널의 글 `text`를 `cell`의 열 종류로 읽어 바꾼다. 읽지 못하거나 고칠 수 없으면 그 까닭.
+fn read_into(
+    delegate: &mut ResultTableDelegate,
+    (row, col): (usize, usize),
+    text: &str,
+) -> Option<SharedString> {
+    let TargetState::Ready { dialect, .. } = &delegate.edit.target else {
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+    };
+    let dialect = *dialect;
+    let column = delegate
+        .rows
+        .columns()
+        .get(col)
+        .map_or(ColumnKind::Other, |info| info.kind);
+    let kind = edit_kind(delegate.rows.cell(row, col)?, column);
+    match edit_value(text, kind, dialect) {
+        Ok(value) => set_in(delegate, (row, col), value),
+        Err(error) => Some(error.to_string().into()),
+    }
 }
 
 /// 바뀐 칸과 지울 행을 칠할 색.

@@ -14,6 +14,9 @@ use dadb_core::{
 
 /// 한 번에 저장할 수 있는 변경 건수(문장 수). 범위 전체를 지울 표시하면 10만 개 `DELETE`가 될 수 있다.
 pub const SAVE_LIMIT: usize = 1_000;
+/// 칸 안 입력란에서 고치는 값 글의 최대 크기(바이트). 넘으면 값 패널에서 고친다. 한 줄 입력란은 글 전체의 모양을
+/// 한 번에 만든다.
+pub const CELL_EDITOR_MAX_BYTES: usize = 4 << 10;
 
 /// 칸 안 입력란의 접근성 이름.
 pub const EDITOR_LABEL: &str = "셀 값 편집";
@@ -73,6 +76,8 @@ pub struct EditBuffer {
     cells: BTreeMap<usize, BTreeMap<usize, Value>>,
     /// 지울 받은 행.
     deleted: BTreeSet<usize>,
+    /// 바꾼 횟수. 바꿀 때마다 늘고 비워도 줄지 않는다. 값 패널이 보이는 값을 다시 만들지 정한다.
+    revision: u64,
 }
 
 /// 저장한 뒤 결과에 반영할 것([`ResultRows::with_saved_edits`]).
@@ -119,6 +124,11 @@ impl EditBuffer {
         self.deleted.contains(&row)
     }
 
+    /// 바꾼 횟수. 칸을 바꾸거나 되돌리거나, 지울 표시를 하거나 풀거나, 비울 때마다 는다.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// `row`행 `col`칸을 `value`로 바꾼다. 원래 값과 같으면(`==`) 변경에서 뺀다. 고칠 수 없는 열이면 `false`.
     pub fn set(
         &mut self,
@@ -130,6 +140,7 @@ impl EditBuffer {
         let Some(col) = columns.canonical(col) else {
             return false;
         };
+        self.revision += 1;
         if value == *original {
             self.revert_canonical(row, col);
         } else {
@@ -141,6 +152,7 @@ impl EditBuffer {
     /// `row`행 `col`칸의 변경을 되돌린다.
     pub fn revert_cell(&mut self, row: usize, col: usize, columns: &EditColumns) {
         if let Some(col) = columns.canonical(col) {
+            self.revision += 1;
             self.revert_canonical(row, col);
         }
     }
@@ -156,17 +168,20 @@ impl EditBuffer {
 
     /// 행들에 지울 표시를 한다. 바꾼 칸은 남는다(표시를 풀면 되살아난다).
     pub fn mark_deleted(&mut self, rows: impl IntoIterator<Item = usize>) {
+        self.revision += 1;
         self.deleted.extend(rows);
     }
 
     /// 행들의 지울 표시를 푼다.
     pub fn unmark_deleted(&mut self, rows: impl IntoIterator<Item = usize>) {
+        self.revision += 1;
         for row in rows {
             self.deleted.remove(&row);
         }
     }
 
     pub fn clear(&mut self) {
+        self.revision += 1;
         self.cells.clear();
         self.deleted.clear();
     }

@@ -4,22 +4,28 @@
 //! 표의 셀은 열 너비만큼만 글자를 만든다(CLAUDE.md 5절). `값` 탭은 고른 셀 하나만 [`ValueView`]로 바꾸고, 그 일은
 //! 백그라운드에서 한다. 큰 값은 [`VIEW_LIMITS`]까지만 보인다. `행` 탭은 보이는 줄의 값만 한 줄 글자로 만든다.
 //! 열림 상태는 창 전체에 하나이고 저장하지 않는다([`ValuePanelState`]).
+//!
+//! 셀 편집 2(#71): 결과 패널이 고칠 수 있다고 한 셀([`CellEditing::Editable`])은 에디터에서 고친다. 보이는 글이 값
+//! 전체이고 그 글로 값을 다시 읽을 수 있을 때만이다(잘린 값, 16진 바이트, 정리한 글자 값은 아니다). `적용`을 누르면
+//! [`PanelEvent::Apply`]를 내고, 결과 패널이 칸 편집과 같은 변경 목록에 넣는다.
 
 use std::ops::Range;
 
 use dadb_core::{
-    ResultRows, ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, cut_long_line,
+    ResultRows, ShownValue, VIEW_LIMITS, Value, ValueSize, ValueView, ViewFormat, cut_long_line,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Global, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
@@ -89,6 +95,18 @@ pub struct CellSource {
     pub rows: ResultRows,
     pub row: usize,
     pub col: usize,
+    /// 저장하지 않은 고친 값(#71). 있으면 받은 값 대신 보인다.
+    pub edited: Option<Value>,
+    pub editing: CellEditing,
+}
+
+/// `값` 탭의 셀을 고칠 수 있는지(#71). 결과 패널이 정한다(지금 결과인지, 고칠 대상, 저장 중, 지울 행).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellEditing {
+    ReadOnly,
+    Editable,
+    /// 고칠 대상을 아직 모른다. `고치기`를 누르면 판별한다([`PanelEvent::BeginEdit`]).
+    CanAsk,
 }
 
 /// 레코드 보기에 보일 행. 행은 묶음을 `Arc`로 나눠 가진 것이라 값을 복사하지 않는다.
@@ -102,6 +120,8 @@ pub struct RecordSource {
     pub cols: Vec<usize>,
     /// 고른 셀의 보이는 열. 행을 골랐으면 `None`.
     pub current: Option<usize>,
+    /// 저장하지 않은 고친 칸(결과 열, 값). 받은 값 대신 보인다.
+    pub edited: Vec<(usize, Value)>,
 }
 
 /// 패널이 결과 패널에 바라는 일. 표의 선택은 결과 패널이 바꾼다.
@@ -111,6 +131,10 @@ pub enum PanelEvent {
     PickColumn(usize),
     /// 앞이나 뒤 행으로 옮긴다.
     MoveRow(RowStep),
+    /// `고치기`: 보이는 셀의 고칠 대상을 판별한다.
+    BeginEdit,
+    /// `적용`: 에디터의 글을 보이는 셀의 값으로 적용한다. 결과 패널이 [`ValuePanel::unapplied`]로 글을 읽는다.
+    Apply,
 }
 
 /// 옮길 방향.
@@ -134,6 +158,33 @@ struct ShownCell {
     /// 열 이름 · DB 타입 · 크기.
     header: SharedString,
     view: ValueView,
+    /// JSON 값이다. 정리한 글로 고쳐도 같은 JSON이다.
+    json: bool,
+}
+
+/// 값 글자를 보이는 에디터와, 사용자가 글을 바꾼 것을 받는 구독.
+struct PanelEditor {
+    state: Entity<EditorState>,
+    _events: Subscription,
+}
+
+/// 에디터 글이 무엇인지(#71).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorText {
+    /// 보이는 값의 글로 바꾸는 작업을 기다린다. 그동안은 고치지 못한다.
+    Filling,
+    /// 보이는 값의 글이다.
+    Shown,
+    /// 사용자가 바꿨고 아직 적용하지 않았다.
+    Changed,
+}
+
+/// 에디터 글을 넣은 뒤 할 일(#71).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFill {
+    Nothing,
+    /// `고치기`를 눌렀다. 고칠 수 있게 되면 에디터에 포커스를 준다.
+    FocusEditor,
 }
 
 /// 값 패널. 결과 패널(SQL 탭)마다 하나이고, 처음 열 때 만든다.
@@ -143,7 +194,7 @@ pub struct ValuePanel {
     /// 값 글자를 보이는 에디터. 읽기 전용으로 그려 고르기·복사·찾기만 된다. 보일 글자가 있을 때만 두고, 없으면
     /// 버린다. 에디터는 마지막으로 그린 줄의 글자 모양을 들고 있어, 글을 비워도 그리지 않으면 큰 값의 메모리가
     /// 남는다(#66 최종 검토).
-    editor: Option<Entity<EditorState>>,
+    editor: Option<PanelEditor>,
     /// 보이는 셀. 없으면 안내를 보인다.
     shown: Option<ShownCell>,
     /// 새로 고른 셀의 값을 만드는 중이다. 앞 값이 없으면 그동안 안내 대신 빈 칸을 보인다.
@@ -157,6 +208,10 @@ pub struct ValuePanel {
     fill: Option<Task<()>>,
     /// 에디터가 줄을 바꾸고 있다.
     wrapped: bool,
+    /// 보이는 셀을 고칠 수 있는지(결과 패널이 정한 것). 새 셀의 값을 만드는 동안은 읽기 전용이다.
+    editing: CellEditing,
+    text: EditorText,
+    after_fill: AfterFill,
     /// `행` 탭에 보이는 행. 없으면 안내를 보인다.
     record: Option<RecordSource>,
     record_scroll: UniformListScrollHandle,
@@ -185,6 +240,9 @@ impl ValuePanel {
             job: None,
             fill: None,
             wrapped: true,
+            editing: CellEditing::ReadOnly,
+            text: EditorText::Filling,
+            after_fill: AfterFill::Nothing,
             record: None,
             record_scroll: UniformListScrollHandle::new(),
             zone: pc_time_zone(),
@@ -196,9 +254,19 @@ impl ValuePanel {
         }
     }
 
-    /// 셀 하나를 `값` 탭에 보인다. 값 글자는 백그라운드에서 만들고, 그동안은 앞 값을 그대로 둔다.
+    /// 셀 하나를 `값` 탭에 보인다. 값 글자는 백그라운드에서 만들고, 그동안은 앞 값을 읽기 전용으로 둔다. 적용하지
+    /// 않은 글은 버린다.
     pub fn show(&mut self, source: CellSource, cx: &mut Context<Self>) {
         self.record = None;
+        self.text = EditorText::Filling;
+        if self.editing != CellEditing::ReadOnly {
+            self.editing = CellEditing::ReadOnly;
+            cx.notify();
+        }
+        let editing = source.editing;
+        if editing != CellEditing::Editable {
+            self.after_fill = AfterFill::Nothing;
+        }
         let Some(info) = source.rows.columns().get(source.col) else {
             self.clear(cx);
             return;
@@ -209,10 +277,19 @@ impl ValuePanel {
             cx.notify();
         }
         let work = cx.background_spawn(async move {
-            let CellSource { rows, row, col } = source;
+            let CellSource {
+                rows,
+                row,
+                col,
+                edited,
+                ..
+            } = source;
             let db_type = rows.columns().get(col).map_or("", |info| &*info.db_type);
-            rows.cell(row, col)
-                .map(|value| ValueView::of(value, db_type, &pc_time_zone(), VIEW_LIMITS))
+            let value = edited.as_ref().or_else(|| rows.cell(row, col))?;
+            Some((
+                ValueView::of(value, db_type, &pc_time_zone(), VIEW_LIMITS),
+                matches!(value, Value::Json(_)),
+            ))
         });
         #[cfg(test)]
         let gate = self.held.as_mut().map(|held| {
@@ -226,11 +303,12 @@ impl ValuePanel {
             if let Some(gate) = gate {
                 let _ = gate.await;
             }
-            let shown = view.map(|view| ShownCell {
+            let shown = view.map(|(view, json)| ShownCell {
                 header: header_text(&name, &db_type, &view).into(),
                 view,
+                json,
             });
-            let _ = panel.update(cx, |panel, cx| panel.set_shown(shown, cx));
+            let _ = panel.update(cx, |panel, cx| panel.set_shown(shown, editing, cx));
         }));
     }
 
@@ -256,13 +334,20 @@ impl ValuePanel {
     fn clear_value(&mut self, cx: &mut Context<Self>) {
         self.job = None;
         self.pending = false;
+        self.text = EditorText::Filling;
         if self.shown.is_some() || self.editor.is_some() {
-            self.set_shown(None, cx);
+            self.set_shown(None, CellEditing::ReadOnly, cx);
         }
     }
 
-    fn set_shown(&mut self, shown: Option<ShownCell>, cx: &mut Context<Self>) {
+    fn set_shown(
+        &mut self,
+        shown: Option<ShownCell>,
+        editing: CellEditing,
+        cx: &mut Context<Self>,
+    ) {
         self.shown = shown;
+        self.editing = editing;
         self.pending = false;
         self.refill(cx);
         cx.notify();
@@ -276,9 +361,11 @@ impl ValuePanel {
         }
     }
 
-    /// 에디터 글을 보이는 값의 글자(고른 형식, 긴 줄은 앞부분)로 바꾼다. 보일 글자가 없으면 에디터를 버린다.
-    /// 에디터는 창이 있어야 만들고 글을 바꾸므로 지금 일이 끝난 뒤 창에서 한다.
+    /// 에디터 글을 보이는 값의 글자(고른 형식, 긴 줄은 앞부분)로 바꾼다. 보일 글자가 없으면 에디터를 버린다(고칠
+    /// 수 있는 NULL·빈 글자는 빈 에디터를 둔다). 에디터는 창이 있어야 만들고 글을 바꾸므로 지금 일이 끝난 뒤 창에서
+    /// 한다.
     fn refill(&mut self, cx: &mut Context<Self>) {
+        self.text = EditorText::Filling;
         let window = self.window;
         self.fill = Some(cx.spawn(async move |panel, cx| {
             let _ = cx.update_window(window, |_, window, cx| {
@@ -288,21 +375,34 @@ impl ValuePanel {
     }
 
     fn fill_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blank = self.editing == CellEditing::Editable
+            && matches!(
+                self.shown.as_ref().map(|shown| &shown.view),
+                Some(ValueView::Null | ValueView::Empty(ValueSize::Chars(_)))
+            );
         // 필드를 따로 빌려, 값 글자를 복사하지 않고 에디터에 넣는다.
-        let Some(value) = shown_value(self.shown.as_ref()) else {
-            self.line_cut = false;
-            if self.editor.take().is_some() {
-                cx.notify();
+        let (text, wrap) = match shown_value(self.shown.as_ref()) {
+            Some(value) => {
+                let full = layout_text(self.layout, value);
+                let text = cut_long_line(full, VIEW_LIMITS.line_bytes);
+                self.line_cut = text.len() < full.len();
+                (text, wraps(value.format, text))
             }
-            return;
+            None if blank => {
+                self.line_cut = false;
+                ("", true)
+            }
+            None => {
+                self.line_cut = false;
+                if self.editor.take().is_some() {
+                    cx.notify();
+                }
+                return;
+            }
         };
-        let full = layout_text(self.layout, value);
-        let text = cut_long_line(full, VIEW_LIMITS.line_bytes);
-        let wrap = wraps(value.format, text);
-        self.line_cut = text.len() < full.len();
         // 새 에디터는 줄을 바꾼다.
         let (editor, was) = if let Some(editor) = &self.editor {
-            (editor.clone(), self.wrapped)
+            (editor.state.clone(), self.wrapped)
         } else {
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -310,7 +410,17 @@ impl ValuePanel {
                     .soft_wrap(true)
                     .searchable(true)
             });
-            self.editor = Some(editor.clone());
+            // 글을 넣는 것(`set_value`)은 바뀜을 내지 않는다. 사용자가 고친 것만 온다.
+            let events = cx.subscribe(&editor, |panel, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && panel.text == EditorText::Shown {
+                    panel.text = EditorText::Changed;
+                    cx.notify();
+                }
+            });
+            self.editor = Some(PanelEditor {
+                state: editor.clone(),
+                _events: events,
+            });
             (editor, true)
         };
         // 큰 글을 줄 바꿈한 채로 넣지 않도록, 끌 때는 글을 넣기 전에 끄고 켤 때는 글을 넣은 뒤에 켠다.
@@ -324,7 +434,59 @@ impl ValuePanel {
             }
         });
         self.wrapped = wrap;
+        self.text = EditorText::Shown;
+        // `고치기`를 누른 단추는 고칠 수 있게 되면 사라진다. 포커스를 에디터로 옮겨 바로 쓰게 한다.
+        if self.after_fill == AfterFill::FocusEditor && self.editable() {
+            self.after_fill = AfterFill::Nothing;
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
         cx.notify();
+    }
+
+    /// 에디터에서 고칠 수 있는지: 결과 패널이 고칠 수 있다고 했고, 에디터 글이 값 전체이며 그 글로 값을 다시 읽을
+    /// 수 있다.
+    fn editable(&self) -> bool {
+        self.editing == CellEditing::Editable
+            && self.text != EditorText::Filling
+            && self.editor.is_some()
+            && self.edit_refusal().is_none()
+    }
+
+    /// 보이는 값을 패널에서 고치지 않는 까닭. 고칠 수 있으면(또는 보이는 값이 없으면) `None`.
+    fn edit_refusal(&self) -> Option<&'static str> {
+        edit_refusal(self.shown.as_ref()?, self.layout, self.line_cut)
+    }
+
+    /// 적용하지 않은 글이 있는지.
+    pub fn is_dirty(&self) -> bool {
+        self.text == EditorText::Changed
+    }
+
+    /// 적용할 글: 사용자가 바꿨고 넣은 글과 다르다. 고칠 수 없거나 바꾸지 않았으면 `None`.
+    pub fn unapplied(&self, cx: &App) -> Option<SharedString> {
+        if !self.is_dirty() || !self.editable() {
+            return None;
+        }
+        let text = self.editor.as_ref()?.state.read(cx).value();
+        let original =
+            shown_value(self.shown.as_ref()).map_or("", |value| layout_text(self.layout, value));
+        (text.as_ref() != original).then_some(text)
+    }
+
+    /// 글을 적용했다(또는 적용할 것이 없었다). 결과 패널이 고친 값으로 다시 보인다.
+    pub fn applied(&mut self, cx: &mut Context<Self>) {
+        if self.is_dirty() {
+            self.text = EditorText::Shown;
+            cx.notify();
+        }
+    }
+
+    /// 적용하지 않은 글을 버리고 보이는 값의 글로 되돌린다(`되돌리기`).
+    pub fn revert(&mut self, cx: &mut Context<Self>) {
+        if self.is_dirty() {
+            self.refill(cx);
+            cx.notify();
+        }
     }
 
     fn shown_value(&self) -> Option<&ShownValue> {
@@ -336,12 +498,12 @@ impl ValuePanel {
     pub fn text(&self, cx: &App) -> Option<String> {
         self.editor
             .as_ref()
-            .map(|editor| editor.read(cx).value().to_string())
+            .map(|editor| editor.state.read(cx).value().to_string())
     }
 
     #[cfg(test)]
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
-        self.editor.as_ref()
+        self.editor.as_ref().map(|editor| &editor.state)
     }
 
     /// `render`를 부른 횟수.
@@ -371,6 +533,23 @@ fn shown_value(shown: Option<&ShownCell>) -> Option<&ShownValue> {
     match shown.map(|shown| &shown.view) {
         Some(ValueView::Shown(value)) => Some(value),
         Some(ValueView::Null | ValueView::Empty(_)) | None => None,
+    }
+}
+
+/// 보이는 값을 패널에서 고치지 않는 까닭: 에디터 글이 값 전체가 아니거나 그 글로 값을 다시 읽을 수 없다.
+/// `line_cut`이면 긴 줄의 앞부분만 넣었다.
+fn edit_refusal(shown: &ShownCell, layout: Layout, line_cut: bool) -> Option<&'static str> {
+    match &shown.view {
+        ValueView::Empty(ValueSize::Bytes(_)) => Some(EDIT_BYTES_TEXT),
+        ValueView::Shown(value) if value.format == ViewFormat::Hex => Some(EDIT_BYTES_TEXT),
+        ValueView::Shown(value) if value.truncated || line_cut => Some(EDIT_CUT_TEXT),
+        // 정리한 글자 값(JSON·XML처럼 보이는 글)을 고치면 정리한 글이 저장된다. JSON 값은 정리해도 같은 값이다.
+        ValueView::Shown(value)
+            if value.pretty.is_some() && layout == Layout::Pretty && !shown.json =>
+        {
+            Some(EDIT_PRETTY_TEXT)
+        }
+        ValueView::Null | ValueView::Empty(ValueSize::Chars(_)) | ValueView::Shown(_) => None,
     }
 }
 
@@ -441,6 +620,11 @@ fn line_cut_text(value: &ShownValue) -> String {
     )
 }
 
+/// 패널에서 고치지 않는 값의 안내(#71).
+pub const EDIT_BYTES_TEXT: &str = "바이트 값은 패널에서 고치지 않는다";
+pub const EDIT_CUT_TEXT: &str = "값의 앞부분만 보여 패널에서 고치지 않는다";
+pub const EDIT_PRETTY_TEXT: &str = "정리한 글은 고치지 않는다. 원문으로 보면 고칠 수 있다";
+
 /// 형식 단추의 이름.
 fn format_name(format: ViewFormat) -> &'static str {
     match format {
@@ -453,7 +637,7 @@ fn format_name(format: ViewFormat) -> &'static str {
 impl EventEmitter<PanelEvent> for ValuePanel {}
 
 impl ValuePanel {
-    /// `값` 탭: 머리 줄(열 · 타입 · 크기, 형식 단추)과 값.
+    /// `값` 탭: 머리 줄(열 · 타입 · 크기, 형식 단추, 고치는 단추)과 값.
     fn render_value(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let Some(shown) = &self.shown else {
@@ -466,52 +650,57 @@ impl ValuePanel {
                 .text_color(muted)
                 .into_any_element();
         };
-        let pretty_format = self
-            .shown_value()
-            .filter(|value| value.pretty.is_some())
-            .map(|value| value.format);
-        let layout = self.layout;
-        let body = match &shown.view {
-            ValueView::Null => Label::new("NULL")
-                .id("value-null")
-                .text_color(muted)
-                .into_any_element(),
-            ValueView::Empty(size) => Label::new(empty_text(*size))
-                .id("value-empty")
-                .text_color(muted)
-                .into_any_element(),
-            ValueView::Shown(value) => {
-                // 긴 줄을 자른 알림이 먼저다: 보이는 글은 1 MiB보다 훨씬 짧다.
-                let notice = if self.line_cut {
+        let editable = self.editable();
+        let (note, notice) = match &shown.view {
+            ValueView::Null => (Some(("value-null", "NULL")), None),
+            ValueView::Empty(size) => (Some(("value-empty", empty_text(*size))), None),
+            // 긴 줄을 자른 알림이 먼저다: 보이는 글은 1 MiB보다 훨씬 짧다.
+            ValueView::Shown(value) => (
+                None,
+                if self.line_cut {
                     Some(line_cut_text(value))
                 } else {
                     value.truncated.then(|| truncated_text(value))
-                };
-                v_flex()
-                    .size_full()
-                    .gap_1()
-                    .when_some(notice, |this, notice| {
-                        this.child(
-                            Label::new(notice)
-                                .id("value-truncated")
-                                .text_color(cx.theme().warning),
-                        )
-                    })
-                    .child(div().flex_1().min_h_0().when_some(
-                        self.editor.as_ref(),
-                        |this, editor| {
-                            this.child(
-                                Editor::new(editor)
-                                    .readonly(true)
-                                    .bordered(false)
-                                    .h_full()
-                                    .aria_label("셀 값"),
-                            )
-                        },
-                    ))
-                    .into_any_element()
-            }
+                },
+            ),
         };
+        // 패널에서 고치지 않는 까닭은 결과 패널이 고칠 수 있다고 한 셀에만 보인다.
+        let refusal = if self.editing == CellEditing::ReadOnly {
+            None
+        } else {
+            self.edit_refusal()
+        };
+        // NULL·빈 값은 고칠 수 있을 때만 (빈) 에디터를 보인다.
+        let editor = self
+            .editor
+            .as_ref()
+            .filter(|_| editable || matches!(shown.view, ValueView::Shown(_)))
+            .map(|editor| {
+                div().flex_1().min_h_0().child(
+                    Editor::new(&editor.state)
+                        .readonly(!editable)
+                        .bordered(editable)
+                        .h_full()
+                        .aria_label("셀 값"),
+                )
+            });
+        let body = v_flex()
+            .size_full()
+            .gap_1()
+            .when_some(note, |this, (id, text)| {
+                this.child(Label::new(text).id(id).text_color(muted))
+            })
+            .when_some(notice, |this, notice| {
+                this.child(
+                    Label::new(notice)
+                        .id("value-truncated")
+                        .text_color(cx.theme().warning),
+                )
+            })
+            .when_some(refusal, |this, text| {
+                this.child(Label::new(text).id("value-edit-refusal").text_color(muted))
+            })
+            .when_some(editor, ParentElement::child);
         v_flex()
             .size_full()
             .gap_2()
@@ -526,36 +715,84 @@ impl ValuePanel {
                             .text_color(muted)
                             .truncate(),
                     )
-                    .when_some(pretty_format, |this, format| {
-                        this.child(
-                            h_flex()
-                                .ml_auto()
-                                .gap_1()
-                                .child(
-                                    Button::new("value-pretty")
-                                        .label(format_name(format))
-                                        .ghost()
-                                        .xsmall()
-                                        .selected(layout == Layout::Pretty)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_layout(Layout::Pretty, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("value-raw")
-                                        .label("원문")
-                                        .ghost()
-                                        .xsmall()
-                                        .selected(layout == Layout::Raw)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_layout(Layout::Raw, cx);
-                                        })),
-                                ),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .gap_1()
+                            .children(self.layout_buttons(cx))
+                            .children(self.edit_buttons(editable, refusal.is_none(), cx)),
+                    ),
             )
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+
+    /// 형식 단추(정리, 원문). 정리할 수 있는 값에만 있고, 적용하지 않은 글이 있으면 끈다(바꾸면 글을 다시 넣는다).
+    fn layout_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
+        let Some(format) = self
+            .shown_value()
+            .filter(|value| value.pretty.is_some())
+            .map(|value| value.format)
+        else {
+            return Vec::new();
+        };
+        let layout = self.layout;
+        vec![
+            Button::new("value-pretty")
+                .label(format_name(format))
+                .ghost()
+                .xsmall()
+                .selected(layout == Layout::Pretty)
+                .disabled(self.is_dirty())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_layout(Layout::Pretty, cx);
+                })),
+            Button::new("value-raw")
+                .label("원문")
+                .ghost()
+                .xsmall()
+                .selected(layout == Layout::Raw)
+                .disabled(self.is_dirty())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_layout(Layout::Raw, cx);
+                })),
+        ]
+    }
+
+    /// 고치는 단추(#71): 고칠 수 있으면 `적용`·`되돌리기`(바꾼 글이 있을 때 켠다), 고칠 대상을 모르면 `고치기`.
+    fn edit_buttons(&self, editable: bool, can_edit: bool, cx: &mut Context<Self>) -> Vec<Button> {
+        if editable {
+            return vec![
+                Button::new("value-apply")
+                    .label("적용")
+                    .primary()
+                    .xsmall()
+                    .disabled(!self.is_dirty())
+                    .tooltip("고친 글을 셀 값으로 적용한다. DB에는 변경 줄의 `저장`으로 저장한다")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Apply))),
+                Button::new("value-revert")
+                    .label("되돌리기")
+                    .ghost()
+                    .xsmall()
+                    .disabled(!self.is_dirty())
+                    .tooltip("적용하지 않은 글을 버린다")
+                    .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
+            ];
+        }
+        if self.editing == CellEditing::CanAsk && can_edit {
+            return vec![
+                Button::new("value-edit")
+                    .label("고치기")
+                    .ghost()
+                    .xsmall()
+                    .tooltip("이 셀을 고칠 수 있는지 확인한다")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.after_fill = AfterFill::FocusEditor;
+                        cx.emit(PanelEvent::BeginEdit);
+                    })),
+            ];
+        }
+        Vec::new()
     }
 
     /// `행` 탭: 머리 줄(몇 번째 행, 앞뒤 단추)과 열 목록. 보이는 줄만 만든다.
@@ -624,7 +861,12 @@ impl ValuePanel {
             .filter_map(|ix| {
                 let col = *record.cols.get(ix)?;
                 let info = columns.get(col)?;
-                let value = record.rows.cell(record.row, col)?;
+                let value = record
+                    .edited
+                    .iter()
+                    .find(|(edited, _)| *edited == col)
+                    .map(|(_, value)| value)
+                    .or_else(|| record.rows.cell(record.row, col))?;
                 let null = matches!(value, dadb_core::Value::Null);
                 let text = value.display_text(CELL_TEXT_MAX_CHARS, &self.zone);
                 Some(
@@ -725,7 +967,10 @@ impl Render for ValuePanel {
 mod tests {
     use dadb_core::{ShownValue, ValueSize, ValueView, ViewFormat};
 
-    use super::{WRAP_MAX_BYTES, header_text, line_cut_text, truncated_text, wraps};
+    use super::{
+        EDIT_BYTES_TEXT, EDIT_CUT_TEXT, EDIT_PRETTY_TEXT, Layout, ShownCell, WRAP_MAX_BYTES,
+        edit_refusal, header_text, line_cut_text, truncated_text, wraps,
+    };
 
     fn shown(size: ValueSize) -> ValueView {
         ValueView::Shown(ShownValue {
@@ -748,6 +993,85 @@ mod tests {
             "avatar · bytea · 0바이트"
         );
         assert_eq!(header_text("id", "int8", &ValueView::Null), "id · int8");
+    }
+
+    fn cell(view: ValueView, json: bool) -> ShownCell {
+        ShownCell {
+            header: "".into(),
+            view,
+            json,
+        }
+    }
+
+    fn text_view(pretty: Option<&str>, format: ViewFormat, truncated: bool) -> ValueView {
+        ValueView::Shown(ShownValue {
+            raw: "{\"a\":1}".into(),
+            pretty: pretty.map(str::to_owned),
+            format,
+            size: ValueSize::Chars(7),
+            truncated,
+        })
+    }
+
+    #[test]
+    fn panel_edits_only_whole_readable_text() {
+        let pretty = Some("{\n  \"a\": 1\n}");
+        let refusal =
+            |view, json, layout, line_cut| edit_refusal(&cell(view, json), layout, line_cut);
+        // NULL·빈 글자·자르지 않은 글은 고친다.
+        assert_eq!(refusal(ValueView::Null, false, Layout::Pretty, false), None);
+        assert_eq!(
+            refusal(
+                ValueView::Empty(ValueSize::Chars(0)),
+                false,
+                Layout::Pretty,
+                false
+            ),
+            None
+        );
+        let plain = || text_view(None, ViewFormat::Text, false);
+        assert_eq!(refusal(plain(), false, Layout::Pretty, false), None);
+        // 바이트 값.
+        assert_eq!(
+            refusal(
+                ValueView::Empty(ValueSize::Bytes(0)),
+                false,
+                Layout::Raw,
+                false
+            ),
+            Some(EDIT_BYTES_TEXT)
+        );
+        assert_eq!(
+            refusal(
+                text_view(None, ViewFormat::Hex, false),
+                false,
+                Layout::Raw,
+                false
+            ),
+            Some(EDIT_BYTES_TEXT)
+        );
+        // 앞부분만 만든 값, 긴 줄의 앞부분만 넣은 글.
+        assert_eq!(
+            refusal(
+                text_view(None, ViewFormat::Text, true),
+                false,
+                Layout::Raw,
+                false
+            ),
+            Some(EDIT_CUT_TEXT)
+        );
+        assert_eq!(
+            refusal(plain(), false, Layout::Raw, true),
+            Some(EDIT_CUT_TEXT)
+        );
+        // 정리한 글: JSON 값만 고친다. 글자 값은 원문으로 보면 고친다.
+        let json_text = || text_view(pretty, ViewFormat::Json, false);
+        assert_eq!(refusal(json_text(), true, Layout::Pretty, false), None);
+        assert_eq!(
+            refusal(json_text(), false, Layout::Pretty, false),
+            Some(EDIT_PRETTY_TEXT)
+        );
+        assert_eq!(refusal(json_text(), false, Layout::Raw, false), None);
     }
 
     #[test]

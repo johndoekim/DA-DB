@@ -48,9 +48,9 @@ use crate::export_dialog::{
 use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, Elapsed, FILTERING_TEXT, FetchHeld,
-    FileFilter, FileRows, FileSort, FileSource, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT,
-    PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT,
+    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT, Elapsed,
+    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, FileSource, NOTHING_TO_COPY_TEXT,
+    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT,
     VIEW_PENDING_TEXT, closed_export_text, connection_switched_text, copied_text, dropped_text,
     earlier_tab_text, export_cancelled_text, export_failed_text, filtered_text,
     finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
@@ -62,7 +62,7 @@ use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::sql_editor::RunRequested;
 use crate::value_panel::{
-    CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
+    CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
     VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
 };
 
@@ -1186,6 +1186,10 @@ struct PanelKey {
     /// 그 표의 결과 번호(`rows_generation`). 새로 실행하면 바뀐다.
     generation: u64,
     target: PanelTarget,
+    /// 그 표의 변경 목록을 바꾼 횟수(#71). 고친 값을 다시 보인다.
+    edits: u64,
+    /// `값` 탭의 셀을 고칠 수 있는지(#71). `행` 탭은 늘 읽기 전용이다.
+    editing: CellEditing,
 }
 
 /// 값 패널이 보이는 셀이나 행.
@@ -1240,13 +1244,19 @@ fn panel_target(
     }
 }
 
-/// `target`을 보일 것. 자리가 바뀌었을 때만 만든다.
-fn panel_show(target: PanelTarget, delegate: &ResultTableDelegate) -> PanelShow {
+/// `target`을 보일 것. 자리가 바뀌었을 때만 만든다. 고친 값은 그 셀(행)의 것만 복사한다.
+fn panel_show(
+    target: PanelTarget,
+    editing: CellEditing,
+    delegate: &ResultTableDelegate,
+) -> PanelShow {
     match target {
         PanelTarget::Cell { row, col } => PanelShow::Cell(CellSource {
             rows: delegate.rows.clone(),
             row,
             col,
+            edited: delegate.edited_value(row, col),
+            editing,
         }),
         PanelTarget::Record {
             row,
@@ -1259,6 +1269,7 @@ fn panel_show(target: PanelTarget, delegate: &ResultTableDelegate) -> PanelShow 
             shown_row,
             cols: delegate.col_order.clone(),
             current,
+            edited: delegate.edited_row(row),
         }),
     }
 }
@@ -3088,6 +3099,7 @@ impl ResultPanel {
             None => self.create_value_panel(window, cx),
         };
         let shown = self.shown_table().clone();
+        let live = self.shown == ShownTab::Live;
         let show = {
             let table = shown.read(cx);
             let delegate = table.delegate();
@@ -3095,22 +3107,36 @@ impl ResultPanel {
                 table: shown.entity_id(),
                 generation: delegate.rows_generation,
                 target,
+                edits: delegate.edit_revision(),
+                editing: match target {
+                    PanelTarget::Cell { row, col } => delegate.cell_editing(live, (row, col)),
+                    PanelTarget::Record { .. } => CellEditing::ReadOnly,
+                },
             });
             if key == self.panel_cell {
                 return Some(panel);
             }
             self.panel_cell = key;
-            key.map(|key| panel_show(key.target, delegate))
+            key.map(|key| panel_show(key.target, key.editing, delegate))
         };
         // 패널은 캐시해 그린다. 이 패널을 그리는 동안 패널에 알리면 GPUI가 그 알림으로 프레임을 부르지 않아, 패널이
-        // 앞 것을 그린 채 남는다(#66 최종 검토). 이 프레임을 마친 뒤에 바꾸면 다음 프레임에 그린다.
+        // 앞 것을 그린 채 남는다(#66 최종 검토). 이 프레임을 마친 뒤에 바꾸면 다음 프레임에 그린다. 적용하지 않은
+        // 글을 버렸으면 알린다.
         let target = panel.clone();
+        let this = cx.weak_entity();
         cx.defer(move |cx| {
-            target.update(cx, |panel, cx| match show {
-                Some(PanelShow::Cell(source)) => panel.show(source, cx),
-                Some(PanelShow::Record(source)) => panel.show_record(source, cx),
-                None => panel.clear(cx),
+            let dropped = target.update(cx, |panel, cx| {
+                let dirty = panel.is_dirty();
+                match show {
+                    Some(PanelShow::Cell(source)) => panel.show(source, cx),
+                    Some(PanelShow::Record(source)) => panel.show_record(source, cx),
+                    None => panel.clear(cx),
+                }
+                dirty
             });
+            if dropped {
+                let _ = this.update(cx, |this, cx| this.set_notice(EDIT_PANEL_DROPPED_TEXT, cx));
+            }
         });
         Some(panel)
     }
@@ -3119,8 +3145,13 @@ impl ResultPanel {
     /// 그릴 때 패널이 열려 있으면 고른 것을 다시 만든다.
     pub fn release_value_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_cell = None;
-        if let Some(panel) = &self.value_panel {
-            panel.update(cx, ValuePanel::clear);
+        let Some(panel) = self.value_panel.clone() else {
+            return;
+        };
+        let dropped = panel.read(cx).is_dirty();
+        panel.update(cx, ValuePanel::clear);
+        if dropped {
+            self.set_notice(EDIT_PANEL_DROPPED_TEXT, cx);
         }
     }
 
@@ -3131,12 +3162,20 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) -> Entity<ValuePanel> {
         let panel = cx.new(|cx| ValuePanel::new(window, cx));
-        // 패널이 바라는 일(앞뒤 행, 레코드 보기의 열 고르기)을 받는다. 패널은 이 결과 패널만 들고 있어 함께
-        // 사라지고, 구독도 그때 끝난다.
-        cx.subscribe(&panel, |this, _, event: &PanelEvent, cx| match *event {
-            PanelEvent::PickColumn(col) => this.pick_column(col, cx),
-            PanelEvent::MoveRow(step) => this.move_row(step, cx),
-        })
+        // 패널이 바라는 일(앞뒤 행, 레코드 보기의 열 고르기, 고치기)을 받는다. 패널은 이 결과 패널만 들고 있어
+        // 함께 사라지고, 구독도 그때 끝난다.
+        cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &PanelEvent, window, cx| match *event {
+                PanelEvent::PickColumn(col) => this.pick_column(col, cx),
+                PanelEvent::MoveRow(step) => this.move_row(step, cx),
+                PanelEvent::BeginEdit => this.panel_begin_edit(window, cx),
+                PanelEvent::Apply => {
+                    this.apply_panel(window, cx);
+                }
+            },
+        )
         .detach();
         self.value_panel = Some(panel.clone());
         panel
