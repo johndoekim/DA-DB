@@ -160,6 +160,19 @@ fn key_values_use_the_same_literals() {
             .as_deref(),
         Ok("UPDATE app.t SET v = 2 WHERE code = E'x\\\\y' AND at = '2025-12-13 10:00:00+09'")
     );
+
+    // SQLite 방언의 글자 키는 바이트로 견준다(고유 제약의 정렬이 열과 다를 수 있다). 수 키에는 붙이지 않는다.
+    let target = EditTarget {
+        schema: "main".into(),
+        relation: "t".into(),
+        columns: [Some("code".into()), Some("n".into()), Some("v".into())].into(),
+        key: [0, 1].into(),
+    };
+    let row = [text("abc"), Value::Int(7), Value::Int(1)];
+    assert_eq!(
+        target.delete_sql(&row, Sqlite, &SEOUL).as_deref(),
+        Ok("DELETE FROM main.t WHERE code = 'abc' COLLATE BINARY AND n = 7")
+    );
 }
 
 #[test]

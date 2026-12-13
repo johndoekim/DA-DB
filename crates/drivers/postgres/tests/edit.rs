@@ -98,6 +98,15 @@ async fn joins_and_views() {
         origins(conn.as_mut(), "SELECT * FROM app.v").await,
         [origin("app", "v", "id"), origin("app", "v", "name")]
     );
+    // 결과 열 자리의 서브쿼리 열은 출처가 없다.
+    assert_eq!(
+        origins(
+            conn.as_mut(),
+            "SELECT (SELECT name FROM app.t x WHERE x.id = t.id) FROM app.t t"
+        )
+        .await,
+        [None]
+    );
     // 번호 출처가 없으면 카탈로그를 조회하지 않고 그대로 돌려준다.
     assert_eq!(origins(conn.as_mut(), "SELECT 1").await, [None]);
 }
@@ -127,7 +136,16 @@ const EDIT_SETUP: &str = "CREATE SCHEMA app;
      INSERT INTO app.t VALUES (1, 'a', '\\x00', '2026-12-13 01:02:03.456789+00', 2), (2, 'b', NULL, NULL, 3);
      CREATE TABLE app.k (code text NOT NULL UNIQUE, v int);
      INSERT INTO app.k VALUES (E'x\\\\y''z', 1);
-     CREATE VIEW app.v AS SELECT id, name FROM app.t;";
+     CREATE VIEW app.v AS SELECT id, name FROM app.t;
+     CREATE TABLE app.parent (id int PRIMARY KEY, v int);
+     CREATE TABLE app.child () INHERITS (app.parent);
+     INSERT INTO app.parent VALUES (1, 1);
+     INSERT INTO app.child VALUES (1, 2);
+     CREATE TABLE app.parted (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+     CREATE TABLE app.parted_low PARTITION OF app.parted FOR VALUES FROM (0) TO (100);
+     INSERT INTO app.parted VALUES (1, 1);
+     CREATE TABLE app.inc (id int, v int, PRIMARY KEY (id) INCLUDE (v));
+     INSERT INTO app.inc VALUES (1, 1);";
 
 /// 문장의 결과를 고칠 대상과 첫 행. 화면(#71)이 밟을 차례 그대로다: 출처 이름, 판별, 테이블의 열과 제약, 키.
 async fn edit_target_of(
@@ -274,6 +292,10 @@ async fn results_that_cannot_be_edited() {
             NotEditable::NotOneRelation,
         ),
         ("SELECT count(*) FROM app.t", NotEditable::NoTableColumns),
+        // 상속 부모를 읽으면 자식 행도 나오고, 부모의 키는 자식 행을 가리지 못한다. 출처를 주지 않는다.
+        ("SELECT id, v FROM app.parent", NotEditable::NoTableColumns),
+        // 기본 키는 상속되지 않는다.
+        ("SELECT id, v FROM app.child", NotEditable::NoKey),
         // 서버는 뷰 열의 출처를 뷰로 주고, 뷰에는 키가 없다.
         ("SELECT * FROM app.v", NotEditable::NoKey),
         (
@@ -290,4 +312,27 @@ async fn results_that_cannot_be_edited() {
             "{sql}"
         );
     }
+}
+
+/// 선언적 파티션의 부모는 키가 파티션 전체에 걸려 고칠 수 있다. 기본 키의 `INCLUDE` 열은 키가 아니다.
+#[tokio::test(flavor = "multi_thread")]
+async fn partitions_and_included_columns() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(EDIT_SETUP)
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT id, v FROM app.parted").await;
+    let v = Value::Int(5);
+    let update = target
+        .unwrap()
+        .update_sql(&row, &[(1, &v)], SqlDialect::Postgres, &ZONE)
+        .unwrap();
+    assert_eq!(command(conn.as_mut(), &update).await, Some(1), "{update}");
+
+    let (target, _) = edit_target_of(conn.as_mut(), "SELECT id FROM app.inc").await;
+    assert_eq!(target.unwrap().key(), [0]);
 }

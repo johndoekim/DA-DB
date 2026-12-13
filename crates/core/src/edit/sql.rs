@@ -152,6 +152,10 @@ impl EditTarget {
     }
 
     /// ` WHERE <키 열> = <값> AND …`. 값은 `row`의 키 열 값이다.
+    ///
+    /// `SQLite` 방언의 글자 키 값에는 `COLLATE BINARY`를 붙인다. SQLite 엔진은 고유 제약에 열과 다른 정렬을 줄 수 있어
+    /// (`code TEXT COLLATE NOCASE, UNIQUE (code COLLATE BINARY)`), 열의 정렬로 견주면 `'abc'`와 `'ABC'`가 같이 걸린다(#70 최종
+    /// 검토). 바이트가 같은 글자는 어떤 정렬에서도 같으므로 붙여도 가리키는 행이 늘지 않는다.
     fn write_where(
         &self,
         out: &mut String,
@@ -179,6 +183,9 @@ impl EditTarget {
             out.push_str(&quote_identifier(name, dialect));
             out.push_str(" = ");
             write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
+            if dialect == SqlDialect::Sqlite && matches!(value, Value::Text(_)) {
+                out.push_str(" COLLATE BINARY");
+            }
         }
         Ok(())
     }

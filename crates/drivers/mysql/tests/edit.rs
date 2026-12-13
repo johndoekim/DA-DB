@@ -87,6 +87,16 @@ async fn checks(server: Server) {
         [origin("v", "id"), origin("v", "name")],
         "{server:?}"
     );
+    // 결과 열 자리의 서브쿼리 열.
+    assert_eq!(
+        origins(
+            conn.as_mut(),
+            "SELECT (SELECT name FROM t x WHERE x.id = t.id) FROM t"
+        )
+        .await,
+        [None],
+        "{server:?}"
+    );
 
     if !server.is_mariadb() {
         command(
@@ -131,6 +141,8 @@ const EDIT_SETUP: &[&str] = &[
     "INSERT INTO e VALUES (1, 'a', X'00', '2026-12-13 01:02:03.456789'), (2, 'b', NULL, NULL)",
     "CREATE TABLE k (code VARCHAR(20) NOT NULL UNIQUE, v INT) DEFAULT CHARSET = utf8mb4",
     "INSERT INTO k VALUES ('x\\\\y''z', 1)",
+    "CREATE TABLE z (d DATE PRIMARY KEY, v INT)",
+    "INSERT INTO z VALUES ('0000-01-01', 1), ('0001-01-01', 2)",
 ];
 
 /// 문장의 결과를 고칠 대상과 첫 행. 화면(#71)이 밟을 차례 그대로다: 출처 이름, 판별, 테이블의 열과 제약, 키.
@@ -216,6 +228,20 @@ async fn edits(server: Server, conn: &mut dyn Connection) {
         last = vec![code, v];
     }
 
+    // 0000년 날짜 키. 드라이버는 천문 연도 0년으로 읽고, 문장은 0000년으로 쓴다(0001년 행이 아니다).
+    let (target, row) = edit_target_of(conn, "SELECT d, v FROM z ORDER BY d").await;
+    let target = target.expect("기본 키로 고칠 수 있어야 한다");
+    let v = Value::Int(9);
+    let update = target
+        .update_sql(&row, &[(1, &v)], SqlDialect::MySql, &ZONE)
+        .expect("UPDATE를 만들어야 한다");
+    assert_eq!(command(conn, &update).await, Some(1), "{server:?} {update}");
+    assert_eq!(
+        all_rows(conn, "SELECT v FROM z ORDER BY d").await,
+        [vec![Value::Int(9)], vec![Value::Int(2)]],
+        "{server:?}"
+    );
+
     // 여기부터 `NO_BACKSLASH_ESCAPES`다.
 
     let (target, row) = edit_target_of(
@@ -258,12 +284,21 @@ async fn edits(server: Server, conn: &mut dyn Connection) {
         "{server:?}"
     );
 
+    cannot_be_edited(server, conn).await;
+}
+
+/// 판별이 막는 결과들. 실제 서버의 출처와 카탈로그로 본다.
+async fn cannot_be_edited(server: Server, conn: &mut dyn Connection) {
     let mut cases = vec![
         (
             "SELECT a.id, b.name FROM e a JOIN e b ON b.id = a.id",
             NotEditable::NotOneRelation,
         ),
         ("SELECT COUNT(*) FROM e", NotEditable::NoTableColumns),
+        (
+            "SELECT id, (SELECT name FROM e x WHERE x.id = e.id + 1) FROM e",
+            NotEditable::NotOneRelation,
+        ),
         // 서버는 뷰 열의 출처를 뷰로 주고, 뷰에는 키가 없다.
         ("SELECT * FROM v", NotEditable::NoKey),
         (

@@ -98,6 +98,15 @@ async fn joins_views_and_temp_tables() {
         origins(conn.as_mut(), "SELECT rowid FROM u").await,
         [origin("main", "u", "rowid")]
     );
+    // 결과 열 자리의 서브쿼리도 그 안의 테이블 열을 출처로 준다. 판별이 이런 문장을 막는다.
+    assert_eq!(
+        origins(
+            conn.as_mut(),
+            "SELECT (SELECT name FROM t x WHERE x.id = t.id) FROM t"
+        )
+        .await,
+        [origin("main", "t", "name")]
+    );
 }
 
 const EDIT_SETUP: &str = "CREATE TABLE e (id INTEGER PRIMARY KEY, name TEXT, data BLOB, r REAL);
@@ -106,7 +115,9 @@ const EDIT_SETUP: &str = "CREATE TABLE e (id INTEGER PRIMARY KEY, name TEXT, dat
      INSERT INTO n VALUES (NULL, 1), ('x', 2);
      CREATE TABLE plain (x INT);
      INSERT INTO plain VALUES (1);
-     CREATE VIEW ev AS SELECT id, name FROM e;";
+     CREATE VIEW ev AS SELECT id, name FROM e;
+     CREATE TABLE c (code TEXT COLLATE NOCASE NOT NULL, v INT, UNIQUE (code COLLATE BINARY));
+     INSERT INTO c VALUES ('abc', 1), ('ABC', 2);";
 
 /// 문장의 결과를 고칠 대상과 첫 행. 화면(#71)이 밟을 차례 그대로다: 출처 이름, 판별, 테이블의 열과 제약, 키.
 async fn edit_target_of(
@@ -227,6 +238,11 @@ async fn results_that_cannot_be_edited() {
             NotEditable::NotOneRelation,
         ),
         ("SELECT count(*) FROM e", NotEditable::NoTableColumns),
+        // 엔진은 서브쿼리 열에도 `e.name`을 출처로 준다. 그 값은 다른 행의 것이다.
+        (
+            "SELECT id, (SELECT name FROM e AS x WHERE x.id = e.id + 1) AS next_name FROM e",
+            NotEditable::NotOneRelation,
+        ),
         // 엔진은 뷰를 지나 아래 테이블을 출처로 준다. 문장의 이름(뷰)과 다르다.
         ("SELECT * FROM ev", NotEditable::OtherRelation),
         ("SELECT x FROM plain", NotEditable::NoKey),
@@ -244,4 +260,20 @@ async fn results_that_cannot_be_edited() {
             "{sql}"
         );
     }
+}
+
+/// 고유 제약의 정렬이 열의 정렬과 달라도(열은 대소문자 무시, 제약은 바이트) 키는 그 행 하나만 가리킨다.
+#[tokio::test]
+async fn text_keys_compare_bytes() {
+    let db = Db::new(EDIT_SETUP);
+    let mut conn = connect(&db.config()).await;
+
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT code, v FROM c WHERE v = 1").await;
+    let target = target.unwrap();
+    let delete = target.delete_sql(&row, SqlDialect::Sqlite, &ZONE).unwrap();
+    assert_eq!(command(conn.as_mut(), &delete).await, Some(1), "{delete}");
+    assert_eq!(
+        all_rows(conn.as_mut(), "SELECT code, v FROM c").await,
+        [vec![Value::Text("ABC".into()), Value::Int(2)]]
+    );
 }

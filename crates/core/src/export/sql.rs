@@ -111,9 +111,21 @@ pub(crate) fn write_literal(
             let start = out.len();
             other.write_plain(out, zone);
             let plain = out.split_off(start);
-            write_text_literal(out, &plain, dialect, escapes);
+            match mysql_year_zero(&plain) {
+                Some(year_zero) if dialect == SqlDialect::MySql => {
+                    write_text_literal(out, &year_zero, dialect, escapes);
+                }
+                _ => write_text_literal(out, &plain, dialect, escapes),
+            }
         }
     }
+}
+
+/// 날짜·시각 글자(`write_plain`)가 천문 연도 0년이면 `0000-…`. MySQL 서버의 `0000`년 날짜는 드라이버가 천문 연도 0년으로
+/// 읽어 `0001-01-01 BC`로 보이는데, MySQL 서버는 이 글자를 `0001`년으로 읽는다(#70 최종 검토). 그 밖은 `None`이다.
+fn mysql_year_zero(plain: &str) -> Option<String> {
+    let rest = plain.strip_prefix("0001-")?.strip_suffix(" BC")?;
+    Some(format!("0000-{rest}"))
 }
 
 /// `text`를 `dialect`의 글자 리터럴(`'…'`)로 쓴다. 백슬래시·NUL은 `escapes`대로 쓴다.

@@ -153,15 +153,15 @@
 
 ## 5단계: 측정, 문서, 최종 검토
 
-- [ ] **1. 실행 파일 크기**: `main`과 브랜치의 `cargo build --release -p dadb-app` 결과 파일 크기를 비교한다(앱을 띄우지 않는다).
-- [ ] **2. 문서**
+- [x] **1. 실행 파일 크기**: `main`과 브랜치의 `cargo build --release -p dadb-app` 결과 파일 크기를 비교한다(앱을 띄우지 않는다).
+- [x] **2. 문서**
   - `mydocs/tech/architecture.md`: 결과 열 출처, 편집 판별, 바꾸는 SQL, `column_origins`
   - `mydocs/tech/roadmap.md`: #70 메모와 #71이 쓸 것
-- [ ] **3. 최종 검토**
+- [x] **3. 최종 검토**
   - 서브에이전트에게 맡긴다. 맡길 때 내 결론은 주지 않는다.
   - 찾은 것을 고치고 다시 확인한다.
-- [ ] **4. 전체 확인**: `cargo test --workspace`(Docker)
-- [ ] **5. 보고서와 커밋**: `Task #70: 5단계 - 측정, 문서, 최종 검토`
+- [x] **4. 전체 확인**: `cargo test --workspace`(Docker)
+- [x] **5. 보고서와 커밋**: `Task #70: 5단계 - 측정, 문서, 최종 검토`
 
 ---
 

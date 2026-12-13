@@ -442,9 +442,12 @@ fn constraints_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
                     .map(Into::into)
                     .collect()
             };
+            // 기본 키·고유 제약의 열 칸이 빈 줄(식 글자를 읽지 못한 서버)이 있으면 그 제약은 내지 않는다. 열이 모자란
+            // 키는 행 하나를 가리키지 못한다(#70 최종 검토).
+            let whole = || members.iter().all(|row| cell(row, 2).is_some());
             let kind = match kind {
-                "PRIMARY KEY" => ConstraintKind::PrimaryKey,
-                "UNIQUE" => ConstraintKind::Unique,
+                "PRIMARY KEY" if whole() => ConstraintKind::PrimaryKey,
+                "UNIQUE" if whole() => ConstraintKind::Unique,
                 "FOREIGN KEY" => {
                     let first = members.first()?;
                     ConstraintKind::ForeignKey(ForeignTarget {
@@ -678,6 +681,9 @@ mod tests {
             &[Some("fk"), Some("UNIQUE"), Some("pb"), None, None, None],
             &[Some("ck"), Some("CHECK"), None, None, None, None],
             &[Some("odd"), Some("SOMETHING"), None, None, None, None],
+            // 열 칸이 빈 키 부분이 있는 고유 제약은 내지 않는다(열이 모자란 키가 된다).
+            &[Some("uq"), Some("UNIQUE"), Some("a"), None, None, None],
+            &[Some("uq"), Some("UNIQUE"), None, None, None, None],
         ]));
         let constraint = |name: &str, kind, columns: &[&str]| ObjectInfo {
             name: Some(name.into()),

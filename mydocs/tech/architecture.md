@@ -62,6 +62,7 @@ pub trait Connection: Send {
     fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
+    async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
 
 pub enum Execution<'c> {
@@ -129,6 +130,7 @@ pub trait CancelHandle: Send + Sync {
 | 외부 테이블 | 제약, 트리거 | – | – | – |
 
   - 조회 방법과 한계(SQLite 검사 제약과 제약 이름은 `pragma`가 알려 주지 않아 보이지 않는다, pgbouncer 등)는 아래 각 드라이버 절과 [Task #68 수행계획서](../plans/task_68.md) 3.3~3.5절에 있다.
+- **결과 열의 출처**(#70): `ColumnInfo::origin`은 결과 열이 온 테이블 열이다. 드라이버는 프로토콜이 바로 주는 만큼 채운다. MySQL·SQLite 드라이버는 이름(`ColumnOrigin::Named`), PostgreSQL 드라이버는 테이블 OID와 열 번호(`Numbered`)다. `column_origins`가 번호를 이름으로 바꾼다(기본 구현은 이름 출처만 돌려준다). 화면은 편집을 시작할 때 트리 연결에서 부른다. 아래 "셀 편집 준비".
 - **DDL과 관계 정보**(#69): `ddl(대상)`은 관계나 객체 하나의 DDL 글(`Ddl::Text`), 없음(`Missing`), 보일 수 없음(`Unavailable(DdlGap)`: 권한 없음, 테이블 정의의 일부, 지원하지 않는 종류)이다. `relation_details`는 열의 기본값·주석과 행 수 어림, 크기, 저장 방식, 주석이다. `name_scope(묶음)`은 그 묶음의 이름이 스키마 안의 이름인지 관계 안의 이름인지다. 아래 "DDL 보기와 객체 정보".
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
@@ -444,7 +446,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 값 글자는 core 순수 함수(`write_field`, `write_json_value`, `write_sql_literal`, `write_xlsx_cell`)가 만들고, 앱은 파일·인코딩·압축만 한다. 쓰는 작업은 줄(XLSX는 행) 하나 분량의 버퍼를 되쓴다. 형식(`ExportFormat`)은 넷이다.
     - CSV: 구분자(쉼표, 세미콜론, 탭, 세로 막대)와 인코딩(UTF-8 BOM, UTF-8, CP949)을 고른다. 기본은 쉼표와 UTF-8 BOM이다. CRLF, 첫 줄 열 이름, NULL은 빈 칸이다(core `write_field(TextTable::Csv(구분자))`). CP949로 바꿀 수 없는 글자는 `?`로 쓰고 그 수를 알린다(`encoding_rs`). CSV 크레이트는 쓰지 않는다.
     - JSON: 행마다 객체 하나인 배열이고 줄마다 행 하나, UTF-8(BOM 없음)이다. 정수·실수·소수는 수(NaN·무한대는 글자), 불린은 `true`/`false`, NULL은 `null`, JSON 열은 받은 글자 그대로, 그 밖은 `write_plain` 글자다. 겹치는 열 이름은 뒤의 것에 `_2`, `_3`을 붙인다(`json_keys`).
-    - SQL `INSERT`: 행마다 `INSERT INTO <테이블> (<열>) VALUES (<값>);`이다. 열 이름은 `quote_identifier`로, 값은 결과를 낸 연결의 방언으로 쓴다(고정 탭은 고정할 때의 방언). MySQL·MariaDB는 기본 `sql_mode`(백슬래시 이스케이프 켜짐) 기준이라 `NO_BACKSLASH_ESCAPES` 서버에 넣으면 백슬래시가 둘이 된다. SQLite에는 글자 안의 NUL을 `' || char(0) || '`로 잇고(SQLite는 따옴표 글자 안의 NUL에서 문장을 끊어 읽는다), 소수점 없는 실수에 `.0`을 붙인다(타입 없는 열에 넣으면 정수가 된다). 테이블 이름 칸의 처음 값은 결과를 낸 문장이 관계 하나를 읽으면 그 이름(`source_relation`, 아래 "위험한 SQL 판별"), 아니면 지난번에 넣은 이름이다. 넣은 글자는 앞뒤 공백만 빼고 그대로 쓴다(따옴표·스키마는 사용자 몫). 드라이버가 해석하지 않는 타입(`macaddr` 등)은 화면처럼 타입 이름 글자라 넣는 문장이 서버 에러로 실패한다.
+    - SQL `INSERT`: 행마다 `INSERT INTO <테이블> (<열>) VALUES (<값>);`이다. 열 이름은 `quote_identifier`로, 값은 결과를 낸 연결의 방언으로 쓴다(고정 탭은 고정할 때의 방언). MySQL·MariaDB는 기본 `sql_mode`(백슬래시 이스케이프 켜짐) 기준이라 `NO_BACKSLASH_ESCAPES` 서버에 넣으면 백슬래시가 둘이 된다. MySQL 서버의 0000년 날짜·시각은 `'0000-…'`로 쓴다(드라이버가 천문 연도 0년으로 읽어 `0001-01-01 BC`로 보이는데, MySQL 서버는 그 글자를 0001년으로 읽는다. #70 최종 검토에서 고쳤다). SQLite에는 글자 안의 NUL을 `' || char(0) || '`로 잇고(SQLite는 따옴표 글자 안의 NUL에서 문장을 끊어 읽는다), 소수점 없는 실수에 `.0`을 붙인다(타입 없는 열에 넣으면 정수가 된다). 테이블 이름 칸의 처음 값은 결과를 낸 문장이 관계 하나를 읽으면 그 이름(`source_relation`, 아래 "위험한 SQL 판별"), 아니면 지난번에 넣은 이름이다. 넣은 글자는 앞뒤 공백만 빼고 그대로 쓴다(따옴표·스키마는 사용자 몫). 드라이버가 해석하지 않는 타입(`macaddr` 등)은 화면처럼 타입 이름 글자라 넣는 문장이 서버 에러로 실패한다.
     - XLSX: 새 의존성 없이 직접 쓴다. `export/zip.rs`는 크기를 미리 모르는 항목을 `flate2`로 압축하며 뒤에 데이터 서술자를 붙이는 ZIP이다(`ZIP64`는 쓰지 않아 4 GiB를 넘으면 실패). `export/xlsx.rs`가 시트를 행마다 쓴다. 글자 칸은 공유 문자열표 없이 칸 안에 넣는다(`inlineStr`). 첫 행은 굵은 열 이름이고 고정한다. 수·불린·날짜·시각은 엑셀 값이고(날짜는 일련번호와 표시 형식, 1900-03-01 앞과 9999-12-31 23:59:59.5부터는 글자. 엑셀이 초로 반올림해 10000년이 되면 `####`로 보인다), 15자리를 넘는 정수·소수는 자릿수를 잃지 않게 글자로 쓴다. `timestamptz`는 화면처럼 PC 시간대다. 시트당 1,048,576행을 넘으면 다음 시트(`결과 2`, 열 이름 행 다시)를 열고, 32,767자를 넘는 칸은 잘라 그 수를 알리고, 16,384열을 넘으면 실패다. `[Content_Types].xml`은 `.xml`의 기본 형식을 워크시트로 두어 맨 앞에 쓰고, 통합 문서와 그 관계 파일은 시트 수를 안 뒤 맨 끝에 쓴다. 실행 파일은 약 +0.2 MB 커졌다([Task #83 5단계 보고서](../working/task_83_stage5.md)).
     - 알림은 `CSV로 N행을 내보냈다`의 형식 이름을 바꾸고(`JSON으로`, `SQL INSERT로`, `XLSX로`), 바꾼 글자, 자른 칸, 나눈 시트 수를 덧붙인다(`WriteNotes`).
   - 범위 `지금 결과`는 아래처럼 보이는 탭(앞 문장 탭, 고정 탭 포함)을 쓴다. 열은 보이는 열 순서이고, 모든 형식에 같다.
@@ -478,6 +480,44 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - `행` 탭: 열 이름·타입과 값을 보이는 열 순서로 한 줄씩 보인다. 값은 셀과 같은 `display_text`(200글자)이고 보이는 줄만 만든다(`uniform_list`). 줄을 누르면 그 셀을 고르고 `값` 탭으로 간다. `이전 행`·`다음 행` 단추와 Alt+↑·Alt+↓(패널이 열려 있을 때)는 표의 선택과 스크롤을 함께 옮긴다.
   - 스크롤: 패널은 캐시한 뷰(`Entity::cached`)로 그려 표를 스크롤하는 동안 다시 그리지 않는다(화면 테스트 `table_scroll_does_not_redraw_panel`). 캐시한 뷰는 `Global`의 바뀜을 알지 못하므로 패널이 `ValuePanelState`를 스스로 관찰한다. 스크롤 측정 도구는 매 프레임 창을 새로 고쳐 캐시를 무시하므로, `-ValuePanel`로 잰 값은 패널을 매 프레임 다시 그리는 최악값이다(`행` 탭 약 0.7 ms, [Task #66 최종 보고서](../report/task_66_report.md)).
 - **접근성**: 셀 라벨은 화면에 그린 글자와 같다(NULL은 `NULL`). GPUI Kit은 보조 기술이 붙어 있을 때만 부른다. 표 이름은 `쿼리 결과`다.
+
+## 셀 편집 준비
+
+#70에서 정했다. 정한 이유와 검토한 안은 [Task #70 수행계획서](../plans/task_70.md) 3절에 있다. 셀 편집 화면과 저장은 #71이다. 여기까지는 core와 드라이버만 있고 앱은 아직 쓰지 않는다.
+
+화면이 밟을 차례(드라이버 통합 테스트 `tests/edit.rs`의 `edit_target_of`가 그대로 밟는다):
+
+1. 결과 열 정보(`ColumnInfo::origin`)를 트리 연결의 `Connection::column_origins`에 넘겨 출처 이름(`OriginName { schema, relation, column }`)을 받는다.
+2. core `edit_relation(문장, 방언, 출처)`가 고칠 테이블(`EditRelation`)을 정한다.
+3. 그 테이블의 `columns`와 `objects(…, Constraints)`로 core `row_keys`가 키 후보를 만든다.
+4. core `edit_target(테이블, 출처, 키, 방언)`이 고칠 대상(`EditTarget`)을 정한다. 고칠 수 없으면 셋 모두 까닭(`NotEditable`, 화면에 보일 글)을 준다.
+5. `EditTarget::update_sql`·`delete_sql`·`insert_sql`이 문장을 만든다.
+
+- **출처**(`core/src/result.rs`): 드라이버는 실행할 때 프로토콜이 바로 주는 만큼만 채운다. 식·집계·상수 열은 출처가 없다(세 DB 모두 확인). 결과 열 자리의 서브쿼리 열은 PostgreSQL·MySQL·MariaDB 서버가 출처를 주지 않고, SQLite 엔진은 서브쿼리 안의 테이블 열을 준다.
+  - PostgreSQL 드라이버는 `RowDescription`의 테이블 OID와 열 번호(`ColumnOrigin::Numbered`)를 채운다. 이름은 `column_origins`가 카탈로그를 한 번 조회해 찾는다. 실행할 때 찾으면 테이블을 읽는 모든 조회에 첫 행 전 왕복이 하나 늘고, OID 캐시는 다른 세션이 이름을 바꾸면 다른 테이블을 가리킨다. 물을 때 찾으므로 그사이 이름을 바꾼 테이블은 새 이름, 지운 테이블은 출처 없음이다. 상속 자식이 있는 테이블(`relkind = 'r'`, `relhassubclass`)의 열도 출처 없음이다. 그 테이블을 읽으면 자식 행도 나오고, 부모의 키는 자식 행을 가리지 못해 `UPDATE`·`DELETE`가 자식의 같은 키 행까지 바꾼다(#70 최종 검토). 선언적 파티션의 부모는 키가 파티션 전체에 걸려 이름을 찾는다.
+  - MySQL 드라이버는 열 정의의 `schema`·`org_table`·`org_name`, SQLite 드라이버는 `sqlite3_column_database_name`·`_table_name`·`_origin_name`으로 이름(`Named`)을 채운다. UTF-8이 아닌 이름은 버린다(깨진 글자로 SQL을 만들면 다른 대상을 가리킬 수 있다).
+  - 뷰: PostgreSQL·MySQL·MariaDB 서버는 뷰 자체를 출처로 준다(뷰에는 키가 없어 고칠 수 없다). SQLite 엔진은 뷰를 지나 아래 테이블을 준다(문장의 이름과 달라 고칠 수 없다).
+- **고칠 수 있는 결과**(`core/src/edit.rs`): 문장이 테이블 하나만 읽고(`source_relation`: `SELECT … FROM <이름> [별칭] [WHERE …]`, `TABLE <이름>`), 출처가 있는 결과 열이 하나 이상이며 모두 같은 테이블이고, 그 테이블이 문장에 적은 이름(적었으면 스키마도, 비교는 `same_name`)과 같아야 한다. 결과 열 자리(맨 바깥 `FROM` 앞)에 서브쿼리가 있어도 고칠 수 없다(`source_relation_name`). SQLite 엔진은 `(SELECT name FROM t x WHERE x.id = t.id + 1)` 열에도 `t.name`을 출처로 주는데, 그 값은 다른 행의 것이다(#70 최종 검토).
+  - 테이블 하나로 묶은 까닭: 출처는 별칭을 가리지 못한다. 자기 조인(`SELECT a.id, b.name FROM t a JOIN t b …`)에서 `b.name`을 `a.id`로 고치면 다른 행이 바뀐다. 테이블이 하나면 결과 행 하나가 테이블 행 하나에 대응한다(키가 결과에 있으므로 `GROUP BY`·`DISTINCT`가 있어도). 그래서 조인 결과는 고칠 수 없다.
+  - 출처가 없는 열은 읽기 전용이다. 같은 테이블 열이 두 번 나오면 둘 다 그 열이다.
+- **키**(`row_keys`): 기본 키(열 순서)가 먼저이고, 다음은 열이 모두 NOT NULL 테이블 열인 고유 제약이다. 결과에 열이 모두 있는 첫 키를 쓴다. 고유 인덱스는 쓰지 않는다. 부분 인덱스(`WHERE …`)는 일부 행에서만 고유하고 트리 정보에 부분 여부가 없다.
+  - MySQL 서버는 `KEY_COLUMN_USAGE`에 함수 키 부분(`UNIQUE (a, (lower(b)))`)을 넣지 않아, 드라이버가 기본 키·고유 제약의 열을 같은 이름의 인덱스(`STATISTICS`)에서 읽는다(아래 "MySQL 드라이버의 연결과 실행"). 식 글자는 테이블 열이 아니어서 키에서 빠진다. 열 칸이 빈 키 부분(식 글자를 읽지 못한 서버)이 있는 기본 키·고유 제약은 드라이버가 내지 않는다. 열이 모자란 키는 행 하나를 가리키지 못한다.
+  - PostgreSQL 드라이버는 기본 키 열(`ColumnKey::Primary`)을 제약의 열(`conkey`)로 본다. 인덱스의 열(`indkey`)로 보던 #68의 조회는 `INCLUDE` 열도 기본 키로 보였다(#70 최종 검토에서 고쳤다).
+  - `EditTarget`은 `edit_target`으로만 만든다. 빈 키는 건너뛴다. 그래서 바꾸는 SQL에는 늘 `WHERE`가 있다.
+- **바꾸는 SQL**(`core/src/edit/sql.rs`): 테이블은 `스키마.테이블`(`qualified_name`), `WHERE`는 키 열마다 `= 원래 값`을 `AND`로 잇는다. 키를 바꿔도 `WHERE`는 원래 값이다. 끝에 `;`는 없다.
+  - 값은 #83의 SQL 리터럴과 같되, 서버 설정에 따라 뜻이 바뀌는 백슬래시를 피한다(`Escapes::ModeIndependent`). PostgreSQL에는 `\`가 든 글자와 바이트열을 `E'…'`로(`standard_conforming_strings`가 꺼져도 같다), MySQL에는 `\`나 NUL이 든 글자를 `_utf8mb4 X'…'`로(`NO_BACKSLASH_ESCAPES`가 켜져도 같다) 쓴다. 드라이버 통합 테스트가 두 설정에서 만든 문장을 실행해 다시 읽은 값을 견준다.
+  - SQLite 방언의 글자 키 값에는 `COLLATE BINARY`를 붙인다. SQLite 엔진은 고유 제약에 열과 다른 정렬을 줄 수 있어(`code TEXT COLLATE NOCASE, UNIQUE (code COLLATE BINARY)`), 열의 정렬로 견주면 `'abc'`와 `'ABC'`가 같이 걸린다(#70 최종 검토). 바이트가 같은 글자는 어떤 정렬에서도 같으므로 가리키는 행이 늘지 않는다. 열 정렬의 인덱스밖에 없으면 그 인덱스를 쓰지 못한다.
+  - MySQL 서버의 0000년 날짜·시각은 `'0000-…'`로 쓴다(위 "결과 표"의 SQL `INSERT`와 같다). 고치기 전에는 MariaDB 서버가 0001년 행을 고쳤다.
+  - 키 값이 NULL이면 만들지 않는다(`EditSqlError::NullKey`, SQLite 엔진은 기본 키 열에 NULL을 받는다). 바꿀 값이 없는 `UPDATE`, 고칠 수 없는 열, 한 열에 두 값, 열 수가 다른 행도 에러다. 값이 없는 `INSERT`는 기본값 행이다(PostgreSQL·SQLite `DEFAULT VALUES`, MySQL `() VALUES ()`).
+- **#71이 알아야 할 것**
+  - 저장은 트랜잭션 안에서 하고, 문장마다 영향받은 행이 1이 아니면 되돌린다(#70 최종 검토의 권고). 판별이 막지 못하는 아래 한계도 이것으로 막는다.
+  - MySQL 드라이버는 `CLIENT_FOUND_ROWS`를 켜지 않아, 같은 값으로 바꾼 `UPDATE`의 영향받은 행이 0이다. 되돌려도 잃는 것은 없지만, 화면이 실패로 보이지 않게 따로 다뤄야 한다.
+  - 계산 열과 `GENERATED ALWAYS AS IDENTITY` 열은 미리 막지 않는다. 서버가 거절한다(`relation_details`로 미리 막을 수 있다).
+  - 실수·시각 키는 글자로 쓴 값이 서버에서 정확히 같지 않으면 영향받은 행이 0이다. 키가 고유해 다른 행을 고치지는 않는다.
+  - SQLite 트리 연결은 `temp`를 보지 못해 임시 테이블은 키를 찾지 못한다(`NoKey`). `temp` 스키마의 뷰가 같은 이름의 `main` 테이블을 가리면(`CREATE TEMP VIEW t AS SELECT … FROM main.t …`) 엔진이 뷰를 지나 `main.t`를 출처로 주고 이름도 같아 판별이 통과한다. 그 뷰가 자기 조인이면 다른 행을 가리킨다. 만들기 드문 모양이라 한계로 둔다. 저장할 때 에디터 연결에서 그 이름이 테이블인지(`pragma_table_list`) 볼 수 있다.
+  - MySQL 세션의 임시 테이블(`CREATE TEMPORARY TABLE`)이 같은 이름의 테이블을 가리면, 출처는 그 이름이지만 트리 연결의 카탈로그는 원래 테이블의 키를 준다.
+  - MySQL `TIMESTAMP` 키는 세션 시간대에 서머타임이 있으면 겹치는 한 시간의 글자가 다른 순간을 가리킬 수 있다.
+  - PostgreSQL 에디터 연결에서 커밋하지 않은 DDL(열 이름 바꾸기 등)은 트리 연결에 보이지 않아, 열 번호와 이름이 어긋날 수 있다.
 
 ## 스키마 트리
 
@@ -1010,7 +1050,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - Windows는 IANA보다 과거 서머타임 기록이 적다. 오래된 날짜(예: 한국의 1987~88년 서머타임)의 오프셋이 PostgreSQL과 다를 수 있다.
 - 정한 이유와 검토한 안은 [Task #21 수행계획서](../plans/task_21.md) 3.2절, 4.1~4.2절에 있다.
 
-**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다.
+**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`), 출처(`origin`, #70). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다. 출처는 아래 "셀 편집 준비"다. 결과마다 `Arc<[ColumnInfo]>` 하나로 들고 행이나 프레임마다 복사하지 않아, 출처로 커진 크기(열마다 수십 바이트)는 스크롤에 영향이 없다.
 
 **`ResultChunk`**: 결과 행 몇백~천 개를 행 우선으로 펼친 `Vec<Value>` 하나와 열 수. 묶음마다 할당이 한 번이다. 열 수가 0이거나 값 개수가 열 수의 배수가 아니면 만들 수 없다(`ResultError`).
 
@@ -1057,6 +1097,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 열 타입은 `text`(`ColumnKind::Text`)다. 값은 서버가 글자로 보낸 그대로라 받은 행 정렬·거르기도 글자로 한다. 머리글에 원래 타입을 보이면 수처럼 정렬될 것으로 오해하게 된다.
   - 실제 앱에서 10만 행 `COPY`의 첫 묶음은 18 ms였다. 행마다 서버가 자는 `COPY`를 도중에 취소하면 `취소됨`으로 끝나고 같은 연결이 그대로 쓰인다([6단계 보고서](../working/task_82_stage6.md)).
 - **묶음의 바이트**는 서버가 보낸 값의 바이트 길이 합이다. 행을 넣은 뒤 한도를 본다. 받는 시간은 바꾸기 전과 차이가 없다(번갈아 잰 중앙값 436.3 ms → 434.1 ms, 10만 행).
+- **결과 열의 출처**(#70): 실행할 때 `RowDescription`의 테이블 OID와 열 번호를 `ColumnOrigin::Numbered`로 둔다. 이름은 `column_origins`가 `unnest(OID 배열, 열 번호 배열)`을 `pg_class`·`pg_namespace`·`pg_attribute`에 이어 한 번에 찾는다(지운 열과 시스템 열은 빼고). 번호가 없으면 조회하지 않는다.
 
 ## PostgreSQL 드라이버의 타입 대응
 
@@ -1134,11 +1175,12 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **한계**: 연결 수 한도(`max_connections`)에 닿으면 취소 연결을 맺지 못한다. 프록시(ProxySQL, MaxScale, RDS Proxy 등)를 거치면 연결 번호가 서버의 번호와 달라 취소가 닿지 않을 수 있다. 창을 닫을 때 app은 취소를 최대 1초, 앱 종료 훅은 약 200 ms 기다리므로, 그 안에 KILL이 닿지 않으면 실행 중이던 쓰기는 서버에서 끝까지 실행되어 커밋될 수 있다.
   - **MySQL의 `SELECT SLEEP(n)`**: KILL을 받으면 에러 없이 `1`을 돌려준다(MariaDB는 1317). 그래서 화면은 결과가 먼저 끝난 것으로 보고 "다 받음"을 보인다. 행마다 `SLEEP`을 부르는 쿼리나 실제 오래 걸리는 쿼리는 취소됨이다.
 - **카탈로그**(`catalog.rs`): 모두 `information_schema`를 읽는다. 이름은 `CONVERT(X'…' USING utf8mb4) COLLATE utf8mb4_bin`으로 넣는다(`sql_mode`와 상관없고 대소문자만 다른 이름을 가른다).
-  - 표 둘을 이을 때(함수와 매개변수, 제약과 그 열) 스키마·테이블 열끼리 잇지 않고 둘 다 이 리터럴과 비교한다. MariaDB의 `information_schema` 열은 대소문자를 무시하는 정렬이라, 열끼리 이으면 대소문자만 다른 DB나 테이블의 것이 섞였다(#68 최종 검토). 제약의 열(`KEY_COLUMN_USAGE`)에는 종류가 없어, 대상 테이블이 있는 줄은 외래 키에만, 없는 줄은 기본 키·고유에만 잇는다. 외래 키와 그 고유 인덱스, MySQL의 검사 제약과 인덱스는 이름이 같을 수 있다.
+  - 표 둘을 이을 때(함수와 매개변수, 제약과 그 열) 스키마·테이블 열끼리 잇지 않고 둘 다 이 리터럴과 비교한다. MariaDB의 `information_schema` 열은 대소문자를 무시하는 정렬이라, 열끼리 이으면 대소문자만 다른 DB나 테이블의 것이 섞였다(#68 최종 검토). 외래 키의 열은 제약의 열(`KEY_COLUMN_USAGE`)에서 대상 테이블이 있는 줄만 잇는다(그 표에는 제약 종류가 없다). 기본 키·고유 제약의 열은 같은 이름의 인덱스(`STATISTICS`, 순서는 `SEQ_IN_INDEX`)에서 읽는다(#70). MySQL 서버는 `KEY_COLUMN_USAGE`에 함수 키 부분을 넣지 않아 열이 모자랐다. 함수 키 부분은 식 글자(`EXPRESSION`, MySQL만)를 열 이름 자리에 둔다. 외래 키와 그 고유 인덱스, MySQL의 검사 제약과 인덱스는 이름이 같을 수 있다.
   - `schemas`: DB 목록에서 시스템 DB(`mysql`, `information_schema`, `performance_schema`, `sys`)를 뺀 이름순. `relations`: 테이블(`BASE TABLE`, MariaDB `SYSTEM VERSIONED`)과 뷰(`VIEW`, `SYSTEM VIEW`), MariaDB `SEQUENCE`는 넣지 않는다. `columns`: 정의 순서, 타입은 `COLUMN_TYPE`, 키는 `COLUMN_KEY = 'PRI'`. `search_path`: `DATABASE()`가 있으면 그 하나, 없으면 빈 목록.
   - **권한 있는 객체만 보인다.** MySQL에는 PostgreSQL 시스템 카탈로그처럼 권한과 상관없이 읽을 곳이 없다.
   - MariaDB의 열 타입은 표시 폭을 붙인다(`int(10) unsigned`). 서버 문자열을 그대로 보인다.
   - 1만 테이블 DB의 관계 목록(5회 중앙값): MySQL 9.7 20.8 ms, MariaDB 12.3 63.9 ms. MariaDB의 첫 조회는 테이블 정의 캐시가 비어 944 ms였다. 조회는 트리 전용 연결에서 하므로 에디터는 막히지 않는다.
+- **결과 열의 출처**(#70): 열 정의의 `schema`·`org_table`·`org_name`이 모두 있고 UTF-8이면 `ColumnOrigin::Named`로 둔다. 식 열은 셋이 비어 온다. 뷰 열은 뷰 이름을 준다.
 
 ## MySQL 드라이버의 타입 대응
 
@@ -1200,6 +1242,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   | 연결 스레드가 끝남 | `QueryError::ConnectionLost` |
 
 - **카탈로그**(`catalog.rs`): 스키마는 붙인 DB에서 `temp`를 뺀 것이다. 트리 연결은 `ATTACH`하지 않으므로 늘 `main` 하나이고, 에디터 연결에서 `ATTACH`한 DB는 트리에 보이지 않는다. 관계는 테이블·가상 테이블(`Table`)과 뷰이고 `sqlite_` 내부 테이블과 그림자 테이블은 뺀다. 열은 숨은 열을 빼고 생성 열을 넣는다. `INTEGER PRIMARY KEY`는 NOT NULL로 보고, 그 밖의 기본 키 열은 SQLite가 NULL을 받으므로 선언대로다. 1만 테이블의 관계 목록은 31 ms다(release, 연결 뒤 첫 조회).
+- **결과 열의 출처**(#70): `sqlite3_column_database_name`·`_table_name`·`_origin_name`으로 채운다. 이 함수는 `SQLITE_ENABLE_COLUMN_METADATA`로 빌드해야 있는데, rusqlite가 함께 빌드하는 SQLite(`libsqlite3-sys`의 `bundled`)는 늘 켠다. rowid 별칭 열과 `rowid`도 출처가 있다. 임시 테이블은 `temp`, 붙인 DB는 그 이름이다.
 - **테스트**는 임시 폴더의 파일로 하고 Docker가 필요 없다. 10만 행을 받는 시간은 정수 열 하나 17 ms, 여섯 열 56 ms다(release).
 
 ## SQLite 드라이버의 타입 대응

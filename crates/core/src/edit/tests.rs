@@ -55,7 +55,7 @@ fn constraint(kind: ConstraintKind, columns: &[&str]) -> ObjectInfo {
 #[test]
 fn single_relation_select_is_editable() {
     let origins = app_t(&["id", "name"]);
-    let cases: [(&str, SqlDialect); 8] = [
+    let cases: [(&str, SqlDialect); 9] = [
         (
             "SELECT id, name FROM app.t WHERE id > 1 ORDER BY 2",
             Postgres,
@@ -70,6 +70,11 @@ fn single_relation_select_is_editable() {
         (
             "SELECT DISTINCT id, name FROM t GROUP BY id, name",
             Postgres,
+        ),
+        // 결과 열 자리 밖의 서브쿼리는 행을 거르기만 한다.
+        (
+            "SELECT id, name FROM t WHERE id IN (SELECT id FROM t WHERE name > 'a')",
+            Sqlite,
         ),
     ];
     for (sql, dialect) in cases {
@@ -123,6 +128,9 @@ fn joins_subqueries_and_set_operations_are_not_editable() {
     let cases = [
         "SELECT a.id, b.name FROM t a JOIN t b ON a.parent = b.id",
         "SELECT a.id, b.name FROM t a, t b",
+        // 결과 열 자리의 서브쿼리는 다른 행을 읽는다. SQLite 엔진은 이 열에도 `t.name`을 출처로 준다.
+        "SELECT id, (SELECT name FROM t x WHERE x.id = t.id + 1) FROM t",
+        "SELECT id, coalesce((select name from t x limit 1), '') AS n FROM t",
         "SELECT id, name FROM (SELECT id, name FROM t) s",
         "WITH s AS (SELECT id, name FROM t) SELECT id, name FROM s",
         "SELECT id, name FROM t UNION SELECT id, name FROM t",

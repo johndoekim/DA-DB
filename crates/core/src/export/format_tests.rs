@@ -159,6 +159,14 @@ fn sql_literals_follow_dialect() {
         sql(&Value::TimestampTz(utc), Postgres),
         "'2026-12-13 10:00:00+09'"
     );
+
+    // MySQL 서버의 0000년(천문 연도 0년)은 0000으로 쓴다. 기원전 표기는 MySQL 서버가 0001년으로 읽는다.
+    let year_zero = Value::Date(date(0, 1, 1));
+    assert_eq!(sql(&year_zero, MySql), "'0000-01-01'");
+    assert_eq!(sql(&year_zero, Postgres), "'0001-01-01 BC'");
+    let midnight = Value::Timestamp(Timestamp::new(date(0, 3, 1), time(0, 0)).unwrap());
+    assert_eq!(sql(&midnight, MySql), "'0000-03-01 00:00:00'");
+    assert_eq!(sql(&Value::Date(date(-1, 1, 1)), MySql), "'0002-01-01 BC'");
 }
 
 #[test]
