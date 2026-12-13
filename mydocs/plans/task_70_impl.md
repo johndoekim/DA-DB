@@ -167,7 +167,7 @@
 
 ## 마무리: 최종 보고서와 PR
 
-- [ ] **1. 최종 보고서**: `mydocs/report/task_70_report.md`
-- [ ] **2. 커밋**: `Task #70: 최종 보고서`
+- [x] **1. 최종 보고서**: `mydocs/report/task_70_report.md`
+- [x] **2. 커밋**: `Task #70: 최종 보고서`
 - [ ] **3. push와 PR 생성**: PR 템플릿을 따르고 `closes #70`으로 끝낸다(이어서 진행 지시).
 - [ ] **4. CI 통과 뒤 머지**: `gh pr merge <번호> --merge --delete-branch`, `git switch main`, `git pull --ff-only`
