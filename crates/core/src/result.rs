@@ -358,6 +358,60 @@ impl ResultRows {
         order
     }
 
+    /// 저장한 편집(#71)을 반영한 새 저장소. `cells`는 (받은 행, 열, 새 값)이고, `removed`는 지운 받은 행 번호(오름차순)다.
+    /// 번호는 반영하기 전의 받은 행 번호다.
+    ///
+    /// 바뀐 칸이나 지운 행이 든 묶음만 새로 만들고, 나머지 묶음은 이 저장소와 나눠 가진다. 이 저장소(고정 탭, 쓰는 작업이
+    /// 든 사본)는 바뀌지 않는다. 범위 밖의 행·열은 건너뛴다. 행이 모두 지워진 묶음은 남기지 않는다.
+    #[must_use]
+    pub fn with_saved_edits(
+        &self,
+        mut cells: Vec<(usize, usize, Value)>,
+        removed: &[usize],
+    ) -> Self {
+        cells.sort_by_key(|&(row, col, _)| (row, col));
+        let mut cells = cells.into_iter().peekable();
+        let mut saved = Self::new(Arc::clone(&self.columns));
+        for (chunk, &start) in self.chunks.iter().zip(&self.chunk_starts) {
+            let end = start + chunk.row_count();
+            let gone = &removed[removed.partition_point(|&row| row < start)
+                ..removed.partition_point(|&row| row < end)];
+            let mut changed = Vec::new();
+            while let Some((row, col, value)) = cells.next_if(|&(row, _, _)| row < end) {
+                if row >= start && col < chunk.width() {
+                    changed.push((row - start, col, value));
+                }
+            }
+            if gone.is_empty() && changed.is_empty() {
+                saved.chunk_starts.push(saved.row_count);
+                saved.row_count += chunk.row_count();
+                saved.chunks.push(Arc::clone(chunk));
+                continue;
+            }
+            let mut values = chunk.values.clone();
+            for (row, col, value) in changed {
+                values[row * chunk.width + col] = value;
+            }
+            let values: Vec<Value> = values
+                .chunks(chunk.width)
+                .enumerate()
+                .filter(|(row, _)| gone.binary_search(&(start + row)).is_err())
+                .flat_map(|(_, row)| row.iter().cloned())
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            let rebuilt = ResultChunk {
+                width: chunk.width,
+                values,
+            };
+            saved.chunk_starts.push(saved.row_count);
+            saved.row_count += rebuilt.row_count();
+            saved.chunks.push(Arc::new(rebuilt));
+        }
+        saved
+    }
+
     /// `col`열 값의 참조를 받은 순서로 모은다. 행마다 셀을 찾는 이진 탐색을 하지 않으려고 쓴다(정렬, 거르기).
     /// `col`이 범위 밖이면 빈 배열이다.
     pub(crate) fn column_values(&self, col: usize) -> Vec<&Value> {
@@ -527,6 +581,77 @@ mod tests {
             rows.cell(1500, 0).unwrap(),
             copy.cell(1500, 0).unwrap()
         ));
+    }
+
+    /// 두 열, 묶음 셋(2행, 3행, 1행). 첫 열은 받은 행 번호다.
+    fn three_chunks() -> ResultRows {
+        let mut rows = ResultRows::new(two_columns());
+        for range in [0..2, 2..5, 5..6] {
+            let values = range.flat_map(|row| [Value::Int(row), Value::Int(row * 10)]);
+            rows.push_chunk(ResultChunk::new(2, values.collect()).unwrap())
+                .unwrap();
+        }
+        rows
+    }
+
+    fn first_column(rows: &ResultRows) -> Vec<Value> {
+        (0..rows.row_count())
+            .map(|row| rows.cell(row, 0).unwrap().clone())
+            .collect()
+    }
+
+    #[test]
+    fn rows_with_saved_edits_share_untouched_chunks() {
+        let rows = three_chunks();
+
+        let saved = rows.with_saved_edits(
+            vec![(3, 1, Value::Text("x".into())), (2, 0, Value::Null)],
+            &[],
+        );
+
+        assert_eq!(saved.row_count(), 6);
+        assert_eq!(saved.cell(3, 1), Some(&Value::Text("x".into())));
+        assert_eq!(saved.cell(2, 0), Some(&Value::Null));
+        assert_eq!(saved.cell(4, 1), Some(&Value::Int(40)));
+        assert!(Arc::ptr_eq(&saved.chunks[0], &rows.chunks[0]));
+        assert!(!Arc::ptr_eq(&saved.chunks[1], &rows.chunks[1]));
+        assert!(Arc::ptr_eq(&saved.chunks[2], &rows.chunks[2]));
+        // 원래 저장소는 그대로다.
+        assert_eq!(rows.cell(3, 1), Some(&Value::Int(30)));
+        assert_eq!(rows.cell(2, 0), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn rows_with_saved_edits_remove_rows() {
+        let rows = three_chunks();
+
+        let saved = rows.with_saved_edits(vec![(4, 1, Value::Int(-4))], &[0, 1, 3, 5]);
+
+        assert_eq!(saved.row_count(), 2);
+        assert_eq!(first_column(&saved), [Value::Int(2), Value::Int(4)]);
+        assert_eq!(saved.cell(1, 1), Some(&Value::Int(-4)));
+        // 행이 모두 지워진 묶음(첫째, 셋째)은 남지 않는다.
+        assert_eq!(saved.chunks.len(), 1);
+        assert_eq!(saved.chunk_starts, [0]);
+        assert_eq!(rows.row_count(), 6);
+    }
+
+    #[test]
+    fn rows_with_saved_edits_skip_cells_out_of_range() {
+        let rows = three_chunks();
+
+        let saved = rows.with_saved_edits(
+            vec![
+                (6, 0, Value::Null),
+                (1, 2, Value::Null),
+                (1, 0, Value::Int(-1)),
+            ],
+            &[9],
+        );
+
+        assert_eq!(saved.row_count(), 6);
+        assert_eq!(saved.cell(1, 0), Some(&Value::Int(-1)));
+        assert!(Arc::ptr_eq(&saved.chunks[1], &rows.chunks[1]));
     }
 
     #[test]

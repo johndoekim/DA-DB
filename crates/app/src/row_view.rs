@@ -43,11 +43,55 @@ impl RowView {
     pub fn is_filtered(&self) -> bool {
         matches!(self, Self::Filtered(_))
     }
+
+    /// 받은 행에서 `removed`(오름차순 받은 행 번호)를 뺀 뒤의 보기(#71 저장한 삭제). 정렬·거르기를 다시 하지 않는다.
+    /// 남은 행의 차례는 그대로이고, 뒤 번호는 뺀 만큼 당긴다.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "저장한 뒤 반영(#71 4단계)에서 쓴다")
+    )]
+    pub fn without_rows(&self, removed: &[usize]) -> Self {
+        let keep = |order: &[u32]| -> Arc<[u32]> {
+            order
+                .iter()
+                .filter_map(|&row| {
+                    let row_ix = row as usize;
+                    if removed.binary_search(&row_ix).is_ok() {
+                        return None;
+                    }
+                    let before = u32::try_from(removed.partition_point(|&gone| gone < row_ix))
+                        .expect("지운 행 수는 받은 행 번호(u32)보다 작다");
+                    Some(row - before)
+                })
+                .collect()
+        };
+        match self {
+            Self::Received => Self::Received,
+            Self::Sorted(order) => Self::Sorted(keep(order)),
+            Self::Filtered(order) => Self::Filtered(keep(order)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::RowView;
+
+    #[test]
+    fn row_view_without_removed_rows() {
+        assert_eq!(RowView::Received.without_rows(&[1]), RowView::Received);
+        let sorted = RowView::Sorted([4, 0, 3, 1, 2].into());
+        assert_eq!(
+            sorted.without_rows(&[1, 3]),
+            RowView::Sorted([2, 0, 1].into())
+        );
+        let filtered = RowView::Filtered([5, 2, 0].into());
+        assert_eq!(
+            filtered.without_rows(&[0, 3]),
+            RowView::Filtered([3, 1].into())
+        );
+        assert_eq!(filtered.without_rows(&[]), filtered);
+    }
 
     #[test]
     fn received_shows_every_row() {
