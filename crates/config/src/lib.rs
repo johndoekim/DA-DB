@@ -17,8 +17,8 @@ mod ssh;
 mod workspace;
 
 pub use file::{
-    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
-    parse_connections, render_connections, save_connections,
+    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections, default_config_dir,
+    load_connections, parse_connections, render_connections, save_connections,
 };
 pub use history::{
     HISTORY_DIR, HISTORY_FILE, HISTORY_SETTINGS_FILE, HISTORY_VERSION, HistoryEntry, HistoryLog,

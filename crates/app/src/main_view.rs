@@ -4423,6 +4423,224 @@ mod tests {
         assert_eq!(saved[0].name, "이름 20");
     }
 
+    /// 저장소의 마지막 저장 실패 문구.
+    fn store_error(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<String> {
+        cx.update(|cx| view.read(cx).store.read(cx).save_error().map(str::to_owned))
+    }
+
+    /// 첫 프로필의 이름을 바꾸고 비밀번호 일 `change`와 함께 저장하고 끝나기를 기다린다.
+    fn resave(cx: &mut TestAppContext, view: &Entity<MainView>, name: &str, change: SecretChange) {
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let mut profile = profiles(cx, view)[0].clone();
+        profile.name = name.into();
+        store.update(cx, |store, cx| {
+            store.upsert(profile, SecretChanges::password(change), cx);
+        });
+        wait_saved(cx, view);
+    }
+
+    /// 연결 파일 자리에 폴더를 두어 읽기와 쓰기가 실패하게 한다. 돌려받은 내용으로 [`restore_file`]한다.
+    fn break_file(fx: &Fixture) -> String {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        text
+    }
+
+    fn restore_file(fx: &Fixture, text: &str) {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_save_keeps_keychain_work_for_next_save(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let text = break_file(&fx);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
+        assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+        // 파일에 없는 변경의 비밀번호를 키체인에 먼저 쓰지 않는다.
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "로컬 PG 3", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(id).as_deref(), Some("new-pw"));
+        assert!(fx.file().contains("로컬 PG 3"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn failed_remove_deletes_password_on_next_save(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let gone = save_profile(
+            cx,
+            &view,
+            "지울 PG",
+            PasswordStorage::Keychain,
+            Some("pw-1"),
+        );
+        save_profile(
+            cx,
+            &view,
+            "남길 PG",
+            PasswordStorage::Keychain,
+            Some("pw-2"),
+        );
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let text = break_file(&fx);
+
+        store.update(cx, |store, cx| store.remove(gone, cx));
+        wait_saved(cx, &view);
+
+        assert!(store_error(cx, &view).is_some());
+        // 파일에는 아직 그 연결이 있어, 다시 열면 그 비밀번호로 연결할 수 있어야 한다.
+        assert_eq!(fx.password(gone).as_deref(), Some("pw-1"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "남길 PG 2", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(gone), None);
+        assert!(!fx.file().contains("지울 PG"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn connect_after_failed_save_uses_pending_password(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        // 가짜 드라이버는 wrong으로 시작하는 비밀번호를 거절한다.
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("wrong-old"),
+        );
+        break_file(&fx);
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("pw-new")),
+        );
+        assert!(store_error(cx, &view).is_some());
+
+        double_click(cx, handle, 0);
+
+        wait_connected(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some("wrong-old"));
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_failure_removes_old_password(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        // 쓰기 한 번만 실패한다. 이어서 옛 항목을 지우는 일은 된다.
+        fx.keychain
+            .fail_next(id, SecretKind::Password, InjectedFailure::Access);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(fx.password(id), None);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결할 때 묻는다"), "{error}");
+        assert!(!error.contains("new-pw"), "{error}");
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_and_delete_failure_tells_old_password_stays(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        fx.keychain.fail_always(id, SecretKind::Password);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+        fx.keychain.stop_failing(id, SecretKind::Password);
+
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했고 옛 비밀번호도 지우지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결하면 옛 비밀번호를 쓴다"), "{error}");
+    }
+
+    #[gpui_kit::test]
+    fn file_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let elsewhere = format!("{}\n# 다른 앱이 고쳤다\n", fx.file());
+        std::fs::write(&path, &elsewhere).unwrap();
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), elsewhere);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다"),
+            "{error}"
+        );
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+    }
+
     #[gpui_kit::test]
     fn unreadable_file_is_not_overwritten(cx: &mut TestAppContext) {
         cx.executor().allow_parking();

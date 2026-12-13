@@ -80,11 +80,12 @@ const WINDOW_TITLE: &str = "DA-DB";
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
 
 fn main() {
+    let config_dir = ConfigDirLookup::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            if let Err(err) = open_main_window(cx) {
+            if let Err(err) = open_main_window(config_dir, cx) {
                 report_startup_failure(&err);
                 // 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고, `run`이
                 // 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
@@ -93,7 +94,40 @@ fn main() {
         });
 }
 
-fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
+/// 설정 폴더 찾기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른 스레드에서
+/// 찾는다(#72).
+enum ConfigDirLookup {
+    /// 환경변수로 받았거나, 스레드를 띄우지 못해 바로 찾은 폴더.
+    Ready(Option<PathBuf>),
+    Finding(std::thread::JoinHandle<Option<PathBuf>>),
+}
+
+impl ConfigDirLookup {
+    fn start() -> Self {
+        if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
+            return Self::Ready(Some(PathBuf::from(dir)));
+        }
+        std::thread::Builder::new()
+            .name("dadb-config-dir".into())
+            .spawn(dadb_config::default_config_dir)
+            .map_or_else(
+                |_| Self::Ready(dadb_config::default_config_dir()),
+                Self::Finding,
+            )
+    }
+
+    fn finish(self) -> Option<PathBuf> {
+        match self {
+            Self::Ready(dir) => dir,
+            // 찾다가 멈췄으면(패닉) 여기서 다시 찾는다.
+            Self::Finding(handle) => handle
+                .join()
+                .unwrap_or_else(|_| dadb_config::default_config_dir()),
+        }
+    }
+}
+
+fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result<()> {
     // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
     let probes = Probes {
         startup: probe_path(std::env::var_os(STARTUP_PROBE_ENV)),
@@ -148,10 +182,7 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
     anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
-    let config_dir = std::env::var_os(CONFIG_DIR_ENV)
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(dadb_config::default_config_dir);
+    let config_dir = config_dir.finish();
     let storage = Storage {
         config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),

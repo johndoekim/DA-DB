@@ -591,6 +591,16 @@ impl SecretChanges {
         Self([change, SecretChange::Keep, SecretChange::Keep])
     }
 
+    /// 모든 종류의 항목을 지운다(연결을 지울 때).
+    #[must_use]
+    pub fn delete_all() -> Self {
+        Self([
+            SecretChange::Delete,
+            SecretChange::Delete,
+            SecretChange::Delete,
+        ])
+    }
+
     /// `kind`에 할 일.
     #[must_use]
     pub fn get(&self, kind: SecretKind) -> &SecretChange {
