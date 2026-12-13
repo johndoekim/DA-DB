@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use dadb_config::{
     ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId, FolderItem,
-    MoveTarget, ProfileTarget,
+    MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
     AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
@@ -86,6 +86,8 @@ const MENU_DISCONNECT: &str = "끊기";
 const MENU_NEW_FOLDER: &str = "새 폴더";
 const MENU_RENAME_FOLDER: &str = "이름 바꾸기";
 const MENU_MOVE: &str = "폴더로 옮기기";
+/// 옮길 곳에 같은 이름의 폴더가 있어 고를 수 없는 항목에 붙이는 글.
+const MOVE_NAME_TAKEN: &str = "같은 이름이 있다";
 
 gpui_kit::actions!(
     connection_panel,
@@ -386,6 +388,7 @@ impl ConnectionPanel {
     ) -> Self {
         bind_keys(cx);
         let observe = cx.observe(&store, |panel, _, cx| {
+            panel.forget_removed_folders(cx);
             panel.rebuild_rows(cx);
             cx.notify();
         });
@@ -1019,8 +1022,8 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    /// 접은 `folder` 안(아래 폴더 포함)의 열린 연결(연결 중, 연결됨) 수.
-    fn open_inside(&self, folder: FolderId, cx: &App) -> usize {
+    /// 접은 `folder` 안(아래 폴더 포함)의 열린 연결(연결 중, 연결됨) 수와 그 가운데 운영 연결 수.
+    fn open_inside(&self, folder: FolderId, cx: &App) -> HiddenOpen {
         let list = self.store.read(cx).list();
         self.lives
             .iter()
@@ -1031,11 +1034,23 @@ impl ConnectionPanel {
                 )
             })
             .filter_map(|live| live.key.saved())
-            .filter(|id| {
-                list.folder_of(*id)
-                    .is_some_and(|inside| list.is_within(inside, folder))
+            .filter_map(|id| {
+                let inside = list.folder_of(id)?;
+                list.is_within(inside, folder)
+                    .then(|| list.connections().iter().find(|profile| profile.id == id))
+                    .flatten()
             })
-            .count()
+            .fold(HiddenOpen::default(), |hidden, profile| HiddenOpen {
+                open: hidden.open + 1,
+                production: hidden.production
+                    + usize::from(profile.tag == ConnectionTag::Production),
+            })
+    }
+
+    /// 지운 폴더를 접은 폴더 집합에서 뺀다.
+    fn forget_removed_folders(&mut self, cx: &App) {
+        let list = self.store.read(cx).list();
+        self.collapsed.retain(|id| list.folder(*id).is_some());
     }
 
     /// `live` 연결의 트리 모델.
@@ -1691,7 +1706,11 @@ impl ConnectionPanel {
         let id = folder.id;
         let theme = cx.theme();
         let open = !self.collapsed.contains(&id);
-        let hidden_open = if open { 0 } else { self.open_inside(id, cx) };
+        let hidden = if open {
+            HiddenOpen::default()
+        } else {
+            self.open_inside(id, cx)
+        };
         let toggle = div()
             .id(("folder-toggle", index))
             .w(TOGGLE_WIDTH)
@@ -1722,9 +1741,22 @@ impl ConnectionPanel {
                     .min_w_0()
                     .text_ellipsis(),
             )
-            .when(hidden_open > 0, |row| {
+            // 숨은 열린 운영 연결은 연결 행과 같은 운영 표시로 알린다(CLAUDE.md 7절).
+            .when(hidden.production > 0, |row| {
                 row.child(
-                    Label::new(folder_open_text(hidden_open))
+                    Label::new("운영")
+                        .id(("folder-tag", index))
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(theme.danger)
+                        .text_color(danger_text(theme)),
+                )
+            })
+            .when(hidden.open > 0, |row| {
+                row.child(
+                    Label::new(folder_open_text(hidden.open))
                         .id(("folder-open", index))
                         .flex_none()
                         .text_xs()
@@ -2117,7 +2149,7 @@ fn folder_menu(
 }
 
 /// "폴더로 옮기기" 하위 메뉴: 맨 위와 옮길 수 있는 폴더(경로로 적는다). 지금 있는 곳은 표시하고 고를 수 없다.
-/// 폴더가 하나도 없으면 넣지 않는다.
+/// 폴더를 옮길 때 같은 이름의 폴더가 있는 곳은 까닭을 붙이고 고를 수 없다. 폴더가 하나도 없으면 넣지 않는다.
 fn move_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
@@ -2135,7 +2167,7 @@ fn move_menu(
         }
         list.move_targets(item)
             .into_iter()
-            .map(|target| (place_text(list, target.to), target))
+            .map(|target| (move_target_text(list, target), target))
             .collect()
     };
     let panel = panel.clone();
@@ -2144,8 +2176,8 @@ fn move_menu(
             let (panel, to) = (panel.clone(), target.to);
             menu = menu.item(
                 PopupMenuItem::new(label.clone())
-                    .checked(target.current)
-                    .disabled(target.current)
+                    .checked(target.state == TargetState::Current)
+                    .disabled(target.state != TargetState::Open)
                     .on_click(move |_, _, cx| {
                         panel
                             .update(cx, |panel, cx| panel.move_item(item, to, cx))
@@ -2221,6 +2253,23 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+/// 옮기기 하위 메뉴 항목 글: 위치 글([`place_text`]). 같은 이름의 폴더가 있어 옮길 수 없으면 그 까닭을 붙인다.
+fn move_target_text(list: &ConnectionList, target: MoveTarget) -> String {
+    let place = place_text(list, target.to);
+    match target.state {
+        TargetState::NameTaken => format!("{place} ({MOVE_NAME_TAKEN})"),
+        TargetState::Open | TargetState::Current => place,
+    }
+}
+
+/// 접은 폴더 안의 열린 연결(연결 중, 연결됨).
+#[derive(Debug, Default, Clone, Copy)]
+struct HiddenOpen {
+    open: usize,
+    /// 그 가운데 운영 연결.
+    production: usize,
 }
 
 /// 접은 폴더 안에 열린 연결이 있다는 표시.
@@ -2439,11 +2488,16 @@ impl Render for ConnectionPanel {
                     .id("conn-load-error")
                     .text_color(danger),
             ),
-            StoreState::Ready if store.profiles().is_empty() => Some(
-                Label::new("저장된 연결이 없다")
-                    .id("conn-empty")
-                    .text_color(muted),
-            ),
+            // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
+            StoreState::Ready
+                if store.profiles().is_empty() && store.list().folders().is_empty() =>
+            {
+                Some(
+                    Label::new("저장된 연결이 없다")
+                        .id("conn-empty")
+                        .text_color(muted),
+                )
+            }
             StoreState::Loading | StoreState::Ready => None,
         };
 

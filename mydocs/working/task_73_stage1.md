@@ -43,6 +43,8 @@
 ## 2. 계획과 달라진 점
 
 - `add_folder`가 id를 받지 않고 시각(`now`)을 받아 스스로 만든다. 구현계획서의 `new_folder_id`는 두지 않았다. 부르는 쪽이 id를 따로 만들다 겹칠 일이 없다.
+- `from_parts`가 연결·폴더·배치 세 목록 대신 `(entries: Vec<(ConnectionProfile, Option<FolderId>)>, folders)`를 받는다. 파일의 연결 기록이 자기 폴더를 함께 가지므로 배치를 따로 모으지 않고, "없는 연결을 가리키는 배치"라는 경우가 생기지 않는다.
+- `MoveTarget`의 `current: bool`은 4단계 검토에서 `state: TargetState`(`Open`, `Current`, `NameTaken`)로 바뀌었다(같은 이름이 있는 곳을 메뉴에서 미리 막으려고). 4단계 보고서 5절에 있다.
 - `move_connection`·`move_folder` 두 함수 대신 `move_item(FolderItem, to)` 하나다. 패널 메뉴가 연결과 폴더를 같은 길로 옮긴다.
 - `persist`의 키체인 일 없는 저장(`Option<SecretJob>`)은 3단계에서 폴더 조작과 함께 더한다(1단계에서는 쓰는 곳이 없다).
 - 측정용 예시 연결 파일을 형식 7로 올렸다(계획에는 4단계에 씨앗을 따로 만든다고 했다). 형식을 올리면 이 파일도 올리게 테스트가 막는다.

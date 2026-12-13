@@ -227,7 +227,7 @@ impl ConnectionStore {
         self.change_folders(cx, |list| list.move_item(item, to))
     }
 
-    /// 폴더 일 하나를 하고 성공하면 저장한다(키체인 일은 없다).
+    /// 폴더 일 하나를 하고 목록이 바뀌었으면 저장한다(키체인 일은 없다).
     fn change_folders<T>(
         &mut self,
         cx: &mut Context<Self>,
@@ -236,9 +236,14 @@ impl ConnectionStore {
         if self.state != StoreState::Ready {
             return Err(NOT_EDITABLE.to_owned());
         }
+        let before = self.list.clone();
         let done = change(&mut self.list).map_err(|err| err.text().to_owned())?;
-        self.persist(None, cx);
-        cx.notify();
+        // 같은 이름으로 바꾸거나 지금 자리로 옮기면 바뀐 것이 없다. 파일을 다시 쓰지 않는다(다른 곳에서 바뀐 파일이면
+        // 아무것도 바꾸지 않은 조작에 저장 실패가 뜨지 않게).
+        if self.list != before {
+            self.persist(None, cx);
+            cx.notify();
+        }
         Ok(done)
     }
 

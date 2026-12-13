@@ -7,7 +7,7 @@
 release 앱을 띄우고, 시스템 입력(SendInput)으로 실제 키를 보내 Microsoft IME가 조합하게 한다. 결과 문자열은 UI Automation으로
 입력란 값을 읽어 기대값과 비교한다. 조합 표시(1번)와 후보창 위치(5번)는 화면 캡처를 사람이(또는 AI가) 보고 판정한다.
 
-대상 입력란(접근성 이름): SQL 에디터, 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일, SSH 탭의 SSH 호스트,
+대상 입력란(접근성 이름): SQL 에디터, 폴더 대화상자의 폴더 이름(#73), 그리고 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일, SSH 탭의 SSH 호스트,
 SSH 사용자, 키 파일(#29), 파일 DB의 파일. 비밀번호 입력란은
 한글 조합을 받지 않는 것이 정상이라 뺀다. 대화상자 입력란은 창 왼쪽 연결 패널의 "+ 새 연결" 버튼을 눌러 대화상자를 연 뒤에
 확인한다. 버튼은 UI Automation(InvokePattern)으로 누르고, 그 패턴이 없으면 버튼 가운데를 마우스로 누른다.
@@ -30,6 +30,8 @@ Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않�
 C3는 입력란이 닫히고 셀 이름이 '한글'인지 본 뒤 F2로 다시 연다. 끝나면 Esc로 입력란을 닫는다. 셀 값은 같은 셀에서 F7로 값 패널을
 열고, '고치기' 단추가 있으면 누른다. 여러 줄 에디터라 C3는 SQL 에디터처럼 '한글' + 줄바꿈이다. 적용하지 않은 글과 셀 변경은
 저장하지 않고 앱을 끝낸다.
+폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "+ 폴더" 버튼으로 연다. 그 창의 Enter는 저장이라 C3는 연결
+파일에 name = "한글"이 하나 더 생겼는지 보고 다시 연다(저장한 새 폴더가 골라져 다음 폴더는 그 안에 생긴다). 끝나면 Esc로 닫는다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
 저장"을 끈다(SSH 탭은 "키 암호를 키체인에 저장"도). C3의 Enter가 연결을 저장해도 실제 키체인에 항목이 생기지 않게 하려는 것이다. 끝난 뒤 그래도 생긴 항목이 있으면
@@ -75,7 +77,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '폴더 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -441,6 +443,42 @@ function Open-CellEditorAgain {
   }
 }
 
+# 연결 패널의 "+ 폴더"를 눌러 폴더 대화상자를 연다(#73). 이미 열려 있으면 그대로 둔다.
+function Open-FolderDialog {
+  if (Find-Named '폴더 이름') { return }
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    $button = Find-Named '+ 폴더'
+    if ($button -and $button.Current.IsEnabled) { break }
+    if ((Get-Date) -gt $deadline) { throw "'+ 폴더' 버튼을 찾지 못했거나 누를 수 없다" }
+    Start-Sleep -Milliseconds 200
+  } while ($true)
+  Invoke-Element $button
+  $deadline = (Get-Date).AddSeconds(5)
+  while (-not (Find-Named '폴더 이름')) {
+    if ((Get-Date) -gt $deadline) { throw '폴더 대화상자가 열리지 않았다' }
+    Start-Sleep -Milliseconds 200
+  }
+  '폴더 대화상자를 열었다' | Out-Host
+}
+
+# 폴더 이름의 C3. Enter는 저장이고 대화상자를 닫는다. 마지막 글자까지 들어갔는지는 저장된 이름으로 보고, 다시 연다.
+function Invoke-FolderEnterCase {
+  $before = Measure-Saved 'name' '한글'
+  $element = Find-Named '폴더 이름'
+  if (-not $element) { throw '입력란을 찾지 못했다: 폴더 이름' }
+  Clear-Target $element
+  Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN
+  $deadline = (Get-Date).AddSeconds(3)
+  while ((Measure-Saved 'name' '한글') -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+  $ok = ((Measure-Saved 'name' '한글') -gt $before) -and -not (Find-Named '폴더 이름')
+  $line = "폴더 이름 C3: {0} (Enter로 저장, name = '한글')" -f $(if ($ok) { '통과' } else { '실패' })
+  $line | Out-Host
+  $script:report += $line
+  if (-not $ok) { $script:failed++ }
+  Open-FolderDialog
+}
+
 # 칸 입력란의 C3. Enter는 글을 셀에 적용하고 입력란을 닫는다. 마지막 글자까지 들어갔는지는 셀 이름으로 보고, 다시 연다.
 function Invoke-CellEnterCase([string]$target) {
   $element = Find-Named $target
@@ -637,6 +675,7 @@ try {
     $isTable = $target -eq '테이블 이름'
     $isCell = $target -eq '셀 값 편집'
     $isPanel = $target -eq '셀 값'
+    $isFolder = $target -eq '폴더 이름'
     if (($isFilter -or $isTable -or $isCell -or $isPanel) -and -not $Connect) {
       $line = "${target}: 건너뜀(결과가 있어야 열린다. -Connect를 주면 확인한다)"
       $line | Out-Host
@@ -648,6 +687,7 @@ try {
     if ($isTable) { Open-ExportTable }
     if ($isCell) { Open-CellEditor }
     if ($isPanel) { Open-PanelEditor }
+    if ($isFolder) { Open-FolderDialog }
     if ($DialogFields -contains $target) { Open-ConnectionDialog; Select-DialogForm $target }
     Invoke-Case $target 'C1' {
       Set-Hangul $true
@@ -661,6 +701,9 @@ try {
     }
     elseif ($isCell) {
       Invoke-CellEnterCase $target
+    }
+    elseif ($isFolder) {
+      Invoke-FolderEnterCase
     }
     elseif ($isHistory) {
       # 기록 창의 Enter는 고른 기록을 에디터에 넣고 창을 닫는다. 조합 확정은 C1·C2와 C4~C8이 본다.
@@ -735,6 +778,12 @@ try {
       Send-Vk 0x1B
       Start-Sleep -Milliseconds 300
       if (Find-Named '저장 위치 고르기…') { throw '내보내기 창이 Esc로 닫히지 않았다' }
+    }
+    if ($isFolder) {
+      # 새 연결 대화상자를 열기 전에 폴더 대화상자를 닫는다(Esc).
+      Send-Vk 0x1B
+      Start-Sleep -Milliseconds 300
+      if (Find-Named '폴더 이름') { throw '폴더 대화상자가 Esc로 닫히지 않았다' }
     }
     if ($isCell) {
       # 값 패널을 열기 전에 칸 입력란을 닫는다(Esc는 적지 않은 글을 버린다).

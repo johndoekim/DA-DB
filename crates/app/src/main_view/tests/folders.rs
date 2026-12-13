@@ -64,10 +64,18 @@ fn seeded() -> ConnectionList {
 
 /// [`seeded`] 파일을 둔 설정 폴더로 창을 열고 목록을 읽을 때까지 기다린다.
 fn open_seeded(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
+    open_list(cx, &seeded())
+}
+
+/// `list` 파일을 둔 설정 폴더로 창을 열고 목록을 읽을 때까지 기다린다.
+fn open_list(
+    cx: &mut TestAppContext,
+    list: &ConnectionList,
+) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     let fx = Fixture::new();
-    dadb_config::save_connections(fx.dir.path(), &seeded()).unwrap();
+    dadb_config::save_connections(fx.dir.path(), list).unwrap();
     let (handle, view, _) = open_with(cx, &fx, Probes::default());
     wait_ready(cx, &view);
     (handle, view, fx)
@@ -686,4 +694,160 @@ fn folders_cannot_change_unreadable_list(cx: &mut TestAppContext) {
     );
     let_settle(cx);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+/// 연결 없이 폴더만 있으면 "저장된 연결이 없다"를 보이지 않는다(폴더 행 위에 뜨지 않게).
+#[gpui_kit::test]
+fn folder_only_list_is_not_empty(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let fx = Fixture::new();
+    let (handle, view, _) = open_with(cx, &fx, Probes::default());
+    wait_ready(cx, &view);
+    assert!(exists(cx, handle, "conn-empty"));
+
+    click(cx, handle, "conn-new-folder");
+    let form = folder_form(cx, handle, &view);
+    save_folder(cx, handle, &form, "운영");
+    wait_saved(cx, &view);
+
+    assert!(!exists(cx, handle, "conn-empty"));
+    assert_eq!(outline(cx, &view), ["*▾ 운영"]);
+}
+
+/// 폴더를 옮길 곳에 같은 이름의 폴더가 있으면 그 항목은 까닭을 붙이고 고를 수 없다(누르면 메뉴가 닫히지 않고 아무것도
+/// 바뀌지 않는다). 다른 곳으로는 옮긴다.
+#[gpui_kit::test]
+fn move_folder_menu_marks_taken_names(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_seeded(cx);
+    let store = cx.update(|cx| view.read(cx).store.clone());
+    store
+        .update(cx, |store, cx| {
+            store.add_folder("서울", Some(FolderId(12)), cx)
+        })
+        .unwrap();
+    wait_saved(cx, &view);
+    let before = list(cx, &view);
+
+    let items = open_submenu(cx, handle, ("folder-item", 3usize), "폴더로 옮기기");
+    assert_eq!(
+        items,
+        ["맨 위", "운영 (같은 이름이 있다)", "운영 / 서울", "개발"]
+    );
+    click_submenu(cx, handle, 1);
+    assert!(exists(cx, handle, "submenu"), "고를 수 없는 항목이다");
+    assert_eq!(list(cx, &view), before);
+    press(cx, handle, "escape");
+
+    open_submenu(cx, handle, ("folder-item", 3usize), "폴더로 옮기기");
+    click_submenu(cx, handle, 0);
+    wait_saved(cx, &view);
+    let moved = list(cx, &view);
+    let busan = moved
+        .folders()
+        .iter()
+        .find(|f| f.id != FolderId(11) && f.name == "서울");
+    assert_eq!(busan.map(|f| f.parent), Some(None));
+}
+
+/// 트리 노드를 고른 채 위 폴더를 접으면 선택은 그 연결을 거쳐 보이는 폴더로 간다.
+#[gpui_kit::test]
+fn tree_selection_moves_to_folder_when_hidden(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_seeded(cx);
+    double_click(cx, handle, 1);
+    wait_prompt(cx, handle);
+    answer_prompt(cx, handle, &view, "pw");
+    wait_connected(cx, &view);
+    settle(cx, |cx| outline(cx, &view).len() > 6);
+    click(cx, handle, ("conn-item", 1usize));
+    press(cx, handle, "down");
+    assert!(
+        outline(cx, &view).contains(&"      *audit".to_owned()),
+        "{:?}",
+        outline(cx, &view)
+    );
+
+    click(cx, handle, ("folder-toggle", 0usize));
+
+    assert_eq!(outline(cx, &view), ["*▸ 운영", "▾ 개발", "로컬"]);
+}
+
+/// 접은 폴더 안의 열린 연결이 운영이 아니면 `열림 N`만 있고 운영 표시는 없다.
+#[gpui_kit::test]
+fn hidden_plain_connection_has_no_mark(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_seeded(cx);
+    double_click(cx, handle, 1);
+    wait_prompt(cx, handle);
+    answer_prompt(cx, handle, &view, "pw");
+    wait_connected(cx, &view);
+
+    click(cx, handle, ("folder-toggle", 0usize));
+
+    assert_eq!(
+        shown(cx, handle, ("folder-open", 0usize)).as_deref(),
+        Some("열림 1")
+    );
+    assert!(!exists(cx, handle, ("folder-tag", 0usize)));
+}
+
+/// 접은 폴더 안에 열린 운영 연결이 있으면 폴더 행에 운영 표시가 붙는다(CLAUDE.md 7절). 운영이 아니면 없다.
+#[gpui_kit::test]
+fn hidden_production_connection_is_marked(cx: &mut TestAppContext) {
+    let mut seed = seeded();
+    let mut production = profile(2, "서울 PG");
+    production.tag = ConnectionTag::Production;
+    seed.upsert(production, None);
+    let (handle, view, _fx) = open_list(cx, &seed);
+
+    click(cx, handle, ("folder-toggle", 0usize));
+    assert!(
+        !exists(cx, handle, ("folder-tag", 0usize)),
+        "열린 연결이 없다"
+    );
+    click(cx, handle, ("folder-toggle", 0usize));
+    double_click(cx, handle, 1);
+    wait_prompt(cx, handle);
+    answer_prompt(cx, handle, &view, "pw");
+    wait_connected(cx, &view);
+    click(cx, handle, ("folder-toggle", 0usize));
+
+    assert_eq!(
+        shown(cx, handle, ("folder-tag", 0usize)).as_deref(),
+        Some("운영")
+    );
+    assert_eq!(
+        shown(cx, handle, ("folder-open", 0usize)).as_deref(),
+        Some("열림 1")
+    );
+    click(cx, handle, ("folder-toggle", 0usize));
+    assert!(
+        !exists(cx, handle, ("folder-tag", 0usize)),
+        "펼친 폴더에는 없다"
+    );
+    assert!(
+        !exists(cx, handle, ("folder-tag", 1usize)),
+        "연결이 보이는 폴더에도 없다"
+    );
+}
+
+/// 같은 이름으로 바꾸면 바뀐 것이 없어 파일을 쓰지 않는다. 다른 곳에서 바뀐 파일이어도 저장 실패가 뜨지 않는다.
+#[gpui_kit::test]
+fn unchanged_rename_does_not_write(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_seeded(cx);
+    let path = fx.dir.path().join(dadb_config::CONNECTIONS_FILE);
+    let changed = format!(
+        "{}# 다른 곳에서 고침\n",
+        std::fs::read_to_string(&path).unwrap()
+    );
+    std::fs::write(&path, &changed).unwrap();
+    click(cx, handle, ("folder-item", 1usize));
+
+    click(cx, handle, "conn-edit");
+    let form = folder_form(cx, handle, &view);
+    save_folder(cx, handle, &form, "서울");
+    settle(cx, |cx| !exists(cx, handle, "folder-form-save"));
+    let_settle(cx);
+
+    assert!(!exists(cx, handle, "conn-store-error"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
 }

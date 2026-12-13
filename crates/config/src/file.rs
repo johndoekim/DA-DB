@@ -1258,6 +1258,24 @@ tls = "disable"
         assert!(text.contains("parent = \"10\""), "{text}");
     }
 
+    /// 처음 하는 일이 폴더 만들기일 수 있다. 연결 없이 폴더만 있는 목록도 쓰고 다시 읽는다.
+    #[test]
+    fn folders_without_connections_round_trip() {
+        let list = ConnectionList::from_parts(
+            Vec::new(),
+            vec![ConnectionFolder {
+                id: FolderId(10),
+                name: "운영".into(),
+                parent: None,
+            }],
+        )
+        .unwrap();
+
+        let text = render_connections(&list);
+
+        assert_eq!(parse_connections(&text).unwrap(), list, "{text}");
+    }
+
     #[test]
     fn folder_field_comes_before_ssh_table() {
         let mut ssh = profile(1, "터널", PasswordStorage::Ask);

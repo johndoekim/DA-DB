@@ -23,7 +23,8 @@ pub use file::{
     load_connections, parse_connections, render_connections, save_connections,
 };
 pub use folder::{
-    ConnectionFolder, ConnectionList, FolderContents, FolderError, FolderId, FolderItem, MoveTarget,
+    ConnectionFolder, ConnectionList, FolderContents, FolderError, FolderId, FolderItem,
+    MoveTarget, TargetState,
 };
 pub use history::{
     HISTORY_DIR, HISTORY_FILE, HISTORY_SETTINGS_FILE, HISTORY_VERSION, HistoryEntry, HistoryLog,

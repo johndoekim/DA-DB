@@ -73,8 +73,19 @@ pub enum FolderItem {
 pub struct MoveTarget {
     /// 옮겨 갈 폴더. `None`은 맨 위다.
     pub to: Option<FolderId>,
+    /// 옮길 수 있는지.
+    pub state: TargetState,
+}
+
+/// 옮겨 갈 곳의 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetState {
+    /// 옮길 수 있다.
+    Open,
     /// 지금 있는 곳이다(옮길 수 없다).
-    pub current: bool,
+    Current,
+    /// 같은 이름의 폴더가 이미 있다(폴더를 옮길 때만, 옮길 수 없다).
+    NameTaken,
 }
 
 /// 폴더 바로 아래에 든 것의 수.
@@ -368,38 +379,52 @@ impl ConnectionList {
     }
 
     /// `item`을 옮길 수 있는 곳. 맨 위가 먼저이고, 이어서 폴더를 패널 순서(위 폴더 다음에 그 아래 폴더)로
-    /// 둔다. 폴더를 옮길 때는 자기와 자기 아래 폴더를 뺀다. 지금 있는 곳은 `current`다.
+    /// 둔다. 폴더를 옮길 때는 자기와 자기 아래 폴더를 뺀다. 지금 있는 곳은 [`TargetState::Current`], 폴더를
+    /// 옮길 때 같은 이름의 폴더가 있는 곳은 [`TargetState::NameTaken`]이다([`Self::move_item`]이 거절한다).
     #[must_use]
     pub fn move_targets(&self, item: FolderItem) -> Vec<MoveTarget> {
-        let (now, skip) = match item {
-            FolderItem::Connection(id) => (self.folder_of(id), None),
-            FolderItem::Folder(id) => (self.folder(id).and_then(|folder| folder.parent), Some(id)),
+        let moving = match item {
+            FolderItem::Connection(id) => Moving {
+                now: self.folder_of(id),
+                folder: None,
+            },
+            FolderItem::Folder(id) => Moving {
+                now: self.folder(id).and_then(|folder| folder.parent),
+                folder: self.folder(id).map(|folder| (id, folder.name.as_str())),
+            },
         };
-        let mut targets = vec![MoveTarget {
-            to: None,
-            current: now.is_none(),
-        }];
-        self.push_targets(None, skip, now, &mut targets);
+        let mut targets = vec![self.target(None, &moving)];
+        self.push_targets(None, &moving, &mut targets);
         targets
     }
 
     fn push_targets(
         &self,
         parent: Option<FolderId>,
-        skip: Option<FolderId>,
-        now: Option<FolderId>,
+        moving: &Moving<'_>,
         targets: &mut Vec<MoveTarget>,
     ) {
         for folder in &self.folders {
-            if folder.parent != parent || Some(folder.id) == skip {
+            if folder.parent != parent || moving.folder.is_some_and(|(id, _)| id == folder.id) {
                 continue;
             }
-            targets.push(MoveTarget {
-                to: Some(folder.id),
-                current: now == Some(folder.id),
-            });
-            self.push_targets(Some(folder.id), skip, now, targets);
+            targets.push(self.target(Some(folder.id), moving));
+            self.push_targets(Some(folder.id), moving, targets);
         }
+    }
+
+    fn target(&self, to: Option<FolderId>, moving: &Moving<'_>) -> MoveTarget {
+        let state = if moving.now == to {
+            TargetState::Current
+        } else if moving
+            .folder
+            .is_some_and(|(id, name)| self.name_taken(name, to, Some(id)))
+        {
+            TargetState::NameTaken
+        } else {
+            TargetState::Open
+        };
+        MoveTarget { to, state }
     }
 
     /// `folder`가 `ancestor`이거나 그 아래에 있는지.
@@ -448,6 +473,12 @@ impl ConnectionList {
     }
 }
 
+/// 옮기는 것: 지금 든 곳과, 폴더면 그 id와 이름.
+struct Moving<'a> {
+    now: Option<FolderId>,
+    folder: Option<(FolderId, &'a str)>,
+}
+
 /// `id`에서 위 폴더를 따라가면 맨 위에 닿는지. 순환이 없으면 폴더 수만큼 올라가기 전에 닿는다. 자기가 순환에
 /// 들었거나 순환 아래에 매달렸으면 닿지 않는다.
 fn reaches_top(parents: &HashMap<FolderId, Option<FolderId>>, id: FolderId) -> bool {
@@ -469,7 +500,7 @@ mod tests {
 
     use super::{
         ConnectionFolder, ConnectionList, FolderContents, FolderError, FolderId, FolderItem,
-        MoveTarget,
+        MoveTarget, TargetState,
     };
     use crate::profile::{ConnectionId, ConnectionProfile, ConnectionTag, ProfileTarget};
 
@@ -732,31 +763,70 @@ mod tests {
         assert_eq!(list.path(FolderId(11)), ["운영", "서울"]);
         assert_eq!(list.path(FolderId(99)), Vec::<&str>::new());
 
-        let target = |to: Option<u64>, current: bool| MoveTarget {
+        let target = |to: Option<u64>, state: TargetState| MoveTarget {
             to: to.map(FolderId),
-            current,
+            state,
         };
+        let (open, current) = (TargetState::Open, TargetState::Current);
         assert_eq!(
             list.move_targets(FolderItem::Connection(ConnectionId(2))),
             [
-                target(None, false),
-                target(Some(10), false),
-                target(Some(11), true),
-                target(Some(12), false),
+                target(None, open),
+                target(Some(10), open),
+                target(Some(11), current),
+                target(Some(12), open),
             ]
         );
         assert_eq!(
             list.move_targets(FolderItem::Folder(FolderId(10))),
-            [target(None, true), target(Some(12), false)],
+            [target(None, current), target(Some(12), open)],
             "자기와 자기 아래 폴더는 뺀다"
         );
         assert_eq!(
             list.move_targets(FolderItem::Folder(FolderId(11))),
             [
-                target(None, false),
-                target(Some(10), true),
-                target(Some(12), false)
+                target(None, open),
+                target(Some(10), current),
+                target(Some(12), open)
             ]
+        );
+    }
+
+    /// 폴더를 옮길 곳에 같은 이름의 폴더가 있으면 그곳은 고를 수 없다(`move_item`이 거절하는 곳과 같다).
+    /// 연결은 이름 겹침이 없다.
+    #[test]
+    fn move_targets_mark_taken_names() {
+        let mut list = sample();
+        let other = list
+            .add_folder(
+                "서울",
+                Some(FolderId(12)),
+                UNIX_EPOCH + Duration::from_micros(7),
+            )
+            .unwrap();
+
+        let states: Vec<_> = list
+            .move_targets(FolderItem::Folder(other))
+            .into_iter()
+            .map(|target| (target.to.map(|id| id.0), target.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (None, TargetState::Open),
+                (Some(10), TargetState::NameTaken),
+                (Some(11), TargetState::Open),
+                (Some(12), TargetState::Current),
+            ]
+        );
+        assert_eq!(
+            list.move_item(FolderItem::Folder(other), Some(FolderId(10))),
+            Err(FolderError::NameTaken)
+        );
+        assert!(
+            list.move_targets(FolderItem::Connection(ConnectionId(3)))
+                .iter()
+                .all(|target| target.state != TargetState::NameTaken)
         );
     }
 
