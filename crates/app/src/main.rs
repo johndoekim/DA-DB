@@ -27,6 +27,7 @@ mod history_recorder;
 mod history_view;
 mod history_writer;
 mod host_key_dialog;
+mod import_dialog;
 mod io_worker;
 mod live;
 mod local_zone;
@@ -65,7 +66,7 @@ use dadb_config::Keychain;
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::CANCEL_PROBE_ENV;
-use crate::connection_store::CONFIG_DIR_ENV;
+use crate::connection_store::{CONFIG_DIR_ENV, DbeaverDir};
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
     PROBE_CONNECT_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_expand,
@@ -79,6 +80,9 @@ const WINDOW_TITLE: &str = "DA-DB";
 
 /// 창을 열지 못했을 때의 종료 코드.
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
+
+/// DBeaver 가져오기(#74)가 처음 읽을 폴더를 바꾸는 환경변수. 화면 캡처가 테스트용 DBeaver 폴더를 넘긴다.
+const DBEAVER_DIR_ENV: &str = "DADB_DBEAVER_DIR";
 
 fn main() {
     let config_dir = ConfigDirLookup::start();
@@ -126,6 +130,14 @@ impl ConfigDirLookup {
                 .unwrap_or_else(|_| dadb_config::default_config_dir()),
         }
     }
+}
+
+/// DBeaver 가져오기가 처음 읽을 폴더. 환경변수로 받지 않았으면 OS 폴더이고, 대화상자를 열 때 찾는다(시작할 때는
+/// 찾지 않는다).
+fn dbeaver_dir() -> DbeaverDir {
+    std::env::var_os(DBEAVER_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map_or(DbeaverDir::Os, |dir| DbeaverDir::Given(PathBuf::from(dir)))
 }
 
 fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result<()> {
@@ -190,6 +202,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         tunnels: Arc::new(SshOpener { config_dir }),
         // Windows는 보통 환경 변수 `USERPROFILE`만 읽고, 없을 때만 Win32 API를 부른다(셸 API는 부르지 않는다).
         home: std::env::home_dir(),
+        dbeaver: dbeaver_dir(),
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))

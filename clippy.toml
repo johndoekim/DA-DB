@@ -13,4 +13,5 @@ doc-valid-idents = [
     "ClickHouse",
     "DuckDB",
     "MongoDB",
+    "DBeaver",
 ]

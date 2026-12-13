@@ -7,6 +7,9 @@
 //! 저장하기 전에 읽거나 쓴 뒤 다른 곳(다른 앱)에서 파일이 바뀌었는지 보고, 바뀌었으면 쓰지 않는다(#72).
 //! 파일 저장이 실패하면 그 변경의 키체인 일은 하지 않고 남겨 두었다가 다음에 저장이 성공하면 먼저 한다.
 //! 연결할 때 키체인을 읽는 일도 남긴 일을 먼저 본다.
+//!
+//! DBeaver 가져오기(#74)도 이 모델을 거친다. DBeaver 파일은 `dadb-io` 스레드에서 읽고, 고른 연결은 한 번에 더해
+//! 파일에 한 번 쓴 뒤 연결마다 키체인 일을 한다.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,9 +17,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use dadb_config::{
-    CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, FolderId, FolderItem,
-    Keychain, KeychainError, SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections,
-    trust_host,
+    CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, DATA_SOURCES_FILE,
+    DbeaverWorkspace, FolderId, FolderItem, ImportOutcome, ImportPlan, Keychain, KeychainError,
+    SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections, apply_import,
+    default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
 };
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
@@ -27,6 +31,20 @@ use crate::io_worker::IoWorker;
 pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
 /// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
 const NOT_EDITABLE: &str = "연결 목록을 고칠 수 없다(파일을 읽지 못했다)";
+const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했다: 작업 스레드가 멈췄다";
+/// 이 OS의 DBeaver 폴더를 모를 때. 가져오기 대화상자의 `다른 폴더…` 단추를 가리킨다.
+const NO_DBEAVER_DIR: &str =
+    "이 OS의 DBeaver 폴더를 찾지 못했다. `다른 폴더…`로 DBeaver 작업 공간을 고른다";
+
+/// DBeaver 가져오기(#74)가 읽을 폴더.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbeaverDir {
+    /// 이 OS의 DBeaver 데이터 폴더. 읽을 때 `dadb-io` 스레드에서 찾는다(앱을 시작할 때는 찾지 않는다).
+    Os,
+    /// 이 폴더: 환경변수 `DADB_DBEAVER_DIR`, 사용자가 고른 폴더, 테스트의 임시 폴더. DBeaver 데이터 폴더, 작업 공간,
+    /// 프로젝트, `.dbeaver` 가운데 하나다.
+    Given(PathBuf),
+}
 
 /// 연결 목록의 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +55,15 @@ pub enum StoreState {
     Ready,
     /// 읽지 못했다. 파일을 덮어쓰지 않으려고 고칠 수 없다. `message`는 화면에 보일 문구 전체다.
     Unreadable { message: String },
+}
+
+/// DBeaver 연결을 가져온 결과(#74).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// 더한 연결 수.
+    pub count: usize,
+    /// 가져온 연결이 든 폴더(찾았거나 만들었다). 화면이 펼친다.
+    pub folders: Vec<FolderId>,
 }
 
 /// 키체인에서 비밀값 하나를 읽은 결과. 항목이 없으면 `Ok(None)`이다.
@@ -168,12 +195,65 @@ impl ConnectionStore {
         let id = profile.id;
         self.list.upsert(profile, folder);
         self.persist(
-            Some(SecretJob {
+            vec![SecretJob {
                 id,
                 changes: secrets,
-            }),
+            }],
             cx,
         );
+    }
+
+    /// `chosen`에서 DBeaver 연결 파일을 찾아 `dadb-io` 스레드에서 읽는다(#74). OS 폴더도 그 스레드에서 찾는다.
+    /// 실패하면 화면 글이다.
+    pub fn read_dbeaver(
+        &self,
+        chosen: DbeaverDir,
+    ) -> impl Future<Output = Result<DbeaverWorkspace, String>> + use<> {
+        let read = self
+            .io
+            .as_ref()
+            .map(|io| io.run(move || read_dbeaver_at(chosen)));
+        async move {
+            match read {
+                Some(read) => read
+                    .await
+                    .unwrap_or_else(|| Err(DBEAVER_WORKER_STOPPED.to_owned())),
+                None => Err(DBEAVER_WORKER_STOPPED.to_owned()),
+            }
+        }
+    }
+
+    /// 가져오기 목록의 고른 행(`chosen`, 목록 번호)을 더한다(#74). 파일에 한 번 쓰고 이어서 연결마다 키체인 일을
+    /// 한다. 고른 것이 없으면 아무것도 쓰지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// 목록을 고칠 수 없으면 화면 글.
+    pub fn import(
+        &mut self,
+        plan: ImportPlan,
+        chosen: &[usize],
+        cx: &mut Context<Self>,
+    ) -> Result<Imported, String> {
+        if self.state != StoreState::Ready {
+            return Err(NOT_EDITABLE.to_owned());
+        }
+        let ImportOutcome {
+            imported,
+            folders,
+            secrets,
+        } = apply_import(&mut self.list, plan, chosen, SystemTime::now());
+        if !imported.is_empty() {
+            let jobs = secrets
+                .into_iter()
+                .map(|(id, changes)| SecretJob { id, changes })
+                .collect();
+            self.persist(jobs, cx);
+        }
+        Ok(Imported {
+            count: imported.len(),
+            folders,
+        })
     }
 
     /// `parent` 안에 폴더를 만든다(#73).
@@ -241,7 +321,7 @@ impl ConnectionStore {
         // 같은 이름으로 바꾸거나 지금 자리로 옮기면 바뀐 것이 없다. 파일을 다시 쓰지 않는다(다른 곳에서 바뀐 파일이면
         // 아무것도 바꾸지 않은 조작에 저장 실패가 뜨지 않게).
         if self.list != before {
-            self.persist(None, cx);
+            self.persist(Vec::new(), cx);
             cx.notify();
         }
         Ok(done)
@@ -254,10 +334,10 @@ impl ConnectionStore {
         }
         self.list.remove_connection(id);
         self.persist(
-            Some(SecretJob {
+            vec![SecretJob {
                 id,
                 changes: SecretChanges::delete_all(),
-            }),
+            }],
             cx,
         );
     }
@@ -321,16 +401,16 @@ impl ConnectionStore {
         self.pending == 0 && self.state != StoreState::Loading
     }
 
-    /// 지금 목록을 파일에 쓰고 이어서 `secret`(키체인 일, 폴더 일이면 없다)을 한다([`save_and_sync`]). 실패
-    /// 문구는 `save_error`에 둔다.
-    fn persist(&mut self, secret: Option<SecretJob>, cx: &mut Context<Self>) {
+    /// 지금 목록을 파일에 쓰고 이어서 `secrets`(연결마다 키체인 일, 폴더 일이면 없다)를 한다([`save_and_sync`]).
+    /// 실패 문구는 `save_error`에 둔다.
+    fn persist(&mut self, secrets: Vec<SecretJob>, cx: &mut Context<Self>) {
         let Some(io) = self.io.as_ref() else {
             return;
         };
         // 다른 스레드에 넘길 지금 목록의 사본. 연결과 폴더 몇십 개라 작다.
         let snapshot = self.list.clone();
         let (disk, keychain) = (Arc::clone(&self.disk), Arc::clone(&self.keychain));
-        let job = io.run(move || save_and_sync(&disk, &keychain, &snapshot, secret));
+        let job = io.run(move || save_and_sync(&disk, &keychain, &snapshot, secrets));
         self.pending += 1;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -382,13 +462,13 @@ fn start_loading(
     Ok((io, task))
 }
 
-/// 목록을 파일에 쓰고, 성공하면 남긴 키체인 일과 `secret`을 차례로 한다. 실패하면 `secret`을 남긴다. 다시 한
+/// 목록을 파일에 쓰고, 성공하면 남긴 키체인 일과 `secrets`를 차례로 한다. 실패하면 `secrets`를 남긴다. 다시 한
 /// 일이 또 실패하면 남기지 않는다(끝없이 다시 하지 않는다). 처음 실패 문구를 돌려준다.
 fn save_and_sync(
     disk: &Mutex<DiskState>,
     keychain: &Keychain,
     list: &ConnectionList,
-    secret: Option<SecretJob>,
+    secrets: Vec<SecretJob>,
 ) -> Result<(), String> {
     let mut disk = lock_disk(disk);
     let saved = match disk.file.as_mut() {
@@ -397,13 +477,13 @@ fn save_and_sync(
         None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
     };
     if let Err(err) = saved {
-        disk.pending.extend(secret);
+        disk.pending.extend(secrets);
         return Err(err);
     }
     let earlier = std::mem::take(&mut disk.pending);
     earlier
         .into_iter()
-        .chain(secret)
+        .chain(secrets)
         .map(|job| apply_secrets(keychain, &job))
         // 모두 하고 처음 실패를 고른다.
         .collect::<Vec<_>>()
@@ -477,6 +557,21 @@ fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Res
     keychain
         .delete_secret(id, kind)
         .map_err(|err| format!("{}를 키체인에서 지우지 못했다: {err}", kind.label()))
+}
+
+/// `chosen`에서 DBeaver 연결 파일을 찾아 읽는다.
+fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
+    let chosen = match chosen {
+        DbeaverDir::Given(dir) => dir,
+        DbeaverDir::Os => default_dbeaver_dir().ok_or_else(|| NO_DBEAVER_DIR.to_owned())?,
+    };
+    let dir = find_dbeaver_dir(&chosen).ok_or_else(|| {
+        format!(
+            "{}에서 DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했다",
+            chosen.display()
+        )
+    })?;
+    read_dbeaver(&dir).map_err(|err| err.to_string())
 }
 
 fn worker_stopped() -> KeychainError {

@@ -17,7 +17,7 @@ use dadb_core::{
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -86,6 +86,8 @@ const MENU_DISCONNECT: &str = "끊기";
 const MENU_NEW_FOLDER: &str = "새 폴더";
 const MENU_RENAME_FOLDER: &str = "이름 바꾸기";
 const MENU_MOVE: &str = "폴더로 옮기기";
+/// 머리글 `⋯` 메뉴의 DBeaver 가져오기(#74).
+pub const MENU_IMPORT: &str = "DBeaver에서 가져오기…";
 /// 옮길 곳에 같은 이름의 폴더가 있어 고를 수 없는 항목에 붙이는 글.
 const MOVE_NAME_TAKEN: &str = "같은 이름이 있다";
 
@@ -146,6 +148,8 @@ pub enum PanelEvent {
     },
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
+    /// DBeaver 연결 가져오기 대화상자를 연다(#74).
+    Import,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -2224,8 +2228,50 @@ fn indent_width(depth: usize) -> Pixels {
     INDENT * f32::from(u16::try_from(depth).unwrap_or(u16::MAX))
 }
 
-/// 패널 머리글: 제목, `+ 폴더`(#73), `+ 새 연결`. 둘 다 고른 행의 자리에 만든다([`ConnectionPanel::place_for_new`]).
+/// 목록 위의 글: 읽지 못한 까닭, 또는 빈 목록과 DBeaver 가져오기 버튼(#74). 그 밖에는 없다.
+fn list_message(
+    store: &Entity<ConnectionStore>,
+    cx: &mut Context<ConnectionPanel>,
+) -> Option<AnyElement> {
+    let store = store.read(cx);
+    let empty = store.profiles().is_empty() && store.list().folders().is_empty();
+    let state = store.state().clone();
+    let theme = cx.theme();
+    let (danger, muted) = (theme.danger, theme.muted_foreground);
+    match state {
+        StoreState::Unreadable { message } => Some(
+            Label::new(message)
+                .id("conn-load-error")
+                .text_color(danger)
+                .into_any_element(),
+        ),
+        // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
+        StoreState::Ready if empty => Some(
+            v_flex()
+                .gap_1()
+                .items_start()
+                .child(
+                    Label::new("저장된 연결이 없다")
+                        .id("conn-empty")
+                        .text_color(muted),
+                )
+                .child(
+                    Button::new("conn-import")
+                        .label("DBeaver에서 가져오기")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(PanelEvent::Import);
+                        })),
+                )
+                .into_any_element(),
+        ),
+        StoreState::Loading | StoreState::Ready => None,
+    }
+}
+
+/// 패널 머리글: 제목, `+ 폴더`(#73), `+ 새 연결`, `⋯` 메뉴(DBeaver 가져오기, #74). 앞의 둘은 고른 행의 자리에
+/// 만든다([`ConnectionPanel::place_for_new`]).
 fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
+    let panel = cx.entity().downgrade();
     h_flex()
         .justify_between()
         .items_center()
@@ -2250,6 +2296,18 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                             let folder = this.place_for_new(cx);
                             cx.emit(PanelEvent::New(folder));
                         })),
+                )
+                .child(
+                    Button::new("conn-more")
+                        .label("⋯")
+                        .tooltip("더 보기")
+                        .disabled(!ready)
+                        .dropdown_menu(move |menu, _, _| {
+                            let panel = panel.clone();
+                            menu.item(PopupMenuItem::new(MENU_IMPORT).on_click(move |_, _, cx| {
+                                panel.update(cx, |_, cx| cx.emit(PanelEvent::Import)).ok();
+                            }))
+                        }),
                 ),
         )
         .into_any_element()
@@ -2464,6 +2522,7 @@ fn tree_status_text(status: CatalogStatus<'_>) -> String {
 
 impl Render for ConnectionPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let message = list_message(&self.store, cx);
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
         // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
@@ -2482,24 +2541,6 @@ impl Render for ConnectionPanel {
             .is_some_and(|profile| needs_reconnect(profile, self.status()));
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
-        let message = match store.state() {
-            StoreState::Unreadable { message } => Some(
-                Label::new(message.clone())
-                    .id("conn-load-error")
-                    .text_color(danger),
-            ),
-            // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
-            StoreState::Ready
-                if store.profiles().is_empty() && store.list().folders().is_empty() =>
-            {
-                Some(
-                    Label::new("저장된 연결이 없다")
-                        .id("conn-empty")
-                        .text_color(muted),
-                )
-            }
-            StoreState::Loading | StoreState::Ready => None,
-        };
 
         let header = render_header(ready, cx);
         let actions = h_flex()

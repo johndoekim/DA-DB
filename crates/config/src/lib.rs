@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+mod dbeaver;
 mod file;
 mod folder;
 mod history;
@@ -18,6 +19,13 @@ mod settings;
 mod ssh;
 mod workspace;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use dbeaver::write_dbeaver_fixture;
+pub use dbeaver::{
+    DATA_SOURCES_FILE, DbeaverError, DbeaverWorkspace, ImportItem, ImportOutcome, ImportPlan,
+    ItemState, apply_import, dbeaver_data_dir, dbeaver_driver_ids, default_dbeaver_dir,
+    find_dbeaver_dir, plan_import, read_dbeaver,
+};
 pub use file::{
     CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections, default_config_dir,
     load_connections, parse_connections, render_connections, save_connections,
