@@ -64,6 +64,27 @@ impl PgConnection {
         }
     }
 
+    /// 새 문장을 보내기 전에 부른다(27-12). 끝까지 읽지 않고 놓은 결과가 있으면 그 남은 응답이 다 올 때까지
+    /// 기다린다. `tokio-postgres`는 놓은 결과의 남은 응답을 연결 작업이 버리고 새 요청은 곧바로 보낸다. 서버는 요청
+    /// 순서대로 답하므로 빈 단순 질의의 답이 오면 앞 결과는 끝났다. 놓은 결과가 없으면 왕복하지 않는다.
+    ///
+    /// 그사이 누른 취소는 이 문장의 것이다(세션이 문장을 시작하기 전에 표시를 지웠다). 그 취소는 앞 문장에 닿았으므로,
+    /// 표시가 있으면 이 문장은 보내지 않고 취소로 끝낸다.
+    async fn before_send(&self) -> Result<(), QueryError> {
+        if self.ready.take_abandoned() {
+            let result = self
+                .client
+                .batch_execute("")
+                .await
+                .map_err(|err| query_error(err, &self.cancel));
+            settled(result, &self.ready).await?;
+        }
+        if self.cancel.was_requested() {
+            return Err(QueryError::Cancelled);
+        }
+        Ok(())
+    }
+
     /// 수동 커밋에서 이 문장 앞에 `BEGIN`을 보낼지(psql `AUTOCOMMIT off`와 같다). 트랜잭션 밖(`I`)이거나 상태를 알 수
     /// 없을 때(경계를 잃음) 보낸다. 이미 트랜잭션 안이면 서버는 `BEGIN`에 경고만 낸다. 실패한 트랜잭션에서는
     /// 보내지 않는다(어차피 거절된다).
@@ -124,6 +145,7 @@ impl Connection for PgConnection {
         {
             return Err(QueryError::ClientCopy(refused));
         }
+        self.before_send().await?;
         let cancel = &self.cancel;
         let to_query_error = |err| query_error(err, cancel);
         if self.needs_begin(sql) {
@@ -316,6 +338,15 @@ struct PgResultStream<'c> {
     state: StreamState,
     /// 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못하게 연결을 빌린다.
     _connection: PhantomData<&'c mut ()>,
+}
+
+/// 끝까지 읽기 전에 버려지면 연결에 알린다(27-12).
+impl Drop for PgResultStream<'_> {
+    fn drop(&mut self) {
+        if self.state == StreamState::Open {
+            self.ready.abandon();
+        }
+    }
 }
 
 impl PgResultStream<'_> {

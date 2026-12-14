@@ -337,6 +337,27 @@ fn cancel_that_fails_transaction_is_not_told(cx: &mut TestAppContext) {
     assert!(conn_status(cx, handle).contains("실패한 트랜잭션"));
 }
 
+/// 서버에 닿지 못한 취소는 알림 줄에 까닭을 보인다. 실행은 그대로라 다시 누르면 취소된다(22-14). 알림은 취소된
+/// 뒤에도 남는다.
+#[gpui_kit::test]
+fn failed_cancel_is_noticed(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    start_sleep(cx, handle, &view, &state);
+    state.cancel_fails.store(true, Ordering::SeqCst);
+
+    click(cx, handle, "cancel-query");
+    settle(cx, |cx| notice(cx, handle).is_some());
+
+    let text = "취소 요청이 실패했다: 취소 요청을 보내지 못했습니다: 가짜 취소 실패";
+    assert_eq!(notice(cx, handle).as_deref(), Some(text));
+    state.cancel_fails.store(false, Ordering::SeqCst);
+    click(cx, handle, "cancel-query");
+    settle(cx, |cx| {
+        matches!(query_state(cx, &view), QueryState::Cancelled { .. })
+    });
+    assert_eq!(notice(cx, handle).as_deref(), Some(text));
+}
+
 /// 받아서 버리는 중인 쓰기는 연결을 버리면 취소되므로 잃는 작업으로 묻는다(22-1).
 #[gpui_kit::test]
 fn draining_write_is_losing_work(cx: &mut TestAppContext) {

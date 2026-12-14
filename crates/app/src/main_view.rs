@@ -70,7 +70,8 @@ use crate::panel_layout::{LayoutStore, panel_width, save_layout, saved_width};
 use crate::query_state::{
     CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_CHANGED_TEXT, EDIT_COMMAND_BUSY_TEXT,
     EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT, EDIT_READ_ONLY_TEXT, EDIT_RUN_BUSY_TEXT,
-    EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, commit_mode_text, finish_text, line_col,
+    EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, cancel_report_text, commit_mode_text,
+    finish_text, line_col,
 };
 use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
 use crate::run_guard::{
@@ -1709,6 +1710,15 @@ impl MainView {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
+        let statements: Vec<String> = ranges
+            .iter()
+            .filter_map(|range| source.get(range.clone()))
+            .map(str::to_owned)
+            .collect();
+        // 보낼 문장이 없으면 시작하지 않는다. 시작하면 끝을 알릴 문장이 없어 "실행 중"에 머문다(22-7).
+        if statements.is_empty() {
+            return;
+        }
         let key = self.workspace.read(cx).connection_of(tab);
         let Some((key, handle)) =
             key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?.handle())))
@@ -1719,11 +1729,6 @@ impl MainView {
         self.runs += 1;
         let run = RunId(self.runs);
         self.close_results_elsewhere(key, tab, cx);
-        let statements: Vec<String> = ranges
-            .iter()
-            .filter_map(|range| source.get(range.clone()))
-            .map(str::to_owned)
-            .collect();
         let before_statement = self
             .shown_transaction(key, cx)
             .unwrap_or(TransactionStatus::Idle);
@@ -2386,6 +2391,23 @@ impl MainView {
     ) {
         let entries = self.history.on_event(key, &event, now_ms());
         self.record_history(entries);
+        // 취소 요청의 보고는 실행이 끝난 뒤에도 온다. 그 실행을 시작한 결과 패널이 다른 실행을 하지 않았으면 알림
+        // 줄에 더한다(#75, 22-14).
+        if let SessionEvent::CancelNotice { run, report } = &event {
+            let text = cancel_report_text(report);
+            let panels: Vec<Entity<ResultPanel>> = self
+                .workspace
+                .read(cx)
+                .open_results()
+                .map(|(_, results)| results.clone())
+                .collect();
+            for results in panels {
+                if results.update(cx, |results, cx| results.add_run_notice(*run, &text, cx)) {
+                    break;
+                }
+            }
+            return;
+        }
         if self.answer_command(key, &event, cx) {
             return;
         }
@@ -6438,6 +6460,64 @@ mod tests {
 
         let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
         assert_eq!(cursor, (1, 5));
+    }
+
+    /// 서버 에러 위치는 글자 수다. 앞 문장에 한글(3바이트 글자)이 있어도 둘째 문장의 그 글자로 옮긴다(22-7).
+    #[gpui_kit::test]
+    fn error_in_second_statement_after_korean_moves_cursor_there(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        type_sql(
+            cx,
+            handle,
+            &view,
+            "update t set a = '한글' where id = 1; fake error",
+        );
+
+        press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
+
+        let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
+        // 둘째 문장은 36번째 글자에서 시작하고, 서버는 그 문장의 6번째 글자(1부터)를 가리킨다.
+        assert_eq!(cursor, (0, 41));
+    }
+
+    /// 보낼 문장이 없는 실행은 시작하지 않는다. "실행 중"에 머물지 않는다(22-7).
+    #[gpui_kit::test]
+    fn run_with_no_statements_stays_idle(cx: &mut TestAppContext) {
+        let (_handle, view, state, _fx) = connected(cx);
+
+        view.update(cx, |view, cx| {
+            let tab = view.workspace.read(cx).active_key();
+            view.run(
+                tab,
+                "fake update".into(),
+                Vec::new(),
+                FetchMode::OnScroll,
+                cx,
+            );
+            // 결과 패널도 빈 목록이면 시작하지 않는다.
+            let handle = view.tab_session(tab, cx).expect("연결되어 있다").handle();
+            view.results(cx).update(cx, |results, cx| {
+                results.run(
+                    crate::session::RunId(99),
+                    Vec::new(),
+                    handle,
+                    FetchMode::OnScroll,
+                    crate::live::RunOrigin::Editor,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(query_state(cx, &view), QueryState::Idle);
+        assert_eq!(executed(&state), [] as [String; 0]);
+        // 마지막 실행(다시 실행, 에러 위치)도 바꾸지 않는다.
+        assert!(cx.update(|cx| {
+            view.read(cx)
+                .lives
+                .iter()
+                .all(|live| live.last_run.is_none())
+        }));
     }
 
     #[gpui_kit::test]

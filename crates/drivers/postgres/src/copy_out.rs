@@ -154,6 +154,15 @@ struct PgCopyStream<'c> {
     _connection: PhantomData<&'c mut ()>,
 }
 
+/// 끝까지 읽기 전에 버려지면 연결에 알린다(27-12).
+impl Drop for PgCopyStream<'_> {
+    fn drop(&mut self) {
+        if self.state == StreamState::Open {
+            self.ready.abandon();
+        }
+    }
+}
+
 impl PgCopyStream<'_> {
     async fn collect(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         let max_rows = limit.rows.max(1);

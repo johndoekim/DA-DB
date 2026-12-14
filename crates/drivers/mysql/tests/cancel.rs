@@ -85,6 +85,58 @@ async fn late_kill_does_not_stop_next_statement(running: &Running, server: Serve
     }
 }
 
+/// 끝까지 읽지 않고 놓은 결과를 버리는 동안 취소하면, 다음 문장은 보내지 않고 취소로 끝난다(#75, 27-12). `KILL`은
+/// 앞 문장에 닿았다. 고치기 전에는 앞 문장만 멈추고 다음 문장(`INSERT`)이 그대로 실행됐다.
+async fn cancel_while_discarding_does_not_run_next(running: &Running, server: Server) {
+    let mut conn = connect(&running.config().await).await;
+    let conn = conn.as_mut();
+    let cancel = conn.cancel_handle();
+    command(conn, "CREATE TABLE discard_next (id INT)").await;
+    let numbers = common::numbers_sql(conn, 100_000).await;
+    // 행마다 10 KB를 내며 5 ms씩 쉰다. 취소하지 않으면 500초 걸린다.
+    let slow =
+        format!("SELECT n, REPEAT('x', 10000) AS pad FROM ({numbers}) AS t WHERE SLEEP(0.005) = 0");
+
+    cancel.reset();
+    let Execution::Rows(mut rows) = conn.execute(&slow).await.expect("실행해야 한다") else {
+        panic!("열 있는 결과여야 한다");
+    };
+    let one = dadb_core::ChunkLimit {
+        rows: 1,
+        bytes: usize::MAX,
+    };
+    assert!(rows.next_chunk(one).await.expect("첫 행").is_some());
+    drop(rows);
+
+    cancel.reset();
+    let (next, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            async {
+                conn.execute("INSERT INTO discard_next VALUES (1)")
+                    .await
+                    .map(|_| ())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel().await.expect("취소가 닿아야 한다");
+            }
+        )
+    })
+    .await
+    .expect("앞 결과를 버리기가 취소로 끝나야 한다");
+
+    assert!(
+        matches!(next, Err(QueryError::Cancelled)),
+        "{server:?}: {next:?}"
+    );
+    cancel.reset();
+    assert_eq!(
+        all_rows(conn, "SELECT COUNT(*) FROM discard_next").await,
+        [[Value::Int(0)]],
+        "{server:?}"
+    );
+}
+
 /// 취소 연결은 DB 없이 연다. 프로필의 DB를 지운 뒤에도 취소가 된다(#75, 27-11).
 async fn cancel_after_database_dropped(running: &Running, server: Server) {
     let mut root = connect(&running.root_config().await).await;
@@ -167,6 +219,7 @@ async fn cancel_cases(server: Server) {
     let running = start(server).await;
     cancel_stops_query(&running, server).await;
     late_kill_does_not_stop_next_statement(&running, server).await;
+    cancel_while_discarding_does_not_run_next(&running, server).await;
 }
 
 /// 최신: 위에 더해 끝 인사와 DB를 지운 뒤의 취소. `Aborted_clients`는 서버 전체의 수라 다른 경우보다 먼저 본다.
@@ -176,6 +229,7 @@ async fn latest_cancel_cases(server: Server) {
     cancel_after_database_dropped(&running, server).await;
     cancel_stops_query(&running, server).await;
     late_kill_does_not_stop_next_statement(&running, server).await;
+    cancel_while_discarding_does_not_run_next(&running, server).await;
 }
 
 #[tokio::test]

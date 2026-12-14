@@ -292,6 +292,10 @@ pub struct FakeState {
     /// 켜면 트랜잭션 안의 문장을 취소했을 때 SQLite 엔진처럼 트랜잭션 전체를 되돌린다(28-1). 끄면 PostgreSQL 서버처럼
     /// 실패한 트랜잭션이 된다.
     pub cancel_rolls_back: AtomicBool,
+    /// 켜면 취소 요청이 서버에 닿지 못하고 바로 `CancelError::Unreachable`로 끝난다(#75, 22-14).
+    pub cancel_fails: AtomicBool,
+    /// 켜면 `fake rows` 꼴 결과가 SQLite 미리 읽기처럼 남은 행을 모두 받아 두었다고 알린다(28-8).
+    pub fully_read_streams: AtomicBool,
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
@@ -396,7 +400,7 @@ struct ConnState {
     /// `ROLE_*`
     role: AtomicU8,
     /// `fake sleep`과 취소될 때까지 기다리는 조회를 깨운다. 취소가 먼저 와도 잃지 않게 `notify_one`으로
-    /// 남긴다.
+    /// 남긴다. 남은 깨우기는 다음 문장 전의 `reset`이 버린다. 실제 서버도 쉬는 연결에 닿은 취소는 버린다(22-7).
     wake: Notify,
 }
 
@@ -1157,10 +1161,19 @@ async fn wait_while_held(held: &AtomicBool, released: &Notify) {
 impl CancelHandle for FakeCancel {
     fn reset(&self) {
         self.state.record("reset".to_owned());
+        // 앞 문장이 끝난 뒤(쉬는 연결)에 닿은 취소가 남긴 깨우기를 버린다. 남아 있으면 한 번 받아 없앤다.
+        let mut stale = std::pin::pin!(self.conn.wake.notified());
+        let _ = stale
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
     }
 
     async fn cancel(&self) -> Result<(), CancelError> {
         self.state.record("cancel-start".to_owned());
+        if self.state.cancel_fails.load(Ordering::SeqCst) {
+            self.state.record("cancel-failed".to_owned());
+            return Err(CancelError::Unreachable("가짜 취소 실패".into()));
+        }
         let counter = if self.conn.role.load(Ordering::SeqCst) == ROLE_CATALOG {
             &self.state.catalog_cancels
         } else {
@@ -1318,6 +1331,10 @@ impl ResultStream for FakeStream {
 
     fn finished(&self) -> bool {
         self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+
+    fn fully_read(&self) -> bool {
+        self.state.fully_read_streams.load(Ordering::SeqCst)
     }
 }
 
@@ -1843,6 +1860,48 @@ mod tests {
         state.release_cancels();
         let done = tokio::time::timeout(Duration::from_secs(5), sent).await;
         assert!(matches!(done, Ok(Ok(()))), "{done:?}");
+    }
+
+    /// 쉬는 연결에 닿은 취소는 다음 문장을 멈추지 않는다(22-7). 실제 서버도 그 취소를 버린다. 세션은 문장 전에
+    /// `reset`을 부른다. `reset` 뒤에 온 취소는 그 문장을 멈춘다.
+    #[tokio::test]
+    async fn fake_cancel_on_idle_connection_is_dropped() {
+        let driver = FakeDriver::default();
+        let mut conn = driver.connect(&config()).await.unwrap();
+        let cancel = conn.cancel_handle();
+
+        cancel.cancel().await.unwrap();
+        cancel.reset();
+        let still_running =
+            tokio::time::timeout(Duration::from_millis(200), conn.execute("fake sleep"))
+                .await
+                .is_err();
+        assert!(still_running, "쉬는 연결의 취소가 다음 문장을 멈췄다");
+
+        cancel.reset();
+        cancel.cancel().await.unwrap();
+        let after_reset =
+            tokio::time::timeout(Duration::from_secs(5), conn.execute("fake sleep")).await;
+        assert!(
+            matches!(after_reset, Ok(Err(QueryError::Cancelled))),
+            "{after_reset:?}"
+        );
+    }
+
+    /// 취소가 실패하게 하면 서버에 닿지 못했다고 돌려준다(22-14).
+    #[tokio::test]
+    async fn failing_cancel_is_unreachable() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let conn = driver.connect(&config()).await.unwrap();
+        state.cancel_fails.store(true, Ordering::SeqCst);
+
+        let result = conn.cancel_handle().cancel().await;
+
+        assert!(
+            matches!(result, Err(dadb_core::CancelError::Unreachable(_))),
+            "{result:?}"
+        );
     }
 
     /// `stop_streams_on_cancel`이 켜져 있으면 `fake held rows`가 붙잡은 묶음은 서버에 닿은 취소에 `Cancelled`로

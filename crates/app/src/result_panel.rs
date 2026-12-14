@@ -1139,6 +1139,8 @@ pub struct ResultPanel {
     run_statements: Arc<[String]>,
     /// 다시 실행해 내보내는 실행과 쓸 파일(#83). 열 정보가 오면 파일에 쓰기 시작하고 비운다.
     pending_rerun: Option<(RunId, Arc<RerunFile>)>,
+    /// 이 패널이 마지막으로 시작한 실행. 실행이 끝난 뒤에 오는 알림을 보일지 가린다(#75). 결과를 비우면 없다.
+    started: Option<RunId>,
     /// 마지막으로 띄운 내보내기 창의 내용. 테스트가 창에서 고른다.
     #[cfg(test)]
     export_form: Option<gpui_kit::WeakEntity<ExportForm>>,
@@ -1577,6 +1579,7 @@ impl ResultPanel {
             export_choice: ExportChoice::default(),
             run_statements: Arc::from([]),
             pending_rerun: None,
+            started: None,
             #[cfg(test)]
             export_form: None,
             value_panel: None,
@@ -2324,8 +2327,13 @@ impl ResultPanel {
         origin: RunOrigin,
         cx: &mut Context<Self>,
     ) {
+        // 보낼 문장이 없으면 시작하지 않는다. 세션이 끝을 알리지 않아 "실행 중"에 머문다(22-7).
+        if statements.is_empty() {
+            return;
+        }
         // 내보내며 이어 받던 결과는 아래에서 취소하고 닫는다. 쓰던 `.part`는 쓰는 작업이 지운다.
         self.forget_previous(cx);
+        self.started = Some(run);
         // 세션과 나눠 가져 문장 글을 복사하지 않는다.
         let statements: Arc<[String]> = statements.into();
         self.run_statements = Arc::clone(&statements);
@@ -2409,6 +2417,7 @@ impl ResultPanel {
         self.server_sortable = None;
         self.run_statements = Arc::from([]);
         self.pending_rerun = None;
+        self.started = None;
     }
 
     /// 새 연결을 시작한다. 이전 연결의 결과를 비우고, 버린 일이 있으면 알림 줄에 남긴다. 세션을 버리기 전에
@@ -2587,6 +2596,20 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// `run`이 이 패널이 마지막으로 시작한 실행이면 알림 줄에 `text`를 더하고 `true`를 돌려준다. 실행이 끝난
+    /// 뒤에 오는 알림(느리거나 실패한 취소, #75)에 쓴다. 그 뒤에 다른 실행을 시작했으면 보이지 않는다.
+    pub fn add_run_notice(&mut self, run: RunId, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.started != Some(run) {
+            return false;
+        }
+        self.notice = Some(match self.notice.take() {
+            Some(notice) => format!("{notice} · {text}").into(),
+            None => SharedString::from(text.to_owned()),
+        });
+        cx.notify();
+        true
+    }
+
     /// 연결 없이 실행하려 했다.
     pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
         self.detach_finishing_export(cx);
@@ -2684,7 +2707,8 @@ impl ResultPanel {
                 | SessionEvent::CommitModeSet { .. }
                 | SessionEvent::Finished { .. }
                 | SessionEvent::Earlier { .. }
-                | SessionEvent::Saved { .. } => {}
+                | SessionEvent::Saved { .. }
+                | SessionEvent::CancelNotice { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
             if columns_changed {
@@ -4123,6 +4147,7 @@ mod tests {
             received: 1_000,
             more: true,
             fetching: false,
+            fully_read: false,
         };
 
         for _ in 0..3 {

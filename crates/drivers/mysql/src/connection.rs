@@ -335,6 +335,11 @@ impl Connection for MySqlConnection {
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         self.discard(Errors::Swallow).await?;
+        // 앞 결과를 버리는 동안 누른 취소는 이 문장의 것인데 `KILL`은 앞 문장에 닿았다. 표시가 있으면 이 문장은
+        // 보내지 않고 취소로 끝낸다(27-12).
+        if self.cancel.was_requested() {
+            return Err(QueryError::Cancelled);
+        }
         let caps = self.capabilities;
         self.packets.reset_seq();
         // 보내기 전부터 "답이 남았다"로 둔다. 여기서 버려지면 다음 명령이 답을 받아서 버린다.

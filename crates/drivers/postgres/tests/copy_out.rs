@@ -249,6 +249,7 @@ async fn copy_can_be_cancelled() {
     .await;
 
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
+    cancel.reset();
     assert_eq!(backend_pid(&mut *conn).await, pid, "연결은 그대로다");
 }
 
