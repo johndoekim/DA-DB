@@ -191,9 +191,40 @@ async fn connection_loss_is_reported() {
 
     let result = conn.execute("SELECT 1").await;
 
-    assert!(
-        matches!(result, Err(QueryError::ConnectionLost(_))),
-        "{result:?}"
+    let Err(err) = result else {
+        panic!("끊겨야 한다");
+    };
+    assert!(matches!(err, QueryError::ConnectionLost(_)), "{err:?}");
+    // 쉬는 동안 끊겼어도 서버가 보낸 까닭을 함께 안다(#75, 21-10).
+    assert_eq!(
+        err.lost_reason(),
+        Some("terminating connection due to administrator command")
+    );
+
+    // 실행 중에 끊겨도 같다.
+    let mut conn = connect(&config).await;
+    let pid = backend_pid(&mut *conn).await;
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        observer
+            .execute(
+                "SELECT pg_terminate_backend($1)",
+                &[&i32::try_from(pid).unwrap()],
+            )
+            .await
+            .unwrap();
+    });
+    // 열 정의는 바로 오므로 끊김은 첫 묶음을 받을 때 온다.
+    let result = first_chunk(&mut *conn, "SELECT pg_sleep(10)").await;
+    killer.await.unwrap();
+
+    let Err(err) = result else {
+        panic!("끊겨야 한다");
+    };
+    assert!(matches!(err, QueryError::ConnectionLost(_)), "{err:?}");
+    assert_eq!(
+        err.lost_reason(),
+        Some("terminating connection due to administrator command")
     );
 }
 

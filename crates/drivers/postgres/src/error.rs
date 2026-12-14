@@ -2,14 +2,35 @@
 
 use std::error::Error as _;
 use std::io;
+use std::sync::OnceLock;
 
 use dadb_core::{
-    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode,
+    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerClosed, ServerError,
+    TlsFailure, TlsMode,
 };
 use dadb_driver_net::{certificate_failure, other_failure};
 use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
 
+use crate::cancel::PgCancelHandle;
 use crate::tls::Handshake;
+
+/// 서버가 연결을 끊으며 보낸 마지막 메시지(FATAL 등). 쉬는 연결을 서버가 끊으면 tokio-postgres는 그 에러를 연결
+/// 작업의 결과로만 알리고, 다음 호출은 까닭 없는 `closed` 에러를 받는다. 그래서 연결 작업을 띄울 때 남겨 둔다(#75).
+#[derive(Debug, Default)]
+pub(crate) struct Farewell(OnceLock<String>);
+
+impl Farewell {
+    /// 연결 작업이 서버 에러로 끝났으면 그 메시지를 남긴다.
+    pub(crate) fn keep(&self, err: &tokio_postgres::Error) {
+        if let Some(db) = err.as_db_error() {
+            let _ = self.0.set(db.message().to_owned());
+        }
+    }
+
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+}
 
 pub(crate) fn server_error(db: &DbError) -> ServerError {
     ServerError {
@@ -128,22 +149,50 @@ pub(crate) fn connect_error(err: tokio_postgres::Error) -> ConnectError {
     }
 }
 
-/// `cancel_requested`는 이 문장을 실행하는 동안 취소 핸들이 불렸는지다.
-pub(crate) fn query_error(err: tokio_postgres::Error, cancel_requested: bool) -> QueryError {
+/// `cancel`은 이 문장을 실행한 연결의 취소 핸들이다. 실행하는 동안 취소를 요청했는지와 서버가 끊으며 보낸 메시지를
+/// 본다.
+pub(crate) fn query_error(err: tokio_postgres::Error, cancel: &PgCancelHandle) -> QueryError {
     if let Some(db) = err.as_db_error() {
         let code = db.code();
-        if *code == SqlState::QUERY_CANCELED && cancel_requested {
+        if *code == SqlState::QUERY_CANCELED && cancel.was_requested() {
             return QueryError::Cancelled;
         }
         if is_connection_failure(db.parsed_severity(), code) {
-            return QueryError::ConnectionLost(Box::new(err));
+            let message = db.message().to_owned();
+            return lost(Some(message), err);
         }
         return QueryError::Server(server_error(db));
     }
     if err.is_closed() || has_io_source(&err) {
-        QueryError::ConnectionLost(Box::new(err))
+        lost(cancel.farewell().map(str::to_owned), err)
     } else {
         QueryError::Unexpected(Box::new(err))
+    }
+}
+
+/// 연결 끊김. 서버가 끊으며 보낸 메시지가 있으면 core [`ServerClosed`]로 함께 담아 화면이 보이게 한다(#75).
+fn lost(message: Option<String>, err: tokio_postgres::Error) -> QueryError {
+    QueryError::ConnectionLost(match message {
+        Some(message) => Box::new(ServerClosed {
+            message,
+            source: Box::new(err),
+        }),
+        None => Box::new(err),
+    })
+}
+
+/// 읽기 전용 확인 쿼리의 실패. 연결이 끊긴 것(입출력, FATAL)은 연결 실패로 알리고, 서버가 답하지 못한 것만 읽기
+/// 전용을 걸지 못한 것(연결 풀러 안내)으로 본다(#75).
+pub(crate) fn read_only_check_error(err: tokio_postgres::Error) -> ConnectError {
+    let lost = err.is_closed()
+        || has_io_source(&err)
+        || err
+            .as_db_error()
+            .is_some_and(|db| is_connection_failure(db.parsed_severity(), db.code()));
+    if lost {
+        connect_error(err)
+    } else {
+        ConnectError::ReadOnlyNotApplied
     }
 }
 

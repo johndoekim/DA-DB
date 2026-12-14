@@ -1242,9 +1242,13 @@ pub fn query_error_text(err: &QueryError) -> String {
     match err {
         QueryError::Server(server) => server.to_string(),
         // 터널이 끊긴 것이면 그 까닭을 보인다(`tunnel::explain_lost`가 바꿔 담는다).
+        // 서버가 끊으며 까닭을 보냈으면(PostgreSQL FATAL 등) 붙인다.
         QueryError::ConnectionLost(cause) => match cause.downcast_ref::<SshFailure>() {
             Some(lost) => format!("{lost}. 다시 연결한다"),
-            None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+            None => match err.lost_reason() {
+                Some(reason) => format!("연결이 끊겼습니다(서버: {reason}). 다시 연결한다"),
+                None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+            },
         },
         QueryError::ParametersUnsupported { .. } => {
             "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다".to_owned()
@@ -1393,8 +1397,8 @@ mod tests {
     use std::sync::Arc;
 
     use dadb_core::{
-        ColumnInfo, ColumnKind, CommandOutcome, QueryError, ResultChunk, ServerError, SshFailure,
-        Value,
+        ColumnInfo, ColumnKind, CommandOutcome, QueryError, ResultChunk, ServerClosed, ServerError,
+        SshFailure, Value,
     };
 
     use super::{QueryState, line_col, query_error_text, with_commas};
@@ -1911,6 +1915,15 @@ mod tests {
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost("x".into())),
             "연결이 끊겼습니다. 다시 연결한다"
+        );
+        // 서버가 끊으며 보낸 까닭이 있으면 붙인다(#75, 21-10).
+        let closed = ServerClosed {
+            message: "terminating connection due to administrator command".into(),
+            source: "closed".into(),
+        };
+        assert_eq!(
+            query_error_text(&QueryError::ConnectionLost(Box::new(closed))),
+            "연결이 끊겼습니다(서버: terminating connection due to administrator command). 다시 연결한다"
         );
         let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
         assert_eq!(

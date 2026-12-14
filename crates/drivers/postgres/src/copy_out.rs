@@ -33,7 +33,7 @@ pub(crate) async fn execute<'c>(
     ready: &Arc<ReadyLog>,
     sql: &str,
 ) -> Result<Execution<'c>, QueryError> {
-    let to_query_error = |err| query_error(err, cancel.was_requested());
+    let to_query_error = |err| query_error(err, cancel);
     let layout = copy_layout(sql).unwrap_or(CopyLayout::Lines);
     let header = matches!(&layout, CopyLayout::Columns(options) if options.header);
     // 머리글이 없으면 같은 열을 내는 조회를 준비해 이름을 얻는다. 준비가 실패하면 `COPY`도 같은 까닭으로 실패하므로
@@ -125,7 +125,7 @@ async fn next_line(
 ) -> Result<Option<Bytes>, QueryError> {
     match lines.next().await {
         Some(line) => {
-            let line = line.map_err(|err| query_error(err, cancel.was_requested()));
+            let line = line.map_err(|err| query_error(err, cancel));
             settled(line, ready).await.map(Some)
         }
         None => Ok(None),
@@ -165,7 +165,7 @@ impl PgCopyStream<'_> {
             let line = if let Some(line) = self.first.take() {
                 line
             } else if let Some(line) = self.lines.next().await {
-                line.map_err(|err| query_error(err, self.cancel.was_requested()))?
+                line.map_err(|err| query_error(err, &self.cancel))?
             } else {
                 self.state = StreamState::Finished;
                 break;

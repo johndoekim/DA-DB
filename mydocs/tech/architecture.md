@@ -1205,7 +1205,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 
 #22에서 정했다. 정한 이유와 확인은 [Task #22 수행계획서](../plans/task_22.md) 3.4~3.6절, 3.10절과 [7단계 보고서](../working/task_22_stage7.md) 2절에 있다.
 
-- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도하고(tokio-postgres와 같다), tokio-postgres가 하던 소켓 설정(nodelay, keepalive)을 그대로 한다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
+- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도한다. TCP 연결이 실패할 때만 다음 주소로 간다(tokio-postgres는 주소마다 TLS와 인증까지 해 보고 넘어간다, #75). 소켓에는 nodelay와 keepalive(OS 기본 간격, 주요 OS 모두 2시간)를 건다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
 - **트랜잭션 상태는 소켓에서 엿본다**(#35, `ready.rs`). tokio-postgres(0.7.18)는 서버가 응답마다 보내는 `ReadyForQuery`의 상태 바이트(`I`·`T`·`E`)를 받고 버린다. 그래서 드라이버가 맺은 스트림을 감싸 읽은 바이트에서 메시지 경계를 따라가며 그 바이트만 본다.
   - 본문은 길이만큼 건너뛰어 메시지 머리만 본다. 10만 행을 받는 시간은 바꾸기 전과 같다(5단계 보고서).
   - 평문 연결은 소켓 층에서, TLS 연결은 복호화된 층(`TrackedTlsConnect`가 감싼다)에서 본다. 소켓 층은 `SSLRequest`의 답이 `S`면 보기를 멈춘다. 바로 TLS로 시작하는 협상(`sslnegotiation=direct`)은 쓰지 않는다(단위 테스트로 고정).

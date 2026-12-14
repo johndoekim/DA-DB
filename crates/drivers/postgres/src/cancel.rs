@@ -2,6 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
@@ -13,7 +14,7 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::CONNECT_TIMEOUT;
-use crate::error::cancel_error;
+use crate::error::{Farewell, cancel_error};
 
 /// 취소 요청을 보낼 곳. 본 연결이 붙은 곳과 같아야 한다.
 pub(crate) enum CancelTarget {
@@ -41,16 +42,29 @@ pub(crate) struct PgCancelHandle {
     tls: MakeRustlsConnect,
     target: CancelTarget,
     requested: AtomicBool,
+    /// 서버가 연결을 끊으며 보낸 메시지. 에러를 바꿀 때 취소 표시와 함께 본다(`error::query_error`, #75).
+    farewell: Arc<Farewell>,
 }
 
 impl PgCancelHandle {
-    pub(crate) fn new(token: CancelToken, tls: MakeRustlsConnect, target: CancelTarget) -> Self {
+    pub(crate) fn new(
+        token: CancelToken,
+        tls: MakeRustlsConnect,
+        target: CancelTarget,
+        farewell: Arc<Farewell>,
+    ) -> Self {
         Self {
             token,
             tls,
             target,
             requested: AtomicBool::new(false),
+            farewell,
         }
+    }
+
+    /// 서버가 연결을 끊으며 보낸 메시지. 아직 끊기지 않았거나 말 없이 끊겼으면 `None`.
+    pub(crate) fn farewell(&self) -> Option<&str> {
+        self.farewell.message()
     }
 
     pub(crate) fn was_requested(&self) -> bool {

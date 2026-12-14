@@ -22,7 +22,7 @@ use crate::catalog;
 use crate::copy_out;
 use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
-use crate::error::query_error;
+use crate::error::{Farewell, query_error};
 use crate::ready::ReadyLog;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
@@ -47,8 +47,14 @@ impl PgConnection {
         target: CancelTarget,
         ready: Arc<ReadyLog>,
         commit: CommitMode,
+        farewell: Arc<Farewell>,
     ) -> Self {
-        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls, target));
+        let cancel = Arc::new(PgCancelHandle::new(
+            client.cancel_token(),
+            tls,
+            target,
+            farewell,
+        ));
         Self {
             client,
             cancel,
@@ -119,7 +125,7 @@ impl Connection for PgConnection {
             return Err(QueryError::ClientCopy(refused));
         }
         let cancel = &self.cancel;
-        let to_query_error = |err| query_error(err, cancel.was_requested());
+        let to_query_error = |err| query_error(err, cancel);
         if self.needs_begin(sql) {
             settled(
                 self.client
@@ -324,7 +330,7 @@ impl PgResultStream<'_> {
                 self.state = StreamState::Finished;
                 break;
             };
-            let row = row.map_err(|err| query_error(err, self.cancel.was_requested()))?;
+            let row = row.map_err(|err| query_error(err, &self.cancel))?;
             for (ix, decoder) in self.decoders.iter().enumerate() {
                 let raw: RawValue<'_> = row.try_get(ix).map_err(unexpected)?;
                 bytes = bytes.saturating_add(raw.0.map_or(0, <[u8]>::len));
