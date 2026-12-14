@@ -139,8 +139,8 @@ async fn next_chunk_edge_cases() {
 async fn columns_report_name_type_and_kind() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
-    // 해석하지 않는 타입의 예로 macaddr를 쓴다(interval은 #21부터 해석한다).
-    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '08:00:2b:01:02:03'::macaddr AS c";
+    // 해석하지 않는 타입의 예로 tsquery를 쓴다(interval은 #21부터, macaddr는 #75부터 해석한다).
+    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, 'a & b'::tsquery AS c";
 
     {
         let Execution::Rows(stream) = conn.execute(sql).await.unwrap() else {
@@ -156,7 +156,7 @@ async fn columns_report_name_type_and_kind() {
             vec![
                 ("a".into(), "int8".into(), ColumnKind::Int),
                 ("b".into(), "text".into(), ColumnKind::Text),
-                ("c".into(), "macaddr".into(), ColumnKind::Other),
+                ("c".into(), "tsquery".into(), ColumnKind::Other),
             ]
         );
     }
@@ -166,7 +166,7 @@ async fn columns_report_name_type_and_kind() {
         vec![vec![
             Value::Int(1),
             Value::Text("x".into()),
-            Value::Other("(macaddr)".into()),
+            Value::Other("(tsquery)".into()),
         ]]
     );
 }
@@ -246,8 +246,8 @@ async fn parameters_are_refused_before_running() {
     );
 }
 
-/// 결과를 받는 도중 값을 해석하지 못하면 어느 열인지 알린다. PostgreSQL `timestamp`의 상한(294276년)은
-/// 1970년 기준 마이크로초(`i64`, 약 294247년까지)로 담지 못한다.
+/// 결과를 받는 도중 값을 해석하지 못하면 어느 열인지 알린다. 익명 `record`를 33겹 겹친 값은 깊이 한도(32)를
+/// 넘는다(#75). 전에는 `timestamp` 상한(294276년)을 썼지만 이제 글로 보인다.
 ///
 /// UTF-8이 아닌 문자열로는 재현할 수 없다. `client_encoding`이 UTF8이면 서버가 보내기 전에 검사해
 /// 22021 에러를 낸다(`SQL_ASCII` DB도 같다).
@@ -256,9 +256,10 @@ async fn undecodable_value_names_the_column() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
 
+    let deep = format!("{}1{}", "ROW(".repeat(33), ")".repeat(33));
     let result = first_chunk(
         &mut *conn,
-        "SELECT 'ok'::text AS fine, '294276-12-31 23:59:59'::timestamp AS bad",
+        &format!("SELECT 'ok'::text AS fine, {deep} AS bad"),
     )
     .await;
 
@@ -266,7 +267,7 @@ async fn undecodable_value_names_the_column() {
         panic!("값 해석 실패여야 한다: {result:?}");
     };
     assert_eq!(&*column, "bad");
-    assert_eq!(source.to_string(), "timestamp 값이 범위를 벗어났습니다");
+    assert_eq!(source.to_string(), "값이 너무 깊이 겹쳐 있습니다");
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]],

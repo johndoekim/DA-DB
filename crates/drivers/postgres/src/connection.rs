@@ -14,7 +14,7 @@ use dadb_core::{
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{Client, Column, RowStream};
+use tokio_postgres::{Client, Column, RowStream, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
@@ -159,9 +159,10 @@ impl Connection for PgConnection {
         {
             let scale = money_scale(&self.client).await.map_err(|err| match err {
                 MoneyScaleError::Query(err) => to_query_error(err),
-                MoneyScaleError::OutOfRange(scale) => {
-                    unexpected(format!("money 소수 자리가 범위를 벗어났습니다: {scale}"))
-                }
+                MoneyScaleError::BadScale(scale) => unexpected(format!(
+                    "money 소수 자리가 범위를 벗어났습니다: {}",
+                    scale.as_deref().unwrap_or("(없음)")
+                )),
             });
             Some(settled(scale, &self.ready).await?)
         } else {
@@ -381,16 +382,23 @@ const MONEY_SCALE_SQL: &str = "SELECT scale(1::money::numeric)";
 
 enum MoneyScaleError {
     Query(tokio_postgres::Error),
-    OutOfRange(i32),
+    /// 서버가 돌려준 글이 0~255의 정수가 아니다.
+    BadScale(Option<String>),
 }
 
+/// 단순 질의 프로토콜로 물어 왕복이 한 번이다(확장 질의는 prepare와 실행으로 두 번, #75).
 async fn money_scale(client: &Client) -> Result<u8, MoneyScaleError> {
-    let row = client
-        .query_one(MONEY_SCALE_SQL, &[])
+    let messages = client
+        .simple_query(MONEY_SCALE_SQL)
         .await
         .map_err(MoneyScaleError::Query)?;
-    let scale: i32 = row.try_get(0).map_err(MoneyScaleError::Query)?;
-    u8::try_from(scale).map_err(|_| MoneyScaleError::OutOfRange(scale))
+    let shown = messages.iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => row.get(0),
+        _ => None,
+    });
+    shown
+        .and_then(|shown| shown.parse::<u8>().ok())
+        .ok_or_else(|| MoneyScaleError::BadScale(shown.map(str::to_owned)))
 }
 
 pub(crate) fn unexpected(err: impl Into<BoxError>) -> QueryError {
