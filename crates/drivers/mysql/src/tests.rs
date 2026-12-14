@@ -147,19 +147,20 @@ fn write_ca(dir: &tempfile::TempDir, ca: &TestCa) -> PathBuf {
     path
 }
 
-/// 시험 CA로 TLS를 켠 서버에서 다섯 모드와 인증서 검증 실패, `caching_sha2_password`의 TLS 전체 인증.
-#[tokio::test]
-async fn tls_modes_and_failures() {
+/// 시험 CA로 TLS를 켠 서버에서 다섯 모드와 인증서 검증 실패. `MySQL`은 `caching_sha2_password`의 TLS 전체 인증도 본다.
+async fn tls_modes_and_failures(server: Server) {
     let ca = TestCa::new("DA-DB 시험 CA");
     let cert = ca.issue(&["localhost"]);
-    let running = start(Server::MySql(MYSQL_LATEST), tls_setup(&ca, &cert)).await;
+    let running = start(server, tls_setup(&ca, &cert)).await;
     let dir = tempfile::tempdir().expect("임시 폴더를 만들어야 한다");
     let ca_file = write_ca(&dir, &ca);
 
     // 서버를 띄운 뒤 첫 인증을 TLS로 한다: 비밀번호를 TLS 안에서 그대로 보낸다.
     let first = connect(&running, TlsMode::Require).await;
     assert_eq!(first.transport, Transport::Tls);
-    assert_eq!(first.auth, AuthPath::Sha2FullTls);
+    if matches!(server, Server::MySql(_)) {
+        assert_eq!(first.auth, AuthPath::Sha2FullTls);
+    }
 
     for (mode, expected) in [
         (TlsMode::Disable, Transport::Plain),
@@ -213,6 +214,17 @@ async fn tls_modes_and_failures() {
         establish(&by_ip).await.expect("CA만 검증한다").0.transport,
         Transport::Tls
     );
+}
+
+#[tokio::test]
+async fn mysql_latest_tls_modes_and_failures() {
+    tls_modes_and_failures(Server::MySql(MYSQL_LATEST)).await;
+}
+
+/// `MariaDB`도 같은 모드와 인증서 에러를 낸다(#75, 27-16).
+#[tokio::test]
+async fn mariadb_latest_tls_modes_and_failures() {
+    tls_modes_and_failures(Server::MariaDb(MARIADB_LATEST)).await;
 }
 
 /// TLS를 끈 서버: "필수"는 거절, "가능하면"은 평문.

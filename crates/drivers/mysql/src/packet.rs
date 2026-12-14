@@ -16,8 +16,8 @@ const MAX_PAYLOAD: usize = 0xFF_FFFF;
 /// 이어 붙인 내용 하나의 최대 길이. 서버 `max_allowed_packet`의 최댓값(1 GiB)이다. 넘게 이어 보내는 서버에
 /// 메모리를 더 잡지 않는다.
 const MAX_MESSAGE: usize = 1 << 30;
-/// 보낼 바이트를 담는 버퍼를 이보다 크게 남겨 두지 않는다(큰 SQL을 한 번 보낸 뒤).
-const KEEP_OUT_CAPACITY: usize = 1 << 20;
+/// 읽고 보낼 바이트를 담는 버퍼를 이보다 크게 남겨 두지 않는다(큰 행을 읽거나 큰 SQL을 한 번 보낸 뒤, #75).
+const KEEP_CAPACITY: usize = 1 << 20;
 
 /// 읽다 멈춘 자리.
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +83,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
             match self.at {
                 ReadAt::Start => {
                     self.payload.clear();
+                    // 앞 내용이 컸으면 연결이 열린 동안 그 크기를 쥐지 않는다.
+                    if self.payload.capacity() > KEEP_CAPACITY {
+                        self.payload.shrink_to(KEEP_CAPACITY);
+                    }
                     self.at = ReadAt::Header {
                         header: [0; 4],
                         filled: 0,
@@ -171,7 +175,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
         self.io.get_mut().flush().await?;
         self.out.clear();
         self.sent = 0;
-        if self.out.capacity() > KEEP_OUT_CAPACITY {
+        if self.out.capacity() > KEEP_CAPACITY {
             self.out = Vec::new();
         }
         Ok(())
@@ -213,7 +217,26 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
     use tokio::time::timeout;
 
-    use super::{MAX_PAYLOAD, Packets};
+    use super::{KEEP_CAPACITY, MAX_PAYLOAD, Packets};
+
+    /// 큰 패킷(큰 BLOB 한 행)을 읽은 뒤 다음 패킷을 읽을 때 읽기 버퍼를 줄인다. 연결이 열려 있는 동안 가장 큰
+    /// 패킷 크기를 쥐지 않는다(#75).
+    #[tokio::test]
+    async fn read_buffer_shrinks_after_large_packet() {
+        let large = KEEP_CAPACITY * 2;
+        let (client, mut server) = duplex(large + 64);
+        let mut packets = Packets::new(client);
+        let mut sent = Vec::new();
+        sent.extend_from_slice(&u32::try_from(large).unwrap().to_le_bytes()[..3]);
+        sent.push(0);
+        sent.extend(std::iter::repeat_n(b'x', large));
+        sent.extend_from_slice(&[1, 0, 0, 1, b'y']);
+        server.write_all(&sent).await.unwrap();
+
+        assert_eq!(packets.read().await.unwrap().len(), large);
+        assert_eq!(packets.read().await.unwrap(), b"y");
+        assert!(packets.payload.capacity() <= KEEP_CAPACITY);
+    }
 
     #[tokio::test]
     async fn writes_header_and_counts_sequence() {

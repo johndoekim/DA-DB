@@ -145,6 +145,13 @@ pub trait Connection: Send {
     /// 서버에 알리지 못하면(MySQL `SET autocommit`) 그 에러. 그때 커밋 방식은 그대로다.
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
 
+    /// 연결을 버리기 직전에 서버에 끝 인사를 한다(MySQL `COM_QUIT`, #75). 서버가 연결을 비정상 끊김으로 세지 않게
+    /// 한다. 기본 구현은 아무것도 하지 않는다(PostgreSQL 드라이버는 연결을 버리면 스스로 인사한다).
+    ///
+    /// 열린 결과가 남았으면 서버가 아직 보내는 중이라 인사하지 않아도 된다. 실패해도 알리지 않는다. 부르는 쪽은 짧은
+    /// 한도로 기다린 뒤 연결을 버린다.
+    async fn close(&mut self) {}
+
     /// 문장 하나를 실행한다.
     ///
     /// 열이 있는 결과는 [`Execution::Rows`]로 돌려주고, 행은 [`ResultStream::next_chunk`]로 당겨

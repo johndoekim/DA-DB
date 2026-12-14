@@ -32,6 +32,15 @@ use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
+/// 연결을 버리기 전에 서버에 끝 인사([`Connection::close`])를 하며 기다리는 최대 시간(#75). 답하지 않는 서버 때문에
+/// 세션 작업이 오래 남지 않게 한다.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// 연결을 버리기 전에 서버에 끝 인사를 한다. [`CLOSE_WAIT`]이 지나면 그만둔다.
+pub(crate) async fn close_quietly(connection: &mut dyn Connection) {
+    let _ = tokio::time::timeout(CLOSE_WAIT, connection.close()).await;
+}
+
 /// 실행 하나의 번호. 다시 실행했을 때 이전 실행의 늦은 이벤트를 가려내려고 이벤트마다 붙인다. 늘기만
 /// 하므로 크기를 비교해 "이 번호 이하는 취소됨"을 나타낸다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -457,7 +466,8 @@ pub async fn try_connect(
                 connect_through(&*driver, &config, &*opened.editor).await?
             }
         };
-        drop(connection);
+        let mut connection = connection;
+        close_quietly(&mut *connection).await;
         Ok(())
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
@@ -817,6 +827,29 @@ impl Exchange<'_> {
 
 async fn run_session(
     mut connection: Box<dyn Connection>,
+    commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<SessionEvent>,
+    gate: Arc<CancelGate>,
+    options: SessionOptions,
+    tunnel: Option<Arc<dyn Tunnel>>,
+    rules: (CloseRule, Arc<Draining>),
+) {
+    serve_session(
+        &mut *connection,
+        commands,
+        events,
+        gate,
+        options,
+        tunnel,
+        rules,
+    )
+    .await;
+    close_quietly(&mut *connection).await;
+}
+
+/// 명령을 받아 실행한다. 명령 채널이 닫히거나 세션을 버리면 돌아온다.
+async fn serve_session(
+    connection: &mut dyn Connection,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<SessionEvent>,
     gate: Arc<CancelGate>,
@@ -1712,7 +1745,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{
-        CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
+        CLOSE_WAIT, CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
         SessionOptions, SetModeError, connect, open, try_connect,
     };
     use crate::catalog_session::{LoadId, LoadTarget, Loaded};
@@ -3428,7 +3461,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.closes.load(Ordering::SeqCst),
+            1,
+            "끝 인사를 한다(#75)"
+        );
         assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// 세션을 버리면 연결에 끝 인사(`Connection::close`)를 한 뒤 버린다. 답하지 않는 연결도 `CLOSE_WAIT` 뒤에
+    /// 버린다(#75).
+    #[tokio::test]
+    async fn dropped_session_closes_connection() {
+        let (session, _events, state) = connected().await;
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+
+        let (session, _events, state) = connected().await;
+        state.hang_close.store(true, Ordering::SeqCst);
+        let dropped = Instant::now();
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert!(dropped.elapsed() >= CLOSE_WAIT, "{:?}", dropped.elapsed());
     }
 
     /// 터널이 있으면 로그인한 뒤 에디터 길로만 연결한다. 두 번째 로그인과 트리 길은 쓰지 않는다.

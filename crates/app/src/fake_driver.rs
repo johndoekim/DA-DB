@@ -337,6 +337,10 @@ pub struct FakeState {
     pub last_password: Mutex<Option<String>>,
     /// 맺기를 마친 네트워크 연결 수(닫은 것 포함). 연결 시도를 도중에 버리면 늘지 않는다.
     pub opened: AtomicUsize,
+    /// 끝 인사(`Connection::close`)를 받은 연결 수(#75).
+    pub closes: AtomicUsize,
+    /// 켜면 끝 인사가 돌아오지 않는다(답하지 않는 서버).
+    pub hang_close: AtomicBool,
     pub connect_release: Notify,
     /// 켜면 메타데이터 조회가 모두 연결 끊김(`ConnectionLost`)이다. 트리 연결이 서버에서 끊긴 것을 흉내 낸다.
     pub lose_catalog: AtomicBool,
@@ -721,6 +725,13 @@ impl Connection for FakeConnection {
 
     fn commit_mode(&self) -> CommitMode {
         self.commit
+    }
+
+    async fn close(&mut self) {
+        self.state.closes.fetch_add(1, Ordering::SeqCst);
+        if self.state.hang_close.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
 
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {

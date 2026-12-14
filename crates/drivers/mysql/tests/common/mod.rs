@@ -29,6 +29,10 @@ pub const CHUNK: ChunkLimit = ChunkLimit {
 
 const DOCKER_HINT: &str = "Docker가 켜져 있어야 한다: Docker Desktop을 켜고 다시 실행한다";
 
+/// 컨테이너가 준비될 때까지 기다리는 한도. 한 테스트 파일이 컨테이너 여러 개를 함께 띄우면 MySQL 서버 시작이
+/// 기본 한도(60초)를 넘을 때가 있다(#75).
+const STARTUP: Duration = Duration::from_secs(180);
+
 #[derive(Debug, Clone, Copy)]
 pub enum Server {
     MySql(&'static str),
@@ -99,6 +103,7 @@ pub async fn start(server: Server) -> Running {
                 .with_tag(tag)
                 .with_env_var("MYSQL_USER", USER)
                 .with_env_var("MYSQL_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP)
                 .start()
                 .await
                 .expect(DOCKER_HINT),
@@ -108,6 +113,7 @@ pub async fn start(server: Server) -> Running {
                 .with_tag(tag)
                 .with_env_var("MARIADB_USER", USER)
                 .with_env_var("MARIADB_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP)
                 .start()
                 .await
                 .expect(DOCKER_HINT),

@@ -21,7 +21,9 @@ use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
-use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
+use crate::command::{
+    CommandOk, Reply, classify, query_payload, run_command, send_quit, terminator,
+};
 use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
@@ -321,6 +323,13 @@ impl Connection for MySqlConnection {
 
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
         self.apply_commit_mode(mode).await
+    }
+
+    async fn close(&mut self) {
+        // 답이 남았으면 서버가 아직 보내는 중이라 끝 인사가 섞인다. 그때는 그냥 끊는다.
+        if self.leftover == Leftover::Nothing {
+            let _ = send_quit(&mut self.packets).await;
+        }
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
