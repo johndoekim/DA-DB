@@ -64,7 +64,7 @@ pub fn check_run(
                 .into_iter()
                 .map(move |risk| RiskLine {
                     text: risk_text(&risk),
-                    preview: statement_preview(&sql[risk.statement.clone()]),
+                    preview: risk_preview(sql, &risk),
                 })
         })
         .collect();
@@ -253,27 +253,55 @@ pub fn risk_text(risk: &Risk) -> String {
 /// 확인 창에 보일 문장 미리 보기: 앞 3줄, 줄마다 120글자. 넘치면 `…`를 붙이고, 제어 문자는 공백 하나로
 /// 바꾼다.
 pub fn statement_preview(sql: &str) -> String {
-    let mut lines = sql.trim().lines();
-    let mut shown: Vec<String> = lines
-        .by_ref()
-        .take(PREVIEW_LINES)
-        .map(|line| {
-            let clean: String = line
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            if clean.chars().count() > PREVIEW_CHARS {
-                let cut: String = clean.chars().take(PREVIEW_CHARS).collect();
-                format!("{cut}…")
-            } else {
-                clean
-            }
-        })
-        .collect();
-    if lines.next().is_some() {
+    focused_preview(sql.trim(), 0)
+}
+
+/// 위험한 문장의 미리 보기. 위험한 키워드([`Risk::at`])의 줄이 앞 3줄 밖이면 첫 줄, `…`, 그 줄을 보인다. 긴 `WITH`
+/// 뒤의 `DELETE`도 확인 창에 보인다(#75).
+fn risk_preview(sql: &str, risk: &Risk) -> String {
+    let statement = &sql[risk.statement.clone()];
+    let at = risk.at.saturating_sub(risk.statement.start);
+    // 문장 범위는 토큰에서 토큰까지라 앞뒤 공백이 없다.
+    focused_preview(statement, at)
+}
+
+/// `text`의 미리 보기. `at`(바이트 위치)이 있는 줄을 늘 보인다.
+fn focused_preview(text: &str, at: usize) -> String {
+    let focus = text
+        .get(..at)
+        .map_or(0, |before| before.matches('\n').count());
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown: Vec<String> = if focus < PREVIEW_LINES {
+        lines
+            .iter()
+            .take(PREVIEW_LINES)
+            .map(|line| clean_line(line))
+            .collect()
+    } else {
+        vec![
+            clean_line(lines[0]),
+            "…".to_owned(),
+            clean_line(lines[focus]),
+        ]
+    };
+    if lines.len() > focus.max(PREVIEW_LINES - 1) + 1 {
         shown.push("…".to_owned());
     }
     shown.join("\n")
+}
+
+/// 미리 보기 한 줄: 제어 문자는 공백으로, [`PREVIEW_CHARS`]를 넘으면 자르고 `…`.
+fn clean_line(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() > PREVIEW_CHARS {
+        let cut: String = clean.chars().take(PREVIEW_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        clean
+    }
 }
 
 #[cfg(test)]
@@ -626,11 +654,40 @@ mod tests {
         assert_eq!(risks[0].preview, "DROP TABLE t");
     }
 
+    /// 위험한 키워드가 앞 3줄 밖이면 첫 줄, `…`, 그 줄을 보인다(#75, 20-8).
+    #[test]
+    fn statement_preview_shows_risky_line() {
+        let preview = |sql: &str| {
+            let RunCheck::Ask { risks, .. } = check_run(&[sql], PG, AccessMode::ReadWrite, None)
+            else {
+                panic!("확인을 받아야 한다: {sql}");
+            };
+            risks[0].preview.clone()
+        };
+        let cte = format!(
+            "WITH a AS (\n{}  SELECT 0\n)\nDELETE FROM t",
+            "  SELECT 1 UNION ALL\n".repeat(20)
+        );
+
+        assert_eq!(preview(&cte), "WITH a AS (\n…\nDELETE FROM t");
+        assert_eq!(
+            preview("WITH a AS (\nSELECT 1\n)\nDELETE\nFROM t"),
+            "WITH a AS (\n…\nDELETE\n…",
+            "키워드 줄 뒤가 남으면 …"
+        );
+        assert_eq!(
+            preview("WITH a AS (SELECT 1)\nDELETE\nFROM t\nUSING a"),
+            "WITH a AS (SELECT 1)\nDELETE\nFROM t\n…",
+            "키워드가 앞 3줄 안이면 지금과 같다"
+        );
+    }
+
     #[test]
     fn risk_texts() {
         let risk = |kind, target: Option<&str>| Risk {
             kind,
             statement: 0..0,
+            at: 0,
             target: target.map(str::to_owned),
         };
         let cases = [
