@@ -10,6 +10,7 @@
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
 //! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
+//! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -19,6 +20,8 @@
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. `FakeState.write_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다(#71). 읽기 전용 연결이면 서버 에러 25006 |
+//! | `fake returned` | 새 행을 다시 읽는 `SELECT`(#104) 흉내. 쓰기 문장처럼 `FakeState.write_results`에서 꺼낸다. 비었으면 영향받은 행 1의 열 없는 결과다 |
+//! | `select … from public.fake_items where …` | MySQL 방언이 새 행을 다시 읽는 `SELECT`(#104). `fake returned`와 같다 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
 //! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다. `FakeState.fail_commit`을 켜면 커밋은 서버 에러(23503)이고 트랜잭션은 롤백된다(PostgreSQL 지연 제약) |
 //! | `savepoint …`·`release …` | 열 없는 결과. 상태는 그대로다. 트랜잭션 밖이면 서버 에러 25P01, 실패한 트랜잭션이면 25P02 |
@@ -261,7 +264,8 @@ impl Default for FakeCatalog {
 }
 
 use crate::fake_result::{
-    fake_chunk, fake_chunk_descending, fake_columns, fake_item_columns, renamed_fake_columns,
+    calc_item_columns, fake_chunk, fake_chunk_descending, fake_columns, fake_item_columns,
+    renamed_fake_columns,
 };
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
@@ -304,6 +308,9 @@ pub struct FakeState {
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
     pub release: Notify,
+    /// 켜면 모든 `fake rows` 꼴 결과가 `fake held rows`처럼 첫 묶음 뒤의 묶음을 붙잡는다(#104: 고칠 수 있는
+    /// `fake_items` 결과의 다음 묶음을 요청해 둔 동안).
+    pub hold_later_chunks: AtomicBool,
     /// 메타데이터 조회가 돌려줄 카탈로그.
     pub catalog: Mutex<FakeCatalog>,
     /// 부른 메타데이터 조회: `schemas`, `relations:{schema}`, `columns:{schema}.{relation}`.
@@ -363,6 +370,10 @@ pub enum FakeWrite {
     /// `FakeState.release`를 받을 때까지 기다린 뒤 이 영향받은 행 수로 끝난다. 취소에는 깨지 않는다(취소가 늦게 닿아 문장이
     /// 끝까지 실행된 경우).
     Held(Option<u64>),
+    /// 이 행들을 열 있는 결과로 돌려준다(`INSERT … RETURNING`, 다시 읽는 `SELECT`, #104). 행마다 값 수가 같다.
+    Returned(Vec<Vec<Value>>),
+    /// `Returned`처럼 이 행들을 낸 뒤, 다음 묶음 요청에서 취소될 때까지 기다리고 `Cancelled`다(행을 받는 동안의 취소).
+    ReturnedThenWait(Vec<Vec<Value>>),
 }
 
 /// 서버 에러(테스트가 `FakeWrite::Fail`에 넣는다).
@@ -982,6 +993,13 @@ impl FakeConnection {
                     outcome: CommandOutcome::Done,
                 })
             }
+            Some(FakeWrite::Returned(rows)) => {
+                Ok(Execution::Rows(Box::new(OneChunkStream::returned(rows))))
+            }
+            Some(FakeWrite::ReturnedThenWait(rows)) => Ok(Execution::Rows(Box::new(StuckStream {
+                first: OneChunkStream::returned(rows),
+                conn: Some(Arc::clone(&self.conn)),
+            }))),
         }
     }
 
@@ -1023,6 +1041,11 @@ impl FakeConnection {
             return Err(QueryError::Cancelled);
         }
         if let Some((rows, delay, later)) = fake_rows(sql) {
+            let later = if self.state.hold_later_chunks.load(Ordering::SeqCst) {
+                LaterChunks::Held
+            } else {
+                later
+            };
             let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
                 Some(rows) => (rows, true),
                 None => (rows.trim(), false),
@@ -1030,15 +1053,8 @@ impl FakeConnection {
             let total = rows
                 .parse()
                 .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
-            let columns = if self.state.rename_columns.load(Ordering::SeqCst) {
-                renamed_fake_columns()
-            } else if sql.starts_with("* from fake_items ") {
-                fake_item_columns()
-            } else {
-                fake_columns()
-            };
             return Ok(Execution::Rows(Box::new(FakeStream {
-                columns,
+                columns: self.fake_rows_columns(sql),
                 next: 0,
                 total,
                 order,
@@ -1075,6 +1091,8 @@ impl FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            "fake returned" => self.write_result().await,
+            _ if rereads_fake_items(sql) => self.write_result().await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             _ if writes => self.write_result().await,
             other => Err(QueryError::Unexpected(
@@ -1181,6 +1199,19 @@ enum FakeOrder {
 }
 
 impl FakeConnection {
+    /// `fake rows` 꼴 결과의 열: 이름을 바꾼 열(#83), 식 열이 든 `fake_items`(#104), `fake_items`, 기본 열.
+    fn fake_rows_columns(&self, sql: &str) -> Arc<[ColumnInfo]> {
+        if self.state.rename_columns.load(Ordering::SeqCst) {
+            renamed_fake_columns()
+        } else if sql.starts_with("* from fake_items calc ") {
+            calc_item_columns()
+        } else if sql.starts_with("* from fake_items ") {
+            fake_item_columns()
+        } else {
+            fake_columns()
+        }
+    }
+
     /// 서버에서 정렬(#82)이 감싼 `fake rows`는 `id`로 정렬한 행을 낸다(내림차순이면 거꾸로). 감싼 글이면 안의 문장과
     /// 차례를, 아니면 그대로를 돌려준다. `refuse_server_sort`가 켜져 있으면 감싼 글을 거절한다.
     fn sorted_target<'s>(&self, sql: &'s str) -> Result<(&'s str, FakeOrder), QueryError> {
@@ -1198,6 +1229,12 @@ impl FakeConnection {
     }
 }
 
+/// 앞 `select `를 뗀 글이 새 행을 다시 읽는 `SELECT`(#104, `… FROM public.fake_items WHERE …`)인지.
+fn rereads_fake_items(sql: &str) -> bool {
+    sql.to_ascii_lowercase()
+        .contains(" from public.fake_items where ")
+}
+
 /// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).
 fn fake_rows(sql: &str) -> Option<(&str, Option<Duration>, LaterChunks)> {
     if let Some(rows) = sql.strip_prefix("fake slow rows ") {
@@ -1208,6 +1245,9 @@ fn fake_rows(sql: &str) -> Option<(&str, Option<Duration>, LaterChunks)> {
         Some((rows, None, LaterChunks::Broken))
     } else if let Some(rows) = sql.strip_prefix("* from fake_items limit ") {
         // 관계 하나를 읽는 꼴의 `fake rows`(#83 테이블 이름 추정).
+        Some((rows, None, LaterChunks::Ready))
+    } else if let Some(rows) = sql.strip_prefix("* from fake_items calc limit ") {
+        // 같은 관계에 식 열이 든 결과(#104).
         Some((rows, None, LaterChunks::Ready))
     } else {
         sql.strip_prefix("fake rows ")
@@ -1341,6 +1381,18 @@ struct OneChunkStream {
 }
 
 impl OneChunkStream {
+    /// `FakeWrite::Returned`: 준 행들. 열 이름은 `c1`, `c2`, …이다. 행이 없으면 열 하나의 빈 결과다.
+    fn returned(rows: Vec<Vec<Value>>) -> Self {
+        let width = rows.first().map_or(1, Vec::len);
+        let columns: Arc<[ColumnInfo]> = (1..=width)
+            .map(|ix| ColumnInfo::new(format!("c{ix}"), "text", ColumnKind::Other))
+            .collect();
+        let values: Vec<Value> = rows.into_iter().flatten().collect();
+        let chunk = (!values.is_empty())
+            .then(|| ResultChunk::new(width, values).expect("행마다 값 수가 같다"));
+        Self { columns, chunk }
+    }
+
     /// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
     fn tricky() -> Self {
         let at = TimestampTz::from_utc(
@@ -1405,6 +1457,37 @@ impl OneChunkStream {
             ]),
             chunk: Some(ResultChunk::new(4, values).expect("값 4개는 열 4개로 나누어떨어진다")),
         }
+    }
+}
+
+/// 묶음 하나를 낸 뒤 다음 요청에서 그 연결이 취소될 때까지 기다리고 `Cancelled`다(`FakeWrite::ReturnedThenWait`).
+struct StuckStream {
+    first: OneChunkStream,
+    /// 아직 기다리지 않았으면 깨우기 신호.
+    conn: Option<Arc<ConnState>>,
+}
+
+#[async_trait::async_trait]
+impl ResultStream for StuckStream {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        self.first.columns()
+    }
+
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        if let Some(chunk) = self.first.next_chunk(limit).await? {
+            return Ok(Some(chunk));
+        }
+        match self.conn.take() {
+            Some(conn) => {
+                conn.wake.notified().await;
+                Err(QueryError::Cancelled)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.conn.is_none()
     }
 }
 

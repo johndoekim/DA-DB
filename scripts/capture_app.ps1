@@ -27,13 +27,15 @@
    같은 이름이 여럿이면 InvokePattern이 있고 켜진 요소를 먼저 고른다(패널 머리글 '연결'과 연결 버튼).
    요소가 5초 안에 나타나지 않으면 이름을 밝히고 실패한다. -File로는 배열 인자를 넘길 수 없어 '|'로도 나눈다('+ 새 연결|TLS').
    'key:'로 시작하는 단계는 누르지 않고 키를 보낸다. '+'로 이은 키를 차례로 누르고 거꾸로 뗀다('key:ctrl+enter',
-   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, up, down, left, right, f1~f12와 영문자·숫자 한 글자다.
+   'key:ctrl+home'). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다. 쓸 수 있는 키 이름은 ctrl, shift, alt, enter, esc, tab, space, period(.), home, end, pageup, pagedown, insert, delete, up, down, left, right, f1~f12와 영문자·숫자 한 글자다.
    'wait:'로 시작하는 단계는 그 밀리초만큼 기다린다('wait:1500'). 메뉴가 늦게 채워지는 것을 기다릴 때 쓴다.
    'append:'로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다('append:files\shared.sql').
    다른 프로그램이 열린 파일을 바꾼 상황을 만들 때 쓴다(#81). 설정 폴더 밖(..)은 가리킬 수 없다.
    'rclick:'로 시작하는 단계는 그 이름의 요소 가운데를 마우스 오른쪽 단추로 누른다(오른쪽 클릭 메뉴, #68). 'dclick:'은
    왼쪽 단추로 두 번 누른다('dclick:orders'). 'sclick:'은 Shift를 누른 채 왼쪽 단추로 한 번 누른다(결과 표 범위 선택, #82).
    'click:'은 왼쪽 단추로 한 번 누른다. 단추를 사람이 마우스로 누를 때와 같게 볼 때 쓴다(#74). 넷은 InvokePattern을 쓰지 않는다.
+   'last:'로 시작하는 단계는 같은 이름 중 누를 수 있고 켜진 마지막 요소를 누른다('last:저장', #104). 대화상자는 창 위에
+   마지막으로 그려져, 뒤 화면에 같은 이름의 단추(툴바 [저장])가 있을 때 대화상자의 단추를 고른다.
    'clipboard' 단계는 그때 클립보드에 든 글을 출력한다. 앱이 복사한 글을 다른 프로그램이 읽는지 볼 때 쓴다(#68).
    'save:'로 시작하는 단계는 앱이 띄운 OS 저장 창에 그 경로를 넣고 [저장]을 누른다('save:C:\out\rows.csv', #83). 절대
    경로이고 아직 없는 파일이어야 한다(덮어쓰기 확인 창을 피한다). 저장 창이 10초 안에 뜨지 않으면 실패한다.
@@ -85,8 +87,8 @@ $dbeaverPath = if ($Dbeaver) { $ExecutionContext.SessionState.Path.GetUnresolved
 if ($dbeaverPath -and -not (Test-Path -LiteralPath $dbeaverPath -PathType Container)) { throw "-Dbeaver 폴더가 없다: $dbeaverPath" }
 
 # 'key:' 단계의 키 이름 → 가상 키 코드. 탐색 키는 확장 키로 보낸다(숫자 패드 키로 읽히지 않게).
-$virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; space = 0x20; period = 0xBE; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27; pageup = 0x21; pagedown = 0x22 }
-$extendedKeys = @('home', 'end', 'up', 'down', 'left', 'right', 'pageup', 'pagedown')
+$virtualKeys = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; space = 0x20; period = 0xBE; home = 0x24; end = 0x23; up = 0x26; down = 0x28; left = 0x25; right = 0x27; pageup = 0x21; pagedown = 0x22; insert = 0x2D; delete = 0x2E }
+$extendedKeys = @('home', 'end', 'up', 'down', 'left', 'right', 'pageup', 'pagedown', 'insert', 'delete')
 function Get-KeyCodes([string]$combo) {
   foreach ($name in ($combo.ToLowerInvariant() -split '\+')) {
     if ($virtualKeys.ContainsKey($name)) { [pscustomobject]@{ Code = [byte]$virtualKeys[$name]; Extended = $extendedKeys -contains $name } }
@@ -176,20 +178,21 @@ public static class CaptureApp {
 '@
 
 # 이름이 같은 요소가 여럿이면(패널 머리글 '연결'과 연결 버튼) 누를 수 있는(InvokePattern) 요소를 먼저 고른다.
-function Find-Named([string]$name) {
+# -Last면 누를 수 있는 요소 중 마지막을 고른다('last:' 단계).
+function Find-Named([string]$name, [switch]$Last) {
   $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
   $found = @($script:root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition))
   # 찾은 뒤 사라진 요소는 건너뛴다(속성을 읽으면 ElementNotAvailableException). 누를 수 있고 켜진 요소를 먼저 고른다.
-  $invokable = $found | Where-Object {
+  $invokable = @($found | Where-Object {
     try { [bool]$_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -and $_.Current.IsEnabled } catch { $false }
-  } | Select-Object -First 1
-  if ($invokable) { $invokable } else { $found | Select-Object -First 1 }
+  })
+  if ($invokable.Count -gt 0) { if ($Last) { $invokable[-1] } else { $invokable[0] } } else { $found | Select-Object -First 1 }
 }
 
 # 요소가 나타날 때까지 기다린다. 늦게 생긴 요소를 놓치지 않게 UI Automation 뿌리를 다시 잡는다.
-function Wait-Named([string]$name) {
+function Wait-Named([string]$name, [switch]$Last) {
   $deadline = (Get-Date).AddSeconds(5)
-  while (-not ($element = Find-Named $name) -or -not $element.Current.IsEnabled) {
+  while (-not ($element = Find-Named $name -Last:$Last) -or -not $element.Current.IsEnabled) {
     if ((Get-Date) -gt $deadline) { throw "찾지 못했거나 누를 수 없다: $name" }
     Start-Sleep -Milliseconds 200
     $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
@@ -218,8 +221,8 @@ function Invoke-MouseOn([string]$name, [string]$how) {
 }
 
 # 요소가 나타날 때까지 기다렸다가 누른다.
-function Invoke-Named([string]$name) {
-  $element = Wait-Named $name
+function Invoke-Named([string]$name, [switch]$Last) {
+  $element = Wait-Named $name -Last:$Last
   [CaptureApp]::Front($script:hwnd)
   $pattern = $null
   if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -390,6 +393,7 @@ try {
     elseif ($step.StartsWith('dclick:')) { Invoke-MouseOn $step.Substring(7) 'dclick' }
     elseif ($step.StartsWith('sclick:')) { Invoke-MouseOn $step.Substring(7) 'sclick' }
     elseif ($step.StartsWith('click:')) { Invoke-MouseOn $step.Substring(6) 'click' }
+    elseif ($step.StartsWith('last:')) { Invoke-Named $step.Substring(5) -Last }
     elseif ($step -eq 'clipboard') { "클립보드: $(Get-Clipboard -Raw)" }
     elseif ($step.StartsWith('save:')) { Save-InDialog $step.Substring(5) }
     elseif ($step.StartsWith('until:')) { Wait-Text $step.Substring(6) }

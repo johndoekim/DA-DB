@@ -1,5 +1,5 @@
-use super::EditSqlError;
-use crate::edit::EditTarget;
+use super::{EditSqlError, InsertSql, Reread};
+use crate::edit::{AutoKey, EditTarget};
 use crate::export::write_sql_literal;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
 use crate::value::{FixedOffset, TimestampTz, Value};
@@ -19,6 +19,7 @@ fn target(schema: &str) -> EditTarget {
         ]
         .into(),
         key: [0].into(),
+        auto_key: AutoKey::Unknown,
     }
 }
 
@@ -83,6 +84,7 @@ fn composite_keys_join_with_and() {
         relation: "order line".into(),
         columns: [Some("no".into()), Some("order".into()), Some("qty".into())].into(),
         key: [1, 0].into(),
+        auto_key: AutoKey::Unknown,
     };
     let row = [Value::Int(2), text("A-1"), Value::Int(3)];
     let qty = Value::Int(4);
@@ -150,6 +152,7 @@ fn key_values_use_the_same_literals() {
         relation: "t".into(),
         columns: [Some("code".into()), Some("at".into()), Some("v".into())].into(),
         key: [0, 1].into(),
+        auto_key: AutoKey::Unknown,
     };
     let at = TimestampTz::from_micros(1_765_587_600_000_000);
     let row = [text("x\\y"), Value::TimestampTz(at), Value::Int(1)];
@@ -167,6 +170,7 @@ fn key_values_use_the_same_literals() {
         relation: "t".into(),
         columns: [Some("code".into()), Some("n".into()), Some("v".into())].into(),
         key: [0, 1].into(),
+        auto_key: AutoKey::Unknown,
     };
     let row = [text("abc"), Value::Int(7), Value::Int(1)];
     assert_eq!(
@@ -244,5 +248,133 @@ fn bad_requests_are_errors() {
     assert_eq!(
         EditSqlError::ReadOnlyColumn { col: 2 }.to_string(),
         "결과의 3번째 열은 테이블 열에서 오지 않아 고칠 수 없다"
+    );
+}
+
+/// 결과 열 `[id, name, id * 2, name]`(같은 열 두 번), 키 `id`.
+fn twin_target(schema: &str, auto_key: AutoKey) -> EditTarget {
+    EditTarget {
+        schema: schema.into(),
+        relation: "t".into(),
+        columns: [
+            Some("id".into()),
+            Some("name".into()),
+            None,
+            Some("name".into()),
+        ]
+        .into(),
+        key: [0].into(),
+        auto_key,
+    }
+}
+
+fn insert_row(target: &EditTarget, values: &[(usize, &Value)], dialect: SqlDialect) -> InsertSql {
+    target
+        .insert_row_sql(values, dialect, &SEOUL)
+        .expect("넣는 문장을 만든다")
+}
+
+#[test]
+fn reread_columns_skip_expressions_and_twins() {
+    let target = twin_target("app", AutoKey::Unknown);
+    assert_eq!(target.reread_columns(Postgres), [0, 1]);
+    // MySQL 방언은 이름의 대소문자를 가리지 않는다.
+    let mixed = EditTarget {
+        columns: [Some("Name".into()), Some("name".into()), Some("id".into())].into(),
+        key: [2].into(),
+        ..twin_target("db", AutoKey::Unknown)
+    };
+    assert_eq!(mixed.reread_columns(MySql), [0, 2]);
+    assert_eq!(mixed.reread_columns(Postgres), [0, 1, 2]);
+}
+
+#[test]
+fn insert_returning_reads_table_columns() {
+    let name = text("a");
+    for (dialect, schema) in [(Postgres, "app"), (Sqlite, "main")] {
+        let target = twin_target(schema, AutoKey::Unknown);
+        assert_eq!(
+            insert_row(&target, &[(1, &name)], dialect),
+            InsertSql {
+                insert: format!("INSERT INTO {schema}.t (name) VALUES ('a') RETURNING id, name"),
+                reread: Reread::Returning,
+            }
+        );
+        assert_eq!(
+            insert_row(&target, &[], dialect),
+            InsertSql {
+                insert: format!("INSERT INTO {schema}.t DEFAULT VALUES RETURNING id, name"),
+                reread: Reread::Returning,
+            }
+        );
+    }
+}
+
+#[test]
+fn mysql_rereads_by_given_key() {
+    let (id, name) = (Value::Int(5), text("a"));
+    // 키가 자동 번호여도 직접 준 키로 읽는다(앞 INSERT의 LAST_INSERT_ID()를 쓰지 않는다).
+    for auto_key in [AutoKey::Unknown, AutoKey::Single] {
+        assert_eq!(
+            insert_row(&twin_target("db", auto_key), &[(0, &id), (1, &name)], MySql),
+            InsertSql {
+                insert: "INSERT INTO db.t (id, name) VALUES (5, 'a')".into(),
+                reread: Reread::Select("SELECT id, name FROM db.t WHERE id = 5".into()),
+            }
+        );
+    }
+    // 복합 키는 키 열을 모두 AND로 잇는다. 같은 테이블 열의 뒤 결과 열로 준 값도 그 열의 값이다.
+    let composite = EditTarget {
+        key: [1, 0].into(),
+        ..twin_target("db", AutoKey::Unknown)
+    };
+    assert_eq!(
+        insert_row(&composite, &[(0, &id), (3, &name)], MySql).reread,
+        Reread::Select("SELECT id, name FROM db.t WHERE name = 'a' AND id = 5".into())
+    );
+}
+
+#[test]
+fn mysql_rereads_auto_key_by_last_insert_id() {
+    let target = twin_target("db", AutoKey::Single);
+    let by_last = Reread::Select("SELECT id, name FROM db.t WHERE id = LAST_INSERT_ID()".into());
+    let name = text("a");
+    assert_eq!(
+        insert_row(&target, &[(1, &name)], MySql),
+        InsertSql {
+            insert: "INSERT INTO db.t (name) VALUES ('a')".into(),
+            reread: by_last.clone(),
+        }
+    );
+    // 키에 NULL을 주면 서버가 번호를 매긴다.
+    assert_eq!(
+        insert_row(&target, &[(0, &Value::Null)], MySql).reread,
+        by_last
+    );
+    assert_eq!(
+        insert_row(&target, &[], MySql),
+        InsertSql {
+            insert: "INSERT INTO db.t () VALUES ()".into(),
+            reread: by_last,
+        }
+    );
+}
+
+#[test]
+fn mysql_cannot_reread_server_key() {
+    let name = text("a");
+    // 키가 자동 번호가 아니다(기본값 식 등).
+    assert_eq!(
+        insert_row(&twin_target("db", AutoKey::Unknown), &[(1, &name)], MySql).reread,
+        Reread::Unavailable
+    );
+    // 복합 키의 한 열만 줬다.
+    let composite = EditTarget {
+        key: [0, 1].into(),
+        ..twin_target("db", AutoKey::Unknown)
+    };
+    assert_eq!(
+        insert_row(&composite, &[(1, &name)], MySql).reread,
+        Reread::Unavailable
     );
 }

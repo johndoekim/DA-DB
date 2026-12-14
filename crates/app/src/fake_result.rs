@@ -82,6 +82,15 @@ pub fn fake_item_columns() -> Arc<[ColumnInfo]> {
         .collect()
 }
 
+/// [`fake_item_columns`]와 같고 마지막 열(`note_ko`)만 출처가 없다. 테이블 열이 아닌 식 열이 든 결과다(#104).
+pub fn calc_item_columns() -> Arc<[ColumnInfo]> {
+    let mut columns = fake_item_columns().to_vec();
+    if let Some(last) = columns.pop() {
+        columns.push(last.with_origin(None));
+    }
+    columns.into()
+}
+
 /// 첫 열 이름만 [`fake_columns`]와 다른 열(#83 다시 실행한 결과의 열이 바뀐 경우).
 pub fn renamed_fake_columns() -> Arc<[ColumnInfo]> {
     COLUMNS

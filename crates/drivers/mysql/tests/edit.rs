@@ -5,8 +5,8 @@ mod common;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, ConstraintKind, EditTarget, Execution, FixedOffset,
-    NotEditable, ObjectDetail, ObjectGroup, ObjectScope, OriginName, SqlDialect, TransactionStatus,
-    Value, edit_relation, edit_target, row_keys,
+    NotEditable, ObjectDetail, ObjectGroup, ObjectScope, OriginName, Reread, SqlDialect,
+    TransactionStatus, Value, edit_relation, edit_target, row_keys,
 };
 
 use common::{
@@ -135,6 +135,7 @@ async fn checks(server: Server) {
     edits(server, conn.as_mut()).await;
     same_value_update_counts_matched_row(server, conn.as_mut()).await;
     save_wrappers_run_in_each_mode(conn.as_mut()).await;
+    inserted_rows_are_read_back(server, conn.as_mut()).await;
 }
 
 /// 같은 값으로 고쳐도 영향받은 행은 맞은 행 수라 1이다(`CLIENT_FOUND_ROWS`, #71). 셀 편집 저장은 1이 아니면 되돌린다.
@@ -441,4 +442,102 @@ async fn save_wrappers_run_in_each_mode(conn: &mut dyn Connection) {
     conn.set_commit_mode(CommitMode::Auto)
         .await
         .expect("자동 커밋으로 바꿔야 한다");
+}
+
+/// 고칠 대상(화면이 밟는 차례)에 테이블 열 정보로 자동 번호 키를 적는다(#104).
+async fn insert_target_of(conn: &mut dyn Connection, sql: &str) -> EditTarget {
+    let target = edit_target_of(conn, sql).await.0.expect("고칠 수 있다");
+    let details = conn
+        .relation_details(target.schema(), target.relation())
+        .await
+        .expect("열 정보를 읽어야 한다")
+        .expect("테이블이 있다");
+    target.with_column_sources(&details.columns, SqlDialect::MySql)
+}
+
+/// 새 행(#104): `INSERT` 바로 뒤의 `SELECT`가 넣은 행을 읽는다. 주지 않은 자동 번호 키는 `LAST_INSERT_ID()`로, 준 키는 그
+/// 키로 읽는다(앞 `INSERT`가 남긴 번호를 쓰지 않는다). 트랜잭션 안에서도 같다. 키가 자동 번호가 아니면 다시 읽지 못한다.
+async fn inserted_rows_are_read_back(server: Server, conn: &mut dyn Connection) {
+    command(
+        conn,
+        "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20), \
+         made VARCHAR(10) NOT NULL DEFAULT 'auto')",
+    )
+    .await;
+    command(
+        conn,
+        "CREATE TABLE dk (code VARCHAR(10) NOT NULL DEFAULT 'k' PRIMARY KEY, \
+         n INT NOT NULL AUTO_INCREMENT, UNIQUE KEY (n))",
+    )
+    .await;
+    let target = insert_target_of(conn, "SELECT id, name, made, id * 2 FROM ai").await;
+    let text = |value: &str| Value::Text(value.into());
+    let auto = text("auto");
+
+    let mut inserted = Vec::new();
+    let (name, id, made) = (text("a"), Value::Int(10), text("m"));
+    for values in [
+        vec![(1, &name)],
+        vec![],
+        vec![(0, &id), (2, &made)],
+        vec![(0, &Value::Null)],
+    ] {
+        let sql = target
+            .insert_row_sql(&values, SqlDialect::MySql, &ZONE)
+            .expect("넣는 문장을 만든다");
+        assert_eq!(
+            command(conn, &sql.insert).await,
+            Some(1),
+            "{server:?} {}",
+            sql.insert
+        );
+        let Reread::Select(select) = sql.reread else {
+            panic!("{server:?} 다시 읽어야 한다: {}", sql.insert);
+        };
+        let rows = all_rows(conn, &select).await;
+        assert_eq!(rows.len(), 1, "{server:?} {select}");
+        inserted.extend(rows);
+    }
+    assert_eq!(
+        inserted,
+        [
+            vec![Value::Int(1), name, auto.clone()],
+            vec![Value::Int(2), Value::Null, auto.clone()],
+            vec![id, Value::Null, made],
+            vec![Value::Int(11), Value::Null, auto.clone()],
+        ],
+        "{server:?}"
+    );
+    assert_eq!(
+        all_rows(conn, "SELECT id, name, made FROM ai ORDER BY id").await,
+        inserted,
+        "{server:?}"
+    );
+
+    // 트랜잭션 안에서 넣은 행도 읽는다.
+    command(conn, "BEGIN").await;
+    let sql = target
+        .insert_row_sql(&[], SqlDialect::MySql, &ZONE)
+        .expect("넣는 문장을 만든다");
+    command(conn, &sql.insert).await;
+    let Reread::Select(select) = sql.reread else {
+        panic!("{server:?} 다시 읽어야 한다");
+    };
+    assert_eq!(
+        all_rows(conn, &select).await,
+        [vec![Value::Int(12), Value::Null, auto]],
+        "{server:?}"
+    );
+    command(conn, "ROLLBACK").await;
+
+    // 키(code)는 기본값이고 자동 번호 열(n)은 키가 아니다. LAST_INSERT_ID()는 n의 번호라 키를 가리키지 못한다.
+    let target = insert_target_of(conn, "SELECT code, n FROM dk").await;
+    assert_eq!(
+        target
+            .insert_row_sql(&[], SqlDialect::MySql, &ZONE)
+            .expect("넣는 문장을 만든다")
+            .reread,
+        Reread::Unavailable,
+        "{server:?}"
+    );
 }

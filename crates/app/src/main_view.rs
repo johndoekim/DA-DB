@@ -37,7 +37,7 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::CatalogModel;
-use crate::cell_edit::save_script;
+use crate::cell_edit::{SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
     RunningAction, SavePreview, open_losing_work_confirm, open_losing_works_confirm,
     open_risk_confirm, open_save_confirm, open_unsaved_confirm,
@@ -2714,7 +2714,7 @@ impl MainView {
         &mut self,
         key: LiveKey,
         run: RunId,
-        result: &Result<session::SaveOutcome, Box<session::SaveError>>,
+        result: &Result<session::Saved, Box<session::SaveError>>,
         cx: &mut Context<Self>,
     ) {
         let saving = self
@@ -2835,7 +2835,7 @@ impl MainView {
         &mut self,
         tab: TabKey,
         (key, generation): (LiveKey, u64),
-        shown: &[String],
+        shown: &[EditSaveSql],
         cx: &mut Context<Self>,
     ) {
         let same = self.workspace.read(cx).connection_of(tab) == Some(key)
@@ -2867,7 +2867,10 @@ impl MainView {
         results.update(cx, ResultPanel::close_open);
         self.runs += 1;
         let run = RunId(self.runs);
-        let first = plan.statements.first().cloned().unwrap_or_default();
+        let first = plan
+            .statements
+            .first()
+            .map_or_else(String::new, |statement| statement.sql.clone());
         if let Some(live) = self.live_mut(key) {
             live.saving = Some(SaveCommand { run, tab, first });
         }
@@ -2878,7 +2881,7 @@ impl MainView {
             self.record_history(ended);
         }
         results.update(cx, |results, cx| {
-            results.begin_save(run, handle.clone(), cx);
+            results.begin_save(run, handle.clone(), plan.new_rows, cx);
         });
         handle.save(run, plan.statements);
         cx.notify();
@@ -3876,6 +3879,8 @@ mod tests {
     use crate::session::SessionEvent;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
+    mod add_row;
+    mod add_row_save;
     mod commit;
     mod connection_test;
     mod duplicate;

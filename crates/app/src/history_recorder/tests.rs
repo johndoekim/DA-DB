@@ -9,10 +9,12 @@ use dadb_core::{
 };
 
 use super::{HIDDEN_ERROR, HistoryRecorder, MAX_RECORDED_STATEMENTS, RunInfo};
+use crate::cell_edit::SaveSql;
 use crate::live::LiveKey;
 use crate::run_guard::CloseHow;
 use crate::session::{
-    EarlierResult, FinishKind, RunId, SaveError, SaveFailure, SaveOutcome, SessionEvent, Undo,
+    EarlierResult, FinishKind, RunId, SaveError, SaveFailure, SaveOutcome, Saved, SessionEvent,
+    Undo,
 };
 
 const KEY: LiveKey = LiveKey::Saved(ConnectionId(7));
@@ -29,6 +31,11 @@ fn info(run: RunId) -> RunInfo {
 
 fn sqls(statements: &[&str]) -> Vec<String> {
     statements.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// 셀 편집 저장 문장(#71). 모두 영향받은 행이 1이어야 하는 문장이다.
+fn save_sqls(statements: &[&str]) -> Vec<SaveSql> {
+    sqls(statements).into_iter().map(SaveSql::one_row).collect()
 }
 
 /// `KEY` 연결에서 `RUN` 실행을 시작한다.
@@ -541,7 +548,12 @@ fn big_script_records_first_statements_and_where_it_ended() {
 fn saved(result: Result<SaveOutcome, SaveError>) -> SessionEvent {
     SessionEvent::Saved {
         run: RUN,
-        result: result.map_err(Box::new),
+        result: result
+            .map(|outcome| Saved {
+                outcome,
+                rows: Vec::new(),
+            })
+            .map_err(Box::new),
     }
 }
 
@@ -556,7 +568,7 @@ fn save_is_one_entry_with_saved_count() {
     recorder.start_save(
         KEY,
         info(RUN),
-        &sqls(&[
+        &save_sqls(&[
             "UPDATE t SET a = 1 WHERE id = 1",
             "DELETE FROM t WHERE id = 2",
         ]),
@@ -609,7 +621,7 @@ fn save_failures_are_recorded() {
         recorder.start_save(
             KEY,
             info(RUN),
-            &sqls(&["UPDATE t SET a = 1 WHERE id = 1"]),
+            &save_sqls(&["UPDATE t SET a = 1 WHERE id = 1"]),
             0,
         );
 
@@ -629,7 +641,7 @@ fn masked_save_keeps_only_error_codes() {
     recorder.start_save(
         KEY,
         info(RUN),
-        &sqls(&["UPDATE users SET password = 's3cr3t' WHERE id = 1"]),
+        &save_sqls(&["UPDATE users SET password = 's3cr3t' WHERE id = 1"]),
         0,
     );
     let error = save_error(

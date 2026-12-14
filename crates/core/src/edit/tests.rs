@@ -1,7 +1,7 @@
-use super::{EditRelation, EditTarget, NotEditable, edit_relation, edit_target, row_keys};
+use super::{AutoKey, EditRelation, EditTarget, NotEditable, edit_relation, edit_target, row_keys};
 use crate::catalog::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey, Nullability, ObjectDetail,
-    ObjectInfo,
+    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, ForeignTarget, IdentityKind,
+    IndexKey, Nullability, ObjectDetail, ObjectInfo,
 };
 use crate::result::OriginName;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
@@ -261,6 +261,7 @@ fn target_uses_the_first_key_found_in_the_result() {
             ]
             .into(),
             key: [2].into(),
+            auto_key: AutoKey::Unknown,
         })
     );
 
@@ -344,4 +345,50 @@ fn reasons_read_as_sentences() {
         .to_string(),
         "행을 가리킬 키 열이 결과에 모두 있어야 한다: a, b"
     );
+}
+
+/// 열 정보(`relation_details`의 열). `source`만 다르다.
+fn detail(name: &str, source: Option<ColumnSource>) -> ColumnDetail {
+    ColumnDetail {
+        meta: column(name, Nullability::NotNull, ColumnKey::Primary),
+        source,
+        comment: None,
+    }
+}
+
+#[test]
+fn column_sources_mark_only_single_auto_key() {
+    let auto = Some(ColumnSource::Identity(IdentityKind::AutoIncrement));
+    let target = |columns: &[&str], key: &[&str]| {
+        let origins = app_t(columns);
+        let key: Box<[Box<str>]> = key.iter().map(|&name| name.into()).collect();
+        edit_target(relation("app", "t"), &origins, &[key], MySql).expect("고칠 수 있다")
+    };
+    // 키 열이 자동 번호다. MySQL 방언은 이름의 대소문자를 가리지 않는다.
+    let single = target(&["name", "id"], &["id"]);
+    assert_eq!(single.auto_key, AutoKey::Unknown);
+    let marked = single
+        .clone()
+        .with_column_sources(&[detail("ID", auto.clone()), detail("name", None)], MySql);
+    assert_eq!(marked.auto_key, AutoKey::Single);
+    // 자동 번호 열이 키가 아니다.
+    let other = single.clone().with_column_sources(
+        &[
+            detail("id", Some(ColumnSource::Default("uuid()".into()))),
+            detail("name", auto.clone()),
+        ],
+        MySql,
+    );
+    assert_eq!(other.auto_key, AutoKey::Unknown);
+    // 다시 적으면 앞의 표시를 지운다.
+    assert_eq!(
+        marked
+            .with_column_sources(&[detail("id", None)], MySql)
+            .auto_key,
+        AutoKey::Unknown
+    );
+    // 복합 키는 한 열이 자동 번호여도 표시하지 않는다.
+    let composite = target(&["name", "id"], &["id", "name"])
+        .with_column_sources(&[detail("id", auto), detail("name", None)], MySql);
+    assert_eq!(composite.auto_key, AutoKey::Unknown);
 }

@@ -23,10 +23,11 @@
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult};
 use dadb_core::{CommandOutcome, QueryError, SqlDialect, mask_secrets};
 
+use crate::cell_edit::SaveSql;
 use crate::cell_edit::save_script;
 use crate::live::LiveKey;
 use crate::query_state::{query_error_text, save_text};
-use crate::session::{EarlierResult, RunId, SaveError, SaveFailure, SaveOutcome, SessionEvent};
+use crate::session::{EarlierResult, RunId, SaveError, SaveFailure, Saved, SessionEvent};
 
 /// 실행 하나에서 글을 남기는 문장 수.
 pub const MAX_RECORDED_STATEMENTS: usize = 1_000;
@@ -173,7 +174,7 @@ impl HistoryRecorder {
         &mut self,
         key: LiveKey,
         info: RunInfo,
-        statements: &[String],
+        statements: &[SaveSql],
         now_ms: i64,
     ) -> Vec<HistoryEntry> {
         let prepared = vec![Prepared::new(&save_script(statements), info.dialect)];
@@ -424,11 +425,7 @@ fn command_result(rows: Option<u64>, outcome: CommandOutcome) -> HistoryResult {
 
 /// 셀 편집 저장의 결과(#71). 성공은 저장한 건수를 영향받은 행으로 남긴다(문장마다 한 행이어야 한다). 실패는 알림
 /// 줄과 같은 문구다. 값을 가린 글이면 서버 문구 대신 에러 코드만 남긴다.
-fn saved(
-    result: &Result<SaveOutcome, Box<SaveError>>,
-    count: usize,
-    text: ErrorText,
-) -> HistoryResult {
+fn saved(result: &Result<Saved, Box<SaveError>>, count: usize, text: ErrorText) -> HistoryResult {
     let Err(error) = result else {
         return HistoryResult::Command {
             rows: Some(count as u64),

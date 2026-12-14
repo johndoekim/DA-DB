@@ -67,6 +67,24 @@ impl RowView {
             Self::Filtered(order) => Self::Filtered(keep(order)),
         }
     }
+
+    /// 받은 행 뒤에 `count`행(받은 번호 `first`부터)을 붙인 뒤의 보기(#104 저장해 다시 읽은 새 행). 붙인 행은 정렬·거르기와
+    /// 상관없이 맨 뒤에 보인다. 받은 그대로와 정렬한 보기는 순서 밖의 행을 이미 뒤에 받은 순서로 보인다.
+    pub fn with_appended(&self, first: usize, count: usize) -> Self {
+        match self {
+            Self::Received | Self::Sorted(_) => self.clone(),
+            Self::Filtered(order) => Self::Filtered(
+                order
+                    .iter()
+                    .copied()
+                    .chain(
+                        (first..first + count)
+                            .map(|row| u32::try_from(row).expect("받은 행 번호는 u32 범위 안이다")),
+                    )
+                    .collect(),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +105,24 @@ mod tests {
             RowView::Filtered([3, 1].into())
         );
         assert_eq!(filtered.without_rows(&[]), filtered);
+    }
+
+    #[test]
+    fn appended_rows_show_last() {
+        // 받은 행 3개 뒤에 2개를 붙였다.
+        let shown = |view: &RowView| -> Vec<Option<usize>> {
+            (0..view.len(5)).map(|row| view.received(row, 5)).collect()
+        };
+        let received = RowView::Received.with_appended(3, 2);
+        assert_eq!(shown(&received), [0, 1, 2, 3, 4].map(Some));
+        let sorted = RowView::Sorted([2, 0, 1].into()).with_appended(3, 2);
+        assert_eq!(shown(&sorted), [2, 0, 1, 3, 4].map(Some));
+        let filtered = RowView::Filtered([2, 0].into()).with_appended(3, 2);
+        assert_eq!(shown(&filtered), [2, 0, 3, 4].map(Some));
+        assert_eq!(
+            RowView::Filtered([1].into()).with_appended(3, 0),
+            RowView::Filtered([1].into())
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::cell_edit::{EditBuffer, EditColumns};
+use crate::cell_edit::{ADD_ROW_LABEL, EditBuffer, EditColumns};
 use crate::cell_range::{RangeSelection, RangeStep};
 use crate::export::{
     self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
@@ -115,8 +115,10 @@ gpui_kit::actions!(
         SetCellNull,
         /// 고른 셀의 변경을 되돌린다.
         RevertCell,
-        /// 고른 행(범위가 걸친 행)에 지울 표시를 한다. 모두 지울 행이면 푼다(Delete).
+        /// 고른 행(범위가 걸친 행)에 지울 표시를 한다. 모두 지울 행이면 푼다(Delete). 새 행은 바로 뺀다.
         MarkRowsDeleted,
+        /// 표 끝에 새 행을 더한다(Alt+Insert, #104).
+        AddRow,
         /// 저장하지 않은 변경을 모두 되돌린다.
         RevertEdits,
         /// 칸 안 입력란을 적용하지 않고 닫는다(Esc).
@@ -531,7 +533,7 @@ impl ResultTableDelegate {
         } else {
             None
         };
-        Some(CopyWork::Block(BlockCopy {
+        Some(CopyWork::Block(Box::new(BlockCopy {
             rows: self.rows.clone(),
             view: self.view.clone(),
             shown: rows,
@@ -539,7 +541,7 @@ impl ResultTableDelegate {
             names,
             kind,
             edits: self.edit_overlay(),
-        }))
+        })))
     }
 
     /// 보이는 열 순서로 열 이름 줄을 쓴다(줄 끝은 붙이지 않는다).
@@ -737,7 +739,7 @@ enum CopyWork {
     /// 다 만든 글자(셀, 행).
     Ready(String, Copied),
     /// 백그라운드에서 만들 열이나 범위.
-    Block(BlockCopy),
+    Block(Box<BlockCopy>),
 }
 
 /// 백그라운드에서 만드는 복사가 열인지 범위인지(알림 문구).
@@ -863,8 +865,9 @@ impl TableDelegate for ResultTableDelegate {
         self.rows.columns().len()
     }
 
+    /// 보이는 받은 행 뒤에 새 행(#104)이 붙는다.
     fn rows_count(&self, _: &App) -> usize {
-        self.visible_rows()
+        self.visible_rows() + self.new_rows()
     }
 
     /// 보이는 `col_ix`열의 정의. 키는 결과 열 번호라 열을 옮겨도 같다.
@@ -926,6 +929,9 @@ impl TableDelegate for ResultTableDelegate {
             .when(self.is_marked_deleted(row_ix), |row| {
                 row.line_through().bg(edit::deleted_tint(cx))
             })
+            .when(self.new_row_at(row_ix).is_some(), |row| {
+                row.bg(edit::new_tint(cx))
+            })
     }
 
     fn render_td(
@@ -938,6 +944,21 @@ impl TableDelegate for ResultTableDelegate {
         // 편집 중인 칸(#71)은 입력란을 그린다. 편집기가 없으면 비교 하나다.
         if let Some(editor) = self.render_editor(row_ix, col_ix) {
             return editor;
+        }
+        // 새 행(#104)은 보이는 받은 행 뒤다. 받은 행이면 뺄셈 하나다.
+        if let Some(ix) = self.new_row_at(row_ix) {
+            let (text, muted) = self.new_cell_text(ix, col_ix);
+            let shaded = self
+                .range
+                .range()
+                .is_some_and(|range| range.shades((row_ix, col_ix)));
+            return div()
+                .when(muted, |this| this.text_color(cx.theme().muted_foreground))
+                .child(text)
+                .when(shaded, |this| {
+                    this.child(div().absolute().inset_0().bg(cx.theme().table_active))
+                })
+                .into_any_element();
         }
         // 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
         let max_chars = self.char_limit(col_ix);
@@ -981,12 +1002,15 @@ impl TableDelegate for ResultTableDelegate {
     /// 정렬하거나 거른 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리고, 거른 채
     /// 이어 받으면 맞는 행이 적을 때 표 끝이 늘 가까워 결과 전체를 받기 때문이다. 결과 메모리 한도에 닿은 동안에도
     /// 더 받지 않는다(표가 그릴 때마다 `load_more`를 다시 부르지 않게 여기서 막는다).
+    ///
+    /// 새 행(#104)이 있는 동안에도 더 받지 않는다. 새 행은 표 끝에 있어, 받으면 새 행까지 스크롤할 때마다 밀려난다.
     fn has_more(&self, _: &App) -> bool {
         self.mode == FetchMode::OnScroll
             && self.sort.is_none()
             && self.filters.is_empty()
             && self.state.wants_more()
             && !self.budget_held()
+            && self.new_rows() == 0
     }
 
     fn load_more_threshold(&self) -> usize {
@@ -1001,6 +1025,9 @@ impl TableDelegate for ResultTableDelegate {
     /// 화면 낭독기가 읽을 셀 글자. 화면에 그린 글자와 같다(NULL은 "NULL"). GPUI Kit은 보조 기술이 연결되어
     /// 있을 때만 부르므로 평소 스크롤 비용은 늘지 않는다.
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        if let Some(ix) = self.new_row_at(row_ix) {
+            return Some(self.new_cell_text(ix, col_ix).0.into());
+        }
         self.shown_at(row_ix, col_ix).map(|value| {
             value
                 .display_text(self.char_limit(col_ix), &self.zone)
@@ -1399,6 +1426,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
         KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-insert", AddRow, Some(KEY_CONTEXT)),
         // 결과 표에 포커스가 있으면 Ctrl+S가 변경 저장이다. 변경이 없으면 화면의 SQL 파일 저장으로 넘긴다.
         KeyBinding::new(SAVE_KEY, SaveEdits, Some(KEY_CONTEXT)),
         // 칸 안 입력란의 Esc는 입력란이 받아 넘기고, 위·아래는 한 줄 입력란이 처리하지 않아 표가 받는다. 여기서 먼저
@@ -1575,7 +1603,7 @@ impl ResultPanel {
                 copied_text(what).into()
             }
             Some(CopyWork::Block(job)) => {
-                self.copy_block(job, cx);
+                self.copy_block(*job, cx);
                 COPYING_TEXT.into()
             }
             None => NOTHING_TO_COPY_TEXT.into(),
@@ -3444,9 +3472,10 @@ impl ResultPanel {
                 return;
             };
             let delegate = table.delegate();
+            // 범위는 새 행(#104)까지 넓힌다(새 행을 함께 지울 수 있게). 복사는 받은 행만 쓴다.
             let Some((to_row, to_col)) = step.apply(
                 (row, col),
-                delegate.visible_rows(),
+                delegate.visible_rows() + delegate.new_rows(),
                 delegate.col_order.len(),
             ) else {
                 return;
@@ -3540,6 +3569,9 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         .on_action(cx.listener(|this, _: &MarkRowsDeleted, window, cx| {
             this.delete_selected(window, cx);
         }))
+        .on_action(cx.listener(|this, _: &AddRow, window, cx| {
+            this.add_row_requested(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &RevertEdits, window, cx| this.revert_edits(window, cx)))
         .on_action(cx.listener(|this, _: &CancelCellEdit, window, cx| {
             this.cancel_editor(window, cx);
@@ -3551,6 +3583,16 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
             this.apply_and_step(true, window, cx);
         }))
         .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_key(window, cx)))
+}
+
+/// 도구 막대의 `행 추가` 단추(#104).
+fn add_row_button(cx: &mut Context<ResultPanel>) -> Button {
+    Button::new("edit-add-row")
+        .label(ADD_ROW_LABEL)
+        .tooltip("표 끝에 새 행을 더한다(Alt+Insert)")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.add_row_requested(window, cx);
+        }))
 }
 
 impl Render for ResultPanel {
@@ -3571,6 +3613,7 @@ impl Render for ResultPanel {
         let server_sort = self.server_sort_button(cx);
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
+        let can_add_row = self.can_add_row(cx);
         let labels = self.tab_labels(cx);
         let selected = self.shown_index();
         // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다.
@@ -3606,6 +3649,7 @@ impl Render for ResultPanel {
                         )
                     })
                     .children(self.edit_bar(cx))
+                    .when(can_add_row, |this| this.child(add_row_button(cx)))
                     .when(can_filter, |this| {
                         this.child(
                             Button::new("filter-open")

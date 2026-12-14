@@ -3,23 +3,28 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dadb_core::{CommitMode, ConnectionConfig, QueryError, TransactionStatus};
+use dadb_core::{CommitMode, ConnectionConfig, QueryError, TransactionStatus, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{RUN, config, connected, next_event, wait_for};
+use crate::cell_edit::{SaveCheck, SaveSql};
 use crate::fake_driver::{FakeDriver, FakeState, FakeWrite, fake_server_error};
 use crate::query_state::{CHUNK, EARLIER_TABS};
 use crate::session::{
-    RunId, SaveError, SaveFailure, SaveOutcome, SaveWrap, Session, SessionEvent, SessionOptions,
-    Undo, connect, save_wrap,
+    RunId, SaveError, SaveFailure, SaveOutcome, SaveWrap, Saved, Session, SessionEvent,
+    SessionOptions, Undo, connect, save_wrap,
 };
 
 const SAVE: RunId = RunId(7);
 
-fn edits(count: usize) -> Vec<String> {
+fn edit_sqls(count: usize) -> Vec<String> {
     (1..=count)
         .map(|id| format!("UPDATE fake_items SET memo = 'v{id}' WHERE id = {id}"))
         .collect()
+}
+
+fn edits(count: usize) -> Vec<SaveSql> {
+    edit_sqls(count).into_iter().map(SaveSql::one_row).collect()
 }
 
 async fn connected_manual() -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
@@ -36,15 +41,20 @@ async fn connected_manual() -> (Session, UnboundedReceiver<SessionEvent>, Arc<Fa
 }
 
 /// 다음 저장 답. 다른 이벤트는 건너뛴다.
-async fn saved(
-    events: &mut UnboundedReceiver<SessionEvent>,
-) -> Result<SaveOutcome, Box<SaveError>> {
+async fn saved_rows(events: &mut UnboundedReceiver<SessionEvent>) -> Result<Saved, Box<SaveError>> {
     loop {
         if let SessionEvent::Saved { run, result } = next_event(events).await {
             assert_eq!(run, SAVE);
             return result;
         }
     }
+}
+
+/// 다음 저장 답의 트랜잭션 결과.
+async fn saved(
+    events: &mut UnboundedReceiver<SessionEvent>,
+) -> Result<SaveOutcome, Box<SaveError>> {
+    saved_rows(events).await.map(|saved| saved.outcome)
 }
 
 fn executed(state: &FakeState) -> Vec<String> {
@@ -59,7 +69,7 @@ fn executed_after(state: &FakeState, skip: usize) -> Vec<String> {
 fn with_edits(head: &[&str], count: usize, tail: &[&str]) -> Vec<String> {
     head.iter()
         .map(|sql| (*sql).to_owned())
-        .chain(edits(count))
+        .chain(edit_sqls(count))
         .chain(tail.iter().map(|sql| (*sql).to_owned()))
         .collect()
 }
@@ -164,7 +174,7 @@ async fn save_rolls_back_on_server_error() {
         "{error:?}"
     );
     assert!(matches!(error.undo, Undo::RolledBack));
-    assert_eq!(executed(&state), ["BEGIN", &edits(1)[0], "ROLLBACK"]);
+    assert_eq!(executed(&state), ["BEGIN", &edit_sqls(1)[0], "ROLLBACK"]);
     assert_eq!(session.transaction(), TransactionStatus::Idle);
 }
 
@@ -220,7 +230,7 @@ async fn save_in_open_transaction_uses_savepoint() {
         executed_after(&state, 4),
         [
             "SAVEPOINT dadb_edit",
-            &edits(1)[0],
+            &edit_sqls(1)[0],
             "ROLLBACK TO SAVEPOINT dadb_edit",
             "RELEASE SAVEPOINT dadb_edit"
         ]
@@ -373,7 +383,7 @@ async fn failed_rollback_to_savepoint_reports_whole_rollback() {
         executed_after(&state, 1),
         [
             "SAVEPOINT dadb_edit",
-            &edits(1)[0],
+            &edit_sqls(1)[0],
             "ROLLBACK TO SAVEPOINT dadb_edit",
             "ROLLBACK"
         ]
@@ -473,4 +483,167 @@ async fn failed_savepoint_open_reports_failed_transaction() {
     assert!(matches!(error.undo, Undo::LeftFailed), "{error:?}");
     assert_eq!(executed_after(&state, 1), ["SAVEPOINT dadb_edit"]);
     assert_eq!(session.transaction(), TransactionStatus::Failed);
+}
+
+/// 새 행(#104)을 넣는 문장들: `UPDATE`, `INSERT … RETURNING`, `INSERT` 뒤 다시 읽는 `SELECT`.
+fn insert_steps() -> Vec<SaveSql> {
+    vec![
+        SaveSql::one_row("UPDATE fake_items SET memo = 'v1' WHERE id = 1".into()),
+        SaveSql {
+            sql: "INSERT INTO fake_items (memo) VALUES ('a') RETURNING id, memo".into(),
+            check: SaveCheck::ReturnsRow,
+        },
+        SaveSql::one_row("INSERT INTO fake_items (memo) VALUES ('b')".into()),
+        SaveSql {
+            sql: "SELECT fake returned".into(),
+            check: SaveCheck::Reread,
+        },
+    ]
+}
+
+fn row(values: &[i64]) -> Vec<Value> {
+    values.iter().map(|&value| Value::Int(value)).collect()
+}
+
+/// `RETURNING`과 다시 읽는 `SELECT`가 돌려준 행을 문장 차례로 답에 넣고 커밋한다.
+#[tokio::test]
+async fn save_collects_returned_rows() {
+    let (session, mut events, state) = connected().await;
+    state.write_results.lock().unwrap().extend([
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Returned(vec![row(&[7, 1])]),
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Returned(vec![row(&[8, 2])]),
+    ]);
+
+    session.handle().save(SAVE, insert_steps());
+
+    let saved = saved_rows(&mut events).await.unwrap();
+    assert_eq!(saved.outcome, SaveOutcome::Committed);
+    assert_eq!(
+        saved.rows,
+        [Some(row(&[7, 1]).into()), Some(row(&[8, 2]).into())]
+    );
+    let sqls: Vec<String> = insert_steps().into_iter().map(|step| step.sql).collect();
+    let mut expected = vec!["BEGIN".to_owned()];
+    expected.extend(sqls);
+    expected.push("COMMIT".into());
+    assert_eq!(executed(&state), expected);
+}
+
+/// `RETURNING`이 행 하나를 돌려주지 않으면(트리거가 행을 버림, 여러 행) 그 문장에서 멈추고 롤백한다.
+#[tokio::test]
+async fn returning_must_give_one_row() {
+    for (rows, count) in [(vec![], 0), (vec![row(&[1]), row(&[2])], 2)] {
+        let (session, mut events, state) = connected().await;
+        state
+            .write_results
+            .lock()
+            .unwrap()
+            .extend([FakeWrite::Rows(Some(1)), FakeWrite::Returned(rows)]);
+
+        session.handle().save(SAVE, insert_steps());
+
+        let error = saved(&mut events).await.unwrap_err();
+        assert!(
+            matches!(
+                error.failure,
+                SaveFailure::NotReturned { index: 1, rows: Some(got) } if got == count
+            ),
+            "{count}: {error:?}"
+        );
+        assert!(matches!(error.undo, Undo::RolledBack));
+        assert_eq!(
+            executed(&state).last().map(String::as_str),
+            Some("ROLLBACK")
+        );
+    }
+}
+
+/// 돌려받은 행을 받는 동안(`RETURNING`의 다음 묶음) 취소하면 다음 문장을 보내지 않고 되돌린다.
+#[tokio::test]
+async fn cancel_while_reading_returned_rows() {
+    let (session, mut events, state) = connected().await;
+    state.write_results.lock().unwrap().extend([
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::ReturnedThenWait(vec![row(&[7, 1])]),
+    ]);
+    session.handle().save(SAVE, insert_steps());
+    wait_for(|| executed(&state).len() == 3).await;
+
+    session.handle().cancel(SAVE);
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.failure, SaveFailure::Cancelled), "{error:?}");
+    assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
+    let sqls: Vec<String> = insert_steps().into_iter().map(|step| step.sql).collect();
+    assert_eq!(
+        executed(&state),
+        ["BEGIN", sqls[0].as_str(), sqls[1].as_str(), "ROLLBACK"]
+    );
+}
+
+/// 다시 읽는 `SELECT`가 행 하나를 내지 않으면 다시 읽지 못한 것으로 두고 저장은 마친다.
+#[tokio::test]
+async fn reread_without_one_row_is_not_failure() {
+    let (session, mut events, state) = connected().await;
+    state.write_results.lock().unwrap().extend([
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Returned(vec![row(&[7, 1])]),
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Returned(vec![]),
+    ]);
+
+    session.handle().save(SAVE, insert_steps());
+
+    let saved = saved_rows(&mut events).await.unwrap();
+    assert_eq!(saved.outcome, SaveOutcome::Committed);
+    assert_eq!(saved.rows, [Some(row(&[7, 1]).into()), None]);
+    assert_eq!(executed(&state).last().map(String::as_str), Some("COMMIT"));
+}
+
+/// 다시 읽는 `SELECT`가 실패하면 다른 저장 문장처럼 롤백한다.
+#[tokio::test]
+async fn reread_error_rolls_back() {
+    let (session, mut events, state) = connected().await;
+    state.write_results.lock().unwrap().extend([
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Returned(vec![row(&[7, 1])]),
+        FakeWrite::Rows(Some(1)),
+        FakeWrite::Fail(fake_server_error("42501", "permission denied")),
+    ]);
+
+    session.handle().save(SAVE, insert_steps());
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(
+        matches!(error.failure, SaveFailure::Statement { index: 3, .. }),
+        "{error:?}"
+    );
+    assert!(matches!(error.undo, Undo::RolledBack));
+}
+
+/// 영향받은 행이 1이어야 하는 문장이 열 있는 결과를 내면 실패다(저장 문장은 열을 내지 않는다).
+#[tokio::test]
+async fn one_row_statement_with_rows_fails() {
+    let (session, mut events, state) = connected().await;
+    state
+        .write_results
+        .lock()
+        .unwrap()
+        .push_back(FakeWrite::Returned(vec![row(&[1])]));
+
+    session.handle().save(SAVE, edits(1));
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(
+        matches!(
+            error.failure,
+            SaveFailure::RowsAffected {
+                index: 0,
+                rows: None
+            }
+        ),
+        "{error:?}"
+    );
 }
