@@ -91,8 +91,19 @@ pub struct Risk {
     pub kind: RiskKind,
     /// SQL 안에서 그 문장의 바이트 범위. 첫 토큰 시작부터 마지막 토큰 끝까지이고 `;`는 넣지 않는다.
     pub statement: Range<usize>,
+    /// SQL 안에서 위험한 키워드(`UPDATE`·`DELETE`·`DROP`·`TRUNCATE`·`DO`)의 바이트 위치. `statement` 안에 있다. 확인
+    /// 창은 긴 `WITH` 뒤에 있어도 이 줄을 보인다(#75).
+    pub at: usize,
     /// 대상 이름. 쓴 그대로(`public."Orders"`)이고, 여러 개면 첫 이름이다. 모르면 `None`.
     pub target: Option<String>,
+}
+
+/// 문장 안에서 찾은 판정 하나. 문장 범위는 [`Risk`]를 만들 때 붙인다.
+struct Found {
+    kind: RiskKind,
+    /// 키워드의 SQL 안 바이트 위치([`Risk::at`]).
+    at: usize,
+    target: Option<String>,
 }
 
 /// 클라이언트와 데이터를 주고받는 `COPY`의 방향. 앱에는 보낼 데이터도, 받은 데이터를 둘 곳도 없다.
@@ -448,9 +459,10 @@ const PROGRAM_WORDS: [&str; 4] = ["PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"];
 /// 본문 안에서 `END` 뒤에 오면 본문 블록을 닫지 않는 단어(`END IF` 등). 이 블록을 여는 단어는 세지 않는다.
 const UNCOUNTED_BLOCKS: [&str; 4] = ["IF", "LOOP", "WHILE", "REPEAT"];
 
-/// MySQL. 본문은 `CREATE`·`ALTER`로 시작해 [`PROGRAM_WORDS`]가 나온 문장의 `BEGIN`, 또는 문장을 시작하는
-/// `BEGIN NOT ATOMIC`(MariaDB 익명 블록)이 연다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
-/// 본문 안에서는 `BEGIN`·`CASE`가 열고 `END`가 닫는다(`END CASE`는 한 번).
+/// MySQL. 본문은 객체 종류가 [`PROGRAM_WORDS`]인 `CREATE`·`ALTER` 문장([`creates_program`])의 괄호 밖 `BEGIN`,
+/// 또는 문장을 시작하는 `BEGIN NOT ATOMIC`(MariaDB 익명 블록)이 연다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션
+/// 시작이다. 본문 안에서는 `BEGIN`·`CASE`가 열고 `END`가 닫는다(`END CASE`는 한 번). `.` 뒤의 이름(`NEW.end`)은
+/// 블록 단어가 아니다(#75).
 fn mysql_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     let is = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
     let mut out = Vec::new();
@@ -469,7 +481,9 @@ fn mysql_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
         {
             lead = Some(index);
         }
-        let leads_with = |word: &str| lead.is_some_and(|at| is(at, word));
+        let after_dot = index
+            .checked_sub(1)
+            .is_some_and(|previous| tokens[previous].kind == TokenKind::Dot);
         match token.kind {
             TokenKind::LParen => parens += 1,
             TokenKind::RParen => parens = parens.saturating_sub(1),
@@ -480,16 +494,20 @@ fn mysql_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
                 lead = None;
             }
             TokenKind::Word if body == 0 => {
-                let creates = leads_with("CREATE") || leads_with("ALTER");
-                if creates && PROGRAM_WORDS.iter().any(|word| token.is_word(sql, word)) {
-                    program = true;
+                if lead == Some(index) && (is(index, "CREATE") || is(index, "ALTER")) {
+                    program = creates_program(sql, &tokens[index + 1..]);
                 }
                 let anonymous =
                     lead == Some(index) && is(index + 1, "NOT") && is(index + 2, "ATOMIC");
-                if token.is_word(sql, "BEGIN") && (program || anonymous) {
+                if token.is_word(sql, "BEGIN")
+                    && parens == 0
+                    && !after_dot
+                    && (program || anonymous)
+                {
                     body = 1;
                 }
             }
+            TokenKind::Word if after_dot => {}
             TokenKind::Word => {
                 let after_end = index
                     .checked_sub(1)
@@ -508,6 +526,41 @@ fn mysql_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     out.push(start..tokens.len());
     out.retain(|range| !range.is_empty());
     out
+}
+
+/// `CREATE`·`ALTER` 다음(`after`) 객체 종류가 [`PROGRAM_WORDS`]인지. 저장 프로그램 앞에 붙는 말(`OR REPLACE`,
+/// `AGGREGATE`, `DEFINER = 사용자`)은 건너뛴다. 실행 주석 표시(mysqldump의 `/*!50003 CREATE*/ /*!50017 DEFINER=…*/
+/// /*!50003 TRIGGER`)도 건너뛴다. 종류 자리에 다른 말이 오면(`TABLE event`, 뷰에만 붙는 `ALGORITHM = …`·`SQL
+/// SECURITY …`) 저장 프로그램이 아니다(#75).
+fn creates_program(sql: &str, after: &[Token]) -> bool {
+    let mut code = after
+        .iter()
+        .filter(|token| token.kind != TokenKind::ExecutableComment)
+        .peekable();
+    while let Some(token) = code.next() {
+        if PROGRAM_WORDS.iter().any(|word| token.is_word(sql, word)) {
+            return true;
+        }
+        if ["OR", "REPLACE", "AGGREGATE"]
+            .iter()
+            .any(|word| token.is_word(sql, word))
+        {
+            continue;
+        }
+        if token.is_word(sql, "DEFINER") {
+            // `= 사용자`, 그리고 `@호스트`나 `()`(`CURRENT_USER()`).
+            code.nth(1);
+            if code.next_if(|t| &sql[t.span.clone()] == "@").is_some() {
+                code.next();
+            }
+            if code.next_if(|t| t.kind == TokenKind::LParen).is_some() {
+                code.next();
+            }
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 /// SQLite. `CREATE [TEMP|TEMPORARY] TRIGGER` 문장의 `BEGIN`이 본문을 열고, `;` 바로 뒤의 `END`가 닫는다. 본문의 문장은
@@ -826,16 +879,22 @@ impl<'a> Statement<'a> {
         self.starts()
             .into_iter()
             .filter_map(|(start, end)| self.risk_at(start, end))
-            .map(|(kind, target)| Risk {
-                kind,
+            .map(|found| Risk {
+                kind: found.kind,
                 statement: self.range(),
-                target,
+                at: found.at,
+                target: found.target,
             })
             .collect()
     }
 
+    /// `index` 토큰의 SQL 안 바이트 위치.
+    fn byte_at(&self, index: usize) -> usize {
+        self.tokens[index].span.start
+    }
+
     /// `start`에서 시작하는 문장(범위 끝 `end`)의 판정.
-    fn risk_at(&self, start: usize, end: usize) -> Option<(RiskKind, Option<String>)> {
+    fn risk_at(&self, start: usize, end: usize) -> Option<Found> {
         let mysql = self.dialect == SqlDialect::MySql;
         if mysql && self.is(start, "PREPARE") {
             return self.prepared_risk(start, end);
@@ -865,11 +924,18 @@ impl<'a> Statement<'a> {
                     after + usize::from(self.is(after, "FROM")),
                 )
             };
-            return Some((kind, self.name_after_skipping(name_at, &["ONLY"])));
+            return Some(Found {
+                kind,
+                at: self.byte_at(start),
+                target: self.name_after_skipping(name_at, &["ONLY"]),
+            });
         }
         if self.is(start, "TRUNCATE") {
-            let target = self.name_after_skipping(start + 1, &["TABLE", "ONLY"]);
-            return Some((RiskKind::Truncate, target));
+            return Some(Found {
+                kind: RiskKind::Truncate,
+                at: self.byte_at(start),
+                target: self.name_after_skipping(start + 1, &["TABLE", "ONLY"]),
+            });
         }
         if self.is(start, "DROP") {
             if mysql && self.is(start + 1, "PREPARE") {
@@ -884,24 +950,47 @@ impl<'a> Statement<'a> {
             let target = (skipped > 0)
                 .then(|| self.name_at(start + 1 + skipped))
                 .flatten();
-            return Some((RiskKind::Drop, target));
+            return Some(Found {
+                kind: RiskKind::Drop,
+                at: self.byte_at(start),
+                target,
+            });
         }
         if self.is(start, "ALTER") && self.is(start + 1, "TABLE") {
             let target = || self.name_after_skipping(start + 2, &["IF", "EXISTS", "ONLY"]);
-            if self.drops_column(start + 2, end) {
-                return Some((RiskKind::DropColumn, target()));
+            if let Some(drop) = self.column_drop(start + 2, end) {
+                return Some(Found {
+                    kind: RiskKind::DropColumn,
+                    at: self.byte_at(drop),
+                    target: target(),
+                });
             }
-            let drops_partition = mysql
-                && self
-                    .same_depth(start + 2, end)
-                    .any(|index| self.is(index, "DROP") && self.is(index + 1, "PARTITION"));
-            return drops_partition.then(|| (RiskKind::Drop, target()));
+            // MySQL 파티션 지우기·비우기(`DROP PARTITION`, `TRUNCATE PARTITION`).
+            let partition = self.same_depth(start + 2, end).find(|&index| {
+                mysql
+                    && self.is_any(index, &["DROP", "TRUNCATE"])
+                    && self.is(index + 1, "PARTITION")
+            })?;
+            let kind = if self.is(partition, "DROP") {
+                RiskKind::Drop
+            } else {
+                RiskKind::Truncate
+            };
+            return Some(Found {
+                kind,
+                at: self.byte_at(partition),
+                target: target(),
+            });
         }
         if self.dialect == SqlDialect::Postgres
             && self.is(start, "DO")
             && self.do_body_writes(start + 1, end)
         {
-            return Some((RiskKind::DoBlock, None));
+            return Some(Found {
+                kind: RiskKind::DoBlock,
+                at: self.byte_at(start),
+                target: None,
+            });
         }
         None
     }
@@ -1015,7 +1104,7 @@ impl<'a> Statement<'a> {
     }
 
     /// MySQL `PREPARE 이름 FROM '문장'`이면 그 문자열 안의 문장을 판별한다. 변수(`FROM @sql`)는 알 수 없다.
-    fn prepared_risk(&self, start: usize, end: usize) -> Option<(RiskKind, Option<String>)> {
+    fn prepared_risk(&self, start: usize, end: usize) -> Option<Found> {
         let from = self
             .same_depth(start + 1, end)
             .find(|&index| self.is(index, "FROM"))?;
@@ -1025,11 +1114,15 @@ impl<'a> Statement<'a> {
         find_risks(&self.sql[body.clone()], self.dialect)
             .into_iter()
             .next()
-            .map(|risk| (risk.kind, risk.target))
+            .map(|risk| Found {
+                kind: risk.kind,
+                at: body.start + risk.at,
+                target: risk.target,
+            })
     }
 
-    /// `ALTER TABLE` 뒤 같은 깊이의 `DROP`이 열을 지우는지.
-    fn drops_column(&self, from: usize, end: usize) -> bool {
+    /// `ALTER TABLE` 뒤 같은 깊이에서 열을 지우는 `DROP`의 위치.
+    fn column_drop(&self, from: usize, end: usize) -> Option<usize> {
         let not_column = |index: usize| match self.dialect {
             SqlDialect::Postgres => self.is_any(index, &NOT_COLUMN_DROP),
             SqlDialect::MySql => {
@@ -1043,7 +1136,7 @@ impl<'a> Statement<'a> {
                 || (self.dialect == SqlDialect::Sqlite
                     && matches!(token.kind, TokenKind::Str { .. }))
         };
-        self.same_depth(from, end).any(|index| {
+        self.same_depth(from, end).find(|&index| {
             self.is(index, "DROP")
                 && self.tokens.get(index + 1).is_some_and(is_name)
                 && !not_column(index + 1)

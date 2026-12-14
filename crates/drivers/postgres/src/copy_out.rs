@@ -16,7 +16,7 @@ use futures_util::StreamExt as _;
 use tokio_postgres::{Client, CopyOutStream};
 
 use crate::cancel::PgCancelHandle;
-use crate::connection::{PREALLOC_MAX_ROWS, StreamState, settled, unexpected};
+use crate::connection::{PREALLOC_MAX_ROWS, StreamState, note_read_error, settled, unexpected};
 use crate::error::query_error;
 use crate::ready::ReadyLog;
 
@@ -33,7 +33,7 @@ pub(crate) async fn execute<'c>(
     ready: &Arc<ReadyLog>,
     sql: &str,
 ) -> Result<Execution<'c>, QueryError> {
-    let to_query_error = |err| query_error(err, cancel.was_requested());
+    let to_query_error = |err| query_error(err, cancel);
     let layout = copy_layout(sql).unwrap_or(CopyLayout::Lines);
     let header = matches!(&layout, CopyLayout::Columns(options) if options.header);
     // 머리글이 없으면 같은 열을 내는 조회를 준비해 이름을 얻는다. 준비가 실패하면 `COPY`도 같은 까닭으로 실패하므로
@@ -54,6 +54,7 @@ pub(crate) async fn execute<'c>(
         )
         .filter(|names: &Vec<Box<str>>| !names.is_empty());
     }
+    cancel.refuse_if_requested()?;
     let mut lines =
         Box::pin(settled(client.copy_out(sql).await.map_err(to_query_error), ready).await?);
     let mut first = next_line(&mut lines, cancel, ready).await?;
@@ -125,7 +126,7 @@ async fn next_line(
 ) -> Result<Option<Bytes>, QueryError> {
     match lines.next().await {
         Some(line) => {
-            let line = line.map_err(|err| query_error(err, cancel.was_requested()));
+            let line = line.map_err(|err| query_error(err, cancel));
             settled(line, ready).await.map(Some)
         }
         None => Ok(None),
@@ -154,6 +155,15 @@ struct PgCopyStream<'c> {
     _connection: PhantomData<&'c mut ()>,
 }
 
+/// 끝까지 읽기 전에 버려지면 연결에 알린다(27-12).
+impl Drop for PgCopyStream<'_> {
+    fn drop(&mut self) {
+        if self.state == StreamState::Open {
+            self.ready.abandon();
+        }
+    }
+}
+
 impl PgCopyStream<'_> {
     async fn collect(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         let max_rows = limit.rows.max(1);
@@ -165,7 +175,7 @@ impl PgCopyStream<'_> {
             let line = if let Some(line) = self.first.take() {
                 line
             } else if let Some(line) = self.lines.next().await {
-                line.map_err(|err| query_error(err, self.cancel.was_requested()))?
+                line.map_err(|err| query_error(err, &self.cancel))?
             } else {
                 self.state = StreamState::Finished;
                 break;
@@ -208,7 +218,8 @@ impl ResultStream for PgCopyStream<'_> {
             return Ok(None);
         }
         let result = self.collect(limit).await;
-        if result.is_err() {
+        if let Err(err) = &result {
+            note_read_error(err, &self.ready);
             self.state = StreamState::Finished;
         }
         settled(result, &self.ready).await

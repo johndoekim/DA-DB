@@ -553,8 +553,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// PostgreSQL 출력과 같이 쓴다. 10의 지수가 -4보다 작거나 15 이상이면 지수 표기(`1.6e-19`, `6.02e+23`)를 쓴다.
-/// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다.
-pub(crate) fn display_float(value: f64) -> String {
+/// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다. 드라이버가 실수를 담은
+/// 값(기하 타입 등)을 글로 만들 때도 쓴다(#75).
+#[must_use]
+pub fn display_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }

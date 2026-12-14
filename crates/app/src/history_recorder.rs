@@ -307,7 +307,9 @@ impl RunState {
                 }
                 return (None, After::Running);
             }
-            SessionEvent::Queued { .. } | SessionEvent::CommitModeSet { .. } => {
+            SessionEvent::Queued { .. }
+            | SessionEvent::CommitModeSet { .. }
+            | SessionEvent::CancelNotice { .. } => {
                 return (None, After::Running);
             }
             SessionEvent::Saved { result, .. } => {

@@ -163,6 +163,108 @@ fn startup_without_options(body: &[u8]) -> Vec<u8> {
     message
 }
 
+/// 인증까지는 그대로 잇고, 클라이언트가 첫 쿼리(`Q`)를 보내면 양쪽을 끊는 프록시. 읽기 전용 확인 쿼리 직전에
+/// 연결이 끊긴 것을 흉내 낸다.
+async fn start_cut_at_first_query_proxy(host: String, port: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("프록시가 포트를 열 수 있어야 한다");
+    let proxy_port = listener
+        .local_addr()
+        .expect("프록시 주소를 알아야 한다")
+        .port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(relay_until_query(client, host.clone(), port));
+        }
+    });
+    proxy_port
+}
+
+async fn relay_until_query(client: TcpStream, host: String, port: u16) {
+    let server = TcpStream::connect((host.as_str(), port))
+        .await
+        .expect("프록시가 서버에 닿아야 한다");
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let to_client =
+        tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
+    // 시작 메시지에는 종류 바이트가 없다. 그 뒤 메시지는 종류 바이트, 길이(자신 포함 4바이트), 본문이다.
+    let mut length = [0_u8; 4];
+    if client_read.read_exact(&mut length).await.is_err() {
+        return;
+    }
+    let mut body = vec![
+        0_u8;
+        usize::try_from(u32::from_be_bytes(length)).expect("u32는 usize에 들어간다")
+            - 4
+    ];
+    client_read
+        .read_exact(&mut body)
+        .await
+        .expect("메시지를 읽어야 한다");
+    server_write
+        .write_all(&length)
+        .await
+        .expect("메시지를 넘겨야 한다");
+    server_write
+        .write_all(&body)
+        .await
+        .expect("메시지를 넘겨야 한다");
+    loop {
+        let mut kind = [0_u8; 1];
+        if client_read.read_exact(&mut kind).await.is_err() || kind[0] == b'Q' {
+            break;
+        }
+        client_read
+            .read_exact(&mut length)
+            .await
+            .expect("메시지 길이를 읽어야 한다");
+        let mut body =
+            vec![
+                0_u8;
+                usize::try_from(u32::from_be_bytes(length)).expect("u32는 usize에 들어간다") - 4
+            ];
+        client_read
+            .read_exact(&mut body)
+            .await
+            .expect("메시지를 읽어야 한다");
+        server_write
+            .write_all(&kind)
+            .await
+            .expect("메시지를 넘겨야 한다");
+        server_write
+            .write_all(&length)
+            .await
+            .expect("메시지를 넘겨야 한다");
+        server_write
+            .write_all(&body)
+            .await
+            .expect("메시지를 넘겨야 한다");
+    }
+    to_client.abort();
+}
+
+/// 읽기 전용 확인 쿼리가 연결 끊김으로 실패하면 연결 실패다. 연결 풀러 안내(`ReadOnlyNotApplied`)는 서버가
+/// 설정을 받지 않았을 때만이다(#75, 20-7).
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_check_lost_connection_is_not_pooler() {
+    let (_pg, mut config) = start_postgres().await;
+    config.net().tls = TlsMode::Disable;
+    config.net().port =
+        start_cut_at_first_query_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
+    config.net().host = "127.0.0.1".into();
+    config.access = AccessMode::ReadOnly;
+
+    let result = PostgresDriver.connect(&config).await;
+
+    assert!(
+        matches!(result, Err(ConnectError::Unreachable(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn read_only_fails_through_pooler_that_ignores_options() {
     let (_pg, mut config) = start_postgres().await;

@@ -182,6 +182,68 @@ fn statement_ranges_point_at_the_statement() {
     assert_eq!(&sql[risks[0].statement.clone()], "DELETE FROM t");
 }
 
+/// `Risk::at`은 위험한 키워드의 위치다. 긴 `WITH` 뒤의 `DELETE`도 그 줄을 가리킨다(#75, 20-8).
+#[test]
+fn risk_points_at_keyword() {
+    let cte = format!(
+        "WITH a AS (\n{}  SELECT 0\n)\nDELETE FROM t",
+        "  SELECT 1 UNION ALL\n".repeat(20)
+    );
+    let cases: &[(SqlDialect, &str, &str)] = &[
+        (PG, &cte, "DELETE FROM t"),
+        (PG, "SELECT 1; UPDATE t SET a = 1", "UPDATE t"),
+        (PG, "EXPLAIN ANALYZE DELETE FROM t", "DELETE FROM t"),
+        (PG, "WITH d AS (DELETE FROM t) SELECT 1", "DELETE FROM t)"),
+        (PG, "SELECT 1;\n  DROP TABLE t", "DROP TABLE t"),
+        (PG, "TRUNCATE t", "TRUNCATE t"),
+        (
+            PG,
+            "ALTER TABLE t ADD x INT, DROP COLUMN c",
+            "DROP COLUMN c",
+        ),
+        (PG, "PREPARE p AS DELETE FROM t", "DELETE FROM t"),
+        (PG, "DO $$ BEGIN DELETE FROM t; END $$", "DO $$"),
+        (SqlDialect::MySql, "DELETE LOW_PRIORITY FROM t", "DELETE"),
+        (
+            SqlDialect::MySql,
+            "/*!40101 DROP TABLE t */",
+            "DROP TABLE t */",
+        ),
+        (
+            SqlDialect::MySql,
+            "PREPARE s FROM 'DELETE FROM t'",
+            "DELETE FROM t'",
+        ),
+        (
+            SqlDialect::MySql,
+            "ALTER TABLE t DROP PARTITION p0",
+            "DROP PARTITION p0",
+        ),
+        (
+            SqlDialect::MySql,
+            "ALTER TABLE t TRUNCATE PARTITION p0",
+            "TRUNCATE PARTITION p0",
+        ),
+        (
+            SqlDialect::Sqlite,
+            "UPDATE OR IGNORE t SET a = 1",
+            "UPDATE OR",
+        ),
+        (SqlDialect::Sqlite, "DROP TABLE t", "DROP TABLE t"),
+    ];
+    for &(dialect, sql, from_keyword) in cases {
+        let risks = find_risks(sql, dialect);
+        assert_eq!(risks.len(), 1, "{sql}");
+        let risk = &risks[0];
+        assert!(
+            sql[risk.at..].starts_with(from_keyword),
+            "{sql}: {:?}",
+            &sql[risk.at..]
+        );
+        assert!(risk.statement.contains(&risk.at), "{sql}");
+    }
+}
+
 #[test]
 fn read_statements_are_recognized() {
     let reads = [

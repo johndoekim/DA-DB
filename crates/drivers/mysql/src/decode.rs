@@ -173,8 +173,9 @@ fn date(text: &str) -> Result<Option<Date>, DecodeError> {
     Ok(Date::from_ymd(year, month, day))
 }
 
-/// `HH:MM:SS[.ffffff]`의 마이크로초. 시는 몇 자리든 받는다.
-fn clock_micros(text: &str) -> Result<i64, DecodeError> {
+/// `HH:MM:SS[.ffffff]`의 마이크로초. 시는 몇 자리든 받는다. 마이크로초가 `i64`에 담기지 않을 만큼 크면 `None`
+/// (서버가 엉뚱하게 큰 시간을 보냄, #75).
+fn clock_micros(text: &str) -> Result<Option<i64>, DecodeError> {
     let (clock, fraction) = text.split_once('.').unwrap_or((text, ""));
     let mut parts = clock.split(':');
     let (Some(hours), Some(minutes), Some(seconds), None) =
@@ -190,11 +191,11 @@ fn clock_micros(text: &str) -> Result<i64, DecodeError> {
     } else {
         return Err(DecodeError("소수 초가 길다"));
     };
-    Ok(
-        ((i64::from(hours) * 60 + i64::from(minutes)) * 60 + i64::from(seconds))
-            * MICROS_PER_SECOND
-            + i64::from(micros),
-    )
+    Ok(i64::from(hours)
+        .checked_mul(3600)
+        .and_then(|total| total.checked_add(i64::from(minutes) * 60 + i64::from(seconds)))
+        .and_then(|total| total.checked_mul(MICROS_PER_SECOND))
+        .and_then(|total| total.checked_add(i64::from(micros))))
 }
 
 /// `TIME`. 음수이거나 하루(24시) 이상이면 `None`(서버 문자열로 둔다).
@@ -203,7 +204,8 @@ fn time_of_day(text: &str) -> Result<Option<Time>, DecodeError> {
         clock_micros(negative)?;
         return Ok(None);
     }
-    Ok(Time::from_micros(clock_micros(text)?)
+    Ok(clock_micros(text)?
+        .and_then(Time::from_micros)
         .filter(|time| time.micros() < 24 * 3600 * MICROS_PER_SECOND))
 }
 
@@ -216,7 +218,7 @@ fn datetime(text: &str) -> Result<Option<Timestamp>, DecodeError> {
         clock_micros(clock)?;
         return Ok(None);
     };
-    let time = Time::from_micros(clock_micros(clock)?);
+    let time = clock_micros(clock)?.and_then(Time::from_micros);
     Ok(time.and_then(|time| Timestamp::new(day, time)))
 }
 
@@ -360,7 +362,14 @@ mod tests {
             shown(&decode_text(&num(T::MYSQL_TYPE_TIME), b"10:20:30").unwrap()),
             "10:20:30"
         );
-        for outside in ["25:00:00", "-01:00:00", "838:59:59.000000"] {
+        // 서버가 엉뚱하게 큰 시간을 보내도 넘치지 않고 서버 글로 둔다(#75).
+        for outside in [
+            "25:00:00",
+            "-01:00:00",
+            "838:59:59.000000",
+            "4294967295:59:59",
+            "-4294967295:00:00",
+        ] {
             assert_eq!(
                 decode_text(&num(T::MYSQL_TYPE_TIME), outside.as_bytes()).unwrap(),
                 Value::Other(outside.into()),
@@ -368,6 +377,11 @@ mod tests {
             );
         }
         assert!(decode_text(&num(T::MYSQL_TYPE_DATE), b"2026/12/02").is_err());
+        // 시각이 i64 마이크로초를 넘으면 오류 대신 서버 글자 그대로 보인다(#75, 27-17).
+        assert_eq!(
+            decode_text(&num(T::MYSQL_TYPE_DATETIME), b"2026-01-01 4294967295:00:00").unwrap(),
+            Value::Other("2026-01-01 4294967295:00:00".into())
+        );
     }
 
     #[test]

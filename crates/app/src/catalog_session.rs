@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{
 
 use crate::cancel_gate::{Begin, CancelGate};
 use crate::catalog_tree::GroupTable;
-use crate::session::RunId;
+use crate::session::{RunId, close_quietly};
 use crate::tunnel::explain_lost;
 
 /// 불러오기 요청 하나의 번호. 늘기만 한다. 늦게 온 응답을 가려낼 때와 [`CancelGate`]의 실행 번호로 쓴다.
@@ -234,6 +234,27 @@ pub(crate) fn start(
 
 async fn run(
     mut connection: Box<dyn Connection>,
+    commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<CatalogEvent>,
+    gate: Arc<CancelGate>,
+    cancel_wait: Duration,
+    tunnel: Option<Arc<dyn Tunnel>>,
+) {
+    serve(
+        &mut *connection,
+        commands,
+        events,
+        gate,
+        cancel_wait,
+        tunnel,
+    )
+    .await;
+    close_quietly(&mut *connection).await;
+}
+
+/// 트리 요청을 받아 차례로 읽는다. 명령 채널이 닫히거나 세션을 버리면 돌아온다.
+async fn serve(
+    connection: &mut dyn Connection,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<CatalogEvent>,
     gate: Arc<CancelGate>,
@@ -476,6 +497,15 @@ mod tests {
         LoadTarget::Relations {
             schema: schema.into(),
         }
+    }
+
+    /// 트리 연결을 버리면 연결에 끝 인사를 한 뒤 버린다(#75).
+    #[tokio::test]
+    async fn dropped_catalog_session_closes_connection() {
+        let (session, _events, state) = started().await;
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

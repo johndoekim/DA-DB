@@ -28,9 +28,15 @@ pub struct Array {
 
 impl Array {
     /// 차원과 원소로 만든다. 차원 길이의 곱이 원소 수와 다르면 `None`. 차원이 없으면 빈 배열이고 원소도
-    /// 없어야 한다.
+    /// 없어야 한다. 길이 0인 차원이 있으면 차원이 없는 빈 배열로 둔다(`PostgreSQL`이 빈 배열을 두는 모양이다).
     #[must_use]
     pub fn new(dims: Vec<ArrayDim>, elements: Vec<Value>) -> Option<Self> {
+        if dims.iter().any(|dim| dim.len == 0) {
+            return elements.is_empty().then(|| Self {
+                dims: Box::default(),
+                elements: Box::default(),
+            });
+        }
         let count = if dims.is_empty() {
             0
         } else {
@@ -273,7 +279,11 @@ fn write_dims(
             write_element(w, element, zone, Quoting::Array, limit)?;
         }
     } else {
-        let step: usize = inner.iter().map(|dim| dim.len).product();
+        // 원소 수가 맞는 배열이면 넘치지 않는다. 넘치면 쓸 원소가 없다.
+        let step = inner
+            .iter()
+            .try_fold(1_usize, |step, dim| step.checked_mul(dim.len))
+            .unwrap_or(0);
         if step > 0 {
             for (ix, chunk) in elements.chunks(step).enumerate() {
                 if ix > 0 {
@@ -559,6 +569,20 @@ mod tests {
         assert!(Array::new(vec![ArrayDim { lower: 1, len: 2 }], vec![Value::Int(1)]).is_none());
         assert!(Array::new(vec![], vec![Value::Int(1)]).is_none());
         let array = Array::new(vec![ArrayDim { lower: 3, len: 1 }], vec![Value::Int(1)]).unwrap();
+        // 길이 0인 차원이 있으면 원소가 없는 빈 배열(차원 0개)이다. 안쪽 차원 길이의 곱이 넘쳐도 된다(#75).
+        let huge = ArrayDim {
+            lower: 1,
+            len: usize::MAX,
+        };
+        let empty = Array::new(vec![ArrayDim { lower: 1, len: 0 }, huge, huge], vec![]).unwrap();
+        assert_eq!(empty.dims(), &[]);
+        assert!(
+            Array::new(
+                vec![huge, ArrayDim { lower: 1, len: 0 }],
+                vec![Value::Int(1)]
+            )
+            .is_none()
+        );
         assert_eq!(array.dims(), &[ArrayDim { lower: 3, len: 1 }]);
         assert_eq!(array.elements(), &[Value::Int(1)]);
     }

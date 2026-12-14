@@ -9,6 +9,7 @@ use dadb_core::{
     ChunkLimit, ClientCopy, CommandOutcome, FixedOffset, QueryError, SshFailure, Value,
 };
 
+use crate::cancel_gate::CancelReport;
 use crate::export::{ExportFormat, WriteNotes};
 use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
@@ -442,6 +443,14 @@ pub fn export_failed_text(reason: &str, format: ExportFormat) -> String {
     format!("{} 쓰지 못했다: {reason}", format.with_object())
 }
 
+/// 취소 요청이 느렸거나 실패했을 때의 알림 문구(#75, 22-14). 실패 까닭은 드라이버의 `CancelError` 글이다.
+pub fn cancel_report_text(report: &CancelReport) -> String {
+    match report {
+        CancelReport::Slow(took) => format!("취소 요청이 {:.1}초 걸렸다", took.as_secs_f64()),
+        CancelReport::Failed(reason) => format!("취소 요청이 실패했다: {reason}"),
+    }
+}
+
 /// 내보내기를 취소했거나(취소, 연결 끊김) 결과를 받지 못해 그만뒀을 때의 알림 문구.
 pub fn export_cancelled_text(format: ExportFormat) -> String {
     format!(
@@ -654,12 +663,14 @@ pub enum QueryState {
     NotConnected,
     /// 실행을 보냈고 첫 응답을 기다린다. 오래 걸리는 쿼리는 여기서 기다린다(#8).
     Running { run: RunId },
-    /// 결과를 받는 중이다. `fetching`이면 다음 묶음을 요청해 두었다.
+    /// 결과를 받는 중이다. `fetching`이면 다음 묶음을 요청해 두었다. `fully_read`면 드라이버가 남은 행을 모두 받아
+    /// 두어 쉬어도 닫지 않는다(28-8).
     Streaming {
         run: RunId,
         received: usize,
         more: bool,
         fetching: bool,
+        fully_read: bool,
     },
     /// 결과를 끝까지 받았다.
     Done { rows: usize },
@@ -897,15 +908,20 @@ impl QueryState {
                 received: 0,
                 more: true,
                 fetching: true,
+                fully_read: false,
             },
-            (Self::Streaming { run, received, .. }, SessionEvent::Chunk { chunk, .. }) => {
-                Self::Streaming {
-                    run,
-                    received: received + chunk.row_count(),
-                    more: true,
-                    fetching: false,
-                }
-            }
+            (
+                Self::Streaming { run, received, .. },
+                SessionEvent::Chunk {
+                    chunk, fully_read, ..
+                },
+            ) => Self::Streaming {
+                run,
+                received: received + chunk.row_count(),
+                more: true,
+                fetching: false,
+                fully_read: *fully_read,
+            },
             // 취소를 보냈어도 결과가 오면 붙인다. 쿼리가 먼저 끝났으면 정상 결과로 끝난다.
             (Self::Cancelling { run, received }, SessionEvent::Chunk { chunk, .. }) => {
                 Self::Cancelling {
@@ -1043,12 +1059,14 @@ impl QueryState {
                 run,
                 received,
                 more,
+                fully_read,
                 ..
             } => Self::Streaming {
                 run,
                 received,
                 more,
                 fetching: true,
+                fully_read,
             },
             state => state,
         }
@@ -1156,6 +1174,11 @@ impl QueryState {
                 fetching: true,
                 ..
             } => format!("{}행 받는 중…", with_commas(*received)),
+            Self::Streaming {
+                received,
+                fully_read: true,
+                ..
+            } => format!("{}행 받음(더 있음)", with_commas(*received)),
             Self::Streaming { received, .. } => format!(
                 "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫는다)",
                 with_commas(*received)
@@ -1242,9 +1265,13 @@ pub fn query_error_text(err: &QueryError) -> String {
     match err {
         QueryError::Server(server) => server.to_string(),
         // 터널이 끊긴 것이면 그 까닭을 보인다(`tunnel::explain_lost`가 바꿔 담는다).
+        // 서버가 끊으며 까닭을 보냈으면(PostgreSQL FATAL 등) 붙인다.
         QueryError::ConnectionLost(cause) => match cause.downcast_ref::<SshFailure>() {
             Some(lost) => format!("{lost}. 다시 연결한다"),
-            None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+            None => match err.lost_reason() {
+                Some(reason) => format!("연결이 끊겼습니다(서버: {reason}). 다시 연결한다"),
+                None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+            },
         },
         QueryError::ParametersUnsupported { .. } => {
             "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다".to_owned()
@@ -1393,11 +1420,12 @@ mod tests {
     use std::sync::Arc;
 
     use dadb_core::{
-        ColumnInfo, ColumnKind, CommandOutcome, QueryError, ResultChunk, ServerError, SshFailure,
-        Value,
+        ColumnInfo, ColumnKind, CommandOutcome, QueryError, ResultChunk, ServerClosed, ServerError,
+        SshFailure, Value,
     };
 
-    use super::{QueryState, line_col, query_error_text, with_commas};
+    use super::{QueryState, cancel_report_text, line_col, query_error_text, with_commas};
+    use crate::cancel_gate::CancelReport;
     use crate::run_guard::CloseHow;
     use crate::session::{RunId, SessionEvent};
 
@@ -1441,6 +1469,7 @@ mod tests {
             .on_event(&SessionEvent::Chunk {
                 run: RUN,
                 chunk: chunk(received),
+                fully_read: false,
             })
     }
 
@@ -1453,7 +1482,8 @@ mod tests {
                 run: RUN,
                 received: 0,
                 more: true,
-                fetching: true
+                fetching: true,
+                fully_read: false,
             }
         );
 
@@ -1463,8 +1493,50 @@ mod tests {
                 run: RUN,
                 received: 1_000,
                 more: true,
-                fetching: false
+                fetching: false,
+                fully_read: false,
             }
+        );
+    }
+
+    /// 드라이버가 남은 행을 다 받아 둔 결과는 쉬어도 닫지 않으므로 5분 글이 없다(28-8).
+    #[test]
+    fn fully_read_streaming_has_no_idle_close_text() {
+        let open = QueryState::Running { run: RUN }
+            .on_event(&columns())
+            .on_event(&SessionEvent::Chunk {
+                run: RUN,
+                chunk: chunk(1_000),
+                fully_read: true,
+            });
+
+        assert_eq!(open.status_text(1, ONE, UNKNOWN), "1,000행 받음(더 있음)");
+        assert!(open.wants_more());
+        assert_eq!(
+            open.fetch_requested().on_event(&SessionEvent::Chunk {
+                run: RUN,
+                chunk: chunk(1_000),
+                fully_read: false,
+            }),
+            QueryState::Streaming {
+                run: RUN,
+                received: 2_000,
+                more: true,
+                fetching: false,
+                fully_read: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cancel_report_text_says_how_long_or_why() {
+        assert_eq!(
+            cancel_report_text(&CancelReport::Slow(Duration::from_millis(4_250))),
+            "취소 요청이 4.2초 걸렸다"
+        );
+        assert_eq!(
+            cancel_report_text(&CancelReport::Failed("서버에 닿지 못했다".to_owned())),
+            "취소 요청이 실패했다: 서버에 닿지 못했다"
         );
     }
 
@@ -1542,6 +1614,7 @@ mod tests {
         let next = fetching.on_event(&SessionEvent::Chunk {
             run: RUN,
             chunk: chunk(1_000),
+            fully_read: false,
         });
         assert!(next.wants_more());
         assert!(!QueryState::Done { rows: 1 }.wants_more());
@@ -1912,6 +1985,15 @@ mod tests {
             query_error_text(&QueryError::ConnectionLost("x".into())),
             "연결이 끊겼습니다. 다시 연결한다"
         );
+        // 서버가 끊으며 보낸 까닭이 있으면 붙인다(#75, 21-10).
+        let closed = ServerClosed {
+            message: "terminating connection due to administrator command".into(),
+            source: "closed".into(),
+        };
+        assert_eq!(
+            query_error_text(&QueryError::ConnectionLost(Box::new(closed))),
+            "연결이 끊겼습니다(서버: terminating connection due to administrator command). 다시 연결한다"
+        );
         let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost(Box::new(lost))),
@@ -1978,6 +2060,7 @@ mod tests {
         let after_chunk = cancelling.clone().on_event(&SessionEvent::Chunk {
             run: RUN,
             chunk: chunk(1_000),
+            fully_read: false,
         });
         assert_eq!(
             after_chunk,
@@ -2015,6 +2098,7 @@ mod tests {
             .on_event(&SessionEvent::Chunk {
                 run: RUN,
                 chunk: chunk(10),
+                fully_read: false,
             })
             .on_event(&SessionEvent::End { run: RUN });
 
@@ -2229,6 +2313,7 @@ mod export_tests {
             received: 1_000,
             more: true,
             fetching,
+            fully_read: false,
         }
     }
 
@@ -2268,7 +2353,11 @@ mod export_tests {
         let chunk = ResultChunk::new(1, vec![Value::Int(1); 1_000]).unwrap();
 
         for event in [
-            SessionEvent::Chunk { run: RUN, chunk },
+            SessionEvent::Chunk {
+                run: RUN,
+                chunk,
+                fully_read: false,
+            },
             SessionEvent::End { run: RUN },
         ] {
             assert_eq!(exporting().on_event(&event), exporting(), "{event:?}");
@@ -2583,6 +2672,7 @@ mod export_tests {
             received: 0,
             more: true,
             fetching: true,
+            fully_read: false,
         }
         .start_export(ExportFormat::Json)
         .export_wrote(7);
@@ -2692,6 +2782,7 @@ mod switch_tests {
             received: 1_000,
             more: true,
             fetching: false,
+            fully_read: false,
         };
         assert_eq!(
             text(&open, Progress::ONE).as_deref(),
@@ -2744,6 +2835,7 @@ mod switch_tests {
                 received: 10,
                 more: false,
                 fetching: false,
+                fully_read: false,
             },
             QueryState::Done { rows: 10 },
             QueryState::CommandDone {
@@ -2806,12 +2898,14 @@ mod switch_tests {
                 received: 1000,
                 more: true,
                 fetching: false,
+                fully_read: false,
             },
             QueryState::Streaming {
                 run,
                 received: 1000,
                 more: true,
                 fetching: true,
+                fully_read: false,
             },
             QueryState::Done { rows: 1 },
             QueryState::Idle,

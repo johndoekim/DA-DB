@@ -21,7 +21,9 @@ use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
-use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
+use crate::command::{
+    CommandOk, Reply, classify, query_payload, run_command, send_quit, terminator,
+};
 use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
@@ -323,9 +325,21 @@ impl Connection for MySqlConnection {
         self.apply_commit_mode(mode).await
     }
 
+    async fn close(&mut self) {
+        // 답이 남았으면 서버가 아직 보내는 중이라 끝 인사가 섞인다. 그때는 그냥 끊는다.
+        if self.leftover == Leftover::Nothing {
+            let _ = send_quit(&mut self.packets).await;
+        }
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         self.discard(Errors::Swallow).await?;
+        // 앞 결과를 버리는 동안 누른 취소는 이 문장의 것인데 `KILL`은 앞 문장에 닿았다. 표시가 있으면 이 문장은
+        // 보내지 않고 취소로 끝낸다(27-12).
+        if self.cancel.was_requested() {
+            return Err(QueryError::Cancelled);
+        }
         let caps = self.capabilities;
         self.packets.reset_seq();
         // 보내기 전부터 "답이 남았다"로 둔다. 여기서 버려지면 다음 명령이 답을 받아서 버린다.

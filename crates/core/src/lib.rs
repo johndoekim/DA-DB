@@ -49,8 +49,8 @@ pub use edit::{
     edit_kind, edit_relation, edit_target, edit_text, edit_value, row_keys,
 };
 pub use error::{
-    AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerError,
-    TlsFailure,
+    AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerClosed,
+    ServerError, TlsFailure,
 };
 pub use export::{
     CSV_BOM, CsvSeparator, TextTable, XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS,
@@ -77,6 +77,6 @@ pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
     Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, VIEW_LIMITS, Value, ValueSize,
-    ValueView, ViewFormat, ViewLimits, compare_values, cut_long_line, display_label, hex_dump,
-    pretty_json, pretty_xml,
+    ValueView, ViewFormat, ViewLimits, compare_values, cut_long_line, display_float, display_label,
+    hex_dump, pretty_json, pretty_xml,
 };

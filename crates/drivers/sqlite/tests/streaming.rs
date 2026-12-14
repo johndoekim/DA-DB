@@ -160,6 +160,35 @@ async fn small_result_releases_lock() {
     assert_eq!(rest, 9_000);
 }
 
+/// 미리 읽기가 끝까지 읽은 뒤의 묶음은 "다 읽어 두었다"고 알린다(28-8). 아직 돌려줄 행은 남았다. 한도보다 큰 결과는
+/// 끝까지 읽지 못하므로 알리지 않는다.
+#[tokio::test]
+async fn fully_read_after_read_ahead_ends() {
+    let rows_over_limit = READ_AHEAD_BYTES / 1_000 + 2_000;
+    let db = Db::new(&format!(
+        "CREATE TABLE w(a); CREATE TABLE t(a, b); CREATE TABLE big(b);
+         {} INSERT INTO t SELECT i, '값' || i FROM n;
+         {} INSERT INTO big SELECT zeroblob(1000) FROM n",
+        numbers(10_000),
+        numbers(u32::try_from(rows_over_limit).unwrap())
+    ));
+    let mut conn = connect(&db.config()).await;
+
+    let mut small = open(conn.as_mut(), "SELECT * FROM t").await;
+    assert_eq!(rows(&mut *small, CHUNK).await, 1_000);
+    wait_for(|| writable(&db)).await;
+    assert_eq!(rows(&mut *small, CHUNK).await, 1_000);
+    assert!(small.fully_read());
+    assert!(!small.finished());
+    drop(small);
+
+    let mut big = open(conn.as_mut(), "SELECT * FROM big").await;
+    assert_eq!(rows(&mut *big, CHUNK).await, 1_000);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rows(&mut *big, CHUNK).await, 1_000);
+    assert!(!big.fully_read());
+}
+
 /// 한도보다 큰 결과는 닫을 때까지 잠금을 쥔다. 버리면 바로 놓는다.
 #[tokio::test]
 async fn big_result_holds_lock_until_dropped() {

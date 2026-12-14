@@ -241,6 +241,8 @@ pub(crate) struct ReadyLog {
     last_uncounted: AtomicBool,
     /// 읽기가 끝나거나(0바이트) 에러가 났다. 더 올 응답이 없다.
     closed: AtomicBool,
+    /// 끝까지 읽지 않고 놓은 결과가 있다. 소켓을 보고 적는 것이 아니라 결과 스트림이 버려질 때 적는다(27-12).
+    abandoned: AtomicBool,
 }
 
 impl ReadyLog {
@@ -256,7 +258,18 @@ impl ReadyLog {
             uncounted_seen: AtomicBool::new(false),
             last_uncounted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
         }
+    }
+
+    /// 결과를 끝까지 읽지 않고 놓았다. 연결 작업이 그 남은 응답을 받아서 버린다.
+    pub(crate) fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    /// 놓은 결과가 있었는지 보고 지운다.
+    pub(crate) fn take_abandoned(&self) -> bool {
+        self.abandoned.swap(false, Ordering::SeqCst)
     }
 
     /// 상태 칸. 연결이 화면에 내준다.

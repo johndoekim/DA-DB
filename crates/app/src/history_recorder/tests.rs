@@ -62,6 +62,7 @@ fn chunk_of(run: RunId, rows: usize) -> SessionEvent {
     SessionEvent::Chunk {
         run,
         chunk: ResultChunk::new(1, vec![Value::Int(1); rows]).unwrap(),
+        fully_read: false,
     }
 }
 

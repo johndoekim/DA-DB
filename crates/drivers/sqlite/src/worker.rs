@@ -64,12 +64,15 @@ pub(crate) enum Executed {
 pub(crate) struct Chunk {
     pub(crate) rows: Option<ResultChunk>,
     pub(crate) finished: bool,
+    /// SQLite 엔진에서 끝까지 읽어 남은 행이 모두 미리 읽기에 있다(28-8). 문장을 닫아 잠금을 놓았다.
+    pub(crate) read_all: bool,
 }
 
 impl Chunk {
     const END: Self = Self {
         rows: None,
         finished: true,
+        read_all: true,
     };
 }
 
@@ -412,9 +415,11 @@ impl Source<'_> {
             self.ahead.clear();
             return Err(err);
         }
+        let read_all = self.ended() && self.error.is_none();
         Ok(Chunk {
             rows: self.ahead.take(limit),
-            finished: self.ended() && self.ahead.is_empty() && self.error.is_none(),
+            finished: read_all && self.ahead.is_empty(),
+            read_all,
         })
     }
 }

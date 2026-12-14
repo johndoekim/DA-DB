@@ -118,6 +118,85 @@ fn mysql_trigger_and_event_bodies() {
     );
 }
 
+/// `ALTER TABLE … TRUNCATE PARTITION`은 그 파티션의 행을 모두 지운다(#75, 27-13).
+#[test]
+fn mysql_truncate_partition_asks() {
+    assert_eq!(
+        kinds("ALTER TABLE t TRUNCATE PARTITION p0"),
+        [RiskKind::Truncate]
+    );
+    assert_eq!(
+        kinds("ALTER TABLE t TRUNCATE PARTITION ALL"),
+        [RiskKind::Truncate]
+    );
+    let risks = find_risks("ALTER TABLE `주문` TRUNCATE PARTITION p0, p1", MY);
+    assert_eq!(risks[0].target.as_deref(), Some("`주문`"));
+    for sql in [
+        "ALTER TABLE t ANALYZE PARTITION p0",
+        "ALTER TABLE t REBUILD PARTITION p0",
+        "ALTER TABLE t ADD COLUMN `truncate` INT",
+    ] {
+        assert_eq!(kinds(sql), [], "{sql}");
+    }
+}
+
+/// 본문 모드는 `CREATE`·`ALTER` 다음 객체 종류가 저장 프로그램일 때만 켠다. 이름이 `event`·`begin`·`end`인 테이블과
+/// 열은 문장을 묶지 않는다(#75, 27-14).
+#[test]
+fn mysql_names_event_begin_end_split() {
+    let sql = "CREATE TABLE event (begin INT, end INT); INSERT INTO event VALUES (1, 2); \
+               SELECT begin, end FROM event";
+    assert_eq!(
+        statements(sql),
+        [
+            "CREATE TABLE event (begin INT, end INT)",
+            "INSERT INTO event VALUES (1, 2)",
+            "SELECT begin, end FROM event"
+        ]
+    );
+    assert_eq!(
+        statements("ALTER TABLE event ADD COLUMN x INT; SELECT 1"),
+        ["ALTER TABLE event ADD COLUMN x INT", "SELECT 1"]
+    );
+    let view = "CREATE OR REPLACE ALGORITHM = MERGE DEFINER = 'root'@'%' SQL SECURITY DEFINER \
+                VIEW event AS SELECT 1 AS begin";
+    assert_eq!(statements(&format!("{view}; SELECT 2")), [view, "SELECT 2"]);
+    // 객체 종류 앞에 붙는 말(`OR REPLACE`, 정의자, `AGGREGATE`)은 건너뛴다.
+    for program in [
+        "CREATE OR REPLACE DEFINER = 'root'@'localhost' PROCEDURE p(begin INT) BEGIN SELECT 1; END",
+        "CREATE DEFINER=root@localhost FUNCTION f() RETURNS INT BEGIN RETURN 1; END",
+        "CREATE DEFINER = `root`@`%` EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1; END",
+        "CREATE DEFINER = CURRENT_USER() TRIGGER tr BEFORE INSERT ON t FOR EACH ROW \
+         BEGIN SELECT 1; END",
+        "CREATE AGGREGATE FUNCTION g(x INT) RETURNS INT BEGIN \
+         DECLARE CONTINUE HANDLER FOR NOT FOUND RETURN 0; LOOP FETCH GROUP NEXT ROW; END LOOP; END",
+        "ALTER DEFINER = root@'%' EVENT e DO BEGIN SELECT 1; END",
+        "/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr \
+         BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END */",
+    ] {
+        assert_eq!(
+            statements(&format!("{program}; SELECT 2")),
+            [program, "SELECT 2"]
+        );
+    }
+}
+
+/// 본문 안에서 `.` 뒤 이름과 따옴표 이름의 `begin`·`end`는 블록이 아니다(#75, 27-14).
+#[test]
+fn mysql_trigger_body_with_dotted_end() {
+    for trigger in [
+        "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.end = 1; END",
+        "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.`begin` = 1; END",
+        "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN UPDATE y SET y.case = 1 WHERE y.id = 1; END",
+        "CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET NEW.begin = 1",
+    ] {
+        assert_eq!(
+            statements(&format!("{trigger}; SELECT 1")),
+            [trigger, "SELECT 1"]
+        );
+    }
+}
+
 #[test]
 fn mysql_begin_not_atomic_block() {
     let block = "BEGIN NOT ATOMIC DECLARE x INT DEFAULT 1; SELECT x; END";

@@ -1453,6 +1453,8 @@ impl ResultPanel {
             Some(count)
         });
         if let Some(count) = count {
+            // 느리거나 실패한 저장 취소의 알림(#75)이 이 패널에 오게 한다.
+            self.started = Some(run);
             self.set_notice(saving_text(count), cx);
         }
     }

@@ -147,6 +147,7 @@ async fn cancel_works_over_tls() {
 
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
     assert!(took < CANCEL_LIMIT, "{took:?}");
+    cancel.reset();
     assert_eq!(backend_pid(&mut *conn).await, pid);
 }
 

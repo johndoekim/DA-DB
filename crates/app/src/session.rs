@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
 
-use crate::cancel_gate::{Begin, CancelGate};
+use crate::cancel_gate::{Begin, CancelGate, CancelReport, SLOW_CANCEL};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
 use crate::cell_edit::{SaveCheck, SaveSql};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
@@ -31,6 +31,15 @@ use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
+
+/// 연결을 버리기 전에 서버에 끝 인사([`Connection::close`])를 하며 기다리는 최대 시간(#75). 답하지 않는 서버 때문에
+/// 세션 작업이 오래 남지 않게 한다.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// 연결을 버리기 전에 서버에 끝 인사를 한다. [`CLOSE_WAIT`]이 지나면 그만둔다.
+pub(crate) async fn close_quietly(connection: &mut dyn Connection) {
+    let _ = tokio::time::timeout(CLOSE_WAIT, connection.close()).await;
+}
 
 /// 실행 하나의 번호. 다시 실행했을 때 이전 실행의 늦은 이벤트를 가려내려고 이벤트마다 붙인다. 늘기만
 /// 하므로 크기를 비교해 "이 번호 이하는 취소됨"을 나타낸다.
@@ -73,7 +82,12 @@ pub enum SessionEvent {
         columns: Arc<[ColumnInfo]>,
     },
     /// 결과 묶음 하나.
-    Chunk { run: RunId, chunk: ResultChunk },
+    Chunk {
+        run: RunId,
+        chunk: ResultChunk,
+        /// 드라이버가 남은 행을 모두 받아 두었다([`ResultStream::fully_read`]). 이 결과는 쉬어도 닫지 않는다.
+        fully_read: bool,
+    },
     /// 결과를 끝까지 받았다.
     End { run: RunId },
     /// 열이 없는 문장이 끝났다. 마지막이 아닌 문장에서는 커밋 문장이 롤백으로 끝났을 때만 보내고 실행을 멈춘다.
@@ -119,6 +133,8 @@ pub enum SessionEvent {
         run: RunId,
         result: Result<Saved, Box<SaveError>>,
     },
+    /// 이 실행의 취소 요청이 느렸거나 실패했다(#75, 22-14). 실행이 끝난 뒤에 올 수 있다. 실행 상태는 바꾸지 않는다.
+    CancelNotice { run: RunId, report: CancelReport },
 }
 
 /// 저장한 결과(#71, #104).
@@ -232,7 +248,8 @@ impl SessionEvent {
             | Self::CommitModeSet { run, .. }
             | Self::Finished { run, .. }
             | Self::Earlier { run, .. }
-            | Self::Saved { run, .. } => *run,
+            | Self::Saved { run, .. }
+            | Self::CancelNotice { run, .. } => *run,
         }
     }
 }
@@ -457,7 +474,8 @@ pub async fn try_connect(
                 connect_through(&*driver, &config, &*opened.editor).await?
             }
         };
-        drop(connection);
+        let mut connection = connection;
+        close_quietly(&mut *connection).await;
         Ok(())
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
@@ -527,13 +545,23 @@ fn start_session(
     tunnel: Option<Arc<dyn Tunnel>>,
     (dialect, access, read_cancel_keeps_transaction): (SqlDialect, AccessMode, bool),
 ) -> Started {
-    let gate = CancelGate::new(connection.cancel_handle());
+    let (event_tx, events) = unbounded_channel();
+    // 문은 세션이 끝난 뒤에도 남을 수 있어 약한 송신자만 든다. 이벤트 채널이 닫히는 것이 세션이 끝났다는 알림이다.
+    let notices = event_tx.downgrade();
+    let gate = CancelGate::reporting(
+        connection.cancel_handle(),
+        SLOW_CANCEL,
+        Box::new(move |run, report| {
+            if let Some(events) = notices.upgrade() {
+                let _ = events.send(SessionEvent::CancelNotice { run, report });
+            }
+        }),
+    );
     let transport = connection.transport();
     let transaction = connection.transaction_watch();
     let commit = connection.commit_mode();
     let draining = Arc::new(Draining::default());
     let (commands, command_rx) = unbounded_channel();
-    let (event_tx, events) = unbounded_channel();
     let close_rule = CloseRule {
         dialect,
         access,
@@ -817,6 +845,29 @@ impl Exchange<'_> {
 
 async fn run_session(
     mut connection: Box<dyn Connection>,
+    commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<SessionEvent>,
+    gate: Arc<CancelGate>,
+    options: SessionOptions,
+    tunnel: Option<Arc<dyn Tunnel>>,
+    rules: (CloseRule, Arc<Draining>),
+) {
+    serve_session(
+        &mut *connection,
+        commands,
+        events,
+        gate,
+        options,
+        tunnel,
+        rules,
+    )
+    .await;
+    close_quietly(&mut *connection).await;
+}
+
+/// 명령을 받아 실행한다. 명령 채널이 닫히거나 세션을 버리면 돌아온다.
+async fn serve_session(
+    connection: &mut dyn Connection,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<SessionEvent>,
     gate: Arc<CancelGate>,
@@ -1472,7 +1523,8 @@ async fn first_rows(
 ///
 /// 더 받을 행이 남은 결과를 [`SessionOptions::idle_close`] 동안 더 받지 않으면 닫는다(`IdleClosed`). 다 받지 않은 결과는
 /// 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다. 트랜잭션 밖의 읽기 결과면 취소를
-/// 보내고, 어느 쪽이든 결과가 끝날 때까지 받아서 버린다([`drain`]).
+/// 보내고, 어느 쪽이든 결과가 끝날 때까지 받아서 버린다([`drain`]). 드라이버가 남은 행을 모두 받아 둔 결과는 그런
+/// 것을 쥐지 않으므로 닫지 않는다([`ResultStream::fully_read`]).
 async fn execute(
     connection: &mut dyn Connection,
     sql: &str,
@@ -1509,9 +1561,13 @@ async fn execute(
     if !send_chunk(&mut *stream, run, first, exchange).await {
         return Flow::Idle;
     }
-    let mut deadline = tokio::time::Instant::now() + exchange.options.idle_close;
+    let mut deadline = idle_deadline(&*stream, exchange.options.idle_close);
     loop {
-        let command = match tokio::time::timeout_at(deadline, exchange.commands.recv()).await {
+        let received = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, exchange.commands.recv()).await,
+            None => Ok(exchange.commands.recv().await),
+        };
+        let command = match received {
             Err(_) => {
                 // 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않았을 뿐일 수 있다. 한 묶음을
                 // 더 받아 보고, 남은 행이 있을 때만 닫았다고 알린다. 그동안 화면의 취소는 명령 채널을 거치지
@@ -1536,7 +1592,7 @@ async fn execute(
                     if !send_chunk(&mut *stream, run, limit, exchange).await {
                         return Flow::Idle;
                     }
-                    deadline = tokio::time::Instant::now() + exchange.options.idle_close;
+                    deadline = idle_deadline(&*stream, exchange.options.idle_close);
                 }
             }
             Command::Close { run: asked } => {
@@ -1655,6 +1711,11 @@ async fn close_open(
     }
 }
 
+/// 열린 결과를 쉬면 닫을 때. 드라이버가 남은 행을 모두 받아 두었으면 서버가 이 결과로 쥔 것이 없어 닫지 않는다(28-8).
+fn idle_deadline(stream: &dyn ResultStream, idle_close: Duration) -> Option<tokio::time::Instant> {
+    (!stream.fully_read()).then(|| tokio::time::Instant::now() + idle_close)
+}
+
 /// 받아서 버리기를 기다리는 명령이 실행이면 화면에 알린다([`SessionEvent::Queued`]).
 fn note_queued(command: &Command, exchange: &Exchange<'_>) {
     if let Command::Execute { run, .. } = command {
@@ -1679,7 +1740,11 @@ async fn send_chunk(
 ) -> bool {
     match stream.next_chunk(limit).await {
         Ok(Some(chunk)) => {
-            exchange.send(SessionEvent::Chunk { run, chunk });
+            exchange.send(SessionEvent::Chunk {
+                run,
+                chunk,
+                fully_read: stream.fully_read(),
+            });
             // 끝을 이미 읽었으면 바로 알린다. 작은 결과가 다음 요청을 기다리지 않고 "다 받음"이 된다.
             if stream.finished() {
                 exchange.send(SessionEvent::End { run });
@@ -1712,9 +1777,10 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{
-        CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
+        CLOSE_WAIT, CatalogOpen, EarlierResult, FinishKind, Opened, RunId, Session, SessionEvent,
         SessionOptions, SetModeError, connect, open, try_connect,
     };
+    use crate::cancel_gate::CancelReport;
     use crate::catalog_session::{LoadId, LoadTarget, Loaded};
     use crate::fake_driver::{FakeDriver, FakeState};
     use crate::fake_tunnel::FakeOpener;
@@ -1810,7 +1876,7 @@ mod tests {
 
     fn chunk_rows(event: &SessionEvent) -> usize {
         match event {
-            SessionEvent::Chunk { run, chunk } if *run == RUN => chunk.row_count(),
+            SessionEvent::Chunk { run, chunk, .. } if *run == RUN => chunk.row_count(),
             other => panic!("묶음이어야 한다: {other:?}"),
         }
     }
@@ -2018,6 +2084,34 @@ mod tests {
         ));
     }
 
+    /// 서버에 닿지 못한 취소는 그 실행의 알림 이벤트로 알린다. 실행 상태는 바꾸지 않아, 다시 취소할 수 있다(22-14).
+    #[tokio::test]
+    async fn failed_cancel_is_reported() {
+        let (session, mut events, state) = connected().await;
+        state.cancel_fails.store(true, Ordering::SeqCst);
+        let handle = session.handle();
+        handle.execute(RUN, vec!["fake sleep".into()], CHUNK, EARLIER_TABS);
+        wait_for(|| !state.executed.lock().unwrap().is_empty()).await;
+
+        handle.cancel(RUN);
+
+        let SessionEvent::CancelNotice { run, report } = next_event(&mut events).await else {
+            panic!("취소 실패를 알려야 한다");
+        };
+        assert_eq!(run, RUN);
+        assert_eq!(report, CancelReport::Failed("가짜 취소 실패".to_owned()));
+
+        state.cancel_fails.store(false, Ordering::SeqCst);
+        handle.cancel(RUN);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Failed {
+                run: RUN,
+                error: QueryError::Cancelled
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn close_releases_stream_and_next_execute_runs() {
         let (session, mut events, _) = connected().await;
@@ -2188,6 +2282,34 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(*state.executed.lock().unwrap(), ["fake sleep"]);
+    }
+
+    /// 드라이버가 남은 행을 모두 받아 둔 결과는 쉬어도 닫지 않는다. 묶음이 그 사실을 화면에 알린다(28-8).
+    #[tokio::test]
+    async fn fully_read_result_is_not_idle_closed() {
+        let (session, mut events, state) =
+            connected_with(idle_after(Duration::from_millis(200))).await;
+        state.fully_read_streams.store(true, Ordering::SeqCst);
+        let handle = session.handle();
+
+        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
+
+        next_event(&mut events).await;
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Chunk {
+                run: RUN,
+                fully_read: true,
+                ..
+            }
+        ));
+        assert!(
+            quiet_for(&mut events, Duration::from_millis(600)).await,
+            "쉬어도 닫지 않는다"
+        );
+        handle.next_chunk(RUN, CHUNK);
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 1_000);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2790,6 +2912,7 @@ mod tests {
             SessionEvent::Finished { .. } => "finished",
             SessionEvent::Earlier { .. } => "earlier",
             SessionEvent::Saved { .. } => "saved",
+            SessionEvent::CancelNotice { .. } => "cancel-notice",
         }
     }
 
@@ -3428,7 +3551,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.closes.load(Ordering::SeqCst),
+            1,
+            "끝 인사를 한다(#75)"
+        );
         assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// 세션을 버리면 연결에 끝 인사(`Connection::close`)를 한 뒤 버린다. 답하지 않는 연결도 `CLOSE_WAIT` 뒤에
+    /// 버린다(#75).
+    #[tokio::test]
+    async fn dropped_session_closes_connection() {
+        let (session, _events, state) = connected().await;
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+
+        let (session, _events, state) = connected().await;
+        state.hang_close.store(true, Ordering::SeqCst);
+        let dropped = Instant::now();
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert!(dropped.elapsed() >= CLOSE_WAIT, "{:?}", dropped.elapsed());
     }
 
     /// 터널이 있으면 로그인한 뒤 에디터 길로만 연결한다. 두 번째 로그인과 트리 길은 쓰지 않는다.

@@ -6,7 +6,7 @@
 use dadb_core::{Array, ArrayDim, Range, RangeBound, Value};
 use tokio_postgres::types::Type;
 
-use super::{DecodeError, Decoder, decoder_for};
+use super::{DecodeError, Decoder, MAX_NESTING, decoder_for};
 
 /// PostgreSQL 배열의 최대 차원 수(`MAXDIM`).
 const MAX_ARRAY_DIMS: i32 = 6;
@@ -94,8 +94,18 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// 담는 값 안의 깊이. `depth`는 담는 값 자신을 담은 바깥 값의 수다.
+fn inner(depth: u8) -> Result<u8, DecodeError> {
+    if depth >= MAX_NESTING {
+        Err(DecodeError::TooDeep)
+    } else {
+        Ok(depth + 1)
+    }
+}
+
 /// 배열: 차원 수, NULL 있음, 원소 OID, 차원마다 길이와 하한, 원소마다 길이와 바이트.
-pub(super) fn array(element: &Decoder, raw: &[u8]) -> Result<Value, DecodeError> {
+pub(super) fn array(element: &Decoder, raw: &[u8], depth: u8) -> Result<Value, DecodeError> {
+    let depth = inner(depth)?;
     let mut reader = Reader::new(raw, "array");
     let ndim = reader.i32()?;
     if !(0..=MAX_ARRAY_DIMS).contains(&ndim) {
@@ -109,7 +119,8 @@ pub(super) fn array(element: &Decoder, raw: &[u8]) -> Result<Value, DecodeError>
         let lower = reader.i32()?;
         dims.push(ArrayDim { lower, len });
     }
-    let count = if dims.is_empty() {
+    // 길이 0인 차원이 있으면 원소가 없다. 안쪽 차원의 곱은 넘칠 수 있어 세지 않는다(#75).
+    let count = if dims.is_empty() || dims.iter().any(|dim| dim.len == 0) {
         0
     } else {
         dims.iter()
@@ -119,7 +130,7 @@ pub(super) fn array(element: &Decoder, raw: &[u8]) -> Result<Value, DecodeError>
     reader.ensure_room(count, LENGTH_FIELD)?;
     let mut elements = Vec::with_capacity(count);
     for _ in 0..count {
-        elements.push(element.decode(reader.item()?)?);
+        elements.push(element.decode_in(reader.item()?, depth)?);
     }
     reader.finish()?;
     Array::new(dims, elements)
@@ -128,7 +139,8 @@ pub(super) fn array(element: &Decoder, raw: &[u8]) -> Result<Value, DecodeError>
 }
 
 /// 범위: 플래그 1바이트, 있는 경계마다 길이와 바이트.
-pub(super) fn range(bound: &Decoder, raw: &[u8]) -> Result<Range, DecodeError> {
+pub(super) fn range(bound: &Decoder, raw: &[u8], depth: u8) -> Result<Range, DecodeError> {
+    let depth = inner(depth)?;
     let mut reader = Reader::new(raw, "range");
     let flags = reader.u8()?;
     if flags & RANGE_EMPTY != 0 {
@@ -140,12 +152,14 @@ pub(super) fn range(bound: &Decoder, raw: &[u8]) -> Result<Range, DecodeError> {
         bound,
         flags & (RANGE_LB_INF | RANGE_LB_NULL) == 0,
         flags & RANGE_LB_INC != 0,
+        depth,
     )?;
     let upper = range_bound(
         &mut reader,
         bound,
         flags & (RANGE_UB_INF | RANGE_UB_NULL) == 0,
         flags & RANGE_UB_INC != 0,
+        depth,
     )?;
     reader.finish()?;
     Ok(Range::Bounded { lower, upper })
@@ -156,12 +170,13 @@ fn range_bound(
     decoder: &Decoder,
     present: bool,
     inclusive: bool,
+    depth: u8,
 ) -> Result<RangeBound, DecodeError> {
     if !present {
         return Ok(RangeBound::Unbounded);
     }
     let raw = reader.item()?.ok_or(reader.malformed())?;
-    let value = decoder.decode(Some(raw))?;
+    let value = decoder.decode_in(Some(raw), depth)?;
     Ok(if inclusive {
         RangeBound::Inclusive(value)
     } else {
@@ -170,14 +185,15 @@ fn range_bound(
 }
 
 /// 다중 범위: 범위 수, 범위마다 길이와 범위 바이트.
-pub(super) fn multirange(bound: &Decoder, raw: &[u8]) -> Result<Value, DecodeError> {
+pub(super) fn multirange(bound: &Decoder, raw: &[u8], depth: u8) -> Result<Value, DecodeError> {
+    let depth = inner(depth)?;
     let mut reader = Reader::new(raw, "multirange");
     let count = reader.count()?;
     reader.ensure_room(count, LENGTH_FIELD)?;
     let mut ranges = Vec::with_capacity(count);
     for _ in 0..count {
         let raw = reader.item()?.ok_or(reader.malformed())?;
-        ranges.push(range(bound, raw)?);
+        ranges.push(range(bound, raw, depth)?);
     }
     reader.finish()?;
     Ok(Value::Multirange(ranges.into()))
@@ -188,17 +204,22 @@ pub(super) fn multirange(bound: &Decoder, raw: &[u8]) -> Result<Value, DecodeErr
 /// `tokio-postgres`는 복합 타입의 필드를 연결 내내 캐시한다. 같은 연결에서 `ALTER TYPE`·`ALTER TABLE`로
 /// 필드가 바뀌면 서버가 보낸 필드 수나 OID가 `fields`와 다르다. 그때는 [`record`]처럼 값마다 오는 OID로
 /// 읽는다. 캐시대로 읽으면 결과 전체가 실패하거나 다른 타입의 바이트를 잘못 보인다.
-pub(super) fn composite(fields: &[(u32, Decoder)], raw: &[u8]) -> Result<Value, DecodeError> {
+pub(super) fn composite(
+    fields: &[(u32, Decoder)],
+    raw: &[u8],
+    depth: u8,
+) -> Result<Value, DecodeError> {
     let mut reader = Reader::new(raw, "composite");
     if reader.count()? != fields.len() {
-        return record(raw);
+        return record(raw, depth);
     }
+    let inside = inner(depth)?;
     let mut values = Vec::with_capacity(fields.len());
     for (expected, decoder) in fields {
         if reader.u32()? != *expected {
-            return record(raw);
+            return record(raw, depth);
         }
-        values.push(decoder.decode(reader.item()?)?);
+        values.push(decoder.decode_in(reader.item()?, inside)?);
     }
     reader.finish()?;
     Ok(Value::Composite(values.into()))
@@ -208,7 +229,8 @@ pub(super) fn composite(fields: &[(u32, Decoder)], raw: &[u8]) -> Result<Value, 
 ///
 /// 내장 타입이 아닌 필드(사용자 정의 타입)나 money(소수 자리를 물을 수 없다)가 있으면 셀을 `(record)`로
 /// 둔다. 결과 전체를 실패로 두지 않는다.
-pub(super) fn record(raw: &[u8]) -> Result<Value, DecodeError> {
+pub(super) fn record(raw: &[u8], depth: u8) -> Result<Value, DecodeError> {
+    let depth = inner(depth)?;
     let mut reader = Reader::new(raw, "record");
     let count = reader.count()?;
     // 필드마다 OID(4바이트)와 길이 칸이 있다.
@@ -220,7 +242,7 @@ pub(super) fn record(raw: &[u8]) -> Result<Value, DecodeError> {
         let decoder = Type::from_oid(oid).map(|ty| decoder_for(&ty, None));
         match decoder {
             Some(decoder) if !matches!(decoder, Decoder::Unsupported(_)) => {
-                values.push(decoder.decode(raw)?);
+                values.push(decoder.decode_in(raw, depth)?);
             }
             _ => return Ok(Value::Other("(record)".into())),
         }
@@ -231,7 +253,7 @@ pub(super) fn record(raw: &[u8]) -> Result<Value, DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{Array, ArrayDim, ColumnKind, Range, RangeBound, Value};
+    use dadb_core::{Array, ArrayDim, ColumnKind, FixedOffset, Range, RangeBound, Value};
     use tokio_postgres::types::{Field, Kind, Type};
 
     use crate::decode::{DecodeError, Decoder, decoder_for};
@@ -332,6 +354,77 @@ mod tests {
         let mut trailing = int_array(&[(1, 1)], &[Some(1)]);
         trailing.push(0);
         assert_eq!(decoder.decode(Some(&trailing)), malformed);
+    }
+
+    /// 앞 차원이 0이면 원소 수는 0이지만 안쪽 차원 길이의 곱은 넘친다. `PostgreSQL`은 빈 배열을 차원 0개로
+    /// 보내므로 빈 배열로 읽는다(#75, 21-3).
+    #[test]
+    fn zero_length_dimension_is_empty_array() {
+        let decoder = decoder_for(&Type::INT4_ARRAY, None);
+        let huge = (i32::MAX, 1);
+        let empty = decoder
+            .decode(Some(&int_array(&[(0, 1), huge, huge, huge], &[])))
+            .unwrap();
+
+        assert_eq!(
+            empty,
+            Value::Array(Box::new(Array::new(vec![], vec![]).unwrap()))
+        );
+        assert_eq!(empty.display_text(100, &FixedOffset::UTC), "{}");
+        assert_eq!(
+            decoder.decode(Some(&int_array(&[(2, 1), (0, 1)], &[]))),
+            Ok(empty.clone())
+        );
+        // 0 길이 차원이 뒤에 있어도 앞 차원의 곱을 세다 넘치지 않는다.
+        assert_eq!(
+            decoder.decode(Some(&int_array(&[huge, huge, huge, (0, 1)], &[]))),
+            Ok(empty)
+        );
+    }
+
+    /// 익명 `record` 안 `record`는 값마다 오는 OID로 읽어 깊이에 끝이 없다. 32겹까지 읽고 넘으면 에러다(#75, 21-4).
+    #[test]
+    fn nesting_deeper_than_limit_is_an_error() {
+        let nested = |depth: usize| {
+            let mut raw = record(&[(Type::INT4.oid(), Some(&int4(1)))]);
+            for _ in 1..depth {
+                raw = record(&[(Type::RECORD.oid(), Some(&raw))]);
+            }
+            raw
+        };
+        let decoder = decoder_for(&Type::RECORD, None);
+
+        assert!(decoder.decode(Some(&nested(32))).is_ok());
+        assert_eq!(decoder.decode(Some(&nested(33))), Err(DecodeError::TooDeep));
+        // 이름 있는 복합 타입도 한 겹으로 센다.
+        let composite_decoder = (0..33).fold(Decoder::Int4, |inner, _| {
+            Decoder::Composite(Box::new([(Type::INT4.oid(), inner)]))
+        });
+        let composite = |depth: usize| {
+            let mut raw = int4(1);
+            for _ in 0..depth {
+                raw = record(&[(Type::INT4.oid(), Some(&raw))]);
+            }
+            raw
+        };
+        assert_eq!(
+            composite_decoder.decode(Some(&composite(33))),
+            Err(DecodeError::TooDeep)
+        );
+        // 배열도 한 겹으로 센다. `record` 31겹 안의 배열은 읽히고 32겹 안은 에러다.
+        let around_array = |records: usize| {
+            let mut raw = int_array(&[(1, 1)], &[Some(1)]);
+            raw = record(&[(Type::INT4_ARRAY.oid(), Some(&raw))]);
+            for _ in 1..records {
+                raw = record(&[(Type::RECORD.oid(), Some(&raw))]);
+            }
+            raw
+        };
+        assert!(decoder.decode(Some(&around_array(31))).is_ok());
+        assert_eq!(
+            decoder.decode(Some(&around_array(32))),
+            Err(DecodeError::TooDeep)
+        );
     }
 
     #[test]
@@ -467,8 +560,8 @@ mod tests {
     #[test]
     fn unsupported_element_makes_container_unsupported() {
         assert_eq!(
-            decoder_for(&Type::MACADDR_ARRAY, None),
-            Decoder::Unsupported("(_macaddr)".into())
+            decoder_for(&Type::TSQUERY_ARRAY, None),
+            Decoder::Unsupported("(_tsquery)".into())
         );
         assert_eq!(
             decoder_for(&Type::MONEY_ARRAY, None),

@@ -474,7 +474,7 @@ pub(crate) async fn query(
     client
         .query_typed(sql, params)
         .await
-        .map_err(|err| query_error(err, cancel.was_requested()))
+        .map_err(|err| query_error(err, cancel))
 }
 
 /// `pg_class.relkind`(`"char"`)를 관계 종류로 바꾼다.

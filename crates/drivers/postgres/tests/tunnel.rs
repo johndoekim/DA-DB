@@ -206,6 +206,8 @@ async fn running_query_is_cancelled_through_tunnel() {
     let cancel = conn.cancel_handle();
 
     for _ in 0..5 {
+        // 세션처럼 문장마다 앞 취소의 표시를 지운다.
+        cancel.reset();
         let (result, took) = cancel_during(
             first_chunk(&mut *conn, "SELECT pg_sleep(60)"),
             &*cancel,

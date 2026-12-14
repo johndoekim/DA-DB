@@ -53,7 +53,8 @@ pub trait Connection: Send {
     fn transaction_watch(&self) -> Arc<TransactionWatch>;  // 트랜잭션 상태 칸(#35)
     fn commit_mode(&self) -> CommitMode;     // 지금 커밋 방식: Auto, Manual(#63)
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
-    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;  // 취소 표시가 있으면 보내지 않는다(#75)
+    async fn close(&mut self) {}             // 버리기 직전의 끝 인사(MySQL COM_QUIT). 기본은 아무것도 하지 않는다(#75)
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
     async fn columns(&mut self, schema: &str, relation: &str) -> Result<Vec<ColumnMeta>, QueryError>;
@@ -80,6 +81,7 @@ pub trait ResultStream: Send {
     fn columns(&self) -> &Arc<[ColumnInfo]>;
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError>;
     fn finished(&self) -> bool;              // 결과의 끝을 이미 읽었는지(#22)
+    fn fully_read(&self) -> bool { false }   // 남은 행을 드라이버가 모두 받아 두었는지(#75)
 }
 
 #[async_trait::async_trait]
@@ -106,10 +108,11 @@ pub trait CancelHandle: Send + Sync {
   - **결과 갈래**(#53, `CommandOutcome`): 에러가 아닌데 보낸 것과 다르게 끝났으면 드라이버가 알린다. 지금 갈래는 `CommitRolledBack` 하나다. 커밋 문장(core `is_commit`: `COMMIT`, PostgreSQL·SQLite 방언의 `END`)을 보냈지만 서버가 롤백했다는 뜻이다. PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 태그 `ROLLBACK`으로 끝낸다(아래 PostgreSQL 드라이버 절). MySQL·SQLite에는 그런 경우가 없어 늘 `Done`이다(아래 각 드라이버 절).
   - 갈래를 칸으로 둔 것은 "열 없는 문장이 끝났다"는 뜻을 그대로 두고 어떻게 끝났는지만 더하려는 것이다. 태그 문자열을 올리면 화면이 DB마다 태그를 풀어야 한다. 검토한 안은 [Task #53 수행계획서](../plans/task_53.md) 3.2절에 있다.
 - **오래 걸리는 쿼리는 `execute`에서도 기다릴 수 있다.** PostgreSQL 서버는 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보낸다. 그래서 `SELECT pg_sleep(60)`은 `execute`가 60초를 기다리고, 작은 행을 천천히 내는 쿼리는 첫 행이 일찍 만들어져도 문장이 끝날 때 한꺼번에 온다. 클라이언트 쪽에서 "받아 둔 행을 먼저 보여 주기"로는 첫 화면을 앞당길 수 없다. 화면은 `execute`를 부른 때부터 실행 중으로 보여야 하고, 취소 핸들은 `execute`와 `next_chunk` 어느 쪽을 기다리든 쓸 수 있다.
-- **결과를 다 받지 않고 버리면** PostgreSQL 드라이버는 남은 행을 받아서 버린다. 그동안 같은 연결의 다음 쿼리는 기다린다. 그래서 화면은 실행 중이거나 결과를 열고 있는 세션을 버리거나 다시 실행할 때 먼저 취소를 보낸다(#9, 아래 "app과 드라이버 연결").
+- **결과를 다 받지 않고 버리면** PostgreSQL 드라이버는 남은 행을 받아서 버린다. 그동안 같은 연결의 다음 쿼리는 기다린다(다음 `execute`가 끝을 기다린 뒤 보낸다, #75). 그래서 화면은 실행 중이거나 결과를 열고 있는 세션을 버리거나 다시 실행할 때 먼저 취소를 보낸다(#9, 아래 "app과 드라이버 연결").
 - **취소 요청과 다음 문장의 순서**(#22). 서버는 취소가 성공했는지 알려 주지 않는다. PostgreSQL 취소는 쿼리가 아니라 백엔드(연결)를 가리켜서, 쿼리가 끝난 뒤 늦게 닿은 취소는 그사이 시작된 다음 쿼리를 멈춘다(서버 에러 57014). 쉬는 백엔드에 닿은 취소는 서버가 버린다. 그래서 두 가지를 약속한다.
   - `CancelHandle::cancel`은 **서버가 요청을 처리한 뒤에 돌아온다.** 세션은 나가 있는 취소가 모두 돌아온 뒤에 다음 문장을 보낸다(아래 "app과 드라이버 연결"의 `CancelGate`).
   - 드라이버는 취소 요청 표시(사용자 취소와 시간 초과를 가리는 표시)를 `execute`에서 지우지 않는다. 세션이 문장을 시작하기 직전에 `reset`으로 지운다. 실행을 시작한 뒤에 지우면 그사이 온 취소 표시가 지워진다.
+  - **표시가 있으면 `execute`는 새 문장을 보내지 않고 `Cancelled`를 돌려준다**(#75, 27-12). `reset` 뒤의 표시는 이 문장의 취소다. 앞 결과를 버리는 동안 누른 취소는 앞 문장에 닿으므로, 보내면 그 취소를 잃고 다음 문장이 그대로 실행된다. MySQL은 앞 결과를 버린 뒤, PostgreSQL은 놓은 결과가 끝난 뒤(아래 "PostgreSQL 드라이버의 연결과 실행") 표시를 본다. SQLite는 문장 번호로 같은 일을 한다.
   - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 `sqlite3_interrupt`는 같은 프로세스 안에서 바로 걸리고, 실행 중인 문장이 없으면 아무 일도 하지 않는다(확인함). 드라이버는 취소를 문장 번호에 묶어, `reset` 뒤 아직 시작하지 않은 문장도 멈추고 다음 문장에는 걸리지 않게 한다(아래 "SQLite 드라이버의 연결과 실행").
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
@@ -184,7 +187,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | | `UnsupportedTarget` | 드라이버가 받지 않는 모양의 연결 설정(네트워크 드라이버에 파일 대상 등)(#27). 화면은 연결을 새로 만들게 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
-| | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21) |
+| | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21). 서버가 끊으며 보낸 메시지가 있으면 원인에 `ServerClosed { message }`를 담고, 화면은 `lost_reason()`으로 꺼내 `연결이 끊겼습니다(서버: …)`로 보인다(#75) |
 | | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 든 SQL. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다(#21) |
 | | `Decode { column, source }` | 결과를 받는 도중 어느 열의 값을 해석하지 못함. 그 뒤의 행은 받지 않는다(#21) |
 | | `ClientCopy(ClientCopy)` | 보낼 수 없는 `COPY`(`FROM STDIN`, `binary` 형식이나 UTF8이 아닌 `ENCODING`의 `TO STDOUT`). 보내기 전에 막고 연결은 그대로다(#22, #82). text·csv 형식의 `TO STDOUT`은 결과로 받는다(아래 "PostgreSQL 드라이버의 연결과 실행"). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
@@ -226,18 +229,22 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 취소 요청처럼 기다리지 않는 일은 `spawn_detached`로 띄운다.
 - **세션**(`app/src/session.rs`): 연결 하나마다 tokio 작업 하나가 연결과 열린 결과를 든다. 결과 스트림이 연결을 빌리기 때문이다.
   - 화면이 보내는 명령: `Execute`(문장 목록, 첫 묶음 한도, 탭을 줄 앞 결과의 최대 수(#23)), `NextChunk`(묶음 한도), `Close`
-  - 세션이 보내는 이벤트: `Statement`(몇 번째 문장을 보내는지, 보내기 직전의 트랜잭션 상태 #63), `Timing`(실행 시간), `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`, `IdleClosed { how }`(#22, 닫은 방법 #63), `Earlier`(앞 문장의 결과, #23), `Queued`(앞 결과를 받아서 버린 뒤 실행한다, #63), `CommitModeSet`·`Finished`(커밋 방식 바꾸기와 커밋·롤백의 답, #63)
+  - 세션이 보내는 이벤트: `Statement`(몇 번째 문장을 보내는지, 보내기 직전의 트랜잭션 상태 #63), `Timing`(실행 시간), `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`, `IdleClosed { how }`(#22, 닫은 방법 #63), `Earlier`(앞 문장의 결과, #23), `Queued`(앞 결과를 받아서 버린 뒤 실행한다, #63), `CommitModeSet`·`Finished`(커밋 방식 바꾸기와 커밋·롤백의 답, #63), `CancelNotice { report }`(느리거나 실패한 취소 요청, #75). `Chunk`에는 드라이버가 남은 행을 모두 받아 두었는지(`fully_read`, #75)가 실린다
   - 연결할 때 드라이버의 방언과 접근 방식을 받아 둔다(`Session::dialect`, `Session::access`). 실행 전 판별에 쓴다. 트랜잭션 상태 칸도 받아 둔다(`Session::transaction`, #35). 연결을 버리기 전의 확인과 상태 줄이 읽는다. 연결할 때의 커밋 방식(`Session::commit_mode`)과 드라이버 능력 `read_cancel_keeps_transaction`도 받아 둔다(#63).
   - 명령과 이벤트에는 실행 번호(`RunId`)가 붙는다. 다시 실행했을 때 이전 실행의 늦은 이벤트를 화면이 버린다.
   - 묶음을 보낸 뒤 스트림이 끝을 이미 읽었으면(`finished()`) 바로 `End`를 보낸다. 그래서 작은 결과는 다음 요청 없이 바로 다 받음이 된다.
   - 실행 중이거나 결과를 열고 있는 세션을 버리면(다시 연결, 연결 끊김, 창 닫기) 먼저 취소를 보낸다. 줄 서 있던 실행은 보내지 않는다.
   - 그 실행에는 이벤트가 더 오지 않으므로 결과 패널은 "취소됨"으로 끝낸다(연결 끊김이면 그 에러를 보인다). 다만 탭이 새 연결을 쓰기 시작할 때(그 연결을 다시 맺음, 탭을 다른 연결로 옮김, #62)는 세션을 버리기 전에 그 탭의 결과 패널을 비우고 끊은 실행을 알림 줄에 남긴다(아래 "결과 표"의 "연결을 바꿀 때", #36).
   - 세션 작업이 끝났는데(패닉 포함) 화면이 그 세션을 쥐고 있으면 연결 실패로 보이고 다시 연결하게 한다(#22).
+  - **끝 인사**(#75, 27-10): 세션·트리 작업과 연결 시험은 연결을 버리기 전에 `Connection::close`를 부른다(`close_quietly`). 1초(`CLOSE_WAIT`)가 지나면 그만두고 버린다. 세션 본문을 `serve_session`·`serve`로 나눠 어떤 길로 끝나도(명령 채널 닫힘, 연결 끊김, 에러) 한 번 부른다. 세션 작업이 패닉하면 부르지 않는다.
 - **취소 순서**(`app/src/cancel_gate.rs`, #22): 화면은 실행 번호를 붙여 취소를 부른다. 그 실행이 지금 문장을 실행 중일 때만 서버에 보내고, 아직 시작하지 않았으면 보내지 않고 그 실행을 건너뛴다. 세션은 문장마다 `begin`으로 시작하는데, 나가 있는 취소가 모두 돌아올 때까지(최대 5초) 기다리고, 같은 잠금 안에서 드라이버의 취소 표시를 지운 뒤 "실행 중"을 기록한다. 그래서 다시 실행할 때 이전 실행에 보낸 취소가 새 쿼리를 멈추지 않는다.
+  - 기다리는 동안 그 실행을 취소하거나 세션을 버리면 `begin`은 바로 `Cancelled`·`Closed`로 끝난다(#75, 22-2). 서버에 닿지 않는 취소가 나가 있어도 5초를 채우지 않는다.
+  - **느리거나 실패한 취소 요청**(#75, 22-14): 요청마다 걸린 시간과 결과를 잰다. 실패하거나 3초(`SLOW_CANCEL`)를 넘으면 `CancelReport::{Slow, Failed}`를 세션 이벤트 `CancelNotice`로 보낸다. 취소 문은 이벤트 채널의 약한 송신자만 든다(채널이 닫히는 것이 세션이 끝났다는 알림이다). 화면은 그 실행(셀 편집 저장 포함)을 시작한 결과 패널이 그 뒤 다른 실행을 하지 않았으면 알림 줄에 더한다(`취소 요청이 4.2초 걸렸다`, `취소 요청이 실패했다: 취소 요청이 시간 안에 끝나지 않았다`). 실패의 글은 드라이버 에러(`CancelError`)의 원인 글이다. 실행이 끝난 뒤에도 올 수 있고, 실행 상태는 바꾸지 않는다.
 - **여러 문장 실행**(#22): Ctrl+Enter는 선택 영역이 있으면 그 안의 문장들, 없으면 커서가 있는 문장을 실행한다(core `statements_to_run`, 아래 "안전 장치"). 세션은 한 실행 번호로 문장을 순서대로 보내고 첫 에러에서 멈춘다. 문장마다 따로 커밋된다. 실패나 취소는 몇 번째 문장에서 멈췄고 앞의 몇 개가 실행됐는지 상태 줄에 보인다(문장 사이에서 취소되면 다음 문장의 `Statement`를 보낸 뒤 취소로 끝낸다). 마지막 문장의 결과만 열어 두고, 앞 문장이 낸 행은 취소하지 않고 받아서 버린다. 서버 에러 위치는 그 문장의 시작 위치를 더해 에디터 위치로 바꾼다.
   - **롤백으로 끝난 커밋에서도 멈춘다**(#53). 마지막이 아닌 문장이 `CommitRolledBack`이면 에러가 아니어도 `Timing`과 `Command`를 보내고 멈춘다. 커밋된 줄 알고 쓴 뒤 문장(작업용 테이블 지우기 등)이 트랜잭션 밖에서 실행되지 않게 하려는 것이다. 상태 줄은 `문장 1/2에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)`다. 실행 안에서는 에러가 나면 이미 멈추므로, 실행 전부터 실패 상태였을 때만 해당한다.
   - **앞 문장의 결과**(#23): 다음 문장을 같은 연결로 보내려면 앞 결과를 끝내야 한다. 그래서 앞 문장이 열 있는 결과를 내면 첫 묶음(1,000행 또는 4 MiB)과 그 뒤에 행이 더 있었는지를 `Earlier`로 보내고 나머지는 받아서 버린다. 탭 상한(`Execute`에 실어 보낸 수, 앞 결과 19개)을 넘은 앞 결과는 묶음을 보내지 않고 `EarlierResult::Dropped`로 알린 뒤 바로 받아서 버린다. 화면이 버릴 결과를 서버가 열어 둔 채 기다리지 않게 하기 위해서다. 화면은 이것으로 결과 탭을 만든다(아래 "결과 표").
 - **오래 열린 결과**(#22): 더 받을 행이 남은 결과를 5분 동안 더 받지 않으면 세션이 한 묶음을 더 받아 본다. 끝이면 `End`로 끝낸다(행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않았을 뿐이다). 남은 행이 있으면 `IdleClosed { how }`를 보내고 아래 닫기 규칙으로 결과를 끝낸다. 다 받지 않은 결과는 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다. 상태 줄은 닫은 방법을 알린다(취소했는지, 쓰기나 트랜잭션을 잃지 않게 받아서 버리는지).
+  - 드라이버가 남은 행을 모두 받아 둔 결과(`ResultStream::fully_read`, SQLite 미리 읽기가 끝까지 읽음)는 그런 것을 쥐지 않으므로 닫지 않는다. 상태 줄도 `1,000행 받음(더 있음)`이다(5분 글이 없다, #75 28-8).
 - **열린 결과 닫기 규칙**(#54에서 오래 열린 결과에 두었고 #63에서 넓혔다, `run_guard::close_rule`). 세션이 사용자가 누르지 않은 일로 열린 결과를 닫는 곳은 모두 이 규칙을 따른다: 오래 열린 결과, 닫기 명령(다시 실행, 같은 연결의 다른 탭 실행, 탭 닫기, 탭을 다른 연결로 옮기기, 내보내기 실패), 결과가 열린 채 온 실행·커밋 방식 바꾸기·커밋·롤백. 사용자가 누른 취소와 연결을 버리는 일(다시 연결, 끊기, 창 닫기)은 지금처럼 취소한다(잃는 작업 확인을 거친다).
   - 세션 작업은 그 순간의 트랜잭션 상태 칸(결과를 받는 동안에는 문장 앞의 상태)과 문장, 드라이버 능력을 본다.
   - **쓰기 결과**(읽기 문장이 아닌 것, `is_read_only_sql`)는 취소하지 않고 남은 행을 받아서 버린다. 연결이 읽기 전용이면 쓰기로 보지 않는다.
@@ -259,7 +266,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   |---|---|
   | `Idle`, `NotConnected` | 실행한 적 없음, 연결 없이 실행하려 함 |
   | `Running` | `execute`를 보낸 때부터 첫 응답 전까지(오래 걸리는 쿼리는 여기서 기다린다) |
-  | `Streaming { received, more, fetching }` | 받는 중. `fetching`이면 다음 묶음을 요청해 두었다 |
+  | `Streaming { received, more, fetching, fully_read }` | 받는 중. `fetching`이면 다음 묶음을 요청해 두었다. `fully_read`면 쉬어도 닫지 않는다(#75) |
   | `Done`, `CommandDone { rows_affected, outcome }` | 다 받음, 열 없는 문장 완료. `outcome`이 `CommitRolledBack`이면 상태 줄이 `커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)`다(#53) |
   | `Cancelling`, `Cancelled` | 취소를 보냄(그 뒤에 온 행도 붙인다), 취소됨(받은 행은 남김) |
   | `Failed { message, position }` | 실패. 서버 에러 위치로 에디터 커서를 옮긴다 |
@@ -1050,7 +1057,7 @@ functions = true       # 함수·타입 후보
 - `copy_layout(sql)`·`copy_source_query(sql)`(#82, `sql_check/copy.rs`): 처음 찾은 `COPY … TO STDOUT`의 출력 모양(`CopyLayout`: text·csv 선택지, 읽지 못한 선택지면 줄 통째, `binary`, UTF8이 아닌 `ENCODING`. 서버는 그 인코딩으로 바꿔 보낸다)과 같은 열을 내는 조회(`COPY (쿼리)`는 그 쿼리, `COPY t (a, b)`는 `SELECT a, b FROM t`). 새 문법 `WITH ( … )`과 옛 문법(`CSV`, `HEADER`, `DELIMITER 'c'` 등)을 읽는다. 줄 풀기는 `decode_copy_line`(`copy_out.rs`)이다. `COPY t TO STDOUT`과 `COPY (읽기 쿼리) TO STDOUT`은 읽기 문장이다(읽기 전용 연결에서 실행된다).
 - `server_sort_sql(sql, dialect, columns, col, direction)`(#82, `sql_check/sort.rs`): 결과를 서버에서 다시 정렬할 글. 문장 하나인 `SELECT`·`VALUES`·`TABLE`과 이들을 본문으로 하는 `WITH`만 `SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열번호 ASC|DESC`로 감싼다. 줄을 바꿔 감싸 끝 줄 주석이 `)`를 삼키지 않는다. `SELECT … INTO`, 괄호 안의 쓰기, 행을 잠그는 `FOR UPDATE`·`FOR SHARE` 등(MySQL `LOCK IN SHARE MODE` 포함), `EXPLAIN`·`SHOW`·`PRAGMA`·`COPY`, 문장 여럿, 결과 밖의 열, MySQL에서 이름이 겹치는 열(서버가 거절한다)은 감싸지 않는다(`None`).
 - `source_relation(statement, dialect)`(#83, `sql_check/source.rs`): 문장 하나가 관계 하나만 읽으면(`SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`, `TABLE <이름>`) 그 이름 글자를 쓴 그대로(따옴표·스키마 포함) 돌려준다. 조인, 쉼표, 서브쿼리, 함수, `UNION`, `WITH`, `VALUES`, `FROM` 없는 `SELECT`, 여러 문장이면 `None`이다. SQL `INSERT` 내보내기의 테이블 이름 처음 값이다.
-- `find_risks(sql, dialect)`는 `Risk { kind, statement, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `target`은 쓴 그대로의 대상 이름이다.
+- `find_risks(sql, dialect)`는 `Risk { kind, statement, at, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `at`은 위험한 키워드(`UPDATE`·`DELETE`·`DROP`·`TRUNCATE`·`DO`, 열 지우기와 파티션은 `ALTER TABLE` 안의 `DROP`·`TRUNCATE`, MySQL `PREPARE … FROM '…'`은 문자열 안)의 바이트 위치(#75), `target`은 쓴 그대로의 대상 이름이다.
 
   | `RiskKind` | 잡는 경우 |
   |---|---|
@@ -1078,7 +1085,9 @@ functions = true       # 함수·타입 후보
 - **MySQL 방언**(#27, [수행계획서](../plans/task_27.md) 3.9절): MySQL 기본 `sql_mode`(백슬래시 이스케이프 켬, `ANSI_QUOTES` 끔)를 기준으로 한다. 낱말 나누기는 `core/src/sql_check/lexer/mysql.rs`다.
   - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
   - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
-  - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`이다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
+    - 본문 모드는 `CREATE`·`ALTER` 바로 다음 객체 종류가 그 넷일 때만 켠다(`creates_program`, #75). 사이의 `OR REPLACE`, `AGGREGATE`, `DEFINER = 사용자`(`'u'@'h'`, `u@h`, `CURRENT_USER()`)와 실행 주석 표시는 건너뛴다. 그래서 `CREATE TABLE event (begin INT, …)` 뒤의 문장도 나눈다.
+    - 본문을 여는 `BEGIN`은 괄호 밖이어야 하고(`PROCEDURE p(begin INT)`), `.` 뒤의 이름(`NEW.end`)은 블록 단어로 세지 않는다.
+  - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`, `TRUNCATE PARTITION`은 `Truncate`다(#75). 다른 파티션 작업(`ANALYZE PARTITION` 등)은 묻지 않는다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
   - `DESCRIBE`·`DESC`는 MySQL에서 `EXPLAIN`과 같은 낱말이라 같이 본다. `DESC t`는 읽기 문장이고, `DESC ANALYZE DELETE …`는 뒤 문장을 실행하므로 판별한다(최종 검토). 읽기 전용을 푸는 문장에 `tx_read_only`가 더해진다.
   - 잘못 나눠도 서버가 문법 오류로 거절할 뿐이다. 드라이버가 다중 문장을 켜지 않기 때문이다(아래 "MySQL 드라이버의 연결과 실행").
   - 따옴표(`quote_identifier`)는 `[A-Za-z_][A-Za-z0-9_$]*`이고 예약어가 아니면 그대로, 아니면 백틱이다. 대문자도 그대로 둔다. 예약어는 MySQL 8.4·9.7과 MariaDB 11.8·12.3 예약어의 합집합(`core/src/ident/keywords.rs`), 자동완성 키워드는 네 서버 `information_schema.KEYWORDS`의 합집합이다. 통합 테스트가 네 서버에서 확인한다.
@@ -1142,6 +1151,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 연결을 바꿀 때는 비밀번호를 묻기 전에 묻는다.
   - 연결된 항목 삭제는 이미 있는 삭제 확인 창에 줄을 더한다. 잃는 것이 있으면 그 창도 Enter로 지우지 않는다.
 - **상태 줄**: 수동 커밋이면 `· 수동 커밋`(#63), 트랜잭션이 열려 있으면 `· 트랜잭션 안`, 실패했으면 `· 실패한 트랜잭션(ROLLBACK 필요)`을 끝에 붙인다. 세션 이벤트를 받을 때마다 칸을 읽어 맞춘다.
+- **미리 보기**(#75, 20-8): 위험한 SQL 확인 창은 문장의 앞 3줄을 보인다. 위험한 키워드(`Risk::at`)가 그 밖에 있으면(긴 `WITH` 뒤의 `DELETE` 등) 첫 줄, `…`, 그 키워드 줄을 보이고, 뒤에 줄이 더 있으면 `…`를 붙인다(`run_guard::risk_preview`).
 - **확인하는 동안 연결이 바뀌면 보내지 않는다.** 확인 창에는 확인할 때의 연결 이름이 보인다. 그사이 기다리던 연결 요청이 끝나 연결이 바뀌면 [실행]을 눌러도 보내지 않는다.
 - **Enter로 실행하지 않는다.**
   - GPUI Kit 대화상자는 Enter를 `on_ok`로 보낸다. 그래서 위험한 SQL 창과 잃는 작업 창의 `on_ok`는 아무것도 하지 않고 창을 닫지 않는다.
@@ -1205,7 +1215,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 
 #22에서 정했다. 정한 이유와 확인은 [Task #22 수행계획서](../plans/task_22.md) 3.4~3.6절, 3.10절과 [7단계 보고서](../working/task_22_stage7.md) 2절에 있다.
 
-- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도하고(tokio-postgres와 같다), tokio-postgres가 하던 소켓 설정(nodelay, keepalive)을 그대로 한다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
+- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도한다. TCP 연결이 실패할 때만 다음 주소로 간다(tokio-postgres는 주소마다 TLS와 인증까지 해 보고 넘어간다, #75). 소켓에는 nodelay와 keepalive(OS 기본 간격, 주요 OS 모두 2시간)를 건다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
 - **트랜잭션 상태는 소켓에서 엿본다**(#35, `ready.rs`). tokio-postgres(0.7.18)는 서버가 응답마다 보내는 `ReadyForQuery`의 상태 바이트(`I`·`T`·`E`)를 받고 버린다. 그래서 드라이버가 맺은 스트림을 감싸 읽은 바이트에서 메시지 경계를 따라가며 그 바이트만 본다.
   - 본문은 길이만큼 건너뛰어 메시지 머리만 본다. 10만 행을 받는 시간은 바꾸기 전과 같다(5단계 보고서).
   - 평문 연결은 소켓 층에서, TLS 연결은 복호화된 층(`TrackedTlsConnect`가 감싼다)에서 본다. 소켓 층은 `SSLRequest`의 답이 `S`면 보기를 멈춘다. 바로 TLS로 시작하는 협상(`sslnegotiation=direct`)은 쓰지 않는다(단위 테스트로 고정).
@@ -1227,6 +1237,12 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - **취소 요청은 서버가 처리한 뒤에 돌아온다.** tokio-postgres의 `cancel_query`는 패킷을 쓰고 닫기만 하고 돌아와, 평문 연결에서 다음 쿼리가 늦게 닿은 취소에 멈췄다(실제 앱에서 20회 중 18회). 드라이버는 `cancel_query_raw`에 직접 맺은 스트림을 넘기고, 그 스트림의 `shutdown`이 서버가 연결을 닫을 때까지 읽어서 버리게 한다. PostgreSQL은 취소 요청을 받은 프로세스가 대상 백엔드에 신호를 보내고 끝나면서 연결을 닫는다. 쓰기를 먼저 닫지 않는다(중간의 포트 포워딩이 일찍 닫을 수 있다). 전체에 10초 제한을 둔다. 로컬 컨테이너에서 취소 요청은 중앙값 6~8 ms다.
   - 받기를 멈춰 서버가 보내다 기다리는 큰 결과(`ClientWrite`)도, 취소한 뒤 이어 읽으면 남은 행을 다 받기 전에 취소로 끝나고 상태는 그대로다(`large_result_is_not_read_ahead`).
   - `RETURNING` 행은 다르다. 서버는 문장을 끝까지 실행해 행을 모아 둔 뒤 보내고, 보내는 동안에는 취소를 받지 않는다. 결과는 끝까지 오고 문장은 커밋된다(#54, `returning_rows_ignore_cancel_while_sending`).
+- **놓은 결과가 끝난 뒤에 보낸다**(#75, 27-12). tokio-postgres는 끝까지 읽지 않고 놓은 결과의 남은 응답을 연결 작업이 버리게 두고 새 요청은 곧바로 보낸다. 그래서 결과 스트림(`PgResultStream`, `PgCopyStream`)이 끝까지 읽기 전에 버려지면 `ReadyLog::abandon`에 적고, 다음 `execute`는 빈 단순 질의(`""`) 하나의 답을 기다린 뒤 취소 표시를 본다. 서버는 요청 순서대로 답하므로 그 답이 오면 앞 결과는 끝났다. 놓은 결과가 없으면 왕복이 늘지 않는다.
+  - 값 해석 실패처럼 클라이언트에서 난 에러로 끝난 결과도 놓은 결과로 적는다(`note_read_error`). 서버는 남은 행을 아직 보낸다. 서버 에러·취소·끊김으로 끝난 결과는 서버에서도 끝났다.
+  - 문장 앞의 왕복(`BEGIN`, prepare, money 소수 자리, `COPY`의 열 이름 준비) 뒤 보내기 직전에 표시를 다시 본다(`refuse_if_requested`). 그 사이 백엔드는 쉬고, 서버는 쉬는 백엔드에 닿은 취소를 무시한다.
+  - 놓은 스트림을 연결에 남겨 다음 호출이 읽게 하는 길은 쓰지 않는다. tokio-postgres는 응답 채널에 한 칸만 두어, 아무도 읽지 않는 스트림이 남으면 연결 작업이 멈추고 메타데이터 조회 같은 다른 호출도 함께 멈춘다.
+- **끊긴 까닭**(#75, 21-10): 실행 중에 FATAL·PANIC을 받으면 그 메시지를 `ServerClosed`에 담는다. 쉬는 연결을 서버가 끊으면(관리자 종료, `idle_session_timeout`) tokio-postgres는 그 에러를 연결 작업의 결과로만 알리고 다음 호출은 까닭 없는 `closed`를 받는다. 그래서 연결 작업을 띄울 때 결과의 서버 메시지를 `Farewell`에 남기고, 에러를 바꿀 때(`query_error`, 취소 핸들이 든다) 함께 본다.
+- **읽기 전용 확인 중 끊김**(#75, 20-7): `SHOW transaction_read_only`가 연결 끊김(입출력, `closed`, FATAL)으로 실패하면 연결 실패(`Unreachable`, 서버 에러면 `Rejected`)다. `ReadOnlyNotApplied`(연결 풀러 안내)는 서버가 답했는데 `on`이 아니거나, 끊김이 아닌 에러로 답했을 때(연결 풀러가 `SHOW`를 거절하는 등)다.
 - **`prepare` 뒤에 실행한다**(왕복 두 번). 한 번에 보내는 `query_typed_raw`는 쓰지 않는다(2026-11-25 확인).
   - 처음 보는 사용자 정의 타입의 열이 있으면, tokio-postgres가 같은 연결로 타입을 조회하는 응답이 이 결과 뒤에 줄을 서서 큰 결과에서 멈춘다(enum 열 2만 행에서 10초 넘게 멈춤, 10행은 바로 끝남).
   - 결과 스트림이 열 정보를 내주지 않아 행이 없는 결과는 열을 알 수 없다.
@@ -1257,22 +1273,24 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `json`, `jsonb` | `Json` | `Json` | `jsonb`는 앞의 버전 바이트를 뺀다 |
 | `bytea` | `Bytes` | `Bytes` | |
 | `uuid` | `Uuid` | `Uuid` | |
-| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other` |
+| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other`. 1970년 기준 `i64`에 담기지 않는 시각(294247년 뒤)은 `날짜 시각` 글의 `Other`다. `timestamptz`는 UTC로 보이고 `+00`을 붙인다(#75) |
 | `void` | 빈 `Text` | `Text` | `pg_sleep` 결과. psql도 빈칸으로 보여 준다 |
 | `interval`, `timetz` | 같은 이름 | 같은 이름 | timetz 바이너리의 시간대는 UTC 서쪽이 +라 부호를 바꾼다(#21) |
 | `inet`, `cidr` | `Inet` | `Inet` | 서버의 출력 함수(`inet_out`)와 같다. `::text` 변환(`network_show`)은 `/32`를 늘 붙여 다르다(#21) |
-| `money` | `Decimal` | `Decimal` | 바이너리는 가장 작은 화폐 단위의 정수라, 실행할 때 `SELECT scale(1::money::numeric)`으로 서버 locale의 소수 자리를 묻는다(money가 든 열이 있을 때만, 결과 스트림을 열기 전). 통화 기호와 쉼표는 붙이지 않는다(#21) |
-| 배열 | `Array` | `Array` | 원소 타입을 해석할 수 있을 때만. 차원 0~6, 길이 칸이 남은 바이트보다 크면 할당하기 전에 거절한다(#21) |
+| `money` | `Decimal` | `Decimal` | 바이너리는 가장 작은 화폐 단위의 정수라, 실행할 때 `SELECT scale(1::money::numeric)`으로 서버 locale의 소수 자리를 묻는다(money가 든 열이 있을 때만, 결과 스트림을 열기 전, 단순 질의로 왕복 한 번 #75). 통화 기호와 쉼표는 붙이지 않는다(#21) |
+| 배열 | `Array` | `Array` | 원소 타입을 해석할 수 있을 때만. 차원 0~6, 길이 칸이 남은 바이트보다 크면 할당하기 전에 거절한다(#21). 길이 0인 차원이 있으면 차원 0개의 빈 배열이다(PostgreSQL이 빈 배열을 보내는 모양과 같다, #75) |
 | 범위, 다중 범위 | `Range`, `Multirange` | 같은 이름 | 경계 타입을 해석할 수 있을 때만(#21) |
 | 이름 있는 복합 타입(테이블 행 타입, `CREATE TYPE … AS`) | `Composite` | `Composite` | 필드 타입을 모두 해석할 수 있을 때만(#21) |
 | 익명 `record`(`ROW(1, 'a')`) | `Composite` | `Composite` | 필드 타입을 값마다 오는 OID로 찾는다. 내장 타입이 아닌 필드나 money가 있으면 셀이 `(record)`다(#21) |
-| 그 밖(macaddr, bit, tsvector, 기하 타입, pg_lsn 등) | `Other` | `Other` | `(macaddr)`처럼 타입 이름만 보여 준다. 안에 이런 타입이 든 배열·범위·복합도 바깥 타입 이름(`(_macaddr)`)이다 |
+| `macaddr`, `macaddr8`, `bit`, `varbit`, `pg_lsn`, `point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`, `tsvector` | `Other` | `Other` | 이진 형식을 읽어 서버 출력 함수(`*_out`)와 같은 글로 둔다(`decode/other.rs`, #75). 실수는 `float8` 출력과 같다. 길이 칸을 믿고 미리 메모리를 잡지 않는다. 배열·복합 안에서도 읽는다 |
+| 그 밖(`tsquery`, `txid_snapshot`, `int2vector`, 범위·다중 범위 타입 이름 등) | `Other` | `Other` | `(tsquery)`처럼 타입 이름만 보여 준다. 안에 이런 타입이 든 배열·범위·복합도 바깥 타입 이름(`(_tsquery)`)이다 |
 
 서버는 도메인 타입 열을 바탕 타입으로 알려 준다. 그래서 도메인 열의 DB 타입 이름은 바탕 타입 이름(예: `int4`)이다.
 
 **한계**(#21)
 - 세션의 `IntervalStyle`·`DateStyle`을 바꿔도 기본값(`postgres`, `ISO`) 형식으로 보인다.
-- PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 `Decode` 에러가 된다.
+- PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 글(`Other`)로 둔다(#75). 그 칸은 시각으로 정렬·편집하지 않고 글로 다룬다.
+- 배열·범위·다중 범위·복합·`record`가 32겹(`MAX_NESTING`)을 넘게 겹치면 그 결과는 `Decode` 에러다(#75). 다중 범위는 안의 범위까지 두 겹으로 센다. 악의적인 서버만 만든다. 값 표시와 해제의 재귀도 이 한도로 묶인다.
 - 배열 원소마다 `Value`(24바이트)를 하나씩 쓴다. 원소 100만 개 int4 배열은 받은 바이트(약 8 MB)보다 많은 약 24 MB를 쓴다. #22는 묶음 하나의 크기만 막았다(1,000행 또는 4 MiB). 결과 전체의 메모리 상한은 후속으로 제안한다.
 - `client_encoding`이 UTF8이면 서버가 보내기 전에 바이트를 검사하므로 UTF-8이 아닌 문자열은 오지 않는다(`SQL_ASCII` DB도 서버가 22021 에러를 낸다).
 
@@ -1285,6 +1303,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **`SET NAMES utf8mb4`**: 인사 응답의 문자셋 번호는 `mysql_common`이 정한 `utf8mb4_general_ci`다. MySQL 8+ 열의 기본 정렬 규칙(`utf8mb4_0900_ai_ci`)과 사용자 변수·문자열 상수를 비교하면 1267("Illegal mix of collations")로 실패해서, 서버의 utf8mb4 기본 규칙으로 바꾼다(mysql CLI와 같다, 최종 검토).
   - **`net_write_timeout`**: 서버는 클라이언트가 결과를 읽지 않으면 이 시간(기본 60초) 뒤 연결을 끊는다. app은 다 받지 않은 결과를 최대 5분 열어 두고, 보기만 하는 동안에는 다음 묶음을 당기지 않으므로 600초로 올린다(MySQL JDBC가 스트리밍할 때 쓰는 값). 사용자가 `SHOW VARIABLES`로 이 세션 값을 보면 600이다.
   - 쉬는 연결은 서버의 `wait_timeout`(기본 8시간) 뒤 끊긴다. 다음 실행이 `ConnectionLost`가 되고 화면은 다시 연결하게 한다.
+  - 읽기 전용을 거는 문장이나 확인 쿼리가 `ConnectionLost`면 연결 실패(`Unreachable`)다. 그 밖의 실패만 `ReadOnlyNotApplied`다(#75, 20-7).
+- **끝 인사**(#75, 27-10): `close`는 다 읽지 않은 결과가 없을 때(`Leftover::Nothing`)만 `COM_QUIT`을 쓰고 답을 기다리지 않는다. 결과가 남았으면 보내다 만 패킷 뒤에 섞일 수 있어 그냥 끊는다. 서버는 인사 없이 끊긴 연결을 `Aborted_clients`로 센다.
 - **능력 플래그**: `CLIENT_MULTI_STATEMENTS`와 `CLIENT_LOCAL_FILES`를 켜지 않는다(테스트로 고정). 서버는 한 번에 문장 하나만 실행하므로 core가 문장을 잘못 나눠도 확인을 거치지 않은 둘째 문장이 실행되지 않는다. 서버가 그래도 LOCAL INFILE 파일을 요청하면 파일을 읽지 않고 빈 응답을 보낸 뒤 에러로 끝낸다. 프로시저 결과를 받으려고 `CLIENT_MULTI_RESULTS`는 켠다. `CLIENT_FOUND_ROWS`도 켠다(#71). 서버가 `UPDATE`의 영향받은 행을 바뀐 행이 아니라 맞은 행으로 세어, 같은 값으로 고친 행도 1이다. 셀 편집 저장이 "키가 가리킨 행이 있었다"를 PostgreSQL·SQLite와 같은 뜻으로 확인한다. 에디터에서 실행한 `UPDATE`의 `N행`도 맞은 행 수다. `INSERT … ON DUPLICATE KEY UPDATE`는 바꾼 것 없이 끝나면 0이 아니라 1이다.
 - **TLS**: 모드의 뜻은 PostgreSQL과 같다(위 TLS 표). `Prefer`는 서버 인사에 TLS 능력이 있으면 TLS(검증 안 함), 없으면 평문이다. `Require` 이상에서 능력이 없으면 `TlsFailure::ServerRefused`다. `Connection::transport`는 실제로 TLS로 바꿨는지로 정한다.
 - **인증**: `caching_sha2_password`(MySQL 8.0+ 기본)와 `mysql_native_password`(MariaDB 기본). 서버가 방식을 바꾸자고 하면(auth switch) 이 둘 사이에서 따르고, 그 밖은 `AuthFailure::UnsupportedMethod`다.
@@ -1298,6 +1318,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 프로시저(`CALL`)는 열 있는 첫 결과를 돌려주고, 그 결과가 끝날 때 뒤의 결과를 받아서 버린다. 뒤 결과의 서버 에러(중복 키 등)는 알린다. 이미 읽은 행을 먼저 돌려주고 다음 `next_chunk`에서 에러를 돌려준다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
   - **`next_chunk`를 어디서 버려도 어긋나지 않는다**(최종 검토). 세션은 다른 명령을 기다리며 읽기를 버린다(위 "Driver trait"). 패킷 읽기·쓰기는 멈춘 자리를 `Packets` 안에 두고 다음 호출이 잇는다(`packet.rs`). 서버가 아직 보낼 것(`Leftover`: 답 하나, 열 정의 N개, 행, 어긋남)은 패킷 하나를 읽을 때마다 바꿔, 다음 명령이 남은 것을 정확히 받아서 버린다. 응답이 프로토콜과 맞지 않으면 연결을 더 쓰지 않는다(`ConnectionLost`).
   - **믿지 않는 길이**: 결과의 열 수는 65,535까지, 이어 붙인 패킷은 1 GiB(서버 `max_allowed_packet` 최댓값)까지 받는다. 묶음 버퍼를 미리 잡는 크기도 값 13만 개 정도로 막는다. 엉뚱한 길이를 보내는 서버가 앱을 멈추거나 메모리를 다 쓰게 하지 않으려는 것이다.
+  - **버퍼를 쥐지 않는다**(#75, 27-15): 읽기 버퍼는 패킷 하나를 읽기 시작할 때 1 MiB(`KEEP_CAPACITY`, 쓰기 버퍼와 같은 한도)보다 크면 그만큼으로 줄인다. 큰 값 하나를 받은 뒤 연결이 그 크기를 계속 쥐지 않는다. 1 MiB보다 큰 패킷이 이어지면 패킷마다 다시 늘린다. 그런 행은 드물고, 다시 늘리는 비용은 그 패킷을 받는 데 비해 작다.
+  - **앞 결과를 버리는 동안의 취소**(#75, 27-12): `execute`는 앞 결과를 버린 뒤 취소 표시를 보고, 있으면 새 문장을 쓰지 않고 `Cancelled`다(위 "Driver trait").
   - 서버는 행을 만들면서 보내므로 첫 행이 PostgreSQL보다 일찍 온다. 로컬 컨테이너에서 정수 열 하나 10만 행을 받는 시간은 MySQL 9.7 10.8 ms, MariaDB 12.3 14.6 ms(release)다.
 - **에러 대응**
 
@@ -1310,7 +1332,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   | 취소 표시가 있고 1317(`ER_QUERY_INTERRUPTED`) | `QueryError::Cancelled`. 표시가 없으면(`max_execution_time`의 3024 등) `Server` |
   | 값 해석 실패 | `QueryError::Decode { column, source }`. 그 뒤 행은 다음 명령 전에 버린다 |
 
-- **취소**(`cancel.rs`): 연결할 때 서버 인사의 연결 번호를 기억한다. `cancel`은 같은 설정(TLS 포함)으로 새 연결을 맺어 `KILL QUERY {번호}`를 보내고 OK를 받으면 닫고 돌아온다. 서버가 KILL을 처리한 뒤 OK를 보내므로 "서버가 처리한 뒤에 돌아온다"는 약속(위 "Driver trait")을 지킨다. KILL이 서버 에러(대상 연결이 이미 없음 등)면 멈출 것이 없으므로 성공으로 본다.
+- **취소**(`cancel.rs`): 연결할 때 서버 인사의 연결 번호를 기억한다. `cancel`은 같은 설정(TLS 포함, DB는 비움)으로 새 연결을 맺어 `KILL QUERY {번호}`를 보내고 OK를 받으면 `COM_QUIT`을 쓰고 닫고 돌아온다. `KILL`에는 DB가 필요 없어, 프로필의 DB를 지웠거나 그 권한을 잃어도 취소가 된다(#75, 27-11). 서버가 KILL을 처리한 뒤 OK를 보내므로 "서버가 처리한 뒤에 돌아온다"는 약속(위 "Driver trait")을 지킨다. KILL이 서버 에러(대상 연결이 이미 없음 등)면 멈출 것이 없으므로 성공으로 본다.
   - **`KILL QUERY`는 그 문장만 멈춘다**(#54, `open_result_cancel`). 트랜잭션 안에서 읽기 결과를 취소해도 트랜잭션과 앞의 변경은 남고 COMMIT하면 커밋된다. 받기를 멈춘 큰 결과도 취소한 뒤 이어 읽으면 남은 행을 다 받기 전에 취소로 끝난다. MariaDB 서버의 `DELETE … RETURNING`은 지우면서 행을 보내, 받는 도중에 취소하면 트랜잭션 밖이어도 그 문장이 되돌려진다.
   - **시간 제한은 전체 4초다**(`CANCEL_TIMEOUT`). 세션의 `CancelGate`가 나가 있는 취소를 최대 5초 기다리므로, 그 안에 끝나지 않은 KILL은 버리고 `CancelError::Unreachable`로 돌아온다. 늦게 닿은 KILL이 다음 문장을 멈추지 않는 것을 두 서버에서 20회씩 확인했다.
   - 로컬 컨테이너의 취소 왕복(새 연결 + KILL, 20회 중앙값): MySQL 9.7 평문 2.7 ms·TLS 4.5 ms, MariaDB 12.3 평문 2.7 ms·TLS 7.2 ms. 원격 서버에서는 연결을 맺는 왕복만큼 는다.
@@ -1339,8 +1361,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `BINARY`, `VARBINARY`, `BLOB` 계열(문자셋 `binary`), `BIT` | `Bytes` | `Bytes` | |
 | `JSON`(MySQL) | `Json` | `Json` | MariaDB의 `JSON`은 `LONGTEXT`라 `Text`다 |
 | `DATE` | `Date` | `Date` | `0000-00-00`처럼 0이 든 날짜는 서버 문자열로 `Other` |
-| `DATETIME`, `TIMESTAMP` | `Timestamp` | `Timestamp` | `TIMESTAMP`는 세션 `time_zone`으로 바꾼 값이고 오프셋 없이 보인다 |
-| `TIME` | `Time`, 0~24시간 밖이면 `Other` | `Time` | MySQL `TIME`은 `-838:59:59`~`838:59:59`다 |
+| `DATETIME`, `TIMESTAMP` | `Timestamp` | `Timestamp` | `TIMESTAMP`는 세션 `time_zone`으로 바꾼 값이고 오프셋 없이 보인다. 시각 계산이 `i64`를 넘는 값은 서버 글의 `Other`다(#75) |
+| `TIME` | `Time`, 0~24시간 밖이면 `Other` | `Time` | MySQL `TIME`은 `-838:59:59`~`838:59:59`다. 시각 계산이 `i64`를 넘는 값(서버가 보낼 수 없는 값)도 서버 글의 `Other`다(#75) |
 | `GEOMETRY` 계열, `VECTOR` 등 | `Other` | `Other` | `(geometry)`처럼 타입 이름 |
 
 - 열의 DB 타입 이름은 `information_schema.COLUMNS.DATA_TYPE`과 같은 소문자 이름에 `unsigned`를 붙인다(`int unsigned`, `varchar`).
@@ -1366,6 +1388,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - **실행**: 준비한 문장을 첫 행까지(열이 없으면 끝까지) 실행한 뒤 답한다. 둘째 문장이 든 SQL은 첫 문장도 실행하지 않고 거절한다. NUL 글자가 든 SQL도 거절한다(SQLite는 NUL 뒤를 조용히 버려 `WHERE`가 사라질 수 있다). 매개변수가 든 SQL은 `ParametersUnsupported`다. 행 수는 그 문장이 바꾼 행이고(트리거가 바꾼 행은 빼고), DDL은 0이다.
 - **미리 읽기**(`ahead.rs`): SQLite 기본 저널 모드에서는 읽는 중인 문장이 공유 잠금을 쥐어 **다른 프로그램의 쓰기가 `database is locked`로 실패한다**(WAL 모드는 막지 않는다). 세션은 다 받지 않은 결과를 최대 5분 열어 두므로, 드라이버가 화면의 요청과 상관없이 이어 읽어 쌓아 둔다. 쌓은 값이 쓰는 메모리가 16 MiB(`READ_AHEAD_BYTES`)에 닿으면 멈추고, 끝까지 읽으면 문장을 닫아 잠금을 놓는다. 값 하나에 24바이트, 짧은 글자는 따로 32바이트가 든다. 숫자 둘과 짧은 글자 하나인 세 열이면 약 16만 행, 숫자 셋과 짧은 글자 셋인 여섯 열이면 약 7만 행까지 다 읽는다. 할당자로 잰 값도 작은 값 다섯 모양에서 모두 16 MiB다(최종 검토).
   - 16 MiB를 넘는 결과는 닫을 때까지(최대 5분, 그 뒤 세션이 남은 행을 받아서 버리는 동안까지) 잠금을 쥔다. 취소 버튼을 누르면 바로 놓는다.
+  - 끝까지 읽은 뒤의 묶음은 `fully_read()`다(#75, 28-8). 세션은 그 결과를 5분이 지나도 닫지 않는다(잠금도 서버 쪽 일도 없다).
   - 읽다가 난 에러는 묶음을 채우지 못했으면 그 행을 버리고 바로 돌려준다(다른 드라이버와 같다). 채운 묶음은 먼저 돌려준다. 행을 먼저 주면 화면은 다음 묶음을 요청할 때까지 실패를 모르고, 커밋하지 못한 `RETURNING` 쓰기가 성공으로 보인다(최종 검토).
   - 취소하면 쌓아 둔 행을 버리고 바로 `Cancelled`다. 읽다 만 문장은 닫기 전에 중단 에러로 끝낸다. 그냥 닫으면 SQLite가 성공으로 보고 `RETURNING` 쓰기를 커밋해, 화면은 "취소됨"인데 변경이 남는다(최종 검토). **끝까지 미리 읽은 `RETURNING` 쓰기는 이미 커밋된 뒤라** 취소해도 남는다. 화면은 그때도 "취소됨"이다.
   - 취소하지 않고 다 받지 않은 결과를 버리면 문장을 바로 닫는다. 남은 행을 받아서 버리지 않는다. `INSERT … RETURNING`은 첫 행을 내기 전에 변경을 마치므로 버려도 커밋된다.

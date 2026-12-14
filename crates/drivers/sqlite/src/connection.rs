@@ -115,6 +115,7 @@ impl Connection for SqliteConnection {
                 columns,
                 result,
                 finished: false,
+                fully_read: false,
             })),
             // 트랜잭션 전체를 되돌리는 에러 뒤의 COMMIT은 "트랜잭션이 없다"는 에러다. 에러 없이 롤백으로
             // 끝나는 COMMIT은 없다.
@@ -195,6 +196,8 @@ struct SqliteResultStream<'c> {
     result: OpenResult,
     /// 끝이나 에러를 이미 돌려받았다.
     finished: bool,
+    /// 남은 행을 모두 미리 읽어 두었다(28-8).
+    fully_read: bool,
 }
 
 #[async_trait::async_trait]
@@ -220,6 +223,7 @@ impl ResultStream for SqliteResultStream<'_> {
         match answered {
             Ok(chunk) => {
                 self.finished = chunk.finished;
+                self.fully_read = chunk.read_all;
                 Ok(chunk.rows)
             }
             Err(err) => {
@@ -231,5 +235,9 @@ impl ResultStream for SqliteResultStream<'_> {
 
     fn finished(&self) -> bool {
         self.finished
+    }
+
+    fn fully_read(&self) -> bool {
+        self.fully_read
     }
 }

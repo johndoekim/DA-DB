@@ -145,6 +145,13 @@ pub trait Connection: Send {
     /// 서버에 알리지 못하면(MySQL `SET autocommit`) 그 에러. 그때 커밋 방식은 그대로다.
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
 
+    /// 연결을 버리기 직전에 서버에 끝 인사를 한다(MySQL `COM_QUIT`, #75). 서버가 연결을 비정상 끊김으로 세지 않게
+    /// 한다. 기본 구현은 아무것도 하지 않는다(PostgreSQL 드라이버는 연결을 버리면 스스로 인사한다).
+    ///
+    /// 열린 결과가 남았으면 서버가 아직 보내는 중이라 인사하지 않아도 된다. 실패해도 알리지 않는다. 부르는 쪽은 짧은
+    /// 한도로 기다린 뒤 연결을 버린다.
+    async fn close(&mut self) {}
+
     /// 문장 하나를 실행한다.
     ///
     /// 열이 있는 결과는 [`Execution::Rows`]로 돌려주고, 행은 [`ResultStream::next_chunk`]로 당겨
@@ -352,6 +359,13 @@ pub trait ResultStream: Send {
     /// 결과의 끝을 이미 읽었으면 `true`. 그 뒤 [`ResultStream::next_chunk`]는 `Ok(None)`이다. 에러를
     /// 돌려준 뒤에도 `true`다.
     fn finished(&self) -> bool;
+
+    /// 남은 행을 드라이버가 모두 받아 두었으면 `true`(#75, 28-8). 서버(DB 엔진)는 이 결과를 위해 더 하는 일이 없고
+    /// 잠금도 쥐지 않으므로, 세션은 이 결과를 오래 열어 두어도 닫지 않는다. 마지막 [`ResultStream::next_chunk`]를
+    /// 부를 때의 값이다. 기본은 `false`다(남은 행을 서버가 보내는 중이거나 보내려고 기다린다).
+    fn fully_read(&self) -> bool {
+        false
+    }
 }
 
 /// 실행 중인 쿼리를 멈추는 핸들.
@@ -362,12 +376,15 @@ pub trait CancelHandle: Send + Sync {
     /// 드라이버는 이 표시로 서버의 "쿼리 취소" 에러가 사용자 취소([`QueryError::Cancelled`])인지
     /// 시간 초과 같은 서버 에러인지 가린다. [`Connection::execute`]는 표시를 지우지 않는다. 실행을
     /// 시작한 뒤에 지우면 그사이 온 취소 요청이 지워질 수 있기 때문이다.
+    ///
+    /// 표시가 있으면 [`Connection::execute`]는 새 문장을 서버에 보내지 않고 [`QueryError::Cancelled`]를 돌려준다.
+    /// 앞 결과를 버리는 동안 누른 취소는 앞 문장에 닿으므로, 보내면 그 취소를 잃는다(#75, 27-12).
     fn reset(&self);
 
     /// 서버에 취소를 요청한다.
     ///
-    /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 다만 [`CancelHandle::reset`] 뒤 아직 시작하지 않은 문장은 드라이버가
-    /// 할 수 있으면 멈춘다(SQLite 드라이버). 서버가 실제로 멈췄는지는 알려 주지 않는다. 멈춘 쿼리를 기다리던 호출이
+    /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 다만 [`CancelHandle::reset`] 뒤 아직 보내지 않은 문장은 보내지
+    /// 않는다(표시, [`CancelHandle::reset`]). 서버가 실제로 멈췄는지는 알려 주지 않는다. 멈춘 쿼리를 기다리던 호출이
     /// [`QueryError::Cancelled`]를 돌려준다.
     ///
     /// **서버가 요청을 처리한 뒤에 돌아온다.** 보내기만 하고 돌아오면 안 된다. 세션은 이것이 돌아온 뒤에

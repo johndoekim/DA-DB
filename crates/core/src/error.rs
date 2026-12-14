@@ -159,6 +159,31 @@ pub enum QueryError {
     Unexpected(#[source] BoxError),
 }
 
+impl QueryError {
+    /// 연결이 끊겼을 때 서버가 끊으며 보낸 까닭(서버 메시지). 서버가 말 없이 끊었거나 끊김이 아니면 `None`(#75).
+    #[must_use]
+    pub fn lost_reason(&self) -> Option<&str> {
+        match self {
+            Self::ConnectionLost(cause) => cause
+                .downcast_ref::<ServerClosed>()
+                .map(|closed| closed.message.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 서버가 연결을 끊으며 보낸 메시지를 담은 끊김 원인(PostgreSQL의 FATAL 등). 드라이버가
+/// [`QueryError::ConnectionLost`]에 담고, 화면은 [`QueryError::lost_reason`]으로 꺼낸다(#75).
+#[derive(Debug, thiserror::Error)]
+#[error("서버가 연결을 끊었습니다: {message}")]
+pub struct ServerClosed {
+    /// 서버 메시지(`terminating connection due to administrator command` 등).
+    pub message: String,
+    /// 드라이버의 원래 에러.
+    #[source]
+    pub source: BoxError,
+}
+
 /// 새 DB 파일을 만들지 못했을 때의 에러. 글은 경로를 담지 않는다(화면이 경로를 따로 보인다).
 #[derive(Debug, thiserror::Error)]
 pub enum CreateFileError {
@@ -183,7 +208,7 @@ pub enum CancelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectError, QueryError, ServerError};
+    use super::{ConnectError, QueryError, ServerClosed, ServerError};
 
     fn server_error(sqlstate: &str, message: &str) -> ServerError {
         ServerError {
@@ -241,6 +266,23 @@ mod tests {
 
         assert!(shown.starts_with("서버가 연결을 거절했습니다: "), "{shown}");
         assert!(shown.ends_with("(SQLSTATE 28P01)"), "{shown}");
+    }
+
+    #[test]
+    fn lost_reason_is_the_server_message() {
+        let closed = ServerClosed {
+            message: "terminating connection due to administrator command".into(),
+            source: "closed".into(),
+        };
+        assert_eq!(
+            QueryError::ConnectionLost(Box::new(closed)).lost_reason(),
+            Some("terminating connection due to administrator command")
+        );
+        assert_eq!(
+            QueryError::ConnectionLost("closed".into()).lost_reason(),
+            None
+        );
+        assert_eq!(QueryError::Cancelled.lost_reason(), None);
     }
 
     #[test]
