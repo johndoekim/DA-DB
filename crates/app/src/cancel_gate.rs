@@ -28,7 +28,8 @@ pub(crate) const SLOW_CANCEL: Duration = Duration::from_secs(3);
 pub enum CancelReport {
     /// 한도보다 오래 걸렸다. 서버가 요청을 처리할 때까지 걸린 시간이다.
     Slow(Duration),
-    /// 서버에 닿지 못했다. 까닭 글이다(비밀번호는 들지 않는다).
+    /// 서버에 닿지 못했다. 드라이버가 준 까닭 글이다(`CancelError`의 원인. 비밀번호는 들지 않는다). 화면이
+    /// "취소 요청이 실패했다"를 앞에 붙이므로 `CancelError` 자체의 글은 넣지 않는다.
     Failed(String),
 }
 
@@ -272,10 +273,9 @@ fn cancel_report(
     slow: Duration,
 ) -> Option<CancelReport> {
     match result {
-        Err(err) => Some(CancelReport::Failed(match std::error::Error::source(err) {
-            Some(source) => format!("{err}: {source}"),
-            None => err.to_string(),
-        })),
+        Err(err) => Some(CancelReport::Failed(
+            std::error::Error::source(err).map_or_else(|| err.to_string(), ToString::to_string),
+        )),
         Ok(()) => (took > slow).then_some(CancelReport::Slow(took)),
     }
 }
@@ -683,7 +683,7 @@ mod tests {
             "{reports:?}"
         );
         assert!(
-            matches!(&reports[1], (run, CancelReport::Failed(reason)) if *run == r3 && reason.contains("서버에 닿지 않는다")),
+            matches!(&reports[1], (run, CancelReport::Failed(reason)) if *run == r3 && reason == "서버에 닿지 않는다"),
             "{reports:?}"
         );
     }

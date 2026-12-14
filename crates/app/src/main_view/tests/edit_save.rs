@@ -395,6 +395,37 @@ fn cancel_button_cancels_running_save(cx: &mut TestAppContext) {
     assert!(!disabled(cx, handle, "commit-mode"));
 }
 
+/// 저장의 취소 요청이 실패하면 알림 줄에 더한다(#75 최종 검토). 저장은 그대로 진행 중이라 다시 취소할 수 있다.
+#[gpui_kit::test]
+fn failed_save_cancel_is_noticed(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = items(cx);
+    edit(cx, handle, &view, (0, NAME_EN), "renamed");
+    state
+        .write_results
+        .lock()
+        .unwrap()
+        .push_back(FakeWrite::Wait);
+    open_save(cx, handle);
+    click(cx, handle, "save-run");
+    wait_shown(cx, handle, "edit-save-cancel");
+    state.cancel_fails.store(true, Ordering::SeqCst);
+
+    click(cx, handle, "edit-save-cancel");
+    let text = "저장을 취소하는 중… · 취소 요청이 실패했다: 가짜 취소 실패";
+    settle(cx, |cx| {
+        shown(cx, handle, "result-notice").as_deref() == Some(text)
+    });
+    assert!(saving(cx, &view));
+
+    state.cancel_fails.store(false, Ordering::SeqCst);
+    click(cx, handle, "edit-save-cancel");
+    settle(cx, |cx| !saving(cx, &view));
+    assert_eq!(
+        wait_notice(cx, handle),
+        "저장을 취소했다. 저장하지 않고 되돌렸다"
+    );
+}
+
 #[gpui_kit::test]
 fn closing_tab_during_save_cancels_it(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = items(cx);

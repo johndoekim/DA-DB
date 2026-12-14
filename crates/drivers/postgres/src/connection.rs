@@ -79,10 +79,7 @@ impl PgConnection {
                 .map_err(|err| query_error(err, &self.cancel));
             settled(result, &self.ready).await?;
         }
-        if self.cancel.was_requested() {
-            return Err(QueryError::Cancelled);
-        }
-        Ok(())
+        self.cancel.refuse_if_requested()
     }
 
     /// 수동 커밋에서 이 문장 앞에 `BEGIN`을 보낼지(psql `AUTOCOMMIT off`와 같다). 트랜잭션 밖(`I`)이거나 상태를 알 수
@@ -106,6 +103,17 @@ pub(crate) async fn settled<T>(
         ready.settle().await;
     }
     result
+}
+
+/// 결과를 읽다 에러가 났다. 서버가 끝낸 에러(서버 에러, 취소, 끊김)가 아니면(값 해석 실패 등) 서버는 남은 행을 아직
+/// 보내고 있으므로 놓은 결과로 적는다. 다음 문장이 그 끝을 기다린다(27-12, [`ReadyLog::abandon`]).
+pub(crate) fn note_read_error(err: &QueryError, ready: &ReadyLog) {
+    if !matches!(
+        err,
+        QueryError::Server(_) | QueryError::Cancelled | QueryError::ConnectionLost(_)
+    ) {
+        ready.abandon();
+    }
 }
 
 #[async_trait::async_trait]
@@ -202,6 +210,7 @@ impl Connection for PgConnection {
             .map(|column| decoder_for(column.type_(), money_scale))
             .collect();
         let columns = result_columns(statement.columns(), &decoders);
+        self.cancel.refuse_if_requested()?;
         let rows = settled(
             self.client
                 .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
@@ -403,7 +412,8 @@ impl ResultStream for PgResultStream<'_> {
             return Ok(None);
         }
         let result = self.collect(limit).await;
-        if result.is_err() {
+        if let Err(err) = &result {
+            note_read_error(err, &self.ready);
             self.state = StreamState::Finished;
         }
         settled(result, &self.ready).await
@@ -430,7 +440,8 @@ async fn money_scale(client: &Client) -> Result<u8, MoneyScaleError> {
         .await
         .map_err(MoneyScaleError::Query)?;
     let shown = messages.iter().find_map(|message| match message {
-        SimpleQueryMessage::Row(row) => row.get(0),
+        // `get`은 칸이 없으면 패닉한다.
+        SimpleQueryMessage::Row(row) => row.try_get(0).ok().flatten(),
         _ => None,
     });
     shown

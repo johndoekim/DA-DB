@@ -1139,7 +1139,8 @@ pub struct ResultPanel {
     run_statements: Arc<[String]>,
     /// 다시 실행해 내보내는 실행과 쓸 파일(#83). 열 정보가 오면 파일에 쓰기 시작하고 비운다.
     pending_rerun: Option<(RunId, Arc<RerunFile>)>,
-    /// 이 패널이 마지막으로 시작한 실행. 실행이 끝난 뒤에 오는 알림을 보일지 가린다(#75). 결과를 비우면 없다.
+    /// 이 패널이 마지막으로 시작한 실행(셀 편집 저장 포함). 실행이 끝난 뒤에 오는 알림을 보일지 가린다(#75). 결과를
+    /// 비우면 없다.
     started: Option<RunId>,
     /// 마지막으로 띄운 내보내기 창의 내용. 테스트가 창에서 고른다.
     #[cfg(test)]

@@ -2099,10 +2099,7 @@ mod tests {
             panic!("취소 실패를 알려야 한다");
         };
         assert_eq!(run, RUN);
-        assert_eq!(
-            report,
-            CancelReport::Failed("취소 요청을 보내지 못했습니다: 가짜 취소 실패".to_owned())
-        );
+        assert_eq!(report, CancelReport::Failed("가짜 취소 실패".to_owned()));
 
         state.cancel_fails.store(false, Ordering::SeqCst);
         handle.cancel(RUN);

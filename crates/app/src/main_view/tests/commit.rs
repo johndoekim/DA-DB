@@ -348,7 +348,7 @@ fn failed_cancel_is_noticed(cx: &mut TestAppContext) {
     click(cx, handle, "cancel-query");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    let text = "취소 요청이 실패했다: 취소 요청을 보내지 못했습니다: 가짜 취소 실패";
+    let text = "취소 요청이 실패했다: 가짜 취소 실패";
     assert_eq!(notice(cx, handle).as_deref(), Some(text));
     state.cancel_fails.store(false, Ordering::SeqCst);
     click(cx, handle, "cancel-query");

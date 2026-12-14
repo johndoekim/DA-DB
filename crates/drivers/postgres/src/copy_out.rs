@@ -16,7 +16,7 @@ use futures_util::StreamExt as _;
 use tokio_postgres::{Client, CopyOutStream};
 
 use crate::cancel::PgCancelHandle;
-use crate::connection::{PREALLOC_MAX_ROWS, StreamState, settled, unexpected};
+use crate::connection::{PREALLOC_MAX_ROWS, StreamState, note_read_error, settled, unexpected};
 use crate::error::query_error;
 use crate::ready::ReadyLog;
 
@@ -54,6 +54,7 @@ pub(crate) async fn execute<'c>(
         )
         .filter(|names: &Vec<Box<str>>| !names.is_empty());
     }
+    cancel.refuse_if_requested()?;
     let mut lines =
         Box::pin(settled(client.copy_out(sql).await.map_err(to_query_error), ready).await?);
     let mut first = next_line(&mut lines, cancel, ready).await?;
@@ -217,7 +218,8 @@ impl ResultStream for PgCopyStream<'_> {
             return Ok(None);
         }
         let result = self.collect(limit).await;
-        if result.is_err() {
+        if let Err(err) = &result {
+            note_read_error(err, &self.ready);
             self.state = StreamState::Finished;
         }
         settled(result, &self.ready).await

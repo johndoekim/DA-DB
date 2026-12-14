@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use dadb_core::{CancelError, CancelHandle};
+use dadb_core::{CancelError, CancelHandle, QueryError};
 use dadb_driver_net::{CancelRoute, NetStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::CancelToken;
@@ -71,6 +71,17 @@ impl PgCancelHandle {
         self.requested.load(Ordering::SeqCst)
     }
 
+    /// 문장을 서버에 보내기 직전에 부른다. 세션이 문장을 시작한 뒤 취소를 눌렀으면 `Cancelled`다(27-12).
+    ///
+    /// `execute`는 문장 앞에 왕복(`BEGIN`, prepare, money 소수 자리)을 한다. 그 사이 백엔드는 쉬고, 서버는 쉬는
+    /// 백엔드에 닿은 취소를 무시한다. 그래서 보내기 직전에 다시 본다.
+    pub(crate) fn refuse_if_requested(&self) -> Result<(), QueryError> {
+        if self.was_requested() {
+            return Err(QueryError::Cancelled);
+        }
+        Ok(())
+    }
+
     /// 요청을 보내고 서버가 연결을 닫을 때까지 기다린다.
     async fn send(&self) -> Result<(), CancelError> {
         let (route, host) = match &self.target {
@@ -116,7 +127,7 @@ impl CancelHandle for PgCancelHandle {
         // 닿지 않거나 닫지 않는 상대(죽은 포트 포워딩)에서 끝없이 기다리지 않는다.
         tokio::time::timeout(CONNECT_TIMEOUT, self.send())
             .await
-            .map_err(|elapsed| CancelError::Unreachable(Box::new(elapsed)))?
+            .map_err(|_| CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았다".into()))?
     }
 }
 
