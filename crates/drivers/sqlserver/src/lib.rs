@@ -7,6 +7,7 @@
 //! SQL 로그인만 받는다. Windows 통합 인증, 명명된 인스턴스(SQL Browser), TDS 8.0(`Encrypt=Strict`)은 지원하지 않는다.
 
 mod cancel;
+mod catalog;
 mod collation;
 mod connection;
 mod cursor;
@@ -96,6 +97,9 @@ impl Driver for SqlServerDriver {
                 ConnectionPurpose::Catalog => CommitMode::Auto,
             };
             conn.set_commit_mode(commit).await.map_err(setup_failed)?;
+            if config.purpose == ConnectionPurpose::Catalog {
+                conn.command(catalog::SESSION).await.map_err(setup_failed)?;
+            }
             Ok::<_, ConnectError>(conn)
         };
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, connected)

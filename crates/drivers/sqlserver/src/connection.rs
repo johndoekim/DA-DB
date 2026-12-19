@@ -19,6 +19,7 @@ use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
 
 use crate::cancel::{Link, SqlServerCancelHandle};
+use crate::catalog;
 use crate::cursor::{ReadError, push_utf16};
 use crate::decode;
 use crate::error::{Kind, Messages, lost, unexpected};
@@ -509,42 +510,40 @@ impl Connection for SqlServerConnection {
         })
     }
 
-    // 카탈로그는 다음 작업(#77)에서 넣는다. 그때까지 스키마 트리는 비어 있다.
-
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::schemas(self).await
     }
 
-    async fn relations(&mut self, _schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
-        Ok(Vec::new())
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
+        catalog::relations(self, schema).await
     }
 
     async fn columns(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Vec<ColumnMeta>, QueryError> {
-        Ok(Vec::new())
+        catalog::columns(self, schema, relation).await
     }
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::search_path(self).await
     }
 
-    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
-        &[]
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
     }
 
     async fn objects(
         &mut self,
-        _scope: ObjectScope<'_>,
-        _group: ObjectGroup,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::objects(self, scope, group).await
     }
 
-    fn name_scope(&self, _group: ObjectGroup) -> NameScope {
-        NameScope::Schema
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
     }
 
     async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
