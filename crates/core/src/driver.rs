@@ -231,7 +231,7 @@ pub trait Connection: Send {
     /// 붙일지 정한다([`scoped_name`](crate::scoped_name)). 연결을 맺은 뒤 바뀌지 않는다.
     fn name_scope(&self, group: ObjectGroup) -> NameScope;
 
-    /// `target`의 DDL. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다([`Ddl::from_statements`]). 이름 표기는 DB가
+    /// `target`의 DDL([`Ddl::from_statements`]). 이름 표기는 DB가
     /// 준 글을 따르고(MySQL `SHOW CREATE`의 백틱, SQLite `sqlite_schema`의 글), 드라이버가 짓는 이름은 그 DB에서 다시 실행할
     /// 수 있게 감싼다. 없는 대상은 [`Ddl::Missing`]이고, 글을 보일 수 없으면 [`Ddl::Unavailable`]이다. 화면은 트리
     /// 연결에서만 부르고, 읽기만 한다.
@@ -253,8 +253,8 @@ pub trait Connection: Send {
     ) -> Result<Option<RelationDetails>, QueryError>;
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
-    /// `None`이다. 번호 출처([`ColumnOrigin::Numbered`])를 이름으로 바꾸는 드라이버가 구현한다. 기본 구현은 이름 출처를
-    /// 그대로 돌려주고 번호 출처는 `None`으로 둔다.
+    /// `None`이다. 이름이 아닌 출처([`ColumnOrigin::Numbered`], [`ColumnOrigin::Described`])를 주는 드라이버가 구현한다. 기본
+    /// 구현은 이름 출처를 그대로 돌려주고 나머지는 `None`으로 둔다.
     ///
     /// 화면은 편집을 시작할 때 트리 연결에서 부른다. 번호는 같은 DB의 어느 연결에서나 같다.
     ///

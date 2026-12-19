@@ -1,7 +1,7 @@
 use super::{EditSqlError, InsertSql, Reread};
 use crate::edit::{AutoKey, EditTarget};
 use crate::export::write_sql_literal;
-use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
+use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
 use crate::value::{FixedOffset, TimestampTz, Value};
 
 const SEOUL: FixedOffset = FixedOffset::from_seconds(9 * 3600);
@@ -376,6 +376,40 @@ fn mysql_cannot_reread_server_key() {
     };
     assert_eq!(
         insert_row(&composite, &[(1, &name)], MySql).reread,
+        Reread::Unavailable
+    );
+}
+
+/// SQL Server에는 `RETURNING`이 없고, `OUTPUT INSERTED`는 트리거가 있는 테이블에서 실패한다. `MySQL`처럼 뒤에 읽는다.
+#[test]
+fn sqlserver_rereads_by_key_or_scope_identity() {
+    let (id, name) = (Value::Int(5), text("a"));
+    assert_eq!(
+        insert_row(
+            &twin_target("dbo", AutoKey::Single),
+            &[(0, &id), (1, &name)],
+            SqlServer
+        ),
+        InsertSql {
+            insert: "INSERT INTO dbo.t (id, name) VALUES (5, N'a')".into(),
+            reread: Reread::Select("SELECT id, name FROM dbo.t WHERE id = 5".into()),
+        }
+    );
+    assert_eq!(
+        insert_row(&twin_target("dbo", AutoKey::Single), &[], SqlServer),
+        InsertSql {
+            insert: "INSERT INTO dbo.t DEFAULT VALUES".into(),
+            reread: Reread::Select("SELECT id, name FROM dbo.t WHERE id = SCOPE_IDENTITY()".into()),
+        }
+    );
+    // `newid()` 같은 기본값이 키면 서버가 정한 값을 알 길이 없다.
+    assert_eq!(
+        insert_row(
+            &twin_target("dbo", AutoKey::Unknown),
+            &[(1, &name)],
+            SqlServer
+        )
+        .reread,
         Reread::Unavailable
     );
 }

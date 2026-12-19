@@ -64,7 +64,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dadb_core::{
@@ -305,8 +305,8 @@ pub struct FakeState {
     pub stop_streams_on_cancel: AtomicBool,
     /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
     pub refuse_server_sort: AtomicBool,
-    /// 켜면 드라이버의 SQL 방언이 `MySQL`이다(#83 고정 탭의 방언). 연결하기 전에 정한다. 끄면(기본) `PostgreSQL`이다.
-    pub mysql_dialect: AtomicBool,
+    /// 드라이버의 SQL 방언(#83 고정 탭의 방언). 연결하기 전에 정한다. 정하지 않으면 `PostgreSQL`이다.
+    pub dialect: OnceLock<SqlDialect>,
     /// 켜면 `fake rows` 결과의 첫 열 이름이 `renamed_id`다(#83 다시 실행해 내보낼 때 테이블이 바뀐 경우).
     pub rename_columns: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
@@ -469,11 +469,7 @@ impl Driver for FakeDriver {
     }
 
     fn dialect(&self) -> SqlDialect {
-        if self.state.mysql_dialect.load(Ordering::SeqCst) {
-            SqlDialect::MySql
-        } else {
-            SqlDialect::Postgres
-        }
+        self.state.sql_dialect()
     }
 
     /// 파일 모양이면 빈 파일을 만든다(이미 있으면 거절한다). 네트워크 모양은 기본값처럼 만들지 않는다.
@@ -706,6 +702,12 @@ const BEGIN_WORDS: [&str; 2] = ["begin", "start"];
 const END_WORDS: [&str; 3] = ["commit", "rollback", "end"];
 /// 끝내는 문장 가운데 커밋하는 문장의 첫 단어.
 const COMMIT_WORDS: [&str; 2] = ["commit", "end"];
+/// SQL Server에서 셀 편집의 저장이 보내는 문장의 끝과, 같은 일을 하는 첫 단어.
+const TSQL_TRANSACTION: [(&str, &str); 3] = [
+    ("BEGIN TRAN", "begin"),
+    ("BEGIN TRAN; SET IMPLICIT_TRANSACTIONS ON", "begin"),
+    ("SAVE TRAN dadb_edit", "savepoint"),
+];
 
 /// 첫 단어가 트랜잭션 문장이면 실행한 뒤의 상태.
 fn transaction_word(first: &str) -> Option<TransactionStatus> {
@@ -884,7 +886,7 @@ impl Connection for FakeConnection {
         let state = Arc::clone(&self.state);
         if self.commit == CommitMode::Manual
             && transaction.get() == TransactionStatus::Idle
-            && begins_implicitly(sql, SqlDialect::Postgres)
+            && begins_implicitly(sql, state.sql_dialect())
         {
             state.record("begin".to_owned());
             transaction.set(TransactionStatus::InTransaction);
@@ -907,10 +909,16 @@ impl FakeConnection {
         sql: &str,
         first: &str,
     ) -> Option<Result<Execution<'static>, QueryError>> {
+        let tsql = self.state.sql_dialect() == SqlDialect::SqlServer;
+        let first = TSQL_TRANSACTION
+            .iter()
+            .find(|(end, _)| tsql && sql.ends_with(end))
+            .map_or(first, |(_, word)| word);
+        // `SQL Server`는 `ROLLBACK TRAN <저장점>`이다.
         let to = sql
             .split_whitespace()
             .nth(1)
-            .is_some_and(|word| word.eq_ignore_ascii_case("to"));
+            .is_some_and(|word| word.eq_ignore_ascii_case(if tsql { "tran" } else { "to" }));
         if first == "savepoint" || first == "release" || (first == "rollback" && to) {
             return Some(self.run_savepoint_word(first));
         }
@@ -1151,6 +1159,10 @@ struct FakeCancel {
 }
 
 impl FakeState {
+    fn sql_dialect(&self) -> SqlDialect {
+        self.dialect.get().copied().unwrap_or(SqlDialect::Postgres)
+    }
+
     fn record(&self, entry: String) {
         self.log
             .lock()

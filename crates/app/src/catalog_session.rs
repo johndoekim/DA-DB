@@ -401,11 +401,11 @@ async fn fetch_edit_target(
         Ok(target) => target,
         Err(reason) => return Ok(Err(reason)),
     };
-    // 새 행(#104)을 다시 읽을 때 키가 자동 번호 열인지 본다. 쓰는 곳은 MySQL 방언의 `LAST_INSERT_ID()`뿐이다.
+    // 새 행(#104)을 다시 읽을 때 키가 자동 번호 열인지 본다. 쓰는 곳은 `RETURNING`이 없는 방언뿐이다.
     // 다른 방언은 읽지 않는다: PostgreSQL의 상세 조회는 테이블 크기를 재느라 테이블 잠금을 기다려, 같은 테이블을
     // 잠근 트랜잭션(`TRUNCATE`, `ALTER TABLE`)이 열린 동안 판별이 끝나지 않는다. 읽지 못하면 자동 번호를 모르는
     // 것으로 두고(그 새 행은 다시 읽지 못한다) 고치기는 막지 않는다.
-    if dialect != SqlDialect::MySql {
+    if !EditTarget::needs_column_sources(dialect) {
         return Ok(Ok(target));
     }
     let details = connection
@@ -839,8 +839,8 @@ mod tests {
         );
     }
 
-    /// 고칠 대상(#104)은 테이블 열 정보로 키가 자동 번호 열인지 적는다. `MySQL` 방언이면 주지 않은 키를
-    /// `LAST_INSERT_ID()`로 다시 읽는다. 열 정보가 없으면(관계가 사라짐) 다시 읽지 못한다.
+    /// 고칠 대상(#104)은 테이블 열 정보로 키가 자동 번호 열인지 적는다. `RETURNING`이 없는 방언은 주지 않은
+    /// 키를 서버가 방금 매긴 번호로 다시 읽는다. 열 정보가 없으면(관계가 사라짐) 다시 읽지 못한다.
     #[tokio::test]
     async fn edit_target_marks_auto_key() {
         let (session, mut events, state) = started().await;
@@ -874,16 +874,28 @@ mod tests {
         let handle = session.handle();
 
         auto(Some(ColumnSource::Identity(IdentityKind::AutoIncrement)));
-        let Reread::Select(select) = reread(&handle, 1, &mut events).await else {
-            panic!("다시 읽어야 한다");
-        };
-        assert!(select.ends_with("WHERE id = LAST_INSERT_ID()"), "{select}");
+        for (id, dialect, by) in [
+            (1, SqlDialect::MySql, "WHERE id = LAST_INSERT_ID()"),
+            (2, SqlDialect::SqlServer, "WHERE id = SCOPE_IDENTITY()"),
+        ] {
+            let Reread::Select(select) = reread(&handle, id, dialect, &mut events).await else {
+                panic!("다시 읽어야 한다");
+            };
+            assert!(select.ends_with(by), "{select}");
+        }
 
         auto(None);
-        assert_eq!(reread(&handle, 2, &mut events).await, Reread::Unavailable);
+        let mysql = SqlDialect::MySql;
+        assert_eq!(
+            reread(&handle, 3, mysql, &mut events).await,
+            Reread::Unavailable
+        );
 
         state.catalog.lock().unwrap().details.clear();
-        assert_eq!(reread(&handle, 3, &mut events).await, Reread::Unavailable);
+        assert_eq!(
+            reread(&handle, 4, mysql, &mut events).await,
+            Reread::Unavailable
+        );
 
         // 상세 조회가 실패해도 고칠 수 있다. 자동 번호를 모르므로 다시 읽지 못한다.
         auto(Some(ColumnSource::Identity(IdentityKind::AutoIncrement)));
@@ -892,12 +904,15 @@ mod tests {
             .lock()
             .unwrap()
             .push("details:public.fake_items".into());
-        assert_eq!(reread(&handle, 4, &mut events).await, Reread::Unavailable);
+        assert_eq!(
+            reread(&handle, 5, mysql, &mut events).await,
+            Reread::Unavailable
+        );
     }
 
-    /// `MySQL` 방언이 아니면 상세 조회를 하지 않는다(`PostgreSQL`의 상세 조회는 테이블 잠금을 기다린다).
+    /// 새 행을 `RETURNING`으로 읽는 방언은 상세 조회를 하지 않는다(`PostgreSQL`의 상세 조회는 테이블 잠금을 기다린다).
     #[tokio::test]
-    async fn edit_target_skips_details_outside_mysql() {
+    async fn edit_target_skips_details_with_returning() {
         let (session, mut events, state) = started().await;
         state.catalog.lock().unwrap().add_fake_items();
         for (id, dialect) in [(1, SqlDialect::Postgres), (2, SqlDialect::Sqlite)] {
@@ -924,10 +939,11 @@ mod tests {
         );
     }
 
-    /// `fake_items`의 고칠 대상을 MySQL 방언으로 읽고, 값을 주지 않은 새 행을 어떻게 다시 읽는지 돌려준다.
+    /// `fake_items`의 고칠 대상을 `dialect`로 읽고, 값을 주지 않은 새 행을 어떻게 다시 읽는지 돌려준다.
     async fn reread(
         handle: &super::CatalogHandle,
         id: u64,
+        dialect: SqlDialect,
         events: &mut UnboundedReceiver<CatalogEvent>,
     ) -> Reread {
         handle.load(
@@ -935,14 +951,14 @@ mod tests {
             LoadTarget::EditTarget {
                 statement: "select * from fake_items limit 5".into(),
                 columns: fake_item_columns(),
-                dialect: SqlDialect::MySql,
+                dialect,
             },
         );
         let Ok(Loaded::EditTarget(Ok(target))) = next(events).await.result else {
             panic!("고칠 대상이어야 한다");
         };
         target
-            .insert_row_sql(&[], SqlDialect::MySql, &FixedOffset::UTC)
+            .insert_row_sql(&[], dialect, &FixedOffset::UTC)
             .expect("넣는 문장을 만든다")
             .reread
     }

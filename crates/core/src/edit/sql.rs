@@ -63,10 +63,13 @@ pub enum Reread {
     /// `INSERT … RETURNING`이 넣은 행을 돌려준다(`PostgreSQL`·`SQLite` 방언). 키를 서버가 정해도(시퀀스, 기본값 식,
     /// 트리거) 읽는다.
     Returning,
-    /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지
-    /// 않았으면(NULL도) `LAST_INSERT_ID()`로 가리킨다. 행이 하나가 아니면 다시 읽지 못한 것이다.
+    /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL`·`SQL Server` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고
+    /// 주지 않았으면(NULL도) 서버가 방금 매긴 번호(`LAST_INSERT_ID()`, `SCOPE_IDENTITY()`)로 가리킨다. 행이 하나가 아니면
+    /// 다시 읽지 못한 것이다.
+    ///
+    /// SQL Server의 `OUTPUT INSERTED`는 쓰지 않는다. 트리거가 있는 테이블에서 `INSERT`가 실패한다(에러 334).
     Select(String),
-    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL` 방언). SQL Server 방언은 아직 늘 이것이다(#77).
+    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL`·`SQL Server` 방언).
     Unavailable,
 }
 
@@ -113,19 +116,23 @@ impl EditTarget {
                 insert.push_str(&list);
                 Reread::Returning
             }
-            SqlDialect::MySql => self.reread_select(values, &list, dialect, zone),
-            SqlDialect::SqlServer => Reread::Unavailable,
+            SqlDialect::MySql => {
+                self.reread_select(values, &list, "LAST_INSERT_ID()", (dialect, zone))
+            }
+            SqlDialect::SqlServer => {
+                self.reread_select(values, &list, "SCOPE_IDENTITY()", (dialect, zone))
+            }
         };
         Ok(InsertSql { insert, reread })
     }
 
-    /// `MySQL` 방언의 다시 읽는 `SELECT`. `list`는 다시 읽을 열 목록 글이다.
+    /// 넣은 행을 다시 읽는 `SELECT`. `list`는 다시 읽을 열 목록 글, `last_number`는 서버가 방금 매긴 번호를 주는 함수다.
     fn reread_select(
         &self,
         values: &[(usize, &Value)],
         list: &str,
-        dialect: SqlDialect,
-        zone: &dyn UtcOffsetSource,
+        last_number: &str,
+        (dialect, zone): (SqlDialect, &dyn UtcOffsetSource),
     ) -> Reread {
         // 키 열마다 준 값. 같은 테이블 열이 결과에 두 번 나와도 이름으로 찾는다.
         let given: Vec<(&str, Option<&Value>)> = self
@@ -158,7 +165,8 @@ impl EditTarget {
             (AutoKey::Single, [(name, None)]) => {
                 out.push_str(" WHERE ");
                 out.push_str(&quote_identifier(name, dialect));
-                out.push_str(" = LAST_INSERT_ID()");
+                out.push_str(" = ");
+                out.push_str(last_number);
                 Reread::Select(out)
             }
             _ => Reread::Unavailable,

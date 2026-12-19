@@ -3,6 +3,7 @@
 //! 드라이버는 결과를 몇백~천 행씩 [`ResultChunk`]로 넘기고, 결과 표는 [`ResultRows`]만 본다.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::value::{FixedOffset, Value, compare_values, order_text};
@@ -99,6 +100,32 @@ pub enum ColumnOrigin {
         /// 열 번호(`pg_attribute.attnum`). 시스템 열은 음수다.
         column: i16,
     },
+    /// 어느 문장의 몇 번째 열인지만 안다(SQL Server 드라이버). 테이블에서 온 열인지도 아직 모른다.
+    /// [`Connection::column_origins`](crate::Connection::column_origins)가 서버에 문장을 물어 찾는다.
+    Described {
+        /// 결과를 낸 문장. 결과의 열들이 나눠 든다.
+        statement: Arc<DescribedStatement>,
+        /// 결과의 열 번호(0부터).
+        column: usize,
+    },
+}
+
+/// 서버에 열의 출처를 물을 문장.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DescribedStatement {
+    /// 문장을 실행한 DB. 이름이 같은 다른 DB의 테이블을 가리키지 않게 견준다.
+    pub database: Box<str>,
+    /// 보낸 글.
+    pub sql: Box<str>,
+}
+
+/// 글에는 비밀값이 들 수 있어 찍지 않는다.
+impl fmt::Debug for DescribedStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DescribedStatement")
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ColumnOrigin {
@@ -107,7 +134,7 @@ impl ColumnOrigin {
     pub fn name(&self) -> Option<&OriginName> {
         match self {
             Self::Named(name) => Some(name),
-            Self::Numbered { .. } => None,
+            Self::Numbered { .. } | Self::Described { .. } => None,
         }
     }
 }
@@ -449,7 +476,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ColumnInfo, ColumnKind, ColumnOrigin, OriginName, ResultChunk, ResultError, ResultRows,
+        ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk,
+        ResultError, ResultRows,
     };
     use crate::value::Value;
 
@@ -478,6 +506,22 @@ mod tests {
             column: 1,
         }));
         assert_eq!(numbered.origin.as_ref().and_then(ColumnOrigin::name), None);
+    }
+
+    /// 문장에 적은 비밀값이 로그에 남지 않는다.
+    #[test]
+    fn described_origin_hides_the_statement() {
+        let origin = ColumnOrigin::Described {
+            statement: Arc::new(DescribedStatement {
+                database: "app".into(),
+                sql: "SELECT * FROM t WHERE token = 'hunter2'".into(),
+            }),
+            column: 0,
+        };
+        assert_eq!(origin.name(), None);
+        let shown = format!("{origin:?}");
+        assert!(shown.contains("app"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// 묶음 크기는 값 자리와 문자열·바이트열 길이, 중첩 값을 더한다.

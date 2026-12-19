@@ -62,8 +62,8 @@ pub use export::{
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
 pub use result::{
-    ColumnInfo, ColumnKind, ColumnOrigin, OriginName, ResultChunk, ResultError, ResultRows,
-    SortDirection,
+    ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
+    ResultRows, SortDirection,
 };
 pub use sql_check::{
     ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
@@ -72,7 +72,7 @@ pub use sql_check::{
     is_read_only_sql, lifts_read_only, mask_secrets, server_sort_sql, source_relation,
     split_statements, statements_to_run,
 };
-pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
+pub use transaction::{CommitMode, EditTransaction, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,

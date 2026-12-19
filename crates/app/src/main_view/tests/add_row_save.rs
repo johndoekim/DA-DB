@@ -1,8 +1,7 @@
 //! 행 추가(#104) 4단계: 새 행 저장. `INSERT`는 받은 행의 문장 뒤에 보내고, 넣은 행을 다시 읽어 받은 행 끝에 붙인다.
-//! 가짜 드라이버는 PostgreSQL 방언(`RETURNING`)이고, `mysql_dialect`를 켜면 MySQL 방언(뒤 `SELECT`)이다.
+//! 가짜 드라이버는 PostgreSQL 방언(`RETURNING`)이고, `FakeState.dialect`를 정하면 그 방언(MySQL과 SQL Server는 뒤 `SELECT`)이다.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use dadb_core::{SqlDialect, Value, quote_identifier};
 use gpui_kit::component::table::TableSelection;
@@ -46,15 +45,16 @@ fn server_row(id: i64, name_en: &str) -> Vec<Value> {
         .collect()
 }
 
-/// MySQL 방언으로 연결하고(방언은 연결할 때 정해진다) `fake_items` 다섯 행을 받는다.
-fn mysql_items(
+/// `dialect`로 연결하고(방언은 연결할 때 정해진다) `fake_items` 다섯 행을 받는다.
+fn items_in(
     cx: &mut TestAppContext,
+    dialect: SqlDialect,
 ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
     let (handle, view, state, fixture) = open_main_view(cx);
     let mut catalog = FakeCatalog::default();
     catalog.add_fake_items();
     set_catalog(&state, catalog);
-    state.mysql_dialect.store(true, Ordering::SeqCst);
+    state.dialect.set(dialect).expect("방언을 한 번 정한다");
     let status = connect_with(cx, handle, &view, &state, "pw");
     assert!(
         matches!(status, ConnectionStatus::Connected { .. }),
@@ -241,7 +241,7 @@ fn saved_new_row_stays_in_filtered_view(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn mysql_rereads_given_key_and_leaves_out_unread_row(cx: &mut TestAppContext) {
-    let (handle, view, state, _fx) = mysql_items(cx);
+    let (handle, view, state, _fx) = items_in(cx, SqlDialect::MySql);
     // 키를 주지 않은 새 행은 다시 읽을 길이 없다(자동 번호 열인지 모른다).
     add_row(cx, handle, &view);
     press(cx, handle, "escape");
@@ -280,7 +280,7 @@ fn mysql_rereads_given_key_and_leaves_out_unread_row(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn reread_finding_no_row_is_not_failure(cx: &mut TestAppContext) {
-    let (handle, view, state, _fx) = mysql_items(cx);
+    let (handle, view, state, _fx) = items_in(cx, SqlDialect::MySql);
     add_row_with_id(cx, handle, &view, "77");
     push_writes(
         &state,

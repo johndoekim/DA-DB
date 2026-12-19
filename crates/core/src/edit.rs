@@ -83,6 +83,15 @@ impl EditTarget {
         &self.key
     }
 
+    /// 새 행을 다시 읽는 데 자동 번호 열을 알아야 하는지([`EditTarget::with_column_sources`]). `RETURNING`이 없는 방언이 그렇다.
+    #[must_use]
+    pub fn needs_column_sources(dialect: SqlDialect) -> bool {
+        match dialect {
+            SqlDialect::MySql | SqlDialect::SqlServer => true,
+            SqlDialect::Postgres | SqlDialect::Sqlite => false,
+        }
+    }
+
     /// 테이블 열 정보([`Connection::relation_details`](crate::Connection::relation_details)의 열)로 키가 자동 번호 열
     /// 하나인지 적는다(#104). 키가 한 열이고 그 열의 값이 자동 번호([`ColumnSource::Identity`])일 때만이다. 이름 비교는
     /// [`same_name`](crate::same_name)을 따른다.

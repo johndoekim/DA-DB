@@ -463,6 +463,7 @@ pub fn cut_text() -> String {
 pub fn gap_text(gap: DdlGap) -> &'static str {
     match gap {
         DdlGap::NoPrivilege => "권한이 없어 DDL을 읽지 못했다",
+        DdlGap::Encrypted => "암호화해 만든 객체라 DDL을 볼 수 없다",
         DdlGap::PartOfTable => "테이블 정의의 일부다. 테이블의 DDL을 본다",
         DdlGap::Unsupported => "이 종류의 DDL은 보이지 않는다",
     }
@@ -1054,11 +1055,13 @@ mod tests {
             DdlGap::NoPrivilege,
             DdlGap::PartOfTable,
             DdlGap::Unsupported,
+            DdlGap::Encrypted,
         ]
         .map(gap_text);
         assert!(texts[0].contains("권한"));
         assert!(texts[1].contains("테이블 정의의 일부다"));
         assert!(texts[2].contains("보이지 않는다"));
+        assert!(texts[3].contains("암호화"));
         assert!(cut_text().contains("256 KiB"));
     }
 
