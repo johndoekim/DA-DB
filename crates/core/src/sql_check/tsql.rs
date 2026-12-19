@@ -101,7 +101,7 @@ const BEGIN_STATEMENTS: [&str; 5] = [
 ];
 
 /// `CREATE`·`ALTER` 뒤에 오면 배치 끝까지 본문인 객체.
-const MODULES: [&str; 7] = [
+pub(super) const MODULES: [&str; 7] = [
     "PROC",
     "PROCEDURE",
     "FUNCTION",
@@ -562,6 +562,14 @@ impl Scanner<'_> {
             _ => {}
         }
     }
+}
+
+/// 문장이 배치 끝까지 본문인 객체를 만들거나 고치는지.
+pub(super) fn creates_module(sql: &str, statement: &[Token]) -> bool {
+    statement
+        .first()
+        .is_some_and(|token| token.is_word(sql, "CREATE") || token.is_word(sql, "ALTER"))
+        && module_kind(sql, statement, 0)
 }
 
 /// `index`의 `CREATE`·`ALTER`가 배치 끝까지 본문인 객체를 만드는지.

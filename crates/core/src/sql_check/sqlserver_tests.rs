@@ -155,6 +155,29 @@ fn modules_run_to_the_end_of_the_batch() {
     assert_eq!(statements("CREATE TABLE t (a int);\nDROP TABLE t").len(), 2);
 }
 
+/// 서버는 모듈을 만든 배치의 글을 그대로 저장한다. 머리말과 끝 주석을 빼고 보내면 서버에서 사라진다.
+#[test]
+fn modules_keep_their_comments() {
+    let body = "-- 만든 사람: 가\n/* 두 줄\n머리말 */\nCREATE PROC p AS\nBEGIN\n  SELECT 1;\nEND;\n-- 바꾼 때: 어제";
+    let sql = format!("-- 준비\nSELECT 0 -- 끝\nGO\n\n{body}\n\nGO\n-- 나머지\nSELECT 2 -- 끝\n");
+    assert_eq!(statements(&sql), ["SELECT 0", body, "SELECT 2"]);
+    assert_eq!(selected(&sql), ["SELECT 0", body, "SELECT 2"]);
+    assert_eq!(statements(&format!(" \n{body}\n ")), [body]);
+    // 머리말에서 실행해도 그 객체다.
+    let marked = sql.replacen("두 줄", "두| 줄", 1);
+    assert_eq!(at_cursor(&marked), body);
+    // 앞 문장과 한 배치면 사이의 주석은 누구의 것인지 모른다.
+    assert_eq!(
+        statements("SELECT 1; -- 앞\nCREATE VIEW v AS SELECT 1 -- 뒤"),
+        ["SELECT 1", "CREATE VIEW v AS SELECT 1 -- 뒤"]
+    );
+    // 모듈이 아니면 예전대로 주석을 뺀다.
+    assert_eq!(
+        statements("-- 앞\nCREATE TABLE t (a int) -- 뒤"),
+        ["CREATE TABLE t (a int)"]
+    );
+}
+
 /// 변수는 배치를 넘지 못하므로 선언부터 마지막으로 쓰는 문장까지 한 배치로 보낸다.
 #[test]
 fn variables_join_statements() {
@@ -271,6 +294,18 @@ fn insertion_goes_after_the_go_line() {
     assert_eq!((inserted.at, inserted.text.as_str()), (11, "\nSELECT 9;"));
     let open = insert_after_statement("SELECT 1\n\nSELECT 2", 2, "SELECT 9;", MS);
     assert_eq!((open.at, open.text.as_str()), (8, ";\nSELECT 9;"));
+    // 모듈은 `;`로 끝나지 않는다. `GO`가 없으면 넣은 문장이 본문이 된다.
+    let module = "CREATE PROC p AS SELECT 1; -- 끝";
+    let inserted = insert_after_statement(module, 2, "SELECT 9;", MS);
+    assert_eq!(
+        (inserted.at, inserted.text.as_str()),
+        (module.len(), "\nGO\nSELECT 9;")
+    );
+    let closed = insert_after_statement(&format!("{module}\nGO\nSELECT 2"), 2, "SELECT 9;", MS);
+    assert_eq!(
+        (closed.at, closed.text.as_str()),
+        (module.len() + 3, "\nSELECT 9;")
+    );
 }
 
 #[test]

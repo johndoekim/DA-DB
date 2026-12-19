@@ -30,12 +30,14 @@
 mod copy;
 mod ddl;
 pub(crate) mod lexer;
+mod module_name;
 mod secrets;
 mod sort;
 mod source;
 mod tsql;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
+pub use module_name::rename_module;
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use sort::server_sort_sql;
 pub use source::source_relation;
@@ -129,12 +131,15 @@ pub enum ClientCopy {
 
 /// SQL을 문장으로 나눈다. 범위는 첫 토큰 시작부터 마지막 토큰 끝까지이고 `;`는 넣지 않는다
 /// ([`Risk::statement`]와 같다). 빈 문장(주석만 있는 것 포함)은 없다.
+///
+/// T-SQL의 뷰·프로시저·함수·트리거는 앞뒤 주석과 끝 `;`까지 넣는다. 서버가 보낸 글을 그대로 저장하므로, 빼면 머리말 주석이
+/// 서버에 남지 않는다.
 #[must_use]
 pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<Range<usize>> {
     let tokens = tokenize(sql, dialect);
     statement_ranges(sql, &tokens, dialect)
         .into_iter()
-        .map(|range| byte_span(&tokens[range]))
+        .map(|range| statement_span(sql, &tokens, range, dialect))
         .collect()
 }
 
@@ -180,7 +185,8 @@ fn repeated_statements(sql: &str, dialect: SqlDialect) -> Vec<Range<usize>> {
     for batch in tokens.split(|token| token.kind == TokenKind::Separator) {
         let spans: Vec<Range<usize>> = tsql::batch_ranges(sql, batch)
             .into_iter()
-            .map(|range| byte_span(&batch[range]))
+            .map(|range| range.start + start..range.end + start)
+            .map(|range| statement_span(sql, &tokens, range, dialect))
             .collect();
         let end = start + batch.len();
         let count = tokens
@@ -208,6 +214,7 @@ pub struct StatementInsertion {
 /// - 그 문장이 `;`로 끝나면 `;` 뒤에 `"\n" + statement`를, 아니면 마지막 토큰 뒤에 `";\n" + statement`를
 ///   넣는다. 빈 줄은 문장 구분이 아니라서 `;` 없이 넣으면 앞 문장과 한 문장이 된다. 사용자가 쓴 글자는
 ///   바꾸지 않는다.
+/// - T-SQL의 뷰·프로시저·함수·트리거는 배치 끝까지 본문이므로, 구분 줄이 없으면 `GO` 줄을 앞에 붙인다.
 /// - 문장이 없으면(빈 글, 공백, 주석만 있음) 커서 자리에 넣는다. 커서 앞 글자가 줄바꿈이 아니면 앞에
 ///   줄바꿈을 붙인다. 줄 주석 뒤에 붙어 주석이 되지 않게 하려는 것이다.
 /// - 커서가 글자 경계가 아니거나 `sql` 밖이면 글 끝을 커서로 본다.
@@ -231,6 +238,7 @@ pub fn insert_after_statement(
         let separator = match area.ending {
             Ending::Closed => "\n",
             Ending::Open => ";\n",
+            Ending::OpenModule => "\nGO\n",
         };
         return StatementInsertion {
             at: area.end,
@@ -253,7 +261,7 @@ pub fn insert_after_statement(
 
 /// 문장 하나의 영역. 커서로 문장을 고를 때 쓴다.
 struct StatementArea {
-    /// 첫 토큰 시작부터 마지막 토큰 끝까지(`;` 제외).
+    /// 실행할 글([`statement_span`]).
     span: Range<usize>,
     /// 영역 끝. 문장이 `;`나 구분 줄(`GO`)로 끝나면 그 뒤, 아니면 `span.end`다.
     end: usize,
@@ -268,6 +276,8 @@ enum Ending {
     Closed,
     /// `;` 없이 끝난다(글 끝의 문장, 빈 줄로 나눈 T-SQL 문장).
     Open,
+    /// 배치 끝까지 본문인 T-SQL 객체. `;`로 끝나지 않고 구분 줄이 있어야 끝난다.
+    OpenModule,
 }
 
 /// 문장마다의 영역. 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
@@ -275,7 +285,15 @@ fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Stat
     statement_ranges(sql, tokens, dialect)
         .into_iter()
         .map(|range| {
-            let span = byte_span(&tokens[range.clone()]);
+            let span = statement_span(sql, tokens, range.clone(), dialect);
+            if tsql_module(sql, &tokens[range.clone()], dialect) {
+                let go = next_separator(tokens, range.end);
+                return StatementArea {
+                    end: go.map_or(span.end, |go| go.span.end),
+                    ending: go.map_or(Ending::OpenModule, |_| Ending::Closed),
+                    span,
+                };
+            }
             let is_end =
                 |token: &&Token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator);
             // T-SQL `MERGE`는 문장이 끝 `;`를 품는다.
@@ -658,6 +676,42 @@ fn sqlite_statement_ranges(sql: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     out.push(start..tokens.len());
     out.retain(|range| !range.is_empty());
     out
+}
+
+/// 실행할 문장의 바이트 범위. 첫 토큰부터 마지막 토큰까지이고, T-SQL 모듈은 앞뒤 주석과 끝 `;`까지다
+/// ([`split_statements`]).
+fn statement_span(
+    sql: &str,
+    tokens: &[Token],
+    range: Range<usize>,
+    dialect: SqlDialect,
+) -> Range<usize> {
+    let span = byte_span(&tokens[range.clone()]);
+    if !tsql_module(sql, &tokens[range.clone()], dialect) {
+        return span;
+    }
+    // 모듈이 배치의 첫 문장이 아니면 서버가 거절한다. 그때 앞 주석은 앞 문장의 것일 수 있다.
+    let start = match tokens[..range.start].last() {
+        None => 0,
+        Some(before) if before.kind == TokenKind::Separator => before.span.end,
+        Some(_) => span.start,
+    };
+    let end = next_separator(tokens, range.end).map_or(sql.len(), |go| go.span.start);
+    let text = &sql[start..end];
+    let blank = text.len() - text.trim_start().len();
+    start + blank..start + text.trim_end().len()
+}
+
+/// 배치 끝까지 본문인 T-SQL 객체(뷰, 프로시저, 함수, 트리거)를 만드는 문장인지.
+fn tsql_module(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool {
+    dialect == SqlDialect::SqlServer && tsql::creates_module(sql, statement)
+}
+
+/// `index`나 그 뒤의 첫 구분 줄.
+fn next_separator(tokens: &[Token], index: usize) -> Option<&Token> {
+    tokens[index..]
+        .iter()
+        .find(|token| token.kind == TokenKind::Separator)
 }
 
 /// 토큰들의 바이트 범위. 첫 토큰 시작부터 마지막 토큰 끝까지다.

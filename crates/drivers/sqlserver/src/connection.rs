@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 use crate::cancel::{Link, SqlServerCancelHandle};
 use crate::catalog;
 use crate::cursor::{ReadError, push_utf16};
+use crate::ddl;
 use crate::decode;
 use crate::error::{Kind, Messages, lost, unexpected};
 use crate::handshake::Established;
@@ -546,16 +547,16 @@ impl Connection for SqlServerConnection {
         catalog::name_scope(group)
     }
 
-    async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
-        Ok(Ddl::Missing)
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(self, target).await
     }
 
     async fn relation_details(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
-        Ok(None)
+        ddl::relation_details(self, schema, relation).await
     }
 }
 
