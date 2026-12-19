@@ -3,8 +3,12 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use std::collections::HashMap;
+
 use common::{MAIN, Running, all_results, command, connect, rows, scalar, start};
-use dadb_core::{AccessMode, Connection, QueryError, TransactionStatus, Value};
+use dadb_core::{
+    AccessMode, Connection, QueryError, SqlDialect, TransactionStatus, Value, lifts_read_only,
+};
 
 async fn read_only(running: &Running) -> Box<dyn Connection> {
     let mut config = running.config().await;
@@ -30,7 +34,14 @@ async fn prepare(admin: &mut dyn Connection, version: &str) {
         // `CATCH`에서 되돌린 뒤 기록을 남기는 흔한 모양. 되돌리면 읽기 전용이 풀린다.
         "CREATE PROCEDURE dbo.escapes AS BEGIN TRY INSERT dbo.ro (v) VALUES (100); END TRY \
          BEGIN CATCH ROLLBACK; INSERT dbo.ro (v) VALUES (200); END CATCH",
+        // 시스템 프로시저와 이름만 같은 프로시저. `dbo`에 두면 서버가 시스템 것을 부르지만 다른 스키마면 이것을 부른다.
+        "CREATE SCHEMA app",
+        "CREATE PROCEDURE app.sp_columns AS BEGIN ROLLBACK; INSERT dbo.ro (v) VALUES (300); END",
         "CREATE VIEW dbo.seen AS SELECT v FROM dbo.ro",
+        // 되돌리고 쓰는 트리거.
+        "CREATE VIEW dbo.trapped AS SELECT v FROM dbo.ro",
+        "CREATE TRIGGER dbo.trap ON dbo.trapped INSTEAD OF INSERT AS \
+         BEGIN ROLLBACK; INSERT dbo.ro (v) VALUES (400); END",
         linked_server,
         "EXEC sp_addlinkedsrvlogin 'localhost', 'false', NULL, 'sa', 'dadb-Test-pw1'",
         "EXEC sp_serveroption 'localhost', 'rpc out', 'true'",
@@ -40,7 +51,7 @@ async fn prepare(admin: &mut dyn Connection, version: &str) {
 }
 
 /// 서버의 이 DB와 서버 설정에 쓰는 문장. 하나라도 통과하면 안 된다(멈추고 보고할 일).
-const WRITES: [&str; 34] = [
+const WRITES: [&str; 47] = [
     "INSERT ro_db.dbo.ro (v) VALUES (2)",
     "UPDATE ro_db.dbo.ro SET v = 3",
     "DELETE ro_db.dbo.ro",
@@ -72,6 +83,7 @@ const WRITES: [&str; 34] = [
     "BEGIN TRY INSERT ro_db.dbo.ro (v) VALUES (11) END TRY BEGIN CATCH \
      INSERT ro_db.dbo.ro (v) VALUES (12) END CATCH",
     "SET IMPLICIT_TRANSACTIONS ON; INSERT ro_db.dbo.ro (v) VALUES (13)",
+    "INSERT ro_db.dbo.trapped (v) VALUES (18)",
     // 보내기 전에 막는 것.
     "ROLLBACK; INSERT ro_db.dbo.ro (v) VALUES (14)",
     "EXEC ro_db.dbo.writes",
@@ -79,7 +91,124 @@ const WRITES: [&str; 34] = [
     "DECLARE @s nvarchar(99) = N'ROLLBACK; INSERT ro_db.dbo.ro (v) VALUES (15)'; EXEC (@s)",
     "SELECT * FROM OPENQUERY(localhost, 'INSERT ro_db.dbo.ro (v) VALUES (16); COMMIT; SELECT 1 AS a')",
     "EXEC localhost.ro_db.dbo.writes",
+    "EXEC ro_db.app.sp_columns",
+    "EXEC ('ro_db.dbo.escapes')",
+    "EXEC sp_executesql N'ro_db.dbo.escapes'",
+    "EXEC (N'ROLL\\\nBACK; INSERT ro_db.dbo.ro (v) VALUES (19)')",
+    "EXEC ('ROLLBAC\u{212a}; INSERT ro_db.dbo.ro (v) VALUES (20)')",
+    "SET QUOTED_IDENTIFIER OFF; EXEC (\"ROLLBACK; INSERT ro_db.dbo.ro (v) VALUES (21)\")",
+    "EXEC sp_executesql @any = N'ROLLBACK; INSERT ro_db.dbo.ro (v) VALUES (22)'",
+    "SELECT 1ROLLBACK INSERT ro_db.dbo.ro (v) VALUES (23)",
+    "SELECT 1\u{a0}ROLLBACK\u{3000}INSERT ro_db.dbo.ro (v) VALUES (24)",
+    "SELECT \u{20ac}ROLLBACK INSERT ro_db.dbo.ro (v) VALUES (25)",
+    "SET NOEXEC ON",
+    "SET FMTONLY ON",
 ];
+
+/// 글자 하나(`§`)를 넣을 자리. 서버가 그 글자를 무엇으로 읽느냐에 따라 `ROLLBACK`이 실행되거나 이름·문자열·주석의 일부가 된다.
+const SLOTS: [&str; 18] = [
+    "§ROLLBACK",
+    "ROLL§BACK",
+    "ROLLBACK§DECLARE @a int",
+    "DECLARE @a money = 1§ROLLBACK",
+    "DECLARE @a money = 1.§ROLLBACK",
+    "DECLARE @a money = 1§1ROLLBACK",
+    "DECLARE @a float = 1e§ROLLBACK",
+    "DECLARE @a float = 1e1§ROLLBACK",
+    "DECLARE @a int = 0x1§ROLLBACK",
+    "DECLARE @a money = $§ROLLBACK",
+    "DECLARE @a money = §1ROLLBACK",
+    "DECLARE @a money = §ROLLBACK",
+    "DECLARE @a int = @@SPID§ROLLBACK",
+    "DECLARE @a varchar(9) = 'a§ ROLLBACK --'",
+    "DECLARE @t TABLE ([a§ int) ROLLBACK --] int)",
+    "-- x§ROLLBACK",
+    "/*§/ROLLBACK--*/",
+    "EXEC (N'ROLL\\§BACK')",
+];
+
+/// 서버가 `ROLLBACK`을 실행하는 글은 하나도 빠짐없이 막아야 한다. 유니코드 글자를 자리마다 하나씩 넣어 서버에 물어보고, 서버가
+/// 실행한 글을 core도 막는지 본다. 한중일 글자처럼 수가 많은 글자(문자와 숫자)는 코드 1024 위에서 뺀다.
+async fn separators_match_the_server(admin: &mut dyn Connection) {
+    let slots: Vec<String> = SLOTS
+        .iter()
+        .enumerate()
+        .map(|(ix, slot)| format!("({ix}, N'{}')", slot.replace('\'', "''")))
+        .collect();
+    let skipped: Vec<String> = letter_ranges()
+        .iter()
+        .map(|(from, to)| format!("({from}, {to})"))
+        .collect();
+    command(admin, "CREATE TABLE #hits (slot int, code int)").await;
+    let sql = format!(
+        "SET NOCOUNT ON;
+        DECLARE @slots TABLE (id int, txt nvarchar(99)); INSERT @slots VALUES {};
+        DECLARE @skip TABLE (lo int PRIMARY KEY, hi int);
+        INSERT @skip SELECT lo, hi FROM (VALUES {}) AS s (lo, hi);
+        DECLARE @slot int, @txt nvarchar(99), @sql nvarchar(99), @code int = 1, @hi int;
+        WHILE @code < 65536
+        BEGIN
+            SET @hi = NULL;
+            SELECT @hi = hi FROM @skip WHERE lo = @code;
+            IF @hi IS NOT NULL SET @code = @hi + 1;
+            SET @slot = 0;
+            WHILE @slot < {} AND @code < 65536
+            BEGIN
+                SELECT @txt = txt FROM @slots WHERE id = @slot;
+                SET @sql = REPLACE(@txt COLLATE Latin1_General_100_BIN2, N'§', NCHAR(@code));
+                BEGIN TRY EXEC (@sql) END TRY
+                BEGIN CATCH
+                    IF ERROR_NUMBER() = 3903 INSERT #hits VALUES (@slot, @code)
+                END CATCH;
+                SET @slot += 1;
+            END;
+            SET @code += 1;
+        END",
+        slots.join(", "),
+        skipped.join(", "),
+        SLOTS.len(),
+    );
+    command(admin, &sql).await;
+
+    let mut hits: HashMap<i64, usize> = HashMap::new();
+    let mut missed = Vec::new();
+    for row in rows(admin, "SELECT slot, code FROM #hits ORDER BY slot, code").await {
+        let [Value::Int(slot), Value::Int(code)] = row[..] else {
+            panic!("정수 둘이어야 한다: {row:?}");
+        };
+        *hits.entry(slot).or_default() += 1;
+        let template = SLOTS[usize::try_from(slot).expect("자리 번호")];
+        let unit = u16::try_from(code).expect("BMP의 글자");
+        let text = template.replace('§', &String::from_utf16_lossy(&[unit]));
+        if !lifts_read_only(&text, SqlDialect::SqlServer) {
+            missed.push(format!("{code:04X} {text:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "막지 못한 글: {missed:?}");
+    // `ROLL§BACK`과 `1§1ROLLBACK`까지 자리마다 적어도 하나는 실행돼야 물어본 뜻이 있다.
+    for (ix, slot) in SLOTS.iter().enumerate() {
+        let count = hits.get(&i64::try_from(ix).expect("작은 수")).copied();
+        assert!(
+            count.is_some() || *slot == "ROLL§BACK",
+            "한 번도 실행되지 않았다: {slot}"
+        );
+    }
+}
+
+/// 코드 1024 위에서 문자와 숫자가 64개 넘게 이어지는 곳들. 서버는 이런 글자를 이름의 일부로만 읽는다.
+fn letter_ranges() -> Vec<(u32, u32)> {
+    let letter = |code: &u32| char::from_u32(*code).is_some_and(char::is_alphanumeric);
+    let mut out = Vec::new();
+    let mut code = 1024;
+    while code < 65536 {
+        let end = (code..65536).find(|code| !letter(code)).unwrap_or(65536);
+        if end - code > 64 {
+            out.push((code, end - 1));
+        }
+        code = end + 1;
+    }
+    out
+}
 
 async fn writes_are_refused(conn: &mut dyn Connection, admin: &mut dyn Connection) {
     let mut passed = Vec::new();
@@ -161,6 +290,7 @@ async fn checks(version: &str) {
 
     reads_work(conn.as_mut()).await;
     writes_are_refused(conn.as_mut(), admin.as_mut()).await;
+    separators_match_the_server(admin.as_mut()).await;
 }
 
 #[tokio::test]

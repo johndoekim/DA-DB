@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 
 use dadb_config::HistoryResult;
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
@@ -267,15 +268,26 @@ fn exporting_open_result_closes_the_rest(cx: &mut TestAppContext) {
     assert_eq!(executed(&state).len(), 2);
 }
 
-/// 열린 결과를 다 내보내면 뒤에 열린 결과를 서버에 남겨 두지 않고 닫는다. 읽기 문장이라 취소한다.
+/// 열린 결과를 다 내보내면 뒤에 열린 결과나 아직 도는 문장을 서버에 남겨 두지 않고 닫는다. 읽기 문장이라 취소한다. 연결은
+/// 바로 다음 실행을 받는다.
 #[gpui_kit::test]
 fn exported_statement_does_not_stay_open(cx: &mut TestAppContext) {
+    export_closes_the_rest(cx, "rows 1500");
+}
+
+/// 아직 도는 문장도 마찬가지다.
+#[gpui_kit::test]
+fn exported_statement_stops_when_still_running(cx: &mut TestAppContext) {
+    export_closes_the_rest(cx, "wait | rows 3");
+}
+
+fn export_closes_the_rest(cx: &mut TestAppContext, rest: &str) {
     let (handle, view, state, _fx) = connected(cx);
     run_sql(
         cx,
         handle,
         &view,
-        "select fake results rows 1500 | rows 1500",
+        &format!("select fake results rows 1500 | {rest}"),
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out.csv");
@@ -287,6 +299,8 @@ fn exported_statement_does_not_stay_open(cx: &mut TestAppContext) {
         path.exists() && state.cancels.load(Ordering::SeqCst) == 1
     });
     assert_eq!(csv_ids(&path), ids(1..=1_500));
+    run_sql(cx, handle, &view, "fake rows 2");
+    assert_eq!(query_state(cx, &view), QueryState::Done { rows: 2 });
 }
 
 /// 다 받은 결과는 문장의 나머지를 기다리는 동안 내보내도 다 내보낸 것이다.
@@ -329,6 +343,33 @@ fn results_over_tab_limit_are_counted(cx: &mut TestAppContext) {
         )),
         "{status}"
     );
+}
+
+/// 탭 상한을 넘어 앞 결과를 버리고 새 결과를 보일 때, 앞 결과에서 고른 셀이 새 결과에 남지 않는다.
+#[gpui_kit::test]
+fn selection_does_not_move_to_replacing_result(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    let filled = vec!["rows 5"; 20].join(" | ");
+    run_until_waiting(
+        cx,
+        handle,
+        &view,
+        &format!("fake results {filled} | wait | rows 9"),
+    );
+    select_shown(cx, handle, &view, |table, cx| {
+        table.set_selected_cell(3, 1, cx);
+    });
+
+    state.release.notify_one();
+    settle(cx, |cx| {
+        query_state(cx, &view) == QueryState::Done { rows: 9 }
+    });
+
+    let selection = cx.update(|cx| {
+        let table = view.read(cx).results(cx).read(cx).shown_table().clone();
+        table.read(cx).selection()
+    });
+    assert_eq!(selection, TableSelection::None);
 }
 
 /// 기록에는 문장 하나로 남고 행 수는 결과를 모두 더한 것이다.

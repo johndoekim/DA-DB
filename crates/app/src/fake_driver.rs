@@ -9,7 +9,7 @@
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
-//! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
+//! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `endless`(앞 결과를 그 연결이 취소될 때까지 쉬지 않고 되풀이한다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
 //! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
 //! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
@@ -1477,6 +1477,19 @@ impl ResultStream for ManyResults {
                     self.parts.clear();
                     return Err(QueryError::Cancelled);
                 }
+            } else if part == "endless" {
+                let cancelled = tokio::select! {
+                    biased;
+                    () = self.current.conn.wake.notified() => true,
+                    () = std::future::ready(()) => false,
+                };
+                if cancelled {
+                    self.parts.clear();
+                    return Err(QueryError::Cancelled);
+                }
+                self.current.next = 0;
+                self.current.end_read = false;
+                return Ok(true);
             } else if part == "error" {
                 self.parts.clear();
                 return Err(QueryError::Server(server_error(

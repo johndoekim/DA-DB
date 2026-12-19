@@ -4,13 +4,16 @@
 실제 앱에서 쿼리 취소를 잰다: 취소 → 다음 프레임에 UI가 취소 상태인지, 서버에서 쿼리가 1초 안에 멈추는지, 연결이 유지되는지.
 
 .DESCRIPTION
-release 앱을 취소 측정 모드(DADB_CANCEL_PROBE)와 측정 모드 연결로 띄운다. 앱은 연결해 SELECT pg_sleep(60)을 실행하고,
+release 앱을 취소 측정 모드(DADB_CANCEL_PROBE)와 측정 모드 연결로 띄운다. 앱은 연결해 60초 걸리는 문장을 실행하고,
 실행 중이 된 지 1초 뒤 취소 버튼과 같은 처리를 부른 다음, 그 시각과 바로 다음 프레임의 시각·상태 줄, "취소됨"이 된 시각을
 결과 파일에 쓴다(Unix 밀리초).
 
-그동안 이 스크립트는 컨테이너 안의 psql로 앱 연결(application_name='DA-DB')의 pid와 state를 20ms마다 읽는다(\watch).
-앱은 에디터 연결과 스키마 트리 연결 둘을 맺으므로(#24), pg_sleep을 실행한 백엔드(query에 pg_sleep이 든 것)만 본다.
-취소 뒤에도 그 백엔드의 마지막 쿼리 글자는 남아 같은 pid를 계속 본다.
+그동안 이 스크립트는 컨테이너 안의 클라이언트로 앱 연결의 번호와 상태를 20ms마다 읽는다.
+- PostgreSQL(기본): SELECT pg_sleep(60)을 실행하고 psql로 본다(\watch). 앱은 에디터 연결과 스키마 트리 연결 둘을
+  맺으므로(#24), application_name이 'DA-DB'이고 query에 pg_sleep이 든 백엔드만 본다. 취소 뒤에도 그 백엔드의 마지막
+  쿼리 글자는 남아 같은 pid를 계속 본다.
+- SQL Server(-Driver sqlserver): WAITFOR DELAY '00:01:00'을 실행하고 sqlcmd로 본다. 실행 중인 요청이 있으면 active,
+  없으면 idle이다. 트리 연결은 앱 이름이 달라('DA-DB tree') 보지 않는다.
 줄을 받은 순간의 시각을 붙여, 취소 뒤 처음으로 active가 아닌 줄이 온 시각을 서버가 멈춘 시각으로 본다. 확인 간격(20ms)과
 docker exec 전달 지연만큼 늦게 잡히므로 실제보다 길게 나온다.
 
@@ -30,10 +33,14 @@ TLS 연결의 취소는 TLS를 켠 테스트 컨테이너에 -Tls require로 붙
 .PARAMETER Exe
 실행 파일. 직접 준 상대 경로는 지금 폴더를, 기본값은 저장소 루트를 기준으로 푼다.
 
+.PARAMETER Driver
+드라이버 id. postgres(기본)나 sqlserver.
+
 .EXAMPLE
 cargo build --release -p dadb-app
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55433/postgres -Password <테스트 비밀번호> -Container dadb-measure-tls -Tls require
+pwsh scripts/check_cancel.ps1 -Driver sqlserver -Connect sa@localhost:51433/master -Password <테스트 비밀번호> -Container <컨테이너>
 #>
 param(
   [string]$Exe = 'target/release/dadb-app.exe',
@@ -41,6 +48,7 @@ param(
   [Parameter(Mandatory)] [ValidatePattern('^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect,
   [string]$Password = '',
   [Parameter(Mandatory)] [string]$Container,
+  [ValidateSet('postgres', 'sqlserver')] [string]$Driver = 'postgres',
   [ValidateRange(10, 600)] [int]$TimeoutSeconds = 90,
   # 측정 모드 연결의 TLS 모드(DADB_PROBE_TLS).
   [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable'
@@ -77,16 +85,50 @@ public static class StampedLines {
 }
 '@
 
+# 취소할 문장, 컨테이너 안에서 돌릴 클라이언트, 그 클라이언트에 넣을 글. 클라이언트는 20ms마다 최대 60초 동안
+# '번호|상태' 줄을 쓰고, 앱이 끝나면 이 스크립트가 끝낸다.
+$probe = switch ($Driver) {
+  'postgres' {
+    @{
+      Sql = 'SELECT pg_sleep(60)'
+      Client = 'psql', '-U', $user, '-d', $db, '-At', '-q'
+      Watch = "SELECT pid, coalesce(state, '') FROM pg_stat_activity WHERE application_name = 'DA-DB' AND query LIKE '%pg_sleep%' \watch i=0.02 c=3000"
+    }
+  }
+  'sqlserver' {
+    @{
+      Sql = "WAITFOR DELAY '00:01:00'"
+      # 비밀번호는 컨테이너가 시작할 때 받은 것을 안에서 쓴다.
+      Client = 'sh', '-c', 'SQLCMDPASSWORD=$MSSQL_SA_PASSWORD exec /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1'
+      # RAISERROR … WITH NOWAIT라야 줄마다 바로 나온다.
+      Watch = @'
+SET NOCOUNT ON
+DECLARE @line nvarchar(99), @n int = 0
+WHILE @n < 3000
+BEGIN
+  SET @line = NULL
+  SELECT @line = CONCAT(s.session_id, '|', IIF(r.session_id IS NULL, 'idle', 'active'))
+  FROM sys.dm_exec_sessions AS s LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
+  WHERE s.program_name = 'DA-DB'
+  IF @line IS NOT NULL RAISERROR('%s', 0, 1, @line) WITH NOWAIT
+  WAITFOR DELAY '00:00:00.020'
+  SET @n += 1
+END
+GO
+'@
+    }
+  }
+}
+
 function Start-Watcher {
   $psi = [Diagnostics.ProcessStartInfo]::new('docker')
-  foreach ($arg in 'exec', '-i', $Container, 'psql', '-U', $user, '-d', $db, '-At', '-q') { $psi.ArgumentList.Add($arg) }
+  foreach ($arg in @('exec', '-i', $Container) + $probe.Client) { $psi.ArgumentList.Add($arg) }
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true
   $psi.RedirectStandardOutput = $true
   $proc = [Diagnostics.Process]::Start($psi)
   $queue = [StampedLines]::Start($proc.StandardOutput)
-  # 20ms마다 최대 3000번(60초) 읽는다. 앱이 끝나면 프로세스를 끝낸다.
-  $proc.StandardInput.WriteLine("SELECT pid, coalesce(state, '') FROM pg_stat_activity WHERE application_name = 'DA-DB' AND query LIKE '%pg_sleep%' \watch i=0.02 c=3000")
+  $proc.StandardInput.WriteLine(($probe.Watch -replace "`r", ''))
   $proc.StandardInput.Flush()
   [pscustomobject]@{ Process = $proc; Queue = $queue }
 }
@@ -98,6 +140,8 @@ function Measure-Once([int]$index) {
   $psi.UseShellExecute = $false
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE') { $psi.Environment.Remove($name) | Out-Null }
   $psi.Environment['DADB_CANCEL_PROBE'] = $resultFile
+  $psi.Environment['DADB_CANCEL_PROBE_SQL'] = $probe.Sql
+  $psi.Environment['DADB_PROBE_DRIVER'] = $Driver
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
   $psi.Environment['DADB_PROBE_TLS'] = $Tls

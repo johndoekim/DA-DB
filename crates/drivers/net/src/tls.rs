@@ -157,10 +157,15 @@ fn pem_error_text(err: &pem::Error) -> String {
 
 /// 인증서를 검증하지 않는 검증기("가능하면", "필수").
 ///
-/// 핸드셰이크 서명도 보지 않는다. 아무 인증서나 받으므로 가로채는 쪽은 자기 인증서로 서명하면 되고, 서명을 보아도 더 막는 것이
-/// 없다. 보려면 인증서를 해석해야 하는데 SQL Server가 스스로 만드는 인증서는 X.509 v1이라 `webpki`가 읽지 못한다(#76).
+/// 핸드셰이크 서명은 확인한다. 그래야 남의 인증서를 내미는 서버를 거른다(PostgreSQL의 채널 바인딩이 인증서에 기댄다). 다만
+/// 인증서를 해석하지 못하면 확인하지 않는다. SQL Server가 스스로 만드는 인증서는 X.509 v1이라 `webpki`가 읽지 못한다(#76).
 #[derive(Debug)]
 struct NoVerification(Arc<CryptoProvider>);
+
+/// 서명을 확인할 수 있는 인증서인지.
+fn is_readable(cert: &CertificateDer<'_>) -> bool {
+    ParsedCertificate::try_from(cert).is_ok()
+}
 
 impl ServerCertVerifier for NoVerification {
     fn verify_server_cert(
@@ -176,20 +181,36 @@ impl ServerCertVerifier for NoVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        if !is_readable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        if !is_readable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -262,9 +283,18 @@ impl ServerCertVerifier for CaChainOnly {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use dadb_core::{TlsFailure, TlsMode};
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+    use rustls::version::{TLS12, TLS13};
+    use rustls::{
+        CertificateError, ClientConnection, ServerConfig, ServerConnection,
+        SupportedProtocolVersion,
+    };
 
     use super::{certificate_failure, client_config, load_ca_roots};
 
@@ -417,6 +447,76 @@ mod tests {
         assert!(matches!(failure(E::Revoked), Some(TlsFailure::Revoked)));
         assert!(failure(E::BadSignature).is_none());
         assert!(certificate_failure(&rustls::Error::General("x".into()), "h").is_none());
+    }
+
+    /// 서버가 인증서 하나만 내민다. 열쇠가 인증서의 것인지 보지 않는다.
+    #[derive(Debug)]
+    struct Presents(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Presents {
+        fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// `certificate`를 내밀고 `key`로 서명하는 서버와 핸드셰이크한다.
+    fn handshake(
+        version: &'static SupportedProtocolVersion,
+        certificate: CertificateDer<'static>,
+        key: &KeyPair,
+    ) -> Result<(), rustls::Error> {
+        let provider = rustls::crypto::ring::default_provider();
+        let key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::try_from(key.serialize_der()).unwrap())
+            .unwrap();
+        let presented = Arc::new(CertifiedKey::new(vec![certificate], key));
+        let server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Presents(presented)));
+        let client_config = client_config(&TlsMode::Require).unwrap();
+        let name = ServerName::try_from("db.example.test").unwrap();
+        let mut client = ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+        while client.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            server.process_new_packets()?;
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            client.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// 인증서를 검증하지 않는 모드도 남의 인증서를 내미는 서버는 거른다. 해석하지 못하는 인증서(SQL Server의 X.509 v1)는
+    /// 서명을 확인할 수 없어 그대로 받는다.
+    #[test]
+    fn unverified_mode_still_checks_key_ownership() {
+        let own = KeyPair::generate().unwrap();
+        let other = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["db.example.test".to_owned()]).unwrap();
+        let certificate = params.self_signed(&own).unwrap().der().clone();
+        let unreadable = CertificateDer::from(vec![0x30, 0x00]);
+
+        for version in [&TLS12, &TLS13] {
+            handshake(version, certificate.clone(), &own).unwrap();
+            let stolen = handshake(version, certificate.clone(), &other);
+            assert!(
+                matches!(
+                    stolen,
+                    Err(rustls::Error::InvalidCertificate(
+                        CertificateError::BadSignature
+                    ))
+                ),
+                "{stolen:?}"
+            );
+            handshake(version, unreadable.clone(), &other).unwrap();
+        }
     }
 
     #[test]

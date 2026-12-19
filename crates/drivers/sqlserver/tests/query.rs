@@ -131,6 +131,7 @@ async fn affected_rows_are_added(conn: &mut dyn Connection) {
             None,
         ),
         ("EXEC dbo.touch", Some(3)),
+        ("EXEC dbo.touch; DELETE dbo.counted WHERE a = 5", Some(1)),
     ] {
         assert_eq!(command(conn, sql).await, expected, "{sql}");
     }
@@ -165,6 +166,14 @@ async fn errors_tell_where_and_why(conn: &mut dyn Connection) {
         detail.contains("dbo.fails") && detail.contains('3'),
         "{detail}"
     );
+
+    // 만들려는 프로시저의 문법 에러에는 그 이름이 붙지만 줄은 사용자의 글에 있다.
+    let err = failure(
+        conn,
+        "-- 앞\nCREATE PROCEDURE dbo.broken AS\nSELECT 1 FROM WHERE",
+    )
+    .await;
+    assert_eq!((err.native_code, err.position), (Some(156), Some(37)));
 
     // 함께 온 에러와 알림도 보인다.
     let err = failure(

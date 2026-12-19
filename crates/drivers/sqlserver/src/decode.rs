@@ -84,7 +84,7 @@ pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
             Encoding::Utf16 => utf16(bytes),
             Encoding::Bytes(charset) => charset.decode(bytes).into(),
         }),
-        Type::Xml => Value::Text(utf16(bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes))),
+        Type::Xml => Value::Text(utf16(bytes)),
         Type::Binary { .. } | Type::Udt { .. } => Value::Bytes(bytes.into()),
         Type::Variant => variant(bytes)?,
     })
@@ -146,7 +146,7 @@ fn decimal_text(negative: bool, magnitude: u128, scale: u8) -> Value {
     let scale = usize::from(scale);
     let digits = format!("{magnitude:0width$}", width = scale + 1);
     let (whole, fraction) = digits.split_at(digits.len() - scale);
-    let sign = if negative && magnitude != 0 { "-" } else { "" };
+    let sign = if negative { "-" } else { "" };
     let point = if scale == 0 { "" } else { "." };
     Value::Decimal(format!("{sign}{whole}{point}{fraction}").into())
 }

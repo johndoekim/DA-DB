@@ -22,6 +22,7 @@ fn drivers() -> Vec<(&'static str, TargetForm)> {
         ("postgres", network(5432)),
         ("mysql", network(3306)),
         ("sqlite", TargetForm::File),
+        ("sqlserver", network(1433)),
     ]
 }
 
@@ -150,7 +151,7 @@ fn maps_supported_drivers() {
 fn table_ids_are_listed() {
     assert_eq!(
         dbeaver_driver_ids().collect::<Vec<_>>(),
-        ["postgres", "mysql", "sqlite"]
+        ["postgres", "mysql", "sqlite", "sqlserver"]
     );
 }
 
@@ -159,7 +160,7 @@ fn unsupported_and_missing_drivers_are_blocked() {
     let text = source(&[
         (
             "a",
-            r#"{"provider": "sqlserver", "driver": "microsoft", "name": "MS", "configuration": {"host": "h"}}"#,
+            r#"{"provider": "oracle", "driver": "oracle_thin", "name": "Ora", "configuration": {"host": "h"}}"#,
         ),
         (
             "b",
@@ -170,18 +171,23 @@ fn unsupported_and_missing_drivers_are_blocked() {
             r#"{"provider": "postgresql", "driver": "postgres-greenplum-jdbc", "name": "GP", "configuration": {"host": "h"}}"#,
         ),
         ("d", r#"{"name": "빈 것"}"#),
+        (
+            "e",
+            r#"{"provider": "sqlserver", "driver": "azure", "name": "Az", "configuration": {"host": "h"}}"#,
+        ),
     ]);
     let plan = plan(&text, None);
 
-    assert_eq!(blocked(&plan, "MS"), "지원하지 않는 DB(SQL Server)");
-    assert_eq!(item(&plan, "MS").db, "SQL Server");
+    assert_eq!(blocked(&plan, "Ora"), "지원하지 않는 DB(Oracle)");
+    assert_eq!(item(&plan, "Ora").db, "Oracle");
+    assert_eq!(blocked(&plan, "Az"), "지원하지 않는 DB(Azure SQL)");
     assert_eq!(blocked(&plan, "Maria"), "지원하지 않는 DB(MariaDB)");
     assert_eq!(
         blocked(&plan, "GP"),
         "지원하지 않는 DB(postgresql/postgres-greenplum-jdbc)"
     );
     assert!(blocked(&plan, "빈 것").contains("DB 종류"));
-    assert!(item(&plan, "MS").profile.is_none());
+    assert!(item(&plan, "Ora").profile.is_none());
 
     let only_sqlite = plan_import(
         test_workspace(&source(&[("a", &pg("회계", ""))]), None),
@@ -231,6 +237,108 @@ fn url_configuration_is_read() {
     let my = profile(&plan, "My").network().unwrap();
     assert_eq!((my.host.as_str(), my.port), ("my.local", 3306));
     assert_eq!(blocked(&plan, "Bad"), "JDBC URL을 읽지 못했다");
+}
+
+/// SQL Server: 지금 이름과 옛 이름의 드라이버, 세미콜론으로 잇는 URL, 인스턴스 이름, 인증 방식, 인증서 신뢰.
+#[test]
+fn sqlserver_connections_are_read() {
+    let ms = |name: &str, driver: &str, config: &str| {
+        format!(
+            r#"{{"provider": "{}", "driver": "{driver}", "name": "{name}", "configuration": {{{config}}}}}"#,
+            if driver.starts_with("mssql") {
+                "mssql"
+            } else {
+                "sqlserver"
+            }
+        )
+    };
+    let url = |url: &str| format!(r#""configurationType": "URL", "url": "{url}""#);
+    let ssl = r#""host": "h", "handlers": {"mssql_ssl": {"enabled": true, "properties": {}}}"#;
+    let plan = plan(
+        &source(&[
+            (
+                "a",
+                &ms(
+                    "new",
+                    "microsoft",
+                    r#""host": "h", "database": "shop", "auth-model": "sqlserver_database""#,
+                ),
+            ),
+            (
+                "b",
+                &ms(
+                    "old",
+                    "mssql_jdbc_ms_new",
+                    &url("jdbc:sqlserver://h:1444;encrypt=false;DatabaseName=erp;x=1"),
+                ),
+            ),
+            (
+                "c",
+                &ms(
+                    "jtds",
+                    "jtds",
+                    &url("jdbc:jtds:sqlserver://h:1445/crm;ssl=request"),
+                ),
+            ),
+            (
+                "d",
+                &ms(
+                    "instance",
+                    "microsoft",
+                    r#""host": "h\\sales", "port": "1500""#,
+                ),
+            ),
+            ("e", &ms("browser", "microsoft", r#""host": "h\\sales""#)),
+            (
+                "f",
+                &ms(
+                    "windows",
+                    "microsoft",
+                    r#""host": "h", "auth-model": "sqlserver_windows""#,
+                ),
+            ),
+            ("g", &ms("verified", "microsoft", ssl)),
+            (
+                "h",
+                &ms(
+                    "trusting",
+                    "microsoft",
+                    &format!(
+                        r#"{ssl}, "provider-properties": {{"sslTrustServerCertificate": "true"}}"#
+                    ),
+                ),
+            ),
+        ]),
+        None,
+    );
+
+    for (name, host, port, database) in [
+        ("new", "h", 1433, "shop"),
+        ("old", "h", 1444, "erp"),
+        ("jtds", "h", 1445, "crm"),
+        ("instance", "h", 1500, ""),
+    ] {
+        let profile = profile(&plan, name);
+        assert_eq!(profile.driver, "sqlserver");
+        let network = profile.network().unwrap();
+        assert_eq!(
+            (&*network.host, network.port, &*network.database),
+            (host, port, database),
+            "{name}"
+        );
+        assert_eq!(network.tls, TlsMode::Prefer, "{name}");
+        assert_eq!(item(&plan, name).db, "SQL Server");
+    }
+    assert_eq!(
+        blocked(&plan, "browser"),
+        "명명된 인스턴스(sales)는 포트가 없으면 옮기지 못한다"
+    );
+    let notes = |name: &str| item(&plan, name).notes.join("\n");
+    assert!(!notes("new").contains("인증 방식"), "{}", notes("new"));
+    assert!(notes("windows").contains("인증 방식(sqlserver_windows)"));
+    let tls = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
+    assert_eq!(tls("verified"), TlsMode::VerifyFull { ca_file: None });
+    assert_eq!(tls("trusting"), TlsMode::Require);
 }
 
 #[test]
@@ -736,7 +844,7 @@ fn same_names_in_workspace_are_noted() {
             ("c", &pg("solo", "")),
             (
                 "d",
-                r#"{"provider": "sqlserver", "driver": "microsoft", "name": "solo"}"#,
+                r#"{"provider": "oracle", "driver": "oracle_thin", "name": "solo"}"#,
             ),
         ]),
         None,

@@ -13,7 +13,7 @@ use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
     Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    TransactionStatus, TransactionWatch, Transport, Value,
+    SqlDialect, TransactionStatus, TransactionWatch, Transport, Value, is_commit,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -497,9 +497,15 @@ impl Connection for SqlServerConnection {
                 state: StreamState::Rows,
             })));
         }
+        // `BEGIN TRAN`을 겹쳐 썼으면 `COMMIT`은 안쪽 하나만 닫는다.
+        let left_open = self.transaction_id != 0 && is_commit(sql, SqlDialect::SqlServer);
         Ok(Execution::Command {
             rows_affected: self.counts.total(),
-            outcome: CommandOutcome::Done,
+            outcome: if left_open {
+                CommandOutcome::CommitLeftOpen
+            } else {
+                CommandOutcome::Done
+            },
         })
     }
 

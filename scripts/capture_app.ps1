@@ -69,6 +69,8 @@ param(
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
   [ValidateSet('disable', 'prefer', 'require', 'verify-full')] [string]$Tls = 'disable',
+  # 측정 모드 연결의 드라이버 id(DADB_PROBE_DRIVER, 예: sqlserver). 비우면 PostgreSQL이다.
+  [ValidatePattern('^[a-z]*$')] [string]$Driver = '',
   # 설정 폴더에 미리 넣을 파일이 든 폴더. 상대 경로는 지금 폴더를 기준으로 푼다.
   [string]$Seed = '',
   [ValidateSet('os', 'light', 'dark')] [string]$Theme = 'os',
@@ -340,7 +342,7 @@ function Save-Elements([string]$path) {
 # ---- 앱 띄우기(check_ime.ps1과 같다)
 $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
 $psi.UseShellExecute = $false
-foreach ($var in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD', 'DADB_PROBE_TLS', 'DADB_PROBE_THEME') {
+foreach ($var in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD', 'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER', 'DADB_PROBE_THEME') {
   $psi.Environment.Remove($var) | Out-Null
 }
 if ($Theme -ne 'os') { $psi.Environment['DADB_PROBE_THEME'] = $Theme }
@@ -348,6 +350,7 @@ if ($Connect) {
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
   $psi.Environment['DADB_PROBE_TLS'] = $Tls
+  if ($Driver) { $psi.Environment['DADB_PROBE_DRIVER'] = $Driver }
 }
 $configDir = Join-Path $outDir 'config'
 New-Item -ItemType Directory -Force $configDir | Out-Null

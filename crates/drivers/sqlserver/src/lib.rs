@@ -39,6 +39,9 @@ use crate::handshake::establish;
 /// 연결 시간 제한. 다른 드라이버와 같다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const NAMED_INSTANCE: &str =
+    "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 그 인스턴스의 포트를 적어 주세요";
+
 /// SQL Server 드라이버.
 pub struct SqlServerDriver;
 
@@ -77,6 +80,10 @@ impl Driver for SqlServerDriver {
         let Target::Network(target) = &config.target else {
             return Err(ConnectError::UnsupportedTarget);
         };
+        // SSMS처럼 적은 이름이다. 그대로 두면 "호스트를 찾지 못한다"만 보여 까닭을 알 수 없다.
+        if target.host.contains('\\') {
+            return Err(unreachable(NAMED_INSTANCE));
+        }
         let connected = async {
             let established = establish(target, config.purpose.application_name()).await?;
             let mut conn = SqlServerConnection::new(established, config.access);

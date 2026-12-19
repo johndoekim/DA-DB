@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/child_session.md
-last_verified: 2026-12-12
+last_verified: 2026-12-19
 ---
 
 # 자식 세션에서 UI 확인 돌리기
@@ -142,6 +142,7 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
   - `scripts/fixtures/value_seed`: 빈 SQLite 연결(`값 확인`)과 값 패널 확인용 SQL 둘(#66). 첫 문장은 40행에 JSON 글자·바이트·NULL·빈 문자열, 둘째 문장은 8번째 행에 큰 값(약 3.6 MB 한 줄 글자, 70,000바이트)이다. `'값 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|쿼리 결과|key:left|key:f7'`로 첫 문장을 실행하고 표 가운데 셀(8번째 행)의 왼쪽 셀을 골라 값 패널을 연다. 둘째 문장은 `key:ctrl+end`로 실행한다. `key:shift+f7`은 `행` 탭이다
   - `scripts/fixtures/files_seed`: 파일 탭 셋과 최근 목록(#81). 탭 1 `korean.sql`은 CP949 파일(에디터 위 줄의 `CP949`), 탭 2 `shared.sql`은 고친 내용이 있는 탭, 탭 3 `other.sql`은 깨끗한 탭이다. `-Invoke '최근'`으로 최근 메뉴를, `'shared.sql ●|append:files\shared.sql|other.sql|shared.sql ●'`로 다른 프로그램의 변경 알림과 `다시 읽기`를 본다
   - `scripts/fixtures/extras_seed`: 연결 없이 작업 공간 탭 둘(#82). `-Connect`(PostgreSQL)와 함께 쓴다. 탭 1의 첫 문장은 2,500행 조회라 첫 묶음 뒤에 행이 남는다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000|Sort by id|wait:800|서버에서 정렬'`로 받은 행 정렬 뒤 서버 정렬을, `'…|wait:2000|사용자 2|sclick:user4@example.com|key:shift+down|key:ctrl+c|wait:800|clipboard'`로 범위 복사를, `'…|Sort by id|wait:800|고정|wait:800|SQL 에디터|key:ctrl+end|key:ctrl+enter'`로 고정 탭과 끝 문장의 `COPY … csv, HEADER` 결과를 본다. 탭 2는 10만 행 `COPY`, 행마다 10 ms 자는 `COPY`(1.5초 뒤 `취소`), `SELECT 1`(취소 뒤 연결 확인)이다
+  - `scripts/fixtures/results_seed`: 연결 없이 작업 공간 SQL 하나(#76). SQL Server에 `-Driver sqlserver -Connect`로 붙어 쓴다. 첫 문장은 변수가 묶는 한 문장이 결과 셋을 낸다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000'`로 탭 `1-1`~`1-3`을, `'SQL 에디터|key:ctrl+end|key:ctrl+enter|wait:2000'`로 첫 결과 뒤에 문장의 나머지를 기다리는 상태 줄을 본다
   - `scripts/fixtures/filter_seed`: 연결 없이 작업 공간 SQL 하나(#67). PostgreSQL에 수·글자·NULL·`timetz` 열 200행을 만든다. `-Connect`와 함께 `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|rclick:쿼리 결과|이 값 빼고'`로 셀 메뉴에서 거르고 거르기 줄과 칩을 본다
   - `scripts/fixtures/export_seed`: 연결 없이 작업 공간 탭 둘(#83). `-Connect`(PostgreSQL)와 함께 쓴다. 탭 2(`새 SQL 2`)는 `export_src`(한글, 큰따옴표·쉼표·줄바꿈이 든 글자, 수, `timestamptz`, 참거짓, 10행마다 NULL, 바이트열이 든 10만 행)를 만드는 문장이라 먼저 한 번 실행한다. 탭 1의 첫 문장은 그 테이블 조회, 끝 문장은 행마다 0.5 ms 자는 10만 행 조회(취소 확인)다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000|내보내기|저장 위치 고르기…|save:C:\out\rows.csv|until:내보냈다'`로 내보내기 창을 거쳐 저장한다. 형식과 범위는 상자를 눌러 연 뒤 `key:down`·`key:enter`로 고른다(펼친 목록의 항목은 UI Automation에 보이지 않는다)
   - `scripts/fixtures/tree_seed`: 같은 SQLite 파일(`tree.db`, `tree.sql`로 만들었다)에 연결 둘과 탭 둘(#68). `트리 운영`은 읽기 전용·운영 태그, `트리 쓰기`는 쓸 수 있다. DB에는 제약·인덱스(식 인덱스 포함)·트리거(한글 이름 포함)가 든 테이블, `WITHOUT ROWID` 테이블, `INSTEAD OF` 트리거가 든 뷰가 있다. `'트리 운영|연결|wait:1500|orders|key:right|wait:800|인덱스|key:right'`로 폴더를 펼친다. 탭 2(`새 SQL 2`)의 `CREATE TABLE refunds …`를 `트리 쓰기`로 실행한 뒤 `트리 운영`의 `main`을 새로고침하면 새 테이블이 보인다(`'트리 운영|연결|wait:1500|새 SQL 2|트리 쓰기|연결|wait:1500|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|rclick:main|새로고침'`)

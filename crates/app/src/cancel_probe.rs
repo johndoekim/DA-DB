@@ -1,6 +1,6 @@
 //! 쿼리 취소 측정(`DADB_CANCEL_PROBE`). 측정 스크립트가 결과 파일 경로를 넣는다.
 //!
-//! 측정 모드 연결(`DADB_PROBE_CONNECT`)로 연결해 `SELECT pg_sleep(60)`을 실행하고, 실행 중이 된 지
+//! 측정 모드 연결(`DADB_PROBE_CONNECT`)로 연결해 오래 걸리는 문장([`CancelProbe::sql`])을 실행하고, 실행 중이 된 지
 //! 1초 뒤 취소 버튼과 같은 처리를 부른다. 그 시각, 바로 다음 프레임의 시각과 상태 줄, "취소됨"이 된
 //! 시각을 결과 파일에 쓴다. 서버 쪽(그 연결이 `active`에서 벗어난 시각)은 스크립트가 관찰한다.
 //! 시각은 모두 Unix 밀리초라 스크립트의 시각과 바로 비교한다.
@@ -16,8 +16,24 @@ use crate::result_panel::ResultPanel;
 
 /// 결과 파일 경로를 담는 환경변수 이름.
 pub const CANCEL_PROBE_ENV: &str = "DADB_CANCEL_PROBE";
-/// 취소할 쿼리. 서버에서 60초 동안 실행 중으로 남는다.
-pub const CANCEL_PROBE_SQL: &str = "SELECT pg_sleep(60)";
+/// 취소할 문장을 담는 환경변수 이름. 측정 모드 연결의 드라이버에 맞는 문장을 측정 스크립트가 정한다.
+pub const CANCEL_PROBE_SQL_ENV: &str = "DADB_CANCEL_PROBE_SQL";
+/// 문장을 주지 않았을 때의 것(PostgreSQL). 서버에서 60초 동안 실행 중으로 남는다.
+const DEFAULT_SQL: &str = "SELECT pg_sleep(60)";
+
+/// 측정 설정.
+pub struct CancelProbe {
+    /// 결과 파일.
+    pub path: PathBuf,
+    /// 취소할 문장.
+    pub sql: String,
+}
+
+/// 취소할 문장을 읽는다.
+pub fn cancel_sql(text: Option<String>) -> String {
+    text.filter(|sql| !sql.is_empty())
+        .unwrap_or_else(|| DEFAULT_SQL.to_owned())
+}
 
 /// 실행 중이 된 뒤 취소하기까지 기다리는 시간. 서버가 실제로 쿼리를 돌리는 중에 취소하려는 것이다.
 const WAIT_BEFORE_CANCEL: Duration = Duration::from_secs(1);
@@ -129,7 +145,17 @@ impl Runner {
 
 #[cfg(test)]
 mod tests {
-    use super::format_line;
+    use super::{cancel_sql, format_line};
+
+    #[test]
+    fn cancel_sql_defaults_to_postgres() {
+        assert_eq!(cancel_sql(None), "SELECT pg_sleep(60)");
+        assert_eq!(cancel_sql(Some(String::new())), "SELECT pg_sleep(60)");
+        assert_eq!(
+            cancel_sql(Some("WAITFOR DELAY '1'".into())),
+            "WAITFOR DELAY '1'"
+        );
+    }
 
     #[test]
     fn cancel_probe_lines_have_names_and_times() {

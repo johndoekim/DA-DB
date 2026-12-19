@@ -4,10 +4,14 @@
 //! - 식별자: `[…]`(겹친 `]]`는 `]` 하나), `"…"`(`QUOTED_IDENTIFIER`가 켜진 서버 기본값. 드라이버가 켠다).
 //!   따옴표 없는 이름에는 `#`(임시 테이블), `@`, `$`가 들 수 있다. 변수(`@x`, `@@ROWCOUNT`)는 단어가 아니다.
 //! - 주석: `--`부터 줄 끝까지, `/* … */`(중첩된다).
+//! - 공백: ASCII 제어 문자와 유니코드 공백([`space_len`]). 웹에서 붙여 넣은 글에 U+00A0이 흔하고, 놓치면 뒤의 예약어가
+//!   앞 글자에 붙어 판별을 빠져나간다.
+//! - 숫자는 글자 바로 앞에서 끝난다. 서버는 `1DELETE`를 `1`과 `DELETE`로 읽는다. 통화 기호(`$`, `£`, `₩`…)는 숫자 없이도
+//!   돈 리터럴이라 그 자체로 토큰이다.
 //! - 배치 구분 `GO [숫자]`: 줄 하나를 차지할 때만 [`TokenKind::Separator`]다. 서버는 이 줄을 모르고 클라이언트가
 //!   나눈다. 문자열과 주석 안의 `GO` 줄은 글자일 뿐이다.
 
-use super::{Lexed, Token, TokenKind, is_word_start};
+use super::{Lexed, Token, TokenKind};
 
 /// `GO 숫자`의 상한. 넘으면 구분으로 보지 않아 서버가 문법 에러를 낸다. 잘못 친 수로 배치를 끝없이 되풀이하지 않는다.
 pub(crate) const MAX_REPEAT: usize = 10_000;
@@ -45,15 +49,12 @@ impl SqlServerLexer<'_> {
         let mut open_comment = false;
         while let Some(&byte) = self.sql.get(self.pos) {
             let start = self.pos;
+            let space = space_len(&self.sql[start..]);
+            if space > 0 {
+                self.pos += space;
+                continue;
+            }
             let kind = match byte {
-                b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
-                    self.pos += 1;
-                    continue;
-                }
-                _ if self.sql[start..].starts_with(BOM) => {
-                    self.pos += BOM.len();
-                    continue;
-                }
                 b'-' if self.peek(1) == Some(b'-') => {
                     self.skip_while(|b| b != b'\n' && b != b'\r');
                     comments.push(start..self.pos);
@@ -82,15 +83,22 @@ impl SqlServerLexer<'_> {
                 b';' => self.single(TokenKind::Semicolon),
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
-                // 변수와 `$action`·`$partition`·`$1.5`(돈 리터럴).
+                // `$1.5`(돈 리터럴). 기호만 떼고 숫자는 다음 토큰이다.
+                b'$' if !self.peek(1).is_some_and(|b| b.is_ascii_alphabetic()) => {
+                    self.single(TokenKind::Other)
+                }
+                // 변수와 `$action`·`$partition`.
                 b'@' | b'$' => {
                     self.pos += 1;
-                    self.skip_while(is_name_continue);
+                    self.skip_name();
                     TokenKind::Other
                 }
-                byte if is_word_start(byte) || byte == b'#' => {
-                    self.pos += 1;
-                    self.skip_while(is_name_continue);
+                b'0'..=b'9' => {
+                    self.number();
+                    TokenKind::Other
+                }
+                byte if self.word_starts(byte) => {
+                    self.skip_name();
                     match self.separator_end(start) {
                         Some(end) => {
                             self.pos = end;
@@ -99,11 +107,10 @@ impl SqlServerLexer<'_> {
                         None => TokenKind::Word,
                     }
                 }
-                byte if byte.is_ascii_digit() => {
-                    self.skip_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                _ => {
+                    self.pos += char_len(byte);
                     TokenKind::Other
                 }
-                _ => self.single(TokenKind::Other),
             };
             tokens.push(Token {
                 kind,
@@ -129,6 +136,54 @@ impl SqlServerLexer<'_> {
     fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
         while self.sql.get(self.pos).is_some_and(|&b| keep(b)) {
             self.pos += 1;
+        }
+    }
+
+    /// 이름의 나머지. 유니코드 공백 앞에서 멈춘다.
+    fn skip_name(&mut self) {
+        while let Some(&byte) = self.sql.get(self.pos) {
+            let more = if byte.is_ascii() {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#' | b'@')
+            } else {
+                space_len(&self.sql[self.pos..]) == 0
+            };
+            if !more {
+                return;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// 이름이 시작하는 자리인지. ASCII가 아니면 글자(통화 기호나 문장 부호가 아닌 것)여야 한다.
+    fn word_starts(&self, byte: u8) -> bool {
+        if byte.is_ascii() {
+            return byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'#');
+        }
+        self.sql[self.pos..]
+            .get(..char_len(byte))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.chars().next())
+            .is_some_and(char::is_alphabetic)
+    }
+
+    /// `12`, `1.5`, `1.`, `1e-3`, `0xFF`. 서버는 `e`와 `0x` 뒤에 숫자가 없어도 숫자로 읽는다.
+    fn number(&mut self) {
+        if self.sql[self.pos] == b'0' && matches!(self.peek(1), Some(b'x' | b'X')) {
+            self.pos += 2;
+            self.skip_while(|b| b.is_ascii_hexdigit());
+            return;
+        }
+        self.skip_while(|b| b.is_ascii_digit());
+        if self.peek(0) == Some(b'.') {
+            self.pos += 1;
+            self.skip_while(|b| b.is_ascii_digit());
+        }
+        if matches!(self.peek(0), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(0), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            self.skip_while(|b| b.is_ascii_digit());
         }
     }
 
@@ -221,8 +276,34 @@ fn is_blank(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t')
 }
 
-fn is_name_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#' | b'@') || byte >= 0x80
+/// `first`로 시작하는 UTF-8 글자의 바이트 수.
+fn char_len(first: u8) -> usize {
+    match first {
+        0xF0.. => 4,
+        0xE0.. => 3,
+        0xC0.. => 2,
+        _ => 1,
+    }
+}
+
+/// 서버가 공백으로 읽는 글자로 시작하면 그 바이트 수, 아니면 0. 서버에 글자를 하나씩 보내 확인한 목록이다(드라이버 테스트
+/// `separators_match_the_server`가 버전마다 견준다). 파일 앞의 BOM도 공백으로 본다.
+fn space_len(rest: &[u8]) -> usize {
+    match rest {
+        [0x00..=0x20, ..] => 1,
+        // U+0085, U+00A0
+        [0xC2, 0x85 | 0xA0, ..] => 2,
+        // U+1680
+        [0xE1, 0x9A, 0x80, ..]
+        // U+2000~U+200B, U+2028, U+2029, U+202F
+        | [0xE2, 0x80, 0x80..=0x8B | 0xA8 | 0xA9 | 0xAF, ..]
+        // U+205F
+        | [0xE2, 0x81, 0x9F, ..]
+        // U+3000
+        | [0xE3, 0x80, 0x80, ..] => 3,
+        _ if rest.starts_with(BOM) => BOM.len(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -268,9 +349,8 @@ mod tests {
                 "##g",
                 "col$1",
                 "0xFF",
-                "$1",
-                ".",
-                "5"
+                "$",
+                "1.5"
             ]
         );
         let body = |index: usize| match &kinds(sql)[index].0 {
@@ -281,6 +361,29 @@ mod tests {
         assert_eq!(kinds("[a]")[0].0, TokenKind::QuotedIdent);
         assert_eq!(kinds("@select")[0].0, TokenKind::Other);
         assert_eq!(kinds("#t")[0].0, TokenKind::Word);
+    }
+
+    /// 서버가 나누는 자리에서 똑같이 나눈다. 붙은 채로 읽으면 뒤의 예약어가 판별을 빠져나간다.
+    #[test]
+    fn numbers_and_odd_spaces_end_before_words() {
+        for (sql, expected) in [
+            ("1DELETE", vec!["1", "DELETE"]),
+            ("1.DELETE", vec!["1.", "DELETE"]),
+            ("1.5e-3DELETE", vec!["1.5e-3", "DELETE"]),
+            ("1eDELETE", vec!["1e", "DELETE"]),
+            ("0xDELETE", vec!["0xDE", "LETE"]),
+            ("0x1ROLLBACK", vec!["0x1", "ROLLBACK"]),
+            ("$1DELETE", vec!["$", "1", "DELETE"]),
+            ("$action", vec!["$action"]),
+            ("£ROLLBACK", vec!["£", "ROLLBACK"]),
+            ("₩1DELETE", vec!["₩", "1", "DELETE"]),
+            ("a\u{a0}DELETE\u{3000}t", vec!["a", "DELETE", "t"]),
+            ("\u{200b}ROLLBACK\u{85}\u{1}x", vec!["ROLLBACK", "x"]),
+            ("@v\u{2003}ROLLBACK", vec!["@v", "ROLLBACK"]),
+            ("이름1 테이블", vec!["이름1", "테이블"]),
+        ] {
+            assert_eq!(texts(sql), expected, "{sql:?}");
+        }
     }
 
     #[test]

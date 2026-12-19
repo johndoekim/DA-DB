@@ -489,6 +489,11 @@ fn delimiter_changes_the_statement_end() {
         ["CREATE EVENT e DO BEGIN SELECT 1", "SELECT 2"]
     );
     assert_eq!(kinds("DELIMITER //\nDROP TABLE t//"), [RiskKind::Drop]);
+    // `$`는 단어에 드는 글자지만, 클라이언트는 단어 안에서도 구분 글자를 찾는다.
+    assert_eq!(
+        statements("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nSELECT 2$$"),
+        ["CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"]
+    );
 }
 
 #[test]

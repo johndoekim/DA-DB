@@ -5,7 +5,7 @@ use std::sync::Arc;
 use dadb_core::{ConnectError, NetworkTarget, TlsFailure, Transport};
 use dadb_driver_net::NetStream;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::cursor::ReadError;
 use crate::error::{Kind, Messages, tls_failure, unreachable};
 use crate::login::login;
-use crate::packet::{LOGIN_PACKET_SIZE, Message, Reader, Sender, frame};
+use crate::packet::{LOGIN_PACKET_SIZE, Message, PACKET_SIZES, Reader, Sender, frame};
 use crate::prelogin::{self, Encryption};
 use crate::stream::{PreloginIo, Stream};
 use crate::token::{EnvChange, Token, token};
@@ -121,7 +121,7 @@ async fn start_tls(
 }
 
 /// 로그인 응답을 끝까지 읽고 서버와 맞춘 패킷 크기를 돌려준다.
-async fn log_in(reader: &mut Reader<ReadHalf<Stream>>) -> Result<u16, ConnectError> {
+async fn log_in(reader: &mut Reader<impl AsyncRead + Unpin>) -> Result<u16, ConnectError> {
     let mut messages = Messages::default();
     let mut packet_size = LOGIN_PACKET_SIZE;
     let mut accepted = false;
@@ -137,7 +137,11 @@ async fn log_in(reader: &mut Reader<ReadHalf<Stream>>) -> Result<u16, ConnectErr
                     Token::LoginAck => accepted = true,
                     Token::Error(message) => messages.add(message, Kind::Error),
                     Token::Info(message) => messages.add(message, Kind::Info),
-                    Token::EnvChange(EnvChange::PacketSize(Some(size))) => packet_size = size,
+                    Token::EnvChange(EnvChange::PacketSize(size)) => {
+                        packet_size = size
+                            .filter(|size| PACKET_SIZES.contains(size))
+                            .ok_or_else(|| unreachable("서버가 정한 패킷 크기가 맞지 않는다"))?;
+                    }
                     Token::EnvChange(EnvChange::Routing { host, port }) => {
                         routed = Some(format!("{host}:{port}"));
                     }
@@ -169,4 +173,51 @@ async fn log_in(reader: &mut Reader<ReadHalf<Stream>>) -> Result<u16, ConnectErr
         return Err(unreachable("서버의 로그인 응답이 맞지 않는다"));
     }
     Ok(packet_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reader, log_in};
+    use crate::cursor::push_utf16;
+
+    /// 로그인을 받아들이며 패킷 크기를 `size`로 정하는 응답.
+    fn login_response(size: &str) -> Vec<u8> {
+        let mut change = vec![4, u8::try_from(size.len()).unwrap()];
+        push_utf16(&mut change, size);
+        change.push(0);
+        let mut body = vec![0xE3];
+        body.extend(u16::try_from(change.len()).unwrap().to_le_bytes());
+        body.extend(change);
+        // 버전 정보, 이름(비움), 서버 버전.
+        body.extend([0xAD, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0]);
+        body.extend([0xFD; 1]);
+        body.extend([0; 12]);
+        let len = u16::try_from(body.len() + 8).unwrap().to_be_bytes();
+        let mut out = vec![4, 1, len[0], len[1], 0, 0, 1, 0];
+        out.extend(body);
+        out
+    }
+
+    /// 머리글보다 작은 패킷 크기를 받아들이면 문장을 나눌 수 없다.
+    #[tokio::test]
+    async fn packet_size_out_of_range_is_refused() {
+        for (size, accepted) in [
+            ("512", true),
+            ("8000", true),
+            ("32767", true),
+            ("8", false),
+            ("0", false),
+            ("511", false),
+            ("32768", false),
+            ("x", false),
+        ] {
+            let response = login_response(size);
+            let result = log_in(&mut Reader::new(&response[..])).await;
+            assert_eq!(
+                result.ok().map(|size| size.to_string()).as_deref(),
+                accepted.then_some(size),
+                "{size}"
+            );
+        }
+    }
 }

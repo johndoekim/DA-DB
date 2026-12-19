@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex, spl
 use tokio::time::timeout;
 
 use super::SqlServerConnection;
+use crate::cancel::CANCEL_TIMEOUT;
 use crate::cursor::push_utf16;
 use crate::handshake::Established;
 use crate::packet::{HEADER, Message, PACKET_SIZE, Reader, Sender};
@@ -25,22 +26,25 @@ const MORE: u16 = 0x01;
 const FAILED: u16 = 0x02;
 const COUNT: u16 = 0x10;
 const ATTENTION: u16 = 0x20;
+const SERVER_ERROR: u16 = 0x100;
 
 /// 서버 쪽.
 struct Server(DuplexStream);
 
 fn connection() -> (SqlServerConnection, Server) {
-    let (near, far) = duplex(1 << 20);
+    connection_with(AccessMode::ReadWrite, 1 << 20)
+}
+
+/// `room`은 상대가 읽지 않아도 보낼 수 있는 바이트 수다.
+fn connection_with(access: AccessMode, room: usize) -> (SqlServerConnection, Server) {
+    let (near, far) = duplex(room);
     let (read, write) = split(Stream::Plain(NetStream::Tunnel(Box::new(near))));
     let established = Established {
         reader: Reader::new(read),
         sender: Sender::new(write, PACKET_SIZE),
         transport: Transport::Plain,
     };
-    (
-        SqlServerConnection::new(established, AccessMode::ReadWrite),
-        Server(far),
-    )
+    (SqlServerConnection::new(established, access), Server(far))
 }
 
 impl Server {
@@ -322,14 +326,16 @@ async fn hidden_columns_are_left_out() {
 /// 서버가 에러 메시지 없이 실패로 끝낸 문장은 성공이 아니다.
 #[tokio::test]
 async fn failure_without_error_message_is_an_error() {
-    let (mut conn, mut server) = connection();
-    server.send(&message(&[done(FAILED, 0)])).await;
+    for status in [FAILED, SERVER_ERROR] {
+        let (mut conn, mut server) = connection();
+        server.send(&message(&[done(status, 0)])).await;
 
-    let result = run(&mut conn).await;
+        let result = run(&mut conn).await;
 
-    assert!(matches!(result, Err(QueryError::Server(_))), "{result:?}");
-    server.send(&short_response()).await;
-    assert_eq!(run(&mut conn).await.unwrap(), [[full(9)]]);
+        assert!(matches!(result, Err(QueryError::Server(_))), "{result:?}");
+        server.send(&short_response()).await;
+        assert_eq!(run(&mut conn).await.unwrap(), [[full(9)]]);
+    }
 }
 
 /// 프로토콜과 맞지 않는 응답이면 연결을 더 쓰지 않는다. 어긋난 자리에서 이어 읽으면 다른 문장의 답을 주게 된다.
@@ -501,6 +507,34 @@ async fn cancel_waits_until_statement_has_started() {
     }
 }
 
+/// 0.1초를 기다리는 사이 문장이 끝나고 다음 문장이 나갔으면, 앞 문장에 누른 취소가 그 문장을 멈추지 않는다.
+#[tokio::test(start_paused = true)]
+async fn waiting_cancel_does_not_reach_next_statement() {
+    let (mut conn, mut server) = connection();
+    let cancel = conn.cancel_handle();
+    let press = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel.cancel().await.unwrap();
+    };
+    let statements = async {
+        run(&mut conn).await.unwrap();
+        cancel.reset();
+        run(&mut conn).await
+    };
+    let serve = async {
+        assert_eq!(server.request().await, Some(Message::SqlBatch as u8));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        server.send(&short_response()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(server.requests().await, [Message::SqlBatch as u8]);
+        server.send(&short_response()).await;
+    };
+
+    let (result, (), ()) = tokio::join!(statements, press, serve);
+
+    assert_eq!(result.unwrap(), [[full(9)]]);
+}
+
 /// 실행 중이 아니면 취소를 보내지 않는다. 보내면 다음 문장이 그 확인을 제 답으로 읽는다.
 #[tokio::test(start_paused = true)]
 async fn idle_connection_is_not_interrupted() {
@@ -547,4 +581,61 @@ async fn open_result_is_cancelled() {
     cancel.reset();
     server.send(&short_response()).await;
     assert_eq!(run(&mut conn).await.unwrap(), [[full(9)]]);
+}
+
+/// 긴 SQL을 보내는 동안 누른 취소는 다 보낸 뒤에 나간다. 취소 핸들이 기다리다 포기했어도 그렇다.
+#[tokio::test(start_paused = true)]
+async fn cancel_pressed_while_sending_is_not_lost() {
+    let (mut conn, mut server) = connection_with(AccessMode::ReadWrite, 64);
+    let cancel = conn.cancel_handle();
+    let sql = format!("SELECT '{}'", "x".repeat(1_000));
+    let serve = async {
+        tokio::time::sleep(CANCEL_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(server.request().await, Some(Message::SqlBatch as u8));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(server.request().await, Some(Message::Attention as u8));
+        server
+            .send(&[message(&[done(FAILED, 0)]), message(&[done(ATTENTION, 0)])].concat())
+            .await;
+    };
+
+    let (result, pressed, ()) = tokio::join!(conn.execute(&sql), cancel.cancel(), serve);
+
+    assert!(pressed.is_err(), "보내지 못한 채 시간이 다 되어야 한다");
+    assert!(matches!(result, Err(QueryError::Cancelled)));
+}
+
+/// 읽기 전용 배치는 서버가 늘 3998과 실패 표시로 끝낸다. 취소가 늦게 닿았어도 다 돈 문장은 성공이고, 드라이버가 배치마다 여닫는
+/// 트랜잭션은 사용자의 트랜잭션으로 보이지 않는다.
+#[tokio::test(start_paused = true)]
+async fn read_only_batches_end_with_rollback() {
+    for late_cancel in [false, true] {
+        let (mut conn, mut server) = connection_with(AccessMode::ReadOnly, 1 << 20);
+        let cancel = conn.cancel_handle();
+        let transaction = conn.transaction_watch();
+        server
+            .send(&message(&[
+                transaction_began(7),
+                done(MORE, 0),
+                columns(),
+                row(9),
+                done(MORE | COUNT, 1),
+                error(3998),
+                done(FAILED, 0),
+            ]))
+            .await;
+        let Execution::Rows(mut stream) = conn.execute("SELECT 1").await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        assert_eq!(transaction.get(), TransactionStatus::Idle);
+
+        if late_cancel {
+            cancel.cancel().await.unwrap();
+            server.send(&message(&[done(ATTENTION, 0)])).await;
+        }
+
+        let chunk = stream.next_chunk(ALL).await.unwrap().unwrap();
+        assert_eq!(chunk.row(0).unwrap(), full(9));
+        assert!(!stream.next_result().await.unwrap(), "{late_cancel}");
+    }
 }

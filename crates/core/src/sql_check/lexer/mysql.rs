@@ -94,8 +94,7 @@ impl MySqlLexer<'_> {
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
                 byte if is_word_start(byte) => {
-                    self.pos += 1;
-                    self.skip_while(is_word_continue);
+                    self.skip_until_delimiter(is_word_continue);
                     let starts_statement = tokens.last().is_none_or(|last: &Token| {
                         matches!(last.kind, TokenKind::Semicolon | TokenKind::Separator)
                     });
@@ -106,7 +105,9 @@ impl MySqlLexer<'_> {
                     }
                 }
                 byte if byte.is_ascii_digit() => {
-                    self.skip_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                    self.skip_until_delimiter(|b| {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+                    });
                     TokenKind::Other
                 }
                 _ => self.single(TokenKind::Other),
@@ -135,6 +136,14 @@ impl MySqlLexer<'_> {
 
     fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
         while self.sql.get(self.pos).is_some_and(|&b| keep(b)) {
+            self.pos += 1;
+        }
+    }
+
+    /// 첫 글자와, `keep`인 글자들을 지나간다. 클라이언트처럼 단어 안이라도 구분 글자 앞에서 멈춘다(`END$$`).
+    fn skip_until_delimiter(&mut self, keep: impl Fn(u8) -> bool) {
+        self.pos += 1;
+        while self.peek(0).is_some_and(&keep) && self.delimiter_end().is_none() {
             self.pos += 1;
         }
     }

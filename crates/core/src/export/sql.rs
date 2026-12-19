@@ -39,6 +39,7 @@ pub fn insert_prefix<'a>(
 /// - 소수는 수 문법에 맞으면 받은 글자 그대로, 아니면(`NaN` 등) 글자다.
 /// - 바이트열: `PostgreSQL`에는 `'\x…'`(bytea 16진 입력), `MySQL`·`SQLite`에는 `X'…'`.
 /// - `SQL Server`: 불린은 `1`/`0`, 바이트열은 `0x…`, 글자는 `N'…'`(열의 코드 페이지와 상관없이 유니코드를 지킨다)이다.
+///   `\` 바로 뒤에 줄바꿈이 있는 글자는 `CAST(0x… AS nvarchar(max))`로 쓴다.
 ///   날짜와 시각 사이는 `T`로 잇고 오프셋은 `+09:00`으로 쓴다. `datetime` 열은 공백으로 이은 글자를 서버의 언어
 ///   설정(`DATEFORMAT`)대로 읽어 일과 월이 바뀔 수 있다.
 /// - 그 밖은 [`Value::write_plain`] 글자를 글자 리터럴로 쓴다. `'`는 `''`다. `MySQL`에는 기본 `sql_mode`(백슬래시
@@ -186,6 +187,15 @@ fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect, escapes
     }
     out.reserve(text.len() + 3);
     if dialect == SqlDialect::SqlServer {
+        // 서버는 리터럴 안의 `\`와 바로 뒤의 줄바꿈을 함께 지운다. 그런 글은 UTF-16 바이트로 쓴다.
+        if text.contains("\\\n") || text.contains("\\\r\n") {
+            out.push_str("CAST(0x");
+            text.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .for_each(|byte| push_hex(out, byte));
+            out.push_str(" AS nvarchar(max))");
+            return;
+        }
         out.push('N');
     }
     out.push('\'');

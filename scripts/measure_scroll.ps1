@@ -178,7 +178,7 @@ function Measure-Once([int]$index) {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW', 'DADB_SCROLL_PROBE_SCENARIOS',
-    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_SCROLL_PROBE_PANEL', 'DADB_PROBE_TLS', 'DADB_PROBE_EXPAND') {
+    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_SCROLL_PROBE_PANEL', 'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }

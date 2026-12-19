@@ -166,7 +166,8 @@ fn hidden_columns(body: &mut Cursor<'_>) -> Result<Vec<usize>, ReadError> {
 
 fn done(cursor: &mut Cursor<'_>, in_procedure: bool) -> Result<Token, ReadError> {
     const MORE: u16 = 0x01;
-    const FAILED: u16 = 0x02;
+    /// 에러, 또는 결과를 버려야 할 만큼 심한 에러(`DONE_SRVERROR`).
+    const FAILED: u16 = 0x0102;
     const COUNT: u16 = 0x10;
     const ATTENTION: u16 = 0x20;
     const SELECT: u16 = 0xC1;
@@ -241,4 +242,23 @@ fn env_change(body: &[u8]) -> Result<EnvChange, ReadError> {
         })
     };
     read(&mut cursor).map_err(|_: ReadError| INVALID_LENGTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidden_columns;
+    use crate::cursor::Cursor;
+
+    /// 열 번호는 한 바이트라 256번째 열부터 다시 센다. 온 순서가 열의 자리다.
+    #[test]
+    fn hidden_column_beyond_one_byte_is_found() {
+        let notes: Vec<u8> = (1..=300_u16)
+            .flat_map(|column| {
+                let status = if column == 300 { 0x10 } else { 0 };
+                [column.to_le_bytes()[0], 1, status]
+            })
+            .collect();
+
+        assert_eq!(hidden_columns(&mut Cursor::new(&notes)), Ok(vec![299]));
+    }
 }

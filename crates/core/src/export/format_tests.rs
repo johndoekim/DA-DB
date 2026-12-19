@@ -178,6 +178,10 @@ fn sqlserver_literals() {
     assert_eq!(ms(&Value::Bool(false)), "0");
     assert_eq!(ms(&Value::Decimal("-0.50".into())), "-0.50");
     assert_eq!(ms(&text("it's 한글\\")), "N'it''s 한글\\'");
+    // 서버가 `\`와 바로 뒤의 줄바꿈을 지우지 않게 쓴다.
+    assert_eq!(ms(&text("가\\\n")), "CAST(0x00ac5c000a00 AS nvarchar(max))");
+    assert!(ms(&text("a\\\r\n")).starts_with("CAST(0x"));
+    assert_eq!(ms(&text("a\\ \n\\\rb")), "N'a\\ \n\\\rb'");
     assert_eq!(ms(&Value::Bytes(Box::new([1, 255]))), "0x01ff");
     assert_eq!(ms(&Value::Bytes(Box::new([]))), "0x");
     assert_eq!(ms(&Value::Date(date(2026, 12, 13))), "N'2026-12-13'");

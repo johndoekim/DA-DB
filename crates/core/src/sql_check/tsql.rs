@@ -112,24 +112,43 @@ const MODULES: [&str; 7] = [
 ];
 
 /// `DROP` 뒤에서 객체 종류로 보는 단어. `ALTER … DROP` 뒤에 오면 새 문장이다.
-const DROP_KINDS: [&str; 24] = [
+const DROP_KINDS: [&str; 43] = [
     "AGGREGATE",
     "ASSEMBLY",
+    "ASYMMETRIC",
+    "AVAILABILITY",
+    "BROKER",
     "CERTIFICATE",
+    "CONTRACT",
     "CREDENTIAL",
     "DATABASE",
+    "DEFAULT",
+    "ENDPOINT",
+    "EVENT",
+    "EXTERNAL",
+    "FULLTEXT",
     "FUNCTION",
     "INDEX",
+    "KEY",
     "LOGIN",
+    "MASTER",
+    "MESSAGE",
     "PARTITION",
     "PROC",
     "PROCEDURE",
+    "QUEUE",
+    "RESOURCE",
     "ROLE",
+    "ROUTE",
     "RULE",
     "SCHEMA",
+    "SEARCH",
+    "SECURITY",
     "SEQUENCE",
     "SERVER",
+    "SERVICE",
     "STATISTICS",
+    "SYMMETRIC",
     "SYNONYM",
     "TABLE",
     "TRIGGER",
@@ -299,7 +318,8 @@ fn joined_until(sql: &str, tokens: &[Token], scan: &Scan, units: &[Range<usize>]
                 "RETURN" => until[unit] = last,
                 "GOTO" => until[0] = last,
                 "DECLARE" => {
-                    for name in declared_names(sql, tokens, index + 1) {
+                    let end = leads.peek().map_or(tokens.len(), |next| next.at);
+                    for name in declared_names(sql, tokens, index + 1..end) {
                         declared.insert(name, unit);
                     }
                 }
@@ -316,9 +336,10 @@ fn joined_until(sql: &str, tokens: &[Token], scan: &Scan, units: &[Range<usize>]
     until
 }
 
-/// `DECLARE` 뒤(`from`)에서 선언한 변수나 커서 이름들(소문자). 변수는 쉼표로 여러 개를 선언한다.
-fn declared_names(sql: &str, tokens: &[Token], from: usize) -> Vec<String> {
-    let Some(first) = tokens.get(from) else {
+/// `DECLARE` 뒤(`range`, 다음 문장 앞까지)에서 선언한 변수나 커서 이름들(소문자). 변수는 쉼표로 여러 개를 선언한다.
+fn declared_names(sql: &str, tokens: &[Token], range: Range<usize>) -> Vec<String> {
+    let tokens = &tokens[range];
+    let Some(first) = tokens.first() else {
         return Vec::new();
     };
     if first.is_name() {
@@ -327,7 +348,7 @@ fn declared_names(sql: &str, tokens: &[Token], from: usize) -> Vec<String> {
     let mut names = Vec::new();
     let mut parens = 0_usize;
     let mut expects_name = true;
-    for token in &tokens[from..] {
+    for token in tokens {
         match token.kind {
             TokenKind::LParen => parens += 1,
             TokenKind::RParen => parens = parens.saturating_sub(1),
@@ -646,10 +667,27 @@ fn blank_line_before(sql: &str, tokens: &[Token], index: usize) -> bool {
 
 /// 문장 하나의 위험한 곳들. `;` 없이 이어 쓴 문장도 하나씩 본다.
 pub(super) fn risks(statement: &Statement<'_>) -> Vec<Found> {
-    let scan = scan(statement.sql, statement.tokens);
-    extents(statement, &scan)
+    let tokens = statement.tokens;
+    let scan = scan(statement.sql, tokens);
+    let mut found: Vec<Found> = extents(statement, &scan)
         .filter_map(|(lead, end)| risk_at(statement, lead, end))
-        .collect()
+        .collect();
+    if calls_procedure(statement.sql, tokens) {
+        let end = scan.leads.first().map_or(tokens.len(), |lead| lead.at);
+        found.extend(executed_risk(statement, 0, end));
+    }
+    // `INSERT … SELECT … FROM (DELETE FROM t OUTPUT …) AS d`.
+    let nested = (1..scan.module.unwrap_or(tokens.len())).filter_map(|at| {
+        let word = ["UPDATE", "DELETE"]
+            .into_iter()
+            .find(|word| statement.is(at, word))?;
+        (tokens[at - 1].kind == TokenKind::LParen)
+            .then(|| risk_at(statement, Lead { at, word }, statement.close[at - 1]))
+            .flatten()
+    });
+    found.extend(nested);
+    found.sort_by_key(|found| found.at);
+    found
 }
 
 /// 문장을 시작하는 예약어마다 그 문장의 끝(다음 예약어나 `;` 앞). 본문이 있는 `CREATE PROCEDURE` 등은 빼므로 본문은
@@ -736,22 +774,41 @@ fn risk_at(statement: &Statement<'_>, lead: Lead, end: usize) -> Option<Found> {
                 .any(|index| statement.is(index, "COLUMN"))
                 .then(|| found(RiskKind::DropColumn, drop, statement.name_at(start + 2)))
         }
-        "EXEC" | "EXECUTE" => {
-            let run = executed(statement, start, end);
-            run.literals.into_iter().find_map(|body| {
-                let raw = &statement.sql[body.clone()];
-                find_risks(&unescaped(raw), SqlDialect::SqlServer)
-                    .into_iter()
-                    .next()
-                    .map(|risk| Found {
-                        kind: risk.kind,
-                        at: body.start + raw_offset(raw, risk.at),
-                        target: risk.target,
-                    })
-            })
-        }
+        "EXEC" | "EXECUTE" => executed_risk(statement, start + 1, end),
         _ => None,
     }
+}
+
+/// `EXEC`가 실행하는 문자열 안의 첫 위험. `target`과 `end`는 [`executed`]와 같다.
+fn executed_risk(statement: &Statement<'_>, target: usize, end: usize) -> Option<Found> {
+    let run = executed(statement, target, end);
+    run.literals.into_iter().find_map(|body| {
+        let raw = &statement.sql[body.clone()];
+        find_risks(&unescaped(raw), SqlDialect::SqlServer)
+            .into_iter()
+            .next()
+            .map(|risk| Found {
+                kind: risk.kind,
+                at: body.start + raw_offset(raw, risk.at),
+                target: risk.target,
+            })
+    })
+}
+
+/// `EXEC` 없이 프로시저를 부르는 글인지. 서버는 배치의 첫 문장이 이름으로 시작하면 프로시저로 읽는다(`sp_help 't'`).
+pub(super) fn calls_procedure(sql: &str, tokens: &[Token]) -> bool {
+    let Some(first) = tokens.first().filter(|first| first.is_name()) else {
+        return false;
+    };
+    let statement = first.kind == TokenKind::Word
+        && (starter(&sql[first.span.clone()]).is_some()
+            || ["END", "THROW", "WITH"]
+                .iter()
+                .any(|word| first.is_word(sql, word)));
+    let label = tokens
+        .get(1)
+        .is_some_and(|next| &sql[next.span.clone()] == ":");
+    !statement && !label
 }
 
 /// 문자열 안쪽 글(`raw`)이 뜻하는 글. 겹친 `''`는 `'` 하나다.
@@ -781,14 +838,23 @@ fn raw_offset(raw: &str, at: usize) -> usize {
 struct Executed {
     /// 실행할 SQL 문자열의 안쪽 범위(`EXEC ('…')`, `sp_executesql N'…'`).
     literals: Vec<Range<usize>>,
-    /// 문장만 보고 무엇을 실행하는지 다 아는지. 변수에 든 SQL, 이어 붙인 글, 다른 서버에서 실행하는 것은 모른다.
+    /// 문장만 보고 무엇을 실행하는지 다 아는지. 변수에 든 SQL, 이어 붙인 글, 다른 서버에서 실행하는 것, 시스템 프로시저와
+    /// 이름만 같을 수 있는 다른 스키마의 프로시저는 모른다.
     known: bool,
     /// 부르는 프로시저의 마지막 이름(소문자). 문자열을 실행하면 `None`이다.
     procedure: Option<String>,
 }
 
-/// `start`의 `EXEC`가 실행하는 것을 읽는다. `end`는 그 문장의 끝이다.
-fn executed(statement: &Statement<'_>, start: usize, end: usize) -> Executed {
+/// 서버가 문자열 리터럴을 쓴 그대로 읽는지. `\`와 줄바꿈이 이어지면 둘을 지우고, `N`이 없으면 DB의 코드 페이지로 바꾸며
+/// 없는 글자를 비슷한 글자로 만든다(켈빈 기호 U+212A가 `K`가 된다). 그러면 보이는 글과 실행되는 글이 다르다.
+fn reads_verbatim(sql: &str, literal: &Token, body: &Range<usize>) -> bool {
+    let text = &sql[body.clone()];
+    let national = sql[literal.span.clone()].starts_with(['N', 'n']);
+    !text.contains("\\\n") && !text.contains("\\\r\n") && (national || text.is_ascii())
+}
+
+/// `EXEC`가 실행하는 것을 읽는다. `target`은 `EXEC` 다음 토큰이고 `end`는 그 문장의 끝이다.
+fn executed(statement: &Statement<'_>, target: usize, end: usize) -> Executed {
     let (sql, tokens) = (statement.sql, statement.tokens);
     let kind = |index: usize| {
         (index < end)
@@ -796,7 +862,13 @@ fn executed(statement: &Statement<'_>, start: usize, end: usize) -> Executed {
             .flatten()
     };
     let text = |index: usize| tokens.get(index).map(|token| statement.text(token));
-    let mut name = start + 1;
+    let verbatim = |index: usize| {
+        tokens.get(index).is_some_and(|token| match &token.kind {
+            TokenKind::Str { body } => reads_verbatim(sql, token, body),
+            _ => false,
+        })
+    };
+    let mut name = target;
     if kind(name) == Some(&TokenKind::LParen) {
         let close = statement.close[name].min(end);
         let literals: Vec<Range<usize>> = tokens[name + 1..close]
@@ -806,7 +878,9 @@ fn executed(statement: &Statement<'_>, start: usize, end: usize) -> Executed {
                 _ => None,
             })
             .collect();
-        let known = close == name + 2 && literals.len() == 1 && !statement.is(close + 1, "AT");
+        // 뒤에 `AT 서버`나 `AS LOGIN = … AT 서버`가 올 수 있다.
+        let known =
+            close == name + 2 && verbatim(name + 1) && !statement.is_any(close + 1, &["AT", "AS"]);
         return Executed {
             literals,
             known,
@@ -834,20 +908,28 @@ fn executed(statement: &Statement<'_>, start: usize, end: usize) -> Executed {
         .get(name)
         .filter(|token| name < end && token.is_name())
         .map(|token| identifier_name(sql, token, SqlDialect::SqlServer).to_lowercase());
+    // 이름만 쓰거나 `sys`·`dbo`로 쓰면 서버가 시스템 프로시저를 먼저 찾는다.
+    let system = parts == 1
+        || name.checked_sub(2).is_some_and(|at| {
+            tokens[at].kind == TokenKind::Dot
+                || ["sys", "dbo"].contains(
+                    &&*identifier_name(sql, &tokens[at], SqlDialect::SqlServer).to_lowercase(),
+                )
+        });
     let mut literals = Vec::new();
     // 네 부분 이름은 다른 서버에서 실행한다.
-    let mut known = procedure.is_some() && parts < 4;
+    let mut known = procedure.is_some() && parts < 4 && system;
     if procedure.as_deref() == Some("sp_executesql") {
-        // `sp_executesql N'…', …`, `sp_executesql @stmt = N'…'`
-        let first = if text(name + 2) == Some("=") {
-            name + 3
-        } else {
-            name + 1
-        };
-        match kind(first) {
-            Some(TokenKind::Str { body }) => literals.push(body.clone()),
-            _ => known = false,
+        // `sp_executesql N'…', …`, `sp_executesql @stmt = N'…'`. 서버는 이름과 상관없이 첫 인자를 실행한다.
+        let named = text(name + 2) == Some("=");
+        let first = if named { name + 3 } else { name + 1 };
+        if let Some(TokenKind::Str { body }) = kind(first) {
+            literals.push(body.clone());
         }
+        let statement_named = ["@stmt", "@statement"]
+            .iter()
+            .any(|stmt| text(name + 1).is_some_and(|text| text.eq_ignore_ascii_case(stmt)));
+        known &= verbatim(first) && (!named || statement_named);
     }
     Executed {
         literals,
@@ -885,9 +967,10 @@ pub(super) fn is_read(statement: &Statement<'_>) -> bool {
             .same_depth(lead.at + 1, end)
             .any(|index| statement.is(index, "INTO")),
         "BEGIN" => !statement.is_any(lead.at + 1, &BEGIN_STATEMENTS),
-        "EXEC" | "EXECUTE" => executed(statement, lead.at, end).only_reads(statement.sql, |body| {
-            is_read_only_sql(body, SqlDialect::SqlServer)
-        }),
+        "EXEC" | "EXECUTE" => executed(statement, lead.at + 1, end)
+            .only_reads(statement.sql, |body| {
+                is_read_only_sql(body, SqlDialect::SqlServer)
+            }),
         word => READ_LEADS.contains(&word),
     })
 }
@@ -905,24 +988,38 @@ fn writes_elsewhere(statement: &Statement<'_>, index: usize) -> bool {
     {
         return false;
     }
-    let close = statement.close[index + 1].min(tokens.len());
-    match &tokens[close - 1].kind {
-        TokenKind::Str { body } => !is_read_only_sql(
-            &unescaped(&statement.sql[body.clone()]),
-            SqlDialect::SqlServer,
-        ),
-        _ => false,
+    let last = &tokens[statement.close[index + 1].min(tokens.len()) - 1];
+    match &last.kind {
+        TokenKind::Str { body } => {
+            !reads_verbatim(statement.sql, last, body)
+                || !is_read_only_sql(
+                    &unescaped(&statement.sql[body.clone()]),
+                    SqlDialect::SqlServer,
+                )
+        }
+        // `OPENROWSET(…, DB.스키마.테이블)`은 조회다. 큰따옴표는 `QUOTED_IDENTIFIER`를 끄면 글이 된다.
+        _ => statement.is(index, "OPENQUERY") || statement.text(last).starts_with('"'),
     }
 }
 
-/// 읽기 전용 연결에서 막을 문장인지. 드라이버는 배치마다 트랜잭션을 커밋할 수 없는 상태로 만들어 서버가 쓰기를 거절하게
-/// 한다. 이 서버에서 빠져나가는 길은 `ROLLBACK`뿐이라, `ROLLBACK`과 안에서 `ROLLBACK`을 할지 모르는 `EXEC`를 막는다.
-/// 프로시저의 `CATCH`에서 `ROLLBACK`한 뒤 에러 표에 쓰는 모양이 흔하다. 다른 서버에 글을 보내는 것도 막는다
-/// ([`writes_elsewhere`]).
+/// 읽기 전용 연결에서 막을 문장인지. 드라이버는 배치마다 머리글로 트랜잭션을 커밋할 수 없는 상태로 만들어 서버가 쓰기를
+/// 거절하게 한다. 빠져나가는 길은 셋이다.
+/// - `ROLLBACK`. 안에서 `ROLLBACK`을 할지 모르는 프로시저도 막는다. `CATCH`에서 `ROLLBACK`한 뒤 에러 표에 쓰는 모양이 흔하다.
+/// - `SET NOEXEC ON`·`SET FMTONLY ON`. 다음 배치의 머리글이 실행되지 않는다.
+/// - 다른 서버에 보내는 글([`writes_elsewhere`]).
 pub(super) fn lifts(statement: &Statement<'_>) -> bool {
     let (sql, tokens) = (statement.sql, statement.tokens);
+    let only_reads = |target: usize| {
+        executed(statement, target, tokens.len())
+            .only_reads(sql, |body| !lifts_read_only(body, SqlDialect::SqlServer))
+    };
+    if calls_procedure(sql, tokens) && !only_reads(0) {
+        return true;
+    }
     (0..tokens.len()).any(|index| {
-        if statement.is(index, "ROLLBACK") || writes_elsewhere(statement, index) {
+        if statement.is_any(index, &["ROLLBACK", "NOEXEC", "FMTONLY"])
+            || writes_elsewhere(statement, index)
+        {
             return true;
         }
         if !statement.is_any(index, &["EXEC", "EXECUTE"]) {
@@ -935,8 +1032,7 @@ pub(super) fn lifts(statement: &Statement<'_>) -> bool {
                     .iter()
                     .any(|word| next.is_word(sql, word))
         });
-        runs && !executed(statement, index, tokens.len())
-            .only_reads(sql, |body| !lifts_read_only(body, SqlDialect::SqlServer))
+        runs && !only_reads(index + 1)
     })
 }
 

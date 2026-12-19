@@ -17,6 +17,10 @@ use crate::session::{RunId, SessionEvent};
 /// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
 pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
 
+/// 커밋 문장 뒤에도 트랜잭션이 열려 있을 때의 상태 줄([`CommandOutcome::CommitLeftOpen`]).
+const COMMIT_LEFT_OPEN_TEXT: &str =
+    "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다";
+
 /// 취소로 끝난 실행 뒤 연결의 트랜잭션이 없어졌을 때(서버가 트랜잭션 전체를 되돌림, 28-1)의 알림 줄. SQLite 엔진은
 /// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
 pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
@@ -118,6 +122,18 @@ pub fn save_text(
     format!("{failure}. {undo}")
 }
 
+/// 끝난 열 없는 문장의 상태 줄.
+fn command_text(rows_affected: Option<u64>, outcome: CommandOutcome) -> String {
+    match (outcome, rows_affected) {
+        (CommandOutcome::CommitRolledBack, _) => COMMIT_ROLLED_BACK_TEXT.to_owned(),
+        (CommandOutcome::CommitLeftOpen, _) => COMMIT_LEFT_OPEN_TEXT.to_owned(),
+        (CommandOutcome::Done, Some(rows)) => {
+            format!("완료: 영향받은 행 {}", with_commas_u64(rows))
+        }
+        (CommandOutcome::Done, None) => "완료".to_owned(),
+    }
+}
+
 /// 커밋·롤백 단추의 결과(#63). 알림 줄에 보인다.
 pub fn finish_text(
     kind: crate::session::FinishKind,
@@ -129,6 +145,9 @@ pub fn finish_text(
         (FinishKind::Commit, Ok(CommandOutcome::Done)) => "커밋했다".to_owned(),
         (FinishKind::Commit, Ok(CommandOutcome::CommitRolledBack)) => {
             COMMIT_ROLLED_BACK_TEXT.to_owned()
+        }
+        (FinishKind::Commit, Ok(CommandOutcome::CommitLeftOpen)) => {
+            COMMIT_LEFT_OPEN_TEXT.to_owned()
         }
         (FinishKind::Rollback, Ok(_)) => "롤백했다".to_owned(),
         (FinishKind::Commit, Err(error)) => {
@@ -1247,17 +1266,9 @@ impl QueryState {
             }
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
-                outcome: CommandOutcome::CommitRolledBack,
-                ..
-            } => COMMIT_ROLLED_BACK_TEXT.to_owned(),
-            Self::CommandDone {
-                rows_affected: Some(rows),
-                outcome: CommandOutcome::Done,
-            } => format!("완료: 영향받은 행 {}", with_commas_u64(*rows)),
-            Self::CommandDone {
-                rows_affected: None,
-                outcome: CommandOutcome::Done,
-            } => "완료".to_owned(),
+                rows_affected,
+                outcome,
+            } => command_text(*rows_affected, *outcome),
             Self::Cancelling { .. } => "취소 중…".to_owned(),
             Self::Cancelled { received } => format!("취소됨({}행 받음)", with_commas(*received)),
             Self::Failed {
@@ -1594,7 +1605,11 @@ mod tests {
 
     #[test]
     fn command_is_command_done() {
-        for outcome in [CommandOutcome::Done, CommandOutcome::CommitRolledBack] {
+        for outcome in [
+            CommandOutcome::Done,
+            CommandOutcome::CommitRolledBack,
+            CommandOutcome::CommitLeftOpen,
+        ] {
             let done = QueryState::Running { run: RUN }.on_event(&SessionEvent::Command {
                 run: RUN,
                 rows_affected: Some(3),
@@ -1712,6 +1727,14 @@ mod tests {
             }
             .status_text(0, ONE, UNKNOWN),
             "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: None,
+                outcome: CommandOutcome::CommitLeftOpen
+            }
+            .status_text(0, ONE, UNKNOWN),
+            "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다"
         );
         assert_eq!(
             QueryState::Failed {
@@ -2765,6 +2788,11 @@ mod transaction_text_tests {
         assert_eq!(
             finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitRolledBack)),
             COMMIT_ROLLED_BACK_TEXT
+        );
+        // 안쪽만 닫힌 커밋을 커밋했다고 하지 않는다.
+        assert!(
+            finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitLeftOpen))
+                .contains("아직 커밋되지 않았다")
         );
         assert_eq!(
             finish_text(FinishKind::Rollback, &Ok(CommandOutcome::Done)),

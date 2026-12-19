@@ -4,14 +4,16 @@
 //! 로그에 쓰는 모든 일을 3930으로 거절하고 읽기는 그대로 한다. `XACT_ABORT`가 켜진 채 `TRY` 안에서 에러를 내면 그 상태가
 //! 된다. 배치가 끝나면 서버가 트랜잭션을 롤백하고 3998로 알린다.
 //!
-//! 빠져나가는 길은 `ROLLBACK` 하나다(프로시저 안의 것도). 그래서 core의 [`lifts_read_only`]로 보내기 전에 막는다. 화면도
-//! 같은 검사를 하지만, 여기서 놓치면 바로 써지므로 드라이버가 한 번 더 본다.
+//! 빠져나가는 길은 `ROLLBACK`(프로시저 안의 것도)과 다른 서버에 보내는 글이다. 그래서 core의 [`lifts_read_only`]로 보내기
+//! 전에 막는다. 화면도 같은 검사를 하지만, 여기서 놓치면 바로 써지므로 드라이버가 한 번 더 본다.
 
 use dadb_core::{ServerError, SqlDialect, lifts_read_only};
 
 /// 머리글. 사용자의 SQL과 같은 줄에 붙여 서버가 알리는 줄 번호가 어긋나지 않게 한다. `THROW`가 낸 에러는 `CATCH`가 삼킨다.
-const PREFIX: &str =
-    "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; THROW 50000, 'x', 1; END TRY BEGIN CATCH END CATCH; ";
+///
+/// 앞 배치가 켠 `NOEXEC`·`FMTONLY`가 남아 있으면 서버가 머리글을 실행하지 않고 지나가므로 먼저 끈다.
+const PREFIX: &str = "SET NOEXEC OFF; SET FMTONLY OFF; SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; \
+                      THROW 50000, 'x', 1; END TRY BEGIN CATCH END CATCH; ";
 
 /// 배치가 끝날 때 서버가 트랜잭션을 롤백했다는 에러. 읽기 전용 연결에서는 늘 온다.
 pub(crate) const ROLLED_BACK_AT_END: i32 = 3998;
@@ -87,6 +89,7 @@ mod tests {
             "SELECT 1; rollback tran",
             "EXEC dbo.p",
             "EXEC (@sql)",
+            "SET NOEXEC ON",
         ] {
             assert!(guarded(sql).is_err(), "{sql}");
         }

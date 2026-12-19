@@ -4,7 +4,9 @@
 mod common;
 
 use common::{MAIN, all_results, command, connect, remaining_rows, rows, scalar, start};
-use dadb_core::{ColumnKind, Connection, Execution, FixedOffset, Value};
+use dadb_core::{
+    ColumnKind, Connection, Execution, FixedOffset, SqlDialect, Value, write_sql_literal,
+};
 
 /// 정렬 규칙에 없는 코드 페이지는 서버 버전마다 같다. 다르게 읽는 글자는 둘이다(우리, 서버): 태국어 코드 페이지의 정의되지 않은
 /// 바이트와 번체의 `0xF9FE`. WHATWG의 표(`encoding_rs`)와 Windows의 표가 다르다.
@@ -112,6 +114,7 @@ fn number_cases() -> Vec<Case> {
             "-0.50000000000000000000000000000000000000",
         ),
         ("decimal(5, 2)", "0", Decimal, "0.00"),
+        ("decimal(5, 2)", "-0.001", Decimal, "0.00"),
         ("decimal(19, 4)", "-1.05", Decimal, "-1.0500"),
         (
             "money",
@@ -214,6 +217,8 @@ fn text_and_byte_cases() -> Vec<Case> {
         ("text", "'abc'", Text, "abc"),
         ("ntext", "N'한글 😀'", Text, "한글 😀"),
         ("xml", "N'<a b=\"1\">한글</a>'", Text, "<a b=\"1\">한글</a>"),
+        // 순서 표시(BOM)로 시작하는 XML. 서버가 떼고 보낸다.
+        ("xml", "0xFFFE3C0061002F003E00", Text, "<a/>"),
         ("binary(3)", "0x01", Bytes, "010000"),
         ("varbinary(8)", "0x", Bytes, ""),
         ("varbinary(max)", "0x00FF", Bytes, "00ff"),
@@ -381,6 +386,17 @@ async fn long_values_are_joined(conn: &mut dyn Connection) {
     }
 }
 
+/// 내보낸 글자 리터럴을 서버가 같은 글로 읽는다. 서버는 리터럴 안의 `\`와 바로 뒤의 줄바꿈을 지운다.
+async fn text_literals_round_trip(conn: &mut dyn Connection) {
+    let long = "가나다\\\n".repeat(3_000);
+    for text in ["it's", "a\\\nb\\\r\nc\\\\\nd\\\re\\", "\\\n", long.as_str()] {
+        let value = Value::Text(text.into());
+        let mut sql = String::from("SELECT ");
+        write_sql_literal(&mut sql, &value, SqlDialect::SqlServer, &FixedOffset::UTC);
+        assert_eq!(scalar(conn, &sql).await, value, "{sql:.60}");
+    }
+}
+
 async fn checks(version: &str) {
     let running = start(version).await;
     let mut conn = connect(&running.config().await).await;
@@ -390,6 +406,7 @@ async fn checks(version: &str) {
     values_are_decoded(conn, newer_cases(version).into_iter(), |_| "nvarchar").await;
     variants_show_inner_value(conn).await;
     long_values_are_joined(conn).await;
+    text_literals_round_trip(conn).await;
     every_collation_is_decoded(conn).await;
 }
 

@@ -67,6 +67,26 @@ async fn file_target_is_unsupported() {
     ));
 }
 
+/// SSMS처럼 `호스트\인스턴스`로 적으면 어떻게 적어야 하는지 알린다.
+#[tokio::test]
+async fn named_instance_tells_to_use_port() {
+    let mut config = config_at(1433);
+    let Target::Network(target) = &mut config.target else {
+        unreachable!()
+    };
+    target.host = r"localhost\SQLEXPRESS".into();
+
+    let err = refused(&config).await;
+
+    let ConnectError::Unreachable(source) = err else {
+        panic!("{err:?}");
+    };
+    assert!(
+        source.to_string().contains("포트를 적어 주세요"),
+        "{source}"
+    );
+}
+
 /// 다른 서버(MySQL의 인사)나 바로 끊는 서버에 붙으면 닿지 못한 것이다. 비밀번호를 보내기 전에 안다.
 #[tokio::test]
 async fn other_servers_are_unreachable() {

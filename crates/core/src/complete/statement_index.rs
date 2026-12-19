@@ -120,8 +120,12 @@ impl StatementIndex {
     fn restarts_at(&self, chunk: &str, token: &Token) -> bool {
         match self.dialect {
             SqlDialect::Postgres | SqlDialect::Sqlite => true,
+            // 구분 글자가 `;`로 돌아온 자리여야 한다. `;;`로 바꾼 뒤의 `;;`는 아니다.
             SqlDialect::MySql => {
-                chunk[token.span.clone()].ends_with(';') && line_ends_after(chunk, token.span.end)
+                let text = &chunk[token.span.clone()];
+                let default = token.kind == TokenKind::Semicolon
+                    || text.split_whitespace().next_back() == Some(";");
+                default && line_ends_after(chunk, token.span.end)
             }
             SqlDialect::SqlServer => line_ends_after(chunk, token.span.end),
         }
@@ -153,7 +157,7 @@ fn line_ends_after(text: &str, at: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CursorStatement, StatementIndex, is_boundary};
+    use super::{CHECKPOINT_GAP, CursorStatement, StatementIndex, is_boundary};
     use crate::sql_check::SqlDialect;
     use crate::sql_check::lexer::tokenize;
 
@@ -232,6 +236,8 @@ mod tests {
                 "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT '//'; END//\n",
                 "DELIMITER ;\n",
                 "SELECT 1; DELIMITER $$\n",
+                "DELIMITER ;;\n",
+                "SELECT 1; SELECT 2;;\n",
                 "# 긴 글;\n",
             ],
         );
@@ -277,6 +283,22 @@ mod tests {
                 "{dialect:?} 커서 {cursor}"
             );
             assert_eq!(found.text, text[found.range.clone()]);
+        }
+    }
+
+    /// `;`로 끝나지만 `;`가 아닌 구분 글자 뒤에서는 새로 나누지 않는다. 나누면 `;`에서 문장이 갈린다.
+    #[test]
+    fn custom_delimiter_ending_in_semicolon_is_not_a_restart() {
+        let mut text = String::from("DELIMITER ;;\n");
+        while text.len() < CHECKPOINT_GAP * 3 {
+            text.push_str("SELECT 1; SELECT 2;;\n");
+        }
+        let mut index = StatementIndex::new(SqlDialect::MySql);
+        for cursor in [text.len() - 30, text.len() - 5] {
+            assert_eq!(
+                at(&mut index, &text, cursor).range,
+                expected(&text, cursor, SqlDialect::MySql)
+            );
         }
     }
 

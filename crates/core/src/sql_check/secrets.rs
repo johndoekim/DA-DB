@@ -1,8 +1,8 @@
 //! 비밀값이 든 문장을 가린다(#64). 실행 기록처럼 SQL을 파일에 남기기 전에 부른다(CLAUDE.md 7절).
 //!
 //! 판별은 낱말로 한다. 비밀번호 낱말(`PASSWORD`, `…_PASSWORD`, MySQL `IDENTIFIED`, SQLite `PRAGMA key`·`rekey`·
-//! `hexkey`·`hexrekey`, `ATTACH … KEY`, T-SQL `SECRET`과 비밀번호를 받는 시스템 프로시저·암호 함수)이 있는 문장은 모든
-//! 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표 값도, T-SQL은 `PASSWORD = 0x… HASHED`의 해시도). 그 밖의
+//! `hexkey`·`hexrekey`, `ATTACH … KEY`, T-SQL의 비밀번호를 받는 시스템 프로시저·암호 함수와 `@password` 같은 이름)이 있는
+//! 문장은 모든 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표 값도, T-SQL은 `PASSWORD = 0x… HASHED`의 해시도). 그 밖의
 //! 문장에서는 다음 값만 바꾼다.
 //! - 연결 문자열처럼 보이는 값: `password=`·`pwd=`가 들었거나 `scheme://user:secret@host` 꼴
 //! - 안에 든 SQL이 비밀번호 값을 넘기는 값: `password`나 `identified by` 바로 뒤에 따옴표가 오는 문자열
@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::SqlDialect;
-use super::lexer::{Token, TokenKind, tokenize};
+use super::lexer::{Token, TokenKind, identifier_name, tokenize};
 
 /// 가린 문자열 값.
 pub const MASKED_VALUE: &str = "'***'";
@@ -28,22 +28,25 @@ pub const MASKED_VALUE: &str = "'***'";
 /// SQLite 확장(`SQLCipher` 등)에서 암호화 키를 넣는 `PRAGMA` 이름.
 const SQLITE_KEY_PRAGMAS: [&str; 4] = ["KEY", "REKEY", "HEXKEY", "HEXREKEY"];
 
-/// T-SQL에서 비밀값을 인수로 받는 이름(대문자): 자격 증명의 `SECRET`, 비밀번호를 받는 시스템 프로시저, 암호 함수.
-const SQLSERVER_SECRET_WORDS: [&str; 9] = [
-    "SECRET",
+/// T-SQL에서 비밀값을 인수로 받는 시스템 프로시저와 암호 함수(대문자).
+const SQLSERVER_SECRET_WORDS: [&str; 7] = [
     "SP_ADDAPPROLE",
     "SP_ADDLINKEDSRVLOGIN",
     "SP_ADDLOGIN",
     "SP_CHANGE_USERS_LOGIN",
-    "SP_PASSWORD",
     "SP_SETAPPROLE",
     "ENCRYPTBYPASSPHRASE",
     "DECRYPTBYPASSPHRASE",
 ];
 
+/// T-SQL의 이름에 들면 비밀값으로 보는 낱말. 프로시저에 값을 넘기는 매개변수와 변수(`@password`, `@UserPwd`)는 이름으로만 알
+/// 수 있다. `SECRET = '…'`, `sp_password`, `PWDENCRYPT`도 여기에 걸린다.
+const SQLSERVER_SECRET_PARTS: [&str; 4] = ["password", "passwd", "pwd", "secret"];
+
 /// 비밀값이 들 수 있는 글에만 있는 조각. 하나도 없으면 낱말을 나누지 않고 그대로 돌려준다(큰 SQL의 빠른 길).
-const HINTS: [&str; 9] = [
+const HINTS: [&str; 10] = [
     "password",
+    "passwd",
     "identified",
     "key",
     "pwd",
@@ -97,7 +100,9 @@ pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 TokenKind::Other
                     if secret
                         && dialect == SqlDialect::SqlServer
-                        && sql[token.span.clone()].starts_with("0x") =>
+                        && sql[token.span.clone()]
+                            .get(..2)
+                            .is_some_and(|head| head.eq_ignore_ascii_case("0x")) =>
                 {
                     replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
                 }
@@ -129,6 +134,11 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 /// 문장에 비밀번호 낱말이 있는지.
 fn has_secret_word(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool {
+    if dialect == SqlDialect::SqlServer {
+        return statement
+            .iter()
+            .any(|token| is_sqlserver_secret(sql, token));
+    }
     let words = || {
         statement
             .iter()
@@ -157,13 +167,27 @@ fn has_secret_word(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool 
                 && words().any(|word| word.eq_ignore_ascii_case("KEY"));
             pragma_key || attach_key
         }
-        SqlDialect::SqlServer => words().any(|word| {
-            SQLSERVER_SECRET_WORDS
-                .iter()
-                .any(|name| word.eq_ignore_ascii_case(name))
-        }),
-        SqlDialect::Postgres => false,
+        SqlDialect::Postgres | SqlDialect::SqlServer => false,
     }
+}
+
+/// 비밀값을 받는 이름인지. 변수(`@…`)와 따옴표 이름(`[sp_addlogin]`)도 본다.
+fn is_sqlserver_secret(sql: &str, token: &Token) -> bool {
+    let name = match token.kind {
+        TokenKind::Word | TokenKind::QuotedIdent => {
+            identifier_name(sql, token, SqlDialect::SqlServer)
+        }
+        TokenKind::Other if sql[token.span.clone()].starts_with('@') => {
+            sql[token.span.clone()].into()
+        }
+        _ => return false,
+    };
+    SQLSERVER_SECRET_WORDS
+        .iter()
+        .any(|word| name.eq_ignore_ascii_case(word))
+        || SQLSERVER_SECRET_PARTS
+            .iter()
+            .any(|part| contains_ignore_ascii_case(&name, part))
 }
 
 /// 문자열 값이 비밀번호가 든 연결 문자열처럼 보이는지: `password=`·`pwd=`(사이 공백 허용)이 들었거나

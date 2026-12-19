@@ -692,3 +692,28 @@ fn several_results_of_one_statement_add_up() {
         [("call a()", rows(7, true)), ("call b()", rows(7, false))]
     );
 }
+
+/// 탭 상한을 넘어 세션이 건너뛴 결과의 행은 세지 못한다. 더 있었다고 남긴다.
+#[test]
+fn skipped_results_are_recorded_as_more() {
+    let mut recorder = started(&["call a()"]);
+    let entries = feed(
+        &mut recorder,
+        &[
+            statement(0, 1),
+            columns_of(RUN),
+            chunk_of(RUN, 2),
+            SessionEvent::ResultEnd { run: RUN },
+            SessionEvent::Earlier {
+                run: RUN,
+                index: 0,
+                part: 1,
+                result: EarlierResult::Dropped { count: 9 },
+            },
+            columns_of(RUN),
+            chunk_of(RUN, 5),
+            SessionEvent::End { run: RUN },
+        ],
+    );
+    assert_eq!(results(&entries), [("call a()", rows(7, true))]);
+}

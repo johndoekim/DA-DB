@@ -2791,10 +2791,6 @@ impl ResultPanel {
         self.reset_edit(cx);
         let part = self.live_part;
         self.live_part += 1;
-        if self.earlier.len() >= EARLIER_TABS {
-            self.dropped += 1;
-            return false;
-        }
         let statement = self.labels.len().saturating_sub(1);
         let source = self.live_source();
         let (table, subscriptions) = new_table(window, cx);
@@ -2809,6 +2805,11 @@ impl ResultPanel {
                 kept.delegate_mut().hand_over(live)
             })
         });
+        // 버리는 결과의 표도 새 표로 바꾼다. 그대로 쓰면 앞 결과의 선택과 스크롤 자리가 새 결과에 남는다.
+        if self.earlier.len() >= EARLIER_TABS {
+            self.dropped += 1;
+            return false;
+        }
         let stay = scrolled && self.shown == ShownTab::Live;
         if stay {
             self.shown = ShownTab::Earlier(self.earlier.len());
@@ -2834,15 +2835,21 @@ impl ResultPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let EarlierResult::Rows {
-            columns,
-            chunk,
-            truncated,
-        } = result
-        else {
-            self.dropped += 1;
-            cx.notify();
-            return;
+        let (columns, chunk, truncated) = match result {
+            EarlierResult::Rows {
+                columns,
+                chunk,
+                truncated,
+            } => (columns, chunk, truncated),
+            EarlierResult::Dropped { count } => {
+                self.dropped += count;
+                // 마지막 문장이 건너뛴 결과면 지금 결과의 번호도 그만큼 뒤다.
+                if index + 1 == self.labels.len() {
+                    self.live_part += count;
+                }
+                cx.notify();
+                return;
+            }
         };
         let (table, subscriptions) = new_table(window, cx);
         table.update(cx, |table, cx| {

@@ -113,7 +113,7 @@ function Measure-Once {
   $psi.UseShellExecute = $false
   # 측정 모드로 뜨면 바로 종료하거나 측정을 돌리므로 물려받은 값이 있어도 지운다.
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
-    'DADB_PROBE_TLS', 'DADB_PROBE_EXPAND') {
+    'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Connect) {

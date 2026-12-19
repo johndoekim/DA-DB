@@ -20,7 +20,7 @@ use crate::fake_driver::FakeDriver;
 use crate::main_view::MainView;
 
 /// 운영 폴더 안의 운영 PostgreSQL(비밀번호 저장), 맨 위의 읽기 전용 PostgreSQL(비밀번호 묻기), 옮기지 못하는
-/// SQL Server.
+/// Oracle.
 const SOURCES: &str = r#"{
   "folders": {"운영": {}, "운영/서울": {"parent": "운영"}},
   "connections": {
@@ -30,7 +30,7 @@ const SOURCES: &str = r#"{
     "pg-stats": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "분석",
       "read-only": true,
       "configuration": {"host": "stats.example", "database": "stats", "type": "dev"}},
-    "erp": {"provider": "sqlserver", "driver": "microsoft", "name": "ERP",
+    "erp": {"provider": "oracle", "driver": "oracle_thin", "name": "ERP",
       "configuration": {"host": "erp.example", "database": "erp"}}
   }
 }"#;
@@ -254,7 +254,7 @@ fn blocked_rows_cannot_be_checked(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, ("import-note", ERP)).as_deref(),
-        Some("지원하지 않는 DB(SQL Server)")
+        Some("지원하지 않는 DB(Oracle)")
     );
     assert!(is_disabled(cx, handle, ("import-check", ERP)));
     assert!(!checked(cx, handle, ERP));

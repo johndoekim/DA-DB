@@ -300,7 +300,13 @@ mod tests {
     #[test]
     fn fatal_error_is_connection_lost() {
         let mut messages = Messages::default();
-        messages.add(message(596, 21, "세션이 종료 상태"), Kind::Error);
+        messages.add(message(1, 19, "자원이 모자란다"), Kind::Error);
+        assert_eq!(
+            &*server(messages.take_error("x")).message,
+            "자원이 모자란다"
+        );
+
+        messages.add(message(596, 20, "세션이 종료 상태"), Kind::Error);
 
         let err = messages.take_error("x").unwrap();
 

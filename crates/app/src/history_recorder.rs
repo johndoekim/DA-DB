@@ -303,7 +303,7 @@ impl RunState {
                                 chunk.as_ref().map_or(0, |chunk| chunk.row_count() as u64);
                             pending.more |= *truncated;
                         }
-                        EarlierResult::Dropped => pending.more = true,
+                        EarlierResult::Dropped { .. } => pending.more = true,
                     }
                 }
                 return (None, After::Running);
@@ -318,9 +318,10 @@ impl RunState {
                 let count = self.count;
                 self.finish(|_, text| saved(result, count, text))
             }
+            // 탭 상한을 넘어 보지 못한 결과가 있으면 행이 더 있었다.
             SessionEvent::End { .. } => self.finish(|pending, _| HistoryResult::Rows {
                 rows: pending.rows,
-                more: false,
+                more: pending.more,
             }),
             SessionEvent::Closed { .. } | SessionEvent::IdleClosed { .. } => {
                 self.finish(|pending, _| HistoryResult::Rows {
@@ -419,10 +420,11 @@ fn quiet_success(pending: Pending) -> HistoryResult {
     }
 }
 
-/// 열 없는 문장의 결과. 롤백으로 끝난 커밋은 커밋됐다고 보지 않게 따로 남긴다.
+/// 열 없는 문장의 결과. 롤백으로 끝난 커밋은 커밋됐다고 보지 않게 따로 남긴다. 겹친 트랜잭션의 안쪽 커밋은 보낸 대로
+/// 실행된 문장이고, 바깥을 닫는 커밋이나 롤백이 이어서 남는다.
 fn command_result(rows: Option<u64>, outcome: CommandOutcome) -> HistoryResult {
     match outcome {
-        CommandOutcome::Done => HistoryResult::Command { rows },
+        CommandOutcome::Done | CommandOutcome::CommitLeftOpen => HistoryResult::Command { rows },
         CommandOutcome::CommitRolledBack => HistoryResult::CommitRolledBack,
     }
 }

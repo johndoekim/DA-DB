@@ -295,6 +295,11 @@ pub enum CommandOutcome {
     /// PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 롤백으로 끝낸다. 사용자는 커밋됐다고 볼 수
     /// 있어서 화면이 따로 알린다.
     CommitRolledBack,
+    /// 커밋 문장을 보냈지만 트랜잭션이 아직 열려 있다. 에러가 아니다.
+    ///
+    /// SQL Server의 `BEGIN TRAN`은 겹쳐 쓸 수 있고(수동 커밋이면 하나만 써도 겹친다) `COMMIT`은 안쪽 하나만 닫는다. 바깥까지
+    /// 닫아야 저장되므로, 커밋됐다고 보지 않게 화면이 따로 알린다.
+    CommitLeftOpen,
 }
 
 impl fmt::Debug for Execution<'_> {

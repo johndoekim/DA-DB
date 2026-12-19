@@ -5,6 +5,7 @@
 //! 보내다 멈춘 바이트를 안에 두고 다음 호출이 거기서 잇는다.
 
 use std::io;
+use std::ops::RangeInclusive;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -17,6 +18,8 @@ pub(crate) const HEADER: usize = 8;
 pub(crate) const PACKET_SIZE: u16 = 8000;
 /// 로그인이 끝나기 전의 패킷 크기.
 pub(crate) const LOGIN_PACKET_SIZE: u16 = 4096;
+/// 서버가 정할 수 있는 패킷 크기.
+pub(crate) const PACKET_SIZES: RangeInclusive<u16> = 512..=32767;
 
 /// 메시지의 끝을 알리는 상태 비트.
 const END_OF_MESSAGE: u8 = 0x01;
@@ -212,9 +215,9 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
         }
     }
 
-    /// 메시지 하나를 보낸다. 앞에서 보내다 멈춘 것이 있으면 그것부터 보낸다. 버리면 [`Sender::finish`]가 잇는다.
+    /// 메시지 하나를 보낸다. 앞에서 보내다 멈춘 것이 있으면 그 뒤에 잇는다. 기다리기 전에 버퍼에 넣으므로 어디서 버려도 메시지를
+    /// 잃지 않고 [`Sender::finish`]가 잇는다.
     pub(crate) async fn send(&mut self, kind: Message, payload: &[u8]) -> io::Result<()> {
-        self.finish().await?;
         frame(kind, payload, self.packet_size, &mut self.out);
         self.finish().await
     }
@@ -353,9 +356,9 @@ mod tests {
         }
     }
 
-    /// 보내다 버려도 다음에 보내는 것이 앞의 것을 마저 보낸 뒤 나간다.
+    /// 보내다 버린 메시지는 앞의 것이 막혀 한 바이트도 나가지 않았어도 남는다. 차례대로 나간다.
     #[tokio::test]
-    async fn dropped_send_is_finished_first() {
+    async fn dropped_sends_are_finished_in_order() {
         let (near, mut far) = duplex(10);
         let mut sender = Sender::new(near, 4096);
         assert!(
@@ -367,12 +370,18 @@ mod tests {
             .is_err()
         );
 
+        assert!(
+            timeout(Duration::ZERO, sender.send(Message::Attention, &[]))
+                .await
+                .is_err()
+        );
+
         let receiver = tokio::spawn(async move {
             let mut bytes = vec![0; 108 + 8];
             far.read_exact(&mut bytes).await.unwrap();
             bytes
         });
-        sender.send(Message::Attention, &[]).await.unwrap();
+        sender.finish().await.unwrap();
 
         let bytes = receiver.await.unwrap();
         assert_eq!(bytes[..4], [1, 1, 0, 108]);

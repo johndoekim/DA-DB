@@ -11,8 +11,8 @@ use common::{
     start,
 };
 use dadb_core::{
-    CancelHandle, CommitMode, Connection, ConnectionConfig, ConnectionPurpose, Driver as _,
-    Execution, QueryError, TransactionStatus, Value,
+    CancelHandle, CommandOutcome, CommitMode, Connection, ConnectionConfig, ConnectionPurpose,
+    Driver as _, Execution, QueryError, TransactionStatus, Value,
 };
 use dadb_driver_sqlserver::SqlServerDriver;
 
@@ -135,11 +135,14 @@ async fn late_cancel_never_reaches_next_statement(conn: &mut dyn Connection) {
     const SQL: &str = "SELECT 1; WAITFOR DELAY '00:00:00.110'; SELECT 2";
     const SPREAD: Duration = Duration::from_millis(10);
     let cancel = conn.cancel_handle();
-    let start = Instant::now();
-    for _ in 0..10 {
+    let mut samples = Vec::new();
+    for _ in 0..11 {
+        let start = Instant::now();
         all_results(conn, SQL).await.expect("실행해야 한다");
+        samples.push(start.elapsed());
     }
-    let typical = start.elapsed() / 10;
+    samples.sort_unstable();
+    let typical = samples[5];
     let mut cancelled = 0;
     for round in 0..ROUNDS {
         cancel.reset();
@@ -207,8 +210,17 @@ async fn status_follows_the_server(conn: &mut dyn Connection) {
         ("BEGIN TRAN; INSERT dbo.tx VALUES (2); ROLLBACK", Idle),
         ("BEGIN TRAN; INSERT dbo.tx VALUES (2)", InTransaction),
     ] {
-        command(conn, sql).await;
+        let Execution::Command { outcome, .. } = conn.execute(sql).await.expect("실행해야 한다")
+        else {
+            panic!("열 없는 결과여야 한다: {sql}");
+        };
         assert_eq!(watch.get(), expected, "{sql}");
+        let left_open = sql.starts_with("COMMIT") && expected == InTransaction;
+        assert_eq!(
+            outcome == CommandOutcome::CommitLeftOpen,
+            left_open,
+            "{sql}"
+        );
     }
     // 문장의 에러는 트랜잭션을 끝내지 않는다. `XACT_ABORT`가 켜져 있으면 끝낸다.
     failure(conn, "INSERT dbo.tx VALUES (2)").await;

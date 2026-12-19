@@ -189,6 +189,12 @@ fn variables_join_statements() {
         statements("DECLARE @t TABLE (a int, b int);\nINSERT @t VALUES (1, 2)").len(),
         1
     );
+    // 뒤 문장의 쉼표까지 선언으로 읽지 않는다.
+    assert_eq!(
+        statements("DECLARE @id int = 5\n\nDECLARE @name nvarchar(9) = N'x' EXEC p @name, @id")
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -305,6 +311,7 @@ fn writes_without_where_are_risky() {
         ("DROP TABLE IF EXISTS dbo.t", RiskKind::Drop, "dbo.t"),
         ("DROP PROC p", RiskKind::Drop, "p"),
         ("DROP LOGIN u", RiskKind::Drop, "u"),
+        ("DROP QUEUE q", RiskKind::Drop, "q"),
         ("ALTER TABLE t DROP COLUMN a", RiskKind::DropColumn, "t"),
         (
             "ALTER TABLE t DROP CONSTRAINT c, COLUMN a",
@@ -370,6 +377,41 @@ fn risks_inside_executed_text_are_found() {
         [RiskKind::DeleteWithoutWhere]
     );
     assert_eq!(kinds("EXEC p 'DROP TABLE t'"), []);
+    // `EXEC`를 생략한 꼴.
+    assert_eq!(
+        kinds("sp_executesql N'DELETE FROM t'"),
+        [RiskKind::DeleteWithoutWhere]
+    );
+}
+
+/// DML의 `OUTPUT`을 받아 넣는 문장은 괄호 안의 DML도 실행한다.
+#[test]
+fn risks_inside_composable_dml_are_found() {
+    let sql = "INSERT INTO log SELECT * FROM (DELETE FROM t OUTPUT deleted.a) AS d WHERE a = 1";
+    let risks = find_risks(sql, MS);
+    assert_eq!(risks.len(), 1);
+    assert_eq!(risks[0].kind, RiskKind::DeleteWithoutWhere);
+    assert!(sql[risks[0].at..].starts_with("DELETE FROM t"));
+    for sql in [
+        "INSERT INTO log SELECT * FROM (DELETE FROM t OUTPUT deleted.a WHERE a = 1) AS d",
+        "INSERT t SELECT a FROM u WHERE a IN (SELECT 1)",
+        "CREATE TRIGGER r ON t AFTER UPDATE AS IF (UPDATE(a) OR UPDATE(b)) PRINT 'x'",
+    ] {
+        assert_eq!(kinds(sql), [], "{sql}");
+    }
+}
+
+/// 붙여 쓴 숫자와 유니코드 공백 뒤의 문장도 본다.
+#[test]
+fn risks_after_numbers_and_odd_spaces_are_found() {
+    for sql in [
+        "SELECT 1DELETE FROM t",
+        "SELECT 1.5e3DELETE FROM t",
+        "DELETE\u{a0}FROM\u{a0}t",
+        "SELECT 1\u{3000}DELETE t",
+    ] {
+        assert_eq!(kinds(sql), [RiskKind::DeleteWithoutWhere], "{sql}");
+    }
 }
 
 #[test]
@@ -408,7 +450,7 @@ fn read_statements() {
     }
 }
 
-/// 읽기 전용에서 빠져나가는 길은 `ROLLBACK`뿐이다(수행계획서 1절). 서버가 거절하는 쓰기는 막지 않는다.
+/// 읽기 전용에서 빠져나가는 길만 막는다. 서버가 거절하는 쓰기는 막지 않는다.
 #[test]
 fn statements_that_leave_read_only() {
     for sql in [
@@ -434,6 +476,31 @@ fn statements_that_leave_read_only() {
         "SELECT * FROM OPENQUERY(srv, 'INSERT t VALUES (1); COMMIT; SELECT 1 AS a')",
         "SELECT * FROM OPENQUERY(srv, 'EXEC p')",
         "SELECT * FROM OPENROWSET('MSOLEDBSQL', 'Server=h;', 'DELETE FROM t') AS x",
+        // 다음 배치의 머리글이 실행되지 않는다.
+        "SET NOEXEC ON",
+        "set nocount, noexec on",
+        "SET FMTONLY ON",
+        // 서버는 숫자와 글자 사이를 띄우지 않아도 나눠 읽고, 유니코드 공백도 공백으로 읽는다.
+        "SELECT 1ROLLBACK INSERT t VALUES (1)",
+        "SELECT 1\u{a0}ROLLBACK\u{3000}INSERT t VALUES (1)",
+        // 실행하는 글의 첫 문장은 `EXEC` 없이 프로시저를 부른다.
+        "EXEC ('dbo.escapes')",
+        "EXEC ('/* x */ [dbo].[escapes] 1')",
+        "EXEC sp_executesql N'dbo.escapes'",
+        // 이름만 시스템 프로시저와 같다.
+        "EXEC app.sp_columns",
+        "EXEC db.app.sp_executesql N'SELECT 1'",
+        // 보이는 글과 서버가 실행하는 글이 다르다.
+        "EXEC (N'SELECT 1 ROLL\\\nBACK')",
+        "EXEC (N'SELECT 1 ROLL\\\r\nBACK')",
+        "EXEC ('SELECT 1 ROLLBAC\u{212a}')",
+        "SET QUOTED_IDENTIFIER OFF; EXEC (\"ROLLBACK\")",
+        "SELECT * FROM OPENQUERY(srv, \"DELETE FROM t SELECT 1 AS a\")",
+        "SELECT * FROM OPENROWSET('MSOLEDBSQL', 'Server=h;', \"DELETE FROM t\") AS x",
+        "SELECT * FROM OPENQUERY(srv, 'SELECT 1 EXE\u{ff23} p')",
+        "EXEC sp_executesql @params = N'', @stmt = @sql",
+        "EXEC sp_executesql @any = N'ROLLBACK'",
+        "EXEC ('SELECT 1') AS LOGIN = 'x' AT other",
     ] {
         assert!(lifts_read_only(sql, MS), "{sql}");
     }
@@ -451,6 +518,12 @@ fn statements_that_leave_read_only() {
         "SELECT * FROM OPENROWSET('MSOLEDBSQL', 'Server=h;', d.dbo.t) AS x",
         "EXEC sp_executesql N'SELECT @a', N'@a int', @a = 1",
         "EXEC ('SELECT 1')",
+        "EXEC (N'SELECT ''가격\\'' AS a')",
+        "EXEC ('EXEC sp_help ''t''')",
+        "EXEC ('sp_help ''t''')",
+        "EXEC dbo.sp_help 't'",
+        "here: SELECT 1",
+        "SELECT noexec_at FROM t",
         "GRANT EXECUTE ON p TO u",
         "EXECUTE AS USER = 'u'",
         "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",

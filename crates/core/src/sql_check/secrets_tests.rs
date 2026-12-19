@@ -185,6 +185,32 @@ fn sqlserver_secret_forms() {
             "EXEC ('CREATE LOGIN u WITH PASSWORD = ''x''')",
             "EXEC ('***')",
         ),
+        // 매개변수와 변수는 이름으로만 안다.
+        (
+            "EXEC dbo.CreateUser @name = 'kim', @password = N'x'",
+            "EXEC dbo.CreateUser @name = '***', @password = '***'",
+        ),
+        (
+            "DECLARE @UserPwd nvarchar(50) = N'x'",
+            "DECLARE @UserPwd nvarchar(50) = '***'",
+        ),
+        (
+            "UPDATE users SET [password] = 'x' WHERE id = 1",
+            "UPDATE users SET [password] = '***' WHERE id = 1",
+        ),
+        (
+            "EXEC [sp_addlogin] 'u', 'x'",
+            "EXEC [sp_addlogin] '***', '***'",
+        ),
+        ("SELECT PWDENCRYPT('x')", "SELECT PWDENCRYPT('***')"),
+        (
+            "ALTER LOGIN u WITH PASSWORD = 0X0200AB HASHED",
+            "ALTER LOGIN u WITH PASSWORD = '***' HASHED",
+        ),
+        (
+            "EXEC dbo.CreateUser @name = 'kim'",
+            "EXEC dbo.CreateUser @name = 'kim'",
+        ),
         // `GO`로 나눈 배치는 따로 본다.
         (
             "ALTER LOGIN u WITH PASSWORD = 'x'\nGO\nSELECT 'a', 0x01",
