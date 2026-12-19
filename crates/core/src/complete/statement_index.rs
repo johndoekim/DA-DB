@@ -9,27 +9,85 @@
 //! 같아야 하므로, 구분 글자가 `;`가 아닌 동안과 `;` 뒤에 같은 줄의 글이 이어지는 자리는 검사점으로 남기지 않는다(뒤
 //! 글이 줄 처음으로 읽힌다).
 //!
-//! 나누는 범위는 검사점부터 커서 뒤 일정 길이까지다. 그 안에서 커서 뒤의 `;`를 찾지 못하면(긴 문장, 닫히지 않은
+//! T-SQL은 `;`를 대개 쓰지 않아 문장을 시작하는 예약어도 경계다([`statement_starts`]). 경계인지는 그 뒤의 토큰 몇 개도
+//! 보아야 안다.
+//!
+//! 나누는 범위는 검사점부터 커서 뒤 일정 길이까지다. 그 안에서 커서 뒤의 경계를 찾지 못하면(긴 문장, 닫히지 않은
 //! 문자열) 범위를 넓혀 다시 나눈다. 범위 끝에서 잘린 토큰은 그 뒤의 `;`를 삼키므로, 찾은 `;`는 늘 글 전체를 나눈
-//! 결과와 같다.
+//! 결과와 같다. 범위 끝이라 뒤를 다 보지 못한 경계는 없는 것으로 보지 않고 범위를 넓힌다.
 
 use std::ops::Range;
 
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Token, TokenKind, tokenize};
+use crate::sql_check::tsql::{START_LOOKAHEAD, statement_starts};
 
-/// 검사점 사이의 최소 거리(바이트). 10 MB 글이면 검사점은 160개 안팎이다.
-const CHECKPOINT_GAP: usize = 64 * 1024;
+/// 검사점 사이의 최소 거리(바이트). 10 MB 글이면 검사점은 160개 안팎이다. 시험은 작은 글로도 검사점과 범위 넓히기를
+/// 자주 지나도록 좁게 잡는다.
+const CHECKPOINT_GAP: usize = if cfg!(test) { 512 } else { 64 * 1024 };
 
 /// 처음 나누는 커서 뒤 길이(바이트). 문장 끝을 찾지 못하면 네 배씩 넓힌다.
-const FIRST_WINDOW: usize = 16 * 1024;
+const FIRST_WINDOW: usize = if cfg!(test) { 16 } else { 16 * 1024 };
 
 /// 커서 문장을 찾는 데 쓰는 검사점. 에디터 하나가 하나 든다.
 #[derive(Debug, Clone)]
 pub struct StatementIndex {
     dialect: SqlDialect,
-    /// 문장 시작 자리. 오름차순이다.
-    checkpoints: Vec<usize>,
+    /// 오름차순이다.
+    checkpoints: Vec<Checkpoint>,
+}
+
+/// 문장이 시작하는 자리. 여기부터 나눠도 글 전체를 나눈 것과 같다.
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    at: usize,
+    /// `at`이 문장의 시작인지 정하느라 본 글의 끝. 이 앞이 바뀌면 다시 정한다.
+    seen: usize,
+}
+
+/// 앞뒤 문장을 가르는 경계.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Boundary {
+    /// 뒤 문장이 시작하는 바이트
+    pub at: usize,
+    /// 앞 문장에 들지 않는 첫 토큰(구분하는 `;` 자신이나 뒤 문장의 첫 토큰)
+    pub end: usize,
+    /// 뒤 문장의 첫 토큰
+    pub next: usize,
+}
+
+impl Boundary {
+    /// `;`나 구분 줄이 아니라 문장을 시작하는 예약어가 가른 자리인지.
+    fn starts_word(&self) -> bool {
+        self.end == self.next
+    }
+}
+
+/// 글의 경계들. 앞에서부터다.
+pub(super) fn boundaries(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Boundary> {
+    let starts = match dialect {
+        SqlDialect::SqlServer => statement_starts(sql, tokens),
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Vec::new(),
+    };
+    let mut starts = starts.into_iter().peekable();
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, token)| {
+            if starts.next_if_eq(&index).is_some() {
+                return Some(Boundary {
+                    at: token.span.start,
+                    end: index,
+                    next: index,
+                });
+            }
+            matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator).then_some(Boundary {
+                at: token.span.end,
+                end: index,
+                next: index + 1,
+            })
+        })
+        .collect()
 }
 
 /// 커서의 문장.
@@ -59,8 +117,10 @@ impl StatementIndex {
 
     /// 글이 바뀌었다. 앞 `same` 바이트만 지난 글과 같다. 그 뒤의 검사점을 버린다.
     pub fn keep_prefix(&mut self, same: usize) {
-        let keep = self.checkpoints.partition_point(|at| *at <= same);
-        self.checkpoints.truncate(keep);
+        // `seen`은 오름차순이 아닐 수 있다(긴 토큰).
+        let changed = self.checkpoints.iter().position(|point| point.seen > same);
+        self.checkpoints
+            .truncate(changed.unwrap_or(self.checkpoints.len()));
     }
 
     /// `len` 바이트 글에서 `cursor`가 든 문장. `read(range)`는 글의 그 바이트 범위다(범위 끝이 글자 중간이면 글자
@@ -76,33 +136,30 @@ impl StatementIndex {
             .checkpoints
             .iter()
             .rev()
-            .find(|at| **at <= cursor)
-            .copied()
-            .unwrap_or(0);
+            .find(|point| point.at <= cursor)
+            .map_or(0, |point| point.at);
         let mut window = FIRST_WINDOW;
         loop {
             let chunk = read(base..len.min(cursor.saturating_add(window)));
             let reached_end = base + chunk.len() >= len;
             let mut start = base;
             let mut stop = None;
-            for token in tokenize(&chunk, self.dialect)
-                .iter()
-                .filter(|token| is_boundary(token))
-            {
-                // 구분 줄은 줄 끝까지 봐야 구분 줄인지 안다(`GO` 뒤의 글).
-                let cut = !reached_end && !chunk[token.span.end..].contains(['\n', '\r']);
-                if cut && token.kind == TokenKind::Separator {
+            let tokens = tokenize(&chunk, self.dialect);
+            for boundary in boundaries(&chunk, &tokens, self.dialect) {
+                if !reached_end && !is_settled(&chunk, &tokens, &boundary) {
                     break;
                 }
-                let end = base + token.span.end;
-                if end <= cursor {
-                    start = end;
-                    if self.restarts_at(&chunk, token) {
-                        self.note(end);
-                    }
-                } else {
-                    stop = Some(end);
+                let at = base + boundary.at;
+                if at > cursor {
+                    stop = Some(at);
                     break;
+                }
+                start = at;
+                if let Some(seen) = self.restarts_at(&chunk, &tokens, &boundary) {
+                    self.note(Checkpoint {
+                        at,
+                        seen: base + seen,
+                    });
                 }
             }
             if stop.is_some() || reached_end {
@@ -116,67 +173,72 @@ impl StatementIndex {
         }
     }
 
-    /// `chunk`의 경계 `token` 바로 뒤부터 새로 나눠도 글 전체를 나눈 것과 같은지.
-    fn restarts_at(&self, chunk: &str, token: &Token) -> bool {
+    /// `chunk`의 경계부터 새로 나눠도 글 전체를 나눈 것과 같으면, 그것을 정하느라 본 글의 끝(`chunk`의 바이트).
+    fn restarts_at(&self, chunk: &str, tokens: &[Token], boundary: &Boundary) -> Option<usize> {
+        if boundary.starts_word() {
+            return is_settled(chunk, tokens, boundary)
+                .then(|| tokens[boundary.next + START_LOOKAHEAD].span.end);
+        }
+        let token = &tokens[boundary.end];
         match self.dialect {
-            SqlDialect::Postgres | SqlDialect::Sqlite => true,
+            SqlDialect::Postgres | SqlDialect::Sqlite => Some(boundary.at),
             // 구분 글자가 `;`로 돌아온 자리여야 한다. `;;`로 바꾼 뒤의 `;;`는 아니다.
             SqlDialect::MySql => {
                 let text = &chunk[token.span.clone()];
                 let default = token.kind == TokenKind::Semicolon
-                    || text.split_whitespace().next_back() == Some(";");
-                default && line_ends_after(chunk, token.span.end)
+                    || text.split_whitespace().nth(1) == Some(";");
+                line_end_after(chunk, boundary.at).filter(|_| default)
             }
-            SqlDialect::SqlServer => line_ends_after(chunk, token.span.end),
+            SqlDialect::SqlServer => line_end_after(chunk, boundary.at),
         }
     }
 
     /// 문장 시작 자리 `at`을 검사점으로 남길지 본다. 마지막 검사점에서 충분히 멀 때만 뒤에 더한다.
-    fn note(&mut self, at: usize) {
-        let far = self
-            .checkpoints
-            .last()
-            .map_or(at >= CHECKPOINT_GAP, |last| at >= last + CHECKPOINT_GAP);
-        if far {
-            self.checkpoints.push(at);
+    fn note(&mut self, point: Checkpoint) {
+        let last = self.checkpoints.last().map_or(0, |last| last.at);
+        if point.at >= last + CHECKPOINT_GAP {
+            self.checkpoints.push(point);
         }
     }
 }
 
-/// 문장의 경계인 토큰인지.
-fn is_boundary(token: &Token) -> bool {
-    matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator)
+/// `chunk` 뒤에 글이 더 있어도 `boundary`가 그대로인지. 범위 끝에서는 뒤를 다 보지 못했거나 토큰이 잘렸을 수 있다.
+fn is_settled(chunk: &str, tokens: &[Token], boundary: &Boundary) -> bool {
+    if boundary.starts_word() {
+        return boundary.next + START_LOOKAHEAD < tokens.len();
+    }
+    // 구분 줄은 줄 끝까지 봐야 구분 줄인지 안다(`GO` 뒤의 글).
+    tokens[boundary.end].kind != TokenKind::Separator || chunk[boundary.at..].contains(['\n', '\r'])
 }
 
-/// `at` 뒤로 같은 줄에 글이 없는지.
-fn line_ends_after(text: &str, at: usize) -> bool {
-    text[at..]
-        .trim_start_matches([' ', '\t'])
-        .starts_with(['\n', '\r'])
+/// `at` 뒤로 같은 줄에 글이 없으면 그 줄바꿈의 끝.
+fn line_end_after(text: &str, at: usize) -> Option<usize> {
+    let rest = text[at..].trim_start_matches([' ', '\t']);
+    rest.starts_with(['\n', '\r'])
+        .then(|| text.len() - rest.len() + 1)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CHECKPOINT_GAP, CursorStatement, StatementIndex, is_boundary};
+    use super::{CHECKPOINT_GAP, CursorStatement, StatementIndex, boundaries};
     use crate::sql_check::SqlDialect;
     use crate::sql_check::lexer::tokenize;
 
     /// 글 전체를 나눠 정한 커서 문장(끝 `;` 포함).
     fn expected(text: &str, cursor: usize, dialect: SqlDialect) -> std::ops::Range<usize> {
-        let semicolons: Vec<usize> = tokenize(text, dialect)
+        let starts: Vec<usize> = boundaries(text, &tokenize(text, dialect), dialect)
             .iter()
-            .filter(|token| is_boundary(token))
-            .map(|token| token.span.end)
+            .map(|boundary| boundary.at)
             .collect();
-        let start = semicolons
+        let start = starts
             .iter()
             .rev()
-            .find(|end| **end <= cursor)
+            .find(|start| **start <= cursor)
             .copied()
             .unwrap_or(0);
-        let end = semicolons
+        let end = starts
             .iter()
-            .find(|end| **end > cursor)
+            .find(|start| **start > cursor)
             .copied()
             .unwrap_or(text.len());
         start..end
@@ -221,6 +283,14 @@ mod tests {
             SqlDialect::SqlServer,
             &[
                 "SELECT a FROM t;\n",
+                "SELECT a FROM t x\n",
+                "WITH c AS (SELECT 1 a) SELECT a FROM c\n",
+                "INSERT INTO t\n\nSELECT 1 ",
+                "IF EXISTS (SELECT 1) UPDATE t SET a = 1 ELSE BEGIN\n",
+                "DROP TABLE IF EXISTS t -- 지운다\n",
+                "CASE WHEN a THEN 1 END\n",
+                "CREATE OR ALTER PROCEDURE p @a int AS\n",
+                ")",
                 "SELECT 1; GO\n",
                 "SELECT [a\nGO\nb]\nGO\n",
                 "GO 3 -- 세 번\n",
@@ -243,6 +313,60 @@ mod tests {
         );
     }
 
+    /// 검사점 바로 뒤를 고쳐 그 자리가 더는 문장의 시작이 아니게 되면 검사점도 버린다.
+    #[test]
+    fn edits_next_to_a_checkpoint() {
+        let cases = [
+            (SqlDialect::Postgres, "SELECT 1;\n"),
+            (SqlDialect::MySql, "SELECT 1;\n"),
+            (SqlDialect::SqlServer, "SELECT 1;\n"),
+            (SqlDialect::SqlServer, "SELECT 1 a\nGO\n"),
+            (SqlDialect::SqlServer, "SELECT 1 a\n"),
+            (SqlDialect::SqlServer, "IF EXISTS (SELECT 1) PRINT 1\n"),
+            (SqlDialect::SqlServer, "MERGE t USING s ON 1 = 1\n"),
+            (
+                SqlDialect::SqlServer,
+                "WITH x AS (SELECT 1 a) SELECT a FROM x\n",
+            ),
+        ];
+        for (dialect, piece) in cases {
+            let text = piece.repeat(CHECKPOINT_GAP * 3 / piece.len());
+            let mut index = StatementIndex::new(dialect);
+            at(&mut index, &text, text.len());
+            let first = index.checkpoints.first().expect("검사점이 있다").at;
+            for cut in first - 2..first + 12 {
+                for insert in ["X", " JOIN ", "GO", "(", "/*", " ", "\n"] {
+                    let mut index = index.clone();
+                    let mut text = text.clone();
+                    text.insert_str(cut, insert);
+                    index.keep_prefix(cut);
+                    for cursor in [cut, cut + insert.len(), first + 30, first + 300] {
+                        assert_eq!(
+                            at(&mut index, &text, cursor).range,
+                            expected(&text, cursor, dialect),
+                            "{dialect:?} {piece:?} {cut}에 {insert:?}, 커서 {cursor}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `;`가 없는 T-SQL 글에서도 커서 근처만 나눈다.
+    #[test]
+    fn statements_without_semicolons_leave_checkpoints() {
+        let text = "SELECT a FROM t x\n".repeat(CHECKPOINT_GAP / 4);
+        let mut index = StatementIndex::new(SqlDialect::SqlServer);
+        at(&mut index, &text, text.len());
+        let mut read = 0;
+        let statement = index.statement_at(text.len(), text.len(), |range| {
+            read += range.len();
+            text[range].to_owned()
+        });
+        assert_eq!(statement.text, "SELECT a FROM t x\n");
+        assert!(read <= CHECKPOINT_GAP * 2, "{read}바이트를 읽었다");
+    }
+
     fn random_edits(dialect: SqlDialect, pieces: &[&str]) {
         let mut text = String::new();
         let mut seed: u64 = 7;
@@ -250,11 +374,11 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             usize::try_from(seed >> 33).unwrap_or(0)
         };
-        while text.len() < 400 * 1024 {
+        while text.len() < 8 * 1024 {
             text.push_str(pieces[next() % pieces.len()]);
         }
         let mut index = StatementIndex::new(dialect);
-        for _ in 0..200 {
+        for _ in 0..2_000 {
             // 글자 경계의 자리를 하나 골라 조각을 넣거나 지운다.
             let mut cut = next() % text.len();
             while !text.is_char_boundary(cut) {

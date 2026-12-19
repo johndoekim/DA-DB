@@ -34,7 +34,7 @@ mod module_name;
 mod secrets;
 mod sort;
 mod source;
-mod tsql;
+pub(crate) mod tsql;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use module_name::rename_module;

@@ -397,17 +397,64 @@ fn cursor_key(sql: &str, token: &Token) -> String {
     identifier_name(sql, token, SqlDialect::SqlServer).to_lowercase()
 }
 
+/// 자동완성이 문장을 가르는 자리: 문장을 시작하는 예약어의 토큰 위치(오름차순).
+///
+/// 실행([`batch_ranges`])과 달리 빈 줄이 없어도 가르고 블록과 프로시저 본문 안도 가른다. 앞 문장의 별칭이 뒤 문장의
+/// 후보에 섞이지 않게 하려는 것이라 좁게 볼수록 낫다. `WITH x AS (…)`와 본문, `INSERT … SELECT`는 한 문장이다.
+///
+/// 가른 자리마다 처음부터 다시 훑는다. 그래서 어느 자리부터 나눠도 글 전체를 나눈 것과 같다. 예약어가 문장을
+/// 시작하는지는 뒤 토큰 [`START_LOOKAHEAD`]개까지만 보고 안다.
+pub(crate) fn statement_starts(sql: &str, tokens: &[Token]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut scanner = Scanner::new(sql, tokens);
+    let mut parens = 0_usize;
+    for (index, token) in tokens.iter().enumerate() {
+        let was_fresh = std::mem::replace(&mut scanner.fresh, false);
+        match token.kind {
+            TokenKind::LParen => parens += 1,
+            TokenKind::RParen => parens = parens.saturating_sub(1),
+            TokenKind::Semicolon | TokenKind::Separator => {
+                scanner = Scanner::new(sql, tokens);
+                parens = 0;
+            }
+            TokenKind::Word if parens == 0 && scanner.reads(index) => {
+                let main_of_with = scanner.absorbs == Absorbs::WithMain;
+                if !scanner.block_word(index, was_fresh) {
+                    scanner.lead(index, was_fresh || names_cte(sql, tokens, index));
+                }
+                let lead = scanner.out.leads.last().copied();
+                if let Some(lead) = lead.filter(|lead| lead.at == index && !main_of_with) {
+                    starts.push(index);
+                    scanner = Scanner::new(sql, tokens);
+                    scanner.fresh = false;
+                    scanner.open_statement(index, lead.word);
+                }
+            }
+            _ => {}
+        }
+    }
+    starts
+}
+
+/// [`statement_starts`]가 예약어 뒤에서 보는 토큰 수(`CREATE OR ALTER VIEW`, `WITH x AS (`).
+pub(crate) const START_LOOKAHEAD: usize = 3;
+
+/// `index`의 `WITH`가 CTE를 정의하는지(`WITH x AS (`, `WITH x (a, b) AS`). 테이블 힌트(`WITH (NOLOCK)`)나
+/// `WITH EXECUTE AS OWNER`는 아니다.
+fn names_cte(sql: &str, tokens: &[Token], index: usize) -> bool {
+    let kind = |index: usize| tokens.get(index).map(|token| token.kind.clone());
+    tokens[index].is_word(sql, "WITH")
+        && tokens.get(index + 1).is_some_and(Token::is_name)
+        && (kind(index + 2) == Some(TokenKind::LParen)
+            || (tokens
+                .get(index + 2)
+                .is_some_and(|token| token.is_word(sql, "AS"))
+                && kind(index + 3) == Some(TokenKind::LParen)))
+}
+
 /// 배치의 토큰들을 훑어 문장을 시작하는 예약어와 나눌 수 있는 자리를 찾는다. 괄호 안은 보지 않는다.
 fn scan(sql: &str, tokens: &[Token]) -> Scan {
-    let mut scanner = Scanner {
-        sql,
-        tokens,
-        out: Scan::default(),
-        open: Vec::new(),
-        absorbs: Absorbs::Nothing,
-        expects_body: false,
-        fresh: true,
-    };
+    let mut scanner = Scanner::new(sql, tokens);
     let mut parens = 0_usize;
     for (index, token) in tokens.iter().enumerate() {
         let was_fresh = std::mem::replace(&mut scanner.fresh, false);
@@ -416,9 +463,7 @@ fn scan(sql: &str, tokens: &[Token]) -> Scan {
             TokenKind::RParen => parens = parens.saturating_sub(1),
             TokenKind::Semicolon if parens == 0 => scanner.semicolon(index),
             TokenKind::Word
-                if parens == 0
-                    && !(index > 0 && tokens[index - 1].kind == TokenKind::Dot)
-                    && !scanner.block_word(index, was_fresh) =>
+                if parens == 0 && scanner.reads(index) && !scanner.block_word(index, was_fresh) =>
             {
                 scanner.lead(index, was_fresh);
                 if scanner.out.module.is_some() {
@@ -456,7 +501,24 @@ struct Scanner<'a> {
     fresh: bool,
 }
 
-impl Scanner<'_> {
+impl<'a> Scanner<'a> {
+    fn new(sql: &'a str, tokens: &'a [Token]) -> Self {
+        Self {
+            sql,
+            tokens,
+            out: Scan::default(),
+            open: Vec::new(),
+            absorbs: Absorbs::Nothing,
+            expects_body: false,
+            fresh: true,
+        }
+    }
+
+    /// `index`의 낱말을 예약어로 읽는지. `.` 뒤의 낱말은 이름이다.
+    fn reads(&self, index: usize) -> bool {
+        index == 0 || self.tokens[index - 1].kind != TokenKind::Dot
+    }
+
     fn is(&self, index: usize, word: &str) -> bool {
         self.tokens
             .get(index)
@@ -565,7 +627,7 @@ impl Scanner<'_> {
 }
 
 /// 문장이 배치 끝까지 본문인 객체를 만들거나 고치는지.
-pub(super) fn creates_module(sql: &str, statement: &[Token]) -> bool {
+pub(crate) fn creates_module(sql: &str, statement: &[Token]) -> bool {
     statement
         .first()
         .is_some_and(|token| token.is_word(sql, "CREATE") || token.is_word(sql, "ALTER"))

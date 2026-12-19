@@ -150,13 +150,13 @@ pub(super) fn blocks(sql: &str, tokens: &[Token], slots: &[Option<RelationPlace>
 }
 
 /// `open` 괄호가 블록이면 바깥 관계를 보는지. CTE 본문(`AS (`, `AS MATERIALIZED (`)과 파생 테이블(관계 자리 바로 뒤의
-/// 괄호)은 보지 않는다. `LATERAL (`과 식 안의 괄호는 본다.
+/// 괄호)은 보지 않는다. `LATERAL (`, T-SQL `APPLY (`와 식 안의 괄호는 본다.
 fn sees_outside(sql: &str, tokens: &[Token], slots: &[Option<RelationPlace>], open: usize) -> bool {
     let Some(before) = open.checked_sub(1) else {
         return true;
     };
     let previous = &tokens[before];
-    if previous.is_word(sql, "lateral") {
+    if previous.is_word(sql, "lateral") || previous.is_word(sql, "apply") {
         return true;
     }
     !(previous.is_word(sql, "as")
@@ -228,7 +228,7 @@ pub(super) fn visible_relations(
     };
     finder.define_ctes();
     let block = blocks.at(before);
-    let (relations, sources) = match reach {
+    let (mut relations, sources): (Vec<RelationRef>, _) = match reach {
         Reach::Visible => (
             blocks
                 .visible(block)
@@ -247,7 +247,25 @@ pub(super) fn visible_relations(
             (relations, found.sources)
         }
     };
+    if dialect == SqlDialect::SqlServer {
+        drop_alias_targets(&mut relations);
+    }
     Visible { relations, sources }
+}
+
+/// T-SQL `UPDATE x SET … FROM t x`, `DELETE x FROM t x`의 첫 `x`는 관계가 아니라 뒤에서 붙인 별칭이다.
+fn drop_alias_targets(relations: &mut Vec<RelationRef>) {
+    let aliases: Vec<Box<str>> = relations
+        .iter()
+        .filter_map(|relation| relation.alias.clone())
+        .collect();
+    relations.retain(|relation| {
+        relation.alias.is_some()
+            || relation.schema.is_some()
+            || !aliases
+                .iter()
+                .any(|alias| same_name(alias, &relation.name, SqlDialect::SqlServer))
+    });
 }
 
 /// 관계를 찾는 데 쓰는 값.
@@ -408,10 +426,12 @@ impl Finder<'_> {
         })
     }
 
-    /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`)와 문장 첫 낱말이 아닌
-    /// `TABLE`(`CREATE TABLE`)이다. 문장 첫 `TABLE t`(PostgreSQL)는 읽는다.
+    /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`), T-SQL `INSERT t`와 문장 첫 낱말이
+    /// 아닌 `TABLE`(`CREATE TABLE`)이다. 문장 첫 `TABLE t`(PostgreSQL)는 읽는다.
     fn role_of(&self, slot: usize) -> RelationRole {
-        let target = self.word_at(slot, "into") || (slot > 0 && self.word_at(slot, "table"));
+        let target = self.word_at(slot, "into")
+            || self.word_at(slot, "insert")
+            || (slot > 0 && self.word_at(slot, "table"));
         if target {
             RelationRole::Target
         } else {

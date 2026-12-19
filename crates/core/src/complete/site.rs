@@ -6,11 +6,13 @@
 use std::ops::Range;
 
 use super::scope::{Reach, blocks, visible_relations};
+use super::statement_index::boundaries;
 use super::{CompletionSite, KeywordCase, Place, RelationPlace, StarSources, TypeSlot};
 use crate::ident::is_quoted_keyword;
 use crate::sql_check::SqlDialect;
 pub(super) use crate::sql_check::lexer::identifier_name;
 use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex, quoted_ident_closed};
+use crate::sql_check::tsql::creates_module;
 
 /// 절을 여는 키워드. 쉼표가 `FROM` 목록 안인지 가릴 때 같은 괄호 깊이에서 가장 가까운 것을 본다.
 const CLAUSE_WORDS: &[&str] = &[
@@ -166,22 +168,18 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
     {
         return nothing;
     }
-    let mut typed = typed_word(sql, cursor);
+    let mut typed = typed_word(sql, cursor, dialect);
     if sql[typed.clone()].starts_with(|c: char| c.is_ascii_digit()) {
         return nothing;
     }
 
     // 커서 앞의 마지막 경계(`;`, 구분 줄) 뒤부터 커서 뒤의 첫 경계 앞까지가 커서의 문장이다.
-    let is_boundary =
-        |token: &Token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator);
-    let start = tokens
-        .iter()
-        .rposition(|token| is_boundary(token) && token.span.end <= cursor)
-        .map_or(0, |at| at + 1);
-    let end = tokens[start..]
-        .iter()
-        .position(is_boundary)
-        .map_or(tokens.len(), |at| start + at);
+    let boundaries = boundaries(sql, &tokens, dialect);
+    let after = boundaries.partition_point(|boundary| boundary.at <= cursor);
+    let start = boundaries[..after].last().map_or(0, |last| last.next);
+    let end = boundaries
+        .get(after)
+        .map_or(tokens.len(), |boundary| boundary.end);
     let statement = &tokens[start..end];
 
     let slots = relation_slots(sql, statement, dialect);
@@ -271,8 +269,8 @@ fn keyword_case(sql: &str, before: &[Token], typed: &str) -> KeywordCase {
 }
 
 /// 커서 바로 앞이 `SELECT` 목록의 `*`나 `[스키마.]이름.*`이면 그 범위(바이트)와 이름. 목록 자리는 `*`(또는 이름)
-/// 앞이 `SELECT`·`DISTINCT`·`ALL`·쉼표이거나 `DISTINCT ON (…)`의 닫는 괄호인 것으로 본다. 곱하기(`a *`)와
-/// `count(*)`는 아니다.
+/// 앞이 `SELECT`·`DISTINCT`·`ALL`·쉼표이거나 `DISTINCT ON (…)`의 닫는 괄호인 것으로 본다. T-SQL은 `TOP (…)`도
+/// 건너뛴다. 곱하기(`a *`)와 `count(*)`는 아니다.
 fn star_at(
     sql: &str,
     tokens: &[Token],
@@ -286,6 +284,8 @@ fn star_at(
         return None;
     }
     let list_start = |at: Option<usize>| {
+        let top = at.filter(|_| dialect == SqlDialect::SqlServer);
+        let at = top.and_then(|at| before_top(sql, tokens, at)).or(at);
         at.is_some_and(|at| {
             let token = &tokens[at];
             token.kind == TokenKind::Comma
@@ -320,20 +320,29 @@ fn star_at(
 
 /// `close`(닫는 괄호)가 `DISTINCT ON (…)`의 괄호를 닫는지.
 fn closes_distinct_on(sql: &str, tokens: &[Token], close: usize) -> bool {
-    let mut depth = 0_usize;
-    for at in (0..close).rev() {
-        match tokens[at].kind {
-            TokenKind::RParen => depth += 1,
-            TokenKind::LParen if depth == 0 => {
-                return at >= 2
-                    && tokens[at - 1].is_word(sql, "on")
-                    && tokens[at - 2].is_word(sql, "distinct");
-            }
-            TokenKind::LParen => depth -= 1,
-            _ => {}
-        }
+    element_paren(tokens, close).is_some_and(|open| {
+        open >= 2
+            && tokens[open - 1].is_word(sql, "on")
+            && tokens[open - 2].is_word(sql, "distinct")
+    })
+}
+
+/// `last` 토큰이 T-SQL `TOP 수`·`TOP (식)`과 뒤의 `PERCENT`·`WITH TIES`를 끝내면 `TOP` 앞의 토큰.
+fn before_top(sql: &str, tokens: &[Token], last: usize) -> Option<usize> {
+    let is = |at: usize, word: &str| tokens[at].is_word(sql, word);
+    let mut at = last;
+    if is(at, "ties") && at >= 2 && is(at - 1, "with") {
+        at -= 2;
     }
-    false
+    if is(at, "percent") {
+        at = at.checked_sub(1)?;
+    }
+    let count = match tokens[at].kind {
+        TokenKind::RParen => element_paren(tokens, at)?,
+        _ => at,
+    };
+    let top = count.checked_sub(1)?;
+    is(top, "top").then(|| top.checked_sub(1))?
 }
 
 /// 커서가 주석 안인지. 줄 주석은 줄 끝(주석 끝)도 안이고, 블록 주석은 닫혔으면 끝이 밖이다. 닫히지 않은 블록
@@ -360,12 +369,18 @@ fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize) -> bool {
     })
 }
 
-/// 커서 바로 앞의 단어 글자 범위. 단어 글자는 토크나이저와 같다(ASCII 영숫자, `_`, `$`, 비ASCII).
-fn typed_word(sql: &str, cursor: usize) -> Range<usize> {
+/// 커서 바로 앞의 단어 글자 범위. 단어 글자는 토크나이저와 같다(ASCII 영숫자, `_`, `$`, 비ASCII). T-SQL은 변수(`@x`)와
+/// 임시 테이블(`#t`)의 첫 글자도 단어라, 앞 글자를 뺀 이름으로 후보를 내지 않는다.
+fn typed_word(sql: &str, cursor: usize, dialect: SqlDialect) -> Range<usize> {
+    let tsql = dialect == SqlDialect::SqlServer;
     let start = sql[..cursor]
         .bytes()
         .rposition(|byte| {
-            !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80)
+            !(byte.is_ascii_alphanumeric()
+                || byte == b'_'
+                || byte == b'$'
+                || byte >= 0x80
+                || (tsql && matches!(byte, b'@' | b'#')))
         })
         .map_or(0, |at| at + 1);
     start..cursor
@@ -396,6 +411,7 @@ struct Frame {
 /// - 관계 자리가 아닌 `FROM`·`UPDATE`와 `DISTINCT ON`의 `ON`은 절을 바꾸지 않는다(#65 25-2).
 /// - MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
 ///   자리다. 문장 중간의 `DESC`는 정렬 방향이다.
+/// - T-SQL은 [`tsql_slot`]도 본다.
 fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     let mysql = dialect == SqlDialect::MySql;
     let mut frames = vec![Frame {
@@ -455,6 +471,8 @@ fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
                         .then_some(RelationPlace::Plain)
                 } else if describes || token.is_word(sql, "into") || token.is_word(sql, "table") {
                     Some(RelationPlace::Plain)
+                } else if dialect == SqlDialect::SqlServer {
+                    tsql_slot(sql, token)
                 } else {
                     None
                 };
@@ -487,6 +505,22 @@ fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     }
 }
 
+/// T-SQL에만 있는 관계 자리. `MERGE [INTO] t USING s`, `INTO`·`FROM` 없는 `INSERT t`·`DELETE t`, `APPLY (…) 별칭`이다.
+fn tsql_slot(sql: &str, token: &Token) -> Option<RelationPlace> {
+    let is_any = |words: &[&str]| words.iter().any(|word| token.is_word(sql, word));
+    if is_any(&["using", "apply"]) {
+        Some(RelationPlace::WithAlias)
+    } else if is_any(&["merge", "insert", "delete"]) {
+        Some(RelationPlace::Plain)
+    } else {
+        None
+    }
+}
+
+/// 뒤의 관계를 읽기는 하지만 치는 중에는 관계만 내지 않는 T-SQL 낱말. `INSERT` 뒤에는 `INTO`가, `APPLY` 뒤에는 함수가
+/// 더 흔하다.
+const READ_ONLY_SLOTS: &[&str] = &["insert", "delete", "apply"];
+
 /// `at` 토큰 바로 뒤가 관계 자리인지. `ONLY`, `LATERAL`은 건너뛰고 그 앞을 본다.
 fn slot_before(
     sql: &str,
@@ -497,7 +531,11 @@ fn slot_before(
     while is_prefix(sql, &tokens[at]) {
         at = at.checked_sub(1)?;
     }
-    slots[at]
+    slots[at].filter(|_| {
+        !READ_ONLY_SLOTS
+            .iter()
+            .any(|word| tokens[at].is_word(sql, word))
+    })
 }
 
 /// `at` 토큰 바로 뒤가 `FROM`·`JOIN` 관계의 별칭 자리인지. 관계 이름(`[스키마 .] 이름`) 바로 뒤나 그 뒤의 `AS`
@@ -592,6 +630,11 @@ fn place_at(
 
 /// `last` 토큰 바로 뒤가 타입 이름 자리([`Place::Type`])면 그 종류.
 fn type_slot(sql: &str, tokens: &[Token], last: usize, dialect: SqlDialect) -> Option<TypeSlot> {
+    if dialect == SqlDialect::SqlServer
+        && let Some(slot) = tsql_type_slot(sql, tokens, last)
+    {
+        return Some(slot);
+    }
     let token = &tokens[last];
     if token.kind == TokenKind::Other {
         // `::`. 토크나이저는 `:`를 하나씩 낸다. 붙어 있어야 한다.
@@ -614,11 +657,54 @@ fn type_slot(sql: &str, tokens: &[Token], last: usize, dialect: SqlDialect) -> O
     defines_column(sql, tokens, last, dialect).then_some(TypeSlot::Column)
 }
 
-/// `as`(토큰 `at`)가 `CAST(… AS`의 `AS`인지. 같은 괄호 깊이를 거슬러 올라가 여는 괄호 앞이 `CAST`여야 한다.
+/// T-SQL에만 있는 타입 자리. `CONVERT(타입, 식)`, `DECLARE @x 타입`과 프로시저·함수의 매개변수, `ALTER COLUMN 이름 타입`.
+fn tsql_type_slot(sql: &str, tokens: &[Token], last: usize) -> Option<TypeSlot> {
+    let previous = last.checked_sub(1)?;
+    let is_any = |at: usize, words: &[&str]| words.iter().any(|word| tokens[at].is_word(sql, word));
+    if tokens[last].kind == TokenKind::LParen {
+        return is_any(previous, &["convert", "try_convert"]).then_some(TypeSlot::Conversion);
+    }
+    let name = if is_any(last, &["as"]) {
+        previous
+    } else {
+        last
+    };
+    let alters_column = tokens[last].is_name()
+        && previous > 0
+        && is_any(previous, &["column"])
+        && is_any(previous - 1, &["alter"])
+        && alters_table(sql, tokens);
+    (alters_column || declares_variable(sql, tokens, name)).then_some(TypeSlot::Column)
+}
+
+/// 토큰 `at`이 타입을 붙여 선언하는 변수(`DECLARE @a int, @b`)나 매개변수(`CREATE PROCEDURE p @a int, @b`)인지.
+fn declares_variable(sql: &str, tokens: &[Token], at: usize) -> bool {
+    let is_variable = |at: usize| {
+        tokens[at].kind == TokenKind::Other && sql[tokens[at].span.clone()].starts_with('@')
+    };
+    let Some(previous) = at.checked_sub(1).filter(|_| is_variable(at)) else {
+        return false;
+    };
+    let after_comma = tokens[previous].kind == TokenKind::Comma;
+    if tokens[0].is_word(sql, "declare") {
+        return previous == 0 || (after_comma && element_paren(tokens, previous).is_none());
+    }
+    // 본문은 매개변수의 `AS`(`@a AS int`)가 아닌 `AS` 뒤다.
+    let in_body = (1..at).any(|at| tokens[at].is_word(sql, "as") && !is_variable(at - 1));
+    creates_module(sql, tokens)
+        && !in_body
+        && (after_comma || tokens[previous].kind == TokenKind::LParen || tokens[previous].is_name())
+}
+
+/// `as`(토큰 `at`)가 `CAST(… AS`의 `AS`인지. 같은 괄호 깊이를 거슬러 올라가 여는 괄호 앞이 `CAST`(T-SQL은 `TRY_CAST`,
+/// `PARSE`, `TRY_PARSE`도)여야 한다. 이 이름들은 다른 방언에 없어 방언을 가리지 않는다.
 fn casts_to(sql: &str, tokens: &[Token], at: usize) -> bool {
     opening_paren(tokens, at).is_some_and(|open| {
-        open.checked_sub(1)
-            .is_some_and(|name| tokens[name].is_word(sql, "cast"))
+        open.checked_sub(1).is_some_and(|name| {
+            ["cast", "try_cast", "parse", "try_parse"]
+                .iter()
+                .any(|word| tokens[name].is_word(sql, word))
+        })
     })
 }
 
@@ -661,10 +747,10 @@ fn defines_column(sql: &str, tokens: &[Token], at: usize, dialect: SqlDialect) -
     }
 }
 
-/// 쉼표(토큰 `comma`)를 담은 괄호의 여는 괄호.
-fn element_paren(tokens: &[Token], comma: usize) -> Option<usize> {
+/// 토큰 `at`(쉼표나 닫는 괄호)을 담은 괄호의 여는 괄호.
+fn element_paren(tokens: &[Token], at: usize) -> Option<usize> {
     let mut depth = 0_usize;
-    for index in (0..comma).rev() {
+    for index in (0..at).rev() {
         match tokens[index].kind {
             TokenKind::RParen => depth += 1,
             TokenKind::LParen if depth == 0 => return Some(index),
@@ -676,11 +762,15 @@ fn element_paren(tokens: &[Token], comma: usize) -> Option<usize> {
 }
 
 /// 여는 괄호(토큰 `open`)가 `CREATE [낱말…] TABLE [IF NOT EXISTS] [스키마.]이름 (`의 괄호인지. 괄호 없는
-/// `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`는 아니다.
+/// `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`는 아니다. T-SQL은 이름 없는 `TABLE (`도 맞다
+/// (`DECLARE @t TABLE (`, `CREATE TYPE … AS TABLE (`).
 fn creates_table(sql: &str, tokens: &[Token], open: usize) -> bool {
     let Some(mut at) = open.checked_sub(1) else {
         return false;
     };
+    if at > 0 && tokens[at].is_word(sql, "table") {
+        return true;
+    }
     if !tokens[at].is_name() {
         return false;
     }

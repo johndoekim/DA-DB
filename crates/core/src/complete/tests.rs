@@ -409,18 +409,235 @@ fn sqlserver_keyword_list_is_sorted() {
     }
 }
 
-/// `GO` 줄은 문장의 경계라 앞 배치의 테이블이 보이지 않는다.
-#[test]
-fn go_line_bounds_the_statement() {
-    let sql = "SELECT * FROM a x\nGO\nSELECT  FROM b y";
-    let cursor = sql.rfind(" FROM").unwrap();
-    let site = completion_site(sql, cursor, SqlDialect::SqlServer);
-    let names: Vec<&str> = site
+fn tsql_site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::SqlServer)
+}
+
+/// 보이는 관계를 `[스키마.]이름[ 별칭]`으로.
+fn tsql_relations(marked: &str) -> Vec<String> {
+    tsql_site(marked)
         .relations
         .iter()
-        .filter_map(|relation| relation.alias.as_deref())
-        .collect();
-    assert_eq!(names, ["y"]);
+        .map(|relation| {
+            let mut text = String::new();
+            if let Some(schema) = &relation.schema {
+                text.push_str(schema);
+                text.push('.');
+            }
+            text.push_str(&relation.name);
+            if let Some(alias) = &relation.alias {
+                text.push(' ');
+                text.push_str(alias);
+            }
+            text
+        })
+        .collect()
+}
+
+/// `;` 없이 이어 쓴 문장도 가른다. 앞뒤 문장의 테이블이 보이지 않는다.
+#[test]
+fn tsql_statement_starts_bound_the_statement() {
+    for marked in [
+        "SELECT * FROM a x\nGO\nSELECT | FROM b y",
+        "SELECT * FROM a x;\nSELECT | FROM b y\nSELECT * FROM c z",
+        "SELECT * FROM a x\n\nSELECT | FROM b y\n\nSELECT * FROM c z",
+        "SELECT * FROM a x\nSELECT | FROM b y\nDELETE FROM c",
+        "UPDATE a SET i = 1 SELECT | FROM b y",
+        "IF EXISTS (SELECT 1 FROM a x) SELECT | FROM b y ELSE DELETE FROM c",
+        "CREATE PROCEDURE p @i int AS\nBEGIN\n  SELECT * FROM a x\n  SELECT | FROM b y\nEND",
+        "DECLARE c CURSOR FOR SELECT i FROM a\nOPEN c\nSELECT | FROM b y",
+        "WITH a AS (SELECT 1 i) SELECT * FROM a\nSELECT | FROM b y",
+    ] {
+        assert_eq!(tsql_relations(marked), ["b y"], "{marked}");
+    }
+    // 새 문장을 칠 빈 자리에서는 다음 문장의 것도 보이지 않는다.
+    for marked in ["|\n\nSELECT * FROM a x", "SELECT 1;\n|\nSELECT * FROM a x"] {
+        assert!(tsql_relations(marked).is_empty(), "{marked}");
+    }
+}
+
+/// 문장 안의 예약어에서는 가르지 않는다.
+#[test]
+fn tsql_statement_keeps_its_parts() {
+    for (marked, relations) in [
+        ("INSERT INTO a\n\nSELECT | FROM b y", vec!["a", "b y"]),
+        ("INSERT a (|) SELECT i FROM b y", vec!["a", "b y"]),
+        ("UPDATE a\n\nSET i = | FROM b y", vec!["a", "b y"]),
+        (
+            "SELECT i FROM a x UNION ALL\n\nSELECT | FROM b y",
+            vec!["b y"],
+        ),
+        (
+            "MERGE dbo.a AS x USING b AS y ON x.i = y.i\n\nWHEN MATCHED THEN UPDATE SET i = |",
+            vec!["dbo.a x", "b y"],
+        ),
+        ("DROP TABLE IF EXISTS a, |", vec![]),
+        (
+            "SELECT * FROM a x INNER MERGE JOIN b y ON |",
+            vec!["a x", "b y"],
+        ),
+        (
+            "SELECT * FROM a x ORDER BY i OFFSET 1 ROWS FETCH NEXT | ROWS ONLY",
+            vec!["a x"],
+        ),
+    ] {
+        assert_eq!(tsql_relations(marked), relations, "{marked}");
+    }
+    // CTE와 본문은 한 문장이다. 앞에 `;`를 빠뜨려도 그렇다.
+    for marked in [
+        "WITH c AS (SELECT 1 AS n)\n\nSELECT | FROM c",
+        "SELECT * FROM a x\nWITH c (n) AS (SELECT 1)\nSELECT | FROM c",
+        "CREATE VIEW v AS WITH c AS (SELECT 1 AS n) SELECT | FROM c",
+    ] {
+        let site = tsql_site(marked);
+        assert_eq!(site.relations.len(), 1, "{marked}");
+        assert!(
+            matches!(&site.relations[0].source, RelationSource::Derived(columns) if columns.columns.len() == 1),
+            "{marked}"
+        );
+    }
+}
+
+/// `UPDATE x … FROM t x`의 `x`는 별칭이라 관계로 세지 않는다.
+#[test]
+fn tsql_update_target_may_be_an_alias() {
+    assert_eq!(
+        tsql_relations("UPDATE x SET i = | FROM dbo.a x JOIN b y ON 1 = 1"),
+        ["dbo.a x", "b y"]
+    );
+    assert_eq!(tsql_relations("DELETE x FROM dbo.a x WHERE |"), ["dbo.a x"]);
+    assert_eq!(tsql_relations("DELETE a WHERE |"), ["a"]);
+    // 스키마를 붙였으면 별칭이 아니라 테이블이다.
+    assert_eq!(
+        tsql_relations("UPDATE dbo.x SET i = | FROM dbo.a x"),
+        ["dbo.x", "dbo.a x"]
+    );
+}
+
+/// `INTO`·`FROM` 없이도 쓰지만, 치는 중에는 `INTO`·`FROM`·`TOP`도 낼 수 있어야 한다.
+#[test]
+fn tsql_insert_and_delete_without_into() {
+    for marked in ["INSERT |", "DELETE |"] {
+        assert_eq!(tsql_site(marked).place, Place::General, "{marked}");
+    }
+    // 넣는 테이블은 `*`가 내는 열이 아니다.
+    assert_eq!(tsql_relations("INSERT a SELECT *| FROM b y"), ["b y"]);
+}
+
+/// `APPLY (…)`는 앞 관계를 보고, 붙인 별칭은 뒤에서 보인다.
+#[test]
+fn tsql_apply_is_lateral() {
+    assert_eq!(
+        tsql_relations("SELECT * FROM a x CROSS APPLY (SELECT | FROM b y) z"),
+        ["b y", "a x"]
+    );
+    assert_eq!(
+        tsql_relations("SELECT | FROM a x OUTER APPLY (SELECT i FROM b) z"),
+        ["a x", "z"]
+    );
+    assert_eq!(
+        tsql_site("SELECT * FROM a x CROSS APPLY |").place,
+        Place::General
+    );
+}
+
+/// 변수와 임시 테이블의 이름으로 카탈로그의 이름을 내지 않는다. `@`·`#`까지 친 단어다.
+#[test]
+fn tsql_variables_and_temporary_tables_are_typed_whole() {
+    for (marked, typed) in [
+        ("SELECT @na|", "@na"),
+        ("SELECT @@ro|", "@@ro"),
+        ("SELECT * FROM #te|", "#te"),
+        ("SELECT * FROM ##te|", "##te"),
+    ] {
+        let site = tsql_site(marked);
+        assert_eq!(&marked[site.typed], typed, "{marked}");
+    }
+    // 다른 방언에서는 연산자다.
+    assert_eq!(site("SELECT a#b|").typed, 9..10);
+    assert_eq!(tsql_relations("SELECT | FROM #temp t"), ["#temp t"]);
+}
+
+#[test]
+fn tsql_star_after_top() {
+    for marked in [
+        "SELECT TOP 10 *| FROM a",
+        "SELECT DISTINCT TOP (@n + 1) PERCENT *| FROM a",
+        "SELECT TOP (5) WITH TIES *| FROM a ORDER BY i",
+        "SELECT *| FROM a",
+    ] {
+        assert!(
+            matches!(
+                tsql_site(marked).place,
+                Place::Star {
+                    qualifier: None,
+                    ..
+                }
+            ),
+            "{marked}"
+        );
+    }
+    for marked in [
+        "SELECT 10 *| FROM a",
+        "SELECT -1 *| FROM a",
+        "SELECT TOP 10 i *| FROM a",
+    ] {
+        assert_eq!(tsql_site(marked).place, Place::General, "{marked}");
+    }
+}
+
+#[test]
+fn tsql_type_places() {
+    for marked in [
+        "DECLARE @a |",
+        "DECLARE @a AS |",
+        "DECLARE @a decimal(10, 2) = 1, @b |",
+        "SET NOCOUNT ON DECLARE @a |",
+        "CREATE PROCEDURE dbo.p @a |",
+        "CREATE PROCEDURE dbo.p @a int = 1, @b |",
+        "CREATE PROCEDURE dbo.p @a AS int, @b |",
+        "CREATE OR ALTER FUNCTION dbo.f(@a |",
+        "CREATE FUNCTION dbo.f(@a int, @b AS |",
+        "CREATE TABLE #t (a |",
+        "DECLARE @t TABLE (a int, b |",
+        "CREATE TYPE dbo.tt AS TABLE (a |",
+        "ALTER TABLE a ADD b |",
+        "ALTER TABLE a ALTER COLUMN b |",
+    ] {
+        assert_eq!(
+            tsql_site(marked).place,
+            Place::Type(TypeSlot::Column),
+            "{marked}"
+        );
+    }
+    for marked in [
+        "SELECT CONVERT(|",
+        "SELECT TRY_CONVERT(va|",
+        "SELECT CAST(a AS |",
+        "SELECT TRY_CAST(a AS |",
+        "SELECT TRY_PARSE('1' AS |",
+    ] {
+        assert_eq!(
+            tsql_site(marked).place,
+            Place::Type(TypeSlot::Conversion),
+            "{marked}"
+        );
+    }
+    for marked in [
+        "SELECT CONVERT(int, |",
+        "DECLARE @a int = |",
+        "DECLARE @a decimal(10, |",
+        "DECLARE @a int = dbo.f(1, @b |",
+        "ALTER TABLE a DROP COLUMN b |",
+        "SELECT @a |",
+        "SELECT @@ROWCOUNT |",
+        "CREATE PROCEDURE p @a int AS SELECT i, @a |",
+        "SELECT (@a |",
+    ] {
+        assert_eq!(tsql_site(marked).place, Place::General, "{marked}");
+    }
 }
 
 #[test]
@@ -1046,7 +1263,12 @@ fn more_from_and_update_rules() {
 #[test]
 fn builtin_lists_are_sorted_uppercase() {
     use super::{builtin_functions, builtin_types};
-    for dialect in [SqlDialect::Postgres, SqlDialect::MySql, SqlDialect::Sqlite] {
+    for dialect in [
+        SqlDialect::Postgres,
+        SqlDialect::MySql,
+        SqlDialect::Sqlite,
+        SqlDialect::SqlServer,
+    ] {
         let functions = builtin_functions(dialect);
         assert!(functions.len() > 50, "{dialect:?}: {}", functions.len());
         for pair in functions.windows(2) {
@@ -1081,7 +1303,7 @@ fn builtin_lists_are_sorted_uppercase() {
                         word.starts_with(|c: char| c.is_ascii_uppercase())
                             && word
                                 .bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                     }),
                     "{dialect:?}: {name:?}"
                 );
@@ -1098,6 +1320,7 @@ fn function_keywords_are_keywords_and_functions() {
         (SqlDialect::Postgres, builtins::POSTGRES_FUNCTION_KEYWORDS),
         (SqlDialect::MySql, builtins::MYSQL_FUNCTION_KEYWORDS),
         (SqlDialect::Sqlite, builtins::SQLITE_FUNCTION_KEYWORDS),
+        (SqlDialect::SqlServer, builtins::SQLSERVER_FUNCTION_KEYWORDS),
     ] {
         for pair in list.windows(2) {
             assert!(pair[0] < pair[1], "{dialect:?}: {} < {}", pair[0], pair[1]);
@@ -1148,6 +1371,10 @@ fn builtin_lists_hold_common_names() {
         (SqlDialect::Sqlite, "TOTAL", FunctionKind::Aggregate),
         (SqlDialect::Sqlite, "NTILE", FunctionKind::Window),
         (SqlDialect::Sqlite, "STRFTIME", FunctionKind::Scalar),
+        (SqlDialect::SqlServer, "STRING_AGG", FunctionKind::Aggregate),
+        (SqlDialect::SqlServer, "ROW_NUMBER", FunctionKind::Window),
+        (SqlDialect::SqlServer, "ISNULL", FunctionKind::Scalar),
+        (SqlDialect::SqlServer, "GETDATE", FunctionKind::Scalar),
     ];
     for (dialect, name, expected) in cases {
         assert_eq!(kind(dialect, name), Some(expected), "{dialect:?} {name}");

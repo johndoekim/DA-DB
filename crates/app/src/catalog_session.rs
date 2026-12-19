@@ -949,7 +949,7 @@ mod tests {
         handle.load(
             LoadId(id),
             LoadTarget::EditTarget {
-                statement: "select * from fake_items limit 5".into(),
+                statement: "select * from fake_items".into(),
                 columns: fake_item_columns(),
                 dialect,
             },
