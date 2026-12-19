@@ -46,7 +46,9 @@ param(
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
   [string]$Expand = '',
   # 설정 폴더에 회마다 미리 넣을 파일이 든 폴더(예: scripts/fixtures/tabs10_seed, 되살릴 탭 10개). 비우면 넣지 않는다.
-  [string]$Seed = ''
+  [string]$Seed = '',
+  # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
+  [string]$Summary = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -189,4 +191,10 @@ $privateMedian = Get-Median $results.PrivateBytes
 "  Working Set:    $(Format-MB (Get-Median $results.WorkingSet))"
 "  GPU 전용 메모리: $(Format-MB (Get-Median $results.GpuDedicated))"
 "  GPU 공유 메모리: $(Format-MB (Get-Median $results.GpuShared))"
-"판정(목표 150 MB 미만, Private Bytes 중앙값 기준): " + $(if ($privateMedian -lt 150MB) { '통과' } else { '초과' })
+$verdict = if ($privateMedian -lt 150MB) { '통과' } else { '초과' }
+"판정(목표 150 MB 미만, Private Bytes 중앙값 기준): $verdict"
+if ($Summary) {
+  $values = @($results | ForEach-Object { [math]::Round($_.PrivateBytes / 1MB, 2) })
+  @{ verdict = $verdict; series = @(@{ name = '대기 메모리'; unit = 'MB'; values = $values }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+}

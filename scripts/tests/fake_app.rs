@@ -2,9 +2,10 @@
 //! `rustc`로 바로 빌드한다(`test_measure.ps1`).
 //!
 //! - `DADB_FAKE_MODES`: 쉼표로 나눈 동작. 실행한 순서대로 하나씩 쓰고, 다 쓰면 마지막 것을 되풀이한다.
-//!   `ok`, `die`(바로 종료 코드 3), `die_loaded`(적재 줄을 쓴 뒤 3), `hang`(끝나지 않음), `inactive`(창 비활성)
+//!   `ok`, `die`(바로 종료 코드 3), `die_loaded`(적재 줄을 쓴 뒤 3), `hang`(끝나지 않음), `inactive`(창 비활성),
+//!   `unmeasured`(시나리오마다 첫 프레임을 못 잼)
 //! - `DADB_FAKE_COUNT`: 실행한 횟수를 적는 파일
-//! - `DADB_FAKE_WORK_US`: 프레임 작업 시간(기본 5000)
+//! - 파일 이름에 `slow`가 들면 프레임 작업과 시작이 두 배 안팎으로 느리고, `late`가 들면 시작이 1초를 넘는다.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -25,6 +26,10 @@ fn mode() -> String {
     modes[run.min(modes.len() - 1)].to_owned()
 }
 
+fn is_named(word: &str) -> bool {
+    env::current_exe().is_ok_and(|path| path.to_string_lossy().contains(word))
+}
+
 fn append(path: &str, text: &str) {
     OpenOptions::new()
         .create(true)
@@ -41,10 +46,7 @@ fn scroll(path: &str, mode: &str) {
     }
     thread::sleep(Duration::from_secs(2));
     let scenarios = env::var("DADB_SCROLL_PROBE_SCENARIOS").expect("시나리오가 없다");
-    let work: u64 = env::var("DADB_FAKE_WORK_US")
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(5_000);
+    let work = if is_named("slow") { 10_000 } else { 5_000 };
     let active = mode != "inactive";
     let mut text = format!(
         "# frame-probe v4 window=1280x800 actual=1280x800 physical=1280x800 scale=1 refresh_hz=59.0 \
@@ -54,9 +56,13 @@ fn scroll(path: &str, mode: &str) {
     for scenario in scenarios.split(',') {
         for frame in 0..20u64 {
             let at = frame * 16_667;
+            let measured = if mode == "unmeasured" && frame == 0 {
+                "-".to_owned()
+            } else {
+                (work + frame * 10).to_string()
+            };
             text.push_str(&format!(
-                "{scenario}\t{}\t{work}\t0\t1000\t2000\t1500\t{work}\t{frame}\t{at}\t0\n",
-                work + frame * 10
+                "{scenario}\t{measured}\t{work}\t0\t1000\t2000\t1500\t{work}\t{frame}\t{at}\t0\n"
             ));
         }
     }
@@ -73,7 +79,15 @@ fn main() {
         thread::sleep(Duration::from_secs(600));
     }
     if let Ok(path) = env::var("DADB_STARTUP_PROBE") {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("시계가 1970년 앞이다");
+        let start = match () {
+            () if is_named("late") => 1200,
+            () if is_named("slow") => 600,
+            () => 200,
+        };
+        thread::sleep(Duration::from_millis(start));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("시계가 1970년 앞이다");
         append(&path, &now.as_millis().to_string());
     } else if let Ok(path) = env::var("DADB_SCROLL_PROBE") {
         scroll(&path, &mode);

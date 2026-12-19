@@ -1,5 +1,7 @@
 #Requires -Version 7.0
 # 스크립트 시험의 공통 도우미. 시험 스크립트가 점(.)으로 불러온다.
+# 같은 콘솔을 쓰는 자식 프로세스도 이 코드 페이지로 쓴다. 한글 Windows의 기본값(949)이면 자식의 출력을 잘못 읽는 글자가 있다.
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $script:TestFailures = 0
 $script:TestCount = 0
 

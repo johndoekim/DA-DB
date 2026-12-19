@@ -14,6 +14,9 @@
 PC가 잠겨도 멈춘다. 앱이 죽거나 시간을 넘긴 회도 무효로 남기고 멈추며, 그때까지 잰 값으로 종합을 낸다. 무효인 이유는 결과 파일의
 "# invalid" 줄에 적고, analyze_scroll.ps1이 그 파일을 뺀다.
 판정 측정에서는 측정하는 동안 다른 프로세스가 CPU를 150%(코어 1.5개) 넘게 쓴 회도 무효다.
+자식 세션(원격 세션)에서는 나빠졌는지 견주는 값만 내고 판정하지 않는다(#45). 원격 데스크톱이 화면 갱신을 약 32 Hz로 묶어, 59 Hz
+화면에서 정한 놓친 갱신의 목표와 뜻이 다르다. 화면을 받아 그리는 연결기가 CPU를 늘 150% 넘게 쓰므로 부하로 무효로 하지도 않는다.
+main과 번갈아 재는 것은 compare_perf.ps1이 한다. 그때는 -CompareOnly로 부르고, 원래 세션에서도 이렇게 잰다.
 S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
 다른 프로세스 부하로 무효로 하지 않는다.
 T2(#68)는 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 내린다. 큰 스키마를 펼친 채(-Expand) 재고,
@@ -62,7 +65,11 @@ param(
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
   [string]$Expand = '',
   # 조사용: 적재 뒤 첫 셀을 고르고 값 패널을 연 채 잰다(DADB_SCROLL_PROBE_PANEL, #66). value는 `값` 탭, record는 `행` 탭.
-  [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = ''
+  [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = '',
+  # 판정하지 않고 견줄 값만 낸다. 원격 세션이면 주지 않아도 이렇게 잰다.
+  [switch]$CompareOnly,
+  # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
+  [string]$Summary = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -77,6 +84,15 @@ $OtherCpuLimit = 150
 $SettleMs = 1900
 # 프레임이 없거나 못 잰 프레임이 있으면 그 회를 무효로 하는 시나리오(S3는 참고라 보지 않는다).
 $Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
+if (-not (Test-Path $exePath)) {
+  throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe)"
+}
+
+Add-Type -Namespace Dadb -Name Metrics -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);'
+# 원격 세션인지(SM_REMOTESESSION). 자식 세션이면 참이다. 인자로 받으면 빠뜨렸을 때 조용히 잘못 판정한다.
+$Comparing = $CompareOnly -or [Dadb.Metrics]::GetSystemMetrics(0x1000) -ne 0
 $scenarioList = @($Scenarios -split ',')
 # 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
 # 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
@@ -88,13 +104,7 @@ $expectedPanel = if ($ValuePanel) { $ValuePanel } else { '-' }
 $requestedAffinity = if ($Affinity) { [Convert]::ToInt64($Affinity.Substring(2), 16) } else { $null }
 $expected = [pscustomobject]@{
   Scenarios = $Scenarios; Throttle = $expectedThrottle; Sql = $expectedSql; Panel = $expectedPanel
-  Priority = $Priority; Affinity = $requestedAffinity; Investigation = $Investigation
-}
-
-$repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
-if (-not (Test-Path $exePath)) {
-  throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe)"
+  Priority = $Priority; Affinity = $requestedAffinity; Tolerant = $Investigation -or $Comparing
 }
 
 function Get-Percentile([double[]]$sorted, [double]$p) {
@@ -164,7 +174,7 @@ function Get-RetryDecision([object[]]$reasons) {
   'retry'
 }
 
-# 한 회의 무효 이유. $run은 잰 것, $expected는 요청한 조건이다.
+# 한 회의 무효 이유. $run은 잰 것, $expected는 요청한 조건이다. $expected.Tolerant면 못 잰 프레임과 다른 프로세스 부하는 보지 않는다.
 function Get-InvalidReasons($run, $expected) {
   if ($run.Failure) { return New-InvalidReason $run.Failure }
   if (-not $run.Done) { New-InvalidReason 'done 줄 없음' }
@@ -194,12 +204,12 @@ function Get-InvalidReasons($run, $expected) {
   }
   foreach ($s in $run.Stats | Where-Object { $_.Scenario -in $Checked }) {
     if ($s.Frames -eq 0) { New-InvalidReason "$($s.Scenario) 프레임 없음" }
-    if ($s.Unmeasured -gt 0 -and -not $expected.Investigation) { New-InvalidReason "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
+    if ($s.Unmeasured -gt 0 -and -not $expected.Tolerant) { New-InvalidReason "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
   }
-  if (-not $expected.Investigation -and $null -ne $run.SampledAfterMs -and $run.SampledAfterMs -ge $SettleMs) {
+  if (-not $expected.Tolerant -and $null -ne $run.SampledAfterMs -and $run.SampledAfterMs -ge $SettleMs) {
     New-InvalidReason "다른 프로세스 CPU의 첫 표본이 늦음($($run.SampledAfterMs) ms)" -Retry
   }
-  if (-not $expected.Investigation -and $null -ne $run.OtherCpu -and $run.OtherCpu -gt $OtherCpuLimit) {
+  if (-not $expected.Tolerant -and $null -ne $run.OtherCpu -and $run.OtherCpu -gt $OtherCpuLimit) {
     New-InvalidReason "다른 프로세스 CPU $($run.OtherCpu)%(${OtherCpuLimit}% 넘음)" -Retry
   }
 }
@@ -475,6 +485,9 @@ $verdict = if ($Investigation) {
   # S0·S1b·T2가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
   '판정 안 함(조사용 실행이다)'
 }
+elseif ($Comparing) {
+  '판정 안 함(견주는 값만 낸다. 자식 세션은 화면 갱신이 60 Hz가 아니다)'
+}
 elseif (@($Judged | Where-Object { $_ -notin $scenarioList }).Count -gt 0) {
   '판정 안 함(S1·S2를 모두 돌리지 않았다)'
 }
@@ -488,3 +501,11 @@ else {
   '초과'
 }
 "판정(유효한 회 합계 놓친 갱신 S1 0.5% 이하, S2 0.1% 이하): $verdict"
+if ($Summary) {
+  $series = foreach ($scenario in $scenarioList) {
+    $stats = @($valid | ForEach-Object { $_.Stats | Where-Object { $_.Scenario -eq $scenario -and $_.WorkSorted.Count } })
+    @{ name = "$scenario 작업 중앙값"; unit = 'ms'; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
+    @{ name = "$scenario 16.7 ms 초과"; unit = '%'; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
+  }
+  @{ verdict = $verdict; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+}

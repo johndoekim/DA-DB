@@ -29,7 +29,7 @@ try {
   $Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
   $OtherCpuLimit = 150
   $SettleMs = 1900
-  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Priority = 'Normal'; Affinity = $null; Investigation = $false }
+  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Priority = 'Normal'; Affinity = $null; Tolerant = $false }
   function New-Run([hashtable]$change = @{}, [hashtable]$fields = @{}) {
     $run = @{
       Failure = $null; Done = $true; Locked = $false; OtherCpu = 10; SampledAfterMs = 300
@@ -56,6 +56,21 @@ try {
   Assert-Equal (Get-Judged (New-Run @{} @{ scenarios = 's1,S2' }))[0] 'stop' '시나리오 이름은 대소문자까지 견준다'
   $slow = @([pscustomobject]@{ Scenario = 'S1'; Frames = 10; Unmeasured = 2 }, [pscustomobject]@{ Scenario = 'S2'; Frames = 10; Unmeasured = 0 })
   Assert-Equal (Get-Judged (New-Run @{ Stats = $slow; OtherCpu = 200 }))[0] 'stop' '느린 회와 함께 오는 이유가 있으면 다시 재지 않는다'
+
+  $tolerant = $expected.PSObject.Copy(); $tolerant.Tolerant = $true
+  Assert-Equal (Get-Judged (New-Run @{ Stats = $slow; OtherCpu = 200; SampledAfterMs = 2500 }) $tolerant)[0] 'valid' '자식 세션에서는 부하와 못 잰 프레임으로 무효로 하지 않는다'
+
+  # ---- 비교
+  $compare = Join-Path $scripts 'compare_perf.ps1'
+  . ([scriptblock]::Create((Get-ScriptFunction $compare @('Get-Median', 'Compare-Values'))))
+  Assert-Equal (Compare-Values @(10, 11, 12) @(10.2, 11.4, 12)) '같다' '5% 안이면 같다'
+  Assert-Equal (Compare-Values @(10, 11, 12) @(9, 11.5, 12.5)) '같다' '5%까지는 나빠진 것이 아니다'
+  Assert-Equal (Compare-Values @(10, 11, 12) @(11.9, 12.5, 14)) '더 잰다' '5%를 넘지만 범위가 겹치면 정하지 않는다'
+  Assert-Equal (Compare-Values @(10, 11, 12) @(12.1, 12.5, 14)) '나빠짐' '5%를 넘고 범위가 겹치지 않으면 나빠졌다'
+  Assert-Equal (Compare-Values @(10, 11, 12) @(5, 6, 7)) '같다' '빨라진 것은 나빠진 것이 아니다'
+  Assert-Equal (Compare-Values @(0, 0, 0) @(0, 0, 0)) '같다' '둘 다 0이면 같다'
+  Assert-Equal (Compare-Values @(0, 0, 0) @(1, 2, 3)) '나빠짐' '없던 것이 생기면 나빠졌다'
+  Assert-Equal (Compare-Values @(10) @()) '비교 불가' '한쪽 값이 없으면 견주지 않는다'
 
   # ---- 다른 프로세스 CPU
   function New-Snapshot([double]$stamp, [hashtable]$rows) {
@@ -132,6 +147,41 @@ try {
   $kept = Join-Path $measureDir.Groups[1].Value "scroll-default-$($measureDir.Groups[2].Value)-1.txt"
   Assert-Match ((Get-Content $kept) -join "`n") '(?m)^# invalid 창 비활성$' '무효 이유를 결과 파일에 적는다'
   Assert-Match ((Get-Content $kept) -join "`n") '(?m)^# background other_cpu_pct=\d+ sampled_after_ms=\d+$' '첫 표본이 걸린 시간을 적는다'
+
+  $text = Invoke-Fake $scroll 'unmeasured' @('-Connect', $connect, '-Runs', '1', '-CompareOnly')
+  Assert-Match $text '종합 \(유효 1/1회, 시도 1회\)' '견주기만 할 때는 못 잰 프레임이 있어도 유효하다'
+  Assert-Match $text '판정 안 함' '견주기만 할 때는 목표로 판정하지 않는다'
+
+  # ---- 번갈아 재기
+  $slowFake = Join-Path $work 'fake_slow.exe'
+  Copy-Item $fake $slowFake
+  $lateFake = Join-Path $work 'fake_late.exe'
+  Copy-Item $fake $lateFake
+  function Invoke-Compare([string]$modes, [string]$base, [string]$branch, [string[]]$arguments) {
+    $env:DADB_FAKE_MODES = $modes
+    Remove-Item $env:DADB_FAKE_COUNT -ErrorAction SilentlyContinue
+    $text = Invoke-Script $compare (@('-Base', $base, '-Branch', $branch, '-BaseProbe', $base, '-BranchProbe', $branch, '-AllowDesktop') + $arguments)
+    @($text, $LASTEXITCODE)
+  }
+  $text, $code = Invoke-Compare 'ok' $fake $slowFake @('-Metrics', 'startup,scroll', '-Rounds', '2', '-StartupRuns', '2', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Equal @([regex]::Matches($text, '(?m)^\[(\d)묶음\] (콜드 스타트|스크롤 1280x800): (main|브랜치)') | ForEach-Object { $_.Groups[1].Value + $_.Groups[3].Value }) `
+    @('1main', '1브랜치', '1main', '1브랜치', '2브랜치', '2main', '2브랜치', '2main') '묶음마다 먼저 재는 쪽을 바꾼다'
+  Assert-Match $text '\| 콜드 스타트 \(ms\) \|.*\| 나빠짐 \|' '느린 시작을 안다'
+  Assert-Match $text '\| S1 작업 중앙값 1280x800 \(ms\) \| 5\.09 .*\| 10\.09 .*\| 나빠짐 \|' '느린 스크롤을 안다'
+  Assert-Equal $code 1 '나빠졌으면 1로 끝난다'
+  $text, $code = Invoke-Compare 'ok' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '2', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '두 실행 파일이 같다' '같은 실행 파일임을 알린다'
+  Assert-Equal $code 0 '같으면 0으로 끝난다'
+  $text, $code = Invoke-Compare 'ok,die' $fake $slowFake @('-Metrics', 'startup', '-Rounds', '1', '-StartupRuns', '1')
+  Assert-Match $text '(?s)\| 콜드 스타트 .*비교 불가 \|.*콜드 스타트, 브랜치, 1묶음: 재지 못했다' '한쪽이 실패하면 견주지 않는다'
+  Assert-Equal $code 1 '견주지 못하면 1로 끝난다'
+  # 회마다 앱을 두 번(버림 1회와 1회) 띄운다. 2묶음에서 먼저 재는 브랜치만 실패한다.
+  $text, $code = Invoke-Compare 'ok,ok,ok,ok,die,ok' $fake $fake @('-Metrics', 'startup', '-Rounds', '2', '-StartupRuns', '1')
+  Assert-Match $text '(?m)^\| 콜드 스타트 \(ms\) \| .*2개\) \| .*1개\) \|.*\| 비교 불가 \|\s*$' '한 묶음만 실패해도 앞 묶음의 값으로 견주지 않는다'
+  $text, $code = Invoke-Compare 'ok' $lateFake $lateFake @('-Metrics', 'startup', '-Rounds', '1', '-StartupRuns', '1')
+  Assert-Match $text '(?s)\| 같다 \|.*콜드 스타트, 브랜치, 1묶음: 목표 초과' '나빠지지 않아도 목표를 넘으면 알린다'
+  Assert-Equal $code 1 '목표를 넘으면 1로 끝난다'
+  Assert-Match (Invoke-Script $compare @('-Base', $fake, '-Branch', $fake)) '자식 세션에서 돌린다' '원래 세션에서는 앱을 띄우지 않는다'
 
   # ---- 대기 메모리
   $memory = Join-Path $scripts 'measure_memory.ps1'
