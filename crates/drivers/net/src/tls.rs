@@ -155,7 +155,10 @@ fn pem_error_text(err: &pem::Error) -> String {
     }
 }
 
-/// 인증서를 검증하지 않는 검증기("가능하면", "필수"). 핸드셰이크 서명은 확인한다.
+/// 인증서를 검증하지 않는 검증기("가능하면", "필수").
+///
+/// 핸드셰이크 서명도 보지 않는다. 아무 인증서나 받으므로 가로채는 쪽은 자기 인증서로 서명하면 되고, 서명을 보아도 더 막는 것이
+/// 없다. 보려면 인증서를 해석해야 하는데 SQL Server가 스스로 만드는 인증서는 X.509 v1이라 `webpki`가 읽지 못한다(#76).
 #[derive(Debug)]
 struct NoVerification(Arc<CryptoProvider>);
 
@@ -173,30 +176,20 @@ impl ServerCertVerifier for NoVerification {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
