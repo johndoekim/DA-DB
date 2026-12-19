@@ -113,8 +113,16 @@ foreach ($step in $steps | Where-Object { $_.StartsWith('append:') }) {
   $relative = $step.Substring(7)
   if (-not $relative -or [IO.Path]::IsPathRooted($relative) -or $relative -match '\.\.') { throw "append 단계는 설정 폴더 안의 상대 경로다: $step" }
 }
-$outDir = Join-Path $repoRoot ("target/screen/" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Force $outDir | Out-Null
+# 이름은 시작한 초다. 같은 초에 둘을 돌리면 뒤의 것에 번호를 붙인다. 섞이면 앞 화면의 설정 폴더와 그림을 덮는다.
+function New-OutputDirectory([string]$path) {
+  New-Item -ItemType Directory -Force (Split-Path $path -Parent) | Out-Null
+  foreach ($suffix in @('') + @(2..99 | ForEach-Object { "-$_" })) {
+    try { return (New-Item -ItemType Directory "$path$suffix" -ErrorAction Stop).FullName }
+    catch [IO.IOException] { if (-not (Test-Path "$path$suffix")) { throw } }
+  }
+  throw "결과 폴더를 만들지 못했다: $path"
+}
+$outDir = New-OutputDirectory (Join-Path $repoRoot ("target/screen/" + (Get-Date -Format 'yyyyMMdd-HHmmss')))
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 # .NET의 System.Drawing은 내부 어셈블리(System.Private.Windows.*)의 형식을 드러내서 컴파일할 때 함께 참조해야 한다(#43 1단계).
@@ -422,7 +430,9 @@ try {
   Save-Elements (Join-Path $outDir 'elements.txt')
 }
 finally {
+  # 끝난 것을 본 뒤에 지운다. 도는 앱이 잡은 파일은 지워지지 않고 남는다.
   if (-not $proc.HasExited) { $proc.Kill() }
+  if (-not $proc.WaitForExit(10000)) { '경고: 앱이 10초 안에 끝나지 않았다' }
   Remove-Item $configDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 $png

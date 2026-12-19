@@ -14,6 +14,14 @@ function Get-ScriptFunction([string]$path, [string[]]$names) {
   ($found | ForEach-Object { $_.Extent.Text }) -join "`n"
 }
 
+# 대상 스크립트 안의 문자열(C# 코드 등) 가운데 $marker가 든 것 하나를 꺼낸다.
+function Get-ScriptText([string]$path, [string]$marker) {
+  $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+  $found = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.Contains($marker) }, $true))
+  if ($found.Count -ne 1) { throw "$(Split-Path $path -Leaf)에서 '$marker'를 $($found.Count)개 찾았다" }
+  $found[0].Value
+}
+
 function Assert-Equal($actual, $expected, [string]$name) {
   $script:TestCount++
   $a = ConvertTo-Json $actual -Compress -Depth 5
