@@ -22,6 +22,10 @@
 //!
 //! SQLite([`SqlDialect::Sqlite`])는 `CREATE TRIGGER`의 `BEGIN … END` 본문 안에서 나누지 않는다. 드라이버가 둘째 문장이
 //! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
+//!
+//! SQL Server([`SqlDialect::SqlServer`])의 나누기와 판별은 규칙이 달라 `tsql` 모듈에 있다(#76).
+//!
+//! 클라이언트만 아는 줄(T-SQL `GO`, MySQL `DELIMITER`)은 어느 문장에도 들지 않고 늘 문장을 끝낸다.
 
 mod copy;
 mod ddl;
@@ -29,6 +33,7 @@ pub(crate) mod lexer;
 mod secrets;
 mod sort;
 mod source;
+mod tsql;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use secrets::{MASKED_VALUE, mask_secrets};
@@ -39,7 +44,7 @@ pub(crate) use source::source_relation_name;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use lexer::{Token, TokenKind, tokenize};
+use lexer::{Token, TokenKind, repeat_count, tokenize};
 
 use crate::copy_out::CopyLayout;
 
@@ -52,6 +57,8 @@ pub enum SqlDialect {
     MySql,
     /// SQLite.
     Sqlite,
+    /// SQL Server(T-SQL).
+    SqlServer,
 }
 
 impl SqlDialect {
@@ -62,6 +69,7 @@ impl SqlDialect {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL·MariaDB",
             Self::Sqlite => "SQLite",
+            Self::SqlServer => "SQL Server",
         }
     }
 }
@@ -136,6 +144,7 @@ pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<Range<usize>> {
 /// - 비어 있으면 `selection.start`를 커서로 보고 문장 하나를 고른다. 커서가 문장 영역(첫 토큰부터 끝
 ///   `;`까지) 안에 있으면 그 문장이고, 두 영역에 걸치면 앞 문장이다. 문장 사이나 마지막 문장 뒤면 바로
 ///   앞 문장, 첫 문장 앞이면 첫 문장이다.
+/// - T-SQL `GO 숫자`는 고른 영역에서만 앞 배치의 문장들을 그 수만큼 되풀이한다(같은 범위가 이어서 다시 나온다).
 /// - `selection`이 `sql` 밖이거나 글자 경계가 아니면 빈 목록이다. 실행할 문장이 없을 때도 그렇다.
 #[must_use]
 pub fn statements_to_run(
@@ -147,7 +156,7 @@ pub fn statements_to_run(
         return Vec::new();
     };
     if !selected.is_empty() {
-        return split_statements(selected, dialect)
+        return repeated_statements(selected, dialect)
             .into_iter()
             .map(|range| range.start + selection.start..range.end + selection.start)
             .collect();
@@ -158,6 +167,29 @@ pub fn statements_to_run(
         .map(|area| area.span.clone())
         .into_iter()
         .collect()
+}
+
+/// [`split_statements`]와 같되, `GO 숫자`로 끝난 배치의 문장들을 그 수만큼 되풀이한다.
+fn repeated_statements(sql: &str, dialect: SqlDialect) -> Vec<Range<usize>> {
+    if dialect != SqlDialect::SqlServer {
+        return split_statements(sql, dialect);
+    }
+    let tokens = tokenize(sql, dialect);
+    let mut out = Vec::new();
+    let mut start = 0;
+    for batch in tokens.split(|token| token.kind == TokenKind::Separator) {
+        let spans: Vec<Range<usize>> = tsql::batch_ranges(sql, batch)
+            .into_iter()
+            .map(|range| byte_span(&batch[range]))
+            .collect();
+        let end = start + batch.len();
+        let count = tokens
+            .get(end)
+            .map_or(1, |go| repeat_count(&sql[go.span.clone()]));
+        out.extend(std::iter::repeat_n(spans, count).flatten());
+        start = end + 1;
+    }
+    out
 }
 
 /// 에디터에 넣을 글자와 넣을 자리. [`insert_after_statement`]가 돌려준다.
@@ -197,7 +229,7 @@ pub fn insert_after_statement(
     let areas = statement_areas(sql, &tokens, dialect);
     if let Some(area) = area_at(&areas, cursor) {
         let separator = match area.ending {
-            Ending::Semicolon => "\n",
+            Ending::Closed => "\n",
             Ending::Open => ";\n",
         };
         return StatementInsertion {
@@ -223,18 +255,18 @@ pub fn insert_after_statement(
 struct StatementArea {
     /// 첫 토큰 시작부터 마지막 토큰 끝까지(`;` 제외).
     span: Range<usize>,
-    /// 영역 끝. 문장이 `;`로 끝나면 그 `;` 뒤, 아니면 `span.end`다.
+    /// 영역 끝. 문장이 `;`나 구분 줄(`GO`)로 끝나면 그 뒤, 아니면 `span.end`다.
     end: usize,
-    /// 문장이 `;`로 끝나는지.
+    /// 문장이 `;`나 구분 줄로 끝나는지.
     ending: Ending,
 }
 
 /// 문장 끝의 모양.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
-    /// `;`로 끝난다.
-    Semicolon,
-    /// `;` 없이 끝난다(글 끝의 문장).
+    /// `;`나 구분 줄로 끝난다.
+    Closed,
+    /// `;` 없이 끝난다(글 끝의 문장, 빈 줄로 나눈 T-SQL 문장).
     Open,
 }
 
@@ -244,13 +276,19 @@ fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Stat
         .into_iter()
         .map(|range| {
             let span = byte_span(&tokens[range.clone()]);
-            let semicolon = tokens
+            let is_end =
+                |token: &&Token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator);
+            // T-SQL `MERGE`는 문장이 끝 `;`를 품는다.
+            let inside = tokens[range.clone()]
+                .last()
+                .is_some_and(|token| is_end(&token));
+            let after = tokens
                 .get(range.end)
-                .filter(|token| token.kind == TokenKind::Semicolon);
+                .filter(|token| !inside && is_end(token));
             StatementArea {
-                end: semicolon.map_or(span.end, |semicolon| semicolon.span.end),
-                ending: if semicolon.is_some() {
-                    Ending::Semicolon
+                end: after.map_or(span.end, |token| token.span.end),
+                ending: if inside || after.is_some() {
+                    Ending::Closed
                 } else {
                     Ending::Open
                 },
@@ -330,7 +368,8 @@ pub fn is_commit(sql: &str, dialect: SqlDialect) -> bool {
 ///   `ALTER SYSTEM`, `DISCARD ALL`, `CREATE`·`DROP INDEX CONCURRENTLY`, `REINDEX`의 `CONCURRENTLY`·`DATABASE`·
 ///   `SYSTEM`, `CREATE`·`ALTER`·`DROP SUBSCRIPTION`
 /// - SQLite: `VACUUM`
-/// - MySQL 드라이버는 서버의 `autocommit`을 쓰므로 부르지 않는다(트랜잭션 명령만 거짓이다).
+/// - MySQL 드라이버는 서버의 `autocommit`을, SQL Server 드라이버는 `IMPLICIT_TRANSACTIONS`를 쓰므로 부르지 않는다(트랜잭션
+///   명령만 거짓이다).
 ///
 /// 빈 문장과 주석만 있는 문장은 거짓이다.
 #[must_use]
@@ -369,7 +408,8 @@ pub fn is_read_only_sql(sql: &str, dialect: SqlDialect) -> bool {
 /// 읽기 전용 연결을 풀 수 있는 문장이 있으면 `true`다.
 ///
 /// `SHOW`가 아닌 문장의 단어·식별자·문자열에 `transaction_read_only`가 들어 있거나(`SET …`,
-/// `set_config(…)`), `READ WRITE`가 이어서 나오면(`BEGIN READ WRITE` 등) 그렇게 본다.
+/// `set_config(…)`), `READ WRITE`가 이어서 나오면(`BEGIN READ WRITE` 등) 그렇게 본다. T-SQL은 `ROLLBACK`과, 조회만 하는
+/// 시스템 프로시저나 문자열로 바로 쓴 SQL이 아닌 `EXEC`다(`tsql` 모듈).
 #[must_use]
 pub fn lifts_read_only(sql: &str, dialect: SqlDialect) -> bool {
     let tokens = tokenize(sql, dialect);
@@ -386,14 +426,26 @@ fn statements<'t>(sql: &str, tokens: &'t [Token], dialect: SqlDialect) -> Vec<&'
         .collect()
 }
 
-/// 문장마다 토큰 위치 범위. 괄호 안과 본문(PostgreSQL `BEGIN ATOMIC … END`, MySQL 저장 프로그램과 SQLite 트리거의
-/// `BEGIN … END`) 안의 `;`에서는 나누지 않는다. 빈 문장은 버린다.
+/// 문장마다 토큰 위치 범위. 구분 줄(`GO`, `DELIMITER`)에서는 늘 나눈다. 괄호 안과 본문(PostgreSQL `BEGIN ATOMIC … END`,
+/// MySQL 저장 프로그램과 SQLite 트리거의 `BEGIN … END`) 안의 `;`에서는 나누지 않는다. 빈 문장은 버린다.
 fn statement_ranges(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Range<usize>> {
-    match dialect {
-        SqlDialect::Postgres => postgres_statement_ranges(sql, tokens),
-        SqlDialect::MySql => mysql_statement_ranges(sql, tokens),
-        SqlDialect::Sqlite => sqlite_statement_ranges(sql, tokens),
+    let mut out = Vec::new();
+    let mut start = 0;
+    for batch in tokens.split(|token| token.kind == TokenKind::Separator) {
+        let ranges = match dialect {
+            SqlDialect::Postgres => postgres_statement_ranges(sql, batch),
+            SqlDialect::MySql => mysql_statement_ranges(sql, batch),
+            SqlDialect::Sqlite => sqlite_statement_ranges(sql, batch),
+            SqlDialect::SqlServer => tsql::batch_ranges(sql, batch),
+        };
+        out.extend(
+            ranges
+                .into_iter()
+                .map(|range| range.start + start..range.end + start),
+        );
+        start += batch.len() + 1;
     }
+    out
 }
 
 /// PostgreSQL. `BEGIN ATOMIC … END` 본문 안의 `CASE … END`도 세어 본문의 `END`와 구분한다.
@@ -797,7 +849,7 @@ impl<'a> Statement<'a> {
             // `ATTACH`·`DETACH`와 `PRAGMA journal_mode`는 트랜잭션 안에서 에러가 나고, `PRAGMA foreign_keys`는 아무 일도
             // 하지 않는다(최종 검토). 그래서 `PRAGMA`는 모두 트랜잭션 없이 실행한다.
             SqlDialect::Sqlite => !self.is_any(0, &["VACUUM", "ATTACH", "DETACH", "PRAGMA"]),
-            SqlDialect::MySql => true,
+            SqlDialect::MySql | SqlDialect::SqlServer => true,
         }
     }
 
@@ -840,7 +892,7 @@ impl<'a> Statement<'a> {
     fn is_commit(&self) -> bool {
         let end = match self.dialect {
             SqlDialect::Postgres | SqlDialect::Sqlite => self.is(0, "END"),
-            SqlDialect::MySql => false,
+            SqlDialect::MySql | SqlDialect::SqlServer => false,
         };
         end || (self.is(0, "COMMIT") && !self.is(1, "PREPARED"))
     }
@@ -876,9 +928,16 @@ impl<'a> Statement<'a> {
     }
 
     fn risks(&self) -> Vec<Risk> {
-        self.starts()
+        let found = if self.dialect == SqlDialect::SqlServer {
+            tsql::risks(self)
+        } else {
+            self.starts()
+                .into_iter()
+                .filter_map(|(start, end)| self.risk_at(start, end))
+                .collect()
+        };
+        found
             .into_iter()
-            .filter_map(|(start, end)| self.risk_at(start, end))
             .map(|found| Risk {
                 kind: found.kind,
                 statement: self.range(),
@@ -908,7 +967,7 @@ impl<'a> Statement<'a> {
                 return None;
             }
             let modifiers = match self.dialect {
-                SqlDialect::Postgres => 0,
+                SqlDialect::Postgres | SqlDialect::SqlServer => 0,
                 SqlDialect::MySql => (start + 1..end)
                     .take_while(|&index| self.is_any(index, &MYSQL_DML_MODIFIERS))
                     .count(),
@@ -1124,7 +1183,7 @@ impl<'a> Statement<'a> {
     /// `ALTER TABLE` 뒤 같은 깊이에서 열을 지우는 `DROP`의 위치.
     fn column_drop(&self, from: usize, end: usize) -> Option<usize> {
         let not_column = |index: usize| match self.dialect {
-            SqlDialect::Postgres => self.is_any(index, &NOT_COLUMN_DROP),
+            SqlDialect::Postgres | SqlDialect::SqlServer => self.is_any(index, &NOT_COLUMN_DROP),
             SqlDialect::MySql => {
                 self.is_any(index, &NOT_COLUMN_DROP) || self.is_any(index, &MYSQL_NOT_COLUMN_DROP)
             }
@@ -1179,6 +1238,9 @@ impl<'a> Statement<'a> {
     }
 
     fn is_read(&self) -> bool {
+        if self.dialect == SqlDialect::SqlServer {
+            return tsql::is_read(self);
+        }
         let writes_in_group = self.tokens.iter().enumerate().any(|(index, token)| {
             token.kind == TokenKind::LParen && self.is_any(index + 1, &WRITE_WORDS)
         });
@@ -1236,6 +1298,9 @@ impl<'a> Statement<'a> {
     }
 
     fn lifts_read_only(&self) -> bool {
+        if self.dialect == SqlDialect::SqlServer {
+            return tsql::lifts(self);
+        }
         // SQLite는 파일을 읽기 전용으로 열어서 SQL로 풀 길이 없다.
         if self.dialect == SqlDialect::Sqlite || self.is(0, "SHOW") {
             return false;
@@ -1306,6 +1371,9 @@ mod mysql_tests;
 
 #[cfg(test)]
 mod sqlite_tests;
+
+#[cfg(test)]
+mod sqlserver_tests;
 
 #[cfg(test)]
 mod copy_sort_tests;

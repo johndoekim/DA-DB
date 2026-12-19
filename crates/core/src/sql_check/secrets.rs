@@ -1,8 +1,9 @@
 //! 비밀값이 든 문장을 가린다(#64). 실행 기록처럼 SQL을 파일에 남기기 전에 부른다(CLAUDE.md 7절).
 //!
 //! 판별은 낱말로 한다. 비밀번호 낱말(`PASSWORD`, `…_PASSWORD`, MySQL `IDENTIFIED`, SQLite `PRAGMA key`·`rekey`·
-//! `hexkey`·`hexrekey`, `ATTACH … KEY`)이 있는 문장은 모든 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표
-//! 값도). 그 밖의 문장에서는 다음 값만 바꾼다.
+//! `hexkey`·`hexrekey`, `ATTACH … KEY`, T-SQL `SECRET`과 비밀번호를 받는 시스템 프로시저·암호 함수)이 있는 문장은 모든
+//! 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표 값도, T-SQL은 `PASSWORD = 0x… HASHED`의 해시도). 그 밖의
+//! 문장에서는 다음 값만 바꾼다.
 //! - 연결 문자열처럼 보이는 값: `password=`·`pwd=`가 들었거나 `scheme://user:secret@host` 꼴
 //! - 안에 든 SQL이 비밀번호 값을 넘기는 값: `password`나 `identified by` 바로 뒤에 따옴표가 오는 문자열
 //!   (`dblink_exec` 안의 `ALTER ROLE … PASSWORD`). 그 값을 통째로 바꾼다.
@@ -27,8 +28,31 @@ pub const MASKED_VALUE: &str = "'***'";
 /// SQLite 확장(`SQLCipher` 등)에서 암호화 키를 넣는 `PRAGMA` 이름.
 const SQLITE_KEY_PRAGMAS: [&str; 4] = ["KEY", "REKEY", "HEXKEY", "HEXREKEY"];
 
+/// T-SQL에서 비밀값을 인수로 받는 이름(대문자): 자격 증명의 `SECRET`, 비밀번호를 받는 시스템 프로시저, 암호 함수.
+const SQLSERVER_SECRET_WORDS: [&str; 9] = [
+    "SECRET",
+    "SP_ADDAPPROLE",
+    "SP_ADDLINKEDSRVLOGIN",
+    "SP_ADDLOGIN",
+    "SP_CHANGE_USERS_LOGIN",
+    "SP_PASSWORD",
+    "SP_SETAPPROLE",
+    "ENCRYPTBYPASSPHRASE",
+    "DECRYPTBYPASSPHRASE",
+];
+
 /// 비밀값이 들 수 있는 글에만 있는 조각. 하나도 없으면 낱말을 나누지 않고 그대로 돌려준다(큰 SQL의 빠른 길).
-const HINTS: [&str; 5] = ["password", "identified", "key", "pwd", "://"];
+const HINTS: [&str; 9] = [
+    "password",
+    "identified",
+    "key",
+    "pwd",
+    "://",
+    "secret",
+    "approle",
+    "login",
+    "passphrase",
+];
 
 /// `sql`에서 비밀값일 수 있는 문자열 값을 `'***'`로 바꾼다. 바꿀 것이 없으면 그대로 빌려 준다.
 #[must_use]
@@ -41,7 +65,9 @@ pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
     }
     let tokens = tokenize(sql, dialect);
     let mut replaced: Vec<(Range<usize>, Cow<'_, str>)> = Vec::new();
-    for statement in tokens.split(|token| token.kind == TokenKind::Semicolon) {
+    for statement in
+        tokens.split(|token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator))
+    {
         let secret = has_secret_word(sql, statement, dialect);
         for token in statement {
             match &token.kind {
@@ -65,6 +91,14 @@ pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 }
                 // SQLite 키 문장의 큰따옴표 값(SQLCipher 원시 키 `"x'…'"`).
                 TokenKind::QuotedIdent if secret && dialect == SqlDialect::Sqlite => {
+                    replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
+                }
+                // T-SQL `PASSWORD = 0x… HASHED`
+                TokenKind::Other
+                    if secret
+                        && dialect == SqlDialect::SqlServer
+                        && sql[token.span.clone()].starts_with("0x") =>
+                {
                     replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
                 }
                 _ => {}
@@ -123,6 +157,11 @@ fn has_secret_word(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool 
                 && words().any(|word| word.eq_ignore_ascii_case("KEY"));
             pragma_key || attach_key
         }
+        SqlDialect::SqlServer => words().any(|word| {
+            SQLSERVER_SECRET_WORDS
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
+        }),
         SqlDialect::Postgres => false,
     }
 }

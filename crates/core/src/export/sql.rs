@@ -38,6 +38,9 @@ pub fn insert_prefix<'a>(
 ///   `NaN`을 `NULL`로 넣는다).
 /// - 소수는 수 문법에 맞으면 받은 글자 그대로, 아니면(`NaN` 등) 글자다.
 /// - 바이트열: `PostgreSQL`에는 `'\x…'`(bytea 16진 입력), `MySQL`·`SQLite`에는 `X'…'`.
+/// - `SQL Server`: 불린은 `1`/`0`, 바이트열은 `0x…`, 글자는 `N'…'`(열의 코드 페이지와 상관없이 유니코드를 지킨다)이다.
+///   날짜와 시각 사이는 `T`로 잇고 오프셋은 `+09:00`으로 쓴다. `datetime` 열은 공백으로 이은 글자를 서버의 언어
+///   설정(`DATEFORMAT`)대로 읽어 일과 월이 바뀔 수 있다.
 /// - 그 밖은 [`Value::write_plain`] 글자를 글자 리터럴로 쓴다. `'`는 `''`다. `MySQL`에는 기본 `sql_mode`(백슬래시
 ///   이스케이프)에 맞춰 `\`를 `\\`로, NUL을 `\0`으로 쓴다. `SQLite`에는 NUL을 `' || char(0) || '`로 잇는다. `SQLite`는
 ///   따옴표 글자 안의 NUL에서 문장을 끊어 읽기 때문이다.
@@ -73,6 +76,9 @@ pub(crate) fn write_literal(
 ) {
     match value {
         Value::Null => out.push_str("NULL"),
+        Value::Bool(value) if dialect == SqlDialect::SqlServer => {
+            out.push(if *value { '1' } else { '0' });
+        }
         Value::Bool(value) => out.push_str(if *value { "TRUE" } else { "FALSE" }),
         Value::Int(value) => {
             // String에 쓰기는 실패하지 않는다.
@@ -89,7 +95,7 @@ pub(crate) fn write_literal(
             SqlDialect::Sqlite if value.is_nan() => out.push_str("NULL"),
             SqlDialect::Sqlite if *value > 0.0 => out.push_str("9e999"),
             SqlDialect::Sqlite => out.push_str("-9e999"),
-            SqlDialect::Postgres | SqlDialect::MySql => {
+            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::SqlServer => {
                 write_text_literal(out, &display_float(*value), dialect, escapes);
             }
         },
@@ -100,12 +106,21 @@ pub(crate) fn write_literal(
                 (SqlDialect::Postgres, Escapes::Export) => out.push_str("'\\x"),
                 (SqlDialect::Postgres, Escapes::ModeIndependent) => out.push_str("E'\\\\x"),
                 (SqlDialect::MySql | SqlDialect::Sqlite, _) => out.push_str("X'"),
+                (SqlDialect::SqlServer, _) => out.push_str("0x"),
             }
             bytes.iter().for_each(|&byte| push_hex(out, byte));
-            out.push('\'');
+            if dialect != SqlDialect::SqlServer {
+                out.push('\'');
+            }
         }
         Value::Decimal(text) | Value::Text(text) | Value::Json(text) | Value::Other(text) => {
             write_text_literal(out, text, dialect, escapes);
+        }
+        Value::Timestamp(_) | Value::TimestampTz(_) if dialect == SqlDialect::SqlServer => {
+            let start = out.len();
+            value.write_plain(out, zone);
+            let plain = out.split_off(start);
+            write_text_literal(out, &iso_8601(&plain), dialect, escapes);
         }
         other => {
             let start = out.len();
@@ -128,7 +143,21 @@ fn mysql_year_zero(plain: &str) -> Option<String> {
     Some(format!("0000-{rest}"))
 }
 
-/// `text`를 `dialect`의 글자 리터럴(`'…'`)로 쓴다. 백슬래시·NUL은 `escapes`대로 쓴다.
+/// 날짜·시각 글자(`2026-12-19 01:02:03+09`)를 ISO 8601로 바꾼 것(`2026-12-19T01:02:03+09:00`). SQL Server는 이 꼴을 언어
+/// 설정과 상관없이 읽는다.
+fn iso_8601(plain: &str) -> String {
+    let mut text = plain.replacen(' ', "T", 1);
+    let offset = text
+        .find('T')
+        .and_then(|at| text[at..].rfind(['+', '-']).map(|sign| at + sign));
+    // 오프셋이 시간뿐이면 분을 붙인다.
+    if offset.is_some_and(|at| !text[at..].contains(':')) {
+        text.push_str(":00");
+    }
+    text
+}
+
+/// `text`를 `dialect`의 글자 리터럴(`'…'`, SQL Server는 `N'…'`)로 쓴다. 백슬래시·NUL은 `escapes`대로 쓴다.
 fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect, escapes: Escapes) {
     if escapes == Escapes::ModeIndependent {
         match dialect {
@@ -155,7 +184,10 @@ fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect, escapes
             _ => {}
         }
     }
-    out.reserve(text.len() + 2);
+    out.reserve(text.len() + 3);
+    if dialect == SqlDialect::SqlServer {
+        out.push('N');
+    }
     out.push('\'');
     for ch in text.chars() {
         match (ch, dialect) {

@@ -169,6 +169,24 @@ fn sql_literals_follow_dialect() {
     assert_eq!(sql(&Value::Date(date(-1, 1, 1)), MySql), "'0002-01-01 BC'");
 }
 
+/// SQL Server 리터럴(#76). 날짜와 시각은 서버의 언어 설정과 상관없이 읽히는 꼴이어야 한다.
+#[test]
+fn sqlserver_literals() {
+    let ms = |value: &Value| sql(value, SqlDialect::SqlServer);
+    assert_eq!(ms(&Value::Null), "NULL");
+    assert_eq!(ms(&Value::Bool(true)), "1");
+    assert_eq!(ms(&Value::Bool(false)), "0");
+    assert_eq!(ms(&Value::Decimal("-0.50".into())), "-0.50");
+    assert_eq!(ms(&text("it's 한글\\")), "N'it''s 한글\\'");
+    assert_eq!(ms(&Value::Bytes(Box::new([1, 255]))), "0x01ff");
+    assert_eq!(ms(&Value::Bytes(Box::new([]))), "0x");
+    assert_eq!(ms(&Value::Date(date(2026, 12, 13))), "N'2026-12-13'");
+    let local = Timestamp::new(date(2026, 12, 13), time(1, 5)).unwrap();
+    assert_eq!(ms(&Value::Timestamp(local)), "N'2026-12-13T01:05:00'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
+    assert_eq!(ms(&Value::TimestampTz(utc)), "N'2026-12-13T10:00:00+09:00'");
+}
+
 #[test]
 fn insert_prefix_quotes_column_names_only() {
     assert_eq!(

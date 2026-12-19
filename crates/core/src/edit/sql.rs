@@ -66,7 +66,7 @@ pub enum Reread {
     /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지
     /// 않았으면(NULL도) `LAST_INSERT_ID()`로 가리킨다. 행이 하나가 아니면 다시 읽지 못한 것이다.
     Select(String),
-    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL` 방언).
+    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL` 방언). SQL Server 방언은 아직 늘 이것이다(#77).
     Unavailable,
 }
 
@@ -114,6 +114,7 @@ impl EditTarget {
                 Reread::Returning
             }
             SqlDialect::MySql => self.reread_select(values, &list, dialect, zone),
+            SqlDialect::SqlServer => Reread::Unavailable,
         };
         Ok(InsertSql { insert, reread })
     }
@@ -212,7 +213,7 @@ impl EditTarget {
     }
 
     /// 행 하나를 넣는 `INSERT`. `values`는 (결과 열 번호, 값)이고, 주지 않은 열은 DB 기본값이다. 값이 없으면 기본값만으로 된
-    /// 행이다(`PostgreSQL`·`SQLite` 방언은 `DEFAULT VALUES`, `MySQL` 방언은 `() VALUES ()`).
+    /// 행이다(`MySQL` 방언은 `() VALUES ()`, 다른 방언은 `DEFAULT VALUES`).
     ///
     /// # Errors
     ///
@@ -228,7 +229,7 @@ impl EditTarget {
         if names.is_empty() {
             return Ok(match dialect {
                 SqlDialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
-                SqlDialect::Postgres | SqlDialect::Sqlite => {
+                SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::SqlServer => {
                     format!("INSERT INTO {table} DEFAULT VALUES")
                 }
             });

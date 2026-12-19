@@ -76,6 +76,7 @@ use crate::query_state::{
 use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
+    statements_to_check,
 };
 use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
@@ -961,7 +962,7 @@ impl MainView {
             return;
         }
         let (check, losing_transaction) = {
-            let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
+            let statements = statements_to_check(&source, &ranges);
             let busy = self.busy_sql(key, cx);
             // 다시 실행은 실행 중인 문장을 취소한다. PostgreSQL 트랜잭션 안이면 트랜잭션도 잃는다(#63 최종 검토).
             let losing = cancel_loses_transaction(

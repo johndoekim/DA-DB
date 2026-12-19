@@ -45,6 +45,7 @@ fn schema_of(dialect: SqlDialect) -> &'static str {
         Postgres => "app",
         MySql => "db",
         Sqlite => "main",
+        SqlDialect::SqlServer => "dbo",
     }
 }
 

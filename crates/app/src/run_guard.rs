@@ -3,6 +3,8 @@
 //! 판별은 core([`dadb_core::find_risks`] 등)가 하고, 여기서는 연결의 접근 방식과 실행 중인 문장을 함께 보고
 //! 할 일과 화면 문구를 정한다.
 
+use std::ops::Range;
+
 use dadb_core::{
     AccessMode, Risk, RiskKind, SqlDialect, TransactionStatus, find_risks, is_read_only_sql,
     lifts_read_only,
@@ -76,6 +78,21 @@ pub fn check_run(
             risks,
         }
     }
+}
+
+/// 확인할 문장들. SQL Server의 `GO 3`은 같은 문장을 세 번 보내지만(#76) 확인 창에는 한 번만 보인다. 되풀이는 이미
+/// 지난 자리로 돌아가는 범위다.
+pub fn statements_to_check<'a>(source: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+    let mut checked_to = 0;
+    ranges
+        .iter()
+        .filter(|range| {
+            let new = range.end > checked_to;
+            checked_to = checked_to.max(range.end);
+            new
+        })
+        .map(|range| &source[range.clone()])
+        .collect()
 }
 
 /// 실행 중인 문장이 쓰기 문장이면 그 미리 보기. 다시 실행하거나 연결을 바꾸면 그 문장이 취소된다.
@@ -312,7 +329,7 @@ mod tests {
 
     use super::{
         CloseHow, Losing, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run,
-        close_rule, losing_work, risk_text, statement_preview,
+        close_rule, losing_work, risk_text, statement_preview, statements_to_check,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -338,6 +355,25 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// `GO 3`은 문장을 세 번 보내지만 확인 창은 한 번만 묻는다.
+    #[test]
+    fn repeated_batches_are_checked_once() {
+        let source = "DELETE a; DELETE b\nGO 3\nDELETE a";
+        let ranges = dadb_core::statements_to_run(source, 0..source.len(), SqlDialect::SqlServer);
+        assert_eq!(ranges.len(), 7);
+        let statements = statements_to_check(source, &ranges);
+        assert_eq!(statements, ["DELETE a", "DELETE b", "DELETE a"]);
+        let RunCheck::Ask { risks, .. } = check_run(
+            &statements,
+            SqlDialect::SqlServer,
+            AccessMode::ReadWrite,
+            None,
+        ) else {
+            panic!("확인을 받아야 한다");
+        };
+        assert_eq!(risks.len(), 3);
     }
 
     /// 트랜잭션 밖이어도 쓰기 결과는 취소하지 않는다. 문장이 끝나야 커밋되고, 취소하면 되돌리는 서버가 있다.
