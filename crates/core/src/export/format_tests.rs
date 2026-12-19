@@ -185,6 +185,12 @@ fn sqlserver_literals() {
     assert_eq!(ms(&Value::Timestamp(local)), "N'2026-12-13T01:05:00'");
     let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
     assert_eq!(ms(&Value::TimestampTz(utc)), "N'2026-12-13T10:00:00+09:00'");
+    assert_eq!(
+        ms(&Value::TimestampTz(utc.with_offset_minutes(-210))),
+        "N'2026-12-12T21:30:00-03:30'"
+    );
+    let tick = Time::from_ticks(time(1, 0).ticks() + 1).unwrap();
+    assert_eq!(ms(&Value::Time(tick)), "N'01:00:00.0000001'");
 }
 
 #[test]
@@ -324,6 +330,11 @@ fn xlsx_dates_are_serial_numbers() {
     assert_eq!(
         cell(&Value::Time(time(6, 0))).0,
         "<c r=\"A2\" s=\"4\"><v>0.25</v></c>"
+    );
+    // 값마다 오프셋이 다르면(SQL Server `datetimeoffset`) 일련번호로는 어느 시점인지 알 수 없다.
+    assert_eq!(
+        cell(&Value::TimestampTz(utc.with_offset_minutes(0))).0,
+        text_cell("2026-12-13 03:00:00+00")
     );
     let end_of_day = Time::from_micros(86_400_000_000).unwrap();
     assert_eq!(cell(&Value::Time(end_of_day)).0, text_cell("24:00:00"));

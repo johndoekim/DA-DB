@@ -289,7 +289,8 @@ impl RunState {
                 return (None, After::Running);
             }
             SessionEvent::Earlier { index, result, .. } => {
-                // 남은 행을 받아 버리다 실패할 수 있어 여기서 끝내지 않는다. 다음 `Statement`나 `Failed`가 정한다.
+                // 남은 행을 받아 버리다 실패할 수 있어 여기서 끝내지 않는다. 다음 `Statement`나 `Failed`가 정한다. 결과가
+                // 여럿이면 행 수를 더한다(#76).
                 if let Some(pending) = &mut self.current
                     && pending.index == *index
                 {
@@ -298,16 +299,17 @@ impl RunState {
                         EarlierResult::Rows {
                             chunk, truncated, ..
                         } => {
-                            pending.rows =
+                            pending.rows +=
                                 chunk.as_ref().map_or(0, |chunk| chunk.row_count() as u64);
-                            pending.more = *truncated;
+                            pending.more |= *truncated;
                         }
                         EarlierResult::Dropped => pending.more = true,
                     }
                 }
                 return (None, After::Running);
             }
-            SessionEvent::Queued { .. }
+            SessionEvent::ResultEnd { .. }
+            | SessionEvent::Queued { .. }
             | SessionEvent::CommitModeSet { .. }
             | SessionEvent::CancelNotice { .. } => {
                 return (None, After::Running);

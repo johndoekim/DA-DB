@@ -9,6 +9,7 @@
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
+//! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
 //! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
 //! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
@@ -1018,6 +1019,37 @@ impl FakeConnection {
         }
     }
 
+    /// `rows`(`N`이나 `N lazy`)행의 결과.
+    fn fake_stream(
+        &self,
+        rows: &str,
+        columns: Arc<[ColumnInfo]>,
+    ) -> Result<FakeStream, QueryError> {
+        let (total, lazy_end) = parse_rows(rows)?;
+        Ok(FakeStream {
+            columns,
+            next: 0,
+            total,
+            order: FakeOrder::Received,
+            delay: None,
+            later: LaterChunks::Ready,
+            lazy_end,
+            end_read: false,
+            cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
+            state: Arc::clone(&self.state),
+            conn: Arc::clone(&self.conn),
+            transaction: Arc::clone(&self.transaction),
+        })
+    }
+
+    /// `fake results`의 첫 조각.
+    fn part_stream(&self, part: &str) -> Result<FakeStream, QueryError> {
+        let rows = part
+            .strip_prefix("rows ")
+            .ok_or_else(|| QueryError::Unexpected("fake results의 첫 조각은 rows N".into()))?;
+        self.fake_stream(rows, fake_columns())
+    }
+
     async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.conn.claim(ROLE_EDITOR);
         self.state
@@ -1055,33 +1087,28 @@ impl FakeConnection {
             self.conn.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
+        if let Some(parts) = sql.strip_prefix("fake results ") {
+            let mut parts: VecDeque<String> = parts
+                .split('|')
+                .map(|part| part.trim().to_owned())
+                .collect();
+            let first = parts.pop_front().unwrap_or_default();
+            return Ok(Execution::Rows(Box::new(ManyResults {
+                current: self.part_stream(&first)?,
+                parts,
+            })));
+        }
         if let Some((rows, delay, later)) = fake_rows(sql) {
             let later = if self.state.hold_later_chunks.load(Ordering::SeqCst) {
                 LaterChunks::Held
             } else {
                 later
             };
-            let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
-                Some(rows) => (rows, true),
-                None => (rows.trim(), false),
-            };
-            let total = rows
-                .parse()
-                .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
-            return Ok(Execution::Rows(Box::new(FakeStream {
-                columns: self.fake_rows_columns(sql),
-                next: 0,
-                total,
-                order,
-                delay,
-                later,
-                lazy_end,
-                end_read: false,
-                cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
-                state: Arc::clone(&self.state),
-                conn: Arc::clone(&self.conn),
-                transaction: Arc::clone(&self.transaction),
-            })));
+            let mut stream = self.fake_stream(rows, self.fake_rows_columns(sql))?;
+            stream.order = order;
+            stream.delay = delay;
+            stream.later = later;
+            return Ok(Execution::Rows(Box::new(stream)));
         }
         match sql {
             "fake sleep" => {
@@ -1292,6 +1319,18 @@ fn unwrap_server_sort(sql: &str) -> Option<(&str, FakeOrder)> {
     Some((inner, order))
 }
 
+/// `N`이나 `N lazy`를 행 수와, 끝을 다음 요청에서야 아는지로.
+fn parse_rows(text: &str) -> Result<(usize, bool), QueryError> {
+    let (rows, lazy_end) = match text.trim().strip_suffix(" lazy") {
+        Some(rows) => (rows, true),
+        None => (text.trim(), false),
+    };
+    let total = rows
+        .parse()
+        .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
+    Ok((total, lazy_end))
+}
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
@@ -1399,6 +1438,62 @@ impl FakeStream {
                 }
             }
         }
+    }
+}
+
+/// `fake results`: 문장 하나가 차례로 내는 결과들.
+struct ManyResults {
+    current: FakeStream,
+    /// `current` 뒤의 조각들.
+    parts: VecDeque<String>,
+}
+
+#[async_trait::async_trait]
+impl ResultStream for ManyResults {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        self.current.columns()
+    }
+
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let chunk = self.current.next_chunk(limit).await;
+        if chunk.is_err() {
+            self.parts.clear();
+        }
+        chunk
+    }
+
+    fn finished(&self) -> bool {
+        self.current.finished()
+    }
+
+    async fn next_result(&mut self) -> Result<bool, QueryError> {
+        while let Some(part) = self.parts.front() {
+            if part == "wait" {
+                let cancelled = tokio::select! {
+                    () = self.current.state.release.notified() => false,
+                    () = self.current.conn.wake.notified() => true,
+                };
+                if cancelled {
+                    self.parts.clear();
+                    return Err(QueryError::Cancelled);
+                }
+            } else if part == "error" {
+                self.parts.clear();
+                return Err(QueryError::Server(server_error(
+                    "22012",
+                    "division by zero",
+                    None,
+                )));
+            } else if let Some(rows) = part.strip_prefix("rows ") {
+                (self.current.total, self.current.lazy_end) = parse_rows(rows)?;
+                self.current.next = 0;
+                self.current.end_read = false;
+                self.parts.pop_front();
+                return Ok(true);
+            }
+            self.parts.pop_front();
+        }
+        Ok(false)
     }
 }
 

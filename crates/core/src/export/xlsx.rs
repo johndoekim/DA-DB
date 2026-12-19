@@ -220,6 +220,11 @@ pub fn write_xlsx_cell(
         Value::Timestamp(timestamp) => {
             write_datetime(out, column, row, timestamp.micros(), value, zone)
         }
+        // 엑셀의 날짜에는 오프셋이 없다. PC 시간대로 맞춘 값은 열 전체가 같은 시간대지만, 값마다 오프셋이 다르면 떼는 순간
+        // 어느 시점인지 알 수 없어 글자로 쓴다.
+        Value::TimestampTz(timestamp) if timestamp.offset_minutes().is_some() => {
+            write_plain_cell(out, column, row, value, zone)
+        }
         Value::TimestampTz(timestamp) => {
             let offset = i64::from(zone.offset_seconds(timestamp.micros()));
             match timestamp.micros().checked_add(offset * 1_000_000) {

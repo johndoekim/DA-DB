@@ -3925,6 +3925,7 @@ mod tests {
     mod range;
     mod server_sort;
     mod settings;
+    mod several_results;
     mod ssh;
     mod ssh_form;
     mod switch;
@@ -6116,6 +6117,7 @@ mod tests {
         match state {
             QueryState::Running { .. }
             | QueryState::Streaming { fetching: true, .. }
+            | QueryState::AwaitingNext { .. }
             | QueryState::Cancelling { .. }
             | QueryState::Exporting { .. }
             | QueryState::ExportFinishing { .. } => false,

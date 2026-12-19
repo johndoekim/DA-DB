@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, NetworkTarget,
-    Password, QueryError, Route, Target, TlsMode, Value,
+    Password, QueryError, ResultStream, Route, Target, TlsMode, Value,
 };
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
@@ -133,6 +133,11 @@ pub async fn all_rows(conn: &mut dyn Connection, sql: &str) -> Vec<Vec<Value>> {
     let Execution::Rows(mut stream) = conn.execute(sql).await.expect("실행해야 한다") else {
         panic!("열 있는 결과여야 한다: {sql}");
     };
+    remaining_rows(stream.as_mut()).await
+}
+
+/// 지금 결과의 남은 행.
+pub async fn remaining_rows(stream: &mut dyn ResultStream) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("행을 받아야 한다") {
         rows.extend((0..chunk.row_count()).map(|ix| chunk.row(ix).expect("행이 있다").to_vec()));

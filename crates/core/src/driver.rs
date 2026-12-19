@@ -360,6 +360,24 @@ pub trait ResultStream: Send {
     /// 돌려준 뒤에도 `true`다.
     fn finished(&self) -> bool;
 
+    /// 같은 문장의 다음 결과로 넘어간다(#76). 문장 하나가 결과를 여러 개 내는 DB가 있다(MySQL `CALL`, SQL Server 배치).
+    /// `true`면 [`ResultStream::columns`]와 [`ResultStream::next_chunk`]가 다음 결과의 것이다. 열이 없는 문장의 완료는
+    /// 건너뛴다. 결과가 더 없으면 문장 전체가 끝난 것이고 `false`다. 에러를 한 번 돌려준 뒤와 끝난 뒤에는 계속
+    /// `false`다.
+    ///
+    /// 지금 결과의 행을 다 받은 뒤(`next_chunk`가 `None`이거나 [`ResultStream::finished`])에 부른다.
+    ///
+    /// [`ResultStream::next_chunk`]처럼 어느 `await`에서 버려도 된다. 다시 부르면 이어 간다.
+    ///
+    /// 기본은 `false`다(문장 하나에 결과가 하나뿐인 DB).
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::execute`]와 같다. 앞 결과를 다 받은 뒤 문장의 나머지에서 난 에러도 여기서 돌려준다.
+    async fn next_result(&mut self) -> Result<bool, QueryError> {
+        Ok(false)
+    }
+
     /// 남은 행을 드라이버가 모두 받아 두었으면 `true`(#75, 28-8). 서버(DB 엔진)는 이 결과를 위해 더 하는 일이 없고
     /// 잠금도 쥐지 않으므로, 세션은 이 결과를 오래 열어 두어도 닫지 않는다. 마지막 [`ResultStream::next_chunk`]를
     /// 부를 때의 값이다. 기본은 `false`다(남은 행을 서버가 보내는 중이거나 보내려고 기다린다).
