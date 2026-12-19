@@ -216,9 +216,10 @@ $pass = @($results | Where-Object { -not $_.FrameOk -or $null -eq $_.ServerMs -o
 $verdict = if ($pass) { '통과' } else { '실패' }
 "판정(다음 프레임에 취소 상태, 서버 1초 안, 연결 유지): $verdict"
 if ($Summary) {
+  # 한 프레임(자식 세션은 약 31 ms)과 확인 간격(20 ms) 안에서 흔들리는 값이라 비율로 견주지 않는다. 목표로만 판정한다.
   $series = @(
-    @{ name = '취소 뒤 다음 프레임'; unit = 'ms'; values = @($results.FrameMs) }
-    @{ name = '취소 뒤 서버 멈춤'; unit = 'ms'; values = @($server) }
+    @{ name = '취소 뒤 다음 프레임'; unit = 'ms'; judge = $false; values = @($results.FrameMs) }
+    @{ name = '취소 뒤 서버 멈춤'; unit = 'ms'; judge = $false; values = @($server) }
   )
-  @{ verdict = $verdict; series = $series } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+  @{ verdict = $verdict; runs = $Runs; valid = @($results).Count; series = $series } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }

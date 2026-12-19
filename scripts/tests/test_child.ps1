@@ -48,16 +48,53 @@ function Get-LeftCount([string]$pidFile) {
 
 try {
   # ---- 설치 기록과 되돌리기
-  . ([scriptblock]::Create((Get-ScriptFunction (Join-Path $scripts 'child_session.ps1') @('New-SetupRecord', 'Get-RestorePlan'))))
+  . ([scriptblock]::Create((Get-ScriptFunction (Join-Path $scripts 'child_session.ps1') @('New-SetupRecord', 'Get-RestorePlan', 'Stop-ChildSession', 'Read-Json', 'Invoke-Remove'))))
   # 파일에 쓰고 다시 읽은 기록으로 되돌릴 일을 정한다.
   function Get-PlanAfter([bool]$installed, [bool]$enabled, [bool]$denyExisted, $suppress) {
-    $plan = Get-RestorePlan (New-SetupRecord $installed $enabled $denyExisted $suppress | ConvertTo-Json | ConvertFrom-Json)
+    $plan = Get-RestorePlan (New-SetupRecord $installed $enabled $denyExisted $suppress | ConvertTo-Json | ConvertFrom-Json) $true
     @($plan.Values)
   }
   Assert-Equal (Get-PlanAfter $false $false $false $null) @($true, $true, $null) '처음 설치: 켠 것을 끄고 만든 값을 지운다'
   Assert-Equal (Get-PlanAfter $false $true $true 1) @($false, $false, 1) '이미 쓰던 설정은 그대로 둔다'
   Assert-Equal (Get-PlanAfter $true $true $true 2) @($true, $true, $null) '기록 없이 다시 설치하면 지금 값을 설치 전 값으로 보지 않는다'
-  Assert-Equal @((Get-RestorePlan $null).Values) @($true, $true, $null) '기록이 없으면 Windows 기본값으로 되돌린다'
+  Assert-Equal @((Get-RestorePlan $null $true).Values) @($true, $true, $null) '기록이 없으면 Windows 기본값으로 되돌린다'
+
+  # -Remove 전체를 가짜 명령으로 돌린다. 시스템을 바꾸는 명령은 모두 같은 이름의 함수로 가리고 부른 것만 적는다.
+  if ('DadbChildWts' -as [type]) { throw '진짜 DadbChildWts가 이미 있다' }
+  Add-Type -TypeDefinition @'
+public static class DadbChildWts {
+    public static bool LogoffFails;
+    public static System.Collections.Generic.List<string> Calls = new System.Collections.Generic.List<string>();
+    public static int ChildId() { return 5; }
+    public static void Logoff(int id, bool wait) { if (LogoffFails) throw new System.ComponentModel.Win32Exception(2); Calls.Add("logoff"); }
+    public static void Enable(bool enable) { Calls.Add("enable " + enable); }
+}
+'@
+  # Invoke-Remove는 부른 쪽의 함수와 변수를 먼저 찾으므로 여기 둔 것이 진짜를 가린다.
+  function Invoke-FakeRemove([bool]$installed, $record, [bool]$logoffFails) {
+    $calls = [DadbChildWts]::Calls
+    $calls.Clear()
+    [DadbChildWts]::LogoffFails = $logoffFails
+    function Assert-Admin { }
+    function Get-ConnectorProcess { }
+    function Get-ScheduledTask { if ($installed) { 'task' } }
+    function Unregister-ScheduledTask { $calls.Add('unregister') }
+    function New-Object { throw '작업 폴더' }
+    function Remove-ItemProperty { param($Path, $Name) $calls.Add("remove $Name") }
+    function New-ItemProperty { param($Path, $Name, $PropertyType, $Value, [switch]$Force) $calls.Add("set $Name $Value") }
+    function Write-Host { }
+    $TaskPath, $TaskName, $TsKey, $ClientKey = '\DA-DB-TEST\', 'none', 'Env:\', 'Env:\'
+    $Root = Join-Path $work 'remove'
+    New-Item -ItemType Directory -Force $Root | Out-Null
+    $SetupFile = Join-Path $Root 'setup.json'
+    if ($record) { $record | ConvertTo-Json | Set-Content $SetupFile }
+    Invoke-Remove
+    @($calls) + $(if (Test-Path $Root) { '폴더 남음' })
+  }
+  $record = New-SetupRecord $false $true $true 1
+  Assert-Equal @(Invoke-FakeRemove $true $record $false) @('logoff', 'unregister', 'set RemoteDesktop_SuppressWhenMinimized 1') '되돌리기는 로그아웃하고 설치 전 값으로 되돌린다'
+  Assert-Equal @(Invoke-FakeRemove $true $record $true) @('unregister', 'set RemoteDesktop_SuppressWhenMinimized 1') '로그인하지 않은 세션이 남아 로그아웃이 실패해도 나머지를 되돌린다'
+  Assert-Equal @(Invoke-FakeRemove $false $null $true) @() '설치하지 않았으면 사용자의 설정을 건드리지 않는다'
 
   # ---- 보내기와 도우미
   $env:LOCALAPPDATA = $work

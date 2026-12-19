@@ -19,7 +19,7 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
 실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다. v4 파일은 헤더의
 throttle=, sql=, panel=(#66)도 조건에 넣는다. panel=이 없는 파일(#66 앞)은 panel=-로 본다.
 done 줄이 없거나 active=true가 아닌 파일, measure_scroll.ps1이 무효로 적은 파일("# invalid" 줄, #45)은 이유를 보이고 뺀다.
--IncludeInvalid를 주면 무효로 적은 파일도 넣는다(무효 이유를 조사할 때). #45 앞의 파일에는 이 줄이 없어 무효였는지 알 수 없다.
+-IncludeInvalid를 주면 무효로 적은 파일과 active=true가 아닌 파일도 넣는다(무효 이유를 조사할 때). #45 앞의 파일에는 이 줄이 없어 무효였는지 알 수 없다.
 
 .EXAMPLE
 pwsh scripts/analyze_scroll.ps1 -Path target/measure/scroll-2560x1440-20261122-180000-1.txt
@@ -87,7 +87,7 @@ function Read-ResultFile([string]$file, [int]$number) {
   if ($header) { foreach ($m in [regex]::Matches($header, '(\w+)=(\S+)')) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value } }
   $reasons = @()
   if ($lines -notcontains 'done') { $reasons += 'done 줄 없음' }
-  if ($fields['active'] -ne 'true') { $reasons += 'active=true 아님' }
+  if ($fields['active'] -ne 'true' -and -not $IncludeInvalid) { $reasons += 'active=true 아님' }
   $invalid = $lines | Where-Object { $_ -like '# invalid *' } | Select-Object -Last 1
   if ($invalid -and -not $IncludeInvalid) { $reasons += '무효: ' + ($invalid -replace '^# invalid ', '') }
   $conditionLine = $lines | Where-Object { $_ -like '# condition *' } | Select-Object -Last 1

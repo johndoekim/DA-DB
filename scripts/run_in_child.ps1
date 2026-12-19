@@ -164,8 +164,8 @@ if (-not $agent) {
   $startedAt = Get-Date
   $toldExpired = $false
   while (-not ($agent = Get-LiveAgent)) {
-    if (-not $toldExpired -and (Get-ConnectorPhase) -eq 'loginExpired') {
-      Write-Host '[자식 세션] 로그인 화면이 시간이 지나 닫혔다. 연결 창을 누르면 다시 연결한다'
+    if (-not $toldExpired -and (Test-ConnectorRunning) -and (Get-ConnectorPhase) -eq 'loginExpired') {
+      Write-Host '[자식 세션] 로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다'
       $toldExpired = $true
     }
     if ((Get-Date) -gt $deadline) { Stop-Unavailable "${LoginWaitSeconds}초 안에 자식 세션의 도우미가 준비되지 않았다" }

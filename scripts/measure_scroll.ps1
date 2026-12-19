@@ -322,7 +322,9 @@ function Measure-Once([int]$index) {
       $failure = "${TimeoutSeconds}초 안에 끝나지 않았다"
     }
     $lockedAtEnd = Test-SessionLocked
-    $otherCpu = Get-OtherCpuPercent $cpuStart (Get-ProcessCpuSnapshot) @($proc.Id, $PID)
+    # 카운터를 읽지 못한 것은 앱의 실패가 아니다. 부하를 모르는 회가 된다.
+    $cpuEnd = try { Get-ProcessCpuSnapshot } catch { $null }
+    $otherCpu = Get-OtherCpuPercent $cpuStart $cpuEnd @($proc.Id, $PID)
     if (-not $failure -and $proc.ExitCode -ne 0) { $failure = "앱이 실패했다(종료 코드 $($proc.ExitCode))" }
     if (-not $failure -and -not (Test-Path $resultFile)) { $failure = '결과 파일이 없다' }
   }
@@ -504,8 +506,9 @@ else {
 if ($Summary) {
   $series = foreach ($scenario in $scenarioList) {
     $stats = @($valid | ForEach-Object { $_.Stats | Where-Object { $_.Scenario -eq $scenario -and $_.WorkSorted.Count } })
-    @{ name = "$scenario 작업 중앙값"; unit = 'ms'; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
-    @{ name = "$scenario 16.7 ms 초과"; unit = '%'; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
+    # 나빠졌는지는 판정 시나리오의 작업 중앙값으로만 본다. 16.7 ms를 넘은 비율은 같은 빌드에서도 회마다 몇 배씩 달라진다(#45).
+    @{ name = "$scenario 작업 중앙값"; unit = 'ms'; judge = $scenario -in $Judged; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
+    @{ name = "$scenario 16.7 ms 초과"; unit = '%'; judge = $false; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
   }
-  @{ verdict = $verdict; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }

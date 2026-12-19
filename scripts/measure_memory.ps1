@@ -195,6 +195,6 @@ $verdict = if ($privateMedian -lt 150MB) { '통과' } else { '초과' }
 "판정(목표 150 MB 미만, Private Bytes 중앙값 기준): $verdict"
 if ($Summary) {
   $values = @($results | ForEach-Object { [math]::Round($_.PrivateBytes / 1MB, 2) })
-  @{ verdict = $verdict; series = @(@{ name = '대기 메모리'; unit = 'MB'; values = $values }) } |
+  @{ verdict = $verdict; runs = $Runs; valid = $results.Count; series = @(@{ name = '대기 메모리'; unit = 'MB'; judge = $true; values = $values }) } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }

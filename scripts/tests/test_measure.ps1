@@ -12,11 +12,13 @@ pwsh scripts/tests/test_measure.ps1
 #>
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'assert.ps1')
-$scripts = Split-Path $PSScriptRoot -Parent
-$scroll = Join-Path $scripts 'measure_scroll.ps1'
-$analyze = Join-Path $scripts 'analyze_scroll.ps1'
 $work = Join-Path ([IO.Path]::GetTempPath()) "dadb_test_$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $work | Out-Null
+# 측정 스크립트는 결과를 저장소의 target/measure에 둔다. 가짜 결과가 진짜 사이에 섞이지 않게 임시 폴더에 복사한 것을 돌린다.
+$scripts = Join-Path $work 'repo/scripts'
+Copy-Item (Split-Path $PSScriptRoot -Parent) $scripts -Recurse
+$scroll = Join-Path $scripts 'measure_scroll.ps1'
+$analyze = Join-Path $scripts 'analyze_scroll.ps1'
 
 # 스크립트를 새 pwsh로 돌리고 출력(에러 포함)을 글 하나로 돌려준다. 종료 코드는 $LASTEXITCODE에 남는다.
 function Invoke-Script([string]$path, [string[]]$arguments) {
@@ -99,8 +101,8 @@ try {
   Assert-Match $text '실행 파일이 없다' 'S1과 S1b는 다른 시나리오다'
 
   # ---- 분석
-  function New-ResultFile([string]$name, [string[]]$records, [string[]]$tail = @()) {
-    $header = '# frame-probe v4 active=true scenarios=S1 cycles_per_us=- cycles_per_us_end=- journal_lost=0 throttle=default/default sql=default panel=-'
+  function New-ResultFile([string]$name, [string[]]$records, [string[]]$tail = @(), [string]$active = 'true') {
+    $header = "# frame-probe v4 active=$active scenarios=S1 cycles_per_us=- cycles_per_us_end=- journal_lost=0 throttle=default/default sql=default panel=-"
     $path = Join-Path $work $name
     @('loaded 10', $header) + $records + @('done', '# condition priority=Normal affinity=0xFF') + $tail | Set-Content $path -Encoding utf8NoBOM
     $path
@@ -110,9 +112,9 @@ try {
   $records += "S1`t20000`t19000`t0`t1000`t1000`t1000`t19500`t20`t1700000`t0"
   $records += "S1`t20000`t19000`t0`t1000`t1000`t1000`t19500`t200`t1800000`t0"
   $valid = New-ResultFile 'valid.txt' $records
-  $invalid = New-ResultFile 'invalid.txt' $records @('# invalid 창 비활성; 다른 프로세스 CPU 200%(150% 넘음)')
+  $invalid = New-ResultFile 'invalid.txt' $records @('# invalid 창 비활성; 다른 프로세스 CPU 200%(150% 넘음)') 'false'
   $text = Invoke-Script $analyze @('-Path', "$valid,$invalid")
-  Assert-Match $text 'invalid\.txt: 제외\(무효: 창 비활성; 다른 프로세스' '무효로 적힌 파일은 이유를 보이고 뺀다'
+  Assert-Match $text 'invalid\.txt: 제외\(.*무효: 창 비활성; 다른 프로세스' '무효로 적힌 파일은 이유를 보이고 뺀다'
   Assert-Match $text 'S1: 회 1, 프레임 102 ' '무효인 파일은 요약에 들지 않는다'
   Assert-Match $text '튄 프레임 2 .*폴트 몰림 1,' '폴트 몰림은 프레임 길이로 나눠 본다'
   Assert-Match (Invoke-Script $analyze @('-Path', "$valid,$invalid", '-IncludeInvalid')) 'S1: 회 2, 프레임 204 ' '-IncludeInvalid는 무효인 파일도 넣는다'
@@ -155,6 +157,8 @@ try {
   # ---- 번갈아 재기
   $slowFake = Join-Path $work 'fake_slow.exe'
   Copy-Item $fake $slowFake
+  # 끝에 덧붙인 바이트는 실행에 영향이 없고 해시만 바꾼다.
+  Add-Content -LiteralPath $slowFake -AsByteStream -Value ([byte]0)
   $lateFake = Join-Path $work 'fake_late.exe'
   Copy-Item $fake $lateFake
   function Invoke-Compare([string]$modes, [string]$base, [string]$branch, [string[]]$arguments) {
@@ -170,7 +174,7 @@ try {
   Assert-Match $text '\| S1 작업 중앙값 1280x800 \(ms\) \| 5\.09 .*\| 10\.09 .*\| 나빠짐 \|' '느린 스크롤을 안다'
   Assert-Equal $code 1 '나빠졌으면 1로 끝난다'
   $text, $code = Invoke-Compare 'ok' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '2', '-Windows', '1280x800', '-Connect', $connect)
-  Assert-Match $text '두 실행 파일이 같다' '같은 실행 파일임을 알린다'
+  Assert-Match $text '(?m)^측정용 빌드: .*두 파일이 같다' '같은 실행 파일임을 알린다'
   Assert-Equal $code 0 '같으면 0으로 끝난다'
   $text, $code = Invoke-Compare 'ok,die' $fake $slowFake @('-Metrics', 'startup', '-Rounds', '1', '-StartupRuns', '1')
   Assert-Match $text '(?s)\| 콜드 스타트 .*비교 불가 \|.*콜드 스타트, 브랜치, 1묶음: 재지 못했다' '한쪽이 실패하면 견주지 않는다'
@@ -178,6 +182,14 @@ try {
   # 회마다 앱을 두 번(버림 1회와 1회) 띄운다. 2묶음에서 먼저 재는 브랜치만 실패한다.
   $text, $code = Invoke-Compare 'ok,ok,ok,ok,die,ok' $fake $fake @('-Metrics', 'startup', '-Rounds', '2', '-StartupRuns', '1')
   Assert-Match $text '(?m)^\| 콜드 스타트 \(ms\) \| .*2개\) \| .*1개\) \|.*\| 비교 불가 \|\s*$' '한 묶음만 실패해도 앞 묶음의 값으로 견주지 않는다'
+  # 스크롤은 앱이 죽어도 그때까지 잰 값으로 끝난다.
+  $text, $code = Invoke-Compare 'ok,ok,ok,die' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '2', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '(?s)\| S1 작업 중앙값 [^\n]*비교 불가 \|.*스크롤 1280x800, 브랜치, 1묶음: 2회 가운데 1회만 쟀다' '앱이 도중에 죽은 쪽과는 견주지 않는다'
+  Assert-Equal $code 1 '회가 모자라면 1로 끝난다'
+  $env:DADB_FAKE_MODES = 'ok'
+  $text = Invoke-Script $compare @('-Base', $fake, '-Branch', $fake, '-BaseProbe', $fake, '-BranchProbe', $slowFake, '-AllowDesktop', '-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '(?s)^(?!.*두 파일이 같다).*나빠짐' '스크롤은 측정용 빌드끼리 견준다'
+  Assert-Match $text '(?s)S1 16\.7 ms 초과[^\n]*\| 참고 \|.*S3 작업 중앙값[^\n]*\| 참고 \|' '흔들림이 큰 값은 보이기만 한다'
   $text, $code = Invoke-Compare 'ok' $lateFake $lateFake @('-Metrics', 'startup', '-Rounds', '1', '-StartupRuns', '1')
   Assert-Match $text '(?s)\| 같다 \|.*콜드 스타트, 브랜치, 1묶음: 목표 초과' '나빠지지 않아도 목표를 넘으면 알린다'
   Assert-Equal $code 1 '목표를 넘으면 1로 끝난다'

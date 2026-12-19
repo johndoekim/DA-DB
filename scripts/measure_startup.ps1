@@ -103,6 +103,6 @@ $verdict = if ($median -lt 1000) { '통과' } else { '초과' }
 "판정(목표 1000 ms 미만, 중앙값 기준): $verdict"
 "실행 파일: {0:N0} 바이트 ({1:N1} MB)" -f $size, ($size / 1MB)
 if ($Summary) {
-  @{ verdict = $verdict; series = @(@{ name = '콜드 스타트'; unit = 'ms'; values = @($values) }) } |
+  @{ verdict = $verdict; runs = $Runs; valid = @($values).Count; series = @(@{ name = '콜드 스타트'; unit = 'ms'; judge = $true; values = @($values) }) } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }
