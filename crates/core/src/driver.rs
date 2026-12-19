@@ -409,6 +409,9 @@ pub trait CancelHandle: Send + Sync {
     /// 다음 문장을 보내서, 늦게 닿은 취소가 다음 문장을 멈추지 않게 한다. 취소가 연결(백엔드)을 가리키는
     /// DB(PostgreSQL의 `CancelRequest`, `MySQL`의 `KILL QUERY`)에서 이 순서가 중요하다.
     ///
+    /// 취소를 **같은 연결로** 보내는 프로토콜(SQL Server의 Attention)은 보낸 뒤 바로 돌아와도 된다. 순서를 연결이
+    /// 정하므로, 드라이버가 취소의 확인을 읽은 뒤에만 다음 문장을 보내면 같은 약속이 지켜진다.
+    ///
     /// # Errors
     ///
     /// 취소 요청을 보내지 못하면 [`CancelError::Unreachable`].
