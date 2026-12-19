@@ -12,12 +12,14 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
   느린 프레임이어서다. 중앙값과 분포에는 넣지 않는다.
 - CPU>경과: cpu_us가 다음 프레임까지의 경과 시간(at_us 간격 × 1.02 + 0.2 ms)을 넘는 프레임 수. 한 스레드의 CPU 시간은
   경과 시간을 넘을 수 없으므로, 사이클을 시간으로 바꾸는 보정이 맞는지 본다(0.1% 이하여야 한다).
-- 페이지 폴트 몰림: 그 프레임의 폴트 수가 같은 파일·시나리오에서 튀지 않은 프레임의 99퍼센타일보다 크다.
+- 페이지 폴트 몰림: 그 프레임의 작업 시간 1 ms당 폴트 수가 같은 파일·시나리오에서 튀지 않은 프레임의 99퍼센타일보다 크다.
+  프레임이 길면 폴트도 그만큼 많으므로 수를 그대로 견주면 긴 프레임이 모두 몰림이 된다.
 - E코어 비율(-PCores를 주었을 때, v4 파일): draw 직전 표본 때 UI 스레드가 P코어 밖(E코어)에 있던 프레임의 비율을
   튀지 않은 프레임과 튄 프레임으로 나눠 보인다.
 실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다. v4 파일은 헤더의
 throttle=, sql=, panel=(#66)도 조건에 넣는다. panel=이 없는 파일(#66 앞)은 panel=-로 본다.
-done 줄이 없거나 active=true가 아닌 파일은 이유를 보이고 뺀다.
+done 줄이 없거나 active=true가 아닌 파일, measure_scroll.ps1이 무효로 적은 파일("# invalid" 줄, #45)은 이유를 보이고 뺀다.
+-IncludeInvalid를 주면 무효로 적은 파일도 넣는다(무효 이유를 조사할 때). #45 앞의 파일에는 이 줄이 없어 무효였는지 알 수 없다.
 
 .EXAMPLE
 pwsh scripts/analyze_scroll.ps1 -Path target/measure/scroll-2560x1440-20261122-180000-1.txt
@@ -30,7 +32,9 @@ param(
   [ValidateRange(1, 10000000)] [int]$BudgetUs = 16667,
   [ValidateRange(1, 10000000)] [int]$SpikeUs = 5000,
   # P코어 논리 프로세서 번호(예: 0-7 또는 0-3,8,9). 비우면 E코어 비율을 보이지 않는다.
-  [ValidatePattern('^(\d+(-\d+)?(,\d+(-\d+)?)*)?$')] [string]$PCores = ''
+  [ValidatePattern('^(\d+(-\d+)?(,\d+(-\d+)?)*)?$')] [string]$PCores = '',
+  # 측정 스크립트가 무효로 적은 파일도 넣는다.
+  [switch]$IncludeInvalid
 )
 $ErrorActionPreference = 'Stop'
 
@@ -69,6 +73,12 @@ function Get-OptionalNumber([string[]]$parts, [int]$i) {
   if ($parts.Count -le $i -or $parts[$i] -eq '-') { $null } else { [double]$parts[$i] }
 }
 
+# 작업 시간 1 ms당 페이지 폴트 수. 어느 쪽이든 모르면 $null.
+function Get-FaultRate($record) {
+  if ($null -eq $record.Faults -or $null -eq $record.WorkUs -or $record.WorkUs -le 0) { return $null }
+  $record.Faults / ($record.WorkUs / 1000)
+}
+
 # 결과 파일 하나를 읽는다. 기록 줄에는 시나리오 안의 프레임 번호(0부터)를 붙인다.
 function Read-ResultFile([string]$file, [int]$number) {
   $lines = Get-Content -LiteralPath $file -Encoding utf8
@@ -78,6 +88,8 @@ function Read-ResultFile([string]$file, [int]$number) {
   $reasons = @()
   if ($lines -notcontains 'done') { $reasons += 'done 줄 없음' }
   if ($fields['active'] -ne 'true') { $reasons += 'active=true 아님' }
+  $invalid = $lines | Where-Object { $_ -like '# invalid *' } | Select-Object -Last 1
+  if ($invalid -and -not $IncludeInvalid) { $reasons += '무효: ' + ($invalid -replace '^# invalid ', '') }
   $conditionLine = $lines | Where-Object { $_ -like '# condition *' } | Select-Object -Last 1
   $condition = if ($conditionLine) { $conditionLine -replace '^# condition ', '' } else { 'priority=- affinity=-' }
   foreach ($name in 'throttle', 'sql') {
@@ -142,7 +154,7 @@ function Measure-Scenario($result, [string]$scenario) {
   $spikes = @($measured | Where-Object { $_.WorkUs -gt $median + $SpikeUs }) + $unmeasured | Sort-Object Frame
   $calm = @($measured | Where-Object { $_.WorkUs -le $median + $SpikeUs })
   $calmRatios = [double[]]@($calm | Where-Object { $null -ne $_.CpuUs -and $_.WorkUs -gt 0 } | ForEach-Object { $_.CpuUs / $_.WorkUs })
-  $calmFaults = [double[]]@($calm | Where-Object { $null -ne $_.Faults } | ForEach-Object Faults | Sort-Object)
+  $calmFaults = [double[]]@($calm | ForEach-Object { Get-FaultRate $_ } | Where-Object { $null -ne $_ } | Sort-Object)
   $faultP99 = Get-Percentile $calmFaults 0.99
   # 기록 줄은 파일 순서(프레임 순서)로 쌓인다. 시나리오의 마지막 프레임은 다음 시각이 없어 보지 않는다.
   $ordered = @($result.Records | Where-Object Scenario -eq $scenario)
@@ -165,13 +177,15 @@ function Measure-Scenario($result, [string]$scenario) {
   $spikeECore = & $eCoreCount $spikes
   $spikeRows = foreach ($s in $spikes) {
     $ratio = if ($null -ne $s.CpuUs -and $null -ne $s.WorkUs -and $s.WorkUs -gt 0) { $s.CpuUs / $s.WorkUs } else { $null }
+    $faultRate = Get-FaultRate $s
     $view = $result.TopViews["$scenario/$($s.Frame)"]
     [pscustomobject]@{
       Record = $s
       Ratio = $ratio
       Class = Get-Class $ratio
+      FaultRate = $faultRate
       FaultP99 = $faultP99
-      FaultSpike = $null -ne $s.Faults -and $null -ne $faultP99 -and $s.Faults -gt $faultP99
+      FaultSpike = $null -ne $faultRate -and $null -ne $faultP99 -and $faultRate -gt $faultP99
       View = if ($view) { '{0} {1} {2} ms' -f $view.Phase, $result.ViewNames[$view.Id], (Format-Ms $view.SelfUs) } else { '-' }
     }
   }
@@ -245,7 +259,10 @@ foreach ($s in $perScenario) {
   foreach ($row in $s.Spikes) {
     $rec = $row.Record
     $at = if ($null -ne $rec.AtUs) { '{0:N3} s' -f ($rec.AtUs / 1e6) } else { '-' }
-    $faults = if ($null -ne $rec.Faults) { '{0} (p99 {1}){2}' -f $rec.Faults, $row.FaultP99, $(if ($row.FaultSpike) { ' 몰림' } else { '' }) } else { '-' }
+    $faults = if ($null -ne $row.FaultRate) {
+      '{0} (ms당 {1}, p99 {2}){3}' -f $rec.Faults, (Format-Ratio $row.FaultRate), (Format-Ratio $row.FaultP99), $(if ($row.FaultSpike) { ' 몰림' } else { '' })
+    }
+    elseif ($null -ne $rec.Faults) { $rec.Faults } else { '-' }
     $processor = if ($null -ne $rec.Processor) { ", 프로세서 $($rec.Processor)" } else { '' }
     "  [{0}] {1} #{2} at {3}: 작업 {4} ms (layout/prepaint/paint {5}/{6}/{7}), CPU 비율 {8} ({9}), 폴트 {10}, 가장 긴 뷰 {11}{12}" -f `
       $s.File, $s.Scenario, $rec.Frame, $at, (Format-Ms $rec.WorkUs), (Format-Ms $rec.LayoutUs), (Format-Ms $rec.PrepaintUs),

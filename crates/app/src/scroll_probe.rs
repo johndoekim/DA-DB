@@ -133,7 +133,8 @@ impl Scenario {
     }
 }
 
-/// 돌릴 시나리오. 값이 없거나, 비었거나, 모르는 이름이 하나라도 있으면 [`Scenario::DEFAULT`].
+/// 돌릴 시나리오. 값이 없거나, 비었거나, 모르는 이름이나 같은 이름이 있으면 [`Scenario::DEFAULT`]. 결과 파일은 줄마다
+/// 시나리오 이름만 적어, 두 번 돌리면 어느 쪽의 프레임인지 알 수 없다.
 pub fn scenarios(value: Option<&OsStr>) -> Vec<Scenario> {
     value
         .and_then(OsStr::to_str)
@@ -143,6 +144,12 @@ pub fn scenarios(value: Option<&OsStr>) -> Vec<Scenario> {
                 .split(',')
                 .map(Scenario::from_label)
                 .collect::<Option<Vec<_>>>()
+        })
+        .filter(|chosen| {
+            chosen
+                .iter()
+                .enumerate()
+                .all(|(ix, scenario)| !chosen[..ix].contains(scenario))
         })
         .unwrap_or_else(|| Scenario::DEFAULT.to_vec())
 }
@@ -319,8 +326,9 @@ impl UsageLog {
     }
 
     /// `draw_start`에 시작한 draw의 사용량: 그 앞의 마지막 표본과 그다음 표본의 차이.
-    /// 둘 가운데 하나라도 없으면 모르는 값이다.
-    pub fn for_draw(&self, draw_start: Instant) -> FrameUsage {
+    /// 둘 가운데 하나라도 없으면 모르는 값이다. `draws`(모든 draw의 시작, 시각 순) 가운데 둘 이상이 그 사이에 들어도 누가
+    /// 쓴 것인지 나눌 수 없어 모르는 값이다.
+    pub fn for_draw(&self, draw_start: Instant, draws: &[Instant]) -> FrameUsage {
         let after = self
             .samples
             .partition_point(|sample| sample.at <= draw_start);
@@ -328,6 +336,10 @@ impl UsageLog {
         let (Some(before), Some(next)) = (before, self.samples.get(after)) else {
             return FrameUsage::default();
         };
+        let until = |at: Instant| draws.partition_point(|start| *start < at);
+        if until(next.at) - until(before.at) > 1 {
+            return FrameUsage::default();
+        }
         let cycles = next.cycles.checked_sub(before.cycles);
         FrameUsage {
             cpu_us: cycles
@@ -362,6 +374,14 @@ pub fn records_from_events(
     usage: &UsageLog,
     anchor: Instant,
 ) -> Vec<FrameRecord> {
+    // 다른 창의 draw도 같은 UI 스레드가 그린다.
+    let draws: Vec<Instant> = events
+        .iter()
+        .filter_map(|event| match event {
+            FrameEvent::Draw(timing) => Some(timing.draw_start),
+            FrameEvent::Present(_) => None,
+        })
+        .collect();
     let mut records = Vec::new();
     let mut last_draw = None;
     for event in events {
@@ -370,7 +390,7 @@ pub fn records_from_events(
             FrameEvent::Present(present) if present.window_id == window => {
                 if let Some(timing) = last_draw.take() {
                     let submitted_at = present.present_start;
-                    let frame_usage = usage.for_draw(timing.draw_start);
+                    let frame_usage = usage.for_draw(timing.draw_start, &draws);
                     records.push(FrameRecord {
                         scenario,
                         work_us: timing.work(submitted_at).map(micros),
@@ -1076,6 +1096,7 @@ mod tests {
         assert_eq!(scenarios(None), default);
         assert_eq!(scenarios(Some(OsStr::new(""))), default);
         assert_eq!(scenarios(Some(OsStr::new("S1,S9"))), default);
+        assert_eq!(scenarios(Some(OsStr::new("S0,S2,S0"))), default);
     }
 
     #[test]
@@ -1153,7 +1174,7 @@ mod tests {
         );
 
         assert_eq!(
-            log.for_draw(base + Duration::from_millis(17)),
+            log.for_draw(base + Duration::from_millis(17), &[]),
             FrameUsage {
                 cpu_us: Some(15_000),
                 faults: Some(8),
@@ -1178,8 +1199,8 @@ mod tests {
             processor: None,
         };
 
-        assert_eq!(log.for_draw(base + Duration::from_millis(1)), unknown);
-        assert_eq!(log.for_draw(base + Duration::from_millis(30)), unknown);
+        assert_eq!(log.for_draw(base + Duration::from_millis(1), &[]), unknown);
+        assert_eq!(log.for_draw(base + Duration::from_millis(30), &[]), unknown);
     }
 
     #[test]
@@ -1194,7 +1215,7 @@ mod tests {
         );
 
         assert_eq!(
-            log.for_draw(base + Duration::from_millis(1)),
+            log.for_draw(base + Duration::from_millis(1), &[]),
             FrameUsage {
                 cpu_us: None,
                 faults: Some(2),
@@ -1228,6 +1249,41 @@ mod tests {
         assert_eq!(records[0].cpu_us, Some(12_000));
         assert_eq!(records[0].faults, Some(4));
         assert_eq!(records[0].processor, Some(1));
+    }
+
+    /// 표본은 0, 20, 40 ms이고 draw는 2, 7(둘이 한 구간), 25 ms에 시작한다.
+    #[test]
+    fn draws_between_the_same_samples_have_unknown_usage() {
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        let log = usage_log(
+            Some(2.0),
+            &[
+                usage_sample(base, 0, 0, 3),
+                usage_sample(base, 20, 25_000, 7),
+                usage_sample(base, 40, 45_000, 9),
+            ],
+        );
+        let second_draw = |window| {
+            [
+                draw(WINDOW, base, Some(1)),
+                present(WINDOW, base, 4),
+                draw(window, base + ms(5), Some(1)),
+                present(window, base + ms(5), 13),
+                draw(WINDOW, base + ms(23), Some(1)),
+                present(WINDOW, base + ms(23), 13),
+            ]
+        };
+        let cpu = |events: &[FrameEvent]| -> Vec<Option<u64>> {
+            let window = WindowId::from(WINDOW);
+            records_from_events(events, window, Scenario::EndToEnd, &log, base)
+                .iter()
+                .map(|record| record.cpu_us)
+                .collect()
+        };
+
+        assert_eq!(cpu(&second_draw(WINDOW)), [None, None, Some(10_000)]);
+        assert_eq!(cpu(&second_draw(WINDOW + 1)), [None, Some(10_000)]);
     }
 
     #[test]
