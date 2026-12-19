@@ -43,6 +43,7 @@ fn connection_with(access: AccessMode, room: usize) -> (SqlServerConnection, Ser
         reader: Reader::new(read),
         sender: Sender::new(write, PACKET_SIZE),
         transport: Transport::Plain,
+        database: "app".into(),
     };
     (SqlServerConnection::new(established, access), Server(far))
 }

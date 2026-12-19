@@ -600,6 +600,29 @@ fn other_dialects_rules_do_not_apply() {
     );
 }
 
+/// 힌트는 읽는 테이블을 바꾸지 않는다. 테이블이 둘이면 힌트가 있어도 둘이다.
+#[test]
+fn hints_keep_the_source() {
+    for sql in [
+        "SELECT * FROM t WITH (NOLOCK)",
+        "SELECT * FROM t WITH (NOLOCK, INDEX(1)) WHERE a = 1",
+        "SELECT * FROM t x WITH (NOLOCK) ORDER BY a OPTION (RECOMPILE)",
+        "SELECT * FROM t AS x WITH (NOLOCK)",
+        "SELECT * FROM t OPTION (MAXDOP 1)",
+        "SELECT * FROM t limit WHERE limit.a = 1",
+    ] {
+        assert_eq!(source_relation(sql, MS), Some("t"), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM t WITH (NOLOCK), u",
+        "SELECT * FROM t x WITH (NOLOCK) JOIN u ON u.a = x.a",
+        "SELECT * FROM t limit, u",
+        "SELECT * FROM t PIVOT (MAX(a) FOR b IN ([1], [2])) p",
+    ] {
+        assert_eq!(source_relation(sql, MS), None, "{sql}");
+    }
+}
+
 /// SSMS가 내보내는 모양의 배포 스크립트.
 #[test]
 fn deployment_script() {

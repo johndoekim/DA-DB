@@ -7,12 +7,14 @@
 //! 같은 까닭으로 `OBJECT_ID`, `OBJECT_NAME` 같은 함수는 쓰지 않는다. 격리 수준을 따르지 않고 잠금을 기다린다.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use dadb_core::{
-    ChunkLimit, ColumnKey, ColumnMeta, Connection as _, ConstraintKind, Execution, ForeignTarget,
-    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, SqlDialect,
-    TriggerEvent, TriggerTiming, Value, quote_identifier, sort_objects,
+    ChunkLimit, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _, ConstraintKind,
+    Execution, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo, RelationKind,
+    RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value,
+    quote_identifier, sort_objects,
 };
 
 use crate::connection::SqlServerConnection;
@@ -536,6 +538,59 @@ fn triggers_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
             }
         })
         .collect()
+}
+
+/// 결과 열마다 출처의 이름. 서버는 결과에 출처를 싣지 않으므로, 실행한 글을 주고 첫 결과의 열이 어디서 오는지 묻는다(실행하지는
+/// 않는다).
+///
+/// 서버가 글을 풀지 못하면(임시 테이블, 다른 DB에서 실행한 글) 출처가 없는 것으로 둔다. 잠금에 걸렸을 때만 에러다.
+pub(crate) async fn column_origins(
+    conn: &mut SqlServerConnection,
+    columns: &[ColumnInfo],
+) -> Result<Vec<Option<OriginName>>, QueryError> {
+    const LOCK_TIMEOUT: i32 = 1222;
+    let described = |column: &ColumnInfo| match &column.origin {
+        Some(ColumnOrigin::Described { statement, column }) => {
+            Some((Arc::clone(statement), *column))
+        }
+        _ => None,
+    };
+    let unknown = vec![None; columns.len()];
+    let Some((statement, _)) = columns.iter().find_map(described) else {
+        return Ok(unknown);
+    };
+    // 1은 뷰 아래 테이블의 열까지 달라는 뜻이다. 결과에 없는 키 열이 숨긴 열로 따라온다.
+    let sql = format!(
+        "SELECT error_number, error_message, \
+                CASE WHEN source_database = DB_NAME() THEN source_schema END, \
+                source_table, source_column \
+         FROM sys.dm_exec_describe_first_result_set({}, NULL, 1) \
+         WHERE DB_ID({}) = DB_ID() AND COALESCE(is_hidden, 0) = 0 ORDER BY column_ordinal",
+        name_literal(&statement.sql),
+        name_literal(&statement.database),
+    );
+    let rows = text_rows(conn, &sql).await?;
+    for row in &rows {
+        let code = cell(row, 0).and_then(|code| code.parse::<i32>().ok());
+        if code == Some(LOCK_TIMEOUT) {
+            return Err(QueryError::Server(ServerError {
+                sqlstate: Box::default(),
+                message: cell(row, 1).unwrap_or_default().into(),
+                detail: None,
+                hint: None,
+                position: None,
+                native_code: code,
+            }));
+        }
+    }
+    if rows.len() != columns.len() {
+        return Ok(unknown);
+    }
+    let name = |row: &TextRow| Some(OriginName::new(cell(row, 2)?, cell(row, 3)?, cell(row, 4)?));
+    Ok(columns
+        .iter()
+        .map(|column| rows.get(described(column)?.1).and_then(name))
+        .collect())
 }
 
 #[cfg(test)]

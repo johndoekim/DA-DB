@@ -68,6 +68,28 @@ fn update_sets_values_and_finds_the_row_by_key() {
     );
 }
 
+/// T-SQL의 키 값은 열의 타입으로 바뀌는 글자로 쓴다. 바꿀 값은 다른 곳과 같다.
+#[test]
+fn tsql_key_follows_the_column_type() {
+    let mark = text("a");
+    for (key, expected) in [
+        (Value::Float(-3.4e38), "'-3.4e+38'"),
+        (Value::Float(0.5), "'0.5'"),
+        (text("O'Brien"), "'O''Brien'"),
+        (text("한글"), "N'한글'"),
+        (text("a\\\nb"), "CAST(0x61005c000a006200 AS nvarchar(max))"),
+        (Value::Int(3), "3"),
+    ] {
+        let row = [key, text("b"), Value::Null, Value::Null];
+        assert_eq!(
+            target("dbo").update_sql(&row, &[(1, &mark)], SqlServer, &SEOUL),
+            Ok(format!(
+                "UPDATE dbo.t SET name = N'a' WHERE id = {expected}"
+            ))
+        );
+    }
+}
+
 /// 키를 바꿔도 `WHERE`는 원래 값이다.
 #[test]
 fn changing_the_key_keeps_the_old_key_in_where() {

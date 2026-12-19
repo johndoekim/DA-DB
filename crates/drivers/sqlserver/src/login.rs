@@ -13,8 +13,9 @@ const TDS_VERSION: u32 = 0x7400_0004;
 /// 사용자 이름, 비밀번호, DB 이름의 최대 글자 수(UTF-16).
 const MAX_CHARS: usize = 128;
 
-/// DB를 바꾸지 못하면 로그인을 실패로 본다(`fDatabase`). 언어 변경 알림을 받는다(`fSetLang`).
-const OPTION_FLAGS_1: u8 = 0x40 | 0x80;
+/// 쓰는 DB가 바뀌면 알림을 받는다(`fUseDB`). DB를 바꾸지 못하면 로그인을 실패로 본다(`fDatabase`). 언어 변경 알림을 받는다
+/// (`fSetLang`).
+const OPTION_FLAGS_1: u8 = 0x20 | 0x40 | 0x80;
 /// ODBC 클라이언트처럼 ANSI 설정(`QUOTED_IDENTIFIER`, `ANSI_NULLS` 등)을 켠다. 인덱싱된 뷰와 계산 열의 인덱스는 이 설정이
 /// 아니면 쓰기를 거절한다. 언어 설정 실패도 로그인 실패로 본다.
 const OPTION_FLAGS_2: u8 = 0x01 | 0x02;

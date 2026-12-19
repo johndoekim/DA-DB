@@ -8,6 +8,9 @@ const CLAUSES: &[&str] = &[
     "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "WINDOW", "FOR", "LOCK",
 ];
 
+/// T-SQL에서 관계 이름 뒤에 와도 되는 절의 첫 낱말. `LIMIT`, `LOCK` 등은 예약어가 아니어서 별칭일 수 있다.
+const TSQL_CLAUSES: &[&str] = &["WHERE", "GROUP", "HAVING", "ORDER", "FOR", "OPTION"];
+
 /// 관계를 더 잇는 낱말. 있으면 관계가 하나가 아니다.
 const JOINS: &[&str] = &[
     "JOIN",
@@ -28,7 +31,8 @@ const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 /// `statement`가 관계 하나만 읽는 문장이면 그 관계 이름의 글자(문장에 쓴 그대로, 따옴표·스키마 포함). 아니면 `None`.
 ///
 /// 읽는 문장은 `SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`와 `TABLE <이름>`이다. 조인·쉼표·서브쿼리·함수(`FROM f()`)·
-/// `UNION`·`WITH`·`VALUES`·`FROM` 없는 `SELECT`·여러 문장이면 `None`이다.
+/// `UNION`·`WITH`·`VALUES`·`FROM` 없는 `SELECT`·여러 문장이면 `None`이다. T-SQL의 힌트(`WITH (NOLOCK)`, `OPTION (…)`)는 있어도
+/// 된다.
 #[must_use]
 pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     let tokens = tokenize(statement, dialect);
@@ -56,16 +60,23 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
         return None;
     };
     let (name, after) = qualified_name(&code, start)?;
-    let rest = parsed.same_depth(after, end).collect::<Vec<_>>();
+    let mut rest = parsed.same_depth(after, end).collect::<Vec<_>>();
+    let clauses = if dialect == SqlDialect::SqlServer {
+        drop_table_hint(&parsed, &code, &mut rest);
+        TSQL_CLAUSES
+    } else {
+        CLAUSES
+    };
     let clean = match rest.first() {
         None => true,
-        Some(&first) if parsed.is_any(first, CLAUSES) => true,
+        Some(&first) if parsed.is_any(first, clauses) => true,
         Some(&first) if parsed.is_any(first, JOINS) => false,
         Some(&first) if parsed.is(first, "AS") => {
-            code.get(first + 1).is_some_and(Token::is_name) && ends_clean_after(&parsed, &rest, 2)
+            code.get(first + 1).is_some_and(Token::is_name)
+                && ends_clean_after(&parsed, &rest, 2, clauses)
         }
         Some(&first) if code[first].is_name() => {
-            !parsed.is_any(first, SET_OPERATORS) && ends_clean_after(&parsed, &rest, 1)
+            !parsed.is_any(first, SET_OPERATORS) && ends_clean_after(&parsed, &rest, 1, clauses)
         }
         Some(_) => false,
     };
@@ -112,10 +123,24 @@ fn select_list_has_subquery(statement: &str, dialect: SqlDialect) -> bool {
     (1..from).any(|index| parsed.is(index, "SELECT"))
 }
 
+/// 이름(과 별칭) 바로 뒤의 T-SQL 잠금 힌트(`WITH (…)`)를 뺀다.
+fn drop_table_hint(parsed: &Statement<'_>, code: &[Token], rest: &mut Vec<usize>) {
+    // `[AS] 별칭`까지 많아야 둘이 앞에 온다.
+    let hint = (0..=2).find(|&at| {
+        rest.get(at).is_some_and(|&index| parsed.is(index, "WITH"))
+            && rest
+                .get(at + 1)
+                .is_some_and(|&index| code[index].kind == TokenKind::LParen)
+    });
+    if let Some(at) = hint {
+        rest.drain(at..at + 2);
+    }
+}
+
 /// 별칭 뒤(`rest`의 `skip`번째부터)가 끝이거나 절로 시작하는지.
-fn ends_clean_after(parsed: &Statement<'_>, rest: &[usize], skip: usize) -> bool {
+fn ends_clean_after(parsed: &Statement<'_>, rest: &[usize], skip: usize, clauses: &[&str]) -> bool {
     rest.get(skip)
-        .is_none_or(|&index| parsed.is_any(index, CLAUSES))
+        .is_none_or(|&index| parsed.is_any(index, clauses))
 }
 
 /// `start`부터의 `이름(.이름)*`. 그 바이트 범위와 다음 토큰 위치. 이름 바로 뒤가 `(`(함수)이면 `None`.

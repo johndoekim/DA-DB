@@ -317,6 +317,11 @@ impl EditTarget {
 }
 
 /// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값에는 `COLLATE BINARY`를 붙인다([`EditTarget`]의 `write_where`).
+///
+/// T-SQL의 키 값은 열의 타입으로 바뀌게 쓴다.
+/// - 실수는 글자로 쓴다. `3.4e+38`은 `float` 값이라 `real` 열의 값과 다르다.
+/// - ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
+///   쓰지 못하고 테이블을 다 읽는다.
 fn write_key(
     out: &mut String,
     pairs: &[(&str, &Value)],
@@ -327,9 +332,20 @@ fn write_key(
         out.push_str(if index == 0 { " WHERE " } else { " AND " });
         out.push_str(&quote_identifier(name, dialect));
         out.push_str(" = ");
+        let start = out.len();
         write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
-        if dialect == SqlDialect::Sqlite && matches!(value, Value::Text(_)) {
-            out.push_str(" COLLATE BINARY");
+        match (dialect, value) {
+            (SqlDialect::Sqlite, Value::Text(_)) => out.push_str(" COLLATE BINARY"),
+            (SqlDialect::SqlServer, Value::Float(_)) => {
+                out.insert(start, '\'');
+                out.push('\'');
+            }
+            (SqlDialect::SqlServer, Value::Text(text))
+                if text.is_ascii() && out[start..].starts_with("N'") =>
+            {
+                out.remove(start);
+            }
+            _ => {}
         }
     }
 }

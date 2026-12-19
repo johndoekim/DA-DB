@@ -32,12 +32,17 @@ pub(crate) struct Messages {
     went_on: bool,
 }
 
+/// 쓰는 DB나 언어가 바뀌었다는 알림. `USE`마다 오며 에러를 설명하지 않는다.
+const SETTING_CHANGED: [i32; 2] = [5701, 5703];
 /// 이어 붙일 글의 상한. 루프에서 쏟아지는 `PRINT`가 메모리를 채우지 않게 한다.
 const MAX_REST: usize = 16 * 1024;
 
 impl Messages {
     /// 에러나 알림 하나를 모은다. 알림은 에러보다 먼저 와도 함께 보인다(`RAISERROR`의 앞 설명 등).
     pub(crate) fn add(&mut self, message: ServerMessage, kind: Kind) {
+        if kind == Kind::Info && SETTING_CHANGED.contains(&message.number) {
+            return;
+        }
         self.fatal |= kind == Kind::Error && message.class >= FATAL_CLASS;
         self.keep_last_info();
         match kind {
@@ -223,6 +228,7 @@ mod tests {
     #[test]
     fn first_error_leads_and_rest_is_detail() {
         let mut messages = Messages::default();
+        messages.add(message(5701, 0, "DB를 바꿨습니다"), Kind::Info);
         messages.add(message(0, 0, "준비"), Kind::Info);
         messages.add(message(547, 16, "외래 키 위반"), Kind::Error);
         messages.add(message(3621, 0, "문장이 끝났습니다"), Kind::Info);
