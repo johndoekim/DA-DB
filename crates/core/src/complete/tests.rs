@@ -500,6 +500,59 @@ fn tsql_statement_keeps_its_parts() {
     }
 }
 
+/// 커서가 닿은 낱말은 아직 치는 중이다. 문장을 시작하는 예약어와 글자가 같아도 앞 문장에 있다.
+#[test]
+fn tsql_word_at_the_cursor_does_not_start_a_statement() {
+    for marked in [
+        "SELECT * FROM a x WHERE use|",
+        "SELECT * FROM a x WHERE se|t",
+        "SELECT * FROM a x WHERE x.i = 1 AND open|\nSELECT * FROM b y",
+        "SELECT * FROM b y\nSELECT * FROM a x WHERE print|",
+    ] {
+        assert_eq!(tsql_relations(marked), ["a x"], "{marked}");
+    }
+    // 낱말을 다 치고 나면 새 문장이다. 낱말 앞도 그 문장이다.
+    assert_eq!(tsql_relations("SELECT * FROM a x\nUSE |"), [""; 0]);
+    assert_eq!(tsql_relations("SELECT * FROM a x\n|UPDATE b"), ["b"]);
+}
+
+/// 관계 이름과 별칭 사이의 힌트, 앞의 `TOP`, DB까지 적은 이름.
+#[test]
+fn tsql_relation_forms() {
+    for (marked, relations) in [
+        (
+            "MERGE INTO dbo.a WITH (HOLDLOCK, INDEX(1)) AS x USING b y ON |",
+            vec!["dbo.a x", "b y"],
+        ),
+        ("MERGE a USING b y ON |", vec!["a", "b y"]),
+        ("MERGE a WITH (HOLDLOCK) USING b y ON |", vec!["a", "b y"]),
+        ("DELETE a OUTPUT deleted.i WHERE |", vec!["a"]),
+        ("SELECT | FROM a x WITH (NOLOCK)", vec!["a x"]),
+        (
+            "SELECT | FROM a WITH (NOLOCK) JOIN b y ON 1 = 1",
+            vec!["a", "b y"],
+        ),
+        ("DELETE TOP (10) a WHERE |", vec!["a"]),
+        ("DELETE TOP (@n + (1)) PERCENT a WHERE |", vec!["a"]),
+        ("DELETE TOP (10) FROM a WHERE |", vec!["a"]),
+        ("UPDATE TOP (10) dbo.a SET i = |", vec!["dbo.a"]),
+        ("INSERT TOP (5) INTO a SELECT | FROM b y", vec!["a", "b y"]),
+        ("SELECT | FROM shop.dbo.a x", vec!["dbo.a x"]),
+        ("SELECT | FROM [my shop] . [dbo] . [a]", vec!["dbo.a"]),
+        // 닫지 않은 괄호.
+        ("SELECT | FROM a WITH (NOLOCK", vec!["a"]),
+        ("DELETE TOP (10|", vec![]),
+        ("DELETE TOP (abs(|", vec![]),
+    ] {
+        assert_eq!(tsql_relations(marked), relations, "{marked}");
+    }
+    // 다른 DB에서는 별칭으로 쓸 수 있다.
+    assert_eq!(
+        site("SELECT | FROM t output").relations,
+        [rel(None, "t", Some("output"))]
+    );
+}
+
 /// `UPDATE x … FROM t x`의 `x`는 별칭이라 관계로 세지 않는다.
 #[test]
 fn tsql_update_target_may_be_an_alias() {

@@ -63,11 +63,11 @@ pub(crate) fn describe(conn: &Connection, sql: &str, width: usize) -> Option<Vec
 unsafe fn origin(statement: *mut ffi::sqlite3_stmt, index: c_int) -> Option<OriginName> {
     // SAFETY: 부르는 쪽이 문장과 번호를 지킨다. 돌려받은 글은 문장이 사는 동안 유효하고 바로 복사한다.
     unsafe {
-        Some(OriginName {
-            schema: exact(ffi::sqlite3_column_database_name(statement, index))?,
-            relation: exact(ffi::sqlite3_column_table_name(statement, index))?,
-            column: exact(ffi::sqlite3_column_origin_name(statement, index))?,
-        })
+        Some(OriginName::new(
+            exact(ffi::sqlite3_column_database_name(statement, index))?,
+            exact(ffi::sqlite3_column_table_name(statement, index))?,
+            exact(ffi::sqlite3_column_origin_name(statement, index))?,
+        ))
     }
 }
 

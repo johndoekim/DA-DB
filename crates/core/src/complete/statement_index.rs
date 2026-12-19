@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use crate::sql_check::SqlDialect;
 use crate::sql_check::lexer::{Token, TokenKind, tokenize};
-use crate::sql_check::tsql::{START_LOOKAHEAD, statement_starts};
+use crate::sql_check::tsql::{LONGEST_STARTER, START_LOOKAHEAD, statement_starts};
 
 /// 검사점 사이의 최소 거리(바이트). 10 MB 글이면 검사점은 160개 안팎이다. 시험은 작은 글로도 검사점과 범위 넓히기를
 /// 자주 지나도록 좁게 잡는다.
@@ -64,7 +64,14 @@ impl Boundary {
 }
 
 /// 글의 경계들. 앞에서부터다.
-pub(super) fn boundaries(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Boundary> {
+///
+/// `cursor`가 닿은 낱말은 아직 치는 중이라 문장을 시작하는 예약어로 보지 않는다. `WHERE use`까지 친 것은 `user_id`일 수 있다.
+pub(super) fn boundaries(
+    sql: &str,
+    tokens: &[Token],
+    dialect: SqlDialect,
+    cursor: usize,
+) -> Vec<Boundary> {
     let starts = match dialect {
         SqlDialect::SqlServer => statement_starts(sql, tokens),
         SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Vec::new(),
@@ -74,7 +81,9 @@ pub(super) fn boundaries(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Ve
         .iter()
         .enumerate()
         .filter_map(|(index, token)| {
-            if starts.next_if_eq(&index).is_some() {
+            if starts.next_if_eq(&index).is_some()
+                && !(token.span.start < cursor && cursor <= token.span.end)
+            {
                 return Some(Boundary {
                     at: token.span.start,
                     end: index,
@@ -132,11 +141,12 @@ impl StatementIndex {
         mut read: impl FnMut(Range<usize>) -> String,
     ) -> CursorStatement {
         let cursor = cursor.min(len);
+        // 커서가 검사점의 낱말에 닿아 있으면 그 자리는 경계가 아니다([`boundaries`]). 그보다 앞의 검사점에서 시작한다.
         let base = self
             .checkpoints
             .iter()
             .rev()
-            .find(|point| point.at <= cursor)
+            .find(|point| point.at + LONGEST_STARTER < cursor)
             .map_or(0, |point| point.at);
         let mut window = FIRST_WINDOW;
         loop {
@@ -145,7 +155,7 @@ impl StatementIndex {
             let mut start = base;
             let mut stop = None;
             let tokens = tokenize(&chunk, self.dialect);
-            for boundary in boundaries(&chunk, &tokens, self.dialect) {
+            for boundary in boundaries(&chunk, &tokens, self.dialect, cursor - base) {
                 if !reached_end && !is_settled(&chunk, &tokens, &boundary) {
                     break;
                 }
@@ -226,7 +236,7 @@ mod tests {
 
     /// 글 전체를 나눠 정한 커서 문장(끝 `;` 포함).
     fn expected(text: &str, cursor: usize, dialect: SqlDialect) -> std::ops::Range<usize> {
-        let starts: Vec<usize> = boundaries(text, &tokenize(text, dialect), dialect)
+        let starts: Vec<usize> = boundaries(text, &tokenize(text, dialect), dialect, cursor)
             .iter()
             .map(|boundary| boundary.at)
             .collect();
@@ -348,6 +358,25 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// 커서가 닿아 있는 낱말은 아직 치는 중이라 문장을 시작하지 않는다. 그 낱말이 검사점이어도 같다.
+    #[test]
+    fn cursor_touches_the_word_at_a_checkpoint() {
+        for piece in ["SELECT 1 a\n", "RECONFIGURE\n"] {
+            let text = piece.repeat(CHECKPOINT_GAP * 3 / piece.len());
+            let mut index = StatementIndex::new(SqlDialect::SqlServer);
+            at(&mut index, &text, text.len());
+            let first = index.checkpoints.first().expect("검사점이 있다").at;
+            for cursor in first..first + 14 {
+                assert_eq!(
+                    at(&mut index.clone(), &text, cursor).range,
+                    expected(&text, cursor, SqlDialect::SqlServer),
+                    "{piece:?} 검사점 뒤 {}",
+                    cursor - first
+                );
             }
         }
     }

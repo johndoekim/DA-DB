@@ -5,9 +5,10 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, CommitMode, Connection, ConnectionPurpose, EditTarget, EditTransaction, Execution,
-    FixedOffset, NotEditable, ObjectGroup, ObjectScope, OriginName, Password, QueryError, Reread,
-    SqlDialect, TransactionStatus, Value, edit_relation, edit_target, row_keys,
+    ColumnInfo, CommandOutcome, CommitMode, Connection, ConnectionPurpose, EditTarget,
+    EditTransaction, Execution, FixedOffset, NotEditable, ObjectGroup, ObjectScope, OriginName,
+    Password, QueryError, Reread, SqlDialect, TransactionStatus, Value, edit_relation, edit_target,
+    row_keys,
 };
 
 use common::{
@@ -67,15 +68,21 @@ impl Connections {
     /// 문장의 결과를 고칠 대상과 행들.
     async fn target(&mut self, sql: &str) -> (Result<EditTarget, NotEditable>, Vec<Vec<Value>>) {
         let (columns, rows) = self.run(sql).await;
+        (self.target_of(sql, &columns).await, rows)
+    }
+
+    /// 이미 받은 결과를 고칠 대상.
+    async fn target_of(
+        &mut self,
+        sql: &str,
+        columns: &[ColumnInfo],
+    ) -> Result<EditTarget, NotEditable> {
         let origins = self
             .tree
-            .column_origins(&columns)
+            .column_origins(columns)
             .await
             .expect("출처를 찾는다");
-        let relation = match edit_relation(sql, MS, &origins) {
-            Err(reason) => return (Err(reason), rows),
-            Ok(relation) => relation,
-        };
+        let relation = edit_relation(sql, MS, &origins)?;
         let scope = ObjectScope::Relation {
             schema: &relation.schema,
             relation: &relation.relation,
@@ -96,9 +103,8 @@ impl Connections {
             .await
             .expect("관계 정보를 읽는다")
             .expect("테이블이 있다");
-        let target = edit_target(relation, &origins, &row_keys(&table, &constraints), MS)
-            .map(|target| target.with_column_sources(&details.columns, MS));
-        (target, rows)
+        edit_target(relation, &origins, &row_keys(&table, &constraints), MS)
+            .map(|target| target.with_column_sources(&details.columns, MS))
     }
 
     async fn editable(&mut self, sql: &str) -> (EditTarget, Vec<Vec<Value>>) {
@@ -140,7 +146,7 @@ struct Inserted {
     reason = "기대값 배열에서 출처 없음(`None`)과 나란히 쓴다"
 )]
 fn origin(relation: &str, column: &str) -> Option<OriginName> {
-    Some(OriginName::new("app", relation, column))
+    Some(OriginName::new("app", relation, column).in_database("edit"))
 }
 
 #[tokio::test]
@@ -166,6 +172,10 @@ async fn checks(tag: &str) {
     both.setup(SEED).await;
     columns_know_their_table(&mut both).await;
     other_databases_are_not_edited(&mut both).await;
+    // 연결된 서버에 쓰는 공급자가 버전마다 다르다. 판정은 버전을 타지 않는다.
+    if tag == MAIN {
+        linked_servers_are_not_edited(&mut both).await;
+    }
     cannot_be_edited(&mut both).await;
     every_type_is_found_by_key(&mut both).await;
     every_float_is_found(&mut both).await;
@@ -173,7 +183,7 @@ async fn checks(tag: &str) {
     saves_are_wrapped(&mut both).await;
     failed_save_under_xact_abort(&mut both).await;
     uncommitted_changes_do_not_block(&mut both).await;
-    limited_login_can_edit(&running, &mut both).await;
+    limited_login_can_edit(tag, &running, &mut both).await;
 }
 
 const SEED: &[&str] = &[
@@ -188,6 +198,9 @@ const SEED: &[&str] = &[
     "CREATE VIEW app.v AS SELECT id, name FROM app.t",
     "CREATE SYNONYM app.s FOR app.t",
     "CREATE PROCEDURE app.p AS SELECT * FROM app.t",
+    "CREATE TABLE app.versions (id int PRIMARY KEY, v int,
+        f datetime2 GENERATED ALWAYS AS ROW START, t datetime2 GENERATED ALWAYS AS ROW END,
+        PERIOD FOR SYSTEM_TIME (f, t)) WITH (SYSTEM_VERSIONING = ON)",
 ];
 
 async fn columns_know_their_table(both: &mut Connections) {
@@ -218,7 +231,9 @@ async fn columns_know_their_table(both: &mut Connections) {
     assert_eq!(
         both.origins("-- 설명 'x'\r\nSELECT *\r\nFROM plain /* 끝 */")
             .await,
-        [Some(OriginName::new("dbo", "plain", "id"))]
+        [Some(
+            OriginName::new("dbo", "plain", "id").in_database("edit")
+        )]
     );
     // 임시 테이블은 트리 연결에 없다.
     command(
@@ -244,6 +259,23 @@ async fn columns_know_their_table(both: &mut Connections) {
 }
 
 /// `USE`로 옮긴 DB에 이름이 같은 테이블이 있어도 그쪽을 고친다고 하지 않는다.
+/// 연결된 서버의 테이블은 DB, 스키마, 이름이 모두 같아도 이 서버의 것이 아니다.
+async fn linked_servers_are_not_edited(both: &mut Connections) {
+    both.setup(&[
+        "EXEC sp_addlinkedserver 'far', '', 'MSOLEDBSQL', 'localhost'",
+        &format!(
+            "EXEC sp_addlinkedsrvlogin 'far', 'false', NULL, 'sa', '{}'",
+            common::PASSWORD
+        ),
+        "CREATE SYNONYM app.remote FOR far.edit.app.t",
+    ])
+    .await;
+    for from in ["far.edit.app.t", "app.remote"] {
+        let origins = both.origins(&format!("SELECT id FROM {from}")).await;
+        assert_eq!(origins, [None], "{from}");
+    }
+}
+
 async fn other_databases_are_not_edited(both: &mut Connections) {
     both.setup(&[
         "USE other",
@@ -265,6 +297,39 @@ async fn other_databases_are_not_edited(both: &mut Connections) {
         [origin("t", "id"), origin("t", "name")]
     );
     assert_eq!(both.origins("SELECT id FROM other.app.t").await, [None]);
+
+    // 결과를 받은 뒤 DB를 옮겨도 결과를 받은 테이블을 고친다.
+    let (columns, rows) = both.run(select).await;
+    both.setup(&["USE other"]).await;
+    let target = both
+        .target_of(select, &columns)
+        .await
+        .expect("고칠 수 있다");
+    let name = Value::Text("옮긴 뒤".into());
+    let update = target
+        .update_sql(&rows[0], &[(1, &name)], MS, &ZONE)
+        .expect("UPDATE를 만든다");
+    assert_eq!(save(both, &update).await, Some(1), "{update}");
+    let inserted = both
+        .insert(&target, &[(0, &Value::Int(99)), (1, &name)])
+        .await;
+    assert_eq!(inserted.affected, Some(1));
+    assert_eq!(inserted.rows.map(|rows| rows.len()), Some(1));
+    let names = "SELECT name FROM {db}.app.t WHERE id IN (1, 99)";
+    assert_eq!(
+        rows_of(both, &names.replace("{db}", "edit")).await,
+        vec![vec![name]; 2]
+    );
+    assert_eq!(
+        rows_of(both, &names.replace("{db}", "other")).await,
+        [[Value::Text("다른 DB".into())]]
+    );
+    both.setup(&[
+        "USE edit",
+        "UPDATE app.t SET name = N'a' WHERE id = 1",
+        "DELETE FROM app.t WHERE id = 99",
+    ])
+    .await;
 }
 
 async fn cannot_be_edited(both: &mut Connections) {
@@ -281,6 +346,11 @@ async fn cannot_be_edited(both: &mut Connections) {
         // 서버는 뷰와 동의어의 열을 아래 테이블의 것으로 설명한다.
         ("SELECT * FROM app.v", NotEditable::OtherRelation),
         ("SELECT * FROM app.s", NotEditable::OtherRelation),
+        // 지난 행. 고치면 지금의 행이 바뀐다.
+        (
+            "SELECT id, v FROM app.versions FOR SYSTEM_TIME ALL WHERE v = 1",
+            NotEditable::NotOneRelation,
+        ),
         ("SELECT * FROM app.bare", NotEditable::NoKey),
         (
             "SELECT id FROM app.t FOR JSON AUTO",
@@ -300,6 +370,7 @@ async fn cannot_be_edited(both: &mut Connections) {
         "SELECT * FROM app.t WITH (NOLOCK)",
         "SELECT TOP (10) * FROM app.t AS x WITH (NOLOCK, INDEX(1)) WHERE id > 0 ORDER BY id OPTION (RECOMPILE)",
         "SELECT * FROM app.t OPTION (MAXDOP 1)",
+        "SELECT TOP (1000) [id], [name] FROM [edit].[app].[t]",
     ] {
         assert_eq!(both.editable(sql).await.0.key(), [0], "{sql}");
     }
@@ -692,6 +763,24 @@ async fn saves_are_wrapped(both: &mut Connections) {
         .set_commit_mode(CommitMode::Auto)
         .await
         .expect("자동 커밋으로 바꾼다");
+
+    // 사용자가 자동 커밋에서 직접 켜면 `BEGIN TRAN`이 둘을 연다. `COMMIT`의 답이 남은 것을 알려야 한다.
+    both.setup(&["SET IMPLICIT_TRANSACTIONS ON", auto.begin])
+        .await;
+    for (outcome, status) in [
+        (
+            CommandOutcome::CommitLeftOpen,
+            TransactionStatus::InTransaction,
+        ),
+        (CommandOutcome::Done, TransactionStatus::Idle),
+    ] {
+        match both.editor.execute("COMMIT").await {
+            Ok(Execution::Command { outcome: got, .. }) => assert_eq!(got, outcome),
+            _ => panic!("열 없는 결과여야 한다"),
+        }
+        assert_eq!(watch.get(), status);
+    }
+    both.setup(&["SET IMPLICIT_TRANSACTIONS OFF"]).await;
 }
 
 /// `XACT_ABORT`가 켜져 있으면 실패한 저장이 사용자의 트랜잭션까지 되돌린다. 화면이 그 사실을 알 수 있어야 한다.
@@ -709,7 +798,7 @@ async fn failed_save_under_xact_abort(both: &mut Connections) {
 }
 
 /// 데이터를 읽고 쓰는 권한만 있는 로그인. 정의를 볼 권한(`VIEW DEFINITION`)이 없어도 고칠 수 있어야 한다.
-async fn limited_login_can_edit(running: &Running, both: &mut Connections) {
+async fn limited_login_can_edit(tag: &str, running: &Running, both: &mut Connections) {
     both.setup(&[
         "CREATE LOGIN writer WITH PASSWORD = 'dadb-Test-pw2'",
         "CREATE USER writer FOR LOGIN writer",
@@ -726,6 +815,79 @@ async fn limited_login_can_edit(running: &Running, both: &mut Connections) {
     let inserted = writer.insert(&target, &[(1, &name)]).await;
     assert_eq!(inserted.affected, Some(1));
     assert_eq!(inserted.rows.map(|rows| rows.len()), Some(1));
+
+    hidden_types_do_not_hide_the_key(both, &mut writer).await;
+    masked_keys_are_not_used(tag, both, &mut writer).await;
+    names_resolve_like_the_server(running, both).await;
+}
+
+/// 사용자가 만든 타입에 권한이 없어도 그 타입의 열은 키다. 빠지면 나머지 열만으로 여러 행을 가리킨다.
+async fn hidden_types_do_not_hide_the_key(both: &mut Connections, writer: &mut Connections) {
+    both.setup(&[
+        "CREATE TYPE dbo.Code FROM varchar(10) NOT NULL",
+        "CREATE TABLE app.typed (tenant dbo.Code, id int, v int, PRIMARY KEY (tenant, id))",
+        "INSERT INTO app.typed VALUES ('a', 1, 0), ('b', 1, 0)",
+    ])
+    .await;
+    let (target, _) = writer.editable("SELECT * FROM app.typed").await;
+    assert_eq!(target.key(), [0, 1]);
+}
+
+/// 가린 값으로는 행을 찾지 못한다. 가린 값이 다른 행의 진짜 값일 수 있다.
+async fn masked_keys_are_not_used(tag: &str, both: &mut Connections, writer: &mut Connections) {
+    both.setup(&[
+        "CREATE TABLE app.masked (id int MASKED WITH (FUNCTION = 'default()') PRIMARY KEY,
+            v int, [the.secret] int MASKED WITH (FUNCTION = 'default()'))",
+        "INSERT INTO app.masked VALUES (0, 0, 0), (7, 1, 1)",
+    ])
+    .await;
+    let select = "SELECT id, v, [the.secret] FROM app.masked";
+    assert_eq!(
+        writer.origins(select).await,
+        [None, origin("masked", "v"), None]
+    );
+    assert_eq!(
+        writer.target(select).await.0,
+        Err(NotEditable::KeyNotInResult {
+            key: ["id".into()].into()
+        })
+    );
+    both.editable(select).await;
+    // 열 하나만 푸는 권한은 2022부터 있다.
+    if matches!(tag, "2022-latest" | "2025-latest") {
+        both.setup(&["GRANT UNMASK ON app.masked([the.secret]) TO writer"])
+            .await;
+        assert_eq!(
+            writer.origins(select).await,
+            [None, origin("masked", "v"), origin("masked", "the.secret")]
+        );
+    }
+    both.setup(&["GRANT UNMASK TO writer"]).await;
+    writer.editable(select).await;
+}
+
+/// 기본 스키마에 테이블과 이름이 같은 뷰가 있으면 스키마 없이 쓴 이름은 그 뷰다. 뷰의 열이 테이블 둘에서 오면 다른 행을 고친다.
+async fn names_resolve_like_the_server(running: &Running, both: &mut Connections) {
+    both.setup(&[
+        "CREATE SCHEMA tenant",
+        "CREATE TABLE dbo.pairs (id int PRIMARY KEY, up int, name nvarchar(20))",
+        "CREATE VIEW tenant.pairs AS SELECT a.id, b.name FROM dbo.pairs a JOIN dbo.pairs b ON b.id = a.up",
+        "CREATE LOGIN tenant WITH PASSWORD = 'dadb-Test-pw2'",
+        "CREATE USER tenant FOR LOGIN tenant WITH DEFAULT_SCHEMA = tenant",
+        "GRANT SELECT, UPDATE ON SCHEMA::tenant TO tenant",
+        "GRANT SELECT, UPDATE ON SCHEMA::dbo TO tenant",
+    ])
+    .await;
+    let mut tenant = connections(running, ("tenant", "dadb-Test-pw2")).await;
+    assert_eq!(
+        tenant.target("SELECT id, name FROM pairs").await.0,
+        Err(NotEditable::NoTableColumns)
+    );
+    for named in ["dbo.pairs", "[edit].[dbo].[pairs]"] {
+        tenant
+            .editable(&format!("SELECT id, name FROM {named}"))
+            .await;
+    }
 }
 
 /// 저장하고 커밋하지 않은 테이블도, 만들고 커밋하지 않은 테이블도 판별이 멈추지 않는다.

@@ -31,18 +31,28 @@ pub use value::{EditValueError, edit_kind, edit_text, edit_value};
 /// 고칠 테이블. 이름은 출처의 이름(DB가 준 원래 이름)이다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditRelation {
+    /// 테이블이 있는 DB([`OriginName::database`]). 있으면 바꾸는 SQL이 DB까지 적는다.
+    pub database: Option<Box<str>>,
     /// 스키마(MySQL 서버는 데이터베이스, SQLite 엔진은 `main` 등).
     pub schema: Box<str>,
     /// 테이블.
     pub relation: Box<str>,
 }
 
+impl EditRelation {
+    /// `origin`의 열이 이 테이블의 열인지.
+    fn holds(&self, origin: &OriginName) -> bool {
+        origin.database == self.database
+            && origin.schema == self.schema
+            && origin.relation == self.relation
+    }
+}
+
 /// 결과를 고칠 테이블과 행을 가리키는 키. [`edit_target`]으로만 만든다. 키는 비어 있지 않고 키 열은 모두 테이블 열에서 온
 /// 결과 열이다(바꾸는 SQL의 `WHERE`가 빠지지 않는다).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditTarget {
-    schema: Box<str>,
-    relation: Box<str>,
+    table: EditRelation,
     columns: Box<[Option<Box<str>>]>,
     key: Box<[usize]>,
     auto_key: AutoKey,
@@ -61,13 +71,13 @@ impl EditTarget {
     /// 테이블의 스키마.
     #[must_use]
     pub fn schema(&self) -> &str {
-        &self.schema
+        &self.table.schema
     }
 
     /// 테이블.
     #[must_use]
     pub fn relation(&self) -> &str {
-        &self.relation
+        &self.table.relation
     }
 
     /// 결과 열마다 그 열이 온 테이블 열 이름. 테이블 열에서 오지 않은 결과 열(식, 집계 등)은 `None`이고 고칠 수 없다. 같은
@@ -163,8 +173,12 @@ pub fn edit_relation(
         source_relation_name(statement, dialect).ok_or(NotEditable::NotOneRelation)?;
     let mut found = origins.iter().flatten();
     let first = found.next().ok_or(NotEditable::NoTableColumns)?;
-    let one_relation =
-        found.all(|origin| origin.schema == first.schema && origin.relation == first.relation);
+    let table = EditRelation {
+        database: first.database.clone(),
+        schema: first.schema.clone(),
+        relation: first.relation.clone(),
+    };
+    let one_relation = found.all(|origin| table.holds(origin));
     let named = same_name(&relation, &first.relation, dialect)
         && schema
             .as_deref()
@@ -172,10 +186,7 @@ pub fn edit_relation(
     if !(one_relation && named) {
         return Err(NotEditable::OtherRelation);
     }
-    Ok(EditRelation {
-        schema: first.schema.clone(),
-        relation: first.relation.clone(),
-    })
+    Ok(table)
 }
 
 /// 테이블 행을 하나로 가리킬 수 있는 키들. 기본 키(열 순서)가 먼저이고, 다음은 열이 모두 NOT NULL 열인 고유 제약이다(받은
@@ -234,9 +245,7 @@ pub fn edit_target(
         .map(|origin| {
             origin
                 .as_ref()
-                .filter(|origin| {
-                    origin.schema == relation.schema && origin.relation == relation.relation
-                })
+                .filter(|origin| relation.holds(origin))
                 .map(|origin| origin.column.clone())
         })
         .collect();
@@ -255,8 +264,7 @@ pub fn edit_target(
     });
     match (key, keys.first()) {
         (Some(key), _) => Ok(EditTarget {
-            schema: relation.schema,
-            relation: relation.relation,
+            table: relation,
             columns,
             key,
             auto_key: AutoKey::Unknown,

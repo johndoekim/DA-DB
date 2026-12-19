@@ -523,6 +523,12 @@ async fn limited_login_sees_what_it_may(running: &Running, editor: &mut dyn Conn
             "CREATE USER reader FOR LOGIN reader WITH DEFAULT_SCHEMA = app",
             "GRANT SELECT ON app.b_table TO reader",
             "GRANT EXECUTE ON obj.p_do TO reader",
+            // 만든 타입을 쓰는 열과 인자. 그 타입에는 권한이 없다.
+            "CREATE TYPE app.Ids AS TABLE (id int)",
+            "CREATE TABLE app.typed (id app.Code NOT NULL PRIMARY KEY, memo app.[Long Code], n int)",
+            "CREATE PROCEDURE app.p_typed @code app.Code, @ids app.Ids READONLY AS SELECT 1",
+            "GRANT SELECT ON app.typed TO reader",
+            "GRANT EXECUTE ON app.p_typed TO reader",
         ],
     )
     .await;
@@ -536,10 +542,32 @@ async fn limited_login_sees_what_it_may(running: &Running, editor: &mut dyn Conn
     // 스키마 이름은 권한이 없어도 보인다(서버의 규칙이다).
     assert_eq!(schema_names(tree).await, SCHEMAS);
     assert_eq!(search_path(tree).await, ["app", "dbo"]);
-    assert_eq!(relation_names(tree, "app").await, ["b_table"]);
+    assert_eq!(relation_names(tree, "app").await, ["b_table", "typed"]);
     assert_eq!(
         column_names(tree, "app", "b_table").await,
         ["id", "name", "note"]
+    );
+    let typed: Vec<(String, String, ColumnKey)> = columns(tree, "app", "typed")
+        .await
+        .into_iter()
+        .map(|column| (column.name.into(), column.type_name.into(), column.key))
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            ("id", "varchar(10)", ColumnKey::Primary),
+            ("memo", "nvarchar(40)", ColumnKey::Plain),
+            ("n", "int", ColumnKey::Plain),
+        ]
+        .map(|(name, ty, key)| (name.to_owned(), ty.to_owned(), key))
+    );
+    assert_eq!(
+        objects(tree, ObjectScope::Schema("app"), ObjectGroup::Procedures).await,
+        [routine(
+            "p_typed",
+            RoutineKind::Procedure,
+            "@code varchar(10), @ids (볼 권한이 없는 타입) READONLY"
+        )]
     );
     assert_eq!(relation_names(tree, "obj").await, [""; 0]);
     let procedures = objects(tree, ObjectScope::Schema("obj"), ObjectGroup::Procedures).await;
@@ -555,6 +583,7 @@ async fn uncommitted_tables_do_not_block(editor: &mut dyn Connection, tree: &mut
             "CREATE TABLE app.fresh (id int CONSTRAINT pk_fresh PRIMARY KEY)",
             "ALTER TABLE app.b_table ADD added int",
             "CREATE INDEX ix_added ON app.b_table (added)",
+            "CREATE SEQUENCE obj.fresh_sequence",
         ],
     )
     .await;

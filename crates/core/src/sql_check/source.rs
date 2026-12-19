@@ -67,6 +67,14 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     } else {
         CLAUSES
     };
+    // 시스템 버전 테이블의 지난 행(`FOR SYSTEM_TIME AS OF …`)은 지금 테이블의 행이 아니다.
+    if dialect == SqlDialect::SqlServer
+        && rest
+            .first()
+            .is_some_and(|&first| parsed.is(first, "FOR") && parsed.is(first + 1, "SYSTEM_TIME"))
+    {
+        return None;
+    }
     let clean = match rest.first() {
         None => true,
         Some(&first) if parsed.is_any(first, clauses) => true,
@@ -84,7 +92,8 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
 }
 
 /// [`source_relation`]의 이름을 서버가 읽는 이름([`identifier_name`])으로 나눈 것: (스키마, 관계). 스키마를 적지 않았으면
-/// 스키마는 `None`이다. 이름이 셋 이상(`db.schema.t`)이면 `None`이다(#70).
+/// 스키마는 `None`이다. 이름이 셋 이상(`db.schema.t`)이면 `None`이다(#70). 다만 T-SQL의 `DB.스키마.관계`는 뒤의 둘을 준다. 다른
+/// DB의 열에는 드라이버가 출처를 주지 않는다.
 ///
 /// 결과 열 자리(맨 바깥 `FROM` 앞)에 서브쿼리가 있어도 `None`이다. 결과 행 하나가 테이블 행 하나에 대응하지 않는다. SQLite
 /// 엔진은 `(SELECT name FROM t x WHERE x.id = t.id + 1)` 같은 열에도 `t.name`을 출처로 준다(#70 최종 검토).
@@ -96,13 +105,19 @@ pub(crate) fn source_relation_name(
         return None;
     }
     let text = source_relation(statement, dialect)?;
-    let mut names = tokenize(text, dialect)
-        .into_iter()
-        .filter(Token::is_name)
-        .map(|token| identifier_name(text, &token, dialect));
-    match (names.next(), names.next(), names.next()) {
-        (Some(relation), None, None) => Some((None, relation)),
-        (Some(schema), Some(relation), None) => Some((Some(schema), relation)),
+    let tokens = tokenize(text, dialect);
+    let name = |token: &Token| identifier_name(text, token, dialect);
+    let dots = tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Dot)
+        .count();
+    let names: Vec<&Token> = tokens.iter().filter(|token| token.is_name()).collect();
+    match (&names[..], dots) {
+        ([relation], 0) => Some((None, name(relation))),
+        ([schema, relation], 1) => Some((Some(name(schema)), name(relation))),
+        ([_, schema, relation], 2) if dialect == SqlDialect::SqlServer => {
+            Some((Some(name(schema)), name(relation)))
+        }
         _ => None,
     }
 }

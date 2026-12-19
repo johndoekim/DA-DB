@@ -53,7 +53,7 @@ const VOLATILE: [&str; 13] = [
 ];
 
 /// 관계 하나의 카탈로그 전부를 읽는 조회. `{id}`는 그 관계의 번호다. 서버가 지은 이름은 `shown`에서 `자동`이 된다.
-const VIEWS: [(&str, &str); 13] = [
+const VIEWS: [(&str, &str); 14] = [
     ("tables", "SELECT * FROM sys.tables WHERE object_id = {id}"),
     (
         "columns",
@@ -95,6 +95,12 @@ const VIEWS: [(&str, &str); 13] = [
          WHERE ic.object_id = {id} ORDER BY i.type, i.name, ic.index_column_id",
     ),
     (
+        "statistics",
+        "SELECT s.name, s.no_recompute FROM sys.stats s JOIN sys.indexes i \
+           ON i.object_id = s.object_id AND i.index_id = s.stats_id \
+         WHERE s.object_id = {id} AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 ORDER BY s.name",
+    ),
+    (
         "checks",
         "SELECT CASE is_system_named WHEN 1 THEN N'자동' ELSE name END AS shown, * \
          FROM sys.check_constraints WHERE parent_object_id = {id} ORDER BY definition",
@@ -118,7 +124,13 @@ const VIEWS: [(&str, &str); 13] = [
     ),
     (
         "comments",
-        "SELECT * FROM sys.extended_properties WHERE major_id = {id} ORDER BY minor_id, name",
+        "SELECT e.class, COALESCE(i.name, c.name, o.name) AS target, e.name AS property, e.value, \
+                SQL_VARIANT_PROPERTY(e.value, 'BaseType') AS type \
+         FROM sys.extended_properties e JOIN sys.objects o ON o.object_id = e.major_id \
+         LEFT JOIN sys.columns c ON e.class = 1 AND c.object_id = e.major_id AND c.column_id = e.minor_id \
+         LEFT JOIN sys.indexes i ON e.class = 7 AND i.object_id = e.major_id AND i.index_id = e.minor_id \
+         WHERE e.class IN (1, 7) AND (o.object_id = {id} OR o.parent_object_id = {id}) \
+         ORDER BY e.class, target, e.name",
     ),
 ];
 
@@ -246,7 +258,21 @@ async fn ddl_recreates_objects_on_other_versions() {
 async fn checks(tag: &str) {
     let running = start(tag).await;
     let mut master = connect(&running.config().await).await;
-    command(master.as_mut(), "CREATE DATABASE ddl").await;
+    setup(
+        master.as_mut(),
+        &[
+            "CREATE DATABASE ddl COLLATE Latin1_General_CI_AS",
+            "USE ddl",
+            "CREATE SCHEMA app",
+            // DB의 정렬을 바꾸면 이미 만든 열만 옛 정렬로 남는다.
+            "CREATE TYPE app.Old FROM varchar(10)",
+            "CREATE TABLE app.older (a app.Old, b varchar(10))",
+            "USE master",
+            // 서버와 다른 정렬. 카탈로그의 글은 DB의 정렬이라 서버의 것과 견주면 에러가 난다.
+            "ALTER DATABASE ddl COLLATE Korean_Wansung_CI_AS",
+        ],
+    )
+    .await;
     let sa = ("sa", common::PASSWORD);
     let mut both = Connections {
         editor: connect_as(
@@ -267,12 +293,17 @@ async fn checks(tag: &str) {
     both.setup(SEED).await;
 
     tables_are_recreated(&mut both).await;
+    comments_are_kept(&mut both).await;
+    disabled_key_is_recreated(&mut both).await;
     unnamed_disabled_constraint_is_recreated(&mut both).await;
     table_parts_are_recreated(&mut both).await;
     modules_are_recreated(&mut both).await;
     renamed_modules_use_their_new_name(&mut both).await;
     sequences_are_recreated(&mut both).await;
     unusual_tables_are_announced(&mut both).await;
+    if matches!(tag, "2022-latest" | "2025-latest") {
+        newer_settings(&mut both).await;
+    }
     missing_objects(&mut both).await;
     details(&mut both).await;
     limited_login(&running, &mut both).await;
@@ -280,7 +311,6 @@ async fn checks(tag: &str) {
 }
 
 const SEED: &[&str] = &[
-    "CREATE SCHEMA app",
     "CREATE TYPE app.Code FROM varchar(10) NOT NULL",
     "CREATE XML SCHEMA COLLECTION app.Shape AS N'<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"><xs:element name=\"a\" type=\"xs:int\"/></xs:schema>'",
     "CREATE SEQUENCE app.numbers AS int START WITH 5",
@@ -291,7 +321,7 @@ const SEED: &[&str] = &[
             WITH (FILLFACTOR = 70, PAD_INDEX = ON),
         code app.Code,
         number int NOT NULL DEFAULT (NEXT VALUE FOR app.numbers),
-        name nvarchar(50) COLLATE Korean_Wansung_CI_AS NULL,
+        name nvarchar(50) COLLATE Latin1_General_100_CI_AS NULL,
         memo nvarchar(max) NULL,
         price decimal(18,2) NOT NULL CONSTRAINT [df price] DEFAULT (0) CHECK (price < 1000000),
         at datetime2(3) DEFAULT (sysutcdatetime()),
@@ -342,6 +372,15 @@ const SEED: &[&str] = &[
     "ALTER TABLE app.tree ADD FOREIGN KEY (up) REFERENCES app.tree (id)",
     "ALTER TABLE app.tree ADD CONSTRAINT fk_other FOREIGN KEY (other) REFERENCES app.tree (id)",
     "ALTER TABLE app.tree NOCHECK CONSTRAINT fk_other",
+    "CREATE TABLE app.options (a int NOT NULL CONSTRAINT pk_options PRIMARY KEY, b int, c int,
+        CONSTRAINT uq_options UNIQUE (b), UNIQUE (c))",
+    "CREATE INDEX ix_options ON app.options (c) WITH (STATISTICS_NORECOMPUTE = ON)",
+    "CREATE NONCLUSTERED COLUMNSTORE INDEX cs_options ON app.options (a, c) WITH (COMPRESSION_DELAY = 10)",
+    "ALTER INDEX uq_options ON app.options DISABLE",
+    "CREATE TRIGGER app.tr_options ON app.options AFTER INSERT AS SELECT 1",
+    "EXEC sp_addextendedproperty 'MS_Description', N'인덱스', 'SCHEMA','app','TABLE','options','INDEX','ix_options'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'키', 'SCHEMA','app','TABLE','options','CONSTRAINT','pk_options'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'트리거', 'SCHEMA','app','TABLE','options','TRIGGER','tr_options'",
     "CREATE SCHEMA [my ]] app's]",
     "CREATE TABLE [my ]] app's].[주문 ]]'내역] ([금액 1] int CONSTRAINT [pk ]]1] PRIMARY KEY, [select] int)",
 ];
@@ -373,6 +412,7 @@ async fn tables_are_recreated(both: &mut Connections) {
     for (name, drop) in [
         ("masked", "DROP TABLE app.masked"),
         ("packed", "DROP TABLE app.packed"),
+        ("options", "DROP TABLE app.options"),
         ("store", "DROP TABLE app.store"),
         ("tree", "DROP TABLE app.tree"),
     ] {
@@ -394,14 +434,60 @@ async fn tables_are_recreated(both: &mut Connections) {
     );
 }
 
+/// 주석의 글은 길거나 줄 끝에 `\`가 있어도 그대로다.
+async fn comments_are_kept(both: &mut Connections) {
+    both.setup(&[
+        "CREATE TABLE app.noted (a int, b int, c int)",
+        // 리터럴로 쓰면 서버가 `\`와 줄바꿈을 지운다.
+        "DECLARE @text nvarchar(100) = N'C:\\' + NCHAR(13) + NCHAR(10) + N'경로\\' + NCHAR(10) + N'끝\\'
+         EXEC sp_addextendedproperty 'MS_Description', @text, 'SCHEMA','app','TABLE','noted','COLUMN','a'",
+        "DECLARE @text varchar(7500) = REPLICATE('a', 7499) + 'z'
+         EXEC sp_addextendedproperty 'MS_Description', @text, 'SCHEMA','app','TABLE','noted','COLUMN','b'",
+        "DECLARE @text nvarchar(3750) = REPLICATE(N'가', 3750)
+         EXEC sp_addextendedproperty 'MS_Description', @text, 'SCHEMA','app','TABLE','noted','COLUMN','c'",
+    ])
+    .await;
+    both.round_trip(table("noted"), "app.noted", "DROP TABLE app.noted")
+        .await;
+}
+
+/// 꺼 둔 고유 제약은 하나만 볼 때도 끄는 문장이 따라온다.
+async fn disabled_key_is_recreated(both: &mut Connections) {
+    for group in [ObjectGroup::Constraints, ObjectGroup::Indexes] {
+        let ddl = both
+            .round_trip(
+                in_relation("options", group, "uq_options"),
+                "app.options",
+                "ALTER TABLE app.options DROP CONSTRAINT uq_options",
+            )
+            .await;
+        assert!(
+            ddl.ends_with("ALTER INDEX uq_options ON app.options DISABLE"),
+            "{ddl}"
+        );
+    }
+}
+
 /// 이름 없이 만들어 꺼 둔 제약. 끄는 문장이 이름을 쓰므로 서버가 지은 이름을 글에 남긴다.
 async fn unnamed_disabled_constraint_is_recreated(both: &mut Connections) {
     both.setup(&[
-        "CREATE TABLE app.idle (a int NULL CHECK (a > 0))",
+        "CREATE TABLE app.idle (a int NULL CHECK (a > 0), b int UNIQUE, c int DEFAULT 1,
+            d int REFERENCES app.parent (c))",
         "ALTER TABLE app.idle NOCHECK CONSTRAINT ALL",
+        "ALTER INDEX ALL ON app.idle DISABLE",
     ])
     .await;
+    for kind in ["C", "UQ", "D", "F"] {
+        both.setup(&[&format!(
+            "DECLARE @name sysname = (SELECT name FROM sys.objects
+                                      WHERE parent_object_id = OBJECT_ID('app.idle') AND type = '{kind}')
+             EXEC sp_addextendedproperty 'MS_Description', N'제약', 'SCHEMA','app','TABLE','idle','CONSTRAINT', @name"
+        )])
+        .await;
+    }
     let ddl = text(both.ddl(table("idle")).await);
+    // 서버가 지은 이름은 다시 만들면 달라질 수 있어 주석을 달 곳이 없다.
+    assert!(!ddl.contains("MS_Description"), "{ddl}");
     assert!(
         ddl.contains("CONSTRAINT CK__idle__a__")
             && ddl.contains("NOCHECK CONSTRAINT CK__idle__a__"),
@@ -625,6 +711,14 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
         "CREATE TABLE app.docs (id int PRIMARY KEY, x xml, g geography)",
         "CREATE PRIMARY XML INDEX ix_xml ON app.docs (x)",
         "CREATE SPATIAL INDEX ix_map ON app.docs (g)",
+        "SET ANSI_PADDING OFF; SET ANSI_NULLS OFF",
+        "CREATE TABLE app.unpadded (a varchar(10), b nvarchar(10), c varbinary(10))",
+        "SET ANSI_PADDING ON; SET ANSI_NULLS ON",
+        "CREATE TABLE app.tuned (a int PRIMARY KEY, b varchar(max))",
+        "ALTER TABLE app.tuned SET (LOCK_ESCALATION = DISABLE)",
+        "EXEC sp_tableoption 'app.tuned', 'large value types out of row', 1",
+        "ALTER DATABASE ddl SET CHANGE_TRACKING = ON",
+        "ALTER TABLE app.tuned ENABLE CHANGE_TRACKING",
     ])
     .await;
     for (name, parts) in [
@@ -641,6 +735,16 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
         ("node", &["그래프 노드"]),
         ("bound", &["따로 만들어 붙인 기본값이나 규칙 a"]),
         ("docs", &["XML 인덱스 ix_xml", "SPATIAL 인덱스 ix_map"]),
+        (
+            "unpadded",
+            &[
+                "ANSI_NULLS를 끄고 만든 것",
+                "ANSI_PADDING을 끄고 만든 열 a",
+                "ANSI_PADDING을 끄고 만든 열 c",
+            ],
+        ),
+        ("tuned", &["LOCK_ESCALATION", "out of row", "변경 추적"]),
+        ("older", &["DB와 정렬이 다른 열 a"]),
     ] {
         let ddl = text(both.ddl(table(name)).await);
         let first = ddl.lines().next().unwrap_or_default();
@@ -649,6 +753,14 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
             assert_eq!(first.matches(part).count(), 1, "{name} {part}: {first}");
         }
     }
+    // 사용자가 만든 타입에는 `COLLATE`를 붙일 수 없다.
+    let older = text(both.ddl(table("older")).await);
+    assert!(
+        older.contains(
+            "\n    a app.Old NULL,\n    b varchar(10) COLLATE Latin1_General_CI_AS NULL\n"
+        ),
+        "{older}"
+    );
     // 하나만 볼 때도 알린다.
     let note = "-- 이 글에 없는 것: 파티션 구성표 [my ps]\n";
     for (group, name, statement) in [
@@ -673,6 +785,32 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
             .await,
         Ddl::Unavailable(DdlGap::Unsupported)
     );
+}
+
+/// 2022부터 있는 설정.
+async fn newer_settings(both: &mut Connections) {
+    both.setup(&[
+        "CREATE TABLE app.packed_xml (id int CONSTRAINT pk_xml PRIMARY KEY WITH (XML_COMPRESSION = ON), x xml)",
+        "CREATE TABLE app.ordered (a int NULL, b int NULL)",
+        "CREATE CLUSTERED COLUMNSTORE INDEX cci_ordered ON app.ordered ORDER (b)",
+    ])
+    .await;
+    let xml = both
+        .round_trip(
+            table("packed_xml"),
+            "app.packed_xml",
+            "DROP TABLE app.packed_xml",
+        )
+        .await;
+    assert!(xml.contains("WITH (XML_COMPRESSION = ON)"), "{xml}");
+    let note = "-- 이 글에 없는 것: 열 저장 인덱스의 차례(ORDER) cci_ordered\n";
+    for target in [
+        table("ordered"),
+        in_relation("ordered", ObjectGroup::Indexes, "cci_ordered"),
+    ] {
+        let ddl = text(both.ddl(target).await);
+        assert!(ddl.starts_with(note), "{ddl}");
+    }
 }
 
 async fn missing_objects(both: &mut Connections) {
@@ -782,6 +920,10 @@ async fn limited_login(running: &Running, both: &mut Connections) {
         "GRANT SELECT ON app.[Order Items] TO reader",
         "GRANT SELECT ON app.heap TO reader",
         "GRANT EXECUTE ON app.f_scalar TO reader",
+        "CREATE TYPE app.Number FROM int",
+        "CREATE SEQUENCE app.hidden_type AS app.Number",
+        "GRANT UPDATE ON app.hidden_type TO reader",
+        "GRANT SELECT ON app.older TO reader",
     ])
     .await;
     let mut reader = connect_as(
@@ -800,9 +942,25 @@ async fn limited_login(running: &Running, both: &mut Connections) {
         "볼 권한이 없는 제약 ck_price",
         "볼 권한이 없는 제약 fk_parent",
         "볼 권한이 없는 인덱스 ix_filtered",
+        "볼 권한이 없는 타입의 열 code",
+        "볼 권한이 없는 XML 스키마의 열 shape",
     ] {
         assert!(first.contains(hidden), "{hidden}: {first}");
     }
+    // 사용자가 만든 타입은 바탕 타입으로 적는다. 열이 빠지면 안 된다.
+    assert!(items.contains("\n    code varchar(10) NOT NULL"), "{items}");
+    let older = text(ddl_of(reader, table("older")).await);
+    assert!(
+        older.contains("\n    a varchar(10) COLLATE Latin1_General_CI_AS NULL")
+            && older.contains("\n    b varchar(10) COLLATE Latin1_General_CI_AS NULL"),
+        "{older}"
+    );
+    let sequence = text(ddl_of(reader, in_schema(ObjectGroup::Sequences, "hidden_type")).await);
+    assert!(
+        sequence.starts_with("-- 이 글에 없는 것: 볼 권한이 없는 타입")
+            && sequence.contains("CREATE SEQUENCE app.hidden_type AS int"),
+        "{sequence}"
+    );
     assert!(!items.contains("ix_filtered ON"), "{items}");
     let denied = Ddl::Unavailable(DdlGap::NoPrivilege);
     for target in [

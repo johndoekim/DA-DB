@@ -476,9 +476,12 @@ fn scan(sql: &str, tokens: &[Token]) -> Scan {
     scanner.out
 }
 
+/// [`STARTERS`]에서 가장 긴 예약어의 길이(`RECONFIGURE`).
+pub(crate) const LONGEST_STARTER: usize = 11;
+
 /// `text`가 [`STARTERS`]의 예약어면 그 예약어. 단어마다 부르므로 하나씩 견주지 않는다.
 fn starter(text: &str) -> Option<&'static str> {
-    let mut upper = [0; 11];
+    let mut upper = [0; LONGEST_STARTER];
     let upper = upper.get_mut(..text.len())?;
     upper.copy_from_slice(text.as_bytes());
     upper.make_ascii_uppercase();

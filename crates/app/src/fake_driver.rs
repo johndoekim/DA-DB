@@ -359,6 +359,8 @@ pub struct FakeState {
     pub write_results: Mutex<VecDeque<FakeWrite>>,
     /// 켜면 트랜잭션 안의 커밋이 서버 에러(23503)로 실패하고 트랜잭션은 롤백된다(PostgreSQL 지연 제약, #71).
     pub fail_commit: AtomicBool,
+    /// 켜면 커밋 문장이 성공해도 트랜잭션이 남는다(SQL Server에서 겹쳐 연 트랜잭션).
+    pub commit_leaves_open: AtomicBool,
     /// 켜면 `rollback to`가 서버 에러(3B001)로 실패한다. MySQL 교착 상태처럼 서버가 트랜잭션 전체를 되돌려 저장점이 없는
     /// 경우다(#71).
     pub fail_savepoint_rollback: AtomicBool,
@@ -935,6 +937,12 @@ impl FakeConnection {
                 "insert or update on table \"fake_items\" violates foreign key constraint",
                 None,
             ))));
+        }
+        if commits && self.state.commit_leaves_open.load(Ordering::SeqCst) {
+            return Some(Ok(Execution::Command {
+                rows_affected: None,
+                outcome: CommandOutcome::CommitLeftOpen,
+            }));
         }
         let outcome = if commits && now == TransactionStatus::Failed {
             CommandOutcome::CommitRolledBack

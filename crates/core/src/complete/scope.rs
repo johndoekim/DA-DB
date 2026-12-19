@@ -355,6 +355,7 @@ impl Finder<'_> {
         while tokens.get(at).is_some_and(|token| is_prefix(sql, token)) {
             at += 1;
         }
+        at = self.after_top(at);
         while place == RelationPlace::WithAlias
             && tokens
                 .get(at)
@@ -396,6 +397,21 @@ impl Finder<'_> {
             name = identifier_name(sql, second, dialect);
             at += 2;
         }
+        // `DB.스키마.이름`
+        if dialect == SqlDialect::SqlServer
+            && schema.is_some()
+            && tokens
+                .get(at)
+                .is_some_and(|token| token.kind == TokenKind::Dot)
+            && let Some(third) = tokens
+                .get(at + 1)
+                .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))
+        {
+            schema = Some(name);
+            name = identifier_name(sql, third, dialect);
+            at += 2;
+        }
+        at = self.after_hint(at);
         // `FROM f(…)`는 함수다. `INTO t (열…)`, `TABLE t (…)`의 괄호는 열 목록이라 관계다.
         if place == RelationPlace::WithAlias
             && tokens
@@ -424,6 +440,41 @@ impl Finder<'_> {
             source,
             role: self.role_of(slot),
         })
+    }
+
+    /// `at`이 T-SQL `TOP (식)`·`TOP 수`와 뒤의 `PERCENT`면 그 뒤(`DELETE TOP (10) t`), 아니면 `at`.
+    fn after_top(&self, at: usize) -> usize {
+        if self.dialect != SqlDialect::SqlServer || !self.word_at(at, "top") {
+            return at;
+        }
+        let after = self.after_parens(at + 1).unwrap_or(at + 2);
+        after + usize::from(self.word_at(after, "percent"))
+    }
+
+    /// `at`이 T-SQL 잠금 힌트 `WITH (…)`면 그 뒤, 아니면 `at`. `MERGE t WITH (HOLDLOCK) AS x`는 별칭이 힌트 뒤에 온다.
+    fn after_hint(&self, at: usize) -> usize {
+        if self.dialect != SqlDialect::SqlServer || !self.word_at(at, "with") {
+            return at;
+        }
+        self.after_parens(at + 1).unwrap_or(at)
+    }
+
+    /// `open`이 여는 괄호면 짝이 맞는 닫는 괄호의 뒤. 닫지 않았으면 글의 끝이다.
+    fn after_parens(&self, open: usize) -> Option<usize> {
+        let tokens = self.tokens.get(open..)?;
+        if tokens.first()?.kind != TokenKind::LParen {
+            return None;
+        }
+        let mut depth = 0_usize;
+        let close = tokens.iter().position(|token| {
+            match token.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        Some(close.map_or(self.tokens.len(), |close| open + close + 1))
     }
 
     /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`), T-SQL `INSERT t`와 문장 첫 낱말이

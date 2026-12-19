@@ -142,6 +142,8 @@ impl ColumnOrigin {
 /// 테이블 열의 이름. DB가 준 원래 이름이고 따옴표를 붙이지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OriginName {
+    /// 테이블이 있는 DB. 연결 하나가 DB를 바꿀 수 있고(`USE`) 스키마가 DB 이름이 아닌 서버(SQL Server)만 준다. 그 밖은 `None`이다.
+    pub database: Option<Box<str>>,
     /// 스키마. MySQL 서버는 데이터베이스, SQLite 엔진은 `main`·`temp`·붙인 DB 이름이다.
     pub schema: Box<str>,
     /// 테이블(뷰를 읽으면 서버에 따라 뷰나 그 아래 테이블).
@@ -158,10 +160,18 @@ impl OriginName {
         column: impl Into<Box<str>>,
     ) -> Self {
         Self {
+            database: None,
             schema: schema.into(),
             relation: relation.into(),
             column: column.into(),
         }
+    }
+
+    /// 테이블이 있는 DB를 적는다.
+    #[must_use]
+    pub fn in_database(mut self, database: impl Into<Box<str>>) -> Self {
+        self.database = Some(database.into());
+        self
     }
 }
 

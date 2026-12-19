@@ -1209,6 +1209,11 @@ async fn save(
                 outcome: CommandOutcome::CommitRolledBack,
                 ..
             })) => SaveFailure::CommitRolledBack,
+            // 바깥 트랜잭션이 남았다(SQL Server의 `COMMIT`은 가장 안쪽 하나만 닫는다).
+            Ok(Ok(Sent::Command {
+                outcome: CommandOutcome::CommitLeftOpen,
+                ..
+            })) => return Ok(saved(SaveOutcome::InTransaction)),
             Ok(Ok(_)) => return Ok(saved(wrap.outcome())),
             Ok(Err(error)) => SaveFailure::Commit(error),
             Err(NotSent::Cancelled) => SaveFailure::Cancelled,

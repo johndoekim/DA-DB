@@ -48,6 +48,9 @@ const RELATION_PREFIXES: &[&str] = &["only", "lateral"];
 /// 예약어가 아니지만 관계 뒤에 와서 별칭으로 읽으면 안 되는 단어(`UPDATE t SET …`).
 const NOT_ALIASES: &[&str] = &["set"];
 
+/// T-SQL의 것(`MERGE t USING s`, `DELETE t OUTPUT …`).
+const TSQL_NOT_ALIASES: &[&str] = &["using", "output"];
+
 /// 이 단어 뒤의 `UPDATE`는 문장이 아니다(`FOR UPDATE`, `FOR NO KEY UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE
 /// `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`INSERT OR UPDATE`, `GRANT UPDATE`).
 const NOT_UPDATE_STATEMENT_AFTER: &[&str] = &[
@@ -174,7 +177,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
     }
 
     // 커서 앞의 마지막 경계(`;`, 구분 줄) 뒤부터 커서 뒤의 첫 경계 앞까지가 커서의 문장이다.
-    let boundaries = boundaries(sql, &tokens, dialect);
+    let boundaries = boundaries(sql, &tokens, dialect, cursor);
     let after = boundaries.partition_point(|boundary| boundary.at <= cursor);
     let start = boundaries[..after].last().map_or(0, |last| last.next);
     let end = boundaries
@@ -870,5 +873,8 @@ pub(super) fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bo
 }
 
 pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
-    is_identifier(sql, token, dialect) && !NOT_ALIASES.iter().any(|word| token.is_word(sql, word))
+    let is_any = |words: &[&str]| words.iter().any(|word| token.is_word(sql, word));
+    is_identifier(sql, token, dialect)
+        && !is_any(NOT_ALIASES)
+        && !(dialect == SqlDialect::SqlServer && is_any(TSQL_NOT_ALIASES))
 }

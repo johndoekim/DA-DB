@@ -253,9 +253,14 @@ impl EditTarget {
         Ok(out)
     }
 
-    /// `스키마.테이블`.
+    /// `스키마.테이블`. 출처에 DB가 있으면 `DB.스키마.테이블`이다. 결과를 받은 뒤 연결의 DB가 바뀌었으면(`USE`) 이름이 같은 다른 DB의
+    /// 테이블을 고치게 된다.
     fn table(&self, dialect: SqlDialect) -> String {
-        qualified_name(&self.schema, &self.relation, dialect)
+        let name = qualified_name(&self.table.schema, &self.table.relation, dialect);
+        match &self.table.database {
+            Some(database) => format!("{}.{name}", quote_identifier(database, dialect)),
+            None => name,
+        }
     }
 
     /// 값을 줄 결과 열마다 테이블 열 이름.

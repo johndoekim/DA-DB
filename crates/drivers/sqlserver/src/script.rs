@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 
 use dadb_core::{SqlDialect, qualified_name, quote_identifier};
 
+use crate::catalog::text_literal;
+
 const DIALECT: SqlDialect = SqlDialect::SqlServer;
 
 pub(crate) fn ident(name: &str) -> String {
@@ -12,11 +14,6 @@ pub(crate) fn ident(name: &str) -> String {
 
 pub(crate) fn qualified(schema: &str, name: &str) -> String {
     qualified_name(schema, name, DIALECT)
-}
-
-/// `N'…'` 글자 리터럴.
-fn literal(text: &str) -> String {
-    format!("N'{}'", text.replace('\'', "''"))
 }
 
 /// 열의 값이 정해지는 방식.
@@ -78,7 +75,7 @@ impl Column {
             line.push_str(" SPARSE");
         }
         if let Some(function) = &self.mask {
-            let _ = write!(line, " MASKED WITH (FUNCTION = {})", literal(function));
+            let _ = write!(line, " MASKED WITH (FUNCTION = {})", text_literal(function));
         }
         if let ColumnValue::Identity {
             seed,
@@ -187,9 +184,21 @@ impl Index {
         text + &with_options(&self.options, "\n")
     }
 
-    /// 테이블을 만드는 글 안의 제약 줄. 서버가 지은 이름은 쓰지 않는다.
+    /// 따로 만드는 문장과, 꺼 둔 것이면 끄는 문장.
+    pub(crate) fn statements(&self, table: &str) -> Vec<String> {
+        std::iter::once(self.statement(table))
+            .chain(self.disable(table))
+            .collect()
+    }
+
+    fn disable(&self, table: &str) -> Option<String> {
+        self.disabled
+            .then(|| format!("ALTER INDEX {} ON {table} DISABLE", ident(&self.name)))
+    }
+
+    /// 테이블을 만드는 글 안의 제약 줄. 서버가 지은 이름은 쓰지 않는다. 다만 꺼 둔 것은 뒤에서 이름으로 끄므로 쓴다.
     fn line(&self) -> String {
-        if self.server_named {
+        if self.server_named && !self.disabled {
             self.constraint_body()
         } else {
             format!(
@@ -415,10 +424,7 @@ pub(crate) fn index_statements(indexes: &[Index], table: &str) -> Vec<String> {
         .iter()
         .filter(|index| !index.is_constraint())
         .partition(|index| index.clustered);
-    let disabled = indexes
-        .iter()
-        .filter(|index| index.disabled)
-        .map(|index| format!("ALTER INDEX {} ON {table} DISABLE", ident(&index.name)));
+    let disabled = indexes.iter().filter_map(|index| index.disable(table));
     clustered
         .into_iter()
         .chain(others)
@@ -439,12 +445,17 @@ pub(crate) fn left_out_note(left_out: &[String]) -> String {
 
 /// 주석(`MS_Description`)을 다는 문장. `path`는 종류와 이름의 쌍이다(`SCHEMA`, `TABLE`, `COLUMN`).
 pub(crate) fn describe(text: &str, path: &[(&str, &str)]) -> String {
-    let mut statement = format!(
-        "EXEC sys.sp_addextendedproperty N'MS_Description', {}",
-        literal(text)
-    );
+    /// 서버는 주석을 7500바이트까지 받는다. `nvarchar`로는 이만큼이다. 더 긴 글은 `varchar`로 단 것이라 `N` 없이 적는다.
+    const WIDE_LIMIT: usize = 3750;
+    let value = text_literal(text);
+    let value = if text.encode_utf16().count() > WIDE_LIMIT {
+        value.trim_start_matches('N')
+    } else {
+        &value
+    };
+    let mut statement = format!("EXEC sys.sp_addextendedproperty N'MS_Description', {value}");
     for (kind, name) in path {
-        let _ = write!(statement, ", N'{kind}', {}", literal(name));
+        let _ = write!(statement, ", N'{kind}', {}", text_literal(name));
     }
     statement
 }

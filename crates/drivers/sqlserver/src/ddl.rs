@@ -5,11 +5,12 @@
 //!
 //! - 테이블에 넣는 것: 열(타입, DB와 다른 정렬, 계산 열, `IDENTITY`, `SPARSE`, `ROWGUIDCOL`, 가림 함수, 기본값), 키, 검사와
 //!   외래 키, 행·열 저장 인덱스와 그 설정, 압축, 트리거, 주석(`MS_Description`)
-//! - 글 앞에 주석으로만 알리는 것: 시스템 버전 관리, 메모리 최적화, 원장, 그래프, 파티션, 파일 테이블, 암호화된 열,
-//!   XML·공간·벡터 인덱스 등. 이 글로 다시 만들면 달라지는 것들이다.
-//! - 정의를 볼 권한(`VIEW DEFINITION`)이 없는 로그인에게 서버는 기본값, 계산 식, 검사 조건, 인덱스 조건을 NULL로 준다. 이것도 글 앞에
-//!   알린다. 모르고 다시 만들면 다른 테이블이 된다.
-//! - 넣지 않는 것: 소유자, 권한, 파일 그룹, 통계, 전문 검색 인덱스, 다른 확장 속성, 트리거 순서
+//! - 글 앞에 주석으로만 알리는 것: 시스템 버전 관리, 메모리 최적화, 원장, 그래프, 파티션, 파일 테이블, 변경 추적, 잠금 단위, 암호화된
+//!   열, `ANSI_PADDING`을 끄고 만든 열, XML·공간·벡터 인덱스 등. 이 글로 다시 만들면 달라지는 것들이다.
+//! - 정의를 볼 권한(`VIEW DEFINITION`)이 없는 로그인에게 서버는 기본값, 계산 식, 검사 조건, 인덱스 조건을 NULL로 주고 사용자가 만든
+//!   타입은 주지 않는다. 이것도 글 앞에 알린다. 모르고 다시 만들면 다른 테이블이 된다.
+//! - 넣지 않는 것: 소유자, 권한, 파일 그룹, 통계, 전문 검색 인덱스, 다른 확장 속성, 트리거 순서, 서버가 이름을 지은 제약의 주석,
+//!   번호를 붙인 프로시저(`p;2`)의 둘째부터
 
 use dadb_core::{
     ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
@@ -18,8 +19,8 @@ use dadb_core::{
 };
 
 use crate::catalog::{
-    TextRow, by_name, cell, flag, name_literal, object_filter, text_rows, type_cells, type_joins,
-    type_text,
+    TYPE_NAME_CELLS, TextRow, by_name, cell, flag, object_filter, text_literal, text_rows,
+    type_cells, type_joins, type_text,
 };
 use crate::connection::SqlServerConnection;
 use crate::script::{
@@ -173,7 +174,7 @@ async fn module_ddl(
     let placed = match parent {
         Some(parent) => format!(
             "o.type IN ('TR', 'TA') AND p.name = {}",
-            name_literal(parent)
+            text_literal(parent)
         ),
         None => "o.type NOT IN ('TR', 'TA')".to_owned(),
     };
@@ -195,8 +196,11 @@ async fn module_ddl(
     })
 }
 
-/// 주석 글. [`comment_join`]과 함께 쓴다.
-const COMMENT: &str = "CONVERT(nvarchar(4000), ep.value)";
+/// 주석 글. [`comment_join`]과 함께 쓴다. `varchar`로 단 주석은 7500자까지이고, 서버는 `sql_variant`를 `nvarchar`로 바꾸면 4000자에서
+/// 자르므로 `varchar`를 거친다.
+const COMMENT: &str = "CASE SQL_VARIANT_PROPERTY(ep.value, 'BaseType') \
+     WHEN 'varchar' THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), ep.value)) \
+     ELSE CONVERT(nvarchar(4000), ep.value) END";
 
 /// 객체(`minor` 0)나 열(`minor`가 열 번호)의 주석을 잇는 글.
 fn comment_join(major: &str, minor: &str) -> String {
@@ -252,7 +256,7 @@ async fn relation_ddl(
         ("SCHEMA", schema),
         (if relation.is_view { "VIEW" } else { "TABLE" }, name),
     ];
-    let comments: Vec<String> = relation
+    let mut comments: Vec<String> = relation
         .comment
         .iter()
         .map(|text| describe(text, &path))
@@ -264,6 +268,12 @@ async fn relation_ddl(
             ))
         }))
         .collect();
+    comments.extend(
+        part_comments(conn, &relation.id)
+            .await?
+            .iter()
+            .map(|(kind, part, text)| describe(text, &[path[0], path[1], (&**kind, &**part)])),
+    );
     let mut statements = if relation.is_view {
         match module_ddl(conn, schema, name, None).await? {
             Found::Statements(mut statements) => {
@@ -288,6 +298,38 @@ async fn relation_ddl(
     Ok(Found::Statements(statements))
 }
 
+/// 관계의 인덱스, 제약, 트리거에 단 주석: 종류(`INDEX` 등), 이름, 글. 서버가 이름을 지은 제약은 다시 만들면 이름이 달라 뺀다.
+async fn part_comments(
+    conn: &mut SqlServerConnection,
+    id: &str,
+) -> Result<Vec<(Box<str>, Box<str>, Box<str>)>, QueryError> {
+    let sql = format!(
+        "SELECT 'INDEX', i.name, {COMMENT} \
+         FROM sys.extended_properties ep \
+         JOIN sys.indexes i ON i.object_id = ep.major_id AND i.index_id = ep.minor_id \
+         WHERE ep.class = 7 AND ep.major_id = {id} AND ep.name = N'MS_Description' \
+         UNION ALL \
+         SELECT CASE WHEN o.type IN ('TR', 'TA') THEN 'TRIGGER' ELSE 'CONSTRAINT' END, o.name, {COMMENT} \
+         FROM sys.extended_properties ep JOIN sys.objects o ON o.object_id = ep.major_id \
+         WHERE ep.class = 1 AND ep.minor_id = 0 AND o.parent_object_id = {id} \
+           AND ep.name = N'MS_Description' \
+           AND o.object_id NOT IN (\
+               SELECT object_id FROM sys.key_constraints WHERE is_system_named = 1 \
+               UNION ALL SELECT object_id FROM sys.foreign_keys WHERE is_system_named = 1 \
+               UNION ALL SELECT object_id FROM sys.check_constraints WHERE is_system_named = 1 \
+               UNION ALL SELECT object_id FROM sys.default_constraints WHERE is_system_named = 1) \
+         ORDER BY 1, 2"
+    );
+    Ok(text_rows(conn, &sql)
+        .await?
+        .iter()
+        .filter_map(|row| {
+            let mut cells = Cells::new(row);
+            Some((cells.text()?, cells.text()?, cells.text()?))
+        })
+        .collect())
+}
+
 /// 테이블을 만드는 데 필요한 것. 외부 테이블이면 `None`이다.
 async fn table(
     conn: &mut SqlServerConnection,
@@ -299,9 +341,9 @@ async fn table(
     };
     let indexes = indexes(conn, &relation.id).await?;
     let constraints = constraints(conn, &relation.id).await?;
-    left_out.extend(columns.iter().filter_map(|row| {
+    left_out.extend(columns.iter().flat_map(|row| {
         row.left_out
-            .as_ref()
+            .iter()
             .map(|what| format!("{what} {}", ident(&row.column.name)))
     }));
     left_out.extend(indexes.left_out);
@@ -328,6 +370,23 @@ async fn unusual_properties(
     conn: &mut SqlServerConnection,
     id: &str,
 ) -> Result<Option<Vec<String>>, QueryError> {
+    /// 어느 서버에나 있는 칸. 0이 아니면 알린다.
+    const ALWAYS: [(&str, &str); 5] = [
+        (
+            "CASE t.uses_ansi_nulls WHEN 0 THEN 1 ELSE 0 END",
+            "ANSI_NULLS를 끄고 만든 것",
+        ),
+        ("t.lock_escalation", "잠금 단위(LOCK_ESCALATION)"),
+        (
+            "t.large_value_types_out_of_row",
+            "행 밖에 두는 큰 값(large value types out of row)",
+        ),
+        ("t.text_in_row_limit", "행 안에 두는 글(text in row)"),
+        (
+            "(SELECT COUNT(*) FROM sys.change_tracking_tables ct WHERE ct.object_id = t.object_id)",
+            "변경 추적",
+        ),
+    ];
     const PROPERTIES: [(&str, &str); 6] = [
         ("temporal_type", "시스템 버전 관리"),
         ("is_memory_optimized", "메모리 최적화"),
@@ -339,10 +398,12 @@ async fn unusual_properties(
     let names = PROPERTIES.map(|(name, _)| name).join(", ");
     let sql = format!(
         "SELECT x.* FROM (SELECT 0, {}) missing (is_external, {names}) \
-         CROSS APPLY (SELECT is_external AS p, {} FROM sys.tables t WHERE t.object_id = {id}) x",
+         CROSS APPLY (SELECT is_external AS p, {}, {} FROM sys.tables t WHERE t.object_id = {id}) x",
         PROPERTIES.map(|_| "0").join(", "),
         PROPERTIES
             .map(|(name, _)| format!("{name} AS p_{name}"))
+            .join(", "),
+        std::array::from_fn::<_, { ALWAYS.len() }, _>(|at| format!("{} AS q_{at}", ALWAYS[at].0))
             .join(", "),
     );
     let rows = text_rows(conn, &sql).await?;
@@ -356,6 +417,7 @@ async fn unusual_properties(
     Ok(Some(
         PROPERTIES
             .iter()
+            .chain(&ALWAYS)
             .enumerate()
             .filter(|(index, _)| is_set(index + 1))
             .map(|(_, (_, label))| (*label).to_owned())
@@ -369,8 +431,12 @@ struct ColumnRow {
     primary: bool,
     comment: Option<Box<str>>,
     /// 글에 넣지 않는 성질.
-    left_out: Option<Box<str>>,
+    left_out: Vec<Box<str>>,
 }
+
+/// 열(`c`)의 정렬이 DB(`d`)와 다르다.
+const OTHER_COLLATION: &str =
+    "c.collation_name COLLATE Latin1_General_BIN2 <> d.collation_name COLLATE Latin1_General_BIN2";
 
 async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnRow>, QueryError> {
     let sql = format!(
@@ -379,22 +445,31 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
                        ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
                      WHERE i.object_id = c.object_id AND i.is_primary_key = 1 \
                        AND ic.column_id = c.column_id AND ic.key_ordinal > 0) THEN 1 ELSE 0 END, \
-                CASE WHEN c.collation_name <> d.collation_name AND t.is_user_defined = 0 \
+                CASE WHEN {OTHER_COLLATION} AND COALESCE(t.is_user_defined, 0) = 0 \
                      THEN c.collation_name END, \
                 c.is_sparse, c.is_rowguidcol, \
                 CONVERT(nvarchar(40), i.seed_value), CONVERT(nvarchar(40), i.increment_value), \
                 i.is_not_for_replication, cc.definition, cc.is_persisted, \
                 CASE df.is_system_named WHEN 0 THEN df.name END, df.definition, {COMMENT}, \
-                CASE WHEN x.encrypted <> 0 THEN N'암호화된 열' \
-                     WHEN x.generated <> 0 THEN N'서버가 채우는 열' \
-                     WHEN c.is_filestream = 1 THEN N'FILESTREAM 열' \
-                     WHEN c.is_column_set = 1 THEN N'열 집합' \
-                     WHEN c.rule_object_id <> 0 \
-                       OR (c.default_object_id <> 0 AND df.object_id IS NULL) \
-                     THEN N'따로 만들어 붙인 기본값이나 규칙' \
-                     WHEN c.is_computed = 1 AND cc.definition IS NULL THEN N'볼 권한이 없는 계산 식' \
-                     WHEN df.object_id IS NOT NULL AND df.definition IS NULL \
-                     THEN N'볼 권한이 없는 기본값' END \
+                CONCAT(CASE WHEN x.encrypted <> 0 THEN N'암호화된 열;' END, \
+                       CASE WHEN x.generated <> 0 THEN N'서버가 채우는 열;' END, \
+                       CASE WHEN c.is_filestream = 1 THEN N'FILESTREAM 열;' END, \
+                       CASE WHEN c.is_column_set = 1 THEN N'열 집합;' END, \
+                       CASE WHEN c.rule_object_id <> 0 \
+                              OR (c.default_object_id <> 0 AND df.object_id IS NULL) \
+                            THEN N'따로 만들어 붙인 기본값이나 규칙;' END, \
+                       CASE WHEN c.system_type_id IN (165, 167, 173, 175) \
+                             AND c.is_ansi_padded = 0 \
+                            THEN N'ANSI_PADDING을 끄고 만든 열;' END, \
+                       CASE WHEN {OTHER_COLLATION} AND t.is_user_defined = 1 \
+                            THEN N'DB와 정렬이 다른 열;' END, \
+                       CASE WHEN t.name IS NULL THEN N'볼 권한이 없는 타입의 열;' END, \
+                       CASE WHEN c.xml_collection_id <> 0 AND xc.name IS NULL \
+                            THEN N'볼 권한이 없는 XML 스키마의 열;' END, \
+                       CASE WHEN c.is_computed = 1 AND cc.definition IS NULL \
+                            THEN N'볼 권한이 없는 계산 식;' END, \
+                       CASE WHEN df.object_id IS NOT NULL AND df.definition IS NULL \
+                            THEN N'볼 권한이 없는 기본값;' END) \
          FROM sys.columns c {} {} \
          LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id \
          LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
@@ -475,7 +550,11 @@ fn column_row(row: &TextRow) -> ColumnRow {
         },
         primary,
         comment: cells.text(),
-        left_out: cells.text(),
+        left_out: cells
+            .required()
+            .split_terminator(';')
+            .map(Into::into)
+            .collect(),
     }
 }
 
@@ -528,8 +607,8 @@ struct Indexes {
     heap_options: Vec<String>,
     /// 글로 지을 수 없는 인덱스의 이름과 까닭.
     gaps: Vec<(Box<str>, DdlGap)>,
-    /// 기본이 아닌 곳에 두는 인덱스의 이름과 그곳. 글에 넣지 않는다.
-    placed: Vec<(Box<str>, String)>,
+    /// 글에 넣지 않는 것(기본이 아닌 곳에 두는 것 등)이 있는 인덱스의 이름과 그것.
+    unwritten: Vec<(Box<str>, String)>,
     left_out: Vec<String>,
 }
 
@@ -537,10 +616,10 @@ impl Indexes {
     /// 인덱스나 키 하나를 따로 만드는 문장들. 글에 넣지 않는 것이 있으면 앞에 적는다.
     fn single(&self, name: &str, mut statements: Vec<String>) -> Found {
         let left_out: Vec<String> = self
-            .placed
+            .unwritten
             .iter()
             .filter(|(known, _)| **known == *name)
-            .map(|(_, place)| place.clone())
+            .map(|(_, what)| what.clone())
             .collect();
         if let Some(first) = statements.first_mut() {
             first.insert_str(0, &left_out_note(&left_out));
@@ -556,11 +635,13 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
                 COALESCE(k.is_system_named, 0), i.is_disabled, i.filter_definition, i.has_filter, \
                 CASE WHEN ds.type = 'PS' THEN N'파티션 구성표' \
                      WHEN ds.type = 'FG' AND ds.is_default = 0 THEN N'파일 그룹' END, ds.name, \
-                i.is_padded, i.fill_factor, i.ignore_dup_key, i.allow_row_locks, \
-                i.allow_page_locks, x.sequential, \
+                x.ordered, i.is_padded, i.fill_factor, i.ignore_dup_key, i.allow_row_locks, \
+                i.allow_page_locks, x.sequential, st.no_recompute, \
                 (SELECT MAX(p.data_compression_desc) FROM sys.partitions p \
-                 WHERE p.object_id = i.object_id AND p.index_id = i.index_id) \
+                 WHERE p.object_id = i.object_id AND p.index_id = i.index_id), \
+                x.xml_packed, x.delay \
          FROM sys.indexes i \
+         LEFT JOIN sys.stats st ON st.object_id = i.object_id AND st.stats_id = i.index_id \
          LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id \
           AND k.unique_index_id = i.index_id \
          LEFT JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id \
@@ -568,8 +649,16 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
                     ON c.object_id = ic.object_id AND c.column_id = ic.column_id) \
            ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
           AND (ic.key_ordinal > 0 OR ic.is_included_column = 1) \
-         CROSS JOIN (SELECT 0) missing (optimize_for_sequential_key) \
-         CROSS APPLY (SELECT optimize_for_sequential_key AS sequential FROM sys.indexes y \
+         CROSS JOIN (SELECT 0, 0, 0, 0) missing \
+               (optimize_for_sequential_key, compression_delay, xml_compression, column_store_order_ordinal) \
+         CROSS APPLY (SELECT optimize_for_sequential_key AS sequential, compression_delay AS delay, \
+                             CASE WHEN EXISTS (SELECT 1 FROM sys.partitions p \
+                                    WHERE p.object_id = y.object_id AND p.index_id = y.index_id \
+                                      AND xml_compression = 1) THEN 1 ELSE 0 END AS xml_packed, \
+                             CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns yc \
+                                    WHERE yc.object_id = y.object_id AND yc.index_id = y.index_id \
+                                      AND column_store_order_ordinal > 0) THEN 1 ELSE 0 END AS ordered \
+                      FROM sys.indexes y \
                       WHERE y.object_id = i.object_id AND y.index_id = i.index_id) x \
          WHERE i.object_id = {id} AND i.is_hypothetical = 0 \
          ORDER BY i.is_primary_key DESC, i.is_unique_constraint DESC, i.name, \
@@ -584,12 +673,18 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
             kind,
             type_desc,
             place,
+            ordered,
         } = index_row(members);
         if let Some(place) = place {
             if !found.left_out.contains(&place) {
                 found.left_out.push(place.clone());
             }
-            found.placed.push((index.name.clone(), place));
+            found.unwritten.push((index.name.clone(), place));
+        }
+        if ordered {
+            let order = format!("열 저장 인덱스의 차례(ORDER) {}", ident(&index.name));
+            found.left_out.push(order.clone());
+            found.unwritten.push((index.name.clone(), order));
         }
         match &*kind {
             // 힙. 이름이 없다.
@@ -621,6 +716,8 @@ struct IndexRow {
     type_desc: Box<str>,
     /// 파티션 구성표나 기본이 아닌 파일 그룹에 두면 그 이름.
     place: Option<String>,
+    /// 열 저장 인덱스에 행의 차례(`ORDER`)를 주었는지.
+    ordered: bool,
 }
 
 /// 인덱스 하나의 줄들. 열 세 칸만 줄마다 다르다.
@@ -640,6 +737,7 @@ fn index_row(members: &[TextRow]) -> IndexRow {
     let (server_named, disabled) = (cells.flag(), cells.flag());
     let (filter, filtered) = (cells.text(), cells.flag());
     let (place, place_name) = (cells.text(), cells.required());
+    let ordered = cells.flag();
     let options = index_options(&mut cells, matches!(&*kind, "1" | "2"));
     let (mut keys, mut included) = (Vec::new(), Vec::new());
     for row in members {
@@ -676,6 +774,7 @@ fn index_row(members: &[TextRow]) -> IndexRow {
         kind,
         type_desc,
         place: place.map(|kind| format!("{kind} {}", ident(&place_name))),
+        ordered,
     }
 }
 
@@ -686,9 +785,12 @@ fn index_options(cells: &mut Cells<'_>, rows: bool) -> Vec<String> {
     let ignores_duplicates = cells.flag();
     let (row_locks, page_locks) = (cells.flag(), cells.flag());
     let sequential = cells.flag();
+    let keeps_statistics = cells.flag();
     let compression = cells
         .text()
         .filter(|kind| !matches!(&**kind, "NONE" | "COLUMNSTORE"));
+    let xml_packed = cells.flag();
+    let delay = cells.number().filter(|minutes| *minutes != 0);
     [
         (padded, "PAD_INDEX = ON".to_owned()),
         (fill_factor != 0, format!("FILLFACTOR = {fill_factor}")),
@@ -696,11 +798,14 @@ fn index_options(cells: &mut Cells<'_>, rows: bool) -> Vec<String> {
         (!row_locks, "ALLOW_ROW_LOCKS = OFF".to_owned()),
         (!page_locks, "ALLOW_PAGE_LOCKS = OFF".to_owned()),
         (sequential, "OPTIMIZE_FOR_SEQUENTIAL_KEY = ON".to_owned()),
+        (keeps_statistics, "STATISTICS_NORECOMPUTE = ON".to_owned()),
     ]
     .into_iter()
     .filter(|(differs, _)| rows && *differs)
     .map(|(_, option)| option)
     .chain(compression.map(|kind| format!("DATA_COMPRESSION = {kind}")))
+    .chain(xml_packed.then(|| "XML_COMPRESSION = ON".to_owned()))
+    .chain(delay.map(|minutes| format!("COMPRESSION_DELAY = {minutes}")))
     .collect()
 }
 
@@ -853,7 +958,7 @@ async fn index_ddl(
     found.listed.retain(|index| *index.name == *name);
     let statements = match found.listed.first() {
         None => return Ok(Found::Missing),
-        Some(key) if key.is_constraint() => vec![key.statement(&relation.name)],
+        Some(key) if key.is_constraint() => key.statements(&relation.name),
         Some(_) => index_statements(&found.listed, &relation.name),
     };
     Ok(found.single(name, statements))
@@ -874,7 +979,7 @@ async fn constraint_ddl(
         .iter()
         .find(|index| index.is_constraint() && *index.name == *name)
     {
-        return Ok(keys.single(name, vec![key.statement(&relation.name)]));
+        return Ok(keys.single(name, key.statements(&relation.name)));
     }
     let constraints = constraints(conn, &relation.id).await?;
     if constraints.hidden.iter().any(|hidden| **hidden == *name) {
@@ -896,7 +1001,8 @@ async fn sequence_ddl(
 ) -> Result<Found, QueryError> {
     // `sys.sequences`에는 길이 칸이 없다. 시퀀스가 쓰는 타입은 길이를 적지 않는다.
     let sql = format!(
-        "SELECT t.name, t.is_user_defined, ts.name, 0, o.precision, o.scale, \
+        "SELECT {TYPE_NAME_CELLS}, 0, o.precision, o.scale, \
+                CASE WHEN t.name IS NULL THEN 1 ELSE 0 END, \
                 CONVERT(nvarchar(40), o.start_value), CONVERT(nvarchar(40), o.increment), \
                 CONVERT(nvarchar(40), o.minimum_value), CONVERT(nvarchar(40), o.maximum_value), \
                 o.is_cycling, o.is_cached, o.cache_size \
@@ -907,8 +1013,12 @@ async fn sequence_ddl(
     let rows = text_rows(conn, &sql).await?;
     Ok(rows.first().map_or(Found::Missing, |row| {
         let mut cells = Cells::new(row);
+        let type_text = cells.type_text();
+        let hidden = cells
+            .flag()
+            .then(|| "볼 권한이 없는 타입(바탕 타입으로 적었다)".to_owned());
         let sequence = Sequence {
-            type_text: cells.type_text(),
+            type_text,
             start: cells.required(),
             increment: cells.required(),
             minimum: cells.required(),
@@ -920,7 +1030,11 @@ async fn sequence_ddl(
                 (true, Some(size)) => Cache::Size(size),
             },
         };
-        Found::Statements(vec![sequence.statement(&qualified(schema, name))])
+        Found::Statements(vec![format!(
+            "{}{}",
+            left_out_note(hidden.as_slice()),
+            sequence.statement(&qualified(schema, name))
+        )])
     }))
 }
 

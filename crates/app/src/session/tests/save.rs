@@ -165,6 +165,19 @@ async fn save_opens_transaction_in_sqlserver_words() {
     assert_eq!(session.transaction(), TransactionStatus::InTransaction);
 }
 
+/// 커밋했는데도 트랜잭션이 남으면(사용자가 `IMPLICIT_TRANSACTIONS`를 켰을 때 등) 커밋했다고 하지 않는다.
+#[tokio::test]
+async fn commit_that_leaves_a_transaction_is_not_committed() {
+    let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
+    state.commit_leaves_open.store(true, Ordering::SeqCst);
+    session.handle().save(SAVE, edits(1));
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::InTransaction)
+    ));
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+}
+
 /// SQL Server에는 저장점을 지우는 문장이 없다. 저장을 마쳐도 되돌려도 보내지 않는다.
 #[tokio::test]
 async fn sqlserver_savepoint_is_never_released() {

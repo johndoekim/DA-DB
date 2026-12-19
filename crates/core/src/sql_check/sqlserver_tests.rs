@@ -166,6 +166,14 @@ fn modules_keep_their_comments() {
     // 머리말에서 실행해도 그 객체다.
     let marked = sql.replacen("두 줄", "두| 줄", 1);
     assert_eq!(at_cursor(&marked), body);
+    // 구분 줄에 단 주석과 BOM은 모듈의 것이 아니다.
+    assert_eq!(
+        statements(&format!(
+            "SELECT 0\nGO -- 다음은 p\r\n{body}\nGO 2 -- 끝\nSELECT 2"
+        )),
+        ["SELECT 0", body, "SELECT 2"]
+    );
+    assert_eq!(statements(&format!("\u{feff}{body}")), [body]);
     // 앞 문장과 한 배치면 사이의 주석은 누구의 것인지 모른다.
     assert_eq!(
         statements("SELECT 1; -- 앞\nCREATE VIEW v AS SELECT 1 -- 뒤"),

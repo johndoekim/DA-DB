@@ -693,12 +693,20 @@ fn statement_span(
     // 모듈이 배치의 첫 문장이 아니면 서버가 거절한다. 그때 앞 주석은 앞 문장의 것일 수 있다.
     let start = match tokens[..range.start].last() {
         None => 0,
-        Some(before) if before.kind == TokenKind::Separator => before.span.end,
+        // 구분 줄에 단 주석(`GO -- 다음은 p`)은 모듈의 것이 아니다.
+        Some(before) if before.kind == TokenKind::Separator => {
+            let line_end = sql[before.span.end..].find(['\r', '\n']);
+            before.span.end + line_end.unwrap_or(0)
+        }
         Some(_) => span.start,
     };
     let end = next_separator(tokens, range.end).map_or(sql.len(), |go| go.span.start);
     let text = &sql[start..end];
-    let blank = text.len() - text.trim_start().len();
+    // 파일에서 붙여 넣은 글의 첫 글자는 BOM일 수 있다.
+    let blank = text.len()
+        - text
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .len();
     start + blank..start + text.trim_end().len()
 }
 

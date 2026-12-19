@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _, ConstraintKind,
-    Execution, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail,
-    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo, RelationKind,
-    RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value,
-    quote_identifier, sort_objects,
+    DescribedStatement, Execution, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo,
+    RelationKind, RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming,
+    Value, quote_identifier, sort_objects, source_relation,
 };
 
 use crate::connection::SqlServerConnection;
@@ -41,18 +41,25 @@ const SEARCH_PATH_SQL: &str = "SELECT name FROM sys.schemas WHERE schema_id IN (
 /// 글자로 받은 행. NULL은 `None`이다.
 pub(crate) type TextRow = Vec<Option<Box<str>>>;
 
-/// 이름을 SQL에 넣을 리터럴. 서버는 DB의 정렬 규칙으로 견준다. 그 규칙으로 같은 이름은 한 스키마에 둘 있을 수 없어 다른 객체가
-/// 걸리지 않는다.
-pub(crate) fn name_literal(name: &str) -> String {
-    format!("N'{}'", name.replace('\'', "''"))
+/// 글을 SQL에 넣을 `N'…'` 리터럴. 이름은 서버가 DB의 정렬 규칙으로 견준다. 그 규칙으로 같은 이름은 한 스키마에 둘 있을 수 없어 다른
+/// 객체가 걸리지 않는다.
+///
+/// 서버는 리터럴 안의 `\`와 바로 뒤의 줄바꿈을 함께 지운다. 둘을 한 번 더 쓰면 지운 뒤에 남는다. 프로시저의 인자 자리에는 식을 쓸 수
+/// 없어 `CAST(0x… AS nvarchar(max))`로 피하지 못한다.
+pub(crate) fn text_literal(text: &str) -> String {
+    let text = text
+        .replace('\'', "''")
+        .replace("\\\r\n", "\\\\\r\n\r\n")
+        .replace("\\\n", "\\\\\n\n");
+    format!("N'{text}'")
 }
 
 /// `o`(`sys.objects`)를 스키마와 이름으로 고르는 조건. `s`는 `sys.schemas`다.
 pub(crate) fn object_filter(schema: &str, name: &str) -> String {
     format!(
         "s.name = {} AND o.name = {}",
-        name_literal(schema),
-        name_literal(name)
+        text_literal(schema),
+        text_literal(name)
     )
 }
 
@@ -131,7 +138,7 @@ fn relations_sql(schema: &str) -> String {
                       WHERE t.object_id = o.object_id) x \
          WHERE s.name = {} AND o.type IN ('U', 'V', 'ET') AND o.is_ms_shipped = 0 \
          ORDER BY o.name COLLATE Latin1_General_100_BIN2",
-        name_literal(schema)
+        text_literal(schema)
     )
 }
 
@@ -157,23 +164,32 @@ pub(crate) async fn relations(
         .collect())
 }
 
-/// 타입 글을 지을 칸들([`type_text`]이 이 순서로 읽는다). `c`는 타입을 쓰는 것(`sys.columns`, `sys.parameters`,
-/// `sys.sequences`), `t`는 `sys.types`, `ts`는 타입의 스키마다.
+/// 타입 글을 지을 칸들([`type_text`]이 이 순서로 읽는다). `c`는 타입을 쓰는 것(`sys.columns`, `sys.parameters`)이다.
 pub(crate) fn type_cells(c: &str) -> String {
-    format!("t.name, t.is_user_defined, ts.name, {c}.max_length, {c}.precision, {c}.scale")
+    format!("{TYPE_NAME_CELLS}, {c}.max_length, {c}.precision, {c}.scale")
 }
 
-/// [`type_cells`]가 읽는 표들을 잇는 글.
+/// [`type_cells`]의 앞 세 칸: 이름, 사용자가 만든 타입인지, 그 스키마. 로그인이 볼 수 없는 타입이면 바탕 타입의 이름이다.
+pub(crate) const TYPE_NAME_CELLS: &str = "COALESCE(t.name, tb.name), t.is_user_defined, ts.name";
+
+/// [`type_cells`]가 읽는 표들을 잇는 글. `t`는 타입, `ts`는 그 스키마, `tb`는 바탕 타입이다.
+///
+/// 사용자가 만든 타입은 그 타입의 권한(`REFERENCES` 등)이 있어야 보인다. 테이블을 읽고 쓸 수 있는 로그인(`db_datareader`,
+/// `db_datawriter`)에게도 그 타입의 줄은 없으므로 `LEFT JOIN`으로 잇는다.
 pub(crate) fn type_joins(c: &str) -> String {
     format!(
-        "JOIN sys.types t ON t.user_type_id = {c}.user_type_id \
-         JOIN sys.schemas ts ON ts.schema_id = t.schema_id"
+        "LEFT JOIN sys.types t ON t.user_type_id = {c}.user_type_id \
+         LEFT JOIN sys.schemas ts ON ts.schema_id = t.schema_id \
+         LEFT JOIN sys.types tb ON tb.user_type_id = {c}.system_type_id"
     )
 }
 
-/// `row`의 `first`번째 칸부터 놓인 [`type_cells`]로 T-SQL 타입 글을 짓는다. 사용자가 만든 타입은 `스키마.이름`이다.
+/// `row`의 `first`번째 칸부터 놓인 [`type_cells`]로 T-SQL 타입 글을 짓는다. 사용자가 만든 타입은 `스키마.이름`이다. 볼 수 없는
+/// 타입은 바탕 타입이고, 바탕이 없으면(테이블 타입, CLR 타입) 볼 수 없다고 적는다.
 pub(crate) fn type_text(row: &TextRow, first: usize) -> String {
-    let name = cell(row, first).unwrap_or_default();
+    let Some(name) = cell(row, first) else {
+        return "(볼 권한이 없는 타입)".to_owned();
+    };
     if flag(row, first + 1) {
         let schema = cell(row, first + 2).unwrap_or_default();
         return format!(
@@ -296,15 +312,16 @@ fn routines_sql(schema: &str, types: &str) -> String {
          ORDER BY o.name, p.parameter_id",
         type_cells("p"),
         type_joins("p"),
-        name_literal(schema)
+        text_literal(schema)
     )
 }
 
+/// `sys.sequences`는 커밋하지 않은 `CREATE SEQUENCE`를 기다린다([`SESSION`]).
 fn sequences_sql(schema: &str) -> String {
     format!(
-        "SELECT o.name FROM sys.sequences o JOIN sys.schemas s ON s.schema_id = o.schema_id \
-         WHERE s.name = {} AND o.is_ms_shipped = 0",
-        name_literal(schema)
+        "SELECT o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         WHERE s.name = {} AND o.type = 'SO' AND o.is_ms_shipped = 0",
+        text_literal(schema)
     )
 }
 
@@ -540,10 +557,53 @@ fn triggers_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
         .collect()
 }
 
+/// 결과 열마다 출처를 묻는 조회: 에러 번호와 글, DB, 스키마, 테이블, 열.
+///
+/// 다음 열에는 스키마를 주지 않아 출처가 없는 것으로 본다.
+///
+/// - 다른 DB나 연결된 서버의 열.
+/// - 문장에 적은 이름(`written`)이 출처 테이블과 같은데 서버는 다른 객체로 푸는 것. 뷰의 열은 그 아래 테이블이 출처로 오므로, 로그인의
+///   기본 스키마에 테이블과 이름이 같은 뷰가 있으면 이름만으로는 알 수 없다. 그 뷰가 테이블을 둘 읽으면 다른 행을 고친다.
+/// - 값을 가린 열(`MASKED`)인데 이 로그인에게 가린 값만 오는 것. 가린 값은 여러 행이 같아서, 키로 쓰면 다른 행을 고친다.
+fn origins_sql(statement: &DescribedStatement) -> String {
+    let written =
+        source_relation(&statement.sql, SqlDialect::SqlServer).map_or_else(String::new, |name| {
+            let name = text_literal(name);
+            format!(
+                "AND (PARSENAME({name}, 1) <> r.source_table OR OBJECT_ID({name}) = \
+                      OBJECT_ID(QUOTENAME(r.source_schema) + N'.' + QUOTENAME(r.source_table))) "
+            )
+        });
+    // 1은 뷰 아래 테이블의 열까지 달라는 뜻이다. 결과에 없는 키 열이 숨긴 열로 따라온다.
+    format!(
+        "SELECT r.error_number, r.error_message, DB_NAME(), \
+                CASE WHEN r.source_server IS NULL AND r.source_database = DB_NAME() {written}\
+                      AND NOT EXISTS (\
+                         SELECT 1 FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
+                         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                         CROSS JOIN (SELECT 0) missing (is_masked) \
+                         CROSS APPLY (SELECT is_masked AS masked FROM sys.columns y \
+                                      WHERE y.object_id = c.object_id AND y.column_id = c.column_id) x \
+                         WHERE s.name = r.source_schema AND o.name = r.source_table \
+                           AND c.name = r.source_column AND x.masked = 1 \
+                           AND COALESCE(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'UNMASK'), 0) = 0 \
+                           AND COALESCE(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), \
+                                        'OBJECT', 'UNMASK', QUOTENAME(c.name), 'COLUMN'), 0) = 0) \
+                     THEN r.source_schema END, \
+                r.source_table, r.source_column \
+         FROM sys.dm_exec_describe_first_result_set({}, NULL, 1) r \
+         WHERE DB_ID({}) = DB_ID() AND COALESCE(r.is_hidden, 0) = 0 ORDER BY r.column_ordinal",
+        text_literal(&statement.sql),
+        text_literal(&statement.database),
+    )
+}
+
 /// 결과 열마다 출처의 이름. 서버는 결과에 출처를 싣지 않으므로, 실행한 글을 주고 첫 결과의 열이 어디서 오는지 묻는다(실행하지는
 /// 않는다).
 ///
 /// 서버가 글을 풀지 못하면(임시 테이블, 다른 DB에서 실행한 글) 출처가 없는 것으로 둔다. 잠금에 걸렸을 때만 에러다.
+///
+/// 출처에는 DB도 넣는다. 결과를 받은 뒤 에디터가 `USE`로 DB를 바꿨을 수 있다.
 pub(crate) async fn column_origins(
     conn: &mut SqlServerConnection,
     columns: &[ColumnInfo],
@@ -559,17 +619,7 @@ pub(crate) async fn column_origins(
     let Some((statement, _)) = columns.iter().find_map(described) else {
         return Ok(unknown);
     };
-    // 1은 뷰 아래 테이블의 열까지 달라는 뜻이다. 결과에 없는 키 열이 숨긴 열로 따라온다.
-    let sql = format!(
-        "SELECT error_number, error_message, \
-                CASE WHEN source_database = DB_NAME() THEN source_schema END, \
-                source_table, source_column \
-         FROM sys.dm_exec_describe_first_result_set({}, NULL, 1) \
-         WHERE DB_ID({}) = DB_ID() AND COALESCE(is_hidden, 0) = 0 ORDER BY column_ordinal",
-        name_literal(&statement.sql),
-        name_literal(&statement.database),
-    );
-    let rows = text_rows(conn, &sql).await?;
+    let rows = text_rows(conn, &origins_sql(&statement)).await?;
     for row in &rows {
         let code = cell(row, 0).and_then(|code| code.parse::<i32>().ok());
         if code == Some(LOCK_TIMEOUT) {
@@ -586,7 +636,10 @@ pub(crate) async fn column_origins(
     if rows.len() != columns.len() {
         return Ok(unknown);
     }
-    let name = |row: &TextRow| Some(OriginName::new(cell(row, 2)?, cell(row, 3)?, cell(row, 4)?));
+    let name = |row: &TextRow| {
+        let origin = OriginName::new(cell(row, 3)?, cell(row, 4)?, cell(row, 5)?);
+        Some(origin.in_database(cell(row, 2)?))
+    };
     Ok(columns
         .iter()
         .map(|column| rows.get(described(column)?.1).and_then(name))
@@ -595,7 +648,7 @@ pub(crate) async fn column_origins(
 
 #[cfg(test)]
 mod tests {
-    use super::{TextRow, name_literal, type_text};
+    use super::{TextRow, text_literal, type_text};
 
     fn type_of(name: &str, length: i64, precision: i64, scale: i64) -> String {
         let row: TextRow = [
@@ -634,10 +687,14 @@ mod tests {
             .map(|cell| Some(cell.into()))
             .into();
         assert_eq!(type_text(&alias, 0), "[my app].Code");
+        assert_eq!(type_text(&vec![None; 6], 0), "(볼 권한이 없는 타입)");
     }
 
     #[test]
-    fn name_literal_doubles_quotes() {
-        assert_eq!(name_literal("a'b]c"), "N'a''b]c'");
+    fn literals_survive_the_server() {
+        assert_eq!(text_literal("a'b]c\\"), "N'a''b]c\\'");
+        // 서버가 `\`와 줄바꿈 한 쌍을 지운다.
+        assert_eq!(text_literal("a\\\nb"), "N'a\\\\\n\nb'");
+        assert_eq!(text_literal("a\\\r\nb"), "N'a\\\\\r\n\r\nb'");
     }
 }
