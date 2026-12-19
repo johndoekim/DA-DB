@@ -570,11 +570,12 @@ fn origins_sql(statement: &DescribedStatement) -> String {
         source_relation(&statement.sql, SqlDialect::SqlServer).map_or_else(String::new, |name| {
             let name = text_literal(name);
             format!(
-                "AND (PARSENAME({name}, 1) <> r.source_table OR OBJECT_ID({name}) = \
-                      OBJECT_ID(QUOTENAME(r.source_schema) + N'.' + QUOTENAME(r.source_table))) "
+                "AND (PARSENAME({name}, 1) <> n.[table] OR OBJECT_ID({name}) = \
+                      OBJECT_ID(QUOTENAME(n.[schema]) + N'.' + QUOTENAME(n.[table]))) "
             )
         });
     // 1은 뷰 아래 테이블의 열까지 달라는 뜻이다. 결과에 없는 키 열이 숨긴 열로 따라온다.
+    // 이 함수가 주는 이름은 서버의 정렬 규칙을 따른다. DB의 규칙이 다르면 `sys.objects`의 이름과 바로 견줄 수 없다.
     format!(
         "SELECT r.error_number, r.error_message, DB_NAME(), \
                 CASE WHEN r.source_server IS NULL AND r.source_database = DB_NAME() {written}\
@@ -584,14 +585,16 @@ fn origins_sql(statement: &DescribedStatement) -> String {
                          CROSS JOIN (SELECT 0) missing (is_masked) \
                          CROSS APPLY (SELECT is_masked AS masked FROM sys.columns y \
                                       WHERE y.object_id = c.object_id AND y.column_id = c.column_id) x \
-                         WHERE s.name = r.source_schema AND o.name = r.source_table \
-                           AND c.name = r.source_column AND x.masked = 1 \
+                         WHERE s.name = n.[schema] AND o.name = n.[table] \
+                           AND c.name = n.[column] AND x.masked = 1 \
                            AND COALESCE(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'UNMASK'), 0) = 0 \
                            AND COALESCE(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(o.name), \
                                         'OBJECT', 'UNMASK', QUOTENAME(c.name), 'COLUMN'), 0) = 0) \
-                     THEN r.source_schema END, \
-                r.source_table, r.source_column \
+                     THEN n.[schema] END, \
+                n.[table], n.[column] \
          FROM sys.dm_exec_describe_first_result_set({}, NULL, 1) r \
+         CROSS APPLY (SELECT r.source_schema COLLATE CATALOG_DEFAULT, r.source_table COLLATE CATALOG_DEFAULT, \
+                             r.source_column COLLATE CATALOG_DEFAULT) n ([schema], [table], [column]) \
          WHERE DB_ID({}) = DB_ID() AND COALESCE(r.is_hidden, 0) = 0 ORDER BY r.column_ordinal",
         text_literal(&statement.sql),
         text_literal(&statement.database),

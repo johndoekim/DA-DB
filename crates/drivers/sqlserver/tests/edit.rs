@@ -165,7 +165,11 @@ async fn results_are_edited_on_other_versions() {
 async fn checks(tag: &str) {
     let running = start(tag).await;
     let mut master = connect(&running.config().await).await;
-    for sql in ["CREATE DATABASE edit", "CREATE DATABASE other"] {
+    // 서버와 정렬 규칙이 다른 DB에서 본다. 서버의 시스템 함수가 주는 이름과 DB의 이름을 바로 견주면 에러가 난다.
+    for sql in [
+        "CREATE DATABASE edit COLLATE Latin1_General_100_CI_AS",
+        "CREATE DATABASE other",
+    ] {
         command(master.as_mut(), sql).await;
     }
     let mut both = connections(&running, ("sa", common::PASSWORD)).await;
