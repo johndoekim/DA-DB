@@ -46,7 +46,9 @@ param(
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
   [string]$Expand = '',
   # 설정 폴더에 회마다 미리 넣을 파일이 든 폴더(예: scripts/fixtures/tabs10_seed, 되살릴 탭 10개). 비우면 넣지 않는다.
-  [string]$Seed = ''
+  [string]$Seed = '',
+  # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
+  [string]$Summary = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -56,9 +58,6 @@ if (-not (Test-Path $exePath)) { throw "실행 파일이 없다: $exePath (먼�
 $seedPath = if ($Seed) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Seed) } else { '' }
 if ($seedPath -and -not (Test-Path -LiteralPath $seedPath -PathType Container)) { throw "-Seed 폴더가 없다: $seedPath" }
 
-# 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
-$configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
-New-Item -ItemType Directory $configDir | Out-Null
 $fixture = Join-Path $PSScriptRoot 'fixtures/measure_connections.toml'
 $targets = @($Connect -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($target in $targets) {
@@ -162,9 +161,13 @@ function Get-Median($values) {
   return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
+# 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
+# 인자를 다 본 뒤에 만든다. 인자 오류로 멈출 때 폴더가 남지 않는다.
+$configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
 $condition = if ($Connect) { "연결함(대상 $($targets.Count)개: $Connect, TLS 모드 $Tls)" } else { '연결 안 함' }
 "조건: $condition" | Out-Host
 try {
+  New-Item -ItemType Directory $configDir | Out-Null
   $all = for ($i = 1; $i -le $Runs; $i++) {
     $r = Measure-Once
     $mark = if ($Connect) { if ($r.Valid) { ', 연결 확인' } else { ", 무효(앱 연결 수 $($r.Connections))" } } else { '' }
@@ -188,4 +191,10 @@ $privateMedian = Get-Median $results.PrivateBytes
 "  Working Set:    $(Format-MB (Get-Median $results.WorkingSet))"
 "  GPU 전용 메모리: $(Format-MB (Get-Median $results.GpuDedicated))"
 "  GPU 공유 메모리: $(Format-MB (Get-Median $results.GpuShared))"
-"판정(목표 150 MB 미만, Private Bytes 중앙값 기준): " + $(if ($privateMedian -lt 150MB) { '통과' } else { '초과' })
+$verdict = if ($privateMedian -lt 150MB) { '통과' } else { '초과' }
+"판정(목표 150 MB 미만, Private Bytes 중앙값 기준): $verdict"
+if ($Summary) {
+  $values = @($results | ForEach-Object { [math]::Round($_.PrivateBytes / 1MB, 2) })
+  @{ verdict = $verdict; runs = $Runs; valid = $results.Count; series = @(@{ name = '대기 메모리'; unit = 'MB'; judge = $true; values = $values }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+}

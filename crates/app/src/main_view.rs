@@ -3800,17 +3800,16 @@ fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
         .collect()
 }
 
-/// 이번 프레임을 그린 직후 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을
-/// 끝낸다. 아직이면 다음 프레임으로 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
+/// 친 글자가 에디터에 들어가는 상태인지: 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있다.
+fn takes_typing(workspace: &SqlWorkspace, window: &Window, cx: &App) -> bool {
+    workspace.is_settled() && workspace.active_editor().read(cx).is_focused(window, cx)
+}
+
+/// 이번 프레임을 그린 직후 입력할 수 있으면([`takes_typing`]) 준비 시각을 쓰고 앱을 끝낸다. 아직이면 다음 프레임으로
+/// 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
 fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path: PathBuf) {
     window.on_next_frame(move |window, cx| {
-        let workspace_ready = workspace.read(cx);
-        if workspace_ready.is_settled()
-            && workspace_ready
-                .active_editor()
-                .read(cx)
-                .is_focused(window, cx)
-        {
+        if takes_typing(workspace.read(cx), window, cx) {
             // 쓰기에 실패해도 끝낸다. 스크립트가 결과 파일이 없는 것으로 실패를 알아챈다.
             let _ = record_ready(&path, SystemTime::now());
             cx.quit();

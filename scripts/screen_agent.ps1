@@ -21,11 +21,12 @@ child_session.ps1 -Setup이 이 파일을 %LOCALAPPDATA%\DA-DB\child-session\에
 - queue\<id>.job: { "script": "<.ps1 절대 경로>", "argsBase64": [...], "cwd": "<폴더>", "timeoutSeconds": 10~7200,
   "senderPid": <보낸 pid>, "senderStartTicks": <보낸 프로세스 시작 시각> }
   이름이 가장 앞선 것부터 하나씩 .running으로 이름을 바꿔 가져오고, 읽은 즉시 지운다(인자에 테스트 비밀번호가 들어갈 수 있다).
-- 보낸 쪽(run_in_child.ps1)이 이미 없으면 실행하지 않고 버린다. 실행 중에 사라지면 프로세스 트리를 끝낸다.
+- 보낸 쪽(run_in_child.ps1)이 이미 없으면 실행하지 않고 버린다. 실행 중에 사라지면 작업을 끝낸다.
 - cwd에서 pwsh -NoProfile -NonInteractive -File <script> <args...>로 실행한다. 표준 입력은 닫는다. 표준 출력과 표준 에러는
   줄마다 바로 queue\<id>.log에 쓴다(UTF-8).
 - 끝나면 queue\<id>.exit에 종료 코드를 쓴다. 124 제한 시간 초과, 125 작업 파일 오류, 130 취소(queue\<id>.cancel), 1 도우미 오류.
-  시간 초과와 취소는 프로세스 트리를 끝낸다.
+- 작업이 어떻게 끝나든 그 작업이 띄운 프로세스는 함께 끝난다(Job Object). 스크립트가 띄우고 잊은 앱이 자식 세션에 남으면
+  다음 측정에 섞인다.
 - 인자는 출력하거나 기록하지 않는다.
 #>
 $ErrorActionPreference = 'Stop'
@@ -62,12 +63,41 @@ public static bool DisplayOk() {
 '@
 
 # 작업 하나를 실행한다. 출력은 줄마다 로그 파일에 바로 쓴다. 기다리는 동안 하트비트를 써야 하므로 끝나기를 막고 기다리지 않는다.
+# 작업의 프로세스들은 Job Object 하나에 든다. 프로세스 트리를 훑어 끝내면 부모가 먼저 끝난 자손을 놓친다.
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 public sealed class DadbJob : IDisposable {
+    [StructLayout(LayoutKind.Sequential)] struct BasicLimits {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct ExtendedLimits {
+        public BasicLimits Basic; public ulong Io0, Io1, Io2, Io3, Io4, Io5;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr security, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, int length);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    // 마지막 핸들이 닫히면(도우미가 죽어도) 안의 프로세스를 끝내는 Job Object(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+    static IntPtr NewJob() {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception();
+        var limits = new ExtendedLimits();
+        limits.Basic.LimitFlags = 0x2000;
+        if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits))) {
+            var error = new Win32Exception(); CloseHandle(job); throw error;
+        }
+        return job;
+    }
+    readonly IntPtr job = NewJob();
     readonly Process process;
     readonly StreamWriter log;
     readonly object gate = new object();
@@ -89,6 +119,10 @@ public sealed class DadbJob : IDisposable {
         process.OutputDataReceived += (s, e) => { if (e.Data != null) WriteLine(e.Data); };
         process.ErrorDataReceived += (s, e) => { if (e.Data != null) WriteLine(e.Data); };
         process.Start();
+        // pwsh가 뜨는 동안(수백 ms) 넣으므로 스크립트가 띄우는 프로세스는 모두 이 Job Object 안에서 태어난다.
+        if (!AssignProcessToJobObject(job, process.Handle)) {
+            var error = new Win32Exception(); process.Kill(); throw error;
+        }
         process.StandardInput.Close();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
@@ -96,12 +130,14 @@ public sealed class DadbJob : IDisposable {
     bool closed;
     public void WriteLine(string line) { lock (gate) { if (!closed) log.WriteLine(line); } }
     public bool HasExited { get { return process.HasExited; } }
-    // 남은 출력을 받는다. 스크립트가 띄운 프로세스가 살아남아 출력 파이프를 잡고 있으면 끝나지 않으므로 10초까지만 기다린다.
-    void Drain() { System.Threading.Tasks.Task.Run(() => process.WaitForExit()).Wait(10000); }
-    public int Finish() { Drain(); return process.ExitCode; }
-    // 이미 끝났거나 일부 자손을 끝내지 못해도(AggregateException) 결과 쓰기는 이어간다.
-    public void KillTree() { try { process.Kill(true); } catch (Exception) { } Drain(); }
-    public void Dispose() { lock (gate) { closed = true; log.Dispose(); } process.Dispose(); }
+    // 남은 프로세스를 모두 끝내고 남은 출력을 받는다. 출력 파이프를 잡은 프로세스가 없으니 바로 끝난다. 10초는 만약을 위한 것이다.
+    public void KillAll() {
+        TerminateJobObject(job, 1);
+        System.Threading.Tasks.Task.Run(() => process.WaitForExit()).Wait(10000);
+    }
+    // 스크립트가 끝난 뒤에 부른다.
+    public int Finish() { KillAll(); return process.ExitCode; }
+    public void Dispose() { lock (gate) { closed = true; log.Dispose(); } process.Dispose(); CloseHandle(job); }
 }
 '@
 
@@ -204,14 +240,14 @@ function Invoke-Job([string]$id, $job) {
   try {
     while (-not $run.HasExited) {
       if (Test-Path $cancelPath) {
-        $run.KillTree(); $run.WriteLine('[도우미] 취소했다'); $code = 130; break
+        $run.KillAll(); $run.WriteLine('[도우미] 취소했다'); $code = 130; break
       }
       if ((Get-Date) -gt $deadline) {
-        $run.KillTree(); $run.WriteLine("[도우미] 제한 시간 $($job.timeout)초를 넘겨 끝냈다"); $code = 124; break
+        $run.KillAll(); $run.WriteLine("[도우미] 제한 시간 $($job.timeout)초를 넘겨 끝냈다"); $code = 124; break
       }
       if ((Get-Date) -ge $nextBeat) {
         try { Write-Heartbeat $id } catch { Write-AgentLog "하트비트 오류: $($_.Exception.Message)" }
-        if (-not (Test-Sender $job)) { $run.KillTree(); $senderGone = $true; break }
+        if (-not (Test-Sender $job)) { $run.KillAll(); $senderGone = $true; break }
         $nextBeat = (Get-Date).AddSeconds(2)
       }
       Start-Sleep -Milliseconds 200

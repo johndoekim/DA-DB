@@ -11,8 +11,12 @@
 판정(#17에서 정함): 유효한 회를 합쳐 놓친 화면 갱신이 S1 0.5% 이하, S2 0.1% 이하이면 통과.
 무효인 회는 다른 프로세스 CPU나 창 비활성 때문일 때만 다시 잰다(유효한 회가 -Runs개가 되거나 시도가 -Runs의 2배가
 될 때까지). 못 잰 프레임처럼 느린 회와 함께 오는 이유나 다시 재도 같은 이유(요청과 다른 조건)로 무효이면 더 재지 않고,
-PC가 잠겨도 멈춘다.
+PC가 잠겨도 멈춘다. 앱이 죽거나 시간을 넘긴 회도 무효로 남기고 멈추며, 그때까지 잰 값으로 종합을 낸다. 무효인 이유는 결과 파일의
+"# invalid" 줄에 적고, analyze_scroll.ps1이 그 파일을 뺀다.
 판정 측정에서는 측정하는 동안 다른 프로세스가 CPU를 150%(코어 1.5개) 넘게 쓴 회도 무효다.
+자식 세션(원격 세션)에서는 나빠졌는지 견주는 값만 내고 판정하지 않는다(#45). 원격 데스크톱이 화면 갱신을 약 32 Hz로 묶어, 59 Hz
+화면에서 정한 놓친 갱신의 목표와 뜻이 다르다. 화면을 받아 그리는 연결기가 CPU를 늘 150% 넘게 쓰므로 부하로 무효로 하지도 않는다.
+main과 번갈아 재는 것은 compare_perf.ps1이 한다. 그때는 -CompareOnly로 부르고, 원래 세션에서도 이렇게 잰다.
 S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
 다른 프로세스 부하로 무효로 하지 않는다.
 T2(#68)는 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 내린다. 큰 스키마를 펼친 채(-Expand) 재고,
@@ -47,8 +51,9 @@ param(
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 테스트 컨테이너만 쓴다.
   [Parameter(Mandatory)] [ValidatePattern('^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect,
   [string]$Password = '',
-  # 돌릴 시나리오(쉼표로 나눈 이름). S0·S1b·T2는 조사용이다.
-  [ValidatePattern('^(S0|S1|S1b|S2|S3|T2)(,(S0|S1|S1b|S2|S3|T2))*$')] [string]$Scenarios = 'S1,S2,S3',
+  # 돌릴 시나리오(쉼표로 나눈 이름). S0·S1b·T2는 조사용이다. 앱이 이름을 글자 그대로 견주므로 대소문자를 가린다. 같은 이름을
+  # 두 번 주면 프레임 번호가 이어져 뷰 기록이 어긋나므로 받지 않는다.
+  [ValidatePattern('^(?!.*\b(\w+)\b.*,\1\b)(S0|S1|S1b|S2|S3|T2)(,(S0|S1|S1b|S2|S3|T2))*$', Options = 'None')] [string]$Scenarios = 'S1,S2,S3',
   # 측정 프로세스의 우선순위.
   [ValidateSet('Normal', 'AboveNormal', 'High')] [string]$Priority = 'Normal',
   # 측정 프로세스의 코어 마스크(0x로 시작하는 16진수). 비우면 바꾸지 않는다.
@@ -60,7 +65,11 @@ param(
   # 연결한 뒤 스키마 트리에서 펼칠 스키마(DADB_PROBE_EXPAND, #24). 큰 스키마(scripts/prepare_big_schema.ps1)를 펼친 채 잴 때 쓴다.
   [string]$Expand = '',
   # 조사용: 적재 뒤 첫 셀을 고르고 값 패널을 연 채 잰다(DADB_SCROLL_PROBE_PANEL, #66). value는 `값` 탭, record는 `행` 탭.
-  [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = ''
+  [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = '',
+  # 판정하지 않고 견줄 값만 낸다. 원격 세션이면 주지 않아도 이렇게 잰다.
+  [switch]$CompareOnly,
+  # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
+  [string]$Summary = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -70,8 +79,20 @@ $Judged = @('S1', 'S2')
 $MissedLimit = @{ S1 = 0.005; S2 = 0.001 }
 # 판정 측정에서 이보다 다른 프로세스 CPU(코어 하나 = 100)가 크면 그 회는 무효다.
 $OtherCpuLimit = 150
+# 앱은 "loaded" 줄을 쓰고 2초 뒤 시나리오를 시작한다(scroll_probe.rs). 이 스크립트는 그 줄을 100 ms마다 보므로 그만큼 뺀다.
+# 첫 CPU 표본이 이보다 늦으면 시나리오와 겹친 것이라 믿지 않는다.
+$SettleMs = 1900
 # 프레임이 없거나 못 잰 프레임이 있으면 그 회를 무효로 하는 시나리오(S3는 참고라 보지 않는다).
 $Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
+if (-not (Test-Path $exePath)) {
+  throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe)"
+}
+
+Add-Type -Namespace Dadb -Name Metrics -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);'
+# 원격 세션인지(SM_REMOTESESSION). 자식 세션이면 참이다. 인자로 받으면 빠뜨렸을 때 조용히 잘못 판정한다.
+$Comparing = $CompareOnly -or [Dadb.Metrics]::GetSystemMetrics(0x1000) -ne 0
 $scenarioList = @($Scenarios -split ',')
 # 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
 # 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
@@ -81,11 +102,9 @@ $expectedThrottle = if ($NoThrottle) { 'off/off' } else { 'default/default' }
 $expectedSql = if ($Sql) { 'custom' } else { 'default' }
 $expectedPanel = if ($ValuePanel) { $ValuePanel } else { '-' }
 $requestedAffinity = if ($Affinity) { [Convert]::ToInt64($Affinity.Substring(2), 16) } else { $null }
-
-$repoRoot = Split-Path $PSScriptRoot -Parent
-$exePath = if ($PSBoundParameters.ContainsKey('Exe')) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe) } else { Join-Path $repoRoot $Exe }
-if (-not (Test-Path $exePath)) {
-  throw "실행 파일이 없다: $exePath (먼저 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe)"
+$expected = [pscustomobject]@{
+  Scenarios = $Scenarios; Throttle = $expectedThrottle; Sql = $expectedSql; Panel = $expectedPanel
+  Priority = $Priority; Affinity = $requestedAffinity; Tolerant = $Investigation -or $Comparing
 }
 
 function Get-Percentile([double[]]$sorted, [double]$p) {
@@ -96,8 +115,15 @@ function Get-Percentile([double[]]$sorted, [double]$p) {
 
 function Format-Ms($us) { if ($null -eq $us) { '-' } else { '{0:N2}' -f ($us / 1000) } }
 
-# 잠금 화면(LogonUI)이 떠 있으면 잠긴 것이다. 잠겨 있어도 앱은 창이 활성이라고 보고하므로 따로 본다.
-function Test-SessionLocked { [bool](Get-Process LogonUI -ErrorAction SilentlyContinue) }
+# 이 세션에 잠금 화면(LogonUI)이 떠 있으면 잠긴 것이다. 잠겨 있어도 앱은 창이 활성이라고 보고하므로 따로 본다.
+# 다른 세션의 잠금 화면은 보지 않는다. 자식 세션에서 잴 때 원래 세션을 잠가도 측정은 그대로 돈다(#30).
+# -LogonUi는 시험에서 프로세스 목록을 넣으려고 둔다.
+function Test-SessionLocked(
+  [int]$SessionId = (Get-Process -Id $PID).SessionId,
+  [object[]]$LogonUi = @(Get-Process LogonUI -ErrorAction SilentlyContinue)
+) {
+  [bool]($LogonUi | Where-Object { $_.SessionId -eq $SessionId })
+}
 
 # 측정 창을 앞으로 가져온다. Windows는 뒤에서 띄운 프로세스가 창을 앞으로 가져오는 것을 막는다(전경 잠금).
 # 그래서 앱이 스스로 창을 활성화해도 비활성으로 남을 수 있다(#18). Alt 키를 한 번 보내면 풀린다(글자는 만들지 않는다).
@@ -148,26 +174,67 @@ function Get-RetryDecision([object[]]$reasons) {
   'retry'
 }
 
+# 한 회의 무효 이유. $run은 잰 것, $expected는 요청한 조건이다. $expected.Tolerant면 못 잰 프레임과 다른 프로세스 부하는 보지 않는다.
+function Get-InvalidReasons($run, $expected) {
+  if ($run.Failure) { return New-InvalidReason $run.Failure }
+  if (-not $run.Done) { New-InvalidReason 'done 줄 없음' }
+  if ($run.Fields['active'] -ne 'true') { New-InvalidReason '창 비활성' -Retry }
+  if ($run.Locked) { New-InvalidReason 'PC 잠김' }
+  # v2 파일(#17 이전 빌드)에는 scenarios·throttle·sql이, #66 이전 빌드의 파일에는 panel이 없다. 그때는 늘 기본값으로 쟀다.
+  $recorded = {
+    param($name, $default)
+    if ($run.Fields.ContainsKey($name)) { $run.Fields[$name] } else { $default }
+  }
+  $scenarios = & $recorded 'scenarios' 'S1,S2,S3'
+  if ($scenarios -cne $expected.Scenarios) { New-InvalidReason "시나리오가 요청과 다름(요청 $($expected.Scenarios), 기록 $scenarios)" }
+  # '-'는 앱이 전원 제한을 다시 읽지 못한 것이다. 끄라고 하지 않았으면 조건을 바꾼 것이 없으므로 받아들인다.
+  $throttle = & $recorded 'throttle' 'default/default'
+  if ($throttle -ne $expected.Throttle -and -not ($throttle -eq '-' -and $expected.Throttle -eq 'default/default')) {
+    New-InvalidReason "전원 제한이 요청과 다름(요청 $($expected.Throttle), 기록 $throttle)"
+  }
+  $sql = & $recorded 'sql' 'default'
+  if ($sql -ne $expected.Sql) { New-InvalidReason "측정 쿼리가 요청과 다름(요청 $($expected.Sql), 기록 $sql)" }
+  $panel = & $recorded 'panel' '-'
+  if ($panel -ne $expected.Panel) { New-InvalidReason "값 패널이 요청과 다름(요청 $($expected.Panel), 기록 $panel)" }
+  if ($run.Condition.Priority -ne $expected.Priority) {
+    New-InvalidReason "우선순위가 요청과 다름(요청 $($expected.Priority), 실제 $($run.Condition.Priority))"
+  }
+  if ($null -ne $expected.Affinity -and $run.Condition.Affinity -ne $expected.Affinity) {
+    New-InvalidReason ('코어 마스크가 요청과 다름(요청 0x{0:X}, 실제 0x{1:X})' -f $expected.Affinity, $run.Condition.Affinity)
+  }
+  foreach ($s in $run.Stats | Where-Object { $_.Scenario -in $Checked }) {
+    if ($s.Frames -eq 0) { New-InvalidReason "$($s.Scenario) 프레임 없음" }
+    if ($s.Unmeasured -gt 0 -and -not $expected.Tolerant) { New-InvalidReason "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
+  }
+  if (-not $expected.Tolerant -and $null -ne $run.SampledAfterMs -and $run.SampledAfterMs -ge $SettleMs) {
+    New-InvalidReason "다른 프로세스 CPU의 첫 표본이 늦음($($run.SampledAfterMs) ms)" -Retry
+  }
+  if (-not $expected.Tolerant -and $null -ne $run.OtherCpu -and $run.OtherCpu -gt $OtherCpuLimit) {
+    New-InvalidReason "다른 프로세스 CPU $($run.OtherCpu)%(${OtherCpuLimit}% 넘음)" -Retry
+  }
+}
+
 # 프로세스별 누적 CPU 시간(100ns 단위)과 그 시각. 서비스도 읽히도록 성능 카운터를 쓴다. Idle과 System은 뺀다.
+# 끝난 프로세스의 pid를 다른 프로세스가 다시 쓸 수 있으므로 pid와 시작 시각(ElapsedTime의 원시 값)으로 가린다.
 function Get-ProcessCpuSnapshot {
   $cpu = @{}
   $stamp = $null
-  foreach ($row in Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property Name, IDProcess, PercentProcessorTime, Timestamp_Sys100NS) {
+  foreach ($row in Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property Name, IDProcess, ElapsedTime, PercentProcessorTime, Timestamp_Sys100NS) {
     $stamp = [double]$row.Timestamp_Sys100NS
     if ($row.Name -in '_Total', 'Idle', 'System') { continue }
-    $cpu[[int]$row.IDProcess] = [double]$row.PercentProcessorTime
+    $cpu["$($row.IDProcess)/$($row.ElapsedTime)"] = [pscustomobject]@{ Id = [int]$row.IDProcess; Time = [double]$row.PercentProcessorTime }
   }
   [pscustomobject]@{ Cpu = $cpu; Stamp = $stamp }
 }
 
 # 두 표본 사이에 다른 프로세스가 쓴 CPU 평균(코어 하나 = 100). $exclude의 프로세스(측정 앱, 이 스크립트)는 뺀다.
-# 사이에 새로 뜬 프로세스는 다 넣고, 사이에 끝난 프로세스는 빠진다.
+# 사이에 새로 뜬 프로세스는 다 넣고, 사이에 끝난 프로세스는 빠진다(끝난 뒤에는 쓴 시간을 읽을 수 없다).
 function Get-OtherCpuPercent($start, $end, [int[]]$exclude) {
   if ($null -eq $start -or $null -eq $end -or $end.Stamp -le $start.Stamp) { return $null }
   $sum = 0.0
-  foreach ($id in $end.Cpu.Keys) {
-    if ($id -in $exclude) { continue }
-    $delta = $end.Cpu[$id] - $(if ($start.Cpu.ContainsKey($id)) { $start.Cpu[$id] } else { 0 })
+  foreach ($key in $end.Cpu.Keys) {
+    if ($end.Cpu[$key].Id -in $exclude) { continue }
+    $delta = $end.Cpu[$key].Time - $(if ($start.Cpu.ContainsKey($key)) { $start.Cpu[$key].Time } else { 0 })
     if ($delta -gt 0) { $sum += $delta }
   }
   [math]::Round($sum / ($end.Stamp - $start.Stamp) * 100)
@@ -201,14 +268,21 @@ function Measure-Once([int]$index) {
   $lockedAtStart = Test-SessionLocked
   $proc = [Diagnostics.Process]::Start($psi)
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  # 앱이 죽거나 시간을 넘기면 던지지 않고 이유를 남긴다. 던지면 앞에서 잰 회까지 판정을 잃는다.
+  $failure = $null
+  $condition = $null
+  $memory = $null
+  $cpuStart = $null
+  $sampledAfterMs = $null
+  $otherCpu = $null
+  $lockedAtEnd = $false
+  $lines = @()
   try {
     # 실행 조건은 띄운 직후 설정하고, 측정이 시작되기 직전("loaded")에 다시 읽는다.
     $proc.PriorityClass = [Diagnostics.ProcessPriorityClass]$Priority
     if ($null -ne $requestedAffinity) { $proc.ProcessorAffinity = [IntPtr]$requestedAffinity }
     $condition = Get-Condition $proc
     # 적재가 끝나 "loaded" 줄이 나오면 메모리를 읽는다(앱이 2초 기다린다).
-    $memory = $null
-    $cpuStart = $null
     $activated = $false
     $activateTries = 0
     while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
@@ -222,6 +296,7 @@ function Measure-Once([int]$index) {
       }
       if ((Test-Path $resultFile) -and (Get-Content $resultFile -TotalCount 1) -match '^loaded (\d+)') {
         $loadedMs = [long]$Matches[1]
+        $seenAt = [Diagnostics.Stopwatch]::StartNew()
         # 적재 뒤 시나리오가 시작되기 전(앱이 2초 기다린다)에 한 번 더 앞으로 가져온다.
         [void](Invoke-ActivateWindow $proc)
         $condition = Get-Condition $proc
@@ -234,6 +309,8 @@ function Measure-Once([int]$index) {
         }
         # 다른 프로세스 부하는 여기(시나리오 시작 약 2초 전)부터 앱이 끝날 때까지 본다.
         $cpuStart = Get-ProcessCpuSnapshot
+        $sampledAfterMs = $seenAt.ElapsedMilliseconds
+        if ($sampledAfterMs -ge $SettleMs) { $cpuStart = $null }
         break
       }
       Start-Sleep -Milliseconds 100
@@ -241,25 +318,39 @@ function Measure-Once([int]$index) {
     $remaining = [math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
     if (-not $proc.WaitForExit([int]$remaining)) {
       $proc.Kill()
-      throw "${index}회: ${TimeoutSeconds}초 안에 끝나지 않았다"
+      $proc.WaitForExit()
+      $failure = "${TimeoutSeconds}초 안에 끝나지 않았다"
     }
     $lockedAtEnd = Test-SessionLocked
-    $otherCpu = Get-OtherCpuPercent $cpuStart (Get-ProcessCpuSnapshot) @($proc.Id, $PID)
-    if (-not (Test-Path $resultFile)) { throw "${index}회: 결과 파일이 없다(종료 코드 $($proc.ExitCode))" }
-    $conditionLine = '# condition priority={0} affinity=0x{1:X}' -f $condition.Priority, $condition.Affinity
-    Add-Content -Path $resultFile -Value $conditionLine -Encoding utf8NoBOM
-    Add-Content -Path $resultFile -Value ('# background other_cpu_pct={0}' -f $(if ($null -ne $otherCpu) { $otherCpu } else { '-' })) -Encoding utf8NoBOM
-    $lines = Get-Content $resultFile
+    # 카운터를 읽지 못한 것은 앱의 실패가 아니다. 부하를 모르는 회가 된다.
+    $cpuEnd = try { Get-ProcessCpuSnapshot } catch { $null }
+    $otherCpu = Get-OtherCpuPercent $cpuStart $cpuEnd @($proc.Id, $PID)
+    if (-not $failure -and $proc.ExitCode -ne 0) { $failure = "앱이 실패했다(종료 코드 $($proc.ExitCode))" }
+    if (-not $failure -and -not (Test-Path $resultFile)) { $failure = '결과 파일이 없다' }
+  }
+  catch {
+    # 앱이 도중에 끝나면 우선순위 설정이나 메모리 읽기가 실패한다. 앱이 살아 있으면 이 스크립트의 잘못이므로 그대로 던진다.
+    $proc.Refresh()
+    if (-not $proc.HasExited) { throw }
+    $failure = "앱이 도중에 끝났다(종료 코드 $($proc.ExitCode))"
   }
   finally {
     if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
     Remove-Item -Recurse -Force $configDir -ErrorAction SilentlyContinue
+    $kept = $null
     if (Test-Path $resultFile) {
       # 결과 파일은 판정 근거라 지우지 않고 보관한다.
       $label = if ($Window) { $Window } else { 'default' }
       $kept = Join-Path $measureDir ("scroll-{0}-{1}-{2}.txt" -f $label, $stamp, $index)
       Move-Item $resultFile $kept -Force
     }
+  }
+  $conditionLine = if ($condition) { '# condition priority={0} affinity=0x{1:X}' -f $condition.Priority, $condition.Affinity } else { '# condition priority=- affinity=-' }
+  if ($kept) {
+    $dash = { param($value) if ($null -ne $value) { $value } else { '-' } }
+    $background = '# background other_cpu_pct={0} sampled_after_ms={1}' -f (& $dash $otherCpu), (& $dash $sampledAfterMs)
+    Add-Content -Path $kept -Value $conditionLine, $background -Encoding utf8NoBOM
+    $lines = @(Get-Content $kept)
   }
 
   $header = $lines | Where-Object { $_ -like '# frame-probe*' } | Select-Object -First 1
@@ -300,39 +391,21 @@ function Measure-Once([int]$index) {
       WorkSorted = $work
     }
   }
-  $done = $lines -contains 'done'
-  $active = $fields['active'] -eq 'true'
-  $invalidReasons = @()
-  if (-not $done) { $invalidReasons += New-InvalidReason 'done 줄 없음' }
-  if (-not $active) { $invalidReasons += New-InvalidReason '창 비활성' -Retry }
-  if ($lockedAtStart -or $lockedAtEnd) { $invalidReasons += New-InvalidReason 'PC 잠김' }
-  # v2 파일(#17 이전 빌드)에는 scenarios가 없고 늘 기본 시나리오를 돈다.
-  $recordedScenarios = if ($fields.ContainsKey('scenarios')) { $fields['scenarios'] } else { 'S1,S2,S3' }
-  if ($recordedScenarios -ne $Scenarios) { $invalidReasons += New-InvalidReason "시나리오가 요청과 다름(요청 $Scenarios, 기록 $recordedScenarios)" }
-  $recordedThrottle = if ($fields.ContainsKey('throttle')) { $fields['throttle'] } else { 'default/default' }
-  if ($recordedThrottle -ne $expectedThrottle) { $invalidReasons += New-InvalidReason "전원 제한이 요청과 다름(요청 $expectedThrottle, 기록 $recordedThrottle)" }
-  $recordedSql = if ($fields.ContainsKey('sql')) { $fields['sql'] } else { 'default' }
-  if ($recordedSql -ne $expectedSql) { $invalidReasons += New-InvalidReason "측정 쿼리가 요청과 다름(요청 $expectedSql, 기록 $recordedSql)" }
-  # #66 이전 빌드의 파일에는 panel이 없고 늘 패널 없이 잰다.
-  $recordedPanel = if ($fields.ContainsKey('panel')) { $fields['panel'] } else { '-' }
-  if ($recordedPanel -ne $expectedPanel) { $invalidReasons += New-InvalidReason "값 패널이 요청과 다름(요청 $expectedPanel, 기록 $recordedPanel)" }
-  if ($condition.Priority -ne $Priority) { $invalidReasons += New-InvalidReason "우선순위가 요청과 다름(요청 $Priority, 실제 $($condition.Priority))" }
-  if ($null -ne $requestedAffinity -and $condition.Affinity -ne $requestedAffinity) {
-    $invalidReasons += New-InvalidReason ("코어 마스크가 요청과 다름(요청 $Affinity, 실제 0x{0:X})" -f $condition.Affinity)
+  $locked = $lockedAtStart -or $lockedAtEnd
+  $run = [pscustomobject]@{
+    Failure = $failure; Done = $lines -contains 'done'; Fields = $fields; Locked = $locked
+    Condition = $condition; Stats = $stats; OtherCpu = $otherCpu; SampledAfterMs = $sampledAfterMs
   }
-  foreach ($s in $stats | Where-Object { $_.Scenario -in $Checked }) {
-    if ($s.Frames -eq 0) { $invalidReasons += New-InvalidReason "$($s.Scenario) 프레임 없음" }
-    if ($s.Unmeasured -gt 0 -and -not $Investigation) { $invalidReasons += New-InvalidReason "$($s.Scenario) 못 잰 프레임 $($s.Unmeasured)개" }
-  }
-  if (-not $Investigation -and $null -ne $otherCpu -and $otherCpu -gt $OtherCpuLimit) {
-    $invalidReasons += New-InvalidReason "다른 프로세스 CPU ${otherCpu}%(${OtherCpuLimit}% 넘음)" -Retry
+  $invalidReasons = @(Get-InvalidReasons $run $expected)
+  if ($kept -and $invalidReasons.Count) {
+    Add-Content -Path $kept -Value "# invalid $($invalidReasons.Text -join '; ')" -Encoding utf8NoBOM
   }
   [pscustomobject]@{
     Index = $index
     Fields = $fields
     Condition = $conditionLine
     OtherCpu = $otherCpu
-    Locked = $lockedAtStart -or $lockedAtEnd
+    Locked = $locked
     Memory = $memory
     Stats = $stats
     Valid = $invalidReasons.Count -eq 0
@@ -345,6 +418,10 @@ $measureDir = Join-Path $repoRoot 'target/measure'
 New-Item -ItemType Directory -Force $measureDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 "결과 파일: $measureDir/scroll-*-$stamp-*.txt" | Out-Host
+
+# 성능 카운터의 첫 조회는 3~4초 걸린다. 첫 회의 시나리오와 겹치지 않게 앱을 띄우기 전에 한 번 읽는다.
+[void](Get-ProcessCpuSnapshot)
+[void](Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $PID" -ErrorAction SilentlyContinue)
 
 # 무효인 회는 다시 잰다(Get-RetryDecision이 retry일 때만). 유효한 회가 $Runs개가 되거나 시도가 $Runs의 2배가 되면 멈추고,
 # PC가 잠기거나 다시 재면 안 되는 이유(stop)로 무효이면 바로 멈춘다.
@@ -381,6 +458,12 @@ for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $R
 $valid = @($results | Where-Object Valid)
 ''
 "종합 (유효 {0}/{1}회, 시도 {2}회)" -f $valid.Count, $Runs, $results.Count
+# 화면보다 큰 창은 Windows가 줄인다. 자식 세션은 기본 1920x1080이라 2560x1440 창이 들어가지 않는다(#45).
+$actualWindows = @($valid | ForEach-Object { $_.Fields['actual'] } | Select-Object -Unique)
+$requested = @($valid | ForEach-Object { $_.Fields['window'] } | Select-Object -Unique)
+if ($actualWindows | Where-Object { $_ -notin $requested }) {
+  "  창의 실제 크기: $($actualWindows -join ', ')(요청 $($requested -join ', ')). 화면이 더 커야 한다. 자식 세션이면 child_session.ps1 -Width 2560 -Height 1600으로 연결한다"
+}
 # 시나리오별 놓친 갱신 비율(유효한 회 합계). 판정은 이 값으로 한다.
 $missedRatio = @{}
 foreach ($scenario in $scenarioList) {
@@ -410,6 +493,9 @@ $verdict = if ($Investigation) {
   # S0·S1b·T2가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
   '판정 안 함(조사용 실행이다)'
 }
+elseif ($Comparing) {
+  '판정 안 함(견주는 값만 낸다. 자식 세션은 화면 갱신이 60 Hz가 아니다)'
+}
 elseif (@($Judged | Where-Object { $_ -notin $scenarioList }).Count -gt 0) {
   '판정 안 함(S1·S2를 모두 돌리지 않았다)'
 }
@@ -423,3 +509,12 @@ else {
   '초과'
 }
 "판정(유효한 회 합계 놓친 갱신 S1 0.5% 이하, S2 0.1% 이하): $verdict"
+if ($Summary) {
+  $series = foreach ($scenario in $scenarioList) {
+    $stats = @($valid | ForEach-Object { $_.Stats | Where-Object { $_.Scenario -eq $scenario -and $_.WorkSorted.Count } })
+    # 나빠졌는지는 판정 시나리오의 작업 중앙값으로만 본다. 16.7 ms를 넘은 비율은 같은 빌드에서도 회마다 몇 배씩 달라진다(#45).
+    @{ name = "$scenario 작업 중앙값"; unit = 'ms'; judge = $scenario -in $Judged; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
+    @{ name = "$scenario 16.7 ms 초과"; unit = '%'; judge = $false; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
+  }
+  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; windows = $actualWindows; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+}

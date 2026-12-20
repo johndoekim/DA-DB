@@ -24,7 +24,7 @@ Claude Code가 자동으로 읽는 진입점이다. 매 세션 필요한 규칙�
 | 10만 행 결과 스크롤 | 놓친 화면 갱신이 휠 스크롤 0.1%, 스크롤 막대 끌기 0.5% 이하 |
 | 쿼리 취소 | 누르는 즉시 UI에 반영 |
 
-성능에 영향을 줄 수 있는 변경(의존성 추가, 시작 시 초기화 로직 등)을 했다면 PR 설명에 측정값을 남긴다.
+성능에 영향을 줄 수 있는 변경(의존성 추가, 시작 시 초기화 로직 등)을 했다면 자식 세션에서 `main`과 번갈아 재고(`scripts/compare_perf.ps1`) PR 설명에 측정값을 남긴다. 스크롤의 목표는 Phase를 마칠 때와 GPUI 버전을 올릴 때 원래 세션에서 판정하고, 평소에는 `main`보다 나빠지지 않았는지 본다([성능 측정](mydocs/manual/perf_measurement.md) 1절).
 DBeaver와 비교한 수치는 [배경 조사](mydocs/tech/background_research.md#성능-목표-비교)에 있다.
 
 ## 4. 작업 절차 (Hyper-Waterfall)
@@ -88,13 +88,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 # CI(.github/workflows/ci.yml)가 push마다 Linux에서 위 셋을 돈다. Windows 전용 코드는 보지 않아 로컬 확인을 대신하지 않는다
 gh run list --branch <브랜치> --limit 3  # CI 결과
-pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app
+pwsh scripts/run_in_child.ps1 scripts/compare_perf.ps1 -Base <main의 exe> -Branch <브랜치의 exe> [-Metrics startup,memory,cancel,scroll] [-Connect <...> -Password <...> -Container <...>]  # main과 번갈아 재고 나빠졌는지 본다
+pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app. 아래 측정도 run_in_child.ps1로 자식 세션에서 돌린다
 pwsh scripts/measure_memory.ps1    # 대기 메모리(-Connect로 연결한 상태)
 cargo build --release -p dadb-app --features frame-probe --target-dir target/frame-probe
 pwsh scripts/measure_scroll.ps1 -Connect <사용자@호스트:포트/DB> -Password <테스트 비밀번호>  # 10만 행 스크롤(측정용 빌드)
 pwsh scripts/analyze_scroll.ps1 -Path <결과 파일>  # 튄 프레임 분류(CPU 비율, 페이지 폴트, 뷰)
 pwsh scripts/check_cancel.ps1 -Connect <...> -Password <...> -Container <컨테이너>  # 쿼리 취소
 pwsh scripts/check_ime.ps1 [-Connect <...> -Password <...> -Container <...>]  # 한글 입력 자동 확인(Windows). 연결하면 C9가 서버에서 실행한 SQL도 본다
+pwsh scripts/tests/test_measure.ps1; pwsh scripts/tests/test_child.ps1  # 측정·자식 세션 스크립트를 고친 뒤(앱 없이 돈다)
 pwsh scripts/child_session.ps1 -Setup  # (관리자, 한 번) UI 확인용 자식 세션 설치. -Remove로 되돌린다
 pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1 [인자...]  # UI 확인을 자식 세션에서 돌린다. 그동안 작업지시자는 PC를 쓴다
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 [-Invoke '<이름>|<이름>'] -Name <이름>  # 앱 화면을 찍는다(target/screen/). UI를 고친 뒤 확인

@@ -3,6 +3,7 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use std::task::Poll;
 use std::time::Duration;
 
 use dadb_core::{
@@ -226,17 +227,16 @@ async fn dropped_chunk_read_keeps_connection_usable(conn: &mut dyn Connection) {
         else {
             panic!("열 있는 결과여야 한다");
         };
-        // 서버가 보내기 시작할 시간을 준다. 그 뒤 짧은 제한으로 읽기를 패킷 중간에서 버린다.
+        // 서버가 보내기 시작할 시간을 준다. 그 뒤 읽기가 처음으로 데이터를 기다릴 때 버린다. 행이 소켓 버퍼보다 커서
+        // 그때는 패킷 중간이다. 제한 시간으로 버리면 빠른 연결에서는 버리기 전에 행을 다 받는다(#45).
         tokio::time::sleep(Duration::from_millis(300)).await;
-        for _ in 0..200 {
-            match tokio::time::timeout(Duration::from_micros(200), stream.next_chunk(one)).await {
-                Err(_) => {
-                    dropped = true;
-                    break;
-                }
-                Ok(Ok(Some(_))) => {}
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => panic!("{err:?}"),
+        while !dropped {
+            let mut read = std::pin::pin!(stream.next_chunk(one));
+            match std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await {
+                Poll::Pending => dropped = true,
+                Poll::Ready(Ok(Some(_))) => {}
+                Poll::Ready(Ok(None)) => break,
+                Poll::Ready(Err(err)) => panic!("{err:?}"),
             }
         }
     }

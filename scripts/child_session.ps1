@@ -11,8 +11,9 @@ UI 자동 확인을 돌릴 자식 세션(child session)을 설치하고 연결�
   -Setup    (관리자, 처음 한 번) 자식 세션을 켜고, 연결 창을 최소화해도 자식 세션 화면이 계속 그려지게 하고
             (HKCU\Software\Microsoft\Terminal Server Client의 RemoteDesktop_SuppressWhenMinimized = 2), 도우미를
             사용자 폴더(%LOCALAPPDATA%\DA-DB\child-session)에 복사해 작업 스케줄러(\DA-DB\screen-agent, 로그온 트리거)에
-            등록한다. 바꾸기 전 값은 setup.json에 적는다. 다시 돌리면 도우미 복사본과 작업만 새로 덮는다.
-  -Remove   (관리자) -Setup이 바꾼 것을 되돌린다. 자식 세션이 있으면 로그아웃한다.
+            등록한다. 바꾸기 전 값은 setup.json에 적는다. 다시 돌리면 도우미 복사본과 작업만 새로 덮는다. 설치되어 있는데
+            기록이 없으면 바꾸기 전 값을 알 수 없어 Windows 기본값이었다고 적는다.
+  -Remove   (관리자) -Setup이 바꾼 것을 되돌린다. 기록이 없으면 Windows 기본값으로 되돌린다. 자식 세션이 있으면 로그아웃한다.
   인자 없음  연결기를 따로 띄우고 바로 끝난다. 연결 창 안의 Windows 로그인 화면에서 로그인하면 창이 최소화되고 알림 영역
             아이콘이 남는다. 이미 연결되어 있으면 그대로 둔다.
   -Action   떠 있는 연결기에 알림 영역 메뉴와 같은 동작을 시킨다.
@@ -23,7 +24,8 @@ UI 자동 확인을 돌릴 자식 세션(child session)을 설치하고 연결�
 한 번 더 띄워 메모리를 약 1.5GB 더 쓴다(#43 1단계). 돌려받으려면 Logoff를 쓴다.
 연결 창은 숨길 때 최소화한다. 레지스트리 값 없이 최소화하거나, 창을 감추거나, 다른 창에 가려지면 원격 데스크톱이 자식 세션
 화면을 그리지 않는다. 화면 밖으로 옮기는 것은 한 번 멈춘 일이 있어 쓰지 않는다(#43 1단계).
-연결기는 상태(connecting, waitAgent, ready, restarting, disconnected)를 connector.state에 쓴다. run_in_child.ps1이 읽는다.
+연결기는 상태(connecting, loginExpired, waitAgent, ready, restarting, disconnected)를 connector.state에 쓴다. run_in_child.ps1이 읽는다.
+Windows는 로그인하지 않은 로그인 화면을 약 37초 뒤 닫는다. 그러면 연결 창에 안내를 보이고, 누르면 다시 연결한다(loginExpired, #45).
 연결 창은 주 모니터 가운데에 뜬다. 처음 로그인은 연결 창 안의 Windows 로그인 화면에서 하고, 다시 붙을 때는 Windows가 자격 증명
 창("Windows 보안")을 띄울 때가 있다. 그 창에 입력할 때까지 연결이 기다리고, 그동안 끝내기도 기다린다(#43 2단계).
 비밀번호는 받거나 저장하지 않는다. 외부에서 들어오는 원격 데스크톱(fDenyTSConnections)은 건드리지 않는다.
@@ -87,9 +89,23 @@ public static class DadbChildWts {
         if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 5, out buf, out bytes)) return "";
         string name = Marshal.PtrToStringUni(buf); WTSFreeMemory(buf); return name ?? "";
     }
+    // WTSINFOEXW(25): 앞의 네 정수가 단계, 세션 번호, 상태, 잠김(0 = 잠김, 1 = 풀림)이다. 안쪽 구조가 8바이트로 맞춰져 8부터 시작한다.
+    // 읽지 못하면 잠기지 않은 것으로 본다.
+    public static bool Locked(int sessionId) {
+        IntPtr buf; int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 25, out buf, out bytes)) return false;
+        bool locked = bytes >= 20 && Marshal.ReadInt32(buf, 0) == 1 && Marshal.ReadInt32(buf, 16) == 0;
+        WTSFreeMemory(buf); return locked;
+    }
     public static void Logoff(int sessionId, bool wait) { if (!WTSLogoffSession(IntPtr.Zero, sessionId, wait)) throw new Win32Exception(); }
 }
 '@
+}
+
+# 자식 세션을 쓸 수 있는지. 다시 붙은 세션은 사용자가 있어도 잠겨 있을 수 있다. 그대로 쓰면 화면이 필요한 작업이 모두 실패한다(#45).
+function Get-SignInState([int]$connected, [int]$childId, [int]$sessionState, [string]$user, [bool]$locked) {
+  if ($connected -ne 1 -or $childId -le 0 -or $sessionState -ne 0 -or -not $user) { return 'waiting' }
+  $locked ? 'locked' : 'signedIn'
 }
 
 function Assert-Admin {
@@ -125,16 +141,41 @@ function Test-ConnectorRunning {
   return $false
 }
 
+# 되돌릴 값의 기록(setup.json). $installed는 이 스크립트가 이미 설치한 흔적(작업 스케줄러)이 있는지다. 그때 지금 값은 우리가 바꾼
+# 값이라, 그대로 적으면 -Remove가 아무것도 되돌리지 않는다. Windows 기본값이었다고 본다.
+function New-SetupRecord([bool]$installed, [bool]$enabled, [bool]$denyExisted, $suppress) {
+  [ordered]@{
+    childSessionsWereEnabled    = $enabled -and -not $installed
+    denyChildConnectionsExisted = $denyExisted -and -not $installed
+    suppressWhenMinimizedBefore = if ($installed) { $null } else { $suppress }
+  }
+}
+
+# -Remove가 되돌릴 일. 설치한 흔적($installed, 작업 스케줄러)은 있는데 기록이 없으면 Windows 기본값(자식 세션 끔, 두 레지스트리 값
+# 없음)으로 되돌린다. 둘 다 없으면 설치하지 않은 것이라 $null이다. 그때의 값은 사용자가 정한 것이다.
+function Get-RestorePlan($record, [bool]$installed) {
+  if (-not $record -and -not $installed) { return $null }
+  [ordered]@{
+    disableChildSessions = -not ($record -and $record.childSessionsWereEnabled)
+    removeDenyValue      = -not ($record -and $record.denyChildConnectionsExisted)
+    suppress             = if ($record) { $record.suppressWhenMinimizedBefore } else { $null }
+  }
+}
+
+# 자식 세션을 로그아웃한다. 로그인하지 않고 닫힌 세션은 번호만 남아 로그아웃이 실패한다. 그때는 까닭을 돌려준다.
+function Stop-ChildSession([int]$childId) {
+  try { [DadbChildWts]::Logoff($childId, $true) } catch { "자식 세션 $childId 을(를) 로그아웃하지 못했다: $($_.Exception.InnerException.Message ?? $_.Exception.Message)" }
+}
+
 function Invoke-Setup {
   Assert-Admin
   New-Item -ItemType Directory -Force $QueueDir | Out-Null
   if (-not (Test-Path $SetupFile)) {
     $ts = Get-ItemProperty $TsKey
     $client = Get-ItemProperty $ClientKey -ErrorAction SilentlyContinue
-    [ordered]@{
-      childSessionsWereEnabled    = [DadbChildWts]::Enabled()
-      denyChildConnectionsExisted = $null -ne $ts.PSObject.Properties['fDenyChildConnections']
-      suppressWhenMinimizedBefore = if ($client) { $client.RemoteDesktop_SuppressWhenMinimized } else { $null }
+    $installed = [bool](Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)
+    $before = New-SetupRecord $installed ([DadbChildWts]::Enabled()) ($null -ne $ts.PSObject.Properties['fDenyChildConnections']) $client.RemoteDesktop_SuppressWhenMinimized
+    $before + [ordered]@{
       pwsh                        = (Get-Process -Id $PID).Path
       setupAt                     = (Get-Date).ToUniversalTime().ToString('o')
     } | ConvertTo-Json | Set-Content $SetupFile -Encoding utf8
@@ -167,30 +208,31 @@ function Invoke-Remove {
   }
   $childId = [DadbChildWts]::ChildId()
   if ($childId -gt 0) {
-    [DadbChildWts]::Logoff($childId, $true)
-    Write-Host "자식 세션 $childId 로그아웃"
+    $failure = Stop-ChildSession $childId
+    Write-Host ($failure ? $failure : "자식 세션 $childId 로그아웃")
   }
-  if (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue) {
+  $installed = [bool](Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)
+  if ($installed) {
     Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
     Write-Host "작업 스케줄러: $TaskPath$TaskName 지움"
   }
+  # 비지 않은 폴더는 Windows가 지우지 않는다.
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $scheduler.GetFolder('\').DeleteFolder($TaskPath.Trim('\'), 0)
+  }
+  catch { }
   $setupRecord = Read-Json $SetupFile
-  if ($setupRecord) {
-    if (-not $setupRecord.childSessionsWereEnabled) { [DadbChildWts]::Enable($false); Write-Host '자식 세션: 끔' }
-    if (-not $setupRecord.denyChildConnectionsExisted) {
-      Remove-ItemProperty $TsKey -Name fDenyChildConnections -ErrorAction SilentlyContinue
-    }
-    if ($null -eq $setupRecord.suppressWhenMinimizedBefore) {
-      Remove-ItemProperty $ClientKey -Name RemoteDesktop_SuppressWhenMinimized -ErrorAction SilentlyContinue
-    }
-    else {
-      New-ItemProperty $ClientKey -Name RemoteDesktop_SuppressWhenMinimized -PropertyType DWord -Value ([int]$setupRecord.suppressWhenMinimizedBefore) -Force | Out-Null
-    }
-    Write-Host '레지스트리: 설치 전 값으로 되돌림'
+  $plan = Get-RestorePlan $setupRecord $installed
+  if ($plan) {
+    if ($plan.disableChildSessions) { [DadbChildWts]::Enable($false); Write-Host '자식 세션: 끔' }
+    if ($plan.removeDenyValue) { Remove-ItemProperty $TsKey -Name fDenyChildConnections -ErrorAction SilentlyContinue }
+    if ($null -eq $plan.suppress) { Remove-ItemProperty $ClientKey -Name RemoteDesktop_SuppressWhenMinimized -ErrorAction SilentlyContinue }
+    else { New-ItemProperty $ClientKey -Name RemoteDesktop_SuppressWhenMinimized -PropertyType DWord -Value ([int]$plan.suppress) -Force | Out-Null }
+    Write-Host $(if ($setupRecord) { '레지스트리: 설치 전 값으로 되돌림' } else { '설치 기록(setup.json)이 없어 Windows 기본값으로 되돌렸다' })
   }
-  else {
-    Write-Host '설치 기록(setup.json)이 없어 자식 세션 설정과 레지스트리는 그대로 둔다'
-  }
+  else { Write-Host '설치되어 있지 않다. 자식 세션과 레지스트리 설정은 그대로 둔다' }
   if (Test-Path $Root) { Remove-Item $Root -Recurse -Force; Write-Host "도우미 폴더: $Root 지움" }
 }
 
@@ -213,7 +255,11 @@ function Send-Action([string]$name) {
     # 끝내기로 연결만 끊은 뒤에도 메모리를 돌려받을 수 있게, 로그아웃은 연결기 없이도 한다.
     if ($name -eq 'Logoff') {
       $childId = [DadbChildWts]::ChildId()
-      if ($childId -gt 0) { [DadbChildWts]::Logoff($childId, $true); Write-Host "자식 세션 $childId 을(를) 로그아웃했다"; exit 0 }
+      if ($childId -gt 0) {
+        $failure = Stop-ChildSession $childId
+        Write-Host ($failure ? $failure : "자식 세션 $childId 을(를) 로그아웃했다")
+        exit ($failure ? 1 : 0)
+      }
       Write-Host '자식 세션이 없다'
       exit 0
     }
@@ -239,6 +285,8 @@ function Start-ConnectorLoop {
   $mutex = [Threading.Mutex]::new($true, $MutexName, [ref]$created)
   if (-not $created) { exit 0 }
   New-Item -ItemType Directory -Force $Root | Out-Null
+  # 앞의 연결기가 치우지 못하고 끝났으면 옛 상태가 남는다. run_in_child.ps1이 지금 상태로 읽는다.
+  Remove-Item $ChildFile, $StateFile -ErrorAction SilentlyContinue
   # 숨은 프로세스라 실패가 화면에 보이지 않는다. 기록에 남기고 끝낸다.
   try { Invoke-ConnectorLoop }
   catch { Write-Log "연결기 오류: $($_.Exception.Message)"; exit 1 }
@@ -314,6 +362,13 @@ public static class DadbWindow {
   ([ComponentModel.ISupportInitialize]$ax).BeginInit()
   $ax.Dock = 'Fill'
   $form.Controls.Add($ax)
+  # 로그인하지 않은 채 연결이 닫혔을 때만 원격 화면 위에 보인다. 누르면 다시 연결한다.
+  $retry = [Windows.Forms.Button]::new()
+  $retry.Dock = 'Fill'
+  $retry.Visible = $false
+  $retry.Font = [Drawing.Font]::new($form.Font.FontFamily, 14)
+  $retry.Text = "로그인하지 않은 채 연결이 닫혔다.`n`n여기를 누르면 다시 연결한다.`n로그인 화면이 나오면 35초 안에 Windows 비밀번호로 로그인한다."
+  $form.Controls.Add($retry)
   ([ComponentModel.ISupportInitialize]$ax).EndInit()
   $form.Show()
   $ocx = $ax.Ocx
@@ -337,14 +392,23 @@ public static class DadbWindow {
   $notify.ContextMenuStrip = $menu
   $notify.Visible = $true
 
-  # phase: connecting → waitAgent → ready, 또는 restarting → connecting, disconnected. run_in_child.ps1이 읽도록 파일에도 쓴다.
-  $state = @{ phase = ''; childId = -1; until = $null; last = ''; closing = $false }
+  # phase: connecting → waitAgent → ready, 또는 connecting → loginExpired → connecting, connecting → locked → waitAgent,
+  # restarting → connecting, disconnected.
+  # run_in_child.ps1이 읽도록 파일에도 쓴다. attached는 이번 연결 시도가 시작됐는지다(연결 중 2, 연결됨 1).
+  $state = @{ phase = ''; childId = -1; until = $null; last = ''; closing = $false; attached = $false }
   $setPhase = { param($phase) $state.phase = $phase; Set-Content $StateFile $phase -Encoding utf8 }
   & $setPhase 'connecting'
   $hwnd = $form.Handle
 
   $balloon = { param($text) $notify.ShowBalloonTip(5000, 'DA-DB 자식 세션', $text, [Windows.Forms.ToolTipIcon]::Info) }
   $show = { [DadbWindow]::Restore($hwnd) }
+  $connect = {
+    $retry.Visible = $false
+    $state.attached = $false
+    & $setPhase 'connecting'
+    $ocx.Connect()
+  }
+  $retry.add_Click({ try { Write-Log '창을 눌러 다시 연결'; & $connect } catch { Write-Log "다시 연결 오류: $($_.Exception.Message)" } })
   $hide = { [DadbWindow]::Minimize($hwnd) }
   $finish = {
     param($reason)
@@ -363,7 +427,7 @@ public static class DadbWindow {
     # 로그인을 확인하기 전(로그인 화면, 끊긴 세션에 다시 붙는 중)에도 있는 자식 세션을 대상으로 한다.
     Logoff     = {
       $childId = [DadbChildWts]::ChildId()
-      if ($childId -gt 0) { Write-Log "로그아웃 $childId"; [DadbChildWts]::Logoff($childId, $true) }
+      if ($childId -gt 0) { Write-Log "로그아웃 $childId"; Stop-ChildSession $childId | ForEach-Object { Write-Log $_ } }
       & $finish '로그아웃'
     }
     Restart    = {
@@ -372,7 +436,10 @@ public static class DadbWindow {
       # 연결 중이면 먼저 끊는다. 끊긴 뒤(Connected = 0)에야 다시 연결한다.
       try { if ($ocx.Connected -ne 0) { $ocx.Disconnect() } } catch { Write-Log "끊기 오류: $($_.Exception.Message)" }
       $childId = [DadbChildWts]::ChildId()
-      if ($childId -gt 0) { Write-Log "다시 시작: 로그아웃 $childId"; [DadbChildWts]::Logoff($childId, $true) }
+      if ($childId -gt 0) {
+        Write-Log "다시 시작: 로그아웃 $childId"
+        Stop-ChildSession $childId | ForEach-Object { Write-Log $_ }
+      }
       & $show
     }
   }
@@ -406,18 +473,35 @@ public static class DadbWindow {
         $childId = [DadbChildWts]::ChildId()
         $sessionState = if ($childId -gt 0) { [DadbChildWts]::State($childId) } else { -1 }
         $user = if ($childId -gt 0) { [DadbChildWts]::User($childId) } else { '' }
-        $line = "phase=$($state.phase) connected=$connected child=$childId state=$sessionState user=$([bool]$user)"
+        $locked = $childId -gt 0 -and [DadbChildWts]::Locked($childId)
+        $line = "phase=$($state.phase) connected=$connected child=$childId state=$sessionState user=$([bool]$user) locked=$locked"
         if ($line -ne $state.last) { Write-Log $line; $state.last = $line }
 
         switch ($state.phase) {
           'restarting' {
-            if ($connected -eq 0) { Write-Log '다시 연결'; & $setPhase 'connecting'; $ocx.Connect() }
+            if ($connected -eq 0) { Write-Log '다시 연결'; & $connect }
             # 연결 중에 누른 다시 시작은 끊기가 듣지 않아 연결이 그대로 이어진다. 있던 자식 세션은 다시 시작할 때 로그아웃했으므로,
             # 이렇게 붙은 세션은 새로 로그인한 세션이다. 로그인 확인부터 이어간다.
             elseif ($connected -eq 1 -and $childId -gt 0) { Write-Log '다시 시작 중에 연결됨'; & $setPhase 'connecting' }
           }
-          'connecting' {
-            if ($connected -eq 1 -and $childId -gt 0 -and $sessionState -eq 0 -and $user) {
+          { $_ -in 'connecting', 'locked' } {
+            # 로그인 화면이 시간이 지나 닫혔거나, 자격 증명 창을 취소했거나, 연결하지 못했다.
+            if ($connected -ne 0) { $state.attached = $true }
+            elseif ($state.attached) {
+              Write-Log '로그인하지 않은 채 연결이 닫혔다'
+              & $setPhase 'loginExpired'
+              $retry.Visible = $true
+              $retry.BringToFront()
+              & $balloon '로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다'
+            }
+            $signIn = Get-SignInState $connected $childId $sessionState $user $locked
+            if ($signIn -eq 'locked' -and $state.phase -ne 'locked') {
+              Write-Log "자식 세션 $childId 이(가) 잠겨 있다"
+              & $setPhase 'locked'
+              & $show
+              & $balloon '자식 세션이 잠겨 있다. 연결 창에서 Windows 비밀번호로 푼다'
+            }
+            if ($signIn -eq 'signedIn') {
               $state.childId = $childId
               [ordered]@{
                 sessionId = $childId; parentSessionId = (Get-Process -Id $PID).SessionId; connectorPid = $PID

@@ -28,8 +28,9 @@ UI를 조작하는 확인 스크립트(check_ime.ps1 등)를 자식 세션 안�
    대상 스크립트는 -NonInteractive로 돈다. 입력을 물으면(빠진 필수 인자 등) 기다리지 않고 실패한다.
 
 이 스크립트가 중간에 끝나면 작업도 끝난다.
-- Ctrl+C: 시작하지 않은 작업은 지우고, 도는 작업은 도우미가 끝낸다. 종료 코드는 PowerShell이 정한다(0으로 나온다). 멈춘
-  스크립트의 finally에서는 exit가 듣지 않고, 프로세스를 강제로 끝내면 이 스크립트를 부른 대화형 셸까지 닫히기 때문이다.
+- Ctrl+C: 시작하지 않은 작업은 지우고, 도는 작업은 도우미가 끝낸다. 종료 코드는 130이다. 작업을 기다리는 동안 Ctrl+C를 신호가
+  아니라 글쇠로 받는다. 신호로 멈춘 스크립트의 finally에서는 exit가 듣지 않아 0으로 끝나기 때문이다. 그동안 친 다른 글쇠는 버린다.
+  입력이 콘솔이 아니면(파이프, CI) 글쇠를 읽을 수 없어 신호로 받고, 종료 코드는 PowerShell이 정한다.
 - 터미널을 닫거나 강제로 끝냄: 도우미가 보낸 쪽이 사라진 것을 보고 작업을 버리거나 끝낸다.
 작업 파일에는 인자가 들어가므로(테스트 컨테이너 비밀번호 등) 도우미가 읽는 즉시 지운다. 이 스크립트는 인자를 출력하지 않는다.
 
@@ -161,7 +162,16 @@ if (-not $agent) {
   Write-Host "[자식 세션] 연결을 기다린다. 주 모니터의 연결 창이나 Windows 보안 창이 뜨면 Windows 비밀번호로 로그인한다(최대 ${LoginWaitSeconds}초)."
   $deadline = (Get-Date).AddSeconds($LoginWaitSeconds)
   $startedAt = Get-Date
+  $told = ''
   while (-not ($agent = Get-LiveAgent)) {
+    $phase = if (Test-ConnectorRunning) { Get-ConnectorPhase } else { '' }
+    if ($phase -ne $told) {
+      switch ($phase) {
+        'loginExpired' { Write-Host '[자식 세션] 로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다' }
+        'locked' { Write-Host '[자식 세션] 자식 세션이 잠겨 있다. 연결 창에서 Windows 비밀번호로 푼다' }
+      }
+      $told = $phase
+    }
     if ((Get-Date) -gt $deadline) { Stop-Unavailable "${LoginWaitSeconds}초 안에 자식 세션의 도우미가 준비되지 않았다" }
     # 연결기가 시작에 실패해 끝났으면 기다려도 소용없다(뮤텍스는 연결기가 뜬 뒤 1~2초 안에 생긴다).
     if (((Get-Date) - $startedAt).TotalSeconds -gt 15 -and -not (Test-ConnectorRunning)) {
@@ -232,12 +242,25 @@ function Remove-OwnJob {
   else { Set-Content $cancelPath '' -Encoding utf8 -ErrorAction SilentlyContinue }
 }
 
+# Ctrl+C를 글쇠로 받는 콘솔인지. 입력이 콘솔이 아니면 설정할 때 예외가 난다.
+$keys = $false
+if (-not [Console]::IsInputRedirected) { try { [Console]::TreatControlCAsInput = $true; $keys = $true } catch { } }
+
+function Test-CancelKey {
+  while ([Console]::KeyAvailable) {
+    $key = [Console]::ReadKey($true)
+    if ($key.Key -eq 'C' -and $key.Modifiers -eq 'Control') { return $true }
+  }
+  $false
+}
+
 try {
   $lastBeat = Get-Date
   $lastTick = Get-Date
   $lostSince = $null
   $warnedDisplay = $false
   while ($true) {
+    if ($keys -and (Test-CancelKey)) { $code = 130; break }
     Read-NewLines
     if (Test-Path $exitPath) {
       Start-Sleep -Milliseconds 200
@@ -279,6 +302,7 @@ try {
   }
 }
 finally {
+  if ($keys) { [Console]::TreatControlCAsInput = $false }
   if ($reader) { $reader.Dispose() }
   if (-not $finished) {
     # Ctrl+C. 시작하지 않은 작업은 지우고, 도는 작업은 도우미에게 끝내게 한 뒤 결과 파일을 치운다.
