@@ -261,7 +261,7 @@ fn open_path(
     cx.update_window(handle, |_, window, cx| {
         let workspace = view.read(cx).workspace.clone();
         workspace.update(cx, |workspace, cx| {
-            workspace.open(path.to_owned(), window, cx)
+            workspace.open(path.to_owned(), window, cx);
         });
     })
     .unwrap();
