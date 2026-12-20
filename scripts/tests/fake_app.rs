@@ -53,7 +53,8 @@ fn scroll(path: &str, mode: &str) {
         ("v4", String::new())
     } else {
         let skim = env::var("DADB_SCROLL_PROBE_SKIM").unwrap_or_else(|_| "on".to_owned());
-        ("v5", format!(" skim={skim}"))
+        let mmcss = env::var("DADB_SCROLL_PROBE_MMCSS").unwrap_or_else(|_| "off".to_owned());
+        ("v5", format!(" skim={skim} mmcss={mmcss}"))
     };
     let mut text = format!(
         "# frame-probe {format} window=1280x800 actual={actual} physical={actual} scale=1 refresh_hz=59.0 \

@@ -24,7 +24,7 @@ use crate::connection_panel::ConnectionPanel;
 use crate::probe_file::create_new;
 use crate::query_state::QueryState;
 use crate::result_panel::{ResultPanel, ResultTableDelegate};
-use crate::thread_usage::{self, PowerThrottling, UsageSample};
+use crate::thread_usage::{self, MmcssGuard, PowerThrottling, UsageSample};
 use crate::value_panel::{PanelTab, ValuePanelState};
 
 /// 결과 파일 경로를 담는 환경변수 이름.
@@ -57,6 +57,11 @@ pub const SCROLL_PROBE_PANEL_ENV: &str = "DADB_SCROLL_PROBE_PANEL";
 /// 그리는 비용을 잰다.
 pub const SCROLL_PROBE_SKIM_ENV: &str = "DADB_SCROLL_PROBE_SKIM";
 
+/// UI 스레드를 멀티미디어 작업(MMCSS)에 넣고 재는 환경변수 이름(조사용, #30). 값이 `on`일 때만 넣는다.
+pub const SCROLL_PROBE_MMCSS_ENV: &str = "DADB_SCROLL_PROBE_MMCSS";
+
+/// UI 스레드를 넣을 멀티미디어 작업. Windows가 게임의 그리기 스레드에 쓰라고 둔 것이다.
+const MMCSS_TASK: &str = "Games";
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
 /// 트리 휠(`T2`)이 한 프레임에 내리는 행 수.
@@ -233,6 +238,54 @@ pub fn skim_request(value: Option<&OsStr>) -> SkimRequest {
     }
 }
 
+/// UI 스레드를 멀티미디어 작업에 넣을지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmcssRequest {
+    /// 앱 그대로.
+    Off,
+    /// 넣고 잰다.
+    On,
+}
+
+/// 멀티미디어 작업 요청. 값이 정확히 `on`일 때만 넣는다.
+pub fn mmcss_request(value: Option<&OsStr>) -> MmcssRequest {
+    if value == Some(OsStr::new("on")) {
+        MmcssRequest::On
+    } else {
+        MmcssRequest::Off
+    }
+}
+
+/// UI 스레드가 멀티미디어 작업에 들어 있는지.
+enum Mmcss {
+    NotAsked,
+    /// 측정이 끝날 때까지 들어 있는다.
+    Joined {
+        _guard: MmcssGuard,
+    },
+    Failed,
+}
+
+impl Mmcss {
+    /// UI 스레드에서 부른다.
+    fn start(request: MmcssRequest) -> Self {
+        match request {
+            MmcssRequest::Off => Self::NotAsked,
+            MmcssRequest::On => MmcssGuard::join(MMCSS_TASK)
+                .map_or(Self::Failed, |guard| Self::Joined { _guard: guard }),
+        }
+    }
+
+    /// 결과 파일 머리 줄의 `mmcss=` 값. 넣지 못했으면 `-`라 스크립트가 무효로 한다.
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::NotAsked => "off",
+            Self::Joined { .. } => "on",
+            Self::Failed => "-",
+        }
+    }
+}
+
 /// 값 패널을 열 탭. 값이 정확히 `value`나 `record`일 때만 연다.
 pub fn probe_panel(value: Option<&OsStr>) -> Option<PanelTab> {
     match value.and_then(OsStr::to_str) {
@@ -267,6 +320,8 @@ pub struct ScrollProbe {
     pub panel: Option<PanelTab>,
     /// 빨리 넘기는 동안 자리만 그릴지.
     pub skim: SkimRequest,
+    /// UI 스레드를 멀티미디어 작업에 넣을지.
+    pub mmcss: MmcssRequest,
 }
 
 /// 시나리오대로 다음 프레임에 맨 위에 둘 행을 정한다.
@@ -584,6 +639,7 @@ pub fn start(
         throttle,
         panel: probe.panel,
         skim: probe.skim,
+        mmcss: Mmcss::start(probe.mmcss),
         anchor_unix_ms: None,
         results,
         connections,
@@ -656,6 +712,8 @@ struct Runner {
     panel: Option<PanelTab>,
     /// 빨리 넘기는 동안 자리만 그릴지.
     skim: SkimRequest,
+    /// UI 스레드가 멀티미디어 작업에 들어 있는지.
+    mmcss: Mmcss,
     /// 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록과 맞출 때 쓴다.
     anchor_unix_ms: Option<u128>,
     results: Entity<ResultPanel>,
@@ -971,7 +1029,7 @@ impl Runner {
         let header = format!(
             "# frame-probe v5 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
              scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
-             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} skim={} \
+             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} skim={} mmcss={} \
              anchor_unix_ms={anchor_unix_ms} tree_rows={} tree_top={}",
             self.actual_window,
             self.active,
@@ -983,6 +1041,7 @@ impl Runner {
             self.sql,
             panel_label(self.panel),
             self.skim.label(),
+            self.mmcss.label(),
             self.connections.read(cx).probe_row_count(),
             self.connections.read(cx).probe_scroll_top()
         );
@@ -1009,10 +1068,11 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        FrameRecord, FrameUsage, REDRAW_FRAMES, Repaint, SCROLL_SQL, Scenario, ScrollPlan,
-        ScrollTarget, SkimRequest, ThrottlingRequest, UsageLog, ViewRecord, format_record,
-        format_views, panel_label, probe_panel, probe_sql, records_from_events, scenarios,
-        skim_request, throttling_request, views_of_frames, window_size,
+        FrameRecord, FrameUsage, MmcssRequest, REDRAW_FRAMES, Repaint, SCROLL_SQL, Scenario,
+        ScrollPlan, ScrollTarget, SkimRequest, ThrottlingRequest, UsageLog, ViewRecord,
+        format_record, format_views, mmcss_request, panel_label, probe_panel, probe_sql,
+        records_from_events, scenarios, skim_request, throttling_request, views_of_frames,
+        window_size,
     };
     use crate::thread_usage::UsageSample;
     use crate::value_panel::PanelTab;
@@ -1482,6 +1542,18 @@ mod tests {
             assert_eq!(
                 skim_request(value.map(OsStr::new)),
                 SkimRequest::Default,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mmcss_request_is_on_only_for_on() {
+        assert_eq!(mmcss_request(Some(OsStr::new("on"))), MmcssRequest::On);
+        for value in [None, Some(""), Some("ON"), Some("off")] {
+            assert_eq!(
+                mmcss_request(value.map(OsStr::new)),
+                MmcssRequest::Off,
                 "{value:?}"
             );
         }

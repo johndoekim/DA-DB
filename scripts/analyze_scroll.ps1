@@ -17,7 +17,7 @@ measure_scroll.ps1이 남긴 결과 파일(형식은 mydocs/manual/perf_measurem
 - E코어 비율(-PCores를 주었을 때, v4 파일): draw 직전 표본 때 UI 스레드가 P코어 밖(E코어)에 있던 프레임의 비율을
   튀지 않은 프레임과 튄 프레임으로 나눠 보인다.
 실행 조건은 파일 끝의 "# condition" 줄로 묶는다. 없으면(v2 파일) "priority=- affinity=-"로 본다. v4 파일은 헤더의
-throttle=, sql=, panel=(#66), skim=(#30, 빠르게 스크롤하는 동안 자리만 그리는지)도 조건에 넣는다. panel=이 없는 파일(#66 앞)은
+throttle=, sql=, panel=(#66), skim=(#30, 빠르게 스크롤하는 동안 자리만 그리는지), mmcss=(#30, UI 스레드를 멀티미디어 작업에 넣었는지)도 조건에 넣는다. mmcss=이 없는 파일은 넣지 않고 잰 것이다. panel=이 없는 파일(#66 앞)은
 panel=-로, skim=이 없는 파일(#30 앞)은 skim=-로 본다. skim=-인 파일의 S2는 여덟 프레임에 한 번만 움직여, v5의 S2와 견줄 수 없다.
 done 줄이 없거나 active=true가 아닌 파일, measure_scroll.ps1이 무효로 적은 파일("# invalid" 줄, #45)은 이유를 보이고 뺀다.
 -IncludeInvalid를 주면 무효로 적은 파일과 active=true가 아닌 파일도 넣는다(무효 이유를 조사할 때). #45 앞의 파일에는 이 줄이 없어 무효였는지 알 수 없다.
@@ -100,6 +100,7 @@ function Read-ResultFile([string]$file, [int]$number) {
   $condition += " panel=$(if ($fields.ContainsKey('panel')) { $fields['panel'] } else { '-' })"
   # skim은 #30(v5)부터 적는다. 그 앞 빌드는 글자를 그리지만 S2가 움직이는 방식이 달라 'off'와 합치지 않는다.
   $condition += " skim=$(if ($fields.ContainsKey('skim')) { $fields['skim'] } else { '-' })"
+  $condition += " mmcss=$(if ($fields.ContainsKey('mmcss')) { $fields['mmcss'] } else { 'off' })"
 
   $records = [Collections.Generic.List[object]]::new()
   $frameCounts = @{}

@@ -249,6 +249,9 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
                 skim: scroll_probe::skim_request(
                     std::env::var_os(scroll_probe::SCROLL_PROBE_SKIM_ENV).as_deref(),
                 ),
+                mmcss: scroll_probe::mmcss_request(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_MMCSS_ENV).as_deref(),
+                ),
             }
         }),
     };

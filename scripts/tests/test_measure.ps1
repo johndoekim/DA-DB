@@ -31,7 +31,7 @@ try {
   $Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
   $OtherCpuLimit = 150
   $SettleMs = 1900
-  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Skim = 'on'; Priority = 'Normal'; Affinity = $null; Tolerant = $false }
+  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Skim = 'on'; Mmcss = 'off'; Priority = 'Normal'; Affinity = $null; Tolerant = $false }
   function New-Run([hashtable]$change = @{}, [hashtable]$fields = @{}) {
     $run = @{
       Failure = $null; Done = $true; Locked = $false; OtherCpu = 10; SampledAfterMs = 300
@@ -59,6 +59,10 @@ try {
   Assert-Equal (Get-Judged (New-Run @{} @{ skim = 'off' })) @('stop', '자리만 그리기가 요청과 다름(요청 on, 기록 off)') '자리만 그리기가 요청과 다르면 무효다'
   $noSkim = $expected.PSObject.Copy(); $noSkim.Skim = 'off'
   Assert-Equal (Get-Judged (New-Run) $noSkim) @('valid', '') 'skim이 없는 앞 빌드는 늘 글자를 그려, 어느 쪽을 요청해도 유효하다'
+  $mmcss = $expected.PSObject.Copy(); $mmcss.Mmcss = 'on'
+  Assert-Equal (Get-Judged (New-Run @{} @{ mmcss = 'on' }) $mmcss) @('valid', '') '멀티미디어 작업에 넣은 회는 유효하다'
+  Assert-Equal (Get-Judged (New-Run @{} @{ mmcss = '-' }) $mmcss) @('stop', '멀티미디어 작업이 요청과 다름(요청 on, 기록 -)') '멀티미디어 작업에 넣지 못하면 무효다'
+  Assert-Equal (Get-Judged (New-Run) $mmcss)[0] 'stop' '멀티미디어 작업을 모르는 앞 빌드는 넣으라고 하면 무효다'
   $slow = @([pscustomobject]@{ Scenario = 'S1'; Frames = 10; Unmeasured = 2 }, [pscustomobject]@{ Scenario = 'S2'; Frames = 10; Unmeasured = 0 })
   Assert-Equal (Get-Judged (New-Run @{ Stats = $slow; OtherCpu = 200 }))[0] 'stop' '느린 회와 함께 오는 이유가 있으면 다시 재지 않는다'
 
@@ -129,6 +133,14 @@ try {
   $text = Invoke-Script $analyze @('-Path', (@($valid) + $skims -join ','))
   Assert-Equal ([regex]::Matches($text, 'S1: 회 1, 프레임 102 ').Count) 3 '자리만 그린 회, 글자를 그린 회, 앞 빌드로 잰 회를 합치지 않는다'
 
+  $joined = Join-Path $work 'mmcss_on.txt'
+  (Get-Content $skims[0]) -replace '^(# frame-probe v5 .*)$', '$1 mmcss=on' | Set-Content $joined -Encoding utf8NoBOM
+  $left = Join-Path $work 'mmcss_off.txt'
+  (Get-Content $skims[0]) -replace '^(# frame-probe v5 .*)$', '$1 mmcss=off' | Set-Content $left -Encoding utf8NoBOM
+  $text = Invoke-Script $analyze @('-Path', "$($skims[0]),$left,$joined")
+  Assert-Match $text 'S1: 회 2, 프레임 204 ' 'mmcss를 적지 않은 파일은 넣지 않고 잰 것이다'
+  Assert-Match $text 'S1: 회 1, 프레임 102 ' '멀티미디어 작업에 넣고 잰 회는 따로 묶는다'
+
   if (-not $IsWindows) { Complete-Test }
 
   # ---- 가짜 앱으로 전체 흐름(Windows)
@@ -171,6 +183,9 @@ try {
   Assert-Match $text 'skim=off' '-NoSkim은 자리만 그리기를 끄고 잰다'
   Assert-Match $text '종합 \(유효 1/1회' '-NoSkim으로 잰 회는 유효하다'
   Assert-Match $text '판정 안 함\(조사용' '-NoSkim은 판정하지 않는다'
+  $text = Invoke-Fake $scroll 'ok' @('-Connect', $connect, '-Runs', '1', '-Mmcss')
+  Assert-Match $text 'mmcss=on' '-Mmcss는 UI 스레드를 멀티미디어 작업에 넣고 잰다'
+  Assert-Match $text '판정 안 함\(조사용' '-Mmcss는 판정하지 않는다'
 
   # ---- 번갈아 재기
   $slowFake = Join-Path $work 'fake_slow.exe'

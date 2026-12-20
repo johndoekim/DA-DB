@@ -243,6 +243,64 @@ pub fn power_throttling() -> Option<(PowerThrottling, PowerThrottling)> {
     None
 }
 
+/// 이 스레드가 멀티미디어 작업(MMCSS)에 들어 있는 동안 든다. 운영체제가 그 작업의 설정대로 스레드의 우선순위를 높인다.
+///
+/// 들어간 스레드에서 되돌려야 하므로 다른 스레드로 보낼 수 없다(`HANDLE`이 `Send`가 아니다).
+#[cfg(windows)]
+pub struct MmcssGuard(Option<windows::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl MmcssGuard {
+    /// 이 스레드를 `task` 작업(레지스트리에 있는 이름, 예: `Games`)에 넣는다. 그런 작업이 없으면 `None`.
+    pub fn join(task: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        use windows::core::HSTRING;
+
+        let mut index = 0u32;
+        // SAFETY: 이름은 부르는 동안 살아 있는 문자열이고, 출력 포인터는 이 함수의 지역 변수를 가리킨다. 0은 새 작업
+        // 묶음을 뜻한다.
+        unsafe { AvSetMmThreadCharacteristicsW(&HSTRING::from(task), &raw mut index) }
+            .ok()
+            .map(|handle| Self(Some(handle)))
+    }
+
+    /// 작업에서 나온다. 나왔으면 `true`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "측정은 앱이 끝날 때까지 들고 있는다")
+    )]
+    pub fn leave(mut self) -> bool {
+        self.revert()
+    }
+
+    fn revert(&mut self) -> bool {
+        use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+
+        self.0.take().is_some_and(|handle| {
+            // SAFETY: `join`이 이 스레드에서 받은 손잡이다. `take`가 한 번만 되돌리게 한다.
+            unsafe { AvRevertMmThreadCharacteristics(handle) }.is_ok()
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        self.revert();
+    }
+}
+
+/// Windows가 아니면 들어갈 작업이 없다.
+#[cfg(not(windows))]
+pub struct MmcssGuard;
+
+#[cfg(not(windows))]
+impl MmcssGuard {
+    pub fn join(_: &str) -> Option<Self> {
+        None
+    }
+}
+
 #[cfg(windows)]
 fn size_u32<T>(_: &T) -> Option<u32> {
     u32::try_from(std::mem::size_of::<T>()).ok()
@@ -254,7 +312,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        PowerThrottling, cycles_per_us, disable_power_throttling, power_throttling, qpc_now, sample,
+        MmcssGuard, PowerThrottling, cycles_per_us, disable_power_throttling, power_throttling,
+        qpc_now, sample,
     };
 
     fn spin(duration: Duration) {
@@ -325,6 +384,19 @@ mod tests {
         assert_eq!(read(0b01, 0b00), PowerThrottling::Off);
         assert_eq!(read(0b11, 0b10), PowerThrottling::Off);
         assert_eq!(read(0b01, 0b01), PowerThrottling::On);
+    }
+
+    /// 되돌리기는 들어간 스레드에서 부르고 손잡이가 맞아야 성공한다.
+    #[test]
+    fn mmcss_task_can_be_joined_and_left() {
+        let guard = MmcssGuard::join("Games").expect("Windows ships the Games task");
+
+        assert!(guard.leave());
+    }
+
+    #[test]
+    fn unknown_mmcss_task_is_not_joined() {
+        assert!(MmcssGuard::join("DA-DB no such task").is_none());
     }
 
     #[test]
