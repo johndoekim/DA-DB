@@ -17,7 +17,7 @@ PC가 잠겨도 멈춘다. 앱이 죽거나 시간을 넘긴 회도 무효로 �
 자식 세션(원격 세션)에서는 나빠졌는지 견주는 값만 내고 판정하지 않는다(#45). 원격 데스크톱이 화면 갱신을 약 32 Hz로 묶어, 59 Hz
 화면에서 정한 놓친 갱신의 목표와 뜻이 다르다. 화면을 받아 그리는 연결기가 CPU를 늘 150% 넘게 쓰므로 부하로 무효로 하지도 않는다.
 main과 번갈아 재는 것은 compare_perf.ps1이 한다. 그때는 -CompareOnly로 부르고, 원래 세션에서도 이렇게 잰다.
-S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
+S1·S2를 모두 돌리지 않거나 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel, -NoSkim)이면 판정하지 않는다. 조사용 실행은 못 잰 프레임이나
 다른 프로세스 부하로 무효로 하지 않는다.
 T2(#68)는 결과 표 대신 연결 패널의 트리 목록을 한 프레임에 한 행씩 10초 내린다. 큰 스키마를 펼친 채(-Expand) 재고,
 앱은 펼친 자리를 다 불러온 뒤에 시작한다. 결과 파일 머리 줄의 tree_rows는 트리 목록의 행 수, tree_top은 끝날 때
@@ -66,6 +66,9 @@ param(
   [string]$Expand = '',
   # 조사용: 적재 뒤 첫 셀을 고르고 값 패널을 연 채 잰다(DADB_SCROLL_PROBE_PANEL, #66). value는 `값` 탭, record는 `행` 탭.
   [ValidateSet('', 'value', 'record', IgnoreCase = $false)] [string]$ValuePanel = '',
+  # 조사용: 빠르게 스크롤하는 동안에도 자리만 그리지 않고 글자를 그린다(DADB_SCROLL_PROBE_SKIM, #30). 자리만 그리기의 효과와 글자를
+  # 그리는 비용을 볼 때 쓴다.
+  [switch]$NoSkim,
   # 판정하지 않고 견줄 값만 낸다. 원격 세션이면 주지 않아도 이렇게 잰다.
   [switch]$CompareOnly,
   # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
@@ -94,16 +97,17 @@ Add-Type -Namespace Dadb -Name Metrics -MemberDefinition '[DllImport("user32.dll
 # 원격 세션인지(SM_REMOTESESSION). 자식 세션이면 참이다. 인자로 받으면 빠뜨렸을 때 조용히 잘못 판정한다.
 $Comparing = $CompareOnly -or [Dadb.Metrics]::GetSystemMetrics(0x1000) -ne 0
 $scenarioList = @($Scenarios -split ',')
-# 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
+# 조사용 실행(S0·S1b·T2, -NoThrottle, -Sql, -ValuePanel, -NoSkim을 넣은 실행)은 못 잰 프레임이 있어도 무효로 하지 않고 판정도 하지 않는다.
 # 못 잰 프레임은 대개 느린 프레임이라, 그런 회를 버리면 조사 대상이 빠진다(#17).
-$Investigation = $NoThrottle -or [bool]$Sql -or [bool]$ValuePanel -or @($scenarioList | Where-Object { $_ -in 'S0', 'S1b', 'T2' }).Count -gt 0
+$Investigation = $NoThrottle -or $NoSkim -or [bool]$Sql -or [bool]$ValuePanel -or @($scenarioList | Where-Object { $_ -in 'S0', 'S1b', 'T2' }).Count -gt 0
 # 결과 파일 헤더에 앱이 다시 읽어 남기는 값의 기댓값. v2·v3 파일에는 없고 늘 기본값이다.
 $expectedThrottle = if ($NoThrottle) { 'off/off' } else { 'default/default' }
 $expectedSql = if ($Sql) { 'custom' } else { 'default' }
 $expectedPanel = if ($ValuePanel) { $ValuePanel } else { '-' }
+$expectedSkim = if ($NoSkim) { 'off' } else { 'on' }
 $requestedAffinity = if ($Affinity) { [Convert]::ToInt64($Affinity.Substring(2), 16) } else { $null }
 $expected = [pscustomobject]@{
-  Scenarios = $Scenarios; Throttle = $expectedThrottle; Sql = $expectedSql; Panel = $expectedPanel
+  Scenarios = $Scenarios; Throttle = $expectedThrottle; Sql = $expectedSql; Panel = $expectedPanel; Skim = $expectedSkim
   Priority = $Priority; Affinity = $requestedAffinity; Tolerant = $Investigation -or $Comparing
 }
 
@@ -196,6 +200,9 @@ function Get-InvalidReasons($run, $expected) {
   if ($sql -ne $expected.Sql) { New-InvalidReason "측정 쿼리가 요청과 다름(요청 $($expected.Sql), 기록 $sql)" }
   $panel = & $recorded 'panel' '-'
   if ($panel -ne $expected.Panel) { New-InvalidReason "값 패널이 요청과 다름(요청 $($expected.Panel), 기록 $panel)" }
+  # #30 이전 빌드에는 skim이 없다. 자리만 그리는 기능이 없어 늘 글자를 그리므로 어느 쪽을 요청해도 받아들인다.
+  $skim = & $recorded 'skim' $expected.Skim
+  if ($skim -ne $expected.Skim) { New-InvalidReason "자리만 그리기가 요청과 다름(요청 $($expected.Skim), 기록 $skim)" }
   if ($run.Condition.Priority -ne $expected.Priority) {
     New-InvalidReason "우선순위가 요청과 다름(요청 $($expected.Priority), 실제 $($run.Condition.Priority))"
   }
@@ -245,7 +252,7 @@ function Measure-Once([int]$index) {
   $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
   $psi.UseShellExecute = $false
   foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_CANCEL_PROBE', 'DADB_SCROLL_PROBE_WINDOW', 'DADB_SCROLL_PROBE_SCENARIOS',
-    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_SCROLL_PROBE_PANEL', 'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER', 'DADB_PROBE_EXPAND') {
+    'DADB_SCROLL_PROBE_SQL', 'DADB_SCROLL_PROBE_THROTTLE', 'DADB_SCROLL_PROBE_PANEL', 'DADB_SCROLL_PROBE_SKIM', 'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER', 'DADB_PROBE_EXPAND') {
     $psi.Environment.Remove($name) | Out-Null
   }
   if ($Expand) { $psi.Environment['DADB_PROBE_EXPAND'] = $Expand }
@@ -257,6 +264,7 @@ function Measure-Once([int]$index) {
   if ($Sql) { $psi.Environment['DADB_SCROLL_PROBE_SQL'] = $Sql }
   if ($NoThrottle) { $psi.Environment['DADB_SCROLL_PROBE_THROTTLE'] = 'off' }
   if ($ValuePanel) { $psi.Environment['DADB_SCROLL_PROBE_PANEL'] = $ValuePanel }
+  if ($NoSkim) { $psi.Environment['DADB_SCROLL_PROBE_SKIM'] = 'off' }
   # 사용자의 연결 목록 대신 예시 연결 파일(연결 10개)이 든 임시 폴더를 쓴다. 측정값이 사용자 파일에 따라 달라지지 않는다.
   $configDir = Join-Path ([IO.Path]::GetTempPath()) "dadb_config_$([guid]::NewGuid())"
   New-Item -ItemType Directory $configDir | Out-Null
@@ -355,7 +363,10 @@ function Measure-Once([int]$index) {
 
   $header = $lines | Where-Object { $_ -like '# frame-probe*' } | Select-Object -First 1
   $fields = @{}
-  if ($header) { foreach ($m in [regex]::Matches($header, '(\w+)=(\S+)')) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value } }
+  if ($header) {
+    foreach ($m in [regex]::Matches($header, '(\w+)=(\S+)')) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $fields['format'] = ($header -split ' ')[2]
+  }
   $records = foreach ($line in $lines) {
     $parts = $line -split "`t"
     if ($parts.Count -ge 7 -and $parts[0] -in $scenarioList) {
@@ -433,12 +444,13 @@ for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $R
   "== {0}회: window={1} actual={2} physical={3} scale={4} refresh_hz={5} active={6} rows={7} {8}" -f $i, $f['window'], $f['actual'],
     $f['physical'], $f['scale'], $f['refresh_hz'], $f['active'], $f['rows'],
     $(if ($r.Valid) { '유효' } else { "무효(" + ($r.InvalidReasons -join ', ') + ")" }) | Out-Host
-  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} throttle={4} sql={5} panel={8} tree_rows={9} tree_top={10} {6} other_cpu={7}%" -f $f['scenarios'], $f['cycles_per_us'],
+  "   scenarios={0} cycles_per_us={1}/{2} journal_lost={3} throttle={4} sql={5} panel={8} skim={11} tree_rows={9} tree_top={10} {6} other_cpu={7}%" -f $f['scenarios'], $f['cycles_per_us'],
     $f['cycles_per_us_end'], $f['journal_lost'], $f['throttle'], $f['sql'], ($r.Condition -replace '^# condition ', ''),
     $(if ($null -ne $r.OtherCpu) { $r.OtherCpu } else { '-' }),
     $(if ($f.ContainsKey('panel')) { $f['panel'] } else { '-' }),
     $(if ($f.ContainsKey('tree_rows')) { $f['tree_rows'] } else { '-' }),
-    $(if ($f.ContainsKey('tree_top')) { $f['tree_top'] } else { '-' }) | Out-Host
+    $(if ($f.ContainsKey('tree_top')) { $f['tree_top'] } else { '-' }),
+    $(if ($f.ContainsKey('skim')) { $f['skim'] } else { '-' }) | Out-Host
   if ($r.Memory) {
     "   적재 {0:N0} ms, 적재 후 메모리: Private Bytes {1:N1} MB, 개인 작업 집합 {2:N1} MB, Working Set {3:N1} MB" -f $r.Memory.LoadedMs,
       ($r.Memory.PrivateBytes / 1MB), ($r.Memory.PrivateWorkingSet / 1MB), ($r.Memory.WorkingSet / 1MB) | Out-Host
@@ -490,7 +502,7 @@ if ($results.Count -gt $valid.Count) {
   if ($cells) { "  모든 시도 합계(무효 포함) 놓친 갱신: $($cells -join ', ')" }
 }
 $verdict = if ($Investigation) {
-  # S0·S1b·T2가 없어도 -NoThrottle이나 -Sql을 넣었으면 판정 측정이 아니다.
+  # S0·S1b·T2가 없어도 조건을 바꾸는 인자(-NoThrottle 등)를 넣었으면 판정 측정이 아니다.
   '판정 안 함(조사용 실행이다)'
 }
 elseif ($Comparing) {
@@ -516,5 +528,6 @@ if ($Summary) {
     @{ name = "$scenario 작업 중앙값"; unit = 'ms'; judge = $scenario -in $Judged; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
     @{ name = "$scenario 16.7 ms 초과"; unit = '%'; judge = $false; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
   }
-  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; windows = $actualWindows; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+  $formats = @($valid | ForEach-Object { $_.Fields['format'] } | Select-Object -Unique)
+  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; windows = $actualWindows; formats = $formats; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }

@@ -11,17 +11,19 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+use gpui_kit::component::table::TableState;
 use gpui_kit::profiler::journal::{
     ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry,
 };
 use gpui_kit::{
-    App, Entity, FrameEvent, FrameTimingCollector, ViewPhase, ViewTiming, Window, WindowId,
+    App, Entity, FrameEvent, FrameTimingCollector, ScrollStrategy, ViewPhase, ViewTiming, Window,
+    WindowId,
 };
 
 use crate::connection_panel::ConnectionPanel;
 use crate::probe_file::create_new;
 use crate::query_state::QueryState;
-use crate::result_panel::ResultPanel;
+use crate::result_panel::{ResultPanel, ResultTableDelegate};
 use crate::thread_usage::{self, PowerThrottling, UsageSample};
 use crate::value_panel::{PanelTab, ValuePanelState};
 
@@ -51,6 +53,9 @@ pub const SCROLL_PROBE_THROTTLE_ENV: &str = "DADB_SCROLL_PROBE_THROTTLE";
 /// 값 패널을 연 채 재는 환경변수 이름(조사용, #66). `value`는 `값` 탭, `record`는 `행` 탭이다. 결과를 다 받은 뒤 첫
 /// 셀을 고르고 연다.
 pub const SCROLL_PROBE_PANEL_ENV: &str = "DADB_SCROLL_PROBE_PANEL";
+/// 빨리 넘기는 동안 자리만 그리기(`skim.rs`)를 끄는 환경변수 이름(조사용, #30). 값이 `off`일 때만 끈다. 끄면 S1이 글자
+/// 그리는 비용을 잰다.
+pub const SCROLL_PROBE_SKIM_ENV: &str = "DADB_SCROLL_PROBE_SKIM";
 
 const DEFAULT_WINDOW: (f32, f32) = (1280., 800.);
 const WHEEL_ROWS_PER_FRAME: usize = 3;
@@ -181,6 +186,34 @@ pub fn throttling_request(value: Option<&OsStr>) -> ThrottlingRequest {
     }
 }
 
+/// 빨리 넘기는 동안 무엇을 그리며 잴지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkimRequest {
+    /// 앱 그대로. 빨리 넘기면 자리만 그린다.
+    Default,
+    /// 늘 글자를 그린다.
+    Off,
+}
+
+impl SkimRequest {
+    /// 결과 파일 머리 줄의 `skim=` 값.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// 자리만 그리기 요청. 값이 정확히 `off`일 때만 끈다.
+pub fn skim_request(value: Option<&OsStr>) -> SkimRequest {
+    if value == Some(OsStr::new("off")) {
+        SkimRequest::Off
+    } else {
+        SkimRequest::Default
+    }
+}
+
 /// 값 패널을 열 탭. 값이 정확히 `value`나 `record`일 때만 연다.
 pub fn probe_panel(value: Option<&OsStr>) -> Option<PanelTab> {
     match value.and_then(OsStr::to_str) {
@@ -213,6 +246,8 @@ pub struct ScrollProbe {
     pub throttling: ThrottlingRequest,
     /// 결과를 다 받은 뒤 값 패널을 열 탭. `None`이면 열지 않는다.
     pub panel: Option<PanelTab>,
+    /// 빨리 넘기는 동안 자리만 그릴지.
+    pub skim: SkimRequest,
 }
 
 /// 시나리오대로 다음 프레임에 맨 위에 둘 행을 정한다.
@@ -529,6 +564,7 @@ pub fn start(
         },
         throttle,
         panel: probe.panel,
+        skim: probe.skim,
         anchor_unix_ms: None,
         results,
         connections,
@@ -549,6 +585,17 @@ pub fn start(
         views: Vec::new(),
     };
     runner.schedule(window);
+}
+
+/// 결과 표의 맨 위에 `row`번 행을 둔다. 표의 `scroll_to_row`는 이미 보이는 행이면 움직이지 않아, 몇 행씩 내리는
+/// 휠을 흉내 낼 수 없다.
+pub fn scroll_table_to(table: &Entity<TableState<ResultTableDelegate>>, row: usize, cx: &mut App) {
+    table.update(cx, |table, cx| {
+        table
+            .vertical_scroll_handle
+            .scroll_to_item_strict(row, ScrollStrategy::Top);
+        cx.notify();
+    });
 }
 
 enum Phase {
@@ -588,6 +635,8 @@ struct Runner {
     throttle: String,
     /// 결과를 다 받은 뒤 값 패널을 열 탭.
     panel: Option<PanelTab>,
+    /// 빨리 넘기는 동안 자리만 그릴지.
+    skim: SkimRequest,
     /// 기준 시각의 벽시계 시각(유닉스 ms). 1초 간격 시스템 기록과 맞출 때 쓴다.
     anchor_unix_ms: Option<u128>,
     results: Entity<ResultPanel>,
@@ -738,6 +787,10 @@ impl Runner {
         if tree && !self.connections.read(cx).probe_tree_settled() {
             return Phase::Loading;
         }
+        if self.skim == SkimRequest::Off {
+            let table = self.results.read(cx).table().clone();
+            table.update(cx, |table, _| table.delegate_mut().never_skim());
+        }
         if let Some(tab) = self.panel {
             let table = self.results.read(cx).table().clone();
             table.update(cx, |table, cx| table.set_selected_cell(0, 0, cx));
@@ -796,7 +849,7 @@ impl Runner {
         match target {
             ScrollTarget::Table => {
                 let table = self.results.read(cx).table().clone();
-                table.update(cx, |table, cx| table.scroll_to_row(row, cx));
+                scroll_table_to(&table, row, cx);
             }
             ScrollTarget::Tree => self
                 .connections
@@ -885,9 +938,9 @@ impl Runner {
             .anchor_unix_ms
             .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
         let header = format!(
-            "# frame-probe v4 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
+            "# frame-probe v5 window={width}x{height} {} refresh_hz={refresh_hz} active={} rows={} \
              scenarios={scenarios} cycles_per_us={} cycles_per_us_end={} qpc_anchor={qpc_anchor} \
-             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} \
+             qpc_freq={qpc_freq} journal_lost={} throttle={} sql={} panel={} skim={} \
              anchor_unix_ms={anchor_unix_ms} tree_rows={} tree_top={}",
             self.actual_window,
             self.active,
@@ -898,6 +951,7 @@ impl Runner {
             self.throttle,
             self.sql,
             panel_label(self.panel),
+            self.skim.label(),
             self.connections.read(cx).probe_row_count(),
             self.connections.read(cx).probe_scroll_top()
         );
@@ -925,9 +979,9 @@ mod tests {
 
     use super::{
         FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan, ScrollTarget,
-        ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views, panel_label,
-        probe_panel, probe_sql, records_from_events, scenarios, throttling_request,
-        views_of_frames, window_size,
+        SkimRequest, ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views,
+        panel_label, probe_panel, probe_sql, records_from_events, scenarios, skim_request,
+        throttling_request, views_of_frames, window_size,
     };
     use crate::thread_usage::UsageSample;
     use crate::value_panel::PanelTab;
@@ -1376,6 +1430,18 @@ mod tests {
         assert_eq!(probe_sql(None), SCROLL_SQL);
         assert_eq!(probe_sql(Some(OsStr::new(""))), SCROLL_SQL);
         assert_eq!(probe_sql(Some(OsStr::new("SELECT 1"))), "SELECT 1");
+    }
+
+    #[test]
+    fn skim_request_is_off_only_for_off() {
+        assert_eq!(skim_request(Some(OsStr::new("off"))), SkimRequest::Off);
+        for value in [None, Some(""), Some("OFF"), Some("on")] {
+            assert_eq!(
+                skim_request(value.map(OsStr::new)),
+                SkimRequest::Default,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

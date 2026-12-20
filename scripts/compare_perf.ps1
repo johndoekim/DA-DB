@@ -19,7 +19,7 @@
   같다       브랜치의 중앙값이 main보다 5% 넘게 크지 않다
   더 잰다     5% 넘게 크지만 두 쪽의 범위가 겹친다. -Rounds를 늘려 다시 잰다
   나빠짐      5% 넘게 크고 범위가 겹치지 않는다
-  비교 불가   한쪽에 재지 못한 회가 있다. 잰 회만으로 견주면 실패한 쪽이 좋아 보일 수 있다
+  비교 불가   한쪽에 재지 못한 회가 있다. 잰 회만으로 견주면 실패한 쪽이 좋아 보일 수 있다. 스크롤은 창 크기나 측정 형식이 달라도 그렇다
   참고        보이기만 한다(취소 시간, 스크롤의 S3와 16.7 ms를 넘은 비율). 같은 빌드끼리도 크게 흔들린다
 모두 '같다'이고 목표를 지켰으면 0, 아니면 1로 끝난다.
 
@@ -102,7 +102,7 @@ $plans = foreach ($metric in $metricList) {
     'cancel' { @{ Title = '쿼리 취소'; Suffix = ''; Script = 'check_cancel.ps1'; Args = @('-Runs', $CancelRuns, '-Driver', $Driver, '-Container', $Container) + $target } }
     'scroll' {
       foreach ($size in $Windows -split ',') {
-        @{ Title = "스크롤 $size"; Suffix = " $size"; Script = 'measure_scroll.ps1'; Args = @('-Runs', $ScrollRuns, '-Window', $size, '-CompareOnly') + $target + $expandArgs; Probe = $true; Window = $size; Actual = @() }
+        @{ Title = "스크롤 $size"; Suffix = " $size"; Script = 'measure_scroll.ps1'; Args = @('-Runs', $ScrollRuns, '-Window', $size, '-CompareOnly') + $target + $expandArgs; Probe = $true; Window = $size; Actual = @(); Formats = @() }
       }
     }
   }
@@ -134,7 +134,10 @@ try {
           $plan.Failed = $true
         }
         if ($summary.verdict -in '초과', '실패') { $misses.Add("$($plan.Title), $($side.Name), ${round}묶음: 목표 $($summary.verdict)") }
-        if ($plan.Window) { $plan.Actual = @($plan.Actual + $summary.windows | Select-Object -Unique) }
+        if ($plan.Window) {
+          $plan.Actual = @($plan.Actual + $summary.windows | Select-Object -Unique)
+          $plan.Formats = @($plan.Formats + $summary.formats | Select-Object -Unique)
+        }
         foreach ($series in $summary.series) {
           $name = "$($series.name)$($plan.Suffix)"
           $units[$name] = @{ Unit = $series.unit; Plan = $plan; Judge = $series.judge }
@@ -163,6 +166,11 @@ foreach ($pair in $pairs) {
   $alike = (Get-FileHash -LiteralPath $pair[1]).Hash -eq (Get-FileHash -LiteralPath $pair[2]).Hash
   '{0}: main {1:N0} B, 브랜치 {2:N0} B{3}' -f $pair[0], (Get-Item -LiteralPath $pair[1]).Length, (Get-Item -LiteralPath $pair[2]).Length,
     $(if ($alike) { '. 두 파일이 같다(재는 방법이 얼마나 흔들리는지 보는 측정이다)' })
+}
+# 측정 형식(결과 파일 머리 줄의 v4, v5)이 다르면 같은 이름의 시나리오가 다른 일을 한다. v4의 S2는 여덟 프레임에 한 번만 움직였다(#30).
+foreach ($plan in $plans | Where-Object { $_.Window -and $_.Formats.Count -gt 1 }) {
+  $misses.Add("$($plan.Title): 두 빌드의 측정 형식이 다르다($(($plan.Formats | Sort-Object) -join ', ')). main에도 새 scroll_probe.rs를 넣어 빌드한다")
+  $plan.Failed = $true
 }
 # 창이 화면보다 크면 Windows가 줄인다. 두 쪽이 같은 크기로 떴으면 견줄 수 있다.
 foreach ($plan in $plans | Where-Object { $_.Window }) {

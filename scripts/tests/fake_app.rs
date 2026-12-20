@@ -3,7 +3,7 @@
 //!
 //! - `DADB_FAKE_MODES`: 쉼표로 나눈 동작. 실행한 순서대로 하나씩 쓰고, 다 쓰면 마지막 것을 되풀이한다.
 //!   `ok`, `die`(바로 종료 코드 3), `die_loaded`(적재 줄을 쓴 뒤 3), `hang`(끝나지 않음), `inactive`(창 비활성),
-//!   `unmeasured`(시나리오마다 첫 프레임을 못 잼), `small`(창이 요청보다 작게 뜸)
+//!   `unmeasured`(시나리오마다 첫 프레임을 못 잼), `small`(창이 요청보다 작게 뜸), `v4`(앞 빌드의 결과 형식)
 //! - `DADB_FAKE_COUNT`: 실행한 횟수를 적는 파일
 //! - 파일 이름에 `slow`가 들면 프레임 작업과 시작이 두 배 안팎으로 느리고, `late`가 들면 시작이 1초를 넘는다.
 
@@ -49,10 +49,16 @@ fn scroll(path: &str, mode: &str) {
     let work = if is_named("slow") { 10_000 } else { 5_000 };
     let active = mode != "inactive";
     let actual = if mode == "small" { "1000x700" } else { "1280x800" };
+    let (format, skim) = if mode == "v4" {
+        ("v4", String::new())
+    } else {
+        let skim = env::var("DADB_SCROLL_PROBE_SKIM").unwrap_or_else(|_| "on".to_owned());
+        ("v5", format!(" skim={skim}"))
+    };
     let mut text = format!(
-        "# frame-probe v4 window=1280x800 actual={actual} physical={actual} scale=1 refresh_hz=59.0 \
+        "# frame-probe {format} window=1280x800 actual={actual} physical={actual} scale=1 refresh_hz=59.0 \
          active={active} rows=100000 scenarios={scenarios} cycles_per_us=- cycles_per_us_end=- \
-         journal_lost=0 throttle=default/default sql=default panel=-\n"
+         journal_lost=0 throttle=default/default sql=default panel=-{skim}\n"
     );
     for scenario in scenarios.split(',') {
         for frame in 0..20u64 {

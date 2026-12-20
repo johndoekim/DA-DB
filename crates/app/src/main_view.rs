@@ -3926,6 +3926,7 @@ mod tests {
     mod server_sort;
     mod settings;
     mod several_results;
+    mod skim;
     mod ssh;
     mod ssh_form;
     mod switch;

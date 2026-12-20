@@ -31,7 +31,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity, EntityId,
     EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, Pixels, Point, Render, SharedString, Stateful, StyleRefinement,
-    Styled as _, Subscription, Task, Window, anchored, deferred, div, px,
+    Styled as _, Subscription, Task, Window, anchored, deferred, div, px, relative,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -61,6 +61,7 @@ use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBud
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
+use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
@@ -186,6 +187,13 @@ pub struct ResultTableDelegate {
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
+    /// 읽을 수 없을 만큼 빨리 넘기는지(#30). 그동안 셀 글자 대신 자리만 그린다.
+    skim: SkimDetector,
+    /// 크게 움직인 뒤 멈췄는지 볼 타이머. 다시 움직이면 새로 건다.
+    skim_settle: Option<Task<()>>,
+    /// 빨리 넘겨도 늘 글자를 그린다(측정용). 글자 그리는 비용을 따로 잰다.
+    #[cfg(feature = "frame-probe")]
+    never_skim: bool,
     /// `timestamptz`를 보일 PC 시간대. 결과마다 새로 만든다.
     zone: PcTimeZone,
     /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
@@ -230,6 +238,10 @@ impl ResultTableDelegate {
             view_task: None,
             char_limits: Vec::new(),
             converted_cells: 0,
+            skim: SkimDetector::default(),
+            skim_settle: None,
+            #[cfg(feature = "frame-probe")]
+            never_skim: false,
             zone: pc_time_zone(),
             state: QueryState::Idle,
             progress: Progress::ONE,
@@ -275,6 +287,8 @@ impl ResultTableDelegate {
         }
         self.rows_to_file = false;
         self.chunks = 0;
+        self.skim = SkimDetector::default();
+        self.skim_settle = None;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
     }
@@ -667,6 +681,12 @@ impl ResultTableDelegate {
         self.converted_cells
     }
 
+    /// 이제부터 빨리 넘겨도 글자를 그린다.
+    #[cfg(feature = "frame-probe")]
+    pub fn never_skim(&mut self) {
+        self.never_skim = true;
+    }
+
     /// 변환 횟수를 0으로 돌린다.
     #[cfg(test)]
     pub fn reset_converted_cells(&mut self) {
@@ -686,6 +706,41 @@ impl ResultTableDelegate {
                 self.state,
                 QueryState::Running { .. } | QueryState::Cancelling { .. }
             )
+    }
+
+    /// 받은 행의 셀 글자. 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
+    fn value_cell(&mut self, row_ix: usize, col_ix: usize, cx: &App) -> AnyElement {
+        let max_chars = self.char_limit(col_ix);
+        let value = self.shown_at(row_ix, col_ix);
+        let is_null = matches!(value, Some(Value::Null));
+        let text = value.map_or_else(String::new, |value| {
+            value.display_text(max_chars, &self.zone)
+        });
+        self.converted_cells += 1;
+        // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
+        if is_null {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element()
+        } else {
+            text.into_any_element()
+        }
+    }
+
+    /// 빨리 넘기는 동안 셀 글자 대신 그리는 막대(#30). 글자가 놓이는 쪽에 그린다.
+    fn skimmed_cell(&self, col_ix: usize, cx: &App) -> AnyElement {
+        let on_right = self
+            .column_info(col_ix)
+            .is_some_and(|info| is_numeric(info.kind));
+        div()
+            .mt(px(6.))
+            .h(px(10.))
+            .w(relative(0.6))
+            .when(on_right, gpui_kit::Styled::ml_auto)
+            .rounded(px(3.))
+            .bg(cx.theme().skeleton)
+            .into_any_element()
     }
 
     /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없거나 결과 메모리 한도에 닿았으면 아무 일도 하지 않는다.
@@ -980,22 +1035,9 @@ impl TableDelegate for ResultTableDelegate {
                 })
                 .into_any_element();
         }
-        // 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
-        let max_chars = self.char_limit(col_ix);
-        let value = self.shown_at(row_ix, col_ix);
-        let is_null = matches!(value, Some(Value::Null));
-        let text = value.map_or_else(String::new, |value| {
-            value.display_text(max_chars, &self.zone)
-        });
-        self.converted_cells += 1;
-        // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
-        let cell: AnyElement = if is_null {
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-                .into_any_element()
-        } else {
-            text.into_any_element()
+        let cell = match self.skim.state() {
+            SkimState::Reading => self.value_cell(row_ix, col_ix, cx),
+            SkimState::Skimming => self.skimmed_cell(col_ix, cx),
         };
         // 고른 범위의 셀과 바꾼 칸(#71)은 칸을 채우는 덮개를 얹는다(셀 컨테이너가 `relative`다). 범위도 변경도
         // 없으면 비교 둘이다.
@@ -1017,6 +1059,32 @@ impl TableDelegate for ResultTableDelegate {
         } else {
             cell
         }
+    }
+
+    /// 빨리 넘기는지 본다(#30). 표는 보이는 행이 바뀐 프레임에서 셀을 그리기 전에 부르므로 그 프레임부터 반영된다.
+    fn visible_rows_changed(
+        &mut self,
+        visible: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        #[cfg(feature = "frame-probe")]
+        if self.never_skim {
+            return;
+        }
+        self.skim.observe(&visible);
+        // 스크롤 막대를 잡은 채 멈추면 표를 움직이는 이벤트가 더 오지 않는다. 타이머가 글자를 되돌린다.
+        self.skim_settle = self.skim.is_moving().then(|| {
+            cx.spawn(async move |table, cx| {
+                cx.background_executor().timer(SKIM_SETTLE).await;
+                // 표가 사라졌으면 되돌릴 글자도 없다.
+                let _ = table.update(cx, |table, cx| {
+                    if table.delegate_mut().skim.settle() {
+                        cx.notify();
+                    }
+                });
+            })
+        });
     }
 
     /// 정렬하거나 거른 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리고, 거른 채
