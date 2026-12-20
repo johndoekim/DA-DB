@@ -8,7 +8,7 @@
 | 수행계획서 | [task_76.md](../plans/task_76.md) |
 | 구현계획서 | [task_76_impl.md](../plans/task_76_impl.md) |
 | 작성일 | 2026-12-20 |
-| 승인 | 작업지시자의 이어서 진행 지시(2026-12-19, "Phase2 남은 이슈들을 머지까지 계속 해 가면서 쭉 진행해줘")로 G4(최종 보고서, push, PR 생성)까지 진행. G5(머지)도 같은 지시로 CI 통과 뒤 진행 |
+| 승인 | 작업지시자의 이어서 진행 지시(2026-12-19, "Phase2 남은 이슈들을 머지까지 계속 해 가면서 쭉 진행해줘")로 G4(최종 보고서, push, PR 생성)까지 진행. G5(머지)는 2026-12-20 작업지시자의 답("ㅇㅇ 로컬로만 해 그렇게 머지 진행")에 따라 CI 없이 로컬 시험 결과로 진행(3절) |
 
 ## 1. 결과 요약
 
@@ -58,6 +58,19 @@ $ cargo test -p dadb-driver-sqlserver -- --include-ignored --test-threads 1   (2
 ```
 
 CI는 2022만 돌린다. 이미지가 커서 나머지 버전은 로컬에서 `--include-ignored`로 돌린다.
+
+**CI 대신 로컬에서 확인했다.** 2026-12-20부터 GitHub 계정의 결제·사용 한도 때문에 CI가 시작되지 않는다. 작업지시자의 결정으로 이번에는 로컬 결과로 머지한다. CI와 같은 명령을 Linux 컨테이너(`rust:1`, rustc 1.100.1, 일반 사용자)에서 `785e6a3`으로 돌렸다.
+
+```text
+$ cargo fmt --all --check                                          종료 코드 0
+$ cargo clippy --workspace --all-targets --locked -- -D warnings   종료 코드 0
+$ cargo test --workspace --locked --no-fail-fast                   2,385 passed, 2 failed
+$ cargo test -p dadb-driver-postgres --test tls --test transaction 34 passed, 0 failed   (컨테이너 설정을 고친 뒤)
+```
+
+실패한 둘(`verify_full_with_ca_file_connects`, `unix_socket_tracks_status_and_cancels`)은 컨테이너 안에서 돌린 탓이다. 시험 도구가 `localhost`가 아닌 주소로 붙었고, 소켓을 둘 임시 폴더가 Docker 쪽에 없었다. GitHub 러너와 같은 조건으로 맞추자 두 시험이 든 묶음이 모두 통과했다. 이를 더하면 2,387개가 통과했다.
+
+위의 Windows 결과는 시험 도우미를 고치기(`bbc9192`, `785e6a3`) 전의 것이다. 고친 도우미는 #77의 Windows 전체 시험에서 통과했다.
 
 | 지표 | 목표 | `main` 중앙값(범위) | 브랜치 중앙값(범위) | 차이 |
 |---|---|---|---|---|
