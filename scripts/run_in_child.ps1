@@ -162,11 +162,15 @@ if (-not $agent) {
   Write-Host "[자식 세션] 연결을 기다린다. 주 모니터의 연결 창이나 Windows 보안 창이 뜨면 Windows 비밀번호로 로그인한다(최대 ${LoginWaitSeconds}초)."
   $deadline = (Get-Date).AddSeconds($LoginWaitSeconds)
   $startedAt = Get-Date
-  $toldExpired = $false
+  $told = ''
   while (-not ($agent = Get-LiveAgent)) {
-    if (-not $toldExpired -and (Test-ConnectorRunning) -and (Get-ConnectorPhase) -eq 'loginExpired') {
-      Write-Host '[자식 세션] 로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다'
-      $toldExpired = $true
+    $phase = if (Test-ConnectorRunning) { Get-ConnectorPhase } else { '' }
+    if ($phase -ne $told) {
+      switch ($phase) {
+        'loginExpired' { Write-Host '[자식 세션] 로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다' }
+        'locked' { Write-Host '[자식 세션] 자식 세션이 잠겨 있다. 연결 창에서 Windows 비밀번호로 푼다' }
+      }
+      $told = $phase
     }
     if ((Get-Date) -gt $deadline) { Stop-Unavailable "${LoginWaitSeconds}초 안에 자식 세션의 도우미가 준비되지 않았다" }
     # 연결기가 시작에 실패해 끝났으면 기다려도 소용없다(뮤텍스는 연결기가 뜬 뒤 1~2초 안에 생긴다).

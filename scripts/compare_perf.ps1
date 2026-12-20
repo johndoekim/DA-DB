@@ -102,7 +102,7 @@ $plans = foreach ($metric in $metricList) {
     'cancel' { @{ Title = '쿼리 취소'; Suffix = ''; Script = 'check_cancel.ps1'; Args = @('-Runs', $CancelRuns, '-Driver', $Driver, '-Container', $Container) + $target } }
     'scroll' {
       foreach ($size in $Windows -split ',') {
-        @{ Title = "스크롤 $size"; Suffix = " $size"; Script = 'measure_scroll.ps1'; Args = @('-Runs', $ScrollRuns, '-Window', $size, '-CompareOnly') + $target + $expandArgs; Probe = $true }
+        @{ Title = "스크롤 $size"; Suffix = " $size"; Script = 'measure_scroll.ps1'; Args = @('-Runs', $ScrollRuns, '-Window', $size, '-CompareOnly') + $target + $expandArgs; Probe = $true; Window = $size; Actual = @() }
       }
     }
   }
@@ -134,6 +134,7 @@ try {
           $plan.Failed = $true
         }
         if ($summary.verdict -in '초과', '실패') { $misses.Add("$($plan.Title), $($side.Name), ${round}묶음: 목표 $($summary.verdict)") }
+        if ($plan.Window) { $plan.Actual = @($plan.Actual + $summary.windows | Select-Object -Unique) }
         foreach ($series in $summary.series) {
           $name = "$($series.name)$($plan.Suffix)"
           $units[$name] = @{ Unit = $series.unit; Plan = $plan; Judge = $series.judge }
@@ -162,6 +163,14 @@ foreach ($pair in $pairs) {
   $alike = (Get-FileHash -LiteralPath $pair[1]).Hash -eq (Get-FileHash -LiteralPath $pair[2]).Hash
   '{0}: main {1:N0} B, 브랜치 {2:N0} B{3}' -f $pair[0], (Get-Item -LiteralPath $pair[1]).Length, (Get-Item -LiteralPath $pair[2]).Length,
     $(if ($alike) { '. 두 파일이 같다(재는 방법이 얼마나 흔들리는지 보는 측정이다)' })
+}
+# 창이 화면보다 크면 Windows가 줄인다. 두 쪽이 같은 크기로 떴으면 견줄 수 있다.
+foreach ($plan in $plans | Where-Object { $_.Window }) {
+  if ($plan.Actual.Count -gt 1) {
+    $misses.Add("$($plan.Title): 잰 창의 크기가 서로 다르다($($plan.Actual -join ', '))")
+    $plan.Failed = $true
+  }
+  elseif ($plan.Actual.Count -and $plan.Actual[0] -ne $plan.Window) { "$($plan.Title): 창의 실제 크기는 $($plan.Actual[0]). 화면이 더 커야 한다. 자식 세션이면 child_session.ps1 -Width 2560 -Height 1600으로 연결한다" }
 }
 ''
 '| 지표 | main 중앙값(범위) | 브랜치 중앙값(범위) | 차이 | 비교 |'

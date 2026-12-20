@@ -458,6 +458,12 @@ for ($i = 1; $i -le 2 * $Runs -and @($results | Where-Object Valid).Count -lt $R
 $valid = @($results | Where-Object Valid)
 ''
 "종합 (유효 {0}/{1}회, 시도 {2}회)" -f $valid.Count, $Runs, $results.Count
+# 화면보다 큰 창은 Windows가 줄인다. 자식 세션은 기본 1920x1080이라 2560x1440 창이 들어가지 않는다(#45).
+$actualWindows = @($valid | ForEach-Object { $_.Fields['actual'] } | Select-Object -Unique)
+$requested = @($valid | ForEach-Object { $_.Fields['window'] } | Select-Object -Unique)
+if ($actualWindows | Where-Object { $_ -notin $requested }) {
+  "  창의 실제 크기: $($actualWindows -join ', ')(요청 $($requested -join ', ')). 화면이 더 커야 한다. 자식 세션이면 child_session.ps1 -Width 2560 -Height 1600으로 연결한다"
+}
 # 시나리오별 놓친 갱신 비율(유효한 회 합계). 판정은 이 값으로 한다.
 $missedRatio = @{}
 foreach ($scenario in $scenarioList) {
@@ -510,5 +516,5 @@ if ($Summary) {
     @{ name = "$scenario 작업 중앙값"; unit = 'ms'; judge = $scenario -in $Judged; values = @($stats | ForEach-Object { [math]::Round($_.MedianUs / 1000, 3) }) }
     @{ name = "$scenario 16.7 ms 초과"; unit = '%'; judge = $false; values = @($stats | ForEach-Object { [math]::Round($_.OverBudget / $_.WorkSorted.Count * 100, 3) }) }
   }
-  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+  @{ verdict = $verdict; runs = $Runs; valid = $valid.Count; windows = $actualWindows; series = @($series) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
 }

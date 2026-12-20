@@ -153,6 +153,9 @@ try {
   $text = Invoke-Fake $scroll 'unmeasured' @('-Connect', $connect, '-Runs', '1', '-CompareOnly')
   Assert-Match $text '종합 \(유효 1/1회, 시도 1회\)' '견주기만 할 때는 못 잰 프레임이 있어도 유효하다'
   Assert-Match $text '판정 안 함' '견주기만 할 때는 목표로 판정하지 않는다'
+  Assert-Match $text '(?s)^(?!.*창의 실제 크기)' '요청한 크기로 뜨면 창 크기를 알리지 않는다'
+  $text = Invoke-Fake $scroll 'small' @('-Connect', $connect, '-Runs', '1', '-CompareOnly')
+  Assert-Match $text '창의 실제 크기: 1000x700\(요청 1280x800\)' '창이 요청보다 작게 뜨면 알린다'
 
   # ---- 번갈아 재기
   $slowFake = Join-Path $work 'fake_slow.exe'
@@ -186,6 +189,12 @@ try {
   $text, $code = Invoke-Compare 'ok,ok,ok,die' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '2', '-Windows', '1280x800', '-Connect', $connect)
   Assert-Match $text '(?s)\| S1 작업 중앙값 [^\n]*비교 불가 \|.*스크롤 1280x800, 브랜치, 1묶음: 2회 가운데 1회만 쟀다' '앱이 도중에 죽은 쪽과는 견주지 않는다'
   Assert-Equal $code 1 '회가 모자라면 1로 끝난다'
+  $text, $code = Invoke-Compare 'small' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '(?m)^스크롤 1280x800: 창의 실제 크기는 1000x700\.' '비교 표에도 실제 창 크기를 알린다'
+  Assert-Equal $code 0 '두 쪽의 창 크기가 같으면 견준다'
+  $text, $code = Invoke-Compare 'ok,small' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '(?s)\| S1 작업 중앙값 [^\n]*비교 불가 \|.*스크롤 1280x800: 잰 창의 크기가 서로 다르다\(1280x800, 1000x700\)' '창 크기가 다른 회끼리는 견주지 않는다'
+  Assert-Equal $code 1 '창 크기가 다르면 1로 끝난다'
   $env:DADB_FAKE_MODES = 'ok'
   $text = Invoke-Script $compare @('-Base', $fake, '-Branch', $fake, '-BaseProbe', $fake, '-BranchProbe', $slowFake, '-AllowDesktop', '-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
   Assert-Match $text '(?s)^(?!.*두 파일이 같다).*나빠짐' '스크롤은 측정용 빌드끼리 견준다'

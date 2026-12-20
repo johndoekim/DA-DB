@@ -89,9 +89,23 @@ public static class DadbChildWts {
         if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 5, out buf, out bytes)) return "";
         string name = Marshal.PtrToStringUni(buf); WTSFreeMemory(buf); return name ?? "";
     }
+    // WTSINFOEXW(25): 앞의 네 정수가 단계, 세션 번호, 상태, 잠김(0 = 잠김, 1 = 풀림)이다. 안쪽 구조가 8바이트로 맞춰져 8부터 시작한다.
+    // 읽지 못하면 잠기지 않은 것으로 본다.
+    public static bool Locked(int sessionId) {
+        IntPtr buf; int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 25, out buf, out bytes)) return false;
+        bool locked = bytes >= 20 && Marshal.ReadInt32(buf, 0) == 1 && Marshal.ReadInt32(buf, 16) == 0;
+        WTSFreeMemory(buf); return locked;
+    }
     public static void Logoff(int sessionId, bool wait) { if (!WTSLogoffSession(IntPtr.Zero, sessionId, wait)) throw new Win32Exception(); }
 }
 '@
+}
+
+# 자식 세션을 쓸 수 있는지. 다시 붙은 세션은 사용자가 있어도 잠겨 있을 수 있다. 그대로 쓰면 화면이 필요한 작업이 모두 실패한다(#45).
+function Get-SignInState([int]$connected, [int]$childId, [int]$sessionState, [string]$user, [bool]$locked) {
+  if ($connected -ne 1 -or $childId -le 0 -or $sessionState -ne 0 -or -not $user) { return 'waiting' }
+  $locked ? 'locked' : 'signedIn'
 }
 
 function Assert-Admin {
@@ -378,7 +392,8 @@ public static class DadbWindow {
   $notify.ContextMenuStrip = $menu
   $notify.Visible = $true
 
-  # phase: connecting → waitAgent → ready, 또는 connecting → loginExpired → connecting, restarting → connecting, disconnected.
+  # phase: connecting → waitAgent → ready, 또는 connecting → loginExpired → connecting, connecting → locked → waitAgent,
+  # restarting → connecting, disconnected.
   # run_in_child.ps1이 읽도록 파일에도 쓴다. attached는 이번 연결 시도가 시작됐는지다(연결 중 2, 연결됨 1).
   $state = @{ phase = ''; childId = -1; until = $null; last = ''; closing = $false; attached = $false }
   $setPhase = { param($phase) $state.phase = $phase; Set-Content $StateFile $phase -Encoding utf8 }
@@ -458,7 +473,8 @@ public static class DadbWindow {
         $childId = [DadbChildWts]::ChildId()
         $sessionState = if ($childId -gt 0) { [DadbChildWts]::State($childId) } else { -1 }
         $user = if ($childId -gt 0) { [DadbChildWts]::User($childId) } else { '' }
-        $line = "phase=$($state.phase) connected=$connected child=$childId state=$sessionState user=$([bool]$user)"
+        $locked = $childId -gt 0 -and [DadbChildWts]::Locked($childId)
+        $line = "phase=$($state.phase) connected=$connected child=$childId state=$sessionState user=$([bool]$user) locked=$locked"
         if ($line -ne $state.last) { Write-Log $line; $state.last = $line }
 
         switch ($state.phase) {
@@ -468,7 +484,7 @@ public static class DadbWindow {
             # 이렇게 붙은 세션은 새로 로그인한 세션이다. 로그인 확인부터 이어간다.
             elseif ($connected -eq 1 -and $childId -gt 0) { Write-Log '다시 시작 중에 연결됨'; & $setPhase 'connecting' }
           }
-          'connecting' {
+          { $_ -in 'connecting', 'locked' } {
             # 로그인 화면이 시간이 지나 닫혔거나, 자격 증명 창을 취소했거나, 연결하지 못했다.
             if ($connected -ne 0) { $state.attached = $true }
             elseif ($state.attached) {
@@ -478,7 +494,14 @@ public static class DadbWindow {
               $retry.BringToFront()
               & $balloon '로그인하지 않은 채 연결이 닫혔다. 연결 창을 누르면 다시 연결한다'
             }
-            if ($connected -eq 1 -and $childId -gt 0 -and $sessionState -eq 0 -and $user) {
+            $signIn = Get-SignInState $connected $childId $sessionState $user $locked
+            if ($signIn -eq 'locked' -and $state.phase -ne 'locked') {
+              Write-Log "자식 세션 $childId 이(가) 잠겨 있다"
+              & $setPhase 'locked'
+              & $show
+              & $balloon '자식 세션이 잠겨 있다. 연결 창에서 Windows 비밀번호로 푼다'
+            }
+            if ($signIn -eq 'signedIn') {
               $state.childId = $childId
               [ordered]@{
                 sessionId = $childId; parentSessionId = (Get-Process -Id $PID).SessionId; connectorPid = $PID

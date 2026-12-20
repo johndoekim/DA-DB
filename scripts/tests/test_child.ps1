@@ -48,7 +48,14 @@ function Get-LeftCount([string]$pidFile) {
 
 try {
   # ---- 설치 기록과 되돌리기
-  . ([scriptblock]::Create((Get-ScriptFunction (Join-Path $scripts 'child_session.ps1') @('New-SetupRecord', 'Get-RestorePlan', 'Stop-ChildSession', 'Read-Json', 'Invoke-Remove'))))
+  . ([scriptblock]::Create((Get-ScriptFunction (Join-Path $scripts 'child_session.ps1') @('New-SetupRecord', 'Get-RestorePlan', 'Stop-ChildSession', 'Read-Json', 'Invoke-Remove', 'Get-SignInState'))))
+  # 순서: 연결됨, 세션 번호, 세션 상태(0 = 활성), 사용자, 잠김
+  Assert-Equal (Get-SignInState 1 3 0 'user' $false) 'signedIn' '로그인된 세션에 붙으면 쓸 수 있다'
+  Assert-Equal (Get-SignInState 1 3 0 'user' $true) 'locked' '다시 붙은 세션이 잠겨 있으면 풀리기를 기다린다'
+  Assert-Equal (Get-SignInState 1 3 -1 '' $false) 'waiting' '로그인 화면에서는 기다린다'
+  Assert-Equal (Get-SignInState 1 3 4 'user' $false) 'waiting' '끊긴 세션이 살아나기를 기다린다'
+  Assert-Equal (Get-SignInState 2 3 0 'user' $false) 'waiting' '연결이 끝나기를 기다린다'
+
   # 파일에 쓰고 다시 읽은 기록으로 되돌릴 일을 정한다.
   function Get-PlanAfter([bool]$installed, [bool]$enabled, [bool]$denyExisted, $suppress) {
     $plan = Get-RestorePlan (New-SetupRecord $installed $enabled $denyExisted $suppress | ConvertTo-Json | ConvertFrom-Json) $true
