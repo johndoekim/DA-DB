@@ -255,11 +255,11 @@ pwsh scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Passwo
 pwsh scripts/run_in_child.ps1 scripts/check_cancel.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Container dadb-measure
 # SQL Server(#76)
 docker run -d --name dadb-measure-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=<테스트 비밀번호> -p 51433:1433 mcr.microsoft.com/mssql/server:2022-latest
-pwsh scripts/run_in_child.ps1 scripts/check_cancel.ps1 -Driver sqlserver -Connect sa@localhost:51433/master -Password <테스트 비밀번호> -Container dadb-measure-mssql
+pwsh scripts/run_in_child.ps1 scripts/check_cancel.ps1 -Driver sqlserver -Connect sa@localhost:51433/master -Password <테스트 비밀번호>
 ```
 
 - 앱을 취소 측정 모드(`DADB_CANCEL_PROBE`, 결과 파일 경로)로 띄운다. 앱은 연결해 60초 걸리는 문장(`DADB_CANCEL_PROBE_SQL`. 스크립트가 드라이버에 맞춰 넣는다: `SELECT pg_sleep(60)`, `WAITFOR DELAY '00:01:00'`)을 실행하고, 실행 중이 된 지 1초 뒤 취소 버튼과 같은 처리를 부른다. 그 시각, 바로 다음 프레임의 시각과 상태 줄, "취소됨"이 된 시각을 쓰고 2초 뒤 끝낸다.
-- 스크립트는 컨테이너 안의 `psql \watch`로 앱 연결의 pid와 state를 20ms마다 읽고, 줄을 받은 시각을 붙인다. 앱은 연결을 둘(에디터, 스키마 트리) 맺으므로 `pg_sleep`을 실행한 백엔드(`query LIKE '%pg_sleep%'`)만 본다(#24). 취소 뒤 처음으로 `active`가 아닌 줄의 시각을 서버가 멈춘 시각으로 본다. 확인 간격만큼 실제보다 길게 나온다. SQL Server는 `sqlcmd`로 같은 일을 한다(실행 중인 요청이 있으면 `active`).
+- 스크립트는 컨테이너 안의 `psql \watch`로 앱 연결의 pid와 state를 20ms마다 읽고, 줄을 받은 시각을 붙인다. 앱은 연결을 둘(에디터, 스키마 트리) 맺으므로 `pg_sleep`을 실행한 백엔드(`query LIKE '%pg_sleep%'`)만 본다(#24). 취소 뒤 처음으로 `active`가 아닌 줄의 시각을 서버가 멈춘 시각으로 본다. 확인 간격만큼 실제보다 길게 나온다. SQL Server는 PowerShell에 든 SqlClient로 같은 일을 한다(실행 중인 요청이 있으면 `active`). 컨테이너 안의 `sqlcmd`는 출력을 수십 KB씩 모았다가 내보내 20ms 간격을 볼 수 없다.
 - 판정: 5회 모두 (1) 취소 다음 프레임의 상태 줄이 취소 상태("취소 중…" 또는 "취소됨"), (2) 서버 멈춤 1초 미만, (3) 같은 pid가 취소 뒤에도 남음(연결 유지).
 - 결과 파일 형식: 줄마다 `이름<탭>Unix 밀리초<탭>설명`. 이름은 `cancel_clicked`, `first_frame_after`(설명은 그 프레임의 상태 줄), `cancelled`, 마지막 줄 `done`(실패하면 `error`).
 

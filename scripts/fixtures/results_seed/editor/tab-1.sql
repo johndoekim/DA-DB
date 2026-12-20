@@ -10,5 +10,5 @@ GO
 -- 둘째 문장: GO로 나뉜 배치. 앞 배치의 @t는 보이지 않는다.
 SELECT @@VERSION AS version;
 GO
--- 끝 문장(Ctrl+End): 첫 결과 뒤에 나머지를 기다린다. 그동안 취소할 수 있다.
-SELECT 1 AS first_result; WAITFOR DELAY '00:00:10'; SELECT 2 AS second_result;
+-- 끝 문장(Ctrl+End): BEGIN으로 묶어 하나다. NOWAIT로 첫 결과를 바로 보낸 뒤 나머지를 기다린다. 그동안 취소할 수 있다.
+BEGIN SELECT 1 AS first_result; RAISERROR('', 0, 1) WITH NOWAIT; WAITFOR DELAY '00:00:10'; SELECT 2 AS second_result; END
