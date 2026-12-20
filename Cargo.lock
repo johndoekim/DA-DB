@@ -1903,6 +1903,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dadb-driver-sqlserver"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dadb-core",
+ "dadb-driver-net",
+ "dadb-ssh",
+ "encoding_rs",
+ "rcgen",
+ "rustls",
+ "tempfile",
+ "testcontainers-modules",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "dadb-drivers"
 version = "0.1.0"
 dependencies = [
@@ -1910,6 +1928,7 @@ dependencies = [
  "dadb-driver-mysql",
  "dadb-driver-postgres",
  "dadb-driver-sqlite",
+ "dadb-driver-sqlserver",
 ]
 
 [[package]]

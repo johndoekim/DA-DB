@@ -58,7 +58,7 @@ pub enum EditValueError {
     #[error("날짜는 YYYY-MM-DD 꼴로 쓴다(기원전은 끝에 BC)")]
     Date,
     /// 시각 열.
-    #[error("시각은 HH:MM:SS 꼴로 쓴다(소수 초는 6자리까지)")]
+    #[error("시각은 HH:MM:SS 꼴로 쓴다(소수 초는 6자리까지, SQL Server는 7자리까지)")]
     Time,
     /// 날짜와 시각 열.
     #[error("날짜와 시각은 YYYY-MM-DD HH:MM:SS 꼴로 쓴다")]
@@ -112,7 +112,7 @@ pub fn edit_value(
     kind: ColumnKind,
     dialect: SqlDialect,
 ) -> Result<Value, EditValueError> {
-    match (read_as(text, kind), dialect) {
+    match (read_as(text, kind, dialect), dialect) {
         (Err(error), SqlDialect::Sqlite) if error != EditValueError::Empty => {
             Ok(Value::Text(text.into()))
         }
@@ -121,7 +121,7 @@ pub fn edit_value(
 }
 
 /// `text`를 `kind`의 값으로 읽는다.
-fn read_as(text: &str, kind: ColumnKind) -> Result<Value, EditValueError> {
+fn read_as(text: &str, kind: ColumnKind, dialect: SqlDialect) -> Result<Value, EditValueError> {
     // 글자 열이 아니면 앞뒤 공백을 떼고, 빈 글은 받지 않는다.
     let filled = || {
         let trimmed = text.trim();
@@ -146,12 +146,12 @@ fn read_as(text: &str, kind: ColumnKind) -> Result<Value, EditValueError> {
         ColumnKind::Bytes => read_bytes(filled()?).map(|bytes| Value::Bytes(bytes.into())),
         ColumnKind::Uuid => read_uuid(filled()?).map(Value::Uuid),
         ColumnKind::Date => read_date(filled()?).map(Value::Date),
-        ColumnKind::Time => read_time(filled()?)
+        ColumnKind::Time => read_time(filled()?, dialect)
             .map(Value::Time)
             .ok_or(EditValueError::Time),
-        ColumnKind::Timestamp => read_timestamp(filled()?).map(Value::Timestamp),
-        ColumnKind::TimestampTz => read_timestamp_tz(filled()?).map(Value::TimestampTz),
-        ColumnKind::TimeTz => read_time_tz(filled()?).map(Value::TimeTz),
+        ColumnKind::Timestamp => read_timestamp(filled()?, dialect).map(Value::Timestamp),
+        ColumnKind::TimestampTz => read_timestamp_tz(filled()?, dialect).map(Value::TimestampTz),
+        ColumnKind::TimeTz => read_time_tz(filled()?, dialect).map(Value::TimeTz),
         ColumnKind::Interval
         | ColumnKind::Inet
         | ColumnKind::Array
@@ -263,8 +263,14 @@ fn read_ymd(text: &str, bc: bool) -> Option<Date> {
     Date::from_ymd(year, month.parse().ok()?, day.parse().ok()?)
 }
 
-/// `HH:MM:SS[.소수 1~6자리]`. `24:00:00`도 받는다(PostgreSQL과 같다).
-fn read_time(text: &str) -> Option<Time> {
+/// `HH:MM:SS[.소수]`. 소수는 그 DB의 시각이 담는 자릿수까지다. `24:00:00`도 받는다(PostgreSQL과 같다).
+fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
+    /// 소수 초의 자릿수. 100나노초 눈금이다.
+    const TICK_DIGITS: usize = 7;
+    let max_digits = match dialect {
+        SqlDialect::SqlServer => TICK_DIGITS,
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => 6,
+    };
     let (clock, fraction) = match text.split_once('.') {
         Some((clock, fraction)) => (clock, Some(fraction)),
         None => (text, None),
@@ -278,13 +284,14 @@ fn read_time(text: &str) -> Option<Time> {
     {
         return None;
     }
-    let micro = match fraction {
+    let ticks = match fraction {
         None => 0,
         Some(digits)
-            if (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            if (1..=max_digits).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            let value: u32 = digits.parse().ok()?;
-            let scale = 10u32.pow(u32::try_from(6 - digits.len()).ok()?);
+            let value: i64 = digits.parse().ok()?;
+            let scale = 10i64.pow(u32::try_from(TICK_DIGITS - digits.len()).ok()?);
             value * scale
         }
         Some(_) => return None,
@@ -294,10 +301,11 @@ fn read_time(text: &str) -> Option<Time> {
         minute.parse().ok()?,
         second.parse().ok()?,
     );
-    if (hour, minute, second, micro) == (24, 0, 0, 0) {
+    if (hour, minute, second, ticks) == (24, 0, 0, 0) {
         return Time::from_micros(MICROS_PER_DAY);
     }
-    Time::from_hms_micro(hour, minute, second, micro)
+    let whole = Time::from_hms_micro(hour, minute, second, 0)?;
+    Time::from_ticks(whole.ticks() + ticks)
 }
 
 /// 시각 뒤의 오프셋(`+09`, `+05:30`, `-00:19:32`)을 떼어 (시각 글, 초)를 돌려준다.
@@ -328,34 +336,39 @@ fn split_offset(text: &str) -> Option<(&str, i32)> {
 }
 
 /// `YYYY-MM-DD HH:MM:SS[.소수]`과 그 날짜·시각.
-fn read_date_time(text: &str, bc: bool) -> Option<(Date, Time)> {
+fn read_date_time(text: &str, bc: bool, dialect: SqlDialect) -> Option<(Date, Time)> {
     let (date, time) = text.split_once(' ')?;
-    Some((read_ymd(date, bc)?, read_time(time.trim_start())?))
+    Some((read_ymd(date, bc)?, read_time(time.trim_start(), dialect)?))
 }
 
-fn read_timestamp(text: &str) -> Result<Timestamp, EditValueError> {
+fn read_timestamp(text: &str, dialect: SqlDialect) -> Result<Timestamp, EditValueError> {
     let (text, bc) = strip_bc(text);
-    read_date_time(text, bc)
+    read_date_time(text, bc, dialect)
         .and_then(|(date, time)| Timestamp::new(date, time))
         .ok_or(EditValueError::Timestamp)
 }
 
-fn read_timestamp_tz(text: &str) -> Result<TimestampTz, EditValueError> {
+fn read_timestamp_tz(text: &str, dialect: SqlDialect) -> Result<TimestampTz, EditValueError> {
     let (text, bc) = strip_bc(text);
     // 날짜의 `-`와 헷갈리지 않게 시각 쪽(첫 공백 뒤)에서 오프셋을 찾는다.
     let (date, rest) = text.split_once(' ').ok_or(EditValueError::TimestampTz)?;
     let (clock, offset) = split_offset(rest).ok_or(EditValueError::TimestampTz)?;
-    let (date, time) =
-        read_date_time(&format!("{date} {clock}"), bc).ok_or(EditValueError::TimestampTz)?;
-    Timestamp::new(date, time)
-        .and_then(|local| local.micros().checked_sub(i64::from(offset) * 1_000_000))
-        .map(TimestampTz::from_micros)
-        .ok_or(EditValueError::TimestampTz)
+    let (date, time) = read_date_time(&format!("{date} {clock}"), bc, dialect)
+        .ok_or(EditValueError::TimestampTz)?;
+    let at = TimestampTz::from_local(date, time, offset).ok_or(EditValueError::TimestampTz)?;
+    if dialect != SqlDialect::SqlServer {
+        return Ok(at);
+    }
+    // `datetimeoffset`은 쓴 오프셋을 분 단위로 저장한다.
+    match (offset % 60, i16::try_from(offset / 60)) {
+        (0, Ok(minutes)) => Ok(at.with_offset_minutes(minutes)),
+        _ => Err(EditValueError::TimestampTz),
+    }
 }
 
-fn read_time_tz(text: &str) -> Result<TimeTz, EditValueError> {
+fn read_time_tz(text: &str, dialect: SqlDialect) -> Result<TimeTz, EditValueError> {
     let (clock, offset) = split_offset(text).ok_or(EditValueError::TimeTz)?;
-    read_time(clock)
+    read_time(clock, dialect)
         .and_then(|time| TimeTz::new(time, offset))
         .ok_or(EditValueError::TimeTz)
 }

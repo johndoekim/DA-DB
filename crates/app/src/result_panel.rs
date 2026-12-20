@@ -48,13 +48,14 @@ use crate::export_dialog::{
 use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerSort, ServerSortRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT, Elapsed,
-    FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort, FileSource, NOTHING_TO_COPY_TEXT,
-    PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT,
-    VIEW_PENDING_TEXT, closed_export_text, connection_switched_text, copied_text, dropped_text,
-    earlier_tab_text, export_cancelled_text, export_failed_text, filtered_text,
-    finished_export_text, partial_sort_text, pinned_label, pinned_tab_text,
-    rerun_columns_changed_text, rerun_not_exported_text, result_changed_text, tab_label,
+    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
+    EXPORT_REST_CLOSED_TEXT, Elapsed, FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort,
+    FileSource, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress,
+    QUEUED_TEXT, QueryState, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
+    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_cancelled_text,
+    export_failed_text, filtered_text, finished_export_text, partial_sort_text, pinned_label,
+    pinned_tab_text, rerun_columns_changed_text, rerun_not_exported_text, result_changed_text,
+    result_label, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -193,6 +194,8 @@ pub struct ResultTableDelegate {
     progress: Progress,
     /// 마지막으로 받은 묶음의 행 수. 다음 묶음을 요청할 때를 정한다.
     last_chunk_rows: usize,
+    /// 지금 결과에서 받은 묶음 수. 둘 이상이면 사용자가 스크롤해 더 받았다.
+    chunks: usize,
     /// 지금 실행을 보낸 시각(GPUI 실행기 시계). 첫 응답을 기다리는 동안 상태 줄에 센다.
     started: Option<Instant>,
     /// 세션이 잰, 첫 응답까지 걸린 시간.
@@ -231,6 +234,7 @@ impl ResultTableDelegate {
             state: QueryState::Idle,
             progress: Progress::ONE,
             last_chunk_rows: CHUNK_ROWS,
+            chunks: 0,
             started: None,
             took: None,
             session: None,
@@ -270,6 +274,7 @@ impl ResultTableDelegate {
             share.clear();
         }
         self.rows_to_file = false;
+        self.chunks = 0;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
     }
@@ -291,6 +296,21 @@ impl ResultTableDelegate {
             rows: self.rows.row_count(),
         };
         self.next_view_job()
+    }
+
+    /// 이 표를 앞 결과 탭으로 옮긴다(#76). 실행의 상태는 새 표(`live`)가 잇는다. 받지 못한 행이 있는지(행을 파일로
+    /// 보내다 그만뒀다)와, 스크롤해 더 받았는지를 돌려준다.
+    fn hand_over(&mut self, live: &mut Self) -> (bool, bool) {
+        let done = QueryState::Done {
+            rows: self.rows.row_count(),
+        };
+        live.state = std::mem::replace(&mut self.state, done);
+        live.progress = self.progress;
+        live.started = self.started.take();
+        live.took = self.took.take();
+        live.session = self.session.take();
+        live.mode = self.mode;
+        (self.rows_to_file, self.chunks > 1)
     }
 
     /// 보이는 열의 너비(보이는 순서)로 셀 글자 수를 다시 정한다. 바뀌었으면 `true`. 열 수가 다르면(표가
@@ -1045,10 +1065,15 @@ pub enum FetchMode {
     All,
 }
 
-/// 앞 문장의 결과 탭. 첫 묶음까지만 들고, 세션과 이어져 있지 않다.
+/// 앞 결과의 탭: 앞 문장의 결과(첫 묶음까지만 든다)이거나, 마지막 문장이 낸 여러 결과 가운데 마지막이 아닌 것(받은
+/// 행을 모두 든다, #76). 세션과 이어져 있지 않다.
 struct ResultTab {
     table: Entity<TableState<ResultTableDelegate>>,
+    /// 결과를 낸 문장의 이름. 탭 줄에는 [`ResultPanel::result_label`]로 보인다.
     label: SharedString,
+    /// 결과를 낸 문장 번호와, 그 문장의 몇 번째 결과인지(둘 다 0부터). 고정 탭은 쓰지 않는다.
+    statement: usize,
+    part: usize,
     /// 첫 묶음 뒤에 행이 더 있었다(받아서 버렸다).
     truncated: bool,
     /// 결과를 낸 문장. 모르면(실행한 문장이 없다) `None`.
@@ -1101,6 +1126,8 @@ pub enum ShownTab {
 pub struct ResultPanel {
     /// 마지막 문장의 결과. 실행 상태, 진행, 시간, 세션도 이 표의 delegate가 든다.
     live: Entity<TableState<ResultTableDelegate>>,
+    /// `live`가 마지막 문장의 몇 번째(0부터) 결과인지(#76).
+    live_part: usize,
     /// 앞 문장의 결과 탭. 새로 실행하면 버린다.
     earlier: Vec<ResultTab>,
     /// 고정 탭(#82). 탭 줄 맨 앞에 있다. `고정 풀기`로 닫거나 결과 패널이 없어질 때 버린다.
@@ -1162,6 +1189,8 @@ pub struct ResultPanel {
     /// 마지막 결과를 서버에서 정렬할 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시
     /// 읽지 않으려고 둔다.
     server_sortable: Option<(u64, bool)>,
+    /// `live` 표의 구독. 표를 앞 결과 탭으로 옮기면 함께 옮긴다.
+    live_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1545,15 +1574,15 @@ fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut 
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
-        let (live, mut subscriptions) = new_table(window, cx);
+        let (live, live_subscriptions) = new_table(window, cx);
         // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다. 닫으면 가려진 SQL 탭의 패널도 바로 값을
         // 놓는다(그리지 않는 결과 패널은 그릴 때 맞추지 못한다).
-        subscriptions.push(cx.observe_global::<ValuePanelState>(|this, cx| {
+        let value_panel_changed = cx.observe_global::<ValuePanelState>(|this, cx| {
             if ValuePanelState::open(cx).is_none() {
                 this.release_value_panel(cx);
             }
             cx.notify();
-        }));
+        });
         // 마지막 문장의 결과 표가 받는 묶음을 앱 전체의 결과 메모리 셈에 더한다(22-10).
         let budget = ResultBudget::global(cx);
         live.update(cx, |table, _| {
@@ -1561,6 +1590,7 @@ impl ResultPanel {
         });
         Self {
             live,
+            live_part: 0,
             earlier: Vec::new(),
             pinned: Vec::new(),
             run_connection: SharedString::default(),
@@ -1591,7 +1621,8 @@ impl ResultPanel {
             filter_columns: None,
             sort_base: None,
             server_sortable: None,
-            _subscriptions: subscriptions,
+            live_subscriptions,
+            _subscriptions: vec![value_panel_changed],
         }
     }
 
@@ -1753,7 +1784,9 @@ impl ResultPanel {
     /// 보이는 결과를 다시 실행해 내보낼 수 있는지(#83): 마지막 문장의 결과이고 그 문장이 읽기다. 여러 문장을 실행했으면
     /// 마지막 문장만 다시 실행한다.
     fn can_rerun(&self) -> bool {
+        // 다시 실행하면 첫 결과를 내보낸다. 같은 문장의 뒤 결과를 보고 있으면 다른 결과가 된다(#76).
         self.shown == ShownTab::Live
+            && self.live_part == 0
             && !self.run_statements.is_empty()
             && self
                 .sort_base
@@ -2044,8 +2077,7 @@ impl ResultPanel {
             });
             ExportKind::Live
         } else {
-            let complete =
-                earlier_complete.unwrap_or(matches!(delegate.state, QueryState::Done { .. }));
+            let complete = earlier_complete.unwrap_or(delegate.state.received_all());
             let view = delegate.view.clone();
             let _ = to.send(ToWriter::Rows { rows, view });
             let _ = to.send(ToWriter::Finish);
@@ -2290,17 +2322,26 @@ impl ResultPanel {
                 }
                 None
             }
-            SessionEvent::End { .. } => {
+            SessionEvent::End { .. } | SessionEvent::ResultEnd { .. } => {
                 if let Some(export) = self.export.as_ref() {
                     let _ = export.to.send(ToWriter::Finish);
+                    // 문장에 남은 것이 있으면(#76) 닫는다. 파일에는 이 결과만 쓰고, 뒤 결과를 받을 표가 없다.
+                    let unfinished = matches!(event, SessionEvent::ResultEnd { .. });
+                    if unfinished {
+                        self.notice = Some(EXPORT_REST_CLOSED_TEXT.into());
+                    }
                     // 서버 쪽 실행은 끝났다. 취소할 것이 없고, 쓰는 작업이 파일을 끝내기만 기다린다.
+                    let run = export.run;
                     self.live.update(cx, |table, cx| {
                         let delegate = table.delegate_mut();
                         delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
                             .export_received_all();
+                        if let (true, Some(session)) = (unfinished, delegate.session.as_ref()) {
+                            session.close(run);
+                        }
                         cx.notify();
                     });
-                } else {
+                } else if matches!(event, SessionEvent::End { .. }) {
                     // 취소를 보냈는데 결과가 먼저 끝났다. 표에는 파일로 간 행이 빠져 있으므로 다 받은
                     // 것으로 보이지 않고 취소됨으로 끝낸다.
                     self.live.update(cx, |table, cx| {
@@ -2410,6 +2451,7 @@ impl ResultPanel {
         self.copying = None;
         self.generation += 1;
         self.earlier.clear();
+        self.live_part = 0;
         self.dropped = 0;
         self.shown = ShownTab::Live;
         self.notice = None;
@@ -2643,8 +2685,14 @@ impl ResultPanel {
         if self.live.read(cx).delegate().state.active_run() != Some(event.run()) {
             return;
         }
-        if let SessionEvent::Earlier { index, result, .. } = event {
-            self.add_earlier(index, result, window, cx);
+        if let SessionEvent::Earlier {
+            index,
+            part,
+            result,
+            ..
+        } = event
+        {
+            self.add_earlier((index, part), result, window, cx);
             return;
         }
         // 앞 결과의 남은 행을 받아서 버린 뒤 실행한다(#63, 22-1·54-1).
@@ -2657,6 +2705,8 @@ impl ResultPanel {
             return;
         };
         let columns_arrived = matches!(event, SessionEvent::Columns { .. });
+        // 열이 이미 있으면 같은 문장의 다음 결과다(#76). 새로 실행하면 표를 비운다.
+        let stay = columns_arrived && self.live_has_columns(cx) && self.keep_live(window, cx);
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.state =
@@ -2679,6 +2729,7 @@ impl ResultPanel {
                 }
                 SessionEvent::Chunk { chunk, .. } if receiving => {
                     delegate.last_chunk_rows = chunk.row_count();
+                    delegate.chunks += 1;
                     let bytes = chunk.approx_bytes();
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
@@ -2699,6 +2750,7 @@ impl ResultPanel {
                 }
                 SessionEvent::Columns { .. }
                 | SessionEvent::Chunk { .. }
+                | SessionEvent::ResultEnd { .. }
                 | SessionEvent::End { .. }
                 | SessionEvent::Command { .. }
                 | SessionEvent::Failed { .. }
@@ -2719,7 +2771,9 @@ impl ResultPanel {
         });
         // 마지막 문장의 결과가 열리면 그 탭을 보인다(취소 중에 온 열은 붙이지 않았으므로 열이 있을 때만).
         if columns_arrived && self.live_has_columns(cx) {
-            self.shown = ShownTab::Live;
+            if !stay {
+                self.shown = ShownTab::Live;
+            }
             // 다시 실행해 내보내는 실행이면 행을 표에 받지 않고 파일에 쓴다(#83).
             self.start_rerun_export(cx);
             cx.notify();
@@ -2727,23 +2781,75 @@ impl ResultPanel {
         self.stop_export_if_ended(cx);
     }
 
-    /// 앞 문장의 결과로 탭을 만들고 그 탭을 보인다. 탭 상한을 넘어 버린 결과는 수만 센다.
+    /// 같은 문장의 다음 결과가 왔다(#76). 지금 결과의 표를 앞 결과 탭으로 옮기고 새 표로 다음 결과를 받는다. 표를
+    /// 통째로 옮겨 스크롤 자리, 열 너비, 정렬, 거르기가 그대로다. 탭 상한을 넘으면 지금 결과를 버린다.
+    ///
+    /// 사용자가 스크롤해 더 받다가 다음 결과에 닿았으면 보던 표에 머문다(`true`). 그 밖은 새 결과를 보인다.
+    fn keep_live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // 고칠 수 있는 결과는 테이블 하나만 읽는 `SELECT`의 것뿐이고 그 문장은 결과를 하나만 낸다. 그래서 잃을 편집은
+        // 없고, 고칠 수 있는지 묻던 것만 거둔다.
+        self.reset_edit(cx);
+        let part = self.live_part;
+        self.live_part += 1;
+        let statement = self.labels.len().saturating_sub(1);
+        let source = self.live_source();
+        let (table, subscriptions) = new_table(window, cx);
+        let budget = ResultBudget::global(cx);
+        let kept = std::mem::replace(&mut self.live, table);
+        let kept_subscriptions = std::mem::replace(&mut self.live_subscriptions, subscriptions);
+        let (truncated, scrolled) = self.live.update(cx, |live, cx| {
+            let live = live.delegate_mut();
+            live.share = Some(BudgetShare::new(budget));
+            kept.update(cx, |kept, cx| {
+                cx.notify();
+                kept.delegate_mut().hand_over(live)
+            })
+        });
+        // 버리는 결과의 표도 새 표로 바꾼다. 그대로 쓰면 앞 결과의 선택과 스크롤 자리가 새 결과에 남는다.
+        if self.earlier.len() >= EARLIER_TABS {
+            self.dropped += 1;
+            return false;
+        }
+        let stay = scrolled && self.shown == ShownTab::Live;
+        if stay {
+            self.shown = ShownTab::Earlier(self.earlier.len());
+        }
+        self.earlier.push(ResultTab {
+            table: kept,
+            label: self.labels.last().cloned().unwrap_or_default(),
+            statement,
+            part,
+            truncated,
+            source,
+            _subscriptions: kept_subscriptions,
+        });
+        stay
+    }
+
+    /// 앞 문장의 결과로 탭을 만들고 그 탭을 보인다. 탭 상한을 넘어 버린 결과는 수만 센다. `index`는 문장 번호, `part`는
+    /// 그 문장의 몇 번째 결과인지다.
     fn add_earlier(
         &mut self,
-        index: usize,
+        (index, part): (usize, usize),
         result: EarlierResult,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let EarlierResult::Rows {
-            columns,
-            chunk,
-            truncated,
-        } = result
-        else {
-            self.dropped += 1;
-            cx.notify();
-            return;
+        let (columns, chunk, truncated) = match result {
+            EarlierResult::Rows {
+                columns,
+                chunk,
+                truncated,
+            } => (columns, chunk, truncated),
+            EarlierResult::Dropped { count } => {
+                self.dropped += count;
+                // 마지막 문장이 건너뛴 결과면 지금 결과의 번호도 그만큼 뒤다.
+                if index + 1 == self.labels.len() {
+                    self.live_part += count;
+                }
+                cx.notify();
+                return;
+            }
         };
         let (table, subscriptions) = new_table(window, cx);
         table.update(cx, |table, cx| {
@@ -2767,6 +2873,8 @@ impl ResultPanel {
         self.earlier.push(ResultTab {
             table,
             label,
+            statement: index,
+            part,
             truncated,
             source,
             _subscriptions: subscriptions,
@@ -2780,17 +2888,32 @@ impl ResultPanel {
         !self.live.read(cx).delegate().rows.columns().is_empty()
     }
 
-    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 문장 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
+    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 결과 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
     pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
-        let live = self
-            .live_has_columns(cx)
-            .then(|| self.labels.last().cloned().unwrap_or_default());
+        let live = self.live_has_columns(cx).then(|| self.live_label());
         self.pinned
             .iter()
             .map(|pinned| pinned.tab.label.clone())
-            .chain(self.earlier.iter().map(|tab| tab.label.clone()))
+            .chain(self.earlier.iter().map(|tab| self.earlier_label(tab)))
             .chain(live)
             .collect()
+    }
+
+    /// 앞 결과 탭의 이름. 문장이 결과를 여럿 냈으면 번호가 `문장-결과`다(#76).
+    fn earlier_label(&self, tab: &ResultTab) -> SharedString {
+        let live = tab.statement + 1 == self.labels.len() && self.live_part > 0;
+        let several = live
+            || self
+                .earlier
+                .iter()
+                .any(|other| other.statement == tab.statement && other.part > 0);
+        result_label(&tab.label, several.then_some(tab.part)).into()
+    }
+
+    /// 마지막 문장의 결과의 이름.
+    fn live_label(&self) -> SharedString {
+        let label = self.labels.last().cloned().unwrap_or_default();
+        result_label(&label, (self.live_part > 0).then_some(self.live_part)).into()
     }
 
     /// 탭 줄에서 `ix`번째 탭을 골랐다.
@@ -2846,10 +2969,10 @@ impl ResultPanel {
         }
         let source = self.shown_table().clone();
         let (label, truncated) = match self.shown_closed() {
-            Some(tab) => (tab.label.clone(), tab.truncated),
+            Some(tab) => (self.earlier_label(tab), tab.truncated),
             None => (
-                self.labels.last().cloned().unwrap_or_default(),
-                !matches!(source.read(cx).delegate().state, QueryState::Done { .. }),
+                self.live_label(),
+                !source.read(cx).delegate().state.received_all(),
             ),
         };
         let bytes = source.read(cx).delegate().rows.approx_bytes();
@@ -2871,6 +2994,8 @@ impl ResultPanel {
             tab: ResultTab {
                 table,
                 label: pinned_label(self.pinned.len() + 1, &label).into(),
+                statement: 0,
+                part: 0,
                 truncated,
                 source: result_source,
                 _subscriptions: subscriptions,
@@ -2938,11 +3063,14 @@ impl ResultPanel {
     fn shown_source(&self) -> Option<ResultSource> {
         match self.shown_closed() {
             Some(tab) => tab.source.clone(),
-            None => self
-                .sort_base
-                .as_ref()
-                .map(|base| ResultSource::of(&base.statement, base.dialect)),
+            None => self.live_source(),
         }
+    }
+
+    fn live_source(&self) -> Option<ResultSource> {
+        self.sort_base
+            .as_ref()
+            .map(|base| ResultSource::of(&base.statement, base.dialect))
     }
 
     #[cfg(test)]
@@ -3030,7 +3158,7 @@ impl ResultPanel {
     /// 보이는 마지막 결과를 정렬했고 그 문장을 감싸 서버에서 정렬할 수 있으면 `true`(#82). 실행 중이면 `false`다.
     /// 문장은 결과마다 한 번만 읽는다.
     fn can_server_sort(&mut self, cx: &App) -> bool {
-        if self.shown != ShownTab::Live {
+        if self.shown != ShownTab::Live || self.live_part > 0 {
             return false;
         }
         let delegate = self.live.read(cx).delegate();

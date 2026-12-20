@@ -124,7 +124,8 @@ const NOT_COLUMN_WORDS: &[&str] = &[
 ];
 
 /// 방언마다 더하는 [`NOT_COLUMN_WORDS`]. PostgreSQL `EXCLUDE`·`LIKE`, MySQL·MariaDB 인덱스(`INDEX`, `KEY`,
-/// `FULLTEXT`, `SPATIAL`)와 `LIKE`, MariaDB `PERIOD FOR`·`ADD SYSTEM VERSIONING`, `ADD PARTITION`. 다른 방언에서는
+/// `FULLTEXT`, `SPATIAL`)와 `LIKE`, MariaDB `PERIOD FOR`·`ADD SYSTEM VERSIONING`, `ADD PARTITION`, SQL Server `INDEX`·
+/// `PERIOD FOR`. 다른 방언에서는
 /// 따옴표 없는 열 이름일 수 있다(PostgreSQL·SQLite의 `key`, `index`).
 fn not_column_words(dialect: SqlDialect) -> &'static [&'static str] {
     match dialect {
@@ -140,6 +141,8 @@ fn not_column_words(dialect: SqlDialect) -> &'static [&'static str] {
             "like",
         ],
         SqlDialect::Sqlite => &[],
+        // `PERIOD FOR SYSTEM_TIME`, 테이블 안의 인덱스
+        SqlDialect::SqlServer => &["index", "period"],
     }
 }
 
@@ -168,14 +171,16 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         return nothing;
     }
 
-    // 커서 앞의 마지막 `;` 뒤부터 커서 뒤의 첫 `;` 앞까지가 커서의 문장이다.
+    // 커서 앞의 마지막 경계(`;`, 구분 줄) 뒤부터 커서 뒤의 첫 경계 앞까지가 커서의 문장이다.
+    let is_boundary =
+        |token: &Token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator);
     let start = tokens
         .iter()
-        .rposition(|token| token.kind == TokenKind::Semicolon && token.span.end <= cursor)
+        .rposition(|token| is_boundary(token) && token.span.end <= cursor)
         .map_or(0, |at| at + 1);
     let end = tokens[start..]
         .iter()
-        .position(|token| token.kind == TokenKind::Semicolon)
+        .position(is_boundary)
         .map_or(tokens.len(), |at| start + at);
     let statement = &tokens[start..end];
 

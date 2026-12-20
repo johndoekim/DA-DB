@@ -68,12 +68,12 @@ use std::time::Duration;
 use dadb_config::{Keychain, LoadedLayout, SettingsProblem, read_layout};
 use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
-use crate::cancel_probe::CANCEL_PROBE_ENV;
+use crate::cancel_probe::{CANCEL_PROBE_ENV, CANCEL_PROBE_SQL_ENV, CancelProbe, cancel_sql};
 use crate::connection_store::{CONFIG_DIR_ENV, DbeaverDir};
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
-    PROBE_CONNECT_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV, parse_probe_expand,
-    parse_probe_targets, parse_probe_tls,
+    PROBE_CONNECT_ENV, PROBE_DRIVER_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV,
+    parse_probe_expand, parse_probe_targets, parse_probe_tls,
 };
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 use crate::theme::{PROBE_THEME_ENV, parse_probe_theme};
@@ -216,8 +216,14 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
                 Some(configs)
             })
             .unwrap_or_default(),
+        driver: std::env::var(PROBE_DRIVER_ENV)
+            .ok()
+            .filter(|id| !id.is_empty()),
         expand: parse_probe_expand(std::env::var(PROBE_EXPAND_ENV).ok().as_deref()),
-        cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)),
+        cancel: probe_path(std::env::var_os(CANCEL_PROBE_ENV)).map(|path| CancelProbe {
+            path,
+            sql: cancel_sql(std::env::var(CANCEL_PROBE_SQL_ENV).ok()),
+        }),
         theme: parse_probe_theme(std::env::var(PROBE_THEME_ENV).ok().as_deref()),
         #[cfg(feature = "frame-probe")]
         scroll: probe_path(std::env::var_os(scroll_probe::SCROLL_PROBE_ENV)).map(|path| {

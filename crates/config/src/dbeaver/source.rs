@@ -39,6 +39,8 @@ pub(super) struct SourceConnection {
     pub password: Option<Password>,
     /// 사용자가 넣은 드라이버 속성의 이름.
     pub properties: Vec<String>,
+    /// SQL Server의 인증서를 검증하지 않는다(`sslTrustServerCertificate`).
+    pub trusts_server_certificate: bool,
     pub bootstrap: Bootstrap,
     pub handlers: Vec<Handler>,
 }
@@ -164,6 +166,11 @@ fn source_connection(id: &str, value: &Value) -> SourceConnection {
             .get("properties")
             .and_then(Value::as_object)
             .map_or_else(Vec::new, |properties| properties.keys().cloned().collect()),
+        trusts_server_certificate: config
+            .get("provider-properties")
+            .and_then(|properties| properties.get("sslTrustServerCertificate"))
+            .and_then(value_text)
+            .is_some_and(|text| text == "true"),
         bootstrap: Bootstrap {
             autocommit: bootstrap
                 .and_then(|bootstrap| bootstrap.get("autocommit"))

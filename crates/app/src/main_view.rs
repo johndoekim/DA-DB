@@ -36,6 +36,7 @@ use gpui_kit::{
     WindowAppearance, div, px, relative,
 };
 
+use crate::cancel_probe::CancelProbe;
 use crate::catalog_model::CatalogModel;
 use crate::cell_edit::{SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
@@ -76,6 +77,7 @@ use crate::query_state::{
 use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
+    statements_to_check,
 };
 use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
@@ -313,10 +315,12 @@ pub struct Probes {
     /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 대상마다 연결한다.
     /// 저장된 연결 목록과 키체인을 거치지 않는다.
     pub connect: Vec<ConnectionConfig>,
+    /// 측정 모드 연결의 드라이버 id(`DADB_PROBE_DRIVER`). 없으면 첫 드라이버다.
+    pub driver: Option<String>,
     /// 측정 모드 연결 뒤 스키마 트리에서 펼칠 스키마(`DADB_PROBE_EXPAND`).
     pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
-    pub cancel: Option<PathBuf>,
+    pub cancel: Option<CancelProbe>,
     /// 화면 확인용 테마 고정(`DADB_PROBE_THEME`). 있으면 OS 설정을 따르지 않는다.
     pub theme: Option<ThemeMode>,
     /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일, 창 크기, 시나리오.
@@ -461,12 +465,9 @@ impl MainView {
             },
         );
         let mut probe_query = None;
-        if let Some(path) = probes.cancel {
-            crate::cancel_probe::start(path, results.clone(), window);
-            probe_query = Some((
-                crate::cancel_probe::CANCEL_PROBE_SQL.to_owned(),
-                FetchMode::OnScroll,
-            ));
+        if let Some(probe) = probes.cancel {
+            crate::cancel_probe::start(probe.path, results.clone(), window);
+            probe_query = Some((probe.sql, FetchMode::OnScroll));
         }
         #[cfg(feature = "frame-probe")]
         if let Some(probe) = probes.scroll {
@@ -513,7 +514,8 @@ impl MainView {
                 .chain(watchers)
                 .collect(),
         };
-        if let Some(driver) = view.drivers.first().cloned() {
+        let driver = probes.driver.as_deref();
+        if let Some(driver) = crate::probe_connect::probe_driver(&view.drivers, driver) {
             let expand = probes.expand.as_deref();
             view.start_probe_connections(probes.connect, expand, &driver, window, cx);
         }
@@ -961,7 +963,7 @@ impl MainView {
             return;
         }
         let (check, losing_transaction) = {
-            let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
+            let statements = statements_to_check(&source, &ranges);
             let busy = self.busy_sql(key, cx);
             // 다시 실행은 실행 중인 문장을 취소한다. PostgreSQL 트랜잭션 안이면 트랜잭션도 잃는다(#63 최종 검토).
             let losing = cancel_loses_transaction(
@@ -3924,6 +3926,7 @@ mod tests {
     mod range;
     mod server_sort;
     mod settings;
+    mod several_results;
     mod ssh;
     mod ssh_form;
     mod switch;
@@ -6115,6 +6118,7 @@ mod tests {
         match state {
             QueryState::Running { .. }
             | QueryState::Streaming { fetching: true, .. }
+            | QueryState::AwaitingNext { .. }
             | QueryState::Cancelling { .. }
             | QueryState::Exporting { .. }
             | QueryState::ExportFinishing { .. } => false,
@@ -9475,6 +9479,43 @@ mod tests {
         );
         // 연결마다 에디터 연결과 트리 연결을 맺는다.
         settle(cx, |_| state.connects.load(Ordering::SeqCst) == 6);
+    }
+
+    /// 측정 모드 연결은 이름을 준 드라이버를 쓴다. 없는 이름이면 연결하지 않는다.
+    #[gpui_kit::test]
+    fn probe_mode_uses_named_driver(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let form = || {
+            TargetForm::Network(NetworkDefaults {
+                port: 1,
+                user: "",
+                database: "",
+            })
+        };
+        for (id, expected) in [
+            (None, [2, 0]),
+            (Some("second"), [0, 2]),
+            (Some("x"), [0, 0]),
+        ] {
+            let fx = Fixture::new();
+            let drivers = [("first", "첫째"), ("second", "둘째")]
+                .map(|(id, name)| FakeDriver::with_form(id, name, form()));
+            let states = drivers.each_ref().map(|driver| Arc::clone(&driver.state));
+            let probes = Probes {
+                connect: crate::probe_connect::parse_probe_targets("u@h:1/d", "pw")
+                    .expect("대상을 읽어야 한다"),
+                driver: id.map(str::to_owned),
+                ..Probes::default()
+            };
+
+            let (_, view) = open_with_drivers(cx, &fx, probes, drivers.into());
+            wait_saved(cx, &view);
+
+            // 연결 하나는 에디터와 트리 둘로 맺는다.
+            let connects = || states.each_ref().map(|s| s.connects.load(Ordering::SeqCst));
+            settle(cx, |_| connects() == expected);
+        }
     }
 
     /// 측정용: 관계 1만 개를 펼친 패널을 휠로 끝까지 내리며 그린 프레임의 시간. 헤드리스라 그리기(GPU)는

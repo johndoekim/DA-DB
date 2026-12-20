@@ -26,9 +26,10 @@ struct Database {
     name: &'static str,
 }
 
-/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite 확장), 옛 SQLite 연결은 DBeaver 문서의
-/// `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB 등)는 이 드라이버로 확인하지 않아 넣지 않는다.
-const DATABASES: [Database; 3] = [
+/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite, SQL Server 확장), 옛 SQLite 연결은 DBeaver
+/// 문서의 `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB, Azure SQL, Babelfish 등)는 이 드라이버로
+/// 확인하지 않아 넣지 않는다.
+const DATABASES: [Database; 4] = [
     Database {
         providers: &["postgresql"],
         drivers: &["postgres-jdbc", "postgresql"],
@@ -47,7 +48,25 @@ const DATABASES: [Database; 3] = [
         id: "sqlite",
         name: "SQLite",
     },
+    Database {
+        providers: &["sqlserver", "mssql"],
+        // 뒤의 다섯은 DBeaver가 앞의 둘로 바꾼 옛 이름이다. 옛 작업 공간의 파일에 남아 있다.
+        drivers: &[
+            "microsoft",
+            "jtds",
+            "mssql_jdbc_ms_new",
+            "mssql_jdbc_ms",
+            "mssql_jdbc_legacy",
+            "mssql_jdbc_jtds",
+            "mssql_jtds_legacy",
+        ],
+        id: "sqlserver",
+        name: "SQL Server",
+    },
 ];
+
+/// 사용자와 비밀번호로 로그인하는 인증 방식.
+const PASSWORD_AUTH_MODELS: [&str; 2] = ["native", "sqlserver_database"];
 
 /// 연결에 유형이 없을 때 DBeaver 앱이 보는 유형.
 const DEFAULT_TYPE: &str = "dev";
@@ -356,7 +375,7 @@ fn build(
         TargetForm::Network(defaults) => {
             let ssh = network_handlers(source, &mut input, notes)?;
             let (host, port, name) = address(source)?;
-            input.host = host;
+            input.host = without_instance(host, port.as_deref())?;
             input.port = port.unwrap_or_else(|| defaults.port.to_string());
             input.database = name;
             input.user = stored
@@ -375,7 +394,7 @@ fn build(
             if let Some(model) = source
                 .auth_model
                 .as_deref()
-                .filter(|model| *model != "native")
+                .filter(|model| !PASSWORD_AUTH_MODELS.contains(model))
             {
                 notes.push(format!(
                     "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었다"
@@ -439,7 +458,7 @@ fn network_handlers<'a>(
 }
 
 /// 켜진 TLS 처리기의 방식. PostgreSQL 처리기는 libpq 이름의 `sslMode`를 쓰고, MySQL 처리기는 `ssl.verify.server`
-/// (없으면 켜짐)로 서버 인증서를 검증한다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로
+/// (없으면 켜짐)로 서버 인증서를 검증한다. SQL Server 처리기는 연결의 "서버 인증서 신뢰"가 꺼져 있으면 검증한다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로
 /// 옮긴다. 검증을 끈 채 옮기면 가로채기를 막지 못하고 알아채기도 어렵다. 모르는 꼴이면 `필수`다.
 fn tls_kind(source: &SourceConnection, handler: &Handler) -> TlsKind {
     if let Some(mode) = handler.text("sslMode") {
@@ -450,8 +469,13 @@ fn tls_kind(source: &SourceConnection, handler: &Handler) -> TlsKind {
             _ => TlsKind::Require,
         };
     }
-    let mysql = source.provider.as_deref() == Some("mysql");
-    if handler.flag("ssl.verify.server").unwrap_or(mysql) {
+    let verifies = if handler.id == "mssql_ssl" {
+        !source.trusts_server_certificate
+    } else {
+        let mysql = source.provider.as_deref() == Some("mysql");
+        handler.flag("ssl.verify.server").unwrap_or(mysql)
+    };
+    if verifies {
         TlsKind::VerifyFull
     } else {
         TlsKind::Require
@@ -488,11 +512,29 @@ fn address(source: &SourceConnection) -> Result<(String, Option<String>, String)
     ))
 }
 
-/// `jdbc:<db>://호스트[:포트][/DB][?…]`.
+/// SQL Server의 `호스트\인스턴스`에서 호스트. 포트가 있으면 JDBC 드라이버도 인스턴스 이름을 보지 않는다. 없으면 이름으로 포트를
+/// 물어야(SQL Browser) 하는데 DA-DB는 하지 않는다.
+fn without_instance(host: String, port: Option<&str>) -> Result<String, String> {
+    match host.split_once('\\') {
+        None => Ok(host),
+        Some((name, _)) if port.is_some() => Ok(name.to_owned()),
+        Some((_, instance)) => Err(format!(
+            "명명된 인스턴스({instance})는 포트가 없으면 옮기지 못한다"
+        )),
+    }
+}
+
+/// `jdbc:<db>://호스트[:포트][/DB][?…]`과 SQL Server의 `…://호스트[:포트][;databaseName=DB;…]`.
 fn parse_jdbc_url(url: &str) -> Option<(String, Option<String>, String)> {
     let (_, rest) = url.strip_prefix("jdbc:")?.split_once("://")?;
-    let rest = rest.split(['?', ';']).next().unwrap_or_default();
-    let (authority, database) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut parts = rest.split(['?', ';']);
+    let place = parts.next().unwrap_or_default();
+    let (authority, database) = place.split_once('/').unwrap_or_else(|| {
+        let named = parts
+            .filter_map(|part| part.split_once('='))
+            .find(|(key, _)| ["databasename", "database"].contains(&&*key.to_ascii_lowercase()));
+        (place, named.map_or("", |(_, name)| name))
+    });
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port.to_owned())),
         None => (authority, None),
@@ -673,7 +715,8 @@ fn db_name(source: &SourceConnection) -> String {
         return database.name.to_owned();
     }
     let known = match (provider, driver) {
-        ("sqlserver" | "mssql", _) => Some("SQL Server"),
+        ("sqlserver", "azure") | ("mssql", "mssql_jdbc_azure") => Some("Azure SQL"),
+        ("sqlserver", "babelfish") => Some("Babelfish"),
         ("oracle", _) => Some("Oracle"),
         ("mysql", "mariaDB") => Some("MariaDB"),
         _ => None,

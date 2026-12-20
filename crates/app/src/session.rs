@@ -88,7 +88,10 @@ pub enum SessionEvent {
         /// 드라이버가 남은 행을 모두 받아 두었다([`ResultStream::fully_read`]). 이 결과는 쉬어도 닫지 않는다.
         fully_read: bool,
     },
-    /// 결과를 끝까지 받았다.
+    /// 결과를 끝까지 받았지만 문장이 끝나지 않았다(#76). 같은 문장의 다음 결과면 `Columns`가 다시 오고, 결과가 더
+    /// 없었으면 `End`, 나머지에서 실패하면 `Failed`가 온다.
+    ResultEnd { run: RunId },
+    /// 결과를 끝까지 받았고 문장도 끝났다.
     End { run: RunId },
     /// 열이 없는 문장이 끝났다. 마지막이 아닌 문장에서는 커밋 문장이 롤백으로 끝났을 때만 보내고 실행을 멈춘다.
     Command {
@@ -122,10 +125,12 @@ pub enum SessionEvent {
         result: Result<CommandOutcome, QueryError>,
     },
     /// 마지막이 아닌 `index`번째(0부터) 문장이 열 있는 결과를 냈다. 다음 문장을 같은 연결로 보내려면 이
-    /// 결과를 끝내야 하므로, 첫 묶음까지만 보내고 남은 행은 세션이 받아서 버린다.
+    /// 결과를 끝내야 하므로, 첫 묶음까지만 보내고 남은 행은 세션이 받아서 버린다. `part`는 그 문장의 몇 번째(0부터)
+    /// 결과인지다(#76). 마지막 문장의 결과는 탭 상한을 넘어 건너뛴 것([`EarlierResult::Dropped`])만 이렇게 온다.
     Earlier {
         run: RunId,
         index: usize,
+        part: usize,
         result: EarlierResult,
     },
     /// 셀 편집 저장이 끝났다(#71). 실패면 되돌린 결과도 든다.
@@ -227,8 +232,8 @@ pub enum EarlierResult {
         chunk: Option<ResultChunk>,
         truncated: bool,
     },
-    /// 탭 상한을 넘어 보내지 않았다. 행은 받아서 버린다.
-    Dropped,
+    /// 탭 상한을 넘어 보내지 않은 결과 `count`개. 행은 받아서 버린다. 이벤트의 `part`는 그 첫 결과의 번호다.
+    Dropped { count: usize },
 }
 
 impl SessionEvent {
@@ -238,6 +243,7 @@ impl SessionEvent {
             Self::Statement { run, .. }
             | Self::Columns { run, .. }
             | Self::Chunk { run, .. }
+            | Self::ResultEnd { run }
             | Self::End { run }
             | Self::Command { run, .. }
             | Self::Failed { run, .. }
@@ -1376,7 +1382,14 @@ async fn run_batch(
             transaction: exchange.close_rule.transaction.get(),
         });
         if index + 1 == count {
-            let flow = execute(connection, sql, first, clock, exchange).await;
+            let last = LastStatement {
+                sql,
+                index,
+                first,
+                tabs: earlier_left,
+                clock,
+            };
+            let flow = execute(connection, last, exchange).await;
             exchange.gate.end();
             return flow;
         }
@@ -1404,7 +1417,7 @@ struct PreviousStatement {
     clock: Clock,
 }
 
-/// 마지막이 아닌 문장을 실행한다. 열 있는 결과를 내면 `earlier_left`가 남았을 때 첫 묶음을
+/// 마지막이 아닌 문장을 실행한다. 열 있는 결과를 내면(여럿이면 하나씩) `earlier_left`가 남았을 때 첫 묶음을
 /// [`SessionEvent::Earlier`]로 보내고(남은 수를 하나 줄인다), 남은 행은 끝까지 받아서 버린다. 문장을 하나씩
 /// 실행했을 때와 결과가 같도록 취소하지 않는다. 다음 문장으로 가도 되면 `true`, 실패했으면 `Failed`를
 /// 보내고 `false`.
@@ -1443,46 +1456,58 @@ async fn discard(
             return false;
         }
         Ok(Execution::Command {
-            outcome: CommandOutcome::Done,
+            outcome: CommandOutcome::Done | CommandOutcome::CommitLeftOpen,
             ..
         }) => return true,
         Ok(Execution::Rows(stream)) => stream,
         Err(error) => return failed(error),
     };
-    if *earlier_left == 0 {
+    let mut shown = 0;
+    let mut dropped = 0;
+    let send = |part, result| {
         exchange.send(SessionEvent::Earlier {
             run,
             index,
-            result: EarlierResult::Dropped,
+            part,
+            result,
         });
-    } else {
-        *earlier_left -= 1;
-        let columns = Arc::clone(stream.columns());
-        let (chunk, rest) = first_rows(&mut *stream, first).await;
-        // 첫 묶음을 받았으면 뒤에서 실패해도 받은 만큼은 보인다.
-        if chunk.is_some() || matches!(rest, Rest::Finished) {
-            exchange.send(SessionEvent::Earlier {
-                run,
-                index,
-                result: EarlierResult::Rows {
-                    columns,
-                    chunk,
-                    truncated: !matches!(rest, Rest::Finished),
-                },
-            });
-        }
-        match rest {
-            Rest::Finished => return true,
-            Rest::More => {}
-            Rest::Failed(error) => return failed(error),
+    };
+    let read = async {
+        loop {
+            if *earlier_left == 0 {
+                dropped += 1;
+            } else {
+                *earlier_left -= 1;
+                let columns = Arc::clone(stream.columns());
+                let (chunk, rest) = first_rows(&mut *stream, first).await;
+                // 첫 묶음을 받았으면 뒤에서 실패해도 받은 만큼은 보인다.
+                if chunk.is_some() || matches!(rest, Rest::Finished) {
+                    let truncated = !matches!(rest, Rest::Finished);
+                    let result = EarlierResult::Rows {
+                        columns,
+                        chunk,
+                        truncated,
+                    };
+                    send(shown, result);
+                    shown += 1;
+                }
+                if let Rest::Failed(error) = rest {
+                    return Err(error);
+                }
+            }
+            while stream.next_chunk(CHUNK).await?.is_some() {}
+            if !stream.next_result().await? {
+                return Ok(());
+            }
         }
     }
-    loop {
-        match stream.next_chunk(CHUNK).await {
-            Ok(Some(_)) => {}
-            Ok(None) => break true,
-            Err(error) => break failed(error),
-        }
+    .await;
+    if dropped > 0 {
+        send(shown, EarlierResult::Dropped { count: dropped });
+    }
+    match read {
+        Ok(()) => true,
+        Err(error) => failed(error),
     }
 }
 
@@ -1527,13 +1552,12 @@ async fn first_rows(
 /// 것을 쥐지 않으므로 닫지 않는다([`ResultStream::fully_read`]).
 async fn execute(
     connection: &mut dyn Connection,
-    sql: &str,
-    first: ChunkLimit,
-    clock: Clock,
+    last: LastStatement<'_>,
     exchange: &mut Exchange<'_>,
 ) -> Flow {
+    let LastStatement { sql, clock, .. } = last;
     let run = clock.run;
-    let mut stream = match connection.execute(sql).await {
+    let stream = match connection.execute(sql).await {
         Ok(Execution::Rows(stream)) => stream,
         Ok(Execution::Command {
             rows_affected,
@@ -1558,27 +1582,39 @@ async fn execute(
         run,
         columns: Arc::clone(stream.columns()),
     });
-    if !send_chunk(&mut *stream, run, first, exchange).await {
-        return Flow::Idle;
-    }
-    let mut deadline = idle_deadline(&*stream, exchange.options.idle_close);
+    let mut results = OpenResults {
+        stream,
+        last,
+        part: 0,
+    };
+    let mut after = results.send_rows(last.first, exchange).await;
+    let mut deadline = idle_deadline(&*results.stream, exchange.options.idle_close);
     loop {
-        let received = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, exchange.commands.recv()).await,
-            None => Ok(exchange.commands.recv().await),
+        let received = match (std::mem::replace(&mut after, AfterRows::Open), deadline) {
+            (AfterRows::Over, _) => return Flow::Idle,
+            (AfterRows::Interrupted(command), _) => Ok(command),
+            (AfterRows::Open, Some(deadline)) => {
+                tokio::time::timeout_at(deadline, exchange.commands.recv()).await
+            }
+            (AfterRows::Open, None) => Ok(exchange.commands.recv().await),
         };
         let command = match received {
             Err(_) => {
                 // 행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않았을 뿐일 수 있다. 한 묶음을
                 // 더 받아 보고, 남은 행이 있을 때만 닫았다고 알린다. 그동안 화면의 취소는 명령 채널을 거치지
                 // 않으므로 막히지 않는다.
-                match stream.next_chunk(CHUNK).await {
-                    Ok(None) => exchange.send(SessionEvent::End { run }),
+                match results.stream.next_chunk(CHUNK).await {
+                    Ok(None) => {
+                        after = results.send_next_result(exchange).await;
+                        deadline = idle_deadline(&*results.stream, exchange.options.idle_close);
+                        continue;
+                    }
                     Err(error) => exchange.send(SessionEvent::Failed { run, error }),
                     Ok(Some(_)) => {
                         let how = exchange.close_rule.for_result(sql);
                         exchange.send(SessionEvent::IdleClosed { run, how });
-                        return close_open(&mut *stream, (run, sql), how, None, exchange).await;
+                        return close_open(&mut *results.stream, (run, sql), how, None, exchange)
+                            .await;
                     }
                 }
                 return Flow::Idle;
@@ -1589,10 +1625,8 @@ async fn execute(
         match command {
             Command::NextChunk { run: asked, limit } => {
                 if asked == run {
-                    if !send_chunk(&mut *stream, run, limit, exchange).await {
-                        return Flow::Idle;
-                    }
-                    deadline = idle_deadline(&*stream, exchange.options.idle_close);
+                    after = results.send_rows(limit, exchange).await;
+                    deadline = idle_deadline(&*results.stream, exchange.options.idle_close);
                 }
             }
             Command::Close { run: asked } => {
@@ -1600,7 +1634,7 @@ async fn execute(
                 if asked == run {
                     exchange.send(SessionEvent::Closed { run });
                     let how = exchange.close_rule.for_result(sql);
-                    return close_open(&mut *stream, (run, sql), how, None, exchange).await;
+                    return close_open(&mut *results.stream, (run, sql), how, None, exchange).await;
                 }
             }
             next @ (Command::Execute { .. }
@@ -1609,7 +1643,8 @@ async fn execute(
             | Command::Save { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
-                return close_open(&mut *stream, (run, sql), how, Some(next), exchange).await;
+                return close_open(&mut *results.stream, (run, sql), how, Some(next), exchange)
+                    .await;
             }
         }
     }
@@ -1668,8 +1703,8 @@ async fn close_open(
             _ => None,
         };
         tokio::select! {
-            chunk = stream.next_chunk(CHUNK) => {
-                if !matches!(chunk, Ok(Some(_))) {
+            more = skip_rows(stream) => {
+                if !matches!(more, Ok(true)) {
                     return next.map_or(Flow::Idle, Flow::Next);
                 }
             }
@@ -1731,35 +1766,206 @@ async fn wait_queued_cancel(gate: &CancelGate, queued: Option<RunId>) {
     }
 }
 
-/// 묶음 하나를 받아 보낸다. 결과가 아직 열려 있으면 `true`.
-async fn send_chunk(
-    stream: &mut dyn ResultStream,
-    run: RunId,
-    limit: ChunkLimit,
-    exchange: &Exchange<'_>,
-) -> bool {
-    match stream.next_chunk(limit).await {
-        Ok(Some(chunk)) => {
+/// 닫는 결과의 행을 한 묶음 받아서 버리거나, 다 받았으면 같은 문장의 다음 결과로 넘어간다. 문장이 끝나지 않았으면
+/// `true`.
+async fn skip_rows(stream: &mut dyn ResultStream) -> Result<bool, QueryError> {
+    match stream.next_chunk(CHUNK).await? {
+        Some(_) => Ok(true),
+        None => stream.next_result().await,
+    }
+}
+
+/// 실행의 마지막 문장.
+#[derive(Clone, Copy)]
+struct LastStatement<'a> {
+    sql: &'a str,
+    /// 실행 안의 문장 번호(0부터).
+    index: usize,
+    /// 첫 묶음 한도.
+    first: ChunkLimit,
+    /// 이 문장의 앞 결과에 줄 수 있는 탭의 수.
+    tabs: usize,
+    clock: Clock,
+}
+
+/// 마지막 문장의 열린 결과와 그 뒤의 결과들.
+struct OpenResults<'a, 'c> {
+    stream: Box<dyn ResultStream + 'c>,
+    last: LastStatement<'a>,
+    /// 지금 결과의 번호(0부터).
+    part: usize,
+}
+
+/// 결과의 행을 보낸 뒤.
+enum AfterRows {
+    /// 화면이 더 받을 결과가 열려 있다.
+    Open,
+    /// 문장이 끝났거나 실패했고 알렸다.
+    Over,
+    /// 다음 결과를 기다리는 동안 명령이 왔다. 채널이 닫혔으면 `None`이다.
+    Interrupted(Option<Command>),
+}
+
+/// 결과의 묶음 하나를 받은 뒤. 아직 보내지 않았다.
+enum Received {
+    /// 더 받을 행이 있을 수 있다.
+    Open(ResultChunk),
+    /// 이 결과의 끝까지 받았다.
+    Ended(Option<ResultChunk>),
+    Failed(QueryError),
+}
+
+/// 탭이 다 찬 뒤 한 번에 건너뛰는 결과의 최대 수. 결과를 끝없이 내는 문장도 화면이 바뀌고 닫기를 듣게 한다.
+const SKIP_AT_ONCE: usize = 1_000;
+
+impl OpenResults<'_, '_> {
+    /// 묶음 하나를 받아 보내고, 결과가 거기서 끝났으면 다음 결과로 넘어간다.
+    async fn send_rows(&mut self, limit: ChunkLimit, exchange: &mut Exchange<'_>) -> AfterRows {
+        let received = self.receive(limit).await;
+        match self.send_received(received, exchange) {
+            Some(after) => after,
+            None => self.send_next_result(exchange).await,
+        }
+    }
+
+    async fn receive(&mut self, limit: ChunkLimit) -> Received {
+        match self.stream.next_chunk(limit).await {
+            // 끝을 이미 읽었으면 바로 안다. 작은 결과가 다음 요청을 기다리지 않고 "다 받음"이 된다.
+            Ok(Some(chunk)) if self.stream.finished() => Received::Ended(Some(chunk)),
+            Ok(Some(chunk)) => Received::Open(chunk),
+            Ok(None) => Received::Ended(None),
+            Err(error) => Received::Failed(error),
+        }
+    }
+
+    /// 받은 것을 보낸다. 결과가 끝나 다음 결과로 넘어가야 하면 `None`이다.
+    fn send_received(&self, received: Received, exchange: &Exchange<'_>) -> Option<AfterRows> {
+        let run = self.last.clock.run;
+        let send = |chunk| {
             exchange.send(SessionEvent::Chunk {
                 run,
                 chunk,
-                fully_read: stream.fully_read(),
+                fully_read: self.stream.fully_read(),
             });
-            // 끝을 이미 읽었으면 바로 알린다. 작은 결과가 다음 요청을 기다리지 않고 "다 받음"이 된다.
-            if stream.finished() {
-                exchange.send(SessionEvent::End { run });
-                return false;
+        };
+        match received {
+            Received::Open(chunk) => {
+                send(chunk);
+                Some(AfterRows::Open)
             }
-            true
+            Received::Ended(chunk) => {
+                chunk.map(send);
+                None
+            }
+            Received::Failed(error) => {
+                exchange.send(SessionEvent::Failed { run, error });
+                Some(AfterRows::Over)
+            }
         }
-        Ok(None) => {
-            exchange.send(SessionEvent::End { run });
-            false
+    }
+
+    /// 결과를 다 받은 뒤: 같은 문장의 다음 결과를 열어 첫 묶음까지 보낸다(#76). 그 결과도 첫 묶음에서 끝나면 또 넘어간다.
+    /// 결과가 더 없으면 [`SessionEvent::End`]다.
+    ///
+    /// 탭이 다 찼으면 화면은 새 결과가 올 때마다 앞의 것을 버린다. 루프가 결과를 쏟아 내면 화면이 그것을 만들고 버리느라
+    /// 멈추므로, 이미 받아 둔 결과가 이어지는 동안은 보내지 않고 수만 센다([`EarlierResult::Dropped`]).
+    async fn send_next_result(&mut self, exchange: &mut Exchange<'_>) -> AfterRows {
+        let run = self.last.clock.run;
+        loop {
+            let mut next = match self.wait_next(exchange).await {
+                Ok(next) => Some(next),
+                Err(command) => return AfterRows::Interrupted(command),
+            };
+            let mut shown = None;
+            let mut skipped = 0;
+            while let Some(Ok(true)) = next {
+                if shown.is_some() {
+                    skipped += 1;
+                }
+                self.part += 1;
+                let received = self.receive(self.last.first).await;
+                let may_skip = self.part > self.last.tabs
+                    && skipped < SKIP_AT_ONCE
+                    && matches!(received, Received::Ended(_));
+                shown = Some((Arc::clone(self.stream.columns()), received));
+                next = if may_skip {
+                    next_if_ready(&mut *self.stream).await
+                } else {
+                    None
+                };
+            }
+            if skipped > 0 {
+                exchange.send(SessionEvent::Earlier {
+                    run,
+                    index: self.last.index,
+                    part: self.part - skipped,
+                    result: EarlierResult::Dropped { count: skipped },
+                });
+            }
+            if let Some((columns, received)) = shown {
+                exchange.send(SessionEvent::Columns { run, columns });
+                if let Some(after) = self.send_received(received, exchange) {
+                    return after;
+                }
+            }
+            match next {
+                None | Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    exchange.send(SessionEvent::End { run });
+                    return AfterRows::Over;
+                }
+                Some(Err(error)) => {
+                    exchange.send(SessionEvent::Failed { run, error });
+                    return AfterRows::Over;
+                }
+            }
         }
-        Err(error) => {
-            exchange.send(SessionEvent::Failed { run, error });
-            false
+    }
+
+    /// 다음 결과로 넘어가기를 기다린다. 다음 결과가 있거나 기다려야 하면(앞 결과 뒤에 오래 걸리는 문장이 있다)
+    /// [`SessionEvent::ResultEnd`]를 보내 화면이 기다리는 중임을 보인다. 결과가 하나뿐인 문장은 바로 끝을 알아 보내지 않는다.
+    ///
+    /// 그동안 이 실행을 닫거나 다른 일을 시키는 명령이 오면 기다리기를 그만두고 그 명령을 돌려준다(`Err`). 앞 결과를 파일로
+    /// 내보낸 화면은 실행 중이 아니어서 닫기를 보낸다.
+    async fn wait_next(
+        &mut self,
+        exchange: &mut Exchange<'_>,
+    ) -> Result<Result<bool, QueryError>, Option<Command>> {
+        let run = self.last.clock.run;
+        let ready = match next_if_ready(&mut *self.stream).await {
+            Some(over @ (Ok(false) | Err(_))) => return Ok(over),
+            ready => ready,
+        };
+        exchange.send(SessionEvent::ResultEnd { run });
+        let next = async {
+            match ready {
+                Some(next) => next,
+                None => self.stream.next_result().await,
+            }
+        };
+        let mut next = std::pin::pin!(next);
+        loop {
+            tokio::select! {
+                // 결과가 쉬지 않고 이어지는 문장에서도 닫기를 듣게 명령을 먼저 본다.
+                biased;
+                command = exchange.commands.recv() => match command {
+                    // 앞 결과에 보낸 늦은 요청과 이전 실행의 늦은 닫기.
+                    Some(Command::NextChunk { .. }) => {}
+                    Some(Command::Close { run: asked }) if asked != run => {}
+                    command => return Err(command),
+                },
+                next = &mut next => return Ok(next),
+            }
         }
+    }
+}
+
+/// 기다리지 않고 알 수 있으면 다음 결과로 넘어간 답.
+async fn next_if_ready(stream: &mut dyn ResultStream) -> Option<Result<bool, QueryError>> {
+    tokio::select! {
+        biased;
+        next = stream.next_result() => Some(next),
+        () = std::future::ready(()) => None,
     }
 }
 
@@ -2902,6 +3108,7 @@ mod tests {
             SessionEvent::Timing { .. } => "timing",
             SessionEvent::Columns { .. } => "columns",
             SessionEvent::Chunk { .. } => "chunk",
+            SessionEvent::ResultEnd { .. } => "result-end",
             SessionEvent::End { .. } => "end",
             SessionEvent::Command { .. } => "command",
             SessionEvent::Failed { .. } => "failed",
@@ -3058,6 +3265,7 @@ mod tests {
             SessionEvent::Earlier {
                 run: RUN,
                 index,
+                part: _,
                 result:
                     EarlierResult::Rows {
                         chunk, truncated, ..
@@ -3069,10 +3277,299 @@ mod tests {
             SessionEvent::Earlier {
                 run: RUN,
                 index,
-                result: EarlierResult::Dropped,
+                part: _,
+                result: EarlierResult::Dropped { .. },
             } => Some((*index, None)),
             _ => None,
         }
+    }
+
+    /// 문장 하나가 낸 결과들(#76): 결과마다 열과 묶음이 오고 사이에 `ResultEnd`가 있다. 행이 없는 결과와, 끝을 다음
+    /// 요청에서야 아는 결과도 같다.
+    #[tokio::test]
+    async fn statement_reports_every_result() {
+        let (session, mut events, _) = connected().await;
+        let handle = session.handle();
+
+        for (run, sql, expected) in [
+            (
+                RunId(1),
+                "fake results rows 3 | done | rows 0 | rows 5 | done",
+                vec![
+                    "columns",
+                    "chunk",
+                    "result-end",
+                    "columns",
+                    "result-end",
+                    "columns",
+                    "chunk",
+                    "end",
+                ],
+            ),
+            (
+                RunId(2),
+                "fake results rows 2 | done",
+                vec!["columns", "chunk", "end"],
+            ),
+            (
+                RunId(3),
+                "fake results rows 2 | error",
+                vec!["columns", "chunk", "failed"],
+            ),
+        ] {
+            handle.execute(run, vec![sql.into()], CHUNK, EARLIER_TABS);
+            let last = expected.last().copied().unwrap();
+            let kinds = kinds_until(&mut events, last).await;
+            assert_eq!(kinds[2..], expected, "{sql}");
+        }
+    }
+
+    /// 첫 묶음 한도에 걸린 결과는 스크롤을 기다린다. 남은 행을 다 받으면 다음 결과가 이어진다.
+    #[tokio::test]
+    async fn next_result_waits_for_remaining_rows() {
+        let (session, mut events, _) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["fake results rows 1500 | rows 2"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert_eq!(
+            kinds_until(&mut events, "chunk").await,
+            ["statement", "timing", "columns", "chunk"]
+        );
+        assert!(quiet_for(&mut events, Duration::from_millis(100)).await);
+
+        handle.next_chunk(RUN, CHUNK);
+
+        assert_eq!(chunk_rows(&next_event(&mut events).await), 500);
+        assert_eq!(
+            kinds_until(&mut events, "end").await,
+            ["result-end", "columns", "chunk", "end"]
+        );
+    }
+
+    /// 다음 결과를 기다리는 동안 화면이 알고, 취소할 수 있다.
+    #[tokio::test]
+    async fn waiting_for_next_result_is_told_and_cancellable() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["fake results rows 1 | wait | rows 1", "fake rows 1"][..1]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert_eq!(
+            kinds_until(&mut events, "result-end").await[2..],
+            ["columns", "chunk", "result-end"]
+        );
+        state.release.notify_one();
+        assert_eq!(
+            kinds_until(&mut events, "end").await,
+            ["columns", "chunk", "end"]
+        );
+
+        handle.execute(
+            RunId(2),
+            sqls(&["fake results rows 1 | wait | rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        kinds_until(&mut events, "result-end").await;
+        handle.cancel(RunId(2));
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Failed {
+                error: QueryError::Cancelled,
+                ..
+            }
+        ));
+    }
+
+    /// 마지막이 아닌 문장의 결과도 하나씩 보낸다. 탭 상한은 실행 전체로 센다. 둘째 결과에서 실패하면 실행이 멈춘다.
+    #[tokio::test]
+    async fn earlier_statement_reports_every_result() {
+        let (session, mut events, _) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["fake results rows 3 | rows 1500 | rows 4", "fake rows 1"]),
+            CHUNK,
+            2,
+        );
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let event = next_event(&mut events).await;
+            let SessionEvent::Earlier { part, .. } = event else {
+                panic!("{event:?}");
+            };
+            seen.push((part, earlier(&event)));
+        }
+        assert_eq!(
+            seen,
+            [
+                (0, Some((0, Some((3, false))))),
+                (1, Some((0, Some((1_000, true))))),
+                (2, Some((0, None)))
+            ]
+        );
+        kinds_until(&mut events, "end").await;
+
+        handle.execute(
+            RunId(2),
+            sqls(&["fake results rows 3 | error", "fake rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert_eq!(
+            kinds_until(&mut events, "failed").await,
+            ["statement", "earlier", "timing", "failed"]
+        );
+    }
+
+    /// 첫 결과를 파일로 내보낸 화면은 실행 중이 아니어서 닫기를 보낸다. 다음 결과를 기다리는 동안에도 그 닫기를 들어, 읽기
+    /// 문장이면 취소하고 다음 실행을 받는다.
+    #[tokio::test]
+    async fn close_is_heard_while_waiting_for_next_result() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["select fake results rows 1 | wait | rows 1"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        kinds_until(&mut events, "result-end").await;
+
+        // 이전 실행의 늦은 닫기와 앞 결과에 보낸 늦은 요청은 기다리기를 멈추지 않는다.
+        handle.close(RunId(0));
+        handle.next_chunk(RUN, CHUNK);
+        assert!(quiet_for(&mut events, Duration::from_millis(50)).await);
+        handle.close(RUN);
+
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Closed { run: RUN }
+        ));
+        handle.execute(RunId(2), sqls(&["fake rows 1"]), CHUNK, EARLIER_TABS);
+        kinds_until(&mut events, "end").await;
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// 탭이 다 찬 뒤 결과가 쏟아지면 건너뛴 수만 알리고 마지막 결과를 보낸다.
+    #[tokio::test]
+    async fn flood_of_results_is_counted() {
+        let (session, mut events, state) = connected().await;
+        let flood = vec!["rows 1"; 5_000].join(" | ");
+        session.handle().execute(
+            RUN,
+            vec![format!("fake results {flood} | rows 7")],
+            CHUNK,
+            2,
+        );
+
+        let mut columns = 0;
+        let mut dropped = 0;
+        let mut last_rows = 0;
+        loop {
+            match next_any_event(&mut events).await {
+                SessionEvent::Columns { .. } => columns += 1,
+                SessionEvent::Chunk { chunk, .. } => last_rows = chunk.row_count(),
+                SessionEvent::Earlier {
+                    index: 0,
+                    part,
+                    result: EarlierResult::Dropped { count },
+                    ..
+                } => {
+                    assert_eq!(part, columns + dropped, "건너뛴 첫 결과의 번호");
+                    dropped += count;
+                }
+                SessionEvent::End { .. } => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(columns + dropped, 5_001);
+        assert!(columns < 20, "{columns}");
+        assert_eq!(last_rows, 7);
+        assert_eq!(state.read_rows.load(Ordering::SeqCst), 5_007);
+    }
+
+    /// 결과를 끝없이 내는 문장도 건너뛴 수를 그때그때 알리고 닫기를 듣는다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endless_results_can_be_closed() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["select fake results rows 1 | endless"]),
+            CHUNK,
+            2,
+        );
+        let mut told = 0;
+        while told < 2 {
+            let event = next_any_event(&mut events).await;
+            told += usize::from(matches!(
+                event,
+                SessionEvent::Earlier {
+                    result: EarlierResult::Dropped { .. },
+                    ..
+                }
+            ));
+        }
+
+        handle.close(RUN);
+
+        let closed = async {
+            while !matches!(
+                next_any_event(&mut events).await,
+                SessionEvent::Closed { run: RUN }
+            ) {}
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("닫기를 들어야 한다");
+        handle.execute(RunId(2), sqls(&["fake rows 1"]), CHUNK, EARLIER_TABS);
+        kinds_until(&mut events, "end").await;
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// 쓰기가 든 문장의 열린 결과를 닫으면 취소하지 않고 뒤 결과까지 끝까지 받은 뒤 다음 문장을 실행한다.
+    #[tokio::test]
+    async fn closing_write_runs_the_rest_of_the_statement() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        handle.execute(
+            RUN,
+            sqls(&["fake results rows 1500 | rows 1200 | rows 7"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        kinds_until(&mut events, "chunk").await;
+
+        handle.execute(RunId(2), sqls(&["fake update"]), CHUNK, EARLIER_TABS);
+
+        kinds_until(&mut events, "command").await;
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(state.read_rows.load(Ordering::SeqCst), 1_500 + 1_200 + 7);
+    }
+
+    /// 쉬는 동안 끝을 확인하다 결과가 끝났으면 다음 결과로 넘어간다.
+    #[tokio::test]
+    async fn idle_check_moves_on_to_next_result() {
+        let (session, mut events, _) = connected_with(idle_after(Duration::from_millis(50))).await;
+        session.handle().execute(
+            RUN,
+            sqls(&["fake results rows 1000 lazy | rows 2"]),
+            CHUNK,
+            EARLIER_TABS,
+        );
+        assert_eq!(
+            kinds_until(&mut events, "end").await[2..],
+            ["columns", "chunk", "result-end", "columns", "chunk", "end"]
+        );
     }
 
     #[tokio::test]

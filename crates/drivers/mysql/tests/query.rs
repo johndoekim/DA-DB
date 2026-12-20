@@ -12,7 +12,7 @@ use dadb_core::{
 
 use common::{
     CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, WAIT, all_rows,
-    command, connect, native_code, numbers_sql, start,
+    command, connect, native_code, numbers_sql, remaining_rows, start,
 };
 
 async fn checks(server: Server) {
@@ -25,7 +25,8 @@ async fn checks(server: Server) {
     command_returns_affected_rows(conn).await;
     syntax_error_has_native_code(conn).await;
     unfinished_result_is_drained_before_next_query(conn).await;
-    call_returns_first_result_set(conn).await;
+    call_returns_every_result_set(conn).await;
+    dropped_results_leave_connection_usable(conn).await;
     call_reports_error_after_first_result(conn).await;
     dropped_chunk_read_keeps_connection_usable(conn).await;
     user_variable_compares_with_column(conn).await;
@@ -197,20 +198,14 @@ async fn call_reports_error_after_first_result(conn: &mut dyn Connection) {
     else {
         panic!("열 있는 결과여야 한다");
     };
-    let mut failed = None;
-    loop {
-        match stream.next_chunk(CHUNK).await {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(err) => {
-                failed = Some(err);
-                break;
-            }
-        }
-    }
-    drop(stream);
-    let err = failed.expect("뒤 결과의 에러를 알려야 한다");
+    assert_eq!(remaining_rows(stream.as_mut()).await, [[Value::Int(1)]]);
+    let err = stream
+        .next_result()
+        .await
+        .expect_err("뒤 문장의 에러를 알려야 한다");
     assert_eq!(native_code(&err), Some(1062), "{err:?}");
+    assert!(!stream.next_result().await.expect("에러 뒤에는 결과가 없다"));
+    drop(stream);
     assert_eq!(all_rows(conn, "SELECT 7").await, [[Value::Int(7)]]);
 }
 
@@ -264,10 +259,14 @@ async fn user_variable_compares_with_column(conn: &mut dyn Connection) {
     );
 }
 
-async fn call_returns_first_result_set(conn: &mut dyn Connection) {
+/// 프로시저의 결과 집합을 모두 차례로 받는다(#76). 사이의 열 없는 문장은 건너뛰고, 행이 없는 결과도 결과다.
+async fn call_returns_every_result_set(conn: &mut dyn Connection) {
     command(
         conn,
-        "CREATE PROCEDURE two() BEGIN SELECT 1 AS a; SELECT 2 AS b, 3 AS c; END",
+        concat!(
+            "CREATE PROCEDURE two() BEGIN SELECT 1 AS a; DO 1; SELECT 2 AS b, 3 AS c; ",
+            "SELECT 4 AS d FROM DUAL WHERE FALSE; END"
+        ),
     )
     .await;
     let Execution::Rows(mut stream) = conn.execute("CALL two()").await.expect("성공해야 한다")
@@ -283,6 +282,22 @@ async fn call_returns_first_result_set(conn: &mut dyn Connection) {
         .expect("묶음이 있어야 한다");
     assert_eq!(chunk.row(0).expect("값이 있어야 한다"), [Value::Int(1)]);
     assert!(stream.finished());
+
+    assert!(stream.next_result().await.expect("둘째 결과가 있다"));
+    let names: Vec<_> = stream.columns().iter().map(|c| &*c.name).collect();
+    assert_eq!(names, ["b", "c"]);
+    assert_eq!(
+        remaining_rows(stream.as_mut()).await,
+        [[Value::Int(2), Value::Int(3)]]
+    );
+    assert!(stream.next_result().await.expect("셋째 결과가 있다"));
+    assert_eq!(&*stream.columns()[0].name, "d");
+    assert_eq!(
+        remaining_rows(stream.as_mut()).await,
+        Vec::<Vec<Value>>::new()
+    );
+    assert!(!stream.next_result().await.expect("결과가 더 없다"));
+    assert!(!stream.next_result().await.expect("다시 물어도 없다"));
     drop(stream);
     assert_eq!(all_rows(conn, "SELECT 4").await, [[Value::Int(4)]]);
     // 열 있는 결과를 내지 않는 프로시저는 열 없는 결과다.
@@ -291,6 +306,50 @@ async fn call_returns_first_result_set(conn: &mut dyn Connection) {
         conn.execute("CALL none_()").await.expect("성공해야 한다"),
         Execution::Command { .. }
     ));
+}
+
+/// 첫 결과를 받다 말거나 다음 결과를 기다리다 버려도 다음 문장은 제대로 실행된다.
+async fn dropped_results_leave_connection_usable(conn: &mut dyn Connection) {
+    command(
+        conn,
+        concat!(
+            "CREATE PROCEDURE slow_second() BEGIN SELECT 1 AS a UNION ALL SELECT 2; ",
+            "SELECT SLEEP(1) AS b; SELECT 3 AS c; END"
+        ),
+    )
+    .await;
+    let one = ChunkLimit {
+        rows: 1,
+        bytes: usize::MAX,
+    };
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("CALL slow_second()")
+            .await
+            .expect("성공해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        stream.next_chunk(one).await.expect("묶음을 받아야 한다");
+    }
+    assert_eq!(all_rows(conn, "SELECT 5").await, [[Value::Int(5)]]);
+
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("CALL slow_second()")
+            .await
+            .expect("성공해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        remaining_rows(stream.as_mut()).await;
+        // 기다리다 버리고 다시 부르면 이어진다.
+        let waited = tokio::time::timeout(Duration::from_millis(100), stream.next_result()).await;
+        assert!(waited.is_err(), "둘째 문장은 1초 걸린다");
+        assert!(stream.next_result().await.expect("둘째 결과가 있다"));
+        assert_eq!(&*stream.columns()[0].name, "b");
+    }
+    assert_eq!(all_rows(conn, "SELECT 6").await, [[Value::Int(6)]]);
 }
 
 /// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.

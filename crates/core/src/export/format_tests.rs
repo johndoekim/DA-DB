@@ -169,6 +169,34 @@ fn sql_literals_follow_dialect() {
     assert_eq!(sql(&Value::Date(date(-1, 1, 1)), MySql), "'0002-01-01 BC'");
 }
 
+/// SQL Server 리터럴(#76). 날짜와 시각은 서버의 언어 설정과 상관없이 읽히는 꼴이어야 한다.
+#[test]
+fn sqlserver_literals() {
+    let ms = |value: &Value| sql(value, SqlDialect::SqlServer);
+    assert_eq!(ms(&Value::Null), "NULL");
+    assert_eq!(ms(&Value::Bool(true)), "1");
+    assert_eq!(ms(&Value::Bool(false)), "0");
+    assert_eq!(ms(&Value::Decimal("-0.50".into())), "-0.50");
+    assert_eq!(ms(&text("it's 한글\\")), "N'it''s 한글\\'");
+    // 서버가 `\`와 바로 뒤의 줄바꿈을 지우지 않게 쓴다.
+    assert_eq!(ms(&text("가\\\n")), "CAST(0x00ac5c000a00 AS nvarchar(max))");
+    assert!(ms(&text("a\\\r\n")).starts_with("CAST(0x"));
+    assert_eq!(ms(&text("a\\ \n\\\rb")), "N'a\\ \n\\\rb'");
+    assert_eq!(ms(&Value::Bytes(Box::new([1, 255]))), "0x01ff");
+    assert_eq!(ms(&Value::Bytes(Box::new([]))), "0x");
+    assert_eq!(ms(&Value::Date(date(2026, 12, 13))), "N'2026-12-13'");
+    let local = Timestamp::new(date(2026, 12, 13), time(1, 5)).unwrap();
+    assert_eq!(ms(&Value::Timestamp(local)), "N'2026-12-13T01:05:00'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
+    assert_eq!(ms(&Value::TimestampTz(utc)), "N'2026-12-13T10:00:00+09:00'");
+    assert_eq!(
+        ms(&Value::TimestampTz(utc.with_offset_minutes(-210))),
+        "N'2026-12-12T21:30:00-03:30'"
+    );
+    let tick = Time::from_ticks(time(1, 0).ticks() + 1).unwrap();
+    assert_eq!(ms(&Value::Time(tick)), "N'01:00:00.0000001'");
+}
+
 #[test]
 fn insert_prefix_quotes_column_names_only() {
     assert_eq!(
@@ -306,6 +334,11 @@ fn xlsx_dates_are_serial_numbers() {
     assert_eq!(
         cell(&Value::Time(time(6, 0))).0,
         "<c r=\"A2\" s=\"4\"><v>0.25</v></c>"
+    );
+    // 값마다 오프셋이 다르면(SQL Server `datetimeoffset`) 일련번호로는 어느 시점인지 알 수 없다.
+    assert_eq!(
+        cell(&Value::TimestampTz(utc.with_offset_minutes(0))).0,
+        text_cell("2026-12-13 03:00:00+00")
     );
     let end_of_day = Time::from_micros(86_400_000_000).unwrap();
     assert_eq!(cell(&Value::Time(end_of_day)).0, text_cell("24:00:00"));

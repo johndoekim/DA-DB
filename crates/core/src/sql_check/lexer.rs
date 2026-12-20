@@ -7,19 +7,23 @@
 
 mod mysql;
 mod sqlite;
+mod sqlserver;
 
 use std::ops::Range;
 
 use super::SqlDialect;
+pub(crate) use sqlserver::repeat_count;
 
 /// 토큰 종류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TokenKind {
     /// 키워드나 따옴표 없는 식별자.
     Word,
-    /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``, SQLite 방언은 `"…"`, `` `…` ``, `[…]`.
+    /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``, SQLite 방언은 `"…"`, `` `…` ``, `[…]`, SQL Server
+    /// 방언은 `[…]`, `"…"`.
     QuotedIdent,
-    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`.
+    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`, SQL Server
+    /// 방언은 `'…'`, `N'…'`.
     /// `body`는 따옴표 안쪽 범위다.
     Str {
         body: Range<usize>,
@@ -34,6 +38,9 @@ pub(crate) enum TokenKind {
     /// MySQL 실행 주석의 여는 표시(`/*!50001`, `/*M!`)나 닫는 `*/`. 서버에 보낼 문장 글에는 들어가야 하지만(버전
     /// 조건이 사라지면 안 된다) 판별에서는 뺀다. 안의 코드는 따로 토큰이 된다.
     ExecutableComment,
+    /// 서버에 보내지 않고 클라이언트가 읽는 줄: T-SQL 배치 구분 `GO [숫자]`, MySQL `DELIMITER …`와 그 줄로 바꾼 구분
+    /// 글자. 어느 문장에도 들지 않고 늘 문장을 끝낸다.
+    Separator,
 }
 
 /// 토큰 하나. `span`은 SQL 안의 바이트 범위다.
@@ -89,6 +96,7 @@ pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
         .run(),
         SqlDialect::MySql => mysql::lex_mysql(sql),
         SqlDialect::Sqlite => sqlite::lex_sqlite(sql),
+        SqlDialect::SqlServer => sqlserver::lex_sqlserver(sql),
     }
 }
 
@@ -271,16 +279,14 @@ impl Lexer<'_> {
     }
 }
 
-/// 따옴표 식별자(`"…"`, `` `…` ``, SQLite `[…]`)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다(`[…]`에는
-/// 이스케이프가 없다).
+/// 따옴표 식별자(`"…"`, `` `…` ``, `[…]`)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다. `[…]`는 SQL Server
+/// 방언에서만 `]]`가 `]` 하나이고, SQLite 방언의 토큰은 첫 `]`에서 끝나 `]`가 겹치지 않는다.
 pub(crate) fn quoted_ident_closed(text: &str) -> bool {
     let bytes = text.as_bytes();
     let Some(&quote) = bytes.first() else {
         return false;
     };
-    if quote == b'[' {
-        return bytes.ends_with(b"]");
-    }
+    let quote = if quote == b'[' { b']' } else { quote };
     let mut at = 1;
     while at < bytes.len() {
         if bytes[at] == quote {
@@ -296,12 +302,18 @@ pub(crate) fn quoted_ident_closed(text: &str) -> bool {
 }
 
 /// 서버가 읽는 이름. 따옴표 식별자는 따옴표를 벗기고 겹친 따옴표를 하나로 쓴다. 따옴표 없는 단어는
-/// PostgreSQL 방언은 ASCII 소문자로 바꾸고, MySQL·SQLite 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
+/// PostgreSQL 방언은 ASCII 소문자로 바꾸고, 다른 방언은 그대로 둔다(접지 않는 DB다. 비교는 `same_name`).
 pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> Box<str> {
     let text = &sql[token.span.clone()];
     if token.kind == TokenKind::QuotedIdent {
         if let Some(inner) = text.strip_prefix('[') {
-            return inner.strip_suffix(']').unwrap_or(inner).into();
+            return if quoted_ident_closed(text) {
+                inner.strip_suffix(']').unwrap_or(inner)
+            } else {
+                inner
+            }
+            .replace("]]", "]")
+            .into();
         }
         let quote = &text[..1];
         let inner = &text[1..];
@@ -314,7 +326,7 @@ pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> 
     } else {
         match dialect {
             SqlDialect::Postgres => text.to_ascii_lowercase().into(),
-            SqlDialect::MySql | SqlDialect::Sqlite => text.into(),
+            SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => text.into(),
         }
     }
 }
@@ -336,6 +348,7 @@ mod tests {
             TokenKind::Dot => ".",
             TokenKind::Other => "other",
             TokenKind::ExecutableComment => "exec",
+            TokenKind::Separator => "sep",
         }
     }
 

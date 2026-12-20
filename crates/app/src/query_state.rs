@@ -17,6 +17,10 @@ use crate::session::{RunId, SessionEvent};
 /// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
 pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
 
+/// 커밋 문장 뒤에도 트랜잭션이 열려 있을 때의 상태 줄([`CommandOutcome::CommitLeftOpen`]).
+const COMMIT_LEFT_OPEN_TEXT: &str =
+    "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다";
+
 /// 취소로 끝난 실행 뒤 연결의 트랜잭션이 없어졌을 때(서버가 트랜잭션 전체를 되돌림, 28-1)의 알림 줄. SQLite 엔진은
 /// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
 pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
@@ -118,6 +122,18 @@ pub fn save_text(
     format!("{failure}. {undo}")
 }
 
+/// 끝난 열 없는 문장의 상태 줄.
+fn command_text(rows_affected: Option<u64>, outcome: CommandOutcome) -> String {
+    match (outcome, rows_affected) {
+        (CommandOutcome::CommitRolledBack, _) => COMMIT_ROLLED_BACK_TEXT.to_owned(),
+        (CommandOutcome::CommitLeftOpen, _) => COMMIT_LEFT_OPEN_TEXT.to_owned(),
+        (CommandOutcome::Done, Some(rows)) => {
+            format!("완료: 영향받은 행 {}", with_commas_u64(rows))
+        }
+        (CommandOutcome::Done, None) => "완료".to_owned(),
+    }
+}
+
 /// 커밋·롤백 단추의 결과(#63). 알림 줄에 보인다.
 pub fn finish_text(
     kind: crate::session::FinishKind,
@@ -129,6 +145,9 @@ pub fn finish_text(
         (FinishKind::Commit, Ok(CommandOutcome::Done)) => "커밋했다".to_owned(),
         (FinishKind::Commit, Ok(CommandOutcome::CommitRolledBack)) => {
             COMMIT_ROLLED_BACK_TEXT.to_owned()
+        }
+        (FinishKind::Commit, Ok(CommandOutcome::CommitLeftOpen)) => {
+            COMMIT_LEFT_OPEN_TEXT.to_owned()
         }
         (FinishKind::Rollback, Ok(_)) => "롤백했다".to_owned(),
         (FinishKind::Commit, Err(error)) => {
@@ -206,6 +225,15 @@ pub fn tab_label(index: usize, sql: &str) -> String {
     format!("{}: {text}", index + 1)
 }
 
+/// 문장이 결과를 여럿 냈을 때(#76)의 탭 이름. `tab_label`의 문장 번호 뒤에 몇 번째(0부터 센 `part`) 결과인지 붙인다:
+/// `2-1: SELECT …`. 결과가 하나면(`None`) 그대로다.
+pub fn result_label(label: &str, part: Option<usize>) -> String {
+    match (part, label.split_once(": ")) {
+        (Some(part), Some((number, head))) => format!("{number}-{}: {head}", part + 1),
+        _ => label.to_owned(),
+    }
+}
+
 /// 앞 문장 탭의 안내 문구. `truncated`이면 첫 묶음까지만 받은 것이다.
 pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String {
     if truncated {
@@ -246,6 +274,10 @@ pub fn pinned_tab_text(connection: &str, rows: usize, columns: usize, partial: b
         format!("고정한 결과({connection}) · {size}")
     }
 }
+
+/// 결과를 여럿 내는 문장(#76)의 열린 결과를 끝까지 내보낸 뒤의 알림. 뒤 결과는 받지 않고 닫는다.
+pub const EXPORT_REST_CLOSED_TEXT: &str =
+    "내보낸 결과까지만 받고 문장을 닫았다. 뒤에 결과가 더 있으면 다시 실행해 본다";
 
 /// 복사한 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,6 +704,8 @@ pub enum QueryState {
         fetching: bool,
         fully_read: bool,
     },
+    /// 결과를 끝까지 받았고, 같은 문장의 다음 결과나 문장의 끝을 기다린다(#76).
+    AwaitingNext { run: RunId, received: usize },
     /// 결과를 끝까지 받았다.
     Done { rows: usize },
     /// 열이 없는 문장이 끝났다. 여러 문장 실행의 중간이면 커밋 문장이 롤백으로 끝나 멈춘 것이다.
@@ -774,6 +808,7 @@ impl QueryState {
         match self {
             Self::Running { run }
             | Self::Streaming { run, .. }
+            | Self::AwaitingNext { run, .. }
             | Self::Cancelling { run, .. }
             | Self::Exporting { run, .. } => Some(*run),
             Self::Idle
@@ -790,6 +825,11 @@ impl QueryState {
             | Self::Exported { .. }
             | Self::ExportFailed { .. } => None,
         }
+    }
+
+    /// 지금 결과의 행을 모두 받았는지.
+    pub fn received_all(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::AwaitingNext { .. })
     }
 
     /// 열린 결과(더 받을 행이 남음)를 `format`으로 내보내며 남은 행을 이어 받기 시작한다. 그 밖의 상태는
@@ -903,13 +943,23 @@ impl QueryState {
             return self;
         }
         match (self, event) {
-            (Self::Running { run }, SessionEvent::Columns { .. }) => Self::Streaming {
+            (
+                Self::Running { run } | Self::AwaitingNext { run, .. },
+                SessionEvent::Columns { .. },
+            ) => Self::Streaming {
                 run,
                 received: 0,
                 more: true,
                 fetching: true,
                 fully_read: false,
             },
+            // 취소 중에 같은 문장의 다음 결과가 열렸다. 앞 결과의 행은 앞 결과 탭으로 갔다.
+            (Self::Cancelling { run, .. }, SessionEvent::Columns { .. }) => {
+                Self::Cancelling { run, received: 0 }
+            }
+            (Self::Streaming { run, received, .. }, SessionEvent::ResultEnd { .. }) => {
+                Self::AwaitingNext { run, received }
+            }
             (
                 Self::Streaming { run, received, .. },
                 SessionEvent::Chunk {
@@ -930,7 +980,9 @@ impl QueryState {
                 }
             }
             (
-                Self::Streaming { received, .. } | Self::Cancelling { received, .. },
+                Self::Streaming { received, .. }
+                | Self::AwaitingNext { received, .. }
+                | Self::Cancelling { received, .. },
                 SessionEvent::End { .. },
             ) => Self::Done { rows: received },
             // 내보내는 중에는 다음 묶음을 곧바로 요청하므로 닫힐 일이 없지만, 닫혔으면 더 오지 않는다.
@@ -979,6 +1031,7 @@ impl QueryState {
         match self {
             Self::Running { .. } => Self::Cancelled { received: 0 },
             Self::Streaming { received, .. }
+            | Self::AwaitingNext { received, .. }
             | Self::Cancelling { received, .. }
             | Self::Exporting { received, .. } => Self::Cancelled { received },
             state => state,
@@ -991,9 +1044,9 @@ impl QueryState {
     pub fn request_cancel(self) -> Self {
         match self {
             Self::Running { run } => Self::Cancelling { run, received: 0 },
-            Self::Streaming { run, received, .. } | Self::Exporting { run, received, .. } => {
-                Self::Cancelling { run, received }
-            }
+            Self::Streaming { run, received, .. }
+            | Self::AwaitingNext { run, received }
+            | Self::Exporting { run, received, .. } => Self::Cancelling { run, received },
             state => state,
         }
     }
@@ -1010,7 +1063,10 @@ impl QueryState {
     /// 취소 버튼을 보여 줄 때인지. 다 받지 않은 결과가 열려 있으면 서버 쿼리가 아직 돌고 있다.
     pub fn can_cancel(&self) -> bool {
         match self {
-            Self::Running { .. } | Self::Cancelling { .. } | Self::Exporting { .. } => true,
+            Self::Running { .. }
+            | Self::AwaitingNext { .. }
+            | Self::Cancelling { .. }
+            | Self::Exporting { .. } => true,
             Self::Streaming { more, .. } => *more,
             Self::Idle
             | Self::NotConnected
@@ -1028,12 +1084,15 @@ impl QueryState {
         }
     }
 
-    /// 연결에서 일을 하는 중인지: 첫 응답을 기다리거나, 취소가 끝나기를 기다리거나, CSV로 내보내며 남은 행을
-    /// 이어 받는다. 연결 하나를 탭들이 나눠 쓸 때 다른 탭의 실행을 막는다(#61). 더 받을 행이 남은 결과를 열어
-    /// 두기만 했으면(묶음을 받는 중이어도) 아니다. 그 결과는 다른 탭이 실행하면 닫는다.
+    /// 연결에서 일을 하는 중인지: 첫 응답이나 같은 문장의 다음 결과를 기다리거나, 취소가 끝나기를 기다리거나, CSV로
+    /// 내보내며 남은 행을 이어 받는다. 연결 하나를 탭들이 나눠 쓸 때 다른 탭의 실행을 막는다(#61). 더 받을 행이 남은
+    /// 결과를 열어 두기만 했으면(묶음을 받는 중이어도) 아니다. 그 결과는 다른 탭이 실행하면 닫는다.
     pub fn is_busy(&self) -> bool {
         match self {
-            Self::Running { .. } | Self::Cancelling { .. } | Self::Exporting { .. } => true,
+            Self::Running { .. }
+            | Self::AwaitingNext { .. }
+            | Self::Cancelling { .. }
+            | Self::Exporting { .. } => true,
             Self::Idle
             | Self::NotConnected
             | Self::Streaming { .. }
@@ -1115,6 +1174,7 @@ impl QueryState {
                     format!("문장 {number}/{}에서 멈춤{ran}: {text}", progress.count)
                 }
                 Self::Streaming { .. }
+                | Self::AwaitingNext { .. }
                 | Self::Done { .. }
                 | Self::CommandDone { .. }
                 | Self::Exporting { .. }
@@ -1183,6 +1243,10 @@ impl QueryState {
                 "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫는다)",
                 with_commas(*received)
             ),
+            Self::AwaitingNext { received, .. } => format!(
+                "{}행 받음. 문장의 나머지를 실행 중…",
+                with_commas(*received)
+            ),
             Self::IdleClosed {
                 received,
                 how: CloseHow::Cancel,
@@ -1202,17 +1266,9 @@ impl QueryState {
             }
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
-                outcome: CommandOutcome::CommitRolledBack,
-                ..
-            } => COMMIT_ROLLED_BACK_TEXT.to_owned(),
-            Self::CommandDone {
-                rows_affected: Some(rows),
-                outcome: CommandOutcome::Done,
-            } => format!("완료: 영향받은 행 {}", with_commas_u64(*rows)),
-            Self::CommandDone {
-                rows_affected: None,
-                outcome: CommandOutcome::Done,
-            } => "완료".to_owned(),
+                rows_affected,
+                outcome,
+            } => command_text(*rows_affected, *outcome),
             Self::Cancelling { .. } => "취소 중…".to_owned(),
             Self::Cancelled { received } => format!("취소됨({}행 받음)", with_commas(*received)),
             Self::Failed {
@@ -1549,7 +1605,11 @@ mod tests {
 
     #[test]
     fn command_is_command_done() {
-        for outcome in [CommandOutcome::Done, CommandOutcome::CommitRolledBack] {
+        for outcome in [
+            CommandOutcome::Done,
+            CommandOutcome::CommitRolledBack,
+            CommandOutcome::CommitLeftOpen,
+        ] {
             let done = QueryState::Running { run: RUN }.on_event(&SessionEvent::Command {
                 run: RUN,
                 rows_affected: Some(3),
@@ -1667,6 +1727,14 @@ mod tests {
             }
             .status_text(0, ONE, UNKNOWN),
             "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+        );
+        assert_eq!(
+            QueryState::CommandDone {
+                rows_affected: None,
+                outcome: CommandOutcome::CommitLeftOpen
+            }
+            .status_text(0, ONE, UNKNOWN),
+            "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다"
         );
         assert_eq!(
             QueryState::Failed {
@@ -2050,6 +2118,26 @@ mod tests {
         assert_eq!(
             QueryState::Done { rows: 3 }.request_cancel(),
             QueryState::Done { rows: 3 }
+        );
+    }
+
+    /// 취소를 보낸 사이에 다음 결과가 열리면(#76) 받은 행은 그 결과부터 센다. 표도 그 결과로 바뀐다.
+    #[test]
+    fn cancelling_counts_rows_of_the_result_that_opened() {
+        let cancelling = QueryState::AwaitingNext {
+            run: RUN,
+            received: 3,
+        }
+        .request_cancel();
+
+        let opened = cancelling.on_event(&SessionEvent::Columns {
+            run: RUN,
+            columns: Arc::from([]),
+        });
+
+        assert_eq!(
+            opened.on_event(&SessionEvent::Closed { run: RUN }),
+            QueryState::Cancelled { received: 0 }
         );
     }
 
@@ -2700,6 +2788,11 @@ mod transaction_text_tests {
         assert_eq!(
             finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitRolledBack)),
             COMMIT_ROLLED_BACK_TEXT
+        );
+        // 안쪽만 닫힌 커밋을 커밋했다고 하지 않는다.
+        assert!(
+            finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitLeftOpen))
+                .contains("아직 커밋되지 않았다")
         );
         assert_eq!(
             finish_text(FinishKind::Rollback, &Ok(CommandOutcome::Done)),

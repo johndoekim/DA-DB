@@ -453,3 +453,69 @@ fn mysql_begins_implicitly_only_skips_transaction_words() {
         assert!(!begins(sql), "{sql}");
     }
 }
+
+/// `DELIMITER`는 mysql 클라이언트의 명령이라 서버에 보내지 않는다(#76, 27-7). mysqldump가 루틴을 이렇게 쓴다.
+#[test]
+fn delimiter_changes_the_statement_end() {
+    let body = "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT '//', 2;\nEND";
+    let sql = format!(
+        "DROP PROCEDURE IF EXISTS p;\nDELIMITER //\n{body} //\nSELECT 3; //\n  delimiter ;  \nSELECT 4; SELECT 5"
+    );
+    assert_eq!(
+        statements(&sql),
+        [
+            "DROP PROCEDURE IF EXISTS p",
+            body,
+            "SELECT 3;",
+            "SELECT 4",
+            "SELECT 5"
+        ]
+    );
+    // `DELIMITER ;`로 돌아오면 `;`는 다시 본문 안에서 나누지 않는다.
+    let back = "DELIMITER //\nSELECT 1//\nDELIMITER ;\nCREATE PROCEDURE q() BEGIN SELECT 1; SELECT 2; END; SELECT 3";
+    assert_eq!(
+        statements(back),
+        [
+            "SELECT 1",
+            "CREATE PROCEDURE q() BEGIN SELECT 1; SELECT 2; END",
+            "SELECT 3"
+        ]
+    );
+    let dump = "DELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 */;;\nDELIMITER ;\nSELECT 1";
+    assert_eq!(statements(dump).len(), 2);
+    // 본문을 잘못 세어도 바꾼 구분 글자에서는 늘 나눈다.
+    assert_eq!(
+        statements("DELIMITER $$\nCREATE EVENT e DO BEGIN SELECT 1 $$\nSELECT 2"),
+        ["CREATE EVENT e DO BEGIN SELECT 1", "SELECT 2"]
+    );
+    assert_eq!(kinds("DELIMITER //\nDROP TABLE t//"), [RiskKind::Drop]);
+    // `$`는 단어에 드는 글자지만, 클라이언트는 단어 안에서도 구분 글자를 찾는다.
+    assert_eq!(
+        statements("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nSELECT 2$$"),
+        ["CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"]
+    );
+}
+
+#[test]
+fn delimiter_is_a_command_only_at_a_statement_line_start() {
+    for sql in [
+        "SELECT delimiter FROM t",
+        "SELECT\nDELIMITER //",
+        "SELECT '\nDELIMITER //\n'",
+        "DELIMITER",
+        "SELECT 1; DELIMITER //",
+    ] {
+        let words = super::lexer::tokenize(sql, MY);
+        assert!(
+            words
+                .iter()
+                .all(|token| token.kind != super::lexer::TokenKind::Separator),
+            "{sql}"
+        );
+    }
+    // 커서로 고르는 문장에도 구분 글자는 들지 않는다.
+    let sql = "DELIMITER //\nCALL p(1);//\nDELIMITER ;";
+    let cursor = sql.find("CALL").unwrap();
+    let ranges = statements_to_run(sql, cursor..cursor, MY);
+    assert_eq!(&sql[ranges[0].clone()], "CALL p(1);");
+}

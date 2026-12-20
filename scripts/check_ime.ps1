@@ -659,7 +659,7 @@ Wait-Idle
 $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
 $psi.UseShellExecute = $false
 foreach ($name in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE', 'DADB_PROBE_CONNECT', 'DADB_PROBE_PASSWORD',
-  'DADB_PROBE_TLS') {
+  'DADB_PROBE_TLS', 'DADB_PROBE_DRIVER') {
   $psi.Environment.Remove($name) | Out-Null
 }
 if ($Connect) {

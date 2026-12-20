@@ -180,6 +180,50 @@ fn edit_value_rejects_bad_text() {
     }
 }
 
+/// SQL Server의 시각은 7자리 소수 초와 값마다 다른 오프셋을 담는다(#76). 고치지 않은 글은 같은 값으로 돌아온다.
+#[test]
+fn sqlserver_times_read_back_to_same_value() {
+    let at = Time::from_ticks(time(12, 34, 56, 123_456).ticks() + 7).unwrap();
+    let day = date(2026, 12, 19);
+    let instant = TimestampTz::from_utc(day, at).unwrap();
+    for (kind, value, shown) in [
+        (ColumnKind::Time, Value::Time(at), "12:34:56.1234567"),
+        (
+            ColumnKind::Timestamp,
+            Value::Timestamp(Timestamp::new(day, at).unwrap()),
+            "2026-12-19 12:34:56.1234567",
+        ),
+        (
+            ColumnKind::TimestampTz,
+            Value::TimestampTz(instant.with_offset_minutes(330)),
+            "2026-12-19 18:04:56.1234567+05:30",
+        ),
+        (
+            ColumnKind::TimestampTz,
+            Value::TimestampTz(instant.with_offset_minutes(0)),
+            "2026-12-19 12:34:56.1234567+00",
+        ),
+    ] {
+        let text = edit_text(&value, &FixedOffset::from_seconds(9 * 3600));
+        assert_eq!(text, shown);
+        assert_eq!(
+            edit_value(&text, kind, SqlDialect::SqlServer),
+            Ok(value),
+            "{text}"
+        );
+    }
+    for (text, kind, error) in [
+        ("12:00:00.12345678", ColumnKind::Time, EditValueError::Time),
+        (
+            "2026-12-19 12:00:00+00:19:32",
+            ColumnKind::TimestampTz,
+            EditValueError::TimestampTz,
+        ),
+    ] {
+        assert_eq!(edit_value(text, kind, SqlDialect::SqlServer), Err(error));
+    }
+}
+
 #[test]
 fn edit_value_error_text_says_what_to_write() {
     assert_eq!(

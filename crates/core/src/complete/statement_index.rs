@@ -5,6 +5,10 @@
 //! 깨끗한 자리)를 검사점으로 기억해 두고 커서 앞의 가장 가까운 검사점부터 나눈다. 글이 바뀌면 바뀌지 않은 앞부분
 //! 안의 검사점만 남긴다.
 //!
+//! 클라이언트 구분 줄(T-SQL `GO`, MySQL `DELIMITER`)도 문장의 경계다. 검사점에서 새로 나눈 결과가 글 전체를 나눈 것과
+//! 같아야 하므로, 구분 글자가 `;`가 아닌 동안과 `;` 뒤에 같은 줄의 글이 이어지는 자리는 검사점으로 남기지 않는다(뒤
+//! 글이 줄 처음으로 읽힌다).
+//!
 //! 나누는 범위는 검사점부터 커서 뒤 일정 길이까지다. 그 안에서 커서 뒤의 `;`를 찾지 못하면(긴 문장, 닫히지 않은
 //! 문자열) 범위를 넓혀 다시 나눈다. 범위 끝에서 잘린 토큰은 그 뒤의 `;`를 삼키므로, 찾은 `;`는 늘 글 전체를 나눈
 //! 결과와 같다.
@@ -12,7 +16,7 @@
 use std::ops::Range;
 
 use crate::sql_check::SqlDialect;
-use crate::sql_check::lexer::{TokenKind, tokenize};
+use crate::sql_check::lexer::{Token, TokenKind, tokenize};
 
 /// 검사점 사이의 최소 거리(바이트). 10 MB 글이면 검사점은 160개 안팎이다.
 const CHECKPOINT_GAP: usize = 64 * 1024;
@@ -83,12 +87,19 @@ impl StatementIndex {
             let mut stop = None;
             for token in tokenize(&chunk, self.dialect)
                 .iter()
-                .filter(|token| token.kind == TokenKind::Semicolon)
+                .filter(|token| is_boundary(token))
             {
+                // 구분 줄은 줄 끝까지 봐야 구분 줄인지 안다(`GO` 뒤의 글).
+                let cut = !reached_end && !chunk[token.span.end..].contains(['\n', '\r']);
+                if cut && token.kind == TokenKind::Separator {
+                    break;
+                }
                 let end = base + token.span.end;
                 if end <= cursor {
                     start = end;
-                    self.note(end);
+                    if self.restarts_at(&chunk, token) {
+                        self.note(end);
+                    }
                 } else {
                     stop = Some(end);
                     break;
@@ -105,6 +116,21 @@ impl StatementIndex {
         }
     }
 
+    /// `chunk`의 경계 `token` 바로 뒤부터 새로 나눠도 글 전체를 나눈 것과 같은지.
+    fn restarts_at(&self, chunk: &str, token: &Token) -> bool {
+        match self.dialect {
+            SqlDialect::Postgres | SqlDialect::Sqlite => true,
+            // 구분 글자가 `;`로 돌아온 자리여야 한다. `;;`로 바꾼 뒤의 `;;`는 아니다.
+            SqlDialect::MySql => {
+                let text = &chunk[token.span.clone()];
+                let default = token.kind == TokenKind::Semicolon
+                    || text.split_whitespace().next_back() == Some(";");
+                default && line_ends_after(chunk, token.span.end)
+            }
+            SqlDialect::SqlServer => line_ends_after(chunk, token.span.end),
+        }
+    }
+
     /// 문장 시작 자리 `at`을 검사점으로 남길지 본다. 마지막 검사점에서 충분히 멀 때만 뒤에 더한다.
     fn note(&mut self, at: usize) {
         let far = self
@@ -117,17 +143,29 @@ impl StatementIndex {
     }
 }
 
+/// 문장의 경계인 토큰인지.
+fn is_boundary(token: &Token) -> bool {
+    matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator)
+}
+
+/// `at` 뒤로 같은 줄에 글이 없는지.
+fn line_ends_after(text: &str, at: usize) -> bool {
+    text[at..]
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['\n', '\r'])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CursorStatement, StatementIndex};
+    use super::{CHECKPOINT_GAP, CursorStatement, StatementIndex, is_boundary};
     use crate::sql_check::SqlDialect;
-    use crate::sql_check::lexer::{TokenKind, tokenize};
+    use crate::sql_check::lexer::tokenize;
 
     /// 글 전체를 나눠 정한 커서 문장(끝 `;` 포함).
     fn expected(text: &str, cursor: usize, dialect: SqlDialect) -> std::ops::Range<usize> {
         let semicolons: Vec<usize> = tokenize(text, dialect)
             .iter()
-            .filter(|token| token.kind == TokenKind::Semicolon)
+            .filter(|token| is_boundary(token))
             .map(|token| token.span.end)
             .collect();
         let start = semicolons
@@ -168,14 +206,44 @@ mod tests {
     /// 무작위로 고친 큰 글에서 검사점으로 찾은 문장이 글 전체를 나눈 결과와 같다.
     #[test]
     fn matches_full_lexing_after_random_edits() {
-        let pieces = [
-            "SELECT a FROM t;\n",
-            "INSERT INTO t VALUES ('x;y');\n",
-            "/* ; */ UPDATE t SET a = 1;\n",
-            "DO $$ BEGIN PERFORM 1; END $$;\n",
-            "-- ;\nSELECT 2;\n",
-            "SELECT '긴 글;';\n",
-        ];
+        random_edits(
+            SqlDialect::Postgres,
+            &[
+                "SELECT a FROM t;\n",
+                "INSERT INTO t VALUES ('x;y');\n",
+                "/* ; */ UPDATE t SET a = 1;\n",
+                "DO $$ BEGIN PERFORM 1; END $$;\n",
+                "-- ;\nSELECT 2;\n",
+                "SELECT '긴 글;';\n",
+            ],
+        );
+        random_edits(
+            SqlDialect::SqlServer,
+            &[
+                "SELECT a FROM t;\n",
+                "SELECT 1; GO\n",
+                "SELECT [a\nGO\nb]\nGO\n",
+                "GO 3 -- 세 번\n",
+                "/* GO\n */ SELECT N'긴 글;'\n  go  \n",
+                "GO",
+            ],
+        );
+        random_edits(
+            SqlDialect::MySql,
+            &[
+                "SELECT a FROM t;\n",
+                "DELIMITER //\n",
+                "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT '//'; END//\n",
+                "DELIMITER ;\n",
+                "SELECT 1; DELIMITER $$\n",
+                "DELIMITER ;;\n",
+                "SELECT 1; SELECT 2;;\n",
+                "# 긴 글;\n",
+            ],
+        );
+    }
+
+    fn random_edits(dialect: SqlDialect, pieces: &[&str]) {
         let mut text = String::new();
         let mut seed: u64 = 7;
         let mut next = || {
@@ -185,7 +253,7 @@ mod tests {
         while text.len() < 400 * 1024 {
             text.push_str(pieces[next() % pieces.len()]);
         }
-        let mut index = StatementIndex::new(SqlDialect::Postgres);
+        let mut index = StatementIndex::new(dialect);
         for _ in 0..200 {
             // 글자 경계의 자리를 하나 골라 조각을 넣거나 지운다.
             let mut cut = next() % text.len();
@@ -211,10 +279,26 @@ mod tests {
             let found = at(&mut index, &text, cursor);
             assert_eq!(
                 found.range,
-                expected(&text, cursor, SqlDialect::Postgres),
-                "커서 {cursor}"
+                expected(&text, cursor, dialect),
+                "{dialect:?} 커서 {cursor}"
             );
             assert_eq!(found.text, text[found.range.clone()]);
+        }
+    }
+
+    /// `;`로 끝나지만 `;`가 아닌 구분 글자 뒤에서는 새로 나누지 않는다. 나누면 `;`에서 문장이 갈린다.
+    #[test]
+    fn custom_delimiter_ending_in_semicolon_is_not_a_restart() {
+        let mut text = String::from("DELIMITER ;;\n");
+        while text.len() < CHECKPOINT_GAP * 3 {
+            text.push_str("SELECT 1; SELECT 2;;\n");
+        }
+        let mut index = StatementIndex::new(SqlDialect::MySql);
+        for cursor in [text.len() - 30, text.len() - 5] {
+            assert_eq!(
+                at(&mut index, &text, cursor).range,
+                expected(&text, cursor, SqlDialect::MySql)
+            );
         }
     }
 

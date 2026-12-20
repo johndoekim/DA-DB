@@ -109,13 +109,13 @@
         "type": "dev"
       }
     },
-    "sqlserver-erp": {
-      "provider": "sqlserver",
-      "driver": "microsoft",
+    "oracle-erp": {
+      "provider": "oracle",
+      "driver": "oracle_thin",
       "name": "ERP",
       "configuration": {
         "host": "erp.example.internal",
-        "port": "1433",
+        "port": "1521",
         "database": "erp",
         "type": "dev"
       }

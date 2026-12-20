@@ -400,6 +400,30 @@ fn lite_site(marked: &str) -> CompletionSite {
 }
 
 #[test]
+fn sqlserver_keyword_list_is_sorted() {
+    let keywords = completion_keywords(SqlDialect::SqlServer);
+
+    assert!(keywords.windows(2).all(|pair| pair[0] < pair[1]));
+    for word in ["SELECT", "TOP", "MERGE", "NOLOCK", "APPLY", "TRY"] {
+        assert!(keywords.binary_search(&word).is_ok(), "{word}");
+    }
+}
+
+/// `GO` 줄은 문장의 경계라 앞 배치의 테이블이 보이지 않는다.
+#[test]
+fn go_line_bounds_the_statement() {
+    let sql = "SELECT * FROM a x\nGO\nSELECT  FROM b y";
+    let cursor = sql.rfind(" FROM").unwrap();
+    let site = completion_site(sql, cursor, SqlDialect::SqlServer);
+    let names: Vec<&str> = site
+        .relations
+        .iter()
+        .filter_map(|relation| relation.alias.as_deref())
+        .collect();
+    assert_eq!(names, ["y"]);
+}
+
+#[test]
 fn sqlite_keyword_list_is_sorted_uppercase() {
     let keywords = completion_keywords(SqlDialect::Sqlite);
 

@@ -627,3 +627,46 @@ pub(super) const SQLITE_TYPES: &[&str] = &[
     "ANY", "BLOB", "BOOLEAN", "DATE", "DATETIME", "INT", "INTEGER", "NUMERIC", "REAL", "TEXT",
     "VARCHAR",
 ];
+
+/// SQL Server 내장 타입.
+pub(super) const SQLSERVER_TYPES: &[&str] = &[
+    "BIGINT",
+    "BINARY",
+    "BIT",
+    "CHAR",
+    "DATE",
+    "DATETIME",
+    "DATETIME2",
+    "DATETIMEOFFSET",
+    "DECIMAL",
+    "FLOAT",
+    "GEOGRAPHY",
+    "GEOMETRY",
+    "HIERARCHYID",
+    "IMAGE",
+    "INT",
+    "MONEY",
+    "NCHAR",
+    "NTEXT",
+    "NUMERIC",
+    "NVARCHAR",
+    "REAL",
+    "ROWVERSION",
+    "SMALLDATETIME",
+    "SMALLINT",
+    "SMALLMONEY",
+    "SQL_VARIANT",
+    "TEXT",
+    "TIME",
+    "TINYINT",
+    "UNIQUEIDENTIFIER",
+    "VARBINARY",
+    "VARCHAR",
+    "XML",
+];
+
+/// SQL Server 내장 함수. 목록은 #77에서 채운다.
+pub(super) const SQLSERVER_FUNCTIONS: &[BuiltinFunction] = &[];
+
+/// 키워드 목록에 있지만 함수로만 쓰는 SQL Server 이름. 함수 목록과 함께 #77에서 채운다.
+pub(super) const SQLSERVER_FUNCTION_KEYWORDS: &[&str] = &[];

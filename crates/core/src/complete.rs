@@ -313,6 +313,7 @@ pub fn builtin_functions(dialect: SqlDialect) -> &'static [BuiltinFunction] {
         SqlDialect::Postgres => builtins::POSTGRES_FUNCTIONS,
         SqlDialect::MySql => builtins::MYSQL_FUNCTIONS,
         SqlDialect::Sqlite => builtins::SQLITE_FUNCTIONS,
+        SqlDialect::SqlServer => builtins::SQLSERVER_FUNCTIONS,
     }
 }
 
@@ -330,6 +331,7 @@ pub fn builtin_types(dialect: SqlDialect, slot: TypeSlot) -> impl Iterator<Item 
             (SqlDialect::MySql, TypeSlot::Column) => (builtins::MYSQL_TYPES, &[]),
             (SqlDialect::MySql, TypeSlot::Conversion) => (builtins::MYSQL_CAST_TYPES, &[]),
             (SqlDialect::Sqlite, _) => (builtins::SQLITE_TYPES, &[]),
+            (SqlDialect::SqlServer, _) => (builtins::SQLSERVER_TYPES, &[]),
         };
     list.iter()
         .copied()
@@ -351,6 +353,7 @@ pub fn is_function_keyword(dialect: SqlDialect, keyword: &str) -> bool {
         SqlDialect::Postgres => builtins::POSTGRES_FUNCTION_KEYWORDS,
         SqlDialect::MySql => builtins::MYSQL_FUNCTION_KEYWORDS,
         SqlDialect::Sqlite => builtins::SQLITE_FUNCTION_KEYWORDS,
+        SqlDialect::SqlServer => builtins::SQLSERVER_FUNCTION_KEYWORDS,
     };
     list.binary_search(&keyword).is_ok()
 }
@@ -362,6 +365,7 @@ pub fn completion_keywords(dialect: SqlDialect) -> &'static [&'static str] {
         SqlDialect::Postgres => keywords::COMPLETION_KEYWORDS,
         SqlDialect::MySql => keywords::MYSQL_COMPLETION_KEYWORDS,
         SqlDialect::Sqlite => keywords::SQLITE_COMPLETION_KEYWORDS,
+        SqlDialect::SqlServer => keywords::SQLSERVER_COMPLETION_KEYWORDS,
     }
 }
 
@@ -369,12 +373,14 @@ pub fn completion_keywords(dialect: SqlDialect) -> &'static [&'static str] {
 ///
 /// PostgreSQL 방언은 맥락이 이미 서버처럼 이름을 바꿔 주므로 글자가 같아야 한다. MySQL 방언은 열 이름이 대소문자를 가리지
 /// 않고 테이블 이름은 서버 설정(`lower_case_table_names`)에 따라 다르므로 ASCII 대소문자를 가리지 않는다. SQLite 방언도
-/// 모든 이름에서 ASCII 대소문자를 가리지 않는다.
+/// 모든 이름에서 ASCII 대소문자를 가리지 않는다. SQL Server는 DB의 콜레이션을 따르는데 기본값은 가리지 않는다.
 #[must_use]
 pub fn same_name(name: &str, stored: &str, dialect: SqlDialect) -> bool {
     match dialect {
         SqlDialect::Postgres => name == stored,
-        SqlDialect::MySql | SqlDialect::Sqlite => name.eq_ignore_ascii_case(stored),
+        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => {
+            name.eq_ignore_ascii_case(stored)
+        }
     }
 }
 

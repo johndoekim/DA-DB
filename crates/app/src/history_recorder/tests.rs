@@ -81,6 +81,7 @@ fn earlier(index: usize, rows: usize, truncated: bool) -> SessionEvent {
     SessionEvent::Earlier {
         run: RUN,
         index,
+        part: 0,
         result: EarlierResult::Rows {
             columns: Arc::from(Vec::new()),
             chunk: Some(ResultChunk::new(1, vec![Value::Int(1); rows]).unwrap()),
@@ -665,4 +666,54 @@ fn masked_save_keeps_only_error_codes() {
         )]
     );
     assert!(!format!("{entries:?}").contains("s3cr3t"));
+}
+
+/// 문장 하나가 결과를 여럿 내면(#76) 기록의 행 수는 그 합이다.
+#[test]
+fn several_results_of_one_statement_add_up() {
+    let mut recorder = started(&["call a()", "call b()"]);
+    let entries = feed(
+        &mut recorder,
+        &[
+            statement(0, 2),
+            earlier(0, 3, true),
+            earlier(0, 4, false),
+            statement(1, 2),
+            columns_of(RUN),
+            chunk_of(RUN, 2),
+            SessionEvent::ResultEnd { run: RUN },
+            columns_of(RUN),
+            chunk_of(RUN, 5),
+            SessionEvent::End { run: RUN },
+        ],
+    );
+    assert_eq!(
+        results(&entries),
+        [("call a()", rows(7, true)), ("call b()", rows(7, false))]
+    );
+}
+
+/// 탭 상한을 넘어 세션이 건너뛴 결과의 행은 세지 못한다. 더 있었다고 남긴다.
+#[test]
+fn skipped_results_are_recorded_as_more() {
+    let mut recorder = started(&["call a()"]);
+    let entries = feed(
+        &mut recorder,
+        &[
+            statement(0, 1),
+            columns_of(RUN),
+            chunk_of(RUN, 2),
+            SessionEvent::ResultEnd { run: RUN },
+            SessionEvent::Earlier {
+                run: RUN,
+                index: 0,
+                part: 1,
+                result: EarlierResult::Dropped { count: 9 },
+            },
+            columns_of(RUN),
+            chunk_of(RUN, 5),
+            SessionEvent::End { run: RUN },
+        ],
+    );
+    assert_eq!(results(&entries), [("call a()", rows(7, true))]);
 }

@@ -15,6 +15,8 @@ const ALIAS: &str = "dadb_sorted";
 /// 행을 잠그는 `FOR UPDATE`·`FOR SHARE`(MySQL `LOCK IN SHARE MODE`), 괄호 안의 쓰기, `EXPLAIN`·`SHOW`·`PRAGMA`는
 /// 감싸지 않는다. MySQL 서버는 감싼 조회의 열 이름이 겹치면 거절하므로(대소문자 무시) 그때도 `None`이다.
 ///
+/// T-SQL은 감싸지 않는다. 감싼 조회 안에 `ORDER BY`를 쓸 수 없고 이름 없는 열과 겹친 이름도 거절한다.
+///
 /// 열은 이름이 아니라 번호로 고른다(`ORDER BY 2`). 이름이 겹치거나 없는 열도 정렬할 수 있다. NULL 순서는 DB 기본값이다.
 #[must_use]
 pub fn server_sort_sql(
@@ -27,7 +29,9 @@ pub fn server_sort_sql(
     if col >= columns.len() {
         return None;
     }
-    if dialect == SqlDialect::MySql && has_duplicate_names(columns) {
+    if dialect == SqlDialect::SqlServer
+        || (dialect == SqlDialect::MySql && has_duplicate_names(columns))
+    {
         return None;
     }
     let tokens = tokenize(statement, dialect);

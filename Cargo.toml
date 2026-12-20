@@ -8,6 +8,7 @@ members = [
     "crates/drivers/postgres",
     "crates/drivers/registry",
     "crates/drivers/sqlite",
+    "crates/drivers/sqlserver",
     "crates/ssh",
 ]
 resolver = "3"
