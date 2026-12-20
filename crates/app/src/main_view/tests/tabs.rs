@@ -251,17 +251,18 @@ fn window_close_asks_each_modified_file_in_turn(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "SELECT 'b';");
 }
 
-/// 열기 창 없이 `path`를 연다(작업 공간에 바로).
+/// 열기 창 없이 `path`를 열고(작업 공간에 바로) 그 파일의 탭이 앞에 올 때까지 기다린다.
 fn open_path(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
     path: &Path,
 ) {
-    let path = path.to_owned();
     cx.update_window(handle, |_, window, cx| {
         let workspace = view.read(cx).workspace.clone();
-        workspace.update(cx, |workspace, cx| workspace.open(path, window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.open(path.to_owned(), window, cx)
+        });
     })
     .unwrap();
     settle(cx, |cx| {
@@ -271,7 +272,8 @@ fn open_path(
                 .read(cx)
                 .active_file()
                 .path
-                .is_some()
+                .as_deref()
+                == Some(path)
         })
     });
 }
