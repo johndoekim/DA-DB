@@ -10,7 +10,7 @@ use super::{
     Fixture, editor_text, let_settle, open_unsettled, open_with, press, request_close, settle,
     shown, type_sql, window_closed,
 };
-use crate::main_view::{MainView, Probes};
+use crate::main_view::{MainView, Probes, takes_typing};
 use crate::sql_workspace::{FLUSH_WAIT, SAVE_DELAY};
 
 /// 작업 공간에 탭 하나를 써 둔다.
@@ -91,6 +91,45 @@ fn editor_is_locked_until_restored(cx: &mut TestAppContext) {
     assert!(is_locked(cx, &view));
     settle(cx, |cx| !is_locked(cx, &view));
     assert_eq!(editor_text(cx, &view), "SELECT 1;");
+}
+
+/// 콜드 스타트 측정의 준비 시각은 이 조건이 처음 맞는 프레임이다.
+#[gpui_kit::test]
+fn startup_is_ready_when_the_restored_editor_has_focus(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    write_workspace(fixture.dir.path(), None, false, 0, "SELECT 1;");
+    let (handle, view) = open_unsettled(cx, &fixture);
+    let ready = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let view = view.read(cx);
+            (
+                view.editor(cx).read(cx).is_focused(window, cx),
+                takes_typing(view.workspace.read(cx), window, cx),
+            )
+        })
+        .unwrap()
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = view.read(cx).editor(cx).clone();
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+    })
+    .unwrap();
+    assert_eq!(
+        ready(cx),
+        (true, false),
+        "되살리기 전에는 포커스가 있어도 잠겨 있다"
+    );
+    settle(cx, |cx| !is_locked(cx, &view));
+    assert_eq!(ready(cx), (true, true));
+    // 다음 프레임에 화면이 포커스를 에디터로 되돌리므로 그 전에 본다.
+    let ready_without_focus = cx
+        .update_window(handle, |_, window, cx| {
+            window.blur(cx);
+            takes_typing(view.read(cx).workspace.read(cx), window, cx)
+        })
+        .unwrap();
+    assert!(!ready_without_focus);
 }
 
 #[gpui_kit::test]

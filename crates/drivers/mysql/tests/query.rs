@@ -3,13 +3,17 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use std::task::Poll;
 use std::time::Duration;
 
-use dadb_core::{ChunkLimit, ColumnKind, Connection, Execution, QueryError, Transport, Value};
+use dadb_core::{
+    ChunkLimit, ColumnKind, Connection, Execution, FixedOffset, QueryError, SortDirection,
+    SqlDialect, Transport, Value, insert_prefix, server_sort_sql, write_sql_literal,
+};
 
 use common::{
     CHUNK, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server, WAIT, all_rows,
-    command, connect, native_code, numbers_sql, start,
+    command, connect, native_code, numbers_sql, remaining_rows, start,
 };
 
 async fn checks(server: Server) {
@@ -22,11 +26,14 @@ async fn checks(server: Server) {
     command_returns_affected_rows(conn).await;
     syntax_error_has_native_code(conn).await;
     unfinished_result_is_drained_before_next_query(conn).await;
-    call_returns_first_result_set(conn).await;
+    call_returns_every_result_set(conn).await;
+    dropped_results_leave_connection_usable(conn).await;
     call_reports_error_after_first_result(conn).await;
     dropped_chunk_read_keeps_connection_usable(conn).await;
     user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
+    server_sort_sql_runs(conn, server).await;
+    insert_export_round_trips(conn).await;
     // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
     if !server.is_mariadb() {
         program_name_follows_purpose(conn, &running).await;
@@ -192,20 +199,14 @@ async fn call_reports_error_after_first_result(conn: &mut dyn Connection) {
     else {
         panic!("열 있는 결과여야 한다");
     };
-    let mut failed = None;
-    loop {
-        match stream.next_chunk(CHUNK).await {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(err) => {
-                failed = Some(err);
-                break;
-            }
-        }
-    }
-    drop(stream);
-    let err = failed.expect("뒤 결과의 에러를 알려야 한다");
+    assert_eq!(remaining_rows(stream.as_mut()).await, [[Value::Int(1)]]);
+    let err = stream
+        .next_result()
+        .await
+        .expect_err("뒤 문장의 에러를 알려야 한다");
     assert_eq!(native_code(&err), Some(1062), "{err:?}");
+    assert!(!stream.next_result().await.expect("에러 뒤에는 결과가 없다"));
+    drop(stream);
     assert_eq!(all_rows(conn, "SELECT 7").await, [[Value::Int(7)]]);
 }
 
@@ -226,17 +227,16 @@ async fn dropped_chunk_read_keeps_connection_usable(conn: &mut dyn Connection) {
         else {
             panic!("열 있는 결과여야 한다");
         };
-        // 서버가 보내기 시작할 시간을 준다. 그 뒤 짧은 제한으로 읽기를 패킷 중간에서 버린다.
+        // 서버가 보내기 시작할 시간을 준다. 그 뒤 읽기가 처음으로 데이터를 기다릴 때 버린다. 행이 소켓 버퍼보다 커서
+        // 그때는 패킷 중간이다. 제한 시간으로 버리면 빠른 연결에서는 버리기 전에 행을 다 받는다(#45).
         tokio::time::sleep(Duration::from_millis(300)).await;
-        for _ in 0..200 {
-            match tokio::time::timeout(Duration::from_micros(200), stream.next_chunk(one)).await {
-                Err(_) => {
-                    dropped = true;
-                    break;
-                }
-                Ok(Ok(Some(_))) => {}
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => panic!("{err:?}"),
+        while !dropped {
+            let mut read = std::pin::pin!(stream.next_chunk(one));
+            match std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await {
+                Poll::Pending => dropped = true,
+                Poll::Ready(Ok(Some(_))) => {}
+                Poll::Ready(Ok(None)) => break,
+                Poll::Ready(Err(err)) => panic!("{err:?}"),
             }
         }
     }
@@ -259,10 +259,14 @@ async fn user_variable_compares_with_column(conn: &mut dyn Connection) {
     );
 }
 
-async fn call_returns_first_result_set(conn: &mut dyn Connection) {
+/// 프로시저의 결과 집합을 모두 차례로 받는다(#76). 사이의 열 없는 문장은 건너뛰고, 행이 없는 결과도 결과다.
+async fn call_returns_every_result_set(conn: &mut dyn Connection) {
     command(
         conn,
-        "CREATE PROCEDURE two() BEGIN SELECT 1 AS a; SELECT 2 AS b, 3 AS c; END",
+        concat!(
+            "CREATE PROCEDURE two() BEGIN SELECT 1 AS a; DO 1; SELECT 2 AS b, 3 AS c; ",
+            "SELECT 4 AS d FROM DUAL WHERE FALSE; END"
+        ),
     )
     .await;
     let Execution::Rows(mut stream) = conn.execute("CALL two()").await.expect("성공해야 한다")
@@ -278,6 +282,22 @@ async fn call_returns_first_result_set(conn: &mut dyn Connection) {
         .expect("묶음이 있어야 한다");
     assert_eq!(chunk.row(0).expect("값이 있어야 한다"), [Value::Int(1)]);
     assert!(stream.finished());
+
+    assert!(stream.next_result().await.expect("둘째 결과가 있다"));
+    let names: Vec<_> = stream.columns().iter().map(|c| &*c.name).collect();
+    assert_eq!(names, ["b", "c"]);
+    assert_eq!(
+        remaining_rows(stream.as_mut()).await,
+        [[Value::Int(2), Value::Int(3)]]
+    );
+    assert!(stream.next_result().await.expect("셋째 결과가 있다"));
+    assert_eq!(&*stream.columns()[0].name, "d");
+    assert_eq!(
+        remaining_rows(stream.as_mut()).await,
+        Vec::<Vec<Value>>::new()
+    );
+    assert!(!stream.next_result().await.expect("결과가 더 없다"));
+    assert!(!stream.next_result().await.expect("다시 물어도 없다"));
     drop(stream);
     assert_eq!(all_rows(conn, "SELECT 4").await, [[Value::Int(4)]]);
     // 열 있는 결과를 내지 않는 프로시저는 열 없는 결과다.
@@ -286,6 +306,177 @@ async fn call_returns_first_result_set(conn: &mut dyn Connection) {
         conn.execute("CALL none_()").await.expect("성공해야 한다"),
         Execution::Command { .. }
     ));
+}
+
+/// 첫 결과를 받다 말거나 다음 결과를 기다리다 버려도 다음 문장은 제대로 실행된다.
+async fn dropped_results_leave_connection_usable(conn: &mut dyn Connection) {
+    command(
+        conn,
+        concat!(
+            "CREATE PROCEDURE slow_second() BEGIN SELECT 1 AS a UNION ALL SELECT 2; ",
+            "SELECT SLEEP(1) AS b; SELECT 3 AS c; END"
+        ),
+    )
+    .await;
+    let one = ChunkLimit {
+        rows: 1,
+        bytes: usize::MAX,
+    };
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("CALL slow_second()")
+            .await
+            .expect("성공해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        stream.next_chunk(one).await.expect("묶음을 받아야 한다");
+    }
+    assert_eq!(all_rows(conn, "SELECT 5").await, [[Value::Int(5)]]);
+
+    {
+        let Execution::Rows(mut stream) = conn
+            .execute("CALL slow_second()")
+            .await
+            .expect("성공해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        remaining_rows(stream.as_mut()).await;
+        // 기다리다 버리고 다시 부르면 이어진다.
+        let waited = tokio::time::timeout(Duration::from_millis(100), stream.next_result()).await;
+        assert!(waited.is_err(), "둘째 문장은 1초 걸린다");
+        assert!(stream.next_result().await.expect("둘째 결과가 있다"));
+        assert_eq!(&*stream.columns()[0].name, "b");
+    }
+    assert_eq!(all_rows(conn, "SELECT 6").await, [[Value::Int(6)]]);
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::MySql, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류를 서버가 받아 정렬한다(#82). `TABLE`과 `VALUES ROW`는 `MySQL`만, 행 값 목록
+/// `VALUES (…)`는 `MariaDB`만 쓴다.
+async fn server_sort_sql_runs(conn: &mut dyn Connection, server: Server) {
+    command(conn, "CREATE TABLE sort_t (id INT, name VARCHAR(10))").await;
+    command(
+        conn,
+        "INSERT INTO sort_t VALUES (1, 'b'), (3, 'a'), (2, NULL)",
+    )
+    .await;
+    let text = |value: &str| Value::Text(value.into());
+
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다.
+    let rows = server_sorted(
+        conn,
+        "SELECT id, name -- 가운데 주석\nFROM sort_t",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+    // NULL 순서는 DB 기본값이다(MySQL 오름차순은 맨 앞).
+    let rows = server_sorted(conn, "SELECT * FROM sort_t", 1, SortDirection::Ascending).await;
+    assert_eq!(rows[0], [Value::Int(2), Value::Null]);
+    let rows = server_sorted(
+        conn,
+        "WITH x AS (SELECT id FROM sort_t) SELECT id FROM x",
+        0,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(1)]);
+
+    let values = if server.is_mariadb() {
+        "VALUES (1, 'b'), (3, 'a'), (2, 'c')"
+    } else {
+        let rows = server_sorted(conn, "TABLE sort_t", 0, SortDirection::Descending).await;
+        assert_eq!(rows[0], [Value::Int(3), text("a")]);
+        "VALUES ROW(1, 'b'), ROW(3, 'a'), ROW(2, 'c')"
+    };
+    let rows = server_sorted(conn, values, 1, SortDirection::Ascending).await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+    command(conn, "DROP TABLE sort_t").await;
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::MySql,
+    );
+    let zone = FixedOffset::from_seconds(9 * 3600);
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::MySql, &zone);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 글자의 `\`와 NUL은 백슬래시 이스케이프로 쓴다.
+async fn insert_export_round_trips(conn: &mut dyn Connection) {
+    let table = "(id INT PRIMARY KEY, t TEXT, b BLOB, f DOUBLE, fl FLOAT, n DECIMAL(30,10),
+        flag BOOL, d DATE, dt DATETIME(6), ts TIMESTAMP(6) NULL, tm TIME(6), y YEAR, j JSON,
+        e ENUM('a','b'), s SET('x','y'), bits BIT(8), `select` VARCHAR(10),
+        big BIGINT UNSIGNED, vb VARBINARY(10))";
+    command(conn, &format!("CREATE TABLE export_src {table}")).await;
+    command(conn, &format!("CREATE TABLE export_dst {table}")).await;
+    command(
+        conn,
+        r#"INSERT INTO export_src VALUES
+          (1, 'it''s \\ back\nslash 한글 \0 nul', X'00FF', 1.5, 0.1,
+           12345678901234567890.0123456789, TRUE, '2026-12-03', '2026-12-03 10:20:30.123456',
+           '2026-12-03 10:20:30.5', '-01:02:03.5', 2026, '{"a": [1, "x\\"y"]}', 'b', 'x,y',
+           b'1011', 'x', 18446744073709551615, X''),
+          (2, '', X'', 1e308, 2.5, -0.5, FALSE, '1000-01-01', '1000-01-01 00:00:00',
+           '2000-01-01 00:00:00', '838:59:59', 1901, '[]', 'a', '', b'0', '', 0, X'00'),
+          (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL)"#,
+    )
+    .await;
+
+    let statements = insert_statements(conn, "SELECT * FROM export_src", "export_dst").await;
+    assert_eq!(statements.len(), 3);
+    for sql in &statements {
+        assert_eq!(command(conn, sql).await, Some(1), "{sql}");
+    }
+    assert_eq!(
+        all_rows(conn, "SELECT * FROM export_dst ORDER BY id").await,
+        all_rows(conn, "SELECT * FROM export_src ORDER BY id").await,
+    );
+    command(conn, "DROP TABLE export_src, export_dst").await;
 }
 
 async fn session_settings_are_applied(conn: &mut dyn Connection) {

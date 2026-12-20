@@ -7,9 +7,12 @@
 mod catalog;
 mod complete;
 mod connection;
+mod copy_out;
 mod driver;
+mod edit;
 mod error;
 mod export;
+mod filter;
 mod ident;
 mod result;
 mod sql_check;
@@ -17,35 +20,63 @@ mod transaction;
 mod tunnel;
 mod value;
 
-pub use catalog::{ColumnKey, ColumnMeta, Nullability, RelationInfo, RelationKind, SchemaInfo};
+pub use catalog::{
+    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap, DdlTarget,
+    ForeignTarget, GroupLevel, GroupParent, IdentityKind, IndexKey, NameScope, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationDetails, RelationInfo,
+    RelationKind, RelationSizes, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    sort_objects,
+};
 pub use complete::{
-    CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn, DerivedColumns,
-    DerivedKind, KeywordCase, MatchRank, Place, RelationPlace, RelationRef, RelationRole,
-    RelationSource, StarSources, StatementIndex, completion_keywords, completion_site,
-    is_exact_match, match_rank, rank_candidates, same_name, suggest_alias,
+    BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
+    DerivedColumns, DerivedKind, FunctionKind, KeywordCase, KeywordCaseMode, MatchRank, Place,
+    RelationPlace, RelationRef, RelationRole, RelationSource, StarSources, StatementIndex,
+    TypeSlot, builtin_functions, builtin_types, completion_keywords, completion_site,
+    is_exact_match, is_function_keyword, match_rank, rank_candidates, same_name, suggest_alias,
+    type_may_be_omitted,
 };
 pub use connection::{
     AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,
     Target, TargetKind, TlsMode,
 };
+pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
 pub use driver::{
     CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
     ResultStream, TargetForm, Transport,
 };
+pub use edit::{
+    EditRelation, EditSqlError, EditTarget, EditValueError, InsertSql, NotEditable, Reread,
+    edit_kind, edit_relation, edit_target, edit_text, edit_value, row_keys,
+};
 pub use error::{
-    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerError, TlsFailure,
+    AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerClosed,
+    ServerError, TlsFailure,
 };
-pub use export::{CSV_BOM, TextTable, write_field, write_name};
-pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier};
-pub use result::{ColumnInfo, ColumnKind, ResultChunk, ResultError, ResultRows, SortDirection};
+pub use export::{
+    CSV_BOM, CsvSeparator, TextTable, XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS,
+    XLSX_MAX_ROWS, XLSX_ROOT_RELS, XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell,
+    insert_prefix, json_keys, write_field, write_json_string, write_json_value, write_name,
+    write_sql_literal, write_xlsx_cell, write_xlsx_header, xlsx_column_name, xlsx_workbook,
+    xlsx_workbook_rels,
+};
+pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
+pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
+pub use result::{
+    ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
+    ResultRows, SortDirection,
+};
 pub use sql_check::{
-    ClientCopy, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion, begins_implicitly,
-    client_copy, find_risks, insert_after_statement, is_commit, is_read_only_sql, lifts_read_only,
-    mask_secrets, split_statements, statements_to_run,
+    ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
+    begins_implicitly, client_copy, copy_layout, copy_source_query, create_index_terms,
+    create_table_columns, create_trigger_shape, find_risks, insert_after_statement, is_commit,
+    is_read_only_sql, lifts_read_only, mask_secrets, rename_module, server_sort_sql,
+    source_relation, split_statements, statements_to_run,
 };
-pub use transaction::{CommitMode, TransactionStatus, TransactionWatch};
+pub use transaction::{CommitMode, EditTransaction, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{
-    Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, Time, TimeTz,
-    Timestamp, TimestampTz, UtcOffsetSource, Value, compare_values, display_label,
+    Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
+    Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, VIEW_LIMITS, Value, ValueSize,
+    ValueView, ViewFormat, ViewLimits, compare_values, cut_long_line, display_float, display_label,
+    hex_dump, pretty_json, pretty_xml,
 };

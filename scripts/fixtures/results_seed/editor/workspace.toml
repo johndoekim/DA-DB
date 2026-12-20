@@ -1,0 +1,7 @@
+# 문장 하나의 결과 여럿 확인용 탭(scripts/fixtures/results_seed, #76).
+version = 1
+
+[[tabs]]
+id = 1
+modified = false
+cursor = 0

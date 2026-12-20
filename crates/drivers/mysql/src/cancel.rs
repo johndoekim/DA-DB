@@ -10,7 +10,7 @@ use std::time::Duration;
 use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError};
 use dadb_driver_net::CancelRoute;
 
-use crate::command::run_command;
+use crate::command::{run_command, send_quit};
 use crate::handshake::handshake;
 
 /// 취소 전체 시간 제한. 세션은 나가 있는 취소를 최대 5초 기다린 뒤 다음 문장을 보내므로 그보다 짧게 둔다.
@@ -28,7 +28,9 @@ pub(crate) struct MySqlCancelHandle {
 }
 
 impl MySqlCancelHandle {
-    pub(crate) fn new(config: NetworkTarget, route: CancelRoute, connection_id: u32) -> Self {
+    /// 취소 연결은 DB 없이 연다. `KILL`에는 DB가 필요 없고, 프로필의 DB를 지웠거나 그 권한을 잃어도 취소가 된다(#75).
+    pub(crate) fn new(mut config: NetworkTarget, route: CancelRoute, connection_id: u32) -> Self {
+        config.database.clear();
         Self {
             config,
             route,
@@ -51,7 +53,11 @@ impl MySqlCancelHandle {
         let sql = format!("KILL QUERY {}", self.connection_id);
         match run_command(&mut killer.packets, killer.capabilities, &sql).await {
             // 연결이 이미 없으면(1094 등) 멈출 것이 없다.
-            Ok(_) | Err(QueryError::Server(_)) => Ok(()),
+            Ok(_) | Err(QueryError::Server(_)) => {
+                // 인사하지 못해도 KILL은 이미 닿았다.
+                let _ = send_quit(&mut killer.packets).await;
+                Ok(())
+            }
             Err(err) => Err(unreachable(Box::new(err))),
         }
     }
@@ -87,7 +93,7 @@ mod tests {
             port: listener.local_addr().unwrap().port(),
             user: "u".into(),
             password: Password::new("s3cr3t-pw"),
-            database: String::new(),
+            database: "profile_db".into(),
             tls: TlsMode::Disable,
             route: Route::Direct,
         };
@@ -101,6 +107,11 @@ mod tests {
 
         assert!(!shown.contains("s3cr3t-pw"), "{shown}");
         assert!(shown.contains("connection_id: 7"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn cancel_connection_opens_without_database() {
+        assert_eq!(handle().await.config.database, "");
     }
 
     #[tokio::test]

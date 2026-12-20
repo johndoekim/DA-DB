@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-08
+last_verified: 2026-12-20
 ---
 
 # 아키텍처
@@ -15,18 +15,19 @@ core 타입이나 Driver trait을 고칠 때 이 문서를 본다. 아키텍처 
 crates/
   app/          # dadb-app. GPUI 앱. 화면만 담당. core, config, ssh, dadb-drivers만 의존하고 드라이버 크레이트는 직접 의존하지 않는다
   core/         # dadb-core. 도메인 타입(ConnectionConfig, Value, ResultChunk 등)과 Driver trait, Tunnel trait
-  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50)
+  config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84), DBeaver 가져오기(dbeaver/, #74), 화면 배치(layout.toml, #85)
   ssh/          # dadb-ssh. SSH 터널(#29). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
-    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite)
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite, sqlserver)
     net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 연결 맺기(TCP, SSH 터널)와 TLS 설정·인증서 실패 분류(#27, #29)
     postgres/   # dadb-driver-postgres
     mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
     sqlite/     # dadb-driver-sqlite. SQLite 파일(#28)
+    sqlserver/  # dadb-driver-sqlserver. SQL Server(#76)
     ...         # DB별 구현(dadb-driver-*)
 ```
 
-DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절). #28(SQLite)에서 app과 config를 한 줄도 고치지 않고 파일 DB가 붙는 것을 확인했다(core에는 방언, SQLSTATE 없는 에러 표시, 정수·실수 정렬을 더했다). 목록 순서가 새 연결 대화상자의 DB 칸 순서이고, 첫 드라이버가 처음 값이자 측정 모드 연결(`DADB_PROBE_CONNECT`)의 드라이버다.
+DB를 더할 때는 드라이버 크레이트를 만들고 `dadb-drivers`의 기능과 목록에 한 줄씩 더한다. app은 고치지 않는다(CLAUDE.md 5절). #28(SQLite)에서 app과 config를 한 줄도 고치지 않고 파일 DB가 붙는 것을 확인했다(core에는 방언, SQLSTATE 없는 에러 표시, 정수·실수 정렬을 더했다). 목록 순서가 새 연결 대화상자의 DB 칸 순서이고, 첫 드라이버가 처음 값이자 측정 모드 연결(`DADB_PROBE_CONNECT`)의 드라이버다(`DADB_PROBE_DRIVER`에 드라이버 id를 넣으면 그것을 쓴다, #76).
 
 패키지 이름에는 `dadb-` 접두어를 붙인다. `core`는 Rust 내장 크레이트 이름과 겹쳐 그대로 쓸 수 없어서 모든 크레이트를 같은 규칙으로 맞췄다([Task #6 수행계획서 3.4절](../plans/task_6.md#34-패키지-이름)).
 
@@ -43,6 +44,7 @@ pub trait Driver: Send + Sync {
     fn dialect(&self) -> SqlDialect;         // 실행 전 판별에 쓰는 SQL 방언(#20)
     fn read_cancel_keeps_transaction(&self) -> bool { false }  // 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는가(#63)
     async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError>;  // 빈 DB 파일 만들기. 기본값 Unsupported(#85)
 }
 
 #[async_trait::async_trait]
@@ -52,11 +54,18 @@ pub trait Connection: Send {
     fn transaction_watch(&self) -> Arc<TransactionWatch>;  // 트랜잭션 상태 칸(#35)
     fn commit_mode(&self) -> CommitMode;     // 지금 커밋 방식: Auto, Manual(#63)
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
-    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+    async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;  // 취소 표시가 있으면 보내지 않는다(#75)
+    async fn close(&mut self) {}             // 버리기 직전의 끝 인사(MySQL COM_QUIT). 기본은 아무것도 하지 않는다(#75)
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
     async fn columns(&mut self, schema: &str, relation: &str) -> Result<Vec<ColumnMeta>, QueryError>;
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                // 자동완성(#25)
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];                // 트리 폴더(#68)
+    async fn objects(&mut self, scope: ObjectScope<'_>, group: ObjectGroup) -> Result<Vec<ObjectInfo>, QueryError>;
+    fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
+    async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
+    async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
 
 pub enum Execution<'c> {
@@ -64,7 +73,7 @@ pub enum Execution<'c> {
     Command { rows_affected: Option<u64>, outcome: CommandOutcome },  // 열이 없는 결과(UPDATE, CREATE 등)
 }
 
-pub enum CommandOutcome { Done, CommitRolledBack }  // 어떻게 끝났는지(#53)
+pub enum CommandOutcome { Done, CommitRolledBack, CommitLeftOpen }  // 어떻게 끝났는지(#53, #76)
 
 pub struct ChunkLimit { pub rows: usize, pub bytes: usize }  // 묶음 하나의 한도(#22)
 
@@ -73,6 +82,8 @@ pub trait ResultStream: Send {
     fn columns(&self) -> &Arc<[ColumnInfo]>;
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError>;
     fn finished(&self) -> bool;              // 결과의 끝을 이미 읽었는지(#22)
+    async fn next_result(&mut self) -> Result<bool, QueryError> { Ok(false) }  // 같은 문장의 다음 결과로 넘어간다(#76)
+    fn fully_read(&self) -> bool { false }   // 남은 행을 드라이버가 모두 받아 두었는지(#75)
 }
 
 #[async_trait::async_trait]
@@ -83,32 +94,54 @@ pub trait CancelHandle: Send + Sync {
 ```
 
 - **취소 핸들은 연결과 따로 있다.** 결과 스트림이 연결을 `&mut`로 빌리는 동안에도 다른 작업(화면이 보낸 취소)이 불러야 하기 때문이다. 실행하기 전에 받아 둔다.
+- **빈 DB 파일 만들기**(#85, `create_file`): 파일 DB 드라이버만 구현한다(지금은 SQLite). 기본값 `CreateFileError::Unsupported`라 네트워크 드라이버는 고치지 않는다. 이미 있는 파일은 `Exists`로 거절하고 건드리지 않는다. 에러 글에 경로를 넣지 않는다. 파일 형식은 드라이버만 알아, 파일 DB를 더해도 app을 고치지 않는다(아래 "연결 패널 편의").
 - **트랜잭션 상태 칸**(#35, `core/src/transaction.rs`): `TransactionStatus`는 `Idle`(트랜잭션 밖), `InTransaction`, `Failed`(PostgreSQL의 실패한 트랜잭션)다. `TransactionWatch`는 원자 값 하나인 칸이다. 연결할 때 만들고, 취소 핸들처럼 연결과 따로 있어 화면이 다른 스레드에서 언제든 읽는다.
   - 드라이버는 `execute`·`next_chunk`가 돌아오기 전에(에러를 돌려줄 때도) 칸을 그 응답까지의 상태로 맞춘다. 다 받지 않은 결과를 버린 뒤 드라이버가 뒤에서 남은 응답을 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
-  - 서버가 알려 준 값을 쓴다. 쿼리를 더 보내지 않는다. PostgreSQL은 `ReadyForQuery`의 상태 바이트, MySQL은 OK·EOF 패킷의 `SERVER_STATUS_IN_TRANS`, SQLite는 `sqlite3_get_autocommit`이다(아래 드라이버 절).
+  - 서버가 알려 준 값을 쓴다. 쿼리를 더 보내지 않는다. PostgreSQL은 `ReadyForQuery`의 상태 바이트, MySQL은 OK·EOF 패킷의 `SERVER_STATUS_IN_TRANS`, SQLite는 `sqlite3_get_autocommit`, SQL Server는 트랜잭션 시작·끝 알림(`ENVCHANGE`)이다(아래 드라이버 절).
 - **커밋 방식**(#63, `CommitMode`): 연결 설정의 `commit`으로 시작하고, 연결한 채 `set_commit_mode`로 바꾼다. 트리 연결(`ConnectionPurpose::Catalog`)은 늘 자동이다. 읽기 전용 연결은 저장한 값과 상관없이 자동으로 연결한다(`ConnectionProfile::effective_commit`). 커밋할 쓰기가 없는데 수동이면 조회 한 번에 트랜잭션이 열려 잠금(PostgreSQL `AccessShareLock`, MySQL 메타데이터 잠금)과 스냅숏을 쥔 채 남아 운영 DB의 `ALTER TABLE`과 그 뒤 쿼리를 막기 때문이다(최종 검토).
   - 수동이면 트랜잭션 밖의 문장 앞에서 트랜잭션을 연다. 커밋하거나 롤백할 때까지 변경이 남는다.
     - PostgreSQL과 SQLite는 드라이버가 `BEGIN`을 먼저 보낸다. 트랜잭션 명령과 트랜잭션 블록에 둘 수 없는 문장 앞에는 보내지 않는다(core `begins_implicitly`, psql `AUTOCOMMIT off`와 같은 규칙). SQLite는 `VACUUM`, `ATTACH`, `DETACH`, `PRAGMA`도 뺀다. 트랜잭션 안에서 에러가 나거나(`ATTACH`, `PRAGMA journal_mode`) 아무 일도 하지 않기 때문이다(`PRAGMA foreign_keys`).
     - MySQL·MariaDB는 서버의 `autocommit`을 끈다. DDL은 그래도 저절로 커밋된다.
-  - **읽기 취소와 트랜잭션**(`Driver::read_cancel_keeps_transaction`): 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는지다. MySQL·SQLite는 참이고, PostgreSQL은 거짓이다(트랜잭션이 실패 상태가 된다). 기본값 거짓은 받아서 버리는 쪽이라 안전하다. 세션의 열린 결과 닫기 규칙이 쓴다(아래 "app과 드라이버 연결").
+    - SQL Server는 `SET IMPLICIT_TRANSACTIONS ON`이다(#76). DDL도 트랜잭션 안이라 롤백된다.
+  - **읽기 취소와 트랜잭션**(`Driver::read_cancel_keeps_transaction`): 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는지다. MySQL·SQLite·SQL Server는 참이고, PostgreSQL은 거짓이다(트랜잭션이 실패 상태가 된다). 기본값 거짓은 받아서 버리는 쪽이라 안전하다. 세션의 열린 결과 닫기 규칙이 쓴다(아래 "app과 드라이버 연결").
 - **결과 스트림은 연결을 빌린다.** 다 받지 않은 결과가 있는 연결에서는 다음 쿼리를 실행할 수 없다. 컴파일러가 막는다.
 - **묶음 크기는 부르는 쪽이 정한다**(#22). `next_chunk`는 `limit.rows`행(0이면 1)이 모이거나, 값 바이트의 합이 `limit.bytes` 이상이 되거나, 결과가 끝나면 돌려준다. 묶음은 적어도 1행이다(행 하나가 바이트 한도보다 커도 넣는다). 바이트는 서버가 보낸 값의 크기로 센다(NULL은 0). 끝난 뒤와 에러를 돌려준 뒤에는 `None`이다.
   - **요청보다 적게 온 묶음이 끝을 뜻하지 않는다.** 바이트 한도에서 잘렸을 수 있다. 끝은 `finished()`로 안다.
+- **결과 집합 여럿**(#76, `next_result`): 문장 하나가 열 있는 결과를 여럿 낼 수 있다(SQL Server 배치, MySQL `CALL`). 지금 결과의 행을 다 받은 뒤 부르면 다음 결과를 연다. `true`면 `columns`와 `next_chunk`가 새 결과를 가리킨다. 첫 결과를 다 받기 전에는 다음 결과가 있는지 프로토콜이 알려 주지 않는다. 문장의 나머지에서 난 에러도 여기서 온다. 기본 구현은 "없음"이라 PostgreSQL·SQLite 드라이버에는 없다. 결과 목록을 한꺼번에 돌려주는 안은 다 받아야 목록이 되어 스트리밍 원칙에 어긋난다([Task #76 수행계획서](../plans/task_76.md) 3.4절).
 - **열이 없는 문장**은 끝까지 실행한 뒤 `Command`로 영향받은 행 수와 결과 갈래를 돌려준다. 열 0개인 `ResultChunk`는 만들지 않는다.
-  - **결과 갈래**(#53, `CommandOutcome`): 에러가 아닌데 보낸 것과 다르게 끝났으면 드라이버가 알린다. 지금 갈래는 `CommitRolledBack` 하나다. 커밋 문장(core `is_commit`: `COMMIT`, PostgreSQL·SQLite 방언의 `END`)을 보냈지만 서버가 롤백했다는 뜻이다. PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 태그 `ROLLBACK`으로 끝낸다(아래 PostgreSQL 드라이버 절). MySQL·SQLite에는 그런 경우가 없어 늘 `Done`이다(아래 각 드라이버 절).
+  - **결과 갈래**(#53, `CommandOutcome`): 에러가 아닌데 보낸 것과 다르게 끝났으면 드라이버가 알린다. `CommitRolledBack`은 커밋 문장(core `is_commit`: `COMMIT`, PostgreSQL·SQLite 방언의 `END`)을 보냈지만 서버가 롤백했다는 뜻이다. PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 태그 `ROLLBACK`으로 끝낸다(아래 PostgreSQL 드라이버 절). MySQL·SQLite에는 그런 경우가 없어 늘 `Done`이다(아래 각 드라이버 절). `CommitLeftOpen`은 커밋 문장을 보냈지만 트랜잭션이 아직 열려 있다는 뜻이다(#76, SQL Server의 겹친 트랜잭션).
   - 갈래를 칸으로 둔 것은 "열 없는 문장이 끝났다"는 뜻을 그대로 두고 어떻게 끝났는지만 더하려는 것이다. 태그 문자열을 올리면 화면이 DB마다 태그를 풀어야 한다. 검토한 안은 [Task #53 수행계획서](../plans/task_53.md) 3.2절에 있다.
 - **오래 걸리는 쿼리는 `execute`에서도 기다릴 수 있다.** PostgreSQL 서버는 출력 버퍼(약 8KB)가 차거나 문장이 끝날 때 응답을 보낸다. 그래서 `SELECT pg_sleep(60)`은 `execute`가 60초를 기다리고, 작은 행을 천천히 내는 쿼리는 첫 행이 일찍 만들어져도 문장이 끝날 때 한꺼번에 온다. 클라이언트 쪽에서 "받아 둔 행을 먼저 보여 주기"로는 첫 화면을 앞당길 수 없다. 화면은 `execute`를 부른 때부터 실행 중으로 보여야 하고, 취소 핸들은 `execute`와 `next_chunk` 어느 쪽을 기다리든 쓸 수 있다.
-- **결과를 다 받지 않고 버리면** PostgreSQL 드라이버는 남은 행을 받아서 버린다. 그동안 같은 연결의 다음 쿼리는 기다린다. 그래서 화면은 실행 중이거나 결과를 열고 있는 세션을 버리거나 다시 실행할 때 먼저 취소를 보낸다(#9, 아래 "app과 드라이버 연결").
+- **결과를 다 받지 않고 버리면** PostgreSQL 드라이버는 남은 행을 받아서 버린다. 그동안 같은 연결의 다음 쿼리는 기다린다(다음 `execute`가 끝을 기다린 뒤 보낸다, #75). 그래서 화면은 실행 중이거나 결과를 열고 있는 세션을 버리거나 다시 실행할 때 먼저 취소를 보낸다(#9, 아래 "app과 드라이버 연결").
 - **취소 요청과 다음 문장의 순서**(#22). 서버는 취소가 성공했는지 알려 주지 않는다. PostgreSQL 취소는 쿼리가 아니라 백엔드(연결)를 가리켜서, 쿼리가 끝난 뒤 늦게 닿은 취소는 그사이 시작된 다음 쿼리를 멈춘다(서버 에러 57014). 쉬는 백엔드에 닿은 취소는 서버가 버린다. 그래서 두 가지를 약속한다.
   - `CancelHandle::cancel`은 **서버가 요청을 처리한 뒤에 돌아온다.** 세션은 나가 있는 취소가 모두 돌아온 뒤에 다음 문장을 보낸다(아래 "app과 드라이버 연결"의 `CancelGate`).
   - 드라이버는 취소 요청 표시(사용자 취소와 시간 초과를 가리는 표시)를 `execute`에서 지우지 않는다. 세션이 문장을 시작하기 직전에 `reset`으로 지운다. 실행을 시작한 뒤에 지우면 그사이 온 취소 표시가 지워진다.
+  - **표시가 있으면 `execute`는 새 문장을 보내지 않고 `Cancelled`를 돌려준다**(#75, 27-12). `reset` 뒤의 표시는 이 문장의 취소다. 앞 결과를 버리는 동안 누른 취소는 앞 문장에 닿으므로, 보내면 그 취소를 잃고 다음 문장이 그대로 실행된다. MySQL은 앞 결과를 버린 뒤, PostgreSQL은 놓은 결과가 끝난 뒤(아래 "PostgreSQL 드라이버의 연결과 실행") 표시를 본다. SQLite는 문장 번호로 같은 일을 한다.
   - MySQL(#27)의 `KILL QUERY`도 연결을 가리키므로 같은 약속을 지킨다. 다른 연결로 보내는 문장이라 응답이 오면 처리된 것이다. SQLite(#28)의 `sqlite3_interrupt`는 같은 프로세스 안에서 바로 걸리고, 실행 중인 문장이 없으면 아무 일도 하지 않는다(확인함). 드라이버는 취소를 문장 번호에 묶어, `reset` 뒤 아직 시작하지 않은 문장도 멈추고 다음 문장에는 걸리지 않게 한다(아래 "SQLite 드라이버의 연결과 실행").
+  - SQL Server(#76)는 같은 연결로 취소를 보낸다. 순서가 연결 안에서 정해지므로 보낸 뒤 바로 돌아오고, 드라이버가 확인 응답을 읽은 뒤에만 다음 문장을 보낸다(아래 "SQL Server 드라이버의 연결과 실행").
 - 드라이버 구현은 tokio 런타임 안에서 부른다.
 - 드라이버는 한 번에 문장 하나를 실행한다. 여러 문장은 세션이 나눠 차례로 보낸다(#22, 아래).
-- **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
+- **메타데이터 조회**(#24): `schemas`, `relations`, `columns`. 화면은 트리 전용 연결에서만 부른다(아래 "app과 드라이버 연결"). 시스템 스키마는 드라이버가 빼고, 순서도 드라이버가 정한다(스키마·관계는 이름순, 열은 정의 순서). 이름순이 대소문자를 무시하는 DB(MariaDB 서버의 `information_schema`)는 대소문자만 다른 이름을 바이트 순서로 한 번 더 늘어놓아, 읽을 때마다 순서가 같다(#69). 없는 스키마나 관계는 빈 목록이다. 이름은 따옴표 없는 원래 이름이고, SQL에 넣을 때 core `quote_identifier`가 붙인다. 타입은 core `catalog.rs`의 `SchemaInfo`, `RelationInfo { name, kind: RelationKind }`, `ColumnMeta { name, type_name, nullability, key }`다.
 - **`search_path`**(#25): 스키마 없이 쓴 이름을 서버가 찾는 스키마, 찾는 순서대로다(PostgreSQL 서버는 `current_schemas(false)`. `$user`를 풀고 없는 스키마와 암묵적 `pg_catalog`는 뺀다). 트리 연결에서만 부르고, 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다. 이 연결의 설정이라 에디터 연결에서 `SET search_path`로 바꾼 것은 보이지 않는다.
-  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
+  - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`, 객체 묶음(#68)은 더해 `pg_proc`, `pg_constraint`, `pg_trigger`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 파티션 테이블을 가리키는 외래 키가 파티션마다 만든 자식 제약(`conparentid` ≠ 0, 11+)도 빼고 부모 제약 하나만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
   - MySQL 드라이버는 `information_schema`를 읽는다. MySQL의 DB(`CREATE DATABASE`)를 스키마로 보인다(아래 "MySQL 드라이버의 연결과 실행").
+- **객체 묶음**(#68, [Task #68 수행계획서](../plans/task_68.md) 3절): 스키마와 관계 아래의 함수·프로시저·시퀀스·제약·인덱스·트리거다.
+  - `object_groups(parent)`는 부모(`GroupParent`: 스키마, 또는 관계 종류) 아래에 보일 묶음(`ObjectGroup`)과 순서다. 그 DB에 없는 종류는 넣지 않는다. 연결을 맺은 뒤 바뀌지 않아(서버 종류에 따라 다를 수는 있다) 화면은 트리 연결을 맺을 때 부모 여섯 가지를 한 번 읽는다. 화면은 여기 없는 묶음을 조회하지 않는다.
+  - `objects(scope, group)`은 스키마 안(`ObjectScope::Schema`)이나 관계 안(`ObjectScope::Relation`)의 객체다. 이름순이고 이름이 없는 것은 뒤다. 없는 자리는 빈 목록이다. `ObjectInfo { name: Option, detail: ObjectDetail }`의 내용은 묶음마다 다르다: 함수·프로시저(종류와 인자), 시퀀스, 인덱스(기본 키·고유·보통과 키 열, 식은 그 글), 제약(기본 키·고유·외래 키(대상)·검사·배제와 열), 트리거(때와 사건).
+  - 이름은 DB가 준 원래 이름이다. DB가 이름을 알려 주지 않는 객체(SQLite 제약)는 `None`이다.
+
+| 부모 | PostgreSQL | MySQL | MariaDB | SQLite |
+|---|---|---|---|---|
+| 스키마 | 함수, 프로시저, 시퀀스 | 함수, 프로시저 | 함수, 프로시저, 시퀀스 | 없음 |
+| 테이블 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 | 제약, 인덱스, 트리거 |
+| 파티션 테이블 | 제약, 인덱스, 트리거 | – | – | – |
+| 뷰 | 트리거 | 없음 | 없음 | 트리거 |
+| 구체화된 뷰 | 인덱스 | – | – | – |
+| 외부 테이블 | 제약, 트리거 | – | – | – |
+
+  - 조회 방법과 한계(SQLite 검사 제약과 제약 이름은 `pragma`가 알려 주지 않아 보이지 않는다, pgbouncer 등)는 아래 각 드라이버 절과 [Task #68 수행계획서](../plans/task_68.md) 3.3~3.5절에 있다.
+- **결과 열의 출처**(#70): `ColumnInfo::origin`은 결과 열이 온 테이블 열이다. 드라이버는 프로토콜이 바로 주는 만큼 채운다. MySQL·SQLite 드라이버는 이름(`ColumnOrigin::Named`), PostgreSQL 드라이버는 테이블 OID와 열 번호(`Numbered`)다. `column_origins`가 번호를 이름으로 바꾼다(기본 구현은 이름 출처만 돌려준다). 화면은 편집을 시작할 때 트리 연결에서 부른다. 아래 "셀 편집".
+- **DDL과 관계 정보**(#69): `ddl(대상)`은 관계나 객체 하나의 DDL 글(`Ddl::Text`), 없음(`Missing`), 보일 수 없음(`Unavailable(DdlGap)`: 권한 없음, 테이블 정의의 일부, 지원하지 않는 종류)이다. `relation_details`는 열의 기본값·주석과 행 수 어림, 크기, 저장 방식, 주석이다. `name_scope(묶음)`은 그 묶음의 이름이 스키마 안의 이름인지 관계 안의 이름인지다. 아래 "DDL 보기와 객체 정보".
 - **읽기 전용 약속**(#20): `config.access`가 `ReadOnly`면 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인한 뒤에 연결을 돌려준다. 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 아래 "안전 장치" 절.
 
 **연결 설정**(#27에서 두 모양으로 넓혔다. [Task #27 수행계획서](../plans/task_27.md) 3.11절, 4.5절)
@@ -127,7 +160,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 비밀번호는 `NetworkTarget` 안에 있다. `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). 파일 DB는 비밀번호를 받지 않는다.
 - 드라이버는 자기 모양이 아닌 대상을 받으면 `ConnectError::UnsupportedTarget`으로 실패한다. app은 연결하기 전에 프로필 모양과 드라이버 모양을 맞춰 보므로 보통은 닿지 않는다(아래 "연결 저장"의 모양 불일치).
 - 네트워크를 거치지 않는 연결(파일)의 `Connection::transport`는 `Transport::Local`이다. 상태 줄은 암호화 표시 없이 `연결됨: 이름`이다.
-- `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB다.
+- `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB, SQL Server는 `1433`, `sa`, 빈 DB(그 로그인의 기본 DB)다.
 - 파일 모양 드라이버는 SQLite다(#28). app의 화면 시험은 가짜 파일 드라이버로 한다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
@@ -140,7 +173,11 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | `VerifyCa { ca_file }` | 인증서 검증(CA만) | CA 파일로 체인과 유효 기간. 호스트 이름은 보지 않음(IP 접속, 터널) | 실패 |
 | `VerifyFull { ca_file: Option }` | 인증서 검증(전체) | CA, 유효 기간, 호스트 이름. CA 파일이 없으면 OS가 검증한다 | 실패 |
 
+- **인증서를 검증하지 않는 두 모드도 핸드셰이크의 서명은 본다. 인증서를 읽을 수 없을 때만 건너뛴다**(#76, `NoVerification`, 모든 네트워크 드라이버). SQL Server가 스스로 만드는 인증서는 X.509 v1이라 `webpki`가 읽지 못하고, 읽지 못하면 서명을 확인할 수 없어 연결이 실패했다. 이 모드는 아무 인증서나 받으므로 가로채는 쪽은 자기 인증서로 서명하면 된다. 건너뛰어도 막던 것이 줄지 않는다.
+- SQL Server의 `Disable`은 로그인 패킷만 암호화한다(아래 "SQL Server 드라이버의 연결과 실행").
 - CA 파일을 지정하면 그 파일의 인증서만 믿는다(OS 저장소는 쓰지 않는다). 드라이버가 연결할 때 tokio 작업 스레드에서 읽는다.
+- CA 묶음(#72 19-3): rustls가 받지 못하는 인증서는 건너뛰고 나머지로 검증한다(libpq처럼, `add_parsable_certificates`). 하나도 받지 못하면 CA 파일 오류이고 읽지 못한 수를 알린다. 일부만 건너뛴 것은 알리지 않는다. 건너뛴 것이 서버의 CA였다면 "발급 기관을 모른다"로 실패한다. 그 글에 건너뛴 수를 붙이려면 `TlsFailure`와 세 드라이버의 오류 바꾸기를 고쳐야 해 하지 않았다.
+- CA 파일 경로의 규칙(절대 경로나 `~`)은 아래 "연결 목록 파일"의 경로 규칙이다.
 - PostgreSQL 드라이버는 `rustls`(`ring`)와 `tokio-postgres-rustls`를 쓰고, OS 검증은 `rustls-platform-verifier`가 한다. 공급자는 설정마다 넘기고 프로세스 기본값은 건드리지 않는다. 취소 요청도 연결과 같은 TLS 설정으로 보낸다.
 - 모드에서 `rustls` 설정을 만드는 일과 인증서 실패를 `TlsFailure`로 나누는 일은 `dadb-driver-net`(`tls.rs`)에 있고 두 드라이버가 함께 쓴다(#27). MySQL 드라이버는 `tokio-rustls`로 연결 중간에 TLS로 바꾼다(아래 "MySQL 드라이버의 연결과 실행").
 - `Connection::transport`는 "가능하면"이 실제로 암호화됐는지 알리려고 둔다. 드라이버는 핸드셰이크를 마쳤는지로 정하고, 연결할 때 쿼리를 더 보내지 않는다. 화면은 상태 줄에 `연결됨: 이름 · TLS` / `· 암호화 안 됨`으로 보인다.
@@ -157,10 +194,10 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | | `UnsupportedTarget` | 드라이버가 받지 않는 모양의 연결 설정(네트워크 드라이버에 파일 대상 등)(#27). 화면은 연결을 새로 만들게 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
-| | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21) |
+| | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21). 서버가 끊으며 보낸 메시지가 있으면 원인에 `ServerClosed { message }`를 담고, 화면은 `lost_reason()`으로 꺼내 `연결이 끊겼습니다(서버: …)`로 보인다(#75) |
 | | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 든 SQL. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다(#21) |
 | | `Decode { column, source }` | 결과를 받는 도중 어느 열의 값을 해석하지 못함. 그 뒤의 행은 받지 않는다(#21) |
-| | `ClientCopy(ClientCopy)` | 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`. 보내기 전에 막고 연결은 그대로다(#22). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
+| | `ClientCopy(ClientCopy)` | 보낼 수 없는 `COPY`(`FROM STDIN`, `binary` 형식이나 UTF8이 아닌 `ENCODING`의 `TO STDOUT`). 보내기 전에 막고 연결은 그대로다(#22, #82). text·csv 형식의 `TO STDOUT`은 결과로 받는다(아래 "PostgreSQL 드라이버의 연결과 실행"). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답 |
 | `CancelError` | `Unreachable(BoxError)` | 취소 요청을 보내지 못함 |
 
@@ -199,18 +236,25 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 취소 요청처럼 기다리지 않는 일은 `spawn_detached`로 띄운다.
 - **세션**(`app/src/session.rs`): 연결 하나마다 tokio 작업 하나가 연결과 열린 결과를 든다. 결과 스트림이 연결을 빌리기 때문이다.
   - 화면이 보내는 명령: `Execute`(문장 목록, 첫 묶음 한도, 탭을 줄 앞 결과의 최대 수(#23)), `NextChunk`(묶음 한도), `Close`
-  - 세션이 보내는 이벤트: `Statement`(몇 번째 문장을 보내는지, 보내기 직전의 트랜잭션 상태 #63), `Timing`(실행 시간), `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`, `IdleClosed { how }`(#22, 닫은 방법 #63), `Earlier`(앞 문장의 결과, #23), `Queued`(앞 결과를 받아서 버린 뒤 실행한다, #63), `CommitModeSet`·`Finished`(커밋 방식 바꾸기와 커밋·롤백의 답, #63)
+  - 세션이 보내는 이벤트: `Statement`(몇 번째 문장을 보내는지, 보내기 직전의 트랜잭션 상태 #63), `Timing`(실행 시간), `Columns`, `Chunk`, `End`, `Command`, `Failed`, `Closed`, `IdleClosed { how }`(#22, 닫은 방법 #63), `Earlier`(앞 문장의 결과, #23), `Queued`(앞 결과를 받아서 버린 뒤 실행한다, #63), `CommitModeSet`·`Finished`(커밋 방식 바꾸기와 커밋·롤백의 답, #63), `CancelNotice { report }`(느리거나 실패한 취소 요청, #75). `Chunk`에는 드라이버가 남은 행을 모두 받아 두었는지(`fully_read`, #75)가 실린다
   - 연결할 때 드라이버의 방언과 접근 방식을 받아 둔다(`Session::dialect`, `Session::access`). 실행 전 판별에 쓴다. 트랜잭션 상태 칸도 받아 둔다(`Session::transaction`, #35). 연결을 버리기 전의 확인과 상태 줄이 읽는다. 연결할 때의 커밋 방식(`Session::commit_mode`)과 드라이버 능력 `read_cancel_keeps_transaction`도 받아 둔다(#63).
   - 명령과 이벤트에는 실행 번호(`RunId`)가 붙는다. 다시 실행했을 때 이전 실행의 늦은 이벤트를 화면이 버린다.
   - 묶음을 보낸 뒤 스트림이 끝을 이미 읽었으면(`finished()`) 바로 `End`를 보낸다. 그래서 작은 결과는 다음 요청 없이 바로 다 받음이 된다.
   - 실행 중이거나 결과를 열고 있는 세션을 버리면(다시 연결, 연결 끊김, 창 닫기) 먼저 취소를 보낸다. 줄 서 있던 실행은 보내지 않는다.
   - 그 실행에는 이벤트가 더 오지 않으므로 결과 패널은 "취소됨"으로 끝낸다(연결 끊김이면 그 에러를 보인다). 다만 탭이 새 연결을 쓰기 시작할 때(그 연결을 다시 맺음, 탭을 다른 연결로 옮김, #62)는 세션을 버리기 전에 그 탭의 결과 패널을 비우고 끊은 실행을 알림 줄에 남긴다(아래 "결과 표"의 "연결을 바꿀 때", #36).
   - 세션 작업이 끝났는데(패닉 포함) 화면이 그 세션을 쥐고 있으면 연결 실패로 보이고 다시 연결하게 한다(#22).
+  - **끝 인사**(#75, 27-10): 세션·트리 작업과 연결 시험은 연결을 버리기 전에 `Connection::close`를 부른다(`close_quietly`). 1초(`CLOSE_WAIT`)가 지나면 그만두고 버린다. 세션 본문을 `serve_session`·`serve`로 나눠 어떤 길로 끝나도(명령 채널 닫힘, 연결 끊김, 에러) 한 번 부른다. 세션 작업이 패닉하면 부르지 않는다.
 - **취소 순서**(`app/src/cancel_gate.rs`, #22): 화면은 실행 번호를 붙여 취소를 부른다. 그 실행이 지금 문장을 실행 중일 때만 서버에 보내고, 아직 시작하지 않았으면 보내지 않고 그 실행을 건너뛴다. 세션은 문장마다 `begin`으로 시작하는데, 나가 있는 취소가 모두 돌아올 때까지(최대 5초) 기다리고, 같은 잠금 안에서 드라이버의 취소 표시를 지운 뒤 "실행 중"을 기록한다. 그래서 다시 실행할 때 이전 실행에 보낸 취소가 새 쿼리를 멈추지 않는다.
+  - 기다리는 동안 그 실행을 취소하거나 세션을 버리면 `begin`은 바로 `Cancelled`·`Closed`로 끝난다(#75, 22-2). 서버에 닿지 않는 취소가 나가 있어도 5초를 채우지 않는다.
+  - **느리거나 실패한 취소 요청**(#75, 22-14): 요청마다 걸린 시간과 결과를 잰다. 실패하거나 3초(`SLOW_CANCEL`)를 넘으면 `CancelReport::{Slow, Failed}`를 세션 이벤트 `CancelNotice`로 보낸다. 취소 문은 이벤트 채널의 약한 송신자만 든다(채널이 닫히는 것이 세션이 끝났다는 알림이다). 화면은 그 실행(셀 편집 저장 포함)을 시작한 결과 패널이 그 뒤 다른 실행을 하지 않았으면 알림 줄에 더한다(`취소 요청이 4.2초 걸렸다`, `취소 요청이 실패했다: 취소 요청이 시간 안에 끝나지 않았다`). 실패의 글은 드라이버 에러(`CancelError`)의 원인 글이다. 실행이 끝난 뒤에도 올 수 있고, 실행 상태는 바꾸지 않는다.
 - **여러 문장 실행**(#22): Ctrl+Enter는 선택 영역이 있으면 그 안의 문장들, 없으면 커서가 있는 문장을 실행한다(core `statements_to_run`, 아래 "안전 장치"). 세션은 한 실행 번호로 문장을 순서대로 보내고 첫 에러에서 멈춘다. 문장마다 따로 커밋된다. 실패나 취소는 몇 번째 문장에서 멈췄고 앞의 몇 개가 실행됐는지 상태 줄에 보인다(문장 사이에서 취소되면 다음 문장의 `Statement`를 보낸 뒤 취소로 끝낸다). 마지막 문장의 결과만 열어 두고, 앞 문장이 낸 행은 취소하지 않고 받아서 버린다. 서버 에러 위치는 그 문장의 시작 위치를 더해 에디터 위치로 바꾼다.
   - **롤백으로 끝난 커밋에서도 멈춘다**(#53). 마지막이 아닌 문장이 `CommitRolledBack`이면 에러가 아니어도 `Timing`과 `Command`를 보내고 멈춘다. 커밋된 줄 알고 쓴 뒤 문장(작업용 테이블 지우기 등)이 트랜잭션 밖에서 실행되지 않게 하려는 것이다. 상태 줄은 `문장 1/2에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)`다. 실행 안에서는 에러가 나면 이미 멈추므로, 실행 전부터 실패 상태였을 때만 해당한다.
   - **앞 문장의 결과**(#23): 다음 문장을 같은 연결로 보내려면 앞 결과를 끝내야 한다. 그래서 앞 문장이 열 있는 결과를 내면 첫 묶음(1,000행 또는 4 MiB)과 그 뒤에 행이 더 있었는지를 `Earlier`로 보내고 나머지는 받아서 버린다. 탭 상한(`Execute`에 실어 보낸 수, 앞 결과 19개)을 넘은 앞 결과는 묶음을 보내지 않고 `EarlierResult::Dropped`로 알린 뒤 바로 받아서 버린다. 화면이 버릴 결과를 서버가 열어 둔 채 기다리지 않게 하기 위해서다. 화면은 이것으로 결과 탭을 만든다(아래 "결과 표").
+  - **문장 하나의 결과 여럿**(#76): 마지막 문장은 결과를 다 받으면 `next_result`로 다음 결과를 연다. 바로 열리지 않으면 `ResultEnd`를 먼저 보내 화면이 기다리는 중임을 보인다(`3행 받음. 문장의 나머지를 실행 중…`, 취소할 수 있다). 마지막이 아닌 문장은 결과마다 `Earlier`를 보낸다(`part`가 그 문장의 몇 번째 결과인지다). 결과를 닫거나 받아서 버릴 때도 문장의 나머지를 끝까지 돌린다. 뒤에 쓰기가 있을 수 있다.
+    - 다음 결과를 기다리는 동안에도 명령(닫기, 새 실행)을 듣는다. 탭을 닫으면 문장의 나머지를 받아서 버린다.
+    - 탭이 다 찬 뒤 바로 이어지는 결과(반복문의 `SELECT`)는 열지 않고 건너뛰며, `EarlierResult::Dropped { count }`로 수만 알린다. 1,000개마다 쉬어 취소를 듣는다.
 - **오래 열린 결과**(#22): 더 받을 행이 남은 결과를 5분 동안 더 받지 않으면 세션이 한 묶음을 더 받아 본다. 끝이면 `End`로 끝낸다(행 수가 묶음 한도의 배수인 결과는 드라이버가 끝을 아직 읽지 않았을 뿐이다). 남은 행이 있으면 `IdleClosed { how }`를 보내고 아래 닫기 규칙으로 결과를 끝낸다. 다 받지 않은 결과는 서버 쿼리가 스냅숏과 잠금을 쥔 채 남아 VACUUM과 DDL을 막기 때문이다. 상태 줄은 닫은 방법을 알린다(취소했는지, 쓰기나 트랜잭션을 잃지 않게 받아서 버리는지).
+  - 드라이버가 남은 행을 모두 받아 둔 결과(`ResultStream::fully_read`, SQLite 미리 읽기가 끝까지 읽음)는 그런 것을 쥐지 않으므로 닫지 않는다. 상태 줄도 `1,000행 받음(더 있음)`이다(5분 글이 없다, #75 28-8).
 - **열린 결과 닫기 규칙**(#54에서 오래 열린 결과에 두었고 #63에서 넓혔다, `run_guard::close_rule`). 세션이 사용자가 누르지 않은 일로 열린 결과를 닫는 곳은 모두 이 규칙을 따른다: 오래 열린 결과, 닫기 명령(다시 실행, 같은 연결의 다른 탭 실행, 탭 닫기, 탭을 다른 연결로 옮기기, 내보내기 실패), 결과가 열린 채 온 실행·커밋 방식 바꾸기·커밋·롤백. 사용자가 누른 취소와 연결을 버리는 일(다시 연결, 끊기, 창 닫기)은 지금처럼 취소한다(잃는 작업 확인을 거친다).
   - 세션 작업은 그 순간의 트랜잭션 상태 칸(결과를 받는 동안에는 문장 앞의 상태)과 문장, 드라이버 능력을 본다.
   - **쓰기 결과**(읽기 문장이 아닌 것, `is_read_only_sql`)는 취소하지 않고 남은 행을 받아서 버린다. 연결이 읽기 전용이면 쓰기로 보지 않는다.
@@ -232,23 +276,23 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   |---|---|
   | `Idle`, `NotConnected` | 실행한 적 없음, 연결 없이 실행하려 함 |
   | `Running` | `execute`를 보낸 때부터 첫 응답 전까지(오래 걸리는 쿼리는 여기서 기다린다) |
-  | `Streaming { received, more, fetching }` | 받는 중. `fetching`이면 다음 묶음을 요청해 두었다 |
-  | `Done`, `CommandDone { rows_affected, outcome }` | 다 받음, 열 없는 문장 완료. `outcome`이 `CommitRolledBack`이면 상태 줄이 `커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)`다(#53) |
+  | `Streaming { received, more, fetching, fully_read }` | 받는 중. `fetching`이면 다음 묶음을 요청해 두었다. `fully_read`면 쉬어도 닫지 않는다(#75) |
+  | `Done`, `CommandDone { rows_affected, outcome }` | 다 받음, 열 없는 문장 완료. `outcome`이 `CommitRolledBack`이면 상태 줄이 `커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)`다(#53). `CommitLeftOpen`이면 `아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다`다(#76) |
   | `Cancelling`, `Cancelled` | 취소를 보냄(그 뒤에 온 행도 붙인다), 취소됨(받은 행은 남김) |
   | `Failed { message, position }` | 실패. 서버 에러 위치로 에디터 커서를 옮긴다 |
   | `ReadOnlyBlocked` | 읽기 전용 연결에서 읽기 전용을 푸는 문장이라 보내지 않았다(#20) |
   | `NothingToRun` | 커서나 선택 영역에 실행할 문장이 없었다. 실행 중인 실행이 있으면 바꾸지 않는다(#22) |
   | `IdleClosed { received, how }` | 더 받을 행이 남은 결과를 5분 동안 더 받지 않아 닫았다. 받은 행은 남는다(#22). `how`는 닫은 방법이다(취소, 받아서 버림, #63) |
   | `Closed { received }` | 같은 연결의 다른 탭이 실행하거나 커밋하려고 더 받을 행이 남은 결과를 닫았다. 받은 행은 남는다(#63) |
-  | `Exporting { received, written }` | 열린 결과를 CSV로 내보내며 남은 행을 이어 받는 중. 이어 받은 행은 표에 붙이지 않는다(#23, 아래 "결과 표") |
-  | `ExportFinishing { received, written }` | 이어 받던 결과를 끝까지 받았고 쓰는 작업이 파일을 끝내기를 기다린다. 서버 쪽 실행은 끝나 취소 버튼이 없다(#23) |
-  | `Exported { shown, written, sorted }`, `ExportFailed { message, received, rest }` | 이어 받아 끝까지 내보냄(표에는 `shown`행), 쓰지 못함(`rest`: 결과를 닫기 규칙으로 닫음(#63), 또는 이미 끝까지 받음)(#23) |
+  | `Exporting { received, written, format }` | 열린 결과를 `format`(#83) 파일로 내보내며 남은 행을 이어 받는 중. 이어 받은 행은 표에 붙이지 않는다(#23, 아래 "결과 표"). 다시 실행해 내보내기도 이 상태다(#83) |
+  | `ExportFinishing { received, written, format }` | 이어 받던 결과를 끝까지 받았고 쓰는 작업이 파일을 끝내기를 기다린다. 서버 쪽 실행은 끝나 취소 버튼이 없다(#23) |
+  | `Exported { shown, written, file }`, `ExportFailed { message, received, rest, format }` | 이어 받아 끝까지 내보냄(표에는 `shown`행. `file`은 형식, 다시 실행했는지, 정렬·거르기 반영, 쓰면서 바꾼 것이다, #83), 쓰지 못함(`rest`: 결과를 닫기 규칙으로 닫음(#63), 또는 이미 끝까지 받음)(#23) |
 
   - 지금 실행이 아닌 이벤트는 상태를 바꾸지 않는다.
   - 취소를 보냈어도 문장이 먼저 끝나 `Command`가 오면 `CommandDone`이다. 변경은 이미 반영됐다(롤백으로 끝난 커밋 문장이면 반영된 것이 없고, 상태 줄이 그렇게 알린다).
-  - 취소를 보냈어도 결과가 먼저 끝나 `End`가 오면 `Done`이다. 정상 결과로 끝난다. 단 CSV로 이어 받아 파일로 간 행이 있으면 표에 그 행이 없으므로 `Cancelled`다(#23).
-- **다음 묶음**: `DataTable`의 `load_more`를 쓴다. 묶음 한도는 1,000행 또는 4 MiB다(#22). 표 끝까지 남은 행이 마지막 묶음 행 수의 절반(1~500행) 아래면 다음 묶음을 요청한다. 긴 값이 많아 묶음이 작아진 결과에서 500행을 기준으로 두면 잇따라 요청해 바이트 한도가 막으려던 메모리를 결국 잡기 때문이다. 요청 중에는 다시 요청하지 않는다. 정렬한 동안과 CSV로 이어 받는 동안에는 표가 요청하지 않는다(#23).
-- **취소 버튼**: 실행 중이거나 더 받을 결과가 열려 있을 때만 보인다. 실행 중인 쓰기 확인은 지금 실행 중인 문장 하나로 판단한다(#22). 다시 실행과 탭 닫기·옮기기는 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)인 문장만 본다. 더 받을 행이 남은 쓰기 결과는 닫기 규칙이 취소하지 않기 때문이다. 그 문장을 취소하면 트랜잭션이 실패하는 경우(PostgreSQL 트랜잭션 안, 읽기 포함)도 묻는다(`run_guard::cancel_loses_transaction`, #63 최종 검토). 연결을 버리는 일(다시 연결, 끊기, 창 닫기)은 열린 결과와 받아서 버리는 중인 결과도 본다(#63).
+  - 취소를 보냈어도 결과가 먼저 끝나 `End`가 오면 `Done`이다. 정상 결과로 끝난다. 단 이어 받아 파일로 간 행이 있으면 표에 그 행이 없으므로 `Cancelled`다(#23).
+- **다음 묶음**: `DataTable`의 `load_more`를 쓴다. 묶음 한도는 1,000행 또는 4 MiB다(#22). 표 끝까지 남은 행이 마지막 묶음 행 수의 절반(1~500행) 아래면 다음 묶음을 요청한다. 긴 값이 많아 묶음이 작아진 결과에서 500행을 기준으로 두면 잇따라 요청해 바이트 한도가 막으려던 메모리를 결국 잡기 때문이다. 요청 중에는 다시 요청하지 않는다. 정렬한 동안과 파일로 이어 받는 동안에는 표가 요청하지 않는다(#23).
+- **취소 버튼**: 실행 중이거나 더 받을 결과가 열려 있을 때만 보인다. 실행 중인 쓰기 확인은 지금 실행 중인 문장 하나로 판단한다(#22). 다시 실행과 탭 닫기·옮기기는 실행 중(첫 응답 대기, 취소 중, 파일로 이어 받는 중)인 문장만 본다. 더 받을 행이 남은 쓰기 결과는 닫기 규칙이 취소하지 않기 때문이다. 그 문장을 취소하면 트랜잭션이 실패하는 경우(PostgreSQL 트랜잭션 안, 읽기 포함)도 묻는다(`run_guard::cancel_loses_transaction`, #63 최종 검토). 연결을 버리는 일(다시 연결, 끊기, 창 닫기)은 열린 결과와 받아서 버리는 중인 결과도 본다(#63).
   - 누르면 같은 처리 안에서 상태를 "취소 중"으로 바꿔 다음 프레임에 보인다.
   - 처음 누르면 취소를 보내고 결과를 닫는다. 취소 중에 다시 누를 수 있다.
 - **연결 정보**: 창 왼쪽 연결 패널의 저장된 연결로 연결한다(아래 "연결 저장"). 비밀번호는 화면 문구(이름, 연결 대상, 상태, 에러)에 들어가지 않는다.
@@ -294,7 +338,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **결과 메모리 상한**(22-10, `app/src/result_budget.rs`)
 - 모든 결과 패널이 받은 묶음의 대략 크기(`ResultChunk::approx_bytes`: 값 자리와 문자열·바이트열 길이)를 앱에 하나인 셈(`ResultBudget`, GPUI 전역)에 더한다. 결과를 비우거나(새 실행, 탭 옮기기) 탭을 닫으면 뺀다(`BudgetShare`).
 - 한도(`RESULT_BUDGET_BYTES`, 1 GiB)에 닿으면 다음 묶음을 요청하지 않고 상태 줄에 알린다. 그동안 표의 `has_more`가 거짓이다(참이면 표가 그릴 때마다 `load_more`를 다시 부른다). 다른 탭을 닫거나 다른 탭에서 다시 실행해 한도 아래로 내려가면 다음에 그릴 때 이어 받는다. 결과를 닫기(취소)만 하면 받은 행이 남아 줄지 않는다.
-- 마지막 문장의 결과 표만 센다. 앞 문장 탭은 세지 않는다. 탭은 첫 묶음 하나씩이라 결과 패널 하나에 많아야 19개 × 4 MB(`EARLIER_TABS`, `CHUNK_BYTES`)다. 그래서 한도는 "앱 전체에서 마지막 문장 결과의 합"이다. CSV로 이어 받는 행은 표에 붙이지 않아 세지 않는다.
+- 마지막 문장의 결과 표와 고정 탭(#82)을 센다. 앞 문장 탭은 세지 않는다. 탭은 첫 묶음 하나씩이라 결과 패널 하나에 많아야 19개 × 4 MB(`EARLIER_TABS`, `CHUNK_BYTES`)다. 그래서 한도는 "앱 전체에서 마지막 문장 결과와 고정 탭의 합"이다. 파일로 이어 받는 행은 표에 붙이지 않아 세지 않는다.
+- 고정 탭은 따로 상한(`PINNED_BUDGET_BYTES`, 256 MiB)이 있다. 고정할 때 그 결과의 묶음 크기 합(`ResultRows::approx_bytes`)을 앱 전체 셈과 고정 셈에 함께 더하고(`ResultBudget::pin` → `PinnedShare`), 고정 셈이 상한을 넘으면 고정하지 않고 알린다. 고정 몫은 풀거나 그 결과 패널이 없어질 때 뺀다. 고정하는 순간에는 마지막 결과와 고정 탭이 같은 묶음을 함께 들어 두 번 세지만, 다시 실행하면 마지막 결과의 몫이 빠진다.
 
 ## 수동 커밋
 
@@ -310,7 +355,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   | `커밋`(Ctrl+Shift+C) | 커밋한다 | 트랜잭션이 열려 있고(실패 포함) 연결이 일하지 않을 때 |
   | `롤백`(Ctrl+Shift+R) | 롤백한다 | 커밋과 같다 |
 
-  - 연결이 일하는 때: 그 연결의 탭이 실행 중이거나(첫 응답 대기, 취소 중, CSV로 이어 받는 중) 앞 커밋·롤백·커밋 방식 바꾸기의 답을 기다린다(`TransactionBar::of`, 순수 함수).
+  - 연결이 일하는 때: 그 연결의 탭이 실행 중이거나(첫 응답 대기, 취소 중, 파일로 이어 받는 중) 앞 커밋·롤백·커밋 방식 바꾸기의 답을 기다린다(`TransactionBar::of`, 순수 함수).
   - 열린 트랜잭션에서는 자동으로 바꾸지 못한다. MySQL 서버는 `autocommit`을 켤 때 열린 트랜잭션을 커밋해 버린다. 화면의 칸이 늦을 수 있어 세션도 다시 보고 거절한다(`SetModeError::TransactionOpen`).
   - 단축키는 `MainView` 키 문맥이라 대화상자 안에서는 듣지 않는다. macOS는 Cmd다.
 - **커밋·롤백**: 세션 명령 `Finish(Commit | Rollback)`. 다른 문장처럼 취소 순서 문을 거치되 뒤 실행의 취소에는 걸리지 않는다(`CancelGate::begin_command`). 트랜잭션 밖이면 보내지 않는다(SQLite는 트랜잭션 없는 `COMMIT`을 에러로 낸다).
@@ -344,7 +389,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - `rolledback`은 커밋 문장(커밋 단추 포함)을 보냈지만 서버가 트랜잭션을 롤백한 것이다(실패한 트랜잭션, #53). 커밋됐다고 보지 않게 `command`와 나눈다.
 - **호환 규칙**: 이 빌드보다 높은 `v`, 모르는 칸, 깨진 줄, 결과와 맞지 않는 칸은 그 줄만 건너뛴다. 연결 목록과 달리 파일 전체를 거절하지 않는다. 기록은 잃어도 되는 값이고, 옛 빌드가 새 줄 때문에 기록 전체를 못 보면 안 되기 때문이다.
 - **보존 한도**: 1만 개 또는 10 MiB를 넘으면 최근 8천 개로 줄여 다시 쓴다(임시 파일에 쓰고 이름 바꾸기). 줄이기는 원래 줄을 그대로 옮겨, 이 빌드가 모르는 줄(더 높은 `v`)도 남긴다. 처음 덧붙일 때 줄 수를 한 번 세고 그 뒤로는 더한다. 센 값은 쓰기 전에 저장하고, 줄이기가 실패하면 1천 줄을 더 덧붙인 뒤 다시 줄인다(계속 실패해도 덧붙일 때마다 파일 전체를 읽지 않는다). 마지막 줄이 끊겨 있으면(쓰다 죽음) 줄바꿈을 먼저 넣어 다음 기록이 함께 깨지지 않게 한다. 문장 글은 64 KiB까지 남기고 넘으면 앞부분만 남긴다(`truncated`).
-- **설정**: `history/settings.toml`(`version = 1`, `enabled`). 없으면 켜짐이다. 끄기는 개인정보를 지키려는 설정이라 실패하면 꺼진 쪽으로 둔다. 읽지 못한 파일은 꺼짐으로 보고, 더 높은 버전은 `enabled`만 읽는다(없으면 꺼짐). 둘 다 고쳐 쓰지 않는다. 앱 전체 설정 파일이 생기면(#84) 옮길지 정한다.
+- **설정**: `history/settings.toml`(`version = 1`, `enabled`). 없으면 켜짐이다. 끄기는 개인정보를 지키려는 설정이라 실패하면 꺼진 쪽으로 둔다. 읽지 못한 파일은 꺼짐으로 보고, 더 높은 버전은 `enabled`만 읽는다(없으면 꺼짐). 둘 다 고쳐 쓰지 않는다. #84의 앱 설정 파일(`settings.toml`)로 옮기지 않았다. 실패 규칙이 다르다(아래 [앱 설정](#앱-설정)).
 - 앱을 둘 띄워 함께 기록하면 줄 단위로 섞인다(한 번에 쓴다). 줄이는 동안 다른 앱이 덧붙인 줄은 잃을 수 있다.
 - **읽는 때**: 기록 파일과 설정은 앱을 띄울 때 읽지 않는다. 설정은 처음 덧붙일 때, 기록은 창을 열 때 `dadb-io` 스레드가 읽는다. 창을 닫으면 읽은 기록을 버린다(`MainView`는 창 본문을 약한 참조로만 든다).
 
@@ -363,6 +408,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **비밀값 가리기**(core `mask_secrets`, CLAUDE.md 7절)
 
 - 비밀번호 낱말이 있는 문장은 모든 문자열 값을 `'***'`로 바꾼다. 낱말은 `PASSWORD`, `…_PASSWORD`, MySQL `IDENTIFIED`, SQLite `PRAGMA key`·`rekey`·`hexkey`·`hexrekey`, `ATTACH … KEY`다. SQLite 키 문장은 큰따옴표 값(SQLCipher 원시 키 `"x'…'"`)도 바꾼다.
+- SQL Server는 프로시저에 넘기는 값을 이름으로만 알 수 있다. 낱말, 따옴표 이름, 변수에 `password`·`passwd`·`pwd`·`secret`이 들었거나 비밀번호를 받는 시스템 프로시저·함수(`sp_addlogin`, `ENCRYPTBYPASSPHRASE` 등 7개)가 있으면 글자열과 `0x…` 값을 모두 바꾼다(#76).
 - 그 밖의 문장은 다음 값만 바꾼다.
   - 연결 문자열처럼 보이는 값: `password=`·`pwd=`(사이 공백 허용)가 들었거나 `scheme://user:secret@host` 꼴
   - 안에 든 SQL이 비밀번호 값을 넘기는 값: `password`나 `identified by` 바로 뒤에 따옴표가 오는 문자열(`dblink_exec(…, 'ALTER ROLE r PASSWORD ''x''')`). 통째로 바꾼다.
@@ -381,79 +427,285 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 ## 결과 표
 
-#23에서 정했다. 정한 이유와 검토한 안은 [Task #23 수행계획서](../plans/task_23.md) 3~4절에 있다. 결과 표는 `app/src/result_panel.rs`의 `DataTable` delegate다. 받은 값은 `ResultRows`에 원래 타입으로 두고, 정렬과 열 옮기기는 값을 옮기지 않고 번호 배열만 바꾼다.
+#23에서 정했다. 정한 이유와 검토한 안은 [Task #23 수행계획서](../plans/task_23.md) 3~4절에 있다. 결과 표는 `app/src/result_panel.rs`의 `DataTable` delegate다. 받은 값은 `ResultRows`에 원래 타입으로 두고, 정렬·거르기·열 옮기기는 값을 옮기지 않고 번호 배열만 바꾼다.
 
-- **결과 탭**: 열 있는 결과를 낸 문장마다 탭 하나. 앞 문장의 탭은 첫 묶음까지만 든다(위 "앞 문장의 결과"). 마지막 문장의 결과만 열어 두고 스크롤로 이어 받는다.
+- **결과 탭**: 열 있는 결과마다 탭 하나. 앞 문장의 탭은 첫 묶음까지만 든다(위 "앞 문장의 결과"). 마지막 문장의 결과만 열어 두고 스크롤로 이어 받는다.
   - 탭은 앞 결과 19개와 마지막 결과 하나로 20개까지다. 앞 탭은 묶음 하나(최대 4 MiB)를 들어 최악 80 MiB다. 넘친 앞 결과는 상태 줄에 센다.
-  - 결과가 하나면 탭 줄을 그리지 않는다. 새 탭이 생기면 그 탭을 보이고, 새로 실행하면 탭을 모두 바꾼다.
-  - 정렬, 열 순서, 선택, 복사, CSV는 탭마다 따로다. 상태 줄은 실행 전체, 탭 안내(`tab-status`)는 보이는 탭(앞 탭의 행 수, 받은 행만 정렬, 정렬 중)이다.
+  - 결과가 하나면 탭 줄을 그리지 않는다(고정 탭이 있으면 그린다). 새 탭이 생기면 그 탭을 보이고, 새로 실행하면 고정 탭 말고는 모두 바꾼다. 탭 줄 순서는 고정 탭, 앞 문장 탭, 마지막 결과다.
+  - **문장 하나의 결과 여럿**(#76): 결과가 둘 이상인 문장의 탭 이름은 `2-1`, `2-2`다. 다음 결과가 열리면 지금 표를 통째로 앞 결과 탭으로 옮긴다(스크롤 자리, 열 너비, 정렬, 거르기가 남는다). 사용자가 스크롤해 더 받다가 다음 결과에 닿으면 보던 탭에 머문다. 뒤 결과에는 서버 정렬, 편집, `다시 실행해 모든 행` 내보내기가 없다(다시 실행하면 첫 결과를 가리킨다). 열린 결과를 내보내면 그 결과까지만 받고 문장을 닫는다.
+  - 정렬, 거르기, 열 순서, 선택, 복사, 내보내기는 탭마다 따로다. 상태 줄은 실행 전체, 탭 안내(`tab-status`)는 보이는 탭(앞 탭의 행 수, 받은 행만 정렬, 정렬 중, 거르는 중, `N행 중 M행이 맞는다`, 더 받을 행이 남았으면 `받은 N행 중 M행이 맞는다. 거르기를 풀면 이어 받는다`, 정렬도 했으면 `정렬과 거르기를 풀면`)이다.
 - **정렬**: 머리글의 정렬 아이콘을 누른다(GPUI Kit: 내림차순 → 오름차순 → 원래 순서). core `ResultRows::sorted_order`가 순서 배열(보이는 행 → 받은 행 번호, `Vec<u32>`)을 만든다. 비교는 core `compare_values`이고 안정 정렬이다(NULL이 가장 크다). 정수와 실수는 수로 비교한다. SQLite는 한 열(`DECIMAL` 등)에 둘을 섞어 저장하기 때문이다(#28). 그 밖에 종류가 다른 값은 종류 순서로 가른다.
   - 문자열은 유니코드 코드 포인트 순서다. DB의 정렬 규칙(collation, 예: ICU, `ko_KR`)과 다를 수 있다.
   - 백그라운드 실행기에서 정렬한다. 10만 행에서 한 프레임을 넘기 때문이다(release 중앙값: 정수 26 ms, 문자열 75 ms, numeric 177 ms). 그동안 앞 순서를 보이고 `정렬 중…`을 알린다. 늦게 끝난 앞 정렬은 번호로 버린다.
   - 더 받을 행이 남은 결과는 받은 행만 정렬하고, 정렬한 동안은 다음 묶음을 요청하지 않는다. 새 행이 정렬된 행 사이에 끼면 보던 자리가 흔들리기 때문이다. 원래 순서로 돌리면 이어 받는다. 정렬 전에 요청한 묶음이 뒤에 오면 붙이고 다시 정렬한다.
+  - **서버에서 정렬**(#82): 받은 행만 정렬했으면 탭 안내 옆에 `서버에서 정렬` 단추가 있다. 누르면 core `server_sort_sql`로 원래 문장을 감싼 글(`… ORDER BY 열번호 방향`)을 실행해 DB가 전체를 정렬한다. 열 순서와 NULL 위치, 글자 정렬 규칙(collation)이 DB와 같다. 그래서 받은 행을 DB의 collation으로 정렬하는 기능(ICU, 실행 파일 약 +1.2 MB)은 넣지 않았다([Task #82 수행계획서](../plans/task_82.md) 3.5절).
+    - 단추는 보이는 탭이 마지막 결과이고, 실행 중(첫 응답 대기, 취소 중, 파일로 이어 받는 중)이 아니고, `server_sort_sql`이 감쌀 수 있을 때만 있다. 감쌀 수 있는지는 결과마다 한 번만 판단한다(표는 스크롤할 때마다 다시 그린다). 열은 결과 열 번호라 열을 옮겨도 같다.
+    - 실행은 `ServerSortRequested` → `WorkspaceEvent::ServerSort` → `MainView::run_server_sort`가 감싼 글 전체를 고른 것으로 `request_run`에 보낸다. 읽기 전용 판정, 다른 탭 실행 중 알림, 잃는 작업 확인, 위험한 SQL 확인을 에디터 실행과 같게 거친다. 에디터 글은 그대로이고, 감싼 글이 실패해도 에러 위치로 커서를 옮기지 않는다(`RunOrigin::ServerSort`). 결과 탭 이름은 원래 문장으로 짓는다(감싼 머리가 이름 글자를 다 차지한다). 실행 기록에는 서버에 보낸 감싼 글이 남는다. 세 DB가 감싼 글(`SELECT`, `VALUES`, MySQL `TABLE`·`VALUES ROW`, `WITH`)을 받는 것은 드라이버 통합 테스트(`server_sort_sql_runs*`)가 본다.
+    - 서버에서 정렬한 결과를 다시 정렬해 맡기면 감싼 글이 아니라 원래 문장을 감싼다. 받은 행 정렬이 없는 동안 탭 안내에 `서버에서 정렬했다(id 내림차순)`를 보인다.
+- **거르기**(#67, 조건은 core `filter.rs`, 거르기 줄은 `app/src/result_filter.rs`): 받은 행 중 조건을 모두 맞는 행만 보인다. 정한 이유와 검토한 안은 [Task #67 수행계획서](../plans/task_67.md)에 있다.
+  - 조건은 열 하나, 종류 하나(`=`, `≠`, `포함`, `포함 안 함`, `<`, `≤`, `>`, `≥`, `NULL`, `NULL 아님`), 값이다. 여러 조건은 모두 맞아야 한다. core `RowFilter`가 만들 때 값을 한 번 읽어 둔다(수, 소문자). 값이 필요한 조건에 빈 값을 넣거나, 수 열을 크기로 견주는데 수가 아닌 값을 넣으면 만들지 않고 까닭을 줄에 보인다(`FilterError`). core는 `=`·`≠`에 빈 글자를 받는다. 빈 글자 셀의 `이 값으로 거르기`·`이 값 빼고`가 쓴다. 줄에서는 빈 값을 실수로 보고 받지 않는다. 칩은 빈 글자를 `""`로 보인다.
+  - 판정은 셀에 보이는 글자(`Value::write_plain`, 복사·CSV와 같은 글자)로 한다. 수끼리는 수로 견주고(`1`과 `1.00`이 같다), 그 밖은 코드 포인트 순서다. 날짜·시각은 글자 순서라 앞부분만 넣어도 된다(`≥ 2024-01`). `=`는 대소문자를 가리고 `포함`은 가리지 않는다. NULL은 `NULL` 조건에만 맞는다(SQL처럼 `≠`, `포함 안 함`에도 빠진다).
+  - 정렬과 한 작업(`ViewJob`)으로 백그라운드 실행기에서 한다. 정렬 순서를 만든 뒤 거르는데, 받은 순서로 맞는지를 먼저 구하고 순서에 적용한다. 정렬 순서를 따라 값을 읽으면 메모리 접근이 흩어져 세 배쯤 느렸다. 그동안 앞 순서를 보이고 `거르는 중…`을 알린다. 10만 행 release 중앙값은 1~16 ms다(긴 글자 `포함`이 가장 길다, [Task #67 5단계 보고서](../working/task_67_stage5.md)).
+  - 보이는 행은 `RowView`(받은 순서, 정렬, 거름)가 든다. 더 받을 행이 남은 결과는 받은 행만 거르고, 거른 동안은 다음 묶음을 요청하지 않는다(정렬과 같은 까닭). 풀면 이어 받는다. 거르기 전에 요청한 묶음이 뒤에 오면 붙이고 다시 거른다.
+  - 여는 곳: 상태 줄의 `거르기` 단추, 결과 패널 안의 Ctrl+F(macOS Cmd+F, SQL 에디터에서는 에디터 찾기다), 셀 우클릭 메뉴의 `이 값으로 거르기`·`이 값 빼고`(NULL 셀이면 `NULL만`·`NULL 빼고`)와 `거르기 풀기`.
+  - 줄: 열 고르기(찾기 가능, 보이는 열 순서), 조건 고르기, 값 칸(`거르기 값`, 한글 입력 확인 대상), `더하기`. 건 조건은 칩(`이름 조건 값`, 값은 30글자까지)으로 보이고 `×`로 하나씩, `닫기`로 모두 푼다. 새로 실행하면 풀린다.
+  - 결과 패널은 표가 스크롤할 때마다 다시 그려지므로, 열 고르기 목록은 (표, 결과 번호, 열 옮긴 수)가 바뀔 때만 다시 만든다. 줄은 만든 목록이 이름까지 같으면 다시 채우지 않는다(열 번호와 종류가 같아도 다른 쿼리면 이름이 다르다).
+  - 복사, 값 패널, Ctrl+End·Ctrl+Home(맨 끝·맨 앞 행, macOS Cmd+↓·Cmd+↑)은 보이는 행을 따른다. GPUI Kit의 End·Home은 그 행의 끝·처음 열로 간다. 열린 결과에서 Ctrl+End는 다음 묶음도 요청한다.
 - **열 옮기기**: 머리글을 끈다. delegate가 열 순서(보이는 열 → 결과 열)를 들고 셀 글자 수 한도도 함께 옮긴다. 다시 실행하면 정렬과 열 순서가 풀린다.
 - **셀 글자 수**: 열 너비 ÷ 6px(8~200글자)만큼만 만든다. 경계선을 끄는 동안에도 너비에 맞춘다.
-- **복사**(Ctrl+C, 우클릭 메뉴): 셀 선택(셀, 행 머리, 머리글)으로 고른 셀·행·열 하나를 복사한다. 값은 자르지 않은 전체 값(`Value::write_plain`)이고, 칸은 core `write_field(TextTable::Tsv)`로 쓴다(탭·줄바꿈·`"`가 든 칸은 `"`로 감싼다). 행은 보이는 열 순서, 열은 보이는 행 순서(정렬 포함)다. 머리글과 함께 복사할 수도 있다.
-- **CSV 내보내기**(`app/src/csv_export.rs`): UTF-8 BOM, 쉼표, CRLF, 첫 줄 열 이름, NULL은 빈 칸이다(core `write_field(TextTable::Csv)`, `CSV_BOM`). CSV 크레이트는 쓰지 않는다.
-  - `{고른 이름}.part`에 쓰고 끝까지 쓴 뒤 고른 이름으로 바꾼다. 취소·실패·버림은 `.part`를 지운다.
+- **복사**(Ctrl+C, 우클릭 메뉴): 셀 선택(셀, 행 머리, 머리글)으로 고른 셀·행·열 하나를 복사한다. 값은 자르지 않은 전체 값(`Value::write_plain`)이고, 칸은 core `write_field(TextTable::Tsv)`로 쓴다(탭·줄바꿈·`"`가 든 칸은 `"`로 감싼다). 행은 보이는 열 순서, 열은 보이는 행 순서(정렬·거르기 포함)다. 머리글과 함께 복사할 수도 있다. 열 복사와 범위 복사는 글자를 백그라운드에서 만들고 그동안 `복사하는 중…`을 알린다(#67, #82). 그사이 다른 것을 복사하면 앞 복사는 버린다.
+- **범위 선택**(#82, 판정은 `app/src/cell_range.rs`): 셀을 고른 뒤 Shift+클릭, Shift+방향키, Ctrl+Shift+Home·End(macOS Cmd+Shift+↑·↓, 맨 앞·맨 끝 행)로 처음 고른 셀(붙잡은 셀)과 지금 셀 사이의 사각형을 고른다. GPUI Kit 표는 셀 하나만 고르므로 delegate가 붙잡은 셀과 범위(`RangeSelection`)를 들고, 지금 셀은 표의 선택이다.
+  - 범위 안의 셀은 지금 셀을 빼고 `table_active` 덮개를 얹어 그린다(지금 셀은 GPUI Kit이 배경과 테두리로 그린다).
+  - 복사(Ctrl+C, 우클릭 메뉴, 머리글과 함께)는 범위를 보이는 행·열 순서로 TSV로 쓴다(`범위를 복사했다(4행 × 3열)`). 열 복사도 "보이는 행 전체 × 열 하나" 범위로 같은 코드(`BlockCopy`)가 만든다.
+  - Shift 없이 셀을 고르거나 행·열을 고르면 범위를 푼다. 정렬, 거르기, 열 옮기기, 새 실행도 보이는 셀이 바뀌므로 푼다. 정렬·거르기 작업은 시작할 때와, 도는 동안(앞 순서가 보임) 고른 범위가 남지 않게 끝낼 때 모두 푼다. 범위 안을 우클릭하면 범위를 두고 메뉴를 연다.
+  - Ctrl+Shift+End로 마지막 행까지 넓히면 표가 그 셀로 스크롤하므로 열린 결과는 다음 묶음을 받는다.
+- **고정 탭**(#82): 상태 줄의 `고정`은 보이는 결과(마지막 결과나 앞 문장 탭)를 다시 실행해도 남는 탭으로 만든다. 정한 이유와 검토한 안은 [Task #82 수행계획서](../plans/task_82.md) 3.6절에 있다.
+  - 새 표가 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열 순서와 정렬·거르기를 이어받는다. 고정 탭은 닫힌 결과라 더 받지 않는다. 마지막 결과를 다 받기 전에 고정했으면 탭 안내에 `받은 N행만`이라고 보인다.
+  - 이름은 `고정 n: 글 머리`, 탭 안내는 고정한 때의 연결 이름과 행·열 수(`고정한 결과(연결) · 10행 × 20열`)다. 한 결과 패널(에디터 탭)에 5개(`PINNED_TABS`)까지이고, 메모리 상한은 위 "결과 메모리 상한"이다.
+  - 고정 탭을 보이면 `고정 풀기`가 있다. 풀면 마지막 결과를 보이고 남은 탭의 번호를 다시 매긴다. 다시 실행과 연결 바꾸기는 고정 탭을 두고, 에디터 탭을 닫으면 함께 버린다.
+  - 정렬·거르기·복사·범위·값 패널·내보내기는 앞 문장 탭과 같은 길이다. 10만 행 × 20열 결과를 고정하고 다시 실행하면 그 결과의 메모리(약 64 MB)가 남고, 풀면 고정하지 않은 것과 같아진다([6단계 보고서](../working/task_82_stage6.md)).
+- **내보내기**(#23 CSV, #83 형식과 다시 실행, `app/src/export.rs`·`app/src/export/`, 창은 `app/src/export_dialog.rs`): #83에서 정한 이유와 검토한 안은 [Task #83 수행계획서](../plans/task_83.md) 3절에 있다. 상태 줄의 `내보내기` 단추와 셀 메뉴의 `내보내기…`가 내보내기 창을 띄운다.
+  - 창: 형식, 형식별 선택지, 범위를 고르고 `저장 위치 고르기…`를 누르면 OS 저장 창이 뜬다(기본 이름 `result_{YYYYMMDD}_{HHMMSS}.{확장자}`). 고른 형식과 선택지(`ExportChoice`)는 결과 패널이 앱을 끌 때까지 기억한다. 파일에는 남기지 않는다(설정 화면은 #85). 범위는 기억하지 않고 늘 `지금 결과`로 연다. 무거운 문장을 모르고 다시 실행하지 않게 하려는 것이다. 창의 Enter는 아무것도 하지 않는다. 테이블 이름 칸에서 한글 조합을 확정하는 Enter로 저장 창이 뜨지 않게 하려는 것이다. 창이 떠 있는 동안 결과가 바뀌면 저장 창을 띄우지 않고 알린다.
+  - 값 글자는 core 순수 함수(`write_field`, `write_json_value`, `write_sql_literal`, `write_xlsx_cell`)가 만들고, 앱은 파일·인코딩·압축만 한다. 쓰는 작업은 줄(XLSX는 행) 하나 분량의 버퍼를 되쓴다. 형식(`ExportFormat`)은 넷이다.
+    - CSV: 구분자(쉼표, 세미콜론, 탭, 세로 막대)와 인코딩(UTF-8 BOM, UTF-8, CP949)을 고른다. 기본은 쉼표와 UTF-8 BOM이다. CRLF, 첫 줄 열 이름, NULL은 빈 칸이다(core `write_field(TextTable::Csv(구분자))`). CP949로 바꿀 수 없는 글자는 `?`로 쓰고 그 수를 알린다(`encoding_rs`). CSV 크레이트는 쓰지 않는다.
+    - JSON: 행마다 객체 하나인 배열이고 줄마다 행 하나, UTF-8(BOM 없음)이다. 정수·실수·소수는 수(NaN·무한대는 글자), 불린은 `true`/`false`, NULL은 `null`, JSON 열은 받은 글자 그대로, 그 밖은 `write_plain` 글자다. 겹치는 열 이름은 뒤의 것에 `_2`, `_3`을 붙인다(`json_keys`).
+    - SQL `INSERT`: 행마다 `INSERT INTO <테이블> (<열>) VALUES (<값>);`이다. 열 이름은 `quote_identifier`로, 값은 결과를 낸 연결의 방언으로 쓴다(고정 탭은 고정할 때의 방언). MySQL·MariaDB는 기본 `sql_mode`(백슬래시 이스케이프 켜짐) 기준이라 `NO_BACKSLASH_ESCAPES` 서버에 넣으면 백슬래시가 둘이 된다. MySQL 서버의 0000년 날짜·시각은 `'0000-…'`로 쓴다(드라이버가 천문 연도 0년으로 읽어 `0001-01-01 BC`로 보이는데, MySQL 서버는 그 글자를 0001년으로 읽는다. #70 최종 검토에서 고쳤다). SQLite에는 글자 안의 NUL을 `' || char(0) || '`로 잇고(SQLite는 따옴표 글자 안의 NUL에서 문장을 끊어 읽는다), 소수점 없는 실수에 `.0`을 붙인다(타입 없는 열에 넣으면 정수가 된다). SQL Server에는 글자를 `N'…'`로 쓰고, `\` 바로 뒤에 줄바꿈이 있는 글자는 `CAST(0x… AS nvarchar(max))`로 쓴다(서버가 글자열 안의 그 둘을 지운다. #76). 테이블 이름 칸의 처음 값은 결과를 낸 문장이 관계 하나를 읽으면 그 이름(`source_relation`, 아래 "위험한 SQL 판별"), 아니면 지난번에 넣은 이름이다. 넣은 글자는 앞뒤 공백만 빼고 그대로 쓴다(따옴표·스키마는 사용자 몫). 드라이버가 해석하지 않는 타입(`macaddr` 등)은 화면처럼 타입 이름 글자라 넣는 문장이 서버 에러로 실패한다.
+    - XLSX: 새 의존성 없이 직접 쓴다. `export/zip.rs`는 크기를 미리 모르는 항목을 `flate2`로 압축하며 뒤에 데이터 서술자를 붙이는 ZIP이다(`ZIP64`는 쓰지 않아 4 GiB를 넘으면 실패). `export/xlsx.rs`가 시트를 행마다 쓴다. 글자 칸은 공유 문자열표 없이 칸 안에 넣는다(`inlineStr`). 첫 행은 굵은 열 이름이고 고정한다. 수·불린·날짜·시각은 엑셀 값이고(날짜는 일련번호와 표시 형식, 1900-03-01 앞과 9999-12-31 23:59:59.5부터는 글자. 엑셀이 초로 반올림해 10000년이 되면 `####`로 보인다), 15자리를 넘는 정수·소수는 자릿수를 잃지 않게 글자로 쓴다. `timestamptz`는 화면처럼 PC 시간대다. 시트당 1,048,576행을 넘으면 다음 시트(`결과 2`, 열 이름 행 다시)를 열고, 32,767자를 넘는 칸은 잘라 그 수를 알리고, 16,384열을 넘으면 실패다. `[Content_Types].xml`은 `.xml`의 기본 형식을 워크시트로 두어 맨 앞에 쓰고, 통합 문서와 그 관계 파일은 시트 수를 안 뒤 맨 끝에 쓴다. 실행 파일은 약 +0.2 MB 커졌다([Task #83 5단계 보고서](../working/task_83_stage5.md)).
+    - 알림은 `CSV로 N행을 내보냈다`의 형식 이름을 바꾸고(`JSON으로`, `SQL INSERT로`, `XLSX로`), 바꾼 글자, 자른 칸, 나눈 시트 수를 덧붙인다(`WriteNotes`).
+  - 범위 `지금 결과`는 아래처럼 보이는 탭(앞 문장 탭, 고정 탭 포함)을 쓴다. 열은 보이는 열 순서이고, 모든 형식에 같다.
+  - `{고른 이름}.{프로세스}-{번호}.part`에 쓰고 끝까지 쓴 뒤 고른 이름으로 바꾼다. 이름이 내보낼 때마다 달라, 같은 이름으로 두 번 내보내도(다른 탭, 앱 둘) 서로의 파일을 건드리지 않는다(#67). 취소·실패·버림은 `.part`를 지운다.
   - 저장 창에서 고른 파일이 이미 있으면 쓰기 전에 백그라운드에서 쓰기로 열어 본다(`check_target`). 다른 프로그램(엑셀 등)이 열어 두었거나 읽기 전용이면 끝의 이름 바꾸기가 실패해 받아 쓴 것을 잃으므로, 행을 받기 전에 알리고 결과는 그대로 둔다.
   - 글자 만들기와 파일 쓰기는 백그라운드 쓰는 작업이 한다. UI 스레드는 `ResultRows`(묶음을 `Arc`로 나눠 가져 값을 복사하지 않는다)와 묶음을 넘기기만 한다.
-  - 닫힌 결과(다 받음, 취소, 오래 닫힘, 앞 탭)는 받은 행을 보이는 순서로 쓴다.
-  - 열린 결과는 받은 행을 받은 순서로 쓰고 남은 행을 이어 받아 파일에만 쓴다(`Exporting`). 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다. 표에는 받아 둔 행만 남고, 그 결과에는 행을 더 붙이지 않는다. 정렬은 반영하지 않는다(전체를 정렬할 수 없어서 빠짐없이 쓰는 쪽을 택했다).
-  - 쓰기 실패는 결과를 닫는다. 취소할지는 세션의 열린 결과 닫기 규칙이 정한다(위 "app과 드라이버 연결", #63). 취소, 다시 실행, 연결 끊김, 결과 받기 실패면 쓰기를 그만두고 `.part`를 남기지 않는다. 창을 닫으면 쓰는 작업을 기다리지 않고 `.part`를 바로 지운다.
-  - 결과가 끝나면(`End`) 쓰는 작업에 끝을 알리고 `ExportFinishing`이 된다. 서버 쪽은 끝났으므로 취소할 것이 없다. 이때 다시 실행하거나 연결을 바꾸면 파일은 끝까지 쓰고, 창을 닫으면 `.part`를 지운다.
+  - 닫힌 결과(다 받음, 취소, 오래 닫힘, 앞 탭)는 받은 행을 보이는 순서(정렬, 거르기)로 쓴다. 정렬·거르기 작업이 아직 돌면 보이는 순서가 없어 내보내지 않고 `정렬·거르기가 끝난 뒤에 다시 내보낸다`를 알린다.
+  - 열린 결과는 받은 행을 받은 순서로 쓰고 남은 행을 이어 받아 파일에만 쓴다(`Exporting`). 묶음 하나를 다 쓴 뒤에 다음 묶음을 요청해, 메모리가 묶음 하나보다 늘지 않는다. 표에는 받아 둔 행만 남고, 그 결과에는 행을 더 붙이지 않는다. 정렬은 반영하지 않는다(전체를 정렬할 수 없어서 빠짐없이 쓰는 쪽을 택했다). 거른 결과면 쓰는 작업이 받아 둔 행과 이어 받는 묶음 모두 조건에 맞는 행만 쓴다(#67). 알림 끝에 ` · 거르기에 맞는 행만 썼다`, ` · 정렬은 반영하지 않았다`를 붙인다.
+  - 쓰기 실패는 결과를 닫는다. 취소할지는 세션의 열린 결과 닫기 규칙이 정한다(위 "app과 드라이버 연결", #63). 취소, 다시 실행, 연결 끊김, 결과 받기 실패면 쓰기를 그만두고 `.part`를 남기지 않는다. 창을 닫으면 쓰는 중인 `.part`를 모두(닫힌 결과를 쓰는 것, 끝내는 중인 것, 닫은 탭에서 쓰던 것 포함) 쓰는 작업을 기다리지 않고 바로 지운다(#67). 탭을 닫으면 이어 받던 것만 지운다. 닫힌 결과를 쓰는 작업과 끝내는 중인 것은 받아 둔 행이라 탭이 없어도 끝까지 쓴다. 그 `.part` 경로는 화면(`MainView`)이 들고 있다가 창을 닫을 때 지운다.
+  - 결과가 끝나면(`End`) 쓰는 작업에 끝을 알리고 `ExportFinishing`이 된다. 서버 쪽은 끝났으므로 취소할 것이 없다. 이때 다시 실행하거나 연결을 바꾸면(실행할 문장이 없거나, 연결이 없거나, 읽기 전용이 막은 실행도) 파일은 끝까지 쓰고, 끝나면 `앞 결과를 CSV로 N행 내보냈다`(실패면 그 까닭)를 알림에 더한다(#67). 창을 닫으면 `.part`를 지운다.
+  - 범위 `다시 실행해 모든 행`(#83): 마지막 문장의 결과 탭이 지금 실행의 것이고 그 문장이 읽기(`is_read_only_sql`)일 때만 고를 수 있다. 저장 위치를 고르면 그 문장(서버에서 정렬한 결과면 감싼 문장)을 에디터 실행과 같은 길(`MainView::request_run`, `RunOrigin::Export`)로 다시 실행한다. 연결 확인, 실행 확인, 다른 탭 실행 중 확인, 실행 기록이 에디터 실행과 같다. 다시 실행한 뒤에도 다음 서버 정렬과 내보내기의 바탕은 원래 문장이다.
+    - 열 정보가 오면 열 이름이 고를 때와 같은지 보고 곧바로 이어 받기 내보내기(`Exporting`)로 넘긴다. 행을 표에 붙이지 않아 표에는 열만 보이고, 메모리는 묶음 하나보다 늘지 않는다. 거르기 조건은 쓰는 작업이 적용하고 표의 정렬은 반영하지 않는다(알림에 적는다). 알림은 `다시 실행해 CSV로 N행을 내보냈다`다.
+    - 열 이름이 다르면(창을 연 뒤 테이블이 바뀜) 열 번호에 걸린 열 순서와 거르기가 다른 열에 걸리므로 쓰지 않고 결과를 표에 받는다. 다시 실행이 실패하거나 결과 없이 끝나면 파일을 만들지 않고 알린다. 열만 있고 0행이면 열 이름만 든 파일을 쓴다.
+    - 취소, 실패, `.part` 지우기는 이어 받기 내보내기와 같다. 10만 행을 다시 실행해 내보낸 뒤 메모리는 지금 결과를 내보낸 뒤와 비슷했다([Task #83 5단계 보고서](../working/task_83_stage5.md)).
 - **연결을 바꿀 때**(#36, `ResultPanel::clear_for_new_connection`): 새 연결을 시작하면(다른 연결, 같은 연결로 다시 연결) 결과 패널을 결과 없음 상태로 비운다. 이전 연결의 결과와 상태 줄이 새 연결의 일로 보이지 않게 하려는 것이다. 받아 둔 행과 앞 탭의 메모리도 놓아 준다.
   - 연결을 시작할 때 비우므로 연결에 실패해도 비어 있다. 비밀번호 묻기나 잃는 작업 확인에서 돌아가면 연결하지 않으므로 그대로다.
   - 연결 끊김, 세션 종료, 쓰고 있는 연결 삭제는 비우지 않는다. 결과와 에러는 그 연결의 일이고 다른 연결과 나란히 보이지 않는다. 다음 연결 때 비운다.
-  - 취소 버튼이 보이던 실행을 끊었으면 알림 줄에 이전 연결 이름과 함께 남긴다(`이전 연결(운영 RW)의 실행을 문장 3/5에서 취소했다(앞 2개는 실행됨)`). 여러 문장이면 앞 문장은 이미 커밋됐으므로, 스크립트를 처음부터 다시 돌리지 않게 하려는 것이다. 남은 행을 이어 받으며 쓰던 CSV도 그만두고 함께 알린다. 문구는 순수 함수 `connection_switched_text`가 정한다.
+  - 취소 버튼이 보이던 실행을 끊었으면 알림 줄에 이전 연결 이름과 함께 남긴다(`이전 연결(운영 RW)의 실행을 문장 3/5에서 취소했다(앞 2개는 실행됨)`). 여러 문장이면 앞 문장은 이미 커밋됐으므로, 스크립트를 처음부터 다시 돌리지 않게 하려는 것이다. 남은 행을 이어 받으며 쓰던 파일도 그만두고 함께 알린다. 문구는 순수 함수 `connection_switched_text`가 정한다.
   - 비우기는 세션을 버리기 전에 한다. 버린 뒤에는 끊은 실행도 "취소됨"이 되어, 사용자가 이미 취소한 실행과 가릴 수 없다. 취소는 세션이 버려지며 보내므로 패널은 보내지 않는다.
   - 이미 비어 있으면(실행 상태 `Idle`) 아무것도 하지 않는다. 처음 보는 SSH 서버를 믿은 뒤나 실패한 뒤 다시 연결하면 연결을 한 번 더 시작하는데, 그때 앞서 남긴 알림이 지워지지 않게 하려는 것이다.
 - **결과 표의 Ctrl+Enter**: 에디터와 같은 길(에디터의 글과 커서·선택 영역, 같은 실행 전 확인)로 실행한다. 포커스는 옮기지 않는다.
+- **값 패널과 레코드 보기**(#66, `app/src/value_panel.rs`): 정한 이유와 검토한 안은 [Task #66 수행계획서](../plans/task_66.md) 3절에 있다. 결과 표 오른쪽에 여닫는 패널이고, `값` 탭은 고른 셀의 전체 값, `행` 탭은 고른 행을 세로 목록으로 보인다.
+  - 여닫기: F7은 `값` 탭, Shift+F7은 `행` 탭으로 열고, 그 탭이 보이면 닫는다. 패널의 `닫기` 단추로도 닫는다. `MainView` 키 문맥이라 창 어디에 포커스가 있어도 듣는다. 열림과 탭은 앱 전체에 하나(`ValuePanelState`, `Global`)이고, 편집 탭을 바꿔도 열린 채 그 탭의 결과를 따른다.
+  - 자리: `ResultPanel`이 처음 열 때 패널 뷰를 만들어 표와 `h_resizable`로 나눈다(처음 360 px, 240~900 px). 너비와 열림은 저장하지 않는다(#85에서 함께 본다).
+  - 따라가는 것: 그릴 때 표의 선택으로 보일 대상을 정하고, 앞과 같으면(표, 결과 번호, 받은 행, 결과 열, 열 옮김 횟수) 패널에 알리지 않는다. 견주기는 번호만 쓰고 행이나 열 순서를 복사하지 않는다. 바뀌었으면 프레임을 마친 뒤(`cx.defer`) 패널에 보낸다. 그리는 중에 캐시한 패널에 알리면 다음 프레임이 생기지 않아 앞 것이 남기 때문이다(#66 최종 검토, [GPUI 가이드](../manual/gpui_guide.md)). `값` 탭은 셀 선택만, `행` 탭은 셀이나 행 선택을 따른다. 정렬과 열 옮기기 뒤에도 보이는 셀을 받은 행·결과 열로 바꿔 찾는다. 새로 실행하거나 연결을 바꾸면 표 선택을 풀어 패널이 빈다.
+  - 값 글자: core `ValueView::of`(`value/view.rs`)가 순수 함수로 만든다. 글자는 앞 1 MiB, 바이트열은 앞 64 KiB만 만들고 잘랐다고 알린다(`VIEW_LIMITS`). JSON(`Value::Json`이나 글자 중 JSON 문법에 맞는 객체·배열)과 XML(`xml` 타입이나 `<`로 시작해 읽히는 글자)은 글자를 한 번 훑어 들여 쓴다. 트리를 만들지 않아 키 순서와 수 표기가 원래대로다. 문법이 틀리거나 맨 위가 스칼라인 JSON은 원문이다. 들여쓰기는 32단계에서 더 깊어지지 않고, 정리한 글이 원문의 8배+4 KiB를 넘으면 원문을 보인다. 바이트열은 16진 덤프(주소, 16바이트, 글자 칸)다. NULL은 에디터 없이 `NULL`, 길이 0은 `빈 문자열(길이 0)`로 가른다. 머리 줄은 열 이름, DB 타입, 크기(글자 수나 바이트 수)다.
+  - 만들기는 백그라운드 실행기에서 한다. 새 셀을 고르면 앞 작업(`Task`)을 버려 늦게 끝난 값이 보이지 않는다.
+  - 보이는 요소는 GPUI Kit 에디터를 읽기 전용으로 쓴다(일부 골라 복사, 찾기). 줄 바꿈(soft wrap)은 16진이 아니고 64 KiB 이하인 글자에만 켠다. 1 MiB 한 줄 글자에 켜면 여는 데 214 ms, 끄면 38 ms였다(release, 화면 없는 테스트). `정리`·`원문`은 정리할 수 있는 값에만 보인다.
+  - 한 줄이 128 KiB(`VIEW_LIMITS.line_bytes`)를 넘으면 그 줄의 앞 128 KiB까지만 에디터에 넣고 알린다. 에디터는 그린 줄의 글자 모양을 들고 있어(글자당 약 46바이트) 1 MiB 한 줄이 약 48 MB였기 때문이다(#66 4단계 보고서). 보일 글자가 없으면(NULL, 빈 값, 안내) 에디터를 버리고, 패널을 닫거나 편집 탭을 옮기면 가려진 패널의 값과 에디터를 놓는다. 다시 열거나 돌아오면 선택으로 다시 만든다. 실제 앱에서 1 MiB 넘는 한 줄 글자를 보이는 동안 약 +8 MB, 64 KiB 바이트열(16진)은 약 +12 MB이고, 닫거나 `행` 탭으로 가면 약 +2 MB만 남는다([Task #66 최종 보고서](../report/task_66_report.md)).
+  - 새로 고른 값을 만드는 동안 앞 값이 없으면 안내 대신 빈 칸을 보인다.
+  - `행` 탭: 열 이름·타입과 값을 보이는 열 순서로 한 줄씩 보인다. 값은 셀과 같은 `display_text`(200글자)이고 보이는 줄만 만든다(`uniform_list`). 줄을 누르면 그 셀을 고르고 `값` 탭으로 간다. `이전 행`·`다음 행` 단추와 Alt+↑·Alt+↓(패널이 열려 있을 때)는 표의 선택과 스크롤을 함께 옮긴다.
+  - 스크롤: 패널은 캐시한 뷰(`Entity::cached`)로 그려 표를 스크롤하는 동안 다시 그리지 않는다(화면 테스트 `table_scroll_does_not_redraw_panel`). 캐시한 뷰는 `Global`의 바뀜을 알지 못하므로 패널이 `ValuePanelState`를 스스로 관찰한다. 스크롤 측정 도구는 매 프레임 창을 새로 고쳐 캐시를 무시하므로, `-ValuePanel`로 잰 값은 패널을 매 프레임 다시 그리는 최악값이다(`행` 탭 약 0.7 ms, [Task #66 최종 보고서](../report/task_66_report.md)).
 - **접근성**: 셀 라벨은 화면에 그린 글자와 같다(NULL은 `NULL`). GPUI Kit은 보조 기술이 붙어 있을 때만 부른다. 표 이름은 `쿼리 결과`다.
+
+## 셀 편집
+
+#70에서 core와 드라이버의 바탕을, #71에서 화면과 저장을, #104에서 행 추가를 만들었다. 정한 이유와 검토한 안은 [Task #70 수행계획서](../plans/task_70.md), [Task #71 수행계획서](../plans/task_71.md), [Task #104 수행계획서](../plans/task_104.md)의 3절에 있다.
+
+고칠 대상을 정하는 차례(드라이버 통합 테스트 `tests/edit.rs`의 `edit_target_of`와 앱 트리 연결의 `fetch_edit_target`이 그대로 밟는다):
+
+1. 결과 열 정보(`ColumnInfo::origin`)를 트리 연결의 `Connection::column_origins`에 넘겨 출처 이름(`OriginName { database, schema, relation, column }`, `database`는 SQL Server만)을 받는다.
+2. core `edit_relation(문장, 방언, 출처)`가 고칠 테이블(`EditRelation`)을 정한다.
+3. 그 테이블의 `columns`와 `objects(…, Constraints)`로 core `row_keys`가 키 후보를 만든다.
+4. core `edit_target(테이블, 출처, 키, 방언)`이 고칠 대상(`EditTarget`)을 정한다. 고칠 수 없으면 셋 모두 까닭(`NotEditable`, 화면에 보일 글)을 준다.
+5. `EditTarget::update_sql`·`delete_sql`·`insert_sql`이 문장을 만든다.
+
+- **출처**(`core/src/result.rs`): 드라이버는 실행할 때 프로토콜이 바로 주는 만큼만 채운다. 식·집계·상수 열은 출처가 없다(세 DB 모두 확인). 결과 열 자리의 서브쿼리 열은 PostgreSQL·MySQL·MariaDB 서버가 출처를 주지 않고, SQLite 엔진은 서브쿼리 안의 테이블 열을 준다.
+  - PostgreSQL 드라이버는 `RowDescription`의 테이블 OID와 열 번호(`ColumnOrigin::Numbered`)를 채운다. 이름은 `column_origins`가 카탈로그를 한 번 조회해 찾는다. 실행할 때 찾으면 테이블을 읽는 모든 조회에 첫 행 전 왕복이 하나 늘고, OID 캐시는 다른 세션이 이름을 바꾸면 다른 테이블을 가리킨다. 물을 때 찾으므로 그사이 이름을 바꾼 테이블은 새 이름, 지운 테이블은 출처 없음이다. 상속 자식이 있는 테이블(`relkind = 'r'`, `relhassubclass`)의 열도 출처 없음이다. 그 테이블을 읽으면 자식 행도 나오고, 부모의 키는 자식 행을 가리지 못해 `UPDATE`·`DELETE`가 자식의 같은 키 행까지 바꾼다(#70 최종 검토). 선언적 파티션의 부모는 키가 파티션 전체에 걸려 이름을 찾는다.
+  - MySQL 드라이버는 열 정의의 `schema`·`org_table`·`org_name`, SQLite 드라이버는 `sqlite3_column_database_name`·`_table_name`·`_origin_name`으로 이름(`Named`)을 채운다. UTF-8이 아닌 이름은 버린다(깨진 글자로 SQL을 만들면 다른 대상을 가리킬 수 있다).
+  - SQL Server는 결과에 출처를 싣지 않는다. 드라이버는 어느 문장의 몇 번째 열인지만 적어 두고(`ColumnOrigin::Described`), 편집할 때 트리 연결이 `sys.dm_exec_describe_first_result_set`으로 묻는다(#77). 첫 결과의 열에만 적는다. 실행한 DB가 트리 연결의 DB와 다르면(`USE`) 출처가 없다. 다른 DB의 같은 이름 테이블을 고치지 않으려는 것이다. 실행한 DB는 서버가 `ENVCHANGE`로 알린다. 아래도 출처가 없다.
+    - 값을 가린 열(`MASKED`)인데 로그인에 `UNMASK` 권한이 없을 때. 가린 값은 여러 행이 같아 키로 쓰면 다른 행을 고친다.
+    - 로그인의 기본 스키마에 테이블과 이름이 같은 뷰가 있고 스키마 없이 조회했을 때. 서버는 뷰를 지나 아래 테이블을 출처로 준다.
+    - 시스템 버전 테이블의 지난 행(`FOR SYSTEM_TIME`). core의 `source_relation`이 거른다.
+    - 출처에는 DB도 넣는다(`OriginName::database`). 결과를 받은 뒤 에디터가 `USE`로 DB를 바꿨을 수 있어, 저장 문장은 `DB.스키마.테이블`로 쓴다.
+  - 뷰: PostgreSQL·MySQL·MariaDB 서버는 뷰 자체를 출처로 준다(뷰에는 키가 없어 고칠 수 없다). SQLite 엔진은 뷰를 지나 아래 테이블을 준다(문장의 이름과 달라 고칠 수 없다).
+- **고칠 수 있는 결과**(`core/src/edit.rs`): 문장이 테이블 하나만 읽고(`source_relation`: `SELECT … FROM <이름> [별칭] [WHERE …]`, `TABLE <이름>`), 출처가 있는 결과 열이 하나 이상이며 모두 같은 테이블이고, 그 테이블이 문장에 적은 이름(적었으면 스키마도, 비교는 `same_name`)과 같아야 한다. 결과 열 자리(맨 바깥 `FROM` 앞)에 서브쿼리가 있어도 고칠 수 없다(`source_relation_name`). SQLite 엔진은 `(SELECT name FROM t x WHERE x.id = t.id + 1)` 열에도 `t.name`을 출처로 주는데, 그 값은 다른 행의 것이다(#70 최종 검토).
+  - 테이블 하나로 묶은 까닭: 출처는 별칭을 가리지 못한다. 자기 조인(`SELECT a.id, b.name FROM t a JOIN t b …`)에서 `b.name`을 `a.id`로 고치면 다른 행이 바뀐다. 테이블이 하나면 결과 행 하나가 테이블 행 하나에 대응한다(키가 결과에 있으므로 `GROUP BY`·`DISTINCT`가 있어도). 그래서 조인 결과는 고칠 수 없다.
+  - 출처가 없는 열은 읽기 전용이다. 같은 테이블 열이 두 번 나오면 둘 다 그 열이다.
+- **키**(`row_keys`): 기본 키(열 순서)가 먼저이고, 다음은 열이 모두 NOT NULL 테이블 열인 고유 제약이다. 결과에 열이 모두 있는 첫 키를 쓴다. 고유 인덱스는 쓰지 않는다. 부분 인덱스(`WHERE …`)는 일부 행에서만 고유하고 트리 정보에 부분 여부가 없다.
+  - MySQL 서버는 `KEY_COLUMN_USAGE`에 함수 키 부분(`UNIQUE (a, (lower(b)))`)을 넣지 않아, 드라이버가 기본 키·고유 제약의 열을 같은 이름의 인덱스(`STATISTICS`)에서 읽는다(아래 "MySQL 드라이버의 연결과 실행"). 식 글자는 테이블 열이 아니어서 키에서 빠진다. 열 칸이 빈 키 부분(식 글자를 읽지 못한 서버)이 있는 기본 키·고유 제약은 드라이버가 내지 않는다. 열이 모자란 키는 행 하나를 가리키지 못한다.
+  - PostgreSQL 드라이버는 기본 키 열(`ColumnKey::Primary`)을 제약의 열(`conkey`)로 본다. 인덱스의 열(`indkey`)로 보던 #68의 조회는 `INCLUDE` 열도 기본 키로 보였다(#70 최종 검토에서 고쳤다).
+  - `EditTarget`은 `edit_target`으로만 만든다. 빈 키는 건너뛴다. 그래서 바꾸는 SQL에는 늘 `WHERE`가 있다.
+- **바꾸는 SQL**(`core/src/edit/sql.rs`): 테이블은 `스키마.테이블`(`qualified_name`), `WHERE`는 키 열마다 `= 원래 값`을 `AND`로 잇는다. 키를 바꿔도 `WHERE`는 원래 값이다. 끝에 `;`는 없다.
+  - 값은 #83의 SQL 리터럴과 같되, 서버 설정에 따라 뜻이 바뀌는 백슬래시를 피한다(`Escapes::ModeIndependent`). PostgreSQL에는 `\`가 든 글자와 바이트열을 `E'…'`로(`standard_conforming_strings`가 꺼져도 같다), MySQL에는 `\`나 NUL이 든 글자를 `_utf8mb4 X'…'`로(`NO_BACKSLASH_ESCAPES`가 켜져도 같다) 쓴다. 드라이버 통합 테스트가 두 설정에서 만든 문장을 실행해 다시 읽은 값을 견준다.
+  - T-SQL(#77)은 ASCII 글자만 있는 키를 `N` 없이 쓴다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 인덱스를 쓰지 못한다. 실수 키는 따옴표로 감싸 열의 타입으로 바꾸게 한다(`real` 열과 `float` 리터럴은 같은 값이 아니다). 날짜·시각은 `LANGUAGE`·`DATEFORMAT`과 상관없는 모양으로 쓴다.
+  - SQLite 방언의 글자 키 값에는 `COLLATE BINARY`를 붙인다. SQLite 엔진은 고유 제약에 열과 다른 정렬을 줄 수 있어(`code TEXT COLLATE NOCASE, UNIQUE (code COLLATE BINARY)`), 열의 정렬로 견주면 `'abc'`와 `'ABC'`가 같이 걸린다(#70 최종 검토). 바이트가 같은 글자는 어떤 정렬에서도 같으므로 가리키는 행이 늘지 않는다. 열 정렬의 인덱스밖에 없으면 그 인덱스를 쓰지 못한다.
+  - MySQL 서버의 0000년 날짜·시각은 `'0000-…'`로 쓴다(위 "결과 표"의 SQL `INSERT`와 같다). 고치기 전에는 MariaDB 서버가 0001년 행을 고쳤다.
+  - 키 값이 NULL이면 만들지 않는다(`EditSqlError::NullKey`, SQLite 엔진은 기본 키 열에 NULL을 받는다). 바꿀 값이 없는 `UPDATE`, 고칠 수 없는 열, 한 열에 두 값, 열 수가 다른 행도 에러다. 값이 없는 `INSERT`는 기본값 행이다(PostgreSQL·SQLite `DEFAULT VALUES`, MySQL `() VALUES ()`).
+
+**화면과 저장**(#71, `app/src/result_panel/edit.rs`, `app/src/cell_edit.rs`, `app/src/session.rs`, `app/src/value_panel.rs`)
+
+- **판별 시점**: 처음 고치려 할 때(두 번 누르기, F2, 메뉴의 `고치기`·`NULL로 바꾸기`·`행 지우기`, 값 패널의 `고치기`) 지금 결과의 문장과 열 정보를 그 탭 연결의 트리 연결에 보낸다(`LoadTarget::EditTarget`). 실행할 때 판별하지 않아 고치지 않는 조회에는 왕복이 늘지 않는다. 답이 오면 하려던 일을 이어서 한다.
+  - 읽기 전용 연결, 연결 없음, 트리 연결 없음·닫힘·실패는 까닭을 알림 줄에 보인다.
+  - 서버 정렬(#82)로 다시 받은 결과는 감싸기 전 문장으로 판별한다.
+  - 고치는 결과는 지금 결과 탭뿐이다. 고정 탭과 앞 문장 결과 탭은 판별할 기준 문장과 세션이 없다.
+- **변경 목록**(`EditBuffer`, 순수): 받은 행 번호와 테이블 열을 키로 고친 값을 쌓고, 지울 행을 따로 든다. 받은 값과 같게 고치면 그 변경을 뺀다. 같은 테이블 열이 결과에 두 번 나오면 두 칸이 한 변경을 나눠 본다. 한 번에 1,000건(`SAVE_LIMIT`)까지다.
+  - 거른·정렬한 표에서는 보이는 행 → 받은 행 번호(`RowView::received`)로 찾는다.
+  - 칸 그리기는 목록이 비었으면 찾지 않는다. 고친 칸은 경고색, 지울 행은 위험색과 취소선이다. 복사와 접근성 이름은 고친 값, 정렬·거르기·내보내기는 받은 값이다.
+- **값 읽기**(core `edit_value`): 칸 입력란과 값 패널이 같은 길이다.
+  - 읽을 종류는 셀의 지금 값의 종류이고, NULL이면 열의 종류다(`edit_kind`). SQLite 열 종류는 첫 행으로 짐작해 한 열에 종류가 섞이기 때문이다. SQLite 방언은 그 종류로 읽지 못한 글을 글자 값으로 둔다.
+  - 글자 열은 글 그대로다. 다른 열은 앞뒤 공백을 떼고 빈 글은 거절한다(NULL은 메뉴로 넣는다).
+  - 간격·주소·배열·범위·복합처럼 앱이 읽지 않는 타입은 글을 그대로 보내 서버가 열 타입으로 바꾼다.
+- **고치는 곳**
+  - 칸 안의 한 줄 입력란(접근성 이름 `셀 값 편집`): 한 줄이고 4 KiB 이하인 값. Enter·위·아래·다른 칸 고르기·포커스 잃음은 적용, Esc는 취소다. NULL 칸은 빈 글로 열려 그대로 적용하면 NULL이 남는다. 빈 글자로 바꾸려면 값 패널에서 글을 쓰고 지운 뒤 적용한다.
+  - 값 패널(`셀 값`): 여러 줄·긴 값. 보이는 글이 값 전체이고 그 글로 값을 다시 읽을 수 있을 때만 고친다(잘린 값, 16진 바이트, JSON이 아닌 정리한 글은 아니다). `적용`이 같은 변경 목록에 넣는다. 적용하지 않은 글은 셀을 옮기거나 탭을 바꾸거나 패널을 닫으면 버리고 알린다. Ctrl+S·`저장`은 칸 입력란과 패널 글을 먼저 적용한다.
+- **저장**: `저장`(결과 표에 포커스가 있을 때 Ctrl+S) → 확인 창(만든 SQL을 늘 보인다, 운영 연결 표시, Enter로는 저장하지 않는다) → 에디터 연결의 세션이 감싸 보낸다(`save_wrap`).
+  - 트랜잭션 밖이면 `BEGIN` … `COMMIT`(수동 커밋이면 `COMMIT` 없이 열어 둔다), 트랜잭션 안이면 `SAVEPOINT dadb_edit` … `RELEASE SAVEPOINT dadb_edit`, 실패한 트랜잭션이면 거절한다.
+  - 문장마다 영향받은 행이 1이어야 한다. 아니면(그사이 행이 지워짐, 키 글이 서버 값과 정확히 같지 않음 등) 되돌린다(#70 최종 검토의 권고). 판별이 막지 못하는 아래 한계도 이것으로 막는다.
+  - 되돌리기는 취소된 저장이어도 보내고, 보내는 동안 온 취소는 서버에 보내지 않는다(`CancelGate::begin_shielded`). 취소한 저장도 되돌려야 하고, `ROLLBACK TO SAVEPOINT`가 서버에서 취소되면 앞서 열린 트랜잭션 전체를 롤백하게 되기 때문이다(#71 최종 검토). 실패 뒤에는 트랜잭션 상태를 다시 읽는다. 서버가 트랜잭션 전체를 이미 되돌렸을 수 있다(SQLite 중단, MySQL 교착, PostgreSQL 지연 제약). `ROLLBACK TO`가 실패하면 전체를 되돌린다.
+  - 저장점을 여는 문장이 실패해(PostgreSQL에서 취소 등) 앞서 열린 트랜잭션이 실패 상태가 되면 그렇다고 알린다. 커밋을 보낸 뒤 연결이 끊기면 커밋했는지 알 수 없다고 알린다(다시 연결해 실행하면 DB의 값이 보인다).
+  - 키를 바꾼 행의 새 키가 함께 저장할 다른 행(바꾸거나 지울 행)의 원래 키와 같으면 저장하지 않는다(`EditBuffer::moves_key_onto_touched_row`). 문장은 원래 키로 행을 가리키는데, 그 다른 행이 그사이 지워졌으면(다른 세션, 같은 저장 앞 `DELETE`의 `ON DELETE CASCADE`) 그 행의 문장이 키를 바꾼 행을 가리키고 영향받은 행이 1이라 확인을 지난다(#71 최종 검토). 값은 그대로 견주므로 대소문자를 가리지 않는 정렬로만 같은 키는 막지 못한다.
+  - 저장하는 동안 그 연결은 바쁘다. 같은 연결의 다른 실행, 커밋·롤백 단추는 거절하고, 창 닫기·탭 닫기·다시 연결은 저장을 취소한다. 변경 줄의 `취소`는 세션에 취소를 보내고 세션이 되돌린다.
+  - 저장 전 열린 결과는 닫기 규칙으로 닫는다. 실행 기록에는 저장 문장들을 한 기록으로 남긴다.
+- **저장 뒤 반영**: 고친 칸은 서버에서 다시 읽지 않는다(새 행은 아래 "행 추가"). 보낸 값을 받은 행에 넣고(`ResultRows::with_saved_edits`, 바뀐 묶음만 새로 만든다), 지운 행을 보기에서 뺀다(`RowView::without_rows`, 다시 정렬하지 않는다). 수동 커밋이나 열린 트랜잭션 안에서 저장한 뒤 그 트랜잭션을 롤백하면 표가 DB와 다를 수 있다고 알린다.
+- **잃는 작업**: 저장하지 않은 변경은 다시 실행, 탭 닫기, 연결 바꾸기·끊기·지우기, 창 닫기 전에 묻는다. 연결이 끊겨도 변경은 남아 보이고 다시 연결·끊기·닫기 전에 묻는다. 다시 연결하면 결과를 비우므로 그 변경을 저장할 수는 없다. 값 패널에서 적용하지 않은 글과 칸 입력란의 글은 묻지 않는다(셀을 옮기거나 패널을 닫으면 버렸다고 알린다).
+
+**행 추가**(#104, `core/src/edit/sql.rs`, `app/src/cell_edit.rs`, `app/src/result_panel/edit.rs`)
+
+- **표의 새 행**: `행 추가`(도구 막대 단추, 표 메뉴, Alt+Insert)는 보이는 받은 행 뒤에 새 행을 더하고, 그 행의 첫 고칠 수 있는 칸에 입력란(접근성 이름 `새 행 값 편집`)을 연다. 새 행 하나가 변경 한 건이다.
+  - 값을 주지 않은 칸은 흐린 `기본값`이고 `INSERT`에서 빠져 DB 기본값이 된다. NULL은 메뉴로 준다. 새 행의 `행 지우기`는 지울 표시 없이 바로 뺀다.
+  - 새 행이 있는 동안 열린 결과는 더 받지 않는다(`has_more`). 받으면 새 행이 표 끝에서 밀려난다. 새 행을 빼면 다시 받는다. 다음 묶음을 요청해 둔 동안(취소 중 포함)에는 행을 더하지 않는다. 그 묶음이 새 행 앞에 붙어 고른 칸이 받은 행을 가리키기 때문이다(`QueryState::chunk_pending`, #104 최종 검토).
+  - 정렬·거르기·복사·내보내기·값 패널·레코드 보기는 받은 행만 본다. 새 행은 정렬·거르기와 상관없이 맨 뒤다. Shift+방향키 범위는 새 행까지 넓어진다(함께 지우기).
+- **문장**: 받은 행의 `UPDATE`·`DELETE` 뒤에 새 행을 만든 차례로 `INSERT`한다. 지운 행의 키로 새 행을 넣을 수 있고, 앞 문장의 `WHERE`가 새 행을 가리키지 않는다.
+- **다시 읽기**: 서버가 정한 값(자동 번호, 기본값)을 보이려고 넣은 행을 다시 읽는다. 읽는 열은 테이블 열에서 온 결과 열이고, 같은 테이블 열은 하나다(`EditTarget::reread_columns`).
+  - PostgreSQL·SQLite 방언: `INSERT … RETURNING`. 행 하나를 돌려주지 않으면 되돌린다.
+  - MySQL 방언: `INSERT` 바로 뒤 `SELECT`. 키 열을 모두 NULL 아닌 값으로 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지 않았으면 `LAST_INSERT_ID()`로 읽는다. 그 밖(서버가 정한 키를 알 수 없음)은 읽지 않는다. 자동 번호인지는 판별할 때 트리 연결의 `relation_details`로 본다(`EditTarget::with_column_sources`). MySQL 방언에서만 읽고, 읽지 못하면 자동 번호를 모르는 것으로 둔다(PostgreSQL의 상세 조회는 테이블 크기를 재느라 테이블 잠금을 기다린다, #104 최종 검토). `SELECT`가 행 하나를 내지 않아도 저장은 성공이다.
+  - SQL Server 방언(#77): MySQL처럼 뒤이은 `SELECT`로 읽고, 자동 번호는 `SCOPE_IDENTITY()`로 찾는다. `OUTPUT INSERTED`는 트리거가 있는 테이블에서 `INSERT`를 실패시켜(에러 334) 쓰지 않는다. `INSTEAD OF` 트리거가 대신 넣은 행은 번호를 알 수 없어 읽지 못한다.
+  - 다시 읽은 행은 묶음 하나로 받은 행 끝에 붙인다. 거른 보기에서도 맨 뒤에 보인다(`RowView::with_appended`). 같은 테이블 열의 칸은 같은 값, 식 열은 NULL이다. 읽지 못한 새 행은 표에 넣지 않는다. 둘 다 저장 글 뒤에 알린다(다시 실행하면 보인다). 새 행이 든 저장 뒤에는 보이는 번호가 바뀌므로 고른 것을 푼다.
+  - `RETURNING`이 행 하나를 돌려주지 않으면(트리거·규칙) 저장 전체를 되돌리고 `SaveFailure::NotReturned`로 알린다.
+  - 세션은 저장 문장마다 답을 보는 방법(`SaveCheck::{OneRow, ReturnsRow, Reread}`)을 받고, 다시 읽은 행을 `Saved::rows`로 돌려준다.
+
+**한계**
+
+  - 서버가 저장한 값을 바꿔 둘 수 있다(고정 길이 글자의 공백 채우기, 숫자 반올림, 시각 정밀도, 트리거, 열 기본값). 표에는 보낸 값이 보이고, 다시 실행하면 서버 값이 보인다.
+  - 저장 전에 그사이 다른 세션이 그 행을 바꿨는지는 보지 않는다. 키가 가리킨 행이 있으면 덮어쓴다.
+  - SQLite 엔진에서 형이 없는 열(선언한 타입이 없음)은 읽지 못한 글을 글자 값으로 둔다. 정수 칸에 `2.5`를 쓰면 실수가 아니라 글자 `'2.5'`로, 바이트 칸에 `\x` 없이 쓰면 글자로 저장된다. 선언한 타입이 있는 열은 엔진이 열의 형으로 바꾼다.
+  - SQLite 기본 키·고유 제약에 `ON CONFLICT REPLACE`가 있으면 키를 다른 행의 키로 바꿀 때 엔진이 그 행을 말없이 지우고, 영향받은 행은 1이다.
+  - MySQL 드라이버는 `CLIENT_FOUND_ROWS`를 켜(#71) 같은 값으로 바꾼 `UPDATE`도 영향받은 행이 1이다(아래 "MySQL 드라이버의 연결과 실행").
+  - 계산 열과 `GENERATED ALWAYS AS IDENTITY` 열은 미리 막지 않는다. 서버가 거절한다(`relation_details`로 미리 막을 수 있다).
+  - 실수·시각 키는 글자로 쓴 값이 서버에서 정확히 같지 않으면 영향받은 행이 0이다. 키가 고유해 다른 행을 고치지는 않는다.
+  - SQLite 트리 연결은 `temp`를 보지 못해 임시 테이블은 키를 찾지 못한다(`NoKey`). `temp` 스키마의 뷰가 같은 이름의 `main` 테이블을 가리면(`CREATE TEMP VIEW t AS SELECT … FROM main.t …`) 엔진이 뷰를 지나 `main.t`를 출처로 주고 이름도 같아 판별이 통과한다. 그 뷰가 자기 조인이면 다른 행을 가리킨다. 만들기 드문 모양이라 한계로 둔다. 저장할 때 에디터 연결에서 그 이름이 테이블인지(`pragma_table_list`) 볼 수 있다.
+  - MySQL 세션의 임시 테이블(`CREATE TEMPORARY TABLE`)이 같은 이름의 테이블을 가리면, 출처는 그 이름이지만 트리 연결의 카탈로그는 원래 테이블의 키를 준다.
+  - SQL Server의 `varchar` 열에 그 열의 코드 페이지에 없는 글자를 저장하면 서버가 에러 없이 `?`로 바꾼다. 화면은 다시 조회하기 전까지 친 값을 보인다(#77, 남은 한계).
+  - SQL Server의 아주 크거나 작은 `float` 키(10⁻³~10⁸ 밖)는 서버가 글자를 실수로 바꿀 때 드물게 마지막 자리가 달라 행을 찾지 못한다. 영향받은 행이 0이라 저장이 되돌려진다(#77).
+  - MySQL `TIMESTAMP` 키는 세션 시간대에 서머타임이 있으면 겹치는 한 시간의 글자가 다른 순간을 가리킬 수 있다.
+  - PostgreSQL 에디터 연결에서 커밋하지 않은 DDL(열 이름 바꾸기 등)은 트리 연결에 보이지 않아, 열 번호와 이름이 어긋날 수 있다.
+  - 새 행(#104): 칸에 빈 글(`''`)은 줄 수 없다. 빈 입력란은 기본값으로 둔다. 값 패널은 받은 행만 고친다.
+  - 새 행, PostgreSQL: `RETURNING`이 읽는 행은 SELECT 정책(행 수준 보안)도 지나야 해, 정책 밖의 행을 넣으면 저장 전체가 실패한다. `RETURNING` 없는 `DO INSTEAD` 규칙이 걸린 테이블도 실패한다.
+  - 새 행, MySQL: 자동 번호 키에 `0`을 주면(기본 `sql_mode`) 서버가 새 번호를 정하지만 다시 읽기는 `WHERE 키 = 0`이라 읽지 못한 행으로 알린다. `BEFORE INSERT` 트리거가 자동 번호 키를 직접 정하면 `LAST_INSERT_ID()`가 그 행을 가리키지 않아, 같은 세션이 앞서 넣은 다른 행이 보일 수 있다.
 
 ## 스키마 트리
 
 #24에서 정했다. 정한 이유와 검토한 안은 [Task #24 수행계획서](../plans/task_24.md) 3~4절에 있다. 왼쪽 패널의 연결된 행 아래에 스키마 → 관계 → 열을 펼친다. 조회는 트리 전용 연결이 한다(위 "app과 드라이버 연결"의 연결 둘, 트리 작업).
 
-**트리 저장소**(`app/src/catalog_tree.rs`, 순수): 연결마다 하나다. 노드는 번호(`NodeId`)로 들고 이름은 `Box<str>`로 한 번만 든다. 화면의 펼침·선택은 여기 두지 않아, 자동완성(#25)이 화면을 거치지 않고 읽고 요청할 수 있다.
-- 자식을 불러오는 자리(루트, 스키마, 관계)마다 상태가 있다: `NotLoaded`, `Loading`, `Loaded`, `Refreshing`(불러온 자식을 둔 채 다시 불러옴), `Stale`(접어 둔 채 위 자리를 새로고침함. 다음에 원하면 자식을 둔 채 다시 불러온다), `Failed(문구)`(새로고침이 실패했으면 불러온 자식이 남아 실패 행 뒤에 보인다).
-- **관심 수**: `request`는 원하는 쪽을 하나 더하고 처음이면 불러오기를 시작한다. `withdraw`는 하나 빼고, 아무도 원하지 않게 된 첫 불러오기만 거둔다(트리 작업이 줄에서 빼거나 서버에 취소를 보낸다). 실패 행의 다시 시도는 관심 수를 늘리지 않는 `retry`다. 스키마 목록은 모델(`CatalogModel`)이 원하므로 화면이 접어도 거두지 않는다.
-- **결과 넣기**: 받은 자식을 이름으로 맞춘다. 남은 이름은 같은 번호와 그 아래를 그대로 두고, 사라진 이름은 빼며, 새 이름은 `NotLoaded`로 더한다. 순서는 드라이버가 준 순서다. 기다리는 번호가 아닌 응답(거둔 조회, 새로고침 전의 조회, 사라진 노드의 조회)은 버린다.
-- **끊김**: 결과가 `ConnectionLost`면 저장소가 끊긴 원인(드라이버의 원인 글자)을 든다. 불러온 노드는 남고, 그 뒤의 불러오기는 같은 원인으로 바로 실패한다. 에디터 연결은 그대로다. 다시 연결하면 모델을 새로 만든다.
+#68에서 객체 폴더를 더했다([Task #68 수행계획서](../plans/task_68.md) 3.1절). 스키마 아래에는 함수·프로시저·시퀀스 폴더가 관계 앞에, 관계 아래에는 제약·인덱스·트리거 폴더가 열 뒤에 온다. 어떤 폴더가 있는지는 드라이버의 묶음 표(위 "Driver trait"의 객체 묶음)를 따른다. 트리 작업이 연결을 맺을 때 부모 여섯 가지의 묶음 표(`GroupTable`)를 한 번 읽고, 모델이 트리 연결을 열 때 저장소에 넣는다. 폴더는 펼칠 때만 그 자리의 객체를 불러온다.
 
-**패널 행**(`app/src/panel_rows.rs`, 순수): 연결 행과 트리 행을 한 목록으로 만든다. 측정 모드 연결 행이 번호 순서로 맨 앞이다. 열린 연결마다 트리가 있어(#62, 아래 "연결 여러 개") 그 연결 행이 펼쳐져 있으면 그 뒤에 그 트리가 온다. 트리 행은 몇 번째 트리인지 든다. 트리 연결을 열지 못했거나 끊겼으면 트리 맨 앞에 상태 행이 있다. 펼친 자리는 자식 행이나 `불러오는 중…`·실패·`(비어 있음)` 행을 둔다. 행은 번호만 들고 글자는 그릴 때 만든다(`display_label`, 셀 글자 규칙).
-- 패널은 GPUI 가변 높이 가상 목록(`list`)으로 보이는 행만 그린다. 행이 바뀌면 바뀐 구간만 알리고, 재지 않은 행에 높이 힌트를 넣는다(GPUI 작업 시 주의). 관계 1만 개 스키마를 펼친 헤드리스 release 측정에서 행 목록 만들기는 0.12 ms, 휠 프레임(창 전체)은 중앙값 4.6~4.9 ms였다.
+**트리 저장소**(`app/src/catalog_tree.rs`, 순수): 연결마다 하나다. 노드는 번호(`NodeId`)로 들고 이름은 `Box<str>`로 한 번만 든다. 화면의 펼침·선택은 여기 두지 않아, 자동완성(#25)이 화면을 거치지 않고 읽고 요청할 수 있다.
+- 노드 종류(`NodeKind`)는 스키마, 관계, 열, 폴더(`Group(묶음)`, 이름은 비어 있다), 객체(`Object { detail, naming }`)다. 객체 내용은 `Box`에 두어 노드 크기를 늘리지 않는다(관계 1만 개 스키마의 노드). 이름 없는 객체(`Naming::Unnamed`, SQLite 제약)는 이름이 빈 글이다.
+- 자식을 불러오는 자리(루트, 스키마, 관계, 폴더)마다 상태가 있다: `NotLoaded`, `Loading`, `Loaded`, `Refreshing`(불러온 자식을 둔 채 다시 불러옴), `Stale`(접어 둔 채 위 자리를 새로고침함. 다음에 원하면 자식을 둔 채 다시 불러온다), `Failed(문구)`(새로고침이 실패했으면 불러온 자식이 남아 실패 행 뒤에 보인다).
+- **관심 수**: `request`는 원하는 쪽을 하나 더하고 처음이면 불러오기를 시작한다. `withdraw`는 하나 빼고, 아무도 원하지 않게 된 첫 불러오기만 거둔다(트리 작업이 줄에서 빼거나 서버에 취소를 보낸다). 실패 행의 다시 시도는 관심 수를 늘리지 않는 `retry`다. 스키마 목록은 모델(`CatalogModel`)이 원하므로 화면이 접어도 거두지 않는다.
+- **결과 넣기**: 받은 자식을 열쇠로 맞춘다. 남은 것은 같은 번호와 그 아래를 그대로 두고, 사라진 것은 빼며(번호를 다시 쓰지 않으려 칸은 남기고 이름을 놓는다), 새 것은 `NotLoaded`로 더한다. 순서는 드라이버가 준 순서다. 기다리는 번호가 아닌 응답(거둔 조회, 새로고침 전의 조회, 사라진 노드의 조회)은 버린다.
+  - 열쇠(`MatchKey`, #68): 스키마·관계·열은 이름, 폴더는 묶음, 이름 있는 객체는 이름과 함수 인자(같은 이름으로 겹쳐 정의한 함수), 이름 없는 객체는 내용이다. 열쇠까지 같은 것이 여럿이면(내용까지 같은 이름 없는 제약) 나온 차례끼리 맞춘다.
+- **끊김**: 결과가 `ConnectionLost`면 저장소가 끊긴 원인(드라이버의 원인 글자)과 끊긴 그 조회의 실패 문구를 든다. 불러온 노드는 남고, 그 뒤의 불러오기와 다시 시도는 그 문구로 바로 실패한다(#68 전에는 두 번째부터 드라이버 원문으로 바뀌었다). 에디터 연결은 그대로다. 다시 연결하면 모델을 새로 만든다.
+
+**패널 행**(`app/src/panel_rows.rs`, 순수): 연결 폴더 행, 연결 행, 트리 행을 한 목록으로 만든다. 측정 모드 연결 행이 번호 순서로 맨 앞이다. 그다음은 연결 폴더(#73, 위 "연결 저장")와 연결이고 폴더 깊이만큼 들여쓴다(`Layout`: 폴더마다 위 폴더와 펼침, 연결마다 든 폴더). 접은 폴더 안의 행은 모두 숨긴다. 열린 연결마다 트리가 있어(#62, 아래 "연결 여러 개") 그 연결 행이 펼쳐져 있으면 그 뒤에 그 트리가 온다. 트리 행은 몇 번째 트리인지 든다. 트리 연결을 열지 못했거나 끊겼으면 트리 맨 앞에 상태 행이 있다. 펼친 자리는 자식 행이나 `불러오는 중…`·실패·`(비어 있음)` 행을 둔다. 행은 번호만 들고 글자는 그릴 때 만든다(`display_label`, 셀 글자 규칙).
+- 패널은 GPUI 가변 높이 가상 목록(`list`)으로 보이는 행만 그린다. 행이 바뀌면 바뀐 구간만 알리고, 재지 않은 행에 높이 힌트를 넣는다(GPUI 작업 시 주의). 관계 1만 개 스키마를 펼친 헤드리스 release 측정에서 행 목록 만들기는 0.12 ms, 휠 프레임(창 전체)은 중앙값 4.6~4.9 ms였다. 실제 앱에서 같은 스키마를 펼친 트리를 한 프레임에 한 행씩 내린 측정(#68, `T2`, 자식 세션 2560×1440)은 작업 중앙값 9.9~10.2 ms, 놓친 갱신 0이었다(같은 조건의 결과 표 휠 S2와 비슷하다).
 - **펼치기·접기**: 펼치면 그 노드와 그 아래에서 펼쳐 두었던 노드를 원하고, 접으면 같은 노드들을 더는 원하지 않는다(불러오는 중이면 거둔다). 아래의 펼침은 남겨 다시 펼치면 되살린다. 스키마 목록을 처음 불러왔을 때 스키마가 하나뿐이면 그것을 펼친다.
-- **선택**: 행 키(연결, 노드, 자리표시)로 들어, 불러오기·새로고침 뒤에도 같은 노드에 남는다. 사라지면 가장 가까운 남은 조상으로 옮긴다. 연결·편집·삭제 버튼은 연결 행을 골랐을 때만 켜진다(트리 행을 고른 채 연결을 지우지 않게).
-- **키**(목록에 포커스): ↑↓ Home End로 옮기고, →는 펼치기 또는 첫 자식, ←는 접기 또는 부모다. Enter는 연결 행이면 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않고, 다른 탭이 쓰는 열린 연결이면 고른 탭만 붙인다), 스키마는 펼치기·접기, 관계·열은 이름 넣기, 실패 행은 다시 불러오기다.
-- **마우스**: 화살표는 펼치기·접기. 스키마를 두 번 누르면 펼치기·접기, 관계·열을 두 번 누르면 이름 넣기다.
+- **선택**: 행 키(연결, 노드, 자리표시)로 들어, 불러오기·새로고침 뒤에도 같은 노드에 남는다. 사라지면 가장 가까운 남은 조상으로 옮긴다. 폴더를 접어 숨으면 가장 가까운 보이는 위 폴더로 옮긴다. 연결 버튼은 연결 행을 골랐을 때만, 편집·삭제는 연결 행이나 폴더 행을 골랐을 때만 켜진다(트리 행을 고른 채 연결을 지우지 않게). 폴더 행에서는 편집·삭제가 폴더의 이름 바꾸기·지우기다(#73).
+- **행의 글**: 이름 오른쪽에 흐린 글을 둔다. 관계는 종류, 열은 타입·NOT NULL·PK다. 객체는 함수 `(인자)`(집계·윈도는 `· 집계`·`· 윈도`), 인덱스 `기본 키 (열)`·`고유 (열)`·`(열)`, 제약 `외래 키 (열) → 스키마.관계`·`검사` 등, 트리거 `BEFORE INSERT, UPDATE`다(`panel_rows.rs`의 `object_detail_text`). 이름 없는 객체는 이 글을 이름 자리에 보인다. 넘치는 글은 말줄임표로 끝난다. 흐린 글이 먼저 줄고, 이름은 행의 70%를 넘을 때만 준다(#68 5단계).
+- **키**(목록에 포커스): ↑↓ Home End로 옮기고, →는 펼치기 또는 첫 자식, ←는 접기 또는 부모다(연결 폴더도 같다. 폴더 안 연결의 ←는 그 폴더로 간다). Enter는 연결 폴더 행이면 펼치기·접기, 연결 행이면 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않고, 다른 탭이 쓰는 열린 연결이면 고른 탭만 붙인다), 스키마·폴더는 펼치기·접기, 관계·열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
+- **마우스**: 화살표는 펼치기·접기. 연결 폴더·스키마·폴더를 두 번 누르면 펼치기·접기, 관계·열·객체를 두 번 누르면 이름 넣기다.
+- **찾기**(#85): 패널 목록 위 `이름 찾기` 칸에 글이 있으면 `search_rows`가 맞는 행과 그 조상만 만든다. 그동안 키와 마우스는 접지 않는다(아래 "연결 패널 편의").
 
 **트리 동작**: 글을 넣거나 복사하기만 하고 실행하지 않는다. 실행은 사용자가 Ctrl+Enter로 하고 실행 전 확인을 그대로 거친다.
-- **이름 넣기**: 관계는 늘 `스키마.이름`(`public`도), 스키마·열은 이름이다. `search_path`가 다른 세션에서도 같은 대상을 가리키게 하려는 것이다. 에디터 커서 자리(선택 영역이 있으면 바꾼다)에 넣고 에디터로 포커스를 옮긴다. 한글 조합 중이면 먼저 확정한다.
+- **이름 넣기**: 관계와 스키마 안의 이름인 객체는 늘 `스키마.이름`(`public`도, 함수 인자는 넣지 않는다), 스키마·열과 관계 안의 이름인 객체는 이름이다. 객체의 이름 범위는 드라이버의 `name_scope`를 따른다(#69. 함수·프로시저·시퀀스는 모든 DB에서, 인덱스는 PostgreSQL·SQLite에서, 트리거는 MySQL·MariaDB·SQLite에서 스키마 안의 이름이다. 제약은 늘 관계 안의 이름이다). #68에서는 제약·인덱스·트리거를 모두 이름만 넣었다. `search_path`가 다른 세션에서도 같은 대상을 가리키게 하려는 것이다. 이름 복사도 같은 글이다. 폴더와 이름 없는 객체는 넣을 이름이 없어 아무것도 하지 않는다. 에디터 커서 자리(선택 영역이 있으면 바꾼다)에 넣고 에디터로 포커스를 옮긴다. 한글 조합 중이면 먼저 확정한다.
 - **따옴표**(core `quote_identifier`): 서버 `quote_ident()`와 같은 규칙이다. 키워드 목록(`ident/keywords.rs`)은 PostgreSQL 13~18의 `pg_get_keywords()`에서 비예약어가 아닌 단어의 합집합이다. 통합 테스트가 서버와 맞는지 본다.
 - **`SELECT` 넣기**(core `preview_select`, `insert_after_statement`): `SELECT * FROM 스키마.이름 LIMIT 200;`을 커서가 있는 문장(Ctrl+Enter가 고르는 문장)의 끝 뒤에 새 줄로 넣는다. 그 문장이 `;`로 끝나지 않으면 앞에 `;`를 붙인다(빈 줄은 문장 구분이 아니다). 커서는 넣은 문장 끝이라 바로 Ctrl+Enter로 실행한다.
-- **오른쪽 클릭 메뉴**: 관계는 이름 복사·`SELECT` 넣기·새로고침, 스키마는 이름 복사·새로고침, 열은 이름 복사, 연결 행은 연결·편집·삭제(열린 연결이면 끊기, 트리가 있으면 새로고침)다.
+- **오른쪽 클릭 메뉴**: 관계는 이름 복사·`SELECT` 넣기·정보 보기·DDL 보기·새로고침, 스키마는 이름 복사·새로고침, 열은 이름 복사, 객체는 이름 복사·DDL 보기(이름 없는 객체의 이름 복사는 꺼 둔 채로 보인다), 폴더는 새로고침, 연결 행은 연결·편집·삭제(열린 연결이면 끊기, 트리가 있으면 새로고침)다. 정보 보기·DDL 보기(#69)는 아래 "DDL 보기와 객체 정보"의 객체 패널을 연다. 트리에서 Alt+Enter도 연다(관계는 `열` 탭, 객체는 `DDL` 탭).
+  - 꺼 둔 메뉴 항목은 GPUI Kit 0.10.0이 접근성 정보에 꺼짐을 싣지 않아, 화면 읽기 프로그램에는 켜진 항목처럼 읽힌다(#68 최종 보고서의 남은 일).
 - **새로고침**: 그 자리와, 그 아래에서 펼쳐 두고 불러온 자리를 다시 불러온다. 불러온 자식은 응답이 올 때까지 그대로 보인다. 접어 둔 채 불러온 자리(그 아래 포함)는 `Stale`로 두어 다시 펼칠 때 다시 불러온다. 실패해도(끊김 포함) 불러온 자식은 실패 행 뒤에 남는다(#24 최종 검토).
 
-**패널 너비**: 오른쪽 경계를 끌어 200~640px로 바꾼다. 처음은 300px이고 저장하지 않는다.
+**패널 너비**: 오른쪽 경계를 끌어 200~640px로 바꾼다. 처음은 300px다. #85부터 너비와 접힘을 `layout.toml`에 남긴다(아래 "연결 패널 편의").
+
+## DDL 보기와 객체 정보
+
+#69에서 정했다. 정한 이유와 검토한 안은 [Task #69 수행계획서](../plans/task_69.md) 3절에 있다. 트리에서 고른 관계·객체의 DDL과 관계의 열·제약·인덱스·트리거·크기를 작업 영역 오른쪽의 객체 패널에 보인다. 글을 복사하거나 새 편집 탭에 열 뿐이고 실행하지 않는다.
+
+**DDL을 얻는 곳**: DB의 DDL 기능을 쓰고, 없으면 드라이버가 카탈로그로 짓는다. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다(core `Ddl::from_statements`. 문장이 줄 주석으로 끝나면 `;`를 다음 줄에 붙여 주석에 묻히지 않게 한다). 그래서 새 탭에 열면 에디터의 문장 나누기(#22)가 그대로 나눈다. 조회는 모두 트리 연결에서 한다.
+
+SQL Server는 아래 "SQL Server 드라이버의 카탈로그와 DDL"에 따로 적는다.
+
+| 대상 | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 테이블, 파티션 테이블, 외부 테이블 | 카탈로그로 짓는다(아래) | `SHOW CREATE TABLE`과 그 테이블의 트리거 | `sqlite_schema`의 글과 그 테이블의 인덱스(이름순)·트리거(만든 순서) |
+| 뷰, 구체화된 뷰 | `pg_get_viewdef` 앞뒤와 인덱스·트리거 | `SHOW CREATE VIEW` | `sqlite_schema`의 글과 트리거 |
+| 함수, 프로시저 | `pg_get_functiondef`(집계 함수는 지원하지 않음) | `SHOW CREATE FUNCTION`·`PROCEDURE`(남의 루틴은 권한 없음) | – |
+| 시퀀스 | `pg_sequence`로 짓는다(identity 열의 것은 테이블 정의의 일부) | MariaDB `SHOW CREATE SEQUENCE` | – |
+| 인덱스 | `pg_get_indexdef`(제약이 만든 것은 그 제약) | `SHOW CREATE TABLE`의 그 줄로 `ALTER TABLE … ADD …` | `sqlite_schema`의 글(테이블 정의가 만든 것은 테이블 정의의 일부) |
+| 제약 | `ALTER TABLE … ADD CONSTRAINT` + `pg_get_constraintdef` | 인덱스와 같다(줄이 없는 MariaDB 열 검사 제약은 테이블 정의의 일부) | 테이블 정의의 일부 |
+| 트리거 | `pg_get_triggerdef` | `SHOW CREATE TRIGGER` | `sqlite_schema`의 글 |
+
+- **PostgreSQL 테이블**(`drivers/postgres/src/ddl.rs`): `CREATE [UNLOGGED | FOREIGN] TABLE`에 열(`format_type`, 기본과 다른 `COLLATE`, identity(기본과 다른 시퀀스 값과 이름은 괄호 안 `START WITH`·`SEQUENCE NAME` 등), 생성 열, `DEFAULT`, `NOT NULL`. 물려받기만 한 열은 뺀다)과 테이블 제약(기본 키, 고유, 배제, 검사, 외래 키 순. `NOT VALID`는 뒤의 `ALTER TABLE`), `INHERITS`, `PARTITION BY`, 기본이 아닌 `USING`, `WITH (저장 옵션)`, 외부 테이블의 `SERVER`·`OPTIONS`를 쓴다. 그 뒤에 주석, 파티션(`pg_partition_tree`의 깊이 순과 경계, 파티션마다 `UNLOGGED`·기본이 아닌 `USING`·`WITH`), 제약이 만들지 않은 인덱스, 내부가 아닌 트리거를 붙인다. 파티션 테이블의 인덱스는 `pg_get_indexdef`가 쓰는 `ON ONLY`를 `ON`으로 바꾼다. 그대로 실행하면 파티션에 인덱스가 생기지 않는다.
+  - 서버 함수가 쓰는 이름(외래 키 대상, 뷰 본문, 타입, 식)은 트리 연결의 `search_path`에서 보이면 스키마가 없다(psql `\d+`와 같다). 드라이버가 짓는 이름(테이블, 인덱스, 시퀀스, 주석 대상)은 늘 스키마가 붙는다.
+  - 카탈로그와 `pg_get_*def`는 권한 없이 읽혀 권한 없음은 나지 않는다.
+- **MySQL·MariaDB**(`drivers/mysql/src/ddl.rs`): 있는지는 `information_schema`에서 이름을 바이트로 견줘 먼저 본다(대소문자만 다른 테이블을 가른다). 앞의 `DEFINER=…`는 뺀다(다른 서버나 사용자에게 옮겨 실행할 때 걸린다). 인덱스·제약의 줄 찾기는 순수 함수다(백틱 이름과, `ANSI_QUOTES`일 때의 큰따옴표 이름을 모두 읽는다). 서버의 권한 에러는 권한 없음, 없음 에러는 없음이다.
+- **MySQL·MariaDB와 SQLite의 이름**: DDL에 스키마를 붙이지 않는다(`mysqldump`, SQLite `.schema`와 같다). 지금 DB(붙인 SQLite DB는 `main`)에서 실행하는 글이다.
+- **넣지 않는 것**: 소유자, 권한(`GRANT`), 행 보안 정책, 규칙, 확장 통계, 발행. PostgreSQL은 더해 테이블스페이스, 파티션에만 있는 인덱스·제약·트리거, `serial` 열의 시퀀스(시퀀스 DDL로 본다), 18의 NOT NULL 제약 이름, 꺼 둔 트리거, `REPLICA IDENTITY`, `CLUSTER ON`. 패널의 `DDL` 탭에 `소유자·권한·정책은 넣지 않는다`를 한 줄로 알린다.
+- **되돌려 확인**: 드라이버 통합 테스트는 DDL을 읽고 지운 뒤 그 글을 실행해, 다시 읽은 DDL과 트리(열, 묶음의 객체)를 처음과 견준다. PostgreSQL은 서버 함수로 적은 스키마 목록(열 속성, 저장 옵션, 파티션 경계, 인덱스 정의, 시퀀스 값, 주석)까지 견준다.
+
+**관계 정보**(`relation_details`): 열(`ColumnMeta`에 값의 출처와 주석. 출처는 기본값, identity·자동 번호, 생성 열), 행 수 어림, 크기(테이블, 인덱스, 전체), 저장 방식, 주석이다. 트리의 `ColumnMeta`를 넓히지 않고 따로 읽어 트리 메모리를 늘리지 않는다.
+
+| | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 행 수 어림 | `reltuples`(`ANALYZE` 전은 없음, 파티션 테이블은 파티션 합) | `TABLE_ROWS` | `sqlite_stat1`이 있을 때만 |
+| 크기 | `pg_table_size`·`pg_indexes_size`·`pg_total_relation_size` | `DATA_LENGTH`·`INDEX_LENGTH` | 없음(`dbstat`·`count(*)`는 파일 전체를 읽어 트리 연결을 막는다) |
+| 저장 방식 | 접근 방법(`heap`) | 엔진 | 없음 |
+
+**이름 범위**(`name_scope`): 이름 넣기·복사와 패널 머리 줄이 쓴다(위 "스키마 트리"). 트리 작업이 연결을 맺을 때 묶음 표와 함께 한 번 읽는다(`GroupTable`).
+
+| 묶음 | PostgreSQL | MySQL·MariaDB | SQLite |
+|---|---|---|---|
+| 함수, 프로시저, 시퀀스 | 스키마 | 스키마 | – |
+| 인덱스 | 스키마 | 관계 | 스키마 |
+| 제약 | 관계 | 관계 | 관계(이름 없음) |
+| 트리거 | 관계 | 스키마 | 스키마 |
+
+**요청**: 패널 요청도 트리 작업(`catalog_session.rs`)의 요청이다. `LoadTarget::Ddl(대상)`과 `LoadTarget::Details`(한 요청 안에서 `relation_details`와 그 관계 종류의 묶음마다 `objects`)이고, 트리 요청과 같은 차례로 늘기만 하는 번호를 받는다(취소 게이트의 불변식). 그동안 그 연결의 트리 펼치기는 기다린다. 테이블 1만 개 스키마 안 열 200개 테이블의 정보 탭 요청과 DDL은 각각 약 17~18 ms였다(PostgreSQL 로컬 컨테이너, `catalog_timing`). 모델(`CatalogModel`)은 결과를 들고 있다가 `Inspected(번호)` 이벤트를 내고, 패널이 꺼낸다(큰 DDL 글을 이벤트에 실어 복사하지 않는다). 패널 요청이 연결 끊김으로 실패하면 트리도 끊긴 것으로 둔다.
+
+**객체 패널**(`app/src/object_panel.rs`)
+- 자리: `MainView`가 처음 열 때 만들어 작업 영역 안의 나눔(`work-split`)의 오른쪽 칸에 둔다(처음 420 px, 300~900 px, `flex_none`). 연결 패널과 같은 나눔(`main-split`)에 셋째 칸으로 두면, GPUI Kit의 나눔이 칸 수가 바뀔 때 모든 칸을 비율대로 다시 나눠 연결 패널이 줄었다. `work-split`은 패널이 닫혀 있어도 작업 영역 한 칸으로 늘 그려, 여닫을 때 작업 영역 요소의 자리가 바뀌지 않는다. 너비와 열림은 저장하지 않는다(#85).
+- 캐시한 뷰로 그리고, 모델을 약하게 든다. 연결을 끊거나 다시 연결하면 읽어 둔 글은 남고 `새로고침`이 꺼진다. 그때 기다리던 요청은 `연결이 닫혀 새로고침할 수 없다`로 실패한다. 닫거나 다른 객체를 열면 앞 요청을 거둔다(줄에서 빼거나 서버에 취소). 트리 선택을 따라 바뀌지 않는다. 화살표로 지나갈 때마다 조회하지 않으려는 것이다.
+- 머리 줄: 종류와 이름(`테이블 public.users`, 함수는 인자 포함), 객체는 둘째 줄에 자리(`public.users`). `새로고침`(보이는 탭만), `닫기`
+- 탭: 관계는 `열`, 그 관계 종류의 묶음 탭(DB의 묶음 표에 있는 것), `DDL`이고, 다른 객체는 `DDL`뿐이라 탭 줄이 없다. 처음 볼 때 불러온다. `열` 탭은 머리 줄(`행 약 1,234 · 크기 96.0 KiB (테이블 64.0 KiB, 인덱스 32.0 KiB) · heap`, 모르면 `–`), 관계 주석, 열마다 이름·타입·출처·주석이다. 목록은 보이는 줄만 그린다(`uniform_list`). 이름 없는 객체는 설명을 줄 너비 전체에 보인다.
+- `DDL` 탭: 읽기 전용 GPUI Kit 에디터(SQL 색, 줄 번호, 찾기). 앞 256 KiB만, 한 줄은 128 KiB까지 넣고 알린다. 에디터가 여러 줄 글 1바이트에 약 100바이트를 들기 때문이다(약 450 KiB DDL을 연 채 +48 MB, 구문 색이 그중 13~20 MB, 줄 바꿈·접기는 몇 MB. 닫으면 거의 돌려준다. #69 6단계 보고서). 1 MiB였던 한도를 줄여 패널을 연 채로도 150 MB 안에 둔다. `복사`와 `새 탭에 열기`는 전체 글을 쓴다. 새 탭은 그 객체의 연결이 열려 있으면 그 연결을, 닫혔으면 연결 없이 열고 실행하지 않는다. DDL이 없으면 까닭(사라짐, 권한 없음, 테이블 정의의 일부, 지원하지 않는 종류)을 보인다.
 
 ## 자동완성
 
-#25에서 정했다. 동작은 DBeaver 기본값을 따르고, 정한 이유와 검토한 안은 [Task #25 수행계획서](../plans/task_25.md) 3~4절에 있다. 메뉴는 GPUI Kit 에디터의 자동완성 메뉴다. 우리는 후보만 만든다.
+#25에서 정했고 #65에서 다듬고 #84에서 함수·타입 후보와 설정을 더했다. 동작은 DBeaver 기본값을 따르고, 정한 이유와 검토한 안은 [Task #25 수행계획서](../plans/task_25.md) 3~4절, [Task #84 수행계획서](../plans/task_84.md) 3절에 있다. 메뉴는 GPUI Kit 에디터의 자동완성 메뉴다. 우리는 후보만 만든다.
 
 **구성**
-- **core `complete`**(순수): 커서 자리의 맥락(`completion_site`), 쿼리 블록과 보이는 관계(`scope`, #65), 커서 문장 찾기(`StatementIndex`, #65), 키워드 목록(`completion_keywords`, PostgreSQL 13~18 `pg_get_keywords()` 전부의 합집합), 별칭(`suggest_alias`), 키워드 대소문자(`KeywordCase`, #65), 거르기·정렬 규칙(`match_rank`, `rank_candidates`, `is_exact_match`).
-- **app `completion_items.rs`**(순수): 맥락과 트리 저장소로 후보(`CompletionItem`)를 만든다. 아직 불러오지 않은 트리 자리는 `missing`으로 알린다.
-- **app `completion.rs`**: GPUI Kit `CompletionProvider`. 연결의 트리 모델을 들고, 없는 이름을 요청하고, 불러오기가 끝나면 메뉴를 다시 채운다.
+- **core `complete`**(순수): 커서 자리의 맥락(`completion_site`), 쿼리 블록과 보이는 관계(`scope`, #65), 커서 문장 찾기(`StatementIndex`, #65), 키워드 목록(`completion_keywords`, PostgreSQL 13~18 `pg_get_keywords()` 전부의 합집합), 내장 함수·타입 목록(`builtin_functions`, `builtin_types`, #84), 별칭(`suggest_alias`), 키워드 대소문자(`KeywordCase`, #65, 설정 모드 `KeywordCaseMode`, #84), 거르기·정렬 규칙(`match_rank`, `rank_candidates`, `is_exact_match`).
+- **app `completion_items.rs`**(순수): 맥락, 트리 저장소, 자동완성 설정(`CompletionSettings`, #84)으로 후보(`CompletionItem`)를 만든다. 아직 불러오지 않은 트리 자리는 `missing`으로 알린다.
+- **app `completion.rs`**: GPUI Kit `CompletionProvider`. 연결의 트리 모델을 들고, 없는 이름을 요청하고, 불러오기가 끝나면 메뉴를 다시 채운다. 설정은 부를 때마다 앱 설정(`AppSettings`, 아래 [앱 설정](#앱-설정))에서 읽는다.
 - **app `sql_editor.rs`**: 공급자를 달고, Ctrl+Space·Tab 동작, 한글 조합과 Ctrl+Enter에서 메뉴 닫기, 연결의 트리 모델 지켜보기.
 
-**맥락**: 커서 앞의 마지막 `;`와 뒤의 첫 `;` 사이를 커서의 문장으로 본다. 문자열·주석·따옴표 식별자 안과 숫자를 치는 중이면 후보가 없다. PostgreSQL 블록 주석은 중첩되어, 안쪽만 닫힌 주석 끝(`/* a /* b */`)은 아직 주석 안이다(#65).
-- **관계 자리**(`FROM`, `JOIN`, `FROM` 목록의 쉼표 뒤에는 별칭을 붙인다. `UPDATE`, `INTO`, `TABLE` 뒤에는 붙이지 않는다): 스키마 이름(`스키마.`로 넣는다)과 `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
+**맥락**: 커서 앞의 마지막 `;`와 뒤의 첫 `;` 사이를 커서의 문장으로 본다. T-SQL은 `;`를 대개 쓰지 않아 문장을 시작하는 예약어에서도 가른다(#77, `tsql::statement_starts`). 실행할 문장을 고르는 규칙과 달리 빈 줄이 없어도, 블록과 프로시저 본문 안에서도 가른다. `WITH x AS (…)`와 본문, `INSERT … SELECT`는 한 문장이다. 커서가 닿은 낱말은 아직 치는 중이라 예약어와 글자가 같아도 가르지 않는다(`WHERE use` 다음은 `user_id`일 수 있다). 문자열·주석·따옴표 식별자 안과 숫자를 치는 중이면 후보가 없다. PostgreSQL 블록 주석은 중첩되어, 안쪽만 닫힌 주석 끝(`/* a /* b */`)은 아직 주석 안이다(#65).
+- **관계 자리**(`FROM`, `JOIN`, `FROM` 목록의 쉼표 뒤에는 별칭을 붙인다(설정에서 끌 수 있다, #84). `UPDATE`, `INTO`, `TABLE` 뒤에는 붙이지 않는다): 스키마 이름(`스키마.`로 넣는다)과 `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
   - `FROM`은 같은 괄호 깊이에 쿼리(`SELECT`, `DELETE`, 문장 `UPDATE`)가 있을 때만 관계 자리다. 그래서 함수 괄호 안(`extract(year FROM`, `trim(… FROM`, `substring(s FROM`)은 아니다. `IS [NOT] DISTINCT FROM`도 아니다(#65).
   - `FOR [NO KEY] UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`OR UPDATE`, `GRANT UPDATE`의 `UPDATE`는 관계 자리가 아니다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다. 관계 자리가 아닌 `FROM`·`UPDATE`와 `DISTINCT ON`의 `ON`은 절을 바꾸지 않는다(그 뒤 쉼표를 `FROM` 목록으로 읽지 않는다, #65).
 - **`이름.` 뒤**: 문장의 별칭 → 문장의 관계 이름 → 스키마 → `스키마.관계` 순서로 찾아, 관계의 열이나 스키마의 관계를 낸다.
 - **`SELECT`·`RETURNING` 목록의 `*`·`[스키마.]이름.*` 바로 뒤**(#65, `DISTINCT ON (…)` 뒤 포함): Ctrl+Space로 "열 N개로 펼치기" 후보 하나를 낸다(아래 보이고 넣기).
-- **그 밖**: 키워드, 보이는 관계의 열, 보이는 별칭과 관계 이름. 같은 이름의 열이 관계 여럿에 있으면 그 열은 `별칭.열`로 넣는다. 같은 관계를 별칭 없이 다시 쓰면(바깥 쿼리와 서브쿼리의 `FROM t`) 열은 한 번만 낸다.
+- **타입 자리**(#84, `Place::Type(TypeSlot)`): 값을 바꾸는 자리(`Conversion`: `::` 바로 뒤(PostgreSQL), `CAST(… AS` 뒤, `ALTER [COLUMN] 이름 [SET DATA] TYPE` 뒤)와 열 정의(`Column`: `CREATE [낱말…] TABLE [IF NOT EXISTS] [스키마.]이름 (` 요소의 첫 낱말 뒤, `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] 이름` 뒤). 그 자리에서 서버가 받는 내장 타입만 낸다. SQLite 열 정의는 타입을 빼도 되어 열 제약 키워드도 낸다(`type_may_be_omitted`).
+  - 열 정의가 아닌 요소: 테이블 제약 낱말(`PRIMARY`, `UNIQUE`, `CONSTRAINT`, `FOREIGN`, `CHECK`)과 방언마다의 낱말(PostgreSQL `EXCLUDE`·`LIKE`, MySQL·MariaDB `INDEX`·`KEY`·`FULLTEXT`·`SPATIAL`·`LIKE`·`PERIOD`·`PARTITION`·`SYSTEM`)로 시작하는 요소. PostgreSQL·SQLite에서 `key`·`index`는 열 이름이다.
+  - 괄호 없는 `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`, 열을 고치는 `ALTER [COLUMN] 이름 ADD`(`ADD GENERATED`)는 타입 자리가 아니다. 함수 인자·반환 타입과 변수 선언은 보지 않는다(T-SQL은 아래).
+- **T-SQL에서 더 알아보는 자리**(#77): 타입은 `CONVERT(`, `TRY_CAST`·`PARSE`의 `AS` 뒤, `DECLARE @a`와 프로시저·함수의 매개변수, `ALTER COLUMN 이름`, `TABLE (` 안이다. `*`는 `TOP (…)` 뒤도 편다. 관계는 `MERGE [INTO] t USING s`, `INTO`·`FROM` 없는 `INSERT t`·`DELETE t`, `APPLY (…) 별칭`(바깥을 본다)도 읽는다. 앞의 `TOP (…)`(`DELETE TOP (10) t`)과 별칭 앞의 힌트(`MERGE t WITH (HOLDLOCK) AS x`)는 건너뛰고, `DB.스키마.이름`은 뒤의 둘로 본다. `UPDATE x … FROM t x`의 첫 `x`는 별칭이라 관계로 세지 않는다. `@변수`와 `#임시`를 치는 동안에는 첫 글자까지 친 단어로 보아 비슷한 이름의 테이블을 내지 않는다.
+- **그 밖**: 키워드, 보이는 관계의 열, 보이는 별칭과 관계 이름, 내장 함수와 `search_path` 스키마의 사용자 함수(#84). 같은 이름의 열이 관계 여럿에 있으면 그 열은 `별칭.열`로 넣는다. 같은 관계를 별칭 없이 다시 쓰면(바깥 쿼리와 서브쿼리의 `FROM t`) 열은 한 번만 낸다. `스키마.` 뒤에는 그 스키마의 관계와 사용자 함수를 낸다. 관계 자리, 별칭 자리, `별칭.` 뒤에는 함수를 내지 않는다.
 - **보이는 관계**(#65, `scope`): 괄호로 쿼리 블록을 나눈다. `SELECT`·`WITH`·`VALUES`·`INSERT`·`UPDATE`·`DELETE`로 시작하는 괄호가 블록이고, 함수 인자·조인 묶음·열 목록 괄호는 감싼 블록에 든다. `UNION`·`INTERSECT`·`EXCEPT`는 같은 깊이에서 새 블록을 연다.
   - 커서 블록과, 그 블록이 바깥을 보면 바깥 블록의 관계가 보인다(가까운 블록부터). 식 안의 서브쿼리(`IN (…)`, `EXISTS (…)`)와 `LATERAL (…)`은 바깥을 보고, CTE 본문과 파생 테이블은 보지 않는다. 안쪽 서브쿼리와 다른 `UNION` 가지의 관계는 보이지 않는다.
   - CTE(`WITH 이름 [(열…)] AS (…)`)와 파생 테이블(`FROM (…) 별칭 [(열…)]`)은 트리에서 찾지 않는 관계다. 같은 이름의 테이블을 가린다. 열은 열 목록이 있으면 그것이고, 아니면 첫 `SELECT` 목록의 항목마다 `AS` 별칭, 별칭, 열 참조의 마지막 이름이다. 서버가 내는 순서로 들고, `*`·`t.*`는 그 자리에 그 관계의 트리 열이 온다. 설명은 "CTE"·"서브쿼리"다.
@@ -465,8 +717,15 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **보이고 넣기**
 - 포함 일치(ASCII 대소문자 무시)로 거른다.
 - 정렬은 앞글자 일치 → 이름이 키워드보다 앞 → 글자 순서다. 메뉴는 500행까지다.
-- 넣을 글자는 `quote_identifier`를 거친다. 뒤에 공백을 붙이되, 커서 바로 뒤가 공백·`)`·`,`·`;`·`.`·`(`·단어 글자(단어 중간)이면 붙이지 않는다(#65).
-- **키워드 대소문자**(#65): 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자 키워드(`SELECT`, `FROM`, `AND`, `ORDER` 등)를 따른다. 리터럴·타입·함수 키워드(`true`, `null`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다. 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자다. 기본은 대문자다. 고르는 설정은 #84의 설정 화면 후보다.
+- 넣을 글자는 `quote_identifier`를 거친다. 뒤에 공백을 붙이되, 커서 바로 뒤가 공백·`)`·`,`·`;`·`.`·`(`·단어 글자(단어 중간)이면 붙이지 않는다(#65). 공백 붙이기는 설정에서 끌 수 있다(#84).
+- **키워드 대소문자**(#65): 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자 키워드(`SELECT`, `FROM`, `AND`, `ORDER` 등)를 따른다. 리터럴·타입·함수 키워드(`true`, `null`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다. 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자다. 기본은 대문자다. 설정에서 대문자·소문자로 고정할 수 있다(#84). 내장 함수·타입 이름도 이 규칙을 따른다.
+- **함수·타입**(#84)
+  - 내장 함수·타입은 DB마다 고른 고정 목록이다(PostgreSQL 함수 198개·타입 52개, MySQL·MariaDB 함수 162개·열 타입 35개·`CAST` 타입 11개, SQLite 75개·11개, SQL Server 191개·30개). 서버 카탈로그를 읽지 않는다. PostgreSQL은 내부 함수까지 3,000개가 넘어 메뉴가 흐려지고, MySQL에는 내장 함수 목록 테이블이 없다. 새 버전의 함수는 손으로 더한다.
+  - 타입은 자리마다 다르다. PostgreSQL `SERIAL`·`BIGSERIAL`·`SMALLSERIAL`은 열 정의에만 낸다(`::`·`CAST`는 받지 않는다). MySQL·MariaDB `CAST`는 몇 가지 타입(`SIGNED`, `CHAR`, `DECIMAL` 등)만 받고, `SIGNED`·`UNSIGNED`는 열 타입이 아니다.
+  - 목록의 이름이 그 자리에서 서버에 있는지는 드라이버 통합 테스트가 확인한다. PostgreSQL은 `pg_proc`, 임시 테이블 열, `NULL::타입`이고 13에서도 한 번 확인했다. MySQL·MariaDB 네 서버는 `SELECT 이름()`의 에러 번호(없으면 1305), 임시 테이블 열, `CAST(1 AS 타입)`이다. SQLite는 `pragma_function_list`다. SQL Server는 2017부터 있는 이름만 두고 네 버전에서 `SELECT 이름()`의 에러(없으면 195), 임시 테이블 열, `CAST`·`TRY_CONVERT`·`DECLARE`로 본다.
+  - 내장 함수·타입은 키워드와 같은 묶음이라 이름 뒤에 줄 서고, 키워드로도 쓰는 같은 이름이면(`LEFT`, `REPLACE`) 키워드가 앞이다. 함수로만 쓰는 키워드(PostgreSQL `COALESCE`·`EXTRACT`, MySQL 창 함수 이름 등, `is_function_keyword`)는 함수를 내는 자리에서 함수 후보 하나로 둔다. 그래서 Ctrl+Space가 바로 `COALESCE(`를 넣는다. 설명은 `함수`·`집계 함수`·`창 함수`·`타입`이다.
+  - 사용자 함수는 트리의 `함수` 폴더(#68)에서 프로시저가 아닌 것을 낸다. 폴더를 아직 불러오지 않았으면 관계처럼 `missing`으로 원한다. 겹쳐 정의한 같은 이름은 한 후보로 모은다(스키마가 달라도. 서버가 모든 `search_path` 스키마에서 인자로 골라 부른다). 설명은 인자 표기(`(integer)`, 겹치면 `(integer) 외 1개`)다. SQLite에는 함수 폴더가 없다.
+  - 함수는 `이름(`으로 넣는다(사용자 함수는 `quote_identifier`). 커서 바로 뒤가 `(`이거나 단어 중간이면 괄호를 붙이지 않는다. 괄호를 닫는 것은 사용자 몫이다. 타입은 이름과 공백 규칙대로 넣는다. 여러 낱말 타입(`TIMESTAMP WITH TIME ZONE`, `DOUBLE PRECISION`)도 한 후보다.
 - **`*` 펼치기**(#65): Ctrl+Space에서만 낸다. 넣으면 `*`나 `이름.*`를 열 목록으로 바꾼다. 관계가 여럿이면 `별칭.열`, `이름.*`면 쓴 그대로의 `이름.`을 붙인다.
   - 한정자 없는 `*`는 커서 블록의 읽는 관계만 펼친다. 쓰는 대상(`INSERT INTO t`)은 넣지 않는다.
   - 열을 아직 불러오지 않았으면 기다렸다 채운다.
@@ -474,8 +733,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 넣을 범위는 `text_edit`로 준다.
 
 **띄우기**
-- 영문 글자·숫자·`_`·`.`을 하나 칠 때 자동으로 띄운다. 한글로는 띄우지 않는다(한국어 IME가 조합을 확정하며 넘기는 Enter가 후보를 넣지 않게).
-- Ctrl+Space(모든 OS)로 띄운다. 이미 있는 후보가 하나면 바로 넣는다.
+- 영문 글자·숫자·`_`·`.`을 하나 칠 때 자동으로 띄운다. 한글로는 띄우지 않는다(한국어 IME가 조합을 확정하며 넘기는 Enter가 후보를 넣지 않게). 설정에서 끄면(#84) Ctrl+Space만 메뉴를 연다. 그렇게 연 메뉴는 치는 대로 다시 거른다. GPUI Kit은 편집마다 메뉴를 닫고 요청한 메뉴 작업도 버린 뒤 띄울지 묻는다. 그래서 공급자가 편집 앞의 메뉴가 열려 있었는지를 기억하고, 글자로 요청한 메뉴가 열리기 전에 친 다음 글자도 열린 것으로 본다.
+- Ctrl+Space(모든 OS)로 띄운다. 이미 있는 후보가 하나이고 기다리는 자리가 없으면 바로 넣는다(설정에서 끄면 메뉴를 보인다, #84).
 - 자동으로 띄웠는데 친 단어가 후보와 똑같으면 띄우지 않는다. 그래서 `FROM`을 다 치고 누른 Enter는 줄을 바꾼다.
 - `FROM`·`JOIN` 관계 이름 바로 뒤와 그 뒤의 `AS` 뒤(별칭 자리)에서는 저절로 띄우지 않는다. 별칭을 치고 누른 Enter가 후보를 넣지 않게 하려는 것이다(`FROM users u` + Enter → `users users`, 최종 검토에서 찾아 작업지시자가 정했다). `SELECT`·`RETURNING` 목록의 `AS` 뒤(열 별칭 자리)도 같다(#65). `CAST(… AS 타입)`은 아니다. Ctrl+Space로는 띄운다.
 - Enter·Tab은 넣고, Esc는 닫는다. 메뉴가 열린 채 Ctrl+Enter를 누르면 닫고 실행한다. 한글 조합이 시작되면 닫는다.
@@ -493,7 +752,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **macOS**: Ctrl+Space는 macOS의 입력 소스 전환 기본 단축키와 겹친다. 이번에는 macOS를 확인하지 않았다.
 
 **성능**: 키마다 UI 스레드에서 후보를 만든다. 관계 1만 개가 모두 맞는 경우 release에서 중앙값 1.4 ms였다(헤드리스 측정 `ten_thousand_relations_suggest_time`, #65 범위 판정 뒤에도 같다).
-- **커서 문장만 나누기**(#65, `StatementIndex`): 커서의 문장을 찾으려면 문자열·주석 안의 `;`를 가려야 해서 처음부터 낱말을 나눠야 한다. 문장 시작 자리(`;` 바로 뒤)를 64 KiB마다 검사점으로 기억해 두고, 커서 앞의 가장 가까운 검사점부터 커서 문장 끝까지만 나눈다.
+- **커서 문장만 나누기**(#65, `StatementIndex`): 커서의 문장을 찾으려면 문자열·주석 안의 `;`를 가려야 해서 처음부터 낱말을 나눠야 한다. 문장 시작 자리(`;` 바로 뒤, T-SQL은 문장을 시작하는 예약어도)를 64 KiB마다 검사점으로 기억해 두고, 커서 앞의 가장 가까운 검사점부터 커서 문장 끝까지만 나눈다. 검사점은 그 자리가 문장의 시작인지 정하느라 본 글의 끝도 든다. 거기까지 그대로일 때만 남긴다(#77).
   - 에디터는 지난 글(`Rope`)과 검사점을 든다. 키마다 지난 글과 같은 앞부분(`same_prefix`, 같은 조각은 주소로 넘어간다) 안의 검사점만 남긴다.
   - 1 MB·10 MB 스크립트의 맨 끝 문장에서 키 한 번은 중앙값 1.3 ms 안팎으로 글 크기와 상관없다. 고치기 전은 1 MB 9 ms, 10 MB 89 ms였다(`big_script_suggest_time`). 파일을 연 뒤나 맨 앞을 고친 뒤 처음 한 번은 글을 끝까지 나눈다.
 
@@ -505,15 +764,24 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 | 곳 | 맡는 것 |
 |---|---|
-| `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기. 막히는 호출을 그대로 내놓는다 |
-| app `ConnectionStore` | 연결 목록(메모리), 상태(`Loading`, `Ready`, `Unreadable`). 파일·키체인 일은 `dadb-io` 스레드에 보낸다 |
-| app `ConnectionPanel`, `connection_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기. 입력값 검증은 편집 대화상자에서만 한다. 대화상자는 DB 칸(새 연결은 고르고, 편집은 보이기만 한다)과 드라이버 모양대로의 칸을 그린다(#27, 아래) |
+| `dadb-config` | 연결 프로필 타입, 입력값 검증(`build_profile`), 키체인에 할 일 정하기(`secret_change`), 파일 읽기·쓰기, 키체인 읽기·쓰기·지우기, DBeaver 파일 읽기와 바꾸기(#74). 막히는 호출을 그대로 내놓는다 |
+| app `ConnectionStore` | 연결 목록과 폴더(메모리, `ConnectionList`), 상태(`Loading`, `Ready`, `Unreadable`). 파일·키체인 일은 `dadb-io` 스레드에 보낸다 |
+| app `ConnectionPanel`, `connection_dialog`, `import_dialog` | 목록, 새 연결·편집·삭제, 비밀번호 묻기, DBeaver 가져오기(#74). 입력값 검증은 편집 대화상자에서만 한다. 대화상자는 DB 칸(새 연결은 고르고, 편집은 보이기만 한다)과 드라이버 모양대로의 칸을 그린다(#27, 아래) |
 
-**파일**: OS 설정 폴더 아래 `DA-DB/connections.toml`(Windows `%APPDATA%\DA-DB\connections.toml`). 환경변수 `DADB_CONFIG_DIR`가 있으면 그 폴더를 쓴다(측정·확인 스크립트가 쓴다).
+**파일**: OS 설정 폴더 아래 `DA-DB/connections.toml`(Windows `%APPDATA%\DA-DB\connections.toml`). 환경변수 `DADB_CONFIG_DIR`가 있으면 그 폴더를 쓴다(측정·확인 스크립트가 쓴다). OS 설정 폴더는 `main`의 처음에 `dadb-config-dir` 스레드에서 찾고 창을 열 때 받는다(Windows 셸 API의 첫 호출이 3~5 ms라 UI 스레드에서 부르지 않는다, #72 18-20). 스레드를 띄우지 못하면 그 자리에서 찾는다.
 
 ```toml
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
-version = 6
+version = 7
+
+[[folders]]                  # 연결 폴더(#73). 연결 표보다 앞에 쓴다
+id = "1765000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초)
+name = "운영"
+
+[[folders]]
+id = "1765000000000000001"
+name = "서울"
+parent = "1765000000000000000"  # 위 폴더. 없으면 맨 위
 
 [[connections]]
 id = "1764000000000000000"   # 바뀌지 않는 id(만든 시각의 나노초). 키체인 항목 이름에 쓴다
@@ -525,17 +793,18 @@ user = "postgres"
 database = "postgres"
 password = "keychain"        # 또는 "ask"(연결할 때 묻기). 비밀번호 자체는 없다
 tls = "verify-full"          # disable, prefer, require, verify-ca, verify-full(#19)
-tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드시, verify-full은 빼도 된다
+tls_ca_file = 'C:\certs\ca.pem'  # 검증 모드에서만. verify-ca는 반드시, verify-full은 빼도 된다. 절대 경로나 ~(#72)
 access = "read-only"         # read-write, read-only(#20)
 tag = "production"           # none, production(#20)
 commit = "manual"            # auto, manual(#63)
+folder = "1765000000000000001"  # 든 폴더(#73). 없으면 맨 위
 
 [connections.ssh]              # SSH 터널(#29). 있으면 터널로 연결하고 host, port는 SSH 서버에서 본 주소다
 host = "bastion.example.com"
 port = 22
 user = "dev"
 auth = "key"                   # password, key
-key_file = 'C:\Users\me\.ssh\id_ed25519'  # auth = "key"에서만, 그때는 반드시
+key_file = '~/.ssh/id_ed25519' # auth = "key"에서만, 그때는 반드시. 절대 경로나 ~(#72)
 secret = "keychain"            # SSH 비밀번호나 키 암호를 두는 곳: keychain, ask
 
 [[connections]]                # 파일 DB 항목(#27). 네트워크 칸 없이 path만 둔다
@@ -553,18 +822,42 @@ commit = "auto"
 - **형식 4**(#27): 항목은 네트워크 항목(`host`, `port`, `user`, `database`, `password`, `tls`, `tls_ca_file`)이거나 파일 항목(`path`)이다. 둘을 섞은 항목과 네트워크 칸이 빠진 네트워크 항목은 읽지 않는다. 형식 3 파일은 모든 항목을 네트워크 항목으로 읽고 다음 저장 때 형식 4로 쓴다. 연결 행의 대상은 네트워크면 `사용자@호스트:포트/DB`(DB가 비면 `/DB`를 붙이지 않는다), 파일이면 경로다.
 - **형식 5**(#29): 네트워크 항목에 `ssh` 표를 둘 수 있다. 파일 항목, 소켓 경로(`host = "/…"`)와 함께 쓴 항목, 형식 4 이하에 있는 `ssh`는 읽지 않는다. 터널을 무시하고 바로 연결하는 일을 막으려는 것이다. 형식 4 파일은 모두 터널 없이 읽고 다음 저장 때 형식 5로 쓴다.
 - **형식 6**(#63): `commit`(커밋 방식)은 반드시 있어야 한다. 형식 5 이하 파일은 연결마다 `commit = "auto"`를 넣어 읽고(지금까지의 동작) 다음 저장 때 형식 6으로 쓴다.
+- **형식 7**(#73): 폴더 표 배열 `[[folders]]`(`id`, `name`, `parent`)와 연결의 `folder` 칸. 폴더가 없으면 `[[folders]]`를 쓰지 않는다. 형식 6 이하 파일은 모두 맨 위로 읽고 다음 저장 때 형식 7로 쓴다. 형식 6 이하에 폴더 표나 `folder` 칸이 있으면 읽지 않는다. 겹치는 폴더 id, 없는 위 폴더, 위 폴더를 따라가도 맨 위에 닿지 않는 폴더(순환), 없는 폴더를 가리키는 연결도 읽지 않는다(글은 몇 번째 폴더·연결인지만 담는다). 이름이 겹치는 폴더는 읽는다(손으로 고친 파일을 버리지 않는다. 겹침은 화면에서 만들 때만 막는다).
 - **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 `access`)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
-- **저장**: 같은 폴더의 `connections.toml.{프로세스 id}.tmp`에 다 쓴 뒤 이름을 바꾼다. 앱을 둘 띄워 함께 고치면 나중에 저장한 쪽이 이긴다.
+- **저장**: 같은 폴더의 `connections.toml.{프로세스 id}.tmp`에 다 쓴 뒤 이름을 바꾼다.
+- **다른 곳에서 바뀐 파일은 덮어쓰지 않는다**(#72 18-23, `StoredConnections`). 이 실행이 마지막으로 읽거나 쓴 내용을 기억하고, 저장하기 전에 파일을 다시 읽어 견준다. 다르면(다른 앱이나 사람이 고쳤다) 쓰지 않고 패널에 `다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다. 앱을 다시 열면 바뀐 파일을 읽는다(이 창의 변경은 잃는다)`를 보인다. 같은 내용으로 다시 쓴 것은 막지 않는다. 줄바꿈만 바꾸는 편집기로 고친 것은 바뀐 것으로 본다. 앱을 둘 띄워 함께 고치면 먼저 저장한 쪽만 저장된다.
+- **경로**(#72 19-2, 19-4, 29-6, `config/src/path.rs`): CA 파일(`tls_ca_file`), SSH 키 파일(`key_file`), 파일 DB(`path`)는 앞뒤 공백과 같은 따옴표(`"`, `'`) 한 쌍을 떼어 읽고 저장한다(폼과 파일 읽기가 같은 `clean_path`). 빈 `tls_ca_file`은 없는 것으로 읽는다(`verify-full`이면 OS 저장소로 검증한다). 빈 `key_file`은 그대로 읽어 연결할 때 그 연결만 거절한다(없는 것으로 보면 키 방식에서 파일 전체를 읽지 못한다).
+  - 앞의 `~`(`~`, `~/…`, `~\…`)는 저장한 글 그대로 두고 연결할 때 사용자 폴더(`std::env::home_dir`)로 바꾼다(`ConnectionProfile::with_home`). 설정 폴더를 다른 PC와 맞춰 쓰는 사람의 `~`가 남는다. `~user/…`는 풀지 않는다.
+  - CA 파일과 키 파일은 `~`를 바꾼 뒤에도 상대 경로면 쓰지 않는다. 앱을 띄운 폴더에 따라 다른 파일을 읽기 때문이다. 폼은 받지 않고(`CA 파일은 절대 경로로 쓴다(~로 시작해도 된다)`), 손으로 고친 파일의 상대 경로는 읽기는 하되 연결하기 전에 까닭을 알리고 멈춘다(연결 행, 이미 열린 연결을 다시 잇는 것이면 탭 알림. 키체인을 읽거나 SSH에 로그인하기 전). 파일 DB는 상대 경로도 받는다(`~`만 푼다).
 - 측정 스크립트의 예시 파일(`scripts/fixtures/measure_connections.toml`)은 `dadb-config` 테스트가 지금 형식으로 읽는지 확인한다. 형식 버전을 올리면 이 파일도 고친다.
+
+**연결 폴더**(#73, `config/src/folder.rs`): 정한 이유와 검토한 안은 [Task #73 수행계획서](../plans/task_73.md) 3절에 있다.
+- 폴더 안에 폴더를 둘 수 있다. 연결은 한 폴더에만 들거나 맨 위에 있다. 폴더는 비어 있어도 남는다.
+- **배치는 `ConnectionList`가 든다**(연결 목록, 폴더 목록, 연결 id → 폴더 id). `ConnectionProfile`에 넣지 않은 것은 연결하는 길(드라이버, 세션, 측정 모드)이 폴더를 몰라도 되게 하려는 것이다. 편집 대화상자로 연결을 고쳐 저장해도 폴더는 그대로다(`upsert`는 있는 연결의 배치를 바꾸지 않는다).
+- 폴더 조작(`add_folder`, `rename_folder`, `remove_folder`, `move_item`)과 검사는 `dadb-config`의 순수 함수다. 이름은 앞뒤 빈칸을 떼고, 빈 이름과 같은 위 폴더 안의 같은 이름(대소문자는 가린다)을 거절한다. 폴더를 자기나 자기 아래로 옮기지 못한다. 폴더를 지우면 바로 아래 폴더와 연결을 그 위 폴더(없으면 맨 위)로 옮긴다. 연결은 지우지 않는다.
+- 앱 저장소(`ConnectionStore`)는 이 함수를 부른 뒤 키체인 일 없이 파일만 쓴다. 목록을 읽지 못한 실행에서는 거절한다(`연결 목록을 고칠 수 없다(파일을 읽지 못했다)`).
+- **패널**: 폴더 먼저, 연결 나중이고 같은 종류는 파일 순서다. 깊이만큼 들여쓰고, 연결의 트리는 그 연결 깊이 아래로 들여쓴다. 폴더 펼침은 앱이 떠 있는 동안만 남는다(처음엔 모두 펼침). 접어도 안의 연결은 끊지 않고 그 트리 펼침도 남는다. 접은 폴더 안에 열린 연결이 있으면 폴더 행에 `열림 N`을 보이고, 그 가운데 운영 태그 연결이 있으면 빨간 `운영` 표시를 함께 붙인다(7절 "항상 눈에 띄게"). 목록을 고치지 않은 조작(같은 이름으로 이름 바꾸기 등)은 파일을 쓰지 않는다. 고른 행이 접은 폴더 안으로 숨으면 가장 가까운 보이는 위 폴더를 고른다.
+- 새 연결과 새 폴더는 고른 행의 자리에 만든다: 폴더 행이면 그 안, 연결 행이나 그 트리 행이면 그 연결이 든 폴더, 그 밖은 맨 위. 옮기기는 연결·폴더 행 메뉴의 `폴더로 옮기기` 하위 메뉴다(맨 위와 폴더 경로 `운영 / 서울`. 지금 자리는 체크 표시로, 같은 이름의 폴더가 이미 있는 곳은 `(같은 이름이 있다)`를 붙여 둘 다 누를 수 없다. `move_targets`의 `TargetState`). 만들거나 옮긴 뒤 그 폴더와 위 폴더를 펼친다.
+
+**DBeaver 가져오기**(#74, `config/src/dbeaver.rs`와 그 아래, `app/src/import_dialog.rs`): 정한 이유와 검토한 안은 [Task #74 수행계획서](../plans/task_74.md) 3절에 있다. 파일 형식은 DBeaver 문서와 소스(`DataSourceSerializerModern`)에서 확인했고 DBeaver 25.3.2의 실제 작업 공간으로 맞춰 봤다.
+- **읽는 파일**: 프로젝트의 `.dbeaver` 폴더(기본 `DBeaverData/workspace6/General/.dbeaver`. `DBeaverData`는 Windows `%APPDATA%`, Linux `$XDG_DATA_HOME`, macOS `~/Library` 아래)의 `data-sources.json`과 추가 저장소 `data-sources-<이름>.json`, 저장소마다 비밀번호 파일 `credentials-config.json`·`credentials-config-<이름>.json`이다. 사용자가 `DBeaverData`, 작업 공간, 프로젝트, `.dbeaver` 어느 것을 골라도 찾는다. 기본 위치는 앱을 시작할 때가 아니라 대화상자를 열 때 `dadb-io` 스레드에서 찾고(환경변수 `DADB_DBEAVER_DIR`가 있으면 그 폴더. 화면 캡처가 쓴다), 파일도 그 스레드에서 읽는다. 다른 저장소(백업 사본 등)에 이미 읽은 연결과 같은 id가 있으면 처음 것만 남기고 알린다(DBeaver 앱도 연결을 id로 하나만 둔다).
+- **비밀번호 파일**: AES-128-CBC(PKCS#7 채우기), DBeaver 소스의 고정 키, 파일 앞 16바이트가 IV다. 푼 바이트는 `Zeroizing`에, 비밀번호는 `Password`에 두고, 다 읽은 JSON 값(비밀번호 파일, 옛 판의 평문 비밀번호를 담을 수 있는 연결 파일, SSH 키 글을 담을 수 있는 처리기 속성)은 글을 0으로 덮는다. 비밀번호나 키 글을 담는 형에는 `Debug`가 없고, 오류 글은 고정 문구(파일 모양, 풀기, JSON)다(`serde_json` 오류 글은 값을 담을 수 있다). 파일이 없거나 풀지 못하면 그 저장소는 비밀번호 없이 읽고 대화상자 위에 알린다.
+- **바꾸기**(`plan_import`, 순수): DB는 대응 표(PostgreSQL·MySQL·SQLite·SQL Server)로 드라이버 id에 맞춘다. 표에 없거나 이 빌드에 없는 드라이버는 막는다. 프로필은 연결 대화상자와 같은 `build_profile`로 만들고, 검증 실패 글이 막힌 까닭이 된다. 연결 유형은 파일의 `connection-types` 정의를 따른다. DBeaver 앱은 기본 유형(`dev`, `test`, `prod`)도 사용자가 바꾼 값 그대로 적기 때문이다. 정의가 없는 기본 유형만 DBeaver의 처음 값을 쓴다. 실행 확인이나 데이터 변경 확인이 켜진 유형, id·이름에 `prod`·`운영`이 든 유형, 정의를 찾지 못한 사용자 유형은 운영 태그다(7절 "운영 DB를 눈에 띄게"를 놓치지 않는 쪽으로 둔다). 커밋은 `bootstrap.autocommit`, 없으면 유형의 자동 커밋이다. 읽기 전용은 그대로다. SSH는 비밀번호·키 파일 방식만 옮기고, 에이전트, DBeaver 안에 저장한 키, 점프 서버(`jumpServer.count`가 없어도 켜진 `jumpServer{i}`가 있으면), 원격 주소 지정, 네트워크 프로필(`config-profile`, 설정이 연결 파일에 없다)은 막는다. SSH가 아닌 켜진 처리기는 이름에 `ssl`이 들면 TLS 처리기다. PostgreSQL의 `sslMode`(libpq 이름)는 그대로 옮기되 `verify-ca`·`verify-full`은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다. MySQL은 `ssl.verify.server`(없으면 켜짐)이면 같은 검증, 아니면 `필수`다. 검증하던 연결을 검증 없이 옮기지 않으려는 것이다. 그 밖(프록시 등)은 막는다. 비밀번호는 `save-password`이고 값이 있고 키체인을 쓸 수 있을 때만 키체인, 아니면 "연결할 때 묻기"다. 옮기지 않은 설정(드라이버 속성, 시작 설정, 인증 방식)은 행 알림으로 보인다.
+- **더하기**(`apply_import`): 고른 연결만 더한다. 폴더는 DBeaver 경로대로 맨 위부터 찾고 없으면 만든다(같은 위 폴더의 같은 이름은 다시 쓴다). 같은 이름의 연결이 있는 행은 처음에 고르지 않고, 고르면 `이름 (2)`부터 빈 번호를 붙인다. DBeaver 안에서 이름이 겹치는 행끼리는 골라 둔 채 함께 고르면 번호가 붙는다고 알린다. 파일에 한 번 쓰고 연결마다 키체인 일을 한다(파일 저장이 실패하면 아래 "파일 저장이 실패한 변경의 키체인 일"과 같다).
+- **화면**: 패널 머리글 `⋯` 메뉴의 `DBeaver에서 가져오기…`와 빈 목록의 `DBeaver에서 가져오기` 버튼(목록을 고칠 수 없으면 꺼지거나 없다). 대화상자는 행마다 고르기 칸, 이름, `운영`·`읽기 전용` 표시, `DB · 폴더 / 경로`, 알림이나 막힌 까닭을 보인다. `다른 폴더…`로 다른 작업 공간을 읽는다. 가져오면 알림을 띄우고 가져온 연결이 든 폴더를 펼친다. 읽은 목록(비밀번호 포함)은 대화상자 폼만 들어 닫으면 버려진다.
 
 **키체인**: `keyring-core`와 OS별 저장소 크레이트를 직접 쓴다. 저장소를 주입받아 테스트는 메모리 키체인(`test-support` 기능)을 쓴다.
 - 항목: 서비스 `DA-DB`, 사용자 `connection/{id}/{종류}`. 종류는 `password`(DB), `ssh-password`, `ssh-passphrase`(SSH 키 암호)다(`SecretKind`, #29). Windows 자격 증명 관리자에는 `connection/{id}/password.DA-DB`처럼 보인다. 쓰지 않게 된 종류(인증 방식을 바꿈, 터널을 끔, 연결을 지움)의 항목은 지운다(`secret_changes`).
 - Windows는 보관 범위를 `Local`(이 PC에만)로 쓴다. macOS·Linux 저장소는 아직 없어서 그 OS에서는 "연결할 때 묻기"만 쓴다.
 - 저장소는 처음 쓸 때 만든다(앱을 띄울 때 만들지 않는다).
 - 키체인 에러는 비밀값 없는 `KeychainError`로 바꾼다. `keyring-core`의 `BadEncoding`처럼 읽은 바이트를 담은 에러는 그 바이트를 버린다.
-- 빈 비밀번호도 비밀번호다. 편집에서 원래 키체인 방식인데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 키체인 방식에서 "연결할 때 묻기"로 바꾸면 항목을 지운다.
+- 빈 비밀번호도 비밀번호다. 편집에서 원래 키체인 방식인데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 저장된 비밀번호를 빈 값으로 바꾸려면 "빈 비밀번호로 바꾸기" 확인란을 켠다(키체인에 저장된 연결을 편집할 때만 보이고, 켜면 비밀번호 칸을 비우고 막는다, #72 18-24). 키체인 방식에서 "연결할 때 묻기"로 바꾸면 항목을 지운다.
+- SSH 비밀번호와 키 암호는 입력란이 따로다(#72 29-7). 지금 인증 방식의 칸만 보이고 저장한다. 비밀번호를 친 뒤 키 방식으로 바꿔도 그 값이 키 암호가 되지 않는다.
+- **파일 저장이 실패한 변경의 키체인 일**(#72 18-10): 하지 않고 `dadb-io` 쪽 공유 상태(`DiskState.pending`)에 남긴다. 파일에 없는 변경의 비밀번호를 먼저 쓰거나 파일에 남은 연결의 비밀번호를 먼저 지우지 않으려는 것이다. 다음 저장이 성공하면 남긴 일을 먼저, 새 일을 뒤에 한다. 다시 해도 실패한 일은 버리고 알린다. 남긴 일은 메모리에만 있어 앱을 닫으면 사라진다(그 변경의 파일 저장도 사라진 것과 같다). 그동안 연결하면 키체인보다 남긴 일을 먼저 본다(`Set`이면 그 값, `Delete`면 없음). 화면의 목록과 같은 비밀번호로 연결하려는 것이다.
+- **키체인 쓰기 실패**(#72 18-11): 새 비밀값을 쓰지 못하면 옛 항목을 지워 "연결할 때 묻는다"가 맞게 한다. 지우기도 실패하면 `옛 {비밀번호}도 지우지 못했다 … 연결하면 옛 {비밀번호}를 쓴다`로 알린다.
+- **메모리의 비밀값**(#72 18-29, 18-15, 29-4): `Password`는 버려질 때 내용을 0으로 덮는다(`zeroize`). 사본(`Clone`)도 각자 덮는다. 이 값 밖의 사본(만들 때 넘긴 `String`의 원래 버퍼, 입력란의 글, 드라이버·`russh`가 만든 사본)은 덮지 못한다. `MainView`는 편집 폼과 묻는 폼을 약한 참조로만 들어, 대화상자를 닫으면(나가는 애니메이션 뒤) 폼과 입력란이 버려진다.
 
 **`dadb-io` 스레드**(`app/src/io_worker.rs`): 파일 읽기·쓰기와 키체인 호출을 받은 순서대로 하는 스레드 하나다. `MainView`가 한 번 띄워 연결 목록(`ConnectionStore`)과 에디터 작업 공간(`SqlWorkspace`, #50)에 나눠 준다. 사용자가 고른 SQL 파일은 네트워크 드라이브처럼 오래 막힐 수 있어 따로 `dadb-files` 스레드에서 읽고 쓴다(#50 최종 검토). 그동안 연결(키체인 읽기)과 보존이 기다리지 않는다. UI 스레드를 막지 않고, 연달아 저장해도 마지막 상태가 마지막에 쓰이며, 같은 키체인 항목을 두 스레드가 동시에 다루지 않는다(Windows 저장소는 그때 순서를 지키지 않는다). 목록은 메모리에서 바로 바꾸고, 저장이 실패하면 패널에 문구로 남긴다(다음 저장이 성공하면 지운다).
 
@@ -588,6 +881,57 @@ commit = "auto"
 - 연결된 항목을 편집하면 목록과 파일만 바뀐다. 상태 줄의 이름은 연결할 때의 이름이다. 열린 항목을 지우면 먼저 그 연결을 끊는다.
 - 측정 모드 연결(`DADB_PROBE_CONNECT`, TLS 모드는 `DADB_PROBE_TLS`)은 목록과 키체인을 거치지 않는다. `;`로 여러 대상을 준다(#62).
 - 대화상자에서 Enter는 저장(또는 연결)이다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로, 마지막 글자를 친 뒤 Enter를 누르면 그 글자까지 들어간 채 저장된다.
+- 연결 편집 대화상자와 비밀값 묻는 창은 바깥을 눌러도 닫히지 않는다(`overlay_closable(false)`, #72 18-16). 친 값이 사라지지 않게 하려는 것이다. Esc와 취소·닫기 단추는 닫는다.
+- 연결 행의 파일 DB 대상(경로)은 가운데를 줄인다(#72 28-7). 끝의 파일 이름이 보인다. 네트워크 대상은 끝을 줄인다.
+
+## 연결 패널 편의
+
+#85에서 정했다. 정한 이유와 검토한 안은 [Task #85 수행계획서](../plans/task_85.md) 3절에 있다. 연결 패널을 접고, 너비와 접힘을 남기고, 연결을 복제하고, 저장하기 전에 연결해 보고, 새 SQLite 파일을 만들고, 트리에서 이름을 찾는다.
+
+**화면 배치 파일**(`dadb-config` `layout.rs`, app `panel_layout.rs`): 설정 폴더 바로 아래 `layout.toml`이다. 사용자가 고른 설정(`settings.toml`, 아래 "앱 설정")과 저절로 바뀌는 화면 상태를 섞지 않으려고 파일을 나눴다. 폴더 펼침 같은 다음 화면 상태도 이 파일에 칸을 더한다.
+
+```toml
+version = 1
+
+[connection_panel]
+width = 420        # px. 없으면 처음 값(300)
+collapsed = false  # 접혔는지
+```
+
+- **호환 규칙**은 설정 파일과 같다(같은 `SettingsProblem`을 쓴다). 더 높은 버전, 모르는 칸, 깨진 파일, 읽지 못한 파일은 처음 값으로 쓰고 그 실행에서 덮어쓰지 않는다. 시작할 때 그런 파일이었으면 그 실행에서는 아예 쓰지 않는다(`LayoutStore::open`, 최종 검토: 쓰기 전에 다시 읽기만 하면 잠깐 읽지 못했거나 실행 중에 고친 파일의 너비를 처음 값으로 덮는다). 너비는 앱이 200~640px로 자른다.
+- **읽는 때**: 설정 폴더를 찾는 시작 스레드(`dadb-config-dir`)가 폴더를 찾자마자 보내고, 이어서 파일을 읽어 보낸다. 창을 열기 전에 합쳐, 첫 화면부터 저장된 너비로 그리려는 것이다(창을 연 뒤 `dadb-io`에서 읽으면 패널이 첫 화면 뒤에 튄다). 파일은 200 ms(`LAYOUT_WAIT`)까지만 기다린다. 넘으면 처음 값으로 그리고 읽지 못한 파일로 보아 그 실행에서는 쓰지 않는다. 설정 폴더가 느리거나 끊긴 네트워크 폴더(로밍 프로필)여도 창을 늦게 열지 않으려는 것이다(최종 검토). `DADB_CONFIG_DIR`로 받은 폴더도 같다. 스레드를 띄우지 못하면 그 자리에서 찾고 읽는다.
+- **쓰는 때**: 끌기를 끝낼 때(GPUI Kit `ResizableState`의 `Resized` 이벤트, 너비가 바뀌었을 때만)와 접고 펼 때 `dadb-io`에서 쓴다. 쓰기 바로 전에 파일을 다시 읽어, 그사이 더 새 앱이 쓴 파일이면 두고 쓰지 않는다. 쓰기 실패는 알리지 않는다. 화면 상태라 다음에 바꿀 때 다시 쓴다.
+
+**접기**: 머리글 맨 앞의 접기 단추와 Ctrl+B(macOS Cmd+B)로 접고 편다. 접으면 연결 패널을 숨기고(`visible(false)`), 오른쪽 패널 안 왼쪽에 폭 32px의 띠와 펴기 단추를 둔다. 열린 연결, 트리 펼침, 선택은 그대로다. 에디터 도구 막대의 연결 고르기도 그대로 쓴다.
+- 띠를 나누기 밖에 두면 나누기의 폭이 32px 바뀌어, GPUI Kit이 두 패널의 너비를 비율로 다시 나눈다(450px가 339px이 됐다). 그래서 띠는 오른쪽 패널 안에 있다.
+- 숨은 패널의 경계 손잡이는 오른쪽 패널 왼쪽 끝에 남는다. 접은 동안 끌어도 너비를 남기지 않는다.
+- 접을 때 패널 안에 있던 포커스는 창의 `on_focus_lost`(#50)가 에디터로 돌려준다.
+
+**복제**(연결 행 메뉴의 `복제`, `ConnectionStore::duplicate`): 대화상자 없이 바로 만든다.
+- 이름은 `ConnectionList::copy_name`이 정한다. 끝의 ` (번호)`를 떼고 `이름 (2)`부터 빈 첫 번호를 붙인다(`A (2)`를 복제해도 `A (3)`이다). 원본 폴더의 끝에 두고, 그 폴더를 펼쳐 새 행을 고르고 보이게 스크롤한다.
+- 대상, 드라이버, 읽기 전용, 운영 표시, 커밋 방식, SSH 설정을 그대로 옮긴다. 운영 연결을 복제했는데 표시가 빠지면 위험하다.
+- 원본이 키체인에 둔 비밀값(DB 비밀번호, SSH 비밀번호, SSH 키 암호)을 `dadb-io`에서 읽어 새 id로 쓴다. 새 연결 저장과 같이 파일을 쓴 뒤 키체인에 쓴다. 없는 항목은 건너뛰고, 읽지 못한 종류는 빼고 만든 뒤 알린다(`SSH 비밀번호를 키체인에서 읽지 못해 복제본에 옮기지 못했다. 편집에서 다시 넣는다`). 알림에 값은 넣지 않는다.
+
+**연결 테스트**(연결 대화상자의 `연결 테스트`, `connection_dialog/connection_test.rs`): 지금 입력으로 연결 하나를 맺고 바로 닫는다(`session::try_connect`). 세션, 트리 연결, 패널의 연결 상태를 건드리지 않는다.
+- 저장과 같은 검증(`build_profile`)을 거친다. 비밀값은 저장할 때의 키체인 일과 같은 뜻으로 고른다. 친 값은 그대로 쓰고, 편집에서 비워 둔 키체인 칸은 저장된 값(`dadb-io`에서 읽는다), `빈 비밀번호로 바꾸기`는 빈 값이다. "연결할 때 묻기"인 값은 넣지 않고 연결해 보고, 실패하면 그렇다고 덧붙인다. 대화상자 위에 묻는 창을 또 띄우지 않는다.
+- SSH 터널은 로그인한 뒤 에디터 길로만 연결한다(취소에 쓰는 두 번째 로그인은 기다리지 않는다). 처음 보는 호스트 키는 믿지 않고 `known_hosts`에 쓰지 않는다. 지문을 보이고, 저장한 뒤 연결하면 확인할 수 있다고 알린다. 믿을지는 호스트 키 확인 창 한 곳에서만 정한다.
+- 결과 글은 성공이면 `연결했다`, 실패면 연결할 때와 같은 `connect_error_text`다. 비밀값은 결과 글과 로그에 넣지 않는다.
+- 테스트하는 동안 단추는 `테스트 중…`이고 누를 수 없다. 테스트한 입력(드라이버, `ProfileInput`, 친 비밀값의 해시)을 결과와 함께 들고, 그릴 때 입력이 달라졌으면 결과와 진행 중인 작업을 버린다. 대화상자 바닥 줄은 같은 프레임에 폼보다 먼저 그려지므로 단추도 입력이 그대로인지 본다(최종 검토). 대화상자를 닫아도 버린다.
+- 묻기 방식이거나 키체인에 항목이 없는 비밀값은 빈 값으로 한 번 연결해 본다. 누를 때마다 서버에는 로그인 실패가 하나 남는다(잠금 정책이 있는 서버는 여러 번 누르면 잠글 수 있다). 묻기 방식이면 실패 글에 그 까닭을 덧붙인다.
+
+**새 파일**(SQLite 폼의 `새 파일…`): 저장 창(처음 이름 `새 DB.sqlite`)에서 고르면 드라이버 런타임에서 `Driver::create_file`을 부르고, 만들면 경로 칸에 넣는다.
+- 이미 있는 파일은 OS 저장 창에서 바꾸겠다고 해도 덮어쓰지 않고 거절한다(`이미 있는 파일이라 만들지 않았다. 그 파일을 쓰려면 찾아보기로 고른다`). DB를 잃지 않으려는 것이다.
+- 만든 파일은 대화상자를 취소해도 남는다(사용자가 만든 파일이다). 그래서 결과 줄에 `빈 DB 파일을 만들었다: {경로}`로 경로를 알린다.
+- 프로필에 "없으면 만든다" 칸을 두지 않았다. 연결 경로마다 만들기가 끼면 "없는 파일은 거절"(아래 SQLite 드라이버 절)이 흐려진다. 앱이 0바이트 파일을 만들지도 않는다. 파일 형식은 드라이버만 안다.
+- 저장 창이 떠 있거나 만드는 동안 단추를 끈다.
+
+**이름 찾기**(패널 목록 위의 `이름 찾기` 칸, `panel_rows::search_rows`): 글을 넣으면 연결 폴더, 연결, 불러온 트리 노드 가운데 이름에 그 글이 든 행과 그 조상만 보인다. 앞뒤 공백을 떼고 대소문자를 가리지 않는다(`SearchQuery`).
+- 불러온 노드만 찾는다. 접혀 있어도 불러온 노드는 찾고, 찾는 동안만 조상을 펼쳐 보인다. 펼침 상태는 바꾸지 않아, 찾기 글을 지우면 원래 펼침으로 돌아간다. 불러오지 않은 노드는 서버에 묻지 않으므로 찾지 못한다(서버 찾기는 후속 제안). 맞는 행이 없으면 `이름이 맞는 항목이 없다. 펼친 적 없는 노드는 찾지 않는다`를 보인다.
+- 이름이 없는 행(객체 폴더, 이름 없는 객체, `불러오는 중…`·실패·상태 행)은 맞지 않고, 맞는 행의 조상일 때만 남는다.
+- **키**: 찾는 동안 펼치기·접기 화살표를 감추고 접지 않는다. →는 다음 행이 더 깊으면 그 행으로, ←는 부모로 간다. 폴더·스키마의 Enter와 두 번 누르기도 펼치거나 접지 않는다. 찾기 칸에서 Enter와 ↓는 첫 맞는 행을 고르고 목록으로 포커스를 옮긴다. Esc는 찾기 글을 지운다.
+- **선택**: 걸러져 보이지 않게 된 행도 고른 채로 둔다. 찾기 글을 지우면 그 행이 다시 보인다. 보이지 않는 동안에는 고르지 않은 것으로 보아 아래 단추(연결·끊기·편집·삭제)를 끄고, 새 연결·새 폴더는 맨 위에 만들고, Alt+Enter는 아무것도 열지 않는다(`acting`, 최종 검토: 보이지 않는 운영 연결을 끊거나 연결하지 않게).
+- **한글**: 조합 중인 글로는 거르지 않는다. GPUI Kit 입력란은 조합을 확정할 때만 `Change`를 보낸다.
+- 이름은 행에 복제하지 않고 저장소와 트리에서 빌려 비교한다. 거르기는 찾기 글이나 목록이 바뀔 때만 하고 프레임마다 하지 않는다. 관계 1만 개·열 5만 개를 불러온 트리에서 한 번 거르는 시간은 release 중앙값 3.6 ms, 최대 7.6 ms였다(`search_ten_thousand_relations_time`).
 
 ## 에디터 작업 공간
 
@@ -626,7 +970,7 @@ commit = "auto"
 - 탭마다 에디터, 결과 패널(결과 탭 포함), 연결된 파일, 쓰는 연결(#62)이 따로다. 마지막 실행(`LastRun`, 연결마다)은 실행한 탭을 들고, 세션 이벤트는 그 실행을 들고 있는 탭의 결과 패널로 간다. 그 탭이 닫혔으면 버린다. 서버 에러 위치로는 실행한 탭의 에디터 커서를 옮긴다.
 
 **연결 하나를 탭들이 나눠 쓴다**(#61, 연결마다 따로다 #62)
-- 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중(`QueryState::is_busy`: 첫 응답 대기, 취소 중, CSV로 이어 받기)이면 실행하지 않고 그 탭 이름과 함께 알린다. 사용자가 누르지 않은 다른 탭의 쿼리를 멈추지 않는다.
+- 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중(`QueryState::is_busy`: 첫 응답 대기, 취소 중, 파일로 이어 받기)이면 실행하지 않고 그 탭 이름과 함께 알린다. 사용자가 누르지 않은 다른 탭의 쿼리를 멈추지 않는다.
 - 같은 연결을 쓰는 다른 탭이 더 받을 행이 남은 결과를 열어 두기만 했으면 그 결과를 닫고(취소, 받은 행은 남는다) 실행한다. 같은 탭에서 다시 실행할 때와 같다. 닫힌 탭의 알림 줄에 이유가 보인다.
 - 결과 전체 메모리 상한(22-10)은 앱 전체에 건다(위 "연결 여러 개"의 결과 메모리 상한).
 
@@ -653,6 +997,44 @@ commit = "auto"
 - **알려진 한계**: 기억한 값은 이번 실행에서 읽거나 쓴 때의 값이다. 고친 탭을 보존한 채 앱이 비정상으로 끝나고(로그오프, 강제 종료) 그사이 파일이 바뀌면, 다음 실행은 바뀐 파일의 값을 기억해 알리지 않는다. 저장하면 그 변경을 덮어쓴다. 작업 공간에 값을 남겨야 고칠 수 있어 후속으로 둔다.
 - 에디터 위 줄의 알림은 길면 끝을 줄인다(단추를 밀어내지 않는다). 다 읽으려면 올려 둔다.
 
+## 앱 설정
+
+#84에서 정했다. 정한 이유와 검토한 안은 [Task #84 수행계획서](../plans/task_84.md) 3.3~3.5절에 있다. 지금은 자동완성 설정만 있고, 다른 설정은 묶음을 더해 붙는다.
+
+| 몫 | 하는 일 |
+|---|---|
+| `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
+| app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`, 지금은 `자동완성` 하나), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
+
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(1)과 묶음마다 표 하나(`[completion]`)다.
+
+```toml
+version = 1
+
+[completion]
+auto_popup = true      # 글자를 칠 때 저절로 띄우기
+single_insert = true   # 후보가 하나면 Ctrl+Space로 바로 넣기
+keyword_case = "auto"  # auto, upper, lower
+table_alias = true     # FROM·JOIN 관계에 별칭 붙이기
+space_after = true     # 넣은 뒤 공백 붙이기
+functions = true       # 함수·타입 후보
+```
+
+- 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.
+- **호환 규칙**은 연결 목록과 같다. 칸을 더하면 버전을 올린다. 더 높은 버전, 모르는 칸·값, 깨진 파일, 읽지 못한 파일은 기본값으로 쓰고 그 실행에서 덮어쓰지 않는다. 옛 빌드가 모르는 칸을 지우며 다시 저장하지 않게 하려는 것이다. 설정 화면이 그 까닭을 알리고, 바꾼 값은 그 실행에만 쓴다.
+- 실행 기록의 설정(`history/settings.toml`)은 옮기지 않았다. 실패하면 꺼진 쪽으로 두는 규칙(개인정보)이 이 파일(기본값)과 달라서다.
+
+**읽기와 저장**
+- 앱이 뜰 때 `dadb-io`에서 읽는다(작업 공간 되살리기 일 뒤에 줄 선다). 읽기 전에는 기본값이고, 기본값이 지금 동작이라 그 사이의 차이는 보이지 않는다. 설정 폴더를 쓸 수 없으면 읽지도 쓰지도 않고, 설정 화면이 그렇다고 알린다.
+- [저장]은 먼저 앱 전역 값을 바꿔 열린 모든 에디터에 바로 쓰고, `dadb-io`에서 파일을 다시 읽어 쓸 수 있는 파일일 때만 쓴다(그 사이 더 새 앱이 쓴 파일을 덮지 않는다). 대화상자를 연 뒤 파일이 그렇게 바뀌었으면 닫지 않고 그 사실을 알린다. 쓰기에 실패하면 대화상자를 닫지 않고 그 까닭을 보이며, [저장]으로 다시 쓸 수 있다.
+- 처음 읽기가 끝나기 전에 대화상자를 열면 "읽는 중"을 보이고 [저장]을 막는다. 다 읽으면 읽은 값으로 바꾼다. 기본값을 저장해 파일의 값을 덮지 않게 하려는 것이다(최종 검토).
+- 읽기가 늦게 끝나도 그 전에 사용자가 저장한 값을 되돌리지 않는다(파일 상태만 바꾼다).
+- 자동완성은 부를 때마다 앱 전역 값을 읽는다. 값은 몇 바이트의 `Copy` 값이다.
+
+**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)뿐이라 글을 치는 칸이 없다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
+
 ## SSH 터널
 
 #29에서 정했다. 정한 이유와 검토한 안은 [Task #29 수행계획서](../plans/task_29.md) 3절과 4절에 있다.
@@ -671,8 +1053,12 @@ commit = "auto"
 - **소켓은 두 방향 모두 막지 않는다**(`ssh/src/login.rs`의 `buffered`). `russh`는 소켓에 쓰는 동안 읽지 않고, 한 방향이 막히면 반대 방향도 붙잡는 중계가 있다([기록](../troubleshootings/docker_desktop_relay.md)). 세션이 끝나거나 로그인하다 버리면 1초 안팎에 소켓을 놓는다. 남으면 OpenSSH(`PerSourcePenalties`)가 로그인 시간 초과로 세어 이 PC의 주소를 막을 수 있다(최종 검토).
 - **수명**: 에디터 연결, 트리 연결, 나가 있는 취소가 모두 없어지면 두 세션을 닫는다. 한쪽 세션이 끊기면 다른 쪽도 닫는다. 쉬는 중에 끊기면 다음 실행에서 알린다. 저절로 다시 잇지 않는다. SSH 생존 확인은 15초 × 3이다.
 - **스트림을 버리면** 이미 쓴 것을 보내고(2초까지) 채널을 닫는다. 여는 도중에 버린 채널은 열린 뒤 닫는다. DB 서버에 연결이 남지 않는다.
-- **로그인**: 세션마다 10초. 첫 로그인이 실패하면 두 번째는 하지 않아 실패가 한 번만 남는다. 비밀번호는 `none`으로 받는 방식을 물은 뒤 `password`, 없으면 `keyboard-interactive`(글자를 숨기는 질문 하나)로 한다. 개인 키는 OpenSSH, PEM, PKCS#8, `.ppk`이고 RSA는 SHA-2로만 서명한다. 로그인에 쓴 비밀값은 두 번째 로그인이 끝나면 버린다(처음 보는 서버를 확인하는 동안에는 다시 연결하려고 app이 든다). 대화상자에 친 값은 DB 비밀번호처럼 다음 대화상자를 열거나 창을 닫을 때까지 화면 상태에 남는다.
-- **호스트 키**: `{설정 폴더}/known_hosts`와 `~/.ssh/known_hosts`를 읽고, 새 키는 앞의 파일에만 쓴다. 저장된 종류의 키를 먼저 요구하고, 저장된 키가 있는데 같은 것이 없으면 종류가 달라도 바뀐 것으로 보고 연결하지 않는다. 처음 보는 호스트는 지문을 보이고 묻는다. 확인을 끄는 설정은 없다. `@cert-authority`, `@revoked`, 와일드카드 줄은 보지 않는다(같은 키의 보통 줄이 함께 있으면 그 줄로 믿는다). SHA-1 `ssh-rsa` 서명은 받지 않는다.
+- **여는 작업은 터널을 약하게 든다**(#72 29-2, `open_stream`). 채널이 열리면 그때 올려 스트림을 만들고, 기다리는 쪽이 없고 터널을 쓰는 곳도 모두 없어졌으면 끝낸다. 강하게 들면 여는 도중에 버린 작업 둘이 서로를 터널을 쓰는 곳으로 세어, SSH 서버가 답할 때까지 세션이 남았다.
+- **로그인**: 세션마다 10초. 첫 로그인이 실패하면 두 번째는 하지 않아 실패가 한 번만 남는다. 비밀번호는 `none`으로 받는 방식을 물은 뒤 `password`, 없으면 `keyboard-interactive`(글자를 숨기는 질문 하나)로 한다. 개인 키는 OpenSSH, PEM, PKCS#8, `.ppk`이고 RSA는 SHA-2로만 서명한다. 로그인에 쓴 비밀값은 두 번째 로그인이 끝나면 버린다(처음 보는 서버를 확인하는 동안에는 다시 연결하려고 app이 든다). 대화상자에 친 값은 대화상자를 닫으면 폼과 함께 버려진다(#72, 위 "메모리의 비밀값").
+- **로그인 상태**(#72 29-3, `LoginState`): 세션마다 원자 값 하나(`대기`, `로그인`, `끝남`)를 둔다. 로그인 작업은 인증 뒤 `대기 → 로그인`, 끊김 알림(`disconnected`, 처리기 `Drop`)은 `대기 → 끝남`을 `compare_exchange`로 바꾸고, 먼저 바꾼 쪽이 결과를 정한다. 끊김이 먼저면 로그인 실패(`SshFailure::Other`, `인증 직후 SSH 서버가 연결을 끊었다`. 서버에는 닿았으므로 "호스트와 포트를 확인한다"가 붙는 `Unreachable`이 아니다), 나중이면 터널 끊김이다. `russh`는 인증 성공을 알린 뒤 같은 차례에 끊김도 처리할 수 있어 둘의 차례에 기대지 않는다. 전에는 인증 직후 끊긴 세션을 아무도 알리지 않아, 제어 세션이면 취소할 수 없는 연결이 됐다.
+- **호스트 키**: `{설정 폴더}/known_hosts`와 `~/.ssh/known_hosts`를 읽고, 새 키는 앞의 파일에만 쓴다. 저장된 종류의 키를 먼저 요구하고, 저장된 키가 있는데 같은 것이 없으면 종류가 달라도 바뀐 것으로 보고 연결하지 않는다. 처음 보는 호스트는 지문을 보이고 묻는다. 확인을 끄는 설정은 없다. `@cert-authority`와 와일드카드 줄은 보지 않는다. SHA-1 `ssh-rsa` 서명은 받지 않는다.
+  - `@revoked`(#72 29-1): 그 줄의 키는 호스트 패턴과 상관없이 철회된 키로 본다. 서버가 그 키를 내밀면 묻지 않고 거절한다(`SshFailure::RevokedHostKey`). 같은 키의 보통 줄이 있어도 그렇다. `OpenSSH`는 패턴이 맞는 `@revoked` 줄만 보지만(`@revoked *`로 모두에 건다), 철회된 키는 어느 호스트에서든 믿을 수 없다.
+  - 철회된 키의 종류는 먼저 요구하지 않는다. 그 키의 보통 줄은 저장된 키로 세어, 철회된 키만 저장된 호스트가 다른 키를 내밀면 바뀐 키로 보고 연결하지 않는다(`OpenSSH`와 같다). 처음 보는 키로 물으면 키가 털린 호스트에서 중간자가 확인 창을 띄울 수 있다(#72 최종 검토).
 - **에러**: `ConnectError::Ssh(SshFailure)`. 화면 문구는 `app/src/tunnel.rs`의 `ssh_failure_text`다. SSH 서버가 DB에 닿으려고 9초 넘게 기다리면(방화벽이 패킷을 버리는 경우) `dial`이 `TargetUnreachable`로 끝낸다. 드라이버의 연결 제한(10초)이 먼저 걸리면 어디서 막혔는지 알릴 수 없다.
 - **범위 밖**: 점프 호스트, ssh-agent, 하드웨어 키, OTP, `~/.ssh/config`, 측정 모드 연결의 SSH.
 
@@ -691,8 +1077,11 @@ commit = "auto"
   - 선택이 있으면 선택한 글자만 나눈다(문장 중간부터 골라도 고른 그대로).
   - 선택이 없으면 커서가 있는 문장 하나다. 문장 영역(첫 토큰부터 끝 `;`까지) 안이면 그 문장이고, 두 영역에 걸치면 앞 문장이다. 문장 사이나 마지막 문장 뒤면 바로 앞 문장, 첫 문장 앞이면 첫 문장이다.
   - 화면은 아래 판별을 **보낼 문장에만** 한다. 에디터의 다른 문장에 위험한 SQL이 있어도 묻지 않는다.
-- `client_copy(sql, dialect)`(#22): 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`을 찾는다. PostgreSQL 드라이버가 보내기 전에 막는 데 쓴다.
-- `find_risks(sql, dialect)`는 `Risk { kind, statement, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `target`은 쓴 그대로의 대상 이름이다.
+- `client_copy(sql, dialect)`(#22): 클라이언트와 데이터를 주고받는 `COPY … FROM STDIN`·`TO STDOUT`을 찾는다(`binary` 형식의 `TO STDOUT`은 `BinaryToStdout`, UTF8이 아닌 `ENCODING`은 `OtherEncodingToStdout`, #82). PostgreSQL 드라이버가 `FROM STDIN`과 글자로 풀 수 없는 `TO STDOUT`을 보내기 전에 막고, `TO STDOUT`을 결과로 받을지 정하는 데 쓴다.
+- `copy_layout(sql)`·`copy_source_query(sql)`(#82, `sql_check/copy.rs`): 처음 찾은 `COPY … TO STDOUT`의 출력 모양(`CopyLayout`: text·csv 선택지, 읽지 못한 선택지면 줄 통째, `binary`, UTF8이 아닌 `ENCODING`. 서버는 그 인코딩으로 바꿔 보낸다)과 같은 열을 내는 조회(`COPY (쿼리)`는 그 쿼리, `COPY t (a, b)`는 `SELECT a, b FROM t`). 새 문법 `WITH ( … )`과 옛 문법(`CSV`, `HEADER`, `DELIMITER 'c'` 등)을 읽는다. 줄 풀기는 `decode_copy_line`(`copy_out.rs`)이다. `COPY t TO STDOUT`과 `COPY (읽기 쿼리) TO STDOUT`은 읽기 문장이다(읽기 전용 연결에서 실행된다).
+- `server_sort_sql(sql, dialect, columns, col, direction)`(#82, `sql_check/sort.rs`): 결과를 서버에서 다시 정렬할 글. 문장 하나인 `SELECT`·`VALUES`·`TABLE`과 이들을 본문으로 하는 `WITH`만 `SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열번호 ASC|DESC`로 감싼다. 줄을 바꿔 감싸 끝 줄 주석이 `)`를 삼키지 않는다. `SELECT … INTO`, 괄호 안의 쓰기, 행을 잠그는 `FOR UPDATE`·`FOR SHARE` 등(MySQL `LOCK IN SHARE MODE` 포함), `EXPLAIN`·`SHOW`·`PRAGMA`·`COPY`, 문장 여럿, 결과 밖의 열, MySQL에서 이름이 겹치는 열(서버가 거절한다)은 감싸지 않는다(`None`).
+- `source_relation(statement, dialect)`(#83, `sql_check/source.rs`): 문장 하나가 관계 하나만 읽으면(`SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`, `TABLE <이름>`) 그 이름 글자를 쓴 그대로(따옴표·스키마 포함) 돌려준다. 조인, 쉼표, 서브쿼리, 함수, `UNION`, `WITH`, `VALUES`, `FROM` 없는 `SELECT`, 여러 문장이면 `None`이다. SQL `INSERT` 내보내기의 테이블 이름 처음 값이다.
+- `find_risks(sql, dialect)`는 `Risk { kind, statement, at, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `at`은 위험한 키워드(`UPDATE`·`DELETE`·`DROP`·`TRUNCATE`·`DO`, 열 지우기와 파티션은 `ALTER TABLE` 안의 `DROP`·`TRUNCATE`, MySQL `PREPARE … FROM '…'`은 문자열 안)의 바이트 위치(#75), `target`은 쓴 그대로의 대상 이름이다.
 
   | `RiskKind` | 잡는 경우 |
   |---|---|
@@ -716,11 +1105,13 @@ commit = "auto"
   - `MERGE`는 잡지 않는다. 늘 `ON` 조건이 있어 "WHERE 없는" 문장이 아니다.
   - 판별은 PostgreSQL 기본값 `standard_conforming_strings = on`을 기준으로 한다.
   - 그래서 운영 DB는 읽기 전용 연결로 막는다.
-- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`, `SqlDialect::MySql`(MySQL과 MariaDB, #27), `SqlDialect::Sqlite`(#28)가 있다.
+- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`, `SqlDialect::MySql`(MySQL과 MariaDB, #27), `SqlDialect::Sqlite`(#28), `SqlDialect::SqlServer`(#76)가 있다.
 - **MySQL 방언**(#27, [수행계획서](../plans/task_27.md) 3.9절): MySQL 기본 `sql_mode`(백슬래시 이스케이프 켬, `ANSI_QUOTES` 끔)를 기준으로 한다. 낱말 나누기는 `core/src/sql_check/lexer/mysql.rs`다.
   - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
   - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
-  - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`이다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
+    - 본문 모드는 `CREATE`·`ALTER` 바로 다음 객체 종류가 그 넷일 때만 켠다(`creates_program`, #75). 사이의 `OR REPLACE`, `AGGREGATE`, `DEFINER = 사용자`(`'u'@'h'`, `u@h`, `CURRENT_USER()`)와 실행 주석 표시는 건너뛴다. 그래서 `CREATE TABLE event (begin INT, …)` 뒤의 문장도 나눈다.
+    - 본문을 여는 `BEGIN`은 괄호 밖이어야 하고(`PROCEDURE p(begin INT)`), `.` 뒤의 이름(`NEW.end`)은 블록 단어로 세지 않는다.
+  - 위험 SQL 종류는 같고 `DoBlock`은 없다. 여러 테이블 `UPDATE`·`DELETE`도 같은 깊이의 `WHERE`로 본다. `ALTER TABLE … DROP PARTITION`은 `Drop`, `TRUNCATE PARTITION`은 `Truncate`다(#75). 다른 파티션 작업(`ANALYZE PARTITION` 등)은 묻지 않는다. `PREPARE 이름 FROM '…'`은 문자열 안을 판별하고 `FROM @변수`는 판별하지 못한다.
   - `DESCRIBE`·`DESC`는 MySQL에서 `EXPLAIN`과 같은 낱말이라 같이 본다. `DESC t`는 읽기 문장이고, `DESC ANALYZE DELETE …`는 뒤 문장을 실행하므로 판별한다(최종 검토). 읽기 전용을 푸는 문장에 `tx_read_only`가 더해진다.
   - 잘못 나눠도 서버가 문법 오류로 거절할 뿐이다. 드라이버가 다중 문장을 켜지 않기 때문이다(아래 "MySQL 드라이버의 연결과 실행").
   - 따옴표(`quote_identifier`)는 `[A-Za-z_][A-Za-z0-9_$]*`이고 예약어가 아니면 그대로, 아니면 백틱이다. 대문자도 그대로 둔다. 예약어는 MySQL 8.4·9.7과 MariaDB 11.8·12.3 예약어의 합집합(`core/src/ident/keywords.rs`), 자동완성 키워드는 네 서버 `information_schema.KEYWORDS`의 합집합이다. 통합 테스트가 네 서버에서 확인한다.
@@ -733,6 +1124,23 @@ commit = "auto"
   - `lifts_read_only`는 늘 거짓이다(아래 읽기 전용 연결).
   - 잘못 나눠도 드라이버가 둘째 문장이 든 SQL을 실행하지 않고 거절한다(아래 "SQLite 드라이버의 연결과 실행").
   - 따옴표는 `"…"`이고 그대로 두는 글자는 MySQL과 같다. 예약어 73개와 자동완성 키워드 147개는 내장한 SQLite에서 뽑았고 드라이버 테스트가 맞는지 본다. 이름 비교는 ASCII 대소문자를 가리지 않는다.
+
+- **SQL Server 방언**(#76, [수행계획서](../plans/task_76.md) 3.2~3.3절): 낱말 나누기는 `core/src/sql_check/lexer/sqlserver.rs`, 문장 나누기와 판별은 `core/src/sql_check/tsql.rs`다.
+  - 문자열 `'…'`·`N'…'`(백슬래시 이스케이프 없음), 식별자 `[…]`(안의 `]]`)·`"…"`, 주석 `--`·`/* */`(겹친다), `@변수`, `#임시`. 줄 전체가 `GO [숫자]`면 구분 줄이다(문자열과 주석 안은 아니다). 이 줄은 서버에 보내지 않는다.
+  - **문장 나누기**: T-SQL은 `;`를 쓰지 않아도 되고 변수는 배치 안에서만 산다. 그래서 나누면 뜻이 달라지는 곳을 묶는다.
+    - `GO` 줄, `;`, "빈 줄 + 문장을 시작하는 예약어"에서 나눈다. `IF…ELSE`·`BEGIN…END`·`TRY…CATCH`는 한 덩어리이고, `CREATE`·`ALTER` `PROCEDURE`·`FUNCTION`·`TRIGGER`·`VIEW`는 배치 끝까지다.
+    - 변수와 커서를 선언한 문장부터 그 이름을 마지막으로 쓰는 문장까지 한 문장이다. `RETURN`이 있으면 배치 끝까지, `GOTO`가 있으면 배치 전체다. `MERGE`는 끝의 `;`까지 보낸다(없으면 서버가 10713으로 거절한다).
+    - `GO 숫자`는 고른 영역에서 실행하면 그만큼 되풀이한다(상한 10,000번).
+  - 위험 SQL 종류는 같고 `DoBlock`은 없다. `;` 없이 이어 쓴 문장도 하나씩 본다(`DELETE FROM t`가 다음 문장의 `WHERE`를 빌려 오지 않는다). `EXEC ('…')`와 `sp_executesql N'…'`은 문자열 안도 본다.
+  - **낱말의 경계는 서버와 같아야 한다.** `1ROLLBACK`은 서버에서 `1`과 `ROLLBACK`이고, U+00A0이나 U+3000도 공백이다. 다르게 나누면 위험한 문장을 놓친다. 그래서 자리 18곳에 유니코드 글자를 하나씩 넣어 서버에 물어보고, 서버가 `ROLLBACK`을 실행한 글을 core도 모두 막는지 통합 테스트로 본다(`separators_match_the_server`).
+  - `lifts_read_only`는 읽기 전용 머리글(아래)에서 빠져나갈 수 있는 문장에서 참이다.
+    - `ROLLBACK`, `SET NOEXEC`·`SET FMTONLY`(다음 배치의 머리글이 실행되지 않게 한다).
+    - 허용 목록(조회만 하는 시스템 프로시저)에 없는 프로시저. `EXEC` 없이 부르는 것도 본다. 스키마가 `sys`·`dbo`이거나 없을 때만 시스템 프로시저로 본다.
+    - 읽을 수 없는 SQL을 실행하는 `EXEC`·`sp_executesql`: 변수에 든 글, 서버가 다르게 읽는 글자열(`\` 뒤의 줄바꿈을 지운다. `N` 없는 글자열의 ASCII 밖 글자를 바꾼다).
+    - 다른 서버로 보내는 글: 네 부분 이름(`서버.DB.스키마.이름`)의 `EXEC`, `EXEC … AT`, 조회로 읽히지 않는 글을 넘긴 `OPENQUERY`·`OPENROWSET`.
+  - 따옴표는 `[…]`이고, 보통 글자이면서 예약어가 아닌 이름은 그대로 둔다. 미리 보기 SQL은 `SELECT TOP (200) * FROM dbo.[Order];`다.
+  - `CREATE`·`ALTER` `PROCEDURE`·`FUNCTION`·`TRIGGER`·`VIEW`는 앞뒤의 주석까지 보낸다(#77). 서버가 만든 글을 통째로 저장하므로, 첫 낱말부터 보내면 위에 적은 머리말이 저장할 때마다 사라진다. 커서가 그 본문 안일 때 문장을 넣으면 앞에 `GO` 줄을 붙인다.
+- **MySQL `DELIMITER`**(#76, 27-7): 줄 처음의 `DELIMITER 글자`를 구분 줄로 알아듣고 서버에 보내지 않는다. 그 뒤로는 그 글자에서 나눈다.
 
 **읽기 전용 연결**(`ConnectionConfig.access`)
 - 드라이버는 DB가 쓰기를 거절하게 걸고, 걸렸는지 확인하지 못하면 `ConnectError::ReadOnlyNotApplied`로 실패한다. 쓰기가 되는 연결을 조용히 돌려주지 않는다.
@@ -747,6 +1155,12 @@ commit = "auto"
 - **SQLite**(#28)
   - 파일을 읽기 전용으로 열고(`SQLITE_OPEN_READ_ONLY`) `sqlite3_db_readonly`로 확인한다. SQL로 풀 수 없다. DML, DDL, `PRAGMA user_version`·`journal_mode` 바꾸기, `VACUUM`, `ANALYZE`와 `ATTACH`한 DB의 쓰기가 에러 8로 거절되는 것을 테스트로 고정했다.
   - **한계**: 임시 테이블 쓰기는 된다(DB 파일은 그대로다). `VACUUM INTO '경로'`는 새 파일을 만든다. WAL 모드 DB는 읽기 전용으로 열어도 옆에 `-wal`·`-shm` 파일이 생기고 닫은 뒤에도 남을 수 있다.
+- **SQL Server**(#76, `read_only.rs`)
+  - 세션 단위로 쓰기를 거절하게 하는 설정이 없다(`ApplicationIntent=ReadOnly`는 가용성 그룹의 길 안내일 뿐이다). 그래서 배치마다 앞에 머리글을 붙여 트랜잭션을 **커밋할 수 없는 상태**(`XACT_STATE() = -1`)로 만든다. 머리글은 먼저 `NOEXEC`와 `FMTONLY`를 끈다. 그 상태에서는 서버가 로그에 쓰는 모든 일을 3930으로 거절하고 읽기는 그대로 한다. 머리글은 사용자의 첫 줄과 같은 줄이라 서버가 알리는 줄 번호가 맞는다.
+  - 연결할 때 머리글이 듣는지(`SELECT XACT_STATE()`가 -1) 보고, 아니면 `ReadOnlyNotApplied`다.
+  - 빠져나가는 길은 셋이다: `ROLLBACK`(프로시저와 글자열 안의 것도), 머리글을 건너뛰게 하는 `NOEXEC`·`FMTONLY`, 다른 서버로 보내는 글. 위 `lifts_read_only`로 막는다. 화면이 놓치면 바로 써지므로 **드라이버도 보내기 전에 같은 검사를 한다.** 그래서 사용자가 만든 프로시저는 조회용이어도 읽기 전용 연결에서 부를 수 없다.
+  - 쓰기와 우회 47가지(DML, DDL, `SELECT INTO`, 프로시저, 변수에 든 SQL, 연결된 서버 등)가 모두 막히고 데이터가 그대로인 것을 2017·2022·2025에서 테스트로 고정했다.
+  - **한계**: `BEGIN TRAN`·`COMMIT`도 거절된다(이미 커밋할 수 없는 트랜잭션 안이다). `SET SHOWPLAN_…`을 켤 수 없다(배치에 혼자 있어야 한다). `CHECKPOINT`, `RAISERROR … WITH LOG`, `DBCC FREEPROCCACHE`는 실행된다(데이터는 바꾸지 않는다). `SELECT NEXT VALUE FOR`는 시퀀스의 번호를 쓴다(롤백해도 돌아오지 않는다). 에러에는 읽기 전용이라 거절됐다는 힌트를 붙인다.
 - **`SET`으로 걸지 않는 이유**(PostgreSQL): `SET`으로 건 값은 `RESET ALL`·`DISCARD ALL`로 풀린다. PgBouncer 트랜잭션 풀링에서는 다른 서버 연결로 넘어가지 않는다. 시작 매개변수로 건 값은 둘 다에서 남는다.
 - **연결 풀러**: 시작 매개변수를 버리는 풀러(PgBouncer `ignore_startup_parameters = options`)를 거치면 확인에서 걸려 연결이 실패한다. 실패하는 쪽으로 둔 것은 의도다.
 - **권한 경계가 아니다**: 실수를 막는 장치다. 다른 도구나 의도적인 우회는 막지 못한다. 진짜로 막으려면 DB 계정 권한을 쓴다.
@@ -784,6 +1198,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 연결을 바꿀 때는 비밀번호를 묻기 전에 묻는다.
   - 연결된 항목 삭제는 이미 있는 삭제 확인 창에 줄을 더한다. 잃는 것이 있으면 그 창도 Enter로 지우지 않는다.
 - **상태 줄**: 수동 커밋이면 `· 수동 커밋`(#63), 트랜잭션이 열려 있으면 `· 트랜잭션 안`, 실패했으면 `· 실패한 트랜잭션(ROLLBACK 필요)`을 끝에 붙인다. 세션 이벤트를 받을 때마다 칸을 읽어 맞춘다.
+- **미리 보기**(#75, 20-8): 위험한 SQL 확인 창은 문장의 앞 3줄을 보인다. 위험한 키워드(`Risk::at`)가 그 밖에 있으면(긴 `WITH` 뒤의 `DELETE` 등) 첫 줄, `…`, 그 키워드 줄을 보이고, 뒤에 줄이 더 있으면 `…`를 붙인다(`run_guard::risk_preview`).
 - **확인하는 동안 연결이 바뀌면 보내지 않는다.** 확인 창에는 확인할 때의 연결 이름이 보인다. 그사이 기다리던 연결 요청이 끝나 연결이 바뀌면 [실행]을 눌러도 보내지 않는다.
 - **Enter로 실행하지 않는다.**
   - GPUI Kit 대화상자는 Enter를 `on_ok`로 보낸다. 그래서 위험한 SQL 창과 잃는 작업 창의 `on_ok`는 아무것도 하지 않고 창을 닫지 않는다.
@@ -812,9 +1227,9 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | 날짜·시간 타입 | 표현 | 표시 형식 |
 |---|---|---|
 | `Date(i32)` | 1970-01-01부터의 일 수. 천문 연도(0년 = 기원전 1년) | `2026-11-21`, 기원전은 `0044-03-15 BC` |
-| `Time(i64)` | 자정부터의 마이크로초, `24:00:00`까지 | `13:45:30.12`(끝의 0은 뺀다) |
-| `Timestamp(i64)` | 시간대 없는 날짜·시각, epoch부터의 마이크로초 | `2026-11-21 02:02:53.123456` |
-| `TimestampTz(i64)` | UTC 기준 epoch부터의 마이크로초 | PC 시간대로 바꿔 오프셋을 붙인다: `2026-11-21 11:02:53.123456+09`, `+05:30`, `+00:19:32`(아래 "시간대") |
+| `Time(i64)` | 자정부터의 100나노초 눈금, `24:00:00`까지(#76) | `13:45:30.12`(끝의 0은 뺀다) |
+| `Timestamp { micros, tick }` | 시간대 없는 날짜·시각, epoch부터의 마이크로초와 그 아래 100나노초 자리. 100나노초로만 세면 먼 연도가 `i64`를 넘는다(#76) | `2026-11-21 02:02:53.123456`, 일곱째 자리가 있으면 `.1234567` |
+| `TimestampTz { micros, tick, offset_minutes }` | UTC 기준 epoch부터의 시각과, DB가 값마다 저장하는 오프셋(SQL Server `datetimeoffset`, #76) | 값에 오프셋이 있으면 그 오프셋으로, 없으면 PC 시간대로 바꿔 붙인다: `2026-11-21 11:02:53.123456+09`, `+05:30`, `+00:19:32`(아래 "시간대") |
 | `TimeTz { time, offset_seconds }` | 하루 안의 시각과 값에 든 UTC 오프셋 | `12:00:00+09`. PC 시간대로 바꾸지 않는다 |
 | `Interval { months, days, micros }` | 월, 일, 마이크로초를 따로 둔다(서로 바꾸지 않는다) | PostgreSQL 기본 형식(`IntervalStyle = postgres`): `1 year 2 mons 3 days 04:05:06.5`, `-1 days +02:00:00`, `infinity` |
 
@@ -825,7 +1240,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - 길이가 정해지지 않은 값(문자열, 소수, JSON, 바이트, 배열·범위·복합)은 `max_chars`글자에서 자르고 `…`를 붙인다. 배열·범위·복합은 그 글자 수에 닿으면 원소를 더 문자열로 바꾸지 않는다. 원소가 아주 많은 배열도 보이는 만큼만 바꾼다.
   - 최상위 문자열은 글자 묶음(grapheme cluster)으로 센다. 결합 문자와 NFD 한글이 글자 중간에서 잘리지 않는다(#23). 배열 등 안의 문자열은 글자(`char`)로 센다.
 - 제어 문자와 줄 구분 문자(U+2028, U+2029)는 공백 하나로 바꾼다. 방향 제어 문자(U+202A~U+202E, U+2066~U+2069)는 그리지 않는다. 보이는 순서를 바꿔 다른 값처럼 보이게 할 수 있어서다(#23). 바이트는 `\x0102...` 형식이다.
-- 복사와 CSV는 `Value::write_plain`을 쓴다. 자르지 않고 제어 문자를 바꾸지 않으며, NULL은 아무것도 쓰지 않는다. 그 밖은 `display_text`와 같은 꼴이다(#23).
+- 복사와 CSV는 `Value::write_plain`을 쓴다. 자르지 않고 제어 문자를 바꾸지 않으며, NULL은 아무것도 쓰지 않는다. 그 밖은 `display_text`와 같은 꼴이다(#23). JSON·SQL `INSERT`·XLSX(#83, `export/json.rs`·`sql.rs`·`xlsx.rs`)는 수·불린·NULL과 형식이 따로 다루는 값(JSON 열, 바이트열, 엑셀 날짜)만 형식에 맞게 쓰고, 그 밖은 이 글자다.
 - 배열·범위·복합은 PostgreSQL `array_out`·`range_out`·`multirange_out`·`record_out`과 같은 꼴이다. 원소 글자는 그 타입의 출력 함수를 따른다. 그래서 원소 불린은 `t`/`f`이고(최상위는 `true`/`false`), 따옴표·이스케이프 규칙도 서버와 같다(`{"a b",NULL}`, `(1,"x""y")`, `[1,5)`).
 
 **시간대**(#21): `TimestampTz`는 `zone`(`UtcOffsetSource`: UTC 시각 → 그때의 UTC 오프셋)으로 바꿔 보인다. 배열·범위·복합 안의 값도 같다. core는 시간대 DB를 갖지 않는다.
@@ -835,19 +1250,19 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - Windows는 IANA보다 과거 서머타임 기록이 적다. 오래된 날짜(예: 한국의 1987~88년 서머타임)의 오프셋이 PostgreSQL과 다를 수 있다.
 - 정한 이유와 검토한 안은 [Task #21 수행계획서](../plans/task_21.md) 3.2절, 4.1~4.2절에 있다.
 
-**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다.
+**`ColumnInfo`**: 열 이름, DB 타입 이름, 값 종류(`ColumnKind`), 출처(`origin`, #70). `ColumnKind`는 그 열의 값이 주로 오는 `Value` 변형이고 드라이버가 정한다. 화면은 DB 타입 이름이 아니라 이것으로 열 너비와 정렬을 정한다. 그래서 DB를 더해도 화면을 고치지 않는다. NULL과 특수 값(예: `date`의 `infinity`)은 다른 변형으로 올 수 있다. 출처는 아래 "셀 편집"이다. 결과마다 `Arc<[ColumnInfo]>` 하나로 들고 행이나 프레임마다 복사하지 않아, 출처로 커진 크기(열마다 수십 바이트)는 스크롤에 영향이 없다.
 
 **`ResultChunk`**: 결과 행 몇백~천 개를 행 우선으로 펼친 `Vec<Value>` 하나와 열 수. 묶음마다 할당이 한 번이다. 열 수가 0이거나 값 개수가 열 수의 배수가 아니면 만들 수 없다(`ResultError`).
 
 **`ResultRows`**: 열 정보와 받은 묶음을 모아 두고 행 번호로 셀을 찾는다(`cell(row, col)`). 묶음 크기는 달라도 된다. 결과 표는 이 저장소만 본다. 드라이버의 `ResultStream`이 넘긴 묶음을 여기에 붙인다.
-- 묶음은 `Arc`로 들어 `clone`이 값을 복사하지 않는다. 받은 행을 정렬 작업과 CSV 쓰는 작업에 넘길 때 쓴다(#23).
+- 묶음은 `Arc`로 들어 `clone`이 값을 복사하지 않는다. 받은 행을 정렬 작업과 내보내기 쓰는 작업에 넘길 때 쓴다(#23).
 - `sorted_order(col, direction)`이 정렬 순서를 만든다(위 "결과 표").
 
 ## PostgreSQL 드라이버의 연결과 실행
 
 #22에서 정했다. 정한 이유와 확인은 [Task #22 수행계획서](../plans/task_22.md) 3.4~3.6절, 3.10절과 [7단계 보고서](../working/task_22_stage7.md) 2절에 있다.
 
-- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도하고(tokio-postgres와 같다), tokio-postgres가 하던 소켓 설정(nodelay, keepalive)을 그대로 한다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
+- **TCP 연결은 드라이버가 직접 맺는다**(`net.rs`, `Config::connect_raw`). 호스트의 주소를 차례로 시도한다. TCP 연결이 실패할 때만 다음 주소로 간다(tokio-postgres는 주소마다 TLS와 인증까지 해 보고 넘어간다, #75). 소켓에는 nodelay와 keepalive(OS 기본 간격, 주요 OS 모두 2시간)를 건다. 연결한 주소를 기억해 취소 요청을 같은 곳으로 보낸다. tokio-postgres는 연결한 주소를 공개하지 않는데, 호스트 이름을 다시 조회하면 다른 주소(예: `localhost`의 `::1`)로 먼저 가서 Windows에서 약 2초를 기다린다. Unix 소켓(`/`로 시작하는 호스트, Linux·macOS)도 드라이버가 `{호스트}/.s.PGSQL.{포트}`를 맺고, 취소 요청도 그 소켓으로 보내 서버가 처리한 뒤에 돌아온다(#35). 모든 길을 드라이버가 맺으므로 tokio-postgres의 `connect_timeout`은 쓰지 않고, 연결 전체에 10초 제한을 둔다.
 - **트랜잭션 상태는 소켓에서 엿본다**(#35, `ready.rs`). tokio-postgres(0.7.18)는 서버가 응답마다 보내는 `ReadyForQuery`의 상태 바이트(`I`·`T`·`E`)를 받고 버린다. 그래서 드라이버가 맺은 스트림을 감싸 읽은 바이트에서 메시지 경계를 따라가며 그 바이트만 본다.
   - 본문은 길이만큼 건너뛰어 메시지 머리만 본다. 10만 행을 받는 시간은 바꾸기 전과 같다(5단계 보고서).
   - 평문 연결은 소켓 층에서, TLS 연결은 복호화된 층(`TrackedTlsConnect`가 감싼다)에서 본다. 소켓 층은 `SSLRequest`의 답이 `S`면 보기를 멈춘다. 바로 TLS로 시작하는 협상(`sslnegotiation=direct`)은 쓰지 않는다(단위 테스트로 고정).
@@ -869,12 +1284,26 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - **취소 요청은 서버가 처리한 뒤에 돌아온다.** tokio-postgres의 `cancel_query`는 패킷을 쓰고 닫기만 하고 돌아와, 평문 연결에서 다음 쿼리가 늦게 닿은 취소에 멈췄다(실제 앱에서 20회 중 18회). 드라이버는 `cancel_query_raw`에 직접 맺은 스트림을 넘기고, 그 스트림의 `shutdown`이 서버가 연결을 닫을 때까지 읽어서 버리게 한다. PostgreSQL은 취소 요청을 받은 프로세스가 대상 백엔드에 신호를 보내고 끝나면서 연결을 닫는다. 쓰기를 먼저 닫지 않는다(중간의 포트 포워딩이 일찍 닫을 수 있다). 전체에 10초 제한을 둔다. 로컬 컨테이너에서 취소 요청은 중앙값 6~8 ms다.
   - 받기를 멈춰 서버가 보내다 기다리는 큰 결과(`ClientWrite`)도, 취소한 뒤 이어 읽으면 남은 행을 다 받기 전에 취소로 끝나고 상태는 그대로다(`large_result_is_not_read_ahead`).
   - `RETURNING` 행은 다르다. 서버는 문장을 끝까지 실행해 행을 모아 둔 뒤 보내고, 보내는 동안에는 취소를 받지 않는다. 결과는 끝까지 오고 문장은 커밋된다(#54, `returning_rows_ignore_cancel_while_sending`).
+- **놓은 결과가 끝난 뒤에 보낸다**(#75, 27-12). tokio-postgres는 끝까지 읽지 않고 놓은 결과의 남은 응답을 연결 작업이 버리게 두고 새 요청은 곧바로 보낸다. 그래서 결과 스트림(`PgResultStream`, `PgCopyStream`)이 끝까지 읽기 전에 버려지면 `ReadyLog::abandon`에 적고, 다음 `execute`는 빈 단순 질의(`""`) 하나의 답을 기다린 뒤 취소 표시를 본다. 서버는 요청 순서대로 답하므로 그 답이 오면 앞 결과는 끝났다. 놓은 결과가 없으면 왕복이 늘지 않는다.
+  - 값 해석 실패처럼 클라이언트에서 난 에러로 끝난 결과도 놓은 결과로 적는다(`note_read_error`). 서버는 남은 행을 아직 보낸다. 서버 에러·취소·끊김으로 끝난 결과는 서버에서도 끝났다.
+  - 문장 앞의 왕복(`BEGIN`, prepare, money 소수 자리, `COPY`의 열 이름 준비) 뒤 보내기 직전에 표시를 다시 본다(`refuse_if_requested`). 그 사이 백엔드는 쉬고, 서버는 쉬는 백엔드에 닿은 취소를 무시한다.
+  - 놓은 스트림을 연결에 남겨 다음 호출이 읽게 하는 길은 쓰지 않는다. tokio-postgres는 응답 채널에 한 칸만 두어, 아무도 읽지 않는 스트림이 남으면 연결 작업이 멈추고 메타데이터 조회 같은 다른 호출도 함께 멈춘다.
+- **끊긴 까닭**(#75, 21-10): 실행 중에 FATAL·PANIC을 받으면 그 메시지를 `ServerClosed`에 담는다. 쉬는 연결을 서버가 끊으면(관리자 종료, `idle_session_timeout`) tokio-postgres는 그 에러를 연결 작업의 결과로만 알리고 다음 호출은 까닭 없는 `closed`를 받는다. 그래서 연결 작업을 띄울 때 결과의 서버 메시지를 `Farewell`에 남기고, 에러를 바꿀 때(`query_error`, 취소 핸들이 든다) 함께 본다.
+- **읽기 전용 확인 중 끊김**(#75, 20-7): `SHOW transaction_read_only`가 연결 끊김(입출력, `closed`, FATAL)으로 실패하면 연결 실패(`Unreachable`, 서버 에러면 `Rejected`)다. `ReadOnlyNotApplied`(연결 풀러 안내)는 서버가 답했는데 `on`이 아니거나, 끊김이 아닌 에러로 답했을 때(연결 풀러가 `SHOW`를 거절하는 등)다.
 - **`prepare` 뒤에 실행한다**(왕복 두 번). 한 번에 보내는 `query_typed_raw`는 쓰지 않는다(2026-11-25 확인).
   - 처음 보는 사용자 정의 타입의 열이 있으면, tokio-postgres가 같은 연결로 타입을 조회하는 응답이 이 결과 뒤에 줄을 서서 큰 결과에서 멈춘다(enum 열 2만 행에서 10초 넘게 멈춤, 10행은 바로 끝남).
   - 결과 스트림이 열 정보를 내주지 않아 행이 없는 결과는 열을 알 수 없다.
   - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
-- **`COPY … FROM STDIN`·`TO STDOUT`은 보내기 전에 막는다**(`ClientCopy`). tokio-postgres의 일반 실행 경로는 COPY 응답을 받지 않아, `FROM STDIN`은 연결이 끊기고 `TO STDOUT`은 처리하지 못한 응답이 됐다.
+- **트리 조회는 이름 없는 문장으로 보낸다**(#68, `catalog.rs`, `query_typed`, 왕복 한 번). `client.query(&str, …)`는 이름 있는 준비 문장(`s0`, `s1`, …)을 만들고 다음 왕복에서 실행한다. 준비 문장을 따라가지 않는 pgbouncer(transaction 모드에서 1.21 앞이거나 `max_prepared_statements = 0`)는 두 왕복을 다른 서버 연결로 보낼 수 있어, 트리가 `prepared statement "s38" does not exist`로 실패했다([2단계 보고서](../working/task_68_stage2.md)). 매개변수 타입은 `text`(프로시저인지만 `bool`)다. 통합 테스트(`tests/pgbouncer.rs`)가 pgbouncer 앞에서 트리 조회를 세 바퀴 돈다.
+  - 에디터 실행은 위처럼 `prepare` 뒤에 실행하므로, 그런 pgbouncer 앞에서는 모든 실행이 실패한다(#68 최종 보고서의 남은 일).
+- **`COPY … FROM STDIN`과 글자로 풀 수 없는 `TO STDOUT`(`binary` 형식, UTF8이 아닌 `ENCODING`)은 보내기 전에 막는다**(`ClientCopy`). tokio-postgres의 일반 실행 경로는 COPY 응답을 받지 않아 `FROM STDIN`은 연결이 끊긴다. SJIS 같은 인코딩은 글자 가운데 바이트가 `\`, `|`일 수 있어 칸도 잘못 나눈다.
+- **text·csv 형식의 `COPY … TO STDOUT`은 결과로 받는다**(#82, `copy_out.rs`). 정한 이유와 검토한 안은 [Task #82 수행계획서](../plans/task_82.md) 3.1절에 있다.
+  - `Client::copy_out`으로 실행하고 `CopyData` 하나를 줄 하나로 받는다. 첫 줄까지 읽어 열을 정한 뒤 묶음(`PgCopyStream::next_chunk`)으로 낸다. 행 수·바이트 한도와 취소, 에러 뒤 `ReadyForQuery` 기다리기는 일반 결과와 같다. 수동 커밋이면 먼저 `BEGIN`을 보낸다.
+  - 열 이름: `HEADER`면 첫 줄이다. 아니면 `copy_source_query`의 조회를 준비(`prepare`)해 이름을 얻는다. 준비가 실패하면 그 에러를 알린다(같은 까닭으로 `COPY`도 실패하고, 트랜잭션 안이면 실패한 준비가 트랜잭션을 깨서 `COPY`의 에러가 가려진다). 준비한 조회의 열 수가 첫 줄의 칸 수와 다르면(`COPY 표`는 생성 열을 빼지만 `SELECT *`는 넣는다) 이름을 버린다. 이름을 모르면 `1`, `2`, …, 선택지를 읽지 못하면 줄 통째를 열 하나(`COPY`)로 보인다.
+  - 열 타입은 `text`(`ColumnKind::Text`)다. 값은 서버가 글자로 보낸 그대로라 받은 행 정렬·거르기도 글자로 한다. 머리글에 원래 타입을 보이면 수처럼 정렬될 것으로 오해하게 된다.
+  - 실제 앱에서 10만 행 `COPY`의 첫 묶음은 18 ms였다. 행마다 서버가 자는 `COPY`를 도중에 취소하면 `취소됨`으로 끝나고 같은 연결이 그대로 쓰인다([6단계 보고서](../working/task_82_stage6.md)).
 - **묶음의 바이트**는 서버가 보낸 값의 바이트 길이 합이다. 행을 넣은 뒤 한도를 본다. 받는 시간은 바꾸기 전과 차이가 없다(번갈아 잰 중앙값 436.3 ms → 434.1 ms, 10만 행).
+- **결과 열의 출처**(#70): 실행할 때 `RowDescription`의 테이블 OID와 열 번호를 `ColumnOrigin::Numbered`로 둔다. 이름은 `column_origins`가 `unnest(OID 배열, 열 번호 배열)`을 `pg_class`·`pg_namespace`·`pg_attribute`에 이어 한 번에 찾는다(지운 열과 시스템 열은 빼고). 번호가 없으면 조회하지 않는다.
 
 ## PostgreSQL 드라이버의 타입 대응
 
@@ -891,22 +1320,24 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `json`, `jsonb` | `Json` | `Json` | `jsonb`는 앞의 버전 바이트를 뺀다 |
 | `bytea` | `Bytes` | `Bytes` | |
 | `uuid` | `Uuid` | `Uuid` | |
-| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other` |
+| `date`, `time`, `timestamp`, `timestamptz` | 같은 이름 | 같은 이름 | 2000-01-01 기준을 1970-01-01 기준으로 바꾼다. `infinity`, `-infinity`는 `Other`. 1970년 기준 `i64`에 담기지 않는 시각(294247년 뒤)은 `날짜 시각` 글의 `Other`다. `timestamptz`는 UTC로 보이고 `+00`을 붙인다(#75) |
 | `void` | 빈 `Text` | `Text` | `pg_sleep` 결과. psql도 빈칸으로 보여 준다 |
 | `interval`, `timetz` | 같은 이름 | 같은 이름 | timetz 바이너리의 시간대는 UTC 서쪽이 +라 부호를 바꾼다(#21) |
 | `inet`, `cidr` | `Inet` | `Inet` | 서버의 출력 함수(`inet_out`)와 같다. `::text` 변환(`network_show`)은 `/32`를 늘 붙여 다르다(#21) |
-| `money` | `Decimal` | `Decimal` | 바이너리는 가장 작은 화폐 단위의 정수라, 실행할 때 `SELECT scale(1::money::numeric)`으로 서버 locale의 소수 자리를 묻는다(money가 든 열이 있을 때만, 결과 스트림을 열기 전). 통화 기호와 쉼표는 붙이지 않는다(#21) |
-| 배열 | `Array` | `Array` | 원소 타입을 해석할 수 있을 때만. 차원 0~6, 길이 칸이 남은 바이트보다 크면 할당하기 전에 거절한다(#21) |
+| `money` | `Decimal` | `Decimal` | 바이너리는 가장 작은 화폐 단위의 정수라, 실행할 때 `SELECT scale(1::money::numeric)`으로 서버 locale의 소수 자리를 묻는다(money가 든 열이 있을 때만, 결과 스트림을 열기 전, 단순 질의로 왕복 한 번 #75). 통화 기호와 쉼표는 붙이지 않는다(#21) |
+| 배열 | `Array` | `Array` | 원소 타입을 해석할 수 있을 때만. 차원 0~6, 길이 칸이 남은 바이트보다 크면 할당하기 전에 거절한다(#21). 길이 0인 차원이 있으면 차원 0개의 빈 배열이다(PostgreSQL이 빈 배열을 보내는 모양과 같다, #75) |
 | 범위, 다중 범위 | `Range`, `Multirange` | 같은 이름 | 경계 타입을 해석할 수 있을 때만(#21) |
 | 이름 있는 복합 타입(테이블 행 타입, `CREATE TYPE … AS`) | `Composite` | `Composite` | 필드 타입을 모두 해석할 수 있을 때만(#21) |
 | 익명 `record`(`ROW(1, 'a')`) | `Composite` | `Composite` | 필드 타입을 값마다 오는 OID로 찾는다. 내장 타입이 아닌 필드나 money가 있으면 셀이 `(record)`다(#21) |
-| 그 밖(macaddr, bit, tsvector, 기하 타입, pg_lsn 등) | `Other` | `Other` | `(macaddr)`처럼 타입 이름만 보여 준다. 안에 이런 타입이 든 배열·범위·복합도 바깥 타입 이름(`(_macaddr)`)이다 |
+| `macaddr`, `macaddr8`, `bit`, `varbit`, `pg_lsn`, `point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`, `tsvector` | `Other` | `Other` | 이진 형식을 읽어 서버 출력 함수(`*_out`)와 같은 글로 둔다(`decode/other.rs`, #75). 실수는 `float8` 출력과 같다. 길이 칸을 믿고 미리 메모리를 잡지 않는다. 배열·복합 안에서도 읽는다 |
+| 그 밖(`tsquery`, `txid_snapshot`, `int2vector`, 범위·다중 범위 타입 이름 등) | `Other` | `Other` | `(tsquery)`처럼 타입 이름만 보여 준다. 안에 이런 타입이 든 배열·범위·복합도 바깥 타입 이름(`(_tsquery)`)이다 |
 
 서버는 도메인 타입 열을 바탕 타입으로 알려 준다. 그래서 도메인 열의 DB 타입 이름은 바탕 타입 이름(예: `int4`)이다.
 
 **한계**(#21)
 - 세션의 `IntervalStyle`·`DateStyle`을 바꿔도 기본값(`postgres`, `ISO`) 형식으로 보인다.
-- PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 `Decode` 에러가 된다.
+- PostgreSQL `timestamp`의 상한(294276년) 근처(294247년 뒤)는 1970년 기준 마이크로초(`i64`)에 담기지 않아 글(`Other`)로 둔다(#75). 그 칸은 시각으로 정렬·편집하지 않고 글로 다룬다.
+- 배열·범위·다중 범위·복합·`record`가 32겹(`MAX_NESTING`)을 넘게 겹치면 그 결과는 `Decode` 에러다(#75). 다중 범위는 안의 범위까지 두 겹으로 센다. 악의적인 서버만 만든다. 값 표시와 해제의 재귀도 이 한도로 묶인다.
 - 배열 원소마다 `Value`(24바이트)를 하나씩 쓴다. 원소 100만 개 int4 배열은 받은 바이트(약 8 MB)보다 많은 약 24 MB를 쓴다. #22는 묶음 하나의 크기만 막았다(1,000행 또는 4 MiB). 결과 전체의 메모리 상한은 후속으로 제안한다.
 - `client_encoding`이 UTF8이면 서버가 보내기 전에 바이트를 검사하므로 UTF-8이 아닌 문자열은 오지 않는다(`SQL_ASCII` DB도 서버가 22021 에러를 낸다).
 
@@ -919,7 +1350,9 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **`SET NAMES utf8mb4`**: 인사 응답의 문자셋 번호는 `mysql_common`이 정한 `utf8mb4_general_ci`다. MySQL 8+ 열의 기본 정렬 규칙(`utf8mb4_0900_ai_ci`)과 사용자 변수·문자열 상수를 비교하면 1267("Illegal mix of collations")로 실패해서, 서버의 utf8mb4 기본 규칙으로 바꾼다(mysql CLI와 같다, 최종 검토).
   - **`net_write_timeout`**: 서버는 클라이언트가 결과를 읽지 않으면 이 시간(기본 60초) 뒤 연결을 끊는다. app은 다 받지 않은 결과를 최대 5분 열어 두고, 보기만 하는 동안에는 다음 묶음을 당기지 않으므로 600초로 올린다(MySQL JDBC가 스트리밍할 때 쓰는 값). 사용자가 `SHOW VARIABLES`로 이 세션 값을 보면 600이다.
   - 쉬는 연결은 서버의 `wait_timeout`(기본 8시간) 뒤 끊긴다. 다음 실행이 `ConnectionLost`가 되고 화면은 다시 연결하게 한다.
-- **능력 플래그**: `CLIENT_MULTI_STATEMENTS`와 `CLIENT_LOCAL_FILES`를 켜지 않는다(테스트로 고정). 서버는 한 번에 문장 하나만 실행하므로 core가 문장을 잘못 나눠도 확인을 거치지 않은 둘째 문장이 실행되지 않는다. 서버가 그래도 LOCAL INFILE 파일을 요청하면 파일을 읽지 않고 빈 응답을 보낸 뒤 에러로 끝낸다. 프로시저 결과를 받으려고 `CLIENT_MULTI_RESULTS`는 켠다.
+  - 읽기 전용을 거는 문장이나 확인 쿼리가 `ConnectionLost`면 연결 실패(`Unreachable`)다. 그 밖의 실패만 `ReadOnlyNotApplied`다(#75, 20-7).
+- **끝 인사**(#75, 27-10): `close`는 다 읽지 않은 결과가 없을 때(`Leftover::Nothing`)만 `COM_QUIT`을 쓰고 답을 기다리지 않는다. 결과가 남았으면 보내다 만 패킷 뒤에 섞일 수 있어 그냥 끊는다. 서버는 인사 없이 끊긴 연결을 `Aborted_clients`로 센다.
+- **능력 플래그**: `CLIENT_MULTI_STATEMENTS`와 `CLIENT_LOCAL_FILES`를 켜지 않는다(테스트로 고정). 서버는 한 번에 문장 하나만 실행하므로 core가 문장을 잘못 나눠도 확인을 거치지 않은 둘째 문장이 실행되지 않는다. 서버가 그래도 LOCAL INFILE 파일을 요청하면 파일을 읽지 않고 빈 응답을 보낸 뒤 에러로 끝낸다. 프로시저 결과를 받으려고 `CLIENT_MULTI_RESULTS`는 켠다. `CLIENT_FOUND_ROWS`도 켠다(#71). 서버가 `UPDATE`의 영향받은 행을 바뀐 행이 아니라 맞은 행으로 세어, 같은 값으로 고친 행도 1이다. 셀 편집 저장이 "키가 가리킨 행이 있었다"를 PostgreSQL·SQLite와 같은 뜻으로 확인한다. 에디터에서 실행한 `UPDATE`의 `N행`도 맞은 행 수다. `INSERT … ON DUPLICATE KEY UPDATE`는 바꾼 것 없이 끝나면 0이 아니라 1이다.
 - **TLS**: 모드의 뜻은 PostgreSQL과 같다(위 TLS 표). `Prefer`는 서버 인사에 TLS 능력이 있으면 TLS(검증 안 함), 없으면 평문이다. `Require` 이상에서 능력이 없으면 `TlsFailure::ServerRefused`다. `Connection::transport`는 실제로 TLS로 바꿨는지로 정한다.
 - **인증**: `caching_sha2_password`(MySQL 8.0+ 기본)와 `mysql_native_password`(MariaDB 기본). 서버가 방식을 바꾸자고 하면(auth switch) 이 둘 사이에서 따르고, 그 밖은 `AuthFailure::UnsupportedMethod`다.
   - **평문 연결의 `caching_sha2_password` 전체 인증**: 서버 캐시에 없는 사용자는 비밀번호 자체를 보내야 한다. 평문이면 서버 공개키를 받아 RSA로 암호화해 보내는데, 공개키는 검증하지 않는다. 그래서 중간자가 TLS를 막고("가능하면" 모드) 자기 키를 내밀면 비밀번호를 얻는다. mysql CLI와 JDBC는 기본으로 거절하지만 이 앱은 받는다. "가능하면" 모드의 PostgreSQL도 서버가 평문 비밀번호를 요구하면 보내므로 위험 수준이 같고, 거절하면 TLS를 끈 서버에 처음 연결하는 사용자가 이유를 모른 채 막히기 때문이다(G1 확인). 막아야 하는 연결은 "필수" 이상을 쓴다.
@@ -929,9 +1362,11 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **COMMIT은 늘 `Done`이다**(#53). 문장 에러는 그 문장만 되돌리고 뒤의 COMMIT은 앞의 변경을 커밋한다. 교착은 그 에러가 나는 때에 희생된 트랜잭션 전체를 되돌리고, 뒤의 COMMIT은 되돌릴 것 없이 OK다. 사용자는 교착 에러로 안다. 네 서버 판에서 테스트로 확인했다.
 - **실행**: 문장 하나를 `COM_QUERY`(텍스트 프로토콜)로 보낸다. 열 정의가 오면 `Rows`, OK 패킷이면 `Command { rows_affected, outcome: Done }`이다. 행은 `next_chunk`가 당길 때만 소켓에서 읽고, 묶음 한도는 PostgreSQL과 같다(바이트는 선 위로 온 값의 길이, NULL은 0).
   - 다 받지 않은 결과를 버리면 다음 명령 전에 남은 행을 받아서 버린다(PostgreSQL과 같다). 버리는 결과의 서버 에러는 그 결과를 끝낼 뿐이다.
-  - 프로시저(`CALL`)는 열 있는 첫 결과를 돌려주고, 그 결과가 끝날 때 뒤의 결과를 받아서 버린다. 뒤 결과의 서버 에러(중복 키 등)는 알린다. 이미 읽은 행을 먼저 돌려주고 다음 `next_chunk`에서 에러를 돌려준다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
+  - 프로시저(`CALL`)의 열 있는 결과는 모두 돌려준다(#76, 27-8, 위 "Driver trait"의 결과 집합 여럿). 첫 결과의 행을 다 받은 뒤 `next_result`가 다음 결과를 연다. 뒤에서 난 서버 에러(중복 키 등)도 거기서 온다. 열 있는 결과가 없으면 마지막 OK의 행 수다.
   - **`next_chunk`를 어디서 버려도 어긋나지 않는다**(최종 검토). 세션은 다른 명령을 기다리며 읽기를 버린다(위 "Driver trait"). 패킷 읽기·쓰기는 멈춘 자리를 `Packets` 안에 두고 다음 호출이 잇는다(`packet.rs`). 서버가 아직 보낼 것(`Leftover`: 답 하나, 열 정의 N개, 행, 어긋남)은 패킷 하나를 읽을 때마다 바꿔, 다음 명령이 남은 것을 정확히 받아서 버린다. 응답이 프로토콜과 맞지 않으면 연결을 더 쓰지 않는다(`ConnectionLost`).
   - **믿지 않는 길이**: 결과의 열 수는 65,535까지, 이어 붙인 패킷은 1 GiB(서버 `max_allowed_packet` 최댓값)까지 받는다. 묶음 버퍼를 미리 잡는 크기도 값 13만 개 정도로 막는다. 엉뚱한 길이를 보내는 서버가 앱을 멈추거나 메모리를 다 쓰게 하지 않으려는 것이다.
+  - **버퍼를 쥐지 않는다**(#75, 27-15): 읽기 버퍼는 패킷 하나를 읽기 시작할 때 1 MiB(`KEEP_CAPACITY`, 쓰기 버퍼와 같은 한도)보다 크면 그만큼으로 줄인다. 큰 값 하나를 받은 뒤 연결이 그 크기를 계속 쥐지 않는다. 1 MiB보다 큰 패킷이 이어지면 패킷마다 다시 늘린다. 그런 행은 드물고, 다시 늘리는 비용은 그 패킷을 받는 데 비해 작다.
+  - **앞 결과를 버리는 동안의 취소**(#75, 27-12): `execute`는 앞 결과를 버린 뒤 취소 표시를 보고, 있으면 새 문장을 쓰지 않고 `Cancelled`다(위 "Driver trait").
   - 서버는 행을 만들면서 보내므로 첫 행이 PostgreSQL보다 일찍 온다. 로컬 컨테이너에서 정수 열 하나 10만 행을 받는 시간은 MySQL 9.7 10.8 ms, MariaDB 12.3 14.6 ms(release)다.
 - **에러 대응**
 
@@ -944,7 +1379,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   | 취소 표시가 있고 1317(`ER_QUERY_INTERRUPTED`) | `QueryError::Cancelled`. 표시가 없으면(`max_execution_time`의 3024 등) `Server` |
   | 값 해석 실패 | `QueryError::Decode { column, source }`. 그 뒤 행은 다음 명령 전에 버린다 |
 
-- **취소**(`cancel.rs`): 연결할 때 서버 인사의 연결 번호를 기억한다. `cancel`은 같은 설정(TLS 포함)으로 새 연결을 맺어 `KILL QUERY {번호}`를 보내고 OK를 받으면 닫고 돌아온다. 서버가 KILL을 처리한 뒤 OK를 보내므로 "서버가 처리한 뒤에 돌아온다"는 약속(위 "Driver trait")을 지킨다. KILL이 서버 에러(대상 연결이 이미 없음 등)면 멈출 것이 없으므로 성공으로 본다.
+- **취소**(`cancel.rs`): 연결할 때 서버 인사의 연결 번호를 기억한다. `cancel`은 같은 설정(TLS 포함, DB는 비움)으로 새 연결을 맺어 `KILL QUERY {번호}`를 보내고 OK를 받으면 `COM_QUIT`을 쓰고 닫고 돌아온다. `KILL`에는 DB가 필요 없어, 프로필의 DB를 지웠거나 그 권한을 잃어도 취소가 된다(#75, 27-11). 서버가 KILL을 처리한 뒤 OK를 보내므로 "서버가 처리한 뒤에 돌아온다"는 약속(위 "Driver trait")을 지킨다. KILL이 서버 에러(대상 연결이 이미 없음 등)면 멈출 것이 없으므로 성공으로 본다.
   - **`KILL QUERY`는 그 문장만 멈춘다**(#54, `open_result_cancel`). 트랜잭션 안에서 읽기 결과를 취소해도 트랜잭션과 앞의 변경은 남고 COMMIT하면 커밋된다. 받기를 멈춘 큰 결과도 취소한 뒤 이어 읽으면 남은 행을 다 받기 전에 취소로 끝난다. MariaDB 서버의 `DELETE … RETURNING`은 지우면서 행을 보내, 받는 도중에 취소하면 트랜잭션 밖이어도 그 문장이 되돌려진다.
   - **시간 제한은 전체 4초다**(`CANCEL_TIMEOUT`). 세션의 `CancelGate`가 나가 있는 취소를 최대 5초 기다리므로, 그 안에 끝나지 않은 KILL은 버리고 `CancelError::Unreachable`로 돌아온다. 늦게 닿은 KILL이 다음 문장을 멈추지 않는 것을 두 서버에서 20회씩 확인했다.
   - 로컬 컨테이너의 취소 왕복(새 연결 + KILL, 20회 중앙값): MySQL 9.7 평문 2.7 ms·TLS 4.5 ms, MariaDB 12.3 평문 2.7 ms·TLS 7.2 ms. 원격 서버에서는 연결을 맺는 왕복만큼 는다.
@@ -952,10 +1387,12 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **한계**: 연결 수 한도(`max_connections`)에 닿으면 취소 연결을 맺지 못한다. 프록시(ProxySQL, MaxScale, RDS Proxy 등)를 거치면 연결 번호가 서버의 번호와 달라 취소가 닿지 않을 수 있다. 창을 닫을 때 app은 취소를 최대 1초, 앱 종료 훅은 약 200 ms 기다리므로, 그 안에 KILL이 닿지 않으면 실행 중이던 쓰기는 서버에서 끝까지 실행되어 커밋될 수 있다.
   - **MySQL의 `SELECT SLEEP(n)`**: KILL을 받으면 에러 없이 `1`을 돌려준다(MariaDB는 1317). 그래서 화면은 결과가 먼저 끝난 것으로 보고 "다 받음"을 보인다. 행마다 `SLEEP`을 부르는 쿼리나 실제 오래 걸리는 쿼리는 취소됨이다.
 - **카탈로그**(`catalog.rs`): 모두 `information_schema`를 읽는다. 이름은 `CONVERT(X'…' USING utf8mb4) COLLATE utf8mb4_bin`으로 넣는다(`sql_mode`와 상관없고 대소문자만 다른 이름을 가른다).
+  - 표 둘을 이을 때(함수와 매개변수, 제약과 그 열) 스키마·테이블 열끼리 잇지 않고 둘 다 이 리터럴과 비교한다. MariaDB의 `information_schema` 열은 대소문자를 무시하는 정렬이라, 열끼리 이으면 대소문자만 다른 DB나 테이블의 것이 섞였다(#68 최종 검토). 외래 키의 열은 제약의 열(`KEY_COLUMN_USAGE`)에서 대상 테이블이 있는 줄만 잇는다(그 표에는 제약 종류가 없다). 기본 키·고유 제약의 열은 같은 이름의 인덱스(`STATISTICS`, 순서는 `SEQ_IN_INDEX`)에서 읽는다(#70). MySQL 서버는 `KEY_COLUMN_USAGE`에 함수 키 부분을 넣지 않아 열이 모자랐다. 함수 키 부분은 식 글자(`EXPRESSION`, MySQL만)를 열 이름 자리에 둔다. 외래 키와 그 고유 인덱스, MySQL의 검사 제약과 인덱스는 이름이 같을 수 있다.
   - `schemas`: DB 목록에서 시스템 DB(`mysql`, `information_schema`, `performance_schema`, `sys`)를 뺀 이름순. `relations`: 테이블(`BASE TABLE`, MariaDB `SYSTEM VERSIONED`)과 뷰(`VIEW`, `SYSTEM VIEW`), MariaDB `SEQUENCE`는 넣지 않는다. `columns`: 정의 순서, 타입은 `COLUMN_TYPE`, 키는 `COLUMN_KEY = 'PRI'`. `search_path`: `DATABASE()`가 있으면 그 하나, 없으면 빈 목록.
   - **권한 있는 객체만 보인다.** MySQL에는 PostgreSQL 시스템 카탈로그처럼 권한과 상관없이 읽을 곳이 없다.
   - MariaDB의 열 타입은 표시 폭을 붙인다(`int(10) unsigned`). 서버 문자열을 그대로 보인다.
   - 1만 테이블 DB의 관계 목록(5회 중앙값): MySQL 9.7 20.8 ms, MariaDB 12.3 63.9 ms. MariaDB의 첫 조회는 테이블 정의 캐시가 비어 944 ms였다. 조회는 트리 전용 연결에서 하므로 에디터는 막히지 않는다.
+- **결과 열의 출처**(#70): 열 정의의 `schema`·`org_table`·`org_name`이 모두 있고 UTF-8이면 `ColumnOrigin::Named`로 둔다. 식 열은 셋이 비어 온다. 뷰 열은 뷰 이름을 준다.
 
 ## MySQL 드라이버의 타입 대응
 
@@ -971,8 +1408,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 | `BINARY`, `VARBINARY`, `BLOB` 계열(문자셋 `binary`), `BIT` | `Bytes` | `Bytes` | |
 | `JSON`(MySQL) | `Json` | `Json` | MariaDB의 `JSON`은 `LONGTEXT`라 `Text`다 |
 | `DATE` | `Date` | `Date` | `0000-00-00`처럼 0이 든 날짜는 서버 문자열로 `Other` |
-| `DATETIME`, `TIMESTAMP` | `Timestamp` | `Timestamp` | `TIMESTAMP`는 세션 `time_zone`으로 바꾼 값이고 오프셋 없이 보인다 |
-| `TIME` | `Time`, 0~24시간 밖이면 `Other` | `Time` | MySQL `TIME`은 `-838:59:59`~`838:59:59`다 |
+| `DATETIME`, `TIMESTAMP` | `Timestamp` | `Timestamp` | `TIMESTAMP`는 세션 `time_zone`으로 바꾼 값이고 오프셋 없이 보인다. 시각 계산이 `i64`를 넘는 값은 서버 글의 `Other`다(#75) |
+| `TIME` | `Time`, 0~24시간 밖이면 `Other` | `Time` | MySQL `TIME`은 `-838:59:59`~`838:59:59`다. 시각 계산이 `i64`를 넘는 값(서버가 보낼 수 없는 값)도 서버 글의 `Other`다(#75) |
 | `GEOMETRY` 계열, `VECTOR` 등 | `Other` | `Other` | `(geometry)`처럼 타입 이름 |
 
 - 열의 DB 타입 이름은 `information_schema.COLUMNS.DATA_TYPE`과 같은 소문자 이름에 `unsigned`를 붙인다(`int unsigned`, `varchar`).
@@ -989,7 +1426,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - **스택은 8 MiB다.** SQLite는 `LIKE`·`GLOB` 패턴의 `%`·`*`마다 재귀해, 허용하는 가장 긴 패턴(50,000바이트)에서 Rust 스레드 기본값(2 MiB)을 넘기고 앱 전체가 죽는다(재현함, 4 MiB에서는 넘치지 않는다). 쓰지 않은 스택은 메모리를 쓰지 않는다.
 - **열기**(`open.rs`)
   - 절대 경로로 바꿔 열어 `:memory:`와 `file:…`도 파일 이름으로 읽는다. 메모리 DB는 연결마다 따로라 에디터와 트리가 다른 DB를 보게 된다.
-  - 없는 파일은 만들지 않고 거절한다(작업지시자 결정). 오타로 빈 DB가 생기지 않게 하려는 것이다. 앱에서 새 DB 파일을 만들 수는 없다.
+  - 없는 파일은 만들지 않고 거절한다(작업지시자 결정). 오타로 빈 DB가 생기지 않게 하려는 것이다. 새 DB 파일은 연결 대화상자의 `새 파일…`로만 만든다(#85, 아래 "새 파일").
+- **새 파일**(`create.rs`, #85): `create_new`로 빈 파일을 만든다. 이미 있으면 OS가 거절해(확인과 만들기 사이에 다른 프로그램이 만든 파일도) `Exists`다. 엔진으로 열어 `PRAGMA user_version = 0`을 써서 첫 페이지(DB 머리)를 쓴다. 0바이트 파일은 다른 도구가 DB로 알아보지 못한다. 머리를 쓰지 못하면 방금 만든 파일을 지운다. 연결처럼 따로 OS 스레드(`dadb-sqlite-create`)에서 하고, 연결과 같은 10초에 포기한다.
   - 연결할 때 `PRAGMA schema_version`으로 파일을 실제로 읽는다. SQLite는 열기만 해서는 파일을 읽지 않아 DB가 아닌 파일도 열린다.
   - 열지 못한 에러는 `ConnectError::Rejected`다. `Unreachable`은 화면이 "서버에 연결하지 못했습니다"를 붙인다.
   - **외래 키를 켠다.** SQLite 기본값은 꺼짐이고 sqlite3 CLI도 같다. 끈 채 부모 행을 지우면 고아 행이 조용히 생겨서 PostgreSQL·MySQL과 같게 했다. `PRAGMA foreign_keys = OFF`로 끌 수 있다.
@@ -997,6 +1435,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 - **실행**: 준비한 문장을 첫 행까지(열이 없으면 끝까지) 실행한 뒤 답한다. 둘째 문장이 든 SQL은 첫 문장도 실행하지 않고 거절한다. NUL 글자가 든 SQL도 거절한다(SQLite는 NUL 뒤를 조용히 버려 `WHERE`가 사라질 수 있다). 매개변수가 든 SQL은 `ParametersUnsupported`다. 행 수는 그 문장이 바꾼 행이고(트리거가 바꾼 행은 빼고), DDL은 0이다.
 - **미리 읽기**(`ahead.rs`): SQLite 기본 저널 모드에서는 읽는 중인 문장이 공유 잠금을 쥐어 **다른 프로그램의 쓰기가 `database is locked`로 실패한다**(WAL 모드는 막지 않는다). 세션은 다 받지 않은 결과를 최대 5분 열어 두므로, 드라이버가 화면의 요청과 상관없이 이어 읽어 쌓아 둔다. 쌓은 값이 쓰는 메모리가 16 MiB(`READ_AHEAD_BYTES`)에 닿으면 멈추고, 끝까지 읽으면 문장을 닫아 잠금을 놓는다. 값 하나에 24바이트, 짧은 글자는 따로 32바이트가 든다. 숫자 둘과 짧은 글자 하나인 세 열이면 약 16만 행, 숫자 셋과 짧은 글자 셋인 여섯 열이면 약 7만 행까지 다 읽는다. 할당자로 잰 값도 작은 값 다섯 모양에서 모두 16 MiB다(최종 검토).
   - 16 MiB를 넘는 결과는 닫을 때까지(최대 5분, 그 뒤 세션이 남은 행을 받아서 버리는 동안까지) 잠금을 쥔다. 취소 버튼을 누르면 바로 놓는다.
+  - 끝까지 읽은 뒤의 묶음은 `fully_read()`다(#75, 28-8). 세션은 그 결과를 5분이 지나도 닫지 않는다(잠금도 서버 쪽 일도 없다).
   - 읽다가 난 에러는 묶음을 채우지 못했으면 그 행을 버리고 바로 돌려준다(다른 드라이버와 같다). 채운 묶음은 먼저 돌려준다. 행을 먼저 주면 화면은 다음 묶음을 요청할 때까지 실패를 모르고, 커밋하지 못한 `RETURNING` 쓰기가 성공으로 보인다(최종 검토).
   - 취소하면 쌓아 둔 행을 버리고 바로 `Cancelled`다. 읽다 만 문장은 닫기 전에 중단 에러로 끝낸다. 그냥 닫으면 SQLite가 성공으로 보고 `RETURNING` 쓰기를 커밋해, 화면은 "취소됨"인데 변경이 남는다(최종 검토). **끝까지 미리 읽은 `RETURNING` 쓰기는 이미 커밋된 뒤라** 취소해도 남는다. 화면은 그때도 "취소됨"이다.
   - 취소하지 않고 다 받지 않은 결과를 버리면 문장을 바로 닫는다. 남은 행을 받아서 버리지 않는다. `INSERT … RETURNING`은 첫 행을 내기 전에 변경을 마치므로 버려도 커밋된다.
@@ -1017,6 +1456,7 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   | 연결 스레드가 끝남 | `QueryError::ConnectionLost` |
 
 - **카탈로그**(`catalog.rs`): 스키마는 붙인 DB에서 `temp`를 뺀 것이다. 트리 연결은 `ATTACH`하지 않으므로 늘 `main` 하나이고, 에디터 연결에서 `ATTACH`한 DB는 트리에 보이지 않는다. 관계는 테이블·가상 테이블(`Table`)과 뷰이고 `sqlite_` 내부 테이블과 그림자 테이블은 뺀다. 열은 숨은 열을 빼고 생성 열을 넣는다. `INTEGER PRIMARY KEY`는 NOT NULL로 보고, 그 밖의 기본 키 열은 SQLite가 NULL을 받으므로 선언대로다. 1만 테이블의 관계 목록은 31 ms다(release, 연결 뒤 첫 조회).
+- **결과 열의 출처**(#70): `sqlite3_column_database_name`·`_table_name`·`_origin_name`으로 채운다. 이 함수는 `SQLITE_ENABLE_COLUMN_METADATA`로 빌드해야 있는데, rusqlite가 함께 빌드하는 SQLite(`libsqlite3-sys`의 `bundled`)는 늘 켠다. rowid 별칭 열과 `rowid`도 출처가 있다. 임시 테이블은 `temp`, 붙인 DB는 그 이름이다.
 - **테스트**는 임시 폴더의 파일로 하고 Docker가 필요 없다. 10만 행을 받는 시간은 정수 열 하나 17 ms, 여섯 열 56 ms다(release).
 
 ## SQLite 드라이버의 타입 대응
@@ -1033,3 +1473,92 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 
 - **`ColumnKind`**: 선언 타입이 정수·실수·글자·BLOB 친화도면 그것, 아니면(`DECIMAL`, `DATE`, 계산식) 첫 행의 값, 그것도 없으면 `Text`다. 열 너비와 정렬(맞춤)에만 쓰므로 다른 타입의 값이 섞여도 된다.
 - **DB 타입 이름**: 선언 타입 그대로, 없으면 첫 행 값의 타입 이름(`integer`, `real`, `text`, `blob`), 그것도 없으면 빈 글자다.
+
+## SQL Server 드라이버의 연결과 실행
+
+#76에서 정했다. 정한 이유와 검토한 안은 [Task #76 수행계획서](../plans/task_76.md) 3~4절에 있다. `dadb-driver-sqlserver`(`Driver::id` `sqlserver`)가 SQL Server 2017·2019·2022·2025에 연결한다. 트리와 DDL은 아래 "SQL Server 드라이버의 카탈로그와 DDL"에, 셀 편집과 자동완성은 위의 각 절에 있다.
+
+- **통신은 드라이버가 직접 한다.** TDS 7.4를 tokio로 쓴다. 있는 크레이트(`tiberius-ng`, `tiberius`, `mssql-tds`)로는 배치 실행, 행 수, 트랜잭션 상태, 결과 여럿, SSH 터널, 인증서 실패의 갈래 가운데 하나 이상을 지킬 수 없다(수행계획서 3.1절). 새 외부 의존성은 없다.
+- **연결 순서**: TCP나 SSH 터널(`dial`) → PRELOGIN → TLS(PRELOGIN 패킷 안에서 맺는다) → 로그인 → 읽기 전용 확인 → 커밋 방식. 전체 10초다. 서버에는 앱 이름(`DA-DB`, 트리는 `DA-DB tree`)만 알리고 PC 이름은 보내지 않는다.
+  - SQL 로그인만 받는다. Windows 통합 인증, 명명된 인스턴스(`호스트\이름`, SQL Browser), TDS 8.0(`Encrypt=Strict`), 다른 서버로의 안내(`ROUTING`)는 지원하지 않는다. 명명된 인스턴스는 그 인스턴스의 포트를 적으면 된다.
+- **TLS**: 모드에서 만든 `rustls` 설정은 다른 드라이버와 같다(`dadb-driver-net`).
+
+  | `TlsMode` | 뜻 |
+  |---|---|
+  | `Disable` | **로그인 패킷만** 암호화하고 그 뒤는 평문이다. TDS의 비밀번호는 되돌릴 수 있는 뒤섞기라 평문이나 다름없어서다(Microsoft 클라이언트도 그렇게 한다). 서버가 암호화를 강제하면 전부 암호화하고 `Transport::Tls`다 |
+  | `Prefer` | 전부 암호화. 서버가 TLS를 모르면 평문 |
+  | `Require`, `VerifyCa`, `VerifyFull` | 전부 암호화. 서버가 TLS를 모르면 실패 |
+
+- **실행**: core가 나눈 문장 하나가 배치 하나다(SQL 배치 메시지. `sp_executesql`로 감싸지 않아 `#임시`·`USE`·`SET`이 세션에 남는다). 행은 `next_chunk`가 당길 때만 소켓에서 읽는다.
+  - 배치 안에서는 서버의 규칙을 따른다. `XACT_ABORT`가 꺼져 있으면 에러 뒤의 문장도 실행된다. 그래서 에러를 모아 두고 응답을 끝까지 읽은 뒤 돌려준다.
+  - 영향받은 행 수는 배치의 문장들이 알린 수의 합이다. 조회가 센 행은 뺀다(`DECLARE @a int = 1`도 서버는 조회 1행으로 센다). 프로시저 안의 수는 배치의 문장이 하나도 알리지 않았을 때만 쓴다.
+  - 에러 메시지 없이 실패 표시만 오는 문장이 있다(트랜잭션 안의 `SHUTDOWN`). 마지막 알림을 에러로 보인다.
+  - 서버가 쓰는 숨긴 열(`FETCH`의 `ROWSTAT`)은 `COLINFO` 토큰이 알린다. 열과 값에서 뺀다.
+  - **어디서 버려도 어긋나지 않는다.** 패킷, 토큰, 행을 읽다 멈춘 자리를 연결이 들고 있어 다음 호출이 잇는다(MySQL 드라이버와 같은 약속). 가짜 서버로 응답의 모든 바이트에서 멈춰 보는 단위 테스트가 있다. 프로토콜과 맞지 않는 응답이면 연결을 더 쓰지 않는다.
+  - `FOR JSON`·`FOR XML`의 긴 결과는 서버가 여러 행으로 나눠 보낸다. 나뉜 그대로 보인다.
+  - **한계**: `EXEC ('여러 줄')` 안의 에러는 서버가 그 글자열 안의 줄 번호만 알린다. 에디터 커서는 바깥 SQL의 같은 줄로 간다.
+- **취소**(`cancel.rs`): 같은 연결로 Attention 패킷을 보낸다. 연결을 따로 맺지 않으므로 비밀번호를 들고 있지 않고, 연결 수 한도와 상관없다. 소켓의 쓰기 쪽을 연결과 취소 핸들이 잠금 하나로 나눠 쓰고, 그 안에 "응답을 기다리는 요청이 있는지"와 "Attention을 보냈는지"를 함께 둔다. 보냈으면 확인(`DONE_ATTN`)을 읽은 뒤에만 다음 문장을 보내, 늦은 취소가 다음 문장을 멈추는 일이 없다.
+  - **문장을 보낸 지 0.1초가 지나기 전에는 보내지 않는다**(`SETTLE`). SQL Server 2025는 문장과 거의 동시에(약 0.3 ms 안) 닿은 취소를 문장이 끝난 뒤에야 본다. 사람이 누르는 취소는 대개 이보다 늦어 기다리지 않는다.
+  - 취소를 눌렀는데 그 문장이 에러로 끝나면 취소로 보인다. 서버가 둘을 구별할 표시를 보내지 않는다.
+  - 값 하나가 수백 MB면 서버가 그 값을 다 보낸 뒤에야 멈출 수 있다.
+  - 트랜잭션 안에서 취소해도 그 문장만 멈추고 트랜잭션이 남는다(`read_cancel_keeps_transaction` 참). 사용자가 `XACT_ABORT`를 켰으면 서버가 롤백한다.
+- **트랜잭션 상태**: 서버가 트랜잭션의 시작·커밋·롤백을 `ENVCHANGE`로 알린다. 그 번호를 요청마다 붙인다. 수동 커밋은 `SET IMPLICIT_TRANSACTIONS ON`이고, 연결할 때 늘 켜거나 꺼서 서버 기본값(`user options`)을 덮는다. 읽기 전용 연결의 머리글 트랜잭션은 상태 칸에 넣지 않는다.
+  - `BEGIN TRAN`은 겹쳐 쓸 수 있고 `COMMIT`은 안쪽 하나만 닫는다. 수동 커밋에서는 `BEGIN TRAN` 하나만 써도 겹친다. 커밋 문장 뒤에도 트랜잭션이 열려 있으면 `CommandOutcome::CommitLeftOpen`으로 알린다. 여러 문장 실행은 멈추지 않는다(다음 `COMMIT`이 바깥을 닫는 스크립트가 보통이다).
+- **에러 대응**
+
+  | SQL Server | core |
+  |---|---|
+  | 닿지 못함, 시간 초과, SQL Server가 아닌 서버 | `ConnectError::Unreachable` |
+  | 로그인할 때의 에러(비밀번호 18456, 없는 DB 4060 등) | `ConnectError::Rejected` |
+  | 실행 중 에러(심각도 11 이상) | `QueryError::Server`. `native_code`에 번호, 위치는 줄 번호에서 만든다. 프로시저 안의 에러면 프로시저 이름과 줄을 자세한 설명에 적는다 |
+  | 연결이 끊김(`KILL`, 서버 종료) | `QueryError::ConnectionLost` |
+  | 취소를 보낸 뒤 실패로 끝남 | `QueryError::Cancelled` |
+
+## SQL Server 드라이버의 타입 대응
+
+값은 바이너리로 온다(`decode.rs`, I/O 없는 순수 함수). 타입마다 경계값을 세 버전(2017·2022·2025)의 서버 글자와 견주어 확인한다(`tests/types.rs`).
+
+| SQL Server 타입 | `Value` | 비고 |
+|---|---|---|
+| `bit` | `Bool` | |
+| `tinyint`~`bigint` | `Int` | |
+| `decimal`, `numeric`, `money`, `smallmoney` | `Decimal` | |
+| `real`, `float` | `Float` | |
+| `char`, `varchar`, `text` | `Text` | 열의 정렬 규칙이 정한 코드 페이지로 푼다(`collation.rs`, `encoding_rs`) |
+| `nchar`, `nvarchar`, `ntext`, `xml` | `Text` | UTF-16 |
+| `binary`, `varbinary`, `image`, `rowversion` | `Bytes` | `rowversion`의 타입 이름은 `binary`로 온다 |
+| `uniqueidentifier` | `Uuid` | |
+| `date`, `time`, `datetime`, `smalldatetime`, `datetime2` | `Date`, `Time`, `Timestamp` | 일곱째 자리까지. `datetime`은 1/300초 눈금을 서버처럼 밀리초로 반올림한다 |
+| `datetimeoffset` | `TimestampTz` | 값에 든 오프셋으로 보인다 |
+| `sql_variant` | 안의 타입대로 | |
+| `geometry`, `geography`, `hierarchyid`, CLR 타입 | `Bytes` | 글로 보려면 `.ToString()`을 쓴다 |
+
+- UTF-8 정렬의 `varchar`, `json`(2025), `vector`(2025)는 머리글의 타입이 `nvarchar`로 보인다. 클라이언트가 안다고 알려야 제 타입으로 온다. 알리지 않으면 서버가 `nvarchar`로 바꿔 보내며 값은 그대로다.
+- **정렬 규칙**: 2022의 정렬 규칙 5,508개를 언어와 코드 페이지로 묶은 226개에서 글자 약 3천 자를 서버가 스스로 바꾼 글자와 견주었다. 다른 것은 두 글자(코드 페이지 874와 950에 하나씩, 쓰이지 않는 바이트와 글상자 문자)뿐이다.
+
+## SQL Server 드라이버의 카탈로그와 DDL
+
+#77에서 정했다. 정한 이유와 검토한 안은 [Task #77 수행계획서](../plans/task_77.md) 3절에 있다. 2017·2019·2022·2025에서 확인한다.
+
+- **트리 조회**(`catalog.rs`): `sys` 카탈로그 뷰를 읽는다. 볼 수 있는 객체만 나오고 특별한 권한이 필요 없다. 새 버전에만 있는 칸은 옛 버전에서 빈 값으로 읽게 해 조회를 하나로 둔다. 이름은 DB의 정렬 규칙으로 견준다.
+  - 트리 연결은 `READ UNCOMMITTED`와 `LOCK_TIMEOUT 10000`으로 둔다. 다른 세션이 `CREATE TABLE`을 하고 커밋하지 않으면 기본 격리 수준에서는 그 DB의 객체 목록이 멈춘다. 대가로 나중에 롤백될 테이블이 잠깐 보일 수 있다. 이름을 번호로 바꾸는 `OBJECT_ID()`는 이 설정과 상관없이 잠금을 기다려 트리에서는 쓰지 않는다(편집할 테이블을 가릴 때만 쓴다).
+  - 사용자가 만든 타입(`CREATE TYPE`)은 그 타입의 권한이 있어야 보인다. 테이블을 읽고 쓰기만 하는 로그인에게는 바탕 타입(`varchar(10)`)으로, 바탕이 없는 테이블·CLR 타입은 `(볼 권한이 없는 타입)`으로 보인다.
+  - DB의 정렬이 서버와 달라도 된다(한글 윈도에서 만든 `Korean_Wansung_CI_AS` DB 등). 정렬 이름끼리 견줄 때는 한쪽 정렬을 정해 준다.
+  - 기본값 제약은 `제약` 묶음에 넣지 않는다. 열마다 하나씩 생긴다.
+  - 이름 범위(`name_scope`): 함수·프로시저·시퀀스·트리거는 스키마, 인덱스와 제약은 관계다.
+  - 테이블 1만 개에서 목록 36 ms, 열 29 ms다(중앙값, 로컬 컨테이너).
+- **DDL**(`ddl.rs`, 글을 잇는 순수 함수는 `script.rs`): 서버에 `SHOW CREATE TABLE` 같은 것이 없다.
+
+  | 대상 | 얻는 곳 |
+  |---|---|
+  | 테이블, 인덱스, 제약, 시퀀스 | 카탈로그로 짓는다. 열의 성질(`IDENTITY`, 계산 열, `SPARSE`, 가림, 정렬 규칙), 제약·인덱스의 설정, 열 저장 인덱스, 압축, 꺼 둔 제약·인덱스·트리거, 주석(`MS_Description`)까지 |
+  | 뷰, 함수, 프로시저, 트리거 | 서버가 저장한 글(`sys.sql_modules`). 만들 때 `QUOTED_IDENTIFIER`나 `ANSI_NULLS`가 꺼져 있었으면 그 설정을 앞뒤에 붙인다 |
+
+  - 문장은 `GO` 줄로 나눈다. 뒤에 `;`를 붙이면 줄 주석으로 끝나는 글에서 주석 안으로 들어간다.
+  - **글로 다 옮기지 못하면 알린다.** 시스템 버전 관리, 파티션 구성표, 메모리 최적화, 변경 추적, `LOCK_ESCALATION`, `ANSI_PADDING`을 끄고 만든 열, XML·공간 인덱스, 암호화된 트리거, 볼 권한이 없는 식과 타입 등이 있으면 `-- 이 글에 없는 것: …`을 넣는다. 암호화해 만든 객체는 `DdlGap::Encrypted`다. 권한(`GRANT`), 통계, 전체 텍스트 인덱스, 다른 확장 속성, 번호를 붙인 프로시저(`p;2`)의 둘째부터는 넣지도 알리지도 않는다.
+  - 글자 리터럴은 `\` 바로 뒤의 줄바꿈을 두 번 쓴다(`\\⏎⏎`). 서버가 리터럴 안의 `\`와 줄바꿈 한 쌍을 지운다.
+  - 이름을 바꾼 객체(`sp_rename`, 스키마 옮기기)는 서버가 옛 이름의 글을 그대로 준다. core `rename_module`이 머리의 이름(트리거는 걸린 테이블도)을 지금 이름으로 고친다. 본문이 쓰는 옛 이름은 고치지 않는다.
+  - **되돌려 확인**(`tests/ddl.rs`): 객체를 만들고 DDL을 읽은 뒤, 지우고 그 글을 에디터가 나누는 대로 실행해 카탈로그 뷰 14개의 모든 칸을 앞뒤로 견준다. 드라이버가 읽지 않는 칸도 보므로 모르는 속성이 빠져도 드러난다.
+- **관계 정보**: 행 수와 크기는 `sys.partitions`·`sys.allocation_units`에서 읽는다(특별한 권한이 필요 없다). 저장 방식은 `CLUSTERED`·`HEAP`·`CLUSTERED COLUMNSTORE`다.
+- **남은 한계**: 에디터가 `EXECUTE AS USER`로 사용자를 바꾸면 트리 연결은 그 사용자의 기본 스키마와 권한을 모른다.
+- **로그인 표시** `fUseDB`를 켠다. 켜지 않으면 서버가 DB가 바뀐 것을 알리지 않는다. DB와 언어가 바뀌었다는 안내(5701, 5703)는 메시지로 모으지 않는다.

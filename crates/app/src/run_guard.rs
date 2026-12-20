@@ -3,6 +3,8 @@
 //! 판별은 core([`dadb_core::find_risks`] 등)가 하고, 여기서는 연결의 접근 방식과 실행 중인 문장을 함께 보고
 //! 할 일과 화면 문구를 정한다.
 
+use std::ops::Range;
+
 use dadb_core::{
     AccessMode, Risk, RiskKind, SqlDialect, TransactionStatus, find_risks, is_read_only_sql,
     lifts_read_only,
@@ -64,7 +66,7 @@ pub fn check_run(
                 .into_iter()
                 .map(move |risk| RiskLine {
                     text: risk_text(&risk),
-                    preview: statement_preview(&sql[risk.statement.clone()]),
+                    preview: risk_preview(sql, &risk),
                 })
         })
         .collect();
@@ -76,6 +78,21 @@ pub fn check_run(
             risks,
         }
     }
+}
+
+/// 확인할 문장들. SQL Server의 `GO 3`은 같은 문장을 세 번 보내지만(#76) 확인 창에는 한 번만 보인다. 되풀이는 이미
+/// 지난 자리로 돌아가는 범위다.
+pub fn statements_to_check<'a>(source: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+    let mut checked_to = 0;
+    ranges
+        .iter()
+        .filter(|range| {
+            let new = range.end > checked_to;
+            checked_to = checked_to.max(range.end);
+            new
+        })
+        .map(|range| &source[range.clone()])
+        .collect()
 }
 
 /// 실행 중인 문장이 쓰기 문장이면 그 미리 보기. 다시 실행하거나 연결을 바꾸면 그 문장이 취소된다.
@@ -163,6 +180,47 @@ pub struct LosingWork {
     pub running_write: Option<String>,
     /// 롤백될 트랜잭션의 상태. [`TransactionStatus::Idle`]은 넣지 않는다.
     pub transaction: Option<TransactionStatus>,
+    /// 버려질 저장하지 않은 셀 편집 건수(#71). 0이면 없다.
+    pub unsaved_edits: usize,
+}
+
+/// 잃는 것 가운데 가장 무거운 것. 확인 창의 제목과 단추 문구를 정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Losing {
+    /// 트랜잭션이 롤백된다.
+    Rollback,
+    /// 실행 중인 쓰기가 취소된다.
+    Cancel,
+    /// 저장하지 않은 셀 편집만 버린다.
+    Discard,
+}
+
+impl LosingWork {
+    /// `work`에 버려질 셀 편집 `edits`건을 더한다. 둘 다 없으면 `None`.
+    pub fn with_edits(work: Option<Self>, edits: usize) -> Option<Self> {
+        match work {
+            Some(work) => Some(Self {
+                unsaved_edits: work.unsaved_edits + edits,
+                ..work
+            }),
+            None => (edits > 0).then_some(Self {
+                running_write: None,
+                transaction: None,
+                unsaved_edits: edits,
+            }),
+        }
+    }
+
+    /// 잃는 것 가운데 가장 무거운 것.
+    pub fn losing(&self) -> Losing {
+        if self.transaction.is_some() {
+            Losing::Rollback
+        } else if self.running_write.is_some() {
+            Losing::Cancel
+        } else {
+            Losing::Discard
+        }
+    }
 }
 
 /// 연결을 버리면 잃는 작업. 없으면 `None`이다. `running`은 연결에서 돌고 있는 문장들이다: 실행 중인 문장과, 취소하지
@@ -189,6 +247,7 @@ pub fn losing_work<'a>(
     (running_write.is_some() || transaction.is_some()).then_some(LosingWork {
         running_write,
         transaction,
+        unsaved_edits: 0,
     })
 }
 
@@ -211,27 +270,55 @@ pub fn risk_text(risk: &Risk) -> String {
 /// 확인 창에 보일 문장 미리 보기: 앞 3줄, 줄마다 120글자. 넘치면 `…`를 붙이고, 제어 문자는 공백 하나로
 /// 바꾼다.
 pub fn statement_preview(sql: &str) -> String {
-    let mut lines = sql.trim().lines();
-    let mut shown: Vec<String> = lines
-        .by_ref()
-        .take(PREVIEW_LINES)
-        .map(|line| {
-            let clean: String = line
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            if clean.chars().count() > PREVIEW_CHARS {
-                let cut: String = clean.chars().take(PREVIEW_CHARS).collect();
-                format!("{cut}…")
-            } else {
-                clean
-            }
-        })
-        .collect();
-    if lines.next().is_some() {
+    focused_preview(sql.trim(), 0)
+}
+
+/// 위험한 문장의 미리 보기. 위험한 키워드([`Risk::at`])의 줄이 앞 3줄 밖이면 첫 줄, `…`, 그 줄을 보인다. 긴 `WITH`
+/// 뒤의 `DELETE`도 확인 창에 보인다(#75).
+fn risk_preview(sql: &str, risk: &Risk) -> String {
+    let statement = &sql[risk.statement.clone()];
+    let at = risk.at.saturating_sub(risk.statement.start);
+    // 문장 범위는 토큰에서 토큰까지라 앞뒤 공백이 없다.
+    focused_preview(statement, at)
+}
+
+/// `text`의 미리 보기. `at`(바이트 위치)이 있는 줄을 늘 보인다.
+fn focused_preview(text: &str, at: usize) -> String {
+    let focus = text
+        .get(..at)
+        .map_or(0, |before| before.matches('\n').count());
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown: Vec<String> = if focus < PREVIEW_LINES {
+        lines
+            .iter()
+            .take(PREVIEW_LINES)
+            .map(|line| clean_line(line))
+            .collect()
+    } else {
+        vec![
+            clean_line(lines[0]),
+            "…".to_owned(),
+            clean_line(lines[focus]),
+        ]
+    };
+    if lines.len() > focus.max(PREVIEW_LINES - 1) + 1 {
         shown.push("…".to_owned());
     }
     shown.join("\n")
+}
+
+/// 미리 보기 한 줄: 제어 문자는 공백으로, [`PREVIEW_CHARS`]를 넘으면 자르고 `…`.
+fn clean_line(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() > PREVIEW_CHARS {
+        let cut: String = clean.chars().take(PREVIEW_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        clean
+    }
 }
 
 #[cfg(test)]
@@ -241,8 +328,8 @@ mod tests {
     use dadb_core::TransactionStatus;
 
     use super::{
-        CloseHow, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, close_rule,
-        losing_work, risk_text, statement_preview,
+        CloseHow, Losing, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run,
+        close_rule, losing_work, risk_text, statement_preview, statements_to_check,
     };
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -268,6 +355,25 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// `GO 3`은 문장을 세 번 보내지만 확인 창은 한 번만 묻는다.
+    #[test]
+    fn repeated_batches_are_checked_once() {
+        let source = "DELETE a; DELETE b\nGO 3\nDELETE a";
+        let ranges = dadb_core::statements_to_run(source, 0..source.len(), SqlDialect::SqlServer);
+        assert_eq!(ranges.len(), 7);
+        let statements = statements_to_check(source, &ranges);
+        assert_eq!(statements, ["DELETE a", "DELETE b", "DELETE a"]);
+        let RunCheck::Ask { risks, .. } = check_run(
+            &statements,
+            SqlDialect::SqlServer,
+            AccessMode::ReadWrite,
+            None,
+        ) else {
+            panic!("확인을 받아야 한다");
+        };
+        assert_eq!(risks.len(), 3);
     }
 
     /// 트랜잭션 밖이어도 쓰기 결과는 취소하지 않는다. 문장이 끝나야 커밋되고, 취소하면 되돌리는 서버가 있다.
@@ -373,6 +479,7 @@ mod tests {
             Some(LosingWork {
                 running_write: None,
                 transaction: Some(InTransaction),
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -380,6 +487,7 @@ mod tests {
             Some(LosingWork {
                 running_write: None,
                 transaction: Some(Failed),
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -387,6 +495,7 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("UPDATE t SET a = 1".to_owned()),
                 transaction: None,
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
@@ -394,6 +503,7 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("UPDATE t SET a = 1".to_owned()),
                 transaction: Some(InTransaction),
+                unsaved_edits: 0,
             })
         );
         for transaction in [Idle, InTransaction, Failed] {
@@ -448,12 +558,41 @@ mod tests {
             Some(LosingWork {
                 running_write: Some("DELETE FROM t RETURNING id".to_owned()),
                 transaction: None,
+                unsaved_edits: 0,
             })
         );
         assert_eq!(
             losing_work(PG, ReadWrite, ["SELECT 1", "SELECT 2"], Idle),
             None
         );
+    }
+
+    /// 저장하지 않은 셀 편집(#71)을 더한다. 편집만 있으면 버리기, 쓰기나 트랜잭션이 있으면 그것이 먼저다.
+    #[test]
+    fn unsaved_edits_join_losing_work() {
+        use TransactionStatus::InTransaction;
+
+        assert_eq!(LosingWork::with_edits(None, 0), None);
+        let edits = LosingWork::with_edits(None, 3).expect("편집이 있다");
+        assert_eq!(edits.unsaved_edits, 3);
+        assert_eq!(edits.losing(), Losing::Discard);
+
+        let write = LosingWork {
+            running_write: Some("UPDATE t SET a = 1".to_owned()),
+            transaction: None,
+            unsaved_edits: 0,
+        };
+        let both = LosingWork::with_edits(Some(write.clone()), 2).expect("쓰기가 있다");
+        assert_eq!(both.unsaved_edits, 2);
+        assert_eq!(both.losing(), Losing::Cancel);
+        assert_eq!(LosingWork::with_edits(Some(write.clone()), 0), Some(write));
+
+        let open = LosingWork {
+            running_write: Some("UPDATE t SET a = 1".to_owned()),
+            transaction: Some(InTransaction),
+            unsaved_edits: 1,
+        };
+        assert_eq!(open.losing(), Losing::Rollback);
     }
 
     #[test]
@@ -551,11 +690,40 @@ mod tests {
         assert_eq!(risks[0].preview, "DROP TABLE t");
     }
 
+    /// 위험한 키워드가 앞 3줄 밖이면 첫 줄, `…`, 그 줄을 보인다(#75, 20-8).
+    #[test]
+    fn statement_preview_shows_risky_line() {
+        let preview = |sql: &str| {
+            let RunCheck::Ask { risks, .. } = check_run(&[sql], PG, AccessMode::ReadWrite, None)
+            else {
+                panic!("확인을 받아야 한다: {sql}");
+            };
+            risks[0].preview.clone()
+        };
+        let cte = format!(
+            "WITH a AS (\n{}  SELECT 0\n)\nDELETE FROM t",
+            "  SELECT 1 UNION ALL\n".repeat(20)
+        );
+
+        assert_eq!(preview(&cte), "WITH a AS (\n…\nDELETE FROM t");
+        assert_eq!(
+            preview("WITH a AS (\nSELECT 1\n)\nDELETE\nFROM t"),
+            "WITH a AS (\n…\nDELETE\n…",
+            "키워드 줄 뒤가 남으면 …"
+        );
+        assert_eq!(
+            preview("WITH a AS (SELECT 1)\nDELETE\nFROM t\nUSING a"),
+            "WITH a AS (SELECT 1)\nDELETE\nFROM t\n…",
+            "키워드가 앞 3줄 안이면 지금과 같다"
+        );
+    }
+
     #[test]
     fn risk_texts() {
         let risk = |kind, target: Option<&str>| Risk {
             kind,
             statement: 0..0,
+            at: 0,
             target: target.map(str::to_owned),
         };
         let cases = [

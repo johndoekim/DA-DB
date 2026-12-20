@@ -7,6 +7,11 @@
 //!   않는다).
 //! - 실행 주석(`/*!`, `/*!50001`, MariaDB `/*M!100101`): 서버가 안을 실행한다. 그래서 여는 표시와 닫는 `*/`는
 //!   [`TokenKind::ExecutableComment`]로 두고 안은 코드로 나눈다. 그 안의 `DROP`도 판별에 걸린다.
+//! - `DELIMITER 글자`(#76, 27-7): 서버가 모르는 mysql 클라이언트의 명령이다. 문장이 시작할 자리의 줄 처음에서만 보고
+//!   [`TokenKind::Separator`]로 둔다. 그 뒤로는 그 글자가 문장을 끝내고(역시 [`TokenKind::Separator`]) `;`는 보통
+//!   글자다. `DELIMITER ;`로 되돌린다.
+
+use std::ops::Range;
 
 use super::{Lexed, Token, TokenKind, is_word_continue, is_word_start};
 
@@ -16,6 +21,7 @@ pub(super) fn lex_mysql(sql: &str) -> Lexed {
         sql: sql.as_bytes(),
         pos: 0,
         in_executable: false,
+        delimiter: None,
     }
     .run()
 }
@@ -25,6 +31,8 @@ struct MySqlLexer<'a> {
     pos: usize,
     /// 실행 주석 안이다. 그 안의 `*/`가 실행 주석을 닫는다.
     in_executable: bool,
+    /// `DELIMITER`로 바꾼 구분 글자의 자리. `;`이면 `None`이다.
+    delimiter: Option<Range<usize>>,
 }
 
 impl MySqlLexer<'_> {
@@ -33,6 +41,14 @@ impl MySqlLexer<'_> {
         let mut comments = Vec::new();
         while let Some(&byte) = self.sql.get(self.pos) {
             let start = self.pos;
+            if let Some(end) = self.delimiter_end() {
+                self.pos = end;
+                tokens.push(Token {
+                    kind: TokenKind::Separator,
+                    span: start..end,
+                });
+                continue;
+            }
             let kind = match byte {
                 b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
                     self.pos += 1;
@@ -74,16 +90,24 @@ impl MySqlLexer<'_> {
                 b'`' => self.backtick(),
                 b'(' => self.single(TokenKind::LParen),
                 b')' => self.single(TokenKind::RParen),
-                b';' => self.single(TokenKind::Semicolon),
+                b';' if self.delimiter.is_none() => self.single(TokenKind::Semicolon),
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
                 byte if is_word_start(byte) => {
-                    self.pos += 1;
-                    self.skip_while(is_word_continue);
-                    TokenKind::Word
+                    self.skip_until_delimiter(is_word_continue);
+                    let starts_statement = tokens.last().is_none_or(|last: &Token| {
+                        matches!(last.kind, TokenKind::Semicolon | TokenKind::Separator)
+                    });
+                    if starts_statement && self.delimiter_command(start) {
+                        TokenKind::Separator
+                    } else {
+                        TokenKind::Word
+                    }
                 }
                 byte if byte.is_ascii_digit() => {
-                    self.skip_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                    self.skip_until_delimiter(|b| {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+                    });
                     TokenKind::Other
                 }
                 _ => self.single(TokenKind::Other),
@@ -114,6 +138,49 @@ impl MySqlLexer<'_> {
         while self.sql.get(self.pos).is_some_and(|&b| keep(b)) {
             self.pos += 1;
         }
+    }
+
+    /// 첫 글자와, `keep`인 글자들을 지나간다. 클라이언트처럼 단어 안이라도 구분 글자 앞에서 멈춘다(`END$$`).
+    fn skip_until_delimiter(&mut self, keep: impl Fn(u8) -> bool) {
+        self.pos += 1;
+        while self.peek(0).is_some_and(&keep) && self.delimiter_end().is_none() {
+            self.pos += 1;
+        }
+    }
+
+    /// 지금 자리가 `DELIMITER`로 바꾼 구분 글자면 그 끝.
+    fn delimiter_end(&self) -> Option<usize> {
+        let delimiter = &self.sql[self.delimiter.clone()?];
+        self.sql[self.pos..]
+            .starts_with(delimiter)
+            .then_some(self.pos + delimiter.len())
+    }
+
+    /// 방금 읽은 단어(`start..self.pos`)가 줄 처음의 `DELIMITER 글자`면 구분 글자를 바꾸고 줄 끝으로 간다. 구분 글자는 첫
+    /// 공백까지이고, 클라이언트처럼 줄의 나머지는 버린다.
+    fn delimiter_command(&mut self, start: usize) -> bool {
+        let is_blank = |b: &u8| matches!(b, b' ' | b'\t');
+        let is_newline = |b: &u8| matches!(b, b'\n' | b'\r');
+        let line_start = self.sql[..start]
+            .iter()
+            .rposition(&is_newline)
+            .map_or(0, |at| at + 1);
+        if !self.sql[start..self.pos].eq_ignore_ascii_case(b"DELIMITER")
+            || !self.sql[line_start..start].iter().all(&is_blank)
+        {
+            return false;
+        }
+        let rest = &self.sql[self.pos..];
+        let line = &rest[..rest.iter().position(is_newline).unwrap_or(rest.len())];
+        let blanks = line.iter().take_while(|b| is_blank(b)).count();
+        let length = line[blanks..].iter().take_while(|b| !is_blank(b)).count();
+        if blanks == 0 || length == 0 {
+            return false;
+        }
+        let delimiter = self.pos + blanks..self.pos + blanks + length;
+        self.delimiter = (&self.sql[delimiter.clone()] != b";").then_some(delimiter);
+        self.pos += line.len();
+        true
     }
 
     fn skip_line_comment(&mut self) {

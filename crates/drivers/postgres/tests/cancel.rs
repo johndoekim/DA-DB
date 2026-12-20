@@ -10,7 +10,7 @@ use common::{
     CHUNK, all_rows, backend_pid, cancel_during, command, connect, first_chunk, observer,
     start_postgres, wait_until,
 };
-use dadb_core::{Execution, QueryError, TlsMode, Value};
+use dadb_core::{CancelHandle, Connection, Execution, QueryError, TlsMode, Value};
 
 /// 로드맵 합격 기준: 취소하면 1초 안에 서버에서 쿼리가 멈춘다.
 const CANCEL_LIMIT: Duration = Duration::from_secs(1);
@@ -26,6 +26,8 @@ async fn cancel_stops_running_query_and_keeps_connection() {
 
     let mut elapsed = Vec::with_capacity(CANCEL_REPEATS);
     for _ in 0..CANCEL_REPEATS {
+        // 세션처럼 문장마다 앞 취소의 표시를 지운다.
+        cancel.reset();
         let (result, took) = cancel_during(
             first_chunk(&mut *conn, "SELECT pg_sleep(60)"),
             &*cancel,
@@ -39,6 +41,7 @@ async fn cancel_stops_running_query_and_keeps_connection() {
         elapsed.push(took);
     }
 
+    cancel.reset();
     assert_eq!(backend_pid(&mut *conn).await, pid);
     elapsed.sort();
     println!(
@@ -68,6 +71,7 @@ async fn cancel_stops_running_command() {
     assert!(took < CANCEL_LIMIT, "{took:?}");
     // 실행 결과는 연결을 빌리므로 놓아준 뒤에 같은 연결을 쓴다.
     drop(result);
+    cancel.reset();
     assert_eq!(backend_pid(&mut *conn).await, pid);
 }
 
@@ -80,6 +84,8 @@ async fn cancel_on_idle_connection_is_harmless() {
     cancel.cancel().await.unwrap();
     // 늦게 도착한 취소가 다음 쿼리를 멈추는 경합은 이 테스트가 보는 것이 아니다.
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // 세션처럼 다음 문장 전에 취소 표시를 지운다. 표시가 남으면 `execute`는 보내지 않고 `Cancelled`다.
+    cancel.reset();
 
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
@@ -118,6 +124,7 @@ async fn cancel_inside_transaction_aborts_it() {
     )
     .await;
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
+    cancel.reset();
 
     let err = match conn.execute("SELECT 1::int4").await {
         Err(QueryError::Server(err)) => err,
@@ -205,9 +212,10 @@ async fn cancel_flag_is_cleared_only_by_reset() {
     let mut conn = connect(&config).await;
     let cancel = conn.cancel_handle();
 
-    // 쉬고 있는 백엔드에 닿은 취소는 서버가 버린다. 드라이버의 취소 표시만 남는다.
-    cancel.cancel().await.unwrap();
     command(&mut *conn, "SET statement_timeout = '50ms'").await;
+    // 쉬고 있는 백엔드에 닿은 취소는 서버가 버린다. 드라이버의 취소 표시만 남는다. 표시가 있으면 문장을 보내지 않고
+    // 취소로 끝낸다(#75, 27-12).
+    cancel.cancel().await.unwrap();
     let kept = first_chunk(&mut *conn, "SELECT pg_sleep(1)").await;
     cancel.reset();
     let cleared = first_chunk(&mut *conn, "SELECT pg_sleep(1)").await;
@@ -217,6 +225,101 @@ async fn cancel_flag_is_cleared_only_by_reset() {
         panic!("표시를 지운 뒤 시간 초과는 서버 에러여야 한다: {cleared:?}");
     };
     assert_eq!(&*err.sqlstate, "57014");
+}
+
+/// 앞 결과를 놓은 뒤 실행해 취소할 쓰기 둘. `INSERT`는 prepare 왕복 뒤 보내기 직전의 표시 확인으로도 막힌다. 머리글이
+/// 있는 `COPY`는 prepare 없이 곧바로 보내므로 놓은 결과가 끝나기를 기다려야만 막힌다.
+const NEXT_WRITES: [&str; 2] = [
+    "INSERT INTO discard_next VALUES (1)",
+    "COPY (INSERT INTO discard_next VALUES (1) RETURNING id) TO STDOUT WITH (FORMAT csv, HEADER)",
+];
+
+/// 행마다 10 KB를 내며 5 ms씩 쉬는 결과. 취소하지 않으면 500초 걸린다. `extra`는 더할 열이다.
+fn slow_result(extra: &str) -> String {
+    format!(
+        "SELECT g, repeat('x', 10000){extra} FROM generate_series(1, 100000) AS g \
+         WHERE pg_sleep(0.005) IS NOT NULL"
+    )
+}
+
+/// 끝까지 읽지 않고 놓은 결과를 버리는 동안 취소하면, 다음 문장은 보내지 않고 취소로 끝난다(#75, 27-12). 그 취소는
+/// 앞 문장에 닿았다. 고치기 전에는 앞 문장만 멈추고 다음 문장(`INSERT`)이 그대로 실행됐다.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_discarding_does_not_run_next() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let cancel = conn.cancel_handle();
+    command(&mut *conn, "CREATE TABLE discard_next (id int)").await;
+    let one = dadb_core::ChunkLimit {
+        rows: 1,
+        bytes: usize::MAX,
+    };
+
+    for next in NEXT_WRITES {
+        cancel.reset();
+        let Execution::Rows(mut rows) =
+            conn.execute(&slow_result("")).await.expect("실행해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        assert!(rows.next_chunk(one).await.expect("첫 행").is_some());
+        drop(rows);
+
+        write_is_cancelled(&mut *conn, &*cancel, next).await;
+    }
+}
+
+/// 값 해석 실패로 끝난 결과도 서버는 남은 행을 계속 보낸다. 그 결과를 놓고 다음 문장을 실행하다 누른 취소도 다음
+/// 문장을 실행하지 않는다(27-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_decode_error_does_not_run_next() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let cancel = conn.cancel_handle();
+    command(&mut *conn, "CREATE TABLE discard_next (id int)").await;
+    // 행마다 해석 한도(32겹)를 넘는 값을 낸다. 첫 행에서 해석이 실패해도 서버는 계속 보낸다.
+    let deep = format!(", {}1{} AS bad", "ROW(".repeat(33), ")".repeat(33));
+
+    for next in NEXT_WRITES {
+        cancel.reset();
+        let Execution::Rows(mut rows) = conn
+            .execute(&slow_result(&deep))
+            .await
+            .expect("실행해야 한다")
+        else {
+            panic!("열 있는 결과여야 한다");
+        };
+        let first = rows.next_chunk(CHUNK).await;
+        assert!(matches!(first, Err(QueryError::Decode { .. })), "{first:?}");
+        drop(rows);
+
+        write_is_cancelled(&mut *conn, &*cancel, next).await;
+    }
+}
+
+/// 쓰기 `sql`을 실행하고 300 ms 뒤 취소한다. 앞 결과가 서버에서 아직 끝나지 않았으면 취소는 앞 문장에 닿는다. 그래도
+/// 쓰기는 `Cancelled`로 끝나고 실행되지 않아야 한다.
+async fn write_is_cancelled(conn: &mut dyn Connection, cancel: &dyn CancelHandle, sql: &str) {
+    cancel.reset();
+    let (next, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(async { conn.execute(sql).await.map(|_| ()) }, async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel().await.expect("취소가 닿아야 한다");
+        })
+    })
+    .await
+    .expect("앞 결과를 버리기가 취소로 끝나야 한다");
+
+    assert!(
+        matches!(next, Err(QueryError::Cancelled)),
+        "{sql}: {next:?}"
+    );
+    cancel.reset();
+    assert_eq!(
+        all_rows(conn, "SELECT count(*) FROM discard_next").await,
+        [[Value::Int(0)]],
+        "{sql}"
+    );
 }
 
 /// 앱 세션이 다시 실행하는 순서를 드라이버만으로 따라 해, 늦은 취소가 다음 쿼리를 멈추지 않는지 본다.

@@ -9,16 +9,24 @@
 //! | `fake held rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음은 테스트가 `FakeState.release`를 알릴 때까지 기다린다(요청 중인 상태를 시간과 상관없이 만든다) |
 //! | `fake rows N lazy` | `fake rows N`과 같고, 실제 드라이버처럼 한도에서 멈춘 묶음 뒤에는 끝을 아직 모른다(`finished`가 다음 요청에서 `None`을 돌려준 뒤에야 참) |
 //! | `fake broken rows N` | `fake rows N`과 같고, 첫 묶음 뒤의 묶음 요청은 서버 에러(SQLSTATE 22012)로 실패한다(받는 중에 난 에러) |
+//! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `endless`(앞 결과를 그 연결이 취소될 때까지 쉬지 않고 되풀이한다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
+//! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
+//! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
 //! | `fake tricky` | 열 4개(`id`, `memo`, `amount`, `at`) 3행. 감싸야 하는 글자, 한글, NULL, `timestamptz`가 든다 |
+//! | `fake big` | 열 4개(`big_text`, `big_json`, `big_bytes`, `small`) 1행. 값 패널 한도(#66)를 조금 넘는 한 줄 글자, 한도 안의 한 줄 JSON, 한도를 조금 넘는 바이트열, 짧은 글자 |
 //! | `fake error` | 서버 에러(SQLSTATE 42601, 6번째 글자) |
 //! | `fake lost` | 연결 끊김 |
 //! | `fake panic` | `execute`에서 패닉한다(세션 작업이 죽는 경우) |
-//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. 읽기 전용 연결이면 서버 에러 25006 |
+//! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. `FakeState.write_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다(#71). 읽기 전용 연결이면 서버 에러 25006 |
+//! | `fake returned` | 새 행을 다시 읽는 `SELECT`(#104) 흉내. 쓰기 문장처럼 `FakeState.write_results`에서 꺼낸다. 비었으면 영향받은 행 1의 열 없는 결과다 |
+//! | `select … from public.fake_items where …` | MySQL 방언이 새 행을 다시 읽는 `SELECT`(#104). `fake returned`와 같다 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
-//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다 |
+//! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다. `FakeState.fail_commit`을 켜면 커밋은 서버 에러(23503)이고 트랜잭션은 롤백된다(PostgreSQL 지연 제약) |
+//! | `savepoint …`·`release …` | 열 없는 결과. 상태는 그대로다. 트랜잭션 밖이면 서버 에러 25P01, 실패한 트랜잭션이면 25P02 |
+//! | `rollback to …` | 열 없는 결과. 실패한 트랜잭션도 트랜잭션 안으로 돌아온다. 트랜잭션 밖이면 25P01. `FakeState.fail_savepoint_rollback`을 켜면 서버 에러 3B001(저장점 없음) |
 //!
 //! 트랜잭션 안에서 서버 에러나 취소로 끝난 문장은 PostgreSQL 서버처럼 트랜잭션을 실패 상태로 만든다.
 //!
@@ -36,30 +44,37 @@
 //! 연결하고, 모양이 다른 연결 설정은 `UnsupportedTarget`으로 거절한다.
 //!
 //! 메타데이터 조회는 `FakeState.catalog`(기본값 [`FakeCatalog::default`])를 돌려준다. 스키마 `broken`의
-//! 관계 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
+//! 관계·객체 조회는 서버 에러(42501), `gone`은 연결 끊김이다. 조회마다 `FakeState.catalog_delay`만큼 기다리고,
 //! `Duration::MAX`면 그 연결이 취소될 때까지 기다린 뒤 `Cancelled`다. `hold_catalog_calls`를 켜면 조회가
 //! [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다(응답이 오는 때를 시간과 상관없이 정한다).
 //!
 //! 결과 스트림은 기본으로 취소에 멈추지 않는다. `FakeState.stop_streams_on_cancel`을 켜면 열린 뒤 온 취소 요청에
-//! 다음 묶음 요청에서 `Cancelled`로 끝난다.
+//! 다음 묶음 요청에서 `Cancelled`로 끝난다. `fake held rows`가 붙잡은 묶음도 그 취소가 서버에 닿으면 깨어
+//! `Cancelled`로 끝난다(실제 드라이버의 기다리던 요청처럼).
+//!
+//! `fake slow rows`는 시간에 기댄다. 결과를 끝까지 받지 않은 동안을 확인하는 테스트에는 `fake held rows`를 쓴다.
+//! 바쁜 CI에서는 `run_until_parked`가 묶음을 계속 주고받아 몇십 초짜리 결과도 끝까지 받는다(#102).
 //!
 //! 연결은 처음 받은 호출로 역할을 정한다. `execute`면 에디터, 메타데이터 조회면 트리다. 트리 연결의 취소는
 //! `catalog_cancels`에, 그 밖은 `cancels`에 센다. `fake sleep`을 깨우는 신호는 연결마다 따로라서 트리
 //! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다. `hold_cancels`를 켜면 취소 요청은 센 뒤
 //! [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig, Date,
-    Driver, Execution, NetworkDefaults, Nullability, QueryError, RelationInfo, RelationKind,
-    ResultChunk, ResultStream, Route, SchemaInfo, ServerError, SqlDialect, SshFailure, Target,
-    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, Value, begins_implicitly,
+    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
+    CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, NameScope,
+    NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
+    ServerError, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
+    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -73,6 +88,16 @@ pub struct FakeCatalog {
     pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
     /// `search_path` 조회의 결과
     pub search_path: Vec<SchemaInfo>,
+    /// 부모 → 그 아래 객체 묶음(`object_groups`). 없는 부모는 묶음이 없다.
+    pub groups: HashMap<GroupParent, &'static [ObjectGroup]>,
+    /// (스키마, 관계(스키마 묶음이면 `None`), 묶음) → 객체들
+    pub objects: HashMap<(String, Option<String>, ObjectGroup), Vec<ObjectInfo>>,
+    /// DDL 대상의 열쇠([`ddl_key`]) → DDL. 없는 대상은 [`Ddl::Missing`]이다.
+    pub ddl: HashMap<String, Ddl>,
+    /// (스키마, 관계) → 관계 정보. 없는 관계는 `None`이다.
+    pub details: HashMap<(String, String), RelationDetails>,
+    /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
+    pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
 
 impl FakeCatalog {
@@ -90,7 +115,27 @@ impl FakeCatalog {
             search_path: vec![SchemaInfo {
                 name: "public".into(),
             }],
+            groups: HashMap::new(),
+            objects: HashMap::new(),
+            ddl: HashMap::new(),
+            details: HashMap::new(),
+            name_scopes: HashMap::new(),
         }
+    }
+
+    /// `target`의 DDL을 넣는다.
+    pub fn set_ddl(&mut self, target: DdlTarget<'_>, ddl: Ddl) {
+        self.ddl.insert(ddl_key(target), ddl);
+    }
+
+    /// `scope` 안의 `group` 객체들을 넣는다. 묶음 표(`groups`)는 따로 넣는다.
+    pub fn set_objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+        objects: Vec<ObjectInfo>,
+    ) {
+        self.objects.insert(scope_key(scope, group), objects);
     }
 
     /// `schema` 안의 관계들을 넣는다.
@@ -127,11 +172,74 @@ impl FakeCatalog {
                 .collect(),
         );
     }
+
+    /// `public.fake_items`의 열을 넣는다(#71 고칠 대상 판별). `select * from fake_items …`의 열과 같고 `id`가 기본 키다.
+    pub fn add_fake_items(&mut self) {
+        let columns = fake_columns();
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|column| {
+                let (nullability, key) = if &*column.name == "id" {
+                    (Nullability::NotNull, ColumnKey::Primary)
+                } else {
+                    (Nullability::Nullable, ColumnKey::Plain)
+                };
+                (&*column.name, &*column.db_type, nullability, key)
+            })
+            .collect();
+        self.set_columns("public", "fake_items", &columns);
+    }
+}
+
+/// `FakeCatalog.ddl`의 열쇠이자 부른 기록의 글: 관계는 `스키마.이름`, 객체는 `자리:묶음:이름`이고 함수는
+/// `이름(인자)`다.
+fn ddl_key(target: DdlTarget<'_>) -> String {
+    match target {
+        DdlTarget::Relation { schema, name, .. } => format!("{schema}.{name}"),
+        DdlTarget::Object {
+            scope,
+            group,
+            name,
+            arguments,
+        } => {
+            let place = match scope {
+                ObjectScope::Schema(schema) => schema.to_owned(),
+                ObjectScope::Relation { schema, relation } => format!("{schema}.{relation}"),
+            };
+            match arguments {
+                Some(arguments) => format!("{place}:{group:?}:{name}({arguments})"),
+                None => format!("{place}:{group:?}:{name}"),
+            }
+        }
+    }
+}
+
+/// 스키마 이름으로 정한 실패: `broken`은 권한 에러, `gone`은 연결 끊김이다.
+fn failing_schema(schema: &str) -> Option<QueryError> {
+    match schema {
+        "broken" => Some(QueryError::Server(server_error(
+            "42501",
+            "permission denied for schema broken",
+            None,
+        ))),
+        "gone" => Some(QueryError::ConnectionLost("fake catalog lost".into())),
+        _ => None,
+    }
+}
+
+/// `FakeCatalog.objects`의 열쇠.
+fn scope_key(scope: ObjectScope<'_>, group: ObjectGroup) -> (String, Option<String>, ObjectGroup) {
+    match scope {
+        ObjectScope::Schema(schema) => (schema.to_owned(), None, group),
+        ObjectScope::Relation { schema, relation } => {
+            (schema.to_owned(), Some(relation.to_owned()), group)
+        }
+    }
 }
 
 impl Default for FakeCatalog {
     /// 스키마 `audit`(관계 `log` 파티션 테이블), `public`(관계 `active_users` 뷰, `orders`·`users`
-    /// 테이블). `users`의 열은 `id int8` PK, `email text` NOT NULL, `note text`.
+    /// 테이블). `users`의 열은 `id int8` PK, `email text` NOT NULL, `note text`. 객체 묶음은 없다.
     fn default() -> Self {
         let mut catalog = Self::with_schemas(&["audit", "public"]);
         catalog.set_relations("audit", &[("log", RelationKind::PartitionedTable)]);
@@ -156,7 +264,10 @@ impl Default for FakeCatalog {
     }
 }
 
-use crate::fake_result::{fake_chunk, fake_columns};
+use crate::fake_result::{
+    calc_item_columns, fake_chunk, fake_chunk_descending, fake_columns, fake_item_columns,
+    renamed_fake_columns,
+};
 
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
@@ -182,16 +293,29 @@ pub struct FakeState {
     /// 켜면 트랜잭션 안의 문장을 취소했을 때 SQLite 엔진처럼 트랜잭션 전체를 되돌린다(28-1). 끄면 PostgreSQL 서버처럼
     /// 실패한 트랜잭션이 된다.
     pub cancel_rolls_back: AtomicBool,
+    /// 켜면 취소 요청이 서버에 닿지 못하고 바로 `CancelError::Unreachable`로 끝난다(#75, 22-14).
+    pub cancel_fails: AtomicBool,
+    /// 켜면 `fake rows` 꼴 결과가 SQLite 미리 읽기처럼 남은 행을 모두 받아 두었다고 알린다(28-8).
+    pub fully_read_streams: AtomicBool,
     cancel_release: Notify,
     /// 결과 스트림이 읽은 행 수(받아서 버린 행 포함).
     pub read_rows: AtomicUsize,
     /// 켜면 결과 스트림이 열린 뒤 취소 요청이 오면, 다음 묶음 요청에서 실제 드라이버처럼 `Cancelled`로 끝난다.
-    /// 끄면(기본) 취소에 멈추지 않는다.
+    /// `fake held rows`가 붙잡은 묶음은 취소가 서버에 닿을 때 끝난다. 끄면(기본) 취소에 멈추지 않는다.
     pub stop_streams_on_cancel: AtomicBool,
+    /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
+    pub refuse_server_sort: AtomicBool,
+    /// 드라이버의 SQL 방언(#83 고정 탭의 방언). 연결하기 전에 정한다. 정하지 않으면 `PostgreSQL`이다.
+    pub dialect: OnceLock<SqlDialect>,
+    /// 켜면 `fake rows` 결과의 첫 열 이름이 `renamed_id`다(#83 다시 실행해 내보낼 때 테이블이 바뀐 경우).
+    pub rename_columns: AtomicBool,
     /// 결과 스트림의 `next_chunk`를 부른 횟수(묶음을 요청한 횟수).
     pub chunk_requests: AtomicUsize,
     /// `fake held rows`가 붙잡은 묶음 하나를 내보낸다(`notify_one`).
     pub release: Notify,
+    /// 켜면 모든 `fake rows` 꼴 결과가 `fake held rows`처럼 첫 묶음 뒤의 묶음을 붙잡는다(#104: 고칠 수 있는
+    /// `fake_items` 결과의 다음 묶음을 요청해 둔 동안).
+    pub hold_later_chunks: AtomicBool,
     /// 메타데이터 조회가 돌려줄 카탈로그.
     pub catalog: Mutex<FakeCatalog>,
     /// 부른 메타데이터 조회: `schemas`, `relations:{schema}`, `columns:{schema}.{relation}`.
@@ -212,6 +336,16 @@ pub struct FakeState {
     pub live_connections: AtomicUsize,
     /// 켜면 둘째 연결 시도(`session::open`의 트리 연결)가 `connect_release`를 받을 때까지 기다린다.
     pub hold_catalog_connect: AtomicBool,
+    /// 켜면 모든 연결 시도가 `connect_release`를 받을 때까지 기다린다(#85 연결 테스트를 버리는 경우).
+    pub hold_connects: AtomicBool,
+    /// 마지막 네트워크 연결 시도가 받은 비밀번호(#85 연결 테스트). 가짜 드라이버만 남긴다.
+    pub last_password: Mutex<Option<String>>,
+    /// 맺기를 마친 네트워크 연결 수(닫은 것 포함). 연결 시도를 도중에 버리면 늘지 않는다.
+    pub opened: AtomicUsize,
+    /// 끝 인사(`Connection::close`)를 받은 연결 수(#75).
+    pub closes: AtomicUsize,
+    /// 켜면 끝 인사가 돌아오지 않는다(답하지 않는 서버).
+    pub hang_close: AtomicBool,
     pub connect_release: Notify,
     /// 켜면 메타데이터 조회가 모두 연결 끊김(`ConnectionLost`)이다. 트리 연결이 서버에서 끊긴 것을 흉내 낸다.
     pub lose_catalog: AtomicBool,
@@ -221,6 +355,41 @@ pub struct FakeState {
     /// 이 조회(`catalog_calls`와 같은 이름)는 서버 에러로 실패한다. 연결은 그대로다(그 자리만 실패).
     pub fail_catalog_calls: Mutex<Vec<String>>,
     catalog_release: Notify,
+    /// 쓰기 문장마다 앞에서부터 꺼내 쓸 결과(#71). 비면 영향받은 행 1이다.
+    pub write_results: Mutex<VecDeque<FakeWrite>>,
+    /// 켜면 트랜잭션 안의 커밋이 서버 에러(23503)로 실패하고 트랜잭션은 롤백된다(PostgreSQL 지연 제약, #71).
+    pub fail_commit: AtomicBool,
+    /// 켜면 커밋 문장이 성공해도 트랜잭션이 남는다(SQL Server에서 겹쳐 연 트랜잭션).
+    pub commit_leaves_open: AtomicBool,
+    /// 켜면 `rollback to`가 서버 에러(3B001)로 실패한다. MySQL 교착 상태처럼 서버가 트랜잭션 전체를 되돌려 저장점이 없는
+    /// 경우다(#71).
+    pub fail_savepoint_rollback: AtomicBool,
+    /// 켜면 `savepoint`가 취소(57014)로 실패하고 트랜잭션이 실패 상태가 된다. `PostgreSQL`에서 저장점을 여는 문장이
+    /// 취소된 경우다(#71 최종 검토).
+    pub fail_savepoint_open: AtomicBool,
+}
+
+/// 쓰기 문장 하나의 가짜 결과(#71).
+#[derive(Debug)]
+pub enum FakeWrite {
+    /// 영향받은 행 수.
+    Rows(Option<u64>),
+    /// 이 에러로 실패한다.
+    Fail(QueryError),
+    /// 취소될 때까지 기다린 뒤 `Cancelled`다(행 잠금을 기다리는 문장).
+    Wait,
+    /// `FakeState.release`를 받을 때까지 기다린 뒤 이 영향받은 행 수로 끝난다. 취소에는 깨지 않는다(취소가 늦게 닿아 문장이
+    /// 끝까지 실행된 경우).
+    Held(Option<u64>),
+    /// 이 행들을 열 있는 결과로 돌려준다(`INSERT … RETURNING`, 다시 읽는 `SELECT`, #104). 행마다 값 수가 같다.
+    Returned(Vec<Vec<Value>>),
+    /// `Returned`처럼 이 행들을 낸 뒤, 다음 묶음 요청에서 취소될 때까지 기다리고 `Cancelled`다(행을 받는 동안의 취소).
+    ReturnedThenWait(Vec<Vec<Value>>),
+}
+
+/// 서버 에러(테스트가 `FakeWrite::Fail`에 넣는다).
+pub fn fake_server_error(sqlstate: &str, message: &str) -> QueryError {
+    QueryError::Server(server_error(sqlstate, message, None))
 }
 
 /// 연결 역할. 처음 받은 호출로 정한다.
@@ -234,7 +403,7 @@ struct ConnState {
     /// `ROLE_*`
     role: AtomicU8,
     /// `fake sleep`과 취소될 때까지 기다리는 조회를 깨운다. 취소가 먼저 와도 잃지 않게 `notify_one`으로
-    /// 남긴다.
+    /// 남긴다. 남은 깨우기는 다음 문장 전의 `reset`이 버린다. 실제 서버도 쉬는 연결에 닿은 취소는 버린다(22-7).
     wake: Notify,
 }
 
@@ -302,7 +471,23 @@ impl Driver for FakeDriver {
     }
 
     fn dialect(&self) -> SqlDialect {
-        SqlDialect::Postgres
+        self.state.sql_dialect()
+    }
+
+    /// 파일 모양이면 빈 파일을 만든다(이미 있으면 거절한다). 네트워크 모양은 기본값처럼 만들지 않는다.
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        if self.form != TargetForm::File {
+            return Err(CreateFileError::Unsupported);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(drop)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => CreateFileError::Exists,
+                _ => CreateFileError::Io(Box::new(err)),
+            })
     }
 
     async fn connect(
@@ -329,21 +514,10 @@ impl Driver for FakeDriver {
                 commit: editor_commit(config),
             }));
         };
-        self.state
-            .connect_accesses
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
-            .push(config.access);
-        *self
-            .state
-            .last_tls
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(target.tls.clone());
-        *self
-            .state
-            .last_access
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다") = Some(config.access);
+        self.state.note_attempt(config, target);
+        if self.state.hold_connects.load(Ordering::SeqCst) {
+            self.state.connect_release.notified().await;
+        }
         match &target.route {
             Route::Direct => {}
             Route::Tunnel(tunnel) => {
@@ -398,6 +572,7 @@ impl Driver for FakeDriver {
                 None,
             )));
         }
+        self.state.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
             conn: Arc::default(),
@@ -409,6 +584,20 @@ impl Driver for FakeDriver {
             transaction: Arc::new(TransactionWatch::new()),
             commit: editor_commit(config),
         }))
+    }
+}
+
+impl FakeState {
+    /// 네트워크 연결 시도의 접근 방식, TLS 모드, 비밀번호를 남긴다.
+    fn note_attempt(&self, config: &ConnectionConfig, target: &dadb_core::NetworkTarget) {
+        const HELD: &str = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
+        self.connect_accesses
+            .lock()
+            .expect(HELD)
+            .push(config.access);
+        *self.last_tls.lock().expect(HELD) = Some(target.tls.clone());
+        *self.last_access.lock().expect(HELD) = Some(config.access);
+        *self.last_password.lock().expect(HELD) = Some(target.password.expose().to_owned());
     }
 }
 
@@ -515,6 +704,12 @@ const BEGIN_WORDS: [&str; 2] = ["begin", "start"];
 const END_WORDS: [&str; 3] = ["commit", "rollback", "end"];
 /// 끝내는 문장 가운데 커밋하는 문장의 첫 단어.
 const COMMIT_WORDS: [&str; 2] = ["commit", "end"];
+/// SQL Server에서 셀 편집의 저장이 보내는 문장의 끝과, 같은 일을 하는 첫 단어.
+const TSQL_TRANSACTION: [(&str, &str); 3] = [
+    ("BEGIN TRAN", "begin"),
+    ("BEGIN TRAN; SET IMPLICIT_TRANSACTIONS ON", "begin"),
+    ("SAVE TRAN dadb_edit", "savepoint"),
+];
 
 /// 첫 단어가 트랜잭션 문장이면 실행한 뒤의 상태.
 fn transaction_word(first: &str) -> Option<TransactionStatus> {
@@ -539,6 +734,13 @@ impl Connection for FakeConnection {
 
     fn commit_mode(&self) -> CommitMode {
         self.commit
+    }
+
+    async fn close(&mut self) {
+        self.state.closes.fetch_add(1, Ordering::SeqCst);
+        if self.state.hang_close.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
     }
 
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError> {
@@ -597,12 +799,96 @@ impl Connection for FakeConnection {
         Ok(self.catalog().search_path.clone())
     }
 
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        self.catalog()
+            .groups
+            .get(&parent)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        let (schema, place) = match scope {
+            ObjectScope::Schema(schema) => (schema, schema.to_owned()),
+            ObjectScope::Relation { schema, relation } => (schema, format!("{schema}.{relation}")),
+        };
+        self.catalog_call(format!("objects:{place}:{group:?}"))
+            .await?;
+        match schema {
+            "broken" => Err(QueryError::Server(server_error(
+                "42501",
+                "permission denied for schema broken",
+                None,
+            ))),
+            "gone" => Err(QueryError::ConnectionLost("fake catalog lost".into())),
+            _ => Ok(self
+                .catalog()
+                .objects
+                .get(&scope_key(scope, group))
+                .cloned()
+                .unwrap_or_default()),
+        }
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        self.catalog()
+            .name_scopes
+            .get(&group)
+            .copied()
+            .unwrap_or(match group.level() {
+                GroupLevel::Schema => NameScope::Schema,
+                GroupLevel::Relation => NameScope::Relation,
+            })
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        let key = ddl_key(target);
+        self.catalog_call(format!("ddl:{key}")).await?;
+        let schema = match target {
+            DdlTarget::Relation { schema, .. }
+            | DdlTarget::Object {
+                scope: ObjectScope::Schema(schema) | ObjectScope::Relation { schema, .. },
+                ..
+            } => schema,
+        };
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        Ok(self
+            .catalog()
+            .ddl
+            .get(&key)
+            .cloned()
+            .unwrap_or(Ddl::Missing))
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        self.catalog_call(format!("details:{schema}.{relation}"))
+            .await?;
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        Ok(self
+            .catalog()
+            .details
+            .get(&(schema.to_owned(), relation.to_owned()))
+            .cloned())
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
         let state = Arc::clone(&self.state);
         if self.commit == CommitMode::Manual
             && transaction.get() == TransactionStatus::Idle
-            && begins_implicitly(sql, SqlDialect::Postgres)
+            && begins_implicitly(sql, state.sql_dialect())
         {
             state.record("begin".to_owned());
             transaction.set(TransactionStatus::InTransaction);
@@ -619,21 +905,165 @@ impl Connection for FakeConnection {
 
 impl FakeConnection {
     /// 첫 단어가 트랜잭션 문장이면 상태를 바꾸고 결과를 돌려준다. PostgreSQL 서버처럼 실패한 트랜잭션의 커밋
-    /// 문장은 에러 없이 롤백으로 끝난다.
-    fn run_transaction_word(&self, first: &str) -> Option<Execution<'static>> {
+    /// 문장은 에러 없이 롤백으로 끝난다. 저장점 문장(`savepoint`, `release`, `rollback to`)도 여기서 한다.
+    fn run_transaction_word(
+        &self,
+        sql: &str,
+        first: &str,
+    ) -> Option<Result<Execution<'static>, QueryError>> {
+        let tsql = self.state.sql_dialect() == SqlDialect::SqlServer;
+        let first = TSQL_TRANSACTION
+            .iter()
+            .find(|(end, _)| tsql && sql.ends_with(end))
+            .map_or(first, |(_, word)| word);
+        // `SQL Server`는 `ROLLBACK TRAN <저장점>`이다.
+        let to = sql
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|word| word.eq_ignore_ascii_case(if tsql { "tran" } else { "to" }));
+        if first == "savepoint" || first == "release" || (first == "rollback" && to) {
+            return Some(self.run_savepoint_word(first));
+        }
         let status = transaction_word(first)?;
-        let outcome = if COMMIT_WORDS.contains(&first)
-            && self.transaction.get() == TransactionStatus::Failed
+        let now = self.transaction.get();
+        let commits = COMMIT_WORDS.contains(&first);
+        if commits
+            && now != TransactionStatus::Idle
+            && self.state.fail_commit.load(Ordering::SeqCst)
         {
+            self.transaction.set(TransactionStatus::Idle);
+            return Some(Err(QueryError::Server(server_error(
+                "23503",
+                "insert or update on table \"fake_items\" violates foreign key constraint",
+                None,
+            ))));
+        }
+        if commits && self.state.commit_leaves_open.load(Ordering::SeqCst) {
+            return Some(Ok(Execution::Command {
+                rows_affected: None,
+                outcome: CommandOutcome::CommitLeftOpen,
+            }));
+        }
+        let outcome = if commits && now == TransactionStatus::Failed {
             CommandOutcome::CommitRolledBack
         } else {
             CommandOutcome::Done
         };
         self.transaction.set(status);
-        Some(Execution::Command {
+        Some(Ok(Execution::Command {
             rows_affected: None,
             outcome,
+        }))
+    }
+
+    /// 저장점 문장(`first`는 `savepoint`, `release`, `rollback`). PostgreSQL 서버처럼 트랜잭션 밖이면 거절하고, 실패한
+    /// 트랜잭션에서는 `rollback to`만 받는다.
+    fn run_savepoint_word(&self, first: &str) -> Result<Execution<'static>, QueryError> {
+        let refused = |sqlstate: &str, message: &str| {
+            Err(QueryError::Server(server_error(sqlstate, message, None)))
+        };
+        match self.transaction.get() {
+            TransactionStatus::Idle => {
+                return refused(
+                    "25P01",
+                    &format!(
+                        "{} can only be used in transaction blocks",
+                        first.to_ascii_uppercase()
+                    ),
+                );
+            }
+            TransactionStatus::Failed if first != "rollback" => {
+                return refused(
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                );
+            }
+            _ => {}
+        }
+        if first == "savepoint" && self.state.fail_savepoint_open.load(Ordering::SeqCst) {
+            self.transaction.set(TransactionStatus::Failed);
+            return refused("57014", "canceling statement due to user request");
+        }
+        if first == "rollback" {
+            if self.state.fail_savepoint_rollback.load(Ordering::SeqCst) {
+                return refused("3B001", "savepoint \"dadb_edit\" does not exist");
+            }
+            self.transaction.set(TransactionStatus::InTransaction);
+        }
+        Ok(Execution::Command {
+            rows_affected: None,
+            outcome: CommandOutcome::Done,
         })
+    }
+
+    /// 쓰기 문장의 결과. `FakeState.write_results`에서 앞의 것을 꺼내고, 비었으면 영향받은 행 1이다.
+    async fn write_result(&self) -> Result<Execution<'static>, QueryError> {
+        let next = self
+            .state
+            .write_results
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .pop_front();
+        match next {
+            None => Ok(Execution::Command {
+                rows_affected: Some(1),
+                outcome: CommandOutcome::Done,
+            }),
+            Some(FakeWrite::Rows(rows_affected)) => Ok(Execution::Command {
+                rows_affected,
+                outcome: CommandOutcome::Done,
+            }),
+            Some(FakeWrite::Fail(error)) => Err(error),
+            Some(FakeWrite::Wait) => {
+                self.conn.wake.notified().await;
+                Err(QueryError::Cancelled)
+            }
+            Some(FakeWrite::Held(rows_affected)) => {
+                self.state.release.notified().await;
+                Ok(Execution::Command {
+                    rows_affected,
+                    outcome: CommandOutcome::Done,
+                })
+            }
+            Some(FakeWrite::Returned(rows)) => {
+                Ok(Execution::Rows(Box::new(OneChunkStream::returned(rows))))
+            }
+            Some(FakeWrite::ReturnedThenWait(rows)) => Ok(Execution::Rows(Box::new(StuckStream {
+                first: OneChunkStream::returned(rows),
+                conn: Some(Arc::clone(&self.conn)),
+            }))),
+        }
+    }
+
+    /// `rows`(`N`이나 `N lazy`)행의 결과.
+    fn fake_stream(
+        &self,
+        rows: &str,
+        columns: Arc<[ColumnInfo]>,
+    ) -> Result<FakeStream, QueryError> {
+        let (total, lazy_end) = parse_rows(rows)?;
+        Ok(FakeStream {
+            columns,
+            next: 0,
+            total,
+            order: FakeOrder::Received,
+            delay: None,
+            later: LaterChunks::Ready,
+            lazy_end,
+            end_read: false,
+            cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
+            state: Arc::clone(&self.state),
+            conn: Arc::clone(&self.conn),
+            transaction: Arc::clone(&self.transaction),
+        })
+    }
+
+    /// `fake results`의 첫 조각.
+    fn part_stream(&self, part: &str) -> Result<FakeStream, QueryError> {
+        let rows = part
+            .strip_prefix("rows ")
+            .ok_or_else(|| QueryError::Unexpected("fake results의 첫 조각은 rows N".into()))?;
+        self.fake_stream(rows, fake_columns())
     }
 
     async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
@@ -645,6 +1075,7 @@ impl FakeConnection {
             .push(sql.to_owned());
         self.state.record(format!("execute:{sql}"));
         let sql = sql.trim();
+        let (sql, order) = self.sorted_target(sql)?;
         let sql = sql
             .get(..7)
             .filter(|prefix| prefix.eq_ignore_ascii_case("select "))
@@ -655,8 +1086,8 @@ impl FakeConnection {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let writes = WRITE_WORDS.contains(&first.as_str());
-        if let Some(done) = self.run_transaction_word(&first) {
-            return Ok(done);
+        if let Some(done) = self.run_transaction_word(sql, &first) {
+            return done;
         }
         if writes && self.access == AccessMode::ReadOnly {
             return Err(QueryError::Server(server_error(
@@ -672,35 +1103,28 @@ impl FakeConnection {
             self.conn.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
-        let (rows, delay, later) = if let Some(rows) = sql.strip_prefix("fake slow rows ") {
-            (Some(rows), Some(SLOW_CHUNK_DELAY), LaterChunks::Ready)
-        } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
-            (Some(rows), None, LaterChunks::Held)
-        } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
-            (Some(rows), None, LaterChunks::Broken)
-        } else {
-            (sql.strip_prefix("fake rows "), None, LaterChunks::Ready)
-        };
-        if let Some(rows) = rows {
-            let (rows, lazy_end) = match rows.trim().strip_suffix(" lazy") {
-                Some(rows) => (rows, true),
-                None => (rows.trim(), false),
-            };
-            let total = rows
-                .parse()
-                .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
-            return Ok(Execution::Rows(Box::new(FakeStream {
-                columns: fake_columns(),
-                next: 0,
-                total,
-                delay,
-                later,
-                lazy_end,
-                end_read: false,
-                cancels_at_open: self.state.cancels.load(Ordering::SeqCst),
-                state: Arc::clone(&self.state),
-                transaction: Arc::clone(&self.transaction),
+        if let Some(parts) = sql.strip_prefix("fake results ") {
+            let mut parts: VecDeque<String> = parts
+                .split('|')
+                .map(|part| part.trim().to_owned())
+                .collect();
+            let first = parts.pop_front().unwrap_or_default();
+            return Ok(Execution::Rows(Box::new(ManyResults {
+                current: self.part_stream(&first)?,
+                parts,
             })));
+        }
+        if let Some((rows, delay, later)) = fake_rows(sql) {
+            let later = if self.state.hold_later_chunks.load(Ordering::SeqCst) {
+                LaterChunks::Held
+            } else {
+                later
+            };
+            let mut stream = self.fake_stream(rows, self.fake_rows_columns(sql))?;
+            stream.order = order;
+            stream.delay = delay;
+            stream.later = later;
+            return Ok(Execution::Rows(Box::new(stream)));
         }
         match sql {
             "fake sleep" => {
@@ -711,7 +1135,8 @@ impl FakeConnection {
                 rows_affected: Some(3),
                 outcome: CommandOutcome::Done,
             }),
-            "fake tricky" => Ok(Execution::Rows(Box::new(TrickyStream::new()))),
+            "fake tricky" => Ok(Execution::Rows(Box::new(OneChunkStream::tricky()))),
+            "fake big" => Ok(Execution::Rows(Box::new(OneChunkStream::big()))),
             "fake error" => Err(QueryError::Server(server_error(
                 "42601",
                 "syntax error at or near \"fake\"",
@@ -724,11 +1149,10 @@ impl FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
+            "fake returned" => self.write_result().await,
+            _ if rereads_fake_items(sql) => self.write_result().await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
-            _ if writes => Ok(Execution::Command {
-                rows_affected: Some(1),
-                outcome: CommandOutcome::Done,
-            }),
+            _ if writes => self.write_result().await,
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
             )),
@@ -743,6 +1167,10 @@ struct FakeCancel {
 }
 
 impl FakeState {
+    fn sql_dialect(&self) -> SqlDialect {
+        self.dialect.get().copied().unwrap_or(SqlDialect::Postgres)
+    }
+
     fn record(&self, entry: String) {
         self.log
             .lock()
@@ -780,10 +1208,19 @@ async fn wait_while_held(held: &AtomicBool, released: &Notify) {
 impl CancelHandle for FakeCancel {
     fn reset(&self) {
         self.state.record("reset".to_owned());
+        // 앞 문장이 끝난 뒤(쉬는 연결)에 닿은 취소가 남긴 깨우기를 버린다. 남아 있으면 한 번 받아 없앤다.
+        let mut stale = std::pin::pin!(self.conn.wake.notified());
+        let _ = stale
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
     }
 
     async fn cancel(&self) -> Result<(), CancelError> {
         self.state.record("cancel-start".to_owned());
+        if self.state.cancel_fails.load(Ordering::SeqCst) {
+            self.state.record("cancel-failed".to_owned());
+            return Err(CancelError::Unreachable("가짜 취소 실패".into()));
+        }
         let counter = if self.conn.role.load(Ordering::SeqCst) == ROLE_CATALOG {
             &self.state.catalog_cancels
         } else {
@@ -823,10 +1260,102 @@ enum LaterChunks {
     Broken,
 }
 
+/// `fake rows`의 행 차례.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeOrder {
+    /// 행 번호 차례(`id` 오름차순과 같다).
+    Received,
+    /// 서버에서 내림차순으로 정렬했다.
+    Descending,
+}
+
+impl FakeConnection {
+    /// `fake rows` 꼴 결과의 열: 이름을 바꾼 열(#83), 식 열이 든 `fake_items`(#104), `fake_items`, 기본 열.
+    fn fake_rows_columns(&self, sql: &str) -> Arc<[ColumnInfo]> {
+        if self.state.rename_columns.load(Ordering::SeqCst) {
+            renamed_fake_columns()
+        } else if sql.starts_with("* from fake_items calc ") {
+            calc_item_columns()
+        } else if sql.starts_with("* from fake_items ") {
+            fake_item_columns()
+        } else {
+            fake_columns()
+        }
+    }
+
+    /// 서버에서 정렬(#82)이 감싼 `fake rows`는 `id`로 정렬한 행을 낸다(내림차순이면 거꾸로). 감싼 글이면 안의 문장과
+    /// 차례를, 아니면 그대로를 돌려준다. `refuse_server_sort`가 켜져 있으면 감싼 글을 거절한다.
+    fn sorted_target<'s>(&self, sql: &'s str) -> Result<(&'s str, FakeOrder), QueryError> {
+        match unwrap_server_sort(sql) {
+            Some(_) if self.state.refuse_server_sort.load(Ordering::SeqCst) => {
+                Err(QueryError::Server(server_error(
+                    "42601",
+                    "syntax error at or near \"dadb_sorted\"",
+                    Some(1),
+                )))
+            }
+            Some((inner, order)) => Ok((inner.trim(), order)),
+            None => Ok((sql, FakeOrder::Received)),
+        }
+    }
+}
+
+/// 앞 `select `를 뗀 글이 새 행을 다시 읽는 `SELECT`(#104, `… FROM public.fake_items WHERE …`)인지.
+fn rereads_fake_items(sql: &str) -> bool {
+    sql.to_ascii_lowercase()
+        .contains(" from public.fake_items where ")
+}
+
+/// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).
+fn fake_rows(sql: &str) -> Option<(&str, Option<Duration>, LaterChunks)> {
+    if let Some(rows) = sql.strip_prefix("fake slow rows ") {
+        Some((rows, Some(SLOW_CHUNK_DELAY), LaterChunks::Ready))
+    } else if let Some(rows) = sql.strip_prefix("fake held rows ") {
+        Some((rows, None, LaterChunks::Held))
+    } else if let Some(rows) = sql.strip_prefix("fake broken rows ") {
+        Some((rows, None, LaterChunks::Broken))
+    } else if let Some(rows) = sql.strip_prefix("* from fake_items limit ") {
+        // 관계 하나를 읽는 꼴의 `fake rows`(#83 테이블 이름 추정).
+        Some((rows, None, LaterChunks::Ready))
+    } else if let Some(rows) = sql.strip_prefix("* from fake_items calc limit ") {
+        // 같은 관계에 식 열이 든 결과(#104).
+        Some((rows, None, LaterChunks::Ready))
+    } else {
+        sql.strip_prefix("fake rows ")
+            .map(|rows| (rows, None, LaterChunks::Ready))
+    }
+}
+
+/// 서버에서 정렬(#82)이 감싼 글(`SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열 ASC|DESC`)이면 (문장, 차례).
+/// 가짜 결과는 어느 열로 정렬해도 `id` 차례로 낸다.
+fn unwrap_server_sort(sql: &str) -> Option<(&str, FakeOrder)> {
+    let rest = sql.strip_prefix("SELECT * FROM (\n")?;
+    let (inner, order) = rest.rsplit_once("\n) AS dadb_sorted ORDER BY ")?;
+    let order = if order.ends_with(" DESC") {
+        FakeOrder::Descending
+    } else {
+        FakeOrder::Received
+    };
+    Some((inner, order))
+}
+
+/// `N`이나 `N lazy`를 행 수와, 끝을 다음 요청에서야 아는지로.
+fn parse_rows(text: &str) -> Result<(usize, bool), QueryError> {
+    let (rows, lazy_end) = match text.trim().strip_suffix(" lazy") {
+        Some(rows) => (rows, true),
+        None => (text.trim(), false),
+    };
+    let total = rows
+        .parse()
+        .map_err(|_| QueryError::Unexpected("fake rows 뒤에는 행 수".into()))?;
+    Ok((total, lazy_end))
+}
+
 struct FakeStream {
     columns: Arc<[ColumnInfo]>,
     next: usize,
     total: usize,
+    order: FakeOrder,
     delay: Option<Duration>,
     later: LaterChunks,
     /// 끝을 다음 요청에서야 아는지(`fake rows N lazy`).
@@ -836,6 +1365,8 @@ struct FakeStream {
     /// 결과를 열 때의 취소 요청 수. `stop_streams_on_cancel`이 켜져 있으면 이보다 늘었을 때 취소로 끝난다.
     cancels_at_open: usize,
     state: Arc<FakeState>,
+    /// 결과를 연 연결의 깨우기 신호. 취소가 서버에 닿으면 붙잡은 묶음을 깨운다.
+    conn: Arc<ConnState>,
     /// 연결의 트랜잭션 상태. 받다가 실패하면 PostgreSQL 서버처럼 트랜잭션이 실패한다(35-5).
     transaction: Arc<TransactionWatch>,
 }
@@ -859,6 +1390,10 @@ impl ResultStream for FakeStream {
 
     fn finished(&self) -> bool {
         self.next == self.total && (!self.lazy_end || self.end_read)
+    }
+
+    fn fully_read(&self) -> bool {
+        self.state.fully_read_streams.load(Ordering::SeqCst)
     }
 }
 
@@ -885,7 +1420,7 @@ impl FakeStream {
         if self.next > 0 {
             match self.later {
                 LaterChunks::Ready => {}
-                LaterChunks::Held => self.state.release.notified().await,
+                LaterChunks::Held => self.wait_release().await?,
                 LaterChunks::Broken => {
                     return Err(QueryError::Server(server_error(
                         "22012",
@@ -896,20 +1431,126 @@ impl FakeStream {
             }
         }
         self.state.read_rows.fetch_add(rows, Ordering::SeqCst);
-        let chunk = fake_chunk(self.next, rows);
+        let chunk = match self.order {
+            FakeOrder::Received => fake_chunk(self.next, rows),
+            FakeOrder::Descending => fake_chunk_descending(self.total, self.next, rows),
+        };
         self.next += rows;
         Ok(Some(chunk))
     }
+
+    /// `FakeState.release`가 알릴 때까지 묶음을 붙잡는다. `stop_streams_on_cancel`이 켜져 있으면 결과를 연 뒤 온
+    /// 취소가 서버에 닿을 때도 깨어 `Cancelled`로 끝난다. 앞서 남은 깨우기(이 결과를 열기 전의 취소)에는 끝나지 않는다.
+    async fn wait_release(&mut self) -> Result<(), QueryError> {
+        if !self.state.stop_streams_on_cancel.load(Ordering::SeqCst) {
+            self.state.release.notified().await;
+            return Ok(());
+        }
+        loop {
+            tokio::select! {
+                () = self.state.release.notified() => return Ok(()),
+                () = self.conn.wake.notified() => {
+                    if self.state.cancels.load(Ordering::SeqCst) > self.cancels_at_open {
+                        self.next = self.total;
+                        self.end_read = true;
+                        return Err(QueryError::Cancelled);
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
-struct TrickyStream {
+/// `fake results`: 문장 하나가 차례로 내는 결과들.
+struct ManyResults {
+    current: FakeStream,
+    /// `current` 뒤의 조각들.
+    parts: VecDeque<String>,
+}
+
+#[async_trait::async_trait]
+impl ResultStream for ManyResults {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        self.current.columns()
+    }
+
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let chunk = self.current.next_chunk(limit).await;
+        if chunk.is_err() {
+            self.parts.clear();
+        }
+        chunk
+    }
+
+    fn finished(&self) -> bool {
+        self.current.finished()
+    }
+
+    async fn next_result(&mut self) -> Result<bool, QueryError> {
+        while let Some(part) = self.parts.front() {
+            if part == "wait" {
+                let cancelled = tokio::select! {
+                    () = self.current.state.release.notified() => false,
+                    () = self.current.conn.wake.notified() => true,
+                };
+                if cancelled {
+                    self.parts.clear();
+                    return Err(QueryError::Cancelled);
+                }
+            } else if part == "endless" {
+                let cancelled = tokio::select! {
+                    biased;
+                    () = self.current.conn.wake.notified() => true,
+                    () = std::future::ready(()) => false,
+                };
+                if cancelled {
+                    self.parts.clear();
+                    return Err(QueryError::Cancelled);
+                }
+                self.current.next = 0;
+                self.current.end_read = false;
+                return Ok(true);
+            } else if part == "error" {
+                self.parts.clear();
+                return Err(QueryError::Server(server_error(
+                    "22012",
+                    "division by zero",
+                    None,
+                )));
+            } else if let Some(rows) = part.strip_prefix("rows ") {
+                (self.current.total, self.current.lazy_end) = parse_rows(rows)?;
+                self.current.next = 0;
+                self.current.end_read = false;
+                self.parts.pop_front();
+                return Ok(true);
+            }
+            self.parts.pop_front();
+        }
+        Ok(false)
+    }
+}
+
+/// 묶음 하나로 끝나는 결과.
+struct OneChunkStream {
     columns: Arc<[ColumnInfo]>,
     chunk: Option<ResultChunk>,
 }
 
-impl TrickyStream {
-    fn new() -> Self {
+impl OneChunkStream {
+    /// `FakeWrite::Returned`: 준 행들. 열 이름은 `c1`, `c2`, …이다. 행이 없으면 열 하나의 빈 결과다.
+    fn returned(rows: Vec<Vec<Value>>) -> Self {
+        let width = rows.first().map_or(1, Vec::len);
+        let columns: Arc<[ColumnInfo]> = (1..=width)
+            .map(|ix| ColumnInfo::new(format!("c{ix}"), "text", ColumnKind::Other))
+            .collect();
+        let values: Vec<Value> = rows.into_iter().flatten().collect();
+        let chunk = (!values.is_empty())
+            .then(|| ResultChunk::new(width, values).expect("행마다 값 수가 같다"));
+        Self { columns, chunk }
+    }
+
+    /// `fake tricky`: 복사와 CSV가 감싸야 하는 값(쉼표, `"`, 탭, 줄바꿈), 한글, NULL, `timestamptz`가 든 3행.
+    fn tricky() -> Self {
         let at = TimestampTz::from_utc(
             Date::from_ymd(2026, 11, 21).expect("있는 날짜다"),
             Time::from_hms_micro(2, 2, 53, 0).expect("있는 시각이다"),
@@ -939,10 +1580,75 @@ impl TrickyStream {
             chunk: Some(ResultChunk::new(4, values).expect("값 12개는 열 4개로 나누어떨어진다")),
         }
     }
+
+    /// `fake big`: 값 패널 한도(`VIEW_LIMITS`)를 조금 넘는 한 줄 글자, 한도 안의 한 줄 JSON(정리하면 여러 줄),
+    /// 한도를 조금 넘는 바이트열, 짧은 글자 1행.
+    fn big() -> Self {
+        let text = "lorem ipsum dolor ".repeat(VIEW_LIMITS.text_bytes / 18 + 10);
+        let mut json = String::from("[");
+        let mut id = 0;
+        while json.len() < VIEW_LIMITS.text_bytes - 100 {
+            id += 1;
+            if id > 1 {
+                json.push(',');
+            }
+            let _ = write!(json, r#"{{"id":{id},"name":"user{id}","tags":["a","b"]}}"#);
+        }
+        json.push(']');
+        let bytes: Box<[u8]> = (0..VIEW_LIMITS.bytes + 100)
+            .map(|ix| u8::try_from(ix % 256).unwrap_or(0))
+            .collect();
+        let values = vec![
+            Value::Text(text.into()),
+            Value::Json(json.into()),
+            Value::Bytes(bytes),
+            Value::Text("small".into()),
+        ];
+        Self {
+            columns: Arc::from([
+                ColumnInfo::new("big_text", "text", ColumnKind::Text),
+                ColumnInfo::new("big_json", "jsonb", ColumnKind::Json),
+                ColumnInfo::new("big_bytes", "bytea", ColumnKind::Bytes),
+                ColumnInfo::new("small", "text", ColumnKind::Text),
+            ]),
+            chunk: Some(ResultChunk::new(4, values).expect("값 4개는 열 4개로 나누어떨어진다")),
+        }
+    }
+}
+
+/// 묶음 하나를 낸 뒤 다음 요청에서 그 연결이 취소될 때까지 기다리고 `Cancelled`다(`FakeWrite::ReturnedThenWait`).
+struct StuckStream {
+    first: OneChunkStream,
+    /// 아직 기다리지 않았으면 깨우기 신호.
+    conn: Option<Arc<ConnState>>,
 }
 
 #[async_trait::async_trait]
-impl ResultStream for TrickyStream {
+impl ResultStream for StuckStream {
+    fn columns(&self) -> &Arc<[ColumnInfo]> {
+        self.first.columns()
+    }
+
+    async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        if let Some(chunk) = self.first.next_chunk(limit).await? {
+            return Ok(Some(chunk));
+        }
+        match self.conn.take() {
+            Some(conn) => {
+                conn.wake.notified().await;
+                Err(QueryError::Cancelled)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.conn.is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl ResultStream for OneChunkStream {
     fn columns(&self) -> &Arc<[ColumnInfo]> {
         &self.columns
     }
@@ -974,11 +1680,14 @@ mod tests {
     use std::time::Duration;
 
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkTarget, Nullability, Password,
-        QueryError, RelationKind, Route, Target, TlsMode, TransactionStatus,
+        AccessMode, ColumnKey, ConnectionConfig, Ddl, DdlGap, DdlTarget, Driver, GroupParent,
+        IndexKey, NameScope, NetworkTarget, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+        ObjectScope, Password, QueryError, RelationDetails, RelationKind, Route, RoutineKind,
+        Target, TlsMode, TransactionStatus,
     };
 
     use super::FakeDriver;
+    use crate::query_state::CHUNK;
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -1056,6 +1765,176 @@ mod tests {
         );
     }
 
+    /// 시험이 넣은 묶음 표와 객체를 그대로 돌려준다. 넣지 않은 자리는 비어 있다.
+    #[tokio::test]
+    async fn fake_objects_return_what_the_test_set() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let function = ObjectInfo {
+            name: Some("touch".into()),
+            detail: ObjectDetail::Routine {
+                kind: RoutineKind::Function,
+                arguments: "integer".into(),
+            },
+        };
+        let index = ObjectInfo {
+            name: Some("users_pkey".into()),
+            detail: ObjectDetail::Index {
+                key: IndexKey::Primary,
+                columns: Box::new(["id".into()]),
+            },
+        };
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog
+                .groups
+                .insert(GroupParent::Schema, &[ObjectGroup::Functions]);
+            catalog.groups.insert(
+                GroupParent::Relation(RelationKind::Table),
+                &[ObjectGroup::Indexes, ObjectGroup::Triggers],
+            );
+            catalog.set_objects(
+                ObjectScope::Schema("public"),
+                ObjectGroup::Functions,
+                vec![function.clone()],
+            );
+            catalog.set_objects(
+                ObjectScope::Relation {
+                    schema: "public",
+                    relation: "users",
+                },
+                ObjectGroup::Indexes,
+                vec![index.clone()],
+            );
+        }
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        let users = ObjectScope::Relation {
+            schema: "public",
+            relation: "users",
+        };
+        assert_eq!(
+            conn.object_groups(GroupParent::Relation(RelationKind::Table)),
+            [ObjectGroup::Indexes, ObjectGroup::Triggers]
+        );
+        assert_eq!(
+            conn.object_groups(GroupParent::Relation(RelationKind::View)),
+            [] as [ObjectGroup; 0]
+        );
+        assert_eq!(
+            conn.objects(ObjectScope::Schema("public"), ObjectGroup::Functions)
+                .await
+                .unwrap(),
+            [function]
+        );
+        assert_eq!(
+            conn.objects(users, ObjectGroup::Indexes).await.unwrap(),
+            [index]
+        );
+        assert_eq!(
+            conn.objects(users, ObjectGroup::Triggers).await.unwrap(),
+            [] as [ObjectInfo; 0]
+        );
+        let broken = conn
+            .objects(ObjectScope::Schema("broken"), ObjectGroup::Functions)
+            .await;
+        assert!(
+            matches!(&broken, Err(QueryError::Server(err)) if &*err.sqlstate == "42501"),
+            "{broken:?}"
+        );
+        assert_eq!(
+            *state.catalog_calls.lock().unwrap(),
+            [
+                "objects:public:Functions",
+                "objects:public.users:Indexes",
+                "objects:public.users:Triggers",
+                "objects:broken:Functions",
+            ]
+        );
+    }
+
+    /// 시험이 넣은 DDL·관계 정보·이름 범위를 그대로 돌려준다. 넣지 않은 대상은 없는 것이다.
+    #[tokio::test]
+    async fn fake_ddl_and_details_return_what_the_test_set() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let details = RelationDetails {
+            columns: Vec::new(),
+            estimated_rows: Some(3),
+            sizes: None,
+            storage: Some("heap".into()),
+            comment: None,
+        };
+        let users = DdlTarget::Relation {
+            schema: "public",
+            name: "users",
+            kind: RelationKind::Table,
+        };
+        let touch = DdlTarget::Object {
+            scope: ObjectScope::Schema("public"),
+            group: ObjectGroup::Functions,
+            name: "touch",
+            arguments: Some("integer"),
+        };
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog.set_ddl(users, Ddl::Text("CREATE TABLE public.users ();".into()));
+            catalog.set_ddl(touch, Ddl::Unavailable(DdlGap::Unsupported));
+            catalog
+                .details
+                .insert(("public".into(), "users".into()), details.clone());
+            catalog
+                .name_scopes
+                .insert(ObjectGroup::Triggers, NameScope::Schema);
+        }
+        let mut conn = driver.connect(&config()).await.unwrap();
+
+        assert_eq!(
+            conn.ddl(users).await.unwrap(),
+            Ddl::Text("CREATE TABLE public.users ();".into())
+        );
+        assert_eq!(
+            conn.ddl(touch).await.unwrap(),
+            Ddl::Unavailable(DdlGap::Unsupported)
+        );
+        let other = DdlTarget::Object {
+            scope: ObjectScope::Schema("public"),
+            group: ObjectGroup::Functions,
+            name: "touch",
+            arguments: Some("text"),
+        };
+        assert_eq!(
+            conn.ddl(other).await.unwrap(),
+            Ddl::Missing,
+            "인자가 다르다"
+        );
+        assert_eq!(
+            conn.relation_details("public", "users").await.unwrap(),
+            Some(details)
+        );
+        assert_eq!(conn.relation_details("public", "nope").await.unwrap(), None);
+        // 넣지 않은 묶음은 높이를 따른다.
+        assert_eq!(conn.name_scope(ObjectGroup::Triggers), NameScope::Schema);
+        assert_eq!(conn.name_scope(ObjectGroup::Indexes), NameScope::Relation);
+        assert_eq!(conn.name_scope(ObjectGroup::Sequences), NameScope::Schema);
+        let broken = conn.relation_details("broken", "t").await;
+        assert!(
+            matches!(&broken, Err(QueryError::Server(err)) if &*err.sqlstate == "42501"),
+            "{broken:?}"
+        );
+        assert_eq!(
+            *state.catalog_calls.lock().unwrap(),
+            [
+                "ddl:public.users",
+                "ddl:public:Functions:touch(integer)",
+                "ddl:public:Functions:touch(text)",
+                "details:public.users",
+                "details:public.nope",
+                "details:broken.t",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn fake_search_path_returns_fixture() {
         let driver = FakeDriver::default();
@@ -1111,6 +1990,77 @@ mod tests {
         assert!(matches!(done, Ok(Ok(()))), "{done:?}");
     }
 
+    /// 쉬는 연결에 닿은 취소는 다음 문장을 멈추지 않는다(22-7). 실제 서버도 그 취소를 버린다. 세션은 문장 전에
+    /// `reset`을 부른다. `reset` 뒤에 온 취소는 그 문장을 멈춘다.
+    #[tokio::test]
+    async fn fake_cancel_on_idle_connection_is_dropped() {
+        let driver = FakeDriver::default();
+        let mut conn = driver.connect(&config()).await.unwrap();
+        let cancel = conn.cancel_handle();
+
+        cancel.cancel().await.unwrap();
+        cancel.reset();
+        let still_running =
+            tokio::time::timeout(Duration::from_millis(200), conn.execute("fake sleep"))
+                .await
+                .is_err();
+        assert!(still_running, "쉬는 연결의 취소가 다음 문장을 멈췄다");
+
+        cancel.reset();
+        cancel.cancel().await.unwrap();
+        let after_reset =
+            tokio::time::timeout(Duration::from_secs(5), conn.execute("fake sleep")).await;
+        assert!(
+            matches!(after_reset, Ok(Err(QueryError::Cancelled))),
+            "{after_reset:?}"
+        );
+    }
+
+    /// 취소가 실패하게 하면 서버에 닿지 못했다고 돌려준다(22-14).
+    #[tokio::test]
+    async fn failing_cancel_is_unreachable() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let conn = driver.connect(&config()).await.unwrap();
+        state.cancel_fails.store(true, Ordering::SeqCst);
+
+        let result = conn.cancel_handle().cancel().await;
+
+        assert!(
+            matches!(result, Err(dadb_core::CancelError::Unreachable(_))),
+            "{result:?}"
+        );
+    }
+
+    /// `stop_streams_on_cancel`이 켜져 있으면 `fake held rows`가 붙잡은 묶음은 서버에 닿은 취소에 `Cancelled`로
+    /// 끝난다. 결과를 열기 전의 취소가 남긴 깨우기에는 끝나지 않는다(#102).
+    #[tokio::test]
+    async fn held_chunk_ends_on_cancel_when_streams_stop() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let mut conn = driver.connect(&config()).await.unwrap();
+        let cancel = conn.cancel_handle();
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        cancel.cancel().await.unwrap();
+        let Ok(dadb_core::Execution::Rows(mut stream)) = conn.execute("fake held rows 3000").await
+        else {
+            panic!("결과를 연다");
+        };
+        assert!(matches!(stream.next_chunk(CHUNK).await, Ok(Some(_))));
+
+        let mut held = std::pin::pin!(stream.next_chunk(CHUNK));
+        let early = tokio::time::timeout(Duration::from_millis(100), held.as_mut()).await;
+        assert!(early.is_err(), "결과를 열기 전의 취소에 끝났다");
+
+        cancel.cancel().await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), held).await;
+        assert!(
+            matches!(ended, Ok(Err(QueryError::Cancelled))),
+            "{:?}",
+            ended.map(|chunk| chunk.map(|chunk| chunk.is_some()))
+        );
+    }
+
     /// 트랜잭션 문장과 트랜잭션 안의 에러가 PostgreSQL 서버처럼 상태를 바꾼다. 읽기 전용이어도 된다.
     #[tokio::test]
     async fn fake_transaction_follows_begin_commit_and_error() {
@@ -1133,5 +2083,51 @@ mod tests {
             step("start transaction", TransactionStatus::InTransaction).await;
             step("commit", TransactionStatus::Idle).await;
         }
+    }
+
+    /// 저장점 문장(#71)은 PostgreSQL 서버처럼 트랜잭션 안에서만 받고, `rollback to`는 실패한 트랜잭션을 되살린다.
+    #[tokio::test]
+    async fn fake_savepoints_follow_postgres() {
+        let mut conn = FakeDriver::default().connect(&config()).await.unwrap();
+        let watch = conn.transaction_watch();
+        let mut step = async |sql: &str, ok: bool, expected: TransactionStatus| {
+            let result = conn.execute(sql).await;
+            assert_eq!(result.is_ok(), ok, "{sql}");
+            assert_eq!(watch.get(), expected, "{sql}");
+        };
+        step("SAVEPOINT dadb_edit", false, TransactionStatus::Idle).await;
+        step(
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            false,
+            TransactionStatus::Idle,
+        )
+        .await;
+        step("BEGIN", true, TransactionStatus::InTransaction).await;
+        step(
+            "SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step("fake error", false, TransactionStatus::Failed).await;
+        step(
+            "RELEASE SAVEPOINT dadb_edit",
+            false,
+            TransactionStatus::Failed,
+        )
+        .await;
+        step(
+            "ROLLBACK TO SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step(
+            "RELEASE SAVEPOINT dadb_edit",
+            true,
+            TransactionStatus::InTransaction,
+        )
+        .await;
+        step("COMMIT", true, TransactionStatus::Idle).await;
     }
 }

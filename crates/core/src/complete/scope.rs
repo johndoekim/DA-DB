@@ -150,13 +150,13 @@ pub(super) fn blocks(sql: &str, tokens: &[Token], slots: &[Option<RelationPlace>
 }
 
 /// `open` 괄호가 블록이면 바깥 관계를 보는지. CTE 본문(`AS (`, `AS MATERIALIZED (`)과 파생 테이블(관계 자리 바로 뒤의
-/// 괄호)은 보지 않는다. `LATERAL (`과 식 안의 괄호는 본다.
+/// 괄호)은 보지 않는다. `LATERAL (`, T-SQL `APPLY (`와 식 안의 괄호는 본다.
 fn sees_outside(sql: &str, tokens: &[Token], slots: &[Option<RelationPlace>], open: usize) -> bool {
     let Some(before) = open.checked_sub(1) else {
         return true;
     };
     let previous = &tokens[before];
-    if previous.is_word(sql, "lateral") {
+    if previous.is_word(sql, "lateral") || previous.is_word(sql, "apply") {
         return true;
     }
     !(previous.is_word(sql, "as")
@@ -228,7 +228,7 @@ pub(super) fn visible_relations(
     };
     finder.define_ctes();
     let block = blocks.at(before);
-    let (relations, sources) = match reach {
+    let (mut relations, sources): (Vec<RelationRef>, _) = match reach {
         Reach::Visible => (
             blocks
                 .visible(block)
@@ -247,7 +247,25 @@ pub(super) fn visible_relations(
             (relations, found.sources)
         }
     };
+    if dialect == SqlDialect::SqlServer {
+        drop_alias_targets(&mut relations);
+    }
     Visible { relations, sources }
+}
+
+/// T-SQL `UPDATE x SET … FROM t x`, `DELETE x FROM t x`의 첫 `x`는 관계가 아니라 뒤에서 붙인 별칭이다.
+fn drop_alias_targets(relations: &mut Vec<RelationRef>) {
+    let aliases: Vec<Box<str>> = relations
+        .iter()
+        .filter_map(|relation| relation.alias.clone())
+        .collect();
+    relations.retain(|relation| {
+        relation.alias.is_some()
+            || relation.schema.is_some()
+            || !aliases
+                .iter()
+                .any(|alias| same_name(alias, &relation.name, SqlDialect::SqlServer))
+    });
 }
 
 /// 관계를 찾는 데 쓰는 값.
@@ -337,6 +355,7 @@ impl Finder<'_> {
         while tokens.get(at).is_some_and(|token| is_prefix(sql, token)) {
             at += 1;
         }
+        at = self.after_top(at);
         while place == RelationPlace::WithAlias
             && tokens
                 .get(at)
@@ -378,6 +397,21 @@ impl Finder<'_> {
             name = identifier_name(sql, second, dialect);
             at += 2;
         }
+        // `DB.스키마.이름`
+        if dialect == SqlDialect::SqlServer
+            && schema.is_some()
+            && tokens
+                .get(at)
+                .is_some_and(|token| token.kind == TokenKind::Dot)
+            && let Some(third) = tokens
+                .get(at + 1)
+                .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))
+        {
+            schema = Some(name);
+            name = identifier_name(sql, third, dialect);
+            at += 2;
+        }
+        at = self.after_hint(at);
         // `FROM f(…)`는 함수다. `INTO t (열…)`, `TABLE t (…)`의 괄호는 열 목록이라 관계다.
         if place == RelationPlace::WithAlias
             && tokens
@@ -408,10 +442,47 @@ impl Finder<'_> {
         })
     }
 
-    /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`)와 문장 첫 낱말이 아닌
-    /// `TABLE`(`CREATE TABLE`)이다. 문장 첫 `TABLE t`(PostgreSQL)는 읽는다.
+    /// `at`이 T-SQL `TOP (식)`·`TOP 수`와 뒤의 `PERCENT`면 그 뒤(`DELETE TOP (10) t`), 아니면 `at`.
+    fn after_top(&self, at: usize) -> usize {
+        if self.dialect != SqlDialect::SqlServer || !self.word_at(at, "top") {
+            return at;
+        }
+        let after = self.after_parens(at + 1).unwrap_or(at + 2);
+        after + usize::from(self.word_at(after, "percent"))
+    }
+
+    /// `at`이 T-SQL 잠금 힌트 `WITH (…)`면 그 뒤, 아니면 `at`. `MERGE t WITH (HOLDLOCK) AS x`는 별칭이 힌트 뒤에 온다.
+    fn after_hint(&self, at: usize) -> usize {
+        if self.dialect != SqlDialect::SqlServer || !self.word_at(at, "with") {
+            return at;
+        }
+        self.after_parens(at + 1).unwrap_or(at)
+    }
+
+    /// `open`이 여는 괄호면 짝이 맞는 닫는 괄호의 뒤. 닫지 않았으면 글의 끝이다.
+    fn after_parens(&self, open: usize) -> Option<usize> {
+        let tokens = self.tokens.get(open..)?;
+        if tokens.first()?.kind != TokenKind::LParen {
+            return None;
+        }
+        let mut depth = 0_usize;
+        let close = tokens.iter().position(|token| {
+            match token.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        Some(close.map_or(self.tokens.len(), |close| open + close + 1))
+    }
+
+    /// 관계 자리 토큰이 쓰는 대상을 여는지. `INTO`(`INSERT INTO`, `SELECT … INTO`), T-SQL `INSERT t`와 문장 첫 낱말이
+    /// 아닌 `TABLE`(`CREATE TABLE`)이다. 문장 첫 `TABLE t`(PostgreSQL)는 읽는다.
     fn role_of(&self, slot: usize) -> RelationRole {
-        let target = self.word_at(slot, "into") || (slot > 0 && self.word_at(slot, "table"));
+        let target = self.word_at(slot, "into")
+            || self.word_at(slot, "insert")
+            || (slot > 0 && self.word_at(slot, "table"));
         if target {
             RelationRole::Target
         } else {

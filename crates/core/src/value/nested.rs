@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use unicode_segmentation::UnicodeSegmentation as _;
+
 use super::{UtcOffsetSource, Value, display_char};
 
 /// 배열 한 차원의 하한과 길이.
@@ -26,9 +28,15 @@ pub struct Array {
 
 impl Array {
     /// 차원과 원소로 만든다. 차원 길이의 곱이 원소 수와 다르면 `None`. 차원이 없으면 빈 배열이고 원소도
-    /// 없어야 한다.
+    /// 없어야 한다. 길이 0인 차원이 있으면 차원이 없는 빈 배열로 둔다(`PostgreSQL`이 빈 배열을 두는 모양이다).
     #[must_use]
     pub fn new(dims: Vec<ArrayDim>, elements: Vec<Value>) -> Option<Self> {
+        if dims.iter().any(|dim| dim.len == 0) {
+            return elements.is_empty().then(|| Self {
+                dims: Box::default(),
+                elements: Box::default(),
+            });
+        }
         let count = if dims.is_empty() {
             0
         } else {
@@ -147,14 +155,20 @@ impl Bounded {
 impl fmt::Write for Bounded {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for ch in s.chars() {
-            if self.chars >= self.max_chars {
-                self.truncated = true;
-                return Err(fmt::Error);
-            }
             let shown = match self.controls {
                 Controls::ToSpace => display_char(ch),
                 Controls::Keep => Some(ch),
             };
+            if self.chars >= self.max_chars {
+                // 앞 글자와 한 글자 묶음인 글자(결합 문자, 한글 자모)는 한도를 넘어도 마저 쓴다. 떼면 앞 글자만
+                // 남아 다른 글자로 보인다.
+                if let Some(shown) = shown.filter(|&shown| joins_last(&self.out, shown)) {
+                    self.out.push(shown);
+                    continue;
+                }
+                self.truncated = true;
+                return Err(fmt::Error);
+            }
             // 그리지 않는 글자(방향 제어 문자)는 글자 수에 넣지 않는다.
             if let Some(shown) = shown {
                 self.out.push(shown);
@@ -163,6 +177,19 @@ impl fmt::Write for Bounded {
         }
         Ok(())
     }
+}
+
+/// `ch`를 `out` 뒤에 붙이면 마지막 글자와 한 글자 묶음(grapheme cluster)이 되는지. 자르는 자리에서만 부른다.
+fn joins_last(out: &str, ch: char) -> bool {
+    let Some(last) = out.chars().next_back() else {
+        return false;
+    };
+    let mut pair = [0; 8];
+    let len = last.len_utf8();
+    last.encode_utf8(&mut pair);
+    ch.encode_utf8(&mut pair[len..]);
+    std::str::from_utf8(&pair[..len + ch.len_utf8()])
+        .is_ok_and(|pair| pair.graphemes(true).nth(1).is_none())
 }
 
 /// 배열·범위·복합 값을 화면에 보일 문자열로 만든다. `max_chars`글자를 넘으면 자르고 `…`를 붙인다.
@@ -252,7 +279,11 @@ fn write_dims(
             write_element(w, element, zone, Quoting::Array, limit)?;
         }
     } else {
-        let step: usize = inner.iter().map(|dim| dim.len).product();
+        // 원소 수가 맞는 배열이면 넘치지 않는다. 넘치면 쓸 원소가 없다.
+        let step = inner
+            .iter()
+            .try_fold(1_usize, |step, dim| step.checked_mul(dim.len))
+            .unwrap_or(0);
         if step > 0 {
             for (ix, chunk) in elements.chunks(step).enumerate() {
                 if ix > 0 {
@@ -368,6 +399,27 @@ mod tests {
 
     fn int_range(lower: RangeBound, upper: RangeBound) -> Range {
         Range::Bounded { lower, upper }
+    }
+
+    /// 23-7: 자르는 자리에 결합 문자가 걸려도 앞 글자와 떼지 않는다.
+    #[test]
+    fn cut_keeps_combining_marks_with_their_letter() {
+        let accented = list(vec![text("abce\u{301}x")]);
+        // `{abce`까지 5글자에서 자른다. 다음 U+0301은 e에 붙는다.
+        assert_eq!(accented.display_text(5, &FixedOffset::UTC), "{abce\u{301}…");
+
+        // 한글 자모(NFD)도 첫 자모에서 자르지 않는다.
+        let hangul = list(vec![text("ab"), text("\u{1112}\u{1161}\u{11AB}")]);
+        assert_eq!(
+            hangul.display_text(5, &FixedOffset::UTC),
+            "{ab,\u{1112}\u{1161}\u{11AB}…"
+        );
+
+        // 묶음이 아닌 다음 글자에서는 그대로 자른다.
+        assert_eq!(
+            list(vec![text("abcdef")]).display_text(5, &FixedOffset::UTC),
+            "{abcd…"
+        );
     }
 
     #[test]
@@ -517,6 +569,20 @@ mod tests {
         assert!(Array::new(vec![ArrayDim { lower: 1, len: 2 }], vec![Value::Int(1)]).is_none());
         assert!(Array::new(vec![], vec![Value::Int(1)]).is_none());
         let array = Array::new(vec![ArrayDim { lower: 3, len: 1 }], vec![Value::Int(1)]).unwrap();
+        // 길이 0인 차원이 있으면 원소가 없는 빈 배열(차원 0개)이다. 안쪽 차원 길이의 곱이 넘쳐도 된다(#75).
+        let huge = ArrayDim {
+            lower: 1,
+            len: usize::MAX,
+        };
+        let empty = Array::new(vec![ArrayDim { lower: 1, len: 0 }, huge, huge], vec![]).unwrap();
+        assert_eq!(empty.dims(), &[]);
+        assert!(
+            Array::new(
+                vec![huge, ArrayDim { lower: 1, len: 0 }],
+                vec![Value::Int(1)]
+            )
+            .is_none()
+        );
         assert_eq!(array.dims(), &[ArrayDim { lower: 3, len: 1 }]);
         assert_eq!(array.elements(), &[Value::Int(1)]);
     }

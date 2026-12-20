@@ -5,6 +5,8 @@
 mod cancel;
 mod catalog;
 mod connection;
+mod copy_out;
+mod ddl;
 mod decode;
 mod error;
 mod ready;
@@ -25,7 +27,7 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::cancel::CancelTarget;
 use crate::connection::PgConnection;
-use crate::error::connect_failure;
+use crate::error::{Farewell, connect_failure, read_only_check_error};
 use crate::ready::{Frames, ReadyLog, Watched};
 use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
 
@@ -85,6 +87,7 @@ impl Driver for PostgresDriver {
         let progress = Arc::new(HandshakeProgress::new());
         // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
         let log = Arc::new(ReadyLog::new());
+        let farewell = Arc::new(Farewell::default());
         let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress), Arc::clone(&log));
         let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
         // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
@@ -100,17 +103,32 @@ impl Driver for PostgresDriver {
                     let stream = tokio::net::UnixStream::connect(&path)
                         .await
                         .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-                    let client =
-                        handshake(&pg_config, stream, ssl_request, &log, &mut tracked, target)
-                            .await
-                            .map_err(failure)?;
+                    let client = handshake(
+                        &pg_config,
+                        stream,
+                        ssl_request,
+                        &log,
+                        &farewell,
+                        &mut tracked,
+                        target,
+                    )
+                    .await
+                    .map_err(failure)?;
                     return Ok((client, CancelTarget::Unix { path }));
                 }
                 // 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
                 let (stream, route) = dadb_driver_net::dial(target).await?;
-                let client = handshake(&pg_config, stream, ssl_request, &log, &mut tracked, target)
-                    .await
-                    .map_err(failure)?;
+                let client = handshake(
+                    &pg_config,
+                    stream,
+                    ssl_request,
+                    &log,
+                    &farewell,
+                    &mut tracked,
+                    target,
+                )
+                .await
+                .map_err(failure)?;
                 let cancel_target = CancelTarget::Route {
                     route,
                     host: target.host.clone(),
@@ -144,6 +162,7 @@ impl Driver for PostgresDriver {
             cancel_target,
             log,
             commit,
+            farewell,
         )))
     }
 }
@@ -170,12 +189,14 @@ fn base_config(
 }
 
 /// 맺은 소켓을 관찰기로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
-/// 쪽 호출이 에러를 돌려주므로 연결 작업의 결과는 버린다.
+/// 쪽 호출이 에러를 돌려준다. 연결 작업이 서버 에러로 끝나면(쉬는 연결을 서버가 FATAL로 끊음) 그 메시지만
+/// `farewell`에 남긴다.
 async fn handshake<S>(
     pg_config: &tokio_postgres::Config,
     stream: S,
     ssl_request: bool,
     log: &Arc<ReadyLog>,
+    farewell: &Arc<Farewell>,
     tracked: &mut TrackedConnect,
     target: &NetworkTarget,
 ) -> Result<Client, tokio_postgres::Error>
@@ -186,7 +207,12 @@ where
     // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
     let Ok(tls_connect) = MakeTlsConnect::<Watched<S>>::make_tls_connect(tracked, &target.host);
     let (client, connection) = pg_config.connect_raw(stream, tls_connect).await?;
-    tokio::spawn(connection);
+    let farewell = Arc::clone(farewell);
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            farewell.keep(&err);
+        }
+    });
     Ok(client)
 }
 
@@ -198,12 +224,12 @@ fn is_unix_socket(target: &NetworkTarget) -> bool {
 }
 
 /// 읽기 전용이 실제로 걸렸는지 서버에 묻는다. 연결 풀러가 시작 매개변수를 버리면 `off`가 나온다.
-/// 묻지 못한 경우도 쓰기가 되는 연결일 수 있으므로 실패로 본다.
+/// 묻지 못한 경우도 쓰기가 되는 연결일 수 있으므로 실패로 본다. 묻는 사이 연결이 끊겼으면 연결 실패다(#75).
 async fn verify_read_only(client: &Client) -> Result<(), ConnectError> {
     let messages = client
         .simple_query("SHOW transaction_read_only")
         .await
-        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+        .map_err(read_only_check_error)?;
     let applied = messages
         .iter()
         .any(|message| matches!(message, SimpleQueryMessage::Row(row) if row.get(0) == Some("on")));

@@ -4,12 +4,14 @@
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::TransactionStatus;
 use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
+use crate::result_panel::RerunFile;
 use crate::session::{RunId, Session};
 use crate::sql_tab::TabKey;
 
@@ -48,6 +50,52 @@ impl ConnectLabel {
     }
 }
 
+/// 실행한 글이 어디서 왔는지(#82).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOrigin {
+    /// 에디터 글. 서버 에러 위치로 에디터 커서를 옮긴다.
+    Editor,
+    /// 결과의 `서버에서 정렬`. 실행한 글은 원래 문장을 감싼 것이라 에러 위치가 에디터 글의 위치가 아니다.
+    ServerSort(ServerSort),
+    /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬했으면 감싼 글)이라
+    /// 에러 위치가 에디터 글의 위치가 아니다.
+    Export(RerunExport),
+}
+
+/// 다시 실행해 내보내는 실행(#83). 결과는 표에 붙이지 않고, 열 정보가 오면 바로 파일에 쓴다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerunExport {
+    /// 원래 문장. 서버에서 정렬한 결과를 다시 실행해도 다음 정렬·내보내기의 바탕은 감싼 글이 아니라 이 문장이다.
+    pub base: String,
+    /// 서버에서 정렬한 결과면 그 안내.
+    pub notice: Option<String>,
+    /// 쓸 파일과 방법. 결과 패널만 읽는다.
+    pub file: Arc<RerunFile>,
+}
+
+/// 결과 패널이 다시 실행해 내보내 달라고 한다(#83). `sql`은 마지막 결과를 낸 글이다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerunExportRequested {
+    pub sql: String,
+    pub export: RerunExport,
+}
+
+/// 서버에서 정렬해 다시 받는 실행(#82).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSort {
+    /// 감싼 원래 문장. 그 결과를 다시 정렬해 서버에 맡기면 감싼 글이 아니라 이 문장을 감싼다.
+    pub base: String,
+    /// 결과에 보일 안내(`서버에서 정렬했다(이름 내림차순)`).
+    pub notice: String,
+}
+
+/// 결과 패널이 서버에서 정렬해 달라고 한다(#82). `sql`은 원래 문장을 감싼 글이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSortRequested {
+    pub sql: String,
+    pub sort: ServerSort,
+}
+
 /// 연결 하나의 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다. 세션은 실행을
 /// 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다.
 pub struct LastRun {
@@ -62,6 +110,8 @@ pub struct LastRun {
     pub current: usize,
     /// 그 문장을 보내기 전의 트랜잭션 상태. 취소로 끝난 문장이 트랜잭션 전체를 되돌렸는지 볼 때 쓴다(28-1).
     pub before_statement: TransactionStatus,
+    /// 글이 어디서 왔는지. 에디터 글일 때만 에러 위치로 커서를 옮긴다.
+    pub origin: RunOrigin,
 }
 
 /// 커밋·롤백이나 커밋 방식 바꾸기를 세션에 보내고 답을 기다리는 중(#63). 답이 오면 `tab`의 알림 줄에 결과를
@@ -70,6 +120,16 @@ pub struct TransactionCommand {
     pub run: RunId,
     /// 단추를 누른 탭(그때 고른 탭).
     pub tab: TabKey,
+}
+
+/// 셀 편집 저장을 세션에 보내고 답을 기다리는 중(#71). 그동안 연결은 바쁘다: 다른 실행, 커밋·롤백, 커밋 방식
+/// 바꾸기를 받지 않는다. 답은 `tab`의 결과 패널이 받는다.
+pub struct SaveCommand {
+    pub run: RunId,
+    /// 저장한 결과의 탭.
+    pub tab: TabKey,
+    /// 첫 문장. "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
+    pub first: String,
 }
 
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
@@ -91,6 +151,8 @@ pub struct LiveConnection {
     pub last_run: Option<LastRun>,
     /// 답을 기다리는 커밋·롤백이나 커밋 방식 바꾸기(#63).
     pub transaction_command: Option<TransactionCommand>,
+    /// 답을 기다리는 셀 편집 저장(#71).
+    pub saving: Option<SaveCommand>,
 }
 
 impl LiveConnection {
@@ -105,6 +167,7 @@ impl LiveConnection {
             events: None,
             last_run: None,
             transaction_command: None,
+            saving: None,
         }
     }
 

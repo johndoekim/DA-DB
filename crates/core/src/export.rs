@@ -1,7 +1,23 @@
-//! 결과를 글자 표(탭 구분, CSV)로 쓰는 칸 하나. 복사(탭 구분)와 CSV 내보내기가 쓴다.
+//! 결과를 파일·클립보드에 쓰는 값 글자. I/O가 없는 순수 함수다.
 //!
-//! 칸에 나누는 글자, 줄바꿈, `"`가 있으면 `"`로 감싸고 안의 `"`는 `""`로 쓴다(RFC 4180). 엑셀에 붙여
-//! 넣거나 열 때 칸이 어긋나지 않게 하기 위해서다.
+//! 글자 표(탭 구분, CSV)는 이 파일에 있다. 칸에 나누는 글자, 줄바꿈, `"`가 있으면 `"`로 감싸고 안의 `"`는 `""`로
+//! 쓴다(RFC 4180). 엑셀에 붙여 넣거나 열 때 칸이 어긋나지 않게 하기 위해서다. JSON, SQL `INSERT`, XLSX는 하위
+//! 모듈에 있다(#83).
+
+#[cfg(test)]
+mod format_tests;
+mod json;
+mod sql;
+mod xlsx;
+
+pub use json::{json_keys, write_json_string, write_json_value};
+pub(crate) use sql::{Escapes, write_literal};
+pub use sql::{insert_prefix, write_sql_literal};
+pub use xlsx::{
+    XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS, XLSX_MAX_ROWS, XLSX_ROOT_RELS,
+    XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell, write_xlsx_cell, write_xlsx_header,
+    xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
+};
 
 use crate::value::{UtcOffsetSource, Value};
 
@@ -13,17 +29,50 @@ pub const CSV_BOM: &str = "\u{feff}";
 pub enum TextTable {
     /// 탭으로 나누고 줄은 `\n`으로 끝낸다. 클립보드에 쓴다.
     Tsv,
-    /// 쉼표로 나누고 줄은 `\r\n`으로 끝낸다(RFC 4180). 파일에 쓴다.
-    Csv,
+    /// 고른 글자로 나누고 줄은 `\r\n`으로 끝낸다(RFC 4180). 파일에 쓴다.
+    Csv(CsvSeparator),
+}
+
+/// CSV 파일의 칸 나누는 글자(#83 23-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CsvSeparator {
+    /// 쉼표. RFC 4180과 같다.
+    #[default]
+    Comma,
+    /// 세미콜론. 소수점이 쉼표인 지역의 엑셀이 쓴다.
+    Semicolon,
+    /// 탭.
+    Tab,
+    /// 세로 막대(`|`).
+    Pipe,
+}
+
+impl CsvSeparator {
+    /// 모든 구분자(고르는 창의 순서).
+    pub const ALL: [Self; 4] = [Self::Comma, Self::Semicolon, Self::Tab, Self::Pipe];
+
+    /// 나누는 글자.
+    #[must_use]
+    pub const fn char(self) -> char {
+        match self {
+            Self::Comma => ',',
+            Self::Semicolon => ';',
+            Self::Tab => '\t',
+            Self::Pipe => '|',
+        }
+    }
 }
 
 impl TextTable {
+    /// 쉼표로 나누는 CSV.
+    pub const CSV: Self = Self::Csv(CsvSeparator::Comma);
+
     /// 칸을 나누는 글자.
     #[must_use]
     pub const fn separator(self) -> char {
         match self {
             Self::Tsv => '\t',
-            Self::Csv => ',',
+            Self::Csv(separator) => separator.char(),
         }
     }
 
@@ -32,7 +81,7 @@ impl TextTable {
     pub const fn line_end(self) -> &'static str {
         match self {
             Self::Tsv => "\n",
-            Self::Csv => "\r\n",
+            Self::Csv(_) => "\r\n",
         }
     }
 
@@ -104,15 +153,15 @@ mod tests {
 
     #[test]
     fn csv_quotes_commas_and_newlines() {
-        assert_eq!(field(&text("a,b"), TextTable::Csv), "\"a,b\"");
-        assert_eq!(field(&text("줄\n바꿈"), TextTable::Csv), "\"줄\n바꿈\"");
-        assert_eq!(field(&text("a\rb"), TextTable::Csv), "\"a\rb\"");
-        assert_eq!(field(&text("x\"y"), TextTable::Csv), "\"x\"\"y\"");
-        assert_eq!(field(&text("a\tb"), TextTable::Csv), "a\tb");
-        assert_eq!(field(&Value::Null, TextTable::Csv), "");
+        assert_eq!(field(&text("a,b"), TextTable::CSV), "\"a,b\"");
+        assert_eq!(field(&text("줄\n바꿈"), TextTable::CSV), "\"줄\n바꿈\"");
+        assert_eq!(field(&text("a\rb"), TextTable::CSV), "\"a\rb\"");
+        assert_eq!(field(&text("x\"y"), TextTable::CSV), "\"x\"\"y\"");
+        assert_eq!(field(&text("a\tb"), TextTable::CSV), "a\tb");
+        assert_eq!(field(&Value::Null, TextTable::CSV), "");
 
         let mut name = String::new();
-        write_name(&mut name, "x,y", TextTable::Csv);
+        write_name(&mut name, "x,y", TextTable::CSV);
         assert_eq!(name, "\"x,y\"");
     }
 
@@ -120,9 +169,9 @@ mod tests {
     fn fields_append_to_existing_text() {
         let mut out = "id,".to_owned();
 
-        write_field(&mut out, &text("a,b"), TextTable::Csv, &FixedOffset::UTC);
-        out.push(TextTable::Csv.separator());
-        write_name(&mut out, "plain", TextTable::Csv);
+        write_field(&mut out, &text("a,b"), TextTable::CSV, &FixedOffset::UTC);
+        out.push(TextTable::CSV.separator());
+        write_name(&mut out, "plain", TextTable::CSV);
 
         assert_eq!(out, "id,\"a,b\",plain");
     }

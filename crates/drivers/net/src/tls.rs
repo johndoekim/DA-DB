@@ -120,21 +120,30 @@ pub fn other_failure(
 
 /// CA 인증서 파일(PEM)을 읽는다. 여러 인증서(중간과 루트를 이어 붙인 묶음)도 모두 읽는다.
 ///
+/// 묶음에 rustls가 받지 못하는 인증서가 있으면 libpq처럼 건너뛰고 나머지로 검증한다. 건너뛴 것이 바로 서버의
+/// CA였다면 핸드셰이크에서 "발급 기관을 모른다"로 실패한다.
+///
 /// # Errors
 ///
-/// 파일이 없거나 PEM 인증서가 없으면 [`TlsFailure::CaFile`].
+/// 파일이 없거나, PEM이 깨졌거나, 받을 수 있는 인증서가 하나도 없으면 [`TlsFailure::CaFile`].
 pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
     let failure = |reason: String| TlsFailure::CaFile {
         path: path.to_owned(),
         reason,
     };
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(path).map_err(|err| failure(pem_error_text(&err)))? {
-        let cert = cert.map_err(|err| failure(pem_error_text(&err)))?;
-        roots.add(cert).map_err(|err| failure(err.to_string()))?;
-    }
-    if roots.is_empty() {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|err| failure(pem_error_text(&err)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| failure(pem_error_text(&err)))?;
+    if certs.is_empty() {
         return Err(failure("PEM 인증서가 없다".to_owned()));
+    }
+    let mut roots = RootCertStore::empty();
+    let (_, skipped) = roots.add_parsable_certificates(certs);
+    if roots.is_empty() {
+        return Err(failure(format!(
+            "읽을 수 있는 인증서가 없다(읽지 못한 인증서 {skipped}개)"
+        )));
     }
     Ok(roots)
 }
@@ -146,9 +155,17 @@ fn pem_error_text(err: &pem::Error) -> String {
     }
 }
 
-/// 인증서를 검증하지 않는 검증기("가능하면", "필수"). 핸드셰이크 서명은 확인한다.
+/// 인증서를 검증하지 않는 검증기("가능하면", "필수").
+///
+/// 핸드셰이크 서명은 확인한다. 그래야 남의 인증서를 내미는 서버를 거른다(PostgreSQL의 채널 바인딩이 인증서에 기댄다). 다만
+/// 인증서를 해석하지 못하면 확인하지 않는다. SQL Server가 스스로 만드는 인증서는 X.509 v1이라 `webpki`가 읽지 못한다(#76).
 #[derive(Debug)]
 struct NoVerification(Arc<CryptoProvider>);
+
+/// 서명을 확인할 수 있는 인증서인지.
+fn is_readable(cert: &CertificateDer<'_>) -> bool {
+    ParsedCertificate::try_from(cert).is_ok()
+}
 
 impl ServerCertVerifier for NoVerification {
     fn verify_server_cert(
@@ -168,6 +185,9 @@ impl ServerCertVerifier for NoVerification {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if !is_readable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
         verify_tls12_signature(
             message,
             cert,
@@ -182,6 +202,9 @@ impl ServerCertVerifier for NoVerification {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if !is_readable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
         verify_tls13_signature(
             message,
             cert,
@@ -260,9 +283,18 @@ impl ServerCertVerifier for CaChainOnly {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use dadb_core::{TlsFailure, TlsMode};
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+    use rustls::version::{TLS12, TLS13};
+    use rustls::{
+        CertificateError, ClientConnection, ServerConfig, ServerConnection,
+        SupportedProtocolVersion,
+    };
 
     use super::{certificate_failure, client_config, load_ca_roots};
 
@@ -313,6 +345,33 @@ mod tests {
         fs::write(&bundle, text).unwrap();
 
         assert_eq!(load_ca_roots(&bundle).unwrap().len(), 2);
+    }
+
+    /// base64는 맞지만 인증서가 아닌 블록. PEM으로는 읽히고 rustls가 받지 못한다.
+    const NOT_A_CERTIFICATE: &str =
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    /// libpq처럼 읽지 못하는 인증서는 건너뛰고 나머지로 검증한다.
+    #[test]
+    fn bundle_skips_unparsable_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle.pem");
+        let text = format!("{NOT_A_CERTIFICATE}{}", ca_certificate("루트 CA").pem());
+        fs::write(&bundle, text).unwrap();
+
+        assert_eq!(load_ca_roots(&bundle).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bundle_without_usable_certificate_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle.pem");
+        fs::write(&bundle, NOT_A_CERTIFICATE).unwrap();
+
+        let (_, reason) = ca_file_reason(load_ca_roots(&bundle));
+
+        assert!(reason.contains("읽을 수 있는 인증서가 없다"), "{reason}");
+        assert!(reason.contains("1개"), "{reason}");
     }
 
     #[test]
@@ -388,6 +447,76 @@ mod tests {
         assert!(matches!(failure(E::Revoked), Some(TlsFailure::Revoked)));
         assert!(failure(E::BadSignature).is_none());
         assert!(certificate_failure(&rustls::Error::General("x".into()), "h").is_none());
+    }
+
+    /// 서버가 인증서 하나만 내민다. 열쇠가 인증서의 것인지 보지 않는다.
+    #[derive(Debug)]
+    struct Presents(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Presents {
+        fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// `certificate`를 내밀고 `key`로 서명하는 서버와 핸드셰이크한다.
+    fn handshake(
+        version: &'static SupportedProtocolVersion,
+        certificate: CertificateDer<'static>,
+        key: &KeyPair,
+    ) -> Result<(), rustls::Error> {
+        let provider = rustls::crypto::ring::default_provider();
+        let key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::try_from(key.serialize_der()).unwrap())
+            .unwrap();
+        let presented = Arc::new(CertifiedKey::new(vec![certificate], key));
+        let server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Presents(presented)));
+        let client_config = client_config(&TlsMode::Require).unwrap();
+        let name = ServerName::try_from("db.example.test").unwrap();
+        let mut client = ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+        while client.is_handshaking() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            server.process_new_packets()?;
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            client.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// 인증서를 검증하지 않는 모드도 남의 인증서를 내미는 서버는 거른다. 해석하지 못하는 인증서(SQL Server의 X.509 v1)는
+    /// 서명을 확인할 수 없어 그대로 받는다.
+    #[test]
+    fn unverified_mode_still_checks_key_ownership() {
+        let own = KeyPair::generate().unwrap();
+        let other = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["db.example.test".to_owned()]).unwrap();
+        let certificate = params.self_signed(&own).unwrap().der().clone();
+        let unreadable = CertificateDer::from(vec![0x30, 0x00]);
+
+        for version in [&TLS12, &TLS13] {
+            handshake(version, certificate.clone(), &own).unwrap();
+            let stolen = handshake(version, certificate.clone(), &other);
+            assert!(
+                matches!(
+                    stolen,
+                    Err(rustls::Error::InvalidCertificate(
+                        CertificateError::BadSignature
+                    ))
+                ),
+                "{stolen:?}"
+            );
+            handshake(version, unreadable.clone(), &other).unwrap();
+        }
     }
 
     #[test]

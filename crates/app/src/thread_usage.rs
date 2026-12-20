@@ -315,6 +315,18 @@ mod tests {
         );
     }
 
+    /// 앞은 정했는지(control), 뒤는 켰는지(state)의 비트다. 다른 비트는 다른 설정이다.
+    #[test]
+    fn power_throttling_reads_only_the_execution_speed_bit() {
+        let read = |control, state| PowerThrottling::from_masks(control, state, 0b01);
+
+        assert_eq!(read(0b00, 0b00), PowerThrottling::Default);
+        assert_eq!(read(0b10, 0b11), PowerThrottling::Default);
+        assert_eq!(read(0b01, 0b00), PowerThrottling::Off);
+        assert_eq!(read(0b11, 0b10), PowerThrottling::Off);
+        assert_eq!(read(0b01, 0b01), PowerThrottling::On);
+    }
+
     #[test]
     fn power_throttling_reads_back_off_after_disabling() {
         assert!(disable_power_throttling());

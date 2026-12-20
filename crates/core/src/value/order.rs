@@ -26,7 +26,7 @@ const MICROS_PER_DAY: i128 = 86_400 * MICROS_PER_SECOND;
 /// - `Float`: `NaN`이 가장 크고 `NaN`끼리는 같다. `-0`과 `0`은 같다.
 /// - `Decimal`: 수로 비교한다. `-Infinity` < 수 < `Infinity` < `NaN` < 수로 읽지 못하는 글자.
 /// - 문자열(`Text`, `Json`, `Other`): 코드 포인트 순서. `Bytes`, `Uuid`: 바이트 순서.
-/// - `TimestampTz`: 시점. `TimeTz`: UTC로 바꾼 시각, 같으면 동쪽 오프셋이 큰 쪽이 앞.
+/// - `TimestampTz`: 시점(값에 든 오프셋은 보지 않는다). `TimeTz`: UTC로 바꾼 시각, 같으면 동쪽 오프셋이 큰 쪽이 앞.
 /// - `Interval`: 한 달을 30일로 친 전체 길이. `Inet`: 주소 종류, 짧은 접두어만큼의 주소, 접두어 길이,
 ///   주소 전체(PostgreSQL과 같다).
 /// - 배열·범위·복합: 출력 글자의 순서(`timestamptz` 원소는 UTC로 쓴다).
@@ -105,10 +105,10 @@ fn compare_same(a: &Value, b: &Value) -> Ordering {
         (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
         (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
         (Value::Date(a), Value::Date(b)) => a.days().cmp(&b.days()),
-        (Value::Time(a), Value::Time(b)) => a.micros().cmp(&b.micros()),
+        (Value::Time(a), Value::Time(b)) => a.cmp(b),
         (Value::TimeTz(a), Value::TimeTz(b)) => compare_timetz(*a, *b),
-        (Value::Timestamp(a), Value::Timestamp(b)) => a.micros().cmp(&b.micros()),
-        (Value::TimestampTz(a), Value::TimestampTz(b)) => a.micros().cmp(&b.micros()),
+        (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
+        (Value::TimestampTz(a), Value::TimestampTz(b)) => a.utc().cmp(&b.utc()),
         (Value::Interval(a), Value::Interval(b)) => interval_span(*a).cmp(&interval_span(*b)),
         (Value::Inet(a), Value::Inet(b)) => compare_inet(*a, *b),
         (Value::Array(_), Value::Array(_))
@@ -121,7 +121,7 @@ fn compare_same(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn compare_float(a: f64, b: f64) -> Ordering {
+pub(crate) fn compare_float(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -243,6 +243,16 @@ impl Ord for Finite<'_> {
     }
 }
 
+/// `Decimal` 글자 둘을 수로 비교한다. [`compare_values`]가 `Decimal`끼리 쓰는 순서와 같다.
+pub(crate) fn compare_decimal_text(a: &str, b: &str) -> Ordering {
+    decimal_key(a).cmp(&decimal_key(b))
+}
+
+/// `text`가 유한한 십진수(`-12.50`, `+3`, `.5`)로 읽히는지. 지수(`1e5`)와 `NaN`·`Infinity`는 아니다.
+pub(crate) fn is_finite_decimal(text: &str) -> bool {
+    matches!(decimal_key(text), DecimalKey::Finite(_))
+}
+
 fn decimal_key(text: &str) -> DecimalKey<'_> {
     match text {
         "NaN" => return DecimalKey::NaN,
@@ -278,7 +288,10 @@ mod tests {
 
     use super::compare_values;
     use crate::result::{ColumnInfo, ColumnKind, ResultChunk, ResultRows, SortDirection};
-    use crate::value::{Array, ArrayDim, Date, Inet, InetKind, Interval, Time, TimeTz, Value};
+    use crate::value::{
+        Array, ArrayDim, Date, Inet, InetKind, Interval, Time, TimeTz, Timestamp, TimestampTz,
+        Value,
+    };
 
     fn rows_of(values: Vec<Value>) -> ResultRows {
         let mut rows = ResultRows::new(Arc::from([ColumnInfo::new("v", "x", ColumnKind::Other)]));
@@ -453,6 +466,37 @@ mod tests {
         assert_eq!(compare_values(&timetz(12, 9 * 3600), &timetz(12, 0)), Less);
         // UTC로 같은 시각이면 동쪽 오프셋이 큰 쪽이 앞이다.
         assert_eq!(compare_values(&timetz(12, 9 * 3600), &timetz(3, 0)), Less);
+    }
+
+    /// 마이크로초가 같으면 100나노초 자리로 가른다. 시점이 같으면 값에 든 오프셋이 달라도 같다.
+    #[test]
+    fn times_compare_to_the_last_tick() {
+        let day = Date::from_days(20_000);
+        let time = |ticks| Time::from_ticks(ticks).unwrap();
+        let at = |ticks| TimestampTz::from_utc(day, time(ticks)).unwrap();
+        assert_eq!(
+            compare_values(&Value::Time(time(11)), &Value::Time(time(12))),
+            Less
+        );
+        assert_eq!(
+            compare_values(
+                &Value::Timestamp(Timestamp::new(day, time(11)).unwrap()),
+                &Value::Timestamp(Timestamp::new(day, time(12)).unwrap())
+            ),
+            Less
+        );
+        let east = at(11).with_offset_minutes(540);
+        assert_eq!(
+            compare_values(&Value::TimestampTz(east), &Value::TimestampTz(at(12))),
+            Less
+        );
+        assert_eq!(
+            compare_values(
+                &Value::TimestampTz(east),
+                &Value::TimestampTz(at(11).with_offset_minutes(-60))
+            ),
+            Equal
+        );
     }
 
     #[test]

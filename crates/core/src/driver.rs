@@ -4,12 +4,16 @@
 //! 맡는 작업을 tokio에 띄우므로 런타임 밖에서 부르면 동작하지 않는다.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::catalog::{ColumnMeta, RelationInfo, SchemaInfo};
+use crate::catalog::{
+    ColumnMeta, Ddl, DdlTarget, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
+    RelationDetails, RelationInfo, SchemaInfo,
+};
 use crate::connection::{ConnectionConfig, TargetKind};
-use crate::error::{CancelError, ConnectError, QueryError};
-use crate::result::{ColumnInfo, ResultChunk};
+use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
+use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
 use crate::transaction::{CommitMode, TransactionWatch};
 
@@ -50,6 +54,20 @@ pub trait Driver: Send + Sync {
     /// 거짓이다. MySQL·SQLite는 읽기 취소가 그 문장만 멈춰 참이다.
     fn read_cancel_keeps_transaction(&self) -> bool {
         false
+    }
+
+    /// `path`에 빈 DB 파일을 새로 만든다. 파일 DB 드라이버만 구현한다. 사용자가 새 파일을 고를 때만 부르고,
+    /// 연결할 때는 부르지 않는다(없는 파일로 연결하면 거절한다).
+    ///
+    /// 이미 있는 파일은 건드리지 않고 거절한다. 사용자가 OS 저장 창에서 바꾸기를 골라도 그렇다.
+    ///
+    /// # Errors
+    ///
+    /// 파일 DB 드라이버가 아니면 [`CreateFileError::Unsupported`](기본값), 파일이 이미 있으면
+    /// [`CreateFileError::Exists`], 만들거나 쓰지 못하면 [`CreateFileError::Io`].
+    async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        let _ = path;
+        Err(CreateFileError::Unsupported)
     }
 }
 
@@ -127,6 +145,13 @@ pub trait Connection: Send {
     /// 서버에 알리지 못하면(MySQL `SET autocommit`) 그 에러. 그때 커밋 방식은 그대로다.
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
 
+    /// 연결을 버리기 직전에 서버에 끝 인사를 한다(MySQL `COM_QUIT`, #75). 서버가 연결을 비정상 끊김으로 세지 않게
+    /// 한다. 기본 구현은 아무것도 하지 않는다(PostgreSQL 드라이버는 연결을 버리면 스스로 인사한다).
+    ///
+    /// 열린 결과가 남았으면 서버가 아직 보내는 중이라 인사하지 않아도 된다. 실패해도 알리지 않는다. 부르는 쪽은 짧은
+    /// 한도로 기다린 뒤 연결을 버린다.
+    async fn close(&mut self) {}
+
     /// 문장 하나를 실행한다.
     ///
     /// 열이 있는 결과는 [`Execution::Rows`]로 돌려주고, 행은 [`ResultStream::next_chunk`]로 당겨
@@ -183,6 +208,68 @@ pub trait Connection: Send {
     ///
     /// [`Connection::schemas`]와 같다.
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;
+
+    /// `parent` 아래에 트리가 보일 객체 묶음과 그 순서. 이 DB에 없는 종류는 넣지 않는다(SQLite에는 함수가
+    /// 없다 등). 화면은 여기 없는 묶음을 [`Connection::objects`]로 부르지 않는다.
+    ///
+    /// 연결을 맺은 뒤 바뀌지 않는다. 서버 종류에 따라 다를 수 있다(MariaDB에만 시퀀스가 있다).
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];
+
+    /// `scope` 안의 `group` 객체. 이름순이고 이름이 없는 것은 뒤다. 없는 스키마나 관계, 그 자리에 없는
+    /// 묶음은 빈 목록이다. 정보([`ObjectInfo::detail`])는 늘 `group`의 것이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError>;
+
+    /// `group` 객체의 이름이 스키마 안에서 하나인지 관계 안에서 하나인지. 화면이 이름을 넣을 때 스키마를
+    /// 붙일지 정한다([`scoped_name`](crate::scoped_name)). 연결을 맺은 뒤 바뀌지 않는다.
+    fn name_scope(&self, group: ObjectGroup) -> NameScope;
+
+    /// `target`의 DDL([`Ddl::from_statements`]). 이름 표기는 DB가
+    /// 준 글을 따르고(MySQL `SHOW CREATE`의 백틱, SQLite `sqlite_schema`의 글), 드라이버가 짓는 이름은 그 DB에서 다시 실행할
+    /// 수 있게 감싼다. 없는 대상은 [`Ddl::Missing`]이고, 글을 보일 수 없으면 [`Ddl::Unavailable`]이다. 화면은 트리
+    /// 연결에서만 부르고, 읽기만 한다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;
+
+    /// 관계 하나의 정보(열의 기본값과 주석, 행 수 어림, 크기, 저장 방식, 주석). 없는 관계는 `None`이다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError>;
+
+    /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
+    /// `None`이다. 이름이 아닌 출처([`ColumnOrigin::Numbered`], [`ColumnOrigin::Described`])를 주는 드라이버가 구현한다. 기본
+    /// 구현은 이름 출처를 그대로 돌려주고 나머지는 `None`으로 둔다.
+    ///
+    /// 화면은 편집을 시작할 때 트리 연결에서 부른다. 번호는 같은 DB의 어느 연결에서나 같다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn column_origins(
+        &mut self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Option<OriginName>>, QueryError> {
+        Ok(columns
+            .iter()
+            .map(|column| column.origin.as_ref().and_then(ColumnOrigin::name).cloned())
+            .collect())
+    }
 }
 
 /// 문장을 실행한 결과.
@@ -208,6 +295,11 @@ pub enum CommandOutcome {
     /// PostgreSQL 서버는 실패한 트랜잭션의 `COMMIT`을 에러 없이 롤백으로 끝낸다. 사용자는 커밋됐다고 볼 수
     /// 있어서 화면이 따로 알린다.
     CommitRolledBack,
+    /// 커밋 문장을 보냈지만 트랜잭션이 아직 열려 있다. 에러가 아니다.
+    ///
+    /// SQL Server의 `BEGIN TRAN`은 겹쳐 쓸 수 있고(수동 커밋이면 하나만 써도 겹친다) `COMMIT`은 안쪽 하나만 닫는다. 바깥까지
+    /// 닫아야 저장되므로, 커밋됐다고 보지 않게 화면이 따로 알린다.
+    CommitLeftOpen,
 }
 
 impl fmt::Debug for Execution<'_> {
@@ -272,6 +364,31 @@ pub trait ResultStream: Send {
     /// 결과의 끝을 이미 읽었으면 `true`. 그 뒤 [`ResultStream::next_chunk`]는 `Ok(None)`이다. 에러를
     /// 돌려준 뒤에도 `true`다.
     fn finished(&self) -> bool;
+
+    /// 같은 문장의 다음 결과로 넘어간다(#76). 문장 하나가 결과를 여러 개 내는 DB가 있다(MySQL `CALL`, SQL Server 배치).
+    /// `true`면 [`ResultStream::columns`]와 [`ResultStream::next_chunk`]가 다음 결과의 것이다. 열이 없는 문장의 완료는
+    /// 건너뛴다. 결과가 더 없으면 문장 전체가 끝난 것이고 `false`다. 에러를 한 번 돌려준 뒤와 끝난 뒤에는 계속
+    /// `false`다.
+    ///
+    /// 지금 결과의 행을 다 받은 뒤(`next_chunk`가 `None`이거나 [`ResultStream::finished`])에 부른다.
+    ///
+    /// [`ResultStream::next_chunk`]처럼 어느 `await`에서 버려도 된다. 다시 부르면 이어 간다.
+    ///
+    /// 기본은 `false`다(문장 하나에 결과가 하나뿐인 DB).
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::execute`]와 같다. 앞 결과를 다 받은 뒤 문장의 나머지에서 난 에러도 여기서 돌려준다.
+    async fn next_result(&mut self) -> Result<bool, QueryError> {
+        Ok(false)
+    }
+
+    /// 남은 행을 드라이버가 모두 받아 두었으면 `true`(#75, 28-8). 서버(DB 엔진)는 이 결과를 위해 더 하는 일이 없고
+    /// 잠금도 쥐지 않으므로, 세션은 이 결과를 오래 열어 두어도 닫지 않는다. 마지막 [`ResultStream::next_chunk`]를
+    /// 부를 때의 값이다. 기본은 `false`다(남은 행을 서버가 보내는 중이거나 보내려고 기다린다).
+    fn fully_read(&self) -> bool {
+        false
+    }
 }
 
 /// 실행 중인 쿼리를 멈추는 핸들.
@@ -282,17 +399,23 @@ pub trait CancelHandle: Send + Sync {
     /// 드라이버는 이 표시로 서버의 "쿼리 취소" 에러가 사용자 취소([`QueryError::Cancelled`])인지
     /// 시간 초과 같은 서버 에러인지 가린다. [`Connection::execute`]는 표시를 지우지 않는다. 실행을
     /// 시작한 뒤에 지우면 그사이 온 취소 요청이 지워질 수 있기 때문이다.
+    ///
+    /// 표시가 있으면 [`Connection::execute`]는 새 문장을 서버에 보내지 않고 [`QueryError::Cancelled`]를 돌려준다.
+    /// 앞 결과를 버리는 동안 누른 취소는 앞 문장에 닿으므로, 보내면 그 취소를 잃는다(#75, 27-12).
     fn reset(&self);
 
     /// 서버에 취소를 요청한다.
     ///
-    /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 다만 [`CancelHandle::reset`] 뒤 아직 시작하지 않은 문장은 드라이버가
-    /// 할 수 있으면 멈춘다(SQLite 드라이버). 서버가 실제로 멈췄는지는 알려 주지 않는다. 멈춘 쿼리를 기다리던 호출이
+    /// 실행 중인 쿼리가 없으면 아무 일도 하지 않는다. 다만 [`CancelHandle::reset`] 뒤 아직 보내지 않은 문장은 보내지
+    /// 않는다(표시, [`CancelHandle::reset`]). 서버가 실제로 멈췄는지는 알려 주지 않는다. 멈춘 쿼리를 기다리던 호출이
     /// [`QueryError::Cancelled`]를 돌려준다.
     ///
     /// **서버가 요청을 처리한 뒤에 돌아온다.** 보내기만 하고 돌아오면 안 된다. 세션은 이것이 돌아온 뒤에
     /// 다음 문장을 보내서, 늦게 닿은 취소가 다음 문장을 멈추지 않게 한다. 취소가 연결(백엔드)을 가리키는
     /// DB(PostgreSQL의 `CancelRequest`, `MySQL`의 `KILL QUERY`)에서 이 순서가 중요하다.
+    ///
+    /// 취소를 **같은 연결로** 보내는 프로토콜(SQL Server의 Attention)은 보낸 뒤 바로 돌아와도 된다. 순서를 연결이
+    /// 정하므로, 드라이버가 취소의 확인을 읽은 뒤에만 다음 문장을 보내면 같은 약속이 지켜진다.
     ///
     /// # Errors
     ///
@@ -302,9 +425,15 @@ pub trait CancelHandle: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
 
-    use super::{CancelHandle, Connection, Driver, Execution};
+    use super::{CancelHandle, Connection, Driver, Execution, TargetForm};
+    use crate::connection::ConnectionConfig;
+    use crate::error::{ConnectError, CreateFileError};
+    use crate::sql_check::SqlDialect;
 
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
@@ -316,5 +445,42 @@ mod tests {
         assert_send::<Box<dyn Connection>>();
         assert_send::<Execution<'static>>();
         assert_send_sync::<Arc<dyn CancelHandle>>();
+    }
+
+    /// 필수 함수만 구현한 드라이버.
+    struct Minimal;
+
+    #[async_trait::async_trait]
+    impl Driver for Minimal {
+        fn id(&self) -> &'static str {
+            "minimal"
+        }
+        fn name(&self) -> &'static str {
+            "Minimal"
+        }
+        fn target_form(&self) -> TargetForm {
+            TargetForm::File
+        }
+        fn dialect(&self) -> SqlDialect {
+            SqlDialect::Sqlite
+        }
+        async fn connect(
+            &self,
+            _config: &ConnectionConfig,
+        ) -> Result<Box<dyn Connection>, ConnectError> {
+            Err(ConnectError::UnsupportedTarget)
+        }
+    }
+
+    #[test]
+    fn default_create_file_is_unsupported() {
+        let driver = Minimal;
+        let created = driver.create_file(Path::new("new.db"));
+        let Poll::Ready(created) = pin!(created).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("기본 구현은 기다리지 않는다");
+        };
+
+        assert!(matches!(created, Err(CreateFileError::Unsupported)));
     }
 }

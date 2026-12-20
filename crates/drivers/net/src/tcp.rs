@@ -8,8 +8,9 @@ use std::net::SocketAddr;
 
 use tokio::net::{TcpSocket, TcpStream};
 
-/// 호스트의 주소를 조회해 차례로 연결한다. 앞 주소에 실패하면 다음 주소로 간다(tokio-postgres와 같다).
-/// 연결한 주소를 함께 돌려준다.
+/// 호스트의 주소를 조회해 차례로 연결한다. 앞 주소에 TCP 연결이 실패할 때만 다음 주소로 간다. tokio-postgres는
+/// 주소마다 TLS와 인증까지 해 보고 실패하면 다음 주소로 가지만, 여기서는 TCP 연결만 본다(인증은 드라이버가 맺은
+/// 연결 위에서 한 번 한다). 연결한 주소를 함께 돌려준다.
 ///
 /// # Errors
 ///
@@ -26,8 +27,9 @@ pub(crate) async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream,
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "호스트의 주소를 찾지 못했다")))
 }
 
-/// 주소 하나로 연결한다. tokio-postgres가 하던 소켓 설정을 그대로 한다: 작은 메시지를 모으지 않고 바로
-/// 보내고(nodelay), 오래 조용한 연결이 끊겼는지 OS가 확인하게 한다(keepalive, OS 기본 간격).
+/// 주소 하나로 연결한다. 작은 메시지를 모으지 않고 바로 보내고(nodelay), 오래 조용한 연결이 끊겼는지 OS가
+/// 확인하게 한다(keepalive). keepalive 간격은 OS 기본값이다(Windows·Linux·macOS 모두 2시간). tokio-postgres는
+/// 같은 2시간을 소켓에 직접 건다.
 ///
 /// # Errors
 ///

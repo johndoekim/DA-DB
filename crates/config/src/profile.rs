@@ -1,7 +1,7 @@
 //! 저장된 연결 하나(프로필)와 편집 입력값 검증.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
@@ -11,6 +11,9 @@ use dadb_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::keychain::SecretKind;
+use crate::path::{
+    PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
+};
 use crate::ssh::{SshAuthProfile, SshInput, SshProfile, ssh_profile};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
@@ -25,16 +28,21 @@ impl ConnectionId {
     /// 지운 연결의 id를 다시 쓰지 않으려고 시각을 쓴다. 남아 있던 키체인 항목이 새 연결에 붙지 않는다.
     #[must_use]
     pub fn new_unique(existing: impl IntoIterator<Item = ConnectionId>, now: SystemTime) -> Self {
-        let taken: Vec<ConnectionId> = existing.into_iter().collect();
-        let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        });
-        let mut id = ConnectionId(nanos.max(1));
-        while taken.contains(&id) {
-            id = ConnectionId(id.0.wrapping_add(1).max(1));
-        }
-        id
+        let taken: Vec<u64> = existing.into_iter().map(|id| id.0).collect();
+        ConnectionId(unique_nanos(&taken, now))
     }
+}
+
+/// `now`의 epoch 나노초(0이면 1). `taken`에 있으면 겹치지 않을 때까지 1씩 올린다. 연결 id와 폴더 id가 쓴다.
+pub(crate) fn unique_nanos(taken: &[u64], now: SystemTime) -> u64 {
+    let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    });
+    let mut id = nanos.max(1);
+    while taken.contains(&id) {
+        id = id.wrapping_add(1).max(1);
+    }
+    id
 }
 
 impl fmt::Display for ConnectionId {
@@ -275,6 +283,38 @@ impl ConnectionProfile {
             .map(|ssh| ssh.secret)
     }
 
+    /// 연결할 때 쓸 사본. CA 파일·SSH 키 파일·파일 DB 경로의 앞 `~`를 `home`으로 바꾼다(#72). 손으로 고친
+    /// 파일의 상대 CA·키 경로는 앱을 띄운 폴더에 따라 달라져 거절한다. 파일 DB의 상대 경로는 지금처럼 둔다.
+    ///
+    /// # Errors
+    ///
+    /// CA·키 파일이 상대 경로이거나, `~`로 시작하는데 `home`이 없으면 [`PathError`].
+    pub fn with_home(&self, home: Option<&Path>) -> Result<ConnectionProfile, PathError> {
+        let mut profile = self.clone();
+        match &mut profile.target {
+            ProfileTarget::File { path } => {
+                resolve_field(path, PathField::DbFile, |path| expand_home(path, home))?;
+            }
+            ProfileTarget::Network(network) => {
+                if let TlsMode::VerifyCa { ca_file }
+                | TlsMode::VerifyFull {
+                    ca_file: Some(ca_file),
+                } = &mut network.tls
+                {
+                    resolve_field(ca_file, PathField::CaFile, |path| resolve_path(path, home))?;
+                }
+                if let Some(SshProfile {
+                    auth: SshAuthProfile::KeyFile { path },
+                    ..
+                }) = &mut network.ssh
+                {
+                    resolve_field(path, PathField::KeyFile, |path| resolve_path(path, home))?;
+                }
+            }
+        }
+        Ok(profile)
+    }
+
     /// 터널을 열 때 쓸 설정. `secret`은 SSH 비밀번호나 키 암호다(`None`이면 빈 값). 터널을 쓰지 않으면 `None`이다.
     #[must_use]
     pub fn ssh_config(&self, secret: Option<Password>) -> Option<SshConfig> {
@@ -337,7 +377,7 @@ impl ConnectionProfile {
 }
 
 /// 편집 대화상자의 입력값 그대로.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileInput {
     /// 이름. 비우면 연결 대상을 이름으로 쓴다.
     pub name: String,
@@ -394,6 +434,10 @@ pub enum FieldError {
     EmptyKeyFile,
     /// 유닉스 소켓 경로를 SSH 터널과 함께 썼다.
     SocketWithSsh,
+    /// CA 파일이 상대 경로다(#72). 앱을 띄운 폴더에 따라 가리키는 파일이 달라진다.
+    RelativeCaFile,
+    /// SSH 키 파일이 상대 경로다(#72).
+    RelativeKeyFile,
 }
 
 impl FieldError {
@@ -412,6 +456,8 @@ impl FieldError {
             Self::EmptySshUser => "SSH 사용자를 입력한다",
             Self::EmptyKeyFile => "개인 키 파일을 지정한다",
             Self::SocketWithSsh => "SSH 터널로는 소켓 경로에 연결할 수 없다. 호스트 이름을 쓴다",
+            Self::RelativeCaFile => "CA 파일은 절대 경로로 쓴다(~로 시작해도 된다)",
+            Self::RelativeKeyFile => "키 파일은 절대 경로로 쓴다(~로 시작해도 된다)",
         }
     }
 
@@ -423,13 +469,15 @@ impl FieldError {
             | Self::BadSshHost
             | Self::BadSshPort
             | Self::EmptySshUser
-            | Self::EmptyKeyFile => true,
+            | Self::EmptyKeyFile
+            | Self::RelativeKeyFile => true,
             Self::EmptyHost
             | Self::BadHost
             | Self::BadPort
             | Self::CaFileRequired
             | Self::EmptyPath
-            | Self::SocketWithSsh => false,
+            | Self::SocketWithSsh
+            | Self::RelativeCaFile => false,
         }
     }
 }
@@ -454,7 +502,7 @@ pub fn build_profile(
     let target = match input.kind {
         TargetKind::Network => ProfileTarget::Network(network_profile(input)?),
         TargetKind::File => {
-            let path = input.path.trim();
+            let path = clean_path(&input.path);
             if path.is_empty() {
                 return Err(FieldError::EmptyPath);
             }
@@ -487,8 +535,11 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
         return Err(FieldError::BadHost);
     }
     let port = parse_port(&input.port).ok_or(FieldError::BadPort)?;
-    let ca_file = input.ca_file.trim();
+    let ca_file = clean_path(&input.ca_file);
     let ca_path = (!ca_file.is_empty()).then(|| PathBuf::from(ca_file));
+    if input.tls.uses_ca_file() && ca_path.as_deref().is_some_and(|path| !is_usable_path(path)) {
+        return Err(FieldError::RelativeCaFile);
+    }
     let tls = match input.tls {
         TlsKind::Disable => TlsMode::Disable,
         TlsKind::Prefer => TlsMode::Prefer,
@@ -507,6 +558,25 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
         tls,
         ssh: ssh_profile(&input.ssh, host)?,
     })
+}
+
+/// `path`를 `resolve`가 돌려준 경로로 바꾼다. 실패하면 그대로 두고 칸과 경로를 담은 에러다.
+fn resolve_field(
+    path: &mut PathBuf,
+    field: PathField,
+    resolve: impl FnOnce(&Path) -> Result<PathBuf, PathProblem>,
+) -> Result<(), PathError> {
+    match resolve(path) {
+        Ok(resolved) => {
+            *path = resolved;
+            Ok(())
+        }
+        Err(problem) => Err(PathError {
+            field,
+            path: path.clone(),
+            problem,
+        }),
+    }
 }
 
 /// 포트 칸의 값. 1~65535 숫자가 아니면 `None`이다.
@@ -550,19 +620,22 @@ pub enum SecretChange {
 /// 저장할 때 비밀값 하나에 할 일을 정한다. `previous`가 `None`이면 새 연결(또는 비밀번호가 없던 대상)이고,
 /// `next`가 `None`이면 비밀번호가 없는 대상(파일)이다.
 ///
-/// 편집에서 원래 키체인 방식이었는데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 그 밖에 키체인 방식이면
-/// 친 값(빈 값 포함)을 쓴다. 키체인에서 "연결할 때 묻기"나 비밀번호 없는 대상으로 바꾸면 항목을 지운다.
+/// 편집에서 원래 키체인 방식이었는데 비밀번호 입력란을 비워 두면 바꾸지 않는다. 빈 비밀번호로 바꾸려면
+/// [`TypedPassword::ClearToEmpty`]다(#72). 그 밖에 키체인 방식이면 친 값(빈 값 포함)을 쓴다. 키체인에서
+/// "연결할 때 묻기"나 비밀번호 없는 대상으로 바꾸면 항목을 지운다.
 #[must_use]
 pub fn secret_change(
     previous: Option<PasswordStorage>,
     next: Option<PasswordStorage>,
-    typed: &str,
+    typed: TypedPassword<'_>,
 ) -> SecretChange {
     match (previous, next) {
-        (Some(PasswordStorage::Keychain), Some(PasswordStorage::Keychain)) if typed.is_empty() => {
+        (Some(PasswordStorage::Keychain), Some(PasswordStorage::Keychain))
+            if matches!(typed, TypedPassword::Typed("")) =>
+        {
             SecretChange::Keep
         }
-        (_, Some(PasswordStorage::Keychain)) => SecretChange::Set(Password::new(typed)),
+        (_, Some(PasswordStorage::Keychain)) => SecretChange::Set(Password::new(typed.text())),
         (Some(PasswordStorage::Keychain), Some(PasswordStorage::Ask) | None) => {
             SecretChange::Delete
         }
@@ -572,13 +645,35 @@ pub fn secret_change(
     }
 }
 
+/// 편집 대화상자의 비밀번호 칸. 비밀번호가 보이지 않게 `Debug`를 두지 않는다.
+#[derive(Clone, Copy)]
+pub enum TypedPassword<'a> {
+    /// 친 글. 원래 키체인 방식이던 편집에서 빈 글은 "바꾸지 않는다"다.
+    Typed(&'a str),
+    /// 저장된 비밀번호를 빈 비밀번호로 바꾼다(#72).
+    ClearToEmpty,
+}
+
+impl<'a> TypedPassword<'a> {
+    /// 키체인에 쓸 글.
+    #[must_use]
+    pub fn text(self) -> &'a str {
+        match self {
+            Self::Typed(text) => text,
+            Self::ClearToEmpty => "",
+        }
+    }
+}
+
 /// 편집 대화상자에서 친 비밀값.
 #[derive(Clone, Copy)]
 pub struct TypedSecrets<'a> {
     /// DB 비밀번호.
-    pub password: &'a str,
-    /// SSH 비밀번호나 키 암호. 어느 쪽인지는 프로필의 인증 방식이 정한다.
-    pub ssh: &'a str,
+    pub password: TypedPassword<'a>,
+    /// SSH 비밀번호 칸(#72 전에는 키 암호와 한 칸이었다).
+    pub ssh_password: &'a str,
+    /// SSH 키 암호 칸.
+    pub ssh_passphrase: &'a str,
 }
 
 /// 프로필을 저장할 때 종류마다 키체인에 할 일.
@@ -589,6 +684,32 @@ impl SecretChanges {
     #[must_use]
     pub fn password(change: SecretChange) -> Self {
         Self([change, SecretChange::Keep, SecretChange::Keep])
+    }
+
+    /// 새 연결의 종류마다 쓸 비밀값. `None`인 종류는 그대로 둔다(가져오기, #74).
+    #[must_use]
+    pub fn set(
+        password: Option<Password>,
+        ssh_password: Option<Password>,
+        ssh_passphrase: Option<Password>,
+    ) -> Self {
+        let change =
+            |secret: Option<Password>| secret.map_or(SecretChange::Keep, SecretChange::Set);
+        Self([
+            change(password),
+            change(ssh_password),
+            change(ssh_passphrase),
+        ])
+    }
+
+    /// 모든 종류의 항목을 지운다(연결을 지울 때).
+    #[must_use]
+    pub fn delete_all() -> Self {
+        Self([
+            SecretChange::Delete,
+            SecretChange::Delete,
+            SecretChange::Delete,
+        ])
     }
 
     /// `kind`에 할 일.
@@ -615,7 +736,8 @@ pub fn secret_changes(
     SecretChanges(SecretKind::ALL.map(|kind| {
         let typed = match kind {
             SecretKind::Password => typed.password,
-            SecretKind::SshPassword | SecretKind::SshPassphrase => typed.ssh,
+            SecretKind::SshPassword => TypedPassword::Typed(typed.ssh_password),
+            SecretKind::SshPassphrase => TypedPassword::Typed(typed.ssh_passphrase),
         };
         secret_change(
             previous.and_then(|profile| profile.secret_storage(kind)),
@@ -637,10 +759,12 @@ mod tests {
 
     use super::{
         ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile,
-        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedSecrets,
-        build_profile, connection_label, secret_change, secret_changes,
+        PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedPassword,
+        TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
     };
     use crate::keychain::SecretKind;
+    use crate::path::tests::abs;
+    use crate::path::{PathError, PathField, PathProblem};
     use crate::ssh::{SshAuthKind, SshAuthProfile, SshInput, SshProfile};
 
     fn input(host: &str, port: &str) -> ProfileInput {
@@ -671,7 +795,7 @@ mod tests {
                 port: " 2222 ".into(),
                 user: " dev ".into(),
                 auth: SshAuthKind::Password,
-                key_file: " C:\\keys\\id_ed25519 ".into(),
+                key_file: format!(" {} ", abs("id_ed25519").display()),
                 secret: PasswordStorage::Keychain,
             },
             ..input(host, "5432")
@@ -714,8 +838,8 @@ mod tests {
             input.ca_file = ca_file.into();
             build_profile(ConnectionId(1), "postgres", &input).map(|p| network(&p).tls.clone())
         };
-        let typed = "  C:\\ca.pem  ";
-        let path = PathBuf::from("C:\\ca.pem");
+        let path = abs("ca.pem");
+        let typed = &format!("  {}  ", path.display());
 
         for (kind, mode) in [
             (TlsKind::Disable, TlsMode::Disable),
@@ -744,6 +868,132 @@ mod tests {
             build(TlsKind::VerifyCa, "  ").unwrap_err(),
             FieldError::CaFileRequired
         );
+    }
+
+    /// 폼은 상대 경로의 CA·키 파일을 받지 않는다(#72 19-4). `~`와 절대 경로, 따옴표로 감싼 경로는 받는다.
+    #[test]
+    fn relative_paths_are_refused_in_form() {
+        let ca = |text: &str| {
+            let mut input = input("localhost", "5432");
+            input.tls = TlsKind::VerifyFull;
+            input.ca_file = text.into();
+            build_profile(ConnectionId(1), "postgres", &input).map(|p| network(&p).tls.clone())
+        };
+        assert_eq!(ca("ca.pem").unwrap_err(), FieldError::RelativeCaFile);
+        assert!(!FieldError::RelativeCaFile.is_ssh());
+        assert_eq!(
+            ca("~/ca.pem").unwrap(),
+            TlsMode::VerifyFull {
+                ca_file: Some(PathBuf::from("~/ca.pem"))
+            }
+        );
+        assert_eq!(
+            ca(&format!("\"{}\"", abs("ca 1.pem").display())).unwrap(),
+            TlsMode::VerifyFull {
+                ca_file: Some(abs("ca 1.pem"))
+            }
+        );
+        // 검증하지 않는 모드는 CA 칸을 보지 않는다.
+        let mut input = input("localhost", "5432");
+        input.tls = TlsKind::Require;
+        input.ca_file = "ca.pem".into();
+        assert!(build_profile(ConnectionId(1), "postgres", &input).is_ok());
+
+        let key = |text: &str| {
+            let mut typed = ssh_input("db");
+            typed.ssh.auth = SshAuthKind::Key;
+            typed.ssh.key_file = text.into();
+            build_profile(ConnectionId(1), "postgres", &typed)
+                .map(|p| p.ssh().unwrap().auth.clone())
+        };
+        assert_eq!(key("id").unwrap_err(), FieldError::RelativeKeyFile);
+        assert!(FieldError::RelativeKeyFile.is_ssh());
+        assert_eq!(
+            key("'~/.ssh/id_ed25519'").unwrap(),
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("~/.ssh/id_ed25519")
+            }
+        );
+        // 파일 DB는 상대 경로도 받고 따옴표는 벗긴다.
+        let file = build_profile(ConnectionId(1), "sqlite", &file_input("\"app.db\"")).unwrap();
+        assert_eq!(
+            file.target,
+            ProfileTarget::File {
+                path: PathBuf::from("app.db")
+            }
+        );
+    }
+
+    /// 연결하기 전에 `~`를 풀고, 손으로 고친 파일의 상대 CA·키 경로를 거절한다(#72).
+    #[test]
+    fn with_home_resolves_and_refuses() {
+        let home = abs("home");
+        let mut typed = ssh_input("db");
+        typed.ssh.auth = SshAuthKind::Key;
+        typed.ssh.key_file = "~/.ssh/id".into();
+        typed.tls = TlsKind::VerifyCa;
+        typed.ca_file = abs("ca.pem").display().to_string();
+        let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
+
+        let resolved = profile.with_home(Some(&home)).unwrap();
+        assert_eq!(
+            resolved.ssh().unwrap().auth,
+            SshAuthProfile::KeyFile {
+                path: home.join(".ssh/id")
+            }
+        );
+        assert_eq!(
+            network(&resolved).tls,
+            TlsMode::VerifyCa {
+                ca_file: abs("ca.pem")
+            }
+        );
+        // 저장한 프로필은 `~` 그대로다.
+        assert_eq!(
+            profile.ssh().unwrap().auth,
+            SshAuthProfile::KeyFile {
+                path: PathBuf::from("~/.ssh/id")
+            }
+        );
+        assert_eq!(
+            profile.with_home(None).unwrap_err(),
+            PathError {
+                field: PathField::KeyFile,
+                path: PathBuf::from("~/.ssh/id"),
+                problem: PathProblem::NoHome,
+            }
+        );
+
+        // 손으로 고친 파일의 상대 CA 경로.
+        let mut hand = profile.clone();
+        if let ProfileTarget::Network(network) = &mut hand.target {
+            network.tls = TlsMode::VerifyFull {
+                ca_file: Some(PathBuf::from("certs/ca.pem")),
+            };
+        }
+        assert_eq!(
+            hand.with_home(Some(&home)).unwrap_err(),
+            PathError {
+                field: PathField::CaFile,
+                path: PathBuf::from("certs/ca.pem"),
+                problem: PathProblem::Relative,
+            }
+        );
+
+        // 파일 DB는 `~`만 풀고 상대 경로는 둔다.
+        for (path, expected) in [
+            ("~/a.db", home.join("a.db")),
+            ("a.db", PathBuf::from("a.db")),
+        ] {
+            let file = ConnectionProfile {
+                target: ProfileTarget::File { path: path.into() },
+                ..profile.clone()
+            };
+            assert_eq!(
+                file.with_home(Some(&home)).unwrap().target,
+                ProfileTarget::File { path: expected }
+            );
+        }
     }
 
     #[test]
@@ -882,7 +1132,7 @@ mod tests {
         assert_eq!(
             ssh.auth,
             SshAuthProfile::KeyFile {
-                path: PathBuf::from("C:\\keys\\id_ed25519")
+                path: abs("id_ed25519")
             }
         );
         assert_eq!(ssh.secret, PasswordStorage::Ask);
@@ -1002,7 +1252,7 @@ mod tests {
         assert!(matches!(
             config.auth,
             SshAuth::KeyFile { path, passphrase }
-                if path == *"C:\\keys\\id_ed25519" && passphrase.expose() == "ssh-s3cr3t"
+                if path == abs("id_ed25519") && passphrase.expose() == "ssh-s3cr3t"
         ));
 
         let plain = build_profile(ConnectionId(1), "postgres", &input("db", "5432")).unwrap();
@@ -1167,13 +1417,19 @@ mod tests {
         }
     }
 
-    /// 저장할 때 세 항목에 하는 일. 앞은 DB 비밀번호, 뒤는 SSH 비밀번호와 키 암호다.
-    fn planned(previous: Option<&ProfileInput>, next: &ProfileInput, typed_ssh: &str) -> String {
+    /// 저장할 때 세 항목에 하는 일. 앞은 DB 비밀번호, 뒤는 SSH 비밀번호와 키 암호다. `typed_ssh`는 SSH
+    /// 비밀번호 칸과 키 암호 칸이다.
+    fn planned(
+        previous: Option<&ProfileInput>,
+        next: &ProfileInput,
+        typed_ssh: (&str, &str),
+    ) -> String {
         let build = |input| build_profile(ConnectionId(1), "postgres", input).unwrap();
         let previous = previous.map(build);
         let typed = TypedSecrets {
-            password: "db-pw",
-            ssh: typed_ssh,
+            password: TypedPassword::Typed("db-pw"),
+            ssh_password: typed_ssh.0,
+            ssh_passphrase: typed_ssh.1,
         };
         let changes = secret_changes(previous.as_ref(), &build(next), &typed);
         SecretKind::ALL
@@ -1191,19 +1447,24 @@ mod tests {
         let plain = input("db", "5432");
 
         let cases = [
-            (None, &password, "pw", "set:db-pw set:pw keep"),
-            (None, &key, "", "set:db-pw keep set:"),
-            (None, &ask, "x", "set:db-pw keep keep"),
-            (None, &plain, "x", "set:db-pw keep keep"),
+            (None, &password, ("pw", ""), "set:db-pw set:pw keep"),
+            (None, &key, ("", ""), "set:db-pw keep set:"),
+            (None, &ask, ("x", "x"), "set:db-pw keep keep"),
+            (None, &plain, ("x", "x"), "set:db-pw keep keep"),
             // 비워 두면 바꾸지 않는다.
-            (Some(&key), &key, "", "set:db-pw keep keep"),
+            (Some(&key), &key, ("", ""), "set:db-pw keep keep"),
             // 방식을 바꾸면 쓰지 않는 항목을 지운다.
-            (Some(&password), &key, "pass", "set:db-pw delete set:pass"),
-            (Some(&key), &password, "pw", "set:db-pw set:pw delete"),
+            (
+                Some(&password),
+                &key,
+                ("", "pass"),
+                "set:db-pw delete set:pass",
+            ),
+            (Some(&key), &password, ("pw", ""), "set:db-pw set:pw delete"),
             // "묻기"로 바꾸거나 터널을 끄면 지운다.
-            (Some(&key), &ask, "x", "set:db-pw keep delete"),
-            (Some(&password), &plain, "", "set:db-pw delete keep"),
-            (Some(&plain), &password, "pw", "set:db-pw set:pw keep"),
+            (Some(&key), &ask, ("x", "x"), "set:db-pw keep delete"),
+            (Some(&password), &plain, ("", ""), "set:db-pw delete keep"),
+            (Some(&plain), &password, ("pw", ""), "set:db-pw set:pw keep"),
         ];
         for (previous, next, typed, expected) in cases {
             assert_eq!(
@@ -1214,6 +1475,24 @@ mod tests {
                 next.ssh
             );
         }
+    }
+
+    /// 두 칸 가운데 지금 인증 방식의 칸만 쓴다(#72 29-7). 다른 칸에 남은 글은 키체인에 가지 않는다.
+    #[test]
+    fn ssh_kinds_use_their_own_typed_secret() {
+        let password = ssh_input("db");
+        let mut key = password.clone();
+        key.ssh.auth = SshAuthKind::Key;
+
+        assert_eq!(planned(None, &key, ("pw", "pp")), "set:db-pw keep set:pp");
+        assert_eq!(
+            planned(None, &password, ("pw", "pp")),
+            "set:db-pw set:pw keep"
+        );
+        assert_eq!(
+            planned(Some(&password), &key, ("pw", "pp")),
+            "set:db-pw delete set:pp"
+        );
     }
 
     #[test]
@@ -1236,9 +1515,52 @@ mod tests {
         ];
         for (previous, next, typed, expected) in cases {
             assert_eq!(
-                shown(&secret_change(previous, next, typed)),
+                shown(&secret_change(previous, next, TypedPassword::Typed(typed))),
                 expected,
                 "{previous:?} -> {next:?}, typed {typed:?}"
+            );
+        }
+    }
+
+    /// 빈 비밀번호로 바꾸기는 키체인 방식이면 늘 빈 비밀번호를 쓴다(#72 18-24). 비워 둔 칸은 지금처럼
+    /// 바꾸지 않는다.
+    #[test]
+    fn clear_to_empty_sets_empty_password() {
+        use PasswordStorage::{Ask, Keychain};
+
+        let cases = [
+            (
+                Some(Keychain),
+                Some(Keychain),
+                TypedPassword::ClearToEmpty,
+                "set:",
+            ),
+            (
+                Some(Keychain),
+                Some(Keychain),
+                TypedPassword::Typed(""),
+                "keep",
+            ),
+            (
+                Some(Ask),
+                Some(Keychain),
+                TypedPassword::ClearToEmpty,
+                "set:",
+            ),
+            (None, Some(Keychain), TypedPassword::ClearToEmpty, "set:"),
+            // 키체인에 두지 않으면 빈 비밀번호도 쓰지 않는다.
+            (
+                Some(Keychain),
+                Some(Ask),
+                TypedPassword::ClearToEmpty,
+                "delete",
+            ),
+        ];
+        for (previous, next, typed, expected) in cases {
+            assert_eq!(
+                shown(&secret_change(previous, next, typed)),
+                expected,
+                "{previous:?} -> {next:?}"
             );
         }
     }

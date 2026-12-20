@@ -1,0 +1,320 @@
+//! 설정(#84): 앱이 뜰 때 읽은 설정 파일로 저절로 띄우기와 하나면 바로 넣기가 바뀐다. 이 빌드가 쓰면 안 되는 파일이면
+//! 기본값으로 동작한다. 설정 창(`설정` 단추, Ctrl+,)에서 바꾸고 저장하면 파일과 자동완성이 바뀐다.
+
+use dadb_config::{SETTINGS_FILE, SettingsProblem, read_settings};
+use dadb_core::KeywordCaseMode;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+
+use super::{
+    Fixture, click, edit_sql, editor_text, exists, has, let_settle, menu, open_with, press, settle,
+    shown, type_keys,
+};
+use crate::main_view::{MainView, Probes, SETTINGS_KEY};
+use crate::settings::{AppSettings, SettingsFile};
+use crate::settings_dialog::SettingsForm;
+
+/// 설정 폴더에 `settings.toml`을 `text`로 둔 채 창을 열고, 설정을 읽을 때까지 기다린다.
+fn open_with_settings(
+    cx: &mut TestAppContext,
+    text: &str,
+) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let fixture = Fixture::new();
+    std::fs::write(fixture.dir.path().join(SETTINGS_FILE), text).unwrap();
+    let (handle, view, _) = open_with(cx, &fixture, Probes::default());
+    settle(cx, |cx| {
+        cx.update(|cx| AppSettings::get(cx).file != SettingsFile::Unread)
+    });
+    (handle, view, fixture)
+}
+
+/// 저절로 띄우기를 끄면 글자를 쳐도 메뉴가 열리지 않는다. Ctrl+Space로 연 메뉴는 이어 치는 글자로 좁혀지고, 닫은
+/// 뒤에는 다시 글자로 열리지 않는다.
+#[gpui_kit::test]
+fn auto_popup_off_opens_only_on_request(cx: &mut TestAppContext) {
+    let (handle, view, _fx) =
+        open_with_settings(cx, "version = 1\n\n[completion]\nauto_popup = false\n");
+    assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
+    edit_sql(cx, handle, &view, "", 0);
+
+    type_keys(cx, handle, "s");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0], "글자로는 열리지 않는다");
+
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| has(&menu(cx, &view), "select"));
+    assert!(has(&menu(cx, &view), "set"));
+
+    type_keys(cx, handle, "e");
+    type_keys(cx, handle, "l");
+    settle(cx, |cx| {
+        let shown = menu(cx, &view);
+        has(&shown, "select") && !has(&shown, "set")
+    });
+
+    press(cx, handle, "escape");
+    assert_eq!(menu(cx, &view), [] as [String; 0]);
+    type_keys(cx, handle, "e");
+    let_settle(cx);
+    assert_eq!(
+        menu(cx, &view),
+        [] as [String; 0],
+        "닫은 메뉴는 글자로 다시 열리지 않는다"
+    );
+    assert_eq!(editor_text(cx, &view), "sele");
+}
+
+/// 저절로 띄우기를 끈 채 Ctrl+Space로 연 메뉴는, 글자로 요청한 메뉴가 열리기 전에 다음 글자를 쳐도 이어 간다. GPUI
+/// Kit은 편집마다 요청한 메뉴 작업을 버리므로, 그사이 에디터가 적는 "닫힘"으로 다음 글자가 메뉴를 놓치면 안 된다.
+#[gpui_kit::test]
+fn requested_menu_survives_fast_typing(cx: &mut TestAppContext) {
+    let (handle, view, _fx) =
+        open_with_settings(cx, "version = 1\n\n[completion]\nauto_popup = false\n");
+    edit_sql(cx, handle, &view, "s", 1);
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| has(&menu(cx, &view), "select"));
+
+    // 글자마다 따로 고치되 그사이 실행기를 돌리지 않는다. 첫 글자가 요청한 메뉴 작업은 돌기 전에 버려진다.
+    for key in ["e", "l"] {
+        cx.update_window(handle, |_, window, cx| window.input(key, cx))
+            .unwrap();
+    }
+    settle(cx, |cx| {
+        let shown = menu(cx, &view);
+        has(&shown, "select") && !has(&shown, "set")
+    });
+}
+
+/// 하나면 바로 넣기를 끄면 Ctrl+Space는 후보가 하나여도 메뉴를 띄운다.
+#[gpui_kit::test]
+fn single_insert_off_shows_menu(cx: &mut TestAppContext) {
+    let (handle, view, _fx) =
+        open_with_settings(cx, "version = 1\n\n[completion]\nsingle_insert = false\n");
+    edit_sql(cx, handle, &view, "selec", 5);
+
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| menu(cx, &view) == ["select"]);
+    assert_eq!(editor_text(cx, &view), "selec");
+}
+
+/// 설정 파일이 없을 때(기본값) Ctrl+Space는 하나뿐인 후보를 바로 넣는다. 위 테스트와 같은 글이다.
+#[gpui_kit::test]
+fn single_insert_by_default(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_with_settings(cx, "version = 1\n");
+    assert_eq!(
+        cx.update(|cx| AppSettings::get(cx).file),
+        SettingsFile::Writable
+    );
+    edit_sql(cx, handle, &view, "selec", 5);
+
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| editor_text(cx, &view) == "select ");
+    assert_eq!(menu(cx, &view), [] as [String; 0]);
+}
+
+/// 더 높은 버전의 설정 파일은 읽지 않고 기본값으로 동작한다(글자로 메뉴가 열린다). 파일은 그대로 둔다.
+#[gpui_kit::test]
+fn newer_settings_file_keeps_defaults(cx: &mut TestAppContext) {
+    let text = "version = 2\n\n[completion]\nauto_popup = false\n";
+    let (handle, view, fx) = open_with_settings(cx, text);
+    assert_eq!(
+        cx.update(|cx| AppSettings::get(cx).file),
+        SettingsFile::Kept(SettingsProblem::NewerVersion { found: 2 })
+    );
+    edit_sql(cx, handle, &view, "", 0);
+
+    type_keys(cx, handle, "s");
+    settle(cx, |cx| has(&menu(cx, &view), "select"));
+    assert_eq!(
+        std::fs::read_to_string(fx.dir.path().join(SETTINGS_FILE)).unwrap(),
+        text
+    );
+}
+
+// ---- 설정 창
+
+/// 떠 있는 설정 창의 내용.
+fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<SettingsForm> {
+    cx.update(|cx| {
+        view.read(cx)
+            .settings_form
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+    })
+    .expect("설정 창이 떠 있다")
+}
+
+/// `설정` 단추로 창을 연다.
+fn open_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    click(cx, handle, "settings-open");
+    cx.run_until_parked();
+    assert!(exists(cx, handle, "settings-save"), "설정 창이 뜬다");
+}
+
+/// [저장]을 누르고 창이 닫힐 때까지 기다린다.
+fn save_and_wait(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    click(cx, handle, "settings-save");
+    settle(cx, |cx| !exists(cx, handle, "settings-save"));
+}
+
+/// 단추와 단축키로 창을 열고, [취소]로 닫는다. 창 안에서는 단축키가 다시 열지 않는다.
+#[gpui_kit::test]
+fn settings_dialog_opens_by_button_and_key(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_with_settings(cx, "version = 1\n");
+    open_dialog(cx, handle);
+    assert!(exists(cx, handle, "settings-section-completion"));
+    assert!(!exists(cx, handle, "settings-file-notice"));
+    click(cx, handle, "settings-cancel");
+    cx.run_until_parked();
+    assert!(!exists(cx, handle, "settings-save"));
+
+    edit_sql(cx, handle, &view, "", 0);
+    press(cx, handle, SETTINGS_KEY.0);
+    assert!(exists(cx, handle, "settings-save"), "단축키로 뜬다");
+    let opened = form(cx, &view).entity_id();
+    press(cx, handle, SETTINGS_KEY.0);
+    assert_eq!(
+        form(cx, &view).entity_id(),
+        opened,
+        "떠 있는 창을 다시 열지 않는다"
+    );
+    assert!(exists(cx, handle, "settings-save"));
+}
+
+/// 바꾸고 저장하면 파일에 쓰고, 열린 에디터의 자동완성이 바로 바뀐다.
+#[gpui_kit::test]
+fn saved_settings_change_file_and_completion(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_with_settings(cx, "version = 1\n");
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-auto-popup");
+    click(cx, handle, "settings-table-alias");
+    let form = form(cx, &view);
+    cx.update_window(handle, |_, window, cx| {
+        form.update(cx, |form, cx| {
+            form.choose_keyword_case(KeywordCaseMode::Upper, window, cx);
+        });
+    })
+    .unwrap();
+    save_and_wait(cx, handle);
+
+    let saved = read_settings(fx.dir.path());
+    assert_eq!(saved.problem, None);
+    let completion = saved.settings.completion;
+    assert!(!completion.auto_popup);
+    assert!(!completion.table_alias);
+    assert_eq!(completion.keyword_case, KeywordCaseMode::Upper);
+    assert!(completion.single_insert && completion.space_after && completion.functions);
+    assert_eq!(cx.update(|cx| AppSettings::completion(cx)), completion);
+
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "s");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0], "저절로 띄우지 않는다");
+    press(cx, handle, "ctrl-space");
+    settle(cx, |cx| has(&menu(cx, &view), "SELECT"));
+}
+
+/// [취소]는 고친 것을 버린다. 파일도 만들지 않는다.
+#[gpui_kit::test]
+fn cancel_keeps_settings(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let fixture = Fixture::new();
+    let (handle, view, _) = open_with(cx, &fixture, Probes::default());
+    settle(cx, |cx| {
+        cx.update(|cx| AppSettings::get(cx).file == SettingsFile::Writable)
+    });
+    let before = cx.update(|cx| AppSettings::get(cx));
+
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-auto-popup");
+    assert!(!form(cx, &view).read_with(cx, |form, _| form.settings().completion.auto_popup));
+    click(cx, handle, "settings-cancel");
+    let_settle(cx);
+
+    assert_eq!(cx.update(|cx| AppSettings::get(cx)), before);
+    assert!(!fixture.dir.path().join(SETTINGS_FILE).exists());
+    open_dialog(cx, handle);
+    assert!(
+        form(cx, &view).read_with(cx, |form, _| form.settings().completion.auto_popup),
+        "다시 열면 지금 설정이다"
+    );
+}
+
+/// 이 빌드가 쓰면 안 되는 파일이면 창이 그렇다고 알리고, 저장한 설정은 이번 실행에만 쓰고 파일은 두는 것을 확인한다.
+#[gpui_kit::test]
+fn kept_file_is_announced_and_not_written(cx: &mut TestAppContext) {
+    let text = "version = 2\n\n[completion]\nauto_popup = true\n";
+    let (handle, view, fx) = open_with_settings(cx, text);
+    open_dialog(cx, handle);
+    let notice = shown(cx, handle, "settings-file-notice").expect("안내가 보인다");
+    assert!(notice.contains("새 형식(2)"), "{notice}");
+    assert!(notice.contains("이번 실행에만"), "{notice}");
+
+    click(cx, handle, "settings-auto-popup");
+    save_and_wait(cx, handle);
+    assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
+    assert_eq!(
+        std::fs::read_to_string(fx.dir.path().join(SETTINGS_FILE)).unwrap(),
+        text
+    );
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "s");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0]);
+}
+
+/// 창을 연 뒤 더 새 앱이 설정 파일을 쓰면, [저장]은 파일을 두고 창에 그 사실을 알린다. 설정은 이번 실행에 쓴다.
+/// 다시 [저장]하면 닫는다.
+#[gpui_kit::test]
+fn file_kept_while_open_is_announced(cx: &mut TestAppContext) {
+    let (handle, _view, fx) = open_with_settings(cx, "version = 1\n");
+    open_dialog(cx, handle);
+    assert!(!exists(cx, handle, "settings-file-notice"));
+    let newer = "version = 2\n";
+    let path = fx.dir.path().join(SETTINGS_FILE);
+    std::fs::write(&path, newer).unwrap();
+
+    click(cx, handle, "settings-auto-popup");
+    click(cx, handle, "settings-save");
+    settle(cx, |cx| exists(cx, handle, "settings-file-notice"));
+    let notice = shown(cx, handle, "settings-file-notice").expect("안내가 보인다");
+    assert!(notice.contains("새 형식(2)"), "{notice}");
+    assert!(exists(cx, handle, "settings-save"), "창은 열려 있다");
+    assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+
+    save_and_wait(cx, handle);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+/// 파일에 쓰지 못하면 창에 알리고 열어 둔다. 설정은 이번 실행에 쓴다. 다시 [저장]하면 쓴다.
+#[gpui_kit::test]
+fn failed_write_is_shown_and_can_retry(cx: &mut TestAppContext) {
+    let (handle, _view, fx) = open_with_settings(cx, "version = 1\n");
+    // 바꿔 쓰기의 임시 파일 자리에 폴더를 두어 쓰기가 실패하게 한다.
+    let blocker = fx
+        .dir
+        .path()
+        .join(format!("{SETTINGS_FILE}.{}.tmp", std::process::id()));
+    std::fs::create_dir(&blocker).unwrap();
+
+    open_dialog(cx, handle);
+    click(cx, handle, "settings-space-after");
+    click(cx, handle, "settings-save");
+    settle(cx, |cx| exists(cx, handle, "settings-error"));
+    let error = shown(cx, handle, "settings-error").expect("까닭이 보인다");
+    assert!(error.starts_with("설정 파일에 쓰지 못했다"), "{error}");
+    assert!(exists(cx, handle, "settings-save"), "창은 열려 있다");
+    assert!(!cx.update(|cx| AppSettings::completion(cx).space_after));
+    assert!(
+        read_settings(fx.dir.path()).settings.completion.space_after,
+        "파일은 그대로다"
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    save_and_wait(cx, handle);
+    assert!(!read_settings(fx.dir.path()).settings.completion.space_after);
+}

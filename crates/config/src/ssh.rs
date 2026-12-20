@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::path::{clean_path, is_usable_path};
 use crate::profile::{FieldError, PasswordStorage, parse_port};
 
 /// SSH의 기본 포트. 새 연결 폼의 처음 값이다.
@@ -70,7 +71,7 @@ impl SshAuthKind {
 }
 
 /// 편집 대화상자의 SSH 칸 그대로.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshInput {
     /// 터널로 연결하는지. 끄면 나머지 칸은 쓰지 않는다.
     pub enabled: bool,
@@ -104,7 +105,8 @@ impl SshInput {
     }
 }
 
-/// 입력값으로 SSH 설정을 만든다. 터널을 껐으면 `None`이고 다른 칸은 보지 않는다. 앞뒤 공백은 지운다.
+/// 입력값으로 SSH 설정을 만든다. 터널을 껐으면 `None`이고 다른 칸은 보지 않는다. 앞뒤 공백은 지운다. 키 파일은
+/// 따옴표 한 쌍도 벗기고, 절대 경로이거나 `~`로 시작해야 한다(#72).
 ///
 /// `db_host`가 이 PC의 유닉스 소켓(`/…`)이면 터널과 함께 쓸 수 없다.
 pub(crate) fn ssh_profile(
@@ -132,13 +134,15 @@ pub(crate) fn ssh_profile(
     let auth = match input.auth {
         SshAuthKind::Password => SshAuthProfile::Password,
         SshAuthKind::Key => {
-            let path = input.key_file.trim();
+            let path = clean_path(&input.key_file);
             if path.is_empty() {
                 return Err(FieldError::EmptyKeyFile);
             }
-            SshAuthProfile::KeyFile {
-                path: PathBuf::from(path),
+            let path = PathBuf::from(path);
+            if !is_usable_path(&path) {
+                return Err(FieldError::RelativeKeyFile);
             }
+            SshAuthProfile::KeyFile { path }
         }
     };
     Ok(Some(SshProfile {

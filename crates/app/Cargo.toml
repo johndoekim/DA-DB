@@ -22,8 +22,10 @@ async-trait.workspace = true
 chrono.workspace = true
 # 드라이버용 tokio 런타임. 첫 연결 때 만든다. macros는 세션 작업의 select!에 쓴다(컴파일 때만 쓴다).
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
-# UTF-8이 아닌 SQL 파일(CP949, UTF-16) 열기와 저장(#81).
+# UTF-8이 아닌 SQL 파일(CP949, UTF-16) 열기와 저장(#81), CP949 CSV 내보내기(#83).
 encoding_rs.workspace = true
+# XLSX 내보내기의 압축(#83). GPUI(resvg)와 MySQL 드라이버가 이미 같은 버전과 순수 Rust 백엔드로 실행 파일에 넣고 있다.
+flate2.workspace = true
 
 # 시작 실패 메시지 상자(MessageBoxW, #26). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
 # 아니다. 측정용 빌드(frame-probe)가 쓰는 기능은 아래 [features]에서 켠다.
@@ -36,6 +38,9 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 dadb-config = { path = "../config", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "io-util"] }
+# 내보낸 XLSX를 읽어 보고(#83) JSON을 풀어 본다.
+zip.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

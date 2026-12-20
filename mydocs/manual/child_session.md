@@ -2,12 +2,12 @@
 kind: guide
 status: active
 canonical: mydocs/manual/child_session.md
-last_verified: 2026-12-08
+last_verified: 2026-12-20
 ---
 
-# 자식 세션에서 UI 확인 돌리기
+# 자식 세션에서 UI 확인과 성능 측정 돌리기
 
-UI를 조작하는 확인 스크립트(`check_ime.ps1`, `check_cancel.ps1`)와 AI의 화면 확인(`capture_app.ps1`)을 **Windows 자식 세션(child session)** 에서 돌리는 방법이다.
+UI를 조작하는 확인 스크립트(`check_ime.ps1`, `check_cancel.ps1`), AI의 화면 확인(`capture_app.ps1`), [성능 측정](perf_measurement.md)을 **Windows 자식 세션(child session)** 에서 돌리는 방법이다.
 
 그동안 작업지시자는 원래 세션에서 PC를 그대로 쓴다. 메인 PC를 잠그고 자리를 비워도 돈다. 만든 과정과 확인 결과는 [Task #43](../plans/task_43.md)에 있다.
 
@@ -46,7 +46,7 @@ pwsh scripts/child_session.ps1 -Remove
 ```
 
 - 연결기를 끝내고, 자식 세션을 로그아웃하고, 작업 스케줄러 작업과 도우미 폴더를 지운다.
-- 자식 세션 설정과 레지스트리 두 값(`RemoteDesktop_SuppressWhenMinimized`, `fDenyChildConnections`)은 `setup.json`대로 설치 전 값으로 되돌린다.
+- 자식 세션 설정과 레지스트리 두 값(`RemoteDesktop_SuppressWhenMinimized`, `fDenyChildConnections`)은 `setup.json`대로 설치 전 값으로 되돌린다. 설치한 적이 없으면(작업 스케줄러 작업도 `setup.json`도 없으면) 건드리지 않는다.
 - 원격 데스크톱 서비스가 스스로 만든 관리 항목(인증서 등)은 그대로 둔다.
 
 ## 3. 연결과 로그인
@@ -61,7 +61,9 @@ pwsh scripts/child_session.ps1          # 연결기를 띄우고 바로 끝난�
 2. 로그인한다.
    - 자식 세션을 켠 뒤 처음에는 창 안에 Windows 로그인 화면이 나온다. Windows 비밀번호로 로그인한다.
    - 끊긴 세션에 다시 붙을 때는 "Windows 보안" 창이 뜨기도 한다. 뜨면 입력한다. 입력할 때까지 연결이 기다린다.
-   - 그 밖에는 대개 저절로 로그인되거나 붙는다(보통 몇 초, 길게는 1분 남짓). 어느 경우에 묻는지는 확인하지 못했다.
+   - 그 밖에는 대개 저절로 로그인되거나 붙는다(보통 몇 초, 길게는 1분 남짓). 세션을 새로 만들 때도 끊긴 세션에 다시 붙을 때도, 저절로 된 때(2026-12-08~13)와 비밀번호가 필요했던 때(2026-12-19~20)가 있다. 필요했던 때에는 Windows에 PIN으로 로그인해 있었다. 넘겨줄 비밀번호가 없어서 묻는 것으로 보이지만 확인하지는 못했다.
+   - **다시 붙은 세션이 잠겨 있을 수 있다**(#45). 연결 창이 잠금 화면을 보인 채 남는다. 창에서 Windows 비밀번호로 풀면 이어진다. 그래서 측정하는 동안에는 연결을 끊었다 붙이지 않는다.
+   - **로그인 화면은 약 37초 동안 입력이 없으면 Windows가 닫는다**(#45). 연결 창에 안내가 나오면 창을 눌러 다시 연결하고 35초 안에 로그인한다.
 3. 도우미가 확인되면 창이 최소화되고, 작업 표시줄 오른쪽 알림 영역에 아이콘만 남는다.
 
 자식 세션 안에도 사용자의 시작 프로그램(카카오톡, PowerToys 등)이 한 번 더 뜬다. 확인 스크립트는 앱을 맨 앞으로 가져와서 영향받지 않는다.
@@ -112,9 +114,9 @@ run_in_child.ps1 [-JobTimeoutSeconds <10~7200, 기본 1800>] [-LoginWaitSeconds 
 | 2 | 쓸 수 없다: 사용법 오류, 설치 안 됨, 연결 끊김, 로그인 대기 시간 초과, 도우미가 응답하지 않음, 도우미가 작업을 잃음, 자식 세션 안에서 실행함 |
 | 124 | 제한 시간(`-JobTimeoutSeconds`)을 넘겨 도우미가 프로세스 트리를 끝냈다 |
 | 125 | 작업 파일 오류: `.ps1`이 아니거나 스크립트·폴더가 없다 |
-| 130 | 취소됐다(도우미 쪽) |
+| 130 | Ctrl+C로 멈췄거나 작업이 취소됐다 |
 
-Ctrl+C로 멈추면 시작하지 않은 작업은 지우고, 도는 작업은 도우미가 끝낸다. 이때 `run_in_child.ps1`의 종료 코드는 0으로 나온다. 멈춘 스크립트에서는 `exit`가 듣지 않고, 프로세스를 강제로 끝내면 부른 셸까지 닫히기 때문이다.
+Ctrl+C로 멈추면 시작하지 않은 작업은 지우고, 도는 작업은 도우미가 끝낸다. 입력이 콘솔이 아니면(파이프로 부름) Ctrl+C를 받지 못해 종료 코드가 0으로 나올 수 있다.
 
 ## 5. AI의 화면 확인
 
@@ -126,14 +128,28 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
 4. 마지막 줄의 PNG(`target/screen/<시각>/<이름>.png`)를 읽고 판정한다.
 
 - `-Invoke`는 UI Automation 접근성 이름이다. 같은 폴더의 `elements.txt`에 창 안의 이름 있는 요소가 있다.
-  - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`, `key:ctrl+pageup`, `key:ctrl+space`, `key:period`로 `.`, #65). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다.
+  - `key:`로 시작하는 단계는 키를 보낸다(`key:ctrl+home`, `key:ctrl+enter`, `key:ctrl+pageup`, `key:ctrl+space`, `key:period`로 `.`, #65, `key:f7`처럼 F1~F12, #66). 에디터에서 실행하려면 먼저 `SQL 에디터`를 눌러 포커스를 준다(누른 자리로 커서가 옮겨진다). 앱 창이 맨 앞이 아니면 키를 보내지 않고 실패한다.
   - `append:`로 시작하는 단계는 임시 설정 폴더 안의 그 파일 끝에 ASCII 주석 한 줄을 붙인다(`append:files\shared.sql`, #81). 다른 프로그램이 열린 파일을 바꾼 상황을 만든다. 앱은 탭을 고를 때 파일을 보므로 다른 탭을 눌렀다가 돌아온다.
+  - `rclick:`로 시작하는 단계는 그 이름의 요소를 마우스 오른쪽 단추로 누르고(`rclick:orders`, 오른쪽 클릭 메뉴), `dclick:`은 왼쪽 단추로 두 번 누른다(#68). `sclick:`은 Shift를 누른 채 왼쪽 단추로 한 번 누른다(결과 표 범위 선택, #82). 메뉴 항목은 이어서 이름으로 누른다(`rclick:orders|SELECT 넣기`).
+  - 이름은 그대로 견주고 `|`로 단계를 나눈다. 이름에 `|`가 든 요소(SQL 머리가 이름인 결과 탭 등)는 누를 수 없으니 시드 SQL에 `||` 대신 `concat()`을 쓴다. 메뉴 항목과 다른 요소가 같은 이름이면(연결 고르기 메뉴의 연결과 연결 패널의 행) 다른 요소가 눌릴 수 있다. 그때는 메뉴를 연 뒤 `key:down|key:enter`로 고른다.
+  - `-Connect`의 측정 연결은 앱이 처음 고른 편집 탭에만 붙는다. 다른 탭은 `새 SQL 2|연결 없음|wait:800|key:down|key:down|key:enter`처럼 연결을 골라 쓴다.
+  - `clipboard` 단계는 그때 클립보드에 든 글을 출력한다(#68). 앱이 복사한 글을 다른 프로그램이 읽는지 본다.
+  - `save:`로 시작하는 단계는 앱이 띄운 OS 저장 창의 파일 이름 칸에 그 경로를 넣고 [저장]을 누른다(`save:C:\out\rows.csv`, #83). 절대 경로이고 아직 없는 파일이어야 한다(덮어쓰기 확인 창을 피한다). 저장 창의 칸과 단추는 UI Automation 패턴이 없어 창 메시지(`WM_SETTEXT`, `BM_CLICK`)로 다룬다. 칸을 찾지 못하면 저장 창의 요소 목록을 출력한다.
+  - `until:`로 시작하는 단계는 이름에 그 글이 든 요소가 나타날 때까지 최대 180초 기다린다(`until:내보냈다`, #83). 파일 쓰기처럼 오래 걸리는 일이 끝나기를 기다린다. 상태 줄 글은 이름이 그 글인 요소다.
 - `-Seed <폴더>`는 그 폴더의 파일을 앱의 임시 설정 폴더에 복사하고 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣는다. `.toml` 파일의 `{{CONFIG_DIR}}`은 임시 설정 폴더 경로로 바뀐다(TOML 작은따옴표 문자열 안에만 쓴다).
   - `scripts/fixtures/theme_seed`: 운영 태그를 단 SQLite 연결(`운영 확인`, 비밀번호가 필요 없다)과 문법 강조·위험 SQL 확인용 SQL(#60)
   - `scripts/fixtures/tabs_seed`: 같은 연결과 에디터 탭 셋(`새 SQL 1`, 바뀐 파일 탭 `report.sql`, 깨끗한 파일 탭 `daily.sql`). 탭 1의 첫 문장은 몇 초 걸리는 SQLite 쿼리라 다른 탭 실행 중 알림을 볼 수 있다(#61)
   - `scripts/fixtures/history_seed`: 실행 기록 13개(연결 셋, 결과 종류마다. 마지막 줄은 시각이 앞선 롤백된 커밋이라 목록의 시각 순서를 본다)와 SQLite 연결(`로컬 확인`)(#64). `-Invoke '기록'`으로 기록 창을 연다. 검색은 `기록|기록 검색|key:o|key:r|…`로 검색칸을 눌러 친다
   - `scripts/fixtures/commit_seed`: 수동 커밋으로 저장한 운영 SQLite 연결(`운영 확인`)과 쓰기 두 문장(#63). `key:ctrl+a|key:ctrl+enter`로 실행하면 트랜잭션이 열리고, `커밋`·`롤백`을 누르거나 `key:ctrl+shift+c`·`key:ctrl+shift+r`로 끝낸다
+  - `scripts/fixtures/value_seed`: 빈 SQLite 연결(`값 확인`)과 값 패널 확인용 SQL 둘(#66). 첫 문장은 40행에 JSON 글자·바이트·NULL·빈 문자열, 둘째 문장은 8번째 행에 큰 값(약 3.6 MB 한 줄 글자, 70,000바이트)이다. `'값 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|쿼리 결과|key:left|key:f7'`로 첫 문장을 실행하고 표 가운데 셀(8번째 행)의 왼쪽 셀을 골라 값 패널을 연다. 둘째 문장은 `key:ctrl+end`로 실행한다. `key:shift+f7`은 `행` 탭이다
   - `scripts/fixtures/files_seed`: 파일 탭 셋과 최근 목록(#81). 탭 1 `korean.sql`은 CP949 파일(에디터 위 줄의 `CP949`), 탭 2 `shared.sql`은 고친 내용이 있는 탭, 탭 3 `other.sql`은 깨끗한 탭이다. `-Invoke '최근'`으로 최근 메뉴를, `'shared.sql ●|append:files\shared.sql|other.sql|shared.sql ●'`로 다른 프로그램의 변경 알림과 `다시 읽기`를 본다
+  - `scripts/fixtures/extras_seed`: 연결 없이 작업 공간 탭 둘(#82). `-Connect`(PostgreSQL)와 함께 쓴다. 탭 1의 첫 문장은 2,500행 조회라 첫 묶음 뒤에 행이 남는다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000|Sort by id|wait:800|서버에서 정렬'`로 받은 행 정렬 뒤 서버 정렬을, `'…|wait:2000|사용자 2|sclick:user4@example.com|key:shift+down|key:ctrl+c|wait:800|clipboard'`로 범위 복사를, `'…|Sort by id|wait:800|고정|wait:800|SQL 에디터|key:ctrl+end|key:ctrl+enter'`로 고정 탭과 끝 문장의 `COPY … csv, HEADER` 결과를 본다. 탭 2는 10만 행 `COPY`, 행마다 10 ms 자는 `COPY`(1.5초 뒤 `취소`), `SELECT 1`(취소 뒤 연결 확인)이다
+  - `scripts/fixtures/results_seed`: 연결 없이 작업 공간 SQL 하나(#76). SQL Server에 `-Driver sqlserver -Connect`로 붙어 쓴다. 첫 문장은 변수가 묶는 한 문장이 결과 셋을 낸다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000'`로 탭 `1-1`~`1-3`을, `'SQL 에디터|key:ctrl+end|key:ctrl+enter|wait:2000'`로 첫 결과 뒤에 문장의 나머지를 기다리는 상태 줄을 본다
+  - `scripts/fixtures/filter_seed`: 연결 없이 작업 공간 SQL 하나(#67). PostgreSQL에 수·글자·NULL·`timetz` 열 200행을 만든다. `-Connect`와 함께 `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|rclick:쿼리 결과|이 값 빼고'`로 셀 메뉴에서 거르고 거르기 줄과 칩을 본다
+  - `scripts/fixtures/export_seed`: 연결 없이 작업 공간 탭 둘(#83). `-Connect`(PostgreSQL)와 함께 쓴다. 탭 2(`새 SQL 2`)는 `export_src`(한글, 큰따옴표·쉼표·줄바꿈이 든 글자, 수, `timestamptz`, 참거짓, 10행마다 NULL, 바이트열이 든 10만 행)를 만드는 문장이라 먼저 한 번 실행한다. 탭 1의 첫 문장은 그 테이블 조회, 끝 문장은 행마다 0.5 ms 자는 10만 행 조회(취소 확인)다. `'SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:2000|내보내기|저장 위치 고르기…|save:C:\out\rows.csv|until:내보냈다'`로 내보내기 창을 거쳐 저장한다. 형식과 범위는 상자를 눌러 연 뒤 `key:down`·`key:enter`로 고른다(펼친 목록의 항목은 UI Automation에 보이지 않는다)
+  - `scripts/fixtures/tree_seed`: 같은 SQLite 파일(`tree.db`, `tree.sql`로 만들었다)에 연결 둘과 탭 둘(#68). `트리 운영`은 읽기 전용·운영 태그, `트리 쓰기`는 쓸 수 있다. DB에는 제약·인덱스(식 인덱스 포함)·트리거(한글 이름 포함)가 든 테이블, `WITHOUT ROWID` 테이블, `INSTEAD OF` 트리거가 든 뷰가 있다. `'트리 운영|연결|wait:1500|orders|key:right|wait:800|인덱스|key:right'`로 폴더를 펼친다. 탭 2(`새 SQL 2`)의 `CREATE TABLE refunds …`를 `트리 쓰기`로 실행한 뒤 `트리 운영`의 `main`을 새로고침하면 새 테이블이 보인다(`'트리 운영|연결|wait:1500|새 SQL 2|트리 쓰기|연결|wait:1500|SQL 에디터|key:ctrl+home|key:ctrl+enter|wait:1500|rclick:main|새로고침'`)
+  - `scripts/fixtures/completion_seed`: 연결 없이 작업 공간 SQL 하나(#84). `-Connect`(PostgreSQL)와 함께 쓴다. 2~8번째 줄은 자동완성 자리(식, `::`, `CAST(… AS`, 열 정의, 사용자 함수, `FROM`, 대문자)이고, 줄 끝 `;` 앞에서 마지막 글자를 치거나 Ctrl+Space를 누른다. 3번째 줄(`1::tim`)은 친 단어가 후보(`TIME`)와 같아지지 않게 Ctrl+Space로 띄운다. `'SQL 에디터|key:ctrl+home|key:down|key:end|key:left|key:u|wait:800'`로 2번째 줄에 `u`를 친다. 사용자 함수 줄(6번째)은 DB에 `add_one(integer)`이 있어야 한다. 설정 창은 `'설정|글자를 칠 때 저절로 띄우기|키워드 대소문자|wait:400|key:down|key:down|key:enter|wait:400|설정 저장'`처럼 항목을 누르고 `설정 저장`(창의 [저장] 읽는 이름)으로 저장한다
+  - `scripts/fixtures/edit_seed`: 빈 SQLite DB에 쓰기 연결(`편집 확인`)과, 기본 키가 있는 `items`(5행)를 만들고 읽는 SQL(#71). `'편집 확인|연결|SQL 에디터|key:ctrl+a|key:ctrl+enter|wait:2000|dclick:배|wait:1500|key:p|key:e|key:a|key:r|key:enter|wait:500|rclick:귤|행 지우기|wait:500|dclick:21|wait:1500'`로 칸을 고치고(`pear`), 행에 지울 표시를 하고, 다른 칸의 입력란을 연 채로 찍는다. 캡처마다 새 임시 폴더에 복사하므로 저장해도 남지 않는다
 - 찍을 때의 메모리(Private Bytes, `measure_memory.ps1`의 판정 값과 같은 값)도 한 줄 출력한다(#64). 창을 연 상태를 한 번 볼 때 쓴다. 판정은 `measure_memory.ps1`로 한다.
 - `-Theme light|dark`는 앱을 그 테마로 고정해 띄운다(`DADB_PROBE_THEME`). **자식 세션은 같은 사용자라 OS 설정(`HKCU`)을 원래 세션과 함께 쓴다.** 자식 세션에서 Windows의 밝게·어둡게를 바꾸면 작업지시자의 화면도 바뀌므로 이 옵션을 쓴다. 기본값 `os`는 OS 설정을 따른다.
 
@@ -146,8 +162,7 @@ pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/
 
 ## 6. 알려진 제약
 
-- **성능 측정은 자식 세션에서 하지 않는다**: 콜드 스타트, 대기 메모리, 스크롤이 해당한다. 앱은 같은 GPU로 그리지만 화면이 원격 데스크톱을 거친다. 그래서 [성능 측정](perf_measurement.md)의 기준값과 비교할 수 없다. 자식 세션으로 옮기는 일은 따로 이슈를 잡아 기준값을 다시 잡는다(작업지시자 결정, 2026-12-02).
-  - 예외: #30은 작업지시자 지시(2026-12-04)로 스크롤 비교 측정을 자식 세션에서 했다. 같은 자식 세션에서 번갈아 잰 값끼리만 비교한다([성능 측정](perf_measurement.md) 2절). 자식 세션에서는 화면 갱신이 32 Hz로 묶이고, 연결기와 도우미가 CPU를 꾸준히 써서 판정 측정의 "다른 프로세스 CPU 150%" 규칙에 거의 늘 걸린다(#45가 다룬다).
+- **화면을 약 32 Hz로만 갱신한다.** 원격 데스크톱이 그렇게 묶는다. 스크롤의 목표(놓친 화면 갱신)는 여기서 판정하지 않고 `main`과 견준다([성능 측정](perf_measurement.md) 1절, #45).
 - **자식 세션은 하나뿐이고 잠글 수 없다.**
 - **메모리**: 자식 세션에도 사용자의 시작 프로그램이 모두 한 번 더 떠서, 연결해 두는 동안 메모리를 약 1.5 GB(개인 메모리) 더 쓴다. 끝내기로 연결을 끊어도 남는다. 돌려받으려면 "자식 세션 로그아웃"을 쓴다.
 - **화면 크기**: 1920×1080, 배율 100%.
@@ -164,6 +179,8 @@ pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/
 | "설치되어 있지 않다" | 관리자 PowerShell에서 `child_session.ps1 -Setup` |
 | 연결이 진행되지 않는다 | 주 모니터에 "Windows 보안" 창이나 연결 창의 로그인 화면이 떠 있는지 본다. 알림 영역 메뉴의 "보기"로 연결 창을 띄워 본다 |
 | "자식 세션 연결이 끊겨 있다" | 알림 영역 메뉴의 "다시 시작". 또는 끝내기 뒤 다시 실행한다 |
+| 연결 창에 "로그인하지 않은 채 연결이 닫혔다" | 창을 누르고 35초 안에 로그인한다 |
+| "자식 세션이 잠겨 있다" | 연결 창에서 Windows 비밀번호로 푼다 |
 | "연결기가 끝났다" | `connector.log`를 본다(ActiveX를 만들지 못함 등) |
 | "도우미가 작업을 가져간 뒤 결과를 남기지 않았다" | `agent.log`를 보고 다시 돌린다 |
 | "도우미가 응답하지 않는다" | 알림 영역 메뉴의 "다시 시작". 도우미는 원래 세션에서 다시 띄울 수 없다(작업 스케줄러에서 직접 실행하면 원래 세션에서 떠서 바로 끝난다) |
@@ -184,13 +201,15 @@ pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/
   - `setup.json`: 설치 전 값
   - `child.json`
   - `connector.cmd`: `-Action` 명령
-  - `connector.state`: 연결기 상태(`connecting`, `waitAgent`, `ready`, `restarting`, `disconnected`). `run_in_child.ps1`이 연결 끊김을 알아본다.
+  - `connector.state`: 연결기 상태(`connecting`, `loginExpired`, `locked`, `waitAgent`, `ready`, `restarting`, `disconnected`). `run_in_child.ps1`이 연결 끊김을 알아본다.
   - `queue\agent.alive`: 하트비트. 2초마다 세션, pid, 도우미 해시, 시각, 실행 중인 작업, `display`(화면이 그려지는가)를 쓴다.
   - `queue\<id>.job|.log|.exit|.cancel`
 - **작업 파일(`<id>.job`)**
   - 인자는 base64로 담는다. `ConvertFrom-Json`이 날짜처럼 생긴 문자열을 바꾸지 않게 하려는 것이다.
   - 보낸 쪽의 pid와 시작 시각을 담는다. 도우미는 보낸 쪽이 없으면 작업을 버리고, 실행 중에 사라지면 끝낸다.
   - 도우미는 가져간 작업에 어떤 경우에도 `.exit`를 남긴다. 보낸 쪽은 도우미가 작업을 가져간 뒤 10초 넘게 그 작업을 돌리지도 않고 결과도 없으면 "잃었다"로 끝낸다.
+- **작업의 프로세스는 Windows의 작업 개체(Job Object)로 묶는다**(#45). 작업이 끝나거나 제한 시간을 넘기거나 도우미가 죽으면, 작업이 띄운 프로세스도 모두 끝난다.
+- **시험**: `pwsh scripts/tests/test_child.ps1`. 가짜 도우미를 써서 자식 세션 없이 돈다. 스크립트를 고치면 돌린다.
 - **연결 창을 숨기는 방법은 최소화와 위 레지스트리 값을 함께 쓰는 것이다.**
   - 다음 경우에는 원격 데스크톱이 자식 세션 화면을 그리지 않아 화면 캡처와 키 입력이 실패한다: 레지스트리 값 없이 최소화, 창 감추기, 다른 창에 가려짐.
   - 레지스트리 값이 없으면 메인 PC를 잠근 동안에도 그리지 않는다.

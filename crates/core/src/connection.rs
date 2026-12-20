@@ -31,6 +31,14 @@ impl fmt::Debug for Password {
     }
 }
 
+/// 버릴 때 내용을 0으로 덮는다(#72). 덤프나 버린 메모리를 다시 쓴 곳에 비밀번호가 남는 시간을 줄인다. 만들 때
+/// 넘긴 `String`의 원래 버퍼(크기를 줄이며 옮긴 경우)나 입력란의 글처럼 이 값 밖의 사본은 덮지 못한다.
+impl Drop for Password {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut *self.0);
+    }
+}
+
 /// 서버와의 연결을 암호화하고 서버 인증서를 검증하는 방식. 이름과 뜻은 libpq의 `sslmode`와 같다.
 ///
 /// 네트워크가 없는 드라이버(SQLite 등)는 이 값을 쓰지 않는다.

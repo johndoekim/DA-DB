@@ -18,7 +18,7 @@ use super::{
     wait_gone, wait_prompt, wait_shown, wait_state,
 };
 use crate::connection_panel::ConnectionStatus;
-use crate::csv_export::part_path;
+use crate::export::has_part;
 use crate::fake_driver::FakeState;
 use crate::main_view::{ConnectRequest, MainView};
 use crate::query_state::QueryState;
@@ -255,7 +255,7 @@ fn save_dialog_open_during_switch_skips_export(cx: &mut TestAppContext) {
     choose_path(cx, &path);
 
     assert!(!path.exists());
-    assert!(!part_path(&path).exists());
+    assert!(!has_part(&path));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
         Some("결과가 바뀌어 CSV로 내보내지 않았다")
@@ -278,8 +278,8 @@ fn start_connect_now(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &En
 }
 
 /// 결과를 끝까지 받고 파일을 끝내는 중에 연결을 바꾸면 파일은 끝까지 써진다(쓰는 작업이 끝 명령을 먼저
-/// 받았다. 다시 실행할 때와 같다). 취소했다고 알리지 않는다. 키체인 읽기를 기다리는 동안 파일이 끝나지
-/// 않게 연결을 바로 시작한다.
+/// 받았다. 다시 실행할 때와 같다). 취소했다고 알리지 않고, 파일이 끝나면 그것을 알린다(36-1). 키체인 읽기를
+/// 기다리는 동안 파일이 끝나지 않게 연결을 바로 시작한다.
 #[gpui_kit::test]
 fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = connected(cx);
@@ -291,7 +291,7 @@ fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
         matches!(state, QueryState::Exporting { written: 1_000, .. })
     });
     deliver_end(cx, handle, &view);
-    assert!(part_path(&path).exists());
+    assert!(has_part(&path));
 
     start_connect_now(cx, handle, &view);
     settle(cx, |cx| {
@@ -299,7 +299,10 @@ fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
     });
 
     assert_eq!(csv_ids(&path), ids(1..=1_000));
-    assert!(!part_path(&path).exists());
-    assert!(!exists(cx, handle, "result-notice"));
+    assert!(!has_part(&path));
+    assert_eq!(
+        shown(cx, handle, "result-notice").as_deref(),
+        Some("앞 결과를 CSV로 1,000행 내보냈다")
+    );
     assert_eq!(query_state(cx, &view), QueryState::Idle);
 }

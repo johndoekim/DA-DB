@@ -3,16 +3,28 @@
 //! 연결 정보는 저장하지 않는다. 비밀번호는 환경변수에서 읽어 [`ConnectionConfig`]로만 넘기고 어디에도
 //! 기록하지 않는다. 측정에는 테스트 컨테이너만 쓴다.
 
-use dadb_core::{AccessMode, ConnectionConfig, NetworkTarget, Password, Route, Target, TlsMode};
+use std::sync::Arc;
+
+use dadb_core::{
+    AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, Route, Target, TlsMode,
+};
 
 /// 연결 대상 `사용자@호스트:포트/DB`. `;`로 여러 대상을 주면 대상마다 연결한다(#62, 비밀번호는 같다).
 pub const PROBE_CONNECT_ENV: &str = "DADB_PROBE_CONNECT";
+/// 드라이버 id(`sqlserver` 등). 없으면 첫 드라이버(PostgreSQL)다. 빌드에 없는 id면 연결하지 않는다.
+pub const PROBE_DRIVER_ENV: &str = "DADB_PROBE_DRIVER";
 /// 연결 비밀번호.
 pub const PROBE_PASSWORD_ENV: &str = "DADB_PROBE_PASSWORD";
 /// TLS 모드(연결 파일의 값). 없으면 암호화하지 않는다.
 pub const PROBE_TLS_ENV: &str = "DADB_PROBE_TLS";
 /// 연결한 뒤 스키마 트리에서 펼칠 스키마 이름. 큰 스키마를 펼친 상태를 잴 때 쓴다(#24).
 pub const PROBE_EXPAND_ENV: &str = "DADB_PROBE_EXPAND";
+
+/// 측정 모드 연결이 쓸 드라이버. `id`가 없으면 첫 드라이버다.
+pub fn probe_driver(drivers: &[Arc<dyn Driver>], id: Option<&str>) -> Option<Arc<dyn Driver>> {
+    let named = |driver: &&Arc<dyn Driver>| id.is_none_or(|id| driver.id() == id);
+    drivers.iter().find(named).cloned()
+}
 
 /// 펼칠 스키마 이름을 읽는다. 비었으면 `None`이다.
 pub fn parse_probe_expand(text: Option<&str>) -> Option<String> {

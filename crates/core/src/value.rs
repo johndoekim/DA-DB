@@ -10,19 +10,27 @@ mod interval;
 mod nested;
 mod network;
 mod order;
+mod view;
 mod zone;
 
 pub use interval::Interval;
 pub use nested::{Array, ArrayDim, Range, RangeBound};
 pub use network::{Inet, InetKind};
 pub use order::compare_values;
-pub(crate) use order::order_text;
+pub(crate) use order::{compare_decimal_text, compare_float, is_finite_decimal, order_text};
+pub use view::{
+    ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, cut_long_line, hex_dump,
+    pretty_json, pretty_xml,
+};
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
 
 /// 하루의 마이크로초 수.
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+/// 1마이크로초에 든 100나노초 눈금의 수. SQL Server의 시각은 이 눈금까지 잰다.
+const TICKS_PER_MICRO: i64 = 10;
+const TICKS_PER_SECOND: i64 = MICROS_PER_SECOND * TICKS_PER_MICRO;
 
 /// 결과 셀 하나의 값.
 ///
@@ -112,7 +120,7 @@ impl Value {
     /// 보여 주고 뒤에 `…`를 붙인다. 줄바꿈과 탭 같은 제어 문자는 공백 하나로 바꾼다.
     ///
     /// [`Value::TimestampTz`]는 `zone`이 알려 주는 그 시각의 오프셋으로 바꿔 보이고 끝에 오프셋을 붙인다
-    /// (`2026-11-21 11:02:53+09`).
+    /// (`2026-11-21 11:02:53+09`). 값에 오프셋이 들었으면 그 오프셋으로 보인다.
     #[must_use]
     pub fn display_text(&self, max_chars: usize, zone: &dyn UtcOffsetSource) -> String {
         match self {
@@ -127,9 +135,7 @@ impl Value {
             Self::Date(date) => date.to_string(),
             Self::Time(time) => time.to_string(),
             Self::Timestamp(timestamp) => timestamp.to_string(),
-            Self::TimestampTz(timestamp) => timestamp
-                .display_in(zone.offset_seconds(timestamp.micros()))
-                .to_string(),
+            Self::TimestampTz(timestamp) => timestamp.display_in(zone).to_string(),
             Self::Uuid(bytes) => display_uuid(bytes),
             Self::TimeTz(time) => time.to_string(),
             Self::Interval(interval) => interval.to_string(),
@@ -167,11 +173,7 @@ impl Value {
             Self::Date(date) => write!(out, "{date}"),
             Self::Time(time) => write!(out, "{time}"),
             Self::Timestamp(timestamp) => write!(out, "{timestamp}"),
-            Self::TimestampTz(timestamp) => write!(
-                out,
-                "{}",
-                timestamp.display_in(zone.offset_seconds(timestamp.micros()))
-            ),
+            Self::TimestampTz(timestamp) => write!(out, "{}", timestamp.display_in(zone)),
             Self::Uuid(bytes) => {
                 out.push_str(&display_uuid(bytes));
                 Ok(())
@@ -213,11 +215,7 @@ impl Value {
             Self::Date(date) => write!(w, "{date}"),
             Self::Time(time) => write!(w, "{time}"),
             Self::Timestamp(timestamp) => write!(w, "{timestamp}"),
-            Self::TimestampTz(timestamp) => write!(
-                w,
-                "{}",
-                timestamp.display_in(zone.offset_seconds(timestamp.micros()))
-            ),
+            Self::TimestampTz(timestamp) => write!(w, "{}", timestamp.display_in(zone)),
             Self::Uuid(bytes) => w.write_str(&display_uuid(bytes)),
             Self::TimeTz(time) => write!(w, "{time}"),
             Self::Interval(interval) => write!(w, "{interval}"),
@@ -267,17 +265,24 @@ impl fmt::Display for Date {
     }
 }
 
-/// 하루 안의 시각. 자정부터의 마이크로초로 두며 `24:00:00`까지 담는다(PostgreSQL과 같다).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 하루 안의 시각. 자정부터 100나노초 눈금으로 센 수로 두며 `24:00:00`까지 담는다(PostgreSQL과 같다). 마이크로초 아래
+/// 한 자리는 SQL Server의 `time(7)`에만 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Time(i64);
 
 impl Time {
     /// 자정부터의 마이크로초로 만든다. `0..=86_400_000_000` 밖이면 `None`.
     #[must_use]
     pub fn from_micros(micros: i64) -> Option<Self> {
-        (0..=MICROS_PER_DAY)
-            .contains(&micros)
-            .then_some(Self(micros))
+        Self::from_ticks(micros.checked_mul(TICKS_PER_MICRO)?)
+    }
+
+    /// 자정부터의 100나노초 눈금으로 만든다. `0..=864_000_000_000` 밖이면 `None`.
+    #[must_use]
+    pub fn from_ticks(ticks: i64) -> Option<Self> {
+        (0..=MICROS_PER_DAY * TICKS_PER_MICRO)
+            .contains(&ticks)
+            .then_some(Self(ticks))
     }
 
     /// 시, 분, 초, 마이크로초로 만든다. 범위(23시, 59분, 59초, 999,999마이크로초)를 넘으면 `None`.
@@ -287,12 +292,18 @@ impl Time {
             return None;
         }
         let seconds = (i64::from(hour) * 60 + i64::from(minute)) * 60 + i64::from(second);
-        Some(Self(seconds * MICROS_PER_SECOND + i64::from(micro)))
+        Self::from_micros(seconds * MICROS_PER_SECOND + i64::from(micro))
     }
 
-    /// 자정부터의 마이크로초.
+    /// 자정부터의 마이크로초. 그 아래 자리는 버린다.
     #[must_use]
     pub const fn micros(self) -> i64 {
+        self.0 / TICKS_PER_MICRO
+    }
+
+    /// 자정부터의 100나노초 눈금.
+    #[must_use]
+    pub const fn ticks(self) -> i64 {
         self.0
     }
 }
@@ -346,81 +357,139 @@ impl fmt::Display for TimeTz {
     }
 }
 
-/// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초로 둔다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timestamp(i64);
+/// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초와 그 아래 100나노초 자리로 둔다. 100나노초로만 세면
+/// 먼 연도(PostgreSQL은 294276년까지 담는다)가 `i64`를 넘는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Timestamp {
+    micros: i64,
+    /// 마이크로초 아래 100나노초 자리(0~9).
+    tick: u8,
+}
 
 impl Timestamp {
     /// 1970-01-01 00:00:00부터의 마이크로초로 만든다.
     #[must_use]
     pub const fn from_micros(micros: i64) -> Self {
-        Self(micros)
+        Self { micros, tick: 0 }
     }
 
     /// 날짜와 시각으로 만든다. 마이크로초가 `i64`를 넘으면 `None`.
     #[must_use]
     pub fn new(date: Date, time: Time) -> Option<Self> {
-        micros_of(date, time).map(Self)
+        Some(Self {
+            micros: micros_of(date, time)?,
+            tick: tick_of(time),
+        })
     }
 
-    /// 1970-01-01 00:00:00부터의 마이크로초.
+    /// 1970-01-01 00:00:00부터의 마이크로초. 그 아래 자리는 뺀다(내림).
     #[must_use]
     pub const fn micros(self) -> i64 {
-        self.0
+        self.micros
     }
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_timestamp(f, self.0, None)
+        write_timestamp(f, *self, None)
     }
 }
 
-/// UTC 기준 날짜와 시각. 1970-01-01 00:00:00 UTC부터의 마이크로초로 둔다.
+/// 시점. UTC의 날짜와 시각으로 두고, DB가 값마다 오프셋을 저장하면(SQL Server `datetimeoffset`) 그 오프셋도 든다.
 ///
-/// `Display`는 UTC로 쓰고 끝에 `+00`을 붙인다. 화면은 [`Value::display_text`]로 PC 시간대에 맞춰 보인다.
+/// 화면은 [`Value::display_text`]로 값에 든 오프셋에, 없으면 PC 시간대에 맞춰 보인다. `Display`는 PC 시간대를 모르므로
+/// 값에 든 오프셋이 없으면 UTC로 쓰고 끝에 `+00`을 붙인다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimestampTz(i64);
+pub struct TimestampTz {
+    /// UTC의 날짜와 시각. [`Timestamp`]를 넣으면 채움 바이트 때문에 [`Value`]가 24바이트를 넘는다.
+    micros: i64,
+    tick: u8,
+    /// 값에 든 오프셋(분, 동쪽이 +).
+    offset_minutes: Option<i16>,
+}
 
 impl TimestampTz {
     /// 1970-01-01 00:00:00 UTC부터의 마이크로초로 만든다.
     #[must_use]
     pub const fn from_micros(micros: i64) -> Self {
-        Self(micros)
+        Self::at(Timestamp::from_micros(micros))
     }
 
     /// UTC 날짜와 시각으로 만든다. 마이크로초가 `i64`를 넘으면 `None`.
     #[must_use]
     pub fn from_utc(date: Date, time: Time) -> Option<Self> {
-        micros_of(date, time).map(Self)
+        Timestamp::new(date, time).map(Self::at)
     }
 
-    /// 1970-01-01 00:00:00 UTC부터의 마이크로초.
+    /// UTC보다 `offset_seconds`초(동쪽이 +) 앞선 곳의 날짜와 시각으로 만든다. 값에 오프셋을 붙이지는 않는다.
+    #[must_use]
+    pub fn from_local(date: Date, time: Time, offset_seconds: i32) -> Option<Self> {
+        let local = Timestamp::new(date, time)?;
+        let micros = local
+            .micros
+            .checked_sub(i64::from(offset_seconds) * MICROS_PER_SECOND)?;
+        Some(Self::at(Timestamp { micros, ..local }))
+    }
+
+    const fn at(utc: Timestamp) -> Self {
+        Self {
+            micros: utc.micros,
+            tick: utc.tick,
+            offset_minutes: None,
+        }
+    }
+
+    /// 같은 시점에 값의 오프셋(분, 동쪽이 +)을 붙인다.
+    #[must_use]
+    pub const fn with_offset_minutes(self, minutes: i16) -> Self {
+        Self {
+            offset_minutes: Some(minutes),
+            ..self
+        }
+    }
+
+    /// 1970-01-01 00:00:00 UTC부터의 마이크로초. 그 아래 자리는 뺀다(내림).
     #[must_use]
     pub const fn micros(self) -> i64 {
-        self.0
+        self.micros
     }
-}
 
-impl TimestampTz {
-    /// `offset_seconds`(동쪽이 +) 시간대의 날짜와 시각으로 쓰는 표시. 끝에 그 오프셋을 붙인다.
-    pub(crate) const fn display_in(self, offset_seconds: i32) -> ZonedTimestamp {
+    /// UTC 날짜와 시각. 오프셋과 상관없이 시점의 앞뒤를 비교할 때 쓴다.
+    #[must_use]
+    pub const fn utc(self) -> Timestamp {
+        Timestamp {
+            micros: self.micros,
+            tick: self.tick,
+        }
+    }
+
+    /// 값에 든 오프셋(분, 동쪽이 +).
+    #[must_use]
+    pub const fn offset_minutes(self) -> Option<i16> {
+        self.offset_minutes
+    }
+
+    /// 값에 든 오프셋으로, 없으면 `zone`이 알려 주는 그 시각의 오프셋으로 쓰는 표시. 끝에 그 오프셋을 붙인다.
+    pub(crate) fn display_in(self, zone: &dyn UtcOffsetSource) -> ZonedTimestamp {
         ZonedTimestamp {
-            utc_micros: self.0,
-            offset_seconds,
+            utc: self.utc(),
+            offset_seconds: self.offset_minutes.map_or_else(
+                || zone.offset_seconds(self.micros()),
+                |minutes| i32::from(minutes) * 60,
+            ),
         }
     }
 }
 
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.display_in(0).fmt(f)
+        self.display_in(&FixedOffset::UTC).fmt(f)
     }
 }
 
 /// 오프셋을 정한 `timestamptz` 표시. [`TimestampTz::display_in`]이 만든다.
 pub(crate) struct ZonedTimestamp {
-    utc_micros: i64,
+    utc: Timestamp,
     offset_seconds: i32,
 }
 
@@ -428,10 +497,11 @@ impl fmt::Display for ZonedTimestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // i64 끝 근처라 로컬 시각을 셀 수 없으면 UTC로 쓴다.
         let shifted = self
-            .utc_micros
+            .utc
+            .micros
             .checked_add(i64::from(self.offset_seconds) * MICROS_PER_SECOND)
-            .map(|local| (local, self.offset_seconds));
-        let (local, offset) = shifted.unwrap_or((self.utc_micros, 0));
+            .map(|micros| (Timestamp { micros, ..self.utc }, self.offset_seconds));
+        let (local, offset) = shifted.unwrap_or((self.utc, 0));
         write_timestamp(f, local, Some(offset))
     }
 }
@@ -439,14 +509,22 @@ impl fmt::Display for ZonedTimestamp {
 fn micros_of(date: Date, time: Time) -> Option<i64> {
     i64::from(date.0)
         .checked_mul(MICROS_PER_DAY)?
-        .checked_add(time.0)
+        .checked_add(time.micros())
 }
 
-/// `micros`는 그 시간대의 날짜와 시각이다. `offset`(초, 동쪽이 +)이 있으면 시각 뒤에 붙인다.
-fn write_timestamp(f: &mut fmt::Formatter<'_>, micros: i64, offset: Option<i32>) -> fmt::Result {
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "시각의 눈금은 0 이상이라 10으로 나눈 나머지는 0~9다"
+)]
+const fn tick_of(time: Time) -> u8 {
+    (time.0 % TICKS_PER_MICRO) as u8
+}
+
+/// `at`은 그 시간대의 날짜와 시각이다. `offset`(초, 동쪽이 +)이 있으면 시각 뒤에 붙인다.
+fn write_timestamp(f: &mut fmt::Formatter<'_>, at: Timestamp, offset: Option<i32>) -> fmt::Result {
     // epoch 이전도 날짜는 내림, 시각은 0 이상이 되도록 나눈다.
-    let days = micros.div_euclid(MICROS_PER_DAY);
-    let time_of_day = micros.rem_euclid(MICROS_PER_DAY);
+    let days = at.micros.div_euclid(MICROS_PER_DAY);
+    let time_of_day = at.micros.rem_euclid(MICROS_PER_DAY) * TICKS_PER_MICRO + i64::from(at.tick);
     let before_common_era = write_ymd(f, days)?;
     f.write_char(' ')?;
     write_time_of_day(f, time_of_day)?;
@@ -476,9 +554,10 @@ fn write_ymd(f: &mut fmt::Formatter<'_>, days: i64) -> Result<bool, fmt::Error> 
     Ok(before_common_era)
 }
 
-fn write_time_of_day(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
-    let seconds = micros / MICROS_PER_SECOND;
-    let fraction = micros % MICROS_PER_SECOND;
+/// 자정부터의 100나노초 눈금을 `HH:MM:SS[.소수]`로 쓴다.
+fn write_time_of_day(f: &mut fmt::Formatter<'_>, ticks: i64) -> fmt::Result {
+    let seconds = ticks / TICKS_PER_SECOND;
+    let fraction = ticks % TICKS_PER_SECOND;
     write!(
         f,
         "{:02}:{:02}:{:02}",
@@ -487,9 +566,9 @@ fn write_time_of_day(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
         seconds % 60
     )?;
     if fraction != 0 {
-        // 끝의 0을 뺀다: 120000 → ".12"
+        // 끝의 0을 뺀다: 1200000 → ".12"
         let mut digits = fraction;
-        let mut width = 6;
+        let mut width = 7;
         while digits % 10 == 0 {
             digits /= 10;
             width -= 1;
@@ -548,8 +627,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// PostgreSQL 출력과 같이 쓴다. 10의 지수가 -4보다 작거나 15 이상이면 지수 표기(`1.6e-19`, `6.02e+23`)를 쓴다.
-/// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다.
-fn display_float(value: f64) -> String {
+/// 그러지 않으면 `1e-19`가 `0.000…`로 잘려 0처럼 보이고, 큰 수는 자릿수를 알 수 없다. 드라이버가 실수를 담은
+/// 값(기하 타입 등)을 글로 만들 때도 쓴다(#75).
+#[must_use]
+pub fn display_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }
@@ -631,7 +712,7 @@ fn range_bytes(range: &Range) -> usize {
     }
 }
 
-fn push_hex(out: &mut String, byte: u8) {
+pub(crate) fn push_hex(out: &mut String, byte: u8) {
     out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
     out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
 }
@@ -808,6 +889,53 @@ mod tests {
             after.display_text(200, &NewYork2026),
             "2026-03-08 03:00:00-04"
         );
+    }
+
+    /// SQL Server의 `time(7)`, `datetime2(7)`은 100나노초까지 잰다(#76).
+    #[test]
+    fn seventh_fraction_digit_is_kept() {
+        let tick = |ticks| Time::from_ticks(ticks).unwrap();
+        let at = tick(time(1, 2, 3, 456_789).ticks() + 1);
+        assert_eq!(at.to_string(), "01:02:03.4567891");
+        assert_eq!(at.micros(), time(1, 2, 3, 456_789).micros());
+        assert_eq!(tick(1).to_string(), "00:00:00.0000001");
+        assert_eq!(tick(864_000_000_000).to_string(), "24:00:00");
+        assert_eq!(Time::from_ticks(864_000_000_001), None);
+        assert_eq!(Time::from_ticks(-1), None);
+
+        assert_eq!(
+            Timestamp::new(date(1, 1, 1), at).unwrap().to_string(),
+            "0001-01-01 01:02:03.4567891"
+        );
+        let utc = Value::TimestampTz(TimestampTz::from_utc(date(2026, 12, 19), at).unwrap());
+        assert_eq!(
+            utc.display_text(200, &FixedOffset::from_seconds(32_400)),
+            "2026-12-19 10:02:03.4567891+09"
+        );
+    }
+
+    /// 값에 든 오프셋(SQL Server `datetimeoffset`)이 PC 시간대를 이긴다. 셀, 복사 글, 배열 안이 같다.
+    #[test]
+    fn value_offset_wins_over_zone() {
+        let seoul = FixedOffset::from_seconds(32_400);
+        let at = TimestampTz::from_local(date(2026, 12, 19), time(10, 0, 0, 0), -12_600).unwrap();
+        assert_eq!(at.to_string(), "2026-12-19 13:30:00+00");
+        assert_eq!(
+            Value::TimestampTz(at).display_text(200, &seoul),
+            "2026-12-19 22:30:00+09"
+        );
+
+        let own = at.with_offset_minutes(-210);
+        assert_eq!(own.micros(), at.micros());
+        assert_eq!(own.to_string(), "2026-12-19 10:00:00-03:30");
+        let value = Value::TimestampTz(own);
+        assert_eq!(value.display_text(200, &seoul), "2026-12-19 10:00:00-03:30");
+        let mut plain = String::new();
+        value.write_plain(&mut plain, &seoul);
+        assert_eq!(plain, "2026-12-19 10:00:00-03:30");
+        let mut output = String::new();
+        value.write_output_text(&mut output, &seoul, 200).unwrap();
+        assert_eq!(output, "2026-12-19 10:00:00-03:30");
     }
 
     #[test]

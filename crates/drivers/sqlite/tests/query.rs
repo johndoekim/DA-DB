@@ -4,13 +4,22 @@
 mod common;
 
 use dadb_core::{
-    ColumnInfo, ColumnKind, Execution, QueryError, SqlDialect, Value, split_statements,
+    ColumnInfo, ColumnKind, ColumnOrigin, Connection, Execution, FixedOffset, OriginName,
+    QueryError, SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, split_statements,
+    write_sql_literal,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run, server_error, single};
 
 fn text(value: &str) -> Value {
     Value::Text(value.into())
+}
+
+/// `main.t`의 같은 이름 열에서 온 결과 열.
+fn from_t(name: &str, db_type: &str, kind: ColumnKind) -> ColumnInfo {
+    ColumnInfo::new(name, db_type, kind).with_origin(Some(ColumnOrigin::Named(OriginName::new(
+        "main", "t", name,
+    ))))
 }
 
 #[tokio::test]
@@ -29,14 +38,14 @@ async fn values_and_columns() {
     assert_eq!(
         **stream.columns(),
         [
-            ColumnInfo::new("id", "INTEGER", ColumnKind::Int),
-            ColumnInfo::new("name", "VARCHAR(20)", ColumnKind::Text),
-            ColumnInfo::new("r", "REAL", ColumnKind::Float),
-            ColumnInfo::new("b", "BLOB", ColumnKind::Bytes),
-            ColumnInfo::new("price", "DECIMAL(10,2)", ColumnKind::Float),
-            ColumnInfo::new("day", "DATE", ColumnKind::Text),
-            ColumnInfo::new("untyped", "", ColumnKind::Text),
-            ColumnInfo::new("flag", "BOOLEAN", ColumnKind::Int),
+            from_t("id", "INTEGER", ColumnKind::Int),
+            from_t("name", "VARCHAR(20)", ColumnKind::Text),
+            from_t("r", "REAL", ColumnKind::Float),
+            from_t("b", "BLOB", ColumnKind::Bytes),
+            from_t("price", "DECIMAL(10,2)", ColumnKind::Float),
+            from_t("day", "DATE", ColumnKind::Text),
+            from_t("untyped", "", ColumnKind::Text),
+            from_t("flag", "BOOLEAN", ColumnKind::Int),
             ColumnInfo::new("id + 1", "integer", ColumnKind::Int),
             ColumnInfo::new("typeof(r)", "text", ColumnKind::Text),
             ColumnInfo::new("n", "", ColumnKind::Text),
@@ -72,8 +81,8 @@ async fn result_without_rows_has_columns() {
     assert_eq!(
         **stream.columns(),
         [
-            ColumnInfo::new("id", "INTEGER", ColumnKind::Int),
-            ColumnInfo::new("x", "", ColumnKind::Text),
+            from_t("id", "INTEGER", ColumnKind::Int),
+            from_t("x", "", ColumnKind::Text),
         ]
     );
     assert_eq!(stream.next_chunk(CHUNK).await.unwrap(), None);
@@ -310,6 +319,19 @@ async fn names_that_are_not_utf8_are_shown() {
         shown,
         [("\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}"), ("b", "TEXT")]
     );
+    // 깨진 이름의 열은 출처를 버린다(#70). 그 이름으로 SQL을 만들면 다른 열을 가리킬 수 있다.
+    let origins: Vec<_> = stream
+        .columns()
+        .iter()
+        .map(|column| column.origin.clone())
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            None,
+            Some(ColumnOrigin::Named(OriginName::new("main", "legacy", "b")))
+        ]
+    );
     let chunk = stream.next_chunk(CHUNK).await.unwrap().unwrap();
     assert_eq!(chunk.row(0).unwrap(), [Value::Int(1), text("값")]);
     drop(stream);
@@ -405,4 +427,119 @@ async fn columns_are_found_for_every_kind_of_statement() {
             .collect();
         assert_eq!(names, expected, "{sql}");
     }
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::Sqlite, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `WITH`)를 서버(파일 DB)가 받아 정렬한다(#82).
+#[tokio::test]
+async fn server_sort_sql_runs_on_sqlite() {
+    let db = Db::new(
+        "CREATE TABLE t(id INTEGER, name TEXT);
+         INSERT INTO t VALUES (1, 'b'), (3, 'a'), (2, NULL);",
+    );
+    let mut conn = connect(&db.config()).await;
+
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다. NULL 순서는 DB 기본값이다(SQLite 오름차순은 맨 앞).
+    let rows = server_sorted(
+        &mut *conn,
+        "SELECT id, name -- 가운데 주석\nFROM t",
+        1,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(2), Value::Null]);
+    assert_eq!(rows[1], [Value::Int(3), text("a")]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "VALUES (1, 'b'), (3, 'a'), (2, 'c')",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), text("a")]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "WITH x AS (SELECT id FROM t) SELECT id FROM x",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3)]);
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::Sqlite,
+    );
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::Sqlite, &FixedOffset::UTC);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 무한대는 `9e999`로 쓴다.
+#[tokio::test]
+async fn insert_export_round_trips() {
+    let table = "(id INTEGER PRIMARY KEY, t TEXT, b BLOB, r REAL, n DECIMAL(10,2), \"select\" TEXT, untyped)";
+    let db = Db::new(&format!(
+        "CREATE TABLE src{table};
+         CREATE TABLE dst{table};
+         INSERT INTO src VALUES
+           (1, 'it''s \\ back\nslash 한글', x'00ff', 1.5, 10.25, 'x', 7),
+           (2, '', x'', 9e999, -0.5, NULL, 'text'),
+           (3, NULL, NULL, -9e999, NULL, NULL, x'01'),
+           (4, 'a' || char(0) || 'b', NULL, 2.0, NULL, NULL, 2.0);"
+    ));
+    let mut conn = connect(&db.config()).await;
+
+    let statements = insert_statements(&mut *conn, "SELECT * FROM src", "dst").await;
+    // 4행: 글자 안의 NUL과, 타입 없는 열의 소수점 없는 실수(정수가 되면 안 된다)(#83 최종 검토).
+    assert_eq!(statements.len(), 4);
+    for sql in &statements {
+        assert_eq!(command(&mut *conn, sql).await, Some(1), "{sql}");
+    }
+
+    assert_eq!(
+        all_rows(&mut *conn, "SELECT * FROM dst ORDER BY id").await,
+        all_rows(&mut *conn, "SELECT * FROM src ORDER BY id").await,
+    );
 }

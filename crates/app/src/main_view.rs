@@ -6,74 +6,94 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, Keychain, PasswordStorage, SecretKind,
-    connection_label,
+    ConnectionId, ConnectionProfile, ConnectionTag, FolderId, Keychain, LoadedLayout, PanelFold,
+    PasswordStorage, SecretKind, Settings, UiLayout, connection_label,
 };
 use dadb_core::{
-    AccessMode, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey, QueryError,
-    SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
+    AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
+    QueryError, SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::resizable::{
+    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
+};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, WindowAppearance, div, px, relative,
+    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window,
+    WindowAppearance, div, px, relative,
 };
 
+use crate::cancel_probe::CancelProbe;
 use crate::catalog_model::CatalogModel;
+use crate::cell_edit::{SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
-    RunningAction, open_losing_work_confirm, open_losing_works_confirm, open_risk_confirm,
-    open_unsaved_confirm,
+    RunningAction, SavePreview, open_losing_work_confirm, open_losing_works_confirm,
+    open_risk_confirm, open_save_confirm, open_unsaved_confirm,
 };
 use crate::connection_dialog::{
-    ConnectionForm, MissingSecret, OnConfirm, SecretPrompt, Secrets, open_connection_dialog,
-    open_delete_confirm, open_secret_prompt,
+    ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, Secrets,
+    open_connection_dialog, open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH,
-    PanelEvent, connect_error_text, production_band_text,
+    ConnectionPanel, ConnectionStatus, PANEL_KEY, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent,
+    connect_error_text, production_band_text,
 };
-use crate::connection_store::ConnectionStore;
+use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
 use crate::history_writer::HistoryWriter;
 use crate::host_key_dialog::open_host_key_confirm;
+use crate::import_dialog::{ImportRequest, OnImported, open_import_dialog};
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
-    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, TransactionCommand, connect_plan,
-    tab_counts,
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
+    SaveCommand, ServerSortRequested, TransactionCommand, connect_plan, tab_counts,
 };
+use crate::object_panel::{
+    InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
+    ObjectPanel, ObjectPanelEvent,
+};
+use crate::panel_layout::{LayoutStore, panel_width, save_layout, saved_width};
 use crate::query_state::{
-    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, QueryState, SESSION_ENDED_TEXT, commit_mode_text,
+    CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_CHANGED_TEXT, EDIT_COMMAND_BUSY_TEXT,
+    EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT, EDIT_READ_ONLY_TEXT, EDIT_RUN_BUSY_TEXT,
+    EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, cancel_report_text, commit_mode_text,
     finish_text, line_col,
 };
-use crate::result_panel::{FetchMode, ResultPanel};
+use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
+    statements_to_check,
 };
 use crate::session::{
     self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
     SetModeError,
 };
+use crate::settings::{
+    AppSettings, Saved, SettingsFile, SettingsStore, load_settings, save_settings,
+};
+use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
+use crate::value_panel::{PanelTab, ValuePanelState};
 
 gpui_kit::actions!(
     main_view,
@@ -104,6 +124,14 @@ gpui_kit::actions!(
         OpenHistory,
         /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
         RunScript,
+        /// 설정 창을 연다(#84).
+        OpenSettings,
+        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
+        ToggleValuePanel,
+        /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
+        ToggleRecordView,
+        /// 왼쪽 연결 패널을 접고 편다(#85).
+        TogglePanel,
     ]
 );
 
@@ -135,7 +163,19 @@ const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
 #[cfg(not(target_os = "macos"))]
 const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
 
-/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백.
+/// 설정 창 단축키와 그 화면 문구(#84). 다른 편집기와 같은 키다.
+#[cfg(target_os = "macos")]
+const SETTINGS_KEY: (&str, &str) = ("cmd-,", "Cmd+,");
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
+
+/// 접은 연결 패널 자리에 남는 띠의 너비.
+const RAIL_WIDTH: Pixels = px(32.);
+/// 펴기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
+const EXPAND_LABEL: &str = "연결 패널 펴기";
+
+/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
+/// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
@@ -156,7 +196,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
+        KeyBinding::new(SETTINGS_KEY.0, OpenSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
+        KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
+        KeyBinding::new(PANEL_KEY.0, TogglePanel, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -176,6 +220,13 @@ const HOST_KEY_BLOCKED_TEXT: &str =
 fn busy_elsewhere_text(label: &str) -> String {
     format!(
         "{label} 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
+    )
+}
+
+/// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 셀 편집을 저장하지 않았을 때의 문구(#71).
+fn save_busy_elsewhere_text(label: &str) -> String {
+    format!(
+        "{label} 탭이 실행 중이라 저장하지 않았다. 그 탭에서 끝나거나 취소한 뒤 저장한다(연결 하나를 탭들이 나눠 쓴다)"
     )
 }
 
@@ -264,10 +315,12 @@ pub struct Probes {
     /// 측정 모드 연결(`DADB_PROBE_CONNECT`, `DADB_PROBE_PASSWORD`). 있으면 띄우자마자 대상마다 연결한다.
     /// 저장된 연결 목록과 키체인을 거치지 않는다.
     pub connect: Vec<ConnectionConfig>,
+    /// 측정 모드 연결의 드라이버 id(`DADB_PROBE_DRIVER`). 없으면 첫 드라이버다.
+    pub driver: Option<String>,
     /// 측정 모드 연결 뒤 스키마 트리에서 펼칠 스키마(`DADB_PROBE_EXPAND`).
     pub expand: Option<String>,
     /// 쿼리 취소 측정(`DADB_CANCEL_PROBE`).
-    pub cancel: Option<PathBuf>,
+    pub cancel: Option<CancelProbe>,
     /// 화면 확인용 테마 고정(`DADB_PROBE_THEME`). 있으면 OS 설정을 따르지 않는다.
     pub theme: Option<ThemeMode>,
     /// 스크롤 프레임 측정(`DADB_SCROLL_PROBE`)의 결과 파일, 창 크기, 시나리오.
@@ -281,6 +334,13 @@ pub struct Storage {
     pub config_dir: Option<PathBuf>,
     pub keychain: Arc<Keychain>,
     pub tunnels: Arc<dyn TunnelOpener>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72). 찾지 못했으면 `None`이고 `~` 경로로 연결하지 않는다.
+    pub home: Option<PathBuf>,
+    /// DBeaver 가져오기(#74)가 처음 읽을 폴더. 앱은 OS 폴더([`DbeaverDir::Os`])를 준다. 테스트는 임시 폴더를 주어
+    /// 사용자의 DBeaver 파일을 읽지 않는다.
+    pub dbeaver: DbeaverDir,
+    /// 시작할 때 읽은 화면 배치(#85). 앱은 설정 폴더를 찾는 시작 스레드에서 읽는다.
+    pub layout: LoadedLayout,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -303,12 +363,16 @@ pub struct MainView {
     /// 연결마다 연결하기 전에 비밀값을 얻거나 호스트 키를 저장하는 중인 작업(18-13). 같은 연결의 새 요청이 오거나
     /// 그 연결을 끊거나 지우면 버려서 멈춘다. 다른 연결의 일로는 버리지 않는다.
     pending: HashMap<LiveKey, Task<()>>,
-    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다.
-    dialog_form: Option<Entity<ConnectionForm>>,
-    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다.
-    prompt: Option<Entity<SecretPrompt>>,
+    /// 마지막으로 연 편집 대화상자의 폼. 화면 테스트가 값을 채운다. 대화상자를 닫으면 폼과 친 비밀번호가
+    /// 버려지게 약한 참조로 둔다(#72).
+    dialog_form: Option<gpui_kit::WeakEntity<ConnectionForm>>,
+    /// 마지막으로 연 비밀값 묻기 폼. 화면 테스트가 값을 채운다. 위와 같이 약한 참조다.
+    prompt: Option<gpui_kit::WeakEntity<SecretPrompt>>,
     /// 창을 닫으려고 실행 중인 쿼리에 취소를 보내고 기다리는 중이다.
     closing: bool,
+    /// 닫은 탭의 결과에서 아직 쓰는 중일 수 있는 CSV `.part`들. 탭이 없어도 끝까지 쓰지만, 그 전에 창을 닫으면
+    /// 지운다(23-1). 다 쓴 것은 이미 이름이 바뀌어 지울 것이 없다.
+    left_parts: Vec<PathBuf>,
     /// 마지막으로 정한 창 제목. 탭이 바뀌어 제목이 달라질 때만 창에 다시 넣는다.
     title: String,
     /// 측정 모드에서 연결되면 실행할 쿼리.
@@ -323,6 +387,22 @@ pub struct MainView {
     history_writer: Option<HistoryWriter>,
     /// 열린 기록 창. 창을 닫으면 대화상자가 본문을 버리므로 약한 참조만 든다(기록을 대기 메모리에 들지 않는다).
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
+    /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
+    object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
+    /// 설정 파일을 읽고 쓸 곳(#84). 설정 폴더나 파일 스레드가 없으면 `None`이고, 설정은 이 실행에만 쓴다.
+    settings_store: Option<SettingsStore>,
+    /// 떠 있는 설정 창. 창을 닫으면 버려진다.
+    settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
+    /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
+    home: Option<PathBuf>,
+    /// DBeaver 가져오기가 처음 읽을 폴더(#74).
+    dbeaver: DbeaverDir,
+    /// 연결 패널의 너비 상태(#85). 뷰가 들어, 접은 동안 패널을 그리지 않아도 너비가 남는다.
+    panel_split: Entity<ResizableState>,
+    /// 화면 배치(패널 너비와 접힘). 바뀌면 파일에 쓴다.
+    layout: UiLayout,
+    /// 화면 배치 파일을 쓸 곳. 설정 폴더나 파일 스레드가 없으면 `None`이고 이 실행에만 쓴다.
+    layout_store: Option<LayoutStore>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -341,57 +421,65 @@ impl MainView {
             .clone()
             .zip(storage.config_dir.clone())
             .map(|(io, dir)| HistoryWriter::new(io, dir));
+        let settings_store = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .map(|(io, dir)| SettingsStore::new(dir, io));
+        let layout_store = io
+            .clone()
+            .zip(storage.config_dir.clone())
+            .and_then(|(io, dir)| LayoutStore::open(dir, io, &storage.layout));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
         });
-        let choices = driver_choices(&drivers);
-        let panel = cx.new(|cx| ConnectionPanel::new(store.clone(), choices, cx));
+        let panel =
+            cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), window, cx));
         bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
         let files = IoWorker::start_named(FILES_THREAD).ok();
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
+        // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
+        load_settings(settings_store.as_ref(), cx).detach();
         let (title, watchers) = Self::watch_window(&workspace, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
-        let panel_events = cx.subscribe_in(
-            &panel,
-            window,
-            |this, _, event: &PanelEvent, window, cx| match event {
-                PanelEvent::New => this.open_editor(None, window, cx),
-                PanelEvent::Edit(id) => this.open_editor(Some(*id), window, cx),
-                PanelEvent::Delete(id) => this.confirm_delete(*id, window, cx),
-                PanelEvent::Connect(id) => this.connect_saved(*id, window, cx),
-                PanelEvent::Disconnect(key) => this.confirm_disconnect(*key, window, cx),
-                PanelEvent::InsertName(text) => this.insert_into_editor(text, window, cx),
-                PanelEvent::InsertSelect { sql, dialect } => {
-                    this.insert_statement(sql, *dialect, window, cx);
-                }
-            },
-        );
+        let panel_events = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
+            this.on_panel_event(event, window, cx);
+        });
         // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
         let run = cx.subscribe_in(
             &workspace,
             window,
             |this, _, event: &WorkspaceEvent, window, cx| match event {
                 WorkspaceEvent::Run(tab) => this.run_from_editor(*tab, window, cx),
+                WorkspaceEvent::ServerSort(tab, request) => {
+                    this.run_server_sort(*tab, request.clone(), window, cx);
+                }
+                WorkspaceEvent::RerunExport(tab, request) => {
+                    this.run_rerun_export(*tab, request.clone(), window, cx);
+                }
+                WorkspaceEvent::EditTarget(tab) => this.edit_target(*tab, window, cx),
+                WorkspaceEvent::SaveEdits(tab) => this.save_edits(*tab, window, cx),
             },
         );
         let mut probe_query = None;
-        if let Some(path) = probes.cancel {
-            crate::cancel_probe::start(path, results.clone(), window);
-            probe_query = Some((
-                crate::cancel_probe::CANCEL_PROBE_SQL.to_owned(),
-                FetchMode::OnScroll,
-            ));
+        if let Some(probe) = probes.cancel {
+            crate::cancel_probe::start(probe.path, results.clone(), window);
+            probe_query = Some((probe.sql, FetchMode::OnScroll));
         }
         #[cfg(feature = "frame-probe")]
         if let Some(probe) = probes.scroll {
             probe_query = Some((probe.sql.clone(), FetchMode::All));
-            crate::scroll_probe::start(probe, results.clone(), window);
+            crate::scroll_probe::start(probe, results.clone(), panel.clone(), window);
         }
         let quit = Self::install_close_hooks(window, cx);
+        // 끌기를 끝낼 때 한 번 온다(끄는 동안에는 오지 않는다).
+        let panel_split = cx.new(|_| ResizableState::default());
+        let resized = cx.subscribe(&panel_split, |this, _, _: &ResizablePanelEvent, cx| {
+            this.panel_resized(cx);
+        });
         let mut view = Self {
             panel,
             store,
@@ -405,6 +493,7 @@ impl MainView {
             dialog_form: None,
             prompt: None,
             closing: false,
+            left_parts: Vec::new(),
             title,
             probe_query,
             startup_probe: probes.startup,
@@ -412,16 +501,129 @@ impl MainView {
             history: HistoryRecorder::default(),
             history_writer,
             history_view: None,
-            _subscriptions: [panel_events, run, quit, appearance]
+            object_panel: None,
+            settings_store,
+            settings_form: None,
+            home: storage.home,
+            dbeaver: storage.dbeaver,
+            panel_split,
+            layout: storage.layout.layout,
+            layout_store,
+            _subscriptions: [panel_events, run, quit, appearance, resized]
                 .into_iter()
                 .chain(watchers)
                 .collect(),
         };
-        if let Some(driver) = view.drivers.first().cloned() {
+        let driver = probes.driver.as_deref();
+        if let Some(driver) = crate::probe_connect::probe_driver(&view.drivers, driver) {
             let expand = probes.expand.as_deref();
             view.start_probe_connections(probes.connect, expand, &driver, window, cx);
         }
         view
+    }
+
+    /// 연결 패널의 요청을 처리한다.
+    fn on_panel_event(&mut self, event: &PanelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PanelEvent::New(folder) => self.open_editor(None, *folder, window, cx),
+            PanelEvent::Edit(id) => self.open_editor(Some(*id), None, window, cx),
+            PanelEvent::Duplicate(id) => self.duplicate_saved(*id, window, cx),
+            PanelEvent::Delete(id) => self.confirm_delete(*id, window, cx),
+            PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
+            PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
+            PanelEvent::InsertName(text) => self.insert_into_editor(text, window, cx),
+            PanelEvent::InsertSelect { sql, dialect } => {
+                self.insert_statement(sql, *dialect, window, cx);
+            }
+            PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
+            PanelEvent::Import => self.open_import(window, cx),
+            PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
+        }
+    }
+
+    fn toggle_panel(&mut self, _: &TogglePanel, _: &mut Window, cx: &mut Context<Self>) {
+        let fold = match self.layout.connection_panel.fold {
+            PanelFold::Open => PanelFold::Collapsed,
+            PanelFold::Collapsed => PanelFold::Open,
+        };
+        self.set_panel_fold(fold, cx);
+    }
+
+    /// 연결 패널을 접거나 편다. 패널의 열린 연결과 트리 펼침은 그대로 남는다. 접을 때 포커스가 패널 안이었으면 그
+    /// 요소가 그려지지 않아 포커스를 잃고, 창의 `on_focus_lost`가 에디터로 돌려준다(창 단축키를 계속 듣는다).
+    fn set_panel_fold(&mut self, fold: PanelFold, cx: &mut Context<Self>) {
+        if self.layout.connection_panel.fold == fold {
+            return;
+        }
+        self.layout.connection_panel.fold = fold;
+        self.save_layout(cx);
+        cx.notify();
+    }
+
+    /// 패널 경계 끌기를 끝냈다. 너비가 바뀌었으면 남긴다. 접은 동안에는 남기지 않는다(숨은 패널의 크기다).
+    fn panel_resized(&mut self, cx: &mut Context<Self>) {
+        if self.layout.connection_panel.fold == PanelFold::Collapsed {
+            return;
+        }
+        let Some(width) = self.panel_split.read(cx).sizes().first().copied() else {
+            return;
+        };
+        let width = Some(saved_width(width));
+        if self.layout.connection_panel.width != width {
+            self.layout.connection_panel.width = width;
+            self.save_layout(cx);
+        }
+    }
+
+    fn save_layout(&self, cx: &mut Context<Self>) {
+        save_layout(self.layout_store.as_ref(), self.layout, cx).detach();
+    }
+
+    /// 왼쪽에 연결 패널을 둔다. 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 끌기를 끝내면 너비를, 접고 펴면 접힘을 화면
+    /// 배치 파일에 남긴다(#85).
+    ///
+    /// 접은 동안에도 같은 나누기를 그리고 패널만 숨긴다. 요소 경로가 그대로라 객체 패널 너비 같은 안쪽 상태가 남는다.
+    /// 띠는 오른쪽 패널 안에 둔다. 나누기 밖에 두면 나누기의 폭이 띠만큼 바뀌어 GPUI Kit이 두 패널 너비를 비율로 다시
+    /// 나누고, 펼 때 연결 패널 너비가 남긴 값과 달라진다.
+    fn with_connection_panel(&self, work: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.layout.connection_panel.fold == PanelFold::Collapsed;
+        let work = h_flex()
+            .size_full()
+            .when(collapsed, |row| row.child(Self::render_panel_rail(cx)))
+            .child(div().flex_1().min_w_0().h_full().child(work));
+        h_resizable("main-split")
+            .with_state(&self.panel_split)
+            .child(
+                resizable_panel()
+                    .visible(!collapsed)
+                    .size(panel_width(self.layout.connection_panel.width))
+                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
+                    .child(self.panel.clone()),
+            )
+            .child(resizable_panel().child(work))
+            .into_any_element()
+    }
+
+    /// 접은 연결 패널 자리의 띠. 펴기 단추가 있다.
+    fn render_panel_rail(cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .h_full()
+            .w(RAIL_WIDTH)
+            .flex_none()
+            .items_center()
+            .pt_1()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("conn-panel-expand")
+                    .icon(IconName::PanelLeftOpen)
+                    .accessibility_label(EXPAND_LABEL)
+                    .ghost()
+                    .tooltip(format!("연결 패널 펴기 ({})", PANEL_KEY.1))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_panel_fold(PanelFold::Open, cx);
+                    })),
+            )
     }
 
     /// 측정 모드 연결들을 맺는다(#62). 첫 연결은 처음 탭이 쓰고 측정 쿼리를 실행한다. 나머지는 열기만 한다(연결
@@ -515,7 +717,67 @@ impl MainView {
             let editor = editor.read(cx);
             (editor.text(cx).to_string(), editor.selection(cx))
         };
-        self.request_run(tab, source, selection, window, cx);
+        self.request_run(tab, source, selection, RunOrigin::Editor, window, cx);
+    }
+
+    /// 결과의 `서버에서 정렬`(#82): 원래 문장을 감싼 글을 에디터 실행과 같은 확인을 거쳐 실행한다. 에디터 글과
+    /// 커서는 그대로 둔다.
+    fn run_server_sort(
+        &mut self,
+        tab: TabKey,
+        request: ServerSortRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ServerSortRequested { sql, sort } = request;
+        let all = 0..sql.len();
+        self.request_run(tab, sql, all, RunOrigin::ServerSort(sort), window, cx);
+    }
+
+    /// 결과의 `다시 실행해 모든 행` 내보내기(#83): 마지막 결과를 낸 글을 에디터 실행과 같은 확인을 거쳐 다시 실행한다.
+    /// 결과 패널이 열 정보를 받으면 표 대신 파일에 쓴다. 에디터 글과 커서는 그대로 둔다.
+    fn run_rerun_export(
+        &mut self,
+        tab: TabKey,
+        request: RerunExportRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let RerunExportRequested { sql, export } = request;
+        let all = 0..sql.len();
+        self.request_run(tab, sql, all, RunOrigin::Export(export), window, cx);
+    }
+
+    /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71). 읽기 전용이거나 연결·트리 연결이 없으면 까닭으로 답하고, 아니면
+    /// 그 연결의 트리 연결을 준다. 판별은 트리 연결 작업에서 한다(UI 스레드에서 DB를 읽지 않는다).
+    fn edit_target(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let live = self
+            .workspace
+            .read(cx)
+            .connection_of(tab)
+            .and_then(|key| self.live(key));
+        let access = match live {
+            Some(LiveConnection {
+                session: Some(session),
+                catalog,
+                ..
+            }) => {
+                if session.access() == AccessMode::ReadOnly {
+                    EditAccess::Refused(EDIT_READ_ONLY_TEXT)
+                } else if let Some(model) = catalog {
+                    EditAccess::Catalog(model.clone())
+                } else {
+                    EditAccess::Refused(EDIT_NO_CATALOG_TEXT)
+                }
+            }
+            Some(_) | None => EditAccess::Refused(EDIT_NOT_CONNECTED_TEXT),
+        };
+        results.update(cx, |results, cx| {
+            results.edit_target_access(access, window, cx);
+        });
     }
 
     /// 고른 탭의 에디터 글 전체를 실행한다(Alt+X, #81). 선택과 커서는 보지 않는다. 실행 전 확인은 Ctrl+Enter와
@@ -527,7 +789,7 @@ impl MainView {
         };
         let source = editor.read(cx).text(cx).to_string();
         let all = 0..source.len();
-        self.request_run(tab, source, all, window, cx);
+        self.request_run(tab, source, all, RunOrigin::Editor, window, cx);
     }
 
     /// 창에 끌어다 놓은 파일들을 차례로 연다(#81). 폴더는 파일 스레드가 "폴더는 열 수 없다"로 알린다.
@@ -535,6 +797,62 @@ impl MainView {
         for path in paths.paths() {
             self.open_path(path.clone(), window, cx);
         }
+    }
+
+    /// 관계나 객체를 객체 패널에 연다(#69). 패널이 닫혀 있으면 만든다. 조회는 그 연결의 트리 작업에 보낸다.
+    fn inspect(&mut self, request: InspectRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.panel.read(cx).catalog(request.live).cloned() else {
+            return;
+        };
+        let panel = if let Some((panel, _)) = &self.object_panel {
+            panel.clone()
+        } else {
+            let panel = cx.new(|cx| ObjectPanel::new(window, cx));
+            let events = cx.subscribe_in(
+                &panel,
+                window,
+                |this, _, event: &ObjectPanelEvent, window, cx| match event {
+                    ObjectPanelEvent::OpenInTab { text, live } => {
+                        this.open_ddl_tab(text, *live, window, cx);
+                    }
+                    ObjectPanelEvent::Close => this.close_object_panel(cx),
+                },
+            );
+            self.object_panel = Some((panel.clone(), events));
+            panel
+        };
+        panel.update(cx, |panel, cx| panel.open(request, &model, cx));
+        cx.notify();
+    }
+
+    /// 객체 패널을 닫는다. 기다리던 조회를 거두고 패널을 버린다.
+    fn close_object_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = self.object_panel.take() {
+            panel.update(cx, ObjectPanel::clear);
+            cx.notify();
+        }
+    }
+
+    /// DDL을 새 편집 탭에 연다. 그 객체의 연결이 열려 있으면 그 연결을 쓰고, 아니면 연결이 없다. 실행하지 않는다.
+    fn open_ddl_tab(
+        &mut self,
+        text: &str,
+        live: LiveKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files_ready(cx) {
+            return;
+        }
+        let connection = self
+            .live(live)
+            .filter(|live| live.is_open())
+            .map(|live| live.key);
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.new_tab_with_text(text, connection, window, cx);
+        });
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
     /// 고른 탭의 에디터.
@@ -611,6 +929,7 @@ impl MainView {
         tab: TabKey,
         source: String,
         selection: Range<usize>,
+        origin: RunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -630,6 +949,11 @@ impl MainView {
             results.update(cx, ResultPanel::show_nothing_to_run);
             return;
         }
+        // 이 탭이 셀 편집을 저장하는 중이면 답이 올 때까지 실행하지 않는다(#71).
+        if self.saving_on(key).is_some_and(|saving| saving.tab == tab) {
+            results.update(cx, |results, cx| results.set_notice(EDIT_SAVING_TEXT, cx));
+            return;
+        }
         // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
         // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
@@ -639,7 +963,7 @@ impl MainView {
             return;
         }
         let (check, losing_transaction) = {
-            let statements: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
+            let statements = statements_to_check(&source, &ranges);
             let busy = self.busy_sql(key, cx);
             // 다시 실행은 실행 중인 문장을 취소한다. PostgreSQL 트랜잭션 안이면 트랜잭션도 잃는다(#63 최종 검토).
             let losing = cancel_loses_transaction(
@@ -650,19 +974,25 @@ impl MainView {
             );
             (check_run(&statements, dialect, access, busy), losing)
         };
+        // 다시 실행하면 이 탭의 저장하지 않은 셀 편집을 버린다(#71).
+        let edits = results.read(cx).edit_count(cx);
         let losing = |running_write: Option<String>| {
-            (running_write.is_some() || losing_transaction.is_some()).then_some(LosingWork {
-                running_write,
-                transaction: losing_transaction,
-            })
+            let work =
+                (running_write.is_some() || losing_transaction.is_some()).then_some(LosingWork {
+                    running_write,
+                    transaction: losing_transaction,
+                    unsaved_edits: 0,
+                });
+            LosingWork::with_edits(work, edits)
         };
         match check {
-            RunCheck::Go if losing_transaction.is_none() => {
-                self.run(tab, source, ranges, FetchMode::OnScroll, cx);
+            RunCheck::Go if losing_transaction.is_none() && edits == 0 => {
+                self.run_as(tab, source, ranges, FetchMode::OnScroll, origin, cx);
             }
             RunCheck::Go => {
                 let work = losing(None);
-                self.confirm_then_run((tab, key), source, ranges, work, Vec::new(), window, cx);
+                let run = (source, ranges, origin);
+                self.confirm_then_run((tab, key), run, work, Vec::new(), window, cx);
             }
             RunCheck::Blocked => results.update(cx, ResultPanel::show_read_only_blocked),
             RunCheck::Ask {
@@ -670,7 +1000,8 @@ impl MainView {
                 risks,
             } => {
                 let work = losing(running_write);
-                self.confirm_then_run((tab, key), source, ranges, work, risks, window, cx);
+                let run = (source, ranges, origin);
+                self.confirm_then_run((tab, key), run, work, risks, window, cx);
             }
         }
     }
@@ -679,15 +1010,10 @@ impl MainView {
     /// 아무것도 보내지 않고 실행 중인 문장도 취소하지 않는다. 취소는 `run`이 새 실행을 보내며 한다. 창이 떠
     /// 있는 동안 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 보내지 않는다(창에는 처음 연결의 이름이
     /// 보였다).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "확인 창에 넘길 실행 내용(탭과 연결, 글, 문장 범위, 확인할 것)을 그대로 받는다"
-    )]
     fn confirm_then_run(
         &mut self,
         (tab, key): (TabKey, LiveKey),
-        source: String,
-        ranges: Vec<Range<usize>>,
+        (source, ranges, origin): (String, Vec<Range<usize>>, RunOrigin),
         losing: Option<LosingWork>,
         risks: Vec<RiskLine>,
         window: &mut Window,
@@ -705,7 +1031,8 @@ impl MainView {
                         .live(key)
                         .is_some_and(|live| live.generation == generation);
                 if same {
-                    view.run(tab, source.clone(), ranges.clone(), FetchMode::OnScroll, cx);
+                    let (source, ranges) = (source.clone(), ranges.clone());
+                    view.run_as(tab, source, ranges, FetchMode::OnScroll, origin.clone(), cx);
                 }
             })
             .ok();
@@ -730,7 +1057,16 @@ impl MainView {
     /// `key` 연결의 마지막 실행을 시작한 탭이 `tab`이 아니고 그 탭이 연결에서 일하는 중(첫 응답 대기, 취소 중,
     /// CSV로 이어 받기)이면 그 탭의 이름. 세션은 실행을 차례로 하므로 연결에서 일하는 것은 마지막 실행뿐이다.
     /// 다른 탭이 앞서 닫힌 결과의 취소를 기다리는 중(`Cancelling`)이어도 그 실행은 이미 끝난 것으로 본다.
+    ///
+    /// 다른 탭이 셀 편집을 저장하는 중이어도 그 탭의 이름이다(#71). 그 탭이 닫혔으면 저장은 취소되는 중이고 세션이
+    /// 차례로 하므로 막지 않는다.
     fn busy_elsewhere(&self, key: LiveKey, tab: TabKey, cx: &App) -> Option<String> {
+        if let Some(saving) = self.saving_on(key)
+            && saving.tab != tab
+            && let Some(name) = self.workspace.read(cx).name_of(saving.tab)
+        {
+            return Some(name);
+        }
         let (last, results) = self.last_run_results(key, cx)?;
         if last.tab == tab || !results.read(cx).state(cx).is_busy() {
             return None;
@@ -799,12 +1135,24 @@ impl MainView {
             .then(|| (session.handle(), last.run))
     }
 
-    /// 모든 연결에서 취소 버튼이 보이는 실행들.
+    /// 모든 연결에서 취소 버튼이 보이는 실행들과 답을 기다리는 셀 편집 저장(#71).
     fn active_runs(&self, cx: &App) -> Vec<(SessionHandle, RunId)> {
         self.lives
             .iter()
-            .filter_map(|live| self.active_run(live.key, cx))
+            .flat_map(|live| {
+                let saving = live
+                    .session
+                    .as_ref()
+                    .zip(live.saving.as_ref())
+                    .map(|(session, saving)| (session.handle(), saving.run));
+                self.active_run(live.key, cx).into_iter().chain(saving)
+            })
             .collect()
+    }
+
+    /// `key` 연결에서 답을 기다리는 셀 편집 저장(#71).
+    fn saving_on(&self, key: LiveKey) -> Option<&SaveCommand> {
+        self.live(key)?.saving.as_ref()
     }
 
     /// 창 제목과 포커스, 탭과 연결을 지켜본다. 처음 창 제목과 구독을 돌려준다.
@@ -907,8 +1255,9 @@ impl MainView {
             && self.losing_works(cx).is_empty()
             && !self.history.has_open_statement();
         if quiet {
-            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.each_results(cx, |panel, _| panel.discard_export());
+            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
+            // `.part`를 모두 지운다(23-1).
+            self.discard_all_exports(cx);
             return true;
         }
         // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않는다(22-5, 50-13).
@@ -998,10 +1347,9 @@ impl MainView {
             .into_iter()
             .map(|(handle, run)| handle.cancel_and_wait(run, CLOSE_WAIT))
             .collect();
-        if waits.is_empty() {
-            // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기가 있을 수 있다. 그 `.part`를 지운다.
-            self.each_results(cx, |panel, _| panel.discard_export());
-        }
+        // 서버 쪽 실행이 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
+        // `.part`를 모두 지운다(23-1). 결과 패널의 것은 아래 `show_closing`이 지운다.
+        self.discard_left_parts();
         self.each_results(cx, ResultPanel::show_closing);
         // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
@@ -1014,6 +1362,19 @@ impl MainView {
             cx.update(|window, _| window.remove_window()).ok();
         })
         .detach();
+    }
+
+    /// 창이 닫힌다. 모든 탭과 닫은 탭에서 쓰는 중인 CSV `.part`를 쓰는 작업을 기다리지 않고 지운다(23-1).
+    fn discard_all_exports(&mut self, cx: &mut Context<Self>) {
+        self.each_results(cx, |panel, _| panel.discard_all_exports());
+        self.discard_left_parts();
+    }
+
+    /// 닫은 탭에서 쓰는 중이던 CSV `.part`를 지운다. 다 쓴 것은 이름이 바뀌어 지울 것이 없다.
+    fn discard_left_parts(&mut self) {
+        for part in self.left_parts.drain(..) {
+            let _ = std::fs::remove_file(part);
+        }
     }
 
     /// 파일 동작을 받을 수 있는지. 되살리기가 끝나기 전과 창을 닫는 중에는 받지 않는다.
@@ -1127,9 +1488,10 @@ impl MainView {
         open_unsaved_confirm(window, cx, &name, on_save, on_discard);
     }
 
-    /// `tab`이 실행 중인 쓰기를 들고 있으면 취소할지 묻고 닫는다. 연결은 그대로라 트랜잭션은 묻지 않는다.
+    /// `tab`이 실행 중인 쓰기나 저장하지 않은 셀 편집을 들고 있으면 버릴지 묻고 닫는다. 연결은 그대로라 트랜잭션은
+    /// 묻지 않는다.
     fn close_tab_checked(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(work) = self.tab_running_write(tab, cx) else {
+        let Some(work) = self.tab_losing_work(tab, cx) else {
             self.close_tab_now(tab, window, cx);
             return;
         };
@@ -1142,13 +1504,15 @@ impl MainView {
     }
 
     /// `tab`을 묻지 않고 닫는다. 결과 패널을 버리기 전에 그 탭의 결과가 실행 중이면 취소하고, 열려 있으면 닫기
-    /// 규칙으로 닫는다(#63).
+    /// 규칙으로 닫는다(#63). 셀 편집은 버리고, 저장 중이면 취소한다(#71).
     fn close_tab_now(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(results) = self.results_of(tab, cx) {
-            results.update(cx, |results, cx| {
+            let left = results.update(cx, |results, cx| {
+                results.discard_edits(cx);
                 results.close_open(cx);
-                results.discard_export();
+                results.discard_export(cx)
             });
+            self.left_parts.extend(left);
         }
         self.workspace
             .update(cx, |workspace, cx| workspace.close_tab(tab, window, cx));
@@ -1231,20 +1595,30 @@ impl MainView {
         .detach();
     }
 
-    /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기는 취소되고, 커밋하지 않은
-    /// 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다.
+    /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기(답을 기다리는 셀 편집 저장
+    /// 포함)는 취소되고, 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다. 그
+    /// 연결을 쓰는 탭들의 저장하지 않은 셀 편집도 버린다(#71). 연결이 끊긴 뒤에도 남은 편집이라 세션이 없어도 센다.
     fn losing_work(&self, key: LiveKey, cx: &App) -> Option<LosingWork> {
-        let session = self.live(key)?.session.as_ref()?;
-        // 취소하지 않고 받아서 버리는 중인 쓰기도 연결을 버리면 취소된다(22-1).
-        let draining = session.draining();
-        losing_work(
-            session.dialect(),
-            session.access(),
-            self.running_sql(key, cx)
-                .into_iter()
-                .chain(draining.as_deref()),
-            session.transaction(),
-        )
+        let live = self.live(key)?;
+        let work = live.session.as_ref().and_then(|session| {
+            // 취소하지 않고 받아서 버리는 중인 쓰기도 연결을 버리면 취소된다(22-1).
+            let draining = session.draining();
+            losing_work(
+                session.dialect(),
+                session.access(),
+                self.running_sql(key, cx)
+                    .into_iter()
+                    .chain(draining.as_deref())
+                    .chain(live.saving.as_ref().map(|saving| saving.first.as_str())),
+                session.transaction(),
+            )
+        });
+        let edits = self
+            .results_on(key, cx)
+            .iter()
+            .map(|results| results.read(cx).edit_count(cx))
+            .sum();
+        LosingWork::with_edits(work, edits)
     }
 
     /// 모든 연결의 잃는 작업과 그 연결 이름(창 닫기).
@@ -1261,14 +1635,23 @@ impl MainView {
     /// `tab`의 결과 패널이 들고 있는 실행 중인 쓰기. 탭을 닫거나 탭의 연결을 바꾸면 취소된다. 연결은 그대로라
     /// 트랜잭션은 넣지 않는다. 다만 그 문장을 취소해 트랜잭션이 실패하면(PostgreSQL) 넣는다(#63 최종 검토). 더 받을 행이
     /// 남은 쓰기 결과는 닫기 규칙이 취소하지 않으므로 넣지 않는다(#63).
+    ///
+    /// 이 탭이 답을 기다리는 셀 편집 저장도 취소되므로 넣는다(#71). 저장은 저장점이나 저장용 트랜잭션 안에서 하므로
+    /// 취소해도 앞서 열린 트랜잭션은 남는다.
     fn tab_running_write(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
         let key = self.workspace.read(cx).connection_of(tab)?;
-        let session = self.live(key)?.session.as_ref()?;
-        let (last, _) = self.last_run_results(key, cx)?;
-        if last.tab != tab {
-            return None;
-        }
-        let busy = self.busy_sql(key, cx);
+        let live = self.live(key)?;
+        let session = live.session.as_ref()?;
+        let busy = self
+            .last_run_results(key, cx)
+            .is_some_and(|(last, _)| last.tab == tab)
+            .then(|| self.busy_sql(key, cx))
+            .flatten();
+        let saving = live
+            .saving
+            .as_ref()
+            .filter(|saving| saving.tab == tab)
+            .map(|saving| saving.first.as_str());
         let transaction = cancel_loses_transaction(
             session.access(),
             busy,
@@ -1278,9 +1661,18 @@ impl MainView {
         losing_work(
             session.dialect(),
             session.access(),
-            busy,
+            busy.into_iter().chain(saving),
             transaction.unwrap_or(TransactionStatus::Idle),
         )
+    }
+
+    /// `tab`을 닫거나 탭의 연결을 바꾸면 잃는 작업: [`Self::tab_running_write`]와 그 탭의 저장하지 않은 셀
+    /// 편집(#71).
+    fn tab_losing_work(&self, tab: TabKey, cx: &App) -> Option<LosingWork> {
+        let edits = self
+            .results_of(tab, cx)
+            .map_or(0, |results| results.read(cx).edit_count(cx));
+        LosingWork::with_edits(self.tab_running_write(tab, cx), edits)
     }
 
     /// `key` 연결 행의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는
@@ -1304,9 +1696,31 @@ impl MainView {
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
+        self.run_as(tab, source, ranges, mode, RunOrigin::Editor, cx);
+    }
+
+    /// [`Self::run`]과 같고, 글이 어디서 왔는지(`origin`)를 마지막 실행과 결과 패널에 남긴다.
+    fn run_as(
+        &mut self,
+        tab: TabKey,
+        source: String,
+        ranges: Vec<Range<usize>>,
+        mode: FetchMode,
+        origin: RunOrigin,
+        cx: &mut Context<Self>,
+    ) {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
+        let statements: Vec<String> = ranges
+            .iter()
+            .filter_map(|range| source.get(range.clone()))
+            .map(str::to_owned)
+            .collect();
+        // 보낼 문장이 없으면 시작하지 않는다. 시작하면 끝을 알릴 문장이 없어 "실행 중"에 머문다(22-7).
+        if statements.is_empty() {
+            return;
+        }
         let key = self.workspace.read(cx).connection_of(tab);
         let Some((key, handle)) =
             key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?.handle())))
@@ -1317,11 +1731,6 @@ impl MainView {
         self.runs += 1;
         let run = RunId(self.runs);
         self.close_results_elsewhere(key, tab, cx);
-        let statements: Vec<String> = ranges
-            .iter()
-            .filter_map(|range| source.get(range.clone()))
-            .map(str::to_owned)
-            .collect();
         let before_statement = self
             .shown_transaction(key, cx)
             .unwrap_or(TransactionStatus::Idle);
@@ -1329,7 +1738,9 @@ impl MainView {
             let ended = self.history.start(key, info, &statements);
             self.record_history(ended);
         }
+        let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
+            connection = live.label.name.clone().into();
             live.last_run = Some(LastRun {
                 run,
                 tab,
@@ -1337,17 +1748,87 @@ impl MainView {
                 ranges,
                 current: 0,
                 before_statement,
+                origin: origin.clone(),
             });
         }
         results.update(cx, |results, cx| {
-            results.run(run, statements, handle, mode, cx);
+            results.set_run_connection(connection);
+            results.run(run, statements, handle, mode, origin, cx);
         });
     }
 
-    /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다.
+    /// DBeaver 가져오기 대화상자를 연다(#74). 목록을 고칠 수 없으면 열지 않는다(패널도 버튼을 꺼 둔다). 가져오면
+    /// 알림을 띄우고 가져온 연결이 든 폴더를 펼친다.
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if *self.store.read(cx).state() != StoreState::Ready {
+            return;
+        }
+        let drivers = self
+            .drivers
+            .iter()
+            .map(|driver| (driver.id(), driver.target_form()))
+            .collect();
+        let request = ImportRequest {
+            store: self.store.clone(),
+            drivers,
+            start: self.dbeaver.clone(),
+        };
+        let panel = self.panel.clone();
+        let on_imported: OnImported = Rc::new(move |imported: Imported, window, cx| {
+            panel.update(cx, |panel, cx| {
+                for folder in &imported.folders {
+                    panel.reveal_folder(*folder, cx);
+                }
+            });
+            let text = imported_text(imported.count);
+            push_note(NotificationType::Success, "import-done", text, window, cx);
+        });
+        open_import_dialog(window, cx, request, on_imported);
+    }
+
+    /// 연결을 복제한다(#85). 끝나면 새 행을 고르고, 옮기지 못한 비밀값이나 실패를 알린다.
+    fn duplicate_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let done = self.store.update(cx, |store, cx| store.duplicate(id, cx));
+        let panel = self.panel.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let done = done.await;
+            cx.update(|window, cx| match done {
+                Ok(Duplicated { id, missed }) => {
+                    panel
+                        .update(cx, |panel, cx| panel.reveal_connection(id, cx))
+                        .ok();
+                    if !missed.is_empty() {
+                        let text = missed_secrets_text(&missed);
+                        push_note(
+                            NotificationType::Warning,
+                            "duplicate-missed",
+                            text,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Err(text) => {
+                    push_note(
+                        NotificationType::Error,
+                        "duplicate-failed",
+                        text,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 새 연결(`id`가 `None`)이나 연결 편집 대화상자를 연다. 새 연결은 `folder`에 두고 그 폴더를 펼친다(#73).
+    /// 편집하는 연결은 있던 폴더에 그대로 둔다.
     fn open_editor(
         &mut self,
         id: Option<ConnectionId>,
+        folder: Option<FolderId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1364,19 +1845,31 @@ impl MainView {
         let id = profile
             .as_ref()
             .map_or_else(|| store.new_id(), |profile| profile.id);
-        let choices = driver_choices(&self.drivers);
-        let form = cx.new(|cx| {
-            ConnectionForm::new(profile.as_ref(), choices, keychain_supported, window, cx)
-        });
-        self.dialog_form = Some(form.clone());
+        let tools = FormTools {
+            engines: self.drivers.clone(),
+            store: self.store.clone(),
+            tunnels: Arc::clone(&self.tunnels),
+            home: self.home.clone(),
+        };
+        let form = cx
+            .new(|cx| ConnectionForm::new(profile.as_ref(), tools, keychain_supported, window, cx));
+        self.dialog_form = Some(form.downgrade());
         let store = self.store.clone();
+        let panel = self.panel.downgrade();
         open_connection_dialog(
             window,
             cx,
             &form,
             id,
             Rc::new(move |profile, secrets, cx| {
-                store.update(cx, |store, cx| store.upsert(profile, secrets, cx));
+                store.update(cx, |store, cx| {
+                    store.upsert_in(profile, folder, secrets, cx);
+                });
+                if let Some(folder) = folder {
+                    panel
+                        .update(cx, |panel, cx| panel.reveal_folder(folder, cx))
+                        .ok();
+                }
             }),
         );
     }
@@ -1439,7 +1932,7 @@ impl MainView {
         let losing = if tab_uses {
             self.losing_work(key, cx)
         } else {
-            self.tab_running_write(tab, cx)
+            self.tab_losing_work(tab, cx)
         };
         // 할 일은 확인 창을 지난 뒤의 상태로 정한다. 창이 떠 있는 사이 그 연결이 끊겼거나(다시 맺어야 한다) 기다리던
         // 요청이 그 연결을 열었을 수 있다(탭만 붙이면 된다).
@@ -1479,7 +1972,7 @@ impl MainView {
         if self.workspace.read(cx).connection_of(tab) == key {
             return;
         }
-        let Some(work) = self.tab_running_write(tab, cx) else {
+        let Some(work) = self.tab_losing_work(tab, cx) else {
             self.attach_tab(tab, key, window, cx);
             return;
         };
@@ -1550,6 +2043,16 @@ impl MainView {
         // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
         let key = LiveKey::Saved(id);
         self.pending.remove(&key);
+        // 경로의 `~`를 풀고, 손으로 고친 상대 CA·키 경로는 비밀값을 읽거나 SSH에 로그인하기 전에 거절한다(#72).
+        let profile = match profile.with_home(self.home.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let request =
+                    ConnectRequest::saved(&profile, driver, Vec::new()).for_tab(Some(tab));
+                self.request_blocked(&request, &err.to_string(), window, cx);
+                return;
+            }
+        };
         let stored_in = |storage| {
             SecretKind::ALL
                 .into_iter()
@@ -1618,7 +2121,7 @@ impl MainView {
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
         missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
         let prompt = cx.new(|cx| SecretPrompt::new(profile.name.clone(), missing, window, cx));
-        self.prompt = Some(prompt.clone());
+        self.prompt = Some(prompt.downgrade());
         let view = cx.entity().downgrade();
         open_secret_prompt(
             window,
@@ -1890,31 +2393,24 @@ impl MainView {
     ) {
         let entries = self.history.on_event(key, &event, now_ms());
         self.record_history(entries);
-        // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
-        let answer = match &event {
-            SessionEvent::Finished { run, kind, result } => {
-                Some((*run, finish_text(*kind, result), result.as_ref().err()))
-            }
-            SessionEvent::CommitModeSet { run, mode, result } => {
-                if result.is_ok() {
-                    self.panel
-                        .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
+        // 취소 요청의 보고는 실행이 끝난 뒤에도 온다. 그 실행을 시작한 결과 패널이 다른 실행을 하지 않았으면 알림
+        // 줄에 더한다(#75, 22-14).
+        if let SessionEvent::CancelNotice { run, report } = &event {
+            let text = cancel_report_text(report);
+            let panels: Vec<Entity<ResultPanel>> = self
+                .workspace
+                .read(cx)
+                .open_results()
+                .map(|(_, results)| results.clone())
+                .collect();
+            for results in panels {
+                if results.update(cx, |results, cx| results.add_run_notice(*run, &text, cx)) {
+                    break;
                 }
-                let error = match result {
-                    Err(SetModeError::Query(error)) => Some(error),
-                    Ok(()) | Err(SetModeError::TransactionOpen) => None,
-                };
-                Some((*run, commit_mode_text(*mode, result), error))
             }
-            _ => None,
-        };
-        if let Some((run, text, error)) = answer {
-            let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
-            self.answer_transaction_command(key, run, text, cx);
-            self.sync_transaction(key, cx);
-            if lost {
-                self.lose_session(key, ConnectionStatus::Disconnected, cx);
-            }
+            return;
+        }
+        if self.answer_command(key, &event, cx) {
             return;
         }
         if let (
@@ -2040,6 +2536,55 @@ impl MainView {
         });
     }
 
+    /// 설정 창을 연다(#84). 다른 대화상자가 떠 있으면 열지 않는다. 창은 지금 설정과 파일 상태로 연다.
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        // 닫힌 뒤 포커스가 에디터로 돌아가게 한다(기록 창과 같다).
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        let current = AppSettings::get(cx);
+        let form = cx.new(|cx| SettingsForm::new(current.settings, current.file, window, cx));
+        self.settings_form = Some(form.downgrade());
+        let main = cx.entity().downgrade();
+        let on_save: OnSave = Rc::new(move |settings, window, cx| {
+            main.update(cx, |main, cx| main.save_settings(settings, window, cx))
+                .ok();
+        });
+        open_settings_dialog(window, cx, &form, on_save);
+    }
+
+    /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
+    /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
+    /// 안내를 보이고 열어 둔다.
+    fn save_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let saving = save_settings(self.settings_store.as_ref(), settings, cx);
+        let form = self.settings_form.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let saved = saving.await;
+            cx.update(|window, cx| {
+                // 그사이 창을 닫았으면(Esc) 할 일이 없다. 설정은 이미 썼다.
+                let Some(form) = form.and_then(|form| form.upgrade()) else {
+                    return;
+                };
+                match saved {
+                    Saved::Failed(reason) => {
+                        form.update(cx, |form, cx| form.save_failed(&reason, cx));
+                    }
+                    Saved::Kept(problem) if form.read(cx).file() != SettingsFile::Kept(problem) => {
+                        form.update(cx, |form, cx| form.save_kept(problem, cx));
+                    }
+                    Saved::Written | Saved::Kept(_) | Saved::Unavailable => {
+                        window.close_dialog(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 기록 창이 넘긴 일을 한다.
     fn on_history_event(
         &mut self,
@@ -2131,6 +2676,241 @@ impl MainView {
         }
     }
 
+    /// 결과 패널의 실행이 아닌 일의 답(셀 편집 저장, 커밋·롤백, 커밋 방식 바꾸기)이면 받아 처리하고 `true`.
+    fn answer_command(
+        &mut self,
+        key: LiveKey,
+        event: &SessionEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let SessionEvent::Saved { run, result } = event {
+            self.answer_save(key, *run, result, cx);
+            return true;
+        }
+        // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
+        // 트랜잭션이 끝났으면 그 연결의 결과들에 알린다(저장한 셀 편집이 든 트랜잭션의 롤백, #71).
+        let mut rolled_back = None;
+        let answer = match event {
+            SessionEvent::Finished { run, kind, result } => {
+                if let Ok(outcome) = result {
+                    rolled_back = Some(
+                        *kind == FinishKind::Rollback
+                            || *outcome == CommandOutcome::CommitRolledBack,
+                    );
+                }
+                Some((*run, finish_text(*kind, result), result.as_ref().err()))
+            }
+            SessionEvent::CommitModeSet { run, mode, result } => {
+                if result.is_ok() {
+                    self.panel
+                        .update(cx, |panel, cx| panel.set_commit_mode(key, *mode, cx));
+                }
+                let error = match result {
+                    Err(SetModeError::Query(error)) => Some(error),
+                    Ok(()) | Err(SetModeError::TransactionOpen) => None,
+                };
+                Some((*run, commit_mode_text(*mode, result), error))
+            }
+            _ => None,
+        };
+        let Some((run, text, error)) = answer else {
+            return false;
+        };
+        let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
+        self.answer_transaction_command(key, run, text, cx);
+        if let Some(rolled_back) = rolled_back {
+            for results in self.results_on(key, cx) {
+                results.update(cx, |results, cx| {
+                    results.transaction_finished(rolled_back, cx);
+                });
+            }
+        }
+        self.sync_transaction(key, cx);
+        if lost {
+            self.lose_session(key, ConnectionStatus::Disconnected, cx);
+        }
+        true
+    }
+
+    /// 셀 편집 저장의 답이 왔다(#71). 기다리던 저장이면 그 탭의 결과 패널에 넘긴다. 기다리는 동안 그 탭이 다른 연결로
+    /// 옮겼으면 넘기지 않는다(옮길 때 편집을 버렸다). 연결이 끊겼으면 세션을 버린다.
+    fn answer_save(
+        &mut self,
+        key: LiveKey,
+        run: RunId,
+        result: &Result<session::Saved, Box<session::SaveError>>,
+        cx: &mut Context<Self>,
+    ) {
+        let saving = self
+            .live_mut(key)
+            .and_then(|live| {
+                live.saving
+                    .as_ref()
+                    .is_some_and(|saving| saving.run == run)
+                    .then(|| live.saving.take())
+            })
+            .flatten();
+        if let Some(saving) = saving
+            && self.workspace.read(cx).connection_of(saving.tab) == Some(key)
+            && let Some(results) = self.results_of(saving.tab, cx)
+        {
+            results.update(cx, |results, cx| results.save_finished(run, result, cx));
+        }
+        self.sync_transaction(key, cx);
+        let lost = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.connection_lost());
+        if lost {
+            self.lose_session(key, ConnectionStatus::Disconnected, cx);
+        }
+        cx.notify();
+    }
+
+    /// `tab`의 결과 패널이 셀 편집 저장을 요청했다(#71). 연결과 바쁨을 본 뒤 저장할 SQL을 보여 확인받고 보낸다. 창이
+    /// 떠 있는 사이 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 보내지 않는다.
+    fn save_edits(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let (key, plan) = match self.save_check(tab, cx) {
+            Ok(checked) => checked,
+            Err(text) => {
+                results.update(cx, |results, cx| results.set_notice(text, cx));
+                return;
+            }
+        };
+        let Some(preview) = self.save_preview(key, &plan, cx) else {
+            return;
+        };
+        let Some(generation) = self.live(key).map(|live| live.generation) else {
+            return;
+        };
+        let shown = Rc::new(plan.statements);
+        let view = cx.entity().downgrade();
+        open_save_confirm(
+            window,
+            cx,
+            &preview,
+            Rc::new(move |_, cx| {
+                let shown = Rc::clone(&shown);
+                view.update(cx, |view, cx| {
+                    view.send_save(tab, (key, generation), &shown, cx);
+                })
+                .ok();
+            }),
+        );
+    }
+
+    /// 저장할 수 있는지 본다(#71). 되면 연결과 저장할 문장, 아니면 알림 줄에 보일 까닭.
+    fn save_check(&self, tab: TabKey, cx: &App) -> Result<(LiveKey, SavePlan), SharedString> {
+        let not_connected = || SharedString::from(EDIT_NOT_CONNECTED_TEXT);
+        let results = self.results_of(tab, cx).ok_or_else(not_connected)?;
+        let key = self
+            .workspace
+            .read(cx)
+            .connection_of(tab)
+            .ok_or_else(not_connected)?;
+        let live = self.live(key).ok_or_else(not_connected)?;
+        let session = live.session.as_ref().ok_or_else(not_connected)?;
+        if session.access() == AccessMode::ReadOnly {
+            return Err(EDIT_READ_ONLY_TEXT.into());
+        }
+        if live.saving.as_ref().is_some_and(|saving| saving.tab == tab) {
+            return Err(EDIT_SAVING_TEXT.into());
+        }
+        if let Some(label) = self.busy_elsewhere(key, tab, cx) {
+            return Err(save_busy_elsewhere_text(&label).into());
+        }
+        if live.transaction_command.is_some() {
+            return Err(EDIT_COMMAND_BUSY_TEXT.into());
+        }
+        if results.read(cx).state(cx).is_busy() {
+            return Err(EDIT_RUN_BUSY_TEXT.into());
+        }
+        let plan = results.read(cx).save_plan(cx)?;
+        Ok((key, plan))
+    }
+
+    /// 저장 확인 창에 보일 것(#71).
+    fn save_preview(&self, key: LiveKey, plan: &SavePlan, cx: &App) -> Option<SavePreview> {
+        let live = self.live(key)?;
+        let session = live.session.as_ref()?;
+        let closes_open = plan.closes_open
+            || self
+                .results_on(key, cx)
+                .iter()
+                .any(|results| results.read(cx).state(cx).can_cancel());
+        let stays_open = session.commit_mode() == CommitMode::Manual
+            || session.transaction() != TransactionStatus::Idle;
+        Some(SavePreview {
+            connection: live.label.name.clone(),
+            tag: live.label.tag,
+            count: plan.count,
+            sql: save_script(&plan.statements),
+            closes_open,
+            stays_open,
+        })
+    }
+
+    /// 확인 창에서 [저장]을 눌렀다(#71). 그사이 상태를 다시 보고, 저장할 문장이 창에 보인 것과 같을 때만 보낸다. 그
+    /// 연결의 열린 결과는 먼저 닫기 규칙으로 닫는다.
+    fn send_save(
+        &mut self,
+        tab: TabKey,
+        (key, generation): (LiveKey, u64),
+        shown: &[EditSaveSql],
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.workspace.read(cx).connection_of(tab) == Some(key)
+            && self
+                .live(key)
+                .is_some_and(|live| live.generation == generation);
+        let Some(results) = self.results_of(tab, cx).filter(|_| same) else {
+            return;
+        };
+        let plan = match self.save_check(tab, cx) {
+            Ok((_, plan)) if plan.statements == shown => plan,
+            Ok(_) => {
+                results.update(cx, |results, cx| results.set_notice(EDIT_CHANGED_TEXT, cx));
+                return;
+            }
+            Err(text) => {
+                results.update(cx, |results, cx| results.set_notice(text, cx));
+                return;
+            }
+        };
+        let Some(handle) = self
+            .live(key)
+            .and_then(|live| live.session.as_ref())
+            .map(Session::handle)
+        else {
+            return;
+        };
+        self.close_results_elsewhere(key, tab, cx);
+        results.update(cx, ResultPanel::close_open);
+        self.runs += 1;
+        let run = RunId(self.runs);
+        let first = plan
+            .statements
+            .first()
+            .map_or_else(String::new, |statement| statement.sql.clone());
+        if let Some(live) = self.live_mut(key) {
+            live.saving = Some(SaveCommand { run, tab, first });
+        }
+        if let Some(info) = self.history_info(key, run) {
+            let ended = self
+                .history
+                .start_save(key, info, &plan.statements, now_ms());
+            self.record_history(ended);
+        }
+        results.update(cx, |results, cx| {
+            results.begin_save(run, handle.clone(), plan.new_rows, cx);
+        });
+        handle.save(run, plan.statements);
+        cx.notify();
+    }
+
     /// 커밋·롤백이나 커밋 방식 바꾸기의 답이 왔다. 기다리던 명령이면 그 탭의 알림 줄에 `text`를 보인다(#63).
     fn answer_transaction_command(
         &mut self,
@@ -2174,8 +2954,10 @@ impl MainView {
         else {
             return None;
         };
-        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령의 답을 기다리면 누를 수 없다.
+        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령이나 셀 편집 저장(#71)의 답을 기다리면 누를
+        // 수 없다.
         let working = live.transaction_command.is_some()
+            || live.saving.is_some()
             || self
                 .results_on(key, cx)
                 .iter()
@@ -2306,7 +3088,8 @@ impl MainView {
         let Some(last) = self.live(key).and_then(|live| live.last_run.as_ref()) else {
             return;
         };
-        if last.run != run {
+        // 서버에서 정렬하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
+        if last.run != run || !matches!(last.origin, RunOrigin::Editor) {
             return;
         }
         let Some(statement) = last.ranges.get(last.current) else {
@@ -2339,6 +3122,7 @@ impl MainView {
         live.session = None;
         live.catalog = None;
         live.transaction_command = None;
+        live.saving = None;
         self.workspace
             .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
@@ -2362,10 +3146,15 @@ impl MainView {
 
     /// `key` 연결을 끊고 목록에서 뺀다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없어진다. 그 연결을 기다리던
     /// 연결 요청(비밀값 읽기, 호스트 키 저장)도 버린다. 다른 연결의 요청은 그대로다(18-13).
+    ///
+    /// 그 연결을 쓰던 탭의 저장하지 않은 셀 편집은 버린다(끊기·삭제 확인에서 받아들였다, #71).
     fn remove_live(&mut self, key: LiveKey, cx: &mut Context<Self>) {
         self.pending.remove(&key);
         if self.live(key).is_none() {
             return;
+        }
+        for results in self.results_on(key, cx) {
+            results.update(cx, ResultPanel::discard_edits);
         }
         self.drop_session(key, cx);
         self.lives.retain(|live| live.key != key);
@@ -2396,6 +3185,29 @@ impl MainView {
             current,
             choices,
         }
+    }
+}
+
+impl MainView {
+    /// 작업 영역 오른쪽에 객체 패널(#69)을 둔 나눔. 패널이 닫혀 있으면 작업 영역 한 칸이다.
+    ///
+    /// GPUI Kit의 나눔은 칸 수가 바뀌면 모든 칸의 크기를 비율대로 다시 나누므로, `main-split`의 세 번째 칸으로
+    /// 두면 패널을 열 때 연결 패널이 줄어든다. 작업 영역은 크기를 정하지 않은 칸이라 다시 나눠도 괜찮다. 패널은
+    /// 캐시한 뷰라 패널이 바뀔 때만 다시 그린다.
+    fn with_object_panel(&self, work: impl IntoElement) -> impl IntoElement {
+        h_resizable("work-split")
+            .child(resizable_panel().child(work))
+            .when_some(self.object_panel.as_ref(), |split, (panel, _)| {
+                split.child(
+                    // 크기를 정한 칸 옆에 늘어나는 칸이 있으면 `flex_none`이다(GPUI Kit 안내). 아니면 작업 영역의
+                    // 잰 너비에 밀려 패널이 가장 작은 너비로 줄어든다.
+                    resizable_panel()
+                        .size(OBJECT_PANEL_WIDTH)
+                        .size_range(OBJECT_PANEL_MIN_WIDTH..OBJECT_PANEL_MAX_WIDTH)
+                        .flex_none()
+                        .child(panel.clone().cached(StyleRefinement::default().size_full())),
+                )
+            })
     }
 }
 
@@ -2472,18 +3284,12 @@ impl Render for MainView {
             ))
             .child(div().h(relative(0.35)).child(editor))
             .child(div().flex_1().min_h_0().child(results));
-        // 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 너비는 저장하지 않는다(다시 켜면 처음 너비다).
-        let split = h_resizable("main-split")
-            .child(
-                resizable_panel()
-                    .size(PANEL_DEFAULT_WIDTH)
-                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
-                    .child(self.panel.clone()),
-            )
-            .child(resizable_panel().child(work));
+        let work = self.with_object_panel(work);
+        let split = self.with_connection_panel(work, cx);
         div()
             .size_full()
             .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::new_sql))
             .on_action(cx.listener(Self::open_sql))
             .on_action(cx.listener(Self::save_sql))
@@ -2496,7 +3302,10 @@ impl Render for MainView {
             .on_action(cx.listener(Self::commit_transaction))
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::run_script))
+            .on_action(|_: &ToggleValuePanel, _, cx| ValuePanelState::toggle(PanelTab::Value, cx))
+            .on_action(|_: &ToggleRecordView, _, cx| ValuePanelState::toggle(PanelTab::Record, cx))
             .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }
@@ -2800,6 +3609,14 @@ impl MainView {
                         view.save_sql_as(&SaveSqlAs, window, cx);
                     })),
             )
+            .child(
+                Button::new("settings-open")
+                    .label("설정")
+                    .tooltip(format!("설정({})", SETTINGS_KEY.1))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_settings(&OpenSettings, window, cx);
+                    })),
+            )
     }
 }
 
@@ -2983,17 +3800,16 @@ fn driver_choices(drivers: &[Arc<dyn Driver>]) -> Vec<DriverChoice> {
         .collect()
 }
 
-/// 이번 프레임을 그린 직후 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있으면 준비 시각을 쓰고 앱을
-/// 끝낸다. 아직이면 다음 프레임으로 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
+/// 친 글자가 에디터에 들어가는 상태인지: 이전 SQL 되살리기가 끝났고(#50) 에디터에 포커스가 있다.
+fn takes_typing(workspace: &SqlWorkspace, window: &Window, cx: &App) -> bool {
+    workspace.is_settled() && workspace.active_editor().read(cx).is_focused(window, cx)
+}
+
+/// 이번 프레임을 그린 직후 입력할 수 있으면([`takes_typing`]) 준비 시각을 쓰고 앱을 끝낸다. 아직이면 다음 프레임으로
+/// 미룬다. 입력할 수 없는 프레임을 준비 시각으로 잡으면 실제보다 짧게 나온다.
 fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path: PathBuf) {
     window.on_next_frame(move |window, cx| {
-        let workspace_ready = workspace.read(cx);
-        if workspace_ready.is_settled()
-            && workspace_ready
-                .active_editor()
-                .read(cx)
-                .is_focused(window, cx)
-        {
+        if takes_typing(workspace.read(cx), window, cx) {
             // 쓰기에 실패해도 끝낸다. 스크립트가 결과 파일이 없는 것으로 실패를 알아챈다.
             let _ = record_ready(&path, SystemTime::now());
             cx.quit();
@@ -3001,6 +3817,35 @@ fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path:
             schedule_ready_record(window, workspace, path);
         }
     });
+}
+
+/// 창 오른쪽 위에 글 한 줄의 알림을 띄운다. `id`는 테스트가 글을 찾는 이름이다.
+fn push_note(
+    kind: NotificationType,
+    id: &'static str,
+    text: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = SharedString::from(text);
+    let note = Notification::new()
+        .with_type(kind)
+        .content(move |_, _, _| Label::new(text.clone()).id(id).text_sm().into_any_element());
+    window.push_notification(note, cx);
+}
+
+/// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
+fn missed_secrets_text(missed: &[SecretKind]) -> String {
+    let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
+    format!(
+        "{}를 키체인에서 읽지 못해 복제본에 옮기지 못했다. 편집에서 다시 넣는다",
+        labels.join(", ")
+    )
+}
+
+/// DBeaver 가져오기를 마친 알림 글(#74).
+fn imported_text(count: usize) -> String {
+    format!("DBeaver에서 연결 {count}개를 가져왔다")
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
@@ -3044,8 +3889,8 @@ mod tests {
     use crate::catalog_tree::{LoadState, NodeId, Parent};
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
-    use crate::connection_store::StoreState;
-    use crate::csv_export::part_path;
+    use crate::connection_store::{DbeaverDir, StoreState};
+    use crate::export::has_part;
     use crate::fake_driver::{FakeCatalog, FakeDriver, FakeState};
     use crate::fake_result::FAKE_ROWS;
     use crate::fake_tunnel::FakeOpener;
@@ -3057,14 +3902,37 @@ mod tests {
     use crate::session::SessionEvent;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
+    mod add_row;
+    mod add_row_save;
     mod commit;
+    mod connection_test;
+    mod duplicate;
+    mod edit;
+    mod edit_panel;
+    mod edit_save;
+    mod export;
     mod file;
+    mod filter;
+    mod folders;
     mod history;
+    mod import;
+    mod layout;
     mod multi;
+    mod new_file;
+    mod object_panel;
+    mod panel_search;
+    mod pinned;
+    mod range;
+    mod server_sort;
+    mod settings;
+    mod several_results;
     mod ssh;
     mod ssh_form;
     mod switch;
     mod tabs;
+    mod tree_gaps;
+    mod tree_objects;
+    mod value_panel;
     mod workspace;
 
     /// 테스트의 설정 폴더와 메모리 키체인. 테스트가 끝날 때까지 들고 있어야 폴더가 남는다.
@@ -3083,6 +3951,16 @@ mod tests {
             }
         }
 
+        /// 테스트의 사용자 폴더(`~`). 만들지는 않는다.
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
+        /// 테스트의 DBeaver 데이터 폴더(#74). 만들지는 않는다. 사용자의 DBeaver 파일을 읽지 않게 늘 준다.
+        fn dbeaver(&self) -> PathBuf {
+            self.dir.path().join("DBeaverData")
+        }
+
         /// 연결 목록 파일 내용. 없으면 빈 문자열.
         fn file(&self) -> String {
             std::fs::read_to_string(self.dir.path().join(CONNECTIONS_FILE)).unwrap_or_default()
@@ -3093,6 +3971,16 @@ mod tests {
                 .get_secret(id, SecretKind::Password)
                 .unwrap()
                 .map(|password| password.expose().to_owned())
+        }
+    }
+
+    /// 이 OS의 절대 경로 글. Windows에서 `C:\dadb\{name}`, 그 밖에서 `/dadb/{name}`이다. 폼은 상대 경로의
+    /// CA·키 파일을 받지 않는데(#72), Linux에서 `C:\…`는 상대 경로다.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\dadb\{name}")
+        } else {
+            format!("/dadb/{name}")
         }
     }
 
@@ -3136,6 +4024,9 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let (handle, view) = cx.update(|cx| {
             let options = WindowOptions {
@@ -3164,6 +4055,9 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let drivers: Vec<Arc<dyn Driver>> = drivers
             .into_iter()
@@ -3302,7 +4196,13 @@ mod tests {
     ) -> Entity<ConnectionForm> {
         click(cx, handle, id);
         settle(cx, |cx| exists(cx, handle, "conn-form-save"));
-        cx.update(|cx| view.read(cx).dialog_form.clone().unwrap())
+        cx.update(|cx| {
+            view.read(cx)
+                .dialog_form
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        })
     }
 
     fn fill(
@@ -3556,9 +4456,10 @@ mod tests {
         assert!(!file.contains("tls_ca_file"), "{file}");
     }
 
+    /// 연결하기 전에 CA 경로의 `~`를 사용자 폴더로 푼다(#72). 파일에는 `~` 그대로다.
     #[gpui_kit::test]
     fn saved_tls_mode_reaches_driver(cx: &mut TestAppContext) {
-        let (handle, view, state, _fx) = open_main_view(cx);
+        let (handle, view, state, fx) = open_main_view(cx);
         add_tls_connection(
             cx,
             handle,
@@ -3566,9 +4467,14 @@ mod tests {
             &[
                 (FormField::Name, "검증 PG"),
                 (FormField::Password, "pw"),
-                (FormField::CaFile, r"C:\certs\ca.pem"),
+                (FormField::CaFile, "~/certs/ca.pem"),
             ],
             TlsKind::VerifyFull,
+        );
+        assert!(
+            fx.file().contains("tls_ca_file = \"~/certs/ca.pem\""),
+            "{}",
+            fx.file()
         );
 
         let status = connect_item(cx, handle, &view, &state, 0);
@@ -3580,9 +4486,66 @@ mod tests {
         assert_eq!(
             *state.last_tls.lock().unwrap(),
             Some(TlsMode::VerifyFull {
-                ca_file: Some(r"C:\certs\ca.pem".into())
+                ca_file: Some(fx.home().join("certs/ca.pem"))
             })
         );
+    }
+
+    /// 손으로 고친 파일의 상대 CA 경로는 비밀값을 읽기 전에 거절하고 까닭을 보인다(#72 19-4).
+    #[gpui_kit::test]
+    fn relative_ca_file_is_refused_before_connect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let fx = Fixture::new();
+        let id = ConnectionId(7);
+        let profile = ConnectionProfile {
+            id,
+            name: "손 PG".into(),
+            driver: "fake".into(),
+            target: ProfileTarget::Network(NetworkProfile {
+                host: "localhost".into(),
+                port: 5432,
+                user: "postgres".into(),
+                database: "postgres".into(),
+                password: PasswordStorage::Keychain,
+                tls: TlsMode::VerifyFull {
+                    ca_file: Some("certs/ca.pem".into()),
+                },
+                ssh: None,
+            }),
+            access: AccessMode::ReadWrite,
+            tag: ConnectionTag::Untagged,
+            commit: dadb_core::CommitMode::Auto,
+        };
+        dadb_config::save_connections(
+            fx.dir.path(),
+            &dadb_config::ConnectionList::new(vec![profile]),
+        )
+        .unwrap();
+        // 키체인을 읽으면 이유를 단 묻는 창이 뜬다. 거절은 그 전이어야 한다.
+        fx.keychain.fail_always(id, SecretKind::Password);
+        let (handle, view, state) = open_with(cx, &fx, Probes::default());
+        wait_ready(cx, &view);
+
+        double_click(cx, handle, 0);
+        settle(cx, |cx| {
+            matches!(
+                connection_status(cx, &view),
+                ConnectionStatus::Failed { .. }
+            )
+        });
+
+        assert_eq!(
+            connection_status(cx, &view),
+            ConnectionStatus::Failed {
+                message: "CA 파일 경로가 상대 경로라 연결하지 않았다: certs/ca.pem. 연결을 편집해 \
+                          절대 경로로 고친다"
+                    .into()
+            }
+        );
+        let_settle(cx);
+        assert!(!exists(cx, handle, "conn-prompt-connect"));
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]
@@ -3594,7 +4557,7 @@ mod tests {
             &view,
             &[
                 (FormField::Name, "터널 PG"),
-                (FormField::CaFile, r"C:\certs\server-ca.pem"),
+                (FormField::CaFile, &abs("server-ca.pem")),
             ],
             TlsKind::VerifyCa,
         );
@@ -3612,7 +4575,7 @@ mod tests {
         });
         assert_eq!(selected, Some(TlsKind::VerifyCa));
         assert!(ca_enabled);
-        assert_eq!(ca_file, r"C:\certs\server-ca.pem");
+        assert_eq!(ca_file, abs("server-ca.pem"));
     }
 
     #[gpui_kit::test]
@@ -3762,6 +4725,126 @@ mod tests {
         assert_eq!(profiles(cx, &view).len(), 1);
     }
 
+    /// 저장된 비밀번호를 빈 비밀번호로 바꿀 수 있다(#72 18-24). 확인란은 키체인에 둔 연결의 편집에서만 보인다.
+    #[gpui_kit::test]
+    fn password_can_be_cleared_to_empty(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        assert!(exists(cx, handle, "conn-clear-password"));
+        fill(cx, handle, &form, &[(FormField::Password, "typed")]);
+
+        click(cx, handle, "conn-clear-password");
+
+        let (typed, enabled, hint) = cx.update(|cx| {
+            let form = form.read(cx);
+            (
+                form.typed_password(cx),
+                form.password_enabled(cx),
+                form.password_placeholder(cx),
+            )
+        });
+        assert_eq!(typed.as_ref(), "");
+        assert!(!enabled);
+        assert_eq!(hint, None);
+        // 키체인에 두지 않으면 확인란이 없다.
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(false, window, cx));
+        })
+        .unwrap();
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        cx.update_window(handle, |_, window, cx| {
+            form.update(cx, |form, cx| form.set_save_password(true, window, cx));
+        })
+        .unwrap();
+        click(cx, handle, "conn-form-save");
+        wait_saved(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some(""));
+
+        // 새 연결과 "연결할 때 묻기" 연결의 편집에는 확인란이 없다.
+        wait_dialog_closed(cx, handle);
+        open_form(cx, handle, &view, "conn-new");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 1);
+        open_form(cx, handle, &view, "conn-edit");
+        assert!(!exists(cx, handle, "conn-clear-password"));
+    }
+
+    /// 연결 대화상자와 묻는 창은 바깥을 눌러도 닫히지 않는다(#72 18-16).
+    #[gpui_kit::test]
+    fn outside_click_keeps_connection_dialog(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        wait_dialog_closed(cx, handle);
+        select(cx, handle, 0);
+        open_form(cx, handle, &view, "conn-edit");
+
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-form-save"));
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+        assert!(!exists(cx, handle, "conn-form-save"));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        click(cx, handle, "conn-status");
+        wait_dialog_closed(cx, handle);
+
+        assert!(exists(cx, handle, "conn-prompt-connect"));
+    }
+
+    /// 닫는 애니메이션이 끝날 때까지 시계를 넘기고 그린다.
+    fn wait_dialog_closed(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        let_settle(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        let_settle(cx);
+        render(cx, handle);
+        let_settle(cx);
+    }
+
+    /// 대화상자를 닫으면 폼(친 비밀번호가 든 입력란)이 버려진다(#72 18-15, 29-4).
+    #[gpui_kit::test]
+    fn closed_dialog_drops_form(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = open_main_view(cx);
+        add_connection(cx, handle, &view, "로컬 PG", "s3cr3t-77");
+        save_profile(cx, &view, "묻기 PG", PasswordStorage::Ask, None);
+        select(cx, handle, 0);
+        let form = open_form(cx, handle, &view, "conn-edit");
+        fill(cx, handle, &form, &[(FormField::Password, "typed-secret")]);
+        drop(form);
+
+        click(cx, handle, "conn-form-cancel");
+        wait_dialog_closed(cx, handle);
+
+        let alive = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let form = view
+                    .dialog_form
+                    .as_ref()
+                    .and_then(gpui_kit::WeakEntity::upgrade);
+                let prompt = view.prompt.as_ref().and_then(gpui_kit::WeakEntity::upgrade);
+                (form.is_some(), prompt.is_some())
+            })
+        };
+        assert_eq!(alive(cx), (false, false));
+
+        double_click(cx, handle, 1);
+        wait_prompt(cx, handle);
+        assert_eq!(alive(cx), (false, true));
+        click(cx, handle, "conn-prompt-cancel");
+        wait_dialog_closed(cx, handle);
+
+        assert_eq!(alive(cx), (false, false));
+    }
+
     #[gpui_kit::test]
     fn edit_form_shows_blank_password_hint(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = open_main_view(cx);
@@ -3834,10 +4917,230 @@ mod tests {
         });
         wait_saved(cx, &view);
 
-        let saved = dadb_config::parse_connections(&fx.file()).unwrap();
+        let saved = dadb_config::parse_connections(&fx.file())
+            .unwrap()
+            .into_connections();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, id);
         assert_eq!(saved[0].name, "이름 20");
+    }
+
+    /// 저장소의 마지막 저장 실패 문구.
+    fn store_error(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<String> {
+        cx.update(|cx| view.read(cx).store.read(cx).save_error().map(str::to_owned))
+    }
+
+    /// 첫 프로필의 이름을 바꾸고 비밀번호 일 `change`와 함께 저장하고 끝나기를 기다린다.
+    fn resave(cx: &mut TestAppContext, view: &Entity<MainView>, name: &str, change: SecretChange) {
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let mut profile = profiles(cx, view)[0].clone();
+        profile.name = name.into();
+        store.update(cx, |store, cx| {
+            store.upsert(profile, SecretChanges::password(change), cx);
+        });
+        wait_saved(cx, view);
+    }
+
+    /// 연결 파일 자리에 폴더를 두어 읽기와 쓰기가 실패하게 한다. 돌려받은 내용으로 [`restore_file`]한다.
+    fn break_file(fx: &Fixture) -> String {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        text
+    }
+
+    fn restore_file(fx: &Fixture, text: &str) {
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_save_keeps_keychain_work_for_next_save(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let text = break_file(&fx);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
+        assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+        // 파일에 없는 변경의 비밀번호를 키체인에 먼저 쓰지 않는다.
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "로컬 PG 3", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(id).as_deref(), Some("new-pw"));
+        assert!(fx.file().contains("로컬 PG 3"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn failed_remove_deletes_password_on_next_save(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let gone = save_profile(
+            cx,
+            &view,
+            "지울 PG",
+            PasswordStorage::Keychain,
+            Some("pw-1"),
+        );
+        save_profile(
+            cx,
+            &view,
+            "남길 PG",
+            PasswordStorage::Keychain,
+            Some("pw-2"),
+        );
+        let store = cx.update(|cx| view.read(cx).store.clone());
+        let text = break_file(&fx);
+
+        store.update(cx, |store, cx| store.remove(gone, cx));
+        wait_saved(cx, &view);
+
+        assert!(store_error(cx, &view).is_some());
+        // 파일에는 아직 그 연결이 있어, 다시 열면 그 비밀번호로 연결할 수 있어야 한다.
+        assert_eq!(fx.password(gone).as_deref(), Some("pw-1"));
+
+        restore_file(&fx, &text);
+        resave(cx, &view, "남길 PG 2", SecretChange::Keep);
+
+        assert_eq!(store_error(cx, &view), None);
+        assert_eq!(fx.password(gone), None);
+        assert!(!fx.file().contains("지울 PG"), "{}", fx.file());
+    }
+
+    #[gpui_kit::test]
+    fn connect_after_failed_save_uses_pending_password(cx: &mut TestAppContext) {
+        let (handle, view, _, fx) = open_main_view(cx);
+        // 가짜 드라이버는 wrong으로 시작하는 비밀번호를 거절한다.
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("wrong-old"),
+        );
+        break_file(&fx);
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("pw-new")),
+        );
+        assert!(store_error(cx, &view).is_some());
+
+        double_click(cx, handle, 0);
+
+        wait_connected(cx, &view);
+        assert_eq!(fx.password(id).as_deref(), Some("wrong-old"));
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_failure_removes_old_password(cx: &mut TestAppContext) {
+        let (handle, view, state, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        // 쓰기 한 번만 실패한다. 이어서 옛 항목을 지우는 일은 된다.
+        fx.keychain
+            .fail_next(id, SecretKind::Password, InjectedFailure::Access);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(fx.password(id), None);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결할 때 묻는다"), "{error}");
+        assert!(!error.contains("new-pw"), "{error}");
+
+        double_click(cx, handle, 0);
+        wait_prompt(cx, handle);
+        assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn keychain_write_and_delete_failure_tells_old_password_stays(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        fx.keychain.fail_always(id, SecretKind::Password);
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+        fx.keychain.stop_failing(id, SecretKind::Password);
+
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("비밀번호를 키체인에 저장하지 못했고 옛 비밀번호도 지우지 못했다:"),
+            "{error}"
+        );
+        assert!(error.ends_with("연결하면 옛 비밀번호를 쓴다"), "{error}");
+    }
+
+    #[gpui_kit::test]
+    fn file_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
+        let (_, view, _, fx) = open_main_view(cx);
+        let id = save_profile(
+            cx,
+            &view,
+            "로컬 PG",
+            PasswordStorage::Keychain,
+            Some("old-pw"),
+        );
+        let path = fx.dir.path().join(CONNECTIONS_FILE);
+        let elsewhere = format!("{}\n# 다른 앱이 고쳤다\n", fx.file());
+        std::fs::write(&path, &elsewhere).unwrap();
+
+        resave(
+            cx,
+            &view,
+            "로컬 PG 2",
+            SecretChange::Set(Password::new("new-pw")),
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), elsewhere);
+        let error = store_error(cx, &view).unwrap_or_default();
+        assert!(
+            error.starts_with("다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다"),
+            "{error}"
+        );
+        assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
     }
 
     #[gpui_kit::test]
@@ -4814,6 +6117,7 @@ mod tests {
         match state {
             QueryState::Running { .. }
             | QueryState::Streaming { fetching: true, .. }
+            | QueryState::AwaitingNext { .. }
             | QueryState::Cancelling { .. }
             | QueryState::Exporting { .. }
             | QueryState::ExportFinishing { .. } => false,
@@ -5159,6 +6463,64 @@ mod tests {
 
         let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
         assert_eq!(cursor, (1, 5));
+    }
+
+    /// 서버 에러 위치는 글자 수다. 앞 문장에 한글(3바이트 글자)이 있어도 둘째 문장의 그 글자로 옮긴다(22-7).
+    #[gpui_kit::test]
+    fn error_in_second_statement_after_korean_moves_cursor_there(cx: &mut TestAppContext) {
+        let (handle, view, _, _fx) = connected(cx);
+        type_sql(
+            cx,
+            handle,
+            &view,
+            "update t set a = '한글' where id = 1; fake error",
+        );
+
+        press_and_settle(cx, handle, &view, &["ctrl-a", "ctrl-enter"]);
+
+        let cursor = cx.update(|cx| view.read(cx).editor(cx).read(cx).cursor(cx));
+        // 둘째 문장은 36번째 글자에서 시작하고, 서버는 그 문장의 6번째 글자(1부터)를 가리킨다.
+        assert_eq!(cursor, (0, 41));
+    }
+
+    /// 보낼 문장이 없는 실행은 시작하지 않는다. "실행 중"에 머물지 않는다(22-7).
+    #[gpui_kit::test]
+    fn run_with_no_statements_stays_idle(cx: &mut TestAppContext) {
+        let (_handle, view, state, _fx) = connected(cx);
+
+        view.update(cx, |view, cx| {
+            let tab = view.workspace.read(cx).active_key();
+            view.run(
+                tab,
+                "fake update".into(),
+                Vec::new(),
+                FetchMode::OnScroll,
+                cx,
+            );
+            // 결과 패널도 빈 목록이면 시작하지 않는다.
+            let handle = view.tab_session(tab, cx).expect("연결되어 있다").handle();
+            view.results(cx).update(cx, |results, cx| {
+                results.run(
+                    crate::session::RunId(99),
+                    Vec::new(),
+                    handle,
+                    FetchMode::OnScroll,
+                    crate::live::RunOrigin::Editor,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(query_state(cx, &view), QueryState::Idle);
+        assert_eq!(executed(&state), [] as [String; 0]);
+        // 마지막 실행(다시 실행, 에러 위치)도 바꾸지 않는다.
+        assert!(cx.update(|cx| {
+            view.read(cx)
+                .lives
+                .iter()
+                .all(|live| live.last_run.is_none())
+        }));
     }
 
     #[gpui_kit::test]
@@ -5763,14 +7125,30 @@ mod tests {
         assert!(!exists(cx, handle, "popup-menu"));
     }
 
-    /// 보이는 탭의 "CSV로 내보내기" 버튼을 누른다. 저장 창은 떠 있는 채로 둔다.
-    fn click_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    /// 보이는 탭의 "내보내기" 단추를 눌러 내보내기 창을 띄운다.
+    fn open_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click("export-csv", cx);
+            window.click("export-open", cx);
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    /// 떠 있는 내보내기 창에서 `저장 위치 고르기…`를 누른다. 저장 창은 떠 있는 채로 둔다.
+    fn click_export_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("export-save", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 보이는 탭을 내보내기 창의 처음 값(CSV)으로 내보내기 시작한다. 저장 창은 떠 있는 채로 둔다.
+    fn click_export(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        open_export(cx, handle);
+        click_export_save(cx, handle);
     }
 
     /// 떠 있는 저장 창에서 `path`를 고른다.
@@ -5829,7 +7207,7 @@ mod tests {
     fn export_open_result_continues_to_end(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         assert!(
-            !exists(cx, handle, "export-csv"),
+            !exists(cx, handle, "export-open"),
             "열이 없으면 내보낼 것이 없다"
         );
         run_sql(cx, handle, &view, "fake rows 2500");
@@ -5847,7 +7225,7 @@ mod tests {
             status_line(cx, handle).as_deref(),
             Some("CSV로 2,500행을 내보냈다(표에는 1,000행)")
         );
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     #[gpui_kit::test]
@@ -5950,8 +7328,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn cancel_during_export_removes_file(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "fake slow rows 500000");
+        let (handle, view, state, _fx) = connected(cx);
+        // 첫 묶음 뒤를 붙잡아 내보내기가 시간과 상관없이 끝나지 않게 하고, 붙잡은 묶음은 취소에 끝나게 한다(#102).
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        run_sql(cx, handle, &view, "fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -5960,7 +7340,7 @@ mod tests {
             QueryState::Exporting { .. }
         ));
         assert!(
-            !exists(cx, handle, "export-csv"),
+            !exists(cx, handle, "export-open"),
             "내보내는 동안 다시 누를 수 없다"
         );
 
@@ -5991,7 +7371,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
@@ -6005,7 +7385,7 @@ mod tests {
         let (handle, view, state, _fx) = open_main_view(cx);
         add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
         connect_item(cx, handle, &view, &state, 0);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
@@ -6020,7 +7400,7 @@ mod tests {
 
         assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
@@ -6042,7 +7422,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             status_line(cx, handle).as_deref(),
             Some("오류: division by zero (SQLSTATE 22012)")
@@ -6084,7 +7464,7 @@ mod tests {
         assert_eq!(row_count(cx, &view), CHUNK_ROWS);
         cx.run_until_parked();
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     /// 지금 실행의 끝 이벤트를 결과 패널에 넣는다. 실행기를 돌리지 않으므로 쓰는 작업은 아직 파일을 끝내지
@@ -6132,7 +7512,7 @@ mod tests {
         });
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
         assert_eq!(csv_ids(&path), ids(1..=1_000));
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(shown(cx, handle, "result-notice"), None);
     }
 
@@ -6149,11 +7529,194 @@ mod tests {
             matches!(state, QueryState::Exporting { written: 1_000, .. })
         });
         deliver_end(cx, handle, &view);
-        assert!(part_path(&path).exists());
+        assert!(has_part(&path));
 
         request_close(cx, handle);
 
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
+    }
+
+    /// 결과를 끝까지 받아 파일을 끝내는 중에 다시 실행해도 그 파일은 끝까지 쓰고, 끝나면 알린다(36-1).
+    #[gpui_kit::test]
+    fn rerun_while_export_finishes_keeps_file_and_tells(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        // 세션이 붙잡아 둔 앞 실행이 끝나야 새 실행이 돈다. 그 행은 지난 실행의 것이라 버린다.
+        state.release.notify_one();
+
+        run_sql(cx, handle, &view, "fake rows 3");
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice")
+                .is_some_and(|notice| notice.contains("앞 결과를 CSV로"))
+        });
+
+        assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+        assert_eq!(
+            shown(cx, handle, "result-notice").as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 다시 실행한 뒤 앞 결과의 파일을 끝내는 중에 창을 닫아도 그 `.part`를 남기지 않는다(23-1). 이어 받는
+    /// 내보내기가 아니어도 쓰는 중인 `.part`는 모두 지운다.
+    #[gpui_kit::test]
+    fn closing_while_earlier_export_finishes_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        run_sql(cx, handle, &view, "fake held rows 2000");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_to(cx, handle, &path);
+        wait_state(cx, &view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, &view);
+        // 읽기라 창을 닫을 때 잃는 작업으로 묻지 않는다.
+        type_and_run(cx, handle, &view, "select fake rows 3");
+        let after_run = query_state(cx, &view);
+        assert!(
+            matches!(after_run, QueryState::Running { .. }),
+            "{after_run:?}"
+        );
+        assert!(has_part(&path));
+
+        request_close(cx, handle);
+
+        assert!(!has_part(&path));
+        // 붙잡아 둔 실행을 풀어 세션이 끝나게 한다.
+        state.release.notify_one();
+    }
+
+    /// 결과를 끝까지 받아 파일을 끝내기 전의 틈까지 간다(`fake held rows 2000`, 첫 1,000행을 썼다).
+    fn export_until_finishing(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+        sql: &str,
+        path: &Path,
+    ) {
+        run_sql(cx, handle, view, sql);
+        export_to(cx, handle, path);
+        wait_state(cx, view, |state| {
+            matches!(state, QueryState::Exporting { written: 1_000, .. })
+        });
+        deliver_end(cx, handle, view);
+        assert!(has_part(path));
+    }
+
+    /// 파일만 끝내던 앞 결과의 내보내기가 끝났다고 알릴 때까지 돌린다.
+    fn wait_finished_export(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+        settle(cx, |cx| {
+            shown(cx, handle, "result-notice")
+                .is_some_and(|notice| notice.contains("앞 결과를 CSV로"))
+        });
+        shown(cx, handle, "result-notice")
+    }
+
+    /// 파일을 끝내는 중에 읽기 전용을 푸는 문장을 막아도 그 파일은 끝까지 쓰고 알린다(36-1, #67 최종 검토
+    /// 4번). 전에는 이어 받는 내보내기처럼 그만둬 다 받은 파일을 지웠다.
+    #[gpui_kit::test]
+    fn read_only_block_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = open_main_view(cx);
+        add_marked_connection(cx, handle, &view, "읽기 PG", false, true);
+        connect_item(cx, handle, &view, &state, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "select fake held rows 2000", &path);
+
+        type_and_run(
+            cx,
+            handle,
+            &view,
+            "SELECT current_setting('transaction_read_only')",
+        );
+        assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        state.release.notify_one();
+
+        assert_eq!(
+            wait_finished_export(cx, handle).as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 파일을 끝내는 중에 실행할 문장이 없어도 그 파일이 끝나면 알린다(#67 최종 검토 4번).
+    #[gpui_kit::test]
+    fn nothing_to_run_while_export_finishes_tells_when_done(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+
+        type_and_run(cx, handle, &view, "-- x");
+        assert_eq!(query_state(cx, &view), QueryState::NothingToRun);
+        state.release.notify_one();
+
+        assert_eq!(
+            wait_finished_export(cx, handle).as_deref(),
+            Some("앞 결과를 CSV로 1,000행 내보냈다")
+        );
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+    }
+
+    /// 지금 탭을 묻지 않고 닫는다. 실행기를 돌리지 않는다(쓰는 작업이 파일을 끝내기 전의 틈).
+    fn close_active_tab_now(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<MainView>,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let tab = view.workspace.read(cx).active_key();
+                view.close_tab_now(tab, window, cx);
+            });
+        })
+        .unwrap();
+    }
+
+    /// 파일을 끝내는 중에 그 탭을 닫아도 파일은 끝까지 쓴다(#67 최종 검토 5번). 전에는 탭을 닫으며 다 받은
+    /// 파일의 `.part`를 지웠다.
+    #[gpui_kit::test]
+    fn closing_tab_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        press(cx, handle, "ctrl-t");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+
+        close_active_tab_now(cx, handle, &view);
+        state.release.notify_one();
+        cx.run_until_parked();
+
+        assert_eq!(csv_ids(&path), ids(1..=1_000));
+        assert!(!has_part(&path));
+    }
+
+    /// 파일을 끝내는 중에 그 탭을 닫고, 끝나기 전에 창을 닫으면 그 `.part`를 남기지 않는다(23-1, #67 최종
+    /// 검토 5번). 탭이 없어도 화면이 경로를 들고 있다.
+    #[gpui_kit::test]
+    fn closing_window_after_closing_tab_removes_part_file(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
+        press(cx, handle, "ctrl-t");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        export_until_finishing(cx, handle, &view, "fake held rows 2000", &path);
+        close_active_tab_now(cx, handle, &view);
+        assert!(has_part(&path));
+
+        request_close(cx, handle);
+
+        assert!(!has_part(&path));
+        state.release.notify_one();
     }
 
     /// 끝에 바꿀 수 없는 파일(엑셀이 열어 둔 파일, 읽기 전용)을 고르면 남은 행을 받기 전에 알린다. 열린
@@ -6189,7 +7752,7 @@ mod tests {
             "{after:?}"
         );
         assert_eq!(content, "옛 내용");
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     }
 
@@ -6250,18 +7813,20 @@ mod tests {
     #[gpui_kit::test]
     fn rerun_during_export_aborts_export(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        // 첫 묶음 뒤를 붙잡아 내보내기가 시간과 상관없이 끝나지 않게 하고, 붙잡은 묶음은 취소에 끝나게 한다(#102).
+        state.stop_streams_on_cancel.store(true, Ordering::SeqCst);
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
-        assert!(part_path(&path).exists());
+        assert!(has_part(&path));
 
         run_sql(cx, handle, &view, "fake rows 3");
         cx.run_until_parked();
 
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
         assert_eq!(row_count(cx, &view), 3);
     }
@@ -6270,17 +7835,19 @@ mod tests {
     fn reconnect_during_export_removes_file(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         // 다시 연결(키체인 저장, 두 연결)은 테스트를 함께 돌려 바쁘면 몇 초 걸린다. 그동안 내보내기가 끝나지
-        // 않게 넉넉한 결과(묶음마다 50 ms, 약 25초)를 쓴다. 다시 연결하면 바로 취소된다.
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        // 않게 첫 묶음 뒤를 붙잡는 결과를 쓴다(#102). 묶음마다 기다리는 결과(약 25초)는 CI에서 다시 연결보다
+        // 먼저 끝나기도 했다. 다시 연결하면 바로 취소된다.
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
+        assert!(has_part(&path));
 
         connect_with(cx, handle, &view, &state, "pw");
         cx.run_until_parked();
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(query_state(cx, &view), QueryState::Idle);
         assert_eq!(row_count(cx, &view), 0);
         assert_eq!(
@@ -6304,7 +7871,7 @@ mod tests {
         choose_path(cx, &path);
 
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some("결과가 바뀌어 CSV로 내보내지 않았다")
@@ -6314,20 +7881,19 @@ mod tests {
     #[gpui_kit::test]
     fn closing_during_export_removes_part_file(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
-        run_sql(cx, handle, &view, "select fake slow rows 500000");
+        run_sql(cx, handle, &view, "select fake held rows 500000");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.csv");
         export_to(cx, handle, &path);
-        // `.part`는 쓰는 작업(다른 스레드)이 만든다. 테스트를 함께 돌려 바쁘면 늦게 생긴다.
-        settle(cx, |_| part_path(&path).exists());
+        assert!(has_part(&path));
 
         assert!(!request_close(cx, handle));
 
         // 쓰는 작업을 기다리지 않고 지운다.
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
         settle(cx, window_closed);
         assert!(!path.exists());
-        assert!(!part_path(&path).exists());
+        assert!(!has_part(&path));
     }
 
     #[gpui_kit::test]
@@ -6349,6 +7915,10 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
+        // 메뉴의 `내보내기…`는 내보내기 창을 띄운다.
+        assert!(exists(cx, handle, "export-save"));
+        assert!(!cx.did_prompt_for_new_path());
+        click_export_save(cx, handle);
         assert!(cx.did_prompt_for_new_path());
         let dir = tempfile::tempdir().unwrap();
         choose_path(cx, &dir.path().join("out.csv"));
@@ -6907,7 +8477,13 @@ mod tests {
         view: &Entity<MainView>,
         password: &str,
     ) {
-        let prompt = cx.update(|cx| view.read(cx).prompt.clone().unwrap());
+        let prompt = cx.update(|cx| {
+            view.read(cx)
+                .prompt
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+                .unwrap()
+        });
         cx.update_window(handle, |_, window, cx| {
             prompt.update(cx, |prompt, cx| prompt.fill(password, window, cx));
         })
@@ -7904,6 +9480,43 @@ mod tests {
         settle(cx, |_| state.connects.load(Ordering::SeqCst) == 6);
     }
 
+    /// 측정 모드 연결은 이름을 준 드라이버를 쓴다. 없는 이름이면 연결하지 않는다.
+    #[gpui_kit::test]
+    fn probe_mode_uses_named_driver(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let form = || {
+            TargetForm::Network(NetworkDefaults {
+                port: 1,
+                user: "",
+                database: "",
+            })
+        };
+        for (id, expected) in [
+            (None, [2, 0]),
+            (Some("second"), [0, 2]),
+            (Some("x"), [0, 0]),
+        ] {
+            let fx = Fixture::new();
+            let drivers = [("first", "첫째"), ("second", "둘째")]
+                .map(|(id, name)| FakeDriver::with_form(id, name, form()));
+            let states = drivers.each_ref().map(|driver| Arc::clone(&driver.state));
+            let probes = Probes {
+                connect: crate::probe_connect::parse_probe_targets("u@h:1/d", "pw")
+                    .expect("대상을 읽어야 한다"),
+                driver: id.map(str::to_owned),
+                ..Probes::default()
+            };
+
+            let (_, view) = open_with_drivers(cx, &fx, probes, drivers.into());
+            wait_saved(cx, &view);
+
+            // 연결 하나는 에디터와 트리 둘로 맺는다.
+            let connects = || states.each_ref().map(|s| s.connects.load(Ordering::SeqCst));
+            settle(cx, |_| connects() == expected);
+        }
+    }
+
     /// 측정용: 관계 1만 개를 펼친 패널을 휠로 끝까지 내리며 그린 프레임의 시간. 헤드리스라 그리기(GPU)는
     /// 빠지고 레이아웃과 가상 목록 비용만 든다.
     /// `cargo test -p dadb-app --release -- --ignored ten_thousand_relations_frame_time --nocapture`
@@ -8218,8 +9831,8 @@ mod tests {
         let (handle, view, state, _fx) = connected(cx);
         wait_tree(cx, handle, &view);
 
-        // 연결, 편집, 삭제, 끊기, 새로고침
-        menu_item(cx, handle, ("conn-item", 0usize), 4);
+        // 연결, 편집, 복제, 삭제, 끊기, 새로고침
+        menu_item(cx, handle, ("conn-item", 0usize), 5);
         settle(cx, |_| calls(&state, "schemas") == 2);
 
         menu_item(cx, handle, ("conn-item", 0usize), 1);
@@ -8446,7 +10059,10 @@ mod tests {
         settle(cx, |_| calls(&state, "relations:public") == 1);
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
         assert_eq!(calls(&state, "relations:public"), 1);
@@ -8463,7 +10079,10 @@ mod tests {
         type_keys(cx, handle, "e");
 
         put_cursor(cx, &view, sql.len() + 1);
+        // 식 자리의 `x`는 함수 폴더를 찾으려고 같은 스키마를 원한다(#84). 이어 친 `.`(모르는 이름 뒤)은 아무 자리도
+        // 원하지 않아 앞 요청의 관심을 거둔다.
         type_keys(cx, handle, "x");
+        type_keys(cx, handle, ".");
 
         let_settle(cx);
         // 트리가 펼친 자리는 자동완성이 관심을 거둬도 계속 불러온다(취소되지 않고 불러오는 중이다). 늦게 끝나는
@@ -8883,6 +10502,9 @@ mod tests {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
             tunnels: Arc::clone(&fixture.tunnels) as Arc<dyn TunnelOpener>,
+            home: Some(fixture.home()),
+            dbeaver: DbeaverDir::Given(fixture.dbeaver()),
+            layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         cx.update(|cx| {

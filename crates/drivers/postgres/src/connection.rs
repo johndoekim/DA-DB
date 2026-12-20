@@ -6,25 +6,28 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SqlDialect, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
-    is_commit,
+    BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
+    CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
+    Transport, begins_implicitly, client_copy, is_commit,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{Client, RowStream};
+use tokio_postgres::{Client, Column, RowStream, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
+use crate::copy_out;
+use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
-use crate::error::query_error;
+use crate::error::{Farewell, query_error};
 use crate::ready::ReadyLog;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
-const PREALLOC_MAX_ROWS: usize = 10_000;
+pub(crate) const PREALLOC_MAX_ROWS: usize = 10_000;
 
 pub(crate) struct PgConnection {
     client: Client,
@@ -44,8 +47,14 @@ impl PgConnection {
         target: CancelTarget,
         ready: Arc<ReadyLog>,
         commit: CommitMode,
+        farewell: Arc<Farewell>,
     ) -> Self {
-        let cancel = Arc::new(PgCancelHandle::new(client.cancel_token(), tls, target));
+        let cancel = Arc::new(PgCancelHandle::new(
+            client.cancel_token(),
+            tls,
+            target,
+            farewell,
+        ));
         Self {
             client,
             cancel,
@@ -53,6 +62,24 @@ impl PgConnection {
             ready,
             commit,
         }
+    }
+
+    /// 새 문장을 보내기 전에 부른다(27-12). 끝까지 읽지 않고 놓은 결과가 있으면 그 남은 응답이 다 올 때까지
+    /// 기다린다. `tokio-postgres`는 놓은 결과의 남은 응답을 연결 작업이 버리고 새 요청은 곧바로 보낸다. 서버는 요청
+    /// 순서대로 답하므로 빈 단순 질의의 답이 오면 앞 결과는 끝났다. 놓은 결과가 없으면 왕복하지 않는다.
+    ///
+    /// 그사이 누른 취소는 이 문장의 것이다(세션이 문장을 시작하기 전에 표시를 지웠다). 그 취소는 앞 문장에 닿았으므로,
+    /// 표시가 있으면 이 문장은 보내지 않고 취소로 끝낸다.
+    async fn before_send(&self) -> Result<(), QueryError> {
+        if self.ready.take_abandoned() {
+            let result = self
+                .client
+                .batch_execute("")
+                .await
+                .map_err(|err| query_error(err, &self.cancel));
+            settled(result, &self.ready).await?;
+        }
+        self.cancel.refuse_if_requested()
     }
 
     /// 수동 커밋에서 이 문장 앞에 `BEGIN`을 보낼지(psql `AUTOCOMMIT off`와 같다). 트랜잭션 밖(`I`)이거나 상태를 알 수
@@ -68,11 +95,25 @@ impl PgConnection {
 /// 서버가 돌려준 에러(취소 포함)면, 돌려주기 전에 그 에러 응답 뒤의 `ReadyForQuery`를 기다린다
 /// ([`ReadyLog::settle`]). 서버는 에러 응답을 먼저 내보내므로 `tokio-postgres`가 에러를 돌려줄 때 상태가 아직 오지
 /// 않았을 수 있다. 연결이 끊긴 에러처럼 더 올 것이 없는 에러는 기다리지 않는다.
-async fn settled<T>(result: Result<T, QueryError>, ready: &ReadyLog) -> Result<T, QueryError> {
+pub(crate) async fn settled<T>(
+    result: Result<T, QueryError>,
+    ready: &ReadyLog,
+) -> Result<T, QueryError> {
     if let Err(QueryError::Server(_) | QueryError::Cancelled) = &result {
         ready.settle().await;
     }
     result
+}
+
+/// 결과를 읽다 에러가 났다. 서버가 끝낸 에러(서버 에러, 취소, 끊김)가 아니면(값 해석 실패 등) 서버는 남은 행을 아직
+/// 보내고 있으므로 놓은 결과로 적는다. 다음 문장이 그 끝을 기다린다(27-12, [`ReadyLog::abandon`]).
+pub(crate) fn note_read_error(err: &QueryError, ready: &ReadyLog) {
+    if !matches!(
+        err,
+        QueryError::Server(_) | QueryError::Cancelled | QueryError::ConnectionLost(_)
+    ) {
+        ready.abandon();
+    }
 }
 
 #[async_trait::async_trait]
@@ -101,12 +142,20 @@ impl Connection for PgConnection {
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
-        // STDIN·STDOUT COPY는 일반 실행 경로로 받을 수 없어, 보내면 연결이 COPY 상태에 묶인다.
-        if let Some(copy) = client_copy(sql, SqlDialect::Postgres) {
-            return Err(QueryError::ClientCopy(copy));
+        // STDIN COPY는 보낼 데이터가 없고 binary STDOUT은 글자로 보일 수 없다. 일반 실행 경로로 보내면 연결이 COPY
+        // 상태에 묶인다. 글자 STDOUT은 따로 받는다(#82).
+        let copy = client_copy(sql, SqlDialect::Postgres);
+        if let Some(
+            refused @ (ClientCopy::FromStdin
+            | ClientCopy::BinaryToStdout
+            | ClientCopy::OtherEncodingToStdout),
+        ) = copy
+        {
+            return Err(QueryError::ClientCopy(refused));
         }
+        self.before_send().await?;
         let cancel = &self.cancel;
-        let to_query_error = |err| query_error(err, cancel.was_requested());
+        let to_query_error = |err| query_error(err, cancel);
         if self.needs_begin(sql) {
             settled(
                 self.client
@@ -116,6 +165,9 @@ impl Connection for PgConnection {
                 &self.ready,
             )
             .await?;
+        }
+        if copy == Some(ClientCopy::ToStdout) {
+            return copy_out::execute(&self.client, &self.cancel, &self.ready, sql).await;
         }
 
         // prepare로 열 정보를 먼저 얻는다. 왕복 한 번으로 실행하는 방식(query_typed_raw)은 쓰지 않는다.
@@ -143,9 +195,10 @@ impl Connection for PgConnection {
         {
             let scale = money_scale(&self.client).await.map_err(|err| match err {
                 MoneyScaleError::Query(err) => to_query_error(err),
-                MoneyScaleError::OutOfRange(scale) => {
-                    unexpected(format!("money 소수 자리가 범위를 벗어났습니다: {scale}"))
-                }
+                MoneyScaleError::BadScale(scale) => unexpected(format!(
+                    "money 소수 자리가 범위를 벗어났습니다: {}",
+                    scale.as_deref().unwrap_or("(없음)")
+                )),
             });
             Some(settled(scale, &self.ready).await?)
         } else {
@@ -156,14 +209,8 @@ impl Connection for PgConnection {
             .iter()
             .map(|column| decoder_for(column.type_(), money_scale))
             .collect();
-        let columns: Arc<[ColumnInfo]> = statement
-            .columns()
-            .iter()
-            .zip(&decoders)
-            .map(|(column, decoder)| {
-                ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
-            })
-            .collect();
+        let columns = result_columns(statement.columns(), &decoders);
+        self.cancel.refuse_if_requested()?;
         let rows = settled(
             self.client
                 .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
@@ -227,10 +274,65 @@ impl Connection for PgConnection {
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(&self.client, &self.cancel).await
     }
+
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        catalog::objects(&self.client, &self.cancel, scope, group).await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(&self.client, &self.cancel, target).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        ddl::relation_details(&self.client, &self.cancel, schema, relation).await
+    }
+
+    async fn column_origins(
+        &mut self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Option<OriginName>>, QueryError> {
+        catalog::column_origins(&self.client, &self.cancel, columns).await
+    }
+}
+
+/// 결과 열 정보. 값 종류는 해석기가 정한다.
+fn result_columns(columns: &[Column], decoders: &[Decoder]) -> Arc<[ColumnInfo]> {
+    columns
+        .iter()
+        .zip(decoders)
+        .map(|(column, decoder)| {
+            ColumnInfo::new(column.name(), column.type_().name(), decoder.kind())
+                .with_origin(origin(column))
+        })
+        .collect()
+}
+
+/// 열이 테이블 열에서 왔으면 그 번호(#70). 서버는 식·집계 열에 테이블을 알려 주지 않는다.
+fn origin(column: &Column) -> Option<ColumnOrigin> {
+    Some(ColumnOrigin::Numbered {
+        relation: column.table_oid()?,
+        column: column.column_id()?,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamState {
+pub(crate) enum StreamState {
     Open,
     Finished,
 }
@@ -247,6 +349,15 @@ struct PgResultStream<'c> {
     _connection: PhantomData<&'c mut ()>,
 }
 
+/// 끝까지 읽기 전에 버려지면 연결에 알린다(27-12).
+impl Drop for PgResultStream<'_> {
+    fn drop(&mut self) {
+        if self.state == StreamState::Open {
+            self.ready.abandon();
+        }
+    }
+}
+
 impl PgResultStream<'_> {
     async fn collect(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
         let max_rows = limit.rows.max(1);
@@ -259,7 +370,7 @@ impl PgResultStream<'_> {
                 self.state = StreamState::Finished;
                 break;
             };
-            let row = row.map_err(|err| query_error(err, self.cancel.was_requested()))?;
+            let row = row.map_err(|err| query_error(err, &self.cancel))?;
             for (ix, decoder) in self.decoders.iter().enumerate() {
                 let raw: RawValue<'_> = row.try_get(ix).map_err(unexpected)?;
                 bytes = bytes.saturating_add(raw.0.map_or(0, <[u8]>::len));
@@ -301,7 +412,8 @@ impl ResultStream for PgResultStream<'_> {
             return Ok(None);
         }
         let result = self.collect(limit).await;
-        if result.is_err() {
+        if let Err(err) = &result {
+            note_read_error(err, &self.ready);
             self.state = StreamState::Finished;
         }
         settled(result, &self.ready).await
@@ -317,19 +429,27 @@ const MONEY_SCALE_SQL: &str = "SELECT scale(1::money::numeric)";
 
 enum MoneyScaleError {
     Query(tokio_postgres::Error),
-    OutOfRange(i32),
+    /// 서버가 돌려준 글이 0~255의 정수가 아니다.
+    BadScale(Option<String>),
 }
 
+/// 단순 질의 프로토콜로 물어 왕복이 한 번이다(확장 질의는 prepare와 실행으로 두 번, #75).
 async fn money_scale(client: &Client) -> Result<u8, MoneyScaleError> {
-    let row = client
-        .query_one(MONEY_SCALE_SQL, &[])
+    let messages = client
+        .simple_query(MONEY_SCALE_SQL)
         .await
         .map_err(MoneyScaleError::Query)?;
-    let scale: i32 = row.try_get(0).map_err(MoneyScaleError::Query)?;
-    u8::try_from(scale).map_err(|_| MoneyScaleError::OutOfRange(scale))
+    let shown = messages.iter().find_map(|message| match message {
+        // `get`은 칸이 없으면 패닉한다.
+        SimpleQueryMessage::Row(row) => row.try_get(0).ok().flatten(),
+        _ => None,
+    });
+    shown
+        .and_then(|shown| shown.parse::<u8>().ok())
+        .ok_or_else(|| MoneyScaleError::BadScale(shown.map(str::to_owned)))
 }
 
-fn unexpected(err: impl Into<BoxError>) -> QueryError {
+pub(crate) fn unexpected(err: impl Into<BoxError>) -> QueryError {
     QueryError::Unexpected(err.into())
 }
 

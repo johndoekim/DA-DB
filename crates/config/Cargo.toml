@@ -19,6 +19,9 @@ serde_json.workspace = true
 dirs.workspace = true
 thiserror.workspace = true
 keyring-core.workspace = true
+zeroize.workspace = true
+aes.workspace = true
+cbc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store.workspace = true

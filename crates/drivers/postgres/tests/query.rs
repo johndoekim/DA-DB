@@ -7,7 +7,10 @@ use common::{
     CHUNK, all_rows, backend_pid, command, connect, first_chunk, observer, start_postgres,
     wait_until,
 };
-use dadb_core::{ChunkLimit, ClientCopy, ColumnKind, Execution, QueryError, Value};
+use dadb_core::{
+    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, FixedOffset, QueryError,
+    SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, write_sql_literal,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn syntax_error_reports_sqlstate_and_position() {
@@ -136,8 +139,8 @@ async fn next_chunk_edge_cases() {
 async fn columns_report_name_type_and_kind() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
-    // 해석하지 않는 타입의 예로 macaddr를 쓴다(interval은 #21부터 해석한다).
-    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, '08:00:2b:01:02:03'::macaddr AS c";
+    // 해석하지 않는 타입의 예로 tsquery를 쓴다(interval은 #21부터, macaddr는 #75부터 해석한다).
+    let sql = "SELECT 1::int8 AS a, 'x'::text AS b, 'a & b'::tsquery AS c";
 
     {
         let Execution::Rows(stream) = conn.execute(sql).await.unwrap() else {
@@ -153,7 +156,7 @@ async fn columns_report_name_type_and_kind() {
             vec![
                 ("a".into(), "int8".into(), ColumnKind::Int),
                 ("b".into(), "text".into(), ColumnKind::Text),
-                ("c".into(), "macaddr".into(), ColumnKind::Other),
+                ("c".into(), "tsquery".into(), ColumnKind::Other),
             ]
         );
     }
@@ -163,7 +166,7 @@ async fn columns_report_name_type_and_kind() {
         vec![vec![
             Value::Int(1),
             Value::Text("x".into()),
-            Value::Other("(macaddr)".into()),
+            Value::Other("(tsquery)".into()),
         ]]
     );
 }
@@ -188,9 +191,40 @@ async fn connection_loss_is_reported() {
 
     let result = conn.execute("SELECT 1").await;
 
-    assert!(
-        matches!(result, Err(QueryError::ConnectionLost(_))),
-        "{result:?}"
+    let Err(err) = result else {
+        panic!("끊겨야 한다");
+    };
+    assert!(matches!(err, QueryError::ConnectionLost(_)), "{err:?}");
+    // 쉬는 동안 끊겼어도 서버가 보낸 까닭을 함께 안다(#75, 21-10).
+    assert_eq!(
+        err.lost_reason(),
+        Some("terminating connection due to administrator command")
+    );
+
+    // 실행 중에 끊겨도 같다.
+    let mut conn = connect(&config).await;
+    let pid = backend_pid(&mut *conn).await;
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        observer
+            .execute(
+                "SELECT pg_terminate_backend($1)",
+                &[&i32::try_from(pid).unwrap()],
+            )
+            .await
+            .unwrap();
+    });
+    // 열 정의는 바로 오므로 끊김은 첫 묶음을 받을 때 온다.
+    let result = first_chunk(&mut *conn, "SELECT pg_sleep(10)").await;
+    killer.await.unwrap();
+
+    let Err(err) = result else {
+        panic!("끊겨야 한다");
+    };
+    assert!(matches!(err, QueryError::ConnectionLost(_)), "{err:?}");
+    assert_eq!(
+        err.lost_reason(),
+        Some("terminating connection due to administrator command")
     );
 }
 
@@ -243,8 +277,8 @@ async fn parameters_are_refused_before_running() {
     );
 }
 
-/// 결과를 받는 도중 값을 해석하지 못하면 어느 열인지 알린다. PostgreSQL `timestamp`의 상한(294276년)은
-/// 1970년 기준 마이크로초(`i64`, 약 294247년까지)로 담지 못한다.
+/// 결과를 받는 도중 값을 해석하지 못하면 어느 열인지 알린다. 익명 `record`를 33겹 겹친 값은 깊이 한도(32)를
+/// 넘는다(#75). 전에는 `timestamp` 상한(294276년)을 썼지만 이제 글로 보인다.
 ///
 /// UTF-8이 아닌 문자열로는 재현할 수 없다. `client_encoding`이 UTF8이면 서버가 보내기 전에 검사해
 /// 22021 에러를 낸다(`SQL_ASCII` DB도 같다).
@@ -253,9 +287,10 @@ async fn undecodable_value_names_the_column() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
 
+    let deep = format!("{}1{}", "ROW(".repeat(33), ")".repeat(33));
     let result = first_chunk(
         &mut *conn,
-        "SELECT 'ok'::text AS fine, '294276-12-31 23:59:59'::timestamp AS bad",
+        &format!("SELECT 'ok'::text AS fine, {deep} AS bad"),
     )
     .await;
 
@@ -263,7 +298,7 @@ async fn undecodable_value_names_the_column() {
         panic!("값 해석 실패여야 한다: {result:?}");
     };
     assert_eq!(&*column, "bad");
-    assert_eq!(source.to_string(), "timestamp 값이 범위를 벗어났습니다");
+    assert_eq!(source.to_string(), "값이 너무 깊이 겹쳐 있습니다");
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]],
@@ -338,11 +373,7 @@ async fn client_copy_is_refused_and_connection_survives() {
         matches!(from, Some(QueryError::ClientCopy(ClientCopy::FromStdin))),
         "{from:?}"
     );
-    let to = conn.execute("COPY (SELECT 1) TO STDOUT").await.err();
-    assert!(
-        matches!(to, Some(QueryError::ClientCopy(ClientCopy::ToStdout))),
-        "{to:?}"
-    );
+    // `TO STDOUT`은 결과로 받는다(tests/copy_out.rs).
 
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
@@ -362,4 +393,145 @@ async fn server_file_copy_runs_as_command() {
     .await;
 
     assert_eq!(rows, Some(2));
+}
+
+/// `base`의 결과 열로 서버 정렬 글(#82)을 만들어 실행한 행.
+async fn server_sorted(
+    conn: &mut dyn Connection,
+    base: &str,
+    col: usize,
+    direction: SortDirection,
+) -> Vec<Vec<Value>> {
+    let columns = match conn
+        .execute(base)
+        .await
+        .expect("원래 문장이 실행되어야 한다")
+    {
+        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
+        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    };
+    let sql = server_sort_sql(base, SqlDialect::Postgres, &columns, col, direction)
+        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
+    all_rows(conn, &sql).await
+}
+
+/// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `TABLE`, `WITH`)를 서버가 받아 정렬한다(#82).
+#[tokio::test(flavor = "multi_thread")]
+async fn server_sort_sql_runs_on_postgres() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    command(&mut *conn, "CREATE TABLE sort_t (id int, name text)").await;
+    command(
+        &mut *conn,
+        "INSERT INTO sort_t VALUES (1, 'b'), (3, 'a'), (2, NULL)",
+    )
+    .await;
+
+    let first = |rows: &[Vec<Value>]| rows.first().and_then(|row| row.first()).cloned();
+    // 가운데 줄 주석이 감싼 `)`를 삼키지 않는다.
+    let rows = server_sorted(
+        &mut *conn,
+        "SELECT g::int4 AS id -- 가운데 주석\nFROM generate_series(1, 5) AS g",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(first(&rows), Some(Value::Int(5)));
+    assert_eq!(rows.len(), 5);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "VALUES (1::int4, 'b'), (3, 'a'), (2, 'c')",
+        1,
+        SortDirection::Ascending,
+    )
+    .await;
+    assert_eq!(rows[0], [Value::Int(3), Value::Text("a".into())]);
+
+    // NULL 순서는 DB 기본값이다(PostgreSQL 오름차순은 맨 뒤).
+    let rows = server_sorted(&mut *conn, "TABLE sort_t", 1, SortDirection::Ascending).await;
+    assert_eq!(rows[2], [Value::Int(2), Value::Null]);
+
+    let rows = server_sorted(
+        &mut *conn,
+        "WITH x AS (SELECT id FROM sort_t) SELECT id FROM x",
+        0,
+        SortDirection::Descending,
+    )
+    .await;
+    assert_eq!(first(&rows), Some(Value::Int(3)));
+}
+
+/// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.
+/// 시간대 있는 시각은 한국 시간(+09)으로 쓴다.
+async fn insert_statements(conn: &mut dyn Connection, select: &str, table: &str) -> Vec<String> {
+    let Execution::Rows(mut stream) = conn.execute(select).await.expect("실행되어야 한다")
+    else {
+        panic!("열이 있는 결과여야 한다: {select}");
+    };
+    let prefix = insert_prefix(
+        table,
+        stream.columns().iter().map(|column| &*column.name),
+        SqlDialect::Postgres,
+    );
+    let zone = FixedOffset::from_seconds(9 * 3600);
+    let mut statements = Vec::new();
+    while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("받아야 한다") {
+        for row in (0..chunk.row_count()).filter_map(|row| chunk.row(row)) {
+            let mut sql = prefix.clone();
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                write_sql_literal(&mut sql, value, SqlDialect::Postgres, &zone);
+            }
+            sql.push(')');
+            statements.push(sql);
+        }
+    }
+    statements
+}
+
+/// SQL INSERT로 내보낸 글을 다시 실행하면 같은 값이 들어간다(#83). 배열, 범위, JSON 같은 값은 글자 리터럴을
+/// 서버가 열 타입으로 바꾼다.
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_export_round_trips() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let table = "(id int PRIMARY KEY, t text, b bytea, f float8, r float4, n numeric, flag bool,
+        d date, ts timestamp, tz timestamptz, tm time, tmz timetz, iv interval, u uuid, j jsonb,
+        js json, ia int[], ta text[], rg int4range, ip inet, \"select\" text, c char(3),
+        big bigint, small smallint)";
+    command(&mut *conn, &format!("CREATE TABLE src {table}")).await;
+    command(&mut *conn, &format!("CREATE TABLE dst {table}")).await;
+    command(
+        &mut *conn,
+        r#"INSERT INTO src VALUES
+          (1, E'it''s \\ back\nslash 한글', '\x00ff', 1.5, 0.1, 12345678901234567890.0123456789,
+           true, '2026-12-03', '2026-12-03 10:20:30.123456', '2026-12-03 10:20:30.5+09',
+           '23:59:59.999999', '10:20:30+05:30', '1 year 2 mons 3 days 04:05:06.5',
+           'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": [1, "x\"y"]}', '{"b":  2}',
+           '{1,NULL,3}', '{"a\"b","c,d",NULL,"NULL",""}', '[1,5)', '192.168.0.1/24',
+           'x', 'ab', 9223372036854775807, -32768),
+          (2, '', '', 'Infinity', 'NaN', 'NaN', false, '0044-03-15 BC', 'infinity',
+           '-infinity', '00:00', '00:00+00', '-1 days +02:00', NULL, '[]', 'null', '{}', '{}',
+           'empty', '::1', '', '', -9223372036854775808, 0),
+          (3, NULL, NULL, '-Infinity', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+    )
+    .await;
+
+    let statements = insert_statements(&mut *conn, "SELECT * FROM src", "dst").await;
+    assert_eq!(statements.len(), 3);
+    for sql in &statements {
+        assert_eq!(command(&mut *conn, sql).await, Some(1), "{sql}");
+    }
+
+    // NaN은 자신과 같지 않아 디버그 글로 견준다.
+    let src = all_rows(&mut *conn, "SELECT * FROM src ORDER BY id").await;
+    let dst = all_rows(&mut *conn, "SELECT * FROM dst ORDER BY id").await;
+    for (src, dst) in src.iter().zip(&dst) {
+        assert_eq!(format!("{dst:?}"), format!("{src:?}"));
+    }
+    assert_eq!(dst.len(), src.len());
 }

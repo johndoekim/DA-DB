@@ -26,7 +26,8 @@ use super::{
 const NO_PASSPHRASE_HINT: &str = "암호 없는 키면 비운다";
 const TARGET_HELP: &str = "\"연결\" 탭의 호스트와 포트는 SSH 서버에서 본 DB 주소다";
 
-/// SSH 탭의 입력란. 터널을 껐다 켜거나 인증 방식을 바꿔도 친 값은 남는다.
+/// SSH 탭의 입력란. 터널을 껐다 켜거나 인증 방식을 바꿔도 친 값은 남는다. SSH 비밀번호와 키 암호는 칸이
+/// 따로라(#72) 방식을 오가도 한쪽 값이 다른 쪽으로 저장되지 않는다.
 pub struct SshForm {
     enabled: bool,
     host: Entity<InputState>,
@@ -35,9 +36,12 @@ pub struct SshForm {
     auth: SshAuthKind,
     auth_select: Entity<NameSelect>,
     key_file: Entity<InputState>,
-    /// SSH 비밀번호나 키 암호.
-    secret: Entity<InputState>,
-    save_secret: bool,
+    /// SSH 비밀번호. 비밀번호 방식에서만 보이고 저장한다.
+    password: Entity<InputState>,
+    /// 키 암호. 키 방식에서만 보이고 저장한다.
+    passphrase: Entity<InputState>,
+    /// 지금 방식의 비밀값을 둘 곳. 키체인을 쓸 수 없으면 늘 묻기다.
+    storage: PasswordStorage,
     keychain_supported: bool,
     /// 편집이면 키체인에 이미 있는 비밀값의 종류. 같은 방식이면 비워 두어도 남는다.
     kept: Option<SecretKind>,
@@ -73,8 +77,13 @@ impl SshForm {
             auth,
             auth_select,
             key_file: input(&key_file, false, None, window, cx),
-            secret: input("", true, None, window, cx),
-            save_secret: keychain_supported && storage != Some(PasswordStorage::Ask),
+            password: input("", true, None, window, cx),
+            passphrase: input("", true, None, window, cx),
+            storage: if keychain_supported && storage != Some(PasswordStorage::Ask) {
+                PasswordStorage::Keychain
+            } else {
+                PasswordStorage::Ask
+            },
             keychain_supported,
             kept,
             _auth_events: auth_events,
@@ -93,24 +102,25 @@ impl SshForm {
             user: value(&self.user),
             auth: self.auth,
             key_file: value(&self.key_file),
-            secret: if self.save_secret {
-                PasswordStorage::Keychain
-            } else {
-                PasswordStorage::Ask
-            },
+            secret: self.storage,
         }
     }
 
-    /// 친 SSH 비밀번호나 키 암호.
-    pub fn typed_secret(&self, cx: &App) -> SharedString {
-        self.secret.read(cx).value()
+    /// 친 SSH 비밀번호.
+    pub fn typed_password(&self, cx: &App) -> SharedString {
+        self.password.read(cx).value()
     }
 
-    /// 지금 방식이 쓰는 비밀값의 종류.
-    fn secret_kind(&self) -> SecretKind {
+    /// 친 키 암호.
+    pub fn typed_passphrase(&self, cx: &App) -> SharedString {
+        self.passphrase.read(cx).value()
+    }
+
+    /// 지금 방식의 비밀값 칸.
+    fn secret_input(&self) -> &Entity<InputState> {
         match self.auth {
-            SshAuthKind::Password => SecretKind::SshPassword,
-            SshAuthKind::Key => SecretKind::SshPassphrase,
+            SshAuthKind::Password => &self.password,
+            SshAuthKind::Key => &self.passphrase,
         }
     }
 
@@ -121,7 +131,11 @@ impl SshForm {
     }
 
     fn set_save_secret(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_secret = on && self.keychain_supported;
+        self.storage = if on && self.keychain_supported {
+            PasswordStorage::Keychain
+        } else {
+            PasswordStorage::Ask
+        };
         self.apply_states(window, cx);
         cx.notify();
     }
@@ -138,18 +152,32 @@ impl SshForm {
         for state in [&self.host, &self.port, &self.user, &self.key_file] {
             state.update(cx, |state, cx| state.set_disabled(off, cx));
         }
-        let hint = if self.kept == Some(self.secret_kind()) {
-            KEEP_PASSWORD_HINT
-        } else if self.auth == SshAuthKind::Key {
-            NO_PASSPHRASE_HINT
-        } else {
-            ""
-        };
-        let secret_off = off || !self.save_secret;
-        self.secret.update(cx, |state, cx| {
-            state.set_disabled(secret_off, cx);
-            state.set_placeholder(hint, window, cx);
-        });
+        let secret_off = off || self.storage == PasswordStorage::Ask;
+        let keep = |kind| self.kept == Some(kind);
+        let hints = [
+            (
+                &self.password,
+                if keep(SecretKind::SshPassword) {
+                    KEEP_PASSWORD_HINT
+                } else {
+                    ""
+                },
+            ),
+            (
+                &self.passphrase,
+                if keep(SecretKind::SshPassphrase) {
+                    KEEP_PASSWORD_HINT
+                } else {
+                    NO_PASSPHRASE_HINT
+                },
+            ),
+        ];
+        for (state, hint) in hints {
+            state.update(cx, |state, cx| {
+                state.set_disabled(secret_off, cx);
+                state.set_placeholder(hint, window, cx);
+            });
+        }
     }
 
     #[cfg(test)]
@@ -160,9 +188,10 @@ impl SshForm {
         self.apply_auth(kind, window, cx);
     }
 
+    /// 지금 방식의 비밀값 칸의 안내.
     #[cfg(test)]
     pub fn secret_placeholder(&self, cx: &App) -> String {
-        let state = self.secret.read(cx);
+        let state = self.secret_input().read(cx);
         state.presentation().placeholder().to_string()
     }
 
@@ -175,7 +204,8 @@ impl SshForm {
             FormField::SshPort => Some(&self.port),
             FormField::SshUser => Some(&self.user),
             FormField::SshKeyFile => Some(&self.key_file),
-            FormField::SshSecret => Some(&self.secret),
+            FormField::SshPassword => Some(&self.password),
+            FormField::SshPassphrase => Some(&self.passphrase),
             _ => None,
         }
     }
@@ -202,16 +232,24 @@ impl SshForm {
             )
     }
 
-    /// 비밀번호나 키 암호 칸과 키체인에 저장할지.
+    /// 지금 방식의 비밀번호나 키 암호 칸과 키체인에 저장할지.
     fn render_secret(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let (label, save_label) = match self.auth {
-            SshAuthKind::Password => ("비밀번호", "비밀번호를 키체인에 저장"),
-            SshAuthKind::Key => ("키 암호", "키 암호를 키체인에 저장"),
+        let (label, id, save_label) = match self.auth {
+            SshAuthKind::Password => (
+                "SSH 비밀번호",
+                "conn-form-ssh-password",
+                "비밀번호를 키체인에 저장",
+            ),
+            SshAuthKind::Key => (
+                "키 암호",
+                "conn-form-ssh-passphrase",
+                "키 암호를 키체인에 저장",
+            ),
         };
         let save = Checkbox::new("conn-form-ssh-save-secret")
             .label(save_label)
-            .checked(self.save_secret)
+            .checked(self.storage == PasswordStorage::Keychain)
             .disabled(!self.enabled || !self.keychain_supported)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_save_secret(*checked, window, cx);
@@ -220,9 +258,9 @@ impl SshForm {
             .gap_2()
             .child(field(
                 label,
-                "conn-form-ssh-secret",
-                &self.secret,
-                !self.enabled || !self.save_secret,
+                id,
+                self.secret_input(),
+                !self.enabled || self.storage == PasswordStorage::Ask,
             ))
             .child(
                 h_flex()

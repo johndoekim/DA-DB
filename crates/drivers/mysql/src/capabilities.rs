@@ -4,6 +4,10 @@
 //! 꺼져 있으면 서버는 `;`로 이은 둘째 문장을 문법 오류로 거절하므로, 화면의 실행 전 확인을 거치지 않은 문장이
 //! 실행되지 않는다. 뒤의 것이 꺼져 있으면 서버는 `LOAD DATA LOCAL INFILE`을 거절한다. 프로시저(`CALL`)의 결과를
 //! 받으려고 `CLIENT_MULTI_RESULTS`는 켠다.
+//!
+//! `CLIENT_FOUND_ROWS`를 켠다(#71). 서버는 `UPDATE`의 영향받은 행을 바뀐 행이 아니라 맞은 행으로 센다. 셀 편집 저장은
+//! 문장마다 영향받은 행이 1인지 보는데, 같은 값으로 고친 행도 1이어야 키가 가리킨 행이 있었다고 알 수 있다. 다른 DB와
+//! 같은 뜻이 된다. `INSERT … ON DUPLICATE KEY UPDATE`가 바꾼 것 없이 끝나면 0 대신 1이다.
 
 use mysql_common::constants::CapabilityFlags;
 
@@ -25,7 +29,8 @@ pub(crate) fn client_capabilities(
         | CapabilityFlags::CLIENT_TRANSACTIONS
         | CapabilityFlags::CLIENT_MULTI_RESULTS
         | CapabilityFlags::CLIENT_DEPRECATE_EOF
-        | CapabilityFlags::CLIENT_CONNECT_ATTRS;
+        | CapabilityFlags::CLIENT_CONNECT_ATTRS
+        | CapabilityFlags::CLIENT_FOUND_ROWS;
     if tls {
         wanted |= CapabilityFlags::CLIENT_SSL;
     }
@@ -49,6 +54,12 @@ mod tests {
         assert!(!caps.contains(F::CLIENT_LOCAL_FILES));
         assert!(caps.contains(F::CLIENT_MULTI_RESULTS));
         assert!(caps.contains(F::CLIENT_PROTOCOL_41));
+    }
+
+    /// 영향받은 행은 맞은 행 수다(#71 셀 편집 저장).
+    #[test]
+    fn found_rows_is_requested() {
+        assert!(client_capabilities(F::all(), false, false).contains(F::CLIENT_FOUND_ROWS));
     }
 
     #[test]

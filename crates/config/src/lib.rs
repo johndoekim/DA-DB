@@ -1,22 +1,39 @@
 //! DA-DB의 설정 파일과 비밀값.
 //!
 //! 저장된 연결 목록(`connections.toml`)을 읽고 쓰고, 연결 입력값을 검증한다. 비밀번호는 이 파일에
-//! 두지 않는다. SSH 호스트 키는 같은 폴더의 `known_hosts`에 둔다. 화면(`dadb-app`)은 파일과 키체인을 이 크레이트를 통해서만 다룬다.
+//! 두지 않는다. SSH 호스트 키는 같은 폴더의 `known_hosts`에, 앱 설정은 `settings.toml`에, 화면 배치는 `layout.toml`에 둔다. 화면(`dadb-app`)은 파일과
+//! 키체인을 이 크레이트를 통해서만 다룬다.
 
 #![warn(missing_docs)]
 
+mod dbeaver;
 mod file;
+mod folder;
 mod history;
 mod keychain;
 mod known_hosts;
+mod layout;
+mod path;
 mod profile;
 mod recent;
+mod settings;
 mod ssh;
 mod workspace;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use dbeaver::write_dbeaver_fixture;
+pub use dbeaver::{
+    DATA_SOURCES_FILE, DbeaverError, DbeaverWorkspace, ImportItem, ImportOutcome, ImportPlan,
+    ItemState, apply_import, dbeaver_data_dir, dbeaver_driver_ids, default_dbeaver_dir,
+    find_dbeaver_dir, plan_import, read_dbeaver,
+};
 pub use file::{
-    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, default_config_dir, load_connections,
-    parse_connections, render_connections, save_connections,
+    CONNECTIONS_FILE, FORMAT_VERSION, LoadError, SaveError, StoredConnections, default_config_dir,
+    load_connections, parse_connections, render_connections, save_connections,
+};
+pub use folder::{
+    ConnectionFolder, ConnectionList, FolderContents, FolderError, FolderId, FolderItem,
+    MoveTarget, TargetState,
 };
 pub use history::{
     HISTORY_DIR, HISTORY_FILE, HISTORY_SETTINGS_FILE, HISTORY_VERSION, HistoryEntry, HistoryLog,
@@ -30,14 +47,25 @@ pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
 pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
 };
+pub use layout::{
+    LAYOUT_FILE, LAYOUT_VERSION, LoadedLayout, PanelFold, PanelLayout, UiLayout, read_layout,
+    write_layout,
+};
+pub use path::{
+    PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
+};
 pub use profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
-    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedSecrets, build_profile,
-    connection_label, secret_change, secret_changes,
+    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedPassword, TypedSecrets,
+    build_profile, connection_label, secret_change, secret_changes,
 };
 pub use recent::{
     LoadedRecent, MAX_RECENT_FILES, RECENT_FILE, RECENT_VERSION, RecentFiles, read_recent_files,
     same_path, write_recent_files,
+};
+pub use settings::{
+    CompletionSettings, LoadedSettings, SETTINGS_FILE, SETTINGS_VERSION, Settings, SettingsProblem,
+    read_settings, write_settings,
 };
 pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
 pub use workspace::{

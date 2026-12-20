@@ -60,6 +60,8 @@ const SAME_AS_TEXT: &[&str] = &[
     "'1969-12-31 23:59:59.5'::timestamp",
     "'0044-03-15 12:00:00 BC'::timestamp",
     "'infinity'::timestamp",
+    "'294276-12-31 23:59:59.999999'::timestamp",
+    "'294247-01-10 04:00:54.775808'::timestamp",
     "'2026-11-21 02:02:53.123456+00'::timestamptz",
     "'1990-07-01 00:00:00+00'::timestamptz",
     "'2026-11-21 23:59:59.5-05'::timestamptz",
@@ -103,6 +105,30 @@ const SAME_AS_TEXT: &[&str] = &[
     "'12:00+09'::timetz",
     "'23:59:59.5-03:30'::timetz",
     "'00:00:00+00'::timetz",
+    // 글로 보이는 타입(#75)
+    "'08:00:2b:01:02:03'::macaddr",
+    "'08:00:2b:ff:fe:01:02:03'::macaddr8",
+    "B'101'",
+    "B'1111111101'::varbit",
+    "''::varbit",
+    "'16/B374D848'::pg_lsn",
+    "'0/0'::pg_lsn",
+    "point(1, 2.5)",
+    "point(1e20, -0.5)",
+    "'{1,-1,0}'::line",
+    "'[(0,0),(1,1)]'::lseg",
+    "box(point(0, 0), point(1, 1))",
+    "'[(0,0),(1,1)]'::path",
+    "'((0,0),(1,1),(2,0))'::path",
+    "'((0,0),(1,0),(1,1))'::polygon",
+    "'<(0,0),2>'::circle",
+    "to_tsvector('simple', 'Hello world hello')",
+    "setweight(to_tsvector('simple', 'a b'), 'A')",
+    r"$$'it''s':3B,4C 'c\\d' 한글$$::tsvector",
+    "''::tsvector",
+    "ARRAY['08:00:2b:01:02:03'::macaddr, NULL]",
+    "ARRAY[point(1, 2), point(0.5, -3)]",
+    "ROW(point(1, 2), B'01', '1/2'::pg_lsn)",
 ];
 
 /// 우리 표시가 PostgreSQL 출력 함수(psql이 보이는 것, `format('%s', …)`)와 같아야 하는 식. `inet`의
@@ -280,6 +306,28 @@ async fn money_uses_server_scale() {
     }
 }
 
+/// 1970년 기준 `i64` 마이크로초에 담기지 않는 `timestamptz`는 UTC 글로 보인다(#75). 결과는 실패하지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamptz_beyond_i64_epoch_shows_utc_text() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+
+    let rows = all_rows(
+        &mut *conn,
+        "SELECT '294276-12-31 23:59:59.999999+00'::timestamptz, '2026-11-21 00:00:00+00'::timestamptz",
+    )
+    .await;
+
+    let [row] = rows.as_slice() else {
+        panic!("행이 하나여야 한다: {rows:?}");
+    };
+    assert_eq!(
+        row[0],
+        Value::Other("294276-12-31 23:59:59.999999+00".into())
+    );
+    assert!(matches!(row[1], Value::TimestampTz(_)));
+}
+
 /// 익명 `record`에 사용자 정의 타입이나 money 필드가 있으면 셀을 타입 이름으로 둔다. 해석하지 못하는 원소의
 /// 배열도 타입 이름이다. 결과는 실패하지 않는다.
 #[tokio::test(flavor = "multi_thread")]
@@ -290,7 +338,7 @@ async fn record_with_unknown_field_shows_type_name() {
 
     let rows = all_rows(
         &mut *conn,
-        "SELECT ROW(1, 'happy'::mood), ROW(1::money), ARRAY['08:00:2b:01:02:03'::macaddr]",
+        "SELECT ROW(1, 'happy'::mood), ROW(1::money), ARRAY['a & b'::tsquery]",
     )
     .await;
 
@@ -299,7 +347,7 @@ async fn record_with_unknown_field_shows_type_name() {
         vec![vec![
             Value::Other("(record)".into()),
             Value::Other("(record)".into()),
-            Value::Other("(_macaddr)".into()),
+            Value::Other("(_tsquery)".into()),
         ]]
     );
 }

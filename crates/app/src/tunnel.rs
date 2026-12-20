@@ -111,6 +111,13 @@ pub fn ssh_failure_text(failure: &SshFailure) -> String {
             "가로채기일 수 있다. 서버를 다시 설치했는지 관리자에게 확인하고, 맞으면",
             file.display()
         ),
+        SshFailure::RevokedHostKey(key) => format!(
+            "SSH 서버({}:{})의 호스트 키가 known_hosts에서 철회(@revoked)된 키라 연결하지 않았다(지문 {}). {}",
+            key.host,
+            key.port,
+            key.fingerprint,
+            "가로채기일 수 있다. 서버 관리자에게 지금 호스트 키를 확인한다"
+        ),
         SshFailure::AuthRejected { accepted } if accepted.is_empty() => {
             "SSH 서버가 인증을 거절했다. SSH 사용자와 비밀번호(키)를 확인한다".to_owned()
         }
@@ -164,7 +171,7 @@ mod tests {
             path: "id_ed25519".into(),
             problem,
         };
-        let cases: [(SshFailure, &[&str]); 14] = [
+        let cases: [(SshFailure, &[&str]); 15] = [
             (
                 SshFailure::Unreachable("refused".into()),
                 &["refused", "SSH 호스트와 포트"],
@@ -180,6 +187,15 @@ mod tests {
                     line: 3,
                 },
                 &["관리자", "app/known_hosts의 3번째 줄", "SHA256:8F9V"],
+            ),
+            (
+                SshFailure::RevokedHostKey(Box::new(fake_host_key())),
+                &[
+                    "bastion.example.com:2222",
+                    "철회(@revoked)",
+                    "SHA256:8F9V",
+                    "관리자",
+                ],
             ),
             (
                 SshFailure::AuthRejected {

@@ -2,7 +2,7 @@
 //!
 //! 문장은 `COM_QUERY`(텍스트 프로토콜)로 보낸다. 행은 `next_chunk`가 당길 때만 소켓에서 읽는다. 다 받지 않고
 //! 버린 결과는 다음 명령 전에 받아서 버린다(PostgreSQL 드라이버와 같은 뜻). 프로시저가 결과 집합을 여럿 내면
-//! 열 있는 첫 결과를 돌려주고, 나머지는 첫 결과가 끝날 때 받아서 버린다. 그 뒤 결과의 에러는 알린다.
+//! 차례로 준다(`next_result`). 뒤 결과의 에러도 거기서 알린다.
 //!
 //! **어디서 버려도 어긋나지 않는다.** 세션은 다른 명령을 기다리며 `next_chunk`를 버린다. 패킷 읽기는 멈춘
 //! 자리에서 잇고(`packet.rs`), 서버가 아직 보낼 것([`Leftover`])은 패킷 하나를 읽을 때마다 바꾼다. 그래서
@@ -11,19 +11,23 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
-    TransactionStatus, TransactionWatch, Transport, Value,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
+    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    ServerError, TransactionStatus, TransactionWatch, Transport, Value,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
 use crate::cancel::MySqlCancelHandle;
-use crate::catalog;
+use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
-use crate::command::{CommandOk, Reply, classify, query_payload, run_command, terminator};
+use crate::command::{
+    CommandOk, Reply, classify, query_payload, run_command, send_quit, terminator,
+};
+use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
-use crate::handshake::Established;
+use crate::handshake::{Established, Flavor};
 use crate::packet::Packets;
 use crate::stream::Stream;
 
@@ -56,17 +60,12 @@ enum Leftover {
     Broken,
 }
 
-/// 남은 결과의 서버 에러를 어떻게 하는가.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Errors {
-    /// 버린 결과(사용자가 다 받지 않음): 에러는 그 결과를 끝낼 뿐이라 돌려주지 않는다.
-    Swallow,
-    /// 실행한 문장의 뒤 결과(`CALL`): 에러를 돌려준다.
-    Report,
-}
-
 pub(crate) struct MySqlConnection {
     packets: Packets<Stream>,
+    /// 서버 종류. 묶음 표(MariaDB에만 시퀀스)와 조회 모양(식 인덱스 열)이 다르다.
+    flavor: Flavor,
+    /// 서버가 인덱스의 식(`STATISTICS.EXPRESSION`)을 알려 주는지.
+    index_expressions: IndexExpressions,
     capabilities: CapabilityFlags,
     transport: Transport,
     cancel: Arc<MySqlCancelHandle>,
@@ -90,6 +89,8 @@ impl MySqlConnection {
     pub(crate) fn new(established: Established, cancel: Arc<MySqlCancelHandle>) -> Self {
         Self {
             packets: established.packets,
+            flavor: established.flavor,
+            index_expressions: IndexExpressions::of(established.flavor, established.version),
             capabilities: established.capabilities,
             transport: established.transport,
             cancel,
@@ -126,7 +127,7 @@ impl MySqlConnection {
 
     /// 결과 없는 문장(연결 설정 등).
     pub(crate) async fn command(&mut self, sql: &str) -> Result<CommandOk, QueryError> {
-        self.discard(Errors::Swallow).await?;
+        self.discard().await?;
         // 끝까지 읽기 전에 버려지면 어디까지 읽었는지 모른다.
         self.leftover = Leftover::Broken;
         let result = run_command(&mut self.packets, self.capabilities, sql).await;
@@ -166,8 +167,9 @@ impl MySqlConnection {
         )
     }
 
-    /// 남은 것을 받아서 버린다. 소켓 에러는 돌려준다(연결이 끊겼다). 서버 에러는 `errors`대로 한다.
-    async fn discard(&mut self, errors: Errors) -> Result<(), QueryError> {
+    /// 남은 것을 받아서 버린다. 소켓 에러는 돌려준다(연결이 끊겼다). 서버 에러는 사용자가 다 받지 않은 결과를 끝낼
+    /// 뿐이라 돌려주지 않는다.
+    async fn discard(&mut self) -> Result<(), QueryError> {
         let caps = self.capabilities;
         loop {
             match self.leftover {
@@ -177,13 +179,7 @@ impl MySqlConnection {
                     let payload = self.packets.read().await.map_err(lost)?;
                     match classify(payload, caps) {
                         Ok(Reply::Ok { status, .. }) => self.result_ended(status),
-                        Ok(Reply::Err) => {
-                            let err = server_error(payload, caps);
-                            self.leftover = Leftover::Nothing;
-                            if errors == Errors::Report {
-                                return Err(failure(err, &self.cancel));
-                            }
-                        }
+                        Ok(Reply::Err) => self.leftover = Leftover::Nothing,
                         Ok(Reply::LocalInfile) => {
                             // 파일은 읽지 않고 빈 패킷으로 답한다. 그 답에 대한 서버의 답이 남는다.
                             self.packets.write(&[]).await.map_err(lost)?;
@@ -215,11 +211,7 @@ impl MySqlConnection {
                 Leftover::Rows => {
                     let payload = self.packets.read().await.map_err(lost)?;
                     if payload.first() == Some(&0xFF) {
-                        let err = server_error(payload, caps);
                         self.leftover = Leftover::Nothing;
-                        if errors == Errors::Report {
-                            return Err(failure(err, &self.cancel));
-                        }
                     } else {
                         match terminator(payload, caps) {
                             Ok(Some(status)) => self.result_ended(status),
@@ -235,23 +227,98 @@ impl MySqlConnection {
         }
     }
 
-    /// 열 정의 패킷과(옛 프로토콜이면) 뒤의 EOF를 읽는다. 하나 읽을 때마다 남은 수를 줄인다.
-    async fn read_column_defs(&mut self, count: usize) -> Result<Box<[ColumnDef]>, QueryError> {
-        let total = count + self.eof_packets();
-        self.leftover = Leftover::ColumnDefs { remaining: total };
-        let mut defs = Vec::with_capacity(count.min(PREALLOC_MAX_COLUMNS));
-        for read in 1..=total {
+    /// 보낸 문장의 첫 답이나, 결과 하나가 끝난 뒤의 다음 답을 읽는다. 열 있는 결과면 열 정의까지 읽고, 문장이 끝났으면
+    /// [`Answer::Done`]이다. 프로시저(`CALL`)는 결과 사이와 끝에 OK를 보내므로 "뒤에 더 있음"이 달린 OK는 지나간다.
+    ///
+    /// 어느 `await`에서 버려도 된다. 읽다 만 열 정의는 `opening`에 남아 다시 부르면 이어 읽는다.
+    async fn next_answer(&mut self, opening: &mut Option<Opening>) -> Result<Answer, QueryError> {
+        let caps = self.capabilities;
+        loop {
+            if let Some(reading) = opening {
+                self.read_column_defs(reading).await?;
+                self.leftover = Leftover::Rows;
+                let defs = std::mem::take(&mut reading.defs);
+                *opening = None;
+                return Ok(Answer::Rows(defs.into()));
+            }
             let payload = self.packets.read().await.map_err(lost)?;
-            let def = (read <= count).then(|| column_def(payload));
-            self.leftover = Leftover::ColumnDefs {
-                remaining: total - read,
-            };
-            if let Some(def) = def {
-                defs.push(def.map_err(unexpected)?);
+            match classify(payload, caps) {
+                Ok(Reply::Ok {
+                    affected_rows,
+                    status,
+                }) => {
+                    self.result_ended(status);
+                    if self.leftover == Leftover::Nothing {
+                        return Ok(Answer::Done { affected_rows });
+                    }
+                }
+                Ok(Reply::Err) => {
+                    let err = server_error(payload, caps);
+                    self.leftover = Leftover::Nothing;
+                    return Err(failure(err, &self.cancel));
+                }
+                Ok(Reply::LocalInfile) => {
+                    // 파일은 읽지 않고 빈 패킷으로 답한 뒤, 그 답에 대한 서버의 답을 받아서 버린다.
+                    self.packets.write(&[]).await.map_err(lost)?;
+                    self.discard().await?;
+                    return Err(unexpected(
+                        "서버가 클라이언트 파일을 요청했다(보내지 않았다)",
+                    ));
+                }
+                Ok(Reply::Columns) => match column_count(payload) {
+                    Ok(count) => {
+                        self.leftover = Leftover::ColumnDefs {
+                            remaining: count + self.eof_packets(),
+                        };
+                        *opening = Some(Opening {
+                            count,
+                            defs: Vec::with_capacity(count.min(PREALLOC_MAX_COLUMNS)),
+                        });
+                    }
+                    Err(err) => {
+                        self.leftover = Leftover::Broken;
+                        return Err(err);
+                    }
+                },
+                Err(err) => {
+                    self.leftover = Leftover::Broken;
+                    return Err(unexpected(err));
+                }
             }
         }
-        Ok(defs.into())
     }
+
+    /// 열 정의 패킷과(옛 프로토콜이면) 뒤의 EOF를 읽는다. 하나 읽을 때마다 남은 수를 줄인다.
+    async fn read_column_defs(&mut self, opening: &mut Opening) -> Result<(), QueryError> {
+        while let Leftover::ColumnDefs {
+            remaining: remaining @ 1..,
+        } = self.leftover
+        {
+            let payload = self.packets.read().await.map_err(lost)?;
+            let def = (opening.defs.len() < opening.count).then(|| column_def(payload));
+            self.leftover = Leftover::ColumnDefs {
+                remaining: remaining - 1,
+            };
+            if let Some(def) = def {
+                opening.defs.push(def.map_err(unexpected)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 문장의 답 하나.
+enum Answer {
+    /// 열 있는 결과가 열렸다. 뒤에 행이 온다.
+    Rows(Box<[ColumnDef]>),
+    /// 문장이 끝났다. 행 수는 마지막 OK의 것이다.
+    Done { affected_rows: u64 },
+}
+
+/// 읽는 중인 열 정의.
+struct Opening {
+    count: usize,
+    defs: Vec<ColumnDef>,
 }
 
 /// 서버가 OK·EOF 패킷에 실어 보낸 상태 플래그의 트랜잭션 상태. MySQL 서버에는 실패한 트랜잭션 상태가 없다.
@@ -315,10 +382,21 @@ impl Connection for MySqlConnection {
         self.apply_commit_mode(mode).await
     }
 
+    async fn close(&mut self) {
+        // 답이 남았으면 서버가 아직 보내는 중이라 끝 인사가 섞인다. 그때는 그냥 끊는다.
+        if self.leftover == Leftover::Nothing {
+            let _ = send_quit(&mut self.packets).await;
+        }
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
-        self.discard(Errors::Swallow).await?;
-        let caps = self.capabilities;
+        self.discard().await?;
+        // 앞 결과를 버리는 동안 누른 취소는 이 문장의 것인데 `KILL`은 앞 문장에 닿았다. 표시가 있으면 이 문장은
+        // 보내지 않고 취소로 끝낸다(27-12).
+        if self.cancel.was_requested() {
+            return Err(QueryError::Cancelled);
+        }
         self.packets.reset_seq();
         // 보내기 전부터 "답이 남았다"로 둔다. 여기서 버려지면 다음 명령이 답을 받아서 버린다.
         self.leftover = Leftover::Result;
@@ -326,68 +404,21 @@ impl Connection for MySqlConnection {
             .write(&query_payload(sql))
             .await
             .map_err(lost)?;
-        loop {
-            let payload = self.packets.read().await.map_err(lost)?;
-            match classify(payload, caps) {
-                Ok(Reply::Ok {
-                    affected_rows,
-                    status,
-                }) => {
-                    self.note(status);
-                    // 프로시저는 열 있는 결과마다 "뒤에 더 있음"을 단 OK를 보낸다. 열 있는 결과가 없이
-                    // 끝나면 마지막 OK의 행 수다.
-                    if !status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
-                        self.leftover = Leftover::Nothing;
-                        // 문장 에러는 그 문장만 되돌리고, 트랜잭션 전체를 되돌리는 에러(교착)는 그 문장의
-                        // 에러로 알린다. 그래서 COMMIT이 에러 없이 롤백으로 바뀌는 일이 없다.
-                        return Ok(Execution::Command {
-                            rows_affected: Some(affected_rows),
-                            outcome: CommandOutcome::Done,
-                        });
-                    }
-                }
-                Ok(Reply::Err) => {
-                    let err = server_error(payload, caps);
-                    self.leftover = Leftover::Nothing;
-                    return Err(failure(err, &self.cancel));
-                }
-                Ok(Reply::LocalInfile) => {
-                    // 파일은 읽지 않고 빈 패킷으로 답한 뒤, 그 답에 대한 서버의 답을 받아서 버린다.
-                    self.packets.write(&[]).await.map_err(lost)?;
-                    self.discard(Errors::Swallow).await?;
-                    return Err(unexpected(
-                        "서버가 클라이언트 파일을 요청했다(보내지 않았다)",
-                    ));
-                }
-                Ok(Reply::Columns) => {
-                    let count = match column_count(payload) {
-                        Ok(count) => count,
-                        Err(err) => {
-                            self.leftover = Leftover::Broken;
-                            return Err(err);
-                        }
-                    };
-                    let defs = self.read_column_defs(count).await?;
-                    self.leftover = Leftover::Rows;
-                    let columns: Arc<[ColumnInfo]> = defs
-                        .iter()
-                        .map(|def| {
-                            ColumnInfo::new(def.name.clone(), type_name(def), column_kind(def))
-                        })
-                        .collect();
-                    return Ok(Execution::Rows(Box::new(MySqlResultStream {
-                        conn: self,
-                        columns,
-                        defs,
-                        finished: false,
-                        failed: None,
-                    })));
-                }
-                Err(err) => {
-                    self.leftover = Leftover::Broken;
-                    return Err(unexpected(err));
-                }
-            }
+        match self.next_answer(&mut None).await? {
+            // 문장 에러는 그 문장만 되돌리고, 트랜잭션 전체를 되돌리는 에러(교착)는 그 문장의 에러로 알린다. 그래서
+            // COMMIT이 에러 없이 롤백으로 바뀌는 일이 없다.
+            Answer::Done { affected_rows } => Ok(Execution::Command {
+                rows_affected: Some(affected_rows),
+                outcome: CommandOutcome::Done,
+            }),
+            Answer::Rows(defs) => Ok(Execution::Rows(Box::new(MySqlResultStream {
+                conn: self,
+                columns: column_infos(&defs),
+                defs,
+                opening: None,
+                finished: false,
+                over: false,
+            }))),
         }
     }
 
@@ -410,6 +441,36 @@ impl Connection for MySqlConnection {
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(self).await
     }
+
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(self.flavor, parent)
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        let expressions = self.index_expressions;
+        catalog::objects(self, expressions, scope, group).await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(self, target).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        let flavor = self.flavor;
+        ddl::relation_details(self, flavor, schema, relation).await
+    }
 }
 
 /// 열 있는 결과. 연결을 빌린다. 버리면 남은 행은 연결의 [`Leftover`]대로 다음 명령 전에 받아서 버린다.
@@ -417,9 +478,21 @@ struct MySqlResultStream<'c> {
     conn: &'c mut MySqlConnection,
     columns: Arc<[ColumnInfo]>,
     defs: Box<[ColumnDef]>,
+    /// [`ResultStream::next_result`]가 다음 결과의 열 정의를 읽다 멈춘 자리.
+    opening: Option<Opening>,
+    /// 지금 결과의 끝을 읽었다.
     finished: bool,
-    /// 뒤 결과(`CALL`)에서 난 에러. 이미 읽은 행을 먼저 돌려주고 다음 호출에서 돌려준다.
-    failed: Option<QueryError>,
+    /// 에러를 돌려줬다. 뒤 결과도 없다.
+    over: bool,
+}
+
+fn column_infos(defs: &[ColumnDef]) -> Arc<[ColumnInfo]> {
+    defs.iter()
+        .map(|def| {
+            ColumnInfo::new(def.name.clone(), type_name(def), column_kind(def))
+                .with_origin(def.origin.clone().map(ColumnOrigin::Named))
+        })
+        .collect()
 }
 
 impl MySqlResultStream<'_> {
@@ -455,6 +528,45 @@ impl MySqlResultStream<'_> {
         .map_err(unexpected)?;
         failed.map_or(Ok(bytes), Err)
     }
+
+    async fn read_rows(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
+        let caps = self.conn.capabilities;
+        let width = self.defs.len();
+        let max_rows = limit.rows.max(1);
+        let mut values =
+            Vec::with_capacity((max_rows.min(PREALLOC_MAX_ROWS) * width).min(PREALLOC_MAX_VALUES));
+        let mut rows = 0;
+        let mut bytes = 0;
+        while rows < max_rows && (rows == 0 || bytes < limit.bytes) {
+            let payload = self.conn.packets.read().await.map_err(lost)?;
+            if payload.first() == Some(&0xFF) {
+                let err = server_error(payload, caps);
+                self.conn.leftover = Leftover::Nothing;
+                return Err(failure(err, &self.conn.cancel));
+            }
+            match terminator(payload, caps) {
+                Ok(Some(status)) => {
+                    self.conn.result_ended(status);
+                    self.finished = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.conn.leftover = Leftover::Broken;
+                    return Err(unexpected(err));
+                }
+            }
+            // 값을 읽지 못하면 그 뒤의 행은 받지 않는다. 남은 행은 다음 명령 전에 받아서 버린다.
+            bytes += Self::push_row(&self.defs, payload, &mut values)?;
+            rows += 1;
+        }
+        if rows == 0 {
+            return Ok(None);
+        }
+        ResultChunk::new(width, values)
+            .map(Some)
+            .map_err(unexpected)
+    }
 }
 
 #[async_trait::async_trait]
@@ -464,77 +576,34 @@ impl ResultStream for MySqlResultStream<'_> {
     }
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
-        if let Some(err) = self.failed.take() {
-            self.finished = true;
-            return Err(err);
-        }
         if self.finished {
             return Ok(None);
         }
-        if self.conn.leftover != Leftover::Rows {
-            // 행은 다 읽었고 뒤 결과를 버리다 멈췄다(앞 호출을 버렸다). 마저 버린다.
-            let outcome = self.conn.discard(Errors::Report).await;
+        let chunk = self.read_rows(limit).await;
+        if chunk.is_err() {
             self.finished = true;
-            return outcome.map(|()| None);
+            self.over = true;
         }
-        let caps = self.conn.capabilities;
-        let width = self.defs.len();
-        let max_rows = limit.rows.max(1);
-        let mut values =
-            Vec::with_capacity((max_rows.min(PREALLOC_MAX_ROWS) * width).min(PREALLOC_MAX_VALUES));
-        let mut rows = 0;
-        let mut bytes = 0;
-        while rows < max_rows && (rows == 0 || bytes < limit.bytes) {
-            let payload = match self.conn.packets.read().await {
-                Ok(payload) => payload,
-                Err(err) => {
-                    self.finished = true;
-                    return Err(lost(err));
-                }
-            };
-            if payload.first() == Some(&0xFF) {
-                let err = server_error(payload, caps);
-                self.conn.leftover = Leftover::Nothing;
-                self.finished = true;
-                return Err(failure(err, &self.conn.cancel));
-            }
-            match terminator(payload, caps) {
-                Ok(Some(status)) => {
-                    self.conn.result_ended(status);
-                    // 뒤 결과(`CALL`)는 지금 받아서 버리고, 그 에러는 알린다.
-                    match self.conn.discard(Errors::Report).await {
-                        Ok(()) => self.finished = true,
-                        Err(err) if rows == 0 => {
-                            self.finished = true;
-                            return Err(err);
-                        }
-                        Err(err) => self.failed = Some(err),
-                    }
-                    break;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.conn.leftover = Leftover::Broken;
-                    self.finished = true;
-                    return Err(unexpected(err));
-                }
-            }
-            match Self::push_row(&self.defs, payload, &mut values) {
-                Ok(row_bytes) => bytes += row_bytes,
-                Err(err) => {
-                    // 그 뒤의 행은 받지 않는다. 남은 행은 다음 명령 전에 받아서 버린다.
-                    self.finished = true;
-                    return Err(err);
-                }
-            }
-            rows += 1;
+        chunk
+    }
+
+    async fn next_result(&mut self) -> Result<bool, QueryError> {
+        if self.over || self.conn.leftover == Leftover::Nothing {
+            return Ok(false);
         }
-        if rows == 0 {
-            return Ok(None);
+        match self.conn.next_answer(&mut self.opening).await {
+            Ok(Answer::Rows(defs)) => {
+                self.columns = column_infos(&defs);
+                self.defs = defs;
+                self.finished = false;
+                Ok(true)
+            }
+            Ok(Answer::Done { .. }) => Ok(false),
+            Err(err) => {
+                self.over = true;
+                Err(err)
+            }
         }
-        ResultChunk::new(width, values)
-            .map(Some)
-            .map_err(unexpected)
     }
 
     fn finished(&self) -> bool {

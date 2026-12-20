@@ -28,7 +28,9 @@ param(
   [ValidateRange(0, 100)] [int]$Warmup = 1,
   [ValidateRange(1, 600)] [int]$TimeoutSeconds = 30,
   # 설정 폴더에 회마다 미리 넣을 파일이 든 폴더(예: scripts/fixtures/tabs10_seed, 되살릴 탭 10개). 비우면 넣지 않는다.
-  [string]$Seed = ''
+  [string]$Seed = '',
+  # 회마다의 값을 쓸 파일(JSON). compare_perf.ps1이 읽는다.
+  [string]$Summary = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -97,5 +99,10 @@ $size = (Get-Item $exePath).Length
 ''
 "중앙값: $median ms"
 "최댓값: $max ms"
-"판정(목표 1000 ms 미만, 중앙값 기준): " + $(if ($median -lt 1000) { '통과' } else { '초과' })
+$verdict = if ($median -lt 1000) { '통과' } else { '초과' }
+"판정(목표 1000 ms 미만, 중앙값 기준): $verdict"
 "실행 파일: {0:N0} 바이트 ({1:N1} MB)" -f $size, ($size / 1MB)
+if ($Summary) {
+  @{ verdict = $verdict; runs = $Runs; valid = @($values).Count; series = @(@{ name = '콜드 스타트'; unit = 'ms'; judge = $true; values = @($values) }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Summary -Encoding utf8NoBOM
+}

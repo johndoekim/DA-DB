@@ -26,8 +26,8 @@ use gpui_kit::{
 
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
-use crate::live::LiveKey;
-use crate::result_panel::ResultPanel;
+use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
+use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ResultPanel};
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
     FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, read_sql_file,
@@ -151,9 +151,17 @@ enum SaveWhen {
     Now,
 }
 
-/// 탭에서 실행을 요청했다(에디터나 결과 표의 Ctrl+Enter).
+/// 탭에서 실행을 요청했다(에디터나 결과 표의 Ctrl+Enter, 결과의 `서버에서 정렬`).
 pub enum WorkspaceEvent {
     Run(TabKey),
+    /// 결과 패널이 서버에서 정렬해 달라고 했다(#82).
+    ServerSort(TabKey, ServerSortRequested),
+    /// 결과 패널이 다시 실행해 내보내 달라고 했다(#83).
+    RerunExport(TabKey, RerunExportRequested),
+    /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
+    EditTarget(TabKey),
+    /// 결과 패널이 변경을 저장해 달라고 했다(#71).
+    SaveEdits(TabKey),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -541,6 +549,31 @@ impl SqlWorkspace {
         key
     }
 
+    /// `text`를 넣은 새 편집 탭을 열고 고른다(#69 객체 패널의 `새 탭에 열기`). 탭은 `connection`을 쓰고, 커서는
+    /// 맨 앞이며, 실행하지 않는다. 빈 탭이 있어도 새로 연다(쓰던 탭을 건드리지 않는다).
+    pub fn new_tab_with_text(
+        &mut self,
+        text: &str,
+        connection: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabKey {
+        if !self.is_settled() {
+            return self.active_key();
+        }
+        let key = self.new_key();
+        let number = next_number(self.tabs.iter().filter_map(|tab| tab.number));
+        let body = self.open_body(key, text, 0, connection, window, cx);
+        let id = self.take_id();
+        let mut tab = new_tab(key, id, Some(number), body, TabFile::default());
+        tab.connection = connection;
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.show(self.tabs.len() - 1, window, cx);
+        self.changed(SaveWhen::Now, cx);
+        key
+    }
+
     /// `key` 탭을 고른다. 아직 에디터가 없으면 만든다. 그 에디터에 포커스를 준다.
     pub fn activate(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_settled() {
@@ -717,6 +750,13 @@ impl SqlWorkspace {
     /// 바꿨는지 본다(#81).
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_open(index, window, cx);
+        if index != self.active {
+            // 가려지는 탭의 값 패널이 든 값을 놓는다(#66). 큰 값의 글자와 에디터가 그 탭에 남지 않게 한다. 돌아오면
+            // 고른 셀을 다시 보인다.
+            if let Some(results) = self.tabs.get(self.active).and_then(SqlTab::results) {
+                results.update(cx, ResultPanel::release_value_panel);
+            }
+        }
         self.active = index;
         if let Some(editor) = self.tabs[index].editor() {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -874,6 +914,18 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &RunRequested, cx| {
                 cx.emit(WorkspaceEvent::Run(key));
+            }),
+            cx.subscribe(&results, move |_, _, request: &ServerSortRequested, cx| {
+                cx.emit(WorkspaceEvent::ServerSort(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, request: &RerunExportRequested, cx| {
+                cx.emit(WorkspaceEvent::RerunExport(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, _: &EditTargetNeeded, cx| {
+                cx.emit(WorkspaceEvent::EditTarget(key));
+            }),
+            cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
+                cx.emit(WorkspaceEvent::SaveEdits(key));
             }),
         ];
         TabBody::Open {

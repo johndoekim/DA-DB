@@ -151,3 +151,76 @@ fn unchanged_sql_is_borrowed() {
         std::borrow::Cow::Borrowed(_)
     ));
 }
+
+#[test]
+fn sqlserver_secret_forms() {
+    let ms = |sql| masked(sql, SqlDialect::SqlServer);
+    for (sql, expected) in [
+        (
+            "CREATE LOGIN u WITH PASSWORD = N'x', DEFAULT_DATABASE = d",
+            "CREATE LOGIN u WITH PASSWORD = '***', DEFAULT_DATABASE = d",
+        ),
+        (
+            "ALTER LOGIN u WITH PASSWORD = 0x0200AB HASHED",
+            "ALTER LOGIN u WITH PASSWORD = '***' HASHED",
+        ),
+        (
+            "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY = 'i', SECRET = 's'",
+            "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY = '***', SECRET = '***'",
+        ),
+        ("EXEC sp_addlogin 'u', 'x'", "EXEC sp_addlogin '***', '***'"),
+        (
+            "EXEC sp_addlinkedsrvlogin 's', 'false', NULL, 'u', 'x'",
+            "EXEC sp_addlinkedsrvlogin '***', '***', NULL, '***', '***'",
+        ),
+        (
+            "SELECT EncryptByPassPhrase('x', a) FROM t",
+            "SELECT EncryptByPassPhrase('***', a) FROM t",
+        ),
+        (
+            "SELECT * FROM OPENROWSET('MSOLEDBSQL', 'Server=h;Uid=u;Pwd=x;', 'SELECT 1')",
+            "SELECT * FROM OPENROWSET('MSOLEDBSQL', '***', 'SELECT 1')",
+        ),
+        (
+            "EXEC ('CREATE LOGIN u WITH PASSWORD = ''x''')",
+            "EXEC ('***')",
+        ),
+        // 매개변수와 변수는 이름으로만 안다.
+        (
+            "EXEC dbo.CreateUser @name = 'kim', @password = N'x'",
+            "EXEC dbo.CreateUser @name = '***', @password = '***'",
+        ),
+        (
+            "DECLARE @UserPwd nvarchar(50) = N'x'",
+            "DECLARE @UserPwd nvarchar(50) = '***'",
+        ),
+        (
+            "UPDATE users SET [password] = 'x' WHERE id = 1",
+            "UPDATE users SET [password] = '***' WHERE id = 1",
+        ),
+        (
+            "EXEC [sp_addlogin] 'u', 'x'",
+            "EXEC [sp_addlogin] '***', '***'",
+        ),
+        ("SELECT PWDENCRYPT('x')", "SELECT PWDENCRYPT('***')"),
+        (
+            "ALTER LOGIN u WITH PASSWORD = 0X0200AB HASHED",
+            "ALTER LOGIN u WITH PASSWORD = '***' HASHED",
+        ),
+        (
+            "EXEC dbo.CreateUser @name = 'kim'",
+            "EXEC dbo.CreateUser @name = 'kim'",
+        ),
+        // `GO`로 나눈 배치는 따로 본다.
+        (
+            "ALTER LOGIN u WITH PASSWORD = 'x'\nGO\nSELECT 'a', 0x01",
+            "ALTER LOGIN u WITH PASSWORD = '***'\nGO\nSELECT 'a', 0x01",
+        ),
+        (
+            "SELECT * FROM sys.sql_logins WHERE name = 'u'",
+            "SELECT * FROM sys.sql_logins WHERE name = 'u'",
+        ),
+    ] {
+        assert_eq!(ms(sql), expected);
+    }
+}

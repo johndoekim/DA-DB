@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, KNOWN_HOSTS_FILE, NetworkProfile,
-    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedSecrets,
-    secret_changes,
+    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedPassword,
+    TypedSecrets, secret_changes,
 };
 use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -87,9 +87,11 @@ fn save_ssh_profile(
         tag: ConnectionTag::Untagged,
         commit: dadb_core::CommitMode::Auto,
     };
+    // 인증 방식에 맞는 칸만 쓰이므로 두 칸에 같은 값을 둔다.
     let typed = TypedSecrets {
-        password: DB_PASSWORD,
-        ssh: SSH_SECRET,
+        password: TypedPassword::Typed(DB_PASSWORD),
+        ssh_password: SSH_SECRET,
+        ssh_passphrase: SSH_SECRET,
     };
     let secrets = secret_changes(None, &profile, &typed);
     store.update(cx, |store, cx| store.upsert(profile, secrets, cx));
@@ -108,7 +110,15 @@ fn save_default(cx: &mut TestAppContext, setup: &Setup) -> ConnectionId {
 }
 
 fn fill_prompt(cx: &mut TestAppContext, setup: &Setup, values: &[(SecretKind, &str)]) {
-    let prompt = cx.update(|cx| setup.view.read(cx).prompt.clone().unwrap());
+    let prompt = cx.update(|cx| {
+        setup
+            .view
+            .read(cx)
+            .prompt
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+            .unwrap()
+    });
     cx.update_window(setup.handle, |_, window, cx| {
         prompt.update(cx, |prompt, cx| {
             for (kind, value) in values {
@@ -183,8 +193,9 @@ fn ssh_connection_reads_both_secrets_from_keychain(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn missing_secrets_are_asked_together(cx: &mut TestAppContext) {
     let setup = setup(cx);
+    // 손으로 쓴 `~` 경로는 연결할 때 사용자 폴더로 푼다(#72).
     let key = SshAuthProfile::KeyFile {
-        path: "id_ed25519".into(),
+        path: "~/.ssh/id_ed25519".into(),
     };
     save_ssh_profile(
         cx,
@@ -214,7 +225,7 @@ fn missing_secrets_are_asked_together(cx: &mut TestAppContext) {
     assert!(matches!(
         &configs[0].auth,
         SshAuth::KeyFile { path, passphrase }
-            if path.to_str() == Some("id_ed25519") && passphrase.expose() == "typed-key"
+            if *path == setup.fx.home().join(".ssh/id_ed25519") && passphrase.expose() == "typed-key"
     ));
 }
 

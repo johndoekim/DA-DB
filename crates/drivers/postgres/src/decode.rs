@@ -12,11 +12,20 @@ use dadb_core::{
 use tokio_postgres::types::{Kind, Type};
 
 mod nested;
+mod other;
+
+use other::Shown;
 
 /// PostgreSQL 서버의 날짜 기준(2000-01-01)을 1970-01-01 기준으로 바꿀 때 더하는 일 수.
 const PG_EPOCH_DAYS: i32 = 10_957;
 /// 같은 기준 차이를 마이크로초로 나타낸 값.
 const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
+/// 하루의 마이크로초.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// 배열·범위·복합 값을 이만큼까지 겹쳐 담는다. 익명 `record`는 필드 타입이 값마다 와서 서버가 보내는 대로 끝없이
+/// 겹칠 수 있다(#75).
+const MAX_NESTING: u8 = 32;
 
 /// numeric 부호 칸의 값.
 const NUMERIC_POSITIVE: u16 = 0x0000;
@@ -66,6 +75,8 @@ pub(crate) enum Decoder {
     Composite(Box<[(u32, Decoder)]>),
     /// 익명 `record`. 필드 타입은 값마다 OID로 온다.
     Record,
+    /// PostgreSQL 출력 글로 보이는 타입(하드웨어 주소, 비트 문자열, WAL 위치, 기하 타입, `tsvector`).
+    Shown(Shown),
     /// 해석하지 않는 타입. 보여 줄 문자열(`(macaddr)` 꼴)을 미리 만들어 둔다.
     Unsupported(Box<str>),
 }
@@ -85,6 +96,8 @@ pub(crate) enum DecodeError {
     OutOfRange(&'static str),
     #[error("{type_name} 값의 형식이 잘못되었습니다")]
     Malformed { type_name: &'static str },
+    #[error("값이 너무 깊이 겹쳐 있습니다")]
+    TooDeep,
 }
 
 /// 열의 타입 안 어디에든 money가 있는지 본다. 있으면 실행 전에 서버에 소수 자리를 묻는다.
@@ -129,6 +142,18 @@ pub(crate) fn decoder_for(ty: &Type, money_scale: Option<u8>) -> Decoder {
         Type::INTERVAL => Decoder::Interval,
         Type::TIMETZ => Decoder::TimeTz,
         Type::INET | Type::CIDR => Decoder::Inet,
+        Type::MACADDR => Decoder::Shown(Shown::MacAddr),
+        Type::MACADDR8 => Decoder::Shown(Shown::MacAddr8),
+        Type::BIT | Type::VARBIT => Decoder::Shown(Shown::Bits),
+        Type::PG_LSN => Decoder::Shown(Shown::Lsn),
+        Type::POINT => Decoder::Shown(Shown::Point),
+        Type::LINE => Decoder::Shown(Shown::Line),
+        Type::LSEG => Decoder::Shown(Shown::Lseg),
+        Type::BOX => Decoder::Shown(Shown::Box),
+        Type::PATH => Decoder::Shown(Shown::Path),
+        Type::POLYGON => Decoder::Shown(Shown::Polygon),
+        Type::CIRCLE => Decoder::Shown(Shown::Circle),
+        Type::TS_VECTOR => Decoder::Shown(Shown::TsVector),
         Type::MONEY => {
             money_scale.map_or_else(|| Decoder::Unsupported("(money)".into()), Decoder::Money)
         }
@@ -203,12 +228,17 @@ impl Decoder {
             Self::Range(_) => ColumnKind::Range,
             Self::Multirange(_) => ColumnKind::Multirange,
             Self::Composite(_) | Self::Record => ColumnKind::Composite,
-            Self::Unsupported(_) => ColumnKind::Other,
+            Self::Shown(_) | Self::Unsupported(_) => ColumnKind::Other,
         }
     }
 
     /// `raw`가 `None`이면 NULL이다.
     pub(crate) fn decode(&self, raw: Option<&[u8]>) -> Result<Value, DecodeError> {
+        self.decode_in(raw, 0)
+    }
+
+    /// `depth`는 이 값을 담은 바깥 값(배열·범위·복합)의 수다. 담는 값을 읽을 때 [`MAX_NESTING`]을 넘으면 에러다.
+    pub(super) fn decode_in(&self, raw: Option<&[u8]>, depth: u8) -> Result<Value, DecodeError> {
         let Some(raw) = raw else {
             return Ok(Value::Null);
         };
@@ -250,6 +280,7 @@ impl Decoder {
                 Ok(match epoch_micros(micros, "timestamp")? {
                     Moment::At(micros) => Value::Timestamp(Timestamp::from_micros(micros)),
                     Moment::Infinite(shown) => Value::Other(shown.into()),
+                    Moment::Beyond(shown) => Value::Other(shown.into()),
                 })
             }
             Self::TimestampTz => {
@@ -257,6 +288,8 @@ impl Decoder {
                 Ok(match epoch_micros(micros, "timestamptz")? {
                     Moment::At(micros) => Value::TimestampTz(TimestampTz::from_micros(micros)),
                     Moment::Infinite(shown) => Value::Other(shown.into()),
+                    // UTC로 보인다. PC 시간대의 오프셋은 시각 값으로만 구한다.
+                    Moment::Beyond(shown) => Value::Other(format!("{shown}+00").into()),
                 })
             }
             Self::Void => Ok(Value::Text("".into())),
@@ -288,13 +321,14 @@ impl Decoder {
                 i64::from_be_bytes(fixed(raw, "money")?),
                 *scale,
             ))),
-            Self::Array(element) => nested::array(element, raw),
+            Self::Array(element) => nested::array(element, raw, depth),
             Self::Range(bound) => {
-                nested::range(bound, raw).map(|range| Value::Range(Box::new(range)))
+                nested::range(bound, raw, depth).map(|range| Value::Range(Box::new(range)))
             }
-            Self::Multirange(bound) => nested::multirange(bound, raw),
-            Self::Composite(fields) => nested::composite(fields, raw),
-            Self::Record => nested::record(raw),
+            Self::Multirange(bound) => nested::multirange(bound, raw, depth),
+            Self::Composite(fields) => nested::composite(fields, raw, depth),
+            Self::Record => nested::record(raw, depth),
+            Self::Shown(kind) => kind.decode(raw).map(Value::Other),
             Self::Unsupported(shown) => Ok(Value::Other(shown.clone())),
         }
     }
@@ -385,17 +419,30 @@ enum Moment {
     /// epoch(1970-01-01 00:00 UTC)부터의 마이크로초
     At(i64),
     Infinite(&'static str),
+    /// epoch 기준 `i64` 마이크로초에 담기지 않는 시각(294247년 뒤)의 글. 서버 상한은 294276년이다(#75).
+    Beyond(String),
 }
 
 fn epoch_micros(micros: i64, type_name: &'static str) -> Result<Moment, DecodeError> {
     match micros {
         i64::MAX => Ok(Moment::Infinite("infinity")),
         i64::MIN => Ok(Moment::Infinite("-infinity")),
-        _ => micros
-            .checked_add(PG_EPOCH_MICROS)
-            .map(Moment::At)
-            .ok_or(DecodeError::OutOfRange(type_name)),
+        _ => match micros.checked_add(PG_EPOCH_MICROS) {
+            Some(at) => Ok(Moment::At(at)),
+            None => beyond(micros, type_name).map(Moment::Beyond),
+        },
     }
+}
+
+/// 2000년 기준 마이크로초를 날짜(일 수)와 하루 안 시각으로 나눠 `날짜 시각` 글로 만든다. 일 수는 `i32`에 담긴다.
+fn beyond(micros: i64, type_name: &'static str) -> Result<String, DecodeError> {
+    let days = i32::try_from(micros.div_euclid(MICROS_PER_DAY))
+        .ok()
+        .and_then(|days| days.checked_add(PG_EPOCH_DAYS))
+        .ok_or(DecodeError::OutOfRange(type_name))?;
+    let time = Time::from_micros(micros.rem_euclid(MICROS_PER_DAY))
+        .ok_or(DecodeError::OutOfRange(type_name))?;
+    Ok(format!("{} {time}", Date::from_days(days)))
 }
 
 /// `f32`를 가장 짧은 십진 표기 그대로 `f64`로 넓힌다. 그냥 넓히면 `0.1`이 `0.10000000149011612`로
@@ -639,9 +686,67 @@ mod tests {
             Decoder::TimestampTz.decode(Some(&raw(i64::MIN))),
             Ok(other("-infinity"))
         );
+    }
+
+    /// 1970년 기준 `i64` 마이크로초에 담기지 않는 시각(294247-01-10 04:00:54.775808부터 서버 상한
+    /// 294276-12-31까지)은 글로 보인다. 결과 전체를 에러로 두지 않는다(#75, 21-1).
+    #[test]
+    fn timestamp_beyond_i64_epoch_shows_text() {
+        let raw = |micros: i64| micros.to_be_bytes();
+        let last = 9_223_371_331_199_999_999;
+        let first_beyond = i64::MAX - 946_684_800_000_000 + 1;
+
         assert_eq!(
-            Decoder::Timestamp.decode(Some(&raw(i64::MAX - 1))),
-            Err(DecodeError::OutOfRange("timestamp"))
+            Decoder::Timestamp.decode(Some(&raw(last))),
+            Ok(other("294276-12-31 23:59:59.999999"))
+        );
+        assert_eq!(
+            Decoder::TimestampTz.decode(Some(&raw(last))),
+            Ok(other("294276-12-31 23:59:59.999999+00"))
+        );
+        assert_eq!(
+            Decoder::Timestamp.decode(Some(&raw(first_beyond))),
+            Ok(other("294247-01-10 04:00:54.775808"))
+        );
+        // 하나 앞은 시각 값이다.
+        assert!(matches!(
+            Decoder::Timestamp.decode(Some(&raw(first_beyond - 1))),
+            Ok(Value::Timestamp(_))
+        ));
+    }
+
+    /// 글로 보이는 새 타입(#75, 21-9)은 열 종류가 `Other`이고 배열 안에서도 읽힌다.
+    #[test]
+    fn shown_types_decode_to_text() {
+        let decoder = decoder_for(&Type::MACADDR, None);
+        assert_eq!(decoder.kind(), ColumnKind::Other);
+        assert_eq!(
+            decoder.decode(Some(&[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03])),
+            Ok(other("08:00:2b:01:02:03"))
+        );
+        for ty in [
+            Type::MACADDR8,
+            Type::BIT,
+            Type::VARBIT,
+            Type::PG_LSN,
+            Type::POINT,
+            Type::LINE,
+            Type::LSEG,
+            Type::BOX,
+            Type::PATH,
+            Type::POLYGON,
+            Type::CIRCLE,
+            Type::TS_VECTOR,
+        ] {
+            assert!(
+                matches!(decoder_for(&ty, None), Decoder::Shown(_)),
+                "{}",
+                ty.name()
+            );
+        }
+        assert_eq!(
+            decoder_for(&Type::MACADDR_ARRAY, None).kind(),
+            ColumnKind::Array
         );
     }
 
@@ -747,10 +852,10 @@ mod tests {
 
     #[test]
     fn unknown_type_shows_its_name() {
-        let decoder = decoder_for(&Type::MACADDR, None);
+        let decoder = decoder_for(&Type::TSQUERY, None);
 
         assert_eq!(decoder.kind(), ColumnKind::Other);
-        assert_eq!(decoder.decode(Some(&[0; 6])), Ok(other("(macaddr)")));
+        assert_eq!(decoder.decode(Some(&[0; 6])), Ok(other("(tsquery)")));
     }
 
     #[test]

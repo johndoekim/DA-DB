@@ -11,11 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use dadb_config::CompletionSettings;
 use dadb_core::{
-    CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, KeywordCase, Place,
-    RelationKind, RelationPlace, RelationRef, RelationRole, RelationSource, SqlDialect,
-    StarSources, StatementIndex, completion_keywords, completion_site, display_label,
-    is_exact_match, quote_identifier, rank_candidates, same_name, suggest_alias,
+    CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, FunctionKind,
+    KeywordCase, ObjectDetail, ObjectGroup, Place, RelationKind, RelationPlace, RelationRef,
+    RelationRole, RelationSource, RoutineKind, SqlDialect, StarSources, StatementIndex,
+    builtin_functions, builtin_types, completion_keywords, completion_site, display_label,
+    is_exact_match, is_function_keyword, quote_identifier, rank_candidates, same_name,
+    suggest_alias, type_may_be_omitted,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -32,6 +35,7 @@ const LABEL_CHARS: usize = 128;
 
 /// 설명 글자.
 const KEYWORD_DETAIL: &str = "키워드";
+const TYPE_DETAIL: &str = "타입";
 const SCHEMA_DETAIL: &str = "스키마";
 /// 문장에 나왔지만 트리에서 찾지 못한 관계.
 const UNKNOWN_RELATION_DETAIL: &str = "관계";
@@ -70,6 +74,15 @@ struct Candidate<'a> {
 
 enum Kind<'a> {
     Keyword,
+    /// 내장 함수(#84)
+    Function(FunctionKind),
+    /// 내장 타입. 타입 자리에서만 낸다(#84).
+    Type,
+    /// 트리 함수 폴더의 함수(#84). `arguments`는 처음 찾은 정의의 인자 표기, `overloads`는 같은 이름의 정의 수다.
+    UserFunction {
+        arguments: &'a str,
+        overloads: usize,
+    },
     Schema,
     /// 관계 자리나 `스키마.` 뒤의 관계. `alias`면 넣을 때 별칭을 붙인다.
     Relation {
@@ -94,8 +107,9 @@ enum Kind<'a> {
 
 /// `cursor`(바이트) 자리의 후보를 만든다.
 ///
-/// `names`가 없으면(연결이 없거나 트리 연결을 쓸 수 없음) 키워드만 낸다. 있으면 관계 자리와 `이름.` 뒤에서는
-/// 이름만, 그 밖에서는 키워드와 문장의 관계에 딸린 이름을 낸다.
+/// `names`가 없으면(연결이 없거나 트리 연결을 쓸 수 없음) 키워드와 내장 함수만 낸다. 있으면 관계 자리와 `이름.`
+/// 뒤에서는 이름만, 그 밖에서는 키워드, 내장 함수, 문장의 관계에 딸린 이름, 사용자 함수를 낸다. 타입 자리에서는
+/// 내장 타입만 낸다. 설정은 기본값이다.
 #[cfg(test)]
 pub fn suggest(
     text: &Rope,
@@ -110,17 +124,20 @@ pub fn suggest(
         trigger,
         names,
         &mut StatementIndex::new(dialect),
+        CompletionSettings::default(),
     )
 }
 
 /// 커서 자리의 후보. 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
-/// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다.
+/// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다. `settings`는 자동완성 설정이다
+/// (#84). 저절로 띄우기와 하나면 바로 넣기는 부르는 쪽이 쓴다.
 pub fn suggest_in(
     text: &Rope,
     cursor: usize,
     trigger: Trigger,
     names: Option<&CatalogTree>,
     index: &mut StatementIndex,
+    settings: CompletionSettings,
 ) -> Suggestions {
     let dialect = index.dialect();
     let statement = index.statement_at(text.len(), cursor, |range| rope_text(text, range));
@@ -128,7 +145,11 @@ pub fn suggest_in(
     let base = statement.range.start;
     let sql = statement.text;
     let local = cursor.saturating_sub(base).min(sql.len());
-    let site = completion_site(&sql, local, dialect);
+    let mut site = completion_site(&sql, local, dialect);
+    // 함수·타입 후보를 끄면 타입 자리는 그 밖 자리로 본다(#84).
+    if !settings.functions && matches!(site.place, Place::Type(_)) {
+        site.place = Place::General;
+    }
     let typed = site.typed.start + base..site.typed.end + base;
     let member = matches!(site.place, Place::Member { .. });
     // 글자를 쳐서 띄웠는데 친 단어가 없으면(`1.` 뒤 등) 띄우지 않는다. `이름.` 뒤는 띄운다.
@@ -142,28 +163,21 @@ pub fn suggest_in(
         };
     }
     if matches!(site.place, Place::Star { .. }) {
-        return star_suggestions(text, &sql, base, local, trigger, &site, names, dialect);
+        return star_suggestions(
+            text,
+            &sql,
+            base,
+            local,
+            trigger,
+            &site,
+            names,
+            dialect,
+            settings.space_after,
+        );
     }
 
     let mut missing = Vec::new();
-    let mut candidates = names.map_or_else(Vec::new, |tree| {
-        names_at(&site, tree, dialect, &mut missing)
-    });
-    let wants_keywords = match site.place {
-        Place::General | Place::RelationAlias | Place::ColumnAlias => true,
-        Place::Relation(_) => names.is_none(),
-        Place::Nothing | Place::Member { .. } | Place::Star { .. } => false,
-    };
-    if wants_keywords {
-        candidates.extend(
-            completion_keywords(dialect)
-                .iter()
-                .map(|keyword| Candidate {
-                    name: keyword,
-                    kind: Kind::Keyword,
-                }),
-        );
-    }
+    let mut candidates = candidates_at(&site, names, dialect, settings, &mut missing);
     let word = &sql[site.typed.clone()];
     rank_candidates(
         &mut candidates,
@@ -188,10 +202,16 @@ pub fn suggest_in(
         start: text.offset_to_position(typed.start),
         end: text.offset_to_position(cursor),
     };
-    let space = if needs_space_after(&sql[local..]) {
-        " "
-    } else {
-        ""
+    let rest = &sql[local..];
+    let style = Style {
+        space: if settings.space_after && needs_space_after(rest) {
+            " "
+        } else {
+            ""
+        },
+        paren: if needs_paren_after(rest) { "(" } else { "" },
+        keyword_case: settings.keyword_case.resolve(site.keyword_case),
+        table_alias: settings.table_alias,
     };
     let taken: Vec<&str> = site
         .relations
@@ -207,8 +227,7 @@ pub fn suggest_in(
     let items = candidates
         .iter()
         .map(|candidate| {
-            let (label, detail, insert) =
-                describe(candidate, &taken, space, site.keyword_case, dialect);
+            let (label, detail, insert) = describe(candidate, &taken, style, dialect);
             CompletionItem {
                 label,
                 detail: Some(detail),
@@ -227,16 +246,96 @@ pub fn suggest_in(
     }
 }
 
+/// 거르기 전의 후보. 타입 자리는 그 자리의 내장 타입(타입을 빼도 되는 SQLite 열 정의는 키워드도), 식 자리는
+/// 이름·키워드·내장 함수, 그 밖은 자리에 맞는 이름과 키워드다. 함수·타입 후보를 끄면(`settings.functions`) 내장·사용자
+/// 함수를 내지 않는다.
+fn candidates_at<'a>(
+    site: &'a CompletionSite,
+    names: Option<&'a CatalogTree>,
+    dialect: SqlDialect,
+    settings: CompletionSettings,
+    missing: &mut Vec<Parent>,
+) -> Vec<Candidate<'a>> {
+    let mut candidates = match (&site.place, names) {
+        (Place::Type(slot), _) => builtin_types(dialect, *slot)
+            .map(|name| Candidate {
+                name,
+                kind: Kind::Type,
+            })
+            .collect(),
+        (_, Some(tree)) => names_at(site, tree, dialect, settings.functions, missing),
+        (_, None) => Vec::new(),
+    };
+    let wants_keywords = match site.place {
+        Place::General | Place::RelationAlias | Place::ColumnAlias => true,
+        Place::Relation(_) => names.is_none(),
+        Place::Type(slot) => type_may_be_omitted(dialect, slot),
+        Place::Nothing | Place::Member { .. } | Place::Star { .. } => false,
+    };
+    let functions = settings.functions && site.place == Place::General;
+    if wants_keywords {
+        // 함수를 내는 자리에서 함수로만 쓰는 키워드(`COALESCE`)는 함수 후보 하나로 둔다.
+        candidates.extend(
+            completion_keywords(dialect)
+                .iter()
+                .filter(|keyword| !(functions && is_function_keyword(dialect, keyword)))
+                .map(|keyword| Candidate {
+                    name: keyword,
+                    kind: Kind::Keyword,
+                }),
+        );
+    }
+    // 키워드 뒤에 둔다. 키워드로도 쓰는 같은 이름(`LEFT`, `REPLACE`)이면 줄 세운 뒤에도 키워드가 앞이다.
+    if functions {
+        candidates.extend(builtin_functions(dialect).iter().map(|function| Candidate {
+            name: function.name,
+            kind: Kind::Function(function.kind),
+        }));
+    }
+    candidates
+}
+
 /// 글의 `range` 바이트. 끝이 글자 중간이면 글자 경계로 줄인다.
 fn rope_text(text: &Rope, range: Range<usize>) -> String {
     let end = text.floor_char_boundary(range.end.min(text.len()));
     text.slice(range.start.min(end)..end).to_string()
 }
 
+/// 내장 함수·타입은 키워드처럼 이름 뒤에 둔다. 몇 글자 친 이름이 수백 개에 밀려 메뉴 밖으로 나가지 않게 한다.
 fn group(candidate: &Candidate<'_>) -> CandidateGroup {
     match candidate.kind {
-        Kind::Keyword => CandidateGroup::Keyword,
+        Kind::Keyword | Kind::Function(_) | Kind::Type => CandidateGroup::Keyword,
         _ => CandidateGroup::Name,
+    }
+}
+
+/// 넣을 글자의 모양. 자리와 설정에서 정한다.
+#[derive(Debug, Clone, Copy)]
+struct Style {
+    /// 이름·키워드 뒤의 공백([`needs_space_after`]). 설정에서 끄면 빈 글자다.
+    space: &'static str,
+    /// 함수 이름 뒤의 여는 괄호([`needs_paren_after`])
+    paren: &'static str,
+    /// 키워드와 내장 함수·타입의 대소문자. 설정의 모드를 자리의 규칙에 맞춘 값이다.
+    keyword_case: KeywordCase,
+    /// `FROM`·`JOIN` 관계에 별칭을 붙일지
+    table_alias: bool,
+}
+
+fn function_kind_text(kind: FunctionKind) -> &'static str {
+    match kind {
+        FunctionKind::Scalar => "함수",
+        FunctionKind::Aggregate => "집계 함수",
+        FunctionKind::Window => "창 함수",
+    }
+}
+
+/// 사용자 함수의 설명. 인자 표기이고, 같은 이름으로 겹쳐 정의했으면 나머지 수를 붙인다.
+fn user_function_detail(arguments: &str, overloads: usize) -> String {
+    let arguments = display_label(arguments, LABEL_CHARS);
+    match overloads {
+        0 | 1 => format!("({arguments})"),
+        _ => format!("({arguments}) 외 {}개", overloads - 1),
     }
 }
 
@@ -244,10 +343,15 @@ fn group(candidate: &Candidate<'_>) -> CandidateGroup {
 fn describe(
     candidate: &Candidate<'_>,
     taken: &[&str],
-    space: &str,
-    keyword_case: KeywordCase,
+    style: Style,
     dialect: SqlDialect,
 ) -> (String, String, String) {
+    let Style {
+        space,
+        paren,
+        keyword_case,
+        table_alias,
+    } = style;
     let name = candidate.name;
     let quoted = || quote_identifier(name, dialect);
     let label = || display_label(name, LABEL_CHARS);
@@ -260,9 +364,33 @@ fn describe(
                 format!("{keyword}{space}"),
             )
         }
+        Kind::Function(kind) => {
+            let function = keyword_case.apply(name);
+            (
+                function.clone().into_owned(),
+                function_kind_text(*kind).to_owned(),
+                format!("{function}{paren}"),
+            )
+        }
+        Kind::Type => {
+            let type_name = keyword_case.apply(name);
+            (
+                type_name.clone().into_owned(),
+                TYPE_DETAIL.to_owned(),
+                format!("{type_name}{space}"),
+            )
+        }
+        Kind::UserFunction {
+            arguments,
+            overloads,
+        } => (
+            label(),
+            user_function_detail(arguments, *overloads),
+            format!("{}{paren}", quoted()),
+        ),
         Kind::Schema => (label(), SCHEMA_DETAIL.to_owned(), format!("{}.", quoted())),
         Kind::Relation { kind, alias } => {
-            let insert = if *alias {
+            let insert = if *alias && table_alias {
                 format!(
                     "{} {}{space}",
                     quoted(),
@@ -301,17 +429,19 @@ fn describe(
     }
 }
 
-/// 커서 자리의 이름 후보. 아직 불러오지 않은 자리는 `missing`에 넣는다.
+/// 커서 자리의 이름 후보. 아직 불러오지 않은 자리는 `missing`에 넣는다. `functions`가 거짓이면 사용자 함수를 내지
+/// 않는다.
 fn names_at<'a>(
     site: &'a CompletionSite,
     tree: &'a CatalogTree,
     dialect: SqlDialect,
+    functions: bool,
     missing: &mut Vec<Parent>,
 ) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     match &site.place {
-        // `*` 펼치기는 `star_suggestions`가 만든다.
-        Place::Nothing | Place::Star { .. } => {}
+        // `*` 펼치기는 `star_suggestions`가, 타입 자리의 내장 타입은 `candidates_at`이 만든다.
+        Place::Nothing | Place::Star { .. } | Place::Type(_) => {}
         Place::Relation(place) => {
             schema_names(tree, missing, &mut out);
             search_path_relations(tree, *place == RelationPlace::WithAlias, missing, &mut out);
@@ -334,8 +464,14 @@ fn names_at<'a>(
         Place::Member {
             path,
             relation: None,
-        } => member_names(site, tree, path, dialect, missing, &mut out),
-        Place::General | Place::RelationAlias | Place::ColumnAlias => {
+        } => member_names(site, tree, path, dialect, functions, missing, &mut out),
+        Place::General => {
+            statement_names(site, tree, dialect, missing, &mut out);
+            if functions {
+                search_path_functions(tree, missing, &mut out);
+            }
+        }
+        Place::RelationAlias | Place::ColumnAlias => {
             statement_names(site, tree, dialect, missing, &mut out);
         }
     }
@@ -382,17 +518,19 @@ fn root_ready(tree: &CatalogTree, missing: &mut Vec<Parent>) -> bool {
     }
 }
 
-/// 이름(자동완성 맥락이 준 서버가 읽는 이름)으로 자식을 찾는다. 비교는 방언 규칙을 따른다([`same_name`]).
+/// 이름(자동완성 맥락이 준 서버가 읽는 이름)으로 스키마나 관계 자식을 찾는다. 비교는 방언 규칙을
+/// 따른다([`same_name`]). 폴더(이름이 비어 있다)는 찾지 않는다.
 fn find_child(
     tree: &CatalogTree,
     parent: Parent,
     name: &str,
     dialect: SqlDialect,
 ) -> Option<NodeId> {
-    tree.children(parent)
-        .iter()
-        .copied()
-        .find(|id| same_name(name, &tree.node(*id).name, dialect))
+    tree.children(parent).iter().copied().find(|id| {
+        let node = tree.node(*id);
+        matches!(node.kind, NodeKind::Schema | NodeKind::Relation(_))
+            && same_name(name, &node.name, dialect)
+    })
 }
 
 /// 관계를 트리에서 찾는다. 스키마가 없으면 `search_path` 순서로 찾고, 처음 찾은 것이다(서버와 같다).
@@ -437,7 +575,10 @@ fn find_relation(
 fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
     match tree.node(id).kind {
         NodeKind::Relation(kind) => Some(kind),
-        NodeKind::Schema | NodeKind::Column { .. } => None,
+        NodeKind::Schema
+        | NodeKind::Column { .. }
+        | NodeKind::Group(_)
+        | NodeKind::Object { .. } => None,
     }
 }
 
@@ -584,6 +725,86 @@ fn schema_relations<'a>(
     }
 }
 
+/// 스키마의 함수 폴더에 든 함수(프로시저가 아님). 같은 이름은 한 후보로 모아 정의 수를 센다(`seen`: 이름 →
+/// `out`의 자리). 폴더나 그 자식을 아직 불러오지 않았으면 원한다.
+fn push_functions<'a>(
+    tree: &'a CatalogTree,
+    schema: NodeId,
+    seen: &mut HashMap<&'a str, usize>,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    // 폴더는 스키마 자식 중 관계 앞에 온다. 관계 1만 개인 스키마에서 키마다 다 훑지 않게 폴더까지만 본다.
+    let folder = loaded_children(tree, Parent::Node(schema), missing)
+        .iter()
+        .copied()
+        .take_while(|id| matches!(tree.node(*id).kind, NodeKind::Group(_)))
+        .find(|id| matches!(tree.node(*id).kind, NodeKind::Group(ObjectGroup::Functions)));
+    let Some(folder) = folder else {
+        return;
+    };
+    for id in loaded_children(tree, Parent::Node(folder), missing) {
+        let node = tree.node(*id);
+        let NodeKind::Object { detail, .. } = &node.kind else {
+            continue;
+        };
+        let ObjectDetail::Routine { kind, arguments } = &**detail else {
+            continue;
+        };
+        if *kind == RoutineKind::Procedure || node.name.is_empty() {
+            continue;
+        }
+        if let Some(&at) = seen.get(&*node.name) {
+            if let Kind::UserFunction { overloads, .. } = &mut out[at].kind {
+                *overloads += 1;
+            }
+            continue;
+        }
+        seen.insert(&node.name, out.len());
+        out.push(Candidate {
+            name: &node.name,
+            kind: Kind::UserFunction {
+                arguments,
+                overloads: 1,
+            },
+        });
+    }
+}
+
+/// `search_path` 스키마의 함수(#84). 서버는 함수를 모든 `search_path` 스키마에서 인자로 골라 부르므로, 같은 이름은
+/// 스키마가 달라도 한 후보로 모은다.
+fn search_path_functions<'a>(
+    tree: &'a CatalogTree,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    if !root_ready(tree, missing) {
+        return;
+    }
+    let mut seen = HashMap::new();
+    for schema in tree.search_path() {
+        if let Some(id) = tree.find_schema(schema) {
+            push_functions(tree, id, &mut seen, missing, out);
+        }
+    }
+}
+
+/// `스키마.` 뒤의 그 스키마 함수(#84).
+fn schema_functions<'a>(
+    tree: &'a CatalogTree,
+    schema: &str,
+    dialect: SqlDialect,
+    missing: &mut Vec<Parent>,
+    out: &mut Vec<Candidate<'a>>,
+) {
+    if !root_ready(tree, missing) {
+        return;
+    }
+    if let Some(id) = find_child(tree, Parent::Root, schema, dialect) {
+        push_functions(tree, id, &mut HashMap::new(), missing, out);
+    }
+}
+
 /// 관계의 열(이름만 넣는다).
 fn push_columns<'a>(
     tree: &'a CatalogTree,
@@ -613,6 +834,7 @@ fn member_names<'a>(
     tree: &'a CatalogTree,
     path: &[Box<str>],
     dialect: SqlDialect,
+    functions: bool,
     missing: &mut Vec<Parent>,
     out: &mut Vec<Candidate<'a>>,
 ) {
@@ -638,6 +860,9 @@ fn member_names<'a>(
                 return;
             }
             schema_relations(tree, name, false, dialect, missing, out);
+            if functions {
+                schema_functions(tree, name, dialect, missing, out);
+            }
         }
         [schema, relation] => {
             if let Some(id) = find_relation(tree, Some(schema), relation, dialect, missing) {
@@ -744,6 +969,7 @@ fn star_suggestions(
     site: &CompletionSite,
     names: Option<&CatalogTree>,
     dialect: SqlDialect,
+    space_after: bool,
 ) -> Suggestions {
     let typed = site.typed.start + base..site.typed.end + base;
     let none = |missing| Suggestions {
@@ -823,7 +1049,7 @@ fn star_suggestions(
     if !missing.is_empty() || columns.is_empty() {
         return none(missing);
     }
-    let space = if needs_space_after(&sql[local..]) {
+    let space = if space_after && needs_space_after(&sql[local..]) {
         " "
     } else {
         ""
@@ -864,6 +1090,13 @@ fn needs_space_after(rest: &str) -> bool {
             || matches!(next, ')' | ',' | ';' | '.' | '(' | '_' | '$')
             || next.is_alphanumeric())
     })
+}
+
+/// 함수 이름 뒤에 여는 괄호를 붙일지. 커서 바로 뒤가 이미 `(`이거나 단어 중간이면 붙이지 않는다(#84).
+fn needs_paren_after(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|next| !(next == '(' || next == '_' || next == '$' || next.is_alphanumeric()))
 }
 
 #[cfg(test)]
@@ -998,12 +1231,13 @@ mod tests {
     // ---- 이름 후보(스키마 트리)
 
     use dadb_core::{
-        ColumnKey, ColumnMeta, Nullability, QueryError, RelationInfo, RelationKind, SchemaInfo,
+        ColumnKey, ColumnMeta, GroupParent, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+        QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
     };
 
     use super::{MAX_ITEMS, Suggestions};
     use crate::catalog_session::{CatalogEvent, Loaded};
-    use crate::catalog_tree::{CatalogTree, NodeId, Parent};
+    use crate::catalog_tree::{CatalogTree, GroupTable, NodeId, Parent};
 
     fn schema_infos(names: &[&str]) -> Vec<SchemaInfo> {
         names
@@ -1185,6 +1419,39 @@ mod tests {
         assert_eq!(rows(&found, "orders"), [("테이블", "orders o ")]);
         let found = named(&fixture(), "UPDATE o|", Trigger::Typed);
         assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    /// 폴더(이름이 빈 노드)와 그 안의 객체는 관계·열 후보와 `이름.` 뒤 찾기에 섞이지 않는다. 관계 이름이
+    /// `함수`이고 같은 이름의 함수가 있어도 그렇다(Task #68).
+    #[test]
+    fn folders_and_objects_stay_out_of_names() {
+        let mut tree = tree(&["public"], &["public"]);
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[ObjectGroup::Indexes],
+        }));
+        load_relations(&mut tree, "public", &[("함수", RelationKind::Table)]);
+        load_columns(&mut tree, "public", "함수", &[("id", "int8")]);
+        let public = child(&tree, Parent::Root, "public");
+        let functions = tree.children(Parent::Node(public))[0];
+        let (id, _) = tree.request(Parent::Node(functions)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Objects(vec![ObjectInfo {
+                name: Some("함수".into()),
+                detail: ObjectDetail::Routine {
+                    kind: RoutineKind::Function,
+                    arguments: "".into(),
+                },
+            }])),
+        });
+
+        let found = named(&tree, "SELECT * FROM 함|", Trigger::Typed);
+        assert_eq!(labels(&found), ["함수"]);
+        let found = named(&tree, "SELECT 함수.| FROM 함수", Trigger::Typed);
+        assert_eq!(labels(&found), ["id"]);
+        let found = named(&tree, "SELECT public.함수.| FROM x", Trigger::Typed);
+        assert_eq!(labels(&found), ["id"]);
     }
 
     #[test]
@@ -1543,8 +1810,14 @@ mod tests {
                 cursor += 1;
                 let start = std::time::Instant::now();
                 index.keep_prefix(crate::completion::same_prefix(&old, &rope));
-                let found =
-                    super::suggest_in(&rope, cursor, Trigger::Typed, Some(&tree), &mut index);
+                let found = super::suggest_in(
+                    &rope,
+                    cursor,
+                    Trigger::Typed,
+                    Some(&tree),
+                    &mut index,
+                    dadb_config::CompletionSettings::default(),
+                );
                 times.push(start.elapsed());
                 drop(found);
                 old = rope.clone();
@@ -1582,5 +1855,483 @@ mod tests {
         assert_eq!(labels(&found), ["Orders"]);
         let found = suggest_my("SELECT ORDERS.| FROM orders");
         assert_eq!(labels(&found), ["Total"]);
+    }
+
+    // ---- 함수·타입 후보(#84)
+
+    fn items_in(text: &str, dialect: SqlDialect, trigger: Trigger) -> Vec<CompletionItem> {
+        suggest(&Rope::from(text), text.len(), trigger, None, dialect).items
+    }
+
+    /// `label`인 행들의 (설명, 넣을 글자). 트리 없이 만든다.
+    fn item_rows(items: &[CompletionItem], label: &str) -> Vec<(String, String)> {
+        items
+            .iter()
+            .filter(|item| item.label == label)
+            .map(|item| {
+                (
+                    item.detail.clone().unwrap_or_default(),
+                    edit(item).2.to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// 식 자리에 내장 함수가 나오고, 넣으면 여는 괄호가 붙는다. 대소문자는 키워드를 따른다.
+    #[test]
+    fn builtin_functions_in_expression_place() {
+        let found = items_in("select coun", SqlDialect::Postgres, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "count"),
+            [("집계 함수".to_owned(), "count(".to_owned())]
+        );
+        let found = items_in("SELECT ROW_N", SqlDialect::Postgres, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "ROW_NUMBER"),
+            [("창 함수".to_owned(), "ROW_NUMBER(".to_owned())]
+        );
+        let found = items_in(
+            "SELECT * FROM t WHERE low",
+            SqlDialect::Postgres,
+            Trigger::Typed,
+        );
+        assert_eq!(
+            item_rows(&found, "LOWER"),
+            [("함수".to_owned(), "LOWER(".to_owned())]
+        );
+        let found = items_in("select group_c", SqlDialect::MySql, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "group_concat"),
+            [("집계 함수".to_owned(), "group_concat(".to_owned())]
+        );
+        let found = items_in("select strf", SqlDialect::Sqlite, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "strftime"),
+            [("함수".to_owned(), "strftime(".to_owned())]
+        );
+    }
+
+    /// 커서 바로 뒤가 `(`이거나 단어 중간이면 괄호를 붙이지 않는다.
+    #[test]
+    fn function_paren_is_not_doubled() {
+        let found = items("SELECT coun(x)", 11, Trigger::Invoked);
+        assert_eq!(
+            item_rows(&found, "COUNT"),
+            [("집계 함수".to_owned(), "COUNT".to_owned())]
+        );
+        let found = items("SELECT counx", 10, Trigger::Invoked);
+        assert_eq!(
+            item_rows(&found, "COUNT"),
+            [("집계 함수".to_owned(), "COUNT".to_owned())]
+        );
+    }
+
+    /// 키워드와 같은 이름의 함수는 둘 다 내고 키워드를 앞에 둔다(`LEFT JOIN`과 `left(…)`).
+    #[test]
+    fn keyword_comes_before_function_of_same_name() {
+        let found = items_in("SELECT 1, lef", SqlDialect::Postgres, Trigger::Invoked);
+        let left: Vec<_> = item_rows(&found, "LEFT");
+        assert_eq!(
+            left,
+            [
+                ("키워드".to_owned(), "LEFT ".to_owned()),
+                ("함수".to_owned(), "LEFT(".to_owned())
+            ]
+        );
+    }
+
+    /// 함수는 식 자리에서만 낸다. 관계 자리, 별칭 자리, `이름.` 뒤에는 없다.
+    #[test]
+    fn functions_only_in_expression_place() {
+        for text in [
+            "SELECT * FROM cou",
+            "SELECT * FROM t AS cou",
+            "SELECT 1 AS cou",
+        ] {
+            let found = items_in(text, SqlDialect::Postgres, Trigger::Invoked);
+            assert!(
+                found
+                    .iter()
+                    .all(|item| item.detail.as_deref() != Some("집계 함수")),
+                "{text}"
+            );
+        }
+    }
+
+    /// 타입 자리에는 내장 타입만 나온다. 여러 낱말 타입도 한 후보이고, 넣으면 공백이 붙는다.
+    #[test]
+    fn type_place_offers_builtin_types_only() {
+        let found = items_in("SELECT x::tim", SqlDialect::Postgres, Trigger::Typed);
+        assert_ne!(found, [] as [CompletionItem; 0]);
+        assert!(
+            found
+                .iter()
+                .all(|item| item.detail.as_deref() == Some("타입")),
+            "{:?}",
+            found.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            item_rows(&found, "TIMESTAMP WITH TIME ZONE"),
+            [("타입".to_owned(), "TIMESTAMP WITH TIME ZONE ".to_owned())]
+        );
+        let found = items_in(
+            "create table t (id in",
+            SqlDialect::Postgres,
+            Trigger::Typed,
+        );
+        let labels: Vec<&str> = found.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"integer"), "{labels:?}");
+        assert!(
+            !labels.contains(&"initcap"),
+            "함수는 내지 않는다: {labels:?}"
+        );
+        assert!(
+            !labels.contains(&"index"),
+            "키워드는 내지 않는다: {labels:?}"
+        );
+        let found = items_in("SELECT CAST(x AS sig", SqlDialect::MySql, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "SIGNED"),
+            [("타입".to_owned(), "SIGNED ".to_owned())]
+        );
+    }
+
+    /// 타입 자리마다 서버가 받는 타입만 낸다. PostgreSQL `SERIAL`은 열 정의에만, MySQL `SIGNED`는 `CAST`에만 있고
+    /// MySQL `CAST`는 몇 가지 타입만 받는다.
+    #[test]
+    fn type_slots_offer_types_valid_there() {
+        let labels_in = |text: &str, dialect| -> Vec<String> {
+            items_in(text, dialect, Trigger::Invoked)
+                .into_iter()
+                .map(|item| item.label)
+                .collect()
+        };
+        let column = labels_in("CREATE TABLE t (id ", SqlDialect::Postgres);
+        assert!(column.contains(&"BIGSERIAL".to_owned()), "{column:?}");
+        for text in [
+            "SELECT x::",
+            "SELECT CAST(x AS ",
+            "ALTER TABLE t ALTER COLUMN c TYPE ",
+        ] {
+            let conversion = labels_in(text, SqlDialect::Postgres);
+            assert!(conversion.contains(&"INTEGER".to_owned()), "{text}");
+            assert!(
+                !conversion.iter().any(|label| label.ends_with("SERIAL")),
+                "{text}: {conversion:?}"
+            );
+        }
+        let column = labels_in("CREATE TABLE t (id ", SqlDialect::MySql);
+        assert!(column.contains(&"VARCHAR".to_owned()), "{column:?}");
+        assert!(!column.contains(&"SIGNED".to_owned()), "{column:?}");
+        let cast = labels_in("SELECT CAST(x AS ", SqlDialect::MySql);
+        assert!(cast.contains(&"UNSIGNED".to_owned()), "{cast:?}");
+        assert!(!cast.contains(&"VARCHAR".to_owned()), "{cast:?}");
+        assert!(!cast.contains(&"INT".to_owned()), "{cast:?}");
+    }
+
+    /// SQLite 열 정의는 타입을 빼도 되어 열 제약 키워드도 낸다. PostgreSQL 방언은 타입을 꼭 써서 타입만이다.
+    #[test]
+    fn sqlite_column_definition_offers_keywords_too() {
+        let found = items_in("CREATE TABLE t (id pri", SqlDialect::Sqlite, Trigger::Typed);
+        assert_eq!(
+            item_rows(&found, "PRIMARY"),
+            [("키워드".to_owned(), "PRIMARY ".to_owned())]
+        );
+        let found = items_in(
+            "CREATE TABLE t (id inte",
+            SqlDialect::Sqlite,
+            Trigger::Typed,
+        );
+        assert_eq!(
+            item_rows(&found, "INTEGER"),
+            [("타입".to_owned(), "INTEGER ".to_owned())]
+        );
+        let found = items_in(
+            "CREATE TABLE t (id pri",
+            SqlDialect::Postgres,
+            Trigger::Typed,
+        );
+        assert_eq!(item_rows(&found, "PRIMARY"), [] as [(String, String); 0]);
+        let found = items_in("SELECT CAST(x AS pri", SqlDialect::Sqlite, Trigger::Typed);
+        assert_eq!(item_rows(&found, "PRIMARY"), [] as [(String, String); 0]);
+    }
+
+    /// 트리에 함수 폴더가 있는 `public`(관계 `orders`). 함수 `fn_total`은 두 번 겹쳐 정의했고, 프로시저
+    /// `fn_proc`과 대소문자가 섞인 `Fn_Mixed`가 있다.
+    fn function_tree() -> CatalogTree {
+        let mut tree = tree(&["public", "other"], &["public"]);
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[],
+        }));
+        load_relations(&mut tree, "public", &[("orders", RelationKind::Table)]);
+        load_relations(&mut tree, "other", &[]);
+        let routine = |name: &str, kind, arguments: &str| ObjectInfo {
+            name: Some(name.into()),
+            detail: ObjectDetail::Routine {
+                kind,
+                arguments: arguments.into(),
+            },
+        };
+        for (schema, objects) in [
+            (
+                "public",
+                vec![
+                    routine("fn_total", RoutineKind::Function, "integer"),
+                    routine("fn_total", RoutineKind::Function, "text"),
+                    routine("fn_proc", RoutineKind::Procedure, ""),
+                    routine("Fn_Mixed", RoutineKind::Aggregate, "numeric"),
+                ],
+            ),
+            (
+                "other",
+                vec![routine("fn_other", RoutineKind::Function, "")],
+            ),
+        ] {
+            let schema = child(&tree, Parent::Root, schema);
+            let folder = tree.children(Parent::Node(schema))[0];
+            let (id, _) = tree.request(Parent::Node(folder)).unwrap();
+            tree.apply(CatalogEvent {
+                id,
+                result: Ok(Loaded::Objects(objects)),
+            });
+        }
+        tree
+    }
+
+    /// `search_path` 스키마의 함수 폴더에서 사용자 함수를 낸다. 겹쳐 정의한 함수는 한 번, 프로시저는 내지 않는다.
+    /// 이름은 따옴표 규칙을 따르고 뒤에 여는 괄호가 붙는다.
+    #[test]
+    fn user_functions_from_search_path() {
+        let tree = function_tree();
+        let found = named(&tree, "SELECT fn|", Trigger::Typed);
+        assert_eq!(
+            rows(&found, "fn_total"),
+            [("(integer) 외 1개", "fn_total(")]
+        );
+        assert_eq!(rows(&found, "Fn_Mixed"), [("(numeric)", "\"Fn_Mixed\"(")]);
+        assert!(
+            !labels(&found).contains(&"fn_proc"),
+            "프로시저는 내지 않는다"
+        );
+        assert!(
+            !labels(&found).contains(&"fn_other"),
+            "search_path 밖 스키마의 함수는 내지 않는다"
+        );
+        assert_eq!(found.missing, [] as [Parent; 0]);
+
+        let found = named(&tree, "SELECT other.fn|", Trigger::Typed);
+        assert_eq!(rows(&found, "fn_other"), [("()", "fn_other(")]);
+    }
+
+    /// 함수 폴더를 아직 불러오지 않았으면 원한다(`missing`).
+    #[test]
+    fn unloaded_function_folder_is_requested() {
+        let mut tree = tree(&["public"], &["public"]);
+        tree.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[],
+        }));
+        load_relations(&mut tree, "public", &[("orders", RelationKind::Table)]);
+        let public = child(&tree, Parent::Root, "public");
+        let folder = tree.children(Parent::Node(public))[0];
+
+        let found = named(&tree, "SELECT fn|", Trigger::Typed);
+        assert_eq!(found.missing, [Parent::Node(folder)]);
+        let found = named(&tree, "SELECT * FROM o|", Trigger::Typed);
+        assert_eq!(
+            found.missing,
+            [] as [Parent; 0],
+            "관계 자리는 함수를 원하지 않는다"
+        );
+    }
+
+    // ---- 자동완성 설정(#84)
+
+    use dadb_config::CompletionSettings;
+    use dadb_core::{KeywordCaseMode, StatementIndex};
+
+    use super::suggest_in;
+
+    /// `|` 자리를 커서로, 설정 `settings`로 후보를 만든다. `tree`가 없으면 키워드와 내장 함수·타입만 낸다.
+    fn with_settings(
+        tree: Option<&CatalogTree>,
+        marked: &str,
+        trigger: Trigger,
+        settings: CompletionSettings,
+    ) -> Suggestions {
+        let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+        let text = marked.replacen('|', "", 1);
+        suggest_in(
+            &Rope::from(text.as_str()),
+            cursor,
+            trigger,
+            tree,
+            &mut StatementIndex::new(SqlDialect::Postgres),
+            settings,
+        )
+    }
+
+    fn details(found: &Suggestions) -> Vec<&str> {
+        found
+            .items
+            .iter()
+            .filter_map(|item| item.detail.as_deref())
+            .collect()
+    }
+
+    /// 키워드 대소문자 설정이 대문자·소문자면 앞 글자와 상관없이 그 대소문자로 넣는다. 내장 함수·타입도 같다.
+    #[test]
+    fn keyword_case_setting() {
+        let upper = CompletionSettings {
+            keyword_case: KeywordCaseMode::Upper,
+            ..CompletionSettings::default()
+        };
+        let lower = CompletionSettings {
+            keyword_case: KeywordCaseMode::Lower,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(None, "sel|", Trigger::Typed, upper);
+        assert_eq!(rows(&found, "SELECT"), [("키워드", "SELECT ")]);
+        let found = with_settings(None, "SEL|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "select"), [("키워드", "select ")]);
+        let found = with_settings(None, "SELECT coun|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "count"), [("집계 함수", "count(")]);
+        let found = with_settings(None, "select 1::inte|", Trigger::Typed, upper);
+        assert_eq!(rows(&found, "INTEGER"), [("타입", "INTEGER ")]);
+        let found = with_settings(None, "SELECT 1::INTE|", Trigger::Typed, lower);
+        assert_eq!(rows(&found, "integer"), [("타입", "integer ")]);
+    }
+
+    /// 별칭 붙이기를 끄면 관계 이름만 넣는다.
+    #[test]
+    fn table_alias_setting() {
+        let off = CompletionSettings {
+            table_alias: false,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(Some(&fixture()), "SELECT * FROM o|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+        let found = with_settings(
+            Some(&fixture()),
+            "SELECT * FROM public.o|",
+            Trigger::Typed,
+            off,
+        );
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    /// 공백 붙이기를 끄면 이름·키워드·타입·`*` 펼치기 뒤에 공백을 붙이지 않는다. 함수의 여는 괄호와 스키마 뒤의
+    /// `.`은 그대로다.
+    #[test]
+    fn space_after_setting() {
+        let off = CompletionSettings {
+            space_after: false,
+            ..CompletionSettings::default()
+        };
+        let tree = fixture();
+        let found = with_settings(Some(&tree), "SELECT * FROM o|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "orders"), [("테이블", "orders o")]);
+        let found = with_settings(None, "sel|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "select"), [("키워드", "select")]);
+        let found = with_settings(None, "select coun|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "count"), [("집계 함수", "count(")]);
+        let found = with_settings(None, "select 1::inte|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "integer"), [("타입", "integer")]);
+        let found = with_settings(Some(&tree), "SELECT * FROM pub|", Trigger::Typed, off);
+        assert_eq!(rows(&found, "public"), [("스키마", "public.")]);
+        let found = with_settings(Some(&tree), "SELECT *| FROM users", Trigger::Invoked, off);
+        assert_eq!(edit(&found.items[0]).2, "id, email, note");
+        let found = with_settings(
+            Some(&tree),
+            "SELECT * FROM users u WHERE u.em|",
+            Trigger::Typed,
+            off,
+        );
+        assert_eq!(rows(&found, "email"), [("text · users", "email")]);
+    }
+
+    /// 함수·타입 후보를 끄면 내장·사용자 함수를 내지 않고 함수 폴더도 원하지 않는다. 타입 자리는 그 밖 자리처럼
+    /// 키워드를 낸다.
+    #[test]
+    fn functions_setting_off() {
+        let off = CompletionSettings {
+            functions: false,
+            ..CompletionSettings::default()
+        };
+        let function_kinds = ["함수", "집계 함수", "창 함수", "타입"];
+        let found = with_settings(None, "select coun|", Trigger::Typed, off);
+        assert!(
+            details(&found)
+                .iter()
+                .all(|detail| !function_kinds.contains(detail)),
+            "{:?}",
+            details(&found)
+        );
+
+        let tree = function_tree();
+        let found = with_settings(Some(&tree), "SELECT fn|", Trigger::Typed, off);
+        assert!(!labels(&found).contains(&"fn_total"));
+        let found = with_settings(Some(&tree), "SELECT other.fn|", Trigger::Typed, off);
+        assert!(!labels(&found).contains(&"fn_other"));
+
+        let mut unloaded = self::tree(&["public"], &["public"]);
+        unloaded.set_groups(GroupTable::read(|parent| match parent {
+            GroupParent::Schema => &[ObjectGroup::Functions],
+            GroupParent::Relation(_) => &[],
+        }));
+        load_relations(&mut unloaded, "public", &[("orders", RelationKind::Table)]);
+        let found = with_settings(Some(&unloaded), "SELECT fn|", Trigger::Typed, off);
+        assert_eq!(found.missing, [] as [Parent; 0]);
+
+        // 친 단어와 똑같은 키워드(`IN`)가 있어 Ctrl+Space로 띄운다.
+        for marked in ["SELECT 1::in|", "CREATE TABLE t (id in|"] {
+            let found = with_settings(None, marked, Trigger::Invoked, off);
+            assert!(
+                details(&found).iter().all(|detail| *detail == "키워드"),
+                "{marked}: {:?}",
+                details(&found)
+            );
+            assert_ne!(found.items, [] as [CompletionItem; 0], "{marked}");
+        }
+    }
+
+    /// 함수로만 쓰는 키워드(`COALESCE`)는 함수를 내는 자리에서 함수 후보 하나다. 그래서 Ctrl+Space가 바로 넣는다.
+    /// 함수·타입 후보를 끄면 키워드로 낸다. 키워드로도 쓰는 이름(`LEFT`)은 둘 다다.
+    #[test]
+    fn function_only_keyword_is_one_candidate() {
+        let found = with_settings(
+            None,
+            "select coales|",
+            Trigger::Invoked,
+            CompletionSettings::default(),
+        );
+        assert_eq!(rows(&found, "coalesce"), [("함수", "coalesce(")]);
+        assert_eq!(found.items.len(), 1, "{:?}", labels(&found));
+        for (dialect, text) in [
+            (SqlDialect::MySql, "SELECT coales"),
+            (SqlDialect::Sqlite, "SELECT coales"),
+        ] {
+            let found = items_in(text, dialect, Trigger::Invoked);
+            assert_eq!(
+                item_rows(&found, "COALESCE"),
+                [("함수".to_owned(), "COALESCE(".to_owned())],
+                "{dialect:?}"
+            );
+        }
+        let off = CompletionSettings {
+            functions: false,
+            ..CompletionSettings::default()
+        };
+        let found = with_settings(None, "select coales|", Trigger::Invoked, off);
+        assert_eq!(rows(&found, "coalesce"), [("키워드", "coalesce ")]);
+        // 함수를 내지 않는 자리(열 별칭)에서는 키워드다.
+        let found = with_settings(
+            None,
+            "select 1 as coales|",
+            Trigger::Invoked,
+            CompletionSettings::default(),
+        );
+        assert_eq!(rows(&found, "coalesce"), [("키워드", "coalesce ")]);
     }
 }

@@ -12,13 +12,18 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dadb_core::{ColumnMeta, Connection, QueryError, RelationInfo, SchemaInfo, Tunnel};
+use dadb_core::{
+    ColumnInfo, ColumnMeta, Connection, Ddl, DdlTarget, EditTarget, NotEditable, ObjectGroup,
+    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo,
+    SqlDialect, Tunnel, edit_relation, edit_target, row_keys,
+};
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
 };
 
 use crate::cancel_gate::{Begin, CancelGate};
-use crate::session::RunId;
+use crate::catalog_tree::GroupTable;
+use crate::session::{RunId, close_quietly};
 use crate::tunnel::explain_lost;
 
 /// 불러오기 요청 하나의 번호. 늘기만 한다. 늦게 온 응답을 가려낼 때와 [`CancelGate`]의 실행 번호로 쓴다.
@@ -39,6 +44,80 @@ pub enum LoadTarget {
     },
     /// 서버가 이름을 찾는 스키마(`search_path`). 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다.
     SearchPath,
+    /// 스키마(`relation`이 `None`)나 관계 아래 묶음 하나의 객체 목록
+    Objects {
+        schema: Arc<str>,
+        relation: Option<Arc<str>>,
+        group: ObjectGroup,
+    },
+    /// 관계나 객체 하나의 DDL(객체 패널, #69)
+    Ddl(InspectTarget),
+    /// 관계 정보와 그 관계 종류의 묶음마다 객체 목록(객체 패널, #69)
+    Details {
+        schema: Arc<str>,
+        relation: Arc<str>,
+        groups: &'static [ObjectGroup],
+    },
+    /// 결과를 고칠 대상(셀 편집, #71). `statement`는 결과를 낸 문장, `columns`는 그 결과 열이다. 연결에는 방언을 읽는
+    /// 길이 없어 요청한 쪽이 넣는다.
+    EditTarget {
+        statement: Arc<str>,
+        columns: Arc<[ColumnInfo]>,
+        dialect: SqlDialect,
+    },
+}
+
+/// 객체 패널이 보이는 대상(#69). 트리 노드에서 만든다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectTarget {
+    Relation {
+        schema: Arc<str>,
+        name: Arc<str>,
+        kind: RelationKind,
+    },
+    /// 스키마(`relation`이 `None`)나 관계 아래의 객체. 이름이 없는 객체(SQLite 제약)는 이름이 빈 글이다.
+    Object {
+        schema: Arc<str>,
+        relation: Option<Arc<str>>,
+        group: ObjectGroup,
+        name: Arc<str>,
+        /// 함수·프로시저의 인자 표기. 같은 이름으로 겹쳐 정의한 함수를 가른다.
+        arguments: Option<Arc<str>>,
+    },
+}
+
+impl InspectTarget {
+    pub fn ddl_target(&self) -> DdlTarget<'_> {
+        match self {
+            Self::Relation { schema, name, kind } => DdlTarget::Relation {
+                schema,
+                name,
+                kind: *kind,
+            },
+            Self::Object {
+                schema,
+                relation,
+                group,
+                name,
+                arguments,
+            } => DdlTarget::Object {
+                scope: match relation {
+                    Some(relation) => ObjectScope::Relation { schema, relation },
+                    None => ObjectScope::Schema(schema),
+                },
+                group: *group,
+                name,
+                arguments: arguments.as_deref(),
+            },
+        }
+    }
+}
+
+/// 관계 정보와 묶음마다의 객체 목록. 관계가 없으면(지워졌다) `details`가 `None`이다.
+#[derive(Debug)]
+pub struct DetailsLoaded {
+    pub details: Option<RelationDetails>,
+    pub objects: Vec<(ObjectGroup, Vec<ObjectInfo>)>,
 }
 
 /// 불러온 것.
@@ -49,6 +128,11 @@ pub enum Loaded {
     Columns(Vec<ColumnMeta>),
     /// 서버가 이름을 찾는 스키마(`search_path`). 찾는 순서다.
     SearchPath(Vec<SchemaInfo>),
+    Objects(Vec<ObjectInfo>),
+    Ddl(Ddl),
+    Details(Box<DetailsLoaded>),
+    /// 고칠 대상이나 고칠 수 없는 까닭(#71).
+    EditTarget(Result<EditTarget, NotEditable>),
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -68,6 +152,8 @@ enum Command {
 /// 트리 연결 하나의 주인. 버리면 실행 중인 조회에 취소를 보내고 트리 작업을 끝낸다(연결이 닫힌다).
 pub struct CatalogSession {
     handle: CatalogHandle,
+    /// 부모마다의 객체 묶음. 연결을 맺을 때 드라이버에게 읽었다.
+    groups: GroupTable,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -75,6 +161,11 @@ pub struct CatalogSession {
 impl CatalogSession {
     pub fn handle(&self) -> CatalogHandle {
         self.handle.clone()
+    }
+
+    /// 부모마다의 객체 묶음(폴더)과 그 순서.
+    pub fn groups(&self) -> GroupTable {
+        self.groups
     }
 }
 
@@ -111,11 +202,14 @@ impl CatalogHandle {
 }
 
 /// 트리 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때 쓴다.
+/// 객체 묶음 표는 연결을 맺은 뒤 바뀌지 않으므로 여기서 한 번 읽는다.
 pub(crate) fn start(
     connection: Box<dyn Connection>,
     cancel_wait: Duration,
     tunnel: Option<Arc<dyn Tunnel>>,
 ) -> (CatalogSession, UnboundedReceiver<CatalogEvent>) {
+    let groups = GroupTable::read(|parent| connection.object_groups(parent))
+        .with_scopes(|group| connection.name_scope(group));
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -132,6 +226,7 @@ pub(crate) fn start(
             commands: commands.downgrade(),
             gate,
         },
+        groups,
         _commands: commands,
     };
     (session, events)
@@ -139,6 +234,27 @@ pub(crate) fn start(
 
 async fn run(
     mut connection: Box<dyn Connection>,
+    commands: UnboundedReceiver<Command>,
+    events: UnboundedSender<CatalogEvent>,
+    gate: Arc<CancelGate>,
+    cancel_wait: Duration,
+    tunnel: Option<Arc<dyn Tunnel>>,
+) {
+    serve(
+        &mut *connection,
+        commands,
+        events,
+        gate,
+        cancel_wait,
+        tunnel,
+    )
+    .await;
+    close_quietly(&mut *connection).await;
+}
+
+/// 트리 요청을 받아 차례로 읽는다. 명령 채널이 닫히거나 세션을 버리면 돌아온다.
+async fn serve(
+    connection: &mut dyn Connection,
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<CatalogEvent>,
     gate: Arc<CancelGate>,
@@ -147,6 +263,8 @@ async fn run(
 ) {
     let mut queue: VecDeque<(LoadId, LoadTarget)> = VecDeque::new();
     let mut closed = false;
+    // 시작한 마지막 요청. 아래 `Begin::Cancelled`가 기대는 불변식을 확인한다.
+    let mut last_begun: Option<LoadId> = None;
     loop {
         let (id, target) = match queue.pop_front() {
             Some(next) => next,
@@ -158,6 +276,15 @@ async fn run(
                 None => return,
             },
         };
+        // 불변식: 트리 저장소는 `LoadId`를 늘리기만 하며 매기고, 화면은 매긴 순서대로 보내며, 이 작업은 받은 순서대로
+        // 시작한다. 그래서 시작하는 번호는 늘기만 한다. 게이트는 취소한 실행 번호까지를 모두 취소된 것으로 보므로, 이
+        // 불변식이 깨지면 뒤에 보낸 요청이 앞 요청의 취소에 걸려 이벤트 없이 건너뛰어지고 트리 자리가 불러오는 중에
+        // 머문다. 지금은 거둔 요청만 취소하므로 `Begin::Cancelled`는 오지 않는다.
+        debug_assert!(
+            last_begun.is_none_or(|last| last < id),
+            "트리 요청 번호는 늘기만 해야 한다: {last_begun:?} 뒤 {id:?}"
+        );
+        last_begun = Some(id);
         match gate.begin(RunId(id.0), cancel_wait).await {
             Begin::Go => {}
             Begin::Cancelled => continue,
@@ -208,7 +335,88 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .await
             .map(Loaded::Columns),
         LoadTarget::SearchPath => connection.search_path().await.map(Loaded::SearchPath),
+        LoadTarget::Objects {
+            schema,
+            relation,
+            group,
+        } => {
+            let scope = match relation {
+                Some(relation) => ObjectScope::Relation { schema, relation },
+                None => ObjectScope::Schema(schema),
+            };
+            connection.objects(scope, *group).await.map(Loaded::Objects)
+        }
+        LoadTarget::Ddl(target) => connection.ddl(target.ddl_target()).await.map(Loaded::Ddl),
+        LoadTarget::Details {
+            schema,
+            relation,
+            groups,
+        } => {
+            let details = connection.relation_details(schema, relation).await?;
+            let mut objects = Vec::with_capacity(groups.len());
+            // 관계가 없으면 묶음을 읽지 않는다.
+            if details.is_some() {
+                for group in *groups {
+                    let scope = ObjectScope::Relation { schema, relation };
+                    objects.push((*group, connection.objects(scope, *group).await?));
+                }
+            }
+            Ok(Loaded::Details(Box::new(DetailsLoaded {
+                details,
+                objects,
+            })))
+        }
+        LoadTarget::EditTarget {
+            statement,
+            columns,
+            dialect,
+        } => fetch_edit_target(connection, statement, columns, *dialect)
+            .await
+            .map(Loaded::EditTarget),
     }
+}
+
+/// 결과를 고칠 대상을 정한다(core `edit` 모듈의 차례): 출처 이름, 판별, 테이블의 열과 제약, 키, 자동 번호 키(#104).
+async fn fetch_edit_target(
+    connection: &mut dyn Connection,
+    statement: &str,
+    columns: &[ColumnInfo],
+    dialect: SqlDialect,
+) -> Result<Result<EditTarget, NotEditable>, QueryError> {
+    let origins = connection.column_origins(columns).await?;
+    let relation = match edit_relation(statement, dialect, &origins) {
+        Ok(relation) => relation,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let table = connection
+        .columns(&relation.schema, &relation.relation)
+        .await?;
+    let scope = ObjectScope::Relation {
+        schema: &relation.schema,
+        relation: &relation.relation,
+    };
+    let constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
+    let keys = row_keys(&table, &constraints);
+    let target = match edit_target(relation, &origins, &keys, dialect) {
+        Ok(target) => target,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    // 새 행(#104)을 다시 읽을 때 키가 자동 번호 열인지 본다. 쓰는 곳은 `RETURNING`이 없는 방언뿐이다.
+    // 다른 방언은 읽지 않는다: PostgreSQL의 상세 조회는 테이블 크기를 재느라 테이블 잠금을 기다려, 같은 테이블을
+    // 잠근 트랜잭션(`TRUNCATE`, `ALTER TABLE`)이 열린 동안 판별이 끝나지 않는다. 읽지 못하면 자동 번호를 모르는
+    // 것으로 두고(그 새 행은 다시 읽지 못한다) 고치기는 막지 않는다.
+    if !EditTarget::needs_column_sources(dialect) {
+        return Ok(Ok(target));
+    }
+    let details = connection
+        .relation_details(target.schema(), target.relation())
+        .await
+        .ok()
+        .flatten();
+    Ok(Ok(match details {
+        Some(details) => target.with_column_sources(&details.columns, dialect),
+        None => target,
+    }))
 }
 
 #[cfg(test)]
@@ -218,13 +426,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, QueryError, Route, Target,
-        TlsMode,
+        AccessMode, ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConnectionConfig, Ddl,
+        DdlTarget, Driver, FixedOffset, GroupParent, IdentityKind, NameScope, NetworkTarget,
+        NotEditable, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password,
+        QueryError, RelationDetails, RelationKind, Reread, Route, SqlDialect, Target, TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{CatalogEvent, CatalogSession, LoadId, LoadTarget, Loaded, start};
+    use super::{CatalogEvent, CatalogSession, InspectTarget, LoadId, LoadTarget, Loaded, start};
     use crate::fake_driver::{FakeDriver, FakeState};
+    use crate::fake_result::fake_item_columns;
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -286,6 +497,15 @@ mod tests {
         LoadTarget::Relations {
             schema: schema.into(),
         }
+    }
+
+    /// 트리 연결을 버리면 연결에 끝 인사를 한 뒤 버린다(#75).
+    #[tokio::test]
+    async fn dropped_catalog_session_closes_connection() {
+        let (session, _events, state) = started().await;
+        drop(session);
+        wait_for(|| state.live_connections.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -397,5 +617,349 @@ mod tests {
         let names: Vec<&str> = path.iter().map(|schema| &*schema.name).collect();
         assert_eq!(names, ["public"]);
         assert_eq!(calls(&state), ["search_path"]);
+    }
+
+    /// 묶음 표는 연결을 맺을 때 읽고, 객체는 스키마·관계 자리마다 불러온다.
+    #[tokio::test]
+    async fn reads_groups_and_loads_objects() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog
+                .groups
+                .insert(GroupParent::Schema, &[ObjectGroup::Functions]);
+            catalog.set_objects(
+                ObjectScope::Relation {
+                    schema: "public",
+                    relation: "users",
+                },
+                ObjectGroup::Indexes,
+                vec![ObjectInfo {
+                    name: Some("users_pkey".into()),
+                    detail: ObjectDetail::Sequence,
+                }],
+            );
+        }
+        let connection = driver.connect(&config()).await.unwrap();
+        let (session, mut events) = start(connection, Duration::from_secs(5), None);
+
+        assert_eq!(
+            session.groups().groups(GroupParent::Schema),
+            [ObjectGroup::Functions]
+        );
+        assert_eq!(
+            session
+                .groups()
+                .groups(GroupParent::Relation(RelationKind::Table)),
+            []
+        );
+        session.handle().load(
+            LoadId(1),
+            LoadTarget::Objects {
+                schema: "public".into(),
+                relation: Some("users".into()),
+                group: ObjectGroup::Indexes,
+            },
+        );
+        session.handle().load(
+            LoadId(2),
+            LoadTarget::Objects {
+                schema: "public".into(),
+                relation: None,
+                group: ObjectGroup::Functions,
+            },
+        );
+
+        let Ok(Loaded::Objects(indexes)) = next(&mut events).await.result else {
+            panic!("객체 결과여야 한다");
+        };
+        let Ok(Loaded::Objects(functions)) = next(&mut events).await.result else {
+            panic!("객체 결과여야 한다");
+        };
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(functions, []);
+        assert_eq!(
+            calls(&state),
+            ["objects:public.users:Indexes", "objects:public:Functions"]
+        );
+    }
+
+    /// 객체 패널 요청의 가짜 카탈로그: `public.users`의 DDL과 정보, 인덱스 하나, 스키마 안의 이름인 인덱스.
+    /// 넣은 관계 정보를 돌려준다.
+    fn inspect_catalog(state: &FakeState) -> RelationDetails {
+        let details = RelationDetails {
+            columns: Vec::new(),
+            estimated_rows: Some(3),
+            sizes: None,
+            storage: None,
+            comment: None,
+        };
+        let mut catalog = state.catalog.lock().unwrap();
+        catalog.set_ddl(
+            DdlTarget::Relation {
+                schema: "public",
+                name: "users",
+                kind: RelationKind::Table,
+            },
+            Ddl::Text("CREATE TABLE public.users ();".into()),
+        );
+        catalog
+            .details
+            .insert(("public".into(), "users".into()), details.clone());
+        catalog
+            .name_scopes
+            .insert(ObjectGroup::Indexes, NameScope::Schema);
+        catalog.set_objects(
+            ObjectScope::Relation {
+                schema: "public",
+                relation: "users",
+            },
+            ObjectGroup::Indexes,
+            vec![ObjectInfo {
+                name: Some("users_pkey".into()),
+                detail: ObjectDetail::Sequence,
+            }],
+        );
+        details
+    }
+
+    /// 객체 패널 요청(#69): DDL, 관계 정보와 그 묶음의 객체. 없는 관계는 묶음을 읽지 않는다. 이름 범위는 묶음
+    /// 표와 함께 연결을 맺을 때 읽는다.
+    #[tokio::test]
+    async fn loads_ddl_details_and_name_scopes() {
+        let driver = FakeDriver::default();
+        let state = Arc::clone(&driver.state);
+        let details = inspect_catalog(&state);
+        let connection = driver.connect(&config()).await.unwrap();
+        let (session, mut events) = start(connection, Duration::from_secs(5), None);
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Indexes),
+            NameScope::Schema
+        );
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Triggers),
+            NameScope::Relation
+        );
+        assert_eq!(
+            session.groups().name_scope(ObjectGroup::Functions),
+            NameScope::Schema
+        );
+
+        let handle = session.handle();
+        handle.load(
+            LoadId(1),
+            LoadTarget::Ddl(InspectTarget::Relation {
+                schema: "public".into(),
+                name: "users".into(),
+                kind: RelationKind::Table,
+            }),
+        );
+        let groups: &'static [ObjectGroup] = &[ObjectGroup::Constraints, ObjectGroup::Indexes];
+        for (id, relation) in [(2, "users"), (3, "nope")] {
+            handle.load(
+                LoadId(id),
+                LoadTarget::Details {
+                    schema: "public".into(),
+                    relation: relation.into(),
+                    groups,
+                },
+            );
+        }
+
+        let Ok(Loaded::Ddl(ddl)) = next(&mut events).await.result else {
+            panic!("DDL 결과여야 한다");
+        };
+        assert_eq!(ddl, Ddl::Text("CREATE TABLE public.users ();".into()));
+        let Ok(Loaded::Details(found)) = next(&mut events).await.result else {
+            panic!("관계 정보 결과여야 한다");
+        };
+        assert_eq!(found.details, Some(details));
+        let counts: Vec<(ObjectGroup, usize)> = found
+            .objects
+            .iter()
+            .map(|(group, objects)| (*group, objects.len()))
+            .collect();
+        assert_eq!(
+            counts,
+            [(ObjectGroup::Constraints, 0), (ObjectGroup::Indexes, 1)]
+        );
+        let Ok(Loaded::Details(missing)) = next(&mut events).await.result else {
+            panic!("관계 정보 결과여야 한다");
+        };
+        assert_eq!(missing.details, None);
+        assert_eq!(missing.objects.len(), 0);
+        assert_eq!(
+            calls(&state),
+            [
+                "ddl:public.users",
+                "details:public.users",
+                "objects:public.users:Constraints",
+                "objects:public.users:Indexes",
+                "details:public.nope",
+            ]
+        );
+    }
+
+    /// 고칠 대상(#71)은 출처 이름, 판별, 테이블의 열과 제약, 키 차례로 정한다. 요청에 든 방언을 쓴다.
+    #[tokio::test]
+    async fn edit_target_load_runs_origin_key_steps() {
+        let (session, mut events, state) = started().await;
+        state.catalog.lock().unwrap().add_fake_items();
+        let edit_target = |statement: &str| LoadTarget::EditTarget {
+            statement: statement.into(),
+            columns: fake_item_columns(),
+            dialect: SqlDialect::Postgres,
+        };
+        let handle = session.handle();
+        handle.load(LoadId(1), edit_target("select * from fake_items limit 5"));
+        handle.load(
+            LoadId(2),
+            edit_target("select * from fake_items a join fake_items b on true"),
+        );
+
+        let Ok(Loaded::EditTarget(Ok(target))) = next(&mut events).await.result else {
+            panic!("고칠 대상이어야 한다");
+        };
+        assert_eq!(
+            (target.schema(), target.relation(), target.key()),
+            ("public", "fake_items", &[0][..])
+        );
+        let Ok(Loaded::EditTarget(not)) = next(&mut events).await.result else {
+            panic!("판별 결과여야 한다");
+        };
+        assert_eq!(not, Err(NotEditable::NotOneRelation));
+        // `PostgreSQL` 방언이라 상세 조회(`details:`)는 하지 않는다(#104).
+        assert_eq!(
+            calls(&state),
+            [
+                "columns:public.fake_items",
+                "objects:public.fake_items:Constraints",
+            ]
+        );
+    }
+
+    /// 고칠 대상(#104)은 테이블 열 정보로 키가 자동 번호 열인지 적는다. `RETURNING`이 없는 방언은 주지 않은
+    /// 키를 서버가 방금 매긴 번호로 다시 읽는다. 열 정보가 없으면(관계가 사라짐) 다시 읽지 못한다.
+    #[tokio::test]
+    async fn edit_target_marks_auto_key() {
+        let (session, mut events, state) = started().await;
+        let auto = |source: Option<ColumnSource>| {
+            let mut catalog = state.catalog.lock().unwrap();
+            catalog.add_fake_items();
+            let columns = fake_item_columns()
+                .iter()
+                .map(|column| ColumnDetail {
+                    meta: ColumnMeta {
+                        name: column.name.clone(),
+                        type_name: column.db_type.clone(),
+                        nullability: Nullability::NotNull,
+                        key: ColumnKey::Plain,
+                    },
+                    source: (&*column.name == "id").then(|| source.clone()).flatten(),
+                    comment: None,
+                })
+                .collect();
+            catalog.details.insert(
+                ("public".into(), "fake_items".into()),
+                RelationDetails {
+                    columns,
+                    estimated_rows: None,
+                    sizes: None,
+                    storage: None,
+                    comment: None,
+                },
+            );
+        };
+        let handle = session.handle();
+
+        auto(Some(ColumnSource::Identity(IdentityKind::AutoIncrement)));
+        for (id, dialect, by) in [
+            (1, SqlDialect::MySql, "WHERE id = LAST_INSERT_ID()"),
+            (2, SqlDialect::SqlServer, "WHERE id = SCOPE_IDENTITY()"),
+        ] {
+            let Reread::Select(select) = reread(&handle, id, dialect, &mut events).await else {
+                panic!("다시 읽어야 한다");
+            };
+            assert!(select.ends_with(by), "{select}");
+        }
+
+        auto(None);
+        let mysql = SqlDialect::MySql;
+        assert_eq!(
+            reread(&handle, 3, mysql, &mut events).await,
+            Reread::Unavailable
+        );
+
+        state.catalog.lock().unwrap().details.clear();
+        assert_eq!(
+            reread(&handle, 4, mysql, &mut events).await,
+            Reread::Unavailable
+        );
+
+        // 상세 조회가 실패해도 고칠 수 있다. 자동 번호를 모르므로 다시 읽지 못한다.
+        auto(Some(ColumnSource::Identity(IdentityKind::AutoIncrement)));
+        state
+            .fail_catalog_calls
+            .lock()
+            .unwrap()
+            .push("details:public.fake_items".into());
+        assert_eq!(
+            reread(&handle, 5, mysql, &mut events).await,
+            Reread::Unavailable
+        );
+    }
+
+    /// 새 행을 `RETURNING`으로 읽는 방언은 상세 조회를 하지 않는다(`PostgreSQL`의 상세 조회는 테이블 잠금을 기다린다).
+    #[tokio::test]
+    async fn edit_target_skips_details_with_returning() {
+        let (session, mut events, state) = started().await;
+        state.catalog.lock().unwrap().add_fake_items();
+        for (id, dialect) in [(1, SqlDialect::Postgres), (2, SqlDialect::Sqlite)] {
+            session.handle().load(
+                LoadId(id),
+                LoadTarget::EditTarget {
+                    statement: "select * from fake_items limit 5".into(),
+                    columns: fake_item_columns(),
+                    dialect,
+                },
+            );
+            assert!(
+                matches!(
+                    next(&mut events).await.result,
+                    Ok(Loaded::EditTarget(Ok(_)))
+                ),
+                "{dialect:?}"
+            );
+        }
+        let calls = state.catalog_calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|call| call.starts_with("details:")),
+            "{calls:?}"
+        );
+    }
+
+    /// `fake_items`의 고칠 대상을 `dialect`로 읽고, 값을 주지 않은 새 행을 어떻게 다시 읽는지 돌려준다.
+    async fn reread(
+        handle: &super::CatalogHandle,
+        id: u64,
+        dialect: SqlDialect,
+        events: &mut UnboundedReceiver<CatalogEvent>,
+    ) -> Reread {
+        handle.load(
+            LoadId(id),
+            LoadTarget::EditTarget {
+                statement: "select * from fake_items".into(),
+                columns: fake_item_columns(),
+                dialect,
+            },
+        );
+        let Ok(Loaded::EditTarget(Ok(target))) = next(events).await.result else {
+            panic!("고칠 대상이어야 한다");
+        };
+        target
+            .insert_row_sql(&[], dialect, &FixedOffset::UTC)
+            .expect("넣는 문장을 만든다")
+            .reread
     }
 }

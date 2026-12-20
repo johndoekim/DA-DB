@@ -7,8 +7,9 @@ mod keywords;
 
 use std::borrow::Cow;
 
+use crate::catalog::NameScope;
 use crate::sql_check::SqlDialect;
-use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED};
+use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED, SQLSERVER_RESERVED};
 
 /// `SELECT` 미리 보기가 가져오는 행 수.
 pub const PREVIEW_ROWS: u32 = 200;
@@ -24,6 +25,9 @@ pub const PREVIEW_ROWS: u32 = 200;
 /// 둘로 쓴다. 빈 이름은 ``` `` ```다.
 ///
 /// SQLite 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 `"`로 감싼다.
+///
+/// SQL Server 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 `[ ]`로 감싸고 안의 `]`는 `]]`로 쓴다. `"`와 달리
+/// `QUOTED_IDENTIFIER` 설정과 상관없다.
 #[must_use]
 pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
     match dialect {
@@ -48,6 +52,13 @@ pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 Cow::Owned(format!("`{}`", name.replace('`', "``")))
             }
         }
+        SqlDialect::SqlServer => {
+            if is_bare_any_case(name, SQLSERVER_RESERVED) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(format!("[{}]", name.replace(']', "]]")))
+            }
+        }
     }
 }
 
@@ -65,12 +76,26 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
     )
 }
 
+/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름은
+/// 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
+#[must_use]
+pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDialect) -> String {
+    match scope {
+        NameScope::Schema => qualified_name(schema, name, dialect),
+        NameScope::Relation => quote_identifier(name, dialect).into_owned(),
+    }
+}
+
 /// 관계의 처음 [`PREVIEW_ROWS`]행을 보는 문장. 끝에 `;`를 붙인다.
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
     match dialect {
         SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => format!(
             "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
+            qualified_name(schema, relation, dialect)
+        ),
+        SqlDialect::SqlServer => format!(
+            "SELECT TOP ({PREVIEW_ROWS}) * FROM {};",
             qualified_name(schema, relation, dialect)
         ),
     }
@@ -108,6 +133,7 @@ pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
         SqlDialect::Postgres => QUOTED_KEYWORDS.binary_search(&word).is_ok(),
         SqlDialect::MySql => MYSQL_RESERVED.binary_search(&word).is_ok(),
         SqlDialect::Sqlite => SQLITE_RESERVED.binary_search(&word).is_ok(),
+        SqlDialect::SqlServer => SQLSERVER_RESERVED.binary_search(&word).is_ok(),
     }
 }
 
@@ -116,7 +142,8 @@ mod tests {
     use std::borrow::Cow;
 
     use super::keywords::QUOTED_KEYWORDS;
-    use super::{preview_select, qualified_name, quote_identifier};
+    use super::{preview_select, qualified_name, quote_identifier, scoped_name};
+    use crate::catalog::NameScope;
     use crate::sql_check::SqlDialect;
 
     const PG: SqlDialect = SqlDialect::Postgres;
@@ -184,6 +211,27 @@ mod tests {
         );
     }
 
+    /// 스키마 안의 이름은 `스키마.이름`, 관계 안의 이름은 이름만이다. 둘 다 방언의 따옴표 규칙을 따른다.
+    #[test]
+    fn scoped_name_follows_name_scope() {
+        assert_eq!(
+            scoped_name(NameScope::Schema, "app", "Orders_idx", PG),
+            "app.\"Orders_idx\""
+        );
+        assert_eq!(
+            scoped_name(NameScope::Relation, "app", "orders_pkey", PG),
+            "orders_pkey"
+        );
+        assert_eq!(
+            scoped_name(NameScope::Schema, "my db", "trg", SqlDialect::MySql),
+            "`my db`.trg"
+        );
+        assert_eq!(
+            scoped_name(NameScope::Relation, "main", "a\"b", SqlDialect::Sqlite),
+            "\"a\"\"b\""
+        );
+    }
+
     const MY: SqlDialect = SqlDialect::MySql;
 
     #[test]
@@ -204,6 +252,41 @@ mod tests {
             assert_eq!(quote_identifier(name, MY), expected, "{name}");
         }
         assert!(matches!(quote_identifier("orders", MY), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn sqlserver_quote_identifier() {
+        const MS: SqlDialect = SqlDialect::SqlServer;
+        for (name, quoted) in [
+            ("Orders", "Orders"),
+            ("_x$1", "_x$1"),
+            ("user", "[user]"),
+            ("RowCount", "[RowCount]"),
+            ("my table", "[my table]"),
+            ("a]b", "[a]]b]"),
+            ("1a", "[1a]"),
+            ("주문", "[주문]"),
+            ("", "[]"),
+        ] {
+            assert_eq!(quote_identifier(name, MS), quoted);
+        }
+        assert_eq!(
+            preview_select("dbo", "Order", MS),
+            "SELECT TOP (200) * FROM dbo.[Order];"
+        );
+        let reserved = super::keywords::SQLSERVER_RESERVED;
+        assert!(reserved.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            reserved
+                .iter()
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        );
+        // 이름으로 쓸 수 없는 단어는 키워드 후보에도 있다.
+        let keywords = crate::completion_keywords(MS);
+        for word in reserved {
+            let upper = word.to_ascii_uppercase();
+            assert!(keywords.binary_search(&upper.as_str()).is_ok(), "{word}");
+        }
     }
 
     #[test]

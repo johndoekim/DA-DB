@@ -13,6 +13,17 @@ use crate::packet::Packets;
 
 /// `COM_QUERY` 명령 바이트.
 pub(crate) const COM_QUERY: u8 = 0x03;
+/// `COM_QUIT` 명령 바이트. 서버는 답하지 않고 연결을 닫는다.
+const COM_QUIT: u8 = 0x01;
+
+/// 서버에 끝 인사(`COM_QUIT`)를 보낸다. 인사 없이 끊으면 서버가 `Aborted_clients`를 늘리고 `MariaDB`는 로그에 경고를
+/// 남긴다(#75). 답을 기다리지 않는다.
+pub(crate) async fn send_quit<S: AsyncRead + AsyncWrite + Unpin>(
+    packets: &mut Packets<S>,
+) -> io::Result<()> {
+    packets.reset_seq();
+    packets.write(&[COM_QUIT]).await
+}
 
 /// 결과 없는 문장이 끝났다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

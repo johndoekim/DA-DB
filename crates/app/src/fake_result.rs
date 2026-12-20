@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ColumnInfo, ColumnKind, Date, ResultChunk, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{
+    ColumnInfo, ColumnKind, ColumnOrigin, Date, OriginName, ResultChunk, Time, Timestamp,
+    TimestampTz, Value,
+};
 
 /// 가짜 결과의 행 수.
 pub const FAKE_ROWS: usize = 100_000;
@@ -67,10 +70,52 @@ pub fn fake_columns() -> Arc<[ColumnInfo]> {
         .collect()
 }
 
+/// [`fake_columns`]에 출처(`public.fake_items.<열>`)를 붙인 열(#71). `select * from fake_items …`의 열이다.
+pub fn fake_item_columns() -> Arc<[ColumnInfo]> {
+    COLUMNS
+        .iter()
+        .map(|&(name, db_type, kind)| {
+            ColumnInfo::new(name, db_type, kind).with_origin(Some(ColumnOrigin::Named(
+                OriginName::new("public", "fake_items", name),
+            )))
+        })
+        .collect()
+}
+
+/// [`fake_item_columns`]와 같고 마지막 열(`note_ko`)만 출처가 없다. 테이블 열이 아닌 식 열이 든 결과다(#104).
+pub fn calc_item_columns() -> Arc<[ColumnInfo]> {
+    let mut columns = fake_item_columns().to_vec();
+    if let Some(last) = columns.pop() {
+        columns.push(last.with_origin(None));
+    }
+    columns.into()
+}
+
+/// 첫 열 이름만 [`fake_columns`]와 다른 열(#83 다시 실행한 결과의 열이 바뀐 경우).
+pub fn renamed_fake_columns() -> Arc<[ColumnInfo]> {
+    COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(index, &(name, db_type, kind))| {
+            ColumnInfo::new(if index == 0 { "renamed_id" } else { name }, db_type, kind)
+        })
+        .collect()
+}
+
 /// `start_row`행부터 `rows`행을 만든다.
 pub fn fake_chunk(start_row: usize, rows: usize) -> ResultChunk {
     let mut values = Vec::with_capacity(rows * COLUMNS.len());
     for row in start_row..start_row + rows {
+        values.extend((0..COLUMNS.len()).map(|col| fake_value(row, col)));
+    }
+    ResultChunk::new(COLUMNS.len(), values).expect("가짜 묶음은 늘 열 20개씩 채운다")
+}
+
+/// 행이 `total`개인 결과를 `id` 내림차순으로 받을 때(서버에서 정렬, #82), `start_row`번째부터 `rows`행을 만든다.
+pub fn fake_chunk_descending(total: usize, start_row: usize, rows: usize) -> ResultChunk {
+    let mut values = Vec::with_capacity(rows * COLUMNS.len());
+    for shown in start_row..start_row + rows {
+        let row = total - 1 - shown;
         values.extend((0..COLUMNS.len()).map(|col| fake_value(row, col)));
     }
     ResultChunk::new(COLUMNS.len(), values).expect("가짜 묶음은 늘 열 20개씩 채운다")

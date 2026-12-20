@@ -12,6 +12,7 @@ mod catalog;
 mod columns;
 mod command;
 mod connection;
+mod ddl;
 mod decode;
 mod error;
 mod handshake;
@@ -141,7 +142,7 @@ impl Driver for MySqlDriver {
 async fn apply_read_only(conn: &mut MySqlConnection) -> Result<(), ConnectError> {
     conn.command("SET SESSION TRANSACTION READ ONLY")
         .await
-        .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+        .map_err(read_only_failed)?;
     let applied = match conn
         .single_value("SELECT @@SESSION.transaction_read_only")
         .await
@@ -152,11 +153,20 @@ async fn apply_read_only(conn: &mut MySqlConnection) -> Result<(), ConnectError>
         }
         other => other,
     }
-    .map_err(|_| ConnectError::ReadOnlyNotApplied)?;
+    .map_err(read_only_failed)?;
     if applied == Some(Value::Int(1)) {
         Ok(())
     } else {
         Err(ConnectError::ReadOnlyNotApplied)
+    }
+}
+
+/// 읽기 전용을 걸거나 확인하지 못했다. 연결이 끊긴 것은 연결 실패로 알리고, 서버가 받지 않은 것만 읽기 전용을 걸지
+/// 못한 것(연결 풀러 안내)으로 본다(#75).
+fn read_only_failed(err: QueryError) -> ConnectError {
+    match err {
+        QueryError::ConnectionLost(_) => unreachable(err),
+        _ => ConnectError::ReadOnlyNotApplied,
     }
 }
 

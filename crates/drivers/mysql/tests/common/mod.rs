@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, NetworkTarget,
-    Password, QueryError, Route, Target, TlsMode, Value,
+    Password, QueryError, ResultStream, Route, Target, TlsMode, Value,
 };
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
@@ -28,6 +28,10 @@ pub const CHUNK: ChunkLimit = ChunkLimit {
 };
 
 const DOCKER_HINT: &str = "Docker가 켜져 있어야 한다: Docker Desktop을 켜고 다시 실행한다";
+
+/// 컨테이너가 준비될 때까지 기다리는 한도. 한 테스트 파일이 컨테이너 여러 개를 함께 띄우면 MySQL 서버 시작이
+/// 기본 한도(60초)를 넘을 때가 있다(#75).
+const STARTUP: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Server {
@@ -99,6 +103,7 @@ pub async fn start(server: Server) -> Running {
                 .with_tag(tag)
                 .with_env_var("MYSQL_USER", USER)
                 .with_env_var("MYSQL_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP)
                 .start()
                 .await
                 .expect(DOCKER_HINT),
@@ -108,6 +113,7 @@ pub async fn start(server: Server) -> Running {
                 .with_tag(tag)
                 .with_env_var("MARIADB_USER", USER)
                 .with_env_var("MARIADB_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP)
                 .start()
                 .await
                 .expect(DOCKER_HINT),
@@ -127,6 +133,11 @@ pub async fn all_rows(conn: &mut dyn Connection, sql: &str) -> Vec<Vec<Value>> {
     let Execution::Rows(mut stream) = conn.execute(sql).await.expect("실행해야 한다") else {
         panic!("열 있는 결과여야 한다: {sql}");
     };
+    remaining_rows(stream.as_mut()).await
+}
+
+/// 지금 결과의 남은 행.
+pub async fn remaining_rows(stream: &mut dyn ResultStream) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     while let Some(chunk) = stream.next_chunk(CHUNK).await.expect("행을 받아야 한다") {
         rows.extend((0..chunk.row_count()).map(|ix| chunk.row(ix).expect("행이 있다").to_vec()));

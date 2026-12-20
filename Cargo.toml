@@ -8,6 +8,7 @@ members = [
     "crates/drivers/postgres",
     "crates/drivers/registry",
     "crates/drivers/sqlite",
+    "crates/drivers/sqlserver",
     "crates/ssh",
 ]
 resolver = "3"
@@ -67,11 +68,18 @@ serde_json = "1"
 dirs = "6"
 # OS 키체인. keyring 묶음 크레이트 대신 공통 크레이트와 OS별 저장소를 직접 쓴다(#18 수행계획서 4.3절).
 keyring-core = "1"
-windows-native-keyring-store = "1"
+# 기본 기능 `search`(정규식으로 항목 찾기)는 쓰지 않는다(#72).
+windows-native-keyring-store = { version = "1", default-features = false }
 # PC 시간대(app의 timestamptz 표시, #21). GPUI Kit이 이미 같은 버전과 clock 기능으로 실행 파일에 넣고 있다.
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 셀 글자를 글자 묶음(grapheme) 경계에서 자른다(core, #23). GPUI가 이미 같은 버전을 실행 파일에 넣고 있다.
 unicode-segmentation = "1.13"
+# 버린 비밀번호를 메모리에서 0으로 덮는다(core, #72). 키링·russh·rustls가 이미 같은 버전을 쓴다.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# DBeaver 비밀번호 파일 풀기(dadb-config, #74): AES-128-CBC와 PKCS#7 채우기. russh가 이미 같은 버전을 쓴다(pkcs5,
+# aes-gcm)라 새 패키지는 없다.
+aes = "0.9"
+cbc = "0.2"
 # 자동완성 후보 타입(CompletionItem, app, #25). GPUI Kit이 쓰는 같은 버전이라 새 패키지가 아니다. GPUI Kit은
 # Position 말고는 다시 내보내지 않아 직접 의존한다. 버전은 GPUI Kit을 올릴 때 함께 맞춘다.
 lsp-types = "=0.97.0"
@@ -81,6 +89,8 @@ tempfile = "3"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 # 테스트용 인증서(dev 전용). 기본 기능이 ring이다.
 rcgen = "0.14"
+# 앱이 직접 쓴 XLSX(ZIP)를 다른 구현으로 읽어 보는 테스트(dev 전용, #83). 풀기만 하므로 flate2 백엔드만 켠다.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.clippy]
 # 기본 그룹(correctness, suspicious, style, complexity, perf)은 따로 켜지 않아도 켜져 있다.

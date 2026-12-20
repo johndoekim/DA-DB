@@ -3,11 +3,14 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use dadb_core::{AccessMode, Connection, Execution, QueryError, Value};
+use dadb_core::{AccessMode, ConnectError, Connection, Driver as _, Execution, QueryError, Value};
+use dadb_driver_mysql::MySqlDriver;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
 use common::{
-    MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Running, Server, all_rows,
-    command, connect, start,
+    MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, NetConfig as _, Running,
+    Server, all_rows, command, connect, start,
 };
 
 async fn run(conn: &mut dyn Connection, sql: &str) -> Result<(), QueryError> {
@@ -171,5 +174,80 @@ async fn read_write_connection_can_write() {
     assert_eq!(
         command(conn.as_mut(), "INSERT INTO rw VALUES (1)").await,
         Some(1)
+    );
+}
+
+/// 인증과 앞 설정 문장은 그대로 잇고, 클라이언트가 읽기 전용을 거는 문장을 보내면 양쪽을 끊는 프록시.
+async fn start_cut_at_read_only_proxy(host: String, port: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("프록시가 포트를 열 수 있어야 한다");
+    let proxy_port = listener
+        .local_addr()
+        .expect("프록시 주소를 알아야 한다")
+        .port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(relay_until_read_only(client, host.clone(), port));
+        }
+    });
+    proxy_port
+}
+
+async fn relay_until_read_only(client: TcpStream, host: String, port: u16) {
+    let server = TcpStream::connect((host.as_str(), port))
+        .await
+        .expect("프록시가 서버에 닿아야 한다");
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let to_client =
+        tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
+    // 패킷은 길이(3바이트, 리틀 엔디언)와 순번(1바이트) 뒤에 내용이 온다. `COM_QUERY`는 내용의 첫 바이트가 3이다.
+    loop {
+        let mut header = [0_u8; 4];
+        if client_read.read_exact(&mut header).await.is_err() {
+            break;
+        }
+        let length =
+            usize::from(header[0]) | usize::from(header[1]) << 8 | usize::from(header[2]) << 16;
+        let mut payload = vec![0_u8; length];
+        client_read
+            .read_exact(&mut payload)
+            .await
+            .expect("패킷을 읽어야 한다");
+        let sets_read_only =
+            payload.first() == Some(&3) && payload.windows(9).any(|window| window == b"READ ONLY");
+        if sets_read_only {
+            break;
+        }
+        server_write
+            .write_all(&header)
+            .await
+            .expect("패킷을 넘겨야 한다");
+        server_write
+            .write_all(&payload)
+            .await
+            .expect("패킷을 넘겨야 한다");
+    }
+    to_client.abort();
+}
+
+/// 읽기 전용을 거는 사이 연결이 끊기면 연결 실패다. 연결 풀러 안내(`ReadOnlyNotApplied`)는 서버가 설정을 받지
+/// 않았을 때만이다(#75, 20-7).
+#[tokio::test]
+async fn read_only_lost_connection_is_not_pooler() {
+    let running = start(Server::MariaDb(MARIADB_LATEST)).await;
+    let mut config = running.config().await;
+    config.net().port =
+        start_cut_at_read_only_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
+    config.net().host = "127.0.0.1".into();
+    config.access = AccessMode::ReadOnly;
+
+    let result = MySqlDriver.connect(&config).await;
+
+    assert!(
+        matches!(result, Err(ConnectError::Unreachable(_))),
+        "{:?}",
+        result.err()
     );
 }

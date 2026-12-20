@@ -182,6 +182,7 @@ async fn large_result_is_not_read_ahead() {
 
     assert!(received < 10_000_000, "{received}");
     println!("취소 전까지 받은 행: {received}");
+    cancel.reset();
     assert_eq!(
         all_rows(&mut *conn, "SELECT 1::int4").await,
         vec![vec![Value::Int(1)]]

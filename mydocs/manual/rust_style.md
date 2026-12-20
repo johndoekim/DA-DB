@@ -178,7 +178,7 @@ allow-print-in-tests = true
 
 # pedantic의 doc_markdown이 DB 제품 이름을 코드 식별자로 보고 백틱을 요구하지 않게 한다.
 # ".."은 clippy 기본 목록을 유지한다는 뜻이다.
-doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","DuckDB","MongoDB"]
+doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","DuckDB","MongoDB","DBeaver"]
 ```
 
 **pedantic 예외 (#6, #7에서 확정)**

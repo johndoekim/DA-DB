@@ -4,14 +4,16 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection,
-    Execution, QueryError, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
+    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
+    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
     TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
 use crate::cancel::SqliteCancelHandle;
 use crate::catalog;
+use crate::ddl;
 use crate::error::{query_error, worker_gone};
 use crate::worker::{Executed, OpenResult, Request};
 
@@ -113,6 +115,7 @@ impl Connection for SqliteConnection {
                 columns,
                 result,
                 finished: false,
+                fully_read: false,
             })),
             // 트랜잭션 전체를 되돌리는 에러 뒤의 COMMIT은 "트랜잭션이 없다"는 에러다. 에러 없이 롤백으로
             // 끝나는 COMMIT은 없다.
@@ -147,6 +150,43 @@ impl Connection for SqliteConnection {
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         self.lookup(catalog::schemas).await
     }
+
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
+    }
+
+    async fn objects(
+        &mut self,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
+    ) -> Result<Vec<ObjectInfo>, QueryError> {
+        // SQLite에는 스키마 묶음(함수 등)이 없다.
+        let ObjectScope::Relation { schema, relation } = scope else {
+            return Ok(Vec::new());
+        };
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| catalog::objects(conn, &schema, &relation, group))
+            .await
+    }
+
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
+    }
+
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        let wanted = ddl::Wanted::of(target);
+        self.lookup(move |conn| ddl::ddl(conn, &wanted)).await
+    }
+
+    async fn relation_details(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Option<RelationDetails>, QueryError> {
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| ddl::relation_details(conn, &schema, &relation))
+            .await
+    }
 }
 
 struct SqliteResultStream<'c> {
@@ -156,6 +196,8 @@ struct SqliteResultStream<'c> {
     result: OpenResult,
     /// 끝이나 에러를 이미 돌려받았다.
     finished: bool,
+    /// 남은 행을 모두 미리 읽어 두었다(28-8).
+    fully_read: bool,
 }
 
 #[async_trait::async_trait]
@@ -181,6 +223,7 @@ impl ResultStream for SqliteResultStream<'_> {
         match answered {
             Ok(chunk) => {
                 self.finished = chunk.finished;
+                self.fully_read = chunk.read_all;
                 Ok(chunk.rows)
             }
             Err(err) => {
@@ -192,5 +235,9 @@ impl ResultStream for SqliteResultStream<'_> {
 
     fn finished(&self) -> bool {
         self.finished
+    }
+
+    fn fully_read(&self) -> bool {
+        self.fully_read
     }
 }
