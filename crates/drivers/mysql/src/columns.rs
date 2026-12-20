@@ -39,11 +39,11 @@ fn origin(column: &Column) -> Option<OriginName> {
             .filter(|text| !text.is_empty())
             .map(Box::<str>::from)
     };
-    Some(OriginName {
-        schema: text(column.schema_ref())?,
-        relation: text(column.org_table_ref())?,
-        column: text(column.org_name_ref())?,
-    })
+    Some(OriginName::new(
+        text(column.schema_ref())?,
+        text(column.org_table_ref())?,
+        text(column.org_name_ref())?,
+    ))
 }
 
 /// 길이 정수: (값, 쓴 바이트 수). NULL 표시(`0xFB`), 쓰지 않는 표시(`0xFF`), 모자란 입력은 `None`이다.

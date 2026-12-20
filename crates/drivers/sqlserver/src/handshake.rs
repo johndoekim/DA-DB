@@ -23,6 +23,8 @@ pub(crate) struct Established {
     pub reader: Reader<ReadHalf<Stream>>,
     pub sender: Sender<WriteHalf<Stream>>,
     pub transport: Transport,
+    /// 지금 쓰는 DB.
+    pub database: Box<str>,
 }
 
 /// 서버에 연결하고 로그인까지 마친다. 시간 제한은 부르는 쪽이 건다.
@@ -58,9 +60,10 @@ pub(crate) async fn establish(
 
     let (read, write) = tokio::io::split(stream);
     let mut reader = Reader::new(read);
-    let packet_size = log_in(&mut reader).await?;
+    let (packet_size, database) = log_in(&mut reader).await?;
     Ok(Established {
         reader,
+        database,
         sender: Sender::new(write, packet_size),
         transport,
     })
@@ -120,10 +123,13 @@ async fn start_tls(
     Ok(tls)
 }
 
-/// 로그인 응답을 끝까지 읽고 서버와 맞춘 패킷 크기를 돌려준다.
-async fn log_in(reader: &mut Reader<impl AsyncRead + Unpin>) -> Result<u16, ConnectError> {
+/// 로그인 응답을 끝까지 읽고 서버와 맞춘 패킷 크기와, 들어간 DB의 이름을 돌려준다.
+async fn log_in(
+    reader: &mut Reader<impl AsyncRead + Unpin>,
+) -> Result<(u16, Box<str>), ConnectError> {
     let mut messages = Messages::default();
     let mut packet_size = LOGIN_PACKET_SIZE;
+    let mut database = Box::default();
     let mut accepted = false;
     let mut routed = None;
     loop {
@@ -142,6 +148,7 @@ async fn log_in(reader: &mut Reader<impl AsyncRead + Unpin>) -> Result<u16, Conn
                             .filter(|size| PACKET_SIZES.contains(size))
                             .ok_or_else(|| unreachable("서버가 정한 패킷 크기가 맞지 않는다"))?;
                     }
+                    Token::EnvChange(EnvChange::Database(name)) => database = name,
                     Token::EnvChange(EnvChange::Routing { host, port }) => {
                         routed = Some(format!("{host}:{port}"));
                     }
@@ -172,7 +179,7 @@ async fn log_in(reader: &mut Reader<impl AsyncRead + Unpin>) -> Result<u16, Conn
     if !accepted {
         return Err(unreachable("서버의 로그인 응답이 맞지 않는다"));
     }
-    Ok(packet_size)
+    Ok((packet_size, database))
 }
 
 #[cfg(test)]
@@ -214,7 +221,7 @@ mod tests {
             let response = login_response(size);
             let result = log_in(&mut Reader::new(&response[..])).await;
             assert_eq!(
-                result.ok().map(|size| size.to_string()).as_deref(),
+                result.ok().map(|(size, _)| size.to_string()).as_deref(),
                 accepted.then_some(size),
                 "{size}"
             );

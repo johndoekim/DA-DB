@@ -10,16 +10,19 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SqlDialect, TransactionStatus, TransactionWatch, Transport, Value, is_commit,
+    AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
+    CommitMode, Connection, Ddl, DdlTarget, DescribedStatement, Execution, GroupParent, NameScope,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
+    Transport, Value, is_commit,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
 
 use crate::cancel::{Link, SqlServerCancelHandle};
+use crate::catalog;
 use crate::cursor::{ReadError, push_utf16};
+use crate::ddl;
 use crate::decode;
 use crate::error::{Kind, Messages, lost, unexpected};
 use crate::handshake::Established;
@@ -60,6 +63,8 @@ pub(crate) struct SqlServerConnection {
     transport: Transport,
     access: AccessMode,
     commit: CommitMode,
+    /// 지금 쓰는 DB. `USE`로 바뀐다.
+    database: Box<str>,
     response: Response,
     /// 지금 결과의 열. 행을 읽고 건너뛸 때 쓴다.
     columns: Vec<Column>,
@@ -160,6 +165,7 @@ impl SqlServerConnection {
             transport: established.transport,
             access,
             commit: CommitMode::Auto,
+            database: established.database,
             response: Response::Idle,
             columns: Vec::new(),
             opening: false,
@@ -366,6 +372,7 @@ impl SqlServerConnection {
             Token::EnvChange(change) => match change {
                 EnvChange::TransactionBegan(id) => self.in_transaction(*id),
                 EnvChange::TransactionEnded => self.in_transaction(0),
+                EnvChange::Database(name) => self.database = std::mem::take(name),
                 _ => {}
             },
             Token::Columns(None) | Token::LoginAck | Token::Skipped => {}
@@ -490,10 +497,14 @@ impl Connection for SqlServerConnection {
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.start(sql).await?;
         if self.next_rows(sql).await? {
-            return Ok(Execution::Rows(Box::new(SqlServerResultStream {
-                columns: column_infos(&self.columns),
-                conn: self,
+            let statement = Arc::new(DescribedStatement {
+                database: self.database.clone(),
                 sql: sql.into(),
+            });
+            return Ok(Execution::Rows(Box::new(SqlServerResultStream {
+                columns: column_infos(&self.columns, Some(&statement)),
+                conn: self,
+                statement,
                 state: StreamState::Rows,
             })));
         }
@@ -509,54 +520,59 @@ impl Connection for SqlServerConnection {
         })
     }
 
-    // 카탈로그는 다음 작업(#77)에서 넣는다. 그때까지 스키마 트리는 비어 있다.
-
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::schemas(self).await
     }
 
-    async fn relations(&mut self, _schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
-        Ok(Vec::new())
+    async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
+        catalog::relations(self, schema).await
     }
 
     async fn columns(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Vec<ColumnMeta>, QueryError> {
-        Ok(Vec::new())
+        catalog::columns(self, schema, relation).await
     }
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::search_path(self).await
     }
 
-    fn object_groups(&self, _parent: GroupParent) -> &'static [ObjectGroup] {
-        &[]
+    fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
+        catalog::object_groups(parent)
     }
 
     async fn objects(
         &mut self,
-        _scope: ObjectScope<'_>,
-        _group: ObjectGroup,
+        scope: ObjectScope<'_>,
+        group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
-        Ok(Vec::new())
+        catalog::objects(self, scope, group).await
     }
 
-    fn name_scope(&self, _group: ObjectGroup) -> NameScope {
-        NameScope::Schema
+    fn name_scope(&self, group: ObjectGroup) -> NameScope {
+        catalog::name_scope(group)
     }
 
-    async fn ddl(&mut self, _target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
-        Ok(Ddl::Missing)
+    async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError> {
+        ddl::ddl(self, target).await
     }
 
     async fn relation_details(
         &mut self,
-        _schema: &str,
-        _relation: &str,
+        schema: &str,
+        relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
-        Ok(None)
+        ddl::relation_details(self, schema, relation).await
+    }
+
+    async fn column_origins(
+        &mut self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Option<OriginName>>, QueryError> {
+        catalog::column_origins(self, columns).await
     }
 }
 
@@ -564,8 +580,8 @@ impl Connection for SqlServerConnection {
 struct SqlServerResultStream<'c> {
     conn: &'c mut SqlServerConnection,
     columns: Arc<[ColumnInfo]>,
-    /// 보낸 글. 에러의 줄 번호를 위치로 바꿀 때 쓴다.
-    sql: Box<str>,
+    /// 보낸 글과 그때의 DB. 에러의 줄 번호를 위치로 바꿀 때와 열의 출처를 물을 때 쓴다.
+    statement: Arc<DescribedStatement>,
     state: StreamState,
 }
 
@@ -583,11 +599,23 @@ enum StreamState {
     Over,
 }
 
-fn column_infos(columns: &[Column]) -> Arc<[ColumnInfo]> {
+/// 화면에 줄 열들. `statement`는 이 열들이 첫 결과인 문장이다. 서버는 문장의 첫 결과만 설명하므로 뒤의 결과에는 없다.
+fn column_infos(
+    columns: &[Column],
+    statement: Option<&Arc<DescribedStatement>>,
+) -> Arc<[ColumnInfo]> {
     columns
         .iter()
         .filter(|column| !column.hidden)
-        .map(|column| ColumnInfo::new(column.name.clone(), column.ty.name(), column.ty.kind()))
+        .enumerate()
+        .map(|(index, column)| {
+            let origin = statement.map(|statement| ColumnOrigin::Described {
+                statement: Arc::clone(statement),
+                column: index,
+            });
+            ColumnInfo::new(column.name.clone(), column.ty.name(), column.ty.kind())
+                .with_origin(origin)
+        })
         .collect()
 }
 
@@ -660,7 +688,7 @@ impl SqlServerResultStream<'_> {
         // 마지막 결과면 에러가 남았는지 바로 본다. 그래야 다 받은 작은 결과가 끝난 것으로 보이고, 행을 받다 난 에러가
         // 이 결과의 에러로 전해진다.
         if matches!(self.state, StreamState::LastRead) {
-            self.state = match (self.conn.finish(&self.sql).await, &chunk) {
+            self.state = match (self.conn.finish(&self.statement.sql).await, &chunk) {
                 (Ok(()), _) => StreamState::Over,
                 // 에러보다 먼저 받은 행을 버리지 않는다. 에러는 다음 호출이 알린다. 취소는 바로 알린다.
                 (Err(err), Some(_)) if !matches!(err, QueryError::Cancelled) => {
@@ -697,9 +725,9 @@ impl ResultStream for SqlServerResultStream<'_> {
         if !matches!(self.state, StreamState::Finished) {
             return Ok(false);
         }
-        match self.conn.next_rows(&self.sql).await {
+        match self.conn.next_rows(&self.statement.sql).await {
             Ok(true) => {
-                self.columns = column_infos(&self.conn.columns);
+                self.columns = column_infos(&self.conn.columns, None);
                 self.state = StreamState::Rows;
                 Ok(true)
             }

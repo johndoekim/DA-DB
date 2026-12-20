@@ -4,7 +4,7 @@ use crate::catalog::{
     IndexKey, Nullability, ObjectDetail, ObjectInfo,
 };
 use crate::result::OriginName;
-use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
+use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
 
 #[expect(
     clippy::unnecessary_wraps,
@@ -24,6 +24,7 @@ fn app_t(columns: &[&str]) -> Vec<Option<OriginName>> {
 
 fn relation(schema: &str, relation: &str) -> EditRelation {
     EditRelation {
+        database: None,
         schema: schema.into(),
         relation: relation.into(),
     }
@@ -119,6 +120,53 @@ fn relation_names_follow_the_dialect() {
     assert_eq!(
         edit_relation("SELECT id FROM main.t", Sqlite, &[from("main", "t", "id")]),
         Ok(relation("main", "t"))
+    );
+}
+
+/// T-SQL에서는 DB까지 적은 이름도 같은 테이블이다(관리 도구가 만드는 조회가 그렇다). 출처의 DB는 대상에 남는다.
+#[test]
+fn tsql_names_may_include_the_database() {
+    let origins: Vec<_> = app_t(&["id"])
+        .into_iter()
+        .map(|origin| origin.map(|origin| origin.in_database("shop")))
+        .collect();
+    let mut expected = relation("app", "t");
+    expected.database = Some("shop".into());
+    for sql in [
+        "SELECT TOP (1000) [id] FROM [shop].[app].[t]",
+        "SELECT id FROM shop . app . t AS x WITH (NOLOCK) WHERE id > 1",
+        "SELECT id FROM t",
+        "SELECT id FROM t FOR JSON AUTO",
+    ] {
+        assert_eq!(
+            edit_relation(sql, SqlServer, &origins),
+            Ok(expected.clone()),
+            "{sql}"
+        );
+    }
+    for sql in [
+        // 지난 행이다. 고치면 지금의 행이 바뀐다.
+        "SELECT id FROM app.t FOR SYSTEM_TIME AS OF '2026-01-01' x",
+        "SELECT id FROM app.t for system_time all",
+        "SELECT id FROM shop..t",
+        "SELECT id FROM far.shop.app.t",
+    ] {
+        assert_eq!(
+            edit_relation(sql, SqlServer, &origins),
+            Err(NotEditable::NotOneRelation),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        edit_relation("SELECT id FROM shop.app.t", Postgres, &app_t(&["id"])),
+        Err(NotEditable::NotOneRelation)
+    );
+    // DB만 다른 두 열.
+    let mut two = origins;
+    two.extend(app_t(&["name"]));
+    assert_eq!(
+        edit_relation("SELECT id, name FROM t", SqlServer, &two),
+        Err(NotEditable::OtherRelation)
     );
 }
 
@@ -251,8 +299,7 @@ fn target_uses_the_first_key_found_in_the_result() {
     assert_eq!(
         edit_target(relation("app", "t"), &origins, &keys, Postgres),
         Ok(EditTarget {
-            schema: "app".into(),
-            relation: "t".into(),
+            table: relation("app", "t"),
             columns: [
                 Some("name".into()),
                 None,

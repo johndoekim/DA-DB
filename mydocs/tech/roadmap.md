@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/roadmap.md
-last_verified: 2026-12-19
+last_verified: 2026-12-20
 ---
 
 # 단계별 범위
@@ -103,6 +103,7 @@ last_verified: 2026-12-19
 - #104에서 행 추가를 만들었다(2026-12-14, [아키텍처](architecture.md#셀-편집) "셀 편집"의 "행 추가"). 고칠 수 있는 결과의 표 끝에 새 행을 더하고(Alt+Insert), 같은 변경 목록과 저장 길로 `UPDATE`·`DELETE` 뒤에 `INSERT`를 보낸다. 넣은 행은 PostgreSQL·SQLite는 `RETURNING`, MySQL은 준 키나 `LAST_INSERT_ID()`로 다시 읽어 서버가 정한 값(자동 번호, 기본값)을 표에 보인다. 다시 읽지 못한 행은 표에 넣지 않고 알린다. #77·#78의 드라이버도 다시 읽는 방법(방언)을 정해야 한다.
 - #75에서 실행·드라이버의 P1 남은 일 21개를 고쳤다(2026-12-14, [아키텍처](architecture.md#driver-trait) "Driver trait", "PostgreSQL 드라이버의 연결과 실행"·"타입 대응", "MySQL 드라이버의 연결과 실행"). PostgreSQL은 범위 밖 `timestamp`와 새 타입(`macaddr`, 기하 타입, `tsvector` 등)을 글로 보이고 값의 중첩을 32겹까지 받는다. MySQL은 닫을 때 끝 인사(`COM_QUIT`)를 보내고 취소 연결은 DB 없이 연다. 문장 판별은 `TRUNCATE PARTITION`을 묻고 `begin`·`end` 같은 이름에 본문 모드를 켜지 않는다. 확인 창은 위험한 줄을 보인다. 끊긴 까닭(서버 메시지)을 보이고, 취소는 앞 결과를 버리는 동안에도 다음 문장을 보내지 않으며, 느리거나 실패한 취소 요청을 알린다. #76·#77·#78의 드라이버는 `execute`에서 취소 표시를 보고(`CancelHandle::reset` 계약), 끝 인사가 있으면 `Connection::close`를, 남은 행을 미리 다 받으면 `ResultStream::fully_read`를 구현한다.
 - #76에서 SQL Server 드라이버의 연결·실행·취소를 만들었다(2026-12-19, [아키텍처](architecture.md#sql-server-드라이버의-연결과-실행) "SQL Server 드라이버의 연결과 실행"). 처음 안 `tiberius-ng` 대신 TDS를 직접 말한다([기술 스택](tech_stack.md)). 문장 하나의 결과 여럿(`ResultStream::next_result`, 탭 `2-1`·`2-2`)은 MySQL `CALL`에도 된다. `GO`와 MySQL `DELIMITER`를 구분 줄로 알아듣는다. 드라이버를 더하는 데 app은 고치지 않았다(결과 여럿을 보이는 화면과 측정 모드의 드라이버 고르기는 따로 더했다). #77은 빈 트리를 채운다: 카탈로그·DDL·결과 열 출처(서버의 `COLINFO`·`TABNAME` 토큰을 쓸 수 있는지 본다)·자동완성 함수 목록.
+- #77에서 SQL Server의 트리·DDL·객체 정보·셀 편집·수동 커밋·자동완성을 만들었다(2026-12-20, [아키텍처](architecture.md#sql-server-드라이버의-카탈로그와-ddl) "SQL Server 드라이버의 카탈로그와 DDL"). 결과 열의 출처는 편집을 시작할 때 서버에 문장을 다시 묻는다. 토큰(`COLINFO`)으로 받으려면 서버가 키 열을 결과에 더해 읽어 사용자의 쿼리가 느려진다. DB마다 다른 저장 문장(`BEGIN`, 저장점)과 DDL 문장 나누기를 app에서 core로 옮겨, Oracle(#78)을 더할 때는 app을 고치지 않는다.
 - P2의 다른 이슈를 다 마쳐도 Oracle의 시작 조건이 채워지지 않으면 P3로 옮길지 정한다([기술 스택](tech_stack.md)).
 - 새 이슈 #60~#78은 #59에서, #81~#85는 #80에서 등록했다(2026-12-07). #104는 #71에서 행 추가를 나눠 등록했다(2026-12-13). #81~#85는 로드맵 밖 기능 제안을 받는 이슈로, 각각 그 코드를 먼저 고치는 이슈 바로 뒤에 두었다. 제목의 `Phase 2-N`은 등록할 때의 순서이고, 뒤에 순서가 바뀌어도 고치지 않는다.
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dadb_core::{CommitMode, ConnectionConfig, QueryError, TransactionStatus, Value};
+use dadb_core::{CommitMode, ConnectionConfig, QueryError, SqlDialect, TransactionStatus, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{RUN, config, connected, next_event, wait_for};
@@ -28,10 +28,18 @@ fn edits(count: usize) -> Vec<SaveSql> {
 }
 
 async fn connected_manual() -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
+    connected_in(SqlDialect::Postgres, CommitMode::Manual).await
+}
+
+async fn connected_in(
+    dialect: SqlDialect,
+    commit: CommitMode,
+) -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
     let driver = FakeDriver::default();
     let state = Arc::clone(&driver.state);
+    state.dialect.set(dialect).expect("방언을 한 번 정한다");
     let config = ConnectionConfig {
-        commit: CommitMode::Manual,
+        commit,
         ..config("pw")
     };
     let (session, events) = connect(Arc::new(driver), config, SessionOptions::default())
@@ -120,6 +128,83 @@ async fn save_in_auto_commit_wraps_in_transaction() {
     ));
     assert_eq!(executed(&state), with_edits(&["BEGIN"], 2, &["COMMIT"]));
     assert_eq!(session.transaction(), TransactionStatus::Idle);
+}
+
+/// SQL Server의 여는 문장은 영향받은 행 수를 다시 알리게 하고, 수동 커밋에서도 트랜잭션을 하나만 연다.
+#[tokio::test]
+async fn save_opens_transaction_in_sqlserver_words() {
+    let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
+    session.handle().save(SAVE, edits(2));
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::Committed)
+    ));
+    assert_eq!(
+        executed(&state),
+        with_edits(&["SET NOCOUNT OFF; BEGIN TRAN"], 2, &["COMMIT"])
+    );
+
+    let (session, mut events, state) =
+        connected_in(SqlDialect::SqlServer, CommitMode::Manual).await;
+    session.handle().save(SAVE, edits(1));
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::InTransaction)
+    ));
+    assert_eq!(
+        executed(&state),
+        with_edits(
+            &[
+                "SET NOCOUNT OFF; SET IMPLICIT_TRANSACTIONS OFF; BEGIN TRAN; \
+               SET IMPLICIT_TRANSACTIONS ON"
+            ],
+            1,
+            &[]
+        )
+    );
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+}
+
+/// 커밋했는데도 트랜잭션이 남으면(사용자가 `IMPLICIT_TRANSACTIONS`를 켰을 때 등) 커밋했다고 하지 않는다.
+#[tokio::test]
+async fn commit_that_leaves_a_transaction_is_not_committed() {
+    let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
+    state.commit_leaves_open.store(true, Ordering::SeqCst);
+    session.handle().save(SAVE, edits(1));
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::InTransaction)
+    ));
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+}
+
+/// SQL Server에는 저장점을 지우는 문장이 없다. 저장을 마쳐도 되돌려도 보내지 않는다.
+#[tokio::test]
+async fn sqlserver_savepoint_is_never_released() {
+    let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
+    begin(&session, &mut events).await;
+
+    session.handle().save(SAVE, edits(1));
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::InTransaction)
+    ));
+    let open = "SET NOCOUNT OFF; SAVE TRAN dadb_edit";
+    assert_eq!(executed_after(&state, 1), with_edits(&[open], 1, &[]));
+
+    state
+        .write_results
+        .lock()
+        .unwrap()
+        .push_back(FakeWrite::Fail(fake_server_error("23000", "duplicate key")));
+    session.handle().save(SAVE, edits(2));
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.undo, Undo::ToSavepoint), "{error:?}");
+    assert_eq!(
+        executed_after(&state, 3),
+        [open, &edit_sqls(1)[0], "ROLLBACK TRAN dadb_edit"]
+    );
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
 }
 
 /// 영향받은 행이 1이 아닌 문장에서 멈추고 롤백한다. 뒤 문장은 보내지 않는다.

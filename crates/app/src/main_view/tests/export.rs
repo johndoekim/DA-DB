@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use dadb_config::PasswordStorage;
-use dadb_core::{ColumnKind, CsvSeparator, FilterOp, RowFilter};
+use dadb_core::{ColumnKind, CsvSeparator, FilterOp, RowFilter, SqlDialect};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, Window};
 
@@ -238,7 +238,10 @@ fn pinned_tab_exports_with_its_dialect(cx: &mut TestAppContext) {
     run_sql(cx, handle, &view, "fake rows 2");
     click(cx, handle, "pin-tab");
     cx.run_until_parked();
-    state.mysql_dialect.store(true, Ordering::SeqCst);
+    state
+        .dialect
+        .set(SqlDialect::MySql)
+        .expect("방언을 한 번 정한다");
     connect_item(cx, handle, &view, &state, 1);
     run_sql(cx, handle, &view, "fake rows 2");
     let dir = tempfile::tempdir().expect("임시 폴더를 만든다");

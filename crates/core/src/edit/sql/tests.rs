@@ -1,16 +1,23 @@
 use super::{EditSqlError, InsertSql, Reread};
-use crate::edit::{AutoKey, EditTarget};
+use crate::edit::{AutoKey, EditRelation, EditTarget};
 use crate::export::write_sql_literal;
-use crate::sql_check::SqlDialect::{self, MySql, Postgres, Sqlite};
+use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
 use crate::value::{FixedOffset, TimestampTz, Value};
 
 const SEOUL: FixedOffset = FixedOffset::from_seconds(9 * 3600);
 
+fn table(schema: &str, relation: &str) -> EditRelation {
+    EditRelation {
+        database: None,
+        schema: schema.into(),
+        relation: relation.into(),
+    }
+}
+
 /// 결과 열 `[id, name, id + 1, "Mixed Case"]`, 키 `id`.
 fn target(schema: &str) -> EditTarget {
     EditTarget {
-        schema: schema.into(),
-        relation: "t".into(),
+        table: table(schema, "t"),
         columns: [
             Some("id".into()),
             Some("name".into()),
@@ -68,6 +75,28 @@ fn update_sets_values_and_finds_the_row_by_key() {
     );
 }
 
+/// T-SQL의 키 값은 열의 타입으로 바뀌는 글자로 쓴다. 바꿀 값은 다른 곳과 같다.
+#[test]
+fn tsql_key_follows_the_column_type() {
+    let mark = text("a");
+    for (key, expected) in [
+        (Value::Float(-3.4e38), "'-3.4e+38'"),
+        (Value::Float(0.5), "'0.5'"),
+        (text("O'Brien"), "'O''Brien'"),
+        (text("한글"), "N'한글'"),
+        (text("a\\\nb"), "CAST(0x61005c000a006200 AS nvarchar(max))"),
+        (Value::Int(3), "3"),
+    ] {
+        let row = [key, text("b"), Value::Null, Value::Null];
+        assert_eq!(
+            target("dbo").update_sql(&row, &[(1, &mark)], SqlServer, &SEOUL),
+            Ok(format!(
+                "UPDATE dbo.t SET name = N'a' WHERE id = {expected}"
+            ))
+        );
+    }
+}
+
 /// 키를 바꿔도 `WHERE`는 원래 값이다.
 #[test]
 fn changing_the_key_keeps_the_old_key_in_where() {
@@ -81,8 +110,7 @@ fn changing_the_key_keeps_the_old_key_in_where() {
 #[test]
 fn composite_keys_join_with_and() {
     let target = EditTarget {
-        schema: "app".into(),
-        relation: "order line".into(),
+        table: table("app", "order line"),
         columns: [Some("no".into()), Some("order".into()), Some("qty".into())].into(),
         key: [1, 0].into(),
         auto_key: AutoKey::Unknown,
@@ -149,8 +177,7 @@ fn backslashes_and_nul_do_not_depend_on_server_settings() {
 #[test]
 fn key_values_use_the_same_literals() {
     let target = EditTarget {
-        schema: "app".into(),
-        relation: "t".into(),
+        table: table("app", "t"),
         columns: [Some("code".into()), Some("at".into()), Some("v".into())].into(),
         key: [0, 1].into(),
         auto_key: AutoKey::Unknown,
@@ -167,8 +194,7 @@ fn key_values_use_the_same_literals() {
 
     // SQLite 방언의 글자 키는 바이트로 견준다(고유 제약의 정렬이 열과 다를 수 있다). 수 키에는 붙이지 않는다.
     let target = EditTarget {
-        schema: "main".into(),
-        relation: "t".into(),
+        table: table("main", "t"),
         columns: [Some("code".into()), Some("n".into()), Some("v".into())].into(),
         key: [0, 1].into(),
         auto_key: AutoKey::Unknown,
@@ -255,8 +281,7 @@ fn bad_requests_are_errors() {
 /// 결과 열 `[id, name, id * 2, name]`(같은 열 두 번), 키 `id`.
 fn twin_target(schema: &str, auto_key: AutoKey) -> EditTarget {
     EditTarget {
-        schema: schema.into(),
-        relation: "t".into(),
+        table: table(schema, "t"),
         columns: [
             Some("id".into()),
             Some("name".into()),
@@ -376,6 +401,70 @@ fn mysql_cannot_reread_server_key() {
     };
     assert_eq!(
         insert_row(&composite, &[(1, &name)], MySql).reread,
+        Reread::Unavailable
+    );
+}
+
+/// 출처에 DB가 있으면 모든 문장이 DB까지 적는다. 결과를 받은 뒤 연결의 DB가 바뀌었을 수 있다(`USE`).
+#[test]
+fn statements_name_the_database_of_the_origin() {
+    let mut target = twin_target("dbo", AutoKey::Single);
+    target.table.database = Some("my db".into());
+    let (id, name) = (Value::Int(5), text("a"));
+    let row = [id.clone(), name.clone(), Value::Null, name.clone()];
+    assert_eq!(
+        target
+            .update_sql(&row, &[(1, &name)], SqlServer, &SEOUL)
+            .as_deref(),
+        Ok("UPDATE [my db].dbo.t SET name = N'a' WHERE id = 5")
+    );
+    assert_eq!(
+        target.delete_sql(&row, SqlServer, &SEOUL).as_deref(),
+        Ok("DELETE FROM [my db].dbo.t WHERE id = 5")
+    );
+    for values in [&[(1, &name)][..], &[(0, &id), (1, &name)]] {
+        let InsertSql { insert, reread } = insert_row(&target, values, SqlServer);
+        let Reread::Select(select) = reread else {
+            panic!("다시 읽는 문장이 있어야 한다: {reread:?}");
+        };
+        assert!(
+            insert.starts_with("INSERT INTO [my db].dbo.t ("),
+            "{insert}"
+        );
+        assert!(select.contains(" FROM [my db].dbo.t WHERE "), "{select}");
+    }
+}
+
+/// SQL Server에는 `RETURNING`이 없고, `OUTPUT INSERTED`는 트리거가 있는 테이블에서 실패한다. `MySQL`처럼 뒤에 읽는다.
+#[test]
+fn sqlserver_rereads_by_key_or_scope_identity() {
+    let (id, name) = (Value::Int(5), text("a"));
+    assert_eq!(
+        insert_row(
+            &twin_target("dbo", AutoKey::Single),
+            &[(0, &id), (1, &name)],
+            SqlServer
+        ),
+        InsertSql {
+            insert: "INSERT INTO dbo.t (id, name) VALUES (5, N'a')".into(),
+            reread: Reread::Select("SELECT id, name FROM dbo.t WHERE id = 5".into()),
+        }
+    );
+    assert_eq!(
+        insert_row(&twin_target("dbo", AutoKey::Single), &[], SqlServer),
+        InsertSql {
+            insert: "INSERT INTO dbo.t DEFAULT VALUES".into(),
+            reread: Reread::Select("SELECT id, name FROM dbo.t WHERE id = SCOPE_IDENTITY()".into()),
+        }
+    );
+    // `newid()` 같은 기본값이 키면 서버가 정한 값을 알 길이 없다.
+    assert_eq!(
+        insert_row(
+            &twin_target("dbo", AutoKey::Unknown),
+            &[(1, &name)],
+            SqlServer
+        )
+        .reread,
         Reread::Unavailable
     );
 }

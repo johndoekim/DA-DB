@@ -63,10 +63,13 @@ pub enum Reread {
     /// `INSERT … RETURNING`이 넣은 행을 돌려준다(`PostgreSQL`·`SQLite` 방언). 키를 서버가 정해도(시퀀스, 기본값 식,
     /// 트리거) 읽는다.
     Returning,
-    /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지
-    /// 않았으면(NULL도) `LAST_INSERT_ID()`로 가리킨다. 행이 하나가 아니면 다시 읽지 못한 것이다.
+    /// `INSERT` 바로 뒤에 보낼 `SELECT`(`MySQL`·`SQL Server` 방언). 키를 모두 줬으면 그 키로, 키가 자동 번호 열 하나이고
+    /// 주지 않았으면(NULL도) 서버가 방금 매긴 번호(`LAST_INSERT_ID()`, `SCOPE_IDENTITY()`)로 가리킨다. 행이 하나가 아니면
+    /// 다시 읽지 못한 것이다.
+    ///
+    /// SQL Server의 `OUTPUT INSERTED`는 쓰지 않는다. 트리거가 있는 테이블에서 `INSERT`가 실패한다(에러 334).
     Select(String),
-    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL` 방언). SQL Server 방언은 아직 늘 이것이다(#77).
+    /// 키를 서버가 정해(기본값 식 등) 다시 읽을 수 없다(`MySQL`·`SQL Server` 방언).
     Unavailable,
 }
 
@@ -113,19 +116,23 @@ impl EditTarget {
                 insert.push_str(&list);
                 Reread::Returning
             }
-            SqlDialect::MySql => self.reread_select(values, &list, dialect, zone),
-            SqlDialect::SqlServer => Reread::Unavailable,
+            SqlDialect::MySql => {
+                self.reread_select(values, &list, "LAST_INSERT_ID()", (dialect, zone))
+            }
+            SqlDialect::SqlServer => {
+                self.reread_select(values, &list, "SCOPE_IDENTITY()", (dialect, zone))
+            }
         };
         Ok(InsertSql { insert, reread })
     }
 
-    /// `MySQL` 방언의 다시 읽는 `SELECT`. `list`는 다시 읽을 열 목록 글이다.
+    /// 넣은 행을 다시 읽는 `SELECT`. `list`는 다시 읽을 열 목록 글, `last_number`는 서버가 방금 매긴 번호를 주는 함수다.
     fn reread_select(
         &self,
         values: &[(usize, &Value)],
         list: &str,
-        dialect: SqlDialect,
-        zone: &dyn UtcOffsetSource,
+        last_number: &str,
+        (dialect, zone): (SqlDialect, &dyn UtcOffsetSource),
     ) -> Reread {
         // 키 열마다 준 값. 같은 테이블 열이 결과에 두 번 나와도 이름으로 찾는다.
         let given: Vec<(&str, Option<&Value>)> = self
@@ -158,7 +165,8 @@ impl EditTarget {
             (AutoKey::Single, [(name, None)]) => {
                 out.push_str(" WHERE ");
                 out.push_str(&quote_identifier(name, dialect));
-                out.push_str(" = LAST_INSERT_ID()");
+                out.push_str(" = ");
+                out.push_str(last_number);
                 Reread::Select(out)
             }
             _ => Reread::Unavailable,
@@ -245,9 +253,14 @@ impl EditTarget {
         Ok(out)
     }
 
-    /// `스키마.테이블`.
+    /// `스키마.테이블`. 출처에 DB가 있으면 `DB.스키마.테이블`이다. 결과를 받은 뒤 연결의 DB가 바뀌었으면(`USE`) 이름이 같은 다른 DB의
+    /// 테이블을 고치게 된다.
     fn table(&self, dialect: SqlDialect) -> String {
-        qualified_name(&self.schema, &self.relation, dialect)
+        let name = qualified_name(&self.table.schema, &self.table.relation, dialect);
+        match &self.table.database {
+            Some(database) => format!("{}.{name}", quote_identifier(database, dialect)),
+            None => name,
+        }
     }
 
     /// 값을 줄 결과 열마다 테이블 열 이름.
@@ -309,6 +322,11 @@ impl EditTarget {
 }
 
 /// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값에는 `COLLATE BINARY`를 붙인다([`EditTarget`]의 `write_where`).
+///
+/// T-SQL의 키 값은 열의 타입으로 바뀌게 쓴다.
+/// - 실수는 글자로 쓴다. `3.4e+38`은 `float` 값이라 `real` 열의 값과 다르다.
+/// - ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
+///   쓰지 못하고 테이블을 다 읽는다.
 fn write_key(
     out: &mut String,
     pairs: &[(&str, &Value)],
@@ -319,9 +337,20 @@ fn write_key(
         out.push_str(if index == 0 { " WHERE " } else { " AND " });
         out.push_str(&quote_identifier(name, dialect));
         out.push_str(" = ");
+        let start = out.len();
         write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
-        if dialect == SqlDialect::Sqlite && matches!(value, Value::Text(_)) {
-            out.push_str(" COLLATE BINARY");
+        match (dialect, value) {
+            (SqlDialect::Sqlite, Value::Text(_)) => out.push_str(" COLLATE BINARY"),
+            (SqlDialect::SqlServer, Value::Float(_)) => {
+                out.insert(start, '\'');
+                out.push('\'');
+            }
+            (SqlDialect::SqlServer, Value::Text(text))
+                if text.is_ascii() && out[start..].starts_with("N'") =>
+            {
+                out.remove(start);
+            }
+            _ => {}
         }
     }
 }

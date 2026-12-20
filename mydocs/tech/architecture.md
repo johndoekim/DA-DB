@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-19
+last_verified: 2026-12-20
 ---
 
 # 아키텍처
@@ -510,7 +510,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 고칠 대상을 정하는 차례(드라이버 통합 테스트 `tests/edit.rs`의 `edit_target_of`와 앱 트리 연결의 `fetch_edit_target`이 그대로 밟는다):
 
-1. 결과 열 정보(`ColumnInfo::origin`)를 트리 연결의 `Connection::column_origins`에 넘겨 출처 이름(`OriginName { schema, relation, column }`)을 받는다.
+1. 결과 열 정보(`ColumnInfo::origin`)를 트리 연결의 `Connection::column_origins`에 넘겨 출처 이름(`OriginName { database, schema, relation, column }`, `database`는 SQL Server만)을 받는다.
 2. core `edit_relation(문장, 방언, 출처)`가 고칠 테이블(`EditRelation`)을 정한다.
 3. 그 테이블의 `columns`와 `objects(…, Constraints)`로 core `row_keys`가 키 후보를 만든다.
 4. core `edit_target(테이블, 출처, 키, 방언)`이 고칠 대상(`EditTarget`)을 정한다. 고칠 수 없으면 셋 모두 까닭(`NotEditable`, 화면에 보일 글)을 준다.
@@ -519,6 +519,11 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **출처**(`core/src/result.rs`): 드라이버는 실행할 때 프로토콜이 바로 주는 만큼만 채운다. 식·집계·상수 열은 출처가 없다(세 DB 모두 확인). 결과 열 자리의 서브쿼리 열은 PostgreSQL·MySQL·MariaDB 서버가 출처를 주지 않고, SQLite 엔진은 서브쿼리 안의 테이블 열을 준다.
   - PostgreSQL 드라이버는 `RowDescription`의 테이블 OID와 열 번호(`ColumnOrigin::Numbered`)를 채운다. 이름은 `column_origins`가 카탈로그를 한 번 조회해 찾는다. 실행할 때 찾으면 테이블을 읽는 모든 조회에 첫 행 전 왕복이 하나 늘고, OID 캐시는 다른 세션이 이름을 바꾸면 다른 테이블을 가리킨다. 물을 때 찾으므로 그사이 이름을 바꾼 테이블은 새 이름, 지운 테이블은 출처 없음이다. 상속 자식이 있는 테이블(`relkind = 'r'`, `relhassubclass`)의 열도 출처 없음이다. 그 테이블을 읽으면 자식 행도 나오고, 부모의 키는 자식 행을 가리지 못해 `UPDATE`·`DELETE`가 자식의 같은 키 행까지 바꾼다(#70 최종 검토). 선언적 파티션의 부모는 키가 파티션 전체에 걸려 이름을 찾는다.
   - MySQL 드라이버는 열 정의의 `schema`·`org_table`·`org_name`, SQLite 드라이버는 `sqlite3_column_database_name`·`_table_name`·`_origin_name`으로 이름(`Named`)을 채운다. UTF-8이 아닌 이름은 버린다(깨진 글자로 SQL을 만들면 다른 대상을 가리킬 수 있다).
+  - SQL Server는 결과에 출처를 싣지 않는다. 드라이버는 어느 문장의 몇 번째 열인지만 적어 두고(`ColumnOrigin::Described`), 편집할 때 트리 연결이 `sys.dm_exec_describe_first_result_set`으로 묻는다(#77). 첫 결과의 열에만 적는다. 실행한 DB가 트리 연결의 DB와 다르면(`USE`) 출처가 없다. 다른 DB의 같은 이름 테이블을 고치지 않으려는 것이다. 실행한 DB는 서버가 `ENVCHANGE`로 알린다. 아래도 출처가 없다.
+    - 값을 가린 열(`MASKED`)인데 로그인에 `UNMASK` 권한이 없을 때. 가린 값은 여러 행이 같아 키로 쓰면 다른 행을 고친다.
+    - 로그인의 기본 스키마에 테이블과 이름이 같은 뷰가 있고 스키마 없이 조회했을 때. 서버는 뷰를 지나 아래 테이블을 출처로 준다.
+    - 시스템 버전 테이블의 지난 행(`FOR SYSTEM_TIME`). core의 `source_relation`이 거른다.
+    - 출처에는 DB도 넣는다(`OriginName::database`). 결과를 받은 뒤 에디터가 `USE`로 DB를 바꿨을 수 있어, 저장 문장은 `DB.스키마.테이블`로 쓴다.
   - 뷰: PostgreSQL·MySQL·MariaDB 서버는 뷰 자체를 출처로 준다(뷰에는 키가 없어 고칠 수 없다). SQLite 엔진은 뷰를 지나 아래 테이블을 준다(문장의 이름과 달라 고칠 수 없다).
 - **고칠 수 있는 결과**(`core/src/edit.rs`): 문장이 테이블 하나만 읽고(`source_relation`: `SELECT … FROM <이름> [별칭] [WHERE …]`, `TABLE <이름>`), 출처가 있는 결과 열이 하나 이상이며 모두 같은 테이블이고, 그 테이블이 문장에 적은 이름(적었으면 스키마도, 비교는 `same_name`)과 같아야 한다. 결과 열 자리(맨 바깥 `FROM` 앞)에 서브쿼리가 있어도 고칠 수 없다(`source_relation_name`). SQLite 엔진은 `(SELECT name FROM t x WHERE x.id = t.id + 1)` 열에도 `t.name`을 출처로 주는데, 그 값은 다른 행의 것이다(#70 최종 검토).
   - 테이블 하나로 묶은 까닭: 출처는 별칭을 가리지 못한다. 자기 조인(`SELECT a.id, b.name FROM t a JOIN t b …`)에서 `b.name`을 `a.id`로 고치면 다른 행이 바뀐다. 테이블이 하나면 결과 행 하나가 테이블 행 하나에 대응한다(키가 결과에 있으므로 `GROUP BY`·`DISTINCT`가 있어도). 그래서 조인 결과는 고칠 수 없다.
@@ -529,6 +534,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - `EditTarget`은 `edit_target`으로만 만든다. 빈 키는 건너뛴다. 그래서 바꾸는 SQL에는 늘 `WHERE`가 있다.
 - **바꾸는 SQL**(`core/src/edit/sql.rs`): 테이블은 `스키마.테이블`(`qualified_name`), `WHERE`는 키 열마다 `= 원래 값`을 `AND`로 잇는다. 키를 바꿔도 `WHERE`는 원래 값이다. 끝에 `;`는 없다.
   - 값은 #83의 SQL 리터럴과 같되, 서버 설정에 따라 뜻이 바뀌는 백슬래시를 피한다(`Escapes::ModeIndependent`). PostgreSQL에는 `\`가 든 글자와 바이트열을 `E'…'`로(`standard_conforming_strings`가 꺼져도 같다), MySQL에는 `\`나 NUL이 든 글자를 `_utf8mb4 X'…'`로(`NO_BACKSLASH_ESCAPES`가 켜져도 같다) 쓴다. 드라이버 통합 테스트가 두 설정에서 만든 문장을 실행해 다시 읽은 값을 견준다.
+  - T-SQL(#77)은 ASCII 글자만 있는 키를 `N` 없이 쓴다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 인덱스를 쓰지 못한다. 실수 키는 따옴표로 감싸 열의 타입으로 바꾸게 한다(`real` 열과 `float` 리터럴은 같은 값이 아니다). 날짜·시각은 `LANGUAGE`·`DATEFORMAT`과 상관없는 모양으로 쓴다.
   - SQLite 방언의 글자 키 값에는 `COLLATE BINARY`를 붙인다. SQLite 엔진은 고유 제약에 열과 다른 정렬을 줄 수 있어(`code TEXT COLLATE NOCASE, UNIQUE (code COLLATE BINARY)`), 열의 정렬로 견주면 `'abc'`와 `'ABC'`가 같이 걸린다(#70 최종 검토). 바이트가 같은 글자는 어떤 정렬에서도 같으므로 가리키는 행이 늘지 않는다. 열 정렬의 인덱스밖에 없으면 그 인덱스를 쓰지 못한다.
   - MySQL 서버의 0000년 날짜·시각은 `'0000-…'`로 쓴다(위 "결과 표"의 SQL `INSERT`와 같다). 고치기 전에는 MariaDB 서버가 0001년 행을 고쳤다.
   - 키 값이 NULL이면 만들지 않는다(`EditSqlError::NullKey`, SQLite 엔진은 기본 키 열에 NULL을 받는다). 바꿀 값이 없는 `UPDATE`, 고칠 수 없는 열, 한 열에 두 값, 열 수가 다른 행도 에러다. 값이 없는 `INSERT`는 기본값 행이다(PostgreSQL·SQLite `DEFAULT VALUES`, MySQL `() VALUES ()`).
@@ -570,6 +576,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **다시 읽기**: 서버가 정한 값(자동 번호, 기본값)을 보이려고 넣은 행을 다시 읽는다. 읽는 열은 테이블 열에서 온 결과 열이고, 같은 테이블 열은 하나다(`EditTarget::reread_columns`).
   - PostgreSQL·SQLite 방언: `INSERT … RETURNING`. 행 하나를 돌려주지 않으면 되돌린다.
   - MySQL 방언: `INSERT` 바로 뒤 `SELECT`. 키 열을 모두 NULL 아닌 값으로 줬으면 그 키로, 키가 자동 번호 열 하나이고 주지 않았으면 `LAST_INSERT_ID()`로 읽는다. 그 밖(서버가 정한 키를 알 수 없음)은 읽지 않는다. 자동 번호인지는 판별할 때 트리 연결의 `relation_details`로 본다(`EditTarget::with_column_sources`). MySQL 방언에서만 읽고, 읽지 못하면 자동 번호를 모르는 것으로 둔다(PostgreSQL의 상세 조회는 테이블 크기를 재느라 테이블 잠금을 기다린다, #104 최종 검토). `SELECT`가 행 하나를 내지 않아도 저장은 성공이다.
+  - SQL Server 방언(#77): MySQL처럼 뒤이은 `SELECT`로 읽고, 자동 번호는 `SCOPE_IDENTITY()`로 찾는다. `OUTPUT INSERTED`는 트리거가 있는 테이블에서 `INSERT`를 실패시켜(에러 334) 쓰지 않는다. `INSTEAD OF` 트리거가 대신 넣은 행은 번호를 알 수 없어 읽지 못한다.
   - 다시 읽은 행은 묶음 하나로 받은 행 끝에 붙인다. 거른 보기에서도 맨 뒤에 보인다(`RowView::with_appended`). 같은 테이블 열의 칸은 같은 값, 식 열은 NULL이다. 읽지 못한 새 행은 표에 넣지 않는다. 둘 다 저장 글 뒤에 알린다(다시 실행하면 보인다). 새 행이 든 저장 뒤에는 보이는 번호가 바뀌므로 고른 것을 푼다.
   - `RETURNING`이 행 하나를 돌려주지 않으면(트리거·규칙) 저장 전체를 되돌리고 `SaveFailure::NotReturned`로 알린다.
   - 세션은 저장 문장마다 답을 보는 방법(`SaveCheck::{OneRow, ReturnsRow, Reread}`)을 받고, 다시 읽은 행을 `Saved::rows`로 돌려준다.
@@ -585,6 +592,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 실수·시각 키는 글자로 쓴 값이 서버에서 정확히 같지 않으면 영향받은 행이 0이다. 키가 고유해 다른 행을 고치지는 않는다.
   - SQLite 트리 연결은 `temp`를 보지 못해 임시 테이블은 키를 찾지 못한다(`NoKey`). `temp` 스키마의 뷰가 같은 이름의 `main` 테이블을 가리면(`CREATE TEMP VIEW t AS SELECT … FROM main.t …`) 엔진이 뷰를 지나 `main.t`를 출처로 주고 이름도 같아 판별이 통과한다. 그 뷰가 자기 조인이면 다른 행을 가리킨다. 만들기 드문 모양이라 한계로 둔다. 저장할 때 에디터 연결에서 그 이름이 테이블인지(`pragma_table_list`) 볼 수 있다.
   - MySQL 세션의 임시 테이블(`CREATE TEMPORARY TABLE`)이 같은 이름의 테이블을 가리면, 출처는 그 이름이지만 트리 연결의 카탈로그는 원래 테이블의 키를 준다.
+  - SQL Server의 `varchar` 열에 그 열의 코드 페이지에 없는 글자를 저장하면 서버가 에러 없이 `?`로 바꾼다. 화면은 다시 조회하기 전까지 친 값을 보인다(#77, 남은 한계).
+  - SQL Server의 아주 크거나 작은 `float` 키(10⁻³~10⁸ 밖)는 서버가 글자를 실수로 바꿀 때 드물게 마지막 자리가 달라 행을 찾지 못한다. 영향받은 행이 0이라 저장이 되돌려진다(#77).
   - MySQL `TIMESTAMP` 키는 세션 시간대에 서머타임이 있으면 겹치는 한 시간의 글자가 다른 순간을 가리킬 수 있다.
   - PostgreSQL 에디터 연결에서 커밋하지 않은 DDL(열 이름 바꾸기 등)은 트리 연결에 보이지 않아, 열 번호와 이름이 어긋날 수 있다.
   - 새 행(#104): 칸에 빈 글(`''`)은 줄 수 없다. 빈 입력란은 기본값으로 둔다. 값 패널은 받은 행만 고친다.
@@ -629,6 +638,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 #69에서 정했다. 정한 이유와 검토한 안은 [Task #69 수행계획서](../plans/task_69.md) 3절에 있다. 트리에서 고른 관계·객체의 DDL과 관계의 열·제약·인덱스·트리거·크기를 작업 영역 오른쪽의 객체 패널에 보인다. 글을 복사하거나 새 편집 탭에 열 뿐이고 실행하지 않는다.
 
 **DDL을 얻는 곳**: DB의 DDL 기능을 쓰고, 없으면 드라이버가 카탈로그로 짓는다. 문장마다 `;`로 끝나고 문장 사이는 빈 줄 하나다(core `Ddl::from_statements`. 문장이 줄 주석으로 끝나면 `;`를 다음 줄에 붙여 주석에 묻히지 않게 한다). 그래서 새 탭에 열면 에디터의 문장 나누기(#22)가 그대로 나눈다. 조회는 모두 트리 연결에서 한다.
+
+SQL Server는 아래 "SQL Server 드라이버의 카탈로그와 DDL"에 따로 적는다.
 
 | 대상 | PostgreSQL | MySQL·MariaDB | SQLite |
 |---|---|---|---|
@@ -684,7 +695,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **app `completion.rs`**: GPUI Kit `CompletionProvider`. 연결의 트리 모델을 들고, 없는 이름을 요청하고, 불러오기가 끝나면 메뉴를 다시 채운다. 설정은 부를 때마다 앱 설정(`AppSettings`, 아래 [앱 설정](#앱-설정))에서 읽는다.
 - **app `sql_editor.rs`**: 공급자를 달고, Ctrl+Space·Tab 동작, 한글 조합과 Ctrl+Enter에서 메뉴 닫기, 연결의 트리 모델 지켜보기.
 
-**맥락**: 커서 앞의 마지막 `;`와 뒤의 첫 `;` 사이를 커서의 문장으로 본다. 문자열·주석·따옴표 식별자 안과 숫자를 치는 중이면 후보가 없다. PostgreSQL 블록 주석은 중첩되어, 안쪽만 닫힌 주석 끝(`/* a /* b */`)은 아직 주석 안이다(#65).
+**맥락**: 커서 앞의 마지막 `;`와 뒤의 첫 `;` 사이를 커서의 문장으로 본다. T-SQL은 `;`를 대개 쓰지 않아 문장을 시작하는 예약어에서도 가른다(#77, `tsql::statement_starts`). 실행할 문장을 고르는 규칙과 달리 빈 줄이 없어도, 블록과 프로시저 본문 안에서도 가른다. `WITH x AS (…)`와 본문, `INSERT … SELECT`는 한 문장이다. 커서가 닿은 낱말은 아직 치는 중이라 예약어와 글자가 같아도 가르지 않는다(`WHERE use` 다음은 `user_id`일 수 있다). 문자열·주석·따옴표 식별자 안과 숫자를 치는 중이면 후보가 없다. PostgreSQL 블록 주석은 중첩되어, 안쪽만 닫힌 주석 끝(`/* a /* b */`)은 아직 주석 안이다(#65).
 - **관계 자리**(`FROM`, `JOIN`, `FROM` 목록의 쉼표 뒤에는 별칭을 붙인다(설정에서 끌 수 있다, #84). `UPDATE`, `INTO`, `TABLE` 뒤에는 붙이지 않는다): 스키마 이름(`스키마.`로 넣는다)과 `search_path` 스키마의 관계. 앞 스키마의 같은 이름이 가리는 관계는 뺀다.
   - `FROM`은 같은 괄호 깊이에 쿼리(`SELECT`, `DELETE`, 문장 `UPDATE`)가 있을 때만 관계 자리다. 그래서 함수 괄호 안(`extract(year FROM`, `trim(… FROM`, `substring(s FROM`)은 아니다. `IS [NOT] DISTINCT FROM`도 아니다(#65).
   - `FOR [NO KEY] UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`OR UPDATE`, `GRANT UPDATE`의 `UPDATE`는 관계 자리가 아니다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다. 관계 자리가 아닌 `FROM`·`UPDATE`와 `DISTINCT ON`의 `ON`은 절을 바꾸지 않는다(그 뒤 쉼표를 `FROM` 목록으로 읽지 않는다, #65).
@@ -692,7 +703,8 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **`SELECT`·`RETURNING` 목록의 `*`·`[스키마.]이름.*` 바로 뒤**(#65, `DISTINCT ON (…)` 뒤 포함): Ctrl+Space로 "열 N개로 펼치기" 후보 하나를 낸다(아래 보이고 넣기).
 - **타입 자리**(#84, `Place::Type(TypeSlot)`): 값을 바꾸는 자리(`Conversion`: `::` 바로 뒤(PostgreSQL), `CAST(… AS` 뒤, `ALTER [COLUMN] 이름 [SET DATA] TYPE` 뒤)와 열 정의(`Column`: `CREATE [낱말…] TABLE [IF NOT EXISTS] [스키마.]이름 (` 요소의 첫 낱말 뒤, `ALTER TABLE … ADD [COLUMN] [IF NOT EXISTS] 이름` 뒤). 그 자리에서 서버가 받는 내장 타입만 낸다. SQLite 열 정의는 타입을 빼도 되어 열 제약 키워드도 낸다(`type_may_be_omitted`).
   - 열 정의가 아닌 요소: 테이블 제약 낱말(`PRIMARY`, `UNIQUE`, `CONSTRAINT`, `FOREIGN`, `CHECK`)과 방언마다의 낱말(PostgreSQL `EXCLUDE`·`LIKE`, MySQL·MariaDB `INDEX`·`KEY`·`FULLTEXT`·`SPATIAL`·`LIKE`·`PERIOD`·`PARTITION`·`SYSTEM`)로 시작하는 요소. PostgreSQL·SQLite에서 `key`·`index`는 열 이름이다.
-  - 괄호 없는 `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`, 열을 고치는 `ALTER [COLUMN] 이름 ADD`(`ADD GENERATED`)는 타입 자리가 아니다. 함수 인자·반환 타입과 변수 선언은 보지 않는다.
+  - 괄호 없는 `CREATE TABLE … AS`, `CREATE INDEX … ON t (`, `REFERENCES t (`, 열을 고치는 `ALTER [COLUMN] 이름 ADD`(`ADD GENERATED`)는 타입 자리가 아니다. 함수 인자·반환 타입과 변수 선언은 보지 않는다(T-SQL은 아래).
+- **T-SQL에서 더 알아보는 자리**(#77): 타입은 `CONVERT(`, `TRY_CAST`·`PARSE`의 `AS` 뒤, `DECLARE @a`와 프로시저·함수의 매개변수, `ALTER COLUMN 이름`, `TABLE (` 안이다. `*`는 `TOP (…)` 뒤도 편다. 관계는 `MERGE [INTO] t USING s`, `INTO`·`FROM` 없는 `INSERT t`·`DELETE t`, `APPLY (…) 별칭`(바깥을 본다)도 읽는다. 앞의 `TOP (…)`(`DELETE TOP (10) t`)과 별칭 앞의 힌트(`MERGE t WITH (HOLDLOCK) AS x`)는 건너뛰고, `DB.스키마.이름`은 뒤의 둘로 본다. `UPDATE x … FROM t x`의 첫 `x`는 별칭이라 관계로 세지 않는다. `@변수`와 `#임시`를 치는 동안에는 첫 글자까지 친 단어로 보아 비슷한 이름의 테이블을 내지 않는다.
 - **그 밖**: 키워드, 보이는 관계의 열, 보이는 별칭과 관계 이름, 내장 함수와 `search_path` 스키마의 사용자 함수(#84). 같은 이름의 열이 관계 여럿에 있으면 그 열은 `별칭.열`로 넣는다. 같은 관계를 별칭 없이 다시 쓰면(바깥 쿼리와 서브쿼리의 `FROM t`) 열은 한 번만 낸다. `스키마.` 뒤에는 그 스키마의 관계와 사용자 함수를 낸다. 관계 자리, 별칭 자리, `별칭.` 뒤에는 함수를 내지 않는다.
 - **보이는 관계**(#65, `scope`): 괄호로 쿼리 블록을 나눈다. `SELECT`·`WITH`·`VALUES`·`INSERT`·`UPDATE`·`DELETE`로 시작하는 괄호가 블록이고, 함수 인자·조인 묶음·열 목록 괄호는 감싼 블록에 든다. `UNION`·`INTERSECT`·`EXCEPT`는 같은 깊이에서 새 블록을 연다.
   - 커서 블록과, 그 블록이 바깥을 보면 바깥 블록의 관계가 보인다(가까운 블록부터). 식 안의 서브쿼리(`IN (…)`, `EXISTS (…)`)와 `LATERAL (…)`은 바깥을 보고, CTE 본문과 파생 테이블은 보지 않는다. 안쪽 서브쿼리와 다른 `UNION` 가지의 관계는 보이지 않는다.
@@ -708,9 +720,9 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 넣을 글자는 `quote_identifier`를 거친다. 뒤에 공백을 붙이되, 커서 바로 뒤가 공백·`)`·`,`·`;`·`.`·`(`·단어 글자(단어 중간)이면 붙이지 않는다(#65). 공백 붙이기는 설정에서 끌 수 있다(#84).
 - **키워드 대소문자**(#65): 친 단어에 대문자가 있으면 대문자다. 아니면 커서 앞의 가장 가까운 절·연산자 키워드(`SELECT`, `FROM`, `AND`, `ORDER` 등)를 따른다. 리터럴·타입·함수 키워드(`true`, `null`, `int`, `cast`)와 `name` 같은 비예약 키워드는 보지 않는다. 그런 키워드가 없으면(문장 맨 앞) 친 단어가 소문자일 때 소문자다. 기본은 대문자다. 설정에서 대문자·소문자로 고정할 수 있다(#84). 내장 함수·타입 이름도 이 규칙을 따른다.
 - **함수·타입**(#84)
-  - 내장 함수·타입은 DB마다 고른 고정 목록이다(PostgreSQL 함수 198개·타입 52개, MySQL·MariaDB 함수 162개·열 타입 35개·`CAST` 타입 11개, SQLite 75개·11개). 서버 카탈로그를 읽지 않는다. PostgreSQL은 내부 함수까지 3,000개가 넘어 메뉴가 흐려지고, MySQL에는 내장 함수 목록 테이블이 없다. 새 버전의 함수는 손으로 더한다.
+  - 내장 함수·타입은 DB마다 고른 고정 목록이다(PostgreSQL 함수 198개·타입 52개, MySQL·MariaDB 함수 162개·열 타입 35개·`CAST` 타입 11개, SQLite 75개·11개, SQL Server 191개·30개). 서버 카탈로그를 읽지 않는다. PostgreSQL은 내부 함수까지 3,000개가 넘어 메뉴가 흐려지고, MySQL에는 내장 함수 목록 테이블이 없다. 새 버전의 함수는 손으로 더한다.
   - 타입은 자리마다 다르다. PostgreSQL `SERIAL`·`BIGSERIAL`·`SMALLSERIAL`은 열 정의에만 낸다(`::`·`CAST`는 받지 않는다). MySQL·MariaDB `CAST`는 몇 가지 타입(`SIGNED`, `CHAR`, `DECIMAL` 등)만 받고, `SIGNED`·`UNSIGNED`는 열 타입이 아니다.
-  - 목록의 이름이 그 자리에서 서버에 있는지는 드라이버 통합 테스트가 확인한다. PostgreSQL은 `pg_proc`, 임시 테이블 열, `NULL::타입`이고 13에서도 한 번 확인했다. MySQL·MariaDB 네 서버는 `SELECT 이름()`의 에러 번호(없으면 1305), 임시 테이블 열, `CAST(1 AS 타입)`이다. SQLite는 `pragma_function_list`다.
+  - 목록의 이름이 그 자리에서 서버에 있는지는 드라이버 통합 테스트가 확인한다. PostgreSQL은 `pg_proc`, 임시 테이블 열, `NULL::타입`이고 13에서도 한 번 확인했다. MySQL·MariaDB 네 서버는 `SELECT 이름()`의 에러 번호(없으면 1305), 임시 테이블 열, `CAST(1 AS 타입)`이다. SQLite는 `pragma_function_list`다. SQL Server는 2017부터 있는 이름만 두고 네 버전에서 `SELECT 이름()`의 에러(없으면 195), 임시 테이블 열, `CAST`·`TRY_CONVERT`·`DECLARE`로 본다.
   - 내장 함수·타입은 키워드와 같은 묶음이라 이름 뒤에 줄 서고, 키워드로도 쓰는 같은 이름이면(`LEFT`, `REPLACE`) 키워드가 앞이다. 함수로만 쓰는 키워드(PostgreSQL `COALESCE`·`EXTRACT`, MySQL 창 함수 이름 등, `is_function_keyword`)는 함수를 내는 자리에서 함수 후보 하나로 둔다. 그래서 Ctrl+Space가 바로 `COALESCE(`를 넣는다. 설명은 `함수`·`집계 함수`·`창 함수`·`타입`이다.
   - 사용자 함수는 트리의 `함수` 폴더(#68)에서 프로시저가 아닌 것을 낸다. 폴더를 아직 불러오지 않았으면 관계처럼 `missing`으로 원한다. 겹쳐 정의한 같은 이름은 한 후보로 모은다(스키마가 달라도. 서버가 모든 `search_path` 스키마에서 인자로 골라 부른다). 설명은 인자 표기(`(integer)`, 겹치면 `(integer) 외 1개`)다. SQLite에는 함수 폴더가 없다.
   - 함수는 `이름(`으로 넣는다(사용자 함수는 `quote_identifier`). 커서 바로 뒤가 `(`이거나 단어 중간이면 괄호를 붙이지 않는다. 괄호를 닫는 것은 사용자 몫이다. 타입은 이름과 공백 규칙대로 넣는다. 여러 낱말 타입(`TIMESTAMP WITH TIME ZONE`, `DOUBLE PRECISION`)도 한 후보다.
@@ -740,7 +752,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 **macOS**: Ctrl+Space는 macOS의 입력 소스 전환 기본 단축키와 겹친다. 이번에는 macOS를 확인하지 않았다.
 
 **성능**: 키마다 UI 스레드에서 후보를 만든다. 관계 1만 개가 모두 맞는 경우 release에서 중앙값 1.4 ms였다(헤드리스 측정 `ten_thousand_relations_suggest_time`, #65 범위 판정 뒤에도 같다).
-- **커서 문장만 나누기**(#65, `StatementIndex`): 커서의 문장을 찾으려면 문자열·주석 안의 `;`를 가려야 해서 처음부터 낱말을 나눠야 한다. 문장 시작 자리(`;` 바로 뒤)를 64 KiB마다 검사점으로 기억해 두고, 커서 앞의 가장 가까운 검사점부터 커서 문장 끝까지만 나눈다.
+- **커서 문장만 나누기**(#65, `StatementIndex`): 커서의 문장을 찾으려면 문자열·주석 안의 `;`를 가려야 해서 처음부터 낱말을 나눠야 한다. 문장 시작 자리(`;` 바로 뒤, T-SQL은 문장을 시작하는 예약어도)를 64 KiB마다 검사점으로 기억해 두고, 커서 앞의 가장 가까운 검사점부터 커서 문장 끝까지만 나눈다. 검사점은 그 자리가 문장의 시작인지 정하느라 본 글의 끝도 든다. 거기까지 그대로일 때만 남긴다(#77).
   - 에디터는 지난 글(`Rope`)과 검사점을 든다. 키마다 지난 글과 같은 앞부분(`same_prefix`, 같은 조각은 주소로 넘어간다) 안의 검사점만 남긴다.
   - 1 MB·10 MB 스크립트의 맨 끝 문장에서 키 한 번은 중앙값 1.3 ms 안팎으로 글 크기와 상관없다. 고치기 전은 1 MB 9 ms, 10 MB 89 ms였다(`big_script_suggest_time`). 파일을 연 뒤나 맨 앞을 고친 뒤 처음 한 번은 글을 끝까지 나눈다.
 
@@ -1126,7 +1138,8 @@ functions = true       # 함수·타입 후보
     - 허용 목록(조회만 하는 시스템 프로시저)에 없는 프로시저. `EXEC` 없이 부르는 것도 본다. 스키마가 `sys`·`dbo`이거나 없을 때만 시스템 프로시저로 본다.
     - 읽을 수 없는 SQL을 실행하는 `EXEC`·`sp_executesql`: 변수에 든 글, 서버가 다르게 읽는 글자열(`\` 뒤의 줄바꿈을 지운다. `N` 없는 글자열의 ASCII 밖 글자를 바꾼다).
     - 다른 서버로 보내는 글: 네 부분 이름(`서버.DB.스키마.이름`)의 `EXEC`, `EXEC … AT`, 조회로 읽히지 않는 글을 넘긴 `OPENQUERY`·`OPENROWSET`.
-  - 따옴표는 `[…]`이고, 보통 글자이면서 예약어가 아닌 이름은 그대로 둔다. 미리 보기 SQL은 `SELECT TOP (200) * FROM dbo.[Order];`다. 내장 함수 후보는 #77에서 더한다.
+  - 따옴표는 `[…]`이고, 보통 글자이면서 예약어가 아닌 이름은 그대로 둔다. 미리 보기 SQL은 `SELECT TOP (200) * FROM dbo.[Order];`다.
+  - `CREATE`·`ALTER` `PROCEDURE`·`FUNCTION`·`TRIGGER`·`VIEW`는 앞뒤의 주석까지 보낸다(#77). 서버가 만든 글을 통째로 저장하므로, 첫 낱말부터 보내면 위에 적은 머리말이 저장할 때마다 사라진다. 커서가 그 본문 안일 때 문장을 넣으면 앞에 `GO` 줄을 붙인다.
 - **MySQL `DELIMITER`**(#76, 27-7): 줄 처음의 `DELIMITER 글자`를 구분 줄로 알아듣고 서버에 보내지 않는다. 그 뒤로는 그 글자에서 나눈다.
 
 **읽기 전용 연결**(`ConnectionConfig.access`)
@@ -1463,7 +1476,7 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 
 ## SQL Server 드라이버의 연결과 실행
 
-#76에서 정했다. 정한 이유와 검토한 안은 [Task #76 수행계획서](../plans/task_76.md) 3~4절에 있다. `dadb-driver-sqlserver`(`Driver::id` `sqlserver`)가 SQL Server 2017·2019·2022·2025에 연결한다. 트리, DDL, 셀 편집, 자동완성의 함수 후보는 #77이다(그때까지 트리는 비어 있다).
+#76에서 정했다. 정한 이유와 검토한 안은 [Task #76 수행계획서](../plans/task_76.md) 3~4절에 있다. `dadb-driver-sqlserver`(`Driver::id` `sqlserver`)가 SQL Server 2017·2019·2022·2025에 연결한다. 트리와 DDL은 아래 "SQL Server 드라이버의 카탈로그와 DDL"에, 셀 편집과 자동완성은 위의 각 절에 있다.
 
 - **통신은 드라이버가 직접 한다.** TDS 7.4를 tokio로 쓴다. 있는 크레이트(`tiberius-ng`, `tiberius`, `mssql-tds`)로는 배치 실행, 행 수, 트랜잭션 상태, 결과 여럿, SSH 터널, 인증서 실패의 갈래 가운데 하나 이상을 지킬 수 없다(수행계획서 3.1절). 새 외부 의존성은 없다.
 - **연결 순서**: TCP나 SSH 터널(`dial`) → PRELOGIN → TLS(PRELOGIN 패킷 안에서 맺는다) → 로그인 → 읽기 전용 확인 → 커밋 방식. 전체 10초다. 서버에는 앱 이름(`DA-DB`, 트리는 `DA-DB tree`)만 알리고 PC 이름은 보내지 않는다.
@@ -1522,3 +1535,30 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 
 - UTF-8 정렬의 `varchar`, `json`(2025), `vector`(2025)는 머리글의 타입이 `nvarchar`로 보인다. 클라이언트가 안다고 알려야 제 타입으로 온다. 알리지 않으면 서버가 `nvarchar`로 바꿔 보내며 값은 그대로다.
 - **정렬 규칙**: 2022의 정렬 규칙 5,508개를 언어와 코드 페이지로 묶은 226개에서 글자 약 3천 자를 서버가 스스로 바꾼 글자와 견주었다. 다른 것은 두 글자(코드 페이지 874와 950에 하나씩, 쓰이지 않는 바이트와 글상자 문자)뿐이다.
+
+## SQL Server 드라이버의 카탈로그와 DDL
+
+#77에서 정했다. 정한 이유와 검토한 안은 [Task #77 수행계획서](../plans/task_77.md) 3절에 있다. 2017·2019·2022·2025에서 확인한다.
+
+- **트리 조회**(`catalog.rs`): `sys` 카탈로그 뷰를 읽는다. 볼 수 있는 객체만 나오고 특별한 권한이 필요 없다. 새 버전에만 있는 칸은 옛 버전에서 빈 값으로 읽게 해 조회를 하나로 둔다. 이름은 DB의 정렬 규칙으로 견준다.
+  - 트리 연결은 `READ UNCOMMITTED`와 `LOCK_TIMEOUT 10000`으로 둔다. 다른 세션이 `CREATE TABLE`을 하고 커밋하지 않으면 기본 격리 수준에서는 그 DB의 객체 목록이 멈춘다. 대가로 나중에 롤백될 테이블이 잠깐 보일 수 있다. 이름을 번호로 바꾸는 `OBJECT_ID()`는 이 설정과 상관없이 잠금을 기다려 트리에서는 쓰지 않는다(편집할 테이블을 가릴 때만 쓴다).
+  - 사용자가 만든 타입(`CREATE TYPE`)은 그 타입의 권한이 있어야 보인다. 테이블을 읽고 쓰기만 하는 로그인에게는 바탕 타입(`varchar(10)`)으로, 바탕이 없는 테이블·CLR 타입은 `(볼 권한이 없는 타입)`으로 보인다.
+  - DB의 정렬이 서버와 달라도 된다(한글 윈도에서 만든 `Korean_Wansung_CI_AS` DB 등). 정렬 이름끼리 견줄 때는 한쪽 정렬을 정해 준다.
+  - 기본값 제약은 `제약` 묶음에 넣지 않는다. 열마다 하나씩 생긴다.
+  - 이름 범위(`name_scope`): 함수·프로시저·시퀀스·트리거는 스키마, 인덱스와 제약은 관계다.
+  - 테이블 1만 개에서 목록 36 ms, 열 29 ms다(중앙값, 로컬 컨테이너).
+- **DDL**(`ddl.rs`, 글을 잇는 순수 함수는 `script.rs`): 서버에 `SHOW CREATE TABLE` 같은 것이 없다.
+
+  | 대상 | 얻는 곳 |
+  |---|---|
+  | 테이블, 인덱스, 제약, 시퀀스 | 카탈로그로 짓는다. 열의 성질(`IDENTITY`, 계산 열, `SPARSE`, 가림, 정렬 규칙), 제약·인덱스의 설정, 열 저장 인덱스, 압축, 꺼 둔 제약·인덱스·트리거, 주석(`MS_Description`)까지 |
+  | 뷰, 함수, 프로시저, 트리거 | 서버가 저장한 글(`sys.sql_modules`). 만들 때 `QUOTED_IDENTIFIER`나 `ANSI_NULLS`가 꺼져 있었으면 그 설정을 앞뒤에 붙인다 |
+
+  - 문장은 `GO` 줄로 나눈다. 뒤에 `;`를 붙이면 줄 주석으로 끝나는 글에서 주석 안으로 들어간다.
+  - **글로 다 옮기지 못하면 알린다.** 시스템 버전 관리, 파티션 구성표, 메모리 최적화, 변경 추적, `LOCK_ESCALATION`, `ANSI_PADDING`을 끄고 만든 열, XML·공간 인덱스, 암호화된 트리거, 볼 권한이 없는 식과 타입 등이 있으면 `-- 이 글에 없는 것: …`을 넣는다. 암호화해 만든 객체는 `DdlGap::Encrypted`다. 권한(`GRANT`), 통계, 전체 텍스트 인덱스, 다른 확장 속성, 번호를 붙인 프로시저(`p;2`)의 둘째부터는 넣지도 알리지도 않는다.
+  - 글자 리터럴은 `\` 바로 뒤의 줄바꿈을 두 번 쓴다(`\\⏎⏎`). 서버가 리터럴 안의 `\`와 줄바꿈 한 쌍을 지운다.
+  - 이름을 바꾼 객체(`sp_rename`, 스키마 옮기기)는 서버가 옛 이름의 글을 그대로 준다. core `rename_module`이 머리의 이름(트리거는 걸린 테이블도)을 지금 이름으로 고친다. 본문이 쓰는 옛 이름은 고치지 않는다.
+  - **되돌려 확인**(`tests/ddl.rs`): 객체를 만들고 DDL을 읽은 뒤, 지우고 그 글을 에디터가 나누는 대로 실행해 카탈로그 뷰 14개의 모든 칸을 앞뒤로 견준다. 드라이버가 읽지 않는 칸도 보므로 모르는 속성이 빠져도 드러난다.
+- **관계 정보**: 행 수와 크기는 `sys.partitions`·`sys.allocation_units`에서 읽는다(특별한 권한이 필요 없다). 저장 방식은 `CLUSTERED`·`HEAP`·`CLUSTERED COLUMNSTORE`다.
+- **남은 한계**: 에디터가 `EXECUTE AS USER`로 사용자를 바꾸면 트리 연결은 그 사용자의 기본 스키마와 권한을 모른다.
+- **로그인 표시** `fUseDB`를 켠다. 켜지 않으면 서버가 DB가 바뀐 것을 알리지 않는다. DB와 언어가 바뀌었다는 안내(5701, 5703)는 메시지로 모으지 않는다.

@@ -78,6 +78,8 @@ pub(crate) struct ServerMessage {
 /// 연결 환경의 바뀜 가운데 쓰는 것.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EnvChange {
+    /// 쓰는 DB가 바뀌었다(로그인, `USE`). 서버가 아는 이름이다.
+    Database(Box<str>),
     PacketSize(Option<u16>),
     /// 트랜잭션이 열렸다. 뒤의 요청은 이 번호를 붙인다.
     TransactionBegan(u64),
@@ -208,6 +210,7 @@ fn read_message(body: &mut Cursor<'_>) -> Result<ServerMessage, ReadError> {
 }
 
 fn env_change(body: &[u8]) -> Result<EnvChange, ReadError> {
+    const DATABASE: u8 = 1;
     const PACKET_SIZE: u8 = 4;
     const BEGIN: u8 = 8;
     const COMMIT: u8 = 9;
@@ -217,6 +220,7 @@ fn env_change(body: &[u8]) -> Result<EnvChange, ReadError> {
     let mut cursor = Cursor::new(body);
     let read = |cursor: &mut Cursor<'_>| {
         Ok(match cursor.u8()? {
+            DATABASE => EnvChange::Database(cursor.short_text()?),
             PACKET_SIZE => EnvChange::PacketSize(cursor.short_text()?.parse().ok()),
             BEGIN => {
                 let len = usize::from(cursor.u8()?);
