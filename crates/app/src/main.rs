@@ -60,6 +60,7 @@ mod theme;
 mod thread_usage;
 mod tunnel;
 mod value_panel;
+mod view_reuse;
 
 use std::path::PathBuf;
 use std::sync::Arc;

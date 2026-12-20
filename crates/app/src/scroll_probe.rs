@@ -99,6 +99,15 @@ pub enum ScrollTarget {
     Tree,
 }
 
+/// 측정하는 동안 한 프레임에 그리는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repaint {
+    /// 창 전체를 새로 그린다.
+    Everything,
+    /// 스크롤한 목록이 알린 것만 그린다. 사용자가 스크롤할 때와 같고, 바뀌지 않은 패널은 지난 프레임을 다시 쓴다.
+    Changed,
+}
+
 impl Scenario {
     /// 시나리오를 정하지 않았을 때 도는 순서. 판정 측정과 같다.
     pub const DEFAULT: [Self; 3] = [Self::EndToEnd, Self::Wheel, Self::Jump];
@@ -121,6 +130,16 @@ impl Scenario {
             Self::TreeWheel => ScrollTarget::Tree,
             Self::Redraw | Self::EndToEnd | Self::EndToEndAgain | Self::Wheel | Self::Jump => {
                 ScrollTarget::Table
+            }
+        }
+    }
+
+    /// 한 프레임에 그리는 것.
+    pub const fn repaint(self) -> Repaint {
+        match self {
+            Self::Redraw => Repaint::Everything,
+            Self::EndToEnd | Self::EndToEndAgain | Self::Wheel | Self::Jump | Self::TreeWheel => {
+                Repaint::Changed
             }
         }
     }
@@ -670,9 +689,21 @@ struct Runner {
 
 impl Runner {
     fn schedule(self, window: &mut Window) {
-        // 바뀐 것이 없어도 다음 프레임을 그리게 해 매 프레임 진행한다.
-        window.refresh();
+        // 바뀐 것이 없어도 다음 프레임을 그리게 해 매 프레임 진행한다. 스크롤하는 동안에는 부르지 않는다. 다음
+        // 프레임 앞에서 목록을 움직이면 목록이 알려 그린다.
+        if self.repaint() == Repaint::Everything {
+            window.refresh();
+        }
         window.on_next_frame(move |window, cx| self.step(window, cx));
+    }
+
+    fn repaint(&self) -> Repaint {
+        match self.phase {
+            Phase::Run { scenario_ix, .. } => self.scenarios[scenario_ix].repaint(),
+            Phase::Loading | Phase::Settle { .. } | Phase::Prepare { .. } | Phase::Drain { .. } => {
+                Repaint::Everything
+            }
+        }
     }
 
     fn step(mut self, window: &mut Window, cx: &mut App) {
@@ -978,10 +1009,10 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        FrameRecord, FrameUsage, REDRAW_FRAMES, SCROLL_SQL, Scenario, ScrollPlan, ScrollTarget,
-        SkimRequest, ThrottlingRequest, UsageLog, ViewRecord, format_record, format_views,
-        panel_label, probe_panel, probe_sql, records_from_events, scenarios, skim_request,
-        throttling_request, views_of_frames, window_size,
+        FrameRecord, FrameUsage, REDRAW_FRAMES, Repaint, SCROLL_SQL, Scenario, ScrollPlan,
+        ScrollTarget, SkimRequest, ThrottlingRequest, UsageLog, ViewRecord, format_record,
+        format_views, panel_label, probe_panel, probe_sql, records_from_events, scenarios,
+        skim_request, throttling_request, views_of_frames, window_size,
     };
     use crate::thread_usage::UsageSample;
     use crate::value_panel::PanelTab;
@@ -1126,6 +1157,18 @@ mod tests {
 
         assert_eq!(rows.len(), REDRAW_FRAMES);
         assert!(rows.iter().all(|&row| row == 0));
+    }
+
+    /// 스크롤 시나리오가 창 전체를 새로 그리면 사용자가 스크롤할 때보다 무거운 일을 잰다. S0은 창 전체를 잰다.
+    #[test]
+    fn only_redraw_repaints_everything() {
+        let everything: Vec<_> = ["S0", "S1", "S1b", "S2", "S3", "T2"]
+            .into_iter()
+            .filter(|label| {
+                Scenario::from_label(label).map(Scenario::repaint) == Some(Repaint::Everything)
+            })
+            .collect();
+        assert_eq!(everything, ["S0"]);
     }
 
     #[test]

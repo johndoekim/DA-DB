@@ -360,6 +360,9 @@ pub struct ConnectionPanel {
     focus: FocusHandle,
     _observe: Subscription,
     _search_events: Subscription,
+    /// 시험 도구: `render`를 부른 횟수.
+    #[cfg(test)]
+    renders: usize,
 }
 
 /// 스키마 목록을 처음 불러온 뒤의 펼치기.
@@ -459,6 +462,8 @@ impl ConnectionPanel {
             focus: cx.focus_handle(),
             _observe: observe,
             _search_events: search_events,
+            #[cfg(test)]
+            renders: 0,
         };
         panel.rebuild_rows(cx);
         panel
@@ -2654,6 +2659,10 @@ fn tree_status_text(status: CatalogStatus<'_>) -> String {
 
 impl Render for ConnectionPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let message = list_message(&self.store, cx);
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
@@ -2822,6 +2831,12 @@ impl ConnectionPanel {
     /// 펼치거나 접을 수 있는지. 찾는 동안에는 결과가 펼침과 상관없이 모두 보이므로 펼치거나 접지 않는다(#85).
     fn folds(&self) -> bool {
         self.query.is_none()
+    }
+
+    /// `render`를 부른 횟수.
+    #[cfg(test)]
+    pub fn renders(&self) -> usize {
+        self.renders
     }
 
     /// 찾기 칸(테스트가 포커스를 주고 글을 넣는다).
