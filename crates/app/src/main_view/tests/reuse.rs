@@ -4,6 +4,7 @@
 //! 시험 도구의 `render_frame`은 다시 쓰기를 무시하고 모두 새로 그린다. 여기서는 실제 앱처럼 창이 그려 달라고 했을
 //! 때만 그린다([`requested_frames`]).
 
+use dadb_core::CommitMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, EntityInputHandler as _, Keystroke, TestAppContext,
@@ -11,7 +12,7 @@ use gpui_kit::{
 };
 
 use super::value_panel::{last_drawn, requested_frames};
-use super::{Fixture, click, connected, follow, run_sql};
+use super::{Fixture, click, connected, follow, run_sql, settle};
 use crate::main_view::header::HEIGHT;
 use crate::main_view::{MainView, NewSql};
 
@@ -114,6 +115,37 @@ fn header_shows_changes_in_the_same_frame(cx: &mut TestAppContext) {
     assert_eq!(
         last_drawn(cx, handle, "editor-file").as_deref(),
         Some("새 SQL 2")
+    );
+}
+
+/// 새 탭은 에디터에 포커스를 줘서 GPUI가 창 전체를 새로 그린다. 커밋 방식은 포커스를 옮기지 않고 바뀌므로, 두 줄이
+/// 스스로 새로 그려야 보인다.
+#[gpui_kit::test]
+fn header_shows_changes_without_a_window_refresh(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = with_result(cx);
+    let label = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, _| {
+            window
+                .try_find("commit-mode")
+                .and_then(|button| button.label().map(str::to_owned))
+        })
+        .unwrap()
+    };
+    assert_eq!(label(cx).as_deref(), Some("자동 커밋"));
+    let editor = renders(cx, &view).editor;
+
+    cx.update(|cx| view.update(cx, MainView::toggle_commit_mode));
+    settle(cx, |cx| {
+        let bar = cx.update(|cx| view.read(cx).transaction_bar(cx));
+        bar.is_some_and(|bar| bar.commit == CommitMode::Manual)
+    });
+    requested_frames(cx, handle, 1);
+
+    assert_eq!(label(cx).as_deref(), Some("수동 커밋"));
+    assert_eq!(
+        renders(cx, &view).editor,
+        editor,
+        "창 전체를 새로 그리지 않았다"
     );
 }
 

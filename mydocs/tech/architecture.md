@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-20
+last_verified: 2026-12-21
 ---
 
 # 아키텍처

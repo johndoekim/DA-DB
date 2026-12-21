@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/README.md
-last_verified: 2026-12-04
+last_verified: 2026-12-21
 ---
 
 # DA-DB 문서 지도
@@ -39,19 +39,19 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 
 | 경로 | kind | status | canonical | last_verified |
 |---|---|---|---|---|
-| [문서 지도](README.md) | guide | active | `mydocs/README.md` | 2026-12-04 |
+| [문서 지도](README.md) | guide | active | `mydocs/README.md` | 2026-12-21 |
 | [Hyper-Waterfall 작업 절차](manual/hyper_waterfall.md) | canonical | active | `mydocs/manual/hyper_waterfall.md` | 2026-11-21 |
-| [GPUI 작업 시 주의](manual/gpui_guide.md) | guide | active | `mydocs/manual/gpui_guide.md` | 2026-12-10 |
+| [GPUI 작업 시 주의](manual/gpui_guide.md) | guide | active | `mydocs/manual/gpui_guide.md` | 2026-12-21 |
 | [한글(IME) 체크리스트](manual/ime_checklist.md) | guide | active | `mydocs/manual/ime_checklist.md` | 2026-12-03 |
 | [Rust 코딩 지침](manual/rust_style.md) | guide | active | `mydocs/manual/rust_style.md` | 2026-11-25 |
-| [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-12-10 |
-| [자식 세션에서 UI 확인 돌리기](manual/child_session.md) | guide | active | `mydocs/manual/child_session.md` | 2026-12-10 |
-| [기술 스택](tech/tech_stack.md) | decision | active | `mydocs/tech/tech_stack.md` | 2026-12-07 |
-| [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-12-10 |
-| [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-12-10 |
+| [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-12-21 |
+| [자식 세션에서 UI 확인 돌리기](manual/child_session.md) | guide | active | `mydocs/manual/child_session.md` | 2026-12-21 |
+| [기술 스택](tech/tech_stack.md) | decision | active | `mydocs/tech/tech_stack.md` | 2026-12-21 |
+| [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-12-21 |
+| [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-12-21 |
 | [Phase 0 판정 (2026-11-22)](tech/phase0_verdict.md) | snapshot | active | `mydocs/tech/phase0_verdict.md` | 2026-11-23 |
 | [배경 조사 요약 (2026-11 기준)](tech/background_research.md) | snapshot | active | `mydocs/tech/background_research.md` | 2026-11-23 |
 | [DBeaver 대비 기능 차이 (2026-12 기준)](tech/dbeaver_gap.md) | snapshot | active | `mydocs/tech/dbeaver_gap.md` | 2026-12-04 |
 | [GitHub 이슈 템플릿이 인식되지 않음](troubleshootings/github_issue_template_name.md) | investigation | active | `mydocs/troubleshootings/github_issue_template_name.md` | 2026-11-20 |
 | [Docker Desktop의 포트 중계가 한 방향이 막히거나 양방향으로 크게 주고받을 때 멈춤](troubleshootings/docker_desktop_relay.md) | investigation | active | `mydocs/troubleshootings/docker_desktop_relay.md` | 2026-12-03 |
-| [큰 창에서 매 프레임 새 행이 보이게 스크롤하면 프레임이 가끔 16.7ms를 넘음](troubleshootings/datatable_large_window_scroll.md) | investigation | active | `mydocs/troubleshootings/datatable_large_window_scroll.md` | 2026-11-23 |
+| [큰 창에서 매 프레임 새 행이 보이게 스크롤하면 프레임이 가끔 16.7ms를 넘음](troubleshootings/datatable_large_window_scroll.md) | investigation | active | `mydocs/troubleshootings/datatable_large_window_scroll.md` | 2026-12-21 |
