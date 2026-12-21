@@ -49,6 +49,7 @@ mod scroll_probe;
 mod session;
 mod settings;
 mod settings_dialog;
+mod skim;
 mod sql_editor;
 mod sql_file;
 mod sql_tab;
@@ -59,6 +60,7 @@ mod theme;
 mod thread_usage;
 mod tunnel;
 mod value_panel;
+mod view_reuse;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -243,6 +245,12 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
                 ),
                 panel: scroll_probe::probe_panel(
                     std::env::var_os(scroll_probe::SCROLL_PROBE_PANEL_ENV).as_deref(),
+                ),
+                skim: scroll_probe::skim_request(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_SKIM_ENV).as_deref(),
+                ),
+                mmcss: scroll_probe::mmcss_request(
+                    std::env::var_os(scroll_probe::SCROLL_PROBE_MMCSS_ENV).as_deref(),
                 ),
             }
         }),

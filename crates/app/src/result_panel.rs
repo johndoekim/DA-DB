@@ -28,10 +28,10 @@ use gpui_kit::component::table::{
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Div, Entity, EntityId,
-    EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, StyleRefinement,
-    Styled as _, Subscription, Task, Window, anchored, deferred, div, px,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Div, Entity,
+    EntityId, EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, Styled as _, Subscription,
+    Task, TextAlign, Window, anchored, canvas, deferred, div, fill, point, px, size,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -61,11 +61,13 @@ use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBud
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
+use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
     VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
 };
+use crate::view_reuse::reuse_unchanged;
 
 mod edit;
 
@@ -137,6 +139,9 @@ gpui_kit::actions!(
 pub const CELL_TEXT_MAX_CHARS: usize = 200;
 /// 셀 글자 하나에 잡는 너비(px). 라틴 글자 평균보다 조금 좁게 잡아 열에 보이는 것보다 조금 더 만든다.
 const CHAR_WIDTH_PX: f32 = 6.0;
+/// 빨리 넘기는 동안 글자 대신 그리는 막대의 윗자리와 높이. 셀 글줄의 가운데에 온다.
+const SKIM_BAR_TOP: Pixels = px(6.);
+const SKIM_BAR_HEIGHT: Pixels = px(10.);
 /// 아주 좁은 열에도 만드는 최소 글자 수.
 const MIN_CELL_CHARS: usize = 8;
 /// 결과 표 글꼴. 기본 UI 글꼴에는 한글이 없어 한글은 대체 글꼴로 그려진다.
@@ -186,6 +191,13 @@ pub struct ResultTableDelegate {
     char_limits: Vec<usize>,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
+    /// 읽을 수 없을 만큼 빨리 넘기는지(#30). 그동안 셀 글자 대신 자리만 그린다.
+    skim: SkimDetector,
+    /// 크게 움직인 뒤 멈췄는지 볼 타이머. 다시 움직이면 새로 건다.
+    skim_settle: Option<Task<()>>,
+    /// 빨리 넘겨도 늘 글자를 그린다(측정용). 글자 그리는 비용을 따로 잰다.
+    #[cfg(feature = "frame-probe")]
+    never_skim: bool,
     /// `timestamptz`를 보일 PC 시간대. 결과마다 새로 만든다.
     zone: PcTimeZone,
     /// 지금 실행의 상태. 다음 묶음 요청(`load_more`)이 표 안에서 불리므로 여기에 둔다.
@@ -230,6 +242,10 @@ impl ResultTableDelegate {
             view_task: None,
             char_limits: Vec::new(),
             converted_cells: 0,
+            skim: SkimDetector::default(),
+            skim_settle: None,
+            #[cfg(feature = "frame-probe")]
+            never_skim: false,
             zone: pc_time_zone(),
             state: QueryState::Idle,
             progress: Progress::ONE,
@@ -275,6 +291,8 @@ impl ResultTableDelegate {
         }
         self.rows_to_file = false;
         self.chunks = 0;
+        self.skim = SkimDetector::default();
+        self.skim_settle = None;
         // 오프셋 캐시를 비운다. PC 시간대를 바꾸면 다음 결과부터 반영된다.
         self.zone = pc_time_zone();
     }
@@ -667,6 +685,12 @@ impl ResultTableDelegate {
         self.converted_cells
     }
 
+    /// 이제부터 빨리 넘겨도 글자를 그린다.
+    #[cfg(feature = "frame-probe")]
+    pub fn never_skim(&mut self) {
+        self.never_skim = true;
+    }
+
     /// 변환 횟수를 0으로 돌린다.
     #[cfg(test)]
     pub fn reset_converted_cells(&mut self) {
@@ -686,6 +710,45 @@ impl ResultTableDelegate {
                 self.state,
                 QueryState::Running { .. } | QueryState::Cancelling { .. }
             )
+    }
+
+    /// 받은 행의 셀 글자. 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
+    fn value_cell(&mut self, row_ix: usize, col_ix: usize, cx: &App) -> AnyElement {
+        let max_chars = self.char_limit(col_ix);
+        let value = self.shown_at(row_ix, col_ix);
+        let is_null = matches!(value, Some(Value::Null));
+        let text = value.map_or_else(String::new, |value| {
+            value.display_text(max_chars, &self.zone)
+        });
+        self.converted_cells += 1;
+        // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
+        if is_null {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element()
+        } else {
+            text.into_any_element()
+        }
+    }
+
+    /// 빨리 넘기는 동안 셀 글자 대신 그리는 막대(#30). 글자가 놓이는 쪽에 그린다. 프레임마다 셀 수만큼 만드므로
+    /// `div`보다 가벼운 `canvas`로 사각형만 칠한다.
+    fn skimmed_cell(&self, col_ix: usize, cx: &App) -> AnyElement {
+        let align = match self.column_info(col_ix) {
+            Some(info) if is_numeric(info.kind) => TextAlign::Right,
+            _ => TextAlign::Left,
+        };
+        let color = cx.theme().skeleton;
+        canvas(
+            |_, _, _| (),
+            move |cell, (), window, _| {
+                window.paint_quad(fill(skim_bar(cell, align), color).corner_radii(px(3.)));
+            },
+        )
+        .w_full()
+        .h(SKIM_BAR_TOP + SKIM_BAR_HEIGHT)
+        .into_any_element()
     }
 
     /// 다음 묶음을 요청한다. 요청 중이거나 더 받을 것이 없거나 결과 메모리 한도에 닿았으면 아무 일도 하지 않는다.
@@ -880,6 +943,19 @@ fn is_numeric(kind: ColumnKind) -> bool {
     }
 }
 
+/// 셀 자리 `cell`에서 막대가 놓일 자리. `align`은 그 열의 글자가 붙는 쪽이다.
+fn skim_bar(cell: Bounds<Pixels>, align: TextAlign) -> Bounds<Pixels> {
+    let width = cell.size.width * 0.6;
+    let left = match align {
+        TextAlign::Right => cell.right() - width,
+        TextAlign::Left | TextAlign::Center => cell.left(),
+    };
+    Bounds::new(
+        point(left, cell.top() + SKIM_BAR_TOP),
+        size(width, SKIM_BAR_HEIGHT),
+    )
+}
+
 impl TableDelegate for ResultTableDelegate {
     fn columns_count(&self, _: &App) -> usize {
         self.rows.columns().len()
@@ -980,22 +1056,9 @@ impl TableDelegate for ResultTableDelegate {
                 })
                 .into_any_element();
         }
-        // 셀은 한 번만 찾는다(정렬·열 순서를 거친다). 고친 값이 있으면 그것을 보인다.
-        let max_chars = self.char_limit(col_ix);
-        let value = self.shown_at(row_ix, col_ix);
-        let is_null = matches!(value, Some(Value::Null));
-        let text = value.map_or_else(String::new, |value| {
-            value.display_text(max_chars, &self.zone)
-        });
-        self.converted_cells += 1;
-        // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
-        let cell: AnyElement = if is_null {
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-                .into_any_element()
-        } else {
-            text.into_any_element()
+        let cell = match self.skim.state() {
+            SkimState::Reading => self.value_cell(row_ix, col_ix, cx),
+            SkimState::Skimming => self.skimmed_cell(col_ix, cx),
         };
         // 고른 범위의 셀과 바꾼 칸(#71)은 칸을 채우는 덮개를 얹는다(셀 컨테이너가 `relative`다). 범위도 변경도
         // 없으면 비교 둘이다.
@@ -1017,6 +1080,32 @@ impl TableDelegate for ResultTableDelegate {
         } else {
             cell
         }
+    }
+
+    /// 빨리 넘기는지 본다(#30). 표는 보이는 행이 바뀐 프레임에서 셀을 그리기 전에 부르므로 그 프레임부터 반영된다.
+    fn visible_rows_changed(
+        &mut self,
+        visible: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        #[cfg(feature = "frame-probe")]
+        if self.never_skim {
+            return;
+        }
+        self.skim.observe(&visible);
+        // 스크롤 막대를 잡은 채 멈추면 표를 움직이는 이벤트가 더 오지 않는다. 타이머가 글자를 되돌린다.
+        self.skim_settle = self.skim.is_moving().then(|| {
+            cx.spawn(async move |table, cx| {
+                cx.background_executor().timer(SKIM_SETTLE).await;
+                // 표가 사라졌으면 되돌릴 글자도 없다.
+                let _ = table.update(cx, |table, cx| {
+                    if table.delegate_mut().skim.settle() {
+                        cx.notify();
+                    }
+                });
+            })
+        });
     }
 
     /// 정렬하거나 거른 동안에는 더 받지 않는다. 새 행이 정렬된 행 사이에 끼어들면 보던 자리가 흔들리고, 거른 채
@@ -3651,8 +3740,7 @@ impl ResultPanel {
     }
 
     /// 결과 표와, 열려 있으면 그 오른쪽의 값 패널. 패널을 닫았으면 표만 그린다(#66 전과 같은 화면과 비용).
-    /// 패널은 캐시해 그려, 표를 스크롤해도 패널(에디터)을 다시 그리지 않는다.
-    fn render_results(&self, value_panel: Option<Entity<ValuePanel>>) -> Div {
+    fn render_results(&self, value_panel: Option<Entity<ValuePanel>>, window: &Window) -> Div {
         let table = DataTable::new(self.shown_table())
             .stripe(true)
             .accessibility_label("쿼리 결과");
@@ -3669,7 +3757,7 @@ impl ResultPanel {
                         resizable_panel()
                             .size(VALUE_PANEL_WIDTH)
                             .size_range(VALUE_PANEL_MIN_WIDTH..VALUE_PANEL_MAX_WIDTH)
-                            .child(panel.cached(StyleRefinement::default().size_full())),
+                            .child(reuse_unchanged(panel, window)),
                     ),
             ),
         }
@@ -3836,7 +3924,7 @@ impl Render for ResultPanel {
                 )
             })
             .children(filter_row)
-            .child(self.render_results(value_panel))
+            .child(self.render_results(value_panel, window))
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
                     deferred(
@@ -3855,9 +3943,9 @@ impl Render for ResultPanel {
 mod tests {
     use dadb_core::{ColumnKind, FilterOp, ResultRows, RowFilter};
     use gpui_kit::component::table::{ColumnSort, TableSelection};
-    use gpui_kit::px;
+    use gpui_kit::{Bounds, TextAlign, point, px, size};
 
-    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width};
+    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width, skim_bar};
     use crate::fake_result::{fake_chunk, fake_columns};
     use crate::query_state::Copied;
 
@@ -3876,6 +3964,16 @@ mod tests {
         assert_eq!(chars_for_width(px(200.)), 34);
         assert_eq!(chars_for_width(px(10.)), 8);
         assert_eq!(chars_for_width(px(5_000.)), CELL_TEXT_MAX_CHARS);
+    }
+
+    #[test]
+    fn skim_bar_sits_where_the_text_does() {
+        let cell = Bounds::new(point(px(100.), px(40.)), size(px(200.), px(16.)));
+        let drawn = |align| skim_bar(cell, align).map(|length| length.round());
+        let bar = |left| Bounds::new(point(px(left), px(46.)), size(px(120.), px(10.)));
+
+        assert_eq!(drawn(TextAlign::Left), bar(100.));
+        assert_eq!(drawn(TextAlign::Right), bar(180.));
     }
 
     #[test]

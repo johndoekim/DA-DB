@@ -32,8 +32,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window,
-    WindowAppearance, div, px, relative,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowAppearance,
+    div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -89,11 +89,18 @@ use crate::settings::{
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
 use crate::sql_tab::{ExternalChange, TabKey};
-use crate::sql_workspace::{FLUSH_WAIT, SaveOutcome, SqlWorkspace, WorkspaceEvent, window_title};
+use crate::sql_workspace::{
+    FLUSH_WAIT, SaveOutcome, SqlWorkspace, TabView, WorkspaceEvent, window_title,
+};
 use crate::startup_probe::record_ready;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
+use crate::view_reuse::reuse_unchanged;
+
+mod header;
+
+use header::{HeaderContent, WorkHeader};
 
 gpui_kit::actions!(
     main_view,
@@ -349,6 +356,8 @@ pub struct MainView {
     store: Entity<ConnectionStore>,
     /// 에디터 탭들과 그 보존(#50, #61). 탭마다 에디터, 결과 패널, 쓰는 연결(#62)이 있다.
     workspace: Entity<SqlWorkspace>,
+    /// 에디터 위의 탭 줄과 도구 줄.
+    header: Entity<WorkHeader>,
     /// 이 빌드의 드라이버. 저장된 연결의 드라이버 id로 찾는다.
     drivers: Vec<Arc<dyn Driver>>,
     /// SSH 터널을 여는 쪽.
@@ -484,6 +493,7 @@ impl MainView {
             panel,
             store,
             workspace,
+            header: WorkHeader::build(cx),
             drivers,
             tunnels: storage.tunnels,
             lives: Vec::new(),
@@ -585,7 +595,12 @@ impl MainView {
     /// 접은 동안에도 같은 나누기를 그리고 패널만 숨긴다. 요소 경로가 그대로라 객체 패널 너비 같은 안쪽 상태가 남는다.
     /// 띠는 오른쪽 패널 안에 둔다. 나누기 밖에 두면 나누기의 폭이 띠만큼 바뀌어 GPUI Kit이 두 패널 너비를 비율로 다시
     /// 나누고, 펼 때 연결 패널 너비가 남긴 값과 달라진다.
-    fn with_connection_panel(&self, work: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+    fn with_connection_panel(
+        &self,
+        work: impl IntoElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let collapsed = self.layout.connection_panel.fold == PanelFold::Collapsed;
         let work = h_flex()
             .size_full()
@@ -598,7 +613,7 @@ impl MainView {
                     .visible(!collapsed)
                     .size(panel_width(self.layout.connection_panel.width))
                     .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
-                    .child(self.panel.clone()),
+                    .child(reuse_unchanged(self.panel.clone(), window)),
             )
             .child(resizable_panel().child(work))
             .into_any_element()
@@ -1520,8 +1535,7 @@ impl MainView {
 
     /// 탭 줄: 탭마다 이름(바뀐 파일은 ●)과 닫기 단추, 끝에 새 탭 단추. 탭을 누르면 고르고, 끌어 다른 탭 위에
     /// 놓으면 그 자리로 옮긴다.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.workspace.read(cx).tab_views();
+    fn render_tab_bar(tabs: Vec<TabView>, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = tabs.iter().position(|tab| tab.active).unwrap_or(0);
         let items = tabs.into_iter().enumerate().map(|(index, tab)| {
             let key = tab.key;
@@ -3192,9 +3206,8 @@ impl MainView {
     /// 작업 영역 오른쪽에 객체 패널(#69)을 둔 나눔. 패널이 닫혀 있으면 작업 영역 한 칸이다.
     ///
     /// GPUI Kit의 나눔은 칸 수가 바뀌면 모든 칸의 크기를 비율대로 다시 나누므로, `main-split`의 세 번째 칸으로
-    /// 두면 패널을 열 때 연결 패널이 줄어든다. 작업 영역은 크기를 정하지 않은 칸이라 다시 나눠도 괜찮다. 패널은
-    /// 캐시한 뷰라 패널이 바뀔 때만 다시 그린다.
-    fn with_object_panel(&self, work: impl IntoElement) -> impl IntoElement {
+    /// 두면 패널을 열 때 연결 패널이 줄어든다. 작업 영역은 크기를 정하지 않은 칸이라 다시 나눠도 괜찮다.
+    fn with_object_panel(&self, work: impl IntoElement, window: &Window) -> impl IntoElement {
         h_resizable("work-split")
             .child(resizable_panel().child(work))
             .when_some(self.object_panel.as_ref(), |split, (panel, _)| {
@@ -3205,7 +3218,7 @@ impl MainView {
                         .size(OBJECT_PANEL_WIDTH)
                         .size_range(OBJECT_PANEL_MIN_WIDTH..OBJECT_PANEL_MAX_WIDTH)
                         .flex_none()
-                        .child(panel.clone().cached(StyleRefinement::default().size_full())),
+                        .child(reuse_unchanged(panel.clone(), window)),
                 )
             })
     }
@@ -3240,8 +3253,20 @@ impl Render for MainView {
             }) => Some(production_band_text(name, *access)),
             _ => None,
         };
-        let connection = self.connection_choices(cx);
-        let transaction = self.transaction_bar(cx);
+        let content = HeaderContent {
+            tabs: workspace.tab_views(),
+            bar: FileBar {
+                file,
+                encoding,
+                recent,
+                file_error,
+                reload,
+                tab,
+                connection: self.connection_choices(cx),
+                transaction: self.transaction_bar(cx),
+            },
+        };
+        let header = WorkHeader::show(&self.header, content, window, cx);
         let theme = cx.theme();
         let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
@@ -3267,25 +3292,15 @@ impl Render for MainView {
                         .child(Label::new(text).id("editor-notice").text_color(muted)),
                 )
             })
-            .child(self.render_tab_bar(cx))
-            .child(Self::render_file_bar(
-                FileBar {
-                    file,
-                    encoding,
-                    recent,
-                    file_error,
-                    reload,
-                    tab,
-                    connection,
-                    transaction,
-                },
-                danger,
-                cx,
-            ))
-            .child(div().h(relative(0.35)).child(editor))
+            .child(header)
+            .child(
+                div()
+                    .h(relative(0.35))
+                    .child(reuse_unchanged(editor, window)),
+            )
             .child(div().flex_1().min_h_0().child(results));
-        let work = self.with_object_panel(work);
-        let split = self.with_connection_panel(work, cx);
+        let work = self.with_object_panel(work, window);
+        let split = self.with_connection_panel(work, window, cx);
         div()
             .size_full()
             .key_context(KEY_CONTEXT)
@@ -3377,6 +3392,7 @@ fn short_folder(folder: &Path, max: usize) -> String {
 }
 
 /// 에디터 위 줄에 보일 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileBar {
     /// 고른 탭의 이름(바뀐 파일은 ●).
     file: String,
@@ -3501,6 +3517,7 @@ mod recent_label_tests {
 }
 
 /// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionChoices {
     /// 상자에 보일 문구: 고른 탭의 연결 이름, 없으면 `연결 없음`.
     label: String,
@@ -3513,12 +3530,9 @@ struct ConnectionChoices {
 impl MainView {
     /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 커밋 방식 단추와
     /// 커밋·롤백 버튼(#63), 파일 버튼.
-    fn render_file_bar(
-        bar: FileBar,
-        danger: gpui_kit::Hsla,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+    fn render_file_bar(bar: FileBar, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
         let FileBar {
             file,
             encoding,
@@ -3878,9 +3892,9 @@ mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
-        Point, TestAppContext, VisualTestContext, WindowAppearance, WindowBounds, WindowOptions,
-        px, size,
+        AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
+        Point, TestAppContext, VisualTestContext, Window, WindowAppearance, WindowBounds,
+        WindowOptions, px, size,
     };
     use tempfile::TempDir;
 
@@ -3923,9 +3937,11 @@ mod tests {
     mod panel_search;
     mod pinned;
     mod range;
+    mod reuse;
     mod server_sort;
     mod settings;
     mod several_results;
+    mod skim;
     mod ssh;
     mod ssh_form;
     mod switch;
@@ -4152,8 +4168,14 @@ mod tests {
         });
     }
 
+    /// 실제 앱처럼 한 프레임을 그린다. 바뀌었다고 알리지 않은 패널은 지난 프레임을 다시 쓰므로, 화면에서 읽은 값으로
+    /// 빠진 알림을 볼 수 있다. 시험 도구의 `render_frame`은 모두 새로 그려 그런 문제를 가린다(#30).
+    fn draw(window: &mut Window, cx: &mut App) {
+        window.draw(cx).clear(cx);
+    }
+
     fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        cx.update_window(handle, |_, window, cx| draw(window, cx))
             .unwrap();
     }
 
@@ -4170,7 +4192,7 @@ mod tests {
     ) -> Option<String> {
         let id = id.into();
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            draw(window, cx);
             window
                 .try_find(id)
                 .and_then(|element| element.value().map(str::to_owned))
@@ -4181,7 +4203,7 @@ mod tests {
     fn exists(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
         let id = id.into();
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            draw(window, cx);
             window.try_find(id).is_some()
         })
         .unwrap()

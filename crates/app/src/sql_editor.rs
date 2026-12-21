@@ -66,6 +66,9 @@ pub struct SqlEditor {
     catalog_watch: Option<Subscription>,
     lock: Lock,
     _subscriptions: Vec<Subscription>,
+    /// 시험 도구: `render`를 부른 횟수.
+    #[cfg(test)]
+    renders: usize,
 }
 
 impl EventEmitter<RunRequested> for SqlEditor {}
@@ -123,6 +126,8 @@ impl SqlEditor {
             catalog_watch: None,
             lock: Lock::Open,
             _subscriptions: vec![run, composing],
+            #[cfg(test)]
+            renders: 0,
         }
     }
 
@@ -234,6 +239,18 @@ impl SqlEditor {
 
     pub fn is_locked(&self) -> bool {
         self.lock == Lock::Locked
+    }
+
+    /// `render`를 부른 횟수.
+    #[cfg(test)]
+    pub fn renders(&self) -> usize {
+        self.renders
+    }
+
+    /// 에디터 상태(테스트가 한글 조합을 흉내 낸다).
+    #[cfg(test)]
+    pub fn state(&self) -> &Entity<EditorState> {
+        &self.state
     }
 
     /// 사용자가 친 것처럼 커서 자리에 `text`를 넣는다(입력 처리기 경로라 [`Edited`]가 온다).
@@ -355,6 +372,10 @@ fn commit_composition(state: &mut EditorState, window: &mut Window, cx: &mut Con
 
 impl Render for SqlEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         div()
             .key_context("SqlEditor")
             .size_full()

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-12
+last_verified: 2026-12-21
 ---
 
 # GPUI 작업 시 주의
@@ -25,6 +25,9 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
     - `render_td`에서 셀마다 요소를 감싸지 않는다. 말줄임 같은 글자 스타일은 `render_tr`의 행에 한 번 주면 셀이 물려받는다.
     - Windows에서는 표에 한글과 영문이 모두 있는 글꼴(맑은 고딕)을 지정했다. 한글과 영문을 한 글꼴로 맞춰 보이게 하려는 것이다. 성능 효과는 1회 시험에서만 보였고 5회 측정으로는 확인되지 않았다([문제 기록](../troubleshootings/datatable_large_window_scroll.md)).
   - 프레임 작업 시간을 볼 때는 단계별 시간(layout, prepaint, paint)의 분포도 본다. 큰 창에서 넘은 프레임은 셀 비용이 아니라 간헐적인 7~10ms 정지였다(같은 문제 기록).
+  - **셀 비용의 몫**(#30 1단계, 자식 세션 2560×1440): 스크롤 막대를 끌 때 가장 큰 몫은 새 문자열의 글자 모양 만들기(4.3~5.3 ms)다. GPUI는 같은 문자열의 글자 모양을 이미 다시 쓰므로 캐시로 더 줄지 않는다. GPUI Kit의 셀 요소는 합쳐 약 1.1 ms다(고른 열을 칠하려는 열 감싸기 0.7~0.8, 셀 리스너 0.3~0.4, 셀 id 문자열 0). 열 감싸기를 없애는 업스트림 패치를 만들어 두었다([#30 2단계 보고서](../working/task_30_stage2.md)).
+  - **빠르게 넘기는 동안 글자 대신 자리만 그린다**(#30, `skim.rs`). 한 화면 이상씩 연달아 두 번 뛰면 셀마다 흐린 막대를 `canvas`로 칠하고, 반 화면보다 적게 움직이거나 끄는 채 100 ms 멈추면 글자를 그린다. 판단은 화면과 시각을 모르는 순수한 코드다. 셀마다 만드는 요소는 `div`보다 `canvas` 하나가 가볍다.
+  - 표를 스크롤하는 동안 둘레의 패널(에디터, 연결 패널, 탭 줄과 도구 줄)은 다시 그리지 않는다. 아래 "읽기 전용 에디터와 캐시한 뷰"에 있다.
 - **tokio 연동**: GPUI는 자체 executor를 쓴다. `tokio-postgres`처럼 tokio 기반인 드라이버는 별도 tokio 런타임에서 돌리고 결과를 채널로 GPUI 쪽에 넘긴다(#9, `crates/app/src/runtime.rs`, `session.rs`).
   - 런타임은 첫 연결 때 만든다. `runtime::spawn`이 돌려주는 `DbTask`는 GPUI 작업에서 기다릴 수 있고, 버리면 tokio 작업도 중단한다. `tokio::sync` 채널은 런타임에 묶이지 않아 GPUI 쪽에서 기다릴 수 있다.
   - 화면을 바꾸는 이벤트 처리는 `cx.spawn_in(window, ...)`과 `update_in`으로 받아 창이 필요한 일(에디터 커서 옮기기)도 한다.
@@ -96,15 +99,18 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `TabBar`에는 끌어 옮기기가 없다. `Tab`은 `StatefulInteractiveElement`라 `on_drag(값, |값, _, _, cx| cx.new(|_| 미리보기))`와 `on_drop(cx.listener(|view, 값: &T, …|))`를 붙인다. 미리보기 뷰는 `Render`를 구현한다(`DraggedTab`). 헤드리스 테스트는 `window.within("editor-tabs").drag_to(0usize, 2usize, cx)`로 끈다.
   - 탭 안 닫기 단추(`Tab::suffix(Button…)`)의 `on_click`에서는 `cx.stop_propagation()`을 부른다. 부르지 않으면 탭 누르기(고르기)까지 간다.
 - **묻는 창이 떠 있는지는 `window.has_active_dialog(cx)`**(#61, `WindowExt`). 창 닫기를 두 번 누르면 확인 창이 쌓이던 것을 이것으로 막는다. GPUI Kit 확인 창의 단추는 창을 닫은 뒤 콜백을 부르므로, 차례로 묻는 창(앞 창의 [저장] 뒤 다음 창)은 막히지 않는다.
-- **읽기 전용 에디터와 캐시한 뷰**(#66, `value_panel.rs`)
+- **읽기 전용 에디터와 캐시한 뷰**(#66 `value_panel.rs`, #30 `view_reuse.rs`)
   - 값을 보이기만 할 때는 `Editor::new(&state).readonly(true)`. 고르기·복사·찾기(`searchable(true)`)는 되고 글을 바꾸는 키는 먹지 않는다.
   - `EditorState::set_value`와 `set_soft_wrap`은 창(`&mut Window`)이 필요하다. 백그라운드 작업 결과로 채울 때는 뷰를 만들 때 `window.window_handle()`을 들어 두고 `cx.spawn` 안에서 `cx.update_window(창, |_, window, cx| …)`로 부른다.
   - **줄 바꿈(soft wrap)을 켠 에디터에 긴 줄을 넣으면 느리다.** 1 MiB 한 줄 글자를 여는 데 켜면 214 ms, 끄면 38 ms였다(release, 화면 없는 테스트). 긴 글자에서는 끈다. 켜고 끌 때는 큰 글자에 줄 바꿈을 걸지 않게, 끌 때는 `set_value` 앞에서, 켤 때는 뒤에서 부른다.
-  - `Entity::cached(스타일)`로 그린 뷰는 그 뷰가 `notify`하거나 그 뷰가 읽은 엔티티가 `notify`할 때만 다시 그린다. 둘레의 뷰(결과 표)를 스크롤해도 다시 그리지 않는다. `Global`은 따라가지 않으므로 캐시한 뷰는 `cx.observe_global::<T>(|_, cx| cx.notify())`로 스스로 관찰한다.
+  - `Entity::cached(스타일)`로 그린 뷰는 그 뷰나 그 안에 든 뷰(입력란 상태 `InputState`·`EditorState`도 뷰다)가 `notify`할 때만 다시 그린다. 둘레의 뷰(결과 표)를 스크롤해도 다시 그리지 않는다. 크기, 물려받는 글꼴·글자색, 창의 포커스·테마가 바뀌면 GPUI가 다시 그린다.
+  - **읽기만 한 엔티티와 `Global`의 바뀜은 따라가지 않는다**(#30에서 시험으로 확인. 전에는 읽은 엔티티는 따라간다고 잘못 적었다). 창은 다시 그리지만 캐시한 뷰는 지난 프레임을 다시 쓴다. 캐시한 뷰는 `cx.observe(&모델, |_, _, cx| cx.notify())`와 `cx.observe_global::<T>(|_, cx| cx.notify())`로 스스로 관찰한다.
+  - **캐시한 뷰는 앱의 `reuse_unchanged(view, window)`로 둔다**(#30, `view_reuse.rs`). 다시 쓴 뷰는 화면 읽기(UI Automation)의 트리에서 통째로 사라진다. GPUI는 접근성 트리를 프레임마다 요소를 배치하면서 새로 만드는데, 다시 쓴 뷰는 배치하지 않기 때문이다. 이 함수는 화면 읽기가 켜진 동안(`Window::is_a11y_active`) 캐시를 쓰지 않는다. 헤드리스 시험은 화면 읽기를 켤 수 없어 자식 세션에서 `capture_app.ps1`의 `elements.txt`로 본다.
+  - **뿌리 뷰(`MainView`)는 안의 어느 뷰가 알려도 `render`가 다시 불린다.** 결과 표를 스크롤하는 동안 탭 줄과 도구 줄의 단추를 매 프레임 새로 만드는 데 2560×1440에서 약 0.8 ms가 들었다(#30). 이런 부분은 뷰로 떼고, 보일 것을 값(`PartialEq`)으로 모아 프레임마다 견준다. 같으면 `reuse_unchanged`, 다르면 그 프레임만 캐시 없이 둔다(`main_view/header.rs`). 보일 것이 여러 엔티티에서 올 때 알림을 하나씩 잇는 것보다 빠뜨릴 일이 없다. 캐시한 뷰는 내용으로 높이를 정하지 못해 높이를 상수로 정하고, 테스트가 줄의 실제 높이와 견준다.
   - **다른 뷰를 그리는 동안 캐시한 뷰에 `notify`하면 그 알림은 프레임을 부르지 않는다.** 그리는 중의 `notify`는 다시 그릴 뷰 목록에만 들고 창을 더럽히지 않아, 다른 일로 프레임이 생길 때까지 앞 화면이 남는다(#66, 키보드로 표 선택을 옮기면 레코드 보기가 앞 행에 머물렀다). `render`에서 캐시한 뷰의 상태를 바꿔야 하면 `cx.defer(move |cx| 뷰.update(cx, …))`로 프레임을 마친 뒤에 바꾼다.
   - **`EditorState`는 마지막으로 그린 줄의 글자 모양을 다음에 그릴 때까지 들고 있다.** `set_value("")`로 비워도 에디터를 다시 그리지 않으면(패널을 닫았을 때) 메모리가 남는다. 1 MiB 한 줄이 약 48 MB(글자당 약 46바이트)였다. 보일 글이 없으면 에디터 엔티티를 버리고, 한 줄 길이도 제한한다(`VIEW_LIMITS.line_bytes`).
   - `Window::refresh()`는 다음 프레임에서 모든 캐시한 뷰를 다시 그리게 한다(`refreshing`). 다시 그릴 뷰만 알리려면 그 엔티티에 `cx.notify()`한다. 캐시한 뷰가 캐시를 쓰지 못하면 `render`를 `prepaint` 안에서 부르므로, 뷰별 시간을 잴 때 `request_layout`이 0이어도 다시 그리지 않았다는 뜻이 아니다(#66).
-  - 테스트 도구의 `render_frame`은 캐시를 모두 무시하고 다시 그려, 캐시한 뷰가 바뀐 것을 그리지 못하는 문제를 보지 못한다. 실제처럼 창이 바랄 때만 그리려면 아무것에도 묶이지 않은 키의 `PlatformInput::KeyUp`을 `dispatch_event`로 보내고(GPUI는 키 이벤트 앞에 그릴 일이 있으면 그린다), 새로 그리지 않고 `try_find`로 읽는다(`main_view/tests/value_panel.rs`의 `requested_frames`).
+  - 테스트 도구의 `render_frame`은 캐시를 모두 무시하고 다시 그려, 캐시한 뷰가 바뀐 것을 그리지 못하는 문제를 보지 못한다. 실제처럼 창이 바랄 때만 그리려면 아무것에도 묶이지 않은 키의 `PlatformInput::KeyUp`을 `dispatch_event`로 보내고(GPUI는 키 이벤트 앞에 그릴 일이 있으면 그린다), 새로 그리지 않고 `try_find`로 읽는다(`main_view/tests/value_panel.rs`의 `requested_frames`). 공용 도우미 `shown`·`exists`·`render`는 `window.draw`로 그려 캐시를 지킨다(#30).
   - 표 선택은 `TableState::selection()`(`TableSelection::{None, Row, Column, Cell}`)으로 읽는다. `set_selected_cell`은 셀을 가운데로 스크롤하고, `refresh`는 선택을 풀지 않는다. 결과를 바꿀 때는 `clear_selection`을 부른다. 열 옮기기(`move_column`)는 공개되지 않아, 테스트는 delegate를 바꾼 뒤 `refresh`한다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 

@@ -31,7 +31,7 @@ try {
   $Checked = @('S0', 'S1', 'S1b', 'S2', 'T2')
   $OtherCpuLimit = 150
   $SettleMs = 1900
-  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Priority = 'Normal'; Affinity = $null; Tolerant = $false }
+  $expected = [pscustomobject]@{ Scenarios = 'S1,S2'; Throttle = 'default/default'; Sql = 'default'; Panel = '-'; Skim = 'on'; Mmcss = 'off'; Priority = 'Normal'; Affinity = $null; Tolerant = $false }
   function New-Run([hashtable]$change = @{}, [hashtable]$fields = @{}) {
     $run = @{
       Failure = $null; Done = $true; Locked = $false; OtherCpu = 10; SampledAfterMs = 300
@@ -56,6 +56,13 @@ try {
   $noThrottle = $expected.PSObject.Copy(); $noThrottle.Throttle = 'off/off'
   Assert-Equal (Get-Judged (New-Run @{} @{ throttle = '-' }) $noThrottle)[0] 'stop' '끄라고 했는데 확인하지 못하면 무효다'
   Assert-Equal (Get-Judged (New-Run @{} @{ scenarios = 's1,S2' }))[0] 'stop' '시나리오 이름은 대소문자까지 견준다'
+  Assert-Equal (Get-Judged (New-Run @{} @{ skim = 'off' })) @('stop', '자리만 그리기가 요청과 다름(요청 on, 기록 off)') '자리만 그리기가 요청과 다르면 무효다'
+  $noSkim = $expected.PSObject.Copy(); $noSkim.Skim = 'off'
+  Assert-Equal (Get-Judged (New-Run) $noSkim) @('valid', '') 'skim이 없는 앞 빌드는 늘 글자를 그려, 어느 쪽을 요청해도 유효하다'
+  $mmcss = $expected.PSObject.Copy(); $mmcss.Mmcss = 'on'
+  Assert-Equal (Get-Judged (New-Run @{} @{ mmcss = 'on' }) $mmcss) @('valid', '') '멀티미디어 작업에 넣은 회는 유효하다'
+  Assert-Equal (Get-Judged (New-Run @{} @{ mmcss = '-' }) $mmcss) @('stop', '멀티미디어 작업이 요청과 다름(요청 on, 기록 -)') '멀티미디어 작업에 넣지 못하면 무효다'
+  Assert-Equal (Get-Judged (New-Run) $mmcss)[0] 'stop' '멀티미디어 작업을 모르는 앞 빌드는 넣으라고 하면 무효다'
   $slow = @([pscustomobject]@{ Scenario = 'S1'; Frames = 10; Unmeasured = 2 }, [pscustomobject]@{ Scenario = 'S2'; Frames = 10; Unmeasured = 0 })
   Assert-Equal (Get-Judged (New-Run @{ Stats = $slow; OtherCpu = 200 }))[0] 'stop' '느린 회와 함께 오는 이유가 있으면 다시 재지 않는다'
 
@@ -118,6 +125,21 @@ try {
   Assert-Match $text 'S1: 회 1, 프레임 102 ' '무효인 파일은 요약에 들지 않는다'
   Assert-Match $text '튄 프레임 2 .*폴트 몰림 1,' '폴트 몰림은 프레임 길이로 나눠 본다'
   Assert-Match (Invoke-Script $analyze @('-Path', "$valid,$invalid", '-IncludeInvalid')) 'S1: 회 2, 프레임 204 ' '-IncludeInvalid는 무효인 파일도 넣는다'
+  $skims = foreach ($skim in 'on', 'off') {
+    $path = Join-Path $work "skim_$skim.txt"
+    (Get-Content $valid) -replace '^# frame-probe v4 (.*)$', "# frame-probe v5 `$1 skim=$skim" | Set-Content $path -Encoding utf8NoBOM
+    $path
+  }
+  $text = Invoke-Script $analyze @('-Path', (@($valid) + $skims -join ','))
+  Assert-Equal ([regex]::Matches($text, 'S1: 회 1, 프레임 102 ').Count) 3 '자리만 그린 회, 글자를 그린 회, 앞 빌드로 잰 회를 합치지 않는다'
+
+  $joined = Join-Path $work 'mmcss_on.txt'
+  (Get-Content $skims[0]) -replace '^(# frame-probe v5 .*)$', '$1 mmcss=on' | Set-Content $joined -Encoding utf8NoBOM
+  $left = Join-Path $work 'mmcss_off.txt'
+  (Get-Content $skims[0]) -replace '^(# frame-probe v5 .*)$', '$1 mmcss=off' | Set-Content $left -Encoding utf8NoBOM
+  $text = Invoke-Script $analyze @('-Path', "$($skims[0]),$left,$joined")
+  Assert-Match $text 'S1: 회 2, 프레임 204 ' 'mmcss를 적지 않은 파일은 넣지 않고 잰 것이다'
+  Assert-Match $text 'S1: 회 1, 프레임 102 ' '멀티미디어 작업에 넣고 잰 회는 따로 묶는다'
 
   if (-not $IsWindows) { Complete-Test }
 
@@ -157,6 +179,14 @@ try {
   $text = Invoke-Fake $scroll 'small' @('-Connect', $connect, '-Runs', '1', '-CompareOnly')
   Assert-Match $text '창의 실제 크기: 1000x700\(요청 1280x800\)' '창이 요청보다 작게 뜨면 알린다'
 
+  $text = Invoke-Fake $scroll 'ok' @('-Connect', $connect, '-Runs', '1', '-NoSkim')
+  Assert-Match $text 'skim=off' '-NoSkim은 자리만 그리기를 끄고 잰다'
+  Assert-Match $text '종합 \(유효 1/1회' '-NoSkim으로 잰 회는 유효하다'
+  Assert-Match $text '판정 안 함\(조사용' '-NoSkim은 판정하지 않는다'
+  $text = Invoke-Fake $scroll 'ok' @('-Connect', $connect, '-Runs', '1', '-Mmcss')
+  Assert-Match $text 'mmcss=on' '-Mmcss는 UI 스레드를 멀티미디어 작업에 넣고 잰다'
+  Assert-Match $text '판정 안 함\(조사용' '-Mmcss는 판정하지 않는다'
+
   # ---- 번갈아 재기
   $slowFake = Join-Path $work 'fake_slow.exe'
   Copy-Item $fake $slowFake
@@ -195,6 +225,9 @@ try {
   $text, $code = Invoke-Compare 'ok,small' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
   Assert-Match $text '(?s)\| S1 작업 중앙값 [^\n]*비교 불가 \|.*스크롤 1280x800: 잰 창의 크기가 서로 다르다\(1280x800, 1000x700\)' '창 크기가 다른 회끼리는 견주지 않는다'
   Assert-Equal $code 1 '창 크기가 다르면 1로 끝난다'
+  $text, $code = Invoke-Compare 'v4,ok' $fake $fake @('-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
+  Assert-Match $text '(?s)\| S1 작업 중앙값 [^\n]*비교 불가 \|.*스크롤 1280x800: 두 빌드의 측정 형식이 다르다\(v4, v5\)' '시나리오가 다른 빌드끼리는 견주지 않는다'
+  Assert-Equal $code 1 '측정 형식이 다르면 1로 끝난다'
   $env:DADB_FAKE_MODES = 'ok'
   $text = Invoke-Script $compare @('-Base', $fake, '-Branch', $fake, '-BaseProbe', $fake, '-BranchProbe', $slowFake, '-AllowDesktop', '-Metrics', 'scroll', '-Rounds', '1', '-ScrollRuns', '1', '-Windows', '1280x800', '-Connect', $connect)
   Assert-Match $text '(?s)^(?!.*두 파일이 같다).*나빠짐' '스크롤은 측정용 빌드끼리 견준다'

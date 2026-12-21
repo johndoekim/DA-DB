@@ -491,9 +491,9 @@ fn switching_result_tab_shows_its_selection(cx: &mut TestAppContext) {
 }
 
 /// 실제 앱처럼, 창이 그려 달라고 했을 때만 프레임을 그린다(`frames`번). 다른 도우미(`shown`, `exists`, `press`)는
-/// `render_frame`으로 캐시를 모두 무시하고 다시 그려, 캐시한 패널이 바뀐 것을 그리지 못하는 문제를 보지 못한다.
+/// 그려 달라고 하지 않았어도 그리거나, `render_frame`으로 다시 쓰기를 무시하고 모두 새로 그린다.
 /// GPUI는 키 이벤트를 보내기 전에 그릴 일이 있으면 그린다. 그래서 아무것에도 묶이지 않은 키를 뗀다.
-fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle, frames: usize) {
+pub(super) fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle, frames: usize) {
     for _ in 0..frames {
         cx.update_window(handle, |_, window, cx| {
             let keystroke = Keystroke::parse("f12").expect("키 이름이다");
@@ -505,7 +505,7 @@ fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle, frames: us
 }
 
 /// 마지막에 그린 화면에서 `id`의 글. 새로 그리지 않는다.
-fn last_drawn(
+pub(super) fn last_drawn(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     id: impl Into<ElementId>,
