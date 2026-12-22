@@ -6,7 +6,7 @@ use dadb_config::{
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, h_flex, v_flex};
@@ -16,6 +16,8 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
     Window, div,
 };
+
+use crate::single_line::single_line_input;
 
 use super::{
     INDENT, KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, LABEL_WIDTH, NameSelect, NameSelectEvent,
@@ -304,7 +306,11 @@ impl Render for SshForm {
                             div()
                                 .id("conn-form-ssh-port")
                                 .w(PORT_WIDTH)
-                                .child(Input::new(&self.port).aria_label("SSH 포트").disabled(off))
+                                .child(
+                                    single_line_input(&self.port)
+                                        .aria_label("SSH 포트")
+                                        .disabled(off),
+                                )
                                 .test_support(),
                         ),
                     ),

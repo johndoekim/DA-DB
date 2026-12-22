@@ -9,7 +9,7 @@ use std::rc::Rc;
 use dadb_config::FolderContents;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,7 +18,9 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
+use crate::confirm_dialog::{FocusOnDialog, confirm_footer};
 use crate::connection_dialog::OnConfirm;
+use crate::single_line::single_line_input;
 
 /// 폴더 이름 칸의 접근성 이름. IME 확인 스크립트가 이 이름으로 칸을 찾는다.
 pub const FOLDER_NAME_LABEL: &str = "폴더 이름";
@@ -99,7 +101,7 @@ impl Render for FolderForm {
                         div()
                             .id("folder-form-name")
                             .flex_1()
-                            .child(Input::new(&self.name).aria_label(FOLDER_NAME_LABEL))
+                            .child(single_line_input(&self.name).aria_label(FOLDER_NAME_LABEL))
                             .test_support(),
                     ),
             )
@@ -182,7 +184,9 @@ pub fn open_folder_delete_confirm(
     on_confirm: OnConfirm,
 ) {
     let question = SharedString::from(format!("'{name}' 폴더를 삭제할까요?"));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
@@ -194,7 +198,7 @@ pub fn open_folder_delete_confirm(
                     .id("folder-delete-detail")
                     .text_color(muted)
             }))
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("folder-delete-cancel")
@@ -213,7 +217,7 @@ pub fn open_folder_delete_confirm(
                                 }
                             }),
                     ),
-            )
+            ))
             .on_ok(move |_, window, cx| {
                 on_confirm(window, cx);
                 true

@@ -23,6 +23,7 @@ use crate::query_state::{
     EDIT_MULTILINE_TEXT, EDIT_READ_ONLY_TEXT, QueryState,
 };
 use crate::result_panel::{RevertCell, SetCellNull};
+use crate::test_window::cell_id;
 
 pub(super) const ITEMS: &str = "select * from fake_items limit 5";
 /// `fake_items`의 열. 값은 [`crate::fake_result`]가 행 번호로 정한다.
@@ -55,10 +56,6 @@ pub(super) fn items(
     let (handle, view, state, fixture) = connect_items(cx);
     run_sql(cx, handle, &view, ITEMS);
     (handle, view, state, fixture)
-}
-
-fn cell_id(row: usize, col: usize) -> String {
-    format!("table-cell-{row}:{col}")
 }
 
 pub(super) fn double_click(
@@ -382,7 +379,7 @@ fn pinned_tab_does_not_edit(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn null_menu_and_delete_mark_and_revert(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = items(cx);
-    let labels = menu_labels(cx, handle, "table-cell-0:2");
+    let labels = menu_labels(cx, handle, cell_id(0, 2));
     assert!(
         labels.ends_with(&["고치기", "NULL로 바꾸기", "행 지우기"].map(String::from)),
         "{labels:?}"
@@ -392,7 +389,7 @@ fn null_menu_and_delete_mark_and_revert(cx: &mut TestAppContext) {
     dispatch(cx, handle, &SetCellNull);
     settle(cx, |cx| edit_count(cx, &view) == 1);
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("NULL"));
-    assert!(menu_labels(cx, handle, "table-cell-0:2").contains(&"이 셀 되돌리기".to_owned()));
+    assert!(menu_labels(cx, handle, cell_id(0, 2)).contains(&"이 셀 되돌리기".to_owned()));
 
     // 범위가 걸친 행(1·2행)에 지울 표시를 한다.
     select_cell(cx, handle, &view, 1, ID);
@@ -402,7 +399,7 @@ fn null_menu_and_delete_mark_and_revert(cx: &mut TestAppContext) {
     assert!(row_deleted(cx, &view, 2));
     assert!(!row_deleted(cx, &view, 3));
     assert_eq!(edit_count(cx, &view), 3);
-    assert!(menu_labels(cx, handle, "table-cell-1:0").contains(&"지우기 취소".to_owned()));
+    assert!(menu_labels(cx, handle, cell_id(1, 0)).contains(&"지우기 취소".to_owned()));
 
     // 다시 누르면 표시를 푼다.
     select_cell(cx, handle, &view, 2, ID);

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use dadb_core::{CsvSeparator, SqlDialect};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{
@@ -23,6 +23,7 @@ use gpui_kit::{
 };
 
 use crate::export::{CsvEncoding, ExportFormat, ExportSpec, separator_label};
+use crate::single_line::single_line_input;
 
 /// 이름표 칸의 폭.
 const LABEL_WIDTH: Pixels = px(88.);
@@ -393,7 +394,7 @@ impl Render for ExportForm {
                         div()
                             .id("export-table")
                             .flex_1()
-                            .child(Input::new(&self.table).aria_label("테이블 이름")),
+                            .child(single_line_input(&self.table).aria_label("테이블 이름")),
                     ),
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,

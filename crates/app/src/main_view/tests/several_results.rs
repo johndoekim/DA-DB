@@ -18,7 +18,7 @@ use crate::main_view::MainView;
 use crate::query_state::EXPORT_REST_CLOSED_TEXT;
 use crate::result_budget::ResultBudget;
 
-fn select_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, ix: usize) {
+pub(super) fn select_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, ix: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("result-tabs").click(ix, cx);

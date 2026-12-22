@@ -1775,7 +1775,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_config::{LoadedTab, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR};
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
     use super::{
         OffReason, OnClose, Persistence, RESTORE_TIMEOUT, SAVE_DELAY, SAVE_RETRY, SqlWorkspace,
@@ -1784,6 +1784,7 @@ mod tests {
     use crate::io_worker::IoWorker;
     use crate::sql_editor::SqlEditor;
     use crate::sql_file::{FileFormat, SqlText};
+    use crate::test_window::open_window;
 
     fn untitled() -> TabFile {
         TabFile::default()
@@ -1880,12 +1881,7 @@ mod tests {
         io: &Arc<IoWorker>,
         files: &Arc<IoWorker>,
     ) -> (AnyWindowHandle, Entity<SqlWorkspace>) {
-        let (handle, _) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| SqlEditor::new(window, cx))
-            })
-            .unwrap()
-        });
+        let (handle, _) = open_window(cx, |window, cx| cx.new(|cx| SqlEditor::new(window, cx)));
         let (config_dir, io, files) = (dir.to_owned(), Arc::clone(io), Arc::clone(files));
         let workspace = cx
             .update_window(handle, |_, window, cx| {

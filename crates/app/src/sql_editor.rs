@@ -403,12 +403,12 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Entity, EntityInputHandler as _, TestAppContext,
-        WindowOptions,
     };
 
     use super::SqlEditor;
+    use crate::test_window::open_window;
 
-    /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 에디터 창을 연다.
+    /// 실제 앱처럼 `Root`로 감싼 에디터 창을 연다.
     struct Harness {
         handle: AnyWindowHandle,
         view: Entity<SqlEditor>,
@@ -418,12 +418,8 @@ mod tests {
     impl Harness {
         fn open(cx: &mut TestAppContext) -> Self {
             cx.update(gpui_kit::init);
-            let (handle, view) = cx.update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| SqlEditor::new(window, cx))
-                })
-                .unwrap()
-            });
+            let (handle, view) =
+                open_window(cx, |window, cx| cx.new(|cx| SqlEditor::new(window, cx)));
             let state = cx.update(|cx| view.read(cx).state.clone());
             Self {
                 handle,

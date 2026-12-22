@@ -1,29 +1,75 @@
 //! 확인 창: 위험한 SQL, 연결을 버리면 잃는 작업(실행 중인 쓰기의 취소, 커밋하지 않은 트랜잭션의 롤백, #35,
 //! 저장하지 않은 셀 편집, #71), 저장하지 않은 변경(#50), 셀 편집 저장(#71).
 //!
-//! GPUI Kit 대화상자는 Enter를 확인(`on_ok`)으로 보낸다. 이 창들은 Enter로 실행하거나 취소하면 안 된다.
-//! 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는 Ctrl+Enter로 실행되면 확인하는
-//! 의미가 없다. 그래서 `on_ok`는 아무것도 하지 않고 창을 닫지 않는다. 실행·취소는 버튼을 눌러야 한다.
+//! 이 창들은 Enter로 실행하거나 취소하면 안 된다. 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는
+//! Ctrl+Enter로 실행되면 확인하는 의미가 없다. GPUI Kit 대화상자는 Enter를 포커스가 있는 단추에, 단추가 없으면
+//! 확인(`on_ok`)에 보낸다. 그래서 세 가지를 한다(#129).
+//! - `on_ok`는 아무것도 하지 않고 창을 닫지 않는다.
+//! - 단추 줄([`confirm_footer`])에서는 단추에 포커스가 있어도 Enter를 `on_ok`에 보낸다. 단추는 누르거나 Space로 고른다.
+//! - 창을 열 때 GPUI Kit이 첫 단추에 주는 포커스를 창에 돌려준다([`FocusOnDialog`]). 이어서 친 Space에 닫히지 않는다.
+//!
 //! Esc는 창을 닫고 아무것도 하지 않는다.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use dadb_config::ConnectionTag;
 use dadb_core::TransactionStatus;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::dialog::{Confirm, DialogFooter};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ParentElement as _, SharedString, Styled as _, Window, div, px,
+    App, AppContext as _, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
 };
 
 use crate::connection_dialog::OnConfirm;
 use crate::query_state::with_commas;
 use crate::run_guard::{Losing, LosingWork, RiskLine};
 use crate::theme::danger_text;
+
+/// 확인 창 단추 줄의 키 문맥.
+const FOOTER_CONTEXT: &str = "ConfirmFooter";
+
+/// 확인 창의 키를 묶는다. 앱 화면을 만들 때 부른다.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "enter",
+        Confirm { secondary: false },
+        Some(FOOTER_CONTEXT),
+    )]);
+}
+
+/// 확인 창의 단추 줄. 단추에 포커스가 있어도 Enter는 단추를 누르지 않고 창의 `on_ok`로 간다.
+pub fn confirm_footer(footer: DialogFooter) -> impl IntoElement {
+    div().key_context(FOOTER_CONTEXT).child(footer)
+}
+
+/// 확인 창을 처음 그릴 때 한 번, GPUI Kit이 첫 단추로 옮길 포커스를 창에 돌려준다.
+pub struct FocusOnDialog(Cell<bool>);
+
+impl FocusOnDialog {
+    pub fn new() -> Self {
+        Self(Cell::new(true))
+    }
+
+    /// 대화상자를 만드는 함수에서 부른다. GPUI Kit은 이 함수가 끝난 뒤 포커스 옮기기를 미뤄 두므로, 한 번 더 미뤄 그
+    /// 뒤에 되돌린다.
+    pub fn keep(&self, window: &mut Window, cx: &mut App) {
+        if !self.0.replace(false) {
+            return;
+        }
+        let Some(dialog) = window.focused(cx) else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            window.defer(cx, move |window, cx| dialog.focus(window, cx));
+        });
+    }
+}
 
 /// 실행 중인 쓰기 줄의 본문.
 const RUNNING_TEXT: &str =
@@ -115,7 +161,9 @@ pub fn open_risk_confirm(
         })
         .collect();
     let production = tag == ConnectionTag::Production;
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let theme = cx.theme();
         let (danger, on_danger, muted) = (theme.danger, danger_text(theme), theme.muted_foreground);
         let on_run = Rc::clone(&on_run);
@@ -154,7 +202,7 @@ pub fn open_risk_confirm(
                     .child(Label::new(connection.clone()).id("risk-connection")),
             )
             .child(v_flex().gap_2().children(rows))
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("risk-cancel")
@@ -167,7 +215,7 @@ pub fn open_risk_confirm(
                             on_run(window, cx);
                         },
                     )),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }
@@ -190,7 +238,9 @@ pub fn open_losing_work_confirm(
     let edits = losing_edits_text(work.unsaved_edits).map(SharedString::from);
     let (title, keep) = losing_title(work.losing());
     let confirm = action.label(work.losing());
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let on_confirm = Rc::clone(&on_confirm);
         dialog
@@ -207,7 +257,7 @@ pub fn open_losing_work_confirm(
             .when_some(edits.clone(), |dialog, text| {
                 dialog.child(Label::new(text).id("losing-edits").text_color(danger))
             })
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("losing-keep")
@@ -223,7 +273,7 @@ pub fn open_losing_work_confirm(
                                 on_confirm(window, cx);
                             }),
                     ),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }
@@ -279,7 +329,9 @@ pub fn open_losing_works_confirm(
         .unwrap_or(Losing::Discard);
     let (title, keep) = losing_title(losing);
     let confirm = action.label(losing);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let on_confirm = Rc::clone(&on_confirm);
         let rows = sections.iter().enumerate().map(|(index, section)| {
@@ -312,7 +364,7 @@ pub fn open_losing_works_confirm(
             .title(title)
             .w(px(480.))
             .child(v_flex().gap_3().children(rows))
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("losing-keep")
@@ -328,7 +380,7 @@ pub fn open_losing_works_confirm(
                                 on_confirm(window, cx);
                             }),
                     ),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }
@@ -343,13 +395,15 @@ pub fn open_unsaved_confirm(
     on_discard: OnConfirm,
 ) {
     let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았다"));
-    window.open_dialog(cx, move |dialog, _, _| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let (on_save, on_discard) = (Rc::clone(&on_save), Rc::clone(&on_discard));
         dialog
             .title("저장하지 않은 변경")
             .w(px(440.))
             .child(Label::new(text.clone()).id("unsaved-text"))
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("unsaved-cancel")
@@ -371,7 +425,7 @@ pub fn open_unsaved_confirm(
                                 on_save(window, cx);
                             }),
                     ),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }
@@ -422,7 +476,9 @@ pub fn open_save_confirm(
             .line_number(true)
     });
     editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let theme = cx.theme();
         let (danger, on_danger, muted) = (theme.danger, danger_text(theme), theme.muted_foreground);
         let on_save = Rc::clone(&on_save);
@@ -466,7 +522,7 @@ pub fn open_save_confirm(
                         .text_color(muted),
                 )
             })
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("save-cancel")
@@ -479,7 +535,7 @@ pub fn open_save_confirm(
                             on_save(window, cx);
                         },
                     )),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }

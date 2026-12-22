@@ -16,7 +16,7 @@ use dadb_core::{
     quote_identifier, scoped_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -49,6 +49,7 @@ use crate::panel_rows::{
     Spot, TreeKey, changed_span, column_detail_text, group_text, navigate, navigate_found,
     object_detail_text, panel_rows, relation_kind_text, search_rows,
 };
+use crate::single_line::single_line_input;
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
@@ -2773,7 +2774,7 @@ impl ConnectionPanel {
             .key_context(SEARCH_CONTEXT)
             .on_action(cx.listener(|this, _: &FocusFound, window, cx| this.focus_found(window, cx)))
             .child(
-                Input::new(&self.search)
+                single_line_input(&self.search)
                     .id("conn-search")
                     .aria_label(SEARCH_LABEL)
                     .cleanable(true),
@@ -2781,7 +2782,7 @@ impl ConnectionPanel {
             .into_any_element()
     }
 
-    /// 찾기 칸의 글이 바뀌었거나 Enter를 눌렀다. GPUI Kit 0.10.0의 입력란은 한글을 조합하는 중에는 바뀜을 알리지
+    /// 찾기 칸의 글이 바뀌었거나 Enter를 눌렀다. GPUI Kit의 입력란은 한글을 조합하는 중에는 바뀜을 알리지
     /// 않고 글자를 확정할 때 알린다. 그래서 조합 중인 글자로는 거르지 않는다(`composing_text_waits_for_commit`이
     /// 지킨다).
     fn on_search_event(

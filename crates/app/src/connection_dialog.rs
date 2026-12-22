@@ -23,7 +23,7 @@ use dadb_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -37,11 +37,12 @@ use gpui_kit::{
     Task, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm_dialog::{losing_edits_text, rollback_text};
+use crate::confirm_dialog::{FocusOnDialog, confirm_footer, losing_edits_text, rollback_text};
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
 use crate::runtime;
+use crate::single_line::single_line_input;
 use crate::tunnel::TunnelOpener;
 
 use self::connection_test::{TestOutcome, TestState};
@@ -455,6 +456,13 @@ impl ConnectionForm {
     #[cfg(test)]
     pub fn field_text(&self, field: FormField, cx: &App) -> String {
         self.field_state(field, cx).read(cx).value().to_string()
+    }
+
+    /// 칸에 포커스를 준다.
+    #[cfg(test)]
+    pub fn focus_field(&self, field: FormField, window: &mut Window, cx: &mut App) {
+        self.field_state(field, cx)
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     #[cfg(test)]
@@ -874,7 +882,11 @@ fn wide_field(
             div()
                 .id(id)
                 .flex_1()
-                .child(Input::new(state).aria_label(label).disabled(disabled))
+                .child(
+                    single_line_input(state)
+                        .aria_label(label)
+                        .disabled(disabled),
+                )
                 .test_support(),
         )
 }
@@ -992,7 +1004,7 @@ impl ConnectionForm {
                             div()
                                 .id("conn-form-port")
                                 .w(PORT_WIDTH)
-                                .child(Input::new(&self.port).aria_label("포트"))
+                                .child(single_line_input(&self.port).aria_label("포트"))
                                 .test_support(),
                         ),
                     ),
@@ -1473,7 +1485,9 @@ pub fn open_delete_confirm(
     let edits = losing.and_then(|work| losing_edits_text(work.unsaved_edits));
     // 잃는 작업이 있으면 Enter로 지우지 않는다. 버튼을 눌러야 한다(확인 창들과 같다).
     let enter_deletes = losing.is_none();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
@@ -1495,7 +1509,7 @@ pub fn open_delete_confirm(
                     .clone()
                     .map(|text| Label::new(text).id("conn-delete-edits").text_color(danger)),
             )
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("conn-delete-cancel")
@@ -1514,7 +1528,7 @@ pub fn open_delete_confirm(
                                 }
                             }),
                     ),
-            )
+            ))
             .on_ok(move |_, window, cx| {
                 if !enter_deletes {
                     return false;

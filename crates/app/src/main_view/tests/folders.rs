@@ -63,7 +63,7 @@ fn seeded() -> ConnectionList {
 }
 
 /// [`seeded`] 파일을 둔 설정 폴더로 창을 열고 목록을 읽을 때까지 기다린다.
-fn open_seeded(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
+pub(super) fn open_seeded(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
     open_list(cx, &seeded())
 }
 
@@ -108,6 +108,15 @@ fn saving_keeps_folders(cx: &mut TestAppContext) {
 
 fn outline(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
     cx.update(|cx| view.read(cx).panel.read(cx).outline(cx))
+}
+
+/// 연결된 트리의 스키마가 나올 때까지 기다린다. 불러오는 동안에도 `…` 줄이 있어 줄 수로는 알 수 없다.
+fn wait_schemas(cx: &mut TestAppContext, view: &Entity<MainView>) {
+    settle(cx, |cx| {
+        outline(cx, view)
+            .iter()
+            .any(|line| line.trim_start() == "public")
+    });
 }
 
 /// 폴더가 먼저, 연결이 나중이고, 폴더 깊이만큼 들여쓴다. 처음엔 모두 펼쳐 있다.
@@ -173,7 +182,7 @@ fn collapse_keeps_connection_and_selection_moves_to_folder(cx: &mut TestAppConte
     wait_prompt(cx, handle);
     answer_prompt(cx, handle, &view, "pw");
     wait_connected(cx, &view);
-    settle(cx, |cx| outline(cx, &view).len() > 6);
+    wait_schemas(cx, &view);
     let before = outline(cx, &view);
     assert!(before.contains(&"      public".to_owned()), "{before:?}");
     assert!(!exists(cx, handle, ("folder-open", 0usize)));
@@ -758,7 +767,7 @@ fn tree_selection_moves_to_folder_when_hidden(cx: &mut TestAppContext) {
     wait_prompt(cx, handle);
     answer_prompt(cx, handle, &view, "pw");
     wait_connected(cx, &view);
-    settle(cx, |cx| outline(cx, &view).len() > 6);
+    wait_schemas(cx, &view);
     click(cx, handle, ("conn-item", 1usize));
     press(cx, handle, "down");
     assert!(

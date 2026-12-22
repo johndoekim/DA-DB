@@ -19,9 +19,9 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
-# GPUI Kit은 짝이 맞는 GPUI 스냅샷(gpui-pre)을 정확한 버전으로 함께 가져온다.
+# GPUI Kit이 짝이 맞는 GPUI(1.0부터 Zed의 공식 crates.io 판)를 함께 가져온다.
 # 버전 올리기는 별도 커밋으로 한다(mydocs/manual/gpui_guide.md).
-gpui-kit = { version = "=0.10.0", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "=1.1.0", features = ["tree-sitter-sql"] }
 anyhow = "1"
 thiserror = "2"
 # dyn으로 쓰는 비동기 trait(Driver, Connection 등). 컴파일할 때만 쓰는 매크로다.
@@ -70,7 +70,7 @@ dirs = "6"
 keyring-core = "1"
 # 기본 기능 `search`(정규식으로 항목 찾기)는 쓰지 않는다(#72).
 windows-native-keyring-store = { version = "1", default-features = false }
-# PC 시간대(app의 timestamptz 표시, #21). GPUI Kit이 이미 같은 버전과 clock 기능으로 실행 파일에 넣고 있다.
+# PC 시간대(app의 timestamptz 표시, #21). GPUI Kit 1.0부터 GPUI가 쓰지 않아 앱만 쓴다.
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 셀 글자를 글자 묶음(grapheme) 경계에서 자른다(core, #23). GPUI가 이미 같은 버전을 실행 파일에 넣고 있다.
 unicode-segmentation = "1.13"

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::edit::{
     ID, ITEMS, NAME_EN, click_cell, connect_items, dispatch, edit_count, editing, editor_value,
@@ -23,6 +23,7 @@ use crate::query_state::{
     CHUNK_ROWS, EDIT_FETCHING_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_READ_ONLY_TEXT,
 };
 use crate::result_panel::{RevertCell, SetCellNull};
+use crate::test_window::cell_id;
 
 /// `fake_items` 다섯 행 뒤 첫 새 행의 보이는 번호.
 const FIRST_NEW: usize = 5;
@@ -69,7 +70,7 @@ fn new_editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<
 pub(super) fn click_menu(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
-    cell: &'static str,
+    cell: ElementId,
     label: &str,
 ) {
     cx.update_window(handle, |_, window, cx| {
@@ -193,7 +194,7 @@ fn null_and_revert_on_new_row(cx: &mut TestAppContext) {
         new_cell(cx, &view, FIRST_NEW, NAME_EN),
         Some(("NULL".to_owned(), true))
     );
-    let labels = menu_labels(cx, handle, "table-cell-5:2");
+    let labels = menu_labels(cx, handle, cell_id(5, 2));
     assert!(labels.contains(&"이 셀 되돌리기".to_owned()), "{labels:?}");
     assert!(labels.contains(&"행 지우기".to_owned()), "{labels:?}");
 
@@ -243,7 +244,7 @@ fn menu_deletes_new_row_while_editing_another(cx: &mut TestAppContext) {
     type_in_editor(cx, handle, "9");
 
     // 다른 새 행을 오른쪽 누르면 편집기를 적용하고 메뉴를 연다. 그 행을 빼면 뒤 새 행이 당겨진다.
-    click_menu(cx, handle, "table-cell-5:0", "행 지우기");
+    click_menu(cx, handle, cell_id(5, 0), "행 지우기");
 
     assert_eq!(editing_new(cx, &view), None);
     assert_eq!(new_rows(cx, &view), 1);
