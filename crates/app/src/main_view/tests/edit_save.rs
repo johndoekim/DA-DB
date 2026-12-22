@@ -11,6 +11,7 @@ use gpui_kit::component::table::{ColumnSort, TableSelection};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
+use super::confirm_keys::assert_keys_keep_dialog;
 use super::edit::{
     ID, ITEMS, NAME_EN, cell_edited, connect_items, dispatch, edit, edit_count, items, row_deleted,
     select_cell, selection,
@@ -141,6 +142,7 @@ fn enter_does_not_confirm_save(cx: &mut TestAppContext) {
 
     press(cx, handle, "enter");
     assert!(exists(cx, handle, "save-run"));
+    assert_keys_keep_dialog(cx, handle, &["save-cancel", "save-run"]);
 
     click(cx, handle, "save-cancel");
     wait_gone(cx, handle, "save-run");

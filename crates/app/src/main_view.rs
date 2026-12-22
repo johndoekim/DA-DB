@@ -22,7 +22,7 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::resizable::{
     ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
 };
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
@@ -93,6 +93,7 @@ use crate::sql_workspace::{
     FLUSH_WAIT, SaveOutcome, SqlWorkspace, TabView, WorkspaceEvent, window_title,
 };
 use crate::startup_probe::record_ready;
+use crate::tab_item::tab_item;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
@@ -1549,7 +1550,7 @@ impl MainView {
                 key,
                 label: tab.label.clone().into(),
             };
-            Tab::new()
+            tab_item()
                 .label(tab.label)
                 .suffix(
                     Button::new(("tab-close", index))
@@ -3934,6 +3935,7 @@ mod tests {
     mod export;
     mod file;
     mod filter;
+    mod focus_return;
     mod folders;
     mod history;
     mod import;

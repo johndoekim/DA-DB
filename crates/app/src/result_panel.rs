@@ -21,7 +21,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
 };
@@ -63,6 +63,7 @@ use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
+use crate::tab_item::tab_item;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
     VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
@@ -3988,7 +3989,7 @@ impl Render for ResultPanel {
                 this.child(
                     TabBar::new("result-tabs")
                         .selected_index(selected)
-                        .children(labels.into_iter().map(|label| Tab::new().label(label)))
+                        .children(labels.into_iter().map(|label| tab_item().label(label)))
                         .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
                 )
             })

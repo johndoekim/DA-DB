@@ -71,6 +71,17 @@ impl FocusOnDialog {
     }
 }
 
+/// 할 일을 마친 대화상자를 닫고 포커스를 열기 전 자리로 바로 돌려준다. 늘 `false`를 돌려주며, `on_ok`는 이 값을 그대로
+/// 돌려준다(이미 닫았으니 GPUI Kit이 또 닫지 않게).
+///
+/// `on_ok`가 `true`를 돌려줘도 닫히지만, 그때 GPUI Kit은 포커스를 250 ms 뒤에 되돌리고 그사이 다른 곳이 포커스를 잡았으면
+/// 되돌리지 않는다. 앱은 포커스가 사라지면 에디터에 주므로 포커스가 에디터에 남고, 이어서 친 키가 SQL 글에
+/// 들어간다(#129). 다른 창을 열 수 있는 일은 이것을 부른 뒤에 한다.
+pub fn close_finished(window: &mut Window, cx: &mut App) -> bool {
+    window.close_dialog(cx);
+    false
+}
+
 /// 실행 중인 쓰기 줄의 본문.
 const RUNNING_TEXT: &str =
     "실행 중인 쓰기 문장을 취소한다. 자동 커밋이면 되돌려지고, 트랜잭션 안이면 트랜잭션이 중단된다";

@@ -29,6 +29,7 @@ mod history_writer;
 mod host_key_dialog;
 mod import_dialog;
 mod io_worker;
+mod kit;
 mod live;
 mod local_zone;
 mod main_view;
@@ -56,6 +57,7 @@ mod sql_file;
 mod sql_tab;
 mod sql_workspace;
 mod startup_probe;
+mod tab_item;
 #[cfg(test)]
 mod test_window;
 mod theme;
@@ -86,9 +88,6 @@ use crate::tunnel::SshOpener;
 
 const WINDOW_TITLE: &str = "DA-DB";
 
-/// GPUI Kit이 스스로 붙이는 글(입력란의 우클릭 메뉴, 화면 읽기 프로그램이 읽는 단추 이름)의 언어. 정하지 않으면 영어다.
-const UI_LOCALE: &str = "ko";
-
 /// 창을 열지 못했을 때의 종료 코드.
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
 
@@ -100,8 +99,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::component::set_locale(UI_LOCALE);
+            kit::init(cx);
             if let Err(err) = open_main_window(config_dir, cx) {
                 fail_startup(&err);
             }

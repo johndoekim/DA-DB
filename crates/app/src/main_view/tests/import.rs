@@ -12,8 +12,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::{
-    Fixture, Probes, break_file, click, exists, open_with_drivers, profiles, resave, restore_file,
-    settle, shown, store_error, wait_ready, wait_saved,
+    Fixture, Probes, break_file, click, exists, open_with_drivers, press, profiles, resave,
+    restore_file, settle, shown, store_error, wait_ready, wait_saved,
 };
 use crate::connection_store::StoreState;
 use crate::fake_driver::FakeDriver;
@@ -479,6 +479,19 @@ fn cancel_imports_nothing(cx: &mut TestAppContext) {
     assert_eq!(profiles(cx, &view).len(), 0);
     assert_eq!(fx.file(), "");
     assert!(!exists(cx, handle, "import-done"));
+}
+
+/// 목록이 뜬 뒤 바로 친 Enter는 가져오기다. 목록을 읽는 동안에는 누를 것이 `취소`뿐이라 거기에 포커스가 남기 쉽다.
+#[gpui_kit::test]
+fn enter_imports_chosen_connections(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open(cx, &ConnectionList::default(), true);
+    open_dialog(cx, handle);
+
+    press(cx, handle, "enter");
+    settle(cx, |cx| !exists(cx, handle, "import-ok"));
+    wait_saved(cx, &view);
+
+    assert_eq!(saved_list(&fx).connections().len(), 2);
 }
 
 /// 연결 목록을 읽지 못한 실행에서는 가져오기를 열 수 없고, 가져오기도 거절한다(파일을 덮어쓰지 않는다).

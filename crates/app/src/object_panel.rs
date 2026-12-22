@@ -16,7 +16,7 @@ use dadb_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -31,6 +31,7 @@ use crate::catalog_session::{DetailsLoaded, InspectTarget, LoadId, LoadTarget, L
 use crate::live::LiveKey;
 use crate::panel_rows::{column_detail_text, group_text, object_detail_text};
 use crate::query_state::{query_error_text, with_commas};
+use crate::tab_item::tab_item;
 
 /// 패널의 처음 너비. 작업 영역과의 경계를 끌어 바꾸고, 바꾼 너비는 저장하지 않는다(#85).
 pub const OBJECT_PANEL_WIDTH: Pixels = px(420.);
@@ -618,7 +619,7 @@ impl ObjectPanel {
         let selected = tabs.iter().position(|tab| *tab == shown.tab).unwrap_or(0);
         let mut bar = TabBar::new("object-tabs").selected_index(selected);
         for tab in &tabs {
-            bar = bar.child(Tab::new().label(tab_text(*tab)));
+            bar = bar.child(tab_item().label(tab_text(*tab)));
         }
         let bar = bar.on_click(cx.listener(move |panel, ix: &usize, _, cx| {
             if let Some(tab) = tabs.get(*ix) {

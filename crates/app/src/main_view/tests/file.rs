@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use tempfile::TempDir;
 
+use super::confirm_keys::assert_keys_keep_dialog;
 use super::workspace::{open_fixture, prepare};
 use super::{
     click, connected, editor_focused, editor_text, executed, exists, let_settle, open_form, press,
@@ -239,6 +240,25 @@ fn unknown_encoding_file_is_refused(cx: &mut TestAppContext) {
     });
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+}
+
+/// 저장할지 묻는 창은 단추에서 친 Enter로 저장하거나 버리지 않는다.
+#[gpui_kit::test]
+fn keys_keep_unsaved_dialog(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    assert!(!request_close(cx, handle));
+
+    assert_keys_keep_dialog(
+        cx,
+        handle,
+        &["unsaved-cancel", "unsaved-discard", "unsaved-save"],
+    );
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
+    assert!(!window_closed(cx));
 }
 
 #[gpui_kit::test]

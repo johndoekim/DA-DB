@@ -17,7 +17,7 @@ use dadb_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -32,6 +32,7 @@ use gpui_kit::{
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::with_commas;
 use crate::result_panel::CELL_TEXT_MAX_CHARS;
+use crate::tab_item::tab_item;
 
 /// 값 패널의 처음 너비. 표와의 경계를 끌어 바꾸고, 바꾼 너비는 저장하지 않는다.
 pub const VALUE_PANEL_WIDTH: Pixels = px(360.);
@@ -948,8 +949,8 @@ impl Render for ValuePanel {
                         PanelTab::Value => 0,
                         PanelTab::Record => 1,
                     })
-                    .child(Tab::new().label("값"))
-                    .child(Tab::new().label("행"))
+                    .child(tab_item().label("값"))
+                    .child(tab_item().label("행"))
                     .suffix(
                         Button::new("value-panel-close")
                             .label("닫기")

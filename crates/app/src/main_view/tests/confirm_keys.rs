@@ -1,13 +1,15 @@
 //! 확인 창의 키(#129). 확인 창은 Enter로 실행하거나 취소하지 않는다(#20). 단추에 포커스가 있어도 같다. 한국어 IME가
 //! 조합을 확정하며 넘기는 Enter와 Space, 습관처럼 친 키에 창이 닫히거나 실행되면 확인하는 의미가 없다.
 
+use std::sync::atomic::Ordering;
+
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 
 use super::folders::open_seeded;
 use super::{
-    click, connected, executed, exists, press, profiles, render, run_sql, select, settle,
-    type_and_run, wait_gone, wait_saved, wait_shown,
+    click, connected, executed, exists, press, profiles, render, request_close, run_sql, select,
+    settle, start_write_sleep, type_and_run, wait_gone, wait_saved, wait_shown, window_closed,
 };
 
 /// 확인 창에서 Tab으로 닿을 수 있는 컨트롤보다 많은 수. 한 바퀴를 넘게 돈다.
@@ -35,6 +37,25 @@ fn tab_to(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
         }
     }
     panic!("Tab으로 {id}에 닿지 못했다");
+}
+
+/// 방금 연 확인 창이 바로 친 Space에 닫히지 않고, 단추마다 포커스를 두고 친 Enter에도 닫히지 않는지 본다.
+pub(super) fn assert_keys_keep_dialog(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    buttons: &[&'static str],
+) {
+    press(cx, handle, "space");
+    let_settle(cx, handle);
+    for id in buttons {
+        assert!(exists(cx, handle, *id), "연 직후의 Space: {id}");
+    }
+    for id in buttons {
+        tab_to(cx, handle, id);
+        press(cx, handle, "enter");
+        let_settle(cx, handle);
+        assert!(exists(cx, handle, *id), "{id}에서 Enter");
+    }
 }
 
 #[gpui_kit::test]
@@ -131,4 +152,31 @@ fn enter_deletes_folder(cx: &mut TestAppContext) {
         .folders()
         .len();
     assert_eq!(after, before - 1);
+}
+
+/// 실행 중인 쓰기를 취소하고 실행할지 묻는 창.
+#[gpui_kit::test]
+fn keys_keep_losing_work_dialog(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    start_write_sleep(cx, handle, &view, &state);
+    type_and_run(cx, handle, &view, "select fake rows 10");
+    wait_shown(cx, handle, "losing-keep");
+
+    assert_keys_keep_dialog(cx, handle, &["losing-keep", "losing-confirm"]);
+
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+}
+
+/// 실행 중인 쓰기를 취소하고 창을 닫을지 묻는 창.
+#[gpui_kit::test]
+fn keys_keep_closing_dialog(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = connected(cx);
+    start_write_sleep(cx, handle, &view, &state);
+    assert!(!request_close(cx, handle));
+    wait_shown(cx, handle, "losing-keep");
+
+    assert_keys_keep_dialog(cx, handle, &["losing-keep", "losing-confirm"]);
+
+    assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+    assert!(!window_closed(cx));
 }

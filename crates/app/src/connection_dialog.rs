@@ -26,7 +26,7 @@ use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex,
 };
@@ -37,12 +37,15 @@ use gpui_kit::{
     Task, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm_dialog::{FocusOnDialog, confirm_footer, losing_edits_text, rollback_text};
+use crate::confirm_dialog::{
+    FocusOnDialog, close_finished, confirm_footer, losing_edits_text, rollback_text,
+};
 use crate::connection_store::ConnectionStore;
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
 use crate::runtime;
 use crate::single_line::single_line_input;
+use crate::tab_item::tab_item;
 use crate::tunnel::TunnelOpener;
 
 use self::connection_test::{TestOutcome, TestState};
@@ -961,7 +964,7 @@ impl ConnectionForm {
         let selected = FormTab::ALL.iter().position(|tab| *tab == self.tab);
         TabBar::new("conn-form-tabs")
             .selected_index(selected.unwrap_or_default())
-            .children(FormTab::ALL.map(|tab| Tab::new().label(tab.label())))
+            .children(FormTab::ALL.map(|tab| tab_item().label(tab.label())))
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 if let Some(tab) = FormTab::ALL.get(*index) {
                     this.tab = *tab;
@@ -1286,7 +1289,7 @@ pub fn open_connection_dialog(
                             .child(Button::new("conn-form-save").primary().label("저장")),
                     ),
             )
-            .on_ok(move |_, _, cx| {
+            .on_ok(move |_, window, cx| {
                 let (input, driver, password, ssh_password, ssh_passphrase) = {
                     let form = form.read(cx);
                     let ssh = form.ssh.read(cx);
@@ -1308,7 +1311,7 @@ pub fn open_connection_dialog(
                         };
                         let secrets = secret_changes(form.original.as_ref(), &profile, &typed);
                         on_save(profile, secrets, cx);
-                        true
+                        close_finished(window, cx)
                     }
                     Err(error) => {
                         form.update(cx, |form, cx| form.set_error(Some(error), cx));
@@ -1460,8 +1463,9 @@ pub fn open_secret_prompt(
             )
             .on_ok(move |_, window, cx| {
                 let secrets = prompt.read(cx).secrets(cx);
+                let closed = close_finished(window, cx);
                 on_connect(secrets, window, cx);
-                true
+                closed
             })
     });
     if let Some((_, state)) = prompt.read(cx).fields.first() {
@@ -1533,8 +1537,9 @@ pub fn open_delete_confirm(
                 if !enter_deletes {
                     return false;
                 }
+                let closed = close_finished(window, cx);
                 on_confirm(window, cx);
-                true
+                closed
             })
     });
 }

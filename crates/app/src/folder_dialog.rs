@@ -18,7 +18,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
-use crate::confirm_dialog::{FocusOnDialog, confirm_footer};
+use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
 use crate::connection_dialog::OnConfirm;
 use crate::single_line::single_line_input;
 
@@ -142,10 +142,10 @@ pub fn open_folder_dialog(
                             .child(Button::new("folder-form-save").primary().label("저장")),
                     ),
             )
-            .on_ok(move |_, _, cx| {
+            .on_ok(move |_, window, cx| {
                 let name = form.read(cx).value(cx);
                 match on_save(&name, cx) {
-                    Ok(()) => true,
+                    Ok(()) => close_finished(window, cx),
                     Err(error) => {
                         form.update(cx, |form, cx| form.set_error(Some(error), cx));
                         false
@@ -219,8 +219,9 @@ pub fn open_folder_delete_confirm(
                     ),
             ))
             .on_ok(move |_, window, cx| {
+                let closed = close_finished(window, cx);
                 on_confirm(window, cx);
-                true
+                closed
             })
     });
 }
