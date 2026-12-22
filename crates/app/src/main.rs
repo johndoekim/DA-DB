@@ -74,7 +74,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use dadb_config::{Keychain, LoadedLayout, SettingsProblem, read_layout};
-use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
+use gpui_kit::{App, AppContext as _, AsyncApp, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::{CANCEL_PROBE_ENV, CANCEL_PROBE_SQL_ENV, CancelProbe, cancel_sql};
 use crate::connection_store::{CONFIG_DIR_ENV, DbeaverDir};
@@ -95,6 +95,13 @@ const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
 
 /// DBeaver 가져오기(#74)가 처음 읽을 폴더를 바꾸는 환경변수. 화면 캡처가 테스트용 DBeaver 폴더를 넘긴다.
 const DBEAVER_DIR_ENV: &str = "DADB_DBEAVER_DIR";
+
+/// 크래시 기록(#115)을 실제 앱에서 확인하려고 일부러 패닉하는 환경변수. `ui`면 화면을 그리는 스레드에서, `other`면 다른
+/// 스레드에서 낸다. 그 밖의 값이면 아무 일도 하지 않는다.
+const PROBE_PANIC_ENV: &str = "DADB_PROBE_PANIC";
+
+/// 창이 뜬 뒤 일부러 패닉하기까지의 시간.
+const PROBE_PANIC_DELAY: Duration = Duration::from_secs(2);
 
 /// 앱을 끝낼 때 로그를 다 쓰기를 기다리는 한도. 앱을 끝내는 일이 늦어지지 않게 짧게 둔다.
 const LOG_FLUSH_WAIT: Duration = Duration::from_millis(100);
@@ -320,16 +327,40 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
     let opening = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let opened = opening.await;
         // 창이 뜬 뒤에 로그 파일을 연다. 시작 시간에 더하지 않으려는 것이다. 그때까지의 사건은 줄에 있다.
         diagnostics::open(log_dir);
         if let Err(err) = opened {
             fail_startup(&err);
         }
+        panic_if_asked(cx).await;
     })
     .detach();
     Ok(())
+}
+
+/// [`PROBE_PANIC_ENV`]를 받았으면 잠시 뒤 패닉한다.
+async fn panic_if_asked(cx: &AsyncApp) {
+    match std::env::var(PROBE_PANIC_ENV).as_deref() {
+        Ok("ui") => {
+            cx.background_executor().timer(PROBE_PANIC_DELAY).await;
+            probe_panic();
+        }
+        Ok("other") => {
+            std::thread::spawn(|| {
+                std::thread::sleep(PROBE_PANIC_DELAY);
+                probe_panic();
+            });
+        }
+        _ => {}
+    }
+}
+
+/// 글자를 잘못 자른 패닉을 낸다. 메시지에 그 글자가 들어 있어, 기록에서 빠지는지 볼 수 있다.
+fn probe_panic() {
+    let value = String::from("확인용 값");
+    std::hint::black_box(&value[std::hint::black_box(1)..]);
 }
 
 /// 스크롤 측정이면 창을 정해진 크기로 화면 가운데에 연다. 아니면 기본 크기다.

@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/rust_style.md
-last_verified: 2026-11-25
+last_verified: 2026-12-23
 ---
 
 # Rust 코딩 지침
@@ -136,8 +136,8 @@ core의 에러를 이 절에 맞게 나눈 결과(`ConnectError`, `QueryError`, 
 ## 7. 로그
 
 - `println!`, `eprintln!`, `dbg!`로 로그를 남기지 않는다(M-LOG-NOT-PRINT, lint `print_stdout`, `print_stderr`, `dbg_macro`).
-- 로그는 이름 있는 필드를 가진 구조화된 이벤트로 남긴다(M-LOG-STRUCTURED). 로깅 크레이트는 로깅이 필요해지는 작업에서 정한다.
-- 로그에 비밀번호, 토큰, 연결 문자열을 남기지 않는다(CLAUDE.md 7절). 쿼리 본문에도 비밀값이 들어 있을 수 있으므로, 쿼리 본문을 로그에 남길지는 로깅 크레이트를 정할 때 함께 정한다.
+- 로그는 이름 있는 필드를 가진 구조화된 이벤트로 남긴다(M-LOG-STRUCTURED). `app`의 `diagnostics::record(Event::…)`만 쓴다(#115). `log::warn!` 같은 자유로운 글은 우리 코드에서 쓰지 않는다.
+- 로그에 비밀번호, 토큰, 연결 문자열을 남기지 않는다(CLAUDE.md 7절). 쿼리 본문, 결과 값, 서버가 준 글, 파일 경로도 남기지 않는다. `Event`의 칸에 `String`을 두지 않으면 지켜진다. 자세한 것은 [아키텍처](../tech/architecture.md#로그와-크래시-기록)에 있다.
 
 ## 8. lint 정책
 
@@ -230,7 +230,7 @@ doc-valid-idents = ["..","PostgreSQL","MySQL","MariaDB","SQLite","ClickHouse","D
 | M-NO-META-DESIGN-DOCUMENTATION | 채택 | 6절 |
 | M-UNSAFE, M-UNSOUND | 채택 | 6절 |
 | M-LOG-NOT-PRINT | 채택 | 7절 |
-| M-LOG-STRUCTURED | 원칙만 채택 | 7절. 로깅 크레이트는 나중에 정한다 |
+| M-LOG-STRUCTURED | 채택 | 7절. `diagnostics::Event`(#115) |
 | M-STATIC-VERIFICATION | 조정해서 채택 | 8절. `cargo`, `nursery` 그룹은 켜지 않고, restriction lint는 6개만 켠다 |
 | M-LINT-OVERRIDE-EXPECT | 채택 | 8절 |
 | M-FEATURES-ADDITIVE | 채택 | 드라이버를 Cargo feature로 켜고 끈다. feature를 켰을 때 다른 기능이 꺼지거나 깨지면 안 된다 |
