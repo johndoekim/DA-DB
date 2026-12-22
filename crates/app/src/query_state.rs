@@ -691,8 +691,8 @@ pub enum Elapsed {
 pub enum QueryState {
     /// 실행한 적 없음.
     Idle,
-    /// 연결하지 않고 실행하려 했다.
-    NotConnected,
+    /// 연결하지 않고 실행하려 했다. `connection`은 탭이 가리키지만 열려 있지 않은 연결의 이름이다(#123).
+    NotConnected { connection: Option<String> },
     /// 실행을 보냈고 첫 응답을 기다린다. 오래 걸리는 쿼리는 여기서 기다린다(#8).
     Running { run: RunId },
     /// 결과를 받는 중이다. `fetching`이면 다음 묶음을 요청해 두었다. `fully_read`면 드라이버가 남은 행을 모두 받아
@@ -812,7 +812,7 @@ impl QueryState {
             | Self::Cancelling { run, .. }
             | Self::Exporting { run, .. } => Some(*run),
             Self::Idle
-            | Self::NotConnected
+            | Self::NotConnected { .. }
             | Self::Done { .. }
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
@@ -1069,7 +1069,7 @@ impl QueryState {
             | Self::Exporting { .. } => true,
             Self::Streaming { more, .. } => *more,
             Self::Idle
-            | Self::NotConnected
+            | Self::NotConnected { .. }
             | Self::Done { .. }
             | Self::CommandDone { .. }
             | Self::Cancelled { .. }
@@ -1094,7 +1094,7 @@ impl QueryState {
             | Self::Cancelling { .. }
             | Self::Exporting { .. } => true,
             Self::Idle
-            | Self::NotConnected
+            | Self::NotConnected { .. }
             | Self::Streaming { .. }
             | Self::Done { .. }
             | Self::CommandDone { .. }
@@ -1224,7 +1224,10 @@ impl QueryState {
         match self {
             Self::Idle => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
             Self::NothingToRun => "실행할 문장이 없다".to_owned(),
-            Self::NotConnected => "먼저 연결한다".to_owned(),
+            Self::NotConnected { connection: None } => "먼저 연결한다".to_owned(),
+            Self::NotConnected {
+                connection: Some(name),
+            } => format!("\"{name}\"에 연결되어 있지 않다. 먼저 연결한다"),
             Self::ReadOnlyBlocked => {
                 "읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다".to_owned()
             }
@@ -1745,8 +1748,15 @@ mod tests {
             "오류: 문법 오류 (6번째 글자)"
         );
         assert_eq!(
-            QueryState::NotConnected.status_text(0, ONE, UNKNOWN),
+            QueryState::NotConnected { connection: None }.status_text(0, ONE, UNKNOWN),
             "먼저 연결한다"
+        );
+        assert_eq!(
+            QueryState::NotConnected {
+                connection: Some("로컬 PG".into())
+            }
+            .status_text(0, ONE, UNKNOWN),
+            "\"로컬 PG\"에 연결되어 있지 않다. 먼저 연결한다"
         );
     }
 
@@ -2921,7 +2931,7 @@ mod switch_tests {
     fn finished_results_need_no_notice() {
         for state in [
             QueryState::Idle,
-            QueryState::NotConnected,
+            QueryState::NotConnected { connection: None },
             // 행을 다 받았고 끝(`End`)만 기다린다. 취소할 서버 쿼리가 없다.
             QueryState::Streaming {
                 run: RUN,

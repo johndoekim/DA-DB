@@ -2809,10 +2809,10 @@ impl ResultPanel {
     }
 
     /// 연결 없이 실행하려 했다.
-    pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
+    pub fn show_not_connected(&mut self, connection: Option<String>, cx: &mut Context<Self>) {
         self.detach_finishing_export(cx);
         self.live.update(cx, |table, cx| {
-            table.delegate_mut().state = QueryState::NotConnected;
+            table.delegate_mut().state = QueryState::NotConnected { connection };
             cx.notify();
         });
     }

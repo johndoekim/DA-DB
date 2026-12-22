@@ -32,8 +32,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowAppearance,
-    div, px, relative,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
+    WindowAppearance, div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -460,7 +460,7 @@ impl MainView {
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
         // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
         load_settings(settings_store.as_ref(), cx).detach();
-        let (title, watchers) = Self::watch_window(&workspace, window, cx);
+        let (title, watchers) = Self::watch_window(&workspace, &store, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
         let panel_events = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
@@ -1018,7 +1018,8 @@ impl MainView {
         let Some((key, session)) =
             key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?)))
         else {
-            results.update(cx, ResultPanel::show_not_connected);
+            let name = key.and_then(|key| self.connection_name(key, cx));
+            results.update(cx, |results, cx| results.show_not_connected(name, cx));
             return;
         };
         let (dialect, access) = (session.dialect(), session.access());
@@ -1240,6 +1241,7 @@ impl MainView {
     ///   없어 창 전체 단축키(Ctrl+S 등)가 듣지 않는다. 에디터로 돌려준다.
     fn watch_window(
         workspace: &Entity<SqlWorkspace>,
+        store: &Entity<ConnectionStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (String, Vec<Subscription>) {
@@ -1266,7 +1268,9 @@ impl MainView {
                     .update(cx, |workspace, cx| workspace.check_files(None, window, cx));
             }
         });
-        (title, vec![retitle, refocus, reactivated])
+        // 열려 있지 않은 연결의 이름은 연결 목록에서 찾는다(#123). 목록이 작업 공간보다 늦게 와도 이름이 보인다.
+        let renamed = cx.observe(store, |_, _, cx| cx.notify());
+        (title, vec![retitle, refocus, reactivated, renamed])
     }
 
     /// 연결 패널에 고른 탭의 연결과 연결마다 쓰는 탭 수를 알린다.
@@ -1874,7 +1878,8 @@ impl MainView {
         let Some((key, handle)) =
             key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?.handle())))
         else {
-            results.update(cx, ResultPanel::show_not_connected);
+            let name = key.and_then(|key| self.connection_name(key, cx));
+            results.update(cx, |results, cx| results.show_not_connected(name, cx));
             return;
         };
         self.runs += 1;
@@ -2157,14 +2162,22 @@ impl MainView {
             return;
         }
         let previous = current
-            .and_then(|current| self.live(current))
-            .map_or_else(String::new, |live| live.label.name.clone());
+            .and_then(|current| self.connection_name(current, cx))
+            .unwrap_or_default();
         if let Some(results) = self.results_of(tab, cx) {
             results.update(cx, |results, cx| results.switch_connection(&previous, cx));
         }
         self.workspace.update(cx, |workspace, cx| {
             workspace.set_connection(tab, key, window, cx);
         });
+    }
+
+    /// `profile`에 쓸 드라이버. 패널이 연결 버튼을 끄는 경우(없는 드라이버, 모양이 다른 연결 설정)와 같은 판단이다.
+    fn driver_of(&self, profile: &ConnectionProfile) -> Option<&Arc<dyn Driver>> {
+        self.drivers
+            .iter()
+            .find(|driver| driver.id() == profile.driver)
+            .filter(|driver| driver.target_form().kind() == profile.target.kind())
     }
 
     /// 저장된 연결로 연결을 맺는다. 비밀값을 모두 얻은 뒤에 그 연결의 지금 세션을 닫는다. 연결을 시작하면
@@ -2179,14 +2192,7 @@ impl MainView {
         let Some(profile) = self.store.read(cx).profile(id).cloned() else {
             return;
         };
-        // 패널이 연결 버튼을 끄는 경우(없는 드라이버, 모양이 다른 연결 설정)와 같은 판단이다.
-        let Some(driver) = self
-            .drivers
-            .iter()
-            .find(|driver| driver.id() == profile.driver)
-            .filter(|driver| driver.target_form().kind() == profile.target.kind())
-            .cloned()
-        else {
+        let Some(driver) = self.driver_of(&profile).cloned() else {
             return;
         };
         // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
@@ -3316,6 +3322,9 @@ impl MainView {
     fn remove_live(&mut self, key: LiveKey, cx: &mut Context<Self>) {
         self.pending.remove(&key);
         if self.live(key).is_none() {
+            // 열지 않은 연결도 되살린 탭이 가리킬 수 있다(#123).
+            self.workspace
+                .update(cx, |workspace, cx| workspace.forget_connection(key, cx));
             return;
         }
         for results in self.results_on(key, cx) {
@@ -3329,21 +3338,45 @@ impl MainView {
         self.sync_tabs(cx);
     }
 
+    /// `key` 연결의 이름. 이번 실행에서 연 적이 없으면 연결 목록에서 찾는다(#123). 지운 연결이거나 목록을 읽지 못했으면
+    /// 없다.
+    fn connection_name(&self, key: LiveKey, cx: &App) -> Option<String> {
+        if let Some(live) = self.live(key) {
+            return Some(live.label.name.clone());
+        }
+        let profile = self.store.read(cx).profile(key.saved()?)?;
+        Some(profile.name.clone())
+    }
+
     /// 에디터 위 줄 연결 선택 상자의 문구와 고를 것: 고른 탭의 연결 이름(없으면 "연결 없음")과, "연결 없음"과
-    /// 열린 연결들(연결됨, 연결 중).
+    /// 열린 연결들(연결됨, 연결 중). 고른 탭의 연결이 열려 있지 않으면 그렇게 알리고 연결하기를 더한다(#123).
     fn connection_choices(&self, cx: &App) -> ConnectionChoices {
-        let current = self.workspace.read(cx).active_connection();
-        let label = current.and_then(|key| self.live(key)).map_or_else(
-            || NO_CONNECTION_TEXT.to_owned(),
-            |live| live.label.name.clone(),
-        );
-        let choices = std::iter::once((None, NO_CONNECTION_TEXT.to_owned()))
+        let used = self.workspace.read(cx).active_connection();
+        let name = used.and_then(|key| self.connection_name(key, cx));
+        // 이름을 찾지 못한 연결은 상자에서 `연결 없음`이다. 탭이 가리키는 값은 그대로 둔다.
+        let current = used.filter(|_| name.is_some());
+        let open = current
+            .and_then(|key| self.live(key))
+            .is_some_and(LiveConnection::is_open);
+        let label = match name {
+            None => NO_CONNECTION_TEXT.to_owned(),
+            Some(name) if open => name,
+            Some(name) => format!("{name} (연결 안 됨)"),
+        };
+        let connect = current
+            .filter(|_| !open)
+            .and_then(LiveKey::saved)
+            .and_then(|id| self.store.read(cx).profile(id))
+            .filter(|profile| self.driver_of(profile).is_some())
+            .map(|profile| ConnectionChoice::Connect(profile.id, profile.name.clone()));
+        let choices = std::iter::once(ConnectionChoice::Use(None, NO_CONNECTION_TEXT.to_owned()))
             .chain(
                 self.lives
                     .iter()
                     .filter(|live| live.is_open())
-                    .map(|live| (Some(live.key), live.label.name.clone())),
+                    .map(|live| ConnectionChoice::Use(Some(live.key), live.label.name.clone())),
             )
+            .chain(connect)
             .collect();
         ConnectionChoices {
             label,
@@ -3688,15 +3721,68 @@ mod recent_label_tests {
 /// 에디터 위 줄 연결 선택 상자([`MainView::connection_choices`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionChoices {
-    /// 상자에 보일 문구: 고른 탭의 연결 이름, 없으면 `연결 없음`.
+    /// 상자에 보일 문구: 고른 탭의 연결 이름(열려 있지 않으면 그 뒤에 `(연결 안 됨)`), 없으면 `연결 없음`.
     label: String,
     /// 고른 탭의 연결.
     current: Option<LiveKey>,
-    /// 고를 것: `연결 없음`과 열린 연결들(연결됨, 연결 중).
-    choices: Vec<(Option<LiveKey>, String)>,
+    /// 고를 것: `연결 없음`, 열린 연결들(연결됨, 연결 중), 고른 탭의 연결이 열려 있지 않으면 연결하기.
+    choices: Vec<ConnectionChoice>,
+}
+
+/// 탭 연결 선택 상자의 항목.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectionChoice {
+    /// 탭이 이 연결을 쓰게 한다. 없으면 `연결 없음`이다.
+    Use(Option<LiveKey>, String),
+    /// 탭이 이미 가리키는, 열려 있지 않은 연결로 연결한다(#123). 값은 연결과 그 이름이다.
+    Connect(ConnectionId, String),
 }
 
 impl MainView {
+    /// 탭 연결 선택 상자(#62)와 그 메뉴.
+    fn connection_selector(
+        tab: TabKey,
+        ConnectionChoices {
+            label,
+            current,
+            choices,
+        }: ConnectionChoices,
+        view: WeakEntity<Self>,
+    ) -> impl IntoElement {
+        let choices = Rc::new(choices);
+        Button::new("tab-connection")
+            .label(label)
+            .dropdown_caret(true)
+            .tooltip("이 탭이 쓰는 연결")
+            .dropdown_menu(move |menu, _, _| {
+                choices.iter().fold(menu, |menu, choice| {
+                    let view = view.clone();
+                    menu.item(match choice {
+                        ConnectionChoice::Use(key, name) => {
+                            let key = *key;
+                            PopupMenuItem::new(name.clone())
+                                .checked(key == current)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.choose_tab_connection(tab, key, window, cx);
+                                    })
+                                    .ok();
+                                })
+                        }
+                        ConnectionChoice::Connect(id, name) => {
+                            let id = *id;
+                            PopupMenuItem::new(format!("\"{name}\"에 연결")).on_click(
+                                move |_, window, cx| {
+                                    view.update(cx, |view, cx| view.connect_saved(id, window, cx))
+                                        .ok();
+                                },
+                            )
+                        }
+                    })
+                })
+            })
+    }
+
     /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 커밋 방식 단추와
     /// 커밋·롤백 버튼(#63), 파일 버튼.
     fn render_file_bar(bar: FileBar, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3709,35 +3795,11 @@ impl MainView {
             reload,
             recent,
             tab,
-            connection:
-                ConnectionChoices {
-                    label,
-                    current,
-                    choices,
-                },
+            connection,
             transaction,
         } = bar;
         let view = cx.entity().downgrade();
-        let choices = Rc::new(choices);
-        let selector = Button::new("tab-connection")
-            .label(label)
-            .dropdown_caret(true)
-            .tooltip("이 탭이 쓰는 연결")
-            .dropdown_menu(move |menu, _, _| {
-                choices.iter().fold(menu, |menu, (key, name)| {
-                    let (key, view) = (*key, view.clone());
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(key == current)
-                            .on_click(move |_, window, cx| {
-                                view.update(cx, |view, cx| {
-                                    view.choose_tab_connection(tab, key, window, cx);
-                                })
-                                .ok();
-                            }),
-                    )
-                })
-            });
+        let selector = Self::connection_selector(tab, connection, view.clone());
         h_flex()
             .flex_none()
             .px_2()
@@ -6299,7 +6361,7 @@ mod tests {
             | QueryState::Exporting { .. }
             | QueryState::ExportFinishing { .. } => false,
             QueryState::Idle
-            | QueryState::NotConnected
+            | QueryState::NotConnected { .. }
             | QueryState::Streaming {
                 fetching: false, ..
             }
@@ -6825,7 +6887,10 @@ mod tests {
 
         run_sql(cx, handle, &view, "fake rows 10");
 
-        assert_eq!(query_state(cx, &view), QueryState::NotConnected);
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::NotConnected { connection: None }
+        );
         assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결한다"));
     }
 
@@ -8220,7 +8285,12 @@ mod tests {
         });
         run_sql(cx, handle, &view, "fake rows 10");
 
-        assert_eq!(query_state(cx, &view), QueryState::NotConnected);
+        assert_eq!(
+            query_state(cx, &view),
+            QueryState::NotConnected {
+                connection: Some("로컬 PG".into())
+            }
+        );
     }
 
     #[gpui_kit::test]
