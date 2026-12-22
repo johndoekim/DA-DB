@@ -14,7 +14,7 @@ use dadb_core::{
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, EntityInputHandler as _, Focusable as _, Pixels,
-    TestAppContext,
+    TestAppContext, point, px,
 };
 
 use super::tree_gaps::menu_texts;
@@ -726,4 +726,39 @@ fn unnamed_object_row_uses_full_width(cx: &mut TestAppContext) {
         .unwrap();
     assert!(width > gpui_kit::px(300.), "{width:?}");
     assert!(!exists(cx, handle, ("object-object-detail", 0usize)));
+}
+
+/// 객체 패널의 너비는 닫았다 열어도 그대로이고 화면 배치 파일에 남는다(#123).
+#[gpui_kit::test]
+fn panel_width_is_kept(cx: &mut TestAppContext) {
+    let (handle, _view, _state, fixture, users) = opened(cx);
+    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    settle(cx, |cx| exists(cx, handle, "object-summary"));
+    render(cx, handle);
+    let before = width(cx, handle, "object-panel");
+
+    cx.update_window(handle, |_, window, cx| {
+        let bounds = window.find("object-panel").bounds();
+        let from = point(bounds.left(), bounds.center().y);
+        window.drag(from, point(from.x + px(50.), from.y), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after = width(cx, handle, "object-panel");
+    assert!(after < before - px(40.), "{before:?} -> {after:?}");
+    click(cx, handle, "object-close");
+    assert!(!exists(cx, handle, "object-panel"));
+    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    settle(cx, |cx| exists(cx, handle, "object-summary"));
+    render(cx, handle);
+    let again = width(cx, handle, "object-panel");
+    assert!((again - after).abs() <= px(1.), "{after:?} -> {again:?}");
+    let file = fixture.dir.path().join(dadb_config::LAYOUT_FILE);
+    settle(cx, |_| {
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("[object_panel]\nwidth = ")
+    });
 }

@@ -66,7 +66,7 @@ use crate::sql_editor::RunRequested;
 use crate::tab_item::tab_item;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
-    VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
+    VALUE_PANEL_MIN_WIDTH, ValuePanel, ValuePanelState,
 };
 use crate::view_reuse::reuse_unchanged;
 
@@ -3810,7 +3810,15 @@ impl ResultPanel {
     }
 
     /// 결과 표와, 열려 있으면 그 오른쪽의 값 패널. 패널을 닫았으면 표만 그린다(#66 전과 같은 화면과 비용).
-    fn render_results(&self, value_panel: Option<Entity<ValuePanel>>, window: &Window) -> Div {
+    ///
+    /// GPUI Kit은 그리지 않은 나눔의 너비를 잊는다. 패널을 닫았다 열거나 다른 SQL 탭으로 가면 창 전체의 너비
+    /// ([`ValuePanelState::width`])로 다시 시작한다(#123).
+    fn render_results(
+        &self,
+        value_panel: Option<Entity<ValuePanel>>,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
         let table = DataTable::new(self.shown_table())
             .stripe(true)
             .accessibility_label("쿼리 결과");
@@ -3822,10 +3830,15 @@ impl ResultPanel {
             None => area.child(table),
             Some(panel) => area.child(
                 h_resizable("result-split")
+                    .on_resize(|split, _, cx| {
+                        if let Some(width) = split.read(cx).sizes().get(1).copied() {
+                            ValuePanelState::set_width(width, cx);
+                        }
+                    })
                     .child(resizable_panel().child(table))
                     .child(
                         resizable_panel()
-                            .size(VALUE_PANEL_WIDTH)
+                            .size(ValuePanelState::width(cx))
                             .size_range(VALUE_PANEL_MIN_WIDTH..VALUE_PANEL_MAX_WIDTH)
                             .child(reuse_unchanged(panel, window)),
                     ),
@@ -3994,7 +4007,7 @@ impl Render for ResultPanel {
                 )
             })
             .children(filter_row)
-            .child(self.render_results(value_panel, window))
+            .child(self.render_results(value_panel, window, cx))
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
                     deferred(

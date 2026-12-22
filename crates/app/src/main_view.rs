@@ -49,8 +49,8 @@ use crate::connection_dialog::{
     open_connection_dialog, open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, PANEL_KEY, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent,
-    connect_error_text, production_band_text,
+    ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_KEY, PANEL_MAX_WIDTH,
+    PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::driver_choice::DriverChoice;
@@ -414,7 +414,7 @@ pub struct MainView {
     dbeaver: DbeaverDir,
     /// 연결 패널의 너비 상태(#85). 뷰가 들어, 접은 동안 패널을 그리지 않아도 너비가 남는다.
     panel_split: Entity<ResizableState>,
-    /// 화면 배치(패널 너비와 접힘). 바뀌면 파일에 쓴다.
+    /// 화면 배치(패널의 너비와 열림, 접은 폴더). 바뀌면 파일에 쓴다.
     layout: UiLayout,
     /// 화면 배치 파일을 쓸 곳. 설정 폴더나 파일 스레드가 없으면 `None`이고 이 실행에만 쓴다.
     layout_store: Option<LayoutStore>,
@@ -449,6 +449,8 @@ impl MainView {
         });
         let panel =
             cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), window, cx));
+        let layout = storage.layout.layout;
+        let (panel_split, layout_watchers) = Self::restore_layout(&layout, &panel, cx);
         bind_keys(cx);
         crate::confirm_dialog::bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
@@ -491,11 +493,6 @@ impl MainView {
             crate::scroll_probe::start(probe, results.clone(), panel.clone(), window);
         }
         let quit = Self::install_close_hooks(window, cx);
-        // 끌기를 끝낼 때 한 번 온다(끄는 동안에는 오지 않는다).
-        let panel_split = cx.new(|_| ResizableState::default());
-        let resized = cx.subscribe(&panel_split, |this, _, _: &ResizablePanelEvent, cx| {
-            this.panel_resized(cx);
-        });
         let mut view = Self {
             panel,
             store,
@@ -524,11 +521,12 @@ impl MainView {
             home: storage.home,
             dbeaver: storage.dbeaver,
             panel_split,
-            layout: storage.layout.layout,
+            layout,
             layout_store,
-            _subscriptions: [panel_events, run, quit, appearance, resized]
+            _subscriptions: [panel_events, run, quit, appearance]
                 .into_iter()
                 .chain(watchers)
+                .chain(layout_watchers)
                 .collect(),
         };
         let driver = probes.driver.as_deref();
@@ -537,6 +535,26 @@ impl MainView {
             view.start_probe_connections(probes.connect, expand, &driver, window, cx);
         }
         view
+    }
+
+    /// 앞 실행이 남긴 배치로 시작하고, 바뀌면 남기게 지켜본다(#85, #123). 연결 패널의 너비 상태를 돌려준다. 결과
+    /// 패널들이 값 패널의 배치를 보기 전에 부른다.
+    fn restore_layout(
+        layout: &UiLayout,
+        panel: &Entity<ConnectionPanel>,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ResizableState>, [Subscription; 2]) {
+        panel.update(cx, |panel, cx| {
+            panel.restore_collapsed(&layout.collapsed_folders, cx);
+        });
+        ValuePanelState::restore(layout.value_panel, cx);
+        let value_panel = cx.observe_global::<ValuePanelState>(Self::value_panel_changed);
+        let split = cx.new(|_| ResizableState::default());
+        // 끌기를 끝낼 때 한 번 온다(끄는 동안에는 오지 않는다).
+        let resized = cx.subscribe(&split, |this, _, _: &ResizablePanelEvent, cx| {
+            this.panel_resized(cx);
+        });
+        (split, [value_panel, resized])
     }
 
     /// 연결 패널의 요청을 처리한다.
@@ -555,6 +573,7 @@ impl MainView {
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::Import => self.open_import(window, cx),
             PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
+            PanelEvent::FoldersChanged => self.folders_changed(cx),
         }
     }
 
@@ -597,6 +616,33 @@ impl MainView {
         }
     }
 
+    /// 객체 패널의 경계 끌기를 끝냈다. 너비가 바뀌었으면 남긴다.
+    fn object_panel_resized(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        let width = Some(saved_width(width));
+        if self.layout.object_panel_width != width {
+            self.layout.object_panel_width = width;
+            self.save_layout(cx);
+        }
+    }
+
+    /// 값 패널을 열고 닫거나 너비를 바꿨다. 바뀐 것이 있으면 남긴다.
+    fn value_panel_changed(&mut self, cx: &mut Context<Self>) {
+        let value_panel = ValuePanelState::layout(cx);
+        if self.layout.value_panel != value_panel {
+            self.layout.value_panel = value_panel;
+            self.save_layout(cx);
+        }
+    }
+
+    /// 연결 폴더를 접거나 폈다. 바뀐 것이 있으면 남긴다.
+    fn folders_changed(&mut self, cx: &mut Context<Self>) {
+        let collapsed = self.panel.read(cx).collapsed_folders();
+        if self.layout.collapsed_folders != collapsed {
+            self.layout.collapsed_folders = collapsed;
+            self.save_layout(cx);
+        }
+    }
+
     fn save_layout(&self, cx: &mut Context<Self>) {
         save_layout(self.layout_store.as_ref(), self.layout.clone(), cx).detach();
     }
@@ -623,7 +669,11 @@ impl MainView {
             .child(
                 resizable_panel()
                     .visible(!collapsed)
-                    .size(panel_width(self.layout.connection_panel.width))
+                    .size(panel_width(
+                        self.layout.connection_panel.width,
+                        PANEL_DEFAULT_WIDTH,
+                        PANEL_MIN_WIDTH..PANEL_MAX_WIDTH,
+                    ))
                     .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
                     .child(reuse_unchanged(self.panel.clone(), window)),
             )
@@ -3291,20 +3341,38 @@ impl MainView {
     ///
     /// GPUI Kit의 나눔은 칸 수가 바뀌면 모든 칸의 크기를 비율대로 다시 나누므로, `main-split`의 세 번째 칸으로
     /// 두면 패널을 열 때 연결 패널이 줄어든다. 작업 영역은 크기를 정하지 않은 칸이라 다시 나눠도 괜찮다.
-    fn with_object_panel(&self, work: impl IntoElement, window: &Window) -> impl IntoElement {
+    fn with_object_panel(
+        &self,
+        work: impl IntoElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
         h_resizable("work-split")
+            .on_resize(move |split, _, cx| {
+                // 둘째 칸이 객체 패널이다. 닫혀 있으면 없다.
+                if let Some(width) = split.read(cx).sizes().get(1).copied() {
+                    view.update(cx, |view, cx| view.object_panel_resized(width, cx))
+                        .ok();
+                }
+            })
             .child(resizable_panel().child(work))
             .when_some(self.object_panel.as_ref(), |split, (panel, _)| {
                 split.child(
                     // 크기를 정한 칸 옆에 늘어나는 칸이 있으면 `flex_none`이다(GPUI Kit 안내). 아니면 작업 영역의
                     // 잰 너비에 밀려 패널이 가장 작은 너비로 줄어든다.
                     resizable_panel()
-                        .size(OBJECT_PANEL_WIDTH)
+                        .size(panel_width(
+                            self.layout.object_panel_width,
+                            OBJECT_PANEL_WIDTH,
+                            OBJECT_PANEL_MIN_WIDTH..OBJECT_PANEL_MAX_WIDTH,
+                        ))
                         .size_range(OBJECT_PANEL_MIN_WIDTH..OBJECT_PANEL_MAX_WIDTH)
                         .flex_none()
                         .child(reuse_unchanged(panel.clone(), window)),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -3383,7 +3451,7 @@ impl Render for MainView {
                     .child(reuse_unchanged(editor, window)),
             )
             .child(div().flex_1().min_h_0().child(results));
-        let work = self.with_object_panel(work, window);
+        let work = self.with_object_panel(work, window, cx);
         let split = self.with_connection_panel(work, window, cx);
         div()
             .size_full()

@@ -106,7 +106,7 @@ fn saving_keeps_folders(cx: &mut TestAppContext) {
     assert_eq!(list(cx, &view), saved);
 }
 
-fn outline(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
+pub(super) fn outline(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
     cx.update(|cx| view.read(cx).panel.read(cx).outline(cx))
 }
 
