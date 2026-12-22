@@ -7,24 +7,31 @@
 //! [`record`]는 기다리지 않는다. 줄에 넣기만 하고, 파일은 스레드 하나(`dadb-log`)가 쓴다. 줄이 차면 버리고 버린 수를
 //! 남긴다. 셀 그리기, 스크롤, 결과 받기처럼 자주 도는 길에서는 부르지 않는다.
 
+mod crash;
 mod event;
 mod library_log;
 mod log_file;
 mod os_version;
+mod redact;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+pub use crash::take_new_records;
 pub use event::Event;
 
 use log_file::LogFile;
 
 /// 줄 하나에 쌓아 두는 사건의 한도. 파일을 쓰지 못하고 막혀 있어도(끊긴 네트워크 폴더) 메모리가 늘지 않는다.
 const QUEUE_LIMIT: usize = 1_000;
+
+/// 크래시 기록에 넣을 최근 사건의 수.
+const RECENT_LIMIT: usize = 50;
 
 /// 로그 파일을 쓰는 스레드의 이름.
 const LOG_THREAD: &str = "dadb-log";
@@ -43,6 +50,8 @@ struct Recorder {
     waiting: Mutex<Option<Receiver<Message>>>,
     /// 줄이 차서 버린 수. 다음에 쓸 때 남기고 0으로 돌린다.
     dropped: AtomicU64,
+    /// 최근 사건. 크래시 기록에 넣는다. 파일에서 읽지 않아, 앱이 막 죽을 때 아직 쓰지 못한 것도 남는다.
+    recent: Mutex<VecDeque<(SystemTime, Event)>>,
 }
 
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
@@ -54,13 +63,34 @@ impl Recorder {
             queue,
             waiting: Mutex::new(Some(waiting)),
             dropped: AtomicU64::new(0),
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_LIMIT)),
         }
     }
 
     fn record(&self, at: SystemTime, event: Event) {
+        self.remember(at, event);
         if self.queue.try_send(Message::Event(at, event)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn remember(&self, at: SystemTime, event: Event) {
+        // 잠금은 이 몇 줄 동안만 잡는다. 기다릴 만큼 길지 않다.
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.len() == RECENT_LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back((at, event));
+    }
+
+    /// 최근 사건을 오래된 것부터. 다른 스레드가 쓰는 중이면 기다리지 않고 `None`이다(패닉 처리기가 부른다).
+    fn recent(&self) -> Option<Vec<(SystemTime, Event)>> {
+        let recent = match self.recent.try_lock() {
+            Ok(recent) => recent,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(recent.iter().copied().collect())
     }
 
     /// 줄에 든 것을 `file`에 쓴다. 보내는 쪽이 모두 없어지면 끝난다.
@@ -98,11 +128,12 @@ impl Recorder {
     }
 }
 
-/// 사건을 받기 시작한다. `main`에서 가장 먼저 부른다. 파일은 [`open`]을 부를 때까지 만들지 않고, 그때까지의 사건은 줄에
-/// 남는다.
-pub fn install() {
+/// 사건을 받고 패닉을 기록하기 시작한다. `main`에서 가장 먼저 부른다. 로그 파일은 [`open`]을 부를 때까지 만들지 않고, 그때까지의
+/// 사건은 줄에 남는다. `config_dir`은 패닉이 났을 때 설정 폴더를 찾는다.
+pub fn install(config_dir: fn() -> Option<PathBuf>) {
     if RECORDER.set(Recorder::new(QUEUE_LIMIT)).is_ok() {
         library_log::install();
+        crash::install_hook(config_dir);
     }
 }
 
@@ -133,6 +164,11 @@ pub fn record(event: Event) {
     if let Some(recorder) = RECORDER.get() {
         recorder.record(SystemTime::now(), event);
     }
+}
+
+/// 크래시 기록에 넣을 최근 사건. 읽지 못하면 `None`이다.
+fn recent_events() -> Option<Vec<(SystemTime, Event)>> {
+    RECORDER.get()?.recent()
 }
 
 /// 앞에 남긴 사건을 파일에 다 쓸 때까지 `limit`까지 기다린다. 앱을 끝내기 바로 전에 부른다.
@@ -196,6 +232,20 @@ mod tests {
         let text = fs::read_to_string(dir.path().join(LOG_FILE)).unwrap();
         assert_eq!(text.matches("app stopped").count(), 2, "{text}");
         assert_eq!(text.matches("dropped count=3").count(), 1, "{text}");
+    }
+
+    /// 크래시 기록에는 마지막 50개를 넣는다.
+    #[test]
+    fn recent_keeps_last_events() {
+        let recorder = Recorder::new(1);
+        for count in 0..60 {
+            recorder.record(SystemTime::now(), Event::Dropped { count });
+        }
+
+        let recent = recorder.recent().unwrap();
+        assert_eq!(recent.len(), 50);
+        assert_eq!(recent[0].1, Event::Dropped { count: 10 });
+        assert_eq!(recent[49].1, Event::Dropped { count: 59 });
     }
 
     /// 파일을 쓰지 못해도 기다리는 쪽이 멈추지 않는다.

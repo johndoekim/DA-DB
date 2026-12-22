@@ -100,8 +100,13 @@ impl LogFile {
 
 /// `2026-12-23 04:34:47.123 +09:00 app stopped`
 pub fn format_line(at: SystemTime, event: Event) -> String {
+    format!("{} {event}\n", format_time(at))
+}
+
+/// `2026-12-23 04:34:47.123 +09:00`
+pub fn format_time(at: SystemTime) -> String {
     let at: DateTime<Local> = at.into();
-    format!("{} {event}\n", at.format("%Y-%m-%d %H:%M:%S%.3f %:z"))
+    at.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
 }
 
 /// 파일이 마지막으로 바뀐 지 [`MAX_AGE`]가 지났는지. 없거나 알 수 없으면 아니다.

@@ -100,7 +100,7 @@ const DBEAVER_DIR_ENV: &str = "DADB_DBEAVER_DIR";
 const LOG_FLUSH_WAIT: Duration = Duration::from_millis(100);
 
 fn main() {
-    diagnostics::install();
+    diagnostics::install(find_config_dir);
     diagnostics::record(Event::started());
     let config_dir = ConfigDirLookup::start();
     gpui_kit::application()
@@ -155,9 +155,7 @@ struct StartupConfig {
 
 impl ConfigDirLookup {
     fn start() -> Self {
-        let given = std::env::var_os(CONFIG_DIR_ENV)
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from);
+        let given = given_config_dir();
         let for_thread = given.clone();
         let (dir_sender, dir) = mpsc::channel();
         let (layout_sender, layout) = mpsc::channel();
@@ -188,6 +186,18 @@ impl ConfigDirLookup {
             },
         }
     }
+}
+
+/// 환경변수로 받은 설정 폴더.
+fn given_config_dir() -> Option<PathBuf> {
+    std::env::var_os(CONFIG_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// 크래시 기록을 쓸 설정 폴더. 창을 열기 전에 난 패닉도 남기려고, 앱이 찾아 둔 폴더를 쓰지 않고 다시 찾는다.
+fn find_config_dir() -> Option<PathBuf> {
+    config_dir(given_config_dir())
 }
 
 /// 설정 폴더: 받은 폴더, 없으면 OS 폴더.

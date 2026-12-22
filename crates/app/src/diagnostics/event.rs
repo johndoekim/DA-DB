@@ -21,6 +21,8 @@ pub enum Event {
     Stopped,
     /// 창을 열지 못했다.
     WindowFailed,
+    /// 패닉이 났다. 자세한 것은 크래시 기록에 있다.
+    Panicked { thread: PanicThread },
     /// 라이브러리가 경고나 에러를 남겼다. 글에는 경로나 서버 응답이 섞여 자리만 남긴다.
     Library {
         level: Level,
@@ -29,6 +31,15 @@ pub enum Event {
     },
     /// 줄이 차서 사건을 버렸다.
     Dropped { count: u64 },
+}
+
+/// 패닉이 난 스레드.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanicThread {
+    /// 화면을 그리는 스레드. 앱이 끝난다.
+    Ui,
+    /// 그 밖의 스레드. 앱은 보통 계속 돈다.
+    Other,
 }
 
 impl Event {
@@ -47,6 +58,13 @@ impl fmt::Display for Event {
             Self::Started { version, os } => write!(f, "app started version={version} os={os}"),
             Self::Stopped => f.write_str("app stopped"),
             Self::WindowFailed => f.write_str("window failed"),
+            Self::Panicked { thread } => {
+                let thread = match thread {
+                    PanicThread::Ui => "ui",
+                    PanicThread::Other => "other",
+                };
+                write!(f, "panic thread={thread}")
+            }
             Self::Library {
                 level,
                 module,
