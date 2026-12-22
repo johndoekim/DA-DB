@@ -5,8 +5,8 @@ mod common;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, EditSqlError, EditTarget, Execution, FixedOffset,
-    NotEditable, ObjectGroup, ObjectScope, OriginName, Reread, SqlDialect, TransactionStatus,
-    Value, edit_relation, edit_target, row_keys,
+    NotEditable, ObjectGroup, ObjectScope, OriginName, Reread, RowChange, Sameness, SqlDialect,
+    TransactionStatus, Value, edit_relation, edit_target, row_keys, sameness,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run};
@@ -417,4 +417,89 @@ async fn inserted_rows_are_read_back() {
         all_rows(conn.as_mut(), "SELECT count(*) FROM s").await,
         [vec![Value::Int(3)]]
     );
+}
+
+/// 받은 행의 `columns`를 다시 읽어 견준다(#121). 행이 하나여야 한다.
+async fn compare_again(
+    conn: &mut dyn Connection,
+    target: &EditTarget,
+    row: &[Value],
+    columns: &[usize],
+) -> Vec<Sameness> {
+    let sql = target
+        .current_sql(row, columns, RowChange::Update, SqlDialect::Sqlite, &ZONE)
+        .expect("읽는 문장을 만들어야 한다");
+    let rows = all_rows(conn, &sql).await;
+    assert_eq!(rows.len(), 1, "{sql}");
+    columns
+        .iter()
+        .zip(&rows[0])
+        .map(|(&col, current)| sameness(&row[col], current))
+        .collect()
+}
+
+/// 지금 값 견주기(#121): 바뀌지 않은 칸은 같고, 다른 프로그램이 바꾼 칸만 다르다. 값의 종류만 바뀌어도(1과 '1') 다르다.
+#[tokio::test]
+async fn current_values_are_compared() {
+    let db = Db::new(
+        "CREATE TABLE every (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, r REAL, inf REAL,
+             data BLOB, free, empty TEXT);
+         INSERT INTO every VALUES (1, 'a', 0.1, 9e999, X'00FF', 1, NULL);",
+    );
+    let mut conn = connect(&db.config()).await;
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT * FROM every").await;
+    let target = target.unwrap();
+    let columns = target.reread_columns(SqlDialect::Sqlite);
+    let mut expected = vec![Sameness::Same; 7];
+    assert_eq!(
+        compare_again(conn.as_mut(), &target, &row, &columns).await,
+        expected
+    );
+
+    db.other_program()
+        .execute_batch("UPDATE every SET name = 'A', free = '1', empty = ''")
+        .unwrap();
+    for changed in [1, 5, 6] {
+        expected[changed] = Sameness::Different;
+    }
+    assert_eq!(
+        compare_again(conn.as_mut(), &target, &row, &columns).await,
+        expected
+    );
+}
+
+/// 지금 값을 읽은 뒤(#121) 다른 프로그램이 그 행을 바꾸면 둘 가운데 하나만 된다. 남의 변경을 덮어쓰는 일은 없다.
+#[tokio::test]
+async fn change_after_the_comparison_is_not_overwritten() {
+    for journal in ["DELETE", "WAL"] {
+        let db = Db::new(&format!(
+            "PRAGMA journal_mode = {journal};
+             CREATE TABLE t (id INTEGER PRIMARY KEY, v INT);
+             INSERT INTO t VALUES (1, 1);"
+        ));
+        let mut conn = connect(&db.config()).await;
+        let (target, row) = edit_target_of(conn.as_mut(), "SELECT id, v FROM t").await;
+        let target = target.unwrap();
+        command(conn.as_mut(), "BEGIN").await;
+        assert_eq!(
+            compare_again(conn.as_mut(), &target, &row, &[1]).await,
+            [Sameness::Same],
+            "{journal}"
+        );
+
+        let theirs = db.other_program().execute_batch("UPDATE t SET v = 2");
+        let mine = target
+            .update_sql(&row, &[(1, &Value::Int(3))], SqlDialect::Sqlite, &ZONE)
+            .unwrap();
+        let mine = run(conn.as_mut(), &mine).await;
+        assert_ne!(theirs.is_ok(), mine.is_ok(), "{journal}");
+        let end = if mine.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        command(conn.as_mut(), end).await;
+        let left = if mine.is_ok() { 3 } else { 2 };
+        assert_eq!(
+            all_rows(conn.as_mut(), "SELECT v FROM t").await,
+            [vec![Value::Int(left)]],
+            "{journal}"
+        );
+    }
 }

@@ -5,13 +5,13 @@ mod common;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, ConstraintKind, EditTarget, Execution, FixedOffset,
-    NotEditable, ObjectDetail, ObjectGroup, ObjectScope, OriginName, Reread, SqlDialect,
-    TransactionStatus, Value, edit_relation, edit_target, row_keys,
+    NotEditable, ObjectDetail, ObjectGroup, ObjectScope, OriginName, Reread, RowChange, Sameness,
+    SqlDialect, TransactionStatus, Value, edit_relation, edit_target, row_keys, sameness,
 };
 
 use common::{
     CHUNK, DATABASE, MARIADB_LATEST, MARIADB_PREVIOUS, MYSQL_LATEST, MYSQL_PREVIOUS, Server,
-    all_rows, command, connect, start,
+    all_rows, command, connect, native_code, start,
 };
 
 const ZONE: FixedOffset = FixedOffset::UTC;
@@ -136,6 +136,8 @@ async fn checks(server: Server) {
     same_value_update_counts_matched_row(server, conn.as_mut()).await;
     save_wrappers_run_in_each_mode(conn.as_mut()).await;
     inserted_rows_are_read_back(server, conn.as_mut()).await;
+    let mut other = connect(&running.config().await).await;
+    current_values_are_compared(server, conn.as_mut(), other.as_mut()).await;
 }
 
 /// 같은 값으로 고쳐도 영향받은 행은 맞은 행 수라 1이다(`CLIENT_FOUND_ROWS`, #71). 셀 편집 저장은 1이 아니면 되돌린다.
@@ -540,4 +542,90 @@ async fn inserted_rows_are_read_back(server: Server, conn: &mut dyn Connection) 
         Reread::Unavailable,
         "{server:?}"
     );
+}
+
+/// 받은 행의 `columns`를 다시 읽어 견준다(#121). 행이 하나여야 한다.
+async fn compare_again(
+    conn: &mut dyn Connection,
+    target: &EditTarget,
+    row: &[Value],
+    columns: &[usize],
+) -> Vec<Sameness> {
+    let sql = target
+        .current_sql(row, columns, RowChange::Update, SqlDialect::MySql, &ZONE)
+        .expect("읽는 문장을 만들어야 한다");
+    let rows = all_rows(conn, &sql).await;
+    assert_eq!(rows.len(), 1, "{sql}");
+    columns
+        .iter()
+        .zip(&rows[0])
+        .map(|(&col, current)| sameness(&row[col], current))
+        .collect()
+}
+
+/// 지금 값 견주기(#121): 바뀌지 않은 칸은 어떤 타입이든 같고, 다른 세션이 바꾼 칸만 다르다. 트랜잭션이 이미 시작했어도 지금
+/// 값을 읽고(`MariaDB`는 거절한다), 읽은 행은 트랜잭션이 끝날 때까지 다른 세션이 바꾸지 못한다.
+async fn current_values_are_compared(
+    server: Server,
+    conn: &mut dyn Connection,
+    other: &mut dyn Connection,
+) {
+    for sql in [
+        "CREATE TABLE every (
+             id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_general_ci, padded CHAR(5),
+             f4 FLOAT, f8 DOUBLE, amount DECIMAL(10, 2), at DATETIME(6), stamp TIMESTAMP(3) NULL,
+             clock TIME(6), day DATE, yr YEAR, doc JSON, raw VARBINARY(10), bits BIT(9),
+             feeling ENUM('sad', 'happy'), tags SET('a', 'b'), big BIGINT UNSIGNED, note TEXT
+         ) DEFAULT CHARSET = utf8mb4 ENGINE = InnoDB",
+        "INSERT INTO every VALUES (
+             1, 'a', 'ab', 0.1, 1e300, 1.5, '2026-11-21 11:02:53.123456', '2026-11-21 11:02:53.123',
+             '-12:00:00.5', '2026-11-21', 2026, '{\"b\": 1, \"a\": 1.0}', X'00FF', b'101',
+             'happy', 'a,b', 18446744073709551615, NULL)",
+    ] {
+        command(conn, sql).await;
+    }
+    let (target, row) = edit_target_of(conn, "SELECT * FROM every").await;
+    let target = target.expect("고칠 수 있어야 한다");
+    let columns = target.reread_columns(SqlDialect::MySql);
+    assert_eq!(columns.len(), row.len(), "{server:?}");
+    let unchanged = vec![Sameness::Same; columns.len()];
+    assert_eq!(
+        compare_again(conn, &target, &row, &columns).await,
+        unchanged,
+        "{server:?}"
+    );
+
+    command(conn, "BEGIN").await;
+    // 트랜잭션이 볼 시점을 정한다. 잠그지 않는 읽기는 이 뒤의 변경을 보지 못한다.
+    all_rows(conn, "SELECT name FROM every").await;
+    // 정렬로는 같은 글자다.
+    command(other, "UPDATE every SET name = 'A', note = ''").await;
+    if server.is_mariadb() {
+        // 이미 본 행이 그사이 바뀌었으면 잠그는 읽기를 거절하고 트랜잭션 전체를 되돌린다(innodb_snapshot_isolation,
+        // 11.6부터 기본). 견주지 않고 보낸 `UPDATE`도 똑같이 거절하므로 남의 값을 덮어쓰지 않는다.
+        let sql = target
+            .current_sql(&row, &[1], RowChange::Update, SqlDialect::MySql, &ZONE)
+            .expect("읽는 문장을 만들어야 한다");
+        let refused = match conn.execute(&sql).await {
+            Err(error) => native_code(&error),
+            Ok(_) => panic!("{server:?}: 읽기를 거절해야 한다"),
+        };
+        assert_eq!(refused, Some(1020), "{server:?}");
+        command(conn, "BEGIN").await;
+    }
+    let mut changed = unchanged;
+    changed[1] = Sameness::Different;
+    changed[17] = Sameness::Different;
+    assert_eq!(
+        compare_again(conn, &target, &row, &columns).await,
+        changed,
+        "{server:?}"
+    );
+    command(other, "SET SESSION innodb_lock_wait_timeout = 1").await;
+    let refused = match other.execute("UPDATE every SET name = 'b'").await {
+        Err(error) => native_code(&error),
+        Ok(_) => panic!("{server:?}: 행이 잠겨 있어야 한다"),
+    };
+    assert_eq!(refused, Some(1205), "{server:?}");
+    command(conn, "ROLLBACK").await;
 }

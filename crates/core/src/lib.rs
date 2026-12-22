@@ -46,7 +46,8 @@ pub use driver::{
 };
 pub use edit::{
     EditRelation, EditSqlError, EditTarget, EditValueError, InsertSql, NotEditable, Reread,
-    edit_kind, edit_relation, edit_target, edit_text, edit_value, row_keys,
+    RowChange, Sameness, edit_kind, edit_relation, edit_target, edit_text, edit_value, row_keys,
+    sameness, shows_type_only,
 };
 pub use error::{
     AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerClosed,

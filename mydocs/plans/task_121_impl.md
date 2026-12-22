@@ -35,13 +35,13 @@
 - 수정: `crates/core/src/edit.rs`, `crates/core/src/edit/sql.rs`, `crates/core/src/lib.rs`
 - 테스트: `crates/drivers/{postgres,mysql,sqlite,sqlserver}/tests/edit.rs`
 
-- [ ] **1. 읽는 문장**: `EditTarget::current_sql(&self, row: &[Value], columns: &[usize], change: RowChange, dialect, zone) -> Result<String, EditSqlError>`. `RowChange::{Update, Delete}`. `SELECT <열> FROM <테이블>[ WITH (REPEATABLEREAD)] WHERE <키>[ FOR NO KEY UPDATE | FOR UPDATE]`. PostgreSQL의 `Delete`에는 잠금을 붙이지 않는다. 테스트: 네 방언의 글 전체
-- [ ] **2. 견주기**: `compare(received: &Value, current: &Value) -> Sameness`. `Sameness::{Same, Different, Unknown}`
+- [x] **1. 읽는 문장**: `EditTarget::current_sql(&self, row: &[Value], columns: &[usize], change: RowChange, dialect, zone) -> Result<String, EditSqlError>`. `RowChange::{Update, Delete}`. `SELECT <열> FROM <테이블>[ WITH (REPEATABLEREAD)] WHERE <키>[ FOR NO KEY UPDATE | FOR UPDATE]`. PostgreSQL의 `Delete`에는 잠금을 붙이지 않는다. 테스트: 네 방언의 글 전체
+- [x] **2. 견주기**: `sameness(received: &Value, current: &Value) -> Sameness`. `Sameness::{Same, Different, Unknown}`
   - NaN끼리는 `Same`이다. 배열·복합 안에서도 같다
   - 소수는 끝자리 0을 빼고 견준다(`1.5` = `1.50`)
-  - `Other` 값이 괄호로 싼 타입 이름뿐이면(쉼표가 없는 `(…)`) 양쪽이 같을 때 `Unknown`이다
-- [ ] **3. 드라이버 통합 테스트**(DB마다): 받은 행을 다시 읽으면 모든 열이 `Same`이다(그 DB의 편집할 수 있는 타입을 담은 행). 다른 세션이 바꾸면 그 칸만 `Different`다. 읽은 뒤에는 다른 세션의 `UPDATE`가 기다린다(SQLite는 우리 쓰기나 그쪽 쓰기가 실패한다)
-- [ ] **4. 단계 보고서, 커밋**: `Task #121: 1단계 - 지금 값 읽고 견주기`
+  - `Other` 값이 괄호로 싼 타입 이름뿐이면(쉼표가 없는 `(…)`) 한쪽이라도 그러면 `Unknown`이다
+- [x] **3. 드라이버 통합 테스트**(DB마다): 받은 행을 다시 읽으면 모든 열이 `Same`이다(그 DB의 편집할 수 있는 타입을 담은 행). 다른 세션이 바꾸면 그 칸만 `Different`다. 읽은 뒤에는 다른 세션의 `UPDATE`가 기다린다(SQLite는 우리 쓰기나 그쪽 쓰기가 실패한다)
+- [x] **4. 단계 보고서, 커밋**: `Task #121: 1단계 - 지금 값 읽고 견주기`
 
 ## 2단계: 세션
 

@@ -73,7 +73,62 @@ pub enum Reread {
     Unavailable,
 }
 
+/// 지금 값을 읽은 뒤 그 행에 할 일(#121).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChange {
+    /// 칸을 바꾼다.
+    Update,
+    /// 행을 지운다.
+    Delete,
+}
+
 impl EditTarget {
+    /// 결과 행의 지금 값을 읽는 `SELECT`(#121). 저장하는 트랜잭션 안에서 바꾸기 전에 보내고, 받은 값과
+    /// [`sameness`](crate::sameness)로 견준다. `row`는 받은 행이고, 읽은 행의 값은 `columns`(결과 열 번호) 차례다.
+    ///
+    /// 읽은 뒤 바꾸기 전에 다른 세션이 그 행을 바꾸지 못하게 한다.
+    /// - `PostgreSQL`: `FOR NO KEY UPDATE`(키가 아닌 열을 바꾸는 `UPDATE`가 잡는 잠금이다). 지울 행에는 쓰지 않는다. 이 잠금에는
+    ///   `UPDATE` 권한이 있어야 해, `DELETE` 권한만 있는 사용자가 지우지 못하게 된다. 그 행만 짧은 틈이 남는다.
+    /// - `MySQL`: `FOR UPDATE`. 잠그지 않고 읽으면 트랜잭션이 시작할 때의 값을 보인다.
+    /// - SQL Server: `REPEATABLEREAD`. `UPDLOCK`은 메모리 최적화 테이블에 쓸 수 없다.
+    /// - `SQLite`: 읽은 뒤 다른 연결이 쓰면 이 연결의 쓰기가 실패하므로 필요 없다.
+    ///
+    /// # Errors
+    ///
+    /// 테이블 열에서 오지 않은 열이면 [`EditSqlError::ReadOnlyColumn`], 그 밖은 [`EditTarget::delete_sql`]과 같다.
+    pub fn current_sql(
+        &self,
+        row: &[Value],
+        columns: &[usize],
+        change: RowChange,
+        dialect: SqlDialect,
+        zone: &dyn UtcOffsetSource,
+    ) -> Result<String, EditSqlError> {
+        let list = columns
+            .iter()
+            .map(|&col| {
+                self.columns
+                    .get(col)
+                    .and_then(Option::as_deref)
+                    .map(|name| quote_identifier(name, dialect))
+                    .ok_or(EditSqlError::ReadOnlyColumn { col })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let mut out = format!("SELECT {list} FROM {}", self.table(dialect));
+        if dialect == SqlDialect::SqlServer {
+            out.push_str(" WITH (REPEATABLEREAD)");
+        }
+        self.write_where(&mut out, row, dialect, zone)?;
+        match (dialect, change) {
+            (SqlDialect::Postgres, RowChange::Update) => out.push_str(" FOR NO KEY UPDATE"),
+            (SqlDialect::MySql, _) => out.push_str(" FOR UPDATE"),
+            (SqlDialect::Postgres, RowChange::Delete)
+            | (SqlDialect::Sqlite | SqlDialect::SqlServer, _) => {}
+        }
+        Ok(out)
+    }
+
     /// 다시 읽을 결과 열: 테이블 열에서 온 결과 열이고, 같은 테이블 열이 두 번 나오면 앞의 것이다. 결과 열 차례다.
     #[must_use]
     pub fn reread_columns(&self, dialect: SqlDialect) -> Vec<usize> {

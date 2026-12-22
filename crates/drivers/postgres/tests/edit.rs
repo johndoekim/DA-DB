@@ -6,9 +6,10 @@ mod common;
 use common::{CHUNK, all_rows, command, connect, observer, start_postgres};
 use dadb_core::{
     ColumnInfo, ColumnOrigin, CommitMode, Connection, EditTarget, Execution, FixedOffset,
-    NotEditable, ObjectGroup, ObjectScope, OriginName, Reread, SqlDialect, TransactionStatus,
-    Value, edit_relation, edit_target, row_keys,
+    NotEditable, ObjectGroup, ObjectScope, OriginName, Reread, RowChange, Sameness, SqlDialect,
+    TransactionStatus, Value, edit_relation, edit_target, row_keys, sameness,
 };
+use tokio_postgres::error::SqlState;
 
 const ZONE: FixedOffset = FixedOffset::UTC;
 
@@ -493,4 +494,149 @@ async fn inserted_rows_are_read_back() {
         all_rows(conn.as_mut(), "SELECT count(*) FROM app.s").await,
         [vec![Value::Int(3)]]
     );
+}
+
+/// 받은 행의 `columns`를 다시 읽어 견준다(#121). 행이 하나여야 한다.
+async fn compare_again(
+    conn: &mut dyn Connection,
+    target: &EditTarget,
+    row: &[Value],
+    columns: &[usize],
+    change: RowChange,
+) -> Vec<Sameness> {
+    let sql = target
+        .current_sql(row, columns, change, SqlDialect::Postgres, &ZONE)
+        .expect("읽는 문장을 만들어야 한다");
+    let rows = all_rows(conn, &sql).await;
+    assert_eq!(rows.len(), 1, "{sql}");
+    columns
+        .iter()
+        .zip(&rows[0])
+        .map(|(&col, current)| sameness(&row[col], current))
+        .collect()
+}
+
+/// 지금 값 견주기(#121): 바뀌지 않은 칸은 어떤 타입이든 같고, 다른 세션이 바꾼 칸만 다르다.
+#[tokio::test(flavor = "multi_thread")]
+async fn current_values_are_compared() {
+    let (_pg, config) = start_postgres().await;
+    let other = observer(&config).await;
+    other
+        .batch_execute(
+            "CREATE TYPE mood AS ENUM ('sad', 'happy');
+             CREATE TYPE pair AS (n float8, t text);
+             CREATE TABLE every (
+                 id int PRIMARY KEY, name text, padded char(5), f4 real, f8 float8, nan float8,
+                 amount numeric(10, 2), at timestamptz, plain timestamp, clock timetz,
+                 far timestamptz, doc json, bin jsonb, raw bytea, tags text[], floats float8[],
+                 span int4range, spans int4multirange, p pair, feeling mood, gap interval,
+                 net inet, mac macaddr, spot point, bits bit(3), vec tsvector, u uuid, cash money,
+                 empty text, markup xml, query tsquery);
+             INSERT INTO every VALUES (
+                 1, 'a', 'ab', 0.1, 1e300, 'NaN',
+                 1.5, '2026-11-21 11:02:53.123456+09', '0044-03-15 12:00 BC', '12:00+09',
+                 'infinity', '{\"b\": 1,  \"a\": 1.0}', '{\"b\": 1}', '\\x00ff', '{a,NULL}', '{NaN,1}',
+                 '[1,5)', '{[1,2),[5,6)}', '(NaN,x)', 'happy', '1 mon 2 days',
+                 '10.0.0.1/8', '08:00:2b:01:02:03', '(1,2)', '101', 'a:1 b:2',
+                 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 12.34,
+                 NULL, '<a/>', 'a & b');",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT * FROM every").await;
+    let target = target.unwrap();
+    let columns = target.reread_columns(SqlDialect::Postgres);
+    assert_eq!(columns.len(), row.len());
+    let query = row.len() - 1;
+    let expected = |changed: &[usize]| -> Vec<Sameness> {
+        columns
+            .iter()
+            .map(|col| match col {
+                // 드라이버가 해석하지 않는 타입이다.
+                &col if col == query => Sameness::Unknown,
+                col if changed.contains(col) => Sameness::Different,
+                _ => Sameness::Same,
+            })
+            .collect()
+    };
+
+    for change in [RowChange::Update, RowChange::Delete] {
+        assert_eq!(
+            compare_again(conn.as_mut(), &target, &row, &columns, change).await,
+            expected(&[]),
+            "{change:?}"
+        );
+    }
+
+    // 같은 문서를 다르게 쓴 `json`, NULL이던 칸.
+    other
+        .batch_execute("UPDATE every SET doc = '{\"a\": 1.0, \"b\": 1}', empty = ''")
+        .await
+        .unwrap();
+    assert_eq!(
+        compare_again(conn.as_mut(), &target, &row, &columns, RowChange::Update).await,
+        expected(&[11, 28])
+    );
+
+    other
+        .batch_execute("UPDATE every SET id = 2")
+        .await
+        .unwrap();
+    let sql = target
+        .current_sql(&row, &[1], RowChange::Update, SqlDialect::Postgres, &ZONE)
+        .unwrap();
+    assert_eq!(
+        all_rows(conn.as_mut(), &sql).await,
+        Vec::<Vec<Value>>::new()
+    );
+}
+
+/// 지금 값을 읽은 행(#121)은 트랜잭션이 끝날 때까지 다른 세션이 바꾸지 못한다. 그 행을 가리키는 새 행은 넣을 수 있다. 지울 행은
+/// 잠그지 않아 `DELETE` 권한만으로 읽는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_stay_unchanged_after_the_comparison() {
+    let (_pg, config) = start_postgres().await;
+    let other = observer(&config).await;
+    other
+        .batch_execute(
+            "CREATE TABLE t (id int PRIMARY KEY, v int);
+             CREATE TABLE child (t_id int REFERENCES t);
+             INSERT INTO t VALUES (1, 1);
+             CREATE ROLE remover;
+             GRANT SELECT, DELETE ON t TO remover;
+             SET lock_timeout = '300ms';",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let (target, row) = edit_target_of(conn.as_mut(), "SELECT id, v FROM t").await;
+    let target = target.unwrap();
+
+    command(conn.as_mut(), "BEGIN").await;
+    assert_eq!(
+        compare_again(conn.as_mut(), &target, &row, &[1], RowChange::Update).await,
+        [Sameness::Same]
+    );
+    let refused = other
+        .batch_execute("UPDATE t SET v = 2")
+        .await
+        .expect_err("행이 잠겨 있어야 한다");
+    assert_eq!(refused.code().map(SqlState::code), Some("55P03"));
+    other
+        .batch_execute("INSERT INTO child VALUES (1)")
+        .await
+        .expect("키를 바꾸지 않는 저장은 이 행을 가리키는 행을 막지 않는다");
+    command(conn.as_mut(), "ROLLBACK").await;
+    other.batch_execute("DELETE FROM child").await.unwrap();
+
+    command(conn.as_mut(), "SET ROLE remover").await;
+    assert_eq!(
+        compare_again(conn.as_mut(), &target, &row, &[0, 1], RowChange::Delete).await,
+        [Sameness::Same, Sameness::Same]
+    );
+    let delete = target
+        .delete_sql(&row, SqlDialect::Postgres, &ZONE)
+        .unwrap();
+    assert_eq!(command(conn.as_mut(), &delete).await, Some(1));
 }
