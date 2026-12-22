@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
@@ -53,6 +53,7 @@ use crate::connection_panel::{
     PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
+use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
@@ -397,6 +398,8 @@ pub struct MainView {
     startup_probe: Option<PathBuf>,
     /// 고정한 테마. 있으면 OS의 밝게·어둡게가 바뀌어도 따르지 않는다.
     fixed_theme: Option<ThemeMode>,
+    /// 실행의 시작과 끝을 로그에 남기려고 세는 쪽(#115).
+    run_log: RunLog,
     /// 실행 기록 상태 기계(#64). 연결마다 지금 실행의 문장별 결과를 모은다.
     history: HistoryRecorder,
     /// 실행 기록을 설정 폴더에 덧붙이는 쪽. 설정 폴더가 없거나 `dadb-io` 스레드를 띄우지 못했으면 없다.
@@ -505,6 +508,7 @@ impl MainView {
             probe_query,
             startup_probe: probes.startup,
             fixed_theme: probes.theme,
+            run_log: RunLog::default(),
             history: HistoryRecorder::default(),
             history_writer,
             history_view: None,
@@ -2350,7 +2354,17 @@ impl MainView {
             opener: Arc::clone(&self.tunnels),
             config,
         });
+        diagnostics::record(Event::Connecting {
+            connection: generation,
+            driver: request.driver.id(),
+            via: if tunnel.is_some() {
+                Via::SshTunnel
+            } else {
+                Via::Direct
+            },
+        });
         let connecting = cx.spawn_in(window, async move |this, cx| {
+            let started = Instant::now();
             let result = session::open(
                 Arc::clone(&request.driver),
                 request.config.clone(),
@@ -2358,6 +2372,7 @@ impl MainView {
                 SessionOptions::default(),
             )
             .await;
+            diagnostics::record(connect_event(generation, &result, started.elapsed()));
             this.update_in(cx, |view, window, cx| {
                 view.on_connected(generation, result, request, window, cx);
             })
@@ -2559,6 +2574,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let connection = self.live(key).map_or(0, |live| live.generation);
+        if let Some(event) = self.run_log.on_event(connection, &event) {
+            diagnostics::record(event);
+        }
         let entries = self.history.on_event(key, &event, now_ms());
         self.record_history(entries);
         // 취소 요청의 보고는 실행이 끝난 뒤에도 온다. 그 실행을 시작한 결과 패널이 다른 실행을 하지 않았으면 알림
@@ -3301,6 +3320,11 @@ impl MainView {
         let Some(live) = self.live_mut(key) else {
             return;
         };
+        if live.is_open() {
+            diagnostics::record(Event::Disconnected {
+                connection: live.generation,
+            });
+        }
         live.connecting = None;
         live.events = None;
         live.session = None;
@@ -4078,6 +4102,25 @@ fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path:
     });
 }
 
+/// 연결 시도의 결과를 로그에 남길 사건(#115).
+fn connect_event(
+    connection: u64,
+    result: &Result<Opened, ConnectError>,
+    elapsed: Duration,
+) -> Event {
+    match result {
+        Ok(_) => Event::Connected {
+            connection,
+            elapsed,
+        },
+        Err(error) => Event::ConnectFailed {
+            connection,
+            elapsed,
+            error: ErrorKind::of_connect(error),
+        },
+    }
+}
+
 /// 창 오른쪽 위에 글 한 줄의 알림을 띄운다. `id`는 테스트가 글을 찾는 이름이다.
 fn push_note(
     kind: NotificationType,
@@ -4183,6 +4226,7 @@ mod tests {
     mod import;
     mod jump;
     mod layout;
+    mod log_events;
     mod multi;
     mod new_file;
     mod object_panel;

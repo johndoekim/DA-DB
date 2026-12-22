@@ -8,11 +8,13 @@
 //! 남긴다. 셀 그리기, 스크롤, 결과 받기처럼 자주 도는 길에서는 부르지 않는다.
 
 mod crash;
+mod error_kind;
 mod event;
 mod library_log;
 mod log_file;
 mod os_version;
 mod redact;
+mod run_log;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,9 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 pub use crash::take_new_records;
-pub use event::Event;
+pub use error_kind::ErrorKind;
+pub use event::{Event, SavedFile, Via};
+pub use run_log::RunLog;
 
 use log_file::LogFile;
 
@@ -161,8 +165,39 @@ fn log_dir(config_dir: &Path) -> PathBuf {
 
 /// 사건을 남긴다. 기다리지 않는다. [`install`] 전이면(테스트 등) 아무 일도 하지 않는다.
 pub fn record(event: Event) {
+    #[cfg(test)]
+    capture::push(event);
     if let Some(recorder) = RECORDER.get() {
         recorder.record(SystemTime::now(), event);
+    }
+}
+
+/// `file`을 저장하지 못했다. 에러에서 종류와 OS의 에러 번호만 남긴다.
+pub fn record_save_failure(file: SavedFile, error: &(dyn std::error::Error + 'static)) {
+    record(Event::SaveFailed {
+        file,
+        error: ErrorKind::of_file("write", error),
+    });
+}
+
+/// 화면 테스트가 남긴 사건을 보는 곳. 스레드마다 따로라 다른 테스트의 사건이 섞이지 않는다.
+#[cfg(test)]
+pub mod capture {
+    use std::cell::RefCell;
+
+    use super::Event;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn push(event: Event) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+
+    /// 지금까지 남긴 사건을 꺼낸다.
+    pub fn take() -> Vec<Event> {
+        EVENTS.take()
     }
 }
 

@@ -18,6 +18,7 @@ use dadb_config::{
 };
 use gpui_kit::{App, Global, Task};
 
+use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 
 /// 설정 파일의 상태.
@@ -160,7 +161,10 @@ pub fn save_settings(
         Some(problem) => Saved::Kept(problem),
         None => match write_settings(&dir, &settings) {
             Ok(()) => Saved::Written,
-            Err(err) => Saved::Failed(err.to_string()),
+            Err(err) => {
+                diagnostics::record_save_failure(SavedFile::Settings, &err);
+                Saved::Failed(err.to_string())
+            }
         },
     });
     cx.spawn(async move |cx| {

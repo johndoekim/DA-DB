@@ -13,6 +13,7 @@ use std::sync::Arc;
 use dadb_config::{LoadedLayout, SettingsProblem, UiLayout, read_layout, write_layout};
 use gpui_kit::{App, AppContext as _, Pixels, Task, px};
 
+use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 
 /// 화면 배치 파일을 쓸 곳. 설정 폴더와 `dadb-io` 스레드다.
@@ -89,7 +90,10 @@ pub fn save_layout(
         Some(problem) => LayoutSaved::Kept(problem),
         None => match write_layout(&dir, &layout) {
             Ok(()) => LayoutSaved::Written,
-            Err(err) => LayoutSaved::Failed(err.to_string()),
+            Err(err) => {
+                diagnostics::record_save_failure(SavedFile::Layout, &err);
+                LayoutSaved::Failed(err.to_string())
+            }
         },
     });
     cx.background_spawn(async move {

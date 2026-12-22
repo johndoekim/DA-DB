@@ -18,6 +18,7 @@ use dadb_config::{
     write_history_settings,
 };
 
+use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 
 /// 기록을 덧붙이는 쪽. `MainView`가 하나 든다.
@@ -108,8 +109,8 @@ fn write(state: &mut WriterState, config_dir: &Path, entries: &[HistoryEntry]) {
     let enabled = *state
         .enabled
         .get_or_insert_with(|| read_history_settings(config_dir).settings.enabled);
-    if enabled {
-        let _ = state.log.append(entries);
+    if enabled && let Err(err) = state.log.append(entries) {
+        diagnostics::record_save_failure(SavedFile::History, &err);
     }
 }
 

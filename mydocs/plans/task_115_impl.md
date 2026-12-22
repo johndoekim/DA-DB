@@ -51,12 +51,12 @@
 
 ## 3단계: 사건 넣기
 
-**파일**: `main.rs`, `main_view.rs`, `settings.rs`, `panel_layout.rs`, `sql_workspace.rs`, `connection_store.rs`, `history_writer.rs`
+**파일**: `diagnostics/error_kind.rs`, `diagnostics/run_log.rs`, `diagnostics/event.rs`, `main_view.rs`, `settings.rs`, `panel_layout.rs`, `sql_workspace.rs`, `connection_store.rs`, `history_writer.rs`
 
-- [ ] **1. 에러에서 종류와 코드 꺼내기**: `ErrorKind::of_connect(&ConnectError)`, `of_query(&QueryError)`, `of_io(&io::Error)`. 테스트: 비밀값과 서버 글을 넣은 에러를 모두 만들어 한 줄 글에 없는지 본다
-- [ ] **2. 사건 자리**: 앱의 시작과 끝, 연결의 시작·성공·실패·끊김, 실행의 시작·끝·실패(문장 수, 행 수, 걸린 시간), 파일 저장 실패
-- [ ] **3. 끝까지 보는 테스트**: 가짜 드라이버로 연결하고 실행하고 실패시킨 뒤, 로그 파일에 비밀번호, 호스트, SQL, 결과 값, 서버 글이 없다
-- [ ] **4. 확인, 단계 보고서, 커밋**: `Task #115: 3단계 - 사건 넣기`
+- [x] **1. 에러에서 종류와 코드 꺼내기**: `ErrorKind::of_connect(&ConnectError)`, `of_query(&QueryError)`, `of_file(이름, &dyn Error)`. 테스트: 비밀값과 서버 글을 넣은 에러를 모두 만들어 한 줄 글에 없는지 본다
+- [x] **2. 사건 자리**: 앱의 시작과 끝, 연결의 시작·성공·실패·끊김, 실행의 시작·끝·실패(문장 수, 행 수, 걸린 시간), 파일 저장 실패
+- [x] **3. 끝까지 보는 테스트**: 가짜 드라이버로 연결하고 실행하고 실패시킨 뒤, 남은 줄 전체가 정해 둔 글과 같다(비밀번호, 호스트, SQL, 결과 값, 서버 글이 없다)
+- [x] **4. 확인, 단계 보고서, 커밋**: `Task #115: 3단계 - 사건 넣기`
 
 ## 4단계: 확인, 측정, 문서
 
