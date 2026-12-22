@@ -23,6 +23,7 @@
 //! | 첫 단어가 `insert`·`update`·`delete`·`drop`·`truncate`·`alter`·`create`·`set` | 열 없는 결과, 영향받은 행 1. `FakeState.write_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다(#71). 읽기 전용 연결이면 서버 에러 25006 |
 //! | `fake returned` | 새 행을 다시 읽는 `SELECT`(#104) 흉내. 쓰기 문장처럼 `FakeState.write_results`에서 꺼낸다. 비었으면 영향받은 행 1의 열 없는 결과다 |
 //! | `select … from public.fake_items where …` | MySQL 방언이 새 행을 다시 읽는 `SELECT`(#104). `fake returned`와 같다 |
+//! | 위와 같고 저장하기 전에 지금 값을 읽는 `SELECT`(#121, [`reads_current_item`]) | `id`가 그 값인 행의 읽은 열. 값은 `fake rows`와 같고 `FakeState.changed_items`·`gone_items`로 바꾸거나 없앤다. `FakeState.check_results`에 든 것이 있으면 앞에서부터 꺼내 그대로 낸다 |
 //! | 첫 단어가 `begin`·`start` | 열 없는 결과. 트랜잭션 안이 된다(읽기 전용이어도) |
 //! | 첫 단어가 `commit`·`rollback`·`end` | 열 없는 결과. 트랜잭션 밖이 된다. 실패 상태의 `commit`·`end`는 롤백으로 끝났다고 알린다. `FakeState.fail_commit`을 켜면 커밋은 서버 에러(23503)이고 트랜잭션은 롤백된다(PostgreSQL 지연 제약) |
 //! | `savepoint …`·`release …` | 열 없는 결과. 상태는 그대로다. 트랜잭션 밖이면 서버 에러 25P01, 실패한 트랜잭션이면 25P02 |
@@ -60,7 +61,7 @@
 //! 연결의 취소가 에디터의 `fake sleep`을 깨우지 않는다. `hold_cancels`를 켜면 취소 요청은 센 뒤
 //! [`FakeState::release_cancels`]를 받을 때까지 서버에 닿지 않는다.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -357,6 +358,12 @@ pub struct FakeState {
     catalog_release: Notify,
     /// 쓰기 문장마다 앞에서부터 꺼내 쓸 결과(#71). 비면 영향받은 행 1이다.
     pub write_results: Mutex<VecDeque<FakeWrite>>,
+    /// 지금 값을 읽는 문장마다(#121) 앞에서부터 꺼내 쓸 결과. 비면 `changed_items`와 `gone_items`로 만든다.
+    pub check_results: Mutex<VecDeque<FakeWrite>>,
+    /// 다른 세션이 바꾼 `fake_items`의 칸(#121): (`id`, 열) → 지금 값.
+    pub changed_items: Mutex<BTreeMap<(i64, String), Value>>,
+    /// 다른 세션이 지운 `fake_items`의 `id`(#121).
+    pub gone_items: Mutex<BTreeSet<i64>>,
     /// 켜면 트랜잭션 안의 커밋이 서버 에러(23503)로 실패하고 트랜잭션은 롤백된다(PostgreSQL 지연 제약, #71).
     pub fail_commit: AtomicBool,
     /// 켜면 커밋 문장이 성공해도 트랜잭션이 남는다(SQL Server에서 겹쳐 연 트랜잭션).
@@ -1004,6 +1011,11 @@ impl FakeConnection {
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .pop_front();
+        self.give(next).await
+    }
+
+    /// 테스트가 정한 결과를 낸다. 없으면 영향받은 행 1이다.
+    async fn give(&self, next: Option<FakeWrite>) -> Result<Execution<'static>, QueryError> {
         match next {
             None => Ok(Execution::Command {
                 rows_affected: Some(1),
@@ -1033,6 +1045,45 @@ impl FakeConnection {
                 conn: Some(Arc::clone(&self.conn)),
             }))),
         }
+    }
+
+    /// 앞 `select `를 뗀 글이 `fake_items` 한 행의 지금 값을 읽으면(#121) 그 값.
+    async fn current_item(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        if !reads_current_item(sql, self.state.sql_dialect()) {
+            return None;
+        }
+        let (list, rest) = sql.split_once(" FROM ")?;
+        let id: i64 = rest
+            .split_once("WHERE id = ")?
+            .1
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        let lock = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
+        let next = self.state.check_results.lock().expect(lock).pop_front();
+        if next.is_some() {
+            return Some(self.give(next).await);
+        }
+        let row = usize::try_from(id - 1).ok()?;
+        let gone = self.state.gone_items.lock().expect(lock).contains(&id);
+        let rows = if gone {
+            Vec::new()
+        } else {
+            let (columns, received) = (fake_columns(), fake_chunk(row, 1));
+            let changed = self.state.changed_items.lock().expect(lock);
+            let values = list
+                .split(", ")
+                .map(|name| {
+                    changed.get(&(id, name.to_owned())).cloned().or_else(|| {
+                        let col = columns.iter().position(|column| *column.name == *name)?;
+                        received.row(0)?.get(col).cloned()
+                    })
+                })
+                .collect::<Option<Vec<Value>>>()?;
+            vec![values]
+        };
+        Some(self.give(Some(FakeWrite::Returned(rows))).await)
     }
 
     /// `rows`(`N`이나 `N lazy`)행의 결과.
@@ -1126,6 +1177,9 @@ impl FakeConnection {
             stream.later = later;
             return Ok(Execution::Rows(Box::new(stream)));
         }
+        if let Some(current) = self.current_item(sql).await {
+            return current;
+        }
         match sql {
             "fake sleep" => {
                 self.conn.wake.notified().await;
@@ -1167,7 +1221,7 @@ struct FakeCancel {
 }
 
 impl FakeState {
-    fn sql_dialect(&self) -> SqlDialect {
+    pub fn sql_dialect(&self) -> SqlDialect {
         self.dialect.get().copied().unwrap_or(SqlDialect::Postgres)
     }
 
@@ -1304,6 +1358,16 @@ impl FakeConnection {
 fn rereads_fake_items(sql: &str) -> bool {
     sql.to_ascii_lowercase()
         .contains(" from public.fake_items where ")
+}
+
+/// 글이 저장하기 전에 지금 값을 읽는 `SELECT`(#121)인지. 새 행을 다시 읽는 `SELECT`와는 잠그는 말로 가른다. `PostgreSQL`
+/// 방언은 새 행을 `RETURNING`으로 읽어 이런 `SELECT`가 견줄 때뿐이다.
+pub fn reads_current_item(sql: &str, dialect: SqlDialect) -> bool {
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::Sqlite => rereads_fake_items(sql),
+        SqlDialect::MySql => rereads_fake_items(sql) && sql.ends_with(" FOR UPDATE"),
+        SqlDialect::SqlServer => sql.contains(" FROM public.fake_items WITH (REPEATABLEREAD) "),
+    }
 }
 
 /// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).

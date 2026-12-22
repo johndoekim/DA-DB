@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
     ConnectionConfig, ConnectionPurpose, Driver, EditTransaction, Execution, QueryError,
-    ResultChunk, ResultStream, SqlDialect, SshFailure, TransactionStatus, TransactionWatch,
-    Transport, Tunnel, Value,
+    ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure, TransactionStatus,
+    TransactionWatch, Transport, Tunnel, Value,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{
 
 use crate::cancel_gate::{Begin, CancelGate, CancelReport, SLOW_CANCEL};
 use crate::catalog_session::{self, CatalogEvent, CatalogSession};
-use crate::cell_edit::{SaveCheck, SaveSql};
+use crate::cell_edit::{RowCheck, RowConflict, SaveCheck, SaveSql};
 use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::run_guard::{CloseHow, close_rule};
 use crate::runtime::{self, DbTask};
@@ -174,10 +174,12 @@ impl SaveError {
         let lost = |error: &QueryError| matches!(error, QueryError::ConnectionLost(_));
         let failure = match &self.failure {
             SaveFailure::Wrap(error)
+            | SaveFailure::Check(error)
             | SaveFailure::Statement { error, .. }
             | SaveFailure::Commit(error) => lost(error),
             SaveFailure::TransactionFailed
             | SaveFailure::Cancelled
+            | SaveFailure::Conflict(_)
             | SaveFailure::RowsAffected { .. }
             | SaveFailure::NotReturned { .. }
             | SaveFailure::CommitRolledBack => false,
@@ -195,6 +197,10 @@ pub enum SaveFailure {
     Cancelled,
     /// 트랜잭션이나 저장점을 열지 못했다.
     Wrap(QueryError),
+    /// 지금 값을 읽지 못했다(#121).
+    Check(QueryError),
+    /// 받은 뒤 다른 곳에서 바뀐 행이 있다(#121). 바꾸는 문장은 하나도 보내지 않았다.
+    Conflict(Arc<[RowConflict]>),
     /// 문장이 실패했다.
     Statement { index: usize, error: QueryError },
     /// 문장의 영향받은 행이 1이 아니다(행이 바뀌었거나 지워졌다).
@@ -287,8 +293,19 @@ enum Command {
     },
     Save {
         run: RunId,
-        statements: Arc<[SaveSql]>,
+        job: Box<SaveJob>,
     },
+}
+
+/// 셀 편집 저장 하나에 보낼 것(#71).
+#[derive(Debug)]
+pub struct SaveJob {
+    /// 바꾸기 전에 지금 값을 읽어 견줄 행(#121).
+    pub checks: Vec<RowCheck>,
+    /// 받은 행. 견줄 값이 여기에 있다. 묶음을 화면과 나눠 가져 값을 베끼지 않는다.
+    pub rows: ResultRows,
+    /// 바꾸는 문장.
+    pub statements: Vec<SaveSql>,
 }
 
 /// 커밋 방식을 바꾸지 못한 까닭(#63).
@@ -757,10 +774,10 @@ impl SessionHandle {
 
     /// 셀 편집 문장들을 트랜잭션 안에서 저장한다(#71). 앞 명령이 끝난 뒤 하고, 열린 결과가 있으면 닫기 규칙대로 닫은 뒤
     /// 한다. 문장마다 확인 방법([`SaveCheck`])대로 보고, 맞지 않으면 되돌린다. [`SessionEvent::Saved`]로 알린다.
-    pub fn save(&self, run: RunId, statements: impl Into<Arc<[SaveSql]>>) {
+    pub fn save(&self, run: RunId, job: SaveJob) {
         self.send(Command::Save {
             run,
-            statements: statements.into(),
+            job: Box::new(job),
         });
     }
 
@@ -918,8 +935,8 @@ async fn serve_session(
                 exchange.send(SessionEvent::Finished { run, kind, result });
                 continue;
             }
-            Command::Save { run, statements } => {
-                let result = save(&mut *connection, run, &statements, &exchange).await;
+            Command::Save { run, job } => {
+                let result = save(&mut *connection, run, &job, &exchange).await;
                 exchange.send(SessionEvent::Saved { run, result });
                 continue;
             }
@@ -1125,7 +1142,39 @@ async fn read_all(mut stream: Box<dyn ResultStream + '_>) -> Result<Sent, QueryE
     Ok(Sent::Rows { count, first })
 }
 
+/// 바꾸거나 지울 행의 지금 값을 읽어 받은 값과 견주고, 다른 행을 모두 모은다(#121). 하나를 찾고 멈추면 사용자가 저장을
+/// 되풀이하며 하나씩 알게 된다.
+async fn find_conflicts(
+    connection: &mut dyn Connection,
+    run: RunId,
+    job: &SaveJob,
+    exchange: &Exchange<'_>,
+) -> Result<Vec<RowConflict>, SaveFailure> {
+    let mut conflicts = Vec::new();
+    for check in &job.checks {
+        let sent = send_save_sql(connection, (run, &check.sql), SaveStep::Forward, exchange).await;
+        let current = match sent {
+            Ok(Ok(Sent::Rows { first, .. })) => first,
+            Ok(Ok(Sent::Command { .. })) => {
+                return Err(SaveFailure::Check(QueryError::Unexpected(
+                    "지금 값을 읽는 문장에 결과가 없다".into(),
+                )));
+            }
+            Ok(Err(QueryError::Cancelled)) | Err(NotSent::Cancelled) => {
+                return Err(SaveFailure::Cancelled);
+            }
+            Ok(Err(error)) => return Err(SaveFailure::Check(error)),
+            Err(NotSent::Closed) => return Err(SaveFailure::Check(session_closed())),
+        };
+        let received = job.rows.row(check.row).unwrap_or_default();
+        conflicts.extend(check.conflict(received, current));
+    }
+    Ok(conflicts)
+}
+
 /// 셀 편집 문장들을 저장한다(#71, 수행계획서 3.5).
+///
+/// 바꾸기 전에 지금 값을 받은 값과 견준다(#121). 다른 행이 있으면 바꾸는 문장을 보내지 않고 되돌린다.
 ///
 /// 트랜잭션 밖이면 `BEGIN`으로 열고(자동 커밋이면 끝에 `COMMIT`), 트랜잭션 안이면 저장점 안에서 한다. 문장마다 영향받은
 /// 행이 1이어야 한다. 실패하거나 취소되면 되돌린다([`undo_save`]). 감싸기와 저장 문장은 사용자의 취소를 받고, 커밋 앞에서
@@ -1133,7 +1182,7 @@ async fn read_all(mut stream: Box<dyn ResultStream + '_>) -> Result<Sent, QueryE
 async fn save(
     connection: &mut dyn Connection,
     run: RunId,
-    statements: &[SaveSql],
+    job: &SaveJob,
     exchange: &Exchange<'_>,
 ) -> Result<Saved, Box<SaveError>> {
     let nothing = |failure| {
@@ -1170,7 +1219,12 @@ async fn save(
     }
     let mut rows = Vec::new();
     let failure = 'saving: {
-        for (index, statement) in statements.iter().enumerate() {
+        match find_conflicts(connection, run, job, exchange).await {
+            Ok(conflicts) if conflicts.is_empty() => {}
+            Ok(conflicts) => break 'saving SaveFailure::Conflict(conflicts.into()),
+            Err(failure) => break 'saving failure,
+        }
+        for (index, statement) in job.statements.iter().enumerate() {
             let sent = match send_save_sql(
                 connection,
                 (run, &statement.sql),

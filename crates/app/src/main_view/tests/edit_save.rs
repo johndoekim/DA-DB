@@ -23,7 +23,7 @@ use super::{
     wait_gone, wait_notice, wait_shown, window_closed,
 };
 use crate::confirm_dialog::SAVE_SQL_LABEL;
-use crate::fake_driver::{FakeCatalog, FakeState, FakeWrite};
+use crate::fake_driver::{FakeCatalog, FakeState, FakeWrite, reads_current_item};
 use crate::main_view::MainView;
 use crate::query_state::{
     EDIT_KEY_CLASH_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT, QueryState,
@@ -36,7 +36,7 @@ const UPDATE_FIRST: &str = "UPDATE public.fake_items SET name_en = 'renamed' WHE
 const DELETE_THIRD: &str = "DELETE FROM public.fake_items WHERE id = 3";
 
 /// 변경 줄의 [저장]을 눌러 확인 창을 띄운다.
-fn open_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+pub(super) fn open_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     click(cx, handle, "edit-save");
     wait_shown(cx, handle, "save-run");
 }
@@ -47,7 +47,11 @@ fn saving(cx: &mut TestAppContext, view: &Entity<MainView>) -> bool {
 }
 
 /// 확인 창의 [저장]을 누르고 저장의 답이 올 때까지 돌린다.
-fn confirm_save(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>) {
+pub(super) fn confirm_save(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+) {
     click(cx, handle, "save-run");
     wait_gone(cx, handle, "save-run");
     settle(cx, |cx| !saving(cx, view));
@@ -64,9 +68,13 @@ fn shown_sql(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String>
     .unwrap()
 }
 
-/// `before`번째 뒤에 실행한 문장들.
-fn executed_since(state: &FakeState, before: usize) -> Vec<String> {
-    executed(state)[before..].to_vec()
+/// `before`번째 뒤에 실행한 문장들. 저장하기 전에 지금 값을 읽는 `SELECT`(#121)는 뺀다(`edit_conflict`가 본다).
+pub(super) fn executed_since(state: &FakeState, before: usize) -> Vec<String> {
+    executed(state)
+        .split_off(before)
+        .into_iter()
+        .filter(|sql| !(sql.starts_with("SELECT ") && reads_current_item(sql, state.sql_dialect())))
+        .collect()
 }
 
 /// 연결 이름 `로컬 PG`(가짜 카탈로그에 `fake_items`)의 저장 문구.

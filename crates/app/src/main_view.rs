@@ -38,12 +38,13 @@ use gpui_kit::{
 
 use crate::cancel_probe::CancelProbe;
 use crate::catalog_model::CatalogModel;
-use crate::cell_edit::{SaveSql as EditSaveSql, save_script};
+use crate::cell_edit::{Mine, SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
     OverwriteChoices, RunningAction, SavePreview, open_losing_work_confirm,
     open_losing_works_confirm, open_overwrite_confirm, open_risk_confirm, open_save_confirm,
     open_unsaved_confirm,
 };
+use crate::conflict_dialog::{ConflictChoices, open_conflict_dialog};
 use crate::connection_dialog::{
     ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, Secrets,
     open_connection_dialog, open_delete_confirm, open_secret_prompt,
@@ -2597,7 +2598,7 @@ impl MainView {
             }
             return;
         }
-        if self.answer_command(key, &event, cx) {
+        if self.answer_command(key, &event, window, cx) {
             return;
         }
         if let (
@@ -2884,10 +2885,11 @@ impl MainView {
         &mut self,
         key: LiveKey,
         event: &SessionEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if let SessionEvent::Saved { run, result } = event {
-            self.answer_save(key, *run, result, cx);
+            self.answer_save(key, *run, result, window, cx);
             return true;
         }
         // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
@@ -2936,12 +2938,14 @@ impl MainView {
     }
 
     /// 셀 편집 저장의 답이 왔다(#71). 기다리던 저장이면 그 탭의 결과 패널에 넘긴다. 기다리는 동안 그 탭이 다른 연결로
-    /// 옮겼으면 넘기지 않는다(옮길 때 편집을 버렸다). 연결이 끊겼으면 세션을 버린다.
+    /// 옮겼으면 넘기지 않는다(옮길 때 편집을 버렸다). 연결이 끊겼으면 세션을 버린다. 다른 곳에서 바뀐 값이 있어 되돌렸으면
+    /// 어떻게 할지 묻는다(#121).
     fn answer_save(
         &mut self,
         key: LiveKey,
         run: RunId,
         result: &Result<session::Saved, Box<session::SaveError>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let saving = self
@@ -2958,6 +2962,15 @@ impl MainView {
             && let Some(results) = self.results_of(saving.tab, cx)
         {
             results.update(cx, |results, cx| results.save_finished(run, result, cx));
+            // 이번 저장만 되돌렸을 때 묻는다. 되돌리지 못했거나 앞서 한 일까지 되돌려졌으면 그 알림부터 봐야 한다.
+            if let Err(error) = result
+                && matches!(
+                    error.undo,
+                    session::Undo::RolledBack | session::Undo::ToSavepoint
+                )
+            {
+                self.ask_conflict(saving.tab, key, run, window, cx);
+            }
         }
         self.sync_transaction(key, cx);
         let lost = result
@@ -2989,7 +3002,7 @@ impl MainView {
         let Some(generation) = self.live(key).map(|live| live.generation) else {
             return;
         };
-        let shown = Rc::new(plan.statements);
+        let shown = Rc::new(plan.job.statements);
         let view = cx.entity().downgrade();
         open_save_confirm(
             window,
@@ -3003,6 +3016,85 @@ impl MainView {
                 .ok();
             }),
         );
+    }
+
+    /// `run`번 저장이 다른 곳에서 바뀐 값 때문에 멈췄으면(#121) 어떻게 할지 묻는다. 다른 창이 떠 있거나 다른 탭을 보고
+    /// 있으면 묻지 않는다. 변경은 남아 있어 다시 저장하면 다시 견준다.
+    fn ask_conflict(
+        &mut self,
+        tab: TabKey,
+        key: LiveKey,
+        run: RunId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing
+            || window.has_active_dialog(cx)
+            || self.workspace.read(cx).active_key() != tab
+        {
+            return;
+        }
+        let Some(conflict) = self
+            .results_of(tab, cx)
+            .and_then(|results| results.read(cx).conflict_view(run, cx))
+        else {
+            return;
+        };
+        let Some(live) = self.live(key) else {
+            return;
+        };
+        let (name, tag, generation) = (live.label.name.clone(), live.label.tag, live.generation);
+        let choice = |mine: Mine| -> OnConfirm {
+            let view = cx.entity().downgrade();
+            Rc::new(move |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.settle_conflict(tab, (key, generation), run, mine, cx);
+                })
+                .ok();
+            })
+        };
+        let choices = ConflictChoices {
+            take: choice(Mine::Drop),
+            overwrite: choice(Mine::Keep),
+        };
+        open_conflict_dialog(window, cx, (&name, tag), conflict, choices);
+    }
+
+    /// 묻는 창에서 골랐다(#121). 결과를 지금 값에 맞추고, 덮어쓰기면 남은 변경을 바로 저장한다. 그사이 또 바뀌었으면 저장이
+    /// 다시 묻는다.
+    fn settle_conflict(
+        &mut self,
+        tab: TabKey,
+        connection: (LiveKey, u64),
+        run: RunId,
+        mine: Mine,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self.results_on_connection(tab, connection, cx) else {
+            return;
+        };
+        let settled = results.update(cx, |results, cx| results.settle_conflict(run, mine, cx));
+        if !settled || mine == Mine::Drop || results.read(cx).edit_count(cx) == 0 {
+            return;
+        }
+        match self.save_check(tab, cx) {
+            Ok((key, plan)) => self.send_plan(tab, key, plan, &results, cx),
+            Err(text) => results.update(cx, |results, cx| results.set_notice(text, cx)),
+        }
+    }
+
+    /// `tab`의 결과 패널. 창이 떠 있는 사이 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면 `None`.
+    fn results_on_connection(
+        &self,
+        tab: TabKey,
+        (key, generation): (LiveKey, u64),
+        cx: &App,
+    ) -> Option<Entity<ResultPanel>> {
+        let same = self.workspace.read(cx).connection_of(tab) == Some(key)
+            && self
+                .live(key)
+                .is_some_and(|live| live.generation == generation);
+        self.results_of(tab, cx).filter(|_| same)
     }
 
     /// 저장할 수 있는지 본다(#71). 되면 연결과 저장할 문장, 아니면 알림 줄에 보일 까닭.
@@ -3050,39 +3142,45 @@ impl MainView {
             connection: live.label.name.clone(),
             tag: live.label.tag,
             count: plan.count,
-            sql: save_script(&plan.statements),
+            sql: save_script(&plan.job.statements),
+            compares: !plan.job.checks.is_empty(),
+            unseen: plan.unseen,
             closes_open,
             stays_open,
         })
     }
 
-    /// 확인 창에서 [저장]을 눌렀다(#71). 그사이 상태를 다시 보고, 저장할 문장이 창에 보인 것과 같을 때만 보낸다. 그
-    /// 연결의 열린 결과는 먼저 닫기 규칙으로 닫는다.
+    /// 확인 창에서 [저장]을 눌렀다(#71). 그사이 상태를 다시 보고, 저장할 문장이 창에 보인 것과 같을 때만 보낸다.
     fn send_save(
         &mut self,
         tab: TabKey,
-        (key, generation): (LiveKey, u64),
+        connection: (LiveKey, u64),
         shown: &[EditSaveSql],
         cx: &mut Context<Self>,
     ) {
-        let same = self.workspace.read(cx).connection_of(tab) == Some(key)
-            && self
-                .live(key)
-                .is_some_and(|live| live.generation == generation);
-        let Some(results) = self.results_of(tab, cx).filter(|_| same) else {
+        let Some(results) = self.results_on_connection(tab, connection, cx) else {
             return;
         };
-        let plan = match self.save_check(tab, cx) {
-            Ok((_, plan)) if plan.statements == shown => plan,
+        match self.save_check(tab, cx) {
+            Ok((key, plan)) if plan.job.statements == shown => {
+                self.send_plan(tab, key, plan, &results, cx);
+            }
             Ok(_) => {
                 results.update(cx, |results, cx| results.set_notice(EDIT_CHANGED_TEXT, cx));
-                return;
             }
-            Err(text) => {
-                results.update(cx, |results, cx| results.set_notice(text, cx));
-                return;
-            }
-        };
+            Err(text) => results.update(cx, |results, cx| results.set_notice(text, cx)),
+        }
+    }
+
+    /// 저장을 세션에 보낸다(#71). 그 연결의 열린 결과는 먼저 닫기 규칙으로 닫는다.
+    fn send_plan(
+        &mut self,
+        tab: TabKey,
+        key: LiveKey,
+        plan: SavePlan,
+        results: &Entity<ResultPanel>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(handle) = self
             .live(key)
             .and_then(|live| live.session.as_ref())
@@ -3095,6 +3193,7 @@ impl MainView {
         self.runs += 1;
         let run = RunId(self.runs);
         let first = plan
+            .job
             .statements
             .first()
             .map_or_else(String::new, |statement| statement.sql.clone());
@@ -3104,13 +3203,13 @@ impl MainView {
         if let Some(info) = self.history_info(key, run) {
             let ended = self
                 .history
-                .start_save(key, info, &plan.statements, now_ms());
+                .start_save(key, info, &plan.job.statements, now_ms());
             self.record_history(ended);
         }
         results.update(cx, |results, cx| {
             results.begin_save(run, handle.clone(), plan.new_rows, cx);
         });
-        handle.save(run, plan.statements);
+        handle.save(run, plan.job);
         cx.notify();
     }
 
@@ -4215,6 +4314,7 @@ mod tests {
     mod crash_note;
     mod duplicate;
     mod edit;
+    mod edit_conflict;
     mod edit_panel;
     mod edit_save;
     mod export;

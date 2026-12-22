@@ -47,12 +47,12 @@
 
 **파일**: `crates/app/src/cell_edit.rs`, `crates/app/src/session.rs`, `crates/app/src/fake_driver.rs`, `crates/app/src/history_recorder.rs`, `crates/app/src/query_state.rs`, `crates/app/src/diagnostics/error_kind.rs`
 
-- [ ] **1. 확인 목록**: `SaveStatements`에 `checks: Vec<RowCheck>`. `RowCheck { row: usize, columns: Vec<usize>, sql: String }`. 고친 행은 고친 칸, 지울 행은 `reread_columns`다. 새 행은 없다
-- [ ] **2. 저장**: `SessionHandle::save(run, SaveJob)`. `SaveJob { checks, rows: ResultRows, statements }`. 감싸는 문장 → 확인 모두 → (모두 같으면) 쓰기 → 닫는 문장
-- [ ] **3. 답**: `SaveFailure::Conflict(Vec<RowConflict>)`. `RowConflict { row: usize, found: Found }`, `Found::{Missing, Changed(Vec<(usize, Value)>)}`(결과 열과 지금 값)
-- [ ] **4. 기록과 로그**: 실행 기록에는 쓰는 문장만 남기고 결과는 실패로 둔다. 로그의 에러 이름은 `conflict`다
-- [ ] **5. 테스트**: 다르면 쓰는 문장이 하나도 나가지 않는다. 여러 행의 다른 칸을 모두 모은다. 읽는 동안 취소하면 되돌린다. 저장점 안에서는 저장점까지만 되돌린다
-- [ ] **6. 단계 보고서, 커밋**: `Task #121: 2단계 - 견준 뒤 저장`
+- [x] **1. 확인 목록**: `SaveStatements`에 `checks: Vec<RowCheck>`. `RowCheck { row: usize, columns: Vec<usize>, sql: String }`. 고친 행은 고친 칸, 지울 행은 `reread_columns`다. 새 행은 없다
+- [x] **2. 저장**: `SessionHandle::save(run, SaveJob)`. `SaveJob { checks, rows: ResultRows, statements }`. 감싸는 문장 → 확인 모두 → (모두 같으면) 쓰기 → 닫는 문장
+- [x] **3. 답**: `SaveFailure::Conflict(Vec<RowConflict>)`. `RowConflict { row: usize, found: FoundRow }`, `FoundRow::{Missing, Changed(Vec<(usize, Value)>)}`(결과 열과 지금 값)
+- [x] **4. 기록과 로그**: 실행 기록에는 쓰는 문장만 남기고 결과는 실패로 둔다. 로그의 에러 이름은 `conflict`다
+- [x] **5. 테스트**: 다르면 쓰는 문장이 하나도 나가지 않는다. 여러 행의 다른 칸을 모두 모은다. 읽는 동안 취소하면 되돌린다. 저장점 안에서는 저장점까지만 되돌린다
+- [x] **6. 단계 보고서**. 커밋은 3단계와 함께 한다(세션의 저장 함수가 바뀌면 화면도 바뀌어야 컴파일된다)
 
 ## 3단계: 화면
 
@@ -60,12 +60,12 @@
 - 추가: `crates/app/src/conflict_dialog.rs`, `crates/app/src/main_view/tests/edit_conflict.rs`
 - 수정: `crates/app/src/result_panel/edit.rs`, `crates/app/src/main_view.rs`, `crates/app/src/confirm_dialog.rs`
 
-- [ ] **1. 묻는 창**: 바뀐 칸마다 한 줄(키, 열, 받은 값, 지금 값, 내 값). 창보다 길면 목록 안에서 굴린다. 단추 `취소`, `서버 값으로`, `덮어쓰기`
-- [ ] **2. 받아들이기**: `ResultPanel::take_current(conflicts, keep: KeepMine)`. 지금 값을 받은 값 자리에 넣는다. `서버 값으로`면 그 칸의 변경과 지울 표시를 뺀다. 찾지 못한 행의 변경은 어느 쪽이든 뺀다
-- [ ] **3. 덮어쓰기**: 이어서 바로 저장한다. 또 다르면 다시 묻는다. 남은 변경이 없으면 보내지 않는다
-- [ ] **4. 앞서 저장한 칸**: 패널이 저장한 칸을 기억하고, 그 칸이 다르다고 나오면 창에 `앞서 저장한 값을 DB가 다르게 적었을 수 있다`를 보인다
-- [ ] **5. 견줄 수 없는 칸**: 저장 확인 창에 `N칸은 그사이 바뀌었는지 볼 수 없다`. 확인 창에는 쓰는 문장만 보이고, 먼저 지금 값을 읽어 견준다는 것을 한 줄로 알린다
-- [ ] **6. 테스트, 단계 보고서, 커밋**: `Task #121: 3단계 - 묻는 창`
+- [x] **1. 묻는 창**: 바뀐 칸마다 한 줄(키, 열, 받은 값, 지금 값, 내 값). 창보다 길면 목록 안에서 굴린다. 단추 `취소`, `지금 값으로`, `덮어쓰기`. 찾지 못한 행뿐이면 `취소`, `변경 버리기`
+- [x] **2. 받아들이기**: `ResultPanel::settle_conflict(run, mine: Mine)`. 지금 값을 받은 값 자리에 넣는다. `Mine::Drop`이면 그 칸의 변경과 지울 표시를 뺀다. 찾지 못한 행의 변경은 어느 쪽이든 뺀다
+- [x] **3. 덮어쓰기**: 이어서 바로 저장한다. 또 다르면 다시 묻는다. 남은 변경이 없으면 보내지 않는다
+- [x] **4. 앞서 저장한 칸**: 패널이 저장한 칸을 기억하고, 그 칸이 다르다고 나오면 창에 `앞서 저장한 값을 DB가 다르게 적었을 수 있다`를 보인다
+- [x] **5. 견줄 수 없는 칸**: 저장 확인 창에 `N칸은 그사이 바뀌었는지 볼 수 없다`. 확인 창에는 쓰는 문장만 보이고, 먼저 지금 값을 읽어 견준다는 것을 한 줄로 알린다
+- [x] **6. 테스트, 단계 보고서, 커밋**: `Task #121: 2·3단계 - 견준 뒤 저장과 묻는 창`
 
 ## 4단계: 확인과 문서
 

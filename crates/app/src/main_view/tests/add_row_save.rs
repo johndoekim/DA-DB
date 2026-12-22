@@ -13,6 +13,7 @@ use super::edit::{
     ID, ITEMS, NAME_EN, connect_items, dispatch, edit, edit_count, items, select_cell, selection,
     type_in_editor,
 };
+use super::edit_save::executed_since;
 use super::{
     ConnectionStatus, Fixture, click, connect_with, executed, live_cell, open_main_view, press,
     query_state, row_count, run_sql, set_catalog, settle, shown, wait_gone, wait_notice,
@@ -201,7 +202,7 @@ fn update_delete_then_insert_same_key(cx: &mut TestAppContext) {
     open_save(cx, handle);
     confirm_save(cx, handle, &view);
 
-    let sent = &executed(&state)[before..];
+    let sent = executed_since(&state, before);
     assert_eq!(
         sent[..3],
         [
