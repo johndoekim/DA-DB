@@ -6,7 +6,8 @@
 //!
 //! 파일 쓰기([`save_settings`])는 같은 스레드에서 쓰기 바로 전에 파일을 다시 읽어, 이 빌드가 쓰면 안 되는
 //! 파일(더 높은 버전, 모르는 칸, 깨진 파일)이면 쓰지 않는다. 앱이 뜰 때 읽은 결과가 오기 전에 저장해도 그 규칙을
-//! 지킨다.
+//! 지킨다. 한 번 그런 파일이었으면 그 실행에서는 파일이 고쳐져도 쓰지 않는다(#118, `layout.toml`과 같은 규칙).
+//! 화면의 설정은 그 파일을 읽지 못해 쓴 기본값에서 나온 것이라, 고쳐진 파일의 값을 덮기 때문이다.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -134,13 +135,17 @@ pub enum Saved {
 }
 
 /// 설정을 전역에 바로 넣고(열린 모든 에디터에 쓰인다), 파일은 `dadb-io`에서 쓴다. 쓰기 바로 전에 파일을 다시 읽어
-/// 쓰면 안 되는 파일이면 두고, 그 상태를 전역에 넣는다. 돌려준 작업을 떼어 둬도(`detach`) 전역 상태는 넣는다.
+/// 쓰면 안 되는 파일이면 두고, 그 상태를 전역에 넣는다. 이번 실행에서 이미 그런 파일이었으면 보지 않고 둔다.
+/// 돌려준 작업을 떼어 둬도(`detach`) 전역 상태는 넣는다.
 pub fn save_settings(
     store: Option<&SettingsStore>,
     settings: Settings,
     cx: &mut App,
 ) -> Task<Saved> {
     AppSettings::set(settings, cx);
+    if let SettingsFile::Kept(problem) = AppSettings::get(cx).file {
+        return Task::ready(Saved::Kept(problem));
+    }
     let Some(store) = store else {
         return Task::ready(Saved::Unavailable);
     };
