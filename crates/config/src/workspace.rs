@@ -1,10 +1,12 @@
 //! 에디터 작업 공간 파일(`editor/workspace.toml`과 탭마다 `tab-{id}.sql`).
 //!
 //! 앱을 다시 열면 에디터 탭들을 되살리려고 둔다. 목록 파일에는 탭 순서대로 탭마다 연결된 SQL 파일, 그
-//! 파일과 내용이 다른지, 커서, 이름 번호를 적고 고른 탭을 적는다. 내용은 탭마다 따로 둔다.
+//! 파일과 내용이 다른지, 그 파일의 수정 시각과 크기, 커서, 이름 번호를 적고 고른 탭을 적는다. 내용은 탭마다 따로
+//! 둔다.
 //!
 //! 호환 규칙은 연결 목록 파일과 같다. 칸을 더할 때마다 [`WORKSPACE_VERSION`]을 올리고, 더 높은 버전이나
-//! 모르는 칸이 있는 파일은 읽지 않는다. 형식 1(탭 하나, 고른 탭과 이름 번호 없음)은 읽는다.
+//! 모르는 칸이 있는 파일은 읽지 않는다. 형식 1(탭 하나, 고른 탭과 이름 번호 없음)과 형식 2(파일의 수정 시각과
+//! 크기 없음)는 읽는다.
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
@@ -19,7 +21,7 @@ pub const WORKSPACE_DIR: &str = "editor";
 /// 작업 공간 목록 파일 이름.
 pub const WORKSPACE_FILE: &str = "workspace.toml";
 /// 이 빌드가 쓰는 작업 공간 형식 버전.
-pub const WORKSPACE_VERSION: u32 = 2;
+pub const WORKSPACE_VERSION: u32 = 3;
 /// 작업 공간을 한 앱만 쓰게 잡는 잠금 파일 이름.
 pub const LOCK_FILE: &str = "workspace.lock";
 
@@ -45,6 +47,13 @@ pub struct SavedTab {
     /// 파일에 연결되지 않은 탭의 이름 번호(`새 SQL {n}`). 파일 탭과 형식 1에는 없다(형식 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
+    /// 마지막으로 읽거나 쓴 때의 파일 수정 시각. UNIX 시각부터 센 나노초다. 시각을 주지 않는 파일 시스템이나 이
+    /// 정수로 나타낼 수 없는 시각이면 없다(형식 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_time: Option<i64>,
+    /// 마지막으로 읽거나 쓴 때의 파일 크기(바이트). 파일을 읽지도 쓰지도 못했으면 없다(형식 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_len: Option<u64>,
 }
 
 /// 작업 공간 목록.
@@ -180,6 +189,16 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
         return Err(WorkspaceError::Format(
             "version 1 파일에는 active, number 칸이 없다".into(),
         ));
+    }
+    if version < 3
+        && file
+            .tabs
+            .iter()
+            .any(|tab| tab.file_time.is_some() || tab.file_len.is_some())
+    {
+        return Err(WorkspaceError::Format(format!(
+            "version {version} 파일에는 file_time, file_len 칸이 없다"
+        )));
     }
     Ok(SavedWorkspace {
         tabs: file.tabs,
@@ -362,6 +381,8 @@ mod tests {
             modified: false,
             cursor: 0,
             number,
+            file_time: None,
+            file_len: None,
         }
     }
 
@@ -373,6 +394,8 @@ mod tests {
                 modified,
                 cursor,
                 number: file.is_none().then_some(1),
+                file_time: file.map(|_| 1_766_448_000_123_456_700),
+                file_len: file.map(|_| 42),
             }],
             active: Some(TabId(1)),
         }
@@ -409,7 +432,7 @@ mod tests {
 
         let text = render_workspace(&workspace).unwrap();
 
-        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains("version = 3"), "{text}");
         assert_eq!(parse_workspace(&text).unwrap(), workspace);
     }
 
@@ -449,12 +472,40 @@ mod tests {
     }
 
     #[test]
+    fn version_2_file_has_no_file_time_or_len() {
+        let text = "version = 2\n[[tabs]]\nid = 1\nfile = \"a.sql\"\nmodified = true\ncursor = 0\n";
+
+        let parsed = parse_workspace(text).unwrap();
+
+        assert_eq!(parsed.tabs[0].file.as_deref(), Some("a.sql".as_ref()));
+        assert_eq!(parsed.tabs[0].file_time, None);
+        assert_eq!(parsed.tabs[0].file_len, None);
+    }
+
+    #[test]
+    fn older_file_with_version_3_fields_is_refused() {
+        for (version, field) in [
+            (1, "file_len = 3"),
+            (2, "file_len = 3"),
+            (2, "file_time = 1"),
+        ] {
+            let text = format!(
+                "version = {version}\n[[tabs]]\nid = 1\nfile = \"a.sql\"\nmodified = true\ncursor = 0\n{field}\n"
+            );
+            assert!(
+                matches!(parse_workspace(&text), Err(WorkspaceError::Format(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn newer_version_is_refused() {
-        let text = "version = 3\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
+        let text = "version = 4\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
 
         assert!(matches!(
             parse_workspace(text),
-            Err(WorkspaceError::NewerVersion { found: 3 })
+            Err(WorkspaceError::NewerVersion { found: 4 })
         ));
     }
 

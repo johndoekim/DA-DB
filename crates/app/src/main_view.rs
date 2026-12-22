@@ -40,8 +40,9 @@ use crate::cancel_probe::CancelProbe;
 use crate::catalog_model::CatalogModel;
 use crate::cell_edit::{SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
-    RunningAction, SavePreview, open_losing_work_confirm, open_losing_works_confirm,
-    open_risk_confirm, open_save_confirm, open_unsaved_confirm,
+    OverwriteChoices, RunningAction, SavePreview, open_losing_work_confirm,
+    open_losing_works_confirm, open_overwrite_confirm, open_risk_confirm, open_save_confirm,
+    open_unsaved_confirm,
 };
 use crate::connection_dialog::{
     ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, Secrets,
@@ -88,6 +89,7 @@ use crate::settings::{
 };
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
+use crate::sql_file::FileStamp;
 use crate::sql_tab::{ExternalChange, TabKey};
 use crate::sql_workspace::{
     FLUSH_WAIT, SaveOutcome, SqlWorkspace, TabView, WorkspaceEvent, window_title,
@@ -257,6 +259,9 @@ impl Render for DraggedTab {
             .child(self.label.clone())
     }
 }
+
+/// 저장한 뒤 이어서 할 일. 저장이 다른 프로그램의 변경을 만나면 물은 뒤에 다시 부를 수 있게 둔다(#118).
+type AfterSave = Rc<dyn Fn(&mut MainView, &mut Window, &mut Context<MainView>)>;
 
 /// 창을 닫기 전에 차례로 거치는 확인. 앞의 확인을 지나면 다음으로 간다. #35가 트랜잭션 확인을 더한다.
 #[derive(Debug, Clone, Copy)]
@@ -1316,9 +1321,10 @@ impl MainView {
                 let on_save: OnConfirm = Rc::new(move |window, cx| {
                     let discards = kept.clone();
                     view.update(cx, |view, cx| {
-                        view.save_then(tab, window, cx, move |view, window, cx| {
-                            view.close_from(CloseStep::UnsavedFile, discards, window, cx);
+                        let next: AfterSave = Rc::new(move |view, window, cx| {
+                            view.close_from(CloseStep::UnsavedFile, discards.clone(), window, cx);
                         });
+                        view.save_then(tab, next, window, cx);
                     })
                     .ok();
                 });
@@ -1429,12 +1435,10 @@ impl MainView {
         }
     }
 
-    fn save_sql(&mut self, _: &SaveSql, _: &mut Window, cx: &mut Context<Self>) {
+    fn save_sql(&mut self, _: &SaveSql, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_ready(cx) {
             let tab = self.workspace.read(cx).active_key();
-            self.workspace
-                .update(cx, |workspace, cx| workspace.save(tab, cx))
-                .detach();
+            self.save_then(tab, Rc::new(|_, _, _| {}), window, cx);
         }
     }
 
@@ -1496,9 +1500,10 @@ impl MainView {
         let view = cx.entity().downgrade();
         let on_save: OnConfirm = Rc::new(move |window, cx| {
             view.update(cx, |view, cx| {
-                view.save_then(tab, window, cx, move |view, window, cx| {
+                let close: AfterSave = Rc::new(move |view, window, cx| {
                     view.close_tab_checked(tab, window, cx);
                 });
+                view.save_then(tab, close, window, cx);
             })
             .ok();
         });
@@ -1596,24 +1601,96 @@ impl MainView {
     }
 
     /// `tab` 파일을 저장하고, 저장했으면 `then`을 한다. 저장 창을 닫았거나 쓰지 못했으면 멈춘다(이유는 에디터
-    /// 위 줄에 보인다).
+    /// 위 줄에 보인다). 다른 프로그램이 파일을 바꿨으면 어떻게 할지 묻는다(#118).
     fn save_then(
         &mut self,
         tab: TabKey,
+        then: AfterSave,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let saved = self
             .workspace
             .update(cx, |workspace, cx| workspace.save(tab, cx));
+        Self::after_saving(tab, saved, then, window, cx);
+    }
+
+    /// 저장 `saved`가 끝나면 `then`을 하거나, 다른 프로그램이 바꾼 파일이면 묻는다.
+    fn after_saving(
+        tab: TabKey,
+        saved: Task<SaveOutcome>,
+        then: AfterSave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |view, cx| {
-            if saved.await == SaveOutcome::Saved {
-                view.update_in(cx, |view, window, cx| then(view, window, cx))
-                    .ok();
-            }
+            let outcome = saved.await;
+            view.update_in(cx, |view, window, cx| match outcome {
+                SaveOutcome::Saved => then(view, window, cx),
+                SaveOutcome::ChangedOnDisk(seen) => {
+                    view.ask_overwrite(tab, seen, then, window, cx);
+                }
+                SaveOutcome::NotSaved => {}
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// 다른 프로그램이 바꾼 `tab` 파일을 어떻게 할지 묻는다(#118). [덮어쓰기]와 [다른 이름으로]는 저장했으면 하던
+    /// 일(`then`, 탭이나 창 닫기)을 잇고, [다시 읽기]는 다시 읽은 글을 보게 그 탭을 고르고 멈춘다. 다른 창이 떠 있으면
+    /// 겹쳐 묻지 않는다. 저장하지 않았다는 알림이 에디터 위 줄에 남는다.
+    fn ask_overwrite(
+        &mut self,
+        tab: TabKey,
+        seen: FileStamp,
+        then: AfterSave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(name) = self.workspace.read(cx).name_of(tab) else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        let reload: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.workspace.update(cx, |workspace, cx| {
+                    workspace.activate(tab, window, cx);
+                    workspace.reload(tab, window, cx);
+                });
+            })
+            .ok();
+        });
+        let view = cx.entity().downgrade();
+        let next = Rc::clone(&then);
+        let save_as: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| {
+                let saved = view
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.save_as(tab, cx));
+                Self::after_saving(tab, saved, Rc::clone(&next), window, cx);
+            })
+            .ok();
+        });
+        let view = cx.entity().downgrade();
+        let overwrite: OnConfirm = Rc::new(move |window, cx| {
+            view.update(cx, |view, cx| {
+                let saved = view
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.overwrite(tab, seen, cx));
+                Self::after_saving(tab, saved, Rc::clone(&then), window, cx);
+            })
+            .ok();
+        });
+        let choices = OverwriteChoices {
+            reload,
+            save_as,
+            overwrite,
+        };
+        open_overwrite_confirm(window, cx, &name, choices);
     }
 
     /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기(답을 기다리는 셀 편집 저장
@@ -3243,7 +3320,7 @@ impl Render for MainView {
             workspace.active_file_error().map(str::to_owned),
             workspace.active_encoding(),
         );
-        let reload = workspace.active_external() == ExternalChange::Waiting;
+        let reload = matches!(workspace.active_external(), ExternalChange::Waiting(_));
         let recent = workspace.recent_files().to_vec();
         let (editor, results) = (
             workspace.active_editor().clone(),
@@ -3648,8 +3725,9 @@ impl MainView {
             .label("다시 읽기")
             .tooltip("고친 내용을 버리고 파일을 다시 읽는다")
             .on_click(cx.listener(|view, _, window, cx| {
-                view.workspace
-                    .update(cx, |workspace, cx| workspace.reload_active(window, cx));
+                view.workspace.update(cx, |workspace, cx| {
+                    workspace.reload(workspace.active_key(), window, cx);
+                });
             }))
     }
 

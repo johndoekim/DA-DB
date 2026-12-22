@@ -4,8 +4,9 @@
 //! 순수 함수를 둔다.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use dadb_config::TabId;
+use dadb_config::{SavedTab, TabId};
 use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
 use crate::live::LiveKey;
@@ -28,11 +29,13 @@ pub struct TabKey(pub u64);
 pub struct TabFile {
     /// 연결된 SQL 파일. 파일에 저장한 적이 없으면 `None`이다.
     pub path: Option<PathBuf>,
-    /// 파일을 다시 쓸 때 지킬 줄바꿈과 BOM.
-    pub format: FileFormat,
+    /// 파일을 다시 쓸 때 지킬 줄바꿈, BOM, 인코딩. 이번 실행에서 아직 읽지도 쓰지도 못했으면 모른다(`None`). 그때는
+    /// 쓰기 전에 그 파일에서 얻는다.
+    pub format: Option<FileFormat>,
     /// 내용이 파일과 다르다. 파일이 없으면 `false`다.
     pub modified: bool,
-    /// 마지막으로 읽거나 쓴 때의 파일 수정 시각과 크기(#81). 모르면(되살렸지만 아직 읽지 않음) `None`이다.
+    /// 마지막으로 읽거나 쓴 때의 파일 수정 시각과 크기(#81). 되살린 탭은 앞 실행이 남긴 값이다(#118). 모르면
+    /// `None`이다. 다른 프로그램의 변경을 알려도 바꾸지 않는다. 저장할 때 이 값과 견주어 묻기 때문이다.
     pub stamp: Option<FileStamp>,
 }
 
@@ -41,8 +44,9 @@ pub struct TabFile {
 pub enum ExternalChange {
     #[default]
     None,
-    /// 고친 내용이 있어 다시 읽지 않았다. 에디터 위 줄에 `다시 읽기` 단추를 보인다.
-    Waiting,
+    /// 고친 내용이 있어 다시 읽지 않았다. 에디터 위 줄에 `다시 읽기` 단추를 보인다. 알릴 때 본 값을 두어 같은
+    /// 변경을 되풀이해 알리지 않는다.
+    Waiting(FileStamp),
     /// 파일이 없어졌다고 알렸다. 볼 때마다 되풀이하지 않는다. 파일이 돌아오면 다시 비교한다.
     Missing,
 }
@@ -89,6 +93,9 @@ pub struct SqlTab {
     pub connection: Option<LiveKey>,
     /// 다른 프로그램의 변경(#81).
     pub external: ExternalChange,
+    /// 파일 스레드가 이 탭의 글을 마지막으로 쓴 뒤의 값(#118). 저장을 잇달아 하면 뒤 저장이 파일을 볼 때 앞 저장의
+    /// 결과가 아직 `file.stamp`에 없다. 그것을 다른 프로그램의 변경으로 보지 않게 한다.
+    pub last_write: Arc<Mutex<Option<FileStamp>>>,
 }
 
 impl SqlTab {
@@ -129,6 +136,20 @@ impl SqlTab {
         match &self.body {
             TabBody::Open { editor, .. } => editor.read(cx).cursor_offset(cx),
             TabBody::Waiting { cursor, .. } => *cursor,
+        }
+    }
+
+    /// 작업 공간 목록에 쓸 모양.
+    pub fn saved(&self, cx: &App) -> SavedTab {
+        let (file_time, file_len) = self.file.stamp.map(FileStamp::to_saved).unzip();
+        SavedTab {
+            id: self.id,
+            file: self.file.path.clone(),
+            modified: self.file.modified,
+            cursor: self.cursor(cx),
+            number: self.number,
+            file_time: file_time.flatten(),
+            file_len,
         }
     }
 
