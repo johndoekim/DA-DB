@@ -25,9 +25,8 @@ use dadb_core::{
 use gpui_kit::BackgroundExecutor;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-pub use format::{
-    CsvEncoding, ExportFormat, ExportSpec, WriteNotes, default_file_name, separator_label,
-};
+pub use dadb_core::{CsvEncoding, ExportFormat};
+pub use format::{ExportSpec, WriteNotes, default_file_name, separator_label};
 
 use crate::local_zone::pc_time_zone;
 use crate::row_view::RowView;
@@ -395,10 +394,9 @@ mod tests {
     };
     use gpui_kit::TestAppContext;
 
-    use super::format::CsvEncoding;
     use super::{
-        ExportFile, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer,
-        check_target, default_file_name, has_part, new_part_path, start,
+        CsvEncoding, ExportFile, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes,
+        Writer, check_target, default_file_name, has_part, new_part_path, start,
     };
     use crate::row_view::RowView;
 

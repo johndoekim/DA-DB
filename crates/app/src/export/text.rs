@@ -5,12 +5,12 @@
 use std::io::{self, Write};
 
 use dadb_core::{
-    CSV_BOM, ColumnInfo, SqlDialect, TextTable, UtcOffsetSource, Value, insert_prefix, json_keys,
-    write_field, write_json_string, write_json_value, write_name, write_sql_literal,
+    CSV_BOM, ColumnInfo, CsvEncoding, SqlDialect, TextTable, UtcOffsetSource, Value, insert_prefix,
+    json_keys, write_field, write_json_string, write_json_value, write_name, write_sql_literal,
 };
 use encoding_rs::{EUC_KR, Encoder, EncoderResult};
 
-use super::format::{CsvEncoding, ExportSpec};
+use super::format::ExportSpec;
 
 /// 쓰는 형식과 열마다 미리 만든 것.
 enum Kind {

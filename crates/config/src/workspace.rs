@@ -1,12 +1,12 @@
 //! 에디터 작업 공간 파일(`editor/workspace.toml`과 탭마다 `tab-{id}.sql`).
 //!
 //! 앱을 다시 열면 에디터 탭들을 되살리려고 둔다. 목록 파일에는 탭 순서대로 탭마다 연결된 SQL 파일, 그
-//! 파일과 내용이 다른지, 그 파일의 수정 시각과 크기, 커서, 이름 번호를 적고 고른 탭을 적는다. 내용은 탭마다 따로
+//! 파일과 내용이 다른지, 그 파일의 수정 시각과 크기, 커서, 이름 번호, 쓰던 연결을 적고 고른 탭을 적는다. 내용은 탭마다 따로
 //! 둔다.
 //!
 //! 호환 규칙은 연결 목록 파일과 같다. 칸을 더할 때마다 [`WORKSPACE_VERSION`]을 올리고, 더 높은 버전이나
-//! 모르는 칸이 있는 파일은 읽지 않는다. 형식 1(탭 하나, 고른 탭과 이름 번호 없음)과 형식 2(파일의 수정 시각과
-//! 크기 없음)는 읽는다.
+//! 모르는 칸이 있는 파일은 읽지 않는다. 형식 1(탭 하나, 고른 탭과 이름 번호 없음), 형식 2(파일의 수정 시각과
+//! 크기 없음), 형식 3(연결 없음)은 읽는다.
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::file::write_synced;
+use crate::profile::ConnectionId;
 
 /// 설정 폴더 아래 작업 공간 폴더 이름.
 pub const WORKSPACE_DIR: &str = "editor";
 /// 작업 공간 목록 파일 이름.
 pub const WORKSPACE_FILE: &str = "workspace.toml";
 /// 이 빌드가 쓰는 작업 공간 형식 버전.
-pub const WORKSPACE_VERSION: u32 = 3;
+pub const WORKSPACE_VERSION: u32 = 4;
 /// 작업 공간을 한 앱만 쓰게 잡는 잠금 파일 이름.
 pub const LOCK_FILE: &str = "workspace.lock";
 
@@ -54,6 +55,9 @@ pub struct SavedTab {
     /// 마지막으로 읽거나 쓴 때의 파일 크기(바이트). 파일을 읽지도 쓰지도 못했으면 없다(형식 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_len: Option<u64>,
+    /// 탭이 쓰던 저장된 연결. 고르지 않았으면 없다(형식 4). 그 연결이 아직 있는지는 앱이 연결 목록에서 본다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionId>,
 }
 
 /// 작업 공간 목록.
@@ -198,6 +202,11 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
     {
         return Err(WorkspaceError::Format(format!(
             "version {version} 파일에는 file_time, file_len 칸이 없다"
+        )));
+    }
+    if version < 4 && file.tabs.iter().any(|tab| tab.connection.is_some()) {
+        return Err(WorkspaceError::Format(format!(
+            "version {version} 파일에는 connection 칸이 없다"
         )));
     }
     Ok(SavedWorkspace {
@@ -369,9 +378,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceError,
-        clean_workspace_dir, load_workspace, lock_workspace, parse_workspace, render_workspace,
-        save_workspace,
+        ConnectionId, LockError, SavedTab, SavedWorkspace, TabId, WORKSPACE_DIR, WORKSPACE_FILE,
+        WorkspaceError, clean_workspace_dir, load_workspace, lock_workspace, parse_workspace,
+        render_workspace, save_workspace,
     };
 
     fn tab(id: u32, file: Option<&str>, number: Option<u32>) -> SavedTab {
@@ -383,6 +392,7 @@ mod tests {
             number,
             file_time: None,
             file_len: None,
+            connection: None,
         }
     }
 
@@ -396,6 +406,7 @@ mod tests {
                 number: file.is_none().then_some(1),
                 file_time: file.map(|_| 1_766_448_000_123_456_700),
                 file_len: file.map(|_| 42),
+                connection: Some(ConnectionId(u64::MAX)),
             }],
             active: Some(TabId(1)),
         }
@@ -432,7 +443,7 @@ mod tests {
 
         let text = render_workspace(&workspace).unwrap();
 
-        assert!(text.contains("version = 3"), "{text}");
+        assert!(text.contains("version = 4"), "{text}");
         assert_eq!(parse_workspace(&text).unwrap(), workspace);
     }
 
@@ -483,11 +494,22 @@ mod tests {
     }
 
     #[test]
-    fn older_file_with_version_3_fields_is_refused() {
+    fn version_3_file_has_no_connection() {
+        let text = "version = 3\n[[tabs]]\nid = 1\nfile = \"a.sql\"\nmodified = false\ncursor = 0\nfile_time = 1\nfile_len = 3\n";
+
+        let parsed = parse_workspace(text).unwrap();
+
+        assert_eq!(parsed.tabs[0].file_len, Some(3));
+        assert_eq!(parsed.tabs[0].connection, None);
+    }
+
+    #[test]
+    fn older_file_with_later_fields_is_refused() {
         for (version, field) in [
             (1, "file_len = 3"),
             (2, "file_len = 3"),
             (2, "file_time = 1"),
+            (3, "connection = \"7\""),
         ] {
             let text = format!(
                 "version = {version}\n[[tabs]]\nid = 1\nfile = \"a.sql\"\nmodified = true\ncursor = 0\n{field}\n"
@@ -501,11 +523,11 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused() {
-        let text = "version = 4\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
+        let text = "version = 5\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
 
         assert!(matches!(
             parse_workspace(text),
-            Err(WorkspaceError::NewerVersion { found: 4 })
+            Err(WorkspaceError::NewerVersion { found: 5 })
         ));
     }
 

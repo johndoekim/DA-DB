@@ -150,6 +150,7 @@ impl SqlTab {
             number: self.number,
             file_time: file_time.flatten(),
             file_len,
+            connection: None,
         }
     }
 

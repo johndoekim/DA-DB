@@ -48,8 +48,8 @@ pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
 };
 pub use layout::{
-    LAYOUT_FILE, LAYOUT_VERSION, LoadedLayout, PanelFold, PanelLayout, UiLayout, read_layout,
-    write_layout,
+    LAYOUT_FILE, LAYOUT_VERSION, LoadedLayout, PanelFold, PanelLayout, UiLayout, ValuePanelLayout,
+    ValuePanelTab, read_layout, write_layout,
 };
 pub use path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
@@ -64,8 +64,8 @@ pub use recent::{
     same_path, write_recent_files,
 };
 pub use settings::{
-    CompletionSettings, LoadedSettings, SETTINGS_FILE, SETTINGS_VERSION, Settings, SettingsProblem,
-    read_settings, write_settings,
+    CompletionSettings, ExportSettings, LoadedSettings, SETTINGS_FILE, SETTINGS_VERSION, Settings,
+    SettingsProblem, read_settings, write_settings,
 };
 pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
 pub use workspace::{

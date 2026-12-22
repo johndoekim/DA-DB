@@ -1,6 +1,6 @@
 //! 연결 패널 접기와 화면 배치 파일(#85): 남긴 너비로 시작하기, 접고 펴기, 저장, 쓰면 안 되는 파일.
 
-use dadb_config::LAYOUT_FILE;
+use dadb_config::{LAYOUT_FILE, LAYOUT_VERSION};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, px};
 
@@ -209,8 +209,11 @@ width = 450
 #[gpui_kit::test]
 fn newer_layout_file_is_not_overwritten(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
-    let text = "version = 2\n[connection_panel]\nwidth = 500\n[window]\nwidth = 900\n";
-    write_layout(&fixture, text);
+    let text = format!(
+        "version = {}\n[connection_panel]\nwidth = 500\n[window]\nwidth = 900\n",
+        LAYOUT_VERSION + 1
+    );
+    write_layout(&fixture, &text);
     let (handle, view) = open(cx, &fixture);
     assert_eq!(panel_size(cx, &view), px(300.));
 

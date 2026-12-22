@@ -1926,6 +1926,7 @@ mod tests {
             number,
             file_time: None,
             file_len: None,
+            connection: None,
         }
     }
 
@@ -2269,7 +2270,7 @@ mod tests {
         flush(cx, &workspace);
         let list = std::fs::read_to_string(editor_dir.join("workspace.toml")).unwrap();
         assert!(
-            list.contains("version = 3") && list.contains("number = 1"),
+            list.contains("version = 4") && list.contains("number = 1"),
             "{list}"
         );
     }

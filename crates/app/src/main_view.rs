@@ -598,7 +598,7 @@ impl MainView {
     }
 
     fn save_layout(&self, cx: &mut Context<Self>) {
-        save_layout(self.layout_store.as_ref(), self.layout, cx).detach();
+        save_layout(self.layout_store.as_ref(), self.layout.clone(), cx).detach();
     }
 
     /// 왼쪽에 연결 패널을 둔다. 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 끌기를 끝내면 너비를, 접고 펴면 접힘을 화면
