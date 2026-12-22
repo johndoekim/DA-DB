@@ -1817,6 +1817,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "gpui-kit",
+ "log",
  "lsp-types",
  "serde_json",
  "tempfile",

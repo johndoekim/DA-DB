@@ -14,40 +14,40 @@
 
 ## 지킬 것
 
-- `Event`의 칸은 숫자, 시간, 고정 글(`&'static str`), 종류(enum), 에러 코드뿐이다. `String`은 에러 코드(`ErrorCode`)에만 있고, 영문자·숫자 10자를 넘으면 버린다.
+- `Event`는 `Copy`다. 칸은 숫자, 시간, 고정 글(`&'static str`), 종류(enum), 에러 코드뿐이다. 에러 코드(`ErrorCode`)는 영문자와 숫자 5자까지의 고정 배열이고, 넘거나 다른 글자가 있으면 버린다.
 - 패닉 처리기는 기다리지 않고(`try_lock`) 스스로 패닉하지 않는다.
 - 셀 그리기, 스크롤, 묶음 받기에는 로그를 넣지 않는다.
 - 설정 폴더를 `DADB_CONFIG_DIR`로 바꿔 띄우면 로그도 그 폴더에만 쓴다.
-- 한도: 로그 1 MB × 2개, 크래시 기록 10개, 30일, 크래시 기록에 넣는 로그 50줄.
+- 한도: 로그는 1 MB와 15일짜리 파일 둘, 크래시 기록은 10개와 30일, 크래시 기록에 넣는 로그 50줄.
 
 ## 검토 시 주의할 점
 
-1. 한글이 든 글을 잘못 자른 패닉(`byte index 1 is not a char boundary; … of \`…\``)에 그 글자가 남지 않는다 → 1단계 테스트
-2. `unwrap()`한 서버 에러의 글이 남지 않는다 → 1단계 테스트
+1. 한글이 든 글을 잘못 자른 패닉(`byte index 1 is not a char boundary; it is inside '한' …`)에 그 글자가 남지 않는다 → 2단계 테스트
+2. `unwrap()`한 서버 에러의 글이 남지 않는다 → 2단계 테스트
 3. 설정 폴더를 쓸 수 없거나 디스크가 가득 차도 앱이 그대로 돈다 → 1단계 테스트
 4. 앱 둘이 함께 떠 있을 때 서로의 로그를 지우거나 남의 크래시를 두 번 알리지 않는다 → 2단계 테스트
 5. 앱을 죽이지 않은 패닉(드라이버 작업)도 기록하되 "앱은 계속 돌았다"고 구별한다 → 2단계 테스트
 
 ---
 
-## 1단계: 사건, 가리기, 로그 파일
+## 1단계: 사건과 로그 파일
 
-**파일**: `crates/app/src/diagnostics.rs`, `diagnostics/event.rs`, `diagnostics/redact.rs`, `diagnostics/log_file.rs`, `crates/app/Cargo.toml`(`log`)
+**파일**: `crates/app/src/diagnostics.rs`, `diagnostics/event.rs`, `diagnostics/log_file.rs`, `diagnostics/library_log.rs`, `diagnostics/os_version.rs`, `main.rs`, `Cargo.toml`(`log`)
 
-- [ ] **1. 사건**: `Event`와 한 줄 글(`Event::line`). `Started`, `Stopped`, `Connecting`, `Connected`, `ConnectFailed`, `Disconnected`, `RunStarted`, `RunEnded`, `RunFailed`, `SaveFailed`, `Library { target, line, level }`, `Dropped { count }`
-- [ ] **2. 가리기**: `panic_text(payload) -> String`. 고정 글은 그대로, 숫자만 드는 표준 메시지는 그대로, 나머지는 첫 `:`·따옴표·백틱 앞까지와 `(값이 섞일 수 있어 뺐다)`. 테스트: 한글 자르기, `unwrap()`, `expect()`, 범위 밖 인덱스, 문자열이 아닌 payload
-- [ ] **3. 로그 파일**: 스레드 `dadb-log`, 한도 1천 개의 줄, 넘으면 버리고 센다. 1 MB를 넘으면 `dadb.log` → `dadb.1.log`. 테스트: 돌리기, 버린 수, 쓸 수 없는 폴더
-- [ ] **4. 라이브러리 로그**: `log::Log` 구현. 경고와 에러의 모듈과 줄만 `Event::Library`로 바꾼다. 테스트: 글이 남지 않는다
-- [ ] **5. 확인, 단계 보고서, 커밋**: `Task #115: 1단계 - 사건과 로그 파일`
+- [x] **1. 사건**: `Event`(`Copy`)와 한 줄 글. 이 단계에는 앱의 시작·끝, 창 열기 실패, 라이브러리의 경고, 버린 수만 둔다. 나머지는 쓰는 단계에서 더한다
+- [x] **2. 로그 파일**: 스레드 `dadb-log`, 한도 1천 개의 줄, 넘으면 버리고 센다. 1 MB를 넘거나 첫 줄이 15일보다 오래되면 `dadb.log` → `dadb.1.log`. 테스트: 돌리기, 앱 둘, 버린 수, 쓸 수 없는 폴더
+- [x] **3. 라이브러리 로그**: `log::Log` 구현. 경고와 에러의 모듈과 줄만 남긴다. 같은 자리는 10번까지. 테스트: 글이 남지 않는다
+- [x] **4. 확인, 단계 보고서, 커밋**: `Task #115: 1단계 - 사건과 로그 파일`
 
 ## 2단계: 크래시 기록과 알림
 
-**파일**: `diagnostics/crash.rs`, `diagnostics/os_version.rs`, `main.rs`, `main_view.rs`, `main_view/tests/diagnostics.rs`
+**파일**: `diagnostics/redact.rs`, `diagnostics/crash.rs`, `main.rs`, `main_view.rs`, `main_view/tests/diagnostics.rs`
 
-- [ ] **1. 패닉 처리기**: `main`의 첫 줄에서 건다. 설정 폴더를 아직 찾지 못했으면 그 자리에서 찾는다. 파일 이름은 `crash-{시각}-{프로세스 번호}.new.txt`. 같은 스레드의 둘째 패닉은 남기지 않는다
-- [ ] **2. 알림**: 창이 뜬 뒤 `dadb-io`에서 `*.new.txt`를 찾아 이름에서 `.new`를 뗀다. 이름을 바꾼 쪽만 알린다(앱 둘이 떠도 한 번). 알림에 `폴더 열기`가 있다. 포커스를 가져가지 않는다
-- [ ] **3. 정리**: 같은 일에서 30일 지난 파일과 10개를 넘는 오래된 기록을 지운다. 이름이 우리 형식인 파일만 지운다
-- [ ] **4. 확인, 단계 보고서, 커밋**: `Task #115: 2단계 - 크래시 기록`
+- [ ] **1. 가리기**: `panic_text(payload) -> String`. 고정 글은 그대로, 숫자만 드는 표준 메시지는 그대로, 나머지는 첫 `:`·따옴표·백틱 앞까지와 `(값이 섞일 수 있어 뺐다)`. 테스트: 한글 자르기, `unwrap()`, `expect()`, 범위 밖 인덱스, 문자열이 아닌 payload
+- [ ] **2. 패닉 처리기**: `main`의 첫 줄에서 건다. 설정 폴더를 아직 찾지 못했으면 그 자리에서 찾는다. 파일 이름은 `crash-{시각}-{프로세스 번호}.new.txt`. 같은 스레드의 둘째 패닉은 남기지 않는다
+- [ ] **3. 알림**: 창이 뜬 뒤 백그라운드에서 `*.new.txt`를 찾아 이름에서 `.new`를 뗀다. 이름을 바꾼 쪽만 알린다(앱 둘이 떠도 한 번). 알림에 `폴더 열기`가 있다. 포커스를 가져가지 않는다
+- [ ] **4. 정리**: 같은 일에서 30일 지난 기록과 10개를 넘는 오래된 기록을 지운다. 이름이 우리 형식인 파일만 지운다
+- [ ] **5. 확인, 단계 보고서, 커밋**: `Task #115: 2단계 - 크래시 기록`
 
 ## 3단계: 사건 넣기
 

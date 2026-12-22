@@ -13,6 +13,7 @@ mod confirm_dialog;
 mod connection_dialog;
 mod connection_panel;
 mod connection_store;
+mod diagnostics;
 mod driver_choice;
 mod export;
 mod export_dialog;
@@ -77,6 +78,7 @@ use gpui_kit::{App, AppContext as _, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::{CANCEL_PROBE_ENV, CANCEL_PROBE_SQL_ENV, CancelProbe, cancel_sql};
 use crate::connection_store::{CONFIG_DIR_ENV, DbeaverDir};
+use crate::diagnostics::Event;
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
     PROBE_CONNECT_ENV, PROBE_DRIVER_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV,
@@ -94,12 +96,23 @@ const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
 /// DBeaver 가져오기(#74)가 처음 읽을 폴더를 바꾸는 환경변수. 화면 캡처가 테스트용 DBeaver 폴더를 넘긴다.
 const DBEAVER_DIR_ENV: &str = "DADB_DBEAVER_DIR";
 
+/// 앱을 끝낼 때 로그를 다 쓰기를 기다리는 한도. 앱을 끝내는 일이 늦어지지 않게 짧게 둔다.
+const LOG_FLUSH_WAIT: Duration = Duration::from_millis(100);
+
 fn main() {
+    diagnostics::install();
+    diagnostics::record(Event::started());
     let config_dir = ConfigDirLookup::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             kit::init(cx);
+            cx.on_app_quit(|_| {
+                diagnostics::record(Event::Stopped);
+                diagnostics::flush(LOG_FLUSH_WAIT);
+                std::future::ready(())
+            })
+            .detach();
             if let Err(err) = open_main_window(config_dir, cx) {
                 fail_startup(&err);
             }
@@ -109,6 +122,8 @@ fn main() {
 /// 시작 실패를 알리고 앱을 끝낸다. 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고,
 /// `run`이 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
 fn fail_startup(err: &anyhow::Error) -> ! {
+    diagnostics::record(Event::WindowFailed);
+    diagnostics::flush(LOG_FLUSH_WAIT);
     report_startup_failure(err);
     std::process::exit(STARTUP_FAILURE_EXIT_CODE);
 }
@@ -281,6 +296,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         dir: config_dir,
         layout,
     } = config_dir.finish();
+    let log_dir = config_dir.clone();
     let storage = Storage {
         config_dir: config_dir.clone(),
         keychain: Arc::new(Keychain::platform()),
@@ -295,7 +311,10 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
     });
     cx.spawn(async move |_| {
-        if let Err(err) = opening.await {
+        let opened = opening.await;
+        // 창이 뜬 뒤에 로그 파일을 연다. 시작 시간에 더하지 않으려는 것이다. 그때까지의 사건은 줄에 있다.
+        diagnostics::open(log_dir);
+        if let Err(err) = opened {
             fail_startup(&err);
         }
     })
@@ -324,10 +343,10 @@ fn startup_failure_text(err: &anyhow::Error) -> String {
 }
 
 /// 시작 실패를 알린다. release 빌드에는 콘솔이 없어 표준 에러가 보이지 않으므로 Windows에서는 메시지 상자를
-/// 띄운다. 로그 파일은 로깅 크레이트를 정할 때 다시 본다.
+/// 띄운다. 로그에는 원인 글을 넣지 않고 실패했다는 것만 남긴다(#115).
 #[expect(
     clippy::print_stderr,
-    reason = "로깅 크레이트를 정하기 전까지 콘솔에서 띄운 경우에는 표준 에러로 알린다"
+    reason = "콘솔에서 띄운 경우에는 표준 에러로 알린다. 로그에는 원인 글을 남기지 않는다"
 )]
 fn report_startup_failure(err: &anyhow::Error) {
     let text = startup_failure_text(err);
