@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/ime_checklist.md
-last_verified: 2026-12-12
+last_verified: 2026-12-23
 ---
 
 # 한글(IME) 체크리스트

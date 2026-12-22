@@ -51,6 +51,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **대화상자의 Enter와 처음 포커스**(#129): GPUI Kit 0.11부터 대화상자는 첫 컨트롤에 포커스를 주고, 포커스가 있는 단추가 Enter를 받는다. 입력 창은 이대로 쓴다. 실수로 실행되면 안 되는 확인 창은 `confirm_dialog.rs`의 `confirm_footer`(Enter를 늘 `on_ok`로 보낸다)와 `FocusOnDialog`(단추로 간 포커스를 창에 되돌린다)를 함께 쓴다.
 - **표를 버리면 순환 참조를 끊어야 한다**(#129): 1.1.0의 `TableState`는 한 번 그리면 자기를 붙잡아 풀리지 않는다. `result_panel.rs`의 `new_table`이 돌려주는 구독을 표와 함께 들고 함께 버리면 끊어진다. 표를 새로 만드는 곳은 `new_table`만 쓴다. 버전을 올릴 때 `release_on_drop`을 빼고 `main_view/tests/release.rs`가 통과하면 지운다.
 - **닫은 것이 풀리는지는 `WeakEntity::upgrade`로 본다**(#129, `main_view/tests/release.rs`): 앞 프레임의 요소가 엔티티를 들고 있으므로 다시 그린 뒤에 본다. 누가 붙드는지는 `GPUI_LEAK_DETECTION=1`로 빌드하고 `LEAK_BACKTRACE=1`로 돌려 `WeakEntity::assert_released`가 찍는 것을 본다.
+- **GPUI Kit이 스스로 붙이는 글은 한국어로 정해 두었다**(#129): 1.1.0에는 한국어 번역이 있다(0.10.0에는 없었다). `main.rs`가 시작할 때 `set_locale("ko")`를 부른다. 입력란의 우클릭 메뉴와 화면 읽기 프로그램이 읽는 단추 이름(에디터의 `접기`)이 여기에 든다. 테스트는 부르지 않아 영어다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
 - **`DataTable`의 정렬·열 옮기기·셀 선택**(#23, `result_panel.rs`)
   - 정렬 아이콘은 내림차순 → 오름차순 → 원래 순서로 돈다. delegate의 `perform_sort`가 불린다. 오래 걸리는 정렬은 백그라운드 실행기에서 하고 번호로 늦은 결과를 버린다.
