@@ -1,13 +1,14 @@
 //! 내보내기 창(#83): 형식과 형식별 선택지, 범위를 고른 뒤 `저장 위치 고르기…`로 OS 저장 창을 띄운다.
 //!
-//! 고른 것([`ExportChoice`])은 결과 패널이 앱을 끌 때까지 기억해 다음에 창을 열 때 처음 값으로 쓴다. 범위는 기억하지
+//! 고른 형식, 구분자, 인코딩은 앱 설정에 남아 모든 SQL 탭과 다음 실행의 처음 값이 된다(#123). 범위는 기억하지
 //! 않는다(무거운 문장을 모르고 다시 실행하지 않게 늘 `지금 결과`로 연다). SQL `INSERT`의 테이블 이름은 결과를 낸
-//! 문장이 관계 하나를 읽으면 그 이름을, 아니면 지난번에 넣은 이름을 처음 값으로 둔다.
+//! 문장이 관계 하나를 읽으면 그 이름을, 아니면 그 결과 패널에서 지난번에 넣은 이름을 처음 값으로 둔다.
 //!
 //! Enter는 아무것도 하지 않는다. 테이블 이름 칸에서 한글 조합을 확정하는 Enter로 저장 창이 뜨지 않게 한다.
 
 use std::rc::Rc;
 
+use dadb_config::ExportSettings;
 use dadb_core::{CsvSeparator, SqlDialect};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -85,6 +86,31 @@ pub enum RerunChoice {
 }
 
 impl ExportChoice {
+    /// 앱 설정에 남은 것과 지난번 테이블 이름으로 만든 창의 처음 값.
+    pub fn remembered(settings: ExportSettings, table: String) -> Self {
+        let ExportSettings {
+            format,
+            separator,
+            encoding,
+        } = settings;
+        Self {
+            format,
+            separator,
+            encoding,
+            table,
+            scope: ExportScope::Result,
+        }
+    }
+
+    /// 앱 설정에 남길 것.
+    pub fn settings(&self) -> ExportSettings {
+        ExportSettings {
+            format: self.format,
+            separator: self.separator,
+            encoding: self.encoding,
+        }
+    }
+
     /// 쓸 것. SQL `INSERT`는 방언을 모르거나 테이블 이름이 비었으면 `None`이다.
     pub fn spec(&self, dialect: Option<SqlDialect>) -> Option<ExportSpec> {
         Some(match self.format {

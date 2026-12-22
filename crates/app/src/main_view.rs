@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FolderId, Keychain, LoadedLayout, PanelFold,
-    PasswordStorage, SecretKind, Settings, UiLayout, connection_label,
+    ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
+    LoadedLayout, PanelFold, PasswordStorage, SecretKind, Settings, UiLayout, connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
@@ -480,6 +480,7 @@ impl MainView {
                 }
                 WorkspaceEvent::EditTarget(tab) => this.edit_target(*tab, window, cx),
                 WorkspaceEvent::SaveEdits(tab) => this.save_edits(*tab, window, cx),
+                WorkspaceEvent::ExportChosen(export) => this.keep_export(*export, cx),
             },
         );
         let mut probe_query = None;
@@ -2703,10 +2704,26 @@ impl MainView {
         open_settings_dialog(window, cx, &form, on_save);
     }
 
+    /// 내보내기 창에서 고른 것을 설정에 남긴다(#123). 같은 것을 다시 고르면 쓰지 않는다. 설정 파일을 아직 읽지 않았으면
+    /// 남기지 않는다. 파일의 다른 설정을 처음 값으로 덮기 때문이다. 파일에 쓰지 못해도 이 실행에는 쓴다.
+    fn keep_export(&mut self, export: ExportSettings, cx: &mut Context<Self>) {
+        let AppSettings { settings, file, .. } = AppSettings::get(cx);
+        if settings.export == export || file == SettingsFile::Unread {
+            return;
+        }
+        let settings = Settings { export, ..settings };
+        save_settings(self.settings_store.as_ref(), settings, cx).detach();
+    }
+
     /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
     /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
     /// 안내를 보이고 열어 둔다.
     fn save_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        // 창에 없는 설정은 지금 값을 지킨다.
+        let settings = Settings {
+            export: AppSettings::export(cx),
+            ..settings
+        };
         let saving = save_settings(self.settings_store.as_ref(), settings, cx);
         let form = self.settings_form.clone();
         cx.spawn_in(window, async move |_, cx| {

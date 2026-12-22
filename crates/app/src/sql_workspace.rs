@@ -15,9 +15,10 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles, SavedWorkspace, TabId,
-    WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace,
-    lock_workspace, read_recent_files, same_path, save_workspace, write_recent_files,
+    ExportSettings, LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles,
+    SavedWorkspace, TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir,
+    load_workspace, lock_workspace, read_recent_files, same_path, save_workspace,
+    write_recent_files,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -27,7 +28,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
-use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ResultPanel};
+use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ExportChosen, ResultPanel};
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
     FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, file_stamp,
@@ -166,6 +167,8 @@ pub enum WorkspaceEvent {
     EditTarget(TabKey),
     /// 결과 패널이 변경을 저장해 달라고 했다(#71).
     SaveEdits(TabKey),
+    /// 내보내기 창에서 고른 것을 앱 설정에 남긴다(#123).
+    ExportChosen(ExportSettings),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -925,6 +928,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
                 cx.emit(WorkspaceEvent::SaveEdits(key));
+            }),
+            cx.subscribe(&results, |_, _, chosen: &ExportChosen, cx| {
+                cx.emit(WorkspaceEvent::ExportChosen(chosen.0));
             }),
         ];
         TabBody::Open {

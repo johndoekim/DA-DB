@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dadb_config::{
-    CompletionSettings, LoadedSettings, Settings, SettingsProblem, read_settings, write_settings,
+    CompletionSettings, ExportSettings, LoadedSettings, Settings, SettingsProblem, read_settings,
+    write_settings,
 };
 use gpui_kit::{App, Global, Task};
 
@@ -53,6 +54,11 @@ impl AppSettings {
     /// 자동완성 설정.
     pub fn completion(cx: &App) -> CompletionSettings {
         Self::get(cx).settings.completion
+    }
+
+    /// 내보내기 창의 처음 값.
+    pub fn export(cx: &App) -> ExportSettings {
+        Self::get(cx).settings.export
     }
 
     /// 사용자가 바꾼 설정 값을 넣는다(파일은 쓰지 않는다).
