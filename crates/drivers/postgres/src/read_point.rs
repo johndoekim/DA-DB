@@ -3,8 +3,9 @@
 //! 서버는 트랜잭션 안의 문장이 취소되면 트랜잭션 전체를 실패시킨다. 되돌려도 잃을 것이 없는 읽기
 //! ([`dadb_core::is_undoable_read`]) 앞에 저장점을 두고, 취소되면 그 앞으로 되돌린다.
 //!
-//! 저장점은 그런 읽기가 이어지는 동안 하나를 함께 쓰고, 다른 문장을 보내기 전에 푼다. 그래서 늘 가장 안쪽에 있어
-//! 사용자의 저장점과 엇갈리지 않고, 쓰기는 저장점 밖에 남는다.
+//! 저장점은 그런 읽기마다 새로 두고, 다음 문장을 보내기 전에 푼다. 그래서 늘 가장 안쪽에 있어 사용자의 저장점과 엇갈리지
+//! 않고, 쓰기와 이미 끝난 읽기는 저장점 밖에 남는다. 끝난 읽기도 밖에 두는 것은 뷰 뒤의 함수처럼 SQL만 보고 가리지
+//! 못하는 쓰기가 있을 수 있어서다.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,7 +45,10 @@ pub(crate) fn prelude(begin: bool, in_transaction: bool, point: Point, undoable:
         (true, _, _, true) => (Some("BEGIN; SAVEPOINT dadb_read"), Point::Open),
         (true, _, _, false) => (Some("BEGIN"), Point::Closed),
         (false, true, Point::Closed, true) => (Some("SAVEPOINT dadb_read"), Point::Open),
-        (false, true, Point::Open, true) => (None, Point::Open),
+        (false, true, Point::Open, true) => (
+            Some("RELEASE SAVEPOINT dadb_read; SAVEPOINT dadb_read"),
+            Point::Open,
+        ),
         (false, true, Point::Open, false) => (Some("RELEASE SAVEPOINT dadb_read"), Point::Closed),
         (false, true, Point::Closed, false) | (false, false, _, _) => (None, Point::Closed),
     };
@@ -75,12 +79,16 @@ impl ReadPoint {
 impl PgConnection {
     /// 문장 하나를 다 받았거나 에러로 끝났다. 취소됐으면 저장점으로 되돌리고, 붙잡아 둔 실패를 상태 칸에 보인다.
     ///
-    /// 아직 응답이 남은 채 놓은 결과(값 해석 실패 등)는 다음 문장 앞에서 되돌린다([`Self::undo_read`]).
+    /// 아직 응답이 남은 채 놓은 결과(값 해석 실패 등)와, 취소 뒤의 상태가 [`crate::ready::SETTLE_LIMIT`] 안에 오지 않은
+    /// 읽기는 다음 문장 앞에서 되돌린다([`Self::undo_read`]). 그때까지 실패를 붙잡아 둔다.
     pub(crate) async fn end_read(&self, error: Option<&QueryError>) {
         if self.ready.is_abandoned() {
             return;
         }
         if matches!(error, Some(QueryError::Cancelled)) {
+            if !self.ready.is_settled() {
+                return;
+            }
             self.undo_read().await;
         }
         self.ready.release_failure();
@@ -120,7 +128,8 @@ impl PgConnection {
                 .map_err(|err| query_error(err, &self.cancel));
             match settled(undone, &self.ready).await {
                 Ok(()) => return,
-                Err(QueryError::Cancelled) => {}
+                // 늦게 닿은 취소다. 취소 표시가 이미 지워졌으면 서버 에러로 보인다.
+                Err(err) if from_server(&err) => {}
                 Err(_) => break,
             }
         }
@@ -148,7 +157,11 @@ mod tests {
                 Some("SAVEPOINT dadb_read"),
                 Open,
             ),
-            ((false, true, Open, true), None, Open),
+            (
+                (false, true, Open, true),
+                Some("RELEASE SAVEPOINT dadb_read; SAVEPOINT dadb_read"),
+                Open,
+            ),
             (
                 (false, true, Open, false),
                 Some("RELEASE SAVEPOINT dadb_read"),

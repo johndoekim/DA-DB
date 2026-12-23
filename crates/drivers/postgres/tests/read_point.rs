@@ -201,6 +201,33 @@ async fn our_savepoint_does_not_change_what_statements_mean() {
     assert_eq!(watch.get(), TransactionStatus::Idle);
 }
 
+/// 뷰 뒤에서 쓰는 함수는 SQL만 보고 알 수 없어 저장점을 두는 읽기가 된다. 그래도 다 받은 읽기가 남긴 것은 그 뒤에 취소한
+/// 읽기와 함께 되돌아가지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_read_does_not_undo_finished_reads() {
+    let (_pg, config) = start_postgres().await;
+    let mut other = connect(&config).await;
+    let other = other.as_mut();
+    command(other, "CREATE TABLE t (a int4)").await;
+    command(
+        other,
+        "CREATE FUNCTION note() RETURNS int4 LANGUAGE sql AS 'INSERT INTO t VALUES (7) RETURNING a'",
+    )
+    .await;
+    command(other, "CREATE VIEW noted AS SELECT note() AS a").await;
+    let writes = "SELECT a FROM noted";
+    assert!(is_undoable_read(writes));
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+
+    command(conn, "BEGIN").await;
+    assert_eq!(ints(conn, writes).await, [7]);
+    cancel_after_first_chunk(conn, false).await;
+    assert_eq!(commit(conn).await, CommandOutcome::Done);
+
+    assert_eq!(committed(other, "t").await, [7]);
+}
+
 /// 취소가 아닌 에러와, 되돌리면 잃는 것이 있을 수 있는 읽기의 취소는 PostgreSQL 그대로 트랜잭션을 실패시킨다.
 #[tokio::test(flavor = "multi_thread")]
 async fn other_failures_still_fail_transaction() {

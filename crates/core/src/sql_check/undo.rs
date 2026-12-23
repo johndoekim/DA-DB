@@ -3,7 +3,8 @@
 //! 서버는 트랜잭션 안의 문장이 취소되면 트랜잭션 전체를 실패시킨다. 읽기 앞에 저장점을 두면 취소한 뒤 그 앞으로
 //! 되돌릴 수 있다. 그때 그 읽기가 남긴 것도 함께 사라지므로, 남기는 것이 없는 읽기에만 쓴다. 모르면 아니라고 본다.
 //!
-//! SQL만 보므로 뷰, 연산자, 형 변환, `행.함수` 표기 뒤에 숨은 함수가 쓰는 것은 가리지 못한다.
+//! SQL만 보므로 뷰, 연산자, 형 변환, `행.함수` 표기 뒤에 숨은 함수와, 내장 함수와 이름이 같은 사용자 함수(`log(text)`)가
+//! 쓰는 것은 가리지 못한다.
 
 use super::lexer::{TokenKind, tokenize};
 use super::{SqlDialect, Statement, code_tokens, statements};
@@ -13,7 +14,7 @@ use crate::complete::{TypeSlot, builtin_functions, builtin_types};
 const ACTING_FUNCTIONS: [&str; 3] = ["PG_CANCEL_BACKEND", "PG_TERMINATE_BACKEND", "SET_CONFIG"];
 
 /// 뒤에 여는 괄호가 와도 함수 호출이 아닌 키워드. 함수 이름으로 쓸 수 없거나 쓰지 않는 것만 둔다.
-const GROUP_KEYWORDS: [&str; 41] = [
+const GROUP_KEYWORDS: [&str; 39] = [
     "ALL",
     "AND",
     "ANY",
@@ -22,7 +23,6 @@ const GROUP_KEYWORDS: [&str; 41] = [
     "BETWEEN",
     "CASE",
     "CAST",
-    "CUBE",
     "DISTINCT",
     "ELSE",
     "EXCEPT",
@@ -43,7 +43,6 @@ const GROUP_KEYWORDS: [&str; 41] = [
     "ON",
     "ONLY",
     "OR",
-    "ROLLUP",
     "ROW",
     "SELECT",
     "SOME",
@@ -105,11 +104,17 @@ impl Statement<'_> {
     fn is_group_keyword(&self, name: usize) -> bool {
         let before = name.checked_sub(1);
         let after = |words: &[&str]| before.is_some_and(|before| self.is_any(before, words));
-        let after_paren = before.is_some_and(|at| self.tokens[at].kind == TokenKind::RParen);
+        let after_kind = |kind| before.is_some_and(|at| self.tokens[at].kind == kind);
+        let after_paren = after_kind(TokenKind::RParen);
+        // 점 뒤의 단어는 스키마를 붙인 이름이다(`app.any(1)`).
+        if after_kind(TokenKind::Dot) {
+            return false;
+        }
         self.is_any(name, &GROUP_KEYWORDS)
             || (name == 0 && self.is_any(name, &["EXPLAIN", "COPY"]))
             || (after_paren && self.is_any(name, &["FILTER", "OVER", "REPEATABLE", "WITH"]))
             || (self.is(name, "BY") && after(&["GROUP", "ORDER", "PARTITION"]))
+            || (self.is_any(name, &["CUBE", "ROLLUP"]) && after(&["BY"]))
             || (self.is(name, "SETS") && after(&["GROUPING"]))
             || (self.is(name, "MATERIALIZED") && after(&["AS", "NOT"]))
             || (self.is_any(name, &["BERNOULLI", "SYSTEM"]) && after(&["TABLESAMPLE"]))
@@ -162,6 +167,8 @@ mod tests {
             "WITH RECURSIVE r (n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
             "SELECT * FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (1)",
             "SELECT a FROM t GROUP BY GROUPING SETS ((a), ())",
+            "SELECT a, grouping(a) FROM t GROUP BY ROLLUP (a, b)",
+            "SELECT a FROM t GROUP BY CUBE (a, b)",
             "SELECT * FROM a JOIN b USING (id) WHERE EXISTS (SELECT 1) LIMIT (5)",
             "SELECT substring(a from 1 for 2) FROM t",
             "SELECT 'nextval(1)', \"for\", $$ f() $$ /* f() */ FROM t",
@@ -194,6 +201,8 @@ mod tests {
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
             "SELECT system('x'), filter (a) FROM t",
             "SELECT DISTINCT ON (a) f(b) FROM t",
+            "SELECT rollup('2026-12'), cube(1, 2)",
+            "SELECT app.any(1), app.coalesce(a), app.over (b) FROM t",
             "COPY (SELECT f(a) FROM t) TO STDOUT",
             "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
             "SELECT * INTO u FROM t",

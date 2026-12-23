@@ -398,12 +398,24 @@ impl ReadyLog {
     /// 더 기록되지 않는다. 기다리는 쪽을 깨우고, 앞으로 기다리지 않게 한다.
     ///
     /// 상태 칸은 "트랜잭션 안"으로 둔다. 앞으로의 상태를 알 수 없으니 잃을 작업이 있다고 보는 쪽이 안전하다. 화면은
-    /// 연결을 버리기 전에 묻고, 오래 열린 결과를 취소하지 않고 받아서 버린다.
+    /// 연결을 버리기 전에 묻는다. 이 연결에서는 저장점으로 되돌리지 못하므로(#122) 트랜잭션 안의 읽기를 취소하면
+    /// 트랜잭션이 실패한다. 서버가 규약을 지키면 여기 오지 않는다.
     pub(crate) fn go_blind(&self) {
         self.server.set(TransactionStatus::InTransaction);
         self.status.set(TransactionStatus::InTransaction);
         self.blind.store(true, Ordering::SeqCst);
         self.arrived.notify_waiters();
+    }
+
+    /// 지금까지 센 에러 응답이 모두 `ReadyForQuery`로 답을 받았는지. 더 올 답이 없는 연결(경계를 잃음, 끊김)도 참이다.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.has_answered(self.errors.load(Ordering::SeqCst))
+    }
+
+    fn has_answered(&self, errors: u64) -> bool {
+        self.answered.load(Ordering::SeqCst) >= errors
+            || self.blind.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
     }
 
     /// 지금까지 센 에러 응답이 모두 `ReadyForQuery`로 답을 받을 때까지 기다린다. 최대 [`SETTLE_LIMIT`]이다.
@@ -416,10 +428,7 @@ impl ReadyLog {
             loop {
                 // 확인하기 전에 만들어 두어야 그사이 온 알림을 놓치지 않는다.
                 let notified = self.arrived.notified();
-                if self.answered.load(Ordering::SeqCst) >= target
-                    || self.blind.load(Ordering::SeqCst)
-                    || self.closed.load(Ordering::SeqCst)
-                {
+                if self.has_answered(target) {
                     return;
                 }
                 notified.await;

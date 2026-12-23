@@ -78,7 +78,8 @@ impl PgConnection {
     /// 놓은 결과나 끝맺는 도중에 버린 읽기가 되돌릴 수 있는 것이었고 트랜잭션을 실패시켰으면 까닭과 상관없이 되돌린다.
     /// 사용자가 보지 못한 에러로 트랜잭션을 잃지 않는다(#122).
     async fn before_send(&self) -> Result<(), QueryError> {
-        let emptied = if self.ready.take_abandoned() {
+        // 붙잡은 실패가 남아 있으면 앞 읽기를 끝맺지 못했다. 그 상태가 늦어도 끝까지 기다려야 되돌릴 수 있다.
+        let emptied = if self.ready.take_abandoned() || self.ready.holds_failure() {
             let result = self
                 .client
                 .batch_execute("")
@@ -89,7 +90,6 @@ impl PgConnection {
             Ok(())
         };
         if self.ready.holds_failure() {
-            self.ready.settle().await;
             self.undo_read().await;
             self.ready.release_failure();
         }
