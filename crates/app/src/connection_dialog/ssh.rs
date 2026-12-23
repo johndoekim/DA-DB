@@ -126,6 +126,14 @@ impl SshForm {
         }
     }
 
+    /// 연결할 때 묻는 비밀값의 종류. 터널을 쓰지 않거나 키체인에 두면 없다.
+    pub fn asked_kind(&self) -> Option<SecretKind> {
+        (self.enabled && self.storage == PasswordStorage::Ask).then_some(match self.auth {
+            SshAuthKind::Password => SecretKind::SshPassword,
+            SshAuthKind::Key => SecretKind::SshPassphrase,
+        })
+    }
+
     fn set_enabled(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.enabled = on;
         self.apply_states(window, cx);
@@ -180,6 +188,12 @@ impl SshForm {
                 state.set_placeholder(hint, window, cx);
             });
         }
+    }
+
+    /// 비밀값을 키체인에 둘지. 화면의 확인란과 같은 길이다.
+    #[cfg(test)]
+    pub fn save_secret(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_save_secret(on, window, cx);
     }
 
     #[cfg(test)]

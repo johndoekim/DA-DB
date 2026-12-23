@@ -2,14 +2,14 @@
 
 use std::sync::atomic::Ordering;
 
-use dadb_config::KNOWN_HOSTS_FILE;
+use dadb_config::{KNOWN_HOSTS_FILE, SecretKind};
 use dadb_core::{AccessMode, SshFailure};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WeakEntity};
 
 use super::ssh_form::fill_bastion;
 use super::{
-    add_connection, button_label, click, disabled, exists, fill, open_form, open_main_view,
+    add_connection, button_label, click, disabled, exists, fill, open_form, open_main_view, press,
     profiles, select, settle, shown,
 };
 use crate::connection_dialog::{ConnectionForm, FormField};
@@ -18,6 +18,9 @@ use crate::fake_tunnel::fake_host_key;
 use crate::main_view::MainView;
 
 const RESULT: &str = "conn-form-test-result";
+/// 테스트에만 쓰는 비밀번호 칸(#124).
+const ASKED: &str = "conn-form-test-password";
+const ASKED_SSH: &str = "conn-form-test-ssh-password";
 
 /// 새 연결 대화상자를 열고 이름과 비밀번호를 넣는다.
 fn new_form(
@@ -259,4 +262,163 @@ fn read_only_test_applies_access(cx: &mut TestAppContext) {
         *state.connect_accesses.lock().unwrap(),
         [AccessMode::ReadOnly]
     );
+}
+
+/// 새 연결 대화상자를 열고 비밀번호를 연결할 때 묻게 한다.
+fn asking_form(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+) -> Entity<ConnectionForm> {
+    let form = new_form(cx, handle, view, "");
+    save_password(cx, handle, &form, false);
+    form
+}
+
+fn save_password(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    form: &Entity<ConnectionForm>,
+    on: bool,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        form.update(cx, |form, cx| form.set_save_password(on, window, cx));
+    })
+    .unwrap();
+}
+
+fn fill_asked(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    form: &Entity<ConnectionForm>,
+    kind: SecretKind,
+    secret: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        form.update(cx, |form, cx| form.fill_asked(kind, secret, window, cx));
+    })
+    .unwrap();
+}
+
+/// 연결할 때 묻는 비밀번호는 칸을 열어 받는다. 칸만 연 누름은 서버에 가지 않는다(로그인 실패를 남기지 않는다, #124).
+#[gpui_kit::test]
+fn asked_password_is_taken_in_dialog(cx: &mut TestAppContext) {
+    let (handle, view, state, fx) = open_main_view(cx);
+    let form = asking_form(cx, handle, &view);
+    assert!(!exists(cx, handle, ASKED));
+
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+
+    assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+    assert!(!exists(cx, handle, RESULT));
+
+    fill_asked(cx, handle, &form, SecretKind::Password, "only for test");
+    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(last_password(&state).as_deref(), Some("only for test"));
+
+    // 저장해도 그 값은 어디에도 남지 않는다.
+    click(cx, handle, "conn-form-save");
+    super::wait_saved(cx, &view);
+    let saved = profiles(cx, &view);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(fx.password(saved[0].id), None);
+    assert!(!fx.file().contains("only for test"), "{}", fx.file());
+}
+
+/// 비워 두고 다시 누르면 빈 비밀번호로 시도한다. 비밀번호가 없는 서버도 테스트할 수 있다.
+#[gpui_kit::test]
+fn empty_asked_password_is_tried(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    asking_form(cx, handle, &view);
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+
+    run_test(cx, handle);
+
+    assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(last_password(&state).as_deref(), Some(""));
+}
+
+/// 칸이 열리면 바로 칠 수 있고, Enter는 테스트를 돌린다. 연결을 저장하지 않는다.
+#[gpui_kit::test]
+fn enter_in_asked_password_runs_the_test(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    let form = asking_form(cx, handle, &view);
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+    fill_asked(cx, handle, &form, SecretKind::Password, "typed pw 2");
+
+    press(cx, handle, "enter");
+    settle(cx, |cx| exists(cx, handle, RESULT));
+
+    assert_eq!(last_password(&state).as_deref(), Some("typed pw 2"));
+    assert!(exists(cx, handle, "conn-form-save"));
+    assert_eq!(profiles(cx, &view).len(), 0);
+}
+
+/// 실패 글에 친 비밀번호가 없고, 비밀번호를 고치면 결과를 지운다.
+#[gpui_kit::test]
+fn asked_password_stays_out_of_the_result(cx: &mut TestAppContext) {
+    let (handle, view, _state, _fx) = open_main_view(cx);
+    let form = asking_form(cx, handle, &view);
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+    fill_asked(cx, handle, &form, SecretKind::Password, "wrong-s3cr3t");
+
+    let text = run_test(cx, handle);
+
+    assert!(text.contains("password authentication failed"), "{text}");
+    assert!(!text.contains("s3cr3t"), "{text}");
+    fill_asked(cx, handle, &form, SecretKind::Password, "other");
+    assert!(!exists(cx, handle, RESULT));
+}
+
+/// 키체인에 두기로 바꾸면 칸이 사라지고 폼의 비밀번호 칸을 쓴다.
+#[gpui_kit::test]
+fn saving_password_closes_the_asked_field(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = open_main_view(cx);
+    let form = asking_form(cx, handle, &view);
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+    fill_asked(cx, handle, &form, SecretKind::Password, "only for test");
+
+    save_password(cx, handle, &form, true);
+    assert!(!exists(cx, handle, ASKED));
+    fill(cx, handle, &form, &[(FormField::Password, "to be saved")]);
+    run_test(cx, handle);
+
+    assert_eq!(last_password(&state).as_deref(), Some("to be saved"));
+    // 다시 묻기로 바꾸면 앞서 친 값은 없다.
+    save_password(cx, handle, &form, false);
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+    assert_eq!(state.connects.load(Ordering::SeqCst), 1);
+}
+
+/// SSH 비밀번호도 묻기로 두면 칸을 함께 연다. 터널을 끄면 그 칸만 사라진다.
+#[gpui_kit::test]
+fn asked_ssh_password_gets_its_own_field(cx: &mut TestAppContext) {
+    let (handle, view, state, fx) = open_main_view(cx);
+    let form = asking_form(cx, handle, &view);
+    fill_bastion(cx, handle, &form, "");
+    cx.update_window(handle, |_, window, cx| {
+        let ssh = form.read(cx).ssh_form().clone();
+        ssh.update(cx, |ssh, cx| ssh.save_secret(false, window, cx));
+    })
+    .unwrap();
+
+    click(cx, handle, "conn-form-test");
+    settle(cx, |cx| exists(cx, handle, ASKED));
+    assert!(exists(cx, handle, ASKED_SSH));
+    assert_eq!(fx.tunnels.log().len(), 0);
+    fill_asked(cx, handle, &form, SecretKind::Password, "db pw");
+    fill_asked(cx, handle, &form, SecretKind::SshPassword, "ssh pw");
+
+    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(last_password(&state).as_deref(), Some("db pw"));
+
+    click(cx, handle, "conn-form-ssh-enabled");
+    assert!(exists(cx, handle, ASKED));
+    assert!(!exists(cx, handle, ASKED_SSH));
 }
