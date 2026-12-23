@@ -349,15 +349,10 @@ pub async fn connect(
 ) -> Result<(Session, UnboundedReceiver<SessionEvent>), ConnectError> {
     let dialect = driver.dialect();
     let access = config.access;
-    let keeps = driver.read_cancel_keeps_transaction();
+    let rules = Arc::clone(&driver);
     let task = runtime::spawn(async move {
         let connection = driver.connect(&config).await?;
-        Ok::<_, ConnectError>(start_session(
-            connection,
-            options,
-            None,
-            (dialect, access, keeps),
-        ))
+        Ok::<_, ConnectError>(start_session(connection, options, None, (access, rules)))
     })
     .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
     let started = task.await.ok_or_else(aborted)??;
@@ -422,7 +417,7 @@ pub async fn open(
 ) -> Result<Opened, ConnectError> {
     let dialect = driver.dialect();
     let access = config.access;
-    let keeps = driver.read_cancel_keeps_transaction();
+    let rules = Arc::clone(&driver);
     let task = runtime::spawn(async move {
         let (editor, editor_tunnel, tree_tunnel) = match tunnel {
             None => (driver.connect(&config).await?, None, None),
@@ -438,7 +433,7 @@ pub async fn open(
                 (editor, Some(opened.editor), Some(opened.tree))
             }
         };
-        let started = start_session(editor, options, editor_tunnel, (dialect, access, keeps));
+        let started = start_session(editor, options, editor_tunnel, (access, rules));
         // 트리 연결은 서버에 다른 앱 이름으로 알린다(연결 목록에서 에디터 연결과 가린다).
         config.purpose = ConnectionPurpose::Catalog;
         let catalog = runtime::spawn(async move {
@@ -532,7 +527,7 @@ struct Started {
     transaction: Arc<TransactionWatch>,
     commit: CommitMode,
     draining: Arc<Draining>,
-    read_cancel_keeps_transaction: bool,
+    driver: Arc<dyn Driver>,
 }
 
 impl Started {
@@ -555,19 +550,19 @@ impl Started {
             access,
             commit: self.commit,
             draining: self.draining,
-            read_cancel_keeps_transaction: self.read_cancel_keeps_transaction,
+            driver: self.driver,
         };
         (session, self.events)
     }
 }
 
 /// 연결 하나로 세션 작업을 띄운다. tokio 런타임 안에서 부른다. `tunnel`은 이 연결의 길이고, 끊긴 까닭을 물을 때
-/// 쓴다. `dialect`와 `access`는 오래 열린 결과를 닫는 방법을 정할 때 쓴다.
+/// 쓴다. `access`와 `driver`(방언, 능력)는 열린 결과를 닫는 방법을 정할 때 쓴다.
 fn start_session(
     connection: Box<dyn Connection>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
-    (dialect, access, read_cancel_keeps_transaction): (SqlDialect, AccessMode, bool),
+    (access, driver): (AccessMode, Arc<dyn Driver>),
 ) -> Started {
     let (event_tx, events) = unbounded_channel();
     // 문은 세션이 끝난 뒤에도 남을 수 있어 약한 송신자만 든다. 이벤트 채널이 닫히는 것이 세션이 끝났다는 알림이다.
@@ -587,10 +582,10 @@ fn start_session(
     let draining = Arc::new(Draining::default());
     let (commands, command_rx) = unbounded_channel();
     let close_rule = CloseRule {
-        dialect,
+        dialect: driver.dialect(),
         access,
         transaction: Arc::clone(&transaction),
-        read_cancel_keeps_transaction,
+        driver: Arc::clone(&driver),
     };
     tokio::spawn(run_session(
         connection,
@@ -609,7 +604,7 @@ fn start_session(
         transaction,
         commit,
         draining,
-        read_cancel_keeps_transaction,
+        driver,
     }
 }
 
@@ -630,8 +625,8 @@ pub struct Session {
     commit: CommitMode,
     /// 취소하지 않고 남은 행을 받아서 버리는 중인 결과의 SQL(22-1).
     draining: Arc<Draining>,
-    /// 드라이버 능력: 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다(#63).
-    read_cancel_keeps_transaction: bool,
+    /// 문장을 취소해도 트랜잭션이 남는지 묻는다(#63, #122).
+    driver: Arc<dyn Driver>,
 }
 
 impl Session {
@@ -667,10 +662,10 @@ impl Session {
         self.draining.get()
     }
 
-    /// 드라이버 능력([`dadb_core::Driver::read_cancel_keeps_transaction`]). 실행 중인 문장을 취소하면 트랜잭션을
+    /// 드라이버 능력([`dadb_core::Driver::cancel_keeps_transaction`]). 실행 중인 문장 `sql`을 취소하면 트랜잭션을
     /// 잃는지 볼 때 쓴다.
-    pub fn read_cancel_keeps_transaction(&self) -> bool {
-        self.read_cancel_keeps_transaction
+    pub fn cancel_keeps_transaction(&self, sql: &str) -> bool {
+        self.driver.cancel_keeps_transaction(sql)
     }
 }
 
@@ -836,8 +831,8 @@ struct CloseRule {
     access: AccessMode,
     /// 결과를 받는 동안에는 그 문장 앞의 상태다.
     transaction: Arc<TransactionWatch>,
-    /// 드라이버 능력: 트랜잭션 안의 읽기를 취소해도 트랜잭션이 남는다.
-    read_cancel_keeps_transaction: bool,
+    /// 문장을 취소해도 트랜잭션이 남는지 묻는다.
+    driver: Arc<dyn Driver>,
 }
 
 impl CloseRule {
@@ -848,7 +843,7 @@ impl CloseRule {
             self.access,
             sql,
             self.transaction.get(),
-            self.read_cancel_keeps_transaction,
+            self.driver.cancel_keeps_transaction(sql),
         )
     }
 }
@@ -2870,7 +2865,7 @@ mod tests {
             let driver = FakeDriver::default();
             let state = Arc::clone(&driver.state);
             state
-                .read_cancel_keeps_transaction
+                .cancel_keeps_transaction
                 .store(keeps, Ordering::SeqCst);
             let (session, mut events) =
                 connect(Arc::new(driver), config("pw"), SessionOptions::default())

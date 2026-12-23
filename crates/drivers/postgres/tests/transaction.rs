@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use common::tls::{TestCa, TlsProtocol, Validity, ssl_in_use, start_tls_postgres};
 use common::{
     CHUNK, NetConfig, all_rows, backend_pid, cancel_during, command, connect, first_chunk,
-    observer, start_postgres,
+    observer, start_postgres, wait_until,
 };
 
 /// 10만 행, 행마다 긴 글자 열이 있는 결과. 소켓 읽기와 TLS 레코드 경계에 메시지가 걸친다.
@@ -250,6 +250,7 @@ async fn failed_commit_is_idle() {
     assert_eq!(watch.get(), TransactionStatus::Idle);
 }
 
+/// 저장점을 두지 않는 문장(따옴표로 쓴 함수 이름을 몰라서)을 취소한다.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_in_transaction_is_failed_at_once() {
     let (_pg, config) = start_postgres().await;
@@ -262,7 +263,7 @@ async fn cancel_in_transaction_is_failed_at_once() {
     command(&mut *conn, "BEGIN").await;
     cancel.reset();
     let (result, _) = cancel_during(
-        first_chunk(&mut *conn, "SELECT pg_sleep(30)"),
+        first_chunk(&mut *conn, r#"SELECT "pg_sleep"(30)"#),
         &*cancel,
         &observer,
         pid,
@@ -342,10 +343,13 @@ async fn tls_connection_tracks_status() {
 /// 에러 응답 뒤의 `ReadyForQuery`를 늦게 넘기는 시간. 드라이버가 기다리는 상한(1초)보다 짧다.
 const LATE_READY: Duration = Duration::from_millis(200);
 
-/// 서버가 보내는 메시지를 하나씩 넘기되, 에러 응답 바로 뒤의 `ReadyForQuery`는 [`LATE_READY`] 늦게 넘기는 프록시.
+/// 드라이버가 기다리는 상한(1초)보다 늦게 넘기는 시간.
+const TOO_LATE_READY: Duration = Duration::from_millis(1500);
+
+/// 서버가 보내는 메시지를 하나씩 넘기되, 에러 응답 바로 뒤의 `ReadyForQuery`는 `late`만큼 늦게 넘기는 프록시.
 /// 실제 네트워크에서 에러 응답과 상태가 따로 닿는 경우를 만든다. 서버가 보내는 모든 바이트가 메시지 틀을 갖도록
 /// TLS 모드 `Disable`로만 쓴다(`SSLRequest`의 한 바이트 답이 없다).
-async fn start_late_ready_proxy(host: String, port: u16) -> u16 {
+async fn start_late_ready_proxy(host: String, port: u16, late: Duration) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("프록시가 포트를 열 수 있어야 한다");
@@ -355,13 +359,13 @@ async fn start_late_ready_proxy(host: String, port: u16) -> u16 {
         .port();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
-            tokio::spawn(relay_late_ready(client, host.clone(), port));
+            tokio::spawn(relay_late_ready(client, host.clone(), port, late));
         }
     });
     proxy_port
 }
 
-async fn relay_late_ready(client: TcpStream, host: String, port: u16) {
+async fn relay_late_ready(client: TcpStream, host: String, port: u16, late: Duration) {
     let server = TcpStream::connect((host.as_str(), port))
         .await
         .expect("프록시가 서버에 닿아야 한다");
@@ -384,7 +388,7 @@ async fn relay_late_ready(client: TcpStream, host: String, port: u16) {
             break;
         }
         if kind == b'Z' && previous == b'E' {
-            tokio::time::sleep(LATE_READY).await;
+            tokio::time::sleep(late).await;
         }
         previous = kind;
         if client_write.write_all(&message).await.is_err() {
@@ -399,55 +403,153 @@ type PostgresContainer = testcontainers_modules::testcontainers::ContainerAsync<
 >;
 
 /// [`start_late_ready_proxy`]를 거치는 연결 설정. 컨테이너를 버리면 지우므로 함께 돌려준다.
-async fn late_ready_config() -> (PostgresContainer, ConnectionConfig) {
+async fn late_ready_config(late: Duration) -> (PostgresContainer, ConnectionConfig) {
     let (pg, mut config) = start_postgres().await;
     config.net().tls = TlsMode::Disable;
     config.net().port =
-        start_late_ready_proxy(config.net_ref().host.clone(), config.net_ref().port).await;
+        start_late_ready_proxy(config.net_ref().host.clone(), config.net_ref().port, late).await;
     config.net().host = "127.0.0.1".into();
     (pg, config)
 }
 
 /// [`start_late_ready_proxy`]를 거쳐 연결한다.
 async fn connect_with_late_ready() -> (PostgresContainer, Box<dyn Connection>) {
-    let (pg, config) = late_ready_config().await;
+    let (pg, config) = late_ready_config(LATE_READY).await;
     let conn = connect(&config).await;
     (pg, conn)
 }
 
-/// 첫 묶음은 바로 오고 그 뒤 서버가 잠드는 결과.
+/// 첫 묶음은 바로 오고 그 뒤 서버가 잠드는 결과. 되돌려도 잃을 것이 없어 저장점을 둔다(#122).
 const ROWS_THEN_SLEEP: &str =
     "SELECT g FROM generate_series(1, 5000) g UNION ALL SELECT 0 FROM pg_sleep(30)";
 
+/// 위와 같은 결과. 따옴표로 쓴 함수 이름을 몰라 저장점을 두지 않는다.
+const UNKNOWN_ROWS_THEN_SLEEP: &str =
+    r#"SELECT g FROM generate_series(1, 5000) g UNION ALL SELECT 0 FROM "pg_sleep"(30)"#;
+
+/// 결과를 끝까지 받는다.
+async fn all_chunks(conn: &mut dyn Connection, sql: &str) -> Result<(), QueryError> {
+    let Execution::Rows(mut stream) = conn.execute(sql).await? else {
+        panic!("열이 있는 결과여야 한다");
+    };
+    while stream.next_chunk(CHUNK).await?.is_some() {}
+    Ok(())
+}
+
 /// 결과를 연 채 다시 실행하는 앱의 차례다. 열린 결과를 버리고 취소한 뒤, 취소가 서버에 닿으면 COMMIT을 보낸다.
 /// 프록시가 취소 뒤의 실패 상태를 늦게 넘겨, COMMIT을 보낼 때 칸이 아직 "트랜잭션 안"인 경우를 만든다. 그 때를
-/// 맞추는지는 확인하지 않는다(시간에 기대게 된다). 어느 쪽이든 COMMIT은 롤백됐다고 알려야 한다.
+/// 맞추는지는 확인하지 않는다(시간에 기대게 된다). 어느 쪽이든 COMMIT은 저장점을 두지 않은 결과면 롤백됐다고 알리고,
+/// 둔 결과면 커밋된다(#122).
 #[tokio::test(flavor = "multi_thread")]
-async fn commit_after_cancelled_result_is_rolled_back() {
-    let (_pg, config) = late_ready_config().await;
+async fn commit_after_cancelled_result_tells_what_happened() {
+    let (_pg, config) = late_ready_config(LATE_READY).await;
     let observer = observer(&config).await;
     let mut conn = connect(&config).await;
     let watch = conn.transaction_watch();
     let cancel = conn.cancel_handle();
     let pid = backend_pid(&mut *conn).await;
 
-    command(&mut *conn, "BEGIN").await;
+    for (sql, expected) in [
+        (UNKNOWN_ROWS_THEN_SLEEP, CommandOutcome::CommitRolledBack),
+        (ROWS_THEN_SLEEP, CommandOutcome::Done),
+    ] {
+        command(&mut *conn, "BEGIN").await;
+        cancel.reset();
+        let (first, _) =
+            cancel_during(first_chunk(&mut *conn, sql), &*cancel, &observer, pid).await;
+        assert!(matches!(first, Ok(Some(_))), "{first:?}");
+        cancel.reset();
+
+        assert_eq!(outcome(&mut *conn, "COMMIT").await, expected, "{sql}");
+        assert_eq!(watch.get(), TransactionStatus::Idle);
+    }
+}
+
+/// 취소한 읽기를 끝맺는 도중에(실패 상태를 기다리고 되돌리는 사이) 세션이 `next_chunk`를 버린다(#122). 이어서 부르면
+/// 취소를 한 번 돌려주고, 결과를 그대로 놓으면 다음 문장이 되돌린다. 어느 쪽이든 앞의 쓰기가 커밋된다.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_read_is_still_undone() {
+    let (_pg, config) = late_ready_config(LATE_READY).await;
+    let observer = observer(&config).await;
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    let pid = backend_pid(conn).await;
+    command(conn, "CREATE TABLE t (a int4)").await;
+
+    for (rows, keeps_reading) in [(1, true), (2, false)] {
+        command(conn, "BEGIN").await;
+        command(conn, "INSERT INTO t VALUES (1)").await;
+        cancel.reset();
+        let Execution::Rows(mut stream) = conn.execute(ROWS_THEN_SLEEP).await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        wait_until(
+            &observer,
+            pid,
+            |a| a.and_then(|a| a.wait_event.as_deref()) == Some("PgSleep"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("쿼리가 pg_sleep에 들어가야 한다");
+        cancel.cancel().await.unwrap();
+
+        // 상태가 늦게 오는 시간보다 짧게 기다리다 버리기를 되풀이한다.
+        let mut interrupted = 0;
+        let ended = loop {
+            match tokio::time::timeout(LATE_READY / 10, stream.next_chunk(CHUNK)).await {
+                Err(_) => {
+                    interrupted += 1;
+                    if !keeps_reading && interrupted == 3 {
+                        break None;
+                    }
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(end) => break Some(end),
+            }
+            assert_eq!(watch.get(), TransactionStatus::InTransaction);
+        };
+        assert!(interrupted > 0, "기다리는 사이에 버려야 한다");
+        if keeps_reading {
+            assert!(
+                matches!(ended, Some(Err(QueryError::Cancelled))),
+                "{ended:?}"
+            );
+            assert!(matches!(stream.next_chunk(CHUNK).await, Ok(None)));
+        }
+        drop(stream);
+        cancel.reset();
+
+        assert_eq!(outcome(conn, "COMMIT").await, CommandOutcome::Done);
+        assert_eq!(all_rows(conn, "SELECT a FROM t").await.len(), rows);
+    }
+}
+
+/// 취소한 뒤의 실패 상태가 드라이버가 기다리는 상한보다 늦게 온다(#122). 취소는 상한에서 돌려주고, 되돌리기는 다음 문장이
+/// 그 상태를 기다렸다가 마저 한다. 앞의 쓰기가 커밋된다.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_survives_very_late_ready() {
+    let (_pg, config) = late_ready_config(TOO_LATE_READY).await;
+    let observer = observer(&config).await;
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    let watch = conn.transaction_watch();
+    let cancel = conn.cancel_handle();
+    let pid = backend_pid(conn).await;
+    command(conn, "CREATE TABLE t (a int4)").await;
+
+    command(conn, "BEGIN").await;
+    command(conn, "INSERT INTO t VALUES (1)").await;
     cancel.reset();
-    let (first, _) = cancel_during(
-        first_chunk(&mut *conn, ROWS_THEN_SLEEP),
-        &*cancel,
-        &observer,
-        pid,
-    )
-    .await;
-    assert!(matches!(first, Ok(Some(_))), "{first:?}");
+    let (read, _) =
+        cancel_during(all_chunks(conn, ROWS_THEN_SLEEP), &*cancel, &observer, pid).await;
+    assert!(matches!(read, Err(QueryError::Cancelled)), "{read:?}");
+    assert_eq!(watch.get(), TransactionStatus::InTransaction);
     cancel.reset();
 
-    assert_eq!(
-        outcome(&mut *conn, "COMMIT").await,
-        CommandOutcome::CommitRolledBack
-    );
-    assert_eq!(watch.get(), TransactionStatus::Idle);
+    assert_eq!(outcome(conn, "COMMIT").await, CommandOutcome::Done);
+    assert_eq!(all_rows(conn, "SELECT a FROM t").await.len(), 1);
 }
 
 /// 다 받지 않은 결과를 버린 뒤 다음 문장이 prepare에서 실패한다(앱에서 흔한 흐름). 버린 결과의 `ReadyForQuery`가

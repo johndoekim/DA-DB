@@ -82,7 +82,7 @@ impl Driver for MySqlDriver {
     }
 
     /// `KILL QUERY`는 그 문장만 멈추고 트랜잭션과 앞의 변경을 남긴다.
-    fn read_cancel_keeps_transaction(&self) -> bool {
+    fn cancel_keeps_transaction(&self, _sql: &str) -> bool {
         true
     }
 

@@ -46,13 +46,15 @@ pub trait Driver: Send + Sync {
     async fn connect(&self, config: &ConnectionConfig)
     -> Result<Box<dyn Connection>, ConnectError>;
 
-    /// 트랜잭션 안에서 읽기 문장을 취소해도 트랜잭션이 남는지(#63, 54-3). 화면은 트랜잭션 안의 열린 결과를
-    /// 닫을 때 이 값이 참이면 취소하고, 거짓이면 남은 행을 받아서 버린다. 쓰기 문장은 이 값과 상관없이 취소하지
+    /// 트랜잭션 안에서 `sql`을 취소해도 트랜잭션이 남고 그 앞의 일도 그대로인지(#63, 54-3). 화면은 트랜잭션 안의 열린
+    /// 결과를 닫을 때 이 값이 참이면 취소하고, 거짓이면 남은 행을 받아서 버린다. 쓰기 결과는 이 값과 상관없이 취소하지
     /// 않는다(쓰기를 잃는다).
     ///
-    /// 기본값은 거짓(받아서 버린다, 안전 쪽)이다. PostgreSQL 서버는 트랜잭션 안의 취소가 트랜잭션 전체를 실패시켜
-    /// 거짓이다. MySQL·SQLite는 읽기 취소가 그 문장만 멈춰 참이다.
-    fn read_cancel_keeps_transaction(&self) -> bool {
+    /// 기본값은 거짓(받아서 버린다, 안전 쪽)이다. MySQL·SQLite·SQL Server는 취소가 그 문장만 멈춰 늘 참이다. PostgreSQL
+    /// 서버는 트랜잭션 안의 취소가 트랜잭션 전체를 실패시키므로, 드라이버가 저장점으로 되돌릴 수 있는 읽기만 참이다
+    /// (#122).
+    fn cancel_keeps_transaction(&self, sql: &str) -> bool {
+        let _ = sql;
         false
     }
 

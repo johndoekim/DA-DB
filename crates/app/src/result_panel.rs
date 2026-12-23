@@ -2324,7 +2324,7 @@ impl ResultPanel {
                 });
             }
             // 사용자가 고르지 않은 이유로 멈췄다. 결과가 아직 열려 있으면 닫는다. 취소할지는 세션이 열린 결과 닫기
-            // 규칙으로 정한다(#63: 쓰기나 PostgreSQL 트랜잭션 안의 결과는 취소하지 않고 남은 행을 받아서 버린다).
+            // 규칙으로 정한다(#63: 취소하면 쓰기나 트랜잭션을 잃는 결과는 취소하지 않고 남은 행을 받아서 버린다).
             FromWriter::Failed(reason) => {
                 self.export = None;
                 self.live.update(cx, |table, cx| {

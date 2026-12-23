@@ -433,9 +433,7 @@ fn rerun_over_running_read_in_transaction_asks(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn rerun_over_running_read_keeps_transaction_without_asking(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = open_main_view(cx);
-    state
-        .read_cancel_keeps_transaction
-        .store(true, Ordering::SeqCst);
+    state.cancel_keeps_transaction.store(true, Ordering::SeqCst);
     let status = connect_with(cx, handle, &view, &state, "pw");
     assert!(matches!(status, ConnectionStatus::Connected { .. }));
     run_sql(cx, handle, &view, "begin");

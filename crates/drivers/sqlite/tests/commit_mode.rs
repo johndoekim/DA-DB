@@ -78,13 +78,18 @@ async fn catalog_connection_is_always_auto() {
     assert_eq!(conn.transaction_watch().get(), TransactionStatus::Idle);
     assert_eq!(rows_in_t(&db), 1);
     // 읽기 취소는 그 문장만 멈춘다(54-3).
-    assert!(dadb_core::Driver::read_cancel_keeps_transaction(
-        &dadb_driver_sqlite::SqliteDriver
-    ));
+    // 읽기 취소는 트랜잭션을 남기고, 쓰기 취소는 트랜잭션 전체를 되돌린다.
+    for (sql, keeps) in [("SELECT 1", true), ("INSERT INTO t VALUES (1)", false)] {
+        assert_eq!(
+            dadb_core::Driver::cancel_keeps_transaction(&dadb_driver_sqlite::SqliteDriver, sql),
+            keeps,
+            "{sql}"
+        );
+    }
 }
 
 /// 트랜잭션 안의 읽기를 취소해도 트랜잭션과 앞의 쓰기가 남는다. 열린 결과 닫기 규칙이 SQLite 엔진에서 트랜잭션 안 읽기를
-/// 취소하는 근거다(`read_cancel_keeps_transaction`, 54-3, #63 최종 검토).
+/// 취소하는 근거다(`cancel_keeps_transaction`, 54-3, #63 최종 검토).
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_read_keeps_transaction_and_earlier_write() {
     let db = Db::new(&format!(

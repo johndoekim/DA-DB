@@ -3,7 +3,6 @@
 //! 서버는 줄마다 `CopyData` 메시지 하나를 보낸다. 형식과 선택지는 문장에서 읽고([`copy_layout`]), 열 이름은 `HEADER`면
 //! 첫 줄, 아니면 같은 열을 내는 조회를 준비해서 얻는다([`copy_source_query`]). 값은 모두 글자다.
 
-use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -13,10 +12,12 @@ use dadb_core::{
     ResultChunk, ResultStream, Value, copy_layout, copy_source_query, decode_copy_line,
 };
 use futures_util::StreamExt as _;
-use tokio_postgres::{Client, CopyOutStream};
+use tokio_postgres::CopyOutStream;
 
 use crate::cancel::PgCancelHandle;
-use crate::connection::{PREALLOC_MAX_ROWS, StreamState, note_read_error, settled, unexpected};
+use crate::connection::{
+    PREALLOC_MAX_ROWS, PgConnection, StreamState, note_read_error, settled, unexpected,
+};
 use crate::error::query_error;
 use crate::ready::ReadyLog;
 
@@ -28,11 +29,10 @@ const LINE_COLUMN: &str = "COPY";
 
 /// `COPY … TO STDOUT`을 실행하고 첫 줄까지 읽어 열을 정한다.
 pub(crate) async fn execute<'c>(
-    client: &'c Client,
-    cancel: &Arc<PgCancelHandle>,
-    ready: &Arc<ReadyLog>,
+    conn: &'c PgConnection,
     sql: &str,
 ) -> Result<Execution<'c>, QueryError> {
+    let (client, cancel, ready) = (&conn.client, &*conn.cancel, &*conn.ready);
     let to_query_error = |err| query_error(err, cancel);
     let layout = copy_layout(sql).unwrap_or(CopyLayout::Lines);
     let header = matches!(&layout, CopyLayout::Columns(options) if options.header);
@@ -104,10 +104,9 @@ pub(crate) async fn execute<'c>(
         layout,
         columns,
         first,
-        cancel: Arc::clone(cancel),
-        ready: Arc::clone(ready),
+        conn,
         state,
-        _connection: PhantomData,
+        failure: None,
     })))
 }
 
@@ -148,18 +147,18 @@ struct PgCopyStream<'c> {
     columns: Arc<[ColumnInfo]>,
     /// 열을 정하려고 먼저 읽은 첫 데이터 줄.
     first: Option<Bytes>,
-    cancel: Arc<PgCancelHandle>,
-    ready: Arc<ReadyLog>,
+    /// `execute`가 연결을 `&mut`로 빌려, 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못한다.
+    conn: &'c PgConnection,
     state: StreamState,
-    /// 결과가 열려 있는 동안 같은 연결로 다음 문장을 실행하지 못하게 연결을 빌린다.
-    _connection: PhantomData<&'c mut ()>,
+    /// 결과를 끝낸 에러. 돌려주기 전에 되돌리는 동안 `next_chunk`가 버려질 수 있어 여기 둔다.
+    failure: Option<QueryError>,
 }
 
 /// 끝까지 읽기 전에 버려지면 연결에 알린다(27-12).
 impl Drop for PgCopyStream<'_> {
     fn drop(&mut self) {
         if self.state == StreamState::Open {
-            self.ready.abandon();
+            self.conn.ready.abandon();
         }
     }
 }
@@ -175,7 +174,7 @@ impl PgCopyStream<'_> {
             let line = if let Some(line) = self.first.take() {
                 line
             } else if let Some(line) = self.lines.next().await {
-                line.map_err(|err| query_error(err, &self.cancel))?
+                line.map_err(|err| query_error(err, &self.conn.cancel))?
             } else {
                 self.state = StreamState::Finished;
                 break;
@@ -214,15 +213,23 @@ impl ResultStream for PgCopyStream<'_> {
     }
 
     async fn next_chunk(&mut self, limit: ChunkLimit) -> Result<Option<ResultChunk>, QueryError> {
-        if self.state == StreamState::Finished {
-            return Ok(None);
+        if self.state == StreamState::Open {
+            match self.collect(limit).await {
+                Ok(chunk) => {
+                    if self.state == StreamState::Finished {
+                        self.conn.end_read(None).await;
+                    }
+                    return Ok(chunk);
+                }
+                Err(err) => {
+                    note_read_error(&err, &self.conn.ready);
+                    self.state = StreamState::Finished;
+                    self.failure = Some(err);
+                }
+            }
         }
-        let result = self.collect(limit).await;
-        if let Err(err) = &result {
-            note_read_error(err, &self.ready);
-            self.state = StreamState::Finished;
-        }
-        settled(result, &self.ready).await
+        self.conn.end_failed(&mut self.failure).await?;
+        Ok(None)
     }
 
     fn finished(&self) -> bool {

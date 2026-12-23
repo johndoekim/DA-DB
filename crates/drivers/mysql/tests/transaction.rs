@@ -173,7 +173,7 @@ async fn checks(server: Server) {
     commit_after_statement_error(conn).await;
     commit_after_deadlock(&running).await;
     manual_commit_mode(&running).await;
-    read_cancel_keeps_transaction(&running).await;
+    cancelled_read_keeps_transaction(&running).await;
 }
 
 /// 서버가 KILL을 받으면 1317로 멈추는, 오래 걸리는 읽기(행마다 5초). `tests/cancel.rs`의 문장과 같은 꼴이다.
@@ -181,8 +181,8 @@ const LONG_READ: &str = "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION A
      UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6) AS t WHERE SLEEP(5) = 0";
 
 /// 트랜잭션 안의 읽기를 취소해도(KILL QUERY) 트랜잭션과 앞의 쓰기가 남는다. 열린 결과 닫기 규칙이 MySQL·MariaDB 서버에서
-/// 트랜잭션 안 읽기를 취소하는 근거다(`read_cancel_keeps_transaction`, 54-3, #63 최종 검토).
-async fn read_cancel_keeps_transaction(running: &Running) {
+/// 트랜잭션 안 읽기를 취소하는 근거다(`cancel_keeps_transaction`, 54-3, #63 최종 검토).
+async fn cancelled_read_keeps_transaction(running: &Running) {
     let config = running.config().await;
     let mut conn = connect(&config).await;
     let mut other = connect(&config).await;
@@ -300,7 +300,8 @@ async fn manual_commit_mode(running: &Running) {
     command(tree.as_mut(), "INSERT INTO mc VALUES (4)").await;
     assert_eq!(tree.transaction_watch().get(), TransactionStatus::Idle);
     // KILL QUERY는 그 문장만 멈춘다(54-3).
-    assert!(dadb_core::Driver::read_cancel_keeps_transaction(
-        &dadb_driver_mysql::MySqlDriver
+    assert!(dadb_core::Driver::cancel_keeps_transaction(
+        &dadb_driver_mysql::MySqlDriver,
+        "SELECT 1"
     ));
 }

@@ -35,6 +35,7 @@ mod secrets;
 mod sort;
 mod source;
 pub(crate) mod tsql;
+mod undo;
 
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use module_name::rename_module;
@@ -42,6 +43,7 @@ pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use sort::server_sort_sql;
 pub use source::source_relation;
 pub(crate) use source::source_relation_name;
+pub use undo::is_undoable_read;
 
 use std::borrow::Cow;
 use std::ops::Range;

@@ -1,4 +1,5 @@
-//! 기록용 측정(#117): 에디터 실행 한 번의 시간, 첫 묶음까지의 시간, 10만 행 받기. 실행할 때만 돈다:
+//! 기록용 측정(#117, #122): 에디터 실행 한 번의 시간, 첫 묶음까지의 시간, 10만 행 받기. 트랜잭션 밖과 안에서 잰다.
+//! 실행할 때만 돈다:
 //! `cargo test --release -p dadb-driver-postgres --test run_timing -- --ignored --nocapture`
 //!
 //! 바꾸기 전과 견줄 때는 두 빌드의 실행 파일을 번갈아 돌린다.
@@ -8,7 +9,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{CHUNK, connect, first_chunk, start_postgres};
+use common::{CHUNK, command, connect, first_chunk, start_postgres};
 use dadb_core::{Connection, Execution};
 
 const SHORT_ROUNDS: usize = 500;
@@ -43,6 +44,7 @@ async fn run(conn: &mut dyn Connection, sql: &str) -> (Duration, Duration, usize
 async fn run_timing() {
     let (_pg, config) = start_postgres().await;
     let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
     let columns: Vec<String> = (1..=100).map(|i| format!("g + {i} AS c{i}")).collect();
     let wide = format!("SELECT {} FROM generate_series(1, 1) g", columns.join(", "));
     let large = format!(
@@ -50,31 +52,60 @@ async fn run_timing() {
     );
     // 서버와 연결을 데운다.
     for sql in ["SELECT 1", &wide, &large] {
-        run(&mut *conn, sql).await;
+        run(conn, sql).await;
     }
 
-    for (name, sql, rounds) in [
-        ("short", "SELECT 1", SHORT_ROUNDS),
-        ("wide", wide.as_str(), WIDE_ROUNDS),
-    ] {
+    for prefix in ["", "tx_"] {
+        if !prefix.is_empty() {
+            // 트랜잭션 안의 읽기에는 저장점을 둔다(#122).
+            command(conn, "BEGIN").await;
+        }
+        for (name, time) in measure(conn, &wide, &large).await {
+            println!("{prefix}{name}_us={}", time.as_micros());
+        }
+    }
+    // 읽기가 이어지지 않으면 읽기마다 저장점을 새로 두고 푼다.
+    let mut times = Vec::with_capacity(SHORT_ROUNDS);
+    for _ in 0..SHORT_ROUNDS {
+        let start = Instant::now();
+        command(conn, "SET LOCAL application_name = 'timing'").await;
+        run(conn, "SELECT 1").await;
+        times.push(start.elapsed());
+    }
+    println!("tx_pair_us={}", median(times).as_micros());
+    command(conn, "COMMIT").await;
+}
+
+/// 짧은 문장, 열이 많은 문장, 큰 결과(첫 묶음과 전체)를 잰다.
+async fn measure(
+    conn: &mut dyn Connection,
+    wide: &str,
+    large: &str,
+) -> [(&'static str, Duration); 4] {
+    let mut medians = Vec::with_capacity(2);
+    for (sql, rounds) in [("SELECT 1", SHORT_ROUNDS), (wide, WIDE_ROUNDS)] {
         let mut times = Vec::with_capacity(rounds);
         for _ in 0..rounds {
-            times.push(run(&mut *conn, sql).await.1);
+            times.push(run(conn, sql).await.1);
         }
-        println!("{name}_us={}", median(times).as_micros());
+        medians.push(median(times));
     }
     let (mut firsts, mut totals) = (Vec::new(), Vec::new());
     for _ in 0..LARGE_ROUNDS {
-        let (first, total, rows) = run(&mut *conn, &large).await;
+        let (first, total, rows) = run(conn, large).await;
         assert_eq!(rows, LARGE_ROWS);
         firsts.push(first);
         totals.push(total);
     }
-    println!("first_us={}", median(firsts).as_micros());
-    println!("large_us={}", median(totals).as_micros());
     // 받다가 놓은 뒤에도 이어서 쓴다.
-    first_chunk(&mut *conn, &large)
+    first_chunk(conn, large)
         .await
         .expect("첫 묶음을 받아야 한다");
-    run(&mut *conn, "SELECT 1").await;
+    run(conn, "SELECT 1").await;
+    [
+        ("short", medians[0]),
+        ("wide", medians[1]),
+        ("first", median(firsts)),
+        ("large", median(totals)),
+    ]
 }

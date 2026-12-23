@@ -70,8 +70,8 @@ pub use sql_check::{
     ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, SqlDialect, StatementInsertion,
     begins_implicitly, client_copy, copy_layout, copy_source_query, create_index_terms,
     create_table_columns, create_trigger_shape, find_risks, insert_after_statement, is_commit,
-    is_read_only_sql, lifts_read_only, mask_secrets, rename_module, server_sort_sql,
-    source_relation, split_statements, statements_to_run,
+    is_read_only_sql, is_undoable_read, lifts_read_only, mask_secrets, rename_module,
+    server_sort_sql, source_relation, split_statements, statements_to_run,
 };
 pub use transaction::{CommitMode, EditTransaction, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};

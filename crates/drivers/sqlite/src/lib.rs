@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use dadb_core::{
     ConnectError, Connection, ConnectionConfig, CreateFileError, Driver, SqlDialect, Target,
-    TargetForm, TransactionWatch,
+    TargetForm, TransactionWatch, is_read_only_sql,
 };
 use tokio::sync::oneshot;
 
@@ -68,10 +68,9 @@ impl Driver for SqliteDriver {
         SqlDialect::Sqlite
     }
 
-    /// 읽기 문장의 취소는 그 문장만 멈추고 트랜잭션을 남긴다. 쓰기 취소는 트랜잭션 전체를 되돌리지만, 화면은 쓰기를 취소로
-    /// 닫지 않는다.
-    fn read_cancel_keeps_transaction(&self) -> bool {
-        true
+    /// 읽기 문장의 취소는 그 문장만 멈추고 트랜잭션을 남긴다. 쓰기 취소는 트랜잭션 전체를 되돌린다.
+    fn cancel_keeps_transaction(&self, sql: &str) -> bool {
+        is_read_only_sql(sql, SqlDialect::Sqlite)
     }
 
     async fn connect(

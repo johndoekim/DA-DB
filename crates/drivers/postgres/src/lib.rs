@@ -9,6 +9,7 @@ mod copy_out;
 mod ddl;
 mod decode;
 mod error;
+mod read_point;
 mod ready;
 mod tls;
 mod unnamed;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 
 use dadb_core::{
     AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-    SqlDialect, Target, TargetForm, Transport,
+    SqlDialect, Target, TargetForm, Transport, is_undoable_read,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
@@ -71,9 +72,10 @@ impl Driver for PostgresDriver {
         SqlDialect::Postgres
     }
 
-    /// 트랜잭션 안의 취소는 읽기라도 트랜잭션 전체를 실패시킨다(`57014` 뒤 `E` 상태).
-    fn read_cancel_keeps_transaction(&self) -> bool {
-        false
+    /// 서버는 트랜잭션 안의 문장이 취소되면 트랜잭션 전체를 실패시킨다(`57014` 뒤 `E` 상태). 되돌려도 잃을 것이 없는
+    /// 읽기는 연결이 저장점을 두고 되돌린다(`read_point.rs`, #122).
+    fn cancel_keeps_transaction(&self, sql: &str) -> bool {
+        is_undoable_read(sql)
     }
 
     async fn connect(
