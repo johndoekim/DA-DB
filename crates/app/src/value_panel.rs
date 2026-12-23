@@ -3,7 +3,7 @@
 //!
 //! 표의 셀은 열 너비만큼만 글자를 만든다(CLAUDE.md 5절). `값` 탭은 고른 셀 하나만 [`ValueView`]로 바꾸고, 그 일은
 //! 백그라운드에서 한다. 큰 값은 [`VIEW_LIMITS`]까지만 보인다. `행` 탭은 보이는 줄의 값만 한 줄 글자로 만든다.
-//! 열림 상태는 창 전체에 하나이고 저장하지 않는다([`ValuePanelState`]).
+//! 열림 상태와 너비는 창 전체에 하나이고 화면 배치 파일에 남긴다([`ValuePanelState`], #123).
 //!
 //! 셀 편집 2(#71): 결과 패널이 고칠 수 있다고 한 셀([`CellEditing::Editable`])은 에디터에서 고친다. 보이는 글이 값
 //! 전체이고 그 글로 값을 다시 읽을 수 있을 때만이다(잘린 값, 16진 바이트, 정리한 글자 값은 아니다). `적용`을 누르면
@@ -11,6 +11,8 @@
 
 use std::ops::Range;
 
+use dadb_config::ValuePanelLayout;
+pub use dadb_config::ValuePanelTab as PanelTab;
 use dadb_core::{
     ResultRows, ShownValue, VIEW_LIMITS, Value, ValueSize, ValueView, ViewFormat, cut_long_line,
 };
@@ -30,12 +32,13 @@ use gpui_kit::{
 };
 
 use crate::local_zone::{PcTimeZone, pc_time_zone};
+use crate::panel_layout::{panel_width, saved_width};
 use crate::query_state::with_commas;
 use crate::result_panel::CELL_TEXT_MAX_CHARS;
 use crate::tab_item::tab_item;
 
-/// 값 패널의 처음 너비. 표와의 경계를 끌어 바꾸고, 바꾼 너비는 저장하지 않는다.
-pub const VALUE_PANEL_WIDTH: Pixels = px(360.);
+/// 값 패널의 처음 너비. 표와의 경계를 끌어 바꾼다.
+const VALUE_PANEL_WIDTH: Pixels = px(360.);
 pub const VALUE_PANEL_MIN_WIDTH: Pixels = px(240.);
 pub const VALUE_PANEL_MAX_WIDTH: Pixels = px(900.);
 
@@ -51,42 +54,70 @@ pub const RECORD_HINT_TEXT: &str = "셀이나 행을 고르면 그 행이 보인
 /// 레코드 보기 한 줄의 높이.
 const RECORD_ROW_HEIGHT: Pixels = px(24.);
 
-/// 값 패널의 탭.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelTab {
-    /// 고른 셀의 값.
-    Value,
-    /// 고른 행의 열 목록(레코드 보기).
-    Record,
-}
-
-/// 값 패널을 열었는지와 보이는 탭. 창 전체(모든 SQL 탭)에 하나이고 저장하지 않는다.
+/// 값 패널의 열림, 보이는 탭, 너비. 창 전체(모든 SQL 탭)에 하나다. 바뀌면 `MainView`가 화면 배치 파일에 남긴다(#123).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValuePanelState {
-    open: Option<PanelTab>,
+    layout: ValuePanelLayout,
 }
 
 impl Global for ValuePanelState {}
 
 impl ValuePanelState {
+    /// 화면 배치 파일에 남길 모양.
+    pub fn layout(cx: &App) -> ValuePanelLayout {
+        cx.try_global::<Self>()
+            .map_or_else(ValuePanelLayout::default, |state| state.layout)
+    }
+
+    /// 앞 실행이 남긴 배치로 시작한다. 열어 두었으면 첫 화면부터 연 채다(셀을 고르라는 안내가 보인다).
+    pub fn restore(layout: ValuePanelLayout, cx: &mut App) {
+        cx.set_global(Self { layout });
+    }
+
     /// 열린 탭. 닫혀 있으면 `None`.
     pub fn open(cx: &App) -> Option<PanelTab> {
-        cx.try_global::<Self>().and_then(|state| state.open)
+        Self::layout(cx).open
     }
 
     /// `tab`이 열려 있으면 닫고, 아니면 `tab`으로 연다.
     pub fn toggle(tab: PanelTab, cx: &mut App) {
-        let open = (Self::open(cx) != Some(tab)).then_some(tab);
-        cx.set_global(Self { open });
+        Self::set_open((Self::open(cx) != Some(tab)).then_some(tab), cx);
     }
 
     /// `tab`으로 연다.
     pub fn show(tab: PanelTab, cx: &mut App) {
-        cx.set_global(Self { open: Some(tab) });
+        Self::set_open(Some(tab), cx);
     }
 
     pub fn close(cx: &mut App) {
-        cx.set_global(Self { open: None });
+        Self::set_open(None, cx);
+    }
+
+    fn set_open(open: Option<PanelTab>, cx: &mut App) {
+        let layout = Self::layout(cx);
+        cx.set_global(Self {
+            layout: ValuePanelLayout { open, ..layout },
+        });
+    }
+
+    /// 패널을 그릴 너비.
+    pub fn width(cx: &App) -> Pixels {
+        panel_width(
+            Self::layout(cx).width,
+            VALUE_PANEL_WIDTH,
+            VALUE_PANEL_MIN_WIDTH..VALUE_PANEL_MAX_WIDTH,
+        )
+    }
+
+    /// 표와의 경계 끌기를 끝냈다. 다른 SQL 탭의 패널도 다음에 그릴 때 이 너비로 시작한다.
+    pub fn set_width(width: Pixels, cx: &mut App) {
+        let layout = Self::layout(cx);
+        let width = Some(saved_width(width));
+        if layout.width != width {
+            cx.set_global(Self {
+                layout: ValuePanelLayout { width, ..layout },
+            });
+        }
     }
 }
 

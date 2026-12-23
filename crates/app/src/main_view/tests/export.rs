@@ -1,5 +1,5 @@
 //! 내보내기 창(#83): `내보내기`를 누르면 형식과 선택지를 고르는 창이 뜨고, `저장 위치 고르기…`를 누르면 저장 창이
-//! 뜬다. 고른 것은 다음 창의 처음 값이다. SQL `INSERT`는 결과를 낸 연결의 방언으로 쓰고, 관계 하나를 읽은 문장이면
+//! 뜬다. 고른 것은 다음 창과 다음 실행의 처음 값이다(#123). SQL `INSERT`는 결과를 낸 연결의 방언으로 쓰고, 관계 하나를 읽은 문장이면
 //! 그 이름이 테이블 이름의 처음 값이다.
 //!
 //! 마지막 문장이 읽기면 범위를 `다시 실행해 모든 행`으로 골라, 문장을 다시 실행해 표에 받지 않고 파일로 쓴다.
@@ -7,21 +7,22 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use dadb_config::PasswordStorage;
+use dadb_config::{ExportSettings, PasswordStorage, Settings, read_settings, write_settings};
 use dadb_core::{ColumnKind, CsvSeparator, FilterOp, RowFilter, SqlDialect};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, Window};
 
 use super::{
-    QueryState, choose_path, click, click_export_save, click_sort, connect_item, connected,
-    csv_ids, executed, exists, has_part, ids, open_export, query_state, run_all_statements,
-    run_sql, save_profile, settle, settled, shown, status_line, tab_labels, wait_notice,
-    wait_state,
+    Fixture, Probes, QueryState, choose_path, click, click_export_save, click_sort, connect_item,
+    connect_with, connected, csv_ids, executed, exists, has_part, ids, open_export, open_with,
+    press, query_state, run_all_statements, run_sql, save_profile, settle, settled, shown,
+    status_line, tab_labels, wait_notice, wait_state,
 };
 use crate::export::{CsvEncoding, ExportFormat};
 use crate::export_dialog::{ExportForm, ExportScope};
 use crate::fake_driver::FakeState;
 use crate::main_view::MainView;
+use crate::settings::AppSettings;
 
 /// 읽기 문장이라 다시 실행할 수 있는 가짜 결과(`id`는 행 번호 + 1). 첫 묶음 1,000행만 표에 받는다.
 const ROWS: &str = "select fake rows 2500";
@@ -628,4 +629,79 @@ fn sql_insert_writes_korean_table_name_as_typed(cx: &mut TestAppContext) {
         text.starts_with("INSERT INTO 사용자_복사 (id, name_ko,"),
         "앞뒤 공백만 뗀다: {text}"
     );
+}
+
+/// 고른 형식, 구분자, 인코딩은 다른 SQL 탭의 창과 설정 파일에도 남는다. 설정 창에서 저장해도 지워지지 않는다(#123).
+#[gpui_kit::test]
+fn chosen_format_is_kept_in_settings(cx: &mut TestAppContext) {
+    let (handle, view, _, fx) = connected(cx);
+    run_sql(cx, handle, &view, "fake rows 3");
+    let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
+    open_export(cx, handle);
+    edit_form(cx, handle, &view, |form, window, cx| {
+        form.choose_separator(CsvSeparator::Tab, window, cx);
+        form.choose_encoding(CsvEncoding::Utf8, window, cx);
+        form.choose_format(ExportFormat::Json, window, cx);
+    });
+    click_export_save(cx, handle);
+    choose_path(cx, &dir.path().join("rows.json"));
+    wait_notice(cx, handle);
+    let expected = ExportSettings {
+        format: ExportFormat::Json,
+        separator: CsvSeparator::Tab,
+        encoding: CsvEncoding::Utf8,
+    };
+    settle(cx, |_| {
+        read_settings(fx.dir.path()).settings.export == expected
+    });
+
+    press(cx, handle, "ctrl-t");
+    run_sql(cx, handle, &view, "fake rows 2");
+    open_export(cx, handle);
+    let shown_form = form(cx, &view);
+    let choice = cx.update(|cx| shown_form.read(cx).choice(cx));
+    assert_eq!(choice.settings(), expected);
+    click(cx, handle, "export-cancel");
+    cx.run_until_parked();
+
+    press(cx, handle, "ctrl-,");
+    click(cx, handle, "settings-auto-popup");
+    click(cx, handle, "settings-save");
+    settle(cx, |_| {
+        !read_settings(fx.dir.path()).settings.completion.auto_popup
+    });
+    assert_eq!(read_settings(fx.dir.path()).settings.export, expected);
+}
+
+/// 앞 실행이 고른 것이 창의 처음 값이다. 취소하면 바뀌지 않는다(#123).
+#[gpui_kit::test]
+fn export_dialog_starts_with_saved_choice(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let fx = Fixture::new();
+    let saved = Settings {
+        export: ExportSettings {
+            format: ExportFormat::Xlsx,
+            separator: CsvSeparator::Pipe,
+            encoding: CsvEncoding::Cp949,
+        },
+        ..Settings::default()
+    };
+    write_settings(fx.dir.path(), &saved).expect("설정 파일을 쓴다");
+    let (handle, view, state) = open_with(cx, &fx, Probes::default());
+    connect_with(cx, handle, &view, &state, "pw");
+    run_sql(cx, handle, &view, "fake rows 3");
+
+    open_export(cx, handle);
+    let shown_form = form(cx, &view);
+    let choice = cx.update(|cx| shown_form.read(cx).choice(cx));
+    assert_eq!(choice.settings(), saved.export);
+    edit_form(cx, handle, &view, |form, window, cx| {
+        form.choose_format(ExportFormat::Json, window, cx);
+    });
+    click(cx, handle, "export-cancel");
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| AppSettings::export(cx)), saved.export);
+    assert_eq!(read_settings(fx.dir.path()).settings, saved);
 }

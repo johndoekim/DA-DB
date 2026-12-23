@@ -1,6 +1,6 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
-//! 묶음마다 표 하나를 둔다(지금은 `[completion]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
+//! 묶음마다 표 하나를 둔다(`[completion]`과 형식 2의 `[export]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
 //! 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use dadb_core::KeywordCaseMode;
+use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::replace_file;
@@ -19,13 +19,26 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 
 /// 앱 설정.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
     /// 자동완성
     pub completion: CompletionSettings,
+    /// 내보내기 창에서 마지막으로 고른 것(형식 2)
+    pub export: ExportSettings,
+}
+
+/// 내보내기 창의 처음 값(#123). 마지막으로 고른 것이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportSettings {
+    /// 파일 형식
+    pub format: ExportFormat,
+    /// CSV의 칸 나누는 글자
+    pub separator: CsvSeparator,
+    /// CSV의 인코딩
+    pub encoding: CsvEncoding,
 }
 
 /// 자동완성 설정. 기본값은 설정이 생기기 전의 동작이다.
@@ -99,6 +112,95 @@ struct SettingsFile {
     version: u32,
     #[serde(default)]
     completion: CompletionFile,
+    /// 형식 1에는 없다.
+    export: Option<ExportFile>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ExportFile {
+    format: ExportFormatFile,
+    separator: CsvSeparatorFile,
+    encoding: CsvEncodingFile,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ExportFormatFile {
+    #[default]
+    Csv,
+    Json,
+    Sql,
+    Xlsx,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CsvSeparatorFile {
+    #[default]
+    Comma,
+    Semicolon,
+    Tab,
+    Pipe,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+enum CsvEncodingFile {
+    #[default]
+    #[serde(rename = "utf-8-bom")]
+    Utf8Bom,
+    #[serde(rename = "utf-8")]
+    Utf8,
+    #[serde(rename = "cp949")]
+    Cp949,
+}
+
+impl From<ExportSettings> for ExportFile {
+    fn from(settings: ExportSettings) -> Self {
+        Self {
+            format: match settings.format {
+                ExportFormat::Csv => ExportFormatFile::Csv,
+                ExportFormat::Json => ExportFormatFile::Json,
+                ExportFormat::Sql => ExportFormatFile::Sql,
+                ExportFormat::Xlsx => ExportFormatFile::Xlsx,
+            },
+            separator: match settings.separator {
+                CsvSeparator::Comma => CsvSeparatorFile::Comma,
+                CsvSeparator::Semicolon => CsvSeparatorFile::Semicolon,
+                CsvSeparator::Tab => CsvSeparatorFile::Tab,
+                CsvSeparator::Pipe => CsvSeparatorFile::Pipe,
+            },
+            encoding: match settings.encoding {
+                CsvEncoding::Utf8Bom => CsvEncodingFile::Utf8Bom,
+                CsvEncoding::Utf8 => CsvEncodingFile::Utf8,
+                CsvEncoding::Cp949 => CsvEncodingFile::Cp949,
+            },
+        }
+    }
+}
+
+impl From<ExportFile> for ExportSettings {
+    fn from(file: ExportFile) -> Self {
+        Self {
+            format: match file.format {
+                ExportFormatFile::Csv => ExportFormat::Csv,
+                ExportFormatFile::Json => ExportFormat::Json,
+                ExportFormatFile::Sql => ExportFormat::Sql,
+                ExportFormatFile::Xlsx => ExportFormat::Xlsx,
+            },
+            separator: match file.separator {
+                CsvSeparatorFile::Comma => CsvSeparator::Comma,
+                CsvSeparatorFile::Semicolon => CsvSeparator::Semicolon,
+                CsvSeparatorFile::Tab => CsvSeparator::Tab,
+                CsvSeparatorFile::Pipe => CsvSeparator::Pipe,
+            },
+            encoding: match file.encoding {
+                CsvEncodingFile::Utf8Bom => CsvEncoding::Utf8Bom,
+                CsvEncodingFile::Utf8 => CsvEncoding::Utf8,
+                CsvEncodingFile::Cp949 => CsvEncoding::Cp949,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -167,16 +269,20 @@ impl From<CompletionFile> for CompletionSettings {
 /// 설정 파일 글을 읽는다. 버전을 먼저 본다. 더 높은 버전은 모르는 칸이 있어도 그 까닭으로 알린다.
 fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
     let table: toml::Table = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
-    match table.get("version") {
+    let version = match table.get("version") {
         Some(toml::Value::Integer(found)) if *found > i64::from(SETTINGS_VERSION) => {
             return Err(SettingsProblem::NewerVersion { found: *found });
         }
-        Some(toml::Value::Integer(found)) if *found >= 1 => {}
+        Some(toml::Value::Integer(found)) if *found >= 1 => *found,
         _ => return Err(SettingsProblem::Invalid),
-    }
+    };
     let file: SettingsFile = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
+    if version == 1 && file.export.is_some() {
+        return Err(SettingsProblem::Invalid);
+    }
     Ok(Settings {
         completion: file.completion.into(),
+        export: file.export.unwrap_or_default().into(),
     })
 }
 
@@ -215,6 +321,7 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
     let text = toml::to_string(&SettingsFile {
         version: SETTINGS_VERSION,
         completion: settings.completion.into(),
+        export: Some(settings.export.into()),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -224,11 +331,11 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
 mod tests {
     use std::fs;
 
-    use dadb_core::KeywordCaseMode;
+    use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
 
     use super::{
-        CompletionSettings, LoadedSettings, SETTINGS_FILE, Settings, SettingsProblem,
-        read_settings, write_settings,
+        CompletionSettings, ExportSettings, LoadedSettings, SETTINGS_FILE, Settings,
+        SettingsProblem, read_settings, write_settings,
     };
 
     fn changed() -> Settings {
@@ -240,6 +347,11 @@ mod tests {
                 table_alias: false,
                 space_after: false,
                 functions: false,
+            },
+            export: ExportSettings {
+                format: ExportFormat::Xlsx,
+                separator: CsvSeparator::Semicolon,
+                encoding: CsvEncoding::Cp949,
             },
         }
     }
@@ -264,7 +376,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 1\n"), "{text}");
+        assert!(text.starts_with("version = 2\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -296,6 +408,49 @@ mod tests {
         );
     }
 
+    /// 고를 수 있는 값은 모두 파일을 오가도 그대로다.
+    #[test]
+    fn every_export_choice_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let formats = ExportFormat::ALL.map(|format| ExportSettings {
+            format,
+            ..ExportSettings::default()
+        });
+        let separators = CsvSeparator::ALL.map(|separator| ExportSettings {
+            separator,
+            ..ExportSettings::default()
+        });
+        let encodings = CsvEncoding::ALL.map(|encoding| ExportSettings {
+            encoding,
+            ..ExportSettings::default()
+        });
+        for export in formats.into_iter().chain(separators).chain(encodings) {
+            let settings = Settings {
+                export,
+                ..Settings::default()
+            };
+            write_settings(dir.path(), &settings).unwrap();
+            assert_eq!(read_settings(dir.path()).settings, settings);
+        }
+    }
+
+    /// 형식 1은 자동완성 값을 지키고 내보내기는 처음 값이다.
+    #[test]
+    fn version_1_file_keeps_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "version = 1\n[completion]\nauto_popup = false\n",
+        )
+        .unwrap();
+
+        let loaded = read_settings(dir.path());
+
+        assert!(loaded.writable());
+        assert!(!loaded.settings.completion.auto_popup);
+        assert_eq!(loaded.settings.export, ExportSettings::default());
+    }
+
     /// 더 높은 버전, 모르는 칸·값, 틀린 문법, 버전 없음은 기본값으로 쓰고 덮어쓰지 않는다.
     #[test]
     fn unknown_files_are_not_written() {
@@ -303,8 +458,16 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 2\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 2 },
+                "version = 3\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 3 },
+            ),
+            (
+                "version = 1\n[export]\nformat = \"csv\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 2\n[export]\nformat = \"pdf\"\n",
+                SettingsProblem::Invalid,
             ),
             (
                 "version = 1\n[completion]\nauto_popup = false\nnew_thing = 1\n",

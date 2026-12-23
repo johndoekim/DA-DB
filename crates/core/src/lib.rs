@@ -53,11 +53,11 @@ pub use error::{
     ServerError, TlsFailure,
 };
 pub use export::{
-    CSV_BOM, CsvSeparator, TextTable, XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS,
-    XLSX_MAX_ROWS, XLSX_ROOT_RELS, XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell,
-    insert_prefix, json_keys, write_field, write_json_string, write_json_value, write_name,
-    write_sql_literal, write_xlsx_cell, write_xlsx_header, xlsx_column_name, xlsx_workbook,
-    xlsx_workbook_rels,
+    CSV_BOM, CsvEncoding, CsvSeparator, ExportFormat, TextTable, XLSX_CONTENT_TYPES,
+    XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS, XLSX_MAX_ROWS, XLSX_ROOT_RELS, XLSX_SHEET_END,
+    XLSX_SHEET_START, XLSX_STYLES, XlsxCell, insert_prefix, json_keys, write_field,
+    write_json_string, write_json_value, write_name, write_sql_literal, write_xlsx_cell,
+    write_xlsx_header, xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};

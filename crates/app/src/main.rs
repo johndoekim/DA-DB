@@ -424,7 +424,7 @@ mod tests {
         let (sender, layout) = mpsc::channel();
         let mut read = LoadedLayout::default();
         read.layout.connection_panel.width = Some(410);
-        sender.send(read).unwrap();
+        sender.send(read.clone()).unwrap();
         assert_eq!(wait_layout(true, &layout, Duration::from_secs(5)), read);
 
         let start = Instant::now();

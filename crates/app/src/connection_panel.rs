@@ -180,6 +180,8 @@ pub enum PanelEvent {
     Import,
     /// 패널을 접는다(#85).
     Collapse,
+    /// 접은 폴더([`ConnectionPanel::collapsed_folders`])가 바뀌었다(#123).
+    FoldersChanged,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -875,9 +877,23 @@ impl ConnectionPanel {
         let before = self.collapsed.len();
         self.collapsed.retain(|folder| !list.is_within(id, *folder));
         if self.collapsed.len() != before {
+            cx.emit(PanelEvent::FoldersChanged);
             self.rebuild_rows(cx);
             cx.notify();
         }
+    }
+
+    /// 접은 폴더. 화면 배치 파일에 늘 같은 순서로 남게 id 순서로 준다.
+    pub fn collapsed_folders(&self) -> Vec<FolderId> {
+        let mut folders: Vec<FolderId> = self.collapsed.iter().copied().collect();
+        folders.sort_unstable_by_key(|folder| folder.0);
+        folders
+    }
+
+    /// 앞 실행이 접은 폴더로 시작한다(#123). 그사이 없어진 폴더는 목록을 읽은 뒤 잊는다.
+    pub fn restore_collapsed(&mut self, folders: &[FolderId], cx: &mut Context<Self>) {
+        self.collapsed = folders.iter().copied().collect();
+        self.rebuild_rows(cx);
     }
 
     /// `id` 연결을 고르고 목록에 보이게 한다(복제한 뒤, #85). 든 폴더와 그 위 폴더를 펼친다. 포커스는 옮기지 않는다.
@@ -1122,6 +1138,7 @@ impl ConnectionPanel {
         if !self.collapsed.remove(&id) {
             self.collapsed.insert(id);
         }
+        cx.emit(PanelEvent::FoldersChanged);
         self.rebuild_rows(cx);
         cx.notify();
     }
@@ -1151,10 +1168,19 @@ impl ConnectionPanel {
             })
     }
 
-    /// 지운 폴더를 접은 폴더 집합에서 뺀다.
-    fn forget_removed_folders(&mut self, cx: &App) {
-        let list = self.store.read(cx).list();
+    /// 지운 폴더를 접은 폴더 집합에서 뺀다. 목록을 아직 읽지 않았거나 읽지 못했으면 빈 목록을 보고 모두 잊지 않게
+    /// 둔다(#123).
+    fn forget_removed_folders(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        if *store.state() != StoreState::Ready {
+            return;
+        }
+        let before = self.collapsed.len();
+        let list = store.list();
         self.collapsed.retain(|id| list.folder(*id).is_some());
+        if self.collapsed.len() != before {
+            cx.emit(PanelEvent::FoldersChanged);
+        }
     }
 
     /// `live` 연결의 트리 모델.

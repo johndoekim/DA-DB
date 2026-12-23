@@ -15,9 +15,10 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use dadb_config::{
-    LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles, SavedWorkspace, TabId,
-    WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir, load_workspace,
-    lock_workspace, read_recent_files, same_path, save_workspace, write_recent_files,
+    ExportSettings, LoadedRecent, LoadedTab, LoadedWorkspace, LockError, RecentFiles,
+    SavedWorkspace, TabId, WORKSPACE_DIR, WORKSPACE_FILE, WorkspaceLock, clean_workspace_dir,
+    load_workspace, lock_workspace, read_recent_files, same_path, save_workspace,
+    write_recent_files,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
@@ -27,7 +28,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
-use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ResultPanel};
+use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ExportChosen, ResultPanel};
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
     FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, file_stamp,
@@ -166,6 +167,8 @@ pub enum WorkspaceEvent {
     EditTarget(TabKey),
     /// 결과 패널이 변경을 저장해 달라고 했다(#71).
     SaveEdits(TabKey),
+    /// 내보내기 창에서 고른 것을 앱 설정에 남긴다(#123).
+    ExportChosen(ExportSettings),
 }
 
 impl EventEmitter<WorkspaceEvent> for SqlWorkspace {}
@@ -711,7 +714,7 @@ impl SqlWorkspace {
     }
 
     /// `tab`이 `connection`을 쓰게 한다. 에디터의 자동완성도 그 연결의 트리로 바꾼다. 결과 패널은 부르는 쪽이
-    /// 먼저 비운다.
+    /// 먼저 비운다. 다시 열 때 되살리게 작업 공간에 남긴다(#123).
     pub fn set_connection(
         &mut self,
         tab: TabKey,
@@ -733,20 +736,25 @@ impl SqlWorkspace {
                 None => editor.clear_catalog(cx),
             });
         }
-        cx.notify();
+        self.changed(SaveWhen::Now, cx);
     }
 
     /// `connection`을 버렸다(끊기, 삭제). 그 연결을 쓰던 탭은 연결이 없고 자동완성이 키워드만 낸다.
     pub fn forget_connection(&mut self, connection: LiveKey, cx: &mut Context<Self>) {
         self.catalogs.remove(&connection);
+        let mut used = false;
         for tab in &mut self.tabs {
             if tab.connection != Some(connection) {
                 continue;
             }
+            used = true;
             tab.connection = None;
             if let Some(editor) = tab.editor() {
                 editor.update(cx, SqlEditor::clear_catalog);
             }
+        }
+        if used {
+            self.changed(SaveWhen::Now, cx);
         }
         cx.notify();
     }
@@ -925,6 +933,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
                 cx.emit(WorkspaceEvent::SaveEdits(key));
+            }),
+            cx.subscribe(&results, |_, _, chosen: &ExportChosen, cx| {
+                cx.emit(WorkspaceEvent::ExportChosen(chosen.0));
             }),
         ];
         TabBody::Open {
@@ -1436,6 +1447,8 @@ impl SqlWorkspace {
         let mut active_content = None;
         for (index, loaded) in loaded.into_iter().enumerate() {
             let (id, number) = (loaded.tab.id, loaded.tab.number);
+            // 가리키기만 한다. 앱을 여는 것만으로 서버에 연결하지 않는다(#123).
+            let kept = loaded.tab.connection.map(LiveKey::Saved);
             let tab = if index == active {
                 let read = match (&loaded.tab.file, read.take()) {
                     (Some(_), Some(read)) => read,
@@ -1453,7 +1466,7 @@ impl SqlWorkspace {
                     (key, self.open_body(key, "", 0, None, window, cx), None)
                 };
                 let mut tab = new_tab(key, id, number, body, reopened.tab);
-                tab.connection = connection;
+                tab.connection = connection.or(kept);
                 tab.external = reopened.external;
                 // 깨끗한 파일을 다시 읽어 글이 바뀌었으면(다른 프로그램이 고침) 보존한 글도 새로 쓴다.
                 tab.dirty = saved.is_some_and(|saved| saved != reopened.text);
@@ -1475,7 +1488,9 @@ impl SqlWorkspace {
                     cursor: saved.cursor,
                     reread,
                 };
-                new_tab(key, id, number, body, file)
+                let mut tab = new_tab(key, id, number, body, file);
+                tab.connection = kept;
+                tab
             };
             tabs.push(tab);
         }
@@ -1926,6 +1941,7 @@ mod tests {
             number,
             file_time: None,
             file_len: None,
+            connection: None,
         }
     }
 
@@ -2269,7 +2285,7 @@ mod tests {
         flush(cx, &workspace);
         let list = std::fs::read_to_string(editor_dir.join("workspace.toml")).unwrap();
         assert!(
-            list.contains("version = 3") && list.contains("number = 1"),
+            list.contains("version = 4") && list.contains("number = 1"),
             "{list}"
         );
     }

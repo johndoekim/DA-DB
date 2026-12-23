@@ -34,6 +34,7 @@ use crate::query_state::{query_error_text, with_commas};
 use crate::tab_item::tab_item;
 
 /// 패널의 처음 너비. 작업 영역과의 경계를 끌어 바꾸고, 바꾼 너비는 저장하지 않는다(#85).
+/// 객체 패널의 처음 너비. 작업 영역과의 경계를 끌어 바꾸고, 바꾼 너비는 화면 배치 파일에 남긴다(#123).
 pub const OBJECT_PANEL_WIDTH: Pixels = px(420.);
 pub const OBJECT_PANEL_MIN_WIDTH: Pixels = px(300.);
 pub const OBJECT_PANEL_MAX_WIDTH: Pixels = px(900.);

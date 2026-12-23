@@ -1,13 +1,17 @@
-//! 연결 패널 접기와 화면 배치 파일(#85): 남긴 너비로 시작하기, 접고 펴기, 저장, 쓰면 안 되는 파일.
+//! 연결 패널 접기와 화면 배치 파일(#85): 남긴 너비로 시작하기, 접고 펴기, 저장, 쓰면 안 되는 파일. 값 패널·객체 패널의
+//! 너비와 접은 폴더(#123).
 
-use dadb_config::LAYOUT_FILE;
+use dadb_config::{LAYOUT_FILE, LAYOUT_VERSION};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, px};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, point, px};
 
+use super::folders::{open_seeded, outline};
 use super::{
-    Fixture, Probes, add_connection, click, exists, open_with, press, render, select, settle,
+    Fixture, Probes, StoreState, add_connection, click, connect_with, exists, open_with, press,
+    render, run_sql, select, settle, store_state, wait_ready,
 };
 use crate::main_view::MainView;
+use crate::value_panel::{PanelTab, ValuePanelState};
 
 fn write_layout(fixture: &Fixture, text: &str) {
     std::fs::write(fixture.dir.path().join(LAYOUT_FILE), text).unwrap();
@@ -209,8 +213,11 @@ width = 450
 #[gpui_kit::test]
 fn newer_layout_file_is_not_overwritten(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
-    let text = "version = 2\n[connection_panel]\nwidth = 500\n[window]\nwidth = 900\n";
-    write_layout(&fixture, text);
+    let text = format!(
+        "version = {}\n[connection_panel]\nwidth = 500\n[window]\nwidth = 900\n",
+        LAYOUT_VERSION + 1
+    );
+    write_layout(&fixture, &text);
     let (handle, view) = open(cx, &fixture);
     assert_eq!(panel_size(cx, &view), px(300.));
 
@@ -222,4 +229,131 @@ fn newer_layout_file_is_not_overwritten(cx: &mut TestAppContext) {
     std::thread::sleep(std::time::Duration::from_millis(100));
     cx.run_until_parked();
     assert_eq!(layout_text(&fixture), text);
+}
+
+/// 그려진 `id` 패널의 너비.
+fn width_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> Pixels {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.find(id).bounds().size.width
+    })
+    .unwrap()
+}
+
+/// `id` 패널의 왼쪽 경계를 `by`만큼 왼쪽으로 끈다.
+fn widen(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str, by: f32) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find(id).bounds();
+        let from = point(bounds.left(), bounds.center().y);
+        window.drag(from, point(from.x - px(by), from.y), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// 값 패널의 너비는 닫았다 열어도, 다른 SQL 탭에서도 같고 파일에 남는다.
+#[gpui_kit::test]
+fn value_panel_width_is_shared_and_saved(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let (handle, view, state) = open_with(cx, &fixture, Probes::default());
+    connect_with(cx, handle, &view, &state, "pw");
+    run_sql(cx, handle, &view, "fake rows 3");
+    press(cx, handle, "f7");
+    let before = width_of(cx, handle, "value-panel");
+
+    widen(cx, handle, "value-panel", 60.);
+
+    let after = width_of(cx, handle, "value-panel");
+    assert!(after > before + px(50.), "{before:?} -> {after:?}");
+    press(cx, handle, "f7");
+    assert!(!exists(cx, handle, "value-panel"));
+    press(cx, handle, "f7");
+    assert_eq!(width_of(cx, handle, "value-panel"), after);
+    press(cx, handle, "ctrl-t");
+    run_sql(cx, handle, &view, "fake rows 2");
+    assert_eq!(width_of(cx, handle, "value-panel"), after);
+    settle(cx, |_| {
+        layout_text(&fixture).contains("[value_panel]\nwidth = 420\nopen = \"value\"")
+    });
+}
+
+/// 앞 실행이 열어 둔 값 패널은 그 탭과 너비로 열린 채다. 닫으면 닫힌 것도 남는다.
+#[gpui_kit::test]
+fn value_panel_starts_as_left(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    write_layout(
+        &fixture,
+        "version = 2\n[value_panel]\nwidth = 500\nopen = \"record\"\n",
+    );
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let (handle, view, state) = open_with(cx, &fixture, Probes::default());
+    assert!(exists(cx, handle, "value-panel"));
+    connect_with(cx, handle, &view, &state, "pw");
+
+    run_sql(cx, handle, &view, "fake rows 3");
+
+    assert_eq!(
+        cx.update(|cx| ValuePanelState::open(cx)),
+        Some(PanelTab::Record)
+    );
+    let width = width_of(cx, handle, "value-panel");
+    assert!((width - px(500.)).abs() <= px(2.), "{width:?}");
+    press(cx, handle, "shift-f7");
+    settle(cx, |_| {
+        let text = layout_text(&fixture);
+        text.contains("width = 500") && !text.contains("open")
+    });
+}
+
+/// 접은 폴더는 다시 열어도 접힌 채다. 그사이 없어진 폴더는 파일에서도 뺀다.
+#[gpui_kit::test]
+fn collapsed_folders_are_kept(cx: &mut TestAppContext) {
+    let (handle, _view, fixture) = open_seeded(cx);
+    click(cx, handle, ("folder-toggle", 1usize));
+    settle(cx, |_| {
+        layout_text(&fixture).contains("collapsed_folders = [\"11\"]")
+    });
+    cx.update_window(handle, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    let text = layout_text(&fixture).replace("[\"11\"]", "[\"11\", \"99\"]");
+    write_layout(&fixture, &text);
+
+    let (_, view) = open(cx, &fixture);
+    wait_ready(cx, &view);
+
+    assert_eq!(
+        outline(cx, &view),
+        ["▾ 운영", "  ▸ 서울", "  운영 PG", "▾ 개발", "로컬"]
+    );
+    settle(cx, |_| {
+        layout_text(&fixture).contains("collapsed_folders = [\"11\"]")
+    });
+}
+
+/// 연결 목록을 읽지 못한 실행에서 다른 배치를 남겨도 접은 폴더는 잊지 않는다.
+#[gpui_kit::test]
+fn unread_list_keeps_collapsed_folders(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.dir.path().join("connections.toml"), "version = [").unwrap();
+    write_layout(&fixture, "version = 2\ncollapsed_folders = [\"10\"]\n");
+    let (handle, view) = open(cx, &fixture);
+    settle(cx, |cx| {
+        matches!(store_state(cx, &view), StoreState::Unreadable { .. })
+    });
+
+    press(cx, handle, "ctrl-b");
+
+    settle(cx, |_| layout_text(&fixture).contains("collapsed = true"));
+    assert!(
+        layout_text(&fixture).contains("collapsed_folders = [\"10\"]"),
+        "{}",
+        layout_text(&fixture)
+    );
 }

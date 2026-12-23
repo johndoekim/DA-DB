@@ -1,7 +1,7 @@
 //! 설정(#84): 앱이 뜰 때 읽은 설정 파일로 저절로 띄우기와 하나면 바로 넣기가 바뀐다. 이 빌드가 쓰면 안 되는 파일이면
 //! 기본값으로 동작한다. 설정 창(`설정` 단추, Ctrl+,)에서 바꾸고 저장하면 파일과 자동완성이 바뀐다.
 
-use dadb_config::{SETTINGS_FILE, SettingsProblem, read_settings};
+use dadb_config::{SETTINGS_FILE, SETTINGS_VERSION, SettingsProblem, read_settings};
 use dadb_core::KeywordCaseMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -13,6 +13,14 @@ use super::{
 use crate::main_view::{MainView, Probes, SETTINGS_KEY};
 use crate::settings::{AppSettings, SettingsFile};
 use crate::settings_dialog::SettingsForm;
+
+/// 이 빌드보다 한 단계 새 설정 파일의 버전.
+const NEWER: i64 = SETTINGS_VERSION as i64 + 1;
+
+/// 더 새 앱이 쓴 설정 파일. `rest`는 버전 줄 뒤의 글이다.
+fn newer_settings(rest: &str) -> String {
+    format!("version = {NEWER}\n{rest}")
+}
 
 /// 설정 폴더에 `settings.toml`을 `text`로 둔 채 창을 열고, 설정을 읽을 때까지 기다린다.
 fn open_with_settings(
@@ -117,11 +125,11 @@ fn single_insert_by_default(cx: &mut TestAppContext) {
 /// 더 높은 버전의 설정 파일은 읽지 않고 기본값으로 동작한다(글자로 메뉴가 열린다). 파일은 그대로 둔다.
 #[gpui_kit::test]
 fn newer_settings_file_keeps_defaults(cx: &mut TestAppContext) {
-    let text = "version = 2\n\n[completion]\nauto_popup = false\n";
-    let (handle, view, fx) = open_with_settings(cx, text);
+    let text = newer_settings("\n[completion]\nauto_popup = false\n");
+    let (handle, view, fx) = open_with_settings(cx, &text);
     assert_eq!(
         cx.update(|cx| AppSettings::get(cx).file),
-        SettingsFile::Kept(SettingsProblem::NewerVersion { found: 2 })
+        SettingsFile::Kept(SettingsProblem::NewerVersion { found: NEWER })
     );
     edit_sql(cx, handle, &view, "", 0);
 
@@ -246,11 +254,11 @@ fn cancel_keeps_settings(cx: &mut TestAppContext) {
 /// 이 빌드가 쓰면 안 되는 파일이면 창이 그렇다고 알리고, 저장한 설정은 이번 실행에만 쓰고 파일은 두는 것을 확인한다.
 #[gpui_kit::test]
 fn kept_file_is_announced_and_not_written(cx: &mut TestAppContext) {
-    let text = "version = 2\n\n[completion]\nauto_popup = true\n";
-    let (handle, view, fx) = open_with_settings(cx, text);
+    let text = newer_settings("\n[completion]\nauto_popup = true\n");
+    let (handle, view, fx) = open_with_settings(cx, &text);
     open_dialog(cx, handle);
     let notice = shown(cx, handle, "settings-file-notice").expect("안내가 보인다");
-    assert!(notice.contains("새 형식(2)"), "{notice}");
+    assert!(notice.contains(&format!("새 형식({NEWER})")), "{notice}");
     assert!(notice.contains("이번 실행에만"), "{notice}");
 
     click(cx, handle, "settings-auto-popup");
@@ -295,15 +303,15 @@ fn file_kept_while_open_is_announced(cx: &mut TestAppContext) {
     let (handle, _view, fx) = open_with_settings(cx, "version = 1\n");
     open_dialog(cx, handle);
     assert!(!exists(cx, handle, "settings-file-notice"));
-    let newer = "version = 2\n";
+    let newer = newer_settings("");
     let path = fx.dir.path().join(SETTINGS_FILE);
-    std::fs::write(&path, newer).unwrap();
+    std::fs::write(&path, &newer).unwrap();
 
     click(cx, handle, "settings-auto-popup");
     click(cx, handle, "settings-save");
     settle(cx, |cx| exists(cx, handle, "settings-file-notice"));
     let notice = shown(cx, handle, "settings-file-notice").expect("안내가 보인다");
-    assert!(notice.contains("새 형식(2)"), "{notice}");
+    assert!(notice.contains(&format!("새 형식({NEWER})")), "{notice}");
     assert!(exists(cx, handle, "settings-save"), "창은 열려 있다");
     assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);

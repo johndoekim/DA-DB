@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dadb_config::ExportSettings;
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
     SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
@@ -61,12 +62,13 @@ use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBud
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
+use crate::settings::AppSettings;
 use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
 use crate::tab_item::tab_item;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
-    VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
+    VALUE_PANEL_MIN_WIDTH, ValuePanel, ValuePanelState,
 };
 use crate::view_reuse::reuse_unchanged;
 
@@ -1250,8 +1252,8 @@ pub struct ResultPanel {
     parts: Vec<(u64, PathBuf)>,
     /// 다시 실행하거나 연결을 바꿀 때 파일을 끝내는 중이던 내보내기(36-1).
     finishing: Vec<FinishingExport>,
-    /// 내보내기 창에서 마지막으로 고른 것(#83). 앱을 끌 때까지 다음 창의 처음 값이다.
-    export_choice: ExportChoice,
+    /// 내보내기 창에서 마지막으로 넣은 SQL `INSERT`의 테이블 이름(#83). 형식 같은 나머지는 앱 설정에 있다(#123).
+    export_table: String,
     /// 지금 실행의 문장들. 세션과 나눠 가진다. 앞 문장 탭이 결과를 낸 문장을 찾는다(#83).
     run_statements: Arc<[String]>,
     /// 다시 실행해 내보내는 실행과 쓸 파일(#83). 열 정보가 오면 파일에 쓰기 시작하고 비운다.
@@ -1570,6 +1572,12 @@ impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 
 impl EventEmitter<EditSaveRequested> for ResultPanel {}
 
+/// 내보내기 창에서 형식, 구분자, 인코딩을 골라 내보냈다(#123). `MainView`가 앱 설정에 남긴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportChosen(pub ExportSettings);
+
+impl EventEmitter<ExportChosen> for ResultPanel {}
+
 /// 서버에서 정렬해 받은 결과의 탭 안내(#82).
 fn server_sorted_text(column: &str, direction: SortDirection) -> String {
     let order = match direction {
@@ -1754,7 +1762,7 @@ impl ResultPanel {
             export_dir: None,
             parts: Vec::new(),
             finishing: Vec::new(),
-            export_choice: ExportChoice::default(),
+            export_table: String::new(),
             run_statements: Arc::from([]),
             pending_rerun: None,
             started: None,
@@ -1885,8 +1893,9 @@ impl ResultPanel {
         } else {
             RerunChoice::Unavailable
         };
-        let form =
-            cx.new(|cx| ExportForm::new(&self.export_choice, relation, dialect, rerun, window, cx));
+        let remembered =
+            ExportChoice::remembered(AppSettings::export(cx), self.export_table.clone());
+        let form = cx.new(|cx| ExportForm::new(&remembered, relation, dialect, rerun, window, cx));
         #[cfg(test)]
         {
             self.export_form = Some(form.downgrade());
@@ -1908,7 +1917,8 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// 내보내기 창에서 `저장 위치 고르기…`를 눌렀다. 고른 것을 기억하고(범위는 빼고) 저장 창을 띄운다.
+    /// 내보내기 창에서 `저장 위치 고르기…`를 눌렀다. 고른 것을 기억하고(범위는 빼고, 형식·구분자·인코딩은
+    /// `MainView`가 앱 설정에 남긴다) 저장 창을 띄운다.
     fn chose_export(
         &mut self,
         choice: ExportChoice,
@@ -1919,10 +1929,8 @@ impl ResultPanel {
     ) {
         let spec = choice.spec(dialect);
         let scope = choice.scope;
-        self.export_choice = ExportChoice {
-            scope: ExportScope::Result,
-            ..choice
-        };
+        cx.emit(ExportChosen(choice.settings()));
+        self.export_table = choice.table;
         if let Some(spec) = spec {
             self.choose_export_path(spec, scope, generation, shown, cx);
         }
@@ -2801,10 +2809,10 @@ impl ResultPanel {
     }
 
     /// 연결 없이 실행하려 했다.
-    pub fn show_not_connected(&mut self, cx: &mut Context<Self>) {
+    pub fn show_not_connected(&mut self, connection: Option<String>, cx: &mut Context<Self>) {
         self.detach_finishing_export(cx);
         self.live.update(cx, |table, cx| {
-            table.delegate_mut().state = QueryState::NotConnected;
+            table.delegate_mut().state = QueryState::NotConnected { connection };
             cx.notify();
         });
     }
@@ -3810,7 +3818,15 @@ impl ResultPanel {
     }
 
     /// 결과 표와, 열려 있으면 그 오른쪽의 값 패널. 패널을 닫았으면 표만 그린다(#66 전과 같은 화면과 비용).
-    fn render_results(&self, value_panel: Option<Entity<ValuePanel>>, window: &Window) -> Div {
+    ///
+    /// GPUI Kit은 그리지 않은 나눔의 너비를 잊는다. 패널을 닫았다 열거나 다른 SQL 탭으로 가면 창 전체의 너비
+    /// ([`ValuePanelState::width`])로 다시 시작한다(#123).
+    fn render_results(
+        &self,
+        value_panel: Option<Entity<ValuePanel>>,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
         let table = DataTable::new(self.shown_table())
             .stripe(true)
             .accessibility_label("쿼리 결과");
@@ -3822,10 +3838,15 @@ impl ResultPanel {
             None => area.child(table),
             Some(panel) => area.child(
                 h_resizable("result-split")
+                    .on_resize(|split, _, cx| {
+                        if let Some(width) = split.read(cx).sizes().get(1).copied() {
+                            ValuePanelState::set_width(width, cx);
+                        }
+                    })
                     .child(resizable_panel().child(table))
                     .child(
                         resizable_panel()
-                            .size(VALUE_PANEL_WIDTH)
+                            .size(ValuePanelState::width(cx))
                             .size_range(VALUE_PANEL_MIN_WIDTH..VALUE_PANEL_MAX_WIDTH)
                             .child(reuse_unchanged(panel, window)),
                     ),
@@ -3994,7 +4015,7 @@ impl Render for ResultPanel {
                 )
             })
             .children(filter_row)
-            .child(self.render_results(value_panel, window))
+            .child(self.render_results(value_panel, window, cx))
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
                     deferred(

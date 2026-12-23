@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use dadb_config::PasswordStorage;
+use dadb_config::{ConnectionId, PasswordStorage};
 use dadb_core::TransactionStatus;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -11,15 +11,17 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use super::{
     Fixture, add_marked_connection, answer_prompt, button_label, click, connect_item, connected,
     connected_name, connection_status, double_click, executed, exists, hold_io, let_settle,
-    open_form, open_main_view, press, profiles, query_state, request_close, row_count, run_sql,
-    save_profile, scroll_live_to, settle, shown, start_sleep, start_write_sleep, status_line,
-    type_and_run, wait_gone, wait_prompt, wait_shown, window_closed,
+    open_form, open_main_view, open_with, press, profiles, query_state, request_close, row_count,
+    run_sql, save_profile, scroll_live_to, settle, shown, start_sleep, start_write_sleep,
+    status_line, store_state, type_and_run, type_sql, wait_connected, wait_gone, wait_prompt,
+    wait_ready, wait_saved, wait_shown, window_closed,
 };
 use crate::connection_panel::ConnectionStatus;
+use crate::connection_store::StoreState;
 use crate::fake_driver::FakeState;
 use crate::fake_result::FAKE_ROWS;
 use crate::live::LiveKey;
-use crate::main_view::{MainView, PROMPT_BLOCKED_TEXT};
+use crate::main_view::{MainView, PROMPT_BLOCKED_TEXT, Probes};
 use crate::query_state::{CHUNK_ROWS, QueryState};
 use crate::result_budget::{BUDGET_HELD_TEXT, ResultBudget};
 use crate::session::RunId;
@@ -211,7 +213,10 @@ fn disconnect_frees_only_its_tabs(cx: &mut TestAppContext) {
     // 연결이 없는 탭에서 실행하면 먼저 연결하라고 보인다.
     type_and_run(cx, handle, &view, "fake rows 1");
     cx.run_until_parked();
-    assert_eq!(query_state(cx, &view), QueryState::NotConnected);
+    assert_eq!(
+        query_state(cx, &view),
+        QueryState::NotConnected { connection: None }
+    );
 }
 
 /// 실행 중인 쓰기가 있는 연결을 끊으면 먼저 묻는다.
@@ -585,4 +590,179 @@ fn attaching_tab_with_running_write_asks(cx: &mut TestAppContext) {
     assert_eq!(connected_name(cx, &view).as_deref(), Some("원격 PG"));
     assert!(matches!(query_state(cx, &view), QueryState::Running { .. }));
     assert_eq!(state.connects.load(Ordering::SeqCst), before);
+}
+
+/// 창을 닫고 같은 설정 폴더로 다시 연다. 돌려주는 상태는 새 실행의 가짜 드라이버 것이다.
+fn reopen(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: Entity<MainView>,
+    fixture: &Fixture,
+) -> (AnyWindowHandle, Entity<MainView>, std::sync::Arc<FakeState>) {
+    wait_workspace_saved(cx, &view);
+    // 테스트가 쥔 핸들도 놓아야 작업 공간 잠금이 풀린다.
+    drop(view);
+    cx.update_window(handle, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    open_with(cx, fixture, Probes::default())
+}
+
+/// 작업 공간에 쓸 것이 남지 않을 때까지 기다린다.
+fn wait_workspace_saved(cx: &mut TestAppContext, view: &Entity<MainView>) {
+    settle(cx, |cx| {
+        cx.update(|cx| !view.read(cx).workspace.read(cx).has_unsaved())
+    });
+}
+
+/// 작업 공간 파일에 남은 탭마다의 연결.
+fn stored_connections(fixture: &Fixture) -> Vec<Option<ConnectionId>> {
+    dadb_config::load_workspace(fixture.dir.path())
+        .unwrap()
+        .unwrap()
+        .tabs
+        .into_iter()
+        .map(|tab| tab.tab.connection)
+        .collect()
+}
+
+/// 다시 열면 탭마다 쓰던 연결을 가리키고, 서버에는 연결하지 않는다(#123).
+#[gpui_kit::test]
+fn reopened_tabs_point_at_connections_without_connecting(cx: &mut TestAppContext) {
+    let (handle, view, _, fixture) = two_connections(cx);
+    let (local, remote) = (saved(cx, &view, 0), saved(cx, &view, 1));
+
+    let (handle, view, state) = reopen(cx, handle, view, &fixture);
+    wait_ready(cx, &view);
+
+    assert_eq!(tab_connection(cx, &view, 0), Some(local));
+    assert_eq!(tab_connection(cx, &view, 1), Some(remote));
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("원격 PG (연결 안 됨)")
+    );
+    click_tab(cx, handle, 0);
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("로컬 PG (연결 안 됨)")
+    );
+
+    type_and_run(cx, handle, &view, "fake rows 1");
+    let_settle(cx);
+    assert_eq!(
+        status_line(cx, handle).as_deref(),
+        Some("\"로컬 PG\"에 연결되어 있지 않다. 먼저 연결한다")
+    );
+    assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
+    assert_eq!(state.connects.load(Ordering::SeqCst), 0);
+}
+
+/// 다시 연 탭의 선택 상자에서 연결하면, 같은 연결을 가리키던 다른 탭도 그 연결로 바로 실행한다.
+#[gpui_kit::test]
+fn connecting_one_reopened_tab_serves_the_others(cx: &mut TestAppContext) {
+    let (handle, view, _, fixture) = connected(cx);
+    press(cx, handle, "ctrl-t");
+
+    let (handle, view, state) = reopen(cx, handle, view, &fixture);
+    wait_ready(cx, &view);
+    type_and_run(cx, handle, &view, "fake rows 1");
+    let_settle(cx);
+    assert!(matches!(
+        query_state(cx, &view),
+        QueryState::NotConnected { .. }
+    ));
+
+    // 연결 없음, "로컬 PG"에 연결
+    choose_connection(cx, handle, 1);
+    wait_connected(cx, &view);
+
+    // 연결하지 않았다는 안내가 남지 않는다.
+    assert_eq!(query_state(cx, &view), QueryState::Idle);
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("로컬 PG")
+    );
+    let connects = state.connects.load(Ordering::SeqCst);
+    click_tab(cx, handle, 0);
+    run_sql(cx, handle, &view, "fake rows 3");
+    assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
+    assert_eq!(state.connects.load(Ordering::SeqCst), connects);
+}
+
+/// 끊은 연결은 다시 열어도 되살리지 않는다. 다른 탭의 연결은 그대로다.
+#[gpui_kit::test]
+fn disconnected_connection_is_not_restored(cx: &mut TestAppContext) {
+    let (handle, view, _, fixture) = two_connections(cx);
+    let (local, remote) = (saved(cx, &view, 0), saved(cx, &view, 1));
+    click(cx, handle, ("conn-item", 0usize));
+    click(cx, handle, "conn-disconnect");
+    settle(cx, |cx| status_of(cx, &view, local).is_none());
+
+    let (_, view, _) = reopen(cx, handle, view, &fixture);
+
+    assert_eq!(tab_connection(cx, &view, 0), None);
+    assert_eq!(tab_connection(cx, &view, 1), Some(remote));
+}
+
+/// 다시 연 뒤 연결하지 않은 채 지운 연결은 그 연결을 가리키던 탭에서도 없어진다.
+#[gpui_kit::test]
+fn deleting_closed_connection_frees_its_tabs(cx: &mut TestAppContext) {
+    let (handle, view, _, fixture) = two_connections(cx);
+    let (handle, view, _) = reopen(cx, handle, view, &fixture);
+    wait_ready(cx, &view);
+    let local = saved(cx, &view, 0);
+
+    click(cx, handle, ("conn-item", 1usize));
+    click(cx, handle, "conn-delete");
+    wait_shown(cx, handle, "conn-delete-confirm");
+    click(cx, handle, "conn-delete-confirm");
+    wait_saved(cx, &view);
+    wait_workspace_saved(cx, &view);
+
+    assert_eq!(tab_connection(cx, &view, 1), None);
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("연결 없음")
+    );
+    assert_eq!(stored_connections(&fixture), [local.saved(), None]);
+}
+
+/// 연결 목록을 읽지 못한 실행에서는 이름을 알 수 없어 `연결 없음`으로 보인다. 작업 공간을 저장해도 가리키던 연결은
+/// 남아, 목록을 고친 뒤 다시 열면 되살아난다.
+#[gpui_kit::test]
+fn unreadable_connection_list_keeps_tab_connections(cx: &mut TestAppContext) {
+    let (handle, view, _, fixture) = two_connections(cx);
+    let ids = [saved(cx, &view, 0).saved(), saved(cx, &view, 1).saved()];
+    wait_workspace_saved(cx, &view);
+    let path = fixture.dir.path().join(dadb_config::CONNECTIONS_FILE);
+    let list = fixture.file();
+    std::fs::write(&path, "이건 TOML이 아니다").unwrap();
+
+    let (handle, view, _) = reopen(cx, handle, view, &fixture);
+    settle(cx, |cx| {
+        matches!(store_state(cx, &view), StoreState::Unreadable { .. })
+    });
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("연결 없음")
+    );
+    type_and_run(cx, handle, &view, "fake rows 1");
+    let_settle(cx);
+    assert_eq!(
+        query_state(cx, &view),
+        QueryState::NotConnected { connection: None }
+    );
+    // 탭을 더하면 바로 저장한다. 새 탭은 고른 탭이 가리키는 연결을 이어받는다.
+    type_sql(cx, handle, &view, "SELECT 1;");
+    press(cx, handle, "ctrl-t");
+    wait_workspace_saved(cx, &view);
+    assert_eq!(stored_connections(&fixture), [ids[0], ids[1], ids[1]]);
+
+    std::fs::write(&path, list).unwrap();
+    let (handle, view, _) = reopen(cx, handle, view, &fixture);
+    wait_ready(cx, &view);
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("원격 PG (연결 안 됨)")
+    );
 }
