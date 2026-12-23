@@ -8,12 +8,12 @@ use dadb_core::{UtcOffsetSource, Value};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 use crate::confirm_dialog::{FocusOnDialog, confirm_footer, production_tag};
@@ -267,13 +267,14 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
             }))
     });
     v_flex()
+        .py_2()
         .child(header.pb_1())
         .child(
             v_flex()
                 .id("conflict-rows")
                 .max_h(px(280.))
-                .overflow_y_scroll()
-                .children(rows),
+                .children(rows)
+                .overflow_y_scrollbar(),
         )
         .when(view.more > 0, |list| {
             list.child(

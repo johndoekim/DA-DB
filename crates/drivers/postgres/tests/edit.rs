@@ -3,6 +3,8 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+use std::time::Instant;
+
 use common::{CHUNK, all_rows, command, connect, observer, start_postgres};
 use dadb_core::{
     ColumnInfo, ColumnOrigin, CommitMode, Connection, EditTarget, Execution, FixedOffset,
@@ -639,4 +641,54 @@ async fn rows_stay_unchanged_after_the_comparison() {
         .delete_sql(&row, SqlDialect::Postgres, &ZONE)
         .unwrap();
     assert_eq!(command(conn.as_mut(), &delete).await, Some(1));
+}
+
+/// 고친 행 1,000개를 저장하는 시간. 바꾸기 전에 지금 값을 견주는 것(#121)이 얼마나 더하는지 본다.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "측정용: 1,000건 저장 시간(release로 돌린다)"]
+async fn saving_a_thousand_edits_time() {
+    const ROWS: usize = 1_000;
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE TABLE t (id int PRIMARY KEY, name text, v int);
+             INSERT INTO t SELECT i, 'name ' || i, i FROM generate_series(1, 1000) i;",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+    let (target, _) = edit_target_of(conn.as_mut(), "SELECT * FROM t WHERE id = 1").await;
+    let target = target.unwrap();
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..10 {
+        let rows = all_rows(conn.as_mut(), "SELECT * FROM t ORDER BY id").await;
+        assert_eq!(rows.len(), ROWS);
+        let compares = round % 2 == 1;
+        let started = Instant::now();
+        command(conn.as_mut(), "BEGIN").await;
+        if compares {
+            for row in &rows {
+                let same =
+                    compare_again(conn.as_mut(), &target, row, &[1], RowChange::Update).await;
+                assert_eq!(same, [Sameness::Same]);
+            }
+        }
+        for row in &rows {
+            let name = Value::Text(format!("round {round}").into());
+            let sql = target
+                .update_sql(row, &[(1, &name)], SqlDialect::Postgres, &ZONE)
+                .unwrap();
+            assert_eq!(command(conn.as_mut(), &sql).await, Some(1));
+        }
+        command(conn.as_mut(), "COMMIT").await;
+        times[usize::from(compares)].push(started.elapsed());
+    }
+    for (name, mut times) in ["견주지 않음", "견줌"].into_iter().zip(times) {
+        times.sort();
+        println!(
+            "{name}: {ROWS}건 저장 중앙값 {:?} (5회 {times:?})",
+            times[2]
+        );
+    }
 }
