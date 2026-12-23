@@ -223,7 +223,12 @@ fn tag_has_count(body: &[u8]) -> bool {
 
 /// 연결 하나의 상태 기록. 소켓 층과 TLS 층의 관찰기가 같이 쓴다. 한 번에 한 층만 기록한다.
 pub(crate) struct ReadyLog {
+    /// 화면이 보는 상태 칸.
     status: Arc<TransactionWatch>,
+    /// 서버가 마지막으로 알린 상태. 실패를 붙잡는 동안에는 [`Self::status`]와 다를 수 있다.
+    server: TransactionWatch,
+    /// 되돌릴 수 있는 읽기가 돈다. 실패를 상태 칸에 바로 보이지 않는다(#122).
+    holds_failure: AtomicBool,
     /// 지금까지 본 에러 응답 수.
     errors: AtomicU64,
     /// 마지막 `ReadyForQuery`를 받을 때의 에러 응답 수. 이것이 `errors`보다 작으면 답을 받지 못한 에러가 있다.
@@ -251,6 +256,8 @@ impl ReadyLog {
     pub(crate) fn new() -> Self {
         Self {
             status: Arc::new(TransactionWatch::new()),
+            server: TransactionWatch::new(),
+            holds_failure: AtomicBool::new(false),
             errors: AtomicU64::new(0),
             answered: AtomicU64::new(0),
             arrived: Notify::new(),
@@ -280,9 +287,37 @@ impl ReadyLog {
         self.abandoned.store(true, Ordering::SeqCst);
     }
 
+    /// 놓은 결과가 있는지.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+
     /// 놓은 결과가 있었는지 보고 지운다.
     pub(crate) fn take_abandoned(&self) -> bool {
         self.abandoned.swap(false, Ordering::SeqCst)
+    }
+
+    /// 서버가 마지막으로 알린 트랜잭션 상태.
+    pub(crate) fn server_status(&self) -> TransactionStatus {
+        self.server.get()
+    }
+
+    /// 트랜잭션이 실패해도 [`Self::release_failure`]까지 상태 칸에 보이지 않는다. 취소된 읽기는 드라이버가 곧 되돌리므로,
+    /// 그사이(왕복 한 번) 화면이 실패로 깜박이지 않게 한다(#122).
+    pub(crate) fn hold_failure(&self) {
+        self.holds_failure.store(true, Ordering::SeqCst);
+    }
+
+    /// 실패를 붙잡고 있는지. 되돌릴 수 있는 읽기를 아직 끝맺지 않았다.
+    pub(crate) fn holds_failure(&self) -> bool {
+        self.holds_failure.load(Ordering::SeqCst)
+    }
+
+    /// 붙잡기를 끝내고 서버가 마지막으로 알린 상태를 보인다. 기다리는 응답이 없을 때 부른다.
+    pub(crate) fn release_failure(&self) {
+        if self.holds_failure.swap(false, Ordering::SeqCst) {
+            self.status.set(self.server.get());
+        }
     }
 
     /// 상태 칸. 연결이 화면에 내준다.
@@ -349,7 +384,10 @@ impl ReadyLog {
             _ => None,
         };
         if let Some(status) = status {
-            self.status.set(status);
+            self.server.set(status);
+            if status != TransactionStatus::Failed || !self.holds_failure() {
+                self.status.set(status);
+            }
         }
         // 상태를 쓴 뒤에 답을 받았다고 적는다. 기다리던 쪽이 깨어날 때 상태가 이미 써져 있다.
         self.answered
@@ -362,6 +400,7 @@ impl ReadyLog {
     /// 상태 칸은 "트랜잭션 안"으로 둔다. 앞으로의 상태를 알 수 없으니 잃을 작업이 있다고 보는 쪽이 안전하다. 화면은
     /// 연결을 버리기 전에 묻고, 오래 열린 결과를 취소하지 않고 받아서 버린다.
     pub(crate) fn go_blind(&self) {
+        self.server.set(TransactionStatus::InTransaction);
         self.status.set(TransactionStatus::InTransaction);
         self.blind.store(true, Ordering::SeqCst);
         self.arrived.notify_waiters();
@@ -823,5 +862,34 @@ mod tests {
         let start = std::time::Instant::now();
         log.settle().await;
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// 되돌릴 수 있는 읽기가 도는 동안의 실패는 놓아 줄 때까지 화면의 칸에 보이지 않는다(#122).
+    #[test]
+    fn held_failure_shows_only_when_released() {
+        let log = ReadyLog::new();
+        log.record(b'T');
+        log.hold_failure();
+        log.record(b'E');
+        assert_eq!(log.server_status(), TransactionStatus::Failed);
+        assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
+        // 되돌렸다.
+        log.record(b'T');
+        log.release_failure();
+        assert_eq!(log.watch().get(), TransactionStatus::InTransaction);
+
+        // 되돌리지 않은 실패는 놓아 줄 때 보인다.
+        log.hold_failure();
+        log.record(b'E');
+        log.release_failure();
+        assert_eq!(log.watch().get(), TransactionStatus::Failed);
+
+        // 붙잡지 않으면 바로 보인다. 트랜잭션이 끝난 것은 붙잡아도 바로 보인다.
+        log.record(b'T');
+        log.record(b'E');
+        assert_eq!(log.watch().get(), TransactionStatus::Failed);
+        log.hold_failure();
+        log.record(b'I');
+        assert_eq!(log.watch().get(), TransactionStatus::Idle);
     }
 }

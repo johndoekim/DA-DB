@@ -107,6 +107,8 @@ async fn statement_timeout_is_not_reported_as_cancel() {
     assert_eq!(&*err.sqlstate, "57014");
 }
 
+/// 저장점을 두지 않는 문장(여기서는 따옴표로 쓴 함수 이름을 몰라서)의 취소는 PostgreSQL 그대로 트랜잭션을 실패시킨다.
+/// 저장점을 두는 읽기는 `tests/read_point.rs`에 있다(#122).
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_inside_transaction_aborts_it() {
     let (_pg, config) = start_postgres().await;
@@ -117,7 +119,7 @@ async fn cancel_inside_transaction_aborts_it() {
     command(&mut *conn, "BEGIN").await;
 
     let (result, _) = cancel_during(
-        first_chunk(&mut *conn, "SELECT pg_sleep(60)"),
+        first_chunk(&mut *conn, r#"SELECT "pg_sleep"(60)"#),
         &*cancel,
         &observer,
         pid,

@@ -415,8 +415,8 @@ mod tests {
         }
     }
 
-    /// 드라이버가 읽기 취소에도 트랜잭션이 남는다고 하면(MySQL, SQLite) 트랜잭션 안의 읽기도 취소한다. 쓰기는 그래도
-    /// 받아서 버린다(54-3).
+    /// 드라이버가 그 문장을 취소해도 트랜잭션이 남는다고 하면 트랜잭션 안의 읽기도 취소한다. 쓰기는 그래도 받아서
+    /// 버린다(54-3).
     #[test]
     fn read_inside_transaction_is_cancelled_when_driver_keeps_it() {
         for dialect in [SqlDialect::MySql, SqlDialect::Sqlite] {
@@ -512,8 +512,8 @@ mod tests {
         }
     }
 
-    /// 실행 중인 문장을 취소하면 트랜잭션을 잃는 경우: 트랜잭션 안이고, 드라이버가 읽기 취소에도 트랜잭션이 남는다고
-    /// 하지 않으며(PostgreSQL), 쓰기 연결일 때(#63 최종 검토).
+    /// 실행 중인 문장을 취소하면 트랜잭션을 잃는 경우: 트랜잭션 안이고, 드라이버가 그 문장을 취소해도 트랜잭션이
+    /// 남는다고 하지 않으며, 쓰기 연결일 때(#63 최종 검토).
     #[test]
     fn cancel_loses_transaction_only_where_cancel_fails_it() {
         use AccessMode::{ReadOnly, ReadWrite};
