@@ -35,7 +35,7 @@ use gpui_kit::{
 
 use super::{
     AddRow, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate,
-    RevertCell, SetCellNull, ShownTab, reveal_cell,
+    RevertCell, SetCellEmpty, SetCellNull, ShownTab, reveal_cell,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
@@ -119,6 +119,8 @@ pub(super) type CellRef = (RowRef, usize);
 pub(super) enum EditIntent {
     Open(CellRef),
     Null(CellRef),
+    /// 새 행의 글자 열 칸을 빈 글로 바꾼다(#124).
+    Empty(CellRef),
     /// 받은 행들에 지울 표시를 한다. 모두 이미 표시했으면 푼다.
     Delete(Vec<usize>),
     /// 표 끝에 새 행을 더한다(#104).
@@ -230,6 +232,8 @@ pub(super) struct EditMenu {
     /// `행 추가`(#104).
     add_row: bool,
     cell: CellItems,
+    /// `빈 글로 바꾸기`(#124). 새 행의 글자 열 칸을 골랐을 때만 있다.
+    empty: bool,
     rows: RowItems,
 }
 
@@ -237,6 +241,7 @@ impl EditMenu {
     const NONE: Self = Self {
         add_row: false,
         cell: CellItems::Hidden,
+        empty: false,
         rows: RowItems::Hidden,
     };
 
@@ -253,6 +258,9 @@ impl EditMenu {
             .when(cell, |menu| {
                 menu.menu("고치기", Box::new(EditCell))
                     .menu("NULL로 바꾸기", Box::new(SetCellNull))
+            })
+            .when(self.empty, |menu| {
+                menu.menu("빈 글로 바꾸기", Box::new(SetCellEmpty))
             })
             .when(self.cell == CellItems::Edited, |menu| {
                 menu.menu("이 셀 되돌리기", Box::new(RevertCell))
@@ -434,6 +442,20 @@ impl ResultTableDelegate {
     /// 새 행 `ix`의 결과 `col`열 칸. 고칠 수 없는 열이면 `None`.
     fn new_cell(&self, ix: usize, col: usize) -> Option<NewCell<'_>> {
         self.edit.buffer.new_cell(ix, col, self.edit.columns()?)
+    }
+
+    /// `cell`을 메뉴에서 빈 글로 바꿀 수 있는지(#124): 새 행의, 고칠 수 있는 글자 열 칸이다. 받은 행은 입력란을 비우면
+    /// 빈 글이 되어 메뉴가 필요 없다.
+    fn takes_empty_text(&self, (row, col): CellRef) -> bool {
+        let RowRef::New(ix) = row else {
+            return false;
+        };
+        let text = self
+            .rows
+            .columns()
+            .get(col)
+            .is_some_and(|info| info.kind == ColumnKind::Text);
+        text && self.new_cell(ix, col).is_some()
     }
 
     /// 새 행 `ix`의 보이는 `col_ix`열 칸의 글과 흐리게 그릴지. 준 값은 받은 값처럼, 주지 않은 칸은 `기본값`,
@@ -659,6 +681,15 @@ impl ResultPanel {
     pub(super) fn null_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cell) = self.selected_cell(cx) {
             self.begin_edit(EditIntent::Null(cell), window, cx);
+        }
+    }
+
+    /// 새 행의 고른 글자 열 칸을 빈 글로 바꾼다(메뉴, #124). 다른 칸이면 아무 일도 하지 않는다.
+    pub(super) fn empty_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.selected_cell(cx)
+            && self.live.read(cx).delegate().takes_empty_text(cell)
+        {
+            self.begin_edit(EditIntent::Empty(cell), window, cx);
         }
     }
 
@@ -1019,6 +1050,11 @@ impl ResultPanel {
                     self.set_cell(cell, Value::Null, cx);
                 }
             }
+            EditIntent::Empty(cell) => {
+                if self.close_editor_on(cell, window, cx) {
+                    self.set_cell(cell, Value::Text(String::new().into()), cx);
+                }
+            }
             EditIntent::Delete(rows) => self.mark_rows(&rows, window, cx),
             EditIntent::AddRow => self.add_row(window, cx),
             EditIntent::Check => {}
@@ -1377,6 +1413,12 @@ impl ResultPanel {
                 CellItems::Hidden
             }
         };
+        let empty = match selection {
+            TableSelection::Cell(row, col) => delegate
+                .cell_ref(row, col)
+                .is_some_and(|cell| delegate.takes_empty_text(cell)),
+            TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => false,
+        };
         let rows = if rows.is_empty() && new_rows.is_empty() {
             RowItems::Hidden
         } else if new_rows.is_empty()
@@ -1389,6 +1431,7 @@ impl ResultPanel {
         EditMenu {
             add_row: true,
             cell,
+            empty,
             rows,
         }
     }

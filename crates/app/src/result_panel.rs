@@ -119,6 +119,8 @@ gpui_kit::actions!(
         EditCell,
         /// 고른 셀을 NULL로 바꾼다.
         SetCellNull,
+        /// 새 행의 고른 글자 열 칸을 빈 글(`''`)로 바꾼다(#124). 빈 입력란은 DB 기본값이라 따로 둔다.
+        SetCellEmpty,
         /// 고른 셀의 변경을 되돌린다.
         RevertCell,
         /// 고른 행(범위가 걸친 행)에 지울 표시를 한다. 모두 지울 행이면 푼다(Delete). 새 행은 바로 뺀다.
@@ -3896,6 +3898,9 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         .on_action(cx.listener(|this, _: &EditCell, window, cx| this.edit_selected(window, cx)))
         .on_action(cx.listener(|this, _: &SetCellNull, window, cx| {
             this.null_selected(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SetCellEmpty, window, cx| {
+            this.empty_selected(window, cx);
         }))
         .on_action(cx.listener(|this, _: &RevertCell, _, cx| this.revert_selected(cx)))
         .on_action(cx.listener(|this, _: &MarkRowsDeleted, window, cx| {

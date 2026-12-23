@@ -98,7 +98,7 @@ use crate::sql_workspace::{
 };
 use crate::startup_probe::record_ready;
 use crate::tab_item::tab_item;
-use crate::theme::{danger_text, theme_mode};
+use crate::theme::{danger_text, fix_danger_button, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
@@ -4295,11 +4295,12 @@ fn imported_text(count: usize) -> String {
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
-/// 읽어 적용하고 모든 창을 다시 그린다.
+/// 읽어 적용하고 모든 창을 다시 그린다. 위험 단추의 글자색은 모드가 같아도 고친다(처음 띄울 때 이미 그 모드일 수 있다).
 fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     if cx.theme().mode != mode {
         Theme::change(mode, Some(window), cx);
     }
+    fix_danger_button(cx);
 }
 
 #[cfg(test)]
@@ -4346,6 +4347,7 @@ mod tests {
     };
     use crate::session::SessionEvent;
     use crate::test_window::{cell_id, open_window};
+    use crate::theme::fix_danger_button;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod add_row;
@@ -10930,6 +10932,15 @@ mod tests {
         })
     }
 
+    /// 위험 단추의 글자색을 이미 고쳤는지(다시 고쳐도 그대로다).
+    fn danger_button_is_fixed(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| {
+            let shown = cx.theme().button_danger_foreground;
+            fix_danger_button(cx);
+            cx.theme().button_danger_foreground == shown
+        })
+    }
+
     fn follow(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
@@ -11000,14 +11011,17 @@ mod tests {
         let (handle, view, _, _fx) = open_main_view(cx);
         // 테스트 창의 모양은 밝게다.
         assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+        assert!(danger_button_is_fixed(cx));
 
         follow(cx, handle, &view, WindowAppearance::Dark);
         render(cx, handle);
         assert_eq!(theme_modes(cx), (ThemeMode::Dark, ThemeMode::Dark));
+        assert!(danger_button_is_fixed(cx));
 
         follow(cx, handle, &view, WindowAppearance::VibrantLight);
         render(cx, handle);
         assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+        assert!(danger_button_is_fixed(cx));
     }
 
     #[gpui_kit::test]

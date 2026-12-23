@@ -24,7 +24,7 @@ use crate::fake_driver::{FakeCatalog, FakeState, FakeWrite};
 use crate::fake_result::fake_columns;
 use crate::main_view::MainView;
 use crate::query_state::QueryState;
-use crate::result_panel::FilterByValue;
+use crate::result_panel::{FilterByValue, SetCellEmpty};
 
 /// `fake_items`의 열 이름을 `dialect`대로 따옴표 쳐 `, `로 잇는다(다시 읽는 열 목록).
 fn column_list(dialect: SqlDialect) -> String {
@@ -106,6 +106,23 @@ fn confirm_save(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<
     click(cx, handle, "save-run");
     wait_gone(cx, handle, "save-run");
     settle(cx, |cx| !saving(cx, view));
+}
+
+/// 빈 글로 바꾼 칸은 `INSERT`에 `''`로 들어간다(#124).
+#[gpui_kit::test]
+fn empty_text_is_inserted(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = items(cx);
+    add_row_with_id(cx, handle, &view, "77");
+    select_cell(cx, handle, &view, 5, NAME_EN);
+    dispatch(cx, handle, &SetCellEmpty);
+
+    open_save(cx, handle);
+
+    let sql = shown_sql(cx, handle).unwrap_or_default();
+    assert!(
+        sql.starts_with("INSERT INTO public.fake_items (id, name_en) VALUES (77, '') "),
+        "{sql}"
+    );
 }
 
 #[gpui_kit::test]

@@ -3,7 +3,7 @@
 //! 테마는 GPUI Kit 기본 테마 두 벌만 쓴다. 여기서는 어느 쪽을 쓸지와 테마 값 가운데 어느 색을 쓸지만 정한다.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{Hsla, WindowAppearance};
+use gpui_kit::{App, Hsla, WindowAppearance};
 
 /// 보통 크기 글자의 최소 대비(WCAG 2 AA).
 pub const MIN_TEXT_CONTRAST: f32 = 4.5;
@@ -74,14 +74,54 @@ pub fn danger_text(theme: &Theme) -> Hsla {
     )
 }
 
+/// [`readable_shade`]가 글자색을 옮기는 걸음 수.
+const SHADE_STEPS: u8 = 20;
+
+/// `text`를 `toward` 쪽으로 조금씩 옮겨, `fills` 모두에서 대비가 [`MIN_TEXT_CONTRAST`] 이상인 첫 색. 이미 넘으면 `text`
+/// 그대로다. 끝까지 옮겨도 모자라면 `toward`다.
+pub fn readable_shade(text: Hsla, fills: &[Hsla], toward: Hsla) -> Hsla {
+    (0..=SHADE_STEPS)
+        .map(|step| text.blend(toward.opacity(f32::from(step) / f32::from(SHADE_STEPS))))
+        .find(|shade| {
+            fills
+                .iter()
+                .all(|fill| contrast_ratio(*fill, *shade) >= MIN_TEXT_CONTRAST)
+        })
+        .unwrap_or(toward)
+}
+
+/// 위험 단추의 보통·올림·누름 바탕. 테마의 색은 비쳐 보이므로 대화상자 바탕에 겹친 색이다.
+fn danger_button_fills(theme: &Theme) -> [Hsla; 3] {
+    [
+        theme.button_danger,
+        theme.button_danger_hover,
+        theme.button_danger_active,
+    ]
+    .map(|fill| theme.background.blend(fill))
+}
+
+/// 위험 단추의 글자를 읽히는 색으로 바꾼다(#124). GPUI Kit은 옅은 빨강 바탕에 빨강 글자를 쓰는데, 밝은 테마에서는 대비가
+/// 3에도 못 미친다. 테마를 바꾸면 색을 다시 읽으므로 그때마다 부른다.
+pub fn fix_danger_button(cx: &mut App) {
+    let theme = Theme::global(cx);
+    let text = readable_shade(
+        theme.button_danger_foreground,
+        &danger_button_fills(theme),
+        theme.foreground,
+    );
+    if text != theme.button_danger_foreground {
+        Theme::update(cx, |theme| theme.button_danger_foreground = text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::{Hsla, TestAppContext, WindowAppearance, black, hsla, rgb, white};
 
     use super::{
-        MIN_TEXT_CONTRAST, contrast_ratio, danger_text, parse_probe_theme, readable_text,
-        theme_mode,
+        MIN_TEXT_CONTRAST, contrast_ratio, danger_button_fills, danger_text, fix_danger_button,
+        parse_probe_theme, readable_shade, readable_text, theme_mode,
     };
 
     fn hex(value: u32) -> Hsla {
@@ -115,6 +155,41 @@ mod tests {
         assert_eq!(readable_text(fill, preferred, &[dark, light]), dark);
         // 후보가 모두 더 나쁘면 선호한 색을 그대로 쓴다.
         assert_eq!(readable_text(fill, preferred, &[fill]), preferred);
+    }
+
+    #[test]
+    fn readable_shade_moves_only_as_far_as_needed() {
+        let red = hex(0xef_44_44);
+
+        assert_eq!(readable_shade(black(), &[white()], white()), black());
+        let shade = readable_shade(red, &[white()], black());
+        let ratio = contrast_ratio(white(), shade);
+        assert!((MIN_TEXT_CONTRAST..5.5).contains(&ratio), "{ratio}");
+        // 바탕이 여럿이면 가장 읽기 어려운 바탕에 맞춘다.
+        let both = readable_shade(red, &[white(), hex(0xfc_a5_a5)], black());
+        assert!(contrast_ratio(hex(0xfc_a5_a5), both) >= MIN_TEXT_CONTRAST);
+        // 넘는 색이 없으면 끝 색이다.
+        assert_eq!(readable_shade(red, &[red], red), red);
+    }
+
+    /// 위험 단추의 글자는 보통·올림·누름 모두에서 읽힌다. 두 번 불러도 같은 색이다.
+    #[gpui_kit::test]
+    fn danger_button_is_readable_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                fix_danger_button(cx);
+                let theme = cx.theme();
+                let text = theme.button_danger_foreground;
+                for fill in danger_button_fills(theme) {
+                    let ratio = contrast_ratio(fill, text);
+                    assert!(ratio >= MIN_TEXT_CONTRAST, "{mode:?}: {ratio}");
+                }
+                fix_danger_button(cx);
+                assert_eq!(cx.theme().button_danger_foreground, text, "{mode:?}");
+            });
+        }
     }
 
     #[gpui_kit::test]
