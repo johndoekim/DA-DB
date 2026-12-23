@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
@@ -53,6 +53,7 @@ use crate::connection_panel::{
     PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
+use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
@@ -101,6 +102,7 @@ use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
 
+mod crash_note;
 mod header;
 
 use header::{HeaderContent, WorkHeader};
@@ -396,6 +398,8 @@ pub struct MainView {
     startup_probe: Option<PathBuf>,
     /// 고정한 테마. 있으면 OS의 밝게·어둡게가 바뀌어도 따르지 않는다.
     fixed_theme: Option<ThemeMode>,
+    /// 실행의 시작과 끝을 로그에 남기려고 세는 쪽(#115).
+    run_log: RunLog,
     /// 실행 기록 상태 기계(#64). 연결마다 지금 실행의 문장별 결과를 모은다.
     history: HistoryRecorder,
     /// 실행 기록을 설정 폴더에 덧붙이는 쪽. 설정 폴더가 없거나 `dadb-io` 스레드를 띄우지 못했으면 없다.
@@ -440,6 +444,7 @@ impl MainView {
             .clone()
             .zip(storage.config_dir.clone())
             .map(|(io, dir)| SettingsStore::new(dir, io));
+        let crash_records = io.clone().zip(storage.config_dir.clone());
         let layout_store = io
             .clone()
             .zip(storage.config_dir.clone())
@@ -460,6 +465,9 @@ impl MainView {
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
         // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
         load_settings(settings_store.as_ref(), cx).detach();
+        if let Some((io, dir)) = crash_records {
+            crash_note::show_new_records(&io, dir, window, cx);
+        }
         let (title, watchers) = Self::watch_window(&workspace, &store, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
@@ -467,22 +475,9 @@ impl MainView {
             this.on_panel_event(event, window, cx);
         });
         // 에디터나 결과 표에서 누른 Ctrl+Enter는 그 탭 에디터의 커서·선택 영역으로 실행한다. 포커스는 옮기지 않는다.
-        let run = cx.subscribe_in(
-            &workspace,
-            window,
-            |this, _, event: &WorkspaceEvent, window, cx| match event {
-                WorkspaceEvent::Run(tab) => this.run_from_editor(*tab, window, cx),
-                WorkspaceEvent::ServerSort(tab, request) => {
-                    this.run_server_sort(*tab, request.clone(), window, cx);
-                }
-                WorkspaceEvent::RerunExport(tab, request) => {
-                    this.run_rerun_export(*tab, request.clone(), window, cx);
-                }
-                WorkspaceEvent::EditTarget(tab) => this.edit_target(*tab, window, cx),
-                WorkspaceEvent::SaveEdits(tab) => this.save_edits(*tab, window, cx),
-                WorkspaceEvent::ExportChosen(export) => this.keep_export(*export, cx),
-            },
-        );
+        let run = cx.subscribe_in(&workspace, window, |this, _, event, window, cx| {
+            this.on_workspace_event(event, window, cx);
+        });
         let mut probe_query = None;
         if let Some(probe) = probes.cancel {
             crate::cancel_probe::start(probe.path, results.clone(), window);
@@ -513,6 +508,7 @@ impl MainView {
             probe_query,
             startup_probe: probes.startup,
             fixed_theme: probes.theme,
+            run_log: RunLog::default(),
             history: HistoryRecorder::default(),
             history_writer,
             history_view: None,
@@ -556,6 +552,27 @@ impl MainView {
             this.panel_resized(cx);
         });
         (split, [value_panel, resized])
+    }
+
+    /// 에디터 탭의 요청을 처리한다.
+    fn on_workspace_event(
+        &mut self,
+        event: &WorkspaceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WorkspaceEvent::Run(tab) => self.run_from_editor(*tab, window, cx),
+            WorkspaceEvent::ServerSort(tab, request) => {
+                self.run_server_sort(*tab, request.clone(), window, cx);
+            }
+            WorkspaceEvent::RerunExport(tab, request) => {
+                self.run_rerun_export(*tab, request.clone(), window, cx);
+            }
+            WorkspaceEvent::EditTarget(tab) => self.edit_target(*tab, window, cx),
+            WorkspaceEvent::SaveEdits(tab) => self.save_edits(*tab, window, cx),
+            WorkspaceEvent::ExportChosen(export) => self.keep_export(*export, cx),
+        }
     }
 
     /// 연결 패널의 요청을 처리한다.
@@ -2337,7 +2354,17 @@ impl MainView {
             opener: Arc::clone(&self.tunnels),
             config,
         });
+        diagnostics::record(Event::Connecting {
+            connection: generation,
+            driver: request.driver.id(),
+            via: if tunnel.is_some() {
+                Via::SshTunnel
+            } else {
+                Via::Direct
+            },
+        });
         let connecting = cx.spawn_in(window, async move |this, cx| {
+            let started = Instant::now();
             let result = session::open(
                 Arc::clone(&request.driver),
                 request.config.clone(),
@@ -2345,6 +2372,7 @@ impl MainView {
                 SessionOptions::default(),
             )
             .await;
+            diagnostics::record(connect_event(generation, &result, started.elapsed()));
             this.update_in(cx, |view, window, cx| {
                 view.on_connected(generation, result, request, window, cx);
             })
@@ -2546,6 +2574,10 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let connection = self.live(key).map_or(0, |live| live.generation);
+        if let Some(event) = self.run_log.on_event(connection, &event) {
+            diagnostics::record(event);
+        }
         let entries = self.history.on_event(key, &event, now_ms());
         self.record_history(entries);
         // 취소 요청의 보고는 실행이 끝난 뒤에도 온다. 그 실행을 시작한 결과 패널이 다른 실행을 하지 않았으면 알림
@@ -3288,6 +3320,11 @@ impl MainView {
         let Some(live) = self.live_mut(key) else {
             return;
         };
+        if live.is_open() {
+            diagnostics::record(Event::Disconnected {
+                connection: live.generation,
+            });
+        }
         live.connecting = None;
         live.events = None;
         live.session = None;
@@ -4065,6 +4102,25 @@ fn schedule_ready_record(window: &Window, workspace: Entity<SqlWorkspace>, path:
     });
 }
 
+/// 연결 시도의 결과를 로그에 남길 사건(#115).
+fn connect_event(
+    connection: u64,
+    result: &Result<Opened, ConnectError>,
+    elapsed: Duration,
+) -> Event {
+    match result {
+        Ok(_) => Event::Connected {
+            connection,
+            elapsed,
+        },
+        Err(error) => Event::ConnectFailed {
+            connection,
+            elapsed,
+            error: ErrorKind::of_connect(error),
+        },
+    }
+}
+
 /// 창 오른쪽 위에 글 한 줄의 알림을 띄운다. `id`는 테스트가 글을 찾는 이름이다.
 fn push_note(
     kind: NotificationType,
@@ -4073,11 +4129,14 @@ fn push_note(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = SharedString::from(text);
-    let note = Notification::new()
+    window.push_notification(note(kind, id, text.into()), cx);
+}
+
+/// 글 한 줄의 알림. `id`는 테스트가 글을 찾는 이름이다.
+fn note(kind: NotificationType, id: &'static str, text: SharedString) -> Notification {
+    Notification::new()
         .with_type(kind)
-        .content(move |_, _, _| Label::new(text.clone()).id(id).text_sm().into_any_element());
-    window.push_notification(note, cx);
+        .content(move |_, _, _| Label::new(text.clone()).id(id).text_sm().into_any_element())
 }
 
 /// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
@@ -4153,6 +4212,7 @@ mod tests {
     mod commit;
     mod confirm_keys;
     mod connection_test;
+    mod crash_note;
     mod duplicate;
     mod edit;
     mod edit_panel;
@@ -4166,6 +4226,7 @@ mod tests {
     mod import;
     mod jump;
     mod layout;
+    mod log_events;
     mod multi;
     mod new_file;
     mod object_panel;

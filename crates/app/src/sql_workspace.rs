@@ -26,6 +26,7 @@ use gpui_kit::{
 };
 
 use crate::catalog_model::CatalogModel;
+use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
 use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ExportChosen, ResultPanel};
@@ -1237,6 +1238,7 @@ impl SqlWorkspace {
                 SaveOutcome::Saved
             }
             Some(Err(err)) => {
+                diagnostics::record_save_failure(SavedFile::SqlFile, &err);
                 self.fail(key, save_failed(&path, &err.to_string()), cx);
                 SaveOutcome::NotSaved
             }
@@ -1624,6 +1626,12 @@ impl SqlWorkspace {
             let result = job.await;
             this.update(cx, |workspace, cx| {
                 workspace.saving -= 1;
+                if let Some(Err(err)) = &result
+                    && workspace.save_error.is_none()
+                {
+                    // 실패하면 잠시 뒤 다시 쓴다. 되풀이되는 실패는 처음만 남긴다.
+                    diagnostics::record_save_failure(SavedFile::Workspace, err);
+                }
                 workspace.save_error = match result {
                     Some(Ok(())) => None,
                     Some(Err(err)) => Some(err.to_string()),
@@ -2811,6 +2819,18 @@ mod tests {
             .update(|cx| workspace.read(cx).active_file_error().map(str::to_owned))
             .unwrap_or_default();
         assert!(error.starts_with("저장하지 못했다(a.sql): "), "{error}");
+        // 로그에는 파일의 이름과 경로 없이 OS의 에러만 남는다(#115). 번호는 OS마다 다르다.
+        let events: Vec<String> = crate::diagnostics::capture::take()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let [event] = events.as_slice() else {
+            panic!("사건 하나여야 한다: {events:?}");
+        };
+        assert!(
+            event.starts_with("save failed file=sql-file error=write io=NotFound os="),
+            "{event}"
+        );
     }
 
     /// 줄바꿈이 섞인 파일을 열면 그 탭 위 줄에 저장하면 맞춘다는 알림이 있다(50-9).

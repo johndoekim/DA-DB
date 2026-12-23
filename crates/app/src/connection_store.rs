@@ -27,6 +27,7 @@ use dadb_config::{
 use dadb_core::{HostKey, Password};
 use gpui_kit::{Context, Task};
 
+use crate::diagnostics::{self, ErrorKind, Event, SavedFile};
 use crate::io_worker::IoWorker;
 
 /// 설정 폴더를 바꾸는 환경변수. 측정·확인 스크립트가 사용자 파일 대신 임시 폴더를 넘긴다.
@@ -561,7 +562,13 @@ fn save_and_sync(
 ) -> Result<(), String> {
     let mut disk = lock_disk(disk);
     let saved = match disk.file.as_mut() {
-        Some(file) => file.save(list).map_err(|err| save_error_text(&err)),
+        Some(file) => file.save(list).map_err(|err| {
+            diagnostics::record(Event::SaveFailed {
+                file: SavedFile::Connections,
+                error: ErrorKind::of_file(save_error_name(&err), &err),
+            });
+            save_error_text(&err)
+        }),
         // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
         None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
     };
@@ -578,6 +585,14 @@ fn save_and_sync(
         .collect::<Vec<_>>()
         .into_iter()
         .collect()
+}
+
+/// 로그에 남길 이름.
+fn save_error_name(err: &SaveError) -> &'static str {
+    match err {
+        SaveError::Changed => "changed-outside",
+        SaveError::Io(_) => "write",
+    }
 }
 
 fn save_error_text(err: &SaveError) -> String {
@@ -613,6 +628,7 @@ fn set_secret(
     let Err(err) = keychain.set_secret(id, kind, secret) else {
         return Ok(());
     };
+    diagnostics::record_save_failure(SavedFile::Keychain, &err);
     let label = kind.label();
     Err(match keychain.delete_secret(id, kind) {
         Ok(()) => format!("{label}를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다"),
@@ -643,9 +659,10 @@ fn for_each_secret(change: impl Fn(SecretKind) -> Result<(), String>) -> Result<
 }
 
 fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Result<(), String> {
-    keychain
-        .delete_secret(id, kind)
-        .map_err(|err| format!("{}를 키체인에서 지우지 못했다: {err}", kind.label()))
+    keychain.delete_secret(id, kind).map_err(|err| {
+        diagnostics::record_save_failure(SavedFile::Keychain, &err);
+        format!("{}를 키체인에서 지우지 못했다: {err}", kind.label())
+    })
 }
 
 /// `chosen`에서 DBeaver 연결 파일을 찾아 읽는다.

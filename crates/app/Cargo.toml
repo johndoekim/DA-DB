@@ -24,13 +24,15 @@ chrono.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 # UTF-8이 아닌 SQL 파일(CP949, UTF-16) 열기와 저장(#81), CP949 CSV 내보내기(#83).
 encoding_rs.workspace = true
+# 라이브러리가 남기는 경고의 자리를 로그에 받는다(#115). GPUI와 드라이버가 이미 같은 버전을 쓴다.
+log.workspace = true
 # XLSX 내보내기의 압축(#83). GPUI(resvg)와 MySQL 드라이버가 이미 같은 버전과 순수 Rust 백엔드로 실행 파일에 넣고 있다.
 flate2.workspace = true
 
-# 시작 실패 메시지 상자(MessageBoxW, #26). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
+# 시작 실패 메시지 상자(MessageBoxW, #26), OS 버전(RtlGetVersion, #115), 크래시 기록의 실행 파일 주소(GetModuleHandleW, #115). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
 # 아니다. 측정용 빌드(frame-probe)가 쓰는 기능은 아래 [features]에서 켠다.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
