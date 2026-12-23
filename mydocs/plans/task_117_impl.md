@@ -57,4 +57,4 @@
 
 ## 마무리: 최종 보고서와 PR
 
-- [ ] 최종 검토 → 최종 보고서 → Linux → push와 PR(`closes #117`) → CI → 머지
+- [x] 최종 검토 → 최종 보고서 → Linux → push와 PR(`closes #117`) → CI → 머지
