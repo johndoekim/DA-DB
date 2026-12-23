@@ -29,6 +29,7 @@ mod history_writer;
 mod host_key_dialog;
 mod import_dialog;
 mod io_worker;
+mod kit;
 mod live;
 mod local_zone;
 mod main_view;
@@ -49,12 +50,16 @@ mod scroll_probe;
 mod session;
 mod settings;
 mod settings_dialog;
+mod single_line;
 mod skim;
 mod sql_editor;
 mod sql_file;
 mod sql_tab;
 mod sql_workspace;
 mod startup_probe;
+mod tab_item;
+#[cfg(test)]
+mod test_window;
 mod theme;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
@@ -94,14 +99,18 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
-            gpui_kit::init(cx);
+            kit::init(cx);
             if let Err(err) = open_main_window(config_dir, cx) {
-                report_startup_failure(&err);
-                // 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고, `run`이
-                // 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
-                std::process::exit(STARTUP_FAILURE_EXIT_CODE);
+                fail_startup(&err);
             }
         });
+}
+
+/// 시작 실패를 알리고 앱을 끝낸다. 창이 열리기 전이라 정리할 것이 없다. `cx.quit()`으로 끝내면 종료 코드가 0이고,
+/// `run`이 돌아오지 않는 OS(macOS)도 있어 여기서 끝낸다(#6 최종 검토 M-4).
+fn fail_startup(err: &anyhow::Error) -> ! {
+    report_startup_failure(err);
+    std::process::exit(STARTUP_FAILURE_EXIT_CODE);
 }
 
 /// 설정 폴더 찾기와 화면 배치 읽기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른
@@ -200,6 +209,7 @@ fn dbeaver_dir() -> DbeaverDir {
         .map_or(DbeaverDir::Os, |dir| DbeaverDir::Given(PathBuf::from(dir)))
 }
 
+/// 앱 창을 연다. 창을 열기 전에 난 오류는 돌려주고, 여는 동안 난 오류는 [`fail_startup`]으로 끝낸다.
 fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result<()> {
     // 측정용 환경변수는 여기서만 읽는다. 뷰는 설정을 인자로 받아 테스트에서 환경에 휘둘리지 않는다.
     let probes = Probes {
@@ -280,9 +290,16 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         dbeaver: dbeaver_dir(),
         layout,
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    // 창은 이벤트 루프의 다음 차례에 열린다. 작업을 버리면 창이 열리지 않으므로 끝까지 기다린다(#129).
+    let opening = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
-    })?;
+    });
+    cx.spawn(async move |_| {
+        if let Err(err) = opening.await {
+            fail_startup(&err);
+        }
+    })
+    .detach();
     Ok(())
 }
 

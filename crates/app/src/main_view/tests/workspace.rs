@@ -155,6 +155,24 @@ fn restore_reads_clean_file_from_disk(cx: &mut TestAppContext) {
     assert_eq!(editor_text(cx, &view), "SELECT 'disk';\n");
 }
 
+/// 파일을 다시 읽느라 잠갔다 푼 에디터에서도 그 뒤에 친 글은 Ctrl+Z로 되돌아간다(#129).
+#[gpui_kit::test]
+fn undo_after_reading_file_keeps_file_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let file = fixture.dir.path().join("a.sql");
+    std::fs::write(&file, "SELECT 'disk';").unwrap();
+    write_workspace(fixture.dir.path(), Some(&file), false, 0, "SELECT 'stale';");
+    let (handle, view) = open_fixture(cx, &fixture);
+
+    press(cx, handle, "x");
+    assert_ne!(editor_text(cx, &view), "SELECT 'disk';");
+    for _ in 0..3 {
+        press(cx, handle, "ctrl-z");
+    }
+
+    assert_eq!(editor_text(cx, &view), "SELECT 'disk';");
+}
+
 #[gpui_kit::test]
 fn saves_after_typing_stops(cx: &mut TestAppContext) {
     let fixture = prepare(cx);

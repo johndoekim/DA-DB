@@ -11,6 +11,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, px};
 
+use crate::confirm_dialog::{FocusOnDialog, confirm_footer};
 use crate::connection_dialog::OnConfirm;
 
 const HELP: &str =
@@ -28,7 +29,9 @@ pub fn open_host_key_confirm(
         key.host, key.port
     ));
     let fingerprint = SharedString::from(format!("{}  {}", key.key_type, key.fingerprint));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_trust = Rc::clone(&on_trust);
         dialog
@@ -41,7 +44,7 @@ pub fn open_host_key_confirm(
                     .child(Label::new(fingerprint.clone()).id("host-key-fingerprint"))
                     .child(Label::new(HELP).text_color(muted)),
             )
-            .footer(
+            .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("host-key-cancel")
@@ -57,7 +60,7 @@ pub fn open_host_key_confirm(
                                 on_trust(window, cx);
                             }),
                     ),
-            )
+            ))
             .on_ok(|_, _, _| false)
     });
 }

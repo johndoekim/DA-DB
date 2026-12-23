@@ -8,7 +8,7 @@ use std::ops::Range;
 use chrono::{Local, LocalResult, TimeZone as _};
 use dadb_config::{HistoryEntry, HistoryResult};
 use dadb_core::MASKED_VALUE;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, h_flex, v_flex};
@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 
 use crate::query_state::with_commas;
+use crate::single_line::single_line_input;
 
 /// 연결 고르기의 "모든 연결".
 const ALL_CONNECTIONS: &str = "모든 연결";
@@ -552,7 +553,7 @@ impl Render for HistoryView {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.search).aria_label("기록 검색")),
+                            .child(single_line_input(&self.search).aria_label("기록 검색")),
                     )
                     .child(div().w(px(160.)).child(Select::new(&self.connection)))
                     .child(div().w(px(100.)).child(Select::new(&self.period))),

@@ -25,6 +25,7 @@ use gpui_kit::{
     Styled as _, Task, Window, div, px,
 };
 
+use crate::confirm_dialog::{FocusOnDialog, close_finished};
 use crate::connection_store::{ConnectionStore, DbeaverDir, Imported};
 
 /// 창 제목.
@@ -414,7 +415,10 @@ pub fn open_import_dialog(
     let store = request.store.clone();
     let form = cx.new(|cx| ImportForm::new(request, cx));
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    // 목록을 읽는 동안에는 누를 것이 `취소`뿐이라, 두면 포커스가 거기에 남아 Enter가 창을 닫는다.
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
         let form = dialog_form.clone();
         let count = form.read(cx).count();
         let (store, on_imported) = (store.clone(), Rc::clone(&on_imported));
@@ -446,8 +450,9 @@ pub fn open_import_dialog(
                 };
                 match store.update(cx, |store, cx| store.import(plan, &chosen, cx)) {
                     Ok(imported) => {
+                        let closed = close_finished(window, cx);
                         on_imported(imported, window, cx);
-                        true
+                        closed
                     }
                     Err(error) => {
                         form.update(cx, |form, cx| form.fail(error, cx));

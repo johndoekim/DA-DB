@@ -4,7 +4,7 @@
 use dadb_core::{ColumnKind, FilterError, FilterOp, RowFilter};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
@@ -13,6 +13,8 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
+
+use crate::single_line::single_line_input;
 
 /// 값 칸의 접근성 이름. 한글 입력 확인(`check_ime.ps1`)이 이 이름으로 칸을 찾는다.
 pub const VALUE_LABEL: &str = "거르기 값";
@@ -265,7 +267,7 @@ impl Render for FilterBar {
             )
             .child(
                 div().w(px(200.)).child(
-                    Input::new(&self.value)
+                    single_line_input(&self.value)
                         .aria_label(VALUE_LABEL)
                         .disabled(!needs_operand),
                 ),

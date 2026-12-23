@@ -329,6 +329,20 @@ fn moving_selection_drops_unapplied_panel_text(cx: &mut TestAppContext) {
     assert_eq!(panel_text(cx, &view).as_deref(), Some("user1"));
 }
 
+/// 고친 글은 Ctrl+Z로 되돌린다. GPUI Kit 1.0부터 에디터를 읽기 전용으로 바꾸면 되돌리기 기록이 지워진다(#129).
+#[gpui_kit::test]
+fn undo_restores_panel_text(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = items_with_panel(cx);
+    check_target(cx, handle, &view);
+    pick(cx, handle, &view, 0, NAME_EN);
+    paste_in_panel(cx, handle, &view, "draft");
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("draft"));
+
+    press(cx, handle, "ctrl-z");
+
+    assert_eq!(panel_text(cx, &view).as_deref(), Some("user1"));
+}
+
 #[gpui_kit::test]
 fn revert_button_restores_panel_text(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = items_with_panel(cx);

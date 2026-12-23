@@ -22,7 +22,7 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::resizable::{
     ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
 };
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
@@ -93,6 +93,7 @@ use crate::sql_workspace::{
     FLUSH_WAIT, SaveOutcome, SqlWorkspace, TabView, WorkspaceEvent, window_title,
 };
 use crate::startup_probe::record_ready;
+use crate::tab_item::tab_item;
 use crate::theme::{danger_text, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
@@ -444,6 +445,7 @@ impl MainView {
         let panel =
             cx.new(|cx| ConnectionPanel::new(store.clone(), driver_choices(&drivers), window, cx));
         bind_keys(cx);
+        crate::confirm_dialog::bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
@@ -566,6 +568,11 @@ impl MainView {
             return;
         }
         self.layout.connection_panel.fold = fold;
+        if fold == PanelFold::Open {
+            // GPUI Kit 1.1.0은 접힌 채로 시작한 패널의 처음 너비를 모른다. 그대로 펴면 최소 너비로 열린다. 잰 너비를
+            // 비워 남긴 너비(`with_connection_panel`의 `size`)로 다시 나누게 한다(#129).
+            self.panel_split.update(cx, |split, _| split.clear());
+        }
         self.save_layout(cx);
         cx.notify();
     }
@@ -1543,7 +1550,7 @@ impl MainView {
                 key,
                 label: tab.label.clone().into(),
             };
-            Tab::new()
+            tab_item()
                 .label(tab.label)
                 .suffix(
                     Button::new(("tab-close", index))
@@ -3892,9 +3899,8 @@ mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
-        Point, TestAppContext, VisualTestContext, Window, WindowAppearance, WindowBounds,
-        WindowOptions, px, size,
+        AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
+        TestAppContext, VisualTestContext, Window, WindowAppearance, px,
     };
     use tempfile::TempDir;
 
@@ -3914,11 +3920,13 @@ mod tests {
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
     };
     use crate::session::SessionEvent;
+    use crate::test_window::{cell_id, open_window};
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod add_row;
     mod add_row_save;
     mod commit;
+    mod confirm_keys;
     mod connection_test;
     mod duplicate;
     mod edit;
@@ -3927,16 +3935,20 @@ mod tests {
     mod export;
     mod file;
     mod filter;
+    mod focus_return;
     mod folders;
     mod history;
     mod import;
+    mod jump;
     mod layout;
     mod multi;
     mod new_file;
     mod object_panel;
     mod panel_search;
+    mod paste;
     mod pinned;
     mod range;
+    mod release;
     mod reuse;
     mod server_sort;
     mod settings;
@@ -4028,7 +4040,7 @@ mod tests {
         });
     }
 
-    /// 실제 앱처럼 `gpui_kit::open_window`(Root 포함)로 1280×800 창을 연다. 드라이버는 가짜다.
+    /// 실제 앱처럼 `Root`로 감싼 1280×800 창을 연다. 드라이버는 가짜다.
     fn open_raw(
         cx: &mut TestAppContext,
         fixture: &Fixture,
@@ -4044,18 +4056,8 @@ mod tests {
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
             layout: dadb_config::read_layout(fixture.dir.path()),
         };
-        let (handle, view) = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1280.), px(800.)),
-                })),
-                ..WindowOptions::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MainView::new(window, cx, probes, vec![Arc::new(driver)], storage))
-            })
-            .unwrap()
+        let (handle, view) = open_window(cx, |window, cx| {
+            cx.new(|cx| MainView::new(window, cx, probes, vec![Arc::new(driver)], storage))
         });
         (handle, view, state)
     }
@@ -4079,18 +4081,8 @@ mod tests {
             .into_iter()
             .map(|driver| Arc::new(driver) as Arc<dyn Driver>)
             .collect();
-        let opened = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1280.), px(800.)),
-                })),
-                ..WindowOptions::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
-            })
-            .unwrap()
+        let opened = open_window(cx, |window, cx| {
+            cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
         });
         wait_workspace(cx, &opened.1);
         opened
@@ -7114,8 +7106,8 @@ mod tests {
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 (
-                    window.find("table-cell-1:1").label().map(str::to_owned),
-                    window.find("table-cell-1:2").label().map(str::to_owned),
+                    window.find(cell_id(1, 1)).label().map(str::to_owned),
+                    window.find(cell_id(1, 2)).label().map(str::to_owned),
                 )
             })
             .unwrap();
@@ -7131,7 +7123,7 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.right_click("table-cell-4:0", cx);
+            window.right_click(cell_id(4, 0), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -7924,7 +7916,7 @@ mod tests {
         run_sql(cx, handle, &view, "fake rows 10");
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.right_click("table-cell-4:0", cx);
+            window.right_click(cell_id(4, 0), cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -10529,16 +10521,13 @@ mod tests {
             layout: dadb_config::read_layout(fixture.dir.path()),
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
-        cx.update(|cx| {
-            let mut built = None;
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| MainView::new(window, cx, probes, vec![driver], storage));
-                built = Some(cx.theme().mode);
-                view
-            })
-            .unwrap();
-            built.unwrap()
-        })
+        let mut built = None;
+        open_window(cx, |window, cx| {
+            let view = cx.new(|cx| MainView::new(window, cx, probes, vec![driver], storage));
+            built = Some(cx.theme().mode);
+            view
+        });
+        built.unwrap()
     }
 
     #[gpui_kit::test]

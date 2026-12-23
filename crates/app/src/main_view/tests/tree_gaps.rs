@@ -17,7 +17,7 @@ use crate::catalog_tree::{LoadState, NodeId, Parent};
 
 /// 행 `id`를 오른쪽 클릭해 연 메뉴의 항목 이름. 읽은 뒤 Esc로 닫는다.
 ///
-/// 꺼진 항목인지는 읽지 않는다. GPUI Kit 0.10.0의 메뉴 항목은 꺼져 있어도 접근성 정보에 꺼짐을 싣지 않는다.
+/// 꺼진 항목인지는 읽지 않는다. GPUI Kit의 메뉴 항목은 꺼져 있어도 접근성 정보에 꺼짐을 싣지 않는다.
 /// 꺼진 항목은 누른 뒤의 결과로 확인한다.
 pub(super) fn menu_texts(
     cx: &mut TestAppContext,

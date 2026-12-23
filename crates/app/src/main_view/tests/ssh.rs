@@ -11,6 +11,7 @@ use dadb_config::{
 use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
+use super::confirm_keys::assert_keys_keep_dialog;
 use super::switch::{SCRIPT_CUT_TEXT, run_script_until_second};
 use super::{
     Fixture, click, connect_with, connection_status, double_click, exists, hold_io, let_settle,
@@ -272,6 +273,7 @@ fn unknown_host_key_asks_then_reconnects(cx: &mut TestAppContext) {
             && fingerprint.contains("SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34"),
         "{fingerprint}"
     );
+    assert_keys_keep_dialog(cx, setup.handle, &["host-key-cancel", "host-key-trust"]);
     assert_eq!(setup.known_hosts(), None);
     assert_eq!(setup.state.connects.load(Ordering::SeqCst), 0);
 

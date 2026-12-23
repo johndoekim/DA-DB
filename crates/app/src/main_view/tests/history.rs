@@ -283,6 +283,29 @@ fn insert_puts_sql_into_editor(cx: &mut TestAppContext) {
     assert!(editor_focused(cx, handle, &view));
 }
 
+/// 창을 열고 바로, 또는 행을 누른 뒤 친 Enter는 고른 기록을 넣는다(#129에서 GPUI Kit의 Enter 동작이 바뀌었다).
+#[gpui_kit::test]
+fn enter_inserts_selected_sql(cx: &mut TestAppContext) {
+    let (handle, view, _state, fixture) = connected(cx);
+    run_sql(cx, handle, &view, "fake update");
+    run_sql(cx, handle, &view, "select fake rows 3");
+    wait_history(cx, fixture.dir.path(), 2);
+    type_sql(cx, handle, &view, "-- ");
+
+    open_history(cx, handle, &view);
+    press(cx, handle, "enter");
+    let_settle(cx);
+    assert!(editor_text(cx, &view).contains("select fake rows 3"));
+    assert!(!exists(cx, handle, "history-status"));
+
+    open_history(cx, handle, &view);
+    click(cx, handle, ("history-row", 1usize));
+    press(cx, handle, "enter");
+    let_settle(cx);
+    assert!(editor_text(cx, &view).contains("fake update"));
+    assert!(!exists(cx, handle, "history-status"));
+}
+
 /// 가린 값이 든 문장은 고르면 미리 보기 아래에, 넣으면 알림 줄에 고치라고 보인다(최종 검토).
 #[gpui_kit::test]
 fn masked_sql_is_flagged_when_inserted(cx: &mut TestAppContext) {

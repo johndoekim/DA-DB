@@ -7,7 +7,7 @@ use std::time::Duration;
 use dadb_core::{ColumnKind, FilterOp, RowFilter, Value};
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
 use super::{
     CHUNK_ROWS, FAKE_ROWS, QueryState, click, click_sort, clipboard, connected, csv_ids, exists,
@@ -18,6 +18,7 @@ use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
 use crate::result_filter::{COLUMN_LABEL, ColumnChoice, ColumnItem, FilterBar, VALUE_LABEL};
 use crate::result_panel::{ClearFilters, ExcludeValue, FilterByValue};
+use crate::test_window::cell_id;
 
 /// 가짜 결과(`fake rows`)의 `id` 열. 값은 행 번호 + 1이다.
 const ID: usize = 0;
@@ -484,7 +485,7 @@ fn dispatch_on_cell(
 pub(super) fn menu_labels(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
-    cell: &'static str,
+    cell: ElementId,
 ) -> Vec<String> {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -657,7 +658,7 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = connected(cx);
     run_sql(cx, handle, &view, "fake rows 10");
     assert_eq!(
-        menu_labels(cx, handle, "table-cell-2:0"),
+        menu_labels(cx, handle, cell_id(2, 0)),
         [
             "복사",
             "머리글과 함께 복사",
@@ -671,7 +672,7 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
     assert_eq!(chips(cx, handle), ["id = 3"]);
     assert_eq!(visible_rows(cx, &view), 1);
     assert!(
-        menu_labels(cx, handle, "table-cell-0:0").contains(&"거르기 풀기".to_owned()),
+        menu_labels(cx, handle, cell_id(0, 0)).contains(&"거르기 풀기".to_owned()),
         "걸렀으면 풀 수 있다"
     );
 
@@ -689,7 +690,7 @@ fn menu_on_null_cell_filters_null(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = connected(cx);
     run_sql(cx, handle, &view, "fake tricky");
     // amount(2열)는 둘째 행이 NULL이다.
-    let labels = menu_labels(cx, handle, "table-cell-1:2");
+    let labels = menu_labels(cx, handle, cell_id(1, 2));
     assert!(
         labels.ends_with(&["NULL만".to_owned(), "NULL 빼고".to_owned()]),
         "{labels:?}"

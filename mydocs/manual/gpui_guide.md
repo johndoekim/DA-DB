@@ -2,16 +2,16 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-21
+last_verified: 2026-12-22
 ---
 
 # GPUI 작업 시 주의
 
 GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 
-- **이름**: gpui-component는 GPUI Kit으로 이름이 바뀌었다(저장소 `longbridge/gpui-kit`). 앱은 `gpui-kit` 크레이트 하나만 의존한다. 이 크레이트가 GPUI(`gpui-pre`), GPUI Component, 기본 에셋을 함께 가져오므로 코드에서는 `gpui_kit::...`로 쓴다.
-- **의존성 고정**: crates.io의 정확한 버전으로 고정하고(`gpui-kit = { version = "=0.10.0", ... }`) `Cargo.lock`을 커밋한다. `gpui-kit`이 짝이 맞는 GPUI 스냅샷(`gpui-pre`)을 정확한 버전으로 함께 가져온다.
-  - 버전 올리기는 별도 커밋으로 분리해 깨진 곳만 고친다.
+- **이름**: gpui-component는 GPUI Kit으로 이름이 바뀌었다(저장소 `longbridge/gpui-kit`). 앱은 `gpui-kit` 크레이트 하나만 의존한다. 이 크레이트가 GPUI(1.0부터 Zed의 공식 crates.io 판 `gpui`, 그 전에는 `gpui-pre`), GPUI Component, 기본 에셋을 함께 가져오므로 코드에서는 `gpui_kit::...`로 쓴다.
+- **의존성 고정**: crates.io의 정확한 버전으로 고정하고(`gpui-kit = { version = "=1.1.0", ... }`) `Cargo.lock`을 커밋한다. `gpui-kit`이 짝이 맞는 GPUI를 함께 가져온다.
+  - 버전 올리기는 별도 커밋으로 분리해 깨진 곳만 고친다. 컴파일이 되어도 동작이 바뀐 곳이 남는다. 앱 테스트와 자식 세션 확인(한글, 화면, 취소, 성능)을 모두 돌린다. 0.10.0 → 1.1.0에서 바뀐 것은 [Task #129 1단계 보고서](../working/task_129_stage1.md)에 있다.
   - 막히는 버그가 릴리스되지 않은 main에만 고쳐져 있으면 그때 git `rev` 고정으로 바꾼다.
   - 헤드리스 UI 테스트용 `test-support` 기능은 `[dev-dependencies]`에서만 켠다.
   - 이렇게 정한 이유는 [Task #6 수행계획서 3.1절](../plans/task_6.md#31-의존성-고정-cratesio-정확한-버전)에 있다.
@@ -46,6 +46,19 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 고침: 판별하는 동안 단추를 남기고, 고칠 수 있게 되면 에디터에 포커스를 준다(`ValuePanel`의 `AfterFill::FocusEditor`). 헤드리스 테스트는 포커스가 옮겨졌는지(`FocusHandle::is_focused`)로 본다.
   - 툴팁이 있는 단추인지에 따라 다른 셀로 옮긴 뒤 요소가 되살아나는지가 달랐다. `gpui-fast`의 접근성 트리 재사용 때문으로 보이나 원인은 확인하지 못했다.
   - 누르면 그 단추가 사라지는 화면은 화면 찍기(`capture_app.ps1`이 남기는 `elements.txt`)로 요소가 남는지 본다.
+- **창은 `gpui_kit::open_window`로 연다**(#129): 1.0부터 결과가 `Task`다. 버리면 창이 열리지 않으므로 기다리는 작업을 띄운다(`main.rs`의 `open_main_window`). 테스트는 `test_window::open_window`가 창을 바로 연다.
+- **한 줄 입력란은 `single_line_input(&state)`로 만든다**(#129, `single_line.rs`): GPUI Kit은 붙여 넣은 글의 줄바꿈을 공백으로 바꾼다. 끝의 줄바꿈까지 공백이 되어 비밀번호 끝에 보이지 않는 공백이 붙는다. 이 함수는 끝의 줄바꿈을 버린다. `Input::new`를 바로 쓰지 않는다.
+- **대화상자의 Enter와 처음 포커스**(#129): 1.1.0의 대화상자는 열면 첫 컨트롤에 포커스를 주고, 포커스가 있는 단추가 Enter를 먼저 받는다. 0.10.0은 둘 다 그러지 않았다.
+  - 입력 창은 이대로 쓴다. 실수로 실행되면 안 되는 확인 창은 `confirm_dialog.rs`의 `confirm_footer`(Enter를 늘 `on_ok`로 보낸다)와 `FocusOnDialog`(단추로 간 포커스를 창에 되돌린다)를 함께 쓴다. 새 확인 창은 테스트에서 `assert_keys_keep_dialog`로 본다.
+  - 내용을 나중에 불러오는 창(DBeaver 가져오기)은 처음에 누를 것이 `취소`뿐이라 포커스가 거기에 남는다. 이런 창도 `FocusOnDialog`를 쓴다.
+- **`on_ok`는 `true` 대신 `close_finished`의 값을 돌려준다**(#129, `confirm_dialog.rs`): `true`로 닫으면 GPUI Kit이 포커스를 250 ms 뒤에, 그것도 포커스가 비어 있을 때만 되돌린다. 앱은 포커스가 사라지면 에디터에 주므로 포커스가 에디터에 남고, 이어서 친 키가 SQL 글에 들어간다.
+- **탭은 `tab_item()`으로 만든다**(#129, `tab_item.rs`): 1.1.0의 탭은 마우스로 누르면 포커스를 가져간다. 그대로 두면 결과 탭을 눌러 보고 이어서 친 글자가 사라진다.
+- **표를 버리면 순환 참조를 끊어야 한다**(#129): 1.1.0의 `TableState`는 한 번 그리면 자기를 붙잡아 풀리지 않는다. `result_panel.rs`의 `new_table`이 돌려주는 구독을 표와 함께 들고 함께 버리면 끊어진다. 표를 새로 만드는 곳은 `new_table`만 쓴다. 버전을 올릴 때 `release_on_drop`을 빼고 `main_view/tests/release.rs`가 통과하면 지운다.
+- **닫은 것이 풀리는지는 `WeakEntity::upgrade`로 본다**(#129, `main_view/tests/release.rs`): 앞 프레임의 요소가 엔티티를 들고 있으므로 다시 그린 뒤에 본다. 누가 붙드는지는 `GPUI_LEAK_DETECTION=1`로 빌드하고 `LEAK_BACKTRACE=1`로 돌려 `WeakEntity::assert_released`가 찍는 것을 본다.
+- **초기화는 `gpui_kit::init`이 아니라 `kit::init`으로 한다**(#129, `kit.rs`). 두 가지를 더 한다.
+  - 언어: GPUI Kit이 스스로 붙이는 글을 한국어로 정한다. 1.1.0에는 한국어 번역이 있다(0.10.0에는 없었다). 입력란의 우클릭 메뉴와 화면 읽기 프로그램이 읽는 단추 이름(에디터의 `접기`)이 여기에 든다. 테스트는 `gpui_kit::init`을 불러 영어다.
+  - 고정폭 글꼴: 이름을 먼저 정한다. 정하지 않으면 1.1.0은 기본 글꼴이 설치됐는지 보려고 없는 글꼴을 한 번 찾고, 콜드 스타트가 약 120 ms 는다.
+- **Windows에서는 설치되지 않은 글꼴 이름을 쓰지 않는다**(#129): GPUI는 글꼴을 찾지 못하면 시스템 글꼴 목록을 새로 읽고 다시 찾는다. 대체 글꼴 목록에서 없는 이름을 만날 때마다 되풀이해, 없는 이름 하나에 약 120 ms가 든다(그 뒤로는 기억한다). UI 스레드에서 일어난다.
 - **표 열을 바꾸면 `TableState::refresh`**: delegate의 열 정보를 바꾼 뒤 `refresh`를 부르지 않으면 표가 열 정의(머리글, 너비)를 다시 만들지 않아 셀이 그려지지 않는다.
 - **`DataTable`의 정렬·열 옮기기·셀 선택**(#23, `result_panel.rs`)
   - 정렬 아이콘은 내림차순 → 오름차순 → 원래 순서로 돈다. delegate의 `perform_sort`가 불린다. 오래 걸리는 정렬은 백그라운드 실행기에서 하고 번호로 늦은 결과를 버린다.
@@ -53,7 +66,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `col_width(ix)`는 경계선을 끄는 동안의 너비를 준다. `ColumnWidthsChanged` 이벤트는 마우스를 놓을 때만 온다. 끄는 동안 셀 글자 수를 맞추려면 표를 `observe`하고 `col_width`를 읽는다.
   - `cell_selectable(true)`를 켜면 셀 우클릭에 delegate의 `context_menu`가 불리지 않고 `TableEvent::RightClickedCell`만 온다. 그 셀을 고르고 `PopupMenu`를 직접 띄운다(`deferred(anchored())`, 위치는 그때의 `window.mouse_position()`).
   - 셀 라벨(`cell_label`)은 보조 기술이 붙어 있을 때만 불린다. 표 이름은 `DataTable::accessibility_label`.
-  - 헤드리스 테스트의 셀 id는 `table-cell-{행}:{열}`(고정 열은 `table-cell:{행}:{열}`)이고, 정렬 아이콘은 `("icon-sort", 열)`, 머리글은 `("col-header", 열)`이다.
+  - 헤드리스 테스트의 셀 id는 `("table-cell", 행 << 32 | 열)`이다. `test_window::cell_id(행, 열)`로 만든다(#129). 정렬 아이콘은 `("icon-sort", 열)`, 머리글은 `("col-header", 열)`이다.
   - 표는 셀 하나만 고른다(`TableSelection::Cell`). 범위 선택은 delegate가 붙잡은 셀을 들고 `TableEvent::SelectCell`을 받을 때 `window.modifiers().shift`를 본다(#82). 셀 선택 모드의 End·Home은 그 행의 끝·처음 열로 간다(`SelectLast`·`SelectFirst`).
   - **헤드리스 테스트의 Shift+클릭**(#82): GPUI Kit의 `click_with_modifiers`는 같은 호출 안에서 수정 키를 되돌린다. 표의 `SelectCell`은 효과를 처리할 때(가장 바깥 `update_window`가 끝날 때) 오므로, 그때는 Shift가 풀려 있다. 실제 앱처럼 `ModifiersChangedEvent { modifiers, capslock: window.capslock() }.to_platform_input()`을 따로 보내 Shift를 누르고, 클릭하고, `run_until_parked` 뒤 따로 뗀다(`main_view/tests/range.rs`의 `hold_shift`).
 - **단축키 글자에 `secondary-`를 쓰지 않는다**(#23): `KeyBinding::new`는 `secondary-enter`를 거절한다. `secondary`는 키맵 파일을 읽을 때만 OS에 맞게 풀린다. 코드에서 묶을 때는 macOS `cmd-`, 그 밖 `ctrl-`로 나눈다.
@@ -66,7 +79,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 행 그리기 콜백은 `cx: &mut App`를 받는다. 뷰는 `entity.read(cx).render_row(ix, &entity, window, cx)`처럼 읽어 그리고, 누르기는 `window.listener_for(&entity, …)`로 받는다.
   - `ListState`는 스크롤 막대 손잡이를 구현한다. `.vertical_scrollbar(&list_state)`(`ScrollableElement`)
 - **GPUI Kit `Tree`의 제약**(#24에서 쓰지 않은 까닭): 자식이 있어야 펼칠 수 있는 노드가 되고(지연 로딩에는 가짜 자식이 필요), `set_items`는 선택을 풀며, 펼치고 접을 때마다 펼친 트리 전체를 다시 만들고 복제한다. `uniform_list`라 모든 행 높이가 같아야 한다.
-- **패널 너비 조절은 `h_resizable(id)`와 `resizable_panel().size(처음).size_range(최소..최대)`**(#24). 너비는 저장하지 않으면 다시 켤 때 처음 값이다.
+- **패널 너비 조절은 `h_resizable(id)`와 `resizable_panel().size(처음).size_range(최소..최대)`**(#24). 너비는 저장하지 않으면 다시 켤 때 처음 값이다. 숨긴 채(`visible(false)`) 시작한 패널은 1.1.0이 `size`를 잊어 최소 너비로 펴진다. 펼 때 `ResizableState::clear`로 잰 너비를 비운다(#129).
 - **오른쪽 클릭 메뉴는 `ContextMenuExt::context_menu`**(#24). 요소를 감싸므로 `test_support`를 단 행을 바깥 `div`로 감싸 그 `div`에 단다. 항목은 `PopupMenuItem::new(글자).on_click(…)`(동작 없이 닫힌다). 화면 테스트는 안쪽 행을 `right_click`하고 `within("popup-menu").click(번호)`로 누른다.
 - **화면 테스트의 누르기는 요소 가운데 위치로 보낸다.** 긴 글자가 줄을 바꾸지 않고 패널 밖으로 넘치면 그 가운데가 패널 밖이라 누르기가 빗나간다(#24에서 실패 행이 이랬다). 화면에서도 글자가 잘리므로, 긴 문구 `Label`에는 `flex_1().min_w_0()`를 주어 줄을 바꾸게 한다.
 - **에디터에 코드로 글을 넣을 때는 `EditorState::insert`(커서 자리)·`replace`(선택 영역)**(#24, `SqlEditor::insert_text`). 한 번의 되돌리기로 되돌아간다. 한글 조합 중이면 먼저 `unmark_text`로 확정한다. 확정하지 않으면 조합 중인 글자가 넣는 글로 바뀌어 사라진다. 커서를 옮겨 넣을 때는 `set_selected_range(at..at)` 뒤 `insert`.
@@ -81,7 +94,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - `lsp-types`는 `Position` 말고는 다시 내보내지 않아 앱이 같은 버전(`=0.97.0`)을 직접 의존한다.
   - **헤드리스 테스트에서 Enter·Tab은 `window.press`로 누른다.** `simulate_keystrokes`는 동작을 처리한 뒤에도 흉내 낸 IME 글자(`\n`, `\t`)를 다시 넣는다. 메뉴가 Enter를 받아 넣은 뒤 줄바꿈이 하나 더 생긴다. 실제 Windows에서는 생기지 않는다(`check_ime.ps1` C10, #25).
 - **에디터 글을 통째로 바꿀 때는 `EditorState::set_value`**(#50, `SqlEditor::restore`). 되돌리기 기록을 비우고 `InputEvent::Change`를 보내지 않는다. 그래서 되살리거나 연 글이 Ctrl+Z로 사라지지 않고, 사용자가 고친 것(`Change`)과 코드로 넣은 것이 갈린다. 커서는 그 뒤 `set_selected_range(at..at)`로 둔다(바이트, 글자 경계여야 한다).
-- **에디터를 잠글 때도 요소에 넘긴다**(#50): 입력란과 같이 `Editor::new(&state).disabled(...)`로 넘긴다. 앱은 되살리기가 끝날 때까지 에디터를 잠근다.
+- **에디터를 잠글 때도 요소에 넘긴다**(#50): 입력란과 같이 `Editor::new(&state).disabled(...)`로 넘긴다. 앱은 되살리기가 끝날 때까지 에디터를 잠근다. 1.1.0부터 잠그거나(`disabled`) 읽기 전용으로 하면(`readonly`) 되돌리기 기록이 지워진다(#129).
 - **열기 창은 `cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None })`**(#50). 시작 폴더를 줄 수 없다. 헤드리스 테스트는 `did_prompt_for_paths`로 떴는지 보고 `simulate_path_prompt_response(|_| Some(vec![경로]))`로 고른다.
 - **창 제목은 `window.set_window_title`**(#50). 매 프레임 부르지 않고 바뀔 때만 부른다(앱은 작업 공간을 `observe_in`하고 이전 제목과 비교한다). 헤드리스 테스트는 `VisualTestContext::window_title()`로 읽는다.
 - **창 전체 단축키는 맨 바깥 `div`의 `key_context`**(#50, `MainView`). 포커스가 에디터·결과 표·연결 패널 어디에 있어도 그 경로에 있어 듣는다. GPUI Kit 대화상자는 `Root`가 창 위 층에 그려 이 문맥 밖이므로, 대화상자 안에서는 듣지 않는다. **포커스가 아무 데도 없으면 키는 루트로만 가서 듣지 않는다.** 포커스가 있던 요소가 그려지지 않게 되면(예: 포커스가 있던 결과 탭이 다시 실행으로 바뀜) 그렇게 된다. `cx.on_focus_lost(window, …)`로 에디터에 포커스를 돌려준다(#50 최종 검토).
@@ -111,7 +124,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - **`EditorState`는 마지막으로 그린 줄의 글자 모양을 다음에 그릴 때까지 들고 있다.** `set_value("")`로 비워도 에디터를 다시 그리지 않으면(패널을 닫았을 때) 메모리가 남는다. 1 MiB 한 줄이 약 48 MB(글자당 약 46바이트)였다. 보일 글이 없으면 에디터 엔티티를 버리고, 한 줄 길이도 제한한다(`VIEW_LIMITS.line_bytes`).
   - `Window::refresh()`는 다음 프레임에서 모든 캐시한 뷰를 다시 그리게 한다(`refreshing`). 다시 그릴 뷰만 알리려면 그 엔티티에 `cx.notify()`한다. 캐시한 뷰가 캐시를 쓰지 못하면 `render`를 `prepaint` 안에서 부르므로, 뷰별 시간을 잴 때 `request_layout`이 0이어도 다시 그리지 않았다는 뜻이 아니다(#66).
   - 테스트 도구의 `render_frame`은 캐시를 모두 무시하고 다시 그려, 캐시한 뷰가 바뀐 것을 그리지 못하는 문제를 보지 못한다. 실제처럼 창이 바랄 때만 그리려면 아무것에도 묶이지 않은 키의 `PlatformInput::KeyUp`을 `dispatch_event`로 보내고(GPUI는 키 이벤트 앞에 그릴 일이 있으면 그린다), 새로 그리지 않고 `try_find`로 읽는다(`main_view/tests/value_panel.rs`의 `requested_frames`). 공용 도우미 `shown`·`exists`·`render`는 `window.draw`로 그려 캐시를 지킨다(#30).
-  - 표 선택은 `TableState::selection()`(`TableSelection::{None, Row, Column, Cell}`)으로 읽는다. `set_selected_cell`은 셀을 가운데로 스크롤하고, `refresh`는 선택을 풀지 않는다. 결과를 바꿀 때는 `clear_selection`을 부른다. 열 옮기기(`move_column`)는 공개되지 않아, 테스트는 delegate를 바꾼 뒤 `refresh`한다.
+  - 표 선택은 `TableState::selection()`(`TableSelection::{None, Row, Column, Cell}`)으로 읽는다. 0.11부터 `set_selected_cell`과 `set_selected_row`는 고르기만 하고 스크롤하지 않는다. 코드로 옮길 때는 `result_panel.rs`의 `reveal_cell`·`reveal_row`를 쓴다(#129). `refresh`는 선택을 풀지 않는다. 결과를 바꿀 때는 `clear_selection`을 부른다. 열 옮기기(`move_column`)는 공개되지 않아, 테스트는 delegate를 바꾼 뒤 `refresh`한다.
 - 같은 스택을 쓰는 DBDelve의 구현을 참고하는 건 괜찮다. 다만 라이선스를 확인하기 전에는 코드를 복사하지 않는다.
 
 입력 컴포넌트나 에디터를 바꿨다면 [한글(IME) 체크리스트](ime_checklist.md)로 확인한다.

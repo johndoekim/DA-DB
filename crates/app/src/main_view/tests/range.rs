@@ -5,8 +5,8 @@
 use dadb_core::{ColumnKind, FilterOp, RowFilter};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, InputEvent as _, Modifiers,
-    ModifiersChangedEvent, TestAppContext,
+    AnyWindowHandle, AppContext as _, Entity, InputEvent as _, Modifiers, ModifiersChangedEvent,
+    TestAppContext,
 };
 
 use super::{
@@ -14,6 +14,7 @@ use super::{
     wait_notice,
 };
 use crate::main_view::MainView;
+use crate::test_window::cell_id;
 
 /// 같은 열의 마지막·첫 행까지 넓히는 키.
 #[cfg(target_os = "macos")]
@@ -41,10 +42,6 @@ fn range_size(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<(usize
             .delegate()
             .range_size()
     })
-}
-
-fn cell_id(row: usize, col: usize) -> ElementId {
-    ElementId::Name(format!("table-cell-{row}:{col}").into())
 }
 
 /// Shift를 누르거나(`held`) 뗀다.
@@ -181,7 +178,7 @@ fn arrow_or_click_without_shift_clears_range(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx).as_deref(), Some("user5@example.com"));
 
     shift_select(cx, handle, (1, NAME_EN), (3, EMAIL));
-    click(cx, handle, "table-cell-6:0");
+    click(cx, handle, cell_id(6, 0));
     assert_eq!(range_size(cx, &view), None);
 
     press(cx, handle, "shift-down");
@@ -213,7 +210,7 @@ fn right_click_inside_range_keeps_it(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.right_click("table-cell-2:2", cx);
+        window.right_click(cell_id(2, 2), cx);
         window.render_frame(cx);
     })
     .expect("창이 열려 있다");
@@ -237,7 +234,7 @@ fn right_click_outside_range_selects_that_cell(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.right_click("table-cell-6:0", cx);
+        window.right_click(cell_id(6, 0), cx);
         window.render_frame(cx);
     })
     .expect("창이 열려 있다");

@@ -19,7 +19,7 @@ use dadb_core::{
     ColumnKind, EditTarget, ResultChunk, SqlDialect, Value, edit_kind, edit_text, edit_value,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::TableSelection;
@@ -33,7 +33,7 @@ use gpui_kit::{
 
 use super::{
     AddRow, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate,
-    RevertCell, SetCellNull, ShownTab,
+    RevertCell, SetCellNull, ShownTab, reveal_cell,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
@@ -50,6 +50,7 @@ use crate::query_state::{
     saving_text, with_new_row_notes,
 };
 use crate::session::{RunId, SaveError, SaveOutcome, Saved, SessionHandle};
+use crate::single_line::single_line_input;
 use crate::value_panel::{CellEditing, ValuePanel};
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
@@ -463,7 +464,7 @@ impl ResultTableDelegate {
                 .size_full()
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
-                    Input::new(&editor.input)
+                    single_line_input(&editor.input)
                         .xsmall()
                         .aria_label(label)
                         .when(DRAWN_INPUT_MENU, |input| {
@@ -662,7 +663,7 @@ impl ResultPanel {
         };
         let col = self.live.read(cx).delegate().col_order[col_ix];
         self.live
-            .update(cx, |table, cx| table.set_selected_cell(row, col_ix, cx));
+            .update(cx, |table, cx| reveal_cell(table, row, col_ix, cx));
         self.open_editor((RowRef::New(ix), col), window, cx);
     }
 
@@ -1230,7 +1231,7 @@ impl ResultPanel {
         };
         if let Some(next) = next {
             self.live
-                .update(cx, |table, cx| table.set_selected_cell(next, col, cx));
+                .update(cx, |table, cx| reveal_cell(table, next, col, cx));
         }
     }
 

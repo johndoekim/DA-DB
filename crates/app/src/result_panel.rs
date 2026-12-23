@@ -21,7 +21,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
 };
@@ -30,8 +30,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Div, Entity,
     EntityId, EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, Point, Render, SharedString, Stateful, Styled as _, Subscription,
-    Task, TextAlign, Window, anchored, canvas, deferred, div, fill, point, px, size,
+    ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Stateful, Styled as _,
+    Subscription, Task, TextAlign, Window, anchored, canvas, deferred, div, fill, point, px, size,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -63,6 +63,7 @@ use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
+use crate::tab_item::tab_item;
 use crate::value_panel::{
     CellEditing, CellSource, PanelEvent, PanelTab, RecordSource, RowStep, VALUE_PANEL_MAX_WIDTH,
     VALUE_PANEL_MIN_WIDTH, VALUE_PANEL_WIDTH, ValuePanel, ValuePanelState,
@@ -1641,7 +1642,64 @@ fn new_table(
             _ => {}
         },
     );
-    (table, vec![redraw, events])
+    let release = release_on_drop(&table, window, cx);
+    (table, vec![redraw, events, release])
+}
+
+/// 표를 버릴 때 GPUI Kit 1.1.0의 순환 참조를 끊는 구독이다. 표의 다른 구독과 함께 들고 함께 버린다(#129).
+///
+/// `TableState`는 그릴 때 우클릭 메뉴를 여는 자리를 들고, 그 자리의 메뉴 함수가 다시 표를 붙잡는다. 그래서 한 번이라도
+/// 그린 표는 아무도 들지 않아도 풀리지 않고, 결과의 행과 결과 메모리 셈([`BudgetShare`])이 앱을 끌 때까지 남는다.
+/// 버릴 때 표의 상태를 그린 적 없는 새 상태로 바꿔 순환을 끊는다. GPUI Kit이 고치면 지운다
+/// (`main_view/tests/release.rs`가 지킨다).
+fn release_on_drop(
+    table: &Entity<TableState<ResultTableDelegate>>,
+    window: &Window,
+    cx: &mut Context<ResultPanel>,
+) -> Subscription {
+    let table = table.clone();
+    let owner = cx.new(|cx| {
+        cx.on_release_in(window, move |_, window, cx| {
+            table.update(cx, |table, cx| {
+                *table = TableState::new(ResultTableDelegate::new(), window, cx);
+            });
+        })
+        .detach();
+        TableOwner
+    });
+    Subscription::new(move || drop(owner))
+}
+
+/// 표를 든 쪽이 버렸는지 GPUI에게 듣는 엔티티([`release_on_drop`]).
+struct TableOwner;
+
+/// 셀을 고르고 화면에 보이게 스크롤한다. 키보드나 코드로 셀을 옮길 때 쓴다. GPUI Kit의 `set_selected_cell`은 고르기만
+/// 한다(#129).
+fn reveal_cell(
+    table: &mut TableState<ResultTableDelegate>,
+    row: usize,
+    col: usize,
+    cx: &mut Context<TableState<ResultTableDelegate>>,
+) {
+    table.set_selected_cell(row, col, cx);
+    table
+        .vertical_scroll_handle
+        .scroll_to_item(row, ScrollStrategy::Center);
+    table.scroll_to_col(col, cx);
+}
+
+/// 행을 고르고 화면에 보이게 스크롤한다. 내려가면 화면 아래에, 올라가면 위에 둔다.
+fn reveal_row(
+    table: &mut TableState<ResultTableDelegate>,
+    row: usize,
+    cx: &mut Context<TableState<ResultTableDelegate>>,
+) {
+    let edge = match table.selection() {
+        TableSelection::Row(from) if row <= from => ScrollStrategy::Top,
+        _ => ScrollStrategy::Bottom,
+    };
+    table.set_selected_row(row, cx);
+    table.vertical_scroll_handle.scroll_to_item(row, edge);
 }
 
 /// 표의 지금 열 너비로 셀 글자 수를 맞춘다. `ColumnWidthsChanged`는 마우스를 놓을 때만 오지만,
@@ -3199,6 +3257,18 @@ impl ResultPanel {
         self.live.read(cx).delegate().state.clone()
     }
 
+    /// 든 표 모두. 테스트가 버린 표가 풀리는지 본다.
+    #[cfg(test)]
+    pub fn tables(&self) -> Vec<gpui_kit::WeakEntity<TableState<ResultTableDelegate>>> {
+        self.pinned
+            .iter()
+            .map(|pinned| &pinned.tab.table)
+            .chain(self.earlier.iter().map(|tab| &tab.table))
+            .chain([&self.live])
+            .map(Entity::downgrade)
+            .collect()
+    }
+
     #[cfg(any(test, feature = "frame-probe"))]
     pub fn table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         &self.live
@@ -3469,8 +3539,8 @@ impl ResultPanel {
                 }
             };
             match (next, col) {
-                (Some(next), Some(col)) => table.set_selected_cell(next, col, cx),
-                (Some(next), None) => table.set_selected_row(next, cx),
+                (Some(next), Some(col)) => reveal_cell(table, next, col, cx),
+                (Some(next), None) => reveal_row(table, next, cx),
                 (None, _) => {}
             }
         });
@@ -3684,8 +3754,8 @@ impl ResultPanel {
         )
     }
 
-    /// 고른 셀(행)을 같은 열의 첫·마지막 행으로 옮긴다. 고른 것이 없으면 첫 열의 셀을 고른다. 고르면 GPUI Kit이 그
-    /// 행으로 스크롤하므로, 마지막 행이면 표 끝이 보여 더 받을 행을 받는다(23-6).
+    /// 고른 셀(행)을 같은 열의 첫·마지막 행으로 옮긴다. 고른 것이 없으면 첫 열의 셀을 고른다. 그 행으로 스크롤하므로,
+    /// 마지막 행이면 표 끝이 보여 더 받을 행을 받는다(23-6).
     fn jump_row(&mut self, edge: Edge, cx: &mut Context<Self>) {
         self.shown_table().clone().update(cx, |table, cx| {
             let rows = table.delegate().visible_rows();
@@ -3697,17 +3767,17 @@ impl ResultPanel {
                 Edge::Last => rows - 1,
             };
             match table.selection() {
-                TableSelection::Row(_) => table.set_selected_row(row, cx),
+                TableSelection::Row(_) => reveal_row(table, row, cx),
                 TableSelection::Cell(_, col) | TableSelection::Column(col) => {
-                    table.set_selected_cell(row, col, cx);
+                    reveal_cell(table, row, col, cx);
                 }
-                TableSelection::None => table.set_selected_cell(row, 0, cx),
+                TableSelection::None => reveal_cell(table, row, 0, cx),
             }
         });
     }
 
-    /// Shift+방향키, Ctrl+Shift+End·Home: 범위의 지금 셀을 옮긴다(#82). 셀을 고르지 않았으면 그대로다. 고르면
-    /// GPUI Kit이 그 셀로 스크롤하므로, 마지막 행까지 넓히면 표 끝이 보여 더 받을 행을 받는다.
+    /// Shift+방향키, Ctrl+Shift+End·Home: 범위의 지금 셀을 옮긴다(#82). 셀을 고르지 않았으면 그대로다. 그 셀로
+    /// 스크롤하므로, 마지막 행까지 넓히면 표 끝이 보여 더 받을 행을 받는다.
     fn extend_range(&mut self, step: RangeStep, cx: &mut Context<Self>) {
         self.shown_table().clone().update(cx, |table, cx| {
             let TableSelection::Cell(row, col) = table.selection() else {
@@ -3723,7 +3793,7 @@ impl ResultPanel {
                 return;
             };
             table.delegate_mut().range.extend_from((row, col));
-            table.set_selected_cell(to_row, to_col, cx);
+            reveal_cell(table, to_row, to_col, cx);
         });
     }
 
@@ -3734,7 +3804,7 @@ impl ResultPanel {
                 TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
                 TableSelection::Column(_) | TableSelection::None => return,
             };
-            table.set_selected_cell(row, col, cx);
+            reveal_cell(table, row, col, cx);
         });
         ValuePanelState::show(PanelTab::Value, cx);
     }
@@ -3919,7 +3989,7 @@ impl Render for ResultPanel {
                 this.child(
                     TabBar::new("result-tabs")
                         .selected_index(selected)
-                        .children(labels.into_iter().map(|label| Tab::new().label(label)))
+                        .children(labels.into_iter().map(|label| tab_item().label(label)))
                         .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
                 )
             })
