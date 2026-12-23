@@ -1343,7 +1343,12 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
   - 결과 스트림이 열 정보를 내주지 않아 행이 없는 결과는 열을 알 수 없다.
   - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
 - **트리 조회는 이름 없는 문장으로 보낸다**(#68, `catalog.rs`, `query_typed`, 왕복 한 번). `client.query(&str, …)`는 이름 있는 준비 문장(`s0`, `s1`, …)을 만들고 다음 왕복에서 실행한다. 준비 문장을 따라가지 않는 pgbouncer(transaction 모드에서 1.21 앞이거나 `max_prepared_statements = 0`)는 두 왕복을 다른 서버 연결로 보낼 수 있어, 트리가 `prepared statement "s38" does not exist`로 실패했다([2단계 보고서](../working/task_68_stage2.md)). 매개변수 타입은 `text`(프로시저인지만 `bool`)다. 통합 테스트(`tests/pgbouncer.rs`)가 pgbouncer 앞에서 트리 조회를 세 바퀴 돈다.
-  - 에디터 실행은 위처럼 `prepare` 뒤에 실행하므로, 그런 pgbouncer 앞에서는 모든 실행이 실패한다(#68 최종 보고서의 남은 일).
+- **서버에 이름 있는 준비 문장을 만들지 않는다**(#117, `unnamed.rs`). 에디터 실행은 위처럼 `prepare`와 실행이 두 왕복이라, 준비 문장을 따라가지 않는 pgbouncer 앞에서 모두 실패했다. 같은 풀러를 쓰는 다른 프로그램이 같은 이름으로 만든 문장을 실행할 위험도 있었다. 그래서 관찰기와 소켓(또는 복호화된 TLS 스트림) 사이의 층 `Unnamed`가 나가는 메시지를 바꾼다.
+  - `Parse`·`Describe`·`Close`의 이름을 없애고 SQL을 기억한다. `Bind`에는 앞에 `Parse`·`Describe`를 다시 끼운다. 풀러는 `Sync`까지를 한 서버 연결로 보내므로 앞 왕복이 어디로 갔든 상관없다. 왕복 수는 그대로다.
+  - 끼운 준비의 응답은 받는 쪽에서 뺀다. `tokio-postgres`가 보는 응답은 바꾸기 전과 같아, 열 타입과 출처, 매개변수 막기, money, 사용자 타입 조회, `COPY`의 열 이름이 모두 그대로 된다. 뺄 것이 없을 때는 받는 쪽 버퍼에 바로 읽는다. 행이 오는 동안은 늘 그렇다.
+  - 풀러 뒤가 아니어도 늘 바꾼다. 풀러 뒤인지 알아볼 길이 없고, 길이 하나라야 모든 시험이 이 길을 지난다.
+  - 준비와 실행 사이에 다른 세션이 표의 열을 바꾸면 이름 있는 문장은 서버가 막아 주었다(`cached plan must not change result type`). 이제는 새 열로 실행되므로, 끼운 `Describe`의 열을 처음과 견주어 다르면 `execute`가 에러로 끝낸다. 문장은 이미 서버로 갔으므로 에러 글에 실행됐을 수 있다고 적는다.
+  - 검토한 안(`query_typed_raw`, `BEGIN`으로 감싸기, `tokio-postgres` 사본, 실패하면 다시 하기)은 [Task #117 수행계획서](../plans/task_117.md) 3절에 있다.
 - **`COPY … FROM STDIN`과 글자로 풀 수 없는 `TO STDOUT`(`binary` 형식, UTF8이 아닌 `ENCODING`)은 보내기 전에 막는다**(`ClientCopy`). tokio-postgres의 일반 실행 경로는 COPY 응답을 받지 않아 `FROM STDIN`은 연결이 끊긴다. SJIS 같은 인코딩은 글자 가운데 바이트가 `\`, `|`일 수 있어 칸도 잘못 나눈다.
 - **text·csv 형식의 `COPY … TO STDOUT`은 결과로 받는다**(#82, `copy_out.rs`). 정한 이유와 검토한 안은 [Task #82 수행계획서](../plans/task_82.md) 3.1절에 있다.
   - `Client::copy_out`으로 실행하고 `CopyData` 하나를 줄 하나로 받는다. 첫 줄까지 읽어 열을 정한 뒤 묶음(`PgCopyStream::next_chunk`)으로 낸다. 행 수·바이트 한도와 취소, 에러 뒤 `ReadyForQuery` 기다리기는 일반 결과와 같다. 수동 커밋이면 먼저 `BEGIN`을 보낸다.
