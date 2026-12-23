@@ -78,6 +78,8 @@ async fn lock_is_waited_for() {
     let db = Db::new("CREATE TABLE t(a)");
     let mut conn = connect(&db.config()).await;
     let other = db.other_program();
+    // 우리 쪽이 다시 시도하면서 잠깐 쥔 공유 잠금과 `COMMIT`이 겹칠 수 있다. 바로 실패하지 않고 기다린다.
+    other.busy_timeout(Duration::from_secs(5)).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     let release = tokio::task::spawn_blocking(move || {
         std::thread::sleep(Duration::from_millis(300));

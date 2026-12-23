@@ -541,12 +541,15 @@ mod tests {
     #[tokio::test]
     async fn withdrawing_queued_load_skips_it() {
         let (session, mut events, state) = started().await;
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(100);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         let handle = session.handle();
 
         handle.load(LoadId(1), LoadTarget::Schemas);
         handle.load(LoadId(2), relations("public"));
         handle.withdraw(LoadId(2));
+        // 스레드가 하나인 런타임이라, 첫 조회가 답을 기다리고 있으면 트리 작업이 나머지 명령도 읽은 뒤다.
+        wait_for(|| calls(&state).len() == 1).await;
+        state.release_catalog_calls();
 
         assert_eq!(next(&mut events).await.id, LoadId(1));
         assert!(quiet_for(&mut events, Duration::from_millis(300)).await);

@@ -176,6 +176,9 @@ impl SqlCompletion {
                     Some(start) => (start, menu.query.clone()),
                     None => (typed.start, query),
                 };
+                // GPUI Kit은 처음 후보를 따로 띄운 작업에서 메뉴에 넣는다. 아직 돌지 않았으면 버린다. 두면 지금 채운
+                // 메뉴를 이름이 없는 처음 후보로 덮어쓴다(#114).
+                state.dismiss_lsp_overlays(cx);
                 state.present_completion_items(start, query, suggestions.items, cx);
             });
         }
