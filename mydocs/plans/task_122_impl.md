@@ -67,8 +67,8 @@
 
 - [x] **1. 실제 앱**(자식 세션): 트랜잭션 안에서 큰 결과를 연 채 커밋한다. 기다리지 않고 커밋된다
 - [x] **2. 측정**(로컬 PostgreSQL, 바꾸기 전과 번갈아): 트랜잭션 안의 짧은 읽기, 첫 묶음, 10만 행 받기, 취소. 앱의 콜드 스타트와 대기 메모리
-- [ ] **3. 전체 확인**: fmt, clippy(측정용 빌드 포함), `cargo test --workspace`
-- [ ] **4. 문서**: `architecture.md`의 PostgreSQL 절과 Driver trait. 단계 보고서, 커밋 `Task #122: 3단계 - 확인과 문서`
+- [x] **3. 전체 확인**: fmt, clippy(측정용 빌드 포함), `cargo test --workspace`
+- [x] **4. 문서**: `architecture.md`의 PostgreSQL 절과 Driver trait. 단계 보고서, 커밋 `Task #122: 3단계 - 확인과 문서`
 
 ## 마무리: 최종 보고서와 PR
 
