@@ -86,6 +86,13 @@ pub fn save_text(
                 query_error_text(error)
             )
         }
+        SaveFailure::Check(error) => {
+            format!("지금 값을 읽지 못했다: {}", query_error_text(error))
+        }
+        SaveFailure::Conflict(conflicts) => format!(
+            "받은 뒤 다른 곳에서 바뀐 행이 {}개 있다",
+            with_commas(conflicts.len())
+        ),
         SaveFailure::Statement { index, error } => format!(
             "{}번째 문장이 실패했다: {}",
             index + 1,
@@ -1452,6 +1459,21 @@ pub const EDIT_SAVED_ROLLED_BACK_TEXT: &str =
 /// 변경을 저장하는 중이다.
 pub fn saving_text(count: usize) -> String {
     format!("변경 {}건을 저장하는 중…", with_commas(count))
+}
+
+/// 다른 곳에서 바뀐 행(#121)을 지금 값으로 바꾼 뒤의 알림. `missing`은 찾지 못해 변경을 버린 행 수, `left`는 남은
+/// 변경 건수다.
+pub fn settled_text(missing: usize, left: usize) -> String {
+    let gone = if missing == 0 {
+        String::new()
+    } else {
+        format!("찾지 못한 행 {}개의 변경은 버렸다. ", with_commas(missing))
+    };
+    if left == 0 {
+        format!("{gone}저장할 변경이 없다")
+    } else {
+        format!("{gone}저장하지 않은 변경이 {}건 남았다", with_commas(left))
+    }
 }
 
 /// 세 자리마다 쉼표를 넣는다: 100000 → "100,000".

@@ -13,10 +13,12 @@
 //! 값 패널도 지금 결과의 고를 수 있는 셀을 고친다. 패널의 `적용`은 칸 안 입력란과 같은 길(값 읽기, [`set_in`])로
 //! 변경 목록에 넣는다([`ResultPanel::apply_panel`]).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dadb_core::{
-    ColumnKind, EditTarget, ResultChunk, SqlDialect, Value, edit_kind, edit_text, edit_value,
+    ColumnKind, EditTarget, ResultChunk, ResultRows, SqlDialect, Value, edit_kind, edit_text,
+    edit_value,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -39,19 +41,24 @@ use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::cell_edit::{
     ADD_ROW_LABEL, CELL_EDITOR_MAX_BYTES, DEFAULT_CELL_TEXT, EDITOR_LABEL, EditBuffer, EditColumns,
-    NEW_ROW_EDITOR_LABEL, NewCell, NewRowRead, ReadBack, SaveSql, SavedEdits, read_back,
+    FoundRow, Mine, NEW_ROW_EDITOR_LABEL, NewCell, NewRowRead, ReadBack, RowConflict, SavedEdits,
+    read_back,
 };
+use crate::conflict_dialog::{ConflictCell, ConflictRow, ConflictView, Intended, SHOWN_ROWS};
 use crate::query_state::{
     EDIT_CATALOG_CLOSED_TEXT, EDIT_CHECKING_TEXT, EDIT_DELETED_ROW_TEXT, EDIT_FETCHING_TEXT,
     EDIT_KEY_CLASH_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_LIMIT_TEXT, EDIT_LONG_TEXT,
     EDIT_MULTILINE_TEXT, EDIT_NOT_TABLE_COLUMN_TEXT, EDIT_PANEL_DROPPED_TEXT,
     EDIT_SAVE_CANCELLING_TEXT, EDIT_SAVE_LOST_TEXT, EDIT_SAVED_ROLLED_BACK_TEXT, EDIT_SAVING_TEXT,
     EDIT_SORTING_TEXT, edit_count_text, edit_target_failed_text, query_error_text, save_text,
-    saving_text, with_new_row_notes,
+    saving_text, settled_text, with_new_row_notes,
 };
-use crate::session::{RunId, SaveError, SaveOutcome, Saved, SessionHandle};
+use crate::session::{RunId, SaveError, SaveFailure, SaveJob, SaveOutcome, Saved, SessionHandle};
 use crate::single_line::single_line_input;
 use crate::value_panel::{CellEditing, ValuePanel};
+
+/// 묻는 창(#121)에서 키 값 하나에 보이는 글자 수.
+const KEY_CHARS: usize = 60;
 
 /// 칸 안 입력란을 감싸는 요소의 키 문맥. Esc·위·아래 키를 입력란보다 먼저 받는다([`super::bind_keys`]).
 pub(super) const EDITOR_CONTEXT: &str = "CellEditor";
@@ -80,10 +87,13 @@ pub enum EditAccess {
 pub struct EditSaveRequested;
 
 /// 저장할 것. 화면이 확인 창에 보이고 세션에 보낸다.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct SavePlan {
-    /// 보낼 문장. 받은 행 차례의 `UPDATE`·`DELETE`, 그 뒤 새 행의 `INSERT`와 다시 읽는 `SELECT`(#104).
-    pub statements: Vec<SaveSql>,
+    /// 보낼 것. 문장은 받은 행 차례의 `UPDATE`·`DELETE`, 그 뒤 새 행의 `INSERT`와 다시 읽는 `SELECT`(#104)다. 그 앞에
+    /// 바꿀 행의 지금 값을 읽어 견준다(#121).
+    pub job: SaveJob,
+    /// 견줄 칸 가운데 바뀌었는지 알 수 없는 칸 수(#121).
+    pub unseen: usize,
     /// 새 행마다 다시 읽는지(#104).
     pub new_rows: Vec<NewRowRead>,
     /// 변경 건수. 다시 읽는 `SELECT`는 세지 않는다.
@@ -162,6 +172,11 @@ pub(super) struct EditState {
     editor: Option<CellEditor>,
     /// 보내고 답을 기다리는 저장.
     saving: Option<Saving>,
+    /// 받은 뒤 다른 곳에서 바뀐 행이 있어 저장하지 못했다(#121). 그 저장과 바뀐 행이다. 묻는 창이 이것으로 고친다.
+    conflict: Option<(RunId, Arc<[RowConflict]>)>,
+    /// 여기서 저장해 받은 값 자리에 보낸 값이 든 칸(받은 행, 결과 열). 바뀌었다고 나오면 DB가 다르게 적은 것일 수
+    /// 있다(#121).
+    saved_cells: BTreeSet<(usize, usize)>,
     /// 저장한 변경이 커밋하지 않은 트랜잭션 안에 있다(수동 커밋, 이미 열린 트랜잭션). 그 트랜잭션이 롤백되면 알린다.
     saved_uncommitted: bool,
 }
@@ -436,6 +451,78 @@ impl ResultTableDelegate {
             Some(NewCell::Default) => (DEFAULT_CELL_TEXT.to_owned(), true),
             None => (String::new(), false),
         }
+    }
+
+    /// `run`번 저장에서 다른 곳에서 바뀐 행들을 묻는 창에 보일 글로 바꾼다(#121).
+    fn conflict_view(&self, run: RunId) -> Option<ConflictView> {
+        let (_, conflicts) = self
+            .edit
+            .conflict
+            .as_ref()
+            .filter(|(asked, _)| *asked == run)?;
+        let TargetState::Ready { target, .. } = &self.edit.target else {
+            return None;
+        };
+        let rows = conflicts
+            .iter()
+            .take(SHOWN_ROWS)
+            .filter_map(|conflict| self.conflict_row(conflict, target))
+            .collect();
+        let missing = conflicts
+            .iter()
+            .filter(|conflict| conflict.found == FoundRow::Missing)
+            .count();
+        Some(ConflictView {
+            rows,
+            more: conflicts.len().saturating_sub(SHOWN_ROWS),
+            missing,
+            overwritable: missing < conflicts.len(),
+            saved_before: conflicts.iter().any(|conflict| match &conflict.found {
+                FoundRow::Missing => false,
+                FoundRow::Changed(cells) => cells
+                    .iter()
+                    .any(|(col, _)| self.edit.saved_cells.contains(&(conflict.row, *col))),
+            }),
+        })
+    }
+
+    fn conflict_row(&self, conflict: &RowConflict, target: &EditTarget) -> Option<ConflictRow> {
+        let received = self.rows.row(conflict.row)?;
+        let name = |col: usize| self.rows.columns().get(col).map(|info| &*info.name);
+        let key = target
+            .key()
+            .iter()
+            .filter_map(|&col| {
+                let value = received.get(col)?.display_text(KEY_CHARS, &self.zone);
+                Some(format!("{} = {value}", name(col)?))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cells = match &conflict.found {
+            FoundRow::Missing => Vec::new(),
+            FoundRow::Changed(cells) => cells
+                .iter()
+                .filter_map(|(col, current)| {
+                    let mine = if self.edit.buffer.is_deleted(conflict.row) {
+                        Intended::Delete
+                    } else {
+                        Intended::Set(self.edit.edited(conflict.row, *col)?)
+                    };
+                    let was = received.get(*col)?;
+                    Some(ConflictCell::new(
+                        name(*col)?,
+                        was,
+                        current,
+                        mine,
+                        &self.zone,
+                    ))
+                })
+                .collect(),
+        };
+        Some(ConflictRow {
+            key: key.into(),
+            cells,
+        })
     }
 
     /// 보이는 `row`행이 지울 행인지.
@@ -1424,7 +1511,12 @@ impl ResultPanel {
             return Err(EDIT_KEY_CLASH_TEXT.into());
         }
         Ok(SavePlan {
-            statements: statements.statements,
+            job: SaveJob {
+                checks: statements.checks,
+                rows: delegate.rows.clone(),
+                statements: statements.statements,
+            },
+            unseen: statements.unseen,
             new_rows: statements.new_rows,
             count: edit.buffer.count(),
             closes_open: delegate.state.can_cancel(),
@@ -1441,6 +1533,7 @@ impl ResultPanel {
     ) {
         let count = self.live.update(cx, |table, cx| {
             let edit = &mut table.delegate_mut().edit;
+            edit.conflict = None;
             let saved = edit.buffer.saved(edit.columns()?);
             let count = edit.buffer.count();
             edit.saving = Some(Saving {
@@ -1496,6 +1589,10 @@ impl ResultPanel {
                     table.clear_selection(cx);
                 }
                 table.refresh(cx);
+            } else if let Err(error) = result
+                && let SaveFailure::Conflict(conflicts) = &error.failure
+            {
+                delegate.edit.conflict = Some((run, Arc::clone(conflicts)));
             }
             cx.notify();
             Some((count, notes))
@@ -1505,6 +1602,45 @@ impl ResultPanel {
         };
         let text = with_new_row_notes(save_text(result, count), unread, blank_expressions);
         self.set_notice(text, cx);
+        true
+    }
+
+    /// `run`번 저장이 다른 곳에서 바뀐 행 때문에 멈췄으면 묻는 창에 보일 것(#121).
+    pub fn conflict_view(&self, run: RunId, cx: &App) -> Option<ConflictView> {
+        self.live.read(cx).delegate().conflict_view(run)
+    }
+
+    /// 묻는 창에서 골랐다(#121). 지금 값을 받은 값으로 삼고, 바뀐 칸의 내 변경을 `mine`에 따라 버리거나 남긴다. 찾지 못한
+    /// 행의 변경은 버린다. 그 저장이 이미 지나갔으면(결과가 바뀌었거나 다시 저장했다) 아무것도 하지 않고 `false`다.
+    pub fn settle_conflict(&mut self, run: RunId, mine: Mine, cx: &mut Context<Self>) -> bool {
+        let settled = self.live.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let edit = &mut delegate.edit;
+            let (_, conflicts) = edit.conflict.take_if(|(asked, _)| *asked == run)?;
+            let TargetState::Ready { columns, .. } = &edit.target else {
+                return None;
+            };
+            let current = edit.buffer.settle(&conflicts, mine, columns);
+            for (row, col, _) in &current {
+                edit.saved_cells.remove(&(*row, *col));
+            }
+            let missing = conflicts
+                .iter()
+                .filter(|conflict| conflict.found == FoundRow::Missing)
+                .count();
+            let left = edit.buffer.count();
+            if !current.is_empty() {
+                let rows = delegate.rows.with_saved_edits(current, &[]);
+                put_rows(delegate, rows);
+            }
+            table.refresh(cx);
+            cx.notify();
+            Some((missing, left))
+        });
+        let Some((missing, left)) = settled else {
+            return false;
+        };
+        self.set_notice(settled_text(missing, left), cx);
         true
     }
 
@@ -1540,6 +1676,7 @@ impl ResultPanel {
             // 비워도 바꾼 횟수는 이어 간다(값 패널이 다시 보인다).
             edit.buffer.clear();
             edit.editor = None;
+            edit.conflict = None;
             cx.notify();
             edit.saving.take()
         });
@@ -1777,6 +1914,16 @@ pub(super) fn new_tint(cx: &App) -> gpui_kit::Hsla {
     cx.theme().success.opacity(0.12)
 }
 
+/// 값이 바뀐 받은 행들을 넣고 메모리 셈의 몫을 새 크기로 맞춘다.
+fn put_rows(delegate: &mut ResultTableDelegate, rows: ResultRows) {
+    delegate.rows = rows;
+    delegate.rows_generation += 1;
+    if let Some(share) = &mut delegate.share {
+        share.clear();
+        share.add(delegate.rows.approx_bytes());
+    }
+}
+
 /// 저장한 변경을 받은 행과 보이는 차례에 넣는다. 바뀐 묶음만 새로 만들어(고정 탭·복사·내보내기가 나눠 가진 묶음은 그대로)
 /// 메모리 셈의 몫을 새 크기로 맞춘다. 지운 행이 있으면 범위를 푼다.
 fn apply_saved(
@@ -1786,22 +1933,25 @@ fn apply_saved(
     cx: &mut Context<gpui_kit::component::table::TableState<ResultTableDelegate>>,
 ) {
     let SavedEdits { cells, removed } = saved;
-    delegate.rows = delegate.rows.with_saved_edits(cells, &removed);
+    let edit = &mut delegate.edit;
+    edit.saved_cells = std::mem::take(&mut edit.saved_cells)
+        .into_iter()
+        .chain(cells.iter().map(|&(row, col, _)| (row, col)))
+        .filter(|(row, _)| removed.binary_search(row).is_err())
+        .map(|(row, col)| (row - removed.partition_point(|&gone| gone < row), col))
+        .collect();
+    let mut rows = delegate.rows.with_saved_edits(cells, &removed);
     delegate.view = delegate.view.without_rows(&removed);
     // 다시 읽은 새 행(#104)은 묶음 하나로 받은 행 끝에 붙인다. 붙이지 못하면(열 수가 다름) 넣지 않는다.
-    let first = delegate.rows.row_count();
-    let width = delegate.rows.columns().len();
+    let first = rows.row_count();
+    let width = rows.columns().len();
     let appended = match ResultChunk::new(width, back.values) {
-        Ok(chunk) if back.rows > 0 => delegate.rows.push_chunk(chunk).map_or(0, |()| back.rows),
+        Ok(chunk) if back.rows > 0 => rows.push_chunk(chunk).map_or(0, |()| back.rows),
         Ok(_) | Err(_) => 0,
     };
     delegate.view = delegate.view.with_appended(first, appended);
-    delegate.rows_generation += 1;
+    put_rows(delegate, rows);
     delegate.edit.buffer.clear();
-    if let Some(share) = &mut delegate.share {
-        share.clear();
-        share.add(delegate.rows.approx_bytes());
-    }
     if !removed.is_empty() {
         delegate.range.clear();
     }

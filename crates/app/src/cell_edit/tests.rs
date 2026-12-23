@@ -6,8 +6,8 @@ use dadb_core::{
 };
 
 use super::{
-    EditBuffer, EditColumns, NewCell, NewRowRead, ReadBack, SAVE_LIMIT, SaveCheck, SaveStatements,
-    SavedEdits, read_back,
+    EditBuffer, EditColumns, FoundRow, Mine, NewCell, NewRowRead, ReadBack, RowConflict,
+    SAVE_LIMIT, SaveCheck, SaveStatements, SavedEdits, read_back,
 };
 
 const ZONE: FixedOffset = FixedOffset::UTC;
@@ -177,6 +177,112 @@ fn statements_follow_received_rows() {
             "DELETE FROM public.t WHERE id = 3",
         ]
     );
+}
+
+/// 바꿀 행은 고친 칸만, 지울 행은 받은 테이블 열을 모두 읽어 견준다(#121). 새 행은 견줄 것이 없다.
+#[test]
+fn checks_read_edited_cells_and_whole_deleted_rows() {
+    let (target, columns, rows) = result(3);
+    let mut buffer = EditBuffer::default();
+    buffer.mark_deleted([2]);
+    buffer.set((0, 2), Value::Int(7), &Value::Int(10), &columns);
+    let new = buffer.add_row().unwrap();
+    buffer.set_new((new, 1), Value::Int(5), &columns);
+
+    let statements = buffer.statements(&target, &rows, PG, &ZONE).unwrap();
+    assert_eq!(
+        statements
+            .checks
+            .iter()
+            .map(|check| (check.row, check.columns.as_slice(), check.sql.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                0,
+                &[1][..],
+                "SELECT v FROM public.t WHERE id = 1 FOR NO KEY UPDATE"
+            ),
+            (2, &[0, 1][..], "SELECT id, v FROM public.t WHERE id = 3"),
+        ]
+    );
+}
+
+/// 읽은 행을 받은 행과 견주면 다른 칸과 그 지금 값만 남는다. 행이 없으면 없다고 한다.
+#[test]
+fn check_tells_changed_cells_and_missing_rows() {
+    let (target, _, rows) = result(3);
+    let mut buffer = EditBuffer::default();
+    buffer.mark_deleted([2]);
+    let statements = buffer.statements(&target, &rows, PG, &ZONE).unwrap();
+    let check = &statements.checks[0];
+    let received = rows.row(2).unwrap();
+
+    let same = Box::from([Value::Int(3), Value::Int(30)]);
+    assert_eq!(check.conflict(received, Some(same)), None);
+    let nulled = Box::from([Value::Int(3), Value::Null]);
+    assert_eq!(
+        check.conflict(received, Some(nulled)),
+        Some(RowConflict {
+            row: 2,
+            found: FoundRow::Changed(vec![(1, Value::Null)]),
+        })
+    );
+    assert_eq!(
+        check.conflict(received, None),
+        Some(RowConflict {
+            row: 2,
+            found: FoundRow::Missing,
+        })
+    );
+}
+
+/// 다른 곳에서 바뀐 행에 맞춘다(#121). 버리면 바뀐 칸의 변경과 지울 표시만 빠지고, 남기면 그대로다. 어느 쪽이든 지금 값은
+/// 같은 테이블 열의 칸에 모두 들어가고, 찾지 못한 행의 변경은 빠진다.
+#[test]
+fn settle_keeps_or_drops_only_changed_cells() {
+    let (_, columns, _) = result(4);
+    let edited = || {
+        let mut buffer = EditBuffer::default();
+        buffer.set((0, 1), Value::Int(5), &Value::Int(10), &columns);
+        buffer.set((0, 0), Value::Int(9), &Value::Int(1), &columns);
+        buffer.mark_deleted([1]);
+        buffer.set((2, 1), Value::Int(7), &Value::Int(30), &columns);
+        buffer.set((3, 1), Value::Int(8), &Value::Int(40), &columns);
+        buffer
+    };
+    let changed = |row, value| RowConflict {
+        row,
+        found: FoundRow::Changed(vec![(1, Value::Int(value))]),
+    };
+    let conflicts = [
+        changed(0, 11),
+        changed(1, 21),
+        RowConflict {
+            row: 2,
+            found: FoundRow::Missing,
+        },
+        // 남이 내가 고치려던 값으로 바꿔 두었다.
+        changed(3, 8),
+    ];
+    let current: Vec<(usize, usize, Value)> = [(0, 11), (1, 21), (3, 8)]
+        .into_iter()
+        .flat_map(|(row, value)| [1, 2].map(|col| (row, col, Value::Int(value))))
+        .collect();
+
+    let mut dropped = edited();
+    assert_eq!(dropped.settle(&conflicts, Mine::Drop, &columns), current);
+    assert_eq!(dropped.cell(0, 1, &columns), None);
+    assert_eq!(dropped.cell(0, 0, &columns), Some(&Value::Int(9)));
+    assert!(!dropped.is_deleted(1));
+    assert_eq!(dropped.count(), 1);
+
+    let mut kept = edited();
+    assert_eq!(kept.settle(&conflicts, Mine::Keep, &columns), current);
+    assert_eq!(kept.cell(0, 1, &columns), Some(&Value::Int(5)));
+    assert!(kept.is_deleted(1));
+    assert_eq!(kept.cell(2, 1, &columns), None);
+    assert_eq!(kept.cell(3, 1, &columns), None);
+    assert_eq!(kept.count(), 2);
 }
 
 /// 새 행(#104)의 `INSERT`는 받은 행의 문장 뒤에 만든 차례로 온다. `PostgreSQL`은 `RETURNING`으로 다시 읽는다.

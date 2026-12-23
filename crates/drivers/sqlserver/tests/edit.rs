@@ -7,8 +7,8 @@ mod common;
 use dadb_core::{
     ColumnInfo, CommandOutcome, CommitMode, Connection, ConnectionPurpose, EditTarget,
     EditTransaction, Execution, FixedOffset, NotEditable, ObjectGroup, ObjectScope, OriginName,
-    Password, QueryError, Reread, SqlDialect, TransactionStatus, Value, edit_relation, edit_target,
-    row_keys,
+    Password, QueryError, Reread, RowChange, Sameness, SqlDialect, TransactionStatus, Value,
+    edit_relation, edit_target, row_keys, sameness,
 };
 
 use common::{
@@ -187,6 +187,8 @@ async fn checks(tag: &str) {
     saves_are_wrapped(&mut both).await;
     failed_save_under_xact_abort(&mut both).await;
     uncommitted_changes_do_not_block(&mut both).await;
+    let mut other = connections(&running, ("sa", common::PASSWORD)).await;
+    current_values_are_compared(&mut both, &mut other).await;
     limited_login_can_edit(tag, &running, &mut both).await;
 }
 
@@ -570,6 +572,13 @@ async fn value_round_trip(both: &mut Connections, table: &str, ty: &str, values:
     ])
     .await;
     let (target, rows) = both.editable(&format!("SELECT id, v FROM {table}")).await;
+    for row in &rows {
+        assert_eq!(
+            compare_again(both, &target, row, &[1]).await,
+            [Sameness::Same],
+            "{ty} {row:?}"
+        );
+    }
     both.setup(&[&format!("UPDATE {table} SET v = NULL")]).await;
     for row in &rows {
         let update = target
@@ -914,5 +923,49 @@ async fn uncommitted_changes_do_not_block(both: &mut Connections) {
         Err(QueryError::Server(err)) => assert_eq!(err.native_code, Some(1222), "{err:?}"),
         other => panic!("잠금 시간 초과여야 한다: {other:?}"),
     }
+    both.setup(&["ROLLBACK"]).await;
+}
+
+/// 받은 행의 `columns`를 다시 읽어 견준다(#121). 행이 하나여야 한다.
+async fn compare_again(
+    both: &mut Connections,
+    target: &EditTarget,
+    row: &[Value],
+    columns: &[usize],
+) -> Vec<Sameness> {
+    let sql = target
+        .current_sql(row, columns, RowChange::Update, MS, &ZONE)
+        .expect("읽는 문장을 만든다");
+    let rows = rows_of(both, &sql).await;
+    assert_eq!(rows.len(), 1, "{sql}");
+    columns
+        .iter()
+        .zip(&rows[0])
+        .map(|(&col, current)| sameness(&row[col], current))
+        .collect()
+}
+
+/// 지금 값 견주기(#121): 다른 세션이 바꾼 칸만 다르고, 읽은 행은 트랜잭션이 끝날 때까지 다른 세션이 바꾸지 못한다. 타입마다 같은지는
+/// [`value_round_trip`]이 본다.
+async fn current_values_are_compared(both: &mut Connections, other: &mut Connections) {
+    both.setup(&[
+        "CREATE TABLE app.now (id int PRIMARY KEY, name nvarchar(20), empty nvarchar(20))",
+        "INSERT INTO app.now VALUES (1, N'a', NULL)",
+    ])
+    .await;
+    let (target, rows) = both.editable("SELECT id, name, empty FROM app.now").await;
+    // DB의 정렬로는 같은 글자다.
+    other
+        .setup(&["UPDATE app.now SET name = N'A', empty = N''"])
+        .await;
+    both.setup(&["BEGIN TRAN"]).await;
+    assert_eq!(
+        compare_again(both, &target, &rows[0], &[0, 1, 2]).await,
+        [Sameness::Same, Sameness::Different, Sameness::Different]
+    );
+
+    other.setup(&["SET LOCK_TIMEOUT 300"]).await;
+    let refused = common::failure(other.editor.as_mut(), "UPDATE app.now SET name = N'b'").await;
+    assert_eq!(refused.native_code, Some(1222), "{refused:?}");
     both.setup(&["ROLLBACK"]).await;
 }

@@ -442,6 +442,7 @@ fn saved(result: &Result<Saved, Box<SaveError>>, count: usize, text: ErrorText) 
         (SaveFailure::CommitRolledBack, _) => HistoryResult::CommitRolledBack,
         (
             SaveFailure::Wrap(error)
+            | SaveFailure::Check(error)
             | SaveFailure::Statement { error, .. }
             | SaveFailure::Commit(error),
             ErrorText::CodesOnly,

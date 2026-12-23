@@ -1,4 +1,4 @@
-use super::{EditSqlError, InsertSql, Reread};
+use super::{EditSqlError, InsertSql, Reread, RowChange};
 use crate::edit::{AutoKey, EditRelation, EditTarget};
 use crate::export::write_sql_literal;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
@@ -72,6 +72,70 @@ fn update_sets_values_and_finds_the_row_by_key() {
     assert_eq!(
         update(Sqlite, &changes).as_deref(),
         Ok("UPDATE main.t SET name = 'O''Brien', \"Mixed Case\" = 7 WHERE id = 1")
+    );
+}
+
+/// 지금 값을 읽는 문장은 바꿀 행과 같은 키로 찾고, 뒤이어 바꿀 때까지 다른 세션이 그 행을 바꾸지 못하게 한다.
+#[test]
+fn current_values_are_read_with_the_lock_of_the_change() {
+    use RowChange::{Delete, Update};
+    for (dialect, change, expected) in [
+        (
+            Postgres,
+            Update,
+            "SELECT name, \"Mixed Case\" FROM app.t WHERE id = 1 FOR NO KEY UPDATE",
+        ),
+        (
+            Postgres,
+            Delete,
+            "SELECT name, \"Mixed Case\" FROM app.t WHERE id = 1",
+        ),
+        (
+            MySql,
+            Update,
+            "SELECT name, `Mixed Case` FROM db.t WHERE id = 1 FOR UPDATE",
+        ),
+        (
+            MySql,
+            Delete,
+            "SELECT name, `Mixed Case` FROM db.t WHERE id = 1 FOR UPDATE",
+        ),
+        (
+            Sqlite,
+            Update,
+            "SELECT name, \"Mixed Case\" FROM main.t WHERE id = 1",
+        ),
+        (
+            SqlServer,
+            Update,
+            "SELECT name, [Mixed Case] FROM dbo.t WITH (REPEATABLEREAD) WHERE id = 1",
+        ),
+    ] {
+        assert_eq!(
+            target(schema_of(dialect))
+                .current_sql(&row(), &[1, 3], change, dialect, &SEOUL)
+                .as_deref(),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
+fn current_values_of_other_columns_cannot_be_read() {
+    let read = |row: &[Value], columns: &[usize]| {
+        target("app").current_sql(row, columns, RowChange::Update, Postgres, &SEOUL)
+    };
+    assert_eq!(
+        read(&row(), &[1, 2]),
+        Err(EditSqlError::ReadOnlyColumn { col: 2 })
+    );
+    let mut without_key = row();
+    without_key[0] = Value::Null;
+    assert_eq!(
+        read(&without_key, &[1]),
+        Err(EditSqlError::NullKey {
+            column: "id".into()
+        })
     );
 }
 

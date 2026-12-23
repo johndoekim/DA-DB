@@ -10,6 +10,7 @@ mod cell_range;
 mod completion;
 mod completion_items;
 mod confirm_dialog;
+mod conflict_dialog;
 mod connection_dialog;
 mod connection_panel;
 mod connection_store;

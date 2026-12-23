@@ -1,5 +1,6 @@
 //! 확인 창: 위험한 SQL, 연결을 버리면 잃는 작업(실행 중인 쓰기의 취소, 커밋하지 않은 트랜잭션의 롤백, #35,
-//! 저장하지 않은 셀 편집, #71), 저장하지 않은 변경(#50), 바깥에서 바뀐 파일의 덮어쓰기(#118), 셀 편집 저장(#71).
+//! 저장하지 않은 셀 편집, #71), 저장하지 않은 변경(#50), 바깥에서 바뀐 파일의 덮어쓰기(#118), 셀 편집 저장(#71). 다른
+//! 곳에서 바뀐 값을 묻는 창(#121)은 [`crate::conflict_dialog`]에 있다.
 //!
 //! 이 창들은 Enter로 실행하거나 취소하면 안 된다. 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는
 //! Ctrl+Enter로 실행되면 확인하는 의미가 없다. GPUI Kit 대화상자는 Enter를 포커스가 있는 단추에, 단추가 없으면
@@ -46,6 +47,18 @@ pub fn bind_keys(cx: &mut App) {
 /// 확인 창의 단추 줄. 단추에 포커스가 있어도 Enter는 단추를 누르지 않고 창의 `on_ok`로 간다.
 pub fn confirm_footer(footer: DialogFooter) -> impl IntoElement {
     div().key_context(FOOTER_CONTEXT).child(footer)
+}
+
+/// 운영 연결임을 알리는 표시. 연결 이름 앞에 둔다.
+pub fn production_tag(id: &'static str, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    Label::new("운영")
+        .id(id)
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(theme.danger)
+        .text_color(danger_text(theme))
 }
 
 /// 확인 창을 처음 그릴 때 한 번, GPUI Kit이 첫 단추로 옮길 포커스를 창에 돌려준다.
@@ -176,7 +189,7 @@ pub fn open_risk_confirm(
     window.open_dialog(cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let theme = cx.theme();
-        let (danger, on_danger, muted) = (theme.danger, danger_text(theme), theme.muted_foreground);
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
         let on_run = Rc::clone(&on_run);
         let rows = lines.iter().enumerate().map(|(index, (text, preview))| {
             v_flex()
@@ -199,17 +212,7 @@ pub fn open_risk_confirm(
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .when(production, |row| {
-                        row.child(
-                            Label::new("운영")
-                                .id("risk-tag")
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .bg(danger)
-                                .text_color(on_danger),
-                        )
-                    })
+                    .when(production, |row| row.child(production_tag("risk-tag", cx)))
                     .child(Label::new(connection.clone()).id("risk-connection")),
             )
             .child(v_flex().gap_2().children(rows))
@@ -519,6 +522,10 @@ pub struct SavePreview {
     pub sql: String,
     /// 저장하기 전에 더 받을 행이 남은 결과를 닫는다.
     pub closes_open: bool,
+    /// 바꿀 행이 있어 저장하기 전에 지금 값을 견준다(#121). 새 행만 넣으면 견줄 것이 없다.
+    pub compares: bool,
+    /// 바뀌었는지 알 수 없는 칸 수(#121).
+    pub unseen: usize,
     /// 저장한 뒤 트랜잭션에 남는다(수동 커밋이거나 이미 열린 트랜잭션). 아니면 저장하며 커밋한다.
     pub stays_open: bool,
 }
@@ -540,7 +547,13 @@ pub fn open_save_confirm(
         with_commas(preview.count)
     ));
     let production = preview.tag == ConnectionTag::Production;
-    let closes_open = preview.closes_open;
+    let (closes_open, compares) = (preview.closes_open, preview.compares);
+    let unseen = (preview.unseen > 0).then(|| {
+        SharedString::from(format!(
+            "{}칸은 그사이 바뀌었는지 볼 수 없다",
+            with_commas(preview.unseen)
+        ))
+    });
     let transaction: SharedString = if preview.stays_open {
         "저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남는다".into()
     } else {
@@ -556,8 +569,7 @@ pub fn open_save_confirm(
     let focus = FocusOnDialog::new();
     window.open_dialog(cx, move |dialog, window, cx| {
         focus.keep(window, cx);
-        let theme = cx.theme();
-        let (danger, on_danger, muted) = (theme.danger, danger_text(theme), theme.muted_foreground);
+        let muted = cx.theme().muted_foreground;
         let on_save = Rc::clone(&on_save);
         dialog
             .title("변경 저장")
@@ -566,17 +578,7 @@ pub fn open_save_confirm(
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .when(production, |row| {
-                        row.child(
-                            Label::new("운영")
-                                .id("save-tag")
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .bg(danger)
-                                .text_color(on_danger),
-                        )
-                    })
+                    .when(production, |row| row.child(production_tag("save-tag", cx)))
                     .child(Label::new(heading.clone()).id("save-heading")),
             )
             .child(
@@ -592,6 +594,16 @@ pub fn open_save_confirm(
                     .id("save-transaction")
                     .text_color(muted),
             )
+            .when(compares, |dialog| {
+                dialog.child(
+                    Label::new("받은 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 묻는다")
+                        .id("save-compares")
+                        .text_color(muted),
+                )
+            })
+            .when_some(unseen.clone(), |dialog, text| {
+                dialog.child(Label::new(text).id("save-unseen").text_color(muted))
+            })
             .when(closes_open, |dialog| {
                 dialog.child(
                     Label::new("더 받을 행이 남은 결과를 먼저 닫는다")

@@ -161,10 +161,12 @@ impl ErrorKind {
     pub fn of_edit_save(failure: &SaveFailure) -> Self {
         match failure {
             SaveFailure::Wrap(error)
+            | SaveFailure::Check(error)
             | SaveFailure::Statement { error, .. }
             | SaveFailure::Commit(error) => Self::of_query(error),
             SaveFailure::TransactionFailed => Self::named("transaction-failed"),
             SaveFailure::Cancelled => Self::named("cancelled"),
+            SaveFailure::Conflict(_) => Self::named("conflict"),
             SaveFailure::RowsAffected { .. } => Self::named("rows-affected"),
             SaveFailure::NotReturned { .. } => Self::named("not-returned"),
             SaveFailure::CommitRolledBack => Self::named("commit-rolled-back"),

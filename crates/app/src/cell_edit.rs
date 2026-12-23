@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dadb_core::{
-    EditSqlError, EditTarget, InsertSql, Reread, ResultRows, SqlDialect, UtcOffsetSource, Value,
-    same_name,
+    EditSqlError, EditTarget, InsertSql, Reread, ResultRows, RowChange, Sameness, SqlDialect,
+    UtcOffsetSource, Value, same_name, sameness, shows_type_only,
 };
 
 /// 한 번에 저장할 수 있는 변경 건수. 고친 행·지울 행·새 행을 하나씩 센다(`MySQL` 방언에서 다시 읽는 새 행은 문장이
@@ -97,6 +97,74 @@ pub enum SaveCheck {
     Reread,
 }
 
+/// 바꾸기 전에 지금 값을 읽어 받은 값과 견줄 행 하나(#121).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowCheck {
+    /// 받은 행 번호.
+    pub row: usize,
+    /// 읽는 결과 열. 읽은 값의 차례다.
+    pub columns: Vec<usize>,
+    /// 지금 값을 읽는 `SELECT`. 행이 없으면 지워졌거나 키가 바뀐 것이다.
+    pub sql: String,
+}
+
+impl RowCheck {
+    /// 받은 행의 값(`received`)과 읽은 행(`current`)을 견준다. 달라진 것이 없으면 `None`.
+    pub fn conflict(
+        &self,
+        received: &[Value],
+        current: Option<Box<[Value]>>,
+    ) -> Option<RowConflict> {
+        let Some(current) = current else {
+            return Some(RowConflict {
+                row: self.row,
+                found: FoundRow::Missing,
+            });
+        };
+        let changed: Vec<(usize, Value)> = self
+            .columns
+            .iter()
+            .zip(current)
+            .filter(|(col, current)| {
+                received
+                    .get(**col)
+                    .is_some_and(|was| sameness(was, current) == Sameness::Different)
+            })
+            .map(|(&col, current)| (col, current))
+            .collect();
+        (!changed.is_empty()).then_some(RowConflict {
+            row: self.row,
+            found: FoundRow::Changed(changed),
+        })
+    }
+}
+
+/// 받은 뒤 다른 곳에서 바뀐 행(#121).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowConflict {
+    /// 받은 행 번호.
+    pub row: usize,
+    pub found: FoundRow,
+}
+
+/// 저장하려고 다시 읽은 행.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoundRow {
+    /// 행이 없다. 지워졌거나 키가 바뀌었다.
+    Missing,
+    /// 받은 값과 다른 칸들: (결과 열, 지금 값).
+    Changed(Vec<(usize, Value)>),
+}
+
+/// 다른 곳에서 바뀐 칸에서 내가 고친 것을 어떻게 할지(#121).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mine {
+    /// 버린다. 지금 값이 보인다.
+    Drop,
+    /// 남긴다. 다시 저장하면 지금 값을 덮는다.
+    Keep,
+}
+
 /// 새 행(#104)을 저장한 뒤 다시 읽는지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewRowRead {
@@ -109,6 +177,10 @@ pub enum NewRowRead {
 /// 저장할 문장과 새 행마다 다시 읽는지(#104).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveStatements {
+    /// 바꾸기 전에 견줄 행. 바꾸거나 지울 행마다 하나이고 받은 행 차례다(#121).
+    pub checks: Vec<RowCheck>,
+    /// 견줄 칸 가운데 드라이버가 타입 이름만 보여 바뀌었는지 알 수 없는 칸 수(#121).
+    pub unseen: usize,
     /// `UPDATE`·`DELETE`(받은 행 차례) 다음 `INSERT`(만든 차례). 다시 읽는 `SELECT`는 그 `INSERT` 바로 뒤다.
     pub statements: Vec<SaveSql>,
     /// 새 행마다(만든 차례) 다시 읽는지.
@@ -386,9 +458,12 @@ impl EditBuffer {
         });
     }
 
-    /// 저장할 문장. 받은 행 차례로, 바꾼 칸이 있는 행은 `UPDATE` 하나(그 행의 바꾼 칸을 모두), 지울 행은 `DELETE` 하나다.
+    /// 저장할 문장과 그 전에 견줄 행. 받은 행 차례로, 바꾼 칸이 있는 행은 `UPDATE` 하나(그 행의 바꾼 칸을 모두), 지울 행은 `DELETE` 하나다.
     /// 그 뒤 새 행마다 만든 차례로 `INSERT` 하나와, 방언에 따라 다시 읽는 `SELECT`다(#104). `INSERT`를 뒤에 두어 지운
     /// 행의 키로 새 행을 넣을 수 있고, 앞 문장의 `WHERE`가 새 행을 가리키지 않는다.
+    ///
+    /// 바꿀 행은 바꾼 칸만 견준다(#121). `UPDATE`가 그 칸만 바꾸므로 다른 칸의 남의 변경은 남는다. 지울 행은 받은 칸을 모두
+    /// 견준다.
     ///
     /// # Errors
     ///
@@ -405,25 +480,42 @@ impl EditBuffer {
             actual: 0,
         };
         let touched: BTreeSet<usize> = self.cells.keys().chain(&self.deleted).copied().collect();
-        let touched = touched
-            .into_iter()
-            .map(|row| {
-                let values = rows.row(row).ok_or_else(missing)?;
-                if self.deleted.contains(&row) {
-                    return target.delete_sql(values, dialect, zone);
-                }
+        let mut statements = SaveStatements {
+            checks: Vec::with_capacity(touched.len()),
+            unseen: 0,
+            statements: Vec::with_capacity(touched.len() + self.new_rows.len()),
+            new_rows: Vec::with_capacity(self.new_rows.len()),
+        };
+        for row in touched {
+            let values = rows.row(row).ok_or_else(missing)?;
+            let (columns, change, sql) = if self.deleted.contains(&row) {
+                (
+                    target.reread_columns(dialect),
+                    RowChange::Delete,
+                    target.delete_sql(values, dialect, zone)?,
+                )
+            } else {
                 let changes: Vec<(usize, &Value)> = self.cells[&row]
                     .iter()
                     .map(|(&col, value)| (col, value))
                     .collect();
-                target.update_sql(values, &changes, dialect, zone)
-            })
-            .map(|sql| sql.map(SaveSql::one_row))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut statements = SaveStatements {
-            statements: touched,
-            new_rows: Vec::with_capacity(self.new_rows.len()),
-        };
+                (
+                    changes.iter().map(|&(col, _)| col).collect(),
+                    RowChange::Update,
+                    target.update_sql(values, &changes, dialect, zone)?,
+                )
+            };
+            statements.unseen += columns
+                .iter()
+                .filter(|&&col| values.get(col).is_some_and(shows_type_only))
+                .count();
+            statements.checks.push(RowCheck {
+                row,
+                sql: target.current_sql(values, &columns, change, dialect, zone)?,
+                columns,
+            });
+            statements.statements.push(SaveSql::one_row(sql));
+        }
         for cells in &self.new_rows {
             let values: Vec<(usize, &Value)> =
                 cells.iter().map(|(&col, value)| (col, value)).collect();
@@ -494,6 +586,39 @@ impl EditBuffer {
                     .iter()
                     .any(|(other, old_key)| *other != row && *old_key == new_key)
             })
+    }
+
+    /// 다른 곳에서 바뀐 행(#121)에 맞춰 변경을 고치고, 받은 행에 넣을 지금 값 (받은 행, 결과 열, 값)을 돌려준다. 같은
+    /// 테이블 열의 칸이 모두 든다.
+    ///
+    /// 바뀐 칸의 내 변경은 `mine`에 따라 버리거나 남긴다. 남겨도 지금 값과 같으면 바꿀 것이 없어 뺀다. 지울 표시도 버리면
+    /// 푼다. 찾지 못한 행은 바꿀 곳이 없어 어느 쪽이든 그 행의 변경을 버린다. 나머지 변경은 그대로다.
+    pub fn settle(
+        &mut self,
+        conflicts: &[RowConflict],
+        mine: Mine,
+        columns: &EditColumns,
+    ) -> Vec<(usize, usize, Value)> {
+        self.revision += 1;
+        let mut current = Vec::new();
+        for RowConflict { row, found } in conflicts {
+            let FoundRow::Changed(cells) = found else {
+                self.cells.remove(row);
+                self.deleted.remove(row);
+                continue;
+            };
+            if mine == Mine::Drop {
+                self.deleted.remove(row);
+            }
+            for (col, value) in cells {
+                let same = self.cells.get(row).and_then(|cells| cells.get(col)) == Some(value);
+                if same || mine == Mine::Drop {
+                    self.revert_canonical(*row, *col);
+                }
+                current.extend(columns.twins(*col).map(|col| (*row, col, value.clone())));
+            }
+        }
+        current
     }
 
     /// 저장한 뒤 반영할 것. 같은 테이블 열의 칸은 모두 새 값이다.

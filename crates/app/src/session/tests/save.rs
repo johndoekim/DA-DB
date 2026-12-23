@@ -3,15 +3,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dadb_core::{CommitMode, ConnectionConfig, QueryError, SqlDialect, TransactionStatus, Value};
+use dadb_core::{
+    CommitMode, ConnectionConfig, QueryError, ResultRows, SqlDialect, TransactionStatus, Value,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{RUN, config, connected, next_event, wait_for};
-use crate::cell_edit::{SaveCheck, SaveSql};
+use crate::cell_edit::{FoundRow, RowCheck, RowConflict, SaveCheck, SaveSql};
 use crate::fake_driver::{FakeDriver, FakeState, FakeWrite, fake_server_error};
+use crate::fake_result::{fake_chunk, fake_columns};
 use crate::query_state::{CHUNK, EARLIER_TABS};
 use crate::session::{
-    RunId, SaveError, SaveFailure, SaveOutcome, SaveWrap, Saved, Session, SessionEvent,
+    RunId, SaveError, SaveFailure, SaveJob, SaveOutcome, SaveWrap, Saved, Session, SessionEvent,
     SessionOptions, Undo, connect, save_wrap,
 };
 
@@ -23,8 +26,17 @@ fn edit_sqls(count: usize) -> Vec<String> {
         .collect()
 }
 
-fn edits(count: usize) -> Vec<SaveSql> {
-    edit_sqls(count).into_iter().map(SaveSql::one_row).collect()
+/// 바꾸기 전에 견줄 행이 없는 저장. 감싸기와 되돌리기만 보는 테스트가 쓴다.
+fn unchecked(statements: Vec<SaveSql>) -> SaveJob {
+    SaveJob {
+        checks: Vec::new(),
+        rows: ResultRows::new(fake_columns()),
+        statements,
+    }
+}
+
+fn edit_job(count: usize) -> SaveJob {
+    unchecked(edit_sqls(count).into_iter().map(SaveSql::one_row).collect())
 }
 
 async fn connected_manual() -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
@@ -120,7 +132,7 @@ fn save_wrap_follows_status_and_mode() {
 async fn save_in_auto_commit_wraps_in_transaction() {
     let (session, mut events, state) = connected().await;
 
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
 
     assert!(matches!(
         saved(&mut events).await,
@@ -134,7 +146,7 @@ async fn save_in_auto_commit_wraps_in_transaction() {
 #[tokio::test]
 async fn save_opens_transaction_in_sqlserver_words() {
     let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
     assert!(matches!(
         saved(&mut events).await,
         Ok(SaveOutcome::Committed)
@@ -146,7 +158,7 @@ async fn save_opens_transaction_in_sqlserver_words() {
 
     let (session, mut events, state) =
         connected_in(SqlDialect::SqlServer, CommitMode::Manual).await;
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
     assert!(matches!(
         saved(&mut events).await,
         Ok(SaveOutcome::InTransaction)
@@ -170,7 +182,7 @@ async fn save_opens_transaction_in_sqlserver_words() {
 async fn commit_that_leaves_a_transaction_is_not_committed() {
     let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
     state.commit_leaves_open.store(true, Ordering::SeqCst);
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
     assert!(matches!(
         saved(&mut events).await,
         Ok(SaveOutcome::InTransaction)
@@ -184,7 +196,7 @@ async fn sqlserver_savepoint_is_never_released() {
     let (session, mut events, state) = connected_in(SqlDialect::SqlServer, CommitMode::Auto).await;
     begin(&session, &mut events).await;
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
     assert!(matches!(
         saved(&mut events).await,
         Ok(SaveOutcome::InTransaction)
@@ -197,7 +209,7 @@ async fn sqlserver_savepoint_is_never_released() {
         .lock()
         .unwrap()
         .push_back(FakeWrite::Fail(fake_server_error("23000", "duplicate key")));
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
     let error = saved(&mut events).await.unwrap_err();
     assert!(matches!(error.undo, Undo::ToSavepoint), "{error:?}");
     assert_eq!(
@@ -218,7 +230,7 @@ async fn save_rolls_back_when_rows_affected_is_not_one() {
             .unwrap()
             .extend([FakeWrite::Rows(Some(1)), FakeWrite::Rows(rows)]);
 
-        session.handle().save(SAVE, edits(3));
+        session.handle().save(SAVE, edit_job(3));
 
         let error = saved(&mut events).await.unwrap_err();
         assert!(
@@ -247,7 +259,7 @@ async fn save_rolls_back_on_server_error() {
             "duplicate key value violates unique constraint",
         )));
 
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(
@@ -268,7 +280,7 @@ async fn save_rolls_back_on_server_error() {
 async fn save_in_manual_commit_leaves_transaction_open() {
     let (session, mut events, state) = connected_manual().await;
 
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
 
     assert!(matches!(
         saved(&mut events).await,
@@ -284,7 +296,7 @@ async fn save_in_open_transaction_uses_savepoint() {
     let (session, mut events, state) = connected().await;
     begin(&session, &mut events).await;
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
     assert!(matches!(
         saved(&mut events).await,
         Ok(SaveOutcome::InTransaction)
@@ -304,7 +316,7 @@ async fn save_in_open_transaction_uses_savepoint() {
         .lock()
         .unwrap()
         .push_back(FakeWrite::Fail(fake_server_error("23505", "duplicate key")));
-    session.handle().save(SAVE, edits(2));
+    session.handle().save(SAVE, edit_job(2));
     let error = saved(&mut events).await.unwrap_err();
     assert!(matches!(
         error.failure,
@@ -338,7 +350,7 @@ async fn save_refused_in_failed_transaction() {
     assert_eq!(session.transaction(), TransactionStatus::Failed);
     let before = executed(&state).len();
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(matches!(error.failure, SaveFailure::TransactionFailed));
@@ -361,7 +373,7 @@ async fn save_closes_open_result_first() {
         SessionEvent::Chunk { .. }
     ));
 
-    handle.save(SAVE, edits(1));
+    handle.save(SAVE, edit_job(1));
 
     assert!(matches!(
         next_event(&mut events).await,
@@ -386,7 +398,7 @@ async fn cancel_during_save_rolls_back() {
         .lock()
         .unwrap()
         .extend([FakeWrite::Rows(Some(1)), FakeWrite::Wait]);
-    session.handle().save(SAVE, edits(3));
+    session.handle().save(SAVE, edit_job(3));
     wait_for(|| executed(&state).len() == 3).await;
 
     session.handle().cancel(SAVE);
@@ -407,7 +419,7 @@ async fn cancel_after_statements_rolls_back_before_commit() {
         .lock()
         .unwrap()
         .push_back(FakeWrite::Held(Some(1)));
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
     wait_for(|| executed(&state).len() == 2).await;
 
     // 취소는 서버에 닿지만 문장은 끝까지 실행된다(늦은 취소).
@@ -428,7 +440,7 @@ async fn failed_save_skips_rollback_when_transaction_is_gone() {
     let (session, mut events, state) = connected().await;
     state.fail_commit.store(true, Ordering::SeqCst);
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(
@@ -456,7 +468,7 @@ async fn failed_rollback_to_savepoint_reports_whole_rollback() {
         )));
     state.fail_savepoint_rollback.store(true, Ordering::SeqCst);
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(matches!(
@@ -486,7 +498,7 @@ async fn cancel_queued_save_while_draining() {
     next_event(&mut events).await;
     next_event(&mut events).await;
     handle.close(RUN);
-    handle.save(SAVE, edits(1));
+    handle.save(SAVE, edit_job(1));
     assert!(matches!(
         next_event(&mut events).await,
         SessionEvent::Closed { run: RUN }
@@ -521,6 +533,7 @@ fn save_error_tells_connection_loss() {
             ),
             true,
         ),
+        (error(SaveFailure::Check(lost()), Undo::RolledBack), true),
         (error(SaveFailure::Commit(lost()), Undo::RolledBack), true),
         (
             error(
@@ -547,6 +560,10 @@ fn save_error_tells_connection_loss() {
             false,
         ),
         (error(SaveFailure::Cancelled, Undo::RolledBack), false),
+        (
+            error(SaveFailure::Conflict(Arc::from([])), Undo::RolledBack),
+            false,
+        ),
     ];
     for (error, lost) in cases {
         assert_eq!(error.connection_lost(), lost, "{error:?}");
@@ -561,7 +578,7 @@ async fn failed_savepoint_open_reports_failed_transaction() {
     begin(&session, &mut events).await;
     state.fail_savepoint_open.store(true, Ordering::SeqCst);
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(matches!(error.failure, SaveFailure::Wrap(_)), "{error:?}");
@@ -601,7 +618,7 @@ async fn save_collects_returned_rows() {
         FakeWrite::Returned(vec![row(&[8, 2])]),
     ]);
 
-    session.handle().save(SAVE, insert_steps());
+    session.handle().save(SAVE, unchecked(insert_steps()));
 
     let saved = saved_rows(&mut events).await.unwrap();
     assert_eq!(saved.outcome, SaveOutcome::Committed);
@@ -627,7 +644,7 @@ async fn returning_must_give_one_row() {
             .unwrap()
             .extend([FakeWrite::Rows(Some(1)), FakeWrite::Returned(rows)]);
 
-        session.handle().save(SAVE, insert_steps());
+        session.handle().save(SAVE, unchecked(insert_steps()));
 
         let error = saved(&mut events).await.unwrap_err();
         assert!(
@@ -653,7 +670,7 @@ async fn cancel_while_reading_returned_rows() {
         FakeWrite::Rows(Some(1)),
         FakeWrite::ReturnedThenWait(vec![row(&[7, 1])]),
     ]);
-    session.handle().save(SAVE, insert_steps());
+    session.handle().save(SAVE, unchecked(insert_steps()));
     wait_for(|| executed(&state).len() == 3).await;
 
     session.handle().cancel(SAVE);
@@ -679,7 +696,7 @@ async fn reread_without_one_row_is_not_failure() {
         FakeWrite::Returned(vec![]),
     ]);
 
-    session.handle().save(SAVE, insert_steps());
+    session.handle().save(SAVE, unchecked(insert_steps()));
 
     let saved = saved_rows(&mut events).await.unwrap();
     assert_eq!(saved.outcome, SaveOutcome::Committed);
@@ -698,7 +715,7 @@ async fn reread_error_rolls_back() {
         FakeWrite::Fail(fake_server_error("42501", "permission denied")),
     ]);
 
-    session.handle().save(SAVE, insert_steps());
+    session.handle().save(SAVE, unchecked(insert_steps()));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(
@@ -718,7 +735,7 @@ async fn one_row_statement_with_rows_fails() {
         .unwrap()
         .push_back(FakeWrite::Returned(vec![row(&[1])]));
 
-    session.handle().save(SAVE, edits(1));
+    session.handle().save(SAVE, edit_job(1));
 
     let error = saved(&mut events).await.unwrap_err();
     assert!(
@@ -730,5 +747,168 @@ async fn one_row_statement_with_rows_fails() {
             }
         ),
         "{error:?}"
+    );
+}
+
+/// `id`의 지금 `memo`를 읽는 문장.
+fn check_sql(id: usize) -> String {
+    format!("SELECT memo FROM public.fake_items WHERE id = {id} FOR NO KEY UPDATE")
+}
+
+/// `edit_sqls(count)`를 저장하면서, 그 행들의 `memo`가 받은 값 그대로인지 먼저 견준다(#121).
+fn checked_job(count: usize) -> SaveJob {
+    let mut rows = ResultRows::new(fake_columns());
+    rows.push_chunk(fake_chunk(0, count)).unwrap();
+    SaveJob {
+        checks: (0..count)
+            .map(|row| RowCheck {
+                row,
+                columns: vec![MEMO],
+                sql: check_sql(row + 1),
+            })
+            .collect(),
+        rows,
+        statements: edit_sqls(count).into_iter().map(SaveSql::one_row).collect(),
+    }
+}
+
+/// `memo`의 결과 열.
+const MEMO: usize = 15;
+
+/// 다른 세션이 `id`의 `memo`를 바꿨다.
+fn change_memo(state: &FakeState, id: i64, value: &str) {
+    state
+        .changed_items
+        .lock()
+        .unwrap()
+        .insert((id, "memo".into()), Value::Text(value.into()));
+}
+
+/// 받은 값 그대로면 트랜잭션 안에서 모두 읽은 뒤 쓴다.
+#[tokio::test]
+async fn save_reads_every_row_before_writing() {
+    let (session, mut events, state) = connected().await;
+
+    session.handle().save(SAVE, checked_job(2));
+
+    assert!(matches!(
+        saved(&mut events).await,
+        Ok(SaveOutcome::Committed)
+    ));
+    let (first, second) = (check_sql(1), check_sql(2));
+    assert_eq!(
+        executed(&state),
+        with_edits(&["BEGIN", &first, &second], 2, &["COMMIT"])
+    );
+}
+
+/// 다른 곳에서 바뀐 행이 있으면 쓰는 문장을 하나도 보내지 않고 되돌린다. 다른 행을 모두 알린다.
+#[tokio::test]
+async fn save_with_changed_rows_writes_nothing() {
+    let (session, mut events, state) = connected().await;
+    change_memo(&state, 1, "남이 고침");
+    state.gone_items.lock().unwrap().insert(3);
+
+    session.handle().save(SAVE, checked_job(3));
+
+    let error = saved(&mut events).await.unwrap_err();
+    let SaveFailure::Conflict(conflicts) = &error.failure else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        conflicts[..],
+        [
+            RowConflict {
+                row: 0,
+                found: FoundRow::Changed(vec![(MEMO, Value::Text("남이 고침".into()))]),
+            },
+            RowConflict {
+                row: 2,
+                found: FoundRow::Missing,
+            },
+        ]
+    );
+    assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
+    let checks: Vec<String> = (1..=3).map(check_sql).collect();
+    let mut expected = vec!["BEGIN".to_owned()];
+    expected.extend(checks);
+    expected.push("ROLLBACK".into());
+    assert_eq!(executed(&state), expected);
+    assert_eq!(session.transaction(), TransactionStatus::Idle);
+}
+
+/// 열린 트랜잭션에서 저장하다 바뀐 행을 만나면 저장점까지만 되돌린다. 앞서 한 일은 남는다.
+#[tokio::test]
+async fn changed_row_in_open_transaction_keeps_earlier_work() {
+    let (session, mut events, state) = connected().await;
+    begin(&session, &mut events).await;
+    change_memo(&state, 1, "남이 고침");
+
+    session.handle().save(SAVE, checked_job(1));
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(
+        matches!(error.failure, SaveFailure::Conflict(_)),
+        "{error:?}"
+    );
+    assert!(matches!(error.undo, Undo::ToSavepoint), "{error:?}");
+    assert_eq!(
+        executed_after(&state, 1)[..3],
+        [
+            "SAVEPOINT dadb_edit".to_owned(),
+            check_sql(1),
+            "ROLLBACK TO SAVEPOINT dadb_edit".to_owned(),
+        ]
+    );
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
+}
+
+/// 다른 세션의 잠금을 기다리며 읽는 동안 취소하면 되돌린다.
+#[tokio::test]
+async fn cancel_while_reading_current_values_rolls_back() {
+    let (session, mut events, state) = connected().await;
+    state
+        .check_results
+        .lock()
+        .unwrap()
+        .push_back(FakeWrite::Wait);
+    session.handle().save(SAVE, checked_job(2));
+    wait_for(|| executed(&state).len() == 2).await;
+
+    session.handle().cancel(SAVE);
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.failure, SaveFailure::Cancelled), "{error:?}");
+    assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
+    assert_eq!(
+        executed(&state),
+        ["BEGIN".to_owned(), check_sql(1), "ROLLBACK".to_owned()]
+    );
+}
+
+/// 지금 값을 읽지 못하면(볼 권한이 없음) 견주지 못한 채 쓰지 않는다.
+#[tokio::test]
+async fn unreadable_current_values_stop_the_save() {
+    let (session, mut events, state) = connected().await;
+    state
+        .check_results
+        .lock()
+        .unwrap()
+        .push_back(FakeWrite::Fail(fake_server_error(
+            "42501",
+            "permission denied",
+        )));
+
+    session.handle().save(SAVE, checked_job(1));
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(
+        matches!(error.failure, SaveFailure::Check(QueryError::Server(_))),
+        "{error:?}"
+    );
+    assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
+    assert_eq!(
+        executed(&state),
+        ["BEGIN".to_owned(), check_sql(1), "ROLLBACK".to_owned()]
     );
 }
