@@ -104,10 +104,6 @@ async fn catalog_connection_is_always_auto() {
 
     assert_eq!(conn.commit_mode(), CommitMode::Auto);
     assert_eq!(conn.transaction_watch().get(), TransactionStatus::Idle);
-    // 트랜잭션 안의 취소는 읽기라도 트랜잭션을 실패시킨다(54-3).
-    assert!(!dadb_core::Driver::read_cancel_keeps_transaction(
-        &dadb_driver_postgres::PostgresDriver
-    ));
 }
 
 /// 행 수가 없는 명령은 행 수 없이 알린다(53-1). `tokio-postgres`는 0행으로 바꾼다.

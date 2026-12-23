@@ -231,10 +231,10 @@ async fn status_follows_the_server(conn: &mut dyn Connection) {
     assert_eq!(rows(conn, "SELECT a FROM dbo.tx").await, [[int(1)]]);
 }
 
-/// 트랜잭션 안에서 취소하면 그 문장만 멈추고 앞의 쓰기가 남는다(`read_cancel_keeps_transaction`). `XACT_ABORT`를 켠
+/// 트랜잭션 안에서 취소하면 그 문장만 멈추고 앞의 쓰기가 남는다(`Driver::cancel_keeps_transaction`). `XACT_ABORT`를 켠
 /// 세션이면 서버가 트랜잭션을 롤백하고, 그 상태를 따른다.
 async fn cancel_keeps_transaction(conn: &mut dyn Connection) {
-    assert!(SqlServerDriver.read_cancel_keeps_transaction());
+    assert!(SqlServerDriver.cancel_keeps_transaction("SELECT 1"));
     let watch = conn.transaction_watch();
     command(conn, "BEGIN TRAN; INSERT dbo.tx VALUES (10)").await;
 

@@ -34,11 +34,11 @@
 
 **내주는 것**: `dadb_core::is_undoable_read(sql: &str) -> bool`, `Driver::cancel_keeps_transaction(&self, sql: &str) -> bool`
 
-- [ ] **1. 판별**: 읽기 문장이고, 행을 잠그지 않고, 여는 괄호 앞의 이름이 모두 아는 내장 함수·타입·키워드면 참. `pg_catalog.`만 스키마로 받는다. `SET_CONFIG`, `PG_CANCEL_BACKEND`, `PG_TERMINATE_BACKEND`는 뺀다
-- [ ] **2. 단위 테스트**: 참인 문장과 거짓인 문장의 표. 창 함수, `FILTER`, `GROUPING SETS`, `TABLESAMPLE`, 별칭의 열 목록, `COPY`를 넣는다
-- [ ] **3. 드라이버 능력**: `read_cancel_keeps_transaction()`을 `cancel_keeps_transaction(sql)`로 바꾼다. 이 단계에서 PostgreSQL은 거짓을 돌려준다(저장점이 아직 없다)
-- [ ] **4. 앱**: `Session`과 `CloseRule`이 드라이버를 들고 문장마다 묻는다. 규칙(`run_guard`)은 바꾸지 않는다
-- [ ] **5. 확인과 커밋**: core·앱의 시험, 다른 드라이버의 시험, clippy → `Task #122: 1단계 - 문장마다 묻기`
+- [x] **1. 판별**: 읽기 문장이고, 행을 잠그지 않고, 여는 괄호 앞의 이름이 모두 아는 내장 함수·타입·키워드면 참. `pg_catalog.`만 스키마로 받는다. `SET_CONFIG`, `PG_CANCEL_BACKEND`, `PG_TERMINATE_BACKEND`는 뺀다
+- [x] **2. 단위 테스트**: 참인 문장과 거짓인 문장의 표. 창 함수, `FILTER`, `GROUPING SETS`, `TABLESAMPLE`, 별칭의 열 목록, `COPY`를 넣는다
+- [x] **3. 드라이버 능력**: `read_cancel_keeps_transaction()`을 `cancel_keeps_transaction(sql)`로 바꾼다. 이 단계에서 PostgreSQL은 거짓을 돌려준다(저장점이 아직 없다)
+- [x] **4. 앱**: `Session`과 `CloseRule`이 드라이버를 들고 문장마다 묻는다. 규칙(`run_guard`)은 바꾸지 않는다
+- [x] **5. 확인과 커밋**: core·앱의 시험, 다른 드라이버의 시험, clippy → `Task #122: 1단계 - 문장마다 묻기`
 
 ## 2단계: 드라이버의 저장점
 

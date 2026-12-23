@@ -72,7 +72,7 @@ impl Driver for SqlServerDriver {
     }
 
     /// Attention은 그 문장만 멈추고 트랜잭션과 앞의 변경을 남긴다(`XACT_ABORT`가 꺼져 있을 때).
-    fn read_cancel_keeps_transaction(&self) -> bool {
+    fn cancel_keeps_transaction(&self, _sql: &str) -> bool {
         true
     }
 

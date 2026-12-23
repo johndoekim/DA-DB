@@ -72,7 +72,7 @@ impl Driver for PostgresDriver {
     }
 
     /// 트랜잭션 안의 취소는 읽기라도 트랜잭션 전체를 실패시킨다(`57014` 뒤 `E` 상태).
-    fn read_cancel_keeps_transaction(&self) -> bool {
+    fn cancel_keeps_transaction(&self, _sql: &str) -> bool {
         false
     }
 

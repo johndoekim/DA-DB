@@ -128,19 +128,20 @@ pub enum CloseHow {
 
 /// 열린 결과를 닫는 방법(#63, 수행계획서 4절). 오래 열린 결과, 다시 실행과 같은 연결의 다른 탭 실행, 내보내기 실패,
 /// 커밋 앞에서 세션이 이 규칙으로 닫는다. 사용자가 누른 취소와 연결을 버리는 일은 늘 취소한다(잃는 작업 확인을
-/// 거친다). `transaction`은 그 결과를 받는 동안의 상태 칸 값(문장 앞의 상태)이고, `read_cancel_keeps_transaction`은
-/// 드라이버 능력([`dadb_core::Driver::read_cancel_keeps_transaction`])이다.
+/// 거친다). `transaction`은 그 결과를 받는 동안의 상태 칸 값(문장 앞의 상태)이고, `cancel_keeps_transaction`은
+/// 그 문장에 대한 드라이버 능력([`dadb_core::Driver::cancel_keeps_transaction`])이다.
 ///
 /// - 쓰기 결과(`DELETE … RETURNING`, `CALL`)는 취소하지 않는다. 문장이 끝나야 커밋되고, 취소하면 되돌리는 서버(SQLite,
 ///   MariaDB)가 있으며, 사용자는 첫 묶음을 보고 실행됐다고 알고 있다(22-1).
-/// - 읽기는 트랜잭션 밖이면 취소한다. 트랜잭션 안이면 드라이버가 읽기 취소에도 트랜잭션이 남는다고 할 때만 취소한다
+/// - 읽기는 트랜잭션 밖이면 취소한다. 트랜잭션 안이면 드라이버가 그 문장을 취소해도 트랜잭션이 남는다고 할 때만 취소한다
 ///   (54-3). PostgreSQL 서버는 트랜잭션 안의 취소가 트랜잭션을 실패 상태로 만들어 커밋하지 않은 변경을 잃는다(54-1).
+///   드라이버가 저장점으로 되돌릴 수 있는 읽기만 남는다(#122).
 pub fn close_rule(
     dialect: SqlDialect,
     access: AccessMode,
     sql: &str,
     transaction: TransactionStatus,
-    read_cancel_keeps_transaction: bool,
+    cancel_keeps_transaction: bool,
 ) -> CloseHow {
     if is_write(dialect, access, sql) {
         return CloseHow::Drain;
@@ -148,7 +149,7 @@ pub fn close_rule(
     match transaction {
         TransactionStatus::Idle => CloseHow::Cancel,
         TransactionStatus::InTransaction | TransactionStatus::Failed
-            if read_cancel_keeps_transaction =>
+            if cancel_keeps_transaction =>
         {
             CloseHow::Cancel
         }
@@ -157,19 +158,19 @@ pub fn close_rule(
 }
 
 /// 실행 중인 문장을 취소하면 트랜잭션을 잃는지(#63 최종 검토). 잃으면 그 트랜잭션 상태다. 다시 실행과 탭 닫기·옮기기는
-/// 실행 중인 문장을 취소한다. 드라이버가 트랜잭션 안의 읽기 취소에도 트랜잭션이 남는다고 하지 않으면(PostgreSQL) 읽기를
-/// 취소해도 트랜잭션이 실패해 커밋하지 않은 변경을 잃으므로 묻는다. 쓰기는 실행 중인 쓰기 확인이 따로 묻지만, 같은
+/// 실행 중인 문장을 취소한다. 드라이버가 그 문장을 취소해도 트랜잭션이 남는다고 하지 않으면(PostgreSQL의 쓰기와 모르는
+/// 함수를 부르는 읽기) 트랜잭션이 실패해 커밋하지 않은 변경을 잃으므로 묻는다. 쓰기는 실행 중인 쓰기 확인이 따로 묻지만, 같은
 /// 드라이버에서는 트랜잭션도 잃으므로 함께 적는다. 읽기 전용 연결은 잃을 쓰기가 없다.
 pub fn cancel_loses_transaction(
     access: AccessMode,
     running: Option<&str>,
     transaction: TransactionStatus,
-    read_cancel_keeps_transaction: bool,
+    cancel_keeps_transaction: bool,
 ) -> Option<TransactionStatus> {
     (running.is_some()
         && access == AccessMode::ReadWrite
         && transaction != TransactionStatus::Idle
-        && !read_cancel_keeps_transaction)
+        && !cancel_keeps_transaction)
         .then_some(transaction)
 }
 

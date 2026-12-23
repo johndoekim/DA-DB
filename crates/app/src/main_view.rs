@@ -1096,12 +1096,13 @@ impl MainView {
         let (check, losing_transaction) = {
             let statements = statements_to_check(&source, &ranges);
             let busy = self.busy_sql(key, cx);
-            // 다시 실행은 실행 중인 문장을 취소한다. PostgreSQL 트랜잭션 안이면 트랜잭션도 잃는다(#63 최종 검토).
+            // 다시 실행은 실행 중인 문장을 취소한다. 되돌리지 못하는 문장이면 트랜잭션도 잃는다(#63 최종 검토,
+            // #122).
             let losing = cancel_loses_transaction(
                 access,
                 busy,
                 session.transaction(),
-                session.read_cancel_keeps_transaction(),
+                busy.is_some_and(|sql| session.cancel_keeps_transaction(sql)),
             );
             (check_run(&statements, dialect, access, busy), losing)
         };
@@ -1874,7 +1875,7 @@ impl MainView {
             session.access(),
             busy,
             session.transaction(),
-            session.read_cancel_keeps_transaction(),
+            busy.is_some_and(|sql| session.cancel_keeps_transaction(sql)),
         );
         losing_work(
             session.dialect(),

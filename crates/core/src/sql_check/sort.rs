@@ -79,7 +79,7 @@ impl Statement<'_> {
 
     /// 행을 잠그는 절(`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, MySQL `LOCK IN SHARE MODE`)이
     /// 어디든 있는지.
-    fn locks_rows(&self) -> bool {
+    pub(super) fn locks_rows(&self) -> bool {
         (0..self.tokens.len()).any(|index| {
             (self.is(index, "FOR") && self.is_any(index + 1, &["UPDATE", "SHARE", "NO", "KEY"]))
                 || (self.is(index, "LOCK")
