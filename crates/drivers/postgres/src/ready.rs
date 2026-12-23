@@ -243,6 +243,8 @@ pub(crate) struct ReadyLog {
     closed: AtomicBool,
     /// 끝까지 읽지 않고 놓은 결과가 있다. 소켓을 보고 적는 것이 아니라 결과 스트림이 버려질 때 적는다(27-12).
     abandoned: AtomicBool,
+    /// 실행 앞에 끼운 준비가 알린 결과 열이 처음 준비할 때와 다르다(`unnamed.rs`, #117).
+    columns_changed: AtomicBool,
 }
 
 impl ReadyLog {
@@ -259,7 +261,18 @@ impl ReadyLog {
             last_uncounted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+            columns_changed: AtomicBool::new(false),
         }
+    }
+
+    /// 준비한 뒤 실행하기 전에 결과 열이 바뀌었다.
+    pub(crate) fn record_columns_changed(&self) {
+        self.columns_changed.store(true, Ordering::SeqCst);
+    }
+
+    /// 결과 열이 바뀌었는지 보고 지운다.
+    pub(crate) fn take_columns_changed(&self) -> bool {
+        self.columns_changed.swap(false, Ordering::SeqCst)
     }
 
     /// 결과를 끝까지 읽지 않고 놓았다. 연결 작업이 그 남은 응답을 받아서 버린다.

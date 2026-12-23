@@ -14,7 +14,7 @@ use dadb_core::{
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{Client, Column, RowStream, SimpleQueryMessage};
+use tokio_postgres::{Client, Column, RowStream, SimpleQueryMessage, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{CancelTarget, PgCancelHandle};
@@ -89,6 +89,25 @@ impl PgConnection {
         self.commit == CommitMode::Manual
             && (self.ready.is_blind() || self.ready.watch().get() == TransactionStatus::Idle)
             && begins_implicitly(sql, SqlDialect::Postgres)
+    }
+
+    /// 준비한 문장을 실행한다. 준비한 뒤 결과 열이 바뀌었으면 앞서 정한 해석기로 읽을 수 없으므로 에러다. 실행 앞에
+    /// 끼운 준비(`unnamed.rs`)의 응답은 `query_raw`가 돌아오기 전에 온다.
+    async fn run(&self, statement: &Statement) -> Result<RowStream, QueryError> {
+        self.ready.take_columns_changed();
+        let rows = settled(
+            self.client
+                .query_raw(statement, std::iter::empty::<&(dyn ToSql + Sync)>())
+                .await
+                .map_err(|err| query_error(err, &self.cancel)),
+            &self.ready,
+        )
+        .await?;
+        if self.ready.take_columns_changed() {
+            self.ready.abandon();
+            return Err(unexpected(COLUMNS_CHANGED));
+        }
+        Ok(rows)
     }
 }
 
@@ -175,6 +194,8 @@ impl Connection for PgConnection {
         //   서서 큰 결과(수만 행)에서 멈춘다.
         // - 결과 스트림이 열 정보를 내주지 않아, 행이 없는 결과는 열을 알 수 없다.
         // - money 소수 자리 질의는 열 타입을 실행 전에 알아야 끼울 수 있다.
+        // 준비와 실행이 풀러 뒤의 다른 서버 연결로 가도 되게 소켓 층이 이름을 없애고 실행 앞에 준비를 끼운다
+        // (`unnamed.rs`, #117).
         let statement = settled(
             self.client.prepare(sql).await.map_err(to_query_error),
             &self.ready,
@@ -211,14 +232,7 @@ impl Connection for PgConnection {
             .collect();
         let columns = result_columns(statement.columns(), &decoders);
         self.cancel.refuse_if_requested()?;
-        let rows = settled(
-            self.client
-                .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
-                .await
-                .map_err(to_query_error),
-            &self.ready,
-        )
-        .await?;
+        let rows = self.run(&statement).await?;
 
         if columns.is_empty() {
             let mut rows = pin!(rows);
@@ -330,6 +344,10 @@ fn origin(column: &Column) -> Option<ColumnOrigin> {
         column: column.column_id()?,
     })
 }
+
+/// 준비와 실행 사이(왕복 한 번)에 다른 세션이 표를 바꿨을 때의 에러. 알아챘을 때 문장은 이미 서버로 갔다.
+const COLUMNS_CHANGED: &str = "실행하는 사이에 표의 열이 바뀌어 결과를 읽지 못했습니다. 문장은 이미 실행됐을 수 있으니 \
+     확인한 뒤 다시 실행하세요";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamState {

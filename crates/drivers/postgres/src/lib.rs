@@ -11,6 +11,7 @@ mod decode;
 mod error;
 mod ready;
 mod tls;
+mod unnamed;
 
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use crate::connection::PgConnection;
 use crate::error::{Farewell, connect_failure, read_only_check_error};
 use crate::ready::{Frames, ReadyLog, Watched};
 use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
+use crate::unnamed::Unnamed;
 
 /// 연결 시간 제한. 주소 조회, TCP 연결, 인증까지 연결 전체에 건다.
 ///
@@ -188,7 +190,7 @@ fn base_config(
     pg_config
 }
 
-/// 맺은 소켓을 관찰기로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
+/// 맺은 소켓을 관찰기와 준비 문장을 바꾸는 층(`unnamed.rs`)으로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
 /// 쪽 호출이 에러를 돌려준다. 연결 작업이 서버 에러로 끝나면(쉬는 연결을 서버가 FATAL로 끊음) 그 메시지만
 /// `farewell`에 남긴다.
 async fn handshake<S>(
@@ -203,9 +205,11 @@ async fn handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let stream = Unnamed::new(stream, ssl_request, Arc::clone(log));
     let stream = Watched::new(stream, Frames::new(ssl_request), Arc::clone(log));
     // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
-    let Ok(tls_connect) = MakeTlsConnect::<Watched<S>>::make_tls_connect(tracked, &target.host);
+    let Ok(tls_connect) =
+        MakeTlsConnect::<Watched<Unnamed<S>>>::make_tls_connect(tracked, &target.host);
     let (client, connection) = pg_config.connect_raw(stream, tls_connect).await?;
     let farewell = Arc::clone(farewell);
     tokio::spawn(async move {

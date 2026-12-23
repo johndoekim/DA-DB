@@ -7,19 +7,19 @@
 //!
 //! DDL과 관계 정보 조회(#69)도 트리 연결이 하므로 같이 돈다.
 //!
-//! 에디터 실행은 이름 있는 준비 문장이라 pgbouncer가 준비 문장을 따라가지 않는 설정(`max_prepared_statements = 0`)
-//! 에서는 실패한다. 이 파일은 그 설정에서 트리만 확인한다(#68 최종 보고서의 남은 일).
+//! 에디터 실행은 준비와 실행이 두 왕복이라 다른 서버 연결로 갈 수 있다. pgbouncer가 준비 문장을 따라가지 않는
+//! 설정(`max_prepared_statements = 0`)에서도 되게 소켓 층이 문장의 이름을 없앤다(`unnamed.rs`, #117).
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{POSTGRES_TAG, all_rows, command, connect, observer};
+use common::{CHUNK, CHUNK_ROWS, POSTGRES_TAG, all_rows, command, connect, first_chunk, observer};
 use dadb_core::{
     AccessMode, Connection, ConnectionConfig, ConnectionPurpose, Ddl, DdlTarget, Driver as _,
-    GroupParent, NetworkTarget, ObjectGroup, ObjectScope, Password, QueryError, RelationKind,
-    Route, Target, TlsMode, Value,
+    Execution, GroupParent, NetworkTarget, ObjectGroup, ObjectScope, Password, QueryError,
+    RelationKind, Route, Target, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -265,4 +265,269 @@ async fn tree_editor_and_read_only_work_with_defaults() {
             "{round}번째: {write:?}"
         );
     }
+}
+
+/// pgbouncer가 여는 서버 연결 수(`min_pool_size`).
+const SERVERS: i64 = 3;
+
+/// 준비 문장을 따라가지 않는 pgbouncer와, 그 앞의 에디터 연결 설정. [`SEED`]를 넣어 둔다.
+///
+/// pgbouncer는 앱이 붙은 뒤에 서버 연결을 하나씩 늘린다. 다 늘기를 기다려, 문장이 처음부터 여러 서버 연결로 가게 한다.
+async fn start_untracked() -> (Pooled, ConnectionConfig) {
+    let pooled = start_pooled(Some(0)).await;
+    let direct = observer(&pooled.direct).await;
+    direct
+        .batch_execute(SEED)
+        .await
+        .expect("준비용 객체를 만들어야 한다");
+    let first = observer(&pooled.through).await;
+    let start = Instant::now();
+    loop {
+        first
+            .batch_execute("SELECT 1")
+            .await
+            .expect("pgbouncer를 거쳐 실행되어야 한다");
+        let servers: i64 = direct
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("pg_stat_activity를 읽을 수 있어야 한다")
+            .get(0);
+        if servers >= SERVERS {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{servers}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut editor = pooled.through.clone();
+    editor.purpose = ConnectionPurpose::Editor;
+    (pooled, editor)
+}
+
+fn text(text: &str) -> Value {
+    Value::Text(text.into())
+}
+
+/// 준비 문장을 따라가지 않는 pgbouncer 앞에서 에디터가 하는 일이 모두 된다. 서버 연결이 셋이라 세 바퀴 돌면 문장마다
+/// 준비와 실행이 다른 서버 연결로 간다.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_works_without_prepared_statement_tracking() {
+    let (pooled, config) = start_untracked().await;
+    observer(&pooled.direct)
+        .await
+        .batch_execute(
+            "CREATE TYPE app.mood AS ENUM ('sad', 'happy');
+             CREATE TABLE app.people (id int PRIMARY KEY, mood app.mood, paid money);
+             INSERT INTO app.people VALUES (1, 'happy', 12.34);",
+        )
+        .await
+        .unwrap();
+    let mut editor = connect(&config).await;
+
+    for round in 0..3 {
+        // 처음 보는 타입(enum)은 타입을 조회하는 문장이 더 나간다. 그 문장은 연결 내내 다시 쓴다.
+        let sql = "SELECT id, mood FROM app.people ORDER BY id";
+        assert_eq!(
+            all_rows(&mut *editor, sql).await,
+            [[Value::Int(1), text("happy")]],
+            "{round}번째"
+        );
+        let sql = "SELECT paid::numeric::text, paid FROM app.people";
+        assert_eq!(
+            all_rows(&mut *editor, sql).await[0][0],
+            text("12.34"),
+            "{round}번째"
+        );
+        let sql = format!("INSERT INTO app.t VALUES ({round}, 'x')");
+        assert_eq!(command(&mut *editor, &sql).await, Some(1), "{round}번째");
+        // 셀 편집의 저장처럼 트랜잭션 안에서 읽고 바꾼다.
+        command(&mut *editor, "BEGIN").await;
+        let sql = format!("SELECT code FROM app.t WHERE id = {round} FOR UPDATE");
+        assert_eq!(all_rows(&mut *editor, &sql).await, [[text("x")]]);
+        let sql = format!("UPDATE app.t SET code = 'y' WHERE id = {round}");
+        assert_eq!(command(&mut *editor, &sql).await, Some(1), "{round}번째");
+        command(&mut *editor, "COMMIT").await;
+        let sql = "COPY app.people (id, mood) TO STDOUT";
+        assert_eq!(
+            all_rows(&mut *editor, sql).await,
+            [[text("1"), text("happy")]],
+            "{round}번째"
+        );
+        // 매개변수가 든 문장은 지금처럼 보내기 전에 막는다.
+        let refused = editor.execute("SELECT $1::int").await.map(|_| ());
+        assert!(
+            matches!(refused, Err(QueryError::ParametersUnsupported { count: 1 })),
+            "{round}번째: {refused:?}"
+        );
+        // 서버 에러는 그대로 보이고 연결은 계속 쓴다.
+        let failed = editor
+            .execute("SELECT 1 FROM app.missing")
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(&failed, Err(QueryError::Server(err)) if &*err.sqlstate == "42P01"),
+            "{round}번째: {failed:?}"
+        );
+    }
+    assert_eq!(
+        all_rows(&mut *editor, "SELECT count(*) FROM app.t WHERE code = 'y'").await,
+        [[Value::Int(3)]]
+    );
+}
+
+/// 큰 결과를 묶음으로 끝까지 받고, 도중에 놓아도 다음 문장이 된다.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_reads_chunks_without_prepared_statement_tracking() {
+    let (_pooled, config) = start_untracked().await;
+    let mut editor = connect(&config).await;
+    let sql = "SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g";
+
+    for _ in 0..2 {
+        let Execution::Rows(mut stream) = editor.execute(sql).await.unwrap() else {
+            panic!("열이 있는 결과여야 한다");
+        };
+        let mut next = 1;
+        while let Some(chunk) = stream.next_chunk(CHUNK).await.unwrap() {
+            assert!(chunk.row_count() <= CHUNK_ROWS);
+            for ix in 0..chunk.row_count() {
+                assert_eq!(chunk.row(ix).unwrap()[0], Value::Int(next));
+                next += 1;
+            }
+        }
+        assert_eq!(next, 20_001);
+        drop(stream);
+
+        let first = first_chunk(&mut *editor, sql).await.unwrap().unwrap();
+        assert_eq!(first.row_count(), CHUNK_ROWS);
+        assert_eq!(all_rows(&mut *editor, "SELECT 1").await, [[Value::Int(1)]]);
+    }
+}
+
+/// 실행 중인 문장을 취소하면 1초 안에 서버에서 멈추고, 연결은 계속 쓴다.
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_cancels_without_prepared_statement_tracking() {
+    let (pooled, config) = start_untracked().await;
+    let observer = observer(&pooled.direct).await;
+    let mut editor = connect(&config).await;
+    let cancel = editor.cancel_handle();
+    // 풀러 뒤라 어느 서버 연결이 도는지는 미리 알 수 없다. 잠든 서버 연결의 수로 본다.
+    let sleeping = async || -> i64 {
+        observer
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let until = async |count: i64| {
+        let start = Instant::now();
+        while sleeping().await != count {
+            assert!(start.elapsed() < Duration::from_secs(5), "{count}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        start.elapsed()
+    };
+
+    for round in 0..3 {
+        cancel.reset();
+        let canceller = async {
+            until(1).await;
+            cancel.cancel().await.unwrap();
+            until(0).await
+        };
+        let (result, took) =
+            tokio::join!(first_chunk(&mut *editor, "SELECT pg_sleep(60)"), canceller);
+        assert!(
+            matches!(result, Err(QueryError::Cancelled)),
+            "{round}번째: {result:?}"
+        );
+        assert!(took < Duration::from_secs(1), "{round}번째: {took:?}");
+        cancel.reset();
+        assert_eq!(all_rows(&mut *editor, "SELECT 1").await, [[Value::Int(1)]]);
+    }
+}
+
+/// 같은 풀러를 쓰는 다른 프로그램이 `s0`, `s1`, …을 만들어 두었어도 우리 문장이 실행된다. `tokio-postgres`를 쓰는
+/// 프로그램은 모두 이 이름을 쓴다.
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_of_other_programs_are_not_run() {
+    let (_pooled, config) = start_untracked().await;
+    let other = observer(&config).await;
+    // 문장 묶음 하나는 서버 연결 하나로 간다. 서버 연결마다 만든다. 이미 만든 연결이면 실패한다.
+    let taken = (0..300)
+        .map(|number| format!("PREPARE s{number} AS SELECT 'other' AS other"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut seeded = 0;
+    for _ in 0..12 {
+        if other.batch_execute(&taken).await.is_ok() {
+            seeded += 1;
+        }
+    }
+    assert_eq!(seeded, SERVERS, "서버 연결마다 만들어야 한다");
+
+    let mut editor = connect(&config).await;
+    for round in 0..6 {
+        assert_eq!(
+            all_rows(&mut *editor, "SELECT 'mine' AS mine").await,
+            [[text("mine")]],
+            "{round}번째"
+        );
+    }
+}
+
+/// 준비와 실행 사이에 다른 세션이 표의 열을 바꾸면 값을 잘못 읽지 않고 에러로 끝낸다. 연결은 계속 쓴다.
+///
+/// 처음 보는 enum 열이 있으면 준비한 뒤 타입을 조회한다. 그 조회가 읽는 `pg_range`를 잠가 그사이에 열을 바꾼다.
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_changed_before_running_are_reported() {
+    let (_pg, config) = common::start_postgres().await;
+    let watcher = observer(&config).await;
+    watcher
+        .batch_execute(
+            "CREATE TYPE mood AS ENUM ('sad', 'happy');
+             CREATE TABLE people (mood mood);
+             INSERT INTO people VALUES ('happy');",
+        )
+        .await
+        .unwrap();
+    let mut editor = connect(&config).await;
+    let pid = common::backend_pid(&mut *editor).await;
+    let changer = observer(&config).await;
+    changer
+        .batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_range IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+
+    let change = async {
+        common::wait_until(
+            &watcher,
+            pid,
+            |activity| {
+                activity.and_then(|activity| activity.wait_event.as_deref()) == Some("relation")
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("타입 조회가 잠금을 기다려야 한다");
+        changer
+            .batch_execute("ALTER TABLE people ADD COLUMN age int DEFAULT 7; COMMIT")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(first_chunk(&mut *editor, "SELECT * FROM people"), change);
+
+    let Err(QueryError::Unexpected(err)) = result else {
+        panic!("열이 바뀌었다고 알려야 한다: {result:?}");
+    };
+    assert!(err.to_string().contains("열이 바뀌어"), "{err}");
+    assert_eq!(
+        all_rows(&mut *editor, "SELECT * FROM people").await,
+        [[text("happy"), Value::Int(7)]]
+    );
 }
