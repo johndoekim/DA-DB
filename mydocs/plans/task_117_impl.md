@@ -32,19 +32,19 @@
 
 **파일**: 생성 `crates/drivers/postgres/src/unnamed.rs`. 수정 `ready.rs`(`ReadyLog`)
 
-- [ ] **1. 상태 기계**: I/O가 없는 `Renamer`. `outgoing(&mut self, bytes, out)`이 나가는 메시지를 바꾸고, `incoming(&mut self, bytes, out)`이 끼운 준비의 응답을 뺀다. 요청(`Sync`나 단순 질의까지)을 줄 세워 응답이 어느 요청의 것인지 안다
-- [ ] **2. 스트림**: `Unnamed<S>`(`AsyncRead` + `AsyncWrite` + `TlsStream`). 뺄 것이 없으면 받는 쪽 버퍼에 바로 읽는다
-- [ ] **3. 열이 바뀐 것 알리기**: `ReadyLog::record_columns_changed`, `take_columns_changed`
-- [ ] **4. 단위 테스트**: 바이트를 1~40개씩 나눠 넣는 것, 이어 보낸 요청, 에러와 알림, 닫은 문장, 바꾸지 않는 메시지, TLS로 바뀔 때, 좁은 소켓
+- [x] **1. 상태 기계**: I/O가 없는 `Renamer`. `outgoing(&mut self, bytes, out)`이 나가는 메시지를 바꾸고, `incoming(&mut self, bytes, out)`이 끼운 준비의 응답을 뺀다. 요청(`Sync`나 단순 질의까지)을 줄 세워 응답이 어느 요청의 것인지 안다
+- [x] **2. 스트림**: `Unnamed<S>`(`AsyncRead` + `AsyncWrite` + `TlsStream`). 뺄 것이 없으면 받는 쪽 버퍼에 바로 읽는다
+- [x] **3. 열이 바뀐 것 알리기**: `ReadyLog::record_columns_changed`, `take_columns_changed`
+- [x] **4. 단위 테스트**: 바이트를 1~40개씩 나눠 넣는 것, 이어 보낸 요청, 에러와 알림, 닫은 문장, 바꾸지 않는 메시지, TLS로 바뀔 때, 좁은 소켓
 
 ## 2단계: 드라이버에 넣기
 
 **파일**: 수정 `lib.rs`, `tls.rs`, `connection.rs`. 테스트 `tests/pgbouncer.rs`
 
-- [ ] **1. 끼우기**: 관찰기(`Watched`) 아래에 `Unnamed`를 둔다. 평문 소켓과 복호화된 TLS 스트림 두 곳이다
-- [ ] **2. 열이 바뀌었을 때**: `execute`가 `query_raw` 뒤에 확인하고 `QueryError::Unexpected`로 끝낸다. 남은 응답은 놓은 결과로 적는다(`ReadyLog::abandon`)
-- [ ] **3. 통합 테스트**(`max_prepared_statements = 0`, 서버 연결 셋): 에디터 실행(enum·money 열, 쓰기, 트랜잭션 안의 편집, `COPY`, 매개변수 거절, 서버 에러)을 세 바퀴, 2만 행 묶음 받기, 취소, 남이 만든 `s0`, 준비와 실행 사이의 `ALTER TABLE`
-- [ ] **4. 확인**: 드라이버의 통합 테스트 전체. 층을 빼면 새 테스트가 실패하는지도 본다
+- [x] **1. 끼우기**: 관찰기(`Watched`) 아래에 `Unnamed`를 둔다. 평문 소켓과 복호화된 TLS 스트림 두 곳이다
+- [x] **2. 열이 바뀌었을 때**: `execute`가 `query_raw` 뒤에 확인하고 `QueryError::Unexpected`로 끝낸다. 남은 응답은 놓은 결과로 적는다(`ReadyLog::abandon`)
+- [x] **3. 통합 테스트**(`max_prepared_statements = 0`, 서버 연결 셋): 에디터 실행(enum·money 열, 쓰기, 트랜잭션 안의 편집, `COPY`, 매개변수 거절, 서버 에러)을 세 바퀴, 2만 행 묶음 받기, 취소, 남이 만든 `s0`, 준비와 실행 사이의 `ALTER TABLE`
+- [x] **4. 확인**: 드라이버의 통합 테스트 전체. 층을 빼면 새 테스트가 실패하는지도 본다
 
 단계 1과 2는 한 커밋으로 묶는다. 층만 넣으면 쓰지 않는 코드라 clippy를 통과하지 못한다.
 

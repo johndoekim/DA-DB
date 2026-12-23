@@ -15,6 +15,7 @@ use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::ready::{Frames, ReadyLog, Watched};
+use crate::unnamed::Unnamed;
 
 /// `tokio-postgres`의 모드. 이 크레이트에는 검증 모드가 없어서 검증 여부는 [`connector`]가 가른다.
 pub(crate) fn ssl_mode(mode: &TlsMode) -> SslMode {
@@ -68,7 +69,8 @@ impl HandshakeProgress {
     }
 }
 
-/// 핸드셰이크 진행을 기록하고, 복호화된 스트림을 관찰기([`Watched`])로 감싸는 커넥터. 연결마다 새로 만든다.
+/// 핸드셰이크 진행을 기록하고, 복호화된 스트림을 관찰기([`Watched`])와 준비 문장을 바꾸는 층([`Unnamed`])으로 감싸는
+/// 커넥터. 연결마다 새로 만든다.
 pub(crate) struct TrackedConnect {
     inner: MakeRustlsConnect,
     progress: Arc<HandshakeProgress>,
@@ -97,7 +99,7 @@ impl<S> MakeTlsConnect<S> for TrackedConnect
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Stream = Watched<<MakeRustlsConnect as MakeTlsConnect<S>>::Stream>;
+    type Stream = Watched<Unnamed<<MakeRustlsConnect as MakeTlsConnect<S>>::Stream>>;
     type TlsConnect = TrackedTlsConnect;
     type Error = <MakeRustlsConnect as MakeTlsConnect<S>>::Error;
 
@@ -126,7 +128,7 @@ impl<S> TlsConnect<S> for TrackedTlsConnect
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Stream = Watched<<RustlsConnect as TlsConnect<S>>::Stream>;
+    type Stream = Watched<Unnamed<<RustlsConnect as TlsConnect<S>>::Stream>>;
     type Error = <RustlsConnect as TlsConnect<S>>::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Stream, Self::Error>> + Send>>;
 
@@ -138,6 +140,7 @@ where
             let stream = handshake.await?;
             progress.set(Handshake::Done);
             // 소켓 층은 `SSLRequest`의 답 `S`에서 보기를 멈췄다. 여기서부터 복호화된 메시지를 본다.
+            let stream = Unnamed::new(stream, false, Arc::clone(&log));
             Ok(Watched::new(stream, Frames::new(false), log))
         })
     }
