@@ -38,6 +38,8 @@ impl LiveKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectLabel {
     pub name: String,
+    /// 연결 대상(`사용자@호스트:포트/DB`나 파일 경로). 이름이 같은 연결을 가를 때 붙인다(#124).
+    pub target: String,
     pub tag: ConnectionTag,
 }
 
@@ -45,6 +47,7 @@ impl ConnectLabel {
     pub fn of(profile: &ConnectionProfile) -> Self {
         Self {
             name: profile.name.clone(),
+            target: profile.target(),
             tag: profile.tag,
         }
     }

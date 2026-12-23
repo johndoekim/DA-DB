@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use dadb_config::{ConnectionId, PasswordStorage};
+use dadb_config::{ConnectionId, PasswordStorage, ProfileTarget, SecretChange, SecretChanges};
 use dadb_core::TransactionStatus;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -312,6 +312,66 @@ fn closing_asks_once_for_all_connections(cx: &mut TestAppContext) {
     );
     click(cx, handle, "losing-confirm");
     settle(cx, window_closed);
+}
+
+/// 목록 `index`번째 연결의 이름과 DB를 바꾼다.
+fn rename(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    index: usize,
+    name: &str,
+    database: &str,
+) {
+    let mut profile = profiles(cx, view)[index].clone();
+    name.clone_into(&mut profile.name);
+    if let ProfileTarget::Network(network) = &mut profile.target {
+        database.clone_into(&mut network.database);
+    }
+    let store = cx.update(|cx| view.read(cx).store.clone());
+    store.update(cx, |store, cx| {
+        store.upsert(profile, SecretChanges::password(SecretChange::Keep), cx);
+    });
+    wait_saved(cx, view);
+}
+
+/// 이름이 같은 연결은 선택 상자와 창 닫기 확인에서 대상으로 가른다. 이름이 겹치지 않으면 이름만 보인다(#124).
+#[gpui_kit::test]
+fn same_named_connections_show_their_targets(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some("로컬 PG")
+    );
+    rename(cx, &view, 1, "로컬 PG", "archive");
+    let first = format!("로컬 PG ({})", profiles(cx, &view)[0].target());
+    let second = format!("로컬 PG ({})", profiles(cx, &view)[1].target());
+    assert_ne!(first, second);
+
+    // 열린 연결이 하나여도 목록에 같은 이름이 있으면 어느 것인지 알 수 없다.
+    assert_eq!(
+        button_label(cx, handle, "tab-connection").as_deref(),
+        Some(first.as_str())
+    );
+    run_sql(cx, handle, &view, "begin");
+    press(cx, handle, "ctrl-t");
+    double_click(cx, handle, 1);
+    settle(cx, |cx| {
+        button_label(cx, handle, "tab-connection").as_deref() == Some(second.as_str())
+    });
+    wait_connected(cx, &view);
+    run_sql(cx, handle, &view, "begin");
+
+    assert!(!request_close(cx, handle));
+    wait_shown(cx, handle, "losing-confirm");
+    assert_eq!(
+        shown(cx, handle, ("losing-connection", 0usize)),
+        Some(first)
+    );
+    assert_eq!(
+        shown(cx, handle, ("losing-connection", 1usize)),
+        Some(second)
+    );
 }
 
 /// 에디터 위 줄의 선택 상자로 탭의 연결을 바꾼다. 다른 연결의 탭과 그 연결은 그대로다.

@@ -12,10 +12,11 @@ use tempfile::TempDir;
 use super::confirm_keys::assert_keys_keep_dialog;
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, connected, editor_focused, editor_text, executed, exists, let_settle, open_form, press,
-    press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle, shown,
-    type_sql, wait_shown, window_closed,
+    click, connected, editor_focused, editor_text, executed, exists, fill, let_settle, open_form,
+    press, press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle,
+    shown, type_sql, wait_shown, window_closed,
 };
+use crate::connection_dialog::FormField;
 use crate::main_view::MainView;
 
 /// 사용자 파일을 둘 폴더와 그 안의 `a.sql`(CRLF로 끝나는 `SELECT 1;`).
@@ -276,6 +277,111 @@ fn closing_modified_file_asks_and_cancel_keeps_window(cx: &mut TestAppContext) {
     assert!(!window_closed(cx));
     assert!(!exists(cx, handle, "unsaved-save"));
     assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+}
+
+/// 다른 대화상자가 떠 있으면 닫지 않는 까닭을 알린다. 여러 번 눌러도 알림은 하나이고, 떠 있던 창과 치던 내용은 남는다(#124).
+#[gpui_kit::test]
+fn closing_behind_dialog_tells_why(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    let form = open_form(cx, handle, &view, "conn-new");
+    fill(cx, handle, &form, &[(FormField::Name, "치던 이름")]);
+
+    assert!(!request_close(cx, handle));
+    assert!(!request_close(cx, handle));
+
+    assert_eq!(
+        shown(cx, handle, "close-blocked").as_deref(),
+        Some("열려 있는 창을 먼저 닫아야 앱을 닫을 수 있다")
+    );
+    let notes = cx
+        .update_window(handle, |_, window, _| {
+            window.find_all("close-blocked").len()
+        })
+        .unwrap();
+    assert_eq!(notes, 1);
+    assert!(!exists(cx, handle, "unsaved-save"));
+    assert_eq!(cx.update(|cx| form.read(cx).input(cx).name), "치던 이름");
+
+    // 그 창을 닫으면 저장할지 묻는다.
+    press(cx, handle, "escape");
+    settle(cx, |cx| !exists(cx, handle, "conn-form-save"));
+    assert!(!request_close(cx, handle));
+    assert!(exists(cx, handle, "unsaved-save"));
+}
+
+/// 창을 닫을 때 탭마다 묻는 창은 그 탭을 고른 채 뜬다. 취소하면 그 탭에 머문다(#124).
+#[gpui_kit::test]
+fn closing_shows_the_tab_it_asks_about(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &a);
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+    type_sql(cx, handle, &view, "SELECT 'b2';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("b.sql ●"));
+
+    assert!(!request_close(cx, handle));
+    assert!(exists(cx, handle, "unsaved-discard"));
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+
+    click(cx, handle, "unsaved-discard");
+    settle(cx, |cx| {
+        file_label(cx, handle).as_deref() == Some("b.sql ●")
+            && exists(cx, handle, "unsaved-discard")
+    });
+
+    click(cx, handle, "unsaved-cancel");
+    let_settle(cx);
+    assert!(!window_closed(cx));
+    assert_eq!(file_label(cx, handle).as_deref(), Some("b.sql ●"));
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●", "b.sql ●"]);
+}
+
+/// 다른 탭이 연 파일로는 저장하지 않는다. 한 파일을 두 탭이 가리키면 서로의 글을 덮어쓴다(#124).
+#[gpui_kit::test]
+fn save_as_refuses_file_open_in_another_tab(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_file(cx, handle, &view, &path, "SELECT 1;\n");
+    press(cx, handle, "ctrl-n");
+    type_sql(cx, handle, &view, "SELECT 'mine';");
+    // Windows는 대소문자만 다른 경로도 같은 파일이다.
+    let same = if cfg!(windows) {
+        files.path().join("A.SQL")
+    } else {
+        path.clone()
+    };
+
+    press(cx, handle, "ctrl-s");
+    answer_save(cx, &same);
+    let_settle(cx);
+
+    let error = shown(cx, handle, "editor-file-error").unwrap_or_default();
+    assert!(
+        error.contains("다른 탭에서 연 파일이다. 다른 이름을 고른다"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
+    assert_eq!(tab_labels(cx, &view).len(), 2);
+    assert_eq!(editor_text(cx, &view), "SELECT 'mine';");
+
+    // 다른 이름으로는 저장하고 알림을 지운다. 자기 파일로 다시 저장하는 것은 막지 않는다.
+    let other = files.path().join("other.sql");
+    for _ in 0..2 {
+        press(cx, handle, "ctrl-shift-s");
+        answer_save(cx, &other);
+        settle(cx, |cx| {
+            file_label(cx, handle).as_deref() == Some("other.sql")
+        });
+        assert_eq!(shown(cx, handle, "editor-file-error"), None);
+    }
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "SELECT 'mine';");
 }
 
 #[gpui_kit::test]

@@ -56,6 +56,7 @@ pub const FLUSH_WAIT: Duration = Duration::from_secs(3);
 const DEFAULT_FILE_NAME: &str = "query.sql";
 const NO_WORKER: &str = "파일 작업 스레드를 띄우지 못했다";
 const WORKER_STOPPED: &str = "작업 스레드가 멈췄다";
+const OPEN_ELSEWHERE: &str = "다른 탭에서 연 파일이다. 다른 이름을 고른다";
 const REOPEN_TIMED_OUT: &str = "시간 안에 읽지 못했다";
 
 /// 보존 상태.
@@ -1114,7 +1115,8 @@ impl SqlWorkspace {
     }
 
     /// 저장 창을 띄워 고른 경로에 쓰고 탭을 그 파일로 바꾼다. 줄바꿈과 BOM은 지금 것을 지킨다. 창은 지금 파일의
-    /// 폴더, 없으면 이번 실행에서 마지막으로 쓴 폴더, 그것도 없으면 홈 폴더에서 열린다.
+    /// 폴더, 없으면 이번 실행에서 마지막으로 쓴 폴더, 그것도 없으면 홈 폴더에서 열린다. 다른 탭이 연 파일을 고르면 쓰지
+    /// 않고 알린다(#124). 쓰면 한 파일을 두 탭이 가리켜 서로의 글을 덮어쓴다.
     pub fn save_as(&mut self, key: TabKey, cx: &mut Context<Self>) -> Task<SaveOutcome> {
         let Some(tab) = self.tab(key) else {
             return Task::ready(SaveOutcome::NotSaved);
@@ -1134,12 +1136,25 @@ impl SqlWorkspace {
             };
             // 이미 있는 파일을 바꿀지는 저장 창이 물었다.
             let Ok(write) = this.update(cx, |workspace, cx| {
+                if workspace.open_elsewhere(key, &path) {
+                    workspace.fail(key, save_failed(&path, OPEN_ELSEWHERE), cx);
+                    return Task::ready(SaveOutcome::NotSaved);
+                }
                 workspace.write_file(key, path, None, cx)
             }) else {
                 return SaveOutcome::NotSaved;
             };
             write.await
         })
+    }
+
+    /// `path`를 `key`가 아닌 탭이 열고 있는지.
+    fn open_elsewhere(&self, key: TabKey, path: &Path) -> bool {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.key != key)
+            .filter_map(|tab| tab.file.path.as_deref())
+            .any(|open| same_path(open, path))
     }
 
     /// `key` 탭의 글을 `path`에 파일 스레드에서 쓴다. 다 쓰면 탭을 그 파일로 둔다. `known`이 있으면 쓰기 바로 전에 파일을
