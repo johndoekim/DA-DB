@@ -22,7 +22,7 @@ use crate::main_view::MainView;
 use crate::query_state::{
     CHUNK_ROWS, EDIT_FETCHING_TEXT, EDIT_LAST_RESULT_TEXT, EDIT_READ_ONLY_TEXT,
 };
-use crate::result_panel::{RevertCell, SetCellNull};
+use crate::result_panel::{RevertCell, SetCellEmpty, SetCellNull};
 use crate::test_window::cell_id;
 
 /// `fake_items` 다섯 행 뒤 첫 새 행의 보이는 번호.
@@ -207,6 +207,39 @@ fn null_and_revert_on_new_row(cx: &mut TestAppContext) {
     // 칸을 되돌려도 새 행은 남는다.
     assert_eq!(new_rows(cx, &view), 1);
     assert_eq!(edit_count(cx, &view), 1);
+}
+
+/// 새 행의 글자 열 칸은 메뉴로 빈 글을 준다. 빈 입력란은 기본값 그대로다(#124).
+#[gpui_kit::test]
+fn empty_text_on_new_row(cx: &mut TestAppContext) {
+    const EMPTY: &str = "빈 글로 바꾸기";
+    let (handle, view, _, _fx) = items(cx);
+    add_row(cx, handle, &view);
+    press(cx, handle, "escape");
+
+    click_menu(cx, handle, cell_id(FIRST_NEW, NAME_EN), EMPTY);
+    assert_eq!(new_cell(cx, &view, FIRST_NEW, NAME_EN), Some(given("")));
+
+    // 되돌리면 다시 기본값이다.
+    select_cell(cx, handle, &view, FIRST_NEW, NAME_EN);
+    dispatch(cx, handle, &RevertCell);
+    assert_eq!(
+        new_cell(cx, &view, FIRST_NEW, NAME_EN),
+        Some(default_cell())
+    );
+
+    // 글자 열이 아닌 칸과 받은 행의 칸에는 항목이 없고, 액션이 와도 바꾸지 않는다.
+    let labels = menu_labels(cx, handle, cell_id(FIRST_NEW, ID));
+    assert!(!labels.contains(&EMPTY.to_owned()), "{labels:?}");
+    let labels = menu_labels(cx, handle, cell_id(0, NAME_EN));
+    assert!(!labels.contains(&EMPTY.to_owned()), "{labels:?}");
+    select_cell(cx, handle, &view, FIRST_NEW, ID);
+    dispatch(cx, handle, &SetCellEmpty);
+    assert_eq!(new_cell(cx, &view, FIRST_NEW, ID), Some(default_cell()));
+    let count = edit_count(cx, &view);
+    select_cell(cx, handle, &view, 0, NAME_EN);
+    dispatch(cx, handle, &SetCellEmpty);
+    assert_eq!(edit_count(cx, &view), count);
 }
 
 #[gpui_kit::test]

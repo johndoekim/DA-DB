@@ -2,7 +2,8 @@
 //!
 //! - 저장과 같은 검증(`build_profile`)을 지나야 연결한다. 틀린 칸은 저장할 때처럼 그 칸의 오류로 보인다.
 //! - 비밀값은 저장할 때와 같은 뜻으로 고른다: 친 값, 편집에서 비워 둔 키체인 칸은 저장된 값, 비우기를 골랐으면 빈 값.
-//!   연결할 때 묻는 비밀값은 넣지 않는다(칸이 꺼져 있다).
+//! - 연결할 때 묻는 비밀값은 대화상자 안에 테스트에만 쓰는 칸을 열어 받는다(#124). 칸이 없던 첫 누름은 칸만 열고 연결하지
+//!   않는다. 비밀번호 없이 시도하면 서버에 로그인 실패가 남는다. 친 값은 저장하지 않고 폼과 함께 버린다.
 //! - 처음 보는 SSH 호스트 키는 대화상자 안에서 믿지 않는다. 믿는 곳은 연결할 때의 확인 창 하나다.
 //! - 결과 글은 연결 실패 글 함수만으로 만든다. 비밀값은 글에 넣지 않는다.
 //! - 입력이 바뀌면 결과를 버리고, 진행 중이면 그 작업도 버린다. 대화상자를 닫으면 폼과 함께 버린다.
@@ -14,10 +15,16 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
     TypedSecrets, build_profile, secret_changes,
 };
-use dadb_core::{ConnectError, Driver, Password, SshFailure};
-use gpui_kit::{App, Context, SharedString, Task, Window};
+use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind};
+use gpui_kit::component::input::Enter;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::{
+    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    Styled as _, Task, Window, px,
+};
 
-use super::ConnectionForm;
+use super::{ConnectionForm, input, wide_field};
 use crate::connection_panel::connect_error_text;
 use crate::connection_store::SecretRead;
 use crate::session;
@@ -25,6 +32,10 @@ use crate::tunnel::{TunnelOpener, TunnelRequest};
 
 /// 성공한 테스트의 결과 글.
 pub const TEST_PASSED_TEXT: &str = "연결했다";
+/// 테스트에만 쓰는 비밀값 칸 아래의 안내.
+const ASKED_HELP: &str = "저장하지 않는다. 비워 두면 빈 값으로 테스트한다";
+/// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호")가 들어간다.
+const ASKED_LABEL_WIDTH: Pixels = px(168.);
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
 const NO_DRIVER_TEXT: &str = "이 빌드에 없는 드라이버라 연결해 볼 수 없다";
 
@@ -68,6 +79,9 @@ impl ConnectionForm {
             ssh.typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
+        for (kind, state) in &self.asked {
+            (kind.label(), state.read(cx).value().as_ref()).hash(&mut hasher);
+        }
         TestKey {
             driver: self.driver_id(),
             input: self.input(cx),
@@ -100,7 +114,105 @@ impl ConnectionForm {
         }
     }
 
-    /// 지금 입력으로 연결해 본다. 검증에 걸리면 그 칸의 오류를 보이고 연결하지 않는다.
+    /// 지금 입력에서 연결할 때 묻는 비밀값의 종류.
+    fn asked_kinds(&self, cx: &App) -> Vec<SecretKind> {
+        if self.kind != TargetKind::Network {
+            return Vec::new();
+        }
+        let password =
+            (self.password_storage == PasswordStorage::Ask).then_some(SecretKind::Password);
+        password
+            .into_iter()
+            .chain(self.ssh.read(cx).asked_kind())
+            .collect()
+    }
+
+    /// 더는 묻지 않는 비밀값의 칸을 친 값과 함께 버린다. 폼을 그릴 때마다 본다.
+    pub(super) fn drop_stale_asked(&mut self, cx: &App) {
+        if self.asked.is_empty() {
+            return;
+        }
+        let kinds = self.asked_kinds(cx);
+        self.asked.retain(|(kind, _)| kinds.contains(kind));
+    }
+
+    /// 묻는 비밀값인데 칸이 없는 것이 있으면 칸을 열고 첫 칸에 포커스를 준다. 이미 친 값은 둔다. 열었으면 `true`.
+    fn open_asked(
+        &mut self,
+        kinds: &[SecretKind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut opened = None;
+        for kind in kinds {
+            if self.asked.iter().any(|(shown, _)| shown == kind) {
+                continue;
+            }
+            let state = input("", true, None, window, cx);
+            opened.get_or_insert_with(|| state.clone());
+            self.asked.push((*kind, state));
+        }
+        let Some(first) = opened else {
+            return false;
+        };
+        self.asked
+            .sort_by_key(|(kind, _)| SecretKind::ALL.iter().position(|listed| listed == kind));
+        first.update(cx, |state, cx| state.focus(window, cx));
+        true
+    }
+
+    /// 테스트에만 쓰는 비밀값 칸들. Enter는 테스트를 돌린다(대화상자의 저장이 아니다).
+    pub(super) fn render_asked(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.asked.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let fields = self.asked.iter().map(|(kind, state)| {
+            wide_field(
+                ASKED_LABEL_WIDTH,
+                asked_label(*kind),
+                asked_field_id(*kind),
+                state,
+                false,
+            )
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .on_action(cx.listener(|this, _: &Enter, window, cx| {
+                    if !this.testing(cx) {
+                        this.run_test(window, cx);
+                    }
+                }))
+                .children(fields)
+                .child(
+                    Label::new(ASKED_HELP)
+                        .id("conn-form-test-asked-help")
+                        .text_sm()
+                        .text_color(muted),
+                ),
+        )
+    }
+
+    /// 테스트에만 쓰는 칸을 채운다.
+    #[cfg(test)]
+    pub fn fill_asked(
+        &self,
+        kind: SecretKind,
+        secret: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, state) = self
+            .asked
+            .iter()
+            .find(|(shown, _)| *shown == kind)
+            .expect("묻는 칸이 열려 있다");
+        let value = SharedString::from(secret.to_owned());
+        state.update(cx, |state, cx| state.set_value(value, window, cx));
+    }
+
+    /// 지금 입력으로 연결해 본다. 검증에 걸리면 그 칸의 오류를 보이고 연결하지 않는다. 묻는 비밀값의 칸이 없으면 칸만 연다.
     pub fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.test_key(cx);
         let id = self
@@ -136,6 +248,15 @@ impl ConnectionForm {
                 return;
             }
         };
+        let asked: Vec<SecretKind> = SecretKind::ALL
+            .into_iter()
+            .filter(|kind| profile.secret_storage(*kind) == Some(PasswordStorage::Ask))
+            .collect();
+        if self.open_asked(&asked, window, cx) {
+            self.test = TestState::Idle;
+            cx.notify();
+            return;
+        }
         let secrets = self.test_secrets(&profile, cx);
         let read = (!secrets.stored.is_empty()).then(|| {
             self.tools
@@ -188,7 +309,14 @@ impl ConnectionForm {
         for kind in SecretKind::ALL {
             match (profile.secret_storage(kind), changes.get(kind)) {
                 (None, _) => {}
-                (Some(PasswordStorage::Ask), _) => secrets.asked.push(kind),
+                // 테스트에만 쓰는 칸의 값. 비워 두면 연결할 때처럼 빈 값이다.
+                (Some(PasswordStorage::Ask), _) => {
+                    let asked = self.asked.iter().find(|(shown, _)| *shown == kind);
+                    if let Some((_, state)) = asked {
+                        let typed = Password::new(state.read(cx).value().to_string());
+                        secrets.known.push((kind, typed));
+                    }
+                }
                 (Some(PasswordStorage::Keychain), SecretChange::Set(secret)) => {
                     secrets.known.push((kind, secret.clone()));
                 }
@@ -205,12 +333,28 @@ impl ConnectionForm {
 /// 테스트에 쓸 비밀값. 비밀번호를 담으므로 `Debug`를 두지 않는다.
 #[derive(Default)]
 struct TestSecrets {
-    /// 친 값(새 값, 비우기를 고른 빈 값).
+    /// 친 값(새 값, 비우기를 고른 빈 값, 테스트에만 쓰는 칸의 값).
     known: Vec<(SecretKind, Password)>,
     /// 키체인에서 읽을 종류.
     stored: Vec<SecretKind>,
-    /// 연결할 때 묻는 종류. 넣지 않고 연결한다.
-    asked: Vec<SecretKind>,
+}
+
+/// 테스트에만 쓰는 칸의 이름표. 폼의 꺼진 비밀번호 칸과 이름이 갈려야 한다.
+fn asked_label(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::Password => "테스트에 쓸 비밀번호",
+        SecretKind::SshPassword => "테스트에 쓸 SSH 비밀번호",
+        SecretKind::SshPassphrase => "테스트에 쓸 SSH 키 암호",
+    }
+}
+
+/// 테스트에만 쓰는 칸의 요소 id.
+fn asked_field_id(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::Password => "conn-form-test-password",
+        SecretKind::SshPassword => "conn-form-test-ssh-password",
+        SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase",
+    }
 }
 
 /// 비밀값을 모아 연결 하나를 맺어 보고 결과를 돌려준다.
@@ -221,9 +365,7 @@ async fn connect_once(
     secrets: TestSecrets,
     stored: Vec<(SecretKind, SecretRead)>,
 ) -> TestOutcome {
-    let TestSecrets {
-        mut known, asked, ..
-    } = secrets;
+    let TestSecrets { mut known, .. } = secrets;
     for (kind, read) in stored {
         match read {
             Ok(Some(secret)) => known.push((kind, secret)),
@@ -250,32 +392,23 @@ async fn connect_once(
     });
     match session::try_connect(driver, config, tunnel).await {
         Ok(()) => TestOutcome::Passed,
-        Err(err) => TestOutcome::Failed(failure_text(&err, &asked).into()),
+        Err(err) => TestOutcome::Failed(failure_text(&err).into()),
     }
 }
 
-/// 실패 글. 처음 보는 호스트 키는 믿을 곳(저장한 뒤 연결)을 알린다. 묻는 비밀값을 넣지 않았으면 덧붙인다.
-fn failure_text(err: &ConnectError, asked: &[SecretKind]) -> String {
-    let text = match err {
+/// 실패 글. 처음 보는 호스트 키는 믿을 곳(저장한 뒤 연결)을 알린다.
+fn failure_text(err: &ConnectError) -> String {
+    match err {
         ConnectError::Ssh(SshFailure::UnknownHostKey(key)) => format!(
             "처음 보는 SSH 서버다({}:{}, 지문 {}). 저장한 뒤 연결하면 호스트 키를 확인하고 믿을 수 있다",
             key.host, key.port, key.fingerprint
         ),
         err => connect_error_text(err),
-    };
-    if asked.is_empty() {
-        return text;
     }
-    let labels: Vec<&str> = asked.iter().map(|kind| kind.label()).collect();
-    format!(
-        "{text}. 연결할 때 묻는 {}는 넣지 않고 연결해 봤다",
-        labels.join(", ")
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::SecretKind;
     use dadb_core::{ConnectError, SshFailure};
 
     use super::failure_text;
@@ -286,20 +419,9 @@ mod tests {
         let err = ConnectError::Ssh(SshFailure::UnknownHostKey(Box::new(fake_host_key())));
 
         assert_eq!(
-            failure_text(&err, &[]),
+            failure_text(&err),
             "처음 보는 SSH 서버다(bastion.example.com:2222, 지문 SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34). \
              저장한 뒤 연결하면 호스트 키를 확인하고 믿을 수 있다"
-        );
-    }
-
-    #[test]
-    fn asked_secrets_are_mentioned() {
-        let err = ConnectError::UnsupportedTarget;
-
-        assert_eq!(
-            failure_text(&err, &[SecretKind::Password, SecretKind::SshPassword]),
-            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다. 연결할 때 묻는 비밀번호, SSH \
-             비밀번호는 넣지 않고 연결해 봤다"
         );
     }
 }

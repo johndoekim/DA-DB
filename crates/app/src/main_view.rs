@@ -30,7 +30,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
     WindowAppearance, div, px, relative,
@@ -98,7 +98,7 @@ use crate::sql_workspace::{
 };
 use crate::startup_probe::record_ready;
 use crate::tab_item::tab_item;
-use crate::theme::{danger_text, theme_mode};
+use crate::theme::{danger_text, fix_danger_button, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
@@ -228,6 +228,39 @@ const PROMPT_BLOCKED_TEXT: &str =
 /// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
 const HOST_KEY_BLOCKED_TEXT: &str =
     "다른 창이 떠 있어 처음 보는 SSH 서버를 믿을지 묻지 못했다. 그 창을 닫고 다시 연결한다";
+
+/// 에디터 위 줄 연결 선택 상자의 가장 넓은 폭. 이름이 겹쳐 대상을 붙이면 길어지는데(#124), 넘으면 글의 가운데를 줄인다.
+/// 줄이지 않으면 오른쪽 단추들이 창 밖으로 밀린다.
+const SELECTOR_MAX_WIDTH: Pixels = px(320.);
+/// 창이 좁을 때 연결 선택 상자가 줄어드는 끝. `연결 없음`이 줄지 않는 폭이다.
+const SELECTOR_MIN_WIDTH: Pixels = px(104.);
+/// 연결 선택 메뉴 글의 가장 넓은 폭. 메뉴의 기본 최대 폭(500px)에서 체크 자리와 안쪽 여백을 뺀 것이다.
+const SELECTOR_MENU_TEXT_WIDTH: Pixels = px(440.);
+
+/// 넘치면 가운데를 줄이는 한 줄. 연결은 이름이 앞에, 가르는 데 쓰는 DB나 파일 이름이 끝에 있다.
+fn middle_ellipsis(text: SharedString) -> Div {
+    div()
+        .min_w_0()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(text)
+}
+
+/// 연결 선택 메뉴의 한 줄. 이름이 겹친 연결을 긴 대상으로 가를 때도 끝이 보인다. 화면을 읽는 프로그램에는 전체를 준다.
+fn connection_menu_item(name: impl Into<SharedString>) -> PopupMenuItem {
+    let name = name.into();
+    PopupMenuItem::element({
+        let name = name.clone();
+        move |_, _| middle_ellipsis(name.clone()).max_w(SELECTOR_MENU_TEXT_WIDTH)
+    })
+    .accessibility_label(name)
+}
+
+/// 다른 대화상자가 떠 있어 창을 닫지 않았을 때의 알림(#124).
+const CLOSE_BLOCKED_TEXT: &str = "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있다";
+
+/// 닫기를 여러 번 눌러도 [`CLOSE_BLOCKED_TEXT`] 알림을 하나만 띄우는 이름표.
+struct CloseBlockedNote;
 
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
 fn busy_elsewhere_text(label: &str) -> String {
@@ -736,6 +769,7 @@ impl MainView {
         for (index, config) in configs.into_iter().enumerate() {
             let label = ConnectLabel {
                 name: connection_label(&config),
+                target: connection_label(&config),
                 tag: ConnectionTag::Untagged,
             };
             let (target, expand) = (label.name.clone(), expand.map(str::to_owned));
@@ -1360,8 +1394,16 @@ impl MainView {
             self.discard_all_exports(cx);
             return true;
         }
-        // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않는다(22-5, 50-13).
-        if !window.has_active_dialog(cx) {
+        // 묻는 창이 떠 있으면(앞서 누른 닫기의 확인 등) 창을 더 띄우지 않고 까닭을 알린다(22-5, 50-13, #124). 떠 있는
+        // 창을 대신 닫으면 그 창에 치던 내용을 잃는다.
+        if window.has_active_dialog(cx) {
+            let blocked = note(
+                NotificationType::Warning,
+                "close-blocked",
+                CLOSE_BLOCKED_TEXT.into(),
+            );
+            window.push_notification(blocked.id::<CloseBlockedNote>(), cx);
+        } else {
             self.close_from(CloseStep::UnsavedFile, Vec::new(), window, cx);
         }
         false
@@ -1389,6 +1431,11 @@ impl MainView {
                     return;
                 };
                 let name = workspace.name_of(tab).unwrap_or_default();
+                // 무엇을 저장할지 묻는지 보이게 그 탭을 고른다(#124).
+                if workspace.active_key() != tab {
+                    self.workspace
+                        .update(cx, |workspace, cx| workspace.activate(tab, window, cx));
+                }
                 let view = cx.entity().downgrade();
                 let kept = discards.clone();
                 let on_save: OnConfirm = Rc::new(move |window, cx| {
@@ -1797,8 +1844,8 @@ impl MainView {
         self.lives
             .iter()
             .filter_map(|live| {
-                self.losing_work(live.key, cx)
-                    .map(|work| (live.label.name.clone(), work))
+                let work = self.losing_work(live.key, cx)?;
+                Some((self.told_apart(live.key, &live.label, cx), work))
             })
             .collect()
     }
@@ -3474,14 +3521,34 @@ impl MainView {
         self.sync_tabs(cx);
     }
 
-    /// `key` 연결의 이름. 이번 실행에서 연 적이 없으면 연결 목록에서 찾는다(#123). 지운 연결이거나 목록을 읽지 못했으면
-    /// 없다.
+    /// `key` 연결의 이름([`Self::told_apart`]). 이번 실행에서 연 적이 없으면 연결 목록에서 찾는다(#123). 지운 연결이거나
+    /// 목록을 읽지 못했으면 없다.
     fn connection_name(&self, key: LiveKey, cx: &App) -> Option<String> {
         if let Some(live) = self.live(key) {
-            return Some(live.label.name.clone());
+            return Some(self.told_apart(key, &live.label, cx));
         }
         let profile = self.store.read(cx).profile(key.saved()?)?;
-        Some(profile.name.clone())
+        Some(self.told_apart(key, &ConnectLabel::of(profile), cx))
+    }
+
+    /// `key` 연결을 다른 연결과 가려 부르는 이름. 열린 연결이나 연결 목록에 이름이 같은 연결이 더 있으면 대상을 붙인다
+    /// (#124). 늘 붙이면 선택 상자가 길어진다.
+    fn told_apart(&self, key: LiveKey, label: &ConnectLabel, cx: &App) -> String {
+        let shared = self
+            .lives
+            .iter()
+            .any(|live| live.key != key && live.label.name == label.name)
+            || self
+                .store
+                .read(cx)
+                .profiles()
+                .iter()
+                .any(|profile| key.saved() != Some(profile.id) && profile.name == label.name);
+        if shared {
+            format!("{} ({})", label.name, label.target)
+        } else {
+            label.name.clone()
+        }
     }
 
     /// 에디터 위 줄 연결 선택 상자의 문구와 고를 것: 고른 탭의 연결 이름(없으면 "연결 없음")과, "연결 없음"과
@@ -3504,14 +3571,16 @@ impl MainView {
             .and_then(LiveKey::saved)
             .and_then(|id| self.store.read(cx).profile(id))
             .filter(|profile| self.driver_of(profile).is_some())
-            .map(|profile| ConnectionChoice::Connect(profile.id, profile.name.clone()));
+            .map(|profile| {
+                let name =
+                    self.told_apart(LiveKey::Saved(profile.id), &ConnectLabel::of(profile), cx);
+                ConnectionChoice::Connect(profile.id, name)
+            });
         let choices = std::iter::once(ConnectionChoice::Use(None, NO_CONNECTION_TEXT.to_owned()))
-            .chain(
-                self.lives
-                    .iter()
-                    .filter(|live| live.is_open())
-                    .map(|live| ConnectionChoice::Use(Some(live.key), live.label.name.clone())),
-            )
+            .chain(self.lives.iter().filter(|live| live.is_open()).map(|live| {
+                let name = self.told_apart(live.key, &live.label, cx);
+                ConnectionChoice::Use(Some(live.key), name)
+            }))
             .chain(connect)
             .collect();
         ConnectionChoices {
@@ -3886,17 +3955,19 @@ impl MainView {
         view: WeakEntity<Self>,
     ) -> impl IntoElement {
         let choices = Rc::new(choices);
+        let label = SharedString::from(label);
         Button::new("tab-connection")
-            .label(label)
+            .accessibility_label(label.clone())
+            .tooltip(format!("이 탭이 쓰는 연결: {label}"))
+            .child(middle_ellipsis(label))
             .dropdown_caret(true)
-            .tooltip("이 탭이 쓰는 연결")
             .dropdown_menu(move |menu, _, _| {
                 choices.iter().fold(menu, |menu, choice| {
                     let view = view.clone();
                     menu.item(match choice {
                         ConnectionChoice::Use(key, name) => {
                             let key = *key;
-                            PopupMenuItem::new(name.clone())
+                            connection_menu_item(name.clone())
                                 .checked(key == current)
                                 .on_click(move |_, window, cx| {
                                     view.update(cx, |view, cx| {
@@ -3907,7 +3978,7 @@ impl MainView {
                         }
                         ConnectionChoice::Connect(id, name) => {
                             let id = *id;
-                            PopupMenuItem::new(format!("\"{name}\"에 연결")).on_click(
+                            connection_menu_item(format!("\"{name}\"에 연결")).on_click(
                                 move |_, window, cx| {
                                     view.update(cx, |view, cx| view.connect_saved(id, window, cx))
                                         .ok();
@@ -3935,7 +4006,12 @@ impl MainView {
             transaction,
         } = bar;
         let view = cx.entity().downgrade();
-        let selector = Self::connection_selector(tab, connection, view.clone());
+        // 폭은 바깥 상자에 준다. 메뉴를 여는 단추는 팝오버가 한 겹 더 감싸, 단추에 주면 창이 좁아도 줄지 않는다.
+        let selector = div()
+            .flex_shrink_1()
+            .min_w(SELECTOR_MIN_WIDTH)
+            .max_w(SELECTOR_MAX_WIDTH)
+            .child(Self::connection_selector(tab, connection, view.clone()));
         h_flex()
             .flex_none()
             .px_2()
@@ -4253,11 +4329,12 @@ fn imported_text(count: usize) -> String {
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
-/// 읽어 적용하고 모든 창을 다시 그린다.
+/// 읽어 적용하고 모든 창을 다시 그린다. 위험 단추의 글자색은 모드가 같아도 고친다(처음 띄울 때 이미 그 모드일 수 있다).
 fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     if cx.theme().mode != mode {
         Theme::change(mode, Some(window), cx);
     }
+    fix_danger_button(cx);
 }
 
 #[cfg(test)]
@@ -4304,6 +4381,7 @@ mod tests {
     };
     use crate::session::SessionEvent;
     use crate::test_window::{cell_id, open_window};
+    use crate::theme::fix_danger_button;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
     mod add_row;
@@ -10888,6 +10966,15 @@ mod tests {
         })
     }
 
+    /// 위험 단추의 글자색을 이미 고쳤는지(다시 고쳐도 그대로다).
+    fn danger_button_is_fixed(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| {
+            let shown = cx.theme().button_danger_foreground;
+            fix_danger_button(cx);
+            cx.theme().button_danger_foreground == shown
+        })
+    }
+
     fn follow(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
@@ -10958,14 +11045,17 @@ mod tests {
         let (handle, view, _, _fx) = open_main_view(cx);
         // 테스트 창의 모양은 밝게다.
         assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+        assert!(danger_button_is_fixed(cx));
 
         follow(cx, handle, &view, WindowAppearance::Dark);
         render(cx, handle);
         assert_eq!(theme_modes(cx), (ThemeMode::Dark, ThemeMode::Dark));
+        assert!(danger_button_is_fixed(cx));
 
         follow(cx, handle, &view, WindowAppearance::VibrantLight);
         render(cx, handle);
         assert_eq!(theme_modes(cx), (ThemeMode::Light, ThemeMode::Light));
+        assert!(danger_button_is_fixed(cx));
     }
 
     #[gpui_kit::test]

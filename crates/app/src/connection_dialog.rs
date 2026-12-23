@@ -182,6 +182,8 @@ pub struct ConnectionForm {
     tools: FormTools,
     /// `연결 테스트`의 진행과 결과.
     test: TestState,
+    /// 연결할 때 묻는 비밀값을 `연결 테스트`에만 쓰려고 받는 칸(#124). 누르기 전에는 비어 있다.
+    asked: Vec<(SecretKind, Entity<InputState>)>,
     /// 마지막 `새 파일…`의 결과 줄.
     file_note: Option<FileNote>,
     /// 저장 창을 띄웠거나 파일을 만드는 중인 `새 파일…`. 그동안 버튼을 끈다.
@@ -327,6 +329,7 @@ impl ConnectionForm {
             error: None,
             tools,
             test: TestState::Idle,
+            asked: Vec::new(),
             file_note: None,
             creating: None,
             _tls_events: tls_events,
@@ -1191,6 +1194,7 @@ impl ConnectionForm {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_stale_asked(cx);
         self.drop_stale_test(cx);
         let danger = cx.theme().danger;
         let success = cx.theme().success;
@@ -1221,13 +1225,15 @@ impl Render for ConnectionForm {
                 .id("conn-form-test-result")
                 .text_color(danger),
         });
-        form.children(tested).when_some(self.error, |form, error| {
-            form.child(
-                Label::new(error.text())
-                    .id("conn-form-error")
-                    .text_color(danger),
-            )
-        })
+        form.children(self.render_asked(cx))
+            .children(tested)
+            .when_some(self.error, |form, error| {
+                form.child(
+                    Label::new(error.text())
+                        .id("conn-form-error")
+                        .text_color(danger),
+                )
+            })
     }
 }
 
