@@ -17,7 +17,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
@@ -101,6 +101,33 @@ impl FileStamp {
             modified: meta.modified().ok(),
             len: meta.len(),
         }
+    }
+
+    /// 이 값을 기억한 뒤 파일이 그대로인지. 기억한 시각이 없으면 크기만 견준다.
+    pub fn unchanged(self, now: Self) -> bool {
+        self.len == now.len && (self.modified.is_none() || self.modified == now.modified)
+    }
+
+    /// 작업 공간 파일에 남길 모양: UNIX 시각부터 센 나노초와 크기(#118). 1970년 앞이거나 `i64`를 넘는(2262년 뒤)
+    /// 시각은 남기지 않는다.
+    pub fn to_saved(self) -> (Option<i64>, u64) {
+        let time = self
+            .modified
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|since| i64::try_from(since.as_nanos()).ok());
+        (time, self.len)
+    }
+
+    /// 작업 공간 파일에 남긴 값([`Self::to_saved`])을 되돌린다. 크기가 없으면 남긴 적이 없다. 손으로 고친 음수 시각은
+    /// 없는 것으로 본다.
+    pub fn from_saved(time: Option<i64>, len: Option<u64>) -> Option<Self> {
+        let modified = time
+            .and_then(|time| u64::try_from(time).ok())
+            .and_then(|nanos| SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(nanos)));
+        Some(Self {
+            modified,
+            len: len?,
+        })
     }
 }
 
@@ -392,13 +419,51 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, SystemTime};
 
     use super::{
-        EncodeError, Encoding, FileFormat, LineEnding, OpenError, decode, encode, read_sql_file,
-        write_sql_file,
+        EncodeError, Encoding, FileFormat, FileStamp, LineEnding, OpenError, decode, encode,
+        file_stamp, read_sql_file, write_sql_file,
     };
 
     const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+    /// 작업 공간에 남긴 값은 다음 실행에서 파일의 값과 같다(파일 시스템의 정밀도 그대로).
+    #[test]
+    fn saved_stamp_matches_the_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sql");
+        fs::write(&path, "SELECT 1;").unwrap();
+        let stamp = file_stamp(&path).unwrap();
+
+        let (time, len) = stamp.to_saved();
+
+        assert!(time.is_some());
+        assert_eq!(FileStamp::from_saved(time, Some(len)), Some(stamp));
+        assert_eq!(FileStamp::from_saved(time, None), None);
+    }
+
+    /// 정수로 남길 수 없는 시각(1970년 앞, 2262년 뒤)의 파일은 크기만 견준다.
+    #[test]
+    fn unsavable_time_falls_back_to_length() {
+        let day = Duration::from_hours(24);
+        for modified in [
+            SystemTime::UNIX_EPOCH - day,
+            SystemTime::UNIX_EPOCH + day * 365 * 400,
+        ] {
+            let stamp = FileStamp {
+                modified: Some(modified),
+                len: 9,
+            };
+
+            let (time, len) = stamp.to_saved();
+            let saved = FileStamp::from_saved(time, Some(len)).unwrap();
+
+            assert_eq!(time, None);
+            assert!(saved.unchanged(stamp));
+            assert!(!saved.unchanged(FileStamp { len: 10, ..stamp }));
+        }
+    }
 
     #[test]
     fn bom_is_removed_and_remembered() {

@@ -4,7 +4,8 @@
 //! 파일 스레드에서 지금 값을 읽어 비교한다. 감시 스레드는 두지 않는다(대기 메모리와 스레드를 늘리지 않게).
 //!
 //! - 고친 내용이 없는 탭은 다시 읽어 바꾸고 알린다.
-//! - 고친 내용이 있는 탭은 알리고 `다시 읽기`를 기다린다(누르면 고친 내용을 버리고 읽는다).
+//! - 고친 내용이 있는 탭은 알리고 `다시 읽기`를 기다린다(누르면 고친 내용을 버리고 읽는다). 기억한 값은 바꾸지
+//!   않는다. 알림을 보지 못하고 저장해도 저장이 이 값과 견주어 먼저 묻는다(#118).
 //! - 파일이 없어졌으면 알리고 바뀐 것으로 둔다(닫을 때 묻고, 저장하면 다시 만든다). 기억한 값은 지켜 파일이
 //!   돌아오면 다시 비교한다(Windows는 빠진 USB 드라이브나 끊긴 공유도 없는 경로로 알린다).
 //!
@@ -25,25 +26,35 @@ use crate::sql_tab::{ExternalChange, TabBody, TabFile, TabKey, file_name};
 enum Verdict {
     /// 그대로다.
     Same,
-    /// 다른 프로그램이 바꿨고 탭에 고친 내용이 없다. 다시 읽는다.
-    Reload,
-    /// 다른 프로그램이 바꿨는데 탭에 고친 내용이 있다. 알리고 기다린다.
-    Notify,
+    /// 다른 프로그램이 이 값으로 바꿨고 탭에 고친 내용이 없다. 다시 읽는다.
+    Reload(FileStamp),
+    /// 다른 프로그램이 이 값으로 바꿨는데 탭에 고친 내용이 있다. 알리고 기다린다.
+    Notify(FileStamp),
     /// 파일이 없어졌다.
     Missing,
 }
 
 /// 마지막으로 읽거나 쓴 때의 값 `known`과 지금 값 `now`, 탭에 고친 내용이 있는지(`modified`)로 할 일을 정한다.
-/// 없는 경로(`NotFound`)가 아닌 다른 이유로 보지 못했으면(권한, 시간 초과) 그대로로 본다. 볼 때마다 알림이
+/// 이미 알린 변경(`told`)은 다시 알리지 않는다. 없는 경로(`NotFound`)가 아닌 다른 이유로 보지 못했으면(권한, 시간 초과) 그대로로 본다. 볼 때마다 알림이
 /// 되풀이되지 않게 하려는 것이다.
-fn verdict(known: FileStamp, now: &io::Result<FileStamp>, modified: bool) -> Verdict {
+fn verdict(
+    known: FileStamp,
+    told: ExternalChange,
+    now: &io::Result<FileStamp>,
+    modified: bool,
+) -> Verdict {
     match now {
-        Ok(now) if *now == known => Verdict::Same,
-        Ok(_) if modified => Verdict::Notify,
-        Ok(_) => Verdict::Reload,
+        Ok(now) if known.unchanged(*now) || told == ExternalChange::Waiting(*now) => Verdict::Same,
+        Ok(now) if modified => Verdict::Notify(*now),
+        Ok(now) => Verdict::Reload(*now),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Verdict::Missing,
         Err(_) => Verdict::Same,
     }
+}
+
+/// 고친 내용이 있는 탭의 파일을 다른 프로그램이 바꿨다는 알림.
+pub(super) fn changed_outside(path: &Path) -> String {
+    format!("다른 프로그램이 파일을 바꿨다({})", file_name(path))
 }
 
 /// 탭 하나의 파일을 본 결과. 파일 스레드에서 만든다.
@@ -71,7 +82,7 @@ impl SqlWorkspace {
         if !self.is_settled() {
             return;
         }
-        let targets: Vec<(TabKey, PathBuf, FileStamp, bool)> = self
+        let targets: Vec<(TabKey, PathBuf, FileStamp, ExternalChange, bool)> = self
             .tabs
             .iter()
             .filter(|tab| only.is_none_or(|key| key == tab.key))
@@ -79,7 +90,7 @@ impl SqlWorkspace {
             .filter(|tab| !self.checking.contains(&tab.key))
             .filter_map(|tab| {
                 let (path, stamp) = (tab.file.path.clone()?, tab.file.stamp?);
-                Some((tab.key, path, stamp, tab.file.modified))
+                Some((tab.key, path, stamp, tab.external, tab.file.modified))
             })
             .collect();
         if targets.is_empty() {
@@ -94,9 +105,9 @@ impl SqlWorkspace {
         let job = files.run(move || {
             targets
                 .into_iter()
-                .map(|(key, path, known, modified)| {
+                .map(|(key, path, known, told, modified)| {
                     let now = file_stamp(&path);
-                    let read = (verdict(known, &now, modified) == Verdict::Reload)
+                    let read = matches!(verdict(known, told, &now, modified), Verdict::Reload(_))
                         .then(|| read_sql_file(&path, OPEN_LIMIT_BYTES));
                     Checked {
                         key,
@@ -150,7 +161,7 @@ impl SqlWorkspace {
                 continue;
             }
             let name = file_name(&path);
-            match (verdict(known, &now, tab.file.modified), read) {
+            match (verdict(known, tab.external, &now, tab.file.modified), read) {
                 (Verdict::Same, _) => {}
                 // 이미 알렸다.
                 (Verdict::Missing, _) if tab.external == ExternalChange::Missing => {}
@@ -160,7 +171,7 @@ impl SqlWorkspace {
                     tab.file_error = Some(format!("파일이 없어졌다({name}). 저장하면 다시 만든다"));
                     changed = true;
                 }
-                (Verdict::Reload, Some(Ok(sql))) => {
+                (Verdict::Reload(_), Some(Ok(sql))) => {
                     let reloaded = format!("다른 프로그램이 바꾼 파일을 다시 읽었다({name})");
                     let warning = open_notice(&path, &sql);
                     if self.apply_reload(key, &path, &sql, window, cx) {
@@ -174,18 +185,16 @@ impl SqlWorkspace {
                         changed = true;
                     }
                 }
-                (Verdict::Reload, Some(Err(err))) => {
-                    tab.file.stamp = now.ok();
-                    tab.external = ExternalChange::Waiting;
+                (Verdict::Reload(seen), Some(Err(err))) => {
+                    tab.external = ExternalChange::Waiting(seen);
                     tab.file_error = Some(format!(
                         "다른 프로그램이 바꾼 파일을 다시 읽지 못했다({name}): {err}"
                     ));
                 }
                 // 고친 내용이 생겼다(다시 읽을 때는 없었다). 읽은 글은 버린다.
-                (Verdict::Notify | Verdict::Reload, _) => {
-                    tab.file.stamp = now.ok();
-                    tab.external = ExternalChange::Waiting;
-                    tab.file_error = Some(format!("다른 프로그램이 파일을 바꿨다({name})"));
+                (Verdict::Notify(seen) | Verdict::Reload(seen), _) => {
+                    tab.external = ExternalChange::Waiting(seen);
+                    tab.file_error = Some(changed_outside(&path));
                 }
             }
         }
@@ -195,10 +204,9 @@ impl SqlWorkspace {
         cx.notify();
     }
 
-    /// 고른 탭의 파일을 다시 읽는다(`다시 읽기` 단추). 고친 내용은 버린다.
-    pub fn reload_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.active_tab();
-        let (key, Some(path)) = (tab.key, tab.file.path.clone()) else {
+    /// `key` 탭의 파일을 다시 읽는다(`다시 읽기` 단추). 고친 내용은 버린다. 에디터가 있는 탭이어야 한다.
+    pub fn reload(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.tab(key).and_then(|tab| tab.file.path.clone()) else {
             return;
         };
         let Some(files) = self.files.clone() else {
@@ -263,7 +271,7 @@ impl SqlWorkspace {
         };
         tab.file = TabFile {
             path: Some(path.to_owned()),
-            format: sql.format,
+            format: Some(sql.format),
             modified: false,
             stamp: sql.stamp,
         };
@@ -289,6 +297,7 @@ mod tests {
 
     use super::{Verdict, verdict};
     use crate::sql_file::FileStamp;
+    use crate::sql_tab::ExternalChange;
 
     fn stamp(seconds: u64, len: u64) -> FileStamp {
         FileStamp {
@@ -300,11 +309,11 @@ mod tests {
     #[test]
     fn same_stamp_is_left_alone() {
         assert_eq!(
-            verdict(stamp(1, 10), &Ok(stamp(1, 10)), false),
+            verdict(stamp(1, 10), ExternalChange::None, &Ok(stamp(1, 10)), false),
             Verdict::Same
         );
         assert_eq!(
-            verdict(stamp(1, 10), &Ok(stamp(1, 10)), true),
+            verdict(stamp(1, 10), ExternalChange::None, &Ok(stamp(1, 10)), true),
             Verdict::Same
         );
     }
@@ -313,16 +322,43 @@ mod tests {
     #[test]
     fn changed_stamp_reloads_clean_tab_and_notifies_modified_tab() {
         for now in [stamp(2, 10), stamp(1, 11)] {
-            assert_eq!(verdict(stamp(1, 10), &Ok(now), false), Verdict::Reload);
-            assert_eq!(verdict(stamp(1, 10), &Ok(now), true), Verdict::Notify);
+            assert_eq!(
+                verdict(stamp(1, 10), ExternalChange::None, &Ok(now), false),
+                Verdict::Reload(now)
+            );
+            assert_eq!(
+                verdict(stamp(1, 10), ExternalChange::None, &Ok(now), true),
+                Verdict::Notify(now)
+            );
         }
+    }
+
+    /// 알린 변경은 다시 알리지 않지만, 그 뒤에 또 바뀌면 다시 알린다.
+    #[test]
+    fn told_change_is_reported_once() {
+        let told = ExternalChange::Waiting(stamp(2, 10));
+
+        assert_eq!(
+            verdict(stamp(1, 10), told, &Ok(stamp(2, 10)), true),
+            Verdict::Same
+        );
+        assert_eq!(
+            verdict(stamp(1, 10), told, &Ok(stamp(3, 10)), true),
+            Verdict::Notify(stamp(3, 10))
+        );
     }
 
     #[test]
     fn missing_file_is_reported_and_other_errors_are_ignored() {
         let missing = Err(io::Error::from(io::ErrorKind::NotFound));
-        assert_eq!(verdict(stamp(1, 10), &missing, false), Verdict::Missing);
+        assert_eq!(
+            verdict(stamp(1, 10), ExternalChange::None, &missing, false),
+            Verdict::Missing
+        );
         let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert_eq!(verdict(stamp(1, 10), &denied, true), Verdict::Same);
+        assert_eq!(
+            verdict(stamp(1, 10), ExternalChange::None, &denied, true),
+            Verdict::Same
+        );
     }
 }

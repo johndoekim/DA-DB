@@ -752,3 +752,270 @@ fn save_as_keeps_cp949(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(&copy).unwrap(), expected.as_ref());
     assert_eq!(std::fs::read(&path).unwrap(), bytes.as_ref());
 }
+
+// ---- #118 바깥에서 바뀐 파일 덮어쓰기 막기
+
+/// 다른 프로그램이 쓴 글.
+const THEIRS: &str = "SELECT 'other program';";
+/// 덮어쓸지 묻는 창의 단추들.
+const OVERWRITE_BUTTONS: [&str; 4] = [
+    "overwrite-cancel",
+    "overwrite-reload",
+    "overwrite-save-as",
+    "overwrite-run",
+];
+
+/// `path`를 열어 고친 뒤, 창이 앞에 있는 동안 다른 프로그램이 그 파일을 바꾸고, Ctrl+S로 저장해 묻는 창을 띄운다.
+fn save_over_change(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    path: &Path,
+) {
+    open_and_modify(cx, handle, view, path);
+    std::fs::write(path, THEIRS).unwrap();
+    press(cx, handle, "ctrl-s");
+    settle(cx, |cx| exists(cx, handle, "overwrite-run"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), THEIRS);
+}
+
+/// 저장하기 전에 다른 프로그램이 바꾼 파일은 쓰지 않고 묻는다. 취소하면 두 글이 모두 남고, 다시 저장하면 또 묻는다.
+#[gpui_kit::test]
+fn save_asks_before_overwriting_outside_change(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+    assert!(
+        shown(cx, handle, "overwrite-text").is_some_and(|text| text.contains("a.sql")),
+        "어느 파일인지 보인다"
+    );
+
+    click(cx, handle, "overwrite-cancel");
+    let_settle(cx);
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
+    wait_file_notice(cx, handle, "저장하지 않았다");
+    assert!(exists(cx, handle, "file-reload"));
+
+    press(cx, handle, "ctrl-s");
+    settle(cx, |cx| exists(cx, handle, "overwrite-run"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+}
+
+#[gpui_kit::test]
+fn overwrite_writes_tab_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+
+    click(cx, handle, "overwrite-run");
+
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 'changed';");
+    assert_eq!(shown(cx, handle, "editor-file-error"), None);
+    assert!(!exists(cx, handle, "file-reload"));
+    // 우리가 쓴 뒤에는 묻지 않고 저장한다.
+    type_sql(cx, handle, &view, "SELECT 'again';");
+    press(cx, handle, "ctrl-s");
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 'again';");
+}
+
+#[gpui_kit::test]
+fn overwrite_reload_takes_their_text(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+
+    click(cx, handle, "overwrite-reload");
+
+    settle(cx, |cx| editor_text(cx, &view) == THEIRS);
+    assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+    assert!(editor_focused(cx, handle, &view));
+}
+
+#[gpui_kit::test]
+fn overwrite_save_as_keeps_both(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+
+    click(cx, handle, "overwrite-save-as");
+    assert!(cx.did_prompt_for_new_path());
+    let copy = files.path().join("mine.sql");
+    answer_save(cx, &copy);
+
+    settle(cx, |cx| {
+        file_label(cx, handle).as_deref() == Some("mine.sql")
+    });
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap().trim_end(),
+        "SELECT 'changed';"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+}
+
+/// 바뀌었다고 알린 뒤에 저장해도 묻는다. 알림을 보지 못했을 수 있다.
+#[gpui_kit::test]
+fn save_after_notice_still_asks(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    std::fs::write(&path, THEIRS).unwrap();
+    come_back(cx, handle);
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+
+    press(cx, handle, "ctrl-s");
+
+    settle(cx, |cx| exists(cx, handle, "overwrite-run"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+}
+
+/// 묻는 사이 파일이 또 바뀌면 [덮어쓰기]를 눌러도 쓰지 않고 다시 묻는다.
+#[gpui_kit::test]
+fn overwrite_asks_again_when_file_changes_meanwhile(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+    std::fs::write(&path, "SELECT 'third text here';").unwrap();
+
+    click(cx, handle, "overwrite-run");
+
+    settle(cx, |cx| exists(cx, handle, "overwrite-run"));
+    let_settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "SELECT 'third text here';"
+    );
+    click(cx, handle, "overwrite-run");
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+}
+
+/// 저장을 두 번 눌러도 묻는 창은 하나다.
+#[gpui_kit::test]
+fn two_saves_ask_once(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    std::fs::write(&path, THEIRS).unwrap();
+    let release = hold_files(cx, &view);
+    press(cx, handle, "ctrl-s");
+    press(cx, handle, "ctrl-s");
+    release.send(()).unwrap();
+    settle(cx, |cx| exists(cx, handle, "overwrite-cancel"));
+    let_settle(cx);
+
+    click(cx, handle, "overwrite-cancel");
+    let_settle(cx);
+
+    assert!(!exists(cx, handle, "overwrite-cancel"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+}
+
+/// 없어진 파일은 묻지 않고 다시 만든다.
+#[gpui_kit::test]
+fn save_recreates_missing_file_without_asking(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    std::fs::remove_file(&path).unwrap();
+
+    press(cx, handle, "ctrl-s");
+
+    settle(cx, |cx| file_label(cx, handle).as_deref() == Some("a.sql"));
+    assert!(!exists(cx, handle, "overwrite-run"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 'changed';");
+}
+
+/// 묻는 창은 단추에서 친 Enter로 아무 일도 하지 않는다.
+#[gpui_kit::test]
+fn keys_keep_overwrite_dialog(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    save_over_change(cx, handle, &view, &path);
+
+    assert_keys_keep_dialog(cx, handle, &OVERWRITE_BUTTONS);
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+    assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
+}
+
+/// 탭 닫기의 [저장]도 묻는다. 취소하면 탭이 남고, 덮어쓰면 탭이 닫힌다.
+#[gpui_kit::test]
+fn closing_tab_asks_before_overwriting(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (_files, path) = user_files();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &path);
+    std::fs::write(&path, THEIRS).unwrap();
+
+    press(cx, handle, "ctrl-w");
+    click(cx, handle, "unsaved-save");
+    settle(cx, |cx| exists(cx, handle, "overwrite-cancel"));
+    click(cx, handle, "overwrite-cancel");
+    let_settle(cx);
+    assert_eq!(tab_labels(cx, &view), ["a.sql ●"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
+
+    press(cx, handle, "ctrl-w");
+    click(cx, handle, "unsaved-save");
+    settle(cx, |cx| exists(cx, handle, "overwrite-run"));
+    click(cx, handle, "overwrite-run");
+    settle(cx, |cx| tab_labels(cx, &view) == ["새 SQL 1"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 'changed';");
+}
+
+/// 창 닫기에서 탭 둘이 모두 바깥에서 바뀌었으면 하나씩 묻는다. 도중에 다시 읽으면 창이 남고, 둘 다 덮어쓰면 닫힌다.
+#[gpui_kit::test]
+fn closing_window_asks_for_each_changed_file(cx: &mut TestAppContext) {
+    let fixture = prepare(cx);
+    let (files, a) = user_files();
+    let b = files.path().join("b.sql");
+    std::fs::write(&b, "SELECT 'b';").unwrap();
+    let (handle, view) = open_fixture(cx, &fixture);
+    open_and_modify(cx, handle, &view, &a);
+    open_file(cx, handle, &view, &b, "SELECT 'b';");
+    type_sql(cx, handle, &view, "SELECT 'b changed';");
+    for path in [&a, &b] {
+        std::fs::write(path, THEIRS).unwrap();
+    }
+
+    assert!(!request_close(cx, handle));
+    click(cx, handle, "unsaved-save");
+    settle(cx, |cx| exists(cx, handle, "overwrite-reload"));
+    click(cx, handle, "overwrite-reload");
+    // 다시 읽은 탭을 고르고 닫기를 멈춘다.
+    settle(cx, |cx| editor_text(cx, &view) == THEIRS);
+    assert!(!window_closed(cx));
+    assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql ●"]);
+
+    type_sql(cx, handle, &view, "SELECT 'changed';");
+    std::fs::write(&a, "SELECT 'once more';").unwrap();
+    assert!(!request_close(cx, handle));
+    for expected in ["a.sql", "b.sql"] {
+        settle(cx, |cx| {
+            shown(cx, handle, "unsaved-text").is_some_and(|text| text.contains(expected))
+        });
+        click(cx, handle, "unsaved-save");
+        settle(cx, |cx| {
+            shown(cx, handle, "overwrite-text").is_some_and(|text| text.contains(expected))
+        });
+        assert!(!window_closed(cx));
+        click(cx, handle, "overwrite-run");
+    }
+    settle(cx, window_closed);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "SELECT 'changed';");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "SELECT 'b changed';");
+}

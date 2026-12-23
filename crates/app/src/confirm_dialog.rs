@@ -1,5 +1,5 @@
 //! 확인 창: 위험한 SQL, 연결을 버리면 잃는 작업(실행 중인 쓰기의 취소, 커밋하지 않은 트랜잭션의 롤백, #35,
-//! 저장하지 않은 셀 편집, #71), 저장하지 않은 변경(#50), 셀 편집 저장(#71).
+//! 저장하지 않은 셀 편집, #71), 저장하지 않은 변경(#50), 바깥에서 바뀐 파일의 덮어쓰기(#118), 셀 편집 저장(#71).
 //!
 //! 이 창들은 Enter로 실행하거나 취소하면 안 된다. 한국어 IME가 조합을 확정하며 넘기는 Enter나, 습관처럼 다시 누르는
 //! Ctrl+Enter로 실행되면 확인하는 의미가 없다. GPUI Kit 대화상자는 Enter를 포커스가 있는 단추에, 단추가 없으면
@@ -22,8 +22,8 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    SharedString, Styled as _, Window, div, px,
+    App, AppContext as _, ClickEvent, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 use crate::connection_dialog::OnConfirm;
@@ -435,6 +435,72 @@ pub fn open_unsaved_confirm(
                                 window.close_dialog(cx);
                                 on_save(window, cx);
                             }),
+                    ),
+            ))
+            .on_ok(|_, _, _| false)
+    });
+}
+
+/// 바깥에서 바뀐 파일을 저장할 때 고를 수 있는 일(#118).
+pub struct OverwriteChoices {
+    /// 고친 내용을 버리고 파일을 다시 읽는다.
+    pub reload: OnConfirm,
+    /// 다른 파일에 저장한다.
+    pub save_as: OnConfirm,
+    /// 바뀐 파일을 탭의 글로 덮어쓴다.
+    pub overwrite: OnConfirm,
+}
+
+/// 다른 프로그램이 바꾼 파일을 저장하려 할 때 어떻게 할지 묻는 창을 연다(#118). [취소]와 Esc는 아무것도 하지 않는다.
+pub fn open_overwrite_confirm(
+    window: &mut Window,
+    cx: &mut App,
+    name: &str,
+    choices: OverwriteChoices,
+) {
+    let text = SharedString::from(format!("\"{name}\"에 덮어쓰면 그 변경이 사라진다"));
+    let focus = FocusOnDialog::new();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus.keep(window, cx);
+        let muted = cx.theme().muted_foreground;
+        let choice = |run: &OnConfirm| {
+            let run = Rc::clone(run);
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                window.close_dialog(cx);
+                run(window, cx);
+            }
+        };
+        dialog
+            .title("다른 프로그램이 파일을 바꿨다")
+            .w(px(480.))
+            .child(Label::new(text.clone()).id("overwrite-text"))
+            .child(
+                Label::new("다시 읽으면 이 탭에서 고친 내용을 버린다")
+                    .id("overwrite-reload-text")
+                    .text_color(muted),
+            )
+            .footer(confirm_footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("overwrite-cancel")
+                            .label("취소")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("overwrite-reload")
+                            .label("다시 읽기")
+                            .on_click(choice(&choices.reload)),
+                    )
+                    .child(
+                        Button::new("overwrite-save-as")
+                            .label("다른 이름으로")
+                            .on_click(choice(&choices.save_as)),
+                    )
+                    .child(
+                        Button::new("overwrite-run")
+                            .danger()
+                            .label("덮어쓰기")
+                            .on_click(choice(&choices.overwrite)),
                     ),
             ))
             .on_ok(|_, _, _| false)

@@ -266,6 +266,28 @@ fn kept_file_is_announced_and_not_written(cx: &mut TestAppContext) {
     assert_eq!(menu(cx, &view), [] as [String; 0]);
 }
 
+/// 시작할 때 깨져 있던 파일을 실행 중에 고쳐도, 그 실행의 [저장]은 고친 파일을 기본값에서 나온 설정으로 덮지
+/// 않는다(#118).
+#[gpui_kit::test]
+fn repaired_file_is_not_overwritten_in_same_run(cx: &mut TestAppContext) {
+    let (handle, _view, fx) = open_with_settings(cx, "version = 1\n[completion\n");
+    assert_eq!(
+        cx.update(|cx| AppSettings::get(cx).file),
+        SettingsFile::Kept(SettingsProblem::Invalid)
+    );
+    let path = fx.dir.path().join(SETTINGS_FILE);
+    let repaired = "version = 1\n\n[completion]\nspace_after = false\n";
+    std::fs::write(&path, repaired).unwrap();
+
+    open_dialog(cx, handle);
+    assert!(exists(cx, handle, "settings-file-notice"));
+    click(cx, handle, "settings-auto-popup");
+    save_and_wait(cx, handle);
+
+    assert!(!cx.update(|cx| AppSettings::completion(cx).auto_popup));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+}
+
 /// 창을 연 뒤 더 새 앱이 설정 파일을 쓰면, [저장]은 파일을 두고 창에 그 사실을 알린다. 설정은 이번 실행에 쓴다.
 /// 다시 [저장]하면 닫는다.
 #[gpui_kit::test]
