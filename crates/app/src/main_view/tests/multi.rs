@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use dadb_config::{ConnectionId, PasswordStorage, ProfileTarget, SecretChange, SecretChanges};
 use dadb_core::TransactionStatus;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, px, size};
 
 use super::{
     Fixture, add_marked_connection, answer_prompt, button_label, click, connect_item, connected,
@@ -372,6 +372,43 @@ fn same_named_connections_show_their_targets(cx: &mut TestAppContext) {
         shown(cx, handle, ("losing-connection", 1usize)),
         Some(second)
     );
+}
+
+/// 붙인 대상이 길어도(파일 경로) 선택 상자가 정한 폭 안에서 글을 줄이고, 창이 좁으면 더 줄어든다. 그래서 오른쪽
+/// 단추들이 창 밖으로 밀리지 않는다(#124). 연결을 마쳐 커밋 단추 셋까지 보일 때가 가장 좁다.
+#[gpui_kit::test]
+fn long_target_keeps_buttons_in_window(cx: &mut TestAppContext) {
+    let (handle, view, _, _fx) = connected(cx);
+    save_profile(cx, &view, "원격 PG", PasswordStorage::Keychain, Some("pw"));
+    let long = "analytics_".repeat(30);
+    rename(cx, &view, 1, "로컬 PG", &long);
+    press(cx, handle, "ctrl-t");
+    double_click(cx, handle, 1);
+    settle(cx, |cx| {
+        button_label(cx, handle, "tab-connection").is_some_and(|label| label.contains(&long))
+    });
+    wait_connected(cx, &view);
+
+    for (width, narrowest) in [(1280., 200.), (1000., 100.)] {
+        cx.simulate_window_resize(handle, size(px(width), px(700.)));
+        let (settings, connection, commit) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("settings-open").bounds(),
+                    window.find("tab-connection").bounds(),
+                    window.find("tx-commit").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(settings.right() <= px(width), "{width}: {settings:?}");
+        assert!(connection.right() <= commit.left(), "{width}: {commit:?}");
+        let selector = connection.size.width;
+        assert!(
+            selector > px(narrowest) && selector <= px(320.),
+            "{width}: {connection:?}"
+        );
+    }
 }
 
 /// 에디터 위 줄의 선택 상자로 탭의 연결을 바꾼다. 다른 연결의 탭과 그 연결은 그대로다.

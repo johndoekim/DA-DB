@@ -30,7 +30,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
     WindowAppearance, div, px, relative,
@@ -228,6 +228,33 @@ const PROMPT_BLOCKED_TEXT: &str =
 /// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
 const HOST_KEY_BLOCKED_TEXT: &str =
     "다른 창이 떠 있어 처음 보는 SSH 서버를 믿을지 묻지 못했다. 그 창을 닫고 다시 연결한다";
+
+/// 에디터 위 줄 연결 선택 상자의 가장 넓은 폭. 이름이 겹쳐 대상을 붙이면 길어지는데(#124), 넘으면 글의 가운데를 줄인다.
+/// 줄이지 않으면 오른쪽 단추들이 창 밖으로 밀린다.
+const SELECTOR_MAX_WIDTH: Pixels = px(320.);
+/// 창이 좁을 때 연결 선택 상자가 줄어드는 끝. `연결 없음`이 줄지 않는 폭이다.
+const SELECTOR_MIN_WIDTH: Pixels = px(104.);
+/// 연결 선택 메뉴 글의 가장 넓은 폭. 메뉴의 기본 최대 폭(500px)에서 체크 자리와 안쪽 여백을 뺀 것이다.
+const SELECTOR_MENU_TEXT_WIDTH: Pixels = px(440.);
+
+/// 넘치면 가운데를 줄이는 한 줄. 연결은 이름이 앞에, 가르는 데 쓰는 DB나 파일 이름이 끝에 있다.
+fn middle_ellipsis(text: SharedString) -> Div {
+    div()
+        .min_w_0()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(text)
+}
+
+/// 연결 선택 메뉴의 한 줄. 이름이 겹친 연결을 긴 대상으로 가를 때도 끝이 보인다. 화면을 읽는 프로그램에는 전체를 준다.
+fn connection_menu_item(name: impl Into<SharedString>) -> PopupMenuItem {
+    let name = name.into();
+    PopupMenuItem::element({
+        let name = name.clone();
+        move |_, _| middle_ellipsis(name.clone()).max_w(SELECTOR_MENU_TEXT_WIDTH)
+    })
+    .accessibility_label(name)
+}
 
 /// 다른 대화상자가 떠 있어 창을 닫지 않았을 때의 알림(#124).
 const CLOSE_BLOCKED_TEXT: &str = "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있다";
@@ -3928,17 +3955,19 @@ impl MainView {
         view: WeakEntity<Self>,
     ) -> impl IntoElement {
         let choices = Rc::new(choices);
+        let label = SharedString::from(label);
         Button::new("tab-connection")
-            .label(label)
+            .accessibility_label(label.clone())
+            .tooltip(format!("이 탭이 쓰는 연결: {label}"))
+            .child(middle_ellipsis(label))
             .dropdown_caret(true)
-            .tooltip("이 탭이 쓰는 연결")
             .dropdown_menu(move |menu, _, _| {
                 choices.iter().fold(menu, |menu, choice| {
                     let view = view.clone();
                     menu.item(match choice {
                         ConnectionChoice::Use(key, name) => {
                             let key = *key;
-                            PopupMenuItem::new(name.clone())
+                            connection_menu_item(name.clone())
                                 .checked(key == current)
                                 .on_click(move |_, window, cx| {
                                     view.update(cx, |view, cx| {
@@ -3949,7 +3978,7 @@ impl MainView {
                         }
                         ConnectionChoice::Connect(id, name) => {
                             let id = *id;
-                            PopupMenuItem::new(format!("\"{name}\"에 연결")).on_click(
+                            connection_menu_item(format!("\"{name}\"에 연결")).on_click(
                                 move |_, window, cx| {
                                     view.update(cx, |view, cx| view.connect_saved(id, window, cx))
                                         .ok();
@@ -3977,7 +4006,12 @@ impl MainView {
             transaction,
         } = bar;
         let view = cx.entity().downgrade();
-        let selector = Self::connection_selector(tab, connection, view.clone());
+        // 폭은 바깥 상자에 준다. 메뉴를 여는 단추는 팝오버가 한 겹 더 감싸, 단추에 주면 창이 좁아도 줄지 않는다.
+        let selector = div()
+            .flex_shrink_1()
+            .min_w(SELECTOR_MIN_WIDTH)
+            .max_w(SELECTOR_MAX_WIDTH)
+            .child(Self::connection_selector(tab, connection, view.clone()));
         h_flex()
             .flex_none()
             .px_2()

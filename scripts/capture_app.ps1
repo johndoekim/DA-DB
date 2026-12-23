@@ -342,7 +342,9 @@ function Save-Elements([string]$path) {
     $current = $element.Current
     if (-not $current.Name) { continue }
     $r = $current.BoundingRectangle
-    "{0}`t{1}`t{2},{3},{4},{5}" -f $current.ControlType.ProgrammaticName, $current.Name, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height
+    # 다른 요소에 가려 잘린 요소는 사각형이 비어 있다(Rect.Empty의 위치는 무한대라 정수로 바꿀 수 없다).
+    $where = if ($r.IsEmpty) { '화면 밖' } else { '{0},{1},{2},{3}' -f [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height }
+    "{0}`t{1}`t{2}" -f $current.ControlType.ProgrammaticName, $current.Name, $where
   }
   $lines | Set-Content $path -Encoding utf8
 }

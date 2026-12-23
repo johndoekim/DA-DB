@@ -53,6 +53,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 내용을 나중에 불러오는 창(DBeaver 가져오기)은 처음에 누를 것이 `취소`뿐이라 포커스가 거기에 남는다. 이런 창도 `FocusOnDialog`를 쓴다.
 - **`on_ok`는 `true` 대신 `close_finished`의 값을 돌려준다**(#129, `confirm_dialog.rs`): `true`로 닫으면 GPUI Kit이 포커스를 250 ms 뒤에, 그것도 포커스가 비어 있을 때만 되돌린다. 앱은 포커스가 사라지면 에디터에 주므로 포커스가 에디터에 남고, 이어서 친 키가 SQL 글에 들어간다.
 - **탭은 `tab_item()`으로 만든다**(#129, `tab_item.rs`): 1.1.0의 탭은 마우스로 누르면 포커스를 가져간다. 그대로 두면 결과 탭을 눌러 보고 이어서 친 글자가 사라진다.
+- **메뉴를 여는 단추의 폭은 바깥 상자에 준다**(#124): `dropdown_menu`를 붙인 단추는 팝오버가 한 겹 더 감싸고, 그 겹은 내용보다 작아지지 않는다. 단추에 `flex_shrink_1`과 `min_w`를 줘도 자리가 모자랄 때 줄지 않아 옆 단추가 창 밖으로 밀린다. `div().flex_shrink_1().min_w(..).max_w(..)`로 감싼다. 메뉴 항목의 글은 끝을 줄이므로, 끝이 중요한 글은 `PopupMenuItem::element`에 `text_ellipsis_middle()`을 쓰고 `accessibility_label`로 전체를 준다.
 - **표를 버리면 순환 참조를 끊어야 한다**(#129): 1.1.0의 `TableState`는 한 번 그리면 자기를 붙잡아 풀리지 않는다. `result_panel.rs`의 `new_table`이 돌려주는 구독을 표와 함께 들고 함께 버리면 끊어진다. 표를 새로 만드는 곳은 `new_table`만 쓴다. 버전을 올릴 때 `release_on_drop`을 빼고 `main_view/tests/release.rs`가 통과하면 지운다.
 - **닫은 것이 풀리는지는 `WeakEntity::upgrade`로 본다**(#129, `main_view/tests/release.rs`): 앞 프레임의 요소가 엔티티를 들고 있으므로 다시 그린 뒤에 본다. 누가 붙드는지는 `GPUI_LEAK_DETECTION=1`로 빌드하고 `LEAK_BACKTRACE=1`로 돌려 `WeakEntity::assert_released`가 찍는 것을 본다.
 - **초기화는 `gpui_kit::init`이 아니라 `kit::init`으로 한다**(#129, `kit.rs`). 두 가지를 더 한다.
@@ -103,7 +104,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **테마는 OS의 밝게·어둡게를 따른다**(#60, `theme.rs`, `MainView::start_theme`)
   - GPUI Kit `init`은 늘 밝게로 시작한다. 앱은 `MainView::new` 처음(첫 프레임 전)에 `Theme::change(창의 모양)`을 부르고, `cx.observe_window_appearance(window, …)`로 OS 바뀜을 따른다. `window.appearance()`는 GPUI가 창을 만들 때 OS에서 읽어 둔 값이라 다시 읽는 비용이 없다. `cx.window_appearance()`는 Windows에서 WinRT를 한 번 더 부른다.
   - `Theme::change`가 모든 창을 다시 그린다. 창 바탕색·기본 글자색(`gpui-component` 루트), 에디터 문법 강조(그릴 때 `highlight_theme`를 읽는다)가 함께 바뀐다. **앱 코드는 색을 들고 있지 않고 그릴 때마다 `cx.theme()`에서 읽는다.** 직접 쓴 색(`rgb(…)`)도 두지 않는다. 그래야 테마를 바꿔도 남는 색이 없다.
-  - **`danger` 바탕 위 글자에 `danger_foreground`를 그대로 쓰지 않는다.** 기본 어두운 테마는 red-400 바탕에 red-600 글자라 대비가 약 1.75:1이다. 칠한 바탕 위 글자는 `theme::danger_text`(대비 4.5:1 미만이면 바탕색·글자색 가운데 대비가 큰 쪽)를 쓴다.
+  - **`danger` 바탕 위 글자에 `danger_foreground`를 그대로 쓰지 않는다.** 기본 어두운 테마는 red-400 바탕에 red-600 글자라 대비가 약 1.75:1이다. 칠한 바탕 위 글자는 `theme::danger_text`(대비 4.5:1 미만이면 바탕색·글자색 가운데 대비가 큰 쪽)를 쓴다. `Button::danger`의 글자색은 `apply_theme`가 고쳐 두므로 그대로 쓴다. 다른 곳에서 `Theme::change`를 부르면 그 색이 되돌아간다(#124).
   - 헤드리스 테스트는 OS 모양 바뀜을 흉내 낼 수 없다(`TestWindow::simulate_appearance_change`에 닿는 공개 API가 없다). 구독이 부르는 메서드(`follow_appearance`)를 직접 부른다. 테스트 창의 모양은 밝게다.
   - **GPUI `open_window`는 루트 뷰를 만든 뒤 모양 관찰자를 한 번 부른다**(`window.defer`로 `appearance_changed`). 첫 그리기 뒤라서, 창을 연 뒤의 테마만 보는 테스트는 `new`에서 테마를 정했는지(첫 프레임이 맞는 테마인지) 가리지 못한다. 그래서 테스트는 `MainView::new`가 끝난 바로 그때의 테마를 본다(`theme_when_built`). 모드가 같으면 `Theme::change`를 부르지 않는다(모드가 같아도 테마를 다시 적용하고 모든 창을 다시 그린다).
   - 화면 확인은 `DADB_PROBE_THEME`(`light`, `dark`)으로 테마를 고정해 띄운다(`capture_app.ps1 -Theme`). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS 설정을 바꾸면 원래 세션 화면도 바뀐다.

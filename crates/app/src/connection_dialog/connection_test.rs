@@ -33,8 +33,7 @@ use crate::tunnel::{TunnelOpener, TunnelRequest};
 /// 성공한 테스트의 결과 글.
 pub const TEST_PASSED_TEXT: &str = "연결했다";
 /// 테스트에만 쓰는 비밀값 칸 아래의 안내.
-const ASKED_HELP: &str =
-    "넣고 연결 테스트를 다시 누른다. 이 값은 저장하지 않는다. 비워 두면 빈 값으로 시도한다";
+const ASKED_HELP: &str = "저장하지 않는다. 비워 두면 빈 값으로 테스트한다";
 /// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호")가 들어간다.
 const ASKED_LABEL_WIDTH: Pixels = px(168.);
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
