@@ -46,6 +46,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#ExeFile}"; DestDir: "{app}"; DestName: "DA-DB.exe"; Flags: ignoreversion
+Source: "{#TextDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#TextDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\DA-DB"; Filename: "{app}\DA-DB.exe"
