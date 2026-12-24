@@ -46,6 +46,19 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 
 원본은 `crates/app/resources/windows/`의 `dadb.svg`(32px부터)와 `dadb-small.svg`(16~24px)이다. 고친 뒤 `pwsh scripts/make_icon.ps1`로 `dadb.ico`를 다시 만들어 함께 커밋한다(ImageMagick이 필요하다). 빌드할 때는 `dadb.ico`만 쓴다.
 
-## 5. 코드 서명
+## 5. 설치 확인
+
+만든 설치 파일로 설치, 실행, 덮어 설치, 제거를 해 보고 하나씩 판정한다. 약 35초 걸린다. 앱과 설치 창이 뜨므로 [자식 세션](child_session.md)에서 돌린다.
+
+```powershell
+pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
+```
+
+- 한글과 빈칸이 든 임시 폴더에 설치하고, 앱은 빈 임시 설정 폴더로 띄운다. 사용자의 설정 폴더와 저장한 비밀번호는 앞뒤가 같은지만 본다.
+- DA-DB가 이미 설치되어 있으면 시작하지 않는다.
+- 설치 창과 "앱이 떠 있다"는 안내를 `target/screen/<시각>/`에 찍는다. 문구와 아이콘은 이 그림으로 본다.
+- Visual C++ 재배포 패키지가 없는 PC에서 뜨는지는 볼 수 없다. 이 확인은 깨끗한 Windows에서 따로 한다.
+
+## 6. 코드 서명
 
 아직 서명하지 않는다. 서명이 없으면 내려받아 처음 실행할 때 Windows가 경고할 수 있다.
