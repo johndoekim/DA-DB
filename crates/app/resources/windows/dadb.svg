@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- DA-DB 앱 아이콘(#113). 원통은 데이터베이스, 노란 막대는 에디터의 커서다. 32px부터 쓴다. 고치면 scripts/make_icon.ps1로 dadb.ico를 다시 만든다. -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0f5f59"/>
+  <path d="M44 72a64 26 0 0 1 128 0v112a64 26 0 0 1-128 0z" fill="#ffffff"/>
+  <g fill="none" stroke="#0f5f59" stroke-width="13">
+    <path d="M37 76a71 29 0 0 0 142 0"/>
+    <path d="M37 114a71 29 0 0 0 142 0"/>
+    <path d="M37 152a71 29 0 0 0 142 0"/>
+  </g>
+  <rect x="190" y="52" width="24" height="152" rx="5" fill="#fbbf24"/>
+</svg>

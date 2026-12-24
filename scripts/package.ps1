@@ -1,0 +1,131 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Windows 배포 파일(설치 파일, 압축 파일, SHA-256 목록)을 만든다(mydocs/manual/windows_package.md).
+
+.DESCRIPTION
+release 빌드를 만들고, 실행 파일이 Windows에 든 DLL만 부르는지 확인한 뒤 묶는다. Inno Setup 6이 필요하다.
+만든 파일은 target/package/에 둔다. 바깥에 올리지 않는다.
+
+.EXAMPLE
+pwsh scripts/package.ps1
+pwsh scripts/package.ps1 -Exe <이미 만든 dadb-app.exe> -InnoSetup <ISCC.exe의 경로>
+#>
+param(
+  # 이미 만든 실행 파일. 주지 않으면 빌드한다.
+  [string]$Exe = '',
+  [string]$InnoSetup = '',
+  [string]$OutDir = ''
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+
+# 실행 파일이 부르는 DLL의 이름(소문자). 64비트 PE의 가져오기 표와 늦은 가져오기 표를 읽는다.
+function Get-ImportedDll([string]$path) {
+  $bytes = [IO.File]::ReadAllBytes($path)
+  $u16 = { param($at) [BitConverter]::ToUInt16($bytes, $at) }
+  $u32 = { param($at) [BitConverter]::ToUInt32($bytes, $at) }
+  if ($bytes.Length -lt 64 -or (& $u16 0) -ne 0x5A4D) { throw "실행 파일이 아니다: $path" }
+  $pe = & $u32 0x3C
+  $optional = $pe + 24
+  if ((& $u16 $optional) -ne 0x20B) { throw "64비트 실행 파일이 아니다: $path" }
+  $table = $optional + (& $u16 ($pe + 20))
+  $sections = foreach ($i in 0..((& $u16 ($pe + 6)) - 1)) {
+    $at = $table + 40 * $i
+    [pscustomobject]@{ Start = & $u32 ($at + 12); Size = [Math]::Max((& $u32 ($at + 8)), (& $u32 ($at + 16))); File = & $u32 ($at + 20) }
+  }
+  $toFile = {
+    param($rva)
+    $s = $sections | Where-Object { $rva -ge $_.Start -and $rva -lt $_.Start + $_.Size } | Select-Object -First 1
+    if (-not $s) { throw "가져오기 표를 읽을 수 없다: $path" }
+    $rva - $s.Start + $s.File
+  }
+  # 표의 번호, 항목 크기, 이름의 자리
+  foreach ($kind in @(1, 20, 12), @(13, 32, 4)) {
+    $rva = & $u32 ($optional + 112 + 8 * $kind[0])
+    if (-not $rva) { continue }
+    for ($at = & $toFile $rva; ($name = & $u32 ($at + $kind[2])); $at += $kind[1]) {
+      $start = & $toFile $name
+      $end = [Array]::IndexOf($bytes, [byte]0, [int]$start)
+      [Text.Encoding]::ASCII.GetString($bytes, $start, $end - $start).ToLowerInvariant()
+    }
+  }
+}
+
+# Windows 10 1903부터 모든 PC에 있는 DLL. 새 이름이 나오면 Windows에 든 것인지 확인하고 더한다.
+# api-ms-win-crt-*(C 런타임)는 일부러 뺐다. 실행 파일에 넣어 두므로 나오면 설정(.cargo/config.toml)이 빠진 것이다.
+$SystemDlls = @(
+  'advapi32', 'bcrypt', 'bcryptprimitives', 'combase', 'comctl32', 'crypt32', 'd3d11', 'dcomp', 'dwmapi', 'dwrite', 'dxgi',
+  'gdi32', 'gdiplus', 'icuuc', 'imm32', 'kernel32', 'ntdll', 'ole32', 'oleaut32', 'shell32', 'uiautomationcore', 'user32',
+  'userenv', 'winmm', 'ws2_32'
+)
+
+function Get-UnexpectedDll([string[]]$names, [string[]]$allowed) {
+  @($names | Sort-Object -Unique | Where-Object {
+      $base = $_ -replace '\.dll$', ''
+      $base -notin $allowed -and $base -notmatch '^api-ms-win-(core|shcore)-'
+    })
+}
+
+function Find-InnoSetup([string]$given) {
+  if ($given) {
+    if (-not (Test-Path $given -PathType Leaf)) { throw "Inno Setup이 없다: $given" }
+    return $given
+  }
+  $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+  $places = @(
+    if ($command) { $command.Source }
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+  )
+  $found = $places | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+  if (-not $found) { throw 'Inno Setup 6이 없다. https://jrsoftware.org/isdl.php 에서 설치하거나 -InnoSetup으로 ISCC.exe를 준다' }
+  $found
+}
+
+$iscc = Find-InnoSetup $InnoSetup
+if (-not $Exe) {
+  cargo build --release --locked -p dadb-app --manifest-path (Join-Path $root 'Cargo.toml')
+  if ($LASTEXITCODE -ne 0) { throw '빌드가 실패했다' }
+  $target = $env:CARGO_TARGET_DIR ? $env:CARGO_TARGET_DIR : (Join-Path $root 'target')
+  $Exe = Join-Path $target 'release/dadb-app.exe'
+}
+$Exe = (Resolve-Path $Exe).Path
+
+$unexpected = Get-UnexpectedDll (Get-ImportedDll $Exe) $SystemDlls
+if ($unexpected) { throw "Windows에 들어 있지 않을 수 있는 DLL을 부른다: $($unexpected -join ', ')" }
+
+$info = (Get-Item $Exe).VersionInfo
+$version = $info.ProductVersion
+if ($info.ProductName -ne 'DA-DB' -or -not $version) { throw "실행 파일에 버전 정보가 없다: $Exe" }
+$numbers = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+
+if (-not $OutDir) { $OutDir = Join-Path $root 'target/package' }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$OutDir = (Resolve-Path $OutDir).Path
+$setup = "DA-DB-$version-windows-x64-setup"
+$zip = Join-Path $OutDir "DA-DB-$version-windows-x64.zip"
+
+& $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumbers=$numbers" "/DExeFile=$Exe" "/DOutDir=$OutDir" "/DOutName=$setup" `
+  "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" (Join-Path $root 'packaging/windows/dadb.iss')
+if ($LASTEXITCODE -ne 0) { throw '설치 파일을 만들지 못했다' }
+
+$stage = Join-Path ([IO.Path]::GetTempPath()) "dadb-package-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory $stage | Out-Null
+try {
+  Copy-Item $Exe (Join-Path $stage 'DA-DB.exe')
+  Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal -Force
+} finally {
+  Remove-Item -Recurse -Force $stage
+}
+
+$files = Get-Item (Join-Path $OutDir "$setup.exe"), $zip
+# sha256sum -c로도 확인할 수 있는 형식(LF).
+$sums = $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)`n" }
+[IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS'), -join $sums)
+
+"DA-DB $version"
+foreach ($file in $files) { '{0}  {1:N1} MB' -f $file.Name, ($file.Length / 1MB) }
+"둔 곳: $OutDir"

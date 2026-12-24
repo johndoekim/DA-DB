@@ -1,0 +1,64 @@
+---
+kind: guide
+status: active
+canonical: mydocs/manual/windows_package.md
+last_verified: 2026-12-24
+---
+
+# Windows 배포 파일 만들기
+
+Windows 설치 파일과 무설치 압축 파일을 만드는 방법이다. 처음 만든 까닭과 고른 것은 [Task #113 수행계획서](../plans/task_113.md)에 있다.
+
+## 1. 만들기
+
+[Inno Setup 6](https://jrsoftware.org/isdl.php)이 필요하다.
+
+```powershell
+pwsh scripts/package.ps1                              # release 빌드부터 한다
+pwsh scripts/package.ps1 -Exe <이미 만든 dadb-app.exe> -InnoSetup <ISCC.exe의 경로>
+pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 빌드하지 않는다
+```
+
+`target/package/`에 셋이 생긴다. 스크립트는 바깥에 올리지 않는다.
+
+| 파일 | 내용 |
+|---|---|
+| `DA-DB-<버전>-windows-x64-setup.exe` | 설치 파일 |
+| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe` 하나가 들어 있다 |
+| `SHA256SUMS` | 두 파일의 SHA-256. `sha256sum -c`로도 확인할 수 있다 |
+
+버전은 `Cargo.toml`의 `version` 하나로 정한다. 실행 파일의 버전 정보에 들어가고, 스크립트가 그것을 읽어 파일 이름과 설치 정보에 쓴다.
+
+## 2. 설치 파일이 하는 일
+
+- 사용자마다 `%LOCALAPPDATA%\Programs\DA-DB`에 설치한다. 관리자 권한을 묻지 않는다. 64비트 Windows 10 1903부터 받는다.
+- 시작 메뉴에 넣는다. 바탕 화면 바로 가기는 고를 때만 만든다.
+- 새 판은 앞 판 위에 설치된다. `packaging/windows/dadb.iss`의 `AppId`로 같은 앱인지 알아보므로 이 값은 바꾸지 않는다.
+- **앱이 떠 있으면 멈추고 닫아 달라고 한다.** 대신 닫지 않는다. Windows를 거쳐 닫으면 앱이 묻지 않고 끝나 커밋하지 않은 트랜잭션을 잃는다. 앱이 떠 있는지는 뮤텍스 `DA-DB-running`으로 안다(`main.rs`의 `RUNNING_MUTEX`, 두 이름이 같은지 시험이 본다).
+- **제거해도 설정 폴더(`%APPDATA%\DA-DB`)와 자격 증명 관리자의 비밀번호는 남긴다.** 지우면 되돌릴 수 없다.
+
+## 3. 다른 PC에서도 뜨게 하는 것
+
+- C 런타임을 실행 파일에 넣는다(`.cargo/config.toml`의 `+crt-static`). 넣지 않으면 Visual C++ 재배포 패키지가 없는 PC에서 뜨지 않는다. 환경 변수 `RUSTFLAGS`를 주면 이 설정이 무시되므로 배포 빌드에서는 쓰지 않는다.
+- `package.ps1`은 실행 파일이 부르는 DLL을 읽어 `$SystemDlls`에 없는 이름이 있으면 멈춘다. 의존성을 바꾼 뒤 새 이름이 나오면, Windows에 들어 있는 DLL인지 확인하고 목록에 더한다.
+
+## 4. 아이콘
+
+원본은 `crates/app/resources/windows/`의 `dadb.svg`(32px부터)와 `dadb-small.svg`(16~24px)이다. 고친 뒤 `pwsh scripts/make_icon.ps1`로 `dadb.ico`를 다시 만들어 함께 커밋한다(ImageMagick이 필요하다). 빌드할 때는 `dadb.ico`만 쓴다.
+
+## 5. 설치 확인
+
+만든 설치 파일로 설치, 실행, 덮어 설치, 제거를 해 보고 하나씩 판정한다. 약 35초 걸린다. 앱과 설치 창이 뜨므로 [자식 세션](child_session.md)에서 돌린다.
+
+```powershell
+pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
+```
+
+- 한글과 빈칸이 든 임시 폴더에 설치하고, 앱은 빈 임시 설정 폴더로 띄운다. 사용자의 설정 폴더와 저장한 비밀번호는 앞뒤가 같은지만 본다.
+- DA-DB가 이미 설치되어 있으면 시작하지 않는다.
+- 설치 창과 "앱이 떠 있다"는 안내를 `target/screen/<시각>/`에 찍는다. 문구와 아이콘은 이 그림으로 본다.
+- Visual C++ 재배포 패키지가 없는 PC에서 뜨는지는 볼 수 없다. 이 확인은 깨끗한 Windows에서 따로 한다.
+
+## 6. 코드 서명
+
+아직 서명하지 않는다. 서명이 없으면 내려받아 처음 실행할 때 Windows가 경고할 수 있다.

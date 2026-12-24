@@ -85,6 +85,8 @@ cbc = "0.2"
 # 자동완성 후보 타입(CompletionItem, app, #25). GPUI Kit이 쓰는 같은 버전이라 새 패키지가 아니다. GPUI Kit은
 # Position 말고는 다시 내보내지 않아 직접 의존한다. 버전은 GPUI Kit을 올릴 때 함께 맞춘다.
 lsp-types = "=0.97.0"
+# 실행 파일의 아이콘과 버전 정보(#113, 빌드할 때만). GPUI가 같은 버전으로 매니페스트를 넣고 있어 새 패키지가 아니다.
+embed-resource = "3"
 # 테스트용 임시 폴더(dev 전용).
 tempfile = "3"
 # 드라이버 통합 테스트(dev 전용). Docker가 필요하다.

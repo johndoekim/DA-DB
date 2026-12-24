@@ -108,6 +108,8 @@ const PROBE_PANIC_DELAY: Duration = Duration::from_secs(2);
 const LOG_FLUSH_WAIT: Duration = Duration::from_millis(100);
 
 fn main() {
+    #[cfg(windows)]
+    mark_running();
     diagnostics::install(find_config_dir);
     diagnostics::record(Event::started());
     let config_dir = ConfigDirLookup::start();
@@ -422,6 +424,25 @@ fn error_box(value: Option<std::ffi::OsString>) -> ErrorBox {
     }
 }
 
+/// 앱이 떠 있는 동안 두는 뮤텍스의 이름. 설치·제거 프로그램이 이것을 보면 멈추고 앱을 닫아 달라고 한다
+/// (`packaging/windows/dadb.iss`의 `AppMutex`, #113).
+///
+/// 설치 프로그램이 앱을 대신 닫게 하지 않는다. Windows를 거쳐 닫으면 저장이나 커밋을 묻는 창 없이 끝나
+/// 커밋하지 않은 트랜잭션을 잃는다.
+#[cfg(windows)]
+const RUNNING_MUTEX: &str = "DA-DB-running";
+
+/// [`RUNNING_MUTEX`]를 만든다. 핸들은 닫지 않는다. 프로세스가 끝나면 Windows가 닫고, 마지막 핸들이 닫히면 이름도 없어진다.
+/// 여러 개를 띄우면 같은 뮤텍스를 함께 연다. 만들지 못해도 앱은 그대로 뜬다.
+#[cfg(windows)]
+fn mark_running() {
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::HSTRING;
+
+    // SAFETY: 이름은 이 호출 동안 살아 있는 NUL로 끝나는 UTF-16(`HSTRING`)이고, 보안 속성은 기본값이다.
+    let _ = unsafe { CreateMutexW(None, false, &HSTRING::from(RUNNING_MUTEX)) };
+}
+
 /// 오류 메시지 상자를 띄우고 확인을 누를 때까지 기다린다.
 ///
 /// 다른 스레드에서 띄우고 기다린다. 메인 스레드에서 띄우면 상자의 모달 루프가 메인 스레드로 온 GPUI 작업을
@@ -458,6 +479,18 @@ mod tests {
     use dadb_config::{LoadedLayout, SettingsProblem};
 
     use super::{startup_config, startup_failure_text, wait_layout};
+
+    /// 이름이 어긋나면 앱이 떠 있어도 설치 프로그램이 모르고 파일을 바꾸려 한다.
+    #[cfg(windows)]
+    #[test]
+    fn installer_looks_for_running_mutex() {
+        let installer = include_str!("../../../packaging/windows/dadb.iss");
+        let names: Vec<_> = installer
+            .lines()
+            .filter_map(|line| line.strip_prefix("AppMutex="))
+            .collect();
+        assert_eq!(names, [super::RUNNING_MUTEX]);
+    }
 
     /// 받은 설정 폴더의 화면 배치 파일을 시작 스레드에서 읽는다.
     #[test]

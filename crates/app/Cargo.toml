@@ -29,10 +29,14 @@ log.workspace = true
 # XLSX 내보내기의 압축(#83). GPUI(resvg)와 MySQL 드라이버가 이미 같은 버전과 순수 Rust 백엔드로 실행 파일에 넣고 있다.
 flate2.workspace = true
 
-# 시작 실패 메시지 상자(MessageBoxW, #26), OS 버전(RtlGetVersion, #115), 크래시 기록의 실행 파일 주소(GetModuleHandleW, #115). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
+# 시작 실패 메시지 상자(MessageBoxW, #26), OS 버전(RtlGetVersion, #115), 크래시 기록의 실행 파일 주소(GetModuleHandleW, #115), 설치 프로그램에 떠 있음을 알리는 뮤텍스(CreateMutexW, #113). GPUI가 이미 같은 버전과 기능으로 실행 파일에 넣고 있어 새 패키지가
 # 아니다. 측정용 빌드(frame-probe)가 쓰는 기능은 아래 [features]에서 켠다.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+# 아이콘과 버전 정보. build.rs가 Windows에서만 쓴다.
+embed-resource.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
