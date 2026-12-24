@@ -47,7 +47,7 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [Rust 코딩 지침](manual/rust_style.md) | guide | active | `mydocs/manual/rust_style.md` | 2026-11-25 |
 | [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-12-21 |
 | [자식 세션에서 UI 확인 돌리기](manual/child_session.md) | guide | active | `mydocs/manual/child_session.md` | 2026-12-21 |
-| [Windows 배포 파일 만들기](manual/windows_package.md) | guide | active | `mydocs/manual/windows_package.md` | 2026-12-24 |
+| [Windows 배포 파일 만들기](manual/windows_package.md) | guide | active | `mydocs/manual/windows_package.md` | 2026-12-25 |
 | [기술 스택](tech/tech_stack.md) | decision | active | `mydocs/tech/tech_stack.md` | 2026-12-23 |
 | [아키텍처](tech/architecture.md) | canonical | active | `mydocs/tech/architecture.md` | 2026-12-21 |
 | [단계별 범위](tech/roadmap.md) | canonical | active | `mydocs/tech/roadmap.md` | 2026-12-24 |
