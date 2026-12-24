@@ -27,19 +27,19 @@
 
 **파일**: `.cargo/config.toml`(생성), `crates/app/build.rs`(생성), `crates/app/resources/windows/`(생성: `dadb.svg`, `dadb.ico`, `dadb.rc`), `crates/app/Cargo.toml`, `Cargo.toml`
 
-- [ ] **1. 정적 C 런타임**: `[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`. 실행 파일이 부르는 DLL에서 `VCRUNTIME140.dll`과 `api-ms-win-crt-*`가 없어진다
-- [ ] **2. 아이콘**: SVG 원본에서 16·20·24·32·40·48·64·256px를 담은 `.ico`를 만든다. 밝은·어두운 작업 표시줄에서 알아볼 수 있는지 본다
-- [ ] **3. 버전 정보**: 리소스 번호 1의 아이콘(GPUI가 창 아이콘으로 읽는다)과 `VERSIONINFO`(제품 이름 `DA-DB`, 버전은 `Cargo.toml`의 값). Windows가 아니면 `build.rs`가 아무 일도 하지 않는다
-- [ ] **4. 확인과 커밋**: fmt, clippy, 전체 시험, 실행 파일의 리소스 → `Task #113: 1단계 - 실행 파일`
+- [x] **1. 정적 C 런타임**: `[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`. 실행 파일이 부르는 DLL에서 `VCRUNTIME140.dll`과 `api-ms-win-crt-*`가 없어진다
+- [x] **2. 아이콘**: SVG 원본에서 16·20·24·32·40·48·64·256px를 담은 `.ico`를 만든다. 밝은·어두운 작업 표시줄에서 알아볼 수 있는지 본다
+- [x] **3. 버전 정보**: 리소스 번호 1의 아이콘(GPUI가 창 아이콘으로 읽는다)과 `VERSIONINFO`(제품 이름 `DA-DB`, 버전은 `Cargo.toml`의 값). Windows가 아니면 `build.rs`가 아무 일도 하지 않는다
+- [x] **4. 확인과 커밋**: fmt, clippy, 전체 시험, 실행 파일의 리소스 → `Task #113: 1단계 - 실행 파일`
 
 ## 2단계: 패키지
 
 **파일**: `packaging/windows/dadb.iss`(생성), `scripts/package.ps1`(생성), `scripts/tests/test_package.ps1`(생성)
 
-- [ ] **1. DLL 확인**: 실행 파일이 부르는 DLL이 허용 목록(Windows에 든 것)에 있는지 본다. 없으면 이름을 보이고 멈춘다. 옛 실행 파일(`VCRUNTIME140.dll`)로 막히는지 시험한다
-- [ ] **2. 설치 파일**: 관리자 권한 없음, 한국어, 시작 메뉴, 바탕 화면 바로 가기(고르기, 기본 끔), 64비트만, 최소 Windows 10 1903
-- [ ] **3. 압축 파일과 SHA-256 목록**: `target/package/`에 `DA-DB-<버전>-setup.exe`, `DA-DB-<버전>-portable.zip`, `SHA256SUMS`
-- [ ] **4. 확인과 커밋**: 스크립트 시험 → `Task #113: 2단계 - 설치 파일과 압축 파일`
+- [x] **1. DLL 확인**: 실행 파일이 부르는 DLL이 허용 목록(Windows에 든 것)에 있는지 본다. 없으면 이름을 보이고 멈춘다. 옛 실행 파일(`VCRUNTIME140.dll`)로 막히는지 시험한다
+- [x] **2. 설치 파일**: 관리자 권한 없음, 한국어, 시작 메뉴, 바탕 화면 바로 가기(고르기, 기본 끔), 64비트만, 최소 Windows 10 1903
+- [x] **3. 압축 파일과 SHA-256 목록**: `target/package/`에 `DA-DB-<버전>-windows-x64-setup.exe`, `DA-DB-<버전>-windows-x64.zip`, `SHA256SUMS`
+- [x] **4. 확인과 커밋**: 스크립트 시험 → `Task #113: 2단계 - 설치 파일과 압축 파일`
 
 ## 3단계: 확인
 
