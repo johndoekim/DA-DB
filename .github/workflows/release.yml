@@ -51,6 +51,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # 배포하지 않는다. 받은 사람의 오류 기록에서 함수 이름을 찾을 때 쓴다(scripts/resolve_crash.ps1). 90일 뒤 지워지므로 공개할 때
+      # 내려받아 보관한다.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols
+          path: target/package-symbols/
+          if-no-files-found: error
+          retention-days: 90
+
   # 릴리스를 쓸 수 있는 토큰은 빌드 스크립트가 도는 작업과 나눈다.
   draft:
     name: 릴리스 초안

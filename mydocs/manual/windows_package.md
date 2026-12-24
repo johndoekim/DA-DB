@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/windows_package.md
-last_verified: 2026-12-24
+last_verified: 2026-12-25
 ---
 
 # Windows 배포 파일 만들기
@@ -26,6 +26,8 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 | `DA-DB-<버전>-windows-x64-setup.exe` | 설치 파일 |
 | `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `LICENSE.txt`(이용 조건), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
 | `SHA256SUMS` | 두 파일의 SHA-256. `sha256sum -c`로도 확인할 수 있다 |
+
+오류 기록을 읽을 때 쓸 **심볼 묶음**(`DA-DB-<버전>-windows-x64-symbols.zip`)은 `target/package-symbols/`에 따로 만든다. 배포하지 않는다([9절](#9-받은-오류-기록-읽기)). `-Exe`로 준 실행 파일 옆에 같은 빌드의 `dadb_app.pdb`가 없으면 만들지 않고 알린다.
 
 버전은 `Cargo.toml`의 `version` 하나로 정한다. 실행 파일의 버전 정보에 들어가고, 스크립트가 그것을 읽어 파일 이름과 설치 정보에 쓴다. 번호는 유의적 버전을 따르고, 베타는 `0.1.0-beta.1`부터 끝 숫자를 올린다([#116](../plans/task_116.md)).
 
@@ -93,8 +95,21 @@ pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
 1. `Cargo.toml`의 `version`을 올린 PR을 `main`에 머지한다.
 2. 작업지시자의 승인을 받고 그 머지 커밋에 태그를 올린다: `git tag v<버전> <커밋>`, `git push origin v<버전>`. 태그가 `Cargo.toml`의 버전과 다르거나 `main`에 없는 커밋이면 워크플로가 멈춘다.
 3. 초안에 붙은 설치 파일을 내려받아 확인한다: `pwsh scripts/run_in_child.ps1 scripts/check_package.ps1 -Setup <내려받은 설치 파일>`
-4. 작업지시자가 초안의 글을 다듬고 공개한다.
+4. 같은 실행 결과의 `symbols`를 내려받아 보관한다: `gh run download <실행 번호> -n symbols`. **90일 뒤에 지워지고 다시 만들 수 없다.** 없으면 그 판의 오류 기록에서 함수 이름을 찾지 못한다.
+5. 작업지시자가 초안의 글을 다듬고 공개한다.
 
 - 버전에 `-`가 있으면(`0.1.0-beta.1`) 시험판으로 표시한다.
 - 태그 없이 패키지만 만들어 보려면 `gh workflow run release.yml --ref <브랜치>`로 부른다. 결과는 그 실행의 첨부 파일로 이레 동안 남는다.
 - 다시 만들려면 초안을 지우고 워크플로를 다시 돌린다. 이미 공개한 태그는 옮기지 않고 버전을 올린다.
+
+## 9. 받은 오류 기록 읽기
+
+사용자가 보낸 `crash-….txt`의 호출 스택에는 주소만 있다. 그 판의 심볼 묶음으로 함수 이름을 찾는다.
+
+```powershell
+pwsh scripts/resolve_crash.ps1 -Record <crash-….txt> -Symbols <DA-DB-<버전>-windows-x64-symbols.zip>
+```
+
+- 기록에 적힌 버전과 커밋이 묶음과 다르면 멈춘다. 다른 빌드로 찾으면 엉뚱한 이름이 나오기 때문이다.
+- `RNvCs…_8dadb_app4main`처럼 풀리지 않은 이름도 나온다. 끝부분에 크레이트와 함수 이름이 들어 있다.
+- 내용이 같은 함수를 링커가 하나로 합치므로, 앱과 상관없어 보이는 이름이 한두 줄 섞일 수 있다. 위아래 줄과 함께 본다.

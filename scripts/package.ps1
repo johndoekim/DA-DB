@@ -7,6 +7,8 @@ Windows 배포 파일(설치 파일, 압축 파일, SHA-256 목록)을 만든다
 release 빌드를 만들고, 실행 파일이 Windows에 든 DLL만 부르는지 확인한 뒤 묶는다. Inno Setup 6이 필요하다.
 만든 파일은 target/package/에 둔다. 바깥에 올리지 않는다.
 
+오류 기록에서 함수 이름을 찾을 때 쓸 심볼 묶음은 배포하지 않으므로 target/package-symbols/에 따로 둔다(resolve_crash.ps1).
+
 .EXAMPLE
 pwsh scripts/package.ps1
 pwsh scripts/package.ps1 -Exe <이미 만든 dadb-app.exe> -InnoSetup <ISCC.exe의 경로>
@@ -85,12 +87,20 @@ function Find-InnoSetup([string]$given) {
   $found
 }
 
+# .pdb가 이 실행 파일과 한 빌드에서 나왔는지. 링커가 둘에 같은 번호(16바이트)를 적는다.
+function Test-SymbolFile([string]$exe, [string]$pdb) {
+  $latin = [Text.Encoding]::Latin1
+  $id = [regex]::Match($latin.GetString([IO.File]::ReadAllBytes($exe)), '(?s)RSDS(?<id>.{16}).{4}dadb_app\.pdb\0')
+  $id.Success -and $latin.GetString([IO.File]::ReadAllBytes($pdb)).Contains($id.Groups['id'].Value, [StringComparison]::Ordinal)
+}
+
 $iscc = Find-InnoSetup $InnoSetup
 # 배포본에 함께 넣는 글. 고지가 지금 의존성과 다르면 만들지 않는다.
 $texts = 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Join-Path $root "packaging/$_" }
 & (Join-Path $PSScriptRoot 'third_party_notices.ps1') -Check
 if ($LASTEXITCODE -ne 0) { throw '제3자 고지가 의존성과 다르다' }
-if (-not $Exe) {
+$built = -not $Exe
+if ($built) {
   # 설정 창의 `정보`와 기록에 넣을 커밋. 커밋하지 않은 것이 있으면 그렇다고 적는다.
   $commit = git -C $root rev-parse --short=10 HEAD
   if ($LASTEXITCODE -ne 0) { throw '커밋을 알 수 없다' }
@@ -137,6 +147,26 @@ $files = Get-Item (Join-Path $OutDir "$setup.exe"), $zip
 # sha256sum -c로도 확인할 수 있는 형식(LF).
 $sums = $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)`n" }
 [IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS'), -join $sums)
+
+# 심볼 묶음. 받은 사람의 오류 기록은 이것이 있어야 읽을 수 있다. 이미 만든 실행 파일을 받았으면 옆에 .pdb가 없을 수 있다.
+$pdb = Join-Path (Split-Path $Exe -Parent) 'dadb_app.pdb'
+if ((Test-Path $pdb -PathType Leaf) -and (Test-SymbolFile $Exe $pdb)) {
+  $symbolDir = "$OutDir-symbols"
+  New-Item -ItemType Directory -Force $symbolDir | Out-Null
+  $stage = Join-Path ([IO.Path]::GetTempPath()) "dadb-symbols-$([guid]::NewGuid().ToString('N'))"
+  New-Item -ItemType Directory $stage | Out-Null
+  try {
+    Copy-Item $Exe (Join-Path $stage 'DA-DB.exe')
+    Copy-Item $pdb $stage
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $symbolDir "DA-DB-$version-windows-x64-symbols.zip") -CompressionLevel Optimal -Force
+  } finally {
+    Remove-Item -Recurse -Force $stage
+  }
+} elseif ($built) {
+  throw "이 빌드의 심볼 파일이 없다: $pdb"
+} else {
+  Write-Warning '실행 파일 옆에 같은 빌드의 dadb_app.pdb가 없어 심볼 묶음을 만들지 않았다'
+}
 
 "DA-DB $version"
 foreach ($file in $files) { '{0}  {1:N1} MB' -f $file.Name, ($file.Length / 1MB) }

@@ -24,7 +24,7 @@
 
 ### 3.1 버전 번호
 
-[유의적 버전](https://semver.org/lang/ko/)을 쓴다. 첫 베타는 `0.1.0-beta.1`이고, 베타를 새로 낼 때마다 끝 숫자를 올린다. 정식 판은 `0.1.0`이다. `Cargo.toml`의 `version` 하나로 정하고, 태그는 앞에 `v`를 붙인다([배포 파일 만들기](../manual/windows_package.md) 7절).
+[유의적 버전](https://semver.org/lang/ko/)을 쓴다. 첫 베타는 `0.1.0-beta.1`이고, 베타를 새로 낼 때마다 끝 숫자를 올린다. 정식 판은 `0.1.0`이다. `Cargo.toml`의 `version` 하나로 정하고, 태그는 앞에 `v`를 붙인다([배포 파일 만들기](../manual/windows_package.md) 8절).
 
 같은 버전으로 만든 빌드를 가리려고 커밋도 보인다. `scripts/package.ps1`이 빌드할 때 넣고, 개발 빌드에는 `개발 빌드`라고 보인다.
 

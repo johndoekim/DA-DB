@@ -115,7 +115,7 @@ last_verified: 2026-12-24
 
 #112에서 정했다(2026-12-24, [수행계획서](../plans/task_112.md)). 목표는 오픈베타다. 다른 사람이 내려받아 설치하고, 문제가 생기면 알릴 수 있어야 한다.
 
-| 순서 | 이슈 | 제목 | 선행 | 상태(2026-12-24) |
+| 순서 | 이슈 | 제목 | 선행 | 상태(2026-12-25) |
 |---|---|---|---|---|
 | 1 | [#118](https://github.com/johndoekim/DA-DB/issues/118) | Phase 3-6: 바깥에서 바뀐 파일 덮어쓰기 막기 | - | 끝 |
 | 2 | [#123](https://github.com/johndoekim/DA-DB/issues/123) | Phase 3-11: 화면 상태와 설정 기억하기 | - | 끝 |
@@ -124,12 +124,12 @@ last_verified: 2026-12-24
 | 5 | [#124](https://github.com/johndoekim/DA-DB/issues/124) | Phase 3-12: 작은 사용성 결함 다듬기 | - | 끝 |
 | 6 | [#117](https://github.com/johndoekim/DA-DB/issues/117) | Phase 3-5: PgBouncer 뒤에서 쿼리 실행 | - | 끝 |
 | 7 | [#122](https://github.com/johndoekim/DA-DB/issues/122) | Phase 3-10: PostgreSQL 트랜잭션 안의 큰 결과 기다림 없애기 | - | 끝 |
-| 8 | [#112](https://github.com/johndoekim/DA-DB/issues/112) | Phase 3-0: P3 범위를 오픈베타로 다시 정하기 | - | 이 표 |
-| 9 | [#114](https://github.com/johndoekim/DA-DB/issues/114) | Phase 3-2: Windows CI와 릴리스 자동화 | - | 시험·의존성 검사·Windows CI 먼저, 릴리스 자동화는 #113 뒤 |
-| 10 | [#113](https://github.com/johndoekim/DA-DB/issues/113) | Phase 3-1: Windows 배포 패키지 | #112 | |
-| 11 | [#116](https://github.com/johndoekim/DA-DB/issues/116) | Phase 3-4: 버전 표시와 업데이트 알림 | #114 | |
-| 12 | [#119](https://github.com/johndoekim/DA-DB/issues/119) | Phase 3-7: 공개 문서와 라이선스 | #113, #115, #116 | |
-| 13 | [#120](https://github.com/johndoekim/DA-DB/issues/120) | Phase 3-8: 베타 출시 판정 | 위 모두 | |
+| 8 | [#112](https://github.com/johndoekim/DA-DB/issues/112) | Phase 3-0: P3 범위를 오픈베타로 다시 정하기 | - | 끝 |
+| 9 | [#114](https://github.com/johndoekim/DA-DB/issues/114) | Phase 3-2: Windows CI와 릴리스 자동화 | - | 끝 |
+| 10 | [#113](https://github.com/johndoekim/DA-DB/issues/113) | Phase 3-1: Windows 배포 패키지 | #112 | 끝 |
+| 11 | [#116](https://github.com/johndoekim/DA-DB/issues/116) | Phase 3-4: 버전 표시와 업데이트 알림 | #114 | 끝 |
+| 12 | [#119](https://github.com/johndoekim/DA-DB/issues/119) | Phase 3-7: 공개 문서와 라이선스 | #113, #115, #116 | 끝 |
+| 13 | [#120](https://github.com/johndoekim/DA-DB/issues/120) | Phase 3-8: 베타 출시 판정 | 위 모두 | 배포본 판정은 통과. 스크롤 정식 판정과 깨끗한 Windows 확인이 남았다([보고서](../report/task_120_report.md)) |
 
 - **작업지시자의 답을 기다리는 것**: 소스를 공개할지, 코드 서명에 비용을 들일지, 베타 대상을 Windows와 한국어로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(비공개, 서명 없음, Windows 64비트와 한국어)으로 준비한다. 바깥에 올리는 일은 답을 받은 뒤에 한다.
 - 제목의 `Phase 3-N`은 등록할 때의 순서다.
