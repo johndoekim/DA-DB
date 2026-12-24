@@ -50,4 +50,6 @@ UI 프레임워크로 GPUI를 고른 이유는 [배경 조사](background_resear
 | 쓰지 않는 라이선스(`license-not-encountered`) | 허용 목록에서 지운다 |
 | 출처(`sources`) | crates.io의 크레이트로 바꾼다. git 의존성은 쓰지 않는다 |
 
+**제3자 고지**: 의존성을 바꾸면 `pwsh scripts/third_party_notices.ps1`로 `packaging/THIRD-PARTY-NOTICES.txt`를 다시 만들어 함께 커밋한다(#119). 같은 워크플로가 의존성과 맞는지 본다. 방법은 [Windows 배포 파일 만들기](../manual/windows_package.md) 5절에 있다.
+
 **GitHub 액션**은 커밋 SHA로 고정하고 판을 주석으로 적는다. 태그는 나중에 다른 코드로 옮길 수 있기 때문이다. 저절로 올라가지 않으므로 워크플로를 고칠 때 새 판이 있는지 본다. 태그가 가리키는 SHA는 `gh api repos/<주인>/<이름>/commits/<태그> --jq .sha`로 찾는다. `cargo-deny`를 올릴 때는 워크플로의 판과 SHA-256을 함께 바꾼다.

@@ -1,0 +1,9 @@
+# README 화면용 탭(scripts/fixtures/readme_seed).
+version = 2
+active = 1
+
+[[tabs]]
+id = 1
+modified = false
+cursor = 0
+number = 1

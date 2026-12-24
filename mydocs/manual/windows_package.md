@@ -24,7 +24,7 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 | 파일 | 내용 |
 |---|---|
 | `DA-DB-<버전>-windows-x64-setup.exe` | 설치 파일 |
-| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe` 하나가 들어 있다 |
+| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `LICENSE.txt`(이용 조건), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
 | `SHA256SUMS` | 두 파일의 SHA-256. `sha256sum -c`로도 확인할 수 있다 |
 
 버전은 `Cargo.toml`의 `version` 하나로 정한다. 실행 파일의 버전 정보에 들어가고, 스크립트가 그것을 읽어 파일 이름과 설치 정보에 쓴다. 번호는 유의적 버전을 따르고, 베타는 `0.1.0-beta.1`부터 끝 숫자를 올린다([#116](../plans/task_116.md)).
@@ -55,7 +55,21 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 
 원본은 `crates/app/resources/windows/`의 `dadb.svg`(32px부터)와 `dadb-small.svg`(16~24px)이다. 고친 뒤 `pwsh scripts/make_icon.ps1`로 `dadb.ico`를 다시 만들어 함께 커밋한다(ImageMagick이 필요하다). 빌드할 때는 `dadb.ico`만 쓴다.
 
-## 5. 설치 확인
+## 5. 제3자 고지
+
+실행 파일에 든 크레이트의 저작권과 라이선스 글이다. `packaging/THIRD-PARTY-NOTICES.txt`에 커밋해 두고 설치 폴더와 압축 파일에 넣는다.
+
+```powershell
+pwsh scripts/third_party_notices.ps1          # 의존성을 바꾼 뒤 다시 만들고 함께 커밋한다. 약 13초
+pwsh scripts/third_party_notices.ps1 -Check   # 지금 의존성과 맞는지만 본다. CI(deps.yml)와 package.ps1도 돌린다
+pwsh scripts/tests/test_notices.ps1           # 스크립트의 시험
+```
+
+- 크레이트 안에 든 라이선스 파일을 고치지 않고 모은다. MIT를 고를 수 있으면 MIT의 글만 넣는다.
+- **"라이선스 글이 없다"며 멈추면**: 그 프로젝트의 저장소에서 크레이트를 낸 커밋의 라이선스 파일을 가져와 `packaging/licenses/`에 두고 스크립트의 `$MissingTexts`에 적는다. 처음 보는 라이선스면 `$Phrases`에도 그 글에만 있는 구절을 더한다. 받아들일 라이선스인지는 `deny.toml`이 정한다.
+- 이용 조건(`packaging/LICENSE.txt`)은 임시 글이다([#119](../plans/task_119.md) 3.1절).
+
+## 6. 설치 확인
 
 만든 설치 파일로 설치, 실행, 덮어 설치, 제거를 해 보고 하나씩 판정한다. 약 35초 걸린다. 앱과 설치 창이 뜨므로 [자식 세션](child_session.md)에서 돌린다.
 
@@ -68,11 +82,11 @@ pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
 - 설치 창과 "앱이 떠 있다"는 안내를 `target/screen/<시각>/`에 찍는다. 문구와 아이콘은 이 그림으로 본다.
 - Visual C++ 재배포 패키지가 없는 PC에서 뜨는지는 볼 수 없다. 이 확인은 깨끗한 Windows에서 따로 한다.
 
-## 6. 코드 서명
+## 7. 코드 서명
 
 아직 서명하지 않는다. 서명이 없으면 내려받아 처음 실행할 때 Windows가 경고할 수 있다.
 
-## 7. 릴리스
+## 8. 릴리스
 
 버전 태그를 올리면 GitHub의 Windows 러너가 같은 스크립트로 패키지를 만들어 **릴리스 초안**에 붙인다(`.github/workflows/release.yml`). 초안은 저장소를 고칠 수 있는 사람에게만 보인다. 공개는 작업지시자가 누른다.
 

@@ -86,6 +86,10 @@ function Find-InnoSetup([string]$given) {
 }
 
 $iscc = Find-InnoSetup $InnoSetup
+# 배포본에 함께 넣는 글. 고지가 지금 의존성과 다르면 만들지 않는다.
+$texts = 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Join-Path $root "packaging/$_" }
+& (Join-Path $PSScriptRoot 'third_party_notices.ps1') -Check
+if ($LASTEXITCODE -ne 0) { throw '제3자 고지가 의존성과 다르다' }
 if (-not $Exe) {
   # 설정 창의 `정보`와 기록에 넣을 커밋. 커밋하지 않은 것이 있으면 그렇다고 적는다.
   $commit = git -C $root rev-parse --short=10 HEAD
@@ -116,13 +120,14 @@ $setup = "DA-DB-$version-windows-x64-setup"
 $zip = Join-Path $OutDir "DA-DB-$version-windows-x64.zip"
 
 & $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumbers=$numbers" "/DExeFile=$Exe" "/DOutDir=$OutDir" "/DOutName=$setup" `
-  "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" (Join-Path $root 'packaging/windows/dadb.iss')
+  "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" "/DTextDir=$(Join-Path $root 'packaging')" (Join-Path $root 'packaging/windows/dadb.iss')
 if ($LASTEXITCODE -ne 0) { throw '설치 파일을 만들지 못했다' }
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) "dadb-package-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $stage | Out-Null
 try {
   Copy-Item $Exe (Join-Path $stage 'DA-DB.exe')
+  Copy-Item $texts $stage
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal -Force
 } finally {
   Remove-Item -Recurse -Force $stage

@@ -114,6 +114,7 @@ try {
 
   $code = Invoke-Program $Setup $install
   Assert-That ($code -eq 0 -and (Test-Path $exe)) '설치한다(관리자 권한 없이, 한글과 빈칸이 든 폴더)' "종료 코드 $code"
+  Assert-That ((Test-Path (Join-Path $dir 'LICENSE.txt')) -and (Get-FileHash (Join-Path $dir 'THIRD-PARTY-NOTICES.txt')).Hash -eq (Get-FileHash (Join-Path $root 'packaging/THIRD-PARTY-NOTICES.txt')).Hash) '이용 조건과 제3자 고지가 함께 설치된다'
   $entry = Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue
   $version = (Get-Item $exe).VersionInfo.ProductVersion
   Assert-That ($entry -and $entry.DisplayName -eq 'DA-DB' -and $entry.DisplayVersion -eq $version) '설치된 앱 목록에 이름과 버전이 있다'

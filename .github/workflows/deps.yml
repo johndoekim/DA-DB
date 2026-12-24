@@ -1,11 +1,11 @@
-# 의존성의 보안 권고, 라이선스, 출처를 본다(#114, 설정은 deny.toml). 새 권고는 코드와 상관없이 나오므로 CI(ci.yml)와 나눈다.
+# 의존성의 보안 권고, 라이선스, 출처를 보고(#114, 설정은 deny.toml), 배포본의 제3자 고지가 의존성과 맞는지 본다(#119). 새 권고는 코드와 상관없이 나오므로 CI(ci.yml)와 나눈다.
 # 실패했을 때 할 일은 mydocs/tech/tech_stack.md의 "의존성 검사"에 있다.
 name: 의존성
 
 on:
   push:
     branches: ['**']
-    paths: ['**/Cargo.toml', Cargo.lock, deny.toml, .github/workflows/deps.yml]
+    paths: ['**/Cargo.toml', Cargo.lock, deny.toml, 'packaging/**', scripts/third_party_notices.ps1, .github/workflows/deps.yml]
   schedule:
     # 매주 월요일 9시 17분(한국 시간). 정각은 붐벼서 늦어지거나 건너뛸 수 있다.
     - cron: '17 0 * * 1'
@@ -37,3 +37,8 @@ jobs:
           tar -xzf deny.tar.gz -C "$HOME/.cargo/bin" --strip-components=1 "$name/cargo-deny"
 
       - run: cargo deny check
+
+      - name: 제3자 고지
+        if: '!cancelled()'
+        shell: pwsh
+        run: ./scripts/third_party_notices.ps1 -Check
