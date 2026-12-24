@@ -25,6 +25,7 @@ mydocs/
   troubleshootings/ 다시 겪을 수 있는 문제의 원인과 해결 기록 (IME, GPUI API 변경 등)
   tech/             기술 조사, 스펙 메모
   manual/           작업 방식 안내서, 문서 템플릿(templates/)
+  images/           사용자 README의 화면 그림
 ```
 
 plans, working, report의 파일 이름 규칙은 [작업 절차 5절](manual/hyper_waterfall.md#5-문서-구조와-이름-규칙)에 있다.
