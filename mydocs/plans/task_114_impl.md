@@ -27,30 +27,30 @@
 
 **파일**: `crates/app/src/main_view.rs`(시험 모듈), 필요하면 `crates/app/src/fake_driver.rs`
 
-- [ ] **1. 재현**: 키를 넣은 뒤 GPUI 작업을 돌리기 전에 조회의 지연보다 오래 멈춰, `typing_on_while_loading_keeps_the_load`가 같은 모습(5초 안에 `email`이 나오지 않음)으로 실패하는지 본다. 재현 코드는 커밋하지 않는다
-- [ ] **2. 자동완성 시험**: `typing_on_while_loading_keeps_the_load`, `late_names_refill_open_menu`, `member_menu_opens_when_names_arrive_in_time`이 `catalog_delay` 대신 `hold_catalog_calls`로 순서를 정한다. 1의 멈춤을 넣어도 통과한다
-- [ ] **3. 닫기 시험**: `closing_during_read_cancels_and_closes`는 `hold_cancels`로 취소를 붙잡고 "취소를 보내는 중…"을 읽은 뒤 푼다. `close_wait_is_capped`의 위쪽 한도(2초)를 뺀다(`settle`이 5초로 막는다)
-- [ ] **4. 늦게 온 이름**: `closed_menu_does_not_open_late`는 요청한 지 1초가 지난 뒤에 풀어, 답이 온 다음 메뉴가 닫혀 있는지 본다
-- [ ] **5. 확인과 커밋**: 고친 시험을 CPU를 바쁘게 한 채 되풀이한다 → `Task #114: 1단계 - 시간에 기대는 시험`
+- [x] **1. 재현**: 키를 넣은 뒤 GPUI 작업을 돌리기 전에 조회의 지연보다 오래 멈춰, `typing_on_while_loading_keeps_the_load`가 같은 모습(5초 안에 `email`이 나오지 않음)으로 실패하는지 본다. 재현 코드는 커밋하지 않는다
+- [x] **2. 자동완성 시험**: `typing_on_while_loading_keeps_the_load`, `late_names_refill_open_menu`, `member_menu_opens_when_names_arrive_in_time`이 `catalog_delay` 대신 `hold_catalog_calls`로 순서를 정한다. 1의 멈춤을 넣어도 통과한다
+- [x] **3. 닫기 시험**: `closing_during_read_cancels_and_closes`는 `hold_cancels`로 취소를 붙잡고 "취소를 보내는 중…"을 읽은 뒤 푼다. `close_wait_is_capped`의 위쪽 한도(2초)를 뺀다(`settle`이 5초로 막는다)
+- [x] **4. 늦게 온 이름**: `closed_menu_does_not_open_late`는 요청한 지 1초가 지난 뒤에 풀어, 답이 온 다음 메뉴가 닫혀 있는지 본다
+- [x] **5. 확인과 커밋**: 고친 시험을 CPU를 바쁘게 한 채 되풀이한다 → `Task #114: 1단계 - 시간에 기대는 시험`
 
 ## 2단계: 의존성
 
 **파일**: `Cargo.lock`, 생성 `deny.toml`, 생성 `.github/workflows/deps.yml`
 
-- [ ] **1. 올리기**: `cargo update -p serde_json -p url -p p521 -p ecdsa`. 다른 크레이트가 함께 바뀌면 까닭을 본다
-- [ ] **2. `deny.toml`**: 라이선스 허용 목록(지금 쓰는 것만), 출처는 crates.io만, `chrono` 권고는 까닭을 적어 넘긴다. 내부 크레이트는 `publish = false`라 라이선스를 보지 않는다
-- [ ] **3. 워크플로**: `Cargo.lock`·`Cargo.toml`·`deny.toml`이 바뀐 push, 매주, 손으로 부를 때 `cargo deny check`
-- [ ] **4. 확인과 커밋**: `cargo deny check` 통과. 허용 목록에서 하나를 빼면 실패하는지 본다. 전체 시험, 앱의 지표 → `Task #114: 2단계 - 의존성 검사`
+- [x] **1. 올리기**: `cargo update -p serde_json -p url -p p521 -p ecdsa`. 다른 크레이트가 함께 바뀌면 까닭을 본다
+- [x] **2. `deny.toml`**: 라이선스 허용 목록(지금 쓰는 것만), 출처는 crates.io만, `chrono` 권고는 까닭을 적어 넘긴다. 내부 크레이트는 `publish = false`라 라이선스를 보지 않는다
+- [x] **3. 워크플로**: `Cargo.lock`·`Cargo.toml`·`deny.toml`이 바뀐 push, 매주, 손으로 부를 때 `cargo deny check`
+- [x] **4. 확인과 커밋**: `cargo deny check` 통과. 허용 목록에서 하나를 빼면 실패하는지 본다. 전체 시험, 앱의 지표 → `Task #114: 2단계 - 의존성 검사`
 
 ## 3단계: CI와 문서
 
 **파일**: `.github/workflows/ci.yml`, `mydocs/manual/hyper_waterfall.md`, `mydocs/tech/tech_stack.md`, `CLAUDE.md`(9절의 CI 설명 한 줄)
 
-- [ ] **1. SHA 고정**: `actions/checkout`, `Swatinem/rust-cache`, 2단계의 액션
-- [ ] **2. Windows 작업**: `main` push와 손으로 부를 때. clippy, Docker 없이 도는 시험(fmt는 Linux 작업과 결과가 같아 뺐다)
-- [ ] **3. 확인**: `actionlint`. 워크플로에 적은 명령을 Docker를 끊은 채 이 PC에서 그대로 돌린다
-- [ ] **4. 문서**: 무엇이 언제 도는지, 액션과 권고를 다루는 방법. 단계 보고서, 커밋 `Task #114: 3단계 - Windows CI`
+- [x] **1. SHA 고정**: `actions/checkout`, `Swatinem/rust-cache`, 2단계의 액션
+- [x] **2. Windows 작업**: `main` push와 손으로 부를 때. clippy, Docker 없이 도는 시험(fmt는 Linux 작업과 결과가 같아 뺐다)
+- [x] **3. 확인**: `actionlint`. 워크플로에 적은 명령을 Docker를 끊은 채 이 PC에서 그대로 돌린다
+- [x] **4. 문서**: 무엇이 언제 도는지, 액션과 권고를 다루는 방법. 단계 보고서, 커밋 `Task #114: 3단계 - Windows CI`
 
 ## 마무리: 최종 보고서와 PR
 
-- [ ] 최종 검토 → 보고서(이번 PR까지의 결과) → Linux → push와 PR(`refs #114`) → CI → 머지. 이슈는 릴리스 자동화 PR이 닫는다
+- [x] 최종 검토 → 보고서(이번 PR까지의 결과) → Linux → push와 PR(`refs #114`) → CI → 머지. 이슈는 릴리스 자동화 PR이 닫는다
