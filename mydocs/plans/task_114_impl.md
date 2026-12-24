@@ -47,7 +47,7 @@
 **파일**: `.github/workflows/ci.yml`, `mydocs/manual/hyper_waterfall.md`, `mydocs/tech/tech_stack.md`, `CLAUDE.md`(9절의 CI 설명 한 줄)
 
 - [ ] **1. SHA 고정**: `actions/checkout`, `Swatinem/rust-cache`, 2단계의 액션
-- [ ] **2. Windows 작업**: `main` push와 손으로 부를 때. fmt, clippy, Docker 없이 도는 시험
+- [ ] **2. Windows 작업**: `main` push와 손으로 부를 때. clippy, Docker 없이 도는 시험(fmt는 Linux 작업과 결과가 같아 뺐다)
 - [ ] **3. 확인**: `actionlint`. 워크플로에 적은 명령을 Docker를 끊은 채 이 PC에서 그대로 돌린다
 - [ ] **4. 문서**: 무엇이 언제 도는지, 액션과 권고를 다루는 방법. 단계 보고서, 커밋 `Task #114: 3단계 - Windows CI`
 

@@ -61,7 +61,9 @@ last_verified: 2026-12-02
 - 단계 보고서는 그 단계의 변경과 같은 커밋에 넣는다.
 - 코드가 생긴 뒤부터는 각 단계를 커밋하기 전에 `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`를 통과해야 한다.
 - **CI**(`.github/workflows/ci.yml`, #26): push할 때마다 GitHub Actions의 Linux 러너(`ubuntu-24.04`)가 같은 세 확인을 돈다(fmt는 `--check`, clippy와 test는 `--locked`). 드라이버 통합 테스트는 러너의 Docker로 돈다.
-  - Windows 전용 코드(`cfg(windows)`, 측정용 빌드 `frame-probe`)는 보지 않는다. 그래서 커밋 전 로컬 확인을 대신하지 않는다.
+  - 작업 브랜치의 push에서는 Windows 전용 코드(`cfg(windows)`)를 보지 않는다. 그래서 커밋 전 로컬 확인을 대신하지 않는다. 측정용 빌드(`frame-probe`)는 어디서도 보지 않는다.
+  - Windows 러너는 `main`에 머지할 때와 손으로 부를 때(`gh workflow run ci.yml --ref <브랜치>`) clippy와 Docker 없이 도는 테스트를 돈다(#114).
+  - 의존성을 바꾸면 `deps.yml`이 보안 권고, 라이선스, 출처를 본다. 실패했을 때 할 일은 [기술 스택](../tech/tech_stack.md#의존성-검사)에 있다.
   - CI는 그때의 최신 Rust stable을 쓴다. 이 PC의 툴체인이 뒤처지면 CI에서만 새 경고가 나온다. `rustup update stable`로 맞춘다.
 
 ## 3. 문서에 담을 내용

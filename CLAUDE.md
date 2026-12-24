@@ -86,7 +86,7 @@ cargo run -p dadb-app
 cargo test --workspace             # 드라이버 통합 테스트는 Docker가 켜져 있어야 한다
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-# CI(.github/workflows/ci.yml)가 push마다 Linux에서 위 셋을 돈다. Windows 전용 코드는 보지 않아 로컬 확인을 대신하지 않는다
+# CI(.github/workflows/ci.yml)가 push마다 Linux에서 위 셋을 돈다. Windows는 main에 머지할 때만 돌아 로컬 확인을 대신하지 않는다
 gh run list --branch <브랜치> --limit 3  # CI 결과
 pwsh scripts/run_in_child.ps1 scripts/compare_perf.ps1 -Base <main의 exe> -Branch <브랜치의 exe> [-Metrics startup,memory,cancel,scroll] [-Connect <...> -Password <...> -Container <...>]  # main과 번갈아 재고 나빠졌는지 본다
 pwsh scripts/measure_startup.ps1   # 콜드 스타트. 먼저 cargo build --release -p dadb-app. 아래 측정도 run_in_child.ps1로 자식 세션에서 돌린다
