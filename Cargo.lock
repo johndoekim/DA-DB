@@ -1814,6 +1814,7 @@ dependencies = [
  "dadb-core",
  "dadb-drivers",
  "dadb-ssh",
+ "embed-resource",
  "encoding_rs",
  "flate2",
  "gpui-kit",

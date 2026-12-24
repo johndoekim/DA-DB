@@ -1,0 +1,30 @@
+// 실행 파일의 아이콘과 버전 정보(#113). 버전은 build.rs가 Cargo.toml의 값을 넘긴다.
+// 매니페스트(고해상도, 공용 컨트롤)는 GPUI가 넣는다.
+#pragma code_page(65001)
+
+// GPUI가 번호 1을 창 아이콘으로 읽는다. 파일 탐색기도 번호가 가장 작은 아이콘을 보인다.
+1 ICON "dadb.ico"
+
+1 VERSIONINFO
+FILEVERSION DADB_VERSION_NUMBERS
+PRODUCTVERSION DADB_VERSION_NUMBERS
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041204b0"
+    BEGIN
+      VALUE "ProductName", "DA-DB"
+      VALUE "FileDescription", "DA-DB"
+      VALUE "ProductVersion", DADB_VERSION_TEXT
+      VALUE "FileVersion", DADB_VERSION_TEXT
+      VALUE "InternalName", "dadb-app"
+      VALUE "OriginalFilename", "DA-DB.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0412, 0x04b0
+  END
+END

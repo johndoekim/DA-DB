@@ -1,0 +1,4 @@
+# C 런타임을 실행 파일에 넣는다(#113). VC++ 재배포 패키지를 깔지 않은 PC에서도 실행 파일 하나로 뜬다.
+# 개발 빌드와 배포 빌드가 같도록 배포 스크립트가 아니라 여기에 둔다.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

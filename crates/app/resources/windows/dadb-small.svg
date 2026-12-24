@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 작은 크기(16~24px)의 앱 아이콘(#113). 16px에서 선이 픽셀에 맞는다. -->
+  <rect width="16" height="16" rx="3" fill="#0f5f59"/>
+  <g fill="#ffffff">
+    <rect x="2" y="3" width="9" height="3" rx="1"/>
+    <rect x="2" y="7" width="9" height="3" rx="1"/>
+    <rect x="2" y="11" width="9" height="3" rx="1"/>
+  </g>
+  <rect x="12" y="3" width="2" height="11" fill="#fbbf24"/>
+</svg>
