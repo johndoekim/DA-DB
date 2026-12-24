@@ -2,7 +2,7 @@
 kind: decision
 status: active
 canonical: mydocs/tech/tech_stack.md
-last_verified: 2026-12-21
+last_verified: 2026-12-23
 ---
 
 # 기술 스택
@@ -20,7 +20,8 @@ DB 드라이버는 표에 적힌 것도 후보로 본다. 그 DB 작업을 시�
 | MySQL/MariaDB | `mysql_common` =0.38.2(기본 기능 끔) + 드라이버가 직접 짠 연결 | #27에서 정했다. 패킷 해석과 인증 암호만 `mysql_common`(네트워크 입출력이 없는 크레이트)에 맡기고, 연결·주고받기는 tokio로 직접 한다. `mysql_async`와 `sqlx-mysql`은 다중 문장과 LOCAL INFILE을 끌 수 없고(`sqlx`는 서버 측 취소도 없다), TLS 검증과 공급자 설정이 PostgreSQL과 달라진다. 직접 짜서 능력 플래그를 정하고, `next_chunk`가 당길 때만 행을 읽고, TLS를 공용 크레이트로 맞춘다. 취소는 새 연결로 `KILL QUERY`. 새 외부 패키지는 `mysql_common`, `sha1`, `btoi`, `saturating`, `num-bigint` 0.5(RSA)이고 C 빌드 도구가 필요 없다(`flate2`는 `rust_backend`). 실행 파일 +471,552 B(+1.0%). 0.x라 올릴 때는 따로 커밋한다. 근거는 [Task #27 수행계획서](../plans/task_27.md) 4.1절 |
 | SQLite | `rusqlite` =0.43.0(기본 기능 끔, `bundled`·`hooks`) + 연결마다 전용 스레드 | #28에서 정했다. SQLite 3.54.1을 함께 빌드한다(C 컴파일러는 `ring`이 이미 쓴다). 취소 핸들(`sqlite3_interrupt`), 잠금 대기 처리기, 진행 처리기, 둘째 문장 거절이 공개 API에 있다. 드라이버의 `unsafe`는 UTF-8이 아닌 열 이름을 읽는 파일 하나(`names.rs`)뿐이다. `sqlx-sqlite`는 안에서 같은 C 라이브러리를 쓰면서 의존성이 더 많고 PostgreSQL·MySQL에서 `sqlx`를 쓰지 않아 공유 이점이 없다. `turso`(Rust로 다시 쓴 SQLite)는 0.8.4(2026-12 확인)라 사용자 DB 파일을 맡기기에 이르다. 새 외부 패키지는 `rusqlite`, `libsqlite3-sys`, `fallible-iterator` 0.3, `fallible-streaming-iterator`, `vcpkg`(빌드 때만)다. 실행 파일 +1,901,056 B(+4.1%). 0.x라 올릴 때는 따로 커밋하고, 올리면 키워드 테스트(`tests/keywords.rs`)가 목록이 맞는지 본다. 근거는 [Task #28 수행계획서](../plans/task_28.md) 4.1절 |
 | 드라이버 통합 테스트 | `testcontainers-modules` (dev 전용) | 실제 DB를 Docker 컨테이너로 띄운다. `cargo test --workspace`에 Docker가 필요하다. MySQL 드라이버는 MySQL 9.7·MariaDB 12.3(그때의 LTS)에서 전체를, MySQL 8.4·MariaDB 11.8(이전 LTS)에서 연결·실행·취소·읽기 전용·예약어와 키워드를 시험한다(#27). SQLite 드라이버는 임시 폴더의 실제 파일로 시험하고 Docker가 필요 없다(#28) |
-| CI | GitHub Actions, `ubuntu-24.04` 러너 하나 | #26에서 정했다(`.github/workflows/ci.yml`). push할 때마다 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`를 돈다. 드라이버 통합 테스트는 러너의 Docker로 돈다. Rust는 그때의 최신 stable이고, 빌드 캐시는 `Swatinem/rust-cache`다(캐시 사용 약 6분, 없으면 약 16분). GPUI가 Linux에서 쓰는 시스템 패키지: `pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev`. Windows 러너는 두지 않았다. Windows 러너의 Docker는 Linux 이미지(`postgres`)를 띄우지 못하고, Windows 전용 코드(`cfg(windows)`)는 단계마다 이 PC에서 확인한다([Task #26 수행계획서](../plans/task_26.md) 3절) |
+| CI | GitHub Actions, `ubuntu-24.04`와 `windows-2025` 러너 | #26에서 정했다(`.github/workflows/ci.yml`). push할 때마다 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`를 돈다. 드라이버 통합 테스트는 러너의 Docker로 돈다. Rust는 그때의 최신 stable이고, 빌드 캐시는 `Swatinem/rust-cache`다(캐시 사용 약 6분, 없으면 약 16분). GPUI가 Linux에서 쓰는 시스템 패키지: `pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev`. Windows 러너는 #114에서 더했다. `main`에 머지할 때와 손으로 부를 때(`gh workflow run ci.yml --ref <브랜치>`) clippy와 Docker 없이 도는 테스트를 돈다. 비공개 저장소는 Windows 러너의 사용 시간을 두 배로 세고, Windows 러너의 Docker는 Linux 이미지(`postgres`)를 띄우지 못하기 때문이다([Task #114 수행계획서](../plans/task_114.md) 3절). 작업 브랜치의 Windows 전용 코드(`cfg(windows)`)는 단계마다 이 PC에서 확인한다 |
+| 의존성 검사 | `cargo-deny` 0.22.3 | #114에서 정했다. 보안 권고, 라이선스, 출처를 `deny.toml` 하나로 본다. 아래 [의존성 검사](#의존성-검사) |
 | SQL Server | 드라이버가 TDS 7.4를 직접 말한다 + `encoding_rs` | #76에서 정했다. #59에서 고른 `tiberius-ng`를 쓰지 않기로 바꿨다. `tiberius-ng` 0.14.0(2026-12-19 확인)은 행 수와 트랜잭션 상태를 주지 않고, `execute`가 `sp_executesql`이라 `#임시`·`USE`·`SET`이 세션에 남지 않고, 인증서 실패가 글뿐이고, 검증하지 않는 TLS 모드에는 프로세스 기본 암호 공급자가 필요하다. 원래 `tiberius`(prisma)는 API가 같고 aws-lc-rs를 켠다. Microsoft의 `mssql-tds`는 TCP를 스스로 열어 SSH 터널을 넣을 수 없고 TLS가 Schannel·OpenSSL이다. 필요한 프로토콜은 로그인, SQL 배치, 결과 토큰, Attention뿐이고 공개 명세([MS-TDS](https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/))가 있어 MySQL 드라이버(#27)처럼 직접 짰다. TLS는 공용 크레이트 `dadb-driver-net`을 쓴다. 새 외부 패키지는 없다(`encoding_rs`는 GPUI와 파일 인코딩(#81)이 이미 쓴다). 통합 테스트는 2022를 자동으로, 2017과 2025는 `--include-ignored`로 돈다(이미지가 크다). 근거는 [Task #76 수행계획서](../plans/task_76.md) 3.1절, 동작은 [아키텍처](architecture.md#sql-server-드라이버의-연결과-실행) |
 | Oracle | `oracledb` (Oracle 공식) | Phase 4(#78, 2026-12-24에 Phase 3에서 옮겼다), **시작 조건이 있다**: 다른 스레드에서 실행 중인 호출을 멈추는 공개 API가 생기면 시작한다(#59에서 작업지시자가 정했다). 순수 Rust 드라이버라 Instant Client가 필요 없어 기본 빌드에 넣는 것이 목표다. #59에서 다시 확인했다(2026-12-07). 26.0.0-beta.6(2026-11-12)이고 몇 주마다 베타를 낸다. 취소 API가 없다. `set_call_timeout`은 호출 전에 걸어야 하고, 실행 중에 부르면 같은 잠금에 막혀 호출이 끝날 때까지 기다린다. 업스트림 [#24](https://github.com/oracle/rust-oracledb/issues/24)가 열려 있고, 관리자는 async API와 함께 풀겠다고 했다(2026-09-20). 다른 세션의 `ALTER SYSTEM CANCEL SQL`은 beta.6부터 듣지만 보통 사용자에게 없는 권한이 필요하다. API가 동기라 SQLite처럼 연결마다 전용 스레드를 둔다. `rustls`를 기본 기능으로 가져와 aws-lc-rs가 따라오고, 루트 인증서는 내장 목록(`webpki-roots`)이다. 시작할 때 다시 본다. 읽기 전용은 `SET TRANSACTION READ ONLY`가 트랜잭션마다 걸어야 하는 것으로 보여 #78 첫 단계에서 확인한다(#59 최종 검토. 확인하지 않았다). 다른 안인 `oracle`(ODPI-C 기반, 실행 시 Instant Client 필요)은 `break_execution`으로 취소할 수 있지만 마지막 커밋이 2025-03이다. 통합 테스트 이미지는 `gvenzl/oracle-free:23-slim-faststart`(비공식, testcontainers 모듈 `oracle`)이고 amd64 압축 1,333 MB다 |
 | ClickHouse | `clickhouse` | Phase 4 |
@@ -34,3 +35,19 @@ DB 드라이버는 표에 적힌 것도 후보로 본다. 그 DB 작업을 시�
 | 설정 | `serde` + `toml` 1, `dirs` | 연결 목록 `connections.toml`(`dadb-config`, #18). 실행 파일 몫은 `toml` 약 32 KB. OS 설정 폴더는 `dirs::config_dir()` |
 
 UI 프레임워크로 GPUI를 고른 이유는 [배경 조사](background_research.md#ui-프레임워크-비교-gpui를-고른-이유)에 있다.
+
+## 의존성 검사
+
+`.github/workflows/deps.yml`이 `cargo deny check`를 돈다. `Cargo.toml`·`Cargo.lock`·`deny.toml`이 바뀐 push, 매주 월요일 아침, 손으로 부를 때다. 이 PC에서는 같은 판을 설치해(`cargo install --locked cargo-deny@0.22.3`) 같은 명령으로 돈다.
+
+실패하면 다음과 같이 한다.
+
+| 실패 | 할 일 |
+|---|---|
+| 보안 권고(`advisories`) | 고친 판으로 올린다(`cargo update -p <크레이트>`). 올라가지 않으면 함께 올릴 크레이트를 찾는다(`cargo update -p <크레이트> --precise <판> --dry-run`). 고친 판이 없으면 우리가 그 코드를 쓰는지 보고, 쓰지 않을 때만 `deny.toml`의 `ignore`에 까닭과 지울 때를 적는다 |
+| 배포가 철회된 판(`yanked`, 경고) | 다음에 의존성을 고칠 때 올린다 |
+| 라이선스(`licenses`) | 실행 파일로 배포할 수 있는지, 고지할 것이 있는지 보고 허용 목록에 더한다. GPL처럼 앱의 소스 공개를 요구하는 것은 넣기 전에 작업지시자에게 묻는다 |
+| 쓰지 않는 라이선스(`license-not-encountered`) | 허용 목록에서 지운다 |
+| 출처(`sources`) | crates.io의 크레이트로 바꾼다. git 의존성은 쓰지 않는다 |
+
+**GitHub 액션**은 커밋 SHA로 고정하고 판을 주석으로 적는다. 태그는 나중에 다른 코드로 옮길 수 있기 때문이다. 저절로 올라가지 않으므로 워크플로를 고칠 때 새 판이 있는지 본다. 태그가 가리키는 SHA는 `gh api repos/<주인>/<이름>/commits/<태그> --jq .sha`로 찾는다. `cargo-deny`를 올릴 때는 워크플로의 판과 SHA-256을 함께 바꾼다.

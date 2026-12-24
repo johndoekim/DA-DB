@@ -1,5 +1,7 @@
 //! 시험용 MySQL·MariaDB 컨테이너와 TLS 인증서. Docker가 필요하다.
 
+use std::time::Duration;
+
 use dadb_core::{NetworkTarget, Password, Route, TlsMode};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -23,6 +25,10 @@ pub const PASSWORD: &str = "dadb-test-pw";
 pub const DATABASE: &str = "test";
 
 const DOCKER_HINT: &str = "Docker가 켜져 있어야 한다: Docker Desktop을 켜고 다시 실행한다";
+
+/// 컨테이너가 준비될 때까지 기다리는 한도. `tests/common`과 같다. 여러 개를 함께 띄우면 기본 한도(60초)를 넘을 때가
+/// 있다(#75, #114).
+const STARTUP: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Server {
@@ -78,7 +84,8 @@ pub async fn start(server: Server, setup: Setup) -> Running {
             let mut image = Mysql::default()
                 .with_tag(tag)
                 .with_env_var("MYSQL_USER", USER)
-                .with_env_var("MYSQL_PASSWORD", PASSWORD);
+                .with_env_var("MYSQL_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP);
             for (path, bytes) in setup.files {
                 image = image.with_copy_to(path, bytes);
             }
@@ -91,7 +98,8 @@ pub async fn start(server: Server, setup: Setup) -> Running {
             let mut image = Mariadb::default()
                 .with_tag(tag)
                 .with_env_var("MARIADB_USER", USER)
-                .with_env_var("MARIADB_PASSWORD", PASSWORD);
+                .with_env_var("MARIADB_PASSWORD", PASSWORD)
+                .with_startup_timeout(STARTUP);
             for (path, bytes) in setup.files {
                 image = image.with_copy_to(path, bytes);
             }

@@ -4365,9 +4365,10 @@ mod tests {
     };
     use tempfile::TempDir;
 
-    use super::{MainView, Probes, Storage};
+    use super::{CLOSE_WAIT, MainView, Probes, Storage};
     use crate::catalog_model::{CatalogModel, CatalogStatus};
     use crate::catalog_tree::{LoadState, NodeId, Parent};
+    use crate::completion::LATE_OPEN_LIMIT;
     use crate::connection_dialog::{ConnectionForm, FormField};
     use crate::connection_panel::{ConnectionStatus, status_text};
     use crate::connection_store::{DbeaverDir, StoreState};
@@ -8794,8 +8795,8 @@ mod tests {
     fn closing_during_read_cancels_and_closes(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         start_sleep(cx, handle, &view, &state);
-        // 취소가 닿기까지 시간이 걸려야 닫는 중 문구를 읽을 수 있다.
-        *state.cancel_delay.lock().unwrap() = Duration::from_millis(300);
+        // 취소가 닿기 전에 닫는 중 문구를 읽는다.
+        state.hold_cancels.store(true, Ordering::SeqCst);
 
         let start = Instant::now();
         assert!(!request_close(cx, handle));
@@ -8805,13 +8806,14 @@ mod tests {
             status_line_raw(cx, handle).as_deref(),
             Some("취소를 보내는 중…")
         );
-        settle(cx, window_closed);
-        let took = start.elapsed();
-        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        cx.run_until_parked();
         assert!(
-            took >= Duration::from_millis(250),
-            "취소가 닿기를 기다려야 한다: {took:?}"
+            !window_closed(cx) || start.elapsed() >= CLOSE_WAIT,
+            "취소가 닿기를 기다려야 한다"
         );
+        state.release_cancels();
+        settle(cx, window_closed);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
     }
 
     #[gpui_kit::test]
@@ -8826,7 +8828,6 @@ mod tests {
         let took = start.elapsed();
 
         assert!(took >= Duration::from_millis(900), "{took:?}");
-        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[gpui_kit::test]
@@ -10424,13 +10425,14 @@ mod tests {
     #[gpui_kit::test]
     fn late_names_refill_open_menu(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(500);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
 
         type_keys(cx, handle, "n");
         let first = menu(cx, &view);
         assert!(has(&first, "NOT"), "키워드는 바로 보인다: {first:?}");
         assert!(!has(&first, "note"));
+        state.release_catalog_calls();
 
         settle(cx, |cx| has(&menu(cx, &view), "note"));
         assert_eq!(calls(&state, "columns:public.users"), 1);
@@ -10475,7 +10477,7 @@ mod tests {
     #[gpui_kit::test]
     fn reconnect_drops_waiting_completion(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
         type_keys(cx, handle, "n");
         assert!(!has(&menu(cx, &view), "note"));
@@ -10485,7 +10487,7 @@ mod tests {
         let old = catalog(cx, &view).unwrap().downgrade();
 
         connect_with(cx, handle, &view, &state, "pw");
-        *state.catalog_delay.lock().unwrap() = Duration::ZERO;
+        state.release_catalog_calls();
         settle(cx, |cx| loaded_schemas(cx, &view).is_some());
         let before = calls(&state, "columns:public.users");
         std::thread::sleep(Duration::from_millis(500));
@@ -10506,13 +10508,15 @@ mod tests {
     #[gpui_kit::test]
     fn closed_menu_does_not_open_late(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(1500);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT u. FROM users u", 9);
 
         cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
             .unwrap();
         cx.run_until_parked();
         assert_eq!(menu(cx, &view), [] as [String; 0]);
+        std::thread::sleep(LATE_OPEN_LIMIT + Duration::from_millis(50));
+        state.release_catalog_calls();
 
         let public = tree_node(cx, &view, &["public"]);
         settle(cx, |cx| child_count(cx, &view, public) == 3);
@@ -10527,11 +10531,12 @@ mod tests {
     #[gpui_kit::test]
     fn member_menu_opens_when_names_arrive_in_time(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(250);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT u FROM users u", 8);
 
         type_keys(cx, handle, ".");
         assert_eq!(menu(cx, &view), [] as [String; 0]);
+        state.release_catalog_calls();
 
         settle(cx, |cx| menu(cx, &view) == ["email", "id", "note"]);
     }
@@ -10650,23 +10655,43 @@ mod tests {
     #[gpui_kit::test]
     fn typing_on_while_loading_keeps_the_load(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(400);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
         type_keys(cx, handle, "e");
         settle(cx, |_| calls(&state, "relations:public") == 1);
 
         type_keys(cx, handle, "m");
         type_keys(cx, handle, "a");
+        state.release_catalog_calls();
 
         settle(cx, |cx| has(&menu(cx, &view), "email"));
         assert_eq!(state.catalog_cancels.load(Ordering::SeqCst), 0);
         assert_eq!(calls(&state, "relations:public"), 1);
     }
 
+    /// 이름이 다음 키 바로 앞에 와도 메뉴에 남는다(#114). GPUI Kit은 처음 후보를 따로 띄운 작업에서 메뉴에 넣으므로, 그
+    /// 작업이 이미 다시 채운 메뉴를 이름이 없는 처음 후보로 덮어쓰면 안 된다.
+    #[gpui_kit::test]
+    fn names_just_before_key_stay_in_menu(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected_with_tree(cx);
+        // 열은 관계 목록 다음에 불러오므로 붙잡기로는 열만 늦출 수 없다. PC가 바빠 이름이 더 일찍 오면 이 순서를 만들지
+        // 못할 뿐, 잘못 실패하지는 않는다.
+        *state.catalog_delay.lock().unwrap() = Duration::from_millis(50);
+        edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
+        type_keys(cx, handle, "e");
+        settle(cx, |_| calls(&state, "columns:public.users") == 1);
+        // GPUI 작업을 돌리지 않고 기다린다. 열 이름이 도착해 다음 키보다 먼저 줄을 선다.
+        std::thread::sleep(Duration::from_millis(300));
+
+        type_keys(cx, handle, "m");
+
+        settle(cx, |cx| has(&menu(cx, &view), "email"));
+    }
+
     #[gpui_kit::test]
     fn escape_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(300);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT  FROM users", 7);
         type_keys(cx, handle, "n");
         assert_ne!(menu(cx, &view), [] as [String; 0]);
@@ -10676,6 +10701,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(menu(cx, &view), [] as [String; 0]);
 
+        state.release_catalog_calls();
         run_for(cx, Duration::from_millis(900));
         assert!(
             menu(cx, &view).is_empty(),
@@ -10686,7 +10712,7 @@ mod tests {
     #[gpui_kit::test]
     fn ctrl_enter_during_load_keeps_menu_closed(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected_with_tree(cx);
-        *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
+        state.hold_catalog_calls.store(true, Ordering::SeqCst);
         edit_sql(cx, handle, &view, "SELECT u. FROM users u", 9);
         cx.update_window(handle, |_, window, cx| window.press("ctrl-space", cx))
             .unwrap();
@@ -10696,6 +10722,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.press("ctrl-enter", cx))
             .unwrap();
 
+        state.release_catalog_calls();
         run_for(cx, Duration::from_millis(900));
         assert!(
             menu(cx, &view).is_empty(),

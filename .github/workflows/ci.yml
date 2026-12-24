@@ -1,5 +1,7 @@
 # push마다 Linux에서 fmt, clippy, 테스트를 돈다(#26). 드라이버 통합 테스트는 러너의 Docker로 컨테이너를 띄운다.
-# Windows 전용 코드(cfg(windows))는 보지 않으므로 커밋 전 로컬 확인을 대신하지 않는다(mydocs/manual/hyper_waterfall.md).
+# Windows에서는 main에 머지할 때와 손으로 부를 때 Docker 없이 도는 테스트를 돈다(#114).
+# 작업 브랜치에서는 Windows 전용 코드(cfg(windows))를 보지 않으므로 커밋 전 로컬 확인을 대신하지 않는다(mydocs/manual/hyper_waterfall.md).
+# 액션은 커밋 SHA로 고정한다. 올리는 방법은 mydocs/tech/tech_stack.md의 "의존성 검사"에 있다.
 name: CI
 
 on:
@@ -28,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # 빌드 스크립트와 테스트가 git 설정에 남은 토큰 옆에서 돌지 않게 한다.
           persist-credentials: false
@@ -52,7 +54,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # 테스트가 실패해도 빌드 결과를 남긴다. 고쳐서 다시 돌릴 때 처음부터 빌드하지 않는다.
           cache-on-failure: true
@@ -67,3 +69,31 @@ jobs:
       - name: 남은 디스크
         if: always()
         run: df -h /
+
+  windows:
+    name: Windows clippy, test
+    # 비공개 저장소는 Windows 러너의 사용 시간을 두 배로 센다. 브랜치에서 필요하면 `gh workflow run ci.yml --ref <브랜치>`로 부른다.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Windows 러너의 Docker는 Linux 이미지를 띄우지 못한다. 컨테이너를 쓰는 테스트(드라이버 셋과 ssh의 tests/, mysql의 lib)는
+      # Linux 작업이 돈다.
+      - name: Docker 없이 도는 테스트
+        run: cargo test --locked -p dadb-core -p dadb-config -p dadb-app -p dadb-drivers -p dadb-driver-net -p dadb-driver-sqlite
+      - name: 컨테이너를 쓰는 크레이트의 단위 테스트
+        run: cargo test --locked --lib -p dadb-driver-postgres -p dadb-driver-sqlserver -p dadb-ssh

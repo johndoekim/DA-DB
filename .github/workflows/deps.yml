@@ -1,0 +1,39 @@
+# 의존성의 보안 권고, 라이선스, 출처를 본다(#114, 설정은 deny.toml). 새 권고는 코드와 상관없이 나오므로 CI(ci.yml)와 나눈다.
+# 실패했을 때 할 일은 mydocs/tech/tech_stack.md의 "의존성 검사"에 있다.
+name: 의존성
+
+on:
+  push:
+    branches: ['**']
+    paths: ['**/Cargo.toml', Cargo.lock, deny.toml, .github/workflows/deps.yml]
+  schedule:
+    # 매주 월요일 9시 17분(한국 시간). 정각은 붐벼서 늦어지거나 건너뛸 수 있다.
+    - cron: '17 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 판을 올릴 때는 릴리스의 .sha256 파일 값으로 함께 바꾼다.
+      - name: cargo-deny 받기
+        env:
+          VERSION: 0.22.3
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          name="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+          curl -sSfL -o deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  deny.tar.gz" | sha256sum --check
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf deny.tar.gz -C "$HOME/.cargo/bin" --strip-components=1 "$name/cargo-deny"
+
+      - run: cargo deny check
