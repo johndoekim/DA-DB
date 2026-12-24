@@ -1,4 +1,4 @@
-//! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 지금 묶음은 `자동완성` 하나다. 묶음을 더하려면
+//! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `자동완성`과 `정보`(#116)다. 묶음을 더하려면
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
@@ -8,26 +8,35 @@
 
 use std::rc::Rc;
 
-use dadb_config::{CompletionSettings, Settings, SettingsProblem};
+use dadb_config::{Settings, SettingsProblem};
 use dadb_core::KeywordCaseMode;
+use gpui_kit::base::Link;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px, transparent_black,
 };
 
+use crate::build_info;
+use crate::diagnostics::OsVersion;
 use crate::settings::{AppSettings, SettingsFile};
+use crate::update::{NewVersion, Source};
 
 /// 창의 너비와 왼쪽 묶음 목록의 너비.
 const DIALOG_WIDTH: Pixels = px(680.);
 const SECTION_WIDTH: Pixels = px(140.);
+/// `정보`에서 이름(버전, 빌드, OS)의 너비.
+const ABOUT_LABEL_WIDTH: Pixels = px(48.);
 
 type LabelSelect = SelectState<SearchableVec<&'static str>>;
 type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
@@ -37,32 +46,35 @@ type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
 pub enum SettingsSection {
     #[default]
     Completion,
+    About,
 }
 
 impl SettingsSection {
     /// 목록 순서.
-    pub const ALL: [Self; 1] = [Self::Completion];
+    pub const ALL: [Self; 2] = [Self::Completion, Self::About];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Completion => "자동완성",
+            Self::About => "정보",
         }
     }
 
     const fn id(self) -> &'static str {
         match self {
             Self::Completion => "settings-section-completion",
+            Self::About => "settings-section-about",
         }
     }
 }
 
-/// 자동완성의 켜고 끄는 항목 하나.
+/// 켜고 끄는 항목 하나.
 struct Toggle {
     id: &'static str,
     label: &'static str,
     help: &'static str,
-    get: fn(&CompletionSettings) -> bool,
-    set: fn(&mut CompletionSettings, bool),
+    get: fn(&Settings) -> bool,
+    set: fn(&mut Settings, bool),
 }
 
 /// 키워드 대소문자 앞의 항목(저절로 띄우기, 하나면 바로 넣기).
@@ -71,15 +83,15 @@ const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
         id: "settings-auto-popup",
         label: "글자를 칠 때 저절로 띄우기",
         help: "끄면 Ctrl+Space로만 띄운다. 띄운 메뉴는 이어 치는 글자로 좁혀진다",
-        get: |settings| settings.auto_popup,
-        set: |settings, on| settings.auto_popup = on,
+        get: |settings| settings.completion.auto_popup,
+        set: |settings, on| settings.completion.auto_popup = on,
     },
     Toggle {
         id: "settings-single-insert",
         label: "후보가 하나면 Ctrl+Space로 바로 넣기",
         help: "끄면 후보가 하나여도 메뉴를 띄운다",
-        get: |settings| settings.single_insert,
-        set: |settings, on| settings.single_insert = on,
+        get: |settings| settings.completion.single_insert,
+        set: |settings, on| settings.completion.single_insert = on,
     },
 ];
 
@@ -89,24 +101,33 @@ const TOGGLES_AFTER_CASE: [Toggle; 3] = [
         id: "settings-table-alias",
         label: "FROM·JOIN 관계에 별칭 붙이기",
         help: "users를 고르면 users u로 넣는다",
-        get: |settings| settings.table_alias,
-        set: |settings, on| settings.table_alias = on,
+        get: |settings| settings.completion.table_alias,
+        set: |settings, on| settings.completion.table_alias = on,
     },
     Toggle {
         id: "settings-space-after",
         label: "넣은 뒤 공백 붙이기",
         help: "커서 뒤가 공백이나 닫는 글자면 켜 두어도 붙이지 않는다",
-        get: |settings| settings.space_after,
-        set: |settings, on| settings.space_after = on,
+        get: |settings| settings.completion.space_after,
+        set: |settings, on| settings.completion.space_after = on,
     },
     Toggle {
         id: "settings-functions",
         label: "함수·타입 후보",
         help: "식에는 내장·사용자 함수를, ::와 CAST(… AS 뒤와 열 정의에는 타입을 낸다. 끄면 키워드와 이름만 낸다",
-        get: |settings| settings.functions,
-        set: |settings, on| settings.functions = on,
+        get: |settings| settings.completion.functions,
+        set: |settings, on| settings.completion.functions = on,
     },
 ];
+
+/// `정보`의 새 버전 확인.
+const UPDATE_TOGGLE: Toggle = Toggle {
+    id: "settings-update-check",
+    label: "새 버전 알리기",
+    help: "앱을 켤 때 GitHub에서 한 번 확인한다. 앱 이름과 버전만 보낸다",
+    get: |settings| settings.update.check,
+    set: |settings, on| settings.update.check = on,
+};
 
 /// 키워드 대소문자 고르는 상자의 순서.
 const KEYWORD_CASES: [KeywordCaseMode; 3] = [
@@ -125,6 +146,60 @@ const fn keyword_case_label(mode: KeywordCaseMode) -> &'static str {
 
 const KEYWORD_CASE_HELP: &str =
     "자동은 친 글자와 앞 키워드의 대소문자를 따른다. 내장 함수·타입 이름에도 쓴다";
+
+/// 브라우저로 여는 바깥 링크. `component::link::Link`는 포커스를 받지 않아 키보드로 열 수 없으므로 바탕 `Link`에 모양을 준다.
+fn external_link(
+    id: &'static str,
+    label: &'static str,
+    url: String,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let (color, hover, ring) = (theme.link, theme.link.opacity(0.8), theme.ring);
+    div().id(id).test_support().child(
+        Link::new((id, 0usize))
+            .href(url)
+            .open_with(|url, _, _, cx| cx.open_url(url))
+            .accessibility_label(label)
+            .border_1()
+            .border_color(transparent_black())
+            .rounded(theme.radius)
+            .text_sm()
+            .text_color(color)
+            .underline()
+            .cursor_pointer()
+            .hover(move |style| style.text_color(hover))
+            .focus_visible(move |style| style.border_color(ring))
+            .child(label),
+    )
+}
+
+/// `정보`의 줄: 이름, 값의 id, 값.
+fn about_rows() -> [(&'static str, &'static str, String); 3] {
+    [
+        (
+            "버전",
+            "settings-about-version",
+            build_info::VERSION.to_owned(),
+        ),
+        (
+            "빌드",
+            "settings-about-build",
+            build_info::build_label().to_owned(),
+        ),
+        ("OS", "settings-about-os", OsVersion::current().label()),
+    ]
+}
+
+/// 문제를 알릴 때 붙여 넣을 글.
+fn about_text() -> String {
+    format!(
+        "DA-DB {}\n빌드: {}\nOS: {}\n",
+        build_info::VERSION,
+        build_info::build_label(),
+        OsVersion::current().label()
+    )
+}
 
 /// 이 빌드가 고쳐 쓸 수 없는 설정 파일이면 그 안내. 저장해도 이번 실행에만 쓴다.
 fn file_notice(file: SettingsFile) -> Option<String> {
@@ -155,6 +230,8 @@ pub struct SettingsForm {
     file: SettingsFile,
     section: SettingsSection,
     keyword_case: Entity<LabelSelect>,
+    /// 배포 위치. 없는 빌드에서는 새 버전 확인과 바깥 링크를 보이지 않는다.
+    source: Option<Source>,
     /// 저장하는 중이다. [저장]을 막는다.
     saving: bool,
     /// 파일에 쓰지 못한 까닭. 다시 [저장]할 수 있다.
@@ -206,14 +283,17 @@ impl SettingsForm {
                 form.loaded(current.settings, current.file, window, cx);
             }
         });
+        // 창을 연 채로 새 버전을 찾으면 `정보`에 바로 보인다.
+        let on_version = cx.observe_global::<NewVersion>(|_, cx| cx.notify());
         Self {
             draft: settings,
             file,
             section: SettingsSection::Completion,
             keyword_case,
+            source: Source::configured(),
             saving: false,
             error: None,
-            _subscriptions: vec![on_case, on_load],
+            _subscriptions: vec![on_case, on_load, on_version],
         }
     }
 
@@ -301,9 +381,9 @@ impl SettingsForm {
             .child(
                 Checkbox::new(toggle.id)
                     .label(toggle.label)
-                    .checked((toggle.get)(&self.draft.completion))
+                    .checked((toggle.get)(&self.draft))
                     .on_click(cx.listener(move |form, checked: &bool, _, cx| {
-                        (toggle.set)(&mut form.draft.completion, *checked);
+                        (toggle.set)(&mut form.draft, *checked);
                         cx.notify();
                     })),
             )
@@ -327,10 +407,82 @@ impl SettingsForm {
         rows
     }
 
+    /// 버전, 빌드, OS와 그것을 복사하는 단추. 배포 위치가 있는 빌드에는 새 버전 확인과 바깥 링크를 더한다.
+    fn render_about(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let rows = about_rows().map(|(label, id, value)| {
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w(ABOUT_LABEL_WIDTH)
+                        .flex_none()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(Label::new(value).id(id))
+        });
+        let feedback = self.source.map(|source| {
+            external_link(
+                "settings-feedback",
+                "문제 알리기",
+                source.feedback_url(),
+                cx,
+            )
+        });
+        let new_version = self
+            .source
+            .zip(NewVersion::get(cx))
+            .map(|(source, version)| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Label::new(format!("새 버전 {version}"))
+                            .text_sm()
+                            .id("settings-new-version"),
+                    )
+                    .child(external_link(
+                        "settings-download",
+                        "내려받기",
+                        source.download_url(),
+                        cx,
+                    ))
+            });
+        let check = self.source.map(|_| self.render_toggle(&UPDATE_TOGGLE, cx));
+        v_flex()
+            .gap_3()
+            .child(v_flex().gap_1().children(rows))
+            .child(
+                h_flex()
+                    .gap_3()
+                    // 단추의 안쪽 여백만큼 당겨 아이콘을 위 글자와 맞춘다.
+                    .child(
+                        div().ml_neg_2().child(
+                            Clipboard::new("settings-about-copy")
+                                .small()
+                                .label("복사")
+                                .accessibility_label("버전 정보 복사")
+                                .value(about_text()),
+                        ),
+                    )
+                    .children(feedback),
+            )
+            .children(new_version)
+            .children(check)
+    }
+
+    /// 배포 위치가 있는 빌드처럼 보이게 한다.
+    #[cfg(test)]
+    pub fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.source = Some(source);
+        cx.notify();
+    }
+
     /// 고른 묶음의 항목.
-    fn render_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_section(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         match self.section {
+            SettingsSection::About => self.render_about(cx),
             SettingsSection::Completion => v_flex()
                 .gap_3()
                 .children(self.render_toggles(&TOGGLES_BEFORE_CASE, cx))

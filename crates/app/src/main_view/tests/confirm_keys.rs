@@ -12,8 +12,8 @@ use super::{
     settle, start_write_sleep, type_and_run, wait_gone, wait_saved, wait_shown, window_closed,
 };
 
-/// 확인 창에서 Tab으로 닿을 수 있는 컨트롤보다 많은 수. 한 바퀴를 넘게 돈다.
-const TAB_ROUND: usize = 6;
+/// 확인 창과 설정 창에서 Tab으로 닿을 수 있는 컨트롤보다 많은 수. 한 바퀴를 넘게 돈다.
+const TAB_ROUND: usize = 12;
 
 /// 키 처리와 뒤따르는 일을 끝낸다.
 fn let_settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
@@ -24,7 +24,7 @@ fn let_settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
 }
 
 /// `id` 단추에 포커스가 갈 때까지 Tab을 누른다.
-fn tab_to(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
+pub(super) fn tab_to(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
     for _ in 0..TAB_ROUND {
         press(cx, handle, "tab");
         let focused = cx

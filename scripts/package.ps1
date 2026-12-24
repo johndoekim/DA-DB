@@ -58,7 +58,7 @@ function Get-ImportedDll([string]$path) {
 $SystemDlls = @(
   'advapi32', 'bcrypt', 'bcryptprimitives', 'combase', 'comctl32', 'crypt32', 'd3d11', 'dcomp', 'dwmapi', 'dwrite', 'dxgi',
   'gdi32', 'gdiplus', 'icuuc', 'imm32', 'kernel32', 'ntdll', 'ole32', 'oleaut32', 'shell32', 'uiautomationcore', 'user32',
-  'userenv', 'winmm', 'ws2_32'
+  'userenv', 'winhttp', 'winmm', 'ws2_32'
 )
 
 function Get-UnexpectedDll([string[]]$names, [string[]]$allowed) {
@@ -87,7 +87,14 @@ function Find-InnoSetup([string]$given) {
 
 $iscc = Find-InnoSetup $InnoSetup
 if (-not $Exe) {
-  cargo build --release --locked -p dadb-app --manifest-path (Join-Path $root 'Cargo.toml')
+  # 설정 창의 `정보`와 기록에 넣을 커밋. 커밋하지 않은 것이 있으면 그렇다고 적는다.
+  $commit = git -C $root rev-parse --short=10 HEAD
+  if ($LASTEXITCODE -ne 0) { throw '커밋을 알 수 없다' }
+  if (git -C $root status --porcelain) { $commit += '-dirty' }
+  $before = $env:DADB_BUILD_COMMIT
+  $env:DADB_BUILD_COMMIT = $commit
+  try { cargo build --release --locked -p dadb-app --manifest-path (Join-Path $root 'Cargo.toml') }
+  finally { $env:DADB_BUILD_COMMIT = $before }
   if ($LASTEXITCODE -ne 0) { throw '빌드가 실패했다' }
   $target = $env:CARGO_TARGET_DIR ? $env:CARGO_TARGET_DIR : (Join-Path $root 'target')
   $Exe = Join-Path $target 'release/dadb-app.exe'

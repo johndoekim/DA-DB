@@ -40,6 +40,7 @@ jobs:
           rustup default stable
 
       # 캐시를 쓰지 않는다. 다른 실행이 남긴 결과가 배포본에 섞이지 않게 한다.
+      # 배포 위치가 정해지면 여기에 env로 DADB_REPOSITORY(주인/이름)를 넣는다. 그 전에는 새 버전 확인이 없는 빌드다(#116).
       - name: 패키지 만들기
         run: ./scripts/package.ps1
 

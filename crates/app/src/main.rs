@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build_info;
 mod cancel_gate;
 mod cancel_probe;
 mod catalog_model;
@@ -66,6 +67,7 @@ mod theme;
 #[cfg(feature = "frame-probe")]
 mod thread_usage;
 mod tunnel;
+mod update;
 mod value_panel;
 mod view_reuse;
 

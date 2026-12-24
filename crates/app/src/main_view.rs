@@ -100,11 +100,13 @@ use crate::startup_probe::record_ready;
 use crate::tab_item::tab_item;
 use crate::theme::{danger_text, fix_danger_button, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
+use crate::update::Source;
 use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
 
 mod crash_note;
 mod header;
+mod update_note;
 
 use header::{HeaderContent, WorkHeader};
 
@@ -501,6 +503,9 @@ impl MainView {
         load_settings(settings_store.as_ref(), cx).detach();
         if let Some((io, dir)) = crash_records {
             crash_note::show_new_records(&io, dir, window, cx);
+        }
+        if let Some(source) = Source::configured() {
+            update_note::check_later(source, window, cx);
         }
         let (title, watchers) = Self::watch_window(&workspace, &store, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
@@ -4426,6 +4431,7 @@ mod tests {
     mod tabs;
     mod tree_gaps;
     mod tree_objects;
+    mod update_note;
     mod value_panel;
     mod workspace;
 

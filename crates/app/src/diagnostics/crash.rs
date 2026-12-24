@@ -25,6 +25,7 @@ use super::log_file::{format_line, format_time};
 use super::os_version::OsVersion;
 use super::redact::panic_text;
 use super::{log_dir, recent_events, record};
+use crate::build_info;
 
 /// 남겨 두는 기록의 수. 한 번 실행에서 쓰는 수의 한도이기도 하다.
 const MAX_RECORDS: usize = 10;
@@ -122,14 +123,15 @@ impl CrashReport<'_> {
             "DA-DB 오류 기록\n\
              이 파일에는 비밀번호, SQL, 결과 값, 연결의 이름과 주소가 들어 있지 않다.\n\n\
              시각: {}\n\
-             버전: {}\n\
+             버전: {} ({})\n\
              OS: {}\n\
              스레드: {} ({thread})\n\
              자리: {}\n\
              내용: {}\n\n\
              바로 앞의 로그\n",
             format_time(self.at),
-            env!("CARGO_PKG_VERSION"),
+            build_info::VERSION,
+            build_info::build_label(),
             OsVersion::current(),
             self.thread_name,
             self.place,
@@ -325,10 +327,14 @@ mod tests {
         fs::write(logs.join(name), "기록").unwrap();
     }
 
+    /// 폴더에 있는 파일의 이름. `.tmp`는 뺀다. 앱은 여기에 `.tmp`를 만들지 않는데, 파일을 지우면 그 옆에 `….TXT.tmp`를
+    /// 잠깐 만드는 프로그램이 있는 PC가 있다(#116).
     fn names(config_dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(log_dir(config_dir))
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_none_or(|extension| extension != "tmp"))
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         names.sort_unstable();
         names

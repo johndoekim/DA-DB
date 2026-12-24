@@ -1019,19 +1019,19 @@ width = 500        # px. 없으면 처음 값(420)
 
 ## 앱 설정
 
-#84에서 정했다. 정한 이유와 검토한 안은 [Task #84 수행계획서](../plans/task_84.md) 3.3~3.5절에 있다. 설정 화면에는 자동완성 설정만 있고, 다른 설정은 묶음을 더해 붙는다. 내보내기 창에서 고른 값(#123)도 이 파일에 둔다.
+#84에서 정했다. 정한 이유와 검토한 안은 [Task #84 수행계획서](../plans/task_84.md) 3.3~3.5절에 있다. 설정 화면의 묶음은 `자동완성`과 `정보`(#116)이고, 다른 설정은 묶음을 더해 붙는다. 내보내기 창에서 고른 값(#123)도 이 파일에 둔다.
 
 | 몫 | 하는 일 |
 |---|---|
-| `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
+| `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`, `UpdateSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
 | app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
-| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`, 지금은 `자동완성` 하나), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `자동완성`, `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(2)과 묶음마다 표 하나(`[completion]`, `[export]`)다. 형식 1에는 `[export]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(3)과 묶음마다 표 하나(`[completion]`, `[export]`, `[update]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가 없고 그대로 읽는다.
 
 ```toml
-version = 2
+version = 3
 
 [completion]
 auto_popup = true      # 글자를 칠 때 저절로 띄우기
@@ -1045,6 +1045,9 @@ functions = true       # 함수·타입 후보
 format = "csv"         # csv, json, sql, xlsx
 separator = "comma"    # comma, semicolon, tab, pipe
 encoding = "utf-8-bom" # utf-8-bom, utf-8, cp949
+
+[update]
+check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없는 빌드에서는 쓰지 않는다
 ```
 
 - 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.
@@ -1061,6 +1064,25 @@ encoding = "utf-8-bom" # utf-8-bom, utf-8, cp949
 
 **설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)뿐이라 글을 치는 칸이 없다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
 
+## 버전과 새 버전 확인
+
+#116에서 정했다. 정한 이유와 검토한 안은 [Task #116 수행계획서](../plans/task_116.md) 3절에 있다.
+
+| 곳 | 맡는 것 |
+|---|---|
+| app `build_info.rs` | 버전(`Cargo.toml`), 빌드한 커밋(`DADB_BUILD_COMMIT`, 없으면 `개발 빌드`). 설정 창의 `정보`, 로그의 시작 줄, 크래시 기록이 쓴다 |
+| app `update.rs` | 배포 위치 `Source`(빌드할 때 넣는 `DADB_REPOSITORY`), 릴리스 목록에서 새 버전 고르기(`newest`, 순수 함수) |
+| app `update/version.rs` | 유의적 버전의 읽기와 비교. 크레이트를 더하지 않는다 |
+| app `update/http.rs` | GET 하나. Windows의 `WinHTTP`라 시스템의 프록시와 인증서를 그대로 쓴다. 200이 아니거나, 본문이 4 MiB를 넘거나 20초 안에 다 오지 않으면 에러다. Windows가 아니면 에러를 돌려준다 |
+| app `main_view/update_note.rs` | 창이 뜨고 10초 뒤 한 번 확인하고 알린다 |
+
+- **배포 위치가 없는 빌드는 바깥에 접속하지 않는다.** 확인, 알림, `정보`의 켜고 끄기와 링크가 모두 없다. 지금 만드는 빌드가 모두 그렇다.
+- 보내는 것은 앱 이름과 버전(User-Agent)뿐이다. 여는 주소는 빌드할 때 넣은 값으로만 만들고, 응답에 든 주소는 쓰지 않는다. 내려받기와 설치는 사용자가 한다.
+- 시험판(`-`가 든 버전)을 쓰면 시험판까지, 정식 판을 쓰면 정식 판만 알린다.
+- 확인은 스레드 `dadb-update`를 따로 띄워 하고 끝나면 없앤다. 회사 망에서 응답이 늦어도 설정과 파일을 맡은 `dadb-io`가 기다리지 않는다.
+- 확인하지 못하면 화면에 보이지 않고 로그에만 남긴다. 설정 파일을 읽지 못했거나 설정 폴더가 없어 껐는지 알 수 없을 때는 확인하지 않는다.
+- **확인하는 방법**: `DADB_REPOSITORY`와 `DADB_UPDATE_API`(예: `http://127.0.0.1:8099`)를 넣고 빌드하면 로컬 서버를 GitHub 대신 읽는다. 배포본에는 `DADB_UPDATE_API`를 넣지 않는다.
+
 ## 로그와 크래시 기록
 
 #115에서 정했다. 정한 이유와 검토한 안은 [Task #115 수행계획서](../plans/task_115.md) 3절에 있다. app의 `diagnostics` 모듈에 모여 있고, core와 드라이버는 로그를 모른다.
@@ -1074,7 +1096,7 @@ encoding = "utf-8-bom" # utf-8-bom, utf-8, cp949
 | 파일(설정 폴더의 `logs/`) | 내용 | 한도 |
 |---|---|---|
 | `dadb.log`, `dadb.1.log` | 앱의 시작과 끝, 연결, 실행, 저장 실패, 라이브러리의 경고. 한 줄에 하나 | 파일마다 1 MB와 15일. 넘으면 `dadb.1.log`로 옮기고 새로 쓴다 |
-| `crash-{시각}-{프로세스}.txt` | 패닉 하나. 버전, OS, 스레드, 소스의 자리, 가린 메시지, 바로 앞의 로그 50줄, 호출 스택 | 10개와 30일. 한 번 실행에서 10개까지 |
+| `crash-{시각}-{프로세스}.txt` | 패닉 하나. 버전과 커밋, OS, 스레드, 소스의 자리, 가린 메시지, 바로 앞의 로그 50줄, 호출 스택 | 10개와 30일. 한 번 실행에서 10개까지 |
 
 - **쓰는 길**: `diagnostics::record`는 줄(1천 개)에 넣기만 하고 기다리지 않는다. 스레드 `dadb-log`가 파일에 쓴다. 줄이 차면 버리고 버린 수를 남긴다. 파일은 창이 뜬 뒤에 연다. **셀 그리기와 스크롤에서는 부르지 않는다.** 결과 묶음이 올 때는 행 수만 세고, 실행의 시작과 끝에만 남긴다.
 - **크래시 기록**은 패닉이 난 스레드가 바로 쓴다. 처리기는 오래 잡히는 잠금을 쓰지 않고 실패를 무시한다. 처리하다 다시 패닉하면 앱이 바로 죽기 때문이다. Windows의 창 콜백에서 난 패닉은 둘째 패닉이 뒤따르므로, 같은 스레드에서 5초 안에 다시 난 것은 남기지 않는다.
