@@ -62,3 +62,16 @@ pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
 ## 6. 코드 서명
 
 아직 서명하지 않는다. 서명이 없으면 내려받아 처음 실행할 때 Windows가 경고할 수 있다.
+
+## 7. 릴리스
+
+버전 태그를 올리면 GitHub의 Windows 러너가 같은 스크립트로 패키지를 만들어 **릴리스 초안**에 붙인다(`.github/workflows/release.yml`). 초안은 저장소를 고칠 수 있는 사람에게만 보인다. 공개는 작업지시자가 누른다.
+
+1. `Cargo.toml`의 `version`을 올린 PR을 `main`에 머지한다.
+2. 작업지시자의 승인을 받고 그 머지 커밋에 태그를 올린다: `git tag v<버전> <커밋>`, `git push origin v<버전>`. 태그가 `Cargo.toml`의 버전과 다르거나 `main`에 없는 커밋이면 워크플로가 멈춘다.
+3. 초안에 붙은 설치 파일을 내려받아 확인한다: `pwsh scripts/run_in_child.ps1 scripts/check_package.ps1 -Setup <내려받은 설치 파일>`
+4. 작업지시자가 초안의 글을 다듬고 공개한다.
+
+- 버전에 `-`가 있으면(`0.1.0-beta.1`) 시험판으로 표시한다.
+- 태그 없이 패키지만 만들어 보려면 `gh workflow run release.yml --ref <브랜치>`로 부른다. 결과는 그 실행의 첨부 파일로 이레 동안 남는다.
+- 다시 만들려면 초안을 지우고 워크플로를 다시 돌린다. 이미 공개한 태그는 옮기지 않고 버전을 올린다.
