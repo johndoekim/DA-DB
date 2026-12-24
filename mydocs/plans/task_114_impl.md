@@ -51,6 +51,18 @@
 - [x] **3. 확인**: `actionlint`. 워크플로에 적은 명령을 Docker를 끊은 채 이 PC에서 그대로 돌린다
 - [x] **4. 문서**: 무엇이 언제 도는지, 액션과 권고를 다루는 방법. 단계 보고서, 커밋 `Task #114: 3단계 - Windows CI`
 
+## 4단계: 릴리스 자동화
+
+패키지(#113)를 머지한 뒤 따로 한다.
+
+**파일**: 생성 `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `mydocs/manual/windows_package.md`
+
+- [x] **1. 워크플로**: `v*` 태그를 올리면 Windows 러너가 `package.ps1`로 패키지를 만들고, 다른 작업이 SHA-256을 확인한 뒤 릴리스 **초안**에 붙인다. 릴리스를 쓸 수 있는 토큰은 초안을 만드는 작업에만 준다. 손으로 부르면 패키지만 만든다
+- [x] **2. 막는 것**: 태그가 `Cargo.toml`의 버전과 다르거나, `main`에 없는 커밋이거나, 같은 태그의 릴리스가 이미 있으면 멈춘다
+- [x] **3. CI**: `test_package.ps1`을 Linux 작업에 더한다
+- [x] **4. 확인**: `actionlint`, 태그 확인을 이 PC에서 세 경우(맞음, 버전이 다름, `main`에 없음), Linux PowerShell에서 스크립트 시험. 단계 보고서, 커밋 `Task #114: 4단계 - 릴리스 자동화`
+
 ## 마무리: 최종 보고서와 PR
 
 - [x] 최종 검토 → 보고서(이번 PR까지의 결과) → Linux → push와 PR(`refs #114`) → CI → 머지. 이슈는 릴리스 자동화 PR이 닫는다
+- [x] 4단계 뒤 최종 보고서를 고치고 PR(`closes #114`) → 머지

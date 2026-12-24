@@ -62,10 +62,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # 측정 스크립트의 계산과 판정. 앱을 띄우지 않는 부분만이라 Linux에서도 같다.
-      - name: 스크립트 시험
+      # 측정 스크립트의 계산과 판정, 패키지 스크립트의 DLL 확인. 앱을 띄우지 않는 부분만이라 Linux에서도 같다.
+      - name: 스크립트 시험(측정)
         shell: pwsh
         run: ./scripts/tests/test_measure.ps1
+      - name: 스크립트 시험(패키지)
+        shell: pwsh
+        run: ./scripts/tests/test_package.ps1
       - name: 남은 디스크
         if: always()
         run: df -h /
