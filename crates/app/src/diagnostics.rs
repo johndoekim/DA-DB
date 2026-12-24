@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 pub use crash::take_new_records;
 pub use error_kind::ErrorKind;
 pub use event::{Event, SavedFile, Via};
+pub use os_version::OsVersion;
 pub use run_log::RunLog;
 
 use log_file::LogFile;

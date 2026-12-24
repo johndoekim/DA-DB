@@ -1,4 +1,4 @@
-//! 로그와 크래시 기록에 넣을 OS 버전.
+//! 로그, 크래시 기록, 설정 창의 `정보`에 넣을 OS 버전.
 
 use std::fmt;
 
@@ -16,6 +16,14 @@ impl OsVersion {
         Self {
             name: std::env::consts::OS,
             version: version(),
+        }
+    }
+
+    /// 화면에 보일 이름. Windows 11도 버전이 10.0이라 그대로 보이면 헷갈린다. Windows가 쓰는 말(OS 빌드)로 보인다.
+    pub fn label(self) -> String {
+        match (self.name, self.version) {
+            ("windows", Some([_, _, build])) => format!("Windows 빌드 {build}"),
+            _ => self.to_string(),
         }
     }
 }
@@ -78,6 +86,14 @@ mod tests {
         );
         assert_eq!(parse_kernel("5.15"), None);
         assert_eq!(parse_kernel(""), None);
+    }
+
+    #[test]
+    fn label_shows_windows_build() {
+        let os = |name, version| OsVersion { name, version }.label();
+        assert_eq!(os("windows", Some([10, 0, 26300])), "Windows 빌드 26300");
+        assert_eq!(os("windows", None), "windows-unknown");
+        assert_eq!(os("linux", Some([6, 6, 87])), "linux-6.6.87");
     }
 
     #[test]

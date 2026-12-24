@@ -65,7 +65,7 @@ pub use recent::{
 };
 pub use settings::{
     CompletionSettings, ExportSettings, LoadedSettings, SETTINGS_FILE, SETTINGS_VERSION, Settings,
-    SettingsProblem, read_settings, write_settings,
+    SettingsProblem, UpdateSettings, read_settings, write_settings,
 };
 pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
 pub use workspace::{

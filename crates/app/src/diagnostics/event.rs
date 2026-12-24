@@ -7,6 +7,7 @@ use log::Level;
 
 use super::error_kind::ErrorKind;
 use super::os_version::OsVersion;
+use crate::build_info;
 
 /// 로그에 남기는 사건. 칸에는 숫자, 종류, 코드에 적힌 글(`&'static str`)만 둔다. 실행 중에 얻은 글(SQL, 값, 이름, 경로,
 /// 서버가 준 글)을 담는 칸은 만들지 않는다. `Copy`를 지키면 `String`이 들어올 수 없다.
@@ -17,6 +18,8 @@ pub enum Event {
     /// 앱이 시작했다.
     Started {
         version: &'static str,
+        /// 배포 빌드를 만든 커밋. 개발 빌드에는 없다.
+        commit: Option<&'static str>,
         os: OsVersion,
     },
     /// 앱을 정상으로 끝낸다. 이 줄 없이 다음 `Started`가 오면 비정상으로 끝난 것이다.
@@ -77,6 +80,10 @@ pub enum Event {
         level: Level,
         module: &'static str,
         line: u32,
+    },
+    /// 새 버전을 확인했다. 결과는 `newer`, `latest`, `failed` 가운데 하나다.
+    UpdateChecked {
+        outcome: &'static str,
     },
     /// 줄이 차서 사건을 버렸다.
     Dropped {
@@ -166,7 +173,8 @@ impl Event {
     /// 이 앱과 OS의 버전을 넣은 [`Event::Started`].
     pub fn started() -> Self {
         Self::Started {
-            version: env!("CARGO_PKG_VERSION"),
+            version: build_info::VERSION,
+            commit: build_info::COMMIT,
             os: OsVersion::current(),
         }
     }
@@ -175,7 +183,15 @@ impl Event {
 impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Started { version, os } => write!(f, "app started version={version} os={os}"),
+            Self::Started {
+                version,
+                commit,
+                os,
+            } => {
+                let commit = commit.unwrap_or("dev");
+                write!(f, "app started version={version} commit={commit} os={os}")
+            }
+            Self::UpdateChecked { outcome } => write!(f, "update checked result={outcome}"),
             Self::Stopped => f.write_str("app stopped"),
             Self::WindowFailed => f.write_str("window failed"),
             Self::Connecting {
@@ -269,7 +285,11 @@ mod tests {
     fn events_read_as_one_line() {
         let started = Event::started().to_string();
         assert!(
-            started.starts_with("app started version=0.1.0 os="),
+            started.starts_with(concat!(
+                "app started version=",
+                env!("CARGO_PKG_VERSION"),
+                " commit=dev os="
+            )),
             "{started}"
         );
         assert!(!started.contains('\n'));

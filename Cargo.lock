@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-app"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1820,6 +1820,7 @@ dependencies = [
  "gpui-kit",
  "log",
  "lsp-types",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1829,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-config"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "aes",
  "cbc",
@@ -1847,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-core"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "thiserror 2.0.21",
@@ -1858,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-driver-mysql"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "dadb-core",
@@ -1877,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-driver-net"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "dadb-core",
@@ -1890,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-driver-postgres"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1910,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-driver-sqlite"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "dadb-core",
@@ -1921,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-driver-sqlserver"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "dadb-core",
@@ -1939,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-drivers"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "dadb-core",
  "dadb-driver-mysql",
@@ -1950,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "dadb-ssh"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "bytes",
