@@ -249,7 +249,7 @@ fn sixth_pin_is_refused(cx: &mut TestAppContext) {
 
     pin(cx, handle);
 
-    assert_eq!(wait_notice(cx, handle), PIN_LIMIT_TEXT);
+    assert_eq!(wait_notice(cx, handle), PIN_LIMIT_TEXT.get());
     assert_eq!(tab_labels(cx, &view).len(), PINNED_TABS + 1);
     assert_eq!(shown_tab(cx, &view), ShownTab::Live);
 }
@@ -285,7 +285,7 @@ fn pin_over_memory_limit_is_refused(cx: &mut TestAppContext) {
 
     pin(cx, handle);
 
-    assert_eq!(wait_notice(cx, handle), PIN_MEMORY_TEXT);
+    assert_eq!(wait_notice(cx, handle), PIN_MEMORY_TEXT.get());
     assert_eq!(tab_labels(cx, &view), ["1: fake rows 10"]);
     assert_eq!(budget_used(cx), live);
 }

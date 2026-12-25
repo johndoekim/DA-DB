@@ -1,6 +1,6 @@
 //! `rusqlite` 에러를 core 에러로 바꾼다. 고아 규칙 때문에 `From` 대신 함수로 둔다.
 
-use dadb_core::{ConnectError, QueryError, ServerError};
+use dadb_core::{ConnectError, QueryError, ServerError, tr};
 use rusqlite::{Error, ErrorCode, ffi};
 
 /// 번호가 없는 에러(드라이버가 거절한 SQL).
@@ -37,9 +37,11 @@ fn server_error(err: &Error, sql: &str) -> Option<ServerError> {
             sql: part,
             offset,
         } => Some(sqlite_error(*error, msg, position(sql, part, *offset))),
-        Error::MultipleStatement => Some(refused(
+        Error::MultipleStatement => Some(refused(tr!(
             "문장이 둘 이상이라 실행하지 않았습니다. 문장을 나눠 실행하세요",
-        )),
+            "The SQL was not run because it has more than one statement. Run the statements \
+             separately"
+        ))),
         _ => None,
     }
 }
@@ -79,7 +81,13 @@ pub(crate) fn connect_error(err: &Error) -> ConnectError {
 
 /// 연결 스레드가 끝났다.
 pub(crate) fn worker_gone() -> QueryError {
-    QueryError::ConnectionLost("연결을 맡은 스레드가 끝났습니다".into())
+    QueryError::ConnectionLost(
+        tr!(
+            "연결을 맡은 스레드가 끝났습니다",
+            "The thread that handles this connection has ended"
+        )
+        .into(),
+    )
 }
 
 #[cfg(test)]

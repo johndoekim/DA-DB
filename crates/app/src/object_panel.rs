@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use dadb_core::{
     ColumnDetail, ColumnSource, Ddl, DdlGap, IdentityKind, ObjectGroup, ObjectInfo,
-    RelationDetails, VIEW_LIMITS, cut_long_line,
+    RelationDetails, Text, VIEW_LIMITS, cut_long_line, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -45,10 +45,16 @@ pub const OBJECT_PANEL_MAX_WIDTH: Pixels = px(900.);
 pub const DDL_SHOWN_BYTES: usize = 256 << 10;
 
 /// DDL에 넣지 않는 것(#69 수행계획서 2절).
-pub const DDL_OMISSION_TEXT: &str = "소유자·권한·정책은 넣지 않습니다";
-pub const LOADING_TEXT: &str = "불러오는 중…";
-pub const MISSING_TEXT: &str = "이 객체가 없습니다(삭제됐거나 이름이 바뀌었습니다)";
-pub const EMPTY_TEXT: &str = "(비어 있음)";
+pub const DDL_OMISSION_TEXT: Text = Text::new(
+    "소유자·권한·정책은 넣지 않습니다",
+    "Owners, permissions and policies are not included",
+);
+pub const LOADING_TEXT: Text = Text::new("불러오는 중…", "Loading…");
+pub const MISSING_TEXT: Text = Text::new(
+    "이 객체가 없습니다(삭제됐거나 이름이 바뀌었습니다)",
+    "This object does not exist (it was dropped or renamed)",
+);
+pub const EMPTY_TEXT: Text = Text::new("(비어 있음)", "(empty)");
 
 /// 목록 한 줄의 높이.
 const ROW_HEIGHT: Pixels = px(24.);
@@ -164,10 +170,10 @@ impl ObjectPanel {
                 if let Some(shown) = &mut panel.shown {
                     shown.refreshable = false;
                     if shown.details.loading().is_some() {
-                        shown.details = Part::Failed(CLOSED_TEXT.to_owned());
+                        shown.details = Part::Failed(CLOSED_TEXT.get().to_owned());
                     }
                     if shown.ddl.loading().is_some() {
-                        shown.ddl = Part::Failed(CLOSED_TEXT.to_owned());
+                        shown.ddl = Part::Failed(CLOSED_TEXT.get().to_owned());
                     }
                 }
                 cx.notify();
@@ -279,7 +285,7 @@ impl ObjectPanel {
                 Some(id) => Ok(id),
                 None => Err(status_text(model.status())),
             }),
-            None => Err(CLOSED_TEXT.to_owned()),
+            None => Err(CLOSED_TEXT.get().to_owned()),
         };
         match (details, part) {
             (true, Ok(id)) => shown.details = Part::Loading(id),
@@ -427,7 +433,10 @@ impl ObjectPanel {
 }
 
 /// 모델이 끊긴 뒤(연결을 끊었거나 다시 연결했다) 새로 불러오려 할 때의 문구.
-pub const CLOSED_TEXT: &str = "연결이 닫혀 새로고침할 수 없습니다";
+pub const CLOSED_TEXT: Text = Text::new(
+    "연결이 닫혀 새로고침할 수 없습니다",
+    "Cannot refresh because the connection is closed",
+);
 
 fn refreshable(model: &CatalogModel) -> bool {
     matches!(model.status(), CatalogStatus::Open)
@@ -437,7 +446,7 @@ fn refreshable(model: &CatalogModel) -> bool {
 fn status_text(status: CatalogStatus<'_>) -> String {
     match status {
         CatalogStatus::Unavailable(message) | CatalogStatus::Lost(message) => message.to_owned(),
-        CatalogStatus::Connecting | CatalogStatus::Open => CLOSED_TEXT.to_owned(),
+        CatalogStatus::Connecting | CatalogStatus::Open => CLOSED_TEXT.get().to_owned(),
     }
 }
 
@@ -454,9 +463,11 @@ pub fn shown_ddl(full: &str) -> (&str, bool) {
 
 /// DDL을 앞부분만 보일 때의 알림.
 pub fn cut_text() -> String {
-    format!(
+    tr_format!(
         "DDL이 길어 앞부분만 보입니다({} KiB, 한 줄은 {} KiB까지). 복사와 새 탭에는 전체가 \
          들어갑니다",
+        "The DDL is long, so only the beginning is shown ({} KiB, up to {} KiB per line). Copy \
+         and Open in new tab include all of it",
         DDL_SHOWN_BYTES >> 10,
         VIEW_LIMITS.line_bytes >> 10
     )
@@ -465,10 +476,22 @@ pub fn cut_text() -> String {
 /// DDL을 보일 수 없는 까닭.
 pub fn gap_text(gap: DdlGap) -> &'static str {
     match gap {
-        DdlGap::NoPrivilege => "권한이 없어 DDL을 읽지 못했습니다",
-        DdlGap::Encrypted => "암호화해 만든 객체라 DDL을 볼 수 없습니다",
-        DdlGap::PartOfTable => "테이블 정의의 일부입니다. 테이블의 DDL에서 확인하세요",
-        DdlGap::Unsupported => "이 종류의 DDL은 표시하지 않습니다",
+        DdlGap::NoPrivilege => tr!(
+            "권한이 없어 DDL을 읽지 못했습니다",
+            "Could not read the DDL because you do not have permission"
+        ),
+        DdlGap::Encrypted => tr!(
+            "암호화해 만든 객체라 DDL을 볼 수 없습니다",
+            "The DDL is not available because the object was created encrypted"
+        ),
+        DdlGap::PartOfTable => tr!(
+            "테이블 정의의 일부입니다. 테이블의 DDL에서 확인하세요",
+            "This is part of the table definition. See the DDL of the table"
+        ),
+        DdlGap::Unsupported => tr!(
+            "이 종류의 DDL은 표시하지 않습니다",
+            "DDL is not shown for this kind of object"
+        ),
     }
 }
 
@@ -494,17 +517,18 @@ pub fn bytes_text(bytes: u64) -> String {
 /// 관계 정보의 머리 줄: 행 수 어림, 크기, 저장 방식. 모르는 값은 `–`다.
 pub fn summary_text(details: &RelationDetails) -> String {
     let rows = details.estimated_rows.map_or_else(
-        || "행 수 –".to_owned(),
+        || tr!("행 수 –", "Rows: –").to_owned(),
         |rows| {
             let rows = usize::try_from(rows).unwrap_or(usize::MAX);
-            format!("행 약 {}", with_commas(rows))
+            tr_format!("행 약 {}", "Rows: about {}", with_commas(rows))
         },
     );
     let sizes = details.sizes.map_or_else(
-        || "크기 –".to_owned(),
+        || tr!("크기 –", "Size: –").to_owned(),
         |sizes| {
-            format!(
+            tr_format!(
                 "크기 {} (테이블 {}, 인덱스 {})",
+                "Size: {} (table {}, indexes {})",
                 bytes_text(sizes.total),
                 bytes_text(sizes.table),
                 bytes_text(sizes.indexes)
@@ -521,12 +545,28 @@ pub fn summary_text(details: &RelationDetails) -> String {
 /// 열의 값이 어디서 오는지.
 pub fn source_text(source: &ColumnSource) -> String {
     match source {
-        ColumnSource::Default(expression) => format!("기본값 {expression}"),
-        ColumnSource::Identity(IdentityKind::Always) => "자동 번호 (ALWAYS)".to_owned(),
-        ColumnSource::Identity(IdentityKind::ByDefault) => "자동 번호 (BY DEFAULT)".to_owned(),
-        ColumnSource::Identity(IdentityKind::AutoIncrement) => "자동 번호".to_owned(),
+        ColumnSource::Default(expression) => {
+            tr_format!("기본값 {expression}", "Default {expression}")
+        }
+        ColumnSource::Identity(IdentityKind::Always) => {
+            tr!("자동 번호 (ALWAYS)", "Auto-increment (ALWAYS)").to_owned()
+        }
+        ColumnSource::Identity(IdentityKind::ByDefault) => {
+            tr!("자동 번호 (BY DEFAULT)", "Auto-increment (BY DEFAULT)").to_owned()
+        }
+        ColumnSource::Identity(IdentityKind::AutoIncrement) => {
+            tr!("자동 번호", "Auto-increment").to_owned()
+        }
         ColumnSource::Generated { expression, stored } => {
-            format!("생성 ({expression}){}", if *stored { " 저장" } else { "" })
+            tr_format!(
+                "생성 ({expression}){}",
+                "Generated ({expression}){}",
+                if *stored {
+                    tr!(" 저장", " stored")
+                } else {
+                    ""
+                }
+            )
         }
     }
 }
@@ -552,7 +592,7 @@ pub fn column_text(column: &ColumnDetail) -> String {
 /// 탭 이름.
 fn tab_text(tab: ObjectTab) -> &'static str {
     match tab {
-        ObjectTab::Columns => "열",
+        ObjectTab::Columns => tr!("열", "Columns"),
         ObjectTab::Group(group) => group_text(group),
         ObjectTab::Ddl => "DDL",
     }
@@ -597,7 +637,7 @@ impl ObjectPanel {
             )
             .child(
                 Button::new("object-refresh")
-                    .label("새로고침")
+                    .label(tr!("새로고침", "Refresh"))
                     .ghost()
                     .xsmall()
                     .disabled(!shown.refreshable)
@@ -605,7 +645,7 @@ impl ObjectPanel {
             )
             .child(
                 Button::new("object-close")
-                    .label("닫기")
+                    .label(tr!("닫기", "Close"))
                     .ghost()
                     .xsmall()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ObjectPanelEvent::Close))),
@@ -642,7 +682,7 @@ impl ObjectPanel {
         let theme = cx.theme();
         match part {
             Part::NotAsked | Part::Loading(_) => Some(
-                Label::new(LOADING_TEXT)
+                Label::new(LOADING_TEXT.get())
                     .id("object-loading")
                     .text_color(theme.muted_foreground)
                     .into_any_element(),
@@ -669,7 +709,7 @@ impl ObjectPanel {
                     return div().into_any_element();
                 };
                 let Some(details) = &loaded.details else {
-                    return notice("object-missing", MISSING_TEXT, cx);
+                    return notice("object-missing", MISSING_TEXT.get(), cx);
                 };
                 match shown.tab {
                     ObjectTab::Group(group) => self.render_objects(loaded, group, cx),
@@ -681,7 +721,7 @@ impl ObjectPanel {
                     return element;
                 }
                 match &shown.ddl {
-                    Part::Loaded(Ddl::Missing) => notice("object-missing", MISSING_TEXT, cx),
+                    Part::Loaded(Ddl::Missing) => notice("object-missing", MISSING_TEXT.get(), cx),
                     Part::Loaded(Ddl::Unavailable(gap)) => notice("object-gap", gap_text(*gap), cx),
                     _ => self.render_ddl(cx),
                 }
@@ -755,7 +795,7 @@ impl ObjectPanel {
     ) -> AnyElement {
         let count = objects_of(loaded, group).len();
         if count == 0 {
-            return notice("object-empty", EMPTY_TEXT, cx);
+            return notice("object-empty", EMPTY_TEXT.get(), cx);
         }
         uniform_list(
             "object-objects",
@@ -805,7 +845,7 @@ impl ObjectPanel {
                     .gap_2()
                     .items_center()
                     .child(
-                        Label::new(DDL_OMISSION_TEXT)
+                        Label::new(DDL_OMISSION_TEXT.get())
                             .id("object-ddl-notice")
                             .text_sm()
                             .text_color(muted)
@@ -814,14 +854,14 @@ impl ObjectPanel {
                     )
                     .child(
                         Button::new("object-copy")
-                            .label("복사")
+                            .label(tr!("복사", "Copy"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|panel, _, _, cx| panel.copy_ddl(cx))),
                     )
                     .child(
                         Button::new("object-open-tab")
-                            .label("새 탭에 열기")
+                            .label(tr!("새 탭에 열기", "Open in new tab"))
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|panel, _, _, cx| panel.open_in_tab(cx))),

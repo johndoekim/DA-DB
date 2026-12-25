@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError};
+use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError, tr};
 use dadb_driver_net::CancelRoute;
 
 use crate::command::{run_command, send_quit};
@@ -74,7 +74,13 @@ impl CancelHandle for MySqlCancelHandle {
         tokio::time::timeout(CANCEL_TIMEOUT, self.kill())
             .await
             .map_err(|_| {
-                CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았습니다".into())
+                CancelError::Unreachable(
+                    tr!(
+                        "취소 요청이 시간 안에 끝나지 않았습니다",
+                        "The cancel request timed out"
+                    )
+                    .into(),
+                )
             })?
     }
 }

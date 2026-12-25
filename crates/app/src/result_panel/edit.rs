@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use dadb_core::{
     ColumnKind, EditTarget, ResultChunk, ResultRows, SqlDialect, Value, edit_kind, edit_text,
-    edit_value,
+    edit_value, tr,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -255,23 +255,29 @@ impl EditMenu {
         );
         menu.when(self.add_row || cell || rows, PopupMenu::separator)
             .when(self.add_row, |menu| {
-                menu.menu(ADD_ROW_LABEL, Box::new(AddRow))
+                menu.menu(ADD_ROW_LABEL.get(), Box::new(AddRow))
             })
             .when(cell, |menu| {
-                menu.menu("편집", Box::new(EditCell))
-                    .menu("NULL로 바꾸기", Box::new(SetCellNull))
+                menu.menu(tr!("편집", "Edit"), Box::new(EditCell))
+                    .menu(tr!("NULL로 바꾸기", "Set to NULL"), Box::new(SetCellNull))
             })
             .when(self.empty, |menu| {
-                menu.menu("빈 문자열로 바꾸기", Box::new(SetCellEmpty))
+                menu.menu(
+                    tr!("빈 문자열로 바꾸기", "Set to empty string"),
+                    Box::new(SetCellEmpty),
+                )
             })
             .when(self.cell == CellItems::Edited, |menu| {
-                menu.menu("이 셀 되돌리기", Box::new(RevertCell))
+                menu.menu(
+                    tr!("이 셀 되돌리기", "Discard change in this cell"),
+                    Box::new(RevertCell),
+                )
             })
             .when(rows, |menu| {
                 let label = if self.rows == RowItems::Unmark {
-                    "지우기 취소"
+                    tr!("지우기 취소", "Undo delete")
                 } else {
-                    "행 지우기"
+                    tr!("행 지우기", "Delete row")
                 };
                 menu.menu(label, Box::new(MarkRowsDeleted))
             })
@@ -472,7 +478,7 @@ impl ResultTableDelegate {
                 value.display_text(self.char_limit(col_ix), &self.zone),
                 matches!(value, Value::Null),
             ),
-            Some(NewCell::Default) => (DEFAULT_CELL_TEXT.to_owned(), true),
+            Some(NewCell::Default) => (DEFAULT_CELL_TEXT.get().to_owned(), true),
             None => (String::new(), false),
         }
     }
@@ -564,8 +570,8 @@ impl ResultTableDelegate {
             return None;
         }
         let label = match editor.cell.0 {
-            RowRef::Received(_) => EDITOR_LABEL,
-            RowRef::New(_) => NEW_ROW_EDITOR_LABEL,
+            RowRef::Received(_) => EDITOR_LABEL.get(),
+            RowRef::New(_) => NEW_ROW_EDITOR_LABEL.get(),
         };
         // 입력란 안의 오른쪽 누름이 칸(GPUI Kit)에 닿으면 표 메뉴가 열려 포커스를 가져가고 편집기가 닫힌다.
         // 누름을 여기서 멈춘다. 왼쪽 누름은 같은 칸을 다시 고를 뿐이라(행 머리가 있어 행으로 넓히지 않는다) 둔다.
@@ -639,7 +645,7 @@ impl ResultPanel {
         if self.shown == ShownTab::Live {
             return true;
         }
-        self.set_problem(EDIT_LAST_RESULT_TEXT, cx);
+        self.set_problem(EDIT_LAST_RESULT_TEXT.get(), cx);
         false
     }
 
@@ -652,7 +658,7 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         if table != self.live.entity_id() {
-            self.set_problem(EDIT_LAST_RESULT_TEXT, cx);
+            self.set_problem(EDIT_LAST_RESULT_TEXT.get(), cx);
             return;
         }
         let Some(cell) = self.live.read(cx).delegate().cell_ref(row, col) else {
@@ -765,7 +771,7 @@ impl ResultPanel {
     /// 아직 오지 않았으면 더하지 않는다(그 묶음이 새 행 앞에 붙어 고른 칸이 받은 행을 가리킨다).
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.live.read(cx).delegate().state.chunk_pending() {
-            self.set_notice(EDIT_FETCHING_TEXT, cx);
+            self.set_notice(EDIT_FETCHING_TEXT.get(), cx);
             return;
         }
         let editing = self.live.read(cx).delegate().edit.editor.is_some();
@@ -786,7 +792,7 @@ impl ResultPanel {
             Some((ix, row, first))
         });
         let Some((ix, row, first)) = added else {
-            self.set_problem(EDIT_LIMIT_TEXT, cx);
+            self.set_problem(EDIT_LIMIT_TEXT.get(), cx);
             return;
         };
         let Some(col_ix) = first else {
@@ -873,7 +879,7 @@ impl ResultPanel {
         if let Some(text) = notice {
             self.set_problem(text, cx);
         } else if ask {
-            self.set_notice(EDIT_CHECKING_TEXT, cx);
+            self.set_notice(EDIT_CHECKING_TEXT.get(), cx);
             cx.emit(EditTargetNeeded);
         } else if self.edit_ready(cx) {
             self.perform(intent, window, cx);
@@ -915,7 +921,13 @@ impl ResultPanel {
             EditAccess::Catalog(model) => model,
         };
         let Some(statement) = self.sort_base.as_ref().map(|base| base.statement.as_str()) else {
-            self.set_problem(edit_target_failed_text("결과를 낸 문장이 없습니다"), cx);
+            self.set_problem(
+                edit_target_failed_text(tr!(
+                    "결과를 낸 문장이 없습니다",
+                    "There is no statement for this result"
+                )),
+                cx,
+            );
             return;
         };
         let load = LoadTarget::EditTarget {
@@ -925,7 +937,7 @@ impl ResultPanel {
         };
         let Some(id) = model.update(cx, |model, cx| model.inspect(load, cx)) else {
             let text = catalog_failure(model.read(cx).status()).map_or_else(
-                || EDIT_CATALOG_CLOSED_TEXT.to_owned(),
+                || EDIT_CATALOG_CLOSED_TEXT.get().to_owned(),
                 edit_target_failed_text,
             );
             self.set_problem(text, cx);
@@ -947,7 +959,7 @@ impl ResultPanel {
             }),
             // 연결을 끊거나 지우면 모델이 사라진다. 기다리던 답은 오지 않는다.
             cx.observe_release(&model, |panel, _, cx| {
-                panel.edit_target_failed(EDIT_CATALOG_CLOSED_TEXT, cx);
+                panel.edit_target_failed(EDIT_CATALOG_CLOSED_TEXT.get(), cx);
             }),
         ];
         let model = model.downgrade();
@@ -1005,7 +1017,7 @@ impl ResultPanel {
                 if self
                     .notice
                     .as_ref()
-                    .is_some_and(|notice| notice.text == EDIT_CHECKING_TEXT)
+                    .is_some_and(|notice| notice.text == EDIT_CHECKING_TEXT.get())
                 {
                     self.notice = None;
                 }
@@ -1018,7 +1030,13 @@ impl ResultPanel {
                 });
                 self.set_problem(text, cx);
             }
-            Ok(_) => self.set_problem(edit_target_failed_text("다른 답이 왔습니다"), cx),
+            Ok(_) => self.set_problem(
+                edit_target_failed_text(tr!(
+                    "다른 답이 왔습니다",
+                    "An unexpected response arrived"
+                )),
+                cx,
+            ),
             Err(error) => self.set_problem(edit_target_failed_text(&query_error_text(&error)), cx),
         }
     }
@@ -1110,7 +1128,7 @@ impl ResultPanel {
                 // 고칠 수 있는 셀이 바뀌면 패널이 글을 버리므로 여기 오지 않는다.
                 _ => {
                     panel.update(cx, ValuePanel::revert);
-                    self.set_notice(EDIT_PANEL_DROPPED_TEXT, cx);
+                    self.set_notice(EDIT_PANEL_DROPPED_TEXT.get(), cx);
                     return true;
                 }
             };
@@ -1208,7 +1226,7 @@ impl ResultPanel {
             false
         });
         if refused {
-            self.set_problem(EDIT_LIMIT_TEXT, cx);
+            self.set_problem(EDIT_LIMIT_TEXT.get(), cx);
         }
         cx.notify();
     }
@@ -1476,22 +1494,31 @@ impl ResultPanel {
             if saving {
                 return bar.child(
                     Button::new("edit-save-cancel")
-                        .label("취소")
-                        .tooltip("저장을 멈추고 되돌립니다")
+                        .label(tr!("취소", "Cancel"))
+                        .tooltip(tr!(
+                            "저장을 멈추고 되돌립니다",
+                            "Stops saving and undoes it"
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_save(cx))),
                 );
             }
             bar.child(
                 Button::new("edit-save")
                     .primary()
-                    .label("저장")
-                    .tooltip("변경을 DB에 저장합니다(Ctrl+S). 실행할 SQL을 먼저 보여 줍니다")
+                    .label(tr!("저장", "Save"))
+                    .tooltip(tr!(
+                        "변경을 DB에 저장합니다(Ctrl+S). 실행할 SQL을 먼저 보여 줍니다",
+                        "Saves the changes to the database (Ctrl+S). The SQL to run is shown first"
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.request_save(window, cx))),
             )
             .child(
                 Button::new("edit-revert")
-                    .label("되돌리기")
-                    .tooltip("저장하지 않은 변경을 모두 되돌립니다")
+                    .label(tr!("되돌리기", "Discard"))
+                    .tooltip(tr!(
+                        "저장하지 않은 변경을 모두 되돌립니다",
+                        "Discards all unsaved changes"
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.revert_edits(window, cx);
                     })),
@@ -1504,7 +1531,7 @@ impl ResultPanel {
         if self.saving_run(cx).is_none() {
             return false;
         }
-        self.set_notice(EDIT_SAVING_TEXT, cx);
+        self.set_notice(EDIT_SAVING_TEXT.get(), cx);
         true
     }
 
@@ -1548,10 +1575,10 @@ impl ResultPanel {
         let delegate = self.live.read(cx).delegate();
         let edit = &delegate.edit;
         if edit.saving.is_some() {
-            return Err(EDIT_SAVING_TEXT.into());
+            return Err(EDIT_SAVING_TEXT.get().into());
         }
         if delegate.view_pending() {
-            return Err(EDIT_SORTING_TEXT.into());
+            return Err(EDIT_SORTING_TEXT.get().into());
         }
         let TargetState::Ready {
             target,
@@ -1560,7 +1587,7 @@ impl ResultPanel {
             ..
         } = &edit.target
         else {
-            return Err(EDIT_CHECKING_TEXT.into());
+            return Err(EDIT_CHECKING_TEXT.get().into());
         };
         let statements = edit
             .buffer
@@ -1570,7 +1597,7 @@ impl ResultPanel {
             .buffer
             .moves_key_onto_touched_row(target, columns, &delegate.rows)
         {
-            return Err(EDIT_KEY_CLASH_TEXT.into());
+            return Err(EDIT_KEY_CLASH_TEXT.get().into());
         }
         Ok(SavePlan {
             job: SaveJob {
@@ -1715,7 +1742,7 @@ impl ResultPanel {
             })
         };
         if sent.is_some() {
-            self.set_notice(EDIT_SAVE_CANCELLING_TEXT, cx);
+            self.set_notice(EDIT_SAVE_CANCELLING_TEXT.get(), cx);
         }
     }
 
@@ -1754,7 +1781,7 @@ impl ResultPanel {
             std::mem::take(&mut table.delegate_mut().edit.saved_uncommitted)
         });
         if was && rolled_back {
-            self.set_notice(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
+            self.set_notice(EDIT_SAVED_ROLLED_BACK_TEXT.get(), cx);
         }
     }
 
@@ -1771,9 +1798,9 @@ impl ResultPanel {
             )
         });
         if saving {
-            self.set_problem(EDIT_SAVE_LOST_TEXT, cx);
+            self.set_problem(EDIT_SAVE_LOST_TEXT.get(), cx);
         } else if uncommitted {
-            self.set_problem(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
+            self.set_problem(EDIT_SAVED_ROLLED_BACK_TEXT.get(), cx);
         }
     }
 
@@ -1846,9 +1873,9 @@ fn editor_text(
     (row, col): CellRef,
 ) -> Result<(String, ColumnKind, &'static str), &'static str> {
     let edit = &delegate.edit;
-    let columns = edit.columns().ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
+    let columns = edit.columns().ok_or(EDIT_NOT_TABLE_COLUMN_TEXT.get())?;
     if columns.canonical(col).is_none() {
-        return Err(EDIT_NOT_TABLE_COLUMN_TEXT);
+        return Err(EDIT_NOT_TABLE_COLUMN_TEXT.get());
     }
     let column_kind = delegate
         .rows
@@ -1873,18 +1900,18 @@ fn editor_text(
                         },
                     ))
                 }
-                Some(NewCell::Default) => Ok((String::new(), kind, DEFAULT_CELL_TEXT)),
-                None => Err(EDIT_NOT_TABLE_COLUMN_TEXT),
+                Some(NewCell::Default) => Ok((String::new(), kind, DEFAULT_CELL_TEXT.get())),
+                None => Err(EDIT_NOT_TABLE_COLUMN_TEXT.get()),
             };
         }
     };
     if edit.buffer.is_deleted(row) {
-        return Err(EDIT_DELETED_ROW_TEXT);
+        return Err(EDIT_DELETED_ROW_TEXT.get());
     }
     let original = delegate
         .rows
         .cell(row, col)
-        .ok_or(EDIT_NOT_TABLE_COLUMN_TEXT)?;
+        .ok_or(EDIT_NOT_TABLE_COLUMN_TEXT.get())?;
     let shown = edit.edited(row, col).unwrap_or(original);
     let text = one_line(edit_text(shown, &delegate.zone))?;
     Ok((
@@ -1901,10 +1928,10 @@ fn editor_text(
 /// 칸 안 입력란에 넣을 수 있는 글(한 줄, 한도 안)인지. 아니면 그 까닭.
 fn one_line(text: String) -> Result<String, &'static str> {
     if text.contains(['\n', '\r']) {
-        return Err(EDIT_MULTILINE_TEXT);
+        return Err(EDIT_MULTILINE_TEXT.get());
     }
     if text.len() > CELL_EDITOR_MAX_BYTES {
-        return Err(EDIT_LONG_TEXT);
+        return Err(EDIT_LONG_TEXT.get());
     }
     Ok(text)
 }
@@ -1917,23 +1944,23 @@ fn set_in(
 ) -> Option<SharedString> {
     let edit = &mut delegate.edit;
     let TargetState::Ready { columns, .. } = &edit.target else {
-        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.get().into());
     };
     if columns.canonical(col).is_none() {
-        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.get().into());
     }
     let row = match row {
         RowRef::Received(row) => row,
         RowRef::New(ix) => {
             return (!edit.buffer.set_new((ix, col), value, columns))
-                .then(|| EDIT_NOT_TABLE_COLUMN_TEXT.into());
+                .then(|| EDIT_NOT_TABLE_COLUMN_TEXT.get().into());
         }
     };
     if edit.buffer.is_deleted(row) {
-        return Some(EDIT_DELETED_ROW_TEXT.into());
+        return Some(EDIT_DELETED_ROW_TEXT.get().into());
     }
     if !edit.buffer.fits([row]) {
-        return Some(EDIT_LIMIT_TEXT.into());
+        return Some(EDIT_LIMIT_TEXT.get().into());
     }
     let original = delegate.rows.cell(row, col)?;
     edit.buffer.set((row, col), value, original, columns);
@@ -1947,7 +1974,7 @@ fn read_into(
     text: &str,
 ) -> Option<SharedString> {
     let TargetState::Ready { dialect, .. } = &delegate.edit.target else {
-        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.into());
+        return Some(EDIT_NOT_TABLE_COLUMN_TEXT.get().into());
     };
     let dialect = *dialect;
     let column = delegate

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::SystemTime;
 
+use dadb_core::{tr, tr_format};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{ConnectionId, ConnectionProfile, unique_nanos};
@@ -43,7 +44,10 @@ impl<'de> Deserialize<'de> for FolderId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse::<u64>().map(FolderId).map_err(|_| {
-            serde::de::Error::custom(format!("폴더 id는 10진 숫자 문자열이어야 합니다: {text:?}"))
+            serde::de::Error::custom(tr_format!(
+                "폴더 id는 10진 숫자 문자열이어야 합니다: {text:?}",
+                "A folder id must be a string of decimal digits: {text:?}"
+            ))
         })
     }
 }
@@ -101,19 +105,25 @@ pub struct FolderContents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FolderError {
     /// 이름이 비었다(공백만 있어도).
-    #[error("폴더 이름이 비었습니다")]
+    #[error("{}", tr!("폴더 이름이 비었습니다", "The folder name is empty"))]
     EmptyName,
     /// 같은 위 폴더 아래 같은 이름의 폴더가 있다.
-    #[error("같은 곳에 이름이 같은 폴더가 있습니다")]
+    #[error("{}", tr!(
+        "같은 곳에 이름이 같은 폴더가 있습니다",
+        "A folder with this name already exists here"
+    ))]
     NameTaken,
     /// 가리킨 폴더가 없다.
-    #[error("폴더가 없습니다")]
+    #[error("{}", tr!("폴더가 없습니다", "The folder does not exist"))]
     NoSuchFolder,
     /// 가리킨 연결이 없다.
-    #[error("연결이 없습니다")]
+    #[error("{}", tr!("연결이 없습니다", "The connection does not exist"))]
     NoSuchConnection,
     /// 폴더를 자기나 자기 아래 폴더로 옮기려 했다.
-    #[error("폴더를 자기 안으로 옮길 수 없습니다")]
+    #[error("{}", tr!(
+        "폴더를 자기 안으로 옮길 수 없습니다",
+        "A folder cannot be moved into itself"
+    ))]
     IntoItself,
 }
 
@@ -122,11 +132,23 @@ impl FolderError {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Self::EmptyName => "폴더 이름을 입력하세요",
-            Self::NameTaken => "같은 곳에 이름이 같은 폴더가 있습니다",
-            Self::NoSuchFolder => "폴더가 없습니다(다른 곳에서 지웠습니다)",
-            Self::NoSuchConnection => "연결이 없습니다(다른 곳에서 지웠습니다)",
-            Self::IntoItself => "폴더를 자기 안으로 옮길 수 없습니다",
+            Self::EmptyName => tr!("폴더 이름을 입력하세요", "Enter a folder name"),
+            Self::NameTaken => tr!(
+                "같은 곳에 이름이 같은 폴더가 있습니다",
+                "A folder with this name already exists here"
+            ),
+            Self::NoSuchFolder => tr!(
+                "폴더가 없습니다(다른 곳에서 지웠습니다)",
+                "The folder no longer exists (it was deleted somewhere else)"
+            ),
+            Self::NoSuchConnection => tr!(
+                "연결이 없습니다(다른 곳에서 지웠습니다)",
+                "The connection no longer exists (it was deleted somewhere else)"
+            ),
+            Self::IntoItself => tr!(
+                "폴더를 자기 안으로 옮길 수 없습니다",
+                "A folder cannot be moved into itself"
+            ),
         }
     }
 }
@@ -164,11 +186,18 @@ impl ConnectionList {
     ) -> Result<Self, String> {
         let mut ids = HashSet::new();
         if let Some(folder) = folders.iter().find(|folder| !ids.insert(folder.id)) {
-            return Err(format!("폴더 id {}가 두 번 나옵니다", folder.id));
+            return Err(tr_format!(
+                "폴더 id {}가 두 번 나옵니다",
+                "Folder id {} appears twice",
+                folder.id
+            ));
         }
         for (folder, number) in folders.iter().zip(1..) {
             if let Some(parent) = folder.parent.filter(|parent| !ids.contains(parent)) {
-                return Err(format!("{number}번째 폴더: 상위 폴더 {parent}가 없습니다"));
+                return Err(tr_format!(
+                    "{number}번째 폴더: 상위 폴더 {parent}가 없습니다",
+                    "Folder {number}: parent folder {parent} does not exist"
+                ));
             }
         }
         let parents: HashMap<FolderId, Option<FolderId>> = folders
@@ -177,8 +206,9 @@ impl ConnectionList {
             .collect();
         for (folder, number) in folders.iter().zip(1..) {
             if !reaches_top(&parents, folder.id) {
-                return Err(format!(
-                    "{number}번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)"
+                return Err(tr_format!(
+                    "{number}번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)",
+                    "Folder {number}: following its parent folders never reaches the top (cycle)"
                 ));
             }
         }
@@ -187,7 +217,10 @@ impl ConnectionList {
         for ((profile, folder), number) in entries.into_iter().zip(1..) {
             if let Some(folder) = folder {
                 if !ids.contains(&folder) {
-                    return Err(format!("{number}번째 연결: 폴더 {folder}가 없습니다"));
+                    return Err(tr_format!(
+                        "{number}번째 연결: 폴더 {folder}가 없습니다",
+                        "Connection {number}: folder {folder} does not exist"
+                    ));
                 }
                 placement.insert(profile.id, folder);
             }

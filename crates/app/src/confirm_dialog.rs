@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dadb_config::ConnectionTag;
-use dadb_core::TransactionStatus;
+use dadb_core::{Text, TransactionStatus, plural, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Confirm, DialogFooter};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -53,7 +53,7 @@ pub fn confirm_footer(footer: DialogFooter) -> impl IntoElement {
 /// 운영 연결임을 알리는 표시. 연결 이름 앞에 둔다.
 pub fn production_tag(id: &'static str, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    Label::new("운영")
+    Label::new(tr!("운영", "Production"))
         .id(id)
         .px_1()
         .rounded_sm()
@@ -97,8 +97,12 @@ pub fn close_finished(window: &mut Window, cx: &mut App) -> bool {
 }
 
 /// 실행 중인 쓰기 줄의 본문.
-const RUNNING_TEXT: &str = "실행 중인 쓰기 문장을 취소합니다. 자동 커밋이면 변경을 되돌리고 \
-    트랜잭션 안이면 트랜잭션을 중단합니다";
+const RUNNING_TEXT: Text = Text::new(
+    "실행 중인 쓰기 문장을 취소합니다. 자동 커밋이면 변경을 되돌리고 트랜잭션 안이면 트랜잭션을 \
+     중단합니다",
+    "The running write statement will be canceled. With auto-commit its changes are undone. \
+     Inside a transaction, the transaction is aborted",
+);
 
 /// 잃는 작업을 받아들인 뒤 할 일. 확인 버튼의 문구가 달라진다.
 #[derive(Debug, Clone, Copy)]
@@ -121,19 +125,23 @@ impl RunningAction {
     /// 만들 수는 있다).
     fn label(self, losing: Losing) -> &'static str {
         match (self, losing) {
-            (Self::Run, Losing::Discard) => "버리고 실행",
-            (Self::Run, Losing::Cancel | Losing::Rollback) => "취소하고 실행",
-            (Self::Connect, Losing::Discard) => "버리고 연결",
-            (Self::Connect, Losing::Cancel) => "취소하고 연결",
-            (Self::Connect, Losing::Rollback) => "롤백하고 연결",
-            (Self::Close, Losing::Discard) => "버리고 닫기",
-            (Self::Close, Losing::Cancel) => "취소하고 닫기",
-            (Self::Close, Losing::Rollback) => "롤백하고 닫기",
-            (Self::CloseTab, Losing::Discard) => "버리고 탭 닫기",
-            (Self::CloseTab, Losing::Cancel | Losing::Rollback) => "취소하고 탭 닫기",
-            (Self::Disconnect, Losing::Discard) => "버리고 끊기",
-            (Self::Disconnect, Losing::Cancel) => "취소하고 끊기",
-            (Self::Disconnect, Losing::Rollback) => "롤백하고 끊기",
+            (Self::Run, Losing::Discard) => tr!("버리고 실행", "Discard and run"),
+            (Self::Run, Losing::Cancel | Losing::Rollback) => tr!("취소하고 실행", "Stop and run"),
+            (Self::Connect, Losing::Discard) => tr!("버리고 연결", "Discard and connect"),
+            (Self::Connect, Losing::Cancel) => tr!("취소하고 연결", "Stop and connect"),
+            (Self::Connect, Losing::Rollback) => tr!("롤백하고 연결", "Roll back and connect"),
+            (Self::Close, Losing::Discard) => tr!("버리고 닫기", "Discard and close"),
+            (Self::Close, Losing::Cancel) => tr!("취소하고 닫기", "Stop and close"),
+            (Self::Close, Losing::Rollback) => tr!("롤백하고 닫기", "Roll back and close"),
+            (Self::CloseTab, Losing::Discard) => tr!("버리고 탭 닫기", "Discard and close tab"),
+            (Self::CloseTab, Losing::Cancel | Losing::Rollback) => {
+                tr!("취소하고 탭 닫기", "Stop and close tab")
+            }
+            (Self::Disconnect, Losing::Discard) => tr!("버리고 끊기", "Discard and disconnect"),
+            (Self::Disconnect, Losing::Cancel) => tr!("취소하고 끊기", "Stop and disconnect"),
+            (Self::Disconnect, Losing::Rollback) => {
+                tr!("롤백하고 끊기", "Roll back and disconnect")
+            }
         }
     }
 }
@@ -141,25 +149,49 @@ impl RunningAction {
 /// 잃는 것에 따른 확인 창 제목과 [돌아가기] 단추 문구.
 fn losing_title(losing: Losing) -> (&'static str, &'static str) {
     match losing {
-        Losing::Rollback => ("커밋하지 않은 트랜잭션", "돌아가기"),
-        Losing::Cancel => ("실행 중인 쓰기", "계속 기다림"),
-        Losing::Discard => ("저장하지 않은 변경", "돌아가기"),
+        Losing::Rollback => (
+            tr!("커밋하지 않은 트랜잭션", "Uncommitted transaction"),
+            tr!("돌아가기", "Go back"),
+        ),
+        Losing::Cancel => (
+            tr!("실행 중인 쓰기", "Write in progress"),
+            tr!("계속 기다림", "Keep waiting"),
+        ),
+        Losing::Discard => (
+            tr!("저장하지 않은 변경", "Unsaved changes"),
+            tr!("돌아가기", "Go back"),
+        ),
     }
 }
 
 /// 버려질 셀 편집 줄의 문구(#71). 없으면 `None`.
 pub fn losing_edits_text(edits: usize) -> Option<String> {
-    (edits > 0).then(|| format!("저장하지 않은 셀 변경 {}건을 버립니다", with_commas(edits)))
+    (edits > 0).then(|| {
+        let changes_en = plural(edits, "change", "changes");
+        tr_format!(
+            "저장하지 않은 셀 변경 {}건을 버립니다",
+            "{} unsaved cell {changes_en} will be discarded",
+            with_commas(edits)
+        )
+    })
 }
 
 /// 롤백될 트랜잭션 줄의 문구. 실패한 트랜잭션도 저장점으로 앞의 변경을 되살릴 수 있어 잃는 것이 있다.
 pub fn rollback_text(transaction: TransactionStatus) -> &'static str {
     match transaction {
         TransactionStatus::Idle | TransactionStatus::InTransaction => {
-            "커밋하지 않은 트랜잭션이 롤백됩니다"
+            tr!(
+                "커밋하지 않은 트랜잭션이 롤백됩니다",
+                "The uncommitted transaction will be rolled back"
+            )
         }
         TransactionStatus::Failed => {
-            "실패한 트랜잭션이 롤백됩니다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라집니다"
+            tr!(
+                "실패한 트랜잭션이 롤백됩니다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 \
+                 사라집니다",
+                "The failed transaction will be rolled back. Changes that ROLLBACK TO SAVEPOINT \
+                 could have restored will be lost too"
+            )
         }
     }
 }
@@ -184,7 +216,10 @@ pub fn open_risk_confirm(
     lines: &[RiskLine],
     on_run: OnConfirm,
 ) {
-    let connection = SharedString::from(format!("{connection}에서 실행합니다"));
+    let connection = SharedString::from(tr_format!(
+        "{connection}에서 실행합니다",
+        "This will run on {connection}"
+    ));
     let lines: Rc<[(SharedString, SharedString)]> = lines
         .iter()
         .map(|line| {
@@ -211,7 +246,7 @@ pub fn open_risk_confirm(
                 .child(sql_preview(preview.clone(), ("risk-preview", index), cx))
         });
         dialog
-            .title("위험한 SQL 확인")
+            .title(tr!("위험한 SQL 확인", "Confirm risky SQL"))
             .w(px(520.))
             .child(
                 dialog_body()
@@ -228,15 +263,18 @@ pub fn open_risk_confirm(
                 DialogFooter::new()
                     .child(
                         Button::new("risk-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(Button::new("risk-run").danger().label("실행").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            on_run(window, cx);
-                        },
-                    )),
+                    .child(
+                        Button::new("risk-run")
+                            .danger()
+                            .label(tr!("실행", "Run"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_run(window, cx);
+                            }),
+                    ),
             ))
             .on_ok(|_, _, _| false)
     });
@@ -274,7 +312,7 @@ pub fn open_losing_work_confirm(
                         body.child(
                             v_flex()
                                 .gap_1()
-                                .child(Label::new(RUNNING_TEXT))
+                                .child(Label::new(RUNNING_TEXT.get()))
                                 .child(sql_preview(preview, "running-preview", cx)),
                         )
                     })
@@ -367,11 +405,9 @@ pub fn open_losing_works_confirm(
                 .gap_1()
                 .child(Label::new(section.name.clone()).id(("losing-connection", index)))
                 .when_some(section.preview.clone(), |column, preview| {
-                    column.child(Label::new(RUNNING_TEXT)).child(sql_preview(
-                        preview,
-                        ("running-preview", index),
-                        cx,
-                    ))
+                    column
+                        .child(Label::new(RUNNING_TEXT.get()))
+                        .child(sql_preview(preview, ("running-preview", index), cx))
                 })
                 .when_some(section.rollback, |column, text| {
                     column.child(
@@ -422,32 +458,37 @@ pub fn open_unsaved_confirm(
     on_save: OnConfirm,
     on_discard: OnConfirm,
 ) {
-    let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았습니다"));
+    let text = SharedString::from(tr_format!(
+        "\"{name}\"의 변경을 저장하지 않았습니다",
+        "Changes to \"{name}\" are not saved"
+    ));
     let focus = FocusOnDialog::new();
     open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let (on_save, on_discard) = (Rc::clone(&on_save), Rc::clone(&on_discard));
         dialog
-            .title("저장하지 않은 변경")
+            .title(tr!("저장하지 않은 변경", "Unsaved changes"))
             .w(px(440.))
             .child(Label::new(text.clone()).id("unsaved-text"))
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("unsaved-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(Button::new("unsaved-discard").label("저장 안 함").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            on_discard(window, cx);
-                        },
-                    ))
+                    .child(
+                        Button::new("unsaved-discard")
+                            .label(tr!("저장 안 함", "Don't save"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_discard(window, cx);
+                            }),
+                    )
                     .child(
                         Button::new("unsaved-save")
                             .primary()
-                            .label("저장")
+                            .label(tr!("저장", "Save"))
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 on_save(window, cx);
@@ -475,7 +516,10 @@ pub fn open_overwrite_confirm(
     name: &str,
     choices: OverwriteChoices,
 ) {
-    let text = SharedString::from(format!("\"{name}\"에 덮어쓰면 그 변경이 사라집니다"));
+    let text = SharedString::from(tr_format!(
+        "\"{name}\"에 덮어쓰면 그 변경이 사라집니다",
+        "Overwriting \"{name}\" discards that change"
+    ));
     let focus = FocusOnDialog::new();
     open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
@@ -488,38 +532,44 @@ pub fn open_overwrite_confirm(
             }
         };
         dialog
-            .title("다른 프로그램이 파일을 바꿨습니다")
+            .title(tr!(
+                "다른 프로그램이 파일을 바꿨습니다",
+                "Another program changed the file"
+            ))
             .w(px(480.))
             .child(
                 dialog_body()
                     .child(Label::new(text.clone()).id("overwrite-text"))
                     .child(
-                        Label::new("다시 읽으면 이 탭에서 편집한 내용을 버립니다")
-                            .id("overwrite-reload-text")
-                            .text_color(muted),
+                        Label::new(tr!(
+                            "다시 읽으면 이 탭에서 편집한 내용을 버립니다",
+                            "Reloading discards your edits in this tab"
+                        ))
+                        .id("overwrite-reload-text")
+                        .text_color(muted),
                     ),
             )
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
                         Button::new("overwrite-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("overwrite-reload")
-                            .label("다시 읽기")
+                            .label(tr!("다시 읽기", "Reload"))
                             .on_click(choice(&choices.reload)),
                     )
                     .child(
                         Button::new("overwrite-save-as")
-                            .label("다른 이름으로")
+                            .label(tr!("다른 이름으로", "Save as"))
                             .on_click(choice(&choices.save_as)),
                     )
                     .child(
                         Button::new("overwrite-run")
                             .danger()
-                            .label("덮어쓰기")
+                            .label(tr!("덮어쓰기", "Overwrite"))
                             .on_click(choice(&choices.overwrite)),
                     ),
             ))
@@ -548,7 +598,36 @@ pub struct SavePreview {
 }
 
 /// 셀 편집 저장 확인 창의 SQL 칸 접근성 이름.
-pub const SAVE_SQL_LABEL: &str = "저장할 SQL";
+pub const SAVE_SQL_LABEL: Text = Text::new("저장할 SQL", "SQL to save");
+
+/// 그사이 바뀌었는지 확인할 수 없는 셀이 있다는 안내. 없으면 `None`.
+fn unseen_text(unseen: usize) -> Option<SharedString> {
+    (unseen > 0).then(|| {
+        let cells_en = plural(unseen, "cell", "cells");
+        SharedString::from(tr_format!(
+            "셀 {}개는 그사이 바뀌었는지 확인할 수 없습니다",
+            "Cannot check whether {} {cells_en} changed in the meantime",
+            with_commas(unseen)
+        ))
+    })
+}
+
+/// 저장한 변경이 커밋되는지, 트랜잭션에 남는지.
+fn save_end_text(stays_open: bool) -> SharedString {
+    if stays_open {
+        tr!(
+            "저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남습니다",
+            "Saved changes stay in the transaction until you commit or roll back"
+        )
+        .into()
+    } else {
+        tr!(
+            "한 트랜잭션으로 저장하고 커밋합니다. 한 문장이라도 실패하면 모두 되돌립니다",
+            "Saves and commits in one transaction. If any statement fails, everything is undone"
+        )
+        .into()
+    }
+}
 
 /// 셀 편집 저장 확인 창을 연다(#71). 실행할 SQL을 읽기 전용 에디터로 늘 보인다. 운영 연결이면 운영 표시를 붙인다.
 /// [저장]을 누르면 창을 닫고 `on_save`를 부른다. Enter로는 저장하지 않는다.
@@ -558,24 +637,18 @@ pub fn open_save_confirm(
     preview: &SavePreview,
     on_save: OnConfirm,
 ) {
-    let heading = SharedString::from(format!(
-        "{}에 변경 {}건을 저장합니다",
-        preview.connection,
-        with_commas(preview.count)
+    let (connection, count) = (&preview.connection, with_commas(preview.count));
+    let changes_en = plural(preview.count, "change", "changes");
+    let heading = SharedString::from(tr_format!(
+        "{connection}에 변경 {count}건을 저장합니다",
+        "This will save {count} {changes_en} to {connection}"
     ));
     let production = preview.tag == ConnectionTag::Production;
     let (closes_open, compares) = (preview.closes_open, preview.compares);
-    let unseen = (preview.unseen > 0).then(|| {
-        SharedString::from(format!(
-            "셀 {}개는 그사이 바뀌었는지 확인할 수 없습니다",
-            with_commas(preview.unseen)
-        ))
-    });
-    let transaction: SharedString = if preview.stays_open {
-        "저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남습니다".into()
-    } else {
-        "한 트랜잭션으로 저장하고 커밋합니다. 한 문장이라도 실패하면 모두 되돌립니다".into()
-    };
+    let (unseen, transaction) = (
+        unseen_text(preview.unseen),
+        save_end_text(preview.stays_open),
+    );
     let sql = preview.sql.clone();
     let editor = cx.new(|cx| {
         EditorState::new(window, cx)
@@ -589,7 +662,7 @@ pub fn open_save_confirm(
         let muted = cx.theme().muted_foreground;
         let on_save = Rc::clone(&on_save);
         dialog
-            .title("변경 저장")
+            .title(tr!("변경 저장", "Save changes"))
             .w(px(640.))
             .child(
                 dialog_body()
@@ -605,7 +678,7 @@ pub fn open_save_confirm(
                             Editor::new(&editor)
                                 .readonly(true)
                                 .h_full()
-                                .aria_label(SAVE_SQL_LABEL),
+                                .aria_label(SAVE_SQL_LABEL.get()),
                         ),
                     )
                     .child(
@@ -615,10 +688,12 @@ pub fn open_save_confirm(
                             .child(Label::new(transaction.clone()).id("save-transaction"))
                             .when(compares, |notes| {
                                 notes.child(
-                                    Label::new(
+                                    Label::new(tr!(
                                         "조회한 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 \
-                                         먼저 묻습니다",
-                                    )
+                                             먼저 묻습니다",
+                                        "If a value was changed elsewhere after you ran the \
+                                             query, nothing is saved until you decide"
+                                    ))
                                     .id("save-compares"),
                                 )
                             })
@@ -627,8 +702,12 @@ pub fn open_save_confirm(
                             })
                             .when(closes_open, |notes| {
                                 notes.child(
-                                    Label::new("아직 받을 행이 남은 결과는 먼저 닫습니다")
-                                        .id("save-closes-open"),
+                                    Label::new(tr!(
+                                        "아직 받을 행이 남은 결과는 먼저 닫습니다",
+                                        "The result that still has rows to fetch will be closed \
+                                         first"
+                                    ))
+                                    .id("save-closes-open"),
                                 )
                             }),
                     ),
@@ -637,15 +716,18 @@ pub fn open_save_confirm(
                 DialogFooter::new()
                     .child(
                         Button::new("save-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(Button::new("save-run").primary().label("저장").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            on_save(window, cx);
-                        },
-                    )),
+                    .child(
+                        Button::new("save-run")
+                            .primary()
+                            .label(tr!("저장", "Save"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_save(window, cx);
+                            }),
+                    ),
             ))
             .on_ok(|_, _, _| false)
     });

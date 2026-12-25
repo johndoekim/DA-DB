@@ -21,7 +21,7 @@
 //! 않게 한다. 그 뒤 문장에서 실행이 끝나면 어디서 어떻게 끝났는지를 요약 한 줄로 남긴다.
 
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult};
-use dadb_core::{CommandOutcome, QueryError, SqlDialect, mask_secrets};
+use dadb_core::{CommandOutcome, QueryError, SqlDialect, Text, mask_secrets, tr_format};
 
 use crate::cell_edit::SaveSql;
 use crate::cell_edit::save_script;
@@ -34,7 +34,10 @@ pub const MAX_RECORDED_STATEMENTS: usize = 1_000;
 /// 연결마다 드는 끝나지 않은 실행 수.
 const MAX_OPEN_RUNS: usize = 4;
 /// 값을 가린 문장의 실패 문구 대신 남기는 글. 서버 에러면 뒤에 SQLSTATE와 에러 번호를 붙인다.
-pub const HIDDEN_ERROR: &str = "비밀값을 가린 문장이라 실패 문구는 남기지 않았습니다";
+pub const HIDDEN_ERROR: Text = Text::new(
+    "비밀값을 가린 문장이라 실패 문구는 남기지 않았습니다",
+    "The error text was not saved because the statement contains masked secrets",
+);
 
 /// 기록할 실행의 번호와 연결.
 #[derive(Debug, Clone)]
@@ -385,9 +388,11 @@ impl RunState {
         let (sql, truncated) = match self.statements.get(pending.index) {
             Some(prepared) => (prepared.sql.clone(), prepared.truncated),
             None if settled == Settled::RunEnded => (
-                format!(
+                tr_format!(
                     "-- 문장 {}개 중 {}번째에서 끝났습니다. 문장 내용은 앞 \
                      {MAX_RECORDED_STATEMENTS}개까지만 남깁니다",
+                    "-- Out of {} statements, the run ended at statement {}. Only the text of the \
+                     first {MAX_RECORDED_STATEMENTS} is kept",
                     self.count,
                     pending.index + 1
                 ),
@@ -461,18 +466,20 @@ fn failure(error: &QueryError, rows: u64, text: ErrorText) -> HistoryResult {
         (QueryError::Server(server), ErrorText::CodesOnly) => {
             let codes: Vec<String> = [
                 (!server.sqlstate.is_empty()).then(|| format!("SQLSTATE {}", server.sqlstate)),
-                server.native_code.map(|code| format!("오류 {code}")),
+                server
+                    .native_code
+                    .map(|code| tr_format!("오류 {code}", "Error {code}")),
             ]
             .into_iter()
             .flatten()
             .collect();
             if codes.is_empty() {
-                HIDDEN_ERROR.to_owned()
+                HIDDEN_ERROR.get().to_owned()
             } else {
                 format!("{HIDDEN_ERROR} ({})", codes.join(", "))
             }
         }
-        (_, ErrorText::CodesOnly) => HIDDEN_ERROR.to_owned(),
+        (_, ErrorText::CodesOnly) => HIDDEN_ERROR.get().to_owned(),
     };
     HistoryResult::Failed { message }
 }

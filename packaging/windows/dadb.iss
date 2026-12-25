@@ -34,12 +34,21 @@ MinVersion=10.0.18362
 AppMutex=DA-DB-running
 CloseApplications=no
 
+; Windows 표시 언어로 고르고 묻지 않는다. 한국어가 아니면 첫 언어(영어)다. 앱의 처음 언어와 같은 규칙이다(#152).
+ShowLanguageDialog=no
+LanguageDetectionMethod=uilanguage
+
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[CustomMessages]
+english.Removed=DA-DB was removed.%n%nYour connection list and settings were kept. They will be used if you install DA-DB again.%n%1%n%nSaved passwords were kept in Windows Credential Manager.
+korean.Removed=DA-DB를 제거했습니다.%n%n연결 목록과 설정은 남아 있습니다. 다시 설치하면 그대로 쓸 수 있습니다.%n%1%n%n저장한 비밀번호는 Windows 자격 증명 관리자에 남아 있습니다.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -61,8 +70,6 @@ Filename: "{app}\DA-DB.exe"; Description: "{cm:LaunchProgram,DA-DB}"; Flags: now
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
-    MsgBox('DA-DB를 제거했습니다.' + #13#10#13#10 +
-      '연결 목록과 설정은 남아 있습니다. 다시 설치하면 그대로 쓸 수 있습니다.' + #13#10 +
-      ExpandConstant('{userappdata}\DA-DB') + #13#10#13#10 +
-      '저장한 비밀번호는 Windows 자격 증명 관리자에 남아 있습니다.', mbInformation, MB_OK);
+    MsgBox(FmtMessage(CustomMessage('Removed'), [ExpandConstant('{userappdata}\DA-DB')]),
+      mbInformation, MB_OK);
 end;

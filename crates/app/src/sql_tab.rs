@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dadb_config::{SavedTab, TabId};
+use dadb_core::Text;
 use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
 use crate::live::LiveKey;
@@ -15,7 +16,7 @@ use crate::sql_editor::SqlEditor;
 use crate::sql_file::{FileFormat, FileStamp};
 
 /// 파일에 연결되지 않은 탭 이름의 앞부분. 뒤에 번호가 붙는다(`새 SQL 1`).
-pub const UNTITLED: &str = "새 SQL";
+pub const UNTITLED: Text = Text::new("새 SQL", "New SQL");
 /// 바뀐 파일 표시.
 pub const MODIFIED_MARK: &str = " ●";
 

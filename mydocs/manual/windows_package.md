@@ -44,6 +44,7 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 
 - 사용자마다 `%LOCALAPPDATA%\Programs\DA-DB`에 설치한다. 관리자 권한을 묻지 않는다. 64비트 Windows 10 1903부터 받는다.
 - 시작 메뉴에 넣는다. 바탕 화면 바로 가기는 고를 때만 만든다.
+- 설치 화면은 한국어와 영어다. Windows 표시 언어로 고르고 묻지 않는다. 한국어가 아니면 영어다(#152). 제거 화면은 설치할 때의 언어를 따른다. `/LANG=english`나 `/LANG=korean`을 주면 그 언어로 뜬다.
 - 새 판은 앞 판 위에 설치된다. `packaging/windows/dadb.iss`의 `AppId`로 같은 앱인지 알아보므로 이 값은 바꾸지 않는다.
 - **앱이 떠 있으면 멈추고 닫아 달라고 한다.** 대신 닫지 않는다. Windows를 거쳐 닫으면 앱이 묻지 않고 끝나 커밋하지 않은 트랜잭션을 잃는다. 앱이 떠 있는지는 뮤텍스 `DA-DB-running`으로 안다(`main.rs`의 `RUNNING_MUTEX`, 두 이름이 같은지 시험이 본다).
 - **제거해도 설정 폴더(`%APPDATA%\DA-DB`)와 자격 증명 관리자의 비밀번호는 남긴다.** 지우면 되돌릴 수 없다.

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use dadb_config::{
     ConnectionTag, DbeaverWorkspace, ImportItem, ImportPlan, ItemState, plan_import,
 };
-use dadb_core::{AccessMode, TargetForm};
+use dadb_core::{AccessMode, TargetForm, Text, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
@@ -30,14 +30,17 @@ use crate::connection_store::{ConnectionStore, DbeaverDir, Imported};
 use crate::dialog_style::{main_action, open_dialog};
 
 /// 창 제목.
-const TITLE: &str = "DBeaver에서 가져오기";
-const LOADING_TEXT: &str = "불러오는 중…";
-const EMPTY_TEXT: &str = "DBeaver에 저장된 연결이 없습니다";
-const PICK_LABEL: &str = "다른 폴더…";
-const PICK_PROMPT: &str = "DBeaver 작업 공간 폴더";
-const ALL_LABEL: &str = "모두 고르기";
-const PRODUCTION_MARK: &str = "운영";
-const READ_ONLY_MARK: &str = "읽기 전용";
+const TITLE: Text = Text::new("DBeaver에서 가져오기", "Import from DBeaver");
+const LOADING_TEXT: Text = Text::new("불러오는 중…", "Loading…");
+const EMPTY_TEXT: Text = Text::new(
+    "DBeaver에 저장된 연결이 없습니다",
+    "DBeaver has no saved connections",
+);
+const PICK_LABEL: Text = Text::new("다른 폴더…", "Other folder…");
+const PICK_PROMPT: Text = Text::new("DBeaver 작업 공간 폴더", "DBeaver workspace folder");
+const ALL_LABEL: Text = Text::new("모두 고르기", "Select all");
+const PRODUCTION_MARK: Text = Text::new("운영", "Production");
+const READ_ONLY_MARK: Text = Text::new("읽기 전용", "Read-only");
 /// 목록 칸의 높이. 연결이 많으면 이 안에서 스크롤한다.
 const LIST_HEIGHT: f32 = 320.;
 
@@ -158,7 +161,7 @@ impl ImportForm {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(PICK_PROMPT.into()),
+            prompt: Some(PICK_PROMPT.get().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -248,7 +251,7 @@ fn render_loaded(loaded: &Loaded, cx: &mut Context<ImportForm>) -> AnyElement {
                 .text_color(warning)
         });
     let body = if loaded.plan.items.is_empty() {
-        Label::new(EMPTY_TEXT)
+        Label::new(EMPTY_TEXT.get())
             .id("import-empty")
             .text_color(muted)
             .into_any_element()
@@ -265,7 +268,7 @@ fn render_loaded(loaded: &Loaded, cx: &mut Context<ImportForm>) -> AnyElement {
             .gap_1()
             .child(
                 Checkbox::new("import-all")
-                    .label(ALL_LABEL)
+                    .label(ALL_LABEL.get())
                     .checked(all)
                     .disabled(loaded.importable().next().is_none())
                     .on_click(cx.listener(|form, checked: &bool, _, cx| {
@@ -285,10 +288,14 @@ fn render_loaded(loaded: &Loaded, cx: &mut Context<ImportForm>) -> AnyElement {
             )
             .into_any_element()
     };
-    let source = Label::new(format!("읽은 곳: {}", loaded.plan.dir.display()))
-        .id("import-source")
-        .text_sm()
-        .text_color(muted);
+    let source = Label::new(tr_format!(
+        "읽은 곳: {}",
+        "Read from: {}",
+        loaded.plan.dir.display()
+    ))
+    .id("import-source")
+    .text_sm()
+    .text_color(muted);
     v_flex()
         .gap_2()
         .child(pick_row(source, cx))
@@ -305,7 +312,7 @@ fn pick_row(text: impl IntoElement, cx: &mut Context<ImportForm>) -> AnyElement 
         .child(div().flex_1().min_w_0().child(text))
         .child(
             Button::new("import-pick")
-                .label(PICK_LABEL)
+                .label(PICK_LABEL.get())
                 .on_click(cx.listener(|_, _, window, cx| ImportForm::pick(window, cx))),
         )
         .into_any_element()
@@ -354,7 +361,7 @@ fn render_item(
                         .child(Label::new(item.name.clone()).id(("import-name", index)))
                         .when(item.tag == ConnectionTag::Production, |row| {
                             row.child(
-                                Label::new(PRODUCTION_MARK)
+                                Label::new(PRODUCTION_MARK.get())
                                     .id(("import-production", index))
                                     .text_xs()
                                     .text_color(danger),
@@ -362,7 +369,7 @@ fn render_item(
                         })
                         .when(item.access == AccessMode::ReadOnly, |row| {
                             row.child(
-                                Label::new(READ_ONLY_MARK)
+                                Label::new(READ_ONLY_MARK.get())
                                     .id(("import-read-only", index))
                                     .text_xs()
                                     .text_color(muted),
@@ -391,7 +398,7 @@ impl Render for ImportForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
         match &self.stage {
-            Stage::Loading => Label::new(LOADING_TEXT)
+            Stage::Loading => Label::new(LOADING_TEXT.get())
                 .id("import-loading")
                 .into_any_element(),
             Stage::Failed(error) => {
@@ -424,7 +431,7 @@ pub fn open_import_dialog(
         let count = form.read(cx).count();
         let (store, on_imported) = (store.clone(), Rc::clone(&on_imported));
         dialog
-            .title(TITLE)
+            .title(TITLE.get())
             .overlay_closable(false)
             .w(px(640.))
             .child(form.clone())
@@ -432,13 +439,13 @@ pub fn open_import_dialog(
                 DialogFooter::new()
                     .child(
                         Button::new("import-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(main_action(
                         Button::new("import-ok")
                             .primary()
-                            .label(format!("가져오기 ({count})"))
+                            .label(tr_format!("가져오기 ({count})", "Import ({count})"))
                             .disabled(count == 0),
                     )),
             )

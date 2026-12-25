@@ -24,7 +24,7 @@ use dadb_config::{
     PasswordStorage, SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections,
     apply_import, default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
 };
-use dadb_core::{HostKey, Password};
+use dadb_core::{HostKey, Password, Text, tr, tr_format};
 use gpui_kit::{Context, Task};
 
 use crate::diagnostics::{self, ErrorKind, Event, SavedFile};
@@ -33,13 +33,25 @@ use crate::io_worker::IoWorker;
 /// 설정 폴더를 바꾸는 환경변수. 측정·확인 스크립트가 사용자 파일 대신 임시 폴더를 넘긴다.
 pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
 /// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
-const NOT_EDITABLE: &str = "연결 목록을 편집할 수 없습니다(파일을 읽지 못했습니다)";
+const NOT_EDITABLE: Text = Text::new(
+    "연결 목록을 편집할 수 없습니다(파일을 읽지 못했습니다)",
+    "The connection list cannot be edited (the file could not be read)",
+);
 /// 복제하려는 연결이 목록에 없다(그 사이 지웠다).
-const NO_SUCH_CONNECTION: &str = "복제할 연결이 목록에 없습니다";
-const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했습니다: 작업 스레드가 멈췄습니다";
+const NO_SUCH_CONNECTION: Text = Text::new(
+    "복제할 연결이 목록에 없습니다",
+    "The connection to duplicate is not in the list",
+);
+const DBEAVER_WORKER_STOPPED: Text = Text::new(
+    "DBeaver 파일을 읽지 못했습니다: 작업 스레드가 멈췄습니다",
+    "Could not read the DBeaver file: the worker thread stopped",
+);
 /// 이 OS의 DBeaver 폴더를 모를 때. 가져오기 대화상자의 `다른 폴더…` 단추를 가리킨다.
-const NO_DBEAVER_DIR: &str =
-    "이 OS의 DBeaver 폴더를 찾지 못했습니다. `다른 폴더…`로 DBeaver 작업 공간을 선택하세요";
+const NO_DBEAVER_DIR: Text = Text::new(
+    "이 OS의 DBeaver 폴더를 찾지 못했습니다. `다른 폴더…`로 DBeaver 작업 공간을 선택하세요",
+    "Could not find the DBeaver folder on this OS. Choose the DBeaver workspace with `Other \
+     folder…`",
+);
 
 /// DBeaver 가져오기(#74)가 읽을 폴더.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,10 +252,10 @@ impl ConnectionStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Duplicated, String>> {
         if self.state != StoreState::Ready {
-            return Task::ready(Err(NOT_EDITABLE.to_owned()));
+            return Task::ready(Err(NOT_EDITABLE.get().to_owned()));
         }
         let Some(source) = self.profile(id).cloned() else {
-            return Task::ready(Err(NO_SUCH_CONNECTION.to_owned()));
+            return Task::ready(Err(NO_SUCH_CONNECTION.get().to_owned()));
         };
         let folder = self.list.folder_of(id);
         let kept: Vec<SecretKind> = SecretKind::ALL
@@ -257,7 +269,7 @@ impl ConnectionStore {
         cx.spawn(async move |this, cx| {
             let read = read.await;
             this.update(cx, |store, cx| store.add_copy(source, folder, read, cx))
-                .unwrap_or_else(|_| Err(NOT_EDITABLE.to_owned()))
+                .unwrap_or_else(|_| Err(NOT_EDITABLE.get().to_owned()))
         })
     }
 
@@ -270,7 +282,7 @@ impl ConnectionStore {
         cx: &mut Context<Self>,
     ) -> Result<Duplicated, String> {
         if self.state != StoreState::Ready {
-            return Err(NOT_EDITABLE.to_owned());
+            return Err(NOT_EDITABLE.get().to_owned());
         }
         let (mut password, mut ssh_password, mut ssh_passphrase) = (None, None, None);
         let mut missed = Vec::new();
@@ -314,8 +326,8 @@ impl ConnectionStore {
             match read {
                 Some(read) => read
                     .await
-                    .unwrap_or_else(|| Err(DBEAVER_WORKER_STOPPED.to_owned())),
-                None => Err(DBEAVER_WORKER_STOPPED.to_owned()),
+                    .unwrap_or_else(|| Err(DBEAVER_WORKER_STOPPED.get().to_owned())),
+                None => Err(DBEAVER_WORKER_STOPPED.get().to_owned()),
             }
         }
     }
@@ -333,7 +345,7 @@ impl ConnectionStore {
         cx: &mut Context<Self>,
     ) -> Result<Imported, String> {
         if self.state != StoreState::Ready {
-            return Err(NOT_EDITABLE.to_owned());
+            return Err(NOT_EDITABLE.get().to_owned());
         }
         let ImportOutcome {
             imported,
@@ -411,7 +423,7 @@ impl ConnectionStore {
         change: impl FnOnce(&mut ConnectionList) -> Result<T, dadb_config::FolderError>,
     ) -> Result<T, String> {
         if self.state != StoreState::Ready {
-            return Err(NOT_EDITABLE.to_owned());
+            return Err(NOT_EDITABLE.get().to_owned());
         }
         let before = self.list.clone();
         let done = change(&mut self.list).map_err(|err| err.text().to_owned())?;
@@ -486,10 +498,15 @@ impl ConnectionStore {
             };
             match result {
                 Some(Ok(())) => Ok(()),
-                Some(Err(err)) => Err(format!("SSH 호스트 키를 저장하지 못했습니다: {err}")),
-                None => {
-                    Err("SSH 호스트 키를 저장하지 못했습니다: 작업 스레드가 멈췄습니다".to_owned())
-                }
+                Some(Err(err)) => Err(tr_format!(
+                    "SSH 호스트 키를 저장하지 못했습니다: {err}",
+                    "Could not save the SSH host key: {err}"
+                )),
+                None => Err(tr!(
+                    "SSH 호스트 키를 저장하지 못했습니다: 작업 스레드가 멈췄습니다",
+                    "Could not save the SSH host key: the worker thread stopped"
+                )
+                .to_owned()),
             }
         }
     }
@@ -514,7 +531,11 @@ impl ConnectionStore {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = job.await.unwrap_or_else(|| {
-                Err("연결 목록을 저장하지 못했습니다: 작업 스레드가 멈췄습니다".into())
+                Err(tr!(
+                    "연결 목록을 저장하지 못했습니다: 작업 스레드가 멈췄습니다",
+                    "Could not save the connection list: the worker thread stopped"
+                )
+                .into())
             });
             this.update(cx, |store, cx| {
                 store.pending -= 1;
@@ -534,8 +555,24 @@ fn start_loading(
     disk: SharedDisk,
     cx: &mut Context<ConnectionStore>,
 ) -> Result<(Arc<IoWorker>, Task<()>), StoreState> {
-    let dir = dir.ok_or_else(|| unreadable("OS 설정 폴더를 찾지 못했습니다", None))?;
-    let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했습니다", None))?;
+    let dir = dir.ok_or_else(|| {
+        unreadable(
+            tr!(
+                "OS 설정 폴더를 찾지 못했습니다",
+                "Could not find the OS settings folder"
+            ),
+            None,
+        )
+    })?;
+    let io = io.ok_or_else(|| {
+        unreadable(
+            tr!(
+                "작업 스레드를 띄우지 못했습니다",
+                "Could not start the worker thread"
+            ),
+            None,
+        )
+    })?;
     let path = dir.join(CONNECTIONS_FILE);
     let load = io.run(move || {
         StoredConnections::load(dir).map(|(file, list)| {
@@ -552,7 +589,10 @@ fn start_loading(
                     StoreState::Ready
                 }
                 Some(Err(err)) => unreadable(&err.to_string(), Some(&path)),
-                None => unreadable("작업 스레드가 멈췄습니다", Some(&path)),
+                None => unreadable(
+                    tr!("작업 스레드가 멈췄습니다", "The worker thread stopped"),
+                    Some(&path),
+                ),
             };
             cx.notify();
         })
@@ -579,7 +619,11 @@ fn save_and_sync(
             save_error_text(&err)
         }),
         // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
-        None => Err("연결 목록을 저장하지 못했습니다: 파일을 아직 읽지 않았습니다".to_owned()),
+        None => Err(tr!(
+            "연결 목록을 저장하지 못했습니다: 파일을 아직 읽지 않았습니다",
+            "Could not save the connection list: the file has not been read yet"
+        )
+        .to_owned()),
     };
     if let Err(err) = saved {
         disk.pending.extend(secrets);
@@ -606,13 +650,19 @@ fn save_error_name(err: &SaveError) -> &'static str {
 
 fn save_error_text(err: &SaveError) -> String {
     match err {
-        SaveError::Changed => {
-            "다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았습니다. 앱을 다시 열면 바뀐 \
-             파일을 읽습니다(이 창의 변경은 사라집니다)"
-                .to_owned()
-        }
+        SaveError::Changed => tr!(
+            "다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았습니다. 앱을 다시 열면 \
+                 바뀐 파일을 읽습니다(이 창의 변경은 사라집니다)",
+            "This change was not saved because the connection file was changed elsewhere. \
+                 Reopen the app to read the changed file (changes in this window will be lost)"
+        )
+        .to_owned(),
         SaveError::Io(_) => {
-            format!("연결 목록을 저장하지 못했습니다: {err}. 앱을 닫으면 이 변경은 사라집니다")
+            tr_format!(
+                "연결 목록을 저장하지 못했습니다: {err}. 앱을 닫으면 이 변경은 사라집니다",
+                "Could not save the connection list: {err}. This change will be lost when you \
+                 close the app"
+            )
         }
     }
 }
@@ -640,10 +690,15 @@ fn set_secret(
     diagnostics::record_save_failure(SavedFile::Keychain, &err);
     let label = kind.label();
     Err(match keychain.delete_secret(id, kind) {
-        Ok(()) => format!("{label}를 키체인에 저장하지 못했습니다: {err}. 연결할 때 묻습니다"),
-        Err(_) => format!(
+        Ok(()) => tr_format!(
+            "{label}를 키체인에 저장하지 못했습니다: {err}. 연결할 때 묻습니다",
+            "Could not save the {label} to the keychain: {err}. You will be asked when you connect"
+        ),
+        Err(_) => tr_format!(
             "{label}를 키체인에 저장하지 못했고 이전 {label}도 지우지 못했습니다: {err}. 연결하면 \
-             이전 {label}를 씁니다"
+             이전 {label}를 씁니다",
+            "Could not save the {label} to the keychain or delete the previous {label}: {err}. \
+             The previous {label} will be used when you connect"
         ),
     })
 }
@@ -670,7 +725,11 @@ fn for_each_secret(change: impl Fn(SecretKind) -> Result<(), String>) -> Result<
 fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Result<(), String> {
     keychain.delete_secret(id, kind).map_err(|err| {
         diagnostics::record_save_failure(SavedFile::Keychain, &err);
-        format!("{}를 키체인에서 지우지 못했습니다: {err}", kind.label())
+        tr_format!(
+            "{}를 키체인에서 지우지 못했습니다: {err}",
+            "Could not delete the {} from the keychain: {err}",
+            kind.label()
+        )
     })
 }
 
@@ -678,11 +737,12 @@ fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Res
 fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
     let chosen = match chosen {
         DbeaverDir::Given(dir) => dir,
-        DbeaverDir::Os => default_dbeaver_dir().ok_or_else(|| NO_DBEAVER_DIR.to_owned())?,
+        DbeaverDir::Os => default_dbeaver_dir().ok_or_else(|| NO_DBEAVER_DIR.get().to_owned())?,
     };
     let dir = find_dbeaver_dir(&chosen).ok_or_else(|| {
-        format!(
+        tr_format!(
             "{}에서 DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했습니다",
+            "Could not find the DBeaver connection file ({DATA_SOURCES_FILE}) in {}",
             chosen.display()
         )
     })?;
@@ -690,17 +750,22 @@ fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
 }
 
 fn worker_stopped() -> KeychainError {
-    KeychainError::Access("작업 스레드가 멈췄습니다".into())
+    KeychainError::Access(tr!("작업 스레드가 멈췄습니다", "The worker thread stopped").into())
 }
 
 /// 읽기 실패 문구. 경로가 있으면 사용자가 고칠 파일을 알려 준다.
 fn unreadable(cause: &str, path: Option<&Path>) -> StoreState {
     let message = match path {
-        Some(path) => format!(
+        Some(path) => tr_format!(
             "연결 목록을 읽지 못했습니다: {cause}. 파일을 고치거나 옮긴 뒤 앱을 다시 여세요: {}",
+            "Could not read the connection list: {cause}. Fix or move the file, then reopen the \
+             app: {}",
             path.display()
         ),
-        None => format!("연결 목록을 읽지 못했습니다: {cause}"),
+        None => tr_format!(
+            "연결 목록을 읽지 못했습니다: {cause}",
+            "Could not read the connection list: {cause}"
+        ),
     };
     StoreState::Unreadable { message }
 }

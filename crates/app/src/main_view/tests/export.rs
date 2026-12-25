@@ -666,6 +666,8 @@ fn chosen_format_is_kept_in_settings(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     press(cx, handle, "ctrl-,");
+    click(cx, handle, "settings-section-completion");
+    cx.run_until_parked();
     click(cx, handle, "settings-auto-popup");
     click(cx, handle, "settings-save");
     settle(cx, |_| {

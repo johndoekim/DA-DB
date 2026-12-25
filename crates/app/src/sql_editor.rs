@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use dadb_core::{SqlDialect, insert_after_statement};
+use dadb_core::{SqlDialect, Text, insert_after_statement, tr};
 use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
@@ -43,7 +43,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// 안내 문구. 한글로 두어 입력하기 전에도 한글 글꼴이 제대로 그려지는지 보이게 한다.
-const PLACEHOLDER: &str = "여기에 SQL을 입력하세요";
+const PLACEHOLDER: Text = Text::new("여기에 SQL을 입력하세요", "Type SQL here");
 
 /// 사용자가 실행을 요청했다(Ctrl+Enter).
 pub struct RunRequested;
@@ -82,7 +82,7 @@ impl SqlEditor {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .placeholder(PLACEHOLDER);
+                .placeholder(PLACEHOLDER.get());
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(completion.clone());
             lsp.set_completion_highlighter(Rc::new(highlight_typed));
@@ -392,7 +392,7 @@ impl Render for SqlEditor {
             }))
             .child(
                 Editor::new(&self.state)
-                    .aria_label("SQL 에디터")
+                    .aria_label(tr!("SQL 에디터", "SQL editor"))
                     .disabled(self.is_locked())
                     .size_full(),
             )

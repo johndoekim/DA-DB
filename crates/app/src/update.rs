@@ -9,6 +9,7 @@ mod version;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use dadb_core::tr;
 use gpui_kit::{App, Global};
 use serde::Deserialize;
 
@@ -70,7 +71,10 @@ impl Source {
 
 /// 이 앱의 버전.
 fn current_version() -> anyhow::Result<Version> {
-    Version::parse(build_info::VERSION).context("앱 버전을 읽을 수 없습니다")
+    Version::parse(build_info::VERSION).context(tr!(
+        "앱 버전을 읽을 수 없습니다",
+        "Could not read the app version"
+    ))
 }
 
 /// 릴리스 하나에서 쓰는 칸. 초안은 목록에 나오지 않는다.
@@ -83,8 +87,10 @@ struct Release {
 /// 릴리스 목록(JSON)에서 `current`보다 높은 버전 가운데 가장 높은 것. 정식 판을 쓰는 사람에게는 정식 판만 고른다.
 /// 버전이 아닌 태그는 건너뛴다.
 fn newest(body: &[u8], current: &Version) -> anyhow::Result<Option<Version>> {
-    let releases: Vec<Release> =
-        serde_json::from_slice(body).context("릴리스 목록을 읽을 수 없습니다")?;
+    let releases: Vec<Release> = serde_json::from_slice(body).context(tr!(
+        "릴리스 목록을 읽을 수 없습니다",
+        "Could not read the release list"
+    ))?;
     Ok(releases
         .iter()
         .filter(|release| current.is_prerelease() || !release.prerelease)

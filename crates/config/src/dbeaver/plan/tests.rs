@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dadb_core::{AccessMode, CommitMode, NetworkDefaults, TargetForm, TlsMode};
+use dadb_core::{
+    AccessMode, CommitMode, Language, NetworkDefaults, TargetForm, TlsMode, with_language,
+};
 
 use super::*;
 use crate::dbeaver::test_workspace;
@@ -566,7 +568,7 @@ fn ssh_password_and_key_are_mapped() {
         PasswordStorage::Keychain
     );
     assert!(
-        !bare.notes.contains(&NO_SSH_PASSWORD_NOTE.to_owned()),
+        !bare.notes.contains(&NO_SSH_PASSWORD_NOTE.get().to_owned()),
         "{:?}",
         bare.notes
     );
@@ -708,7 +710,7 @@ fn tls_handler_keeps_verification() {
     let notes = |name: &str| item(&plan, name).notes.join("\n");
     for name in ["full", "ca", "my-default", "my-verify"] {
         assert_eq!(mode(name), TlsMode::VerifyFull { ca_file: None }, "{name}");
-        assert!(notes(name).contains(TLS_VERIFY_NOTE), "{name}");
+        assert!(notes(name).contains(TLS_VERIFY_NOTE.get()), "{name}");
     }
     for name in ["require", "unknown", "my-off"] {
         assert_eq!(mode(name), TlsMode::Require, "{name}");
@@ -781,7 +783,7 @@ fn passwords_follow_save_flag_and_keychain() {
     assert!(
         item(&plan, "missing")
             .notes
-            .contains(&NO_PASSWORD_NOTE.to_owned())
+            .contains(&NO_PASSWORD_NOTE.get().to_owned())
     );
     assert_eq!(
         password("plain").as_deref(),
@@ -833,7 +835,7 @@ fn duplicate_names_start_unselected() {
     assert!(
         item(&plan, "회계")
             .notes
-            .contains(&DUPLICATE_NOTE.to_owned())
+            .contains(&DUPLICATE_NOTE.get().to_owned())
     );
     let chosen: Vec<&str> = plan
         .initially_chosen()
@@ -865,7 +867,7 @@ fn same_names_in_workspace_are_noted() {
         .map(|item| {
             (
                 item.name.as_str(),
-                item.notes.contains(&SAME_NAME_NOTE.to_owned()),
+                item.notes.contains(&SAME_NAME_NOTE.get().to_owned()),
             )
         })
         .collect();
@@ -900,7 +902,7 @@ fn notes_list_unmoved_settings() {
         notes.contains(&"드라이버 속성 2개(connectTimeout, ssl)는 옮기지 않았습니다".to_owned()),
         "{notes:?}"
     );
-    assert!(notes.contains(&BOOTSTRAP_NOTE.to_owned()));
+    assert!(notes.contains(&BOOTSTRAP_NOTE.get().to_owned()));
     assert!(
         notes
             .iter()
@@ -935,7 +937,7 @@ fn empty_name_uses_target_and_empty_folder_parts_are_noted() {
     let only = &plan.items[0];
     assert_eq!(only.name, "@db.example:5433/app");
     assert_eq!(only.folder, ["운영", "서울"]);
-    assert!(only.notes.contains(&EMPTY_FOLDER_NOTE.to_owned()));
+    assert!(only.notes.contains(&EMPTY_FOLDER_NOTE.get().to_owned()));
 }
 
 #[test]
@@ -1057,4 +1059,22 @@ fn apply_returns_secrets_for_chosen_only() {
         changes.get(SecretKind::SshPassword),
         SecretChange::Keep
     ));
+}
+
+/// 영어는 하나와 여럿을 가른다. 없으면 알리지 않는다.
+#[test]
+fn properties_note_counts_in_english() {
+    let note = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|&name| name.into()).collect();
+        with_language(Language::English, || properties_note(&names))
+    };
+    assert_eq!(note(&[]), None);
+    assert_eq!(
+        note(&["ssl"]).as_deref(),
+        Some("1 driver property (ssl) not imported")
+    );
+    assert_eq!(
+        note(&["ssl", "timeout"]).as_deref(),
+        Some("2 driver properties (ssl, timeout) not imported")
+    );
 }

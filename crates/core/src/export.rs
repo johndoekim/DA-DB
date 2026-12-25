@@ -19,6 +19,7 @@ pub use xlsx::{
     xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
 };
 
+use crate::tr;
 use crate::value::{UtcOffsetSource, Value};
 
 /// CSV 파일 맨 앞에 쓰는 UTF-8 BOM. 엑셀이 이것을 보고 UTF-8로 읽어 한글이 깨지지 않는다.
@@ -94,12 +95,12 @@ impl ExportFormat {
 
     /// 고르는 창의 이름.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Csv => "CSV",
             Self::Json => "JSON",
             Self::Sql => "SQL INSERT",
-            Self::Xlsx => "XLSX(엑셀)",
+            Self::Xlsx => tr!("XLSX(엑셀)", "XLSX (Excel)"),
         }
     }
 
@@ -116,23 +117,23 @@ impl ExportFormat {
 
     /// 이름과 `(으)로`: `CSV로`, `JSON으로`.
     #[must_use]
-    pub const fn with_ro(self) -> &'static str {
+    pub fn with_ro(self) -> &'static str {
         match self {
-            Self::Csv => "CSV로",
-            Self::Json => "JSON으로",
-            Self::Sql => "SQL INSERT로",
-            Self::Xlsx => "XLSX로",
+            Self::Csv => tr!("CSV로", "CSV"),
+            Self::Json => tr!("JSON으로", "JSON"),
+            Self::Sql => tr!("SQL INSERT로", "SQL INSERT"),
+            Self::Xlsx => tr!("XLSX로", "XLSX"),
         }
     }
 
     /// 이름과 `을/를`: `CSV를`, `JSON을`.
     #[must_use]
-    pub const fn with_object(self) -> &'static str {
+    pub fn with_object(self) -> &'static str {
         match self {
-            Self::Csv => "CSV를",
-            Self::Json => "JSON을",
-            Self::Sql => "SQL INSERT를",
-            Self::Xlsx => "XLSX를",
+            Self::Csv => tr!("CSV를", "CSV"),
+            Self::Json => tr!("JSON을", "JSON"),
+            Self::Sql => tr!("SQL INSERT를", "SQL INSERT"),
+            Self::Xlsx => tr!("XLSX를", "XLSX"),
         }
     }
 }
@@ -155,11 +156,11 @@ impl CsvEncoding {
 
     /// 고르는 창의 이름.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Utf8Bom => "UTF-8(BOM)",
+            Self::Utf8Bom => tr!("UTF-8(BOM)", "UTF-8 (BOM)"),
             Self::Utf8 => "UTF-8",
-            Self::Cp949 => "CP949(EUC-KR)",
+            Self::Cp949 => tr!("CP949(EUC-KR)", "CP949 (EUC-KR)"),
         }
     }
 }

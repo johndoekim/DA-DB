@@ -1025,13 +1025,16 @@ width = 500        # px. 없으면 처음 값(420)
 |---|---|
 | `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`, `UpdateSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
 | app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
-| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `자동완성`, `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(3)과 묶음마다 표 하나(`[completion]`, `[export]`, `[update]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(4)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가 없고 그대로 읽는다.
 
 ```toml
-version = 3
+version = 4
+
+[ui]
+language = "system"    # system, ko, en(#152). 바꾸면 다음에 켤 때 적용된다
 
 [completion]
 auto_popup = true      # 글자를 칠 때 저절로 띄우기
@@ -1052,6 +1055,10 @@ check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없�
 
 - 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.
 - **호환 규칙**은 연결 목록과 같다. 칸을 더하면 버전을 올린다. 더 높은 버전, 모르는 칸·값, 깨진 파일, 읽지 못한 파일은 기본값으로 쓰고 그 실행에서 덮어쓰지 않는다. 옛 빌드가 모르는 칸을 지우며 다시 저장하지 않게 하려는 것이다. 설정 화면이 그 까닭을 알리고, 바꾼 값은 그 실행에만 쓴다. 한 번 그런 파일이었으면 실행 중에 파일이 고쳐져도 그 실행에서는 쓰지 않는다(#118). 화면의 값은 파일을 읽지 못해 쓴 기본값에서 나온 것이라 고쳐진 파일의 값을 덮기 때문이다. `layout.toml`과 같은 규칙이다.
+- **화면의 언어**(#152): 화면 글은 코드에 한국어와 영어를 나란히 적는다(`dadb-core` `lang.rs`의 `tr!`, `tr_format!`, `Text`). 한쪽을 빠뜨리면 컴파일되지 않고, 두 매크로를 쓰지 않은 한국어 글은 `crates/core/tests/translations.rs`가 찾는다. 쓰는 법은 [화면 문구 쓰기](../manual/ui_copy.md) 5절에 있다.
+  - 언어는 창을 열기 전에 한 번 정하고 켜져 있는 동안 바꾸지 않는다. 확인용 환경변수(`DADB_PROBE_LANGUAGE`), 설정, OS 표시 언어 순서로 본다. OS가 한국어가 아니면 영어다.
+  - 설정은 시작 스레드가 화면 배치와 함께 읽는다. 창을 여는 스레드에서 파일을 읽지 않는다.
+  - 드라이버와 설정 크레이트도 같은 매크로로 글을 만든다. 서버와 OS가 준 오류 글, 로그, 크래시 기록은 옮기지 않는다.
 - 실행 기록의 설정(`history/settings.toml`)은 옮기지 않았다. 실패하면 꺼진 쪽으로 두는 규칙(개인정보)이 이 파일(기본값)과 달라서다.
 
 **읽기와 저장**

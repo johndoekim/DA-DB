@@ -1,7 +1,9 @@
 //! 설정(#84): 앱이 뜰 때 읽은 설정 파일로 저절로 띄우기와 하나면 바로 넣기가 바뀐다. 이 빌드가 쓰면 안 되는 파일이면
 //! 기본값으로 동작한다. 설정 창(`설정` 단추, Ctrl+,)에서 바꾸고 저장하면 파일과 자동완성이 바뀐다.
 
-use dadb_config::{SETTINGS_FILE, SETTINGS_VERSION, SettingsProblem, read_settings};
+use dadb_config::{
+    LanguageSetting, SETTINGS_FILE, SETTINGS_VERSION, SettingsProblem, read_settings,
+};
 use dadb_core::KeywordCaseMode;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -154,11 +156,13 @@ fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<SettingsForm
     .expect("설정 창이 떠 있다")
 }
 
-/// `설정` 단추로 창을 연다.
+/// `설정` 단추로 창을 열고 `자동완성`을 고른다.
 fn open_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     click(cx, handle, "settings-open");
     cx.run_until_parked();
     assert!(exists(cx, handle, "settings-save"), "설정 창이 뜬다");
+    click(cx, handle, "settings-section-completion");
+    cx.run_until_parked();
 }
 
 /// [저장]을 누르고 창이 닫힐 때까지 기다린다.
@@ -222,6 +226,34 @@ fn saved_settings_change_file_and_completion(cx: &mut TestAppContext) {
     assert_eq!(menu(cx, &view), [] as [String; 0], "저절로 띄우지 않는다");
     press(cx, handle, "ctrl-space");
     settle(cx, |cx| has(&menu(cx, &view), "SELECT"));
+}
+
+/// 언어를 고르고 저장하면 파일에 쓴다. 창을 열면 `일반`에서 지금 고른 언어를 보인다.
+#[gpui_kit::test]
+fn saved_language_is_written(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_with_settings(cx, "version = 4\n[ui]\nlanguage = \"ko\"\n");
+    click(cx, handle, "settings-open");
+    cx.run_until_parked();
+    assert!(
+        exists(cx, handle, "settings-language"),
+        "`일반`이 먼저 보인다"
+    );
+    let form = form(cx, &view);
+    assert_eq!(
+        form.read_with(cx, |form, _| form.settings().language),
+        LanguageSetting::Korean
+    );
+    cx.update_window(handle, |_, window, cx| {
+        form.update(cx, |form, cx| {
+            form.choose_language(LanguageSetting::English, window, cx);
+        });
+    })
+    .unwrap();
+    save_and_wait(cx, handle);
+
+    let saved = read_settings(fx.dir.path());
+    assert_eq!(saved.problem, None);
+    assert_eq!(saved.settings.language, LanguageSetting::English);
 }
 
 /// [취소]는 고친 것을 버린다. 파일도 만들지 않는다.

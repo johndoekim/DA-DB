@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use chrono::{Local, LocalResult, TimeZone as _};
 use dadb_config::{HistoryEntry, HistoryResult};
-use dadb_core::MASKED_VALUE;
+use dadb_core::{MASKED_VALUE, Text, plural, tr, tr_format};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
@@ -24,15 +24,22 @@ use crate::query_state::with_commas;
 use crate::single_line::single_line_input;
 
 /// 연결 고르기의 "모든 연결".
-const ALL_CONNECTIONS: &str = "모든 연결";
+const ALL_CONNECTIONS: Text = Text::new("모든 연결", "All connections");
 /// 목록 한 줄의 높이.
 const ROW_HEIGHT: f32 = 26.;
 /// 목록에 보이는 SQL 첫 줄의 최대 글자 수.
 const PREVIEW_CHARS: usize = 200;
 /// 비밀값 안내.
-pub const MASK_NOTE: &str = "비밀번호 단어가 있는 문장은 값을 가려서 남깁니다";
+pub const MASK_NOTE: Text = Text::new(
+    "비밀번호 단어가 있는 문장은 값을 가려서 남깁니다",
+    "Statements that contain password keywords are saved with the values masked",
+);
 /// 가린 값이 든 문장을 고르거나 넣었을 때의 안내. `'***'`는 그대로 실행되는 값이라 뜻이 달라진다(최종 검토).
-pub const MASKED_SQL_NOTE: &str = "가린 값('***')이 든 문장입니다. 원래 값으로 바꾼 뒤 실행하세요";
+pub const MASKED_SQL_NOTE: Text = Text::new(
+    "가린 값('***')이 든 문장입니다. 원래 값으로 바꾼 뒤 실행하세요",
+    "This statement has masked values ('***'). Replace them with the original values before you \
+     run it",
+);
 
 /// `sql`에 가린 값이 드는지(사용자가 직접 쓴 `'***'`도 같이 본다).
 #[must_use]
@@ -54,10 +61,10 @@ impl Period {
 
     fn label(self) -> &'static str {
         match self {
-            Self::All => "전체",
-            Self::Today => "오늘",
-            Self::Week => "7일",
-            Self::Month => "30일",
+            Self::All => tr!("전체", "All"),
+            Self::Today => tr!("오늘", "Today"),
+            Self::Week => tr!("7일", "7 days"),
+            Self::Month => tr!("30일", "30 days"),
         }
     }
 
@@ -135,14 +142,35 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 pub fn result_text(result: &HistoryResult) -> String {
     let count = |rows: u64| with_commas(usize::try_from(rows).unwrap_or(usize::MAX));
     match result {
-        HistoryResult::Command { rows: Some(rows) } => format!("영향받은 행 {}", count(*rows)),
-        HistoryResult::Command { rows: None } => "완료".to_owned(),
-        HistoryResult::CommitRolledBack => "커밋하지 못하고 롤백됨".to_owned(),
-        HistoryResult::Rows { rows, more: false } => format!("{}행", count(*rows)),
-        HistoryResult::Rows { rows, more: true } => format!("{}행(더 있음)", count(*rows)),
-        HistoryResult::Failed { message } => format!("실패: {message}"),
-        HistoryResult::Cancelled { rows: 0 } => "취소됨".to_owned(),
-        HistoryResult::Cancelled { rows } => format!("취소됨({}행 받음)", count(*rows)),
+        HistoryResult::Command { rows: Some(rows) } => {
+            tr_format!("영향받은 행 {}", "Rows affected: {}", count(*rows))
+        }
+        HistoryResult::Command { rows: None } => tr!("완료", "Done").to_owned(),
+        HistoryResult::CommitRolledBack => {
+            tr!("커밋하지 못하고 롤백됨", "Could not commit, rolled back").to_owned()
+        }
+        HistoryResult::Rows { rows, more: false } => {
+            let rows_en = plural(*rows, "row", "rows");
+            tr_format!("{}행", "{} {rows_en}", count(*rows))
+        }
+        HistoryResult::Rows { rows, more: true } => {
+            let rows_en = plural(*rows, "row", "rows");
+            tr_format!(
+                "{}행(더 있음)",
+                "{} {rows_en} (more available)",
+                count(*rows)
+            )
+        }
+        HistoryResult::Failed { message } => tr_format!("실패: {message}", "Failed: {message}"),
+        HistoryResult::Cancelled { rows: 0 } => tr!("취소됨", "Canceled").to_owned(),
+        HistoryResult::Cancelled { rows } => {
+            let rows_en = plural(*rows, "row", "rows");
+            tr_format!(
+                "취소됨({}행 받음)",
+                "Canceled ({} {rows_en} fetched)",
+                count(*rows)
+            )
+        }
     }
 }
 
@@ -216,10 +244,11 @@ impl EventEmitter<HistoryEvent> for HistoryView {}
 
 impl HistoryView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("SQL 내용 찾기"));
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder(tr!("SQL 내용 찾기", "Find in SQL")));
         let connection = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(vec![SharedString::from(ALL_CONNECTIONS)]),
+                SearchableVec::new(vec![SharedString::from(ALL_CONNECTIONS.get())]),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -244,7 +273,7 @@ impl HistoryView {
                 |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
                     if let SelectEvent::Confirm(Some(name)) = event {
                         this.connection_filter =
-                            (name.as_ref() != ALL_CONNECTIONS).then(|| name.clone());
+                            (name.as_ref() != ALL_CONNECTIONS.get()).then(|| name.clone());
                         this.refilter(cx);
                     }
                 },
@@ -297,7 +326,7 @@ impl HistoryView {
                     .collect();
                 names.sort();
                 names.dedup();
-                names.insert(0, SharedString::from(ALL_CONNECTIONS));
+                names.insert(0, SharedString::from(ALL_CONNECTIONS.get()));
                 self.connection.update(cx, |select, cx| {
                     select.set_items(SearchableVec::new(names), window, cx);
                     select.set_selected_index(Some(IndexPath::new(0)), window, cx);
@@ -508,24 +537,36 @@ impl HistoryView {
             })
             .collect()
     }
+
+    /// 목록 위의 상태 줄: 불러오는 중, 읽지 못한 까닭, 보이는 개수.
+    fn status_text(&self) -> String {
+        match &self.loaded {
+            Loaded::Loading => tr!("불러오는 중…", "Loading…").to_owned(),
+            Loaded::Failed(message) => tr_format!(
+                "기록을 읽지 못했습니다: {message}",
+                "Could not read the history: {message}"
+            ),
+            Loaded::Ready { entries, enabled } => {
+                let off = if *enabled {
+                    ""
+                } else {
+                    tr!(" · 기록 꺼짐", " · History is off")
+                };
+                let (all, shown) = (with_commas(entries.len()), with_commas(self.shown.len()));
+                tr_format!(
+                    "{all}개 중 {shown}개{off} · {MASK_NOTE}",
+                    "{shown} of {all}{off} · {MASK_NOTE}"
+                )
+            }
+        }
+    }
 }
 
 impl Render for HistoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, border, danger) = (theme.muted_foreground, theme.border, theme.danger);
-        let status = match &self.loaded {
-            Loaded::Loading => "불러오는 중…".to_owned(),
-            Loaded::Failed(message) => format!("기록을 읽지 못했습니다: {message}"),
-            Loaded::Ready { entries, enabled } => {
-                let off = if *enabled { "" } else { " · 기록 꺼짐" };
-                format!(
-                    "{}개 중 {}개{off} · {MASK_NOTE}",
-                    with_commas(entries.len()),
-                    with_commas(self.shown.len())
-                )
-            }
-        };
+        let status = self.status_text();
         let selected = self.selected_sql();
         let masked = selected.as_deref().is_some_and(has_masked_value);
         let truncated = match &self.loaded {
@@ -551,9 +592,10 @@ impl Render for HistoryView {
                 h_flex()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .child(single_line_input(&self.search).aria_label("기록 검색")),
+                        div().flex_1().child(
+                            single_line_input(&self.search)
+                                .aria_label(tr!("기록 검색", "Search history")),
+                        ),
                     )
                     .child(div().w(px(160.)).child(Select::new(&self.connection)))
                     .child(div().w(px(100.)).child(Select::new(&self.period))),
@@ -592,7 +634,7 @@ impl Render for HistoryView {
             )
             .when(masked, |column| {
                 column.child(
-                    Label::new(MASKED_SQL_NOTE)
+                    Label::new(MASKED_SQL_NOTE.get())
                         .id("history-masked")
                         .text_xs()
                         .text_color(danger),
@@ -600,10 +642,13 @@ impl Render for HistoryView {
             })
             .when(truncated, |column| {
                 column.child(
-                    Label::new("길어서 앞부분만 남긴 기록입니다")
-                        .id("history-truncated")
-                        .text_xs()
-                        .text_color(muted),
+                    Label::new(tr!(
+                        "길어서 앞부분만 남긴 기록입니다",
+                        "This entry was too long, so only the beginning was kept"
+                    ))
+                    .id("history-truncated")
+                    .text_xs()
+                    .text_color(muted),
                 )
             })
     }

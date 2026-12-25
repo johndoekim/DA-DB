@@ -1,6 +1,6 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
-//! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
+//! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
 //! 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
@@ -19,7 +19,7 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 /// 앱 설정.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,6 +30,20 @@ pub struct Settings {
     pub export: ExportSettings,
     /// 새 버전 확인(형식 3)
     pub update: UpdateSettings,
+    /// 화면 글의 언어(형식 4)
+    pub language: LanguageSetting,
+}
+
+/// 화면 글의 언어 설정(#152). 앱을 켤 때 읽어 켜져 있는 동안 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LanguageSetting {
+    /// OS의 표시 언어를 따른다. 한국어가 아니면 영어다.
+    #[default]
+    System,
+    /// 한국어
+    Korean,
+    /// 영어
+    English,
 }
 
 /// 새 버전 확인 설정(#116).
@@ -131,6 +145,45 @@ struct SettingsFile {
     export: Option<ExportFile>,
     /// 형식 2까지는 없다.
     update: Option<UpdateFile>,
+    /// 형식 3까지는 없다.
+    ui: Option<UiFile>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct UiFile {
+    language: LanguageFile,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+enum LanguageFile {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "ko")]
+    Korean,
+    #[serde(rename = "en")]
+    English,
+}
+
+impl From<LanguageSetting> for LanguageFile {
+    fn from(setting: LanguageSetting) -> Self {
+        match setting {
+            LanguageSetting::System => Self::System,
+            LanguageSetting::Korean => Self::Korean,
+            LanguageSetting::English => Self::English,
+        }
+    }
+}
+
+impl From<LanguageFile> for LanguageSetting {
+    fn from(file: LanguageFile) -> Self {
+        match file {
+            LanguageFile::System => Self::System,
+            LanguageFile::Korean => Self::Korean,
+            LanguageFile::English => Self::English,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -320,13 +373,17 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         _ => return Err(SettingsProblem::Invalid),
     };
     let file: SettingsFile = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
-    if (version < 2 && file.export.is_some()) || (version < 3 && file.update.is_some()) {
+    if (version < 2 && file.export.is_some())
+        || (version < 3 && file.update.is_some())
+        || (version < 4 && file.ui.is_some())
+    {
         return Err(SettingsProblem::Invalid);
     }
     Ok(Settings {
         completion: file.completion.into(),
         export: file.export.unwrap_or_default().into(),
         update: file.update.unwrap_or_default().into(),
+        language: file.ui.unwrap_or_default().language.into(),
     })
 }
 
@@ -367,6 +424,9 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
         completion: settings.completion.into(),
         export: Some(settings.export.into()),
         update: Some(settings.update.into()),
+        ui: Some(UiFile {
+            language: settings.language.into(),
+        }),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -379,8 +439,8 @@ mod tests {
     use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
 
     use super::{
-        CompletionSettings, ExportSettings, LoadedSettings, SETTINGS_FILE, Settings,
-        SettingsProblem, UpdateSettings, read_settings, write_settings,
+        CompletionSettings, ExportSettings, LanguageSetting, LoadedSettings, SETTINGS_FILE,
+        Settings, SettingsProblem, UpdateSettings, read_settings, write_settings,
     };
 
     fn changed() -> Settings {
@@ -399,6 +459,7 @@ mod tests {
                 encoding: CsvEncoding::Cp949,
             },
             update: UpdateSettings { check: false },
+            language: LanguageSetting::English,
         }
     }
 
@@ -422,7 +483,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 3\n"), "{text}");
+        assert!(text.starts_with("version = 4\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -480,6 +541,36 @@ mod tests {
         }
     }
 
+    /// 언어는 모두 파일을 오가도 그대로고, 형식 3 파일은 OS를 따른다.
+    #[test]
+    fn language_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        for (language, written) in [
+            (LanguageSetting::System, "system"),
+            (LanguageSetting::Korean, "ko"),
+            (LanguageSetting::English, "en"),
+        ] {
+            let settings = Settings {
+                language,
+                ..Settings::default()
+            };
+            write_settings(dir.path(), &settings).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("language = \"{written}\"")),
+                "{text}"
+            );
+            assert_eq!(read_settings(dir.path()).settings, settings);
+        }
+
+        fs::write(&path, "version = 3\n[update]\ncheck = false\n").unwrap();
+        let loaded = read_settings(dir.path());
+        assert!(loaded.writable());
+        assert!(!loaded.settings.update.check);
+        assert_eq!(loaded.settings.language, LanguageSetting::System);
+    }
+
     /// 형식 2는 앞의 값을 지키고 새 버전 확인은 처음 값(켬)이다.
     #[test]
     fn version_2_file_keeps_values() {
@@ -522,8 +613,8 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 4\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 4 },
+                "version = 5\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 5 },
             ),
             (
                 "version = 1\n[export]\nformat = \"csv\"\n",
@@ -539,6 +630,14 @@ mod tests {
             ),
             (
                 "version = 3\n[update]\ncheck = \"no\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 3\n[ui]\nlanguage = \"en\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 4\n[ui]\nlanguage = \"fr\"\n",
                 SettingsProblem::Invalid,
             ),
             (

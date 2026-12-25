@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use dadb_core::Text;
 use gpui_kit::{App, Global};
 
 /// 결과 표 전체가 쓸 수 있는 메모리(대략). 넘으면 다음 묶음을 받지 않는다.
@@ -20,8 +21,11 @@ pub const RESULT_BUDGET_BYTES: usize = 1 << 30;
 pub const PINNED_BUDGET_BYTES: usize = 256 << 20;
 
 /// 한도에 닿아 다음 묶음을 받지 않았을 때 상태 줄에 붙는 문구.
-pub const BUDGET_HELD_TEXT: &str =
-    "결과 메모리 한도(1 GiB)가 차서 더 받지 않습니다. 다른 탭을 닫으면 이어 받습니다";
+pub const BUDGET_HELD_TEXT: Text = Text::new(
+    "결과 메모리 한도(1 GiB)가 차서 더 받지 않습니다. 다른 탭을 닫으면 이어 받습니다",
+    "The memory limit for results (1 GiB) was reached, so no more rows are fetched. Close other \
+     tabs to continue",
+);
 
 /// 결과 표 전체가 받은 묶음의 크기와 한도. 앱에 하나다(GPUI 전역).
 #[derive(Debug)]

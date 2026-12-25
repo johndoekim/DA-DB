@@ -1,6 +1,6 @@
 //! LOGIN7 메시지: 사용자, 비밀번호, DB, 앱 이름을 서버에 알린다.
 
-use dadb_core::{AuthFailure, ConnectError, NetworkTarget};
+use dadb_core::{AuthFailure, ConnectError, NetworkTarget, tr};
 use zeroize::Zeroizing;
 
 use crate::cursor::push_utf16;
@@ -92,7 +92,12 @@ fn offset(value: usize) -> [u8; 2] {
 
 fn too_long() -> ConnectError {
     ConnectError::Auth(AuthFailure::Other(
-        "SQL Server의 호스트, 사용자, 비밀번호, DB 이름은 128자까지 쓸 수 있습니다".into(),
+        tr!(
+            "SQL Server의 호스트, 사용자, 비밀번호, DB 이름은 128자까지 쓸 수 있습니다",
+            "The SQL Server host, user, password and database name can each have up to 128 \
+             characters"
+        )
+        .into(),
     ))
 }
 

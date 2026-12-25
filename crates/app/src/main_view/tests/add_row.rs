@@ -60,7 +60,7 @@ fn new_editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
-            .try_find_by_label(NEW_ROW_EDITOR_LABEL)
+            .try_find_by_label(NEW_ROW_EDITOR_LABEL.get())
             .and_then(|editor| editor.value().map(str::to_owned))
     })
     .expect("창이 열려 있다")
@@ -96,7 +96,7 @@ pub(super) fn click_menu(
 }
 
 fn default_cell() -> (String, bool) {
-    (DEFAULT_CELL_TEXT.to_owned(), true)
+    (DEFAULT_CELL_TEXT.get().to_owned(), true)
 }
 
 fn given(text: &str) -> (String, bool) {
@@ -123,7 +123,7 @@ fn add_row_appends_editable_row(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = items(cx);
     assert_eq!(
         button_label(cx, handle, "edit-add-row").as_deref(),
-        Some(ADD_ROW_LABEL)
+        Some(ADD_ROW_LABEL.get())
     );
 
     // 첫 고칠 수 있는 열(`id`)을 고르고 편집기를 연다. 입력란은 비었고 안내 글이 `기본값`이다.
@@ -297,7 +297,7 @@ fn add_row_refused_on_read_only_connection(cx: &mut TestAppContext) {
 
     click(cx, handle, "edit-add-row");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT.get());
     assert_eq!(new_rows(cx, &view), 0);
     assert_eq!(editing_new(cx, &view), None);
 }
@@ -312,7 +312,7 @@ fn add_row_on_pinned_tab_refused(cx: &mut TestAppContext) {
     click_cell(cx, handle, 0, NAME_EN);
     press(cx, handle, "alt-insert");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT.get());
     assert_eq!(new_rows(cx, &view), 0);
 }
 
@@ -369,7 +369,7 @@ fn add_row_waits_for_requested_chunk(cx: &mut TestAppContext) {
     // 처음 고치려 하면 고칠 수 있는지 판별한 뒤에 더하려 한다. 그때 묶음을 기다리는 중이라 더하지 않는다.
     click(cx, handle, "edit-add-row");
     settle(cx, |cx| {
-        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_FETCHING_TEXT)
+        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_FETCHING_TEXT.get())
     });
     assert_eq!(new_rows(cx, &view), 0);
     assert_eq!(editing_new(cx, &view), None);

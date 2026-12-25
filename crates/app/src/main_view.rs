@@ -12,7 +12,8 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
-    QueryError, SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
+    QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus, plural,
+    statements_to_run, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
 use gpui_kit::component::dialog::DialogFooter;
@@ -52,7 +53,7 @@ use crate::connection_dialog::{
 };
 use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, MENU_IMPORT, PANEL_DEFAULT_WIDTH, PANEL_KEY,
-    PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
+    PANEL_MAX_WIDTH, PanelEvent, connect_error_text, panel_min_width, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
@@ -193,7 +194,7 @@ const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
 /// 접은 연결 패널 자리에 남는 띠의 너비.
 const RAIL_WIDTH: Pixels = px(32.);
 /// 펴기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
-const EXPAND_LABEL: &str = "연결 패널 펴기";
+const EXPAND_LABEL: Text = Text::new("연결 패널 펴기", "Expand connection panel");
 
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
 /// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
@@ -226,16 +227,26 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// 다른 탭이 열어 둔 결과를 새 실행이 닫았을 때 그 탭 알림 줄의 문구.
-const CLOSED_BY_OTHER_TAB_TEXT: &str = "다른 탭에서 실행하느라 열려 있던 결과를 닫았습니다. 받은 \
-    행은 남습니다(탭끼리 연결 하나를 나눠 씁니다)";
+const CLOSED_BY_OTHER_TAB_TEXT: Text = Text::new(
+    "다른 탭에서 실행하느라 열려 있던 결과를 닫았습니다. 받은 행은 남습니다(탭끼리 연결 하나를 \
+     나눠 씁니다)",
+    "The open result was closed because another tab ran a statement. Rows already fetched are \
+     kept (tabs share one connection)",
+);
 /// 연결이 없는 탭의 연결 선택 상자 문구.
-const NO_CONNECTION_TEXT: &str = "연결 없음";
+const NO_CONNECTION_TEXT: Text = Text::new("연결 없음", "No connection");
 /// 비밀값을 얻는 사이 다른 대화상자가 떠 있어 묻는 창을 띄우지 않았을 때(18-14)의 연결 실패 문구.
-const PROMPT_BLOCKED_TEXT: &str =
-    "다른 창이 떠 있어 비밀번호를 묻지 못했습니다. 그 창을 닫고 다시 연결하세요";
+const PROMPT_BLOCKED_TEXT: Text = Text::new(
+    "다른 창이 떠 있어 비밀번호를 묻지 못했습니다. 그 창을 닫고 다시 연결하세요",
+    "Could not ask for the password because another dialog is open. Close that dialog and connect \
+     again",
+);
 /// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
-const HOST_KEY_BLOCKED_TEXT: &str =
-    "다른 창이 떠 있어 처음 보는 SSH 서버를 신뢰할지 묻지 못했습니다. 그 창을 닫고 다시 연결하세요";
+const HOST_KEY_BLOCKED_TEXT: Text = Text::new(
+    "다른 창이 떠 있어 처음 보는 SSH 서버를 신뢰할지 묻지 못했습니다. 그 창을 닫고 다시 연결하세요",
+    "Could not ask whether to trust an unknown SSH server because another dialog is open. Close \
+     that dialog and connect again",
+);
 
 /// 에디터 위 줄 연결 선택 상자의 가장 넓은 폭. 이름이 겹쳐 대상을 붙이면 길어지는데(#124), 넘으면 글의 가운데를 줄인다.
 /// 줄이지 않으면 오른쪽 단추들이 창 밖으로 밀린다.
@@ -265,24 +276,31 @@ fn connection_menu_item(name: impl Into<SharedString>) -> PopupMenuItem {
 }
 
 /// 다른 대화상자가 떠 있어 창을 닫지 않았을 때의 알림(#124).
-const CLOSE_BLOCKED_TEXT: &str = "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있습니다";
+const CLOSE_BLOCKED_TEXT: Text = Text::new(
+    "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있습니다",
+    "Close the open dialog before you close the app",
+);
 
 /// 닫기를 여러 번 눌러도 [`CLOSE_BLOCKED_TEXT`] 알림을 하나만 띄우는 이름표.
 struct CloseBlockedNote;
 
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
 fn busy_elsewhere_text(label: &str) -> String {
-    format!(
+    tr_format!(
         "{label} 탭이 실행 중이라 실행하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
-         실행하세요(탭끼리 연결 하나를 나눠 씁니다)"
+         실행하세요(탭끼리 연결 하나를 나눠 씁니다)",
+        "Not run because the {label} tab is running. Run it after that tab finishes or is \
+         canceled (tabs share one connection)"
     )
 }
 
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 셀 편집을 저장하지 않았을 때의 문구(#71).
 fn save_busy_elsewhere_text(label: &str) -> String {
-    format!(
+    tr_format!(
         "{label} 탭이 실행 중이라 저장하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
-         저장하세요(탭끼리 연결 하나를 나눠 씁니다)"
+         저장하세요(탭끼리 연결 하나를 나눠 씁니다)",
+        "Not saved because the {label} tab is running. Save after that tab finishes or is \
+         canceled (tabs share one connection)"
     )
 }
 
@@ -770,9 +788,9 @@ impl MainView {
                     .size(panel_width(
                         self.layout.connection_panel.width,
                         PANEL_DEFAULT_WIDTH,
-                        PANEL_MIN_WIDTH..PANEL_MAX_WIDTH,
+                        panel_min_width()..PANEL_MAX_WIDTH,
                     ))
-                    .size_range(PANEL_MIN_WIDTH..PANEL_MAX_WIDTH)
+                    .size_range(panel_min_width()..PANEL_MAX_WIDTH)
                     .child(reuse_unchanged(self.panel.clone(), window)),
             )
             .child(resizable_panel().child(work))
@@ -792,9 +810,13 @@ impl MainView {
             .child(
                 Button::new("conn-panel-expand")
                     .icon(IconName::PanelLeftOpen)
-                    .accessibility_label(EXPAND_LABEL)
+                    .accessibility_label(EXPAND_LABEL.get())
                     .ghost()
-                    .tooltip(format!("연결 패널 펴기 ({})", PANEL_KEY.1))
+                    .tooltip(tr_format!(
+                        "연결 패널 펴기 ({})",
+                        "Expand connection panel ({})",
+                        PANEL_KEY.1
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_panel_fold(PanelFold::Open, cx);
                     })),
@@ -942,14 +964,14 @@ impl MainView {
                 ..
             }) => {
                 if session.access() == AccessMode::ReadOnly {
-                    EditAccess::Refused(EDIT_READ_ONLY_TEXT)
+                    EditAccess::Refused(EDIT_READ_ONLY_TEXT.get())
                 } else if let Some(model) = catalog {
                     EditAccess::Catalog(model.clone())
                 } else {
-                    EditAccess::Refused(EDIT_NO_CATALOG_TEXT)
+                    EditAccess::Refused(EDIT_NO_CATALOG_TEXT.get())
                 }
             }
-            Some(_) | None => EditAccess::Refused(EDIT_NOT_CONNECTED_TEXT),
+            Some(_) | None => EditAccess::Refused(EDIT_NOT_CONNECTED_TEXT.get()),
         };
         results.update(cx, |results, cx| {
             results.edit_target_access(access, window, cx);
@@ -1128,7 +1150,9 @@ impl MainView {
         }
         // 이 탭이 셀 편집을 저장하는 중이면 답이 올 때까지 실행하지 않는다(#71).
         if self.saving_on(key).is_some_and(|saving| saving.tab == tab) {
-            results.update(cx, |results, cx| results.set_notice(EDIT_SAVING_TEXT, cx));
+            results.update(cx, |results, cx| {
+                results.set_notice(EDIT_SAVING_TEXT.get(), cx);
+            });
             return;
         }
         // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
@@ -1269,7 +1293,7 @@ impl MainView {
         for results in open {
             results.update(cx, |results, cx| {
                 results.close_open(cx);
-                results.set_notice(CLOSED_BY_OTHER_TAB_TEXT, cx);
+                results.set_notice(CLOSED_BY_OTHER_TAB_TEXT.get(), cx);
             });
         }
     }
@@ -1452,7 +1476,7 @@ impl MainView {
             let blocked = note(
                 NotificationType::Warning,
                 "close-blocked",
-                CLOSE_BLOCKED_TEXT.into(),
+                CLOSE_BLOCKED_TEXT.get().into(),
             );
             window.push_notification(blocked.id::<CloseBlockedNote>(), cx);
         } else {
@@ -2353,8 +2377,9 @@ impl MainView {
                         Ok(None) => missing.push(MissingSecret { kind, reason: None }),
                         Err(err) => missing.push(MissingSecret {
                             kind,
-                            reason: Some(format!(
+                            reason: Some(tr_format!(
                                 "키체인에서 {}를 읽지 못했습니다: {err}",
+                                "Could not read the {} from the keychain: {err}",
                                 kind.label()
                             )),
                         }),
@@ -2387,7 +2412,7 @@ impl MainView {
         // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
         if window.has_active_dialog(cx) {
             let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
-            self.request_blocked(&request, PROMPT_BLOCKED_TEXT, window, cx);
+            self.request_blocked(&request, PROMPT_BLOCKED_TEXT.get(), window, cx);
             return;
         }
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
@@ -2596,7 +2621,7 @@ impl MainView {
             }
             Err(_) if blocked => (
                 ConnectionStatus::Failed {
-                    message: HOST_KEY_BLOCKED_TEXT.to_owned(),
+                    message: HOST_KEY_BLOCKED_TEXT.get().to_owned(),
                 },
                 None,
             ),
@@ -2764,7 +2789,7 @@ impl MainView {
                 && after == Some(TransactionStatus::Idle)
             {
                 results.update(cx, |results, cx| {
-                    results.set_problem(CANCEL_ROLLED_BACK_TEXT, cx);
+                    results.set_problem(CANCEL_ROLLED_BACK_TEXT.get(), cx);
                 });
             }
         }
@@ -2796,7 +2821,7 @@ impl MainView {
             let loaded = match loading.await {
                 Some(Ok(loaded)) => Ok((loaded.entries, loaded.enabled)),
                 Some(Err(err)) => Err(err.to_string()),
-                None => Err("기록 작업이 멈췄습니다".to_owned()),
+                None => Err(tr!("기록 작업이 멈췄습니다", "The history task stopped").to_owned()),
             };
             target
                 .update_in(cx, |view, window, cx| {
@@ -2809,7 +2834,7 @@ impl MainView {
         open_dialog(window, cx, move |dialog, _, cx| {
             let (insert_view, main) = (view.clone(), main.clone());
             dialog
-                .title("실행 기록")
+                .title(tr!("실행 기록", "History"))
                 .w(px(900.))
                 .child(view.clone())
                 .footer(history_footer(&view, cx))
@@ -2908,11 +2933,13 @@ impl MainView {
             HistoryEvent::SetEnabled(enabled) => {
                 let (enabled, done) = (*enabled, writer.set_enabled(*enabled));
                 cx.spawn_in(window, async move |_, cx| {
-                    let result = match done.await {
-                        Some(Ok(())) => Ok(enabled),
-                        Some(Err(err)) => Err(err.to_string()),
-                        None => Err("기록 작업이 멈췄습니다".to_owned()),
-                    };
+                    let result =
+                        match done.await {
+                            Some(Ok(())) => Ok(enabled),
+                            Some(Err(err)) => Err(err.to_string()),
+                            None => Err(tr!("기록 작업이 멈췄습니다", "The history task stopped")
+                                .to_owned()),
+                        };
                     target
                         .update(cx, |view, cx| view.enabled_changed(result, cx))
                         .ok();
@@ -2922,11 +2949,13 @@ impl MainView {
             HistoryEvent::Clear => {
                 let done = writer.clear();
                 cx.spawn_in(window, async move |_, cx| {
-                    let result = match done.await {
-                        Some(Ok(())) => Ok(()),
-                        Some(Err(err)) => Err(err.to_string()),
-                        None => Err("기록 작업이 멈췄습니다".to_owned()),
-                    };
+                    let result =
+                        match done.await {
+                            Some(Ok(())) => Ok(()),
+                            Some(Err(err)) => Err(err.to_string()),
+                            None => Err(tr!("기록 작업이 멈췄습니다", "The history task stopped")
+                                .to_owned()),
+                        };
                     target.update(cx, |view, cx| view.cleared(result, cx)).ok();
                 })
                 .detach();
@@ -2941,7 +2970,9 @@ impl MainView {
         if has_masked_value(sql) {
             let tab = self.workspace.read(cx).active_key();
             if let Some(results) = self.results_of(tab, cx) {
-                results.update(cx, |results, cx| results.set_notice(MASKED_SQL_NOTE, cx));
+                results.update(cx, |results, cx| {
+                    results.set_notice(MASKED_SQL_NOTE.get(), cx);
+                });
             }
         }
     }
@@ -3209,7 +3240,7 @@ impl MainView {
 
     /// 저장할 수 있는지 본다(#71). 되면 연결과 저장할 문장, 아니면 알림 줄에 보일 까닭.
     fn save_check(&self, tab: TabKey, cx: &App) -> Result<(LiveKey, SavePlan), SharedString> {
-        let not_connected = || SharedString::from(EDIT_NOT_CONNECTED_TEXT);
+        let not_connected = || SharedString::from(EDIT_NOT_CONNECTED_TEXT.get());
         let results = self.results_of(tab, cx).ok_or_else(not_connected)?;
         let key = self
             .workspace
@@ -3219,19 +3250,19 @@ impl MainView {
         let live = self.live(key).ok_or_else(not_connected)?;
         let session = live.session.as_ref().ok_or_else(not_connected)?;
         if session.access() == AccessMode::ReadOnly {
-            return Err(EDIT_READ_ONLY_TEXT.into());
+            return Err(EDIT_READ_ONLY_TEXT.get().into());
         }
         if live.saving.as_ref().is_some_and(|saving| saving.tab == tab) {
-            return Err(EDIT_SAVING_TEXT.into());
+            return Err(EDIT_SAVING_TEXT.get().into());
         }
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
             return Err(save_busy_elsewhere_text(&label).into());
         }
         if live.transaction_command.is_some() {
-            return Err(EDIT_COMMAND_BUSY_TEXT.into());
+            return Err(EDIT_COMMAND_BUSY_TEXT.get().into());
         }
         if results.read(cx).state(cx).is_busy() {
-            return Err(EDIT_RUN_BUSY_TEXT.into());
+            return Err(EDIT_RUN_BUSY_TEXT.get().into());
         }
         let plan = results.read(cx).save_plan(cx)?;
         Ok((key, plan))
@@ -3276,7 +3307,9 @@ impl MainView {
                 self.send_plan(tab, key, plan, &results, cx);
             }
             Ok(_) => {
-                results.update(cx, |results, cx| results.set_problem(EDIT_CHANGED_TEXT, cx));
+                results.update(cx, |results, cx| {
+                    results.set_problem(EDIT_CHANGED_TEXT.get(), cx);
+                });
             }
             Err(text) => results.update(cx, |results, cx| results.set_problem(text, cx)),
         }
@@ -3480,13 +3513,13 @@ impl MainView {
         }
         for results in self.results_on(key, cx) {
             results.update(cx, |results, cx| {
-                results.session_failed(SESSION_ENDED_TEXT, cx);
+                results.session_failed(SESSION_ENDED_TEXT.get(), cx);
             });
         }
         self.lose_session(
             key,
             ConnectionStatus::Failed {
-                message: SESSION_ENDED_TEXT.to_owned(),
+                message: SESSION_ENDED_TEXT.get().to_owned(),
             },
             cx,
         );
@@ -3629,9 +3662,9 @@ impl MainView {
             .and_then(|key| self.live(key))
             .is_some_and(LiveConnection::is_open);
         let label = match name {
-            None => NO_CONNECTION_TEXT.to_owned(),
+            None => NO_CONNECTION_TEXT.get().to_owned(),
             Some(name) if open => name,
-            Some(name) => format!("{name} (연결 안 됨)"),
+            Some(name) => tr_format!("{name} (연결 안 됨)", "{name} (not connected)"),
         };
         let connect = current
             .filter(|_| !open)
@@ -3643,13 +3676,16 @@ impl MainView {
                     self.told_apart(LiveKey::Saved(profile.id), &ConnectLabel::of(profile), cx);
                 ConnectionChoice::Connect(profile.id, name)
             });
-        let choices = std::iter::once(ConnectionChoice::Use(None, NO_CONNECTION_TEXT.to_owned()))
-            .chain(self.lives.iter().filter(|live| live.is_open()).map(|live| {
-                let name = self.told_apart(live.key, &live.label, cx);
-                ConnectionChoice::Use(Some(live.key), name)
-            }))
-            .chain(connect)
-            .collect();
+        let choices = std::iter::once(ConnectionChoice::Use(
+            None,
+            NO_CONNECTION_TEXT.get().to_owned(),
+        ))
+        .chain(self.lives.iter().filter(|live| live.is_open()).map(|live| {
+            let name = self.told_apart(live.key, &live.label, cx);
+            ConnectionChoice::Use(Some(live.key), name)
+        }))
+        .chain(connect)
+        .collect();
         ConnectionChoices {
             label,
             current,
@@ -4052,7 +4088,10 @@ impl MainView {
         let label = SharedString::from(label);
         Button::new("tab-connection")
             .accessibility_label(label.clone())
-            .tooltip(format!("이 탭이 쓰는 연결: {label}"))
+            .tooltip(tr_format!(
+                "이 탭이 쓰는 연결: {label}",
+                "Connection used by this tab: {label}"
+            ))
             .child(middle_ellipsis(label))
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
@@ -4072,12 +4111,14 @@ impl MainView {
                         }
                         ConnectionChoice::Connect(id, name) => {
                             let id = *id;
-                            connection_menu_item(format!("\"{name}\"에 연결")).on_click(
-                                move |_, window, cx| {
-                                    view.update(cx, |view, cx| view.connect_saved(id, window, cx))
-                                        .ok();
-                                },
-                            )
+                            connection_menu_item(tr_format!(
+                                "\"{name}\"에 연결",
+                                "Connect to \"{name}\""
+                            ))
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| view.connect_saved(id, window, cx))
+                                    .ok();
+                            })
                         }
                     })
                 })
@@ -4142,16 +4183,16 @@ impl MainView {
             .child(Self::render_file_menu(recent, cx))
             .child(
                 Button::new("history-open")
-                    .label("기록")
-                    .tooltip(format!("실행 기록({})", HISTORY_KEY.1))
+                    .label(tr!("기록", "History"))
+                    .tooltip(tr_format!("실행 기록({})", "History ({})", HISTORY_KEY.1))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_history(&OpenHistory, window, cx);
                     })),
             )
             .child(
                 Button::new("settings-open")
-                    .label("설정")
-                    .tooltip(format!("설정({})", SETTINGS_KEY.1))
+                    .label(tr!("설정", "Settings"))
+                    .tooltip(tr_format!("설정({})", "Settings ({})", SETTINGS_KEY.1))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_settings(&OpenSettings, window, cx);
                     })),
@@ -4184,16 +4225,23 @@ impl MainView {
                     .items_center()
                     .gap_1()
                     .child(
-                        Label::new("먼저 데이터베이스에 연결하세요")
-                            .id("welcome")
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD),
+                        Label::new(tr!(
+                            "먼저 데이터베이스에 연결하세요",
+                            "Connect to a database first"
+                        ))
+                        .id("welcome")
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        Label::new("연결은 왼쪽 목록에 저장되고, 쿼리 결과는 여기에 나옵니다")
-                            .text_sm()
-                            .text_center()
-                            .text_color(muted),
+                        Label::new(tr!(
+                            "연결은 왼쪽 목록에 저장되고, 쿼리 결과는 여기에 나옵니다",
+                            "Connections are saved in the list on the left, and query results \
+                             appear here"
+                        ))
+                        .text_sm()
+                        .text_center()
+                        .text_color(muted),
                     ),
             )
             .child(
@@ -4204,14 +4252,14 @@ impl MainView {
                     .child(
                         Button::new("welcome-new")
                             .primary()
-                            .label("새 연결…")
+                            .label(tr!("새 연결…", "New connection…"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_editor(None, None, window, cx);
                             })),
                     )
                     .child(
                         Button::new("welcome-import")
-                            .label(MENU_IMPORT)
+                            .label(MENU_IMPORT.get())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_import(window, cx);
                             })),
@@ -4223,9 +4271,10 @@ impl MainView {
     fn render_run_button(ready: bool, cx: &mut Context<Self>) -> DropdownButton {
         let run = Button::new("run")
             .icon(IconName::Play)
-            .label("실행")
-            .tooltip(format!(
-                "커서가 있는 문장이나 선택한 부분을 실행합니다({RUN_KEY_TEXT})"
+            .label(tr!("실행", "Run"))
+            .tooltip(tr_format!(
+                "커서가 있는 문장이나 선택한 부분을 실행합니다({RUN_KEY_TEXT})",
+                "Runs the statement at the cursor or the selection ({RUN_KEY_TEXT})"
             ))
             .on_click(cx.listener(|view, _, _, cx| view.run_shown(cx)));
         let view = cx.entity().downgrade();
@@ -4233,7 +4282,7 @@ impl MainView {
             .flex_none()
             .button(run)
             .when(ready, ButtonVariants::primary)
-            .menu_accessibility_label("실행 메뉴")
+            .menu_accessibility_label(tr!("실행 메뉴", "Run menu"))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
                 let (statement, script) = (view.clone(), view.clone());
                 // 에디터에 포커스가 있을 때의 단축키를 항목에 보인다.
@@ -4244,7 +4293,7 @@ impl MainView {
                     None => menu,
                 };
                 menu.item(
-                    PopupMenuItem::new("문장 실행")
+                    PopupMenuItem::new(tr!("문장 실행", "Run statement"))
                         .action(Box::new(Enter {
                             secondary: true,
                             shift: false,
@@ -4254,7 +4303,7 @@ impl MainView {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("전체 실행")
+                    PopupMenuItem::new(tr!("전체 실행", "Run all"))
                         .action(Box::new(RunScript))
                         .on_click(move |_, window, cx| {
                             script
@@ -4276,8 +4325,8 @@ impl MainView {
         let recent = Rc::new(recent);
         div().flex_none().child(
             Button::new("file-menu")
-                .label("파일")
-                .accessibility_label("파일 메뉴")
+                .label(tr!("파일", "File"))
+                .accessibility_label(tr!("파일 메뉴", "File menu"))
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                     let item = |label: &'static str, action: Box<dyn Action>, run: FileCommand| {
@@ -4289,28 +4338,48 @@ impl MainView {
                             })
                     };
                     let menu = menu
-                        .item(item("새 SQL", Box::new(NewSql), |view, window, cx| {
-                            view.new_sql(&NewSql, window, cx);
-                        }))
-                        .item(item("열기…", Box::new(OpenSql), |view, window, cx| {
-                            view.open_sql(&OpenSql, window, cx);
-                        }));
+                        .item(item(
+                            tr!("새 SQL", "New SQL"),
+                            Box::new(NewSql),
+                            |view, window, cx| {
+                                view.new_sql(&NewSql, window, cx);
+                            },
+                        ))
+                        .item(item(
+                            tr!("열기…", "Open…"),
+                            Box::new(OpenSql),
+                            |view, window, cx| {
+                                view.open_sql(&OpenSql, window, cx);
+                            },
+                        ));
                     let menu = if recent.is_empty() {
-                        menu.item(PopupMenuItem::new("최근 파일 없음").disabled(true))
+                        menu.item(
+                            PopupMenuItem::new(tr!("최근 파일 없음", "No recent files"))
+                                .disabled(true),
+                        )
                     } else {
                         let (view, recent) = (view.clone(), recent.clone());
-                        menu.submenu("최근 파일", window, cx, move |menu, _, _| {
-                            recent.iter().fold(menu, |menu, path| {
-                                menu.item(recent_item(path.clone(), view.clone()))
-                            })
-                        })
+                        menu.submenu(
+                            tr!("최근 파일", "Recent files"),
+                            window,
+                            cx,
+                            move |menu, _, _| {
+                                recent.iter().fold(menu, |menu, path| {
+                                    menu.item(recent_item(path.clone(), view.clone()))
+                                })
+                            },
+                        )
                     };
                     menu.separator()
-                        .item(item("저장", Box::new(SaveSql), |view, window, cx| {
-                            view.save_sql(&SaveSql, window, cx);
-                        }))
                         .item(item(
-                            "다른 이름으로 저장…",
+                            tr!("저장", "Save"),
+                            Box::new(SaveSql),
+                            |view, window, cx| {
+                                view.save_sql(&SaveSql, window, cx);
+                            },
+                        ))
+                        .item(item(
+                            tr!("다른 이름으로 저장…", "Save as…"),
                             Box::new(SaveSqlAs),
                             |view, window, cx| view.save_sql_as(&SaveSqlAs, window, cx),
                         ))
@@ -4335,8 +4404,11 @@ impl MainView {
     /// 다른 프로그램이 바꾼 파일을 다시 읽는 단추(#81). 고친 내용이 있어 다시 읽지 않은 탭에서만 보인다.
     fn render_reload_button(cx: &mut Context<Self>) -> Button {
         Button::new("file-reload")
-            .label("다시 읽기")
-            .tooltip("편집한 내용을 버리고 파일을 다시 읽습니다")
+            .label(tr!("다시 읽기", "Reload"))
+            .tooltip(tr!(
+                "편집한 내용을 버리고 파일을 다시 읽습니다",
+                "Discards your edits and reads the file again"
+            ))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.workspace.update(cx, |workspace, cx| {
                     workspace.reload(workspace.active_key(), window, cx);
@@ -4349,19 +4421,32 @@ impl MainView {
     fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
         let (mode_label, mode_tip) = match bar.commit {
             CommitMode::Auto if bar.read_only => (
-                "자동 커밋",
-                "읽기 전용 연결은 늘 자동 커밋입니다(조회로 열린 트랜잭션이 잠금을 쥔 채 남지 \
-                 않게)",
+                tr!("자동 커밋", "Auto-commit"),
+                tr!(
+                    "읽기 전용 연결은 늘 자동 커밋입니다(조회로 열린 트랜잭션이 잠금을 쥔 채 남지 \
+                     않게)",
+                    "Read-only connections always use auto-commit (so a transaction opened by a \
+                     query does not keep holding locks)"
+                ),
             ),
             CommitMode::Auto => (
-                "자동 커밋",
-                "문장마다 바로 커밋합니다. 누르면 수동 커밋으로 바꿉니다(트랜잭션이 열려 있거나 \
-                 실행 중이면 바꿀 수 없습니다)",
+                tr!("자동 커밋", "Auto-commit"),
+                tr!(
+                    "문장마다 바로 커밋합니다. 누르면 수동 커밋으로 바꿉니다(트랜잭션이 열려 \
+                     있거나 실행 중이면 바꿀 수 없습니다)",
+                    "Commits after each statement. Click to switch to manual commit (not \
+                     available while a transaction is open or a statement is running)"
+                ),
             ),
             CommitMode::Manual => (
-                "수동 커밋",
-                "커밋하거나 롤백할 때까지 변경이 트랜잭션에 남습니다. 누르면 자동 커밋으로 \
-                 바꿉니다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없습니다)",
+                tr!("수동 커밋", "Manual commit"),
+                tr!(
+                    "커밋하거나 롤백할 때까지 변경이 트랜잭션에 남습니다. 누르면 자동 커밋으로 \
+                     바꿉니다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없습니다)",
+                    "Changes stay in the transaction until you commit or roll back. Click to \
+                     switch to auto-commit (not available while a transaction is open or a \
+                     statement is running)"
+                ),
             ),
         };
         let [commit_key, rollback_key] = TRANSACTION_KEY_TEXT;
@@ -4377,15 +4462,21 @@ impl MainView {
         vec![
             mode,
             Button::new("tx-commit")
-                .label("커밋")
-                .tooltip(format!("트랜잭션을 커밋합니다({commit_key})"))
+                .label(tr!("커밋", "Commit"))
+                .tooltip(tr_format!(
+                    "트랜잭션을 커밋합니다({commit_key})",
+                    "Commits the transaction ({commit_key})"
+                ))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Commit, cx);
                 })),
             Button::new("tx-rollback")
-                .label("롤백")
-                .tooltip(format!("트랜잭션을 롤백합니다({rollback_key})"))
+                .label(tr!("롤백", "Roll back"))
+                .tooltip(tr_format!(
+                    "트랜잭션을 롤백합니다({rollback_key})",
+                    "Rolls back the transaction ({rollback_key})"
+                ))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Rollback, cx);
@@ -4409,10 +4500,13 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
     if confirming {
         let (confirm_view, cancel_view) = (view.clone(), view.clone());
         return DialogFooter::new()
-            .child(Label::new("기록을 모두 지웁니다. 되돌릴 수 없습니다"))
+            .child(Label::new(tr!(
+                "기록을 모두 지웁니다. 되돌릴 수 없습니다",
+                "This clears all history. It cannot be undone"
+            )))
             .child(
                 Button::new("history-clear-cancel")
-                    .label("취소")
+                    .label(tr!("취소", "Cancel"))
                     .on_click(move |_, _, cx| {
                         cancel_view.update(cx, HistoryView::cancel_clear);
                     }),
@@ -4420,16 +4514,16 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
             .child(
                 Button::new("history-clear-confirm")
                     .danger()
-                    .label("지우기")
+                    .label(tr!("지우기", "Clear"))
                     .on_click(move |_, _, cx| {
                         confirm_view.update(cx, HistoryView::confirm_clear);
                     }),
             );
     }
     let toggle_label = if enabled == Some(false) {
-        "기록 켜기"
+        tr!("기록 켜기", "Turn on history")
     } else {
-        "기록 끄기"
+        tr!("기록 끄기", "Turn off history")
     };
     let (toggle_view, clear_view) = (view.clone(), view.clone());
     DialogFooter::new()
@@ -4443,7 +4537,7 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
         )
         .child(
             Button::new("history-clear")
-                .label("모두 지우기")
+                .label(tr!("모두 지우기", "Clear all"))
                 .disabled(enabled.is_none())
                 .on_click(move |_, _, cx| {
                     clear_view.update(cx, HistoryView::ask_clear);
@@ -4452,13 +4546,13 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
         .child(footer_gap())
         .child(
             Button::new("history-close")
-                .label("닫기")
+                .label(tr!("닫기", "Close"))
                 .on_click(|_, window, cx| window.close_dialog(cx)),
         )
         .child(main_action(
             Button::new("history-insert")
                 .primary()
-                .label("에디터에 넣기"),
+                .label(tr!("에디터에 넣기", "Insert into editor")),
         ))
 }
 
@@ -4551,15 +4645,21 @@ fn note(kind: NotificationType, id: &'static str, text: SharedString) -> Notific
 /// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
 fn missed_secrets_text(missed: &[SecretKind]) -> String {
     let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
-    format!(
+    tr_format!(
         "{}를 키체인에서 읽지 못해 복제본에 넣지 못했습니다. 편집에서 다시 입력하세요",
+        "Could not read these from the keychain, so they are not in the copy: {}. Edit the \
+         connection to enter them again",
         labels.join(", ")
     )
 }
 
 /// DBeaver 가져오기를 마친 알림 글(#74).
 fn imported_text(count: usize) -> String {
-    format!("DBeaver에서 연결 {count}개를 가져왔습니다")
+    let connections_en = plural(count, "connection", "connections");
+    tr_format!(
+        "DBeaver에서 연결 {count}개를 가져왔습니다",
+        "Imported {count} {connections_en} from DBeaver"
+    )
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
@@ -6345,7 +6445,7 @@ mod tests {
             run_sql(cx, handle, &view, commit);
             assert_eq!(
                 status_line(cx, handle).as_deref(),
-                Some(COMMIT_ROLLED_BACK_TEXT),
+                Some(COMMIT_ROLLED_BACK_TEXT.get()),
                 "{commit}"
             );
             let status = shown(cx, handle, "conn-status").unwrap_or_default();
@@ -8766,13 +8866,13 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Failed {
-                message: SESSION_ENDED_TEXT.to_owned()
+                message: SESSION_ENDED_TEXT.get().to_owned()
             }
         );
         assert_eq!(
             query_state(cx, &view),
             QueryState::Failed {
-                message: SESSION_ENDED_TEXT.to_owned(),
+                message: SESSION_ENDED_TEXT.get().to_owned(),
                 position: None
             }
         );

@@ -82,6 +82,8 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 # aes-gcm)라 새 패키지는 없다.
 aes = "0.9"
 cbc = "0.2"
+# OS의 표시 언어(app, #152). GPUI Kit이 이미 같은 버전을 실행 파일에 넣고 있다.
+sys-locale = "0.3"
 # 자동완성 후보 타입(CompletionItem, app, #25). GPUI Kit이 쓰는 같은 버전이라 새 패키지가 아니다. GPUI Kit은
 # Position 말고는 다시 내보내지 않아 직접 의존한다. 버전은 GPUI Kit을 올릴 때 함께 맞춘다.
 lsp-types = "=0.97.0"

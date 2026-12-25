@@ -3,6 +3,7 @@ use crate::edit::{AutoKey, EditRelation, EditTarget};
 use crate::export::write_sql_literal;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
 use crate::value::{FixedOffset, TimestampTz, Value};
+use crate::{Language, with_language};
 
 const SEOUL: FixedOffset = FixedOffset::from_seconds(9 * 3600);
 
@@ -530,5 +531,19 @@ fn sqlserver_rereads_by_key_or_scope_identity() {
         )
         .reread,
         Reread::Unavailable
+    );
+}
+
+/// 계산해서 끼우는 값도 영어로 나온다.
+#[test]
+fn errors_follow_language() {
+    let text = || EditSqlError::ReadOnlyColumn { col: 0 }.to_string();
+    assert_eq!(
+        with_language(Language::English, text),
+        "Result column 1 is not a table column, so it cannot be edited"
+    );
+    assert_eq!(
+        text(),
+        "결과의 1번째 열은 테이블 열이 아니어서 편집할 수 없습니다"
     );
 }

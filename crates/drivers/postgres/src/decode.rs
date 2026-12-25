@@ -7,7 +7,8 @@ use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use dadb_core::{
-    ColumnKind, Date, Inet, InetKind, Interval, Time, TimeTz, Timestamp, TimestampTz, Value,
+    ColumnKind, Date, Inet, InetKind, Interval, Time, TimeTz, Timestamp, TimestampTz, Value, tr,
+    tr_format,
 };
 use tokio_postgres::types::{Kind, Type};
 
@@ -84,19 +85,28 @@ pub(crate) enum Decoder {
 /// 서버가 준 바이트가 그 타입의 형식과 맞지 않는다.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum DecodeError {
-    #[error("{type_name} 값의 길이가 맞지 않습니다: {len}바이트")]
+    #[error("{}", tr_format!(
+        "{type_name} 값의 길이가 맞지 않습니다: {len}바이트",
+        "The length of a {type_name} value is not valid: {len} bytes"
+    ))]
     BadLength { type_name: &'static str, len: usize },
-    #[error("UTF-8이 아닌 문자열입니다")]
+    #[error("{}", tr!("UTF-8이 아닌 문자열입니다", "The string is not valid UTF-8"))]
     InvalidUtf8,
-    #[error("모르는 jsonb 버전입니다: {0}")]
+    #[error("{}", tr_format!("모르는 jsonb 버전입니다: {0}", "Unknown jsonb version: {0}", .0))]
     UnknownJsonbVersion(u8),
-    #[error("numeric 값의 형식이 잘못되었습니다")]
+    #[error("{}", tr!(
+        "numeric 값의 형식이 잘못되었습니다",
+        "The format of a numeric value is not valid"
+    ))]
     BadNumeric,
-    #[error("{0} 값이 범위를 벗어났습니다")]
+    #[error("{}", tr_format!("{0} 값이 범위를 벗어났습니다", "A {0} value is out of range", .0))]
     OutOfRange(&'static str),
-    #[error("{type_name} 값의 형식이 잘못되었습니다")]
+    #[error("{}", tr_format!(
+        "{type_name} 값의 형식이 잘못되었습니다",
+        "The format of a {type_name} value is not valid"
+    ))]
     Malformed { type_name: &'static str },
-    #[error("값이 너무 깊이 겹쳐 있습니다")]
+    #[error("{}", tr!("값이 너무 깊이 겹쳐 있습니다", "The value is nested too deeply"))]
     TooDeep,
 }
 

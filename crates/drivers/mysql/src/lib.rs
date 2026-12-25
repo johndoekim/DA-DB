@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, QueryError,
-    SqlDialect, Target, TargetForm, Value,
+    SqlDialect, Target, TargetForm, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -129,7 +129,10 @@ impl Driver for MySqlDriver {
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, connected)
             .await
             .map_err(|_| {
-                unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과"))
+                unreachable(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    tr!("연결 시간 초과", "The connection timed out"),
+                ))
             })??;
         Ok(Box::new(conn))
     }

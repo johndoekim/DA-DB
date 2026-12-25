@@ -131,7 +131,7 @@ pub(super) fn editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
-            .try_find_by_label(EDITOR_LABEL)
+            .try_find_by_label(EDITOR_LABEL.get())
             .and_then(|editor| editor.value().map(str::to_owned))
     })
     .unwrap()
@@ -142,7 +142,7 @@ fn editor_focused(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
-            .try_find_by_label(EDITOR_LABEL)
+            .try_find_by_label(EDITOR_LABEL.get())
             .and_then(|editor| editor.focused())
             == Some(true)
     })
@@ -355,7 +355,7 @@ fn read_only_connection_does_not_edit(cx: &mut TestAppContext) {
 
     double_click(cx, handle, 0, NAME_EN);
 
-    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT.get());
     assert_eq!(editing(cx, &view), None);
     assert_eq!(calls(&state, COLUMNS_CALL), 0);
 }
@@ -368,10 +368,10 @@ fn pinned_tab_does_not_edit(cx: &mut TestAppContext) {
 
     click_cell(cx, handle, 0, NAME_EN);
     press(cx, handle, "f2");
-    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT.get());
     double_click(cx, handle, 0, NAME_EN);
 
-    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_LAST_RESULT_TEXT.get());
     assert_eq!(editing(cx, &view), None);
     assert_eq!(calls(&state, COLUMNS_CALL), 0);
 }
@@ -426,7 +426,7 @@ fn multiline_value_points_to_value_panel(cx: &mut TestAppContext) {
 
     press(cx, handle, "f2");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_MULTILINE_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_MULTILINE_TEXT.get());
     assert_eq!(editing(cx, &view), None);
 }
 
@@ -588,7 +588,7 @@ fn marking_over_limit_is_refused(cx: &mut TestAppContext) {
 
     press(cx, handle, "delete");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_LIMIT_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_LIMIT_TEXT.get());
     assert_eq!(edit_count(cx, &view), 0);
 }
 
@@ -598,7 +598,7 @@ fn edit_target_released_catalog_clears_loading(cx: &mut TestAppContext) {
     state.hold_catalog_calls.store(true, Ordering::SeqCst);
 
     double_click(cx, handle, 0, NAME_EN);
-    assert_eq!(wait_notice(cx, handle), EDIT_CHECKING_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_CHECKING_TEXT.get());
 
     // 연결을 지우면 트리 연결(모델)이 사라진다. 기다리던 판별은 오지 않는다.
     click(cx, handle, "conn-delete");
@@ -606,7 +606,7 @@ fn edit_target_released_catalog_clears_loading(cx: &mut TestAppContext) {
     click(cx, handle, "conn-delete-confirm");
     wait_saved(cx, &view);
     settle(cx, |cx| {
-        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_CATALOG_CLOSED_TEXT)
+        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_CATALOG_CLOSED_TEXT.get())
     });
     assert_eq!(editing(cx, &view), None);
     state.release_catalog_calls();

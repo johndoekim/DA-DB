@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use dadb_config::FolderContents;
+use dadb_core::{Text, plural, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::InputState;
@@ -21,12 +22,13 @@ use gpui_kit::{
 use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
 use crate::connection_dialog::OnConfirm;
 use crate::dialog_style::{dialog_body, main_action, open_dialog};
+use crate::language::width_by_language;
 use crate::single_line::single_line_input;
 
 /// 폴더 이름 칸의 접근성 이름. IME 확인 스크립트가 이 이름으로 칸을 찾는다.
-pub const FOLDER_NAME_LABEL: &str = "폴더 이름";
+pub const FOLDER_NAME_LABEL: Text = Text::new("폴더 이름", "Folder name");
 /// 맨 위의 위치 글.
-pub const TOP_PLACE: &str = "맨 위";
+pub const TOP_PLACE: Text = Text::new("맨 위", "Top level");
 
 /// 저장을 눌렀다. 친 이름을 받아 저장하고, 실패하면 화면 글을 돌려준다.
 pub type OnFolderSave = Rc<dyn Fn(&str, &mut App) -> Result<(), String>>;
@@ -89,7 +91,7 @@ impl Render for FolderForm {
         v_flex()
             .gap_2()
             .child(
-                Label::new(format!("위치: {}", self.place))
+                Label::new(tr_format!("위치: {}", "Location: {}", self.place))
                     .id("folder-form-place")
                     .text_color(muted),
             )
@@ -97,12 +99,19 @@ impl Render for FolderForm {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(80.)).flex_none().child(FOLDER_NAME_LABEL))
+                    .child(
+                        div()
+                            .w(width_by_language(80., 88.))
+                            .flex_none()
+                            .child(FOLDER_NAME_LABEL.get()),
+                    )
                     .child(
                         div()
                             .id("folder-form-name")
                             .flex_1()
-                            .child(single_line_input(&self.name).aria_label(FOLDER_NAME_LABEL))
+                            .child(
+                                single_line_input(&self.name).aria_label(FOLDER_NAME_LABEL.get()),
+                            )
                             .test_support(),
                     ),
             )
@@ -135,11 +144,13 @@ pub fn open_folder_dialog(
                 DialogFooter::new()
                     .child(
                         Button::new("folder-form-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(main_action(
-                        Button::new("folder-form-save").primary().label("저장"),
+                        Button::new("folder-form-save")
+                            .primary()
+                            .label(tr!("저장", "Save")),
                     )),
             )
             .on_ok(move |_, window, cx| {
@@ -160,18 +171,28 @@ pub fn open_folder_dialog(
 
 /// 지울 폴더 안에 든 것을 어디에 두는지 알리는 글. 비었으면 `None`이다.
 pub fn folder_delete_text(contents: FolderContents, place: &str) -> Option<String> {
-    let parts: Vec<String> = [(contents.folders, "폴더"), (contents.connections, "연결")]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, kind)| format!("{kind} {count}개"))
-        .collect();
-    if parts.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "안의 {}는 지우지 않고 '{place}'로 옮깁니다",
-        parts.join("와 ")
-    ))
+    let FolderContents {
+        folders,
+        connections,
+    } = contents;
+    let folders_en = plural(folders, "folder", "folders");
+    let connections_en = plural(connections, "connection", "connections");
+    Some(match (folders > 0, connections > 0) {
+        (false, false) => return None,
+        (true, false) => tr_format!(
+            "안의 폴더 {folders}개는 지우지 않고 '{place}'로 옮깁니다",
+            "{folders} {folders_en} inside will be moved to '{place}', not deleted"
+        ),
+        (false, true) => tr_format!(
+            "안의 연결 {connections}개는 지우지 않고 '{place}'로 옮깁니다",
+            "{connections} {connections_en} inside will be moved to '{place}', not deleted"
+        ),
+        (true, true) => tr_format!(
+            "안의 폴더 {folders}개와 연결 {connections}개는 지우지 않고 '{place}'로 옮깁니다",
+            "{folders} {folders_en} and {connections} {connections_en} inside will be moved to \
+             '{place}', not deleted"
+        ),
+    })
 }
 
 /// 폴더 지우기 확인 창을 연다. 삭제(Enter 포함)를 누르면 `on_confirm`을 부른다. 연결은 지우지 않으므로 잃는 것이
@@ -183,14 +204,17 @@ pub fn open_folder_delete_confirm(
     detail: Option<String>,
     on_confirm: OnConfirm,
 ) {
-    let question = SharedString::from(format!("'{name}' 폴더를 삭제할까요?"));
+    let question = SharedString::from(tr_format!(
+        "'{name}' 폴더를 삭제할까요?",
+        "Delete the folder '{name}'?"
+    ));
     let focus = FocusOnDialog::new();
     open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
-            .title("폴더 삭제")
+            .title(tr!("폴더 삭제", "Delete folder"))
             .w(px(400.))
             .child(
                 dialog_body()
@@ -205,13 +229,13 @@ pub fn open_folder_delete_confirm(
                 DialogFooter::new()
                     .child(
                         Button::new("folder-delete-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("folder-delete-confirm")
                             .danger()
-                            .label("삭제")
+                            .label(tr!("삭제", "Delete"))
                             .on_click({
                                 let on_confirm = Rc::clone(&on_confirm);
                                 move |_, window, cx| {
@@ -232,6 +256,7 @@ pub fn open_folder_delete_confirm(
 #[cfg(test)]
 mod tests {
     use dadb_config::FolderContents;
+    use dadb_core::{Language, with_language};
 
     use super::folder_delete_text;
 
@@ -254,6 +279,27 @@ mod tests {
         assert_eq!(
             folder_delete_text(contents(2, 0), "맨 위").as_deref(),
             Some("안의 폴더 2개는 지우지 않고 '맨 위'로 옮깁니다")
+        );
+    }
+    #[test]
+    fn delete_text_counts_in_english() {
+        let text = |folders, connections| {
+            let contents = FolderContents {
+                folders,
+                connections,
+            };
+            with_language(Language::English, || {
+                folder_delete_text(contents, "Top level")
+            })
+        };
+
+        assert_eq!(
+            text(1, 2).as_deref(),
+            Some("1 folder and 2 connections inside will be moved to 'Top level', not deleted")
+        );
+        assert_eq!(
+            text(0, 1).as_deref(),
+            Some("1 connection inside will be moved to 'Top level', not deleted")
         );
     }
 }

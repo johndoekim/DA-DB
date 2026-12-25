@@ -6,6 +6,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use dadb_core::{tr, tr_format};
+
 /// 앞뒤 공백을 떼고, 같은 따옴표(`"`, `'`) 한 쌍으로 감쌌으면 벗긴다. 탐색기의 "경로로 복사"는 `"C:\…"`로
 /// 붙는다. 따옴표 안의 공백은 둔다.
 #[must_use]
@@ -91,9 +93,9 @@ impl PathField {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::CaFile => "CA 파일",
-            Self::KeyFile => "SSH 키 파일",
-            Self::DbFile => "DB 파일",
+            Self::CaFile => tr!("CA 파일", "CA file"),
+            Self::KeyFile => tr!("SSH 키 파일", "SSH key file"),
+            Self::DbFile => tr!("DB 파일", "Database file"),
         }
     }
 }
@@ -115,13 +117,23 @@ impl fmt::Display for PathError {
         match self.problem {
             PathProblem::Relative => write!(
                 f,
-                "{label} 경로가 상대 경로라 연결하지 않았습니다: {path}. 연결을 편집해 절대 \
-                 경로로 바꾸세요"
+                "{}",
+                tr_format!(
+                    "{label} 경로가 상대 경로라 연결하지 않았습니다: {path}. 연결을 편집해 절대 \
+                     경로로 바꾸세요",
+                    "Did not connect because the {label} path is relative: {path}. Edit the \
+                     connection and use an absolute path"
+                )
             ),
             PathProblem::NoHome => {
                 write!(
                     f,
-                    "사용자 폴더를 찾지 못해 {label} 경로의 ~를 풀 수 없습니다: {path}"
+                    "{}",
+                    tr_format!(
+                        "사용자 폴더를 찾지 못해 {label} 경로의 ~를 풀 수 없습니다: {path}",
+                        "Could not expand ~ in the {label} path because the home folder was not \
+                         found: {path}"
+                    )
                 )
             }
         }

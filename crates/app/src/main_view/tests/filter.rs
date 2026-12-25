@@ -456,7 +456,7 @@ fn chips(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
 fn value_focused(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.find_by_label(VALUE_LABEL).focused() == Some(true)
+        window.find_by_label(VALUE_LABEL.get()).focused() == Some(true)
     })
     .expect("창이 열려 있다")
 }
@@ -643,7 +643,7 @@ fn filter_bar_follows_renamed_columns(cx: &mut TestAppContext) {
             bar.update(cx, |bar, cx| bar.set_columns(items, window, cx));
             window.render_frame(cx);
             window
-                .find_by_label(COLUMN_LABEL)
+                .find_by_label(COLUMN_LABEL.get())
                 .value()
                 .map(str::to_owned)
         })

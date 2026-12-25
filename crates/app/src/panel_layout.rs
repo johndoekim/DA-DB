@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dadb_config::{LoadedLayout, SettingsProblem, UiLayout, read_layout, write_layout};
+use dadb_core::tr;
 use gpui_kit::{App, AppContext as _, Pixels, Task, px};
 
 use crate::diagnostics::{self, SavedFile};
@@ -97,8 +98,9 @@ pub fn save_layout(
         },
     });
     cx.background_spawn(async move {
-        job.await
-            .unwrap_or_else(|| LayoutSaved::Failed("파일 작업이 멈췄습니다".to_owned()))
+        job.await.unwrap_or_else(|| {
+            LayoutSaved::Failed(tr!("파일 작업이 멈췄습니다", "The file worker stopped").to_owned())
+        })
     })
 }
 

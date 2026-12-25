@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
     AccessMode, CommitMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth,
-    SshConfig, Target, TargetKind, TlsMode,
+    SshConfig, Target, TargetKind, TlsMode, tr, tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,10 @@ impl<'de> Deserialize<'de> for ConnectionId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse::<u64>().map(ConnectionId).map_err(|_| {
-            serde::de::Error::custom(format!("id는 10진 숫자 문자열이어야 합니다: {text:?}"))
+            serde::de::Error::custom(tr_format!(
+                "id는 10진 숫자 문자열이어야 합니다: {text:?}",
+                "An id must be a string of decimal digits: {text:?}"
+            ))
         })
     }
 }
@@ -128,11 +131,11 @@ impl TlsKind {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            TlsKind::Disable => "끔",
-            TlsKind::Prefer => "가능하면",
-            TlsKind::Require => "필수",
-            TlsKind::VerifyCa => "인증서 검증(CA만)",
-            TlsKind::VerifyFull => "인증서 검증(전체)",
+            TlsKind::Disable => tr!("끔", "Off"),
+            TlsKind::Prefer => tr!("가능하면", "Prefer"),
+            TlsKind::Require => tr!("필수", "Require"),
+            TlsKind::VerifyCa => tr!("인증서 검증(CA만)", "Verify certificate (CA only)"),
+            TlsKind::VerifyFull => tr!("인증서 검증(전체)", "Verify certificate (full)"),
         }
     }
 
@@ -140,11 +143,24 @@ impl TlsKind {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            TlsKind::Disable => "암호화하지 않습니다",
-            TlsKind::Prefer => "서버가 받으면 암호화합니다. 인증서는 검증하지 않습니다",
-            TlsKind::Require => "암호화합니다. 인증서를 검증하지 않아 가로채기는 막지 못합니다",
-            TlsKind::VerifyCa => "CA 파일로 인증서를 검증합니다. 호스트 이름은 확인하지 않습니다",
-            TlsKind::VerifyFull => "인증서와 호스트 이름을 검증합니다",
+            TlsKind::Disable => tr!("암호화하지 않습니다", "The connection is not encrypted"),
+            TlsKind::Prefer => tr!(
+                "서버가 받으면 암호화합니다. 인증서는 검증하지 않습니다",
+                "Encrypts if the server supports it. The certificate is not verified"
+            ),
+            TlsKind::Require => tr!(
+                "암호화합니다. 인증서를 검증하지 않아 가로채기는 막지 못합니다",
+                "Encrypts the connection. The certificate is not verified, so interception is \
+                 still possible"
+            ),
+            TlsKind::VerifyCa => tr!(
+                "CA 파일로 인증서를 검증합니다. 호스트 이름은 확인하지 않습니다",
+                "Verifies the certificate with the CA file. The host name is not checked"
+            ),
+            TlsKind::VerifyFull => tr!(
+                "인증서와 호스트 이름을 검증합니다",
+                "Verifies the certificate and the host name"
+            ),
         }
     }
 }
@@ -445,21 +461,45 @@ impl FieldError {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Self::EmptyHost => "호스트를 입력하세요",
-            Self::BadHost => "호스트에는 주소만 입력하세요(사용자, 비밀번호, '://' 없이)",
-            Self::BadPort => "포트는 1~65535 사이의 숫자로 입력하세요",
-            Self::CaFileRequired => "CA만 검증하려면 CA 파일을 지정하세요",
-            Self::EmptyPath => "파일 경로를 입력하세요",
-            Self::EmptySshHost => "SSH 호스트를 입력하세요",
-            Self::BadSshHost => "SSH 호스트에는 주소만 입력하세요(사용자와 '://' 없이)",
-            Self::BadSshPort => "SSH 포트는 1~65535 사이의 숫자로 입력하세요",
-            Self::EmptySshUser => "SSH 사용자를 입력하세요",
-            Self::EmptyKeyFile => "개인 키 파일을 지정하세요",
+            Self::EmptyHost => tr!("호스트를 입력하세요", "Enter a host"),
+            Self::BadHost => tr!(
+                "호스트에는 주소만 입력하세요(사용자, 비밀번호, '://' 없이)",
+                "Enter only the address as the host (no user, password or '://')"
+            ),
+            Self::BadPort => tr!(
+                "포트는 1~65535 사이의 숫자로 입력하세요",
+                "Enter a port number from 1 to 65535"
+            ),
+            Self::CaFileRequired => tr!(
+                "CA만 검증하려면 CA 파일을 지정하세요",
+                "To verify the CA only, choose a CA file"
+            ),
+            Self::EmptyPath => tr!("파일 경로를 입력하세요", "Enter a file path"),
+            Self::EmptySshHost => tr!("SSH 호스트를 입력하세요", "Enter an SSH host"),
+            Self::BadSshHost => tr!(
+                "SSH 호스트에는 주소만 입력하세요(사용자와 '://' 없이)",
+                "Enter only the address as the SSH host (no user or '://')"
+            ),
+            Self::BadSshPort => tr!(
+                "SSH 포트는 1~65535 사이의 숫자로 입력하세요",
+                "Enter an SSH port number from 1 to 65535"
+            ),
+            Self::EmptySshUser => tr!("SSH 사용자를 입력하세요", "Enter an SSH user"),
+            Self::EmptyKeyFile => tr!("개인 키 파일을 지정하세요", "Choose a private key file"),
             Self::SocketWithSsh => {
-                "SSH 터널로는 소켓 경로에 연결할 수 없습니다. 호스트 이름을 입력하세요"
+                tr!(
+                    "SSH 터널로는 소켓 경로에 연결할 수 없습니다. 호스트 이름을 입력하세요",
+                    "A socket path cannot be reached through an SSH tunnel. Enter a host name"
+                )
             }
-            Self::RelativeCaFile => "CA 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
-            Self::RelativeKeyFile => "키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+            Self::RelativeCaFile => tr!(
+                "CA 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+                "Enter an absolute path for the CA file (it can start with ~)"
+            ),
+            Self::RelativeKeyFile => tr!(
+                "키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+                "Enter an absolute path for the key file (it can start with ~)"
+            ),
         }
     }
 

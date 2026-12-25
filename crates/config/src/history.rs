@@ -15,6 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use dadb_core::tr_format;
 use serde::{Deserialize, Serialize};
 
 use crate::ConnectionId;
@@ -516,7 +517,14 @@ pub fn write_history_settings(config_dir: &Path, settings: HistorySettings) -> i
         "{HISTORY_SETTINGS_FILE}.{}.tmp",
         std::process::id()
     ));
-    write_synced(&temp, format!("# DA-DB 실행 기록 설정\n{text}").as_bytes())?;
+    write_synced(
+        &temp,
+        tr_format!(
+            "# DA-DB 실행 기록 설정\n{text}",
+            "# DA-DB history settings\n{text}"
+        )
+        .as_bytes(),
+    )?;
     fs::rename(&temp, &path)
 }
 

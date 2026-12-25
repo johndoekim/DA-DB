@@ -8,8 +8,8 @@ use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope,
     ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
-    Transport, begins_implicitly, client_copy, is_commit, is_undoable_read,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch,
+    Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -146,7 +146,7 @@ impl PgConnection {
         .await?;
         if self.ready.take_columns_changed() {
             self.ready.abandon();
-            return Err(unexpected(COLUMNS_CHANGED));
+            return Err(unexpected(COLUMNS_CHANGED.get()));
         }
         Ok(rows)
     }
@@ -192,9 +192,10 @@ impl PgConnection {
         {
             let scale = money_scale(&self.client).await.map_err(|err| match err {
                 MoneyScaleError::Query(err) => to_query_error(err),
-                MoneyScaleError::BadScale(scale) => unexpected(format!(
+                MoneyScaleError::BadScale(scale) => unexpected(tr_format!(
                     "money 소수 자리가 범위를 벗어났습니다: {}",
-                    scale.as_deref().unwrap_or("(없음)")
+                    "The number of decimal places for money is out of range: {}",
+                    scale.as_deref().unwrap_or(tr!("(없음)", "(none)"))
                 )),
             });
             Some(settled(scale, &self.ready).await?)
@@ -399,8 +400,12 @@ fn origin(column: &Column) -> Option<ColumnOrigin> {
 }
 
 /// 준비와 실행 사이(왕복 한 번)에 다른 세션이 표를 바꿨을 때의 에러. 알아챘을 때 문장은 이미 서버로 갔다.
-const COLUMNS_CHANGED: &str = "실행하는 사이에 표의 열이 바뀌어 결과를 읽지 못했습니다. 문장은 이미 실행됐을 수 있으니 \
-     확인한 뒤 다시 실행하세요";
+const COLUMNS_CHANGED: Text = Text::new(
+    "실행하는 사이에 표의 열이 바뀌어 결과를 읽지 못했습니다. 문장은 이미 실행됐을 수 있으니 \
+     확인한 뒤 다시 실행하세요",
+    "The columns of the table changed while the statement was running, so the result could not be \
+     read. The statement may already have run. Check before you run it again",
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamState {

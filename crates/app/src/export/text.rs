@@ -6,7 +6,7 @@ use std::io::{self, Write};
 
 use dadb_core::{
     CSV_BOM, ColumnInfo, CsvEncoding, SqlDialect, TextTable, UtcOffsetSource, Value, insert_prefix,
-    json_keys, write_field, write_json_string, write_json_value, write_name, write_sql_literal,
+    json_keys, tr, write_field, write_json_string, write_json_value, write_name, write_sql_literal,
 };
 use encoding_rs::{EUC_KR, Encoder, EncoderResult};
 
@@ -66,7 +66,10 @@ impl<W: Write> TextBody<W> {
                 false,
             ),
             ExportSpec::Xlsx => {
-                return Err(io::Error::other("XLSX는 글자 몸통으로 쓰지 않는다"));
+                return Err(io::Error::other(tr!(
+                    "XLSX는 글자 몸통으로 쓰지 않는다",
+                    "XLSX is not written as text"
+                )));
             }
         };
         let mut body = Self {

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dadb_core::{
     ColumnInfo, FilterScratch, ResultChunk, ResultRows, RowFilter, UtcOffsetSource, Value,
-    row_matches,
+    row_matches, tr,
 };
 use gpui_kit::BackgroundExecutor;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -278,7 +278,10 @@ impl Drop for ExportFile {
 
 /// 이미 끝냈거나 버린 파일에 쓰려 했다. `finish`와 `abandon`이 `self`를 가져가므로 일어나지 않는다.
 fn closed() -> io::Error {
-    io::Error::other("이미 닫은 내보내기 파일입니다")
+    io::Error::other(tr!(
+        "이미 닫은 내보내기 파일입니다",
+        "The export file is already closed"
+    ))
 }
 
 /// 쓰는 작업에 보내는 명령.

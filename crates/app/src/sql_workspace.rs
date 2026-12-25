@@ -20,6 +20,7 @@ use dadb_config::{
     load_workspace, lock_workspace, read_recent_files, same_path, save_workspace,
     write_recent_files,
 };
+use dadb_core::{Text, tr_format};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Task,
     Window,
@@ -54,10 +55,17 @@ pub const SAVE_RETRY: Duration = Duration::from_secs(5);
 pub const FLUSH_WAIT: Duration = Duration::from_secs(3);
 /// 파일 없는 글을 처음 저장할 때 저장 창에 넣는 이름.
 const DEFAULT_FILE_NAME: &str = "query.sql";
-const NO_WORKER: &str = "파일 작업 스레드를 띄우지 못했습니다";
-const WORKER_STOPPED: &str = "작업 스레드가 멈췄습니다";
-const OPEN_ELSEWHERE: &str = "다른 탭에서 연 파일입니다. 다른 이름을 선택하세요";
-const REOPEN_TIMED_OUT: &str = "시간 안에 읽지 못했습니다";
+const NO_WORKER: Text = Text::new(
+    "파일 작업 스레드를 띄우지 못했습니다",
+    "Could not start the file worker thread",
+);
+const WORKER_STOPPED: Text = Text::new("작업 스레드가 멈췄습니다", "The worker thread stopped");
+const OPEN_ELSEWHERE: Text = Text::new(
+    "다른 탭에서 연 파일입니다. 다른 이름을 선택하세요",
+    "This file is open in another tab. Choose another name",
+);
+const REOPEN_TIMED_OUT: Text =
+    Text::new("시간 안에 읽지 못했습니다", "It could not be read in time");
 
 /// 보존 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,19 +96,33 @@ pub enum OffReason {
 impl OffReason {
     /// 에디터 위 알림. `list`는 작업 공간 목록 파일 경로다(읽지 못했을 때 어느 파일인지 보인다).
     fn notice(&self, list: Option<&Path>) -> String {
-        const OFF: &str = "이 창의 SQL은 보존하지 않습니다";
+        const OFF: Text = Text::new(
+            "이 창의 SQL은 보존하지 않습니다",
+            "SQL in this window is not kept",
+        );
         match self {
-            Self::NoConfigDir => format!("OS 설정 폴더를 찾지 못했습니다. {OFF}"),
+            Self::NoConfigDir => tr_format!(
+                "OS 설정 폴더를 찾지 못했습니다. {OFF}",
+                "Could not find the OS settings folder. {OFF}"
+            ),
             Self::NoWorker => format!("{NO_WORKER}. {OFF}"),
-            Self::Held => format!("다른 DA-DB 창이 SQL 보존을 쓰고 있습니다. {OFF}"),
+            Self::Held => tr_format!(
+                "다른 DA-DB 창이 SQL 보존을 쓰고 있습니다. {OFF}",
+                "Another DA-DB window is already keeping SQL. {OFF}"
+            ),
             Self::Unreadable(why) => {
                 let file = list.map_or_else(String::new, |list| format!(": {}", list.display()));
-                format!(
+                tr_format!(
                     "이전 SQL 목록을 읽지 못했습니다({why}){file}. {OFF}. 그 파일을 고치거나 다른 \
-                     곳으로 옮기면 다음 실행부터 보존합니다"
+                     곳으로 옮기면 다음 실행부터 보존합니다",
+                    "Could not read the list of earlier SQL ({why}){file}. {OFF}. Fix the file or \
+                     move it away, and SQL is kept again from the next start"
                 )
             }
-            Self::TimedOut => format!("이전 SQL을 불러오는 데 너무 오래 걸렸습니다. {OFF}"),
+            Self::TimedOut => tr_format!(
+                "이전 SQL을 불러오는 데 너무 오래 걸렸습니다. {OFF}",
+                "Loading the earlier SQL took too long. {OFF}"
+            ),
         }
     }
 }
@@ -108,8 +130,9 @@ impl OffReason {
 /// 파일을 열었을 때 그 탭 위 줄의 알림. UTF-8이 아닌 인코딩(#81)과 섞인 줄바꿈을 알린다. 알릴 것이 없으면 없다.
 fn open_notice(path: &Path, sql: &SqlText) -> Option<String> {
     let encoding = sql.format.encoding.shown().map(|encoding| {
-        format!(
+        tr_format!(
             "{}을 {encoding}로 열었습니다. 저장도 {encoding}로 합니다",
+            "Opened {} as {encoding}. It is also saved as {encoding}",
             file_name(path)
         )
     });
@@ -126,8 +149,9 @@ fn mixed_notice(path: &Path, format: FileFormat) -> String {
         LineEnding::Crlf => "CRLF",
         LineEnding::Lf => "LF",
     };
-    format!(
+    tr_format!(
         "줄바꿈이 섞여 있습니다({}). 저장하면 모두 {unified}로 맞춥니다",
+        "Line breaks are mixed ({}). Saving changes them all to {unified}",
         file_name(path)
     )
 }
@@ -348,10 +372,12 @@ impl SqlWorkspace {
                     .map(|dir| dir.join(WORKSPACE_DIR).join(WORKSPACE_FILE));
                 Some(reason.notice(list.as_deref()))
             }
-            Persistence::Restoring | Persistence::Active => self
-                .save_error
-                .as_ref()
-                .map(|err| format!("SQL을 보존하지 못했습니다: {err}")),
+            Persistence::Restoring | Persistence::Active => self.save_error.as_ref().map(|err| {
+                tr_format!(
+                    "SQL을 보존하지 못했습니다: {err}",
+                    "Could not keep the SQL: {err}"
+                )
+            }),
         }
     }
 
@@ -829,14 +855,14 @@ impl SqlWorkspace {
         tab.rereading = Some(saved);
         editor.update(cx, SqlEditor::lock);
         let Some(files) = self.files.clone() else {
-            self.reread_done(key, Err(NO_WORKER.into()), window, cx);
+            self.reread_done(key, Err(NO_WORKER.get().into()), window, cx);
             return;
         };
         let job = files.run(move || read_sql_file(&path, OPEN_LIMIT_BYTES));
         let read = cx.spawn_in(window, async move |this, cx| {
             let read = match job.await {
                 Some(read) => read.map_err(|err| err.to_string()),
-                None => Err(WORKER_STOPPED.into()),
+                None => Err(WORKER_STOPPED.get().into()),
             };
             this.update_in(cx, |workspace, window, cx| {
                 workspace.reread_done(key, read, window, cx);
@@ -847,7 +873,7 @@ impl SqlWorkspace {
         let timeout = cx.spawn_in(window, async move |this, cx| {
             timer.await;
             this.update_in(cx, |workspace, window, cx| {
-                workspace.reread_done(key, Err(REOPEN_TIMED_OUT.into()), window, cx);
+                workspace.reread_done(key, Err(REOPEN_TIMED_OUT.get().into()), window, cx);
             })
             .ok();
         });
@@ -1007,7 +1033,7 @@ impl SqlWorkspace {
             return;
         }
         let Some(files) = self.files.clone() else {
-            self.fail(self.active_key(), open_failed(&path, NO_WORKER), cx);
+            self.fail(self.active_key(), open_failed(&path, NO_WORKER.get()), cx);
             return;
         };
         let source = path.clone();
@@ -1042,7 +1068,11 @@ impl SqlWorkspace {
                 return;
             }
             None => {
-                self.fail(self.active_key(), open_failed(&path, WORKER_STOPPED), cx);
+                self.fail(
+                    self.active_key(),
+                    open_failed(&path, WORKER_STOPPED.get()),
+                    cx,
+                );
                 return;
             }
         };
@@ -1143,7 +1173,7 @@ impl SqlWorkspace {
             // 이미 있는 파일을 바꿀지는 저장 창이 물었다.
             let Ok(write) = this.update(cx, |workspace, cx| {
                 if workspace.open_elsewhere(key, &path) {
-                    workspace.fail(key, save_failed(&path, OPEN_ELSEWHERE), cx);
+                    workspace.fail(key, save_failed(&path, OPEN_ELSEWHERE.get()), cx);
                     return Task::ready(SaveOutcome::NotSaved);
                 }
                 workspace.write_file(key, path, None, cx)
@@ -1173,7 +1203,7 @@ impl SqlWorkspace {
         cx: &mut Context<Self>,
     ) -> Task<SaveOutcome> {
         let Some(files) = self.files.clone() else {
-            self.fail(key, save_failed(&path, NO_WORKER), cx);
+            self.fail(key, save_failed(&path, NO_WORKER.get()), cx);
             return Task::ready(SaveOutcome::NotSaved);
         };
         let Some(tab) = self.tab(key) else {
@@ -1231,7 +1261,11 @@ impl SqlWorkspace {
                     return SaveOutcome::NotSaved;
                 };
                 tab.external = ExternalChange::Waiting(seen);
-                let text = format!("{}. 저장하지 않았습니다", changed_outside(&path));
+                let text = tr_format!(
+                    "{}. 저장하지 않았습니다",
+                    "{}. Not saved",
+                    changed_outside(&path)
+                );
                 self.fail(key, text, cx);
                 SaveOutcome::ChangedOnDisk(seen)
             }
@@ -1264,7 +1298,7 @@ impl SqlWorkspace {
                 SaveOutcome::NotSaved
             }
             None => {
-                self.fail(key, save_failed(&path, WORKER_STOPPED), cx);
+                self.fail(key, save_failed(&path, WORKER_STOPPED.get()), cx);
                 SaveOutcome::NotSaved
             }
         }
@@ -1390,7 +1424,7 @@ impl SqlWorkspace {
             }
             Some(Restored::Held) => Persistence::Off(OffReason::Held),
             Some(Restored::Failed(why)) => Persistence::Off(OffReason::Unreadable(why)),
-            None => Persistence::Off(OffReason::Unreadable(WORKER_STOPPED.into())),
+            None => Persistence::Off(OffReason::Unreadable(WORKER_STOPPED.get().into())),
         };
         self.restore_timeout = None;
         self.settle(persistence, None, window, cx);
@@ -1418,7 +1452,7 @@ impl SqlWorkspace {
         let (Some(path), Some(files)) = (path, self.files.clone()) else {
             // 파일이 없는 탭이거나 파일 스레드가 없다(없으면 마칠 때 그 이유를 알린다).
             self.restore_timeout = None;
-            let read = self.files.is_none().then(|| Err(NO_WORKER.into()));
+            let read = self.files.is_none().then(|| Err(NO_WORKER.get().into()));
             self.finish_restore(reopening, read, window, cx);
             return;
         };
@@ -1426,7 +1460,7 @@ impl SqlWorkspace {
         reopening.job = Some(cx.spawn_in(window, async move |this, cx| {
             let read = match job.await {
                 Some(read) => read.map_err(|err| err.to_string()),
-                None => Err(WORKER_STOPPED.into()),
+                None => Err(WORKER_STOPPED.get().into()),
             };
             this.update_in(cx, |workspace, window, cx| {
                 workspace.reopened(read, window, cx);
@@ -1475,7 +1509,7 @@ impl SqlWorkspace {
             let tab = if index == active {
                 let read = match (&loaded.tab.file, read.take()) {
                     (Some(_), Some(read)) => read,
-                    (Some(_), None) => Err(REOPEN_TIMED_OUT.into()),
+                    (Some(_), None) => Err(REOPEN_TIMED_OUT.get().into()),
                     // 파일 없는 탭은 읽은 결과를 보지 않는다.
                     (None, _) => Err(String::new()),
                 };
@@ -1656,7 +1690,7 @@ impl SqlWorkspace {
                 workspace.save_error = match result {
                     Some(Ok(())) => None,
                     Some(Err(err)) => Some(err.to_string()),
-                    None => Some(WORKER_STOPPED.into()),
+                    None => Some(WORKER_STOPPED.get().into()),
                 };
                 if workspace.save_error.is_some() {
                     // 잠시 뒤 다시 쓴다(다음 변경이나 닫기 때도 쓴다). 입력 없이 앱이 죽어도 글을 잃지 않게 한다.
@@ -1815,8 +1849,9 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
         Err(why) => ReopenedTab {
             text,
             cursor,
-            note: Some(FileNote::problem(format!(
+            note: Some(FileNote::problem(tr_format!(
                 "파일을 다시 읽지 못해 보존한 내용을 열었습니다({}): {why}",
+                "Opened the kept text because the file could not be read again ({}): {why}",
                 file_name(&path)
             ))),
             tab: TabFile {
@@ -1839,11 +1874,19 @@ pub fn window_title(file: &TabFile, app: &str) -> String {
 }
 
 fn open_failed(path: &Path, why: &str) -> String {
-    format!("열지 못했습니다({}): {why}", file_name(path))
+    tr_format!(
+        "열지 못했습니다({}): {why}",
+        "Could not open the file ({}): {why}",
+        file_name(path)
+    )
 }
 
 fn save_failed(path: &Path, why: &str) -> String {
-    format!("저장하지 못했습니다({}): {why}", file_name(path))
+    tr_format!(
+        "저장하지 못했습니다({}): {why}",
+        "Could not save the file ({}): {why}",
+        file_name(path)
+    )
 }
 
 /// 탭을 닫아 지금 글이 사라질 때 먼저 물어야 하는지. 파일에 연결된 글은 바뀌었을 때, 연결되지 않은 글은 비어

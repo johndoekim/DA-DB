@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use dadb_core::{CancelError, CancelHandle, QueryError};
+use dadb_core::{CancelError, CancelHandle, QueryError, tr};
 use dadb_driver_net::{CancelRoute, NetStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::CancelToken;
@@ -128,7 +128,13 @@ impl CancelHandle for PgCancelHandle {
         tokio::time::timeout(CONNECT_TIMEOUT, self.send())
             .await
             .map_err(|_| {
-                CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았습니다".into())
+                CancelError::Unreachable(
+                    tr!(
+                        "취소 요청이 시간 안에 끝나지 않았습니다",
+                        "The cancel request timed out"
+                    )
+                    .into(),
+                )
             })?
     }
 }

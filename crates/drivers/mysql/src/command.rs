@@ -2,7 +2,7 @@
 
 use std::io;
 
-use dadb_core::QueryError;
+use dadb_core::{QueryError, tr};
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{CommonOkPacket, OkPacketDeserializer, ResultSetTerminator};
@@ -68,7 +68,10 @@ pub(crate) fn classify(payload: &[u8], capabilities: CapabilityFlags) -> io::Res
         Some(0xFF) => Ok(Reply::Err),
         Some(0xFB) => Ok(Reply::LocalInfile),
         Some(_) => Ok(Reply::Columns),
-        None => Err(io::Error::new(io::ErrorKind::InvalidData, "빈 응답")),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("빈 응답", "Empty response"),
+        )),
     }
 }
 
@@ -130,14 +133,18 @@ pub(crate) async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(
             Reply::Err => return Err(query_error(server_error(payload, capabilities))),
             Reply::LocalInfile => {
                 refuse_local_infile(packets, capabilities).await?;
-                return Err(unexpected(
+                return Err(unexpected(tr!(
                     "서버가 클라이언트 파일을 요청했습니다(보내지 않았습니다)",
-                ));
+                    "The server requested a file from this computer (it was not sent)"
+                )));
             }
             Reply::Columns => {
                 let more = skip_result_set(packets, capabilities).await?;
                 if !more {
-                    return Err(unexpected("결과 없는 문장에 열이 있는 결과가 왔습니다"));
+                    return Err(unexpected(tr!(
+                        "결과 없는 문장에 열이 있는 결과가 왔습니다",
+                        "A statement that returns no result returned columns"
+                    )));
                 }
             }
         }
@@ -153,7 +160,10 @@ pub(crate) async fn refuse_local_infile<S: AsyncRead + AsyncWrite + Unpin>(
     let reply = packets.read().await.map_err(lost)?;
     match classify(reply, capabilities).map_err(unexpected)? {
         Reply::Ok { .. } | Reply::Err => Ok(()),
-        Reply::LocalInfile | Reply::Columns => Err(unexpected("파일 요청 뒤 응답이 맞지 않습니다")),
+        Reply::LocalInfile | Reply::Columns => Err(unexpected(tr!(
+            "파일 요청 뒤 응답이 맞지 않습니다",
+            "The response after the file request is not valid"
+        ))),
     }
 }
 

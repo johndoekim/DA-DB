@@ -7,7 +7,7 @@ last_verified: 2026-12-25
 
 # 화면 문구 쓰기
 
-앱이 화면, 알림, 툴팁, 오류에 보이는 글의 말투와 용어를 정한다. 화면에 보이는 글을 새로 쓰거나 고치기 전에 읽는다. 코드 주석, 개발 문서, 로그, 시험의 메시지는 대상이 아니다(지금처럼 `-한다`로 쓴다).
+앱이 화면, 알림, 툴팁, 오류에 보이는 글의 말투와 용어를 정한다. 글은 한국어와 영어 둘로 쓴다(#152). 화면에 보이는 글을 새로 쓰거나 고치기 전에 읽는다. 코드 주석, 개발 문서, 로그, 시험의 메시지는 대상이 아니다(지금처럼 `-한다`로 쓴다).
 
 ## 1. 말투
 
@@ -62,3 +62,53 @@ last_verified: 2026-12-25
 - 사용자 `README.md`가 화면의 이름을 적은 곳도 맞춘다.
 - 자리 표시자 뒤의 조사는 값에 따라 달라지지 않게 쓴다: `{name}을(를)` 대신 `{name} 탭이`처럼 받는 말을 둔다.
 - 긴 문구는 너비 900px 창에서 잘리지 않는지 찍어 본다. 도움말의 마지막 한두 글자만 다음 줄로 넘어가면 줄여 쓴다.
+
+## 5. 두 언어로 쓰기
+
+글은 쓰는 자리에 두 언어를 나란히 적는다. 번역 파일은 없다. 매크로와 타입은 `dadb_core`에 있다.
+
+| 쓰는 것 | 언제 | 예 |
+|---|---|---|
+| `tr!` | 그대로 보이는 글 | `tr!("먼저 연결하세요", "Connect first")` |
+| `tr_format!` | 값을 끼운 글 | `tr_format!("{name} 탭을 닫았습니다", "Closed the {name} tab")` |
+| `Text::new` | 상수로 두는 글. 쓸 때 `.get()`을 부른다 | `const SAVE: Text = Text::new("저장", "Save");` |
+
+- 문장을 조각으로 나눠 잇지 않는다. 영어는 어순이 달라 조각을 그대로 옮길 수 없다. 갈래마다 문장을 통째로 쓴다. ` · `로 나란히 두는 짧은 글은 이어도 된다.
+- 한 언어에서만 쓰는 값은 이름을 `_ko`나 `_en`으로 끝낸다. 영어의 단수와 복수가 그렇다: `let rows_en = plural(n, "row", "rows");`
+- 언어는 앱을 켤 때 한 번 정한다. 그래서 만들어 둔 글을 다시 만들 필요가 없다.
+- 이름표처럼 한 줄에 들어가야 하는 칸의 너비는 언어마다 둔다(app `language.rs`의 `width_by_language(한국어, 영어)`). 영어가 더 길다. 두 언어로 찍어 확인한다: `capture_app.ps1 -Language en`
+- 영어가 빠졌거나 끼운 값이 어긋나면 `crates/core/tests/translations.rs`가 실패한다. 화면에 보이지 않는 글(로그, 크래시 기록, `expect`)은 한국어만 둔다.
+- 테스트는 한국어로 돈다. 영어를 볼 때는 `dadb_core::with_language(Language::English, || …)`로 감싼다.
+
+## 6. 영어
+
+| 자리 | 쓰는 법 | 예 |
+|---|---|---|
+| 알리는 문장 | 짧은 문장. 앱을 주어로 쓰지 않는다 | `The connection was lost` |
+| 되지 않은 일 | `Could not …` | `Could not save the file` |
+| 할 일 | 동사로 시작 | `Roll back first` |
+| 단추, 메뉴 | 동사나 명사. 첫 글자만 대문자 | `Add row`, `New folder…` |
+| 진행 중 | `…ing…` | `Exporting…` |
+
+- 제목과 단추도 첫 글자만 대문자로 쓴다(`Export results`). SQL 키워드와 제품 이름은 그대로 쓴다.
+- 글 끝에 마침표를 찍지 않는 것, 느낌표와 사과를 쓰지 않는 것은 한국어와 같다. `please`도 쓰지 않는다.
+- 수에 따라 단수와 복수를 가른다. `row(s)`로 쓰지 않는다. 여럿을 담는 묶음과 탭의 이름은 복수로 쓴다(`Indexes`).
+
+| 한국어 | 영어 |
+|---|---|
+| 연결 / 새 연결 | connection / New connection |
+| 실행 / 전체 실행 | Run / Run all |
+| 커밋 / 롤백 | Commit / Roll back(단추), rolled back(일어난 일) |
+| 자동 커밋 / 수동 커밋 | Auto-commit / Manual commit |
+| 읽기 전용 | Read-only |
+| 운영 DB | Production |
+| 고정 / 해제 | Pin / Unpin |
+| 필터 | Filter |
+| 내보내기 / 가져오기 | Export / Import |
+| 값 패널 | Value panel |
+| 실행 기록 | History |
+| 키체인 | keychain |
+| 비밀번호 / 암호(SSH 키) | password / passphrase |
+| 행 / 열 / 셀 | row / column / cell |
+| 빈 문자열 | empty string |
+| 변경(저장하지 않은 편집) | change |

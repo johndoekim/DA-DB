@@ -13,7 +13,7 @@ use dadb_core::{
     ChunkLimit, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
     GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
     ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
-    TriggerTiming, Value, sort_objects,
+    TriggerTiming, Value, sort_objects, tr,
 };
 
 use crate::connection::MySqlConnection;
@@ -67,7 +67,10 @@ pub(crate) async fn text_rows(
     sql: &str,
 ) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
-        return Err(unexpected("조회 결과에 열이 없습니다"));
+        return Err(unexpected(tr!(
+            "조회 결과에 열이 없습니다",
+            "The query result has no columns"
+        )));
     };
     let mut rows = Vec::new();
     while let Some(chunk) = stream.next_chunk(ROWS).await? {

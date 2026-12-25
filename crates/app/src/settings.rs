@@ -16,6 +16,7 @@ use dadb_config::{
     CompletionSettings, ExportSettings, LoadedSettings, Settings, SettingsProblem, read_settings,
     write_settings,
 };
+use dadb_core::tr;
 use gpui_kit::{App, Global, Task};
 
 use crate::diagnostics::{self, SavedFile};
@@ -168,9 +169,9 @@ pub fn save_settings(
         },
     });
     cx.spawn(async move |cx| {
-        let saved = job
-            .await
-            .unwrap_or_else(|| Saved::Failed("파일 작업이 멈췄습니다".to_owned()));
+        let saved = job.await.unwrap_or_else(|| {
+            Saved::Failed(tr!("파일 작업이 멈췄습니다", "The file worker stopped").to_owned())
+        });
         let file = match &saved {
             Saved::Written | Saved::Failed(_) => SettingsFile::Writable,
             Saved::Kept(problem) => SettingsFile::Kept(*problem),

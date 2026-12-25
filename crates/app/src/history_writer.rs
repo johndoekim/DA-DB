@@ -17,6 +17,7 @@ use dadb_config::{
     HistoryEntry, HistoryLog, HistorySettings, read_history, read_history_settings,
     write_history_settings,
 };
+use dadb_core::tr;
 
 use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
@@ -150,10 +151,12 @@ impl HistoryWriter {
             let mut state = lock(&state);
             write(&mut state, &config_dir, &earlier);
             if !read_history_settings(&config_dir).writable {
-                return Err(io::Error::other(
+                return Err(io::Error::other(tr!(
                     "기록 설정 파일을 이 앱에서 바꿀 수 없습니다(상위 버전 앱이 썼거나 읽지 \
-                     못했습니다)",
-                ));
+                         못했습니다)",
+                    "This app cannot change the history settings file (a newer version of the \
+                         app wrote it, or it could not be read)"
+                )));
             }
             write_history_settings(&config_dir, HistorySettings { enabled })?;
             state.enabled = Some(enabled);

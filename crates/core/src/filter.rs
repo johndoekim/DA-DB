@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use crate::result::{ColumnKind, ResultRows};
+use crate::tr;
 use crate::value::{
     UtcOffsetSource, Value, compare_decimal_text, compare_float, is_finite_decimal,
 };
@@ -53,18 +54,18 @@ impl FilterOp {
 
     /// 화면에 보일 이름.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Equal => "=",
             Self::NotEqual => "≠",
-            Self::Contains => "포함",
-            Self::NotContains => "포함 안 함",
+            Self::Contains => tr!("포함", "contains"),
+            Self::NotContains => tr!("포함 안 함", "does not contain"),
             Self::Less => "<",
             Self::LessOrEqual => "≤",
             Self::Greater => ">",
             Self::GreaterOrEqual => "≥",
             Self::IsNull => "NULL",
-            Self::IsNotNull => "NULL 아님",
+            Self::IsNotNull => tr!("NULL 아님", "is not NULL"),
         }
     }
 
@@ -87,10 +88,13 @@ impl FilterOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FilterError {
     /// 값이 필요한 조건인데 비어 있다.
-    #[error("필터할 값을 입력하세요")]
+    #[error("{}", tr!("필터할 값을 입력하세요", "Enter a value to filter by"))]
     Empty,
     /// 수 열을 크기로 견주는데 값이 수가 아니다.
-    #[error("숫자 열은 숫자로 비교하세요(예: 10, -2.5)")]
+    #[error("{}", tr!(
+        "숫자 열은 숫자로 비교하세요(예: 10, -2.5)",
+        "Compare a number column with a number (for example, 10 or -2.5)"
+    ))]
     NotNumber,
 }
 

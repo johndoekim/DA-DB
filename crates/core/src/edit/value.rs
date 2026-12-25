@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::result::ColumnKind;
 use crate::sql_check::SqlDialect;
+use crate::tr;
 use crate::value::{
     Date, MICROS_PER_DAY, Time, TimeTz, Timestamp, TimestampTz, UtcOffsetSource, Value,
     is_finite_decimal,
@@ -34,40 +35,64 @@ pub fn edit_text(value: &Value, zone: &dyn UtcOffsetSource) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EditValueError {
     /// 글자 열이 아닌데 비었다.
-    #[error("이 열에는 빈 값을 쓸 수 없습니다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓰세요")]
+    #[error("{}", tr!(
+        "이 열에는 빈 값을 쓸 수 없습니다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓰세요",
+        "This column cannot be empty. To set it to NULL, use `Set to NULL` in the menu"
+    ))]
     Empty,
     /// 참거짓 열.
-    #[error("참/거짓은 true나 false로 입력하세요")]
+    #[error("{}", tr!("참/거짓은 true나 false로 입력하세요", "Enter true or false"))]
     Bool,
     /// 정수 열(`i64`).
-    #[error("정수가 아니거나 범위를 넘습니다")]
+    #[error("{}", tr!("정수가 아니거나 범위를 넘습니다", "Not an integer, or out of range"))]
     Int,
     /// 실수 열.
-    #[error("실수가 아닙니다")]
+    #[error("{}", tr!("실수가 아닙니다", "Not a floating-point number"))]
     Float,
     /// 십진수 열.
-    #[error("십진수가 아닙니다")]
+    #[error("{}", tr!("십진수가 아닙니다", "Not a decimal number"))]
     Decimal,
     /// 바이트 열(`\x` 16진).
-    #[error("바이트는 \\x 뒤에 16진수를 두 자리씩 입력하세요")]
+    #[error("{}", tr!(
+        "바이트는 \\x 뒤에 16진수를 두 자리씩 입력하세요",
+        "Enter bytes as \\x followed by pairs of hexadecimal digits"
+    ))]
     Bytes,
     /// UUID 열.
-    #[error("UUID는 16진수 8-4-4-4-12 형식으로 입력하세요")]
+    #[error("{}", tr!(
+        "UUID는 16진수 8-4-4-4-12 형식으로 입력하세요",
+        "Enter a UUID as hexadecimal digits in the form 8-4-4-4-12"
+    ))]
     Uuid,
     /// 날짜 열.
-    #[error("날짜는 YYYY-MM-DD 형식으로 입력하세요(기원전은 끝에 BC)")]
+    #[error("{}", tr!(
+        "날짜는 YYYY-MM-DD 형식으로 입력하세요(기원전은 끝에 BC)",
+        "Enter a date as YYYY-MM-DD (add BC at the end for years before 1 AD)"
+    ))]
     Date,
     /// 시각 열.
-    #[error("시각은 HH:MM:SS 형식으로 입력하세요(소수 초는 6자리까지, SQL Server는 7자리까지)")]
+    #[error("{}", tr!(
+        "시각은 HH:MM:SS 형식으로 입력하세요(소수 초는 6자리까지, SQL Server는 7자리까지)",
+        "Enter a time as HH:MM:SS (up to 6 fractional digits, or 7 on SQL Server)"
+    ))]
     Time,
     /// 날짜와 시각 열.
-    #[error("날짜와 시각은 YYYY-MM-DD HH:MM:SS 형식으로 입력하세요")]
+    #[error("{}", tr!(
+        "날짜와 시각은 YYYY-MM-DD HH:MM:SS 형식으로 입력하세요",
+        "Enter a date and time as YYYY-MM-DD HH:MM:SS"
+    ))]
     Timestamp,
     /// 시간대 있는 날짜와 시각 열. 오프셋이 있어야 한다.
-    #[error("시간대가 있는 날짜와 시각은 끝에 오프셋을 붙이세요(YYYY-MM-DD HH:MM:SS+09)")]
+    #[error("{}", tr!(
+        "시간대가 있는 날짜와 시각은 끝에 오프셋을 붙이세요(YYYY-MM-DD HH:MM:SS+09)",
+        "Add the offset at the end of a date and time with time zone (YYYY-MM-DD HH:MM:SS+09)"
+    ))]
     TimestampTz,
     /// 시간대 있는 시각 열.
-    #[error("시간대가 있는 시각은 HH:MM:SS+09 형식으로 입력하세요")]
+    #[error("{}", tr!(
+        "시간대가 있는 시각은 HH:MM:SS+09 형식으로 입력하세요",
+        "Enter a time with time zone as HH:MM:SS+09"
+    ))]
     TimeTz,
 }
 

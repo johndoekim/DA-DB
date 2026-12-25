@@ -14,6 +14,7 @@ mod error;
 mod export;
 mod filter;
 mod ident;
+mod lang;
 mod result;
 mod sql_check;
 mod transaction;
@@ -62,6 +63,9 @@ pub use export::{
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
 pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
+#[cfg(any(test, feature = "test-support"))]
+pub use lang::with_language;
+pub use lang::{Language, Text, language, plural, set_language};
 pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,

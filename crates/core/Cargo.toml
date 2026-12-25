@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# 테스트가 자기 스레드의 언어만 바꾸는 `with_language`(#152). 다른 크레이트의 테스트가 dev-dependencies에서만 켠다.
+test-support = []
+
 [dependencies]
 async-trait.workspace = true
 thiserror.workspace = true

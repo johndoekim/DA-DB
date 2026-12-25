@@ -15,7 +15,7 @@
 use dadb_core::{
     ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
     Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails, RelationSizes, SqlDialect,
-    rename_module,
+    Text, rename_module, tr, tr_format,
 };
 
 use crate::catalog::{
@@ -347,12 +347,13 @@ async fn table(
             .map(|what| format!("{what} {}", ident(&row.column.name)))
     }));
     left_out.extend(indexes.left_out);
-    left_out.extend(
-        constraints
-            .hidden
-            .iter()
-            .map(|name| format!("볼 권한이 없는 제약 {}", ident(name))),
-    );
+    left_out.extend(constraints.hidden.iter().map(|name| {
+        tr_format!(
+            "볼 권한이 없는 제약 {}",
+            "constraint you do not have permission to view: {}",
+            ident(name)
+        )
+    }));
     Ok(Some(Table {
         name: relation.name.clone(),
         columns: columns.into_iter().map(|row| row.column).collect(),
@@ -371,29 +372,50 @@ async fn unusual_properties(
     id: &str,
 ) -> Result<Option<Vec<String>>, QueryError> {
     /// 어느 서버에나 있는 칸. 0이 아니면 알린다.
-    const ALWAYS: [(&str, &str); 5] = [
+    const ALWAYS: [(&str, Text); 5] = [
         (
             "CASE t.uses_ansi_nulls WHEN 0 THEN 1 ELSE 0 END",
-            "ANSI_NULLS를 끄고 만든 것",
+            Text::new("ANSI_NULLS를 끄고 만든 것", "created with ANSI_NULLS off"),
         ),
-        ("t.lock_escalation", "잠금 단위(LOCK_ESCALATION)"),
+        (
+            "t.lock_escalation",
+            Text::new(
+                "잠금 단위(LOCK_ESCALATION)",
+                "lock escalation (LOCK_ESCALATION)",
+            ),
+        ),
         (
             "t.large_value_types_out_of_row",
-            "행 밖에 두는 큰 값(large value types out of row)",
+            Text::new(
+                "행 밖에 두는 큰 값(large value types out of row)",
+                "large values stored out of row (large value types out of row)",
+            ),
         ),
-        ("t.text_in_row_limit", "행 안에 두는 텍스트(text in row)"),
+        (
+            "t.text_in_row_limit",
+            Text::new(
+                "행 안에 두는 텍스트(text in row)",
+                "text stored in row (text in row)",
+            ),
+        ),
         (
             "(SELECT COUNT(*) FROM sys.change_tracking_tables ct WHERE ct.object_id = t.object_id)",
-            "변경 추적",
+            Text::new("변경 추적", "change tracking"),
         ),
     ];
-    const PROPERTIES: [(&str, &str); 6] = [
-        ("temporal_type", "시스템 버전 관리"),
-        ("is_memory_optimized", "메모리 최적화"),
-        ("is_filetable", "파일 테이블"),
-        ("is_node", "그래프 노드"),
-        ("is_edge", "그래프 간선"),
-        ("ledger_type", "원장"),
+    const PROPERTIES: [(&str, Text); 6] = [
+        (
+            "temporal_type",
+            Text::new("시스템 버전 관리", "system versioning"),
+        ),
+        (
+            "is_memory_optimized",
+            Text::new("메모리 최적화", "memory optimization"),
+        ),
+        ("is_filetable", Text::new("파일 테이블", "file table")),
+        ("is_node", Text::new("그래프 노드", "graph node")),
+        ("is_edge", Text::new("그래프 간선", "graph edge")),
+        ("ledger_type", Text::new("원장", "ledger")),
     ];
     let names = PROPERTIES.map(|(name, _)| name).join(", ");
     let sql = format!(
@@ -420,7 +442,7 @@ async fn unusual_properties(
             .chain(&ALWAYS)
             .enumerate()
             .filter(|(index, _)| is_set(index + 1))
-            .map(|(_, (_, label))| (*label).to_owned())
+            .map(|(_, (_, label))| label.get().to_owned())
             .collect(),
     ))
 }
@@ -431,14 +453,85 @@ struct ColumnRow {
     primary: bool,
     comment: Option<Box<str>>,
     /// 글에 넣지 않는 성질.
-    left_out: Vec<Box<str>>,
+    left_out: Vec<&'static str>,
 }
 
 /// 열(`c`)의 정렬이 DB(`d`)와 다르다.
 const OTHER_COLLATION: &str =
     "c.collation_name COLLATE Latin1_General_BIN2 <> d.collation_name COLLATE Latin1_General_BIN2";
 
+/// 글에 넣지 않는 열의 성질: 그 성질이 있는 조건([`columns`]의 SQL)과 이름.
+fn left_out_traits() -> [(String, &'static str); 11] {
+    [
+        ("x.encrypted <> 0", tr!("암호화된 열", "encrypted column")),
+        (
+            "x.generated <> 0",
+            tr!("서버가 채우는 열", "column filled in by the server"),
+        ),
+        (
+            "c.is_filestream = 1",
+            tr!("FILESTREAM 열", "FILESTREAM column"),
+        ),
+        ("c.is_column_set = 1", tr!("열 집합", "column set")),
+        (
+            "c.rule_object_id <> 0 OR (c.default_object_id <> 0 AND df.object_id IS NULL)",
+            tr!(
+                "따로 만들어 붙인 기본값이나 규칙",
+                "default or rule created separately and bound"
+            ),
+        ),
+        (
+            "c.system_type_id IN (165, 167, 173, 175) AND c.is_ansi_padded = 0",
+            tr!(
+                "ANSI_PADDING을 끄고 만든 열",
+                "column created with ANSI_PADDING off"
+            ),
+        ),
+        (
+            &format!("{OTHER_COLLATION} AND t.is_user_defined = 1"),
+            tr!(
+                "DB와 정렬이 다른 열",
+                "column whose collation differs from the database"
+            ),
+        ),
+        (
+            "t.name IS NULL",
+            tr!(
+                "볼 권한이 없는 타입의 열",
+                "column of a type you cannot view"
+            ),
+        ),
+        (
+            "c.xml_collection_id <> 0 AND xc.name IS NULL",
+            tr!(
+                "볼 권한이 없는 XML 스키마의 열",
+                "column with an XML schema you cannot view"
+            ),
+        ),
+        (
+            "c.is_computed = 1 AND cc.definition IS NULL",
+            tr!(
+                "볼 권한이 없는 계산 식",
+                "computed expression you cannot view"
+            ),
+        ),
+        (
+            "df.object_id IS NOT NULL AND df.definition IS NULL",
+            tr!("볼 권한이 없는 기본값", "default you cannot view"),
+        ),
+    ]
+    .map(|(condition, name)| (condition.to_owned(), name))
+}
+
 async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnRow>, QueryError> {
+    let traits = left_out_traits();
+    // 맞는 성질의 번호를 `;`로 이어 받는다.
+    let marks = traits
+        .iter()
+        .enumerate()
+        .map(|(at, (condition, _))| format!("CASE WHEN {condition} THEN '{at};' END"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let sql = format!(
         "SELECT x.masked, c.name, {}, xs.name, xc.name, c.is_xml_document, c.is_nullable, \
                 CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic \
@@ -451,25 +544,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
                 CONVERT(nvarchar(40), i.seed_value), CONVERT(nvarchar(40), i.increment_value), \
                 i.is_not_for_replication, cc.definition, cc.is_persisted, \
                 CASE df.is_system_named WHEN 0 THEN df.name END, df.definition, {COMMENT}, \
-                CONCAT(CASE WHEN x.encrypted <> 0 THEN N'암호화된 열;' END, \
-                       CASE WHEN x.generated <> 0 THEN N'서버가 채우는 열;' END, \
-                       CASE WHEN c.is_filestream = 1 THEN N'FILESTREAM 열;' END, \
-                       CASE WHEN c.is_column_set = 1 THEN N'열 집합;' END, \
-                       CASE WHEN c.rule_object_id <> 0 \
-                              OR (c.default_object_id <> 0 AND df.object_id IS NULL) \
-                            THEN N'따로 만들어 붙인 기본값이나 규칙;' END, \
-                       CASE WHEN c.system_type_id IN (165, 167, 173, 175) \
-                             AND c.is_ansi_padded = 0 \
-                            THEN N'ANSI_PADDING을 끄고 만든 열;' END, \
-                       CASE WHEN {OTHER_COLLATION} AND t.is_user_defined = 1 \
-                            THEN N'DB와 정렬이 다른 열;' END, \
-                       CASE WHEN t.name IS NULL THEN N'볼 권한이 없는 타입의 열;' END, \
-                       CASE WHEN c.xml_collection_id <> 0 AND xc.name IS NULL \
-                            THEN N'볼 권한이 없는 XML 스키마의 열;' END, \
-                       CASE WHEN c.is_computed = 1 AND cc.definition IS NULL \
-                            THEN N'볼 권한이 없는 계산 식;' END, \
-                       CASE WHEN df.object_id IS NOT NULL AND df.definition IS NULL \
-                            THEN N'볼 권한이 없는 기본값;' END) \
+                CONCAT({marks}, '') \
          FROM sys.columns c {} {} \
          LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id \
          LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
@@ -487,7 +562,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
         comment_join("c.object_id", "c.column_id"),
     );
     let rows = text_rows(conn, &sql).await?;
-    let mut columns: Vec<ColumnRow> = rows.iter().map(column_row).collect();
+    let mut columns: Vec<ColumnRow> = rows.iter().map(|row| column_row(row, &traits)).collect();
     // 가림 함수의 표는 2016부터 있다. 가린 열이 있을 때만 읽는다.
     if rows.iter().any(|row| flag(row, 0)) {
         let sql =
@@ -505,7 +580,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
 }
 
 /// [`columns`]의 줄 하나.
-fn column_row(row: &TextRow) -> ColumnRow {
+fn column_row(row: &TextRow, traits: &[(String, &'static str)]) -> ColumnRow {
     let mut cells = Cells { row, next: 1 };
     let name = cells.required();
     let mut type_text = cells.type_text();
@@ -553,7 +628,7 @@ fn column_row(row: &TextRow) -> ColumnRow {
         left_out: cells
             .required()
             .split_terminator(';')
-            .map(Into::into)
+            .filter_map(|at| Some(traits.get(at.parse::<usize>().ok()?)?.1))
             .collect(),
     }
 }
@@ -633,8 +708,8 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
         "SELECT i.name, c.name, ic.is_descending_key, ic.is_included_column, \
                 i.type, i.type_desc, i.is_primary_key, i.is_unique_constraint, i.is_unique, \
                 COALESCE(k.is_system_named, 0), i.is_disabled, i.filter_definition, i.has_filter, \
-                CASE WHEN ds.type = 'PS' THEN N'파티션 구성표' \
-                     WHEN ds.type = 'FG' AND ds.is_default = 0 THEN N'파일 그룹' END, ds.name, \
+                CASE WHEN ds.type = 'PS' THEN 'PS' \
+                     WHEN ds.type = 'FG' AND ds.is_default = 0 THEN 'FG' END, ds.name, \
                 x.ordered, i.is_padded, i.fill_factor, i.ignore_dup_key, i.allow_row_locks, \
                 i.allow_page_locks, x.sequential, st.no_recompute, \
                 (SELECT MAX(p.data_compression_desc) FROM sys.partitions p \
@@ -682,7 +757,11 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
             found.unwritten.push((index.name.clone(), place));
         }
         if ordered {
-            let order = format!("열 저장 인덱스의 차례(ORDER) {}", ident(&index.name));
+            let order = tr_format!(
+                "열 저장 인덱스의 차례(ORDER) {}",
+                "columnstore index order (ORDER) of {}",
+                ident(&index.name)
+            );
             found.left_out.push(order.clone());
             found.unwritten.push((index.name.clone(), order));
         }
@@ -690,16 +769,20 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
             // 힙. 이름이 없다.
             "0" => found.heap_options = index.options,
             "1" | "2" | "5" | "6" if filtered && index.filter.is_none() => {
-                found
-                    .left_out
-                    .push(format!("볼 권한이 없는 인덱스 {}", ident(&index.name)));
+                found.left_out.push(tr_format!(
+                    "볼 권한이 없는 인덱스 {}",
+                    "index you do not have permission to view: {}",
+                    ident(&index.name)
+                ));
                 found.gaps.push((index.name, DdlGap::NoPrivilege));
             }
             "1" | "2" | "5" | "6" => found.listed.push(index),
             _ => {
-                found
-                    .left_out
-                    .push(format!("{type_desc} 인덱스 {}", ident(&index.name)));
+                found.left_out.push(tr_format!(
+                    "{type_desc} 인덱스 {}",
+                    "{type_desc} index {}",
+                    ident(&index.name)
+                ));
                 found.gaps.push((index.name, DdlGap::Unsupported));
             }
         }
@@ -773,7 +856,14 @@ fn index_row(members: &[TextRow]) -> IndexRow {
         filtered,
         kind,
         type_desc,
-        place: place.map(|kind| format!("{kind} {}", ident(&place_name))),
+        place: place.map(|kind| {
+            let place = ident(&place_name);
+            if &*kind == "PS" {
+                tr_format!("파티션 구성표 {place}", "partition scheme {place}")
+            } else {
+                tr_format!("파일 그룹 {place}", "filegroup {place}")
+            }
+        }),
         ordered,
     }
 }
@@ -930,9 +1020,12 @@ async fn triggers(
             }
             Err(gap) => {
                 let why = match gap {
-                    DdlGap::Encrypted => "암호화된 트리거",
-                    DdlGap::NoPrivilege => "볼 권한이 없는 트리거",
-                    DdlGap::Unsupported | DdlGap::PartOfTable => "CLR 트리거",
+                    DdlGap::Encrypted => tr!("암호화된 트리거", "encrypted trigger"),
+                    DdlGap::NoPrivilege => tr!(
+                        "볼 권한이 없는 트리거",
+                        "trigger you do not have permission to view"
+                    ),
+                    DdlGap::Unsupported | DdlGap::PartOfTable => tr!("CLR 트리거", "CLR trigger"),
                 };
                 let note = left_out_note(&[format!("{why} {}", ident(&name))]);
                 statements.push(note.trim_end().to_owned());
@@ -1014,9 +1107,13 @@ async fn sequence_ddl(
     Ok(rows.first().map_or(Found::Missing, |row| {
         let mut cells = Cells::new(row);
         let type_text = cells.type_text();
-        let hidden = cells
-            .flag()
-            .then(|| "볼 권한이 없는 타입(바탕 타입으로 적음)".to_owned());
+        let hidden = cells.flag().then(|| {
+            tr!(
+                "볼 권한이 없는 타입(바탕 타입으로 적음)",
+                "type you do not have permission to view (written as its base type)"
+            )
+            .to_owned()
+        });
         let sequence = Sequence {
             type_text,
             start: cells.required(),

@@ -14,7 +14,7 @@ use dadb_core::{
     DescribedStatement, Execution, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability,
     ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo,
     RelationKind, RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming,
-    Value, quote_identifier, sort_objects, source_relation,
+    Value, quote_identifier, sort_objects, source_relation, tr,
 };
 
 use crate::connection::SqlServerConnection;
@@ -69,7 +69,10 @@ pub(crate) async fn text_rows(
     sql: &str,
 ) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
-        return Err(unexpected("카탈로그 조회 결과에 열이 없습니다"));
+        return Err(unexpected(tr!(
+            "카탈로그 조회 결과에 열이 없습니다",
+            "The catalog query result has no columns"
+        )));
     };
     let mut rows = Vec::new();
     while let Some(chunk) = stream.next_chunk(ROWS).await? {
@@ -188,7 +191,11 @@ pub(crate) fn type_joins(c: &str) -> String {
 /// 타입은 바탕 타입이고, 바탕이 없으면(테이블 타입, CLR 타입) 볼 수 없다고 적는다.
 pub(crate) fn type_text(row: &TextRow, first: usize) -> String {
     let Some(name) = cell(row, first) else {
-        return "(볼 권한이 없는 타입)".to_owned();
+        return tr!(
+            "(볼 권한이 없는 타입)",
+            "(type you do not have permission to view)"
+        )
+        .to_owned();
     };
     if flag(row, first + 1) {
         let schema = cell(row, first + 2).unwrap_or_default();
