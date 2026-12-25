@@ -23,6 +23,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::dialog_style::open_dialog;
 use crate::export::{CsvEncoding, ExportFormat, ExportSpec, separator_label};
 use crate::single_line::single_line_input;
 
@@ -425,11 +426,17 @@ impl Render for ExportForm {
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,
         };
-        let form = form.child(Label::new(self.help()).id("export-help").text_color(muted));
+        let form = form.child(
+            Label::new(self.help())
+                .id("export-help")
+                .text_xs()
+                .text_color(muted),
+        );
         match &self.scope {
             Some(scope) => form.child(select_row("범위", "export-scope", scope)).child(
                 Label::new(self.chosen.scope.help())
                     .id("export-scope-help")
+                    .text_xs()
                     .text_color(muted),
             ),
             None => form,
@@ -449,7 +456,7 @@ pub fn open_export_dialog(
     on_choose: OnChoose,
 ) {
     let content = form.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    open_dialog(window, cx, move |dialog, _, cx| {
         let form = content.clone();
         let can_save = form.read(cx).can_save(cx);
         let on_choose = Rc::clone(&on_choose);

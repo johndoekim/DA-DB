@@ -2,8 +2,12 @@
 //!
 //! 테마는 GPUI Kit 기본 테마 두 벌만 쓴다. 여기서는 어느 쪽을 쓸지와 테마 값 가운데 어느 색을 쓸지만 정한다.
 
+use std::sync::Arc;
+
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, WindowAppearance};
+use gpui_kit::{App, HighlightStyle, Hsla, WindowAppearance};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// 보통 크기 글자의 최소 대비(WCAG 2 AA).
 pub const MIN_TEXT_CONTRAST: f32 = 4.5;
@@ -149,6 +153,54 @@ pub fn fix_text_colors(cx: &mut App) {
         theme.muted_foreground = muted;
         theme.table_head_foreground = head;
     });
+    fix_comment_color(cx);
+}
+
+/// 에디터의 바탕: 보통 줄과 커서가 있는 줄.
+fn editor_fills(theme: &Theme) -> [Hsla; 2] {
+    let style = &theme.highlight_theme.style;
+    let page = theme
+        .background
+        .blend(style.editor_background.unwrap_or(theme.background));
+    [
+        page,
+        style
+            .editor_active_line
+            .map_or(page, |line| page.blend(line)),
+    ]
+}
+
+/// SQL 주석의 색. 테마가 정하지 않았으면 없다.
+fn comment_color(theme: &Theme) -> Option<Hsla> {
+    let comment = theme.highlight_theme.style.syntax.comment?;
+    HighlightStyle::from(comment).color
+}
+
+/// SQL 주석을 읽히는 색으로 바꾼다(#147). GPUI Kit의 밝은 테마는 3.5다.
+fn fix_comment_color(cx: &mut App) {
+    let theme = Theme::global(cx);
+    let Some(color) = comment_color(theme) else {
+        return;
+    };
+    let shade = readable_shade(color, &editor_fills(theme), theme.foreground);
+    if shade == color {
+        return;
+    }
+    let mut highlight = (*theme.highlight_theme).clone();
+    let syntax = &mut highlight.style.syntax;
+    syntax.comment = syntax.comment.map(|style| recolored(style, shade));
+    syntax.comment_doc = syntax.comment_doc.map(|style| recolored(style, shade));
+    Theme::update(cx, |theme| theme.highlight_theme = Arc::new(highlight));
+}
+
+/// 색만 바꾼 글 모양. GPUI Kit이 색 칸을 열어 두지 않아 테마 파일의 형식을 거친다. 바꾸지 못하면 그대로다.
+fn recolored<S: Copy + Serialize + DeserializeOwned>(style: S, color: Hsla) -> S {
+    let recolor = || {
+        let mut value = serde_json::to_value(style).ok()?;
+        *value.get_mut("color")? = serde_json::to_value(color).ok()?;
+        serde_json::from_value(value).ok()
+    };
+    recolor().unwrap_or(style)
 }
 
 #[cfg(test)]
@@ -157,9 +209,9 @@ mod tests {
     use gpui_kit::{Hsla, TestAppContext, WindowAppearance, black, hsla, rgb, white};
 
     use super::{
-        MIN_TEXT_CONTRAST, contrast_ratio, danger_button_fills, danger_text, fix_danger_button,
-        fix_text_colors, parse_probe_theme, readable_shade, readable_text, table_head_fill,
-        text_fills, theme_mode,
+        MIN_TEXT_CONTRAST, comment_color, contrast_ratio, danger_button_fills, danger_text,
+        editor_fills, fix_danger_button, fix_text_colors, parse_probe_theme, readable_shade,
+        readable_text, table_head_fill, text_fills, theme_mode,
     };
 
     fn hex(value: u32) -> Hsla {
@@ -258,6 +310,23 @@ mod tests {
                 let again = cx.theme();
                 assert_eq!(again.danger, colors[0].1, "{mode:?}");
                 assert_eq!(again.table_head_foreground, head, "{mode:?}");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sql_comment_is_readable_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                fix_text_colors(cx);
+                let theme = Theme::global(cx);
+                let color = comment_color(theme).unwrap();
+                for fill in editor_fills(theme) {
+                    let ratio = contrast_ratio(fill, color);
+                    assert!(ratio >= MIN_TEXT_CONTRAST, "{mode:?}: {ratio}");
+                }
             });
         }
     }

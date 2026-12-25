@@ -23,11 +23,12 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, InteractiveElement as _, IntoElement, KeyBinding,
+    App, AppContext as _, ClickEvent, ElementId, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 use crate::connection_dialog::OnConfirm;
+use crate::dialog_style::{dialog_body, open_dialog};
 use crate::query_state::with_commas;
 use crate::run_guard::{Losing, LosingWork, RiskLine};
 use crate::theme::danger_text;
@@ -163,6 +164,15 @@ pub fn rollback_text(transaction: TransactionStatus) -> &'static str {
     }
 }
 
+/// 확인 창에 보이는 문장의 앞부분. 에디터의 글처럼 고정폭 글꼴로 쓴다.
+fn sql_preview(text: SharedString, id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    Label::new(text)
+        .id(id)
+        .font_family(theme.mono_font_family.clone())
+        .text_color(theme.muted_foreground)
+}
+
 /// 위험한 SQL 확인 창을 연다. [실행]을 누르면 창을 닫고 `on_run`을 부른다.
 ///
 /// `connection`은 실행할 연결의 이름이다. 운영 연결이면 이름 앞에 운영 표시를 붙인다.
@@ -186,10 +196,9 @@ pub fn open_risk_confirm(
         .collect();
     let production = tag == ConnectionTag::Production;
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
-        let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let danger = cx.theme().danger;
         let on_run = Rc::clone(&on_run);
         let rows = lines.iter().enumerate().map(|(index, (text, preview))| {
             v_flex()
@@ -199,23 +208,22 @@ pub fn open_risk_confirm(
                         .id(("risk-line", index))
                         .text_color(danger),
                 )
-                .child(
-                    Label::new(preview.clone())
-                        .id(("risk-preview", index))
-                        .text_color(muted),
-                )
+                .child(sql_preview(preview.clone(), ("risk-preview", index), cx))
         });
         dialog
             .title("위험한 SQL 확인")
             .w(px(520.))
             .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .when(production, |row| row.child(production_tag("risk-tag", cx)))
-                    .child(Label::new(connection.clone()).id("risk-connection")),
+                dialog_body()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(production, |row| row.child(production_tag("risk-tag", cx)))
+                            .child(Label::new(connection.clone()).id("risk-connection")),
+                    )
+                    .children(rows),
             )
-            .child(v_flex().gap_2().children(rows))
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
@@ -253,24 +261,30 @@ pub fn open_losing_work_confirm(
     let (title, keep) = losing_title(work.losing());
     let confirm = action.label(work.losing());
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
             .title(title)
             .w(px(480.))
-            .when_some(preview.clone(), |dialog, preview| {
-                dialog
-                    .child(Label::new(RUNNING_TEXT))
-                    .child(Label::new(preview).id("running-preview").text_color(muted))
-            })
-            .when_some(rollback, |dialog, text| {
-                dialog.child(Label::new(text).id("losing-transaction").text_color(danger))
-            })
-            .when_some(edits.clone(), |dialog, text| {
-                dialog.child(Label::new(text).id("losing-edits").text_color(danger))
-            })
+            .child(
+                dialog_body()
+                    .when_some(preview.clone(), |body, preview| {
+                        body.child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new(RUNNING_TEXT))
+                                .child(sql_preview(preview, "running-preview", cx)),
+                        )
+                    })
+                    .when_some(rollback, |body, text| {
+                        body.child(Label::new(text).id("losing-transaction").text_color(danger))
+                    })
+                    .when_some(edits.clone(), |body, text| {
+                        body.child(Label::new(text).id("losing-edits").text_color(danger))
+                    }),
+            )
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
@@ -344,20 +358,20 @@ pub fn open_losing_works_confirm(
     let (title, keep) = losing_title(losing);
     let confirm = action.label(losing);
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         let rows = sections.iter().enumerate().map(|(index, section)| {
             v_flex()
                 .gap_1()
                 .child(Label::new(section.name.clone()).id(("losing-connection", index)))
                 .when_some(section.preview.clone(), |column, preview| {
-                    column.child(Label::new(RUNNING_TEXT)).child(
-                        Label::new(preview)
-                            .id(("running-preview", index))
-                            .text_color(muted),
-                    )
+                    column.child(Label::new(RUNNING_TEXT)).child(sql_preview(
+                        preview,
+                        ("running-preview", index),
+                        cx,
+                    ))
                 })
                 .when_some(section.rollback, |column, text| {
                     column.child(
@@ -410,7 +424,7 @@ pub fn open_unsaved_confirm(
 ) {
     let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았다"));
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let (on_save, on_discard) = (Rc::clone(&on_save), Rc::clone(&on_discard));
         dialog
@@ -463,7 +477,7 @@ pub fn open_overwrite_confirm(
 ) {
     let text = SharedString::from(format!("\"{name}\"에 덮어쓰면 그 변경이 사라진다"));
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let choice = |run: &OnConfirm| {
@@ -476,11 +490,14 @@ pub fn open_overwrite_confirm(
         dialog
             .title("다른 프로그램이 파일을 바꿨다")
             .w(px(480.))
-            .child(Label::new(text.clone()).id("overwrite-text"))
             .child(
-                Label::new("다시 읽으면 이 탭에서 고친 내용을 버린다")
-                    .id("overwrite-reload-text")
-                    .text_color(muted),
+                dialog_body()
+                    .child(Label::new(text.clone()).id("overwrite-text"))
+                    .child(
+                        Label::new("다시 읽으면 이 탭에서 고친 내용을 버린다")
+                            .id("overwrite-reload-text")
+                            .text_color(muted),
+                    ),
             )
             .footer(confirm_footer(
                 DialogFooter::new()
@@ -567,7 +584,7 @@ pub fn open_save_confirm(
     });
     editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_save = Rc::clone(&on_save);
@@ -575,42 +592,46 @@ pub fn open_save_confirm(
             .title("변경 저장")
             .w(px(640.))
             .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .when(production, |row| row.child(production_tag("save-tag", cx)))
-                    .child(Label::new(heading.clone()).id("save-heading")),
+                dialog_body()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(production, |row| row.child(production_tag("save-tag", cx)))
+                            .child(Label::new(heading.clone()).id("save-heading")),
+                    )
+                    .child(
+                        div().h(px(240.)).child(
+                            Editor::new(&editor)
+                                .readonly(true)
+                                .h_full()
+                                .aria_label(SAVE_SQL_LABEL),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .text_color(muted)
+                            .child(Label::new(transaction.clone()).id("save-transaction"))
+                            .when(compares, |notes| {
+                                notes.child(
+                                    Label::new(
+                                        "받은 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 묻는다",
+                                    )
+                                    .id("save-compares"),
+                                )
+                            })
+                            .when_some(unseen.clone(), |notes, text| {
+                                notes.child(Label::new(text).id("save-unseen"))
+                            })
+                            .when(closes_open, |notes| {
+                                notes.child(
+                                    Label::new("더 받을 행이 남은 결과를 먼저 닫는다")
+                                        .id("save-closes-open"),
+                                )
+                            }),
+                    ),
             )
-            .child(
-                div().h(px(240.)).child(
-                    Editor::new(&editor)
-                        .readonly(true)
-                        .h_full()
-                        .aria_label(SAVE_SQL_LABEL),
-                ),
-            )
-            .child(
-                Label::new(transaction.clone())
-                    .id("save-transaction")
-                    .text_color(muted),
-            )
-            .when(compares, |dialog| {
-                dialog.child(
-                    Label::new("받은 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 묻는다")
-                        .id("save-compares")
-                        .text_color(muted),
-                )
-            })
-            .when_some(unseen.clone(), |dialog, text| {
-                dialog.child(Label::new(text).id("save-unseen").text_color(muted))
-            })
-            .when(closes_open, |dialog| {
-                dialog.child(
-                    Label::new("더 받을 행이 남은 결과를 먼저 닫는다")
-                        .id("save-closes-open")
-                        .text_color(muted),
-                )
-            })
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(

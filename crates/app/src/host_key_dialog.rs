@@ -8,11 +8,12 @@ use dadb_core::HostKey;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window, px};
 
 use crate::confirm_dialog::{FocusOnDialog, confirm_footer};
 use crate::connection_dialog::OnConfirm;
+use crate::dialog_style::{dialog_body, open_dialog};
 
 const HELP: &str =
     "관리자에게 받은 지문과 같은지 확인한다. 다르면 다른 서버가 가로채고 있을 수 있다";
@@ -30,7 +31,7 @@ pub fn open_host_key_confirm(
     ));
     let fingerprint = SharedString::from(format!("{}  {}", key.key_type, key.fingerprint));
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_trust = Rc::clone(&on_trust);
@@ -38,8 +39,7 @@ pub fn open_host_key_confirm(
             .title("처음 보는 SSH 서버")
             .w(px(520.))
             .child(
-                v_flex()
-                    .gap_2()
+                dialog_body()
                     .child(Label::new(server.clone()).id("host-key-server"))
                     .child(Label::new(fingerprint.clone()).id("host-key-fingerprint"))
                     .child(Label::new(HELP).text_color(muted)),

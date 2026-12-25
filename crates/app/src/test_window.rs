@@ -2,8 +2,8 @@
 
 use gpui_kit::base::Root;
 use gpui_kit::{
-    AnyWindowHandle, App, Context, ElementId, Entity, Pixels, Render, Size, TestAppContext, Window,
-    px, size,
+    AnyWindowHandle, App, Context, ElementId, Entity, Global, Pixels, Render, Size, TestAppContext,
+    VisualTestContext, Window, px, size,
 };
 
 /// 앱 창의 처음 크기. 크기를 정하지 않는 테스트가 쓴다.
@@ -25,6 +25,24 @@ pub fn open_window<V: Render>(
         },
     );
     (handle.into(), content.expect("창을 열면 만든다"))
+}
+
+/// 스크린 리더가 붙은 것처럼 접근성 트리를 만들게 한다. 이때부터 같은 자리에 id가 같은 요소가 둘이면 패닉한다. 릴리스
+/// 빌드에서는 그런 요소가 스크린 리더에 보이지 않는다(#147).
+pub fn attach_screen_reader(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    if !cx.has_global::<NoScreenReader>() {
+        VisualTestContext::from_window(handle, cx).simulate_accessibility_activation();
+    }
+}
+
+struct NoScreenReader;
+
+impl Global for NoScreenReader {}
+
+/// 이 테스트에서 여는 창에는 스크린 리더를 붙이지 않는다. 스크린 리더가 붙으면 GPUI는 지난 프레임을 다시 쓰지 않으므로,
+/// 다시 쓰기를 보는 테스트는 창을 열기 전에 부른다.
+pub fn without_screen_reader(cx: &mut TestAppContext) {
+    cx.set_global(NoScreenReader);
 }
 
 /// 결과 표에서 보이는 `row`행 `col`열 셀의 id. GPUI Kit이 행과 열을 32비트씩 묶어 붙인다. 앞에 고정한 열의 셀은 셈이

@@ -10,7 +10,7 @@ use dadb_config::{SavedTab, TabId};
 use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
 use crate::live::LiveKey;
-use crate::result_panel::ResultPanel;
+use crate::result_panel::{ResultPanel, Tone};
 use crate::sql_editor::SqlEditor;
 use crate::sql_file::{FileFormat, FileStamp};
 
@@ -68,6 +68,30 @@ pub enum TabBody {
     },
 }
 
+/// 에디터 위 줄에 보이는 파일의 알림.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileNote {
+    pub text: String,
+    /// 열거나 저장하지 못했거나 파일이 바뀌어 사용자가 정해야 하면 문제다. 인코딩과 줄바꿈 안내는 보통이다(#147).
+    pub tone: Tone,
+}
+
+impl FileNote {
+    pub fn plain(text: String) -> Self {
+        Self {
+            text,
+            tone: Tone::Plain,
+        }
+    }
+
+    pub fn problem(text: String) -> Self {
+        Self {
+            text,
+            tone: Tone::Problem,
+        }
+    }
+}
+
 /// 탭 하나.
 pub struct SqlTab {
     pub key: TabKey,
@@ -81,8 +105,8 @@ pub struct SqlTab {
     pub edits: u64,
     /// 글을 통째로 바꾼 횟수(열기). 파일을 쓰는 사이에 바뀌었으면 쓴 결과를 탭에 얹지 않는다.
     pub replaced: u64,
-    /// 마지막 열기·저장 실패나 되살릴 때의 알림. 다음에 열기·저장이 성공하면 지운다.
-    pub file_error: Option<String>,
+    /// 마지막 열기·저장의 알림. 다음에 열기·저장이 성공하면 지운다.
+    pub file_note: Option<FileNote>,
     /// 내용 파일에 아직 쓰지 않은 글이 있다.
     pub dirty: bool,
     /// 처음 고를 때 연결된 파일을 다시 읽는 중이면 그 보존한 글. 끝나면(또는 한도가 지나면) 비운다.

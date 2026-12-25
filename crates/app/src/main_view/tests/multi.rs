@@ -27,7 +27,7 @@ use crate::result_budget::{BUDGET_HELD_TEXT, ResultBudget};
 use crate::session::RunId;
 
 /// `로컬 PG`(목록 0)에 연결한 첫 탭과, `원격 PG`(목록 1)에 연결한 둘째 탭. 둘째 탭이 골라져 있다.
-fn two_connections(
+pub(super) fn two_connections(
     cx: &mut TestAppContext,
 ) -> (
     AnyWindowHandle,

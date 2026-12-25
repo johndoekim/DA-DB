@@ -96,6 +96,8 @@ const MENU_REFRESH: &str = "새로고침";
 const MENU_INFO: &str = "정보 보기";
 const MENU_DDL: &str = "DDL 보기";
 const MENU_CONNECT: &str = "연결";
+/// 고른 탭이 이미 쓰는 연결에서 `연결` 자리에 두는 이름. 누르면 다시 연결한다.
+const MENU_RECONNECT: &str = "다시 연결";
 const MENU_EDIT: &str = "편집";
 const MENU_DUPLICATE: &str = "복제";
 const MENU_DELETE: &str = "삭제";
@@ -923,6 +925,77 @@ impl ConnectionPanel {
         self.live(key).map(|_| key)
     }
 
+    /// `id`의 연결 단추와 메뉴 항목의 이름. 고른 탭이 그 연결을 쓰고 있으면 누를 때 다시 연결한다.
+    fn connect_label(&self, id: ConnectionId) -> &'static str {
+        if self.activates(id) {
+            MENU_CONNECT
+        } else {
+            MENU_RECONNECT
+        }
+    }
+
+    /// 목록 아래의 단추 줄. 고른 항목에 한다.
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let store = self.store.read(cx);
+        let ready = *store.state() == StoreState::Ready;
+        // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
+        let selected = self
+            .selected_connection(cx)
+            .and_then(|id| store.profile(id));
+        let folder = self
+            .selected_folder(cx)
+            .and_then(|id| store.list().folder(id));
+        // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
+        let can_act = ready && (selected.is_some() || folder.is_some());
+        let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
+        let connect_label = selected.map_or(MENU_CONNECT, |profile| self.connect_label(profile.id));
+        let can_disconnect = self.selected_live(cx).is_some();
+        // 패널이 좁아 넘치면 다음 줄로 내린다.
+        h_flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Button::new("conn-connect")
+                    .small()
+                    .label(connect_label)
+                    .disabled(!can_connect)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.emit_for_selected(PanelEvent::Connect, cx);
+                    })),
+            )
+            .child(
+                Button::new("conn-disconnect")
+                    .small()
+                    .label("끊기")
+                    .disabled(!can_disconnect)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(key) = this.selected_live(cx) {
+                            cx.emit(PanelEvent::Disconnect(key));
+                        }
+                    })),
+            )
+            .child(
+                Button::new("conn-edit")
+                    .small()
+                    .label("편집")
+                    .disabled(!can_act)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_selected(window, cx);
+                    })),
+            )
+            // 되돌릴 수 없는 일이라 오른쪽 끝에 떨어뜨린다.
+            .child(
+                Button::new("conn-delete")
+                    .small()
+                    .ml_auto()
+                    .label("삭제")
+                    .disabled(!can_act)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.delete_selected(window, cx);
+                    })),
+            )
+    }
+
     /// `id`가 연결됐거나 연결 중인 항목인지.
     fn is_open(&self, id: ConnectionId) -> bool {
         self.live(LiveKey::Saved(id)).is_some_and(|live| {
@@ -1733,11 +1806,9 @@ impl ConnectionPanel {
         let id = profile.id;
         let key = LiveKey::Saved(id);
         let live = self.live(key);
-        let name = match live.map(|live| &live.status) {
-            Some(ConnectionStatus::Connected { .. }) => format!("● {}", profile.name),
-            Some(ConnectionStatus::Connecting { .. }) => format!("{} 연결 중…", profile.name),
-            _ => profile.name.clone(),
-        };
+        let status = live.map(|live| &live.status);
+        let connected = matches!(status, Some(ConnectionStatus::Connected { .. }));
+        let name = row_name(&profile.name, status);
         let tabs = live.map_or(0, |live| live.tabs);
         let marks = row_marks(live.map(|live| &live.status));
         let matched = self.driver_match(profile);
@@ -1781,6 +1852,9 @@ impl ConnectionPanel {
                                 .bg(danger)
                                 .text_color(on_danger),
                         )
+                    })
+                    .when(connected, |row| {
+                        row.child(connected_dot(&profile.name, ("conn-dot", index), cx))
                     })
                     .child(Label::new(name).id(("conn-name", index)).text_ellipsis())
                     .when(tabs > 0, |row| {
@@ -1931,13 +2005,11 @@ impl ConnectionPanel {
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let key = LiveKey::Probe(index);
-        let marks = row_marks(self.live(key).map(|live| &live.status));
+        let status = self.live(key).map(|live| &live.status);
+        let marks = row_marks(status);
+        let connected = matches!(status, Some(ConnectionStatus::Connected { .. }));
         let base = probe_name(index);
-        let name = match self.live(key).map(|live| &live.status) {
-            Some(ConnectionStatus::Connected { .. }) => format!("● {base}"),
-            Some(ConnectionStatus::Connecting { .. }) => format!("{base} 연결 중…"),
-            _ => base,
-        };
+        let name = row_name(&base, status);
         let slot = self.lives.iter().position(|live| live.key == key);
         let toggle = slot.filter(|_| self.model(key).is_some()).map(|slot| {
             self.render_toggle(
@@ -1959,6 +2031,13 @@ impl ConnectionPanel {
                     .gap_1()
                     .min_w_0()
                     .children(toggle)
+                    .when(connected, |row| {
+                        row.child(connected_dot(
+                            &base,
+                            slot_element("conn-probe-dot", index),
+                            cx,
+                        ))
+                    })
                     .child(
                         Label::new(name)
                             .id(slot_element("conn-probe-name", index))
@@ -2225,11 +2304,12 @@ fn connection_menu(
         live,
         tree,
     } = row;
-    if let Some(entity) = panel.upgrade() {
+    let connect = panel.upgrade().map_or(MENU_CONNECT, |entity| {
         entity.update(cx, |panel, cx| {
             panel.mark_selected(RowKey::Connection(id), cx);
-        });
-    }
+            panel.connect_label(id)
+        })
+    });
     let emit = |event: PanelEvent| {
         let panel = panel.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -2239,7 +2319,7 @@ fn connection_menu(
     };
     let mut menu = menu
         .item(
-            PopupMenuItem::new(MENU_CONNECT)
+            PopupMenuItem::new(connect)
                 .disabled(!known)
                 .on_click(emit(PanelEvent::Connect(id))),
         )
@@ -2399,6 +2479,28 @@ fn list_message(store: &Entity<ConnectionStore>, cx: &App) -> Option<AnyElement>
     })
 }
 
+/// 연결 행의 이름. 연결 중이면 그렇다고 붙인다. 연결된 것은 [`connected_dot`]이 알린다.
+fn row_name(name: &str, status: Option<&ConnectionStatus>) -> String {
+    match status {
+        Some(ConnectionStatus::Connecting { .. }) => format!("{name} 연결 중…"),
+        _ => name.to_owned(),
+    }
+}
+
+/// 연결된 행의 이름 앞에 두는 점. 연결되지 않은 행에는 두지 않아 색을 가리지 못해도 알 수 있다. 화면 읽기 프로그램과
+/// 확인 스크립트(`capture_app.ps1`, `check_ime.ps1`)는 이름으로 안다.
+fn connected_dot(name: &str, id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .size_2()
+        .rounded_full()
+        .bg(cx.theme().success)
+        .role(Role::Image)
+        .aria_label(format!("{name} 연결됨"))
+        .test_support()
+}
+
 /// 패널 머리글: 제목, `+ 새 연결`, `⋯` 메뉴(새 폴더 #73, DBeaver 가져오기 #74). 연결과 폴더는 고른 행의 자리에
 /// 만든다([`ConnectionPanel::place_for_new`]). 폴더는 가끔 만들어 메뉴에 둔다. 패널이 가장 좁아도 다 보인다(#146).
 fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
@@ -2436,6 +2538,7 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                 .child(
                     Button::new("conn-more")
                         .label("⋯")
+                        .accessibility_label("더 보기")
                         .tooltip("더 보기")
                         .disabled(!ready)
                         .dropdown_menu(move |menu, _, _| {
@@ -2677,17 +2780,6 @@ impl Render for ConnectionPanel {
         let message = list_message(&self.store, cx);
         let store = self.store.read(cx);
         let ready = *store.state() == StoreState::Ready;
-        // 지워진 항목을 가리키던 선택은 없는 것으로 본다.
-        let selected = self
-            .selected_connection(cx)
-            .and_then(|id| store.profile(id));
-        let folder = self
-            .selected_folder(cx)
-            .and_then(|id| store.list().folder(id));
-        // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
-        let can_act = ready && (selected.is_some() || folder.is_some());
-        let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
-        let can_disconnect = self.selected_live(cx).is_some();
         let save_error = store.save_error().map(str::to_owned);
         let reconnect = self
             .active()
@@ -2700,42 +2792,7 @@ impl Render for ConnectionPanel {
         let no_match = self.query.is_some() && self.rows.is_empty();
         // 빈 목록에서도 둔다. 첫 연결을 더할 때 목록 자리가 밀리지 않는다.
         let search = self.render_search(cx);
-        let actions = h_flex()
-            .gap_1()
-            .child(
-                Button::new("conn-connect")
-                    .label("연결")
-                    .disabled(!can_connect)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit_for_selected(PanelEvent::Connect, cx);
-                    })),
-            )
-            .child(
-                Button::new("conn-disconnect")
-                    .label("끊기")
-                    .disabled(!can_disconnect)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(key) = this.selected_live(cx) {
-                            cx.emit(PanelEvent::Disconnect(key));
-                        }
-                    })),
-            )
-            .child(
-                Button::new("conn-edit")
-                    .label("편집")
-                    .disabled(!can_act)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.edit_selected(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("conn-delete")
-                    .label("삭제")
-                    .disabled(!can_act)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.delete_selected(window, cx);
-                    })),
-            );
+        let actions = self.render_actions(cx);
         // Label은 글자를 접근성 값으로 남겨 화면 테스트가 보이는 문구를 읽을 수 있다.
         let footer = v_flex()
             .gap_1()

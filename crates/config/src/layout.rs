@@ -1,7 +1,7 @@
 //! 화면 배치 파일(`layout.toml`, #85).
 //!
 //! 사용자가 설정 창에서 고르는 값이 아니라 화면을 쓰며 저절로 바뀌는 상태를 둔다. 연결 패널의 너비와 접힘(형식 1),
-//! 값 패널의 너비와 열림, 객체 패널의 너비, 접은 연결 폴더(형식 2, #123)다. 설정
+//! 값 패널의 너비와 열림, 객체 패널의 너비, 접은 연결 폴더(형식 2, #123), 창의 크기와 위치(형식 3, #147)다. 설정
 //! 파일(`settings.toml`)과 나눈 것은, 끌 때마다 설정 파일을 다시 쓰지 않고 칸을 더해도 설정 파일의 형식을 올리지
 //! 않으려는 것이다.
 //!
@@ -21,7 +21,7 @@ use crate::workspace::replace_file;
 /// 화면 배치 파일 이름(설정 폴더 바로 아래).
 pub const LAYOUT_FILE: &str = "layout.toml";
 /// 이 빌드가 쓰는 화면 배치 파일 형식 버전.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// 화면 배치.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,6 +34,35 @@ pub struct UiLayout {
     pub object_panel_width: Option<u32>,
     /// 연결 패널에서 접은 폴더. 없어진 폴더는 앱이 거른다.
     pub collapsed_folders: Vec<FolderId>,
+    /// 창의 크기와 위치. 없으면 OS의 처음 자리다.
+    pub window: Option<WindowLayout>,
+}
+
+/// 창의 크기와 위치(화면 배율을 뺀 px). 최대화한 창도 되돌아갈 크기와 위치를 담는다. 지금 있는 모니터에 맞는지는 앱이
+/// 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowLayout {
+    /// 왼쪽
+    pub x: i32,
+    /// 위쪽
+    pub y: i32,
+    /// 너비
+    pub width: u32,
+    /// 높이
+    pub height: u32,
+    /// 최대화했는지
+    pub state: WindowState,
+}
+
+/// 창이 보통인지 최대화했는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowState {
+    /// 보통 창
+    Normal,
+    /// 최대화한 창
+    Maximized,
 }
 
 /// 값 패널의 배치.
@@ -96,6 +125,8 @@ struct LayoutFile {
     value_panel: Option<ValuePanelFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     object_panel: Option<ObjectPanelFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<WindowLayout>,
 }
 
 impl LayoutFile {
@@ -104,6 +135,11 @@ impl LayoutFile {
         self.collapsed_folders.is_some()
             || self.value_panel.is_some()
             || self.object_panel.is_some()
+    }
+
+    /// 형식 `version`의 파일에 그보다 나중에 생긴 칸이 있는지.
+    fn has_later_fields(&self, version: i64) -> bool {
+        (version < 2 && self.has_version_2_fields()) || (version < 3 && self.window.is_some())
     }
 }
 
@@ -164,7 +200,7 @@ fn parse_layout(text: &str) -> Result<UiLayout, SettingsProblem> {
         _ => return Err(SettingsProblem::Invalid),
     };
     let file: LayoutFile = toml::from_str(text).map_err(|_| SettingsProblem::Invalid)?;
-    if version == 1 && file.has_version_2_fields() {
+    if file.has_later_fields(version) {
         return Err(SettingsProblem::Invalid);
     }
     let value_panel = file.value_panel.unwrap_or_default();
@@ -176,6 +212,7 @@ fn parse_layout(text: &str) -> Result<UiLayout, SettingsProblem> {
         },
         object_panel_width: file.object_panel.and_then(|panel| panel.width),
         collapsed_folders: file.collapsed_folders.unwrap_or_default(),
+        window: file.window,
     })
 }
 
@@ -223,6 +260,7 @@ pub fn write_layout(config_dir: &Path, layout: &UiLayout) -> io::Result<()> {
         object_panel: Some(ObjectPanelFile {
             width: layout.object_panel_width,
         }),
+        window: layout.window,
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(LAYOUT_FILE), text.as_bytes())
@@ -234,7 +272,7 @@ mod tests {
 
     use super::{
         LAYOUT_FILE, LoadedLayout, PanelFold, PanelLayout, SettingsProblem, UiLayout,
-        ValuePanelLayout, ValuePanelTab, read_layout, write_layout,
+        ValuePanelLayout, ValuePanelTab, WindowLayout, WindowState, read_layout, write_layout,
     };
     use crate::folder::FolderId;
 
@@ -266,7 +304,7 @@ mod tests {
         let saved = layout(Some(420), PanelFold::Collapsed);
         write_layout(dir.path(), &saved).unwrap();
         let text = fs::read_to_string(dir.path().join(LAYOUT_FILE)).unwrap();
-        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains("version = 3"), "{text}");
         assert!(text.contains("[connection_panel]"), "{text}");
         assert!(text.contains("width = 420"), "{text}");
         assert!(text.contains("collapsed = true"), "{text}");
@@ -301,6 +339,40 @@ mod tests {
             assert_eq!(loaded.problem, None);
             assert_eq!(loaded.layout, saved);
         }
+    }
+
+    #[test]
+    fn round_trip_keeps_window() {
+        for state in [WindowState::Normal, WindowState::Maximized] {
+            let dir = tempfile::tempdir().unwrap();
+            let saved = UiLayout {
+                window: Some(WindowLayout {
+                    x: -1500,
+                    y: 40,
+                    width: 1200,
+                    height: 800,
+                    state,
+                }),
+                ..layout(Some(300), PanelFold::Open)
+            };
+            write_layout(dir.path(), &saved).unwrap();
+            let loaded = read_layout(dir.path());
+            assert_eq!(loaded.problem, None);
+            assert_eq!(loaded.layout, saved);
+        }
+    }
+
+    #[test]
+    fn version_2_file_has_no_window() {
+        let loaded = read_text("version = 2\n[value_panel]\nwidth = 410\n");
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.layout.value_panel.width, Some(410));
+        assert_eq!(loaded.layout.window, None);
+
+        let loaded = read_text(
+            "version = 2\n[window]\nx = 0\ny = 0\nwidth = 800\nheight = 600\nstate = \"normal\"\n",
+        );
+        assert_eq!(loaded.problem, Some(SettingsProblem::Invalid));
     }
 
     #[test]
@@ -341,10 +413,10 @@ mod tests {
 
     #[test]
     fn newer_version_is_kept() {
-        let loaded = read_text("version = 3\n[window]\nwidth = 1\n");
+        let loaded = read_text("version = 4\n[later]\nwidth = 1\n");
         assert_eq!(
             loaded.problem,
-            Some(SettingsProblem::NewerVersion { found: 3 })
+            Some(SettingsProblem::NewerVersion { found: 4 })
         );
         assert_eq!(loaded.layout, UiLayout::default());
     }

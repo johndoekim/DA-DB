@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use dadb_config::FolderContents;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
@@ -20,6 +20,7 @@ use gpui_kit::{
 
 use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
 use crate::connection_dialog::OnConfirm;
+use crate::dialog_style::{dialog_body, main_action, open_dialog};
 use crate::single_line::single_line_input;
 
 /// 폴더 이름 칸의 접근성 이름. IME 확인 스크립트가 이 이름으로 칸을 찾는다.
@@ -122,7 +123,7 @@ pub fn open_folder_dialog(
     let title = request.title;
     let content = form.clone();
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    open_dialog(window, cx, move |dialog, _, _| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
         dialog
@@ -137,10 +138,9 @@ pub fn open_folder_dialog(
                             .label("취소")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("folder-form-save").primary().label("저장")),
-                    ),
+                    .child(main_action(
+                        Button::new("folder-form-save").primary().label("저장"),
+                    )),
             )
             .on_ok(move |_, window, cx| {
                 let name = form.read(cx).value(cx);
@@ -185,19 +185,22 @@ pub fn open_folder_delete_confirm(
 ) {
     let question = SharedString::from(format!("'{name}' 폴더를 삭제할까요?"));
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
             .title("폴더 삭제")
             .w(px(400.))
-            .child(Label::new(question.clone()).id("folder-delete-question"))
-            .children(detail.clone().map(|text| {
-                Label::new(text)
-                    .id("folder-delete-detail")
-                    .text_color(muted)
-            }))
+            .child(
+                dialog_body()
+                    .child(Label::new(question.clone()).id("folder-delete-question"))
+                    .children(detail.clone().map(|text| {
+                        Label::new(text)
+                            .id("folder-delete-detail")
+                            .text_color(muted)
+                    })),
+            )
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(

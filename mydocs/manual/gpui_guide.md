@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-22
+last_verified: 2026-12-25
 ---
 
 # GPUI 작업 시 주의
@@ -40,6 +40,10 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 입력란의 `disabled`는 테스트 요소(`ElementSnapshot::disabled()`)에 나오지 않는다(`None`). 쓸 수 없는 입력란은 글자를 받지 않고 Enter 이벤트(`InputEvent::PressEnter`)도 내지 않으므로, 글자가 들어가지 않는지로 확인한다(#67).
   - 메뉴 항목 이름은 `window.within("popup-menu").find_all_by_role(gpui_kit::Role::MenuItem)`의 `label()`로 읽는다. `within("popup-menu").click(번호)`의 번호는 구분선도 센다(#67).
   - `Select`의 펼친 목록 항목은 헤드리스 테스트의 id로도, UI Automation의 이름으로도 찾을 수 없다. 테스트는 선택 상자에 `set_selected_index`를 부르고 `SelectEvent::Confirm(Some(값))`을 `emit`해, 화면이 받는 구독을 그대로 지나게 한다(`ConnectionForm::set_driver`). 실제 앱에서는 선택 상자를 눌러 연 뒤 키보드(아래, Enter)로 고른다.
+- **반복해서 만드는 `Label`에는 `id`를 준다**(#147): GPUI Kit 1.1.0부터 `Label`의 처음 id는 만든 줄의 위치다. 반복문이나 `map`의 한 줄에서 여럿을 만들어 같은 부모에 두면 id가 겹친다. 디버그 빌드는 스크린 리더나 UI Automation이 붙으면 패닉하고(`Duplicate a11y node id`), 릴리스 빌드는 겹친 글을 접근성 트리에서 뺀다. 설정 창의 도움말과 저장 충돌 창의 머리글이 그랬다.
+  - 앱의 화면 테스트는 창을 열 때 스크린 리더를 붙인다(`test_window::attach_screen_reader`). 겹치면 그 화면을 여는 테스트가 실패한다.
+  - 스크린 리더가 붙으면 GPUI는 지난 프레임을 다시 쓰지 않는다. 다시 쓰기를 보는 테스트(`requested_frames`)는 창을 열기 전에 `without_screen_reader`를 부른다.
+- **창의 처음 크기는 직접 정한다**(#147): `WindowOptions`의 자리를 비우면 GPUI는 1536×1095를 화면에 맞추지 않고 가운데에 놓는다. 1080p 화면에서 제목 줄이 화면 위로 잘린다. 창 크기(`WindowBounds`)에는 제목 줄과 창틀이 들어 있지 않으므로 그만큼 남긴다(`window_place.rs`).
 - **찾기가 되는 `Select`는 고른 값으로 읽는다**(#67): `SelectState`의 `selected_index`는 목록 상태의 번호라 찾기로 줄어든 목록을 따라갈 수 있다. 항목은 값 타입을 가진 `SelectItem`(`type Value`, `title()`, `value()`)으로 만들고 `selected_value()`·`set_selected_value(&값, window, cx)`를 쓴다(`result_filter.rs`의 `ColumnItem`, 이름이 같은 열을 결과 열 번호로 가린다).
 - **입력란의 Ctrl+F는 찾기다**(#67): GPUI Kit 입력란은 `Input` 문맥에 `ctrl-f`(찾기)를 묶는다. 바깥 뷰에 같은 키를 묶어도 입력란에 포커스가 있으면 입력란이 받는다. 결과 패널의 Ctrl+F(거르기)는 포커스가 패널 안에 있을 때만 듣는다. 화면 테스트는 표에 먼저 포커스를 준다.
 - **포커스가 있는 요소를 없앨 때는 포커스를 옮긴다**(#71): 값 패널의 `고치기` 단추를 누르면 단추에 포커스가 간다. 그 단추가 다음 그리기에서 사라지자(판별 뒤 `적용`·`되돌리기`로 바뀜) 실제 앱의 UI Automation 트리에서 패널 아래 요소가 모두 빠졌다(`셀 값`을 찾지 못함). 헤드리스 테스트의 찾기는 그대로 찾아 이것을 잡지 못한다.

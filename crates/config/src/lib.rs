@@ -49,7 +49,7 @@ pub use known_hosts::{
 };
 pub use layout::{
     LAYOUT_FILE, LAYOUT_VERSION, LoadedLayout, PanelFold, PanelLayout, UiLayout, ValuePanelLayout,
-    ValuePanelTab, read_layout, write_layout,
+    ValuePanelTab, WindowLayout, WindowState, read_layout, write_layout,
 };
 pub use path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,

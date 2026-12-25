@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use crate::confirm_dialog::{FocusOnDialog, confirm_footer, production_tag};
 use crate::connection_dialog::OnConfirm;
+use crate::dialog_style::{dialog_body, open_dialog};
 use crate::query_state::with_commas;
 
 /// 창에 보일 행의 최대 수. 넘는 행은 수만 알린다.
@@ -145,7 +146,7 @@ pub fn open_conflict_dialog(
     let production = tag == ConnectionTag::Production;
     let view = Rc::new(view);
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let muted = cx.theme().muted_foreground;
         let choice = |run: &OnConfirm| {
@@ -165,31 +166,35 @@ pub fn open_conflict_dialog(
             .title("다른 곳에서 바뀐 값이 있다")
             .w(px(720.))
             .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .when(production, |row| {
-                        row.child(production_tag("conflict-tag", cx))
+                dialog_body()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(production, |row| {
+                                row.child(production_tag("conflict-tag", cx))
+                            })
+                            .child(Label::new(heading.clone()).id("conflict-heading")),
+                    )
+                    .child(conflict_list(&view, cx))
+                    .when(view.overwritable, |body| {
+                        body.child(note(
+                            "conflict-text",
+                            "덮어쓰면 지금 값이 사라진다. 지금 값으로 두면 그 칸에서 고친 내용을 버린다"
+                                .into(),
+                        ))
                     })
-                    .child(Label::new(heading.clone()).id("conflict-heading")),
+                    .when(view.missing > 0, |body| {
+                        body.child(note("conflict-missing", missing_text(view.missing).into()))
+                    })
+                    .when(view.saved_before, |body| {
+                        body.child(note(
+                            "conflict-saved-before",
+                            "앞서 여기서 저장한 칸이 있다. 보낸 값을 DB가 다르게 적었을 수 있다"
+                                .into(),
+                        ))
+                    }),
             )
-            .child(conflict_list(&view, cx))
-            .when(view.overwritable, |dialog| {
-                dialog.child(note(
-                    "conflict-text",
-                    "덮어쓰면 지금 값이 사라진다. 지금 값으로 두면 그 칸에서 고친 내용을 버린다"
-                        .into(),
-                ))
-            })
-            .when(view.missing > 0, |dialog| {
-                dialog.child(note("conflict-missing", missing_text(view.missing).into()))
-            })
-            .when(view.saved_before, |dialog| {
-                dialog.child(note(
-                    "conflict-saved-before",
-                    "앞서 여기서 저장한 칸이 있다. 보낸 값을 DB가 다르게 적었을 수 있다".into(),
-                ))
-            })
             .footer(confirm_footer(
                 DialogFooter::new()
                     .child(
@@ -221,6 +226,7 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
     let (muted, border) = (theme.muted_foreground, theme.border);
     let header = columns_row(["열", "받은 값", "지금 값", "내 값"].map(|name| {
         Label::new(name)
+            .id(name)
             .text_sm()
             .text_color(muted)
             .into_any_element()

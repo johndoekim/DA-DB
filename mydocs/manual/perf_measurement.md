@@ -300,7 +300,7 @@ pwsh scripts/run_in_child.ps1 scripts/check_ime.ps1   # 자식 세션에서(#43)
 
 [IME 체크리스트](ime_checklist.md) 1~5번을 Windows Microsoft IME로 확인한다. 방식은 [Task #6 2단계 보고서](../working/task_6_stage2.md) 2절과 같다. 대상, 케이스, 안전장치는 스크립트 머리말에 있다. 대상은 SQL 에디터와 새 연결 대화상자의 연결 이름, 호스트, 사용자, DB 이름, CA 파일, 파일(SQLite, #28)이다. 앱은 빈 임시 설정 폴더(`DADB_CONFIG_DIR`)로 띄우고, 대화상자의 키체인 저장을 꺼서 사용자의 연결 목록과 키체인을 건드리지 않는다(#18). 결과와 캡처는 `target/measure/ime-<시각>/`에 둔다. 캡처는 저장소에 넣지 않는다(앱 창 주변이 함께 찍힐 수 있다).
 
-`-Connect`를 주면 측정 모드 연결로 띄워, 연결 패널의 측정 연결 행이 연결됨(`● 측정 연결`)이 될 때까지 기다린다(#25). C9는 연결된 상태에서 실행한 SQL을 `-Container`의 `pg_stat_activity`로 확인하고, C10은 자동완성 메뉴가 열린 채 한글 Enter를 확인한다([IME 체크리스트](ime_checklist.md) "자동완성과 한글").
+`-Connect`를 주면 측정 모드 연결로 띄워, 연결 패널의 측정 연결 행에 연결됨 점(접근성 이름 `측정 연결 연결됨`)이 붙을 때까지 기다린다(#25). C9는 연결된 상태에서 실행한 SQL을 `-Container`의 `pg_stat_activity`로 확인하고, C10은 자동완성 메뉴가 열린 채 한글 Enter를 확인한다([IME 체크리스트](ime_checklist.md) "자동완성과 한글").
 
 ## 6.3 자동완성 후보 만들기 시간
 

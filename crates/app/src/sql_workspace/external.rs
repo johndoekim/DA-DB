@@ -19,7 +19,7 @@ use gpui_kit::{Context, Window};
 
 use super::{SaveWhen, SqlWorkspace, WORKER_STOPPED, clamp_cursor, open_notice};
 use crate::sql_file::{FileStamp, OPEN_LIMIT_BYTES, OpenError, SqlText, file_stamp, read_sql_file};
-use crate::sql_tab::{ExternalChange, TabBody, TabFile, TabKey, file_name};
+use crate::sql_tab::{ExternalChange, FileNote, TabBody, TabFile, TabKey, file_name};
 
 /// 파일을 다시 보고 정한 일.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +168,9 @@ impl SqlWorkspace {
                 (Verdict::Missing, _) => {
                     tab.file.modified = true;
                     tab.external = ExternalChange::Missing;
-                    tab.file_error = Some(format!("파일이 없어졌다({name}). 저장하면 다시 만든다"));
+                    tab.file_note = Some(FileNote::problem(format!(
+                        "파일이 없어졌다({name}). 저장하면 다시 만든다"
+                    )));
                     changed = true;
                 }
                 (Verdict::Reload(_), Some(Ok(sql))) => {
@@ -180,21 +182,21 @@ impl SqlWorkspace {
                             None => reloaded,
                         };
                         if let Some(tab) = self.tab_mut(key) {
-                            tab.file_error = Some(notice);
+                            tab.file_note = Some(FileNote::plain(notice));
                         }
                         changed = true;
                     }
                 }
                 (Verdict::Reload(seen), Some(Err(err))) => {
                     tab.external = ExternalChange::Waiting(seen);
-                    tab.file_error = Some(format!(
+                    tab.file_note = Some(FileNote::problem(format!(
                         "다른 프로그램이 바꾼 파일을 다시 읽지 못했다({name}): {err}"
-                    ));
+                    )));
                 }
                 // 고친 내용이 생겼다(다시 읽을 때는 없었다). 읽은 글은 버린다.
                 (Verdict::Notify(seen) | Verdict::Reload(seen), _) => {
                     tab.external = ExternalChange::Waiting(seen);
-                    tab.file_error = Some(changed_outside(&path));
+                    tab.file_note = Some(FileNote::problem(changed_outside(&path)));
                 }
             }
         }
@@ -241,7 +243,7 @@ impl SqlWorkspace {
                 let warning = open_notice(path, &sql);
                 self.apply_reload(key, path, &sql, window, cx);
                 if let Some(tab) = self.tab_mut(key) {
-                    tab.file_error = warning;
+                    tab.file_note = warning.map(FileNote::plain);
                 }
                 self.changed(SaveWhen::Later, cx);
                 return;
