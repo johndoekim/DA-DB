@@ -306,6 +306,17 @@ fn click_submenu(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize)
     cx.run_until_parked();
 }
 
+/// 패널 머리글의 `⋯` 메뉴에서 `index`번째 항목을 누른다: 새 폴더(0), 가져오기(1).
+pub(super) fn pick_more(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+    click(cx, handle, "conn-more");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(index, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
 /// 고른 폴더 안에 새 폴더를 만든다: 대화상자에 그 위치가 보이고, 저장하면 파일에 남고 새 폴더가 골라진다.
 #[gpui_kit::test]
 fn new_folder_is_saved_in_selected_folder(cx: &mut TestAppContext) {
@@ -313,7 +324,7 @@ fn new_folder_is_saved_in_selected_folder(cx: &mut TestAppContext) {
     click(cx, handle, ("folder-toggle", 0usize));
     click(cx, handle, ("folder-item", 0usize));
 
-    click(cx, handle, "conn-new-folder");
+    pick_more(cx, handle, 0);
     let form = folder_form(cx, handle, &view);
     assert_eq!(
         shown(cx, handle, "folder-form-place").as_deref(),
@@ -346,7 +357,7 @@ fn new_folder_is_saved_in_selected_folder(cx: &mut TestAppContext) {
 fn new_folder_at_root_without_selection(cx: &mut TestAppContext) {
     let (handle, view, _fx) = open_seeded(cx);
 
-    click(cx, handle, "conn-new-folder");
+    pick_more(cx, handle, 0);
     let form = folder_form(cx, handle, &view);
     assert_eq!(
         shown(cx, handle, "folder-form-place").as_deref(),
@@ -374,7 +385,7 @@ fn new_folder_at_root_without_selection(cx: &mut TestAppContext) {
 fn folder_dialog_refuses_empty_and_taken_names(cx: &mut TestAppContext) {
     let (handle, view, _fx) = open_seeded(cx);
     click(cx, handle, ("folder-item", 0usize));
-    click(cx, handle, "conn-new-folder");
+    pick_more(cx, handle, 0);
     let form = folder_form(cx, handle, &view);
 
     save_folder(cx, handle, &form, "  ");
@@ -647,7 +658,7 @@ fn folder_buttons_follow_selection(cx: &mut TestAppContext) {
     assert!(!disabled(cx, handle, "conn-edit"));
     assert!(!disabled(cx, handle, "conn-delete"));
     assert!(disabled(cx, handle, "conn-connect"));
-    assert!(!disabled(cx, handle, "conn-new-folder"));
+    assert!(!disabled(cx, handle, "conn-more"));
 
     click(cx, handle, ("conn-item", 2usize));
     assert!(!disabled(cx, handle, "conn-connect"));
@@ -694,7 +705,7 @@ fn folders_cannot_change_unreadable_list(cx: &mut TestAppContext) {
         )
     });
 
-    assert!(disabled(cx, handle, "conn-new-folder"));
+    assert!(disabled(cx, handle, "conn-more"));
     let store = cx.update(|cx| view.read(cx).store.clone());
     let added = store.update(cx, |store, cx| store.add_folder("운영", None, cx));
     assert_eq!(
@@ -715,7 +726,7 @@ fn folder_only_list_is_not_empty(cx: &mut TestAppContext) {
     wait_ready(cx, &view);
     assert!(exists(cx, handle, "conn-empty"));
 
-    click(cx, handle, "conn-new-folder");
+    pick_more(cx, handle, 0);
     let form = folder_form(cx, handle, &view);
     save_folder(cx, handle, &form, "운영");
     wait_saved(cx, &view);

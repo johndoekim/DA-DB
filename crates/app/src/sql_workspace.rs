@@ -420,6 +420,7 @@ impl SqlWorkspace {
     }
 
     /// 고른 탭의 이름.
+    #[cfg(test)]
     pub fn active_label(&self) -> String {
         self.active_tab().label()
     }

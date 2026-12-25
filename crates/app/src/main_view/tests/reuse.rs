@@ -11,8 +11,8 @@ use gpui_kit::{
     WindowAppearance, px,
 };
 
-use super::value_panel::{last_drawn, requested_frames};
-use super::{Fixture, click, connected, follow, run_sql, settle};
+use super::value_panel::requested_frames;
+use super::{Fixture, click, connected, drawn_tab, follow, run_sql, settle};
 use crate::main_view::header::HEIGHT;
 use crate::main_view::{MainView, NewSql};
 
@@ -96,15 +96,18 @@ fn moving_selection_redraws_connection_panel(cx: &mut TestAppContext) {
     assert!(after > before, "고른 행이 바뀐 패널을 그린다");
 }
 
+/// 새로 그리지 않고, 마지막 프레임의 탭 줄에서 고른 탭의 이름.
+fn header_tab(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+    cx.update_window(handle, |_, window, _| drawn_tab(window))
+        .unwrap()
+}
+
 /// 탭 줄과 도구 줄에 보일 것은 여러 곳에서 온다. 바뀌면 다음 프레임이 아니라 바뀐 그 프레임에 보인다.
 #[gpui_kit::test]
 fn header_shows_changes_in_the_same_frame(cx: &mut TestAppContext) {
     let (handle, view, _fx) = with_result(cx);
     scroll_results(cx, handle, &view, 150);
-    assert_eq!(
-        last_drawn(cx, handle, "editor-file").as_deref(),
-        Some("새 SQL 1")
-    );
+    assert_eq!(header_tab(cx, handle).as_deref(), Some("새 SQL 1"));
 
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |view, cx| view.new_sql(&NewSql, window, cx));
@@ -112,10 +115,7 @@ fn header_shows_changes_in_the_same_frame(cx: &mut TestAppContext) {
     .unwrap();
     requested_frames(cx, handle, 1);
 
-    assert_eq!(
-        last_drawn(cx, handle, "editor-file").as_deref(),
-        Some("새 SQL 2")
-    );
+    assert_eq!(header_tab(cx, handle).as_deref(), Some("새 SQL 2"));
 }
 
 /// 새 탭은 에디터에 포커스를 줘서 GPUI가 창 전체를 새로 그린다. 커밋 방식은 포커스를 옮기지 않고 바뀌므로, 두 줄이
@@ -158,7 +158,7 @@ fn header_height_matches_its_rows(cx: &mut TestAppContext) {
             window.render_frame(cx);
             (
                 window.find("tab-new").bounds(),
-                window.find("file-new").bounds(),
+                window.find("settings-open").bounds(),
             )
         })
         .unwrap();

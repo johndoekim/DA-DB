@@ -158,6 +158,13 @@ impl ConnectionStore {
         self.list().connections()
     }
 
+    /// 목록을 읽었고 연결도 폴더도 없다. 앱을 처음 쓸 때다. 읽지 못했거나 읽는 중이면 아니다.
+    pub fn is_blank(&self) -> bool {
+        self.state == StoreState::Ready
+            && self.profiles().is_empty()
+            && self.list().folders().is_empty()
+    }
+
     /// 연결과 폴더.
     pub fn list(&self) -> &ConnectionList {
         &self.list

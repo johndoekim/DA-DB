@@ -24,7 +24,7 @@ use crate::main_view::{ConnectRequest, MainView};
 use crate::query_state::QueryState;
 
 /// 결과가 없을 때의 상태 줄.
-const IDLE_TEXT: &str = "결과 없음. Ctrl+Enter로 실행한다";
+const IDLE_TEXT: &str = "결과 없음";
 
 /// 이슈의 예: 읽기 전용 연결에서 거절된 문구가 읽기·쓰기 연결로 바꾼 뒤에 남지 않는다.
 #[gpui_kit::test]

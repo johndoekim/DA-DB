@@ -12,9 +12,9 @@ use tempfile::TempDir;
 use super::confirm_keys::assert_keys_keep_dialog;
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, connected, editor_focused, editor_text, executed, exists, fill, let_settle, open_form,
-    press, press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle,
-    shown, type_sql, wait_shown, window_closed,
+    add_connection, click, connected, drawn_tab, editor_focused, editor_text, executed, exists,
+    fill, let_settle, open_form, press, press_and_settle, request_close, run_all_statements,
+    run_sql, select_shown, settle, shown, type_sql, wait_shown, window_closed,
 };
 use crate::connection_dialog::FormField;
 use crate::main_view::MainView;
@@ -27,9 +27,13 @@ fn user_files() -> (TempDir, PathBuf) {
     (dir, path)
 }
 
-/// 에디터 위 줄의 파일 이름.
+/// 탭 줄에 보이는 고른 탭의 이름. 파일 이름이고, 바뀌었으면 ●가 붙는다.
 fn file_label(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
-    shown(cx, handle, "editor-file")
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        drawn_tab(window)
+    })
+    .unwrap()
 }
 
 fn window_title(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
@@ -439,6 +443,8 @@ fn close_asks_file_then_transaction(cx: &mut TestAppContext) {
 fn ctrl_s_from_results_saves(cx: &mut TestAppContext) {
     let fixture = prepare(cx);
     let (handle, view) = open_fixture(cx, &fixture);
+    // 저장된 연결이 없으면 결과 자리에 첫 화면의 안내가 있다(#146).
+    add_connection(cx, handle, &view, "로컬 PG", "pw");
     type_sql(cx, handle, &view, "SELECT 1;");
     select_shown(cx, handle, &view, |_, _| {});
     assert!(!editor_focused(cx, handle, &view));

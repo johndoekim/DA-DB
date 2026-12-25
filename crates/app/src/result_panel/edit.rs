@@ -35,7 +35,7 @@ use gpui_kit::{
 
 use super::{
     AddRow, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate,
-    RevertCell, SetCellEmpty, SetCellNull, ShownTab, reveal_cell,
+    RevertCell, SetCellEmpty, SetCellNull, ShownTab, Tone, reveal_cell,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
@@ -53,7 +53,9 @@ use crate::query_state::{
     EDIT_SORTING_TEXT, edit_count_text, edit_target_failed_text, query_error_text, save_text,
     saving_text, settled_text, with_new_row_notes,
 };
-use crate::session::{RunId, SaveError, SaveFailure, SaveJob, SaveOutcome, Saved, SessionHandle};
+use crate::session::{
+    RunId, SaveError, SaveFailure, SaveJob, SaveOutcome, Saved, SessionHandle, Undo,
+};
 use crate::single_line::single_line_input;
 use crate::value_panel::{CellEditing, ValuePanel};
 
@@ -618,13 +620,26 @@ pub(super) fn overlaid(
     buffer.cell(row, col, columns)
 }
 
+/// 저장 알림의 무게(#146). 사용자가 취소해 말끔히 되돌린 저장은 문제가 아니다.
+fn save_tone(result: &Result<Saved, Box<SaveError>>) -> Tone {
+    match result {
+        Ok(_) => Tone::Plain,
+        Err(error) => match (&error.failure, &error.undo) {
+            (SaveFailure::Cancelled, Undo::Nothing | Undo::RolledBack | Undo::ToSavepoint) => {
+                Tone::Plain
+            }
+            _ => Tone::Problem,
+        },
+    }
+}
+
 impl ResultPanel {
     /// 보이는 탭이 지금 결과인지. 아니면 알림을 남긴다.
     fn editing_live(&mut self, cx: &mut Context<Self>) -> bool {
         if self.shown == ShownTab::Live {
             return true;
         }
-        self.set_notice(EDIT_LAST_RESULT_TEXT, cx);
+        self.set_problem(EDIT_LAST_RESULT_TEXT, cx);
         false
     }
 
@@ -637,7 +652,7 @@ impl ResultPanel {
         cx: &mut Context<Self>,
     ) {
         if table != self.live.entity_id() {
-            self.set_notice(EDIT_LAST_RESULT_TEXT, cx);
+            self.set_problem(EDIT_LAST_RESULT_TEXT, cx);
             return;
         }
         let Some(cell) = self.live.read(cx).delegate().cell_ref(row, col) else {
@@ -771,7 +786,7 @@ impl ResultPanel {
             Some((ix, row, first))
         });
         let Some((ix, row, first)) = added else {
-            self.set_notice(EDIT_LIMIT_TEXT, cx);
+            self.set_problem(EDIT_LIMIT_TEXT, cx);
             return;
         };
         let Some(col_ix) = first else {
@@ -856,7 +871,7 @@ impl ResultPanel {
             }
         });
         if let Some(text) = notice {
-            self.set_notice(text, cx);
+            self.set_problem(text, cx);
         } else if ask {
             self.set_notice(EDIT_CHECKING_TEXT, cx);
             cx.emit(EditTargetNeeded);
@@ -894,13 +909,13 @@ impl ResultPanel {
         };
         let model = match access {
             EditAccess::Refused(text) => {
-                self.set_notice(text, cx);
+                self.set_problem(text, cx);
                 return;
             }
             EditAccess::Catalog(model) => model,
         };
         let Some(statement) = self.sort_base.as_ref().map(|base| base.statement.as_str()) else {
-            self.set_notice(edit_target_failed_text("결과를 낸 문장이 없다"), cx);
+            self.set_problem(edit_target_failed_text("결과를 낸 문장이 없다"), cx);
             return;
         };
         let load = LoadTarget::EditTarget {
@@ -913,7 +928,7 @@ impl ResultPanel {
                 || EDIT_CATALOG_CLOSED_TEXT.to_owned(),
                 edit_target_failed_text,
             );
-            self.set_notice(text, cx);
+            self.set_problem(text, cx);
             return;
         };
         let watch = [
@@ -987,7 +1002,11 @@ impl ResultPanel {
                         dialect,
                     };
                 });
-                if self.notice.as_deref() == Some(EDIT_CHECKING_TEXT) {
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.text == EDIT_CHECKING_TEXT)
+                {
                     self.notice = None;
                 }
                 self.perform(then, window, cx);
@@ -997,10 +1016,10 @@ impl ResultPanel {
                 self.live.update(cx, |table, _| {
                     table.delegate_mut().edit.target = TargetState::NotEditable(text.clone());
                 });
-                self.set_notice(text, cx);
+                self.set_problem(text, cx);
             }
-            Ok(_) => self.set_notice(edit_target_failed_text("다른 답이 왔다"), cx),
-            Err(error) => self.set_notice(edit_target_failed_text(&query_error_text(&error)), cx),
+            Ok(_) => self.set_problem(edit_target_failed_text("다른 답이 왔다"), cx),
+            Err(error) => self.set_problem(edit_target_failed_text(&query_error_text(&error)), cx),
         }
     }
 
@@ -1022,7 +1041,7 @@ impl ResultPanel {
         if let Some(model) = model.upgrade() {
             model.update(cx, |model, _| model.withdraw_inspect(id));
         }
-        self.set_notice(text, cx);
+        self.set_problem(text, cx);
     }
 
     /// 지금 결과의 편집을 처음으로 돌린다(새 실행, 연결 바꿈). 판별 중이면 그 요청을 거둔다.
@@ -1106,7 +1125,7 @@ impl ResultPanel {
                 refused
             });
             if let Some(text) = refused {
-                self.set_notice(text, cx);
+                self.set_problem(text, cx);
                 return false;
             }
         }
@@ -1156,7 +1175,7 @@ impl ResultPanel {
             refused
         });
         if let Some(text) = refused {
-            self.set_notice(text, cx);
+            self.set_problem(text, cx);
         }
         cx.notify();
     }
@@ -1189,7 +1208,7 @@ impl ResultPanel {
             false
         });
         if refused {
-            self.set_notice(EDIT_LIMIT_TEXT, cx);
+            self.set_problem(EDIT_LIMIT_TEXT, cx);
         }
         cx.notify();
     }
@@ -1219,7 +1238,7 @@ impl ResultPanel {
         let (text, kind, placeholder) = match opened {
             Ok(opened) => opened,
             Err(text) => {
-                self.set_notice(text, cx);
+                self.set_problem(text, cx);
                 return;
             }
         };
@@ -1292,7 +1311,7 @@ impl ResultPanel {
             refused
         });
         if let Some(text) = refused {
-            self.set_notice(text, cx);
+            self.set_problem(text, cx);
             return false;
         }
         self.close_editor(after, window, cx);
@@ -1644,7 +1663,7 @@ impl ResultPanel {
             return false;
         };
         let text = with_new_row_notes(save_text(result, count), unread, blank_expressions);
-        self.set_notice(text, cx);
+        self.set_toned_notice(text, save_tone(result), cx);
         true
     }
 
@@ -1752,9 +1771,9 @@ impl ResultPanel {
             )
         });
         if saving {
-            self.set_notice(EDIT_SAVE_LOST_TEXT, cx);
+            self.set_problem(EDIT_SAVE_LOST_TEXT, cx);
         } else if uncommitted {
-            self.set_notice(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
+            self.set_problem(EDIT_SAVED_ROLLED_BACK_TEXT, cx);
         }
     }
 
