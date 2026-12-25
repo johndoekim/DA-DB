@@ -255,12 +255,12 @@ pub fn losing_work<'a>(
 /// 판정 하나의 확인 창 문구. 대상 이름을 알면 `: {대상}`을 붙인다.
 pub fn risk_text(risk: &Risk) -> String {
     let text = match risk.kind {
-        RiskKind::UpdateWithoutWhere => "WHERE 없는 UPDATE라 모든 행을 바꾼다",
-        RiskKind::DeleteWithoutWhere => "WHERE 없는 DELETE라 모든 행을 지운다",
-        RiskKind::Drop => "DROP으로 객체를 지운다",
-        RiskKind::Truncate => "TRUNCATE로 모든 행을 지운다",
-        RiskKind::DropColumn => "열을 지운다. 열의 데이터도 사라진다",
-        RiskKind::DoBlock => "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있다",
+        RiskKind::UpdateWithoutWhere => "WHERE 없는 UPDATE라 모든 행을 바꿉니다",
+        RiskKind::DeleteWithoutWhere => "WHERE 없는 DELETE라 모든 행을 지웁니다",
+        RiskKind::Drop => "DROP으로 객체를 지웁니다",
+        RiskKind::Truncate => "TRUNCATE로 모든 행을 지웁니다",
+        RiskKind::DropColumn => "열을 지웁니다. 열의 데이터도 사라집니다",
+        RiskKind::DoBlock => "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있습니다",
     };
     match &risk.target {
         Some(target) => format!("{text}: {target}"),
@@ -606,7 +606,7 @@ mod tests {
             RunCheck::Ask {
                 running_write: None,
                 risks: vec![RiskLine {
-                    text: "WHERE 없는 DELETE라 모든 행을 지운다: t".into(),
+                    text: "WHERE 없는 DELETE라 모든 행을 지웁니다: t".into(),
                     preview: "DELETE FROM t".into(),
                 }],
             }
@@ -656,7 +656,7 @@ mod tests {
             RunCheck::Ask {
                 running_write: None,
                 risks: vec![RiskLine {
-                    text: "WHERE 없는 DELETE라 모든 행을 지운다: t".into(),
+                    text: "WHERE 없는 DELETE라 모든 행을 지웁니다: t".into(),
                     preview: "DELETE FROM t".into(),
                 }],
             }
@@ -730,18 +730,21 @@ mod tests {
         let cases = [
             (
                 RiskKind::UpdateWithoutWhere,
-                "WHERE 없는 UPDATE라 모든 행을 바꾼다",
+                "WHERE 없는 UPDATE라 모든 행을 바꿉니다",
             ),
             (
                 RiskKind::DeleteWithoutWhere,
-                "WHERE 없는 DELETE라 모든 행을 지운다",
+                "WHERE 없는 DELETE라 모든 행을 지웁니다",
             ),
-            (RiskKind::Drop, "DROP으로 객체를 지운다"),
-            (RiskKind::Truncate, "TRUNCATE로 모든 행을 지운다"),
-            (RiskKind::DropColumn, "열을 지운다. 열의 데이터도 사라진다"),
+            (RiskKind::Drop, "DROP으로 객체를 지웁니다"),
+            (RiskKind::Truncate, "TRUNCATE로 모든 행을 지웁니다"),
+            (
+                RiskKind::DropColumn,
+                "열을 지웁니다. 열의 데이터도 사라집니다",
+            ),
             (
                 RiskKind::DoBlock,
-                "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있다",
+                "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있습니다",
             ),
         ];
         for (kind, text) in cases {

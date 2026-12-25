@@ -226,16 +226,16 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// 다른 탭이 열어 둔 결과를 새 실행이 닫았을 때 그 탭 알림 줄의 문구.
-const CLOSED_BY_OTHER_TAB_TEXT: &str =
-    "다른 탭에서 실행해 열린 결과를 닫았다. 받은 행은 남는다(연결 하나를 탭들이 나눠 쓴다)";
+const CLOSED_BY_OTHER_TAB_TEXT: &str = "다른 탭에서 실행하느라 열려 있던 결과를 닫았습니다. 받은 \
+    행은 남습니다(탭끼리 연결 하나를 나눠 씁니다)";
 /// 연결이 없는 탭의 연결 선택 상자 문구.
 const NO_CONNECTION_TEXT: &str = "연결 없음";
 /// 비밀값을 얻는 사이 다른 대화상자가 떠 있어 묻는 창을 띄우지 않았을 때(18-14)의 연결 실패 문구.
 const PROMPT_BLOCKED_TEXT: &str =
-    "다른 창이 떠 있어 비밀번호를 묻지 못했다. 그 창을 닫고 다시 연결한다";
+    "다른 창이 떠 있어 비밀번호를 묻지 못했습니다. 그 창을 닫고 다시 연결하세요";
 /// 연결 결과가 온 사이 다른 대화상자가 떠 있어 호스트 키 창을 띄우지 않았을 때(29-5)의 연결 실패 문구.
 const HOST_KEY_BLOCKED_TEXT: &str =
-    "다른 창이 떠 있어 처음 보는 SSH 서버를 믿을지 묻지 못했다. 그 창을 닫고 다시 연결한다";
+    "다른 창이 떠 있어 처음 보는 SSH 서버를 신뢰할지 묻지 못했습니다. 그 창을 닫고 다시 연결하세요";
 
 /// 에디터 위 줄 연결 선택 상자의 가장 넓은 폭. 이름이 겹쳐 대상을 붙이면 길어지는데(#124), 넘으면 글의 가운데를 줄인다.
 /// 줄이지 않으면 오른쪽 단추들이 창 밖으로 밀린다.
@@ -265,7 +265,7 @@ fn connection_menu_item(name: impl Into<SharedString>) -> PopupMenuItem {
 }
 
 /// 다른 대화상자가 떠 있어 창을 닫지 않았을 때의 알림(#124).
-const CLOSE_BLOCKED_TEXT: &str = "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있다";
+const CLOSE_BLOCKED_TEXT: &str = "열려 있는 창을 먼저 닫아야 앱을 닫을 수 있습니다";
 
 /// 닫기를 여러 번 눌러도 [`CLOSE_BLOCKED_TEXT`] 알림을 하나만 띄우는 이름표.
 struct CloseBlockedNote;
@@ -273,14 +273,16 @@ struct CloseBlockedNote;
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 실행하지 않았을 때의 문구.
 fn busy_elsewhere_text(label: &str) -> String {
     format!(
-        "{label} 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
+        "{label} 탭이 실행 중이라 실행하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
+         실행하세요(탭끼리 연결 하나를 나눠 씁니다)"
     )
 }
 
 /// 같은 연결을 쓰는 다른 탭이 연결에서 일하는 중이라 셀 편집을 저장하지 않았을 때의 문구(#71).
 fn save_busy_elsewhere_text(label: &str) -> String {
     format!(
-        "{label} 탭이 실행 중이라 저장하지 않았다. 그 탭에서 끝나거나 취소한 뒤 저장한다(연결 하나를 탭들이 나눠 쓴다)"
+        "{label} 탭이 실행 중이라 저장하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
+         저장하세요(탭끼리 연결 하나를 나눠 씁니다)"
     )
 }
 
@@ -2352,7 +2354,7 @@ impl MainView {
                         Err(err) => missing.push(MissingSecret {
                             kind,
                             reason: Some(format!(
-                                "키체인에서 {}를 읽지 못했다: {err}",
+                                "키체인에서 {}를 읽지 못했습니다: {err}",
                                 kind.label()
                             )),
                         }),
@@ -2794,7 +2796,7 @@ impl MainView {
             let loaded = match loading.await {
                 Some(Ok(loaded)) => Ok((loaded.entries, loaded.enabled)),
                 Some(Err(err)) => Err(err.to_string()),
-                None => Err("기록 작업이 멈췄다".to_owned()),
+                None => Err("기록 작업이 멈췄습니다".to_owned()),
             };
             target
                 .update_in(cx, |view, window, cx| {
@@ -2909,7 +2911,7 @@ impl MainView {
                     let result = match done.await {
                         Some(Ok(())) => Ok(enabled),
                         Some(Err(err)) => Err(err.to_string()),
-                        None => Err("기록 작업이 멈췄다".to_owned()),
+                        None => Err("기록 작업이 멈췄습니다".to_owned()),
                     };
                     target
                         .update(cx, |view, cx| view.enabled_changed(result, cx))
@@ -2923,7 +2925,7 @@ impl MainView {
                     let result = match done.await {
                         Some(Ok(())) => Ok(()),
                         Some(Err(err)) => Err(err.to_string()),
-                        None => Err("기록 작업이 멈췄다".to_owned()),
+                        None => Err("기록 작업이 멈췄습니다".to_owned()),
                     };
                     target.update(cx, |view, cx| view.cleared(result, cx)).ok();
                 })
@@ -4182,7 +4184,7 @@ impl MainView {
                     .items_center()
                     .gap_1()
                     .child(
-                        Label::new("먼저 데이터베이스를 연결하세요")
+                        Label::new("먼저 데이터베이스에 연결하세요")
                             .id("welcome")
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD),
@@ -4334,7 +4336,7 @@ impl MainView {
     fn render_reload_button(cx: &mut Context<Self>) -> Button {
         Button::new("file-reload")
             .label("다시 읽기")
-            .tooltip("고친 내용을 버리고 파일을 다시 읽는다")
+            .tooltip("편집한 내용을 버리고 파일을 다시 읽습니다")
             .on_click(cx.listener(|view, _, window, cx| {
                 view.workspace.update(cx, |workspace, cx| {
                     workspace.reload(workspace.active_key(), window, cx);
@@ -4348,15 +4350,18 @@ impl MainView {
         let (mode_label, mode_tip) = match bar.commit {
             CommitMode::Auto if bar.read_only => (
                 "자동 커밋",
-                "읽기 전용 연결은 늘 자동 커밋이다(조회가 트랜잭션을 열어 잠금을 쥔 채 남지 않게)",
+                "읽기 전용 연결은 늘 자동 커밋입니다(조회로 열린 트랜잭션이 잠금을 쥔 채 남지 \
+                 않게)",
             ),
             CommitMode::Auto => (
                 "자동 커밋",
-                "문장마다 바로 커밋한다. 누르면 수동 커밋으로 바꾼다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없다)",
+                "문장마다 바로 커밋합니다. 누르면 수동 커밋으로 바꿉니다(트랜잭션이 열려 있거나 \
+                 실행 중이면 바꿀 수 없습니다)",
             ),
             CommitMode::Manual => (
                 "수동 커밋",
-                "커밋하거나 롤백할 때까지 변경이 트랜잭션에 남는다. 누르면 자동 커밋으로 바꾼다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없다)",
+                "커밋하거나 롤백할 때까지 변경이 트랜잭션에 남습니다. 누르면 자동 커밋으로 \
+                 바꿉니다(트랜잭션이 열려 있거나 실행 중이면 바꿀 수 없습니다)",
             ),
         };
         let [commit_key, rollback_key] = TRANSACTION_KEY_TEXT;
@@ -4373,14 +4378,14 @@ impl MainView {
             mode,
             Button::new("tx-commit")
                 .label("커밋")
-                .tooltip(format!("트랜잭션을 커밋한다({commit_key})"))
+                .tooltip(format!("트랜잭션을 커밋합니다({commit_key})"))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Commit, cx);
                 })),
             Button::new("tx-rollback")
                 .label("롤백")
-                .tooltip(format!("트랜잭션을 롤백한다({rollback_key})"))
+                .tooltip(format!("트랜잭션을 롤백합니다({rollback_key})"))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Rollback, cx);
@@ -4404,10 +4409,10 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
     if confirming {
         let (confirm_view, cancel_view) = (view.clone(), view.clone());
         return DialogFooter::new()
-            .child(Label::new("기록을 모두 지운다. 되돌릴 수 없다"))
+            .child(Label::new("기록을 모두 지웁니다. 되돌릴 수 없습니다"))
             .child(
                 Button::new("history-clear-cancel")
-                    .label("그만두기")
+                    .label("취소")
                     .on_click(move |_, _, cx| {
                         cancel_view.update(cx, HistoryView::cancel_clear);
                     }),
@@ -4547,14 +4552,14 @@ fn note(kind: NotificationType, id: &'static str, text: SharedString) -> Notific
 fn missed_secrets_text(missed: &[SecretKind]) -> String {
     let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
     format!(
-        "{}를 키체인에서 읽지 못해 복제본에 옮기지 못했다. 편집에서 다시 넣는다",
+        "{}를 키체인에서 읽지 못해 복제본에 넣지 못했습니다. 편집에서 다시 입력하세요",
         labels.join(", ")
     )
 }
 
 /// DBeaver 가져오기를 마친 알림 글(#74).
 fn imported_text(count: usize) -> String {
-    format!("DBeaver에서 연결 {count}개를 가져왔다")
+    format!("DBeaver에서 연결 {count}개를 가져왔습니다")
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
@@ -5094,7 +5099,7 @@ mod tests {
         assert!(!ca_enabled);
         assert_eq!(
             shown(cx, handle, "conn-form-tls-help").as_deref(),
-            Some("서버가 받으면 암호화한다. 인증서는 검증하지 않는다")
+            Some("서버가 받으면 암호화합니다. 인증서는 검증하지 않습니다")
         );
     }
 
@@ -5136,7 +5141,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-form-error").as_deref(),
-            Some("CA만 검증하려면 CA 파일을 지정한다")
+            Some("CA만 검증하려면 CA 파일을 지정하세요")
         );
         assert!(exists(cx, handle, "conn-form-save"));
         assert!(matches!(
@@ -5255,8 +5260,8 @@ mod tests {
         assert_eq!(
             connection_status(cx, &view),
             ConnectionStatus::Failed {
-                message: "CA 파일 경로가 상대 경로라 연결하지 않았다: certs/ca.pem. 연결을 편집해 \
-                          절대 경로로 고친다"
+                message: "CA 파일 경로가 상대 경로라 연결하지 않았습니다: certs/ca.pem. 연결을 \
+                    편집해 절대 경로로 바꾸세요"
                     .into()
             }
         );
@@ -5348,7 +5353,7 @@ mod tests {
         );
         let shown = shown(cx, handle, "conn-status").unwrap_or_default();
         assert!(
-            shown.starts_with("연결 실패: 서버 인증서를 발급한 기관을 믿을 수 없다."),
+            shown.starts_with("연결 실패: 서버 인증서를 발급한 기관을 신뢰할 수 없습니다."),
             "{shown}"
         );
         assert!(!shown.contains("s3cr3t-77"), "{shown}");
@@ -5362,7 +5367,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-empty").as_deref(),
-            Some("저장된 연결이 없다")
+            Some("저장된 연결이 없습니다")
         );
     }
 
@@ -5420,7 +5425,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-form-error").as_deref(),
-            Some("포트는 1~65535 숫자다")
+            Some("포트는 1~65535 사이의 숫자로 입력하세요")
         );
         assert!(exists(cx, handle, "conn-form-save"));
         assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
@@ -5575,7 +5580,7 @@ mod tests {
             (form.typed_password(cx), form.password_placeholder(cx))
         });
         assert_eq!(typed.as_ref(), "");
-        assert_eq!(hint.as_deref(), Some("비워 두면 바꾸지 않는다"));
+        assert_eq!(hint.as_deref(), Some("비워 두면 바꾸지 않습니다"));
     }
 
     #[gpui_kit::test]
@@ -5693,7 +5698,10 @@ mod tests {
         );
 
         let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
-        assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+        assert!(
+            error.starts_with("연결 목록을 저장하지 못했습니다"),
+            "{error}"
+        );
         // 파일에 없는 변경의 비밀번호를 키체인에 먼저 쓰지 않는다.
         assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
 
@@ -5790,10 +5798,10 @@ mod tests {
         assert_eq!(fx.password(id), None);
         let error = store_error(cx, &view).unwrap_or_default();
         assert!(
-            error.starts_with("비밀번호를 키체인에 저장하지 못했다:"),
+            error.starts_with("비밀번호를 키체인에 저장하지 못했습니다:"),
             "{error}"
         );
-        assert!(error.ends_with("연결할 때 묻는다"), "{error}");
+        assert!(error.ends_with("연결할 때 묻습니다"), "{error}");
         assert!(!error.contains("new-pw"), "{error}");
 
         double_click(cx, handle, 0);
@@ -5824,10 +5832,15 @@ mod tests {
         assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
         let error = store_error(cx, &view).unwrap_or_default();
         assert!(
-            error.starts_with("비밀번호를 키체인에 저장하지 못했고 옛 비밀번호도 지우지 못했다:"),
+            error.starts_with(
+                "비밀번호를 키체인에 저장하지 못했고 이전 비밀번호도 지우지 못했습니다:"
+            ),
             "{error}"
         );
-        assert!(error.ends_with("연결하면 옛 비밀번호를 쓴다"), "{error}");
+        assert!(
+            error.ends_with("연결하면 이전 비밀번호를 씁니다"),
+            "{error}"
+        );
     }
 
     #[gpui_kit::test]
@@ -5854,7 +5867,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), elsewhere);
         let error = store_error(cx, &view).unwrap_or_default();
         assert!(
-            error.starts_with("다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다"),
+            error.starts_with("다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았습니다"),
             "{error}"
         );
         assert_eq!(fx.password(id).as_deref(), Some("old-pw"));
@@ -5876,7 +5889,7 @@ mod tests {
         });
 
         let message = shown(cx, handle, "conn-load-error").unwrap_or_default();
-        assert!(message.contains("읽지 못했다"), "{message}");
+        assert!(message.contains("읽지 못했습니다"), "{message}");
         assert!(message.contains(&path.display().to_string()), "{message}");
         let new_disabled = cx
             .update_window(handle, |_, window, cx| {
@@ -6010,7 +6023,7 @@ mod tests {
         assert_eq!(executed(&state), [] as [String; 0]);
         assert_eq!(
             shown(cx, handle, ("risk-line", 0usize)).as_deref(),
-            Some("WHERE 없는 DELETE라 모든 행을 지운다: orders")
+            Some("WHERE 없는 DELETE라 모든 행을 지웁니다: orders")
         );
         assert_eq!(
             shown(cx, handle, ("risk-preview", 0usize)).as_deref(),
@@ -6061,7 +6074,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "risk-connection").as_deref(),
-            Some("운영 PG에서 실행한다")
+            Some("운영 PG에서 실행합니다")
         );
         assert_eq!(shown(cx, handle, "risk-tag").as_deref(), Some("운영"));
     }
@@ -6094,7 +6107,7 @@ mod tests {
         assert_eq!(executed(&state), [] as [String; 0]);
         assert_eq!(
             status_line(cx, handle).as_deref(),
-            Some("읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다")
+            Some("읽기 전용 연결입니다. 쓰려면 연결 편집에서 읽기 전용을 끄세요")
         );
     }
 
@@ -6246,7 +6259,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-delete-running").as_deref(),
-            Some("실행 중인 쓰기 문장이 취소된다")
+            Some("실행 중인 쓰기 문장이 취소됩니다")
         );
         assert!(!exists(cx, handle, "losing-keep"));
     }
@@ -6298,9 +6311,9 @@ mod tests {
         }
     }
 
-    const ROLLBACK_TEXT: &str = "커밋하지 않은 트랜잭션이 롤백된다";
+    const ROLLBACK_TEXT: &str = "커밋하지 않은 트랜잭션이 롤백됩니다";
     const FAILED_ROLLBACK_TEXT: &str =
-        "실패한 트랜잭션이 롤백된다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라진다";
+        "실패한 트랜잭션이 롤백됩니다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라집니다";
 
     #[gpui_kit::test]
     fn status_line_shows_transaction(cx: &mut TestAppContext) {
@@ -6657,7 +6670,7 @@ mod tests {
         assert!(disabled(cx, handle, "conn-form-manual-commit"));
         let help = shown(cx, handle, "conn-form-manual-commit-help").unwrap_or_default();
         assert!(
-            help.starts_with("읽기 전용 연결은 자동 커밋으로 연결한다"),
+            help.starts_with("읽기 전용이면 자동 커밋으로 연결합니다"),
             "{help}"
         );
         cx.update_window(handle, |_, window, cx| {
@@ -6796,7 +6809,7 @@ mod tests {
         );
         assert_eq!(
             shown(cx, handle, "conn-reconnect-hint").as_deref(),
-            Some("다시 연결하면 반영된다")
+            Some("다시 연결하면 반영됩니다")
         );
 
         connect_item(cx, handle, &view, &state, 0);
@@ -7090,7 +7103,7 @@ mod tests {
         assert_eq!(shown_tab(cx, &view), ShownTab::Earlier(1));
         assert_eq!(
             shown(cx, handle, "tab-status").as_deref(),
-            Some("처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열")
+            Some("처음 1,000행만 받았습니다(나머지는 받아서 버렸습니다) · 20열")
         );
         let rows = cx.update(|cx| {
             let table = view.read(cx).results(cx).read(cx).shown_table().clone();
@@ -7158,7 +7171,7 @@ mod tests {
         assert_eq!(tab_labels(cx, &view).len(), 20);
         let status = status_line_raw(cx, handle).unwrap();
         assert!(
-            status.ends_with(" · 결과 2개는 탭 상한(20개)을 넘어 버렸다"),
+            status.ends_with(" · 결과 2개는 탭 상한(20개)을 넘어 표시하지 않았습니다"),
             "{status}"
         );
     }
@@ -7378,7 +7391,7 @@ mod tests {
             query_state(cx, &view),
             QueryState::NotConnected { connection: None }
         );
-        assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결한다"));
+        assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결하세요"));
     }
 
     #[gpui_kit::test]
@@ -7399,7 +7412,7 @@ mod tests {
         ));
         assert_eq!(
             status_line(cx, handle).as_deref(),
-            Some("1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫는다)")
+            Some("1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫습니다)")
         );
     }
 
@@ -7503,7 +7516,7 @@ mod tests {
         assert_eq!(row_count(cx, &view), CHUNK_ROWS);
         assert_eq!(
             shown(cx, handle, "tab-status").as_deref(),
-            Some("받은 1,000행만 정렬했다. 원래 순서로 돌리면 이어 받는다")
+            Some("받은 1,000행만 정렬했습니다. 원래 순서로 돌리면 이어 받습니다")
         );
 
         click_sort(cx, handle, 0); // 오름차순
@@ -7660,7 +7673,7 @@ mod tests {
         assert_eq!(clipboard(cx).as_deref(), Some(&*memo));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("셀을 복사했다")
+            Some("셀을 복사했습니다")
         );
     }
 
@@ -7685,7 +7698,7 @@ mod tests {
         );
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("행을 복사했다")
+            Some("행을 복사했습니다")
         );
     }
 
@@ -7704,7 +7717,7 @@ mod tests {
         );
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("열을 복사했다(10행)")
+            Some("열을 복사했습니다(10행)")
         );
     }
 
@@ -7738,7 +7751,7 @@ mod tests {
         assert_eq!(clipboard(cx).as_deref(), Some("그대로"));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("복사할 셀, 행, 열을 먼저 고른다")
+            Some("복사할 셀, 행, 열을 먼저 선택하세요")
         );
     }
 
@@ -7952,7 +7965,7 @@ mod tests {
         assert_eq!(row_count(cx, &view), CHUNK_ROWS);
         assert_eq!(
             status_line(cx, handle).as_deref(),
-            Some("CSV로 2,500행을 내보냈다(표에는 1,000행)")
+            Some("CSV로 2,500행을 내보냈습니다(표에는 1,000행)")
         );
         assert!(!has_part(&path));
     }
@@ -7973,7 +7986,10 @@ mod tests {
 
         assert_eq!(csv_ids(&path), ids(1..=2_500));
         let status = status_line(cx, handle).unwrap_or_default();
-        assert!(status.ends_with(" · 정렬은 반영하지 않았다"), "{status}");
+        assert!(
+            status.ends_with(" · 정렬은 반영하지 않았습니다"),
+            "{status}"
+        );
         // 표는 정렬한 그대로다.
         assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1000"));
     }
@@ -7988,7 +8004,7 @@ mod tests {
 
         export_to(cx, handle, &path);
 
-        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈다");
+        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈습니다");
         assert_eq!(csv_ids(&path), ids((1..=10).rev()));
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     }
@@ -8029,7 +8045,7 @@ mod tests {
 
         export_to(cx, handle, &path);
 
-        assert_eq!(wait_notice(cx, handle), "받은 1,000행만 CSV로 내보냈다");
+        assert_eq!(wait_notice(cx, handle), "받은 1,000행만 CSV로 내보냈습니다");
         assert_eq!(csv_ids(&path), ids(1..=1_000));
     }
 
@@ -8043,7 +8059,7 @@ mod tests {
 
         export_to(cx, handle, &path);
 
-        assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈다");
+        assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈습니다");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!(
@@ -8092,7 +8108,7 @@ mod tests {
         );
         assert_eq!(
             notice.as_deref(),
-            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+            Some("CSV 내보내기를 취소했습니다. 파일은 남기지 않았습니다")
         );
         wait_state(cx, &view, |state| {
             matches!(state, QueryState::Cancelled { .. })
@@ -8103,7 +8119,7 @@ mod tests {
         assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+            Some("CSV 내보내기를 취소했습니다. 파일은 남기지 않았습니다")
         );
         assert_eq!(row_count(cx, &view), CHUNK_ROWS);
     }
@@ -8132,7 +8148,7 @@ mod tests {
         assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+            Some("CSV 내보내기를 취소했습니다. 파일은 남기지 않았습니다")
         );
     }
 
@@ -8158,7 +8174,7 @@ mod tests {
         );
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+            Some("CSV 내보내기를 취소했습니다. 파일은 남기지 않았습니다")
         );
     }
 
@@ -8289,7 +8305,7 @@ mod tests {
         assert_eq!(query_state(cx, &view), QueryState::Done { rows: 3 });
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("앞 결과를 CSV로 1,000행 내보냈다")
+            Some("앞 결과를 CSV로 1,000행 내보냈습니다")
         );
         assert_eq!(csv_ids(&path), ids(1..=1_000));
         assert!(!has_part(&path));
@@ -8372,7 +8388,7 @@ mod tests {
 
         assert_eq!(
             wait_finished_export(cx, handle).as_deref(),
-            Some("앞 결과를 CSV로 1,000행 내보냈다")
+            Some("앞 결과를 CSV로 1,000행 내보냈습니다")
         );
         assert_eq!(csv_ids(&path), ids(1..=1_000));
         assert!(!has_part(&path));
@@ -8392,7 +8408,7 @@ mod tests {
 
         assert_eq!(
             wait_finished_export(cx, handle).as_deref(),
-            Some("앞 결과를 CSV로 1,000행 내보냈다")
+            Some("앞 결과를 CSV로 1,000행 내보냈습니다")
         );
         assert_eq!(csv_ids(&path), ids(1..=1_000));
     }
@@ -8475,7 +8491,7 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         std::fs::set_permissions(&path, writable).unwrap();
 
-        assert!(notice.starts_with("CSV를 쓰지 못했다: "), "{notice}");
+        assert!(notice.starts_with("CSV를 쓰지 못했습니다: "), "{notice}");
         assert!(
             matches!(after, QueryState::Streaming { more: true, .. }),
             "{after:?}"
@@ -8499,8 +8515,8 @@ mod tests {
 
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
         let status = status_line(cx, handle).unwrap_or_default();
-        assert!(status.starts_with("CSV를 쓰지 못했다: "), "{status}");
-        assert!(status.ends_with(". 결과를 닫았다"), "{status}");
+        assert!(status.starts_with("CSV를 쓰지 못했습니다: "), "{status}");
+        assert!(status.ends_with(". 결과를 닫았습니다"), "{status}");
         assert!(!cancel_button_shown(cx, handle));
         // 결과를 닫았으므로 다음 실행이 그대로 돈다.
         run_sql(cx, handle, &view, "fake rows 3");
@@ -8582,8 +8598,8 @@ mod tests {
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
             Some(
-                "이전 연결(로컬 PG)의 실행을 취소했다 · \
-                 CSV 내보내기를 취소했다. 파일은 남기지 않았다"
+                "이전 연결(로컬 PG)의 실행을 취소했습니다 · CSV 내보내기를 취소했습니다. 파일은 \
+                 남기지 않았습니다"
             )
         );
     }
@@ -8603,7 +8619,7 @@ mod tests {
         assert!(!has_part(&path));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("결과가 바뀌어 CSV로 내보내지 않았다")
+            Some("결과가 바뀌어 CSV로 내보내지 않았습니다")
         );
     }
 
@@ -8651,7 +8667,7 @@ mod tests {
         assert!(cx.did_prompt_for_new_path());
         let dir = tempfile::tempdir().unwrap();
         choose_path(cx, &dir.path().join("out.csv"));
-        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈다");
+        assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈습니다");
     }
 
     #[gpui_kit::test]
@@ -9133,7 +9149,7 @@ mod tests {
         assert!(!cancel_button_shown(cx, handle));
         assert_eq!(
             shown(cx, handle, "result-notice").as_deref(),
-            Some("이전 연결(로컬 PG)의 실행을 취소했다")
+            Some("이전 연결(로컬 PG)의 실행을 취소했습니다")
         );
         settle(cx, |_| state.cancels.load(Ordering::SeqCst) > 0);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
@@ -9151,7 +9167,7 @@ mod tests {
 
         assert_eq!(
             status_line(cx, handle).as_deref(),
-            Some("오류: 연결이 끊겼습니다. 다시 연결한다")
+            Some("오류: 연결이 끊겼습니다. 다시 연결하세요")
         );
     }
 
@@ -9300,7 +9316,7 @@ mod tests {
 
         let reason = shown(cx, handle, "conn-prompt-reason").unwrap_or_default();
         assert!(
-            reason.starts_with("키체인에서 비밀번호를 읽지 못했다"),
+            reason.starts_with("키체인에서 비밀번호를 읽지 못했습니다"),
             "{reason}"
         );
         assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
@@ -9392,7 +9408,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-form-error").as_deref(),
-            Some("포트는 1~65535 숫자다")
+            Some("포트는 1~65535 사이의 숫자로 입력하세요")
         );
         assert_eq!(
             connection_status(cx, &view),
@@ -9944,7 +9960,8 @@ mod tests {
         assert_eq!(
             shown(cx, handle, failed).as_deref(),
             Some(
-                "불러오지 못했다: permission denied for schema broken (SQLSTATE 42501) · 누르면 다시 불러온다"
+                "불러오지 못했습니다: permission denied for schema broken (SQLSTATE 42501) · \
+                 누르면 다시 불러옵니다"
             )
         );
         click(cx, handle, failed);
@@ -9984,8 +10001,8 @@ mod tests {
         settle(cx, |cx| exists(cx, handle, "tree-status"));
 
         let status = shown(cx, handle, "tree-status").unwrap();
-        assert!(status.starts_with("트리 연결이 끊겼다: "), "{status}");
-        assert!(status.ends_with(" · 다시 연결하면 다시 연다"), "{status}");
+        assert!(status.starts_with("트리 연결이 끊겼습니다: "), "{status}");
+        assert!(status.ends_with(" · 다시 연결하면 새로 엽니다"), "{status}");
         let orders = tree_node(cx, &view, &["public", "orders"]);
         assert_eq!(wait_row(cx, handle, orders), "orders");
         run_sql(cx, handle, &view, "fake rows 1");
@@ -11097,7 +11114,7 @@ mod tests {
 
         assert_eq!(
             shown(cx, handle, "conn-form-error").as_deref(),
-            Some("파일 경로를 입력한다")
+            Some("파일 경로를 입력하세요")
         );
         assert_eq!(profiles(cx, &view), [] as [ConnectionProfile; 0]);
     }
@@ -11208,7 +11225,7 @@ mod tests {
         assert!(disabled(cx, handle, "conn-connect"));
         assert_eq!(
             shown(cx, handle, ("conn-target", 0usize)).as_deref(),
-            Some("연결 설정이 드라이버와 맞지 않는다: fake")
+            Some("연결 설정이 드라이버와 맞지 않습니다: fake")
         );
     }
 

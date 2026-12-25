@@ -13,9 +13,9 @@ use super::note;
 use crate::diagnostics::take_new_records;
 use crate::io_worker::IoWorker;
 
-const CRASH_TITLE: &str = "앞서 앱에서 오류가 났다";
+const CRASH_TITLE: &str = "앞서 앱에서 오류가 났습니다";
 /// 무엇이 들어 있지 않은지. 사용자가 파일을 전달해도 되는지 정할 수 있게 한다.
-const CRASH_TEXT: &str = "남긴 기록에 비밀번호, SQL, 결과 값은 없다";
+const CRASH_TEXT: &str = "남긴 기록에는 비밀번호, SQL, 결과 값이 없습니다";
 
 /// 설정 폴더(`config_dir`)에 앞 실행이 남긴 새 기록이 있으면 알린다. 찾는 일은 `io` 스레드가 앞의 일(연결 목록 읽기 등)을
 /// 마친 뒤에 해서 시작을 늦추지 않는다. 포커스는 옮기지 않는다.

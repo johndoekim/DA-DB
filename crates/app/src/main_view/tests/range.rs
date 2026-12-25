@@ -101,7 +101,7 @@ fn shift_click_selects_range_and_copies_it(cx: &mut TestAppContext) {
     shift_select(cx, handle, (1, NAME_EN), (3, EMAIL));
     press(cx, handle, "ctrl-c");
 
-    assert_eq!(wait_notice(cx, handle), "범위를 복사했다(3행 × 2열)");
+    assert_eq!(wait_notice(cx, handle), "범위를 복사했습니다(3행 × 2열)");
     assert_eq!(clipboard(cx), Some(name_and_email(2..=4)));
 }
 
@@ -128,7 +128,7 @@ fn copy_with_headers_puts_range_column_names_first(cx: &mut TestAppContext) {
     .expect("창이 열려 있다");
     cx.run_until_parked();
 
-    assert_eq!(wait_notice(cx, handle), "범위를 복사했다(2행 × 2열)");
+    assert_eq!(wait_notice(cx, handle), "범위를 복사했습니다(2행 × 2열)");
     assert_eq!(
         clipboard(cx),
         Some(format!("name_en\temail\n{}", name_and_email(1..=2)))
@@ -150,7 +150,7 @@ fn shift_arrows_grow_and_shrink_range(cx: &mut TestAppContext) {
 
     press(cx, handle, "shift-up");
     press(cx, handle, "ctrl-c");
-    assert_eq!(wait_notice(cx, handle), "범위를 복사했다(2행 × 2열)");
+    assert_eq!(wait_notice(cx, handle), "범위를 복사했습니다(2행 × 2열)");
     assert_eq!(clipboard(cx), Some(name_and_email(3..=4)));
 
     press(cx, handle, "shift-left");
@@ -173,7 +173,7 @@ fn arrow_or_click_without_shift_clears_range(cx: &mut TestAppContext) {
     press(cx, handle, "ctrl-c");
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("셀을 복사했다")
+        Some("셀을 복사했습니다")
     );
     assert_eq!(clipboard(cx).as_deref(), Some("user5@example.com"));
 
@@ -195,7 +195,7 @@ fn ctrl_shift_end_and_home_extend_to_first_and_last_row(cx: &mut TestAppContext)
 
     press(cx, handle, EXTEND_LAST);
     press(cx, handle, "ctrl-c");
-    assert_eq!(wait_notice(cx, handle), "범위를 복사했다(3행 × 1열)");
+    assert_eq!(wait_notice(cx, handle), "범위를 복사했습니다(3행 × 1열)");
     assert_eq!(clipboard(cx).as_deref(), Some("8\n9\n10"));
 
     press(cx, handle, EXTEND_FIRST);
@@ -222,7 +222,7 @@ fn right_click_inside_range_keeps_it(cx: &mut TestAppContext) {
     .expect("창이 열려 있다");
     cx.run_until_parked();
 
-    assert_eq!(wait_notice(cx, handle), "범위를 복사했다(3행 × 2열)");
+    assert_eq!(wait_notice(cx, handle), "범위를 복사했습니다(3행 × 2열)");
     assert_eq!(clipboard(cx), Some(name_and_email(2..=4)));
 }
 
@@ -268,7 +268,7 @@ fn sort_filter_move_and_new_result_clear_range(cx: &mut TestAppContext) {
     })
     .expect("창이 열려 있다");
     cx.run_until_parked();
-    assert_eq!(range_size(cx, &view), None, "거르기");
+    assert_eq!(range_size(cx, &view), None, "필터");
 
     shift_select(cx, handle, (1, NAME_EN), (3, EMAIL));
     cx.update_window(handle, |_, window, cx| {

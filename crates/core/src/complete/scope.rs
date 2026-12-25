@@ -202,7 +202,8 @@ pub(super) struct Visible {
 /// 커서에서 보이는 관계. 커서 블록부터 바깥으로, 블록 안에서는 나온 순서다. `before`는 친 단어 앞의 토큰 수다.
 #[expect(
     clippy::too_many_arguments,
-    reason = "맥락 판정의 같은 값들을 넘긴다. 묶음 구조체를 만들면 site.rs와 두 곳에 같은 칸이 생긴다"
+    reason = "맥락 판정의 같은 값들을 넘긴다. 묶음 구조체를 만들면 site.rs와 두 곳에 같은 칸이 \
+        생긴다"
 )]
 pub(super) fn visible_relations(
     sql: &str,

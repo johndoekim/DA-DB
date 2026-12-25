@@ -82,7 +82,7 @@ async fn named_instance_tells_to_use_port() {
         panic!("{err:?}");
     };
     assert!(
-        source.to_string().contains("포트를 적어 주세요"),
+        source.to_string().contains("인스턴스 포트를 입력하세요"),
         "{source}"
     );
 }

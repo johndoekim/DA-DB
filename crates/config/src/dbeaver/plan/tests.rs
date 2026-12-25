@@ -197,7 +197,7 @@ fn unsupported_and_missing_drivers_are_blocked() {
     );
     assert_eq!(
         blocked(&only_sqlite, "회계"),
-        "이 빌드에 PostgreSQL 드라이버가 없다"
+        "이 빌드에 PostgreSQL 드라이버가 없습니다"
     );
 }
 
@@ -236,7 +236,7 @@ fn url_configuration_is_read() {
     );
     let my = profile(&plan, "My").network().unwrap();
     assert_eq!((my.host.as_str(), my.port), ("my.local", 3306));
-    assert_eq!(blocked(&plan, "Bad"), "JDBC URL을 읽지 못했다");
+    assert_eq!(blocked(&plan, "Bad"), "JDBC URL을 읽지 못했습니다");
 }
 
 /// SQL Server: 지금 이름과 옛 이름의 드라이버, 세미콜론으로 잇는 URL, 인스턴스 이름, 인증 방식, 인증서 신뢰.
@@ -331,7 +331,7 @@ fn sqlserver_connections_are_read() {
     }
     assert_eq!(
         blocked(&plan, "browser"),
-        "명명된 인스턴스(sales)는 포트가 없으면 옮기지 못한다"
+        "명명된 인스턴스(sales)는 포트가 없으면 옮기지 못합니다"
     );
     let notes = |name: &str| item(&plan, name).notes.join("\n");
     assert!(!notes("new").contains("인증 방식"), "{}", notes("new"));
@@ -382,11 +382,11 @@ fn connection_types_map_to_tag() {
         assert_eq!(tag(name), ConnectionTag::Production, "{name}");
     }
     let notes = |name: &str| item(&plan, name).notes.join("\n");
-    assert!(notes("qa").contains("연결 유형 'QA': 실행 확인이 켜져 있어 운영으로 두었다"));
+    assert!(notes("qa").contains("연결 유형 'QA': 실행 확인이 켜져 있어 운영으로 두었습니다"));
     assert!(notes("check").contains("데이터 변경 확인"));
-    assert!(notes("safe").contains("운영이 아니다"));
+    assert!(notes("safe").contains("운영이 아닙니다"));
     assert!(notes("my-prod").contains("이름에 운영 표시"));
-    assert!(notes("ghost").contains("'ghost'의 정의를 찾지 못해 운영으로 두었다"));
+    assert!(notes("ghost").contains("'ghost'의 정의를 찾지 못해 운영으로 두었습니다"));
     // 판단이 기본 유형의 처음 값과 같으면 유형 알림이 없다. `prod`는 확인을 꺼도 이름으로 운영이다.
     assert!(!notes("prod").contains("연결 유형") && !notes("dev").contains("연결 유형"));
     assert_eq!(profile(&plan, "qa").tag, ConnectionTag::Production);
@@ -417,7 +417,7 @@ fn builtin_types_follow_file_definition() {
         item(&plan, "test-checked")
             .notes
             .join("\n")
-            .contains("연결 유형 'Test': 실행 확인이 켜져 있어 운영으로 두었다")
+            .contains("연결 유형 'Test': 실행 확인이 켜져 있어 운영으로 두었습니다")
     );
     assert_eq!(profile(&plan, "prod-auto").commit, CommitMode::Auto);
     assert_eq!(item(&plan, "prod-auto").tag, ConnectionTag::Production);
@@ -608,17 +608,20 @@ fn unsupported_tunnels_are_blocked() {
         None,
     );
 
-    assert_eq!(blocked(&plan, "agent"), "SSH 에이전트 인증은 옮기지 못한다");
+    assert_eq!(
+        blocked(&plan, "agent"),
+        "SSH 에이전트 인증은 옮기지 못합니다"
+    );
     assert!(blocked(&plan, "inline").contains("DBeaver 안에 저장"));
-    assert_eq!(blocked(&plan, "jump"), "SSH 점프 서버는 옮기지 못한다");
+    assert_eq!(blocked(&plan, "jump"), "SSH 점프 서버는 옮기지 못합니다");
     assert!(blocked(&plan, "remote").contains("원격 주소"));
     assert_eq!(
         blocked(&plan, "proxy"),
-        "네트워크 처리기(socks_proxy)는 옮기지 못한다"
+        "네트워크 처리기(socks_proxy)는 옮기지 못합니다"
     );
     assert!(profile(&plan, "off").ssh().is_none(), "꺼진 처리기는 무시");
     // 사용자가 없으면 대화상자와 같은 검증으로 막는다.
-    assert_eq!(blocked(&plan, "none"), "SSH 사용자를 입력한다");
+    assert_eq!(blocked(&plan, "none"), "SSH 사용자를 입력하세요");
 }
 
 /// 점프 서버 수가 없으면 DBeaver 앱은 켜진 점프 서버를 그대로 읽는다(`SSHUtils`). 수가 없어도 켜진 점프 서버가
@@ -656,8 +659,14 @@ fn jump_servers_without_count_are_blocked() {
         None,
     );
 
-    assert_eq!(blocked(&plan, "jump-flag"), "SSH 점프 서버는 옮기지 못한다");
-    assert_eq!(blocked(&plan, "jump-text"), "SSH 점프 서버는 옮기지 못한다");
+    assert_eq!(
+        blocked(&plan, "jump-flag"),
+        "SSH 점프 서버는 옮기지 못합니다"
+    );
+    assert_eq!(
+        blocked(&plan, "jump-text"),
+        "SSH 점프 서버는 옮기지 못합니다"
+    );
     assert_eq!(profile(&plan, "jump-off").ssh().unwrap().host, "bastion");
 }
 
@@ -703,7 +712,7 @@ fn tls_handler_keeps_verification() {
     }
     for name in ["require", "unknown", "my-off"] {
         assert_eq!(mode(name), TlsMode::Require, "{name}");
-        assert!(notes(name).contains("TLS는 '필수'로 옮겼다"), "{name}");
+        assert!(notes(name).contains("TLS는 '필수'로 옮겼습니다"), "{name}");
     }
     assert_eq!(mode("prefer"), TlsMode::Prefer);
     assert_eq!(mode("disable"), TlsMode::Disable);
@@ -736,7 +745,7 @@ fn network_profile_handlers_are_blocked() {
 
     assert_eq!(
         blocked(&plan, "profiled"),
-        "DBeaver 네트워크 프로필('사무실')의 설정은 옮기지 못한다"
+        "DBeaver 네트워크 프로필('사무실')의 설정은 옮기지 못합니다"
     );
     assert!(profile(&plan, "profile-off").ssh().is_none());
 }
@@ -888,7 +897,7 @@ fn notes_list_unmoved_settings() {
 
     let notes = &item(&plan, "많음").notes;
     assert!(
-        notes.contains(&"드라이버 속성 2개(connectTimeout, ssl)는 옮기지 않았다".to_owned()),
+        notes.contains(&"드라이버 속성 2개(connectTimeout, ssl)는 옮기지 않았습니다".to_owned()),
         "{notes:?}"
     );
     assert!(notes.contains(&BOOTSTRAP_NOTE.to_owned()));
@@ -909,7 +918,7 @@ fn invalid_profile_is_blocked() {
         None,
     );
 
-    assert_eq!(blocked(&plan, "주소 없음"), "호스트를 입력한다");
+    assert_eq!(blocked(&plan, "주소 없음"), "호스트를 입력하세요");
     assert_eq!(item(&plan, "주소 없음").notes, Vec::<String>::new());
 }
 

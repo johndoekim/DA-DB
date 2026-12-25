@@ -215,7 +215,7 @@ fn unreadable_workspace_is_not_overwritten(cx: &mut TestAppContext) {
     let (handle, view) = open_fixture(cx, &fixture);
 
     let shown = notice(cx, handle).unwrap_or_default();
-    assert!(shown.contains("이전 SQL 목록을 읽지 못했다"), "{shown}");
+    assert!(shown.contains("이전 SQL 목록을 읽지 못했습니다"), "{shown}");
     type_sql(cx, handle, &view, "SELECT 1;");
     pass_save_delay(cx);
     let_settle(cx);
@@ -234,7 +234,7 @@ fn second_instance_does_not_persist(cx: &mut TestAppContext) {
 
     let shown = notice(cx, handle).unwrap_or_default();
     assert!(
-        shown.contains("다른 DA-DB 창이 SQL 보존을 쓰고 있다"),
+        shown.contains("다른 DA-DB 창이 SQL 보존을 쓰고 있습니다"),
         "{shown}"
     );
     type_sql(cx, handle, &view, "SELECT 1;");

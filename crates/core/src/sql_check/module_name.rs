@@ -99,8 +99,10 @@ mod tests {
             ),
             // 앞의 주석과 줄은 그대로 둔다. 본문의 같은 이름도 건드리지 않는다.
             (
-                "-- CREATE VIEW x\r\nCREATE  /* v */ TRIGGER  old -- 이름\n ON app.t FOR INSERT AS EXEC old",
-                "-- CREATE VIEW x\r\nCREATE  /* v */ TRIGGER  app.[new v] -- 이름\n ON app.t FOR INSERT AS EXEC old",
+                "-- CREATE VIEW x\r\nCREATE  /* v */ TRIGGER  old -- 이름\n ON app.t FOR INSERT \
+                 AS EXEC old",
+                "-- CREATE VIEW x\r\nCREATE  /* v */ TRIGGER  app.[new v] -- 이름\n ON app.t FOR \
+                 INSERT AS EXEC old",
             ),
         ] {
             assert_eq!(rename_module(stored, "app", "new v", None), expected);

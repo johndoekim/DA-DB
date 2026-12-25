@@ -440,7 +440,7 @@ pub(crate) fn left_out_note(left_out: &[String]) -> String {
     }
     // 이름에 줄바꿈이 있으면 주석이 거기서 끝난다.
     let list = left_out.join(", ").replace(['\r', '\n'], " ");
-    format!("-- 이 글에 없는 것: {list}\n")
+    format!("-- 이 DDL에 없는 것: {list}\n")
 }
 
 /// 주석(`MS_Description`)을 다는 문장. `path`는 종류와 이름의 쌍이다(`SCHEMA`, `TABLE`, `COLUMN`).
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(left_out_note(&[]), "");
         assert_eq!(
             left_out_note(&["XML 인덱스 a\nDROP TABLE t".into(), "파티션".into()]),
-            "-- 이 글에 없는 것: XML 인덱스 a DROP TABLE t, 파티션\n"
+            "-- 이 DDL에 없는 것: XML 인덱스 a DROP TABLE t, 파티션\n"
         );
     }
 

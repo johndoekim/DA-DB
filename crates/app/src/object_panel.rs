@@ -45,9 +45,9 @@ pub const OBJECT_PANEL_MAX_WIDTH: Pixels = px(900.);
 pub const DDL_SHOWN_BYTES: usize = 256 << 10;
 
 /// DDL에 넣지 않는 것(#69 수행계획서 2절).
-pub const DDL_OMISSION_TEXT: &str = "소유자·권한·정책은 넣지 않는다";
+pub const DDL_OMISSION_TEXT: &str = "소유자·권한·정책은 넣지 않습니다";
 pub const LOADING_TEXT: &str = "불러오는 중…";
-pub const MISSING_TEXT: &str = "이 객체가 없다(지워졌거나 이름이 바뀌었다)";
+pub const MISSING_TEXT: &str = "이 객체가 없습니다(삭제됐거나 이름이 바뀌었습니다)";
 pub const EMPTY_TEXT: &str = "(비어 있음)";
 
 /// 목록 한 줄의 높이.
@@ -427,7 +427,7 @@ impl ObjectPanel {
 }
 
 /// 모델이 끊긴 뒤(연결을 끊었거나 다시 연결했다) 새로 불러오려 할 때의 문구.
-pub const CLOSED_TEXT: &str = "연결이 닫혀 새로고침할 수 없다";
+pub const CLOSED_TEXT: &str = "연결이 닫혀 새로고침할 수 없습니다";
 
 fn refreshable(model: &CatalogModel) -> bool {
     matches!(model.status(), CatalogStatus::Open)
@@ -455,7 +455,8 @@ pub fn shown_ddl(full: &str) -> (&str, bool) {
 /// DDL을 앞부분만 보일 때의 알림.
 pub fn cut_text() -> String {
     format!(
-        "DDL이 길어 앞부분만 보인다({} KiB, 한 줄은 {} KiB까지). 복사와 새 탭은 전체다",
+        "DDL이 길어 앞부분만 보입니다({} KiB, 한 줄은 {} KiB까지). 복사와 새 탭에는 전체가 \
+         들어갑니다",
         DDL_SHOWN_BYTES >> 10,
         VIEW_LIMITS.line_bytes >> 10
     )
@@ -464,10 +465,10 @@ pub fn cut_text() -> String {
 /// DDL을 보일 수 없는 까닭.
 pub fn gap_text(gap: DdlGap) -> &'static str {
     match gap {
-        DdlGap::NoPrivilege => "권한이 없어 DDL을 읽지 못했다",
-        DdlGap::Encrypted => "암호화해 만든 객체라 DDL을 볼 수 없다",
-        DdlGap::PartOfTable => "테이블 정의의 일부다. 테이블의 DDL을 본다",
-        DdlGap::Unsupported => "이 종류의 DDL은 보이지 않는다",
+        DdlGap::NoPrivilege => "권한이 없어 DDL을 읽지 못했습니다",
+        DdlGap::Encrypted => "암호화해 만든 객체라 DDL을 볼 수 없습니다",
+        DdlGap::PartOfTable => "테이블 정의의 일부입니다. 테이블의 DDL에서 확인하세요",
+        DdlGap::Unsupported => "이 종류의 DDL은 표시하지 않습니다",
     }
 }
 
@@ -1061,8 +1062,8 @@ mod tests {
         ]
         .map(gap_text);
         assert!(texts[0].contains("권한"));
-        assert!(texts[1].contains("테이블 정의의 일부다"));
-        assert!(texts[2].contains("보이지 않는다"));
+        assert!(texts[1].contains("테이블 정의의 일부입니다"));
+        assert!(texts[2].contains("표시하지 않습니다"));
         assert!(texts[3].contains("암호화"));
         assert!(cut_text().contains("256 KiB"));
     }

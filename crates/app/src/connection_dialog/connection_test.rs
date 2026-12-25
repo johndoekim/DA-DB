@@ -31,13 +31,13 @@ use crate::session;
 use crate::tunnel::{TunnelOpener, TunnelRequest};
 
 /// 성공한 테스트의 결과 글.
-pub const TEST_PASSED_TEXT: &str = "연결했다";
+pub const TEST_PASSED_TEXT: &str = "연결했습니다";
 /// 테스트에만 쓰는 비밀값 칸 아래의 안내.
-const ASKED_HELP: &str = "저장하지 않는다. 비워 두면 빈 값으로 테스트한다";
+const ASKED_HELP: &str = "저장하지 않습니다. 비워 두면 빈 값으로 테스트합니다";
 /// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호")가 들어간다.
 const ASKED_LABEL_WIDTH: Pixels = px(168.);
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
-const NO_DRIVER_TEXT: &str = "이 빌드에 없는 드라이버라 연결해 볼 수 없다";
+const NO_DRIVER_TEXT: &str = "이 빌드에 없는 드라이버라 연결해 볼 수 없습니다";
 
 /// 테스트한 입력. 바뀌면 결과를 버린다. 비밀값은 글 대신 해시로 든다.
 #[derive(PartialEq, Eq)]
@@ -372,7 +372,7 @@ async fn connect_once(
             // 저장된 값이 없다: 빈 값으로 연결한다(저장된 연결도 그렇게 연결하다 묻는다).
             Ok(None) => {}
             Err(err) => {
-                let text = format!("키체인에서 {}를 읽지 못했다: {err}", kind.label());
+                let text = format!("키체인에서 {}를 읽지 못했습니다: {err}", kind.label());
                 return TestOutcome::Failed(text.into());
             }
         }
@@ -400,7 +400,8 @@ async fn connect_once(
 fn failure_text(err: &ConnectError) -> String {
     match err {
         ConnectError::Ssh(SshFailure::UnknownHostKey(key)) => format!(
-            "처음 보는 SSH 서버다({}:{}, 지문 {}). 저장한 뒤 연결하면 호스트 키를 확인하고 믿을 수 있다",
+            "처음 보는 SSH 서버입니다({}:{}, 지문 {}). 저장한 뒤 연결하면 호스트 키를 확인하고 \
+             신뢰할 수 있습니다",
             key.host, key.port, key.fingerprint
         ),
         err => connect_error_text(err),
@@ -420,8 +421,9 @@ mod tests {
 
         assert_eq!(
             failure_text(&err),
-            "처음 보는 SSH 서버다(bastion.example.com:2222, 지문 SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34). \
-             저장한 뒤 연결하면 호스트 키를 확인하고 믿을 수 있다"
+            "처음 보는 SSH 서버입니다(bastion.example.com:2222, 지문 \
+             SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34). 저장한 뒤 연결하면 호스트 키를 확인하고 신뢰할 \
+             수 있습니다"
         );
     }
 }

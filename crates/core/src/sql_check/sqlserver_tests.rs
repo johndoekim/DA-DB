@@ -70,7 +70,8 @@ fn go_inside_text_does_not_split() {
 fn blank_line_before_a_statement_word_splits() {
     assert_eq!(
         statements(
-            "SELECT * FROM a\n\nSELECT * FROM b\nSELECT * FROM c\n \t\n-- 지우기\nDELETE FROM d WHERE x = 1"
+            "SELECT * FROM a\n\nSELECT * FROM b\nSELECT * FROM c\n \t\n-- 지우기\nDELETE FROM d \
+             WHERE x = 1"
         ),
         [
             "SELECT * FROM a",
@@ -158,7 +159,8 @@ fn modules_run_to_the_end_of_the_batch() {
 /// 서버는 모듈을 만든 배치의 글을 그대로 저장한다. 머리말과 끝 주석을 빼고 보내면 서버에서 사라진다.
 #[test]
 fn modules_keep_their_comments() {
-    let body = "-- 만든 사람: 가\n/* 두 줄\n머리말 */\nCREATE PROC p AS\nBEGIN\n  SELECT 1;\nEND;\n-- 바꾼 때: 어제";
+    let body = "-- 만든 사람: 가\n/* 두 줄\n머리말 */\nCREATE PROC p AS\nBEGIN\n  SELECT \
+        1;\nEND;\n-- 바꾼 때: 어제";
     let sql = format!("-- 준비\nSELECT 0 -- 끝\nGO\n\n{body}\n\nGO\n-- 나머지\nSELECT 2 -- 끝\n");
     assert_eq!(statements(&sql), ["SELECT 0", body, "SELECT 2"]);
     assert_eq!(selected(&sql), ["SELECT 0", body, "SELECT 2"]);
@@ -240,7 +242,8 @@ fn cursor_scripts_stay_together() {
 /// 나누면 보호 장치 뒤의 문장이 실행된다.
 #[test]
 fn return_guards_the_rest_of_the_batch() {
-    let guarded = "IF DB_NAME() = 'prod'\nBEGIN\n  RAISERROR('운영', 16, 1);\n  RETURN;\nEND;\n\nTRUNCATE TABLE t;\n\nDROP TABLE t";
+    let guarded = "IF DB_NAME() = 'prod'\nBEGIN\n  RAISERROR('운영', 16, 1);\n  \
+        RETURN;\nEND;\n\nTRUNCATE TABLE t;\n\nDROP TABLE t";
     let sql = format!("SELECT 0;\n{guarded}\nGO\nSELECT 1");
     assert_eq!(statements(&sql), ["SELECT 0", guarded, "SELECT 1"]);
     assert_eq!(

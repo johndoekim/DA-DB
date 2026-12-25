@@ -74,7 +74,7 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
             Ok((NetStream::Tunnel(stream), CancelRoute(cancel)))
         }
         Route::Unopened => Err(ConnectError::Ssh(SshFailure::Other(
-            "SSH 터널을 열지 않은 연결 설정이다".into(),
+            "SSH 터널을 열지 않은 연결 설정입니다".into(),
         ))),
     }
 }

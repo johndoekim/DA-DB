@@ -100,13 +100,13 @@ fn filtering_shows_notice_until_done(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("거르는 중…")
+        Some("필터 적용 중…")
     );
     assert_eq!(visible_rows(cx, &view), 10);
     cx.run_until_parked();
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("10행 중 3행이 맞는다")
+        Some("10행 중 3행이 맞습니다")
     );
     assert_eq!(visible_rows(cx, &view), 3);
     assert_eq!(live_cell(cx, &view, 0, ID).as_deref(), Some("8"));
@@ -127,14 +127,14 @@ fn filtering_open_result_stops_fetching_until_cleared(cx: &mut TestAppContext) {
     no_more_rows(cx, &view, CHUNK_ROWS);
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("받은 1,000행 중 900행이 맞는다. 거르기를 풀면 이어 받는다")
+        Some("받은 1,000행 중 900행이 맞습니다. 필터를 해제하면 이어 받습니다")
     );
 
     // 정렬도 했으면 정렬 안내 없이 거르기 안내 하나로 둘 다 풀어야 한다고 알린다.
     click_sort(cx, handle, ID);
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("받은 1,000행 중 900행이 맞는다. 정렬과 거르기를 풀면 이어 받는다")
+        Some("받은 1,000행 중 900행이 맞습니다. 정렬과 필터를 해제하면 이어 받습니다")
     );
     assert_eq!(live_cell(cx, &view, 0, ID).as_deref(), Some("1000"));
 
@@ -209,7 +209,7 @@ fn copy_follows_visible_rows(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx).as_deref(), Some("8\n9\n10"));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("열을 복사했다(3행)")
+        Some("열을 복사했습니다(3행)")
     );
 }
 
@@ -263,7 +263,7 @@ fn cell_copy_drops_pending_column_copy(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx).as_deref(), Some("2"));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("셀을 복사했다")
+        Some("셀을 복사했습니다")
     );
 }
 
@@ -373,7 +373,7 @@ fn export_closed_filtered_result_writes_visible_rows(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "CSV로 3행을 내보냈다 · 거르기에 맞는 행만 썼다",
+        "CSV로 3행을 내보냈습니다 · 필터에 맞는 행만 썼습니다",
         "보이는 행만 쓴다"
     );
     assert_eq!(csv_ids(&path), ids((1..=3).rev()));
@@ -399,8 +399,8 @@ fn export_open_filtered_result_writes_matching_rows(cx: &mut TestAppContext) {
     assert_eq!(
         status_line(cx, handle).as_deref(),
         Some(
-            "CSV로 1,505행을 내보냈다(표에는 1,000행) · 거르기에 맞는 행만 썼다 · \
-             정렬은 반영하지 않았다"
+            "CSV로 1,505행을 내보냈습니다(표에는 1,000행) · 필터에 맞는 행만 썼습니다 · 정렬은 \
+             반영하지 않았습니다"
         )
     );
     assert!(!has_part(&path));
@@ -605,7 +605,7 @@ fn number_column_rejects_text(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "filter-error").as_deref(),
-        Some("수 열은 수로 견준다(예: 10, -2.5)")
+        Some("숫자 열은 숫자로 비교하세요(예: 10, -2.5)")
     );
     assert_eq!(chips(cx, handle), Vec::<String>::new());
     assert_eq!(visible_rows(cx, &view), 10);
@@ -663,7 +663,7 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
             "복사",
             "머리글과 함께 복사",
             "내보내기…",
-            "이 값으로 거르기",
+            "이 값으로 필터",
             "이 값 빼고"
         ]
     );
@@ -672,7 +672,7 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
     assert_eq!(chips(cx, handle), ["id = 3"]);
     assert_eq!(visible_rows(cx, &view), 1);
     assert!(
-        menu_labels(cx, handle, cell_id(0, 0)).contains(&"거르기 풀기".to_owned()),
+        menu_labels(cx, handle, cell_id(0, 0)).contains(&"필터 해제".to_owned()),
         "걸렀으면 풀 수 있다"
     );
 

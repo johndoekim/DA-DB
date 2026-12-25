@@ -19,7 +19,7 @@ pub(super) const CHECK_DELAY: Duration = Duration::from_secs(10);
 /// 확인하는 스레드. 네트워크가 막혀도 설정과 파일을 맡은 스레드가 기다리지 않게 따로 띄우고, 확인이 끝나면 없앤다.
 const UPDATE_THREAD: &str = "dadb-update";
 
-const NEW_VERSION_TITLE: &str = "새 버전이 나왔다";
+const NEW_VERSION_TITLE: &str = "새 버전이 나왔습니다";
 
 /// 창이 뜨고 [`CHECK_DELAY`] 뒤에 한 번, `source`에 새 버전이 있는지 확인해 알린다. 확인하지 못하면 로그에만 남긴다.
 pub fn check_later(source: Source, window: &Window, cx: &App) {

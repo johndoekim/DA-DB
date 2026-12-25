@@ -21,7 +21,7 @@ pub const PINNED_BUDGET_BYTES: usize = 256 << 20;
 
 /// 한도에 닿아 다음 묶음을 받지 않았을 때 상태 줄에 붙는 문구.
 pub const BUDGET_HELD_TEXT: &str =
-    "결과 메모리 한도(1 GiB)에 닿아 더 받지 않는다. 다른 탭을 닫으면 이어 받는다";
+    "결과 메모리 한도(1 GiB)가 차서 더 받지 않습니다. 다른 탭을 닫으면 이어 받습니다";
 
 /// 결과 표 전체가 받은 묶음의 크기와 한도. 앱에 하나다(GPUI 전역).
 #[derive(Debug)]

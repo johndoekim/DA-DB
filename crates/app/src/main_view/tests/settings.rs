@@ -336,7 +336,7 @@ fn failed_write_is_shown_and_can_retry(cx: &mut TestAppContext) {
     click(cx, handle, "settings-save");
     settle(cx, |cx| exists(cx, handle, "settings-error"));
     let error = shown(cx, handle, "settings-error").expect("까닭이 보인다");
-    assert!(error.starts_with("설정 파일에 쓰지 못했다"), "{error}");
+    assert!(error.starts_with("설정 파일에 쓰지 못했습니다"), "{error}");
     assert!(exists(cx, handle, "settings-save"), "창은 열려 있다");
     assert!(!cx.update(|cx| AppSettings::completion(cx).space_after));
     assert!(

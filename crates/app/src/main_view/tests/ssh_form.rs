@@ -260,7 +260,7 @@ fn error_in_hidden_tab_switches_to_it(cx: &mut TestAppContext) {
     click(cx, handle, "conn-form-save");
     assert_eq!(
         shown(cx, handle, "conn-form-error").as_deref(),
-        Some("SSH 사용자를 입력한다")
+        Some("SSH 사용자를 입력하세요")
     );
     assert!(exists(cx, handle, "conn-form-ssh-user"));
 
@@ -273,7 +273,7 @@ fn error_in_hidden_tab_switches_to_it(cx: &mut TestAppContext) {
     click(cx, handle, "conn-form-save");
     assert_eq!(
         shown(cx, handle, "conn-form-error").as_deref(),
-        Some("포트는 1~65535 숫자다")
+        Some("포트는 1~65535 사이의 숫자로 입력하세요")
     );
     assert!(exists(cx, handle, "conn-form-port"));
 }
@@ -335,7 +335,7 @@ fn editing_ssh_keeps_secret_when_left_blank(cx: &mut TestAppContext) {
         "비밀값은 읽지 않는다"
     );
     let hint = cx.update(|cx| form.read(cx).ssh_form().read(cx).secret_placeholder(cx));
-    assert_eq!(hint, "비워 두면 바꾸지 않는다");
+    assert_eq!(hint, "비워 두면 바꾸지 않습니다");
 
     fill(cx, handle, &form, &[(FormField::SshUser, "ops")]);
     click(cx, handle, "conn-form-save");

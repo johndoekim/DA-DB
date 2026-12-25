@@ -84,7 +84,7 @@ fn export_dialog_writes_chosen_format(cx: &mut TestAppContext) {
     assert!(!exists(cx, handle, "export-save"), "창을 닫는다");
     choose_path(cx, &path);
 
-    assert_eq!(wait_notice(cx, handle), "JSON으로 10행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "JSON으로 10행을 내보냈습니다");
     let text = std::fs::read_to_string(&path).expect("파일이 있다");
     let rows: serde_json::Value = serde_json::from_str(&text).expect("JSON으로 읽힌다");
     let rows = rows.as_array().expect("배열이다");
@@ -109,7 +109,7 @@ fn csv_options_apply_and_are_remembered(cx: &mut TestAppContext) {
     click_export_save(cx, handle);
     choose_path(cx, &path);
 
-    assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈습니다");
     let bytes = std::fs::read(&path).expect("파일이 있다");
     assert!(!bytes.starts_with(b"\xEF\xBB\xBF"), "CP949에는 BOM이 없다");
     let (text, _, had_errors) = encoding_rs::EUC_KR.decode(&bytes);
@@ -173,7 +173,7 @@ fn sql_insert_uses_guessed_table(cx: &mut TestAppContext) {
     click_export_save(cx, handle);
     choose_path(cx, &path);
 
-    assert_eq!(wait_notice(cx, handle), "SQL INSERT로 3행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "SQL INSERT로 3행을 내보냈습니다");
     // 메모 값에 줄바꿈이 있어 문장 하나가 여러 줄일 수 있다.
     let text = std::fs::read_to_string(&path).expect("파일이 있다");
     let statements: Vec<&str> = text
@@ -220,7 +220,7 @@ fn xlsx_export_notes_cut_cells(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "XLSX로 1행을 내보냈다 · 32,767자를 넘는 칸 3개를 잘랐다"
+        "XLSX로 1행을 내보냈습니다 · 32,767자를 넘는 셀 3개를 잘랐습니다"
     );
     let bytes = std::fs::read(&path).expect("파일이 있다");
     assert!(bytes.starts_with(b"PK\x03\x04"), "ZIP 파일이다");
@@ -326,7 +326,7 @@ fn result_changed_while_export_dialog_open_skips_export(cx: &mut TestAppContext)
     assert!(!exists(cx, handle, "export-save"));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("결과가 바뀌어 CSV로 내보내지 않았다")
+        Some("결과가 바뀌어 CSV로 내보내지 않았습니다")
     );
 }
 
@@ -406,7 +406,7 @@ fn rerun_export_writes_all_rows_without_table_rows(cx: &mut TestAppContext) {
     assert_eq!(super::row_count(cx, &view), 0, "표에는 받지 않는다");
     assert_eq!(
         status_line(cx, handle).as_deref(),
-        Some("다시 실행해 CSV로 2,500행을 내보냈다")
+        Some("다시 실행해 CSV로 2,500행을 내보냈습니다")
     );
     settle(cx, |_| {
         dadb_config::read_history(fixture.dir.path()).is_ok_and(|entries| entries.len() >= 2)
@@ -484,7 +484,8 @@ fn rerun_export_keeps_filters_and_notes_sort(cx: &mut TestAppContext) {
     assert_eq!(
         status_line(cx, handle).as_deref(),
         Some(
-            "다시 실행해 CSV로 10행을 내보냈다 · 거르기에 맞는 행만 썼다 · 정렬은 반영하지 않았다"
+            "다시 실행해 CSV로 10행을 내보냈습니다 · 필터에 맞는 행만 썼습니다 · 정렬은 반영하지 \
+             않았습니다"
         )
     );
 }
@@ -517,7 +518,7 @@ fn rerun_export_cancel_leaves_no_part(cx: &mut TestAppContext) {
     assert!(!has_part(&path));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("CSV 내보내기를 취소했다. 파일은 남기지 않았다")
+        Some("CSV 내보내기를 취소했습니다. 파일은 남기지 않았습니다")
     );
 }
 
@@ -536,7 +537,7 @@ fn rerun_export_without_rows_leaves_no_file(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "다시 실행해 결과를 받지 못해 CSV로 내보내지 않았다"
+        "다시 실행한 결과를 받지 못해 CSV로 내보내지 않았습니다"
     );
     assert!(
         matches!(query_state(cx, &view), QueryState::Failed { .. }),
@@ -561,7 +562,7 @@ fn rerun_export_with_changed_columns_fills_table(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "다시 실행한 결과의 열이 달라 CSV로 내보내지 않았다. 결과는 표에 받는다"
+        "다시 실행한 결과의 열이 달라 CSV로 내보내지 않았습니다. 결과는 표에 받습니다"
     );
     settle(cx, |cx| super::row_count(cx, &view) > 0);
     assert!(
@@ -596,11 +597,11 @@ fn rerun_export_of_server_sorted_result_reruns_wrapped_sql(cx: &mut TestAppConte
     );
     assert_eq!(
         status_line(cx, handle).as_deref(),
-        Some("다시 실행해 CSV로 2,500행을 내보냈다")
+        Some("다시 실행해 CSV로 2,500행을 내보냈습니다")
     );
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("서버에서 정렬했다(id 내림차순)")
+        Some("서버에서 정렬했습니다(id 내림차순)")
     );
     assert_eq!(tab_labels(cx, &view), ["1: select fake rows 2500"]);
     assert_eq!(super::row_count(cx, &view), 0);
@@ -623,7 +624,7 @@ fn sql_insert_writes_korean_table_name_as_typed(cx: &mut TestAppContext) {
     click_export_save(cx, handle);
     choose_path(cx, &path);
 
-    assert_eq!(wait_notice(cx, handle), "SQL INSERT로 1행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "SQL INSERT로 1행을 내보냈습니다");
     let text = std::fs::read_to_string(&path).expect("파일이 있다");
     assert!(
         text.starts_with("INSERT INTO 사용자_복사 (id, name_ko,"),

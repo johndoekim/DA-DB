@@ -60,9 +60,9 @@ impl Serialize for ConnectionId {
 impl<'de> Deserialize<'de> for ConnectionId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse::<u64>()
-            .map(ConnectionId)
-            .map_err(|_| serde::de::Error::custom(format!("id는 10진 숫자 문자열이다: {text:?}")))
+        text.parse::<u64>().map(ConnectionId).map_err(|_| {
+            serde::de::Error::custom(format!("id는 10진 숫자 문자열이어야 합니다: {text:?}"))
+        })
     }
 }
 
@@ -140,11 +140,11 @@ impl TlsKind {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            TlsKind::Disable => "암호화하지 않는다",
-            TlsKind::Prefer => "서버가 받으면 암호화한다. 인증서는 검증하지 않는다",
-            TlsKind::Require => "암호화한다. 인증서를 검증하지 않아 가로채기는 막지 못한다",
-            TlsKind::VerifyCa => "CA 파일로 인증서를 검증한다. 호스트 이름은 보지 않는다",
-            TlsKind::VerifyFull => "인증서와 호스트 이름을 검증한다",
+            TlsKind::Disable => "암호화하지 않습니다",
+            TlsKind::Prefer => "서버가 받으면 암호화합니다. 인증서는 검증하지 않습니다",
+            TlsKind::Require => "암호화합니다. 인증서를 검증하지 않아 가로채기는 막지 못합니다",
+            TlsKind::VerifyCa => "CA 파일로 인증서를 검증합니다. 호스트 이름은 확인하지 않습니다",
+            TlsKind::VerifyFull => "인증서와 호스트 이름을 검증합니다",
         }
     }
 }
@@ -445,19 +445,21 @@ impl FieldError {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Self::EmptyHost => "호스트를 입력한다",
-            Self::BadHost => "호스트에는 주소만 쓴다(사용자, 비밀번호, '://' 없이)",
-            Self::BadPort => "포트는 1~65535 숫자다",
-            Self::CaFileRequired => "CA만 검증하려면 CA 파일을 지정한다",
-            Self::EmptyPath => "파일 경로를 입력한다",
-            Self::EmptySshHost => "SSH 호스트를 입력한다",
-            Self::BadSshHost => "SSH 호스트에는 주소만 쓴다(사용자와 '://' 없이)",
-            Self::BadSshPort => "SSH 포트는 1~65535 숫자다",
-            Self::EmptySshUser => "SSH 사용자를 입력한다",
-            Self::EmptyKeyFile => "개인 키 파일을 지정한다",
-            Self::SocketWithSsh => "SSH 터널로는 소켓 경로에 연결할 수 없다. 호스트 이름을 쓴다",
-            Self::RelativeCaFile => "CA 파일은 절대 경로로 쓴다(~로 시작해도 된다)",
-            Self::RelativeKeyFile => "키 파일은 절대 경로로 쓴다(~로 시작해도 된다)",
+            Self::EmptyHost => "호스트를 입력하세요",
+            Self::BadHost => "호스트에는 주소만 입력하세요(사용자, 비밀번호, '://' 없이)",
+            Self::BadPort => "포트는 1~65535 사이의 숫자로 입력하세요",
+            Self::CaFileRequired => "CA만 검증하려면 CA 파일을 지정하세요",
+            Self::EmptyPath => "파일 경로를 입력하세요",
+            Self::EmptySshHost => "SSH 호스트를 입력하세요",
+            Self::BadSshHost => "SSH 호스트에는 주소만 입력하세요(사용자와 '://' 없이)",
+            Self::BadSshPort => "SSH 포트는 1~65535 사이의 숫자로 입력하세요",
+            Self::EmptySshUser => "SSH 사용자를 입력하세요",
+            Self::EmptyKeyFile => "개인 키 파일을 지정하세요",
+            Self::SocketWithSsh => {
+                "SSH 터널로는 소켓 경로에 연결할 수 없습니다. 호스트 이름을 입력하세요"
+            }
+            Self::RelativeCaFile => "CA 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+            Self::RelativeKeyFile => "키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
         }
     }
 
@@ -1044,11 +1046,11 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "암호화하지 않는다",
-                "서버가 받으면 암호화한다. 인증서는 검증하지 않는다",
-                "암호화한다. 인증서를 검증하지 않아 가로채기는 막지 못한다",
-                "CA 파일로 인증서를 검증한다. 호스트 이름은 보지 않는다",
-                "인증서와 호스트 이름을 검증한다",
+                "암호화하지 않습니다",
+                "서버가 받으면 암호화합니다. 인증서는 검증하지 않습니다",
+                "암호화합니다. 인증서를 검증하지 않아 가로채기는 막지 못합니다",
+                "CA 파일로 인증서를 검증합니다. 호스트 이름은 확인하지 않습니다",
+                "인증서와 호스트 이름을 검증합니다",
             ]
         );
     }
@@ -1101,13 +1103,16 @@ mod tests {
 
     #[test]
     fn field_error_texts() {
-        assert_eq!(FieldError::EmptyHost.text(), "호스트를 입력한다");
-        assert_eq!(FieldError::BadPort.text(), "포트는 1~65535 숫자다");
+        assert_eq!(FieldError::EmptyHost.text(), "호스트를 입력하세요");
+        assert_eq!(
+            FieldError::BadPort.text(),
+            "포트는 1~65535 사이의 숫자로 입력하세요"
+        );
         assert_eq!(
             FieldError::CaFileRequired.text(),
-            "CA만 검증하려면 CA 파일을 지정한다"
+            "CA만 검증하려면 CA 파일을 지정하세요"
         );
-        assert_eq!(FieldError::EmptyPath.text(), "파일 경로를 입력한다");
+        assert_eq!(FieldError::EmptyPath.text(), "파일 경로를 입력하세요");
     }
 
     #[test]

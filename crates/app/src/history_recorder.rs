@@ -34,7 +34,7 @@ pub const MAX_RECORDED_STATEMENTS: usize = 1_000;
 /// 연결마다 드는 끝나지 않은 실행 수.
 const MAX_OPEN_RUNS: usize = 4;
 /// 값을 가린 문장의 실패 문구 대신 남기는 글. 서버 에러면 뒤에 SQLSTATE와 에러 번호를 붙인다.
-pub const HIDDEN_ERROR: &str = "비밀값을 가린 문장이라 실패 문구는 남기지 않았다";
+pub const HIDDEN_ERROR: &str = "비밀값을 가린 문장이라 실패 문구는 남기지 않았습니다";
 
 /// 기록할 실행의 번호와 연결.
 #[derive(Debug, Clone)]
@@ -386,8 +386,8 @@ impl RunState {
             Some(prepared) => (prepared.sql.clone(), prepared.truncated),
             None if settled == Settled::RunEnded => (
                 format!(
-                    "-- 문장 {}개 중 {}번째에서 끝났다. 앞 {MAX_RECORDED_STATEMENTS}개 뒤의 문장은 글을 \
-                     남기지 않는다",
+                    "-- 문장 {}개 중 {}번째에서 끝났습니다. 문장 내용은 앞 \
+                     {MAX_RECORDED_STATEMENTS}개까지만 남깁니다",
                     self.count,
                     pending.index + 1
                 ),
@@ -461,7 +461,7 @@ fn failure(error: &QueryError, rows: u64, text: ErrorText) -> HistoryResult {
         (QueryError::Server(server), ErrorText::CodesOnly) => {
             let codes: Vec<String> = [
                 (!server.sqlstate.is_empty()).then(|| format!("SQLSTATE {}", server.sqlstate)),
-                server.native_code.map(|code| format!("에러 {code}")),
+                server.native_code.map(|code| format!("오류 {code}")),
             ]
             .into_iter()
             .flatten()

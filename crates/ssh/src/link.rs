@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 /// 끊긴 까닭의 앞 문구. 화면이 이 문구로 시작하는 원인을 보인다.
-const LOST: &str = "SSH 터널이 끊겼다";
+const LOST: &str = "SSH 터널이 끊겼습니다";
 
 #[derive(Debug, Clone)]
 enum State {

@@ -28,25 +28,25 @@ pub const FORMAT_VERSION: u32 = 7;
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
 /// 파일 첫 줄. 손으로 여는 사람에게 비밀번호가 여기 없다는 것을 알린다.
-const NOTICE: &str = "# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.";
+const NOTICE: &str = "# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있습니다.";
 
 /// 연결 목록을 읽지 못했다. 이 에러가 난 파일은 덮어쓰지 않는다.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// 파일을 읽지 못했다.
-    #[error("파일을 읽지 못했다: {0}")]
+    #[error("파일을 읽지 못했습니다: {0}")]
     Io(#[source] io::Error),
     /// TOML 문법이 틀렸다.
     #[error("TOML 문법 오류: {0}")]
     Syntax(String),
     /// 이 앱보다 새 버전의 앱이 쓴 파일이다.
-    #[error("더 새 버전의 앱이 쓴 파일이다(version {found})")]
+    #[error("상위 버전의 앱이 쓴 파일입니다(version {found})")]
     NewerVersion {
         /// 파일의 `version`.
         found: i64,
     },
     /// 문법은 맞지만 형식이 다르다(버전 없음, 모르는 칸, 겹치는 id 등).
-    #[error("형식이 맞지 않는다: {0}")]
+    #[error("형식이 맞지 않습니다: {0}")]
     Format(String),
 }
 
@@ -54,10 +54,10 @@ pub enum LoadError {
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
     /// 파일을 쓰지 못했다.
-    #[error("파일을 쓰지 못했다: {0}")]
+    #[error("파일을 쓰지 못했습니다: {0}")]
     Io(#[source] io::Error),
     /// 이 앱이 읽거나 쓴 뒤 다른 곳(다른 앱, 편집기)에서 파일이 바뀌었다. 덮어쓰지 않는다.
-    #[error("다른 곳에서 파일이 바뀌었다")]
+    #[error("다른 곳에서 파일이 바뀌었습니다")]
     Changed,
 }
 
@@ -243,7 +243,8 @@ impl SshRecord {
             },
             (SshAuthKind::Password, Some(_)) | (SshAuthKind::Key, None) => {
                 return Err(LoadError::Format(format!(
-                    "{number}번째 연결: ssh의 key_file은 auth = \"key\"에서만, 그때는 반드시 쓴다"
+                    "{number}번째 연결: ssh의 key_file은 auth = \"key\"일 때만 쓰며 그때는 반드시 \
+                     있어야 합니다"
                 )));
             }
         };
@@ -317,18 +318,19 @@ impl ProfileRecord {
                 || self.ssh.is_some();
             if network_fields {
                 return Err(format(
-                    "path와 host를 함께 쓸 수 없다(파일 항목에는 host, port, user, database, password, tls, ssh가 없다)",
+                    "path와 host를 함께 쓸 수 없습니다(파일 항목에는 host, port, user, database, \
+                     password, tls, ssh가 없습니다)",
                 ));
             }
             ProfileTarget::File {
                 path: PathBuf::from(clean_path(&path)),
             }
         } else {
-            let missing = |field: &str| format(&format!("{field} 칸이 없다"));
+            let missing = |field: &str| format(&format!("{field} 항목이 없습니다"));
             let ssh = self.ssh.map(|ssh| ssh.into_profile(number)).transpose()?;
             let host = self.host.ok_or_else(|| missing("host"))?;
             if ssh.is_some() && host.starts_with('/') {
-                return Err(format("소켓 경로(host)와 ssh를 함께 쓸 수 없다"));
+                return Err(format("소켓 경로(host)와 ssh를 함께 쓸 수 없습니다"));
             }
             ProfileTarget::Network(NetworkProfile {
                 tls: network_tls(
@@ -370,11 +372,11 @@ fn network_tls(kind: TlsKind, ca_file: Option<&str>, number: usize) -> Result<Tl
         (TlsKind::Require, None) => Ok(TlsMode::Require),
         (TlsKind::VerifyCa, Some(ca_file)) => Ok(TlsMode::VerifyCa { ca_file }),
         (TlsKind::VerifyCa, None) => Err(LoadError::Format(format!(
-            "{number}번째 연결: tls = \"verify-ca\"에는 tls_ca_file이 있어야 한다"
+            "{number}번째 연결: tls = \"verify-ca\"에는 tls_ca_file이 있어야 합니다"
         ))),
         (TlsKind::VerifyFull, ca_file) => Ok(TlsMode::VerifyFull { ca_file }),
         (TlsKind::Disable | TlsKind::Prefer | TlsKind::Require, Some(_)) => Err(LoadError::Format(
-            format!("{number}번째 연결: tls_ca_file은 tls가 verify-ca, verify-full일 때만 쓴다"),
+            format!("{number}번째 연결: tls_ca_file은 tls가 verify-ca, verify-full일 때만 씁니다"),
         )),
     }
 }
@@ -404,15 +406,17 @@ pub fn parse_connections(text: &str) -> Result<ConnectionList, LoadError> {
         })
     })?;
     let version = match table.get("version") {
-        None => return Err(LoadError::Format("version이 없다".into())),
+        None => return Err(LoadError::Format("version이 없습니다".into())),
         Some(toml::Value::Integer(found)) if *found > i64::from(FORMAT_VERSION) => {
             return Err(LoadError::NewerVersion { found: *found });
         }
         Some(toml::Value::Integer(found)) if *found < 1 => {
-            return Err(LoadError::Format(format!("version은 1 이상이다: {found}")));
+            return Err(LoadError::Format(format!(
+                "version은 1 이상이어야 합니다: {found}"
+            )));
         }
         Some(toml::Value::Integer(found)) => *found,
-        Some(_) => return Err(LoadError::Format("version은 정수다".into())),
+        Some(_) => return Err(LoadError::Format("version은 정수여야 합니다".into())),
     };
     check_secret_fields(&table)?;
     if version < 5 {
@@ -445,7 +449,7 @@ pub fn parse_connections(text: &str) -> Result<ConnectionList, LoadError> {
     let mut seen = HashSet::new();
     if let Some((profile, _)) = entries.iter().find(|(p, _)| !seen.insert(p.id)) {
         return Err(LoadError::Format(format!(
-            "id {}가 두 번 나온다",
+            "id {}가 두 번 나옵니다",
             profile.id
         )));
     }
@@ -472,7 +476,7 @@ fn upgrade_v1(table: &mut toml::Table) -> Result<(), LoadError> {
         };
         if connection.contains_key("tls") || connection.contains_key("tls_ca_file") {
             return Err(LoadError::Format(format!(
-                "{number}번째 연결: version 1 파일에는 tls 칸이 없다"
+                "{number}번째 연결: version 1 파일에는 tls 항목이 없습니다"
             )));
         }
         connection.insert("tls".into(), toml::Value::String("disable".into()));
@@ -495,7 +499,7 @@ fn upgrade_v2(table: &mut toml::Table) -> Result<(), LoadError> {
         };
         if connection.contains_key("access") || connection.contains_key("tag") {
             return Err(LoadError::Format(format!(
-                "{number}번째 연결: version 2 파일에는 access, tag 칸이 없다"
+                "{number}번째 연결: version 2 파일에는 access, tag 항목이 없습니다"
             )));
         }
         connection.insert("access".into(), toml::Value::String("read-write".into()));
@@ -519,7 +523,7 @@ fn upgrade_v5(table: &mut toml::Table, version: i64) -> Result<(), LoadError> {
         };
         if connection.contains_key("commit") {
             return Err(LoadError::Format(format!(
-                "{number}번째 연결: version {version} 파일에는 commit 칸이 없다"
+                "{number}번째 연결: version {version} 파일에는 commit 항목이 없습니다"
             )));
         }
         connection.insert("commit".into(), toml::Value::String("auto".into()));
@@ -550,7 +554,8 @@ fn check_secret_fields(table: &toml::Table) -> Result<(), LoadError> {
             };
             if !valid {
                 return Err(LoadError::Format(format!(
-                    "{}번째 연결의 {field}은(는) \"keychain\" 또는 \"ask\"만 쓴다. 비밀번호 자체는 이 파일에 두지 않는다",
+                    "{}번째 연결의 {field}은(는) \"keychain\" 또는 \"ask\"만 씁니다. 비밀번호 \
+                     자체는 이 파일에 두지 않습니다",
                     index + 1
                 )));
             }
@@ -570,7 +575,7 @@ fn refuse_ssh(table: &toml::Table, version: i64) -> Result<(), LoadError> {
         .position(|connection| connection.get("ssh").is_some())
     {
         Some(index) => Err(LoadError::Format(format!(
-            "{}번째 연결: version {version} 파일에는 ssh 칸이 없다",
+            "{}번째 연결: version {version} 파일에는 ssh 항목이 없습니다",
             index + 1
         ))),
         None => Ok(()),
@@ -582,7 +587,7 @@ fn refuse_ssh(table: &toml::Table, version: i64) -> Result<(), LoadError> {
 fn refuse_folders(table: &toml::Table, version: i64) -> Result<(), LoadError> {
     if table.contains_key("folders") {
         return Err(LoadError::Format(format!(
-            "version {version} 파일에는 folders 표가 없다"
+            "version {version} 파일에는 folders 표가 없습니다"
         )));
     }
     let Some(toml::Value::Array(connections)) = table.get("connections") else {
@@ -593,7 +598,7 @@ fn refuse_folders(table: &toml::Table, version: i64) -> Result<(), LoadError> {
         .position(|connection| connection.get("folder").is_some())
     {
         Some(index) => Err(LoadError::Format(format!(
-            "{}번째 연결: version {version} 파일에는 folder 칸이 없다",
+            "{}번째 연결: version {version} 파일에는 folder 항목이 없습니다",
             index + 1
         ))),
         None => Ok(()),
@@ -1176,7 +1181,7 @@ tls = "disable"
 
         assert_eq!(
             text.lines().next(),
-            Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.")
+            Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있습니다.")
         );
         assert!(text.contains("version = 7"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
@@ -1326,7 +1331,8 @@ tls = "disable"
         let v6 = render_connections(&foldered()).replace("version = 7", "version = 6");
         let err = parse_profiles(&v6).unwrap_err();
         assert!(
-            matches!(&err, LoadError::Format(text) if text == "version 6 파일에는 folders 표가 없다"),
+            matches!(&err, LoadError::Format(text) if text == "version 6 파일에는 folders 표가 \
+                없습니다"),
             "{err:?}"
         );
 
@@ -1339,7 +1345,8 @@ tls = "disable"
         assert!(without_table.contains("folder = "), "{without_table}");
         let err = parse_profiles(&without_table).unwrap_err();
         assert!(
-            matches!(&err, LoadError::Format(text) if text == "1번째 연결: version 6 파일에는 folder 칸이 없다"),
+            matches!(&err, LoadError::Format(text) if text == "1번째 연결: version 6 파일에는 \
+                folder 항목이 없습니다"),
             "{err:?}"
         );
     }
@@ -1350,19 +1357,19 @@ tls = "disable"
         let cases = [
             (
                 text.replace("parent = \"10\"", "parent = \"99\""),
-                "2번째 폴더: 위 폴더 99가 없다",
+                "2번째 폴더: 상위 폴더 99가 없습니다",
             ),
             (
                 text.replace("parent = \"10\"", "parent = \"11\""),
-                "2번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)",
+                "2번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)",
             ),
             (
                 text.replacen("folder = \"10\"", "folder = \"77\"", 1),
-                "1번째 연결: 폴더 77가 없다",
+                "1번째 연결: 폴더 77가 없습니다",
             ),
             (
                 text.replace("id = \"11\"", "id = \"10\""),
-                "폴더 id 10가 두 번 나온다",
+                "폴더 id 10가 두 번 나옵니다",
             ),
             (
                 text.replacen("name = \"운영\"", "name = \"운영\"\ncolor = \"red\"", 1),
@@ -1532,7 +1539,7 @@ user = "dev"
     fn bad_ssh_tables_are_refused() {
         let cases = [
             (
-                "키 방식인데 키 파일이 없다",
+                "키 방식인데 키 파일이 없습니다",
                 "auth = \"key\"\nsecret = \"ask\"",
             ),
             (

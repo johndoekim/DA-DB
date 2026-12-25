@@ -53,7 +53,11 @@ impl Login {
             .await
             .map_err(|_| {
                 SshFailure::Unreachable(
-                    format!("{}초 안에 로그인을 마치지 못했다", LOGIN_TIMEOUT.as_secs()).into(),
+                    format!(
+                        "{}초 안에 로그인을 마치지 못했습니다",
+                        LOGIN_TIMEOUT.as_secs()
+                    )
+                    .into(),
                 )
             })?
     }
@@ -82,7 +86,7 @@ impl Login {
         if !state.log_in() {
             // 서버에는 닿았다. `Unreachable`의 "호스트와 포트를 확인한다"는 맞지 않는다.
             return Err(SshFailure::Other(
-                "인증 직후 SSH 서버가 연결을 끊었다".into(),
+                "인증 직후 SSH 서버가 연결을 끊었습니다".into(),
             ));
         }
         Ok(session)
@@ -110,7 +114,9 @@ impl Login {
                 finish(session, result)
             }
             (SshAuth::Password(password), _) => password_login(session, user, password).await,
-            (SshAuth::KeyFile { .. }, None) => Err(SshFailure::Other("키를 읽지 않았다".into())),
+            (SshAuth::KeyFile { .. }, None) => {
+                Err(SshFailure::Other("키를 읽지 않았습니다".into()))
+            }
         }
     }
 }
@@ -240,7 +246,7 @@ fn finish(session: &Session, result: AuthResult) -> Result<(), SshFailure> {
 /// 인증이 거절됐다. 세션이 끊겨도 `russh`는 받는 방식이 없는 거절로 알리므로 가려낸다.
 fn rejected(session: &Session, methods: &MethodSet) -> SshFailure {
     if session.is_closed() {
-        return auth_interrupted(&"SSH 서버가 인증하는 중에 연결을 닫았다");
+        return auth_interrupted(&"SSH 서버가 인증 중에 연결을 끊었습니다");
     }
     SshFailure::AuthRejected {
         accepted: methods
@@ -262,7 +268,7 @@ fn handshake_failure(err: ClientError) -> SshFailure {
         ClientError::Ssh(
             err @ (russh::Error::HUP | russh::Error::Disconnect | russh::Error::Version),
         ) => SshFailure::Unreachable(
-            format!("SSH 서버의 응답이 아니거나 연결이 바로 닫혔다({err})").into(),
+            format!("SSH 서버의 응답이 아니거나 연결이 바로 끊겼습니다({err})").into(),
         ),
         ClientError::Ssh(err) => SshFailure::Other(Box::new(err)),
     }
@@ -375,7 +381,7 @@ impl Drop for SshClient {
     /// `russh`는 소켓을 닫다 실패하면 `disconnected`를 부르지 않는다. 세션이 끝나면 늘 버려지므로 여기서도 알린다.
     /// 채널보다 먼저 버려져, 채널이 끝난 것을 본 쪽은 까닭을 볼 수 있다.
     fn drop(&mut self) {
-        self.lost("네트워크나 SSH 서버가 연결을 끊었다");
+        self.lost("네트워크나 SSH 서버가 연결을 끊었습니다");
     }
 }
 
@@ -406,15 +412,15 @@ impl client::Handler for SshClient {
     ) -> Result<(), Self::Error> {
         let text = match reason {
             DisconnectReason::ReceivedDisconnect(info) => {
-                format!("SSH 서버가 연결을 닫았다({})", info.message)
+                format!("SSH 서버가 연결을 끊었습니다({})", info.message)
             }
             DisconnectReason::Error(ClientError::Ssh(russh::Error::KeepaliveTimeout)) => {
-                "SSH 서버가 응답하지 않는다".to_owned()
+                "SSH 서버가 응답하지 않습니다".to_owned()
             }
             // 소켓의 에러는 받는 버퍼를 거치며 끝(EOF)이 된다.
             DisconnectReason::Error(ClientError::Ssh(
                 russh::Error::IO(_) | russh::Error::Disconnect | russh::Error::HUP,
-            )) => "네트워크나 SSH 서버가 연결을 끊었다".to_owned(),
+            )) => "네트워크나 SSH 서버가 연결을 끊었습니다".to_owned(),
             DisconnectReason::Error(ClientError::Ssh(err)) => err.to_string(),
             DisconnectReason::Error(ClientError::HostKey(failure)) => failure.to_string(),
         };

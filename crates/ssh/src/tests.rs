@@ -587,11 +587,11 @@ async fn losing_one_session_closes_the_other() {
                 .await
                 .expect("끊김을 알아야 한다");
             let err = read.expect_err("끝이 아니라 에러여야 한다").to_string();
-            assert!(err.starts_with("SSH 터널이 끊겼다"), "{err}");
+            assert!(err.starts_with("SSH 터널이 끊겼습니다"), "{err}");
         }
         for tunnel in [&editor, &tree] {
             let lost = tunnel.lost().expect("끊긴 까닭이 있어야 한다");
-            assert!(lost.starts_with("SSH 터널이 끊겼다"), "{lost}");
+            assert!(lost.starts_with("SSH 터널이 끊겼습니다"), "{lost}");
             let failure = expect_failure(tunnel.connect_cancel("echo", 5432).await);
             assert!(matches!(failure, SshFailure::Lost(_)), "{failure:?}");
         }
@@ -741,7 +741,7 @@ async fn drop_right_after_auth_is_a_failure() {
 
         assert_eq!(server.count("dropped after auth"), 1, "{login}");
         let after_auth = matches!(&failure, SshFailure::Other(source)
-            if source.to_string() == "인증 직후 SSH 서버가 연결을 끊었다");
+            if source.to_string() == "인증 직후 SSH 서버가 연결을 끊었습니다");
         assert!(
             after_auth || matches!(failure, SshFailure::Lost(_)),
             "{login}: {failure:?}"

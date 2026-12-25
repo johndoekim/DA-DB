@@ -179,10 +179,10 @@ impl OriginName {
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ResultError {
     /// 열이 하나도 없다.
-    #[error("열이 하나도 없는 결과 묶음은 만들 수 없다")]
+    #[error("열이 하나도 없는 결과 묶음은 만들 수 없습니다")]
     ZeroWidth,
     /// 값 개수가 열 수의 배수가 아니다.
-    #[error("값 {len}개는 열 {width}개로 나누어떨어지지 않는다")]
+    #[error("값 {len}개는 열 {width}개로 나누어떨어지지 않습니다")]
     RaggedChunk {
         /// 열 수.
         width: usize,
@@ -190,7 +190,7 @@ pub enum ResultError {
         len: usize,
     },
     /// 묶음의 열 수가 결과의 열 수와 다르다.
-    #[error("결과의 열은 {expected}개인데 묶음의 열은 {actual}개다")]
+    #[error("결과의 열은 {expected}개인데 묶음의 열은 {actual}개입니다")]
     WidthMismatch {
         /// 결과의 열 수.
         expected: usize,

@@ -127,7 +127,9 @@ impl CancelHandle for PgCancelHandle {
         // 닿지 않거나 닫지 않는 상대(죽은 포트 포워딩)에서 끝없이 기다리지 않는다.
         tokio::time::timeout(CONNECT_TIMEOUT, self.send())
             .await
-            .map_err(|_| CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았다".into()))?
+            .map_err(|_| {
+                CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았습니다".into())
+            })?
     }
 }
 

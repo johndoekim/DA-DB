@@ -58,7 +58,7 @@ fn server_sort_reruns_wrapped_statement(cx: &mut TestAppContext) {
     assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("2500"));
     assert_eq!(
         shown(cx, handle, "tab-status").as_deref(),
-        Some("서버에서 정렬했다(id 내림차순)")
+        Some("서버에서 정렬했습니다(id 내림차순)")
     );
     assert!(
         !exists(cx, handle, "server-sort"),
@@ -78,7 +78,7 @@ fn server_sort_reruns_wrapped_statement(cx: &mut TestAppContext) {
     assert_eq!(executed(&state).last(), Some(&wrapped(ROWS, "3 ASC")));
     let notice = shown(cx, handle, "tab-status").unwrap_or_default();
     assert!(
-        notice.starts_with("서버에서 정렬했다(") && notice.ends_with(" 오름차순)"),
+        notice.starts_with("서버에서 정렬했습니다(") && notice.ends_with(" 오름차순)"),
         "{notice}"
     );
 }

@@ -229,7 +229,7 @@ fn type_info(cursor: &mut Cursor<'_>) -> Result<Type, ReadError> {
             cursor.long_text()?;
             Type::Udt { name }
         }
-        _ => return Err(ReadError::Invalid("모르는 열 타입이다")),
+        _ => return Err(ReadError::Invalid("모르는 열 타입입니다")),
     })
 }
 
@@ -266,7 +266,7 @@ fn decimal(name: &'static str, cursor: &mut Cursor<'_>) -> Result<Type, ReadErro
 pub(crate) fn scale(cursor: &mut Cursor<'_>) -> Result<u8, ReadError> {
     match cursor.u8()? {
         scale @ 0..=7 => Ok(scale),
-        _ => Err(ReadError::Invalid("시각의 소수 자릿수가 7을 넘는다")),
+        _ => Err(ReadError::Invalid("시각의 소수 자릿수가 7을 넘습니다")),
     }
 }
 

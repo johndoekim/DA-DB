@@ -63,16 +63,16 @@ const PORT_WIDTH: Pixels = px(70.);
 
 const DEFAULT_HOST: &str = "localhost";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
-const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않는다";
+const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않습니다";
 const CLEAR_PASSWORD_LABEL: &str = "빈 비밀번호로 바꾸기";
-const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않는다. 연결할 때 묻는다";
-const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 보인다";
-const READ_ONLY_HELP: &str = "DB가 쓰기를 거절한다. 실수를 막는 장치이고 DB 권한을 대신하지 않는다";
-const MANUAL_COMMIT_HELP: &str =
-    "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남는다. 연결한 동안 에디터 위에서 바꿀 수 있다";
+const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않습니다. 연결할 때 묻습니다";
+const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 표시합니다";
+const READ_ONLY_HELP: &str = "DB가 쓰기를 거부합니다. 실수 방지용이며 DB 권한을 대신하지 않습니다";
+const MANUAL_COMMIT_HELP: &str = "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남습니다. 연결된 \
+    동안 에디터 위에서 바꿀 수 있습니다";
 /// 읽기 전용이면 수동 커밋 칸 아래에 보인다(#63 최종 검토). 칸의 값은 남아 읽기 전용을 끄면 그 값으로 연결한다.
 const MANUAL_COMMIT_READ_ONLY_HELP: &str =
-    "읽기 전용 연결은 자동 커밋으로 연결한다. 조회가 트랜잭션을 열어 잠금을 쥔 채 남지 않게 한다";
+    "읽기 전용이면 자동 커밋으로 연결합니다. 조회로 열린 트랜잭션이 잠금을 쥔 채 남지 않게 합니다";
 
 /// 이름 목록에서 하나를 고르는 상자의 상태. TLS 모드는 [`TlsKind::ALL`]의 이름, DB는 드라이버 이름이다.
 type NameSelect = SelectState<SearchableVec<&'static str>>;
@@ -215,7 +215,7 @@ enum FileNote {
 const NEW_FILE_NAME: &str = "새 DB.sqlite";
 /// 고른 경로에 파일이 이미 있다. 그 파일은 건드리지 않았다.
 const FILE_EXISTS_TEXT: &str =
-    "이미 있는 파일이라 만들지 않았다. 그 파일을 쓰려면 찾아보기로 고른다";
+    "이미 있는 파일이라 만들지 않았습니다. 그 파일을 쓰려면 찾아보기로 선택하세요";
 
 fn input(
     value: &str,
@@ -840,8 +840,8 @@ fn tls_index(kind: TlsKind) -> usize {
 /// CA 파일 입력란의 안내. 검증 모드가 아니면 쓸 수 없는 칸이라 안내도 없다.
 fn ca_file_hint(kind: TlsKind) -> &'static str {
     match kind {
-        TlsKind::VerifyCa => "CA 파일(PEM)이 필요하다",
-        TlsKind::VerifyFull => "비우면 OS 인증서 저장소로 검증한다",
+        TlsKind::VerifyCa => "CA 파일(PEM)이 필요합니다",
+        TlsKind::VerifyFull => "비워 두면 OS 인증서 저장소로 검증합니다",
         TlsKind::Disable | TlsKind::Prefer | TlsKind::Require => "",
     }
 }
@@ -1155,7 +1155,7 @@ impl ConnectionForm {
             let created = match runtime::spawn(async move { driver.create_file(&target).await }) {
                 Ok(task) => task
                     .await
-                    .unwrap_or_else(|| Err(CreateFileError::Io("작업이 멈췄다".into()))),
+                    .unwrap_or_else(|| Err(CreateFileError::Io("작업이 멈췄습니다".into()))),
                 Err(err) => Err(CreateFileError::Io(Box::new(err))),
             };
             form.update_in(cx, |form, window, cx| {
@@ -1180,14 +1180,14 @@ impl ConnectionForm {
                 let value = SharedString::from(path.display().to_string());
                 self.path
                     .update(cx, |state, cx| state.set_value(value, window, cx));
-                FileNote::Created(format!("빈 DB 파일을 만들었다: {}", path.display()).into())
+                FileNote::Created(format!("빈 DB 파일을 만들었습니다: {}", path.display()).into())
             }
             Err(CreateFileError::Exists) => FileNote::Refused(FILE_EXISTS_TEXT.into()),
             Err(CreateFileError::Unsupported) => {
-                FileNote::Refused("이 DB는 새 파일을 만들지 않는다".into())
+                FileNote::Refused("이 DB는 새 파일을 만들지 않습니다".into())
             }
             Err(CreateFileError::Io(source)) => {
-                FileNote::Refused(format!("파일을 만들지 못했다: {source}").into())
+                FileNote::Refused(format!("파일을 만들지 못했습니다: {source}").into())
             }
         });
         cx.notify();
@@ -1506,7 +1506,7 @@ pub fn open_delete_confirm(
                 dialog_body()
                     .child(Label::new(question.clone()).id("conn-delete-question"))
                     .children(running_write.then(|| {
-                        Label::new("실행 중인 쓰기 문장이 취소된다")
+                        Label::new("실행 중인 쓰기 문장이 취소됩니다")
                             .id("conn-delete-running")
                             .text_color(danger)
                     }))

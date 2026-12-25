@@ -33,9 +33,9 @@ pub struct ServerError {
 fn codes_text(sqlstate: &str, code: Option<i32>) -> String {
     match (sqlstate, code) {
         ("", None) => String::new(),
-        ("", Some(code)) => format!(" (에러 {code})"),
+        ("", Some(code)) => format!(" (오류 {code})"),
         (sqlstate, None) => format!(" (SQLSTATE {sqlstate})"),
-        (sqlstate, Some(code)) => format!(" (SQLSTATE {sqlstate}, 에러 {code})"),
+        (sqlstate, Some(code)) => format!(" (SQLSTATE {sqlstate}, 오류 {code})"),
     }
 }
 
@@ -230,7 +230,7 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "You have an error in your SQL syntax (SQLSTATE 42000, 에러 1064)"
+            "You have an error in your SQL syntax (SQLSTATE 42000, 오류 1064)"
         );
     }
 
@@ -241,7 +241,7 @@ mod tests {
             ..server_error("", "near \"x\": syntax error")
         };
 
-        assert_eq!(err.to_string(), "near \"x\": syntax error (에러 1)");
+        assert_eq!(err.to_string(), "near \"x\": syntax error (오류 1)");
         assert_eq!(server_error("", "no code").to_string(), "no code");
     }
 

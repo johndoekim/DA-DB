@@ -211,7 +211,7 @@ fn length(len: u32) -> Result<usize, ReadError> {
     i32::try_from(len)
         .ok()
         .and_then(|len| usize::try_from(len).ok())
-        .ok_or(ReadError::Invalid("값의 길이가 2 GiB를 넘는다"))
+        .ok_or(ReadError::Invalid("값의 길이가 2 GiB를 넘습니다"))
 }
 
 /// 짧은 값의 바이트. NULL이면 `None`이다.

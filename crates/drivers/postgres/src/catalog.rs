@@ -182,7 +182,7 @@ pub(crate) async fn column_origins(
         let index = usize::try_from(ord - 1)
             .ok()
             .and_then(|at| wanted.get(at))
-            .ok_or_else(|| unexpected(format!("출처 차례가 범위를 벗어났습니다: {ord}")))?;
+            .ok_or_else(|| unexpected(format!("출처 순서가 범위를 벗어났습니다: {ord}")))?;
         let text = |at: usize| row.try_get::<_, String>(at).map_err(unexpected);
         names[*index] = Some(OriginName::new(text(1)?, text(2)?, text(3)?));
     }

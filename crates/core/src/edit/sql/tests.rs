@@ -338,7 +338,7 @@ fn bad_requests_are_errors() {
     );
     assert_eq!(
         EditSqlError::ReadOnlyColumn { col: 2 }.to_string(),
-        "결과의 3번째 열은 테이블 열에서 오지 않아 고칠 수 없다"
+        "결과의 3번째 열은 테이블 열이 아니어서 편집할 수 없습니다"
     );
 }
 

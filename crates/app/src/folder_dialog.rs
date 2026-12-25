@@ -169,7 +169,7 @@ pub fn folder_delete_text(contents: FolderContents, place: &str) -> Option<Strin
         return None;
     }
     Some(format!(
-        "안의 {}는 지우지 않고 '{place}'에 둔다",
+        "안의 {}는 지우지 않고 '{place}'로 옮깁니다",
         parts.join("와 ")
     ))
 }
@@ -245,15 +245,15 @@ mod tests {
         assert_eq!(folder_delete_text(contents(0, 0), "맨 위"), None);
         assert_eq!(
             folder_delete_text(contents(1, 2), "운영 / 서울").as_deref(),
-            Some("안의 폴더 1개와 연결 2개는 지우지 않고 '운영 / 서울'에 둔다")
+            Some("안의 폴더 1개와 연결 2개는 지우지 않고 '운영 / 서울'로 옮깁니다")
         );
         assert_eq!(
             folder_delete_text(contents(0, 3), "맨 위").as_deref(),
-            Some("안의 연결 3개는 지우지 않고 '맨 위'에 둔다")
+            Some("안의 연결 3개는 지우지 않고 '맨 위'로 옮깁니다")
         );
         assert_eq!(
             folder_delete_text(contents(2, 0), "맨 위").as_deref(),
-            Some("안의 폴더 2개는 지우지 않고 '맨 위'에 둔다")
+            Some("안의 폴더 2개는 지우지 않고 '맨 위'로 옮깁니다")
         );
     }
 }

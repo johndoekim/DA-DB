@@ -109,7 +109,10 @@ fn take_shows_current_value_and_keeps_other_edits(cx: &mut TestAppContext) {
 
     choose(cx, handle, "conflict-take");
 
-    assert_eq!(wait_notice(cx, handle), "저장하지 않은 변경이 1건 남았다");
+    assert_eq!(
+        wait_notice(cx, handle),
+        "저장하지 않은 변경이 1건 남았습니다"
+    );
     assert_eq!(
         live_cell(cx, &view, 0, NAME_EN).as_deref(),
         Some("남이 고침")
@@ -156,7 +159,7 @@ fn overwrite_saves_unless_changed_again(cx: &mut TestAppContext) {
         executed_since(&state, before),
         ["BEGIN", READ_FIRST, UPDATE_FIRST, "COMMIT"]
     );
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
     assert_eq!(edit_count(cx, &view), 0);
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("renamed"));
 }
@@ -240,7 +243,7 @@ fn missing_row_offers_only_to_drop_edits(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "찾지 못한 행 1개의 변경은 버렸다. 저장할 변경이 없다"
+        "찾지 못한 행 1개의 변경은 버렸습니다. 저장할 변경이 없습니다"
     );
     assert_eq!(edit_count(cx, &view), 0);
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("user1"));

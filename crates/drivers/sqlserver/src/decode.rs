@@ -16,8 +16,8 @@ const TICKS_PER_MINUTE: i64 = 60_000 * TICKS_PER_MILLI;
 /// 값을 읽지 못한 까닭.
 pub(crate) type DecodeError = &'static str;
 
-const WRONG_SIZE: DecodeError = "값의 길이가 타입과 맞지 않는다";
-const OUT_OF_RANGE: DecodeError = "날짜나 시각이 범위를 넘는다";
+const WRONG_SIZE: DecodeError = "값의 길이가 타입과 맞지 않습니다";
+const OUT_OF_RANGE: DecodeError = "날짜나 시각이 범위를 넘습니다";
 
 /// NULL이 아닌 값 하나.
 pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
@@ -127,12 +127,12 @@ fn variant(bytes: &[u8]) -> Result<Value, DecodeError> {
             },
             0xA7 | 0xAF => text("varchar", &mut info, byte_text)?,
             0xE7 | 0xEF => text("nvarchar", &mut info, wide)?,
-            other => fixed_type(other).ok_or(ReadError::Invalid("모르는 타입이다"))?,
+            other => fixed_type(other).ok_or(ReadError::Invalid("모르는 타입입니다"))?,
         };
         let left = cursor.left();
         Ok((ty, cursor.take(left)?))
     };
-    let (ty, body) = read().map_err(|_| "sql_variant의 타입을 읽지 못했다")?;
+    let (ty, body) = read().map_err(|_| "sql_variant의 타입을 읽지 못했습니다")?;
     value(&ty, body)
 }
 

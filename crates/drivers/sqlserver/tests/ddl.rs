@@ -356,7 +356,8 @@ const SEED: &[&str] = &[
     "DISABLE TRIGGER app.tr_off ON app.[Order Items]",
     "EXEC sp_addextendedproperty 'MS_Description', N'주문의 ''항목''
 둘째 줄', 'SCHEMA','app','TABLE','Order Items'",
-    "EXEC sp_addextendedproperty 'MS_Description', N'이름', 'SCHEMA','app','TABLE','Order Items','COLUMN','name'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'이름', 'SCHEMA','app','TABLE','Order \
+     Items','COLUMN','name'",
     // 옛 서버는 가린 열이 있는 테이블의 뷰에 인덱스를 만들지 못한다.
     "CREATE TABLE app.masked (mail varchar(100) MASKED WITH (FUNCTION = 'email()') NULL,
         phone varchar(20) MASKED WITH (FUNCTION = 'partial(1,\"it''s\",0)') NOT NULL)",
@@ -378,11 +379,15 @@ const SEED: &[&str] = &[
     "CREATE NONCLUSTERED COLUMNSTORE INDEX cs_options ON app.options (a, c) WITH (COMPRESSION_DELAY = 10)",
     "ALTER INDEX uq_options ON app.options DISABLE",
     "CREATE TRIGGER app.tr_options ON app.options AFTER INSERT AS SELECT 1",
-    "EXEC sp_addextendedproperty 'MS_Description', N'인덱스', 'SCHEMA','app','TABLE','options','INDEX','ix_options'",
-    "EXEC sp_addextendedproperty 'MS_Description', N'키', 'SCHEMA','app','TABLE','options','CONSTRAINT','pk_options'",
-    "EXEC sp_addextendedproperty 'MS_Description', N'트리거', 'SCHEMA','app','TABLE','options','TRIGGER','tr_options'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'인덱스', \
+     'SCHEMA','app','TABLE','options','INDEX','ix_options'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'키', \
+     'SCHEMA','app','TABLE','options','CONSTRAINT','pk_options'",
+    "EXEC sp_addextendedproperty 'MS_Description', N'트리거', \
+     'SCHEMA','app','TABLE','options','TRIGGER','tr_options'",
     "CREATE SCHEMA [my ]] app's]",
-    "CREATE TABLE [my ]] app's].[주문 ]]'내역] ([금액 1] int CONSTRAINT [pk ]]1] PRIMARY KEY, [select] int)",
+    "CREATE TABLE [my ]] app's].[주문 ]]'내역] ([금액 1] int CONSTRAINT [pk ]]1] PRIMARY KEY, \
+     [select] int)",
 ];
 
 /// 테이블: 열, 키, 제약, 인덱스, 트리거, 주석.
@@ -569,12 +574,14 @@ async fn table_parts_are_recreated(both: &mut Connections) {
 async fn modules_are_recreated(both: &mut Connections) {
     both.setup(&[
         // 줄 주석으로 끝나는 글. 뒤에 무엇을 붙이면 주석 안에 든다.
-        "CREATE VIEW app.v_items WITH SCHEMABINDING AS SELECT id, price, flag FROM app.[Order Items] -- 끝",
+        "CREATE VIEW app.v_items WITH SCHEMABINDING AS SELECT id, price, flag FROM app.[Order \
+         Items] -- 끝",
         "CREATE UNIQUE CLUSTERED INDEX ix_v ON app.v_items (id)",
         "CREATE INDEX ix_v2 ON app.v_items (price)",
         "CREATE TRIGGER app.tr_v ON app.v_items INSTEAD OF DELETE AS SELECT 1",
         "EXEC sp_addextendedproperty 'MS_Description', N'뷰', 'SCHEMA','app','VIEW','v_items'",
-        "EXEC sp_addextendedproperty 'MS_Description', N'번호', 'SCHEMA','app','VIEW','v_items','COLUMN','id'",
+        "EXEC sp_addextendedproperty 'MS_Description', N'번호', \
+         'SCHEMA','app','VIEW','v_items','COLUMN','id'",
         "CREATE FUNCTION app.f_scalar(@a int, @b nvarchar(20) = N'x') RETURNS int AS BEGIN RETURN @a END",
         "SET QUOTED_IDENTIFIER OFF",
         "SET ANSI_NULLS OFF",
@@ -617,7 +624,7 @@ async fn modules_are_recreated(both: &mut Connections) {
     assert_eq!(both.ddl(secret).await, Ddl::Unavailable(DdlGap::Encrypted));
     let guarded = text(both.ddl(table("guarded")).await);
     assert!(
-        guarded.contains("-- 이 글에 없는 것: 암호화된 트리거 tr_secret"),
+        guarded.contains("-- 이 DDL에 없는 것: 암호화된 트리거 tr_secret"),
         "{guarded}"
     );
 }
@@ -748,7 +755,7 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
     ] {
         let ddl = text(both.ddl(table(name)).await);
         let first = ddl.lines().next().unwrap_or_default();
-        assert!(first.starts_with("-- 이 글에 없는 것: "), "{name}: {ddl}");
+        assert!(first.starts_with("-- 이 DDL에 없는 것: "), "{name}: {ddl}");
         for part in parts {
             assert_eq!(first.matches(part).count(), 1, "{name} {part}: {first}");
         }
@@ -762,7 +769,7 @@ async fn unusual_tables_are_announced(both: &mut Connections) {
         "{older}"
     );
     // 하나만 볼 때도 알린다.
-    let note = "-- 이 글에 없는 것: 파티션 구성표 [my ps]\n";
+    let note = "-- 이 DDL에 없는 것: 파티션 구성표 [my ps]\n";
     for (group, name, statement) in [
         (ObjectGroup::Indexes, "ix_parted", "CREATE NONCLUSTERED"),
         (ObjectGroup::Constraints, "pk_parted", "ALTER TABLE"),
@@ -803,7 +810,7 @@ async fn newer_settings(both: &mut Connections) {
         )
         .await;
     assert!(xml.contains("WITH (XML_COMPRESSION = ON)"), "{xml}");
-    let note = "-- 이 글에 없는 것: 열 저장 인덱스의 차례(ORDER) cci_ordered\n";
+    let note = "-- 이 DDL에 없는 것: 열 저장 인덱스의 차례(ORDER) cci_ordered\n";
     for target in [
         table("ordered"),
         in_relation("ordered", ObjectGroup::Indexes, "cci_ordered"),
@@ -957,7 +964,7 @@ async fn limited_login(running: &Running, both: &mut Connections) {
     );
     let sequence = text(ddl_of(reader, in_schema(ObjectGroup::Sequences, "hidden_type")).await);
     assert!(
-        sequence.starts_with("-- 이 글에 없는 것: 볼 권한이 없는 타입")
+        sequence.starts_with("-- 이 DDL에 없는 것: 볼 권한이 없는 타입")
             && sequence.contains("CREATE SEQUENCE app.hidden_type AS int"),
         "{sequence}"
     );

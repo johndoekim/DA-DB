@@ -61,13 +61,13 @@ impl SecretKind {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum KeychainError {
     /// 이 OS의 키체인 저장소를 아직 넣지 않았다.
-    #[error("이 OS에서는 아직 키체인을 쓰지 않는다")]
+    #[error("이 OS에서는 아직 키체인을 쓰지 않습니다")]
     Unsupported,
     /// 키체인에 접근하지 못했다(권한, 정책, OS 오류 등).
-    #[error("키체인에 접근하지 못했다: {0}")]
+    #[error("키체인에 접근하지 못했습니다: {0}")]
     Access(String),
     /// 저장된 값을 비밀번호로 읽을 수 없다. 읽은 바이트는 버린다.
-    #[error("키체인에 저장된 값을 읽을 수 없다")]
+    #[error("키체인에 저장된 값을 읽을 수 없습니다")]
     BadValue,
 }
 
@@ -289,14 +289,14 @@ fn keychain_error(err: Error) -> KeychainError {
             KeychainError::Access(source.to_string())
         }
         Error::BadEncoding(_) | Error::BadDataFormat(_, _) => KeychainError::BadValue,
-        Error::NoEntry => access("항목이 없다"),
-        Error::BadStoreFormat(_) => access("키체인 저장소 형식이 맞지 않는다"),
+        Error::NoEntry => access("항목이 없습니다"),
+        Error::BadStoreFormat(_) => access("키체인 저장소 형식이 맞지 않습니다"),
         Error::TooLong(name, limit) => {
-            KeychainError::Access(format!("{name}이(가) 너무 길다(최대 {limit})"))
+            KeychainError::Access(format!("{name}이(가) 너무 깁니다(최대 {limit})"))
         }
         Error::Invalid(name, reason) => KeychainError::Access(format!("{name}: {reason}")),
-        Error::Ambiguous(_) => access("같은 이름의 항목이 여럿이다"),
-        Error::NoDefaultStore => access("키체인 저장소가 없다"),
+        Error::Ambiguous(_) => access("이름이 같은 항목이 여럿입니다"),
+        Error::NoDefaultStore => access("키체인 저장소가 없습니다"),
         Error::NotSupportedByStore(text) => KeychainError::Access(text),
         _ => access("알 수 없는 키체인 오류"),
     }
@@ -457,7 +457,7 @@ mod tests {
 
         assert!(matches!(err, KeychainError::Access(_)), "{err:?}");
         assert!(
-            err.to_string().starts_with("키체인에 접근하지 못했다"),
+            err.to_string().starts_with("키체인에 접근하지 못했습니다"),
             "{err}"
         );
     }
@@ -520,7 +520,7 @@ mod tests {
         ));
         assert_eq!(
             KeychainError::Unsupported.to_string(),
-            "이 OS에서는 아직 키체인을 쓰지 않는다"
+            "이 OS에서는 아직 키체인을 쓰지 않습니다"
         );
     }
 

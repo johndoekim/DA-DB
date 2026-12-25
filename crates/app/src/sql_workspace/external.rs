@@ -54,7 +54,7 @@ fn verdict(
 
 /// 고친 내용이 있는 탭의 파일을 다른 프로그램이 바꿨다는 알림.
 pub(super) fn changed_outside(path: &Path) -> String {
-    format!("다른 프로그램이 파일을 바꿨다({})", file_name(path))
+    format!("다른 프로그램이 파일을 바꿨습니다({})", file_name(path))
 }
 
 /// 탭 하나의 파일을 본 결과. 파일 스레드에서 만든다.
@@ -169,12 +169,12 @@ impl SqlWorkspace {
                     tab.file.modified = true;
                     tab.external = ExternalChange::Missing;
                     tab.file_note = Some(FileNote::problem(format!(
-                        "파일이 없어졌다({name}). 저장하면 다시 만든다"
+                        "파일이 없어졌습니다({name}). 저장하면 다시 만듭니다"
                     )));
                     changed = true;
                 }
                 (Verdict::Reload(_), Some(Ok(sql))) => {
-                    let reloaded = format!("다른 프로그램이 바꾼 파일을 다시 읽었다({name})");
+                    let reloaded = format!("다른 프로그램이 바꾼 파일을 다시 읽었습니다({name})");
                     let warning = open_notice(&path, &sql);
                     if self.apply_reload(key, &path, &sql, window, cx) {
                         let notice = match warning {
@@ -190,7 +190,7 @@ impl SqlWorkspace {
                 (Verdict::Reload(seen), Some(Err(err))) => {
                     tab.external = ExternalChange::Waiting(seen);
                     tab.file_note = Some(FileNote::problem(format!(
-                        "다른 프로그램이 바꾼 파일을 다시 읽지 못했다({name}): {err}"
+                        "다른 프로그램이 바꾼 파일을 다시 읽지 못했습니다({name}): {err}"
                     )));
                 }
                 // 고친 내용이 생겼다(다시 읽을 때는 없었다). 읽은 글은 버린다.
@@ -251,7 +251,7 @@ impl SqlWorkspace {
             Some(Err(err)) => err.to_string(),
             None => WORKER_STOPPED.to_owned(),
         };
-        let text = format!("다시 읽지 못했다({}): {why}", file_name(path));
+        let text = format!("다시 읽지 못했습니다({}): {why}", file_name(path));
         self.fail(key, text, cx);
     }
 

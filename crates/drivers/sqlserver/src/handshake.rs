@@ -104,7 +104,7 @@ async fn negotiate(
 }
 
 fn not_sql_server(_: ReadError) -> ConnectError {
-    unreachable("SQL Server의 PRELOGIN 응답이 아니다")
+    unreachable("SQL Server의 PRELOGIN 응답이 아닙니다")
 }
 
 async fn start_tls(
@@ -146,7 +146,7 @@ async fn log_in(
                     Token::EnvChange(EnvChange::PacketSize(size)) => {
                         packet_size = size
                             .filter(|size| PACKET_SIZES.contains(size))
-                            .ok_or_else(|| unreachable("서버가 정한 패킷 크기가 맞지 않는다"))?;
+                            .ok_or_else(|| unreachable("서버가 정한 패킷 크기가 맞지 않습니다"))?;
                     }
                     Token::EnvChange(EnvChange::Database(name)) => database = name,
                     Token::EnvChange(EnvChange::Routing { host, port }) => {
@@ -173,11 +173,11 @@ async fn log_in(
     }
     if let Some(to) = routed {
         return Err(unreachable(format!(
-            "서버가 다른 주소({to})로 연결하라고 답했다. 이 주소로 바로 연결해야 한다"
+            "서버가 다른 주소({to})로 연결하라고 답했습니다. 이 주소로 바로 연결하세요"
         )));
     }
     if !accepted {
-        return Err(unreachable("서버의 로그인 응답이 맞지 않는다"));
+        return Err(unreachable("서버의 로그인 응답이 맞지 않습니다"));
     }
     Ok((packet_size, database))
 }

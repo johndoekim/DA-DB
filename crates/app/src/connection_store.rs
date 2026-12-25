@@ -33,13 +33,13 @@ use crate::io_worker::IoWorker;
 /// 설정 폴더를 바꾸는 환경변수. 측정·확인 스크립트가 사용자 파일 대신 임시 폴더를 넘긴다.
 pub const CONFIG_DIR_ENV: &str = "DADB_CONFIG_DIR";
 /// 목록을 읽기 전이거나 읽지 못해 폴더를 고칠 수 없다.
-const NOT_EDITABLE: &str = "연결 목록을 고칠 수 없다(파일을 읽지 못했다)";
+const NOT_EDITABLE: &str = "연결 목록을 편집할 수 없습니다(파일을 읽지 못했습니다)";
 /// 복제하려는 연결이 목록에 없다(그 사이 지웠다).
-const NO_SUCH_CONNECTION: &str = "복제할 연결이 목록에 없다";
-const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했다: 작업 스레드가 멈췄다";
+const NO_SUCH_CONNECTION: &str = "복제할 연결이 목록에 없습니다";
+const DBEAVER_WORKER_STOPPED: &str = "DBeaver 파일을 읽지 못했습니다: 작업 스레드가 멈췄습니다";
 /// 이 OS의 DBeaver 폴더를 모를 때. 가져오기 대화상자의 `다른 폴더…` 단추를 가리킨다.
 const NO_DBEAVER_DIR: &str =
-    "이 OS의 DBeaver 폴더를 찾지 못했다. `다른 폴더…`로 DBeaver 작업 공간을 고른다";
+    "이 OS의 DBeaver 폴더를 찾지 못했습니다. `다른 폴더…`로 DBeaver 작업 공간을 선택하세요";
 
 /// DBeaver 가져오기(#74)가 읽을 폴더.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,8 +486,10 @@ impl ConnectionStore {
             };
             match result {
                 Some(Ok(())) => Ok(()),
-                Some(Err(err)) => Err(format!("SSH 호스트 키를 저장하지 못했다: {err}")),
-                None => Err("SSH 호스트 키를 저장하지 못했다: 작업 스레드가 멈췄다".to_owned()),
+                Some(Err(err)) => Err(format!("SSH 호스트 키를 저장하지 못했습니다: {err}")),
+                None => {
+                    Err("SSH 호스트 키를 저장하지 못했습니다: 작업 스레드가 멈췄습니다".to_owned())
+                }
             }
         }
     }
@@ -511,9 +513,9 @@ impl ConnectionStore {
         self.pending += 1;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = job
-                .await
-                .unwrap_or_else(|| Err("연결 목록을 저장하지 못했다: 작업 스레드가 멈췄다".into()));
+            let result = job.await.unwrap_or_else(|| {
+                Err("연결 목록을 저장하지 못했습니다: 작업 스레드가 멈췄습니다".into())
+            });
             this.update(cx, |store, cx| {
                 store.pending -= 1;
                 store.save_error = result.err();
@@ -532,8 +534,8 @@ fn start_loading(
     disk: SharedDisk,
     cx: &mut Context<ConnectionStore>,
 ) -> Result<(Arc<IoWorker>, Task<()>), StoreState> {
-    let dir = dir.ok_or_else(|| unreadable("OS 설정 폴더를 찾지 못했다", None))?;
-    let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했다", None))?;
+    let dir = dir.ok_or_else(|| unreadable("OS 설정 폴더를 찾지 못했습니다", None))?;
+    let io = io.ok_or_else(|| unreadable("작업 스레드를 띄우지 못했습니다", None))?;
     let path = dir.join(CONNECTIONS_FILE);
     let load = io.run(move || {
         StoredConnections::load(dir).map(|(file, list)| {
@@ -550,7 +552,7 @@ fn start_loading(
                     StoreState::Ready
                 }
                 Some(Err(err)) => unreadable(&err.to_string(), Some(&path)),
-                None => unreadable("작업 스레드가 멈췄다", Some(&path)),
+                None => unreadable("작업 스레드가 멈췄습니다", Some(&path)),
             };
             cx.notify();
         })
@@ -577,7 +579,7 @@ fn save_and_sync(
             save_error_text(&err)
         }),
         // 읽기가 끝나야(목록을 고칠 수 있어야) 저장한다. 오지 않는 길이다.
-        None => Err("연결 목록을 저장하지 못했다: 파일을 아직 읽지 않았다".to_owned()),
+        None => Err("연결 목록을 저장하지 못했습니다: 파일을 아직 읽지 않았습니다".to_owned()),
     };
     if let Err(err) = saved {
         disk.pending.extend(secrets);
@@ -605,12 +607,12 @@ fn save_error_name(err: &SaveError) -> &'static str {
 fn save_error_text(err: &SaveError) -> String {
     match err {
         SaveError::Changed => {
-            "다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았다. 앱을 다시 열면 바뀐 \
-                               파일을 읽는다(이 창의 변경은 잃는다)"
+            "다른 곳에서 연결 파일이 바뀌어 이 변경을 저장하지 않았습니다. 앱을 다시 열면 바뀐 \
+             파일을 읽습니다(이 창의 변경은 사라집니다)"
                 .to_owned()
         }
         SaveError::Io(_) => {
-            format!("연결 목록을 저장하지 못했다: {err}. 앱을 닫으면 이 변경은 사라진다")
+            format!("연결 목록을 저장하지 못했습니다: {err}. 앱을 닫으면 이 변경은 사라집니다")
         }
     }
 }
@@ -638,10 +640,10 @@ fn set_secret(
     diagnostics::record_save_failure(SavedFile::Keychain, &err);
     let label = kind.label();
     Err(match keychain.delete_secret(id, kind) {
-        Ok(()) => format!("{label}를 키체인에 저장하지 못했다: {err}. 연결할 때 묻는다"),
+        Ok(()) => format!("{label}를 키체인에 저장하지 못했습니다: {err}. 연결할 때 묻습니다"),
         Err(_) => format!(
-            "{label}를 키체인에 저장하지 못했고 옛 {label}도 지우지 못했다: {err}. 연결하면 옛 \
-             {label}를 쓴다"
+            "{label}를 키체인에 저장하지 못했고 이전 {label}도 지우지 못했습니다: {err}. 연결하면 \
+             이전 {label}를 씁니다"
         ),
     })
 }
@@ -668,7 +670,7 @@ fn for_each_secret(change: impl Fn(SecretKind) -> Result<(), String>) -> Result<
 fn delete_secret(keychain: &Keychain, id: ConnectionId, kind: SecretKind) -> Result<(), String> {
     keychain.delete_secret(id, kind).map_err(|err| {
         diagnostics::record_save_failure(SavedFile::Keychain, &err);
-        format!("{}를 키체인에서 지우지 못했다: {err}", kind.label())
+        format!("{}를 키체인에서 지우지 못했습니다: {err}", kind.label())
     })
 }
 
@@ -680,7 +682,7 @@ fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
     };
     let dir = find_dbeaver_dir(&chosen).ok_or_else(|| {
         format!(
-            "{}에서 DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했다",
+            "{}에서 DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했습니다",
             chosen.display()
         )
     })?;
@@ -688,17 +690,17 @@ fn read_dbeaver_at(chosen: DbeaverDir) -> Result<DbeaverWorkspace, String> {
 }
 
 fn worker_stopped() -> KeychainError {
-    KeychainError::Access("작업 스레드가 멈췄다".into())
+    KeychainError::Access("작업 스레드가 멈췄습니다".into())
 }
 
 /// 읽기 실패 문구. 경로가 있으면 사용자가 고칠 파일을 알려 준다.
 fn unreadable(cause: &str, path: Option<&Path>) -> StoreState {
     let message = match path {
         Some(path) => format!(
-            "연결 목록을 읽지 못했다: {cause}. 파일을 고치거나 옮긴 뒤 앱을 다시 연다: {}",
+            "연결 목록을 읽지 못했습니다: {cause}. 파일을 고치거나 옮긴 뒤 앱을 다시 여세요: {}",
             path.display()
         ),
-        None => format!("연결 목록을 읽지 못했다: {cause}"),
+        None => format!("연결 목록을 읽지 못했습니다: {cause}"),
     };
     StoreState::Unreadable { message }
 }

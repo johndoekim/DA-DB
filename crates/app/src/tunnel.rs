@@ -96,64 +96,71 @@ pub fn explain_lost(error: QueryError, tunnel: Option<&dyn Tunnel>) -> QueryErro
 pub fn ssh_failure_text(failure: &SshFailure) -> String {
     match failure {
         SshFailure::Unreachable(source) => {
-            format!("SSH 서버에 연결하지 못했다: {source}. SSH 호스트와 포트를 확인한다")
+            format!("SSH 서버에 연결하지 못했습니다: {source}. SSH 호스트와 포트를 확인하세요")
         }
         SshFailure::UnknownHostKey(key) => format!(
-            "처음 보는 SSH 서버다({}:{}). 호스트 키를 확인한 뒤 연결한다",
+            "처음 보는 SSH 서버입니다({}:{}). 호스트 키를 확인한 뒤 연결하세요",
             key.host, key.port
         ),
         SshFailure::HostKeyChanged { key, file, line } => format!(
-            "SSH 서버({}:{})의 호스트 키가 저장된 것과 다르다(지금 {} {}). {} {}의 {line}번째 줄을 지우고 다시 연결한다",
+            "SSH 서버({}:{})의 호스트 키가 저장된 것과 다릅니다(지금 {} {}). {} {}의 {line}번째 \
+             줄을 지우고 다시 연결하세요",
             key.host,
             key.port,
             key.key_type,
             key.fingerprint,
-            "가로채기일 수 있다. 서버를 다시 설치했는지 관리자에게 확인하고, 맞으면",
+            "가로채기일 수 있습니다. 서버를 다시 설치했는지 관리자에게 확인하고, 맞으면",
             file.display()
         ),
         SshFailure::RevokedHostKey(key) => format!(
-            "SSH 서버({}:{})의 호스트 키가 known_hosts에서 철회(@revoked)된 키라 연결하지 않았다(지문 {}). {}",
+            "SSH 서버({}:{})의 호스트 키가 known_hosts에서 철회(@revoked)되어 연결하지 \
+             않았습니다(지문 {}). {}",
             key.host,
             key.port,
             key.fingerprint,
-            "가로채기일 수 있다. 서버 관리자에게 지금 호스트 키를 확인한다"
+            "가로채기일 수 있습니다. 서버 관리자에게 지금 호스트 키를 확인하세요"
         ),
         SshFailure::AuthRejected { accepted } if accepted.is_empty() => {
-            "SSH 서버가 인증을 거절했다. SSH 사용자와 비밀번호(키)를 확인한다".to_owned()
+            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요".to_owned()
         }
         SshFailure::AuthRejected { accepted } => format!(
-            "SSH 서버가 인증을 거절했다. SSH 사용자와 비밀번호(키)를 확인한다. 서버가 받는 방식: {}",
+            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요. 서버가 받는 \
+             방식: {}",
             accepted.join(", ")
         ),
         SshFailure::MoreStepsRequired => {
-            "SSH 서버가 추가 인증(OTP 등)을 요구한다. 이 앱은 아직 지원하지 않는다".to_owned()
+            "SSH 서버가 추가 인증(OTP 등)을 요구합니다. 이 앱은 아직 지원하지 않습니다".to_owned()
         }
         SshFailure::KeyFile { path, problem } => key_file_text(&path.display(), problem),
         SshFailure::ForwardingRefused => concat!(
-            "SSH 서버가 포트 포워딩을 막았다. ",
-            "SSH 서버의 AllowTcpForwarding과 PermitOpen 설정을 확인한다"
+            "SSH 서버가 포트 포워딩을 막았습니다. ",
+            "SSH 서버의 AllowTcpForwarding과 PermitOpen 설정을 확인하세요"
         )
         .to_owned(),
         SshFailure::TargetUnreachable { host, port } => format!(
-            "SSH 서버에서 {host}:{port}에 연결하지 못했다. DB 호스트와 포트를 SSH 서버에서 본 주소로 쓴다"
+            "SSH 서버에서 {host}:{port}에 연결하지 못했습니다. DB 호스트와 포트를 SSH 서버에서 본 \
+             주소로 쓰세요"
         ),
         SshFailure::Lost(reason) => reason.clone(),
-        SshFailure::Other(source) => format!("SSH 연결에 실패했다: {source}"),
+        SshFailure::Other(source) => format!("SSH 연결에 실패했습니다: {source}"),
     }
 }
 
 fn key_file_text(path: &dyn std::fmt::Display, problem: &KeyFileProblem) -> String {
     match problem {
         KeyFileProblem::Unreadable(reason) => {
-            format!("SSH 키 파일을 읽지 못했다: {path}: {reason}")
+            format!("SSH 키 파일을 읽지 못했습니다: {path}: {reason}")
         }
         KeyFileProblem::BadFormat => {
-            format!("지원하는 개인 키 파일이 아니다: {path}. 공개 키(.pub)가 아닌 개인 키를 고른다")
+            format!(
+                "지원하는 개인 키 파일이 아닙니다: {path}. 공개 키(.pub)가 아닌 개인 키를 \
+                 선택하세요"
+            )
         }
         KeyFileProblem::PassphraseNeeded => {
-            format!("SSH 키에 암호가 있다: {path}. 연결 설정에 키 암호를 넣는다")
+            format!("SSH 키에 암호가 있습니다: {path}. 연결 설정에 키 암호를 입력하세요")
         }
-        KeyFileProblem::WrongPassphrase => format!("SSH 키 암호가 틀렸다: {path}"),
+        KeyFileProblem::WrongPassphrase => format!("SSH 키 암호가 틀렸습니다: {path}"),
     }
 }
 
@@ -201,7 +208,7 @@ mod tests {
                 SshFailure::AuthRejected {
                     accepted: Vec::new(),
                 },
-                &["인증을 거절했다"],
+                &["인증을 거절했습니다"],
             ),
             (
                 SshFailure::AuthRejected {
@@ -220,11 +227,11 @@ mod tests {
             ),
             (
                 key_file(KeyFileProblem::PassphraseNeeded),
-                &["id_ed25519", "키 암호를 넣는다"],
+                &["id_ed25519", "키 암호를 입력하세요"],
             ),
             (
                 key_file(KeyFileProblem::WrongPassphrase),
-                &["id_ed25519", "암호가 틀렸다"],
+                &["id_ed25519", "암호가 틀렸습니다"],
             ),
             (SshFailure::ForwardingRefused, &["AllowTcpForwarding"]),
             (
@@ -235,8 +242,8 @@ mod tests {
                 &["db.internal:5432", "SSH 서버에서 본 주소"],
             ),
             (
-                SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into()),
-                &["SSH 터널이 끊겼다: 응답이 없다"],
+                SshFailure::Lost("SSH 터널이 끊겼습니다: 응답이 없습니다".into()),
+                &["SSH 터널이 끊겼습니다: 응답이 없습니다"],
             ),
             (
                 SshFailure::Other("no common algorithm".into()),

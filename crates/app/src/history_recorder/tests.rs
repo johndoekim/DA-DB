@@ -191,7 +191,8 @@ fn failure_and_cancel() {
         ],
     );
     assert!(
-        matches!(&lost[0].result, HistoryResult::Failed { message } if message.starts_with("연결이 끊겼습니다"))
+        matches!(&lost[0].result, HistoryResult::Failed { message } if message.starts_with("연결이 \
+            끊겼습니다"))
     );
 
     let mut recorder = started(&["SELECT pg_sleep(10)"]);
@@ -262,7 +263,7 @@ fn failure_while_discarding_earlier_rows_is_recorded() {
         [(
             "SELECT 1 / (100 - n) FROM big",
             HistoryResult::Failed {
-                message: "division by zero (SQLSTATE 42000, 에러 1064)".into()
+                message: "division by zero (SQLSTATE 42000, 오류 1064)".into()
             }
         )]
     );
@@ -434,7 +435,7 @@ fn masked_statement_keeps_only_error_codes() {
         ],
     );
 
-    let message = format!("{HIDDEN_ERROR} (SQLSTATE 42000, 에러 1064)");
+    let message = format!("{HIDDEN_ERROR} (SQLSTATE 42000, 오류 1064)");
     assert_eq!(
         results(&entries),
         [(
@@ -534,7 +535,7 @@ fn big_script_records_first_statements_and_where_it_ended() {
     let last = &entries[MAX_RECORDED_STATEMENTS];
     assert!(
         last.sql
-            .starts_with("-- 문장 1500개 중 1200번째에서 끝났다"),
+            .starts_with("-- 문장 1500개 중 1200번째에서 끝났습니다"),
         "{}",
         last.sql
     );
@@ -542,7 +543,7 @@ fn big_script_records_first_statements_and_where_it_ended() {
     assert_eq!(
         last.result,
         HistoryResult::Failed {
-            message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 에러 1064)")
+            message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 오류 1064)")
         }
     );
 }
@@ -611,10 +612,9 @@ fn save_failures_are_recorded() {
                 Undo::RolledBack,
             ),
             HistoryResult::Failed {
-                message:
-                    "1번째 문장이 0개 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 \
-                          있다. 저장하지 않고 되돌렸다"
-                        .into(),
+                message: "1번째 문장이 0개 행을 바꿨습니다(1개여야 합니다). 그 행이 바뀌었거나 \
+                     삭제됐을 수 있습니다. 저장하지 않고 되돌렸습니다"
+                    .into(),
             },
         ),
     ];
@@ -661,7 +661,7 @@ fn masked_save_keeps_only_error_codes() {
         [(
             "UPDATE users SET password = '***' WHERE id = 1;",
             HistoryResult::Failed {
-                message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 에러 1064)")
+                message: format!("{HIDDEN_ERROR} (SQLSTATE 42000, 오류 1064)")
             }
         )]
     );

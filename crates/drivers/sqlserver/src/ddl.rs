@@ -381,7 +381,7 @@ async fn unusual_properties(
             "t.large_value_types_out_of_row",
             "행 밖에 두는 큰 값(large value types out of row)",
         ),
-        ("t.text_in_row_limit", "행 안에 두는 글(text in row)"),
+        ("t.text_in_row_limit", "행 안에 두는 텍스트(text in row)"),
         (
             "(SELECT COUNT(*) FROM sys.change_tracking_tables ct WHERE ct.object_id = t.object_id)",
             "변경 추적",
@@ -1016,7 +1016,7 @@ async fn sequence_ddl(
         let type_text = cells.type_text();
         let hidden = cells
             .flag()
-            .then(|| "볼 권한이 없는 타입(바탕 타입으로 적었다)".to_owned());
+            .then(|| "볼 권한이 없는 타입(바탕 타입으로 적음)".to_owned());
         let sequence = Sequence {
             type_text,
             start: cells.required(),

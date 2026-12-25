@@ -129,7 +129,7 @@ pub struct ConflictChoices {
 /// 찾지 못한 행의 변경이 어떻게 되는지.
 fn missing_text(missing: usize) -> String {
     format!(
-        "찾지 못한 행 {}개의 변경은 버린다. 다시 실행하면 지금 있는 행이 보인다",
+        "찾지 못한 행 {}개의 변경은 버립니다. 다시 실행하면 지금 있는 행이 보입니다",
         with_commas(missing)
     )
 }
@@ -142,7 +142,7 @@ pub fn open_conflict_dialog(
     view: ConflictView,
     choices: ConflictChoices,
 ) {
-    let heading = SharedString::from(format!("{connection}에 저장하지 않았다"));
+    let heading = SharedString::from(format!("{connection}에 저장하지 않았습니다"));
     let production = tag == ConnectionTag::Production;
     let view = Rc::new(view);
     let focus = FocusOnDialog::new();
@@ -163,7 +163,7 @@ pub fn open_conflict_dialog(
             "변경 버리기"
         };
         dialog
-            .title("다른 곳에서 바뀐 값이 있다")
+            .title("다른 곳에서 바뀐 값이 있습니다")
             .w(px(720.))
             .child(
                 dialog_body()
@@ -180,7 +180,8 @@ pub fn open_conflict_dialog(
                     .when(view.overwritable, |body| {
                         body.child(note(
                             "conflict-text",
-                            "덮어쓰면 지금 값이 사라진다. 지금 값으로 두면 그 칸에서 고친 내용을 버린다"
+                            "덮어쓰면 지금 값이 사라집니다. 지금 값으로 두면 그 셀에서 편집한 \
+                             내용을 버립니다"
                                 .into(),
                         ))
                     })
@@ -190,7 +191,8 @@ pub fn open_conflict_dialog(
                     .when(view.saved_before, |body| {
                         body.child(note(
                             "conflict-saved-before",
-                            "앞서 여기서 저장한 칸이 있다. 보낸 값을 DB가 다르게 적었을 수 있다"
+                            "앞서 여기서 저장한 셀이 있습니다. 보낸 값을 DB가 다르게 기록했을 수 \
+                             있습니다"
                                 .into(),
                         ))
                     }),
@@ -251,7 +253,7 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
             )
             .when(conflict.cells.is_empty(), |lines| {
                 lines.child(
-                    Label::new("행을 찾지 못했다. 지워졌거나 키가 바뀌었다")
+                    Label::new("행을 찾지 못했습니다. 삭제됐거나 키가 바뀌었습니다")
                         .id(("conflict-gone", row)),
                 )
             })
@@ -284,9 +286,12 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
         )
         .when(view.more > 0, |list| {
             list.child(
-                Label::new(format!("바뀐 행이 {}개 더 있다", with_commas(view.more)))
-                    .id("conflict-more")
-                    .text_color(muted),
+                Label::new(format!(
+                    "바뀐 행이 {}개 더 있습니다",
+                    with_commas(view.more)
+                ))
+                .id("conflict-more")
+                .text_color(muted),
             )
         })
         .into_any_element()

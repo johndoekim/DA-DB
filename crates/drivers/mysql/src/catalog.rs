@@ -67,7 +67,7 @@ pub(crate) async fn text_rows(
     sql: &str,
 ) -> Result<Vec<TextRow>, QueryError> {
     let Execution::Rows(mut stream) = conn.execute(sql).await? else {
-        return Err(unexpected("조회가 열 있는 결과를 내지 않았다"));
+        return Err(unexpected("조회 결과에 열이 없습니다"));
     };
     let mut rows = Vec::new();
     while let Some(chunk) = stream.next_chunk(ROWS).await? {

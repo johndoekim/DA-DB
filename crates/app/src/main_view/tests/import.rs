@@ -276,7 +276,7 @@ fn duplicates_start_unchecked(cx: &mut TestAppContext) {
     assert!(!is_disabled(cx, handle, ("import-check", STATS)));
     assert_eq!(
         shown(cx, handle, ("import-note", STATS)).as_deref(),
-        Some("같은 이름의 연결이 있다. 고르면 이름에 번호를 붙인다")
+        Some("같은 이름의 연결이 있습니다. 선택하면 이름에 번호를 붙입니다")
     );
     assert!(checked(cx, handle, ORDERS));
     assert_eq!(ok_label(cx, handle), "가져오기 (1)");
@@ -301,7 +301,7 @@ fn import_saves_connections_folders_and_passwords(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "import-done").as_deref(),
-        Some("DBeaver에서 연결 2개를 가져왔다")
+        Some("DBeaver에서 연결 2개를 가져왔습니다")
     );
     let saved = saved_list(&fx);
     assert_eq!(saved, list(cx, &view));
@@ -401,7 +401,7 @@ fn missing_workspace_shows_reason(cx: &mut TestAppContext) {
     assert_eq!(
         error,
         format!(
-            "{}에서 DBeaver 연결 파일(data-sources.json)을 찾지 못했다",
+            "{}에서 DBeaver 연결 파일(data-sources.json)을 찾지 못했습니다",
             fx.dbeaver().display()
         )
     );
@@ -417,7 +417,7 @@ fn missing_workspace_shows_reason(cx: &mut TestAppContext) {
     assert_eq!(names(cx, handle).len(), 3);
     assert_eq!(
         shown(cx, handle, ("import-notice", 0usize)).as_deref(),
-        Some("credentials-config.json이 없어 저장된 비밀번호를 옮기지 않는다")
+        Some("credentials-config.json이 없어 저장된 비밀번호를 옮기지 않습니다")
     );
 }
 
@@ -438,7 +438,10 @@ fn failed_save_keeps_imported_passwords_for_next_save(cx: &mut TestAppContext) {
     import(cx, handle, &view);
 
     let error = shown(cx, handle, "conn-store-error").unwrap_or_default();
-    assert!(error.starts_with("연결 목록을 저장하지 못했다"), "{error}");
+    assert!(
+        error.starts_with("연결 목록을 저장하지 못했습니다"),
+        "{error}"
+    );
     let orders = list(cx, &view)
         .connections()
         .iter()
@@ -514,7 +517,7 @@ fn import_refused_when_list_unreadable(cx: &mut TestAppContext) {
     let result = store.update(cx, |store, cx| store.import(plan, &[1, 2], cx));
     assert_eq!(
         result,
-        Err("연결 목록을 고칠 수 없다(파일을 읽지 못했다)".to_owned())
+        Err("연결 목록을 편집할 수 없습니다(파일을 읽지 못했습니다)".to_owned())
     );
     wait_saved(cx, &view);
     assert_eq!(fx.file(), broken);

@@ -124,7 +124,8 @@ fn median(mut times: Vec<Duration>) -> Duration {
 /// 뒤에 뜬다)의 연결 시간, 관계 1만 개 스키마의 관계 목록 조회 시간, 같은 스키마의 함수 1천 개 조회 시간(함수
 /// 폴더를 펼칠 때), 같은 스키마의 넓은 테이블 하나의 정보 탭 요청과 DDL 시간(객체 패널). 로컬 컨테이너 기준이다.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "기록용 측정: 연결 시간, 관계 1만 개와 함수 1천 개 조회, 넓은 테이블의 정보·DDL(release로 돌린다)"]
+#[ignore = "기록용 측정: 연결 시간, 관계 1만 개와 함수 1천 개 조회, 넓은 테이블의 \
+    정보·DDL(release로 돌린다)"]
 async fn connect_and_catalog_timing() {
     let (_pg, mut config) = start_postgres().await;
     // Windows에서 `localhost`는 `::1`부터 시도해 약 2초를 기다린다(아키텍처 문서 "PostgreSQL 드라이버의 연결과

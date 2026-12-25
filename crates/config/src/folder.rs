@@ -43,7 +43,7 @@ impl<'de> Deserialize<'de> for FolderId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse::<u64>().map(FolderId).map_err(|_| {
-            serde::de::Error::custom(format!("폴더 id는 10진 숫자 문자열이다: {text:?}"))
+            serde::de::Error::custom(format!("폴더 id는 10진 숫자 문자열이어야 합니다: {text:?}"))
         })
     }
 }
@@ -101,19 +101,19 @@ pub struct FolderContents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FolderError {
     /// 이름이 비었다(공백만 있어도).
-    #[error("폴더 이름이 비었다")]
+    #[error("폴더 이름이 비었습니다")]
     EmptyName,
     /// 같은 위 폴더 아래 같은 이름의 폴더가 있다.
-    #[error("같은 곳에 같은 이름의 폴더가 있다")]
+    #[error("같은 곳에 이름이 같은 폴더가 있습니다")]
     NameTaken,
     /// 가리킨 폴더가 없다.
-    #[error("폴더가 없다")]
+    #[error("폴더가 없습니다")]
     NoSuchFolder,
     /// 가리킨 연결이 없다.
-    #[error("연결이 없다")]
+    #[error("연결이 없습니다")]
     NoSuchConnection,
     /// 폴더를 자기나 자기 아래 폴더로 옮기려 했다.
-    #[error("폴더를 자기 안으로 옮길 수 없다")]
+    #[error("폴더를 자기 안으로 옮길 수 없습니다")]
     IntoItself,
 }
 
@@ -122,11 +122,11 @@ impl FolderError {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Self::EmptyName => "폴더 이름을 입력한다",
-            Self::NameTaken => "같은 곳에 같은 이름의 폴더가 있다",
-            Self::NoSuchFolder => "폴더가 없다(다른 곳에서 지웠다)",
-            Self::NoSuchConnection => "연결이 없다(다른 곳에서 지웠다)",
-            Self::IntoItself => "폴더를 자기 안으로 옮길 수 없다",
+            Self::EmptyName => "폴더 이름을 입력하세요",
+            Self::NameTaken => "같은 곳에 이름이 같은 폴더가 있습니다",
+            Self::NoSuchFolder => "폴더가 없습니다(다른 곳에서 지웠습니다)",
+            Self::NoSuchConnection => "연결이 없습니다(다른 곳에서 지웠습니다)",
+            Self::IntoItself => "폴더를 자기 안으로 옮길 수 없습니다",
         }
     }
 }
@@ -164,11 +164,11 @@ impl ConnectionList {
     ) -> Result<Self, String> {
         let mut ids = HashSet::new();
         if let Some(folder) = folders.iter().find(|folder| !ids.insert(folder.id)) {
-            return Err(format!("폴더 id {}가 두 번 나온다", folder.id));
+            return Err(format!("폴더 id {}가 두 번 나옵니다", folder.id));
         }
         for (folder, number) in folders.iter().zip(1..) {
             if let Some(parent) = folder.parent.filter(|parent| !ids.contains(parent)) {
-                return Err(format!("{number}번째 폴더: 위 폴더 {parent}가 없다"));
+                return Err(format!("{number}번째 폴더: 상위 폴더 {parent}가 없습니다"));
             }
         }
         let parents: HashMap<FolderId, Option<FolderId>> = folders
@@ -178,7 +178,7 @@ impl ConnectionList {
         for (folder, number) in folders.iter().zip(1..) {
             if !reaches_top(&parents, folder.id) {
                 return Err(format!(
-                    "{number}번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)"
+                    "{number}번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)"
                 ));
             }
         }
@@ -187,7 +187,7 @@ impl ConnectionList {
         for ((profile, folder), number) in entries.into_iter().zip(1..) {
             if let Some(folder) = folder {
                 if !ids.contains(&folder) {
-                    return Err(format!("{number}번째 연결: 폴더 {folder}가 없다"));
+                    return Err(format!("{number}번째 연결: 폴더 {folder}가 없습니다"));
                 }
                 placement.insert(profile.id, folder);
             }
@@ -921,15 +921,15 @@ mod tests {
 
         assert_eq!(
             reject(vec![], vec![folder(1, "a", None), folder(1, "b", None)]),
-            "폴더 id 1가 두 번 나온다"
+            "폴더 id 1가 두 번 나옵니다"
         );
         assert_eq!(
             reject(vec![], vec![folder(1, "a", Some(2))]),
-            "1번째 폴더: 위 폴더 2가 없다"
+            "1번째 폴더: 상위 폴더 2가 없습니다"
         );
         assert_eq!(
             reject(vec![], vec![folder(1, "a", Some(1))]),
-            "1번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)"
+            "1번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)"
         );
         assert_eq!(
             reject(
@@ -940,14 +940,14 @@ mod tests {
                     folder(2, "b", Some(1))
                 ]
             ),
-            "2번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)"
+            "2번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)"
         );
         assert_eq!(
             reject(
                 vec![(profile(1), None), (profile(2), Some(FolderId(9)))],
                 vec![folder(1, "a", None)]
             ),
-            "2번째 연결: 폴더 9가 없다"
+            "2번째 연결: 폴더 9가 없습니다"
         );
     }
 
@@ -965,7 +965,7 @@ mod tests {
 
         assert_eq!(
             result.unwrap_err(),
-            "1번째 폴더: 위 폴더를 따라가도 맨 위에 닿지 않는다(순환)"
+            "1번째 폴더: 상위 폴더를 따라가도 맨 위에 닿지 않습니다(순환)"
         );
     }
 

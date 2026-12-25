@@ -99,10 +99,10 @@ struct WorkspaceConnection {
 #[derive(Debug, thiserror::Error)]
 pub enum DbeaverError {
     /// 연결 파일이 없다.
-    #[error("DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했다: {}", .0.display())]
+    #[error("DBeaver 연결 파일({DATA_SOURCES_FILE})을 찾지 못했습니다: {}", .0.display())]
     NotFound(PathBuf),
     /// 파일을 읽지 못했다.
-    #[error("{}을 읽지 못했다: {message}", .path.display())]
+    #[error("{}을 읽지 못했습니다: {message}", .path.display())]
     Io {
         /// 파일 경로.
         path: PathBuf,
@@ -110,7 +110,7 @@ pub enum DbeaverError {
         message: String,
     },
     /// JSON 문법이 맞지 않는다.
-    #[error("{}을 읽지 못했다: {line}행 {column}열의 JSON이 맞지 않는다", .path.display())]
+    #[error("{}을 읽지 못했습니다: {line}행 {column}열의 JSON이 잘못됐습니다", .path.display())]
     Json {
         /// 파일 경로.
         path: PathBuf,
@@ -189,7 +189,7 @@ fn read_storage(workspace: &mut DbeaverWorkspace, suffix: &str) -> Result<(), Db
     let skipped = add_file(workspace, file, secrets);
     if skipped > 0 {
         workspace.notices.push(format!(
-            "{}: 앞에서 읽은 파일과 id가 같은 연결 {skipped}개는 건너뛰었다",
+            "{}: 앞에서 읽은 파일과 id가 같은 연결 {skipped}개는 건너뛰었습니다",
             path.display()
         ));
     }
@@ -289,22 +289,23 @@ fn read_credentials(
         .any(|connection| connection.save_password);
     match fs::read(&path) {
         Ok(bytes) => decrypt_credentials(&bytes).unwrap_or_else(|err| {
-            workspace
-                .notices
-                .push(format!("{name}: {}. 비밀번호를 옮기지 않는다", err.text()));
+            workspace.notices.push(format!(
+                "{name}: {}. 비밀번호를 옮기지 않습니다",
+                err.text()
+            ));
             HashMap::new()
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if saved {
                 workspace
                     .notices
-                    .push(format!("{name}이 없어 저장된 비밀번호를 옮기지 않는다"));
+                    .push(format!("{name}이 없어 저장된 비밀번호를 옮기지 않습니다"));
             }
             HashMap::new()
         }
         Err(err) => {
             workspace.notices.push(format!(
-                "{name}을 읽지 못해 비밀번호를 옮기지 않는다: {err}"
+                "{name}을 읽지 못해 비밀번호를 옮기지 않습니다: {err}"
             ));
             HashMap::new()
         }

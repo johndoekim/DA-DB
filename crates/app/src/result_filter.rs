@@ -17,11 +17,11 @@ use gpui_kit::{
 use crate::single_line::single_line_input;
 
 /// 값 칸의 접근성 이름. 한글 입력 확인(`check_ime.ps1`)이 이 이름으로 칸을 찾는다.
-pub const VALUE_LABEL: &str = "거르기 값";
+pub const VALUE_LABEL: &str = "필터 값";
 /// 열 고르기의 접근성 이름.
-pub const COLUMN_LABEL: &str = "거르기 열";
+pub const COLUMN_LABEL: &str = "필터 열";
 /// 조건 고르기의 접근성 이름.
-pub const OP_LABEL: &str = "거르기 조건";
+pub const OP_LABEL: &str = "필터 조건";
 
 /// 칩에 보일 넣은 값의 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 const CHIP_OPERAND_MAX_CHARS: usize = 30;
@@ -274,7 +274,7 @@ impl Render for FilterBar {
             )
             .child(
                 Button::new("filter-add")
-                    .label("더하기")
+                    .label("추가")
                     .on_click(cx.listener(|bar, _, window, cx| bar.add(window, cx))),
             )
             .when_some(self.error.clone(), |this, error| {

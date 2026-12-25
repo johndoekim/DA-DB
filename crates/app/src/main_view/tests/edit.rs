@@ -381,7 +381,7 @@ fn null_menu_and_delete_mark_and_revert(cx: &mut TestAppContext) {
     let (handle, view, _, _fx) = items(cx);
     let labels = menu_labels(cx, handle, cell_id(0, 2));
     assert!(
-        labels.ends_with(&["고치기", "NULL로 바꾸기", "행 지우기"].map(String::from)),
+        labels.ends_with(&["편집", "NULL로 바꾸기", "행 지우기"].map(String::from)),
         "{labels:?}"
     );
     select_cell(cx, handle, &view, 0, NAME_EN);
@@ -626,7 +626,7 @@ fn unavailable_catalog_explains_edit(cx: &mut TestAppContext) {
 
     let notice = wait_notice(cx, handle);
     assert!(
-        notice.starts_with("고칠 수 있는지 알 수 없다: "),
+        notice.starts_with("편집할 수 있는지 알 수 없습니다: "),
         "{notice}"
     );
     assert_eq!(editing(cx, &view), None);

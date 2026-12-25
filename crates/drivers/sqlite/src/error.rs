@@ -38,7 +38,7 @@ fn server_error(err: &Error, sql: &str) -> Option<ServerError> {
             offset,
         } => Some(sqlite_error(*error, msg, position(sql, part, *offset))),
         Error::MultipleStatement => Some(refused(
-            "문장이 둘 이상이라 실행하지 않았다. 문장을 나눠 실행한다",
+            "문장이 둘 이상이라 실행하지 않았습니다. 문장을 나눠 실행하세요",
         )),
         _ => None,
     }
@@ -79,7 +79,7 @@ pub(crate) fn connect_error(err: &Error) -> ConnectError {
 
 /// 연결 스레드가 끝났다.
 pub(crate) fn worker_gone() -> QueryError {
-    QueryError::ConnectionLost("연결을 맡은 스레드가 끝났다".into())
+    QueryError::ConnectionLost("연결을 맡은 스레드가 끝났습니다".into())
 }
 
 #[cfg(test)]

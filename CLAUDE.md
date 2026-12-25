@@ -112,6 +112,7 @@ pwsh scripts/package.ps1           # Windows 설치 파일과 압축 파일(targ
 | 새 작업을 시작할 때 | [mydocs/manual/hyper_waterfall.md](mydocs/manual/hyper_waterfall.md) |
 | GPUI·GPUI Kit 코드나 의존성(`Cargo.toml`)을 다루기 전 | [mydocs/manual/gpui_guide.md](mydocs/manual/gpui_guide.md) |
 | Rust 코드를 쓰거나 리뷰하기 전, lint 설정을 고칠 때 | [mydocs/manual/rust_style.md](mydocs/manual/rust_style.md) |
+| 화면에 보이는 글(단추, 안내, 오류)을 쓰거나 고치기 전 | [mydocs/manual/ui_copy.md](mydocs/manual/ui_copy.md) |
 | GPUI 업데이트, 에디터·입력 컴포넌트 변경 후 | [mydocs/manual/ime_checklist.md](mydocs/manual/ime_checklist.md) |
 | 성능에 영향을 줄 수 있는 변경을 했을 때 | [mydocs/manual/perf_measurement.md](mydocs/manual/perf_measurement.md) |
 | UI를 자동으로 확인하거나 앱 화면을 찍어 볼 때 | [mydocs/manual/child_session.md](mydocs/manual/child_session.md) |

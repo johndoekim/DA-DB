@@ -258,11 +258,11 @@ impl EditMenu {
                 menu.menu(ADD_ROW_LABEL, Box::new(AddRow))
             })
             .when(cell, |menu| {
-                menu.menu("고치기", Box::new(EditCell))
+                menu.menu("편집", Box::new(EditCell))
                     .menu("NULL로 바꾸기", Box::new(SetCellNull))
             })
             .when(self.empty, |menu| {
-                menu.menu("빈 글로 바꾸기", Box::new(SetCellEmpty))
+                menu.menu("빈 문자열로 바꾸기", Box::new(SetCellEmpty))
             })
             .when(self.cell == CellItems::Edited, |menu| {
                 menu.menu("이 셀 되돌리기", Box::new(RevertCell))
@@ -915,7 +915,7 @@ impl ResultPanel {
             EditAccess::Catalog(model) => model,
         };
         let Some(statement) = self.sort_base.as_ref().map(|base| base.statement.as_str()) else {
-            self.set_problem(edit_target_failed_text("결과를 낸 문장이 없다"), cx);
+            self.set_problem(edit_target_failed_text("결과를 낸 문장이 없습니다"), cx);
             return;
         };
         let load = LoadTarget::EditTarget {
@@ -1018,7 +1018,7 @@ impl ResultPanel {
                 });
                 self.set_problem(text, cx);
             }
-            Ok(_) => self.set_problem(edit_target_failed_text("다른 답이 왔다"), cx),
+            Ok(_) => self.set_problem(edit_target_failed_text("다른 답이 왔습니다"), cx),
             Err(error) => self.set_problem(edit_target_failed_text(&query_error_text(&error)), cx),
         }
     }
@@ -1477,7 +1477,7 @@ impl ResultPanel {
                 return bar.child(
                     Button::new("edit-save-cancel")
                         .label("취소")
-                        .tooltip("저장을 멈추고 되돌린다")
+                        .tooltip("저장을 멈추고 되돌립니다")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_save(cx))),
                 );
             }
@@ -1485,13 +1485,13 @@ impl ResultPanel {
                 Button::new("edit-save")
                     .primary()
                     .label("저장")
-                    .tooltip("변경을 DB에 저장한다(Ctrl+S). 실행할 SQL을 먼저 보인다")
+                    .tooltip("변경을 DB에 저장합니다(Ctrl+S). 실행할 SQL을 먼저 보여 줍니다")
                     .on_click(cx.listener(|this, _, window, cx| this.request_save(window, cx))),
             )
             .child(
                 Button::new("edit-revert")
                     .label("되돌리기")
-                    .tooltip("저장하지 않은 변경을 모두 되돌린다")
+                    .tooltip("저장하지 않은 변경을 모두 되돌립니다")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.revert_edits(window, cx);
                     })),

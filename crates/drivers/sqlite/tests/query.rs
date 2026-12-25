@@ -204,7 +204,7 @@ async fn syntax_error_position() {
 
     assert_eq!(
         err.to_string(),
-        "near \"FROM\": syntax error (에러 1)",
+        "near \"FROM\": syntax error (오류 1)",
         "{err}"
     );
     // 1부터 센 글자 위치(바이트가 아니다).

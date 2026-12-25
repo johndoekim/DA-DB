@@ -48,9 +48,9 @@ pub const VALUE_PANEL_MAX_WIDTH: Pixels = px(900.);
 const WRAP_MAX_BYTES: usize = 64 << 10;
 
 /// `값` 탭에 보이는 셀이 없을 때의 안내.
-pub const VALUE_HINT_TEXT: &str = "셀을 고르면 값이 보인다";
+pub const VALUE_HINT_TEXT: &str = "셀을 선택하면 값이 보입니다";
 /// `행` 탭에 보이는 행이 없을 때의 안내.
-pub const RECORD_HINT_TEXT: &str = "셀이나 행을 고르면 그 행이 보인다";
+pub const RECORD_HINT_TEXT: &str = "셀이나 행을 선택하면 그 행이 보입니다";
 /// 레코드 보기 한 줄의 높이.
 const RECORD_ROW_HEIGHT: Pixels = px(24.);
 
@@ -638,12 +638,12 @@ fn empty_text(size: ValueSize) -> &'static str {
 fn truncated_text(value: &ShownValue) -> String {
     match value.size {
         ValueSize::Chars(_) => format!(
-            "값이 커서 앞 {} MiB만 보인다(전체 {})",
+            "값이 커서 앞 {} MiB만 보입니다(전체 {})",
             VIEW_LIMITS.text_bytes >> 20,
             size_text(value.size)
         ),
         ValueSize::Bytes(_) => format!(
-            "값이 커서 앞 {} KiB만 16진으로 보인다(전체 {})",
+            "값이 커서 앞 {} KiB만 16진수로 보입니다(전체 {})",
             VIEW_LIMITS.bytes >> 10,
             size_text(value.size)
         ),
@@ -653,16 +653,16 @@ fn truncated_text(value: &ShownValue) -> String {
 /// 긴 줄의 앞부분만 넣었을 때의 알림.
 fn line_cut_text(value: &ShownValue) -> String {
     format!(
-        "줄이 길어 그 줄의 앞 {} KiB까지만 보인다(전체 {})",
+        "줄이 길어 그 줄의 앞 {} KiB까지만 보입니다(전체 {})",
         VIEW_LIMITS.line_bytes >> 10,
         size_text(value.size)
     )
 }
 
 /// 패널에서 고치지 않는 값의 안내(#71).
-pub const EDIT_BYTES_TEXT: &str = "바이트 값은 패널에서 고치지 않는다";
-pub const EDIT_CUT_TEXT: &str = "값의 앞부분만 보여 패널에서 고치지 않는다";
-pub const EDIT_PRETTY_TEXT: &str = "정리한 글은 고치지 않는다. 원문으로 보면 고칠 수 있다";
+pub const EDIT_BYTES_TEXT: &str = "바이트 값은 패널에서 편집할 수 없습니다";
+pub const EDIT_CUT_TEXT: &str = "값의 앞부분만 보여 패널에서 편집할 수 없습니다";
+pub const EDIT_PRETTY_TEXT: &str = "정리한 내용은 편집할 수 없습니다. 편집하려면 원문으로 보세요";
 
 /// 형식 단추의 이름.
 fn format_name(format: ViewFormat) -> &'static str {
@@ -807,24 +807,27 @@ impl ValuePanel {
                     .primary()
                     .xsmall()
                     .disabled(!self.is_dirty())
-                    .tooltip("고친 글을 셀 값으로 적용한다. DB에는 변경 줄의 `저장`으로 저장한다")
+                    .tooltip(
+                        "편집한 내용을 셀에 적용합니다. DB에는 변경 줄의 `저장`으로 저장합니다",
+                    )
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Apply))),
                 Button::new("value-revert")
                     .label("되돌리기")
                     .ghost()
                     .xsmall()
                     .disabled(!self.is_dirty())
-                    .tooltip("적용하지 않은 글을 버린다")
+                    .tooltip("적용하지 않은 내용을 버립니다")
                     .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
             ];
         }
         if self.editing == CellEditing::CanAsk && can_edit {
             return vec![
                 Button::new("value-edit")
-                    .label("고치기")
+                    .label("편집")
+                    .accessibility_label("값 편집")
                     .ghost()
                     .xsmall()
-                    .tooltip("이 셀을 고칠 수 있는지 확인한다")
+                    .tooltip("이 셀을 편집할 수 있는지 확인합니다")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.after_fill = AfterFill::FocusEditor;
                         cx.emit(PanelEvent::BeginEdit);
@@ -1129,18 +1132,18 @@ mod tests {
         };
         assert_eq!(
             truncated_text(&text),
-            "값이 커서 앞 1 MiB만 보인다(전체 2,000,000자)"
+            "값이 커서 앞 1 MiB만 보입니다(전체 2,000,000자)"
         );
         let ValueView::Shown(bytes) = shown(ValueSize::Bytes(100_000)) else {
             unreachable!()
         };
         assert_eq!(
             truncated_text(&bytes),
-            "값이 커서 앞 64 KiB만 16진으로 보인다(전체 100,000바이트)"
+            "값이 커서 앞 64 KiB만 16진수로 보입니다(전체 100,000바이트)"
         );
         assert_eq!(
             line_cut_text(&text),
-            "줄이 길어 그 줄의 앞 128 KiB까지만 보인다(전체 2,000,000자)"
+            "줄이 길어 그 줄의 앞 128 KiB까지만 보입니다(전체 2,000,000자)"
         );
     }
 }

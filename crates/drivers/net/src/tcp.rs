@@ -23,8 +23,9 @@ pub(crate) async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream,
             Err(err) => last = Some(err),
         }
     }
-    Err(last
-        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "호스트의 주소를 찾지 못했다")))
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "호스트의 주소를 찾지 못했습니다")
+    }))
 }
 
 /// 주소 하나로 연결한다. 작은 메시지를 모으지 않고 바로 보내고(nodelay), 오래 조용한 연결이 끊겼는지 OS가

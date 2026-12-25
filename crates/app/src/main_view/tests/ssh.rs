@@ -393,7 +393,7 @@ fn trust_failure_is_reported(cx: &mut TestAppContext) {
 
     click(cx, setup.handle, "host-key-trust");
     settle(cx, |cx| {
-        status_text(&connection_status(cx, &setup.view)).contains("저장하지 못했다")
+        status_text(&connection_status(cx, &setup.view)).contains("저장하지 못했습니다")
     });
 
     assert_eq!(
@@ -443,7 +443,7 @@ fn lost_tunnel_is_named_in_the_result(cx: &mut TestAppContext) {
     double_click(cx, setup.handle, 0);
     wait_connected(cx, &setup.view);
     *setup.opener().lost.lock().unwrap() =
-        Some("SSH 터널이 끊겼다: SSH 서버가 응답하지 않는다".into());
+        Some("SSH 터널이 끊겼습니다: SSH 서버가 응답하지 않습니다".into());
 
     run_sql(cx, setup.handle, &setup.view, "fake lost");
     settle(cx, |cx| {
@@ -452,7 +452,7 @@ fn lost_tunnel_is_named_in_the_result(cx: &mut TestAppContext) {
 
     assert_eq!(
         status_line(cx, setup.handle).as_deref(),
-        Some("오류: SSH 터널이 끊겼다: SSH 서버가 응답하지 않는다. 다시 연결한다")
+        Some("오류: SSH 터널이 끊겼습니다: SSH 서버가 응답하지 않습니다. 다시 연결하세요")
     );
 }
 

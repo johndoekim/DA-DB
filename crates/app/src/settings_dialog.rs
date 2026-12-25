@@ -82,15 +82,15 @@ struct Toggle {
 const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
     Toggle {
         id: "settings-auto-popup",
-        label: "글자를 칠 때 저절로 띄우기",
-        help: "끄면 Ctrl+Space로만 띄운다. 띄운 메뉴는 이어 치는 글자로 좁혀진다",
+        label: "입력할 때 자동으로 표시",
+        help: "끄면 Ctrl+Space로만 띄웁니다. 띄운 메뉴는 이어 치는 글자로 좁힙니다",
         get: |settings| settings.completion.auto_popup,
         set: |settings, on| settings.completion.auto_popup = on,
     },
     Toggle {
         id: "settings-single-insert",
         label: "후보가 하나면 Ctrl+Space로 바로 넣기",
-        help: "끄면 후보가 하나여도 메뉴를 띄운다",
+        help: "끄면 후보가 하나여도 메뉴를 띄웁니다",
         get: |settings| settings.completion.single_insert,
         set: |settings, on| settings.completion.single_insert = on,
     },
@@ -101,21 +101,22 @@ const TOGGLES_AFTER_CASE: [Toggle; 3] = [
     Toggle {
         id: "settings-table-alias",
         label: "FROM·JOIN 관계에 별칭 붙이기",
-        help: "users를 고르면 users u로 넣는다",
+        help: "users를 고르면 users u로 넣습니다",
         get: |settings| settings.completion.table_alias,
         set: |settings, on| settings.completion.table_alias = on,
     },
     Toggle {
         id: "settings-space-after",
         label: "넣은 뒤 공백 붙이기",
-        help: "커서 뒤가 공백이나 닫는 글자면 켜 두어도 붙이지 않는다",
+        help: "켜 두어도 커서 뒤가 공백이나 닫는 글자면 붙이지 않습니다",
         get: |settings| settings.completion.space_after,
         set: |settings, on| settings.completion.space_after = on,
     },
     Toggle {
         id: "settings-functions",
         label: "함수·타입 후보",
-        help: "식에는 내장·사용자 함수를, ::와 CAST(… AS 뒤와 열 정의에는 타입을 낸다. 끄면 키워드와 이름만 낸다",
+        help: "식에는 내장·사용자 함수를, ::나 CAST(… AS 뒤와 열 정의에는 타입을 보여 줍니다. \
+            끄면 키워드와 이름만 보여 줍니다",
         get: |settings| settings.completion.functions,
         set: |settings, on| settings.completion.functions = on,
     },
@@ -125,7 +126,7 @@ const TOGGLES_AFTER_CASE: [Toggle; 3] = [
 const UPDATE_TOGGLE: Toggle = Toggle {
     id: "settings-update-check",
     label: "새 버전 알리기",
-    help: "앱을 켤 때 GitHub에서 한 번 확인한다. 앱 이름과 버전만 보낸다",
+    help: "앱을 켤 때 GitHub에서 한 번 확인합니다. 앱 이름과 버전만 보냅니다",
     get: |settings| settings.update.check,
     set: |settings, on| settings.update.check = on,
 };
@@ -146,7 +147,7 @@ const fn keyword_case_label(mode: KeywordCaseMode) -> &'static str {
 }
 
 const KEYWORD_CASE_HELP: &str =
-    "자동은 친 글자와 앞 키워드의 대소문자를 따른다. 내장 함수·타입 이름에도 쓴다";
+    "자동은 입력한 글자와 앞 키워드를 따릅니다. 내장 함수·타입 이름에도 적용합니다";
 
 /// 브라우저로 여는 바깥 링크. `component::link::Link`는 포커스를 받지 않아 키보드로 열 수 없으므로 바탕 `Link`에 모양을 준다.
 fn external_link(
@@ -204,21 +205,21 @@ fn about_text() -> String {
 
 /// 이 빌드가 고쳐 쓸 수 없는 설정 파일이면 그 안내. 저장해도 이번 실행에만 쓴다.
 fn file_notice(file: SettingsFile) -> Option<String> {
-    const ONLY_THIS_RUN: &str = "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둔다";
+    const ONLY_THIS_RUN: &str = "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둡니다";
     match file {
-        SettingsFile::Unread => Some("설정 파일을 읽는 중이다".to_owned()),
+        SettingsFile::Unread => Some("설정 파일을 읽는 중입니다".to_owned()),
         SettingsFile::Writable => None,
         SettingsFile::Kept(SettingsProblem::NewerVersion { found }) => Some(format!(
-            "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았다. {ONLY_THIS_RUN}"
+            "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았습니다. {ONLY_THIS_RUN}"
         )),
         SettingsFile::Kept(SettingsProblem::Invalid) => Some(format!(
-            "설정 파일에 알 수 없는 칸이나 잘못된 값이 있어 기본값을 쓴다. {ONLY_THIS_RUN}"
+            "설정 파일에 알 수 없는 항목이나 잘못된 값이 있어 기본값을 씁니다. {ONLY_THIS_RUN}"
         )),
         SettingsFile::Kept(SettingsProblem::Unreadable) => Some(format!(
-            "설정 파일을 읽지 못해 기본값을 쓴다. {ONLY_THIS_RUN}"
+            "설정 파일을 읽지 못해 기본값을 씁니다. {ONLY_THIS_RUN}"
         )),
         SettingsFile::Unavailable => {
-            Some("설정 폴더를 쓸 수 없어 저장한 설정은 이번 실행에만 쓴다".to_owned())
+            Some("설정 폴더를 쓸 수 없어 저장한 설정은 이번 실행에만 씁니다".to_owned())
         }
     }
 }
@@ -346,7 +347,7 @@ impl SettingsForm {
     pub fn save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.saving = false;
         self.error = Some(format!(
-            "설정 파일에 쓰지 못했다({reason}). 바꾼 설정은 이번 실행에만 쓴다"
+            "설정 파일에 쓰지 못했습니다({reason}). 바꾼 설정은 이번 실행에만 씁니다"
         ));
         cx.notify();
     }

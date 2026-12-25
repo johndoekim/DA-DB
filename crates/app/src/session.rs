@@ -972,7 +972,7 @@ async fn set_commit_mode(
         Begin::Cancelled => return Err(SetModeError::Query(QueryError::Cancelled)),
         Begin::Closed => {
             return Err(SetModeError::Query(QueryError::ConnectionLost(
-                "세션을 닫았다".into(),
+                "세션을 닫았습니다".into(),
             )));
         }
     }
@@ -1003,7 +1003,7 @@ async fn finish(
     {
         Begin::Go => {}
         Begin::Cancelled => return Err(QueryError::Cancelled),
-        Begin::Closed => return Err(QueryError::ConnectionLost("세션을 닫았다".into())),
+        Begin::Closed => return Err(QueryError::ConnectionLost("세션을 닫았습니다".into())),
     }
     let result = match connection.execute(kind.sql()).await {
         Ok(Execution::Command { outcome, .. }) => Ok(outcome),
@@ -1080,7 +1080,7 @@ enum NotSent {
 }
 
 fn session_closed() -> QueryError {
-    QueryError::ConnectionLost("세션을 닫았다".into())
+    QueryError::ConnectionLost("세션을 닫았습니다".into())
 }
 
 /// 저장 문장이 저장을 하는지, 되돌리는지.
@@ -1152,7 +1152,7 @@ async fn find_conflicts(
             Ok(Ok(Sent::Rows { first, .. })) => first,
             Ok(Ok(Sent::Command { .. })) => {
                 return Err(SaveFailure::Check(QueryError::Unexpected(
-                    "지금 값을 읽는 문장에 결과가 없다".into(),
+                    "현재 값을 읽는 문장에 결과가 없습니다".into(),
                 )));
             }
             Ok(Err(QueryError::Cancelled)) | Err(NotSent::Cancelled) => {
@@ -4031,7 +4031,7 @@ mod tests {
         else {
             panic!("트리 연결이 열려야 한다");
         };
-        let reason = "SSH 터널이 끊겼다: 응답이 없다";
+        let reason = "SSH 터널이 끊겼습니다: 응답이 없습니다";
         *opener.lost.lock().unwrap() = Some(reason.into());
 
         session
@@ -4066,7 +4066,7 @@ mod tests {
     #[tokio::test]
     async fn tunnel_lost_while_connecting_is_reported() {
         let opener = Arc::new(FakeOpener::default());
-        *opener.lost.lock().unwrap() = Some("SSH 터널이 끊겼다: 응답이 없다".into());
+        *opener.lost.lock().unwrap() = Some("SSH 터널이 끊겼습니다: 응답이 없습니다".into());
         let (mut config, request) = tunneled(&opener);
         if let Target::Network(network) = &mut config.target {
             network.host = "unreachable".into();

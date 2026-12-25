@@ -32,7 +32,7 @@ use crate::dialog_style::{main_action, open_dialog};
 /// 창 제목.
 const TITLE: &str = "DBeaver에서 가져오기";
 const LOADING_TEXT: &str = "불러오는 중…";
-const EMPTY_TEXT: &str = "DBeaver에 저장된 연결이 없다";
+const EMPTY_TEXT: &str = "DBeaver에 저장된 연결이 없습니다";
 const PICK_LABEL: &str = "다른 폴더…";
 const PICK_PROMPT: &str = "DBeaver 작업 공간 폴더";
 const ALL_LABEL: &str = "모두 고르기";

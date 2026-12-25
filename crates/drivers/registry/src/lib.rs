@@ -10,7 +10,8 @@ use dadb_core::Driver;
 #[allow(
     unused_mut,
     clippy::vec_init_then_push,
-    reason = "드라이버마다 cfg로 켜고 끄므로 한 줄씩 넣는다. 켠 기능에 따라 걸리기도 하고 안 걸리기도 해서 expect를 쓸 수 없다"
+    reason = "드라이버마다 cfg로 켜고 끄므로 한 줄씩 넣는다. 켠 기능에 따라 걸리기도 하고 안 \
+        걸리기도 해서 expect를 쓸 수 없다"
 )]
 pub fn drivers() -> Vec<Box<dyn Driver>> {
     let mut drivers: Vec<Box<dyn Driver>> = Vec::new();

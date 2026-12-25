@@ -84,7 +84,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreloginIo<S> {
                 let Some(body) = len.checked_sub(HEADER) else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "TLS 핸드셰이크 패킷의 길이가 맞지 않는다",
+                        "TLS 핸드셰이크 패킷의 길이가 맞지 않습니다",
                     )));
                 };
                 this.body_left = body;

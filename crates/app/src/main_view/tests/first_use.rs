@@ -40,7 +40,7 @@ fn running_without_connection_shows_the_reason(cx: &mut TestAppContext) {
     click(cx, handle, "run");
 
     assert!(!exists(cx, handle, "welcome"));
-    assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결한다"));
+    assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결하세요"));
 }
 
 /// 연결 목록을 읽지 못했으면 처음 쓰는 것이 아니다. 새로 만들라고 하지 않는다.

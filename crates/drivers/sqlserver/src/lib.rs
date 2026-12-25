@@ -43,7 +43,7 @@ use crate::handshake::establish;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const NAMED_INSTANCE: &str =
-    "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 그 인스턴스의 포트를 적어 주세요";
+    "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 인스턴스 포트를 입력하세요";
 
 /// SQL Server 드라이버.
 pub struct SqlServerDriver;

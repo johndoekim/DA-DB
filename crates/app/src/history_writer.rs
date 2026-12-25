@@ -151,7 +151,8 @@ impl HistoryWriter {
             write(&mut state, &config_dir, &earlier);
             if !read_history_settings(&config_dir).writable {
                 return Err(io::Error::other(
-                    "기록 설정 파일을 이 앱이 고칠 수 없다(더 새 앱이 썼거나 읽지 못했다)",
+                    "기록 설정 파일을 이 앱에서 바꿀 수 없습니다(상위 버전 앱이 썼거나 읽지 \
+                     못했습니다)",
                 ));
             }
             write_history_settings(&config_dir, HistorySettings { enabled })?;

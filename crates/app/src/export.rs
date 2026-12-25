@@ -278,7 +278,7 @@ impl Drop for ExportFile {
 
 /// 이미 끝냈거나 버린 파일에 쓰려 했다. `finish`와 `abandon`이 `self`를 가져가므로 일어나지 않는다.
 fn closed() -> io::Error {
-    io::Error::other("이미 닫은 내보내기 파일이다")
+    io::Error::other("이미 닫은 내보내기 파일입니다")
 }
 
 /// 쓰는 작업에 보내는 명령.

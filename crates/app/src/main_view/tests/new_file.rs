@@ -48,7 +48,7 @@ fn new_sqlite_file_fills_path(cx: &mut TestAppContext) {
     assert_eq!(path_text(cx, &form), path.display().to_string());
     assert_eq!(
         shown(cx, handle, "conn-form-file-note"),
-        Some(format!("빈 DB 파일을 만들었다: {}", path.display()))
+        Some(format!("빈 DB 파일을 만들었습니다: {}", path.display()))
     );
     assert!(!disabled(cx, handle, "conn-form-new-file"));
 }
@@ -70,7 +70,7 @@ fn new_sqlite_file_refuses_existing(cx: &mut TestAppContext) {
     assert_eq!(path_text(cx, &form), typed);
     assert_eq!(
         shown(cx, handle, "conn-form-file-note").as_deref(),
-        Some("이미 있는 파일이라 만들지 않았다. 그 파일을 쓰려면 찾아보기로 고른다")
+        Some("이미 있는 파일이라 만들지 않았습니다. 그 파일을 쓰려면 찾아보기로 선택하세요")
     );
 }
 

@@ -170,7 +170,7 @@ pub fn save_settings(
     cx.spawn(async move |cx| {
         let saved = job
             .await
-            .unwrap_or_else(|| Saved::Failed("파일 작업이 멈췄다".to_owned()));
+            .unwrap_or_else(|| Saved::Failed("파일 작업이 멈췄습니다".to_owned()));
         let file = match &saved {
             Saved::Written | Saved::Failed(_) => SettingsFile::Writable,
             Saved::Kept(problem) => SettingsFile::Kept(*problem),
