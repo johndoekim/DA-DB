@@ -2378,48 +2378,29 @@ fn indent_width(depth: usize) -> Pixels {
     INDENT * f32::from(u16::try_from(depth).unwrap_or(u16::MAX))
 }
 
-/// 목록 위의 글: 읽지 못한 까닭, 또는 빈 목록과 DBeaver 가져오기 버튼(#74). 그 밖에는 없다.
-fn list_message(
-    store: &Entity<ConnectionStore>,
-    cx: &mut Context<ConnectionPanel>,
-) -> Option<AnyElement> {
+/// 목록 위의 글: 읽지 못한 까닭, 또는 비었다는 글. 그 밖에는 없다. 무엇을 할지는 결과 자리의 안내가 알린다(#146).
+fn list_message(store: &Entity<ConnectionStore>, cx: &App) -> Option<AnyElement> {
     let store = store.read(cx);
-    let empty = store.profiles().is_empty() && store.list().folders().is_empty();
-    let state = store.state().clone();
     let theme = cx.theme();
-    let (danger, muted) = (theme.danger, theme.muted_foreground);
-    match state {
-        StoreState::Unreadable { message } => Some(
-            Label::new(message)
+    if let StoreState::Unreadable { message } = store.state() {
+        return Some(
+            Label::new(message.clone())
                 .id("conn-load-error")
-                .text_color(danger)
+                .text_color(theme.danger)
                 .into_any_element(),
-        ),
-        // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
-        StoreState::Ready if empty => Some(
-            v_flex()
-                .gap_1()
-                .items_start()
-                .child(
-                    Label::new("저장된 연결이 없다")
-                        .id("conn-empty")
-                        .text_color(muted),
-                )
-                .child(
-                    Button::new("conn-import")
-                        .label("DBeaver에서 가져오기")
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(PanelEvent::Import);
-                        })),
-                )
-                .into_any_element(),
-        ),
-        StoreState::Loading | StoreState::Ready => None,
+        );
     }
+    // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
+    store.is_blank().then(|| {
+        Label::new("저장된 연결이 없다")
+            .id("conn-empty")
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+    })
 }
 
-/// 패널 머리글: 제목, `+ 폴더`(#73), `+ 새 연결`, `⋯` 메뉴(DBeaver 가져오기, #74). 앞의 둘은 고른 행의 자리에
-/// 만든다([`ConnectionPanel::place_for_new`]).
+/// 패널 머리글: 제목, `+ 새 연결`, `⋯` 메뉴(새 폴더 #73, DBeaver 가져오기 #74). 연결과 폴더는 고른 행의 자리에
+/// 만든다([`ConnectionPanel::place_for_new`]). 폴더는 가끔 만들어 메뉴에 둔다. 패널이 가장 좁아도 다 보인다(#146).
 fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
     let panel = cx.entity().downgrade();
     h_flex()
@@ -2438,20 +2419,11 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                         .tooltip(COLLAPSE_TOOLTIP)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Collapse))),
                 )
-                .child(Label::new("연결")),
+                .child(Label::new("연결").id("conn-panel-title")),
         )
         .child(
             h_flex()
                 .gap_1()
-                .child(
-                    Button::new("conn-new-folder")
-                        .label("+ 폴더")
-                        .disabled(!ready)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let parent = this.place_for_new(cx);
-                            this.open_new_folder(parent, window, cx);
-                        })),
-                )
                 .child(
                     Button::new("conn-new")
                         .label("+ 새 연결")
@@ -2467,10 +2439,22 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                         .tooltip("더 보기")
                         .disabled(!ready)
                         .dropdown_menu(move |menu, _, _| {
-                            let panel = panel.clone();
-                            menu.item(PopupMenuItem::new(MENU_IMPORT).on_click(move |_, _, cx| {
-                                panel.update(cx, |_, cx| cx.emit(PanelEvent::Import)).ok();
-                            }))
+                            let (folder, import) = (panel.clone(), panel.clone());
+                            menu.item(PopupMenuItem::new(MENU_NEW_FOLDER).on_click(
+                                move |_, window, cx| {
+                                    folder
+                                        .update(cx, |panel, cx| {
+                                            let parent = panel.place_for_new(cx);
+                                            panel.open_new_folder(parent, window, cx);
+                                        })
+                                        .ok();
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new(MENU_IMPORT).on_click(move |_, _, cx| {
+                                    import.update(cx, |_, cx| cx.emit(PanelEvent::Import)).ok();
+                                }),
+                            )
                         }),
                 ),
         )

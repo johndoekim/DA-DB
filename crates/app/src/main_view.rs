@@ -31,9 +31,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
-    Window, WindowAppearance, div, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, WindowAppearance, div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -50,8 +50,8 @@ use crate::connection_dialog::{
     open_connection_dialog, open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, PANEL_DEFAULT_WIDTH, PANEL_KEY, PANEL_MAX_WIDTH,
-    PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
+    ConnectionPanel, ConnectionStatus, MENU_IMPORT, PANEL_DEFAULT_WIDTH, PANEL_KEY,
+    PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PanelEvent, connect_error_text, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
@@ -3693,6 +3693,7 @@ impl Render for MainView {
             },
         };
         let header = WorkHeader::show(&self.header, content, window, cx);
+        let lower = self.render_lower(results, cx);
         let theme = cx.theme();
         let (danger, on_danger) = (theme.danger, danger_text(theme));
         let muted = theme.muted_foreground;
@@ -3724,7 +3725,7 @@ impl Render for MainView {
                     .h(relative(0.35))
                     .child(reuse_unchanged(editor, window)),
             )
-            .child(div().flex_1().min_h_0().child(results));
+            .child(div().flex_1().min_h_0().child(lower));
         let work = self.with_object_panel(work, window, cx);
         let split = self.with_connection_panel(work, window, cx);
         div()
@@ -4100,6 +4101,67 @@ impl MainView {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_settings(&OpenSettings, window, cx);
                     })),
+            )
+    }
+
+    /// 에디터 아래: 결과 패널. 저장된 연결이 없으면 무엇부터 할지 알린다(#146). 실행해 알릴 것이 생기면 결과 패널로 바뀐다.
+    fn render_lower(&self, results: Entity<ResultPanel>, cx: &mut Context<Self>) -> AnyElement {
+        let first_use = self.workspace.read(cx).active_connection().is_none()
+            && self.store.read(cx).is_blank()
+            && results.read(cx).is_untouched(cx);
+        if first_use {
+            Self::render_welcome(cx).into_any_element()
+        } else {
+            results.into_any_element()
+        }
+    }
+
+    /// 저장된 연결이 없을 때 결과 자리에 두는 안내(#146). 처음 할 일 둘을 단추로 둔다.
+    fn render_welcome(cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p_6()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Label::new("먼저 데이터베이스를 연결하세요")
+                            .id("welcome")
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Label::new("연결은 왼쪽 목록에 저장되고, 쿼리 결과는 여기에 나옵니다")
+                            .text_sm()
+                            .text_center()
+                            .text_color(muted),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Button::new("welcome-new")
+                            .primary()
+                            .label("새 연결…")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_editor(None, None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("welcome-import")
+                            .label(MENU_IMPORT)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_import(window, cx);
+                            })),
+                    ),
             )
     }
 
@@ -4516,6 +4578,7 @@ mod tests {
     mod export;
     mod file;
     mod filter;
+    mod first_use;
     mod focus_return;
     mod folders;
     mod history;

@@ -1240,7 +1240,7 @@ impl QueryState {
     /// 문장 하나일 때의 상태 줄 문구.
     fn plain_text(&self, columns: usize) -> String {
         match self {
-            Self::Idle => "결과 없음. Ctrl+Enter로 실행한다".to_owned(),
+            Self::Idle => "결과 없음".to_owned(),
             Self::NothingToRun => "실행할 문장이 없다".to_owned(),
             Self::NotConnected { connection: None } => "먼저 연결한다".to_owned(),
             Self::NotConnected {
@@ -1743,10 +1743,7 @@ mod tests {
 
     #[test]
     fn status_texts() {
-        assert_eq!(
-            QueryState::Idle.status_text(0, ONE, UNKNOWN),
-            "결과 없음. Ctrl+Enter로 실행한다"
-        );
+        assert_eq!(QueryState::Idle.status_text(0, ONE, UNKNOWN), "결과 없음");
         assert_eq!(
             QueryState::Running { run: RUN }.status_text(0, ONE, UNKNOWN),
             "실행 중…"

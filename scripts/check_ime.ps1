@@ -35,7 +35,7 @@ C3는 입력란이 닫히고 '한글' 셀이 하나 늘었는지 본 뒤 F2로 �
 다시 연다. C3는 셀 값 편집과 같은 판정이다.
 이름 찾기(#85)는 연결 패널 머리글 아래의 찾기 칸이다. 빈 목록에서도 있다. 그 칸의 Enter는 이름이 맞는 첫 행으로 포커스를
 옮길 뿐 글을 바꾸지 않으므로 C3는 값이 '한글'인지 본다. 끝나면 칸을 비워 목록을 되돌린다.
-폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "+ 폴더" 버튼으로 연다. 그 창의 Enter는 저장이라 C3는 연결
+폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "⋯" 메뉴에서 "새 폴더"로 연다. 그 창의 Enter는 저장이라 C3는 연결
 파일에 name = "한글"이 하나 더 생겼는지 보고 다시 연다(저장한 새 폴더가 골라져 다음 폴더는 그 안에 생긴다). 끝나면 Esc로 닫는다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
@@ -480,17 +480,19 @@ function Open-NewRowEditor {
   '새 행 입력란을 열었다' | Out-Host
 }
 
-# 연결 패널의 "+ 폴더"를 눌러 폴더 대화상자를 연다(#73). 이미 열려 있으면 그대로 둔다.
+# 연결 패널의 "⋯" 메뉴에서 "새 폴더"를 눌러 폴더 대화상자를 연다(#73, #146). 이미 열려 있으면 그대로 둔다.
 function Open-FolderDialog {
   if (Find-Named '폴더 이름') { return }
-  $deadline = (Get-Date).AddSeconds(5)
-  do {
-    $button = Find-Named '+ 폴더'
-    if ($button -and $button.Current.IsEnabled) { break }
-    if ((Get-Date) -gt $deadline) { throw "'+ 폴더' 버튼을 찾지 못했거나 누를 수 없다" }
-    Start-Sleep -Milliseconds 200
-  } while ($true)
-  Invoke-Element $button
+  foreach ($name in '⋯', '새 폴더') {
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+      $button = Find-Named $name
+      if ($button -and $button.Current.IsEnabled) { break }
+      if ((Get-Date) -gt $deadline) { throw "'$name'을(를) 찾지 못했거나 누를 수 없다" }
+      Start-Sleep -Milliseconds 200
+    } while ($true)
+    Invoke-Element $button
+  }
   $deadline = (Get-Date).AddSeconds(5)
   while (-not (Find-Named '폴더 이름')) {
     if ((Get-Date) -gt $deadline) { throw '폴더 대화상자가 열리지 않았다' }

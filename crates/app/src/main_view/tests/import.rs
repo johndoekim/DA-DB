@@ -117,18 +117,7 @@ fn open(
 
 /// 패널 머리글의 `⋯` 메뉴에서 가져오기를 누른다.
 fn open_import_menu(cx: &mut TestAppContext, handle: AnyWindowHandle) {
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("conn-more", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.within("popup-menu").click(0usize, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    super::folders::pick_more(cx, handle, 1);
 }
 
 /// 가져오기 목록이나 읽지 못한 까닭이 보일 때까지 기다린다.
@@ -232,18 +221,18 @@ fn import_menu_opens_dialog_with_connections(cx: &mut TestAppContext) {
     assert_eq!(ok_label(cx, handle), "가져오기 (2)");
 }
 
-/// 연결이 하나도 없으면 목록 자리에 가져오기 버튼이 있고, 누르면 대화상자가 열린다. 연결이 있으면 버튼이 없다.
+/// 연결이 하나도 없으면 결과 자리의 안내에 가져오기 버튼이 있고, 누르면 대화상자가 열린다. 연결이 있으면 버튼이 없다.
 #[gpui_kit::test]
 fn empty_list_offers_import(cx: &mut TestAppContext) {
     let (handle, _view, _fx) = open(cx, &ConnectionList::default(), true);
 
-    click(cx, handle, "conn-import");
+    click(cx, handle, "welcome-import");
     wait_loaded(cx, handle);
     assert_eq!(names(cx, handle).len(), 3);
 
     let seeded = ConnectionList::from_parts(vec![(local(1, "로컬"), None)], Vec::new()).unwrap();
     let (handle, _view, _fx) = open(cx, &seeded, true);
-    assert!(!exists(cx, handle, "conn-import"));
+    assert!(!exists(cx, handle, "welcome-import"));
 }
 
 /// 옮기지 못하는 연결은 까닭을 보이고 칸이 꺼져 있다. 눌러도, `모두 고르기`로도 골라지지 않는다.
@@ -512,7 +501,7 @@ fn import_refused_when_list_unreadable(cx: &mut TestAppContext) {
     });
 
     assert!(is_disabled(cx, handle, "conn-more"));
-    assert!(!exists(cx, handle, "conn-import"));
+    assert!(!exists(cx, handle, "welcome-import"));
 
     let workspace = read_dbeaver(&project(&fx)).unwrap();
     let plan = plan_import(

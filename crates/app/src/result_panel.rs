@@ -710,6 +710,21 @@ impl ResultTableDelegate {
         self.state.wants_more() && self.share.as_ref().is_some_and(BudgetShare::exhausted)
     }
 
+    /// 행이 없을 때 표 자리에 보일 글(#146). 상태 줄이 이미 까닭을 말하는 상태(실행 중, 오류, 취소)에는 없다.
+    fn empty_text(&self) -> Option<String> {
+        if !self.filters.is_empty() && self.rows.row_count() > 0 {
+            return Some("거르기 조건에 맞는 행이 없습니다".to_owned());
+        }
+        match self.state {
+            QueryState::Idle => Some(format!(
+                "SQL을 쓰고 {RUN_KEY_TEXT}를 누르면 결과가 여기에 나옵니다"
+            )),
+            QueryState::Done { .. } => Some("조회한 행이 없습니다".to_owned()),
+            QueryState::CommandDone { .. } => Some("결과 행이 없는 문장입니다".to_owned()),
+            _ => None,
+        }
+    }
+
     /// 첫 응답을 기다리는 중인지. 이 동안 상태 줄이 기다린 시간을 센다.
     fn waiting(&self) -> bool {
         self.took.is_none()
@@ -966,6 +981,26 @@ fn skim_bar(cell: Bounds<Pixels>, align: TextAlign) -> Bounds<Pixels> {
 impl TableDelegate for ResultTableDelegate {
     fn columns_count(&self, _: &App) -> usize {
         self.rows.columns().len()
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_sm()
+            .children(self.empty_text().map(|text| {
+                Label::new(text)
+                    .id("result-empty")
+                    .text_center()
+                    .text_color(muted)
+            }))
     }
 
     /// 보이는 받은 행 뒤에 새 행(#104)이 붙는다.
@@ -3329,6 +3364,13 @@ impl ResultPanel {
         self.live.read(cx).delegate().rows.row_count()
     }
 
+    /// 이 탭에서 아직 아무것도 실행하지 않았고 알릴 것도 없다.
+    pub fn is_untouched(&self, cx: &App) -> bool {
+        self.notice.is_none()
+            && self.pinned.is_empty()
+            && matches!(self.live.read(cx).delegate().state, QueryState::Idle)
+    }
+
     pub fn state(&self, cx: &App) -> QueryState {
         self.live.read(cx).delegate().state.clone()
     }
@@ -4196,7 +4238,7 @@ mod tests {
 
     use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width, skim_bar};
     use crate::fake_result::{fake_chunk, fake_columns};
-    use crate::query_state::Copied;
+    use crate::query_state::{Copied, QueryState};
 
     const MEMO: usize = 15;
 
@@ -4377,6 +4419,24 @@ mod tests {
         delegate.apply_filters(Vec::new());
         assert_eq!(delegate.visible_rows(), 10);
         assert_eq!(delegate.display_cell(0, 0).as_deref(), Some("1"));
+    }
+
+    /// 받은 행이 있는데 모두 걸러졌으면 조회한 행이 없는 것과 가린다.
+    #[test]
+    fn empty_text_tells_filtered_from_no_rows() {
+        let mut delegate = loaded_delegate();
+        delegate.state = QueryState::Done { rows: 10 };
+        delegate.apply_filters(vec![id_filter(FilterOp::Greater, "100")]);
+        assert_eq!(delegate.visible_rows(), 0);
+        assert_eq!(
+            delegate.empty_text().as_deref(),
+            Some("거르기 조건에 맞는 행이 없습니다")
+        );
+
+        let mut none = ResultTableDelegate::new();
+        none.set_rows(ResultRows::new(fake_columns()));
+        none.state = QueryState::Done { rows: 0 };
+        assert_eq!(none.empty_text().as_deref(), Some("조회한 행이 없습니다"));
     }
 
     #[test]

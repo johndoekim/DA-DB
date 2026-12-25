@@ -293,8 +293,8 @@ fn value_panel_starts_as_left(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     let (handle, view, state) = open_with(cx, &fixture, Probes::default());
-    assert!(exists(cx, handle, "value-panel"));
     connect_with(cx, handle, &view, &state, "pw");
+    assert!(exists(cx, handle, "value-panel"));
 
     run_sql(cx, handle, &view, "fake rows 3");
 
