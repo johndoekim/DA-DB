@@ -77,7 +77,7 @@ use crate::query_state::{
     EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, cancel_report_text, commit_mode_text,
     finish_text, line_col,
 };
-use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan};
+use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan, Tone};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
     statements_to_check,
@@ -98,7 +98,7 @@ use crate::sql_workspace::{
 };
 use crate::startup_probe::record_ready;
 use crate::tab_item::tab_item;
-use crate::theme::{danger_text, fix_danger_button, theme_mode};
+use crate::theme::{danger_text, fix_danger_button, fix_text_colors, theme_mode};
 use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::update::Source;
 use crate::value_panel::{PanelTab, ValuePanelState};
@@ -1094,7 +1094,7 @@ impl MainView {
         // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
             results.update(cx, |results, cx| {
-                results.set_notice(busy_elsewhere_text(&label), cx);
+                results.set_problem(busy_elsewhere_text(&label), cx);
             });
             return;
         }
@@ -2598,7 +2598,7 @@ impl MainView {
         if self.live(key).is_some_and(LiveConnection::is_open) {
             if let Some(results) = request.tab.and_then(|tab| self.results_of(tab, cx)) {
                 let message = message.to_owned();
-                results.update(cx, |results, cx| results.set_notice(message, cx));
+                results.update(cx, |results, cx| results.set_problem(message, cx));
             }
             return;
         }
@@ -2718,7 +2718,7 @@ impl MainView {
                 && after == Some(TransactionStatus::Idle)
             {
                 results.update(cx, |results, cx| {
-                    results.set_notice(CANCEL_ROLLED_BACK_TEXT, cx);
+                    results.set_problem(CANCEL_ROLLED_BACK_TEXT, cx);
                 });
             }
         }
@@ -2956,7 +2956,17 @@ impl MainView {
                             || *outcome == CommandOutcome::CommitRolledBack,
                     );
                 }
-                Some((*run, finish_text(*kind, result), result.as_ref().err()))
+                // 커밋하려다 롤백으로 끝난 것도 시킨 일이 되지 않은 것이다.
+                let done = match kind {
+                    FinishKind::Commit => rolled_back == Some(false),
+                    FinishKind::Rollback => result.is_ok(),
+                };
+                Some((
+                    *run,
+                    finish_text(*kind, result),
+                    done,
+                    result.as_ref().err(),
+                ))
             }
             SessionEvent::CommitModeSet { run, mode, result } => {
                 if result.is_ok() {
@@ -2967,15 +2977,16 @@ impl MainView {
                     Err(SetModeError::Query(error)) => Some(error),
                     Ok(()) | Err(SetModeError::TransactionOpen) => None,
                 };
-                Some((*run, commit_mode_text(*mode, result), error))
+                Some((*run, commit_mode_text(*mode, result), result.is_ok(), error))
             }
             _ => None,
         };
-        let Some((run, text, error)) = answer else {
+        let Some((run, text, done, error)) = answer else {
             return false;
         };
         let lost = matches!(error, Some(QueryError::ConnectionLost(_)));
-        self.answer_transaction_command(key, run, text, cx);
+        let tone = if done { Tone::Plain } else { Tone::Problem };
+        self.answer_transaction_command(key, run, text, tone, cx);
         if let Some(rolled_back) = rolled_back {
             for results in self.results_on(key, cx) {
                 results.update(cx, |results, cx| {
@@ -3045,7 +3056,7 @@ impl MainView {
         let (key, plan) = match self.save_check(tab, cx) {
             Ok(checked) => checked,
             Err(text) => {
-                results.update(cx, |results, cx| results.set_notice(text, cx));
+                results.update(cx, |results, cx| results.set_problem(text, cx));
                 return;
             }
         };
@@ -3132,7 +3143,7 @@ impl MainView {
         }
         match self.save_check(tab, cx) {
             Ok((key, plan)) => self.send_plan(tab, key, plan, &results, cx),
-            Err(text) => results.update(cx, |results, cx| results.set_notice(text, cx)),
+            Err(text) => results.update(cx, |results, cx| results.set_problem(text, cx)),
         }
     }
 
@@ -3219,9 +3230,9 @@ impl MainView {
                 self.send_plan(tab, key, plan, &results, cx);
             }
             Ok(_) => {
-                results.update(cx, |results, cx| results.set_notice(EDIT_CHANGED_TEXT, cx));
+                results.update(cx, |results, cx| results.set_problem(EDIT_CHANGED_TEXT, cx));
             }
-            Err(text) => results.update(cx, |results, cx| results.set_notice(text, cx)),
+            Err(text) => results.update(cx, |results, cx| results.set_problem(text, cx)),
         }
     }
 
@@ -3272,6 +3283,7 @@ impl MainView {
         key: LiveKey,
         run: RunId,
         text: String,
+        tone: Tone,
         cx: &mut Context<Self>,
     ) {
         let Some(live) = self.live_mut(key) else {
@@ -3290,7 +3302,7 @@ impl MainView {
         // 기다리는 동안 그 탭이 다른 연결로 옮겼으면 그 탭에 보이지 않는다(그 연결의 일이 아니다).
         let same = self.workspace.read(cx).connection_of(command.tab) == Some(key);
         if same && let Some(results) = self.results_of(command.tab, cx) {
-            results.update(cx, |results, cx| results.set_notice(text, cx));
+            results.update(cx, |results, cx| results.set_toned_notice(text, tone, cx));
         }
         cx.notify();
     }
@@ -4335,11 +4347,12 @@ fn imported_text(count: usize) -> String {
 }
 
 /// 테마를 `mode`로 바꾼다. 이미 그 모드면 하지 않는다. GPUI Kit `Theme::change`는 모드가 같아도 테마를 다시
-/// 읽어 적용하고 모든 창을 다시 그린다. 위험 단추의 글자색은 모드가 같아도 고친다(처음 띄울 때 이미 그 모드일 수 있다).
+/// 읽어 적용하고 모든 창을 다시 그린다. 읽기 어려운 글자색은 모드가 같아도 고친다(처음 띄울 때 이미 그 모드일 수 있다).
 fn apply_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     if cx.theme().mode != mode {
         Theme::change(mode, Some(window), cx);
     }
+    fix_text_colors(cx);
     fix_danger_button(cx);
 }
 
@@ -4412,6 +4425,7 @@ mod tests {
     mod jump;
     mod layout;
     mod log_events;
+    mod messages;
     mod multi;
     mod new_file;
     mod object_panel;

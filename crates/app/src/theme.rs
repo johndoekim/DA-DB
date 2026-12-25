@@ -114,6 +114,43 @@ pub fn fix_danger_button(cx: &mut App) {
     }
 }
 
+/// 보조 글과 상태 글을 그리는 바탕: 화면, 옆 패널, 고른 행.
+fn text_fills(theme: &Theme) -> [Hsla; 3] {
+    [theme.background, theme.sidebar, theme.accent].map(|fill| theme.background.blend(fill))
+}
+
+/// 결과 표 머리글의 바탕.
+fn table_head_fill(theme: &Theme) -> Hsla {
+    theme.background.blend(theme.table_head)
+}
+
+/// 글자로 쓰는 테마 색 가운데 읽기 어려운 것을 읽히는 색으로 바꾼다(#146): 오류, 성공, 주의, 보조 글, 표 머리글. 이미
+/// 읽히는 색은 그대로다. GPUI Kit의 기본 테마는 밝은 화면의 성공 글이 2.3, 어두운 화면의 표 머리글이 2.4다. 테마를
+/// 바꾸면 색을 다시 읽으므로 그때마다 부른다.
+pub fn fix_text_colors(cx: &mut App) {
+    let theme = Theme::global(cx);
+    let fills = text_fills(theme);
+    let shade = |text| readable_shade(text, &fills, theme.foreground);
+    let (danger, success, warning) = (
+        shade(theme.danger),
+        shade(theme.success),
+        shade(theme.warning),
+    );
+    let muted = shade(theme.muted_foreground);
+    let head = readable_shade(
+        theme.table_head_foreground,
+        &[table_head_fill(theme)],
+        theme.foreground,
+    );
+    Theme::update(cx, |theme| {
+        theme.danger = danger;
+        theme.success = success;
+        theme.warning = warning;
+        theme.muted_foreground = muted;
+        theme.table_head_foreground = head;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
@@ -121,7 +158,8 @@ mod tests {
 
     use super::{
         MIN_TEXT_CONTRAST, contrast_ratio, danger_button_fills, danger_text, fix_danger_button,
-        parse_probe_theme, readable_shade, readable_text, theme_mode,
+        fix_text_colors, parse_probe_theme, readable_shade, readable_text, table_head_fill,
+        text_fills, theme_mode,
     };
 
     fn hex(value: u32) -> Hsla {
@@ -192,12 +230,45 @@ mod tests {
         }
     }
 
+    /// 글자로 쓰는 색은 화면, 옆 패널, 고른 행 어디에서도 읽힌다. 두 번 불러도 같은 색이다.
+    #[gpui_kit::test]
+    fn text_colors_are_readable_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                fix_text_colors(cx);
+                let theme = cx.theme();
+                let colors = [
+                    ("오류", theme.danger),
+                    ("성공", theme.success),
+                    ("주의", theme.warning),
+                    ("보조", theme.muted_foreground),
+                ];
+                for (name, text) in colors {
+                    for fill in text_fills(theme) {
+                        let ratio = contrast_ratio(fill, text);
+                        assert!(ratio >= MIN_TEXT_CONTRAST, "{mode:?} {name}: {ratio}");
+                    }
+                }
+                let head = theme.table_head_foreground;
+                let ratio = contrast_ratio(table_head_fill(theme), head);
+                assert!(ratio >= MIN_TEXT_CONTRAST, "{mode:?} 머리글: {ratio}");
+                fix_text_colors(cx);
+                let again = cx.theme();
+                assert_eq!(again.danger, colors[0].1, "{mode:?}");
+                assert_eq!(again.table_head_foreground, head, "{mode:?}");
+            });
+        }
+    }
+
     #[gpui_kit::test]
     fn danger_text_is_readable_in_both_themes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let ratio = cx.update(|cx| {
                 Theme::change(mode, None, cx);
+                fix_text_colors(cx);
                 let theme = cx.theme();
                 contrast_ratio(theme.danger, danger_text(theme))
             });

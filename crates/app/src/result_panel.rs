@@ -26,13 +26,15 @@ use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Div, Entity,
-    EntityId, EventEmitter, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Stateful, Styled as _,
-    Subscription, Task, TextAlign, Window, anchored, canvas, deferred, div, fill, point, px, size,
+    EntityId, EventEmitter, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextAlign, Window, anchored,
+    canvas, deferred, div, fill, point, px, size,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -1238,7 +1240,7 @@ pub struct ResultPanel {
     /// 창을 닫으려고 취소를 보내는 중이다.
     closing: bool,
     /// 복사 같은 동작의 결과 알림. 새로 실행하면 지운다.
-    notice: Option<SharedString>,
+    notice: Option<Notice>,
     /// 열려 있는 우클릭 메뉴.
     menu: Option<OpenMenu>,
     /// 새로 실행할 때마다 늘어난다. 저장 창이 떠 있는 동안 결과가 바뀌었는지 가린다.
@@ -1286,6 +1288,52 @@ pub struct ResultPanel {
     /// `live` 표의 구독. 표를 앞 결과 탭으로 옮기면 함께 옮긴다.
     live_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 알림의 무게(#146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tone {
+    /// 했거나 하는 중인 일. 한 줄로 보이고 넘치면 줄인다.
+    Plain,
+    /// 시킨 일이 되지 않았거나 무언가를 잃었다. 눈에 띄게, 줄이지 않고 보인다.
+    Problem,
+}
+
+/// 도구 줄의 알림.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Notice {
+    text: SharedString,
+    tone: Tone,
+}
+
+impl Notice {
+    fn problem(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Problem,
+        }
+    }
+
+    /// `before` 뒤에 이어 붙인다. 하나라도 문제면 문제다.
+    fn after(self, before: Option<Self>) -> Self {
+        match before {
+            Some(before) => Self {
+                text: format!("{} · {}", before.text, self.text).into(),
+                tone: before.tone.max(self.tone),
+            },
+            None => self,
+        }
+    }
+}
+
+/// 무게를 정하지 않은 글은 보통 알림이다.
+impl<T: Into<SharedString>> From<T> for Notice {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Plain,
+        }
+    }
 }
 
 /// 서버에서 정렬할 때 감쌀 문장(#82).
@@ -1968,7 +2016,7 @@ impl ResultPanel {
             || !self.can_export(cx)
             || (scope == ExportScope::Rerun && !self.can_rerun())
         {
-            self.notice = Some(result_changed_text(format).into());
+            self.notice = Some(Notice::problem(result_changed_text(format)));
             cx.notify();
             return;
         }
@@ -2057,7 +2105,7 @@ impl ResultPanel {
         if let Some(request) = request {
             cx.emit(request);
         } else {
-            self.notice = Some(result_changed_text(format).into());
+            self.notice = Some(Notice::problem(result_changed_text(format)));
             cx.notify();
         }
     }
@@ -2090,7 +2138,7 @@ impl ResultPanel {
                 .zip(&file.names)
                 .all(|(column, name)| column.name == *name);
         if !same {
-            self.notice = Some(rerun_columns_changed_text(format).into());
+            self.notice = Some(Notice::problem(rerun_columns_changed_text(format)));
             cx.notify();
             return;
         }
@@ -2152,7 +2200,7 @@ impl ResultPanel {
     ) {
         let format = spec.format();
         if generation != self.generation || shown != self.shown || !self.can_export(cx) {
-            self.notice = Some(result_changed_text(format).into());
+            self.notice = Some(Notice::problem(result_changed_text(format)));
             cx.notify();
             return;
         }
@@ -2357,7 +2405,7 @@ impl ResultPanel {
                 self.export_dir = path.parent().map(Path::to_owned);
                 closed_export_text(rows, complete, FileRows { notes, ..file }).into()
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason, file.format).into(),
+            FromWriter::Failed(reason) => Notice::problem(export_failed_text(&reason, file.format)),
         });
         cx.notify();
     }
@@ -2372,18 +2420,15 @@ impl ResultPanel {
             return;
         }
         let file = self.finishing.remove(ix).file;
-        let text = match message {
+        let notice = match message {
             FromWriter::Done { path, rows, notes } => {
                 self.export_dir = path.parent().map(Path::to_owned);
-                finished_export_text(rows, FileRows { notes, ..file })
+                Notice::from(finished_export_text(rows, FileRows { notes, ..file }))
             }
-            FromWriter::Failed(reason) => export_failed_text(&reason, file.format),
+            FromWriter::Failed(reason) => Notice::problem(export_failed_text(&reason, file.format)),
             FromWriter::Wrote { .. } => return,
         };
-        self.notice = Some(match self.notice.take() {
-            Some(notice) => format!("{notice} · {text}").into(),
-            None => text.into(),
-        });
+        self.notice = Some(notice.after(self.notice.take()));
         cx.notify();
     }
 
@@ -2447,7 +2492,7 @@ impl ResultPanel {
         if let Some((run, file)) = &self.pending_rerun
             && state.active_run() != Some(*run)
         {
-            self.notice = Some(rerun_not_exported_text(file.spec.format()).into());
+            self.notice = Some(Notice::problem(rerun_not_exported_text(file.spec.format())));
             self.pending_rerun = None;
             cx.notify();
         }
@@ -2792,7 +2837,24 @@ impl ResultPanel {
 
     /// 알림 줄에 `text`를 보인다. 다음 실행에서 지운다.
     pub fn set_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.notice = Some(text.into());
+        self.set_toned_notice(text, Tone::Plain, cx);
+    }
+
+    /// 시킨 일이 되지 않았음을 알림 줄에 눈에 띄게 보인다. 다음 실행에서 지운다.
+    pub fn set_problem(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.set_toned_notice(text, Tone::Problem, cx);
+    }
+
+    pub fn set_toned_notice(
+        &mut self,
+        text: impl Into<SharedString>,
+        tone: Tone,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            tone,
+        });
         cx.notify();
     }
 
@@ -2802,10 +2864,8 @@ impl ResultPanel {
         if self.started != Some(run) {
             return false;
         }
-        self.notice = Some(match self.notice.take() {
-            Some(notice) => format!("{notice} · {text}").into(),
-            None => SharedString::from(text.to_owned()),
-        });
+        // 취소가 느리거나 실패했다는 글만 온다.
+        self.notice = Some(Notice::problem(text.to_owned()).after(self.notice.take()));
         cx.notify();
         true
     }
@@ -3120,7 +3180,7 @@ impl ResultPanel {
             return;
         }
         if self.pinned.len() >= PINNED_TABS {
-            self.notice = Some(PIN_LIMIT_TEXT.into());
+            self.notice = Some(Notice::problem(PIN_LIMIT_TEXT));
             cx.notify();
             return;
         }
@@ -3135,7 +3195,7 @@ impl ResultPanel {
         let bytes = source.read(cx).delegate().rows.approx_bytes();
         let result_source = self.shown_source();
         let Some(share) = ResultBudget::global(cx).pin(bytes) else {
-            self.notice = Some(PIN_MEMORY_TEXT.into());
+            self.notice = Some(Notice::problem(PIN_MEMORY_TEXT));
             cx.notify();
             return;
         };
@@ -3690,7 +3750,7 @@ impl ResultPanel {
                 self.add_filter(filter, cx);
             }
             Some(Err(error)) => {
-                self.notice = Some(error.to_string().into());
+                self.notice = Some(Notice::problem(error.to_string()));
                 cx.notify();
             }
             None => {}
@@ -3932,6 +3992,141 @@ fn add_row_button(cx: &mut Context<ResultPanel>) -> Button {
         }))
 }
 
+/// 도구 줄의 문제 글이 차지하는 가장 큰 높이. 넘으면 그 안에서 스크롤한다.
+const PROBLEM_MAX_HEIGHT: Pixels = px(120.);
+/// 도구 줄 단추의 높이. 글이 한 줄이면 단추와 가운데를 맞춘다.
+const TOOL_HEIGHT: Pixels = px(32.);
+/// 단추가 많아도 글에 남기는 폭. 모자라면 단추가 다음 줄로 넘어간다.
+const MESSAGE_MIN_WIDTH: Pixels = px(160.);
+
+/// 도구 줄의 보통 글. 넘치면 끝을 줄이고, 올려 두면 전체를 보인다.
+fn plain_message(id: &'static str, text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    let text = text.into();
+    let tip = text.clone();
+    div()
+        .id((id, 0_usize))
+        .min_w_0()
+        .overflow_hidden()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(Label::new(text).id(id).text_color(color).truncate())
+}
+
+/// 도구 줄의 문제 글(#146). 줄이지 않고 여러 줄로 보이고, 긁어서 복사할 수 있다.
+fn problem_message(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    color: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .id((id, 0_usize))
+        .items_start()
+        .gap_2()
+        .max_h(PROBLEM_MAX_HEIGHT)
+        .overflow_y_scroll()
+        .text_color(color)
+        .child(
+            Icon::new(IconName::CircleAlert)
+                .small()
+                .flex_none()
+                .mt_0p5(),
+        )
+        .child(
+            Label::new(text)
+                .id(id)
+                .text_color(color)
+                .selectable(true)
+                .flex_1()
+                .min_w_0(),
+        )
+}
+
+impl ResultPanel {
+    /// 도구 줄 왼쪽의 글: 실행 상태, 보이는 탭의 상태, 알림. 문제가 아닌 것은 한 줄에 잇고 문제는 저마다 줄을 쓴다.
+    fn render_messages(&self, cx: &App) -> Div {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let failed = !self.closing && self.live.read(cx).delegate().state.is_problem();
+        let status = self.status_text(cx);
+        let (status, failure) = if failed {
+            (None, Some(status))
+        } else {
+            (Some(status), None)
+        };
+        let (note, problem) = match self.notice.clone() {
+            Some(Notice {
+                text,
+                tone: Tone::Plain,
+            }) => (Some(text), None),
+            Some(Notice {
+                text,
+                tone: Tone::Problem,
+            }) => (None, Some(text)),
+            None => (None, None),
+        };
+        let tab_status = self.tab_status_text(cx);
+        let line = status.is_some() || tab_status.is_some() || note.is_some();
+        v_flex()
+            .flex_1()
+            .min_w(MESSAGE_MIN_WIDTH)
+            .min_h(TOOL_HEIGHT)
+            .justify_center()
+            .gap_1()
+            .children(failure.map(|text| problem_message("query-status", text, danger)))
+            .when(line, |column| {
+                column.child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_3()
+                        .children(status.map(|text| plain_message("query-status", text, muted)))
+                        .children(tab_status.map(|text| plain_message("tab-status", text, muted)))
+                        .children(note.map(|text| plain_message("result-notice", text, muted))),
+                )
+            })
+            .children(problem.map(|text| problem_message("result-notice", text, danger)))
+    }
+
+    /// 도구 줄 오른쪽의 단추. 늘 있는 것을 오른쪽 끝에 두어, 실행 중에만 있는 `취소`나 고친 뒤에 생기는 단추가 나와도
+    /// 자리가 바뀌지 않는다.
+    fn render_tools(&mut self, can_filter: bool, cx: &mut Context<Self>) -> Div {
+        let can_cancel = self.live.read(cx).delegate().state.can_cancel();
+        let can_export = self.can_export(cx);
+        let can_add_row = self.can_add_row(cx);
+        let server_sort = self.server_sort_button(cx);
+        h_flex()
+            .min_w_0()
+            .flex_shrink_1()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .when(can_cancel, |tools| {
+                tools.child(
+                    Button::new("cancel-query")
+                        .label("취소")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                )
+            })
+            .children(self.edit_bar(cx))
+            .children(server_sort)
+            .when(can_add_row, |tools| tools.child(add_row_button(cx)))
+            .children(self.pin_button(cx))
+            .when(can_filter, |tools| {
+                tools.child(
+                    Button::new("filter-open")
+                        .label("거르기")
+                        .tooltip("받은 행을 조건으로 거른다(Ctrl+F)")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
+                )
+            })
+            .when(can_export, |tools| {
+                tools.child(
+                    Button::new("export-open")
+                        .label("내보내기")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
+                )
+            })
+    }
+}
+
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let value_panel = self.sync_value_panel(window, cx);
@@ -3944,71 +4139,23 @@ impl Render for ResultPanel {
                 .rows
                 .columns()
                 .is_empty();
-        // Label은 글자를 접근성 값으로 남겨 화면 테스트가 상태 줄을 읽을 수 있다.
-        let status = self.status_text(cx);
-        let tab_status = self.tab_status_text(cx);
-        let server_sort = self.server_sort_button(cx);
-        let can_cancel = self.live.read(cx).delegate().state.can_cancel();
-        let can_export = self.can_export(cx);
-        let can_add_row = self.can_add_row(cx);
+        let messages = self.render_messages(cx);
+        let tools = self.render_tools(can_filter, cx);
         let labels = self.tab_labels(cx);
         let selected = self.shown_index();
         // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다.
         let tab_bar = labels.len() > 1 || !self.pinned.is_empty();
-        let pin = self.pin_button(cx);
         with_actions(v_flex().size_full().key_context(KEY_CONTEXT), cx)
             .child(
                 h_flex()
+                    .flex_none()
                     .px_2()
                     .py_1()
                     .gap_3()
-                    .items_center()
+                    .items_start()
                     .text_sm()
-                    .child(
-                        Label::new(status)
-                            .id("query-status")
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .when_some(tab_status, |this, text| {
-                        this.child(
-                            Label::new(text)
-                                .id("tab-status")
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .children(server_sort)
-                    .children(pin)
-                    .when_some(self.notice.clone(), |this, text| {
-                        this.child(
-                            Label::new(text)
-                                .id("result-notice")
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .children(self.edit_bar(cx))
-                    .when(can_add_row, |this| this.child(add_row_button(cx)))
-                    .when(can_filter, |this| {
-                        this.child(
-                            Button::new("filter-open")
-                                .label("거르기")
-                                .tooltip("받은 행을 조건으로 거른다(Ctrl+F)")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.open_filter(window, cx)),
-                                ),
-                        )
-                    })
-                    .when(can_export, |this| {
-                        this.child(Button::new("export-open").label("내보내기").on_click(
-                            cx.listener(|this, _, window, cx| this.open_export(window, cx)),
-                        ))
-                    })
-                    .when(can_cancel, |this| {
-                        this.child(
-                            Button::new("cancel-query")
-                                .label("취소")
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                        )
-                    }),
+                    .child(messages)
+                    .child(tools),
             )
             // 결과가 하나면 탭 줄을 그리지 않는다. 문장 하나를 실행하는 흔한 경우의 화면과 비용이 같다.
             .when(tab_bar, |this| {

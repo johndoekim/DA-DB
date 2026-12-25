@@ -1226,6 +1226,17 @@ impl QueryState {
         }
     }
 
+    /// 시킨 일이 되지 않은 상태인지. 화면은 이 상태의 글을 눈에 띄게, 줄이지 않고 보인다(#146).
+    pub fn is_problem(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed { .. }
+                | Self::ExportFailed { .. }
+                | Self::NotConnected { .. }
+                | Self::ReadOnlyBlocked
+        )
+    }
+
     /// 문장 하나일 때의 상태 줄 문구.
     fn plain_text(&self, columns: usize) -> String {
         match self {
@@ -1703,6 +1714,31 @@ mod tests {
         });
         assert!(next.wants_more());
         assert!(!QueryState::Done { rows: 1 }.wants_more());
+    }
+
+    /// 시킨 일이 되지 않은 상태만 문제로 보인다. 사용자가 취소했거나 오래 쉬어 닫은 결과는 문제가 아니다(#146).
+    #[test]
+    fn only_refused_or_failed_is_a_problem() {
+        let problems = [
+            QueryState::Failed {
+                message: "없는 열".to_owned(),
+                position: None,
+            },
+            QueryState::NotConnected { connection: None },
+            QueryState::ReadOnlyBlocked,
+        ];
+        let normal = [
+            QueryState::Idle,
+            QueryState::NothingToRun,
+            QueryState::Running { run: RUN },
+            streaming(1_000),
+            QueryState::Done { rows: 0 },
+            QueryState::Cancelled { received: 10 },
+            QueryState::Closed { received: 10 },
+        ];
+
+        assert!(problems.iter().all(QueryState::is_problem));
+        assert!(!normal.iter().any(QueryState::is_problem));
     }
 
     #[test]
