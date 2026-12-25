@@ -152,6 +152,7 @@ UI를 고친 뒤 화면을 확인하는 흐름이다. 앱 창이 사용자 화�
   - `scripts/fixtures/edit_seed`: 빈 SQLite DB에 쓰기 연결(`편집 확인`)과, 기본 키가 있는 `items`(5행)를 만들고 읽는 SQL(#71). `'편집 확인|연결|SQL 에디터|key:ctrl+a|key:ctrl+enter|wait:2000|dclick:배|wait:1500|key:p|key:e|key:a|key:r|key:enter|wait:500|rclick:귤|행 지우기|wait:500|dclick:21|wait:1500'`로 칸을 고치고(`pear`), 행에 지울 표시를 하고, 다른 칸의 입력란을 연 채로 찍는다. 캡처마다 새 임시 폴더에 복사하므로 저장해도 남지 않는다
 - 찍을 때의 메모리(Private Bytes, `measure_memory.ps1`의 판정 값과 같은 값)도 한 줄 출력한다(#64). 창을 연 상태를 한 번 볼 때 쓴다. 판정은 `measure_memory.ps1`로 한다.
 - `-Theme light|dark`는 앱을 그 테마로 고정해 띄운다(`DADB_PROBE_THEME`). **자식 세션은 같은 사용자라 OS 설정(`HKCU`)을 원래 세션과 함께 쓴다.** 자식 세션에서 Windows의 밝게·어둡게를 바꾸면 작업지시자의 화면도 바뀌므로 이 옵션을 쓴다. 기본값 `os`는 OS 설정을 따른다.
+- `-Language ko|en`은 앱의 언어를 고정한다(`DADB_PROBE_LANGUAGE`, #152). 기본값은 `ko`다. `en`이면 `-Invoke`의 이름도 영어로 준다(`'+ New'`). 글을 새로 쓰거나 너비가 정해진 자리를 고쳤으면 두 언어로 찍어 잘린 글이 없는지 본다.
 
 ```powershell
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/fixtures/theme_seed -Invoke '운영 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter' -Name dark-run

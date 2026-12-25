@@ -21,6 +21,8 @@
 -Theme light|dark는 앱을 그 테마로 고정해 띄운다(DADB_PROBE_THEME). 자식 세션은 같은 사용자의 OS 설정을 함께 써서, OS
 설정을 바꾸지 않고 다른 테마를 보려고 둔다. 기본값 os는 OS 설정을 따른다.
 
+-Language ko|en은 앱의 언어를 고정한다(DADB_PROBE_LANGUAGE, #152). 기본값은 ko다. en이면 -Invoke의 이름도 영어로 준다.
+
 순서
 1. 앱 창을 -Width x -Height로 맞추고 맨 앞으로 가져온다.
 2. -Invoke의 이름(UI Automation 접근성 이름)을 차례로 누른다. InvokePattern이 있으면 그것으로, 없으면 가운데를 마우스로 누른다.
@@ -54,6 +56,7 @@
 .EXAMPLE
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Invoke '+ 새 연결' -Name dialog
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Language en -Invoke '+ New' -Name dialog-en
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Connect postgres@localhost:55432/postgres -Password <테스트 비밀번호> -Name connected
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Theme dark -Seed scripts/fixtures/theme_seed -Invoke '운영 확인|연결|SQL 에디터|key:ctrl+home|key:ctrl+enter' -Name dark-run
 pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Seed scripts/fixtures/files_seed -Invoke 'shared.sql ●|append:files\shared.sql|other.sql|shared.sql ●' -Name external
@@ -74,6 +77,7 @@ param(
   # 설정 폴더에 미리 넣을 파일이 든 폴더. 상대 경로는 지금 폴더를 기준으로 푼다.
   [string]$Seed = '',
   [ValidateSet('os', 'light', 'dark')] [string]$Theme = 'os',
+  [ValidateSet('ko', 'en')] [string]$Language = 'ko',
   # DBeaver 가져오기가 처음 읽을 폴더(#74). 상대 경로는 지금 폴더를 기준으로 푼다. 비우면 빈 임시 폴더다.
   [string]$Dbeaver = ''
 )
@@ -356,6 +360,7 @@ foreach ($var in 'DADB_STARTUP_PROBE', 'DADB_SCROLL_PROBE', 'DADB_CANCEL_PROBE',
   $psi.Environment.Remove($var) | Out-Null
 }
 if ($Theme -ne 'os') { $psi.Environment['DADB_PROBE_THEME'] = $Theme }
+$psi.Environment['DADB_PROBE_LANGUAGE'] = $Language
 if ($Connect) {
   $psi.Environment['DADB_PROBE_CONNECT'] = $Connect
   $psi.Environment['DADB_PROBE_PASSWORD'] = $Password
@@ -391,7 +396,9 @@ try {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   if ($Connect) {
     $deadline = (Get-Date).AddSeconds(20)
-    while (-not (Find-Named '측정 연결 연결됨')) {
+    # 측정 연결의 이름과 연결됨 점의 접근성 이름(crates/app/src/connection_panel.rs)
+    $connected = $Language -eq 'en' ? 'Measurement connected' : '측정 연결 연결됨'
+    while (-not (Find-Named $connected)) {
       if ((Get-Date) -gt $deadline) { throw '20초 안에 측정 연결이 연결되지 않았다' }
       Start-Sleep -Milliseconds 250
       $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)

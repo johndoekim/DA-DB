@@ -673,6 +673,8 @@ if ($Connect) {
 $configDir = Join-Path $outDir 'config'
 New-Item -ItemType Directory -Force $configDir | Out-Null
 $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+# 찾는 이름과 넣는 글이 한국어 화면의 것이라 언어를 고정한다(#152).
+$psi.Environment['DADB_PROBE_LANGUAGE'] = 'ko'
 # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자를 앱 창으로 잡지 않는다(#26).
 $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
 $proc = [Diagnostics.Process]::Start($psi)

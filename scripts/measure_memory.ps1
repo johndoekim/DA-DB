@@ -125,6 +125,8 @@ function Measure-Once {
   # 앱이 작업 공간을 고쳐 써도 회마다 같은 상태에서 시작한다.
   if ($seedPath) { Get-ChildItem -LiteralPath $seedPath | Copy-Item -Destination $configDir -Recurse -Force }
   $psi.Environment['DADB_CONFIG_DIR'] = $configDir
+  # Windows 표시 언어가 다른 PC에서도 같은 화면을 잰다(#152).
+  $psi.Environment['DADB_PROBE_LANGUAGE'] = 'ko'
   # 창을 열지 못하면 메시지 상자 없이 바로 종료 코드 1로 끝나게 한다. 상자가 앱을 붙잡으면 실패한 앱을 잰다(#26).
   $psi.Environment['DADB_NO_ERROR_BOX'] = '1'
   $proc = [Diagnostics.Process]::Start($psi)

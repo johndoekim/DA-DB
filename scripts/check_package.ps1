@@ -38,6 +38,10 @@ $Setup = (Resolve-Path $Setup).Path
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C2E1B5A-3F0D-4B8E-9A54-D1C6A8E0F273}_is1'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DA-DB.lnk'
 $DesktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'DA-DB.lnk'
+# 앱이 떠 있을 때의 안내. 설치 프로그램은 Windows 표시 언어로 뜬다(#152).
+$CloseFirstEnglish = '(?s)DA-DB.*close all instances'
+$Korean = (Get-UICulture).Name -like 'ko*'
+$CloseFirst = $Korean ? '(?s)DA-DB.*모든 인스턴스를 닫' : $CloseFirstEnglish
 foreach ($path in $UninstallKey, $Shortcut, $DesktopShortcut) { if (Test-Path $path) { throw "이미 설치된 DA-DB가 있다: $path" } }
 
 $failed = 0
@@ -109,7 +113,7 @@ $userState = Get-UserState
 $app = $null
 try {
   $text = Save-Window $Setup @("/DIR=`"$dir`"") 'setup'
-  Assert-That ($text -match '설치' -and $text.Contains($dir)) '설치 창이 한국어로 뜬다' $text
+  Assert-That ($text -match ($Korean ? '설치' : 'Setup') -and $text.Contains($dir)) '설치 창이 Windows 표시 언어로 뜬다' $text
   Assert-That (-not (Test-Path $exe)) '창만 띄우고 끝내면 아무것도 설치하지 않는다'
 
   $code = Invoke-Program $Setup $install
@@ -140,10 +144,12 @@ try {
   $app.Refresh()
   Assert-That (-not $app.HasExited -and (Test-Path $exe) -and (Test-Path $UninstallKey)) '앱이 떠 있으면 제거하지 않는다'
   $text = Save-Window $Setup @("/DIR=`"$dir`"") 'setup-running'
-  Assert-That ($text -match '(?s)DA-DB.*모든 인스턴스를 닫') '앱이 떠 있을 때 설치하면 닫아 달라고 한다' $text
+  Assert-That ($text -match $CloseFirst) '앱이 떠 있을 때 설치하면 닫아 달라고 한다' $text
+  $text = Save-Window $Setup @("/DIR=`"$dir`"", '/LANG=english') 'setup-running-en'
+  Assert-That ($text -match $CloseFirstEnglish) '영어 설치 화면도 같은 안내를 한다' $text
   # /SILENT는 "제거하시겠습니까"만 건너뛴다. 사용자는 [예]를 누른 뒤에 이 안내를 본다.
   $text = Save-Window $uninstaller @('/SILENT') 'uninstall-running'
-  Assert-That ($text -match '(?s)DA-DB.*모든 인스턴스를 닫') '앱이 떠 있을 때 제거하면 닫아 달라고 한다' $text
+  Assert-That ($text -match $CloseFirst) '앱이 떠 있을 때 제거하면 닫아 달라고 한다' $text
 
   [void]$app.CloseMainWindow()
   Assert-That ($app.WaitForExit(10000)) '앱을 닫는다'
