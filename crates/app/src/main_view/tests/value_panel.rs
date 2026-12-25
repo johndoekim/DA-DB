@@ -17,6 +17,7 @@ use super::{
 use crate::fake_result::fake_chunk;
 use crate::main_view::MainView;
 use crate::result_panel::CELL_TEXT_MAX_CHARS;
+use crate::test_window::without_screen_reader;
 use crate::value_panel::ValuePanel;
 
 /// 가짜 결과 열(`fake rows`)의 번호.
@@ -496,6 +497,10 @@ fn switching_result_tab_shows_its_selection(cx: &mut TestAppContext) {
 pub(super) fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle, frames: usize) {
     for _ in 0..frames {
         cx.update_window(handle, |_, window, cx| {
+            assert!(
+                !window.is_a11y_active(),
+                "스크린 리더가 붙으면 지난 프레임을 다시 쓰지 않는다. 창을 열기 전에 without_screen_reader를 부른다"
+            );
             let keystroke = Keystroke::parse("f12").expect("키 이름이다");
             window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
         })
@@ -523,6 +528,7 @@ pub(super) fn last_drawn(
 /// 그리므로, 결과 패널이 그리는 동안 패널에 알리면 그 알림이 프레임을 부르지 않아 앞 행이 남았다(#66 최종 검토).
 #[gpui_kit::test]
 fn record_view_redraws_after_keyboard_move(cx: &mut TestAppContext) {
+    without_screen_reader(cx);
     let (handle, view, _state, _fx) = connected(cx);
     run_sql(cx, handle, &view, "fake rows 3");
     pick(cx, handle, &view, 0, EMAIL);
@@ -549,6 +555,7 @@ fn record_view_redraws_after_keyboard_move(cx: &mut TestAppContext) {
 /// 값 탭에서 NULL을 보이다가 선택이 풀리면(표만 바뀐다) 다음 프레임들에 안내를 그린다.
 #[gpui_kit::test]
 fn value_tab_redraws_after_selection_cleared(cx: &mut TestAppContext) {
+    without_screen_reader(cx);
     let (handle, view, _fx) = opened("fake tricky", cx);
     pick(cx, handle, &view, 1, 2);
     assert_eq!(shown(cx, handle, "value-null").as_deref(), Some("NULL"));
@@ -661,6 +668,7 @@ fn closing_focused_panel_returns_focus_to_sql_editor(cx: &mut TestAppContext) {
 /// 프레임 창을 새로 고쳐(`Window::refresh`) 모든 캐시를 무시하므로 이것을 재지 못한다(#66 최종 보고서).
 #[gpui_kit::test]
 fn table_scroll_does_not_redraw_panel(cx: &mut TestAppContext) {
+    without_screen_reader(cx);
     let (handle, view, _fx) = opened("fake rows 300", cx);
     pick(cx, handle, &view, 0, EMAIL);
     let panel = value_panel(cx, &view);

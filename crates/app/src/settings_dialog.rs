@@ -22,13 +22,14 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px, transparent_black,
 };
 
 use crate::build_info;
 use crate::diagnostics::OsVersion;
+use crate::dialog_style::open_dialog;
 use crate::settings::{AppSettings, SettingsFile};
 use crate::update::{NewVersion, Source};
 
@@ -389,6 +390,7 @@ impl SettingsForm {
             )
             .child(
                 Label::new(toggle.help)
+                    .id((ElementId::from(toggle.id), "help"))
                     .text_xs()
                     .text_color(muted)
                     .pl(px(24.)),
@@ -561,7 +563,7 @@ pub fn open_settings_dialog(
     on_save: OnSave,
 ) {
     let content = form.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    open_dialog(window, cx, move |dialog, _, cx| {
         let form = content.clone();
         let can_save = form.read(cx).can_save();
         let on_save = Rc::clone(&on_save);

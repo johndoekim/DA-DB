@@ -3,7 +3,7 @@
 DBeaver 가져오기 대화상자를 화면으로 확인할 때 쓰는 가짜 DBeaver 작업 공간이다.
 
 ```
-pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Dbeaver scripts/fixtures/dbeaver_workspace -Seed scripts/fixtures/dbeaver_seed -Invoke '⋯|DBeaver에서 가져오기…|wait:1500' -Name import-dialog
+pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Dbeaver scripts/fixtures/dbeaver_workspace -Seed scripts/fixtures/dbeaver_seed -Invoke '더 보기|DBeaver에서 가져오기…|wait:1500' -Name import-dialog
 ```
 
 - `workspace6/General/.dbeaver/data-sources.json`: 연결 7개. 운영 폴더의 `prod` 유형 연결, 확인이 켜진 사용자 유형의 읽기 전용 연결, SSH 키 터널이 있는 MySQL, SQLite 파일, 같은 이름이 `dbeaver_seed`에 있는 연결, 막히는 연결 둘(SSH 에이전트, Oracle)이다. 호스트는 모두 가짜 이름이다.

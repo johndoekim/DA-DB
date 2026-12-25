@@ -9,7 +9,7 @@
   pwsh scripts/run_in_child.ps1 scripts/capture_app.ps1 -Invoke '+ 새 연결' -Name dialog
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. -Connect를 주면 측정 모드 연결
-(DADB_PROBE_CONNECT)로 띄우고 연결 패널의 측정 연결 행이 '● 측정 연결'이 될 때까지 기다린다. 비밀번호는 앱의 환경변수에만 넣는다.
+(DADB_PROBE_CONNECT)로 띄우고 연결 패널의 측정 연결 행에 연결됨 점('측정 연결 연결됨')이 붙을 때까지 기다린다. 비밀번호는 앱의 환경변수에만 넣는다.
 
 -Seed를 주면 그 폴더의 파일(하위 폴더 포함)을 임시 설정 폴더에 복사한 뒤 띄운다. 연결 목록과 작업 공간 SQL을 미리 넣을 때
 쓴다(예: scripts/fixtures/theme_seed, tabs_seed, commit_seed, history_seed). 복사한 .toml 파일(연결 목록, 작업 공간 목록)의 {{CONFIG_DIR}}은 임시
@@ -391,7 +391,7 @@ try {
   $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)
   if ($Connect) {
     $deadline = (Get-Date).AddSeconds(20)
-    while (-not (Find-Named '● 측정 연결')) {
+    while (-not (Find-Named '측정 연결 연결됨')) {
       if ((Get-Date) -gt $deadline) { throw '20초 안에 측정 연결이 연결되지 않았다' }
       Start-Sleep -Milliseconds 250
       $script:root = [Windows.Automation.AutomationElement]::FromHandle($script:hwnd)

@@ -15,7 +15,7 @@ use dadb_config::{
 use dadb_core::{AccessMode, TargetForm};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,6 +27,7 @@ use gpui_kit::{
 
 use crate::confirm_dialog::{FocusOnDialog, close_finished};
 use crate::connection_store::{ConnectionStore, DbeaverDir, Imported};
+use crate::dialog_style::{main_action, open_dialog};
 
 /// 창 제목.
 const TITLE: &str = "DBeaver에서 가져오기";
@@ -417,7 +418,7 @@ pub fn open_import_dialog(
     let dialog_form = form.clone();
     // 목록을 읽는 동안에는 누를 것이 `취소`뿐이라, 두면 포커스가 거기에 남아 Enter가 창을 닫는다.
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let form = dialog_form.clone();
         let count = form.read(cx).count();
@@ -434,14 +435,12 @@ pub fn open_import_dialog(
                             .label("취소")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("import-ok")
-                                .primary()
-                                .label(format!("가져오기 ({count})"))
-                                .disabled(count == 0),
-                        ),
-                    ),
+                    .child(main_action(
+                        Button::new("import-ok")
+                            .primary()
+                            .label(format!("가져오기 ({count})"))
+                            .disabled(count == 0),
+                    )),
             )
             .on_ok(move |_, window, cx| {
                 // `가져오기`를 꺼 두어도 Enter와 버튼을 감싼 칸은 여기로 온다.

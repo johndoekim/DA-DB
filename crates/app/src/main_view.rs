@@ -7,14 +7,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
-    LoadedLayout, PanelFold, PasswordStorage, SecretKind, Settings, UiLayout, connection_label,
+    LoadedLayout, PanelFold, PasswordStorage, SecretKind, Settings, UiLayout, WindowLayout,
+    connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
     QueryError, SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
 };
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
-use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -33,7 +34,7 @@ use gpui_kit::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths,
     FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, WindowAppearance, div, px, relative,
+    WeakEntity, Window, WindowAppearance, WindowVisibility, div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -55,6 +56,7 @@ use crate::connection_panel::{
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
+use crate::dialog_style::{footer_gap, main_action, open_dialog};
 use crate::driver_choice::DriverChoice;
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
@@ -70,7 +72,7 @@ use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
     ObjectPanel, ObjectPanelEvent,
 };
-use crate::panel_layout::{LayoutStore, panel_width, save_layout, saved_width};
+use crate::panel_layout::{LayoutSaved, LayoutStore, panel_width, save_layout, saved_width};
 use crate::query_state::{
     CANCEL_ROLLED_BACK_TEXT, CLOSE_WAIT, EDIT_CHANGED_TEXT, EDIT_COMMAND_BUSY_TEXT,
     EDIT_NO_CATALOG_TEXT, EDIT_NOT_CONNECTED_TEXT, EDIT_READ_ONLY_TEXT, EDIT_RUN_BUSY_TEXT,
@@ -92,7 +94,7 @@ use crate::settings::{
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
 use crate::sql_editor::SqlEditor;
 use crate::sql_file::FileStamp;
-use crate::sql_tab::{ExternalChange, TabKey};
+use crate::sql_tab::{ExternalChange, FileNote, TabKey};
 use crate::sql_workspace::{
     FLUSH_WAIT, SaveOutcome, SqlWorkspace, TabView, WorkspaceEvent, window_title,
 };
@@ -103,12 +105,16 @@ use crate::tunnel::{ConnectPath, TunnelOpener, TunnelRequest};
 use crate::update::Source;
 use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
+use crate::window_place::saved_place;
 
 mod crash_note;
 mod header;
 mod update_note;
 
 use header::{HeaderContent, WorkHeader};
+
+/// 창을 옮기거나 크기를 바꾸는 것이 이만큼 멈추면 화면 배치 파일에 남긴다(#147).
+const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 gpui_kit::actions!(
     main_view,
@@ -458,6 +464,12 @@ pub struct MainView {
     layout: UiLayout,
     /// 화면 배치 파일을 쓸 곳. 설정 폴더나 파일 스레드가 없으면 `None`이고 이 실행에만 쓴다.
     layout_store: Option<LayoutStore>,
+    /// 마지막으로 보낸 화면 배치 저장. 앱을 끝낼 때 기다린다. 버려도 저장은 된다.
+    layout_saving: Option<Task<LayoutSaved>>,
+    /// 마지막으로 본 창의 크기와 위치(#147).
+    window_place: WindowLayout,
+    /// 창을 옮기거나 크기를 바꾸는 것이 멈추기를 기다린다.
+    window_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -528,6 +540,7 @@ impl MainView {
             crate::scroll_probe::start(probe, results.clone(), panel.clone(), window);
         }
         let quit = Self::install_close_hooks(window, cx);
+        let moved = cx.observe_window_bounds(window, Self::window_moved);
         let mut view = Self {
             panel,
             store,
@@ -559,7 +572,10 @@ impl MainView {
             panel_split,
             layout,
             layout_store,
-            _subscriptions: [panel_events, run, quit, appearance]
+            layout_saving: None,
+            window_place: saved_place(window.window_bounds()),
+            window_timer: None,
+            _subscriptions: [panel_events, run, quit, appearance, moved]
                 .into_iter()
                 .chain(watchers)
                 .chain(layout_watchers)
@@ -700,8 +716,31 @@ impl MainView {
         }
     }
 
-    fn save_layout(&self, cx: &mut Context<Self>) {
-        save_layout(self.layout_store.as_ref(), self.layout.clone(), cx).detach();
+    /// 창의 크기나 위치가 바뀌었다(#147). 끄는 동안 이어서 오므로 [`WINDOW_SAVE_DELAY`] 동안 멈춘 뒤에 남긴다.
+    fn window_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(WINDOW_SAVE_DELAY);
+        self.window_timer = Some(cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            view.update_in(cx, Self::keep_window_place).ok();
+        }));
+    }
+
+    /// 기다리던 창의 크기와 위치를 남긴다. 최소화한 동안에는 남기지 않는다. 그때는 최대화했던 창도 보통 창으로 보인다.
+    fn keep_window_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_timer.take().is_none() || window.visibility() == WindowVisibility::Hidden {
+            return;
+        }
+        let place = saved_place(window.window_bounds());
+        if self.window_place != place {
+            self.window_place = place;
+            self.layout.window = Some(place);
+            self.save_layout(cx);
+        }
+    }
+
+    fn save_layout(&mut self, cx: &mut Context<Self>) {
+        let saving = save_layout(self.layout_store.as_ref(), self.layout.clone(), cx);
+        self.layout_saving = Some(saving);
     }
 
     /// 왼쪽에 연결 패널을 둔다. 패널의 오른쪽 경계를 끌어 너비를 바꾼다. 끌기를 끝내면 너비를, 접고 펴면 접힘을 화면
@@ -1366,8 +1405,12 @@ impl MainView {
                     .collect()
             };
             let flush = view.workspace.update(cx, SqlWorkspace::flush);
+            let layout = view.layout_saving.take();
             async move {
                 flush.await;
+                if let Some(layout) = layout {
+                    layout.await;
+                }
                 // 기다림은 저마다 이미 돌고 있어 차례로 기다려도 가장 긴 것만큼 걸린다.
                 for wait in waits {
                     wait.await;
@@ -1387,6 +1430,7 @@ impl MainView {
         if self.closing {
             return false;
         }
+        self.keep_window_place(window, cx);
         let workspace = self.workspace.read(cx);
         // 결과가 정해지지 않은 문장이 있으면 그 기록을 쓴 뒤 닫는다(#64, 최종 검토).
         let quiet = workspace.asks_before_close(cx).is_empty()
@@ -2760,7 +2804,7 @@ impl MainView {
         })
         .detach();
         let main = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        open_dialog(window, cx, move |dialog, _, cx| {
             let (insert_view, main) = (view.clone(), main.clone());
             dialog
                 .title("실행 기록")
@@ -3659,8 +3703,8 @@ impl Render for MainView {
         }
         let workspace = self.workspace.read(cx);
         let notice = workspace.notice();
-        let (file_error, encoding) = (
-            workspace.active_file_error().map(str::to_owned),
+        let (file_note, encoding) = (
+            workspace.active_file_note().cloned(),
             workspace.active_encoding(),
         );
         let reload = matches!(workspace.active_external(), ExternalChange::Waiting(_));
@@ -3685,7 +3729,7 @@ impl Render for MainView {
             bar: FileBar {
                 encoding,
                 recent,
-                file_error,
+                file_note,
                 reload,
                 tab,
                 connection: self.connection_choices(cx),
@@ -3730,6 +3774,8 @@ impl Render for MainView {
         let split = self.with_connection_panel(work, window, cx);
         div()
             .size_full()
+            // 앱의 보통 글자 크기. 단추, 입력란, 표와 같다. 보조 글만 `text_xs`로 줄인다(#147).
+            .text_sm()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::new_sql))
@@ -3755,7 +3801,7 @@ impl Render for MainView {
 
 /// 에디터 위 줄의 알림(열기·저장 실패, 인코딩, 다른 프로그램의 변경). 길면 단추를 밀어내지 않고 끝을 줄인다.
 /// 다 읽으려면 올려 둔다(툴팁).
-fn file_notice(text: String, danger: gpui_kit::Hsla) -> impl IntoElement {
+fn file_notice(text: String, color: gpui_kit::Hsla) -> impl IntoElement {
     let tip = SharedString::from(text.clone());
     div()
         .id("editor-file-error-tip")
@@ -3765,7 +3811,7 @@ fn file_notice(text: String, danger: gpui_kit::Hsla) -> impl IntoElement {
         .child(
             Label::new(text)
                 .id("editor-file-error")
-                .text_color(danger)
+                .text_color(color)
                 .truncate(),
         )
 }
@@ -3826,7 +3872,7 @@ struct FileBar {
     /// 최근 연 파일. 최근 것부터다(#81).
     recent: Vec<PathBuf>,
     /// 마지막 열기·저장 실패.
-    file_error: Option<String>,
+    file_note: Option<FileNote>,
     /// 다른 프로그램이 바꾼 파일의 `다시 읽기` 단추를 보인다(#81).
     reload: bool,
     tab: TabKey,
@@ -4043,7 +4089,7 @@ impl MainView {
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let FileBar {
             encoding,
-            file_error,
+            file_note,
             reload,
             recent,
             tab,
@@ -4070,7 +4116,13 @@ impl MainView {
                         .text_color(muted),
                 )
             })
-            .when_some(file_error, |bar, text| bar.child(file_notice(text, danger)))
+            .when_some(file_note, |bar, note| {
+                let color = match note.tone {
+                    Tone::Plain => muted,
+                    Tone::Problem => danger,
+                };
+                bar.child(file_notice(note.text, color))
+            })
             .when(reload, |bar| bar.child(Self::render_reload_button(cx)));
         h_flex()
             .flex_none()
@@ -4392,18 +4444,17 @@ fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
                     clear_view.update(cx, HistoryView::ask_clear);
                 }),
         )
+        .child(footer_gap())
         .child(
             Button::new("history-close")
                 .label("닫기")
                 .on_click(|_, window, cx| window.close_dialog(cx)),
         )
-        .child(
-            DialogAction::new().child(
-                Button::new("history-insert")
-                    .primary()
-                    .label("에디터에 넣기"),
-            ),
-        )
+        .child(main_action(
+            Button::new("history-insert")
+                .primary()
+                .label("에디터에 넣기"),
+        ))
 }
 
 /// 지금 시각(유닉스 밀리초). 실행 기록의 시각이다.
@@ -4560,7 +4611,7 @@ mod tests {
         CopyWithHeaders, FetchMode, ResultPanel, ResultTableDelegate, ShownTab,
     };
     use crate::session::SessionEvent;
-    use crate::test_window::{cell_id, open_window};
+    use crate::test_window::{attach_screen_reader, cell_id, open_window};
     use crate::theme::fix_danger_button;
     use crate::tunnel::{ConnectPath, TunnelOpener};
 
@@ -4570,6 +4621,7 @@ mod tests {
     mod confirm_keys;
     mod connection_test;
     mod crash_note;
+    mod dialogs;
     mod duplicate;
     mod edit;
     mod edit_conflict;
@@ -4590,6 +4642,7 @@ mod tests {
     mod multi;
     mod new_file;
     mod object_panel;
+    mod panel_actions;
     mod panel_search;
     mod paste;
     mod pinned;
@@ -4669,6 +4722,7 @@ mod tests {
     ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>) {
         let opened = open_raw(cx, fixture, probes);
         wait_workspace(cx, &opened.1);
+        attach_screen_reader(cx, opened.0);
         opened
     }
 
@@ -4733,6 +4787,7 @@ mod tests {
             cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
         });
         wait_workspace(cx, &opened.1);
+        attach_screen_reader(cx, opened.0);
         opened
     }
 

@@ -22,7 +22,7 @@ use dadb_core::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
@@ -41,6 +41,7 @@ use crate::confirm_dialog::{
     FocusOnDialog, close_finished, confirm_footer, losing_edits_text, rollback_text,
 };
 use crate::connection_store::ConnectionStore;
+use crate::dialog_style::{dialog_body, footer_gap, main_action, open_dialog};
 use crate::driver_choice::DriverChoice;
 use crate::run_guard::LosingWork;
 use crate::runtime;
@@ -1062,6 +1063,7 @@ impl ConnectionForm {
                 h_flex().pl(INDENT).child(
                     Label::new(self.tls.description())
                         .id("conn-form-tls-help")
+                        .text_xs()
                         .text_color(muted),
                 ),
             )
@@ -1258,7 +1260,7 @@ pub fn open_connection_dialog(
     };
     let content = form.clone();
     let dialog_form = form.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    open_dialog(window, cx, move |dialog, _, cx| {
         let form = dialog_form.clone();
         let on_save = Rc::clone(&on_save);
         let testing = form.read(cx).testing(cx);
@@ -1283,17 +1285,15 @@ pub fn open_connection_dialog(
                                 test_form.update(cx, |form, cx| form.run_test(window, cx));
                             }),
                     )
-                    // 연결 테스트는 왼쪽, 취소와 저장은 오른쪽에 둔다.
-                    .child(div().flex_1())
+                    .child(footer_gap())
                     .child(
                         Button::new("conn-form-cancel")
                             .label("취소")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("conn-form-save").primary().label("저장")),
-                    ),
+                    .child(main_action(
+                        Button::new("conn-form-save").primary().label("저장"),
+                    )),
             )
             .on_ok(move |_, window, cx| {
                 let (input, driver, password, ssh_password, ssh_passphrase) = {
@@ -1447,7 +1447,7 @@ pub fn open_secret_prompt(
     let title = SharedString::from(format!("{}에 연결", prompt.read(cx).name));
     let content = prompt.clone();
     let dialog_prompt = prompt.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    open_dialog(window, cx, move |dialog, _, _| {
         let prompt = dialog_prompt.clone();
         let on_connect = Rc::clone(&on_connect);
         dialog
@@ -1462,10 +1462,9 @@ pub fn open_secret_prompt(
                             .label("취소")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("conn-prompt-connect").primary().label("연결")),
-                    ),
+                    .child(main_action(
+                        Button::new("conn-prompt-connect").primary().label("연결"),
+                    )),
             )
             .on_ok(move |_, window, cx| {
                 let secrets = prompt.read(cx).secrets(cx);
@@ -1496,28 +1495,31 @@ pub fn open_delete_confirm(
     // 잃는 작업이 있으면 Enter로 지우지 않는다. 버튼을 눌러야 한다(확인 창들과 같다).
     let enter_deletes = losing.is_none();
     let focus = FocusOnDialog::new();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
         let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
             .title("연결 삭제")
             .w(px(400.))
-            .child(Label::new(question.clone()).id("conn-delete-question"))
-            .children(running_write.then(|| {
-                Label::new("실행 중인 쓰기 문장이 취소된다")
-                    .id("conn-delete-running")
-                    .text_color(danger)
-            }))
-            .children(rollback.map(|text| {
-                Label::new(text)
-                    .id("conn-delete-transaction")
-                    .text_color(danger)
-            }))
-            .children(
-                edits
-                    .clone()
-                    .map(|text| Label::new(text).id("conn-delete-edits").text_color(danger)),
+            .child(
+                dialog_body()
+                    .child(Label::new(question.clone()).id("conn-delete-question"))
+                    .children(running_write.then(|| {
+                        Label::new("실행 중인 쓰기 문장이 취소된다")
+                            .id("conn-delete-running")
+                            .text_color(danger)
+                    }))
+                    .children(rollback.map(|text| {
+                        Label::new(text)
+                            .id("conn-delete-transaction")
+                            .text_color(danger)
+                    }))
+                    .children(
+                        edits.clone().map(|text| {
+                            Label::new(text).id("conn-delete-edits").text_color(danger)
+                        }),
+                    ),
             )
             .footer(confirm_footer(
                 DialogFooter::new()

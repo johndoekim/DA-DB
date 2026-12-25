@@ -36,8 +36,8 @@ use crate::sql_file::{
     read_sql_file, write_sql_file,
 };
 use crate::sql_tab::{
-    ExternalChange, SqlTab, TabBody, TabFile, TabKey, file_name, next_number, next_tab_id,
-    tab_label,
+    ExternalChange, FileNote, SqlTab, TabBody, TabFile, TabKey, file_name, next_number,
+    next_tab_id, tab_label,
 };
 
 mod external;
@@ -415,8 +415,13 @@ impl SqlWorkspace {
     }
 
     /// 고른 탭의 마지막 열기·저장 실패나 되살릴 때의 알림. 에디터 위 줄에 보인다.
-    pub fn active_file_error(&self) -> Option<&str> {
-        self.active_tab().file_error.as_deref()
+    pub fn active_file_note(&self) -> Option<&FileNote> {
+        self.active_tab().file_note.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn active_file_text(&self) -> Option<&str> {
+        self.active_file_note().map(|note| note.text.as_str())
     }
 
     /// 고른 탭의 이름.
@@ -876,7 +881,7 @@ impl SqlWorkspace {
         let changed = reopened.text != saved;
         tab.file = reopened.tab;
         tab.external = reopened.external;
-        tab.file_error = reopened.warning;
+        tab.file_note = reopened.note;
         tab.dirty |= changed;
         editor.update(cx, |editor, cx| {
             if changed {
@@ -1063,7 +1068,7 @@ impl SqlWorkspace {
                 tab.number = None;
                 tab.file = file;
                 tab.replaced += 1;
-                tab.file_error = notice;
+                tab.file_note = notice.map(FileNote::plain);
                 tab.dirty = true;
                 old
             };
@@ -1081,7 +1086,7 @@ impl SqlWorkspace {
             let mut tab = new_tab(key, id, None, body, file);
             tab.connection = connection;
             tab.dirty = true;
-            tab.file_error = notice;
+            tab.file_note = notice.map(FileNote::plain);
             self.tabs.push(tab);
             self.show(self.tabs.len() - 1, window, cx);
         }
@@ -1248,7 +1253,7 @@ impl SqlWorkspace {
                             *reread = false;
                         }
                     }
-                    tab.file_error = None;
+                    tab.file_note = None;
                     self.changed(SaveWhen::Now, cx);
                 }
                 SaveOutcome::Saved
@@ -1302,7 +1307,7 @@ impl SqlWorkspace {
 
     fn fail(&mut self, key: TabKey, text: String, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(key) {
-            tab.file_error = Some(text);
+            tab.file_note = Some(FileNote::problem(text));
         }
         cx.notify();
     }
@@ -1488,7 +1493,7 @@ impl SqlWorkspace {
                 tab.external = reopened.external;
                 // 깨끗한 파일을 다시 읽어 글이 바뀌었으면(다른 프로그램이 고침) 보존한 글도 새로 쓴다.
                 tab.dirty = saved.is_some_and(|saved| saved != reopened.text);
-                tab.file_error = reopened.warning;
+                tab.file_note = reopened.note;
                 active_content = Some((reopened.text, reopened.cursor));
                 tab
             } else {
@@ -1680,7 +1685,7 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         file,
         edits: 0,
         replaced: 0,
-        file_error: None,
+        file_note: None,
         dirty: false,
         rereading: None,
         jobs: Vec::new(),
@@ -1746,7 +1751,7 @@ struct ReopenedTab {
     cursor: usize,
     tab: TabFile,
     external: ExternalChange,
-    warning: Option<String>,
+    note: Option<FileNote>,
 }
 
 /// 보존한 탭과, 그 탭이 연결된 파일을 다시 읽은 결과(`read`)로 에디터에 넣을 것을 정한다.
@@ -1765,13 +1770,13 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
             cursor,
             tab: TabFile::default(),
             external: ExternalChange::None,
-            warning: None,
+            note: None,
         };
     };
     let known = FileStamp::from_saved(tab.file_time, tab.file_len);
     match read {
         Ok(sql) if !tab.modified => ReopenedTab {
-            warning: open_notice(&path, &sql),
+            note: open_notice(&path, &sql).map(FileNote::plain),
             text: sql.text,
             cursor,
             tab: TabFile {
@@ -1786,15 +1791,18 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
             let changed = sql.stamp.filter(|now| {
                 known.is_some_and(|known| !known.unchanged(*now)) && sql.text != text
             });
-            let notices = [
-                changed.map(|_| changed_outside(&path)),
-                open_notice(&path, &sql),
-            ];
-            let warning = notices.into_iter().flatten().collect::<Vec<_>>().join(". ");
+            let opened = open_notice(&path, &sql);
+            let note = match (changed.map(|_| changed_outside(&path)), opened) {
+                (Some(changed), Some(opened)) => {
+                    Some(FileNote::problem(format!("{changed}. {opened}")))
+                }
+                (Some(changed), None) => Some(FileNote::problem(changed)),
+                (None, opened) => opened.map(FileNote::plain),
+            };
             ReopenedTab {
                 text,
                 cursor,
-                warning: (!warning.is_empty()).then_some(warning),
+                note,
                 tab: TabFile {
                     path: Some(path),
                     format: Some(sql.format),
@@ -1807,10 +1815,10 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
         Err(why) => ReopenedTab {
             text,
             cursor,
-            warning: Some(format!(
+            note: Some(FileNote::problem(format!(
                 "파일을 다시 읽지 못해 보존한 글을 열었다({}): {why}",
                 file_name(&path)
-            )),
+            ))),
             tab: TabFile {
                 path: Some(path),
                 format: None,
@@ -1891,6 +1899,7 @@ mod tests {
     use crate::io_worker::IoWorker;
     use crate::sql_editor::SqlEditor;
     use crate::sql_file::{FileFormat, FileStamp, SqlText};
+    use crate::sql_tab::FileNote;
     use crate::test_window::open_window;
 
     fn untitled() -> TabFile {
@@ -2125,7 +2134,7 @@ mod tests {
             (
                 workspace.persistence().clone(),
                 workspace.active_file().clone(),
-                workspace.active_file_error().map(str::to_owned),
+                workspace.active_file_text().map(str::to_owned),
             )
         });
         assert_eq!(persistence, Persistence::Active);
@@ -2194,7 +2203,7 @@ mod tests {
         assert_eq!(reopened.text, "SELECT 'kept';");
         assert_eq!(reopened.cursor, 3);
         assert!(reopened.tab.modified);
-        let warning = reopened.warning.unwrap_or_default();
+        let warning = reopened.note.map_or_default(|note| note.text);
         assert!(
             warning.contains("gone.sql") && warning.contains("파일이 없다"),
             "{warning}"
@@ -2630,7 +2639,7 @@ mod tests {
         assert_eq!(reopened.cursor, 2);
         assert!(reopened.tab.modified);
         assert_eq!(reopened.tab.format, Some(format));
-        assert_eq!(reopened.warning, None);
+        assert_eq!(reopened.note, None);
     }
 
     /// 앱이 꺼진 사이 다른 프로그램이 고친 탭의 파일을 바꿨으면 알리고, 앞 실행이 기억한 값을 지킨다(#118).
@@ -2647,8 +2656,10 @@ mod tests {
         assert_eq!(reopened.external, ExternalChange::Waiting(now));
         assert_eq!(reopened.tab.stamp, Some(known));
         assert_eq!(
-            reopened.warning.as_deref(),
-            Some("다른 프로그램이 파일을 바꿨다(a.sql)")
+            reopened.note,
+            Some(FileNote::problem(
+                "다른 프로그램이 파일을 바꿨다(a.sql)".to_owned()
+            ))
         );
     }
 
@@ -2664,7 +2675,7 @@ mod tests {
 
             assert_eq!(reopened.external, ExternalChange::None);
             assert_eq!(reopened.tab.stamp, Some(seen));
-            assert_eq!(reopened.warning, None);
+            assert_eq!(reopened.note, None);
         }
     }
 
@@ -2776,7 +2787,7 @@ mod tests {
             let workspace = workspace.read(cx);
             assert_eq!(workspace.active_external(), ExternalChange::Waiting(seen));
             assert_eq!(
-                workspace.active_file_error(),
+                workspace.active_file_text(),
                 Some("다른 프로그램이 파일을 바꿨다(a.sql)")
             );
         });
@@ -2832,7 +2843,7 @@ mod tests {
 
         assert_eq!(finish(cx, task), SaveOutcome::NotSaved);
         let error = cx
-            .update(|cx| workspace.read(cx).active_file_error().map(str::to_owned))
+            .update(|cx| workspace.read(cx).active_file_text().map(str::to_owned))
             .unwrap_or_default();
         assert!(error.starts_with("저장하지 못했다(a.sql): "), "{error}");
         // 로그에는 파일의 이름과 경로 없이 OS의 에러만 남는다(#115). 번호는 OS마다 다르다.
@@ -2871,10 +2882,12 @@ mod tests {
             cx.run_until_parked();
         }
 
-        let notice = cx.update(|cx| workspace.read(cx).active_file_error().map(str::to_owned));
+        let notice = cx.update(|cx| workspace.read(cx).active_file_note().cloned());
         assert_eq!(
-            notice.as_deref(),
-            Some("줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다")
+            notice,
+            Some(FileNote::plain(
+                "줄바꿈이 섞여 있다(mixed.sql). 저장하면 모두 CRLF로 맞춘다".to_owned()
+            ))
         );
     }
 
@@ -2924,10 +2937,12 @@ mod tests {
             cx.run_until_parked();
         }
 
-        let notice = cx.update(|cx| workspace.read(cx).active_file_error().map(str::to_owned));
+        let notice = cx.update(|cx| workspace.read(cx).active_file_note().cloned());
         assert_eq!(
-            notice.as_deref(),
-            Some("korean.sql을 CP949로 열었다. 저장도 CP949로 한다")
+            notice,
+            Some(FileNote::plain(
+                "korean.sql을 CP949로 열었다. 저장도 CP949로 한다".to_owned()
+            ))
         );
         assert_eq!(
             cx.update(|cx| workspace.read(cx).active_encoding()),
@@ -3058,7 +3073,7 @@ mod tests {
         }
 
         let error = cx
-            .update(|cx| workspace.read(cx).active_file_error().map(str::to_owned))
+            .update(|cx| workspace.read(cx).active_file_text().map(str::to_owned))
             .unwrap_or_default();
         assert!(error.starts_with("저장하지 못했다(a.sql): "), "{error}");
         assert_eq!(labels(cx, &workspace), ["새 SQL 1"]);

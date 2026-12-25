@@ -16,6 +16,7 @@ mod connection_dialog;
 mod connection_panel;
 mod connection_store;
 mod diagnostics;
+mod dialog_style;
 mod driver_choice;
 mod export;
 mod export_dialog;
@@ -70,13 +71,14 @@ mod tunnel;
 mod update;
 mod value_panel;
 mod view_reuse;
+mod window_place;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use dadb_config::{Keychain, LoadedLayout, SettingsProblem, read_layout};
+use dadb_config::{Keychain, LoadedLayout, SettingsProblem, WindowLayout, read_layout};
 use gpui_kit::{App, AppContext as _, AsyncApp, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::{CANCEL_PROBE_ENV, CANCEL_PROBE_SQL_ENV, CancelProbe, cancel_sql};
@@ -90,6 +92,7 @@ use crate::probe_connect::{
 use crate::startup_probe::{STARTUP_PROBE_ENV, probe_path};
 use crate::theme::{PROBE_THEME_ENV, parse_probe_theme};
 use crate::tunnel::SshOpener;
+use crate::window_place::{first_place, place, screens};
 
 const WINDOW_TITLE: &str = "DA-DB";
 
@@ -302,14 +305,6 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
             }
         }),
     };
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(WINDOW_TITLE.into()),
-            ..TitlebarOptions::default()
-        }),
-        window_bounds: probe_window_bounds(&probes, cx),
-        ..WindowOptions::default()
-    };
     // 저장된 연결은 드라이버 id로 드라이버를 찾는다. 새 연결은 목록의 첫 드라이버(PostgreSQL)로 만든다.
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
@@ -318,6 +313,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         dir: config_dir,
         layout,
     } = config_dir.finish();
+    let options = window_options(&probes, layout.layout.window, cx);
     let log_dir = config_dir.clone();
     let storage = Storage {
         config_dir: config_dir.clone(),
@@ -366,6 +362,29 @@ async fn panic_if_asked(cx: &AsyncApp) {
 fn probe_panic() {
     let value = String::from("확인용 값");
     std::hint::black_box(&value[std::hint::black_box(1)..]);
+}
+
+/// 창을 열 자리와 제목. 앞 실행이 남긴 자리(`saved`, #147)가 있으면 지금 모니터에 맞춰 쓰고, 없으면 주 모니터의 가운데에
+/// 연다. 스크롤 측정은 늘 정해진 크기로 연다.
+fn window_options(probes: &Probes, saved: Option<WindowLayout>, cx: &App) -> WindowOptions {
+    let probe = probe_window_bounds(probes, cx);
+    let place = if probe.is_none() {
+        let screens = screens(cx);
+        saved
+            .and_then(|saved| place(&saved, &screens))
+            .or_else(|| first_place(&screens))
+    } else {
+        None
+    };
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(WINDOW_TITLE.into()),
+            ..TitlebarOptions::default()
+        }),
+        window_bounds: probe.or(place.map(|place| place.bounds)),
+        display_id: place.map(|place| place.display),
+        ..WindowOptions::default()
+    }
 }
 
 /// 스크롤 측정이면 창을 정해진 크기로 화면 가운데에 연다. 아니면 기본 크기다.

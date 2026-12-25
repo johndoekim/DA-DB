@@ -968,12 +968,10 @@ impl Render for ValuePanel {
             .id("value-panel")
             .test_support()
             .size_full()
-            .p_2()
-            .gap_2()
             .border_l_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            // 탭 줄을 패널 너비로 칠한다. 탭 둘만 칠하면 고르지 않은 탭이 칠한 상자로 보여 고른 탭처럼 보인다.
+            // 탭 줄은 옆의 표 머리글과 같은 높이에 있다(#147). 탭 줄을 패널 너비로 칠한다. 탭 둘만 칠하면 고르지 않은 탭이 칠한 상자로 보여 고른 탭처럼 보인다.
             .child(
                 TabBar::new("value-panel-tabs")
                     .selected_index(match tab {
@@ -998,7 +996,7 @@ impl Render for ValuePanel {
                         ValuePanelState::show(tab, cx);
                     }),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().p_2().child(body))
     }
 }
 

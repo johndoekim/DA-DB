@@ -15,9 +15,11 @@ use super::value_panel::requested_frames;
 use super::{Fixture, click, connected, drawn_tab, follow, run_sql, settle};
 use crate::main_view::header::HEIGHT;
 use crate::main_view::{MainView, NewSql};
+use crate::test_window::without_screen_reader;
 
 /// 300행 결과가 떠 있는 창.
 fn with_result(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>, Fixture) {
+    without_screen_reader(cx);
     let (handle, view, _, fixture) = connected(cx);
     run_sql(cx, handle, &view, "fake rows 300");
     requested_frames(cx, handle, 2);

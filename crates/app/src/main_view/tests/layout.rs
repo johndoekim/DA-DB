@@ -1,16 +1,16 @@
 //! 연결 패널 접기와 화면 배치 파일(#85): 남긴 너비로 시작하기, 접고 펴기, 저장, 쓰면 안 되는 파일. 값 패널·객체 패널의
-//! 너비와 접은 폴더(#123).
+//! 너비와 접은 폴더(#123), 창의 크기(#147).
 
 use dadb_config::{LAYOUT_FILE, LAYOUT_VERSION};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, point, px};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Pixels, TestAppContext, point, px, size};
 
 use super::folders::{open_seeded, outline};
 use super::{
     Fixture, Probes, StoreState, add_connection, click, connect_with, exists, open_with, press,
     render, run_sql, select, settle, store_state, wait_ready,
 };
-use crate::main_view::MainView;
+use crate::main_view::{MainView, WINDOW_SAVE_DELAY};
 use crate::value_panel::{PanelTab, ValuePanelState};
 
 fn write_layout(fixture: &Fixture, text: &str) {
@@ -282,6 +282,36 @@ fn value_panel_width_is_shared_and_saved(cx: &mut TestAppContext) {
     });
 }
 
+/// 값 패널의 탭 줄은 옆의 표 머리글과 나란하다(#147).
+#[gpui_kit::test]
+fn value_panel_tabs_line_up_with_the_table_head(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let (handle, view, state) = open_with(cx, &fixture, Probes::default());
+    connect_with(cx, handle, &view, &state, "pw");
+    run_sql(cx, handle, &view, "fake rows 3");
+    press(cx, handle, "f7");
+
+    let (tabs, head) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.within("value-panel-tabs").find(0usize).bounds(),
+                window.find(("col-header", 0usize)).bounds(),
+            )
+        })
+        .unwrap();
+    assert!(
+        (tabs.top() - head.top()).abs() <= px(1.),
+        "{tabs:?} {head:?}"
+    );
+    assert!(
+        (tabs.bottom() - head.bottom()).abs() <= px(1.),
+        "{tabs:?} {head:?}"
+    );
+}
+
 /// 앞 실행이 열어 둔 값 패널은 그 탭과 너비로 열린 채다. 닫으면 닫힌 것도 남는다.
 #[gpui_kit::test]
 fn value_panel_starts_as_left(cx: &mut TestAppContext) {
@@ -356,4 +386,42 @@ fn unread_list_keeps_collapsed_folders(cx: &mut TestAppContext) {
         "{}",
         layout_text(&fixture)
     );
+}
+
+/// 창 크기를 바꾸다가 멈추면 남긴다. 바꾸지 않은 창은 남기지 않는다.
+#[gpui_kit::test]
+fn window_size_is_kept_after_it_settles(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (handle, _) = open(cx, &fixture);
+    press(cx, handle, "ctrl-b");
+    settle(cx, |_| layout_text(&fixture).contains("collapsed = true"));
+    assert!(!layout_text(&fixture).contains("[window]"));
+
+    cx.simulate_window_resize(handle, size(px(1000.), px(650.)));
+    cx.simulate_window_resize(handle, size(px(1100.), px(700.)));
+    cx.run_until_parked();
+    assert!(!layout_text(&fixture).contains("[window]"));
+
+    cx.executor().advance_clock(WINDOW_SAVE_DELAY);
+    settle(cx, |_| layout_text(&fixture).contains("[window]"));
+    let text = layout_text(&fixture);
+    for line in ["width = 1100", "height = 700", "state = \"normal\""] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(text.contains("collapsed = true"), "{text}");
+}
+
+/// 크기를 바꾸자마자 창을 닫아도 남는다.
+#[gpui_kit::test]
+fn window_size_is_kept_when_closed_at_once(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (handle, view) = open(cx, &fixture);
+    cx.simulate_window_resize(handle, size(px(1100.), px(700.)));
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.should_close(window, cx))
+    })
+    .unwrap();
+
+    settle(cx, |_| layout_text(&fixture).contains("width = 1100"));
 }

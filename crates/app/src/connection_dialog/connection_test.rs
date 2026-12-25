@@ -188,7 +188,7 @@ impl ConnectionForm {
                 .child(
                     Label::new(ASKED_HELP)
                         .id("conn-form-test-asked-help")
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted),
                 ),
         )
