@@ -7,6 +7,7 @@
 use std::io;
 use std::ops::RangeInclusive;
 
+use dadb_core::tr;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::cursor::Cursor;
@@ -177,7 +178,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 if self.header[0] != RESPONSE || len < HEADER {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "SQL Server의 응답이 아닙니다",
+                        tr!(
+                            "SQL Server의 응답이 아닙니다",
+                            "This is not a response from SQL Server"
+                        ),
                     ));
                 }
                 self.body_left = len - HEADER;

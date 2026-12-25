@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use dadb_core::{
     ConnectError, Connection, ConnectionConfig, CreateFileError, Driver, SqlDialect, Target,
-    TargetForm, TransactionWatch, is_read_only_sql,
+    TargetForm, TransactionWatch, is_read_only_sql, tr,
 };
 use tokio::sync::oneshot;
 
@@ -104,7 +104,12 @@ impl Driver for SqliteDriver {
             .map_err(unreachable)?;
         let interrupt = tokio::time::timeout(CONNECT_TIMEOUT, opening)
             .await
-            .map_err(|_| unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과")))?
+            .map_err(|_| {
+                unreachable(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    tr!("연결 시간 초과", "The connection timed out"),
+                ))
+            })?
             .map_err(unreachable)??;
         let cancel = Arc::new(SqliteCancelHandle::new(marks, interrupt));
         // 트리 연결은 늘 자동 커밋이다(#63).
@@ -136,7 +141,7 @@ impl Driver for SqliteDriver {
             .map_err(|_| {
                 CreateFileError::Io(Box::new(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "파일 만들기 시간 초과",
+                    tr!("파일 만들기 시간 초과", "Creating the file timed out"),
                 )))
             })?
             .map_err(|err| CreateFileError::Io(Box::new(err)))?

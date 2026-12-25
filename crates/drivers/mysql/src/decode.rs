@@ -4,7 +4,7 @@
 //! 표시는 core 규칙을 따르므로 mysql CLI와 다르게 보이는 값이 있다(소수 초 끝의 0, `ZEROFILL`, `YEAR 0000`,
 //! 지수 표기). 0이 든 날짜와 하루를 넘는 `TIME`은 서버 문자열 그대로 `Other`다.
 
-use dadb_core::{ColumnKind, Date, Time, Timestamp, Value};
+use dadb_core::{ColumnKind, Date, Time, Timestamp, Value, tr};
 use mysql_common::constants::{ColumnFlags, ColumnType};
 
 use crate::columns::ColumnDef;
@@ -114,14 +114,17 @@ pub(crate) fn type_name(column: &ColumnDef) -> Box<str> {
 
 /// 서버가 보낸 값 하나(NULL이 아닌 것)를 `Value`로 바꾼다.
 pub(crate) fn decode_text(column: &ColumnDef, bytes: &[u8]) -> Result<Value, DecodeError> {
-    let text = || std::str::from_utf8(bytes).map_err(|_| DecodeError("UTF-8 문자열이 아닙니다"));
+    let text = || {
+        std::str::from_utf8(bytes)
+            .map_err(|_| DecodeError(tr!("UTF-8 문자열이 아닙니다", "Not a UTF-8 string")))
+    };
     Ok(match column_kind(column) {
         ColumnKind::Int => integer(column, text()?)?,
         ColumnKind::Decimal => Value::Decimal(text()?.into()),
         ColumnKind::Float => Value::Float(
             text()?
                 .parse()
-                .map_err(|_| DecodeError("실수가 아닙니다"))?,
+                .map_err(|_| DecodeError(tr!("실수가 아닙니다", "Not a floating-point number")))?,
         ),
         ColumnKind::Date => {
             let text = text()?;
@@ -150,16 +153,23 @@ fn integer(column: &ColumnDef, text: &str) -> Result<Value, DecodeError> {
     if column.flags.contains(ColumnFlags::UNSIGNED_FLAG) && text.parse::<u64>().is_ok() {
         return Ok(Value::Decimal(text.into()));
     }
-    Err(DecodeError("정수가 아닙니다"))
+    Err(DecodeError(tr!("정수가 아닙니다", "Not an integer")))
 }
 
 /// 숫자만으로 된 조각.
 fn digits(part: &str) -> Result<u32, DecodeError> {
     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DecodeError("날짜·시각 형식이 아닙니다"));
+        return Err(DecodeError(tr!(
+            "날짜·시각 형식이 아닙니다",
+            "Not a valid date and time"
+        )));
     }
-    part.parse()
-        .map_err(|_| DecodeError("날짜·시각 형식이 아닙니다"))
+    part.parse().map_err(|_| {
+        DecodeError(tr!(
+            "날짜·시각 형식이 아닙니다",
+            "Not a valid date and time"
+        ))
+    })
 }
 
 /// `YYYY-MM-DD`. 월이나 일이 0이거나 없는 날짜(`ALLOW_INVALID_DATES`)는 `None`(서버 문자열로 둔다).
@@ -168,10 +178,11 @@ fn date(text: &str) -> Result<Option<Date>, DecodeError> {
     let (Some(year), Some(month), Some(day), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(DecodeError("날짜 형식이 아닙니다"));
+        return Err(DecodeError(tr!("날짜 형식이 아닙니다", "Not a valid date")));
     };
     let (year, month, day) = (digits(year)?, digits(month)?, digits(day)?);
-    let year = i32::try_from(year).map_err(|_| DecodeError("연도가 너무 큽니다"))?;
+    let year = i32::try_from(year)
+        .map_err(|_| DecodeError(tr!("연도가 너무 큽니다", "The year is too large")))?;
     Ok(Date::from_ymd(year, month, day))
 }
 
@@ -183,7 +194,7 @@ fn clock_micros(text: &str) -> Result<Option<i64>, DecodeError> {
     let (Some(hours), Some(minutes), Some(seconds), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(DecodeError("시각 형식이 아닙니다"));
+        return Err(DecodeError(tr!("시각 형식이 아닙니다", "Not a valid time")));
     };
     let (hours, minutes, seconds) = (digits(hours)?, digits(minutes)?, digits(seconds)?);
     let micros = if fraction.is_empty() {
@@ -191,7 +202,10 @@ fn clock_micros(text: &str) -> Result<Option<i64>, DecodeError> {
     } else if fraction.len() <= 6 {
         digits(fraction)? * 10_u32.pow(6 - u32::try_from(fraction.len()).unwrap_or(6))
     } else {
-        return Err(DecodeError("소수 초가 너무 깁니다"));
+        return Err(DecodeError(tr!(
+            "소수 초가 너무 깁니다",
+            "Too many fractional second digits"
+        )));
     };
     Ok(i64::from(hours)
         .checked_mul(3600)
@@ -213,9 +227,10 @@ fn time_of_day(text: &str) -> Result<Option<Time>, DecodeError> {
 
 /// `YYYY-MM-DD HH:MM:SS[.ffffff]`. 날짜에 0이 있으면 `None`.
 fn datetime(text: &str) -> Result<Option<Timestamp>, DecodeError> {
-    let (day, clock) = text
-        .split_once(' ')
-        .ok_or(DecodeError("날짜·시각 형식이 아닙니다"))?;
+    let (day, clock) = text.split_once(' ').ok_or(DecodeError(tr!(
+        "날짜·시각 형식이 아닙니다",
+        "Not a valid date and time"
+    )))?;
     let Some(day) = date(day)? else {
         clock_micros(clock)?;
         return Ok(None);

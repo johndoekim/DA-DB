@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
-use dadb_core::Password;
+use dadb_core::{Password, tr};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -52,9 +52,16 @@ impl CredentialError {
     /// 화면에 보일 글.
     pub fn text(self) -> &'static str {
         match self {
-            Self::Shape => "파일 길이가 맞지 않습니다",
-            Self::Decrypt => "풀지 못했습니다(프로젝트 비밀번호로 암호화했거나 파일이 깨졌습니다)",
-            Self::Json => "푼 내용을 읽지 못했습니다",
+            Self::Shape => tr!("파일 길이가 맞지 않습니다", "The file length is not valid"),
+            Self::Decrypt => tr!(
+                "풀지 못했습니다(프로젝트 비밀번호로 암호화했거나 파일이 깨졌습니다)",
+                "Could not decrypt it (it is encrypted with a project password, or the file is \
+                 damaged)"
+            ),
+            Self::Json => tr!(
+                "푼 내용을 읽지 못했습니다",
+                "Could not read the decrypted content"
+            ),
         }
     }
 }

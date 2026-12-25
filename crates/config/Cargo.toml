@@ -27,4 +27,5 @@ cbc.workspace = true
 windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
+dadb-core = { path = "../core", features = ["test-support"] }
 tempfile.workspace = true

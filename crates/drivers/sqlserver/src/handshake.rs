@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ConnectError, NetworkTarget, TlsFailure, Transport};
+use dadb_core::{ConnectError, NetworkTarget, TlsFailure, Transport, tr, tr_format};
 use dadb_driver_net::NetStream;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
@@ -104,7 +104,10 @@ async fn negotiate(
 }
 
 fn not_sql_server(_: ReadError) -> ConnectError {
-    unreachable("SQL Server의 PRELOGIN 응답이 아닙니다")
+    unreachable(tr!(
+        "SQL Server의 PRELOGIN 응답이 아닙니다",
+        "This is not a PRELOGIN response from SQL Server"
+    ))
 }
 
 async fn start_tls(
@@ -144,9 +147,14 @@ async fn log_in(
                     Token::Error(message) => messages.add(message, Kind::Error),
                     Token::Info(message) => messages.add(message, Kind::Info),
                     Token::EnvChange(EnvChange::PacketSize(size)) => {
-                        packet_size = size
-                            .filter(|size| PACKET_SIZES.contains(size))
-                            .ok_or_else(|| unreachable("서버가 정한 패킷 크기가 맞지 않습니다"))?;
+                        packet_size =
+                            size.filter(|size| PACKET_SIZES.contains(size))
+                                .ok_or_else(|| {
+                                    unreachable(tr!(
+                                        "서버가 정한 패킷 크기가 맞지 않습니다",
+                                        "The packet size set by the server is not valid"
+                                    ))
+                                })?;
                     }
                     Token::EnvChange(EnvChange::Database(name)) => database = name,
                     Token::EnvChange(EnvChange::Routing { host, port }) => {
@@ -172,12 +180,17 @@ async fn log_in(
         return Err(ConnectError::Rejected(err));
     }
     if let Some(to) = routed {
-        return Err(unreachable(format!(
-            "서버가 다른 주소({to})로 연결하라고 답했습니다. 이 주소로 바로 연결하세요"
+        return Err(unreachable(tr_format!(
+            "서버가 다른 주소({to})로 연결하라고 답했습니다. 이 주소로 바로 연결하세요",
+            "The server asked to connect to another address ({to}). Connect directly to that \
+             address"
         )));
     }
     if !accepted {
-        return Err(unreachable("서버의 로그인 응답이 맞지 않습니다"));
+        return Err(unreachable(tr!(
+            "서버의 로그인 응답이 맞지 않습니다",
+            "The login response from the server is not valid"
+        )));
     }
     Ok((packet_size, database))
 }

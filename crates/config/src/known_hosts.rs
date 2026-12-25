@@ -6,14 +6,18 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use dadb_core::HostKey;
+use dadb_core::{HostKey, tr, tr_format};
 
 /// 설정 폴더 안의 파일 이름.
 pub const KNOWN_HOSTS_FILE: &str = "known_hosts";
 
 /// 앱의 `known_hosts`를 읽지 못했다.
 #[derive(Debug, thiserror::Error)]
-#[error("{}을(를) 읽지 못했습니다: {source}", path.display())]
+#[error("{}", tr_format!(
+    "{}을(를) 읽지 못했습니다: {source}",
+    "Could not read {}: {source}",
+    path.display()
+))]
 pub struct KnownHostsError {
     path: PathBuf,
     source: io::Error,
@@ -71,7 +75,10 @@ pub fn trust_host(dir: &Path, key: &HostKey) -> io::Result<()> {
     if key.host.is_empty() || key.host.contains(unusable) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "호스트 이름에 쓸 수 없는 글자가 있습니다",
+            tr!(
+                "호스트 이름에 쓸 수 없는 글자가 있습니다",
+                "The host name contains characters that are not allowed"
+            ),
         ));
     }
     let host = key.host.to_lowercase();

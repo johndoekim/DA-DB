@@ -12,7 +12,7 @@ use dadb_core::{
     BoxError, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind, ForeignTarget,
     GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
     ObjectScope, OriginName, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-    TriggerEvent, TriggerTiming,
+    TriggerEvent, TriggerTiming, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -182,7 +182,12 @@ pub(crate) async fn column_origins(
         let index = usize::try_from(ord - 1)
             .ok()
             .and_then(|at| wanted.get(at))
-            .ok_or_else(|| unexpected(format!("출처 순서가 범위를 벗어났습니다: {ord}")))?;
+            .ok_or_else(|| {
+                unexpected(tr_format!(
+                    "출처 순서가 범위를 벗어났습니다: {ord}",
+                    "The source order is out of range: {ord}"
+                ))
+            })?;
         let text = |at: usize| row.try_get::<_, String>(at).map_err(unexpected);
         names[*index] = Some(OriginName::new(text(1)?, text(2)?, text(3)?));
     }
@@ -376,7 +381,12 @@ fn constraint(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
         }),
         Ok('c') => ConstraintKind::Check,
         Ok('x') => ConstraintKind::Exclusion,
-        _ => return Err(unexpected(format!("모르는 제약 종류(contype): {code}"))),
+        _ => {
+            return Err(unexpected(tr_format!(
+                "모르는 제약 종류(contype): {code}",
+                "Unknown constraint type (contype): {code}"
+            )));
+        }
     };
     Ok(ObjectInfo {
         name: Some(text(row, 0)?.into()),
@@ -422,7 +432,10 @@ fn routine_kind(kind: i8) -> Result<RoutineKind, QueryError> {
         Ok('a') => Ok(RoutineKind::Aggregate),
         Ok('w') => Ok(RoutineKind::Window),
         Ok('p') => Ok(RoutineKind::Procedure),
-        _ => Err(unexpected(format!("모르는 함수 종류(prokind): {kind}"))),
+        _ => Err(unexpected(tr_format!(
+            "모르는 함수 종류(prokind): {kind}",
+            "Unknown function type (prokind): {kind}"
+        ))),
     }
 }
 
@@ -485,7 +498,10 @@ fn relation_kind(kind: i8) -> Result<RelationKind, QueryError> {
         Ok('v') => Ok(RelationKind::View),
         Ok('m') => Ok(RelationKind::MaterializedView),
         Ok('f') => Ok(RelationKind::ForeignTable),
-        _ => Err(unexpected(format!("모르는 관계 종류(relkind): {kind}"))),
+        _ => Err(unexpected(tr_format!(
+            "모르는 관계 종류(relkind): {kind}",
+            "Unknown relation type (relkind): {kind}"
+        ))),
     }
 }
 

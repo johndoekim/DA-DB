@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::value::{FixedOffset, Value, compare_values, order_text};
+use crate::{tr, tr_format};
 
 /// 열의 값이 주로 오는 [`Value`] 변형. DB와 상관없이 화면이 열 너비와 정렬을 정할 때 쓴다.
 ///
@@ -179,10 +180,16 @@ impl OriginName {
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ResultError {
     /// 열이 하나도 없다.
-    #[error("열이 하나도 없는 결과 묶음은 만들 수 없습니다")]
+    #[error("{}", tr!(
+        "열이 하나도 없는 결과 묶음은 만들 수 없습니다",
+        "A result chunk must have at least one column"
+    ))]
     ZeroWidth,
     /// 값 개수가 열 수의 배수가 아니다.
-    #[error("값 {len}개는 열 {width}개로 나누어떨어지지 않습니다")]
+    #[error("{}", tr_format!(
+        "값 {len}개는 열 {width}개로 나누어떨어지지 않습니다",
+        "{len} values cannot be divided evenly into {width} columns"
+    ))]
     RaggedChunk {
         /// 열 수.
         width: usize,
@@ -190,7 +197,10 @@ pub enum ResultError {
         len: usize,
     },
     /// 묶음의 열 수가 결과의 열 수와 다르다.
-    #[error("결과의 열은 {expected}개인데 묶음의 열은 {actual}개입니다")]
+    #[error("{}", tr_format!(
+        "결과의 열은 {expected}개인데 묶음의 열은 {actual}개입니다",
+        "The result has {expected} columns but the chunk has {actual}"
+    ))]
     WidthMismatch {
         /// 결과의 열 수.
         expected: usize,

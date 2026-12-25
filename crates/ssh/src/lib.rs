@@ -21,7 +21,7 @@ mod tests;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use dadb_core::{SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
+use dadb_core::{SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream, tr};
 use russh::{ChannelOpenFailure, Disconnect};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -232,7 +232,11 @@ async fn open_stream(
         Ok(Ok(stream)) => Ok(Box::new(stream)),
         Ok(Err(err)) => Err(open_failure(err, &core.link, host, port).await),
         Err(_) => Err(SshFailure::Other(
-            "채널을 여는 작업이 중단되었습니다".into(),
+            tr!(
+                "채널을 여는 작업이 중단되었습니다",
+                "Opening the channel was interrupted"
+            )
+            .into(),
         )),
     }
 }
@@ -253,7 +257,15 @@ async fn control_session(core: &TunnelCore) -> Result<Arc<Session>, SshFailure> 
     session
         .ok()
         .and_then(|session| session.clone())
-        .ok_or_else(|| SshFailure::Other("두 번째 SSH 로그인에 실패했습니다".into()))
+        .ok_or_else(|| {
+            SshFailure::Other(
+                tr!(
+                    "두 번째 SSH 로그인에 실패했습니다",
+                    "The second SSH login failed"
+                )
+                .into(),
+            )
+        })
 }
 
 async fn open_failure(err: russh::Error, link: &Link, host: &str, port: u16) -> SshFailure {

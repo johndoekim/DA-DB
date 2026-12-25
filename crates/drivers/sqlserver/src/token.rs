@@ -1,5 +1,7 @@
 //! 응답 토큰 읽기. 행(`ROW`, `NBCROW`)은 [`crate::rows`]가 이어 읽는다.
 
+use dadb_core::tr;
+
 use crate::cursor::{Cursor, ReadError};
 use crate::types::{Column, columns};
 
@@ -113,7 +115,7 @@ pub(crate) fn token(cursor: &mut Cursor<'_>) -> Result<Token, ReadError> {
         FEATURE_ACK => {
             while cursor.u8()? != 0xFF {
                 let len = cursor.u32()?;
-                cursor.take(usize::try_from(len).map_err(|_| INVALID_LENGTH)?)?;
+                cursor.take(usize::try_from(len).map_err(|_| invalid_length())?)?;
             }
             Token::Skipped
         }
@@ -124,13 +126,18 @@ pub(crate) fn token(cursor: &mut Cursor<'_>) -> Result<Token, ReadError> {
         COLUMN_INFO => {
             let len = usize::from(cursor.u16()?);
             let mut body = Cursor::new(cursor.take(len)?);
-            Token::HiddenColumns(hidden_columns(&mut body).map_err(|_| INVALID_LENGTH)?)
+            Token::HiddenColumns(hidden_columns(&mut body).map_err(|_| invalid_length())?)
         }
         ORDER | TABLE_NAME => {
             skip(cursor)?;
             Token::Skipped
         }
-        _ => return Err(ReadError::Invalid("모르는 응답 토큰입니다")),
+        _ => {
+            return Err(ReadError::Invalid(tr!(
+                "모르는 응답 토큰입니다",
+                "Unknown response token"
+            )));
+        }
     })
 }
 
@@ -139,7 +146,9 @@ pub(crate) fn describes_columns(first: u8) -> bool {
     matches!(first, TABLE_NAME | COLUMN_INFO)
 }
 
-const INVALID_LENGTH: ReadError = ReadError::Invalid("길이가 맞지 않습니다");
+fn invalid_length() -> ReadError {
+    ReadError::Invalid(tr!("길이가 맞지 않습니다", "The length is not valid"))
+}
 
 /// 길이(2바이트)와 내용을 지나간다.
 fn skip(cursor: &mut Cursor<'_>) -> Result<(), ReadError> {
@@ -191,7 +200,7 @@ fn message(cursor: &mut Cursor<'_>) -> Result<ServerMessage, ReadError> {
     let len = usize::from(cursor.u16()?);
     let mut body = Cursor::new(cursor.take(len)?);
     // 안의 길이가 토큰의 길이를 넘으면 더 받아도 읽을 수 없다.
-    read_message(&mut body).map_err(|_| INVALID_LENGTH)
+    read_message(&mut body).map_err(|_| invalid_length())
 }
 
 fn read_message(body: &mut Cursor<'_>) -> Result<ServerMessage, ReadError> {
@@ -227,7 +236,7 @@ fn env_change(body: &[u8]) -> Result<EnvChange, ReadError> {
                 let descriptor = cursor.take(len)?;
                 let mut bytes = [0; 8];
                 if descriptor.len() != bytes.len() {
-                    return Err(INVALID_LENGTH);
+                    return Err(invalid_length());
                 }
                 bytes.copy_from_slice(descriptor);
                 EnvChange::TransactionBegan(u64::from_le_bytes(bytes))
@@ -245,7 +254,7 @@ fn env_change(body: &[u8]) -> Result<EnvChange, ReadError> {
             _ => EnvChange::Other,
         })
     };
-    read(&mut cursor).map_err(|_: ReadError| INVALID_LENGTH)
+    read(&mut cursor).map_err(|_: ReadError| invalid_length())
 }
 
 #[cfg(test)]

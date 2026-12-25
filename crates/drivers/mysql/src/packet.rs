@@ -9,6 +9,7 @@
 
 use std::io;
 
+use dadb_core::tr;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 /// 패킷 하나에 담는 내용의 최대 길이.
@@ -108,7 +109,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
                     if start + len > self.limit {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "서버가 보낸 내용이 너무 큽니다(1 GiB 넘음)",
+                            tr!(
+                                "서버가 보낸 내용이 너무 큽니다(1 GiB 넘음)",
+                                "The server sent too much data (over 1 GiB)"
+                            ),
                         ));
                     }
                     self.payload.resize(start + len, 0);
@@ -195,7 +199,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "TLS로 바꾸기 전에 서버가 데이터를 더 보냈습니다",
+                tr!(
+                    "TLS로 바꾸기 전에 서버가 데이터를 더 보냈습니다",
+                    "The server sent extra data before switching to TLS"
+                ),
             ));
         }
         Ok((self.io.into_inner(), self.seq))

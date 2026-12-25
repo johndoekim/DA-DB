@@ -1,6 +1,8 @@
 //! 행 읽기. 열 하나씩 이어 읽고, 긴 값(`max` 타입, `text`, `xml`)은 조각마다 쌓는다. 바이트가 모자라 멈춰도 읽은 열과 조각을
 //! 다시 읽지 않는다.
 
+use dadb_core::tr;
+
 use crate::cursor::{Cursor, ReadError};
 use crate::token::RowKind;
 use crate::types::{Column, Layout, Long, Type};
@@ -211,7 +213,10 @@ fn length(len: u32) -> Result<usize, ReadError> {
     i32::try_from(len)
         .ok()
         .and_then(|len| usize::try_from(len).ok())
-        .ok_or(ReadError::Invalid("값의 길이가 2 GiB를 넘습니다"))
+        .ok_or(ReadError::Invalid(tr!(
+            "값의 길이가 2 GiB를 넘습니다",
+            "The value is longer than 2 GiB"
+        )))
 }
 
 /// 짧은 값의 바이트. NULL이면 `None`이다.

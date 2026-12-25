@@ -1,6 +1,6 @@
 //! 결과 열의 타입(`TYPE_INFO`)과 화면에 보일 이름·종류.
 
-use dadb_core::ColumnKind;
+use dadb_core::{ColumnKind, tr};
 
 use crate::collation::Charset;
 use crate::cursor::{Cursor, ReadError};
@@ -229,7 +229,12 @@ fn type_info(cursor: &mut Cursor<'_>) -> Result<Type, ReadError> {
             cursor.long_text()?;
             Type::Udt { name }
         }
-        _ => return Err(ReadError::Invalid("모르는 열 타입입니다")),
+        _ => {
+            return Err(ReadError::Invalid(tr!(
+                "모르는 열 타입입니다",
+                "Unknown column type"
+            )));
+        }
     })
 }
 
@@ -266,7 +271,10 @@ fn decimal(name: &'static str, cursor: &mut Cursor<'_>) -> Result<Type, ReadErro
 pub(crate) fn scale(cursor: &mut Cursor<'_>) -> Result<u8, ReadError> {
     match cursor.u8()? {
         scale @ 0..=7 => Ok(scale),
-        _ => Err(ReadError::Invalid("시각의 소수 자릿수가 7을 넘습니다")),
+        _ => Err(ReadError::Invalid(tr!(
+            "시각의 소수 자릿수가 7을 넘습니다",
+            "The time has more than 7 fractional digits"
+        ))),
     }
 }
 

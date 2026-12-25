@@ -7,7 +7,7 @@
 //! 빠져나가는 길은 `ROLLBACK`(프로시저 안의 것도)과 다른 서버에 보내는 글이다. 그래서 core의 [`lifts_read_only`]로 보내기
 //! 전에 막는다. 화면도 같은 검사를 하지만, 여기서 놓치면 바로 써지므로 드라이버가 한 번 더 본다.
 
-use dadb_core::{ServerError, SqlDialect, lifts_read_only};
+use dadb_core::{ServerError, SqlDialect, lifts_read_only, tr};
 
 /// 머리글. 사용자의 SQL과 같은 줄에 붙여 서버가 알리는 줄 번호가 어긋나지 않게 한다. `THROW`가 낸 에러는 `CATCH`가 삼킨다.
 ///
@@ -33,7 +33,11 @@ pub(crate) fn guarded(sql: &str) -> Result<String, ServerError> {
     if lifts_read_only(sql, SqlDialect::SqlServer) {
         return Err(ServerError {
             sqlstate: "".into(),
-            message: "읽기 전용을 풀 수 있는 문장이라 서버에 보내지 않았습니다".into(),
+            message: tr!(
+                "읽기 전용을 풀 수 있는 문장이라 서버에 보내지 않았습니다",
+                "This statement could turn off read-only mode, so it was not sent to the server"
+            )
+            .into(),
             detail: None,
             hint: None,
             position: None,
@@ -46,10 +50,20 @@ pub(crate) fn guarded(sql: &str) -> Result<String, ServerError> {
 /// 읽기 전용이라 난 에러에 까닭을 단다. 서버의 글(`The current transaction cannot be committed …`)만으로는 알 수 없다.
 pub(crate) fn explain(mut err: ServerError) -> ServerError {
     err.hint = match err.native_code {
-        Some(ALONE_IN_BATCH) => Some("읽기 전용 연결에서는 실행 계획 설정을 켤 수 없습니다".into()),
-        Some(code) if REFUSED.contains(&code) => {
-            Some("읽기 전용 연결에서는 쓰기와 트랜잭션 문장을 실행할 수 없습니다".into())
-        }
+        Some(ALONE_IN_BATCH) => Some(
+            tr!(
+                "읽기 전용 연결에서는 실행 계획 설정을 켤 수 없습니다",
+                "Execution plan settings cannot be turned on in a read-only connection"
+            )
+            .into(),
+        ),
+        Some(code) if REFUSED.contains(&code) => Some(
+            tr!(
+                "읽기 전용 연결에서는 쓰기와 트랜잭션 문장을 실행할 수 없습니다",
+                "Write and transaction statements cannot be run in a read-only connection"
+            )
+            .into(),
+        ),
         _ => err.hint,
     };
     err

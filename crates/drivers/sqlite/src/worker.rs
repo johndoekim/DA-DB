@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use dadb_core::{
-    ChunkLimit, ColumnInfo, QueryError, ResultChunk, TransactionStatus, TransactionWatch, Value,
+    ChunkLimit, ColumnInfo, QueryError, ResultChunk, TransactionStatus, TransactionWatch, Value, tr,
 };
 use rusqlite::{Connection, Rows, Statement};
 use tokio::sync::oneshot;
@@ -230,7 +230,10 @@ impl Running<'_> {
             return Err(QueryError::Cancelled);
         }
         if self.sql.contains('\0') {
-            return Err(refused_sql("SQL에 NUL 글자가 있어 실행하지 않았습니다"));
+            return Err(refused_sql(tr!(
+                "SQL에 NUL 글자가 있어 실행하지 않았습니다",
+                "The SQL was not run because it contains a NUL character"
+            )));
         }
         let statement = self.conn.prepare(self.sql).map_err(|err| self.error(err))?;
         // 준비하는 동안 온 취소. 실행을 시작할 때 SQLite 엔진이 앞서 온 interrupt를 지운다.
@@ -285,8 +288,15 @@ impl Running<'_> {
     }
 
     fn describe(&self, width: usize) -> Result<Vec<Described>, QueryError> {
-        describe(self.conn, self.sql, width)
-            .ok_or_else(|| QueryError::Unexpected("준비한 문장을 연결에서 찾지 못했습니다".into()))
+        describe(self.conn, self.sql, width).ok_or_else(|| {
+            QueryError::Unexpected(
+                tr!(
+                    "준비한 문장을 연결에서 찾지 못했습니다",
+                    "Could not find the prepared statement on the connection"
+                )
+                .into(),
+            )
+        })
     }
 
     /// 열린 결과가 닫힐 때까지 요청을 받는다. 결과를 끝낸 다음 요청을 돌려준다.

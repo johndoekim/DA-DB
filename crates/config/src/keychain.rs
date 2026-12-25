@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use dadb_core::Password;
+use dadb_core::{Password, tr, tr_format};
 use keyring_core::{CredentialStore, Entry, Error};
 
 use crate::profile::ConnectionId;
@@ -40,9 +40,9 @@ impl SecretKind {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Password => "비밀번호",
-            Self::SshPassword => "SSH 비밀번호",
-            Self::SshPassphrase => "SSH 키 암호",
+            Self::Password => tr!("비밀번호", "password"),
+            Self::SshPassword => tr!("SSH 비밀번호", "SSH password"),
+            Self::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
         }
     }
 
@@ -61,13 +61,23 @@ impl SecretKind {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum KeychainError {
     /// 이 OS의 키체인 저장소를 아직 넣지 않았다.
-    #[error("이 OS에서는 아직 키체인을 쓰지 않습니다")]
+    #[error("{}", tr!(
+        "이 OS에서는 아직 키체인을 쓰지 않습니다",
+        "The keychain is not supported on this OS yet"
+    ))]
     Unsupported,
     /// 키체인에 접근하지 못했다(권한, 정책, OS 오류 등).
-    #[error("키체인에 접근하지 못했습니다: {0}")]
+    #[error("{}", tr_format!(
+        "키체인에 접근하지 못했습니다: {0}",
+        "Could not access the keychain: {0}",
+        .0
+    ))]
     Access(String),
     /// 저장된 값을 비밀번호로 읽을 수 없다. 읽은 바이트는 버린다.
-    #[error("키체인에 저장된 값을 읽을 수 없습니다")]
+    #[error("{}", tr!(
+        "키체인에 저장된 값을 읽을 수 없습니다",
+        "Could not read the value stored in the keychain"
+    ))]
     BadValue,
 }
 
@@ -289,16 +299,26 @@ fn keychain_error(err: Error) -> KeychainError {
             KeychainError::Access(source.to_string())
         }
         Error::BadEncoding(_) | Error::BadDataFormat(_, _) => KeychainError::BadValue,
-        Error::NoEntry => access("항목이 없습니다"),
-        Error::BadStoreFormat(_) => access("키체인 저장소 형식이 맞지 않습니다"),
-        Error::TooLong(name, limit) => {
-            KeychainError::Access(format!("{name}이(가) 너무 깁니다(최대 {limit})"))
-        }
+        Error::NoEntry => access(tr!("항목이 없습니다", "The entry does not exist")),
+        Error::BadStoreFormat(_) => access(tr!(
+            "키체인 저장소 형식이 맞지 않습니다",
+            "The keychain store format is not valid"
+        )),
+        Error::TooLong(name, limit) => KeychainError::Access(tr_format!(
+            "{name}이(가) 너무 깁니다(최대 {limit})",
+            "{name} is too long (maximum {limit})"
+        )),
         Error::Invalid(name, reason) => KeychainError::Access(format!("{name}: {reason}")),
-        Error::Ambiguous(_) => access("이름이 같은 항목이 여럿입니다"),
-        Error::NoDefaultStore => access("키체인 저장소가 없습니다"),
+        Error::Ambiguous(_) => access(tr!(
+            "이름이 같은 항목이 여럿입니다",
+            "More than one entry has this name"
+        )),
+        Error::NoDefaultStore => access(tr!(
+            "키체인 저장소가 없습니다",
+            "There is no keychain store"
+        )),
         Error::NotSupportedByStore(text) => KeychainError::Access(text),
-        _ => access("알 수 없는 키체인 오류"),
+        _ => access(tr!("알 수 없는 키체인 오류", "Unknown keychain error")),
     }
 }
 

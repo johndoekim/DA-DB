@@ -19,6 +19,7 @@ use crate::catalog::{
 use crate::complete::same_name;
 use crate::result::OriginName;
 use crate::sql_check::{SqlDialect, source_relation_name};
+use crate::{tr, tr_format};
 
 mod check;
 mod sql;
@@ -135,22 +136,36 @@ impl EditTarget {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotEditable {
     /// 문장이 테이블 하나만 읽는 `SELECT`(나 `TABLE`)가 아니다.
-    #[error(
+    #[error("{}", tr!(
         "테이블 하나만 읽는 조회 결과만 편집할 수 있습니다(조인, 서브쿼리, UNION, WITH, 여러 \
-         문장은 안 됩니다)"
-    )]
+         문장은 안 됩니다)",
+        "Only the result of a query that reads a single table can be edited (no joins, subqueries, \
+         UNION, WITH or multiple statements)"
+    ))]
     NotOneRelation,
     /// 테이블 열에서 온 결과 열이 없다(식, 집계, 상수만 있다).
-    #[error("결과에 테이블 열이 없습니다")]
+    #[error("{}", tr!("결과에 테이블 열이 없습니다", "The result has no table columns"))]
     NoTableColumns,
     /// 결과 열이 문장에 적은 테이블이 아닌 곳에서 왔다(다른 테이블을 읽는 뷰 등).
-    #[error("결과 열이 문장에 적은 테이블의 열이 아닙니다(다른 테이블을 읽는 뷰 등)")]
+    #[error("{}", tr!(
+        "결과 열이 문장에 적은 테이블의 열이 아닙니다(다른 테이블을 읽는 뷰 등)",
+        "A result column does not belong to the table named in the statement (for example, a view \
+         that reads another table)"
+    ))]
     OtherRelation,
     /// 테이블에 행을 가리킬 키가 없다(뷰도 여기에 든다).
-    #[error("테이블에 기본 키도, 열이 모두 NOT NULL인 고유 제약도 없습니다")]
+    #[error("{}", tr!(
+        "테이블에 기본 키도, 열이 모두 NOT NULL인 고유 제약도 없습니다",
+        "The table has neither a primary key nor a unique constraint whose columns are all NOT \
+         NULL"
+    ))]
     NoKey,
     /// 키 열이 결과에 모두 있지 않다. `key`는 첫 키(기본 키가 있으면 기본 키)의 열이다.
-    #[error("행을 특정할 키 열이 결과에 모두 있어야 합니다: {}", key.join(", "))]
+    #[error("{}", tr_format!(
+        "행을 특정할 키 열이 결과에 모두 있어야 합니다: {}",
+        "The result must include every key column that identifies a row: {}",
+        key.join(", ")
+    ))]
     KeyNotInResult {
         /// 첫 키의 열.
         key: Box<[Box<str>]>,

@@ -12,6 +12,7 @@ use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use dadb_core::{Text, tr, tr_format};
 use serde::{Deserialize, Serialize};
 
 use crate::file::write_synced;
@@ -91,7 +92,11 @@ pub struct LoadedTab {
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
     /// 파일을 읽거나 쓰지 못했다.
-    #[error("파일을 읽거나 쓰지 못했습니다: {0}")]
+    #[error("{}", tr_format!(
+        "파일을 읽거나 쓰지 못했습니다: {0}",
+        "Could not read or write the file: {0}",
+        .0
+    ))]
     Io(#[source] io::Error),
     /// TOML 문법이 틀렸다. 몇째 줄인지 안다면 그 줄이다.
     #[error("{}", syntax_text(*.line))]
@@ -100,35 +105,51 @@ pub enum WorkspaceError {
         line: Option<usize>,
     },
     /// 이 앱보다 새 버전의 앱이 쓴 파일이다.
-    #[error("상위 버전의 앱이 쓴 파일입니다(version {found})")]
+    #[error("{}", tr_format!(
+        "상위 버전의 앱이 쓴 파일입니다(version {found})",
+        "The file was written by a newer version of the app (version {found})"
+    ))]
     NewerVersion {
         /// 파일의 `version`.
         found: i64,
     },
     /// 문법은 맞지만 형식이 다르다(버전 없음, 모르는 칸, 파일에 쓸 수 없는 경로 등).
-    #[error("형식이 맞지 않습니다: {0}")]
+    #[error("{}", tr_format!("형식이 맞지 않습니다: {0}", "The format is not valid: {0}", .0))]
     Format(String),
 }
 
 /// 문법 오류 문구. TOML 라이브러리의 영어 설명은 넣지 않는다(화면에 보인다).
 fn syntax_text(line: Option<usize>) -> String {
     match line {
-        Some(line) => format!("TOML 문법 오류({line}번째 줄)"),
-        None => "TOML 문법 오류".to_owned(),
+        Some(line) => tr_format!(
+            "TOML 문법 오류({line}번째 줄)",
+            "TOML syntax error (line {line})"
+        ),
+        None => tr!("TOML 문법 오류", "TOML syntax error").to_owned(),
     }
 }
 
 /// 구조체로 읽지 못했을 때의 문구. 라이브러리의 영어 설명 대신 쓴다.
-const UNKNOWN_FIELD: &str = "모르는 항목이나 맞지 않는 값이 있습니다";
+const UNKNOWN_FIELD: Text = Text::new(
+    "모르는 항목이나 맞지 않는 값이 있습니다",
+    "There are unknown items or invalid values",
+);
 
 /// 작업 공간을 잡지 못했다.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     /// 다른 앱이 이미 잡고 있다.
-    #[error("다른 DA-DB 창이 SQL 보존을 쓰고 있습니다")]
+    #[error("{}", tr!(
+        "다른 DA-DB 창이 SQL 보존을 쓰고 있습니다",
+        "Another DA-DB window is already saving SQL"
+    ))]
     Held,
     /// 잠금 파일을 만들거나 열지 못했다.
-    #[error("잠금 파일을 열지 못했습니다: {0}")]
+    #[error("{}", tr_format!(
+        "잠금 파일을 열지 못했습니다: {0}",
+        "Could not open the lock file: {0}",
+        .0
+    ))]
     Io(#[source] io::Error),
 }
 
@@ -174,24 +195,37 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
         WorkspaceError::Syntax { line }
     })?;
     let version = match table.get("version") {
-        None => return Err(WorkspaceError::Format("version이 없습니다".into())),
+        None => {
+            return Err(WorkspaceError::Format(
+                tr!("version이 없습니다", "version is missing").into(),
+            ));
+        }
         Some(toml::Value::Integer(found)) if *found > i64::from(WORKSPACE_VERSION) => {
             return Err(WorkspaceError::NewerVersion { found: *found });
         }
         Some(toml::Value::Integer(found)) if *found < 1 => {
-            return Err(WorkspaceError::Format(format!(
-                "version은 1 이상이어야 합니다: {found}"
+            return Err(WorkspaceError::Format(tr_format!(
+                "version은 1 이상이어야 합니다: {found}",
+                "version must be 1 or higher: {found}"
             )));
         }
         Some(toml::Value::Integer(found)) => *found,
-        Some(_) => return Err(WorkspaceError::Format("version은 정수여야 합니다".into())),
+        Some(_) => {
+            return Err(WorkspaceError::Format(
+                tr!("version은 정수여야 합니다", "version must be an integer").into(),
+            ));
+        }
     };
     let file: WorkspaceFileIn = toml::Value::Table(table)
         .try_into()
-        .map_err(|_: toml::de::Error| WorkspaceError::Format(UNKNOWN_FIELD.into()))?;
+        .map_err(|_: toml::de::Error| WorkspaceError::Format(UNKNOWN_FIELD.get().into()))?;
     if version == 1 && (file.active.is_some() || file.tabs.iter().any(|tab| tab.number.is_some())) {
         return Err(WorkspaceError::Format(
-            "version 1 파일에는 active, number 항목이 없습니다".into(),
+            tr!(
+                "version 1 파일에는 active, number 항목이 없습니다",
+                "A version 1 file has no active or number entry"
+            )
+            .into(),
         ));
     }
     if version < 3
@@ -200,13 +234,15 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
             .iter()
             .any(|tab| tab.file_time.is_some() || tab.file_len.is_some())
     {
-        return Err(WorkspaceError::Format(format!(
-            "version {version} 파일에는 file_time, file_len 항목이 없습니다"
+        return Err(WorkspaceError::Format(tr_format!(
+            "version {version} 파일에는 file_time, file_len 항목이 없습니다",
+            "A version {version} file has no file_time or file_len entry"
         )));
     }
     if version < 4 && file.tabs.iter().any(|tab| tab.connection.is_some()) {
-        return Err(WorkspaceError::Format(format!(
-            "version {version} 파일에는 connection 항목이 없습니다"
+        return Err(WorkspaceError::Format(tr_format!(
+            "version {version} 파일에는 connection 항목이 없습니다",
+            "A version {version} file has no connection entry"
         )));
     }
     Ok(SavedWorkspace {

@@ -13,7 +13,7 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use dadb_core::{CancelError, CancelHandle};
+use dadb_core::{CancelError, CancelHandle, tr};
 use tokio::io::WriteHalf;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -149,7 +149,13 @@ impl CancelHandle for SqlServerCancelHandle {
         tokio::time::timeout(CANCEL_TIMEOUT, interrupted)
             .await
             .map_err(|_| {
-                CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았습니다".into())
+                CancelError::Unreachable(
+                    tr!(
+                        "취소 요청이 시간 안에 끝나지 않았습니다",
+                        "The cancel request timed out"
+                    )
+                    .into(),
+                )
             })?
             .map_err(|err: io::Error| CancelError::Unreachable(Box::new(err)))
     }

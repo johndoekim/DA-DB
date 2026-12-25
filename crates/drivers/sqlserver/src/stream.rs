@@ -7,6 +7,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use dadb_core::tr;
 use dadb_driver_net::NetStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::client::TlsStream;
@@ -84,7 +85,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreloginIo<S> {
                 let Some(body) = len.checked_sub(HEADER) else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "TLS 핸드셰이크 패킷의 길이가 맞지 않습니다",
+                        tr!(
+                            "TLS 핸드셰이크 패킷의 길이가 맞지 않습니다",
+                            "The length of a TLS handshake packet is not valid"
+                        ),
                     )));
                 };
                 this.body_left = body;

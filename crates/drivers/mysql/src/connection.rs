@@ -14,7 +14,7 @@ use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
     Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    ServerError, TransactionStatus, TransactionWatch, Transport, Value,
+    ServerError, TransactionStatus, TransactionWatch, Transport, Value, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -261,9 +261,10 @@ impl MySqlConnection {
                     // 파일은 읽지 않고 빈 패킷으로 답한 뒤, 그 답에 대한 서버의 답을 받아서 버린다.
                     self.packets.write(&[]).await.map_err(lost)?;
                     self.discard().await?;
-                    return Err(unexpected(
+                    return Err(unexpected(tr!(
                         "서버가 클라이언트 파일을 요청했습니다(보내지 않았습니다)",
-                    ));
+                        "The server requested a file from this computer (it was not sent)"
+                    )));
                 }
                 Ok(Reply::Columns) => match column_count(payload) {
                     Ok(count) => {
@@ -340,14 +341,22 @@ fn after_result(status: StatusFlags) -> Leftover {
 }
 
 fn broken() -> QueryError {
-    QueryError::ConnectionLost("서버 응답이 프로토콜과 맞지 않아 연결을 더 쓸 수 없습니다".into())
+    QueryError::ConnectionLost(tr!(
+        "서버 응답이 프로토콜과 맞지 않아 연결을 더 쓸 수 없습니다",
+        "The server response does not follow the protocol, so the connection can no longer be used"
+    ).into())
 }
 
 fn column_count(payload: &[u8]) -> Result<usize, QueryError> {
     lenenc_int(payload)
         .and_then(|(count, _)| usize::try_from(count).ok())
         .filter(|count| (1..=MAX_COLUMNS).contains(count))
-        .ok_or_else(|| unexpected("열 수를 읽지 못했습니다"))
+        .ok_or_else(|| {
+            unexpected(tr!(
+                "열 수를 읽지 못했습니다",
+                "Could not read the number of columns"
+            ))
+        })
 }
 
 /// 실행 중 받은 서버 에러. 사용자가 취소를 요청한 뒤의 "멈춤"(1317)은 취소다. 시간 제한(`max_execution_time`)

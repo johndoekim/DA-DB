@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use dadb_core::{BoxError, ConnectError, NetworkTarget, Route, SshFailure, Tunnel, TunnelStream};
+use dadb_core::{
+    BoxError, ConnectError, NetworkTarget, Route, SshFailure, Tunnel, TunnelStream, tr,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -74,7 +76,11 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
             Ok((NetStream::Tunnel(stream), CancelRoute(cancel)))
         }
         Route::Unopened => Err(ConnectError::Ssh(SshFailure::Other(
-            "SSH 터널을 열지 않은 연결 설정입니다".into(),
+            tr!(
+                "SSH 터널을 열지 않은 연결 설정입니다",
+                "The SSH tunnel for this connection was not opened"
+            )
+            .into(),
         ))),
     }
 }

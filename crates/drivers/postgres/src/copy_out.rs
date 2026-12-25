@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnKind, CommandOutcome, CopyLayout, Execution, QueryError,
-    ResultChunk, ResultStream, Value, copy_layout, copy_source_query, decode_copy_line,
+    ResultChunk, ResultStream, Value, copy_layout, copy_source_query, decode_copy_line, tr_format,
 };
 use futures_util::StreamExt as _;
 use tokio_postgres::CopyOutStream;
@@ -184,8 +184,10 @@ impl PgCopyStream<'_> {
             decode_copy_line(&line, &self.layout, &mut values);
             let fields = values.len() - before;
             if fields != width {
-                return Err(unexpected(format!(
-                    "COPY 줄의 항목 수({fields})가 열 수({width})와 다릅니다"
+                return Err(unexpected(tr_format!(
+                    "COPY 줄의 항목 수({fields})가 열 수({width})와 다릅니다",
+                    "The number of COPY fields ({fields}) does not match the number of columns \
+                     ({width})"
                 )));
             }
             rows += 1;

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use dadb_core::OriginName;
+use dadb_core::{OriginName, tr};
 use mysql_common::constants::{ColumnFlags, ColumnType};
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::Column;
@@ -69,7 +69,12 @@ pub(crate) fn split_row<'p>(
     width: usize,
     mut cell: impl FnMut(Option<&'p [u8]>),
 ) -> io::Result<()> {
-    let bad_row = || io::Error::new(io::ErrorKind::InvalidData, "행의 길이가 맞지 않습니다");
+    let bad_row = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("행의 길이가 맞지 않습니다", "The row length is not valid"),
+        )
+    };
     let mut at = 0;
     for _ in 0..width {
         if payload.get(at) == Some(&0xFB) {

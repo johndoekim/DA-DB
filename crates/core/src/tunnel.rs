@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::connection::Password;
 use crate::error::BoxError;
+use crate::{tr, tr_format};
 
 /// SSH 서버의 주소와 계정.
 #[derive(Debug, Clone)]
@@ -56,13 +57,20 @@ pub struct HostKey {
 #[derive(Debug, thiserror::Error)]
 pub enum SshFailure {
     /// SSH 서버에 닿지 못했다(주소, 포트, 시간 초과).
-    #[error("SSH 서버에 연결하지 못했습니다: {0}")]
+    #[error("{}", tr_format!(
+        "SSH 서버에 연결하지 못했습니다: {0}",
+        "Could not connect to the SSH server: {0}",
+        .0
+    ))]
     Unreachable(#[source] BoxError),
     /// 처음 보는 호스트 키다. 사용자가 믿겠다고 하면 저장하고 다시 연결한다.
-    #[error("처음 보는 SSH 서버입니다")]
+    #[error("{}", tr!("처음 보는 SSH 서버입니다", "This SSH server is not known yet"))]
     UnknownHostKey(Box<HostKey>),
     /// 저장된 호스트 키와 다르다. 중간자일 수 있어 연결하지 않는다.
-    #[error("SSH 서버의 호스트 키가 바뀌었습니다")]
+    #[error("{}", tr!(
+        "SSH 서버의 호스트 키가 바뀌었습니다",
+        "The host key of the SSH server has changed"
+    ))]
     HostKeyChanged {
         /// 서버가 내민 키.
         key: Box<HostKey>,
@@ -72,19 +80,28 @@ pub enum SshFailure {
         line: usize,
     },
     /// 서버가 내민 키가 `known_hosts`에서 철회(`@revoked`)된 키다. 묻지 않고 연결하지 않는다.
-    #[error("SSH 서버의 호스트 키가 철회되었습니다")]
+    #[error("{}", tr!(
+        "SSH 서버의 호스트 키가 철회되었습니다",
+        "The host key of the SSH server has been revoked"
+    ))]
     RevokedHostKey(Box<HostKey>),
     /// 서버가 인증을 거절했다.
-    #[error("SSH 서버가 인증을 거절했습니다")]
+    #[error("{}", tr!(
+        "SSH 서버가 인증을 거절했습니다",
+        "The SSH server rejected the authentication"
+    ))]
     AuthRejected {
         /// 서버가 받는 방식 이름(`publickey`, `password` 등). 알 수 없으면 비어 있다.
         accepted: Vec<String>,
     },
     /// 서버가 이 앱이 지원하지 않는 추가 인증(OTP 등)을 요구했다.
-    #[error("SSH 서버가 추가 인증을 요구했습니다")]
+    #[error("{}", tr!(
+        "SSH 서버가 추가 인증을 요구했습니다",
+        "The SSH server asked for additional authentication"
+    ))]
     MoreStepsRequired,
     /// 개인 키 파일을 쓸 수 없다.
-    #[error("SSH 키 파일을 쓸 수 없습니다")]
+    #[error("{}", tr!("SSH 키 파일을 쓸 수 없습니다", "The SSH key file cannot be used"))]
     KeyFile {
         /// 키 파일 경로.
         path: PathBuf,
@@ -92,10 +109,16 @@ pub enum SshFailure {
         problem: KeyFileProblem,
     },
     /// 서버가 포트 포워딩을 막았다.
-    #[error("SSH 서버가 포트 포워딩을 막았습니다")]
+    #[error("{}", tr!(
+        "SSH 서버가 포트 포워딩을 막았습니다",
+        "The SSH server does not allow port forwarding"
+    ))]
     ForwardingRefused,
     /// SSH 서버에서 DB 서버에 닿지 못했다.
-    #[error("SSH 서버에서 {host}:{port}에 연결하지 못했습니다")]
+    #[error("{}", tr_format!(
+        "SSH 서버에서 {host}:{port}에 연결하지 못했습니다",
+        "The SSH server could not connect to {host}:{port}"
+    ))]
     TargetUnreachable {
         /// DB 호스트(SSH 서버에서 본 주소).
         host: String,
@@ -106,7 +129,7 @@ pub enum SshFailure {
     #[error("{0}")]
     Lost(String),
     /// 그 밖의 실패(함께 쓰는 알고리즘이 없음 등).
-    #[error("SSH 연결에 실패했습니다: {0}")]
+    #[error("{}", tr_format!("SSH 연결에 실패했습니다: {0}", "The SSH connection failed: {0}", .0))]
     Other(#[source] BoxError),
 }
 

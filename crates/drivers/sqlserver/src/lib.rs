@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CommitMode, ConnectError, Connection, ConnectionConfig, ConnectionPurpose, Driver,
-    NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Value,
+    NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Text, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -42,8 +42,10 @@ use crate::handshake::establish;
 /// 연결 시간 제한. 다른 드라이버와 같다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const NAMED_INSTANCE: &str =
-    "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 인스턴스 포트를 입력하세요";
+const NAMED_INSTANCE: Text = Text::new(
+    "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 인스턴스 포트를 입력하세요",
+    "Named instances (host\\name) are not supported. Enter the host and the port of the instance",
+);
 
 /// SQL Server 드라이버.
 pub struct SqlServerDriver;
@@ -85,7 +87,7 @@ impl Driver for SqlServerDriver {
         };
         // SSMS처럼 적은 이름이다. 그대로 두면 "호스트를 찾지 못한다"만 보여 까닭을 알 수 없다.
         if target.host.contains('\\') {
-            return Err(unreachable(NAMED_INSTANCE));
+            return Err(unreachable(NAMED_INSTANCE.get()));
         }
         let connected = async {
             let established = establish(target, config.purpose.application_name()).await?;
@@ -107,7 +109,10 @@ impl Driver for SqlServerDriver {
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, connected)
             .await
             .map_err(|_| {
-                unreachable(io::Error::new(io::ErrorKind::TimedOut, "연결 시간 초과"))
+                unreachable(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    tr!("연결 시간 초과", "The connection timed out"),
+                ))
             })??;
         Ok(Box::new(conn))
     }

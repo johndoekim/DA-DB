@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use dadb_core::tr;
 use serde::{Deserialize, Serialize};
 
 use crate::path::{clean_path, is_usable_path};
@@ -64,8 +65,8 @@ impl SshAuthKind {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Password => "비밀번호",
-            Self::Key => "개인 키 파일",
+            Self::Password => tr!("비밀번호", "Password"),
+            Self::Key => tr!("개인 키 파일", "Private key file"),
         }
     }
 }

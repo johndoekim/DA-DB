@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use dadb_core::{Date, TlsFailure, TlsMode};
+use dadb_core::{Date, TlsFailure, TlsMode, tr, tr_format};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WebPkiServerVerifier, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -136,13 +136,16 @@ pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| failure(pem_error_text(&err)))?;
     if certs.is_empty() {
-        return Err(failure("PEM 인증서가 없습니다".to_owned()));
+        return Err(failure(
+            tr!("PEM 인증서가 없습니다", "There is no PEM certificate").to_owned(),
+        ));
     }
     let mut roots = RootCertStore::empty();
     let (_, skipped) = roots.add_parsable_certificates(certs);
     if roots.is_empty() {
-        return Err(failure(format!(
-            "읽을 수 있는 인증서가 없습니다(읽지 못한 인증서 {skipped}개)"
+        return Err(failure(tr_format!(
+            "읽을 수 있는 인증서가 없습니다(읽지 못한 인증서 {skipped}개)",
+            "There is no readable certificate (could not read {skipped})"
         )));
     }
     Ok(roots)
@@ -150,7 +153,9 @@ pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
 
 fn pem_error_text(err: &pem::Error) -> String {
     match err {
-        pem::Error::Io(io) if io.kind() == io::ErrorKind::NotFound => "파일이 없습니다".to_owned(),
+        pem::Error::Io(io) if io.kind() == io::ErrorKind::NotFound => {
+            tr!("파일이 없습니다", "The file does not exist").to_owned()
+        }
         other => other.to_string(),
     }
 }

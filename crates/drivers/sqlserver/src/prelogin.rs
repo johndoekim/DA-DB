@@ -1,6 +1,6 @@
 //! PRELOGIN: 로그인 전에 버전과 암호화를 맞춘다.
 
-use dadb_core::{TlsFailure, TlsMode};
+use dadb_core::{TlsFailure, TlsMode, tr};
 
 use crate::cursor::{Cursor, ReadError};
 
@@ -69,16 +69,20 @@ pub(crate) fn server_encryption(response: &[u8]) -> Result<u8, ReadError> {
     loop {
         let option = cursor.u8()?;
         if option == END {
-            return Err(ReadError::Invalid("PRELOGIN 응답에 암호화 값이 없습니다"));
+            return Err(ReadError::Invalid(tr!(
+                "PRELOGIN 응답에 암호화 값이 없습니다",
+                "The PRELOGIN response has no encryption value"
+            )));
         }
         let offset = usize::from(cursor.array().map(u16::from_be_bytes)?);
         let len = usize::from(cursor.array().map(u16::from_be_bytes)?);
         if option == ENCRYPTION {
             return match response.get(offset) {
                 Some(&value) if len == 1 => Ok(value),
-                _ => Err(ReadError::Invalid(
+                _ => Err(ReadError::Invalid(tr!(
                     "PRELOGIN 응답의 암호화 값이 맞지 않습니다",
-                )),
+                    "The encryption value in the PRELOGIN response is not valid"
+                ))),
             };
         }
     }

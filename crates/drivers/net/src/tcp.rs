@@ -6,6 +6,7 @@
 use std::io;
 use std::net::SocketAddr;
 
+use dadb_core::tr;
 use tokio::net::{TcpSocket, TcpStream};
 
 /// 호스트의 주소를 조회해 차례로 연결한다. 앞 주소에 TCP 연결이 실패할 때만 다음 주소로 간다. tokio-postgres는
@@ -24,7 +25,13 @@ pub(crate) async fn connect_tcp(host: &str, port: u16) -> io::Result<(TcpStream,
         }
     }
     Err(last.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "호스트의 주소를 찾지 못했습니다")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "호스트의 주소를 찾지 못했습니다",
+                "Could not find an address for the host"
+            ),
+        )
     }))
 }
 

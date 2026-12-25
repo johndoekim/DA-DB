@@ -6,6 +6,7 @@ use crate::connection::TlsMode;
 use crate::sql_check::ClientCopy;
 use crate::tunnel::SshFailure;
 use crate::value::Date;
+use crate::{tr, tr_format};
 
 /// 드라이버 크레이트의 원인 에러를 담는 상자. core는 드라이버의 에러 타입을 모른다.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -33,9 +34,12 @@ pub struct ServerError {
 fn codes_text(sqlstate: &str, code: Option<i32>) -> String {
     match (sqlstate, code) {
         ("", None) => String::new(),
-        ("", Some(code)) => format!(" (오류 {code})"),
+        ("", Some(code)) => tr_format!(" (오류 {code})", " (error {code})"),
         (sqlstate, None) => format!(" (SQLSTATE {sqlstate})"),
-        (sqlstate, Some(code)) => format!(" (SQLSTATE {sqlstate}, 오류 {code})"),
+        (sqlstate, Some(code)) => tr_format!(
+            " (SQLSTATE {sqlstate}, 오류 {code})",
+            " (SQLSTATE {sqlstate}, error {code})"
+        ),
     }
 }
 
@@ -43,28 +47,38 @@ fn codes_text(sqlstate: &str, code: Option<i32>) -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
     /// 서버에 닿지 못했다(주소, 포트, 시간 초과).
-    #[error("서버에 연결하지 못했습니다")]
+    #[error("{}", tr!("서버에 연결하지 못했습니다", "Could not connect to the server"))]
     Unreachable(#[source] BoxError),
     /// 서버가 연결을 거절했다(인증 실패, DB 없음, 연결 수 초과 등).
-    #[error("서버가 연결을 거절했습니다: {0}")]
+    #[error("{}", tr_format!(
+        "서버가 연결을 거절했습니다: {0}",
+        "The server refused the connection: {0}",
+        .0
+    ))]
     Rejected(ServerError),
     /// TLS 연결이나 서버 인증서 검증에 실패했다.
-    #[error("TLS 연결에 실패했습니다")]
+    #[error("{}", tr!("TLS 연결에 실패했습니다", "The TLS connection failed"))]
     Tls(TlsFailure),
     /// 클라이언트 쪽에서 인증을 마치지 못했다(서버가 요구한 방식을 지원하지 않는 경우 등). 서버가
     /// 비밀번호를 거절한 것은 [`ConnectError::Rejected`]다.
-    #[error("인증하지 못했습니다")]
+    #[error("{}", tr!("인증하지 못했습니다", "Could not authenticate"))]
     Auth(AuthFailure),
     /// 읽기 전용 연결을 요청했는데 DB에 읽기 전용을 걸지 못했거나 걸렸는지 확인하지 못했다. 쓰기가 되는
     /// 연결을 돌려주지 않으려고 실패로 본다(연결 풀러가 시작 매개변수를 버리는 경우 등).
-    #[error("읽기 전용을 걸지 못했습니다")]
+    #[error("{}", tr!("읽기 전용을 걸지 못했습니다", "Could not make the connection read-only"))]
     ReadOnlyNotApplied,
     /// SSH 터널을 열지 못했거나 터널로 DB에 닿지 못했다.
-    #[error("SSH 터널로 연결하지 못했습니다")]
+    #[error("{}", tr!(
+        "SSH 터널로 연결하지 못했습니다",
+        "Could not connect through the SSH tunnel"
+    ))]
     Ssh(#[source] SshFailure),
     /// 드라이버가 받지 않는 모양의 연결 대상이다(네트워크 드라이버에 파일 경로 등). 화면은 연결하기 전에
     /// 프로필과 드라이버의 모양을 맞춰 보므로 손으로 고친 연결 목록에서만 닿는다.
-    #[error("이 드라이버로 열 수 없는 연결 대상입니다")]
+    #[error("{}", tr!(
+        "이 드라이버로 열 수 없는 연결 대상입니다",
+        "This driver cannot open this kind of connection"
+    ))]
     UnsupportedTarget,
 }
 
@@ -128,22 +142,28 @@ pub enum TlsFailure {
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
     /// 사용자가 요청한 취소로 멈췄다. 시간 초과로 멈춘 것은 [`QueryError::Server`]다.
-    #[error("쿼리가 취소되었습니다")]
+    #[error("{}", tr!("쿼리가 취소되었습니다", "The query was canceled"))]
     Cancelled,
     /// 서버가 에러를 돌려줬다. 문법 오류도 여기에 온다.
     #[error(transparent)]
     Server(ServerError),
     /// 연결이 끊겼다. 다시 연결해야 한다.
-    #[error("연결이 끊겼습니다")]
+    #[error("{}", tr!("연결이 끊겼습니다", "The connection was lost"))]
     ConnectionLost(#[source] BoxError),
     /// 매개변수(`$1` 등)가 든 SQL이다. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다.
-    #[error("매개변수가 든 SQL은 실행할 수 없습니다")]
+    #[error("{}", tr!(
+        "매개변수가 든 SQL은 실행할 수 없습니다",
+        "SQL with parameters cannot be run"
+    ))]
     ParametersUnsupported {
         /// SQL에 든 매개변수 수.
         count: usize,
     },
     /// 결과를 받는 도중 어느 열의 값을 해석하지 못했다. 그 뒤의 행은 받지 않는다.
-    #[error("열 \"{column}\"의 값을 해석하지 못했습니다")]
+    #[error("{}", tr_format!(
+        "열 \"{column}\"의 값을 해석하지 못했습니다",
+        "Could not decode a value in column \"{column}\""
+    ))]
     Decode {
         /// 값을 해석하지 못한 열의 이름.
         column: Box<str>,
@@ -152,10 +172,16 @@ pub enum QueryError {
         source: BoxError,
     },
     /// 클라이언트와 데이터를 주고받는 `COPY`(`FROM STDIN`, `TO STDOUT`)라 보내지 않았다. 연결은 그대로다.
-    #[error("COPY의 STDIN·STDOUT은 실행할 수 없습니다")]
+    #[error("{}", tr!(
+        "COPY의 STDIN·STDOUT은 실행할 수 없습니다",
+        "COPY with STDIN or STDOUT cannot be run"
+    ))]
     ClientCopy(ClientCopy),
     /// 드라이버가 처리하지 못한 응답을 받았다.
-    #[error("드라이버가 예상하지 못한 응답입니다")]
+    #[error("{}", tr!(
+        "드라이버가 예상하지 못한 응답입니다",
+        "The driver received an unexpected response"
+    ))]
     Unexpected(#[source] BoxError),
 }
 
@@ -175,7 +201,10 @@ impl QueryError {
 /// 서버가 연결을 끊으며 보낸 메시지를 담은 끊김 원인(PostgreSQL의 FATAL 등). 드라이버가
 /// [`QueryError::ConnectionLost`]에 담고, 화면은 [`QueryError::lost_reason`]으로 꺼낸다(#75).
 #[derive(Debug, thiserror::Error)]
-#[error("서버가 연결을 끊었습니다: {message}")]
+#[error("{}", tr_format!(
+    "서버가 연결을 끊었습니다: {message}",
+    "The server closed the connection: {message}"
+))]
 pub struct ServerClosed {
     /// 서버 메시지(`terminating connection due to administrator command` 등).
     pub message: String,
@@ -188,13 +217,16 @@ pub struct ServerClosed {
 #[derive(Debug, thiserror::Error)]
 pub enum CreateFileError {
     /// 파일 DB 드라이버가 아니라 파일을 만들지 않는다.
-    #[error("이 드라이버는 DB 파일을 만들지 않습니다")]
+    #[error("{}", tr!(
+        "이 드라이버는 DB 파일을 만들지 않습니다",
+        "This driver does not create database files"
+    ))]
     Unsupported,
     /// 그 경로에 이미 파일이 있다. 그 파일은 건드리지 않았다.
-    #[error("이미 있는 파일입니다")]
+    #[error("{}", tr!("이미 있는 파일입니다", "The file already exists"))]
     Exists,
     /// 파일을 만들거나 DB 머리를 쓰지 못했다(폴더가 없음, 권한 등).
-    #[error("파일을 만들지 못했습니다")]
+    #[error("{}", tr!("파일을 만들지 못했습니다", "Could not create the file"))]
     Io(#[source] BoxError),
 }
 
@@ -202,13 +234,14 @@ pub enum CreateFileError {
 #[derive(Debug, thiserror::Error)]
 pub enum CancelError {
     /// 서버에 닿지 못했다.
-    #[error("취소 요청을 보내지 못했습니다")]
+    #[error("{}", tr!("취소 요청을 보내지 못했습니다", "Could not send the cancel request"))]
     Unreachable(#[source] BoxError),
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ConnectError, QueryError, ServerClosed, ServerError};
+    use crate::{Language, with_language};
 
     fn server_error(sqlstate: &str, message: &str) -> ServerError {
         ServerError {
@@ -219,6 +252,35 @@ mod tests {
             position: None,
             native_code: None,
         }
+    }
+
+    /// 끼워 넣은 값과 원인까지 앱의 언어로 나온다.
+    #[test]
+    fn errors_follow_language() {
+        let texts = || {
+            let refused = ServerError {
+                native_code: Some(1045),
+                ..server_error("28000", "Access denied")
+            };
+            let decode = QueryError::Decode {
+                column: "a".into(),
+                source: "x".into(),
+            };
+            [
+                ConnectError::Rejected(refused).to_string(),
+                decode.to_string(),
+                QueryError::Cancelled.to_string(),
+            ]
+        };
+        assert_eq!(
+            with_language(Language::English, texts),
+            [
+                "The server refused the connection: Access denied (SQLSTATE 28000, error 1045)",
+                "Could not decode a value in column \"a\"",
+                "The query was canceled",
+            ]
+        );
+        assert_eq!(texts()[2], "쿼리가 취소되었습니다");
     }
 
     #[test]

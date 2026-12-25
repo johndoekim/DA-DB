@@ -3,7 +3,8 @@
 use std::io;
 
 use dadb_core::{
-    BoxError, ConnectError, QueryError, ServerClosed, ServerError, TlsFailure, TlsMode,
+    BoxError, ConnectError, QueryError, ServerClosed, ServerError, Text, TlsFailure, TlsMode,
+    tr_format,
 };
 use dadb_driver_net::{certificate_failure, other_failure};
 
@@ -14,8 +15,14 @@ const FATAL_CLASS: u8 = 20;
 /// 문법 에러의 심각도.
 const SYNTAX_CLASS: u8 = 15;
 
-const UNEXPLAINED: &str = "서버가 이유를 알리지 않고 문장을 실패로 끝냈습니다";
-const WENT_ON: &str = "오류 뒤의 문장도 실행됐습니다(XACT_ABORT가 꺼져 있습니다)";
+const UNEXPLAINED: Text = Text::new(
+    "서버가 이유를 알리지 않고 문장을 실패로 끝냈습니다",
+    "The server failed the statement without giving a reason",
+);
+const WENT_ON: Text = Text::new(
+    "오류 뒤의 문장도 실행됐습니다(XACT_ABORT가 꺼져 있습니다)",
+    "Statements after the error were also run (XACT_ABORT is off)",
+);
 
 /// 응답 하나에서 모은 서버 메시지들.
 #[derive(Debug, Default)]
@@ -48,7 +55,12 @@ impl Messages {
         match kind {
             Kind::Info => self.last_info = Some(message),
             Kind::Error if self.first.is_none() => self.first = Some(message),
-            Kind::Error => self.push(&format!("{} (오류 {})", message.text, message.number)),
+            Kind::Error => self.push(&tr_format!(
+                "{} (오류 {})",
+                "{} (error {})",
+                message.text,
+                message.number
+            )),
         }
     }
 
@@ -70,7 +82,7 @@ impl Messages {
             self.first = Some(self.last_info.take().unwrap_or_else(|| ServerMessage {
                 number: 0,
                 class: 0,
-                text: UNEXPLAINED.into(),
+                text: UNEXPLAINED.get().into(),
                 procedure: "".into(),
                 line: 0,
             }));
@@ -92,7 +104,7 @@ impl Messages {
             ..
         } = std::mem::take(self);
         if went_on {
-            push_line(&mut rest, WENT_ON);
+            push_line(&mut rest, WENT_ON.get());
         }
         Some(server_error(first?, rest, sql))
     }
@@ -146,7 +158,12 @@ fn server_error(message: ServerMessage, rest: String, sql: &str) -> ServerError 
     if !in_batch && message.line > 0 {
         push_line(
             &mut detail,
-            &format!("프로시저 {}의 {}줄", message.procedure, message.line),
+            &tr_format!(
+                "프로시저 {}의 {}줄",
+                "Procedure {}, line {}",
+                message.procedure,
+                message.line
+            ),
         );
     }
     ServerError {

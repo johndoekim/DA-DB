@@ -1,6 +1,6 @@
 //! 값의 바이트를 core의 [`Value`]로 바꾼다.
 
-use dadb_core::{Date, Time, Timestamp, TimestampTz, Value};
+use dadb_core::{Date, Time, Timestamp, TimestampTz, Value, tr};
 
 use crate::cursor::{Cursor, ReadError, utf16};
 use crate::types::{Encoding, Long, Type, bytes as byte_text, fixed_type, scale, wide};
@@ -16,8 +16,19 @@ const TICKS_PER_MINUTE: i64 = 60_000 * TICKS_PER_MILLI;
 /// 값을 읽지 못한 까닭.
 pub(crate) type DecodeError = &'static str;
 
-const WRONG_SIZE: DecodeError = "값의 길이가 타입과 맞지 않습니다";
-const OUT_OF_RANGE: DecodeError = "날짜나 시각이 범위를 넘습니다";
+fn wrong_size() -> DecodeError {
+    tr!(
+        "값의 길이가 타입과 맞지 않습니다",
+        "The length of the value does not match its type"
+    )
+}
+
+fn out_of_range() -> DecodeError {
+    tr!(
+        "날짜나 시각이 범위를 넘습니다",
+        "The date or time is out of range"
+    )
+}
 
 /// NULL이 아닌 값 하나.
 pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
@@ -25,7 +36,7 @@ pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
         Type::Null => Value::Null,
         Type::Bit(_) => match bytes {
             [bit] => Value::Bool(*bit != 0),
-            _ => return Err(WRONG_SIZE),
+            _ => return Err(wrong_size()),
         },
         Type::Int { .. } => Value::Int(match bytes {
             // `tinyint`만 부호가 없다.
@@ -50,10 +61,10 @@ pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
             decimal_text(units < 0, u128::from(units.unsigned_abs()), 4)
         }
         Type::Decimal { scale, .. } => {
-            let (&sign, magnitude) = bytes.split_first().ok_or(WRONG_SIZE)?;
+            let (&sign, magnitude) = bytes.split_first().ok_or_else(wrong_size)?;
             let mut wide = [0; 16];
             wide.get_mut(..magnitude.len())
-                .ok_or(WRONG_SIZE)?
+                .ok_or_else(wrong_size)?
                 .copy_from_slice(magnitude);
             decimal_text(sign == 0, u128::from_le_bytes(wide), *scale)
         }
@@ -68,8 +79,8 @@ pub(crate) fn value(ty: &Type, bytes: &[u8]) -> Result<Value, DecodeError> {
             let (rest, offset) = split_tail::<2>(bytes)?;
             let (clock, day) = split_tail::<3>(rest)?;
             // 날짜와 시각은 UTC이고 오프셋이 따로 온다.
-            let at =
-                TimestampTz::from_utc(date(&day)?, time(clock, *scale)?).ok_or(OUT_OF_RANGE)?;
+            let at = TimestampTz::from_utc(date(&day)?, time(clock, *scale)?)
+                .ok_or_else(out_of_range)?;
             Value::TimestampTz(at.with_offset_minutes(i16::from_le_bytes(offset)))
         }
         Type::Guid => {
@@ -127,12 +138,18 @@ fn variant(bytes: &[u8]) -> Result<Value, DecodeError> {
             },
             0xA7 | 0xAF => text("varchar", &mut info, byte_text)?,
             0xE7 | 0xEF => text("nvarchar", &mut info, wide)?,
-            other => fixed_type(other).ok_or(ReadError::Invalid("모르는 타입입니다"))?,
+            other => fixed_type(other)
+                .ok_or(ReadError::Invalid(tr!("모르는 타입입니다", "Unknown type")))?,
         };
         let left = cursor.left();
         Ok((ty, cursor.take(left)?))
     };
-    let (ty, body) = read().map_err(|_| "sql_variant의 타입을 읽지 못했습니다")?;
+    let (ty, body) = read().map_err(|_| {
+        tr!(
+            "sql_variant의 타입을 읽지 못했습니다",
+            "Could not read the type of a sql_variant value"
+        )
+    })?;
     value(&ty, body)
 }
 
@@ -153,7 +170,7 @@ fn decimal_text(negative: bool, magnitude: u128, scale: u8) -> Value {
 
 /// 길이가 맞아야 하는 바이트열.
 fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DecodeError> {
-    bytes.try_into().map_err(|_| WRONG_SIZE)
+    bytes.try_into().map_err(|_| wrong_size())
 }
 
 /// 뒤의 `N`바이트를 떼어 낸다.
@@ -161,12 +178,12 @@ fn split_tail<const N: usize>(bytes: &[u8]) -> Result<(&[u8], [u8; N]), DecodeEr
     bytes
         .split_last_chunk::<N>()
         .map(|(rest, tail)| (rest, *tail))
-        .ok_or(WRONG_SIZE)
+        .ok_or_else(wrong_size)
 }
 
 fn date(bytes: &[u8]) -> Result<Date, DecodeError> {
     let &[a, b, c] = bytes else {
-        return Err(WRONG_SIZE);
+        return Err(wrong_size());
     };
     let days = i32::from_le_bytes([a, b, c, 0]);
     Ok(Date::from_days(days + YEAR_ONE))
@@ -176,7 +193,7 @@ fn date(bytes: &[u8]) -> Result<Date, DecodeError> {
 fn time(bytes: &[u8], scale: u8) -> Result<Time, DecodeError> {
     let mut wide = [0; 8];
     if !(3..=5).contains(&bytes.len()) {
-        return Err(WRONG_SIZE);
+        return Err(wrong_size());
     }
     wide[..bytes.len()].copy_from_slice(bytes);
     let units = i64::from_le_bytes(wide);
@@ -184,11 +201,11 @@ fn time(bytes: &[u8], scale: u8) -> Result<Time, DecodeError> {
     units
         .checked_mul(per_unit)
         .and_then(Time::from_ticks)
-        .ok_or(OUT_OF_RANGE)
+        .ok_or_else(out_of_range)
 }
 
 fn timestamp(date: Date, time: Time) -> Result<Timestamp, DecodeError> {
-    Timestamp::new(date, time).ok_or(OUT_OF_RANGE)
+    Timestamp::new(date, time).ok_or_else(out_of_range)
 }
 
 /// `datetime`(일 수와 1/300초)과 `smalldatetime`(일 수와 분).
@@ -210,7 +227,7 @@ fn old_datetime(bytes: &[u8]) -> Result<Timestamp, DecodeError> {
     };
     let date = days.checked_add(YEAR_1900).map(Date::from_days);
     timestamp(
-        date.ok_or(OUT_OF_RANGE)?,
-        Time::from_ticks(ticks).ok_or(OUT_OF_RANGE)?,
+        date.ok_or_else(out_of_range)?,
+        Time::from_ticks(ticks).ok_or_else(out_of_range)?,
     )
 }

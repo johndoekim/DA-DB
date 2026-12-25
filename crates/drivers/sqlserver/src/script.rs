@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use dadb_core::{SqlDialect, qualified_name, quote_identifier};
+use dadb_core::{SqlDialect, qualified_name, quote_identifier, tr_format};
 
 use crate::catalog::text_literal;
 
@@ -440,7 +440,10 @@ pub(crate) fn left_out_note(left_out: &[String]) -> String {
     }
     // 이름에 줄바꿈이 있으면 주석이 거기서 끝난다.
     let list = left_out.join(", ").replace(['\r', '\n'], " ");
-    format!("-- 이 DDL에 없는 것: {list}\n")
+    tr_format!(
+        "-- 이 DDL에 없는 것: {list}\n",
+        "-- Not included in this DDL: {list}\n"
+    )
 }
 
 /// 주석(`MS_Description`)을 다는 문장. `path`는 종류와 이름의 쌍이다(`SCHEMA`, `TABLE`, `COLUMN`).

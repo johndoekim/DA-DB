@@ -4,6 +4,7 @@
 //! [`Text::new`]). 한쪽을 빠뜨리면 컴파일되지 않는다. 이 셋 밖에 남은 한국어는 `tests/translations.rs`가 찾는다.
 //! 문구 쓰는 법은 `mydocs/manual/ui_copy.md`에 있다.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 화면 글의 언어.
@@ -104,10 +105,21 @@ impl Text {
     }
 }
 
+/// 다른 글에 끼울 때(`{LOST}: {reason}`) 지금 언어의 글로 쓴다.
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.get())
+    }
+}
+
 /// 영어의 단수와 복수. 1이면 `one`, 아니면 `many`다.
 #[must_use]
-pub fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 { one } else { many }
+pub fn plural<N: Copy + PartialEq + From<u8>>(
+    count: N,
+    one: &'static str,
+    many: &'static str,
+) -> &'static str {
+    if count == N::from(1) { one } else { many }
 }
 
 /// 지금 언어의 글(`&'static str`): `tr!("먼저 연결하세요", "Connect first")`.
@@ -164,24 +176,25 @@ mod tests {
                 crate::tr!("열기", "Open").to_owned(),
                 crate::tr_format!("{line}행 {}열", "Line {line}, column {}", column),
                 LABEL.get().to_owned(),
+                format!("[{LABEL}]"),
             ]
         };
 
         assert_eq!(
             texts(),
-            ["열기", "3행 7열", "저장"],
+            ["열기", "3행 7열", "저장", "[저장]"],
             "정하지 않으면 한국어다"
         );
         assert_eq!(
             with_language(Language::English, texts),
-            ["Open", "Line 3, column 7", "Save"]
+            ["Open", "Line 3, column 7", "Save", "[Save]"]
         );
         assert_eq!(language(), Language::Korean, "끝나면 되돌린다");
     }
 
     #[test]
     fn plural_is_singular_only_for_one() {
-        let word = |count| plural(count, "row", "rows");
+        let word = |count: u64| plural(count, "row", "rows");
         assert_eq!([word(0), word(1), word(2)], ["rows", "row", "rows"]);
     }
 }

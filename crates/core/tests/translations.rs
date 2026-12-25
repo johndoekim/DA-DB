@@ -18,6 +18,9 @@ const NOT_SHOWN: [&str; 2] = [
 /// 두 언어에 모두 한국어를 적는 글. 언어를 잘못 골라 화면을 읽지 못하는 사람이 되돌릴 자리를 찾게 한다.
 const BILINGUAL: [&str; 2] = ["한국어", "Language (언어)"];
 
+/// 화면 글이 아니라 데이터에서 찾는 말. DBeaver 연결 종류의 이름으로 운영 DB인지 짐작한다.
+const LOOKED_UP: [(&str, &str); 1] = [("config/src/dbeaver/plan.rs", "운영")];
+
 /// 아직 옮기지 않은 파일. 다 옮기면 지운다.
 const PENDING: &[&str] = &[
     "app/src/build_info.rs",
@@ -67,66 +70,6 @@ const PENDING: &[&str] = &[
     "app/src/update.rs",
     "app/src/update/http.rs",
     "app/src/value_panel.rs",
-    "config/src/dbeaver.rs",
-    "config/src/dbeaver/credentials.rs",
-    "config/src/dbeaver/plan.rs",
-    "config/src/file.rs",
-    "config/src/folder.rs",
-    "config/src/history.rs",
-    "config/src/keychain.rs",
-    "config/src/known_hosts.rs",
-    "config/src/path.rs",
-    "config/src/profile.rs",
-    "config/src/ssh.rs",
-    "config/src/workspace.rs",
-    "core/src/edit.rs",
-    "core/src/edit/sql.rs",
-    "core/src/edit/value.rs",
-    "core/src/error.rs",
-    "core/src/export.rs",
-    "core/src/filter.rs",
-    "core/src/result.rs",
-    "core/src/tunnel.rs",
-    "drivers/mysql/src/cancel.rs",
-    "drivers/mysql/src/catalog.rs",
-    "drivers/mysql/src/columns.rs",
-    "drivers/mysql/src/command.rs",
-    "drivers/mysql/src/connection.rs",
-    "drivers/mysql/src/decode.rs",
-    "drivers/mysql/src/handshake.rs",
-    "drivers/mysql/src/lib.rs",
-    "drivers/mysql/src/packet.rs",
-    "drivers/net/src/dial.rs",
-    "drivers/net/src/tcp.rs",
-    "drivers/net/src/tls.rs",
-    "drivers/postgres/src/cancel.rs",
-    "drivers/postgres/src/catalog.rs",
-    "drivers/postgres/src/connection.rs",
-    "drivers/postgres/src/copy_out.rs",
-    "drivers/postgres/src/decode.rs",
-    "drivers/sqlite/src/error.rs",
-    "drivers/sqlite/src/lib.rs",
-    "drivers/sqlite/src/worker.rs",
-    "drivers/sqlserver/src/cancel.rs",
-    "drivers/sqlserver/src/catalog.rs",
-    "drivers/sqlserver/src/connection.rs",
-    "drivers/sqlserver/src/ddl.rs",
-    "drivers/sqlserver/src/decode.rs",
-    "drivers/sqlserver/src/error.rs",
-    "drivers/sqlserver/src/handshake.rs",
-    "drivers/sqlserver/src/lib.rs",
-    "drivers/sqlserver/src/login.rs",
-    "drivers/sqlserver/src/packet.rs",
-    "drivers/sqlserver/src/prelogin.rs",
-    "drivers/sqlserver/src/read_only.rs",
-    "drivers/sqlserver/src/rows.rs",
-    "drivers/sqlserver/src/script.rs",
-    "drivers/sqlserver/src/stream.rs",
-    "drivers/sqlserver/src/token.rs",
-    "drivers/sqlserver/src/types.rs",
-    "ssh/src/lib.rs",
-    "ssh/src/link.rs",
-    "ssh/src/login.rs",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -518,9 +461,15 @@ fn every_shown_text_has_both_languages() {
             }
             continue;
         }
+        let looked_up = |why: &str| {
+            LOOKED_UP
+                .iter()
+                .any(|(file, word)| *file == name && why == format!("영어가 없다: {word}"))
+        };
         report.extend(
             problems
                 .iter()
+                .filter(|(_, why)| !looked_up(why))
                 .map(|(line, why)| format!("{name}:{line}: {why}")),
         );
     }
