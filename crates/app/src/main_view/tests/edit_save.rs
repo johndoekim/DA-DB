@@ -62,7 +62,7 @@ fn shown_sql(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String>
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
-            .try_find_by_label(SAVE_SQL_LABEL)
+            .try_find_by_label(SAVE_SQL_LABEL.get())
             .and_then(|editor| editor.value().map(str::to_owned))
     })
     .unwrap()
@@ -316,7 +316,7 @@ fn manual_commit_save_stays_in_transaction(cx: &mut TestAppContext) {
     confirm_save(cx, handle, &view);
     click(cx, handle, "tx-rollback");
     settle(cx, |cx| {
-        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_SAVED_ROLLED_BACK_TEXT)
+        shown(cx, handle, "result-notice").as_deref() == Some(EDIT_SAVED_ROLLED_BACK_TEXT.get())
     });
 }
 
@@ -382,11 +382,11 @@ fn cancel_button_cancels_running_save(cx: &mut TestAppContext) {
     // 저장하는 동안에는 고치지 못하고, 같은 탭에서 실행하지 않고, 커밋 방식을 바꾸지 못한다.
     select_cell(cx, handle, &view, 1, NAME_EN);
     press(cx, handle, "f2");
-    assert_eq!(wait_notice(cx, handle), EDIT_SAVING_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_SAVING_TEXT.get());
     type_and_run(cx, handle, &view, ITEMS);
     cx.run_until_parked();
     assert!(!exists(cx, handle, "losing-confirm"));
-    assert_eq!(wait_notice(cx, handle), EDIT_SAVING_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_SAVING_TEXT.get());
     assert!(disabled(cx, handle, "commit-mode"));
 
     click(cx, handle, "edit-save-cancel");
@@ -720,7 +720,7 @@ fn key_moved_onto_other_touched_row_is_refused(cx: &mut TestAppContext) {
 
     click(cx, handle, "edit-save");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_KEY_CLASH_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_KEY_CLASH_TEXT.get());
     assert!(!exists(cx, handle, "save-run"));
     assert_eq!(executed_since(&state, before), Vec::<String>::new());
     assert_eq!(edit_count(cx, &view), 2);

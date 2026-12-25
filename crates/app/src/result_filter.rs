@@ -1,7 +1,7 @@
 //! 결과 거르기 줄(#67): 열·조건을 고르고 값을 넣어 조건을 더한다. 줄은 고른 것만 들고, 건 조건은 결과 패널이
 //! 보이는 탭의 표에 든다(칩도 결과 패널이 그린다). 줄 뷰는 처음 열 때 만든다.
 
-use dadb_core::{ColumnKind, FilterError, FilterOp, RowFilter};
+use dadb_core::{ColumnKind, FilterError, FilterOp, RowFilter, Text, tr};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -14,14 +14,15 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::language::width_by_language;
 use crate::single_line::single_line_input;
 
 /// 값 칸의 접근성 이름. 한글 입력 확인(`check_ime.ps1`)이 이 이름으로 칸을 찾는다.
-pub const VALUE_LABEL: &str = "필터 값";
+pub const VALUE_LABEL: Text = Text::new("필터 값", "Filter value");
 /// 열 고르기의 접근성 이름.
-pub const COLUMN_LABEL: &str = "필터 열";
+pub const COLUMN_LABEL: Text = Text::new("필터 열", "Filter column");
 /// 조건 고르기의 접근성 이름.
-pub const OP_LABEL: &str = "필터 조건";
+pub const OP_LABEL: Text = Text::new("필터 조건", "Filter condition");
 
 /// 칩에 보일 넣은 값의 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 const CHIP_OPERAND_MAX_CHARS: usize = 30;
@@ -106,7 +107,7 @@ impl FilterBar {
                 cx,
             )
         });
-        let value = cx.new(|cx| InputState::new(window, cx).placeholder("값"));
+        let value = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("값", "Value")));
         let subscriptions = vec![
             cx.subscribe_in(
                 &value,
@@ -258,23 +259,23 @@ impl Render for FilterBar {
             .child(
                 div()
                     .w(px(160.))
-                    .child(Select::new(&self.column).accessibility_label(COLUMN_LABEL)),
+                    .child(Select::new(&self.column).accessibility_label(COLUMN_LABEL.get())),
             )
             .child(
                 div()
-                    .w(px(110.))
-                    .child(Select::new(&self.op).accessibility_label(OP_LABEL)),
+                    .w(width_by_language(110., 156.))
+                    .child(Select::new(&self.op).accessibility_label(OP_LABEL.get())),
             )
             .child(
                 div().w(px(200.)).child(
                     single_line_input(&self.value)
-                        .aria_label(VALUE_LABEL)
+                        .aria_label(VALUE_LABEL.get())
                         .disabled(!needs_operand),
                 ),
             )
             .child(
                 Button::new("filter-add")
-                    .label("추가")
+                    .label(tr!("추가", "Add"))
                     .on_click(cx.listener(|bar, _, window, cx| bar.add(window, cx))),
             )
             .when_some(self.error.clone(), |this, error| {

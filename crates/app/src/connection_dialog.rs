@@ -18,7 +18,8 @@ use dadb_config::{
     secret_changes,
 };
 use dadb_core::{
-    AccessMode, CommitMode, CreateFileError, Driver, Password, TargetForm, TargetKind, TlsMode,
+    AccessMode, CommitMode, CreateFileError, Driver, Password, TargetForm, TargetKind, Text,
+    TlsMode, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -43,6 +44,7 @@ use crate::confirm_dialog::{
 use crate::connection_store::ConnectionStore;
 use crate::dialog_style::{dialog_body, footer_gap, main_action, open_dialog};
 use crate::driver_choice::DriverChoice;
+use crate::language::width_by_language;
 use crate::run_guard::LosingWork;
 use crate::runtime;
 use crate::single_line::single_line_input;
@@ -52,27 +54,55 @@ use crate::tunnel::TunnelOpener;
 use self::connection_test::{TestOutcome, TestState};
 use self::ssh::SshForm;
 
-/// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자")가 들어간다.
-const LABEL_WIDTH: Pixels = px(88.);
-/// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("SSH 비밀번호")가 들어간다.
-const PROMPT_LABEL_WIDTH: Pixels = px(108.);
+/// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자", "Connection name")가 들어간다.
+fn form_label_width() -> Pixels {
+    width_by_language(88., 116.)
+}
+
+/// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("SSH 비밀번호", "SSH key passphrase")가 들어간다.
+fn prompt_label_width() -> Pixels {
+    width_by_language(108., 132.)
+}
+
 /// 이름표 칸과 간격만큼 들여 쓴 자리(입력란의 왼쪽 끝).
-const INDENT: Pixels = px(96.);
+fn indent() -> Pixels {
+    form_label_width() + px(8.)
+}
+
 /// 포트 칸의 폭.
 const PORT_WIDTH: Pixels = px(70.);
 
 const DEFAULT_HOST: &str = "localhost";
 /// 편집에서 비밀번호 입력란을 비워 두면 키체인 값을 바꾸지 않는다는 안내.
-const KEEP_PASSWORD_HINT: &str = "비워 두면 바꾸지 않습니다";
-const CLEAR_PASSWORD_LABEL: &str = "빈 비밀번호로 바꾸기";
-const KEYCHAIN_UNSUPPORTED: &str = "이 OS에서는 아직 키체인을 쓰지 않습니다. 연결할 때 묻습니다";
-const PRODUCTION_HELP: &str = "목록과 작업 영역에 빨간색으로 표시합니다";
-const READ_ONLY_HELP: &str = "DB가 쓰기를 거부합니다. 실수 방지용이며 DB 권한을 대신하지 않습니다";
-const MANUAL_COMMIT_HELP: &str = "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남습니다. 연결된 \
-    동안 에디터 위에서 바꿀 수 있습니다";
+const KEEP_PASSWORD_HINT: Text = Text::new(
+    "비워 두면 바꾸지 않습니다",
+    "Leave empty to keep it unchanged",
+);
+const CLEAR_PASSWORD_LABEL: Text = Text::new("빈 비밀번호로 바꾸기", "Change to an empty password");
+const KEYCHAIN_UNSUPPORTED: Text = Text::new(
+    "이 OS에서는 아직 키체인을 쓰지 않습니다. 연결할 때 묻습니다",
+    "The keychain is not supported on this OS yet. You will be asked when you connect",
+);
+const PRODUCTION_HELP: Text = Text::new(
+    "목록과 작업 영역에 빨간색으로 표시합니다",
+    "Shown in red in the list and the work area",
+);
+const READ_ONLY_HELP: Text = Text::new(
+    "DB가 쓰기를 거부합니다. 실수 방지용이며 DB 권한을 대신하지 않습니다",
+    "The database rejects writes. This prevents mistakes and does not replace database permissions",
+);
+const MANUAL_COMMIT_HELP: Text = Text::new(
+    "커밋이나 롤백을 누를 때까지 변경이 트랜잭션에 남습니다. 연결된 동안 에디터 위에서 바꿀 수 \
+     있습니다",
+    "Changes stay in the transaction until you commit or roll back. You can switch this above the \
+     editor while connected",
+);
 /// 읽기 전용이면 수동 커밋 칸 아래에 보인다(#63 최종 검토). 칸의 값은 남아 읽기 전용을 끄면 그 값으로 연결한다.
-const MANUAL_COMMIT_READ_ONLY_HELP: &str =
-    "읽기 전용이면 자동 커밋으로 연결합니다. 조회로 열린 트랜잭션이 잠금을 쥔 채 남지 않게 합니다";
+const MANUAL_COMMIT_READ_ONLY_HELP: Text = Text::new(
+    "읽기 전용이면 자동 커밋으로 연결합니다. 조회로 열린 트랜잭션이 잠금을 쥔 채 남지 않게 합니다",
+    "Read-only connections use auto-commit, so a transaction opened by a query does not keep \
+     holding locks",
+);
 
 /// 이름 목록에서 하나를 고르는 상자의 상태. TLS 모드는 [`TlsKind::ALL`]의 이름, DB는 드라이버 이름이다.
 type NameSelect = SelectState<SearchableVec<&'static str>>;
@@ -120,8 +150,8 @@ impl FormTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Connection => "연결",
-            Self::Ssh => "SSH 터널",
+            Self::Connection => tr!("연결", "Connection"),
+            Self::Ssh => tr!("SSH 터널", "SSH tunnel"),
         }
     }
 }
@@ -212,10 +242,12 @@ enum FileNote {
 }
 
 /// `새 파일…` 저장 창의 처음 이름.
-const NEW_FILE_NAME: &str = "새 DB.sqlite";
+const NEW_FILE_NAME: Text = Text::new("새 DB.sqlite", "New database.sqlite");
 /// 고른 경로에 파일이 이미 있다. 그 파일은 건드리지 않았다.
-const FILE_EXISTS_TEXT: &str =
-    "이미 있는 파일이라 만들지 않았습니다. 그 파일을 쓰려면 찾아보기로 선택하세요";
+const FILE_EXISTS_TEXT: Text = Text::new(
+    "이미 있는 파일이라 만들지 않았습니다. 그 파일을 쓰려면 찾아보기로 선택하세요",
+    "The file already exists, so it was not created. To use it, choose it with Browse",
+);
 
 fn input(
     value: &str,
@@ -272,7 +304,8 @@ impl ConnectionForm {
             Some(n) => [n.port.to_string(), n.user.clone(), n.database.clone()],
             None => defaults.clone(),
         };
-        let hint = (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT);
+        let hint =
+            (previous == Some(PasswordStorage::Keychain)).then_some(KEEP_PASSWORD_HINT.get());
         let password_storage = if keychain_supported && previous != Some(PasswordStorage::Ask) {
             PasswordStorage::Keychain
         } else {
@@ -590,7 +623,15 @@ impl ConnectionForm {
                 == Some(PasswordStorage::Keychain);
         self.password.update(cx, |state, cx| {
             state.set_disabled(disabled, cx);
-            state.set_placeholder(if keep_hint { KEEP_PASSWORD_HINT } else { "" }, window, cx);
+            state.set_placeholder(
+                if keep_hint {
+                    KEEP_PASSWORD_HINT.get()
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
         });
     }
 
@@ -840,8 +881,11 @@ fn tls_index(kind: TlsKind) -> usize {
 /// CA 파일 입력란의 안내. 검증 모드가 아니면 쓸 수 없는 칸이라 안내도 없다.
 fn ca_file_hint(kind: TlsKind) -> &'static str {
     match kind {
-        TlsKind::VerifyCa => "CA 파일(PEM)이 필요합니다",
-        TlsKind::VerifyFull => "비워 두면 OS 인증서 저장소로 검증합니다",
+        TlsKind::VerifyCa => tr!("CA 파일(PEM)이 필요합니다", "A CA file (PEM) is required"),
+        TlsKind::VerifyFull => tr!(
+            "비워 두면 OS 인증서 저장소로 검증합니다",
+            "Leave empty to verify with the OS certificate store"
+        ),
         TlsKind::Disable | TlsKind::Prefer | TlsKind::Require => "",
     }
 }
@@ -870,7 +914,7 @@ fn field(
     state: &Entity<InputState>,
     disabled: bool,
 ) -> impl IntoElement {
-    wide_field(LABEL_WIDTH, label, id, state, disabled)
+    wide_field(form_label_width(), label, id, state, disabled)
 }
 
 /// 이름표 칸의 폭을 정한 [`field`].
@@ -903,37 +947,41 @@ impl ConnectionForm {
     fn render_marks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let production = Checkbox::new("conn-form-production")
-            .label("운영 DB")
+            .label(tr!("운영 DB", "Production"))
             .checked(self.tag == ConnectionTag::Production)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_production(*checked, window, cx);
             }));
         let read_only = Checkbox::new("conn-form-read-only")
-            .label("읽기 전용")
+            .label(tr!("읽기 전용", "Read-only"))
             .checked(self.access == AccessMode::ReadOnly)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_read_only(*checked, window, cx);
             }));
         let read_only_access = self.access == AccessMode::ReadOnly;
         let manual_commit = Checkbox::new("conn-form-manual-commit")
-            .label("수동 커밋")
+            .label(tr!("수동 커밋", "Manual commit"))
             .checked(self.commit == CommitMode::Manual)
             .disabled(read_only_access)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_manual_commit(*checked, window, cx);
             }));
         let manual_commit_help = if read_only_access {
-            MANUAL_COMMIT_READ_ONLY_HELP
+            MANUAL_COMMIT_READ_ONLY_HELP.get()
         } else {
-            MANUAL_COMMIT_HELP
+            MANUAL_COMMIT_HELP.get()
         };
         v_flex()
             .gap_1()
-            .pl(INDENT)
+            .pl(indent())
             .child(production)
-            .child(Label::new(PRODUCTION_HELP).text_xs().text_color(muted))
+            .child(
+                Label::new(PRODUCTION_HELP.get())
+                    .text_xs()
+                    .text_color(muted),
+            )
             .child(read_only)
-            .child(Label::new(READ_ONLY_HELP).text_xs().text_color(muted))
+            .child(Label::new(READ_ONLY_HELP.get()).text_xs().text_color(muted))
             .child(manual_commit)
             .child(
                 Label::new(manual_commit_help)
@@ -959,7 +1007,7 @@ impl ConnectionForm {
         h_flex()
             .gap_2()
             .items_center()
-            .child(div().w(LABEL_WIDTH).flex_none().child("DB"))
+            .child(div().w(form_label_width()).flex_none().child("DB"))
             .child(div().flex_1().child(value))
     }
 
@@ -981,7 +1029,7 @@ impl ConnectionForm {
     fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let save_password = Checkbox::new("conn-form-save-password")
-            .label("비밀번호를 키체인에 저장")
+            .label(tr!("비밀번호를 키체인에 저장", "Save password in keychain"))
             .checked(self.password_storage == PasswordStorage::Keychain)
             .disabled(!self.keychain_supported)
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
@@ -989,7 +1037,7 @@ impl ConnectionForm {
             }));
         let clear_password = self.can_clear_password().then(|| {
             Checkbox::new("conn-clear-password")
-                .label(CLEAR_PASSWORD_LABEL)
+                .label(CLEAR_PASSWORD_LABEL.get())
                 .checked(self.clear_password == PasswordClear::ClearToEmpty)
                 .on_click(cx.listener(|this, checked: &bool, window, cx| {
                     this.set_clear_password(*checked, window, cx);
@@ -1001,24 +1049,36 @@ impl ConnectionForm {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(field(
-                        "호스트",
+                        tr!("호스트", "Host"),
                         "conn-form-host",
                         &self.host,
                         false,
                     )))
                     .child(
-                        h_flex().gap_2().items_center().child("포트").child(
-                            div()
-                                .id("conn-form-port")
-                                .w(PORT_WIDTH)
-                                .child(single_line_input(&self.port).aria_label("포트"))
-                                .test_support(),
-                        ),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(tr!("포트", "Port"))
+                            .child(
+                                div()
+                                    .id("conn-form-port")
+                                    .w(PORT_WIDTH)
+                                    .child(
+                                        single_line_input(&self.port)
+                                            .aria_label(tr!("포트", "Port")),
+                                    )
+                                    .test_support(),
+                            ),
                     ),
             )
-            .child(field("사용자", "conn-form-user", &self.user, false))
             .child(field(
-                "비밀번호",
+                tr!("사용자", "User"),
+                "conn-form-user",
+                &self.user,
+                false,
+            ))
+            .child(field(
+                tr!("비밀번호", "Password"),
                 "conn-form-password",
                 &self.password,
                 self.password_disabled(),
@@ -1026,15 +1086,15 @@ impl ConnectionForm {
             .child(
                 h_flex()
                     .gap_2()
-                    .pl(INDENT)
+                    .pl(indent())
                     .child(save_password)
                     .children(clear_password)
                     .when(!self.keychain_supported, |row| {
-                        row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
+                        row.child(Label::new(KEYCHAIN_UNSUPPORTED.get()).text_color(muted))
                     }),
             )
             .child(field(
-                "DB 이름",
+                tr!("DB 이름", "Database"),
                 "conn-form-database",
                 &self.database,
                 false,
@@ -1050,7 +1110,7 @@ impl ConnectionForm {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(LABEL_WIDTH).flex_none().child("TLS"))
+                    .child(div().w(form_label_width()).flex_none().child("TLS"))
                     .child(
                         div().flex_1().child(
                             Select::new(&self.tls_select)
@@ -1060,7 +1120,7 @@ impl ConnectionForm {
                     ),
             )
             .child(
-                h_flex().pl(INDENT).child(
+                h_flex().pl(indent()).child(
                     Label::new(self.tls.description())
                         .id("conn-form-tls-help")
                         .text_xs()
@@ -1072,14 +1132,14 @@ impl ConnectionForm {
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().child(field(
-                        "CA 파일",
+                        tr!("CA 파일", "CA file"),
                         "conn-form-ca-file",
                         &self.ca_file,
                         !self.tls.uses_ca_file(),
                     )))
                     .child(
                         Button::new("conn-form-ca-browse")
-                            .label("찾아보기…")
+                            .label(tr!("찾아보기…", "Browse…"))
                             .disabled(!self.tls.uses_ca_file())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 browse_file(&this.ca_file.clone(), window, cx);
@@ -1093,21 +1153,22 @@ impl ConnectionForm {
         let row = h_flex()
             .gap_2()
             .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .child(field("파일", "conn-form-path", &self.path, false)),
-            )
+            .child(div().flex_1().child(field(
+                tr!("파일", "File"),
+                "conn-form-path",
+                &self.path,
+                false,
+            )))
             .child(
                 Button::new("conn-form-browse")
-                    .label("찾아보기…")
+                    .label(tr!("찾아보기…", "Browse…"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         browse_file(&this.path.clone(), window, cx);
                     })),
             )
             .child(
                 Button::new("conn-form-new-file")
-                    .label("새 파일…")
+                    .label(tr!("새 파일…", "New file…"))
                     .disabled(self.creating.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.new_file(window, cx))),
             );
@@ -1140,7 +1201,7 @@ impl ConnectionForm {
         };
         let typed = PathBuf::from(self.path.read(cx).value().as_ref());
         let folder = start_folder(&typed);
-        let chosen = cx.prompt_for_new_path(&folder, Some(NEW_FILE_NAME));
+        let chosen = cx.prompt_for_new_path(&folder, Some(NEW_FILE_NAME.get()));
         self.file_note = None;
         self.creating = Some(cx.spawn_in(window, async move |form, cx| {
             let Ok(Ok(Some(path))) = chosen.await else {
@@ -1153,9 +1214,11 @@ impl ConnectionForm {
             };
             let target = path.clone();
             let created = match runtime::spawn(async move { driver.create_file(&target).await }) {
-                Ok(task) => task
-                    .await
-                    .unwrap_or_else(|| Err(CreateFileError::Io("작업이 멈췄습니다".into()))),
+                Ok(task) => task.await.unwrap_or_else(|| {
+                    Err(CreateFileError::Io(
+                        tr!("작업이 멈췄습니다", "The task stopped").into(),
+                    ))
+                }),
                 Err(err) => Err(CreateFileError::Io(Box::new(err))),
             };
             form.update_in(cx, |form, window, cx| {
@@ -1180,15 +1243,30 @@ impl ConnectionForm {
                 let value = SharedString::from(path.display().to_string());
                 self.path
                     .update(cx, |state, cx| state.set_value(value, window, cx));
-                FileNote::Created(format!("빈 DB 파일을 만들었습니다: {}", path.display()).into())
+                FileNote::Created(
+                    tr_format!(
+                        "빈 DB 파일을 만들었습니다: {}",
+                        "Created an empty database file: {}",
+                        path.display()
+                    )
+                    .into(),
+                )
             }
-            Err(CreateFileError::Exists) => FileNote::Refused(FILE_EXISTS_TEXT.into()),
-            Err(CreateFileError::Unsupported) => {
-                FileNote::Refused("이 DB는 새 파일을 만들지 않습니다".into())
-            }
-            Err(CreateFileError::Io(source)) => {
-                FileNote::Refused(format!("파일을 만들지 못했습니다: {source}").into())
-            }
+            Err(CreateFileError::Exists) => FileNote::Refused(FILE_EXISTS_TEXT.get().into()),
+            Err(CreateFileError::Unsupported) => FileNote::Refused(
+                tr!(
+                    "이 DB는 새 파일을 만들지 않습니다",
+                    "This database does not create new files"
+                )
+                .into(),
+            ),
+            Err(CreateFileError::Io(source)) => FileNote::Refused(
+                tr_format!(
+                    "파일을 만들지 못했습니다: {source}",
+                    "Could not create the file: {source}"
+                )
+                .into(),
+            ),
         });
         cx.notify();
     }
@@ -1201,7 +1279,7 @@ impl Render for ConnectionForm {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let form = v_flex().gap_2().child(self.render_driver()).child(field(
-            "연결 이름",
+            tr!("연결 이름", "Connection name"),
             "conn-form-name",
             &self.name,
             false,
@@ -1220,7 +1298,7 @@ impl Render for ConnectionForm {
             }
         };
         let tested = self.test_outcome().map(|outcome| match outcome {
-            TestOutcome::Passed => Label::new(connection_test::TEST_PASSED_TEXT)
+            TestOutcome::Passed => Label::new(connection_test::TEST_PASSED_TEXT.get())
                 .id("conn-form-test-result")
                 .text_color(success),
             TestOutcome::Failed(text) => Label::new(text.clone())
@@ -1254,9 +1332,9 @@ pub fn open_connection_dialog(
     on_save: OnSave,
 ) {
     let title = if form.read(cx).is_edit() {
-        "연결 편집"
+        tr!("연결 편집", "Edit connection")
     } else {
-        "새 연결"
+        tr!("새 연결", "New connection")
     };
     let content = form.clone();
     let dialog_form = form.clone();
@@ -1276,9 +1354,9 @@ pub fn open_connection_dialog(
                     .child(
                         Button::new("conn-form-test")
                             .label(if testing {
-                                "테스트 중…"
+                                tr!("테스트 중…", "Testing…")
                             } else {
-                                "연결 테스트"
+                                tr!("연결 테스트", "Test connection")
                             })
                             .disabled(testing)
                             .on_click(move |_, window, cx| {
@@ -1288,11 +1366,13 @@ pub fn open_connection_dialog(
                     .child(footer_gap())
                     .child(
                         Button::new("conn-form-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(main_action(
-                        Button::new("conn-form-save").primary().label("저장"),
+                        Button::new("conn-form-save")
+                            .primary()
+                            .label(tr!("저장", "Save")),
                     )),
             )
             .on_ok(move |_, window, cx| {
@@ -1398,6 +1478,15 @@ impl SecretPrompt {
     }
 }
 
+/// 묻는 칸의 이름. 문장 속에 쓰는 [`SecretKind::label`]과 달리 영어도 대문자로 시작한다.
+fn secret_field_label(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::Password => tr!("비밀번호", "Password"),
+        SecretKind::SshPassword => tr!("SSH 비밀번호", "SSH password"),
+        SecretKind::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
+    }
+}
+
 /// 묻는 칸의 요소 id.
 fn secret_field_id(kind: SecretKind) -> &'static str {
     match kind {
@@ -1420,8 +1509,8 @@ impl Render for SecretPrompt {
             .gap_2()
             .children(self.fields.iter().map(|(missing, state)| {
                 wide_field(
-                    PROMPT_LABEL_WIDTH,
-                    missing.kind.label(),
+                    prompt_label_width(),
+                    secret_field_label(missing.kind),
                     secret_field_id(missing.kind),
                     state,
                     false,
@@ -1444,7 +1533,11 @@ pub fn open_secret_prompt(
     prompt: &Entity<SecretPrompt>,
     on_connect: OnSecrets,
 ) {
-    let title = SharedString::from(format!("{}에 연결", prompt.read(cx).name));
+    let title = SharedString::from(tr_format!(
+        "{}에 연결",
+        "Connect to {}",
+        prompt.read(cx).name
+    ));
     let content = prompt.clone();
     let dialog_prompt = prompt.clone();
     open_dialog(window, cx, move |dialog, _, _| {
@@ -1459,11 +1552,13 @@ pub fn open_secret_prompt(
                 DialogFooter::new()
                     .child(
                         Button::new("conn-prompt-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(main_action(
-                        Button::new("conn-prompt-connect").primary().label("연결"),
+                        Button::new("conn-prompt-connect")
+                            .primary()
+                            .label(tr!("연결", "Connect")),
                     )),
             )
             .on_ok(move |_, window, cx| {
@@ -1488,7 +1583,10 @@ pub fn open_delete_confirm(
     losing: Option<&LosingWork>,
     on_confirm: OnConfirm,
 ) {
-    let question = SharedString::from(format!("'{name}' 연결을 삭제할까요?"));
+    let question = SharedString::from(tr_format!(
+        "'{name}' 연결을 삭제할까요?",
+        "Delete the connection '{name}'?"
+    ));
     let running_write = losing.is_some_and(|work| work.running_write.is_some());
     let rollback = losing.and_then(|work| work.transaction).map(rollback_text);
     let edits = losing.and_then(|work| losing_edits_text(work.unsaved_edits));
@@ -1500,15 +1598,18 @@ pub fn open_delete_confirm(
         let danger = cx.theme().danger;
         let on_confirm = Rc::clone(&on_confirm);
         dialog
-            .title("연결 삭제")
+            .title(tr!("연결 삭제", "Delete connection"))
             .w(px(400.))
             .child(
                 dialog_body()
                     .child(Label::new(question.clone()).id("conn-delete-question"))
                     .children(running_write.then(|| {
-                        Label::new("실행 중인 쓰기 문장이 취소됩니다")
-                            .id("conn-delete-running")
-                            .text_color(danger)
+                        Label::new(tr!(
+                            "실행 중인 쓰기 문장이 취소됩니다",
+                            "The running write statement will be canceled"
+                        ))
+                        .id("conn-delete-running")
+                        .text_color(danger)
                     }))
                     .children(rollback.map(|text| {
                         Label::new(text)
@@ -1525,13 +1626,13 @@ pub fn open_delete_confirm(
                 DialogFooter::new()
                     .child(
                         Button::new("conn-delete-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("conn-delete-confirm")
                             .danger()
-                            .label("삭제")
+                            .label(tr!("삭제", "Delete"))
                             .on_click({
                                 let on_confirm = Rc::clone(&on_confirm);
                                 move |_, window, cx| {

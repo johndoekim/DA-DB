@@ -1,7 +1,8 @@
 //! 앱을 켤 때 화면 글의 언어 정하기(#152). 언어 값과 글을 고르는 매크로는 `dadb_core`에 있다.
 
 use dadb_config::LanguageSetting;
-use dadb_core::Language;
+use dadb_core::{Language, language};
+use gpui_kit::{Pixels, px};
 
 /// 화면 확인용 언어 고정(`ko`, `en`). 확인 스크립트가 사용자의 설정과 OS 언어에 휘둘리지 않게 넘긴다. 앱은 `main.rs`에서만
 /// 읽는다.
@@ -26,6 +27,14 @@ pub fn startup_language(
         LanguageSetting::Korean => Language::Korean,
         LanguageSetting::English => Language::English,
         LanguageSetting::System => Language::from_tag(&system().unwrap_or_default()),
+    })
+}
+
+/// 글이 한 줄에 들어가야 하는 칸의 너비(px). 같은 글도 영어가 길어 언어마다 둔다.
+pub fn width_by_language(korean: f32, english: f32) -> Pixels {
+    px(match language() {
+        Language::Korean => korean,
+        Language::English => english,
     })
 }
 

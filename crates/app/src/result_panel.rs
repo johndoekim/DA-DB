@@ -16,7 +16,7 @@ use dadb_config::ExportSettings;
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
     SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
-    server_sort_sql, source_relation, write_field, write_name,
+    server_sort_sql, source_relation, tr, tr_format, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -713,14 +713,25 @@ impl ResultTableDelegate {
     /// 행이 없을 때 표 자리에 보일 글(#146). 상태 줄이 이미 까닭을 말하는 상태(실행 중, 오류, 취소)에는 없다.
     fn empty_text(&self) -> Option<String> {
         if !self.filters.is_empty() && self.rows.row_count() > 0 {
-            return Some("필터 조건에 맞는 행이 없습니다".to_owned());
+            return Some(
+                tr!("필터 조건에 맞는 행이 없습니다", "No rows match the filter").to_owned(),
+            );
         }
         match self.state {
-            QueryState::Idle => Some(format!(
-                "SQL을 쓰고 {RUN_KEY_TEXT}를 누르면 결과가 여기에 나옵니다"
+            QueryState::Idle => Some(tr_format!(
+                "SQL을 쓰고 {RUN_KEY_TEXT}를 누르면 결과가 여기에 나옵니다",
+                "Write SQL and press {RUN_KEY_TEXT} to see results here"
             )),
-            QueryState::Done { .. } => Some("조회한 행이 없습니다".to_owned()),
-            QueryState::CommandDone { .. } => Some("결과 행이 없는 문장입니다".to_owned()),
+            QueryState::Done { .. } => {
+                Some(tr!("조회한 행이 없습니다", "The query returned no rows").to_owned())
+            }
+            QueryState::CommandDone { .. } => Some(
+                tr!(
+                    "결과 행이 없는 문장입니다",
+                    "This statement does not return rows"
+                )
+                .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -1672,10 +1683,13 @@ impl EventEmitter<ExportChosen> for ResultPanel {}
 /// 서버에서 정렬해 받은 결과의 탭 안내(#82).
 fn server_sorted_text(column: &str, direction: SortDirection) -> String {
     let order = match direction {
-        SortDirection::Ascending => "오름차순",
-        SortDirection::Descending => "내림차순",
+        SortDirection::Ascending => tr!("오름차순", "ascending"),
+        SortDirection::Descending => tr!("내림차순", "descending"),
     };
-    format!("서버에서 정렬했습니다({column} {order})")
+    tr_format!(
+        "서버에서 정렬했습니다({column} {order})",
+        "Sorted on the server ({column} {order})"
+    )
 }
 
 /// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
@@ -1885,9 +1899,9 @@ impl ResultPanel {
             }
             Some(CopyWork::Block(job)) => {
                 self.copy_block(*job, cx);
-                COPYING_TEXT.into()
+                COPYING_TEXT.get().into()
             }
-            None => NOTHING_TO_COPY_TEXT.into(),
+            None => NOTHING_TO_COPY_TEXT.get().into(),
         });
         cx.notify();
     }
@@ -1925,17 +1939,23 @@ impl ResultPanel {
         };
         let edit = self.edit_menu(cx);
         let (same, except) = if cell_null == Some(true) {
-            ("NULL만", "NULL 빼고")
+            (tr!("NULL만", "Only NULL"), tr!("NULL 빼고", "Exclude NULL"))
         } else {
-            ("이 값으로 필터", "이 값 빼고")
+            (
+                tr!("이 값으로 필터", "Filter by this value"),
+                tr!("이 값 빼고", "Exclude this value"),
+            )
         };
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let menu = menu
                 .action_context(focus)
-                .menu("복사", Box::new(CopySelection))
-                .menu("머리글과 함께 복사", Box::new(CopyWithHeaders))
+                .menu(tr!("복사", "Copy"), Box::new(CopySelection))
+                .menu(
+                    tr!("머리글과 함께 복사", "Copy with headers"),
+                    Box::new(CopyWithHeaders),
+                )
                 .when(can_export, |menu| {
-                    menu.menu("내보내기…", Box::new(ExportResult))
+                    menu.menu(tr!("내보내기…", "Export…"), Box::new(ExportResult))
                 })
                 .when(cell_null.is_some() || filtered, PopupMenu::separator)
                 .when(cell_null.is_some(), |menu| {
@@ -1943,7 +1963,7 @@ impl ResultPanel {
                         .menu(except, Box::new(ExcludeValue))
                 })
                 .when(filtered, |menu| {
-                    menu.menu("필터 해제", Box::new(ClearFilters))
+                    menu.menu(tr!("필터 해제", "Clear filters"), Box::new(ClearFilters))
                 });
             edit.add_to(menu)
         });
@@ -2259,7 +2279,7 @@ impl ResultPanel {
         };
         // 닫힌 결과는 보이는 순서로 쓰는데, 정렬·거르기 작업이 끝나기 전이면 그 순서가 아직 없다.
         if open.is_none() && delegate.view_pending() {
-            self.notice = Some(VIEW_PENDING_TEXT.into());
+            self.notice = Some(VIEW_PENDING_TEXT.get().into());
             cx.notify();
             return;
         }
@@ -2571,7 +2591,7 @@ impl ResultPanel {
                     // 문장에 남은 것이 있으면(#76) 닫는다. 파일에는 이 결과만 쓰고, 뒤 결과를 받을 표가 없다.
                     let unfinished = matches!(event, SessionEvent::ResultEnd { .. });
                     if unfinished {
-                        self.notice = Some(EXPORT_REST_CLOSED_TEXT.into());
+                        self.notice = Some(EXPORT_REST_CLOSED_TEXT.get().into());
                     }
                     // 서버 쪽 실행은 끝났다. 취소할 것이 없고, 쓰는 작업이 파일을 끝내기만 기다린다.
                     let run = export.run;
@@ -2955,7 +2975,7 @@ impl ResultPanel {
         }
         // 앞 결과의 남은 행을 받아서 버린 뒤 실행한다(#63, 22-1·54-1).
         if let SessionEvent::Queued { .. } = event {
-            self.notice = Some(QUEUED_TEXT.into());
+            self.notice = Some(QUEUED_TEXT.get().into());
             cx.notify();
             return;
         }
@@ -2992,7 +3012,12 @@ impl ResultPanel {
                     if delegate.rows.push_chunk(chunk).is_err() {
                         // 드라이버가 열 정보와 다른 묶음을 보냈다. 드라이버 버그다.
                         delegate.state = QueryState::Failed {
-                            message: "결과 묶음의 열 수가 열 정보와 다릅니다".to_owned(),
+                            message: tr!(
+                                "결과 묶음의 열 수가 열 정보와 다릅니다",
+                                "The number of columns in a batch of rows does not match the \
+                                 column information"
+                            )
+                            .to_owned(),
                             position: None,
                         };
                     } else {
@@ -3221,7 +3246,7 @@ impl ResultPanel {
             return;
         }
         if self.pinned.len() >= PINNED_TABS {
-            self.notice = Some(Notice::problem(PIN_LIMIT_TEXT));
+            self.notice = Some(Notice::problem(PIN_LIMIT_TEXT.get()));
             cx.notify();
             return;
         }
@@ -3236,7 +3261,7 @@ impl ResultPanel {
         let bytes = source.read(cx).delegate().rows.approx_bytes();
         let result_source = self.shown_source();
         let Some(share) = ResultBudget::global(cx).pin(bytes) else {
-            self.notice = Some(Notice::problem(PIN_MEMORY_TEXT));
+            self.notice = Some(Notice::problem(PIN_MEMORY_TEXT.get()));
             cx.notify();
             return;
         };
@@ -3290,15 +3315,18 @@ impl ResultPanel {
         if matches!(self.shown, ShownTab::Pinned(_)) {
             return Some(
                 Button::new("unpin-tab")
-                    .label("고정 해제")
-                    .tooltip("이 고정 탭을 닫습니다")
+                    .label(tr!("고정 해제", "Unpin"))
+                    .tooltip(tr!("이 고정 탭을 닫습니다", "Closes this pinned tab"))
                     .on_click(cx.listener(|this, _, _, cx| this.unpin_shown(cx))),
             );
         }
         self.can_pin(cx).then(|| {
             Button::new("pin-tab")
-                .label("고정")
-                .tooltip("다시 실행해도 이 결과를 탭으로 남깁니다")
+                .label(tr!("고정", "Pin"))
+                .tooltip(tr!(
+                    "다시 실행해도 이 결과를 탭으로 남깁니다",
+                    "Keeps this result in a tab when you run again"
+                ))
                 .on_click(cx.listener(|this, _, window, cx| this.pin_shown(window, cx)))
         })
     }
@@ -3406,7 +3434,7 @@ impl ResultPanel {
     /// 상태 줄(`query-status`) 글자: 실행 전체의 상태, 넘친 결과.
     fn status_text(&self, cx: &App) -> String {
         if self.closing {
-            return "취소를 보내는 중…".to_owned();
+            return tr!("취소를 보내는 중…", "Sending the cancel request…").to_owned();
         }
         let delegate = self.live.read(cx).delegate();
         let elapsed = match (delegate.took, delegate.started) {
@@ -3427,7 +3455,7 @@ impl ResultPanel {
         }
         if delegate.budget_held() {
             status.push_str(" · ");
-            status.push_str(BUDGET_HELD_TEXT);
+            status.push_str(BUDGET_HELD_TEXT.get());
         }
         status
     }
@@ -3468,8 +3496,11 @@ impl ResultPanel {
     fn server_sort_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
         self.can_server_sort(cx).then(|| {
             Button::new("server-sort")
-                .label("서버에서 정렬")
-                .tooltip("문장을 감싸 DB가 모든 행을 이 정렬로 다시 보냅니다")
+                .label(tr!("서버에서 정렬", "Sort on server"))
+                .tooltip(tr!(
+                    "문장을 감싸 DB가 모든 행을 이 정렬로 다시 보냅니다",
+                    "Wraps the statement so the database returns all rows again in this order"
+                ))
                 .on_click(cx.listener(|this, _, _, cx| this.server_sort(cx)))
         })
     }
@@ -3531,9 +3562,9 @@ impl ResultPanel {
         if shown.view_pending() {
             parts.push(
                 if shown.filters.is_empty() {
-                    SORTING_TEXT
+                    SORTING_TEXT.get()
                 } else {
-                    FILTERING_TEXT
+                    FILTERING_TEXT.get()
                 }
                 .to_owned(),
             );
@@ -3593,7 +3624,9 @@ impl ResultPanel {
                 dirty
             });
             if dropped {
-                let _ = this.update(cx, |this, cx| this.set_notice(EDIT_PANEL_DROPPED_TEXT, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(EDIT_PANEL_DROPPED_TEXT.get(), cx);
+                });
             }
         });
         Some(panel)
@@ -3609,7 +3642,7 @@ impl ResultPanel {
         let dropped = panel.read(cx).is_dirty();
         panel.update(cx, ValuePanel::clear);
         if dropped {
-            self.set_notice(EDIT_PANEL_DROPPED_TEXT, cx);
+            self.set_notice(EDIT_PANEL_DROPPED_TEXT.get(), cx);
         }
     }
 
@@ -3852,7 +3885,7 @@ impl ResultPanel {
                                 .label("×")
                                 .ghost()
                                 .xsmall()
-                                .tooltip("이 조건을 뺍니다")
+                                .tooltip(tr!("이 조건을 뺍니다", "Removes this condition"))
                                 .on_click(
                                     cx.listener(move |panel, _, _, cx| panel.remove_filter(ix, cx)),
                                 ),
@@ -3860,10 +3893,13 @@ impl ResultPanel {
                 }))
                 .child(
                     Button::new("filter-close")
-                        .label("닫기")
+                        .label(tr!("닫기", "Close"))
                         .ghost()
                         .xsmall()
-                        .tooltip("필터를 모두 해제하고 줄을 닫습니다")
+                        .tooltip(tr!(
+                            "필터를 모두 해제하고 줄을 닫습니다",
+                            "Clears all filters and closes this bar"
+                        ))
                         .on_click(
                             cx.listener(|panel, _, window, cx| panel.close_filter(window, cx)),
                         ),
@@ -3939,7 +3975,7 @@ impl ResultPanel {
     ) -> Div {
         let table = DataTable::new(self.shown_table())
             .stripe(true)
-            .accessibility_label("쿼리 결과");
+            .accessibility_label(tr!("쿼리 결과", "Query results"));
         let area = div()
             .flex_1()
             .min_h_0()
@@ -4033,8 +4069,11 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
 /// 도구 막대의 `행 추가` 단추(#104).
 fn add_row_button(cx: &mut Context<ResultPanel>) -> Button {
     Button::new("edit-add-row")
-        .label(ADD_ROW_LABEL)
-        .tooltip("표 끝에 새 행을 추가합니다(Alt+Insert)")
+        .label(ADD_ROW_LABEL.get())
+        .tooltip(tr!(
+            "표 끝에 새 행을 추가합니다(Alt+Insert)",
+            "Adds a new row at the end of the grid (Alt+Insert)"
+        ))
         .on_click(cx.listener(|this, _, window, cx| {
             this.add_row_requested(window, cx);
         }))
@@ -4149,7 +4188,7 @@ impl ResultPanel {
             .when(can_cancel, |tools| {
                 tools.child(
                     Button::new("cancel-query")
-                        .label("취소")
+                        .label(tr!("취소", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             })
@@ -4160,15 +4199,18 @@ impl ResultPanel {
             .when(can_filter, |tools| {
                 tools.child(
                     Button::new("filter-open")
-                        .label("필터")
-                        .tooltip("받은 행에 필터를 적용합니다(Ctrl+F)")
+                        .label(tr!("필터", "Filter"))
+                        .tooltip(tr!(
+                            "받은 행에 필터를 적용합니다(Ctrl+F)",
+                            "Filters the fetched rows (Ctrl+F)"
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
                 )
             })
             .when(can_export, |tools| {
                 tools.child(
                     Button::new("export-open")
-                        .label("내보내기")
+                        .label(tr!("내보내기", "Export"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
                 )
             })

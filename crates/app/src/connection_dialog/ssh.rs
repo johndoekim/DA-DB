@@ -4,6 +4,7 @@ use dadb_config::{
     ConnectionProfile, PasswordStorage, SSH_DEFAULT_PORT, SecretKind, SshAuthKind, SshAuthProfile,
     SshInput,
 };
+use dadb_core::{Text, tr};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
@@ -20,13 +21,19 @@ use gpui_kit::{
 use crate::single_line::single_line_input;
 
 use super::{
-    INDENT, KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, LABEL_WIDTH, NameSelect, NameSelectEvent,
-    PORT_WIDTH, browse_file, field, input,
+    KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, NameSelect, NameSelectEvent, PORT_WIDTH, browse_file,
+    field, form_label_width, indent, input,
 };
 
 /// 새 키 암호 칸의 안내.
-const NO_PASSPHRASE_HINT: &str = "암호가 없는 키면 비워 두세요";
-const TARGET_HELP: &str = "\"연결\" 탭의 호스트와 포트에는 SSH 서버 기준 DB 주소를 입력하세요";
+const NO_PASSPHRASE_HINT: Text = Text::new(
+    "암호가 없는 키면 비워 두세요",
+    "Leave empty if the key has no passphrase",
+);
+const TARGET_HELP: Text = Text::new(
+    "\"연결\" 탭의 호스트와 포트에는 SSH 서버 기준 DB 주소를 입력하세요",
+    "In the \"Connection\" tab, enter the database host and port as seen from the SSH server",
+);
 
 /// SSH 탭의 입력란. 터널을 껐다 켜거나 인증 방식을 바꿔도 친 값은 남는다. SSH 비밀번호와 키 암호는 칸이
 /// 따로라(#72) 방식을 오가도 한쪽 값이 다른 쪽으로 저장되지 않는다.
@@ -168,7 +175,7 @@ impl SshForm {
             (
                 &self.password,
                 if keep(SecretKind::SshPassword) {
-                    KEEP_PASSWORD_HINT
+                    KEEP_PASSWORD_HINT.get()
                 } else {
                     ""
                 },
@@ -176,9 +183,9 @@ impl SshForm {
             (
                 &self.passphrase,
                 if keep(SecretKind::SshPassphrase) {
-                    KEEP_PASSWORD_HINT
+                    KEEP_PASSWORD_HINT.get()
                 } else {
-                    NO_PASSPHRASE_HINT
+                    NO_PASSPHRASE_HINT.get()
                 },
             ),
         ];
@@ -233,14 +240,14 @@ impl SshForm {
             .gap_2()
             .items_center()
             .child(div().flex_1().child(field(
-                "키 파일",
+                tr!("키 파일", "Key file"),
                 "conn-form-ssh-key-file",
                 &self.key_file,
                 off,
             )))
             .child(
                 Button::new("conn-form-ssh-key-browse")
-                    .label("찾아보기…")
+                    .label(tr!("찾아보기…", "Browse…"))
                     .disabled(off)
                     .on_click(cx.listener(|this, _, window, cx| {
                         browse_file(&this.key_file.clone(), window, cx);
@@ -253,14 +260,14 @@ impl SshForm {
         let muted = cx.theme().muted_foreground;
         let (label, id, save_label) = match self.auth {
             SshAuthKind::Password => (
-                "SSH 비밀번호",
+                tr!("SSH 비밀번호", "SSH password"),
                 "conn-form-ssh-password",
-                "비밀번호를 키체인에 저장",
+                tr!("비밀번호를 키체인에 저장", "Save password in keychain"),
             ),
             SshAuthKind::Key => (
-                "키 암호",
+                tr!("키 암호", "Key passphrase"),
                 "conn-form-ssh-passphrase",
-                "키 암호를 키체인에 저장",
+                tr!("키 암호를 키체인에 저장", "Save key passphrase in keychain"),
             ),
         };
         let save = Checkbox::new("conn-form-ssh-save-secret")
@@ -281,10 +288,10 @@ impl SshForm {
             .child(
                 h_flex()
                     .gap_2()
-                    .pl(INDENT)
+                    .pl(indent())
                     .child(save)
                     .when(!self.keychain_supported, |row| {
-                        row.child(Label::new(KEYCHAIN_UNSUPPORTED).text_color(muted))
+                        row.child(Label::new(KEYCHAIN_UNSUPPORTED.get()).text_color(muted))
                     }),
             )
     }
@@ -300,7 +307,7 @@ impl Render for SshForm {
             .gap_2()
             .child(
                 Checkbox::new("conn-form-ssh-enabled")
-                    .label("SSH 터널로 연결")
+                    .label(tr!("SSH 터널로 연결", "Connect through an SSH tunnel"))
                     .checked(self.enabled)
                     .on_click(cx.listener(|this, checked: &bool, window, cx| {
                         this.set_enabled(*checked, window, cx);
@@ -310,43 +317,57 @@ impl Render for SshForm {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(field(
-                        "SSH 호스트",
+                        tr!("SSH 호스트", "SSH host"),
                         "conn-form-ssh-host",
                         &self.host,
                         off,
                     )))
                     .child(
-                        h_flex().gap_2().items_center().child("포트").child(
-                            div()
-                                .id("conn-form-ssh-port")
-                                .w(PORT_WIDTH)
-                                .child(
-                                    single_line_input(&self.port)
-                                        .aria_label("SSH 포트")
-                                        .disabled(off),
-                                )
-                                .test_support(),
-                        ),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(tr!("포트", "Port"))
+                            .child(
+                                div()
+                                    .id("conn-form-ssh-port")
+                                    .w(PORT_WIDTH)
+                                    .child(
+                                        single_line_input(&self.port)
+                                            .aria_label(tr!("SSH 포트", "SSH port"))
+                                            .disabled(off),
+                                    )
+                                    .test_support(),
+                            ),
                     ),
             )
-            .child(field("SSH 사용자", "conn-form-ssh-user", &self.user, off))
+            .child(field(
+                tr!("SSH 사용자", "SSH user"),
+                "conn-form-ssh-user",
+                &self.user,
+                off,
+            ))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(LABEL_WIDTH).flex_none().child("인증"))
+                    .child(
+                        div()
+                            .w(form_label_width())
+                            .flex_none()
+                            .child(tr!("인증", "Authentication")),
+                    )
                     .child(
                         div().flex_1().child(
                             Select::new(&self.auth_select)
                                 .id("conn-form-ssh-auth")
-                                .accessibility_label("SSH 인증")
+                                .accessibility_label(tr!("SSH 인증", "SSH authentication"))
                                 .disabled(off),
                         ),
                     ),
             )
             .children(key_file)
             .child(self.render_secret(cx))
-            .child(Label::new(TARGET_HELP).text_xs().text_color(muted))
+            .child(Label::new(TARGET_HELP.get()).text_xs().text_color(muted))
     }
 }
 

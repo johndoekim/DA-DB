@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use dadb_config::ConnectionTag;
-use dadb_core::{UtcOffsetSource, Value};
+use dadb_core::{UtcOffsetSource, Value, plural, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
@@ -97,7 +97,7 @@ impl ConflictCell {
                 let shares = mine.chars().take(skip).eq(received.chars().take(skip));
                 cut(&mine, if shares { skip } else { 0 })
             }
-            Intended::Delete => "행 지우기".into(),
+            Intended::Delete => tr!("행 지우기", "Delete row").into(),
         };
         Self {
             column: column.to_owned().into(),
@@ -128,8 +128,11 @@ pub struct ConflictChoices {
 
 /// 찾지 못한 행의 변경이 어떻게 되는지.
 fn missing_text(missing: usize) -> String {
-    format!(
+    let rows_en = plural(missing, "row that was", "rows that were");
+    tr_format!(
         "찾지 못한 행 {}개의 변경은 버립니다. 다시 실행하면 지금 있는 행이 보입니다",
+        "Changes to {} {rows_en} not found will be discarded. Run the query again to see the rows \
+         that exist now",
         with_commas(missing)
     )
 }
@@ -142,7 +145,10 @@ pub fn open_conflict_dialog(
     view: ConflictView,
     choices: ConflictChoices,
 ) {
-    let heading = SharedString::from(format!("{connection}에 저장하지 않았습니다"));
+    let heading = SharedString::from(tr_format!(
+        "{connection}에 저장하지 않았습니다",
+        "Not saved to {connection}"
+    ));
     let production = tag == ConnectionTag::Production;
     let view = Rc::new(view);
     let focus = FocusOnDialog::new();
@@ -158,12 +164,15 @@ pub fn open_conflict_dialog(
         };
         let note = |id: &'static str, text: SharedString| Label::new(text).id(id).text_color(muted);
         let take = if view.overwritable {
-            "지금 값으로"
+            tr!("지금 값으로", "Use current values")
         } else {
-            "변경 버리기"
+            tr!("변경 버리기", "Discard changes")
         };
         dialog
-            .title("다른 곳에서 바뀐 값이 있습니다")
+            .title(tr!(
+                "다른 곳에서 바뀐 값이 있습니다",
+                "Some values were changed elsewhere"
+            ))
             .w(px(720.))
             .child(
                 dialog_body()
@@ -180,9 +189,13 @@ pub fn open_conflict_dialog(
                     .when(view.overwritable, |body| {
                         body.child(note(
                             "conflict-text",
-                            "덮어쓰면 지금 값이 사라집니다. 지금 값으로 두면 그 셀에서 편집한 \
-                             내용을 버립니다"
-                                .into(),
+                            tr!(
+                                "덮어쓰면 지금 값이 사라집니다. 지금 값으로 두면 그 셀에서 편집한 \
+                                 내용을 버립니다",
+                                "Overwriting discards the current values. Using the current \
+                                 values discards your edits in those cells"
+                            )
+                            .into(),
                         ))
                     })
                     .when(view.missing > 0, |body| {
@@ -191,9 +204,13 @@ pub fn open_conflict_dialog(
                     .when(view.saved_before, |body| {
                         body.child(note(
                             "conflict-saved-before",
-                            "앞서 여기서 저장한 셀이 있습니다. 보낸 값을 DB가 다르게 기록했을 수 \
-                             있습니다"
-                                .into(),
+                            tr!(
+                                "앞서 여기서 저장한 셀이 있습니다. 보낸 값을 DB가 다르게 기록했을 \
+                                 수 있습니다",
+                                "Some of these cells were saved here earlier. The database may \
+                                 have stored the value differently from what was sent"
+                            )
+                            .into(),
                         ))
                     }),
             )
@@ -201,7 +218,7 @@ pub fn open_conflict_dialog(
                 DialogFooter::new()
                     .child(
                         Button::new("conflict-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
@@ -213,7 +230,7 @@ pub fn open_conflict_dialog(
                         footer.child(
                             Button::new("conflict-overwrite")
                                 .danger()
-                                .label("덮어쓰기")
+                                .label(tr!("덮어쓰기", "Overwrite"))
                                 .on_click(choice(&choices.overwrite)),
                         )
                     }),
@@ -226,13 +243,21 @@ pub fn open_conflict_dialog(
 fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (muted, border) = (theme.muted_foreground, theme.border);
-    let header = columns_row(["열", "받은 값", "지금 값", "내 값"].map(|name| {
-        Label::new(name)
-            .id(name)
-            .text_sm()
-            .text_color(muted)
-            .into_any_element()
-    }));
+    let header = columns_row(
+        [
+            tr!("열", "Column"),
+            tr!("받은 값", "Fetched"),
+            tr!("지금 값", "Current"),
+            tr!("내 값", "Mine"),
+        ]
+        .map(|name| {
+            Label::new(name)
+                .id(name)
+                .text_sm()
+                .text_color(muted)
+                .into_any_element()
+        }),
+    );
     // 칸의 이름에 붙일 차례는 행을 넘어 이어진다.
     let numbered = view.rows.iter().scan(0, |next, conflict| {
         let first = *next;
@@ -253,8 +278,11 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
             )
             .when(conflict.cells.is_empty(), |lines| {
                 lines.child(
-                    Label::new("행을 찾지 못했습니다. 삭제됐거나 키가 바뀌었습니다")
-                        .id(("conflict-gone", row)),
+                    Label::new(tr!(
+                        "행을 찾지 못했습니다. 삭제됐거나 키가 바뀌었습니다",
+                        "The row was not found. It was deleted or its key changed"
+                    ))
+                    .id(("conflict-gone", row)),
                 )
             })
             .children(conflict.cells.iter().enumerate().map(|(at, cell)| {
@@ -285,9 +313,11 @@ fn conflict_list(view: &ConflictView, cx: &App) -> AnyElement {
                 .overflow_y_scrollbar(),
         )
         .when(view.more > 0, |list| {
+            let rows_en = plural(view.more, "row", "rows");
             list.child(
-                Label::new(format!(
+                Label::new(tr_format!(
                     "바뀐 행이 {}개 더 있습니다",
+                    "{} more changed {rows_en}",
                     with_commas(view.more)
                 ))
                 .id("conflict-more")

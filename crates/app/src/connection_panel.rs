@@ -11,9 +11,9 @@ use dadb_config::{
     MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
-    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, TlsFailure,
-    TlsMode, TransactionStatus, Transport, display_label, preview_select, qualified_name,
-    quote_identifier, scoped_name,
+    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, Text, TlsFailure,
+    TlsMode, TransactionStatus, Transport, display_label, plural, preview_select, qualified_name,
+    quote_identifier, scoped_name, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -42,23 +42,29 @@ use crate::folder_dialog::FolderForm;
 use crate::folder_dialog::{
     FolderRequest, TOP_PLACE, folder_delete_text, open_folder_delete_confirm, open_folder_dialog,
 };
+use crate::language::width_by_language;
 use crate::live::LiveKey;
 use crate::object_panel::{InspectRequest, ObjectTab};
 use crate::panel_rows::{
     Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, SearchQuery,
-    Spot, TreeKey, changed_span, column_detail_text, group_text, navigate, navigate_found,
-    object_detail_text, panel_rows, relation_kind_text, search_rows,
+    Spot, TreeKey, changed_span, column_detail_text, group_item_text, group_text, navigate,
+    navigate_found, object_detail_text, panel_rows, relation_kind_text, search_rows,
 };
 use crate::single_line::single_line_input;
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
-const RECONNECT_HINT: &str = "다시 연결하면 반영됩니다";
+const RECONNECT_HINT: Text = Text::new(
+    "다시 연결하면 반영됩니다",
+    "Takes effect after you reconnect",
+);
 /// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 바꾼 너비는 화면 배치 파일에 남는다.
 pub const PANEL_DEFAULT_WIDTH: Pixels = px(300.);
-/// 패널을 끌어 줄일 수 있는 가장 작은 너비.
-pub const PANEL_MIN_WIDTH: Pixels = px(200.);
+/// 패널을 끌어 줄일 수 있는 가장 작은 너비. 머리글의 이름과 단추가 다 보이는 너비라 언어마다 다르다(#152).
+pub fn panel_min_width() -> Pixels {
+    width_by_language(200., 240.)
+}
 /// 패널을 끌어 늘릴 수 있는 가장 큰 너비.
 pub const PANEL_MAX_WIDTH: Pixels = px(640.);
 /// 목록 키를 묶는 문맥.
@@ -69,17 +75,23 @@ pub const PANEL_KEY: (&str, &str) = ("cmd-b", "Cmd+B");
 #[cfg(not(target_os = "macos"))]
 pub const PANEL_KEY: (&str, &str) = ("ctrl-b", "Ctrl+B");
 #[cfg(target_os = "macos")]
-const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Cmd+B)";
+const COLLAPSE_TOOLTIP: Text = Text::new(
+    "연결 패널 접기 (Cmd+B)",
+    "Collapse connection panel (Cmd+B)",
+);
 #[cfg(not(target_os = "macos"))]
-const COLLAPSE_TOOLTIP: &str = "연결 패널 접기 (Ctrl+B)";
+const COLLAPSE_TOOLTIP: Text = Text::new(
+    "연결 패널 접기 (Ctrl+B)",
+    "Collapse connection panel (Ctrl+B)",
+);
 /// 접기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
-const COLLAPSE_LABEL: &str = "연결 패널 접기";
+const COLLAPSE_LABEL: Text = Text::new("연결 패널 접기", "Collapse connection panel");
 /// 목록의 접근성 이름.
-const LIST_LABEL: &str = "연결과 스키마";
-const LOADING_TEXT: &str = "불러오는 중…";
-const EMPTY_TEXT: &str = "(비어 있음)";
+const LIST_LABEL: Text = Text::new("연결과 스키마", "Connections and schemas");
+const LOADING_TEXT: Text = Text::new("불러오는 중…", "Loading…");
+const EMPTY_TEXT: Text = Text::new("(비어 있음)", "(empty)");
 /// 측정 모드 연결 행의 이름.
-const PROBE_NAME: &str = "측정 연결";
+const PROBE_NAME: Text = Text::new("측정 연결", "Measurement");
 /// 트리 이름을 그릴 때의 최대 글자 묶음 수. PostgreSQL 이름은 63바이트까지라 넉넉하다.
 const NAME_CHARS: usize = 128;
 /// 트리 깊이 하나의 들여쓰기.
@@ -90,29 +102,32 @@ const TOGGLE_WIDTH: Pixels = px(12.);
 const LIST_OVERDRAW: Pixels = px(200.);
 /// 아직 재지 않은 행의 높이 힌트. 트리 행 한 줄의 높이에 가깝다. 그린 행은 실제 높이로 바뀐다.
 const ROW_HEIGHT_HINT: Pixels = px(24.);
-const MENU_COPY_NAME: &str = "이름 복사";
-const MENU_INSERT_SELECT: &str = "SELECT 넣기";
-const MENU_REFRESH: &str = "새로고침";
-const MENU_INFO: &str = "정보 보기";
-const MENU_DDL: &str = "DDL 보기";
-const MENU_CONNECT: &str = "연결";
+const MENU_COPY_NAME: Text = Text::new("이름 복사", "Copy name");
+const MENU_INSERT_SELECT: Text = Text::new("SELECT 넣기", "Insert SELECT");
+const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
+const MENU_INFO: Text = Text::new("정보 보기", "Show info");
+const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
+const MENU_CONNECT: Text = Text::new("연결", "Connect");
 /// 고른 탭이 이미 쓰는 연결에서 `연결` 자리에 두는 이름. 누르면 다시 연결한다.
-const MENU_RECONNECT: &str = "다시 연결";
-const MENU_EDIT: &str = "편집";
-const MENU_DUPLICATE: &str = "복제";
-const MENU_DELETE: &str = "삭제";
-const MENU_DISCONNECT: &str = "끊기";
-const MENU_NEW_FOLDER: &str = "새 폴더…";
-const MENU_RENAME_FOLDER: &str = "이름 바꾸기…";
-const MENU_MOVE: &str = "폴더로 옮기기";
+const MENU_RECONNECT: Text = Text::new("다시 연결", "Reconnect");
+const MENU_EDIT: Text = Text::new("편집", "Edit");
+const MENU_DUPLICATE: Text = Text::new("복제", "Duplicate");
+const MENU_DELETE: Text = Text::new("삭제", "Delete");
+const MENU_DISCONNECT: Text = Text::new("끊기", "Disconnect");
+const MENU_NEW_FOLDER: Text = Text::new("새 폴더…", "New folder…");
+const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
+const MENU_MOVE: Text = Text::new("폴더로 옮기기", "Move to folder");
 /// 머리글 `⋯` 메뉴의 DBeaver 가져오기(#74).
-pub const MENU_IMPORT: &str = "DBeaver에서 가져오기…";
+pub const MENU_IMPORT: Text = Text::new("DBeaver에서 가져오기…", "Import from DBeaver…");
 /// 옮길 곳에 같은 이름의 폴더가 있어 고를 수 없는 항목에 붙이는 글.
-const MOVE_NAME_TAKEN: &str = "같은 이름이 있습니다";
+const MOVE_NAME_TAKEN: Text = Text::new("같은 이름이 있습니다", "name already in use");
 /// 이름 찾기 칸의 자리표시 글과 접근성 이름(#85).
-const SEARCH_LABEL: &str = "이름 찾기";
+const SEARCH_LABEL: Text = Text::new("이름 찾기", "Find by name");
 /// 찾기 결과가 없을 때 목록 자리에 보이는 글(#85).
-pub const NO_MATCH_TEXT: &str = "이름이 맞는 항목이 없습니다. 펼친 적 없는 노드는 찾지 않습니다";
+pub const NO_MATCH_TEXT: Text = Text::new(
+    "이름이 맞는 항목이 없습니다. 펼친 적 없는 노드는 찾지 않습니다",
+    "No names match. Nodes that were never expanded are not searched",
+);
 /// 찾기 칸을 감싼 키 문맥.
 const SEARCH_CONTEXT: &str = "ConnectionSearch";
 /// 찾기 칸 안에서만 쓰는 키의 문맥. 입력란의 같은 키보다 먼저 맞는다.
@@ -189,78 +204,133 @@ pub enum PanelEvent {
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
 pub fn connect_error_text(err: &ConnectError) -> String {
     match err {
-        ConnectError::Unreachable(source) => format!("서버에 연결하지 못했습니다: {source}"),
+        ConnectError::Unreachable(source) => tr_format!(
+            "서버에 연결하지 못했습니다: {source}",
+            "Could not connect to the server: {source}"
+        ),
         ConnectError::Rejected(server) => server.to_string(),
         ConnectError::Tls(failure) => tls_failure_text(failure),
-        ConnectError::Auth(AuthFailure::UnsupportedMethod { supported }) => format!(
+        ConnectError::Auth(AuthFailure::UnsupportedMethod { supported }) => tr_format!(
             "서버가 요구한 인증 방식을 지원하지 않습니다. 지원하는 방식: {}. 서버의 인증 설정을 \
              바꾸세요",
+            "The server requires an authentication method that is not supported. Supported \
+             methods: {}. Change the authentication settings on the server",
             supported.join(", ")
         ),
         ConnectError::Auth(AuthFailure::Other(source)) => {
-            format!("인증 중에 오류가 났습니다: {source}")
+            tr_format!(
+                "인증 중에 오류가 났습니다: {source}",
+                "Authentication failed with an error: {source}"
+            )
         }
         ConnectError::Ssh(failure) => ssh_failure_text(failure),
-        ConnectError::ReadOnlyNotApplied => concat!(
-            "읽기 전용으로 설정하지 못했습니다. 연결 풀러나 프록시를 거친다면 ",
-            "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정하세요"
+        ConnectError::ReadOnlyNotApplied => tr!(
+            "읽기 전용으로 설정하지 못했습니다. 연결 풀러나 프록시를 거친다면 세션 \
+             설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정하세요",
+            "Could not make the connection read-only. If you connect through a pooler or proxy, \
+             configure it to pass session settings (the startup parameter options in PostgreSQL)"
         )
         .to_owned(),
-        ConnectError::UnsupportedTarget => {
-            "연결 설정이 드라이버와 맞지 않습니다. 연결을 새로 만드세요".to_owned()
-        }
+        ConnectError::UnsupportedTarget => tr!(
+            "연결 설정이 드라이버와 맞지 않습니다. 연결을 새로 만드세요",
+            "The connection settings do not match the driver. Create the connection again"
+        )
+        .to_owned(),
     }
 }
 
 /// TLS 실패를 사용자가 할 일과 함께 보일 문장으로 바꾼다.
 fn tls_failure_text(failure: &TlsFailure) -> String {
     match failure {
-        TlsFailure::ServerRefused => {
-            "서버가 TLS를 지원하지 않습니다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 \
-             바꾸세요"
-                .to_owned()
-        }
-        TlsFailure::UnknownIssuer => concat!(
-            "서버 인증서를 발급한 기관을 신뢰할 수 없습니다. 서버의 CA 파일을 지정하거나, ",
-            "암호화만 하려면 TLS 모드를 \"필수\"로 바꾸세요"
+        TlsFailure::ServerRefused => tr!(
+            "서버가 TLS를 지원하지 않습니다. 서버에서 TLS를 켜거나 TLS 모드를 \
+                 \"가능하면\"으로 바꾸세요",
+            "The server does not support TLS. Turn on TLS on the server, or change the TLS \
+                 mode to \"Prefer\""
+        )
+        .to_owned(),
+        TlsFailure::UnknownIssuer => tr!(
+            "서버 인증서를 발급한 기관을 신뢰할 수 없습니다. 서버의 CA 파일을 지정하거나, \
+             암호화만 하려면 TLS 모드를 \"필수\"로 바꾸세요",
+            "The authority that issued the server certificate is not trusted. Choose the CA file \
+             of the server, or change the TLS mode to \"Require\" if you only need encryption"
         )
         .to_owned(),
         TlsFailure::NameMismatch { host, presented } => {
             let names = if presented.is_empty() {
                 String::new()
             } else {
-                format!(" 인증서에 적힌 이름: {}.", presented.join(", "))
+                tr_format!(
+                    " 인증서에 적힌 이름: {}.",
+                    " Names in the certificate: {}.",
+                    presented.join(", ")
+                )
             };
-            format!(
+            tr_format!(
                 "서버 인증서가 이 호스트({host})의 것이 아닙니다.{names} {}",
-                "IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓰세요"
+                "The server certificate is not for this host ({host}).{names} {}",
+                tr!(
+                    "IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓰세요",
+                    "If you connect by IP address or through a tunnel, use \"Verify certificate \
+                     (CA only)\""
+                )
             )
         }
         TlsFailure::Expired { not_after } => match not_after {
-            Some(date) => format!("서버 인증서의 유효 기간이 끝났습니다({date})"),
-            None => "서버 인증서의 유효 기간이 끝났습니다".to_owned(),
+            Some(date) => tr_format!(
+                "서버 인증서의 유효 기간이 끝났습니다({date})",
+                "The server certificate expired ({date})"
+            ),
+            None => tr!(
+                "서버 인증서의 유효 기간이 끝났습니다",
+                "The server certificate has expired"
+            )
+            .to_owned(),
         },
         TlsFailure::NotYetValid { not_before } => match not_before {
-            Some(date) => format!("서버 인증서의 유효 기간이 아직 시작되지 않았습니다({date}부터)"),
-            None => "서버 인증서의 유효 기간이 아직 시작되지 않았습니다".to_owned(),
+            Some(date) => tr_format!(
+                "서버 인증서의 유효 기간이 아직 시작되지 않았습니다({date}부터)",
+                "The server certificate is not valid yet (valid from {date})"
+            ),
+            None => tr!(
+                "서버 인증서의 유효 기간이 아직 시작되지 않았습니다",
+                "The server certificate is not valid yet"
+            )
+            .to_owned(),
         },
-        TlsFailure::Revoked => "서버 인증서가 폐기되었습니다".to_owned(),
+        TlsFailure::Revoked => tr!(
+            "서버 인증서가 폐기되었습니다",
+            "The server certificate was revoked"
+        )
+        .to_owned(),
         TlsFailure::CaFile { path, reason } => {
-            format!("CA 파일을 읽지 못했습니다: {}: {reason}", path.display())
+            tr_format!(
+                "CA 파일을 읽지 못했습니다: {}: {reason}",
+                "Could not read the CA file: {}: {reason}",
+                path.display()
+            )
         }
         // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다. "가능하면"은 이미
         // 평문을 받아들인 모드다.
         TlsFailure::Other { source, mode } => match mode {
-            TlsMode::Prefer => format!(
+            TlsMode::Prefer => tr_format!(
                 "TLS 연결에 실패했습니다: {source}. {}",
-                "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 \
-                 바꾸세요"
+                "The TLS connection failed: {source}. {}",
+                tr!(
+                    "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 \
+                     바꾸세요",
+                    "Check the TLS settings on the server, or change the TLS mode to \"Off\" to \
+                     connect without encryption"
+                )
             ),
             TlsMode::Disable
             | TlsMode::Require
             | TlsMode::VerifyCa { .. }
             | TlsMode::VerifyFull { .. } => {
-                format!("TLS 연결에 실패했습니다: {source}. 서버의 TLS 설정을 확인하세요")
+                tr_format!(
+                    "TLS 연결에 실패했습니다: {source}. 서버의 TLS 설정을 확인하세요",
+                    "The TLS connection failed: {source}. Check the TLS settings on the server"
+                )
             }
         },
     }
@@ -269,8 +339,8 @@ fn tls_failure_text(failure: &TlsFailure) -> String {
 /// 연결 상태를 화면에 보일 문장으로 바꾼다.
 pub fn status_text(status: &ConnectionStatus) -> String {
     match status {
-        ConnectionStatus::Disconnected => "연결 안 됨".to_owned(),
-        ConnectionStatus::Connecting { .. } => "연결 중…".to_owned(),
+        ConnectionStatus::Disconnected => tr!("연결 안 됨", "Not connected").to_owned(),
+        ConnectionStatus::Connecting { .. } => tr!("연결 중…", "Connecting…").to_owned(),
         ConnectionStatus::Connected {
             name,
             transport,
@@ -284,40 +354,58 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             // 암호화하므로 그 뒤(DB 구간)가 평문인지를 보인다.
             let transport = match (transport, path) {
                 (Transport::Tls, _) => Some("TLS"),
-                (Transport::Plain, ConnectPath::Direct) => Some("암호화 안 됨"),
-                (Transport::Plain, ConnectPath::Ssh) => Some("DB 구간 암호화 안 됨"),
+                (Transport::Plain, ConnectPath::Direct) => {
+                    Some(tr!("암호화 안 됨", "Not encrypted"))
+                }
+                (Transport::Plain, ConnectPath::Ssh) => Some(tr!(
+                    "DB 구간 암호화 안 됨",
+                    "Not encrypted between SSH server and database"
+                )),
                 (Transport::Local, _) => None,
             };
-            let mut text = format!("연결됨: {name}");
+            let mut text = tr_format!("연결됨: {name}", "Connected: {name}");
             if *path == ConnectPath::Ssh {
-                text.push_str(" · SSH 터널");
+                text.push_str(tr!(" · SSH 터널", " · SSH tunnel"));
             }
             if let Some(transport) = transport {
                 text.push_str(" · ");
                 text.push_str(transport);
             }
             if *access == AccessMode::ReadOnly {
-                text.push_str(" · 읽기 전용");
+                text.push_str(tr!(" · 읽기 전용", " · Read-only"));
             }
             if *commit == CommitMode::Manual {
-                text.push_str(" · 수동 커밋");
+                text.push_str(tr!(" · 수동 커밋", " · Manual commit"));
             }
             match transaction {
                 TransactionStatus::Idle => {}
-                TransactionStatus::InTransaction => text.push_str(" · 트랜잭션 안"),
-                TransactionStatus::Failed => text.push_str(" · 실패한 트랜잭션(ROLLBACK 필요)"),
+                TransactionStatus::InTransaction => {
+                    text.push_str(tr!(" · 트랜잭션 안", " · In transaction"));
+                }
+                TransactionStatus::Failed => text.push_str(tr!(
+                    " · 실패한 트랜잭션(ROLLBACK 필요)",
+                    " · Failed transaction (ROLLBACK needed)"
+                )),
             }
             text
         }
-        ConnectionStatus::Failed { message } => format!("연결 실패: {message}"),
+        ConnectionStatus::Failed { message } => {
+            tr_format!("연결 실패: {message}", "Connection failed: {message}")
+        }
     }
 }
 
 /// 운영 연결에 연결된 동안 작업 영역 위에 보이는 띠의 문구.
 pub fn production_band_text(name: &str, access: AccessMode) -> String {
     match access {
-        AccessMode::ReadOnly => format!("운영 · {name} · 읽기 전용"),
-        AccessMode::ReadWrite => format!("운영 · {name} · 쓰기 가능"),
+        AccessMode::ReadOnly => tr_format!(
+            "운영 · {name} · 읽기 전용",
+            "Production · {name} · Read-only"
+        ),
+        AccessMode::ReadWrite => tr_format!(
+            "운영 · {name} · 쓰기 가능",
+            "Production · {name} · Writable"
+        ),
     }
 }
 
@@ -444,7 +532,7 @@ impl ConnectionPanel {
         bind_keys(cx);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(SEARCH_LABEL)
+                .placeholder(SEARCH_LABEL.get())
                 .clean_on_escape()
         });
         let search_events = cx.subscribe_in(&search, window, Self::on_search_event);
@@ -786,7 +874,7 @@ impl ConnectionPanel {
         cx: &mut Context<Self>,
     ) {
         let request = FolderRequest {
-            title: "새 폴더",
+            title: tr!("새 폴더", "New folder"),
             name: String::new(),
             place: place_text(self.store.read(cx).list(), parent),
         };
@@ -819,7 +907,7 @@ impl ConnectionPanel {
             return;
         };
         let request = FolderRequest {
-            title: "폴더 이름 바꾸기",
+            title: tr!("폴더 이름 바꾸기", "Rename folder"),
             name: folder.name.clone(),
             place: place_text(list, folder.parent),
         };
@@ -933,9 +1021,9 @@ impl ConnectionPanel {
     /// `id`의 연결 단추와 메뉴 항목의 이름. 고른 탭이 그 연결을 쓰고 있으면 누를 때 다시 연결한다.
     fn connect_label(&self, id: ConnectionId) -> &'static str {
         if self.activates(id) {
-            MENU_CONNECT
+            MENU_CONNECT.get()
         } else {
-            MENU_RECONNECT
+            MENU_RECONNECT.get()
         }
     }
 
@@ -953,7 +1041,8 @@ impl ConnectionPanel {
         // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
         let can_act = ready && (selected.is_some() || folder.is_some());
         let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
-        let connect_label = selected.map_or(MENU_CONNECT, |profile| self.connect_label(profile.id));
+        let connect_label =
+            selected.map_or(MENU_CONNECT.get(), |profile| self.connect_label(profile.id));
         let can_disconnect = self.selected_live(cx).is_some();
         // 패널이 좁아 넘치면 다음 줄로 내린다.
         h_flex()
@@ -971,7 +1060,7 @@ impl ConnectionPanel {
             .child(
                 Button::new("conn-disconnect")
                     .small()
-                    .label("끊기")
+                    .label(tr!("끊기", "Disconnect"))
                     .disabled(!can_disconnect)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(key) = this.selected_live(cx) {
@@ -982,7 +1071,7 @@ impl ConnectionPanel {
             .child(
                 Button::new("conn-edit")
                     .small()
-                    .label("편집")
+                    .label(tr!("편집", "Edit"))
                     .disabled(!can_act)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.edit_selected(window, cx);
@@ -993,7 +1082,7 @@ impl ConnectionPanel {
                 Button::new("conn-delete")
                     .small()
                     .ml_auto()
-                    .label("삭제")
+                    .label(tr!("삭제", "Delete"))
                     .disabled(!can_act)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.delete_selected(window, cx);
@@ -1598,7 +1687,7 @@ impl ConnectionPanel {
                     None => schema.to_string(),
                 };
                 (
-                    format!("{} {shown}", group_text(*group)),
+                    format!("{} {shown}", group_item_text(*group)),
                     Some(at),
                     ObjectTab::Ddl,
                 )
@@ -1709,7 +1798,7 @@ impl ConnectionPanel {
                 parent,
                 depth,
             } => placeholder(
-                LOADING_TEXT,
+                LOADING_TEXT.get(),
                 ("tree-loading", element_slot(slot, parent_slot(parent))),
                 depth,
                 selected,
@@ -1720,7 +1809,7 @@ impl ConnectionPanel {
                 parent,
                 depth,
             } => placeholder(
-                EMPTY_TEXT,
+                EMPTY_TEXT.get(),
                 ("tree-empty", element_slot(slot, parent_slot(parent))),
                 depth,
                 selected,
@@ -1848,7 +1937,7 @@ impl ConnectionPanel {
                     .children(toggle)
                     .when(production, |row| {
                         row.child(
-                            Label::new("운영")
+                            Label::new(tr!("운영", "Production"))
                                 .id(("conn-tag", index))
                                 .flex_none()
                                 .px_1()
@@ -1964,7 +2053,7 @@ impl ConnectionPanel {
             // 숨은 열린 운영 연결은 연결 행과 같은 운영 표시로 알린다(CLAUDE.md 7절).
             .when(hidden.production > 0, |row| {
                 row.child(
-                    Label::new("운영")
+                    Label::new(tr!("운영", "Production"))
                         .id(("folder-tag", index))
                         .flex_none()
                         .px_1()
@@ -2234,17 +2323,17 @@ fn node_menu(
     let mut menu = menu;
     if let Some(name) = name {
         menu = menu.item(
-            PopupMenuItem::new(MENU_COPY_NAME).on_click(move |_, _, cx| {
+            PopupMenuItem::new(MENU_COPY_NAME.get()).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
             }),
         );
     } else if unnamed {
-        menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME).disabled(true));
+        menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME.get()).disabled(true));
     }
     if let Some((sql, dialect)) = preview {
         let panel = panel.clone();
         menu = menu.item(
-            PopupMenuItem::new(MENU_INSERT_SELECT).on_click(move |_, _, cx| {
+            PopupMenuItem::new(MENU_INSERT_SELECT.get()).on_click(move |_, _, cx| {
                 let sql = sql.clone();
                 panel
                     .update(cx, |_, cx| {
@@ -2263,21 +2352,23 @@ fn node_menu(
             }
         };
         if request.tab == ObjectTab::Columns {
-            menu = menu.item(PopupMenuItem::new(MENU_INFO).on_click(emit(request.clone())));
+            menu = menu.item(PopupMenuItem::new(MENU_INFO.get()).on_click(emit(request.clone())));
         }
         let ddl = InspectRequest {
             tab: ObjectTab::Ddl,
             ..request
         };
-        menu = menu.item(PopupMenuItem::new(MENU_DDL).on_click(emit(ddl)));
+        menu = menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(ddl)));
     }
     if fold == Fold::Expandable {
         let panel = panel.clone();
-        menu = menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
-            panel
-                .update(cx, |panel, cx| panel.refresh(live, Parent::Node(id), cx))
-                .ok();
-        }));
+        menu = menu.item(
+            PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+                panel
+                    .update(cx, |panel, cx| panel.refresh(live, Parent::Node(id), cx))
+                    .ok();
+            }),
+        );
     }
     menu
 }
@@ -2309,7 +2400,7 @@ fn connection_menu(
         live,
         tree,
     } = row;
-    let connect = panel.upgrade().map_or(MENU_CONNECT, |entity| {
+    let connect = panel.upgrade().map_or(MENU_CONNECT.get(), |entity| {
         entity.update(cx, |panel, cx| {
             panel.mark_selected(RowKey::Connection(id), cx);
             panel.connect_label(id)
@@ -2328,14 +2419,14 @@ fn connection_menu(
                 .disabled(!known)
                 .on_click(emit(PanelEvent::Connect(id))),
         )
-        .item(PopupMenuItem::new(MENU_EDIT).on_click(emit(PanelEvent::Edit(id))))
-        .item(PopupMenuItem::new(MENU_DUPLICATE).on_click(emit(PanelEvent::Duplicate(id))));
+        .item(PopupMenuItem::new(MENU_EDIT.get()).on_click(emit(PanelEvent::Edit(id))))
+        .item(PopupMenuItem::new(MENU_DUPLICATE.get()).on_click(emit(PanelEvent::Duplicate(id))));
     menu = move_menu(menu, panel, FolderItem::Connection(id), window, cx);
     let mut menu =
-        menu.item(PopupMenuItem::new(MENU_DELETE).on_click(emit(PanelEvent::Delete(id))));
+        menu.item(PopupMenuItem::new(MENU_DELETE.get()).on_click(emit(PanelEvent::Delete(id))));
     if live {
         menu = menu.item(
-            PopupMenuItem::new(MENU_DISCONNECT)
+            PopupMenuItem::new(MENU_DISCONNECT.get())
                 .on_click(emit(PanelEvent::Disconnect(LiveKey::Saved(id)))),
         );
     }
@@ -2343,13 +2434,15 @@ fn connection_menu(
         return menu;
     }
     let panel = panel.clone();
-    menu.item(PopupMenuItem::new(MENU_REFRESH).on_click(move |_, _, cx| {
-        panel
-            .update(cx, |panel, cx| {
-                panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
-            })
-            .ok();
-    }))
+    menu.item(
+        PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
+                })
+                .ok();
+        }),
+    )
 }
 
 /// 폴더 행의 오른쪽 클릭 메뉴(#73): 새 폴더(이 폴더 안에), 이름 바꾸기, 폴더로 옮기기, 삭제. 메뉴를 열면 그 행을
@@ -2375,16 +2468,17 @@ fn folder_menu(
         };
     let menu = menu
         .item(
-            PopupMenuItem::new(MENU_NEW_FOLDER).on_click(act(|panel, id, window, cx| {
+            PopupMenuItem::new(MENU_NEW_FOLDER.get()).on_click(act(|panel, id, window, cx| {
                 panel.open_new_folder(Some(id), window, cx);
             })),
         )
         .item(
-            PopupMenuItem::new(MENU_RENAME_FOLDER)
+            PopupMenuItem::new(MENU_RENAME_FOLDER.get())
                 .on_click(act(ConnectionPanel::open_rename_folder)),
         );
-    move_menu(menu, panel, FolderItem::Folder(id), window, cx)
-        .item(PopupMenuItem::new(MENU_DELETE).on_click(act(ConnectionPanel::confirm_delete_folder)))
+    move_menu(menu, panel, FolderItem::Folder(id), window, cx).item(
+        PopupMenuItem::new(MENU_DELETE.get()).on_click(act(ConnectionPanel::confirm_delete_folder)),
+    )
 }
 
 /// "폴더로 옮기기" 하위 메뉴: 맨 위와 옮길 수 있는 폴더(경로로 적는다). 지금 있는 곳은 표시하고 고를 수 없다.
@@ -2410,7 +2504,7 @@ fn move_menu(
             .collect()
     };
     let panel = panel.clone();
-    menu.submenu(MENU_MOVE, window, cx, move |mut menu, _, _| {
+    menu.submenu(MENU_MOVE.get(), window, cx, move |mut menu, _, _| {
         for (label, target) in &targets {
             let (panel, to) = (panel.clone(), target.to);
             menu = menu.item(
@@ -2477,7 +2571,7 @@ fn list_message(store: &Entity<ConnectionStore>, cx: &App) -> Option<AnyElement>
     }
     // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
     store.is_blank().then(|| {
-        Label::new("저장된 연결이 없습니다")
+        Label::new(tr!("저장된 연결이 없습니다", "No saved connections"))
             .id("conn-empty")
             .text_color(theme.muted_foreground)
             .into_any_element()
@@ -2487,7 +2581,9 @@ fn list_message(store: &Entity<ConnectionStore>, cx: &App) -> Option<AnyElement>
 /// 연결 행의 이름. 연결 중이면 그렇다고 붙인다. 연결된 것은 [`connected_dot`]이 알린다.
 fn row_name(name: &str, status: Option<&ConnectionStatus>) -> String {
     match status {
-        Some(ConnectionStatus::Connecting { .. }) => format!("{name} 연결 중…"),
+        Some(ConnectionStatus::Connecting { .. }) => {
+            tr_format!("{name} 연결 중…", "{name} connecting…")
+        }
         _ => name.to_owned(),
     }
 }
@@ -2502,7 +2598,7 @@ fn connected_dot(name: &str, id: impl Into<ElementId>, cx: &App) -> impl IntoEle
         .rounded_full()
         .bg(cx.theme().success)
         .role(Role::Image)
-        .aria_label(format!("{name} 연결됨"))
+        .aria_label(tr_format!("{name} 연결됨", "{name} connected"))
         .test_support()
 }
 
@@ -2520,20 +2616,21 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                 .child(
                     Button::new("conn-panel-collapse")
                         .icon(IconName::PanelLeftClose)
-                        .accessibility_label(COLLAPSE_LABEL)
+                        .accessibility_label(COLLAPSE_LABEL.get())
                         .ghost()
                         .small()
-                        .tooltip(COLLAPSE_TOOLTIP)
+                        .tooltip(COLLAPSE_TOOLTIP.get())
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Collapse))),
                 )
-                .child(Label::new("연결").id("conn-panel-title")),
+                .child(Label::new(tr!("연결", "Connections")).id("conn-panel-title")),
         )
         .child(
             h_flex()
                 .gap_1()
                 .child(
                     Button::new("conn-new")
-                        .label("+ 새 연결")
+                        // 패널이 좁으면 긴 이름은 잘린다. 영어는 옆의 패널 이름(`Connections`)이 무엇을 더하는지 알려 준다.
+                        .label(tr!("+ 새 연결", "+ New"))
                         .disabled(!ready)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let folder = this.place_for_new(cx);
@@ -2543,12 +2640,12 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                 .child(
                     Button::new("conn-more")
                         .label("⋯")
-                        .accessibility_label("더 보기")
-                        .tooltip("더 보기")
+                        .accessibility_label(tr!("더 보기", "More"))
+                        .tooltip(tr!("더 보기", "More"))
                         .disabled(!ready)
                         .dropdown_menu(move |menu, _, _| {
                             let (folder, import) = (panel.clone(), panel.clone());
-                            menu.item(PopupMenuItem::new(MENU_NEW_FOLDER).on_click(
+                            menu.item(PopupMenuItem::new(MENU_NEW_FOLDER.get()).on_click(
                                 move |_, window, cx| {
                                     folder
                                         .update(cx, |panel, cx| {
@@ -2559,7 +2656,7 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                                 },
                             ))
                             .item(
-                                PopupMenuItem::new(MENU_IMPORT).on_click(move |_, _, cx| {
+                                PopupMenuItem::new(MENU_IMPORT.get()).on_click(move |_, _, cx| {
                                     import.update(cx, |_, cx| cx.emit(PanelEvent::Import)).ok();
                                 }),
                             )
@@ -2588,14 +2685,14 @@ struct HiddenOpen {
 
 /// 접은 폴더 안에 열린 연결이 있다는 표시.
 fn folder_open_text(open: usize) -> String {
-    format!("열림 {open}")
+    tr_format!("열림 {open}", "{open} open")
 }
 
 /// 폴더가 있는 곳의 글: 폴더 경로(` / `로 잇는다), 맨 위면 [`TOP_PLACE`].
 fn place_text(list: &ConnectionList, folder: Option<FolderId>) -> String {
     match folder {
         Some(id) => list.path(id).join(" / "),
-        None => TOP_PLACE.to_owned(),
+        None => TOP_PLACE.get().to_owned(),
     }
 }
 
@@ -2637,7 +2734,7 @@ fn slot_element(name: &'static str, slot: usize) -> ElementId {
 /// 측정 모드 연결 행의 이름. 첫 연결은 번호를 붙이지 않는다.
 fn probe_name(index: usize) -> String {
     if index == 0 {
-        PROBE_NAME.to_owned()
+        PROBE_NAME.get().to_owned()
     } else {
         format!("{PROBE_NAME} {}", index + 1)
     }
@@ -2645,7 +2742,8 @@ fn probe_name(index: usize) -> String {
 
 /// 연결 행의 탭 수 표시.
 fn tab_count_text(tabs: usize) -> String {
-    format!("탭 {tabs}")
+    let tabs_en = plural(tabs, "tab", "tabs");
+    tr_format!("탭 {tabs}", "{tabs} {tabs_en}")
 }
 
 /// 연결 행 이름 옆의 트랜잭션 표시. 운영 표시와 같은 색이다.
@@ -2705,11 +2803,11 @@ pub fn row_marks(status: Option<&ConnectionStatus>) -> RowMarks {
         Some(ConnectionStatus::Connected {
             transaction: TransactionStatus::InTransaction,
             ..
-        }) => Some("트랜잭션 안"),
+        }) => Some(tr!("트랜잭션 안", "In transaction")),
         Some(ConnectionStatus::Connected {
             transaction: TransactionStatus::Failed,
             ..
-        }) => Some("실패한 트랜잭션"),
+        }) => Some(tr!("실패한 트랜잭션", "Failed transaction")),
         _ => None,
     };
     let error = match status {
@@ -2760,7 +2858,10 @@ fn node_texts(name: &str, kind: &NodeKind) -> (String, Option<String>) {
 
 /// 실패 행의 문구.
 fn failed_text(reason: &str) -> String {
-    format!("불러오지 못했습니다: {reason} · 누르면 다시 불러옵니다")
+    tr_format!(
+        "불러오지 못했습니다: {reason} · 누르면 다시 불러옵니다",
+        "Could not load: {reason} · Click to try again"
+    )
 }
 
 /// 트리 상태 행의 문구. 트리 연결이 열려 있으면 빈 문자열이다(그 행이 없다).
@@ -2768,10 +2869,16 @@ fn tree_status_text(status: CatalogStatus<'_>) -> String {
     match status {
         CatalogStatus::Connecting | CatalogStatus::Open => String::new(),
         CatalogStatus::Unavailable(reason) => {
-            format!("트리 연결을 열지 못했습니다: {reason} · 다시 연결하면 재시도합니다")
+            tr_format!(
+                "트리 연결을 열지 못했습니다: {reason} · 다시 연결하면 재시도합니다",
+                "Could not open the tree connection: {reason} · Reconnect to try again"
+            )
         }
         CatalogStatus::Lost(reason) => {
-            format!("트리 연결이 끊겼습니다: {reason} · 다시 연결하면 새로 엽니다")
+            tr_format!(
+                "트리 연결이 끊겼습니다: {reason} · 다시 연결하면 새로 엽니다",
+                "The tree connection was lost: {reason} · Reconnect to open a new one"
+            )
         }
     }
 }
@@ -2811,7 +2918,7 @@ impl Render for ConnectionPanel {
             .child(Label::new(status_text(self.status())).id("conn-status"))
             .when(reconnect, |footer| {
                 footer.child(
-                    Label::new(RECONNECT_HINT)
+                    Label::new(RECONNECT_HINT.get())
                         .id("conn-reconnect-hint")
                         .text_color(muted),
                 )
@@ -2826,7 +2933,7 @@ impl Render for ConnectionPanel {
             .children(message)
             .when(no_match, |panel| {
                 panel.child(
-                    Label::new(NO_MATCH_TEXT)
+                    Label::new(NO_MATCH_TEXT.get())
                         .id("conn-search-empty")
                         .text_sm()
                         .text_color(muted),
@@ -2848,7 +2955,7 @@ impl ConnectionPanel {
             .child(
                 single_line_input(&self.search)
                     .id("conn-search")
-                    .aria_label(SEARCH_LABEL)
+                    .aria_label(SEARCH_LABEL.get())
                     .cleanable(true),
             )
             .into_any_element()
@@ -2938,7 +3045,7 @@ impl ConnectionPanel {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .role(Role::Tree)
-            .aria_label(LIST_LABEL)
+            .aria_label(LIST_LABEL.get())
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.on_nav(NavKey::Up, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.on_nav(NavKey::Down, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.on_nav(NavKey::Home, cx)))
@@ -3032,6 +3139,25 @@ mod tests {
                 message: "서버에 연결하지 못했습니다".into()
             }),
             "연결 실패: 서버에 연결하지 못했습니다"
+        );
+    }
+
+    /// 뒤에 붙이는 말까지 영어로 나온다.
+    #[test]
+    fn status_text_in_english() {
+        let status = ConnectionStatus::Connected {
+            name: "Orders".into(),
+            transport: Transport::Plain,
+            access: AccessMode::ReadOnly,
+            tag: ConnectionTag::Production,
+            path: ConnectPath::Ssh,
+            transaction: TransactionStatus::Failed,
+            commit: dadb_core::CommitMode::Manual,
+        };
+        assert_eq!(
+            dadb_core::with_language(dadb_core::Language::English, || status_text(&status)),
+            "Connected: Orders · SSH tunnel · Not encrypted between SSH server and database · \
+             Read-only · Manual commit · Failed transaction (ROLLBACK needed)"
         );
     }
 

@@ -85,7 +85,7 @@ fn shown_sql(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String>
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
-            .try_find_by_label(SAVE_SQL_LABEL)
+            .try_find_by_label(SAVE_SQL_LABEL.get())
             .and_then(|editor| editor.value().map(str::to_owned))
     })
     .unwrap()

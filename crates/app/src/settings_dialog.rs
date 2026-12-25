@@ -31,6 +31,7 @@ use gpui_kit::{
 use crate::build_info;
 use crate::diagnostics::OsVersion;
 use crate::dialog_style::open_dialog;
+use crate::language::width_by_language;
 use crate::settings::{AppSettings, SettingsFile};
 use crate::update::{NewVersion, Source};
 
@@ -38,7 +39,9 @@ use crate::update::{NewVersion, Source};
 const DIALOG_WIDTH: Pixels = px(680.);
 const SECTION_WIDTH: Pixels = px(140.);
 /// `정보`에서 이름(버전, 빌드, OS)의 너비.
-const ABOUT_LABEL_WIDTH: Pixels = px(48.);
+fn about_label_width() -> Pixels {
+    width_by_language(48., 56.)
+}
 
 type LabelSelect = SelectState<SearchableVec<&'static str>>;
 type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
@@ -538,7 +541,7 @@ impl SettingsForm {
                 .gap_2()
                 .child(
                     div()
-                        .w(ABOUT_LABEL_WIDTH)
+                        .w(about_label_width())
                         .flex_none()
                         .text_color(muted)
                         .child(label),

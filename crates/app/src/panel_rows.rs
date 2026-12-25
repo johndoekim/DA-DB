@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use dadb_core::{
     ColumnKey, ConstraintKind, IndexKey, Nullability, ObjectDetail, ObjectGroup, RelationKind,
-    RoutineKind, TriggerEvent, TriggerTiming,
+    RoutineKind, TriggerEvent, TriggerTiming, tr, tr_format,
 };
 
 use crate::catalog_model::CatalogStatus;
@@ -608,11 +608,11 @@ pub fn navigate_found(rows: &[PanelRow], selected: Option<usize>, key: NavKey) -
 /// 관계 종류의 화면 문구.
 pub fn relation_kind_text(kind: RelationKind) -> &'static str {
     match kind {
-        RelationKind::Table => "테이블",
-        RelationKind::PartitionedTable => "파티션 테이블",
-        RelationKind::View => "뷰",
-        RelationKind::MaterializedView => "구체화 뷰",
-        RelationKind::ForeignTable => "외부 테이블",
+        RelationKind::Table => tr!("테이블", "Table"),
+        RelationKind::PartitionedTable => tr!("파티션 테이블", "Partitioned table"),
+        RelationKind::View => tr!("뷰", "View"),
+        RelationKind::MaterializedView => tr!("구체화 뷰", "Materialized view"),
+        RelationKind::ForeignTable => tr!("외부 테이블", "Foreign table"),
     }
 }
 
@@ -628,12 +628,24 @@ pub fn column_detail_text(type_name: &str, nullability: Nullability, key: Column
 /// 폴더(객체 묶음)의 이름.
 pub fn group_text(group: ObjectGroup) -> &'static str {
     match group {
-        ObjectGroup::Functions => "함수",
-        ObjectGroup::Procedures => "프로시저",
-        ObjectGroup::Sequences => "시퀀스",
-        ObjectGroup::Constraints => "제약",
-        ObjectGroup::Indexes => "인덱스",
-        ObjectGroup::Triggers => "트리거",
+        ObjectGroup::Functions => tr!("함수", "Functions"),
+        ObjectGroup::Procedures => tr!("프로시저", "Procedures"),
+        ObjectGroup::Sequences => tr!("시퀀스", "Sequences"),
+        ObjectGroup::Constraints => tr!("제약", "Constraints"),
+        ObjectGroup::Indexes => tr!("인덱스", "Indexes"),
+        ObjectGroup::Triggers => tr!("트리거", "Triggers"),
+    }
+}
+
+/// 객체 하나의 이름 앞에 붙이는 종류. 폴더 이름([`group_text`])은 영어에서 복수라 따로 둔다.
+pub fn group_item_text(group: ObjectGroup) -> &'static str {
+    match group {
+        ObjectGroup::Functions => tr!("함수", "Function"),
+        ObjectGroup::Procedures => tr!("프로시저", "Procedure"),
+        ObjectGroup::Sequences => tr!("시퀀스", "Sequence"),
+        ObjectGroup::Constraints => tr!("제약", "Constraint"),
+        ObjectGroup::Indexes => tr!("인덱스", "Index"),
+        ObjectGroup::Triggers => tr!("트리거", "Trigger"),
     }
 }
 
@@ -644,26 +656,31 @@ pub fn object_detail_text(detail: &ObjectDetail) -> Option<String> {
     Some(match detail {
         ObjectDetail::Routine { kind, arguments } => match kind {
             RoutineKind::Function | RoutineKind::Procedure => format!("({arguments})"),
-            RoutineKind::Aggregate => format!("({arguments}) · 집계"),
-            RoutineKind::Window => format!("({arguments}) · 윈도"),
+            RoutineKind::Aggregate => {
+                tr_format!("({arguments}) · 집계", "({arguments}) · aggregate")
+            }
+            RoutineKind::Window => tr_format!("({arguments}) · 윈도", "({arguments}) · window"),
         },
         ObjectDetail::Sequence => return None,
         ObjectDetail::Index { key, columns } => match key {
-            IndexKey::Primary => format!("기본 키 ({})", list(columns)),
-            IndexKey::Unique => format!("고유 ({})", list(columns)),
+            IndexKey::Primary => tr_format!("기본 키 ({})", "Primary key ({})", list(columns)),
+            IndexKey::Unique => tr_format!("고유 ({})", "Unique ({})", list(columns)),
             IndexKey::Plain => format!("({})", list(columns)),
         },
         ObjectDetail::Constraint { kind, columns } => match kind {
-            ConstraintKind::PrimaryKey => format!("기본 키 ({})", list(columns)),
-            ConstraintKind::Unique => format!("고유 ({})", list(columns)),
-            ConstraintKind::ForeignKey(target) => format!(
+            ConstraintKind::PrimaryKey => {
+                tr_format!("기본 키 ({})", "Primary key ({})", list(columns))
+            }
+            ConstraintKind::Unique => tr_format!("고유 ({})", "Unique ({})", list(columns)),
+            ConstraintKind::ForeignKey(target) => tr_format!(
                 "외래 키 ({}) → {}.{}",
+                "Foreign key ({}) → {}.{}",
                 list(columns),
                 target.schema,
                 target.relation
             ),
-            ConstraintKind::Check => "검사".to_owned(),
-            ConstraintKind::Exclusion => "배제".to_owned(),
+            ConstraintKind::Check => tr!("검사", "Check").to_owned(),
+            ConstraintKind::Exclusion => tr!("배제", "Exclusion").to_owned(),
         },
         ObjectDetail::Trigger { timing, events } => {
             let timing = match timing {

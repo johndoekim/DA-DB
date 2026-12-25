@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 화면에 보이지 않아 한국어만 두는 파일. 크래시 기록은 개발자가 읽고 `scripts/resolve_crash.ps1`이 한국어 이름표로 찾는다.
-const NOT_SHOWN: [&str; 2] = [
+/// 화면에 보이지 않아 한국어만 두는 파일. 취소 측정의 출력은 측정 스크립트가 읽는다. 크래시 기록은 개발자가 읽고 `scripts/resolve_crash.ps1`이 한국어 이름표로 찾는다.
+const NOT_SHOWN: [&str; 3] = [
+    "app/src/cancel_probe.rs",
     "app/src/diagnostics/crash.rs",
     "app/src/diagnostics/redact.rs",
 ];
@@ -20,57 +21,6 @@ const BILINGUAL: [&str; 2] = ["한국어", "Language (언어)"];
 
 /// 화면 글이 아니라 데이터에서 찾는 말. DBeaver 연결 종류의 이름으로 운영 DB인지 짐작한다.
 const LOOKED_UP: [(&str, &str); 1] = [("config/src/dbeaver/plan.rs", "운영")];
-
-/// 아직 옮기지 않은 파일. 다 옮기면 지운다.
-const PENDING: &[&str] = &[
-    "app/src/build_info.rs",
-    "app/src/cancel_probe.rs",
-    "app/src/cell_edit.rs",
-    "app/src/completion_items.rs",
-    "app/src/confirm_dialog.rs",
-    "app/src/conflict_dialog.rs",
-    "app/src/connection_dialog.rs",
-    "app/src/connection_dialog/connection_test.rs",
-    "app/src/connection_dialog/ssh.rs",
-    "app/src/connection_panel.rs",
-    "app/src/connection_store.rs",
-    "app/src/diagnostics/os_version.rs",
-    "app/src/driver_choice.rs",
-    "app/src/export.rs",
-    "app/src/export/format.rs",
-    "app/src/export/text.rs",
-    "app/src/export/xlsx.rs",
-    "app/src/export/zip.rs",
-    "app/src/export_dialog.rs",
-    "app/src/folder_dialog.rs",
-    "app/src/history_recorder.rs",
-    "app/src/history_view.rs",
-    "app/src/history_writer.rs",
-    "app/src/host_key_dialog.rs",
-    "app/src/import_dialog.rs",
-    "app/src/main_view.rs",
-    "app/src/main_view/crash_note.rs",
-    "app/src/main_view/update_note.rs",
-    "app/src/object_panel.rs",
-    "app/src/panel_layout.rs",
-    "app/src/panel_rows.rs",
-    "app/src/query_state.rs",
-    "app/src/result_budget.rs",
-    "app/src/result_filter.rs",
-    "app/src/result_panel.rs",
-    "app/src/result_panel/edit.rs",
-    "app/src/run_guard.rs",
-    "app/src/session.rs",
-    "app/src/sql_editor.rs",
-    "app/src/sql_file.rs",
-    "app/src/sql_tab.rs",
-    "app/src/sql_workspace.rs",
-    "app/src/sql_workspace/external.rs",
-    "app/src/tunnel.rs",
-    "app/src/update.rs",
-    "app/src/update/http.rs",
-    "app/src/value_panel.rs",
-];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -453,12 +403,6 @@ fn every_shown_text_has_both_languages() {
                 .iter()
                 .any(|module| path.starts_with(module) || path.with_extension("") == *module);
         if skipped {
-            continue;
-        }
-        if PENDING.contains(&name.as_str()) {
-            if problems.is_empty() {
-                report.push(format!("{name}: 다 옮겼다. PENDING에서 지운다"));
-            }
             continue;
         }
         let looked_up = |why: &str| {

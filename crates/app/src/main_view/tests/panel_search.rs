@@ -171,7 +171,7 @@ fn no_match_shows_hint(cx: &mut TestAppContext) {
     assert_eq!(names(cx, &view), Vec::<String>::new());
     assert_eq!(
         shown(cx, handle, "conn-search-empty").as_deref(),
-        Some(NO_MATCH_TEXT)
+        Some(NO_MATCH_TEXT.get())
     );
 
     search(cx, handle, &view, "");

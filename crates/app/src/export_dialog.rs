@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use dadb_config::ExportSettings;
-use dadb_core::{CsvSeparator, SqlDialect};
+use dadb_core::{CsvSeparator, SqlDialect, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -59,20 +59,28 @@ impl ExportScope {
     pub const ALL: [Self; 2] = [Self::Result, Self::Rerun];
 
     /// 고르는 상자의 이름.
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Result => "지금 결과",
-            Self::Rerun => "다시 실행해 모든 행",
+            Self::Result => tr!("지금 결과", "Current result"),
+            Self::Rerun => tr!("다시 실행해 모든 행", "Run again for all rows"),
         }
     }
 
     /// 고른 범위의 설명.
-    const fn help(self) -> &'static str {
+    fn help(self) -> &'static str {
         match self {
-            Self::Result => "보이는 열 순서와 필터대로 씁니다. 받을 행이 남았으면 이어 받아 씁니다",
+            Self::Result => tr!(
+                "보이는 열 순서와 필터대로 씁니다. 받을 행이 남았으면 이어 받아 씁니다",
+                "Uses the column order and filters shown. Rows not fetched yet are fetched and \
+                 written too"
+            ),
             Self::Rerun => {
-                "문장을 다시 실행해 표에 받지 않고 모든 행을 파일에 씁니다. 필터는 적용하지만 \
-                 표의 정렬은 반영하지 않습니다"
+                tr!(
+                    "문장을 다시 실행해 표에 받지 않고 모든 행을 파일에 씁니다. 필터는 적용하지만 \
+                     표의 정렬은 반영하지 않습니다",
+                    "Runs the statement again and writes every row to the file without loading it \
+                     into the grid. Filters apply, but the sort order of the grid does not"
+                )
             }
         }
     }
@@ -200,7 +208,7 @@ impl ExportForm {
         let table_text = relation.unwrap_or(&remembered.table).to_owned();
         let table = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("테이블 이름")
+                .placeholder(tr!("테이블 이름", "Table name"))
                 .default_value(table_text)
         });
         // 테이블 이름이 비면 저장 단추를 막는다.
@@ -320,20 +328,35 @@ impl ExportForm {
     /// 형식에 따른 설명 한 줄.
     fn help(&self) -> SharedString {
         match (self.chosen.format, self.dialect) {
-            (ExportFormat::Csv, _) => "첫 줄은 열 이름입니다".into(),
-            (ExportFormat::Json, _) => "행 하나가 객체 하나인 배열입니다(UTF-8)".into(),
-            (ExportFormat::Sql, Some(dialect)) => format!(
+            (ExportFormat::Csv, _) => tr!(
+                "첫 줄은 열 이름입니다",
+                "The first line has the column names"
+            )
+            .into(),
+            (ExportFormat::Json, _) => tr!(
+                "행 하나가 객체 하나인 배열입니다(UTF-8)",
+                "An array with one object per row (UTF-8)"
+            )
+            .into(),
+            (ExportFormat::Sql, Some(dialect)) => tr_format!(
                 "행마다 INSERT 한 문장씩 씁니다. 값과 열 이름은 {} 문법으로 쓰고 테이블 이름은 \
                  입력한 그대로 씁니다",
+                "Writes one INSERT statement per row. Values and column names use {} syntax, and \
+                 the table name is written as you enter it",
                 dialect.label()
             )
             .into(),
-            (ExportFormat::Sql, None) => "어느 연결의 결과인지 알 수 없어 SQL INSERT로 쓸 수 \
-                없습니다"
-                .into(),
-            (ExportFormat::Xlsx, _) => {
-                "첫 행은 열 이름입니다. 1,048,576행이 넘으면 다음 시트에 이어 씁니다".into()
-            }
+            (ExportFormat::Sql, None) => tr!(
+                "어느 연결의 결과인지 알 수 없어 SQL INSERT로 쓸 수 없습니다",
+                "SQL INSERT is not available because the connection of this result is unknown"
+            )
+            .into(),
+            (ExportFormat::Xlsx, _) => tr!(
+                "첫 행은 열 이름입니다. 1,048,576행이 넘으면 다음 시트에 이어 씁니다",
+                "The first row has the column names. Beyond 1,048,576 rows, the data \
+                     continues on the next sheet"
+            )
+            .into(),
         }
     }
 }
@@ -407,24 +430,36 @@ fn select_row(
 impl Render for ExportForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let form = v_flex()
-            .gap_2()
-            .child(select_row("형식", "export-format", &self.format));
+        let form = v_flex().gap_2().child(select_row(
+            tr!("형식", "Format"),
+            "export-format",
+            &self.format,
+        ));
         let form = match self.chosen.format {
             ExportFormat::Csv => form
-                .child(select_row("구분자", "export-separator", &self.separator))
-                .child(select_row("인코딩", "export-encoding", &self.encoding)),
+                .child(select_row(
+                    tr!("구분자", "Delimiter"),
+                    "export-separator",
+                    &self.separator,
+                ))
+                .child(select_row(
+                    tr!("인코딩", "Encoding"),
+                    "export-encoding",
+                    &self.encoding,
+                )),
             ExportFormat::Sql => form.child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(LABEL_WIDTH).flex_none().child("테이블"))
                     .child(
                         div()
-                            .id("export-table")
-                            .flex_1()
-                            .child(single_line_input(&self.table).aria_label("테이블 이름")),
-                    ),
+                            .w(LABEL_WIDTH)
+                            .flex_none()
+                            .child(tr!("테이블", "Table")),
+                    )
+                    .child(div().id("export-table").flex_1().child(
+                        single_line_input(&self.table).aria_label(tr!("테이블 이름", "Table name")),
+                    )),
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,
         };
@@ -435,12 +470,14 @@ impl Render for ExportForm {
                 .text_color(muted),
         );
         match &self.scope {
-            Some(scope) => form.child(select_row("범위", "export-scope", scope)).child(
-                Label::new(self.chosen.scope.help())
-                    .id("export-scope-help")
-                    .text_xs()
-                    .text_color(muted),
-            ),
+            Some(scope) => form
+                .child(select_row(tr!("범위", "Rows"), "export-scope", scope))
+                .child(
+                    Label::new(self.chosen.scope.help())
+                        .id("export-scope-help")
+                        .text_xs()
+                        .text_color(muted),
+                ),
             None => form,
         }
     }
@@ -463,20 +500,20 @@ pub fn open_export_dialog(
         let can_save = form.read(cx).can_save(cx);
         let on_choose = Rc::clone(&on_choose);
         dialog
-            .title("내보내기")
+            .title(tr!("내보내기", "Export"))
             .w(px(460.))
             .child(content.clone())
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("export-cancel")
-                            .label("취소")
+                            .label(tr!("취소", "Cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("export-save")
                             .primary()
-                            .label("저장 위치 고르기…")
+                            .label(tr!("저장 위치 고르기…", "Choose location…"))
                             .disabled(!can_save)
                             .on_click(move |_, window, cx| {
                                 let choice = form.read(cx).choice(cx);

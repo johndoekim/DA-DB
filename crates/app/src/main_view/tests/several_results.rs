@@ -262,7 +262,7 @@ fn exporting_open_result_closes_the_rest(cx: &mut TestAppContext) {
 
     assert_eq!(csv_ids(&path), ids(1..=1_500));
     assert_eq!(tab_labels(cx, &view).len(), 1);
-    assert_eq!(wait_notice(cx, handle), EXPORT_REST_CLOSED_TEXT);
+    assert_eq!(wait_notice(cx, handle), EXPORT_REST_CLOSED_TEXT.get());
     run_sql(cx, handle, &view, "fake rows 4");
     assert_eq!(query_state(cx, &view), QueryState::Done { rows: 4 });
     assert_eq!(executed(&state).len(), 2);

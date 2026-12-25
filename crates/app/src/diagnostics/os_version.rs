@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use dadb_core::tr_format;
+
 /// OS 이름과 버전.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OsVersion {
@@ -22,7 +24,9 @@ impl OsVersion {
     /// 화면에 보일 이름. Windows 11도 버전이 10.0이라 그대로 보이면 헷갈린다. Windows가 쓰는 말(OS 빌드)로 보인다.
     pub fn label(self) -> String {
         match (self.name, self.version) {
-            ("windows", Some([_, _, build])) => format!("Windows 빌드 {build}"),
+            ("windows", Some([_, _, build])) => {
+                tr_format!("Windows 빌드 {build}", "Windows build {build}")
+            }
             _ => self.to_string(),
         }
     }

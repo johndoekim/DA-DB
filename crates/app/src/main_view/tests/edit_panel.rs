@@ -205,7 +205,7 @@ fn edit_button_stays_while_checking(cx: &mut TestAppContext) {
     state.hold_catalog_calls.store(true, Ordering::SeqCst);
 
     click(cx, handle, "value-edit");
-    assert_eq!(wait_notice(cx, handle), EDIT_CHECKING_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_CHECKING_TEXT.get());
     render(cx, handle);
     assert!(exists(cx, handle, "value-edit"));
     assert!(!exists(cx, handle, "value-apply"));
@@ -226,7 +226,7 @@ fn multiline_value_is_edited_in_panel(cx: &mut TestAppContext) {
     // 칸 안 입력란은 여러 줄 값을 고치지 않고 패널로 안내한다.
     pick(cx, handle, &view, 1, MEMO);
     dispatch(cx, handle, &EditCell);
-    assert_eq!(wait_notice(cx, handle), EDIT_MULTILINE_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_MULTILINE_TEXT.get());
     assert_eq!(panel_text(cx, &view), Some(memo));
 
     type_in_panel(cx, handle, &view, "첫 줄");
@@ -248,7 +248,7 @@ fn bytes_and_pretty_text_are_not_edited_in_panel(cx: &mut TestAppContext) {
     pick(cx, handle, &view, 0, AVATAR);
     assert_eq!(
         shown(cx, handle, "value-edit-refusal").as_deref(),
-        Some(EDIT_BYTES_TEXT)
+        Some(EDIT_BYTES_TEXT.get())
     );
     assert!(!exists(cx, handle, "value-apply"));
 
@@ -264,7 +264,7 @@ fn bytes_and_pretty_text_are_not_edited_in_panel(cx: &mut TestAppContext) {
     assert_eq!(panel_text(cx, &view).as_deref(), Some("{\n  \"a\": 1\n}"));
     assert_eq!(
         shown(cx, handle, "value-edit-refusal").as_deref(),
-        Some(EDIT_PRETTY_TEXT)
+        Some(EDIT_PRETTY_TEXT.get())
     );
     assert!(!exists(cx, handle, "value-apply"));
 
@@ -286,7 +286,7 @@ fn long_value_is_edited_only_in_panel(cx: &mut TestAppContext) {
     apply(cx, handle);
     assert_eq!(panel_text(cx, &view), Some(long));
     dispatch(cx, handle, &EditCell);
-    assert_eq!(wait_notice(cx, handle), EDIT_LONG_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_LONG_TEXT.get());
 
     assert_eq!(edit_count(cx, &view), 1);
 }
@@ -321,7 +321,7 @@ fn moving_selection_drops_unapplied_panel_text(cx: &mut TestAppContext) {
 
     pick(cx, handle, &view, 1, NAME_EN);
 
-    assert_eq!(wait_notice(cx, handle), EDIT_PANEL_DROPPED_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_PANEL_DROPPED_TEXT.get());
     assert_eq!(panel_text(cx, &view).as_deref(), Some("user2"));
     assert_eq!(edit_count(cx, &view), 0);
     assert!(disabled(cx, handle, "value-apply"));
@@ -502,7 +502,7 @@ fn read_only_connection_is_not_edited_in_panel(cx: &mut TestAppContext) {
 
     click(cx, handle, "value-edit");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_READ_ONLY_TEXT.get());
     assert!(!exists(cx, handle, "value-apply"));
 }
 
@@ -549,6 +549,6 @@ fn panel_follows_revert_all_and_tells_dropped_text_on_close(cx: &mut TestAppCont
     // 적용하지 않은 글을 둔 채 패널을 닫으면 알린다.
     type_in_panel(cx, handle, &view, "draft");
     press(cx, handle, "f7");
-    assert_eq!(wait_notice(cx, handle), EDIT_PANEL_DROPPED_TEXT);
+    assert_eq!(wait_notice(cx, handle), EDIT_PANEL_DROPPED_TEXT.get());
     assert_eq!(edit_count(cx, &view), 0);
 }

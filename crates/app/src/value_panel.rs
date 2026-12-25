@@ -14,7 +14,8 @@ use std::ops::Range;
 use dadb_config::ValuePanelLayout;
 pub use dadb_config::ValuePanelTab as PanelTab;
 use dadb_core::{
-    ResultRows, ShownValue, VIEW_LIMITS, Value, ValueSize, ValueView, ViewFormat, cut_long_line,
+    ResultRows, ShownValue, Text, VIEW_LIMITS, Value, ValueSize, ValueView, ViewFormat,
+    cut_long_line, plural, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -48,9 +49,15 @@ pub const VALUE_PANEL_MAX_WIDTH: Pixels = px(900.);
 const WRAP_MAX_BYTES: usize = 64 << 10;
 
 /// `값` 탭에 보이는 셀이 없을 때의 안내.
-pub const VALUE_HINT_TEXT: &str = "셀을 선택하면 값이 보입니다";
+pub const VALUE_HINT_TEXT: Text = Text::new(
+    "셀을 선택하면 값이 보입니다",
+    "Select a cell to see its value",
+);
 /// `행` 탭에 보이는 행이 없을 때의 안내.
-pub const RECORD_HINT_TEXT: &str = "셀이나 행을 선택하면 그 행이 보입니다";
+pub const RECORD_HINT_TEXT: Text = Text::new(
+    "셀이나 행을 선택하면 그 행이 보입니다",
+    "Select a cell or row to see the row",
+);
 /// 레코드 보기 한 줄의 높이.
 const RECORD_ROW_HEIGHT: Pixels = px(24.);
 
@@ -579,14 +586,14 @@ fn shown_value(shown: Option<&ShownCell>) -> Option<&ShownValue> {
 /// `line_cut`이면 긴 줄의 앞부분만 넣었다.
 fn edit_refusal(shown: &ShownCell, layout: Layout, line_cut: bool) -> Option<&'static str> {
     match &shown.view {
-        ValueView::Empty(ValueSize::Bytes(_)) => Some(EDIT_BYTES_TEXT),
-        ValueView::Shown(value) if value.format == ViewFormat::Hex => Some(EDIT_BYTES_TEXT),
-        ValueView::Shown(value) if value.truncated || line_cut => Some(EDIT_CUT_TEXT),
+        ValueView::Empty(ValueSize::Bytes(_)) => Some(EDIT_BYTES_TEXT.get()),
+        ValueView::Shown(value) if value.format == ViewFormat::Hex => Some(EDIT_BYTES_TEXT.get()),
+        ValueView::Shown(value) if value.truncated || line_cut => Some(EDIT_CUT_TEXT.get()),
         // 정리한 글자 값(JSON·XML처럼 보이는 글)을 고치면 정리한 글이 저장된다. JSON 값은 정리해도 같은 값이다.
         ValueView::Shown(value)
             if value.pretty.is_some() && layout == Layout::Pretty && !shown.json =>
         {
-            Some(EDIT_PRETTY_TEXT)
+            Some(EDIT_PRETTY_TEXT.get())
         }
         ValueView::Null | ValueView::Empty(ValueSize::Chars(_)) | ValueView::Shown(_) => None,
     }
@@ -621,29 +628,37 @@ fn header_text(name: &str, db_type: &str, view: &ValueView) -> String {
 
 fn size_text(size: ValueSize) -> String {
     match size {
-        ValueSize::Chars(chars) => format!("{}자", with_commas(chars)),
-        ValueSize::Bytes(bytes) => format!("{}바이트", with_commas(bytes)),
+        ValueSize::Chars(chars) => {
+            let characters_en = plural(chars, "character", "characters");
+            tr_format!("{}자", "{} {characters_en}", with_commas(chars))
+        }
+        ValueSize::Bytes(bytes) => {
+            let bytes_en = plural(bytes, "byte", "bytes");
+            tr_format!("{}바이트", "{} {bytes_en}", with_commas(bytes))
+        }
     }
 }
 
 /// 빈 값의 문구. NULL과 가른다.
 fn empty_text(size: ValueSize) -> &'static str {
     match size {
-        ValueSize::Chars(_) => "빈 문자열(길이 0)",
-        ValueSize::Bytes(_) => "빈 바이트열(길이 0)",
+        ValueSize::Chars(_) => tr!("빈 문자열(길이 0)", "Empty string (length 0)"),
+        ValueSize::Bytes(_) => tr!("빈 바이트열(길이 0)", "Empty bytes (length 0)"),
     }
 }
 
 /// 한도를 넘어 앞부분만 보일 때의 알림.
 fn truncated_text(value: &ShownValue) -> String {
     match value.size {
-        ValueSize::Chars(_) => format!(
+        ValueSize::Chars(_) => tr_format!(
             "값이 커서 앞 {} MiB만 보입니다(전체 {})",
+            "The value is large, so only the first {} MiB are shown (total {})",
             VIEW_LIMITS.text_bytes >> 20,
             size_text(value.size)
         ),
-        ValueSize::Bytes(_) => format!(
+        ValueSize::Bytes(_) => tr_format!(
             "값이 커서 앞 {} KiB만 16진수로 보입니다(전체 {})",
+            "The value is large, so only the first {} KiB are shown in hex (total {})",
             VIEW_LIMITS.bytes >> 10,
             size_text(value.size)
         ),
@@ -652,24 +667,34 @@ fn truncated_text(value: &ShownValue) -> String {
 
 /// 긴 줄의 앞부분만 넣었을 때의 알림.
 fn line_cut_text(value: &ShownValue) -> String {
-    format!(
+    tr_format!(
         "줄이 길어 그 줄의 앞 {} KiB까지만 보입니다(전체 {})",
+        "The line is long, so only its first {} KiB are shown (total {})",
         VIEW_LIMITS.line_bytes >> 10,
         size_text(value.size)
     )
 }
 
 /// 패널에서 고치지 않는 값의 안내(#71).
-pub const EDIT_BYTES_TEXT: &str = "바이트 값은 패널에서 편집할 수 없습니다";
-pub const EDIT_CUT_TEXT: &str = "값의 앞부분만 보여 패널에서 편집할 수 없습니다";
-pub const EDIT_PRETTY_TEXT: &str = "정리한 내용은 편집할 수 없습니다. 편집하려면 원문으로 보세요";
+pub const EDIT_BYTES_TEXT: Text = Text::new(
+    "바이트 값은 패널에서 편집할 수 없습니다",
+    "Byte values cannot be edited in the panel",
+);
+pub const EDIT_CUT_TEXT: Text = Text::new(
+    "값의 앞부분만 보여 패널에서 편집할 수 없습니다",
+    "Only the beginning of the value is shown, so it cannot be edited in the panel",
+);
+pub const EDIT_PRETTY_TEXT: Text = Text::new(
+    "정리한 내용은 편집할 수 없습니다. 편집하려면 원문으로 보세요",
+    "Formatted text cannot be edited. Switch to the original text to edit it",
+);
 
 /// 형식 단추의 이름.
 fn format_name(format: ViewFormat) -> &'static str {
     match format {
-        ViewFormat::Json => "JSON 정리",
-        ViewFormat::Xml => "XML 정리",
-        ViewFormat::Text | ViewFormat::Hex => "정리",
+        ViewFormat::Json => tr!("JSON 정리", "Formatted JSON"),
+        ViewFormat::Xml => tr!("XML 정리", "Formatted XML"),
+        ViewFormat::Text | ViewFormat::Hex => tr!("정리", "Formatted"),
     }
 }
 
@@ -684,7 +709,7 @@ impl ValuePanel {
                 // 값을 만드는 동안 안내가 잠깐 보였다 사라지지 않게 한다.
                 return div().id("value-pending").test_support().into_any_element();
             }
-            return Label::new(VALUE_HINT_TEXT)
+            return Label::new(VALUE_HINT_TEXT.get())
                 .id("value-hint")
                 .text_color(muted)
                 .into_any_element();
@@ -720,7 +745,7 @@ impl ValuePanel {
                         .readonly(!editable)
                         .bordered(editable)
                         .h_full()
-                        .aria_label("셀 값"),
+                        .aria_label(tr!("셀 값", "Cell value")),
                 )
             });
         let body = v_flex()
@@ -787,7 +812,7 @@ impl ValuePanel {
                     this.set_layout(Layout::Pretty, cx);
                 })),
             Button::new("value-raw")
-                .label("원문")
+                .label(tr!("원문", "Original"))
                 .ghost()
                 .xsmall()
                 .selected(layout == Layout::Raw)
@@ -803,31 +828,39 @@ impl ValuePanel {
         if editable {
             return vec![
                 Button::new("value-apply")
-                    .label("적용")
+                    .label(tr!("적용", "Apply"))
                     .primary()
                     .xsmall()
                     .disabled(!self.is_dirty())
-                    .tooltip(
+                    .tooltip(tr!(
                         "편집한 내용을 셀에 적용합니다. DB에는 변경 줄의 `저장`으로 저장합니다",
-                    )
+                        "Applies the edited text to the cell. Use `Save` in the changes bar \
+                             to save it to the database"
+                    ))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Apply))),
                 Button::new("value-revert")
-                    .label("되돌리기")
+                    .label(tr!("되돌리기", "Discard"))
                     .ghost()
                     .xsmall()
                     .disabled(!self.is_dirty())
-                    .tooltip("적용하지 않은 내용을 버립니다")
+                    .tooltip(tr!(
+                        "적용하지 않은 내용을 버립니다",
+                        "Discards text that was not applied"
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
             ];
         }
         if self.editing == CellEditing::CanAsk && can_edit {
             return vec![
                 Button::new("value-edit")
-                    .label("편집")
-                    .accessibility_label("값 편집")
+                    .label(tr!("편집", "Edit"))
+                    .accessibility_label(tr!("값 편집", "Edit value"))
                     .ghost()
                     .xsmall()
-                    .tooltip("이 셀을 편집할 수 있는지 확인합니다")
+                    .tooltip(tr!(
+                        "이 셀을 편집할 수 있는지 확인합니다",
+                        "Checks whether this cell can be edited"
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.after_fill = AfterFill::FocusEditor;
                         cx.emit(PanelEvent::BeginEdit);
@@ -841,7 +874,7 @@ impl ValuePanel {
     fn render_record(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let Some(record) = &self.record else {
-            return Label::new(RECORD_HINT_TEXT)
+            return Label::new(RECORD_HINT_TEXT.get())
                 .id("record-hint")
                 .text_color(muted)
                 .into_any_element();
@@ -864,16 +897,28 @@ impl ValuePanel {
                     .items_center()
                     .text_sm()
                     .child(
-                        Label::new(format!("{}번째 행", with_commas(record.shown_row + 1)))
-                            .id("record-header")
-                            .text_color(muted),
+                        Label::new(tr_format!(
+                            "{}번째 행",
+                            "Row {}",
+                            with_commas(record.shown_row + 1)
+                        ))
+                        .id("record-header")
+                        .text_color(muted),
                     )
                     .child(
                         h_flex()
                             .ml_auto()
                             .gap_1()
-                            .child(step("record-previous", "이전 행", RowStep::Previous))
-                            .child(step("record-next", "다음 행", RowStep::Next)),
+                            .child(step(
+                                "record-previous",
+                                tr!("이전 행", "Previous row"),
+                                RowStep::Previous,
+                            ))
+                            .child(step(
+                                "record-next",
+                                tr!("다음 행", "Next row"),
+                                RowStep::Next,
+                            )),
                     ),
             )
             .child(
@@ -981,11 +1026,11 @@ impl Render for ValuePanel {
                         PanelTab::Value => 0,
                         PanelTab::Record => 1,
                     })
-                    .child(tab_item().label("값"))
-                    .child(tab_item().label("행"))
+                    .child(tab_item().label(tr!("값", "Value")))
+                    .child(tab_item().label(tr!("행", "Row")))
                     .suffix(
                         Button::new("value-panel-close")
-                            .label("닫기")
+                            .label(tr!("닫기", "Close"))
                             .ghost()
                             .xsmall()
                             .on_click(|_, _, cx| ValuePanelState::close(cx)),
@@ -1079,7 +1124,7 @@ mod tests {
                 Layout::Raw,
                 false
             ),
-            Some(EDIT_BYTES_TEXT)
+            Some(EDIT_BYTES_TEXT.get())
         );
         assert_eq!(
             refusal(
@@ -1088,7 +1133,7 @@ mod tests {
                 Layout::Raw,
                 false
             ),
-            Some(EDIT_BYTES_TEXT)
+            Some(EDIT_BYTES_TEXT.get())
         );
         // 앞부분만 만든 값, 긴 줄의 앞부분만 넣은 글.
         assert_eq!(
@@ -1098,18 +1143,18 @@ mod tests {
                 Layout::Raw,
                 false
             ),
-            Some(EDIT_CUT_TEXT)
+            Some(EDIT_CUT_TEXT.get())
         );
         assert_eq!(
             refusal(plain(), false, Layout::Raw, true),
-            Some(EDIT_CUT_TEXT)
+            Some(EDIT_CUT_TEXT.get())
         );
         // 정리한 글: JSON 값만 고친다. 글자 값은 원문으로 보면 고친다.
         let json_text = || text_view(pretty, ViewFormat::Json, false);
         assert_eq!(refusal(json_text(), true, Layout::Pretty, false), None);
         assert_eq!(
             refusal(json_text(), false, Layout::Pretty, false),
-            Some(EDIT_PRETTY_TEXT)
+            Some(EDIT_PRETTY_TEXT.get())
         );
         assert_eq!(refusal(json_text(), false, Layout::Raw, false), None);
     }

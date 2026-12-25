@@ -8,8 +8,8 @@ use std::io::{self, Write};
 
 use dadb_core::{
     ColumnInfo, UtcOffsetSource, Value, XLSX_CONTENT_TYPES, XLSX_MAX_COLUMNS, XLSX_MAX_ROWS,
-    XLSX_ROOT_RELS, XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell, write_xlsx_cell,
-    write_xlsx_header, xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
+    XLSX_ROOT_RELS, XLSX_SHEET_END, XLSX_SHEET_START, XLSX_STYLES, XlsxCell, tr, tr_format,
+    write_xlsx_cell, write_xlsx_header, xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
 };
 
 use super::format::WriteNotes;
@@ -21,9 +21,9 @@ const SHEET_BYTES: u64 = u32::MAX as u64 - 1024;
 /// 시트 이름: `결과`, `결과 2`, ….
 fn sheet_name(index: usize) -> String {
     if index == 0 {
-        "결과".to_owned()
+        tr!("결과", "Results").to_owned()
     } else {
-        format!("결과 {}", index + 1)
+        tr_format!("결과 {}", "Results {}", index + 1)
     }
 }
 
@@ -84,8 +84,9 @@ impl<W: Write> XlsxBody<W> {
         cols: &[usize],
     ) -> io::Result<()> {
         if cols.len() > XLSX_MAX_COLUMNS {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(tr_format!(
                 "XLSX에는 {XLSX_MAX_COLUMNS}열까지 쓸 수 있습니다(결과는 {}열)",
+                "XLSX files can have up to {XLSX_MAX_COLUMNS} columns (the result has {})",
                 cols.len()
             )));
         }
@@ -126,9 +127,10 @@ impl<W: Write> XlsxBody<W> {
         self.line.push_str("</row>");
         if self.zip.entry_size() + self.line.len() as u64 > SHEET_BYTES {
             if self.row <= 1 {
-                return Err(io::Error::other(
+                return Err(io::Error::other(tr!(
                     "행 하나가 XLSX 시트 크기 한도(4 GiB)를 넘습니다",
-                ));
+                    "A single row exceeds the XLSX sheet size limit (4 GiB)"
+                )));
             }
             // 행 번호가 바뀌므로 다음 시트에서 다시 만든다.
             self.open_sheet()?;

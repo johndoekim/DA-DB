@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dadb_core::{
-    EditSqlError, EditTarget, InsertSql, Reread, ResultRows, RowChange, Sameness, SqlDialect,
+    EditSqlError, EditTarget, InsertSql, Reread, ResultRows, RowChange, Sameness, SqlDialect, Text,
     UtcOffsetSource, Value, same_name, sameness, shows_type_only,
 };
 
@@ -21,13 +21,13 @@ pub const SAVE_LIMIT: usize = 1_000;
 pub const CELL_EDITOR_MAX_BYTES: usize = 4 << 10;
 
 /// 칸 안 입력란의 접근성 이름.
-pub const EDITOR_LABEL: &str = "셀 값 편집";
+pub const EDITOR_LABEL: Text = Text::new("셀 값 편집", "Edit cell value");
 /// 새 행(#104) 칸 입력란의 접근성 이름. 화면 낭독기가 받은 행의 칸과 구별하게 한다.
-pub const NEW_ROW_EDITOR_LABEL: &str = "새 행 값 편집";
+pub const NEW_ROW_EDITOR_LABEL: Text = Text::new("새 행 값 편집", "Edit new row value");
 /// 새 행(#104)에서 값을 주지 않은 칸의 글. 그 열은 `INSERT`에서 빠져 DB 기본값이 된다.
-pub const DEFAULT_CELL_TEXT: &str = "기본값";
+pub const DEFAULT_CELL_TEXT: Text = Text::new("기본값", "Default");
 /// 새 행을 더하는 단추와 메뉴 항목의 이름(#104).
-pub const ADD_ROW_LABEL: &str = "행 추가";
+pub const ADD_ROW_LABEL: Text = Text::new("행 추가", "Add row");
 
 /// 결과 열마다 변경을 쌓을 열 번호. 고칠 수 없는 열(테이블 열이 아님)은 `None`이고, 같은 테이블 열이 여럿이면 앞 열
 /// 번호다.

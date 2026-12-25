@@ -19,6 +19,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use dadb_core::{tr, tr_format};
+
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
 const UTF16_BE_BOM: &[u8] = &[0xFE, 0xFF];
@@ -173,9 +175,15 @@ impl fmt::Display for EncodeError {
         match self {
             Self::Unmappable { encoding, ch } => write!(
                 f,
-                "{}로 쓸 수 없는 글자('{ch}')가 있습니다. 다른 이름으로 저장해도 인코딩은 \
-                 같습니다. 그 글자를 지우거나 내용을 새 탭에 붙여 넣어 UTF-8로 저장하세요",
-                encoding.shown().unwrap_or("UTF-8")
+                "{}",
+                tr_format!(
+                    "{}로 쓸 수 없는 글자('{ch}')가 있습니다. 다른 이름으로 저장해도 인코딩은 \
+                     같습니다. 그 글자를 지우거나 내용을 새 탭에 붙여 넣어 UTF-8로 저장하세요",
+                    "The text has a character ('{ch}') that {} cannot store. Save as keeps the \
+                     same encoding. Remove the character, or paste the text into a new tab and \
+                     save it as UTF-8",
+                    encoding.shown().unwrap_or("UTF-8")
+                )
             ),
         }
     }
@@ -184,14 +192,30 @@ impl fmt::Display for EncodeError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "파일을 읽지 못했습니다: {err}"),
-            Self::UnknownEncoding => f.write_str("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있습니다"),
-            Self::Directory => f.write_str("폴더는 열 수 없습니다"),
+            Self::Io(err) => write!(
+                f,
+                "{}",
+                tr_format!(
+                    "파일을 읽지 못했습니다: {err}",
+                    "Could not read the file: {err}"
+                )
+            ),
+            Self::UnknownEncoding => f.write_str(tr!(
+                "UTF-8, UTF-16(BOM), CP949 파일만 열 수 있습니다",
+                "Only UTF-8, UTF-16 (BOM) and CP949 files can be opened"
+            )),
+            Self::Directory => {
+                f.write_str(tr!("폴더는 열 수 없습니다", "Folders cannot be opened"))
+            }
             Self::TooLarge { bytes, limit } => write!(
                 f,
-                "파일이 너무 큽니다({}). {}까지 열 수 있습니다",
-                megabytes(*bytes),
-                megabytes(*limit)
+                "{}",
+                tr_format!(
+                    "파일이 너무 큽니다({}). {}까지 열 수 있습니다",
+                    "The file is too large ({}). Files up to {} can be opened",
+                    megabytes(*bytes),
+                    megabytes(*limit)
+                )
             ),
         }
     }

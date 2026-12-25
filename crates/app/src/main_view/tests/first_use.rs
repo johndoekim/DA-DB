@@ -1,5 +1,6 @@
 //! 처음 쓰는 화면(#146): 저장된 연결이 없을 때의 안내와 빈 결과 자리의 글.
 
+use dadb_core::{Language, with_language};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, px, size};
 
@@ -95,6 +96,16 @@ fn empty_result_says_why(cx: &mut TestAppContext) {
 /// 창이 좁아 연결 패널이 가장 좁을 때도 머리글의 단추가 패널 안에 있다.
 #[gpui_kit::test]
 fn panel_header_fits_in_a_narrow_window(cx: &mut TestAppContext) {
+    assert_header_fits(cx);
+}
+
+/// 영어는 이름과 단추가 더 길다(#152).
+#[gpui_kit::test]
+fn english_panel_header_fits_in_a_narrow_window(cx: &mut TestAppContext) {
+    with_language(Language::English, || assert_header_fits(cx));
+}
+
+fn assert_header_fits(cx: &mut TestAppContext) {
     let (handle, _view, _state, _fx) = connected(cx);
     cx.simulate_window_resize(handle, size(px(900.), px(620.)));
 

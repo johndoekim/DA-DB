@@ -523,7 +523,7 @@ fn late_prompt_does_not_open_over_another_dialog(cx: &mut TestAppContext) {
     settle(cx, |cx| {
         connection_status(cx, &view)
             == ConnectionStatus::Failed {
-                message: PROMPT_BLOCKED_TEXT.to_owned(),
+                message: PROMPT_BLOCKED_TEXT.get().to_owned(),
             }
     });
     assert!(!exists(cx, handle, "conn-prompt-connect"));
@@ -546,14 +546,14 @@ fn result_budget_holds_back_next_chunk(cx: &mut TestAppContext) {
     let_settle(cx);
     assert_eq!(row_count(cx, &view), CHUNK_ROWS);
     let status = status_line(cx, handle).unwrap_or_default();
-    assert!(status.ends_with(BUDGET_HELD_TEXT), "{status}");
+    assert!(status.ends_with(BUDGET_HELD_TEXT.get()), "{status}");
 
     budget.set_limit(usize::MAX);
     scroll_live_to(cx, handle, &view, 700);
     settle(cx, |cx| row_count(cx, &view) == 2 * CHUNK_ROWS);
     assert!(budget.used() > first);
     let status = status_line(cx, handle).unwrap_or_default();
-    assert!(!status.contains(BUDGET_HELD_TEXT), "{status}");
+    assert!(!status.contains(BUDGET_HELD_TEXT.get()), "{status}");
 
     // 열린 결과(`fake …`는 쓰기로 분류된다)를 닫아 다시 실행이 확인 없이 가게 한다. 받은 행은 남는다.
     click(cx, handle, "cancel-query");
@@ -649,7 +649,7 @@ fn blocked_prompt_on_open_connection_keeps_session(cx: &mut TestAppContext) {
     release.send(()).unwrap();
 
     settle(cx, |cx| {
-        shown(cx, handle, "result-notice").as_deref() == Some(PROMPT_BLOCKED_TEXT)
+        shown(cx, handle, "result-notice").as_deref() == Some(PROMPT_BLOCKED_TEXT.get())
     });
     assert_eq!(connected_name(cx, &view).as_deref(), Some("키체인 PG"));
     assert!(!exists(cx, handle, "conn-prompt-connect"));

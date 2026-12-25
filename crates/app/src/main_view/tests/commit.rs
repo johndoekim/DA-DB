@@ -107,7 +107,7 @@ fn rerun_in_transaction_drains_open_result(cx: &mut TestAppContext) {
     assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some(QUEUED_TEXT)
+        Some(QUEUED_TEXT.get())
     );
     assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(state.read_rows.load(Ordering::SeqCst), 5_010);
@@ -235,7 +235,10 @@ fn commit_shortcut_of_failed_transaction_tells_rollback(cx: &mut TestAppContext)
     press(cx, handle, "ctrl-shift-c");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    assert_eq!(notice(cx, handle).as_deref(), Some(COMMIT_ROLLED_BACK_TEXT));
+    assert_eq!(
+        notice(cx, handle).as_deref(),
+        Some(COMMIT_ROLLED_BACK_TEXT.get())
+    );
     assert!(!conn_status(cx, handle).contains("트랜잭션"));
 }
 
@@ -320,7 +323,10 @@ fn cancel_that_rolls_back_transaction_is_told(cx: &mut TestAppContext) {
         matches!(query_state(cx, &view), QueryState::Cancelled { .. })
     });
 
-    assert_eq!(notice(cx, handle).as_deref(), Some(CANCEL_ROLLED_BACK_TEXT));
+    assert_eq!(
+        notice(cx, handle).as_deref(),
+        Some(CANCEL_ROLLED_BACK_TEXT.get())
+    );
     assert!(!conn_status(cx, handle).contains("트랜잭션"));
 }
 
@@ -371,7 +377,9 @@ fn draining_write_is_losing_work(cx: &mut TestAppContext) {
     ));
     // 쓰기 결과라 취소하지 않고 남은 행을 받아서 버린다. 남은 행은 붙잡혀 있어 버리기가 끝나지 않는다.
     super::type_and_run(cx, handle, &view, "select fake rows 1");
-    settle(cx, |cx| notice(cx, handle).as_deref() == Some(QUEUED_TEXT));
+    settle(cx, |cx| {
+        notice(cx, handle).as_deref() == Some(QUEUED_TEXT.get())
+    });
 
     press_connect(cx, handle, 0);
     wait_shown(cx, handle, "losing-confirm");

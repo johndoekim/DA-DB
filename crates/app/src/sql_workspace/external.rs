@@ -15,6 +15,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use dadb_core::tr_format;
 use gpui_kit::{Context, Window};
 
 use super::{SaveWhen, SqlWorkspace, WORKER_STOPPED, clamp_cursor, open_notice};
@@ -54,7 +55,11 @@ fn verdict(
 
 /// 고친 내용이 있는 탭의 파일을 다른 프로그램이 바꿨다는 알림.
 pub(super) fn changed_outside(path: &Path) -> String {
-    format!("다른 프로그램이 파일을 바꿨습니다({})", file_name(path))
+    tr_format!(
+        "다른 프로그램이 파일을 바꿨습니다({})",
+        "Another program changed the file ({})",
+        file_name(path)
+    )
 }
 
 /// 탭 하나의 파일을 본 결과. 파일 스레드에서 만든다.
@@ -168,13 +173,17 @@ impl SqlWorkspace {
                 (Verdict::Missing, _) => {
                     tab.file.modified = true;
                     tab.external = ExternalChange::Missing;
-                    tab.file_note = Some(FileNote::problem(format!(
-                        "파일이 없어졌습니다({name}). 저장하면 다시 만듭니다"
+                    tab.file_note = Some(FileNote::problem(tr_format!(
+                        "파일이 없어졌습니다({name}). 저장하면 다시 만듭니다",
+                        "The file no longer exists ({name}). Saving creates it again"
                     )));
                     changed = true;
                 }
                 (Verdict::Reload(_), Some(Ok(sql))) => {
-                    let reloaded = format!("다른 프로그램이 바꾼 파일을 다시 읽었습니다({name})");
+                    let reloaded = tr_format!(
+                        "다른 프로그램이 바꾼 파일을 다시 읽었습니다({name})",
+                        "Reloaded the file that another program changed ({name})"
+                    );
                     let warning = open_notice(&path, &sql);
                     if self.apply_reload(key, &path, &sql, window, cx) {
                         let notice = match warning {
@@ -189,8 +198,9 @@ impl SqlWorkspace {
                 }
                 (Verdict::Reload(seen), Some(Err(err))) => {
                     tab.external = ExternalChange::Waiting(seen);
-                    tab.file_note = Some(FileNote::problem(format!(
-                        "다른 프로그램이 바꾼 파일을 다시 읽지 못했습니다({name}): {err}"
+                    tab.file_note = Some(FileNote::problem(tr_format!(
+                        "다른 프로그램이 바꾼 파일을 다시 읽지 못했습니다({name}): {err}",
+                        "Could not reload the file that another program changed ({name}): {err}"
                     )));
                 }
                 // 고친 내용이 생겼다(다시 읽을 때는 없었다). 읽은 글은 버린다.
@@ -249,9 +259,13 @@ impl SqlWorkspace {
                 return;
             }
             Some(Err(err)) => err.to_string(),
-            None => WORKER_STOPPED.to_owned(),
+            None => WORKER_STOPPED.get().to_owned(),
         };
-        let text = format!("다시 읽지 못했습니다({}): {why}", file_name(path));
+        let text = tr_format!(
+            "다시 읽지 못했습니다({}): {why}",
+            "Could not reload the file ({}): {why}",
+            file_name(path)
+        );
         self.fail(key, text, cx);
     }
 

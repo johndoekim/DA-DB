@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use dadb_core::{
     AccessMode, Risk, RiskKind, SqlDialect, TransactionStatus, find_risks, is_read_only_sql,
-    lifts_read_only,
+    lifts_read_only, tr,
 };
 
 /// 확인 창에 보이는 문장 미리 보기의 줄 수.
@@ -255,12 +255,27 @@ pub fn losing_work<'a>(
 /// 판정 하나의 확인 창 문구. 대상 이름을 알면 `: {대상}`을 붙인다.
 pub fn risk_text(risk: &Risk) -> String {
     let text = match risk.kind {
-        RiskKind::UpdateWithoutWhere => "WHERE 없는 UPDATE라 모든 행을 바꿉니다",
-        RiskKind::DeleteWithoutWhere => "WHERE 없는 DELETE라 모든 행을 지웁니다",
-        RiskKind::Drop => "DROP으로 객체를 지웁니다",
-        RiskKind::Truncate => "TRUNCATE로 모든 행을 지웁니다",
-        RiskKind::DropColumn => "열을 지웁니다. 열의 데이터도 사라집니다",
-        RiskKind::DoBlock => "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있습니다",
+        RiskKind::UpdateWithoutWhere => tr!(
+            "WHERE 없는 UPDATE라 모든 행을 바꿉니다",
+            "UPDATE without WHERE changes every row"
+        ),
+        RiskKind::DeleteWithoutWhere => tr!(
+            "WHERE 없는 DELETE라 모든 행을 지웁니다",
+            "DELETE without WHERE deletes every row"
+        ),
+        RiskKind::Drop => tr!("DROP으로 객체를 지웁니다", "DROP deletes the object"),
+        RiskKind::Truncate => tr!(
+            "TRUNCATE로 모든 행을 지웁니다",
+            "TRUNCATE deletes every row"
+        ),
+        RiskKind::DropColumn => tr!(
+            "열을 지웁니다. 열의 데이터도 사라집니다",
+            "Drops a column. The data in the column is lost too"
+        ),
+        RiskKind::DoBlock => tr!(
+            "DO 블록 안에 UPDATE·DELETE·DROP·TRUNCATE가 있습니다",
+            "The DO block contains UPDATE, DELETE, DROP or TRUNCATE"
+        ),
     };
     match &risk.target {
         Some(target) => format!("{text}: {target}"),

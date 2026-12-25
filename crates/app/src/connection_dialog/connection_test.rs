@@ -15,29 +15,39 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
     TypedSecrets, build_profile, secret_changes,
 };
-use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind};
+use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind, Text, tr, tr_format};
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    Styled as _, Task, Window, px,
+    Styled as _, Task, Window,
 };
 
 use super::{ConnectionForm, input, wide_field};
 use crate::connection_panel::connect_error_text;
 use crate::connection_store::SecretRead;
+use crate::language::width_by_language;
 use crate::session;
 use crate::tunnel::{TunnelOpener, TunnelRequest};
 
 /// 성공한 테스트의 결과 글.
-pub const TEST_PASSED_TEXT: &str = "연결했습니다";
+pub const TEST_PASSED_TEXT: Text = Text::new("연결했습니다", "Connected");
 /// 테스트에만 쓰는 비밀값 칸 아래의 안내.
-const ASKED_HELP: &str = "저장하지 않습니다. 비워 두면 빈 값으로 테스트합니다";
-/// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호")가 들어간다.
-const ASKED_LABEL_WIDTH: Pixels = px(168.);
+const ASKED_HELP: Text = Text::new(
+    "저장하지 않습니다. 비워 두면 빈 값으로 테스트합니다",
+    "This is not saved. If left empty, the test uses an empty value",
+);
+/// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호", "SSH key passphrase for the
+/// test")가 들어간다.
+fn asked_label_width() -> Pixels {
+    width_by_language(168., 202.)
+}
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
-const NO_DRIVER_TEXT: &str = "이 빌드에 없는 드라이버라 연결해 볼 수 없습니다";
+const NO_DRIVER_TEXT: Text = Text::new(
+    "이 빌드에 없는 드라이버라 연결해 볼 수 없습니다",
+    "Cannot test the connection because its driver is not in this build",
+);
 
 /// 테스트한 입력. 바뀌면 결과를 버린다. 비밀값은 글 대신 해시로 든다.
 #[derive(PartialEq, Eq)]
@@ -169,7 +179,7 @@ impl ConnectionForm {
         let muted = cx.theme().muted_foreground;
         let fields = self.asked.iter().map(|(kind, state)| {
             wide_field(
-                ASKED_LABEL_WIDTH,
+                asked_label_width(),
                 asked_label(*kind),
                 asked_field_id(*kind),
                 state,
@@ -186,7 +196,7 @@ impl ConnectionForm {
                 }))
                 .children(fields)
                 .child(
-                    Label::new(ASKED_HELP)
+                    Label::new(ASKED_HELP.get())
                         .id("conn-form-test-asked-help")
                         .text_xs()
                         .text_color(muted),
@@ -240,7 +250,7 @@ impl ConnectionForm {
         let (driver, profile) = match (driver, profile) {
             (Some(driver), Some(Ok(profile))) => (driver, profile),
             (None, _) | (_, None) => {
-                self.finish(key, TestOutcome::Failed(NO_DRIVER_TEXT.into()), cx);
+                self.finish(key, TestOutcome::Failed(NO_DRIVER_TEXT.get().into()), cx);
                 return;
             }
             (Some(_), Some(Err(err))) => {
@@ -342,9 +352,11 @@ struct TestSecrets {
 /// 테스트에만 쓰는 칸의 이름표. 폼의 꺼진 비밀번호 칸과 이름이 갈려야 한다.
 fn asked_label(kind: SecretKind) -> &'static str {
     match kind {
-        SecretKind::Password => "테스트에 쓸 비밀번호",
-        SecretKind::SshPassword => "테스트에 쓸 SSH 비밀번호",
-        SecretKind::SshPassphrase => "테스트에 쓸 SSH 키 암호",
+        SecretKind::Password => tr!("테스트에 쓸 비밀번호", "Password for the test"),
+        SecretKind::SshPassword => tr!("테스트에 쓸 SSH 비밀번호", "SSH password for the test"),
+        SecretKind::SshPassphrase => {
+            tr!("테스트에 쓸 SSH 키 암호", "SSH key passphrase for the test")
+        }
     }
 }
 
@@ -372,7 +384,11 @@ async fn connect_once(
             // 저장된 값이 없다: 빈 값으로 연결한다(저장된 연결도 그렇게 연결하다 묻는다).
             Ok(None) => {}
             Err(err) => {
-                let text = format!("키체인에서 {}를 읽지 못했습니다: {err}", kind.label());
+                let text = tr_format!(
+                    "키체인에서 {}를 읽지 못했습니다: {err}",
+                    "Could not read the {} from the keychain: {err}",
+                    kind.label()
+                );
                 return TestOutcome::Failed(text.into());
             }
         }
@@ -399,10 +415,14 @@ async fn connect_once(
 /// 실패 글. 처음 보는 호스트 키는 믿을 곳(저장한 뒤 연결)을 알린다.
 fn failure_text(err: &ConnectError) -> String {
     match err {
-        ConnectError::Ssh(SshFailure::UnknownHostKey(key)) => format!(
+        ConnectError::Ssh(SshFailure::UnknownHostKey(key)) => tr_format!(
             "처음 보는 SSH 서버입니다({}:{}, 지문 {}). 저장한 뒤 연결하면 호스트 키를 확인하고 \
              신뢰할 수 있습니다",
-            key.host, key.port, key.fingerprint
+            "This SSH server is unknown ({}:{}, fingerprint {}). Save and connect to verify its \
+             host key and trust it",
+            key.host,
+            key.port,
+            key.fingerprint
         ),
         err => connect_error_text(err),
     }

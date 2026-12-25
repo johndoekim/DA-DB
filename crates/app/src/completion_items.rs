@@ -15,10 +15,10 @@ use dadb_config::CompletionSettings;
 use dadb_core::{
     CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, FunctionKind,
     KeywordCase, ObjectDetail, ObjectGroup, Place, RelationKind, RelationPlace, RelationRef,
-    RelationRole, RelationSource, RoutineKind, SqlDialect, StarSources, StatementIndex,
+    RelationRole, RelationSource, RoutineKind, SqlDialect, StarSources, StatementIndex, Text,
     builtin_functions, builtin_types, completion_keywords, completion_site, display_label,
-    is_exact_match, is_function_keyword, quote_identifier, rank_candidates, same_name,
-    suggest_alias, type_may_be_omitted,
+    is_exact_match, is_function_keyword, plural, quote_identifier, rank_candidates, same_name,
+    suggest_alias, tr, tr_format, type_may_be_omitted,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -34,16 +34,16 @@ pub const MAX_ITEMS: usize = 500;
 const LABEL_CHARS: usize = 128;
 
 /// 설명 글자.
-const KEYWORD_DETAIL: &str = "키워드";
-const TYPE_DETAIL: &str = "타입";
-const SCHEMA_DETAIL: &str = "스키마";
+const KEYWORD_DETAIL: Text = Text::new("키워드", "keyword");
+const TYPE_DETAIL: Text = Text::new("타입", "type");
+const SCHEMA_DETAIL: Text = Text::new("스키마", "schema");
 /// 문장에 나왔지만 트리에서 찾지 못한 관계.
-const UNKNOWN_RELATION_DETAIL: &str = "관계";
+const UNKNOWN_RELATION_DETAIL: Text = Text::new("관계", "relation");
 /// CTE와 파생 테이블, 그 열의 설명(#65 25-14).
 const CTE_DETAIL: &str = "CTE";
-const DERIVED_DETAIL: &str = "서브쿼리";
+const DERIVED_DETAIL: Text = Text::new("서브쿼리", "subquery");
 /// `*` 펼치기 후보의 설명(#65 25-12).
-const STAR_DETAIL: &str = "모든 열";
+const STAR_DETAIL: Text = Text::new("모든 열", "all columns");
 
 /// 메뉴를 띄운 방법.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,9 +324,9 @@ struct Style {
 
 fn function_kind_text(kind: FunctionKind) -> &'static str {
     match kind {
-        FunctionKind::Scalar => "함수",
-        FunctionKind::Aggregate => "집계 함수",
-        FunctionKind::Window => "창 함수",
+        FunctionKind::Scalar => tr!("함수", "function"),
+        FunctionKind::Aggregate => tr!("집계 함수", "aggregate function"),
+        FunctionKind::Window => tr!("창 함수", "window function"),
     }
 }
 
@@ -335,7 +335,11 @@ fn user_function_detail(arguments: &str, overloads: usize) -> String {
     let arguments = display_label(arguments, LABEL_CHARS);
     match overloads {
         0 | 1 => format!("({arguments})"),
-        _ => format!("({arguments}) 외 {}개", overloads - 1),
+        _ => tr_format!(
+            "({arguments}) 외 {}개",
+            "({arguments}) and {} more",
+            overloads - 1
+        ),
     }
 }
 
@@ -360,7 +364,7 @@ fn describe(
             let keyword = keyword_case.apply(name);
             (
                 keyword.clone().into_owned(),
-                KEYWORD_DETAIL.to_owned(),
+                KEYWORD_DETAIL.get().to_owned(),
                 format!("{keyword}{space}"),
             )
         }
@@ -376,7 +380,7 @@ fn describe(
             let type_name = keyword_case.apply(name);
             (
                 type_name.clone().into_owned(),
-                TYPE_DETAIL.to_owned(),
+                TYPE_DETAIL.get().to_owned(),
                 format!("{type_name}{space}"),
             )
         }
@@ -388,7 +392,11 @@ fn describe(
             user_function_detail(arguments, *overloads),
             format!("{}{paren}", quoted()),
         ),
-        Kind::Schema => (label(), SCHEMA_DETAIL.to_owned(), format!("{}.", quoted())),
+        Kind::Schema => (
+            label(),
+            SCHEMA_DETAIL.get().to_owned(),
+            format!("{}.", quoted()),
+        ),
         Kind::Relation { kind, alias } => {
             let insert = if *alias && table_alias {
                 format!(
@@ -403,7 +411,11 @@ fn describe(
         }
         Kind::StatementAlias { relation } => (
             label(),
-            format!("별칭 · {}", display_label(relation, LABEL_CHARS)),
+            tr_format!(
+                "별칭 · {}",
+                "alias · {}",
+                display_label(relation, LABEL_CHARS)
+            ),
             format!("{}{space}", quoted()),
         ),
         Kind::StatementRelation { detail } => (
@@ -586,7 +598,7 @@ fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
 fn derived_detail(kind: DerivedKind) -> &'static str {
     match kind {
         DerivedKind::Cte => CTE_DETAIL,
-        DerivedKind::Subquery => DERIVED_DETAIL,
+        DerivedKind::Subquery => DERIVED_DETAIL.get(),
     }
 }
 
@@ -940,13 +952,31 @@ fn statement_names<'a>(
                 RelationSource::Derived(columns) => derived_detail(columns.kind),
                 RelationSource::Catalog => id
                     .and_then(|id| relation_kind(tree, id))
-                    .map_or(UNKNOWN_RELATION_DETAIL, relation_kind_text),
+                    .map_or(UNKNOWN_RELATION_DETAIL.get(), relation_kind_text),
             };
             out.push(Candidate {
                 name: &relation.name,
                 kind: Kind::StatementRelation { detail },
             });
         }
+    }
+}
+
+/// `*` 자리에 열 이름을 모두 넣는 후보.
+fn star_item(columns: &[String], range: lsp_types::Range, space: &str) -> CompletionItem {
+    let columns_en = plural(columns.len(), "column", "columns");
+    CompletionItem {
+        label: tr_format!(
+            "열 {}개로 펼치기",
+            "Expand to {} {columns_en}",
+            columns.len()
+        ),
+        detail: Some(STAR_DETAIL.get().to_owned()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range,
+            new_text: format!("{}{space}", columns.join(", ")),
+        })),
+        ..CompletionItem::default()
     }
 }
 
@@ -1054,18 +1084,11 @@ fn star_suggestions(
     } else {
         ""
     };
-    let item = CompletionItem {
-        label: format!("열 {}개로 펼치기", columns.len()),
-        detail: Some(STAR_DETAIL.to_owned()),
-        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-            range: lsp_types::Range {
-                start: text.offset_to_position(typed.start),
-                end: text.offset_to_position(base + local),
-            },
-            new_text: format!("{}{space}", columns.join(", ")),
-        })),
-        ..CompletionItem::default()
+    let range = lsp_types::Range {
+        start: text.offset_to_position(typed.start),
+        end: text.offset_to_position(base + local),
     };
+    let item = star_item(&columns, range, space);
     Suggestions {
         typed,
         items: vec![item],

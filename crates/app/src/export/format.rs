@@ -1,14 +1,14 @@
 //! 내보내기 형식과 선택지(#83).
 
-use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, SqlDialect};
+use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, SqlDialect, tr};
 
 /// CSV 구분자의 고르는 창 이름.
-pub const fn separator_label(separator: CsvSeparator) -> &'static str {
+pub fn separator_label(separator: CsvSeparator) -> &'static str {
     match separator {
-        CsvSeparator::Comma => "쉼표(,)",
-        CsvSeparator::Semicolon => "세미콜론(;)",
-        CsvSeparator::Tab => "탭",
-        CsvSeparator::Pipe => "세로 막대(|)",
+        CsvSeparator::Comma => tr!("쉼표(,)", "Comma (,)"),
+        CsvSeparator::Semicolon => tr!("세미콜론(;)", "Semicolon (;)"),
+        CsvSeparator::Tab => tr!("탭", "Tab"),
+        CsvSeparator::Pipe => tr!("세로 막대(|)", "Vertical bar (|)"),
     }
 }
 

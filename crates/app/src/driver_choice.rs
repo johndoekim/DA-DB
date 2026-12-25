@@ -4,7 +4,7 @@
 //! 있는지 본다. 드라이버 이름으로 분기하지 않는다.
 
 use dadb_config::ConnectionProfile;
-use dadb_core::{AccessMode, Driver, TargetForm};
+use dadb_core::{AccessMode, Driver, TargetForm, tr_format};
 
 /// 대화상자와 패널에 넘기는 드라이버 하나.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +57,17 @@ pub fn match_driver<'a>(
 pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) -> String {
     let target = match matched {
         DriverMatch::Usable(choice) => format!("{} · {}", choice.name, profile.target()),
-        DriverMatch::Missing => format!("이 빌드에 없는 드라이버: {}", profile.driver),
+        DriverMatch::Missing => tr_format!(
+            "이 빌드에 없는 드라이버: {}",
+            "Driver not in this build: {}",
+            profile.driver
+        ),
         DriverMatch::Mismatch => {
-            format!("연결 설정이 드라이버와 맞지 않습니다: {}", profile.driver)
+            tr_format!(
+                "연결 설정이 드라이버와 맞지 않습니다: {}",
+                "The connection settings do not match the driver: {}",
+                profile.driver
+            )
         }
     };
     let target = match profile.ssh() {
@@ -67,7 +75,7 @@ pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) ->
         None => target,
     };
     match profile.access {
-        AccessMode::ReadOnly => format!("읽기 전용 · {target}"),
+        AccessMode::ReadOnly => tr_format!("읽기 전용 · {target}", "Read-only · {target}"),
         AccessMode::ReadWrite => target,
     }
 }

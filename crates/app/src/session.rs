@@ -15,7 +15,7 @@ use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
     ConnectionConfig, ConnectionPurpose, Driver, EditTransaction, Execution, QueryError,
     ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure, TransactionStatus,
-    TransactionWatch, Transport, Tunnel, Value,
+    TransactionWatch, Transport, Tunnel, Value, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -515,7 +515,13 @@ async fn connect_through(
 }
 
 fn aborted() -> ConnectError {
-    ConnectError::Unreachable("연결 작업이 중단되었습니다".into())
+    ConnectError::Unreachable(
+        tr!(
+            "연결 작업이 중단되었습니다",
+            "The connection task was interrupted"
+        )
+        .into(),
+    )
 }
 
 /// tokio 쪽에서 띄운 세션 작업과 그 손잡이 재료.
@@ -972,7 +978,7 @@ async fn set_commit_mode(
         Begin::Cancelled => return Err(SetModeError::Query(QueryError::Cancelled)),
         Begin::Closed => {
             return Err(SetModeError::Query(QueryError::ConnectionLost(
-                "세션을 닫았습니다".into(),
+                tr!("세션을 닫았습니다", "The session was closed").into(),
             )));
         }
     }
@@ -1003,7 +1009,11 @@ async fn finish(
     {
         Begin::Go => {}
         Begin::Cancelled => return Err(QueryError::Cancelled),
-        Begin::Closed => return Err(QueryError::ConnectionLost("세션을 닫았습니다".into())),
+        Begin::Closed => {
+            return Err(QueryError::ConnectionLost(
+                tr!("세션을 닫았습니다", "The session was closed").into(),
+            ));
+        }
     }
     let result = match connection.execute(kind.sql()).await {
         Ok(Execution::Command { outcome, .. }) => Ok(outcome),
@@ -1080,7 +1090,7 @@ enum NotSent {
 }
 
 fn session_closed() -> QueryError {
-    QueryError::ConnectionLost("세션을 닫았습니다".into())
+    QueryError::ConnectionLost(tr!("세션을 닫았습니다", "The session was closed").into())
 }
 
 /// 저장 문장이 저장을 하는지, 되돌리는지.
@@ -1152,7 +1162,11 @@ async fn find_conflicts(
             Ok(Ok(Sent::Rows { first, .. })) => first,
             Ok(Ok(Sent::Command { .. })) => {
                 return Err(SaveFailure::Check(QueryError::Unexpected(
-                    "현재 값을 읽는 문장에 결과가 없습니다".into(),
+                    tr!(
+                        "현재 값을 읽는 문장에 결과가 없습니다",
+                        "The statement that reads the current values returned no result"
+                    )
+                    .into(),
                 )));
             }
             Ok(Err(QueryError::Cancelled)) | Err(NotSent::Cancelled) => {

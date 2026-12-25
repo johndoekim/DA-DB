@@ -156,11 +156,11 @@ impl CsvEncoding {
 
     /// 고르는 창의 이름.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Utf8Bom => "UTF-8(BOM)",
+            Self::Utf8Bom => tr!("UTF-8(BOM)", "UTF-8 (BOM)"),
             Self::Utf8 => "UTF-8",
-            Self::Cp949 => "CP949(EUC-KR)",
+            Self::Cp949 => tr!("CP949(EUC-KR)", "CP949 (EUC-KR)"),
         }
     }
 }

@@ -316,7 +316,7 @@ fn masked_sql_is_flagged_when_inserted(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "history-masked").as_deref(),
-        Some(MASKED_SQL_NOTE)
+        Some(MASKED_SQL_NOTE.get())
     );
     click(cx, handle, "history-insert");
     let_settle(cx);
@@ -324,7 +324,7 @@ fn masked_sql_is_flagged_when_inserted(cx: &mut TestAppContext) {
     assert!(editor_text(cx, &view).contains("alter role app password '***'"));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some(MASKED_SQL_NOTE)
+        Some(MASKED_SQL_NOTE.get())
     );
 }
 

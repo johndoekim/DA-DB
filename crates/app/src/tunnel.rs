@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use dadb_config::{read_known_hosts, user_known_hosts};
 use dadb_core::{
-    ConnectionConfig, KeyFileProblem, QueryError, Route, SshConfig, SshFailure, Target, Tunnel,
+    ConnectionConfig, HostKey, KeyFileProblem, QueryError, Route, SshConfig, SshFailure, Target,
+    Tunnel, tr, tr_format,
 };
 use dadb_ssh::KnownHostsFile;
 
@@ -96,80 +97,147 @@ pub fn explain_lost(error: QueryError, tunnel: Option<&dyn Tunnel>) -> QueryErro
 pub fn ssh_failure_text(failure: &SshFailure) -> String {
     match failure {
         SshFailure::Unreachable(source) => {
-            format!("SSH 서버에 연결하지 못했습니다: {source}. SSH 호스트와 포트를 확인하세요")
+            tr_format!(
+                "SSH 서버에 연결하지 못했습니다: {source}. SSH 호스트와 포트를 확인하세요",
+                "Could not connect to the SSH server: {source}. Check the SSH host and port"
+            )
         }
-        SshFailure::UnknownHostKey(key) => format!(
+        SshFailure::UnknownHostKey(key) => tr_format!(
             "처음 보는 SSH 서버입니다({}:{}). 호스트 키를 확인한 뒤 연결하세요",
-            key.host, key.port
-        ),
-        SshFailure::HostKeyChanged { key, file, line } => format!(
-            "SSH 서버({}:{})의 호스트 키가 저장된 것과 다릅니다(지금 {} {}). {} {}의 {line}번째 \
-             줄을 지우고 다시 연결하세요",
+            "This SSH server is unknown ({}:{}). Verify its host key before you connect",
             key.host,
-            key.port,
-            key.key_type,
-            key.fingerprint,
-            "가로채기일 수 있습니다. 서버를 다시 설치했는지 관리자에게 확인하고, 맞으면",
-            file.display()
+            key.port
         ),
-        SshFailure::RevokedHostKey(key) => format!(
+        SshFailure::HostKeyChanged { key, file, line } => {
+            let HostKey {
+                host,
+                port,
+                key_type,
+                fingerprint,
+                ..
+            } = &**key;
+            let file = file.display();
+            tr_format!(
+                "SSH 서버({host}:{port})의 호스트 키가 저장된 것과 다릅니다(지금 {key_type} \
+                 {fingerprint}). 가로채기일 수 있습니다. 서버를 다시 설치했는지 관리자에게 \
+                 확인하고, 맞으면 {file}의 {line}번째 줄을 지우고 다시 연결하세요",
+                "The host key of the SSH server ({host}:{port}) differs from the saved one (now \
+                 {key_type} {fingerprint}). Someone may be intercepting the connection. Ask the \
+                 administrator whether the server was reinstalled. If it was, delete line {line} \
+                 of {file} and connect again"
+            )
+        }
+        SshFailure::RevokedHostKey(key) => tr_format!(
             "SSH 서버({}:{})의 호스트 키가 known_hosts에서 철회(@revoked)되어 연결하지 \
              않았습니다(지문 {}). {}",
+            "Did not connect because the host key of the SSH server ({}:{}) is marked as revoked \
+             (@revoked) in known_hosts (fingerprint {}). {}",
             key.host,
             key.port,
             key.fingerprint,
-            "가로채기일 수 있습니다. 서버 관리자에게 지금 호스트 키를 확인하세요"
+            tr!(
+                "가로채기일 수 있습니다. 서버 관리자에게 지금 호스트 키를 확인하세요",
+                "Someone may be intercepting the connection. Ask the server administrator for the \
+                 current host key"
+            )
         ),
-        SshFailure::AuthRejected { accepted } if accepted.is_empty() => {
-            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요".to_owned()
-        }
-        SshFailure::AuthRejected { accepted } => format!(
-            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요. 서버가 받는 \
-             방식: {}",
-            accepted.join(", ")
-        ),
-        SshFailure::MoreStepsRequired => {
-            "SSH 서버가 추가 인증(OTP 등)을 요구합니다. 이 앱은 아직 지원하지 않습니다".to_owned()
-        }
-        SshFailure::KeyFile { path, problem } => key_file_text(&path.display(), problem),
-        SshFailure::ForwardingRefused => concat!(
-            "SSH 서버가 포트 포워딩을 막았습니다. ",
-            "SSH 서버의 AllowTcpForwarding과 PermitOpen 설정을 확인하세요"
+        SshFailure::AuthRejected { accepted } if accepted.is_empty() => tr!(
+            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요",
+            "The SSH server rejected the authentication. Check the SSH user and password (or \
+                 key)"
         )
         .to_owned(),
-        SshFailure::TargetUnreachable { host, port } => format!(
+        SshFailure::AuthRejected { accepted } => tr_format!(
+            "SSH 서버가 인증을 거절했습니다. SSH 사용자와 비밀번호(키)를 확인하세요. 서버가 받는 \
+             방식: {}",
+            "The SSH server rejected the authentication. Check the SSH user and password (or \
+             key). Methods the server accepts: {}",
+            accepted.join(", ")
+        ),
+        SshFailure::MoreStepsRequired => tr!(
+            "SSH 서버가 추가 인증(OTP 등)을 요구합니다. 이 앱은 아직 지원하지 않습니다",
+            "The SSH server requires additional authentication (such as OTP). This app does \
+                 not support it yet"
+        )
+        .to_owned(),
+        SshFailure::KeyFile { path, problem } => key_file_text(&path.display(), problem),
+        SshFailure::ForwardingRefused => tr!(
+            "SSH 서버가 포트 포워딩을 막았습니다. SSH 서버의 AllowTcpForwarding과 PermitOpen \
+             설정을 확인하세요",
+            "The SSH server does not allow port forwarding. Check the AllowTcpForwarding and \
+             PermitOpen settings on the SSH server"
+        )
+        .to_owned(),
+        SshFailure::TargetUnreachable { host, port } => tr_format!(
             "SSH 서버에서 {host}:{port}에 연결하지 못했습니다. DB 호스트와 포트를 SSH 서버에서 본 \
-             주소로 쓰세요"
+             주소로 쓰세요",
+            "Could not connect to {host}:{port} from the SSH server. Enter the database host and \
+             port as seen from the SSH server"
         ),
         SshFailure::Lost(reason) => reason.clone(),
-        SshFailure::Other(source) => format!("SSH 연결에 실패했습니다: {source}"),
+        SshFailure::Other(source) => tr_format!(
+            "SSH 연결에 실패했습니다: {source}",
+            "The SSH connection failed: {source}"
+        ),
     }
 }
 
 fn key_file_text(path: &dyn std::fmt::Display, problem: &KeyFileProblem) -> String {
     match problem {
         KeyFileProblem::Unreadable(reason) => {
-            format!("SSH 키 파일을 읽지 못했습니다: {path}: {reason}")
+            tr_format!(
+                "SSH 키 파일을 읽지 못했습니다: {path}: {reason}",
+                "Could not read the SSH key file: {path}: {reason}"
+            )
         }
         KeyFileProblem::BadFormat => {
-            format!(
+            tr_format!(
                 "지원하는 개인 키 파일이 아닙니다: {path}. 공개 키(.pub)가 아닌 개인 키를 \
-                 선택하세요"
+                 선택하세요",
+                "This is not a supported private key file: {path}. Choose the private key, not \
+                 the public key (.pub)"
             )
         }
         KeyFileProblem::PassphraseNeeded => {
-            format!("SSH 키에 암호가 있습니다: {path}. 연결 설정에 키 암호를 입력하세요")
+            tr_format!(
+                "SSH 키에 암호가 있습니다: {path}. 연결 설정에 키 암호를 입력하세요",
+                "The SSH key has a passphrase: {path}. Enter the key passphrase in the connection \
+                 settings"
+            )
         }
-        KeyFileProblem::WrongPassphrase => format!("SSH 키 암호가 틀렸습니다: {path}"),
+        KeyFileProblem::WrongPassphrase => tr_format!(
+            "SSH 키 암호가 틀렸습니다: {path}",
+            "The SSH key passphrase is wrong: {path}"
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{KeyFileProblem, QueryError, SshFailure};
+    use dadb_core::{KeyFileProblem, Language, QueryError, SshFailure, with_language};
 
     use super::{explain_lost, ssh_failure_text};
     use crate::fake_tunnel::fake_host_key;
+
+    /// 바뀐 호스트 키의 안내는 영어에서도 무엇이 다르고 무엇을 할지 모두 말한다.
+    #[test]
+    fn changed_host_key_in_english() {
+        let failure = SshFailure::HostKeyChanged {
+            key: Box::new(fake_host_key()),
+            file: "app/known_hosts".into(),
+            line: 3,
+        };
+        let text = with_language(Language::English, || ssh_failure_text(&failure));
+        for part in [
+            "bastion.example.com:2222",
+            "SHA256:8F9V",
+            "Someone may be intercepting the connection",
+            "delete line 3 of app/known_hosts",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains(|c| ('가'..='힣').contains(&c)), "{text}");
+    }
 
     /// 수행계획서 3.7절 표: 갈래마다 사용자가 할 일이 있다.
     #[test]
