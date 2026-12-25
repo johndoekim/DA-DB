@@ -480,10 +480,10 @@ function Open-NewRowEditor {
   '새 행 입력란을 열었다' | Out-Host
 }
 
-# 연결 패널의 "⋯" 메뉴에서 "새 폴더"를 눌러 폴더 대화상자를 연다(#73, #146). 이미 열려 있으면 그대로 둔다.
+# 연결 패널의 "⋯" 단추(이름은 "더 보기")의 메뉴에서 "새 폴더"를 눌러 폴더 대화상자를 연다(#73, #146). 이미 열려 있으면 그대로 둔다.
 function Open-FolderDialog {
   if (Find-Named '폴더 이름') { return }
-  foreach ($name in '⋯', '새 폴더') {
+  foreach ($name in '더 보기', '새 폴더') {
     $deadline = (Get-Date).AddSeconds(5)
     do {
       $button = Find-Named $name

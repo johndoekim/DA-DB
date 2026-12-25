@@ -131,7 +131,7 @@ last_verified: 2026-12-24
 | 12 | [#119](https://github.com/johndoekim/DA-DB/issues/119) | Phase 3-7: 공개 문서와 라이선스 | #113, #115, #116 | 끝 |
 | 13 | [#120](https://github.com/johndoekim/DA-DB/issues/120) | Phase 3-8: 베타 출시 판정 | 위 모두 | 성능 지표 넷과 이 PC에서의 배포본 확인은 통과. 깨끗한 Windows 확인이 남았다([보고서](../report/task_120_report.md)) |
 | 14 | [#146](https://github.com/johndoekim/DA-DB/issues/146) | Phase 3-13: 처음 쓰는 사람이 막히는 화면 고치기 | - | 끝 |
-| 15 | [#147](https://github.com/johndoekim/DA-DB/issues/147) | Phase 3-14: 화면 배치와 크기 다듬기 | #146 | - |
+| 15 | [#147](https://github.com/johndoekim/DA-DB/issues/147) | Phase 3-14: 화면 배치와 크기 다듬기 | #146 | 끝 |
 | 16 | [#148](https://github.com/johndoekim/DA-DB/issues/148) | Phase 3-15: 화면 문구 다듬기 | #147 | - |
 
 - **작업지시자의 답을 기다리는 것**: 소스를 공개할지, 코드 서명에 비용을 들일지, 베타 대상을 Windows와 한국어로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(비공개, 서명 없음, Windows 64비트와 한국어)으로 준비한다. 바깥에 올리는 일은 답을 받은 뒤에 한다.
