@@ -34,6 +34,7 @@ mod host_key_dialog;
 mod import_dialog;
 mod io_worker;
 mod kit;
+mod language;
 mod live;
 mod local_zone;
 mod main_view;
@@ -73,17 +74,22 @@ mod value_panel;
 mod view_reuse;
 mod window_place;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use dadb_config::{Keychain, LoadedLayout, SettingsProblem, WindowLayout, read_layout};
+use dadb_config::{
+    Keychain, LanguageSetting, LoadedLayout, SettingsProblem, WindowLayout, read_layout,
+    read_settings,
+};
+use dadb_core::{tr, tr_format};
 use gpui_kit::{App, AppContext as _, AsyncApp, TitlebarOptions, WindowOptions};
 
 use crate::cancel_probe::{CANCEL_PROBE_ENV, CANCEL_PROBE_SQL_ENV, CancelProbe, cancel_sql};
 use crate::connection_store::{CONFIG_DIR_ENV, DbeaverDir};
 use crate::diagnostics::Event;
+use crate::language::{PROBE_LANGUAGE_ENV, parse_probe_language, startup_language};
 use crate::main_view::{MainView, Probes, Storage};
 use crate::probe_connect::{
     PROBE_CONNECT_ENV, PROBE_DRIVER_ENV, PROBE_EXPAND_ENV, PROBE_PASSWORD_ENV, PROBE_TLS_ENV,
@@ -143,29 +149,47 @@ fn fail_startup(err: &anyhow::Error) -> ! {
     std::process::exit(STARTUP_FAILURE_EXIT_CODE);
 }
 
-/// 설정 폴더 찾기와 화면 배치 읽기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸 API) GPUI를 띄우는 동안 다른
-/// 스레드에서 찾는다(#72). 같은 스레드가 화면 배치 파일도 읽어 첫 화면부터 남긴 패널 너비로 그린다(#85).
+/// 설정 폴더 찾기와 첫 화면에 쓸 파일(화면 배치, 언어) 읽기. OS 설정 폴더는 처음 찾을 때 몇 ms가 걸려(Windows 셸
+/// API) GPUI를 띄우는 동안 다른 스레드에서 찾는다(#72). 같은 스레드가 화면 배치 파일과 언어 설정도 읽어 첫 화면부터
+/// 남긴 패널 너비(#85)와 고른 언어(#152)로 그린다.
 enum ConfigDirLookup {
     /// 스레드를 띄우지 못해 바로 찾고 읽은 것.
     Ready(StartupConfig),
     Finding {
         /// 찾은 설정 폴더. 찾자마자 보낸다.
         dir: Receiver<Option<PathBuf>>,
-        /// 그 폴더의 화면 배치. 폴더를 찾은 뒤에 읽어 보낸다.
-        layout: Receiver<LoadedLayout>,
+        /// 그 폴더의 화면 배치와 언어 설정. 폴더를 찾은 뒤에 읽어 보낸다.
+        first: Receiver<FirstScreen>,
         /// 환경변수로 받은 폴더. 스레드가 멈췄으면(패닉) 이것으로 다시 찾는다.
         given: Option<PathBuf>,
     },
 }
 
-/// 화면 배치 파일을 기다리는 한도. 작은 파일 하나라 보통 1 ms 안에 읽는다. 설정 폴더가 느리거나 끊긴 네트워크 폴더(로밍
+/// 첫 화면에 쓸 파일을 기다리는 한도. 작은 파일 둘이라 보통 1 ms 안에 읽는다. 설정 폴더가 느리거나 끊긴 네트워크 폴더(로밍
 /// 프로필)여도 창을 늦게 열지 않으려는 것이다(#85 최종 검토).
-const LAYOUT_WAIT: Duration = Duration::from_millis(200);
+const FIRST_SCREEN_WAIT: Duration = Duration::from_millis(200);
 
 /// 시작할 때 설정 폴더에서 얻은 것.
 struct StartupConfig {
     dir: Option<PathBuf>,
+    first: FirstScreen,
+}
+
+/// 첫 화면을 그리기 전에 읽는 것.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FirstScreen {
     layout: LoadedLayout,
+    language: LanguageSetting,
+}
+
+impl FirstScreen {
+    /// `dir`의 화면 배치와 언어 설정을 읽는다. 설정 파일의 나머지는 창이 뜬 뒤에 읽는다(`settings::load_settings`).
+    fn read(dir: &Path) -> Self {
+        Self {
+            layout: read_layout(dir),
+            language: read_settings(dir).settings.language,
+        }
+    }
 }
 
 impl ConfigDirLookup {
@@ -173,17 +197,17 @@ impl ConfigDirLookup {
         let given = given_config_dir();
         let for_thread = given.clone();
         let (dir_sender, dir) = mpsc::channel();
-        let (layout_sender, layout) = mpsc::channel();
+        let (first_sender, first) = mpsc::channel();
         match std::thread::Builder::new()
             .name("dadb-config-dir".into())
             .spawn(move || {
                 let dir = config_dir(for_thread);
                 let _ = dir_sender.send(dir.clone());
                 if let Some(dir) = dir {
-                    let _ = layout_sender.send(read_layout(&dir));
+                    let _ = first_sender.send(FirstScreen::read(&dir));
                 }
             }) {
-            Ok(_) => Self::Finding { dir, layout, given },
+            Ok(_) => Self::Finding { dir, first, given },
             Err(_) => Self::Ready(startup_config(given)),
         }
     }
@@ -191,10 +215,10 @@ impl ConfigDirLookup {
     fn finish(self) -> StartupConfig {
         match self {
             Self::Ready(config) => config,
-            Self::Finding { dir, layout, given } => match dir.recv() {
+            Self::Finding { dir, first, given } => match dir.recv() {
                 Ok(dir) => {
-                    let layout = wait_layout(dir.is_some(), &layout, LAYOUT_WAIT);
-                    StartupConfig { dir, layout }
+                    let first = wait_first_screen(dir.is_some(), &first, FIRST_SCREEN_WAIT);
+                    StartupConfig { dir, first }
                 }
                 // 찾다가 멈췄으면(패닉) 여기서 다시 찾는다.
                 Err(_) => startup_config(given),
@@ -220,25 +244,35 @@ fn config_dir(given: Option<PathBuf>) -> Option<PathBuf> {
     given.or_else(dadb_config::default_config_dir)
 }
 
-/// 설정 폴더를 찾고 그 안의 화면 배치 파일을 읽는다(시작 스레드를 쓰지 못할 때).
+/// 설정 폴더를 찾고 그 안의 화면 배치와 언어 설정을 읽는다(시작 스레드를 쓰지 못할 때).
 fn startup_config(given: Option<PathBuf>) -> StartupConfig {
     let dir = config_dir(given);
-    let layout = dir
+    let first = dir
         .as_deref()
-        .map_or_else(LoadedLayout::default, read_layout);
-    StartupConfig { dir, layout }
+        .map_or_else(FirstScreen::default, FirstScreen::read);
+    StartupConfig { dir, first }
 }
 
-/// 시작 스레드가 읽는 화면 배치를 `limit`까지 기다린다. 늦거나 읽다 멈췄으면 처음 값으로 그리고, 읽지 못한 파일로 보아
-/// 그 실행에서는 쓰지 않는다. 설정 폴더가 없으면 읽을 파일도 없다.
-fn wait_layout(has_dir: bool, layout: &Receiver<LoadedLayout>, limit: Duration) -> LoadedLayout {
+/// 시작 스레드가 읽는 화면 배치와 언어 설정을 `limit`까지 기다린다. 늦거나 읽다 멈췄으면 처음 값(언어는 OS를 따름)으로
+/// 그리고, 화면 배치는 읽지 못한 파일로 보아 그 실행에서는 쓰지 않는다. 설정 폴더가 없으면 읽을 파일도 없다.
+fn wait_first_screen(has_dir: bool, first: &Receiver<FirstScreen>, limit: Duration) -> FirstScreen {
     if !has_dir {
-        return LoadedLayout::default();
+        return FirstScreen::default();
     }
-    layout.recv_timeout(limit).unwrap_or(LoadedLayout {
-        layout: dadb_config::UiLayout::default(),
-        problem: Some(SettingsProblem::Unreadable),
+    first.recv_timeout(limit).unwrap_or(FirstScreen {
+        layout: LoadedLayout {
+            layout: dadb_config::UiLayout::default(),
+            problem: Some(SettingsProblem::Unreadable),
+        },
+        language: LanguageSetting::System,
     })
+}
+
+/// 화면 글의 언어를 정한다. 글을 만들기 전에 부른다.
+fn choose_language(setting: LanguageSetting) {
+    let fixed = parse_probe_language(std::env::var(PROBE_LANGUAGE_ENV).ok().as_deref());
+    dadb_core::set_language(startup_language(fixed, setting, sys_locale::get_locale));
+    kit::follow_language();
 }
 
 /// DBeaver 가져오기가 처음 읽을 폴더. 환경변수로 받지 않았으면 OS 폴더이고, 대화상자를 열 때 찾는다(시작할 때는
@@ -308,11 +342,16 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
     // 저장된 연결은 드라이버 id로 드라이버를 찾는다. 새 연결은 목록의 첫 드라이버(PostgreSQL)로 만든다.
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
-    anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없습니다");
     let StartupConfig {
         dir: config_dir,
-        layout,
+        first: FirstScreen { layout, language },
     } = config_dir.finish();
+    choose_language(language);
+    anyhow::ensure!(
+        !drivers.is_empty(),
+        "{}",
+        tr!("켜진 드라이버가 없습니다", "No drivers are enabled")
+    );
     let options = window_options(&probes, layout.layout.window, cx);
     let log_dir = config_dir.clone();
     let storage = Storage {
@@ -360,7 +399,7 @@ async fn panic_if_asked(cx: &AsyncApp) {
 
 /// 글자를 잘못 자른 패닉을 낸다. 메시지에 그 글자가 들어 있어, 기록에서 빠지는지 볼 수 있다.
 fn probe_panic() {
-    let value = String::from("확인용 값");
+    let value = String::from('값');
     std::hint::black_box(&value[std::hint::black_box(1)..]);
 }
 
@@ -404,7 +443,10 @@ fn probe_window_bounds(_: &Probes, _: &App) -> Option<gpui_kit::WindowBounds> {
 
 /// 시작 실패를 알리는 문구. 원인을 모두 잇는다. 창 열기와 드라이버 목록의 오류만 오므로 비밀값이 없다.
 fn startup_failure_text(err: &anyhow::Error) -> String {
-    format!("창을 열지 못했습니다: {err:#}")
+    tr_format!(
+        "창을 열지 못했습니다: {err:#}",
+        "Could not open the window: {err:#}"
+    )
 }
 
 /// 시작 실패를 알린다. release 빌드에는 콘솔이 없어 표준 에러가 보이지 않으므로 Windows에서는 메시지 상자를
@@ -492,14 +534,14 @@ fn show_error_box(title: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::{LAYOUT_FILE, PanelFold};
+    use dadb_config::{LAYOUT_FILE, LanguageSetting, PanelFold, SETTINGS_FILE};
 
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use dadb_config::{LoadedLayout, SettingsProblem};
+    use dadb_config::SettingsProblem;
 
-    use super::{startup_config, startup_failure_text, wait_layout};
+    use super::{FirstScreen, startup_config, startup_failure_text, wait_first_screen};
 
     /// 이름이 어긋나면 앱이 떠 있어도 설치 프로그램이 모르고 파일을 바꾸려 한다.
     #[cfg(windows)]
@@ -513,45 +555,56 @@ mod tests {
         assert_eq!(names, [super::RUNNING_MUTEX]);
     }
 
-    /// 받은 설정 폴더의 화면 배치 파일을 시작 스레드에서 읽는다.
+    /// 받은 설정 폴더의 화면 배치 파일과 언어 설정을 시작 스레드에서 읽는다.
     #[test]
-    fn startup_config_reads_layout() {
+    fn startup_config_reads_layout_and_language() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(LAYOUT_FILE),
             "version = 1\n[connection_panel]\nwidth = 410\ncollapsed = true\n",
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "version = 4\n[ui]\nlanguage = \"en\"\n",
+        )
+        .unwrap();
         let config = startup_config(Some(dir.path().to_owned()));
+        let layout = config.first.layout;
+        assert_eq!(config.first.language, LanguageSetting::English);
         assert_eq!(config.dir.as_deref(), Some(dir.path()));
-        assert_eq!(config.layout.problem, None);
-        assert_eq!(config.layout.layout.connection_panel.width, Some(410));
-        assert_eq!(
-            config.layout.layout.connection_panel.fold,
-            PanelFold::Collapsed
-        );
+        assert_eq!(layout.problem, None);
+        assert_eq!(layout.layout.connection_panel.width, Some(410));
+        assert_eq!(layout.layout.connection_panel.fold, PanelFold::Collapsed);
     }
 
-    /// 화면 배치가 한도 안에 오면 그것을 쓴다. 늦으면 한도에서 멈추고 처음 값을 쓰며, 그 실행에서는 쓰지 않는다
-    /// (읽지 못한 파일). 설정 폴더가 없으면 기다리지 않는다.
+    /// 첫 화면에 쓸 파일이 한도 안에 오면 그것을 쓴다. 늦으면 한도에서 멈추고 처음 값을 쓰며, 화면 배치는 그 실행에서
+    /// 쓰지 않는다(읽지 못한 파일). 설정 폴더가 없으면 기다리지 않는다.
     #[test]
-    fn layout_wait_is_bounded() {
-        let (sender, layout) = mpsc::channel();
-        let mut read = LoadedLayout::default();
-        read.layout.connection_panel.width = Some(410);
+    fn first_screen_wait_is_bounded() {
+        let (sender, first) = mpsc::channel();
+        let mut read = FirstScreen {
+            language: LanguageSetting::Korean,
+            ..FirstScreen::default()
+        };
+        read.layout.layout.connection_panel.width = Some(410);
         sender.send(read.clone()).unwrap();
-        assert_eq!(wait_layout(true, &layout, Duration::from_secs(5)), read);
+        assert_eq!(
+            wait_first_screen(true, &first, Duration::from_secs(5)),
+            read
+        );
 
         let start = Instant::now();
-        let late = wait_layout(true, &layout, Duration::from_millis(50));
+        let late = wait_first_screen(true, &first, Duration::from_millis(50));
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(late.problem, Some(SettingsProblem::Unreadable));
-        assert_eq!(late.layout, dadb_config::UiLayout::default());
+        assert_eq!(late.layout.problem, Some(SettingsProblem::Unreadable));
+        assert_eq!(late.layout.layout, dadb_config::UiLayout::default());
+        assert_eq!(late.language, LanguageSetting::System);
 
         let start = Instant::now();
         assert_eq!(
-            wait_layout(false, &layout, Duration::from_secs(5)),
-            LoadedLayout::default()
+            wait_first_screen(false, &first, Duration::from_secs(5)),
+            FirstScreen::default()
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         drop(sender);

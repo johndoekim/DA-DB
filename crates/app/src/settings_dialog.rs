@@ -1,4 +1,5 @@
-//! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `자동완성`과 `정보`(#116)다. 묶음을 더하려면
+//! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `일반`(#152),
+//! `자동완성`, `정보`(#116)다. 묶음을 더하려면
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
@@ -8,8 +9,8 @@
 
 use std::rc::Rc;
 
-use dadb_config::{Settings, SettingsProblem};
-use dadb_core::KeywordCaseMode;
+use dadb_config::{LanguageSetting, Settings, SettingsProblem};
+use dadb_core::{KeywordCaseMode, Text, tr, tr_format};
 use gpui_kit::base::Link;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -46,23 +47,26 @@ type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
+    General,
     Completion,
     About,
 }
 
 impl SettingsSection {
     /// 목록 순서.
-    pub const ALL: [Self; 2] = [Self::Completion, Self::About];
+    pub const ALL: [Self; 3] = [Self::General, Self::Completion, Self::About];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Completion => "자동완성",
-            Self::About => "정보",
+            Self::General => tr!("일반", "General"),
+            Self::Completion => tr!("자동완성", "Autocomplete"),
+            Self::About => tr!("정보", "About"),
         }
     }
 
     const fn id(self) -> &'static str {
         match self {
+            Self::General => "settings-section-general",
             Self::Completion => "settings-section-completion",
             Self::About => "settings-section-about",
         }
@@ -72,8 +76,8 @@ impl SettingsSection {
 /// 켜고 끄는 항목 하나.
 struct Toggle {
     id: &'static str,
-    label: &'static str,
-    help: &'static str,
+    label: Text,
+    help: Text,
     get: fn(&Settings) -> bool,
     set: fn(&mut Settings, bool),
 }
@@ -82,15 +86,24 @@ struct Toggle {
 const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
     Toggle {
         id: "settings-auto-popup",
-        label: "입력할 때 자동으로 표시",
-        help: "끄면 Ctrl+Space로만 띄웁니다. 띄운 메뉴는 이어 치는 글자로 좁힙니다",
+        label: Text::new("입력할 때 자동으로 표시", "Show suggestions as you type"),
+        help: Text::new(
+            "끄면 Ctrl+Space로만 띄웁니다. 띄운 메뉴는 이어 치는 글자로 좁힙니다",
+            "When off, suggestions open only with Ctrl+Space. Keep typing to narrow the list",
+        ),
         get: |settings| settings.completion.auto_popup,
         set: |settings, on| settings.completion.auto_popup = on,
     },
     Toggle {
         id: "settings-single-insert",
-        label: "후보가 하나면 Ctrl+Space로 바로 넣기",
-        help: "끄면 후보가 하나여도 메뉴를 띄웁니다",
+        label: Text::new(
+            "후보가 하나면 Ctrl+Space로 바로 넣기",
+            "Insert a single match with Ctrl+Space",
+        ),
+        help: Text::new(
+            "끄면 후보가 하나여도 메뉴를 띄웁니다",
+            "When off, the list opens even for a single match",
+        ),
         get: |settings| settings.completion.single_insert,
         set: |settings, on| settings.completion.single_insert = on,
     },
@@ -100,23 +113,36 @@ const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
 const TOGGLES_AFTER_CASE: [Toggle; 3] = [
     Toggle {
         id: "settings-table-alias",
-        label: "FROM·JOIN 관계에 별칭 붙이기",
-        help: "users를 고르면 users u로 넣습니다",
+        label: Text::new(
+            "FROM·JOIN 관계에 별칭 붙이기",
+            "Add an alias in FROM and JOIN",
+        ),
+        help: Text::new(
+            "users를 고르면 users u로 넣습니다",
+            "Choosing users inserts users u",
+        ),
         get: |settings| settings.completion.table_alias,
         set: |settings, on| settings.completion.table_alias = on,
     },
     Toggle {
         id: "settings-space-after",
-        label: "넣은 뒤 공백 붙이기",
-        help: "켜 두어도 커서 뒤가 공백이나 닫는 글자면 붙이지 않습니다",
+        label: Text::new("넣은 뒤 공백 붙이기", "Add a space after inserting"),
+        help: Text::new(
+            "켜 두어도 커서 뒤가 공백이나 닫는 글자면 붙이지 않습니다",
+            "No space is added before another space or a closing character",
+        ),
         get: |settings| settings.completion.space_after,
         set: |settings, on| settings.completion.space_after = on,
     },
     Toggle {
         id: "settings-functions",
-        label: "함수·타입 후보",
-        help: "식에는 내장·사용자 함수를, ::나 CAST(… AS 뒤와 열 정의에는 타입을 보여 줍니다. \
+        label: Text::new("함수·타입 후보", "Suggest functions and types"),
+        help: Text::new(
+            "식에는 내장·사용자 함수를, ::나 CAST(… AS 뒤와 열 정의에는 타입을 보여 줍니다. \
             끄면 키워드와 이름만 보여 줍니다",
+            "Suggests built-in and user functions in expressions, and types after ::, after \
+            CAST(… AS and in column definitions. When off, only keywords and names are suggested",
+        ),
         get: |settings| settings.completion.functions,
         set: |settings, on| settings.completion.functions = on,
     },
@@ -125,8 +151,11 @@ const TOGGLES_AFTER_CASE: [Toggle; 3] = [
 /// `정보`의 새 버전 확인.
 const UPDATE_TOGGLE: Toggle = Toggle {
     id: "settings-update-check",
-    label: "새 버전 알리기",
-    help: "앱을 켤 때 GitHub에서 한 번 확인합니다. 앱 이름과 버전만 보냅니다",
+    label: Text::new("새 버전 알리기", "Notify me about new versions"),
+    help: Text::new(
+        "앱을 켤 때 GitHub에서 한 번 확인합니다. 앱 이름과 버전만 보냅니다",
+        "Checks GitHub once when the app starts. Only the app name and version are sent",
+    ),
     get: |settings| settings.update.check,
     set: |settings, on| settings.update.check = on,
 };
@@ -138,16 +167,42 @@ const KEYWORD_CASES: [KeywordCaseMode; 3] = [
     KeywordCaseMode::Lower,
 ];
 
-const fn keyword_case_label(mode: KeywordCaseMode) -> &'static str {
+fn keyword_case_label(mode: KeywordCaseMode) -> &'static str {
     match mode {
-        KeywordCaseMode::Auto => "자동",
-        KeywordCaseMode::Upper => "대문자",
-        KeywordCaseMode::Lower => "소문자",
+        KeywordCaseMode::Auto => tr!("자동", "Automatic"),
+        KeywordCaseMode::Upper => tr!("대문자", "Uppercase"),
+        KeywordCaseMode::Lower => tr!("소문자", "Lowercase"),
     }
 }
 
-const KEYWORD_CASE_HELP: &str =
-    "자동은 입력한 글자와 앞 키워드를 따릅니다. 내장 함수·타입 이름에도 적용합니다";
+const KEYWORD_CASE_HELP: Text = Text::new(
+    "자동은 입력한 글자와 앞 키워드를 따릅니다. 내장 함수·타입 이름에도 적용합니다",
+    "Automatic follows what you type and the preceding keyword. Also applies to built-in functions and types",
+);
+
+/// 언어 고르는 상자의 순서.
+const LANGUAGES: [LanguageSetting; 3] = [
+    LanguageSetting::System,
+    LanguageSetting::Korean,
+    LanguageSetting::English,
+];
+
+/// 고를 언어의 이름. 언어 이름은 화면의 언어와 관계없이 그 언어로 적는다.
+fn language_label(language: LanguageSetting) -> &'static str {
+    match language {
+        LanguageSetting::System => tr!("시스템 설정 따르기", "Use system setting"),
+        LanguageSetting::Korean => tr!("한국어", "한국어"),
+        LanguageSetting::English => "English",
+    }
+}
+
+/// 언어 항목의 이름. 화면을 읽지 못하는 사람도 찾게 두 언어로 적는다.
+const LANGUAGE_NAME: Text = Text::new("언어 (Language)", "Language (언어)");
+
+const LANGUAGE_HELP: Text = Text::new(
+    "DA-DB를 다시 켜면 적용됩니다",
+    "Takes effect the next time you start DA-DB",
+);
 
 /// 브라우저로 여는 바깥 링크. `component::link::Link`는 포커스를 받지 않아 키보드로 열 수 없으므로 바탕 `Link`에 모양을 준다.
 fn external_link(
@@ -180,12 +235,12 @@ fn external_link(
 fn about_rows() -> [(&'static str, &'static str, String); 3] {
     [
         (
-            "버전",
+            tr!("버전", "Version"),
             "settings-about-version",
             build_info::VERSION.to_owned(),
         ),
         (
-            "빌드",
+            tr!("빌드", "Build"),
             "settings-about-build",
             build_info::build_label().to_owned(),
         ),
@@ -195,31 +250,54 @@ fn about_rows() -> [(&'static str, &'static str, String); 3] {
 
 /// 문제를 알릴 때 붙여 넣을 글.
 fn about_text() -> String {
-    format!(
+    tr_format!(
         "DA-DB {}\n빌드: {}\nOS: {}\n",
+        "DA-DB {}\nBuild: {}\nOS: {}\n",
         build_info::VERSION,
         build_info::build_label(),
         OsVersion::current().label()
     )
 }
 
+/// 언어 고르는 상자에서 `language`의 자리.
+fn language_index(language: LanguageSetting) -> Option<IndexPath> {
+    LANGUAGES
+        .iter()
+        .position(|item| *item == language)
+        .map(IndexPath::new)
+}
+
 /// 이 빌드가 고쳐 쓸 수 없는 설정 파일이면 그 안내. 저장해도 이번 실행에만 쓴다.
 fn file_notice(file: SettingsFile) -> Option<String> {
-    const ONLY_THIS_RUN: &str = "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둡니다";
+    let only_this_run = tr!(
+        "저장한 설정은 이번 실행에만 쓰고 파일은 그대로 둡니다",
+        "Saved settings apply only until you close the app, and the file is left as it is"
+    );
     match file {
-        SettingsFile::Unread => Some("설정 파일을 읽는 중입니다".to_owned()),
+        SettingsFile::Unread => {
+            Some(tr!("설정 파일을 읽는 중입니다", "Reading the settings file").to_owned())
+        }
         SettingsFile::Writable => None,
-        SettingsFile::Kept(SettingsProblem::NewerVersion { found }) => Some(format!(
-            "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았습니다. {ONLY_THIS_RUN}"
+        SettingsFile::Kept(SettingsProblem::NewerVersion { found }) => Some(tr_format!(
+            "설정 파일이 이 버전보다 새 형식({found})이라 읽지 않았습니다. {only_this_run}",
+            "The settings file uses a newer format ({found}) than this version supports, so it was not read. {only_this_run}"
         )),
-        SettingsFile::Kept(SettingsProblem::Invalid) => Some(format!(
-            "설정 파일에 알 수 없는 항목이나 잘못된 값이 있어 기본값을 씁니다. {ONLY_THIS_RUN}"
+        SettingsFile::Kept(SettingsProblem::Invalid) => Some(tr_format!(
+            "설정 파일에 알 수 없는 항목이나 잘못된 값이 있어 기본값을 씁니다. {only_this_run}",
+            "The settings file has unknown items or invalid values, so the defaults are used. {only_this_run}"
         )),
-        SettingsFile::Kept(SettingsProblem::Unreadable) => Some(format!(
-            "설정 파일을 읽지 못해 기본값을 씁니다. {ONLY_THIS_RUN}"
+        SettingsFile::Kept(SettingsProblem::Unreadable) => Some(tr_format!(
+            "설정 파일을 읽지 못해 기본값을 씁니다. {only_this_run}",
+            "Could not read the settings file, so the defaults are used. {only_this_run}"
         )),
         SettingsFile::Unavailable => {
-            Some("설정 폴더를 쓸 수 없어 저장한 설정은 이번 실행에만 씁니다".to_owned())
+            Some(
+                tr!(
+                    "설정 폴더를 쓸 수 없어 저장한 설정은 이번 실행에만 씁니다",
+                    "The settings folder is not available, so saved settings apply only until you close the app"
+                )
+                .to_owned(),
+            )
         }
     }
 }
@@ -232,6 +310,7 @@ pub struct SettingsForm {
     file: SettingsFile,
     section: SettingsSection,
     keyword_case: Entity<LabelSelect>,
+    language: Entity<LabelSelect>,
     /// 배포 위치. 없는 빌드에서는 새 버전 확인과 바깥 링크를 보이지 않는다.
     source: Option<Source>,
     /// 저장하는 중이다. [저장]을 막는다.
@@ -279,6 +358,28 @@ impl SettingsForm {
                 }
             },
         );
+        let language = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(LANGUAGES.map(language_label).to_vec()),
+                language_index(settings.language),
+                window,
+                cx,
+            )
+        });
+        let on_language = cx.subscribe_in(
+            &language,
+            window,
+            |form, _, event: &LabelSelectEvent, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = event
+                    && let Some(language) = LANGUAGES
+                        .into_iter()
+                        .find(|language| language_label(*language) == *chosen)
+                {
+                    form.draft.language = language;
+                    cx.notify();
+                }
+            },
+        );
         let on_load = cx.observe_global_in::<AppSettings>(window, |form, window, cx| {
             let current = AppSettings::get(cx);
             if form.file == SettingsFile::Unread && current.file != SettingsFile::Unread {
@@ -290,12 +391,13 @@ impl SettingsForm {
         Self {
             draft: settings,
             file,
-            section: SettingsSection::Completion,
+            section: SettingsSection::default(),
             keyword_case,
+            language,
             source: Source::configured(),
             saving: false,
             error: None,
-            _subscriptions: vec![on_case, on_load, on_version],
+            _subscriptions: vec![on_case, on_language, on_load, on_version],
         }
     }
 
@@ -314,6 +416,9 @@ impl SettingsForm {
             .position(|mode| *mode == settings.completion.keyword_case);
         self.keyword_case.update(cx, |select, cx| {
             select.set_selected_index(index.map(IndexPath::new), window, cx);
+        });
+        self.language.update(cx, |select, cx| {
+            select.set_selected_index(language_index(settings.language), window, cx);
         });
         cx.notify();
     }
@@ -346,8 +451,9 @@ impl SettingsForm {
     /// 파일에 쓰지 못했다. 바꾼 설정은 이미 이번 실행에 쓰고 있다.
     pub fn save_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.saving = false;
-        self.error = Some(format!(
-            "설정 파일에 쓰지 못했습니다({reason}). 바꾼 설정은 이번 실행에만 씁니다"
+        self.error = Some(tr_format!(
+            "설정 파일에 쓰지 못했습니다({reason}). 바꾼 설정은 이번 실행에만 씁니다",
+            "Could not write the settings file ({reason}). Your changes apply only until you close the app"
         ));
         cx.notify();
     }
@@ -372,6 +478,20 @@ impl SettingsForm {
         });
     }
 
+    /// 언어 칸에서 `language`를 고른 것처럼 한다. [`Self::choose_keyword_case`]와 같은 길이다.
+    #[cfg(test)]
+    pub fn choose_language(
+        &mut self,
+        language: LanguageSetting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.language.update(cx, |select, cx| {
+            select.set_selected_index(language_index(language), window, cx);
+            cx.emit(SelectEvent::Confirm(Some(language_label(language))));
+        });
+    }
+
     fn render_toggle(
         &self,
         toggle: &'static Toggle,
@@ -382,7 +502,7 @@ impl SettingsForm {
             .gap_0p5()
             .child(
                 Checkbox::new(toggle.id)
-                    .label(toggle.label)
+                    .label(toggle.label.get())
                     .checked((toggle.get)(&self.draft))
                     .on_click(cx.listener(move |form, checked: &bool, _, cx| {
                         (toggle.set)(&mut form.draft, *checked);
@@ -390,7 +510,7 @@ impl SettingsForm {
                     })),
             )
             .child(
-                Label::new(toggle.help)
+                Label::new(toggle.help.get())
                     .id((ElementId::from(toggle.id), "help"))
                     .text_xs()
                     .text_color(muted)
@@ -428,7 +548,7 @@ impl SettingsForm {
         let feedback = self.source.map(|source| {
             external_link(
                 "settings-feedback",
-                "문제 알리기",
+                tr!("문제 알리기", "Report a problem"),
                 source.feedback_url(),
                 cx,
             )
@@ -440,13 +560,13 @@ impl SettingsForm {
                 h_flex()
                     .gap_2()
                     .child(
-                        Label::new(format!("새 버전 {version}"))
+                        Label::new(tr_format!("새 버전 {version}", "New version {version}"))
                             .text_sm()
                             .id("settings-new-version"),
                     )
                     .child(external_link(
                         "settings-download",
-                        "내려받기",
+                        tr!("내려받기", "Download"),
                         source.download_url(),
                         cx,
                     ))
@@ -463,8 +583,11 @@ impl SettingsForm {
                         div().ml_neg_2().child(
                             Clipboard::new("settings-about-copy")
                                 .small()
-                                .label("복사")
-                                .accessibility_label("버전 정보 복사")
+                                .label(tr!("복사", "Copy"))
+                                .accessibility_label(tr!(
+                                    "버전 정보 복사",
+                                    "Copy version information"
+                                ))
                                 .value(about_text()),
                         ),
                     )
@@ -484,7 +607,24 @@ impl SettingsForm {
     /// 고른 묶음의 항목.
     fn render_section(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
+        let keyword_case_name = tr!("키워드 대소문자", "Keyword case");
         match self.section {
+            SettingsSection::General => v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_none().child(LANGUAGE_NAME.get()))
+                        .child(
+                            div().w(px(200.)).child(
+                                Select::new(&self.language)
+                                    .id("settings-language")
+                                    .accessibility_label(LANGUAGE_NAME.get()),
+                            ),
+                        ),
+                )
+                .child(Label::new(LANGUAGE_HELP.get()).text_xs().text_color(muted)),
             SettingsSection::About => self.render_about(cx),
             SettingsSection::Completion => v_flex()
                 .gap_3()
@@ -496,16 +636,20 @@ impl SettingsForm {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(div().flex_none().child("키워드 대소문자"))
+                                .child(div().flex_none().child(keyword_case_name))
                                 .child(
                                     div().w(px(160.)).child(
                                         Select::new(&self.keyword_case)
                                             .id("settings-keyword-case")
-                                            .accessibility_label("키워드 대소문자"),
+                                            .accessibility_label(keyword_case_name),
                                     ),
                                 ),
                         )
-                        .child(Label::new(KEYWORD_CASE_HELP).text_xs().text_color(muted)),
+                        .child(
+                            Label::new(KEYWORD_CASE_HELP.get())
+                                .text_xs()
+                                .text_color(muted),
+                        ),
                 )
                 .children(self.render_toggles(&TOGGLES_AFTER_CASE, cx)),
         }
@@ -569,23 +713,23 @@ pub fn open_settings_dialog(
         let can_save = form.read(cx).can_save();
         let on_save = Rc::clone(&on_save);
         dialog
-            .title("설정")
+            .title(tr!("설정", "Settings"))
             .w(DIALOG_WIDTH)
             .child(content.clone())
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("settings-cancel")
-                            .label("취소")
-                            .accessibility_label("설정 취소")
+                            .label(tr!("취소", "Cancel"))
+                            .accessibility_label(tr!("설정 취소", "Cancel settings"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         // 에디터 위 줄의 파일 `저장`과 읽는 이름을 가른다.
                         Button::new("settings-save")
                             .primary()
-                            .label("저장")
-                            .accessibility_label("설정 저장")
+                            .label(tr!("저장", "Save"))
+                            .accessibility_label(tr!("설정 저장", "Save settings"))
                             .disabled(!can_save)
                             .on_click(move |_, window, cx| {
                                 let settings = form.update(cx, |form, cx| {

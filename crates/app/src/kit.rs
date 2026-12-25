@@ -1,10 +1,8 @@
 //! GPUI Kit 초기화.
 
+use dadb_core::{Language, language};
 use gpui_kit::App;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry, set_locale};
-
-/// GPUI Kit이 스스로 붙이는 글(입력란의 우클릭 메뉴, 화면 읽기 프로그램이 읽는 단추 이름)의 언어. 정하지 않으면 영어다.
-const UI_LOCALE: &str = "ko";
 
 /// 테마의 고정폭 글꼴. 기본값(`Consolas`)과 같은 글꼴을 소문자로 적은 것이다(Windows는 글꼴 이름의 대소문자를 가리지
 /// 않는다). [`init`]이 쓰는 까닭을 설명한다. 다른 OS는 기본 글꼴이 없을 수 있어 GPUI Kit이 고르게 둔다.
@@ -13,7 +11,7 @@ const MONO_FONT: Option<&str> = Some("consolas");
 #[cfg(not(windows))]
 const MONO_FONT: Option<&str> = None;
 
-/// GPUI Kit을 초기화하고 앱의 언어를 정한다. 창을 열기 전에 한 번 부른다.
+/// GPUI Kit을 초기화하고 그 글을 앱의 언어로 맞춘다. 창을 열기 전에 한 번 부른다.
 ///
 /// 테마의 고정폭 글꼴이 기본값 그대로면 GPUI Kit은 그 글꼴이 설치됐는지 보려고 없는 글꼴을 한 번 찾는다. Windows의
 /// GPUI는 글꼴을 찾지 못할 때마다 시스템 글꼴 목록을 새로 읽어, 이 한 번에 콜드 스타트가 약 120 ms 늘었다(#129).
@@ -24,7 +22,20 @@ pub fn init(cx: &mut App) {
     } else {
         gpui_kit::init(cx);
     }
-    set_locale(UI_LOCALE);
+    follow_language();
+}
+
+/// GPUI Kit이 스스로 붙이는 글(입력란의 우클릭 메뉴, 화면 읽기 프로그램이 읽는 단추 이름)을 앱의 언어로 맞춘다. 정하지
+/// 않으면 영어다. 앱의 언어를 정한 뒤에 부른다.
+pub fn follow_language() {
+    set_locale(locale_name(language()));
+}
+
+const fn locale_name(language: Language) -> &'static str {
+    match language {
+        Language::Korean => "ko",
+        Language::English => "en",
+    }
 }
 
 /// 고정폭 글꼴을 `font`로 정한 테마로 초기화한다. 글꼴 이름 말고는 `gpui_kit::init`과 같은 테마가 된다.
@@ -86,7 +97,7 @@ mod tests {
             assert_eq!(font.as_ref(), "consolas");
         }
     }
-    /// 앱의 초기화가 글꼴 이름을 실제로 정하고, GPUI Kit의 글을 한국어로 보인다. 기본 이름 그대로면 시작할 때 글꼴을
+    /// 앱의 초기화가 글꼴 이름을 실제로 정하고, GPUI Kit의 글을 앱의 언어로 보인다. 기본 이름 그대로면 시작할 때 글꼴을
     /// 찾느라 느려진다.
     #[gpui_kit::test]
     fn app_init_sets_font_and_language(cx: &mut TestAppContext) {
