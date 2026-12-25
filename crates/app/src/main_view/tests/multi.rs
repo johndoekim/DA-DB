@@ -397,7 +397,7 @@ fn long_target_keeps_buttons_in_window(cx: &mut TestAppContext) {
                 (
                     window.find("settings-open").bounds(),
                     window.find("tab-connection").bounds(),
-                    window.find("tx-commit").bounds(),
+                    window.find("commit-mode").bounds(),
                 )
             })
             .unwrap();

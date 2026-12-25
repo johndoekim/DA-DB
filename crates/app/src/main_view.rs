@@ -13,9 +13,9 @@ use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
     QueryError, SqlDialect, SshConfig, SshFailure, TransactionStatus, statements_to_run,
 };
-use gpui_kit::component::button::Button;
-use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -30,10 +30,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
-    WindowAppearance, div, px, relative,
+    Action, Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
+    Window, WindowAppearance, div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -77,7 +77,7 @@ use crate::query_state::{
     EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, cancel_report_text, commit_mode_text,
     finish_text, line_col,
 };
-use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan, Tone};
+use crate::result_panel::{EditAccess, FetchMode, RUN_KEY_TEXT, ResultPanel, SavePlan, Tone};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
     statements_to_check,
@@ -3359,7 +3359,10 @@ impl MainView {
     /// 열린 결과는 먼저 끝낸다: 커밋은 닫기 규칙으로 닫고(PostgreSQL 트랜잭션 안의 결과는 취소하면 커밋이 롤백되므로
     /// 받아서 버린다), 롤백은 버릴 트랜잭션이라 취소한다.
     fn finish_transaction(&mut self, kind: FinishKind, cx: &mut Context<Self>) {
-        if !self.transaction_bar(cx).is_some_and(|bar| bar.can_finish) {
+        if !self
+            .transaction_bar(cx)
+            .is_some_and(|bar| bar.finish == FinishButtons::Ready)
+        {
             return;
         }
         let Some((tab, key, handle)) = self.active_session_handle(cx) else {
@@ -3656,8 +3659,7 @@ impl Render for MainView {
         }
         let workspace = self.workspace.read(cx);
         let notice = workspace.notice();
-        let (file, file_error, encoding) = (
-            workspace.active_label(),
+        let (file_error, encoding) = (
             workspace.active_file_error().map(str::to_owned),
             workspace.active_encoding(),
         );
@@ -3681,7 +3683,6 @@ impl Render for MainView {
         let content = HeaderContent {
             tabs: workspace.tab_views(),
             bar: FileBar {
-                file,
                 encoding,
                 recent,
                 file_error,
@@ -3819,8 +3820,6 @@ fn short_folder(folder: &Path, max: usize) -> String {
 /// 에디터 위 줄에 보일 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileBar {
-    /// 고른 탭의 이름(바뀐 파일은 ●).
-    file: String,
     /// 파일의 인코딩. UTF-8이면 없다(#81).
     encoding: Option<&'static str>,
     /// 최근 연 파일. 최근 것부터다(#81).
@@ -3843,8 +3842,18 @@ struct TransactionBar {
     read_only: bool,
     /// 커밋 방식을 바꿀 수 있다: 쓰기 연결이고, 트랜잭션 밖이고, 연결이 일하지 않는다.
     can_switch: bool,
-    /// 커밋·롤백할 수 있다: 트랜잭션이 열려 있고(실패 포함) 연결이 일하지 않는다.
-    can_finish: bool,
+    finish: FinishButtons,
+}
+
+/// 커밋·롤백 단추의 상태(#146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishButtons {
+    /// 보이지 않는다: 자동 커밋이고 직접 연 트랜잭션도 없어 끝낼 것이 없다.
+    Hidden,
+    /// 보이지만 꺼져 있다: 수동 커밋인데 트랜잭션이 아직 없거나, 연결이 일하는 중이다.
+    Disabled,
+    /// 누를 수 있다: 트랜잭션이 열려 있고(실패 포함) 연결이 일하지 않는다.
+    Ready,
 }
 
 impl TransactionBar {
@@ -3861,7 +3870,11 @@ impl TransactionBar {
             commit,
             read_only,
             can_switch: !working && !open && !read_only,
-            can_finish: !working && open,
+            finish: match (open, commit) {
+                (true, _) if !working => FinishButtons::Ready,
+                (true, _) | (false, CommitMode::Manual) => FinishButtons::Disabled,
+                (false, CommitMode::Auto) => FinishButtons::Hidden,
+            },
         }
     }
 }
@@ -3870,7 +3883,7 @@ impl TransactionBar {
 mod transaction_bar_tests {
     use dadb_core::{CommitMode, TransactionStatus};
 
-    use super::TransactionBar;
+    use super::{FinishButtons, TransactionBar};
 
     /// 트랜잭션 밖이면 커밋 방식만, 안(실패 포함)이면 커밋·롤백만 누를 수 있다. 연결이 일하는 중이면 다 꺼진다.
     #[test]
@@ -3878,7 +3891,7 @@ mod transaction_bar_tests {
         use TransactionStatus::{Failed, Idle, InTransaction};
         let bar = |transaction, working| {
             let bar = TransactionBar::of(CommitMode::Manual, transaction, working, false);
-            (bar.can_switch, bar.can_finish)
+            (bar.can_switch, bar.finish == FinishButtons::Ready)
         };
 
         assert_eq!(bar(Idle, false), (true, false));
@@ -3887,6 +3900,20 @@ mod transaction_bar_tests {
         for transaction in [Idle, InTransaction, Failed] {
             assert_eq!(bar(transaction, true), (false, false));
         }
+    }
+
+    /// 자동 커밋이고 트랜잭션 밖이면 끝낼 것이 없어 커밋·롤백을 보이지 않는다(#146). 직접 연 트랜잭션은 끝낼 수 있어야 한다.
+    #[test]
+    fn finish_buttons_show_only_when_needed() {
+        use TransactionStatus::{Failed, Idle, InTransaction};
+        let shows = |commit, transaction| {
+            TransactionBar::of(commit, transaction, false, false).finish != FinishButtons::Hidden
+        };
+
+        assert!(!shows(CommitMode::Auto, Idle));
+        assert!(shows(CommitMode::Auto, InTransaction));
+        assert!(shows(CommitMode::Auto, Failed));
+        assert!(shows(CommitMode::Manual, Idle));
     }
 
     /// 읽기 전용 연결은 커밋 방식을 바꿀 수 없다. 직접 연 트랜잭션은 끝낼 수 있다(#63 최종 검토).
@@ -3900,7 +3927,7 @@ mod transaction_bar_tests {
             false,
             true,
         );
-        assert!(open.can_finish);
+        assert_eq!(open.finish, FinishButtons::Ready);
     }
 }
 
@@ -4008,13 +4035,12 @@ impl MainView {
             })
     }
 
-    /// 에디터 위 줄: 파일 이름(바뀌었으면 ●), 마지막 열기·저장 실패, 탭의 연결 선택 상자(#62), 커밋 방식 단추와
-    /// 커밋·롤백 버튼(#63), 파일 버튼.
+    /// 에디터 위 줄(#146). 왼쪽은 실행과 실행에 영향을 주는 것(탭의 연결 #62, 커밋 방식과 커밋·롤백 #63), 오른쪽은 파일
+    /// 메뉴와 창을 여는 단추다. 가운데에 파일의 인코딩과 마지막 열기·저장 실패를 보인다. 파일 이름은 탭에 있다.
     fn render_file_bar(bar: FileBar, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let FileBar {
-            file,
             encoding,
             file_error,
             reload,
@@ -4029,14 +4055,11 @@ impl MainView {
             .flex_shrink_1()
             .min_w(SELECTOR_MIN_WIDTH)
             .max_w(SELECTOR_MAX_WIDTH)
-            .child(Self::connection_selector(tab, connection, view.clone()));
-        h_flex()
-            .flex_none()
-            .px_2()
-            .py_1()
+            .child(Self::connection_selector(tab, connection, view));
+        let file_state = h_flex()
+            .flex_1()
+            .min_w_0()
             .gap_2()
-            .items_center()
-            .child(Label::new(file).id("editor-file").flex_none())
             .when_some(encoding, |bar, encoding| {
                 bar.child(
                     Label::new(encoding)
@@ -4047,41 +4070,27 @@ impl MainView {
                 )
             })
             .when_some(file_error, |bar, text| bar.child(file_notice(text, danger)))
-            .when(reload, |bar| bar.child(Self::render_reload_button(cx)))
-            .child(div().flex_1())
+            .when(reload, |bar| bar.child(Self::render_reload_button(cx)));
+        h_flex()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            // 트랜잭션 단추는 연결된 탭에만 있다. 연결되지 않은 탭의 실행은 강조하지 않는다.
+            .child(Self::render_run_button(transaction.is_some(), cx))
             .child(selector)
             .when_some(transaction, |row, bar| {
                 row.children(Self::render_transaction_buttons(bar, cx))
             })
+            .child(file_state)
+            .child(Self::render_file_menu(recent, cx))
             .child(
                 Button::new("history-open")
                     .label("기록")
                     .tooltip(format!("실행 기록({})", HISTORY_KEY.1))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_history(&OpenHistory, window, cx);
-                    })),
-            )
-            .child(Button::new("file-new").label("새로").on_click(cx.listener(
-                |view, _, window, cx| {
-                    view.new_sql(&NewSql, window, cx);
-                },
-            )))
-            .child(Button::new("file-open").label("열기").on_click(cx.listener(
-                |view, _, window, cx| {
-                    view.open_sql(&OpenSql, window, cx);
-                },
-            )))
-            .child(Self::render_recent_button(recent, cx))
-            .child(Button::new("file-save").label("저장").on_click(cx.listener(
-                |view, _, window, cx| {
-                    view.save_sql(&SaveSql, window, cx);
-                },
-            )))
-            .child(
-                Button::new("file-save-as")
-                    .label("다른 이름으로")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.save_sql_as(&SaveSqlAs, window, cx);
                     })),
             )
             .child(
@@ -4093,6 +4102,117 @@ impl MainView {
                     })),
             )
     }
+
+    /// `실행` 단추와 그 메뉴(#146). 단추는 Ctrl+Enter, 메뉴의 `전체 실행`은 Alt+X와 같다. `ready`면 강조한다.
+    fn render_run_button(ready: bool, cx: &mut Context<Self>) -> DropdownButton {
+        let run = Button::new("run")
+            .icon(IconName::Play)
+            .label("실행")
+            .tooltip(format!(
+                "커서가 있는 문장이나 선택한 부분을 실행합니다({RUN_KEY_TEXT})"
+            ))
+            .on_click(cx.listener(|view, _, _, cx| view.run_shown(cx)));
+        let view = cx.entity().downgrade();
+        DropdownButton::new("run-split")
+            .flex_none()
+            .button(run)
+            .when(ready, ButtonVariants::primary)
+            .menu_accessibility_label("실행 메뉴")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+                let (statement, script) = (view.clone(), view.clone());
+                // 에디터에 포커스가 있을 때의 단축키를 항목에 보인다.
+                let menu = match view.upgrade() {
+                    Some(view) => {
+                        menu.action_context(view.read(cx).editor(cx).read(cx).focus_handle(cx))
+                    }
+                    None => menu,
+                };
+                menu.item(
+                    PopupMenuItem::new("문장 실행")
+                        .action(Box::new(Enter {
+                            secondary: true,
+                            shift: false,
+                        }))
+                        .on_click(move |_, _, cx| {
+                            statement.update(cx, Self::run_shown).ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("전체 실행")
+                        .action(Box::new(RunScript))
+                        .on_click(move |_, window, cx| {
+                            script
+                                .update(cx, |view, cx| view.run_script(&RunScript, window, cx))
+                                .ok();
+                        }),
+                )
+            })
+    }
+
+    /// 고른 탭에서 Ctrl+Enter와 같은 일을 한다.
+    fn run_shown(&mut self, cx: &mut Context<Self>) {
+        self.editor(cx).update(cx, SqlEditor::request_run);
+    }
+
+    /// `파일` 메뉴(#146): 새 탭, 열기, 최근 파일(#81), 저장. 접근성 이름은 `파일 메뉴`다. 연결 창의 `파일` 칸과 가린다.
+    fn render_file_menu(recent: Vec<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let recent = Rc::new(recent);
+        div().flex_none().child(
+            Button::new("file-menu")
+                .label("파일")
+                .accessibility_label("파일 메뉴")
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                    let item = |label: &'static str, action: Box<dyn Action>, run: FileCommand| {
+                        let view = view.clone();
+                        PopupMenuItem::new(label)
+                            .action(action)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| run(view, window, cx)).ok();
+                            })
+                    };
+                    let menu = menu
+                        .item(item("새 SQL", Box::new(NewSql), |view, window, cx| {
+                            view.new_sql(&NewSql, window, cx);
+                        }))
+                        .item(item("열기…", Box::new(OpenSql), |view, window, cx| {
+                            view.open_sql(&OpenSql, window, cx);
+                        }));
+                    let menu = if recent.is_empty() {
+                        menu.item(PopupMenuItem::new("최근 파일 없음").disabled(true))
+                    } else {
+                        let (view, recent) = (view.clone(), recent.clone());
+                        menu.submenu("최근 파일", window, cx, move |menu, _, _| {
+                            recent.iter().fold(menu, |menu, path| {
+                                menu.item(recent_item(path.clone(), view.clone()))
+                            })
+                        })
+                    };
+                    menu.separator()
+                        .item(item("저장", Box::new(SaveSql), |view, window, cx| {
+                            view.save_sql(&SaveSql, window, cx);
+                        }))
+                        .item(item(
+                            "다른 이름으로 저장…",
+                            Box::new(SaveSqlAs),
+                            |view, window, cx| view.save_sql_as(&SaveSqlAs, window, cx),
+                        ))
+                }),
+        )
+    }
+}
+
+/// `파일` 메뉴의 항목이 하는 일.
+type FileCommand = fn(&mut MainView, &mut Window, &mut Context<MainView>);
+
+/// 최근 파일 하나. 고르면 연다(#81).
+fn recent_item(path: PathBuf, view: WeakEntity<MainView>) -> PopupMenuItem {
+    PopupMenuItem::new(recent_label(&path)).on_click(move |_, window, cx| {
+        let path = path.clone();
+        view.update(cx, |view, cx| view.open_path(path, window, cx))
+            .ok();
+    })
 }
 
 impl MainView {
@@ -4108,35 +4228,8 @@ impl MainView {
             }))
     }
 
-    /// 최근 파일 단추(#81). 누르면 최근 연 파일을 최근 것부터 보이고, 고르면 연다. 목록이 비면 꺼 둔다.
-    fn render_recent_button(recent: Vec<PathBuf>, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity().downgrade();
-        let empty = recent.is_empty();
-        let recent = Rc::new(recent);
-        Button::new("file-recent")
-            .label("최근")
-            .dropdown_caret(true)
-            .disabled(empty)
-            .tooltip(if empty {
-                "최근 연 파일이 없다"
-            } else {
-                "최근 연 파일"
-            })
-            .dropdown_menu(move |menu, _, _| {
-                recent.iter().fold(menu, |menu, path| {
-                    let (path, view) = (path.clone(), view.clone());
-                    menu.item(PopupMenuItem::new(recent_label(&path)).on_click(
-                        move |_, window, cx| {
-                            let path = path.clone();
-                            view.update(cx, |view, cx| view.open_path(path, window, cx))
-                                .ok();
-                        },
-                    ))
-                })
-            })
-    }
-
-    /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 둔다.
+    /// 커밋 방식 단추(누르면 바꾼다)와 커밋·롤백 버튼(#63). 누를 수 없을 때는 꺼 두고, 끝낼 트랜잭션이 생길 일이 없으면
+    /// 커밋·롤백은 두지 않는다(#146).
     fn render_transaction_buttons(bar: TransactionBar, cx: &mut Context<Self>) -> Vec<Button> {
         let (mode_label, mode_tip) = match bar.commit {
             CommitMode::Auto if bar.read_only => (
@@ -4153,23 +4246,28 @@ impl MainView {
             ),
         };
         let [commit_key, rollback_key] = TRANSACTION_KEY_TEXT;
+        let mode = Button::new("commit-mode")
+            .label(mode_label)
+            .tooltip(mode_tip)
+            .disabled(!bar.can_switch)
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_commit_mode(cx)));
+        if bar.finish == FinishButtons::Hidden {
+            return vec![mode];
+        }
+        let off = bar.finish == FinishButtons::Disabled;
         vec![
-            Button::new("commit-mode")
-                .label(mode_label)
-                .tooltip(mode_tip)
-                .disabled(!bar.can_switch)
-                .on_click(cx.listener(|view, _, _, cx| view.toggle_commit_mode(cx))),
+            mode,
             Button::new("tx-commit")
                 .label("커밋")
                 .tooltip(format!("트랜잭션을 커밋한다({commit_key})"))
-                .disabled(!bar.can_finish)
+                .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Commit, cx);
                 })),
             Button::new("tx-rollback")
                 .label("롤백")
                 .tooltip(format!("트랜잭션을 롤백한다({rollback_key})"))
-                .disabled(!bar.can_finish)
+                .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.finish_transaction(FinishKind::Rollback, cx);
                 })),
@@ -4443,6 +4541,7 @@ mod tests {
     mod ssh_form;
     mod switch;
     mod tabs;
+    mod toolbar;
     mod tree_gaps;
     mod tree_objects;
     mod update_note;
@@ -6046,6 +6145,15 @@ mod tests {
     }
 
     /// 버튼의 접근성 이름(보이는 글자).
+    /// 마지막으로 그린 프레임의 탭 줄에서 고른 탭의 이름.
+    fn drawn_tab(window: &mut Window) -> Option<String> {
+        let tabs = window.within("editor-tabs");
+        (0usize..)
+            .map_while(|ix| tabs.try_find(ix))
+            .find(|tab| tab.selected() == Some(true))
+            .and_then(|tab| tab.label().map(str::to_owned))
+    }
+
     fn button_label(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> Option<String> {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);

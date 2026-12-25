@@ -1548,6 +1548,9 @@ const KEY_CONTEXT: &str = "ResultPanel";
 /// 실행·복사 단축키. `secondary-`는 키맵 파일에서만 OS를 알아 풀리므로 직접 나눈다(GPUI Kit과 같다).
 #[cfg(target_os = "macos")]
 const RUN_KEY: &str = "cmd-enter";
+/// [`RUN_KEY`]의 화면 문구.
+#[cfg(target_os = "macos")]
+pub const RUN_KEY_TEXT: &str = "Cmd+Enter";
 #[cfg(target_os = "macos")]
 const COPY_KEY: &str = "cmd-c";
 #[cfg(target_os = "macos")]
@@ -1566,6 +1569,9 @@ const SAVE_KEY: &str = "cmd-s";
 const SAVE_KEY: &str = "ctrl-s";
 #[cfg(not(target_os = "macos"))]
 const RUN_KEY: &str = "ctrl-enter";
+/// [`RUN_KEY`]의 화면 문구.
+#[cfg(not(target_os = "macos"))]
+pub const RUN_KEY_TEXT: &str = "Ctrl+Enter";
 #[cfg(not(target_os = "macos"))]
 const COPY_KEY: &str = "ctrl-c";
 #[cfg(not(target_os = "macos"))]

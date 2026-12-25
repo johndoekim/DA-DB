@@ -12,9 +12,9 @@ use tempfile::TempDir;
 use super::confirm_keys::assert_keys_keep_dialog;
 use super::workspace::{open_fixture, prepare};
 use super::{
-    click, connected, editor_focused, editor_text, executed, exists, fill, let_settle, open_form,
-    press, press_and_settle, request_close, run_all_statements, run_sql, select_shown, settle,
-    shown, type_sql, wait_shown, window_closed,
+    click, connected, drawn_tab, editor_focused, editor_text, executed, exists, fill, let_settle,
+    open_form, press, press_and_settle, request_close, run_all_statements, run_sql, select_shown,
+    settle, shown, type_sql, wait_shown, window_closed,
 };
 use crate::connection_dialog::FormField;
 use crate::main_view::MainView;
@@ -27,9 +27,13 @@ fn user_files() -> (TempDir, PathBuf) {
     (dir, path)
 }
 
-/// 에디터 위 줄의 파일 이름.
+/// 탭 줄에 보이는 고른 탭의 이름. 파일 이름이고, 바뀌었으면 ●가 붙는다.
 fn file_label(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
-    shown(cx, handle, "editor-file")
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        drawn_tab(window)
+    })
+    .unwrap()
 }
 
 fn window_title(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {

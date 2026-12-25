@@ -66,11 +66,6 @@ fn tab_bar_shows_and_selects_tabs(cx: &mut TestAppContext) {
     assert_eq!(active(cx, &view), "새 SQL 1");
     assert_eq!(editor_text(cx, &view), "SELECT 1;");
     assert!(editor_focused(cx, handle, &view));
-    // 에디터 위 줄도 고른 탭을 따른다.
-    assert_eq!(
-        shown(cx, handle, "editor-file").as_deref(),
-        Some("새 SQL 1")
-    );
 }
 
 #[gpui_kit::test]

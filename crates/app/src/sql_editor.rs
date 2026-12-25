@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dadb_core::{SqlDialect, insert_after_statement};
 use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
     Styled as _, Subscription, Window, div, px,
 };
@@ -90,22 +90,14 @@ impl SqlEditor {
             state
         });
         // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다. 자동완성 메뉴는
-        // Ctrl+Enter를 받지 않고 넘기므로, 열린 메뉴를 닫고 실행한다.
-        // 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
-        let run = cx.subscribe(
-            &state,
-            |editor, state, event: &InputEvent, cx| match event {
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => {
-                    state.update(cx, EditorState::dismiss_completion_overlay);
-                    editor.completion.abandon(cx);
-                    cx.emit(RunRequested);
-                }
-                InputEvent::Change => cx.emit(Edited),
-                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
-            },
-        );
+        // Ctrl+Enter를 받지 않고 넘긴다.
+        let run = cx.subscribe(&state, |editor, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => editor.request_run(cx),
+            InputEvent::Change => cx.emit(Edited),
+            InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+        });
         // GPUI Kit은 한글 조합 중에도 열린 메뉴를 닫지 않는다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로,
         // 메뉴가 열려 있으면 줄을 바꾸려던 Enter가 후보를 넣는다. 조합이 시작되면 닫는다.
         // 메뉴가 열려 있는지도 공급자에 적는다. 저절로 띄우기를 껐을 때 열린 메뉴만 이어 치는 글자로 채운다(#84).
@@ -199,12 +191,25 @@ impl SqlEditor {
         });
     }
 
+    /// 실행을 청한다(Ctrl+Enter, `실행` 단추). 열린 자동완성 메뉴를 닫고, 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온
+    /// 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
+    pub fn request_run(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, EditorState::dismiss_completion_overlay);
+        self.completion.abandon(cx);
+        cx.emit(RunRequested);
+    }
+
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        gpui_kit::Focusable::focus_handle(self.state.read(cx), cx)
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.state.update(cx, |state, cx| state.focus(window, cx));
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
-        gpui_kit::Focusable::focus_handle(self.state.read(cx), cx).is_focused(window)
+        self.focus_handle(cx).is_focused(window)
     }
 
     pub fn text(&self, cx: &App) -> gpui_kit::SharedString {

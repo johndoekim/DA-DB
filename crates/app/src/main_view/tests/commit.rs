@@ -9,9 +9,10 @@ use dadb_core::{AccessMode, CommitMode};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
 use super::{
-    Fixture, button_label, click, connect_with, connected, disabled, executed, open_main_view,
-    press, press_connect, profiles, query_state, run_sql, save_profile, settle, shown, start_sleep,
-    start_write_sleep, type_and_run, type_sql, wait_executing, wait_saved, wait_shown,
+    Fixture, button_label, click, connect_with, connected, disabled, executed, exists,
+    open_main_view, press, press_connect, profiles, query_state, run_sql, save_profile, settle,
+    shown, start_sleep, start_write_sleep, type_and_run, type_sql, wait_executing, wait_saved,
+    wait_shown,
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::fake_driver::FakeState;
@@ -165,7 +166,8 @@ fn manual_commit_shows_in_status_and_button(cx: &mut TestAppContext) {
     );
 }
 
-/// 트랜잭션 밖에서는 커밋 방식만 바꿀 수 있고, 트랜잭션 안에서는 커밋·롤백만 할 수 있다.
+/// 트랜잭션 밖에서는 커밋 방식만 바꿀 수 있고, 트랜잭션 안에서는 커밋·롤백만 할 수 있다. 자동 커밋에서 끝낼 것이 없으면
+/// 커밋·롤백이 보이지 않는다(#146).
 #[gpui_kit::test]
 fn buttons_follow_transaction(cx: &mut TestAppContext) {
     let (handle, view, _state, _fx) = connected(cx);
@@ -174,8 +176,8 @@ fn buttons_follow_transaction(cx: &mut TestAppContext) {
         Some("자동 커밋")
     );
     assert!(!disabled(cx, handle, "commit-mode"));
-    assert!(disabled(cx, handle, "tx-commit"));
-    assert!(disabled(cx, handle, "tx-rollback"));
+    assert!(!exists(cx, handle, "tx-commit"));
+    assert!(!exists(cx, handle, "tx-rollback"));
 
     run_sql(cx, handle, &view, "begin");
 
