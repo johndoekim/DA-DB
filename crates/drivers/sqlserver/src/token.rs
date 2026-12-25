@@ -130,7 +130,7 @@ pub(crate) fn token(cursor: &mut Cursor<'_>) -> Result<Token, ReadError> {
             skip(cursor)?;
             Token::Skipped
         }
-        _ => return Err(ReadError::Invalid("모르는 응답 토큰이다")),
+        _ => return Err(ReadError::Invalid("모르는 응답 토큰입니다")),
     })
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn describes_columns(first: u8) -> bool {
     matches!(first, TABLE_NAME | COLUMN_INFO)
 }
 
-const INVALID_LENGTH: ReadError = ReadError::Invalid("길이가 맞지 않는다");
+const INVALID_LENGTH: ReadError = ReadError::Invalid("길이가 맞지 않습니다");
 
 /// 길이(2바이트)와 내용을 지나간다.
 fn skip(cursor: &mut Cursor<'_>) -> Result<(), ReadError> {

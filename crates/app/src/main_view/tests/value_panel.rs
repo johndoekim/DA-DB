@@ -80,7 +80,7 @@ fn f7_opens_and_closes_value_panel(cx: &mut TestAppContext) {
     assert!(exists(cx, handle, "value-panel"));
     assert_eq!(
         shown(cx, handle, "value-hint").as_deref(),
-        Some("셀을 고르면 값이 보인다")
+        Some("셀을 선택하면 값이 보입니다")
     );
 
     press(cx, handle, "f7");
@@ -258,7 +258,7 @@ fn new_run_clears_value_panel(cx: &mut TestAppContext) {
     assert_eq!(panel_text(cx, &view), None);
     assert_eq!(
         shown(cx, handle, "value-hint").as_deref(),
-        Some("셀을 고르면 값이 보인다")
+        Some("셀을 선택하면 값이 보입니다")
     );
 }
 
@@ -373,7 +373,7 @@ fn record_view_follows_selected_row(cx: &mut TestAppContext) {
     press(cx, handle, "shift-f7");
     assert_eq!(
         shown(cx, handle, "record-hint").as_deref(),
-        Some("셀이나 행을 고르면 그 행이 보인다")
+        Some("셀이나 행을 선택하면 그 행이 보입니다")
     );
 
     pick(cx, handle, &view, 2, ID);
@@ -499,7 +499,8 @@ pub(super) fn requested_frames(cx: &mut TestAppContext, handle: AnyWindowHandle,
         cx.update_window(handle, |_, window, cx| {
             assert!(
                 !window.is_a11y_active(),
-                "스크린 리더가 붙으면 지난 프레임을 다시 쓰지 않는다. 창을 열기 전에 without_screen_reader를 부른다"
+                "스크린 리더가 붙으면 지난 프레임을 다시 쓰지 않는다. 창을 열기 전에 \
+                 without_screen_reader를 부른다"
             );
             let keystroke = Keystroke::parse("f12").expect("키 이름이다");
             window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
@@ -567,7 +568,7 @@ fn value_tab_redraws_after_selection_cleared(cx: &mut TestAppContext) {
     assert_eq!(last_drawn(cx, handle, "value-null"), None);
     assert_eq!(
         last_drawn(cx, handle, "value-hint").as_deref(),
-        Some("셀을 고르면 값이 보인다")
+        Some("셀을 선택하면 값이 보입니다")
     );
 }
 

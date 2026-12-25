@@ -150,7 +150,7 @@ fn pinned_tab_exports_its_rows(cx: &mut TestAppContext) {
 
     export_to(cx, handle, &path);
 
-    assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "CSV로 10행을 내보냈습니다");
     assert_eq!(csv_ids(&path), ids(1..=10));
 }
 

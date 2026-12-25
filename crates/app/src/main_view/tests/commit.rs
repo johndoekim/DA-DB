@@ -204,7 +204,7 @@ fn commit_button_commits(cx: &mut TestAppContext) {
     click(cx, handle, "tx-commit");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    assert_eq!(notice(cx, handle).as_deref(), Some("커밋했다"));
+    assert_eq!(notice(cx, handle).as_deref(), Some("커밋했습니다"));
     assert_eq!(executed(&state), ["fake update", "COMMIT"]);
     assert_eq!(conn_status(cx, handle), "연결됨: 로컬 PG · TLS · 수동 커밋");
     assert!(disabled(cx, handle, "tx-commit"));
@@ -220,7 +220,7 @@ fn rollback_shortcut_rolls_back(cx: &mut TestAppContext) {
     press(cx, handle, "ctrl-shift-r");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    assert_eq!(notice(cx, handle).as_deref(), Some("롤백했다"));
+    assert_eq!(notice(cx, handle).as_deref(), Some("롤백했습니다"));
     assert_eq!(executed(&state), ["fake update", "ROLLBACK"]);
     assert!(!conn_status(cx, handle).contains("트랜잭션"));
 }
@@ -267,7 +267,7 @@ fn mode_button_switches_to_manual(cx: &mut TestAppContext) {
     );
     assert!(conn_status(cx, handle).ends_with(" · 수동 커밋"));
     let text = notice(cx, handle).unwrap_or_default();
-    assert!(text.starts_with("수동 커밋으로 바꿨다"), "{text}");
+    assert!(text.starts_with("수동 커밋으로 바꿨습니다"), "{text}");
     run_sql(cx, handle, &view, "fake update");
     assert!(conn_status(cx, handle).ends_with(" · 수동 커밋 · 트랜잭션 안"));
 }
@@ -296,7 +296,7 @@ fn commit_drains_open_result(cx: &mut TestAppContext) {
     click(cx, handle, "tx-commit");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    assert_eq!(notice(cx, handle).as_deref(), Some("커밋했다"));
+    assert_eq!(notice(cx, handle).as_deref(), Some("커밋했습니다"));
     assert_eq!(
         query_state(cx, &view),
         QueryState::Closed { received: 1000 }
@@ -350,7 +350,7 @@ fn failed_cancel_is_noticed(cx: &mut TestAppContext) {
     click(cx, handle, "cancel-query");
     settle(cx, |cx| notice(cx, handle).is_some());
 
-    let text = "취소 요청이 실패했다: 가짜 취소 실패";
+    let text = "취소 요청이 실패했습니다: 가짜 취소 실패";
     assert_eq!(notice(cx, handle).as_deref(), Some(text));
     state.cancel_fails.store(false, Ordering::SeqCst);
     click(cx, handle, "cancel-query");

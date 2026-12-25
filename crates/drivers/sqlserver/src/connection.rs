@@ -231,7 +231,7 @@ impl SqlServerConnection {
                 Response::Idle | Response::Acknowledging => return Ok(None),
                 Response::Broken => {
                     return Err(QueryError::ConnectionLost(
-                        "서버 응답이 프로토콜과 맞지 않아 연결을 더 쓸 수 없다".into(),
+                        "서버 응답이 프로토콜과 맞지 않아 연결을 더 쓸 수 없습니다".into(),
                     ));
                 }
                 Response::Sending => {
@@ -285,7 +285,7 @@ impl SqlServerConnection {
                         return if self.reader.message_done() {
                             Ok(None)
                         } else {
-                            Err(self.broken("응답이 토큰 중간에서 끝났다"))
+                            Err(self.broken("응답이 토큰 중간에서 끝났습니다"))
                         };
                     }
                 }
@@ -309,7 +309,7 @@ impl SqlServerConnection {
                 Ok(()) => self.row = None,
                 Err(ReadError::Short) => {
                     if !self.fill().await? {
-                        return Err(self.broken("응답이 행 중간에서 끝났다"));
+                        return Err(self.broken("응답이 행 중간에서 끝났습니다"));
                     }
                 }
                 Err(ReadError::Invalid(reason)) => return Err(self.broken(reason)),

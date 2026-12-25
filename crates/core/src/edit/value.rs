@@ -34,40 +34,40 @@ pub fn edit_text(value: &Value, zone: &dyn UtcOffsetSource) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EditValueError {
     /// 글자 열이 아닌데 비었다.
-    #[error("빈 값은 이 열에 쓸 수 없다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓴다")]
+    #[error("이 열에는 빈 값을 쓸 수 없습니다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓰세요")]
     Empty,
     /// 참거짓 열.
-    #[error("참거짓은 true나 false로 쓴다")]
+    #[error("참/거짓은 true나 false로 입력하세요")]
     Bool,
     /// 정수 열(`i64`).
-    #[error("정수가 아니거나 범위를 넘는다")]
+    #[error("정수가 아니거나 범위를 넘습니다")]
     Int,
     /// 실수 열.
-    #[error("실수가 아니다")]
+    #[error("실수가 아닙니다")]
     Float,
     /// 십진수 열.
-    #[error("십진수가 아니다")]
+    #[error("십진수가 아닙니다")]
     Decimal,
     /// 바이트 열(`\x` 16진).
-    #[error("바이트는 \\x 뒤에 16진수를 두 자리씩 쓴다")]
+    #[error("바이트는 \\x 뒤에 16진수를 두 자리씩 입력하세요")]
     Bytes,
     /// UUID 열.
-    #[error("UUID는 16진수 8-4-4-4-12 꼴로 쓴다")]
+    #[error("UUID는 16진수 8-4-4-4-12 형식으로 입력하세요")]
     Uuid,
     /// 날짜 열.
-    #[error("날짜는 YYYY-MM-DD 꼴로 쓴다(기원전은 끝에 BC)")]
+    #[error("날짜는 YYYY-MM-DD 형식으로 입력하세요(기원전은 끝에 BC)")]
     Date,
     /// 시각 열.
-    #[error("시각은 HH:MM:SS 꼴로 쓴다(소수 초는 6자리까지, SQL Server는 7자리까지)")]
+    #[error("시각은 HH:MM:SS 형식으로 입력하세요(소수 초는 6자리까지, SQL Server는 7자리까지)")]
     Time,
     /// 날짜와 시각 열.
-    #[error("날짜와 시각은 YYYY-MM-DD HH:MM:SS 꼴로 쓴다")]
+    #[error("날짜와 시각은 YYYY-MM-DD HH:MM:SS 형식으로 입력하세요")]
     Timestamp,
     /// 시간대 있는 날짜와 시각 열. 오프셋이 있어야 한다.
-    #[error("시간대 있는 시각은 끝에 오프셋을 붙인다(YYYY-MM-DD HH:MM:SS+09)")]
+    #[error("시간대가 있는 날짜와 시각은 끝에 오프셋을 붙이세요(YYYY-MM-DD HH:MM:SS+09)")]
     TimestampTz,
     /// 시간대 있는 시각 열.
-    #[error("시간대 있는 시간은 HH:MM:SS+09 꼴로 쓴다")]
+    #[error("시간대가 있는 시각은 HH:MM:SS+09 형식으로 입력하세요")]
     TimeTz,
 }
 

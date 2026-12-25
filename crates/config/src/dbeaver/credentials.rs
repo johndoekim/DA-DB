@@ -52,9 +52,9 @@ impl CredentialError {
     /// 화면에 보일 글.
     pub fn text(self) -> &'static str {
         match self {
-            Self::Shape => "파일 길이가 맞지 않는다",
-            Self::Decrypt => "풀지 못했다(프로젝트 비밀번호로 암호화했거나 파일이 깨졌다)",
-            Self::Json => "푼 내용을 읽지 못했다",
+            Self::Shape => "파일 길이가 맞지 않습니다",
+            Self::Decrypt => "풀지 못했습니다(프로젝트 비밀번호로 암호화했거나 파일이 깨졌습니다)",
+            Self::Json => "푼 내용을 읽지 못했습니다",
         }
     }
 }

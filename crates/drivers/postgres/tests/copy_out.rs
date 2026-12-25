@@ -77,7 +77,8 @@ async fn csv_copy_reads_quotes_and_header() {
     );
 
     // 머리글 줄이 열 이름이다. 이름은 쓴 그대로다.
-    let sql = "COPY (SELECT 1 AS \"Id\", 'q\"x' AS \"이름, 둘\") TO STDOUT (FORMAT csv, HEADER, DELIMITER ';')";
+    let sql = "COPY (SELECT 1 AS \"Id\", 'q\"x' AS \"이름, 둘\") TO STDOUT (FORMAT csv, HEADER, \
+        DELIMITER ';')";
     assert_eq!(column_names(&mut *conn, sql).await, ["Id", "이름, 둘"]);
     assert_eq!(
         all_rows(&mut *conn, sql).await,

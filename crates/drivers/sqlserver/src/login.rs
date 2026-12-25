@@ -92,7 +92,7 @@ fn offset(value: usize) -> [u8; 2] {
 
 fn too_long() -> ConnectError {
     ConnectError::Auth(AuthFailure::Other(
-        "SQL Server의 호스트, 사용자, 비밀번호, DB 이름은 128자까지다".into(),
+        "SQL Server의 호스트, 사용자, 비밀번호, DB 이름은 128자까지 쓸 수 있습니다".into(),
     ))
 }
 

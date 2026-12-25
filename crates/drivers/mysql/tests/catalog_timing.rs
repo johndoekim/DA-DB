@@ -43,7 +43,8 @@ async fn ten_thousand_relations_time() {
         }
         times.sort();
         println!(
-            "{server:?}: 테이블 {TABLES}개 관계 목록 중앙값 {:?} (5회 {times:?}), 만드는 데 {created:?}",
+            "{server:?}: 테이블 {TABLES}개 관계 목록 중앙값 {:?} (5회 {times:?}), 만드는 데 \
+             {created:?}",
             times[2]
         );
     }

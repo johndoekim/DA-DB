@@ -98,7 +98,7 @@ pub fn save_layout(
     });
     cx.background_spawn(async move {
         job.await
-            .unwrap_or_else(|| LayoutSaved::Failed("파일 작업이 멈췄다".to_owned()))
+            .unwrap_or_else(|| LayoutSaved::Failed("파일 작업이 멈췄습니다".to_owned()))
     })
 }
 

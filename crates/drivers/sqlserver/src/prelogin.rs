@@ -69,7 +69,7 @@ pub(crate) fn server_encryption(response: &[u8]) -> Result<u8, ReadError> {
     loop {
         let option = cursor.u8()?;
         if option == END {
-            return Err(ReadError::Invalid("PRELOGIN 응답에 암호화 값이 없다"));
+            return Err(ReadError::Invalid("PRELOGIN 응답에 암호화 값이 없습니다"));
         }
         let offset = usize::from(cursor.array().map(u16::from_be_bytes)?);
         let len = usize::from(cursor.array().map(u16::from_be_bytes)?);
@@ -77,7 +77,7 @@ pub(crate) fn server_encryption(response: &[u8]) -> Result<u8, ReadError> {
             return match response.get(offset) {
                 Some(&value) if len == 1 => Ok(value),
                 _ => Err(ReadError::Invalid(
-                    "PRELOGIN 응답의 암호화 값이 맞지 않는다",
+                    "PRELOGIN 응답의 암호화 값이 맞지 않습니다",
                 )),
             };
         }

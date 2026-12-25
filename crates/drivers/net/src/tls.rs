@@ -136,13 +136,13 @@ pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| failure(pem_error_text(&err)))?;
     if certs.is_empty() {
-        return Err(failure("PEM 인증서가 없다".to_owned()));
+        return Err(failure("PEM 인증서가 없습니다".to_owned()));
     }
     let mut roots = RootCertStore::empty();
     let (_, skipped) = roots.add_parsable_certificates(certs);
     if roots.is_empty() {
         return Err(failure(format!(
-            "읽을 수 있는 인증서가 없다(읽지 못한 인증서 {skipped}개)"
+            "읽을 수 있는 인증서가 없습니다(읽지 못한 인증서 {skipped}개)"
         )));
     }
     Ok(roots)
@@ -150,7 +150,7 @@ pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
 
 fn pem_error_text(err: &pem::Error) -> String {
     match err {
-        pem::Error::Io(io) if io.kind() == io::ErrorKind::NotFound => "파일이 없다".to_owned(),
+        pem::Error::Io(io) if io.kind() == io::ErrorKind::NotFound => "파일이 없습니다".to_owned(),
         other => other.to_string(),
     }
 }
@@ -323,12 +323,15 @@ mod tests {
 
         assert_eq!(
             ca_file_reason(load_ca_roots(&missing)),
-            (missing.display().to_string(), "파일이 없다".to_owned())
+            (missing.display().to_string(), "파일이 없습니다".to_owned())
         );
         for path in [&empty, &der] {
             assert_eq!(
                 ca_file_reason(load_ca_roots(path)),
-                (path.display().to_string(), "PEM 인증서가 없다".to_owned())
+                (
+                    path.display().to_string(),
+                    "PEM 인증서가 없습니다".to_owned()
+                )
             );
         }
     }
@@ -370,7 +373,10 @@ mod tests {
 
         let (_, reason) = ca_file_reason(load_ca_roots(&bundle));
 
-        assert!(reason.contains("읽을 수 있는 인증서가 없다"), "{reason}");
+        assert!(
+            reason.contains("읽을 수 있는 인증서가 없습니다"),
+            "{reason}"
+        );
         assert!(reason.contains("1개"), "{reason}");
     }
 

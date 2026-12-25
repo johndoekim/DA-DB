@@ -386,7 +386,7 @@ async fn lost_tunnel_ends_running_query() {
         "{result:?}"
     );
     let lost = tunneled.tunnel.lost().expect("까닭이 있어야 한다");
-    assert!(lost.starts_with("SSH 터널이 끊겼다"), "{lost}");
+    assert!(lost.starts_with("SSH 터널이 끊겼습니다"), "{lost}");
 }
 
 /// 바로 연결할 때와 터널로 연결할 때의 10만 행 시간.

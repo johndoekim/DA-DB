@@ -108,7 +108,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
                     if start + len > self.limit {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "서버가 보낸 내용이 너무 크다(1 GiB 넘음)",
+                            "서버가 보낸 내용이 너무 큽니다(1 GiB 넘음)",
                         ));
                     }
                     self.payload.resize(start + len, 0);
@@ -195,7 +195,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "TLS로 바꾸기 전에 서버가 데이터를 더 보냈다",
+                "TLS로 바꾸기 전에 서버가 데이터를 더 보냈습니다",
             ));
         }
         Ok((self.io.into_inner(), self.seq))

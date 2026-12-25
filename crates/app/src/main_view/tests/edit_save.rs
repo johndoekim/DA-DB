@@ -79,7 +79,7 @@ pub(super) fn executed_since(state: &FakeState, before: usize) -> Vec<String> {
 
 /// 연결 이름 `로컬 PG`(가짜 카탈로그에 `fake_items`)의 저장 문구.
 fn heading(count: usize) -> String {
-    format!("로컬 PG에 변경 {count}건을 저장한다")
+    format!("로컬 PG에 변경 {count}건을 저장합니다")
 }
 
 /// 기록 파일에 `count`개가 남을 때까지 기다린다.
@@ -120,7 +120,7 @@ fn save_shows_sql_and_runs_only_on_confirm(cx: &mut TestAppContext) {
     assert!(!exists(cx, handle, "save-closes-open"));
     assert_eq!(
         shown(cx, handle, "save-transaction").as_deref(),
-        Some("한 트랜잭션으로 저장하고 커밋한다. 한 문장이라도 실패하면 모두 되돌린다")
+        Some("한 트랜잭션으로 저장하고 커밋합니다. 한 문장이라도 실패하면 모두 되돌립니다")
     );
     assert_eq!(executed_since(&state, before), Vec::<String>::new());
 
@@ -130,7 +130,7 @@ fn save_shows_sql_and_runs_only_on_confirm(cx: &mut TestAppContext) {
         executed_since(&state, before),
         ["BEGIN", UPDATE_FIRST, DELETE_THIRD, "COMMIT"]
     );
-    assert_eq!(wait_notice(cx, handle), "변경 2건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 2건을 저장했습니다");
     assert_eq!(edit_count(cx, &view), 0);
     assert!(!exists(cx, handle, "edit-count"));
     // 고친 값이 받은 값이 되고 지운 행은 빠진다.
@@ -214,7 +214,7 @@ fn production_save_shows_tag(cx: &mut TestAppContext) {
     assert!(exists(cx, handle, "save-tag"));
     assert_eq!(
         shown(cx, handle, "save-heading").as_deref(),
-        Some("운영 PG에 변경 1건을 저장한다")
+        Some("운영 PG에 변경 1건을 저장합니다")
     );
 }
 
@@ -238,8 +238,8 @@ fn failed_save_keeps_edits(cx: &mut TestAppContext) {
     );
     assert_eq!(
         wait_notice(cx, handle),
-        "1번째 문장이 0개 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다. 저장하지 않고 \
-         되돌렸다"
+        "1번째 문장이 0개 행을 바꿨습니다(1개여야 합니다). 그 행이 바뀌었거나 삭제됐을 수 \
+         있습니다. 저장하지 않고 되돌렸습니다"
     );
     assert_eq!(edit_count(cx, &view), 1);
     assert!(cell_edited(cx, &view, 0, NAME_EN));
@@ -263,7 +263,7 @@ fn saved_delete_keeps_order_and_clears_selection(cx: &mut TestAppContext) {
 
     confirm_save(cx, handle, &view);
 
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
     let ids: Vec<Option<String>> = (0..4).map(|row| live_cell(cx, &view, row, ID)).collect();
     assert_eq!(ids, ["5", "3", "2", "1"].map(|id| Some(id.to_owned())));
     assert_eq!(selection(cx, &view), TableSelection::None);
@@ -282,7 +282,7 @@ fn manual_commit_save_stays_in_transaction(cx: &mut TestAppContext) {
     open_save(cx, handle);
     assert_eq!(
         shown(cx, handle, "save-transaction").as_deref(),
-        Some("저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남는다")
+        Some("저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남습니다")
     );
 
     confirm_save(cx, handle, &view);
@@ -298,7 +298,7 @@ fn manual_commit_save_stays_in_transaction(cx: &mut TestAppContext) {
     );
     assert_eq!(
         wait_notice(cx, handle),
-        "변경 1건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
+        "변경 1건을 저장했습니다. 커밋하거나 롤백할 때까지 트랜잭션에 남습니다"
     );
     let status = shown(cx, handle, "conn-status").unwrap_or_default();
     assert!(status.ends_with(" · 트랜잭션 안"), "{status}");
@@ -307,7 +307,7 @@ fn manual_commit_save_stays_in_transaction(cx: &mut TestAppContext) {
     // 커밋하면 그대로다.
     click(cx, handle, "tx-commit");
     settle(cx, |cx| {
-        shown(cx, handle, "result-notice").as_deref() == Some("커밋했다")
+        shown(cx, handle, "result-notice").as_deref() == Some("커밋했습니다")
     });
 
     // 다시 저장한 뒤 롤백하면 표의 값이 DB와 다를 수 있다고 알린다.
@@ -330,7 +330,7 @@ fn save_in_open_transaction_uses_savepoint(cx: &mut TestAppContext) {
     open_save(cx, handle);
     assert_eq!(
         shown(cx, handle, "save-transaction").as_deref(),
-        Some("저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남는다")
+        Some("저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남습니다")
     );
 
     confirm_save(cx, handle, &view);
@@ -357,7 +357,7 @@ fn save_closes_open_result_first(cx: &mut TestAppContext) {
     confirm_save(cx, handle, &view);
 
     assert!(matches!(query_state(cx, &view), QueryState::Closed { .. }));
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
 }
 
 #[gpui_kit::test]
@@ -394,7 +394,7 @@ fn cancel_button_cancels_running_save(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "저장을 취소했다. 저장하지 않고 되돌렸다"
+        "저장을 취소했습니다. 저장하지 않고 되돌렸습니다"
     );
     assert_eq!(
         executed(&state).last().map(String::as_str),
@@ -421,7 +421,7 @@ fn failed_save_cancel_is_noticed(cx: &mut TestAppContext) {
     state.cancel_fails.store(true, Ordering::SeqCst);
 
     click(cx, handle, "edit-save-cancel");
-    let text = "저장을 취소하는 중… · 취소 요청이 실패했다: 가짜 취소 실패";
+    let text = "저장을 취소하는 중… · 취소 요청이 실패했습니다: 가짜 취소 실패";
     settle(cx, |cx| {
         shown(cx, handle, "result-notice").as_deref() == Some(text)
     });
@@ -432,7 +432,7 @@ fn failed_save_cancel_is_noticed(cx: &mut TestAppContext) {
     settle(cx, |cx| !saving(cx, &view));
     assert_eq!(
         wait_notice(cx, handle),
-        "저장을 취소했다. 저장하지 않고 되돌렸다"
+        "저장을 취소했습니다. 저장하지 않고 되돌렸습니다"
     );
 }
 
@@ -460,7 +460,7 @@ fn closing_tab_during_save_cancels_it(cx: &mut TestAppContext) {
     assert!(exists(cx, handle, "running-preview"));
     assert_eq!(
         shown(cx, handle, "losing-edits").as_deref(),
-        Some("저장하지 않은 셀 변경 1건을 버린다")
+        Some("저장하지 않은 셀 변경 1건을 버립니다")
     );
     click(cx, handle, "losing-confirm");
     settle(cx, |_| {
@@ -502,7 +502,7 @@ fn pending_edits_ask_before_rerun(cx: &mut TestAppContext) {
     );
     assert_eq!(
         shown(cx, handle, "losing-edits").as_deref(),
-        Some("저장하지 않은 셀 변경 1건을 버린다")
+        Some("저장하지 않은 셀 변경 1건을 버립니다")
     );
     assert!(!exists(cx, handle, "running-preview"));
     click(cx, handle, "losing-keep");
@@ -586,7 +586,7 @@ fn edits_kept_after_connection_loss_still_ask(cx: &mut TestAppContext) {
 
     // 저장하다 연결이 끊기면 세션을 버린다. 변경은 남아 다시 연결해 저장할 수 있다.
     assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
-    assert!(wait_notice(cx, handle).starts_with("1번째 문장이 실패했다: "));
+    assert!(wait_notice(cx, handle).starts_with("1번째 문장이 실패했습니다: "));
     assert_eq!(edit_count(cx, &view), 1);
     assert!(!request_close(cx, handle));
     wait_shown(cx, handle, "losing-confirm");
@@ -614,7 +614,8 @@ fn other_tab_waits_for_save(cx: &mut TestAppContext) {
     type_and_run(cx, handle, &view, "select fake rows 2");
     assert_eq!(
         wait_notice(cx, handle),
-        "새 SQL 1 탭이 실행 중이라 실행하지 않았다. 그 탭에서 끝나거나 취소한 뒤 실행한다(연결 하나를 탭들이 나눠 쓴다)"
+        "새 SQL 1 탭이 실행 중이라 실행하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
+         실행하세요(탭끼리 연결 하나를 나눠 씁니다)"
     );
 }
 
@@ -631,7 +632,8 @@ fn save_waits_for_other_tab_run(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "새 SQL 2 탭이 실행 중이라 저장하지 않았다. 그 탭에서 끝나거나 취소한 뒤 저장한다(연결 하나를 탭들이 나눠 쓴다)"
+        "새 SQL 2 탭이 실행 중이라 저장하지 않았습니다. 그 탭의 실행이 끝나거나 취소된 뒤 \
+         저장하세요(탭끼리 연결 하나를 나눠 씁니다)"
     );
     assert!(!exists(cx, handle, "save-run"));
     assert_eq!(executed_since(&state, before), Vec::<String>::new());
@@ -685,7 +687,7 @@ fn reconnect_during_save_frees_connection(cx: &mut TestAppContext) {
     );
     assert_eq!(
         shown(cx, handle, "losing-edits").as_deref(),
-        Some("저장하지 않은 셀 변경 1건을 버린다")
+        Some("저장하지 않은 셀 변경 1건을 버립니다")
     );
     click(cx, handle, "losing-confirm");
     settle(cx, |cx| {
@@ -702,7 +704,7 @@ fn reconnect_during_save_frees_connection(cx: &mut TestAppContext) {
     edit(cx, handle, &view, (0, NAME_EN), "renamed");
     open_save(cx, handle);
     confirm_save(cx, handle, &view);
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
 }
 
 /// 키를 함께 저장할 다른 행의 키로 바꾸면 저장하지 않는다(#71 최종 검토). 그 행이 그사이 지워졌으면 그 행의

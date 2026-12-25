@@ -97,8 +97,8 @@ pub fn close_finished(window: &mut Window, cx: &mut App) -> bool {
 }
 
 /// 실행 중인 쓰기 줄의 본문.
-const RUNNING_TEXT: &str =
-    "실행 중인 쓰기 문장을 취소한다. 자동 커밋이면 되돌려지고, 트랜잭션 안이면 트랜잭션이 중단된다";
+const RUNNING_TEXT: &str = "실행 중인 쓰기 문장을 취소합니다. 자동 커밋이면 변경을 되돌리고 \
+    트랜잭션 안이면 트랜잭션을 중단합니다";
 
 /// 잃는 작업을 받아들인 뒤 할 일. 확인 버튼의 문구가 달라진다.
 #[derive(Debug, Clone, Copy)]
@@ -149,17 +149,17 @@ fn losing_title(losing: Losing) -> (&'static str, &'static str) {
 
 /// 버려질 셀 편집 줄의 문구(#71). 없으면 `None`.
 pub fn losing_edits_text(edits: usize) -> Option<String> {
-    (edits > 0).then(|| format!("저장하지 않은 셀 변경 {}건을 버린다", with_commas(edits)))
+    (edits > 0).then(|| format!("저장하지 않은 셀 변경 {}건을 버립니다", with_commas(edits)))
 }
 
 /// 롤백될 트랜잭션 줄의 문구. 실패한 트랜잭션도 저장점으로 앞의 변경을 되살릴 수 있어 잃는 것이 있다.
 pub fn rollback_text(transaction: TransactionStatus) -> &'static str {
     match transaction {
         TransactionStatus::Idle | TransactionStatus::InTransaction => {
-            "커밋하지 않은 트랜잭션이 롤백된다"
+            "커밋하지 않은 트랜잭션이 롤백됩니다"
         }
         TransactionStatus::Failed => {
-            "실패한 트랜잭션이 롤백된다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라진다"
+            "실패한 트랜잭션이 롤백됩니다. ROLLBACK TO SAVEPOINT로 되살릴 수 있던 변경도 사라집니다"
         }
     }
 }
@@ -184,7 +184,7 @@ pub fn open_risk_confirm(
     lines: &[RiskLine],
     on_run: OnConfirm,
 ) {
-    let connection = SharedString::from(format!("{connection}에서 실행한다"));
+    let connection = SharedString::from(format!("{connection}에서 실행합니다"));
     let lines: Rc<[(SharedString, SharedString)]> = lines
         .iter()
         .map(|line| {
@@ -422,7 +422,7 @@ pub fn open_unsaved_confirm(
     on_save: OnConfirm,
     on_discard: OnConfirm,
 ) {
-    let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았다"));
+    let text = SharedString::from(format!("\"{name}\"의 변경을 저장하지 않았습니다"));
     let focus = FocusOnDialog::new();
     open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
@@ -475,7 +475,7 @@ pub fn open_overwrite_confirm(
     name: &str,
     choices: OverwriteChoices,
 ) {
-    let text = SharedString::from(format!("\"{name}\"에 덮어쓰면 그 변경이 사라진다"));
+    let text = SharedString::from(format!("\"{name}\"에 덮어쓰면 그 변경이 사라집니다"));
     let focus = FocusOnDialog::new();
     open_dialog(window, cx, move |dialog, window, cx| {
         focus.keep(window, cx);
@@ -488,13 +488,13 @@ pub fn open_overwrite_confirm(
             }
         };
         dialog
-            .title("다른 프로그램이 파일을 바꿨다")
+            .title("다른 프로그램이 파일을 바꿨습니다")
             .w(px(480.))
             .child(
                 dialog_body()
                     .child(Label::new(text.clone()).id("overwrite-text"))
                     .child(
-                        Label::new("다시 읽으면 이 탭에서 고친 내용을 버린다")
+                        Label::new("다시 읽으면 이 탭에서 편집한 내용을 버립니다")
                             .id("overwrite-reload-text")
                             .text_color(muted),
                     ),
@@ -559,7 +559,7 @@ pub fn open_save_confirm(
     on_save: OnConfirm,
 ) {
     let heading = SharedString::from(format!(
-        "{}에 변경 {}건을 저장한다",
+        "{}에 변경 {}건을 저장합니다",
         preview.connection,
         with_commas(preview.count)
     ));
@@ -567,14 +567,14 @@ pub fn open_save_confirm(
     let (closes_open, compares) = (preview.closes_open, preview.compares);
     let unseen = (preview.unseen > 0).then(|| {
         SharedString::from(format!(
-            "{}칸은 그사이 바뀌었는지 볼 수 없다",
+            "셀 {}개는 그사이 바뀌었는지 확인할 수 없습니다",
             with_commas(preview.unseen)
         ))
     });
     let transaction: SharedString = if preview.stays_open {
-        "저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남는다".into()
+        "저장한 변경은 커밋하거나 롤백할 때까지 트랜잭션에 남습니다".into()
     } else {
-        "한 트랜잭션으로 저장하고 커밋한다. 한 문장이라도 실패하면 모두 되돌린다".into()
+        "한 트랜잭션으로 저장하고 커밋합니다. 한 문장이라도 실패하면 모두 되돌립니다".into()
     };
     let sql = preview.sql.clone();
     let editor = cx.new(|cx| {
@@ -616,7 +616,8 @@ pub fn open_save_confirm(
                             .when(compares, |notes| {
                                 notes.child(
                                     Label::new(
-                                        "받은 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 묻는다",
+                                        "조회한 뒤 다른 곳에서 바뀐 값이 있으면 저장하지 않고 \
+                                         먼저 묻습니다",
                                     )
                                     .id("save-compares"),
                                 )
@@ -626,7 +627,7 @@ pub fn open_save_confirm(
                             })
                             .when(closes_open, |notes| {
                                 notes.child(
-                                    Label::new("더 받을 행이 남은 결과를 먼저 닫는다")
+                                    Label::new("아직 받을 행이 남은 결과는 먼저 닫습니다")
                                         .id("save-closes-open"),
                                 )
                             }),

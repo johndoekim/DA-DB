@@ -43,7 +43,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// 안내 문구. 한글로 두어 입력하기 전에도 한글 글꼴이 제대로 그려지는지 보이게 한다.
-const PLACEHOLDER: &str = "여기에 SQL을 입력한다";
+const PLACEHOLDER: &str = "여기에 SQL을 입력하세요";
 
 /// 사용자가 실행을 요청했다(Ctrl+Enter).
 pub struct RunRequested;
@@ -833,7 +833,8 @@ mod tests {
 
     /// 큰 SQL을 넣고 한 번 그리는 데 걸리는 시간. 열기 크기 한도(`sql_file::OPEN_LIMIT_BYTES`)를 정할 때 썼다(#50).
     #[gpui_kit::test]
-    #[ignore = "측정용(#50): cargo test -p dadb-app --release -- --ignored large_sql_set_value_time --nocapture"]
+    #[ignore = "측정용(#50): cargo test -p dadb-app --release -- --ignored \
+        large_sql_set_value_time --nocapture"]
     fn large_sql_set_value_time(cx: &mut TestAppContext) {
         let editor = Harness::open(cx);
         let line = "INSERT INTO t (id, name, memo) VALUES (1, '가나다', 'abcdefghij');\n";

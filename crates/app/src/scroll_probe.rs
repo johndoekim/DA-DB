@@ -464,7 +464,8 @@ impl UsageLog {
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "프레임 하나의 사이클 수와 마이크로초는 f64와 u64로 충분히 나타낼 수 있고, 보정값은 양수다"
+    reason = "프레임 하나의 사이클 수와 마이크로초는 f64와 u64로 충분히 나타낼 수 있고, 보정값은 \
+        양수다"
 )]
 fn cycles_to_us(cycles: u64, cycles_per_us: f64) -> u64 {
     (cycles as f64 / cycles_per_us).round() as u64

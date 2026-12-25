@@ -97,7 +97,7 @@ impl<W: Write> ZipWriter<W> {
     /// 쓰는 중인 항목에 `data`를 더한다.
     pub(super) fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let Some(current) = self.current.as_mut() else {
-            return Err(io::Error::other("ZIP 항목을 시작하지 않고 썼다"));
+            return Err(io::Error::other("ZIP 항목을 시작하지 않고 썼습니다"));
         };
         current.crc.update(data);
         let mut rest = data;
@@ -227,7 +227,7 @@ fn u32_or_too_big(value: u64) -> io::Result<u32> {
 }
 
 fn too_big() -> io::Error {
-    io::Error::other("XLSX 파일이 4 GiB를 넘는다(ZIP64를 쓰지 않는다)")
+    io::Error::other("XLSX 파일이 4 GiB를 넘습니다(ZIP64를 쓰지 않습니다)")
 }
 
 /// DOS 형식 시각과 날짜. 1980년 앞이면 1980-01-01 00:00이다.

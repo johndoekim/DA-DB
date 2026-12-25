@@ -69,7 +69,7 @@ pub(crate) fn split_row<'p>(
     width: usize,
     mut cell: impl FnMut(Option<&'p [u8]>),
 ) -> io::Result<()> {
-    let bad_row = || io::Error::new(io::ErrorKind::InvalidData, "행의 길이가 맞지 않는다");
+    let bad_row = || io::Error::new(io::ErrorKind::InvalidData, "행의 길이가 맞지 않습니다");
     let mut at = 0;
     for _ in 0..width {
         if payload.get(at) == Some(&0xFB) {

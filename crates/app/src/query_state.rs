@@ -15,15 +15,17 @@ use crate::run_guard::CloseHow;
 use crate::session::{RunId, SessionEvent};
 
 /// 커밋 문장이 롤백으로 끝났을 때의 상태 줄. 에러가 아니라서 따로 알리지 않으면 커밋됐다고 보기 쉽다.
-pub const COMMIT_ROLLED_BACK_TEXT: &str = "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)";
+pub const COMMIT_ROLLED_BACK_TEXT: &str =
+    "커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다)";
 
 /// 커밋 문장 뒤에도 트랜잭션이 열려 있을 때의 상태 줄([`CommandOutcome::CommitLeftOpen`]).
 const COMMIT_LEFT_OPEN_TEXT: &str =
-    "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다";
+    "아직 커밋되지 않았습니다(겹쳐 연 트랜잭션의 안쪽만 닫혔습니다). 한 번 더 커밋하세요";
 
 /// 취소로 끝난 실행 뒤 연결의 트랜잭션이 없어졌을 때(서버가 트랜잭션 전체를 되돌림, 28-1)의 알림 줄. SQLite 엔진은
 /// 트랜잭션 안의 쓰기를 끊으면 트랜잭션 전체를 되돌린다.
-pub const CANCEL_ROLLED_BACK_TEXT: &str = "취소로 트랜잭션이 롤백됐다. 앞의 변경도 되돌려졌다";
+pub const CANCEL_ROLLED_BACK_TEXT: &str =
+    "취소로 트랜잭션이 롤백됐습니다. 앞의 변경도 되돌려졌습니다";
 
 /// 저장한 새 행(#104) 가운데 표에 다 보이지 못한 것을 저장 글 뒤에 붙인다. `unread`는 다시 읽지 못해 넣지 않은 새
 /// 행 수, `blank_expressions`는 다시 읽은 새 행에 식·집계 열이 있어 NULL로 둔 것이다.
@@ -33,11 +35,11 @@ pub fn with_new_row_notes(mut text: String, unread: usize, blank_expressions: bo
         // String에 쓰기는 실패하지 않는다.
         let _ = write!(
             text,
-            ". 새 행 {unread}개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다)"
+            ". 새 행 {unread}개는 다시 읽지 못해 표에 넣지 않았습니다(다시 실행하면 보입니다)"
         );
     }
     if blank_expressions {
-        text.push_str(". 새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)");
+        text.push_str(". 새 행의 식 열은 NULL로 두었습니다(다시 실행하면 보입니다)");
     }
     text
 }
@@ -57,13 +59,13 @@ pub fn save_text(
         Ok(Saved {
             outcome: SaveOutcome::Committed,
             ..
-        }) => return format!("변경 {count}건을 저장했다"),
+        }) => return format!("변경 {count}건을 저장했습니다"),
         Ok(Saved {
             outcome: SaveOutcome::InTransaction,
             ..
         }) => {
             return format!(
-                "변경 {count}건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
+                "변경 {count}건을 저장했습니다. 커밋하거나 롤백할 때까지 트랜잭션에 남습니다"
             );
         }
         Err(error) => error,
@@ -77,53 +79,56 @@ pub fn save_text(
     }
     let failure = match &error.failure {
         SaveFailure::TransactionFailed => {
-            "실패한 트랜잭션 안이라 저장하지 않았다. 먼저 롤백한다".to_owned()
+            "트랜잭션이 실패 상태라 저장하지 않았습니다. 먼저 롤백하세요".to_owned()
         }
-        SaveFailure::Cancelled => "저장을 취소했다".to_owned(),
+        SaveFailure::Cancelled => "저장을 취소했습니다".to_owned(),
         SaveFailure::Wrap(error) => {
             format!(
-                "트랜잭션을 열지 못해 저장하지 않았다: {}",
+                "트랜잭션을 열지 못해 저장하지 않았습니다: {}",
                 query_error_text(error)
             )
         }
         SaveFailure::Check(error) => {
-            format!("지금 값을 읽지 못했다: {}", query_error_text(error))
+            format!("현재 값을 읽지 못했습니다: {}", query_error_text(error))
         }
         SaveFailure::Conflict(conflicts) => format!(
-            "받은 뒤 다른 곳에서 바뀐 행이 {}개 있다",
+            "조회한 뒤 다른 곳에서 바뀐 행이 {}개 있습니다",
             with_commas(conflicts.len())
         ),
         SaveFailure::Statement { index, error } => format!(
-            "{}번째 문장이 실패했다: {}",
+            "{}번째 문장이 실패했습니다: {}",
             index + 1,
             query_error_text(error)
         ),
         SaveFailure::RowsAffected { index, rows } => format!(
-            "{}번째 문장이 {} 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다",
+            "{}번째 문장이 {} 행을 바꿨습니다(1개여야 합니다). 그 행이 바뀌었거나 삭제됐을 수 \
+             있습니다",
             index + 1,
             row_count_text(*rows)
         ),
         SaveFailure::NotReturned { index, rows } => format!(
-            "{}번째 문장(새 행)이 {} 행을 돌려줬다(1개여야 한다). 트리거나 규칙이 넣을 행을 바꿨을 수 있다",
+            "{}번째 문장(새 행)이 {} 행을 돌려줬습니다(1개여야 합니다). 트리거나 규칙이 넣을 행을 \
+             바꿨을 수 있습니다",
             index + 1,
             row_count_text(*rows)
         ),
-        SaveFailure::Commit(error) => format!("커밋하지 못했다: {}", query_error_text(error)),
+        SaveFailure::Commit(error) => format!("커밋하지 못했습니다: {}", query_error_text(error)),
         SaveFailure::CommitRolledBack => COMMIT_ROLLED_BACK_TEXT.to_owned(),
     };
     let undo = match &error.undo {
-        Undo::Nothing => "바꾼 것은 없다".to_owned(),
-        Undo::RolledBack => "저장하지 않고 되돌렸다".to_owned(),
-        Undo::ToSavepoint => "이번 저장만 되돌렸다. 앞서 열린 트랜잭션은 그대로다".to_owned(),
+        Undo::Nothing => "바뀐 것은 없습니다".to_owned(),
+        Undo::RolledBack => "저장하지 않고 되돌렸습니다".to_owned(),
+        Undo::ToSavepoint => "이번 저장만 되돌렸습니다. 앞서 연 트랜잭션은 그대로입니다".to_owned(),
         Undo::WholeTransaction => {
-            "트랜잭션 전체가 롤백됐다. 이번 저장 앞의 변경도 되돌려졌다".to_owned()
+            "트랜잭션 전체가 롤백됐습니다. 이번 저장 앞의 변경도 되돌려졌습니다".to_owned()
         }
         Undo::Failed(error) => format!(
-            "되돌리지 못했다: {}. 트랜잭션 상태를 보고 롤백한다",
+            "되돌리지 못했습니다: {}. 트랜잭션 상태를 확인하고 롤백하세요",
             query_error_text(error)
         ),
         Undo::LeftFailed => {
-            "앞서 열린 트랜잭션이 실패 상태가 됐다. 롤백해야 다음 문장을 실행할 수 있다".to_owned()
+            "앞서 연 트랜잭션이 실패 상태가 됐습니다. 롤백해야 다음 문장을 실행할 수 있습니다"
+                .to_owned()
         }
     };
     format!("{failure}. {undo}")
@@ -149,19 +154,19 @@ pub fn finish_text(
     use crate::session::FinishKind;
     use dadb_core::CommandOutcome;
     match (kind, result) {
-        (FinishKind::Commit, Ok(CommandOutcome::Done)) => "커밋했다".to_owned(),
+        (FinishKind::Commit, Ok(CommandOutcome::Done)) => "커밋했습니다".to_owned(),
         (FinishKind::Commit, Ok(CommandOutcome::CommitRolledBack)) => {
             COMMIT_ROLLED_BACK_TEXT.to_owned()
         }
         (FinishKind::Commit, Ok(CommandOutcome::CommitLeftOpen)) => {
             COMMIT_LEFT_OPEN_TEXT.to_owned()
         }
-        (FinishKind::Rollback, Ok(_)) => "롤백했다".to_owned(),
+        (FinishKind::Rollback, Ok(_)) => "롤백했습니다".to_owned(),
         (FinishKind::Commit, Err(error)) => {
-            format!("커밋하지 못했다: {}", query_error_text(error))
+            format!("커밋하지 못했습니다: {}", query_error_text(error))
         }
         (FinishKind::Rollback, Err(error)) => {
-            format!("롤백하지 못했다: {}", query_error_text(error))
+            format!("롤백하지 못했습니다: {}", query_error_text(error))
         }
     }
 }
@@ -174,23 +179,25 @@ pub fn commit_mode_text(
     use crate::session::SetModeError;
     match (mode, result) {
         (dadb_core::CommitMode::Manual, Ok(())) => {
-            "수동 커밋으로 바꿨다. 커밋하거나 롤백할 때까지 변경이 트랜잭션에 남는다".to_owned()
+            "수동 커밋으로 바꿨습니다. 커밋하거나 롤백할 때까지 변경이 트랜잭션에 남습니다"
+                .to_owned()
         }
         (dadb_core::CommitMode::Auto, Ok(())) => {
-            "자동 커밋으로 바꿨다. 문장마다 바로 커밋한다".to_owned()
+            "자동 커밋으로 바꿨습니다. 문장마다 바로 커밋합니다".to_owned()
         }
         (_, Err(SetModeError::TransactionOpen)) => {
-            "트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았다. 먼저 커밋하거나 롤백한다".to_owned()
+            "트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았습니다. 먼저 커밋하거나 롤백하세요"
+                .to_owned()
         }
         (_, Err(SetModeError::Query(error))) => {
-            format!("커밋 방식을 바꾸지 못했다: {}", query_error_text(error))
+            format!("커밋 방식을 바꾸지 못했습니다: {}", query_error_text(error))
         }
     }
 }
 
 /// 앞 결과를 취소하지 않고 남은 행을 받아서 버린 뒤 실행할 때의 알림 줄(#63, 22-1·54-1). 큰 결과면 기다리는 까닭이다.
 pub const QUEUED_TEXT: &str =
-    "앞 결과의 남은 행을 받아서 버린 뒤 실행한다(취소하면 쓰기나 트랜잭션을 잃는다)";
+    "앞 결과의 남은 행을 받아서 버린 뒤 실행합니다(취소하면 쓰기나 트랜잭션을 잃습니다)";
 
 /// 탭을 주는 앞 문장 결과의 최대 수. 앞 결과 19개와 마지막 결과 하나로 탭 20개다(수행계획서 3.6절).
 /// 앞 탭은 묶음 하나(최대 4 MB)를 들고 있어 최악 80 MB다.
@@ -245,7 +252,7 @@ pub fn result_label(label: &str, part: Option<usize>) -> String {
 pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String {
     if truncated {
         format!(
-            "처음 {}행만 받았다(나머지는 받아서 버렸다) · {columns}열",
+            "처음 {}행만 받았습니다(나머지는 받아서 버렸습니다) · {columns}열",
             with_commas(rows)
         )
     } else {
@@ -256,10 +263,10 @@ pub fn earlier_tab_text(rows: usize, columns: usize, truncated: bool) -> String 
 /// 고정 탭(#82) 상한.
 pub const PINNED_TABS: usize = 5;
 /// 고정 탭이 상한만큼 있어 고정하지 않았을 때의 알림.
-pub const PIN_LIMIT_TEXT: &str = "고정 탭은 5개까지다. 다른 고정 탭을 풀고 고정한다";
+pub const PIN_LIMIT_TEXT: &str = "고정 탭은 5개까지입니다. 다른 고정 탭을 해제하고 고정하세요";
 /// 고정 탭 합계가 메모리 상한을 넘어 고정하지 않았을 때의 알림.
 pub const PIN_MEMORY_TEXT: &str =
-    "고정한 결과가 합계 256 MiB를 넘어 고정하지 않았다. 다른 고정 탭을 풀고 고정한다";
+    "고정한 결과 합계가 256 MiB를 넘어 고정하지 않았습니다. 다른 고정 탭을 해제하고 고정하세요";
 
 /// `n`번째 고정 탭의 이름. 결과 탭 이름(`문장 번호: 글 머리`)의 문장 번호를 `고정 n`으로 바꾼다.
 pub fn pinned_label(n: usize, label: &str) -> String {
@@ -284,7 +291,7 @@ pub fn pinned_tab_text(connection: &str, rows: usize, columns: usize, partial: b
 
 /// 결과를 여럿 내는 문장(#76)의 열린 결과를 끝까지 내보낸 뒤의 알림. 뒤 결과는 받지 않고 닫는다.
 pub const EXPORT_REST_CLOSED_TEXT: &str =
-    "내보낸 결과까지만 받고 문장을 닫았다. 뒤에 결과가 더 있으면 다시 실행해 본다";
+    "내보낸 결과까지만 받고 문장을 닫았습니다. 뒤에 결과가 더 있으면 다시 실행해 확인하세요";
 
 /// 복사한 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,11 +311,11 @@ pub enum Copied {
 /// 복사한 뒤의 알림 문구.
 pub fn copied_text(copied: Copied) -> String {
     match copied {
-        Copied::Cell => "셀을 복사했다".to_owned(),
-        Copied::Row => "행을 복사했다".to_owned(),
-        Copied::Column { rows } => format!("열을 복사했다({}행)", with_commas(rows)),
+        Copied::Cell => "셀을 복사했습니다".to_owned(),
+        Copied::Row => "행을 복사했습니다".to_owned(),
+        Copied::Column { rows } => format!("열을 복사했습니다({}행)", with_commas(rows)),
         Copied::Range { rows, cols } => format!(
-            "범위를 복사했다({}행 × {}열)",
+            "범위를 복사했습니다({}행 × {}열)",
             with_commas(rows),
             with_commas(cols)
         ),
@@ -321,11 +328,11 @@ pub fn closed_export_text(rows: usize, complete: bool, file: FileRows) -> String
     let rows = with_commas(rows);
     let to = file.format.with_ro();
     let text = match (complete, file.filter) {
-        (true, filter) => filter.append_note(format!("{to} {rows}행을 내보냈다")),
-        (false, FileFilter::All) => format!("받은 {rows}행만 {to} 내보냈다"),
+        (true, filter) => filter.append_note(format!("{to} {rows}행을 내보냈습니다")),
+        (false, FileFilter::All) => format!("받은 {rows}행만 {to} 내보냈습니다"),
         // "받은 N행만"이라 하면 N을 받은 행 수로 읽는다.
         (false, FileFilter::Matching) => {
-            format!("받은 행 중 거르기에 맞는 {rows}행만 {to} 내보냈다")
+            format!("받은 행 중 필터에 맞는 {rows}행만 {to} 내보냈습니다")
         }
     };
     append_write_notes(text, file.notes)
@@ -336,13 +343,13 @@ pub fn closed_export_text(rows: usize, complete: bool, file: FileRows) -> String
 fn exported_text(shown: usize, written: usize, file: FileRows) -> String {
     file.append_notes(match file.source {
         FileSource::Table => format!(
-            "{} {}행을 내보냈다(표에는 {}행)",
+            "{} {}행을 내보냈습니다(표에는 {}행)",
             file.format.with_ro(),
             with_commas(written),
             with_commas(shown)
         ),
         FileSource::Rerun => format!(
-            "다시 실행해 {} {}행을 내보냈다",
+            "다시 실행해 {} {}행을 내보냈습니다",
             file.format.with_ro(),
             with_commas(written)
         ),
@@ -353,7 +360,7 @@ fn exported_text(shown: usize, written: usize, file: FileRows) -> String {
 /// 받은 뒤 파일만 끝내던 내보내기라 새 실행이 그만두지 않는다.
 pub fn finished_export_text(rows: usize, file: FileRows) -> String {
     file.append_notes(format!(
-        "앞 결과를 {} {}행 내보냈다",
+        "앞 결과를 {} {}행 내보냈습니다",
         file.format.with_ro(),
         with_commas(rows)
     ))
@@ -398,7 +405,7 @@ impl FileRows {
         let text = self.filter.append_note(text);
         let text = match self.sort {
             FileSort::Unsorted => text,
-            FileSort::Ignored => format!("{text} · 정렬은 반영하지 않았다"),
+            FileSort::Ignored => format!("{text} · 정렬은 반영하지 않았습니다"),
         };
         append_write_notes(text, self.notes)
     }
@@ -411,20 +418,20 @@ fn append_write_notes(mut text: String, notes: WriteNotes) -> String {
     if notes.replaced > 0 {
         let _ = write!(
             text,
-            " · CP949로 바꿀 수 없는 글자 {}개를 ?로 썼다",
+            " · CP949로 바꿀 수 없는 글자 {}개를 ?로 썼습니다",
             with_commas(notes.replaced)
         );
     }
     if notes.cut > 0 {
         let _ = write!(
             text,
-            " · {}자를 넘는 칸 {}개를 잘랐다",
+            " · {}자를 넘는 셀 {}개를 잘랐습니다",
             with_commas(dadb_core::XLSX_MAX_CELL_CHARS),
             with_commas(notes.cut)
         );
     }
     if notes.sheets > 1 {
-        let _ = write!(text, " · 시트 {}개로 나눴다", with_commas(notes.sheets));
+        let _ = write!(text, " · 시트 {}개로 나눴습니다", with_commas(notes.sheets));
     }
     text
 }
@@ -451,19 +458,19 @@ impl FileFilter {
     fn append_note(self, text: String) -> String {
         match self {
             Self::All => text,
-            Self::Matching => format!("{text} · 거르기에 맞는 행만 썼다"),
+            Self::Matching => format!("{text} · 필터에 맞는 행만 썼습니다"),
         }
     }
 }
 
 /// 정렬·거르기가 끝나기 전에 닫힌 결과를 내보내려 했을 때의 알림 문구.
-pub const VIEW_PENDING_TEXT: &str = "정렬·거르기가 끝난 뒤에 다시 내보낸다";
+pub const VIEW_PENDING_TEXT: &str = "정렬·필터가 끝난 뒤에 다시 내보내세요";
 
 /// 다시 실행했지만 열 있는 결과를 받지 못해(실패, 취소, 열 없는 문장) 내보내지 않았을 때의 알림 문구(#83). 까닭은
 /// 상태 줄에 보인다.
 pub fn rerun_not_exported_text(format: ExportFormat) -> String {
     format!(
-        "다시 실행해 결과를 받지 못해 {} 내보내지 않았다",
+        "다시 실행한 결과를 받지 못해 {} 내보내지 않았습니다",
         format.with_ro()
     )
 }
@@ -472,28 +479,28 @@ pub fn rerun_not_exported_text(format: ExportFormat) -> String {
 /// 열 번호로 걸려 있어 쓰지 않는다. 결과는 표에 받는다.
 pub fn rerun_columns_changed_text(format: ExportFormat) -> String {
     format!(
-        "다시 실행한 결과의 열이 달라 {} 내보내지 않았다. 결과는 표에 받는다",
+        "다시 실행한 결과의 열이 달라 {} 내보내지 않았습니다. 결과는 표에 받습니다",
         format.with_ro()
     )
 }
 
 /// 닫힌 결과를 내보내다 쓰지 못했을 때의 알림 문구. `reason`은 `std::io::Error`의 글이다.
 pub fn export_failed_text(reason: &str, format: ExportFormat) -> String {
-    format!("{} 쓰지 못했다: {reason}", format.with_object())
+    format!("{} 쓰지 못했습니다: {reason}", format.with_object())
 }
 
 /// 취소 요청이 느렸거나 실패했을 때의 알림 문구(#75, 22-14). 실패 까닭은 드라이버의 `CancelError` 글이다.
 pub fn cancel_report_text(report: &CancelReport) -> String {
     match report {
-        CancelReport::Slow(took) => format!("취소 요청이 {:.1}초 걸렸다", took.as_secs_f64()),
-        CancelReport::Failed(reason) => format!("취소 요청이 실패했다: {reason}"),
+        CancelReport::Slow(took) => format!("취소 요청에 {:.1}초 걸렸습니다", took.as_secs_f64()),
+        CancelReport::Failed(reason) => format!("취소 요청이 실패했습니다: {reason}"),
     }
 }
 
 /// 내보내기를 취소했거나(취소, 연결 끊김) 결과를 받지 못해 그만뒀을 때의 알림 문구.
 pub fn export_cancelled_text(format: ExportFormat) -> String {
     format!(
-        "{} 내보내기를 취소했다. 파일은 남기지 않았다",
+        "{} 내보내기를 취소했습니다. 파일은 남기지 않았습니다",
         format.name()
     )
 }
@@ -517,9 +524,9 @@ pub fn connection_switched_text(
     let cut = state.can_cancel().then(|| {
         if progress.count <= 1 {
             if busy {
-                format!("이전 연결({previous})의 실행을 취소했다")
+                format!("이전 연결({previous})의 실행을 취소했습니다")
             } else {
-                format!("이전 연결({previous})의 열린 결과를 닫았다")
+                format!("이전 연결({previous})의 열린 결과를 닫았습니다")
             }
         } else {
             let ran = if progress.index > 0 {
@@ -528,9 +535,9 @@ pub fn connection_switched_text(
                 String::new()
             };
             let stopped = if busy {
-                "취소했다"
+                "취소했습니다"
             } else {
-                "멈추고 결과를 닫았다"
+                "멈추고 결과를 닫았습니다"
             };
             format!(
                 "이전 연결({previous})의 실행을 문장 {}/{}에서 {stopped}{ran}",
@@ -552,17 +559,17 @@ pub fn connection_switched_text(
 
 /// 저장 창이 떠 있는 동안 결과가 바뀌어 내보내지 않았을 때의 알림 문구.
 pub fn result_changed_text(format: ExportFormat) -> String {
-    format!("결과가 바뀌어 {} 내보내지 않았다", format.with_ro())
+    format!("결과가 바뀌어 {} 내보내지 않았습니다", format.with_ro())
 }
 
 /// 고른 것 없이 복사하려 했을 때의 알림 문구.
-pub const NOTHING_TO_COPY_TEXT: &str = "복사할 셀, 행, 열을 먼저 고른다";
+pub const NOTHING_TO_COPY_TEXT: &str = "복사할 셀, 행, 열을 먼저 선택하세요";
 
 /// 정렬 작업이 도는 동안의 안내 문구.
 pub const SORTING_TEXT: &str = "정렬 중…";
 
 /// 거르는 작업(정렬과 함께일 수도)이 도는 동안의 안내 문구.
-pub const FILTERING_TEXT: &str = "거르는 중…";
+pub const FILTERING_TEXT: &str = "필터 적용 중…";
 
 /// 열·범위 복사 글자를 만드는 동안의 알림 문구.
 pub const COPYING_TEXT: &str = "복사하는 중…";
@@ -581,17 +588,17 @@ pub enum FetchHeld {
 pub fn filtered_text(shown: usize, received: usize, held: Option<FetchHeld>) -> String {
     if let Some(held) = held {
         let what = match held {
-            FetchHeld::Filter => "거르기를",
-            FetchHeld::SortAndFilter => "정렬과 거르기를",
+            FetchHeld::Filter => "필터를",
+            FetchHeld::SortAndFilter => "정렬과 필터를",
         };
         format!(
-            "받은 {}행 중 {}행이 맞는다. {what} 풀면 이어 받는다",
+            "받은 {}행 중 {}행이 맞습니다. {what} 해제하면 이어 받습니다",
             with_commas(received),
             with_commas(shown)
         )
     } else {
         format!(
-            "{}행 중 {}행이 맞는다",
+            "{}행 중 {}행이 맞습니다",
             with_commas(received),
             with_commas(shown)
         )
@@ -601,7 +608,7 @@ pub fn filtered_text(shown: usize, received: usize, held: Option<FetchHeld>) -> 
 /// 더 받을 행이 남은 결과를 받은 행만 정렬했을 때의 안내 문구.
 pub fn partial_sort_text(received: usize) -> String {
     format!(
-        "받은 {}행만 정렬했다. 원래 순서로 돌리면 이어 받는다",
+        "받은 {}행만 정렬했습니다. 원래 순서로 돌리면 이어 받습니다",
         with_commas(received)
     )
 }
@@ -610,7 +617,7 @@ pub fn partial_sort_text(received: usize) -> String {
 pub fn dropped_text(dropped: usize) -> Option<String> {
     (dropped > 0).then(|| {
         format!(
-            " · 결과 {dropped}개는 탭 상한({}개)을 넘어 버렸다",
+            " · 결과 {dropped}개는 탭 상한({}개)을 넘어 표시하지 않았습니다",
             EARLIER_TABS + 1
         )
     })
@@ -633,7 +640,7 @@ pub const IDLE_CLOSE_MINUTES: u64 = 5;
 /// 닿고, 닿지 못해도 창이 오래 남지 않을 만큼이다.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// 세션 작업이 예기치 않게 끝났을 때(패닉 포함) 연결 상태와 실행 상태에 보이는 문구.
-pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났다. 다시 연결한다";
+pub const SESSION_ENDED_TEXT: &str = "연결 작업이 예기치 않게 끝났습니다. 다시 연결하세요";
 /// 표 끝까지 남은 행이 이보다 적으면 다음 묶음을 요청한다. 묶음의 절반이다. GPUI Kit 기본값(20행)은
 /// 빠르게 스크롤하면 빈 끝에 닿는다.
 pub const LOAD_MORE_THRESHOLD: usize = 500;
@@ -1241,13 +1248,13 @@ impl QueryState {
     fn plain_text(&self, columns: usize) -> String {
         match self {
             Self::Idle => "결과 없음".to_owned(),
-            Self::NothingToRun => "실행할 문장이 없다".to_owned(),
-            Self::NotConnected { connection: None } => "먼저 연결한다".to_owned(),
+            Self::NothingToRun => "실행할 문장이 없습니다".to_owned(),
+            Self::NotConnected { connection: None } => "먼저 연결하세요".to_owned(),
             Self::NotConnected {
                 connection: Some(name),
-            } => format!("\"{name}\"에 연결되어 있지 않다. 먼저 연결한다"),
+            } => format!("\"{name}\"에 연결되어 있지 않습니다. 먼저 연결하세요"),
             Self::ReadOnlyBlocked => {
-                "읽기 전용 연결이다. 쓰려면 연결 편집에서 읽기 전용을 끈다".to_owned()
+                "읽기 전용 연결입니다. 쓰려면 연결 편집에서 읽기 전용을 끄세요".to_owned()
             }
             Self::Running { .. } => "실행 중…".to_owned(),
             Self::Streaming {
@@ -1261,7 +1268,7 @@ impl QueryState {
                 ..
             } => format!("{}행 받음(더 있음)", with_commas(*received)),
             Self::Streaming { received, .. } => format!(
-                "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫는다)",
+                "{}행 받음(더 있음, {IDLE_CLOSE_MINUTES}분 동안 더 받지 않으면 닫습니다)",
                 with_commas(*received)
             ),
             Self::AwaitingNext { received, .. } => format!(
@@ -1272,18 +1279,20 @@ impl QueryState {
                 received,
                 how: CloseHow::Cancel,
             } => format!(
-                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 취소하고 닫았다({}행만 보인다)",
+                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 취소하고 닫았습니다({}행만 \
+                 보입니다)",
                 with_commas(*received)
             ),
             Self::IdleClosed {
                 received,
                 how: CloseHow::Drain,
             } => format!(
-                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 닫았다. 쓰기나 트랜잭션을 잃지 않게 취소하지 않고 남은 행을 받아서 버린다({}행만 보인다)",
+                "{IDLE_CLOSE_MINUTES}분 동안 더 받지 않아 결과를 닫았습니다. 쓰기나 트랜잭션을 \
+                 잃지 않도록 취소하지 않고 남은 행을 받아서 버립니다({}행만 보입니다)",
                 with_commas(*received)
             ),
             Self::Closed { received } => {
-                format!("결과를 닫았다({}행만 보인다)", with_commas(*received))
+                format!("결과를 닫았습니다({}행만 보입니다)", with_commas(*received))
             }
             Self::Done { rows } => format!("{}행 × {columns}열", with_commas(*rows)),
             Self::CommandDone {
@@ -1323,7 +1332,7 @@ impl QueryState {
                 format,
                 ..
             } => format!(
-                "{} 쓰지 못했다: {message}. 결과를 닫았다",
+                "{} 쓰지 못했습니다: {message}. 결과를 닫았습니다",
                 format.with_object()
             ),
             Self::ExportFailed {
@@ -1344,28 +1353,32 @@ pub fn query_error_text(err: &QueryError) -> String {
         // 터널이 끊긴 것이면 그 까닭을 보인다(`tunnel::explain_lost`가 바꿔 담는다).
         // 서버가 끊으며 까닭을 보냈으면(PostgreSQL FATAL 등) 붙인다.
         QueryError::ConnectionLost(cause) => match cause.downcast_ref::<SshFailure>() {
-            Some(lost) => format!("{lost}. 다시 연결한다"),
+            Some(lost) => format!("{lost}. 다시 연결하세요"),
             None => match err.lost_reason() {
-                Some(reason) => format!("연결이 끊겼습니다(서버: {reason}). 다시 연결한다"),
-                None => "연결이 끊겼습니다. 다시 연결한다".to_owned(),
+                Some(reason) => format!("연결이 끊겼습니다(서버: {reason}). 다시 연결하세요"),
+                None => "연결이 끊겼습니다. 다시 연결하세요".to_owned(),
             },
         },
         QueryError::ParametersUnsupported { .. } => {
-            "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다".to_owned()
+            "매개변수($1 등)가 든 SQL은 실행할 수 없습니다. 값을 SQL에 직접 쓰세요".to_owned()
         }
         QueryError::Decode { column, source } => {
-            format!("열 \"{column}\"의 값을 해석하지 못했다: {source}")
+            format!("열 \"{column}\"의 값을 해석하지 못했습니다: {source}")
         }
         QueryError::ClientCopy(copy) => match copy {
             ClientCopy::FromStdin => {
-                "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+                "COPY … FROM STDIN은 이 앱에서 쓸 수 없습니다. 서버 파일 경로를 쓰세요"
             }
-            ClientCopy::ToStdout => "COPY … TO STDOUT은 이 연결에서 쓸 수 없다. SELECT로 조회한다",
+            ClientCopy::ToStdout => {
+                "COPY … TO STDOUT은 이 연결에서 쓸 수 없습니다. SELECT로 \
+                조회하세요"
+            }
             ClientCopy::BinaryToStdout => {
-                "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+                "binary 형식은 텍스트로 표시할 수 없습니다. text나 csv 형식으로 COPY하세요"
             }
             ClientCopy::OtherEncodingToStdout => {
-                "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
+                "UTF8이 아닌 ENCODING의 COPY 결과는 텍스트로 표시할 수 없습니다. ENCODING을 빼고 \
+                 COPY하세요"
             }
         }
         .to_owned(),
@@ -1410,30 +1423,31 @@ pub fn line_col(sql: &str, position: u32) -> Option<(u32, u32)> {
 }
 
 /// 셀 편집(#71): 고칠 대상을 트리 연결로 판별하는 중이다.
-pub const EDIT_CHECKING_TEXT: &str = "고칠 수 있는지 확인하는 중…";
+pub const EDIT_CHECKING_TEXT: &str = "편집할 수 있는지 확인하는 중…";
 /// 고정 탭이나 앞 문장의 탭에서 고치려 했다.
-pub const EDIT_LAST_RESULT_TEXT: &str = "마지막 문장의 결과만 고칠 수 있다";
+pub const EDIT_LAST_RESULT_TEXT: &str = "마지막 문장의 결과만 편집할 수 있습니다";
 /// 식·집계처럼 테이블 열이 아닌 결과 열이다.
-pub const EDIT_NOT_TABLE_COLUMN_TEXT: &str = "테이블 열이 아니라 고칠 수 없다";
+pub const EDIT_NOT_TABLE_COLUMN_TEXT: &str = "테이블 열이 아니라 편집할 수 없습니다";
 /// 줄바꿈이 든 값은 한 줄 입력란에서 고치지 않는다.
-pub const EDIT_MULTILINE_TEXT: &str = "여러 줄 값은 값 패널에서 고친다";
+pub const EDIT_MULTILINE_TEXT: &str = "여러 줄 값은 값 패널에서 편집하세요";
 /// 긴 값([`crate::cell_edit::CELL_EDITOR_MAX_BYTES`] 넘음)은 한 줄 입력란에서 고치지 않는다.
-pub const EDIT_LONG_TEXT: &str = "긴 값(4 KiB 넘음)은 값 패널에서 고친다";
+pub const EDIT_LONG_TEXT: &str = "4 KiB를 넘는 긴 값은 값 패널에서 편집하세요";
 /// 값 패널에서 적용하지 않은 글이 있는데 다른 셀을 골랐거나 셀 값이 바뀌었다.
-pub const EDIT_PANEL_DROPPED_TEXT: &str = "값 패널에서 적용하지 않은 글을 버렸다";
+pub const EDIT_PANEL_DROPPED_TEXT: &str = "값 패널에서 적용하지 않은 내용을 버렸습니다";
 /// 지울 표시를 한 행의 칸을 고치려 했다.
-pub const EDIT_DELETED_ROW_TEXT: &str = "지울 행이다. 지우기를 취소한 뒤 고친다";
+pub const EDIT_DELETED_ROW_TEXT: &str = "지울 행입니다. 지우기를 취소한 뒤 편집하세요";
 /// 변경 건수 한도([`crate::cell_edit::SAVE_LIMIT`])에 닿았다.
-pub const EDIT_LIMIT_TEXT: &str = "변경은 한 번에 1,000건까지 저장한다. 먼저 저장하거나 되돌린다";
-pub const EDIT_READ_ONLY_TEXT: &str = "읽기 전용 연결이라 고칠 수 없다";
-pub const EDIT_NOT_CONNECTED_TEXT: &str = "연결되어 있지 않아 고칠 수 없다";
-pub const EDIT_NO_CATALOG_TEXT: &str = "트리 연결이 없어 고칠 수 있는지 알 수 없다";
+pub const EDIT_LIMIT_TEXT: &str =
+    "변경은 한 번에 1,000건까지 저장합니다. 먼저 저장하거나 되돌리세요";
+pub const EDIT_READ_ONLY_TEXT: &str = "읽기 전용 연결이라 편집할 수 없습니다";
+pub const EDIT_NOT_CONNECTED_TEXT: &str = "연결되어 있지 않아 편집할 수 없습니다";
+pub const EDIT_NO_CATALOG_TEXT: &str = "트리 연결이 없어 편집할 수 있는지 알 수 없습니다";
 /// 판별을 기다리던 중 트리 연결(모델)이 사라졌다(연결을 끊거나 지움).
-pub const EDIT_CATALOG_CLOSED_TEXT: &str = "트리 연결이 닫혀 고칠 수 있는지 알 수 없다";
+pub const EDIT_CATALOG_CLOSED_TEXT: &str = "트리 연결이 닫혀 편집할 수 있는지 알 수 없습니다";
 
 /// 고칠 대상을 판별하지 못했다. 다음에 고칠 때 다시 묻는다.
 pub fn edit_target_failed_text(message: &str) -> String {
-    format!("고칠 수 있는지 알 수 없다: {message}")
+    format!("편집할 수 있는지 알 수 없습니다: {message}")
 }
 
 /// 변경 줄의 저장하지 않은 변경 건수.
@@ -1442,30 +1456,30 @@ pub fn edit_count_text(count: usize) -> String {
 }
 
 /// 변경을 저장하는 동안 고치거나 다시 실행하려 했다.
-pub const EDIT_SAVING_TEXT: &str = "변경을 저장하는 중이다";
+pub const EDIT_SAVING_TEXT: &str = "변경을 저장하는 중입니다";
 /// 다음 묶음을 받는 중에 행을 더하려 했다(#104). 새 행은 받은 행 뒤라, 그 묶음이 오면 새 행이 밀려 고른 칸이 다른
 /// 행을 가리킨다.
-pub const EDIT_FETCHING_TEXT: &str = "받는 중인 행이 온 뒤 행을 더한다";
+pub const EDIT_FETCHING_TEXT: &str = "받는 중인 행을 다 받은 뒤 행을 추가하세요";
 /// 정렬·거르기 작업 중에 저장하려 했다. 저장 전 행으로 만든 순서가 반영한 뒤에 걸리면 다른 행이 보인다.
-pub const EDIT_SORTING_TEXT: &str = "정렬·거르기가 끝난 뒤 저장한다";
+pub const EDIT_SORTING_TEXT: &str = "정렬·필터가 끝난 뒤 저장하세요";
 /// 이 탭이 연결에서 일하는 중(실행, 취소, 내보내기)에 저장하려 했다.
-pub const EDIT_RUN_BUSY_TEXT: &str = "실행이 끝난 뒤 저장한다";
+pub const EDIT_RUN_BUSY_TEXT: &str = "실행이 끝난 뒤 저장하세요";
 /// 커밋·롤백이나 커밋 방식 바꾸기의 답을 기다리는 중에 저장하려 했다.
-pub const EDIT_COMMAND_BUSY_TEXT: &str = "커밋·롤백이 끝난 뒤 저장한다";
+pub const EDIT_COMMAND_BUSY_TEXT: &str = "커밋·롤백이 끝난 뒤 저장하세요";
 /// 키를 바꾼 행의 새 키가 함께 저장할 다른 행의 원래 키와 같다(#71 최종 검토). 그 행이 그사이 지워졌으면 그 행의
 /// 문장이 키를 바꾼 행을 가리킨다.
 pub const EDIT_KEY_CLASH_TEXT: &str =
-    "바꾼 키가 함께 저장할 다른 행의 키와 같아 저장하지 않았다. 키를 바꾼 행을 따로 저장한다";
+    "바꾼 키가 함께 저장할 다른 행의 키와 같아 저장하지 않았습니다. 키를 바꾼 행을 따로 저장하세요";
 /// 저장 확인 창이 떠 있는 사이 변경이 바뀌었다.
-pub const EDIT_CHANGED_TEXT: &str = "변경이 바뀌어 저장하지 않았다. 다시 저장한다";
+pub const EDIT_CHANGED_TEXT: &str = "변경이 달라져 저장하지 않았습니다. 다시 저장하세요";
 /// 저장을 취소하는 중이다.
 pub const EDIT_SAVE_CANCELLING_TEXT: &str = "저장을 취소하는 중…";
 /// 저장하는 동안 연결이 끊겼다. 저장했는지 알 수 없다.
 pub const EDIT_SAVE_LOST_TEXT: &str =
-    "연결이 끊겨 저장했는지 알 수 없다. 다시 연결해 실행하면 DB의 값이 보인다";
+    "연결이 끊겨 저장했는지 알 수 없습니다. 다시 연결해 실행하면 DB의 값이 보입니다";
 /// 저장한 변경이 든 트랜잭션이 롤백됐다(롤백 단추, 연결 끊김).
 pub const EDIT_SAVED_ROLLED_BACK_TEXT: &str =
-    "저장한 변경이 든 트랜잭션이 롤백됐다. 표의 값이 DB와 다를 수 있다";
+    "저장한 변경이 든 트랜잭션이 롤백됐습니다. 표의 값이 DB와 다를 수 있습니다";
 
 /// 변경을 저장하는 중이다.
 pub fn saving_text(count: usize) -> String {
@@ -1478,12 +1492,18 @@ pub fn settled_text(missing: usize, left: usize) -> String {
     let gone = if missing == 0 {
         String::new()
     } else {
-        format!("찾지 못한 행 {}개의 변경은 버렸다. ", with_commas(missing))
+        format!(
+            "찾지 못한 행 {}개의 변경은 버렸습니다. ",
+            with_commas(missing)
+        )
     };
     if left == 0 {
-        format!("{gone}저장할 변경이 없다")
+        format!("{gone}저장할 변경이 없습니다")
     } else {
-        format!("{gone}저장하지 않은 변경이 {}건 남았다", with_commas(left))
+        format!(
+            "{gone}저장하지 않은 변경이 {}건 남았습니다",
+            with_commas(left)
+        )
     }
 }
 
@@ -1624,11 +1644,11 @@ mod tests {
     fn cancel_report_text_says_how_long_or_why() {
         assert_eq!(
             cancel_report_text(&CancelReport::Slow(Duration::from_millis(4_250))),
-            "취소 요청이 4.2초 걸렸다"
+            "취소 요청에 4.2초 걸렸습니다"
         );
         assert_eq!(
-            cancel_report_text(&CancelReport::Failed("서버에 닿지 못했다".to_owned())),
-            "취소 요청이 실패했다: 서버에 닿지 못했다"
+            cancel_report_text(&CancelReport::Failed("서버에 닿지 못했습니다".to_owned())),
+            "취소 요청이 실패했습니다: 서버에 닿지 못했습니다"
         );
     }
 
@@ -1750,7 +1770,7 @@ mod tests {
         );
         assert_eq!(
             streaming(1_000).status_text(20, ONE, UNKNOWN),
-            "1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫는다)"
+            "1,000행 받음(더 있음, 5분 동안 더 받지 않으면 닫습니다)"
         );
         assert_eq!(
             streaming(1_000)
@@ -1784,7 +1804,7 @@ mod tests {
                 outcome: CommandOutcome::CommitRolledBack
             }
             .status_text(0, ONE, UNKNOWN),
-            "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+            "커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다)"
         );
         assert_eq!(
             QueryState::CommandDone {
@@ -1792,7 +1812,7 @@ mod tests {
                 outcome: CommandOutcome::CommitLeftOpen
             }
             .status_text(0, ONE, UNKNOWN),
-            "아직 커밋되지 않았다(겹쳐 연 트랜잭션의 안쪽만 닫혔다). 한 번 더 커밋한다"
+            "아직 커밋되지 않았습니다(겹쳐 연 트랜잭션의 안쪽만 닫혔습니다). 한 번 더 커밋하세요"
         );
         assert_eq!(
             QueryState::Failed {
@@ -1804,14 +1824,14 @@ mod tests {
         );
         assert_eq!(
             QueryState::NotConnected { connection: None }.status_text(0, ONE, UNKNOWN),
-            "먼저 연결한다"
+            "먼저 연결하세요"
         );
         assert_eq!(
             QueryState::NotConnected {
                 connection: Some("로컬 PG".into())
             }
             .status_text(0, ONE, UNKNOWN),
-            "\"로컬 PG\"에 연결되어 있지 않다. 먼저 연결한다"
+            "\"로컬 PG\"에 연결되어 있지 않습니다. 먼저 연결하세요"
         );
     }
 
@@ -1854,7 +1874,7 @@ mod tests {
                 outcome: CommandOutcome::CommitRolledBack
             }
             .status_text(0, Progress { index: 0, count: 3 }, took),
-            "문장 1/3에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다) · 35 ms"
+            "문장 1/3에서 멈춤: 커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다) · 35 ms"
         );
         assert_eq!(
             QueryState::Running { run: RUN }.status_text(
@@ -1878,7 +1898,7 @@ mod tests {
                 how: CloseHow::Cancel
             }
             .status_text(20, ONE, took),
-            "5분 동안 더 받지 않아 결과를 취소하고 닫았다(1,000행만 보인다)"
+            "5분 동안 더 받지 않아 결과를 취소하고 닫았습니다(1,000행만 보입니다)"
         );
         // 취소하지 않고 받아서 버린 까닭을 알린다(54-2).
         assert_eq!(
@@ -1887,7 +1907,8 @@ mod tests {
                 how: CloseHow::Drain
             }
             .status_text(20, ONE, took),
-            "5분 동안 더 받지 않아 결과를 닫았다. 쓰기나 트랜잭션을 잃지 않게 취소하지 않고 남은 행을 받아서 버린다(1,000행만 보인다)"
+            "5분 동안 더 받지 않아 결과를 닫았습니다. 쓰기나 트랜잭션을 잃지 않도록 취소하지 않고 \
+             남은 행을 받아서 버립니다(1,000행만 보입니다)"
         );
     }
 
@@ -1955,19 +1976,20 @@ mod tests {
         };
         assert_eq!(
             rolled_back.status_text(0, at(0, 5), UNKNOWN),
-            "문장 1/5에서 멈춤: 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+            "문장 1/5에서 멈춤: 커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다)"
         );
         assert_eq!(
             rolled_back.status_text(0, at(2, 5), UNKNOWN),
-            "문장 3/5에서 멈춤(앞 2개는 실행됨): 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+            "문장 3/5에서 멈춤(앞 2개는 실행됨): 커밋하지 못하고 롤백했습니다(트랜잭션이 실패 \
+             상태였습니다)"
         );
         assert_eq!(
             rolled_back.status_text(0, at(4, 5), UNKNOWN),
-            "문장 5개 실행 · 커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다)"
+            "문장 5개 실행 · 커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다)"
         );
         assert_eq!(
             QueryState::NothingToRun.status_text(0, ONE, UNKNOWN),
-            "실행할 문장이 없다"
+            "실행할 문장이 없습니다"
         );
         assert_eq!(
             QueryState::Cancelled { received: 0 }.status_text(0, at(2, 5), UNKNOWN),
@@ -1986,12 +2008,12 @@ mod tests {
     /// 저장 알림(#71)은 실패한 까닭과 되돌린 결과를 함께 말한다.
     #[test]
     fn new_row_notes_follow_save_text() {
-        let saved = || "변경 2건을 저장했다".to_owned();
+        let saved = || "변경 2건을 저장했습니다".to_owned();
         assert_eq!(super::with_new_row_notes(saved(), 0, false), saved());
         assert_eq!(
             super::with_new_row_notes(saved(), 1, true),
-            "변경 2건을 저장했다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다). \
-             새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)"
+            "변경 2건을 저장했습니다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았습니다(다시 \
+             실행하면 보입니다). 새 행의 식 열은 NULL로 두었습니다(다시 실행하면 보입니다)"
         );
     }
 
@@ -2020,24 +2042,25 @@ mod tests {
         };
         assert_eq!(
             super::save_text(&ok(SaveOutcome::Committed), 3),
-            "변경 3건을 저장했다"
+            "변경 3건을 저장했습니다"
         );
         assert_eq!(
             super::save_text(&ok(SaveOutcome::InTransaction), 1),
-            "변경 1건을 저장했다. 커밋하거나 롤백할 때까지 트랜잭션에 남는다"
+            "변경 1건을 저장했습니다. 커밋하거나 롤백할 때까지 트랜잭션에 남습니다"
         );
         let cases = [
             (
                 failed(SaveFailure::TransactionFailed, Undo::Nothing),
-                "실패한 트랜잭션 안이라 저장하지 않았다. 먼저 롤백한다. 바꾼 것은 없다",
+                "트랜잭션이 실패 상태라 저장하지 않았습니다. 먼저 롤백하세요. 바뀐 것은 없습니다",
             ),
             (
                 failed(SaveFailure::Cancelled, Undo::RolledBack),
-                "저장을 취소했다. 저장하지 않고 되돌렸다",
+                "저장을 취소했습니다. 저장하지 않고 되돌렸습니다",
             ),
             (
                 failed(SaveFailure::Wrap(server_error(None)), Undo::Nothing),
-                "트랜잭션을 열지 못해 저장하지 않았다: syntax error at or near \"fake\" (SQLSTATE 42601). 바꾼 것은 없다",
+                "트랜잭션을 열지 못해 저장하지 않았습니다: syntax error at or near \"fake\" \
+                 (SQLSTATE 42601). 바뀐 것은 없습니다",
             ),
             (
                 failed(
@@ -2047,7 +2070,8 @@ mod tests {
                     },
                     Undo::ToSavepoint,
                 ),
-                "2번째 문장이 실패했다: syntax error at or near \"fake\" (SQLSTATE 42601). 이번 저장만 되돌렸다. 앞서 열린 트랜잭션은 그대로다",
+                "2번째 문장이 실패했습니다: syntax error at or near \"fake\" (SQLSTATE 42601). \
+                 이번 저장만 되돌렸습니다. 앞서 연 트랜잭션은 그대로입니다",
             ),
             (
                 failed(
@@ -2057,7 +2081,8 @@ mod tests {
                     },
                     Undo::RolledBack,
                 ),
-                "1번째 문장이 0개 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다. 저장하지 않고 되돌렸다",
+                "1번째 문장이 0개 행을 바꿨습니다(1개여야 합니다). 그 행이 바뀌었거나 삭제됐을 수 \
+                 있습니다. 저장하지 않고 되돌렸습니다",
             ),
             (
                 failed(
@@ -2067,14 +2092,30 @@ mod tests {
                     },
                     Undo::WholeTransaction,
                 ),
-                "3번째 문장이 알 수 없는 수의 행을 바꿨다(1개여야 한다). 그 행이 바뀌었거나 지워졌을 수 있다. 트랜잭션 전체가 롤백됐다. 이번 저장 앞의 변경도 되돌려졌다",
+                "3번째 문장이 알 수 없는 수의 행을 바꿨습니다(1개여야 합니다). 그 행이 바뀌었거나 \
+                 삭제됐을 수 있습니다. 트랜잭션 전체가 롤백됐습니다. 이번 저장 앞의 변경도 \
+                 되돌려졌습니다",
             ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn save_texts_for_commit_and_returned_rows() {
+        use crate::session::{SaveError, SaveFailure, Undo};
+        let failed =
+            |failure, undo| super::save_text(&Err(Box::new(SaveError { failure, undo })), 3);
+        let cases = [
             (
                 failed(
                     SaveFailure::Commit(server_error(None)),
                     Undo::Failed(QueryError::ConnectionLost("x".into())),
                 ),
-                "커밋하지 못했다: syntax error at or near \"fake\" (SQLSTATE 42601). 되돌리지 못했다: 연결이 끊겼습니다. 다시 연결한다. 트랜잭션 상태를 보고 롤백한다",
+                "커밋하지 못했습니다: syntax error at or near \"fake\" (SQLSTATE 42601). 되돌리지 \
+                 못했습니다: 연결이 끊겼습니다. 다시 연결하세요. 트랜잭션 상태를 확인하고 \
+                 롤백하세요",
             ),
             (
                 failed(
@@ -2084,15 +2125,19 @@ mod tests {
                     },
                     Undo::RolledBack,
                 ),
-                "2번째 문장(새 행)이 0개 행을 돌려줬다(1개여야 한다). 트리거나 규칙이 넣을 행을 바꿨을 수 있다. 저장하지 않고 되돌렸다",
+                "2번째 문장(새 행)이 0개 행을 돌려줬습니다(1개여야 합니다). 트리거나 규칙이 넣을 \
+                 행을 바꿨을 수 있습니다. 저장하지 않고 되돌렸습니다",
             ),
             (
                 failed(SaveFailure::CommitRolledBack, Undo::RolledBack),
-                "커밋하지 못하고 롤백했다(트랜잭션이 실패 상태였다). 저장하지 않고 되돌렸다",
+                "커밋하지 못하고 롤백했습니다(트랜잭션이 실패 상태였습니다). 저장하지 않고 \
+                 되돌렸습니다",
             ),
             (
                 failed(SaveFailure::Wrap(server_error(None)), Undo::LeftFailed),
-                "트랜잭션을 열지 못해 저장하지 않았다: syntax error at or near \"fake\" (SQLSTATE 42601). 앞서 열린 트랜잭션이 실패 상태가 됐다. 롤백해야 다음 문장을 실행할 수 있다",
+                "트랜잭션을 열지 못해 저장하지 않았습니다: syntax error at or near \"fake\" \
+                 (SQLSTATE 42601). 앞서 연 트랜잭션이 실패 상태가 됐습니다. 롤백해야 다음 문장을 \
+                 실행할 수 있습니다",
             ),
             // 커밋을 보낸 뒤 연결이 끊기면 커밋했는지 알 수 없다(#71 최종 검토).
             (
@@ -2116,7 +2161,7 @@ mod tests {
         );
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost("x".into())),
-            "연결이 끊겼습니다. 다시 연결한다"
+            "연결이 끊겼습니다. 다시 연결하세요"
         );
         // 서버가 끊으며 보낸 까닭이 있으면 붙인다(#75, 21-10).
         let closed = ServerClosed {
@@ -2125,12 +2170,13 @@ mod tests {
         };
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost(Box::new(closed))),
-            "연결이 끊겼습니다(서버: terminating connection due to administrator command). 다시 연결한다"
+            "연결이 끊겼습니다(서버: terminating connection due to administrator command). 다시 \
+             연결하세요"
         );
-        let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
+        let lost = SshFailure::Lost("SSH 터널이 끊겼습니다: 응답이 없습니다".into());
         assert_eq!(
             query_error_text(&QueryError::ConnectionLost(Box::new(lost))),
-            "SSH 터널이 끊겼다: 응답이 없다. 다시 연결한다"
+            "SSH 터널이 끊겼습니다: 응답이 없습니다. 다시 연결하세요"
         );
         assert_eq!(
             query_error_text(&QueryError::Unexpected("x".into())),
@@ -2138,27 +2184,28 @@ mod tests {
         );
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::FromStdin)),
-            "COPY … FROM STDIN은 이 앱에서 쓸 수 없다. 서버 파일 경로를 쓴다"
+            "COPY … FROM STDIN은 이 앱에서 쓸 수 없습니다. 서버 파일 경로를 쓰세요"
         );
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::BinaryToStdout)),
-            "binary 형식은 글자로 보일 수 없다. text나 csv 형식으로 COPY한다"
+            "binary 형식은 텍스트로 표시할 수 없습니다. text나 csv 형식으로 COPY하세요"
         );
         assert_eq!(
             query_error_text(&QueryError::ClientCopy(ClientCopy::OtherEncodingToStdout)),
-            "UTF8이 아닌 ENCODING의 COPY 결과는 글자로 보일 수 없다. ENCODING을 빼고 COPY한다"
+            "UTF8이 아닌 ENCODING의 COPY 결과는 텍스트로 표시할 수 없습니다. ENCODING을 빼고 \
+             COPY하세요"
         );
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(
             query_error_text(&QueryError::ParametersUnsupported { count: 1 }),
-            "매개변수($1 등)가 든 SQL은 실행할 수 없다. 값을 SQL에 직접 쓴다"
+            "매개변수($1 등)가 든 SQL은 실행할 수 없습니다. 값을 SQL에 직접 쓰세요"
         );
         assert_eq!(
             query_error_text(&QueryError::Decode {
                 column: "c".into(),
                 source: "UTF-8이 아닌 문자열입니다".into(),
             }),
-            "열 \"c\"의 값을 해석하지 못했다: UTF-8이 아닌 문자열입니다"
+            "열 \"c\"의 값을 해석하지 못했습니다: UTF-8이 아닌 문자열입니다"
         );
     }
 
@@ -2400,7 +2447,7 @@ mod tab_tests {
         assert_eq!(earlier_tab_text(10, 20, false), "10행 × 20열");
         assert_eq!(
             earlier_tab_text(1_000, 20, true),
-            "처음 1,000행만 받았다(나머지는 받아서 버렸다) · 20열"
+            "처음 1,000행만 받았습니다(나머지는 받아서 버렸습니다) · 20열"
         );
     }
 
@@ -2424,7 +2471,7 @@ mod tab_tests {
         assert_eq!(dropped_text(0), None);
         assert_eq!(
             dropped_text(2).as_deref(),
-            Some(" · 결과 2개는 탭 상한(20개)을 넘어 버렸다")
+            Some(" · 결과 2개는 탭 상한(20개)을 넘어 표시하지 않았습니다")
         );
     }
 }
@@ -2601,7 +2648,7 @@ mod export_tests {
         };
         assert_eq!(
             exported.status_text(20, one, unknown),
-            "CSV로 2,500행을 내보냈다(표에는 1,000행)"
+            "CSV로 2,500행을 내보냈습니다(표에는 1,000행)"
         );
         assert_eq!(
             QueryState::Exported {
@@ -2610,7 +2657,7 @@ mod export_tests {
                 file: SORT_IGNORED
             }
             .status_text(20, one, unknown),
-            "CSV로 2,500행을 내보냈다(표에는 1,000행) · 정렬은 반영하지 않았다"
+            "CSV로 2,500행을 내보냈습니다(표에는 1,000행) · 정렬은 반영하지 않았습니다"
         );
         assert_eq!(
             QueryState::Exported {
@@ -2623,7 +2670,8 @@ mod export_tests {
                 }
             }
             .status_text(20, one, unknown),
-            "CSV로 300행을 내보냈다(표에는 1,000행) · 거르기에 맞는 행만 썼다 · 정렬은 반영하지 않았다"
+            "CSV로 300행을 내보냈습니다(표에는 1,000행) · 필터에 맞는 행만 썼습니다 · 정렬은 \
+             반영하지 않았습니다"
         );
         assert_eq!(
             QueryState::ExportFailed {
@@ -2633,7 +2681,7 @@ mod export_tests {
                 format: ExportFormat::Csv,
             }
             .status_text(20, one, unknown),
-            "CSV를 쓰지 못했다: 디스크가 가득 찼다. 결과를 닫았다"
+            "CSV를 쓰지 못했습니다: 디스크가 가득 찼다. 결과를 닫았습니다"
         );
         // 여러 문장이면 앞에 문장 수를, 첫 응답까지 걸린 시간은 뒤에 붙인다(받는 중과 같다).
         assert_eq!(
@@ -2642,7 +2690,7 @@ mod export_tests {
                 Progress { index: 1, count: 2 },
                 Elapsed::Took(Duration::from_millis(35))
             ),
-            "문장 2개 실행 · CSV로 2,500행을 내보냈다(표에는 1,000행) · 35 ms"
+            "문장 2개 실행 · CSV로 2,500행을 내보냈습니다(표에는 1,000행) · 35 ms"
         );
     }
 
@@ -2661,7 +2709,7 @@ mod export_tests {
                 file: rerun
             }
             .status_text(20, one, unknown),
-            "다시 실행해 CSV로 2,500행을 내보냈다"
+            "다시 실행해 CSV로 2,500행을 내보냈습니다"
         );
         assert_eq!(
             QueryState::Exported {
@@ -2675,15 +2723,16 @@ mod export_tests {
                 }
             }
             .status_text(20, one, unknown),
-            "다시 실행해 XLSX로 300행을 내보냈다 · 거르기에 맞는 행만 썼다 · 정렬은 반영하지 않았다"
+            "다시 실행해 XLSX로 300행을 내보냈습니다 · 필터에 맞는 행만 썼습니다 · 정렬은 \
+             반영하지 않았습니다"
         );
         assert_eq!(
             rerun_not_exported_text(ExportFormat::Json),
-            "다시 실행해 결과를 받지 못해 JSON으로 내보내지 않았다"
+            "다시 실행한 결과를 받지 못해 JSON으로 내보내지 않았습니다"
         );
         assert_eq!(
             rerun_columns_changed_text(ExportFormat::Sql),
-            "다시 실행한 결과의 열이 달라 SQL INSERT로 내보내지 않았다. 결과는 표에 받는다"
+            "다시 실행한 결과의 열이 달라 SQL INSERT로 내보내지 않았습니다. 결과는 표에 받습니다"
         );
     }
 
@@ -2742,7 +2791,7 @@ mod export_tests {
         );
         assert_eq!(
             failed.status_text(20, Progress::ONE, Elapsed::Unknown),
-            "CSV를 쓰지 못했다: 파일을 다른 프로그램이 쓰고 있다"
+            "CSV를 쓰지 못했습니다: 파일을 다른 프로그램이 쓰고 있다"
         );
     }
 
@@ -2750,27 +2799,27 @@ mod export_tests {
     fn closed_export_notices() {
         assert_eq!(
             closed_export_text(10, true, closed(FileFilter::All)),
-            "CSV로 10행을 내보냈다"
+            "CSV로 10행을 내보냈습니다"
         );
         assert_eq!(
             closed_export_text(3, true, closed(FileFilter::Matching)),
-            "CSV로 3행을 내보냈다 · 거르기에 맞는 행만 썼다"
+            "CSV로 3행을 내보냈습니다 · 필터에 맞는 행만 썼습니다"
         );
         assert_eq!(
             finished_export_text(2_500, SORT_IGNORED),
-            "앞 결과를 CSV로 2,500행 내보냈다 · 정렬은 반영하지 않았다"
+            "앞 결과를 CSV로 2,500행 내보냈습니다 · 정렬은 반영하지 않았습니다"
         );
         assert_eq!(
             closed_export_text(1_000, false, closed(FileFilter::All)),
-            "받은 1,000행만 CSV로 내보냈다"
+            "받은 1,000행만 CSV로 내보냈습니다"
         );
         assert_eq!(
             closed_export_text(40, false, closed(FileFilter::Matching)),
-            "받은 행 중 거르기에 맞는 40행만 CSV로 내보냈다"
+            "받은 행 중 필터에 맞는 40행만 CSV로 내보냈습니다"
         );
         assert_eq!(
             export_failed_text("디스크가 가득 찼다", ExportFormat::Csv),
-            "CSV를 쓰지 못했다: 디스크가 가득 찼다"
+            "CSV를 쓰지 못했습니다: 디스크가 가득 찼다"
         );
     }
 
@@ -2788,7 +2837,8 @@ mod export_tests {
         };
         assert_eq!(
             closed_export_text(1_500, true, xlsx),
-            "XLSX로 1,500행을 내보냈다 · 32,767자를 넘는 칸 2개를 잘랐다 · 시트 3개로 나눴다"
+            "XLSX로 1,500행을 내보냈습니다 · 32,767자를 넘는 셀 2개를 잘랐습니다 · 시트 3개로 \
+             나눴습니다"
         );
         let cp949 = FileRows {
             notes: WriteNotes {
@@ -2799,7 +2849,7 @@ mod export_tests {
         };
         assert_eq!(
             closed_export_text(10, true, cp949),
-            "CSV로 10행을 내보냈다 · CP949로 바꿀 수 없는 글자 4개를 ?로 썼다"
+            "CSV로 10행을 내보냈습니다 · CP949로 바꿀 수 없는 글자 4개를 ?로 썼습니다"
         );
         let json = FileRows {
             format: ExportFormat::Json,
@@ -2807,18 +2857,18 @@ mod export_tests {
         };
         assert_eq!(
             finished_export_text(2_500, json),
-            "앞 결과를 JSON으로 2,500행 내보냈다 · 정렬은 반영하지 않았다"
+            "앞 결과를 JSON으로 2,500행 내보냈습니다 · 정렬은 반영하지 않았습니다"
         );
         assert_eq!(
             export_failed_text("디스크가 가득 찼다", ExportFormat::Sql),
-            "SQL INSERT를 쓰지 못했다: 디스크가 가득 찼다"
+            "SQL INSERT를 쓰지 못했습니다: 디스크가 가득 찼다"
         );
         assert_eq!(
             exporting()
                 .export_wrote(10)
                 .export_failed("x".into())
                 .status_text(20, Progress::ONE, Elapsed::Unknown),
-            "CSV를 쓰지 못했다: x. 결과를 닫았다"
+            "CSV를 쓰지 못했습니다: x. 결과를 닫았습니다"
         );
         let json_exporting = QueryState::Streaming {
             run: RUN,
@@ -2847,7 +2897,7 @@ mod transaction_text_tests {
     fn finish_tells_what_happened() {
         assert_eq!(
             finish_text(FinishKind::Commit, &Ok(CommandOutcome::Done)),
-            "커밋했다"
+            "커밋했습니다"
         );
         // 실패한 트랜잭션의 커밋은 롤백으로 끝났다고 알린다.
         assert_eq!(
@@ -2857,39 +2907,43 @@ mod transaction_text_tests {
         // 안쪽만 닫힌 커밋을 커밋했다고 하지 않는다.
         assert!(
             finish_text(FinishKind::Commit, &Ok(CommandOutcome::CommitLeftOpen))
-                .contains("아직 커밋되지 않았다")
+                .contains("아직 커밋되지 않았습니다")
         );
         assert_eq!(
             finish_text(FinishKind::Rollback, &Ok(CommandOutcome::Done)),
-            "롤백했다"
+            "롤백했습니다"
         );
         assert_eq!(
             finish_text(
                 FinishKind::Commit,
                 &Err(QueryError::ConnectionLost("끊김".into()))
             ),
-            "커밋하지 못했다: 연결이 끊겼습니다. 다시 연결한다"
+            "커밋하지 못했습니다: 연결이 끊겼습니다. 다시 연결하세요"
         );
         assert!(
             finish_text(FinishKind::Rollback, &Err(QueryError::Cancelled))
-                .starts_with("롤백하지 못했다: ")
+                .starts_with("롤백하지 못했습니다: ")
         );
     }
 
     #[test]
     fn commit_mode_tells_what_changed() {
-        assert!(commit_mode_text(CommitMode::Manual, &Ok(())).starts_with("수동 커밋으로 바꿨다"));
-        assert!(commit_mode_text(CommitMode::Auto, &Ok(())).starts_with("자동 커밋으로 바꿨다"));
+        assert!(
+            commit_mode_text(CommitMode::Manual, &Ok(())).starts_with("수동 커밋으로 바꿨습니다")
+        );
+        assert!(
+            commit_mode_text(CommitMode::Auto, &Ok(())).starts_with("자동 커밋으로 바꿨습니다")
+        );
         assert!(
             commit_mode_text(
                 CommitMode::Auto,
                 &Err(SetModeError::Query(QueryError::Cancelled))
             )
-            .starts_with("커밋 방식을 바꾸지 못했다: ")
+            .starts_with("커밋 방식을 바꾸지 못했습니다: ")
         );
         assert!(
             commit_mode_text(CommitMode::Auto, &Err(SetModeError::TransactionOpen))
-                .starts_with("트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았다")
+                .starts_with("트랜잭션이 열려 있어 자동 커밋으로 바꾸지 않았습니다")
         );
     }
 }
@@ -2916,7 +2970,7 @@ mod switch_tests {
 
     #[test]
     fn cut_run_names_previous_connection() {
-        let cut = "이전 연결(로컬 PG)의 실행을 취소했다";
+        let cut = "이전 연결(로컬 PG)의 실행을 취소했습니다";
         for state in [
             QueryState::Running { run: RUN },
             QueryState::Cancelling {
@@ -2944,11 +2998,13 @@ mod switch_tests {
         };
         assert_eq!(
             text(&open, Progress::ONE).as_deref(),
-            Some("이전 연결(로컬 PG)의 열린 결과를 닫았다")
+            Some("이전 연결(로컬 PG)의 열린 결과를 닫았습니다")
         );
         assert_eq!(
             text(&open, script(1)).as_deref(),
-            Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 멈추고 결과를 닫았다(앞 1개는 실행됨)")
+            Some(
+                "이전 연결(로컬 PG)의 실행을 문장 2/3에서 멈추고 결과를 닫았습니다(앞 1개는 실행됨)"
+            )
         );
     }
 
@@ -2957,11 +3013,11 @@ mod switch_tests {
         let running = QueryState::Running { run: RUN };
         assert_eq!(
             text(&running, script(1)).as_deref(),
-            Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했다(앞 1개는 실행됨)")
+            Some("이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했습니다(앞 1개는 실행됨)")
         );
         assert_eq!(
             text(&running, script(0)).as_deref(),
-            Some("이전 연결(로컬 PG)의 실행을 문장 1/3에서 취소했다")
+            Some("이전 연결(로컬 PG)의 실행을 문장 1/3에서 취소했습니다")
         );
     }
 
@@ -2976,8 +3032,8 @@ mod switch_tests {
         assert_eq!(
             text(&exporting, Progress::ONE).as_deref(),
             Some(
-                "이전 연결(로컬 PG)의 실행을 취소했다 · \
-                 CSV 내보내기를 취소했다. 파일은 남기지 않았다"
+                "이전 연결(로컬 PG)의 실행을 취소했습니다 · CSV 내보내기를 취소했습니다. 파일은 \
+                 남기지 않았습니다"
             )
         );
     }

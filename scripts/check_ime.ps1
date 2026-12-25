@@ -17,10 +17,10 @@ CA 파일 칸은 검증 모드에서만 쓸 수 있으므로, 대화상자를 �
 2번, Enter)로 SQLite를 고른 뒤 맨 마지막에 확인한다. SSH 칸은 "SSH 터널" 탭을 열고 터널을 켠 뒤, 인증을 키보드(아래 화살표 1번,
 Enter)로 "개인 키 파일"로 바꿔 확인한다. 기록 검색(#64)은 에디터 위 줄의 "기록" 단추로 연 실행 기록 창의 검색칸이다. 그 창의
 Enter는 고른 기록을 에디터에 넣는 키라 C3는 하지 않는다. 끝나면 Esc로 창을 닫고 대화상자 입력란으로 넘어간다.
-거르기 값(#67)은 결과 표 거르기 줄의 값 칸이다. 결과가 있어야 줄이 열리므로 -Connect를 줄 때만 확인한다. 에디터에서
-SELECT 'x' AS name 을 실행하고 상태 줄의 "거르기" 단추로 줄을 연다. 그 칸의 Enter는 조건을 더하고 칸을 비우므로, C3는
+필터 값(#67)은 결과 표 필터 줄의 값 칸이다. 결과가 있어야 줄이 열리므로 -Connect를 줄 때만 확인한다. 에디터에서
+SELECT 'x' AS name 을 실행하고 상태 줄의 "필터" 단추로 줄을 연다. 그 칸의 Enter는 조건을 더하고 칸을 비우므로, C3는
 칸이 비고 칩 'name = "한글"'이 생겼는지 본다.
-테이블 이름(#83)은 내보내기 창에서 형식을 SQL INSERT로 고르면 나오는 칸이다. 거르기 값처럼 -Connect를 줄 때만 확인한다. 결과가
+테이블 이름(#83)은 내보내기 창에서 형식을 SQL INSERT로 고르면 나오는 칸이다. 필터 값처럼 -Connect를 줄 때만 확인한다. 결과가
 없으면 에디터에서 SELECT 'x' AS name 을 실행하고, 상태 줄의 "내보내기"로 창을 연 뒤 형식 선택 상자를 키보드(아래 화살표 2번,
 Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않으므로, C3는 칸 값이 '한글'이고 창이 그대로 떠 있는지 본다.
 끝나면 Esc로 창을 닫는다.
@@ -28,14 +28,14 @@ Enter)로 SQL INSERT로 바꾼다. 그 창의 Enter는 아무것도 하지 않�
 확인한다. 컨테이너의 psql로 기본 키가 있는 표 dadbime(값 'imecell' 한 행)를 만들고, 에디터에서 그 표를 읽은 뒤 셀을 눌러
 고르고 F2로 입력란을 연다(처음 F2는 트리 연결로 고칠 수 있는지 판별한다). 입력란의 Enter는 글을 셀에 적용하고 입력란을 닫으므로,
 C3는 입력란이 닫히고 '한글' 셀이 하나 늘었는지 본 뒤 F2로 다시 연다. 끝나면 Esc로 입력란을 닫는다. 셀 값은 같은 셀에서 F7로 값 패널을
-열고, '고치기' 단추가 있으면 누른다. 여러 줄 에디터라 C3는 SQL 에디터처럼 '한글' + 줄바꿈이다. 적용하지 않은 글과 셀 변경은
+열고, '값 편집' 단추가 있으면 누른다. 여러 줄 에디터라 C3는 SQL 에디터처럼 '한글' + 줄바꿈이다. 적용하지 않은 글과 셀 변경은
 저장하지 않고 앱을 끝낸다.
 새 행 값 편집(#104)은 표 끝에 더한 새 행의 칸 입력란이다. 셀 값 편집과 같은 결과(dadbime)를 쓴다. 표의 셀을 눌러 표에 포커스를
 주고 Alt+Insert로 새 행을 더한다. 입력란은 첫 고칠 수 있는 열(id)에서 열리므로 Esc로 닫고 오른쪽 화살표로 name 칸을 고른 뒤 F2로
 다시 연다. C3는 셀 값 편집과 같은 판정이다.
 이름 찾기(#85)는 연결 패널 머리글 아래의 찾기 칸이다. 빈 목록에서도 있다. 그 칸의 Enter는 이름이 맞는 첫 행으로 포커스를
 옮길 뿐 글을 바꾸지 않으므로 C3는 값이 '한글'인지 본다. 끝나면 칸을 비워 목록을 되돌린다.
-폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "⋯" 메뉴에서 "새 폴더"로 연다. 그 창의 Enter는 저장이라 C3는 연결
+폴더 이름(#73)은 연결 폴더 대화상자의 이름 칸이다. 연결 패널의 "⋯" 메뉴에서 "새 폴더…"로 연다. 그 창의 Enter는 저장이라 C3는 연결
 파일에 name = "한글"이 하나 더 생겼는지 보고 다시 연다(저장한 새 폴더가 골라져 다음 폴더는 그 안에 생긴다). 끝나면 Esc로 닫는다.
 
 앱은 빈 임시 설정 폴더(DADB_CONFIG_DIR)로 띄워 사용자의 연결 목록을 읽거나 쓰지 않는다. 대화상자를 열면 "비밀번호를 키체인에
@@ -53,7 +53,7 @@ C3는 입력란이 닫히고 '한글' 셀이 하나 늘었는지 본 뒤 F2로 �
   C7 영문·한글을 한/영 키로 6번 오가며                   기대: "SELECT '한글 입력 테스트', 이름 FROM 사용자;"
   C8 gks → 한자 키 → 캡처 → 1                           기대: 한자 한 글자
   C9 (에디터만) gksrmf 조합 중에 Ctrl+Enter              기대: 에디터 '한글'(마지막 글자가 사라지지 않음), 실행 요청이 가서
-                                                          상태 줄이 '먼저 연결한다'(연결하지 않은 상태)
+                                                          상태 줄이 '먼저 연결하세요'(연결하지 않은 상태)
      -Connect를 주면(Task #25) 영문 'SELECT 1 AS ' 뒤에    기대: 에디터 'SELECT 1 AS 한글', 서버의 pg_stat_activity에서 앱이
      gksrmf 조합 중에 Ctrl+Enter                           실행한 SQL도 'SELECT 1 AS 한글'(컨테이너의 psql로 읽는다)
   C10 (에디터만, Task #25) 영문 sel → 캡처 → 한/영 키 →  기대: 'sel한글' + 줄바꿈. sel로 뜬 자동완성 메뉴가 조합을 확정하며
@@ -82,7 +82,7 @@ param(
   [string]$Exe = 'target/release/dadb-app.exe',
   [ValidateRange(20, 1000)] [int]$KeyDelayMs = 60,
   # 대상을 줄여 돌릴 때 쓴다. 비우면 모두.
-  [string[]]$Targets = @('SQL 에디터', '기록 검색', '거르기 값', '테이블 이름', '셀 값 편집', '셀 값', '새 행 값 편집', '이름 찾기', '폴더 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
+  [string[]]$Targets = @('SQL 에디터', '기록 검색', '필터 값', '테이블 이름', '셀 값 편집', '셀 값', '새 행 값 편집', '이름 찾기', '폴더 이름', '연결 이름', '호스트', '사용자', 'DB 이름', 'CA 파일', 'SSH 호스트', 'SSH 사용자', '키 파일', '파일'),
   # 측정 모드 연결 대상(사용자@호스트:포트/DB). 비우면 연결하지 않는다.
   [ValidatePattern('^$|^[^@]+@[^:/]+:\d+/.+$')] [string]$Connect = '',
   [string]$Password = '',
@@ -351,9 +351,9 @@ function Open-HistoryWindow {
   '실행 기록 창을 열었다' | Out-Host
 }
 
-# 결과 표의 거르기 줄을 연다(#67). 에디터에서 글자 열 하나짜리 결과를 실행하고 상태 줄의 "거르기" 단추를 누른다.
+# 결과 표의 필터 줄을 연다(#67). 에디터에서 글자 열 하나짜리 결과를 실행하고 상태 줄의 "필터" 단추를 누른다.
 function Open-FilterBar {
-  if (Find-Named '거르기 값') { return }
+  if (Find-Named '필터 값') { return }
   $editor = Find-Named 'SQL 에디터'
   if (-not $editor) { throw 'SQL 에디터를 찾지 못했다' }
   Clear-Target $editor
@@ -362,17 +362,17 @@ function Open-FilterBar {
   Send-Text "SELECT 'x' AS name "
   Send-Vk $VK.RETURN @($VK.CONTROL)
   $deadline = (Get-Date).AddSeconds(10)
-  while (-not (Find-Named '거르기')) {
-    if ((Get-Date) -gt $deadline) { throw "결과가 나오지 않아 '거르기' 단추가 없다" }
+  while (-not (Find-Named '필터')) {
+    if ((Get-Date) -gt $deadline) { throw "결과가 나오지 않아 '필터' 단추가 없다" }
     Start-Sleep -Milliseconds 200
   }
-  Invoke-Named '거르기'
+  Invoke-Named '필터'
   $deadline = (Get-Date).AddSeconds(5)
-  while (-not (Find-Named '거르기 값')) {
-    if ((Get-Date) -gt $deadline) { throw '거르기 줄이 열리지 않았다' }
+  while (-not (Find-Named '필터 값')) {
+    if ((Get-Date) -gt $deadline) { throw '필터 줄이 열리지 않았다' }
     Start-Sleep -Milliseconds 200
   }
-  '거르기 줄을 열었다' | Out-Host
+  '필터 줄을 열었다' | Out-Host
 }
 
 # 내보내기 창의 테이블 이름 칸을 연다(#83). 결과가 없으면 에디터에서 글자 열 하나짜리 결과를 실행하고, 상태 줄의 "내보내기"로
@@ -480,10 +480,10 @@ function Open-NewRowEditor {
   '새 행 입력란을 열었다' | Out-Host
 }
 
-# 연결 패널의 "⋯" 단추(이름은 "더 보기")의 메뉴에서 "새 폴더"를 눌러 폴더 대화상자를 연다(#73, #146). 이미 열려 있으면 그대로 둔다.
+# 연결 패널의 "⋯" 단추(이름은 "더 보기")의 메뉴에서 "새 폴더…"를 눌러 폴더 대화상자를 연다(#73, #146). 이미 열려 있으면 그대로 둔다.
 function Open-FolderDialog {
   if (Find-Named '폴더 이름') { return }
-  foreach ($name in '더 보기', '새 폴더') {
+  foreach ($name in '더 보기', '새 폴더…') {
     $deadline = (Get-Date).AddSeconds(5)
     do {
       $button = Find-Named $name
@@ -536,7 +536,7 @@ function Invoke-CellEnterCase([string]$target) {
   Open-CellEditorAgain $target
 }
 
-# 값 패널의 에디터를 고칠 수 있게 연다(#71). 칸 입력란을 닫고(Esc) 같은 셀에서 F7로 패널을 연 뒤, '고치기'가 있으면 누른다.
+# 값 패널의 에디터를 고칠 수 있게 연다(#71). 칸 입력란을 닫고(Esc) 같은 셀에서 F7로 패널을 연 뒤, '값 편집'이 있으면 누른다.
 function Open-PanelEditor {
   if (Find-Named '적용') { return }
   if (Find-Named '셀 값 편집') { Send-Vk 0x1B; Start-Sleep -Milliseconds 300 }
@@ -544,7 +544,7 @@ function Open-PanelEditor {
   $deadline = (Get-Date).AddSeconds(10)
   while (-not (Find-Named '적용')) {
     if ((Get-Date) -gt $deadline) { throw '값 패널 에디터를 고칠 수 있게 열지 못했다' }
-    $ask = Find-Named '고치기'
+    $ask = Find-Named '값 편집'
     if ($ask) { Invoke-Element $ask }
     Start-Sleep -Milliseconds 300
   }
@@ -712,7 +712,7 @@ try {
   foreach ($target in $ordered) {
     $isEditor = $target -eq 'SQL 에디터'
     $isHistory = $target -eq '기록 검색'
-    $isFilter = $target -eq '거르기 값'
+    $isFilter = $target -eq '필터 값'
     $isTable = $target -eq '테이블 이름'
     $isCell = $target -eq '셀 값 편집'
     $isNewRow = $target -eq '새 행 값 편집'
@@ -753,7 +753,7 @@ try {
       # 기록 창의 Enter는 고른 기록을 에디터에 넣고 창을 닫는다. 조합 확정은 C1·C2와 C4~C8이 본다.
     }
     elseif ($isFilter) {
-      # 거르기 값 칸의 Enter는 조건을 더하고 칸을 비운다. 마지막 글자까지 들어갔는지는 칩 글자로 본다.
+      # 필터 값 칸의 Enter는 조건을 더하고 칸을 비운다. 마지막 글자까지 들어갔는지는 칩 글자로 본다.
       Invoke-Case $target 'C3' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk $VK.RETURN } {
         param($v) (-not $v) -and [bool](Find-Named 'name = "한글"')
       }
@@ -802,7 +802,7 @@ try {
       }
       else {
         Invoke-Case $target 'C9' { Set-Hangul $true; Send-Text 'gksrmf'; Send-Vk 0x0D @($VK.CONTROL) } {
-          param($v) ($v -eq '한글') -and [bool](Find-Named '먼저 연결한다')
+          param($v) ($v -eq '한글') -and [bool](Find-Named '먼저 연결하세요')
         }
       }
       Invoke-Case $target 'C10' {

@@ -14,8 +14,8 @@ const FATAL_CLASS: u8 = 20;
 /// 문법 에러의 심각도.
 const SYNTAX_CLASS: u8 = 15;
 
-const UNEXPLAINED: &str = "서버가 까닭을 알리지 않고 문장을 실패로 끝냈습니다";
-const WENT_ON: &str = "에러 뒤의 문장도 실행됐습니다(XACT_ABORT가 꺼져 있습니다)";
+const UNEXPLAINED: &str = "서버가 이유를 알리지 않고 문장을 실패로 끝냈습니다";
+const WENT_ON: &str = "오류 뒤의 문장도 실행됐습니다(XACT_ABORT가 꺼져 있습니다)";
 
 /// 응답 하나에서 모은 서버 메시지들.
 #[derive(Debug, Default)]
@@ -48,7 +48,7 @@ impl Messages {
         match kind {
             Kind::Info => self.last_info = Some(message),
             Kind::Error if self.first.is_none() => self.first = Some(message),
-            Kind::Error => self.push(&format!("{} (에러 {})", message.text, message.number)),
+            Kind::Error => self.push(&format!("{} (오류 {})", message.text, message.number)),
         }
     }
 
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(&*err.sqlstate, "");
         assert_eq!(
             err.detail.as_deref(),
-            Some("준비\n문장이 끝났습니다\n트랜잭션을 롤백 (에러 3998)")
+            Some("준비\n문장이 끝났습니다\n트랜잭션을 롤백 (오류 3998)")
         );
     }
 
@@ -256,7 +256,7 @@ mod tests {
         messages.add(message(8134, 16, "0으로 나눔"), Kind::Error);
         messages.statement_ran();
         let detail = server(messages.take_error("x")).detail.unwrap();
-        assert!(detail.contains("에러 뒤의 문장도 실행됐습니다"), "{detail}");
+        assert!(detail.contains("오류 뒤의 문장도 실행됐습니다"), "{detail}");
     }
 
     /// 서버가 실패를 알림으로만 알리면 마지막 알림이 에러다. 알림도 없으면 우리 글로 알린다.
@@ -275,7 +275,7 @@ mod tests {
 
         messages.statement_failed();
         let err = server(messages.take_error("x"));
-        assert!(err.message.contains("까닭을 알리지 않고"), "{err:?}");
+        assert!(err.message.contains("이유를 알리지 않고"), "{err:?}");
         assert_eq!((err.native_code, err.position), (None, None));
     }
 

@@ -148,7 +148,9 @@ impl CancelHandle for SqlServerCancelHandle {
         };
         tokio::time::timeout(CANCEL_TIMEOUT, interrupted)
             .await
-            .map_err(|_| CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았다".into()))?
+            .map_err(|_| {
+                CancelError::Unreachable("취소 요청이 시간 안에 끝나지 않았습니다".into())
+            })?
             .map_err(|err: io::Error| CancelError::Unreachable(Box::new(err)))
     }
 }

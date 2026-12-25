@@ -70,7 +70,7 @@ fn run_without_connection_says_so(cx: &mut TestAppContext) {
 
     click(cx, handle, "run");
 
-    assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결한다"));
+    assert_eq!(status_line(cx, handle).as_deref(), Some("먼저 연결하세요"));
 }
 
 /// 메뉴로도 새 탭을 열고 파일을 연다. 최근 파일이 없으면 고를 수 없는 항목이 알린다.

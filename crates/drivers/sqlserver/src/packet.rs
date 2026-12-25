@@ -105,7 +105,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// 커서로 해석한 만큼 지나간다.
     pub(crate) fn consume(&mut self, len: usize) {
         self.at += len;
-        debug_assert!(self.at <= self.data.len(), "받은 것보다 많이 해석했다");
+        debug_assert!(self.at <= self.data.len(), "받은 것보다 많이 해석했습니다");
         if self.at == self.data.len() {
             self.data.clear();
             self.at = 0;
@@ -177,7 +177,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 if self.header[0] != RESPONSE || len < HEADER {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "SQL Server의 응답이 아니다",
+                        "SQL Server의 응답이 아닙니다",
                     ));
                 }
                 self.body_left = len - HEADER;

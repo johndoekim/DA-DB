@@ -233,11 +233,12 @@ fn window_close_asks_each_modified_file_in_turn(cx: &mut TestAppContext) {
     wait_shown(cx, handle, "unsaved-text");
     assert_eq!(
         shown(cx, handle, "unsaved-text").as_deref(),
-        Some("\"a.sql\"의 변경을 저장하지 않았다")
+        Some("\"a.sql\"의 변경을 저장하지 않았습니다")
     );
     click(cx, handle, "unsaved-save");
     settle(cx, |cx| {
-        shown(cx, handle, "unsaved-text").as_deref() == Some("\"b.sql\"의 변경을 저장하지 않았다")
+        shown(cx, handle, "unsaved-text").as_deref()
+            == Some("\"b.sql\"의 변경을 저장하지 않았습니다")
     });
     click(cx, handle, "unsaved-discard");
     settle(cx, window_closed);
@@ -314,7 +315,7 @@ fn run_closes_result_left_open_in_another_tab(cx: &mut TestAppContext) {
         QueryState::Closed { received: 1000 }
     );
     let notice = shown(cx, handle, "result-notice").unwrap_or_default();
-    assert!(notice.contains("다른 탭에서 실행해"), "{notice}");
+    assert!(notice.contains("다른 탭에서 실행하느라"), "{notice}");
     assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
 }
 

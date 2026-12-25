@@ -59,7 +59,7 @@ pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) ->
         DriverMatch::Usable(choice) => format!("{} · {}", choice.name, profile.target()),
         DriverMatch::Missing => format!("이 빌드에 없는 드라이버: {}", profile.driver),
         DriverMatch::Mismatch => {
-            format!("연결 설정이 드라이버와 맞지 않는다: {}", profile.driver)
+            format!("연결 설정이 드라이버와 맞지 않습니다: {}", profile.driver)
         }
     };
     let target = match profile.ssh() {
@@ -187,7 +187,7 @@ mod tests {
         );
         assert_eq!(
             text(&file_profile("net")),
-            "연결 설정이 드라이버와 맞지 않는다: net"
+            "연결 설정이 드라이버와 맞지 않습니다: net"
         );
     }
 }

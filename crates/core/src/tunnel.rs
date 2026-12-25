@@ -193,9 +193,9 @@ mod tests {
 
     #[test]
     fn lost_shows_its_reason_as_is() {
-        let lost = SshFailure::Lost("SSH 터널이 끊겼다: 응답이 없다".into());
+        let lost = SshFailure::Lost("SSH 터널이 끊겼습니다: 응답이 없습니다".into());
 
-        assert_eq!(lost.to_string(), "SSH 터널이 끊겼다: 응답이 없다");
+        assert_eq!(lost.to_string(), "SSH 터널이 끊겼습니다: 응답이 없습니다");
     }
 
     /// dyn으로 쓸 수 있는지와 작업 사이에 넘길 수 있는지를 컴파일러가 확인한다.

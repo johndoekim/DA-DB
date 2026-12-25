@@ -110,7 +110,7 @@ fn lost_connection_keeps_error_until_next_connect(cx: &mut TestAppContext) {
     });
     assert_eq!(
         status_line(cx, handle).as_deref(),
-        Some("오류: 연결이 끊겼습니다. 다시 연결한다")
+        Some("오류: 연결이 끊겼습니다. 다시 연결하세요")
     );
 
     connect_with(cx, handle, &view, &state, "pw");
@@ -153,7 +153,7 @@ fn kept_running_write_keeps_results(cx: &mut TestAppContext) {
 
 /// `로컬 PG`에서 세 문장 가운데 둘째(읽기 잠자기)를 실행하다 연결을 바꿨을 때의 알림.
 pub(super) const SCRIPT_CUT_TEXT: &str =
-    "이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했다(앞 1개는 실행됨)";
+    "이전 연결(로컬 PG)의 실행을 문장 2/3에서 취소했습니다(앞 1개는 실행됨)";
 
 /// 세 문장을 모두 실행하고 둘째 문장(읽기 잠자기)을 실행하는 중이 될 때까지 돌린다.
 pub(super) fn run_script_until_second(
@@ -258,7 +258,7 @@ fn save_dialog_open_during_switch_skips_export(cx: &mut TestAppContext) {
     assert!(!has_part(&path));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("결과가 바뀌어 CSV로 내보내지 않았다")
+        Some("결과가 바뀌어 CSV로 내보내지 않았습니다")
     );
 }
 
@@ -302,7 +302,7 @@ fn switch_while_export_finishes_keeps_file(cx: &mut TestAppContext) {
     assert!(!has_part(&path));
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("앞 결과를 CSV로 1,000행 내보냈다")
+        Some("앞 결과를 CSV로 1,000행 내보냈습니다")
     );
     assert_eq!(query_state(cx, &view), QueryState::Idle);
 }

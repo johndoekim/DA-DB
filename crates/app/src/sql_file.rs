@@ -173,8 +173,8 @@ impl fmt::Display for EncodeError {
         match self {
             Self::Unmappable { encoding, ch } => write!(
                 f,
-                "{}로 쓸 수 없는 글자('{ch}')가 있다. 다른 이름으로 저장해도 같은 인코딩이다. 그 글자를 \
-                 지우거나, 글을 새 탭에 붙여 넣어 UTF-8로 저장한다",
+                "{}로 쓸 수 없는 글자('{ch}')가 있습니다. 다른 이름으로 저장해도 인코딩은 \
+                 같습니다. 그 글자를 지우거나 내용을 새 탭에 붙여 넣어 UTF-8로 저장하세요",
                 encoding.shown().unwrap_or("UTF-8")
             ),
         }
@@ -184,12 +184,12 @@ impl fmt::Display for EncodeError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "파일을 읽지 못했다: {err}"),
-            Self::UnknownEncoding => f.write_str("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"),
-            Self::Directory => f.write_str("폴더는 열 수 없다"),
+            Self::Io(err) => write!(f, "파일을 읽지 못했습니다: {err}"),
+            Self::UnknownEncoding => f.write_str("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있습니다"),
+            Self::Directory => f.write_str("폴더는 열 수 없습니다"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
-                "파일이 너무 크다({}). {}까지 연다",
+                "파일이 너무 큽니다({}). {}까지 열 수 있습니다",
                 megabytes(*bytes),
                 megabytes(*limit)
             ),
@@ -612,7 +612,7 @@ mod tests {
         let err = read_sql_file(dir.path(), 100).unwrap_err();
 
         assert!(matches!(err, OpenError::Directory));
-        assert_eq!(err.to_string(), "폴더는 열 수 없다");
+        assert_eq!(err.to_string(), "폴더는 열 수 없습니다");
     }
 
     #[test]
@@ -670,7 +670,7 @@ mod tests {
         }
         .to_string();
 
-        assert_eq!(text, "파일이 너무 크다(12.3 MB). 5 MB까지 연다");
+        assert_eq!(text, "파일이 너무 큽니다(12.3 MB). 5 MB까지 열 수 있습니다");
     }
 
     /// 있던 파일의 대체 스트림과 명시한 접근 권한이 쓴 뒤에도 남는다(Windows `ReplaceFileW`).

@@ -30,9 +30,9 @@ const ROW_HEIGHT: f32 = 26.;
 /// 목록에 보이는 SQL 첫 줄의 최대 글자 수.
 const PREVIEW_CHARS: usize = 200;
 /// 비밀값 안내.
-pub const MASK_NOTE: &str = "비밀번호 낱말이 있는 문장의 값은 가려서 남긴다";
+pub const MASK_NOTE: &str = "비밀번호 단어가 있는 문장은 값을 가려서 남깁니다";
 /// 가린 값이 든 문장을 고르거나 넣었을 때의 안내. `'***'`는 그대로 실행되는 값이라 뜻이 달라진다(최종 검토).
-pub const MASKED_SQL_NOTE: &str = "가린 값('***')이 든 문장이다. 원래 값으로 고친 뒤 실행한다";
+pub const MASKED_SQL_NOTE: &str = "가린 값('***')이 든 문장입니다. 원래 값으로 바꾼 뒤 실행하세요";
 
 /// `sql`에 가린 값이 드는지(사용자가 직접 쓴 `'***'`도 같이 본다).
 #[must_use]
@@ -216,7 +216,7 @@ impl EventEmitter<HistoryEvent> for HistoryView {}
 
 impl HistoryView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("SQL 글 찾기"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("SQL 내용 찾기"));
         let connection = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(vec![SharedString::from(ALL_CONNECTIONS)]),
@@ -516,7 +516,7 @@ impl Render for HistoryView {
         let (muted, border, danger) = (theme.muted_foreground, theme.border, theme.danger);
         let status = match &self.loaded {
             Loaded::Loading => "불러오는 중…".to_owned(),
-            Loaded::Failed(message) => format!("기록을 읽지 못했다: {message}"),
+            Loaded::Failed(message) => format!("기록을 읽지 못했습니다: {message}"),
             Loaded::Ready { entries, enabled } => {
                 let off = if *enabled { "" } else { " · 기록 꺼짐" };
                 format!(
@@ -600,7 +600,7 @@ impl Render for HistoryView {
             })
             .when(truncated, |column| {
                 column.child(
-                    Label::new("길어서 앞부분만 남긴 기록이다")
+                    Label::new("길어서 앞부분만 남긴 기록입니다")
                         .id("history-truncated")
                         .text_xs()
                         .text_color(muted),

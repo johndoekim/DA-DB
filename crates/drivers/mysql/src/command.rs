@@ -131,13 +131,13 @@ pub(crate) async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(
             Reply::LocalInfile => {
                 refuse_local_infile(packets, capabilities).await?;
                 return Err(unexpected(
-                    "서버가 클라이언트 파일을 요청했다(보내지 않았다)",
+                    "서버가 클라이언트 파일을 요청했습니다(보내지 않았습니다)",
                 ));
             }
             Reply::Columns => {
                 let more = skip_result_set(packets, capabilities).await?;
                 if !more {
-                    return Err(unexpected("결과 없는 문장에 열이 있는 결과가 왔다"));
+                    return Err(unexpected("결과 없는 문장에 열이 있는 결과가 왔습니다"));
                 }
             }
         }
@@ -153,7 +153,7 @@ pub(crate) async fn refuse_local_infile<S: AsyncRead + AsyncWrite + Unpin>(
     let reply = packets.read().await.map_err(lost)?;
     match classify(reply, capabilities).map_err(unexpected)? {
         Reply::Ok { .. } | Reply::Err => Ok(()),
-        Reply::LocalInfile | Reply::Columns => Err(unexpected("파일 요청 뒤 응답이 맞지 않는다")),
+        Reply::LocalInfile | Reply::Columns => Err(unexpected("파일 요청 뒤 응답이 맞지 않습니다")),
     }
 }
 

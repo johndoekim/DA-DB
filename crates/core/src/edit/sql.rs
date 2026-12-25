@@ -17,28 +17,28 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EditSqlError {
     /// `UPDATE`에 바꿀 값이 없다.
-    #[error("바꿀 값이 없다")]
+    #[error("바꿀 값이 없습니다")]
     NothingToChange,
     /// 테이블 열에서 오지 않은 결과 열이거나 결과에 없는 열 번호다.
-    #[error("결과의 {}번째 열은 테이블 열에서 오지 않아 고칠 수 없다", col + 1)]
+    #[error("결과의 {}번째 열은 테이블 열이 아니어서 편집할 수 없습니다", col + 1)]
     ReadOnlyColumn {
         /// 결과 열 번호(0부터).
         col: usize,
     },
     /// 한 테이블 열에 값을 두 번 줬다(같은 열이 결과에 두 번 나온다).
-    #[error("열 {column}에 값을 두 번 줬다")]
+    #[error("열 {column}에 값을 두 번 줬습니다")]
     SameColumnTwice {
         /// 테이블 열 이름.
         column: Box<str>,
     },
     /// 키 열의 값이 NULL이라 행을 가리킬 수 없다(SQLite 엔진은 기본 키 열에 NULL을 받는다).
-    #[error("키 열 {column}의 값이 NULL이라 행을 가리킬 수 없다")]
+    #[error("키 열 {column}의 값이 NULL이라 행을 특정할 수 없습니다")]
     NullKey {
         /// 테이블 열 이름.
         column: Box<str>,
     },
     /// 결과 행의 값 개수가 결과 열 수와 다르다.
-    #[error("결과 행의 값은 {expected}개여야 하는데 {actual}개다")]
+    #[error("결과 행의 값은 {expected}개여야 하는데 {actual}개입니다")]
     RowWidth {
         /// 결과 열 수.
         expected: usize,

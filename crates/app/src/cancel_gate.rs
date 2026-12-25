@@ -683,7 +683,8 @@ mod tests {
             "{reports:?}"
         );
         assert!(
-            matches!(&reports[1], (run, CancelReport::Failed(reason)) if *run == r3 && reason == "서버에 닿지 않는다"),
+            matches!(&reports[1], (run, CancelReport::Failed(reason)) if *run == r3 && reason == "서버에 \
+                닿지 않는다"),
             "{reports:?}"
         );
     }

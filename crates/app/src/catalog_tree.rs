@@ -1231,7 +1231,7 @@ mod tests {
         assert_eq!(
             shape(&tree, Parent::Node(totals)),
             ["n"],
-            "뷰는 폴더가 없다"
+            "뷰는 폴더가 없습니다"
         );
     }
 
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(
             shape(&tree, Parent::Node(orders)),
             ["id"],
-            "뷰는 폴더가 없다"
+            "뷰는 폴더가 없습니다"
         );
     }
 

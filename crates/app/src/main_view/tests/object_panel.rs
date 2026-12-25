@@ -367,7 +367,7 @@ fn unnamed_constraint_is_part_of_table(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "object-gap").as_deref(),
-        Some("테이블 정의의 일부다. 테이블의 DDL을 본다")
+        Some("테이블 정의의 일부입니다. 테이블의 DDL에서 확인하세요")
     );
     assert_eq!(
         shown(cx, handle, "object-title").as_deref(),
@@ -657,7 +657,7 @@ fn function_opens_with_its_arguments(cx: &mut TestAppContext) {
     );
     assert_eq!(
         shown(cx, handle, "object-missing").as_deref(),
-        Some("이 객체가 없다(지워졌거나 이름이 바뀌었다)")
+        Some("이 객체가 없습니다(삭제됐거나 이름이 바뀌었습니다)")
     );
 }
 
@@ -674,7 +674,7 @@ fn lost_connection_fails_request_and_tree(cx: &mut TestAppContext) {
     assert!(error.contains("연결이 끊겼습니다"), "{error}");
     settle(cx, |cx| exists(cx, handle, "tree-status"));
     let status = shown(cx, handle, "tree-status").unwrap();
-    assert!(status.starts_with("트리 연결이 끊겼다: "), "{status}");
+    assert!(status.starts_with("트리 연결이 끊겼습니다: "), "{status}");
     let panel = panel(cx, &view).unwrap();
     assert!(!cx.update(|cx| panel.read(cx).refreshable()));
 

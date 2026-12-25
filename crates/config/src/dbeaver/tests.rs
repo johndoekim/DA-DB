@@ -132,7 +132,7 @@ fn same_id_in_later_storage_is_skipped() {
     assert!(
         workspace.notices.iter().any(|notice| {
             notice.contains("data-sources - copy.json")
-                && notice.ends_with("id가 같은 연결 1개는 건너뛰었다")
+                && notice.ends_with("id가 같은 연결 1개는 건너뛰었습니다")
         }),
         "{:?}",
         workspace.notices
@@ -163,7 +163,7 @@ fn missing_or_broken_credentials_are_notices() {
     let workspace = read_dbeaver(temp.path()).unwrap();
     assert_eq!(
         workspace.notices,
-        ["credentials-config.json이 없어 저장된 비밀번호를 옮기지 않는다"]
+        ["credentials-config.json이 없어 저장된 비밀번호를 옮기지 않습니다"]
     );
     assert!(workspace.connections[0].secrets.password.is_none());
 

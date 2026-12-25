@@ -85,7 +85,7 @@ impl<W: Write> XlsxBody<W> {
     ) -> io::Result<()> {
         if cols.len() > XLSX_MAX_COLUMNS {
             return Err(io::Error::other(format!(
-                "XLSX는 {XLSX_MAX_COLUMNS}열까지 쓴다(결과는 {}열)",
+                "XLSX에는 {XLSX_MAX_COLUMNS}열까지 쓸 수 있습니다(결과는 {}열)",
                 cols.len()
             )));
         }
@@ -127,7 +127,7 @@ impl<W: Write> XlsxBody<W> {
         if self.zip.entry_size() + self.line.len() as u64 > SHEET_BYTES {
             if self.row <= 1 {
                 return Err(io::Error::other(
-                    "행 하나가 XLSX 시트 크기 한도(4 GiB)를 넘는다",
+                    "행 하나가 XLSX 시트 크기 한도(4 GiB)를 넘습니다",
                 ));
             }
             // 행 번호가 바뀌므로 다음 시트에서 다시 만든다.

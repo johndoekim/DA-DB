@@ -231,7 +231,9 @@ async fn open_stream(
     match opened.await {
         Ok(Ok(stream)) => Ok(Box::new(stream)),
         Ok(Err(err)) => Err(open_failure(err, &core.link, host, port).await),
-        Err(_) => Err(SshFailure::Other("채널을 여는 작업이 중단되었다".into())),
+        Err(_) => Err(SshFailure::Other(
+            "채널을 여는 작업이 중단되었습니다".into(),
+        )),
     }
 }
 
@@ -251,7 +253,7 @@ async fn control_session(core: &TunnelCore) -> Result<Arc<Session>, SshFailure> 
     session
         .ok()
         .and_then(|session| session.clone())
-        .ok_or_else(|| SshFailure::Other("두 번째 SSH 로그인이 실패했다".into()))
+        .ok_or_else(|| SshFailure::Other("두 번째 SSH 로그인에 실패했습니다".into()))
 }
 
 async fn open_failure(err: russh::Error, link: &Link, host: &str, port: u16) -> SshFailure {

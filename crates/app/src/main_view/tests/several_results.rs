@@ -313,7 +313,7 @@ fn received_result_exports_as_complete_while_waiting(cx: &mut TestAppContext) {
 
     export_to(cx, handle, &path);
 
-    assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈다");
+    assert_eq!(wait_notice(cx, handle), "CSV로 3행을 내보냈습니다");
     assert_eq!(csv_ids(&path), ids(1..=3));
     state.release.notify_one();
     settle(cx, |cx| {
@@ -338,7 +338,7 @@ fn results_over_tab_limit_are_counted(cx: &mut TestAppContext) {
     let status = status_line_raw(cx, handle).unwrap();
     assert!(
         status.ends_with(&format!(
-            " · 결과 {}개는 탭 상한(20개)을 넘어 버렸다",
+            " · 결과 {}개는 탭 상한(20개)을 넘어 표시하지 않았습니다",
             23 - labels.len()
         )),
         "{status}"

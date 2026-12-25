@@ -713,7 +713,7 @@ impl ResultTableDelegate {
     /// 행이 없을 때 표 자리에 보일 글(#146). 상태 줄이 이미 까닭을 말하는 상태(실행 중, 오류, 취소)에는 없다.
     fn empty_text(&self) -> Option<String> {
         if !self.filters.is_empty() && self.rows.row_count() > 0 {
-            return Some("거르기 조건에 맞는 행이 없습니다".to_owned());
+            return Some("필터 조건에 맞는 행이 없습니다".to_owned());
         }
         match self.state {
             QueryState::Idle => Some(format!(
@@ -1675,7 +1675,7 @@ fn server_sorted_text(column: &str, direction: SortDirection) -> String {
         SortDirection::Ascending => "오름차순",
         SortDirection::Descending => "내림차순",
     };
-    format!("서버에서 정렬했다({column} {order})")
+    format!("서버에서 정렬했습니다({column} {order})")
 }
 
 /// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
@@ -1927,7 +1927,7 @@ impl ResultPanel {
         let (same, except) = if cell_null == Some(true) {
             ("NULL만", "NULL 빼고")
         } else {
-            ("이 값으로 거르기", "이 값 빼고")
+            ("이 값으로 필터", "이 값 빼고")
         };
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let menu = menu
@@ -1943,7 +1943,7 @@ impl ResultPanel {
                         .menu(except, Box::new(ExcludeValue))
                 })
                 .when(filtered, |menu| {
-                    menu.menu("거르기 풀기", Box::new(ClearFilters))
+                    menu.menu("필터 해제", Box::new(ClearFilters))
                 });
             edit.add_to(menu)
         });
@@ -3290,15 +3290,15 @@ impl ResultPanel {
         if matches!(self.shown, ShownTab::Pinned(_)) {
             return Some(
                 Button::new("unpin-tab")
-                    .label("고정 풀기")
-                    .tooltip("이 고정 탭을 닫는다")
+                    .label("고정 해제")
+                    .tooltip("이 고정 탭을 닫습니다")
                     .on_click(cx.listener(|this, _, _, cx| this.unpin_shown(cx))),
             );
         }
         self.can_pin(cx).then(|| {
             Button::new("pin-tab")
                 .label("고정")
-                .tooltip("이 결과를 다시 실행해도 남는 탭으로 남긴다")
+                .tooltip("다시 실행해도 이 결과를 탭으로 남깁니다")
                 .on_click(cx.listener(|this, _, window, cx| this.pin_shown(window, cx)))
         })
     }
@@ -3469,7 +3469,7 @@ impl ResultPanel {
         self.can_server_sort(cx).then(|| {
             Button::new("server-sort")
                 .label("서버에서 정렬")
-                .tooltip("문장을 감싸 DB가 모든 행을 이 정렬로 다시 보낸다")
+                .tooltip("문장을 감싸 DB가 모든 행을 이 정렬로 다시 보냅니다")
                 .on_click(cx.listener(|this, _, _, cx| this.server_sort(cx)))
         })
     }
@@ -3852,7 +3852,7 @@ impl ResultPanel {
                                 .label("×")
                                 .ghost()
                                 .xsmall()
-                                .tooltip("이 조건을 뺀다")
+                                .tooltip("이 조건을 뺍니다")
                                 .on_click(
                                     cx.listener(move |panel, _, _, cx| panel.remove_filter(ix, cx)),
                                 ),
@@ -3863,7 +3863,7 @@ impl ResultPanel {
                         .label("닫기")
                         .ghost()
                         .xsmall()
-                        .tooltip("거르기를 모두 풀고 줄을 닫는다")
+                        .tooltip("필터를 모두 해제하고 줄을 닫습니다")
                         .on_click(
                             cx.listener(|panel, _, window, cx| panel.close_filter(window, cx)),
                         ),
@@ -4034,7 +4034,7 @@ fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
 fn add_row_button(cx: &mut Context<ResultPanel>) -> Button {
     Button::new("edit-add-row")
         .label(ADD_ROW_LABEL)
-        .tooltip("표 끝에 새 행을 더한다(Alt+Insert)")
+        .tooltip("표 끝에 새 행을 추가합니다(Alt+Insert)")
         .on_click(cx.listener(|this, _, window, cx| {
             this.add_row_requested(window, cx);
         }))
@@ -4160,8 +4160,8 @@ impl ResultPanel {
             .when(can_filter, |tools| {
                 tools.child(
                     Button::new("filter-open")
-                        .label("거르기")
-                        .tooltip("받은 행을 조건으로 거른다(Ctrl+F)")
+                        .label("필터")
+                        .tooltip("받은 행에 필터를 적용합니다(Ctrl+F)")
                         .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
                 )
             })
@@ -4430,7 +4430,7 @@ mod tests {
         assert_eq!(delegate.visible_rows(), 0);
         assert_eq!(
             delegate.empty_text().as_deref(),
-            Some("거르기 조건에 맞는 행이 없습니다")
+            Some("필터 조건에 맞는 행이 없습니다")
         );
 
         let mut none = ResultTableDelegate::new();
@@ -4480,7 +4480,7 @@ mod tests {
         assert_eq!(shown_ids(&delegate), ["2"]);
         assert_eq!(
             delegate.filter_status().as_deref(),
-            Some("10행 중 1행이 맞는다")
+            Some("10행 중 1행이 맞습니다")
         );
     }
 

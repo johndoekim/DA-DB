@@ -115,12 +115,13 @@ impl fmt::Display for PathError {
         match self.problem {
             PathProblem::Relative => write!(
                 f,
-                "{label} 경로가 상대 경로라 연결하지 않았다: {path}. 연결을 편집해 절대 경로로 고친다"
+                "{label} 경로가 상대 경로라 연결하지 않았습니다: {path}. 연결을 편집해 절대 \
+                 경로로 바꾸세요"
             ),
             PathProblem::NoHome => {
                 write!(
                     f,
-                    "사용자 폴더를 찾지 못해 {label} 경로의 ~를 풀 수 없다: {path}"
+                    "사용자 폴더를 찾지 못해 {label} 경로의 ~를 풀 수 없습니다: {path}"
                 )
             }
         }
@@ -216,7 +217,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "CA 파일 경로가 상대 경로라 연결하지 않았다: ca.pem. 연결을 편집해 절대 경로로 고친다"
+            "CA 파일 경로가 상대 경로라 연결하지 않았습니다: ca.pem. 연결을 편집해 절대 경로로 \
+             바꾸세요"
         );
         let error = PathError {
             field: PathField::KeyFile,
@@ -225,7 +227,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "사용자 폴더를 찾지 못해 SSH 키 파일 경로의 ~를 풀 수 없다: ~/.ssh/id"
+            "사용자 폴더를 찾지 못해 SSH 키 파일 경로의 ~를 풀 수 없습니다: ~/.ssh/id"
         );
     }
 }

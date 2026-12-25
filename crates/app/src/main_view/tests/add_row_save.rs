@@ -142,7 +142,7 @@ fn saved_new_row_is_read_back(cx: &mut TestAppContext) {
     open_save(cx, handle);
     assert_eq!(
         shown(cx, handle, "save-heading").as_deref(),
-        Some("로컬 PG에 변경 1건을 저장한다")
+        Some("로컬 PG에 변경 1건을 저장합니다")
     );
     assert_eq!(shown_sql(cx, handle), Some(format!("{insert};")));
     confirm_save(cx, handle, &view);
@@ -151,7 +151,7 @@ fn saved_new_row_is_read_back(cx: &mut TestAppContext) {
         executed(&state)[before..],
         ["BEGIN", insert.as_str(), "COMMIT"]
     );
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
     assert_eq!(edit_count(cx, &view), 0);
     assert_eq!(new_rows(cx, &view), 0);
     // 다시 읽은 행이 받은 행 끝에 붙는다. 주지 않은 칸은 서버가 정한 값이다. 상태 줄의 행 수도 는다.
@@ -191,7 +191,7 @@ fn saved_new_row_blanks_expression_column(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "변경 1건을 저장했다. 새 행의 식 열은 NULL로 두었다(다시 실행하면 보인다)"
+        "변경 1건을 저장했습니다. 새 행의 식 열은 NULL로 두었습니다(다시 실행하면 보입니다)"
     );
     assert_eq!(row_count(cx, &view), 6);
     assert_eq!(live_cell(cx, &view, 5, NAME_EN).as_deref(), Some("server"));
@@ -229,7 +229,7 @@ fn update_delete_then_insert_same_key(cx: &mut TestAppContext) {
         ]
     );
     assert!(sent[3].starts_with("INSERT INTO public.fake_items (id) VALUES (3) RETURNING "));
-    assert_eq!(wait_notice(cx, handle), "변경 3건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 3건을 저장했습니다");
     assert_eq!(row_count(cx, &view), 5);
     assert_eq!(live_cell(cx, &view, 4, ID).as_deref(), Some("3"));
     assert_eq!(live_cell(cx, &view, 4, NAME_EN).as_deref(), Some("again"));
@@ -251,7 +251,7 @@ fn saved_new_row_stays_in_filtered_view(cx: &mut TestAppContext) {
     confirm_save(cx, handle, &view);
 
     // 거르기 조건에 맞지 않아도 저장한 새 행은 보이는 행 끝에 남는다.
-    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했다");
+    assert_eq!(wait_notice(cx, handle), "변경 1건을 저장했습니다");
     assert_eq!(live_cell(cx, &view, 0, NAME_EN).as_deref(), Some("user1"));
     assert_eq!(live_cell(cx, &view, 1, ID).as_deref(), Some("77"));
     assert_eq!(new_rows(cx, &view), 0);
@@ -287,7 +287,8 @@ fn mysql_rereads_given_key_and_leaves_out_unread_row(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "변경 2건을 저장했다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다)"
+        "변경 2건을 저장했습니다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았습니다(다시 실행하면 \
+         보입니다)"
     );
     assert_eq!(row_count(cx, &view), 6);
     assert_eq!(live_cell(cx, &view, 5, ID).as_deref(), Some("77"));
@@ -310,7 +311,8 @@ fn reread_finding_no_row_is_not_failure(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "변경 1건을 저장했다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았다(다시 실행하면 보인다)"
+        "변경 1건을 저장했습니다. 새 행 1개는 다시 읽지 못해 표에 넣지 않았습니다(다시 실행하면 \
+         보입니다)"
     );
     assert_eq!(row_count(cx, &view), 5);
     assert_eq!(edit_count(cx, &view), 0);

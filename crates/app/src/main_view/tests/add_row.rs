@@ -212,7 +212,7 @@ fn null_and_revert_on_new_row(cx: &mut TestAppContext) {
 /// 새 행의 글자 열 칸은 메뉴로 빈 글을 준다. 빈 입력란은 기본값 그대로다(#124).
 #[gpui_kit::test]
 fn empty_text_on_new_row(cx: &mut TestAppContext) {
-    const EMPTY: &str = "빈 글로 바꾸기";
+    const EMPTY: &str = "빈 문자열로 바꾸기";
     let (handle, view, _, _fx) = items(cx);
     add_row(cx, handle, &view);
     press(cx, handle, "escape");

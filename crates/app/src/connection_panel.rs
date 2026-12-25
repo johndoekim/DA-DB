@@ -54,7 +54,7 @@ use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
 /// 연결된 항목의 읽기 전용이나 운영 표시를 바꿨는데 아직 다시 연결하지 않았다는 안내.
-const RECONNECT_HINT: &str = "다시 연결하면 반영된다";
+const RECONNECT_HINT: &str = "다시 연결하면 반영됩니다";
 /// 패널의 처음 너비. 열 타입이 보이게 #18의 240px보다 넓다. 경계를 끌어 바꾸고, 바꾼 너비는 화면 배치 파일에 남는다.
 pub const PANEL_DEFAULT_WIDTH: Pixels = px(300.);
 /// 패널을 끌어 줄일 수 있는 가장 작은 너비.
@@ -102,17 +102,17 @@ const MENU_EDIT: &str = "편집";
 const MENU_DUPLICATE: &str = "복제";
 const MENU_DELETE: &str = "삭제";
 const MENU_DISCONNECT: &str = "끊기";
-const MENU_NEW_FOLDER: &str = "새 폴더";
-const MENU_RENAME_FOLDER: &str = "이름 바꾸기";
+const MENU_NEW_FOLDER: &str = "새 폴더…";
+const MENU_RENAME_FOLDER: &str = "이름 바꾸기…";
 const MENU_MOVE: &str = "폴더로 옮기기";
 /// 머리글 `⋯` 메뉴의 DBeaver 가져오기(#74).
 pub const MENU_IMPORT: &str = "DBeaver에서 가져오기…";
 /// 옮길 곳에 같은 이름의 폴더가 있어 고를 수 없는 항목에 붙이는 글.
-const MOVE_NAME_TAKEN: &str = "같은 이름이 있다";
+const MOVE_NAME_TAKEN: &str = "같은 이름이 있습니다";
 /// 이름 찾기 칸의 자리표시 글과 접근성 이름(#85).
 const SEARCH_LABEL: &str = "이름 찾기";
 /// 찾기 결과가 없을 때 목록 자리에 보이는 글(#85).
-pub const NO_MATCH_TEXT: &str = "이름이 맞는 항목이 없다. 펼친 적 없는 노드는 찾지 않는다";
+pub const NO_MATCH_TEXT: &str = "이름이 맞는 항목이 없습니다. 펼친 적 없는 노드는 찾지 않습니다";
 /// 찾기 칸을 감싼 키 문맥.
 const SEARCH_CONTEXT: &str = "ConnectionSearch";
 /// 찾기 칸 안에서만 쓰는 키의 문맥. 입력란의 같은 키보다 먼저 맞는다.
@@ -193,18 +193,21 @@ pub fn connect_error_text(err: &ConnectError) -> String {
         ConnectError::Rejected(server) => server.to_string(),
         ConnectError::Tls(failure) => tls_failure_text(failure),
         ConnectError::Auth(AuthFailure::UnsupportedMethod { supported }) => format!(
-            "서버가 요구한 인증 방식을 지원하지 않는다. 지원하는 방식: {}. 서버의 인증 설정을 바꾼다",
+            "서버가 요구한 인증 방식을 지원하지 않습니다. 지원하는 방식: {}. 서버의 인증 설정을 \
+             바꾸세요",
             supported.join(", ")
         ),
-        ConnectError::Auth(AuthFailure::Other(source)) => format!("인증 중에 실패했다: {source}"),
+        ConnectError::Auth(AuthFailure::Other(source)) => {
+            format!("인증 중에 오류가 났습니다: {source}")
+        }
         ConnectError::Ssh(failure) => ssh_failure_text(failure),
         ConnectError::ReadOnlyNotApplied => concat!(
-            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 ",
-            "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
+            "읽기 전용으로 설정하지 못했습니다. 연결 풀러나 프록시를 거친다면 ",
+            "세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정하세요"
         )
         .to_owned(),
         ConnectError::UnsupportedTarget => {
-            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다".to_owned()
+            "연결 설정이 드라이버와 맞지 않습니다. 연결을 새로 만드세요".to_owned()
         }
     }
 }
@@ -213,12 +216,13 @@ pub fn connect_error_text(err: &ConnectError) -> String {
 fn tls_failure_text(failure: &TlsFailure) -> String {
     match failure {
         TlsFailure::ServerRefused => {
-            "서버가 TLS를 지원하지 않는다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 바꾼다"
+            "서버가 TLS를 지원하지 않습니다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 \
+             바꾸세요"
                 .to_owned()
         }
         TlsFailure::UnknownIssuer => concat!(
-            "서버 인증서를 발급한 기관을 믿을 수 없다. 그 서버의 CA 파일을 지정하거나, ",
-            "암호화만 하려면 TLS 모드를 \"필수\"로 바꾼다"
+            "서버 인증서를 발급한 기관을 신뢰할 수 없습니다. 서버의 CA 파일을 지정하거나, ",
+            "암호화만 하려면 TLS 모드를 \"필수\"로 바꾸세요"
         )
         .to_owned(),
         TlsFailure::NameMismatch { host, presented } => {
@@ -228,34 +232,35 @@ fn tls_failure_text(failure: &TlsFailure) -> String {
                 format!(" 인증서에 적힌 이름: {}.", presented.join(", "))
             };
             format!(
-                "서버 인증서가 이 호스트({host}) 것이 아니다.{names} {}",
-                "IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+                "서버 인증서가 이 호스트({host})의 것이 아닙니다.{names} {}",
+                "IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓰세요"
             )
         }
         TlsFailure::Expired { not_after } => match not_after {
-            Some(date) => format!("서버 인증서의 유효 기간이 끝났다({date})"),
-            None => "서버 인증서의 유효 기간이 끝났다".to_owned(),
+            Some(date) => format!("서버 인증서의 유효 기간이 끝났습니다({date})"),
+            None => "서버 인증서의 유효 기간이 끝났습니다".to_owned(),
         },
         TlsFailure::NotYetValid { not_before } => match not_before {
-            Some(date) => format!("서버 인증서의 유효 기간이 아직 시작되지 않았다({date}부터)"),
-            None => "서버 인증서의 유효 기간이 아직 시작되지 않았다".to_owned(),
+            Some(date) => format!("서버 인증서의 유효 기간이 아직 시작되지 않았습니다({date}부터)"),
+            None => "서버 인증서의 유효 기간이 아직 시작되지 않았습니다".to_owned(),
         },
-        TlsFailure::Revoked => "서버 인증서가 폐기되었다".to_owned(),
+        TlsFailure::Revoked => "서버 인증서가 폐기되었습니다".to_owned(),
         TlsFailure::CaFile { path, reason } => {
-            format!("CA 파일을 읽지 못했다: {}: {reason}", path.display())
+            format!("CA 파일을 읽지 못했습니다: {}: {reason}", path.display())
         }
         // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다. "가능하면"은 이미
         // 평문을 받아들인 모드다.
         TlsFailure::Other { source, mode } => match mode {
             TlsMode::Prefer => format!(
-                "TLS 연결에 실패했다: {source}. {}",
-                "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
+                "TLS 연결에 실패했습니다: {source}. {}",
+                "서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 \
+                 바꾸세요"
             ),
             TlsMode::Disable
             | TlsMode::Require
             | TlsMode::VerifyCa { .. }
             | TlsMode::VerifyFull { .. } => {
-                format!("TLS 연결에 실패했다: {source}. 서버의 TLS 설정을 확인한다")
+                format!("TLS 연결에 실패했습니다: {source}. 서버의 TLS 설정을 확인하세요")
             }
         },
     }
@@ -2472,7 +2477,7 @@ fn list_message(store: &Entity<ConnectionStore>, cx: &App) -> Option<AnyElement>
     }
     // 폴더만 있으면(#73) 빈 목록이 아니다. 폴더 행 위에 "없다"를 띄우지 않는다.
     store.is_blank().then(|| {
-        Label::new("저장된 연결이 없다")
+        Label::new("저장된 연결이 없습니다")
             .id("conn-empty")
             .text_color(theme.muted_foreground)
             .into_any_element()
@@ -2755,7 +2760,7 @@ fn node_texts(name: &str, kind: &NodeKind) -> (String, Option<String>) {
 
 /// 실패 행의 문구.
 fn failed_text(reason: &str) -> String {
-    format!("불러오지 못했다: {reason} · 누르면 다시 불러온다")
+    format!("불러오지 못했습니다: {reason} · 누르면 다시 불러옵니다")
 }
 
 /// 트리 상태 행의 문구. 트리 연결이 열려 있으면 빈 문자열이다(그 행이 없다).
@@ -2763,10 +2768,10 @@ fn tree_status_text(status: CatalogStatus<'_>) -> String {
     match status {
         CatalogStatus::Connecting | CatalogStatus::Open => String::new(),
         CatalogStatus::Unavailable(reason) => {
-            format!("트리 연결을 열지 못했다: {reason} · 다시 연결하면 다시 시도한다")
+            format!("트리 연결을 열지 못했습니다: {reason} · 다시 연결하면 재시도합니다")
         }
         CatalogStatus::Lost(reason) => {
-            format!("트리 연결이 끊겼다: {reason} · 다시 연결하면 다시 연다")
+            format!("트리 연결이 끊겼습니다: {reason} · 다시 연결하면 새로 엽니다")
         }
     }
 }
@@ -3207,61 +3212,70 @@ mod tests {
 
         assert_eq!(
             text(TlsFailure::ServerRefused),
-            "서버가 TLS를 지원하지 않는다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 바꾼다"
+            "서버가 TLS를 지원하지 않습니다. 서버에서 TLS를 켜거나 TLS 모드를 \"가능하면\"으로 \
+             바꾸세요"
         );
         assert_eq!(
             text(TlsFailure::UnknownIssuer),
-            "서버 인증서를 발급한 기관을 믿을 수 없다. 그 서버의 CA 파일을 지정하거나, 암호화만 하려면 TLS 모드를 \"필수\"로 바꾼다"
+            "서버 인증서를 발급한 기관을 신뢰할 수 없습니다. 서버의 CA 파일을 지정하거나, \
+             암호화만 하려면 TLS 모드를 \"필수\"로 바꾸세요"
         );
         assert_eq!(
             text(TlsFailure::NameMismatch {
                 host: "10.0.0.5".into(),
                 presented: vec!["db.example.test".into(), "db2.example.test".into()],
             }),
-            "서버 인증서가 이 호스트(10.0.0.5) 것이 아니다. 인증서에 적힌 이름: db.example.test, db2.example.test. IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+            "서버 인증서가 이 호스트(10.0.0.5)의 것이 아닙니다. 인증서에 적힌 이름: \
+             db.example.test, db2.example.test. IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 \
+             쓰세요"
         );
         assert_eq!(
             text(TlsFailure::NameMismatch {
                 host: "10.0.0.5".into(),
                 presented: Vec::new(),
             }),
-            "서버 인증서가 이 호스트(10.0.0.5) 것이 아니다. IP나 터널로 연결한다면 \"인증서 검증(CA만)\"을 쓴다"
+            "서버 인증서가 이 호스트(10.0.0.5)의 것이 아닙니다. IP나 터널로 연결한다면 \"인증서 \
+             검증(CA만)\"을 쓰세요"
         );
         assert_eq!(
             text(TlsFailure::Expired {
                 not_after: Some(date)
             }),
-            "서버 인증서의 유효 기간이 끝났다(2025-03-01)"
+            "서버 인증서의 유효 기간이 끝났습니다(2025-03-01)"
         );
         assert_eq!(
             text(TlsFailure::Expired { not_after: None }),
-            "서버 인증서의 유효 기간이 끝났다"
+            "서버 인증서의 유효 기간이 끝났습니다"
         );
         assert_eq!(
             text(TlsFailure::NotYetValid {
                 not_before: Some(date)
             }),
-            "서버 인증서의 유효 기간이 아직 시작되지 않았다(2025-03-01부터)"
+            "서버 인증서의 유효 기간이 아직 시작되지 않았습니다(2025-03-01부터)"
         );
         assert_eq!(
             text(TlsFailure::NotYetValid { not_before: None }),
-            "서버 인증서의 유효 기간이 아직 시작되지 않았다"
+            "서버 인증서의 유효 기간이 아직 시작되지 않았습니다"
         );
-        assert_eq!(text(TlsFailure::Revoked), "서버 인증서가 폐기되었다");
+        assert_eq!(text(TlsFailure::Revoked), "서버 인증서가 폐기되었습니다");
         let path = PathBuf::from(r"C:\인증서\ca.pem");
         assert_eq!(
             text(TlsFailure::CaFile {
                 path: path.clone(),
-                reason: "파일이 없다".into(),
+                reason: "파일이 없습니다".into(),
             }),
-            format!("CA 파일을 읽지 못했다: {}: 파일이 없다", path.display())
+            format!(
+                "CA 파일을 읽지 못했습니다: {}: 파일이 없습니다",
+                path.display()
+            )
         );
         assert_eq!(
             text(TlsFailure::Other {
                 source: "handshake failure".into(),
                 mode: TlsMode::Prefer,
             }),
-            "TLS 연결에 실패했다: handshake failure. 서버의 TLS 설정을 확인하거나, 암호화 없이 연결하려면 TLS 모드를 \"끔\"으로 바꾼다"
+            "TLS 연결에 실패했습니다: handshake failure. 서버의 TLS 설정을 확인하거나, 암호화 \
+             없이 연결하려면 TLS 모드를 \"끔\"으로 바꾸세요"
         );
         // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다.
         for mode in [
@@ -3276,7 +3290,7 @@ mod tests {
                     source: "handshake failure".into(),
                     mode: mode.clone(),
                 }),
-                "TLS 연결에 실패했다: handshake failure. 서버의 TLS 설정을 확인한다",
+                "TLS 연결에 실패했습니다: handshake failure. 서버의 TLS 설정을 확인하세요",
                 "{mode:?}"
             );
         }
@@ -3306,21 +3320,23 @@ mod tests {
             connect_error_text(&ConnectError::Auth(AuthFailure::UnsupportedMethod {
                 supported: &["password", "md5", "scram-sha-256"],
             })),
-            "서버가 요구한 인증 방식을 지원하지 않는다. 지원하는 방식: password, md5, scram-sha-256. 서버의 인증 설정을 바꾼다"
+            "서버가 요구한 인증 방식을 지원하지 않습니다. 지원하는 방식: password, md5, \
+             scram-sha-256. 서버의 인증 설정을 바꾸세요"
         );
         assert_eq!(
             connect_error_text(&ConnectError::Auth(AuthFailure::Other(
                 "invalid nonce".into()
             ))),
-            "인증 중에 실패했다: invalid nonce"
+            "인증 중에 오류가 났습니다: invalid nonce"
         );
         assert_eq!(
             connect_error_text(&ConnectError::ReadOnlyNotApplied),
-            "읽기 전용을 걸지 못했다. 연결 풀러나 프록시를 거친다면 세션 설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정한다"
+            "읽기 전용으로 설정하지 못했습니다. 연결 풀러나 프록시를 거친다면 세션 \
+             설정(PostgreSQL은 시작 매개변수 options)을 넘기도록 설정하세요"
         );
         assert_eq!(
             connect_error_text(&ConnectError::UnsupportedTarget),
-            "연결 설정이 드라이버와 맞지 않는다. 연결을 새로 만든다"
+            "연결 설정이 드라이버와 맞지 않습니다. 연결을 새로 만드세요"
         );
     }
 

@@ -228,11 +228,11 @@ fn sqlserver_times_read_back_to_same_value() {
 fn edit_value_error_text_says_what_to_write() {
     assert_eq!(
         EditValueError::Empty.to_string(),
-        "빈 값은 이 열에 쓸 수 없다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓴다"
+        "이 열에는 빈 값을 쓸 수 없습니다. NULL로 바꾸려면 메뉴의 `NULL로 바꾸기`를 쓰세요"
     );
     assert_eq!(
         EditValueError::TimestampTz.to_string(),
-        "시간대 있는 시각은 끝에 오프셋을 붙인다(YYYY-MM-DD HH:MM:SS+09)"
+        "시간대가 있는 날짜와 시각은 끝에 오프셋을 붙이세요(YYYY-MM-DD HH:MM:SS+09)"
     );
 }
 

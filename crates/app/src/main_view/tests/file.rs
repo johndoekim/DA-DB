@@ -241,7 +241,7 @@ fn unknown_encoding_file_is_refused(cx: &mut TestAppContext) {
 
     settle(cx, |cx| {
         shown(cx, handle, "editor-file-error")
-            .is_some_and(|text| text.contains("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있다"))
+            .is_some_and(|text| text.contains("UTF-8, UTF-16(BOM), CP949 파일만 열 수 있습니다"))
     });
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
@@ -298,7 +298,7 @@ fn closing_behind_dialog_tells_why(cx: &mut TestAppContext) {
 
     assert_eq!(
         shown(cx, handle, "close-blocked").as_deref(),
-        Some("열려 있는 창을 먼저 닫아야 앱을 닫을 수 있다")
+        Some("열려 있는 창을 먼저 닫아야 앱을 닫을 수 있습니다")
     );
     let notes = cx
         .update_window(handle, |_, window, _| {
@@ -368,7 +368,7 @@ fn save_as_refuses_file_open_in_another_tab(cx: &mut TestAppContext) {
 
     let error = shown(cx, handle, "editor-file-error").unwrap_or_default();
     assert!(
-        error.contains("다른 탭에서 연 파일이다. 다른 이름을 고른다"),
+        error.contains("다른 탭에서 연 파일입니다. 다른 이름을 선택하세요"),
         "{error}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 1;\r\n");
@@ -619,7 +619,7 @@ fn dropped_files_open_in_tabs(cx: &mut TestAppContext) {
     drop_paths(cx, handle, vec![files.path().to_owned()]);
     settle(cx, |cx| {
         shown(cx, handle, "editor-file-error")
-            .is_some_and(|text| text.contains("폴더는 열 수 없다"))
+            .is_some_and(|text| text.contains("폴더는 열 수 없습니다"))
     });
     assert_eq!(tab_labels(cx, &view), ["a.sql", "b.sql"]);
 }
@@ -684,7 +684,7 @@ fn clean_tab_reloads_when_window_comes_back(cx: &mut TestAppContext) {
     come_back(cx, handle);
 
     settle(cx, |cx| editor_text(cx, &view) == "SELECT 'other';\n");
-    wait_file_notice(cx, handle, "다시 읽었다");
+    wait_file_notice(cx, handle, "다시 읽었습니다");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql"));
     assert!(!exists(cx, handle, "file-reload"));
 }
@@ -718,7 +718,7 @@ fn modified_tab_waits_for_reload_button(cx: &mut TestAppContext) {
     std::fs::write(&path, "SELECT 'other';\r\n").unwrap();
     come_back(cx, handle);
 
-    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨습니다");
     assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
 
@@ -761,14 +761,14 @@ fn missing_file_is_reported(cx: &mut TestAppContext) {
     std::fs::remove_file(&path).unwrap();
     come_back(cx, handle);
 
-    wait_file_notice(cx, handle, "파일이 없어졌다");
+    wait_file_notice(cx, handle, "파일이 없어졌습니다");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
 
     // 파일이 다른 글로 돌아오면 고친 탭처럼 알린다(꺼졌던 드라이브, 다시 받은 파일).
     std::fs::write(&path, "SELECT 'back';\r\n").unwrap();
     come_back(cx, handle);
-    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨습니다");
     assert!(exists(cx, handle, "file-reload"));
     assert_eq!(editor_text(cx, &view), "SELECT 1;\n");
 }
@@ -807,7 +807,7 @@ fn typing_while_checking_keeps_typed_text(cx: &mut TestAppContext) {
     type_sql(cx, handle, &view, "SELECT 'typed';");
     release.send(()).unwrap();
 
-    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨습니다");
     assert_eq!(editor_text(cx, &view), "SELECT 'typed';");
     assert!(exists(cx, handle, "file-reload"));
 }
@@ -909,7 +909,7 @@ fn save_asks_before_overwriting_outside_change(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), THEIRS);
     assert_eq!(editor_text(cx, &view), "SELECT 'changed';");
     assert_eq!(file_label(cx, handle).as_deref(), Some("a.sql ●"));
-    wait_file_notice(cx, handle, "저장하지 않았다");
+    wait_file_notice(cx, handle, "저장하지 않았습니다");
     assert!(exists(cx, handle, "file-reload"));
 
     press(cx, handle, "ctrl-s");
@@ -983,7 +983,7 @@ fn save_after_notice_still_asks(cx: &mut TestAppContext) {
     open_and_modify(cx, handle, &view, &path);
     std::fs::write(&path, THEIRS).unwrap();
     come_back(cx, handle);
-    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨다");
+    wait_file_notice(cx, handle, "다른 프로그램이 파일을 바꿨습니다");
 
     press(cx, handle, "ctrl-s");
 

@@ -109,7 +109,7 @@ pub(crate) async fn establish_as(
 ) -> Result<(Established, CancelRoute), ConnectError> {
     if matches!(config.route, Route::Direct) && config.host.starts_with('/') {
         return Err(unreachable(
-            "MySQL 드라이버는 소켓 경로를 쓰지 않는다(TCP 호스트를 넣는다)",
+            "MySQL 드라이버는 소켓 경로를 쓰지 않습니다(TCP 호스트를 입력하세요)",
         ));
     }
     let (stream, cancel) = dadb_driver_net::dial(config).await?;
@@ -132,14 +132,14 @@ pub(crate) async fn handshake(
     }
     let hello = ParseBuf(greeting)
         .parse::<HandshakePacket<'_>>(())
-        .map_err(|_| unreachable("MySQL·MariaDB 서버의 인사가 아니다"))?
+        .map_err(|_| unreachable("MySQL·MariaDB 서버의 응답이 아닙니다"))?
         .into_owned();
     let server = hello.capabilities();
     let required = CapabilityFlags::CLIENT_PROTOCOL_41
         | CapabilityFlags::CLIENT_SECURE_CONNECTION
         | CapabilityFlags::CLIENT_PLUGIN_AUTH;
     if !server.contains(required) {
-        return Err(unreachable("지원하지 않는 서버다(MySQL 5.5 이전)"));
+        return Err(unreachable("지원하지 않는 서버입니다(MySQL 5.5 이전)"));
     }
 
     let use_tls = match (&config.tls, server.contains(CapabilityFlags::CLIENT_SSL)) {
@@ -204,7 +204,7 @@ async fn start_tls(
     packets.write(&request).await.map_err(unreachable)?;
     let (stream, seq) = packets.into_parts().map_err(unreachable)?;
     let Stream::Plain(plain) = stream else {
-        return Err(unreachable("이미 TLS인 연결이다"));
+        return Err(unreachable("이미 TLS로 연결되어 있습니다"));
     };
     let tls_config = dadb_driver_net::client_config(&config.tls).map_err(tls_failed)?;
     let server_name = ServerName::try_from(config.host.clone())
@@ -274,9 +274,9 @@ async fn authenticate(
                     packets.write(&encrypted).await.map_err(unreachable)?;
                     path = AuthPath::Sha2FullRsa;
                 }
-                _ => return Err(other_auth("caching_sha2_password 응답이 맞지 않는다")),
+                _ => return Err(other_auth("caching_sha2_password 응답이 맞지 않습니다")),
             },
-            _ => return Err(other_auth("인증 응답이 맞지 않는다")),
+            _ => return Err(other_auth("인증 응답이 맞지 않습니다")),
         }
     }
 }

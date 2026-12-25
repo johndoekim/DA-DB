@@ -391,13 +391,13 @@ fn folder_dialog_refuses_empty_and_taken_names(cx: &mut TestAppContext) {
     save_folder(cx, handle, &form, "  ");
     assert_eq!(
         form_error(cx, &form).as_deref(),
-        Some("폴더 이름을 입력한다")
+        Some("폴더 이름을 입력하세요")
     );
     assert!(exists(cx, handle, "folder-form-save"));
     save_folder(cx, handle, &form, "서울");
     assert_eq!(
         form_error(cx, &form).as_deref(),
-        Some("같은 곳에 같은 이름의 폴더가 있다")
+        Some("같은 곳에 이름이 같은 폴더가 있습니다")
     );
     assert!(exists(cx, handle, "folder-form-save"));
     assert_eq!(list(cx, &view).folders().len(), 3);
@@ -452,7 +452,7 @@ fn delete_folder_moves_contents_up(cx: &mut TestAppContext) {
     );
     assert_eq!(
         shown(cx, handle, "folder-delete-detail").as_deref(),
-        Some("안의 폴더 1개와 연결 1개는 지우지 않고 '맨 위'에 둔다")
+        Some("안의 폴더 1개와 연결 1개는 지우지 않고 '맨 위'로 옮깁니다")
     );
     click(cx, handle, "folder-delete-confirm");
     wait_saved(cx, &view);
@@ -552,7 +552,7 @@ fn menus_show_folder_items(cx: &mut TestAppContext) {
 
     assert_eq!(
         super::tree_gaps::menu_texts(cx, handle, ("folder-item", 1usize)),
-        ["새 폴더", "이름 바꾸기", "폴더로 옮기기", "삭제"]
+        ["새 폴더…", "이름 바꾸기…", "폴더로 옮기기", "삭제"]
     );
     assert_eq!(
         super::tree_gaps::menu_texts(cx, handle, ("conn-item", 2usize)),
@@ -710,7 +710,7 @@ fn folders_cannot_change_unreadable_list(cx: &mut TestAppContext) {
     let added = store.update(cx, |store, cx| store.add_folder("운영", None, cx));
     assert_eq!(
         added,
-        Err("연결 목록을 고칠 수 없다(파일을 읽지 못했다)".to_owned())
+        Err("연결 목록을 편집할 수 없습니다(파일을 읽지 못했습니다)".to_owned())
     );
     let_settle(cx);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
@@ -752,7 +752,12 @@ fn move_folder_menu_marks_taken_names(cx: &mut TestAppContext) {
     let items = open_submenu(cx, handle, ("folder-item", 3usize), "폴더로 옮기기");
     assert_eq!(
         items,
-        ["맨 위", "운영 (같은 이름이 있다)", "운영 / 서울", "개발"]
+        [
+            "맨 위",
+            "운영 (같은 이름이 있습니다)",
+            "운영 / 서울",
+            "개발"
+        ]
     );
     click_submenu(cx, handle, 1);
     assert!(exists(cx, handle, "submenu"), "고를 수 없는 항목이다");
@@ -822,7 +827,7 @@ fn hidden_production_connection_is_marked(cx: &mut TestAppContext) {
     click(cx, handle, ("folder-toggle", 0usize));
     assert!(
         !exists(cx, handle, ("folder-tag", 0usize)),
-        "열린 연결이 없다"
+        "열린 연결이 없습니다"
     );
     click(cx, handle, ("folder-toggle", 0usize));
     double_click(cx, handle, 1);

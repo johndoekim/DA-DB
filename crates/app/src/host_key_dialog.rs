@@ -16,7 +16,7 @@ use crate::connection_dialog::OnConfirm;
 use crate::dialog_style::{dialog_body, open_dialog};
 
 const HELP: &str =
-    "관리자에게 받은 지문과 같은지 확인한다. 다르면 다른 서버가 가로채고 있을 수 있다";
+    "관리자에게 받은 지문과 같은지 확인하세요. 다르면 다른 서버가 가로채고 있을 수 있습니다";
 
 /// 확인 창을 연다. "신뢰하고 연결"을 누르면 창을 닫고 `on_trust`를 부른다.
 pub fn open_host_key_confirm(
@@ -26,7 +26,7 @@ pub fn open_host_key_confirm(
     on_trust: OnConfirm,
 ) {
     let server = SharedString::from(format!(
-        "{}:{}의 호스트 키를 확인한 적이 없다.",
+        "{}:{}의 호스트 키를 확인한 적이 없습니다.",
         key.host, key.port
     ));
     let fingerprint = SharedString::from(format!("{}  {}", key.key_type, key.fingerprint));

@@ -87,10 +87,10 @@ impl FilterOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FilterError {
     /// 값이 필요한 조건인데 비어 있다.
-    #[error("거를 값을 넣는다")]
+    #[error("필터할 값을 입력하세요")]
     Empty,
     /// 수 열을 크기로 견주는데 값이 수가 아니다.
-    #[error("수 열은 수로 견준다(예: 10, -2.5)")]
+    #[error("숫자 열은 숫자로 비교하세요(예: 10, -2.5)")]
     NotNumber,
 }
 

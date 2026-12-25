@@ -69,11 +69,10 @@ impl ExportScope {
     /// 고른 범위의 설명.
     const fn help(self) -> &'static str {
         match self {
-            Self::Result => {
-                "보이는 열 순서와 거르기대로 쓴다. 더 받을 행이 남았으면 이어 받아 쓴다"
-            }
+            Self::Result => "보이는 열 순서와 필터대로 씁니다. 받을 행이 남았으면 이어 받아 씁니다",
             Self::Rerun => {
-                "문장을 다시 실행해 모든 행을 표에 받지 않고 파일로 쓴다. 거르기는 적용하고 표의 정렬은 반영하지 않는다"
+                "문장을 다시 실행해 표에 받지 않고 모든 행을 파일에 씁니다. 필터는 적용하지만 \
+                 표의 정렬은 반영하지 않습니다"
             }
         }
     }
@@ -321,16 +320,19 @@ impl ExportForm {
     /// 형식에 따른 설명 한 줄.
     fn help(&self) -> SharedString {
         match (self.chosen.format, self.dialect) {
-            (ExportFormat::Csv, _) => "첫 줄은 열 이름이다".into(),
-            (ExportFormat::Json, _) => "행마다 객체 하나인 배열이다(UTF-8)".into(),
+            (ExportFormat::Csv, _) => "첫 줄은 열 이름입니다".into(),
+            (ExportFormat::Json, _) => "행 하나가 객체 하나인 배열입니다(UTF-8)".into(),
             (ExportFormat::Sql, Some(dialect)) => format!(
-                "행마다 INSERT 한 문장이다. 값과 열 이름은 {} 문법으로 쓰고, 테이블 이름은 넣은 그대로 쓴다",
+                "행마다 INSERT 한 문장씩 씁니다. 값과 열 이름은 {} 문법으로 쓰고 테이블 이름은 \
+                 입력한 그대로 씁니다",
                 dialect.label()
             )
             .into(),
-            (ExportFormat::Sql, None) => "결과를 낸 연결을 알 수 없어 SQL INSERT로 쓸 수 없다".into(),
+            (ExportFormat::Sql, None) => "어느 연결의 결과인지 알 수 없어 SQL INSERT로 쓸 수 \
+                없습니다"
+                .into(),
             (ExportFormat::Xlsx, _) => {
-                "첫 행은 열 이름이다. 1,048,576행이 넘으면 다음 시트에 이어 쓴다".into()
+                "첫 행은 열 이름입니다. 1,048,576행이 넘으면 다음 시트에 이어 씁니다".into()
             }
         }
     }

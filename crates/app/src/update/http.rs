@@ -20,16 +20,16 @@ struct Target<'a> {
 
 impl<'a> Target<'a> {
     fn parse(url: &'a str) -> anyhow::Result<Self> {
-        let (scheme, rest) = url.split_once("://").context("주소가 아니다")?;
+        let (scheme, rest) = url.split_once("://").context("주소가 아닙니다")?;
         let secure = match scheme {
             "https" => true,
             "http" => false,
-            _ => bail!("모르는 주소 형식이다"),
+            _ => bail!("모르는 주소 형식입니다"),
         };
         let start = rest.find('/').unwrap_or(rest.len());
         let (server, path) = rest.split_at(start);
         let (host, port) = match server.split_once(':') {
-            Some((host, port)) => (host, port.parse().context("포트가 아니다")?),
+            Some((host, port)) => (host, port.parse().context("포트가 아닙니다")?),
             None => (server, if secure { 443 } else { 80 }),
         };
         Ok(Self {
@@ -129,13 +129,13 @@ mod platform {
                 std::ptr::null(),
                 flags,
             ))?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0).context("서버에 닿지 못했다")?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).context("응답이 없다")?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).context("서버에 닿지 못했습니다")?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).context("응답이 없습니다")?;
             (session, connection, request)
         };
         let status = status(&request)?;
         if status != 200 {
-            bail!("서버가 {status}로 답했다");
+            bail!("서버가 {status}로 답했습니다");
         }
         read_body(&request, body_timeout)
     }
@@ -167,23 +167,23 @@ mod platform {
             let (mut ready, mut read) = (0_u32, 0_u32);
             // SAFETY: 숫자를 받을 칸은 이 호출 동안 살아 있다.
             unsafe { WinHttpQueryDataAvailable(request.0, &raw mut ready) }
-                .context("응답을 받다가 끊겼다")?;
+                .context("응답을 받다가 끊겼습니다")?;
             if ready == 0 {
                 return Ok(body);
             }
             let wanted = ready.min(u32::try_from(chunk.len())?);
             // SAFETY: 버퍼는 `wanted`보다 작지 않고, 동기 방식이라 돌아온 뒤에는 WinHTTP가 버퍼를 쓰지 않는다.
             unsafe { WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), wanted, &raw mut read) }
-                .context("응답을 받다가 끊겼다")?;
+                .context("응답을 받다가 끊겼습니다")?;
             if read == 0 {
                 return Ok(body);
             }
             body.extend_from_slice(&chunk[..usize::try_from(read)?]);
             if body.len() > BODY_LIMIT {
-                bail!("응답이 너무 크다");
+                bail!("응답이 너무 큽니다");
             }
             if started.elapsed() > timeout {
-                bail!("응답이 너무 오래 걸린다");
+                bail!("응답이 너무 오래 걸립니다");
             }
         }
     }
@@ -204,7 +204,7 @@ mod platform {
         body_timeout: Duration,
     ) -> anyhow::Result<Vec<u8>> {
         bail!(
-            "이 OS에서는 {}에 묻지 않는다(한도 {}, {body_timeout:?})",
+            "이 OS에서는 {}에 묻지 않습니다(한도 {}, {body_timeout:?})",
             target.host,
             super::BODY_LIMIT
         )

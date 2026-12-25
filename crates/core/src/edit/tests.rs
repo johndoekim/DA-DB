@@ -390,7 +390,7 @@ fn reasons_read_as_sentences() {
             key: names(&["a", "b"])
         }
         .to_string(),
-        "행을 가리킬 키 열이 결과에 모두 있어야 한다: a, b"
+        "행을 특정할 키 열이 결과에 모두 있어야 합니다: a, b"
     );
 }
 

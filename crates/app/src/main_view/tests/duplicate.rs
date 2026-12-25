@@ -208,7 +208,7 @@ fn duplicate_reports_unread_secret(cx: &mut TestAppContext) {
     let text = shown(cx, handle, "duplicate-missed").unwrap_or_default();
     assert_eq!(
         text,
-        "SSH 비밀번호를 키체인에서 읽지 못해 복제본에 옮기지 못했다. 편집에서 다시 넣는다"
+        "SSH 비밀번호를 키체인에서 읽지 못해 복제본에 넣지 못했습니다. 편집에서 다시 입력하세요"
     );
     assert!(!text.contains("pw 1"), "{text}");
 }

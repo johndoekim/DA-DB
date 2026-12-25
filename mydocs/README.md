@@ -43,6 +43,7 @@ front matter가 있는 문서를 새로 만들면 아래 문서 목록에 한 �
 | [문서 지도](README.md) | guide | active | `mydocs/README.md` | 2026-12-21 |
 | [Hyper-Waterfall 작업 절차](manual/hyper_waterfall.md) | canonical | active | `mydocs/manual/hyper_waterfall.md` | 2026-11-21 |
 | [GPUI 작업 시 주의](manual/gpui_guide.md) | guide | active | `mydocs/manual/gpui_guide.md` | 2026-12-25 |
+| [화면 문구 쓰기](manual/ui_copy.md) | guide | active | `mydocs/manual/ui_copy.md` | 2026-12-25 |
 | [한글(IME) 체크리스트](manual/ime_checklist.md) | guide | active | `mydocs/manual/ime_checklist.md` | 2026-12-03 |
 | [Rust 코딩 지침](manual/rust_style.md) | guide | active | `mydocs/manual/rust_style.md` | 2026-11-25 |
 | [성능 측정](manual/perf_measurement.md) | guide | active | `mydocs/manual/perf_measurement.md` | 2026-12-21 |

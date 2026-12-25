@@ -102,16 +102,17 @@ const BUILTIN_TYPES: [BuiltinType; 3] = [
 /// DBeaver 앱이 `jumpServer.count`가 없을 때 읽는 점프 서버 수(`SSHUtils.MAX_JUMP_SERVERS`).
 const MAX_JUMP_SERVERS: u32 = 5;
 
-pub(super) const DUPLICATE_NOTE: &str = "같은 이름의 연결이 있다. 고르면 이름에 번호를 붙인다";
+pub(super) const DUPLICATE_NOTE: &str =
+    "같은 이름의 연결이 있습니다. 선택하면 이름에 번호를 붙입니다";
 pub(super) const SAME_NAME_NOTE: &str =
-    "DBeaver에 같은 이름의 연결이 더 있다. 함께 고르면 뒤의 것에 번호를 붙인다";
-const NO_PASSWORD_NOTE: &str = "DBeaver에 저장된 비밀번호가 없어 연결할 때 묻는다";
-const NO_SSH_PASSWORD_NOTE: &str = "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻는다";
-const TLS_VERIFY_NOTE: &str = "TLS 인증서 검증은 '인증서 검증(전체)'로 옮겼다. CA 파일은 옮기지 않아 OS 인증서 \
-     저장소로 검증한다. DBeaver에서 CA 파일을 썼다면 편집에서 고른다";
+    "DBeaver에 같은 이름의 연결이 더 있습니다. 함께 선택하면 뒤의 것에 번호를 붙입니다";
+const NO_PASSWORD_NOTE: &str = "DBeaver에 저장된 비밀번호가 없어 연결할 때 묻습니다";
+const NO_SSH_PASSWORD_NOTE: &str = "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻습니다";
+const TLS_VERIFY_NOTE: &str = "TLS 인증서 검증은 '인증서 검증(전체)'로 옮겼습니다. CA 파일은 \
+    옮기지 않아 OS 인증서 저장소로 검증합니다. DBeaver에서 CA 파일을 썼다면 편집에서 선택하세요";
 const BOOTSTRAP_NOTE: &str =
-    "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았다";
-const EMPTY_FOLDER_NOTE: &str = "빈 폴더 이름은 건너뛰었다";
+    "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았습니다";
+const EMPTY_FOLDER_NOTE: &str = "빈 폴더 이름은 건너뛰었습니다";
 
 /// 이 대응 표가 쓰는 DA-DB 드라이버 id. 앱 테스트가 빌드의 드라이버 id와 맞춰 본다.
 pub fn dbeaver_driver_ids() -> impl Iterator<Item = &'static str> {
@@ -215,7 +216,8 @@ pub fn plan_import(
     } = workspace;
     if !keychain {
         notices.push(
-            "이 OS에서는 키체인을 쓰지 못해 비밀번호를 옮기지 않는다. 연결할 때 묻는다".to_owned(),
+            "이 OS에서는 키체인을 쓰지 못해 비밀번호를 옮기지 않습니다. 연결할 때 묻습니다"
+                .to_owned(),
         );
     }
     let existing: HashSet<&str> = list
@@ -327,7 +329,7 @@ fn build(
 ) -> Result<(ConnectionProfile, ItemSecrets), String> {
     let (Some(provider), Some(driver)) = (source.provider.as_deref(), source.driver.as_deref())
     else {
-        return Err("DBeaver 연결 정보에 DB 종류(provider, driver)가 없다".to_owned());
+        return Err("DBeaver 연결 정보에 DB 종류(provider, driver)가 없습니다".to_owned());
     };
     let Some(database) = DATABASES.iter().find(|database| {
         database.providers.contains(&provider) && database.drivers.contains(&driver)
@@ -339,7 +341,7 @@ fn build(
         .find(|(id, _)| *id == database.id)
         .map(|(_, form)| *form)
     else {
-        return Err(format!("이 빌드에 {} 드라이버가 없다", database.name));
+        return Err(format!("이 빌드에 {} 드라이버가 없습니다", database.name));
     };
     let mut input = ProfileInput {
         name: source.name.clone(),
@@ -397,14 +399,14 @@ fn build(
                 .filter(|model| !PASSWORD_AUTH_MODELS.contains(model))
             {
                 notes.push(format!(
-                    "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었다"
+                    "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었습니다"
                 ));
             }
         }
     }
     if !source.properties.is_empty() {
         notes.push(format!(
-            "드라이버 속성 {}개({})는 옮기지 않았다",
+            "드라이버 속성 {}개({})는 옮기지 않았습니다",
             source.properties.len(),
             source.properties.join(", ")
         ));
@@ -433,7 +435,7 @@ fn network_handlers<'a>(
         && enabled.peek().is_some()
     {
         return Err(format!(
-            "DBeaver 네트워크 프로필('{profile}')의 설정은 옮기지 못한다"
+            "DBeaver 네트워크 프로필('{profile}')의 설정은 옮기지 못합니다"
         ));
     }
     let mut ssh = None;
@@ -446,12 +448,13 @@ fn network_handlers<'a>(
                 TLS_VERIFY_NOTE.to_owned()
             } else {
                 format!(
-                    "TLS는 '{}'로 옮겼다. 인증서 파일(CA, 클라이언트 인증서)은 옮기지 않았다",
+                    "TLS는 '{}'로 옮겼습니다. 인증서 파일(CA, 클라이언트 인증서)은 옮기지 \
+                     않았습니다",
                     input.tls.label()
                 )
             });
         } else {
-            return Err(format!("네트워크 처리기({})는 옮기지 못한다", handler.id));
+            return Err(format!("네트워크 처리기({})는 옮기지 못합니다", handler.id));
         }
     }
     Ok(ssh)
@@ -503,7 +506,7 @@ fn address(source: &SourceConnection) -> Result<(String, Option<String>, String)
             .url
             .as_deref()
             .and_then(parse_jdbc_url)
-            .ok_or_else(|| "JDBC URL을 읽지 못했다".to_owned());
+            .ok_or_else(|| "JDBC URL을 읽지 못했습니다".to_owned());
     }
     Ok((
         source.host.clone().unwrap_or_default(),
@@ -519,7 +522,7 @@ fn without_instance(host: String, port: Option<&str>) -> Result<String, String> 
         None => Ok(host),
         Some((name, _)) if port.is_some() => Ok(name.to_owned()),
         Some((_, instance)) => Err(format!(
-            "명명된 인스턴스({instance})는 포트가 없으면 옮기지 못한다"
+            "명명된 인스턴스({instance})는 포트가 없으면 옮기지 못합니다"
         )),
     }
 }
@@ -571,10 +574,12 @@ fn ssh_input(
     notes: &mut Vec<String>,
 ) -> Result<(SshInput, Option<Password>, Option<Password>), String> {
     if uses_jump_server(handler) {
-        return Err("SSH 점프 서버는 옮기지 못한다".to_owned());
+        return Err("SSH 점프 서버는 옮기지 못합니다".to_owned());
     }
     if handler.text("remoteHost").is_some() || handler.text("remotePort").is_some() {
-        return Err("SSH 터널의 원격 주소 지정(remoteHost, remotePort)은 옮기지 못한다".to_owned());
+        return Err(
+            "SSH 터널의 원격 주소 지정(remoteHost, remotePort)은 옮기지 못합니다".to_owned(),
+        );
     }
     let auth_type = handler
         .text("authType")
@@ -585,13 +590,13 @@ fn ssh_input(
             Some(path) => (SshAuthKind::Key, path),
             None if handler.text("keyValue").is_some() => {
                 return Err(
-                    "SSH 키가 파일이 아니라 DBeaver 안에 저장되어 있어 옮기지 못한다".to_owned(),
+                    "SSH 키가 파일이 아니라 DBeaver 안에 저장되어 있어 옮기지 못합니다".to_owned(),
                 );
             }
             None => (SshAuthKind::Key, String::new()),
         },
-        "AGENT" => return Err("SSH 에이전트 인증은 옮기지 못한다".to_owned()),
-        other => return Err(format!("SSH 인증 방식({other})은 옮기지 못한다")),
+        "AGENT" => return Err("SSH 에이전트 인증은 옮기지 못합니다".to_owned()),
+        other => return Err(format!("SSH 인증 방식({other})은 옮기지 못합니다")),
     };
     let user = stored
         .ssh_user
@@ -653,8 +658,8 @@ fn connection_type(
             let production = reason.is_some();
             if builtin.is_none_or(|builtin| builtin.production != production) {
                 notes.push(match reason {
-                    Some(reason) => format!("연결 유형 '{name}': {reason} 운영으로 두었다"),
-                    None => format!("연결 유형 '{name}': 확인 설정이 꺼져 있어 운영이 아니다"),
+                    Some(reason) => format!("연결 유형 '{name}': {reason} 운영으로 두었습니다"),
+                    None => format!("연결 유형 '{name}': 확인 설정이 꺼져 있어 운영이 아닙니다"),
                 });
             }
             let auto_commit = kind
@@ -666,7 +671,7 @@ fn connection_type(
         (None, Some(builtin)) => (builtin.production, builtin.auto_commit),
         (None, None) => {
             notes.push(format!(
-                "연결 유형 '{id}'의 정의를 찾지 못해 운영으로 두었다"
+                "연결 유형 '{id}'의 정의를 찾지 못해 운영으로 두었습니다"
             ));
             (true, true)
         }

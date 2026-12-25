@@ -59,7 +59,7 @@ fn test_button_reports_success(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = open_main_view(cx);
     new_form(cx, handle, &view, "pw");
 
-    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(run_test(cx, handle), "연결했습니다");
     assert_eq!(state.connects.load(Ordering::SeqCst), 1);
     assert_eq!(state.opened.load(Ordering::SeqCst), 1);
     assert_eq!(state.live_connections.load(Ordering::SeqCst), 0);
@@ -101,7 +101,7 @@ fn edit_test_reads_saved_password(cx: &mut TestAppContext) {
     select(cx, handle, 0);
     open_form(cx, handle, &view, "conn-edit");
 
-    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(run_test(cx, handle), "연결했습니다");
     assert_eq!(last_password(&state).as_deref(), Some("saved pw 1"));
 }
 
@@ -146,15 +146,16 @@ fn unknown_host_key_is_not_trusted_in_dialog(cx: &mut TestAppContext) {
 
     assert_eq!(
         text,
-        "처음 보는 SSH 서버다(bastion.example.com:2222, 지문 SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34). \
-         저장한 뒤 연결하면 호스트 키를 확인하고 믿을 수 있다"
+        "처음 보는 SSH 서버입니다(bastion.example.com:2222, 지문 \
+         SHA256:8F9VQwK3dp7fwWLZK72t5hOPot34). 저장한 뒤 연결하면 호스트 키를 확인하고 신뢰할 수 \
+         있습니다"
     );
     assert!(!fx.dir.path().join(KNOWN_HOSTS_FILE).exists());
     assert_eq!(state.connects.load(Ordering::SeqCst), 0);
     assert!(!exists(cx, handle, "host-key-trust"));
     // 터널을 쓰면 그 길로 연결해 본다.
     let text = run_test_again(cx, handle);
-    assert_eq!(text, "연결했다");
+    assert_eq!(text, "연결했습니다");
     assert_eq!(
         fx.tunnels.log(),
         ["open", "open", "editor main localhost:5432"]
@@ -314,7 +315,7 @@ fn asked_password_is_taken_in_dialog(cx: &mut TestAppContext) {
     assert!(!exists(cx, handle, RESULT));
 
     fill_asked(cx, handle, &form, SecretKind::Password, "only for test");
-    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(run_test(cx, handle), "연결했습니다");
     assert_eq!(last_password(&state).as_deref(), Some("only for test"));
 
     // 저장해도 그 값은 어디에도 남지 않는다.
@@ -415,7 +416,7 @@ fn asked_ssh_password_gets_its_own_field(cx: &mut TestAppContext) {
     fill_asked(cx, handle, &form, SecretKind::Password, "db pw");
     fill_asked(cx, handle, &form, SecretKind::SshPassword, "ssh pw");
 
-    assert_eq!(run_test(cx, handle), "연결했다");
+    assert_eq!(run_test(cx, handle), "연결했습니다");
     assert_eq!(last_password(&state).as_deref(), Some("db pw"));
 
     click(cx, handle, "conn-form-ssh-enabled");

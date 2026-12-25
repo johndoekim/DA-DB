@@ -185,7 +185,7 @@ impl PgCopyStream<'_> {
             let fields = values.len() - before;
             if fields != width {
                 return Err(unexpected(format!(
-                    "COPY 줄의 칸 수({fields})가 열 수({width})와 다릅니다"
+                    "COPY 줄의 항목 수({fields})가 열 수({width})와 다릅니다"
                 )));
             }
             rows += 1;

@@ -175,7 +175,10 @@ async fn stopping_the_server_is_seen_as_lost() {
         .await
         .expect("끊김을 바로 알아야 한다")
         .expect_err("끝이 아니라 에러여야 한다");
-    assert!(err.to_string().starts_with("SSH 터널이 끊겼다"), "{err}");
+    assert!(
+        err.to_string().starts_with("SSH 터널이 끊겼습니다"),
+        "{err}"
+    );
     assert!(editor.lost().is_some() && tree.lost().is_some());
 }
 
@@ -218,7 +221,8 @@ async fn paused_channel_survives_server_keepalive() {
 
 /// 세션이 결과를 열어 두는 시간(5분)과 CIS 권고 수준의 생존 확인. 앱의 런타임처럼 작업 스레드 둘로 돌린다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "측정용: 5분이 걸린다. cargo test -p dadb-ssh --release --test openssh -- --ignored --nocapture"]
+#[ignore = "측정용: 5분이 걸린다. cargo test -p dadb-ssh --release --test openssh -- --ignored \
+    --nocapture"]
 async fn five_minutes_paused() {
     let slowest = pause_and_continue(
         "ClientAliveInterval 15\nClientAliveCountMax 3",

@@ -308,7 +308,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
     // 저장된 연결은 드라이버 id로 드라이버를 찾는다. 새 연결은 목록의 첫 드라이버(PostgreSQL)로 만든다.
     let drivers: Vec<Arc<dyn dadb_core::Driver>> =
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
-    anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없다");
+    anyhow::ensure!(!drivers.is_empty(), "켜진 드라이버가 없습니다");
     let StartupConfig {
         dir: config_dir,
         layout,

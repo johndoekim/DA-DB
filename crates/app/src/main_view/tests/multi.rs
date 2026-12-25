@@ -465,7 +465,7 @@ fn switching_tab_connection_cancels_its_run(cx: &mut TestAppContext) {
     assert_eq!(query_state(cx, &view), QueryState::Idle);
     assert_eq!(
         shown(cx, handle, "result-notice").as_deref(),
-        Some("이전 연결(로컬 PG)의 실행을 취소했다")
+        Some("이전 연결(로컬 PG)의 실행을 취소했습니다")
     );
     settle(cx, |_| state.cancels.load(Ordering::SeqCst) == 1);
     // 로컬 PG의 늦은 이벤트(취소됨)가 새 실행에 붙지 않는다.
@@ -748,7 +748,7 @@ fn reopened_tabs_point_at_connections_without_connecting(cx: &mut TestAppContext
     let_settle(cx);
     assert_eq!(
         status_line(cx, handle).as_deref(),
-        Some("\"로컬 PG\"에 연결되어 있지 않다. 먼저 연결한다")
+        Some("\"로컬 PG\"에 연결되어 있지 않습니다. 먼저 연결하세요")
     );
     assert_eq!(connection_status(cx, &view), ConnectionStatus::Disconnected);
     assert_eq!(state.connects.load(Ordering::SeqCst), 0);

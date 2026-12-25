@@ -25,8 +25,8 @@ use super::{
 };
 
 /// 새 키 암호 칸의 안내.
-const NO_PASSPHRASE_HINT: &str = "암호 없는 키면 비운다";
-const TARGET_HELP: &str = "\"연결\" 탭의 호스트와 포트는 SSH 서버에서 본 DB 주소다";
+const NO_PASSPHRASE_HINT: &str = "암호가 없는 키면 비워 두세요";
+const TARGET_HELP: &str = "\"연결\" 탭의 호스트와 포트에는 SSH 서버 기준 DB 주소를 입력하세요";
 
 /// SSH 탭의 입력란. 터널을 껐다 켜거나 인증 방식을 바꿔도 친 값은 남는다. SSH 비밀번호와 키 암호는 칸이
 /// 따로라(#72) 방식을 오가도 한쪽 값이 다른 쪽으로 저장되지 않는다.
