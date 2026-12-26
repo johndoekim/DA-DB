@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use dadb_core::{SqlDialect, Text, insert_after_statement, tr};
+use dadb_core::{SqlDialect, Text, insert_after_statement, toggle_line_comments, tr};
 use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
@@ -24,7 +24,9 @@ gpui_kit::actions!(
         /// 자동완성 메뉴를 띄운다(Ctrl+Space). 후보가 하나면 바로 넣는다.
         TriggerCompletion,
         /// 메뉴가 열려 있으면 고른 후보를 넣는다(Tab). 닫혀 있으면 들여쓰기로 넘긴다.
-        AcceptCompletion
+        AcceptCompletion,
+        /// 고른 줄이나 커서가 있는 줄을 줄 주석으로 바꾸거나 되돌린다(Ctrl+/, #156).
+        ToggleLineComment
     ]
 );
 
@@ -34,11 +36,18 @@ const KEY_CONTEXT: &str = "Input && mode == editor";
 // DBeaver와 같은 키다. macOS도 Ctrl+Space다(Cmd+Space는 Spotlight).
 const TRIGGER_KEY: &str = "ctrl-space";
 
+// DBeaver와 같은 키다.
+#[cfg(target_os = "macos")]
+const COMMENT_KEY: &str = "cmd-/";
+#[cfg(not(target_os = "macos"))]
+const COMMENT_KEY: &str = "ctrl-/";
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
         // GPUI Kit의 `tab`(들여쓰기)보다 나중에 묶어 먼저 받는다. 메뉴가 닫혀 있으면 넘겨 들여쓰기가 된다.
         KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
+        KeyBinding::new(COMMENT_KEY, ToggleLineComment, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -188,6 +197,34 @@ impl SqlEditor {
             } else {
                 state.show_completions(window, cx);
             }
+        });
+    }
+
+    /// Ctrl+/. 고른 줄마다 `-- `를 붙이거나 뗀다(core [`toggle_line_comments`]). 고른 곳과 커서는 같은 글에 남고, 한 번의
+    /// 되돌리기로 되돌아간다. 조합 중인 한글은 먼저 확정한다.
+    fn toggle_line_comment(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_locked() {
+            return;
+        }
+        self.completion.abandon(cx);
+        self.state.update(cx, |state, cx| {
+            commit_composition(state, window, cx);
+            state.dismiss_completion_overlay(cx);
+            let (ranges, reversed): (Vec<_>, Vec<_>) = state.selections().into_iter().unzip();
+            let Some(edit) = toggle_line_comments(&state.value(), &ranges) else {
+                return;
+            };
+            // 고른 곳을 바꾸기 전에 묶음을 열어야 되돌릴 때 처음 고른 곳으로 돌아간다.
+            state.begin_undo_group();
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selections(edit.selections.into_iter().zip(reversed).collect(), cx);
+            state.end_undo_group();
         });
     }
 
@@ -386,6 +423,7 @@ impl Render for SqlEditor {
             .size_full()
             .on_action(cx.listener(Self::accept_completion))
             .on_action(cx.listener(Self::trigger_completion))
+            .on_action(cx.listener(Self::toggle_line_comment))
             // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
             .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
                 editor.completion.abandon(cx);
@@ -544,6 +582,127 @@ mod tests {
         let expected = "SELECT 1;\nSELECT * FROM public.users LIMIT 200;";
         assert_eq!(editor.text(cx), expected);
         assert_eq!(editor.cursor_offset(cx), expected.len());
+    }
+
+    // ---- 줄 주석(#156). 어느 줄에 어떻게 붙이는지는 core의 시험이 본다.
+
+    #[cfg(target_os = "macos")]
+    const UNDO: &str = "cmd-z";
+    #[cfg(not(target_os = "macos"))]
+    const UNDO: &str = "ctrl-z";
+
+    impl Harness {
+        fn selections(&self, cx: &mut TestAppContext) -> Vec<(Range<usize>, bool)> {
+            cx.update(|cx| self.state.read(cx).selections())
+        }
+
+        fn select(&self, selections: Vec<(Range<usize>, bool)>, cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                self.state
+                    .update(cx, |state, cx| state.set_selections(selections, cx));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn comment_key_toggles_the_cursor_line(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("SELECT 1;\nSELECT 2;", 13..13, cx);
+
+        editor.keys(super::COMMENT_KEY, cx);
+        assert_eq!(editor.text(cx), "SELECT 1;\n-- SELECT 2;");
+        assert_eq!(editor.selections(cx), [(16..16, false)]);
+
+        editor.keys(super::COMMENT_KEY, cx);
+        assert_eq!(editor.text(cx), "SELECT 1;\nSELECT 2;");
+        assert_eq!(editor.selections(cx), [(13..13, false)]);
+    }
+
+    /// 되돌리기 한 번이면 글과 고른 곳(방향까지)이 누르기 전으로 돌아간다. 그 앞에 친 글자는 남는다.
+    #[gpui_kit::test]
+    fn one_undo_restores_text_and_selection(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("SELECT a,\n  b\nFROM t", 20..20, cx);
+        editor.type_text(";", cx);
+        // 아래에서 위로 끌어 고른 것처럼 커서가 앞에 있다.
+        editor.select(vec![(0..12, true)], cx);
+
+        editor.keys(super::COMMENT_KEY, cx);
+        assert_eq!(editor.text(cx), "-- SELECT a,\n--   b\nFROM t;");
+        assert_eq!(editor.selections(cx), [(0..18, true)]);
+
+        editor.keys(UNDO, cx);
+        assert_eq!(editor.text(cx), "SELECT a,\n  b\nFROM t;");
+        assert_eq!(editor.selections(cx), [(0..12, true)]);
+    }
+
+    #[gpui_kit::test]
+    fn every_cursor_keeps_its_place(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("a\nb\nc", 0..0, cx);
+        editor.select(vec![(5..5, false), (0..1, false)], cx);
+
+        editor.keys(super::COMMENT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "-- a\nb\n-- c");
+        assert_eq!(editor.selections(cx), [(11..11, false), (0..4, false)]);
+    }
+
+    #[gpui_kit::test]
+    fn comment_key_keeps_composed_syllable(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.commit("SELECT ", cx);
+        editor.compose("한", cx);
+
+        editor.keys(super::COMMENT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "-- SELECT 한");
+        assert_eq!(editor.marked_range(cx), None);
+        // 이어서 치는 글자는 그 뒤에 들어간다.
+        editor.commit("글", cx);
+        assert_eq!(editor.text(cx), "-- SELECT 한글");
+    }
+
+    /// 바뀐 것으로 알려야 탭에 ●가 붙고 저장한다. 메뉴는 닫고 새로 띄우지 않는다.
+    #[gpui_kit::test]
+    fn comment_key_reports_an_edit_and_closes_the_menu(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.type_text("sel", cx);
+        assert!(editor.menu_open(cx));
+        let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = edits.clone();
+        cx.update(|cx| {
+            cx.subscribe(&editor.view, move |_, _: &super::Edited, _| {
+                counter.set(counter.get() + 1);
+            })
+            .detach();
+        });
+
+        editor.keys(super::COMMENT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "-- sel");
+        assert!(edits.get() > 0);
+        assert!(!editor.menu_open(cx));
+    }
+
+    /// 이전 글을 되살리는 동안에는 글도 되돌리기 기록도 그대로다.
+    #[gpui_kit::test]
+    fn locked_editor_ignores_the_comment_key(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("SELECT 1", 3..3, cx);
+        cx.update(|cx| editor.view.update(cx, |editor, cx| editor.lock(cx)));
+        cx.run_until_parked();
+
+        editor.keys(super::COMMENT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "SELECT 1");
+        assert_eq!(editor.selections(cx), [(3..3, false)]);
     }
 
     // ---- 자동완성. 처음 다섯은 GPUI Kit 메뉴에 대한 가정이다(구현계획서 1단계 1번).
@@ -848,6 +1007,36 @@ mod tests {
                 .unwrap();
             let draw = start.elapsed();
             println!("{mb} MB: set_value {set:?}, 첫 그리기 {draw:?}");
+        }
+    }
+
+    /// 큰 SQL 전체를 골라 주석으로 바꾸고 되돌리는 시간(#156).
+    #[gpui_kit::test]
+    #[ignore = "측정용(#156): cargo test -p dadb-app --release -- --ignored \
+        large_sql_comment_time --nocapture"]
+    fn large_sql_comment_time(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        let line = "INSERT INTO t (id, name, memo) VALUES (1, '가나다', 'abcdefghij');\n";
+        for lines in [100_usize, 10_000, 100_000] {
+            let text = line.repeat(lines);
+            for (what, picked) in [("한 줄", 0..0), ("전체", 0..text.len())] {
+                editor.set(&text, picked, cx);
+                let times = [(); 2].map(|()| {
+                    let start = std::time::Instant::now();
+                    cx.update_window(editor.handle, |_, window, cx| {
+                        window.press(super::COMMENT_KEY, cx);
+                        window.render_frame(cx);
+                    })
+                    .unwrap();
+                    start.elapsed()
+                });
+                println!(
+                    "{lines}줄, {what}: 붙이기 {:?}, 떼기 {:?}",
+                    times[0], times[1]
+                );
+            }
+            assert_eq!(editor.text(cx), text);
         }
     }
 }
