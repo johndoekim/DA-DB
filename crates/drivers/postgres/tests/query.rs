@@ -484,7 +484,7 @@ async fn formatted_sql_gives_the_same_rows() {
         command(conn, sql).await;
     }
     let extra = [
-        r#"select 1.5e-3,'{"a":{"b":"c d"}}'::jsonb->'a'->>'b',array[1,2]@>array[2],(array[5,6,7])[2:3],'x'||-1::text"#,
+        r#"select 1.5e-3,'{"a":{"b":"c d"}}'::jsonb->'a'->>'b',array[1,2]@>array[2],(array[5,6,7])[2:3],'x'::text|| -1,2- -1"#,
         "select 'a'\n 'b' as joined,$q$ select  1 ,2 $q$,E'it\\'s  x',B'101'::int,date'2026-01-01'",
         "select distinct on(day) day,id from fmt_t where day is distinct from 'x' order by day nulls last,id desc limit 3 offset 0",
         "select string_agg(name,', 'order by id) filter(where amount>-5 and name<>''),extract(year from timestamp'2026-01-01') from fmt_t",
