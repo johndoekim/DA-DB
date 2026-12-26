@@ -1,16 +1,18 @@
 //! 결과를 파일·클립보드에 쓰는 값 글자. I/O가 없는 순수 함수다.
 //!
 //! 글자 표(탭 구분, CSV)는 이 파일에 있다. 칸에 나누는 글자, 줄바꿈, `"`가 있으면 `"`로 감싸고 안의 `"`는 `""`로
-//! 쓴다(RFC 4180). 엑셀에 붙여 넣거나 열 때 칸이 어긋나지 않게 하기 위해서다. JSON, SQL `INSERT`, XLSX는 하위
-//! 모듈에 있다(#83).
+//! 쓴다(RFC 4180). 엑셀에 붙여 넣거나 열 때 칸이 어긋나지 않게 하기 위해서다. JSON, SQL `INSERT`, XLSX(#83)와
+//! Markdown(#164)은 하위 모듈에 있다.
 
 #[cfg(test)]
 mod format_tests;
 mod json;
+mod markdown;
 mod sql;
 mod xlsx;
 
 pub use json::{json_keys, write_json_string, write_json_value};
+pub use markdown::{write_markdown_cell, write_markdown_text};
 pub(crate) use sql::{Escapes, write_literal};
 pub use sql::{insert_prefix, write_sql_literal};
 pub use xlsx::{

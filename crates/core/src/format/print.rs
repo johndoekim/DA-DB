@@ -6,7 +6,7 @@
 use std::slice::Iter;
 
 /// 한 줄의 길이(칸).
-const WIDTH: usize = 80;
+pub(crate) const LINE_WIDTH: usize = 80;
 /// 원래 들여쓰기가 깊어도 남기는 자리.
 const ROOM: usize = 40;
 /// 한 단계 들여쓰기. 에디터의 `Tab`과 같다.
@@ -94,7 +94,7 @@ pub(super) fn print(docs: &[Doc], words: &impl Words, place: Place<'_>) -> Print
         words,
         place,
         base,
-        limit: WIDTH.max(base + ROOM),
+        limit: LINE_WIDTH.max(base + ROOM),
         frames: vec![Frame {
             docs: docs.iter(),
             level: 0,
@@ -112,7 +112,7 @@ pub(super) fn print(docs: &[Doc], words: &impl Words, place: Place<'_>) -> Print
 }
 
 /// 글이 차지하는 칸. 한글처럼 넓은 글자는 두 칸이다.
-pub(super) fn width(text: &str) -> usize {
+pub(crate) fn width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 

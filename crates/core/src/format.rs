@@ -15,7 +15,8 @@ use crate::complete::KeywordCase;
 use crate::sql_check::lexer::{Lexed, TokenKind, lex};
 use crate::sql_check::{SqlDialect, statement_token_ranges, statement_tokens_at, tsql};
 use layout::Texts;
-use print::{Place, print, width};
+pub(crate) use print::{LINE_WIDTH, width};
+use print::{Place, print};
 
 /// 연결이 없을 때 모두 맞춰 볼 방언.
 const DIALECTS: [SqlDialect; 4] = [

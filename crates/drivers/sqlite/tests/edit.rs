@@ -2,6 +2,8 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/make_sql.rs"]
+mod make_sql;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, EditSqlError, EditTarget, Execution, FixedOffset,
@@ -502,4 +504,18 @@ async fn change_after_the_comparison_is_not_overwritten() {
             "{journal}"
         );
     }
+}
+
+/// 틀(#164)은 채운 행만 넣고 바꾸고 지운다. 키로 찾는 문장은 고른 행만 읽는다.
+#[tokio::test]
+async fn made_sql_hits_its_rows() {
+    let db = Db::new(
+        "CREATE TABLE made (id INTEGER PRIMARY KEY AUTOINCREMENT, \"이름\" TEXT,
+             \"unit price\" REAL, twice REAL AS (\"unit price\" * 2));
+         CREATE TABLE made_line (order_id INT, line INT, note TEXT, PRIMARY KEY (order_id, line));
+         CREATE TABLE made_code (code TEXT PRIMARY KEY);",
+    );
+    let mut conn = connect(&db.config()).await;
+
+    make_sql::made_sql_hits_its_rows(conn.as_mut(), SqlDialect::Sqlite, "main").await;
 }

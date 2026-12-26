@@ -553,3 +553,97 @@ fn errors_follow_language() {
         "결과의 1번째 열은 테이블 열이 아니어서 편집할 수 없습니다"
     );
 }
+
+/// 결과 열 `[id, line, name, name]`, 키 `(id, line)`.
+fn composite() -> EditTarget {
+    EditTarget {
+        table: table("app", "t"),
+        columns: [
+            Some("id".into()),
+            Some("line".into()),
+            Some("name".into()),
+            Some("name".into()),
+        ]
+        .into(),
+        fills: [ColumnFill::Client; 4].into(),
+        key: [0, 1].into(),
+        auto_key: AutoKey::Unknown,
+    }
+}
+
+#[test]
+fn rows_are_read_back_by_their_keys() {
+    let second = vec![Value::Int(2), text("b"), Value::Int(3), Value::Int(4)];
+    let select = |rows: &[Vec<Value>], dialect| {
+        target(schema_of(dialect)).select_rows_sql(rows.iter().map(Vec::as_slice), dialect, &SEOUL)
+    };
+
+    assert_eq!(
+        select(&[row()], Postgres).as_deref(),
+        Ok("SELECT * FROM app.t\nWHERE id = 1")
+    );
+    for dialect in [Postgres, MySql, Sqlite, SqlServer] {
+        assert_eq!(
+            select(&[row(), second.clone()], dialect),
+            Ok(format!(
+                "SELECT * FROM {}.t\nWHERE id IN (1, 2)",
+                schema_of(dialect)
+            ))
+        );
+    }
+    assert_eq!(select(&[], Postgres), Err(EditSqlError::NoRows));
+    assert_eq!(
+        select(
+            &[
+                row(),
+                vec![Value::Null, text("b"), Value::Null, Value::Null]
+            ],
+            Sqlite
+        ),
+        Err(EditSqlError::NullKey {
+            column: "id".into()
+        })
+    );
+}
+
+/// 글자 키는 `SQLite`에서 바이트로 견준다. 열의 정렬로 견주면 `'a'`와 `'A'`가 함께 나온다.
+#[test]
+fn text_keys_are_compared_by_bytes_in_sqlite() {
+    let rows = ["a", "b"].map(|key| vec![text(key), text("n"), Value::Null, Value::Null]);
+
+    assert_eq!(
+        target("main")
+            .select_rows_sql(rows.iter().map(Vec::as_slice), Sqlite, &SEOUL)
+            .as_deref(),
+        Ok("SELECT * FROM main.t\nWHERE id COLLATE BINARY IN ('a', 'b')")
+    );
+}
+
+#[test]
+fn composite_keys_are_joined_row_by_row() {
+    let rows = [1, 2].map(|id| vec![Value::Int(id), Value::Int(9), text("n"), text("n")]);
+
+    assert_eq!(
+        composite()
+            .select_rows_sql(rows.iter().map(Vec::as_slice), Postgres, &SEOUL)
+            .as_deref(),
+        Ok("SELECT * FROM app.t\nWHERE (id = 1 AND line = 9)\n   OR (id = 2 AND line = 9)")
+    );
+}
+
+/// 키, 서버가 정하는 열, 식, 같은 열의 두 번째는 `SET`에 넣지 않는다.
+#[test]
+fn settable_columns_are_plain_table_columns() {
+    let mut target = target("app");
+    target.fills[3] = ColumnFill::Server;
+    assert_eq!(
+        (0..5).map(|col| target.settable(col)).collect::<Vec<_>>(),
+        [false, true, false, false, false]
+    );
+    assert_eq!(
+        (0..4)
+            .map(|col| composite().settable(col))
+            .collect::<Vec<_>>(),
+        [false, false, true, false]
+    );
+}

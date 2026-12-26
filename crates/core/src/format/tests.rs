@@ -251,6 +251,10 @@ fn changes_put_each_part_on_a_line() {
         "INSERT INTO t (a) SELECT b FROM u",
         "INSERT INTO t (a)\nSELECT b\nFROM u",
     );
+    check(
+        "INSERT INTO t DEFAULT VALUES RETURNING a",
+        "INSERT INTO t DEFAULT VALUES\nRETURNING a",
+    );
     check_all(
         "UPDATE t SET a=1,b=b+1 WHERE id=3",
         "UPDATE t\nSET a = 1, b = b+1\nWHERE id = 3",
