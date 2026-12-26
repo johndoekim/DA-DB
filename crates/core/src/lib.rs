@@ -88,7 +88,7 @@ pub use import::{
     CsvError, CsvField, CsvReader, CsvRecord, EmptyFields, IdentityValues, ImportBatch,
     ImportColumn, ImportPlan, ImportTarget, ImportWriter, Quoting, RowError, RowProblem,
     TargetColumn, TargetValue, UndoSupport, csv_sample, guess_header, guess_separator,
-    import_probe_sql, match_fields,
+    match_fields,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;

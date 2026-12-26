@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
-    EditTarget, Execution, FoundName, FoundRows, Link, LinkedRelation, NameQuery, NotEditable,
-    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
+    EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation, NameQuery,
+    NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
     RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, Value,
     ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation, relation_links,
     row_keys, tr,
@@ -87,6 +87,12 @@ pub enum LoadTarget {
     },
     /// 결과의 전체 행 수(#160). `sql`은 한 행 한 열의 정수를 내는 글이다([`dadb_core::server_count_sql`]).
     RowCount { sql: Arc<str> },
+    /// 파일을 넣을 테이블의 열(#169).
+    ImportTarget {
+        schema: Arc<str>,
+        relation: Arc<str>,
+        dialect: SqlDialect,
+    },
 }
 
 /// 객체 패널이 보이는 대상(#69). 트리 노드에서 만든다.
@@ -164,6 +170,8 @@ pub enum Loaded {
     Value(Option<FoundRows>),
     /// 센 행 수(#160).
     RowCount(u64),
+    /// 파일을 넣을 테이블의 열(#169). 테이블이 없으면 `None`이다.
+    ImportTarget(Option<Box<ImportTarget>>),
 }
 
 /// 결과의 셀이 온 테이블과, 그 테이블과 외래 키로 이어진 테이블들(#158).
@@ -445,7 +453,37 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .await
             .map(Loaded::Value),
         LoadTarget::RowCount { sql } => fetch_count(connection, sql).await.map(Loaded::RowCount),
+        LoadTarget::ImportTarget {
+            schema,
+            relation,
+            dialect,
+        } => fetch_import_target(connection, (schema, relation), *dialect)
+            .await
+            .map(Loaded::ImportTarget),
     }
+}
+
+/// 파일을 넣을 테이블의 열을 읽는다. 값 종류는 행 없는 결과의 열에서 얻는다.
+async fn fetch_import_target(
+    connection: &mut dyn Connection,
+    (schema, relation): (&str, &str),
+    dialect: SqlDialect,
+) -> Result<Option<Box<ImportTarget>>, QueryError> {
+    let Some(details) = connection.relation_details(schema, relation).await? else {
+        return Ok(None);
+    };
+    let sql = columns_probe_sql(schema, relation, dialect);
+    let Execution::Rows(mut rows) = connection.execute(&sql).await? else {
+        return Ok(None);
+    };
+    let target = ImportTarget::new(&details, rows.columns(), dialect);
+    let limit = ChunkLimit {
+        rows: 1,
+        bytes: 1024,
+    };
+    // 끝까지 읽어 다음 조회가 남은 응답을 받지 않게 한다.
+    while rows.next_chunk(limit).await?.is_some() {}
+    Ok(Some(Box::new(target)))
 }
 
 /// 행 수를 세는 글을 실행해 그 수를 읽는다.

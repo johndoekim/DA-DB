@@ -1,7 +1,6 @@
 //! 파일을 넣을 테이블(#169): 값을 넣을 수 있는 열과, 실패했을 때 되돌릴 수 있는지.
 
 use crate::catalog::{ColumnFill, ColumnSource, Nullability, RelationDetails};
-use crate::ident::qualified_name;
 use crate::result::{ColumnInfo, ColumnKind};
 use crate::sql_check::SqlDialect;
 
@@ -47,17 +46,8 @@ pub enum UndoSupport {
     None(Box<str>),
 }
 
-/// 열의 값 종류를 알아내는 문장. 행은 읽지 않는다.
-#[must_use]
-pub fn import_probe_sql(schema: &str, relation: &str, dialect: SqlDialect) -> String {
-    format!(
-        "SELECT * FROM {} WHERE 1 = 0",
-        qualified_name(schema, relation, dialect)
-    )
-}
-
 impl ImportTarget {
-    /// 관계 정보와 [`import_probe_sql`]의 결과 열로 만든다. 다른 열로 계산하는 열, 행 버전, `SELECT *`에 보이지 않는 열은
+    /// 관계 정보와 [`columns_probe_sql`](crate::columns_probe_sql)의 결과 열로 만든다. 다른 열로 계산하는 열, 행 버전, `SELECT *`에 보이지 않는 열은
     /// 뺀다.
     #[must_use]
     pub fn new(details: &RelationDetails, shown: &[ColumnInfo], dialect: SqlDialect) -> Self {
@@ -102,7 +92,7 @@ fn has_transactions(engine: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImportTarget, TargetValue, UndoSupport, import_probe_sql};
+    use super::{ImportTarget, TargetValue, UndoSupport};
     use crate::catalog::{
         ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, IdentityKind, Nullability,
         RelationDetails,
@@ -197,13 +187,5 @@ mod tests {
             UndoSupport::None("MyISAM".into())
         );
         assert_eq!(undo("heap", SqlDialect::Postgres), UndoSupport::Full);
-    }
-
-    #[test]
-    fn probe_reads_no_rows() {
-        assert_eq!(
-            import_probe_sql("app", "Order", SqlDialect::Postgres),
-            "SELECT * FROM app.\"Order\" WHERE 1 = 0"
-        );
     }
 }

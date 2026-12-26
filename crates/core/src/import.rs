@@ -13,4 +13,4 @@ pub use batch::{
 };
 pub use csv::{CsvError, CsvField, CsvReader, CsvRecord, Quoting, csv_sample};
 pub use guess::{guess_header, guess_separator, match_fields};
-pub use target::{ImportTarget, TargetColumn, TargetValue, UndoSupport, import_probe_sql};
+pub use target::{ImportTarget, TargetColumn, TargetValue, UndoSupport};

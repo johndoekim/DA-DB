@@ -163,6 +163,9 @@ async fn own_numbers_go_in(conn: &mut dyn Connection, dialect: SqlDialect, schem
 }
 
 /// `rows`행을 묶음으로 넣는 데 걸린 시간. 글로 돌려준다.
+///
+/// Linux에서 잰다. Windows의 Docker Desktop은 testcontainers가 연 포트를 `wslrelay.exe`로 중계하는데, 이것이 16 KB가 넘는 글을
+/// 45 ms쯤 붙잡는다. 묶음마다 그만큼 더 걸려 서버와 앱의 시간을 볼 수 없다.
 pub async fn import_time(
     conn: &mut dyn Connection,
     dialect: SqlDialect,

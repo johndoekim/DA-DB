@@ -10,7 +10,8 @@ use dadb_core::{
     TlsFailure,
 };
 
-use crate::session::SaveFailure;
+use crate::csv_file::FileError;
+use crate::session::{ImportFailure, SaveFailure};
 
 /// 에러 하나에서 남기는 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +171,21 @@ impl ErrorKind {
             SaveFailure::RowsAffected { .. } => Self::named("rows-affected"),
             SaveFailure::NotReturned { .. } => Self::named("not-returned"),
             SaveFailure::CommitRolledBack => Self::named("commit-rolled-back"),
+        }
+    }
+
+    /// 파일을 가져오지 못한 까닭. 파일의 내용은 남기지 않는다.
+    pub fn of_import(failure: &ImportFailure) -> Self {
+        match failure {
+            ImportFailure::Cancelled => Self::named("cancelled"),
+            ImportFailure::Transaction(failure) => Self::of_edit_save(failure),
+            ImportFailure::Rows { error, .. } => Self::of_query(error),
+            ImportFailure::File(FileError::Io(error)) => Self::of_file("file", error),
+            ImportFailure::File(FileError::Changed) => Self::named("file-changed"),
+            ImportFailure::File(FileError::Stopped) => Self::named("file-stopped"),
+            ImportFailure::File(FileError::Encoding { .. }) => Self::named("file-encoding"),
+            ImportFailure::File(FileError::Csv(_)) => Self::named("file-csv"),
+            ImportFailure::File(FileError::Row(_)) => Self::named("file-row"),
         }
     }
 }

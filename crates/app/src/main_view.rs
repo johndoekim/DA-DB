@@ -56,6 +56,7 @@ use crate::connection_panel::{
     PANEL_MAX_WIDTH, PanelEvent, connect_error_text, panel_min_width, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
+use crate::csv_import::CsvImportForm;
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
 use crate::dialog_style::{footer_gap, main_action, open_dialog};
 use crate::driver_choice::DriverChoice;
@@ -113,6 +114,7 @@ use crate::view_reuse::reuse_unchanged;
 use crate::window_place::saved_place;
 
 mod crash_note;
+mod csv_import;
 mod definition;
 mod header;
 mod linked;
@@ -123,6 +125,7 @@ mod server_search;
 mod total;
 mod update_note;
 
+use csv_import::IMPORT_BUSY_TEXT;
 use header::{HeaderContent, WorkHeader};
 use plan::PLAN_KEY;
 
@@ -714,6 +717,7 @@ impl MainView {
                 self.insert_statement(sql, *dialect, window, cx);
             }
             PanelEvent::InsertTemplate(request) => self.insert_template(request, window, cx),
+            PanelEvent::ImportCsv(request) => Self::ask_csv(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
             PanelEvent::FindData { live, start } => {
@@ -1295,6 +1299,12 @@ impl MainView {
             });
             return false;
         }
+        if self.importing_on(key).is_some() {
+            results.update(cx, |results, cx| {
+                results.set_problem(IMPORT_BUSY_TEXT.get(), cx);
+            });
+            return false;
+        }
         // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
         // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
@@ -1505,17 +1515,20 @@ impl MainView {
             .then(|| (session.handle(), last.run))
     }
 
-    /// 모든 연결에서 취소 버튼이 보이는 실행들과 답을 기다리는 셀 편집 저장(#71).
+    /// 모든 연결에서 취소 버튼이 보이는 실행들과 답을 기다리는 셀 편집 저장(#71), CSV 가져오기(#169).
     fn active_runs(&self, cx: &App) -> Vec<(SessionHandle, RunId)> {
         self.lives
             .iter()
             .flat_map(|live| {
-                let saving = live
-                    .session
-                    .as_ref()
-                    .zip(live.saving.as_ref())
-                    .map(|(session, saving)| (session.handle(), saving.run));
-                self.active_run(live.key, cx).into_iter().chain(saving)
+                let saving = live.saving.as_ref().map(|saving| saving.run);
+                let importing = live.importing.as_ref().map(|importing| importing.run);
+                let waiting = live.session.as_ref().into_iter().flat_map(move |session| {
+                    [saving, importing]
+                        .into_iter()
+                        .flatten()
+                        .map(|run| (session.handle(), run))
+                });
+                self.active_run(live.key, cx).into_iter().chain(waiting)
             })
             .collect()
     }
@@ -2058,7 +2071,7 @@ impl MainView {
     }
 
     /// `key` 연결을 버리면(다시 연결, 끊기, 삭제, 창 닫기) 잃는 작업. 실행 중인 쓰기(답을 기다리는 셀 편집 저장
-    /// 포함)는 취소되고, 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다. 그
+    /// 포함)와 CSV 가져오기는 취소되고, 커밋하지 않은 트랜잭션은 서버가 롤백한다. 트랜잭션 상태는 이 순간 드라이버가 본 값이다. 그
     /// 연결을 쓰는 탭들의 저장하지 않은 셀 편집도 버린다(#71). 연결이 끊긴 뒤에도 남은 편집이라 세션이 없어도 센다.
     fn losing_work(&self, key: LiveKey, cx: &App) -> Option<LosingWork> {
         let live = self.live(key)?;
@@ -2071,7 +2084,8 @@ impl MainView {
                 self.running_sql(key, cx)
                     .into_iter()
                     .chain(draining.as_deref())
-                    .chain(live.saving.as_ref().map(|saving| saving.first.as_str())),
+                    .chain(live.saving.as_ref().map(|saving| saving.first.as_str()))
+                    .chain(live.importing.as_ref().map(|import| import.sql.as_str())),
                 session.transaction(),
             )
         });
@@ -3265,7 +3279,7 @@ impl MainView {
         }
     }
 
-    /// 결과 패널의 실행이 아닌 일의 답(셀 편집 저장, 커밋·롤백, 커밋 방식 바꾸기)이면 받아 처리하고 `true`.
+    /// 결과 패널의 실행이 아닌 일의 답(셀 편집 저장, CSV 가져오기, 커밋·롤백, 커밋 방식 바꾸기)이면 받아 처리하고 `true`.
     fn answer_command(
         &mut self,
         key: LiveKey,
@@ -3275,6 +3289,9 @@ impl MainView {
     ) -> bool {
         if let SessionEvent::Saved { run, result } = event {
             self.answer_save(key, *run, result, window, cx);
+            return true;
+        }
+        if self.answer_import(key, event, cx) {
             return true;
         }
         // 커밋·롤백과 커밋 방식 바꾸기의 답은 결과 패널의 실행이 아니다. 단추를 누른 탭의 알림 줄에 보인다(#63).
@@ -3510,6 +3527,9 @@ impl MainView {
         if live.saving.as_ref().is_some_and(|saving| saving.tab == tab) {
             return Err(EDIT_SAVING_TEXT.get().into());
         }
+        if live.importing.is_some() {
+            return Err(IMPORT_BUSY_TEXT.get().into());
+        }
         if let Some(label) = self.busy_elsewhere(key, tab, cx) {
             return Err(save_busy_elsewhere_text(&label).into());
         }
@@ -3655,10 +3675,11 @@ impl MainView {
         else {
             return None;
         };
-        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령이나 셀 편집 저장(#71)의 답을 기다리면 누를
-        // 수 없다.
+        // 실행 중(첫 응답 대기, 취소 중, CSV로 이어 받는 중)이거나 앞 명령, 셀 편집 저장(#71), CSV 가져오기(#169)의 답을
+        // 기다리면 누를 수 없다.
         let working = live.transaction_command.is_some()
             || live.saving.is_some()
+            || live.importing.is_some()
             || self
                 .results_on(key, cx)
                 .iter()
@@ -3829,6 +3850,10 @@ impl MainView {
         live.catalog = None;
         live.transaction_command = None;
         live.saving = None;
+        if let Some(importing) = live.importing.take() {
+            // 답이 오지 않는다. 창에 그렇게 보인다.
+            importing.form.update(cx, CsvImportForm::lose);
+        }
         self.workspace
             .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
         // 버린 세션의 실행에는 이벤트가 더 오지 않는다. 결과 패널이 실행 중에 머물지 않게 끝낸다.
@@ -5008,6 +5033,7 @@ mod tests {
     mod confirm_keys;
     mod connection_test;
     mod crash_note;
+    mod csv_import;
     mod databases;
     mod definition;
     mod dialogs;

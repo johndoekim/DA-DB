@@ -28,7 +28,10 @@ use crate::cell_edit::save_script;
 use crate::live::LiveKey;
 use crate::query_state::{query_error_text, save_text};
 use crate::run_text::RunText;
-use crate::session::{EarlierResult, RunId, SaveError, SaveFailure, Saved, SessionEvent};
+use crate::session::{
+    EarlierResult, ImportError, ImportFailure, Imported, RunId, SaveError, SaveFailure, Saved,
+    SessionEvent,
+};
 
 /// 실행 하나에서 글을 남기는 문장 수.
 pub const MAX_RECORDED_STATEMENTS: usize = 1_000;
@@ -193,6 +196,19 @@ impl HistoryRecorder {
         )
     }
 
+    /// 파일 가져오기를 시작한다(#169). `sql`은 값을 뺀 글이고, 결과는 `Imported`로 온다.
+    pub fn start_import(
+        &mut self,
+        key: LiveKey,
+        info: RunInfo,
+        sql: &str,
+        now_ms: i64,
+    ) -> Vec<HistoryEntry> {
+        let prepared = vec![Prepared::new(sql, info.dialect)];
+        let current = Some(Pending::new(0, now_ms));
+        self.push(key, RunState::new(info, prepared, 1, current))
+    }
+
     fn push(&mut self, key: LiveKey, state: RunState) -> Vec<HistoryEntry> {
         let open = self.runs.iter().filter(|(open, _)| *open == key).count();
         let mut ended = Vec::new();
@@ -319,6 +335,7 @@ impl RunState {
             SessionEvent::ResultEnd { .. }
             | SessionEvent::Queued { .. }
             | SessionEvent::CommitModeSet { .. }
+            | SessionEvent::Importing { .. }
             | SessionEvent::CancelNotice { .. }
             | SessionEvent::Messages { .. } => {
                 return (None, After::Running);
@@ -327,6 +344,7 @@ impl RunState {
                 let count = self.count;
                 self.finish(|_, text| saved(result, count, text))
             }
+            SessionEvent::Imported { result, .. } => self.finish(|_, _| imported(result)),
             // 탭 상한을 넘어 보지 못한 결과가 있으면 행이 더 있었다.
             SessionEvent::End { .. } => self.finish(|pending, _| HistoryResult::Rows {
                 rows: pending.rows,
@@ -460,6 +478,31 @@ fn saved(result: &Result<Saved, Box<SaveError>>, count: usize, text: ErrorText) 
         ) => failure(error, 0, text),
         _ => HistoryResult::Failed {
             message: HistoryEntry::clip_error(&save_text(result, count)),
+        },
+    }
+}
+
+/// 파일 가져오기의 결과(#169). 서버의 오류 문구에는 파일의 값이 들 수 있어 코드만 남긴다.
+fn imported(result: &Result<Imported, Box<ImportError>>) -> HistoryResult {
+    let error = match result {
+        Ok(imported) => {
+            return HistoryResult::Command {
+                rows: Some(imported.inserted.unwrap_or(imported.rows)),
+            };
+        }
+        Err(error) => error,
+    };
+    match &error.failure {
+        ImportFailure::Cancelled => HistoryResult::Cancelled { rows: 0 },
+        ImportFailure::Rows { error, .. }
+        | ImportFailure::Transaction(SaveFailure::Wrap(error) | SaveFailure::Commit(error)) => {
+            failure(error, 0, ErrorText::CodesOnly)
+        }
+        ImportFailure::Transaction(SaveFailure::CommitRolledBack) => {
+            HistoryResult::CommitRolledBack
+        }
+        ImportFailure::Transaction(_) | ImportFailure::File(_) => HistoryResult::Failed {
+            message: HIDDEN_ERROR.get().to_owned(),
         },
     }
 }

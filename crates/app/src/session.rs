@@ -5,6 +5,7 @@
 //! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
 //! 시작한다.
 
+mod import;
 mod messages;
 
 use std::future::Future;
@@ -31,6 +32,7 @@ use crate::run_guard::{CloseHow, close_rule};
 use crate::runtime::{self, DbTask};
 use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 
+pub use self::import::{ImportError, ImportFailure, ImportJob, Imported};
 use self::messages::MessageRelay;
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
@@ -146,6 +148,13 @@ pub enum SessionEvent {
     Saved {
         run: RunId,
         result: Result<Saved, Box<SaveError>>,
+    },
+    /// 파일 가져오기(#169)가 묶음 하나를 넣었다. `rows`는 지금까지 넣은 행, `read`는 읽은 파일의 바이트다.
+    Importing { run: RunId, rows: u64, read: u64 },
+    /// 파일 가져오기가 끝났다(#169). 실패면 되돌린 결과도 든다.
+    Imported {
+        run: RunId,
+        result: Result<Imported, Box<ImportError>>,
     },
     /// 이 실행의 취소 요청이 느렸거나 실패했다(#75, 22-14). 실행이 끝난 뒤에 올 수 있다. 실행 상태는 바꾸지 않는다.
     CancelNotice { run: RunId, report: CancelReport },
@@ -273,6 +282,8 @@ impl SessionEvent {
             | Self::Finished { run, .. }
             | Self::Earlier { run, .. }
             | Self::Saved { run, .. }
+            | Self::Importing { run, .. }
+            | Self::Imported { run, .. }
             | Self::CancelNotice { run, .. }
             | Self::Messages { run, .. } => *run,
         }
@@ -308,6 +319,10 @@ enum Command {
     Save {
         run: RunId,
         job: Box<SaveJob>,
+    },
+    Import {
+        run: RunId,
+        job: Box<ImportJob>,
     },
 }
 
@@ -820,6 +835,15 @@ impl SessionHandle {
         });
     }
 
+    /// 파일에서 읽은 묶음들을 한 트랜잭션으로 넣는다(#169). 순서와 감싸는 방법은 [`Self::save`]와 같다. 묶음마다
+    /// [`SessionEvent::Importing`]을, 끝나면 [`SessionEvent::Imported`]를 보낸다.
+    pub fn import(&self, run: RunId, job: ImportJob) {
+        self.send(Command::Import {
+            run,
+            job: Box::new(job),
+        });
+    }
+
     /// `run` 실행을 취소하고, 나간 취소 요청이 서버에 닿을 때까지 최대 `limit` 기다린다. 창을 닫을 때
     /// 쓴다. 돌려준 future는 어느 실행기에서나 기다릴 수 있다(기다리는 일은 tokio에서 한다).
     pub fn cancel_and_wait(&self, run: RunId, limit: Duration) -> impl Future<Output = ()> + use<> {
@@ -1013,6 +1037,12 @@ async fn serve_session(
                 exchange.begin_messages(run);
                 let result = save(&mut *connection, run, &job, &exchange).await;
                 exchange.send(SessionEvent::Saved { run, result });
+                continue;
+            }
+            Command::Import { run, job } => {
+                exchange.begin_messages(run);
+                let result = import::import(&mut *connection, run, *job, &exchange).await;
+                exchange.send(SessionEvent::Imported { run, result });
                 continue;
             }
             Command::NextChunk { .. } | Command::Close { .. } => continue,
@@ -1251,19 +1281,12 @@ async fn find_conflicts(
     Ok(conflicts)
 }
 
-/// 셀 편집 문장들을 저장한다(#71, 수행계획서 3.5).
-///
-/// 바꾸기 전에 지금 값을 받은 값과 견준다(#121). 다른 행이 있으면 바꾸는 문장을 보내지 않고 되돌린다.
-///
-/// 트랜잭션 밖이면 `BEGIN`으로 열고(자동 커밋이면 끝에 `COMMIT`), 트랜잭션 안이면 저장점 안에서 한다. 문장마다 영향받은
-/// 행이 1이어야 한다. 실패하거나 취소되면 되돌린다([`undo_save`]). 감싸기와 저장 문장은 사용자의 취소를 받고, 커밋 앞에서
-/// 취소를 한 번 더 본다.
-async fn save(
+/// 지금 트랜잭션 상태와 커밋 방식에 맞게 트랜잭션이나 저장점을 연다. 열지 못했으면 바꾼 것이 없다.
+async fn open_wrap(
     connection: &mut dyn Connection,
     run: RunId,
-    job: &SaveJob,
     exchange: &Exchange<'_>,
-) -> Result<Saved, Box<SaveError>> {
+) -> Result<(SaveWrap, EditTransaction), Box<SaveError>> {
     let nothing = |failure| {
         Box::new(SaveError {
             failure,
@@ -1296,6 +1319,50 @@ async fn save(
         Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
         Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
     }
+    Ok((wrap, wrap_sql))
+}
+
+/// 문장이 모두 맞았다. [`open_wrap`]이 연 것을 닫는다(자동 커밋이면 커밋). 실패하면 부른 쪽이 되돌린다.
+async fn close_wrap(
+    connection: &mut dyn Connection,
+    run: RunId,
+    (wrap, wrap_sql): (SaveWrap, EditTransaction),
+    exchange: &Exchange<'_>,
+) -> Result<SaveOutcome, SaveFailure> {
+    let Some(close) = wrap.close(wrap_sql) else {
+        return Ok(wrap.outcome());
+    };
+    match send_save_sql(connection, (run, close), SaveStep::Forward, exchange).await {
+        Ok(Ok(Sent::Command {
+            outcome: CommandOutcome::CommitRolledBack,
+            ..
+        })) => Err(SaveFailure::CommitRolledBack),
+        // 바깥 트랜잭션이 남았다(SQL Server의 `COMMIT`은 가장 안쪽 하나만 닫는다).
+        Ok(Ok(Sent::Command {
+            outcome: CommandOutcome::CommitLeftOpen,
+            ..
+        })) => Ok(SaveOutcome::InTransaction),
+        Ok(Ok(_)) => Ok(wrap.outcome()),
+        Ok(Err(error)) => Err(SaveFailure::Commit(error)),
+        Err(NotSent::Cancelled) => Err(SaveFailure::Cancelled),
+        Err(NotSent::Closed) => Err(SaveFailure::Commit(session_closed())),
+    }
+}
+
+/// 셀 편집 문장들을 저장한다(#71, 수행계획서 3.5).
+///
+/// 바꾸기 전에 지금 값을 받은 값과 견준다(#121). 다른 행이 있으면 바꾸는 문장을 보내지 않고 되돌린다.
+///
+/// 트랜잭션 밖이면 `BEGIN`으로 열고(자동 커밋이면 끝에 `COMMIT`), 트랜잭션 안이면 저장점 안에서 한다. 문장마다 영향받은
+/// 행이 1이어야 한다. 실패하거나 취소되면 되돌린다([`undo_save`]). 감싸기와 저장 문장은 사용자의 취소를 받고, 커밋 앞에서
+/// 취소를 한 번 더 본다.
+async fn save(
+    connection: &mut dyn Connection,
+    run: RunId,
+    job: &SaveJob,
+    exchange: &Exchange<'_>,
+) -> Result<Saved, Box<SaveError>> {
+    let (wrap, wrap_sql) = open_wrap(connection, run, exchange).await?;
     let mut rows = Vec::new();
     let failure = 'saving: {
         match find_conflicts(connection, run, job, exchange).await {
@@ -1333,24 +1400,9 @@ async fn save(
                 Err(rows) => break 'saving SaveFailure::RowsAffected { index, rows },
             }
         }
-        let saved = |outcome| Saved { outcome, rows };
-        let Some(close) = wrap.close(wrap_sql) else {
-            return Ok(saved(wrap.outcome()));
-        };
-        match send_save_sql(connection, (run, close), SaveStep::Forward, exchange).await {
-            Ok(Ok(Sent::Command {
-                outcome: CommandOutcome::CommitRolledBack,
-                ..
-            })) => SaveFailure::CommitRolledBack,
-            // 바깥 트랜잭션이 남았다(SQL Server의 `COMMIT`은 가장 안쪽 하나만 닫는다).
-            Ok(Ok(Sent::Command {
-                outcome: CommandOutcome::CommitLeftOpen,
-                ..
-            })) => return Ok(saved(SaveOutcome::InTransaction)),
-            Ok(Ok(_)) => return Ok(saved(wrap.outcome())),
-            Ok(Err(error)) => SaveFailure::Commit(error),
-            Err(NotSent::Cancelled) => SaveFailure::Cancelled,
-            Err(NotSent::Closed) => SaveFailure::Commit(session_closed()),
+        match close_wrap(connection, run, (wrap, wrap_sql), exchange).await {
+            Ok(outcome) => return Ok(Saved { outcome, rows }),
+            Err(failure) => failure,
         }
     };
     let undo = undo_save(connection, run, (wrap, wrap_sql), exchange).await;
@@ -1790,7 +1842,8 @@ async fn execute(
             next @ (Command::Execute { .. }
             | Command::SetCommitMode { .. }
             | Command::Finish { .. }
-            | Command::Save { .. }) => {
+            | Command::Save { .. }
+            | Command::Import { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
                 return close_open(&mut *results.stream, (run, sql), how, Some(next), exchange)
@@ -1849,7 +1902,11 @@ async fn close_open(
         }
         // 줄 선 실행과 저장은 사용자가 취소할 수 있다(저장 단추 옆 취소, #71).
         let queued = match &next {
-            Some(Command::Execute { run, .. } | Command::Save { run, .. }) => Some(*run),
+            Some(
+                Command::Execute { run, .. }
+                | Command::Save { run, .. }
+                | Command::Import { run, .. },
+            ) => Some(*run),
             _ => None,
         };
         tokio::select! {
@@ -1868,6 +1925,10 @@ async fn close_open(
                                 undo: Undo::Nothing,
                             })),
                         },
+                        Some(Command::Import { .. }) => SessionEvent::Imported {
+                            run,
+                            result: Err(ImportError::cancelled()),
+                        },
                         _ => SessionEvent::Failed {
                             run,
                             error: QueryError::Cancelled,
@@ -1881,7 +1942,8 @@ async fn close_open(
                 Some(command @ (Command::Execute { .. }
                 | Command::SetCommitMode { .. }
                 | Command::Finish { .. }
-                | Command::Save { .. })) => {
+                | Command::Save { .. }
+                | Command::Import { .. })) => {
                     if how == CloseHow::Cancel {
                         // 취소는 위에서 보냈다. 다음 문장은 그 취소가 서버에 닿은 뒤에 시작하고(CancelGate::begin), 남은
                         // 행은 드라이버가 버린다.
@@ -2157,6 +2219,7 @@ mod tests {
     use crate::run_guard::CloseHow;
     use crate::tunnel::{TunnelOpener, TunnelRequest};
 
+    mod import;
     mod save;
 
     const RUN: RunId = RunId(1);
@@ -3282,6 +3345,8 @@ mod tests {
             SessionEvent::Finished { .. } => "finished",
             SessionEvent::Earlier { .. } => "earlier",
             SessionEvent::Saved { .. } => "saved",
+            SessionEvent::Importing { .. } => "importing",
+            SessionEvent::Imported { .. } => "imported",
             SessionEvent::CancelNotice { .. } => "cancel-notice",
             SessionEvent::Messages { .. } => "messages",
         }
