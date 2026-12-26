@@ -12,8 +12,8 @@ use dadb_core::{
     BoxError, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind,
     DatabaseInfo, ForeignTarget, FoundKind, FoundName, GroupParent, IndexKey, NameQuery, NameScope,
     Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError,
-    ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
-    TriggerTiming, rank_names, tr_format,
+    ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo, SchemaMap, TableLink,
+    TriggerEvent, TriggerTiming, rank_names, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -153,30 +153,97 @@ pub(crate) async fn columns(
         &[(&schema, Type::TEXT), (&relation, Type::TEXT)],
     )
     .await?;
-    rows.iter()
+    rows.iter().map(|row| column_meta(row, 0)).collect()
+}
+
+/// `row`의 `first`번째 칸부터 놓인 열 정보: 이름, 타입, NOT NULL, 기본 키, 서버가 값을 정하는지.
+fn column_meta(row: &tokio_postgres::Row, first: usize) -> Result<ColumnMeta, QueryError> {
+    let not_null: bool = row.try_get(first + 2).map_err(unexpected)?;
+    let primary: bool = row.try_get(first + 3).map_err(unexpected)?;
+    let server: bool = row.try_get(first + 4).map_err(unexpected)?;
+    Ok(ColumnMeta {
+        name: text(row, first)?.into(),
+        type_name: text(row, first + 1)?.into(),
+        nullability: if not_null {
+            Nullability::NotNull
+        } else {
+            Nullability::Nullable
+        },
+        key: if primary {
+            ColumnKey::Primary
+        } else {
+            ColumnKey::Plain
+        },
+        fill: ColumnFill::from_server(server),
+    })
+}
+
+/// 스키마의 모든 테이블의 열(#173). 앞 칸은 테이블의 이름이고 나머지는 [`COLUMNS_SQL`]과 같다.
+const MAP_COLUMNS_SQL: &str = "SELECT c.relname::text, a.attname::text, \
+            pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+            EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                    WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)), \
+            a.attidentity <> '' \
+              OR COALESCE(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') <> '' \
+     FROM pg_catalog.pg_attribute a \
+     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f') AND NOT c.relispartition \
+       AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY c.oid, a.attnum";
+
+/// 한쪽이 그 스키마에 있는 외래 키(#173). 파티션의 외래 키는 부모의 것 하나로 본다([`CONSTRAINTS_SQL`]의 `conparentid`).
+/// 파티션에만 건 것은 그 파티션이 그림에 없어 뺀다.
+const MAP_LINKS_SQL: &str = "SELECT n.nspname::text, c.relname::text, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord), \
+            fn.nspname::text, fc.relname::text, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord) \
+     FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
+     JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+     WHERE (n.nspname = $1 OR fn.nspname = $1) AND con.contype = 'f' AND con.conparentid = 0 \
+       AND NOT c.relispartition AND NOT fc.relispartition \
+     ORDER BY n.nspname, c.relname, con.conname";
+
+pub(crate) async fn schema_map(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    schema: &str,
+) -> Result<SchemaMap, QueryError> {
+    let relations = relations(client, cancel, schema).await?;
+    let schema: [(&(dyn ToSql + Sync), Type); 1] = [(&schema, Type::TEXT)];
+    let columns = query(client, cancel, MAP_COLUMNS_SQL, &schema)
+        .await?
+        .iter()
+        .map(|row| Ok((text(row, 0)?.into(), column_meta(row, 1)?)))
+        .collect::<Result<Vec<_>, QueryError>>()?;
+    let links = query(client, cancel, MAP_LINKS_SQL, &schema)
+        .await?
+        .iter()
         .map(|row| {
-            let name: String = row.try_get(0).map_err(unexpected)?;
-            let type_name: String = row.try_get(1).map_err(unexpected)?;
-            let not_null: bool = row.try_get(2).map_err(unexpected)?;
-            let primary: bool = row.try_get(3).map_err(unexpected)?;
-            let server: bool = row.try_get(4).map_err(unexpected)?;
-            Ok(ColumnMeta {
-                name: name.into(),
-                type_name: type_name.into(),
-                nullability: if not_null {
-                    Nullability::NotNull
-                } else {
-                    Nullability::Nullable
+            Ok(TableLink {
+                schema: text(row, 0)?.into(),
+                table: text(row, 1)?.into(),
+                columns: texts(row, 2)?,
+                target: ForeignTarget {
+                    schema: text(row, 3)?.into(),
+                    relation: text(row, 4)?.into(),
+                    columns: texts(row, 5)?,
                 },
-                key: if primary {
-                    ColumnKey::Primary
-                } else {
-                    ColumnKey::Plain
-                },
-                fill: ColumnFill::from_server(server),
             })
         })
-        .collect()
+        .collect::<Result<_, QueryError>>()?;
+    Ok(SchemaMap::of(relations, columns, links))
 }
 
 /// 결과 열마다 출처의 이름(#70). 번호 출처만 카탈로그를 한 번 조회해 찾고, 번호 출처가 없으면 조회하지 않는다.

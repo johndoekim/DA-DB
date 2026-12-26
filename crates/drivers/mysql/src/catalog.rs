@@ -11,10 +11,10 @@ use std::fmt::Write as _;
 
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution,
-    ForeignTarget, FoundKind, FoundName, GroupParent, IndexKey, NameQuery, NameScope, Nullability,
-    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationInfo,
-    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, Value, rank_names,
-    sort_objects, tr,
+    ForeignTarget, FoundKind, FoundName, GroupParent, IndexKey, LinkRow, NameQuery, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, ReferencingKey,
+    RelationInfo, RelationKind, RoutineKind, SchemaInfo, SchemaMap, TriggerEvent, TriggerTiming,
+    Value, links_of, rank_names, sort_objects, tr,
 };
 
 use crate::connection::MySqlConnection;
@@ -511,6 +511,57 @@ pub(crate) async fn referencing_keys(
         }
     })
     .collect())
+}
+
+/// 스키마의 모든 테이블과 뷰의 열(#173). 앞의 칸은 [`columns_sql`]과 같고 마지막이 테이블이다.
+fn map_columns_sql(schema: &str) -> String {
+    format!(
+        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA, TABLE_NAME \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} ORDER BY ORDINAL_POSITION",
+        name_literal(schema)
+    )
+}
+
+/// 한쪽이 그 스키마에 있는 외래 키의 열(#173).
+fn map_links_sql(schema: &str) -> String {
+    format!(
+        "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, \
+                REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+         FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE (TABLE_SCHEMA = {schema} OR REFERENCED_TABLE_SCHEMA = {schema}) \
+           AND REFERENCED_TABLE_NAME IS NOT NULL \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+        schema = name_literal(schema)
+    )
+}
+
+pub(crate) async fn schema_map(
+    conn: &mut MySqlConnection,
+    schema: &str,
+) -> Result<SchemaMap, QueryError> {
+    let relations = relations(conn, schema).await?;
+    let columns = text_rows(conn, &map_columns_sql(schema)).await?;
+    let columns = columns.iter().filter_map(|row| {
+        let extra = cell(row, 4).unwrap_or_default();
+        Some((cell(row, 5)?.into(), column_meta(row, extra)?))
+    });
+    let links = text_rows(conn, &map_links_sql(schema)).await?;
+    let links = links_of(links.iter().filter_map(|row| {
+        let end = |first: usize| -> Option<[Box<str>; 3]> {
+            Some([
+                cell(row, first)?.into(),
+                cell(row, first + 1)?.into(),
+                cell(row, first + 2)?.into(),
+            ])
+        };
+        Some(LinkRow {
+            // 외래 키의 이름은 스키마 안에서 하나다. MariaDB 12부터는 테이블 안에서 하나다.
+            key: (cell(row, 1)?, cell(row, 2)?, cell(row, 0)?),
+            from: end(1)?,
+            to: end(4)?,
+        })
+    }));
+    Ok(SchemaMap::of(relations, columns, links))
 }
 
 pub(crate) type TextRow = Vec<Option<Box<str>>>;

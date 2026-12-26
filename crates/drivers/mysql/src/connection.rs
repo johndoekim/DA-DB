@@ -15,8 +15,8 @@ use dadb_core::{
     Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog, NameQuery,
     NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion, QueryError,
     ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    ServerError, ServerMessage, SqlDialect, TableShape, TransactionStatus, TransactionWatch,
-    Transport, Value, is_read_only_sql, tr,
+    SchemaMap, ServerError, ServerMessage, SqlDialect, TableShape, TransactionStatus,
+    TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -597,6 +597,10 @@ impl Connection for MySqlConnection {
         table: &str,
     ) -> Result<Option<TableShape>, QueryError> {
         ddl::table_shape(self, schema, table).await
+    }
+
+    async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
+        catalog::schema_map(self, schema).await
     }
 }
 

@@ -76,14 +76,14 @@ use std::time::Duration;
 use dadb_core::{
     AccessMode, BackupTools, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo,
     ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection,
-    ConnectionConfig, CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver,
-    Execution, FoundKind, FoundName, GroupLevel, GroupParent, MessageLog, NameQuery, NameScope,
-    NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
-    ServerMessage, SqlDialect, SshFailure, TableShape, Target, TargetForm, Time, TimestampTz,
-    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
-    begins_implicitly, rank_names,
+    ConnectionConfig, ConstraintKind, CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl,
+    DdlTarget, Driver, Execution, FoundKind, FoundName, GroupLevel, GroupParent, MessageLog,
+    NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
+    RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
+    SchemaMap, ServerError, ServerMessage, SqlDialect, SshFailure, TableLink, TableShape, Target,
+    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
+    Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -1154,6 +1154,52 @@ impl Connection for FakeConnection {
             comment: details.comment,
             columns: details.columns.into_iter().map(Into::into).collect(),
         }))
+    }
+
+    /// 관계(`relations`)와 그 열(`columns`), 제약(`objects`)의 외래 키를 모은다.
+    async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
+        self.catalog_call(format!("map:{schema}")).await?;
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        let catalog = self.catalog();
+        let relations = catalog.relations.get(schema).cloned().unwrap_or_default();
+        let columns: Vec<_> = catalog
+            .columns
+            .iter()
+            .filter(|((of, _), _)| of == schema)
+            .flat_map(|((_, table), columns)| {
+                columns
+                    .iter()
+                    .map(|column| (table.as_str().into(), column.clone()))
+            })
+            .collect();
+        let mut links: Vec<TableLink> = catalog
+            .objects
+            .iter()
+            .flat_map(|((from, table, _), objects)| {
+                objects.iter().filter_map(move |object| {
+                    let ObjectDetail::Constraint {
+                        kind: ConstraintKind::ForeignKey(target),
+                        columns,
+                    } = &object.detail
+                    else {
+                        return None;
+                    };
+                    Some(TableLink {
+                        schema: from.as_str().into(),
+                        table: table.as_deref()?.into(),
+                        columns: columns.clone(),
+                        target: target.clone(),
+                    })
+                })
+            })
+            .filter(|link| &*link.schema == schema || &*link.target.schema == schema)
+            .collect();
+        links.sort_by(|a, b| {
+            (&a.schema, &a.table, &a.columns).cmp(&(&b.schema, &b.table, &b.columns))
+        });
+        Ok(SchemaMap::of(relations, columns, links))
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
