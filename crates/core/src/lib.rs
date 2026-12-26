@@ -15,6 +15,7 @@ mod edit;
 mod error;
 mod export;
 mod filter;
+mod format;
 mod ident;
 mod lang;
 mod links;
@@ -70,6 +71,7 @@ pub use export::{
     write_xlsx_header, xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
+pub use format::{FormatEdit, FormatGap, FormatOutcome, format_sql};
 pub use ident::{
     PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name, table_select,
 };

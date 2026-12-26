@@ -3,6 +3,9 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[path = "../../../core/tests/common/format_samples.rs"]
+mod format_samples;
+
 #[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
 #[path = "../../../core/tests/common/server_filter.rs"]
 mod server_filter;
@@ -488,6 +491,28 @@ async fn server_sort_sql_runs_on_sqlite() {
     )
     .await;
     assert_eq!(rows[0], [Value::Int(3)]);
+}
+
+/// 정리한 SQL(#162)은 처음 글과 같은 결과를 낸다.
+#[tokio::test]
+async fn formatted_sql_gives_the_same_rows() {
+    let db = Db::new("");
+    let mut conn = connect(&db.config()).await;
+    let conn = conn.as_mut();
+    for sql in format_samples::SETUP {
+        command(conn, sql).await;
+    }
+    let extra = [
+        "select [id],\"name\",`amount`,x'0a',1.5e-3,'a'||-1||id from fmt_t where name glob'a*'and id is not 2 order by id limit 5 offset 0",
+        "select id,name->>'$',iif(id>0,'p','n') from (select id,'{\"a\":1}'as name from fmt_t) order by id",
+    ];
+    for (before, after) in format_samples::pairs(SqlDialect::Sqlite, &extra) {
+        assert_eq!(
+            all_rows(conn, &after).await,
+            all_rows(conn, &before).await,
+            "{after}"
+        );
+    }
 }
 
 /// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.

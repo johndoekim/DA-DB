@@ -1,6 +1,9 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[path = "../../../core/tests/common/format_samples.rs"]
+mod format_samples;
+
 #[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
 #[path = "../../../core/tests/common/server_filter.rs"]
 mod server_filter;
@@ -469,6 +472,30 @@ async fn server_sort_sql_runs_on_postgres() {
     )
     .await;
     assert_eq!(first(&rows), Some(Value::Int(3)));
+}
+
+/// 정리한 SQL(#162)은 처음 글과 같은 결과를 낸다.
+#[tokio::test(flavor = "multi_thread")]
+async fn formatted_sql_gives_the_same_rows() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    for sql in format_samples::SETUP {
+        command(conn, sql).await;
+    }
+    let extra = [
+        r#"select 1.5e-3,'{"a":{"b":"c d"}}'::jsonb->'a'->>'b',array[1,2]@>array[2],(array[5,6,7])[2:3],'x'||-1::text"#,
+        "select 'a'\n 'b' as joined,$q$ select  1 ,2 $q$,E'it\\'s  x',B'101'::int,date'2026-01-01'",
+        "select distinct on(day) day,id from fmt_t where day is distinct from 'x' order by day nulls last,id desc limit 3 offset 0",
+        "select string_agg(name,', 'order by id) filter(where amount>-5 and name<>''),extract(year from timestamp'2026-01-01') from fmt_t",
+    ];
+    for (before, after) in format_samples::pairs(SqlDialect::Postgres, &extra) {
+        assert_eq!(
+            all_rows(conn, &after).await,
+            all_rows(conn, &before).await,
+            "{after}"
+        );
+    }
 }
 
 /// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.

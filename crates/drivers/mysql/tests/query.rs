@@ -3,6 +3,9 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[path = "../../../core/tests/common/format_samples.rs"]
+mod format_samples;
+
 #[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
 #[path = "../../../core/tests/common/server_filter.rs"]
 mod server_filter;
@@ -38,6 +41,7 @@ async fn checks(server: Server) {
     session_settings_are_applied(conn).await;
     server_sort_sql_runs(conn, server).await;
     server_filter_matches_app_filter(conn).await;
+    formatted_sql_gives_the_same_rows(conn).await;
     insert_export_round_trips(conn).await;
     // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
     if !server.is_mariadb() {
@@ -417,6 +421,25 @@ async fn server_sort_sql_runs(conn: &mut dyn Connection, server: Server) {
     let rows = server_sorted(conn, values, 1, SortDirection::Ascending).await;
     assert_eq!(rows[0], [Value::Int(3), text("a")]);
     command(conn, "DROP TABLE sort_t").await;
+}
+
+/// 정리한 SQL(#162)은 처음 글과 같은 결과를 낸다.
+async fn formatted_sql_gives_the_same_rows(conn: &mut dyn Connection) {
+    for sql in format_samples::SETUP {
+        command(conn, sql).await;
+    }
+    let extra = [
+        "select COUNT(*),`name`,\"a  from\" 'b',@n:=1,1<=>null,-1- -1 /*!50001 ,2 */ from fmt_t where @m is null group by name order by name # end",
+        "select left(name,1),ifnull(amount,0)div 1,5%3,1|2 from fmt_t where not id<=>2 order by id limit 2,2",
+        "select sql_no_cache id from fmt_t use index() where name regexp'^a' order by id lock in share mode",
+    ];
+    for (before, after) in format_samples::pairs(SqlDialect::MySql, &extra) {
+        assert_eq!(
+            all_rows(conn, &after).await,
+            all_rows(conn, &before).await,
+            "{after}"
+        );
+    }
 }
 
 /// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.

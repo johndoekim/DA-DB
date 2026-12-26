@@ -3,6 +3,9 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[path = "../../../core/tests/common/format_samples.rs"]
+mod format_samples;
+
 #[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
 #[path = "../../../core/tests/common/server_filter.rs"]
 mod server_filter;
@@ -514,6 +517,26 @@ async fn server_sorts_and_filters(conn: &mut dyn Connection) {
     command(conn, "DROP TABLE dbo.sv").await;
 }
 
+/// 정리한 SQL(#162)은 처음 글과 같은 결과를 낸다.
+async fn formatted_sql_gives_the_same_rows(conn: &mut dyn Connection) {
+    for sql in format_samples::SETUP {
+        command(conn, sql).await;
+    }
+    let extra = [
+        "select top(2)with ties [id],N'가  나',amount%2 from [fmt_t] with(nolock) where id>-5 order by id option(maxdop 1)",
+        "declare @a int=-1,@b nvarchar(9)=N'a  b'\nset @a+=2\nselect @a as a,@b as b,case when @a>=1 then id else -id end from fmt_t where id=@a",
+        "select id,name from fmt_t order by id offset 1 rows fetch next 2 rows only for json path,root('r')",
+        "if 1=1 begin select id from fmt_t where id!=1 order by id end else select 2 as x",
+    ];
+    for (before, after) in format_samples::pairs(SqlDialect::SqlServer, &extra) {
+        assert_eq!(
+            rows(conn, &after).await,
+            rows(conn, &before).await,
+            "{after}"
+        );
+    }
+}
+
 /// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.
 async fn server_filter_matches_app_filter(conn: &mut dyn Connection) {
     command(
@@ -580,6 +603,7 @@ async fn checks(version: &str) {
     system_results_are_read(conn).await;
     server_sorts_and_filters(conn).await;
     server_filter_matches_app_filter(conn).await;
+    formatted_sql_gives_the_same_rows(conn).await;
 }
 
 #[tokio::test]
