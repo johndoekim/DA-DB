@@ -229,7 +229,8 @@ pub(crate) fn type_text(row: &TextRow, first: usize) -> String {
 /// 열 하나: 이름, NULL 여부, 기본 키 여부, 서버가 값을 정하는지, 타입 칸들.
 ///
 /// 서버가 값을 정하는 열은 `IDENTITY`, 계산 열, `rowversion`(시스템 타입 189), 시스템 버전 테이블의 기간 열이다(#157).
-/// 기간 열은 2016부터라 `COLUMNPROPERTY`로 묻는다(모르는 속성이면 NULL이다).
+/// 기간 열의 표시는 2016부터 있어 [`relations_sql`]처럼 없으면 바깥(`missing`)의 이름을 쓴다. `COLUMNPROPERTY`로 물으면 격리
+/// 수준과 상관없이 스키마 잠금을 기다려, 다른 연결이 고치고 커밋하지 않은 테이블에서 멈춘다.
 fn columns_sql(schema: &str, relation: &str) -> String {
     format!(
         "SELECT c.name, c.is_nullable, \
@@ -238,11 +239,13 @@ fn columns_sql(schema: &str, relation: &str) -> String {
                      WHERE i.object_id = c.object_id AND i.is_primary_key = 1 \
                        AND ic.column_id = c.column_id AND ic.key_ordinal > 0) THEN 1 ELSE 0 END, \
                 CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 \
-                       OR COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType') > 0 \
-                     THEN 1 ELSE 0 END, \
+                       OR period.kind > 0 THEN 1 ELSE 0 END, \
                 {} \
          FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
          JOIN sys.schemas s ON s.schema_id = o.schema_id {} \
+         CROSS JOIN (SELECT 0) missing (generated_always_type) \
+         OUTER APPLY (SELECT generated_always_type AS kind FROM sys.columns p \
+                      WHERE p.object_id = c.object_id AND p.column_id = c.column_id) period \
          WHERE {} AND o.type IN ('U', 'V', 'ET') ORDER BY c.column_id",
         type_cells("c"),
         type_joins("c"),
