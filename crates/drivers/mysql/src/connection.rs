@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    ServerError, TransactionStatus, TransactionWatch, Transport, Value, tr,
+    Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog, NameScope, ObjectGroup,
+    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream,
+    SchemaInfo, ServerError, ServerMessage, TransactionStatus, TransactionWatch, Transport, Value,
+    tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -22,7 +23,7 @@ use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
 use crate::command::{
-    CommandOk, Reply, classify, query_payload, run_command, send_quit, terminator,
+    CommandOk, Ending, Reply, classify, query_payload, run_command, send_quit, terminator,
 };
 use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
@@ -75,7 +76,13 @@ pub(crate) struct MySqlConnection {
     transaction: Arc<TransactionWatch>,
     /// 커밋 방식(#63). 서버의 `autocommit`에 건 값이다.
     commit: CommitMode,
+    /// 방금 끝난 문장의 경고 수. 글은 [`Connection::fetch_warnings`]가 묻는다(#155).
+    warnings: u16,
+    messages: Arc<MessageLog>,
 }
+
+/// 앞 문장의 경고를 보이는 문장. 경고를 지우지 않는다.
+const SHOW_WARNINGS: &str = "SHOW WARNINGS";
 
 /// 커밋 방식의 `autocommit` 값. 수동이면 `0`이다.
 pub(crate) fn autocommit_value(mode: CommitMode) -> u8 {
@@ -97,6 +104,8 @@ impl MySqlConnection {
             leftover: Leftover::Nothing,
             transaction: Arc::new(TransactionWatch::new()),
             commit: CommitMode::Auto,
+            warnings: 0,
+            messages: Arc::new(MessageLog::new()),
         }
     }
 
@@ -120,9 +129,16 @@ impl MySqlConnection {
     }
 
     /// 결과 하나가 끝났다(OK·EOF 패킷).
-    fn result_ended(&mut self, status: StatusFlags) {
-        self.note(status);
-        self.leftover = after_result(status);
+    fn result_ended(&mut self, ending: Ending) {
+        self.note(ending.status);
+        self.leftover = after_result(ending.status);
+        self.warnings = ending.warnings;
+    }
+
+    /// 문장이 서버 에러로 끝났다(ERR 패킷). 뒤에 올 것이 없다. 앞 결과의 경고 수도 버린다(에러에 까닭이 있다).
+    fn statement_failed(&mut self) {
+        self.leftover = Leftover::Nothing;
+        self.warnings = 0;
     }
 
     /// 결과 없는 문장(연결 설정 등).
@@ -178,8 +194,8 @@ impl MySqlConnection {
                 Leftover::Result => {
                     let payload = self.packets.read().await.map_err(lost)?;
                     match classify(payload, caps) {
-                        Ok(Reply::Ok { status, .. }) => self.result_ended(status),
-                        Ok(Reply::Err) => self.leftover = Leftover::Nothing,
+                        Ok(Reply::Ok { ending, .. }) => self.result_ended(ending),
+                        Ok(Reply::Err) => self.statement_failed(),
                         Ok(Reply::LocalInfile) => {
                             // 파일은 읽지 않고 빈 패킷으로 답한다. 그 답에 대한 서버의 답이 남는다.
                             self.packets.write(&[]).await.map_err(lost)?;
@@ -211,10 +227,10 @@ impl MySqlConnection {
                 Leftover::Rows => {
                     let payload = self.packets.read().await.map_err(lost)?;
                     if payload.first() == Some(&0xFF) {
-                        self.leftover = Leftover::Nothing;
+                        self.statement_failed();
                     } else {
                         match terminator(payload, caps) {
-                            Ok(Some(status)) => self.result_ended(status),
+                            Ok(Some(ending)) => self.result_ended(ending),
                             Ok(None) => {}
                             Err(err) => {
                                 self.leftover = Leftover::Broken;
@@ -245,16 +261,16 @@ impl MySqlConnection {
             match classify(payload, caps) {
                 Ok(Reply::Ok {
                     affected_rows,
-                    status,
+                    ending,
                 }) => {
-                    self.result_ended(status);
+                    self.result_ended(ending);
                     if self.leftover == Leftover::Nothing {
                         return Ok(Answer::Done { affected_rows });
                     }
                 }
                 Ok(Reply::Err) => {
                     let err = server_error(payload, caps);
-                    self.leftover = Leftover::Nothing;
+                    self.statement_failed();
                     return Err(failure(err, &self.cancel));
                 }
                 Ok(Reply::LocalInfile) => {
@@ -306,6 +322,30 @@ impl MySqlConnection {
         }
         Ok(())
     }
+}
+
+/// `SHOW WARNINGS`를 받는 묶음. 행 하나의 글은 서버가 512자쯤에서 자른다.
+const WARNING_CHUNK: ChunkLimit = ChunkLimit {
+    rows: 1_000,
+    bytes: 1024 * 1024,
+};
+
+/// 앞 문장이 바꾼 행 수를 읽는 문장인지. `SHOW WARNINGS`는 `ROW_COUNT()`를 -1로 바꾼다(`FOUND_ROWS()`,
+/// `LAST_INSERT_ID()`, `@@warning_count`는 그대로다). 주석이나 글자 안에 있어도 참이다. 경고 글을 놓치는 쪽이 틀린 수를
+/// 주는 것보다 낫다.
+fn reads_row_count(sql: &str) -> bool {
+    const NAME: &[u8] = b"row_count";
+    sql.as_bytes()
+        .windows(NAME.len())
+        .any(|part| part.eq_ignore_ascii_case(NAME))
+}
+
+/// `SHOW WARNINGS`의 행(등급, 번호, 글)을 메시지로. 모양이 다르면 `None`이다.
+fn warning_message(row: &[Value]) -> Option<ServerMessage> {
+    let [Value::Text(level), Value::Int(code), Value::Text(text)] = row else {
+        return None;
+    };
+    Some(ServerMessage::new(Some(&format!("{level} {code}")), text))
 }
 
 /// 문장의 답 하나.
@@ -383,6 +423,37 @@ impl Connection for MySqlConnection {
         Arc::clone(&self.transaction)
     }
 
+    fn message_log(&self) -> Option<Arc<MessageLog>> {
+        Some(Arc::clone(&self.messages))
+    }
+
+    /// `SHOW WARNINGS`를 보낸다. 경고의 수(`max_error_count`)는 서버가 막는다.
+    async fn fetch_warnings(&mut self, next: Option<&str>) -> Result<(), QueryError> {
+        // 응답이 남았으면 문장이 끝나지 않았다. 세는 수도 그 문장의 것이 아니다.
+        if self.leftover != Leftover::Nothing
+            || self.warnings == 0
+            || next.is_some_and(reads_row_count)
+        {
+            return Ok(());
+        }
+        let messages = Arc::clone(&self.messages);
+        let result = async {
+            let Execution::Rows(mut rows) = self.execute(SHOW_WARNINGS).await? else {
+                return Ok(());
+            };
+            while let Some(chunk) = rows.next_chunk(WARNING_CHUNK).await? {
+                (0..chunk.row_count())
+                    .filter_map(|row| chunk.row(row).and_then(warning_message))
+                    .for_each(|warning| messages.push(warning));
+            }
+            Ok(())
+        }
+        .await;
+        // 이 문장이 센 수를 다음에 또 묻지 않는다.
+        self.warnings = 0;
+        result
+    }
+
     fn commit_mode(&self) -> CommitMode {
         self.commit
     }
@@ -407,6 +478,7 @@ impl Connection for MySqlConnection {
             return Err(QueryError::Cancelled);
         }
         self.packets.reset_seq();
+        self.warnings = 0;
         // 보내기 전부터 "답이 남았다"로 둔다. 여기서 버려지면 다음 명령이 답을 받아서 버린다.
         self.leftover = Leftover::Result;
         self.packets
@@ -550,12 +622,12 @@ impl MySqlResultStream<'_> {
             let payload = self.conn.packets.read().await.map_err(lost)?;
             if payload.first() == Some(&0xFF) {
                 let err = server_error(payload, caps);
-                self.conn.leftover = Leftover::Nothing;
+                self.conn.statement_failed();
                 return Err(failure(err, &self.conn.cancel));
             }
             match terminator(payload, caps) {
-                Ok(Some(status)) => {
-                    self.conn.result_ended(status);
+                Ok(Some(ending)) => {
+                    self.conn.result_ended(ending);
                     self.finished = true;
                     break;
                 }

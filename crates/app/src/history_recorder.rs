@@ -314,7 +314,8 @@ impl RunState {
             SessionEvent::ResultEnd { .. }
             | SessionEvent::Queued { .. }
             | SessionEvent::CommitModeSet { .. }
-            | SessionEvent::CancelNotice { .. } => {
+            | SessionEvent::CancelNotice { .. }
+            | SessionEvent::Messages { .. } => {
                 return (None, After::Running);
             }
             SessionEvent::Saved { result, .. } => {

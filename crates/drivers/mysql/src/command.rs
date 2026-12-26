@@ -33,11 +33,19 @@ pub(crate) struct CommandOk {
     pub status: StatusFlags,
 }
 
+/// 결과 하나의 끝에 서버가 알려 준 것(OK·EOF 패킷).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ending {
+    pub status: StatusFlags,
+    /// 경고의 수. 글은 `SHOW WARNINGS`로 묻는다(#155).
+    pub warnings: u16,
+}
+
 /// 응답 패킷의 종류.
 pub(crate) enum Reply {
     Ok {
         affected_rows: u64,
-        status: StatusFlags,
+        ending: Ending,
     },
     Err,
     LocalInfile,
@@ -62,7 +70,10 @@ pub(crate) fn classify(payload: &[u8], capabilities: CapabilityFlags) -> io::Res
                 .into_inner();
             Ok(Reply::Ok {
                 affected_rows: ok.affected_rows(),
-                status: ok.status_flags(),
+                ending: Ending {
+                    status: ok.status_flags(),
+                    warnings: ok.warnings(),
+                },
             })
         }
         Some(0xFF) => Ok(Reply::Err),
@@ -75,14 +86,14 @@ pub(crate) fn classify(payload: &[u8], capabilities: CapabilityFlags) -> io::Res
     }
 }
 
-/// 결과 집합의 끝(EOF 또는 `CLIENT_DEPRECATE_EOF`의 OK)인지. 끝이면 상태 플래그를 돌려준다.
+/// 결과 집합의 끝(EOF 또는 `CLIENT_DEPRECATE_EOF`의 OK)인지. 끝이면 상태 플래그와 경고 수를 돌려준다.
 ///
 /// 행 패킷도 `0xFE`로 시작할 수 있다(8바이트 길이 값). `CLIENT_DEPRECATE_EOF`에서는 `0xFF_FFFF` 바이트보다
 /// 짧은 `0xFE` 패킷이 끝이고(그만큼 긴 값은 여러 패킷이 된다), 아니면 9바이트보다 짧은 `0xFE` 패킷이 끝이다.
 pub(crate) fn terminator(
     payload: &[u8],
     capabilities: CapabilityFlags,
-) -> io::Result<Option<StatusFlags>> {
+) -> io::Result<Option<Ending>> {
     if payload.first() != Some(&0xFE) {
         return Ok(None);
     }
@@ -93,16 +104,24 @@ pub(crate) fn terminator(
         let ok = ParseBuf(payload)
             .parse::<OkPacketDeserializer<'_, ResultSetTerminator>>(capabilities)?
             .into_inner();
-        return Ok(Some(ok.status_flags()));
+        return Ok(Some(Ending {
+            status: ok.status_flags(),
+            warnings: ok.warnings(),
+        }));
     }
     if payload.len() >= 9 {
         return Ok(None);
     }
     // 옛 EOF: 0xFE, 경고 수 2바이트, 상태 2바이트.
-    let status = payload
-        .get(3..5)
-        .map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
-    Ok(Some(StatusFlags::from_bits_truncate(status)))
+    let number = |from: usize| {
+        payload
+            .get(from..from + 2)
+            .map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
+    Ok(Some(Ending {
+        status: StatusFlags::from_bits_truncate(number(3)),
+        warnings: number(1),
+    }))
 }
 
 /// 결과 없는 문장 하나를 실행한다.
@@ -121,7 +140,7 @@ pub(crate) async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(
         match classify(payload, capabilities).map_err(unexpected)? {
             Reply::Ok {
                 affected_rows,
-                status,
+                ending: Ending { status, .. },
             } => {
                 if !status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
                     return Ok(CommandOk {
@@ -179,9 +198,11 @@ pub(crate) async fn skip_result_set<S: AsyncRead + AsyncWrite + Unpin>(
         if payload.first() == Some(&0xFF) {
             return Err(query_error(server_error(payload, capabilities)));
         }
-        if let Some(status) = terminator(payload, capabilities).map_err(unexpected)? {
+        if let Some(ending) = terminator(payload, capabilities).map_err(unexpected)? {
             if seen_columns_end {
-                return Ok(status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS));
+                return Ok(ending
+                    .status
+                    .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS));
             }
             seen_columns_end = true;
         }

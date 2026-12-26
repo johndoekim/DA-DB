@@ -106,7 +106,8 @@ impl RunLog {
             | SessionEvent::Queued { .. }
             | SessionEvent::Earlier { .. }
             | SessionEvent::CommitModeSet { .. }
-            | SessionEvent::CancelNotice { .. } => None,
+            | SessionEvent::CancelNotice { .. }
+            | SessionEvent::Messages { .. } => None,
         }
     }
 

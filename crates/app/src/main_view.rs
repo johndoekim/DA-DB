@@ -12,7 +12,7 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
-    QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus, plural,
+    MessageTail, QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus, plural,
     statements_to_run, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
@@ -2733,6 +2733,21 @@ impl MainView {
         self.sync_tabs(cx);
     }
 
+    /// 메시지를 그 실행을 시작한 결과 패널에 준다(#155). 셀 편집 저장의 메시지도 그 패널이 받는다. 그 뒤에 다른 실행을
+    /// 시작했으면 버린다.
+    fn show_messages(&self, run: RunId, messages: MessageTail, cx: &mut Context<Self>) {
+        let panel = self
+            .workspace
+            .read(cx)
+            .open_results()
+            .map(|(_, results)| results)
+            .find(|results| results.read(cx).started_run(run))
+            .cloned();
+        if let Some(results) = panel {
+            results.update(cx, |results, cx| results.add_messages(messages, cx));
+        }
+    }
+
     fn on_session_event(
         &mut self,
         key: LiveKey,
@@ -2761,6 +2776,10 @@ impl MainView {
                     break;
                 }
             }
+            return;
+        }
+        if let SessionEvent::Messages { run, messages } = event {
+            self.show_messages(run, messages, cx);
             return;
         }
         if self.answer_command(key, &event, window, cx) {
@@ -4796,6 +4815,7 @@ mod tests {
     mod range;
     mod release;
     mod reuse;
+    mod server_messages;
     mod server_sort;
     mod settings;
     mod several_results;

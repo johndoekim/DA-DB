@@ -15,6 +15,7 @@ mod export;
 mod filter;
 mod ident;
 mod lang;
+mod message;
 mod result;
 mod sql_check;
 mod transaction;
@@ -68,6 +69,9 @@ pub use ident::{
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;
 pub use lang::{Language, Text, language, plural, set_language};
+pub use message::{
+    MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
+};
 pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,

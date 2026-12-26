@@ -5,6 +5,8 @@
 //! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
 //! 시작한다.
 
+mod messages;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
-    ConnectionConfig, ConnectionPurpose, Driver, EditTransaction, Execution, QueryError,
-    ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure, TransactionStatus,
+    ConnectionConfig, ConnectionPurpose, Driver, EditTransaction, Execution, MessageTail,
+    QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure, TransactionStatus,
     TransactionWatch, Transport, Tunnel, Value, tr,
 };
 use tokio::sync::mpsc::{
@@ -28,6 +30,8 @@ use crate::query_state::{CHUNK, IDLE_CLOSE_MINUTES};
 use crate::run_guard::{CloseHow, close_rule};
 use crate::runtime::{self, DbTask};
 use crate::tunnel::{TunnelRequest, explain_lost, route_through};
+
+use self::messages::MessageRelay;
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
@@ -141,6 +145,9 @@ pub enum SessionEvent {
     },
     /// 이 실행의 취소 요청이 느렸거나 실패했다(#75, 22-14). 실행이 끝난 뒤에 올 수 있다. 실행 상태는 바꾸지 않는다.
     CancelNotice { run: RunId, report: CancelReport },
+    /// 이 실행 동안 서버가 보낸 메시지(#155). 그 문장의 끝보다 먼저 오고, 문장이 끝난 뒤 물어야 아는 경고(MySQL)만 뒤에 온다.
+    /// 실행 상태는 바꾸지 않는다.
+    Messages { run: RunId, messages: MessageTail },
 }
 
 /// 저장한 결과(#71, #104).
@@ -262,7 +269,8 @@ impl SessionEvent {
             | Self::Finished { run, .. }
             | Self::Earlier { run, .. }
             | Self::Saved { run, .. }
-            | Self::CancelNotice { run, .. } => *run,
+            | Self::CancelNotice { run, .. }
+            | Self::Messages { run, .. } => *run,
         }
     }
 }
@@ -582,6 +590,7 @@ fn start_session(
             }
         }),
     );
+    let relay = MessageRelay::start(&*connection, event_tx.downgrade());
     let transport = connection.transport();
     let transaction = connection.transaction_watch();
     let commit = connection.commit_mode();
@@ -600,7 +609,7 @@ fn start_session(
         Arc::clone(&gate),
         options,
         tunnel,
-        (close_rule, Arc::clone(&draining)),
+        (close_rule, Arc::clone(&draining), relay),
     ));
     Started {
         commands,
@@ -829,6 +838,8 @@ struct Exchange<'a> {
     tunnel: Option<&'a dyn Tunnel>,
     close_rule: CloseRule,
     draining: Arc<Draining>,
+    /// 서버 메시지를 나르는 일(#155). 메시지를 보내지 않는 DB면 없다.
+    relay: Option<MessageRelay>,
 }
 
 /// 열린 결과를 닫는 방법을 정할 때 보는 연결의 성질과 상태 칸.
@@ -863,8 +874,31 @@ impl Exchange<'_> {
             },
             event => event,
         };
+        // 이 이벤트까지 온 메시지를 먼저 보낸다.
+        self.flush_messages();
         // 화면이 없어졌으면 보낼 곳이 없다. 세션은 명령 채널이 닫힐 때 끝난다.
         let _ = self.events.send(event);
+    }
+
+    fn flush_messages(&self) {
+        if let Some(relay) = &self.relay {
+            relay.flush();
+        }
+    }
+
+    /// 실행 하나를 시작한다. 이 뒤의 서버 메시지는 이 실행의 것이다.
+    fn begin_messages(&self, run: RunId) {
+        if let Some(relay) = &self.relay {
+            relay.begin(run);
+        }
+    }
+
+    /// 방금 끝난 문장의 경고를 물어 보낸다(#155). 취소 문 안에서 부른다. 다음 문장의 취소가 이 물음에 닿지 않는다.
+    /// `next`는 이어서 보낼 문장이다.
+    async fn send_warnings(&self, connection: &mut dyn Connection, next: Option<&str>) {
+        // 문장은 이미 끝났다. 묻지 못했으면 경고 글만 없다. 연결이 끊겼으면 다음 문장이 알린다.
+        let _ = connection.fetch_warnings(next).await;
+        self.flush_messages();
     }
 }
 
@@ -875,7 +909,7 @@ async fn run_session(
     gate: Arc<CancelGate>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
-    rules: (CloseRule, Arc<Draining>),
+    rules: (CloseRule, Arc<Draining>, Option<MessageRelay>),
 ) {
     serve_session(
         &mut *connection,
@@ -898,7 +932,7 @@ async fn serve_session(
     gate: Arc<CancelGate>,
     options: SessionOptions,
     tunnel: Option<Arc<dyn Tunnel>>,
-    (close_rule, draining): (CloseRule, Arc<Draining>),
+    (close_rule, draining, relay): (CloseRule, Arc<Draining>, Option<MessageRelay>),
 ) {
     let mut exchange = Exchange {
         commands: &mut commands,
@@ -908,6 +942,7 @@ async fn serve_session(
         tunnel: tunnel.as_deref(),
         close_rule,
         draining,
+        relay,
     };
     let mut pending = None;
     loop {
@@ -927,22 +962,26 @@ async fn serve_session(
                 earlier,
             } => (run, statements, first, earlier),
             Command::SetCommitMode { run, mode } => {
+                exchange.begin_messages(run);
                 let result = set_commit_mode(&mut *connection, run, mode, &exchange).await;
                 exchange.send(SessionEvent::CommitModeSet { run, mode, result });
                 continue;
             }
             Command::Finish { run, kind } => {
+                exchange.begin_messages(run);
                 let result = finish(&mut *connection, run, kind, &exchange).await;
                 exchange.send(SessionEvent::Finished { run, kind, result });
                 continue;
             }
             Command::Save { run, job } => {
+                exchange.begin_messages(run);
                 let result = save(&mut *connection, run, &job, &exchange).await;
                 exchange.send(SessionEvent::Saved { run, result });
                 continue;
             }
             Command::NextChunk { .. } | Command::Close { .. } => continue,
         };
+        exchange.begin_messages(run);
         let batch = Batch {
             run,
             statements,
@@ -1131,6 +1170,7 @@ async fn send_save_sql(
         Ok(Execution::Rows(stream)) => read_all(stream).await,
         Err(error) => Err(error),
     };
+    exchange.send_warnings(connection, None).await;
     exchange.gate.end();
     Ok(result)
 }
@@ -1453,6 +1493,9 @@ async fn run_batch(
                 clock,
             };
             let flow = execute(connection, last, exchange).await;
+            if !matches!(flow, Flow::Closed) {
+                exchange.send_warnings(connection, None).await;
+            }
             exchange.gate.end();
             return flow;
         }
@@ -1462,6 +1505,8 @@ async fn run_batch(
             clock,
         };
         let go_on = discard(connection, sql, previous, &mut earlier_left, exchange).await;
+        let next = statements.get(index + 1).map(String::as_str);
+        exchange.send_warnings(connection, next).await;
         exchange.gate.end();
         if !go_on {
             return Flow::Idle;
@@ -3183,6 +3228,7 @@ mod tests {
             SessionEvent::Earlier { .. } => "earlier",
             SessionEvent::Saved { .. } => "saved",
             SessionEvent::CancelNotice { .. } => "cancel-notice",
+            SessionEvent::Messages { .. } => "messages",
         }
     }
 
@@ -3230,6 +3276,46 @@ mod tests {
                 "columns",
                 "chunk",
                 "end"
+            ]
+        );
+    }
+
+    /// 메시지는 그 문장의 끝보다 먼저 온다. 물어야 아는 경고(MySQL)만 뒤에 오고, 다음 실행과 섞이지 않는다(#155).
+    #[tokio::test]
+    async fn messages_precede_the_end_and_warnings_follow() {
+        let (session, mut events, state) = connected().await;
+        let handle = session.handle();
+        state.say("fake update", ["one", "two"]);
+        state
+            .warnings
+            .lock()
+            .unwrap()
+            .push("Data truncated".to_owned());
+
+        handle.execute(RUN, vec!["fake update".into()], CHUNK, EARLIER_TABS);
+        handle.execute(RunId(2), vec!["fake update".into()], CHUNK, EARLIER_TABS);
+
+        let mut seen: Vec<(&str, RunId, u64)> = Vec::new();
+        while seen.iter().filter(|(kind, ..)| *kind == "command").count() < 2 {
+            let event = next_any_event(&mut events).await;
+            let messages = match &event {
+                SessionEvent::Messages { messages, .. } => messages.total(),
+                _ => 0,
+            };
+            seen.push((kind(&event), event.run(), messages));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("statement", RUN, 0),
+                ("messages", RUN, 2),
+                ("timing", RUN, 0),
+                ("command", RUN, 0),
+                ("messages", RUN, 1),
+                ("statement", RunId(2), 0),
+                ("messages", RunId(2), 2),
+                ("timing", RunId(2), 0),
+                ("command", RunId(2), 0),
             ]
         );
     }

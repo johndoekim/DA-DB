@@ -72,11 +72,12 @@ use std::time::Duration;
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
     ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
-    CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, NameScope,
-    NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, MessageLog,
+    NameScope, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
     RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
-    ServerError, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
-    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
+    ServerError, ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz,
+    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
+    begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -284,6 +285,10 @@ pub struct FakeState {
     pub last_access: Mutex<Option<AccessMode>>,
     /// 트리의 데이터 보기가 보내는 `select * from 스키마.이름`이 내는 행 수(#154).
     pub table_rows: AtomicUsize,
+    /// 문장이 시작하자마자 서버가 보낼 메시지(#155): 문장의 앞 글자와 메시지들. [`FakeState::say`]로 넣는다.
+    messages: Mutex<Vec<(String, Vec<String>)>>,
+    /// 다음에 끝나는 문장이 남길 경고(#155). MySQL 드라이버처럼 문장이 끝난 뒤 물어야 온다.
+    pub warnings: Mutex<Vec<String>>,
     /// `execute`가 받은 SQL. 받은 그대로다.
     pub executed: Mutex<Vec<String>>,
     /// 부른 순서: `execute:{sql}`, `reset`, `cancel-start`, `cancel-end`.
@@ -516,6 +521,7 @@ impl Driver for FakeDriver {
             return Ok(Box::new(FakeConnection {
                 state: Arc::clone(&self.state),
                 conn: Arc::default(),
+                log: Arc::new(MessageLog::new()),
                 transport: Transport::Local,
                 access: config.access,
                 transaction: Arc::new(TransactionWatch::new()),
@@ -584,6 +590,7 @@ impl Driver for FakeDriver {
         Ok(Box::new(FakeConnection {
             state: Arc::clone(&self.state),
             conn: Arc::default(),
+            log: Arc::new(MessageLog::new()),
             transport: match target.tls {
                 TlsMode::Disable => Transport::Plain,
                 _ => Transport::Tls,
@@ -596,6 +603,17 @@ impl Driver for FakeDriver {
 }
 
 impl FakeState {
+    /// `start`로 시작하는 문장을 실행하면 서버가 이 메시지들을 바로 보내게 한다(#155).
+    pub fn say(&self, start: &str, texts: impl IntoIterator<Item = impl Into<String>>) {
+        self.messages
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push((
+                start.to_owned(),
+                texts.into_iter().map(Into::into).collect(),
+            ));
+    }
+
     /// 네트워크 연결 시도의 접근 방식, TLS 모드, 비밀번호를 남긴다.
     fn note_attempt(&self, config: &ConnectionConfig, target: &dadb_core::NetworkTarget) {
         const HELD: &str = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
@@ -640,6 +658,8 @@ impl Drop for FakeConnection {
 
 struct FakeConnection {
     state: Arc<FakeState>,
+    /// 서버 메시지의 칸(#155).
+    log: Arc<MessageLog>,
     /// 이 연결의 역할과 깨우기 신호. 취소 핸들과 함께 든다.
     conn: Arc<ConnState>,
     /// 모드가 `Disable`이면 평문, 아니면 TLS로 연결한 것으로 본다.
@@ -738,6 +758,24 @@ impl Connection for FakeConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         Arc::clone(&self.transaction)
+    }
+
+    fn message_log(&self) -> Option<Arc<MessageLog>> {
+        Some(Arc::clone(&self.log))
+    }
+
+    async fn fetch_warnings(&mut self, _next: Option<&str>) -> Result<(), QueryError> {
+        let warnings = std::mem::take(
+            &mut *self
+                .state
+                .warnings
+                .lock()
+                .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다"),
+        );
+        for warning in warnings {
+            self.log.push(ServerMessage::new(Some("Warning"), &warning));
+        }
+        Ok(())
     }
 
     fn commit_mode(&self) -> CommitMode {
@@ -894,6 +932,7 @@ impl Connection for FakeConnection {
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         let transaction = Arc::clone(&self.transaction);
         let state = Arc::clone(&self.state);
+        self.speak(sql);
         if self.commit == CommitMode::Manual
             && transaction.get() == TransactionStatus::Idle
             && begins_implicitly(sql, state.sql_dialect())
@@ -912,6 +951,18 @@ impl Connection for FakeConnection {
 }
 
 impl FakeConnection {
+    /// 이 문장에 넣어 둔 메시지를 보낸다.
+    fn speak(&self, sql: &str) {
+        self.state
+            .messages
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .iter()
+            .filter(|(start, _)| sql.starts_with(start.as_str()))
+            .flat_map(|(_, texts)| texts)
+            .for_each(|text| self.log.push(ServerMessage::new(Some("NOTICE"), text)));
+    }
+
     /// 첫 단어가 트랜잭션 문장이면 상태를 바꾸고 결과를 돌려준다. PostgreSQL 서버처럼 실패한 트랜잭션의 커밋
     /// 문장은 에러 없이 롤백으로 끝난다. 저장점 문장(`savepoint`, `release`, `rollback to`)도 여기서 한다.
     fn run_transaction_word(
