@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dadb_config::{SavedTab, TabId};
-use dadb_core::Text;
+use dadb_core::{Text, display_label};
 use gpui_kit::{App, Entity, SharedString, Subscription, Task};
 
 use crate::live::LiveKey;
@@ -17,6 +17,8 @@ use crate::sql_file::{FileFormat, FileStamp};
 
 /// 파일에 연결되지 않은 탭 이름의 앞부분. 뒤에 번호가 붙는다(`새 SQL 1`).
 pub const UNTITLED: Text = Text::new("새 SQL", "New SQL");
+/// 탭 이름에 보일 테이블 이름의 최대 글자 묶음 수. 트리의 이름과 같다. 탭 너비를 넘으면 화면이 말줄임표로 줄인다.
+const TABLE_NAME_CHARS: usize = 128;
 /// 바뀐 파일 표시.
 pub const MODIFIED_MARK: &str = " ●";
 
@@ -25,7 +27,7 @@ pub const MODIFIED_MARK: &str = " ●";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TabKey(pub u64);
 
-/// 에디터 탭이 연결된 파일.
+/// 탭의 글이 온 곳: 연결된 파일이나, 트리에서 연 테이블(#154). 둘 다 없으면 `새 SQL` 탭이다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TabFile {
     /// 연결된 SQL 파일. 파일에 저장한 적이 없으면 `None`이다.
@@ -33,7 +35,9 @@ pub struct TabFile {
     /// 파일을 다시 쓸 때 지킬 줄바꿈, BOM, 인코딩. 이번 실행에서 아직 읽지도 쓰지도 못했으면 모른다(`None`). 그때는
     /// 쓰기 전에 그 파일에서 얻는다.
     pub format: Option<FileFormat>,
-    /// 내용이 파일과 다르다. 파일이 없으면 `false`다.
+    /// 트리에서 데이터를 연 테이블의 이름(#154). 파일에 저장하면 파일 탭이 되어 없어진다.
+    pub table: Option<String>,
+    /// 내용이 파일과 다르다. 테이블 탭이면 앱이 넣은 문장과 다르다. 둘 다 아니면 `false`다.
     pub modified: bool,
     /// 마지막으로 읽거나 쓴 때의 파일 수정 시각과 크기(#81). 되살린 탭은 앞 실행이 남긴 값이다(#118). 모르면
     /// `None`이다. 다른 프로그램의 변경을 알려도 바꾸지 않는다. 저장할 때 이 값과 견주어 묻기 때문이다.
@@ -98,7 +102,7 @@ pub struct SqlTab {
     pub key: TabKey,
     /// 내용 파일 번호(`tab-{id}.sql`). 새 내용을 넣으면 새 번호를 받는다.
     pub id: TabId,
-    /// 파일에 연결되지 않은 탭의 이름 번호(`새 SQL {n}`). 파일 탭은 `None`이다.
+    /// 파일에 연결되지 않은 탭의 이름 번호(`새 SQL {n}`). 파일 탭과 테이블 탭은 `None`이다.
     pub number: Option<u32>,
     pub body: TabBody,
     pub file: TabFile,
@@ -176,6 +180,15 @@ impl SqlTab {
             file_time: file_time.flatten(),
             file_len,
             connection: self.connection.and_then(LiveKey::saved),
+            table: self.file.table.clone(),
+        }
+    }
+
+    /// 글이 `other`와 같은지.
+    pub fn text_is(&self, other: &str, cx: &App) -> bool {
+        match &self.body {
+            TabBody::Open { editor, .. } => editor.read(cx).text(cx) == other,
+            TabBody::Waiting { text, .. } => text == other,
         }
     }
 
@@ -198,11 +211,13 @@ pub fn tab_label(file: &TabFile, number: Option<u32>) -> String {
     }
 }
 
-/// 묻는 창과 알림에 쓰는 이름: 파일 이름, 파일이 없으면 `새 SQL {n}`.
+/// 묻는 창과 알림에 쓰는 이름: 파일 이름, 트리에서 연 테이블 이름, 둘 다 없으면 `새 SQL {n}`. 테이블 이름은 트리처럼
+/// 줄을 바꾸거나 보이는 순서를 바꾸는 글자를 그대로 그리지 않는다.
 pub fn tab_name(file: &TabFile, number: Option<u32>) -> String {
-    match &file.path {
-        Some(path) => file_name(path),
-        None => format!("{UNTITLED} {}", number.unwrap_or(1)),
+    match (&file.path, &file.table) {
+        (Some(path), _) => file_name(path),
+        (None, Some(table)) => display_label(table, TABLE_NAME_CHARS),
+        (None, None) => format!("{UNTITLED} {}", number.unwrap_or(1)),
     }
 }
 
@@ -265,6 +280,25 @@ mod tests {
         assert_eq!(tab_label(&TabFile::default(), Some(2)), "새 SQL 2");
         assert_eq!(tab_label(&TabFile::default(), None), "새 SQL 1");
         assert_eq!(tab_name(&file("a.sql", true), None), "a.sql");
+    }
+
+    /// 테이블 탭은 테이블 이름을 보이고, 글을 고쳐도 ●를 붙이지 않는다(저장할 파일이 없다). 파일이 있으면 파일
+    /// 이름이다(#154).
+    #[test]
+    fn label_shows_table_name() {
+        let table = |name: &str, path: Option<PathBuf>| TabFile {
+            path,
+            table: Some(name.to_owned()),
+            modified: true,
+            ..TabFile::default()
+        };
+
+        assert_eq!(tab_label(&table("orders", None), None), "orders");
+        assert_eq!(tab_name(&table("a\u{202E}b\nc", None), None), "ab c");
+        assert_eq!(
+            tab_name(&table("orders", Some("a.sql".into())), None),
+            "a.sql"
+        );
     }
 
     #[test]

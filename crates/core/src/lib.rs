@@ -62,7 +62,9 @@ pub use export::{
     write_xlsx_header, xlsx_column_name, xlsx_workbook, xlsx_workbook_rels,
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
-pub use ident::{PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name};
+pub use ident::{
+    PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name, table_select,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;
 pub use lang::{Language, Text, language, plural, set_language};

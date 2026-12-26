@@ -134,10 +134,53 @@ last_verified: 2026-12-24
 | 15 | [#147](https://github.com/johndoekim/DA-DB/issues/147) | Phase 3-14: 화면 배치와 크기 다듬기 | #146 | 끝 |
 | 16 | [#148](https://github.com/johndoekim/DA-DB/issues/148) | Phase 3-15: 화면 문구 다듬기 | #147 | 끝 |
 | 17 | [#152](https://github.com/johndoekim/DA-DB/issues/152) | Phase 3-16: 영어 화면과 언어 설정 | #148 | 끝 |
+| 18 | [#154](https://github.com/johndoekim/DA-DB/issues/154) | Phase 4-1: 테이블 데이터 바로 열기 | - | 끝 |
+| 19 | [#155](https://github.com/johndoekim/DA-DB/issues/155) | Phase 4-2: 서버 메시지 보기(NOTICE, PRINT) | - | - |
+| 20 | [#156](https://github.com/johndoekim/DA-DB/issues/156) | Phase 4-3: SQL 주석 토글(Ctrl+/) | - | - |
+| 21 | [#157](https://github.com/johndoekim/DA-DB/issues/157) | Phase 4-4: 행 복제와 여러 셀 붙여넣기 | - | - |
 
 - **작업지시자의 답을 기다리는 것**: 소스를 공개할지, 코드 서명에 비용을 들일지, 베타 대상을 Windows와 한국어로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(비공개, 서명 없음, Windows 64비트와 한국어)으로 준비한다. 바깥에 올리는 일은 답을 받은 뒤에 한다.
 - #146~#148은 베타 출시 앞의 디자인 검토(2026-12-25)에서 나왔다. #120의 깨끗한 Windows 확인은 이 셋과 #152가 든 배포본으로 한다.
 - 제목의 `Phase 3-N`은 등록할 때의 순서다.
+- #154~#157은 DBeaver 25.3.2와 다시 견줘 나온 차이 가운데 매일 쓰는 흐름에 드는 것이라 P3에서 한다(2026-12-26). 제목의 `Phase 4-N`은 등록할 때의 이름이다.
+
+## DBeaver 25.3.2와 다시 견준 차이 (2026-12-26)
+
+이 PC에 깔린 DBeaver 25.3.2 무료판의 명령 목록과 `main`을 견줘 차이 37개를 이슈로 등록했다(#154~#190). 작업지시자가 #154부터 번호 순서대로 머지까지 이어서 진행하라고 지시했다. 매일 쓰는 흐름에 드는 #154~#157은 P3로 옮겨 "Phase 3 진행 순서안"에 넣었고, 나머지는 P4다. 이슈마다 `main`을 배포할 수 있는 상태로 둔다. 비용(#180), 기기(#190), 바깥에 올리는 일은 그때 따로 묻는다. 이 목록이 아래 "Phase 미정 후보"보다 새것이다.
+
+- [#158](https://github.com/johndoekim/DA-DB/issues/158) 외래 키로 연결된 행 열기
+- [#159](https://github.com/johndoekim/DA-DB/issues/159) 서버에서 필터
+- [#160](https://github.com/johndoekim/DA-DB/issues/160) 고른 셀의 합계·평균과 전체 행 수
+- [#161](https://github.com/johndoekim/DA-DB/issues/161) 한 연결에서 여러 DB 보기
+- [#162](https://github.com/johndoekim/DA-DB/issues/162) SQL 포맷
+- [#163](https://github.com/johndoekim/DA-DB/issues/163) 실행 계획 보기
+- [#164](https://github.com/johndoekim/DA-DB/issues/164) SQL 만들기(INSERT, UPDATE, DELETE, DDL)
+- [#165](https://github.com/johndoekim/DA-DB/issues/165) 변수와 매개변수
+- [#166](https://github.com/johndoekim/DA-DB/issues/166) 결과 열 숨기기
+- [#167](https://github.com/johndoekim/DA-DB/issues/167) SQL에서 테이블 정의로 바로 가기
+- [#168](https://github.com/johndoekim/DA-DB/issues/168) 서버 전체에서 이름과 데이터 찾기
+- [#169](https://github.com/johndoekim/DA-DB/issues/169) CSV 가져오기
+- [#170](https://github.com/johndoekim/DA-DB/issues/170) DB 간 데이터 복사
+- [#171](https://github.com/johndoekim/DA-DB/issues/171) 백업과 복원
+- [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기
+- [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기
+- [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교
+- [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리
+- [#176](https://github.com/johndoekim/DA-DB/issues/176) 서버 상태 대시보드
+- [#177](https://github.com/johndoekim/DA-DB/issues/177) 테이블 유지보수 메뉴
+- [#178](https://github.com/johndoekim/DA-DB/issues/178) SQL 템플릿
+- [#179](https://github.com/johndoekim/DA-DB/issues/179) 작업 저장과 다시 실행
+- [#180](https://github.com/johndoekim/DA-DB/issues/180) AI 도우미
+- [#181](https://github.com/johndoekim/DA-DB/issues/181) SQL Server Windows 인증과 Active Directory
+- [#182](https://github.com/johndoekim/DA-DB/issues/182) TLS 클라이언트 인증서
+- [#183](https://github.com/johndoekim/DA-DB/issues/183) SSH 에이전트와 점프 서버
+- [#184](https://github.com/johndoekim/DA-DB/issues/184) SOCKS 프록시
+- [#185](https://github.com/johndoekim/DA-DB/issues/185) ClickHouse 드라이버
+- [#186](https://github.com/johndoekim/DA-DB/issues/186) DuckDB 드라이버
+- [#187](https://github.com/johndoekim/DA-DB/issues/187) 지원 DB 더 고르기(Snowflake 등)
+- [#188](https://github.com/johndoekim/DA-DB/issues/188) 단축키 바꾸기
+- [#189](https://github.com/johndoekim/DA-DB/issues/189) 글자 크기, 날짜·숫자 형식, 테마 고르기
+- [#190](https://github.com/johndoekim/DA-DB/issues/190) macOS와 Linux 배포본
 
 ## DBeaver와의 차이 배치 (2026-12)
 

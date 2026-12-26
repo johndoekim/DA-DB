@@ -13,7 +13,7 @@ use dadb_config::{
 use dadb_core::{
     AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, Text, TlsFailure,
     TlsMode, TransactionStatus, Transport, display_label, plural, preview_select, qualified_name,
-    quote_identifier, scoped_name, tr, tr_format,
+    quote_identifier, scoped_name, table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -102,7 +102,10 @@ const TOGGLE_WIDTH: Pixels = px(12.);
 const LIST_OVERDRAW: Pixels = px(200.);
 /// 아직 재지 않은 행의 높이 힌트. 트리 행 한 줄의 높이에 가깝다. 그린 행은 실제 높이로 바뀐다.
 const ROW_HEIGHT_HINT: Pixels = px(24.);
+/// 관계의 데이터를 새 탭에 여는 항목(#154). 두 번 누르기, Enter와 같다.
+const MENU_OPEN_DATA: Text = Text::new("데이터 보기", "View data");
 const MENU_COPY_NAME: Text = Text::new("이름 복사", "Copy name");
+const MENU_INSERT_NAME: Text = Text::new("이름 넣기", "Insert name");
 const MENU_INSERT_SELECT: Text = Text::new("SELECT 넣기", "Insert SELECT");
 const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
@@ -144,6 +147,7 @@ gpui_kit::actions!(
         CollapseRow,
         ActivateRow,
         InspectRow,
+        InsertRowName,
         FocusFound
     ]
 );
@@ -184,6 +188,12 @@ pub enum PanelEvent {
     Connect(ConnectionId),
     /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다).
     Disconnect(LiveKey),
+    /// 관계의 데이터를 새 편집 탭에 연다(#154). `name`은 탭 이름으로 쓸 관계 이름, `sql`은 모든 행을 읽는 문장이다.
+    OpenData {
+        live: LiveKey,
+        name: String,
+        sql: String,
+    },
     /// 트리에서 고른 이름(따옴표를 붙인 글자)을 에디터 커서 자리에 넣는다.
     InsertName(String),
     /// 미리 보기 `SELECT` 문장을 에디터의 커서가 있는 문장 뒤에 넣는다. `dialect`는 그 트리 연결의 방언이다.
@@ -518,6 +528,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", CollapseRow, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", ActivateRow, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-enter", InspectRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-enter", InsertRowName, Some(KEY_CONTEXT)),
         KeyBinding::new("down", FocusFound, Some(SEARCH_KEYS)),
     ]);
 }
@@ -1476,7 +1487,8 @@ impl ConnectionPanel {
         }
     }
 
-    /// Enter·두 번 누르기가 펼치거나 접는 노드인지(스키마, 폴더). 아니면 이름을 넣는다.
+    /// Enter·두 번 누르기가 펼치거나 접는 노드인지(스키마, 폴더). 아니면 데이터를 열거나 이름을 넣는다
+    /// ([`Self::open_node`]).
     fn toggles_on_activate(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
         self.tree(live, cx)
             .is_some_and(|tree| matches!(tree.node(id).kind, NodeKind::Schema | NodeKind::Group(_)))
@@ -1549,7 +1561,7 @@ impl ConnectionPanel {
     }
 
     /// Enter. 연결 폴더는 펼치기·접기, 연결 행은 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않는다),
-    /// 스키마와 객체 폴더는 펼치기·접기, 관계·열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
+    /// 스키마와 객체 폴더는 펼치기·접기, 관계는 데이터 보기(#154), 열·객체는 이름 넣기, 실패 행은 다시 불러오기다.
     fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self
             .selected_index(cx)
@@ -1595,7 +1607,7 @@ impl ConnectionPanel {
                         self.toggle((live, TreeKey::Node(id)), cx);
                     }
                 } else {
-                    self.insert_name(live, id, cx);
+                    self.open_node(live, id, cx);
                 }
             }
             PanelRow::Failed { live, parent, .. } => {
@@ -1714,6 +1726,13 @@ impl ConnectionPanel {
         }
     }
 
+    /// Shift+Enter. 고른 노드의 이름을 에디터에 넣게 한다. 관계도 데이터를 열지 않고 이름만 넣는다(#154).
+    fn insert_selected_name(&mut self, cx: &mut Context<Self>) {
+        if let Some(RowKey::Node(live, id)) = self.acting(cx) {
+            self.insert_name(live, id, cx);
+        }
+    }
+
     /// `live` 연결의 트리 모델(객체 패널이 조회를 보낸다). 트리가 없으면 `None`이다.
     pub fn catalog(&self, live: LiveKey) -> Option<&Entity<CatalogModel>> {
         self.model(live)
@@ -1732,6 +1751,29 @@ impl ConnectionPanel {
             preview_select(&tree.node(schema).name, &node.name, dialect),
             dialect,
         ))
+    }
+
+    /// 관계의 데이터를 여는 요청(#154). 관계가 아니면 `None`이다.
+    fn data_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<PanelEvent> {
+        let model = self.model(live)?.read(cx);
+        let tree = model.tree();
+        let node = tree.node(id);
+        let (NodeKind::Relation(_), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
+            return None;
+        };
+        Some(PanelEvent::OpenData {
+            live,
+            name: node.name.to_string(),
+            sql: table_select(&tree.node(schema).name, &node.name, model.dialect()),
+        })
+    }
+
+    /// Enter·두 번 누르기: 관계는 데이터를 열고(#154), 열과 객체는 이름을 에디터에 넣는다.
+    fn open_node(&mut self, live: LiveKey, id: NodeId, cx: &mut Context<Self>) {
+        match self.data_request(live, id, cx) {
+            Some(request) => cx.emit(request),
+            None => self.insert_name(live, id, cx),
+        }
     }
 
     /// 관계·열·객체의 이름을 에디터에 넣게 한다. 실행하지 않는다. 이름이 없으면 아무것도 하지 않는다.
@@ -2242,13 +2284,13 @@ impl ConnectionPanel {
                     if event.click_count() < 2 {
                         return;
                     }
-                    // 스키마·폴더는 두 번 누르면 펼치거나 접고, 관계·열·객체는 이름을 에디터에 넣는다.
+                    // 스키마·폴더는 두 번 누르면 펼치거나 접고, 관계는 데이터를 열고, 열·객체는 이름을 에디터에 넣는다.
                     if toggles {
                         if panel.folds() {
                             panel.toggle((live, key), cx);
                         }
                     } else {
-                        panel.insert_name(live, id, cx);
+                        panel.open_node(live, id, cx);
                     }
                 }),
             )
@@ -2295,9 +2337,10 @@ fn toggle_space() -> AnyElement {
     div().w(TOGGLE_WIDTH).flex_none().into_any_element()
 }
 
-/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 이름 복사, `SELECT` 넣기, 정보 보기, DDL 보기, 새로고침. 스키마: 이름
-/// 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼 둔다), DDL 보기. 메뉴를
-/// 열면 그 행을 고른다. 모든 항목은 글을 넣거나 복사하거나 보이기만 하고 실행하지 않는다.
+/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, `SELECT` 넣기, 정보 보기, DDL 보기,
+/// 새로고침. 스키마: 이름 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
+/// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
+/// 복사하거나 보이기만 한다.
 fn node_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
@@ -2311,9 +2354,10 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (name, unnamed, preview, inspect) = {
+    let (data, name, unnamed, preview, inspect) = {
         let view = entity.read(cx);
         (
+            view.data_request(live, id, cx),
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
             view.preview_text(live, id, cx),
@@ -2321,44 +2365,46 @@ fn node_menu(
         )
     };
     let mut menu = menu;
+    let relation = data.is_some();
+    let emit = |event: PanelEvent| {
+        let panel = panel.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let event = event.clone();
+            panel.update(cx, |_, cx| cx.emit(event)).ok();
+        }
+    };
+    if let Some(data) = data {
+        menu = menu.item(PopupMenuItem::new(MENU_OPEN_DATA.get()).on_click(emit(data)));
+    }
     if let Some(name) = name {
+        let insert = relation.then(|| PanelEvent::InsertName(name.clone()));
         menu = menu.item(
             PopupMenuItem::new(MENU_COPY_NAME.get()).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
             }),
         );
+        // 열과 객체는 두 번 누르기와 Enter가 이름 넣기라 항목을 따로 두지 않는다.
+        if let Some(insert) = insert {
+            menu = menu.item(PopupMenuItem::new(MENU_INSERT_NAME.get()).on_click(emit(insert)));
+        }
     } else if unnamed {
         menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME.get()).disabled(true));
     }
     if let Some((sql, dialect)) = preview {
-        let panel = panel.clone();
-        menu = menu.item(
-            PopupMenuItem::new(MENU_INSERT_SELECT.get()).on_click(move |_, _, cx| {
-                let sql = sql.clone();
-                panel
-                    .update(cx, |_, cx| {
-                        cx.emit(PanelEvent::InsertSelect { sql, dialect });
-                    })
-                    .ok();
-            }),
-        );
+        let insert = PanelEvent::InsertSelect { sql, dialect };
+        menu = menu.item(PopupMenuItem::new(MENU_INSERT_SELECT.get()).on_click(emit(insert)));
     }
     if let Some(request) = inspect {
-        let emit = |request: InspectRequest| {
-            let panel = panel.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                let event = PanelEvent::Inspect(request.clone());
-                panel.update(cx, |_, cx| cx.emit(event)).ok();
-            }
-        };
         if request.tab == ObjectTab::Columns {
-            menu = menu.item(PopupMenuItem::new(MENU_INFO.get()).on_click(emit(request.clone())));
+            let info = PanelEvent::Inspect(request.clone());
+            menu = menu.item(PopupMenuItem::new(MENU_INFO.get()).on_click(emit(info)));
         }
         let ddl = InspectRequest {
             tab: ObjectTab::Ddl,
             ..request
         };
-        menu = menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(ddl)));
+        menu =
+            menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(PanelEvent::Inspect(ddl))));
     }
     if fold == Fold::Expandable {
         let panel = panel.clone();
@@ -3054,6 +3100,7 @@ impl ConnectionPanel {
             .on_action(cx.listener(|this, _: &CollapseRow, _, cx| this.on_nav(NavKey::Left, cx)))
             .on_action(cx.listener(|this, _: &ActivateRow, _, cx| this.activate(cx)))
             .on_action(cx.listener(|this, _: &InspectRow, _, cx| this.inspect_selected(cx)))
+            .on_action(cx.listener(|this, _: &InsertRowName, _, cx| this.insert_selected_name(cx)))
             .flex_1()
             .min_h_0()
             // 화면 테스트가 목록을 찾아 스크롤할 수 있게 감싸 둔다.

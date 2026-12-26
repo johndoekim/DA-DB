@@ -101,6 +101,16 @@ pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
     }
 }
 
+/// 관계의 모든 행을 읽는 문장(#154 데이터 보기). 끝에 `;`를 붙인다. 행 수를 자르지 않는다. 앱은 결과를 묶음
+/// 단위로 받고, 더 받지 않는 결과는 닫는다.
+#[must_use]
+pub fn table_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
+    format!(
+        "SELECT * FROM {};",
+        qualified_name(schema, relation, dialect)
+    )
+}
+
 /// 따옴표 없이 써도 같은 이름으로 읽히는지(PostgreSQL).
 fn is_bare_postgres(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -142,7 +152,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::keywords::QUOTED_KEYWORDS;
-    use super::{preview_select, qualified_name, quote_identifier, scoped_name};
+    use super::{preview_select, qualified_name, quote_identifier, scoped_name, table_select};
     use crate::catalog::NameScope;
     use crate::sql_check::SqlDialect;
 
@@ -209,6 +219,20 @@ mod tests {
             preview_select("public", "orders", PG),
             "SELECT * FROM public.orders LIMIT 200;"
         );
+    }
+
+    /// 데이터 보기의 문장은 행 수를 자르지 않고, 이름은 방언의 따옴표 규칙을 따른다(#154).
+    #[test]
+    fn table_select_reads_every_row() {
+        const MS: SqlDialect = SqlDialect::SqlServer;
+        for (dialect, schema, name, expected) in [
+            (PG, "public", "Users", "SELECT * FROM public.\"Users\";"),
+            (MY, "shop", "order", "SELECT * FROM shop.`order`;"),
+            (LITE, "main", "order", "SELECT * FROM main.\"order\";"),
+            (MS, "dbo", "Order", "SELECT * FROM dbo.[Order];"),
+        ] {
+            assert_eq!(table_select(schema, name, dialect), expected);
+        }
     }
 
     /// 스키마 안의 이름은 `스키마.이름`, 관계 안의 이름은 이름만이다. 둘 다 방언의 따옴표 규칙을 따른다.

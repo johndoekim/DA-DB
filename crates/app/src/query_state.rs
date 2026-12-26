@@ -1046,6 +1046,21 @@ impl QueryState {
         }
     }
 
+    /// 보일 결과가 있거나, 실행 중이라 곧 생기는지. 실행한 적이 없거나 보내지 못했거나 행 없이 실패·취소로 끝났으면
+    /// 아니다. 이미 연 테이블 탭을 다시 골랐을 때 다시 실행할지를 정한다(#154).
+    pub fn holds_result(&self) -> bool {
+        !matches!(
+            self,
+            Self::Idle
+                | Self::NotConnected { .. }
+                | Self::Failed { .. }
+                | Self::ReadOnlyBlocked
+                | Self::NothingToRun
+                | Self::Cancelled { received: 0 }
+                | Self::Closed { received: 0 }
+        )
+    }
+
     /// 지금 실행의 번호. 끝났거나 실행 중이 아니면 `None`이다.
     pub fn active_run(&self) -> Option<RunId> {
         match self {

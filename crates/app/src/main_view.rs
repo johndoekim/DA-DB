@@ -659,6 +659,9 @@ impl MainView {
             PanelEvent::Delete(id) => self.confirm_delete(*id, window, cx),
             PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
             PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
+            PanelEvent::OpenData { live, name, sql } => {
+                self.open_data(*live, name, sql, window, cx);
+            }
             PanelEvent::InsertName(text) => self.insert_into_editor(text, window, cx),
             PanelEvent::InsertSelect { sql, dialect } => {
                 self.insert_statement(sql, *dialect, window, cx);
@@ -1051,6 +1054,44 @@ impl MainView {
         });
         self.editor(cx)
             .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// 관계의 데이터를 새 편집 탭에 열고 실행한다(#154). 쓰던 탭의 글과 결과는 그대로다. 실행은 에디터의 실행과 같은
+    /// 확인을 거친다.
+    ///
+    /// 같은 연결에서 같은 문장으로 연 뒤 고치지 않은 탭이 있으면 새로 열지 않고 그 탭을 고른다. 그 탭에 결과가
+    /// 있으면 다시 실행하지 않는다(보던 자리와 저장하지 않은 셀 편집이 그대로 남는다). 없으면(앱을 다시 열었거나 앞
+    /// 실행이 실패함) 실행한다.
+    fn open_data(
+        &mut self,
+        live: LiveKey,
+        name: &str,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files_ready(cx) {
+            return;
+        }
+        let connection = self.live(live).map(|live| live.key);
+        let opened = self.workspace.read(cx).untouched_table_tab(live, sql, cx);
+        let tab = self.workspace.update(cx, |workspace, cx| match opened {
+            Some(tab) => {
+                workspace.activate(tab, window, cx);
+                tab
+            }
+            None => workspace.new_table_tab(name, sql, connection, window, cx),
+        });
+        self.editor(cx)
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        let shown = opened.is_some()
+            && self
+                .results_of(tab, cx)
+                .is_some_and(|results| results.read(cx).state(cx).holds_result());
+        if !shown {
+            let all = 0..sql.len();
+            self.request_run(tab, sql.to_owned(), all, RunOrigin::Editor, window, cx);
+        }
     }
 
     /// 고른 탭의 에디터.
@@ -4747,6 +4788,7 @@ mod tests {
     mod multi;
     mod new_file;
     mod object_panel;
+    mod open_data;
     mod panel_actions;
     mod panel_search;
     mod paste;
@@ -10488,6 +10530,22 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// 행 `id`를 오른쪽 클릭하고 메뉴에서 이름이 `label`인 항목을 누른다.
+    fn menu_named(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<ElementId>,
+        label: &str,
+    ) {
+        let id = id.into();
+        let labels = tree_gaps::menu_texts(cx, handle, id.clone());
+        let item = labels
+            .iter()
+            .position(|item| item == label)
+            .unwrap_or_else(|| panic!("메뉴에 {label}이 없다: {labels:?}"));
+        menu_item(cx, handle, id, item);
+    }
+
     fn calls(state: &FakeState, call: &str) -> usize {
         state
             .catalog_calls
@@ -10498,19 +10556,20 @@ mod tests {
             .count()
     }
 
+    /// Shift+Enter는 관계의 데이터를 열지 않고 이름만 넣는다(#154).
     #[gpui_kit::test]
-    fn double_click_relation_inserts_qualified_name(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
+    fn shift_enter_on_relation_inserts_qualified_name(cx: &mut TestAppContext) {
+        let (handle, view, state, _fx) = connected(cx);
         expand_public(cx, handle, &view);
         let orders = tree_node(cx, &view, &["public", "orders"]);
 
-        cx.update_window(handle, |_, window, cx| {
-            window.double_click(("tree-node", orders as usize), cx);
-        })
-        .unwrap();
+        click(cx, handle, ("tree-node", orders as usize));
+        press(cx, handle, "shift-enter");
         settle(cx, |cx| editor_text(cx, &view) == "public.orders");
 
         assert!(editor_focused(cx, handle, &view));
+        let_settle(cx);
+        assert_eq!(executed(&state), Vec::<String>::new());
     }
 
     #[gpui_kit::test]
@@ -10551,10 +10610,7 @@ mod tests {
         let table = tree_node(cx, &view, &["Mixed", "My Table"]);
         wait_row(cx, handle, table);
 
-        cx.update_window(handle, |_, window, cx| {
-            window.double_click(("tree-node", table as usize), cx);
-        })
-        .unwrap();
+        menu_named(cx, handle, ("tree-node", table as usize), "이름 넣기");
         settle(cx, |cx| editor_text(cx, &view) == "\"Mixed\".\"My Table\"");
 
         toggle(cx, handle, table);
@@ -10575,7 +10631,7 @@ mod tests {
         expand_public(cx, handle, &view);
         let orders = tree_node(cx, &view, &["public", "orders"]);
 
-        menu_item(cx, handle, ("tree-node", orders as usize), 0);
+        menu_named(cx, handle, ("tree-node", orders as usize), "이름 복사");
 
         assert_eq!(clipboard(cx).as_deref(), Some("public.orders"));
     }
@@ -10588,7 +10644,7 @@ mod tests {
         expand_public(cx, handle, &view);
         let orders = tree_node(cx, &view, &["public", "orders"]);
 
-        menu_item(cx, handle, ("tree-node", orders as usize), 1);
+        menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
 
         settle(cx, |cx| {
             editor_text(cx, &view) == "SELECT 1;\nSELECT * FROM public.orders LIMIT 200;"
@@ -10690,18 +10746,16 @@ mod tests {
         settle(cx, |cx| exists(cx, handle, "conn-form-save"));
     }
 
+    /// 트리에서 실행하는 것은 데이터 보기(#154)뿐이다. 넣기와 복사는 실행하지 않는다.
     #[gpui_kit::test]
-    fn tree_actions_never_execute(cx: &mut TestAppContext) {
+    fn tree_insert_and_copy_never_execute(cx: &mut TestAppContext) {
         let (handle, view, state, _fx) = connected(cx);
         expand_public(cx, handle, &view);
         let orders = tree_node(cx, &view, &["public", "orders"]);
 
-        cx.update_window(handle, |_, window, cx| {
-            window.double_click(("tree-node", orders as usize), cx);
-        })
-        .unwrap();
-        menu_item(cx, handle, ("tree-node", orders as usize), 0);
-        menu_item(cx, handle, ("tree-node", orders as usize), 1);
+        menu_named(cx, handle, ("tree-node", orders as usize), "이름 넣기");
+        menu_named(cx, handle, ("tree-node", orders as usize), "이름 복사");
+        menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
         let_settle(cx);
 
         assert!(state.executed.lock().unwrap().is_empty());

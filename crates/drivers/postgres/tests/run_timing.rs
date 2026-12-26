@@ -1,4 +1,5 @@
 //! 기록용 측정(#117, #122): 에디터 실행 한 번의 시간, 첫 묶음까지의 시간, 10만 행 받기. 트랜잭션 밖과 안에서 잰다.
+//! 트리의 데이터 보기(#154)가 100만 행 테이블을 열 때의 첫 묶음도 잰다.
 //! 실행할 때만 돈다:
 //! `cargo test --release -p dadb-driver-postgres --test run_timing -- --ignored --nocapture`
 //!
@@ -10,7 +11,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{CHUNK, command, connect, first_chunk, start_postgres};
-use dadb_core::{Connection, Execution};
+use dadb_core::{Connection, Execution, SqlDialect, preview_select, table_select};
 
 const SHORT_ROUNDS: usize = 500;
 const WIDE_ROUNDS: usize = 200;
@@ -108,4 +109,56 @@ async fn measure(
         ("first", median(firsts)),
         ("large", median(totals)),
     ]
+}
+
+/// 트리의 데이터 보기(#154): 100만 행 테이블의 첫 묶음 시간과 받은 양을 200행 문장과 견준다. 첫 묶음만 받고 취소로
+/// 닫은 뒤 다음 문장이 끝날 때까지의 시간도 잰다(남은 행을 다 받지 않는지 본다).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "기록용 측정이다"]
+async fn table_open_timing() {
+    const ROWS: usize = 1_000_000;
+    const ROUNDS: usize = 50;
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    let cancel = conn.cancel_handle();
+    command(
+        conn,
+        &format!(
+            "CREATE TABLE big AS SELECT g AS id, repeat('x', 40) AS memo, g * 1.5 AS amount, \
+             now() AS at FROM generate_series(1, {ROWS}) g"
+        ),
+    )
+    .await;
+    for (name, sql) in [
+        ("all", table_select("public", "big", SqlDialect::Postgres)),
+        (
+            "limit200",
+            preview_select("public", "big", SqlDialect::Postgres),
+        ),
+    ] {
+        first_chunk(conn, &sql).await.expect("데운다");
+        let (mut firsts, mut nexts) = (Vec::new(), Vec::new());
+        let (mut rows, mut bytes) = (0, 0);
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            let chunk = first_chunk(conn, &sql)
+                .await
+                .expect("첫 묶음을 받아야 한다")
+                .expect("행이 있다");
+            firsts.push(start.elapsed());
+            (rows, bytes) = (chunk.row_count(), chunk.approx_bytes());
+            // 앱처럼 남은 행을 받지 않고 취소로 닫은 뒤 다음 문장을 보낸다.
+            let start = Instant::now();
+            cancel.cancel().await.expect("취소가 닿아야 한다");
+            cancel.reset();
+            run(conn, "SELECT 1").await;
+            nexts.push(start.elapsed());
+        }
+        println!(
+            "{name}: rows={rows} approx_bytes={bytes} first_us={} next_us={}",
+            median(firsts).as_micros(),
+            median(nexts).as_micros()
+        );
+    }
 }

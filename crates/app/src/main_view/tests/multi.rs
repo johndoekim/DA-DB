@@ -48,7 +48,7 @@ pub(super) fn two_connections(
 }
 
 /// 탭 줄의 `index`번째 탭을 누른다.
-fn click_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+pub(super) fn click_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("editor-tabs").click(index, cx);
@@ -58,7 +58,11 @@ fn click_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
 }
 
 /// `index`번째 탭의 결과 상태.
-fn tab_state(cx: &mut TestAppContext, view: &Entity<MainView>, index: usize) -> QueryState {
+pub(super) fn tab_state(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    index: usize,
+) -> QueryState {
     cx.update(|cx| {
         let workspace = view.read(cx).workspace.read(cx);
         let key = workspace.tab_views()[index].key;
@@ -67,7 +71,7 @@ fn tab_state(cx: &mut TestAppContext, view: &Entity<MainView>, index: usize) -> 
 }
 
 /// `index`번째 탭이 쓰는 연결.
-fn tab_connection(
+pub(super) fn tab_connection(
     cx: &mut TestAppContext,
     view: &Entity<MainView>,
     index: usize,
@@ -88,7 +92,7 @@ fn status_of(
 }
 
 /// 목록 `index`번째 저장된 연결의 키.
-fn saved(cx: &mut TestAppContext, view: &Entity<MainView>, index: usize) -> LiveKey {
+pub(super) fn saved(cx: &mut TestAppContext, view: &Entity<MainView>, index: usize) -> LiveKey {
     LiveKey::Saved(profiles(cx, view)[index].id)
 }
 
@@ -690,7 +694,7 @@ fn attaching_tab_with_running_write_asks(cx: &mut TestAppContext) {
 }
 
 /// 창을 닫고 같은 설정 폴더로 다시 연다. 돌려주는 상태는 새 실행의 가짜 드라이버 것이다.
-fn reopen(
+pub(super) fn reopen(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: Entity<MainView>,

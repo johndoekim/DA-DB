@@ -603,11 +603,58 @@ impl SqlWorkspace {
         if !self.is_settled() {
             return self.active_key();
         }
-        let key = self.new_key();
         let number = next_number(self.tabs.iter().filter_map(|tab| tab.number));
-        let body = self.open_body(key, text, 0, connection, window, cx);
+        let name = (Some(number), TabFile::default());
+        self.push_text_tab(name, (text, 0), connection, window, cx)
+    }
+
+    /// 트리에서 고른 테이블의 데이터를 보일 새 편집 탭을 열고 고른다(#154). 탭 이름은 `table`이고 글은 `sql`이다.
+    /// 커서는 끝의 `;` 앞이라 바로 조건을 이어 쓸 수 있다. 실행은 부르는 쪽이 한다. 빈 탭이 있어도 새로 연다.
+    pub fn new_table_tab(
+        &mut self,
+        table: &str,
+        sql: &str,
+        connection: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabKey {
+        if !self.is_settled() {
+            return self.active_key();
+        }
+        let file = TabFile {
+            table: Some(table.to_owned()),
+            ..TabFile::default()
+        };
+        let cursor = sql.strip_suffix(';').unwrap_or(sql).len();
+        self.push_text_tab((None, file), (sql, cursor), connection, window, cx)
+    }
+
+    /// `connection`에서 `sql`로 연 뒤 글을 고치지 않은 테이블 탭(#154). 같은 테이블을 다시 열 때 이 탭을 고른다.
+    pub fn untouched_table_tab(&self, connection: LiveKey, sql: &str, cx: &App) -> Option<TabKey> {
+        self.tabs
+            .iter()
+            .find(|tab| {
+                tab.connection == Some(connection)
+                    && tab.file.table.is_some()
+                    && !tab.file.modified
+                    && tab.text_is(sql, cx)
+            })
+            .map(|tab| tab.key)
+    }
+
+    /// 글과 커서를 넣은 새 탭을 끝에 만들고 고른다. `number`와 `file`이 탭 이름을 정한다.
+    fn push_text_tab(
+        &mut self,
+        (number, file): (Option<u32>, TabFile),
+        (text, cursor): (&str, usize),
+        connection: Option<LiveKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabKey {
+        let key = self.new_key();
+        let body = self.open_body(key, text, cursor, connection, window, cx);
         let id = self.take_id();
-        let mut tab = new_tab(key, id, Some(number), body, TabFile::default());
+        let mut tab = new_tab(key, id, number, body, file);
         tab.connection = connection;
         tab.dirty = true;
         self.tabs.push(tab);
@@ -1082,6 +1129,7 @@ impl SqlWorkspace {
         let file = TabFile {
             path: Some(path),
             format: Some(sql.format),
+            table: None,
             modified: false,
             stamp: sql.stamp,
         };
@@ -1277,6 +1325,7 @@ impl SqlWorkspace {
                         tab.file = TabFile {
                             path: Some(path),
                             format: Some(format),
+                            table: None,
                             modified: tab.edits != edits,
                             stamp,
                         };
@@ -1533,9 +1582,11 @@ impl SqlWorkspace {
             } else {
                 let LoadedTab { tab: saved, text } = loaded;
                 let reread = saved.file.is_some();
+                let table = saved.table.filter(|_| !reread);
                 let file = TabFile {
-                    modified: reread && saved.modified,
+                    modified: (reread || table.is_some()) && saved.modified,
                     path: saved.file,
+                    table,
                     format: None,
                     stamp: FileStamp::from_saved(saved.file_time, saved.file_len),
                 };
@@ -1558,7 +1609,8 @@ impl SqlWorkspace {
         }
         // 형식 1이나 손으로 고친 목록에는 번호가 없는 파일 없는 탭이 있을 수 있다. 다른 탭이 쓰지 않는 번호를 준다.
         for index in 0..tabs.len() {
-            if tabs[index].file.path.is_none() && tabs[index].number.is_none() {
+            let file = &tabs[index].file;
+            if file.path.is_none() && file.table.is_none() && tabs[index].number.is_none() {
                 let number = next_number(tabs.iter().filter_map(|tab| tab.number));
                 tabs[index].number = Some(number);
                 self.pending = Pending::Changes;
@@ -1594,15 +1646,16 @@ impl SqlWorkspace {
 
     // ---- 보존
 
-    /// 사용자가 `key` 탭의 글을 바꿨다. 파일에 연결되어 있으면 바뀐 것으로 두고, 저장을 [`SAVE_DELAY`] 뒤로
-    /// 다시 건다.
+    /// 사용자가 `key` 탭의 글을 바꿨다. 파일에 연결되어 있거나 테이블 탭이면 바뀐 것으로 두고, 저장을 [`SAVE_DELAY`]
+    /// 뒤로 다시 건다.
     fn edited(&mut self, key: TabKey, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(key) else {
             return;
         };
         tab.edits += 1;
         tab.dirty = true;
-        if tab.file.path.is_some() && !tab.file.modified {
+        let tracked = tab.file.path.is_some() || tab.file.table.is_some();
+        if tracked && !tab.file.modified {
             tab.file.modified = true;
             // 탭 이름, 에디터 위 줄, 창 제목에 ●를 붙인다. 바뀔 때만 알려 키마다 다시 그리지 않는다.
             cx.notify();
@@ -1802,7 +1855,11 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
         return ReopenedTab {
             text,
             cursor,
-            tab: TabFile::default(),
+            tab: TabFile {
+                modified: tab.table.is_some() && tab.modified,
+                table: tab.table,
+                ..TabFile::default()
+            },
             external: ExternalChange::None,
             note: None,
         };
@@ -1816,6 +1873,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
             tab: TabFile {
                 path: Some(path),
                 format: Some(sql.format),
+                table: None,
                 modified: false,
                 stamp: sql.stamp,
             },
@@ -1840,6 +1898,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
                 tab: TabFile {
                     path: Some(path),
                     format: Some(sql.format),
+                    table: None,
                     modified: true,
                     stamp: if changed.is_some() { known } else { sql.stamp },
                 },
@@ -1857,6 +1916,7 @@ fn reopen_tab(loaded: LoadedTab, read: Result<SqlText, String>) -> ReopenedTab {
             tab: TabFile {
                 path: Some(path),
                 format: None,
+                table: None,
                 modified: true,
                 stamp: known,
             },
@@ -1890,11 +1950,12 @@ fn save_failed(path: &Path, why: &str) -> String {
 }
 
 /// 탭을 닫아 지금 글이 사라질 때 먼저 물어야 하는지. 파일에 연결된 글은 바뀌었을 때, 연결되지 않은 글은 비어
-/// 있지 않을 때 묻는다.
+/// 있지 않을 때 묻는다. 테이블 탭(#154)은 앱이 넣은 문장을 고쳤을 때만 묻는다. 고치지 않은 문장은 다시 열면 된다.
 pub fn discard_needs_confirm(tab: &TabFile, text_is_empty: bool) -> bool {
-    match tab.path {
-        Some(_) => tab.modified,
-        None => !text_is_empty,
+    match (&tab.path, &tab.table) {
+        (Some(_), _) => tab.modified,
+        (None, Some(_)) => tab.modified && !text_is_empty,
+        (None, None) => !text_is_empty,
     }
 }
 
@@ -1967,6 +2028,27 @@ mod tests {
         assert!(discard_needs_confirm(&untitled(), false));
     }
 
+    /// 테이블 탭은 앱이 넣은 문장을 고쳤을 때만 묻는다(#154).
+    #[test]
+    fn table_tab_asks_only_after_editing() {
+        let table = |modified| TabFile {
+            table: Some("orders".into()),
+            modified,
+            ..TabFile::default()
+        };
+
+        assert!(!discard_needs_confirm(&table(false), false));
+        assert!(discard_needs_confirm(&table(true), false));
+        assert!(!discard_needs_confirm(&table(true), true));
+        assert!(!close_needs_confirm(
+            &table(true),
+            false,
+            OnClose::Preserved
+        ));
+        assert!(close_needs_confirm(&table(true), false, OnClose::Lost));
+        assert!(!close_needs_confirm(&table(false), false, OnClose::Lost));
+    }
+
     #[test]
     fn clean_file_discards_without_asking() {
         assert!(!discard_needs_confirm(&file(false), false));
@@ -2018,6 +2100,7 @@ mod tests {
             file_time: None,
             file_len: None,
             connection: None,
+            table: None,
         }
     }
 
@@ -2361,7 +2444,7 @@ mod tests {
         flush(cx, &workspace);
         let list = std::fs::read_to_string(editor_dir.join("workspace.toml")).unwrap();
         assert!(
-            list.contains("version = 4") && list.contains("number = 1"),
+            list.contains("version = 5") && list.contains("number = 1"),
             "{list}"
         );
     }

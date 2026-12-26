@@ -21,8 +21,8 @@ use super::tree_gaps::menu_texts;
 use super::tree_objects::object_catalog;
 use super::{
     Fixture, calls, child_count, click, clipboard, connect_with, editor_focused, editor_text,
-    exists, let_settle, menu_item, open_main_view, press, render, set_catalog, settle, shown,
-    toggle, tree_node, wait_row, wait_tree,
+    exists, let_settle, menu_item, menu_named, open_main_view, press, render, set_catalog, settle,
+    shown, toggle, tree_node, wait_row, wait_tree,
 };
 use crate::catalog_tree::{NodeId, Parent};
 use crate::fake_driver::{FakeCatalog, FakeState};
@@ -249,8 +249,7 @@ fn info_opens_columns_and_group_tabs(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
     assert!(!exists(cx, handle, "object-panel"), "처음에는 패널이 없다");
 
-    // 관계 메뉴: 이름 복사, SELECT 넣기, 정보 보기, DDL 보기, 새로고침
-    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    menu_named(cx, handle, ("tree-node", users as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-summary"));
 
     assert_eq!(
@@ -295,7 +294,7 @@ fn info_opens_columns_and_group_tabs(cx: &mut TestAppContext) {
 
     // 뷰는 묶음이 없어 열과 DDL뿐이다.
     let view_node = tree_node(cx, &view, &["public", "active_users"]);
-    menu_item(cx, handle, ("tree-node", view_node as usize), 2);
+    menu_named(cx, handle, ("tree-node", view_node as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-missing"));
     assert_eq!(tab_texts(cx, handle), ["열", "DDL"]);
     assert_eq!(
@@ -386,7 +385,7 @@ fn copy_and_open_in_new_tab(cx: &mut TestAppContext) {
     let live = active_connection(cx, &view);
     assert!(live.is_some());
     type_into_editor(cx, handle, &view, "SELECT 1;");
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
 
     click(cx, handle, "object-copy");
@@ -446,7 +445,7 @@ fn long_ddl_is_cut_in_panel_only(cx: &mut TestAppContext) {
     let (handle, view, _, _fx, _) = opened_with(cx, catalog);
     let orders = tree_node(cx, &view, &["public", "orders"]);
 
-    menu_item(cx, handle, ("tree-node", orders as usize), 3);
+    menu_named(cx, handle, ("tree-node", orders as usize), "DDL 보기");
     settle(cx, |cx| exists(cx, handle, "object-ddl-cut"));
 
     let shown_text = panel_text(cx, &view).unwrap();
@@ -465,10 +464,10 @@ fn opening_another_object_drops_late_result(cx: &mut TestAppContext) {
     let orders = tree_node(cx, &view, &["public", "orders"]);
     state.hold_catalog_calls.store(true, Ordering::SeqCst);
 
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     settle(cx, |_| calls(&state, "ddl:public.users") == 1);
     assert!(exists(cx, handle, "object-loading"));
-    menu_item(cx, handle, ("tree-node", orders as usize), 3);
+    menu_named(cx, handle, ("tree-node", orders as usize), "DDL 보기");
     settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
     // 가짜 조회는 취소에도 답한다. 앞 결과가 뒤 결과보다 한참 먼저 오게 해, 그 사이 패널을 본다.
     *state.catalog_delay.lock().unwrap() = Duration::from_millis(200);
@@ -495,7 +494,7 @@ fn closing_withdraws_running_request(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
     *state.catalog_delay.lock().unwrap() = Duration::MAX;
 
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     settle(cx, |_| calls(&state, "ddl:public.users") == 1);
     click(cx, handle, "object-close");
     settle(cx, |_| state.catalog_cancels.load(Ordering::SeqCst) == 1);
@@ -512,7 +511,7 @@ fn closing_withdraws_running_request(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn disconnect_keeps_text_without_refresh(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
     let panel = panel(cx, &view).unwrap();
     assert!(cx.update(|cx| panel.read(cx).refreshable()));
@@ -545,7 +544,7 @@ fn disconnect_keeps_text_without_refresh(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn refresh_reloads_shown_tab(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
 
     click(cx, handle, "object-refresh");
@@ -585,7 +584,7 @@ fn panel_keeps_connection_panel_width(cx: &mut TestAppContext) {
     let (handle, view, _, _fx, users) = opened(cx);
     let before = width(cx, handle, "conn-list");
 
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
     assert_eq!(width(cx, handle, "conn-list"), before);
     let panel = width(cx, handle, "object-panel");
@@ -597,7 +596,7 @@ fn panel_keeps_connection_panel_width(cx: &mut TestAppContext) {
     click(cx, handle, "object-close");
     render(cx, handle);
     assert_eq!(width(cx, handle, "conn-list"), before);
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
     assert_eq!(width(cx, handle, "conn-list"), before);
 }
@@ -606,7 +605,7 @@ fn panel_keeps_connection_panel_width(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn typing_in_panel_editor_changes_nothing(cx: &mut TestAppContext) {
     let (handle, view, _, _fx, users) = opened(cx);
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     wait_panel_text(cx, handle, &view, USERS_DDL);
     let panel = panel(cx, &view).unwrap();
     let editor = cx.update(|cx| panel.read(cx).editor().cloned().expect("DDL을 보인다"));
@@ -667,7 +666,7 @@ fn lost_connection_fails_request_and_tree(cx: &mut TestAppContext) {
     let (handle, view, state, _fx, users) = opened(cx);
     state.lose_catalog.store(true, Ordering::SeqCst);
 
-    menu_item(cx, handle, ("tree-node", users as usize), 3);
+    menu_named(cx, handle, ("tree-node", users as usize), "DDL 보기");
     settle(cx, |cx| exists(cx, handle, "object-error"));
 
     let error = shown(cx, handle, "object-error").unwrap();
@@ -680,7 +679,7 @@ fn lost_connection_fails_request_and_tree(cx: &mut TestAppContext) {
 
     // 끊긴 뒤 다른 탭을 열면 보내지 않고 끊긴 원인을 보인다.
     let orders = tree_node(cx, &view, &["public", "orders"]);
-    menu_item(cx, handle, ("tree-node", orders as usize), 2);
+    menu_named(cx, handle, ("tree-node", orders as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-error"));
     assert_eq!(calls(&state, "details:public.orders"), 0);
 }
@@ -708,7 +707,7 @@ fn unnamed_object_row_uses_full_width(cx: &mut TestAppContext) {
         }],
     );
     let (handle, _view, _, _fx, users) = opened_with(cx, catalog);
-    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    menu_named(cx, handle, ("tree-node", users as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-summary"));
 
     click_tab(cx, handle, 1);
@@ -732,7 +731,7 @@ fn unnamed_object_row_uses_full_width(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn panel_width_is_kept(cx: &mut TestAppContext) {
     let (handle, _view, _state, fixture, users) = opened(cx);
-    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    menu_named(cx, handle, ("tree-node", users as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-summary"));
     render(cx, handle);
     let before = width(cx, handle, "object-panel");
@@ -750,7 +749,7 @@ fn panel_width_is_kept(cx: &mut TestAppContext) {
     assert!(after < before - px(40.), "{before:?} -> {after:?}");
     click(cx, handle, "object-close");
     assert!(!exists(cx, handle, "object-panel"));
-    menu_item(cx, handle, ("tree-node", users as usize), 2);
+    menu_named(cx, handle, ("tree-node", users as usize), "정보 보기");
     settle(cx, |cx| exists(cx, handle, "object-summary"));
     render(cx, handle);
     let again = width(cx, handle, "object-panel");

@@ -13,8 +13,9 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppC
 use super::tree_gaps::menu_texts;
 use super::{
     Fixture, calls, catalog, child_count, click, clipboard, connect_with, edit_sql, editor_text,
-    exists, has, let_settle, menu, menu_item, open_main_view, press, render, set_catalog, settle,
-    shown, toggle, tree_node, type_keys_then_names, type_sql, wait_row, wait_tree,
+    exists, has, let_settle, menu, menu_item, menu_named, open_main_view, press, render,
+    set_catalog, settle, shown, toggle, tree_node, type_keys_then_names, type_sql, wait_row,
+    wait_tree,
 };
 use crate::catalog_tree::{NodeId, Parent};
 use crate::fake_driver::{FakeCatalog, FakeState};
@@ -231,8 +232,7 @@ fn refresh_reloads_open_folders(cx: &mut TestAppContext) {
     menu_item(cx, handle, ("tree-node", functions as usize), 0);
     settle(cx, |_| calls(&state, "objects:public:Functions") == 2);
 
-    // 관계 메뉴: 이름 복사, SELECT 넣기, 정보 보기, DDL 보기, 새로고침
-    menu_item(cx, handle, ("tree-node", users as usize), 4);
+    menu_named(cx, handle, ("tree-node", users as usize), "새로고침");
     settle(cx, |_| {
         calls(&state, "columns:public.users") == 2
             && calls(&state, "objects:public.users:Indexes") == 2

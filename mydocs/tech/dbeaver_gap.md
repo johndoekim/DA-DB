@@ -2,7 +2,7 @@
 kind: snapshot
 status: active
 canonical: mydocs/tech/dbeaver_gap.md
-last_verified: 2026-12-24
+last_verified: 2026-12-26
 ---
 
 # DBeaver 대비 기능 차이 (2026-12 기준)
@@ -262,3 +262,12 @@ DA-DB는 "연결 → 스키마 트리 → SQL 작성 → 실행 → 결과 보�
 **DBeaver와 견준 값**은 #120에서 배포본으로 다시 잰 뒤 4절과 함께 고친다. 지금 개발 빌드의 콜드 스타트는 약 140 ms, 연결한 대기 메모리는 약 73 MB다(#122, 자식 세션).
 
 출처: https://github.com/dbeaver/dbeaver/releases/tag/26.3.1
+
+## 9. 설치된 DBeaver로 다시 견줌 (2026-12-26)
+
+이 PC에 깔린 DBeaver Community Edition 25.3.2의 플러그인 정의(명령, 메뉴, 단축키, 드라이버 목록)와 `main`의 `98b4106`(#152 머지)을 견줬다. DBeaver를 실행해 보지는 않았고, 저장된 연결은 열지 않았다. 위키로 견준 1~8절보다 명령 단위로 자세하다. 차이는 이슈 #154~#190으로 등록했고, 목록과 순서는 [로드맵](roadmap.md#dbeaver-2532와-다시-견준-차이-2026-12-26)에 있다.
+
+**앞 절과 다르게 확인한 것**
+
+- **스키마 비교**: 무료판에도 간단한 비교(Compare/Migrate의 구조 비교)가 있다. 유료판에만 있는 것은 고친 SQL을 만들어 주는 비교다. 간단한 비교는 #174로 등록했다.
+- **MongoDB, Redis**: 25.3.2 무료판의 드라이버 목록에 일반 JDBC 드라이버로 들어 있다. 전용 화면은 유료판이다.

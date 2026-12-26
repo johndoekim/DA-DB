@@ -288,6 +288,7 @@ impl SqlWorkspace {
         tab.file = TabFile {
             path: Some(path.to_owned()),
             format: Some(sql.format),
+            table: None,
             modified: false,
             stamp: sql.stamp,
         };
