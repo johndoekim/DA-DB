@@ -81,7 +81,7 @@ fn add_row_with_id(
     press(cx, handle, "enter");
 }
 
-fn shown_sql(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
+pub(super) fn shown_sql(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window
@@ -96,7 +96,7 @@ fn saving(cx: &mut TestAppContext, view: &Entity<MainView>) -> bool {
 }
 
 /// 변경 줄의 [저장]을 눌러 확인 창을 띄운다.
-fn open_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+pub(super) fn open_save(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     click(cx, handle, "edit-save");
     wait_shown(cx, handle, "save-run");
 }

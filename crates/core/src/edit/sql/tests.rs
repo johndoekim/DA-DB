@@ -1,4 +1,5 @@
 use super::{EditSqlError, InsertSql, Reread, RowChange};
+use crate::catalog::ColumnFill;
 use crate::edit::{AutoKey, EditRelation, EditTarget};
 use crate::export::write_sql_literal;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
@@ -26,6 +27,7 @@ fn target(schema: &str) -> EditTarget {
             Some("Mixed Case".into()),
         ]
         .into(),
+        fills: [ColumnFill::Client; 4].into(),
         key: [0].into(),
         auto_key: AutoKey::Unknown,
     }
@@ -177,6 +179,7 @@ fn composite_keys_join_with_and() {
     let target = EditTarget {
         table: table("app", "order line"),
         columns: [Some("no".into()), Some("order".into()), Some("qty".into())].into(),
+        fills: [ColumnFill::Client; 3].into(),
         key: [1, 0].into(),
         auto_key: AutoKey::Unknown,
     };
@@ -244,6 +247,7 @@ fn key_values_use_the_same_literals() {
     let target = EditTarget {
         table: table("app", "t"),
         columns: [Some("code".into()), Some("at".into()), Some("v".into())].into(),
+        fills: [ColumnFill::Client; 3].into(),
         key: [0, 1].into(),
         auto_key: AutoKey::Unknown,
     };
@@ -261,6 +265,7 @@ fn key_values_use_the_same_literals() {
     let target = EditTarget {
         table: table("main", "t"),
         columns: [Some("code".into()), Some("n".into()), Some("v".into())].into(),
+        fills: [ColumnFill::Client; 3].into(),
         key: [0, 1].into(),
         auto_key: AutoKey::Unknown,
     };
@@ -354,6 +359,7 @@ fn twin_target(schema: &str, auto_key: AutoKey) -> EditTarget {
             Some("name".into()),
         ]
         .into(),
+        fills: [ColumnFill::Client; 4].into(),
         key: [0].into(),
         auto_key,
     }

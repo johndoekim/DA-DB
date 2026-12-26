@@ -70,8 +70,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnInfo, ColumnKey, ColumnKind,
-    ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
+    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo, ColumnKey,
+    ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
     CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, MessageLog,
     NameScope, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
     RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
@@ -171,6 +171,7 @@ impl FakeCatalog {
                     type_name: (*type_name).into(),
                     nullability: *nullability,
                     key: *key,
+                    fill: ColumnFill::Client,
                 })
                 .collect(),
         );

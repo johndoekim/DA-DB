@@ -13,8 +13,8 @@
 //! 결과에 있으므로 `GROUP BY`·`DISTINCT`가 있어도 그렇다).
 
 use crate::catalog::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Nullability, ObjectDetail,
-    ObjectInfo,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Nullability,
+    ObjectDetail, ObjectInfo,
 };
 use crate::complete::same_name;
 use crate::result::OriginName;
@@ -59,6 +59,8 @@ pub struct EditTarget {
     columns: Box<[Option<Box<str>>]>,
     key: Box<[usize]>,
     auto_key: AutoKey,
+    /// 결과 열마다 새 행의 값을 누가 정하는지. [`EditTarget::with_fills`] 전에는 모두 넣는 쪽이다.
+    fills: Box<[ColumnFill]>,
 }
 
 /// 키를 서버가 번호로 매기는지(#104). `MySQL` 방언은 이 키를 주지 않은 새 행을 `LAST_INSERT_ID()`로 다시 읽는다.
@@ -94,6 +96,36 @@ impl EditTarget {
     #[must_use]
     pub fn key(&self) -> &[usize] {
         &self.key
+    }
+
+    /// 테이블 열 정보([`Connection::columns`](crate::Connection::columns))로 결과 열마다 새 행의 값을 누가 정하는지 적는다(#157).
+    #[must_use]
+    pub fn with_fills(mut self, columns: &[ColumnMeta], dialect: SqlDialect) -> Self {
+        self.fills = self
+            .columns
+            .iter()
+            .map(|name| {
+                name.as_deref()
+                    .and_then(|name| {
+                        columns
+                            .iter()
+                            .find(|column| same_name(&column.name, name, dialect))
+                    })
+                    .map_or(ColumnFill::Client, |column| column.fill)
+            })
+            .collect();
+        self
+    }
+
+    /// 행을 복제할 때 결과 `col`열의 값을 새 행에 옮기는지(#157).
+    ///
+    /// 서버가 정하는 열은 옮기지 않는다. 넣으면 서버가 거절하거나 번호가 겹친다. 한 열로 된 키도 옮기지 않는다. 그대로는 늘
+    /// 겹친다. 여러 열로 된 키는 옮긴다. 대개 그 가운데 하나만 바꾼다. 같은 테이블 열이 결과에 두 번 나오면 앞 열로 묻는다.
+    #[must_use]
+    pub fn duplicates(&self, col: usize) -> bool {
+        self.columns.get(col).is_some_and(Option::is_some)
+            && self.fills.get(col) == Some(&ColumnFill::Client)
+            && *self.key != [col]
     }
 
     /// 새 행을 다시 읽는 데 자동 번호 열을 알아야 하는지([`EditTarget::with_column_sources`]). `RETURNING`이 없는 방언이 그렇다.
@@ -282,6 +314,7 @@ pub fn edit_target(
     });
     match (key, keys.first()) {
         (Some(key), _) => Ok(EditTarget {
+            fills: columns.iter().map(|_| ColumnFill::Client).collect(),
             table: relation,
             columns,
             key,

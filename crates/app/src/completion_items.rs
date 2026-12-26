@@ -1254,8 +1254,8 @@ mod tests {
     // ---- 이름 후보(스키마 트리)
 
     use dadb_core::{
-        ColumnKey, ColumnMeta, GroupParent, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-        QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+        ColumnFill, ColumnKey, ColumnMeta, GroupParent, Nullability, ObjectDetail, ObjectGroup,
+        ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
     };
 
     use super::{MAX_ITEMS, Suggestions};
@@ -1331,6 +1331,7 @@ mod tests {
                 type_name: (*type_name).into(),
                 nullability: Nullability::Nullable,
                 key: ColumnKey::Plain,
+                fill: ColumnFill::Client,
             })
             .collect();
         tree.apply(CatalogEvent {

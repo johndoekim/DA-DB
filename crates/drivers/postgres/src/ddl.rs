@@ -15,9 +15,9 @@
 use std::borrow::Cow;
 
 use dadb_core::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
-    Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails, RelationSizes, SqlDialect,
-    qualified_name, quote_identifier,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget,
+    IdentityKind, Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails,
+    RelationSizes, SqlDialect, qualified_name, quote_identifier,
 };
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, Row};
@@ -435,6 +435,7 @@ fn column_row(row: &Row) -> Result<ColumnRow, QueryError> {
     let primary: bool = get(row, 3)?;
     let collation_schema: Option<String> = get(row, 7)?;
     let collation_name: Option<String> = get(row, 8)?;
+    let source = column_source(code(row, 4)?, code(row, 5)?, get(row, 6)?);
     Ok(ColumnRow {
         meta: ColumnMeta {
             name: name.into(),
@@ -449,8 +450,11 @@ fn column_row(row: &Row) -> Result<ColumnRow, QueryError> {
             } else {
                 ColumnKey::Plain
             },
+            fill: source
+                .as_ref()
+                .map_or(ColumnFill::Client, ColumnSource::fill),
         },
-        source: column_source(code(row, 4)?, code(row, 5)?, get(row, 6)?),
+        source,
         collation: collation_schema
             .zip(collation_name)
             .map(|(schema, name)| qualified(&schema, &name)),
@@ -1286,7 +1290,7 @@ fn code(row: &Row, index: usize) -> Result<char, QueryError> {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{ColumnKey, ColumnMeta, ColumnSource, IdentityKind, Nullability};
+    use dadb_core::{ColumnFill, ColumnKey, ColumnMeta, ColumnSource, IdentityKind, Nullability};
 
     use super::{
         ColumnRow, ConstraintRow, IdentitySequence, Partition, RelationRow, Script, SequenceRow,
@@ -1301,6 +1305,7 @@ mod tests {
                 type_name: type_name.into(),
                 nullability: Nullability::Nullable,
                 key: ColumnKey::Plain,
+                fill: ColumnFill::Client,
             },
             source: None,
             collation: None,

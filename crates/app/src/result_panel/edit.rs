@@ -13,6 +13,8 @@
 //! 값 패널도 지금 결과의 고를 수 있는 셀을 고친다. 패널의 `적용`은 칸 안 입력란과 같은 길(값 읽기, [`set_in`])로
 //! 변경 목록에 넣는다([`ResultPanel::apply_panel`]).
 
+mod fill;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -33,16 +35,18 @@ use gpui_kit::{
     Styled as _, Subscription, WeakEntity, Window, div,
 };
 
+use self::fill::Paste;
 use super::{
-    AddRow, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, ResultPanel, ResultTableDelegate,
-    RevertCell, SetCellEmpty, SetCellNull, ShownTab, Tone, reveal_cell,
+    AddRow, DuplicateRows, EditCell, MarkRowsDeleted, PanelKey, PanelTarget, PasteCells,
+    ResultPanel, ResultTableDelegate, RevertCell, SetCellEmpty, SetCellNull, ShownTab, Tone,
+    reveal_cell,
 };
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::cell_edit::{
-    ADD_ROW_LABEL, CELL_EDITOR_MAX_BYTES, DEFAULT_CELL_TEXT, EDITOR_LABEL, EditBuffer, EditColumns,
-    FoundRow, Mine, NEW_ROW_EDITOR_LABEL, NewCell, NewRowRead, ReadBack, RowConflict, SavedEdits,
-    read_back,
+    ADD_ROW_LABEL, CELL_EDITOR_MAX_BYTES, DEFAULT_CELL_TEXT, DUPLICATE_ROW_LABEL, EDITOR_LABEL,
+    EditBuffer, EditColumns, FoundRow, Mine, NEW_ROW_EDITOR_LABEL, NewCell, NewRowRead,
+    PASTE_LABEL, ReadBack, RowConflict, SavedEdits, read_back,
 };
 use crate::conflict_dialog::{ConflictCell, ConflictRow, ConflictView, Intended, SHOWN_ROWS};
 use crate::query_state::{
@@ -120,13 +124,21 @@ pub(super) type CellRef = (RowRef, usize);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EditIntent {
     Open(CellRef),
-    Null(CellRef),
+    /// 행들과 열들이 만나는 칸을 모두 NULL로 바꾼다.
+    Null {
+        rows: Vec<RowRef>,
+        cols: Vec<usize>,
+    },
     /// 새 행의 글자 열 칸을 빈 글로 바꾼다(#124).
     Empty(CellRef),
     /// 받은 행들에 지울 표시를 한다. 모두 이미 표시했으면 푼다.
     Delete(Vec<usize>),
     /// 표 끝에 새 행을 더한다(#104).
     AddRow,
+    /// 행들을 복제해 표 끝에 새 행으로 더한다(#157).
+    Duplicate(Vec<RowRef>),
+    /// 클립보드의 표를 붙여넣는다(#157).
+    Paste(Paste),
     /// 판별만 한다(값 패널의 `고치기`). 판별되면 패널이 고칠 수 있게 된다.
     Check,
 }
@@ -215,6 +227,8 @@ enum CellItems {
     Unchanged,
     /// 바꾼 셀이라 `이 셀 되돌리기`도 있다.
     Edited,
+    /// 고른 범위에 바꾼 셀이 있어 `선택한 셀 되돌리기`도 있다(#157).
+    EditedRange,
 }
 
 /// 우클릭 메뉴의 지울 표시 항목.
@@ -222,7 +236,7 @@ enum CellItems {
 enum RowItems {
     /// 고른 행이 없다.
     Hidden,
-    /// `행 지우기`.
+    /// `행 복제`(#157)와 `행 지우기`.
     Mark,
     /// 고른 행이 모두 지울 행이라 `지우기 취소`.
     Unmark,
@@ -233,6 +247,8 @@ enum RowItems {
 pub(super) struct EditMenu {
     /// `행 추가`(#104).
     add_row: bool,
+    /// `붙여넣기`(#157). 셀이나 행을 골랐을 때만 있다.
+    paste: bool,
     cell: CellItems,
     /// `빈 글로 바꾸기`(#124). 새 행의 글자 열 칸을 골랐을 때만 있다.
     empty: bool,
@@ -242,6 +258,7 @@ pub(super) struct EditMenu {
 impl EditMenu {
     const NONE: Self = Self {
         add_row: false,
+        paste: false,
         cell: CellItems::Hidden,
         empty: false,
         rows: RowItems::Hidden,
@@ -257,6 +274,12 @@ impl EditMenu {
             .when(self.add_row, |menu| {
                 menu.menu(ADD_ROW_LABEL.get(), Box::new(AddRow))
             })
+            .when(rows, |menu| {
+                menu.menu(DUPLICATE_ROW_LABEL.get(), Box::new(DuplicateRows))
+            })
+            .when(self.paste, |menu| {
+                menu.menu(PASTE_LABEL.get(), Box::new(PasteCells))
+            })
             .when(cell, |menu| {
                 menu.menu(tr!("편집", "Edit"), Box::new(EditCell))
                     .menu(tr!("NULL로 바꾸기", "Set to NULL"), Box::new(SetCellNull))
@@ -270,6 +293,12 @@ impl EditMenu {
             .when(self.cell == CellItems::Edited, |menu| {
                 menu.menu(
                     tr!("이 셀 되돌리기", "Discard change in this cell"),
+                    Box::new(RevertCell),
+                )
+            })
+            .when(self.cell == CellItems::EditedRange, |menu| {
+                menu.menu(
+                    tr!("선택한 셀 되돌리기", "Discard changes in these cells"),
                     Box::new(RevertCell),
                 )
             })
@@ -698,13 +727,6 @@ impl ResultPanel {
         }
     }
 
-    /// 고른 셀을 NULL로 바꾼다(메뉴).
-    pub(super) fn null_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cell) = self.selected_cell(cx) {
-            self.begin_edit(EditIntent::Null(cell), window, cx);
-        }
-    }
-
     /// 새 행의 고른 글자 열 칸을 빈 글로 바꾼다(메뉴, #124). 다른 칸이면 아무 일도 하지 않는다.
     pub(super) fn empty_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cell) = self.selected_cell(cx)
@@ -806,20 +828,23 @@ impl ResultPanel {
         self.open_editor((RowRef::New(ix), col), window, cx);
     }
 
-    /// 고른 셀의 변경을 되돌린다(메뉴).
+    /// 고른 셀(범위면 그 셀들)의 변경을 되돌린다(메뉴).
     pub(super) fn revert_selected(&mut self, cx: &mut Context<Self>) {
         if self.refuse_while_saving(cx) {
             return;
         }
-        let Some((row, col)) = self.selected_cell(cx) else {
+        if !self.editing_live(cx) {
             return;
-        };
+        }
         self.live.update(cx, |table, cx| {
+            let changed: Vec<CellRef> = table.delegate().changed_cells(table.selection()).collect();
             let edit = &mut table.delegate_mut().edit;
             if let TargetState::Ready { columns, .. } = &edit.target {
-                match row {
-                    RowRef::Received(row) => edit.buffer.revert_cell(row, col, columns),
-                    RowRef::New(ix) => edit.buffer.revert_new(ix, col, columns),
+                for (row, col) in changed {
+                    match row {
+                        RowRef::Received(row) => edit.buffer.revert_cell(row, col, columns),
+                        RowRef::New(ix) => edit.buffer.revert_new(ix, col, columns),
+                    }
                 }
                 cx.notify();
             }
@@ -1082,11 +1107,7 @@ impl ResultPanel {
     fn perform(&mut self, intent: EditIntent, window: &mut Window, cx: &mut Context<Self>) {
         match intent {
             EditIntent::Open(cell) => self.open_editor(cell, window, cx),
-            EditIntent::Null(cell) => {
-                if self.close_editor_on(cell, window, cx) {
-                    self.set_cell(cell, Value::Null, cx);
-                }
-            }
+            EditIntent::Null { rows, cols } => self.set_null(&rows, &cols, window, cx),
             EditIntent::Empty(cell) => {
                 if self.close_editor_on(cell, window, cx) {
                     self.set_cell(cell, Value::Text(String::new().into()), cx);
@@ -1094,6 +1115,8 @@ impl ResultPanel {
             }
             EditIntent::Delete(rows) => self.mark_rows(&rows, window, cx),
             EditIntent::AddRow => self.add_row(window, cx),
+            EditIntent::Duplicate(rows) => self.duplicate_rows(&rows, window, cx),
+            EditIntent::Paste(paste) => self.paste(&paste, window, cx),
             EditIntent::Check => {}
         }
     }
@@ -1437,15 +1460,14 @@ impl ResultPanel {
         let rows = delegate.selected_rows(selection);
         let new_rows = delegate.selected_new_rows(selection);
         let cell = match selection {
-            TableSelection::Cell(row, col) if delegate.is_edited(row, col) => CellItems::Edited,
-            TableSelection::Cell(row, col) => match delegate.cell_ref(row, col) {
-                Some((RowRef::New(ix), col))
-                    if matches!(delegate.new_cell(ix, col), Some(NewCell::Given(_))) =>
-                {
-                    CellItems::Edited
+            TableSelection::Cell(..) => {
+                let changed = delegate.changed_cells(selection).next().is_some();
+                match (changed, delegate.range.range()) {
+                    (true, Some(_)) => CellItems::EditedRange,
+                    (true, None) => CellItems::Edited,
+                    (false, _) => CellItems::Unchanged,
                 }
-                _ => CellItems::Unchanged,
-            },
+            }
             TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => {
                 CellItems::Hidden
             }
@@ -1467,6 +1489,7 @@ impl ResultPanel {
         };
         EditMenu {
             add_row: true,
+            paste: matches!(selection, TableSelection::Cell(..) | TableSelection::Row(_)),
             cell,
             empty,
             rows,

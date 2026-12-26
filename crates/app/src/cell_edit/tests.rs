@@ -105,6 +105,22 @@ fn same_value_drops_the_edit_and_revert_undoes() {
 }
 
 /// 바꿀 때마다 바꾼 횟수가 늘고, 비워도 줄지 않는다(값 패널이 같은 횟수를 다른 내용으로 보지 않는다).
+/// `NaN`은 자기 자신과 `==`가 아니다. 그대로 다시 넣으면 바뀐 것이 아니다.
+#[test]
+fn same_nan_is_not_an_edit() {
+    let (_, columns, _) = result(1);
+    let mut buffer = EditBuffer::default();
+    buffer.set(
+        (0, 1),
+        Value::Float(f64::NAN),
+        &Value::Float(f64::NAN),
+        &columns,
+    );
+    assert!(buffer.is_empty());
+    buffer.set((0, 1), Value::Float(f64::NAN), &Value::Float(1.0), &columns);
+    assert!(!buffer.is_empty());
+}
+
 #[test]
 fn revision_grows_with_every_change() {
     let (_, columns, _) = result(2);

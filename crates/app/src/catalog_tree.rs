@@ -787,9 +787,9 @@ fn object_node(object: ObjectInfo) -> Node {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ColumnKey, ColumnMeta, ConstraintKind, GroupParent, IndexKey, NameScope, Nullability,
-        ObjectDetail, ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind,
-        SchemaInfo, ServerError,
+        ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, GroupParent, IndexKey, NameScope,
+        Nullability, ObjectDetail, ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind,
+        RoutineKind, SchemaInfo, ServerError,
     };
 
     use super::{ALL_GROUPS, CatalogTree, GroupTable, LoadState, Naming, NodeId, NodeKind, Parent};
@@ -828,6 +828,7 @@ mod tests {
                     type_name: "int8".into(),
                     nullability: Nullability::NotNull,
                     key: ColumnKey::Plain,
+                    fill: ColumnFill::Client,
                 })
                 .collect(),
         )

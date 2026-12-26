@@ -4,9 +4,9 @@
 mod common;
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationInfo,
-    RelationKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
+    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationInfo, RelationKind, SchemaInfo, TriggerEvent, TriggerTiming,
 };
 
 use common::{Db, command, connect};
@@ -24,6 +24,7 @@ fn column(name: &str, type_name: &str, nullability: Nullability, key: ColumnKey)
         type_name: type_name.into(),
         nullability,
         key,
+        fill: ColumnFill::Client,
     }
 }
 
@@ -84,7 +85,10 @@ async fn columns_have_type_nullability_and_key() {
             column("id", "INTEGER", NotNull, Primary),
             column("고객명", "VARCHAR(20)", NotNull, Plain),
             column("x", "", Nullable, Plain),
-            column("twice", "INT", Nullable, Plain),
+            ColumnMeta {
+                fill: ColumnFill::Server,
+                ..column("twice", "INT", Nullable, Plain)
+            },
         ]
     );
     // rowid가 아닌 기본 키는 SQLite가 NULL을 받는다.

@@ -17,6 +17,7 @@ mod filter;
 mod ident;
 mod lang;
 mod message;
+mod paste;
 mod result;
 mod sql_check;
 mod transaction;
@@ -24,9 +25,9 @@ mod tunnel;
 mod value;
 
 pub use catalog::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap, DdlTarget,
-    ForeignTarget, GroupLevel, GroupParent, IdentityKind, IndexKey, NameScope, Nullability,
-    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationDetails, RelationInfo,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap,
+    DdlTarget, ForeignTarget, GroupLevel, GroupParent, IdentityKind, IndexKey, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, RelationDetails, RelationInfo,
     RelationKind, RelationSizes, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
     sort_objects,
 };
@@ -74,6 +75,7 @@ pub use lang::{Language, Text, language, plural, set_language};
 pub use message::{
     MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
 };
+pub use paste::{PasteError, PastedTable, read_pasted_table};
 pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,

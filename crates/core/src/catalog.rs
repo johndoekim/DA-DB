@@ -49,6 +49,25 @@ pub struct ColumnMeta {
     pub nullability: Nullability,
     /// 기본 키에 드는지.
     pub key: ColumnKey,
+    /// 새 행의 값을 누가 정하는지.
+    pub fill: ColumnFill,
+}
+
+/// 새 행에서 열의 값을 누가 정하는지(#157). 기본값 식이 있는 열은 값을 줄 수 있으므로 [`Self::Client`]다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnFill {
+    /// 넣는 쪽이 준다.
+    Client,
+    /// 서버가 정한다: 자동 번호, 다른 열로 계산하는 열, 행 버전.
+    Server,
+}
+
+impl ColumnFill {
+    /// 서버가 정하는 열이면 [`Self::Server`].
+    #[must_use]
+    pub fn from_server(server: bool) -> Self {
+        if server { Self::Server } else { Self::Client }
+    }
 }
 
 /// 열이 NULL을 받는지.
@@ -413,6 +432,17 @@ pub enum ColumnSource {
         /// 저장하는지(아니면 읽을 때 계산한다).
         stored: bool,
     },
+}
+
+impl ColumnSource {
+    /// 이 출처의 값을 누가 정하는지.
+    #[must_use]
+    pub fn fill(&self) -> ColumnFill {
+        match self {
+            Self::Default(_) => ColumnFill::Client,
+            Self::Identity(_) | Self::Generated { .. } => ColumnFill::Server,
+        }
+    }
 }
 
 /// 자동 번호의 종류.

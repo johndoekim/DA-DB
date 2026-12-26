@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use dadb_core::{
-    AccessMode, ColumnKey, ColumnMeta, Connection, ConnectionPurpose, ConstraintKind,
+    AccessMode, ColumnFill, ColumnKey, ColumnMeta, Connection, ConnectionPurpose, ConstraintKind,
     ForeignTarget, GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
     ObjectScope, Password, RelationInfo, RelationKind, RoutineKind, TriggerEvent, TriggerTiming,
 };
@@ -144,6 +144,7 @@ async fn checks(tag: &str) {
     let (editor, tree) = (editor.as_mut(), tree.as_mut());
 
     schemas_and_relations(editor, tree).await;
+    server_filled_columns(editor, tree).await;
     column_types(editor, tree, tag).await;
     names_are_exact(editor, tree).await;
     create_objects(editor).await;
@@ -192,6 +193,7 @@ async fn schemas_and_relations(editor: &mut dyn Connection, tree: &mut dyn Conne
         type_name: type_name.into(),
         nullability,
         key,
+        fill: ColumnFill::Client,
     };
     assert_eq!(
         columns(tree, "app", "b_table").await,
@@ -208,6 +210,37 @@ async fn schemas_and_relations(editor: &mut dyn Connection, tree: &mut dyn Conne
     );
     assert_eq!(relation_names(tree, "nope").await, [""; 0]);
     assert_eq!(column_names(tree, "app", "nope").await, [""; 0]);
+}
+
+/// 서버가 값을 정하는 열(#157)은 `IDENTITY`, 계산 열, `rowversion`, 기간 열이다. 기본값이 있는 열은 값을 줄 수 있다.
+/// 테이블은 다시 지운다.
+async fn server_filled_columns(editor: &mut dyn Connection, tree: &mut dyn Connection) {
+    use ColumnFill::{Client, Server};
+    command(
+        editor,
+        "CREATE TABLE app.filled (id int IDENTITY PRIMARY KEY, plain int, twice AS (plain * 2), \
+         version rowversion, made datetime2 DEFAULT SYSDATETIME(), \
+         since datetime2 GENERATED ALWAYS AS ROW START NOT NULL, \
+         until datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \
+         PERIOD FOR SYSTEM_TIME (since, until))",
+    )
+    .await;
+
+    let found = columns(tree, "app", "filled").await;
+    let fills: Vec<_> = found.iter().map(|c| (&*c.name, c.fill)).collect();
+    assert_eq!(
+        fills,
+        [
+            ("id", Server),
+            ("plain", Client),
+            ("twice", Server),
+            ("version", Server),
+            ("made", Client),
+            ("since", Server),
+            ("until", Server),
+        ]
+    );
+    command(editor, "DROP TABLE app.filled").await;
 }
 
 /// 열의 타입 글은 `CREATE TABLE`에 쓴 글이다. 별칭 타입은 스키마를 붙인다.

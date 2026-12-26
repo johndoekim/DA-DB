@@ -32,7 +32,10 @@ const NAME_EN: usize = 2;
 const EMAIL: usize = 3;
 
 /// 보이는 탭 표의 범위 크기(행, 열). 범위가 없으면 `None`.
-fn range_size(cx: &mut TestAppContext, view: &Entity<MainView>) -> Option<(usize, usize)> {
+pub(super) fn range_size(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+) -> Option<(usize, usize)> {
     cx.update(|cx| {
         view.read(cx)
             .results(cx)
