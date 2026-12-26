@@ -94,6 +94,7 @@ fn place(marked: &str) -> Place {
 
 fn rel(schema: Option<&str>, name: &str, alias: Option<&str>) -> RelationRef {
     RelationRef {
+        database: None,
         schema: schema.map(Into::into),
         name: name.into(),
         alias: alias.map(Into::into),
@@ -889,6 +890,7 @@ fn derived(
     completeness: Completeness,
 ) -> RelationRef {
     RelationRef {
+        database: None,
         schema: None,
         name: name.into(),
         alias: None,

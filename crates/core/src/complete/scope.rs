@@ -196,6 +196,8 @@ pub(super) enum Reach {
 /// 커서에서 보이는 관계와, 커서 블록의 `FROM` 항목을 다 읽었는지.
 pub(super) struct Visible {
     pub relations: Vec<RelationRef>,
+    /// 문장의 CTE 이름. 정의한 순서다.
+    pub ctes: Vec<Box<str>>,
     pub sources: StarSources,
 }
 
@@ -251,7 +253,11 @@ pub(super) fn visible_relations(
     if dialect == SqlDialect::SqlServer {
         drop_alias_targets(&mut relations);
     }
-    Visible { relations, sources }
+    Visible {
+        relations,
+        ctes: finder.ctes.into_iter().map(|(name, _)| name).collect(),
+        sources,
+    }
 }
 
 /// T-SQL `UPDATE x SET … FROM t x`, `DELETE x FROM t x`의 첫 `x`는 관계가 아니라 뒤에서 붙인 별칭이다.
@@ -381,6 +387,7 @@ impl Finder<'_> {
                 Read::Nothing
             };
         }
+        let mut database = None;
         let mut schema = None;
         let mut name = identifier_name(sql, first, dialect);
         at += 1;
@@ -408,7 +415,7 @@ impl Finder<'_> {
                 .get(at + 1)
                 .filter(|token| is_identifier(sql, token, dialect) && self.usable(token))
         {
-            schema = Some(name);
+            database = schema.replace(name);
             name = identifier_name(sql, third, dialect);
             at += 2;
         }
@@ -435,6 +442,7 @@ impl Finder<'_> {
             Some(_) => RelationSource::Catalog,
         };
         Read::Relation(RelationRef {
+            database,
             schema,
             name,
             alias,
@@ -525,6 +533,7 @@ impl Finder<'_> {
         };
         columns.kind = DerivedKind::Subquery;
         Read::Relation(RelationRef {
+            database: None,
             schema: None,
             name,
             alias: None,

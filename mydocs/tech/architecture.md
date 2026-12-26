@@ -640,7 +640,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 고칠 대상을 묻는 동안 정렬이나 필터가 바뀔 수 있어, 누른 때의 자리를 받은 행과 결과 열로 들고 있는다.
 - `NaN`은 자기 자신과 `==`가 아니지만, 원래 값과 견줄 때는 같은 값으로 본다. 그대로 다시 넣은 칸이 바뀐 칸으로 남지 않는다.
 
-**연결된 행 열기**(#158, `core/src/links.rs`, `app/src/result_panel/linked.rs`, `app/src/main_view/linked.rs`, `app/src/linked_rows.rs`)
+**연결된 행 열기**(#158, `core/src/links.rs`, `app/src/result_panel/linked.rs`, `app/src/main_view/linked.rs`, `app/src/linked_rows.rs`, 고르는 목록 `app/src/pick_list.rs`)
 
 - 셀 메뉴의 `연결된 행 열기…`나 F4를 누르면 그 셀이 온 테이블의 외래 키를 양쪽(가리키는 행, 참조하는 행)으로 찾아 목록 창에 보인다. 고르면 `SELECT * FROM 스키마.이름 WHERE 열 = 값;`을 데이터 보기(#154)와 같은 길로 새 탭에서 실행한다. 결과를 받을 때는 아무것도 묻지 않는다.
 - 차례(트리 연결의 `LoadTarget::Links`): `column_origins`로 셀의 테이블을 정하고, 그 테이블의 제약과 `Connection::referencing_keys`를 읽어 `relation_links`가 목록 하나로 만든다. 고른 셀의 열이 든 외래 키가 맨 앞이다. SQLite가 대상 열을 적지 않은 외래 키는 대상의 기본 키로 채운다.
@@ -885,6 +885,23 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **커서 문장만 나누기**(#65, `StatementIndex`): 커서의 문장을 찾으려면 문자열·주석 안의 `;`를 가려야 해서 처음부터 낱말을 나눠야 한다. 문장 시작 자리(`;` 바로 뒤, T-SQL은 문장을 시작하는 예약어도)를 64 KiB마다 검사점으로 기억해 두고, 커서 앞의 가장 가까운 검사점부터 커서 문장 끝까지만 나눈다. 검사점은 그 자리가 문장의 시작인지 정하느라 본 글의 끝도 든다. 거기까지 그대로일 때만 남긴다(#77).
   - 에디터는 지난 글(`Rope`)과 검사점을 든다. 키마다 지난 글과 같은 앞부분(`same_prefix`, 같은 조각은 주소로 넘어간다) 안의 검사점만 남긴다.
   - 1 MB·10 MB 스크립트의 맨 끝 문장에서 키 한 번은 중앙값 1.3 ms 안팎으로 글 크기와 상관없다. 고치기 전은 1 MB 9 ms, 10 MB 89 ms였다(`big_script_suggest_time`). 파일을 연 뒤나 맨 앞을 고친 뒤 처음 한 번은 글을 끝까지 나눈다.
+
+## 정의로 이동
+
+#167에서 정했다. 정한 이유와 검토한 안은 [Task #167 수행계획서](../plans/task_167.md) 3절에 있다. 에디터의 이름에서 F4, Ctrl+클릭, 오른쪽 단추 메뉴의 `정의로 이동`으로 테이블·뷰는 객체 패널의 `열` 탭을, 함수·프로시저는 `DDL` 탭을 연다.
+
+- **core `complete/name.rs`**(순수): `name_at(sql, cursor, dialect)`이 커서가 닿은 이름과 그 이름이 가리키는 것(`NameTarget`)을 준다. 별칭, `별칭.열`, 따옴표 이름, `WITH`와 파생 테이블의 이름은 자동완성의 `scope`로 푼다. 뒤에 `(`가 오면 함수를, 아니면 테이블을 먼저 찾는다(`ExpectedObject`). 문장은 `StatementIndex`를 함께 써서 커서의 것만 나눈다.
+- **app `definition.rs`**(순수): `find_definition`이 트리에서 노드를 찾는다. 테이블은 `search_path`에서 처음 찾은 것이고 함수는 모든 `search_path` 스키마에서 모은다. 틀린 것을 여는 것이 찾지 못한 것보다 나쁘므로, 앞 스키마의 목록을 다 보기 전에는 뒤 스키마의 것을 답하지 않는다.
+- **app `main_view/definition.rs`**: 모르는 목록은 자동완성처럼 `request`로 원하고 트리가 바뀌면 다시 찾는다. 기다리는 이름은 하나다. 그새 다른 탭으로 갔으면 열지 않는다. 실패한 목록은 누를 때마다 한 번 다시 읽는다. 찾지 못하면 이유를 알린다.
+- 같은 이름의 함수가 여럿이면 고르는 목록(`pick_list.rs`)을 띄운다. 연결된 행 열기(#158)와 같은 목록이다.
+- 트리는 연결한 DB의 것이다(`LiveConnection::catalog_database`). SQL에 쓴 DB나 `USE`로 바꾼 지금 DB가 그와 다르면 열지 않고 알린다.
+- Ctrl을 누르고 가리키면 밑줄이 생긴다(GPUI Kit `DefinitionProvider`, `DefinitionLinks`). 트리에 있거나 아직 불러오지 않아 모르는 이름만이고, 가리키는 것만으로는 불러오지 않는다.
+- 에디터의 F4와 결과 표의 F4(연결된 행 열기)는 키 문맥으로 갈린다.
+
+**한계**
+- 테이블 없이 열 이름만 쓴 자리, 시퀀스·인덱스·트리거, 트리에 없는 시스템 스키마(`pg_catalog`)는 찾지 않는다.
+- 에디터에서 `SET search_path`를 바꿔도 트리 연결의 `search_path`로 찾는다. 자동완성도 같다. 연 패널에 스키마가 보인다.
+- 문장 하나가 몇 MB면 이름을 읽는 데 수십 ms가 든다(2.4 MB `INSERT`에서 44 ms). 문장이 작으면 10 MB 스크립트에서도 처음 한 번만 0.2초, 그 뒤는 2 ms 안팎이다.
 
 ## 연결 저장
 

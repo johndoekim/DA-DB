@@ -236,6 +236,8 @@ pub struct LiveConnection {
     pub session: Option<Session>,
     /// 스키마 트리 모델(트리 전용 연결 포함). 세션을 버리면 함께 버린다.
     pub catalog: Option<Entity<CatalogModel>>,
+    /// 트리가 보이는 DB(#167). 연결할 때의 DB이고, 에디터에서 `USE`로 바꿔도 그대로다. 드라이버가 알려 주지 않으면 없다.
+    pub catalog_database: Option<Arc<str>>,
     /// 진행 중인 연결 시도. 다시 연결하거나 끊으면 버려서 멈춘다.
     pub connecting: Option<Task<()>>,
     /// 세션 이벤트를 받는 작업.
@@ -266,6 +268,7 @@ impl LiveConnection {
             generation,
             session: None,
             catalog: None,
+            catalog_database: None,
             connecting: None,
             events: None,
             last_run: None,

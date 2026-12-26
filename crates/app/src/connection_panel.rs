@@ -1793,7 +1793,7 @@ impl ConnectionPanel {
     }
 
     /// 노드를 객체 패널에 열 요청. 관계는 `열` 탭, 다른 객체는 `DDL` 탭으로 연다. 관계와 객체가 아니면 `None`이다.
-    fn inspect_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<InspectRequest> {
+    pub fn inspect_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<InspectRequest> {
         let tree = self.tree(live, cx)?;
         let (target, groups) = tree.inspect_target(id)?;
         let (title, subtitle, tab) = match (&target, &tree.node(id).kind) {

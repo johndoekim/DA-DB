@@ -12,9 +12,10 @@ use gpui_kit::{AppContext as _, Context, SharedString, Window};
 use super::MainView;
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::inquiry::{Answer, Inquiry, InquiryError};
-use crate::linked_rows::{LinkedRowsView, OnOpenLinked, linked_rows, open_linked_rows};
+use crate::linked_rows::{OpenLinked, linked_rows, open_linked_rows};
 use crate::live::LiveKey;
 use crate::local_zone::pc_time_zone;
+use crate::pick_list::{OnPick, PickList};
 use crate::query_state::{
     LINKED_NO_CATALOG_TEXT, LINKED_NOT_CONNECTED_TEXT, NO_FOREIGN_KEY_TEXT, NOT_LINKED_COLUMN_TEXT,
     linked_failed_text,
@@ -29,7 +30,7 @@ pub(super) struct Linked {
     pub(super) lookup: Option<LinkedLookup>,
     /// 마지막으로 연 목록. 화면 테스트가 줄을 읽는다.
     #[cfg(test)]
-    pub(super) view: Option<WeakEntity<LinkedRowsView>>,
+    pub(super) view: Option<WeakEntity<PickList<OpenLinked>>>,
 }
 
 /// 외래 키 조회 하나.
@@ -141,13 +142,13 @@ impl MainView {
             &pc_time_zone(),
         );
         let (main, live) = (cx.entity().downgrade(), lookup.live);
-        let on_open: OnOpenLinked = Rc::new(move |open, window, cx| {
+        let on_open: OnPick<OpenLinked> = Rc::new(move |open: &OpenLinked, window, cx| {
             main.update(cx, |main, cx| {
                 main.open_data(live, &open.name, &open.sql, Some(tab), window, cx);
             })
             .ok();
         });
-        let view = cx.new(|cx| LinkedRowsView::new(rows, on_open, cx));
+        let view = cx.new(|cx| PickList::new(rows, on_open, cx));
         #[cfg(test)]
         {
             self.linked.view = Some(view.downgrade());

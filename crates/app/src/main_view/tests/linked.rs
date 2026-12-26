@@ -110,7 +110,7 @@ fn wait_lines(
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
 ) -> Vec<String> {
-    settle(cx, |cx| exists(cx, handle, "linked-open"));
+    settle(cx, |cx| exists(cx, handle, "pick-open"));
     cx.update(|cx| {
         view.read(cx)
             .linked
@@ -223,7 +223,7 @@ fn edited_and_null_values(cx: &mut TestAppContext) {
         "가리키는 행 people login = 'o\'\'neil'"
     );
     press(cx, handle, "escape");
-    settle(cx, |cx| !exists(cx, handle, "linked-open"));
+    settle(cx, |cx| !exists(cx, handle, "pick-open"));
 
     super::edit::dispatch(cx, handle, &crate::result_panel::SetCellNull);
     let sent = executed(&state).len();
@@ -234,7 +234,7 @@ fn edited_and_null_values(cx: &mut TestAppContext) {
     press(cx, handle, "up");
     press(cx, handle, "up");
     press(cx, handle, "enter");
-    assert!(exists(cx, handle, "linked-open"));
+    assert!(exists(cx, handle, "pick-open"));
     assert_eq!(executed(&state).len(), sent);
 }
 
@@ -251,7 +251,7 @@ fn read_only_connection_opens_linked_rows(cx: &mut TestAppContext) {
 
     press(cx, handle, KEY);
     wait_lines(cx, handle, &view);
-    click(cx, handle, "linked-open");
+    click(cx, handle, "pick-open");
     wait_three_rows(cx, &view);
     assert_eq!(
         last_sent(&state),
@@ -318,7 +318,7 @@ fn nothing_linked_or_failed_lookup_is_told(cx: &mut TestAppContext) {
         notice.starts_with("연결된 행을 찾지 못했습니다: "),
         "{notice}"
     );
-    assert!(!exists(cx, handle, "linked-open"));
+    assert!(!exists(cx, handle, "pick-open"));
 }
 
 /// 답이 오기 전에 다른 탭으로 가면 목록 창이 하던 일을 가로막지 않는다. 알림도 남지 않는다.
@@ -337,7 +337,7 @@ fn late_answer_does_not_interrupt_another_tab(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    assert!(!exists(cx, handle, "linked-open"));
+    assert!(!exists(cx, handle, "pick-open"));
     click_tab(cx, handle, 0);
     assert_eq!(shown(cx, handle, "result-notice"), None);
 }
