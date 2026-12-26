@@ -11,7 +11,7 @@
 //! - 배치 구분 `GO [숫자]`: 줄 하나를 차지할 때만 [`TokenKind::Separator`]다. 서버는 이 줄을 모르고 클라이언트가
 //!   나눈다. 문자열과 주석 안의 `GO` 줄은 글자일 뿐이다.
 
-use super::{Lexed, Token, TokenKind};
+use super::{Lexed, Token, TokenKind, starts_parameter};
 
 /// `GO 숫자`의 상한. 넘으면 구분으로 보지 않아 서버가 문법 에러를 낸다. 잘못 친 수로 배치를 끝없이 되풀이하지 않는다.
 pub(crate) const MAX_REPEAT: usize = 10_000;
@@ -83,6 +83,13 @@ impl SqlServerLexer<'_> {
                 b';' => self.single(TokenKind::Semicolon),
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
+                b':' if starts_parameter(self.sql, start, &tokens)
+                    && space_len(&self.sql[start + 1..]) == 0 =>
+                {
+                    self.pos += 1;
+                    self.skip_name();
+                    TokenKind::Other
+                }
                 // `$1.5`(돈 리터럴). 기호만 떼고 숫자는 다음 토큰이다.
                 b'$' if !self.peek(1).is_some_and(|b| b.is_ascii_alphabetic()) => {
                     self.single(TokenKind::Other)

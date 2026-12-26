@@ -4,6 +4,8 @@
 mod common;
 #[path = "../../../core/tests/common/make_sql.rs"]
 mod make_sql;
+#[path = "../../../core/tests/common/parameters.rs"]
+mod parameters;
 
 use std::time::Instant;
 
@@ -715,4 +717,5 @@ async fn made_sql_hits_its_rows() {
     let mut conn = connect(&config).await;
 
     make_sql::made_sql_hits_its_rows(conn.as_mut(), SqlDialect::Postgres, "app").await;
+    parameters::bound_values_come_back(conn.as_mut(), SqlDialect::Postgres).await;
 }

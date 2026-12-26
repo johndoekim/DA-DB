@@ -21,6 +21,7 @@ mod lang;
 mod links;
 mod make_sql;
 mod message;
+mod parameters;
 mod paste;
 mod plan;
 mod result;
@@ -88,6 +89,10 @@ pub use links::{
 pub use make_sql::{InList, StatementKind, in_list, statement_template};
 pub use message::{
     MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
+};
+pub use parameters::{
+    BindError, BoundSql, Parameter, ParameterError, ParameterKind, ParameterScope, ParameterValue,
+    Parameters, find_parameters,
 };
 pub use paste::{PasteError, PastedTable, read_pasted_table};
 pub use plan::{PlanDetail, PlanGap, PlanMode, PlanNode, QueryPlan, ShareOf, plan_gap};

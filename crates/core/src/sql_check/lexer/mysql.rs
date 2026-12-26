@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use super::{Lexed, Token, TokenKind, is_word_continue, is_word_start};
+use super::{Lexed, Token, TokenKind, is_word_continue, is_word_start, starts_parameter};
 
 /// SQL을 MySQL 규칙으로 나누고 주석 범위도 남긴다.
 pub(super) fn lex_mysql(sql: &str) -> Lexed {
@@ -93,6 +93,10 @@ impl MySqlLexer<'_> {
                 b';' if self.delimiter.is_none() => self.single(TokenKind::Semicolon),
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
+                b':' if starts_parameter(self.sql, start, &tokens) => {
+                    self.skip_until_delimiter(is_word_continue);
+                    TokenKind::Other
+                }
                 byte if is_word_start(byte) => {
                     self.skip_until_delimiter(is_word_continue);
                     let starts_statement = tokens.last().is_none_or(|last: &Token| {

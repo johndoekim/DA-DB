@@ -11,6 +11,7 @@ mod markdown;
 mod sql;
 mod xlsx;
 
+pub(crate) use json::is_json_number;
 pub use json::{json_keys, write_json_string, write_json_value};
 pub use markdown::{write_markdown_cell, write_markdown_text};
 pub(crate) use sql::{Escapes, write_literal};

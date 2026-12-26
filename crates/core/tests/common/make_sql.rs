@@ -1,6 +1,6 @@
 //! 만든 SQL(#164)을 실제 DB에서 실행해 본다. 드라이버 통합 테스트들이 `#[path]`로 함께 쓴다.
 
-mod read;
+pub mod read;
 
 use dadb_core::{
     Connection, EditTarget, Execution, FixedOffset, ObjectGroup, ObjectScope, ResultRows,

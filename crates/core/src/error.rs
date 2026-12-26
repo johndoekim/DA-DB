@@ -150,10 +150,10 @@ pub enum QueryError {
     /// 연결이 끊겼다. 다시 연결해야 한다.
     #[error("{}", tr!("연결이 끊겼습니다", "The connection was lost"))]
     ConnectionLost(#[source] BoxError),
-    /// 매개변수(`$1` 등)가 든 SQL이다. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다.
+    /// 매개변수(`$1` 등)가 값 없이 온 SQL이다. 서버에서 실행하기 전에 막는다.
     #[error("{}", tr!(
-        "매개변수가 든 SQL은 실행할 수 없습니다",
-        "SQL with parameters cannot be run"
+        "값을 넣지 않은 매개변수가 있어 실행할 수 없습니다",
+        "The SQL has parameters without values"
     ))]
     ParametersUnsupported {
         /// SQL에 든 매개변수 수.

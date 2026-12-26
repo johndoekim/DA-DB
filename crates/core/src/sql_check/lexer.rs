@@ -33,7 +33,7 @@ pub(crate) enum TokenKind {
     Semicolon,
     Comma,
     Dot,
-    /// 숫자, 연산자, `$1` 같은 매개변수 등 판정에 쓰지 않는 것.
+    /// 숫자, 연산자, `$1`·`:이름` 같은 매개변수 등 판정에 쓰지 않는 것.
     Other,
     /// MySQL 실행 주석의 여는 표시(`/*!50001`, `/*M!`)나 닫는 `*/`. 서버에 보낼 문장 글에는 들어가야 하지만(버전
     /// 조건이 사라지면 안 된다) 판별에서는 뺀다. 안의 코드는 따로 토큰이 된다.
@@ -108,6 +108,39 @@ fn is_word_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
 }
 
+/// `pos`의 `:`이 매개변수 `:이름`(#165)의 처음인지. 이름은 예약어로 보지 않게 `:`과 한 토큰으로 묶는다. `tokens`는 그 앞의
+/// 토큰이다.
+///
+/// 이름이나 값에 붙은 `:`은 매개변수가 아니다: `a::text`, 라벨 `done:SELECT`, 배열의 일부 `a[1:n]`. 배열 첨자의 여는 괄호
+/// 바로 뒤도 `a[:n]`(처음부터 `n`까지)이라 아니다. 값을 늘어놓는 `ARRAY[:a, :b]`에서는 매개변수다.
+fn starts_parameter(sql: &[u8], pos: usize, tokens: &[Token]) -> bool {
+    if !sql.get(pos + 1).is_some_and(|&next| is_word_start(next)) {
+        return false;
+    }
+    let text = |token: &Token| &sql[token.span.clone()];
+    let ends_value = |token: &Token| match token.kind {
+        TokenKind::Word | TokenKind::QuotedIdent | TokenKind::Str { .. } | TokenKind::RParen => {
+            true
+        }
+        TokenKind::Other => text(token)
+            .last()
+            .is_some_and(|&last| last == b']' || is_word_continue(last)),
+        _ => false,
+    };
+    let Some((last, before)) = tokens.split_last() else {
+        return true;
+    };
+    if last.span.end == pos && (ends_value(last) || text(last) == b":") {
+        return false;
+    }
+    let subscript = last.kind == TokenKind::Other
+        && text(last) == b"["
+        && before
+            .last()
+            .is_some_and(|array| ends_value(array) && !text(array).eq_ignore_ascii_case(b"ARRAY"));
+    !subscript
+}
+
 struct Lexer<'a> {
     sql: &'a [u8],
     pos: usize,
@@ -145,6 +178,11 @@ impl Lexer<'_> {
                 b';' => self.single(TokenKind::Semicolon),
                 b',' => self.single(TokenKind::Comma),
                 b'.' => self.single(TokenKind::Dot),
+                b':' if starts_parameter(self.sql, start, &tokens) => {
+                    self.pos += 1;
+                    self.skip_while(is_word_continue);
+                    TokenKind::Other
+                }
                 byte if is_word_start(byte) => {
                     self.pos += 1;
                     self.skip_while(is_word_continue);

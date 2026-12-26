@@ -343,6 +343,25 @@ fn mysql_keyword_list_is_sorted_uppercase() {
     }
 }
 
+/// 매개변수의 이름은 사용자가 짓는다(#165).
+#[test]
+fn nothing_inside_parameters() {
+    for site in [site, my_site, lite_site, tsql_site] {
+        for marked in [
+            "SELECT * FROM t WHERE a = :na|",
+            "SELECT * FROM t WHERE a = :na|me AND b = 1",
+        ] {
+            assert_eq!(site(marked).place, Place::Nothing, "{marked}");
+        }
+        for marked in [
+            "SELECT * FROM t WHERE a = :name AND na|",
+            "SELECT * FROM t WHERE na| = :name",
+        ] {
+            assert_ne!(site(marked).place, Place::Nothing, "{marked}");
+        }
+    }
+}
+
 #[test]
 fn mysql_completion_inside_backtick_and_comments_has_no_candidates() {
     for marked in [
