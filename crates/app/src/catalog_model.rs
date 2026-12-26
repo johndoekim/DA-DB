@@ -39,10 +39,19 @@ pub struct Inspected(pub LoadId);
 
 impl EventEmitter<Inspected> for CatalogModel {}
 
+/// 트리 맨 앞에 서버의 다른 DB 폴더를 둘지(#161). 드라이버가 다른 DB가 없다고 하면 어느 쪽이든 두지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseFolder {
+    Shown,
+    /// 저장된 연결에서 연 다른 DB의 트리다. 폴더는 그 연결의 트리에 이미 있다.
+    Hidden,
+}
+
 pub struct CatalogModel {
     tree: CatalogTree,
     link: CatalogLink,
     dialect: SqlDialect,
+    folder: DatabaseFolder,
     /// 나가 있는 객체 패널 요청.
     inspects: Vec<LoadId>,
     /// 왔지만 아직 꺼내지 않은 객체 패널 결과.
@@ -54,7 +63,12 @@ pub struct CatalogModel {
 impl CatalogModel {
     /// 곧바로 스키마 목록을 원한다. 트리 연결이 열리면 불러온다. 스키마 목록은 이 모델이 원하는 것이라 트리
     /// 화면이 접어도 거두지 않는다.
-    pub fn new(connect: CatalogConnect, dialect: SqlDialect, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        connect: CatalogConnect,
+        dialect: SqlDialect,
+        folder: DatabaseFolder,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let task = cx.spawn(async move |this, cx| {
             let open = connect.await;
             let Ok(Some(mut events)) = this.update(cx, |model, cx| model.link(open, cx)) else {
@@ -71,6 +85,7 @@ impl CatalogModel {
             tree: CatalogTree::new(),
             link: CatalogLink::Connecting(Vec::new()),
             dialect,
+            folder,
             inspects: Vec::new(),
             inspected: Vec::new(),
             _link: task,
@@ -96,6 +111,9 @@ impl CatalogModel {
             CatalogOpen::Open { session, events } => {
                 // 기다리던 불러오기는 스키마 목록과 `search_path`뿐이라, 관계 목록이 오기 전에 묶음 표가 들어 있다.
                 self.tree.set_groups(session.groups());
+                if self.folder == DatabaseFolder::Shown {
+                    self.tree.set_other_databases(session.other_databases());
+                }
                 if let CatalogLink::Connecting(waiting) = &mut self.link {
                     let handle = session.handle();
                     for (id, target) in waiting.drain(..) {

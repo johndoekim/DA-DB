@@ -182,6 +182,10 @@ impl SqlTab {
             file_time: file_time.flatten(),
             file_len,
             connection: self.connection.and_then(LiveKey::saved),
+            database: self
+                .connection
+                .and_then(LiveKey::database)
+                .map(|database| database.name().to_string()),
             table: self.file.table.clone(),
         }
     }

@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
-    CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog,
-    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text,
-    TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
-    is_undoable_read, tr, tr_format,
+    CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
+    GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName,
+    OtherDatabases, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
+    ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch, Transport,
+    begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -43,16 +43,19 @@ pub(crate) struct PgConnection {
     commit: CommitMode,
     /// 실행 중에 온 서버 메시지(#155). 연결 작업이 넣는다.
     messages: Arc<MessageLog>,
+    /// 연결한 DB의 이름(#161). PostgreSQL 연결의 DB는 바뀌지 않는다.
+    database: Arc<DatabaseWatch>,
 }
 
 impl PgConnection {
+    /// 연결 설정에서는 커밋 방식과 DB 이름을 받는다.
     pub(crate) fn new(
         client: Client,
         tls: MakeRustlsConnect,
         transport: Transport,
         target: CancelTarget,
         ready: Arc<ReadyLog>,
-        commit: CommitMode,
+        (commit, database): (CommitMode, &str),
         heard: Arc<Heard>,
     ) -> Self {
         let messages = Arc::clone(heard.messages());
@@ -70,6 +73,7 @@ impl PgConnection {
             read_point: ReadPoint::new(),
             commit,
             messages,
+            database: Arc::new(DatabaseWatch::new(database)),
         }
     }
 
@@ -294,6 +298,10 @@ impl Connection for PgConnection {
         self.ready.watch()
     }
 
+    fn database_watch(&self) -> Option<Arc<DatabaseWatch>> {
+        Some(Arc::clone(&self.database))
+    }
+
     fn message_log(&self) -> Option<Arc<MessageLog>> {
         Some(Arc::clone(&self.messages))
     }
@@ -334,6 +342,14 @@ impl Connection for PgConnection {
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::schemas(&self.client, &self.cancel).await
+    }
+
+    fn other_databases(&self) -> OtherDatabases {
+        OtherDatabases::Listed
+    }
+
+    async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        catalog::databases(&self.client, &self.cancel).await
     }
 
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {

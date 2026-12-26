@@ -1,12 +1,12 @@
 //! 에디터 작업 공간 파일(`editor/workspace.toml`과 탭마다 `tab-{id}.sql`).
 //!
 //! 앱을 다시 열면 에디터 탭들을 되살리려고 둔다. 목록 파일에는 탭 순서대로 탭마다 연결된 SQL 파일, 그
-//! 파일과 내용이 다른지, 그 파일의 수정 시각과 크기, 커서, 이름 번호, 쓰던 연결, 트리에서 연 테이블 이름을 적고 고른 탭을
-//! 적는다. 내용은 탭마다 따로 둔다.
+//! 파일과 내용이 다른지, 그 파일의 수정 시각과 크기, 커서, 이름 번호, 쓰던 연결과 그 연결에서 연 다른 DB, 트리에서 연 테이블
+//! 이름을 적고 고른 탭을 적는다. 내용은 탭마다 따로 둔다.
 //!
 //! 호환 규칙은 연결 목록 파일과 같다. 칸을 더할 때마다 [`WORKSPACE_VERSION`]을 올리고, 더 높은 버전이나
 //! 모르는 칸이 있는 파일은 읽지 않는다. 형식 1(탭 하나, 고른 탭과 이름 번호 없음), 형식 2(파일의 수정 시각과
-//! 크기 없음), 형식 3(연결 없음), 형식 4(테이블 이름 없음)는 읽는다.
+//! 크기 없음), 형식 3(연결 없음), 형식 4(테이블 이름 없음), 형식 5(다른 DB 없음)는 읽는다.
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
@@ -23,7 +23,7 @@ pub const WORKSPACE_DIR: &str = "editor";
 /// 작업 공간 목록 파일 이름.
 pub const WORKSPACE_FILE: &str = "workspace.toml";
 /// 이 빌드가 쓰는 작업 공간 형식 버전.
-pub const WORKSPACE_VERSION: u32 = 5;
+pub const WORKSPACE_VERSION: u32 = 6;
 /// 작업 공간을 한 앱만 쓰게 잡는 잠금 파일 이름.
 pub const LOCK_FILE: &str = "workspace.lock";
 
@@ -60,6 +60,9 @@ pub struct SavedTab {
     /// 탭이 쓰던 저장된 연결. 고르지 않았으면 없다(형식 4). 그 연결이 아직 있는지는 앱이 연결 목록에서 본다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<ConnectionId>,
+    /// 탭이 그 연결에서 연 서버의 다른 DB를 쓰면 그 DB의 이름(#161). 연결 설정의 DB를 쓰면 없다(형식 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     /// 트리에서 데이터를 연 테이블의 이름(따옴표와 스키마 없이). 탭 이름으로 쓴다. 다른 탭에는 없다(형식 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
@@ -255,6 +258,12 @@ pub fn parse_workspace(text: &str) -> Result<SavedWorkspace, WorkspaceError> {
             "A version {version} file has no table entry"
         )));
     }
+    if version < 6 && file.tabs.iter().any(|tab| tab.database.is_some()) {
+        return Err(WorkspaceError::Format(tr_format!(
+            "version {version} 파일에는 database 항목이 없습니다",
+            "A version {version} file has no database entry"
+        )));
+    }
     Ok(SavedWorkspace {
         tabs: file.tabs,
         active: file.active,
@@ -439,6 +448,7 @@ mod tests {
             file_time: None,
             file_len: None,
             connection: None,
+            database: None,
             table: None,
         }
     }
@@ -454,6 +464,7 @@ mod tests {
                 file_time: file.map(|_| 1_766_448_000_123_456_700),
                 file_len: file.map(|_| 42),
                 connection: Some(ConnectionId(u64::MAX)),
+                database: Some("매출 \"2026\"".to_owned()),
                 table: file.is_none().then(|| "주문 \"내역\"".to_owned()),
             }],
             active: Some(TabId(1)),
@@ -491,7 +502,7 @@ mod tests {
 
         let text = render_workspace(&workspace).unwrap();
 
-        assert!(text.contains("version = 5"), "{text}");
+        assert!(text.contains("version = 6"), "{text}");
         assert_eq!(parse_workspace(&text).unwrap(), workspace);
     }
 
@@ -562,6 +573,16 @@ mod tests {
     }
 
     #[test]
+    fn version_5_file_has_no_database() {
+        let text = "version = 5\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\nconnection = \"7\"\ntable = \"orders\"\n";
+
+        let parsed = parse_workspace(text).unwrap();
+
+        assert_eq!(parsed.tabs[0].table.as_deref(), Some("orders"));
+        assert_eq!(parsed.tabs[0].database, None);
+    }
+
+    #[test]
     fn older_file_with_later_fields_is_refused() {
         for (version, field) in [
             (1, "file_len = 3"),
@@ -569,6 +590,7 @@ mod tests {
             (2, "file_time = 1"),
             (3, "connection = \"7\""),
             (4, "table = \"orders\""),
+            (5, "database = \"sales\""),
         ] {
             let text = format!(
                 "version = {version}\n[[tabs]]\nid = 1\nfile = \"a.sql\"\nmodified = true\ncursor = 0\n{field}\n"
@@ -582,11 +604,11 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused() {
-        let text = "version = 6\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
+        let text = "version = 7\n[[tabs]]\nid = 1\nmodified = false\ncursor = 0\n";
 
         assert!(matches!(
             parse_workspace(text),
-            Err(WorkspaceError::NewerVersion { found: 6 })
+            Err(WorkspaceError::NewerVersion { found: 7 })
         ));
     }
 

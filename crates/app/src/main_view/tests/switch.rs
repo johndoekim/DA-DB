@@ -20,6 +20,7 @@ use super::{
 use crate::connection_panel::ConnectionStatus;
 use crate::export::has_part;
 use crate::fake_driver::FakeState;
+use crate::live::LiveKey;
 use crate::main_view::{ConnectRequest, MainView};
 use crate::query_state::QueryState;
 
@@ -270,7 +271,8 @@ fn start_connect_now(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &En
             let profile = view.store.read(cx).profiles()[0].clone();
             let driver = Arc::clone(&view.drivers[0]);
             let secrets = vec![(SecretKind::Password, Password::new("pw"))];
-            let request = ConnectRequest::saved(&profile, driver, secrets);
+            let request =
+                ConnectRequest::saved(LiveKey::Saved(profile.id), &profile, driver, secrets);
             view.start_connect(request, window, cx);
         });
     })

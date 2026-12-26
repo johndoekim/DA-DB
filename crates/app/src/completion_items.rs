@@ -587,7 +587,9 @@ fn find_relation(
 fn relation_kind(tree: &CatalogTree, id: NodeId) -> Option<RelationKind> {
     match tree.node(id).kind {
         NodeKind::Relation(kind) => Some(kind),
-        NodeKind::Schema
+        NodeKind::Databases
+        | NodeKind::Database
+        | NodeKind::Schema
         | NodeKind::Column { .. }
         | NodeKind::Group(_)
         | NodeKind::Object { .. } => None,
@@ -669,8 +671,8 @@ fn schema_names<'a>(
     if !root_ready(tree, missing) {
         return;
     }
-    out.extend(tree.children(Parent::Root).iter().map(|id| Candidate {
-        name: &tree.node(*id).name,
+    out.extend(tree.schemas().map(|id| Candidate {
+        name: &tree.node(id).name,
         kind: Kind::Schema,
     }));
 }
@@ -1254,8 +1256,9 @@ mod tests {
     // ---- 이름 후보(스키마 트리)
 
     use dadb_core::{
-        ColumnFill, ColumnKey, ColumnMeta, GroupParent, Nullability, ObjectDetail, ObjectGroup,
-        ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+        ColumnFill, ColumnKey, ColumnMeta, DatabaseInfo, GroupParent, Nullability, ObjectDetail,
+        ObjectGroup, ObjectInfo, OtherDatabases, QueryError, RelationInfo, RelationKind,
+        RoutineKind, SchemaInfo,
     };
 
     use super::{MAX_ITEMS, Suggestions};
@@ -1443,6 +1446,33 @@ mod tests {
         assert_eq!(rows(&found, "orders"), [("테이블", "orders o ")]);
         let found = named(&fixture(), "UPDATE o|", Trigger::Typed);
         assert_eq!(rows(&found, "orders"), [("테이블", "orders ")]);
+    }
+
+    /// 다른 DB 폴더(#161)와 그 안의 DB는 스키마 후보에도, `이름.` 뒤 찾기에도 섞이지 않는다.
+    #[test]
+    fn other_databases_stay_out_of_schemas() {
+        let mut tree = CatalogTree::new();
+        tree.set_other_databases(OtherDatabases::Listed);
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Schemas(schema_infos(&["sample"]))),
+        });
+        let folder = tree.children(Parent::Root)[0];
+        let (id, _) = tree.request(Parent::Node(folder)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Databases(vec![DatabaseInfo {
+                name: "sales".into(),
+            }])),
+        });
+
+        let found = named(&tree, "SELECT * FROM |", Trigger::Invoked);
+        assert_eq!(rows(&found, "sample").len(), 1);
+        assert_eq!(rows(&found, "sales"), []);
+        assert_eq!(rows(&found, ""), []);
+        let found = named(&tree, "SELECT * FROM sales.|", Trigger::Invoked);
+        assert_eq!(labels(&found), [""; 0]);
     }
 
     /// 폴더(이름이 빈 노드)와 그 안의 객체는 관계·열 후보와 `이름.` 뒤 찾기에 섞이지 않는다. 관계 이름이

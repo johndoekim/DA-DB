@@ -14,7 +14,7 @@ use crate::history_view::{HistoryView, MASKED_SQL_NOTE};
 use crate::main_view::MainView;
 
 /// 기록 파일에 `count`개가 남을 때까지 기다린다(`dadb-io` 스레드가 덧붙인다).
-fn wait_history(cx: &mut TestAppContext, dir: &Path, count: usize) -> Vec<HistoryEntry> {
+pub(super) fn wait_history(cx: &mut TestAppContext, dir: &Path, count: usize) -> Vec<HistoryEntry> {
     settle(cx, |_| {
         dadb_config::read_history(dir).is_ok_and(|entries| entries.len() >= count)
     });

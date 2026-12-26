@@ -165,7 +165,7 @@ impl Driver for PostgresDriver {
             transport,
             cancel_target,
             log,
-            commit,
+            (commit, &target.database),
             heard,
         )))
     }

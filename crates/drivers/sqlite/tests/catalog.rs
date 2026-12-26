@@ -7,8 +7,8 @@ mod links;
 
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
-    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    ReferencingKey, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TriggerEvent,
+    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases,
+    QueryError, ReferencingKey, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TriggerEvent,
     TriggerTiming,
 };
 
@@ -102,6 +102,7 @@ async fn main_is_the_only_schema() {
 
     assert_eq!(conn.schemas().await.unwrap(), main);
     assert_eq!(conn.search_path().await.unwrap(), main);
+    assert_eq!(conn.other_databases(), OtherDatabases::None);
 }
 
 #[tokio::test]

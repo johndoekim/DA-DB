@@ -1454,6 +1454,12 @@ impl SecretPrompt {
             .collect()
     }
 
+    /// 제목에 보이는 연결 이름.
+    #[cfg(test)]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// 처음 칸을 채운다. 칸이 하나인 테스트가 쓴다.
     #[cfg(test)]
     pub fn fill(&mut self, secret: &str, window: &mut Window, cx: &mut Context<Self>) {

@@ -4,7 +4,7 @@
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{ColumnInfo, ServerMatching, ServerView, TransactionStatus};
@@ -20,17 +20,66 @@ use crate::sql_tab::TabKey;
 pub enum LiveKey {
     /// 저장된 연결
     Saved(ConnectionId),
+    /// 저장된 연결의 설정에서 DB 이름만 바꿔 연, 같은 서버의 다른 DB(#161)
+    Database(ConnectionId, DatabaseKey),
     /// 측정 모드 연결(`DADB_PROBE_CONNECT`의 몇 번째 대상). 저장된 연결 목록에 없다.
     Probe(usize),
 }
 
 impl LiveKey {
-    /// 저장된 연결이면 그 id.
+    /// 저장된 연결 `id`에서 `database`를 연 것. 없으면 그 연결 자신이다.
+    pub fn on_server(id: ConnectionId, database: Option<&str>) -> Self {
+        match database {
+            Some(name) => Self::Database(id, DatabaseKey::of(name)),
+            None => Self::Saved(id),
+        }
+    }
+
+    /// 설정을 가져온 저장된 연결. 서버의 다른 DB를 연 것이면 그 바탕이 된 연결이다.
     pub fn saved(self) -> Option<ConnectionId> {
         match self {
-            Self::Saved(id) => Some(id),
+            Self::Saved(id) | Self::Database(id, _) => Some(id),
             Self::Probe(_) => None,
         }
+    }
+
+    /// 연결 설정과 다른 DB를 연 것이면 그 DB(#161).
+    pub fn database(self) -> Option<DatabaseKey> {
+        match self {
+            Self::Database(_, database) => Some(database),
+            Self::Saved(_) | Self::Probe(_) => None,
+        }
+    }
+}
+
+/// DB 이름 하나를 가리키는 번호(#161). 같은 이름은 늘 같은 번호다.
+///
+/// [`LiveKey`]는 화면 곳곳에서 값으로 오간다. 글을 그대로 들면 그때마다 복제해야 해서, 이름은 표에 한 번만 두고 번호를 준다.
+/// 표는 줄지 않지만 사용자가 연 DB만큼만 는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DatabaseKey(usize);
+
+/// [`DatabaseKey`]의 이름표. 번호가 자리다.
+static DATABASE_NAMES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+
+impl DatabaseKey {
+    pub fn of(name: &str) -> Self {
+        // 뒤에 더하기만 하므로 다른 스레드가 멈췄어도 표는 온전하다.
+        let mut names = DATABASE_NAMES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let at = names.iter().position(|known| **known == *name);
+        Self(at.unwrap_or_else(|| {
+            names.push(Arc::from(name));
+            names.len() - 1
+        }))
+    }
+
+    pub fn name(self) -> Arc<str> {
+        let names = DATABASE_NAMES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&names[self.0])
     }
 }
 
@@ -41,14 +90,30 @@ pub struct ConnectLabel {
     /// 연결 대상(`사용자@호스트:포트/DB`나 파일 경로). 이름이 같은 연결을 가를 때 붙인다(#124).
     pub target: String,
     pub tag: ConnectionTag,
+    /// 저장된 연결에서 연 다른 DB의 이름(#161). 연결 설정의 DB면 없다.
+    pub database: Option<Arc<str>>,
 }
 
 impl ConnectLabel {
-    pub fn of(profile: &ConnectionProfile) -> Self {
+    /// `profile`은 DB 이름까지 바꾼, 연결에 쓸 설정이다.
+    pub fn of(key: LiveKey, profile: &ConnectionProfile) -> Self {
         Self {
             name: profile.name.clone(),
             target: profile.target(),
             tag: profile.tag,
+            database: key.database().map(DatabaseKey::name),
+        }
+    }
+
+    /// 화면에 보일 이름: `연결 이름 / DB`. `now`는 드라이버가 알려 준 지금 DB다. 알려 주지 않았으면 연 DB의 이름을, 그것도
+    /// 없으면 연결 이름만 보인다.
+    pub fn shown(&self, now: Option<&str>) -> String {
+        match now
+            .or(self.database.as_deref())
+            .filter(|name| !name.is_empty())
+        {
+            Some(database) => format!("{} / {database}", self.name),
+            None => self.name.clone(),
         }
     }
 }
@@ -200,6 +265,16 @@ impl LiveConnection {
         }
     }
 
+    /// 드라이버가 알려 준 지금 DB(#161). 연결되지 않았거나 알려 주지 않으면 없다.
+    pub fn database(&self) -> Option<Arc<str>> {
+        self.session.as_ref().and_then(Session::database)
+    }
+
+    /// 화면에 보일 이름과 지금 쓰는 DB([`ConnectLabel::shown`]).
+    pub fn shown_name(&self) -> String {
+        self.label.shown(self.database().as_deref())
+    }
+
     /// 연결됐거나 연결 중이다. 실패했거나 끊긴 연결은 아니다.
     pub fn is_open(&self) -> bool {
         self.session.is_some() || self.connecting.is_some()
@@ -239,9 +314,9 @@ pub fn tab_counts(tabs: impl IntoIterator<Item = Option<LiveKey>>) -> Vec<(LiveK
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::ConnectionId;
+    use dadb_config::{ConnectionId, ConnectionTag};
 
-    use super::{ConnectPlan, LiveKey, connect_plan, tab_counts};
+    use super::{ConnectLabel, ConnectPlan, DatabaseKey, LiveKey, connect_plan, tab_counts};
 
     #[test]
     fn connect_attaches_to_open_connection_unless_tab_already_uses_it() {
@@ -269,5 +344,41 @@ mod tests {
             Some(ConnectionId(3))
         );
         assert_eq!(LiveKey::Probe(0).saved(), None);
+    }
+
+    /// 다른 DB의 열쇠는 바탕 연결과 DB 이름을 함께 든다. 이름은 대소문자까지 같아야 같다(#161).
+    #[test]
+    fn database_key_keeps_connection_and_name() {
+        let id = ConnectionId(3);
+        let sales = LiveKey::on_server(id, Some("sales"));
+
+        assert_eq!(sales, LiveKey::on_server(id, Some("sales")));
+        assert_ne!(sales, LiveKey::on_server(id, Some("Sales")));
+        assert_ne!(sales, LiveKey::on_server(ConnectionId(4), Some("sales")));
+        assert_eq!(sales.saved(), Some(id));
+        assert_eq!(
+            sales.database().map(|name| name.name().to_string()),
+            Some("sales".into())
+        );
+        assert_eq!(LiveKey::on_server(id, None), LiveKey::Saved(id));
+        assert_eq!(LiveKey::Saved(id).database(), None);
+    }
+
+    #[test]
+    fn label_shows_the_database_in_use() {
+        let label = |database: Option<&str>| ConnectLabel {
+            name: "운영".into(),
+            target: "app@db:1433/app".into(),
+            tag: ConnectionTag::Production,
+            database: database.map(|name| DatabaseKey::of(name).name()),
+        };
+
+        // 드라이버가 알려 주지 않는 DB는 이름이 지금과 같다.
+        assert_eq!(label(None).shown(None), "운영");
+        assert_eq!(label(None).shown(Some("")), "운영");
+        assert_eq!(label(None).shown(Some("app")), "운영 / app");
+        // 연결하기 전에는 열려는 DB, 연결한 뒤에는 지금 DB다(`USE`).
+        assert_eq!(label(Some("sales")).shown(None), "운영 / sales");
+        assert_eq!(label(Some("sales")).shown(Some("app")), "운영 / app");
     }
 }

@@ -9,6 +9,7 @@ mod comment;
 mod complete;
 mod connection;
 mod copy_out;
+mod database;
 mod driver;
 mod edit;
 mod error;
@@ -47,6 +48,7 @@ pub use connection::{
     Target, TargetKind, TlsMode,
 };
 pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
+pub use database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 pub use driver::{
     CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
     ResultStream, TargetForm, Transport,

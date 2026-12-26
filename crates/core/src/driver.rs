@@ -12,6 +12,7 @@ use crate::catalog::{
     RelationDetails, RelationInfo, SchemaInfo,
 };
 use crate::connection::{ConnectionConfig, TargetKind};
+use crate::database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::links::ReferencingKey;
 use crate::message::MessageLog;
@@ -137,6 +138,13 @@ pub trait Connection: Send {
     /// 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
     fn transaction_watch(&self) -> Arc<TransactionWatch>;
 
+    /// 이 연결이 지금 쓰는 DB의 이름을 읽는 칸(#161). 연결할 때 만들고 연결이 있는 동안 같은 칸이다. DB를 바꾸는 문장(SQL
+    /// Server의 `USE`)이 있으면 드라이버가 따라 바꾼다. 그럴 수 없는 드라이버는 칸을 주지 않는다. 틀린 이름을 보이느니
+    /// 보이지 않는다. 기본값은 주지 않음이다.
+    fn database_watch(&self) -> Option<Arc<DatabaseWatch>> {
+        None
+    }
+
     /// 실행하는 동안 서버가 보낸 메시지를 담는 칸(#155). 연결할 때 만들고 연결이 있는 동안 같은 칸이다.
     ///
     /// 드라이버는 메시지를 받은 대로 넣는다. [`Connection::execute`]와 [`ResultStream`]의 호출은 그 응답까지의 메시지를 넣은
@@ -203,6 +211,21 @@ pub trait Connection: Send {
     ///
     /// [`Connection::execute`]와 같다. 취소되면 [`QueryError::Cancelled`].
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;
+
+    /// 이 연결에서 보이지 않는 다른 DB가 서버에 있을 수 있는지(#161). 연결을 맺은 뒤 바뀌지 않는다. 기본값은 없음이다.
+    fn other_databases(&self) -> OtherDatabases {
+        OtherDatabases::None
+    }
+
+    /// 이 연결 설정에서 DB 이름만 바꿔 연결할 수 있는 서버의 다른 DB(#161). 이름순이다. 지금 쓰는 DB, 시스템 DB, 이 계정이
+    /// 들어갈 수 없는 DB는 드라이버가 뺀다. [`Connection::other_databases`]가 [`OtherDatabases::Listed`]일 때만 부른다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        Ok(Vec::new())
+    }
 
     /// 스키마 안의 관계(테이블, 파티션 테이블의 부모, 뷰, 구체화 뷰, 외부 테이블). 이름순이다. 파티션은
     /// 수천 개가 될 수 있어 넣지 않는다. 없는 스키마는 빈 목록이다.

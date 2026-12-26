@@ -83,7 +83,7 @@ pub(super) fn tab_connection(
 }
 
 /// `key` 연결의 상태(패널). 열려 있지 않으면 없다.
-fn status_of(
+pub(super) fn status_of(
     cx: &mut TestAppContext,
     view: &Entity<MainView>,
     key: LiveKey,
@@ -97,7 +97,7 @@ pub(super) fn saved(cx: &mut TestAppContext, view: &Entity<MainView>, index: usi
 }
 
 /// 에디터 위 줄의 연결 선택 상자를 열고 `item`번째(0은 "연결 없음")를 고른다.
-fn choose_connection(cx: &mut TestAppContext, handle: AnyWindowHandle, item: usize) {
+pub(super) fn choose_connection(cx: &mut TestAppContext, handle: AnyWindowHandle, item: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("tab-connection", cx);
@@ -588,7 +588,7 @@ fn confirmed_sql_is_not_sent_after_same_connection_reconnected(cx: &mut TestAppC
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |view, cx| {
             let tab = view.workspace.read(cx).active_key();
-            view.connect_saved_now(local, tab, window, cx);
+            view.connect_saved_now(LiveKey::Saved(local), tab, window, cx);
         });
     })
     .unwrap();

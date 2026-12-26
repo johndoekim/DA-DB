@@ -1580,7 +1580,8 @@ impl SqlWorkspace {
         for (index, loaded) in loaded.into_iter().enumerate() {
             let (id, number) = (loaded.tab.id, loaded.tab.number);
             // 가리키기만 한다. 앱을 여는 것만으로 서버에 연결하지 않는다(#123).
-            let kept = loaded.tab.connection.map(LiveKey::Saved);
+            let kept = (loaded.tab.connection)
+                .map(|id| LiveKey::on_server(id, loaded.tab.database.as_deref()));
             let tab = if index == active {
                 let read = match (&loaded.tab.file, read.take()) {
                     (Some(_), Some(read)) => read,
@@ -2127,6 +2128,7 @@ mod tests {
             file_time: None,
             file_len: None,
             connection: None,
+            database: None,
             table: None,
         }
     }
@@ -2471,7 +2473,7 @@ mod tests {
         flush(cx, &workspace);
         let list = std::fs::read_to_string(editor_dir.join("workspace.toml")).unwrap();
         assert!(
-            list.contains("version = 5") && list.contains("number = 1"),
+            list.contains("version = 6") && list.contains("number = 1"),
             "{list}"
         );
     }
