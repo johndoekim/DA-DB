@@ -13,7 +13,7 @@ use dadb_core::{
 use read::read;
 
 /// 시간대가 없는 글을 읽을 시간대. 서버의 시간대(UTC)와 달라야 어긋난 것이 드러난다.
-const ZONE: FixedOffset = FixedOffset::from_seconds(9 * 3600);
+pub const ZONE: FixedOffset = FixedOffset::from_seconds(9 * 3600);
 
 /// 여러 꼴로 쓴 값. 칸의 순서는 테이블과 다르다.
 const FILE: &str = "\
@@ -124,10 +124,10 @@ async fn wrong_row_is_found(conn: &mut dyn Connection, plan: &ImportPlan) {
     assert_eq!(shown(&read(conn, &count).await), ["0"]);
 }
 
-/// 가장 큰 묶음도 서버가 받는다.
+/// 가장 큰 묶음도 서버가 받는다. SQL Server는 열이 많으면 행을 덜 담으므로 열 하나로 본다.
 async fn full_batch_goes_in(conn: &mut dyn Connection, plan: &ImportPlan) {
-    let file: String = std::iter::once("id,name\n".to_owned())
-        .chain((1..=1_001).map(|id| format!("{id},name {id}\n")))
+    let file: String = std::iter::once("id\n".to_owned())
+        .chain((1..=1_001).map(|id| format!("{id}\n")))
         .collect();
     let plan = self::plan(conn, plan.dialect, (&plan.schema, &plan.relation), &file).await;
     let batches = batches(&plan, &file);
@@ -273,7 +273,7 @@ async fn command(conn: &mut dyn Connection, sql: &str) {
 }
 
 /// 행마다 값을 `|`로 이은 글. 시각은 [`ZONE`]으로 쓴다.
-fn shown(rows: &ResultRows) -> Vec<String> {
+pub fn shown(rows: &ResultRows) -> Vec<String> {
     (0..rows.row_count())
         .filter_map(|row| rows.row(row))
         .map(|row| {

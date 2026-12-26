@@ -85,10 +85,11 @@ pub use ident::{
     PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name, table_select,
 };
 pub use import::{
-    CsvError, CsvField, CsvReader, CsvRecord, EmptyFields, IdentityValues, ImportBatch,
-    ImportColumn, ImportPlan, ImportTarget, ImportWriter, Quoting, RowError, RowProblem,
-    TargetColumn, TargetValue, UndoSupport, csv_sample, guess_header, guess_separator,
-    match_fields,
+    CopyBlock, CopyColumns, CopyField, CopyFit, CopyValueError, CsvError, CsvField, CsvReader,
+    CsvRecord, EmptyFields, IdentityValues, ImportBatch, ImportColumn, ImportPlan, ImportTarget,
+    ImportWriter, Quoting, RowError, RowProblem, TargetColumn, TargetValue, UndoSupport,
+    copy_select, copy_value, csv_sample, guess_header, guess_separator, kind_fit, match_fields,
+    match_names,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;

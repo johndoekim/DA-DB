@@ -11,6 +11,7 @@ use dadb_core::{
 };
 
 use crate::csv_file::FileError;
+use crate::import_feed::{FeedError, SourceError};
 use crate::session::{ImportFailure, SaveFailure};
 
 /// 에러 하나에서 남기는 것.
@@ -174,18 +175,25 @@ impl ErrorKind {
         }
     }
 
-    /// 파일을 가져오지 못한 까닭. 파일의 내용은 남기지 않는다.
+    /// 파일이나 다른 DB의 행을 넣지 못한 까닭. 값은 남기지 않는다.
     pub fn of_import(failure: &ImportFailure) -> Self {
         match failure {
             ImportFailure::Cancelled => Self::named("cancelled"),
             ImportFailure::Transaction(failure) => Self::of_edit_save(failure),
             ImportFailure::Rows { error, .. } => Self::of_query(error),
-            ImportFailure::File(FileError::Io(error)) => Self::of_file("file", error),
-            ImportFailure::File(FileError::Changed) => Self::named("file-changed"),
-            ImportFailure::File(FileError::Stopped) => Self::named("file-stopped"),
-            ImportFailure::File(FileError::Encoding { .. }) => Self::named("file-encoding"),
-            ImportFailure::File(FileError::Csv(_)) => Self::named("file-csv"),
-            ImportFailure::File(FileError::Row(_)) => Self::named("file-row"),
+            ImportFailure::Feed(FeedError::File(error)) => match error {
+                FileError::Io(error) => Self::of_file("file", error),
+                FileError::Changed => Self::named("file-changed"),
+                FileError::Encoding { .. } => Self::named("file-encoding"),
+                FileError::Csv(_) => Self::named("file-csv"),
+                FileError::Row(_) => Self::named("file-row"),
+            },
+            ImportFailure::Feed(FeedError::Source(error)) => match error {
+                SourceError::Query(error) => Self::of_query(error),
+                SourceError::ColumnsChanged => Self::named("source-columns-changed"),
+                SourceError::Row(_) => Self::named("source-row"),
+            },
+            ImportFailure::Feed(FeedError::Stopped) => Self::named("feed-stopped"),
         }
     }
 }

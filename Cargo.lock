@@ -1950,6 +1950,10 @@ dependencies = [
  "dadb-driver-postgres",
  "dadb-driver-sqlite",
  "dadb-driver-sqlserver",
+ "rusqlite",
+ "tempfile",
+ "testcontainers-modules",
+ "tokio",
 ]
 
 [[package]]

@@ -52,7 +52,7 @@ use crate::export_dialog::{
 use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerRun, ServerRunRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
-    CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
+    CHUNK, CHUNK_ROWS, COPY_TO_LABEL, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
     EXPORT_REST_CLOSED_TEXT, Elapsed, FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort,
     FileSource, LINKED_ROWS_LABEL, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT, PIN_MEMORY_TEXT,
     PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT, VIEW_PENDING_TEXT,
@@ -86,6 +86,7 @@ use self::total::Total;
 
 mod cell_block;
 mod copy_as;
+mod copy_to;
 mod edit;
 mod hidden;
 mod linked;
@@ -96,6 +97,7 @@ mod stats;
 mod total;
 
 pub use copy_as::{CopyKeyNeeded, KEY_NO_CATALOG_TEXT, KEY_NOT_CONNECTED_TEXT};
+pub use copy_to::CopyResultRequested;
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 pub use linked::LinkedRowsRequested;
 pub use total::{
@@ -132,6 +134,8 @@ gpui_kit::actions!(
         ClearFilters,
         /// 고른 셀의 행과 외래 키로 연결된 행을 찾는다(F4, #158).
         OpenLinkedRows,
+        /// 보이는 결과를 다른 연결로 복사한다(#170).
+        CopyToConnection,
         /// 고른 열을 숨긴다(Alt+Shift+H, #166).
         HideColumns,
         /// 받은 행이 모두 NULL인 열을 숨긴다.
@@ -1723,6 +1727,7 @@ impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 impl EventEmitter<CopyKeyNeeded> for ResultPanel {}
 
 impl EventEmitter<LinkedRowsRequested> for ResultPanel {}
+impl EventEmitter<CopyResultRequested> for ResultPanel {}
 
 impl EventEmitter<TotalNeeded> for ResultPanel {}
 
@@ -1985,7 +1990,7 @@ impl ResultPanel {
     /// 고른 셀 위에 우클릭 메뉴를 연다. 메뉴의 동작은 보이는 표에 보내져 이 패널이 받는다.
     fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.shown_table().read(cx).focus_handle(cx);
-        let can_export = self.can_export(cx);
+        let (can_export, can_copy_to) = (self.can_export(cx), self.can_rerun());
         // 고른 셀이 NULL인지(셀을 골랐을 때만), 걸렀는지.
         let (cell_null, filtered) = {
             let table = self.shown_table().read(cx);
@@ -2021,6 +2026,9 @@ impl ResultPanel {
             let menu = copy_as_menu(menu, panel, forms, window, cx)
                 .when(can_export, |menu| {
                     menu.menu(tr!("내보내기…", "Export…"), Box::new(ExportResult))
+                })
+                .when(can_copy_to, |menu| {
+                    menu.menu(COPY_TO_LABEL.get(), Box::new(CopyToConnection))
                 })
                 .when(cell_null.is_some() || filtered, PopupMenu::separator)
                 .when(cell_null.is_some(), |menu| {
@@ -3145,6 +3153,7 @@ impl ResultPanel {
                 | SessionEvent::Saved { .. }
                 | SessionEvent::Importing { .. }
                 | SessionEvent::Imported { .. }
+                | SessionEvent::ReadOut { .. }
                 | SessionEvent::CancelNotice { .. }
                 | SessionEvent::Messages { .. } => {}
             }
@@ -4102,6 +4111,7 @@ fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         }))
         .on_action(cx.listener(|this, _: &ClearFilters, _, cx| this.clear_filters(cx)))
         .on_action(cx.listener(|this, _: &OpenLinkedRows, _, cx| this.linked_requested(cx)))
+        .on_action(cx.listener(|this, _: &CopyToConnection, _, cx| this.copy_to_requested(cx)))
         .on_action(cx.listener(|this, _: &HideColumns, window, cx| {
             this.hide_selected(window, cx);
         }))

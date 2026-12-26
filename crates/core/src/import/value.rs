@@ -80,6 +80,11 @@ pub fn read_import_value(
     }
 }
 
+/// 날짜와 시각에 오프셋이나 `Z`가 붙었는지.
+pub(super) fn has_offset(text: &str, dialect: SqlDialect) -> bool {
+    split_moment(text.trim(), dialect).is_some_and(|moment| moment.offset.is_some())
+}
+
 fn is_infinity(text: &str) -> bool {
     text.trim_start_matches(['+', '-'])
         .eq_ignore_ascii_case("infinity")

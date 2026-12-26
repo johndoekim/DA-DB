@@ -109,6 +109,8 @@ pub struct FakeCatalog {
     pub referencing: HashMap<(String, String), Vec<ReferencingKey>>,
     /// `스키마.관계` → 값 찾기(#168)가 세는 수: 맞는 행 수와 찾아본 열마다의 행 수. 넣지 않은 관계에는 맞는 행이 없다.
     pub value_counts: HashMap<String, Vec<i64>>,
+    /// `스키마.관계` → 다른 연결로 복사(#170)가 읽는 행. 값은 `details`의 열 순서다.
+    pub rows: HashMap<String, Vec<Vec<Value>>>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -135,6 +137,7 @@ impl FakeCatalog {
             referencing: HashMap::new(),
             name_scopes: HashMap::new(),
             value_counts: HashMap::new(),
+            rows: HashMap::new(),
         }
     }
 
@@ -1647,12 +1650,72 @@ impl FakeConnection {
         }
     }
 
-    /// 트리 연결이 보내는 글이면 그 답이다: 값 찾기(#168)와 행 수 세기(#160).
+    /// 카탈로그로 답하는 글이면 그 답이다: 테이블 복사(#170), 값 찾기(#168), 행 수 세기(#160).
     async fn catalog_query(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        if let Some(rows) = self.table_rows(sql) {
+            return Some(Ok(rows));
+        }
         match self.find_value(sql).await {
             Some(answer) => Some(answer),
             None => self.count_rows(sql).await,
         }
+    }
+
+    /// `스키마.관계`의 열. 종류는 형식 이름으로 정한다.
+    fn catalog_columns(&self, table: &str) -> Vec<ColumnInfo> {
+        let columns: Vec<ColumnMeta> = table
+            .split_once('.')
+            .and_then(|(schema, relation)| {
+                let key = (schema.to_owned(), relation.to_owned());
+                let catalog = self.catalog();
+                match catalog.details.get(&key) {
+                    Some(details) => Some(
+                        details
+                            .columns
+                            .iter()
+                            .map(|column| column.meta.clone())
+                            .collect(),
+                    ),
+                    None => catalog.columns.get(&key).cloned(),
+                }
+            })
+            .unwrap_or_default();
+        columns
+            .iter()
+            .map(|column| {
+                let kind = match &*column.type_name {
+                    "int8" | "integer" => ColumnKind::Int,
+                    "text" => ColumnKind::Text,
+                    "date" => ColumnKind::Date,
+                    "timestamptz" => ColumnKind::TimestampTz,
+                    "bytea" => ColumnKind::Bytes,
+                    _ => ColumnKind::Other,
+                };
+                ColumnInfo::new(column.name.clone(), column.type_name.clone(), kind)
+            })
+            .collect()
+    }
+
+    /// 다른 연결로 복사(#170)가 테이블을 읽는 글(`SELECT 열, … FROM 스키마.관계`)이면 [`FakeCatalog::rows`]의 행에서 그
+    /// 열을 낸다.
+    fn table_rows(&self, sql: &str) -> Option<Execution<'static>> {
+        let (names, table) = sql.strip_prefix("SELECT ")?.split_once(" FROM ")?;
+        let rows = self.catalog().rows.get(table).cloned()?;
+        let columns = self.catalog_columns(table);
+        let picked: Vec<usize> = names
+            .split(", ")
+            .map(|name| columns.iter().position(|column| *column.name == *name))
+            .collect::<Option<_>>()?;
+        let values: Vec<Value> = rows
+            .iter()
+            .flat_map(|row| picked.iter().map(|&at| row[at].clone()))
+            .collect();
+        let chunk = (!values.is_empty())
+            .then(|| ResultChunk::new(picked.len(), values).expect("행마다 값 수가 같다"));
+        Some(Execution::Rows(Box::new(OneChunkStream {
+            columns: picked.iter().map(|&at| columns[at].clone()).collect(),
+            chunk,
+        })))
     }
 
     /// 값 찾기(#168)의 두 글에 답한다. 열을 묻는 글(`probe:스키마.관계`, CSV 가져오기 #169도 보낸다)에는 카탈로그의 열을, 세는 글(`value:스키마.관계`)에는
@@ -1665,36 +1728,7 @@ impl FakeConnection {
             if let Err(error) = self.catalog_call(format!("probe:{table}")).await {
                 return Some(Err(error));
             }
-            let columns = table
-                .split_once('.')
-                .and_then(|(schema, relation)| {
-                    let key = (schema.to_owned(), relation.to_owned());
-                    let catalog = self.catalog();
-                    match catalog.details.get(&key) {
-                        Some(details) => Some(
-                            details
-                                .columns
-                                .iter()
-                                .map(|column| column.meta.clone())
-                                .collect(),
-                        ),
-                        None => catalog.columns.get(&key).cloned(),
-                    }
-                })
-                .unwrap_or_default();
-            let columns = columns
-                .iter()
-                .map(|column| {
-                    let kind = match &*column.type_name {
-                        "int8" | "integer" => ColumnKind::Int,
-                        "text" => ColumnKind::Text,
-                        "date" => ColumnKind::Date,
-                        "bytea" => ColumnKind::Bytes,
-                        _ => ColumnKind::Other,
-                    };
-                    ColumnInfo::new(column.name.clone(), column.type_name.clone(), kind)
-                })
-                .collect();
+            let columns = self.catalog_columns(table).into();
             return Some(Ok(Execution::Rows(Box::new(OneChunkStream {
                 columns,
                 chunk: None,

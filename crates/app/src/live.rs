@@ -3,18 +3,19 @@
 //! 연결은 `MainView`가 목록으로 들고, 에디터 탭마다 쓸 연결을 고른다([`LiveKey`]). 여기에는 연결 하나의 상태와,
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
-use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, TransactionStatus};
+use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, Text, TransactionStatus};
 use gpui_kit::{Entity, SharedString, Task};
 
 use crate::catalog_model::CatalogModel;
-use crate::csv_import::CsvImportForm;
 use crate::result_panel::RerunFile;
 use crate::run_text::RunText;
 use crate::session::{RunId, Session};
 use crate::sql_tab::TabKey;
+use crate::transfer::ShownTransfer;
 
 /// 열린 연결을 가리키는 값. 같은 저장된 연결은 하나만 연다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,13 +226,23 @@ pub struct SaveCommand {
     pub first: String,
 }
 
-/// CSV 가져오기를 세션에 보내고 답을 기다리는 중(#169). 그동안 연결은 셀 편집을 저장할 때처럼 바쁘다.
-pub struct ImportCommand {
+/// 행 옮기기(CSV 가져오기 #169, DB 간 복사 #170)를 세션에 보내고 답을 기다리는 중. 그동안 연결은 셀 편집을 저장할 때처럼
+/// 바쁘다.
+pub struct TransferCommand {
     pub run: RunId,
-    /// 진행과 결과를 보일 창의 내용.
-    pub form: Entity<CsvImportForm>,
-    /// 값을 뺀 `INSERT` 문장. "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
+    pub role: TransferRole,
+    /// 값을 뺀 `INSERT` 문장이나 읽는 문장. 쓰기면 "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
     pub sql: String,
+    /// 다른 일을 받지 않는 까닭.
+    pub busy: Text,
+}
+
+/// 행을 옮기는 연결이 하는 일.
+pub enum TransferRole {
+    /// 행을 넣는다. 진행과 결과를 창에 보인다.
+    Into(Rc<dyn ShownTransfer>),
+    /// 넣을 행을 읽는다. 결과는 넣는 연결이 알린다.
+    From,
 }
 
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
@@ -257,8 +268,8 @@ pub struct LiveConnection {
     pub transaction_command: Option<TransactionCommand>,
     /// 답을 기다리는 셀 편집 저장(#71).
     pub saving: Option<SaveCommand>,
-    /// 답을 기다리는 CSV 가져오기(#169).
-    pub importing: Option<ImportCommand>,
+    /// 답을 기다리는 행 옮기기(#169, #170).
+    pub transfer: Option<TransferCommand>,
     /// 연결한 뒤 세션 설정을 바꾸는 문장을 실행했는지(#160).
     pub settings: SessionSettings,
 }
@@ -300,7 +311,7 @@ impl LiveConnection {
             last_run: None,
             transaction_command: None,
             saving: None,
-            importing: None,
+            transfer: None,
             settings: SessionSettings::AsConnected,
         }
     }

@@ -87,8 +87,14 @@ pub enum LoadTarget {
     },
     /// 결과의 전체 행 수(#160). `sql`은 한 행 한 열의 정수를 내는 글이다([`dadb_core::server_count_sql`]).
     RowCount { sql: Arc<str> },
-    /// 파일을 넣을 테이블의 열(#169).
+    /// 행을 넣을 테이블의 열(#169, #170).
     ImportTarget {
+        schema: Arc<str>,
+        relation: Arc<str>,
+        dialect: SqlDialect,
+    },
+    /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
+    ReadColumns {
         schema: Arc<str>,
         relation: Arc<str>,
         dialect: SqlDialect,
@@ -170,8 +176,10 @@ pub enum Loaded {
     Value(Option<FoundRows>),
     /// 센 행 수(#160).
     RowCount(u64),
-    /// 파일을 넣을 테이블의 열(#169). 테이블이 없으면 `None`이다.
+    /// 행을 넣을 테이블의 열(#169, #170). 테이블이 없으면 `None`이다.
     ImportTarget(Option<Box<ImportTarget>>),
+    /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
+    ReadColumns(Arc<[ColumnInfo]>),
 }
 
 /// 결과의 셀이 온 테이블과, 그 테이블과 외래 키로 이어진 테이블들(#158).
@@ -460,10 +468,17 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_import_target(connection, (schema, relation), *dialect)
             .await
             .map(Loaded::ImportTarget),
+        LoadTarget::ReadColumns {
+            schema,
+            relation,
+            dialect,
+        } => fetch_columns(connection, (schema, relation), *dialect)
+            .await
+            .map(Loaded::ReadColumns),
     }
 }
 
-/// 파일을 넣을 테이블의 열을 읽는다. 값 종류는 행 없는 결과의 열에서 얻는다.
+/// 행을 넣을 테이블의 열을 읽는다. 값 종류는 행 없는 결과의 열에서 얻는다.
 async fn fetch_import_target(
     connection: &mut dyn Connection,
     (schema, relation): (&str, &str),
@@ -472,18 +487,29 @@ async fn fetch_import_target(
     let Some(details) = connection.relation_details(schema, relation).await? else {
         return Ok(None);
     };
+    let shown = fetch_columns(connection, (schema, relation), dialect).await?;
+    let target = ImportTarget::new(&details, &shown, dialect);
+    Ok(Some(Box::new(target)))
+}
+
+/// 관계의 행 없는 결과를 받아 그 열을 준다.
+async fn fetch_columns(
+    connection: &mut dyn Connection,
+    (schema, relation): (&str, &str),
+    dialect: SqlDialect,
+) -> Result<Arc<[ColumnInfo]>, QueryError> {
     let sql = columns_probe_sql(schema, relation, dialect);
     let Execution::Rows(mut rows) = connection.execute(&sql).await? else {
-        return Ok(None);
+        return Ok(Arc::from([]));
     };
-    let target = ImportTarget::new(&details, rows.columns(), dialect);
+    let columns = Arc::clone(rows.columns());
     let limit = ChunkLimit {
         rows: 1,
         bytes: 1024,
     };
     // 끝까지 읽어 다음 조회가 남은 응답을 받지 않게 한다.
     while rows.next_chunk(limit).await?.is_some() {}
-    Ok(Some(Box::new(target)))
+    Ok(columns)
 }
 
 /// 행 수를 세는 글을 실행해 그 수를 읽는다.

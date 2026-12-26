@@ -29,8 +29,8 @@ use crate::live::LiveKey;
 use crate::query_state::{query_error_text, save_text};
 use crate::run_text::RunText;
 use crate::session::{
-    EarlierResult, ImportError, ImportFailure, Imported, RunId, SaveError, SaveFailure, Saved,
-    SessionEvent,
+    EarlierResult, ImportError, ImportFailure, Imported, ReadOutError, RunId, SaveError,
+    SaveFailure, Saved, SessionEvent,
 };
 
 /// 실행 하나에서 글을 남기는 문장 수.
@@ -196,8 +196,9 @@ impl HistoryRecorder {
         )
     }
 
-    /// 파일 가져오기를 시작한다(#169). `sql`은 값을 뺀 글이고, 결과는 `Imported`로 온다.
-    pub fn start_import(
+    /// 파일 가져오기(#169)나 DB 간 복사(#170)의 한쪽을 시작한다. `sql`은 넣는 쪽이면 값을 뺀 글이고, 읽는 쪽이면 읽는 문장이다.
+    /// 결과는 `Imported`나 `ReadOut`으로 온다.
+    pub fn start_transfer(
         &mut self,
         key: LiveKey,
         info: RunInfo,
@@ -345,6 +346,17 @@ impl RunState {
                 self.finish(|_, text| saved(result, count, text))
             }
             SessionEvent::Imported { result, .. } => self.finish(|_, _| imported(result)),
+            SessionEvent::ReadOut { result, .. } => self.finish(|_, text| match result {
+                Ok(rows) => HistoryResult::Rows {
+                    rows: *rows,
+                    more: false,
+                },
+                Err(ReadOutError::Given { rows }) => HistoryResult::Rows {
+                    rows: *rows,
+                    more: true,
+                },
+                Err(ReadOutError::Query(error)) => failure(error, 0, text),
+            }),
             // 탭 상한을 넘어 보지 못한 결과가 있으면 행이 더 있었다.
             SessionEvent::End { .. } => self.finish(|pending, _| HistoryResult::Rows {
                 rows: pending.rows,
@@ -501,7 +513,7 @@ fn imported(result: &Result<Imported, Box<ImportError>>) -> HistoryResult {
         ImportFailure::Transaction(SaveFailure::CommitRolledBack) => {
             HistoryResult::CommitRolledBack
         }
-        ImportFailure::Transaction(_) | ImportFailure::File(_) => HistoryResult::Failed {
+        ImportFailure::Transaction(_) | ImportFailure::Feed(_) => HistoryResult::Failed {
             message: HIDDEN_ERROR.get().to_owned(),
         },
     }

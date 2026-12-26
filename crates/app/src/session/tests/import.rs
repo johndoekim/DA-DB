@@ -8,15 +8,16 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver, channel};
 
 use super::save::{begin, connected_in, executed, executed_after};
 use super::{next_event, wait_for};
-use crate::csv_file::{FileError, FileStep, ReadBatch};
+use crate::csv_file::FileError;
 use crate::fake_driver::FakeWrite;
+use crate::import_feed::{FeedError, FeedStep, ReadBatch};
 use crate::session::{
     ImportError, ImportFailure, ImportJob, Imported, RunId, SaveOutcome, SessionEvent, Undo,
 };
 
 const IMPORT: RunId = RunId(9);
 
-type Batches = Sender<FileStep>;
+type Batches = Sender<FeedStep>;
 
 fn plan(dialect: SqlDialect) -> ImportPlan {
     ImportPlan {
@@ -36,7 +37,7 @@ fn plan(dialect: SqlDialect) -> ImportPlan {
 }
 
 /// `ids`를 넣는 묶음. 줄 번호는 `line`부터다.
-fn batch(plan: &ImportPlan, line: usize, ids: std::ops::RangeInclusive<usize>) -> FileStep {
+fn batch(plan: &ImportPlan, line: usize, ids: std::ops::RangeInclusive<usize>) -> FeedStep {
     let mut writer = ImportWriter::new(plan.clone());
     let text: String = std::iter::repeat_n("0\n".to_owned(), line - 1)
         .chain(ids.map(|id| format!("{id}\n")))
@@ -47,7 +48,7 @@ fn batch(plan: &ImportPlan, line: usize, ids: std::ops::RangeInclusive<usize>) -
     {
         writer.push(record, &FixedOffset::UTC).unwrap();
     }
-    FileStep::Batch(ReadBatch {
+    FeedStep::Batch(ReadBatch {
         batch: writer.finish().unwrap(),
         read: 100,
     })
@@ -97,7 +98,7 @@ async fn batches_go_into_one_transaction() {
         let (job, batches) = job(&plan);
         batches.send(batch(&plan, 1, 1..=2)).await.unwrap();
         batches.send(batch(&plan, 3, 3..=3)).await.unwrap();
-        batches.send(FileStep::End).await.unwrap();
+        batches.send(FeedStep::End).await.unwrap();
         session.handle().import(IMPORT, job);
 
         let (progress, result) = imported(&mut events).await;
@@ -152,7 +153,7 @@ async fn open_transactions_stay_open() {
         let before = executed(&state).len();
         let (job, batches) = job(&plan);
         batches.send(batch(&plan, line, line..=line)).await.unwrap();
-        batches.send(FileStep::End).await.unwrap();
+        batches.send(FeedStep::End).await.unwrap();
         session.handle().import(IMPORT, job);
         let result = imported(&mut events).await.1.unwrap();
         assert_eq!(result.outcome, SaveOutcome::InTransaction);
@@ -175,7 +176,7 @@ async fn refused_row_is_found_and_everything_is_undone() {
         let (job, batches) = job(&plan);
         batches.send(batch(&plan, 2, 1..=10)).await.unwrap();
         batches.send(batch(&plan, 12, 11..=30)).await.unwrap();
-        batches.send(FileStep::End).await.unwrap();
+        batches.send(FeedStep::End).await.unwrap();
         session.handle().import(IMPORT, job);
 
         let (progress, result) = imported(&mut events).await;
@@ -235,14 +236,17 @@ async fn file_error_undoes_only_the_import() {
     let (job, batches) = job(&plan);
     batches.send(batch(&plan, 1, 1..=1)).await.unwrap();
     batches
-        .send(FileStep::Failed(FileError::Changed))
+        .send(FeedStep::Failed(FeedError::File(FileError::Changed)))
         .await
         .unwrap();
     session.handle().import(IMPORT, job);
 
     let error = imported(&mut events).await.1.unwrap_err();
     assert!(
-        matches!(error.failure, ImportFailure::File(FileError::Changed)),
+        matches!(
+            error.failure,
+            ImportFailure::Feed(FeedError::File(FileError::Changed))
+        ),
         "{error:?}"
     );
     assert!(matches!(error.undo, Undo::ToSavepoint), "{error:?}");
@@ -273,7 +277,7 @@ async fn closed_channel_is_not_the_end_of_file() {
 
     let error = imported(&mut events).await.1.unwrap_err();
     assert!(
-        matches!(error.failure, ImportFailure::File(FileError::Stopped)),
+        matches!(error.failure, ImportFailure::Feed(FeedError::Stopped)),
         "{error:?}"
     );
     let (on, off) = strict(&plan);
@@ -341,7 +345,7 @@ async fn identity_insert_is_turned_off_again() {
     };
     let (first, batches) = job(&plan);
     batches.send(batch(&plan, 1, 1..=1)).await.unwrap();
-    batches.send(FileStep::End).await.unwrap();
+    batches.send(FeedStep::End).await.unwrap();
     session.handle().import(IMPORT, first);
     imported(&mut events).await.1.unwrap();
     let on = "SET IDENTITY_INSERT s.t ON".to_owned();
@@ -354,7 +358,7 @@ async fn identity_insert_is_turned_off_again() {
     let before = executed(&state).len();
     let (second, batches) = job(&plan);
     batches
-        .send(FileStep::Failed(FileError::Changed))
+        .send(FeedStep::Failed(FeedError::File(FileError::Changed)))
         .await
         .unwrap();
     session.handle().import(IMPORT, second);
@@ -377,7 +381,7 @@ async fn server_count_is_reported_apart() {
     let plan = plan(SqlDialect::MySql);
     let (job, batches) = job(&plan);
     batches.send(batch(&plan, 1, 1..=3)).await.unwrap();
-    batches.send(FileStep::End).await.unwrap();
+    batches.send(FeedStep::End).await.unwrap();
     session.handle().import(IMPORT, job);
     let done = imported(&mut events).await.1.unwrap();
     assert_eq!((done.rows, done.inserted), (3, Some(2)));

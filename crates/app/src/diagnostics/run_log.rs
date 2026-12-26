@@ -7,7 +7,7 @@ use dadb_core::CommandOutcome;
 
 use super::ErrorKind;
 use super::event::{Event, RunEnd};
-use crate::session::{EarlierResult, FinishKind, RunId, SessionEvent};
+use crate::session::{EarlierResult, FinishKind, ReadOutError, RunId, SessionEvent};
 
 /// 끝나지 않은 실행을 드는 수. 세션을 버리면 끝 이벤트가 오지 않아, 넘치면 오래된 것부터 잊는다.
 const MAX_OPEN_RUNS: usize = 16;
@@ -101,6 +101,10 @@ impl RunLog {
             SessionEvent::Imported { result, .. } => Some(match result {
                 Ok(_) => self.ended(run, RunEnd::FileImported),
                 Err(error) => self.failed(run, ErrorKind::of_import(&error.failure)),
+            }),
+            SessionEvent::ReadOut { result, .. } => Some(match result {
+                Ok(_) | Err(ReadOutError::Given { .. }) => self.ended(run, RunEnd::ReadOut),
+                Err(ReadOutError::Query(error)) => self.failed(run, ErrorKind::of_query(error)),
             }),
             SessionEvent::Failed { error, .. } => {
                 Some(self.failed(run, ErrorKind::of_query(error)))

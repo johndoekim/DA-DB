@@ -115,8 +115,10 @@ pub enum RunEnd {
     CommitLeftOpen,
     /// 셀 편집을 저장했다.
     EditsSaved,
-    /// 파일을 가져왔다(#169).
+    /// 파일을 가져왔거나 다른 DB의 행을 넣었다(#169, #170).
     FileImported,
+    /// 다른 DB로 넘길 행을 다 읽었거나, 받는 쪽이 먼저 끝나 그만뒀다(#170).
+    ReadOut,
 }
 
 /// 저장하는 것.
@@ -145,6 +147,7 @@ impl RunEnd {
             Self::CommitLeftOpen => "commit-left-open",
             Self::EditsSaved => "edits-saved",
             Self::FileImported => "file-imported",
+            Self::ReadOut => "read-out",
         }
     }
 }

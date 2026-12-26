@@ -668,7 +668,8 @@ impl CatalogTree {
             | Loaded::Names(_)
             | Loaded::Value(_)
             | Loaded::RowCount(_)
-            | Loaded::ImportTarget(_) => {
+            | Loaded::ImportTarget(_)
+            | Loaded::ReadColumns(_) => {
                 return;
             }
         };
