@@ -36,6 +36,10 @@
 //! 읽기 문장으로 분류되게 쓰는 모양이다(`fake …`는 쓰기로 분류된다). 받은 SQL은 `FakeState.executed`에
 //! 모두 남긴다.
 //!
+//! 실행 계획(#163, `explain`)은 문장을 실행하지 않고 `FakeState.plan`의 글을 한 칸으로 낸다. 부른 일은 `FakeState.log`에
+//! `explain-Estimate:{sql}`이나 `explain-Measure:{sql}`로 남고 `executed`에는 남지 않는다. 문장에 `fake sleep`,
+//! `fake error`, `fake lost`가 들어 있으면 같은 이름의 문장처럼 끝난다.
+//!
 //! 연결: 비밀번호가 `wrong`으로 시작하면 거절(28P01), 호스트가 `unreachable`이면 닿지 못함, 호스트가
 //! `tls-untrusted`이면 TLS 실패(발급 기관을 믿을 수 없음). 모드가 `Disable`이면 평문, 아니면 TLS로
 //! 연결한 것으로 본다. `FakeState.connection_limit`를 두면 맺는 중인 연결까지 세어 넘는 연결을 거절하고(53300),
@@ -74,7 +78,7 @@ use dadb_core::{
     ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
     CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver, Execution,
     GroupLevel, GroupParent, MessageLog, NameScope, NetworkDefaults, Nullability, ObjectGroup,
-    ObjectInfo, ObjectScope, OtherDatabases, QueryError, ReferencingKey, RelationDetails,
+    ObjectInfo, ObjectScope, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
     RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
     ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
     TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
@@ -293,6 +297,8 @@ pub struct FakeState {
     messages: Mutex<Vec<(String, Vec<String>)>>,
     /// 다음에 끝나는 문장이 남길 경고(#155). MySQL 드라이버처럼 문장이 끝난 뒤 물어야 온다.
     pub warnings: Mutex<Vec<String>>,
+    /// `explain`이 낼 글(#163). 비었으면 [`FAKE_PLAN`]이다.
+    pub plan: Mutex<String>,
     /// `execute`가 받은 SQL. 받은 그대로다.
     pub executed: Mutex<Vec<String>>,
     /// 부른 순서: `execute:{sql}`, `reset`, `cancel-start`, `cancel-end`.
@@ -1032,9 +1038,57 @@ impl Connection for FakeConnection {
         }
         result
     }
+
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError> {
+        self.conn.claim(ROLE_EDITOR);
+        self.state.record(format!("explain-{mode:?}:{sql}"));
+        self.speak(sql);
+        let result = self.plan_of(sql).await;
+        if self.transaction.get() != TransactionStatus::Idle
+            && let Some(after) = after_failure(&self.state, &result)
+        {
+            self.transaction.set(after);
+        }
+        Ok(Execution::Rows(Box::new(result?)))
+    }
 }
 
+/// [`FakeState::plan`]을 넣지 않았을 때의 계획. PostgreSQL 서버의 모양이고, 비중은 정렬 10%, 조인 20%, 스캔 60%와 10%다.
+pub const FAKE_PLAN: &str = r#"[{"Plan": {"Node Type": "Sort", "Total Cost": 100.0, "Plan Rows": 1200, "Sort Key": ["o.id"],
+  "Plans": [{"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 90.0, "Plan Rows": 1200,
+    "Hash Cond": "(o.customer_id = c.id)", "Plans": [
+      {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "o", "Total Cost": 60.0, "Plan Rows": 50000,
+       "Filter": "(o.amount > 15)"},
+      {"Node Type": "Index Scan", "Relation Name": "customers", "Alias": "c", "Index Name": "customers_pkey",
+       "Total Cost": 10.0, "Plan Rows": 3}]}]}}]"#;
+
 impl FakeConnection {
+    async fn plan_of(&self, sql: &str) -> Result<OneChunkStream, QueryError> {
+        if sql.contains("fake sleep") {
+            self.conn.wake.notified().await;
+            return Err(QueryError::Cancelled);
+        }
+        if sql.contains("fake error") {
+            let text = "syntax error at or near \"fake\"";
+            return Err(QueryError::Server(server_error("42601", text, Some(8))));
+        }
+        if sql.contains("fake lost") {
+            return Err(QueryError::ConnectionLost("fake lost".into()));
+        }
+        let mut plan = self
+            .state
+            .plan
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .clone();
+        if plan.is_empty() {
+            FAKE_PLAN.clone_into(&mut plan);
+        }
+        Ok(OneChunkStream::returned(vec![vec![Value::Text(
+            plan.into(),
+        )]]))
+    }
+
     /// 이 문장에 넣어 둔 메시지를 보낸다.
     fn speak(&self, sql: &str) {
         self.state

@@ -13,6 +13,9 @@ test-support = []
 
 [dependencies]
 async-trait.workspace = true
+# 실행 계획의 JSON 읽기(#163). 앱의 다른 크레이트가 이미 쓴다.
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 # 터널 스트림의 AsyncRead·AsyncWrite trait만 쓴다(기능 없음). 드라이버가 이미 같은 크레이트를 쓴다.
 tokio.workspace = true
