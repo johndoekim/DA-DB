@@ -1,8 +1,16 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use dadb_core::{SqlDialect, Text, insert_after_statement, toggle_line_comments, tr};
-use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, InputEvent};
+use dadb_core::{
+    FormatGap, FormatOutcome, SqlDialect, Text, format_sql, insert_after_statement,
+    toggle_line_comments, tr,
+};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::{
+    Editor, EditorState, Enter, Escape, InputEvent, default_context_menu,
+};
+use gpui_kit::component::native_menu::NativeMenu;
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
@@ -12,6 +20,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::completion::SqlCompletion;
 use crate::completion_items::{Trigger, highlight_typed};
+use crate::note::note;
 use crate::settings::AppSettings;
 
 /// 자동완성 메뉴의 최대 너비. GPUI Kit 기본값(320px)은 긴 이름과 설명 글자(`timestamp with time zone · 테이블
@@ -26,7 +35,9 @@ gpui_kit::actions!(
         /// 메뉴가 열려 있으면 고른 후보를 넣는다(Tab). 닫혀 있으면 들여쓰기로 넘긴다.
         AcceptCompletion,
         /// 고른 줄이나 커서가 있는 줄을 줄 주석으로 바꾸거나 되돌린다(Ctrl+/, #156).
-        ToggleLineComment
+        ToggleLineComment,
+        /// 고른 문장들이나 커서가 있는 문장을 읽기 좋게 정리한다(Ctrl+Shift+F, #162).
+        FormatSql
     ]
 );
 
@@ -42,17 +53,65 @@ const COMMENT_KEY: &str = "cmd-/";
 #[cfg(not(target_os = "macos"))]
 const COMMENT_KEY: &str = "ctrl-/";
 
+// DBeaver와 같은 키다. macOS의 Cmd+Shift+F는 GPUI Kit의 바꾸기라 모든 OS에서 Ctrl이다.
+pub const FORMAT_KEY: &str = "ctrl-shift-f";
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
         // GPUI Kit의 `tab`(들여쓰기)보다 나중에 묶어 먼저 받는다. 메뉴가 닫혀 있으면 넘겨 들여쓰기가 된다.
         KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMENT_KEY, ToggleLineComment, Some(KEY_CONTEXT)),
+        KeyBinding::new(FORMAT_KEY, FormatSql, Some(KEY_CONTEXT)),
     ]);
 }
 
 /// 안내 문구. 한글로 두어 입력하기 전에도 한글 글꼴이 제대로 그려지는지 보이게 한다.
 const PLACEHOLDER: Text = Text::new("여기에 SQL을 입력하세요", "Type SQL here");
+
+/// 정리하지 못했다는 알림을 하나만 띄우는 이름표.
+struct FormatNote;
+
+/// 정리하지 못한 까닭. `dialect`는 연결의 방언이고, 연결이 없으면 `None`이다.
+fn format_gap_text(gap: FormatGap, dialect: Option<SqlDialect>) -> &'static str {
+    match gap {
+        FormatGap::Empty => tr!("정리할 문장이 없습니다", "There is no statement to format"),
+        FormatGap::Unsupported => tr!(
+            "이 문장은 정리하지 않습니다. SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE TABLE, \
+             CREATE VIEW를 정리합니다",
+            "This statement is not formatted. SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE \
+             TABLE, and CREATE VIEW are"
+        ),
+        FormatGap::Unreadable => tr!(
+            "괄호의 짝이 맞지 않거나 너무 깊어 정리하지 못했습니다",
+            "Not formatted because the parentheses do not match or are nested too deeply"
+        ),
+        FormatGap::Unsafe if dialect.is_none() => tr!(
+            "DB마다 다르게 읽는 SQL이라 정리하지 않았습니다. 연결한 뒤 다시 정리하세요",
+            "Not formatted because databases read this SQL differently. Connect, then format it \
+             again"
+        ),
+        FormatGap::Unsafe => tr!(
+            "정리하면 SQL의 뜻이 달라질 수 있어 그대로 두었습니다",
+            "Left as it is because formatting could change what the SQL means"
+        ),
+    }
+}
+
+/// 에디터의 오른쪽 단추 메뉴. 단축키를 모르는 사람도 찾을 수 있게 앱의 명령을 GPUI Kit의 항목 앞에 둔다.
+fn context_menu(menu: NativeMenu, state: &EditorState) -> NativeMenu {
+    let capabilities = state.context_menu_capabilities();
+    let locked = capabilities.is_disabled();
+    let menu = menu
+        .menu_with_disabled(tr!("SQL 정리", "Format SQL"), locked, Box::new(FormatSql))
+        .menu_with_disabled(
+            tr!("줄 주석", "Toggle line comment"),
+            locked,
+            Box::new(ToggleLineComment),
+        )
+        .separator();
+    default_context_menu(menu, capabilities)
+}
 
 /// 사용자가 실행을 요청했다(Ctrl+Enter).
 pub struct RunRequested;
@@ -228,6 +287,38 @@ impl SqlEditor {
         });
     }
 
+    /// Ctrl+Shift+F. 고른 문장들이나 커서가 있는 문장을 정리한다(core [`format_sql`]). 한 번의 되돌리기로 되돌아간다. 하지
+    /// 못하면 까닭을 알린다. 조합 중인 한글은 먼저 확정한다.
+    fn format_statements(&mut self, _: &FormatSql, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        self.completion.abandon(cx);
+        let dialect = self.completion.dialect(cx);
+        let case = AppSettings::completion(cx).keyword_case.fixed();
+        let outcome = self.state.update(cx, |state, cx| {
+            commit_composition(state, window, cx);
+            state.dismiss_completion_overlay(cx);
+            format_sql(&state.value(), selected(state), dialect, case)
+        });
+        match outcome {
+            FormatOutcome::Changed(edit) => self.state.update(cx, |state, cx| {
+                // 고른 곳을 바꾸기 전에 묶음을 열어야 되돌릴 때 처음 고른 곳으로 돌아간다.
+                state.begin_undo_group();
+                state.set_selected_range(edit.range, cx);
+                state.replace(edit.text, window, cx);
+                state.set_selected_range(edit.selection, cx);
+                state.end_undo_group();
+            }),
+            FormatOutcome::Unchanged => {}
+            FormatOutcome::Skipped(gap) => {
+                let text = format_gap_text(gap, dialect).into();
+                let skipped = note(NotificationType::Warning, "format-skipped", text);
+                window.push_notification(skipped.id::<FormatNote>(), cx);
+            }
+        }
+    }
+
     /// 실행을 청한다(Ctrl+Enter, `실행` 단추). 열린 자동완성 메뉴를 닫고, 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온
     /// 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
     pub fn request_run(&mut self, cx: &mut Context<Self>) {
@@ -306,14 +397,7 @@ impl SqlEditor {
     /// 선택 영역의 바이트 범위. 선택이 없으면 커서 위치의 빈 범위다. 커서가 여럿이면 활성 선택이다.
     /// 한글 조합 중이면 조합 중인 글자까지 넣는다.
     pub fn selection(&self, cx: &App) -> Range<usize> {
-        let state = self.state.read(cx);
-        let range = state.selected_range();
-        if range.is_empty() {
-            let cursor = state.cursor();
-            cursor..cursor
-        } else {
-            range
-        }
+        selected(self.state.read(cx))
     }
 
     /// 커서를 (줄, 글자) 위치로 옮긴다. 둘 다 0부터 센다.
@@ -405,6 +489,17 @@ impl SqlEditor {
     }
 }
 
+/// 고른 곳. 없으면 커서 자리의 빈 범위다.
+fn selected(state: &EditorState) -> Range<usize> {
+    let range = state.selected_range();
+    if range.is_empty() {
+        let cursor = state.cursor();
+        cursor..cursor
+    } else {
+        range
+    }
+}
+
 /// 조합 중인 글자가 있으면 그대로 확정한다.
 fn commit_composition(state: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
     if state.marked_text_range(window, cx).is_some() {
@@ -424,6 +519,7 @@ impl Render for SqlEditor {
             .on_action(cx.listener(Self::accept_completion))
             .on_action(cx.listener(Self::trigger_completion))
             .on_action(cx.listener(Self::toggle_line_comment))
+            .on_action(cx.listener(Self::format_statements))
             // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
             .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
                 editor.completion.abandon(cx);
@@ -432,6 +528,10 @@ impl Render for SqlEditor {
                 Editor::new(&self.state)
                     .aria_label(tr!("SQL 에디터", "SQL editor"))
                     .disabled(self.is_locked())
+                    .context_menu({
+                        let state = self.state.clone();
+                        move |menu, _, cx| context_menu(menu, state.read(cx))
+                    })
                     .size_full(),
             )
     }
@@ -674,14 +774,7 @@ mod tests {
         editor.focus(cx);
         editor.type_text("sel", cx);
         assert!(editor.menu_open(cx));
-        let edits = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counter = edits.clone();
-        cx.update(|cx| {
-            cx.subscribe(&editor.view, move |_, _: &super::Edited, _| {
-                counter.set(counter.get() + 1);
-            })
-            .detach();
-        });
+        let edits = editor.count_edits(cx);
 
         editor.keys(super::COMMENT_KEY, cx);
 
@@ -703,6 +796,134 @@ mod tests {
 
         assert_eq!(editor.text(cx), "SELECT 1");
         assert_eq!(editor.selections(cx), [(3..3, false)]);
+    }
+
+    impl Harness {
+        /// 이제부터 [`super::Edited`]를 센다.
+        fn count_edits(&self, cx: &mut TestAppContext) -> std::rc::Rc<std::cell::Cell<usize>> {
+            let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counter = edits.clone();
+            cx.update(|cx| {
+                cx.subscribe(&self.view, move |_, _: &super::Edited, _| {
+                    counter.set(counter.get() + 1);
+                })
+                .detach();
+            });
+            edits
+        }
+
+        /// 정리하지 못한 까닭으로 뜬 알림의 글.
+        fn note(&self, cx: &mut TestAppContext) -> Option<String> {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("format-skipped")
+                    .and_then(|note| note.value().map(str::to_owned))
+            })
+            .unwrap()
+        }
+    }
+
+    /// 정리해도 되돌리기 한 번이면 글과 고른 곳이 누르기 전으로 돌아간다. 그 앞에 친 글자는 남는다.
+    #[gpui_kit::test]
+    fn format_key_formats_the_cursor_statement(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("select 1;\nselect a from users where id=", 39..39, cx);
+        editor.type_text("1", cx);
+
+        editor.keys(super::FORMAT_KEY, cx);
+        assert_eq!(
+            editor.text(cx),
+            "select 1;\nselect a\nfrom users\nwhere id = 1"
+        );
+        let end = editor.text(cx).len();
+        assert_eq!(editor.selections(cx), [(end..end, false)]);
+
+        editor.keys(UNDO, cx);
+        assert_eq!(editor.text(cx), "select 1;\nselect a from users where id=1");
+        assert_eq!(editor.selections(cx), [(40..40, false)]);
+    }
+
+    /// 고른 곳이 있으면 그 안의 문장을 모두 정리하고, 바뀐 글을 고른 채로 둔다.
+    #[gpui_kit::test]
+    fn format_key_formats_every_selected_statement(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("select a from t; select b from u;", 0..33, cx);
+
+        editor.keys(super::FORMAT_KEY, cx);
+
+        let text = "select a\nfrom t;\nselect b\nfrom u;";
+        assert_eq!(editor.text(cx), text);
+        assert_eq!(editor.selections(cx), [(0..text.len(), false)]);
+    }
+
+    #[gpui_kit::test]
+    fn format_key_keeps_composed_syllable(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.commit("select a  as ", cx);
+        editor.compose("한", cx);
+
+        editor.keys(super::FORMAT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "select a as 한");
+        assert_eq!(editor.marked_range(cx), None);
+        editor.commit("글", cx);
+        assert_eq!(editor.text(cx), "select a as 한글");
+    }
+
+    /// 바꿀 것이 없으면 바뀐 것으로 알리지 않는다. 저장된 파일의 탭에 ●가 붙지 않는다.
+    #[gpui_kit::test]
+    fn format_key_reports_only_real_changes(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("select a\nfrom t", 0..0, cx);
+        let edits = editor.count_edits(cx);
+
+        editor.keys(super::FORMAT_KEY, cx);
+        assert_eq!(edits.get(), 0);
+        assert_eq!(editor.note(cx), None);
+
+        editor.set("select a from t", 0..0, cx);
+        editor.keys(super::FORMAT_KEY, cx);
+        assert!(edits.get() > 0);
+    }
+
+    /// 하지 못하면 글을 그대로 두고 까닭을 알린다. 여러 번 눌러도 알림은 하나다.
+    #[gpui_kit::test]
+    fn format_key_tells_why_nothing_happened(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        for (sql, said) in [
+            ("select (a from t", "괄호의 짝이"),
+            ("grant a to b", "이 문장은 정리하지 않습니다"),
+            // 연결이 없으면 방언을 모른다. MySQL에서는 이름 하나인 글이다.
+            ("select `a from b` from t", "연결한 뒤 다시"),
+            ("", "정리할 문장이 없습니다"),
+        ] {
+            editor.set(sql, 0..0, cx);
+            editor.keys(super::FORMAT_KEY, cx);
+            editor.keys(super::FORMAT_KEY, cx);
+            assert_eq!(editor.text(cx), sql);
+            let note = editor.note(cx).unwrap_or_default();
+            assert!(note.contains(said), "{sql}: {note}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn locked_editor_ignores_the_format_key(cx: &mut TestAppContext) {
+        let editor = Harness::open(cx);
+        editor.focus(cx);
+        editor.set("select a from t", 3..3, cx);
+        cx.update(|cx| editor.view.update(cx, SqlEditor::lock));
+        cx.run_until_parked();
+
+        editor.keys(super::FORMAT_KEY, cx);
+
+        assert_eq!(editor.text(cx), "select a from t");
+        assert_eq!(editor.note(cx), None);
     }
 
     // ---- 자동완성. 처음 다섯은 GPUI Kit 메뉴에 대한 가정이다(구현계획서 1단계 1번).

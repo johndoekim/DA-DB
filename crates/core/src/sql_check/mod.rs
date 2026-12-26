@@ -268,6 +268,7 @@ pub fn insert_after_statement(
 
 /// 문장 하나의 영역. 커서로 문장을 고를 때 쓴다.
 struct StatementArea {
+    tokens: Range<usize>,
     /// 실행할 글([`statement_span`]).
     span: Range<usize>,
     /// 영역 끝. 문장이 `;`나 구분 줄(`GO`)로 끝나면 그 뒤, 아니면 `span.end`다.
@@ -287,6 +288,26 @@ enum Ending {
     OpenModule,
 }
 
+/// 문장마다의 토큰 범위.
+pub(crate) fn statement_token_ranges(
+    sql: &str,
+    tokens: &[Token],
+    dialect: SqlDialect,
+) -> Vec<Range<usize>> {
+    statement_ranges(sql, tokens, dialect)
+}
+
+/// 커서가 있는 문장([`statements_to_run`]이 고르는 문장)의 토큰 범위.
+pub(crate) fn statement_tokens_at(
+    sql: &str,
+    tokens: &[Token],
+    cursor: usize,
+    dialect: SqlDialect,
+) -> Option<Range<usize>> {
+    let areas = statement_areas(sql, tokens, dialect);
+    area_at(&areas, cursor).map(|area| area.tokens.clone())
+}
+
 /// 문장마다의 영역. 나누기는 `;` 바로 앞에서 끊으므로 문장 다음 토큰이 그 `;`다.
 fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<StatementArea> {
     statement_ranges(sql, tokens, dialect)
@@ -296,6 +317,7 @@ fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Stat
             if tsql_module(sql, &tokens[range.clone()], dialect) {
                 let go = next_separator(tokens, range.end);
                 return StatementArea {
+                    tokens: range,
                     end: go.map_or(span.end, |go| go.span.end),
                     ending: go.map_or(Ending::OpenModule, |_| Ending::Closed),
                     span,
@@ -311,6 +333,7 @@ fn statement_areas(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Stat
                 .get(range.end)
                 .filter(|token| !inside && is_end(token));
             StatementArea {
+                tokens: range,
                 end: after.map_or(span.end, |token| token.span.end),
                 ending: if inside || after.is_some() {
                     Ending::Closed
