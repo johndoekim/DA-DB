@@ -11,6 +11,7 @@ mod complete;
 mod connection;
 mod copy_out;
 mod database;
+pub mod diagram;
 mod driver;
 mod edit;
 mod error;
