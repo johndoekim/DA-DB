@@ -80,11 +80,11 @@ pub(super) const EDITOR_KEYS: &str = "CellEditor > Input";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditTargetNeeded;
 
-/// 고칠 대상을 물을 곳. 결과 패널은 자기 연결을 모르므로 화면이 정해 준다.
+/// 고칠 대상을 물을 곳. 결과 패널은 자기 연결을 모르므로 화면이 정해 준다. 행의 키로 SQL을 만들 때(#164)도 쓴다.
 pub enum EditAccess {
     /// 그 연결의 트리 연결.
     Catalog(Entity<CatalogModel>),
-    /// 고칠 수 없다(읽기 전용, 연결 없음 등). 화면에 보일 까닭이다.
+    /// 물을 수 없다(읽기 전용, 연결 없음 등). 화면에 보일 까닭이다.
     Refused(&'static str),
 }
 
@@ -314,6 +314,17 @@ impl EditMenu {
 }
 
 impl EditState {
+    /// 고칠 대상. 아직 모르면 `None`이다.
+    pub(super) fn target(&self) -> Option<&EditTarget> {
+        match &self.target {
+            TargetState::Ready { target, .. } => Some(target),
+            TargetState::Unknown
+            | TargetState::Asking(_)
+            | TargetState::Loading { .. }
+            | TargetState::NotEditable(_) => None,
+        }
+    }
+
     fn columns(&self) -> Option<&EditColumns> {
         match &self.target {
             TargetState::Ready { columns, .. } => Some(columns),

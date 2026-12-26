@@ -31,8 +31,8 @@ use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerRunRequested};
 use crate::result_panel::{
-    EditSaveRequested, EditTargetNeeded, ExportChosen, LinkedRowsRequested, ResultPanel,
-    TotalNeeded,
+    CopyKeyNeeded, EditSaveRequested, EditTargetNeeded, ExportChosen, LinkedRowsRequested,
+    ResultPanel, TotalNeeded,
 };
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
@@ -194,6 +194,8 @@ pub enum WorkspaceEvent {
     RerunExport(TabKey, RerunExportRequested),
     /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
     EditTarget(TabKey),
+    /// 결과 패널이 복사할 행의 키를 물어 달라고 했다(#164).
+    CopyKey(TabKey),
     /// 결과 패널이 고른 셀의 연결된 행을 찾아 달라고 했다(#158).
     LinkedRows(TabKey, LinkedRowsRequested),
     /// 결과 패널이 전체 행 수를 세어 달라고 했다(#160).
@@ -1031,6 +1033,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &EditTargetNeeded, cx| {
                 cx.emit(WorkspaceEvent::EditTarget(key));
+            }),
+            cx.subscribe(&results, move |_, _, _: &CopyKeyNeeded, cx| {
+                cx.emit(WorkspaceEvent::CopyKey(key));
             }),
             cx.subscribe(&results, move |_, _, request: &LinkedRowsRequested, cx| {
                 cx.emit(WorkspaceEvent::LinkedRows(key, request.clone()));

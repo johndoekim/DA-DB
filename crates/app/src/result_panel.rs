@@ -75,6 +75,7 @@ use crate::value_panel::{
 use crate::view_reuse::reuse_unchanged;
 
 use self::cell_block::CellBlock;
+use self::copy_as::{KeyCopy, copy_as_menu};
 use self::messages::Messages;
 use self::plan::{PlanTab, RAW_PLAN_LABEL};
 use self::server::ResultBase;
@@ -82,6 +83,7 @@ use self::stats::SelectionStats;
 use self::total::Total;
 
 mod cell_block;
+mod copy_as;
 mod edit;
 mod linked;
 mod messages;
@@ -90,6 +92,7 @@ mod server;
 mod stats;
 mod total;
 
+pub use copy_as::{CopyKeyNeeded, KEY_NO_CATALOG_TEXT, KEY_NOT_CONNECTED_TEXT};
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 pub use linked::LinkedRowsRequested;
 pub use total::{
@@ -1331,6 +1334,8 @@ pub struct ResultPanel {
     panel_cell: Option<PanelKey>,
     /// 글자를 만드는 중인 열 복사. 버리면 멈춘다(새로 실행할 때).
     copying: Option<Task<()>>,
+    /// 행의 키를 묻는 중인 복사(#164). 답이 오면 `copying`으로 넘어간다.
+    key_copy: KeyCopy,
     /// 거르기 줄(#67). 처음 열 때 만든다.
     filter_bar: Option<FilterBarView>,
     /// 거르기 줄을 열었는지. 보이는 탭에 조건이 있으면 닫혀 있어도 보인다.
@@ -1686,6 +1691,8 @@ impl EventEmitter<RerunExportRequested> for ResultPanel {}
 
 impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 
+impl EventEmitter<CopyKeyNeeded> for ResultPanel {}
+
 impl EventEmitter<LinkedRowsRequested> for ResultPanel {}
 
 impl EventEmitter<TotalNeeded> for ResultPanel {}
@@ -1723,8 +1730,8 @@ fn new_table(
         cx.notify();
     });
     // 셀을 고르면 범위를 맞춘다(Shift면 넓힌다, #82). 행·열을 고르거나 선택을 풀면 범위도 푼다. 셀 선택을 켜면
-    // GPUI Kit은 셀 우클릭에 delegate의 메뉴를 부르지 않고 이벤트만 낸다. 범위 밖이면 그 셀을 고르고 메뉴를 직접
-    // 연다. 범위 안이면 범위를 두고 메뉴만 연다.
+    // GPUI Kit은 셀 우클릭에 delegate의 메뉴를 부르지 않고 이벤트만 낸다. 고른 범위, 행, 열의 밖이면 그 셀을 고르고
+    // 메뉴를 직접 연다. 안이면 고른 것을 두고 메뉴만 연다. 행 머리를 우클릭하면 그 행을 고르고 연다(#164).
     let events = cx.subscribe_in(
         &table,
         window,
@@ -1747,14 +1754,25 @@ fn new_table(
                 });
             }
             TableEvent::RightClickedCell(row, col) => {
-                let inside = table
-                    .read(cx)
-                    .delegate()
-                    .range
-                    .range()
-                    .is_some_and(|range| range.contains((row, col)));
+                let inside = match table.read(cx).selection() {
+                    TableSelection::Cell(..) => table
+                        .read(cx)
+                        .delegate()
+                        .range
+                        .range()
+                        .is_some_and(|range| range.contains((row, col))),
+                    TableSelection::Row(selected) => selected == row,
+                    TableSelection::Column(selected) => selected == col,
+                    TableSelection::None => false,
+                };
                 if !inside {
                     table.update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                }
+                panel.open_menu(window, cx);
+            }
+            TableEvent::RightClickedRow(Some(row)) => {
+                if table.read(cx).selection() != TableSelection::Row(row) {
+                    table.update(cx, |table, cx| table.set_selected_row(row, cx));
                 }
                 panel.open_menu(window, cx);
             }
@@ -1841,6 +1859,7 @@ impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         total::withdraw_on_release(cx);
+        copy_as::withdraw_on_release(cx);
         let (live, live_subscriptions) = new_table(window, cx);
         // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다. 닫으면 가려진 SQL 탭의 패널도 바로 값을
         // 놓는다(그리지 않는 결과 패널은 그릴 때 맞추지 못한다).
@@ -1885,6 +1904,7 @@ impl ResultPanel {
             value_panel: None,
             panel_cell: None,
             copying: None,
+            key_copy: KeyCopy::default(),
             filter_bar: None,
             filter_state: FilterBarState::Closed,
             filter_columns: None,
@@ -1899,8 +1919,8 @@ impl ResultPanel {
 
     /// 보이는 탭에서 고른 것을 클립보드에 복사하고 알림을 남긴다. 글자는 들고 있지 않는다.
     fn copy(&mut self, headers: bool, cx: &mut Context<Self>) {
-        // 앞서 시작한 열 복사가 늦게 끝나 이번 복사를 덮지 않게 버린다.
-        self.copying = None;
+        // 앞서 시작한 복사가 늦게 끝나 이번 복사를 덮지 않게 버린다.
+        self.drop_copy(cx);
         let table = self.shown_table().read(cx);
         let work = table.delegate().copy_text(table.selection(), headers);
         self.notice = Some(match work {
@@ -1950,6 +1970,7 @@ impl ResultPanel {
         };
         let edit = self.edit_menu(cx);
         let linked = self.can_open_linked(cx);
+        let (panel, forms) = (cx.entity().downgrade(), self.copy_forms(cx));
         let (same, except) = if cell_null == Some(true) {
             (tr!("NULL만", "Only NULL"), tr!("NULL 빼고", "Exclude NULL"))
         } else {
@@ -1958,14 +1979,15 @@ impl ResultPanel {
                 tr!("이 값 빼고", "Exclude this value"),
             )
         };
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let menu = menu
                 .action_context(focus)
                 .menu(tr!("복사", "Copy"), Box::new(CopySelection))
                 .menu(
                     tr!("머리글과 함께 복사", "Copy with headers"),
                     Box::new(CopyWithHeaders),
-                )
+                );
+            let menu = copy_as_menu(menu, panel, forms, window, cx)
                 .when(can_export, |menu| {
                     menu.menu(tr!("내보내기…", "Export…"), Box::new(ExportResult))
                 })
@@ -2679,6 +2701,7 @@ impl ResultPanel {
         self.result_base = source.map(|run| ResultBase { run, dialect });
         self.reset_edit(cx);
         self.drop_total(cx);
+        self.drop_copy(cx);
         self.labels = statements
             .iter()
             .enumerate()
@@ -2784,6 +2807,7 @@ impl ResultPanel {
         self.forget_previous(cx);
         self.reset_edit(cx);
         self.drop_total(cx);
+        self.drop_copy(cx);
         self.labels.clear();
         self.ticker = None;
         self.live.update(cx, |table, cx| {

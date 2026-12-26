@@ -3,18 +3,21 @@
 
 use std::rc::Rc;
 
+use dadb_core::SqlDialect;
+#[cfg(test)]
+use gpui_kit::WeakEntity;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{AppContext as _, Context, SharedString, Subscription, WeakEntity, Window};
+use gpui_kit::{AppContext as _, Context, SharedString, Window};
 
 use super::MainView;
-use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
+use crate::inquiry::{Answer, Inquiry, InquiryError};
 use crate::linked_rows::{LinkedRowsView, OnOpenLinked, linked_rows, open_linked_rows};
 use crate::live::LiveKey;
 use crate::local_zone::pc_time_zone;
 use crate::query_state::{
     LINKED_NO_CATALOG_TEXT, LINKED_NOT_CONNECTED_TEXT, NO_FOREIGN_KEY_TEXT, NOT_LINKED_COLUMN_TEXT,
-    linked_failed_text, query_error_text,
+    linked_failed_text,
 };
 use crate::result_panel::{LinkedRowsRequested, ResultPanel};
 use crate::sql_tab::TabKey;
@@ -31,12 +34,11 @@ pub(super) struct Linked {
 
 /// 외래 키 조회 하나.
 pub(super) struct LinkedLookup {
-    id: LoadId,
+    inquiry: Inquiry,
     tab: TabKey,
     live: LiveKey,
-    model: WeakEntity<CatalogModel>,
+    dialect: SqlDialect,
     request: LinkedRowsRequested,
-    _watch: [Subscription; 3],
 }
 
 impl MainView {
@@ -48,7 +50,9 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drop_linked_lookup(cx);
+        if let Some(lookup) = self.linked.lookup.take() {
+            lookup.inquiry.withdraw(cx);
+        }
         let live = self
             .workspace
             .read(cx)
@@ -64,54 +68,23 @@ impl MainView {
             self.linked_problem(tab, LINKED_NO_CATALOG_TEXT.get(), cx);
             return;
         };
+        let dialect = model.read(cx).dialect();
         let load = LoadTarget::Links {
             columns: request.columns.clone(),
             col: request.col,
-            dialect: model.read(cx).dialect(),
+            dialect,
         };
-        let Some(id) = model.update(cx, |model, cx| model.inspect(load, cx)) else {
-            let text = failure(model.read(cx).status());
-            self.linked_problem(tab, text, cx);
-            return;
-        };
-        let watch = [
-            cx.subscribe_in(&model, window, |view, _, event: &Inspected, window, cx| {
-                view.linked_arrived(event.0, window, cx);
-            }),
-            cx.observe(&model, |view, model, cx| {
-                let status = model.read(cx).status();
-                if !matches!(status, CatalogStatus::Connecting | CatalogStatus::Open) {
-                    let text = failure(status);
-                    view.linked_lost(text, cx);
-                }
-            }),
-            // 연결을 끊거나 지우면 모델이 사라진다. 기다리던 답은 오지 않는다.
-            cx.observe_release(&model, |view, _, cx| {
-                view.linked_lost(LINKED_NO_CATALOG_TEXT.get(), cx);
-            }),
-        ];
-        self.linked.lookup = Some(LinkedLookup {
-            id,
-            tab,
-            live: key,
-            model: model.downgrade(),
-            request,
-            _watch: watch,
-        });
-    }
-
-    /// 기다리던 조회를 거둔다.
-    fn drop_linked_lookup(&mut self, cx: &mut Context<Self>) {
-        if let Some(lookup) = self.linked.lookup.take()
-            && let Some(model) = lookup.model.upgrade()
-        {
-            model.update(cx, |model, _| model.withdraw_inspect(lookup.id));
-        }
-    }
-
-    fn linked_lost(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        if let Some(lookup) = self.linked.lookup.take() {
-            self.linked_problem(lookup.tab, text, cx);
+        match Inquiry::send(&model, load, window, cx, Self::linked_arrived) {
+            Ok(inquiry) => {
+                self.linked.lookup = Some(LinkedLookup {
+                    inquiry,
+                    tab,
+                    live: key,
+                    dialect,
+                    request,
+                });
+            }
+            Err(error) => self.linked_problem(tab, failure(&error), cx),
         }
     }
 
@@ -122,25 +95,25 @@ impl MainView {
     }
 
     /// 외래 키가 왔다. 그새 다른 탭으로 갔거나 다른 창이 떠 있으면 목록 창을 띄우지 않는다. 하던 일을 가로막지 않는다.
-    fn linked_arrived(&mut self, id: LoadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(lookup) = self.linked.lookup.take_if(|lookup| lookup.id == id) else {
-            return;
-        };
-        let Some(model) = lookup.model.upgrade() else {
-            return;
-        };
-        let Some(result) = model.update(cx, |model, _| model.take_inspected(id)) else {
+    fn linked_arrived(
+        &mut self,
+        id: LoadId,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lookup) = self
+            .linked
+            .lookup
+            .take_if(|lookup| lookup.inquiry.id() == id)
+        else {
             return;
         };
         let tab = lookup.tab;
-        let links = match result {
+        let links = match answer {
             Ok(Loaded::Links(links)) => links,
             Ok(_) => return,
-            Err(error) => {
-                let text = linked_failed_text(&query_error_text(&error));
-                self.linked_problem(tab, text, cx);
-                return;
-            }
+            Err(error) => return self.linked_problem(tab, failure(&error), cx),
         };
         let Some(found) = links else {
             self.linked_problem(tab, NOT_LINKED_COLUMN_TEXT.get(), cx);
@@ -164,7 +137,7 @@ impl MainView {
             &found.links,
             &lookup.request.values,
             lookup.request.col,
-            model.read(cx).dialect(),
+            lookup.dialect,
             &pc_time_zone(),
         );
         let (main, live) = (cx.entity().downgrade(), lookup.live);
@@ -183,12 +156,7 @@ impl MainView {
     }
 }
 
-/// 트리 연결을 쓸 수 없는 까닭.
-fn failure(status: CatalogStatus<'_>) -> String {
-    match status {
-        CatalogStatus::Unavailable(message) | CatalogStatus::Lost(message) => {
-            linked_failed_text(message)
-        }
-        CatalogStatus::Connecting | CatalogStatus::Open => LINKED_NO_CATALOG_TEXT.get().to_owned(),
-    }
+/// 외래 키를 읽지 못한 까닭.
+fn failure(error: &InquiryError) -> String {
+    error.text(linked_failed_text, LINKED_NO_CATALOG_TEXT)
 }

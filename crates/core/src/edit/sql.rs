@@ -4,9 +4,11 @@
 //! ([`Escapes::ModeIndependent`])로 쓴다. 문장 끝에 `;`를 붙이지 않는다.
 
 use super::{AutoKey, EditTarget};
+use crate::catalog::ColumnFill;
 use crate::complete::same_name;
 use crate::export::{Escapes, insert_prefix, write_literal};
 use crate::ident::{qualified_name, quote_identifier};
+use crate::make_sql::ListWriter;
 use crate::sql_check::SqlDialect;
 use crate::value::{UtcOffsetSource, Value};
 use crate::{tr, tr_format};
@@ -20,6 +22,9 @@ pub enum EditSqlError {
     /// `UPDATE`에 바꿀 값이 없다.
     #[error("{}", tr!("바꿀 값이 없습니다", "There is no value to change"))]
     NothingToChange,
+    /// 가리킬 행이 없다.
+    #[error("{}", tr!("선택한 행이 없습니다", "No rows are selected"))]
+    NoRows,
     /// 테이블 열에서 오지 않은 결과 열이거나 결과에 없는 열 번호다.
     #[error("{}", tr_format!(
         "결과의 {}번째 열은 테이블 열이 아니어서 편집할 수 없습니다",
@@ -304,12 +309,7 @@ impl EditTarget {
         let names = self.assigned(values)?;
         let table = self.table(dialect);
         if names.is_empty() {
-            return Ok(match dialect {
-                SqlDialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
-                SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::SqlServer => {
-                    format!("INSERT INTO {table} DEFAULT VALUES")
-                }
-            });
+            return Ok(default_row_sql(&table, dialect));
         }
         let mut out = insert_prefix(&table, names.iter().copied(), dialect);
         for (index, (_, value)) in values.iter().enumerate() {
@@ -320,6 +320,75 @@ impl EditTarget {
         }
         out.push(')');
         Ok(out)
+    }
+
+    /// 결과 행들을 테이블에서 읽는 문장(#164): `SELECT * FROM … WHERE <키>`. 키가 한 열이면 `IN`, 여러 열이면 행마다 괄호로
+    /// 묶어 `OR`로 잇는다. `rows`는 받은 행(결과 열 순서)이다.
+    ///
+    /// # Errors
+    ///
+    /// 행이 없으면 [`EditSqlError::NoRows`](조건이 없으면 모든 행을 읽는다), 그 밖은 [`EditTarget::delete_sql`]과 같다.
+    pub fn select_rows_sql<'v>(
+        &self,
+        rows: impl IntoIterator<Item = &'v [Value]>,
+        dialect: SqlDialect,
+        zone: &dyn UtcOffsetSource,
+    ) -> Result<String, EditSqlError> {
+        let mut out = format!("SELECT * FROM {}\nWHERE ", self.table(dialect));
+        let rows = rows
+            .into_iter()
+            .map(|row| self.key_pairs(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        match rows.as_slice() {
+            [] => return Err(EditSqlError::NoRows),
+            [pairs] => write_conditions(&mut out, pairs, dialect, zone, KeyMatch::Bytes),
+            [first, ..] if first.len() == 1 => {
+                let (name, _) = first[0];
+                out.push_str(&quote_identifier(name, dialect));
+                let texts = rows
+                    .iter()
+                    .flatten()
+                    .any(|(_, value)| matches!(value, Value::Text(_)));
+                if dialect == SqlDialect::Sqlite && texts {
+                    out.push_str(BINARY);
+                }
+                out.push_str(" IN ");
+                let mut list = ListWriter::open(&mut out);
+                let mut item = String::new();
+                for (_, value) in rows.iter().flatten() {
+                    item.clear();
+                    write_compared(&mut item, value, dialect, zone);
+                    list.push(&mut out, &item);
+                }
+                out.push(')');
+            }
+            _ => {
+                for (index, pairs) in rows.iter().enumerate() {
+                    out.push_str(if index == 0 { "(" } else { "\n   OR (" });
+                    write_conditions(&mut out, pairs, dialect, zone, KeyMatch::Bytes);
+                    out.push(')');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 결과 `col`열을 `UPDATE … SET`에 넣는지(#164): 테이블 열에서 왔고, 키가 아니고, 서버가 정하지 않는다. 같은 테이블 열이
+    /// 결과에 두 번 나오면 앞의 것만이다.
+    #[must_use]
+    pub fn settable(&self, col: usize) -> bool {
+        let Some(Some(name)) = self.columns.get(col) else {
+            return false;
+        };
+        let is_key = self
+            .key
+            .iter()
+            .any(|&key| self.columns[key].as_ref() == Some(name));
+        let repeated = self.columns[..col]
+            .iter()
+            .flatten()
+            .any(|seen| seen == name);
+        !is_key && !repeated && self.fills.get(col) == Some(&ColumnFill::Client)
     }
 
     /// `스키마.테이블`. 출처에 DB가 있으면 `DB.스키마.테이블`이다. 결과를 받은 뒤 연결의 DB가 바뀌었으면(`USE`) 이름이 같은 다른 DB의
@@ -363,14 +432,20 @@ impl EditTarget {
         dialect: SqlDialect,
         zone: &dyn UtcOffsetSource,
     ) -> Result<(), EditSqlError> {
+        let pairs = self.key_pairs(row)?;
+        write_key(out, &pairs, dialect, zone, KeyMatch::Bytes);
+        Ok(())
+    }
+
+    /// 키 열의 이름과 `row`의 그 값.
+    fn key_pairs<'v>(&self, row: &'v [Value]) -> Result<Vec<(&str, &'v Value)>, EditSqlError> {
         if row.len() != self.columns.len() {
             return Err(EditSqlError::RowWidth {
                 expected: self.columns.len(),
                 actual: row.len(),
             });
         }
-        let pairs = self
-            .key
+        self.key
             .iter()
             .map(|&col| {
                 let name = self.columns[col]
@@ -384,11 +459,22 @@ impl EditTarget {
                 }
                 Ok((name, value))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        write_key(out, &pairs, dialect, zone, KeyMatch::Bytes);
-        Ok(())
+            .collect()
     }
 }
+
+/// 기본값만으로 된 행 하나를 넣는 문장. `table`은 따옴표까지 붙인 이름이다.
+pub(crate) fn default_row_sql(table: &str, dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::SqlServer => {
+            format!("INSERT INTO {table} DEFAULT VALUES")
+        }
+    }
+}
+
+/// `SQLite` 방언에서 글자를 바이트로 견주게 한다.
+const BINARY: &str = " COLLATE BINARY";
 
 /// `SQLite` 방언에서 글자 값을 견주는 방법.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,13 +493,27 @@ pub(crate) fn write_key(
     zone: &dyn UtcOffsetSource,
     matching: KeyMatch,
 ) {
+    out.push_str(" WHERE ");
+    write_conditions(out, pairs, dialect, zone, matching);
+}
+
+/// `<키 열> = <값> AND …`.
+fn write_conditions(
+    out: &mut String,
+    pairs: &[(&str, &Value)],
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+    matching: KeyMatch,
+) {
     for (index, &(name, value)) in pairs.iter().enumerate() {
-        out.push_str(if index == 0 { " WHERE " } else { " AND " });
+        if index > 0 {
+            out.push_str(" AND ");
+        }
         out.push_str(&quote_identifier(name, dialect));
         out.push_str(" = ");
         write_compared(out, value, dialect, zone);
         if let (SqlDialect::Sqlite, Value::Text(_), KeyMatch::Bytes) = (dialect, value, matching) {
-            out.push_str(" COLLATE BINARY");
+            out.push_str(BINARY);
         }
     }
 }

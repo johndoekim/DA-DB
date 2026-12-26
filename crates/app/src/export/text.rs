@@ -212,6 +212,30 @@ impl<W: Write> TextBody<W> {
     }
 }
 
+/// `rows`를 파일로 쓸 때와 같은 글로 만든다(클립보드에 넣을 JSON과 `INSERT`, #164). `rows`는 결과 열 번호로 값을 찾는 함수다.
+///
+/// # Errors
+///
+/// 글자 형식이 아니면(XLSX, CP949로 쓰는 CSV) 실패한다.
+pub fn text_of<'v, R>(
+    spec: &ExportSpec,
+    columns: &[ColumnInfo],
+    cols: &[usize],
+    rows: impl IntoIterator<Item = R>,
+    zone: &dyn UtcOffsetSource,
+) -> io::Result<String>
+where
+    R: FnMut(usize) -> Option<&'v Value>,
+{
+    let mut body = TextBody::new(Vec::new(), spec)?;
+    body.write_header(columns, cols)?;
+    for row in rows {
+        body.write_row(row, cols, zone)?;
+    }
+    let (bytes, _) = body.finish()?;
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
+
 /// `text`를 `encoder`로 `bytes`에 바꾼다(앞 내용은 지운다). 바꿀 수 없는 글자는 `?`로 쓰고 그 수를 돌려준다. CP949는
 /// 상태가 없는 인코딩이라 줄마다 따로 바꿔도 된다.
 pub(super) fn encode_replacing(encoder: &mut Encoder, text: &str, bytes: &mut Vec<u8>) -> usize {

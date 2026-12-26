@@ -261,7 +261,7 @@ fn form_error(cx: &mut TestAppContext, form: &Entity<FolderForm>) -> Option<Stri
 
 /// `row`의 오른쪽 클릭 메뉴에서 `label` 항목에 마우스를 올려 하위 메뉴를 열고, 그 항목 글을 돌려준다. 메뉴는
 /// 열어 둔다.
-fn open_submenu(
+pub(super) fn open_submenu(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     row: impl Into<ElementId>,
@@ -273,6 +273,15 @@ fn open_submenu(
         window.right_click(row, cx);
     })
     .unwrap();
+    hover_submenu(cx, handle, label)
+}
+
+/// 열어 둔 메뉴의 `label` 항목에 마우스를 올려 하위 메뉴를 열고, 그 항목 글을 돌려준다.
+pub(super) fn hover_submenu(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    label: &str,
+) -> Vec<String> {
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -305,6 +314,29 @@ fn click_submenu(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize)
     })
     .unwrap();
     cx.run_until_parked();
+}
+
+/// `row`의 오른쪽 클릭 메뉴에서 하위 메뉴 `label`의 `item` 항목을 누른다.
+pub(super) fn pick_submenu(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    row: impl Into<ElementId>,
+    label: &str,
+    item: &str,
+) {
+    let items = open_submenu(cx, handle, row, label);
+    click_named(cx, handle, &items, item);
+}
+
+/// 열어 둔 하위 메뉴의 항목 `items`에서 `item`을 누른다.
+pub(super) fn click_named(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    items: &[String],
+    item: &str,
+) {
+    let index = items.iter().position(|text| text == item);
+    click_submenu(cx, handle, index.expect("하위 메뉴에 그 항목이 있다"));
 }
 
 /// 패널 머리글의 `⋯` 메뉴에서 `index`번째 항목을 누른다: 새 폴더(0), 가져오기(1).

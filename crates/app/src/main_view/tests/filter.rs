@@ -662,6 +662,7 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
         [
             "복사",
             "머리글과 함께 복사",
+            "다른 형식으로 복사",
             "내보내기…",
             "이 값으로 필터",
             "이 값 빼고"

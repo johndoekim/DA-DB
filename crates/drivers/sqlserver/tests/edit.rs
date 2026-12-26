@@ -3,6 +3,8 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/make_sql.rs"]
+mod make_sql;
 
 use dadb_core::{
     ColumnInfo, CommandOutcome, CommitMode, Connection, ConnectionPurpose, EditTarget,
@@ -184,6 +186,8 @@ async fn checks(tag: &str) {
     every_type_is_found_by_key(&mut both).await;
     every_float_is_found(&mut both).await;
     inserted_rows_are_read_back(&mut both).await;
+    both.setup(MADE).await;
+    make_sql::made_sql_hits_its_rows(both.editor.as_mut(), MS, "app").await;
     saves_are_wrapped(&mut both).await;
     failed_save_under_xact_abort(&mut both).await;
     uncommitted_changes_do_not_block(&mut both).await;
@@ -207,6 +211,15 @@ const SEED: &[&str] = &[
     "CREATE TABLE app.versions (id int PRIMARY KEY, v int,
         f datetime2 GENERATED ALWAYS AS ROW START, t datetime2 GENERATED ALWAYS AS ROW END,
         PERIOD FOR SYSTEM_TIME (f, t)) WITH (SYSTEM_VERSIONING = ON)",
+];
+
+/// 만든 SQL(#164)이 듣는 테이블.
+const MADE: &[&str] = &[
+    "CREATE TABLE app.made (id int IDENTITY PRIMARY KEY, [이름] nvarchar(20),
+        [unit price] decimal(10, 1), twice AS ([unit price] * 2))",
+    "CREATE TABLE app.made_line (order_id int, line int, note nvarchar(20),
+        PRIMARY KEY (order_id, line))",
+    "CREATE TABLE app.made_code (code nvarchar(20) PRIMARY KEY)",
 ];
 
 async fn columns_know_their_table(both: &mut Connections) {

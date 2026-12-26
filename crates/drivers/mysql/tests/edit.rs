@@ -2,6 +2,8 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/make_sql.rs"]
+mod make_sql;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, ConstraintKind, EditTarget, Execution, FixedOffset,
@@ -22,6 +24,15 @@ const SETUP: &[&str] = &[
     "CREATE VIEW v AS SELECT id, name FROM t",
     "INSERT INTO t VALUES (1, 'a', 2)",
     "INSERT INTO u VALUES (10, 1)",
+];
+
+/// 만든 SQL(#164)이 듣는 테이블.
+const MADE: &[&str] = &[
+    "CREATE TABLE made (id INT AUTO_INCREMENT PRIMARY KEY, `이름` VARCHAR(20),
+        `unit price` DECIMAL(10, 1), twice DECIMAL(11, 1) AS (`unit price` * 2) STORED)",
+    "CREATE TABLE made_line (order_id INT, line INT, note VARCHAR(20),
+        PRIMARY KEY (order_id, line))",
+    "CREATE TABLE made_code (code VARCHAR(20) PRIMARY KEY)",
 ];
 
 /// 문장을 실행해 결과 열 정보를 받는다. 결과는 바로 닫는다.
@@ -136,6 +147,10 @@ async fn checks(server: Server) {
     same_value_update_counts_matched_row(server, conn.as_mut()).await;
     save_wrappers_run_in_each_mode(conn.as_mut()).await;
     inserted_rows_are_read_back(server, conn.as_mut()).await;
+    for sql in MADE {
+        command(conn.as_mut(), sql).await;
+    }
+    make_sql::made_sql_hits_its_rows(conn.as_mut(), SqlDialect::MySql, DATABASE).await;
     let mut other = connect(&running.config().await).await;
     current_values_are_compared(server, conn.as_mut(), other.as_mut()).await;
 }

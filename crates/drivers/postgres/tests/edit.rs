@@ -2,6 +2,8 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/make_sql.rs"]
+mod make_sql;
 
 use std::time::Instant;
 
@@ -691,4 +693,26 @@ async fn saving_a_thousand_edits_time() {
             times[2]
         );
     }
+}
+
+/// 틀(#164)은 채운 행만 넣고 바꾸고 지운다. 키로 찾는 문장은 고른 행만 읽는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn made_sql_hits_its_rows() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.made (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \"이름\" text,
+                 \"unit price\" numeric(10, 1),
+                 twice numeric GENERATED ALWAYS AS (\"unit price\" * 2) STORED);
+             CREATE TABLE app.made_line (order_id int, line int, note text,
+                 PRIMARY KEY (order_id, line));
+             CREATE TABLE app.made_code (code text PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    make_sql::made_sql_hits_its_rows(conn.as_mut(), SqlDialect::Postgres, "app").await;
 }

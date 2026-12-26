@@ -518,6 +518,8 @@ impl Layout<'_> {
         let first = index == range.start;
         let waits = matches!(walk.tag, Tag::Target | Tag::Output);
         let (end, shape, tag) = match (word, walk.verb) {
+            // `DEFAULT VALUES`는 한 낱말처럼 붙여 둔다.
+            ("VALUES", Verb::Insert) if waits && self.is(index - 1, "DEFAULT") => return None,
             ("VALUES", verb) if first || (verb == Verb::Insert && waits) => {
                 (next, Shape::Tables, Tag::Values)
             }

@@ -112,6 +112,7 @@ use crate::window_place::saved_place;
 mod crash_note;
 mod header;
 mod linked;
+mod make_sql;
 mod plan;
 mod total;
 mod update_note;
@@ -484,6 +485,8 @@ pub struct MainView {
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
     /// 연결된 행 열기(#158).
     linked: linked::Linked,
+    /// 열을 묻는 중인 틀(#164).
+    templates: Vec<make_sql::Template>,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
     object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
     /// 설정 파일을 읽고 쓸 곳(#84). 설정 폴더나 파일 스레드가 없으면 `None`이고, 설정은 이 실행에만 쓴다.
@@ -600,6 +603,7 @@ impl MainView {
             history_writer,
             history_view: None,
             linked: linked::Linked::default(),
+            templates: Vec::new(),
             object_panel: None,
             settings_store,
             settings_form: None,
@@ -664,6 +668,7 @@ impl MainView {
             WorkspaceEvent::LinkedRows(tab, request) => {
                 self.find_linked(*tab, request.clone(), window, cx);
             }
+            WorkspaceEvent::CopyKey(tab) => self.copy_key(*tab, window, cx),
             WorkspaceEvent::Total(tab) => self.count_total(*tab, cx),
             WorkspaceEvent::SaveEdits(tab) => self.save_edits(*tab, window, cx),
             WorkspaceEvent::ExportChosen(export) => self.keep_export(*export, cx),
@@ -686,6 +691,7 @@ impl MainView {
             PanelEvent::InsertSelect { sql, dialect } => {
                 self.insert_statement(sql, *dialect, window, cx);
             }
+            PanelEvent::InsertTemplate(request) => self.insert_template(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::Import => self.open_import(window, cx),
             PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
@@ -921,13 +927,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let tab = self.workspace.read(cx).active_key();
-        let dialect = self
-            .tab_session(tab, cx)
-            .map_or(tree_dialect, Session::dialect);
-        self.editor(cx).update(cx, |editor, cx| {
-            editor.insert_statement(sql, dialect, window, cx);
-            editor.focus(window, cx);
-        });
+        self.insert_statement_into(tab, sql, tree_dialect, window, cx);
     }
 
     /// `tab` 에디터의 글과 커서·선택 영역으로 실행을 요청한다(에디터나 결과 표의 Ctrl+Enter).
@@ -4942,6 +4942,7 @@ mod tests {
     mod layout;
     mod linked;
     mod log_events;
+    mod make_sql;
     mod messages;
     mod multi;
     mod new_file;
@@ -8950,20 +8951,7 @@ mod tests {
     fn right_click_menu_exports_shown_tab(cx: &mut TestAppContext) {
         let (handle, view, _, _fx) = connected(cx);
         run_sql(cx, handle, &view, "fake rows 10");
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.right_click(cell_id(4, 0), cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.within("popup-menu").click(2usize, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
+        add_row::click_menu(cx, handle, cell_id(4, 0), "내보내기…");
 
         // 메뉴의 `내보내기…`는 내보내기 창을 띄운다.
         assert!(exists(cx, handle, "export-save"));
@@ -10816,7 +10804,13 @@ mod tests {
         expand_public(cx, handle, &view);
         let orders = tree_node(cx, &view, &["public", "orders"]);
 
-        menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
+        folders::pick_submenu(
+            cx,
+            handle,
+            ("tree-node", orders as usize),
+            "SQL 넣기",
+            "SELECT",
+        );
 
         settle(cx, |cx| {
             editor_text(cx, &view) == "SELECT 1;\nSELECT * FROM public.orders LIMIT 200;"
@@ -10927,7 +10921,13 @@ mod tests {
 
         menu_named(cx, handle, ("tree-node", orders as usize), "이름 넣기");
         menu_named(cx, handle, ("tree-node", orders as usize), "이름 복사");
-        menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
+        folders::pick_submenu(
+            cx,
+            handle,
+            ("tree-node", orders as usize),
+            "SQL 넣기",
+            "SELECT",
+        );
         let_settle(cx);
 
         assert!(state.executed.lock().unwrap().is_empty());

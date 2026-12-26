@@ -27,6 +27,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 pub use dadb_core::{CsvEncoding, ExportFormat};
 pub use format::{ExportSpec, WriteNotes, default_file_name, separator_label};
+pub use text::text_of;
 
 use crate::local_zone::pc_time_zone;
 use crate::row_view::RowView;
