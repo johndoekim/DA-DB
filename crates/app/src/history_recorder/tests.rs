@@ -6,12 +6,14 @@ use std::time::Duration;
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult};
 use dadb_core::{
     CommandOutcome, QueryError, ResultChunk, ServerError, SqlDialect, TransactionStatus, Value,
+    find_parameters, split_statements,
 };
 
 use super::{HIDDEN_ERROR, HistoryRecorder, MAX_RECORDED_STATEMENTS, RunInfo};
 use crate::cell_edit::SaveSql;
 use crate::live::LiveKey;
 use crate::run_guard::CloseHow;
+use crate::run_text::RunText;
 use crate::session::{
     EarlierResult, FinishKind, RunId, SaveError, SaveFailure, SaveOutcome, Saved, SessionEvent,
     Undo,
@@ -33,6 +35,22 @@ fn sqls(statements: &[&str]) -> Vec<String> {
     statements.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// `statements`를 차례로 보내는 실행의 글.
+fn run_text(statements: &[&str]) -> RunText {
+    let mut source = String::new();
+    let ranges = statements
+        .iter()
+        .map(|sql| {
+            let start = source.len();
+            source.push_str(sql);
+            let range = start..source.len();
+            source.push_str(";\n");
+            range
+        })
+        .collect();
+    RunText::new(source, ranges)
+}
+
 /// 셀 편집 저장 문장(#71). 모두 영향받은 행이 1이어야 하는 문장이다.
 fn save_sqls(statements: &[&str]) -> Vec<SaveSql> {
     sqls(statements).into_iter().map(SaveSql::one_row).collect()
@@ -41,7 +59,7 @@ fn save_sqls(statements: &[&str]) -> Vec<SaveSql> {
 /// `KEY` 연결에서 `RUN` 실행을 시작한다.
 fn started(statements: &[&str]) -> HistoryRecorder {
     let mut recorder = HistoryRecorder::default();
-    recorder.start(KEY, info(RUN), &sqls(statements));
+    recorder.start(KEY, info(RUN), &run_text(statements));
     recorder
 }
 
@@ -280,7 +298,7 @@ fn new_run_does_not_end_earlier_run() {
 
     let next = RunId(2);
     assert_eq!(
-        recorder.start(KEY, info(next), &sqls(&["SELECT 1"])),
+        recorder.start(KEY, info(next), &run_text(&["SELECT 1"])),
         Vec::<HistoryEntry>::new()
     );
     // 앞 실행이 끝까지 받고 끝났다. 새 실행이 끊지 않았다.
@@ -309,7 +327,7 @@ fn open_runs_per_connection_are_capped() {
     let mut ended = Vec::new();
     for run in 1..=5 {
         let run = RunId(run);
-        ended.extend(recorder.start(KEY, info(run), &sqls(&[&format!("SELECT {}", run.0)])));
+        ended.extend(recorder.start(KEY, info(run), &run_text(&[&format!("SELECT {}", run.0)])));
         recorder.on_event(KEY, &statement_of(run, 0, 1), 0);
     }
 
@@ -320,7 +338,7 @@ fn open_runs_per_connection_are_capped() {
     // 다른 연결은 세지 않는다.
     let other = LiveKey::Probe(0);
     assert_eq!(
-        recorder.start(other, info(RunId(9)), &sqls(&["SELECT 9"])),
+        recorder.start(other, info(RunId(9)), &run_text(&["SELECT 9"])),
         Vec::<HistoryEntry>::new()
     );
     assert_eq!(recorder.abandon_all().len(), 4, "열린 문장이 있는 실행");
@@ -335,10 +353,10 @@ fn abandoned_session_ends_pending_statements() {
         &[statement(0, 1), columns_of(RUN), chunk_of(RUN, 10)],
     );
     let next = RunId(2);
-    recorder.start(KEY, info(next), &sqls(&["UPDATE t SET a = 1"]));
+    recorder.start(KEY, info(next), &run_text(&["UPDATE t SET a = 1"]));
     recorder.on_event(KEY, &statement_of(next, 0, 1), 0);
     let other = LiveKey::Probe(0);
-    recorder.start(other, info(RunId(3)), &sqls(&["SELECT 3"]));
+    recorder.start(other, info(RunId(3)), &run_text(&["SELECT 3"]));
     recorder.on_event(other, &statement_of(RunId(3), 0, 1), 0);
 
     assert_eq!(
@@ -421,7 +439,7 @@ fn masked_statement_keeps_only_error_codes() {
     recorder.start(
         KEY,
         mysql,
-        &sqls(&["GRANT ALL ON *.* TO 'u'@'%' IDENTIFIED BY 's3cr3t'"]),
+        &run_text(&["GRANT ALL ON *.* TO 'u'@'%' IDENTIFIED BY 's3cr3t'"]),
     );
 
     let entries = feed(
@@ -516,6 +534,39 @@ fn finish_buttons_are_recorded() {
     }
 }
 
+/// 비밀번호 이름의 매개변수(#165)에 넣은 값은 문장에도 실패 문구에도 남지 않는다. 다른 문장은 값을 넣은 그대로 남는다.
+#[test]
+fn parameter_secrets_are_not_recorded() {
+    let sql = "UPDATE t SET a = :a; UPDATE users SET hash = f(:password) WHERE id = :a";
+    let ranges = split_statements(sql, SqlDialect::Postgres);
+    let values = ["1".to_owned(), "'s3cr3t'".to_owned()];
+    let bound = find_parameters(sql, &ranges, SqlDialect::Postgres)
+        .bind(sql, &ranges, &values, SqlDialect::Postgres)
+        .unwrap();
+    let text = RunText::new(sql.to_owned(), ranges).with_values(bound);
+    let mut recorder = HistoryRecorder::default();
+    recorder.start(KEY, info(RUN), &text);
+
+    let entries = feed(
+        &mut recorder,
+        &[
+            statement(0, 2),
+            statement(1, 2),
+            failed(server_error("invalid value: s3cr3t")),
+        ],
+    );
+
+    let sqls: Vec<&str> = entries.iter().map(|entry| entry.sql.as_str()).collect();
+    assert_eq!(
+        sqls,
+        [
+            "UPDATE t SET a = 1",
+            "UPDATE users SET hash = f(:password) WHERE id = 1"
+        ]
+    );
+    assert!(!format!("{entries:?}").contains("s3cr3t"), "{entries:?}");
+}
+
 /// 큰 스크립트는 앞 문장들만 글을 남기고, 그 뒤에서 끝나면 요약 한 줄을 남긴다(최종 검토).
 #[test]
 fn big_script_records_first_statements_and_where_it_ended() {
@@ -523,8 +574,8 @@ fn big_script_records_first_statements_and_where_it_ended() {
     let statements: Vec<String> = (0..count)
         .map(|n| format!("INSERT INTO t VALUES ({n})"))
         .collect();
-    let mut recorder = HistoryRecorder::default();
-    recorder.start(KEY, info(RUN), &statements);
+    let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
+    let mut recorder = started(&statements);
 
     let mut events: Vec<SessionEvent> = (0..1200).map(|index| statement(index, count)).collect();
     events.push(failed(server_error("duplicate key")));

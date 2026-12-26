@@ -66,8 +66,9 @@ use crate::host_key_dialog::open_host_key_confirm;
 use crate::import_dialog::{ImportRequest, OnImported, open_import_dialog};
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
-    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
-    SaveCommand, ServerRunRequested, SessionSettings, TransactionCommand, connect_plan, tab_counts,
+    ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExport, RerunExportRequested,
+    RunOrigin, SaveCommand, ServerRun, ServerRunRequested, SessionSettings, TransactionCommand,
+    connect_plan, tab_counts,
 };
 use crate::note::{note, push_note};
 use crate::object_panel::{
@@ -86,6 +87,7 @@ use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
     statements_to_check,
 };
+use crate::run_text::RunText;
 use crate::session::{
     self, ESTIMATE_AS_READ, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle,
     SessionOptions, SetModeError,
@@ -113,6 +115,7 @@ mod crash_note;
 mod header;
 mod linked;
 mod make_sql;
+mod parameters;
 mod plan;
 mod total;
 mod update_note;
@@ -493,6 +496,8 @@ pub struct MainView {
     settings_store: Option<SettingsStore>,
     /// 떠 있는 설정 창. 창을 닫으면 버려진다.
     settings_form: Option<gpui_kit::WeakEntity<SettingsForm>>,
+    /// 매개변수에 넣었던 값(#165). 앱을 끄면 사라진다.
+    parameters: parameters::RememberedValues,
     /// 사용자 폴더. 저장된 경로의 앞 `~`를 풀 때 쓴다(#72).
     home: Option<PathBuf>,
     /// DBeaver 가져오기가 처음 읽을 폴더(#74).
@@ -551,12 +556,7 @@ impl MainView {
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
         // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
         load_settings(settings_store.as_ref(), cx).detach();
-        if let Some((io, dir)) = crash_records {
-            crash_note::show_new_records(&io, dir, window, cx);
-        }
-        if let Some(source) = Source::configured() {
-            update_note::check_later(source, window, cx);
-        }
+        Self::show_start_notes(crash_records, window, cx);
         let (title, watchers) = Self::watch_window(&workspace, &store, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
@@ -607,6 +607,7 @@ impl MainView {
             object_panel: None,
             settings_store,
             settings_form: None,
+            parameters: parameters::RememberedValues::default(),
             home: storage.home,
             dbeaver: storage.dbeaver,
             panel_split,
@@ -1187,10 +1188,23 @@ impl MainView {
         }
     }
 
+    /// 켤 때 볼 것이 있으면 알린다: 지난번에 비정상으로 끝난 기록과 새 버전.
+    fn show_start_notes(
+        crash_records: Option<(Arc<IoWorker>, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((io, dir)) = crash_records {
+            crash_note::show_new_records(&io, dir, window, cx);
+        }
+        if let Some(source) = Source::configured() {
+            update_note::check_later(source, window, cx);
+        }
+    }
+
     /// Ctrl+Enter로 실행을 요청했다. `selection`(에디터 바이트 범위)이 있으면 그 안의 문장들을, 없으면
-    /// 커서가 있는 문장을 고른다. 고른 문장에만 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기,
-    /// 위험한 SQL)을 거쳐 보낸다. 확인은 탭이 쓰는 연결로 한다. 확인 창이 떠 있는 동안에는 창이 포커스를
-    /// 쥐고 있어 이 요청이 오지 않는다.
+    /// 커서가 있는 문장을 고른다. 고른 문장에 매개변수(#165)가 있으면 값을 묻고, 실행 전 확인을 거쳐
+    /// 보낸다([`Self::check_and_run`]). 창이 떠 있는 동안에는 창이 포커스를 쥐고 있어 이 요청이 오지 않는다.
     fn request_run(
         &mut self,
         tab: TabKey,
@@ -1200,29 +1214,61 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(results) = self.results_of(tab, cx) else {
+        let Some((key, dialect)) = self.connected_tab(tab, cx) else {
             return;
         };
-        let key = self.workspace.read(cx).connection_of(tab);
-        let Some((key, session)) =
-            key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?)))
-        else {
-            let name = key.and_then(|key| self.connection_name(key, cx));
-            results.update(cx, |results, cx| results.show_not_connected(name, cx));
-            return;
-        };
-        let (dialect, access) = (session.dialect(), session.access());
         let ranges = statements_to_run(&source, selection, dialect);
         if ranges.is_empty() {
-            results.update(cx, ResultPanel::show_nothing_to_run);
+            if let Some(results) = self.results_of(tab, cx) {
+                results.update(cx, ResultPanel::show_nothing_to_run);
+            }
             return;
         }
+        if !self.free_to_run(tab, key, cx) {
+            return;
+        }
+        let text = RunText::new(source, ranges);
+        match origin {
+            RunOrigin::Editor | RunOrigin::Plan(_) => {
+                self.ask_values((tab, key), dialect, text, origin, window, cx);
+            }
+            // 결과를 낸 글은 값을 이미 끼운 것이다.
+            RunOrigin::Server(ServerRun { ref recorded, .. })
+            | RunOrigin::Export(RerunExport {
+                source: ServerRun { ref recorded, .. },
+                ..
+            }) => {
+                let text = text.recorded_as(recorded.clone());
+                self.check_and_run((tab, key), text, origin, window, cx);
+            }
+        }
+    }
+
+    /// `tab`이 쓰는 연결과 그 방언. 연결되지 않았으면 먼저 연결하라고 결과 자리에 보인다.
+    fn connected_tab(&self, tab: TabKey, cx: &mut Context<Self>) -> Option<(LiveKey, SqlDialect)> {
+        let key = self.workspace.read(cx).connection_of(tab);
+        let connected =
+            key.and_then(|key| Some((key, self.live(key)?.session.as_ref()?.dialect())));
+        if connected.is_none()
+            && let Some(results) = self.results_of(tab, cx)
+        {
+            let name = key.and_then(|key| self.connection_name(key, cx));
+            results.update(cx, |results, cx| results.show_not_connected(name, cx));
+        }
+        connected
+    }
+
+    /// `tab`에서 `key` 연결로 지금 실행할 수 있는지. 할 수 없으면 까닭을 그 탭에 알린다.
+    fn free_to_run(&self, tab: TabKey, key: LiveKey, cx: &mut Context<Self>) -> bool {
+        let Some(results) = self.results_of(tab, cx) else {
+            return false;
+        };
         // 이 탭이 셀 편집을 저장하는 중이면 답이 올 때까지 실행하지 않는다(#71).
         if self.saving_on(key).is_some_and(|saving| saving.tab == tab) {
             results.update(cx, |results, cx| {
                 results.set_notice(EDIT_SAVING_TEXT.get(), cx);
             });
-            return;
+            return false;
         }
         // 연결 하나를 탭들이 나눠 쓴다. 같은 연결의 다른 탭이 연결에서 일하는 중이면 그 실행을 멈추지 않고
         // 이 탭에 알린다. 다른 연결의 탭은 따로 돈다.
@@ -1230,15 +1276,35 @@ impl MainView {
             results.update(cx, |results, cx| {
                 results.set_problem(busy_elsewhere_text(&label), cx);
             });
-            return;
+            return false;
         }
+        true
+    }
+
+    /// `text`의 문장들에 실행 전 확인(읽기 전용을 푸는 문장, 실행 중인 쓰기, 위험한 SQL)을 거쳐 보낸다. 확인은 탭이 쓰는
+    /// 연결로 한다. 부르기 전에 [`Self::free_to_run`]으로 본다.
+    fn check_and_run(
+        &mut self,
+        (tab, key): (TabKey, LiveKey),
+        text: RunText,
+        origin: RunOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self.results_of(tab, cx) else {
+            return;
+        };
+        let Some(session) = self.live(key).and_then(|live| live.session.as_ref()) else {
+            return;
+        };
+        let (dialect, access) = (session.dialect(), session.access());
         let (check, losing_transaction) = {
             // 예상 계획은 문장을 실행하지 않으므로 위험한 문장인지 묻지 않는다. 읽기 전용 연결에서는 읽기 전용을 푸는
             // 문장인지 그대로 본다. 계획을 짜며 함수를 부르는 서버가 있다.
             let statements = if origin.only_estimates() && access == AccessMode::ReadWrite {
                 Vec::new()
             } else {
-                statements_to_check(&source, &ranges)
+                statements_to_check(&text)
             };
             let busy = self.busy_sql(key, cx);
             // 다시 실행은 실행 중인 문장을 취소한다. 되돌리지 못하는 문장이면 트랜잭션도 잃는다(#63 최종 검토,
@@ -1264,11 +1330,11 @@ impl MainView {
         };
         match check {
             RunCheck::Go if losing_transaction.is_none() && edits == 0 => {
-                self.run_as(tab, source, ranges, FetchMode::OnScroll, origin, cx);
+                self.run_as(tab, text, FetchMode::OnScroll, origin, cx);
             }
             RunCheck::Go => {
                 let work = losing(None);
-                let run = (source, ranges, origin);
+                let run = (text, origin);
                 self.confirm_then_run((tab, key), run, work, Vec::new(), window, cx);
             }
             RunCheck::Blocked => results.update(cx, ResultPanel::show_read_only_blocked),
@@ -1277,7 +1343,7 @@ impl MainView {
                 risks,
             } => {
                 let work = losing(running_write);
-                let run = (source, ranges, origin);
+                let run = (text, origin);
                 self.confirm_then_run((tab, key), run, work, risks, window, cx);
             }
         }
@@ -1290,7 +1356,7 @@ impl MainView {
     fn confirm_then_run(
         &mut self,
         (tab, key): (TabKey, LiveKey),
-        (source, ranges, origin): (String, Vec<Range<usize>>, RunOrigin),
+        (text, origin): (RunText, RunOrigin),
         losing: Option<LosingWork>,
         risks: Vec<RiskLine>,
         window: &mut Window,
@@ -1308,8 +1374,8 @@ impl MainView {
                         .live(key)
                         .is_some_and(|live| live.generation == generation);
                 if same {
-                    let (source, ranges) = (source.clone(), ranges.clone());
-                    view.run_as(tab, source, ranges, FetchMode::OnScroll, origin.clone(), cx);
+                    let (text, origin) = (text.clone(), origin.clone());
+                    view.run_as(tab, text, FetchMode::OnScroll, origin, cx);
                 }
             })
             .ok();
@@ -1400,9 +1466,7 @@ impl MainView {
         if last.origin.only_estimates() {
             return Some(ESTIMATE_AS_READ);
         }
-        last.ranges
-            .get(last.current)
-            .and_then(|range| last.source.get(range.clone()))
+        last.text.statement(last.current)
     }
 
     /// `key` 연결에서 취소 버튼이 보이는 실행과 그 세션의 손잡이.
@@ -2073,15 +2137,15 @@ impl MainView {
         mode: FetchMode,
         cx: &mut Context<Self>,
     ) {
-        self.run_as(tab, source, ranges, mode, RunOrigin::Editor, cx);
+        let text = RunText::new(source, ranges);
+        self.run_as(tab, text, mode, RunOrigin::Editor, cx);
     }
 
     /// [`Self::run`]과 같고, 글이 어디서 왔는지(`origin`)를 마지막 실행과 결과 패널에 남긴다.
     fn run_as(
         &mut self,
         tab: TabKey,
-        source: String,
-        ranges: Vec<Range<usize>>,
+        text: RunText,
         mode: FetchMode,
         origin: RunOrigin,
         cx: &mut Context<Self>,
@@ -2089,11 +2153,7 @@ impl MainView {
         let Some(results) = self.results_of(tab, cx) else {
             return;
         };
-        let statements: Vec<String> = ranges
-            .iter()
-            .filter_map(|range| source.get(range.clone()))
-            .map(str::to_owned)
-            .collect();
+        let statements: Vec<String> = text.statements().map(str::to_owned).collect();
         // 보낼 문장이 없으면 시작하지 않는다. 시작하면 끝을 알릴 문장이 없어 "실행 중"에 머문다(22-7).
         if statements.is_empty() {
             return;
@@ -2116,9 +2176,12 @@ impl MainView {
         if !matches!(origin, RunOrigin::Plan(_))
             && let Some(info) = self.history_info(key, run)
         {
-            let ended = self.history.start(key, info, &statements);
+            let ended = self.history.start(key, info, &text);
             self.record_history(ended);
         }
+        let recorded = text
+            .recorded(statements.len().saturating_sub(1))
+            .map(str::to_owned);
         let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
             connection = live.shown_name().into();
@@ -2133,8 +2196,7 @@ impl MainView {
             live.last_run = Some(LastRun {
                 run,
                 tab,
-                source,
-                ranges,
+                text,
                 current: 0,
                 before_statement,
                 origin: origin.clone(),
@@ -2143,6 +2205,7 @@ impl MainView {
         results.update(cx, |results, cx| {
             results.set_run_connection(connection);
             results.run(run, statements, handle, mode, origin, cx);
+            results.record_reruns_as(recorded);
         });
     }
 
@@ -3707,14 +3770,11 @@ impl MainView {
         if last.run != run || !matches!(last.origin, RunOrigin::Editor | RunOrigin::Plan(_)) {
             return;
         }
-        let Some(statement) = last.ranges.get(last.current) else {
-            return;
-        };
         // 서버는 보낸 문장 안의 글자 위치를 준다. 에디터 글 전체의 위치로 바꾼다.
-        let before = last.source[..statement.start].chars().count();
-        let absolute =
-            position.and_then(|position| u32::try_from(before).ok()?.checked_add(position));
-        if let Some((line, column)) = absolute.and_then(|position| line_col(&last.source, position))
+        let position =
+            position.and_then(|position| last.text.source_position(last.current, position));
+        if let Some((line, column)) =
+            position.and_then(|position| line_col(last.text.source(), position))
             && let Some(editor) = self.workspace.read(cx).editor_of(last.tab).cloned()
         {
             editor.update(cx, |editor, cx| {
@@ -4950,6 +5010,7 @@ mod tests {
     mod open_data;
     mod panel_actions;
     mod panel_search;
+    mod parameters;
     mod paste;
     mod pinned;
     mod plan;

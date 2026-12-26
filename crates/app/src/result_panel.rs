@@ -3279,6 +3279,14 @@ impl ResultPanel {
         self.run_connection = name;
     }
 
+    /// 방금 시작한 실행의 결과를 다시 실행할 때 실행 기록에 `recorded`를 남긴다(비밀번호 이름의 매개변수가 든 문장,
+    /// #165).
+    pub fn record_reruns_as(&mut self, recorded: Option<String>) {
+        if let Some(base) = &mut self.result_base {
+            base.run.recorded = recorded;
+        }
+    }
+
     /// 보이는 결과를 고정할 수 있는지: 고정 탭이 아니고 열이 있다.
     fn can_pin(&self, cx: &App) -> bool {
         !matches!(self.shown, ShownTab::Pinned(_))
