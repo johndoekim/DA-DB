@@ -30,7 +30,9 @@ use crate::catalog_model::CatalogModel;
 use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
-use crate::result_panel::{EditSaveRequested, EditTargetNeeded, ExportChosen, ResultPanel};
+use crate::result_panel::{
+    EditSaveRequested, EditTargetNeeded, ExportChosen, LinkedRowsRequested, ResultPanel,
+};
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
     FileFormat, FileStamp, LineEnding, OPEN_LIMIT_BYTES, OpenError, SqlText, file_stamp,
@@ -191,6 +193,8 @@ pub enum WorkspaceEvent {
     RerunExport(TabKey, RerunExportRequested),
     /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
     EditTarget(TabKey),
+    /// 결과 패널이 고른 셀의 연결된 행을 찾아 달라고 했다(#158).
+    LinkedRows(TabKey, LinkedRowsRequested),
     /// 결과 패널이 변경을 저장해 달라고 했다(#71).
     SaveEdits(TabKey),
     /// 내보내기 창에서 고른 것을 앱 설정에 남긴다(#123).
@@ -642,6 +646,15 @@ impl SqlWorkspace {
             .map(|tab| tab.key)
     }
 
+    /// `key` 탭을 `from` 탭에서 열었다(#158). 고른 채로 닫으면 `from`으로 돌아간다. 자기 자신에서 연 것은 적지 않는다.
+    pub fn set_opened_from(&mut self, key: TabKey, from: TabKey) {
+        if key != from
+            && let Some(tab) = self.tab_mut(key)
+        {
+            tab.opened_from = Some(from);
+        }
+    }
+
     /// 글과 커서를 넣은 새 탭을 끝에 만들고 고른다. `number`와 `file`이 탭 이름을 정한다.
     fn push_text_tab(
         &mut self,
@@ -717,7 +730,7 @@ impl SqlWorkspace {
     }
 
     /// `key` 탭을 닫는다. 물어야 하는지와 실행 중인 일은 부르는 쪽이 먼저 본다. 마지막 탭이면 빈 탭 하나를
-    /// 남긴다. 고른 탭을 닫으면 오른쪽(없으면 왼쪽) 탭을 고른다.
+    /// 남긴다. 고른 탭을 닫으면 그 탭을 연 탭(#158)을, 없으면 오른쪽(없으면 왼쪽) 탭을 고른다.
     pub fn close_tab(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         // 되살리는 동안에는 탭 목록이 아직 되살린 목록이 아니다. 여기서 닫으면 되살린 목록의 내용 파일을 지울
         // 수 있다.
@@ -740,7 +753,11 @@ impl SqlWorkspace {
             self.tabs.push(tab);
             self.show(0, window, cx);
         } else if active == key {
-            self.show(index.min(self.tabs.len() - 1), window, cx);
+            let next = closed
+                .opened_from
+                .and_then(|from| self.index_of(from))
+                .unwrap_or(index.min(self.tabs.len() - 1));
+            self.show(next, window, cx);
         } else {
             self.active = self.index_of(active).unwrap_or(0);
         }
@@ -1011,6 +1028,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, _: &EditTargetNeeded, cx| {
                 cx.emit(WorkspaceEvent::EditTarget(key));
+            }),
+            cx.subscribe(&results, move |_, _, request: &LinkedRowsRequested, cx| {
+                cx.emit(WorkspaceEvent::LinkedRows(key, request.clone()));
             }),
             cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
                 cx.emit(WorkspaceEvent::SaveEdits(key));
@@ -1779,6 +1799,7 @@ fn new_tab(key: TabKey, id: TabId, number: Option<u32>, body: TabBody, file: Tab
         connection: None,
         external: ExternalChange::None,
         last_write: Arc::default(),
+        opened_from: None,
     }
 }
 

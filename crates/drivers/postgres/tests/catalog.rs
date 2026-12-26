@@ -1,14 +1,16 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/links.rs"]
+mod links;
 
 use std::time::{Duration, Instant};
 
 use common::{backend_pid, connect, observer, start_postgres, wait_until};
 use dadb_core::{
     AccessMode, ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationKind,
-    RoutineKind, SqlDialect, TriggerEvent, TriggerTiming, TypeSlot, builtin_functions,
-    builtin_types, completion_keywords, quote_identifier,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, ReferencingKey,
+    RelationKind, RoutineKind, SqlDialect, TriggerEvent, TriggerTiming, TypeSlot,
+    builtin_functions, builtin_types, completion_keywords, quote_identifier,
 };
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
@@ -113,6 +115,81 @@ async fn columns_follow_definition_order() {
                 ColumnKey::Plain
             ),
         ]
+    );
+}
+
+fn referencing(schema: &str, relation: &str, columns: &[&str], targets: &[&str]) -> ReferencingKey {
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+    ReferencingKey {
+        schema: schema.into(),
+        relation: relation.into(),
+        columns: names(columns),
+        targets: names(targets),
+    }
+}
+
+/// 참조하는 외래 키(#158): 다른 스키마, 차례가 다른 여러 열, 자기 참조. 파티션의 외래 키는 부모 하나로 보인다.
+#[tokio::test(flavor = "multi_thread")]
+async fn referencing_keys_are_found() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE parent (b int, a int, boss int REFERENCES parent (a), PRIMARY KEY (a, b), UNIQUE (a));
+             CREATE TABLE app.child (y int, x int, FOREIGN KEY (x, y) REFERENCES parent (a, b));
+             CREATE TABLE app.events (at int, p int REFERENCES parent (a)) PARTITION BY RANGE (at);
+             CREATE TABLE app.events_1 PARTITION OF app.events FOR VALUES FROM (0) TO (10);
+             CREATE TABLE app.events_2 PARTITION OF app.events FOR VALUES FROM (10) TO (20);
+             CREATE TABLE lone (id int PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        conn.referencing_keys("public", "parent").await.unwrap(),
+        [
+            referencing("app", "child", &["x", "y"], &["a", "b"]),
+            referencing("app", "events", &["p"], &["a"]),
+            referencing("public", "parent", &["boss"], &["a"]),
+        ]
+    );
+    assert_eq!(conn.referencing_keys("public", "lone").await.unwrap(), []);
+    assert_eq!(conn.referencing_keys("public", "nope").await.unwrap(), []);
+}
+
+/// 외래 키로 이어진 행을 여는 문장(#158)이 행을 찾는다. 따옴표와 백슬래시, 소수, 시간대가 있는 시각, UUID, `char(n)`,
+/// 실수, 바이트가 든 키다.
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_rows_open() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let key = "code text, num numeric(10, 2), at timestamptz, id uuid, kind char(4), rate real, raw bytea";
+    let columns = "code, num, at, id, kind, rate, raw";
+    let row = r"'O''Neil \ 한글', 1.50, '2026-12-26 10:00:00.123456+09',
+        '0f8fad5b-d9cb-469f-a165-70867728950e', 'a', 0.1, '\x00ff'";
+    observer(&config)
+        .await
+        .batch_execute(&format!(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.\"주문\" (no int, {key}, PRIMARY KEY ({columns}));
+             CREATE TABLE item (no int, {key}, FOREIGN KEY ({columns}) REFERENCES app.\"주문\");
+             INSERT INTO app.\"주문\" VALUES (1, {row}), (2, 'x', 1, now(), gen_random_uuid(), 'b', 1, '');
+             INSERT INTO item VALUES (11, {row}), (12, {row}), (13, NULL, NULL, NULL, NULL, NULL, NULL, NULL);"
+        ))
+        .await
+        .unwrap();
+
+    let conn = conn.as_mut();
+    let pg = SqlDialect::Postgres;
+    assert_eq!(
+        links::linked_rows(conn, pg, "SELECT * FROM item ORDER BY no", 1).await,
+        ["→ 주문: 1"]
+    );
+    assert_eq!(
+        links::linked_rows(conn, pg, "SELECT * FROM app.\"주문\" ORDER BY no", 0).await,
+        ["← item: 11, 12"]
     );
 }
 

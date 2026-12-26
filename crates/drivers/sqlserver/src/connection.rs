@@ -12,9 +12,9 @@ use std::sync::Arc;
 use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
     CommitMode, Connection, Ddl, DdlTarget, DescribedStatement, Execution, GroupParent, MessageLog,
-    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
-    TransactionWatch, Transport, Value, is_commit, tr,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
+    TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -573,6 +573,14 @@ impl Connection for SqlServerConnection {
         group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError> {
         catalog::objects(self, scope, group).await
+    }
+
+    async fn referencing_keys(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
+        catalog::referencing_keys(self, schema, relation).await
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

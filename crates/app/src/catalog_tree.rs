@@ -614,7 +614,11 @@ impl CatalogTree {
             Loaded::Objects(objects) => objects.into_iter().map(object_node).collect(),
             // 노드 자리의 조회는 `search_path`, 객체 패널, 셀 편집의 결과를 돌려주지 않는다. 그런 응답이 오면 자식을
             // 건드리지 않는다.
-            Loaded::SearchPath(_) | Loaded::Ddl(_) | Loaded::Details(_) | Loaded::EditTarget(_) => {
+            Loaded::SearchPath(_)
+            | Loaded::Ddl(_)
+            | Loaded::Details(_)
+            | Loaded::EditTarget(_)
+            | Loaded::Links(_) => {
                 return;
             }
         };

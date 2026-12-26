@@ -13,6 +13,7 @@ use crate::catalog::{
 };
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
+use crate::links::ReferencingKey;
 use crate::message::MessageLog;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
@@ -250,6 +251,18 @@ pub trait Connection: Send {
         scope: ObjectScope<'_>,
         group: ObjectGroup,
     ) -> Result<Vec<ObjectInfo>, QueryError>;
+
+    /// `schema`의 `relation`을 참조하는 외래 키(#158). 스키마, 관계 이름순이다. 자기 자신을 가리키는 외래 키도 든다. 없는
+    /// 관계는 빈 목록이다. 관계가 가진 외래 키는 [`Connection::objects`]의 제약에 있다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn referencing_keys(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError>;
 
     /// `group` 객체의 이름이 스키마 안에서 하나인지 관계 안에서 하나인지. 화면이 이름을 넣을 때 스키마를
     /// 붙일지 정한다([`scoped_name`](crate::scoped_name)). 연결을 맺은 뒤 바뀌지 않는다.

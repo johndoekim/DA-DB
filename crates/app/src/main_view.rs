@@ -110,6 +110,7 @@ use crate::window_place::saved_place;
 
 mod crash_note;
 mod header;
+mod linked;
 mod update_note;
 
 use header::{HeaderContent, WorkHeader};
@@ -200,6 +201,8 @@ const EXPAND_LABEL: Text = Text::new("연결 패널 펴기", "Expand connection 
 /// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
+    crate::confirm_dialog::bind_keys(cx);
+    crate::linked_rows::bind_keys(cx);
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
     let [commit, rollback] = TRANSACTION_KEYS;
     cx.bind_keys([
@@ -468,6 +471,8 @@ pub struct MainView {
     history_writer: Option<HistoryWriter>,
     /// 열린 기록 창. 창을 닫으면 대화상자가 본문을 버리므로 약한 참조만 든다(기록을 대기 메모리에 들지 않는다).
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
+    /// 연결된 행 열기(#158).
+    linked: linked::Linked,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
     object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
     /// 설정 파일을 읽고 쓸 곳(#84). 설정 폴더나 파일 스레드가 없으면 `None`이고, 설정은 이 실행에만 쓴다.
@@ -525,7 +530,6 @@ impl MainView {
         let layout = storage.layout.layout;
         let (panel_split, layout_watchers) = Self::restore_layout(&layout, &panel, cx);
         bind_keys(cx);
-        crate::confirm_dialog::bind_keys(cx);
         // 이전 SQL을 되살릴 때까지 에디터를 잠그고, 끝나면 풀어 포커스를 준다. 콜드 스타트의 끝점("입력할 수
         // 있을 때")은 이 뒤다.
         // 사용자 SQL 파일은 막힐 수 있어 다른 스레드에서 읽고 쓴다.
@@ -584,6 +588,7 @@ impl MainView {
             history: HistoryRecorder::default(),
             history_writer,
             history_view: None,
+            linked: linked::Linked::default(),
             object_panel: None,
             settings_store,
             settings_form: None,
@@ -645,6 +650,9 @@ impl MainView {
                 self.run_rerun_export(*tab, request.clone(), window, cx);
             }
             WorkspaceEvent::EditTarget(tab) => self.edit_target(*tab, window, cx),
+            WorkspaceEvent::LinkedRows(tab, request) => {
+                self.find_linked(*tab, request.clone(), window, cx);
+            }
             WorkspaceEvent::SaveEdits(tab) => self.save_edits(*tab, window, cx),
             WorkspaceEvent::ExportChosen(export) => self.keep_export(*export, cx),
         }
@@ -660,7 +668,7 @@ impl MainView {
             PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
             PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
             PanelEvent::OpenData { live, name, sql } => {
-                self.open_data(*live, name, sql, window, cx);
+                self.open_data(*live, name, sql, None, window, cx);
             }
             PanelEvent::InsertName(text) => self.insert_into_editor(text, window, cx),
             PanelEvent::InsertSelect { sql, dialect } => {
@@ -1062,11 +1070,14 @@ impl MainView {
     /// 같은 연결에서 같은 문장으로 연 뒤 고치지 않은 탭이 있으면 새로 열지 않고 그 탭을 고른다. 그 탭에 결과가
     /// 있으면 다시 실행하지 않는다(보던 자리와 저장하지 않은 셀 편집이 그대로 남는다). 없으면(앱을 다시 열었거나 앞
     /// 실행이 실패함) 실행한다.
+    ///
+    /// `from`은 이 탭을 연 탭이다(연결된 행 열기, #158). 연 탭을 닫으면 그 탭으로 돌아간다.
     fn open_data(
         &mut self,
         live: LiveKey,
         name: &str,
         sql: &str,
+        from: Option<TabKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1082,6 +1093,10 @@ impl MainView {
             }
             None => workspace.new_table_tab(name, sql, connection, window, cx),
         });
+        if let Some(from) = from {
+            self.workspace
+                .update(cx, |workspace, _| workspace.set_opened_from(tab, from));
+        }
         self.editor(cx)
             .update(cx, |editor, cx| editor.focus(window, cx));
         let shown = opened.is_some()
@@ -4803,6 +4818,7 @@ mod tests {
     mod import;
     mod jump;
     mod layout;
+    mod linked;
     mod log_events;
     mod messages;
     mod multi;

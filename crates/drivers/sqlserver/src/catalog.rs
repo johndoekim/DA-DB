@@ -13,8 +13,8 @@ use dadb_core::{
     ChunkLimit, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _,
     ConstraintKind, DescribedStatement, Execution, ForeignTarget, GroupParent, IndexKey, NameScope,
     Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError,
-    RelationInfo, RelationKind, RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent,
-    TriggerTiming, Value, quote_identifier, sort_objects, source_relation, tr,
+    ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo, ServerError, SqlDialect,
+    TriggerEvent, TriggerTiming, Value, quote_identifier, sort_objects, source_relation, tr,
 };
 
 use crate::connection::SqlServerConnection;
@@ -393,6 +393,23 @@ fn constraints_sql(schema: &str, relation: &str) -> String {
     )
 }
 
+/// 관계를 참조하는 외래 키의 열(#158). 외래 키의 번호로 묶는다.
+fn referencing_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SELECT f.object_id, ps.name, p.name, c.name, rc.name \
+         FROM sys.foreign_keys f JOIN sys.objects o ON o.object_id = f.referenced_object_id \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         JOIN sys.objects p ON p.object_id = f.parent_object_id \
+         JOIN sys.schemas ps ON ps.schema_id = p.schema_id \
+         JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = f.object_id \
+         JOIN sys.columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id \
+         JOIN sys.columns rc ON rc.object_id = fc.referenced_object_id \
+          AND rc.column_id = fc.referenced_column_id \
+         WHERE {} ORDER BY ps.name, p.name, f.name, f.object_id, fc.constraint_column_id",
+        object_filter(schema, relation)
+    )
+}
+
 fn triggers_sql(schema: &str, relation: &str) -> String {
     format!(
         "SELECT tr.name, tr.is_instead_of_trigger, te.type_desc \
@@ -572,6 +589,25 @@ fn triggers_from(rows: &[TextRow]) -> Vec<ObjectInfo> {
             }
         })
         .collect()
+}
+
+pub(crate) async fn referencing_keys(
+    conn: &mut SqlServerConnection,
+    schema: &str,
+    relation: &str,
+) -> Result<Vec<ReferencingKey>, QueryError> {
+    let rows = text_rows(conn, &referencing_sql(schema, relation)).await?;
+    Ok(by_name(&rows)
+        .filter_map(|(_, members)| {
+            let first = &members[0];
+            Some(ReferencingKey {
+                schema: cell(first, 1)?.into(),
+                relation: cell(first, 2)?.into(),
+                columns: names(members, 3),
+                targets: names(members, 4),
+            })
+        })
+        .collect())
 }
 
 /// 결과 열마다 출처를 묻는 조회: 에러 번호와 글, DB, 스키마, 테이블, 열.

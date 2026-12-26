@@ -477,7 +477,7 @@ impl ResultTableDelegate {
     }
 
     /// 새 행 `ix`의 결과 `col`열 칸. 고칠 수 없는 열이면 `None`.
-    fn new_cell(&self, ix: usize, col: usize) -> Option<NewCell<'_>> {
+    pub(super) fn new_cell(&self, ix: usize, col: usize) -> Option<NewCell<'_>> {
         self.edit.buffer.new_cell(ix, col, self.edit.columns()?)
     }
 

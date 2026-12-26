@@ -125,6 +125,8 @@ pub struct SqlTab {
     /// 파일 스레드가 이 탭의 글을 마지막으로 쓴 뒤의 값(#118). 저장을 잇달아 하면 뒤 저장이 파일을 볼 때 앞 저장의
     /// 결과가 아직 `file.stamp`에 없다. 그것을 다른 프로그램의 변경으로 보지 않게 한다.
     pub last_write: Arc<Mutex<Option<FileStamp>>>,
+    /// 연결된 행 열기(#158)로 이 탭을 연 탭. 이 탭을 고른 채로 닫으면 그 탭으로 돌아간다. 작업 공간 파일에 쓰지 않는다.
+    pub opened_from: Option<TabKey>,
 }
 
 impl SqlTab {

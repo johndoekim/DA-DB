@@ -35,6 +35,7 @@ mod import_dialog;
 mod io_worker;
 mod kit;
 mod language;
+mod linked_rows;
 mod live;
 mod local_zone;
 mod main_view;
