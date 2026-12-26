@@ -4,13 +4,13 @@
 //! 식 인덱스의 식도 저장된 `CREATE INDEX` 글에서 읽는다(core `create_trigger_shape`, `create_index_terms`).
 
 use dadb_core::{
-    ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
-    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ReferencingKey, RelationInfo,
-    RelationKind, SchemaInfo, SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape,
-    sort_objects,
+    ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, FoundKind, FoundName,
+    GroupParent, IndexKey, NameQuery, NameScope, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, ReferencingKey, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TriggerTiming,
+    create_index_terms, create_trigger_shape, rank_names, sort_objects,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension as _, Row};
+use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row};
 
 /// 붙인 DB. 임시 테이블이 사는 `temp`는 뺀다.
 const SCHEMAS_SQL: &str = "SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq";
@@ -46,20 +46,79 @@ pub(crate) fn schemas(conn: &Connection) -> rusqlite::Result<Vec<SchemaInfo>> {
         .collect()
 }
 
+/// `pragma_table_list`의 `type`.
+fn relation_kind(listed: &str) -> RelationKind {
+    if listed == "view" {
+        RelationKind::View
+    } else {
+        RelationKind::Table
+    }
+}
+
 pub(crate) fn relations(conn: &Connection, schema: &str) -> rusqlite::Result<Vec<RelationInfo>> {
     conn.prepare(RELATIONS_SQL)?
         .query_map([schema], |row| {
-            let kind: Box<str> = row.get(1)?;
             Ok(RelationInfo {
                 name: name(row, 0)?,
-                kind: if &*kind == "view" {
-                    RelationKind::View
-                } else {
-                    RelationKind::Table
-                },
+                kind: relation_kind(row.get_ref(1)?.as_str()?),
             })
         })?
         .collect()
+}
+
+/// 이름 찾기(#168). `SQLite`에는 함수를 담는 카탈로그가 없어 관계와 열만 있다.
+///
+/// 관계 목록을 읽는 문장을 연 채로 관계마다 열을 읽는다. 취소는 도는 문장이 있는 동안에만 남아, 문장 사이에 온 취소를
+/// 놓치지 않는다.
+pub(crate) fn find_names(
+    conn: &Connection,
+    query: NameQuery<'_>,
+) -> rusqlite::Result<Vec<FoundName>> {
+    let text = query.text.to_lowercase();
+    let matches = |name: &str| name.to_lowercase().contains(&text);
+    let mut relations = conn.prepare(RELATIONS_SQL)?;
+    let mut columns = conn.prepare(COLUMNS_SQL)?;
+    let mut found = Vec::new();
+    for SchemaInfo { name: schema } in schemas(conn)? {
+        let mut rows = relations.query([&schema])?;
+        while let Some(row) = rows.next()? {
+            let relation = name(row, 0)?;
+            let kind = relation_kind(row.get_ref(1)?.as_str()?);
+            let read = columns
+                .query_map([&schema, &relation], |row| {
+                    Ok((name(row, 0)?, name(row, 1)?))
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>);
+            let read = match read {
+                Ok(read) => read,
+                // 없어진 테이블을 가리키는 뷰는 열을 읽지 못한다. 그 뷰의 이름은 찾는다.
+                Err(err) if err.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+                    return Err(err);
+                }
+                Err(_) => Vec::new(),
+            };
+            found.extend(read.into_iter().filter(|(column, _)| matches(column)).map(
+                |(column, type_name)| FoundName {
+                    schema: schema.clone(),
+                    name: column,
+                    kind: FoundKind::Column {
+                        relation: relation.clone(),
+                        relation_kind: kind,
+                        type_name,
+                    },
+                },
+            ));
+            if matches(&relation) {
+                found.push(FoundName {
+                    schema: schema.clone(),
+                    name: relation,
+                    kind: FoundKind::Relation(kind),
+                });
+            }
+        }
+    }
+    rank_names(&mut found, query);
+    Ok(found)
 }
 
 pub(crate) fn columns(

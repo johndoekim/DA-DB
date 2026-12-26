@@ -8,10 +8,11 @@
 //! 처음 열 때 만들고, 닫으면 버린다(에디터가 든 글자 모양 메모리를 놓는다).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use dadb_core::{
-    ColumnDetail, ColumnSource, Ddl, DdlGap, IdentityKind, ObjectGroup, ObjectInfo,
-    RelationDetails, Text, VIEW_LIMITS, cut_long_line, tr, tr_format,
+    ColumnDetail, ColumnSource, Ddl, DdlGap, GroupParent, IdentityKind, ObjectGroup, ObjectInfo,
+    RelationDetails, RelationKind, Text, VIEW_LIMITS, cut_long_line, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -28,8 +29,11 @@ use gpui_kit::{
 
 use crate::catalog_model::{CatalogModel, CatalogStatus, Inspected};
 use crate::catalog_session::{DetailsLoaded, InspectTarget, LoadId, LoadTarget, Loaded};
+use crate::catalog_tree::GroupTable;
 use crate::live::LiveKey;
-use crate::panel_rows::{column_detail_text, group_text, object_detail_text};
+use crate::panel_rows::{
+    column_detail_text, group_item_text, group_text, object_detail_text, relation_kind_text,
+};
 use crate::query_state::{query_error_text, with_commas};
 use crate::tab_item::tab_item;
 
@@ -81,6 +85,61 @@ pub struct InspectRequest {
     /// 객체가 있는 자리(`public.orders`). 관계는 `None`이다.
     pub subtitle: Option<String>,
     pub tab: ObjectTab,
+}
+
+impl InspectRequest {
+    /// 관계의 `열` 탭. `groups`는 그 연결의 묶음 표다.
+    pub fn of_relation(
+        live: LiveKey,
+        (schema, name): (&str, &str),
+        kind: RelationKind,
+        groups: GroupTable,
+    ) -> Self {
+        Self {
+            live,
+            target: InspectTarget::Relation {
+                schema: schema.into(),
+                name: name.into(),
+                kind,
+            },
+            groups: groups.groups(GroupParent::Relation(kind)),
+            title: relation_title(kind, schema, name),
+            subtitle: None,
+            tab: ObjectTab::Columns,
+        }
+    }
+
+    /// 스키마 안의 함수나 프로시저의 `DDL` 탭. `arguments`는 겹쳐 정의할 수 있는 DB에만 있다.
+    pub fn of_routine(
+        live: LiveKey,
+        (schema, name): (&str, &str),
+        group: ObjectGroup,
+        arguments: Option<&str>,
+    ) -> Self {
+        let shown = match arguments {
+            Some(arguments) => format!("{name}({arguments})"),
+            None => name.to_owned(),
+        };
+        Self {
+            live,
+            target: InspectTarget::Object {
+                schema: schema.into(),
+                relation: None,
+                group,
+                name: name.into(),
+                arguments: arguments.map(Arc::from),
+            },
+            groups: &[],
+            title: format!("{} {shown}", group_item_text(group)),
+            subtitle: Some(schema.to_owned()),
+            tab: ObjectTab::Ddl,
+        }
+    }
+}
+
+/// 관계를 연 패널의 머리 줄(`테이블 public.orders`).
+pub fn relation_title(kind: RelationKind, schema: &str, name: &str) -> String {
+    format!("{} {schema}.{name}", relation_kind_text(kind))
 }
 
 /// 패널이 `MainView`에 바라는 일.

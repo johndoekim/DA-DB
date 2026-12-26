@@ -14,6 +14,7 @@ use crate::catalog::{
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
+use crate::find_name::{FoundName, NameQuery};
 use crate::links::ReferencingKey;
 use crate::message::MessageLog;
 use crate::plan::PlanMode;
@@ -302,6 +303,17 @@ pub trait Connection: Send {
         schema: &str,
         relation: &str,
     ) -> Result<Vec<ReferencingKey>, QueryError>;
+
+    /// `query.text`가 든 이름을 서버의 카탈로그에서 찾는다(#168). 테이블과 뷰, 그 열, 함수와 프로시저다. 범위는 트리와
+    /// 같다: [`Connection::schemas`]의 스키마와 [`Connection::relations`]의 관계만 본다. 돌려주기 전에
+    /// [`rank_names`](crate::rank_names)를 부른다.
+    ///
+    /// 열이 수십만 개일 수 있어 서버가 거르고 `query.limit`개까지만 보내게 한다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError>;
 
     /// `group` 객체의 이름이 스키마 안에서 하나인지 관계 안에서 하나인지. 화면이 이름을 넣을 때 스키마를
     /// 붙일지 정한다([`scoped_name`](crate::scoped_name)). 연결을 맺은 뒤 바뀌지 않는다.

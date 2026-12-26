@@ -111,7 +111,15 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
 
     assert_eq!(
         menu_texts(cx, handle, ("conn-item", 0usize)),
-        ["다시 연결", "편집", "복제", "삭제", "끊기", "새로고침"]
+        [
+            "다시 연결",
+            "편집",
+            "복제",
+            "삭제",
+            "끊기",
+            "서버에서 찾기…",
+            "새로고침"
+        ]
     );
     assert_eq!(
         menu_texts(cx, handle, ("conn-item", 1usize)),
@@ -119,7 +127,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
     );
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", public as usize)),
-        ["이름 복사", "새로고침"]
+        ["이름 복사", "데이터 찾기…", "새로고침"]
     );
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", orders as usize)),
@@ -130,6 +138,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "SQL 넣기",
             "정보 보기",
             "DDL 보기",
+            "데이터 찾기…",
             "새로고침"
         ]
     );

@@ -69,6 +69,7 @@ pub trait Connection: Send {
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];                // 트리 폴더(#68)
     async fn objects(&mut self, scope: ObjectScope<'_>, group: ObjectGroup) -> Result<Vec<ObjectInfo>, QueryError>;
     async fn referencing_keys(&mut self, schema: &str, relation: &str) -> Result<Vec<ReferencingKey>, QueryError>;  // 이 관계를 참조하는 외래 키(#158)
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError>;  // 이름에 이 글이 든 테이블, 열, 함수(#168)
     fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
@@ -903,6 +904,27 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - 에디터에서 `SET search_path`를 바꿔도 트리 연결의 `search_path`로 찾는다. 자동완성도 같다. 연 패널에 스키마가 보인다.
 - 문장 하나가 몇 MB면 이름을 읽는 데 수십 ms가 든다(2.4 MB `INSERT`에서 44 ms). 문장이 작으면 10 MB 스크립트에서도 처음 한 번만 0.2초, 그 뒤는 2 ms 안팎이다.
 
+## 서버에서 찾기
+
+#168에서 정했다. 정한 이유와 검토한 안은 [Task #168 수행계획서](../plans/task_168.md) 3절에 있다. `Ctrl+P`나 연결 메뉴로 여는 창 하나에 `이름`과 `데이터` 탭이 있다. 둘 다 트리 연결로 묻고(`Inquiry`), Enter를 눌러야 묻고, 창을 닫으면 취소한다. 마지막 창의 본문(`MainView::server_search`)을 남겨 같은 연결에서 다시 열면 앞의 결과가 보인다.
+
+**이름**(`core/src/find_name.rs`, `app/src/server_search/names.rs`)
+
+- `Connection::find_names(NameQuery)`가 이름에 그 글이 든 테이블, 뷰, 열, 함수, 프로시저를 준다. 기본 구현이 없어 드라이버가 빠뜨리지 못한다. 범위는 트리와 같고(시스템 스키마와 파티션은 뺀다), 대소문자를 가리지 않고, `%`와 `_`는 글자 그대로다.
+- 순서는 `rank_names`가 정한다: 정확히 같은 이름, 앞이 같은 이름, 가운데 든 이름. 드라이버는 같은 순서로 상한까지만 가져온다. 화면은 500개까지 보이고 하나 더 물어 더 있는지 안다.
+- MySQL은 이름 칸마다 정렬 규칙이 달라 `utf8mb4_general_ci`로 바꿔 견준다. SQLite는 앱 안에서 스키마를 읽으며 견준다.
+
+**데이터**(`core/src/find_value.rs`, `app/src/server_search/data.rs`, `run.rs`)
+
+- 스키마 하나에서 고른 테이블을 하나씩 차례로 찾는다(`LoadTarget::Value`). 테이블마다 글을 둘 보낸다. `SELECT * … WHERE 1 = 0`으로 열을 알아내고, 맞는 행을 100개까지 모아 열마다 몇 행이 맞았는지 세는 글로 한 행을 받는다. 값은 앱으로 오지 않는다.
+- 조건은 서버에서 거르는 필터(#159)와 같은 함수(`sql_check/server_view.rs`의 `condition_on`)로 쓴다. 글자로 바꿀 수 있는 열은 `포함`, 숫자 열은 입력이 숫자일 때 `=`다. 날짜, 시각, 참·거짓, 바이너리와 MySQL의 도형은 보지 않는다. SQLite는 날짜와 `DECIMAL`을 글자로 저장하므로 글자 열로 본다.
+- 행을 여는 문장은 맞은 열만 건다. 100행에서 멈췄으면 찾아본 열을 모두 건다.
+- 테이블 하나가 30초를 넘기면 취소하고 다음으로 간다. 하나만 골랐으면 끝까지 기다린다. 실패한 테이블은 이유를 보이고 다음으로 간다. 트리 연결을 잃으면 멈춘다.
+
+**한계**
+- 데이터는 여러 스키마를 한 번에 찾지 않는다. 테이블을 처음부터 끝까지 읽으므로 큰 테이블에서는 오래 걸린다(걸린 시간은 [최종 보고서](../report/task_168_report.md) 3절).
+- 인덱스, 제약, 트리거, 시퀀스의 이름은 찾지 않는다.
+
 ## 연결 저장
 
 #18에서 정했다. 정한 이유와 검토한 안은 [Task #18 수행계획서](../plans/task_18.md) 3절과 4절에 있다.
@@ -1299,6 +1321,7 @@ check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없�
   - 조건의 열은 `dadb_result."이름"`으로 가리킨다. SQLite는 별칭이 없고 이름이 맞지 않는 큰따옴표를 글자로 읽어 에러 없이 틀린 결과를 준다. 이름이 겹치는 열의 조건은 옮기지 않는다.
   - `=`·`≠`와 크기 조건은 열의 타입으로, `포함`은 화면 글자에 가깝게 바꾼 글자로 견준다. 열 종류마다의 규칙은 [Task #159 수행계획서](../plans/task_159.md) 3.2절에 있다. 앱 안의 거르기(`RowFilter`)와 다른 행이 걸릴 수 있으면 `ServerMatching::DatabaseRules`다. 네 드라이버의 `server_filter_matches_app_filter`(SQL Server는 `server_sorts_and_filters`)가 열 종류와 조건마다 두 결과를 견준다(`crates/core/tests/common/server_filter.rs`).
   - 시간대가 있는 열은 날짜로 견주는 조건만 옮긴다. 서버가 만드는 글자는 세션의 시간대를 따라 화면 글자(PC의 시간대)와 다르다. 날짜는 PC의 시간대로 읽어 UTC 차이를 붙여 보낸다.
+  - 서버가 그대로는 견주지 못하는 열은 바꿔서 견준다(#168에서 찾았다). PostgreSQL의 enum·`citext`·`"char"`는 `text`로, `money`는 `numeric`으로, `oid`는 `bigint`로 바꾼다. MySQL·MariaDB에서 영문이 아닌 글을 `포함`으로 찾으면 열을 `utf8mb4`로 바꾼다. `latin1` 열은 한글과 견줄 수 없어 서버가 거절한다.
 - `server_count_sql(sql, dialect, columns, filters, zone)`(#160): 같은 문장을 감싸 행 수를 세는 글(`SELECT COUNT(*) FROM (…) AS dadb_result WHERE …`)이다. SQL Server는 21억 행을 넘을 수 있어 `COUNT_BIG(*)`이다.
 - `changes_session(sql, dialect)`(#160, `sql_check/session_state.rs`): 다른 연결에서는 보이지 않는 세션 상태를 바꾸는 문장이 있는지. 임시 테이블, `SET`·`USE`·`RESET`, `set_config(…)`, `ATTACH` 등이다. 트랜잭션의 설정과 지역 변수는 뺀다. 프로시저나 함수 안에서 바꾸는 것은 알 수 없다.
 - `source_relation(statement, dialect)`(#83, `sql_check/source.rs`): 문장 하나가 관계 하나만 읽으면(`SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`, `TABLE <이름>`) 그 이름 글자를 쓴 그대로(따옴표·스키마 포함) 돌려준다. 조인, 쉼표, 서브쿼리, 함수, `UNION`, `WITH`, `VALUES`, `FROM` 없는 `SELECT`, 여러 문장이면 `None`이다. SQL `INSERT` 내보내기의 테이블 이름 처음 값이다.

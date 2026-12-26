@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _,
-    ConstraintKind, DatabaseInfo, DescribedStatement, Execution, ForeignTarget, GroupParent,
-    IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-    ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value, quote_identifier, sort_objects,
-    source_relation, tr,
+    ConstraintKind, DatabaseInfo, DescribedStatement, Execution, ForeignTarget, FoundKind,
+    FoundName, GroupParent, IndexKey, NameQuery, NameScope, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind,
+    RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value,
+    quote_identifier, rank_names, sort_objects, source_relation, tr,
 };
 
 use crate::connection::SqlServerConnection;
@@ -164,6 +164,16 @@ fn relations_sql(schema: &str) -> String {
     )
 }
 
+/// `row`의 `first`번째 칸부터 놓인 `sys.objects.type`과 외부 테이블 표시로 정한 종류.
+fn relation_kind(row: &TextRow, first: usize) -> Option<RelationKind> {
+    // `type`은 `char(2)`라 빈칸이 붙어 온다.
+    Some(match cell(row, first)?.trim_end() {
+        "V" => RelationKind::View,
+        _ if flag(row, first + 1) => RelationKind::ForeignTable,
+        _ => RelationKind::Table,
+    })
+}
+
 pub(crate) async fn relations(
     conn: &mut SqlServerConnection,
     schema: &str,
@@ -172,15 +182,9 @@ pub(crate) async fn relations(
         .await?
         .iter()
         .filter_map(|row| {
-            // `type`은 `char(2)`라 빈칸이 붙어 온다.
-            let kind = match cell(row, 1)?.trim_end() {
-                "V" => RelationKind::View,
-                _ if flag(row, 2) => RelationKind::ForeignTable,
-                _ => RelationKind::Table,
-            };
             Some(RelationInfo {
                 name: cell(row, 0)?.into(),
-                kind,
+                kind: relation_kind(row, 1)?,
             })
         })
         .collect())
@@ -299,6 +303,86 @@ fn column_meta(row: &TextRow) -> Option<ColumnMeta> {
             ColumnKey::Plain
         },
         fill: ColumnFill::from_server(flag(row, 3)),
+    })
+}
+
+/// 이름 찾기(#168)의 `WHERE` 뒤. `name`은 이름의 칸이고 `s`는 `sys.schemas`다. 스키마의 조건은 [`SCHEMAS_SQL`]과 같다.
+fn named_like(name: &str, query: NameQuery<'_>) -> String {
+    let text = format!("LOWER({})", text_literal(query.text));
+    format!(
+        "s.schema_id NOT IN (2, 3, 4) AND s.schema_id < 16384 AND o.is_ms_shipped = 0 \
+         AND CHARINDEX({text}, LOWER({name})) > 0 \
+         ORDER BY CASE WHEN LOWER({name}) = {text} THEN 0 \
+                       WHEN CHARINDEX({text}, LOWER({name})) = 1 THEN 1 ELSE 2 END, \
+                  {name}, s.name"
+    )
+}
+
+/// 이름 찾기(#168). 종류마다 따로 묻는다. 외부 테이블은 [`relations_sql`]처럼 가른다.
+pub(crate) async fn find_names(
+    conn: &mut SqlServerConnection,
+    query: NameQuery<'_>,
+) -> Result<Vec<FoundName>, QueryError> {
+    const OUTSIDE: &str = "CROSS JOIN (SELECT 0) missing (is_external) \
+         OUTER APPLY (SELECT is_external AS outside FROM sys.tables t \
+                      WHERE t.object_id = o.object_id) x";
+    let limit = query.limit;
+    let relations = format!(
+        "SELECT TOP ({limit}) s.name, o.name, o.type, x.outside \
+         FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id {OUTSIDE} \
+         WHERE o.type IN ('U', 'V', 'ET') AND {}",
+        named_like("o.name", query)
+    );
+    let mut found: Vec<FoundName> = text_rows(conn, &relations)
+        .await?
+        .iter()
+        .filter_map(|row| found_name(row, FoundKind::Relation(relation_kind(row, 2)?)))
+        .collect();
+
+    let routines = format!(
+        "SELECT TOP ({limit}) s.name, o.name, o.type \
+         FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         WHERE o.type IN ({FUNCTION_TYPES}, {PROCEDURE_TYPES}) AND {}",
+        named_like("o.name", query)
+    );
+    found.extend(text_rows(conn, &routines).await?.iter().filter_map(|row| {
+        let kind = match cell(row, 2)?.trim_end() {
+            "P" | "PC" => RoutineKind::Procedure,
+            "AF" => RoutineKind::Aggregate,
+            _ => RoutineKind::Function,
+        };
+        // 같은 스키마에 이름이 하나라 인자는 필요 없다.
+        let arguments = None;
+        found_name(row, FoundKind::Routine { kind, arguments })
+    }));
+
+    let columns = format!(
+        "SELECT TOP ({limit}) s.name, c.name, o.type, x.outside, o.name, {} \
+         FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id {} {OUTSIDE} \
+         WHERE o.type IN ('U', 'V', 'ET') AND {}",
+        type_cells("c"),
+        type_joins("c"),
+        named_like("c.name", query)
+    );
+    found.extend(text_rows(conn, &columns).await?.iter().filter_map(|row| {
+        let column = FoundKind::Column {
+            relation: cell(row, 4)?.into(),
+            relation_kind: relation_kind(row, 2)?,
+            type_name: type_text(row, 5).into(),
+        };
+        found_name(row, column)
+    }));
+    rank_names(&mut found, query);
+    Ok(found)
+}
+
+/// 앞 두 칸이 스키마와 이름인 줄.
+fn found_name(row: &TextRow, kind: FoundKind) -> Option<FoundName> {
+    Some(FoundName {
+        schema: cell(row, 0)?.into(),
+        name: cell(row, 1)?.into(),
+        kind,
     })
 }
 

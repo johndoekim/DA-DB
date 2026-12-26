@@ -12,8 +12,8 @@ use std::sync::Arc;
 use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
     CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
-    Execution, GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
-    OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
+    Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo,
+    ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
     RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
     TransactionWatch, Transport, Value, is_commit, tr,
 };
@@ -679,6 +679,10 @@ impl Connection for SqlServerConnection {
         relation: &str,
     ) -> Result<Vec<ReferencingKey>, QueryError> {
         catalog::referencing_keys(self, schema, relation).await
+    }
+
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError> {
+        catalog::find_names(self, query).await
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

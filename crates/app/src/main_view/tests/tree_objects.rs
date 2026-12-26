@@ -239,7 +239,7 @@ fn refresh_reloads_open_folders(cx: &mut TestAppContext) {
     });
 
     // 스키마 메뉴: 이름 복사, 새로고침
-    menu_item(cx, handle, ("tree-node", public as usize), 1);
+    menu_named(cx, handle, ("tree-node", public as usize), "새로고침");
     settle(cx, |_| {
         calls(&state, "objects:public:Functions") == 3
             && calls(&state, "objects:public.users:Indexes") == 3

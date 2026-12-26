@@ -691,6 +691,16 @@ pub fn group_item_text(group: ObjectGroup) -> &'static str {
     }
 }
 
+/// 함수나 프로시저가 드는 묶음.
+pub fn routine_group(kind: RoutineKind) -> ObjectGroup {
+    match kind {
+        RoutineKind::Procedure => ObjectGroup::Procedures,
+        RoutineKind::Function | RoutineKind::Aggregate | RoutineKind::Window => {
+            ObjectGroup::Functions
+        }
+    }
+}
+
 /// 객체 행 오른쪽의 흐린 글. 이름이 없는 객체(SQLite 제약)는 이 글을 이름 자리에 보인다. 보일 것이 없으면
 /// (시퀀스) `None`이다.
 pub fn object_detail_text(detail: &ObjectDetail) -> Option<String> {

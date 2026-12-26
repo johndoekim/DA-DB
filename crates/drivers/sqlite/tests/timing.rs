@@ -2,6 +2,9 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/find.rs"]
+#[allow(dead_code, reason = "여기서는 시간만 잰다")]
+mod find;
 
 use std::time::{Duration, Instant};
 
@@ -76,4 +79,6 @@ async fn ten_thousand_tables() {
         times.push(start.elapsed());
     }
     println!("1만 테이블 관계 목록: 중앙값 {:?}", median(times));
+    let mut conn = connect(&db.config()).await;
+    println!("{}", find::name_times(conn.as_mut(), "t5000").await);
 }

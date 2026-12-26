@@ -544,6 +544,38 @@ async fn server_filter_matches_app_filter() {
         "세션의 시간대로 쓴 글자는 옮기지 않는다"
     );
 
+    // 앱이 글자로 보는 타입들. enum은 `LOWER`를 쓸 수 없고 라벨에 없는 글과 견줄 수도 없다.
+    for sql in [
+        "CREATE EXTENSION citext",
+        "CREATE TYPE mood AS ENUM ('sad', 'happy', 'Ok')",
+        "CREATE DOMAIN email AS text",
+        "CREATE TABLE g (id int, m mood, e email, n name, c \"char\", ci citext, p money, o oid)",
+        "INSERT INTO g VALUES (1, 'sad', 'a@b', 'x', 'x', 'Kim', 7, 7), (2, 'happy', 'B@c', 'Y', 'Y', 'kim', -1234.5, 4294967295), \
+         (3, 'Ok', '', '', 'z', 'lee', 0, 0), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        command(conn, sql).await;
+    }
+    let (differing, _) =
+        server_filter::differences(conn, SqlDialect::Postgres, "SELECT * FROM g", &seoul).await;
+    assert_eq!(differing, Vec::<String>::new());
+    let columns = server_filter::read(conn, "SELECT * FROM g").await;
+    let missing = RowFilter::new(1, FilterOp::Equal, "없는 라벨", columns.columns()[1].kind)
+        .expect("만들 수 있다");
+    let view = ServerView {
+        filters: vec![missing],
+        sort: None,
+    };
+    let rows = server_filter::on_server(
+        conn,
+        SqlDialect::Postgres,
+        "SELECT * FROM g",
+        columns.columns(),
+        &view,
+        &seoul,
+    )
+    .await;
+    assert_eq!(rows.row_count(), 0);
+
     // 덜 쓴 날짜는 PC의 시간대로 읽는다. 1행은 한국 시간으로 26일 08:30이다.
     let columns = server_filter::read(conn, "SELECT * FROM f").await;
     let columns = columns.columns();

@@ -15,6 +15,8 @@ mod edit;
 mod error;
 mod export;
 mod filter;
+mod find_name;
+mod find_value;
 mod format;
 mod ident;
 mod lang;
@@ -75,6 +77,8 @@ pub use export::{
     xlsx_workbook_rels,
 };
 pub use filter::{FilterError, FilterOp, FilterScratch, RowFilter, filter_order, row_matches};
+pub use find_name::{FoundKind, FoundName, NameQuery, rank_names};
+pub use find_value::{FoundRows, VALUE_ROWS, ValueSearch, columns_probe_sql};
 pub use format::{FormatEdit, FormatGap, FormatOutcome, format_sql};
 pub use ident::{
     PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name, table_select,

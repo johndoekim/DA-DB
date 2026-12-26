@@ -10,9 +10,10 @@
 
 use dadb_core::{
     BoxError, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind,
-    DatabaseInfo, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail,
-    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo,
-    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
+    DatabaseInfo, ForeignTarget, FoundKind, FoundName, GroupParent, IndexKey, NameQuery, NameScope,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError,
+    ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
+    TriggerTiming, rank_names, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -265,6 +266,35 @@ const ROUTINES_SQL: &str = "SELECT p.proname::text, p.prokind, \
      WHERE n.nspname = $1 AND (p.prokind = 'p') = $2 \
      ORDER BY p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) COLLATE \"C\"";
 
+/// 이름에 `$1`이 든 관계, 함수, 열(#168). 앞 칸은 종류(0, 1, 2)다. 스키마의 조건은 [`SCHEMAS_SQL`]과, 관계의 조건은
+/// [`RELATIONS_SQL`]과 같다. 타입과 인자의 글은 `$2`개로 줄인 뒤에 만든다.
+const NAMES_SQL: &str = "SELECT f.class, f.schema, f.name, f.kind, f.relation, \
+            CASE f.class WHEN 1 THEN pg_catalog.pg_get_function_identity_arguments(f.id) \
+                         WHEN 2 THEN pg_catalog.format_type(f.id, f.mod) END \
+     FROM (SELECT u.* FROM ( \
+            SELECT 0 AS class, n.nspname::text AS schema, c.relname::text AS name, \
+                   c.relkind AS kind, NULL::text AS relation, 0::pg_catalog.oid AS id, 0 AS mod \
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
+            UNION ALL \
+            SELECT 1, n.nspname::text, p.proname::text, p.prokind, NULL, p.oid, 0 \
+            FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+            UNION ALL \
+            SELECT 2, n.nspname::text, a.attname::text, c.relkind, c.relname::text, a.atttypid, \
+                   a.atttypmod \
+            FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+            WHERE a.attnum > 0 AND NOT a.attisdropped \
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
+          ) u \
+          WHERE u.schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+            AND u.schema !~ '^pg_temp_' AND u.schema !~ '^pg_toast_temp_' \
+            AND strpos(lower(u.name), lower($1)) > 0 \
+          ORDER BY CASE WHEN lower(u.name) = lower($1) THEN 0 \
+                        WHEN strpos(lower(u.name), lower($1)) = 1 THEN 1 ELSE 2 END, \
+                   u.class, u.name, u.schema, u.relation \
+          LIMIT $2) f";
+
 /// 스키마 안의 시퀀스.
 const SEQUENCES_SQL: &str = "SELECT c.relname::text \
      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -415,6 +445,46 @@ fn routine(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
             kind: routine_kind(row.try_get(1).map_err(unexpected)?)?,
             arguments: text(row, 2)?.into(),
         },
+    })
+}
+
+pub(crate) async fn find_names(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    names: NameQuery<'_>,
+) -> Result<Vec<FoundName>, QueryError> {
+    let limit = i64::try_from(names.limit).unwrap_or(i64::MAX);
+    let params: [(&(dyn ToSql + Sync), Type); 2] =
+        [(&names.text, Type::TEXT), (&limit, Type::INT8)];
+    let rows = query(client, cancel, NAMES_SQL, &params).await?;
+    let mut found = rows
+        .iter()
+        .map(found_name)
+        .collect::<Result<Vec<_>, QueryError>>()?;
+    rank_names(&mut found, names);
+    Ok(found)
+}
+
+/// [`NAMES_SQL`]의 한 줄.
+fn found_name(row: &tokio_postgres::Row) -> Result<FoundName, QueryError> {
+    let class: i32 = row.try_get(0).map_err(unexpected)?;
+    let code: i8 = row.try_get(3).map_err(unexpected)?;
+    let kind = match class {
+        0 => FoundKind::Relation(relation_kind(code)?),
+        1 => FoundKind::Routine {
+            kind: routine_kind(code)?,
+            arguments: Some(text(row, 5)?.into()),
+        },
+        _ => FoundKind::Column {
+            relation: text(row, 4)?.into(),
+            relation_kind: relation_kind(code)?,
+            type_name: text(row, 5)?.into(),
+        },
+    };
+    Ok(FoundName {
+        schema: text(row, 1)?.into(),
+        name: text(row, 2)?.into(),
+        kind,
     })
 }
 

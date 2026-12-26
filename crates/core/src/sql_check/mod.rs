@@ -41,6 +41,7 @@ mod undo;
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use module_name::rename_module;
 pub use secrets::{MASKED_VALUE, mask_secrets};
+pub(crate) use server_view::server_condition;
 pub use server_view::{
     CountScope, ServerMatching, ServerSql, ServerView, ServerViewGap, can_query_on_server,
     server_count_sql, server_view_sql,

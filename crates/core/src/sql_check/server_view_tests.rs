@@ -558,6 +558,24 @@ fn contains_searches_text_without_wildcards() {
             "12",
             "STRPOS(LOWER(CAST(dadb_result.c AS text)), LOWER('12')) > 0",
         ),
+        // enum에는 `LOWER`가 없다.
+        (
+            PG,
+            "mood",
+            K::Text,
+            Contains,
+            "a",
+            "STRPOS(LOWER(CAST(dadb_result.c AS text)), LOWER('a')) > 0",
+        ),
+        // 문자 집합이 다른 열이면 서버가 한글을 거절한다.
+        (
+            MY,
+            "varchar",
+            K::Text,
+            Contains,
+            "김",
+            "INSTR(LOWER(CONVERT(dadb_result.c USING utf8mb4)), LOWER('김')) > 0",
+        ),
         (
             MY,
             "varchar",

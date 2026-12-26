@@ -3,6 +3,9 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/find.rs"]
+#[allow(dead_code, reason = "여기서는 시간만 잰다")]
+mod find;
 #[path = "../../../core/tests/common/links.rs"]
 mod links;
 
@@ -821,4 +824,5 @@ async fn ten_thousand_relations_time() {
     };
     median("테이블 1만 개 목록", None).await;
     median("열", Some("t5000")).await;
+    println!("{}", find::name_times(tree.as_mut(), "t5000").await);
 }

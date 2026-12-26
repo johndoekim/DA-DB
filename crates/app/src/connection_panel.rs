@@ -45,12 +45,13 @@ use crate::folder_dialog::{
 };
 use crate::language::width_by_language;
 use crate::live::{DatabaseKey, LiveKey};
-use crate::object_panel::{InspectRequest, ObjectTab};
+use crate::object_panel::{InspectRequest, ObjectTab, relation_title};
 use crate::panel_rows::{
     Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, SearchQuery,
     Spot, TreeKey, changed_span, column_detail_text, group_item_text, group_text, navigate,
     navigate_found, object_detail_text, panel_rows, relation_kind_text, search_rows,
 };
+use crate::server_search::data::DataStart;
 use crate::single_line::single_line_input;
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
@@ -112,6 +113,10 @@ const MENU_INSERT_SQL: Text = Text::new("SQL 넣기", "Insert SQL");
 const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
 const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
+/// 서버 전체에서 찾는 창(#168).
+pub const MENU_FIND: Text = Text::new("서버에서 찾기…", "Find on server…");
+/// 스키마나 테이블의 데이터에서 값을 찾는 창(#168).
+pub const MENU_FIND_DATA: Text = Text::new("데이터 찾기…", "Find data…");
 const MENU_CONNECT: Text = Text::new("연결", "Connect");
 /// 같은 서버의 다른 DB를 담은 트리 폴더(#161).
 const DATABASES_TEXT: Text = Text::new("다른 데이터베이스", "Other databases");
@@ -210,6 +215,13 @@ pub enum PanelEvent {
     InsertTemplate(TemplateRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
+    /// 이 연결의 서버에서 찾는 창을 연다(#168).
+    FindOnServer(LiveKey),
+    /// 스키마나 테이블의 데이터에서 값을 찾는 창을 연다(#168).
+    FindData {
+        live: LiveKey,
+        start: DataStart,
+    },
     /// DBeaver 연결 가져오기 대화상자를 연다(#74).
     Import,
     /// 패널을 접는다(#85).
@@ -1798,7 +1810,7 @@ impl ConnectionPanel {
         let (target, groups) = tree.inspect_target(id)?;
         let (title, subtitle, tab) = match (&target, &tree.node(id).kind) {
             (InspectTarget::Relation { schema, name, kind }, _) => (
-                format!("{} {schema}.{name}", relation_kind_text(*kind)),
+                relation_title(*kind, schema, name),
                 None,
                 ObjectTab::Columns,
             ),
@@ -1923,6 +1935,24 @@ impl ConnectionPanel {
             name: node.name.to_string(),
             sql: table_select(&tree.node(schema).name, &node.name, model.dialect()),
         })
+    }
+
+    /// 스키마와 관계 행의 `데이터 찾기…`가 여는 것(#168). 다른 행이면 `None`이다.
+    fn find_data_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<PanelEvent> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (schema, relation) = match (&node.kind, tree.parent(id)) {
+            (NodeKind::Schema, _) => (&node.name, None),
+            (NodeKind::Relation(_), Parent::Node(schema)) => {
+                (&tree.node(schema).name, Some(&*node.name))
+            }
+            _ => return None,
+        };
+        let start = DataStart {
+            schema: (&**schema).into(),
+            relation: relation.map(Into::into),
+        };
+        Some(PanelEvent::FindData { live, start })
     }
 
     /// Enter·두 번 누르기: 관계는 데이터를 열고(#154), 다른 DB는 연결하고(#161), 열과 객체는 이름을 에디터에 넣는다.
@@ -2571,7 +2601,7 @@ fn toggle_space() -> AnyElement {
 }
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), 정보 보기, DDL 보기,
-/// 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
+/// 데이터 찾기, 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
 /// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
 /// 복사하거나 보이기만 한다.
 fn node_menu(
@@ -2588,7 +2618,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, inspect) = {
+    let (database, data, name, unnamed, statements, inspect, find) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2598,6 +2628,7 @@ fn node_menu(
             view.is_unnamed(live, id, cx),
             view.statement_items(live, id, cx),
             view.inspect_request(live, id, cx),
+            view.find_data_request(live, id, cx),
         )
     };
     let mut menu = menu;
@@ -2651,6 +2682,9 @@ fn node_menu(
         };
         menu =
             menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(PanelEvent::Inspect(ddl))));
+    }
+    if let Some(find) = find {
+        menu = menu.item(PopupMenuItem::new(MENU_FIND_DATA.get()).on_click(emit(find)));
     }
     if fold == Fold::Expandable {
         let panel = panel.clone();
@@ -2725,16 +2759,18 @@ fn connection_menu(
     if !tree {
         return menu;
     }
+    let find = emit(PanelEvent::FindOnServer(LiveKey::Saved(id)));
     let panel = panel.clone();
-    menu.item(
-        PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
-            panel
-                .update(cx, |panel, cx| {
-                    panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
-                })
-                .ok();
-        }),
-    )
+    menu.item(PopupMenuItem::new(MENU_FIND.get()).on_click(find))
+        .item(
+            PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
+                    })
+                    .ok();
+            }),
+        )
 }
 
 /// 다른 DB(#161)에 할 수 있는 일. 연 DB의 행과 폴더 안의 이름이 같은 메뉴 항목을 쓴다.
@@ -2792,8 +2828,15 @@ fn database_menu(
     if !tree {
         return menu;
     }
-    let panel = panel.clone();
+    let (finder, panel) = (panel.clone(), panel.clone());
     menu.item(
+        PopupMenuItem::new(MENU_FIND.get()).on_click(move |_, _, cx| {
+            finder
+                .update(cx, |_, cx| cx.emit(PanelEvent::FindOnServer(key)))
+                .ok();
+        }),
+    )
+    .item(
         PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
             panel
                 .update(cx, |panel, cx| panel.refresh(key, Parent::Root, cx))

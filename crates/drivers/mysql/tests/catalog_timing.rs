@@ -2,6 +2,9 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/find.rs"]
+#[allow(dead_code, reason = "여기서는 시간만 잰다")]
+mod find;
 
 use std::time::Instant;
 
@@ -47,6 +50,7 @@ async fn ten_thousand_relations_time() {
              {created:?}",
             times[2]
         );
+        println!("{}", find::name_times(conn, "t05000").await);
     }
 }
 
