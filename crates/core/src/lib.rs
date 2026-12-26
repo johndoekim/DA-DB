@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 mod catalog;
+mod comment;
 mod complete;
 mod connection;
 mod copy_out;
@@ -29,6 +30,7 @@ pub use catalog::{
     RelationKind, RelationSizes, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
     sort_objects,
 };
+pub use comment::{CommentEdit, toggle_line_comments};
 pub use complete::{
     BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
     DerivedColumns, DerivedKind, FunctionKind, KeywordCase, KeywordCaseMode, MatchRank, Place,
