@@ -32,7 +32,7 @@ mod ddl;
 pub(crate) mod lexer;
 mod module_name;
 mod secrets;
-mod sort;
+mod server_view;
 mod source;
 pub(crate) mod tsql;
 mod undo;
@@ -40,7 +40,9 @@ mod undo;
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use module_name::rename_module;
 pub use secrets::{MASKED_VALUE, mask_secrets};
-pub use sort::server_sort_sql;
+pub use server_view::{
+    ServerMatching, ServerSql, ServerView, ServerViewGap, can_query_on_server, server_view_sql,
+};
 pub use source::source_relation;
 pub(crate) use source::source_relation_name;
 pub use undo::is_undoable_read;
@@ -1440,7 +1442,10 @@ mod sqlite_tests;
 mod sqlserver_tests;
 
 #[cfg(test)]
-mod copy_sort_tests;
+mod copy_tests;
+
+#[cfg(test)]
+mod server_view_tests;
 
 #[cfg(test)]
 mod secrets_tests;

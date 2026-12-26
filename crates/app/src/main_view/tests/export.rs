@@ -362,14 +362,14 @@ fn server_sort(
     let sent = executed(state).len();
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .expect("창이 열려 있다");
-    click(cx, handle, "server-sort");
+    click(cx, handle, "server-view");
     settle(cx, |cx| {
         executed(state).len() > sent && settled(&query_state(cx, view))
     });
 }
 
 fn wrapped(base: &str, order: &str) -> String {
-    format!("SELECT * FROM (\n{base}\n) AS dadb_sorted ORDER BY {order}")
+    format!("SELECT * FROM (\n{base}\n) AS dadb_result ORDER BY {order}")
 }
 
 #[gpui_kit::test]
@@ -529,7 +529,7 @@ fn rerun_export_without_rows_leaves_no_file(cx: &mut TestAppContext) {
     click_sort(cx, handle, 0);
     server_sort(cx, handle, &view, &state);
     // 다시 실행하면 감싼 글을 서버가 거절한다.
-    state.refuse_server_sort.store(true, Ordering::SeqCst);
+    state.refuse_server_view.store(true, Ordering::SeqCst);
     let dir = tempfile::tempdir().expect("임시 폴더를 만든다");
     let path = dir.path().join("out.csv");
 

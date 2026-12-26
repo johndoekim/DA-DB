@@ -29,7 +29,7 @@ mod value;
 
 pub use check::{Sameness, sameness, shows_type_only};
 pub use sql::{EditSqlError, InsertSql, Reread, RowChange};
-pub(crate) use sql::{KeyMatch, write_key};
+pub(crate) use sql::{KeyMatch, write_compared, write_key};
 pub use value::{EditValueError, edit_kind, edit_text, edit_value};
 
 /// 고칠 테이블. 이름은 출처의 이름(DB가 준 원래 이름)이다.

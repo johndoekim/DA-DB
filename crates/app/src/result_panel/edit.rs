@@ -945,7 +945,11 @@ impl ResultPanel {
             }
             EditAccess::Catalog(model) => model,
         };
-        let Some(statement) = self.sort_base.as_ref().map(|base| base.statement.as_str()) else {
+        let Some(statement) = self
+            .result_base
+            .as_ref()
+            .map(|base| base.run.statement.as_str())
+        else {
             self.set_problem(
                 edit_target_failed_text(tr!(
                     "결과를 낸 문장이 없습니다",

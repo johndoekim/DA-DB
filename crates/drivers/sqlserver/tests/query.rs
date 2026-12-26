@@ -3,14 +3,18 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
+#[path = "../../../core/tests/common/server_filter.rs"]
+mod server_filter;
+
 use std::time::Duration;
 
 use common::{
     CHUNK, MAIN, all_results, command, connect, failure, remaining_rows, rows, scalar, start,
 };
 use dadb_core::{
-    ChunkLimit, Connection, Execution, QueryError, ResultStream, SqlDialect, Value,
-    statements_to_run,
+    ChunkLimit, Connection, Execution, FilterOp, FixedOffset, QueryError, ResultStream, RowFilter,
+    ServerView, SortDirection, SqlDialect, Value, statements_to_run,
 };
 
 fn text(value: &str) -> Value {
@@ -464,6 +468,99 @@ async fn system_results_are_read(conn: &mut dyn Connection) {
     }
 }
 
+/// 감쌀 수 있는 문장을 서버가 받아 정렬하고 필터한다(#159).
+async fn server_sorts_and_filters(conn: &mut dyn Connection) {
+    command(conn, "CREATE TABLE dbo.sv (id int, name varchar(10))").await;
+    command(
+        conn,
+        "INSERT dbo.sv VALUES (1, 'b'), (3, 'a'), (2, NULL), (4, 'A')",
+    )
+    .await;
+    for (base, expected) in [
+        ("SELECT * FROM dbo.sv;", [4, 3]),
+        (
+            "SELECT TOP (3) id, name FROM dbo.sv ORDER BY id DESC -- 셋",
+            [4, 3],
+        ),
+        (
+            "SELECT id, name FROM dbo.sv ORDER BY id OFFSET 1 ROWS",
+            [4, 3],
+        ),
+    ] {
+        let rows = server_filter::read(conn, base).await;
+        let columns = rows.columns();
+        // 기본 콜레이션은 대소문자를 가리지 않는다.
+        let view = ServerView {
+            filters: vec![
+                RowFilter::new(1, FilterOp::Equal, "a", columns[1].kind).expect("만들 수 있다"),
+            ],
+            sort: Some((0, SortDirection::Descending)),
+        };
+        let rows = server_filter::on_server(
+            conn,
+            SqlDialect::SqlServer,
+            base,
+            columns,
+            &view,
+            &FixedOffset::UTC,
+        )
+        .await;
+        assert_eq!(
+            server_filter::column(&rows, 0).cloned().collect::<Vec<_>>(),
+            expected.map(int),
+            "{base}"
+        );
+    }
+    command(conn, "DROP TABLE dbo.sv").await;
+}
+
+/// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.
+async fn server_filter_matches_app_filter(conn: &mut dyn Connection) {
+    command(
+        conn,
+        "CREATE TABLE dbo.f (id int, [이름] nvarchar(40), [order] char(4), code varchar(20),
+            old ntext, x xml, r real, d float, n decimal(10, 2), m money, flag bit, day date,
+            at datetime, at2 datetime2(3), zoned datetimeoffset(0), tm time(0),
+            u uniqueidentifier, raw varbinary(4))",
+    )
+    .await;
+    command(
+        conn,
+        "INSERT dbo.f VALUES
+          (1, N'apple', 'ab', 'a-1', N'one', '<a/>', 0.1, 0.1, 1.50, 1.25, 1, '2026-12-25',
+           '2026-12-25T23:59:59', '2026-12-25T23:59:59', '2026-12-25T23:30:00+00:00', '09:00',
+           'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0x00ff),
+          (2, N'it''s 50%_ \\ \"x\"', 'b', 'b_2', N'two', '<b/>', 2.5, 1e20, 2, -5, 0, '2026-12-26',
+           '2026-12-26T00:00:00', '2026-12-26T00:00:00', '2026-12-26T00:00:00+09:00', '10:30',
+           'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0x0aff),
+          (3, N'김철수', 'c', 'c%3', N'셋', '<c>1</c>', -7.75, -2.5, -3.25, 0.5, NULL, '2027-01-01',
+           '2027-01-01T12:34:56', '2027-01-01T12:34:56.789', '2027-01-01T12:34:56+09:00',
+           '23:59:59', NULL, 0x),
+          (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL)",
+    )
+    .await;
+
+    let (differing, refused) = server_filter::differences(
+        conn,
+        SqlDialect::SqlServer,
+        "SELECT * FROM dbo.f",
+        &FixedOffset::from_seconds(9 * 3600),
+    )
+    .await;
+
+    // 결과 안내가 DB 규칙이라고 알리는 것들이다. 서버는 실수를 다르게 쓰고, 값마다 오프셋이 다른 시각은 시점으로 견준다.
+    let mut conditions = server_filter::conditions(&differing);
+    conditions.retain(|condition| !condition.starts_with("zoned "));
+    assert_eq!(
+        conditions,
+        ["d Contains 1e+20", "d NotContains 1e+20"],
+        "{differing:?}"
+    );
+    assert_eq!(refused, Vec::<String>::new());
+    command(conn, "DROP TABLE dbo.f").await;
+}
+
 async fn checks(version: &str) {
     let running = start(version).await;
     let mut conn = connect(&running.config().await).await;
@@ -481,6 +578,8 @@ async fn checks(version: &str) {
     large_result_comes_in_chunks(conn).await;
     dropped_results_leave_connection_usable(conn).await;
     system_results_are_read(conn).await;
+    server_sorts_and_filters(conn).await;
+    server_filter_matches_app_filter(conn).await;
 }
 
 #[tokio::test]

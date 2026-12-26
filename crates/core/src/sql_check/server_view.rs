@@ -1,0 +1,493 @@
+//! 서버에서 정렬(#82)과 필터(#159): 결과를 낸 문장을 감싸 `WHERE`와 `ORDER BY`를 붙인 글을 만든다.
+//!
+//! 받은 행만 보는 화면의 정렬·필터와 달리 DB가 모든 행을 본다. 글자의 순서와 대소문자는 DB의 콜레이션을 따른다. 앱 안의
+//! 필터([`RowFilter`])와 다르게 걸릴 수 있으면 [`ServerMatching`]으로 알린다.
+
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+use super::lexer::{TokenKind, tokenize};
+use super::{SqlDialect, Statement, byte_span, code_tokens, statements};
+use crate::edit::{edit_value, write_compared};
+use crate::filter::{FilterOp, RowFilter};
+use crate::ident::quote_identifier;
+use crate::result::{ColumnInfo, ColumnKind, SortDirection};
+use crate::value::{TimestampTz, UtcOffsetSource, Value, display_float};
+use crate::{tr, tr_format};
+
+/// 감싼 조회의 별칭.
+const ALIAS: &str = "dadb_result";
+
+/// 서버가 모든 행에 거는 필터와 정렬. 열은 결과 열 번호(0부터)다.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ServerView {
+    /// 모두 맞아야 하는 조건.
+    pub filters: Vec<RowFilter>,
+    /// 정렬할 열과 방향.
+    pub sort: Option<(usize, SortDirection)>,
+}
+
+impl ServerView {
+    /// 필터도 정렬도 없는지.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty() && self.sort.is_none()
+    }
+}
+
+/// 서버에 보낼 글([`server_view_sql`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSql {
+    /// 실행할 글.
+    pub sql: String,
+    /// 조건이 앱 안의 필터와 같게 걸리는지.
+    pub matching: ServerMatching,
+}
+
+/// 서버의 조건이 앱 안의 필터와 같게 걸리는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServerMatching {
+    /// 같은 행이 걸린다.
+    Same,
+    /// 글자나 날짜를 DB의 규칙으로 견주어 다른 행이 걸릴 수 있다.
+    DatabaseRules,
+}
+
+/// 서버에서 정렬하거나 필터할 수 없는 까닭.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServerViewGap {
+    /// 감쌀 수 없는 문장이거나 결과에 없는 열이다.
+    #[error("{}", tr!(
+        "이 문장의 결과는 서버에서 다시 정렬하거나 필터할 수 없습니다",
+        "The result of this statement cannot be sorted or filtered on the server"
+    ))]
+    Statement,
+    /// 필터할 열과 이름이 같은 열이 결과에 더 있다.
+    #[error("{}", tr_format!(
+        "이름이 {column}인 열이 여럿이라 서버에서 필터할 수 없습니다. 문장에서 별칭을 붙이세요",
+        "More than one column is named {column}, so the server cannot filter by it. Give the columns aliases"
+    ))]
+    SameName {
+        /// 이름이 겹치는 열.
+        column: Box<str>,
+    },
+    /// 시간대가 있는 열을 글자로 견주는 조건이다. 서버가 만드는 글자는 세션의 시간대를 따라 화면의 글자와 다르다.
+    #[error("{}", tr_format!(
+        "시간대가 있는 {column} 열은 서버에서 날짜로만 필터할 수 있습니다(예: ≥ 2026-12-26)",
+        "Column {column} has a time zone, so the server can only filter it by date (for example, ≥ 2026-12-26)"
+    ))]
+    ZonedText {
+        /// 시간대가 있는 열.
+        column: Box<str>,
+    },
+}
+
+/// 결과를 낸 `statement`를 감싸 서버에서 정렬하고 필터할 수 있는지.
+///
+/// 감싸는 문장은 문장 하나인 읽기 문장 중 `SELECT`, `VALUES`, `TABLE`과 이들을 본문으로 하는 `WITH`다. `SELECT … INTO`,
+/// 행을 잠그는 `FOR UPDATE`·`FOR SHARE`(MySQL `LOCK IN SHARE MODE`), 괄호 안의 쓰기, `EXPLAIN`·`SHOW`·`PRAGMA`는
+/// 감싸지 않는다. MySQL 서버는 감싼 조회의 열 이름이 겹치면 거절하므로(대소문자 무시) 그때도 감싸지 않는다.
+///
+/// T-SQL은 `SELECT`만 감싼다. 감싼 조회 안에 쓸 수 없는 절(`TOP` 없는 `ORDER BY`, `FOR XML`, `OPTION`)이 있거나 이름 없는
+/// 열, 겹친 이름이 있으면 감싸지 않는다.
+#[must_use]
+pub fn can_query_on_server(statement: &str, dialect: SqlDialect, columns: &[ColumnInfo]) -> bool {
+    wrapped_body(statement, dialect, columns).is_some()
+}
+
+/// `statement`를 감싸 `view`대로 필터하고 정렬하는 글. `view`가 비었으면 문장 그대로다. 시간대가 없는 날짜는 `zone`(PC
+/// 시간대)의 시각으로 읽는다.
+///
+/// 정렬할 열은 번호로 고른다(`ORDER BY 2`). 이름이 겹치거나 없는 열도 정렬할 수 있다. NULL 순서는 DB 기본값이다.
+///
+/// # Errors
+///
+/// 감쌀 수 없는 문장([`can_query_on_server`])이거나 서버로 옮길 수 없는 조건이면 그 까닭.
+pub fn server_view_sql(
+    statement: &str,
+    dialect: SqlDialect,
+    columns: &[ColumnInfo],
+    view: &ServerView,
+    zone: &dyn UtcOffsetSource,
+) -> Result<ServerSql, ServerViewGap> {
+    let body = wrapped_body(statement, dialect, columns).ok_or(ServerViewGap::Statement)?;
+    if view.is_empty() {
+        return Ok(ServerSql {
+            sql: body.to_owned(),
+            matching: ServerMatching::Same,
+        });
+    }
+    // 가운데 줄 주석이 `)`를 삼키지 않게 줄을 바꾼다.
+    let mut sql = format!("SELECT * FROM (\n{body}\n) AS {ALIAS}");
+    let mut matching = ServerMatching::Same;
+    for (index, filter) in view.filters.iter().enumerate() {
+        let condition = condition(filter, columns, dialect, zone)?;
+        sql.push_str(if index == 0 { " WHERE " } else { " AND " });
+        sql.push_str(&condition.sql);
+        matching = matching.max(condition.matching);
+    }
+    if let Some((col, direction)) = view.sort {
+        if col >= columns.len() {
+            return Err(ServerViewGap::Statement);
+        }
+        let order = match direction {
+            SortDirection::Ascending => "ASC",
+            SortDirection::Descending => "DESC",
+        };
+        let _ = write!(sql, " ORDER BY {} {order}", col + 1);
+    }
+    Ok(ServerSql { sql, matching })
+}
+
+/// 감쌀 수 있는 문장이면 감쌀 글(앞뒤 공백, 주석, `;`를 뺀 문장).
+fn wrapped_body<'s>(
+    statement: &'s str,
+    dialect: SqlDialect,
+    columns: &[ColumnInfo],
+) -> Option<&'s str> {
+    let named = match dialect {
+        SqlDialect::Postgres | SqlDialect::Sqlite => true,
+        SqlDialect::MySql => !has_duplicate_names(columns),
+        SqlDialect::SqlServer => {
+            !has_duplicate_names(columns) && columns.iter().all(|column| !column.name.is_empty())
+        }
+    };
+    if !named {
+        return None;
+    }
+    let tokens = tokenize(statement, dialect);
+    let [raw] = statements(statement, &tokens, dialect)[..] else {
+        return None;
+    };
+    let code = code_tokens(raw);
+    // 실행 주석(`/*! … */`)의 닫는 표시까지 넣으려고 거르기 전 토큰으로 범위를 정한다.
+    Statement::new(statement, &code, dialect)
+        .wraps()
+        .then(|| &statement[byte_span(raw)])
+}
+
+fn has_duplicate_names(columns: &[ColumnInfo]) -> bool {
+    columns
+        .iter()
+        .enumerate()
+        .any(|(index, column)| repeats_name(&columns[..index], &column.name))
+}
+
+fn repeats_name(columns: &[ColumnInfo], name: &str) -> bool {
+    columns
+        .iter()
+        .any(|column| column.name.eq_ignore_ascii_case(name))
+}
+
+/// 조건 하나를 옮긴 글.
+struct Condition {
+    sql: String,
+    matching: ServerMatching,
+}
+
+fn condition(
+    filter: &RowFilter,
+    columns: &[ColumnInfo],
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) -> Result<Condition, ServerViewGap> {
+    let (before, column, after) = match columns.get(filter.col()) {
+        Some(column) => (
+            &columns[..filter.col()],
+            column,
+            &columns[filter.col() + 1..],
+        ),
+        None => return Err(ServerViewGap::Statement),
+    };
+    if repeats_name(before, &column.name) || repeats_name(after, &column.name) {
+        return Err(ServerViewGap::SameName {
+            column: column.name.clone(),
+        });
+    }
+    // 별칭을 붙인다. SQLite는 맞는 이름이 없는 큰따옴표를 글자로 읽어 에러 없이 틀린 결과를 준다.
+    let name = format!("{ALIAS}.{}", quote_identifier(&column.name, dialect));
+    let same = |sql| Condition {
+        sql,
+        matching: ServerMatching::Same,
+    };
+    let by_rules = |sql| Condition {
+        sql,
+        matching: ServerMatching::DatabaseRules,
+    };
+    let operator = match filter.op() {
+        FilterOp::IsNull => return Ok(same(format!("{name} IS NULL"))),
+        FilterOp::IsNotNull => return Ok(same(format!("{name} IS NOT NULL"))),
+        FilterOp::Contains => "> 0",
+        FilterOp::NotContains => "= 0",
+        FilterOp::Equal => "=",
+        FilterOp::NotEqual => "<>",
+        FilterOp::Less => "<",
+        FilterOp::LessOrEqual => "<=",
+        FilterOp::Greater => ">",
+        FilterOp::GreaterOrEqual => ">=",
+    };
+    let searches = matches!(filter.op(), FilterOp::Contains | FilterOp::NotContains);
+    let equality = matches!(filter.op(), FilterOp::Equal | FilterOp::NotEqual);
+    if !searches {
+        if let Some((left, number)) = number_comparison(filter, column, &name, dialect) {
+            return Ok(same(format!("{left} {operator} {number}")));
+        }
+        // T-SQL은 `uniqueidentifier`를 끝 바이트부터 견준다. 크기는 글자로 견준다.
+        let typed = column.kind != ColumnKind::Uuid || equality || dialect != SqlDialect::SqlServer;
+        if typed && let Some((value, matching)) = typed_operand(filter, column.kind, dialect, zone)
+        {
+            let value = literal(&value, dialect, zone);
+            return Ok(Condition {
+                sql: format!("{name} {operator} {value}"),
+                matching,
+            });
+        }
+    }
+    if text_follows_session(column, dialect) {
+        return Err(ServerViewGap::ZonedText {
+            column: column.name.clone(),
+        });
+    }
+    let text = text_of(column, &name, dialect);
+    // PostgreSQL은 `char(n)`을 글자로 바꿀 때 채운 공백을 뗀다. 화면에서 복사한 값에는 남아 있다.
+    let operand = if dialect == SqlDialect::Postgres && &*column.db_type == "bpchar" {
+        filter.operand().trim_end_matches(' ')
+    } else {
+        filter.operand()
+    };
+    let operand = literal(&Value::Text(operand.into()), dialect, zone);
+    if searches {
+        let found = match dialect {
+            SqlDialect::Postgres => format!("STRPOS(LOWER({text}), LOWER({operand}))"),
+            SqlDialect::MySql | SqlDialect::Sqlite => {
+                format!("INSTR(LOWER({text}), LOWER({operand}))")
+            }
+            SqlDialect::SqlServer => format!("CHARINDEX(LOWER({operand}), LOWER({text}))"),
+        };
+        return Ok(by_rules(format!("{found} {operator}")));
+    }
+    let sql = format!("{text} {operator} {operand}");
+    // PostgreSQL의 글자는 콜레이션과 상관없이 바이트가 같아야 같다.
+    Ok(
+        if equality && column.kind == ColumnKind::Text && dialect == SqlDialect::Postgres {
+            same(sql)
+        } else {
+            by_rules(sql)
+        },
+    )
+}
+
+/// 수 열을 수로 견주면 (왼쪽 식, 수 글자).
+///
+/// 단정밀도 실수는 `0.1`과 같지 않다(`0.100000001…`). 화면에 보이는 값과 견주도록, 따옴표로 쓴 값을 열의 타입으로 바꾸는
+/// DB에는 따옴표로 쓰고 MySQL 서버에는 열을 보이는 글자로 바꿔 견준다.
+fn number_comparison(
+    filter: &RowFilter,
+    column: &ColumnInfo,
+    name: &str,
+    dialect: SqlDialect,
+) -> Option<(String, String)> {
+    let number = match (filter.number(), column.kind) {
+        (Some(number), ColumnKind::Int | ColumnKind::Float | ColumnKind::Decimal) => {
+            number.to_owned()
+        }
+        (None, ColumnKind::Float) => shown_float(filter.operand(), dialect)?,
+        _ => return None,
+    };
+    Some(match (column.kind, dialect) {
+        (ColumnKind::Float, SqlDialect::Postgres | SqlDialect::SqlServer) => {
+            (name.to_owned(), format!("'{number}'"))
+        }
+        (ColumnKind::Float, SqlDialect::MySql) if column.db_type.starts_with("float") => {
+            (format!("(CAST({name} AS CHAR) + 0)"), number)
+        }
+        _ => (name.to_owned(), number),
+    })
+}
+
+/// 화면이 십진수가 아닌 꼴로 보이는 실수(`1e+20`, `NaN`)를 그대로 썼으면 서버에 쓸 수 글자. 앱 안의 필터는 이런 글을
+/// 글자로 견주므로, 화면의 글자와 다르게 썼으면(`1e20`) `None`이다.
+fn shown_float(operand: &str, dialect: SqlDialect) -> Option<String> {
+    let value: f64 = operand.parse().ok()?;
+    if display_float(value) != operand {
+        return None;
+    }
+    if value.is_finite() || dialect == SqlDialect::Postgres {
+        Some(operand.to_owned())
+    } else {
+        // SQLite의 무한대. `NaN`은 PostgreSQL에만 있다.
+        (dialect == SqlDialect::Sqlite && value.is_infinite())
+            .then(|| if value > 0.0 { "9e999" } else { "-9e999" }.to_owned())
+    }
+}
+
+/// 넣은 값을 열의 종류로 읽은 값. 읽지 못하거나 글자로 견줄 종류면 `None`.
+fn typed_operand(
+    filter: &RowFilter,
+    kind: ColumnKind,
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) -> Option<(Value, ServerMatching)> {
+    let operand = filter.operand().trim();
+    let read = |text: &str, kind| {
+        edit_value(text, kind, dialect)
+            .ok()
+            // SQLite 방언은 읽지 못한 글을 글자로 돌려준다.
+            .filter(|value| !matches!(value, Value::Text(_)))
+    };
+    let value = match kind {
+        ColumnKind::Bool
+        | ColumnKind::Date
+        | ColumnKind::Time
+        | ColumnKind::TimeTz
+        | ColumnKind::Uuid
+        | ColumnKind::Bytes => read(operand, kind)?,
+        // 크기는 글자와 주소의 순서가 달라 글자로 견준다.
+        ColumnKind::Inet
+            if matches!(filter.op(), FilterOp::Equal | FilterOp::NotEqual)
+                && operand.parse::<IpAddr>().is_ok() =>
+        {
+            Value::Other(operand.into())
+        }
+        ColumnKind::Timestamp => read(operand, kind).or_else(|| read(&full_time(operand), kind))?,
+        ColumnKind::TimestampTz => read(operand, kind).or_else(|| {
+            match read(&full_time(operand), ColumnKind::Timestamp)? {
+                Value::Timestamp(local) => in_zone(local.micros(), zone).map(Value::TimestampTz),
+                _ => None,
+            }
+        })?,
+        _ => return None,
+    };
+    // 화면의 글자를 그대로 썼으면 앱 안의 필터도 같은 행을 고른다. 덜 쓴 날짜는 0시가 드는지가 다르고, SQL Server의
+    // `datetimeoffset`은 값마다 오프셋이 달라 글자의 순서와 시점의 순서가 다르다.
+    let mut shown = String::new();
+    value.write_plain(&mut shown, zone);
+    let mixed_offsets = kind == ColumnKind::TimestampTz && dialect == SqlDialect::SqlServer;
+    let matching = if shown == operand && !mixed_offsets {
+        ServerMatching::Same
+    } else {
+        ServerMatching::DatabaseRules
+    };
+    Some((value, matching))
+}
+
+/// 덜 쓴 시각을 0으로 채운다: `2026-12-26`, `2026-12-26 10:00`.
+fn full_time(text: &str) -> String {
+    match text.split_once(' ') {
+        None => format!("{text} 00:00:00"),
+        Some((_, time)) if time.matches(':').count() == 1 => format!("{text}:00"),
+        Some(_) => text.to_owned(),
+    }
+}
+
+/// `zone`의 시각(1970-01-01 00:00:00부터의 마이크로초)이 가리키는 시점. 오프셋은 시점마다 다를 수 있어(서머타임) 어림한
+/// 시점의 오프셋으로 한 번 더 구한다.
+fn in_zone(local_micros: i64, zone: &dyn UtcOffsetSource) -> Option<TimestampTz> {
+    let utc = |offset: i32| local_micros.checked_sub(i64::from(offset) * 1_000_000);
+    let guess = utc(zone.offset_seconds(local_micros))?;
+    utc(zone.offset_seconds(guess)).map(TimestampTz::from_micros)
+}
+
+/// 견줄 값의 SQL 글.
+fn literal(value: &Value, dialect: SqlDialect, zone: &dyn UtcOffsetSource) -> String {
+    let mut out = String::new();
+    write_compared(&mut out, value, dialect, zone);
+    out
+}
+
+/// 서버가 만드는 이 열의 글자가 세션의 시간대를 따르는지. 화면은 PC의 시간대로 보여 몇 시간씩 어긋난다. SQL Server의
+/// `datetimeoffset`은 값에 든 오프셋으로 쓴다.
+fn text_follows_session(column: &ColumnInfo, dialect: SqlDialect) -> bool {
+    dialect == SqlDialect::Postgres
+        && (column.kind == ColumnKind::TimestampTz
+            || ["timestamptz", "tstz"]
+                .iter()
+                .any(|zoned| column.db_type.contains(zoned)))
+}
+
+/// 열을 글자로 바꾸는 식. 화면에 보이는 글자([`Value::write_plain`])와 될 수 있는 대로 같게 한다.
+fn text_of(column: &ColumnInfo, name: &str, dialect: SqlDialect) -> String {
+    match (dialect, column.kind) {
+        (SqlDialect::SqlServer, ColumnKind::Text)
+            if matches!(&*column.db_type, "text" | "ntext" | "xml") =>
+        {
+            format!("CAST({name} AS nvarchar(max))")
+        }
+        (_, ColumnKind::Text) => name.to_owned(),
+        // `CAST`는 `10.0.0.1`을 `10.0.0.1/32`로 쓴다. `FORMAT`은 화면처럼 쓰고 NULL은 빈 글자로 쓴다.
+        (SqlDialect::Postgres, ColumnKind::Inet) => {
+            format!("CASE WHEN {name} IS NOT NULL THEN FORMAT('%s', {name}) END")
+        }
+        (SqlDialect::Postgres, _) => format!("CAST({name} AS text)"),
+        (SqlDialect::MySql, ColumnKind::Bytes) => {
+            format!("CONCAT(_utf8mb4 X'5C78', LOWER(HEX({name})))")
+        }
+        (SqlDialect::MySql, _) => format!("CAST({name} AS CHAR)"),
+        // SQLite의 `HEX(NULL)`은 빈 글자다.
+        (SqlDialect::Sqlite, ColumnKind::Bytes) => {
+            format!("CASE WHEN {name} IS NOT NULL THEN '\\x' || LOWER(HEX({name})) END")
+        }
+        (SqlDialect::Sqlite, _) => format!("CAST({name} AS TEXT)"),
+        (SqlDialect::SqlServer, ColumnKind::Bool) => {
+            format!("CASE {name} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END")
+        }
+        (SqlDialect::SqlServer, ColumnKind::Bytes) => {
+            format!("('\\x' + LOWER(CONVERT(varchar(max), CAST({name} AS varbinary(max)), 2)))")
+        }
+        // 121은 `2026-12-26 10:00:00.000` 꼴이다. 기본 꼴은 `Dec 26 2026 10:00AM`이다.
+        (
+            SqlDialect::SqlServer,
+            ColumnKind::Date | ColumnKind::Time | ColumnKind::Timestamp | ColumnKind::TimestampTz,
+        ) => format!("CONVERT(nvarchar(50), {name}, 121)"),
+        // 2는 소수 네 자리까지 쓴다. 기본 꼴은 두 자리다.
+        (SqlDialect::SqlServer, ColumnKind::Decimal) if column.db_type.ends_with("money") => {
+            format!("CONVERT(nvarchar(50), {name}, 2)")
+        }
+        (SqlDialect::SqlServer, _) => format!("CAST({name} AS nvarchar(4000))"),
+    }
+}
+
+impl Statement<'_> {
+    /// 감싸서 서버에서 정렬하고 필터할 수 있는 문장인지([`server_view_sql`]).
+    fn wraps(&self) -> bool {
+        if self.dialect == SqlDialect::SqlServer {
+            return self.is(0, "SELECT") && self.is_read() && self.fits_tsql_subquery();
+        }
+        let main = if self.is(0, "WITH") {
+            match self.with_main(1, self.tokens.len()) {
+                Some(main) => main,
+                None => return false,
+            }
+        } else {
+            0
+        };
+        self.is_any(main, &["SELECT", "VALUES", "TABLE"]) && self.is_read() && !self.locks_rows()
+    }
+
+    /// T-SQL의 `SELECT`가 괄호 안에 들어갈 수 있는지. `ORDER BY`는 `TOP`이나 `OFFSET`과 함께만 쓸 수 있고, `FOR XML`·
+    /// `FOR JSON`·`FOR BROWSE`와 `OPTION`은 쓸 수 없다. `FOR SYSTEM_TIME`은 테이블에 붙는 말이라 된다.
+    fn fits_tsql_subquery(&self) -> bool {
+        let outer = |word: &str| {
+            self.same_depth(0, self.tokens.len())
+                .any(|index| self.is(index, word))
+        };
+        let shapes_output = self
+            .same_depth(0, self.tokens.len())
+            .any(|index| self.is(index, "FOR") && !self.is(index + 1, "SYSTEM_TIME"));
+        !shapes_output && !outer("OPTION") && (!outer("ORDER") || outer("TOP") || outer("OFFSET"))
+    }
+
+    /// 행을 잠그는 절(`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, MySQL `LOCK IN SHARE MODE`)이
+    /// 어디든 있는지.
+    pub(super) fn locks_rows(&self) -> bool {
+        (0..self.tokens.len()).any(|index| {
+            (self.is(index, "FOR") && self.is_any(index + 1, &["UPDATE", "SHARE", "NO", "KEY"]))
+                || (self.is(index, "LOCK")
+                    && self.is(index + 1, "IN")
+                    && self
+                        .tokens
+                        .get(index + 2)
+                        .is_some_and(|token| token.kind == TokenKind::Word))
+        })
+    }
+}

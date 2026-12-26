@@ -1,6 +1,10 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
+#[path = "../../../core/tests/common/server_filter.rs"]
+mod server_filter;
+
 use std::time::{Duration, Instant};
 
 use common::{
@@ -8,8 +12,9 @@ use common::{
     wait_until,
 };
 use dadb_core::{
-    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, FixedOffset, QueryError,
-    SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, write_sql_literal,
+    ChunkLimit, ClientCopy, ColumnKind, Connection, Execution, FilterOp, FixedOffset, QueryError,
+    RowFilter, ServerView, SortDirection, SqlDialect, Value, insert_prefix, server_view_sql,
+    write_sql_literal,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -402,17 +407,21 @@ async fn server_sorted(
     col: usize,
     direction: SortDirection,
 ) -> Vec<Vec<Value>> {
-    let columns = match conn
-        .execute(base)
-        .await
-        .expect("원래 문장이 실행되어야 한다")
-    {
-        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
-        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    let rows = server_filter::read(conn, base).await;
+    let columns = rows.columns();
+    let view = ServerView {
+        sort: Some((col, direction)),
+        ..ServerView::default()
     };
-    let sql = server_sort_sql(base, SqlDialect::Postgres, &columns, col, direction)
-        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
-    all_rows(conn, &sql).await
+    let server = server_view_sql(
+        base,
+        SqlDialect::Postgres,
+        columns,
+        &view,
+        &FixedOffset::UTC,
+    )
+    .unwrap_or_else(|gap| panic!("감쌀 수 있어야 한다: {gap:?} {base}"));
+    all_rows(conn, &server.sql).await
 }
 
 /// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `TABLE`, `WITH`)를 서버가 받아 정렬한다(#82).
@@ -460,6 +469,82 @@ async fn server_sort_sql_runs_on_postgres() {
     )
     .await;
     assert_eq!(first(&rows), Some(Value::Int(3)));
+}
+
+/// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_filter_matches_app_filter() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    command(
+        conn,
+        "CREATE TABLE f (id int, \"이름\" text, \"Code\" char(4), r real, d double precision,
+            n numeric, big bigint, flag bool, day date, at timestamp, tz timestamptz, tm time,
+            tmz timetz, u uuid, raw bytea, j jsonb, js json, ia int[], span interval, ip inet,
+            zones tstzrange)",
+    )
+    .await;
+    command(
+        conn,
+        r#"INSERT INTO f VALUES
+          (1, 'apple', 'ab', 0.1, 0.1, 1.50, 9007199254740993, true, '2026-12-25',
+           '2026-12-25 23:59:59', '2026-12-25 23:30:00+00', '09:00', '09:00+09',
+           'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '\x00ff', '{"a": 1}', '{"a":1}', '{1,2}',
+           '1 day', '10.0.0.1', '[2026-01-01,)'),
+          (2, E'it''s 50%_ \\ "x"', 'cd', 2.5, 1e20, 2, -5, false, '2026-12-26',
+           '2026-12-26 00:00:00', '2026-12-26 00:00:00+09', '10:30:00.5', '10:30+09',
+           'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '\x0aff', '{"b": 2}', '{"b" : 2}', '{3}',
+           '2 days', '10.0.0.2', '[2026-01-01,2026-02-01)'),
+          (3, '김철수', 'ef', 'NaN', 'Infinity', 'NaN', 0, NULL, '2027-01-01',
+           '2027-01-01 12:34:56.789', '2027-01-01 12:34:56.789+09', '23:59:59', '23:59:59+09',
+           NULL, '', '[]', 'null', '{}', '3 days', '::1', 'empty'),
+          (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+    )
+    .await;
+    let seoul = FixedOffset::from_seconds(9 * 3600);
+    // 세션의 시간대는 PC와 다르다.
+    command(conn, "SET TIME ZONE 'America/New_York'").await;
+
+    let (differing, refused) =
+        server_filter::differences(conn, SqlDialect::Postgres, "SELECT * FROM f", &seoul).await;
+
+    assert_eq!(differing, Vec::<String>::new());
+    assert_eq!(
+        refused,
+        ["tz", "zones"],
+        "세션의 시간대로 쓴 글자는 옮기지 않는다"
+    );
+
+    // 덜 쓴 날짜는 PC의 시간대로 읽는다. 1행은 한국 시간으로 26일 08:30이다.
+    let columns = server_filter::read(conn, "SELECT * FROM f").await;
+    let columns = columns.columns();
+    for (operand, expected) in [
+        ("2026-12-26", vec![1, 2, 3]),
+        ("2026-12-26 08:00", vec![1, 3]),
+    ] {
+        let filter = RowFilter::new(10, FilterOp::GreaterOrEqual, operand, columns[10].kind)
+            .expect("만들 수 있다");
+        let view = ServerView {
+            filters: vec![filter],
+            sort: Some((0, SortDirection::Ascending)),
+        };
+        let rows = server_filter::on_server(
+            conn,
+            SqlDialect::Postgres,
+            "SELECT * FROM f",
+            columns,
+            &view,
+            &seoul,
+        )
+        .await;
+        assert_eq!(
+            server_filter::column(&rows, 0).cloned().collect::<Vec<_>>(),
+            expected.into_iter().map(Value::Int).collect::<Vec<_>>(),
+            "{operand}"
+        );
+    }
 }
 
 /// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.

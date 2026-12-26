@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
-use dadb_core::TransactionStatus;
+use dadb_core::{ColumnInfo, ServerMatching, ServerView, TransactionStatus};
 use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
@@ -58,9 +58,9 @@ impl ConnectLabel {
 pub enum RunOrigin {
     /// 에디터 글. 서버 에러 위치로 에디터 커서를 옮긴다.
     Editor,
-    /// 결과의 `서버에서 정렬`. 실행한 글은 원래 문장을 감싼 것이라 에러 위치가 에디터 글의 위치가 아니다.
-    ServerSort(ServerSort),
-    /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬했으면 감싼 글)이라
+    /// 결과의 `서버에서 정렬`·`서버에서 필터`. 실행한 글은 원래 문장을 감싼 것이라 에러 위치가 에디터 글의 위치가 아니다.
+    Server(ServerRun),
+    /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬·필터했으면 감싼 글)이라
     /// 에러 위치가 에디터 글의 위치가 아니다.
     Export(RerunExport),
 }
@@ -68,10 +68,8 @@ pub enum RunOrigin {
 /// 다시 실행해 내보내는 실행(#83). 결과는 표에 붙이지 않고, 열 정보가 오면 바로 파일에 쓴다.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RerunExport {
-    /// 원래 문장. 서버에서 정렬한 결과를 다시 실행해도 다음 정렬·내보내기의 바탕은 감싼 글이 아니라 이 문장이다.
-    pub base: String,
-    /// 서버에서 정렬한 결과면 그 안내.
-    pub notice: Option<String>,
+    /// 원래 문장과 서버에 건 것. 다시 실행해도 다음 정렬·필터·내보내기의 바탕은 감싼 글이 아니라 이것이다.
+    pub source: ServerRun,
     /// 쓸 파일과 방법. 결과 패널만 읽는다.
     pub file: Arc<RerunFile>,
 }
@@ -83,20 +81,36 @@ pub struct RerunExportRequested {
     pub export: RerunExport,
 }
 
-/// 서버에서 정렬해 다시 받는 실행(#82).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerSort {
-    /// 감싼 원래 문장. 그 결과를 다시 정렬해 서버에 맡기면 감싼 글이 아니라 이 문장을 감싼다.
-    pub base: String,
-    /// 결과에 보일 안내(`서버에서 정렬했다(이름 내림차순)`).
-    pub notice: String,
+/// 결과를 낸 문장과 서버가 그 결과에 건 정렬·필터(#82, #159).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRun {
+    /// 감싸기 전 원래 문장. 그 결과를 다시 서버로 보내면 감싼 글이 아니라 이 문장을 감싼다.
+    pub statement: String,
+    /// 서버에 걸 때의 결과 열. 원래 문장을 그대로 실행했으면 비었다.
+    pub columns: Arc<[ColumnInfo]>,
+    /// 서버에 건 필터와 정렬. 비었으면 원래 문장 그대로 실행했다.
+    pub view: ServerView,
+    /// 서버의 조건이 앱 안의 필터와 같게 걸리는지.
+    pub matching: ServerMatching,
 }
 
-/// 결과 패널이 서버에서 정렬해 달라고 한다(#82). `sql`은 원래 문장을 감싼 글이다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerSortRequested {
+impl ServerRun {
+    /// `statement`를 그대로 실행했다.
+    pub fn plain(statement: String) -> Self {
+        Self {
+            statement,
+            columns: Arc::from([]),
+            view: ServerView::default(),
+            matching: ServerMatching::Same,
+        }
+    }
+}
+
+/// 결과 패널이 서버에서 정렬하고 필터해 달라고 한다. `sql`은 원래 문장을 감싼 글이다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRunRequested {
     pub sql: String,
-    pub sort: ServerSort,
+    pub run: ServerRun,
 }
 
 /// 연결 하나의 마지막 실행. 서버 에러 위치로 커서를 옮기고, 실행 중인 문장을 찾을 때 쓴다. 세션은 실행을

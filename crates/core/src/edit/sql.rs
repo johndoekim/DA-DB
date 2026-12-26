@@ -399,12 +399,7 @@ pub(crate) enum KeyMatch {
     Column,
 }
 
-/// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값은 `matching`대로 견준다.
-///
-/// 키 값은 열의 타입으로 바뀌게 쓴다.
-/// - `PostgreSQL`과 T-SQL의 실수는 글자로 쓴다. `0.1`은 배정밀도로 견주어 `real` 열의 값과 다르다.
-/// - T-SQL의 ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
-///   쓰지 못하고 테이블을 다 읽는다.
+/// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값은 `matching`대로 견준다. 값은 [`write_compared`]로 쓴다.
 pub(crate) fn write_key(
     out: &mut String,
     pairs: &[(&str, &Value)],
@@ -416,24 +411,39 @@ pub(crate) fn write_key(
         out.push_str(if index == 0 { " WHERE " } else { " AND " });
         out.push_str(&quote_identifier(name, dialect));
         out.push_str(" = ");
-        let start = out.len();
-        write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
-        match (dialect, value) {
-            (SqlDialect::Sqlite, Value::Text(_)) if matching == KeyMatch::Bytes => {
-                out.push_str(" COLLATE BINARY");
-            }
-            (SqlDialect::Postgres | SqlDialect::SqlServer, Value::Float(value))
-                if value.is_finite() =>
-            {
-                out.insert(start, '\'');
-                out.push('\'');
-            }
-            (SqlDialect::SqlServer, Value::Text(text))
-                if text.is_ascii() && out[start..].starts_with("N'") =>
-            {
-                out.remove(start);
-            }
-            _ => {}
+        write_compared(out, value, dialect, zone);
+        if let (SqlDialect::Sqlite, Value::Text(_), KeyMatch::Bytes) = (dialect, value, matching) {
+            out.push_str(" COLLATE BINARY");
         }
+    }
+}
+
+/// 열과 견줄 값을 쓴다.
+///
+/// 값은 열의 타입으로 바뀌게 쓴다.
+/// - `PostgreSQL`과 T-SQL의 실수는 글자로 쓴다. `0.1`은 배정밀도로 견주어 `real` 열의 값과 다르다.
+/// - T-SQL의 ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
+///   쓰지 못하고 테이블을 다 읽는다.
+pub(crate) fn write_compared(
+    out: &mut String,
+    value: &Value,
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) {
+    let start = out.len();
+    write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
+    match (dialect, value) {
+        (SqlDialect::Postgres | SqlDialect::SqlServer, Value::Float(value))
+            if value.is_finite() =>
+        {
+            out.insert(start, '\'');
+            out.push('\'');
+        }
+        (SqlDialect::SqlServer, Value::Text(text))
+            if text.is_ascii() && out[start..].starts_with("N'") =>
+        {
+            out.remove(start);
+        }
+        _ => {}
     }
 }

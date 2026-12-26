@@ -19,7 +19,7 @@ use crate::main_view::MainView;
 const ROWS: &str = "select fake rows 2500";
 
 fn wrapped(base: &str, order: &str) -> String {
-    format!("SELECT * FROM (\n{base}\n) AS dadb_sorted ORDER BY {order}")
+    format!("SELECT * FROM (\n{base}\n) AS dadb_result ORDER BY {order}")
 }
 
 /// `서버에서 정렬`을 누르고, 감싼 글을 보내 첫 응답을 받을 때까지 돌린다.
@@ -32,7 +32,7 @@ fn server_sort(
     let sent = executed(state).len();
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .expect("창이 열려 있다");
-    click(cx, handle, "server-sort");
+    click(cx, handle, "server-view");
     settle(cx, |cx| {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .expect("창이 열려 있다");
@@ -48,10 +48,10 @@ fn editor_cursor(cx: &mut TestAppContext, view: &Entity<MainView>) -> (u32, u32)
 fn server_sort_reruns_wrapped_statement(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = connected(cx);
     run_sql(cx, handle, &view, ROWS);
-    assert!(!exists(cx, handle, "server-sort"), "정렬하지 않으면 없다");
+    assert!(!exists(cx, handle, "server-view"), "정렬하지 않으면 없다");
 
     click_sort(cx, handle, 0); // 내림차순
-    assert!(exists(cx, handle, "server-sort"));
+    assert!(exists(cx, handle, "server-view"));
     server_sort(cx, handle, &view, &state);
 
     assert_eq!(executed(&state).last(), Some(&wrapped(ROWS, "1 DESC")));
@@ -61,7 +61,7 @@ fn server_sort_reruns_wrapped_statement(cx: &mut TestAppContext) {
         Some("서버에서 정렬했습니다(id 내림차순)")
     );
     assert!(
-        !exists(cx, handle, "server-sort"),
+        !exists(cx, handle, "server-view"),
         "서버에서 받은 결과는 아직 정렬하지 않았다"
     );
     assert_eq!(editor_text(cx, &view), ROWS, "에디터 글은 그대로다");
@@ -111,18 +111,18 @@ fn server_sort_is_offered_only_for_wrappable_last_result(cx: &mut TestAppContext
     let (handle, view, _, _fx) = connected(cx);
     run_sql(cx, handle, &view, "fake rows 2500");
     click_sort(cx, handle, 0);
-    assert!(!exists(cx, handle, "server-sort"));
+    assert!(!exists(cx, handle, "server-view"));
 
     run_all_statements(cx, handle, &view, "select fake rows 5; select fake rows 7");
     click_sort(cx, handle, 0);
-    assert!(exists(cx, handle, "server-sort"));
+    assert!(exists(cx, handle, "server-view"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("result-tabs").click(0usize, cx);
     })
     .expect("창이 열려 있다");
     click_sort(cx, handle, 0);
-    assert!(!exists(cx, handle, "server-sort"), "앞 문장 탭");
+    assert!(!exists(cx, handle, "server-view"), "앞 문장 탭");
 }
 
 /// 읽기 전용 연결에서도 된다(감싼 글은 읽기다).
@@ -146,7 +146,7 @@ fn failed_server_sort_keeps_editor_cursor(cx: &mut TestAppContext) {
     run_sql(cx, handle, &view, ROWS);
     let cursor = editor_cursor(cx, &view);
     click_sort(cx, handle, 0);
-    state.refuse_server_sort.store(true, Ordering::SeqCst);
+    state.refuse_server_view.store(true, Ordering::SeqCst);
 
     server_sort(cx, handle, &view, &state);
     assert!(
