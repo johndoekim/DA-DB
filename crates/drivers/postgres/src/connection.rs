@@ -7,10 +7,11 @@ use std::sync::Arc;
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
-    GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName,
-    OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch,
-    Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
+    FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
+    OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus,
+    TransactionWatch, Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr,
+    tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -413,6 +414,10 @@ impl Connection for PgConnection {
         relation: &str,
     ) -> Result<Vec<ReferencingKey>, QueryError> {
         catalog::referencing_keys(&self.client, &self.cancel, schema, relation).await
+    }
+
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError> {
+        catalog::find_names(&self.client, &self.cancel, query).await
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

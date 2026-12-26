@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog, NameScope, ObjectGroup,
-    ObjectInfo, ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, ServerError, ServerMessage, SqlDialect,
-    TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
+    Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog, NameQuery,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, QueryError, ReferencingKey,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
+    ServerMessage, SqlDialect, TransactionStatus, TransactionWatch, Transport, Value,
+    is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -560,6 +561,10 @@ impl Connection for MySqlConnection {
         relation: &str,
     ) -> Result<Vec<ReferencingKey>, QueryError> {
         catalog::referencing_keys(self, schema, relation).await
+    }
+
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError> {
+        catalog::find_names(self, query).await
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

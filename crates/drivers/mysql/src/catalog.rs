@@ -11,9 +11,10 @@ use std::fmt::Write as _;
 
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution,
-    ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind,
-    SchemaInfo, TriggerEvent, TriggerTiming, Value, sort_objects, tr,
+    ForeignTarget, FoundKind, FoundName, GroupParent, IndexKey, NameQuery, NameScope, Nullability,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationInfo,
+    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, Value, rank_names,
+    sort_objects, tr,
 };
 
 use crate::connection::MySqlConnection;
@@ -37,11 +38,32 @@ const ROWS: ChunkLimit = ChunkLimit {
 
 /// 이름을 SQL에 넣을 리터럴.
 pub(crate) fn name_literal(name: &str) -> String {
-    let mut hex = String::with_capacity(name.len() * 2);
-    for byte in name.bytes() {
+    collated_literal(name, "utf8mb4_bin")
+}
+
+fn collated_literal(text: &str, collation: &str) -> String {
+    let mut hex = String::with_capacity(text.len() * 2);
+    for byte in text.bytes() {
         let _ = write!(hex, "{byte:02X}");
     }
-    format!("CONVERT(X'{hex}' USING utf8mb4) COLLATE utf8mb4_bin")
+    format!("CONVERT(X'{hex}' USING utf8mb4) COLLATE {collation}")
+}
+
+/// 이름 찾기(#168)의 `WHERE` 뒤. `schema`와 `name`은 스키마와 이름의 칸이다. 시스템 DB는 [`SCHEMAS_SQL`]처럼 뺀다.
+///
+/// `information_schema`의 이름 칸은 서버와 버전마다 정렬이 다르고 어떤 것은 정렬을 못 박아 두었다. 같은 정렬로 바꿔 견준다.
+fn named_like(schema: &str, name: &str, query: NameQuery<'_>) -> String {
+    const COLLATION: &str = "utf8mb4_general_ci";
+    let text = collated_literal(query.text, COLLATION);
+    let name = format!("CONVERT({name} USING utf8mb4) COLLATE {COLLATION}");
+    let limit = query.limit;
+    format!(
+        "{schema} NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
+         AND LOCATE({text}, {name}) > 0 \
+         ORDER BY CASE WHEN {name} = {text} THEN 0 WHEN LOCATE({text}, {name}) = 1 THEN 1 ELSE 2 END, \
+                  {name}, {schema} \
+         LIMIT {limit}"
+    )
 }
 
 fn relations_sql(schema: &str) -> String {
@@ -143,6 +165,86 @@ pub(crate) async fn columns(
         .iter()
         .filter_map(|row| column_meta(row, cell(row, 4).unwrap_or_default()))
         .collect())
+}
+
+/// 이름 찾기(#168). 종류마다 따로 묻는다. 한 문장으로 이으면 `information_schema`의 칸마다 정렬이 달라 서버가 거절할 수
+/// 있다.
+pub(crate) async fn find_names(
+    conn: &mut MySqlConnection,
+    query: NameQuery<'_>,
+) -> Result<Vec<FoundName>, QueryError> {
+    let relations = format!(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE {}",
+        named_like("TABLE_SCHEMA", "TABLE_NAME", query)
+    );
+    let mut found: Vec<FoundName> = text_rows(conn, &relations)
+        .await?
+        .iter()
+        .filter_map(|row| {
+            let kind = relation_kind(cell(row, 2).unwrap_or_default())?;
+            found_name(row, FoundKind::Relation(kind))
+        })
+        .collect();
+
+    // MariaDB의 `PACKAGE`는 함수도 프로시저도 아니다. 같은 스키마에 이름이 하나라 인자는 필요 없다.
+    let routines = format!(
+        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+         WHERE ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE') AND {}",
+        named_like("ROUTINE_SCHEMA", "ROUTINE_NAME", query)
+    );
+    found.extend(text_rows(conn, &routines).await?.iter().filter_map(|row| {
+        let kind = match cell(row, 2) {
+            Some("PROCEDURE") => RoutineKind::Procedure,
+            _ => RoutineKind::Function,
+        };
+        let arguments = None;
+        found_name(row, FoundKind::Routine { kind, arguments })
+    }));
+
+    let columns = format!(
+        "SELECT TABLE_SCHEMA, COLUMN_NAME, TABLE_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+         WHERE {}",
+        named_like("TABLE_SCHEMA", "COLUMN_NAME", query)
+    );
+    let columns = text_rows(conn, &columns).await?;
+    if !columns.is_empty() {
+        let views = views(conn).await?;
+        found.extend(columns.iter().filter_map(|row| {
+            let (schema, relation) = (cell(row, 0)?, cell(row, 2)?);
+            let is_view = views
+                .iter()
+                .any(|view| cell(view, 0) == Some(schema) && cell(view, 1) == Some(relation));
+            let column = FoundKind::Column {
+                relation: relation.into(),
+                relation_kind: if is_view {
+                    RelationKind::View
+                } else {
+                    RelationKind::Table
+                },
+                type_name: cell(row, 3).unwrap_or_default().into(),
+            };
+            found_name(row, column)
+        }));
+    }
+    rank_names(&mut found, query);
+    Ok(found)
+}
+
+/// 모든 뷰의 스키마와 이름. `information_schema.COLUMNS`는 테이블의 열인지 뷰의 열인지 알려 주지 않는다. `TABLES`와 이으면
+/// 옛 서버가 테이블마다 파일을 다시 연다.
+async fn views(conn: &mut MySqlConnection) -> Result<Vec<TextRow>, QueryError> {
+    let sql = "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES \
+               WHERE TABLE_TYPE = 'VIEW'";
+    text_rows(conn, sql).await
+}
+
+/// 앞 두 칸이 스키마와 이름인 줄.
+fn found_name(row: &[Option<Box<str>>], kind: FoundKind) -> Option<FoundName> {
+    Some(FoundName {
+        schema: cell(row, 0)?.into(),
+        name: cell(row, 1)?.into(),
+        kind,
+    })
 }
 
 /// `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_KEY`로 시작하는 줄의 열 정보. 관계 정보(`ddl.rs`)도 쓴다.

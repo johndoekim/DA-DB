@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, TransactionStatus};
-use gpui_kit::{Entity, Task};
+use gpui_kit::{Entity, SharedString, Task};
 
 use crate::catalog_model::CatalogModel;
 use crate::result_panel::RerunFile;
@@ -251,6 +251,20 @@ pub struct LiveConnection {
     pub settings: SessionSettings,
 }
 
+/// 연결 하나를 가리키는 창(#168)이 보일 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionPlace {
+    pub key: LiveKey,
+    pub name: SharedString,
+    pub tag: ConnectionTag,
+}
+
+impl ConnectionPlace {
+    pub fn is_production(&self) -> bool {
+        self.tag == ConnectionTag::Production
+    }
+}
+
 /// 에디터 연결의 세션 설정(`search_path`, 고른 DB, 임시 테이블 등)이 연결할 때 그대로인지. 바뀌었으면 같은 문장이 트리
 /// 연결에서 다른 테이블이나 다른 행을 볼 수 있다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -286,6 +300,15 @@ impl LiveConnection {
     /// 화면에 보일 이름과 지금 쓰는 DB([`ConnectLabel::shown`]).
     pub fn shown_name(&self) -> String {
         self.label.shown(self.database().as_deref())
+    }
+
+    /// 창에 보일 이 연결의 이름과 운영 표시.
+    pub fn place(&self) -> ConnectionPlace {
+        ConnectionPlace {
+            key: self.key,
+            name: self.shown_name().into(),
+            tag: self.label.tag,
+        }
     }
 
     /// 연결됐거나 연결 중이다. 실패했거나 끊긴 연결은 아니다.

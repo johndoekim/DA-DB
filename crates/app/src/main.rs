@@ -61,6 +61,7 @@ mod run_text;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
+mod server_search;
 mod session;
 mod settings;
 mod settings_dialog;

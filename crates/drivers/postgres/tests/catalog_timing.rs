@@ -3,6 +3,9 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/find.rs"]
+#[allow(dead_code, reason = "여기서는 시간만 잰다")]
+mod find;
 
 use common::NetConfig as _;
 
@@ -142,7 +145,7 @@ async fn connect_and_catalog_timing() {
              CREATE PROCEDURE make_big(n int) LANGUAGE plpgsql AS $$
              BEGIN
                FOR i IN 1..n LOOP
-                 EXECUTE format('CREATE TABLE big.%I (c01 int, c02 int)', 't' || lpad(i::text, 5, '0'));
+                 EXECUTE format('CREATE TABLE big.%I (id int, c02 int)', 't' || lpad(i::text, 5, '0'));
                  IF i % 500 = 0 THEN COMMIT; END IF;
                END LOOP;
              END $$;
@@ -204,6 +207,7 @@ async fn connect_and_catalog_timing() {
         functions.push(start.elapsed());
         assert_eq!(listed.len(), FUNCTIONS + 1);
     }
+    println!("{}", find::name_times(conn.as_mut(), "t05000").await);
     let (details, ddl, ddl_bytes) = wide_timing(conn.as_mut()).await;
 
     println!(

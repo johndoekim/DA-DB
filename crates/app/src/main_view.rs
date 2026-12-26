@@ -88,6 +88,7 @@ use crate::run_guard::{
     statements_to_check,
 };
 use crate::run_text::RunText;
+use crate::server_search::ServerSearch;
 use crate::session::{
     self, ESTIMATE_AS_READ, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle,
     SessionOptions, SetModeError,
@@ -118,6 +119,7 @@ mod linked;
 mod make_sql;
 mod parameters;
 mod plan;
+mod server_search;
 mod total;
 mod update_note;
 
@@ -156,6 +158,8 @@ gpui_kit::actions!(
         OpenHistory,
         /// 고른 탭의 에디터 글 전체를 실행한다(#81, DBeaver "스크립트 실행"과 같은 Alt+X).
         RunScript,
+        /// 서버에서 찾기 창을 연다(#168).
+        FindOnServer,
         /// 설정 창을 연다(#84).
         OpenSettings,
         /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
@@ -195,6 +199,12 @@ const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
 #[cfg(not(target_os = "macos"))]
 const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
 
+/// 서버에서 찾기 창 단축키(#168).
+#[cfg(target_os = "macos")]
+const FIND_KEY: &str = "cmd-p";
+#[cfg(not(target_os = "macos"))]
+const FIND_KEY: &str = "ctrl-p";
+
 /// 설정 창 단축키와 그 화면 문구(#84). 다른 편집기와 같은 키다.
 #[cfg(target_os = "macos")]
 const SETTINGS_KEY: (&str, &str) = ("cmd-,", "Cmd+,");
@@ -207,7 +217,7 @@ const RAIL_WIDTH: Pixels = px(32.);
 const EXPAND_LABEL: Text = Text::new("연결 패널 펴기", "Expand connection panel");
 
 /// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
-/// 값 패널(F7, 레코드 보기 Shift+F7), 설정 창.
+/// 값 패널(F7, 레코드 보기 Shift+F7), 서버에서 찾기 창, 설정 창.
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     crate::confirm_dialog::bind_keys(cx);
@@ -230,6 +240,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
+        KeyBinding::new(FIND_KEY, FindOnServer, Some(KEY_CONTEXT)),
         KeyBinding::new(SETTINGS_KEY.0, OpenSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
         KeyBinding::new(PLAN_KEY, ShowPlan, Some(KEY_CONTEXT)),
@@ -489,6 +500,8 @@ pub struct MainView {
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
     /// 연결된 행 열기(#158).
     linked: linked::Linked,
+    /// 마지막으로 연 서버에서 찾기 창(#168). 닫아도 남아, 다시 열면 앞에서 찾은 것이 보인다.
+    server_search: Option<Entity<ServerSearch>>,
     /// SQL의 이름에서 정의를 여는 일(#167).
     definition: definition::Definitions,
     /// 열을 묻는 중인 틀(#164).
@@ -606,6 +619,7 @@ impl MainView {
             history_writer,
             history_view: None,
             linked: linked::Linked::default(),
+            server_search: None,
             definition: definition::Definitions::default(),
             templates: Vec::new(),
             object_panel: None,
@@ -701,6 +715,7 @@ impl MainView {
             }
             PanelEvent::InsertTemplate(request) => self.insert_template(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
+            PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), window, cx),
             PanelEvent::Import => self.open_import(window, cx),
             PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
             PanelEvent::FoldersChanged => self.folders_changed(cx),
@@ -4075,6 +4090,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::commit_transaction))
             .on_action(cx.listener(Self::rollback_transaction))
             .on_action(cx.listener(Self::open_history))
+            .on_action(cx.listener(Self::find_on_server))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::show_plan))
@@ -5030,6 +5046,7 @@ mod tests {
     mod selection_stats;
     mod server_filter;
     mod server_messages;
+    mod server_search;
     mod server_sort;
     mod settings;
     mod several_results;
@@ -10975,11 +10992,10 @@ mod tests {
         let (handle, view, state, _fx) = connected(cx);
         wait_tree(cx, handle, &view);
 
-        // 연결, 편집, 복제, 삭제, 끊기, 새로고침
-        menu_item(cx, handle, ("conn-item", 0usize), 5);
+        menu_named(cx, handle, ("conn-item", 0usize), "새로고침");
         settle(cx, |_| calls(&state, "schemas") == 2);
 
-        menu_item(cx, handle, ("conn-item", 0usize), 1);
+        menu_named(cx, handle, ("conn-item", 0usize), "편집");
         settle(cx, |cx| exists(cx, handle, "conn-form-save"));
     }
 

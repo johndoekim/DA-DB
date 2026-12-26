@@ -242,6 +242,11 @@ impl CatalogTree {
         }
     }
 
+    /// 부모마다의 객체 묶음 표.
+    pub fn groups(&self) -> GroupTable {
+        self.groups
+    }
+
     /// 객체 묶음 표를 넣는다. 트리 연결을 맺으면, 관계 목록을 불러오기 전에 넣는다.
     pub fn set_groups(&mut self, groups: GroupTable) {
         self.groups = groups;
@@ -660,6 +665,7 @@ impl CatalogTree {
             | Loaded::Details(_)
             | Loaded::EditTarget(_)
             | Loaded::Links(_)
+            | Loaded::Names(_)
             | Loaded::RowCount(_) => {
                 return;
             }

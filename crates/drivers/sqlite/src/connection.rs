@@ -5,9 +5,9 @@ use std::sync::mpsc::Sender;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
-    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode,
-    QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
-    SchemaInfo, SqlDialect, TransactionWatch, Transport, begins_implicitly,
+    DdlTarget, Execution, FoundName, GroupParent, NameQuery, NameScope, ObjectGroup, ObjectInfo,
+    ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
+    ResultStream, SchemaInfo, SqlDialect, TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -184,6 +184,12 @@ impl Connection for SqliteConnection {
     ) -> Result<Vec<ReferencingKey>, QueryError> {
         let (schema, relation) = (schema.to_owned(), relation.to_owned());
         self.lookup(move |conn| catalog::referencing_keys(conn, &schema, &relation))
+            .await
+    }
+
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError> {
+        let (text, limit) = (query.text.to_owned(), query.limit);
+        self.lookup(move |conn| catalog::find_names(conn, NameQuery { text: &text, limit }))
             .await
     }
 

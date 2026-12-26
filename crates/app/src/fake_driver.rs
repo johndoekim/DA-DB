@@ -77,11 +77,13 @@ use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo, ColumnKey,
     ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
     CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver, Execution,
-    GroupLevel, GroupParent, MessageLog, NameScope, NetworkDefaults, Nullability, ObjectGroup,
-    ObjectInfo, ObjectScope, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
-    ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
-    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
+    FoundKind, FoundName, GroupLevel, GroupParent, MessageLog, NameQuery, NameScope,
+    NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
+    RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError, ServerMessage,
+    SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode,
+    TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
+    rank_names,
 };
 use tokio::sync::Notify;
 
@@ -131,6 +133,61 @@ impl FakeCatalog {
             referencing: HashMap::new(),
             name_scopes: HashMap::new(),
         }
+    }
+
+    /// 이름에 `text`가 든 관계, 열, 함수.
+    fn names_with(&self, text: &str) -> Vec<FoundName> {
+        let lower = text.to_lowercase();
+        let matches = |name: &str| name.to_lowercase().contains(&lower);
+        let kind_of = |schema: &str, relation: &str| {
+            self.relations
+                .get(schema)?
+                .iter()
+                .find(|info| &*info.name == relation)
+                .map(|info| info.kind)
+        };
+        let relations = self.relations.iter().flat_map(|(schema, relations)| {
+            relations.iter().map(|relation| FoundName {
+                schema: schema.as_str().into(),
+                name: relation.name.clone(),
+                kind: FoundKind::Relation(relation.kind),
+            })
+        });
+        let columns = self
+            .columns
+            .iter()
+            .flat_map(|((schema, relation), columns)| {
+                let relation_kind = kind_of(schema, relation).unwrap_or(RelationKind::Table);
+                columns.iter().map(move |column| FoundName {
+                    schema: schema.as_str().into(),
+                    name: column.name.clone(),
+                    kind: FoundKind::Column {
+                        relation: relation.as_str().into(),
+                        relation_kind,
+                        type_name: column.type_name.clone(),
+                    },
+                })
+            });
+        let routines = self.objects.iter().flat_map(|((schema, _, _), objects)| {
+            objects.iter().filter_map(|object| {
+                let ObjectDetail::Routine { kind, arguments } = &object.detail else {
+                    return None;
+                };
+                Some(FoundName {
+                    schema: schema.as_str().into(),
+                    name: object.name.clone()?,
+                    kind: FoundKind::Routine {
+                        kind: *kind,
+                        arguments: Some(arguments.clone()),
+                    },
+                })
+            })
+        });
+        relations
+            .chain(columns)
+            .chain(routines)
+            .filter(|found| matches(&found.name))
+            .collect()
     }
 
     /// `target`의 DDL을 넣는다.
@@ -968,6 +1025,13 @@ impl Connection for FakeConnection {
             .get(&(schema.to_owned(), relation.to_owned()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError> {
+        self.catalog_call(format!("names:{}", query.text)).await?;
+        let mut found = self.catalog().names_with(query.text);
+        rank_names(&mut found, query);
+        Ok(found)
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

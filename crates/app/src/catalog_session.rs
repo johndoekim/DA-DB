@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
-    EditTarget, Execution, Link, LinkedRelation, NotEditable, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, OtherDatabases, QueryError, RelationDetails, RelationInfo,
-    RelationKind, SchemaInfo, SqlDialect, Tunnel, Value, edit_relation, edit_target,
+    EditTarget, Execution, FoundName, Link, LinkedRelation, NameQuery, NotEditable, ObjectDetail,
+    ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError, RelationDetails,
+    RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, Value, edit_relation, edit_target,
     linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
@@ -75,6 +75,8 @@ pub enum LoadTarget {
         col: usize,
         dialect: SqlDialect,
     },
+    /// 이름에 `text`가 든 테이블, 열, 함수를 `limit`개까지(서버에서 찾기, #168)
+    Names { text: Arc<str>, limit: usize },
     /// 결과의 전체 행 수(#160). `sql`은 한 행 한 열의 정수를 내는 글이다([`dadb_core::server_count_sql`]).
     RowCount { sql: Arc<str> },
 }
@@ -148,6 +150,8 @@ pub enum Loaded {
     EditTarget(Result<EditTarget, NotEditable>),
     /// 외래 키로 이어진 테이블들(#158). 테이블 열에서 온 열이 아니면 `None`이다.
     Links(Option<Box<LinksLoaded>>),
+    /// 찾은 이름들(#168). 보일 순서다.
+    Names(Vec<FoundName>),
     /// 센 행 수(#160).
     RowCount(u64),
 }
@@ -415,6 +419,13 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_links(connection, columns, *col, *dialect)
             .await
             .map(Loaded::Links),
+        LoadTarget::Names { text, limit } => {
+            let query = NameQuery {
+                text,
+                limit: *limit,
+            };
+            connection.find_names(query).await.map(Loaded::Names)
+        }
         LoadTarget::RowCount { sql } => fetch_count(connection, sql).await.map(Loaded::RowCount),
     }
 }
