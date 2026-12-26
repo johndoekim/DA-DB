@@ -3,10 +3,14 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
+#[path = "../../../core/tests/common/server_filter.rs"]
+mod server_filter;
+
 use dadb_core::{
     ColumnInfo, ColumnKind, ColumnOrigin, Connection, Execution, FixedOffset, OriginName,
-    QueryError, SortDirection, SqlDialect, Value, insert_prefix, server_sort_sql, split_statements,
-    write_sql_literal,
+    QueryError, ServerView, SortDirection, SqlDialect, Value, insert_prefix, server_view_sql,
+    split_statements, write_sql_literal,
 };
 
 use common::{CHUNK, Db, all_rows, command, connect, run, server_error, single};
@@ -436,17 +440,15 @@ async fn server_sorted(
     col: usize,
     direction: SortDirection,
 ) -> Vec<Vec<Value>> {
-    let columns = match conn
-        .execute(base)
-        .await
-        .expect("원래 문장이 실행되어야 한다")
-    {
-        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
-        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    let rows = server_filter::read(conn, base).await;
+    let columns = rows.columns();
+    let view = ServerView {
+        sort: Some((col, direction)),
+        ..ServerView::default()
     };
-    let sql = server_sort_sql(base, SqlDialect::Sqlite, &columns, col, direction)
-        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
-    all_rows(conn, &sql).await
+    let server = server_view_sql(base, SqlDialect::Sqlite, columns, &view, &FixedOffset::UTC)
+        .unwrap_or_else(|gap| panic!("감쌀 수 있어야 한다: {gap:?} {base}"));
+    all_rows(conn, &server.sql).await
 }
 
 /// 서버 정렬이 감싸는 문장 종류(`SELECT`, `VALUES`, `WITH`)를 서버(파일 DB)가 받아 정렬한다(#82).
@@ -486,6 +488,37 @@ async fn server_sort_sql_runs_on_sqlite() {
     )
     .await;
     assert_eq!(rows[0], [Value::Int(3)]);
+}
+
+/// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.
+#[tokio::test]
+async fn server_filter_matches_app_filter() {
+    let db = Db::new(
+        r#"CREATE TABLE f(id INTEGER, "이름" TEXT, "a+b" TEXT, r REAL, n NUMERIC, day DATE,
+                          raw BLOB);
+           INSERT INTO f VALUES
+             (1, 'apple', 'ab', 0.1, 1.5, '2026-12-25', x'00ff'),
+             (2, 'it''s 50%_ \ "x"', 'b', 2.5, 2.25, '2026-12-26', x'0aff'),
+             (3, '김철수', 'c', -1e20, -3.75, '2027-01-01', x''),
+             (4, NULL, NULL, NULL, NULL, NULL, NULL);"#,
+    );
+    let mut conn = connect(&db.config()).await;
+
+    let (differing, refused) = server_filter::differences(
+        &mut *conn,
+        SqlDialect::Sqlite,
+        "SELECT *, id * 2, id + 1 AS \"더한 값\" FROM f",
+        &FixedOffset::UTC,
+    )
+    .await;
+
+    // SQLite는 실수를 `-1.0e+20`으로 써서 화면의 글자(`-1e+20`)로는 찾지 못한다. 결과 안내가 DB 규칙이라고 알린다.
+    assert_eq!(
+        server_filter::conditions(&differing),
+        ["r Contains -1e+20", "r NotContains -1e+20"],
+        "{differing:?}"
+    );
+    assert_eq!(refused, Vec::<String>::new());
 }
 
 /// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.

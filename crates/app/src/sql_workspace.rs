@@ -29,7 +29,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
-use crate::live::{LiveKey, RerunExportRequested, ServerSortRequested};
+use crate::live::{LiveKey, RerunExportRequested, ServerRunRequested};
 use crate::result_panel::{
     EditSaveRequested, EditTargetNeeded, ExportChosen, LinkedRowsRequested, ResultPanel,
 };
@@ -188,7 +188,7 @@ enum SaveWhen {
 pub enum WorkspaceEvent {
     Run(TabKey),
     /// 결과 패널이 서버에서 정렬해 달라고 했다(#82).
-    ServerSort(TabKey, ServerSortRequested),
+    ServerRun(TabKey, ServerRunRequested),
     /// 결과 패널이 다시 실행해 내보내 달라고 했다(#83).
     RerunExport(TabKey, RerunExportRequested),
     /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
@@ -1020,8 +1020,8 @@ impl SqlWorkspace {
             cx.subscribe(&results, move |_, _, _: &RunRequested, cx| {
                 cx.emit(WorkspaceEvent::Run(key));
             }),
-            cx.subscribe(&results, move |_, _, request: &ServerSortRequested, cx| {
-                cx.emit(WorkspaceEvent::ServerSort(key, request.clone()));
+            cx.subscribe(&results, move |_, _, request: &ServerRunRequested, cx| {
+                cx.emit(WorkspaceEvent::ServerRun(key, request.clone()));
             }),
             cx.subscribe(&results, move |_, _, request: &RerunExportRequested, cx| {
                 cx.emit(WorkspaceEvent::RerunExport(key, request.clone()));

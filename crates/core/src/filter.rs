@@ -185,6 +185,11 @@ impl RowFilter {
         &self.operand
     }
 
+    /// 넣은 값이 십진수로 읽히면 그 글자(`-2.5`). 부호, 숫자, 점뿐이다.
+    pub(crate) fn number(&self) -> Option<&str> {
+        self.number.as_ref().map(|number| &*number.decimal)
+    }
+
     /// `value`가 이 조건에 맞는지. NULL은 `NULL` 조건에만 맞는다(SQL처럼 `≠`에도 맞지 않는다). 값 글자는
     /// `zone`(PC 시간대)으로 쓴다. `scratch`는 행마다 할당하지 않으려고 되쓰는 버퍼다.
     pub fn matches(

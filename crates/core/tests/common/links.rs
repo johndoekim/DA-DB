@@ -1,34 +1,12 @@
 //! 외래 키로 이어진 행을 여는 문장(#158)을 실제 DB에서 실행해 본다. 드라이버 통합 테스트들이 `#[path]`로 함께 쓴다.
 
-use std::sync::Arc;
+mod read;
 
 use dadb_core::{
-    ChunkLimit, Connection, Execution, FixedOffset, LinkDirection, ObjectGroup, ObjectScope,
-    ResultRows, SqlDialect, linked_relation, relation_links,
+    Connection, FixedOffset, LinkDirection, ObjectGroup, ObjectScope, SqlDialect, linked_relation,
+    relation_links,
 };
-
-async fn read(conn: &mut dyn Connection, sql: &str) -> ResultRows {
-    let Execution::Rows(mut stream) = conn
-        .execute(sql)
-        .await
-        .unwrap_or_else(|err| panic!("실행되어야 한다: {err:?}\n{sql}"))
-    else {
-        panic!("열이 있는 결과여야 한다: {sql}");
-    };
-    let mut rows = ResultRows::new(Arc::clone(stream.columns()));
-    let limit = ChunkLimit {
-        rows: 1_000,
-        bytes: usize::MAX,
-    };
-    while let Some(chunk) = stream
-        .next_chunk(limit)
-        .await
-        .unwrap_or_else(|err| panic!("행을 받아야 한다: {err:?}\n{sql}"))
-    {
-        rows.push_chunk(chunk).expect("열 수가 같다");
-    }
-    rows
-}
+use read::read;
 
 /// `sql` 결과의 첫 행, `col`열의 셀에서 이어진 행을 모두 연다. `→ 테이블: 첫 열의 값들`(가리키는 행)과
 /// `← 테이블: …`(참조하는 행)을 목록 차례대로 돌려준다.

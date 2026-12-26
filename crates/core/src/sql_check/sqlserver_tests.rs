@@ -2,10 +2,8 @@
 
 use super::{
     RiskKind, SqlDialect, client_copy, find_risks, insert_after_statement, is_commit,
-    is_read_only_sql, lifts_read_only, server_sort_sql, source_relation, split_statements,
-    statements_to_run,
+    is_read_only_sql, lifts_read_only, source_relation, split_statements, statements_to_run,
 };
-use crate::{ColumnInfo, ColumnKind, SortDirection};
 
 const MS: SqlDialect = SqlDialect::SqlServer;
 
@@ -596,11 +594,6 @@ fn commit_statements() {
 #[test]
 fn other_dialects_rules_do_not_apply() {
     assert_eq!(client_copy("COPY t FROM STDIN", MS), None);
-    let columns = [ColumnInfo::new("a", "int", ColumnKind::Int)];
-    assert_eq!(
-        server_sort_sql("SELECT a FROM t", MS, &columns, 0, SortDirection::Ascending),
-        None
-    );
     assert_eq!(
         source_relation("SELECT * FROM [dbo].[t] AS x WHERE a = 1", MS),
         Some("[dbo].[t]")

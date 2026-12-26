@@ -3,12 +3,16 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
 
+#[allow(dead_code, reason = "드라이버마다 쓰는 도우미가 다르다")]
+#[path = "../../../core/tests/common/server_filter.rs"]
+mod server_filter;
+
 use std::task::Poll;
 use std::time::Duration;
 
 use dadb_core::{
-    ChunkLimit, ColumnKind, Connection, Execution, FixedOffset, QueryError, SortDirection,
-    SqlDialect, Transport, Value, insert_prefix, server_sort_sql, write_sql_literal,
+    ChunkLimit, ColumnKind, Connection, Execution, FixedOffset, QueryError, ServerView,
+    SortDirection, SqlDialect, Transport, Value, insert_prefix, server_view_sql, write_sql_literal,
 };
 
 use common::{
@@ -33,6 +37,7 @@ async fn checks(server: Server) {
     user_variable_compares_with_column(conn).await;
     session_settings_are_applied(conn).await;
     server_sort_sql_runs(conn, server).await;
+    server_filter_matches_app_filter(conn).await;
     insert_export_round_trips(conn).await;
     // MariaDB는 performance_schema가 기본으로 꺼져 있어 MySQL에서만 본다.
     if !server.is_mariadb() {
@@ -359,17 +364,15 @@ async fn server_sorted(
     col: usize,
     direction: SortDirection,
 ) -> Vec<Vec<Value>> {
-    let columns = match conn
-        .execute(base)
-        .await
-        .expect("원래 문장이 실행되어야 한다")
-    {
-        Execution::Rows(stream) => std::sync::Arc::clone(stream.columns()),
-        Execution::Command { .. } => panic!("열이 있는 결과여야 한다: {base}"),
+    let rows = server_filter::read(conn, base).await;
+    let columns = rows.columns();
+    let view = ServerView {
+        sort: Some((col, direction)),
+        ..ServerView::default()
     };
-    let sql = server_sort_sql(base, SqlDialect::MySql, &columns, col, direction)
-        .unwrap_or_else(|| panic!("감쌀 수 있어야 한다: {base}"));
-    all_rows(conn, &sql).await
+    let server = server_view_sql(base, SqlDialect::MySql, columns, &view, &FixedOffset::UTC)
+        .unwrap_or_else(|gap| panic!("감쌀 수 있어야 한다: {gap:?} {base}"));
+    all_rows(conn, &server.sql).await
 }
 
 /// 서버 정렬이 감싸는 문장 종류를 서버가 받아 정렬한다(#82). `TABLE`과 `VALUES ROW`는 `MySQL`만, 행 값 목록
@@ -414,6 +417,49 @@ async fn server_sort_sql_runs(conn: &mut dyn Connection, server: Server) {
     let rows = server_sorted(conn, values, 1, SortDirection::Ascending).await;
     assert_eq!(rows[0], [Value::Int(3), text("a")]);
     command(conn, "DROP TABLE sort_t").await;
+}
+
+/// 서버에 건 필터(#159)가 앱 안의 필터와 같은 행을 고른다. 열마다 받은 값의 보이는 글자로 모든 조건을 만들어 본다.
+async fn server_filter_matches_app_filter(conn: &mut dyn Connection) {
+    command(
+        conn,
+        "CREATE TABLE f (id INT, `이름` VARCHAR(40), `order` CHAR(4), r FLOAT, d DOUBLE,
+            n DECIMAL(10, 2), big BIGINT UNSIGNED, flag BOOLEAN, day DATE, at DATETIME(3),
+            ts TIMESTAMP NULL, tm TIME, raw VARBINARY(4), j JSON, y YEAR, kind ENUM('a', 'b'))",
+    )
+    .await;
+    command(
+        conn,
+        r#"INSERT INTO f VALUES
+          (1, 'apple', 'ab', 0.1, 0.1, 1.50, 18446744073709551615, TRUE, '2026-12-25',
+           '2026-12-25 23:59:59', '2026-12-25 23:59:59', '09:00:00', X'00ff', '{"a": 1}', 2026,
+           'a'),
+          (2, 'it''s 50%_ \\ "x"', 'b', 2.5, 1e20, 2, 5, FALSE, '2026-12-26',
+           '2026-12-26 00:00:00', '2026-12-26 00:00:00', '10:30:00', X'0aff', '{"b": 2}', 2027,
+           'b'),
+          (3, '김철수', 'c', 16777216, -2.5, -3.25, 0, NULL, '2027-01-01',
+           '2027-01-01 12:34:56.789', '2027-01-01 12:34:56', '23:59:59', '', '[]', NULL, NULL),
+          (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL)"#,
+    )
+    .await;
+
+    let (differing, refused) = server_filter::differences(
+        conn,
+        SqlDialect::MySql,
+        "SELECT * FROM f",
+        &FixedOffset::UTC,
+    )
+    .await;
+
+    // 서버는 실수를 `1e20`으로 써서 화면의 글자(`1e+20`)로는 찾지 못한다. 결과 안내가 DB 규칙이라고 알린다.
+    assert_eq!(
+        server_filter::conditions(&differing),
+        ["d Contains 1e+20", "d NotContains 1e+20"],
+        "{differing:?}"
+    );
+    assert_eq!(refused, Vec::<String>::new());
+    command(conn, "DROP TABLE f").await;
 }
 
 /// `select`의 결과를 SQL INSERT 내보내기(#83)와 같은 글로 바꾼다: 행마다 `INSERT INTO table (열…) VALUES (…)`.

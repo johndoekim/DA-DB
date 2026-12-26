@@ -67,7 +67,7 @@ use crate::import_dialog::{ImportRequest, OnImported, open_import_dialog};
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
-    SaveCommand, ServerSortRequested, TransactionCommand, connect_plan, tab_counts,
+    SaveCommand, ServerRunRequested, TransactionCommand, connect_plan, tab_counts,
 };
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
@@ -643,8 +643,8 @@ impl MainView {
     ) {
         match event {
             WorkspaceEvent::Run(tab) => self.run_from_editor(*tab, window, cx),
-            WorkspaceEvent::ServerSort(tab, request) => {
-                self.run_server_sort(*tab, request.clone(), window, cx);
+            WorkspaceEvent::ServerRun(tab, request) => {
+                self.run_on_server(*tab, request.clone(), window, cx);
             }
             WorkspaceEvent::RerunExport(tab, request) => {
                 self.run_rerun_export(*tab, request.clone(), window, cx);
@@ -929,18 +929,18 @@ impl MainView {
         self.request_run(tab, source, selection, RunOrigin::Editor, window, cx);
     }
 
-    /// 결과의 `서버에서 정렬`(#82): 원래 문장을 감싼 글을 에디터 실행과 같은 확인을 거쳐 실행한다. 에디터 글과
+    /// 결과의 `서버에서 정렬`(#82)과 `서버에서 필터`(#159): 원래 문장을 감싼 글을 에디터 실행과 같은 확인을 거쳐 실행한다. 에디터 글과
     /// 커서는 그대로 둔다.
-    fn run_server_sort(
+    fn run_on_server(
         &mut self,
         tab: TabKey,
-        request: ServerSortRequested,
+        request: ServerRunRequested,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ServerSortRequested { sql, sort } = request;
+        let ServerRunRequested { sql, run } = request;
         let all = 0..sql.len();
-        self.request_run(tab, sql, all, RunOrigin::ServerSort(sort), window, cx);
+        self.request_run(tab, sql, all, RunOrigin::Server(run), window, cx);
     }
 
     /// 결과의 `다시 실행해 모든 행` 내보내기(#83): 마지막 결과를 낸 글을 에디터 실행과 같은 확인을 거쳐 다시 실행한다.
@@ -3612,7 +3612,7 @@ impl MainView {
         let Some(last) = self.live(key).and_then(|live| live.last_run.as_ref()) else {
             return;
         };
-        // 서버에서 정렬하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
+        // 서버에서 정렬·필터하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
         if last.run != run || !matches!(last.origin, RunOrigin::Editor) {
             return;
         }
@@ -4832,6 +4832,7 @@ mod tests {
     mod range;
     mod release;
     mod reuse;
+    mod server_filter;
     mod server_messages;
     mod server_sort;
     mod settings;

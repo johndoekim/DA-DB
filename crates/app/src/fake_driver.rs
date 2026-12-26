@@ -316,8 +316,8 @@ pub struct FakeState {
     /// 켜면 결과 스트림이 열린 뒤 취소 요청이 오면, 다음 묶음 요청에서 실제 드라이버처럼 `Cancelled`로 끝난다.
     /// `fake held rows`가 붙잡은 묶음은 취소가 서버에 닿을 때 끝난다. 끄면(기본) 취소에 멈추지 않는다.
     pub stop_streams_on_cancel: AtomicBool,
-    /// 켜면 서버에서 정렬(#82)이 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
-    pub refuse_server_sort: AtomicBool,
+    /// 켜면 서버에서 정렬·필터(#82, #159)가 감싼 글을 위치(1글자)가 있는 문법 에러로 거절한다.
+    pub refuse_server_view: AtomicBool,
     /// 드라이버의 SQL 방언(#83 고정 탭의 방언). 연결하기 전에 정한다. 정하지 않으면 `PostgreSQL`이다.
     pub dialect: OnceLock<SqlDialect>,
     /// 켜면 `fake rows` 결과의 첫 열 이름이 `renamed_id`다(#83 다시 실행해 내보낼 때 테이블이 바뀐 경우).
@@ -1197,7 +1197,7 @@ impl FakeConnection {
             .push(sql.to_owned());
         self.state.record(format!("execute:{sql}"));
         let sql = sql.trim();
-        let (sql, order) = self.sorted_target(sql)?;
+        let (sql, wrapped) = self.wrapped_target(sql)?;
         let sql = sql
             .get(..7)
             .filter(|prefix| prefix.eq_ignore_ascii_case("select "))
@@ -1248,7 +1248,8 @@ impl FakeConnection {
                 later
             };
             let mut stream = self.fake_stream(rows, self.fake_rows_columns(sql))?;
-            stream.order = order;
+            stream.order = wrapped.order;
+            stream.total = stream.total.min(wrapped.last_id);
             stream.delay = delay;
             stream.later = later;
             return Ok(Execution::Rows(Box::new(stream)));
@@ -1413,19 +1414,19 @@ impl FakeConnection {
         }
     }
 
-    /// 서버에서 정렬(#82)이 감싼 `fake rows`는 `id`로 정렬한 행을 낸다(내림차순이면 거꾸로). 감싼 글이면 안의 문장과
-    /// 차례를, 아니면 그대로를 돌려준다. `refuse_server_sort`가 켜져 있으면 감싼 글을 거절한다.
-    fn sorted_target<'s>(&self, sql: &'s str) -> Result<(&'s str, FakeOrder), QueryError> {
-        match unwrap_server_sort(sql) {
-            Some(_) if self.state.refuse_server_sort.load(Ordering::SeqCst) => {
+    /// 서버에서 정렬·필터(#82, #159)가 감싼 `fake rows`는 `id`로 정렬하고 거른 행을 낸다. 감싼 글이면 안의 문장과 건 것을,
+    /// 아니면 그대로를 돌려준다. `refuse_server_view`가 켜져 있으면 감싼 글을 거절한다.
+    fn wrapped_target<'s>(&self, sql: &'s str) -> Result<(&'s str, FakeWrap), QueryError> {
+        match unwrap_server_view(sql) {
+            Some(_) if self.state.refuse_server_view.load(Ordering::SeqCst) => {
                 Err(QueryError::Server(server_error(
                     "42601",
-                    "syntax error at or near \"dadb_sorted\"",
+                    "syntax error at or near \"dadb_result\"",
                     Some(1),
                 )))
             }
-            Some((inner, order)) => Ok((inner.trim(), order)),
-            None => Ok((sql, FakeOrder::Received)),
+            Some((inner, wrap)) => Ok((inner.trim(), wrap)),
+            None => Ok((sql, FakeWrap::NONE)),
         }
     }
 }
@@ -1473,17 +1474,41 @@ fn fake_rows(sql: &str) -> Option<(&str, Option<Duration>, LaterChunks)> {
     }
 }
 
-/// 서버에서 정렬(#82)이 감싼 글(`SELECT * FROM (\n문장\n) AS dadb_sorted ORDER BY 열 ASC|DESC`)이면 (문장, 차례).
-/// 가짜 결과는 어느 열로 정렬해도 `id` 차례로 낸다.
-fn unwrap_server_sort(sql: &str) -> Option<(&str, FakeOrder)> {
-    let rest = sql.strip_prefix("SELECT * FROM (\n")?;
-    let (inner, order) = rest.rsplit_once("\n) AS dadb_sorted ORDER BY ")?;
-    let order = if order.ends_with(" DESC") {
-        FakeOrder::Descending
-    } else {
-        FakeOrder::Received
+/// 감싼 글이 `fake rows`에 건 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FakeWrap {
+    order: FakeOrder,
+    /// 이 번호까지의 행만 낸다(`id <= N` 조건).
+    last_id: usize,
+}
+
+impl FakeWrap {
+    const NONE: Self = Self {
+        order: FakeOrder::Received,
+        last_id: usize::MAX,
     };
-    Some((inner, order))
+}
+
+/// 서버에서 정렬·필터(#82, #159)가 감싼 글(`SELECT * FROM (\n문장\n) AS dadb_result [WHERE …] [ORDER BY 열 ASC|DESC]`)이면
+/// (문장, 건 것). 가짜 결과는 어느 열로 정렬해도 `id` 차례로 내고, 조건은 `dadb_result.id <= N`만 따른다.
+fn unwrap_server_view(sql: &str) -> Option<(&str, FakeWrap)> {
+    let rest = sql.strip_prefix("SELECT * FROM (\n")?;
+    let (inner, tail) = rest.rsplit_once("\n) AS dadb_result")?;
+    let (conditions, order) = tail.split_once(" ORDER BY ").unwrap_or((tail, ""));
+    let last_id = conditions
+        .trim_start_matches(" WHERE ")
+        .split(" AND ")
+        .filter_map(|condition| condition.strip_prefix("dadb_result.id <= ")?.parse().ok())
+        .min();
+    let wrap = FakeWrap {
+        order: if order.ends_with(" DESC") {
+            FakeOrder::Descending
+        } else {
+            FakeOrder::Received
+        },
+        last_id: last_id.unwrap_or(FakeWrap::NONE.last_id),
+    };
+    Some((inner, wrap))
 }
 
 /// `N`이나 `N lazy`를 행 수와, 끝을 다음 요청에서야 아는지로.

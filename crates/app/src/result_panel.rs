@@ -16,7 +16,7 @@ use dadb_config::ExportSettings;
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
     SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
-    server_sort_sql, source_relation, tr, tr_format, write_field, write_name,
+    source_relation, tr, tr_format, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -48,7 +48,7 @@ use crate::export::{
 use crate::export_dialog::{
     ExportChoice, ExportForm, ExportScope, RerunChoice, open_export_dialog,
 };
-use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerSort, ServerSortRequested};
+use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerRun, ServerRunRequested};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
@@ -75,10 +75,12 @@ use crate::value_panel::{
 use crate::view_reuse::reuse_unchanged;
 
 use self::messages::Messages;
+use self::server::ResultBase;
 
 mod edit;
 mod linked;
 mod messages;
+mod server;
 
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 pub use linked::LinkedRowsRequested;
@@ -1260,6 +1262,8 @@ struct PinnedTab {
     source_label: SharedString,
     /// 고정한 때의 연결 이름.
     connection: SharedString,
+    /// 서버가 정렬하거나 필터한 결과면 그 안내(#159).
+    on_server: Option<String>,
     /// 결과 메모리 셈에 든 몫. 고정을 풀면(버리면) 뺀다.
     _share: PinnedShare,
 }
@@ -1341,11 +1345,11 @@ pub struct ResultPanel {
     filter_state: FilterBarState,
     /// 거르기 줄의 열 고르기를 채운 때의 표. 바뀌면 다시 채운다.
     filter_columns: Option<ColumnsKey>,
-    /// 서버에서 정렬할 때 감쌀 문장(#82). 마지막 실행의 마지막 문장이고, 서버에서 정렬한 결과면 원래 문장이다.
-    sort_base: Option<SortBase>,
-    /// 마지막 결과를 서버에서 정렬할 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시
-    /// 읽지 않으려고 둔다.
-    server_sortable: Option<(u64, bool)>,
+    /// 결과를 낸 문장과 서버가 건 정렬·필터(#82, #159). 마지막 실행의 마지막 문장이고, 감싼 글로 받은 결과면 원래 문장이다.
+    result_base: Option<ResultBase>,
+    /// 마지막 결과의 문장을 감쌀 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시 읽지
+    /// 않으려고 둔다.
+    wraps_on_server: Option<(u64, bool)>,
     /// `live` 표의 구독. 표를 앞 결과 탭으로 옮기면 함께 옮긴다.
     live_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -1395,14 +1399,6 @@ impl<T: Into<SharedString>> From<T> for Notice {
             tone: Tone::Plain,
         }
     }
-}
-
-/// 서버에서 정렬할 때 감쌀 문장(#82).
-struct SortBase {
-    statement: String,
-    dialect: SqlDialect,
-    /// 서버에서 정렬해 받은 결과면 그 안내(`서버에서 정렬했다(이름 내림차순)`).
-    notice: Option<String>,
 }
 
 /// 거르기 줄과, 줄이 더하라는 조건을 받는 구독.
@@ -1688,7 +1684,7 @@ pub fn bind_keys(cx: &mut App) {
 
 impl EventEmitter<RunRequested> for ResultPanel {}
 
-impl EventEmitter<ServerSortRequested> for ResultPanel {}
+impl EventEmitter<ServerRunRequested> for ResultPanel {}
 
 impl EventEmitter<RerunExportRequested> for ResultPanel {}
 
@@ -1703,18 +1699,6 @@ impl EventEmitter<EditSaveRequested> for ResultPanel {}
 pub struct ExportChosen(pub ExportSettings);
 
 impl EventEmitter<ExportChosen> for ResultPanel {}
-
-/// 서버에서 정렬해 받은 결과의 탭 안내(#82).
-fn server_sorted_text(column: &str, direction: SortDirection) -> String {
-    let order = match direction {
-        SortDirection::Ascending => tr!("오름차순", "ascending"),
-        SortDirection::Descending => tr!("내림차순", "descending"),
-    };
-    tr_format!(
-        "서버에서 정렬했습니다({column} {order})",
-        "Sorted on the server ({column} {order})"
-    )
-}
 
 /// 결과를 비울 때 이전 실행을 어떻게 끝내는지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1904,8 +1888,8 @@ impl ResultPanel {
             filter_bar: None,
             filter_state: FilterBarState::Closed,
             filter_columns: None,
-            sort_base: None,
-            server_sortable: None,
+            result_base: None,
+            wraps_on_server: None,
             live_subscriptions,
             _subscriptions: vec![value_panel_changed],
         }
@@ -2085,9 +2069,9 @@ impl ResultPanel {
             && self.live_part == 0
             && !self.run_statements.is_empty()
             && self
-                .sort_base
+                .result_base
                 .as_ref()
-                .is_some_and(|base| is_read_only_sql(&base.statement, base.dialect))
+                .is_some_and(|base| is_read_only_sql(&base.run.statement, base.dialect))
     }
 
     /// 저장 창을 띄워 보이는 탭을 `spec`으로 내보낸다. 창은 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈
@@ -2162,8 +2146,8 @@ impl ResultPanel {
             && self.can_export(cx)
             && self.can_rerun())
         .then(|| {
-            let base = self.sort_base.as_ref()?;
-            // 서버에서 정렬한 결과면 감싼 글이다. 다시 실행해도 같은 순서로 받는다.
+            let base = self.result_base.as_ref()?;
+            // 서버에서 정렬·필터한 결과면 감싼 글이다. 다시 실행해도 같은 행을 같은 순서로 받는다.
             let sql = self.run_statements.last()?.clone();
             let delegate = self.live.read(cx).delegate();
             let file = RerunFile {
@@ -2186,8 +2170,7 @@ impl ResultPanel {
             Some(RerunExportRequested {
                 sql,
                 export: RerunExport {
-                    base: base.statement.clone(),
-                    notice: base.notice.clone(),
+                    source: base.run.clone(),
                     file: Arc::new(file),
                 },
             })
@@ -2673,37 +2656,26 @@ impl ResultPanel {
         let statements: Arc<[String]> = statements.into();
         self.run_statements = Arc::clone(&statements);
         let dialect = session.dialect();
-        // 서버에서 정렬하거나 다시 실행해 내보내는 실행은 에디터 글이 아니라 결과를 낸 글을 다시 보낸다.
+        // 서버에서 정렬·필터하거나 다시 실행해 내보내는 실행은 에디터 글이 아니라 결과를 낸 글을 다시 보낸다.
         let rerun = !matches!(origin, RunOrigin::Editor);
-        self.sort_base = match origin {
-            RunOrigin::Editor => statements.last().map(|statement| SortBase {
-                statement: statement.clone(),
-                dialect,
-                notice: None,
-            }),
-            RunOrigin::ServerSort(ServerSort { base, notice }) => Some(SortBase {
-                statement: base,
-                dialect,
-                notice: Some(notice),
-            }),
-            RunOrigin::Export(RerunExport { base, notice, file }) => {
+        let source = match origin {
+            RunOrigin::Editor => statements.last().cloned().map(ServerRun::plain),
+            RunOrigin::Server(source) => Some(source),
+            RunOrigin::Export(RerunExport { source, file }) => {
                 self.pending_rerun = Some((run, file));
-                Some(SortBase {
-                    statement: base,
-                    dialect,
-                    notice,
-                })
+                Some(source)
             }
         };
+        self.result_base = source.map(|run| ResultBase { run, dialect });
         self.reset_edit(cx);
         self.labels = statements
             .iter()
             .enumerate()
             .map(|(index, sql)| {
-                // 서버에서 정렬한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
+                // 서버에서 정렬·필터한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
                 // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다. 다시 실행해 내보내는 실행도 같다.
-                let sql = match &self.sort_base {
-                    Some(base) if rerun => base.statement.as_str(),
+                let sql = match &self.result_base {
+                    Some(base) if rerun => base.run.statement.as_str(),
                     _ => sql.as_str(),
                 };
                 tab_label(index, sql).into()
@@ -2750,8 +2722,8 @@ impl ResultPanel {
         self.messages = Messages::default();
         self.notice = None;
         self.menu = None;
-        self.sort_base = None;
-        self.server_sortable = None;
+        self.result_base = None;
+        self.wraps_on_server = None;
         self.run_statements = Arc::from([]);
         self.pending_rerun = None;
         self.started = None;
@@ -3181,7 +3153,7 @@ impl ResultPanel {
             .cloned()
             .unwrap_or_else(|| tab_label(index, "").into());
         let source = self
-            .sort_base
+            .result_base
             .as_ref()
             .zip(self.run_statements.get(index))
             .map(|(base, statement)| ResultSource::of(statement, base.dialect));
@@ -3300,6 +3272,13 @@ impl ResultPanel {
         };
         let bytes = source.read(cx).delegate().rows.approx_bytes();
         let result_source = self.shown_source();
+        let on_server = match &self.result_base {
+            Some(base) if self.shown == ShownTab::Live => {
+                let resorted = source.read(cx).delegate().sort.is_some();
+                base.run.notice(resorted)
+            }
+            _ => None,
+        };
         let Some(share) = ResultBudget::global(cx).pin(bytes) else {
             self.notice = Some(Notice::problem(PIN_MEMORY_TEXT.get()));
             cx.notify();
@@ -3325,6 +3304,7 @@ impl ResultPanel {
             },
             source_label: label,
             connection: self.run_connection.clone(),
+            on_server,
             _share: share,
         });
         self.shown = ShownTab::Pinned(self.pinned.len() - 1);
@@ -3394,9 +3374,9 @@ impl ResultPanel {
     }
 
     fn live_source(&self) -> Option<ResultSource> {
-        self.sort_base
+        self.result_base
             .as_ref()
-            .map(|base| ResultSource::of(&base.statement, base.dialect))
+            .map(|base| ResultSource::of(&base.run.statement, base.dialect))
     }
 
     #[cfg(test)]
@@ -3500,77 +3480,6 @@ impl ResultPanel {
         status
     }
 
-    /// 보이는 마지막 결과를 정렬했고 그 문장을 감싸 서버에서 정렬할 수 있으면 `true`(#82). 실행 중이면 `false`다.
-    /// 문장은 결과마다 한 번만 읽는다.
-    fn can_server_sort(&mut self, cx: &App) -> bool {
-        if self.shown != ShownTab::Live || self.live_part > 0 {
-            return false;
-        }
-        let delegate = self.live.read(cx).delegate();
-        if delegate.sort.is_none() || delegate.state.is_busy() {
-            return false;
-        }
-        let generation = delegate.rows_generation;
-        if let Some((seen, sortable)) = self.server_sortable
-            && seen == generation
-        {
-            return sortable;
-        }
-        // 열 번호와 방향은 감쌀 수 있는지에 상관없다(MySQL 이름 겹침은 열 전체를 본다).
-        let sortable = self.sort_base.as_ref().is_some_and(|base| {
-            let columns = delegate.rows.columns();
-            server_sort_sql(
-                &base.statement,
-                base.dialect,
-                columns,
-                0,
-                SortDirection::Ascending,
-            )
-            .is_some()
-        });
-        self.server_sortable = Some((generation, sortable));
-        sortable
-    }
-
-    /// 탭 안내 옆의 `서버에서 정렬` 단추(#82). 보이는 마지막 결과를 감싸 정렬할 수 있을 때만 있다.
-    fn server_sort_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
-        self.can_server_sort(cx).then(|| {
-            Button::new("server-sort")
-                .label(tr!("서버에서 정렬", "Sort on server"))
-                .tooltip(tr!(
-                    "문장을 감싸 DB가 모든 행을 이 정렬로 다시 보냅니다",
-                    "Wraps the statement so the database returns all rows again in this order"
-                ))
-                .on_click(cx.listener(|this, _, _, cx| this.server_sort(cx)))
-        })
-    }
-
-    /// `서버에서 정렬`(#82): 마지막 결과의 정렬(결과 열, 방향)로 원래 문장을 감싸 다시 실행해 달라고 한다. 실행 전
-    /// 확인은 화면이 에디터 실행과 같게 한다.
-    fn server_sort(&mut self, cx: &mut Context<Self>) {
-        let request = {
-            let delegate = self.live.read(cx).delegate();
-            let (Some((col, direction)), Some(base)) = (delegate.sort, self.sort_base.as_ref())
-            else {
-                return;
-            };
-            let columns = delegate.rows.columns();
-            let Some(sql) = server_sort_sql(&base.statement, base.dialect, columns, col, direction)
-            else {
-                return;
-            };
-            let name = columns.get(col).map_or("", |column| &*column.name);
-            ServerSortRequested {
-                sql,
-                sort: ServerSort {
-                    base: base.statement.clone(),
-                    notice: server_sorted_text(name, direction),
-                },
-            }
-        };
-        cx.emit(request);
-    }
-
     /// 탭 안내(`tab-status`) 글자: 고정 탭의 연결과 행 수, 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
     fn tab_status_text(&self, cx: &App) -> Option<String> {
         if self.showing_messages(cx) {
@@ -3587,18 +3496,22 @@ impl ResultPanel {
                 shown.rows.columns().len(),
                 pinned.tab.truncated,
             ));
+            parts.extend(pinned.on_server.clone());
         } else if let Some(tab) = self.shown_closed() {
             parts.push(earlier_tab_text(
                 shown.rows.row_count(),
                 shown.rows.columns().len(),
                 tab.truncated,
             ));
-        } else if shown.sorted_partially() {
-            parts.push(partial_sort_text(shown.rows.row_count()));
-        } else if shown.sort.is_none()
-            && let Some(notice) = self.sort_base.as_ref().and_then(|base| base.notice.clone())
-        {
-            parts.push(notice);
+        } else {
+            if shown.sorted_partially() {
+                parts.push(partial_sort_text(shown.rows.row_count()));
+            }
+            parts.extend(
+                self.result_base
+                    .as_ref()
+                    .and_then(|base| base.run.notice(shown.sort.is_some())),
+            );
         }
         parts.extend(shown.filter_status());
         // 보이는 표가 정렬·거르기 중이면 알린다. 그동안은 앞 행 순서가 보인다.
@@ -3881,7 +3794,14 @@ impl ResultPanel {
         }
     }
 
-    /// 거르기 줄과 칩. 줄을 열었거나 보이는 탭에 조건이 있을 때만 그린다(닫혀 있으면 아무것도 만들지 않는다).
+    /// 거르기 줄을 보이는지: 줄을 열었거나 보이는 탭의 받은 행에 조건을 걸었다.
+    fn shows_filter_bar(&self, cx: &App) -> bool {
+        self.filter_state == FilterBarState::Open
+            || !self.shown_table().read(cx).delegate().filters().is_empty()
+    }
+
+    /// 거르기 줄과 칩. 줄을 보이거나 서버에 건 조건(#159)이 있을 때만 그린다(없으면 아무것도 만들지 않는다). 서버에 건
+    /// 조건만 있으면 칩만 그린다.
     fn render_filter_row(
         &mut self,
         window: &mut Window,
@@ -3899,11 +3819,16 @@ impl ResultPanel {
                 })
                 .collect()
         };
-        if self.filter_state == FilterBarState::Closed && chips.is_empty() {
+        let server_chips = self.server_chips(cx);
+        let bar = self.shows_filter_bar(cx).then(|| {
+            let bar = self.ensure_filter_bar(window, cx);
+            self.sync_filter_columns(&bar, window, cx);
+            bar
+        });
+        if bar.is_none() && server_chips.is_empty() {
             return None;
         }
-        let bar = self.ensure_filter_bar(window, cx);
-        self.sync_filter_columns(&bar, window, cx);
+        let close = bar.is_some();
         Some(
             h_flex()
                 .id("filter-row")
@@ -3913,7 +3838,8 @@ impl ResultPanel {
                 .flex_wrap()
                 .items_center()
                 .text_sm()
-                .child(bar)
+                .children(bar)
+                .children(server_chips)
                 .children(chips.into_iter().enumerate().map(|(ix, text)| {
                     h_flex()
                         .id(("filter-chip", ix))
@@ -3934,19 +3860,21 @@ impl ResultPanel {
                                 ),
                         )
                 }))
-                .child(
-                    Button::new("filter-close")
-                        .label(tr!("닫기", "Close"))
-                        .ghost()
-                        .xsmall()
-                        .tooltip(tr!(
-                            "필터를 모두 해제하고 줄을 닫습니다",
-                            "Clears all filters and closes this bar"
-                        ))
-                        .on_click(
-                            cx.listener(|panel, _, window, cx| panel.close_filter(window, cx)),
-                        ),
-                )
+                .when(close, |row| {
+                    row.child(
+                        Button::new("filter-close")
+                            .label(tr!("닫기", "Close"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(tr!(
+                                "필터를 모두 해제하고 줄을 닫습니다",
+                                "Clears all filters and closes this bar"
+                            ))
+                            .on_click(
+                                cx.listener(|panel, _, window, cx| panel.close_filter(window, cx)),
+                            ),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -4227,7 +4155,7 @@ impl ResultPanel {
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
         let can_add_row = self.can_add_row(cx);
-        let server_sort = self.server_sort_button(cx);
+        let server_button = self.server_button(cx);
         h_flex()
             .min_w_0()
             .flex_shrink_1()
@@ -4242,7 +4170,7 @@ impl ResultPanel {
                 )
             })
             .children(self.edit_bar(cx))
-            .children(server_sort)
+            .children(server_button)
             .when(can_add_row, |tools| tools.child(add_row_button(cx)))
             .children(self.pin_button(cx))
             .when(can_filter, |tools| {
@@ -4278,7 +4206,7 @@ impl Render for ResultPanel {
             (table.into_any_element(), filter_row)
         };
         let can_filter = !showing_messages
-            && filter_row.is_none()
+            && !self.shows_filter_bar(cx)
             && !self
                 .shown_table()
                 .read(cx)
