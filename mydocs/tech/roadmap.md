@@ -156,7 +156,7 @@ last_verified: 2026-12-24
 - [#163](https://github.com/johndoekim/DA-DB/issues/163) 실행 계획 보기(끝)
 - [#164](https://github.com/johndoekim/DA-DB/issues/164) SQL 만들기(INSERT, UPDATE, DELETE)(끝)
 - [#165](https://github.com/johndoekim/DA-DB/issues/165) 변수와 매개변수(끝)
-- [#166](https://github.com/johndoekim/DA-DB/issues/166) 결과 열 숨기기
+- [#166](https://github.com/johndoekim/DA-DB/issues/166) 결과 열 숨기기(끝)
 - [#167](https://github.com/johndoekim/DA-DB/issues/167) SQL에서 테이블 정의로 바로 가기
 - [#168](https://github.com/johndoekim/DA-DB/issues/168) 서버 전체에서 이름과 데이터 찾기
 - [#169](https://github.com/johndoekim/DA-DB/issues/169) CSV 가져오기

@@ -71,8 +71,7 @@ impl ResultTableDelegate {
             TableSelection::Cell(_, col) => col..col + 1,
             TableSelection::Row(_) | TableSelection::Column(_) | TableSelection::None => 0..0,
         };
-        cols.filter_map(|col| self.col_order.get(col).copied())
-            .collect()
+        cols.filter_map(|col| self.layout.at(col)).collect()
     }
 
     /// 고른 셀 가운데 바꾼 칸들.
@@ -153,7 +152,8 @@ impl ResultTableDelegate {
         else {
             return None;
         };
-        let shown = |wanted: &dyn Fn(usize) -> bool| self.col_order.iter().position(|&c| wanted(c));
+        let shown =
+            |wanted: &dyn Fn(usize) -> bool| self.layout.shown().iter().position(|&c| wanted(c));
         match *target.key() {
             [key] => shown(&|col| columns.canonical(col) == Some(key)),
             _ => shown(&|col| columns.canonical(col).is_some()),
@@ -178,7 +178,7 @@ impl ResultTableDelegate {
                 .take(SAVE_LIMIT)
                 .filter_map(|row| self.row_ref(row))
                 .collect(),
-            cols: self.col_order.get(at.1..)?.to_vec(),
+            cols: self.layout.shown().get(at.1..)?.to_vec(),
             picked,
             at,
         })

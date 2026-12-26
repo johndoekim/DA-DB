@@ -93,7 +93,7 @@ impl ResultTableDelegate {
     /// 보이는 `rows`행 × `cols`열. 열이 표 밖이면 `None`.
     pub(super) fn cell_block(&self, rows: Range<usize>, cols: Range<usize>) -> Option<CellBlock> {
         let cols = cols
-            .map(|col| self.col_order.get(col).copied())
+            .map(|col| self.layout.at(col))
             .collect::<Option<Vec<_>>>()?;
         let end = rows.end.min(self.visible_rows());
         Some(CellBlock {

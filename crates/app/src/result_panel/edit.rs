@@ -347,7 +347,7 @@ impl EditState {
 impl ResultTableDelegate {
     /// 보이는 `row`행 `col`열에 보일 값: 고친 값이 있으면 그것, 아니면 받은 값.
     pub(super) fn shown_at(&self, row: usize, col: usize) -> Option<&Value> {
-        let (row, col) = (self.received_row(row)?, *self.col_order.get(col)?);
+        let (row, col) = (self.received_row(row)?, self.layout.at(col)?);
         self.edit
             .edited(row, col)
             .or_else(|| self.rows.cell(row, col))
@@ -467,10 +467,7 @@ impl ResultTableDelegate {
         if let Some((row, col)) = self.cell_key(row, col) {
             return Some((RowRef::Received(row), col));
         }
-        Some((
-            RowRef::New(self.new_row_at(row)?),
-            *self.col_order.get(col)?,
-        ))
+        Some((RowRef::New(self.new_row_at(row)?), self.layout.at(col)?))
     }
 
     /// 보이는 고른 것의 새 행들(#104). 범위가 있으면 그 행들, 셀이나 행을 골랐으면 그 행.
@@ -510,9 +507,9 @@ impl ResultTableDelegate {
     /// 고칠 수 없는 열은 빈 칸이다.
     pub(super) fn new_cell_text(&self, ix: usize, col_ix: usize) -> (String, bool) {
         let cell = self
-            .col_order
-            .get(col_ix)
-            .and_then(|&col| self.new_cell(ix, col));
+            .layout
+            .at(col_ix)
+            .and_then(|col| self.new_cell(ix, col));
         match cell {
             Some(NewCell::Given(value)) => (
                 value.display_text(self.char_limit(col_ix), &self.zone),
@@ -815,7 +812,8 @@ impl ResultPanel {
             let delegate = table.delegate_mut();
             let columns = delegate.edit.columns()?;
             let first = delegate
-                .col_order
+                .layout
+                .shown()
                 .iter()
                 .position(|&col| columns.canonical(col).is_some());
             let ix = delegate.edit.buffer.add_row()?;
@@ -833,7 +831,7 @@ impl ResultPanel {
                 .update(cx, |table, cx| table.scroll_to_row(row, cx));
             return;
         };
-        let col = self.live.read(cx).delegate().col_order[col_ix];
+        let col = self.live.read(cx).delegate().layout.shown()[col_ix];
         self.live
             .update(cx, |table, cx| reveal_cell(table, row, col_ix, cx));
         self.open_editor((RowRef::New(ix), col), window, cx);
@@ -1372,6 +1370,12 @@ impl ResultPanel {
         }
         self.close_editor(after, window, cx);
         true
+    }
+
+    /// 칸 편집기가 열려 있으면 적용하고 닫은 뒤 표에 포커스를 준다. 값을 읽지 못해 닫지 못하면 `false`.
+    pub(super) fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let editing = self.live.read(cx).delegate().edit.editor.is_some();
+        !editing || self.apply_editor(AfterClose::FocusTable, window, cx)
     }
 
     /// 편집기를 적용하지 않고 닫는다. 열려 있었으면 `true`.

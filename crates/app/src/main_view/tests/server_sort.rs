@@ -102,7 +102,11 @@ fn server_sort_uses_result_column_after_move(cx: &mut TestAppContext) {
 
     server_sort(cx, handle, &view, &state);
     assert_eq!(executed(&state).last(), Some(&wrapped(ROWS, "1 ASC")));
-    assert_eq!(live_cell(cx, &view, 0, 0).as_deref(), Some("1"));
+    assert_eq!(
+        live_cell(cx, &view, 0, 2).as_deref(),
+        Some("1"),
+        "옮긴 자리는 서버에서 정렬한 뒤에도 남는다"
+    );
 }
 
 /// 감쌀 수 없는 문장(`SELECT`로 시작하지 않음)과 앞 문장 탭에는 단추가 없다.

@@ -41,6 +41,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::cell_edit::ADD_ROW_LABEL;
 use crate::cell_range::{RangeSelection, RangeStep};
+use crate::column_layout::ColumnLayout;
 use crate::export::{
     self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
     default_file_name,
@@ -76,6 +77,7 @@ use crate::view_reuse::reuse_unchanged;
 
 use self::cell_block::CellBlock;
 use self::copy_as::{KeyCopy, copy_as_menu};
+use self::hidden::{HIDE_COLUMNS_LABEL, HIDE_NULL_COLUMNS_LABEL, KeptLayout};
 use self::messages::Messages;
 use self::plan::{PlanTab, RAW_PLAN_LABEL};
 use self::server::ResultBase;
@@ -85,6 +87,7 @@ use self::total::Total;
 mod cell_block;
 mod copy_as;
 mod edit;
+mod hidden;
 mod linked;
 mod messages;
 mod plan;
@@ -129,6 +132,10 @@ gpui_kit::actions!(
         ClearFilters,
         /// 고른 셀의 행과 외래 키로 연결된 행을 찾는다(F4, #158).
         OpenLinkedRows,
+        /// 고른 열을 숨긴다(Alt+Shift+H, #166).
+        HideColumns,
+        /// 받은 행이 모두 NULL인 열을 숨긴다.
+        HideNullColumns,
         /// 범위의 지금 셀을 한 칸 위로 옮긴다(Shift+↑, #82).
         ExtendUp,
         /// 범위의 지금 셀을 한 칸 아래로 옮긴다(Shift+↓).
@@ -206,12 +213,16 @@ pub struct ResultTableDelegate {
     rows: ResultRows,
     /// 결과를 바꿀 때마다 는다. 값 패널이 같은 셀을 보이는지 가린다.
     rows_generation: u64,
-    /// 열을 옮길 때마다 는다. 레코드 보기가 같은 열 순서인지 가린다.
+    /// 열을 옮기거나 숨기거나 다시 보일 때마다 는다. 레코드 보기가 같은 열을 보이는지 가린다.
     col_moves: u64,
     /// 보이는 행 → 받은 행 번호(정렬, 거르기). 값을 옮기지 않으려고 둔다.
     view: RowView,
-    /// 보이는 열 → 결과 열 번호. 열을 옮기면 바뀐다.
-    col_order: Vec<usize>,
+    /// 보이는 열 → 결과 열 번호. 열을 옮기거나 숨기면(#166) 바뀐다.
+    layout: ColumnLayout,
+    /// 결과 열마다 너비. 열을 숨기거나 다시 보이면 표가 열 정의를 다시 만드므로, 바꾼 너비를 여기서 되찾는다.
+    widths: Vec<Pixels>,
+    /// 서버에서 다시 정렬·필터하기 전의 열 배치. 같은 열이 오면 이어받는다.
+    kept: Option<KeptLayout>,
     /// 정렬한 결과 열과 방향.
     sort: Option<(usize, SortDirection)>,
     /// 건 거르기 조건(결과 열 번호로 건다). 모두 맞는 행만 보인다.
@@ -269,7 +280,9 @@ impl ResultTableDelegate {
             rows_generation: 0,
             col_moves: 0,
             view: RowView::Received,
-            col_order: Vec::new(),
+            layout: ColumnLayout::default(),
+            widths: Vec::new(),
+            kept: None,
             sort: None,
             filters: Arc::from([]),
             view_generation: 0,
@@ -312,12 +325,13 @@ impl ResultTableDelegate {
 
     /// 새 결과로 바꾼다. 열마다 처음 너비로 글자 수를 정하고, 정렬·거르기와 열 순서를 처음으로 돌린다.
     pub fn set_rows(&mut self, rows: ResultRows) {
-        self.char_limits = rows
+        self.widths = rows
             .columns()
             .iter()
-            .map(|info| chars_for_width(px(column_width(info.kind))))
+            .map(|info| px(column_width(info.kind)))
             .collect();
-        self.col_order = (0..rows.columns().len()).collect();
+        self.layout = ColumnLayout::new(rows.columns().len());
+        self.fit_limits();
         self.forget_view();
         self.rows = rows;
         self.rows_generation += 1;
@@ -332,17 +346,23 @@ impl ResultTableDelegate {
         self.zone = pc_time_zone();
     }
 
-    /// 고정 탭(#82): `source`의 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열 순서와 정렬·거르기를
+    /// 보이는 열의 너비로 셀 글자 수를 정한다.
+    fn fit_limits(&mut self) {
+        self.char_limits = self
+            .layout
+            .shown()
+            .iter()
+            .filter_map(|&col| self.widths.get(col).copied().map(chars_for_width))
+            .collect();
+    }
+
+    /// 고정 탭(#82): `source`의 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열의 순서·너비·숨김과 정렬·거르기를
     /// 이어받는다. 닫힌 결과로 두어 더 받지 않는다. 보일 순서를 만들 작업을 돌려준다(정렬도 거르기도 없으면 `None`).
     fn pin_from(&mut self, source: &Self) -> Option<ViewJob> {
         self.set_rows(source.rows.clone());
-        let limits = std::mem::take(&mut self.char_limits);
-        self.char_limits = source
-            .col_order
-            .iter()
-            .filter_map(|&col| limits.get(col).copied())
-            .collect();
-        self.col_order.clone_from(&source.col_order);
+        self.layout.clone_from(&source.layout);
+        self.widths.clone_from(&source.widths);
+        self.fit_limits();
         self.sort = source.sort;
         self.filters = Arc::clone(&source.filters);
         self.state = QueryState::Done {
@@ -372,6 +392,11 @@ impl ResultTableDelegate {
         if widths.len() != self.char_limits.len() {
             return false;
         }
+        for (&col, &width) in self.layout.shown().iter().zip(widths) {
+            if let Some(kept) = self.widths.get_mut(col) {
+                *kept = width;
+            }
+        }
         let limits: Vec<usize> = widths.iter().map(|&width| chars_for_width(width)).collect();
         if limits == self.char_limits {
             return false;
@@ -382,12 +407,11 @@ impl ResultTableDelegate {
 
     /// 보이는 `col_ix`열을 `to_ix` 자리로 옮긴다. 글자 수도 함께 옮긴다.
     pub fn reorder_column(&mut self, col_ix: usize, to_ix: usize) {
-        let len = self.col_order.len();
-        if col_ix >= len || to_ix >= len || self.char_limits.len() != len {
+        if self.char_limits.len() != self.layout.shown().len()
+            || !self.layout.move_shown(col_ix, to_ix)
+        {
             return;
         }
-        let col = self.col_order.remove(col_ix);
-        self.col_order.insert(to_ix, col);
         let limit = self.char_limits.remove(col_ix);
         self.char_limits.insert(to_ix, limit);
         self.col_moves += 1;
@@ -403,7 +427,7 @@ impl ResultTableDelegate {
             ColumnSort::Default => None,
         };
         self.sort = match direction {
-            Some(direction) => Some((*self.col_order.get(col_ix)?, direction)),
+            Some(direction) => Some((self.layout.at(col_ix)?, direction)),
             None => None,
         };
         self.next_view_job()
@@ -569,7 +593,7 @@ impl ResultTableDelegate {
                     self.write_names(&mut out, table);
                     out.push_str(table.line_end());
                 }
-                for col in 0..self.col_order.len() {
+                for col in 0..self.layout.shown().len() {
                     if col > 0 {
                         out.push(table.separator());
                     }
@@ -608,7 +632,7 @@ impl ResultTableDelegate {
 
     /// 보이는 열 순서로 열 이름 줄을 쓴다(줄 끝은 붙이지 않는다).
     fn write_names(&self, out: &mut String, table: TextTable) {
-        for col in 0..self.col_order.len() {
+        for col in 0..self.layout.shown().len() {
             if col > 0 {
                 out.push(table.separator());
             }
@@ -620,14 +644,17 @@ impl ResultTableDelegate {
 
     /// 보이는 `col_ix`열의 열 정보.
     pub fn column_info(&self, col_ix: usize) -> Option<&ColumnInfo> {
-        self.rows.columns().get(*self.col_order.get(col_ix)?)
+        self.rows.columns().get(self.layout.at(col_ix)?)
     }
 
-    /// 거르기 줄의 열 고르기 항목(보이는 열 순서).
+    /// 거르기 줄의 열 고르기 항목(보이는 열 순서). 숨긴 열은 뒤에 온다.
     fn column_items(&self) -> Vec<ColumnItem> {
-        self.col_order
+        self.layout
+            .shown()
             .iter()
-            .filter_map(|&col| {
+            .copied()
+            .chain(self.layout.hidden())
+            .filter_map(|col| {
                 let info = self.rows.columns().get(col)?;
                 Some(ColumnItem {
                     name: info.name.to_string().into(),
@@ -643,9 +670,7 @@ impl ResultTableDelegate {
     /// 고른 셀이나 열의 결과 열 번호. 행을 골랐거나 고른 것이 없으면 `None`.
     fn selected_result_col(&self, selection: TableSelection) -> Option<usize> {
         match selection {
-            TableSelection::Cell(_, col) | TableSelection::Column(col) => {
-                self.col_order.get(col).copied()
-            }
+            TableSelection::Cell(_, col) | TableSelection::Column(col) => self.layout.at(col),
             TableSelection::Row(_) | TableSelection::None => None,
         }
     }
@@ -660,7 +685,7 @@ impl ResultTableDelegate {
     ) -> Option<Result<RowFilter, FilterError>> {
         let value = self.value_at(row, col)?;
         let kind = self.column_info(col)?.kind;
-        let result_col = *self.col_order.get(col)?;
+        let result_col = self.layout.at(col)?;
         let (op, operand) = match (value, keep) {
             (Value::Null, CellMatch::Same) => (FilterOp::IsNull, String::new()),
             (Value::Null, CellMatch::Except) => (FilterOp::IsNotNull, String::new()),
@@ -686,12 +711,12 @@ impl ResultTableDelegate {
     /// 보이는 `row`행 `col`열의 값.
     fn value_at(&self, row: usize, col: usize) -> Option<&Value> {
         self.rows
-            .cell(self.received_row(row)?, *self.col_order.get(col)?)
+            .cell(self.received_row(row)?, self.layout.at(col)?)
     }
 
     /// 보이는 `row`행 `col`열 셀의 자리(받은 행, 결과 열). 범위 밖이면 `None`.
     fn cell_key(&self, row: usize, col: usize) -> Option<(usize, usize)> {
-        let (row, col) = (self.received_row(row)?, *self.col_order.get(col)?);
+        let (row, col) = (self.received_row(row)?, self.layout.at(col)?);
         self.rows.cell(row, col).map(|_| (row, col))
     }
 
@@ -995,7 +1020,7 @@ fn skim_bar(cell: Bounds<Pixels>, align: TextAlign) -> Bounds<Pixels> {
 
 impl TableDelegate for ResultTableDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.rows.columns().len()
+        self.layout.shown().len()
     }
 
     fn render_empty(
@@ -1026,9 +1051,9 @@ impl TableDelegate for ResultTableDelegate {
     /// 보이는 `col_ix`열의 정의. 키는 결과 열 번호라 열을 옮겨도 같다.
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let Some((col, info)) = self
-            .col_order
-            .get(col_ix)
-            .and_then(|&col| Some((col, self.rows.columns().get(col)?)))
+            .layout
+            .at(col_ix)
+            .and_then(|col| Some((col, self.rows.columns().get(col)?)))
         else {
             return Column::new(format!("col-{col_ix}"), "");
         };
@@ -1039,8 +1064,9 @@ impl TableDelegate for ResultTableDelegate {
             Some((sorted, SortDirection::Descending)) if sorted == col => ColumnSort::Descending,
             _ => ColumnSort::Default,
         };
+        let width = self.widths.get(col).copied();
         Column::new(format!("col-{col}"), info.name.to_string())
-            .width(px(column_width(info.kind)))
+            .width(width.unwrap_or_else(|| px(column_width(info.kind))))
             .when(is_numeric(info.kind), Column::text_right)
             .sortable()
             .sort(sort)
@@ -1334,6 +1360,8 @@ pub struct ResultPanel {
     panel_cell: Option<PanelKey>,
     /// 글자를 만드는 중인 열 복사. 버리면 멈춘다(새로 실행할 때).
     copying: Option<Task<()>>,
+    /// 모두 NULL인 열을 찾는 작업(#166).
+    hiding: Option<Task<()>>,
     /// 행의 키를 묻는 중인 복사(#164). 답이 오면 `copying`으로 넘어간다.
     key_copy: KeyCopy,
     /// 거르기 줄(#67). 처음 열 때 만든다.
@@ -1526,7 +1554,7 @@ fn panel_show(
             rows: delegate.rows.clone(),
             row,
             shown_row,
-            cols: delegate.col_order.clone(),
+            cols: delegate.layout.shown().to_vec(),
             current,
             edited: delegate.edited_row(row),
         }),
@@ -1668,6 +1696,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
         KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
         KeyBinding::new("f4", OpenLinkedRows, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-shift-h", HideColumns, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-insert", AddRow, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-alt-insert", DuplicateRows, Some(KEY_CONTEXT)),
@@ -1844,7 +1873,7 @@ fn reveal_row(
 fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut App) {
     let widths: Vec<Pixels> = {
         let state = table.read(cx);
-        (0..state.delegate().col_order.len())
+        (0..state.delegate().layout.shown().len())
             .filter_map(|ix| state.col_width(ix))
             .collect()
     };
@@ -1904,6 +1933,7 @@ impl ResultPanel {
             value_panel: None,
             panel_cell: None,
             copying: None,
+            hiding: None,
             key_copy: KeyCopy::default(),
             filter_bar: None,
             filter_state: FilterBarState::Closed,
@@ -1970,6 +2000,7 @@ impl ResultPanel {
         };
         let edit = self.edit_menu(cx);
         let linked = self.can_open_linked(cx);
+        let (hide, hide_null) = (self.can_hide_columns(cx), self.can_hide_null_columns(cx));
         let (panel, forms) = (cx.entity().downgrade(), self.copy_forms(cx));
         let (same, except) = if cell_null == Some(true) {
             (tr!("NULL만", "Only NULL"), tr!("NULL 빼고", "Exclude NULL"))
@@ -2002,6 +2033,13 @@ impl ResultPanel {
                 .when(linked, |menu| {
                     menu.separator()
                         .menu(LINKED_ROWS_LABEL.get(), Box::new(OpenLinkedRows))
+                })
+                .when(hide || hide_null, PopupMenu::separator)
+                .when(hide, |menu| {
+                    menu.menu(HIDE_COLUMNS_LABEL.get(), Box::new(HideColumns))
+                })
+                .when(hide_null, |menu| {
+                    menu.menu(HIDE_NULL_COLUMNS_LABEL.get(), Box::new(HideNullColumns))
                 });
             edit.add_to(menu)
         });
@@ -2044,7 +2082,11 @@ impl ResultPanel {
         };
         let remembered =
             ExportChoice::remembered(AppSettings::export(cx), self.export_table.clone());
-        let form = cx.new(|cx| ExportForm::new(&remembered, relation, dialect, rerun, window, cx));
+        let hidden = self.shown_table().read(cx).delegate().hidden_columns();
+        let form = cx.new(|cx| {
+            ExportForm::new(&remembered, relation, dialect, rerun, window, cx)
+                .hidden_columns(hidden)
+        });
         #[cfg(test)]
         {
             self.export_form = Some(form.downgrade());
@@ -2183,7 +2225,7 @@ impl ResultPanel {
                     .iter()
                     .map(|column| column.name.clone())
                     .collect(),
-                col_order: delegate.col_order.clone(),
+                col_order: delegate.layout.shown().to_vec(),
                 filters: Arc::clone(delegate.filters()),
                 sort: if delegate.sort.is_some() {
                     FileSort::Ignored
@@ -2336,7 +2378,7 @@ impl ResultPanel {
             path,
             spec,
             Arc::from(delegate.rows.columns()),
-            delegate.col_order.clone(),
+            delegate.layout.shown().to_vec(),
             filters,
             cx.background_executor(),
         );
@@ -2721,6 +2763,11 @@ impl ResultPanel {
         self.live.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.stop_active_run();
+            if rerun {
+                delegate.keep_layout();
+            } else {
+                delegate.kept = None;
+            }
             delegate.set_rows(ResultRows::new(Arc::from([])));
             delegate.state = QueryState::Running { run };
             delegate.progress = Progress {
@@ -3054,6 +3101,7 @@ impl ResultPanel {
                 SessionEvent::Timing { elapsed, .. } => delegate.took = Some(elapsed),
                 SessionEvent::Columns { columns, .. } if receiving => {
                     delegate.set_rows(ResultRows::new(columns));
+                    delegate.restore_layout();
                     columns_changed = true;
                 }
                 SessionEvent::Chunk { chunk, .. } if receiving => {
@@ -3970,7 +4018,7 @@ impl ResultPanel {
             let Some((to_row, to_col)) = step.apply(
                 (row, col),
                 delegate.visible_rows() + delegate.new_rows(),
-                delegate.col_order.len(),
+                delegate.layout.shown().len(),
             ) else {
                 return;
             };
@@ -4052,6 +4100,12 @@ fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         }))
         .on_action(cx.listener(|this, _: &ClearFilters, _, cx| this.clear_filters(cx)))
         .on_action(cx.listener(|this, _: &OpenLinkedRows, _, cx| this.linked_requested(cx)))
+        .on_action(cx.listener(|this, _: &HideColumns, window, cx| {
+            this.hide_selected(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &HideNullColumns, window, cx| {
+            this.hide_null_columns(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend_range(RangeStep::Up, cx)))
         .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
             this.extend_range(RangeStep::Down, cx);
@@ -4235,6 +4289,7 @@ impl ResultPanel {
             .children(server_button)
             .when(can_add_row, |tools| tools.child(add_row_button(cx)))
             .children(self.pin_button(cx))
+            .children(self.hidden_button(cx))
             .when(can_filter, |tools| {
                 tools.child(
                     Button::new("filter-open")
@@ -4459,6 +4514,21 @@ mod tests {
         );
         // 원래 0열(id)의 글자 수는 그대로다.
         assert_eq!(delegate.display_cell(0, 1).as_deref(), Some("1"));
+    }
+
+    /// 숨긴 열에도 필터를 걸 수 있다. 보이는 열 뒤에 온다.
+    #[test]
+    fn filter_offers_hidden_columns_last() {
+        let mut delegate = loaded_delegate();
+        delegate.layout.hide(&[0]);
+        delegate.fit_limits();
+
+        let items = delegate.column_items();
+
+        assert_eq!(items.len(), fake_columns().len());
+        assert_eq!(items[0].name, "name_ko");
+        let last = items.last().unwrap();
+        assert_eq!((last.name.as_ref(), last.choice.col), ("id", 0));
     }
 
     #[test]
