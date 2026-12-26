@@ -2316,18 +2316,16 @@ impl MainView {
             .collect()
     }
 
-    /// `key`와 함께 끊을 연결을 모두 끊는다([`Self::remove_live`]). 열지 않았어도 되살린 탭이 가리키는 DB까지다(#123).
+    /// `key`와 함께 끊을 연결을 모두 끊는다([`Self::remove_live`]). 아직 열리지 않은 것도 넣는다: 되살린 탭이 가리키는
+    /// DB(#123)와, 비밀값을 읽느라 기다리는 연결 요청의 DB.
     fn disconnect(&mut self, key: LiveKey, cx: &mut Context<Self>) {
-        let pointed: Vec<LiveKey> = self
-            .workspace
-            .read(cx)
-            .connections()
-            .flatten()
-            .filter(|used| closes_with(key, *used))
-            .collect();
+        let mut closing = self.live_keys_of(key);
+        closing.extend(self.workspace.read(cx).connections().flatten());
+        closing.extend(self.pending.keys());
+        closing.retain(|other| closes_with(key, *other));
         self.remove_live(key, cx);
-        for key in self.live_keys_of(key).into_iter().chain(pointed) {
-            self.remove_live(key, cx);
+        for other in closing {
+            self.remove_live(other, cx);
         }
     }
 

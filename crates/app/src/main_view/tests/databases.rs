@@ -15,10 +15,10 @@ use super::panel_search::search;
 use super::tree_gaps::menu_texts;
 use super::{
     Fixture, answer_prompt, button_label, calls, catalog, child_count, click, clipboard,
-    connect_item, connected_name, connection_status, exists, menu_named, open_main_view, press,
-    profiles, query_state, render, row_shown, run_sql, save_profile, schema_child_count,
-    set_catalog, settle, shown, toggle, tree_node, wait_connected, wait_gone, wait_prompt,
-    wait_ready, wait_row, wait_saved, wait_shown, wait_tree,
+    connect_item, connected_name, connection_status, exists, hold_io, let_settle, menu_named,
+    open_main_view, press, profiles, query_state, render, row_shown, run_sql, save_profile,
+    schema_child_count, set_catalog, settle, shown, toggle, tree_node, wait_connected, wait_gone,
+    wait_prompt, wait_ready, wait_row, wait_saved, wait_shown, wait_tree,
 };
 use crate::catalog_tree::{LoadState, Parent};
 use crate::connection_panel::ConnectionStatus;
@@ -252,6 +252,24 @@ fn disconnecting_a_database_keeps_the_connection(cx: &mut TestAppContext) {
     settle(cx, |cx| status_of(cx, &view, sales).is_none());
     assert!(is_connected(cx, &view, main));
     assert_eq!(tab_connection(cx, &view, 0), None);
+}
+
+/// 다른 DB를 여느라 비밀번호를 읽는 사이에 저장된 연결을 끊으면 그 DB도 연결하지 않는다.
+#[gpui_kit::test]
+fn disconnecting_drops_a_database_still_being_opened(cx: &mut TestAppContext) {
+    let (handle, view, state, _fx) = server(cx);
+    let main = saved(cx, &view, 0);
+    let release = hold_io(cx, &view);
+    let sales = ask_open(cx, handle, &view, "sales");
+
+    click(cx, handle, ("conn-item", 0usize));
+    click(cx, handle, "conn-disconnect");
+    settle(cx, |cx| status_of(cx, &view, main).is_none());
+    drop(release);
+    let_settle(cx);
+
+    assert_eq!(status_of(cx, &view, sales), None);
+    assert_eq!(attempts(&state), 2);
 }
 
 /// 연결을 지울 때도 연 DB의 트랜잭션을 알리고 함께 끊는다.
