@@ -1,4 +1,4 @@
-//! 서버 전체에서 이름 찾기(#168).
+//! 서버 전체에서 이름과 값 찾기(#168).
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
@@ -7,7 +7,8 @@ mod common;
 mod find;
 
 use common::{MARIADB_LATEST, MYSQL_LATEST, Server, command, connect, start};
-use find::{agrees_with_tree, names};
+use dadb_core::{Connection, SqlDialect};
+use find::{agrees_with_tree, names, odd_texts_are_accepted, value_times, values};
 
 async fn checks(server: Server) {
     let running = start(server).await;
@@ -37,7 +38,7 @@ async fn checks(server: Server) {
         // 깨진 뷰의 열은 서버마다 다르게 준다. 트리와 같은지만 본다.
         .filter(|name| !name.contains('/') || name.starts_with("sales"))
         .collect();
-    let id = if server.is_mariadb() {
+    let id = if server.is_mariadb() || matches!(server, Server::MySql("5.7")) {
         "bigint(20)"
     } else {
         "bigint"
@@ -73,22 +74,105 @@ async fn checks(server: Server) {
     let mut limited = connect(&running.config().await).await;
     assert_eq!(names(limited.as_mut(), "orders", 100).await, [""; 0]);
     assert_eq!(names(limited.as_mut(), "users", 100).await, ["test.users"]);
+    value_checks(conn).await;
+}
+
+async fn value_checks(conn: &mut dyn Connection) {
+    for sql in [
+        "CREATE DATABASE `My App`",
+        "CREATE TABLE `My App`.`Order` (id bigint PRIMARY KEY, `사용자 이름` text, `select` varchar(20), \
+         price decimal(12,2), rate double, born date, raw blob) CHARACTER SET utf8mb4",
+        "INSERT INTO `My App`.`Order` VALUES \
+         (7, 'Kim 100%_done', 'it''s', 7.50, 7, '2026-12-27', 'kim'), \
+         (8, 'back\\\\slash \"quoted\"', 'KIM', 8, 0.1, NULL, NULL), \
+         (17, NULL, NULL, NULL, NULL, NULL, NULL)",
+        "CREATE TABLE many (id int, memo varchar(20))",
+        "INSERT INTO many VALUES (1, 'memo 1'), (2, 'memo 2'), (3, 'memo 3'), (4, 'memo 4'), (5, 'memo 5')",
+        "INSERT INTO many SELECT a.id * 1000 + b.id * 100 + c.id * 10, 'memo' FROM many a, many b, many c",
+        "CREATE TABLE numbers (id int, n decimal(10,2))",
+        "CREATE TABLE kinds (c_char char(5), c_enum enum('sad','happy'), c_set set('a','b'), c_json json, \
+         c_binary varbinary(10), c_bit bit(8), c_year year, c_float float, c_tiny tinyint(1), c_time time, \
+         c_at datetime, c_stamp timestamp NULL, c_point point, c_big bigint unsigned, \
+         c_latin varchar(10) CHARACTER SET latin1, c_bin varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)",
+        "INSERT INTO kinds VALUES ('ab', 'happy', 'a,b', '{\"k\": \"ab\"}', 'ab', b'111', 2026, 0.1, 1, '10:00', \
+         '2026-12-27 10:00', '2026-12-27 10:00', ST_GeomFromText('POINT(7 8)'), 18446744073709551615, 'ab', 'AB')",
+    ] {
+        command(conn, sql).await;
+    }
+    let dialect = SqlDialect::MySql;
+    let order = ("My App", "Order");
+    for (text, expected) in [
+        ("kim", "2: 사용자 이름, select"),
+        ("7", "1: id, rate"),
+        ("7.5", "1: price"),
+        ("0.1", "1: rate"),
+        ("100%_", "1: 사용자 이름"),
+        ("0_d", "0: "),
+        ("it's", "1: select"),
+        ("k\\s", "1: 사용자 이름"),
+        ("\"quoted\"", "1: 사용자 이름"),
+        ("2026", "0: "),
+        ("' OR 1=1 --", "0: "),
+    ] {
+        assert_eq!(values(conn, order, text, dialect).await, expected, "{text}");
+    }
+    let many = ("test", "many");
+    assert_eq!(values(conn, many, "memo", dialect).await, "100+: memo");
+    assert_eq!(values(conn, many, "3", dialect).await, "1: id, memo");
+    assert_eq!(values(conn, ("test", "numbers"), "kim", dialect).await, "-");
+
+    let kinds = ("test", "kinds");
+    assert_eq!(
+        values(conn, kinds, "ab", dialect).await,
+        "1: c_char, c_json, c_latin, c_bin"
+    );
+    assert_eq!(values(conn, kinds, "happy", dialect).await, "1: c_enum");
+    odd_texts_are_accepted(conn, kinds, dialect).await;
+    odd_texts_are_accepted(conn, order, dialect).await;
 }
 
 #[tokio::test]
-async fn mysql_latest_finds_names() {
+async fn mysql_latest_finds_names_and_values() {
     checks(Server::MySql(MYSQL_LATEST)).await;
 }
 
 #[tokio::test]
-async fn mariadb_latest_finds_names() {
+async fn mariadb_latest_finds_names_and_values() {
     checks(Server::MariaDb(MARIADB_LATEST)).await;
 }
 
 /// 릴리스 전에 따로 돌린다. `information_schema`를 읽는 방식이 다른 옛 서버다.
 #[tokio::test]
 #[ignore = "다른 버전(릴리스 전에 돌린다)"]
-async fn other_versions_find_names() {
-    checks(Server::MySql("5.7")).await;
-    checks(Server::MariaDb("10.6")).await;
+async fn other_versions_find_names_and_values() {
+    for server in [
+        Server::MySql("5.7"),
+        Server::MySql("8.0"),
+        Server::MariaDb("10.6"),
+    ] {
+        checks(server).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "측정용(#168): 100만 행에서 값 찾기(release로 돌린다)"]
+async fn value_search_time() {
+    for server in [Server::MySql(MYSQL_LATEST), Server::MariaDb(MARIADB_LATEST)] {
+        let running = start(server).await;
+        let mut conn = connect(&running.root_config().await).await;
+        let conn = conn.as_mut();
+        for sql in [
+            "CREATE TABLE digits (d int)",
+            "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+            "CREATE TABLE big (id int PRIMARY KEY, name varchar(50), memo varchar(200), amount decimal(12,2))",
+            "INSERT INTO big SELECT n, CONCAT('name ', n), REPEAT('memo ', 20), n * 1.5 FROM (SELECT a.d + b.d * 10 + \
+             c.d * 100 + d.d * 1000 + e.d * 10000 + f.d * 100000 AS n FROM digits a, digits b, digits c, digits d, \
+             digits e, digits f) AS numbers",
+        ] {
+            command(conn, sql).await;
+        }
+        let texts = ("없는 값", "memo");
+        let times = value_times(conn, ("test", "big"), texts, SqlDialect::MySql).await;
+        println!("{server:?}\n{times}");
+    }
 }

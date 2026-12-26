@@ -10,6 +10,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 use super::{FindOnServer, MainView};
 use crate::live::LiveKey;
 use crate::note::push_note;
+use crate::server_search::data::DataStart;
 use crate::server_search::{Found, OnFound, ServerSearch, open_server_search};
 
 /// 연결이 없는 탭에서 눌렀을 때.
@@ -26,15 +27,18 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_server_search(None, window, cx);
+        self.open_server_search(None, None, window, cx);
     }
 
     /// `live` 연결에서 찾는 창을 연다. 없으면 고른 탭의 연결이다. 다른 창이 떠 있으면 열지 않는다.
+    ///
+    /// `start`가 있으면 데이터 탭에서 그 테이블을 고른 채로 연다(스키마·테이블 메뉴).
     ///
     /// 창은 닫아도 하나를 남겨 둔다. 같은 연결에서 다시 열면 앞에서 찾은 것이 보여 다음 것을 이어서 고를 수 있다.
     pub(super) fn open_server_search(
         &mut self,
         live: Option<LiveKey>,
+        start: Option<DataStart>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -67,6 +71,9 @@ impl MainView {
         });
         self.server_search = Some(view.clone());
         open_server_search(&view, window, cx);
+        if let Some(start) = start {
+            view.update(cx, |view, cx| view.show_data(start, window, cx));
+        }
     }
 
     fn open_found_name(&mut self, found: Found, window: &mut Window, cx: &mut Context<Self>) {

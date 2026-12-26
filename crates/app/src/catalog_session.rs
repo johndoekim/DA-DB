@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
-    EditTarget, Execution, FoundName, Link, LinkedRelation, NameQuery, NotEditable, ObjectDetail,
-    ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError, RelationDetails,
-    RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, Value, edit_relation, edit_target,
-    linked_relation, relation_links, row_keys, tr,
+    EditTarget, Execution, FoundName, FoundRows, Link, LinkedRelation, NameQuery, NotEditable,
+    ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, Value,
+    ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation, relation_links,
+    row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -77,6 +78,13 @@ pub enum LoadTarget {
     },
     /// 이름에 `text`가 든 테이블, 열, 함수를 `limit`개까지(서버에서 찾기, #168)
     Names { text: Arc<str>, limit: usize },
+    /// `text`가 든 행을 그 테이블에서 찾아 센다(서버에서 찾기, #168)
+    Value {
+        schema: Arc<str>,
+        relation: Arc<str>,
+        text: Arc<str>,
+        dialect: SqlDialect,
+    },
     /// 결과의 전체 행 수(#160). `sql`은 한 행 한 열의 정수를 내는 글이다([`dadb_core::server_count_sql`]).
     RowCount { sql: Arc<str> },
 }
@@ -152,6 +160,8 @@ pub enum Loaded {
     Links(Option<Box<LinksLoaded>>),
     /// 찾은 이름들(#168). 보일 순서다.
     Names(Vec<FoundName>),
+    /// 테이블 하나에서 찾은 행(#168). 찾아볼 열이 없으면 `None`이다.
+    Value(Option<FoundRows>),
     /// 센 행 수(#160).
     RowCount(u64),
 }
@@ -426,36 +436,76 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             };
             connection.find_names(query).await.map(Loaded::Names)
         }
+        LoadTarget::Value {
+            schema,
+            relation,
+            text,
+            dialect,
+        } => fetch_value(connection, (schema, relation), text, *dialect)
+            .await
+            .map(Loaded::Value),
         LoadTarget::RowCount { sql } => fetch_count(connection, sql).await.map(Loaded::RowCount),
     }
 }
 
 /// 행 수를 세는 글을 실행해 그 수를 읽는다.
 async fn fetch_count(connection: &mut dyn Connection, sql: &str) -> Result<u64, QueryError> {
+    let (_, counts) = fetch_counts(connection, sql).await?;
+    counts.first().copied().ok_or_else(not_counts)
+}
+
+fn not_counts() -> QueryError {
+    QueryError::Unexpected(
+        tr!(
+            "행 수가 정수로 오지 않았습니다",
+            "The row count was not an integer"
+        )
+        .into(),
+    )
+}
+
+/// `sql`의 결과 열과, 정수로 읽은 첫 행. 정수가 아닌 값이 있거나 행이 없으면 첫 행은 비어 있다.
+async fn fetch_counts(
+    connection: &mut dyn Connection,
+    sql: &str,
+) -> Result<(Arc<[ColumnInfo]>, Vec<u64>), QueryError> {
     let limit = ChunkLimit {
         rows: 2,
         bytes: 1024,
     };
-    let mut count = None;
-    if let Execution::Rows(mut rows) = connection.execute(sql).await? {
-        // 끝까지 읽어 다음 조회가 남은 응답을 받지 않게 한다.
-        while let Some(chunk) = rows.next_chunk(limit).await? {
-            if let (None, Some(Value::Int(value))) =
-                (count, chunk.row(0).and_then(<[Value]>::first))
-            {
-                count = u64::try_from(*value).ok();
-            }
+    let Execution::Rows(mut rows) = connection.execute(sql).await? else {
+        return Err(not_counts());
+    };
+    let mut counts = Vec::new();
+    // 끝까지 읽어 다음 조회가 남은 응답을 받지 않게 한다.
+    while let Some(chunk) = rows.next_chunk(limit).await? {
+        if counts.is_empty()
+            && let Some(row) = chunk.row(0)
+        {
+            let read = row.iter().map(|value| match value {
+                Value::Int(value) => u64::try_from(*value).ok(),
+                _ => None,
+            });
+            counts = read.collect::<Option<_>>().unwrap_or_default();
         }
     }
-    count.ok_or_else(|| {
-        QueryError::Unexpected(
-            tr!(
-                "행 수가 정수로 오지 않았습니다",
-                "The row count was not an integer"
-            )
-            .into(),
-        )
-    })
+    Ok((Arc::clone(rows.columns()), counts))
+}
+
+/// 테이블 하나에서 `text`를 찾는다. 열을 알아낸 뒤 맞는 행을 세는 글을 보낸다(core `find_value` 모듈).
+async fn fetch_value(
+    connection: &mut dyn Connection,
+    (schema, relation): (&str, &str),
+    text: &str,
+    dialect: SqlDialect,
+) -> Result<Option<FoundRows>, QueryError> {
+    let probe = columns_probe_sql(schema, relation, dialect);
+    let (columns, _) = fetch_counts(connection, &probe).await?;
+    let Some(search) = ValueSearch::new((schema, relation), &columns, text, dialect) else {
+        return Ok(None);
+    };
+    let (_, counts) = fetch_counts(connection, &search.count_sql()).await?;
+    search.found(&counts).map(Some).ok_or_else(not_counts)
 }
 
 /// 결과의 `col`열이 온 테이블의 외래 키와 그 테이블을 참조하는 외래 키를 읽는다(core `links` 모듈의 차례).

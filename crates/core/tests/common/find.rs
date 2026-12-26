@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use dadb_core::{
-    Connection, FoundKind, FoundName, GroupParent, NameQuery, ObjectDetail, ObjectGroup,
-    ObjectScope,
+    ChunkLimit, ColumnInfo, Connection, Execution, FoundKind, FoundName, FoundRows, GroupParent,
+    NameQuery, ObjectDetail, ObjectGroup, ObjectScope, SqlDialect, VALUE_ROWS, Value, ValueSearch,
+    columns_probe_sql,
 };
 
 /// 이름 찾기에 걸린 시간을 적은 글(기록용 측정). `one`은 이름 하나에만 든 글이다. `id`는 테이블마다 든 열이라 서버가
@@ -143,4 +144,133 @@ pub async fn agrees_with_tree(conn: &mut dyn Connection, text: &str) -> usize {
     found.sort_by_key(key);
     assert_eq!(found, expected, "`{text}`로 찾은 것이 트리와 같아야 한다");
     count
+}
+
+/// 어떤 타입의 열에 넣어도 오류가 나지 않아야 하는 글.
+const ODD_TEXTS: [&str; 14] = [
+    "7",
+    "-7.50",
+    "0.1",
+    "99999999999999999999999",
+    "1e400",
+    "NaN",
+    "0x1F",
+    "%",
+    "_",
+    "'",
+    "\\",
+    "\"`]",
+    "2026-12-27",
+    "김",
+];
+
+/// `sql`의 결과 열과 행들.
+async fn read(conn: &mut dyn Connection, sql: &str) -> (Vec<ColumnInfo>, Vec<Vec<Value>>) {
+    let limit = ChunkLimit {
+        rows: 1000,
+        bytes: usize::MAX,
+    };
+    let execution = conn.execute(sql).await;
+    let Execution::Rows(mut rows) = execution.unwrap_or_else(|err| panic!("{err:?}: {sql}")) else {
+        panic!("행을 내는 문장이어야 한다: {sql}");
+    };
+    let mut read = Vec::new();
+    while let Some(chunk) = rows
+        .next_chunk(limit)
+        .await
+        .unwrap_or_else(|err| panic!("{err:?}: {sql}"))
+    {
+        read.extend((0..).map_while(|row| chunk.row(row).map(<[Value]>::to_vec)));
+    }
+    (rows.columns().to_vec(), read)
+}
+
+/// 앱처럼 `table`에서 `text`를 찾는다. 여는 문장이 센 것과 같은 수의 행을 주는지도 본다. 찾아볼 열이 없으면 `None`이다.
+async fn find_rows(
+    conn: &mut dyn Connection,
+    (schema, table): (&str, &str),
+    text: &str,
+    dialect: SqlDialect,
+) -> Option<FoundRows> {
+    let (columns, rows) = read(conn, &columns_probe_sql(schema, table, dialect)).await;
+    assert_eq!(rows.len(), 0, "열만 물어야 한다");
+    let search = ValueSearch::new((schema, table), &columns, text, dialect)?;
+    let (_, rows) = read(conn, &search.count_sql()).await;
+    let counts: Vec<u64> = rows[0]
+        .iter()
+        .map(|value| match value {
+            Value::Int(count) => u64::try_from(*count).expect("행 수는 0보다 작지 않다"),
+            other => panic!("행 수는 정수여야 한다: {other:?}"),
+        })
+        .collect();
+    let found = search.found(&counts).expect("열마다 수가 있어야 한다");
+    if found.rows > 0 {
+        let (_, opened) = read(conn, found.open_sql.trim_end_matches(';')).await;
+        let opened = opened.len() as u64;
+        if found.capped {
+            assert!(opened >= found.rows, "{text}: {opened} {found:?}");
+        } else {
+            assert_eq!(opened, found.rows, "{text}: {found:?}");
+        }
+    }
+    Some(found)
+}
+
+/// `table`에서 `text`를 찾은 결과: `행 수: 열, 열`. 상한에서 멈췄으면 수 뒤에 `+`가 붙는다. 찾아볼 열이 없으면 `-`다.
+pub async fn values(
+    conn: &mut dyn Connection,
+    table: (&str, &str),
+    text: &str,
+    dialect: SqlDialect,
+) -> String {
+    let Some(found) = find_rows(conn, table, text, dialect).await else {
+        return "-".to_owned();
+    };
+    let columns: Vec<&str> = found.columns.iter().map(|(name, _)| &**name).collect();
+    let more = if found.capped { "+" } else { "" };
+    format!("{}{more}: {}", found.rows, columns.join(", "))
+}
+
+/// 타입이 여럿인 `table`에 어떤 글을 넣어 찾아도 서버가 거절하지 않는지 본다.
+pub async fn odd_texts_are_accepted(
+    conn: &mut dyn Connection,
+    table: (&str, &str),
+    dialect: SqlDialect,
+) {
+    for text in ODD_TEXTS {
+        let _ = find_rows(conn, table, text, dialect).await;
+    }
+}
+
+/// 행이 많은 테이블 `table`에서 값 찾기에 걸린 시간을 적은 글(기록용 측정). `absent`는 어디에도 없는 글, `common`은
+/// 모든 행에 든 글이다.
+pub async fn value_times(
+    conn: &mut dyn Connection,
+    table: (&str, &str),
+    (absent, common): (&str, &str),
+    dialect: SqlDialect,
+) -> String {
+    let (columns, _) = read(conn, &columns_probe_sql(table.0, table.1, dialect)).await;
+    let mut report = String::new();
+    for (text, expected) in [(absent, 0), (common, u64::from(VALUE_ROWS))] {
+        let search = ValueSearch::new(table, &columns, text, dialect).expect("찾아볼 열이 있다");
+        let sql = search.count_sql();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let (_, rows) = read(conn, &sql).await;
+            times.push(started.elapsed());
+            assert_eq!(
+                rows[0][0],
+                Value::Int(i64::try_from(expected).expect("작다"))
+            );
+        }
+        times.sort();
+        let _ = writeln!(
+            report,
+            "값 찾기 `{text}`({expected}행): 중앙값 {:?}",
+            times[2]
+        );
+    }
+    report
 }

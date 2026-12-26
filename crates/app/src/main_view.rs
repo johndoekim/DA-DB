@@ -715,7 +715,10 @@ impl MainView {
             }
             PanelEvent::InsertTemplate(request) => self.insert_template(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
-            PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), window, cx),
+            PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
+            PanelEvent::FindData { live, start } => {
+                self.open_server_search(Some(*live), Some(start.clone()), window, cx);
+            }
             PanelEvent::Import => self.open_import(window, cx),
             PanelEvent::Collapse => self.set_panel_fold(PanelFold::Collapsed, cx),
             PanelEvent::FoldersChanged => self.folders_changed(cx),
@@ -5017,6 +5020,7 @@ mod tests {
     mod file;
     mod fill;
     mod filter;
+    mod find_data;
     mod first_use;
     mod focus_return;
     mod folders;
@@ -10914,7 +10918,7 @@ mod tests {
         toggle(cx, handle, users);
         settle(cx, |cx| child_count(cx, &view, users) == 3);
 
-        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        menu_named(cx, handle, ("tree-node", public as usize), "새로고침");
         settle(cx, |_| {
             calls(&state, "relations:public") == 2 && calls(&state, "columns:public.users") == 2
         });
@@ -10927,7 +10931,7 @@ mod tests {
                 ("users", dadb_core::RelationKind::Table),
             ],
         );
-        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        menu_named(cx, handle, ("tree-node", public as usize), "새로고침");
         settle(cx, |cx| {
             render(cx, handle);
             child_count(cx, &view, public) == 2 && !row_shown(cx, handle, orders)
@@ -10947,7 +10951,7 @@ mod tests {
         let orders = tree_node(cx, &view, &["public", "orders"]);
         state.lose_catalog.store(true, Ordering::SeqCst);
 
-        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        menu_named(cx, handle, ("tree-node", public as usize), "새로고침");
         settle(cx, |cx| {
             render(cx, handle);
             exists(cx, handle, ("tree-failed", public as usize + 1))
@@ -10980,7 +10984,7 @@ mod tests {
             ],
         );
 
-        menu_item(cx, handle, ("tree-node", public as usize), 1);
+        menu_named(cx, handle, ("tree-node", public as usize), "새로고침");
         settle(cx, |_| calls(&state, "relations:public") == 2);
         toggle(cx, handle, users);
 

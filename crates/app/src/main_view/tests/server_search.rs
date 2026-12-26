@@ -18,7 +18,8 @@ use super::{
 use crate::fake_driver::{FakeCatalog, FakeState};
 use crate::main_view::MainView;
 use crate::main_view::server_search::NOT_CONNECTED_TEXT;
-use crate::server_search::{NAME_LIMIT, SEARCHING_TEXT, START_TEXT, ServerSearch};
+use crate::server_search::ServerSearch;
+use crate::server_search::names::{NAME_LIMIT, SEARCHING_TEXT, START_TEXT};
 
 const KEY: &str = "ctrl-p";
 const STATUS: &str = "find-status";
@@ -76,9 +77,9 @@ fn search_view(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<Serve
 
 /// 떠 있는 창에 `text`를 넣고 Enter를 누른다.
 fn enter(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>, text: &str) {
-    let search = search_view(cx, view);
+    let names = search_view(cx, view).read_with(cx, |search, _| search.names().clone());
     cx.update_window(handle, |_, window, cx| {
-        search.update(cx, |search, cx| search.type_text(text, window, cx));
+        names.update(cx, |names, cx| names.type_text(text, window, cx));
     })
     .unwrap();
     press(cx, handle, "enter");
@@ -101,7 +102,7 @@ fn find(
 
 fn lines(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
     let search = search_view(cx, view);
-    cx.update(|cx| search.read(cx).lines())
+    cx.update(|cx| search.read(cx).names().read(cx).lines())
 }
 
 fn wait_title(cx: &mut TestAppContext, handle: AnyWindowHandle, expected: &str) {

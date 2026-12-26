@@ -10,6 +10,8 @@ use dadb_core::{
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
 use testcontainers_modules::mysql::Mysql;
+use testcontainers_modules::testcontainers::core::WaitFor;
+use testcontainers_modules::testcontainers::core::wait::LogWaitStrategy;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 
@@ -98,6 +100,20 @@ impl Running {
 
 pub async fn start(server: Server) -> Running {
     match server {
+        // 5.7은 준비됐다는 글이 다르다. 초기화하는 서버와 진짜 서버가 한 번씩 쓴다.
+        Server::MySql(tag) if tag.starts_with("5.") => Running::MySql(
+            Mysql::default()
+                .with_tag(tag)
+                .with_env_var("MYSQL_USER", USER)
+                .with_env_var("MYSQL_PASSWORD", PASSWORD)
+                .with_ready_conditions(vec![WaitFor::log(
+                    LogWaitStrategy::stderr("mysqld: ready for connections.").with_times(2),
+                )])
+                .with_startup_timeout(STARTUP)
+                .start()
+                .await
+                .expect(DOCKER_HINT),
+        ),
         Server::MySql(tag) => Running::MySql(
             Mysql::default()
                 .with_tag(tag)

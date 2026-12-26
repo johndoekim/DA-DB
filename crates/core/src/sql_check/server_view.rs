@@ -13,7 +13,7 @@ use crate::filter::{FilterOp, RowFilter};
 use crate::ident::quote_identifier;
 use crate::result::{ColumnInfo, ColumnKind, SortDirection};
 use crate::transaction::TransactionStatus;
-use crate::value::{TimestampTz, UtcOffsetSource, Value, display_float};
+use crate::value::{FixedOffset, TimestampTz, UtcOffsetSource, Value, display_float};
 use crate::{tr, tr_format};
 
 /// 감싼 조회의 별칭.
@@ -267,6 +267,31 @@ fn condition(
     }
     // 별칭을 붙인다. SQLite는 맞는 이름이 없는 큰따옴표를 글자로 읽어 에러 없이 틀린 결과를 준다.
     let name = format!("{ALIAS}.{}", quote_identifier(&column.name, dialect));
+    condition_on(filter, column, &name, dialect, zone)
+}
+
+/// `column`에 거는 `filter`의 글. `name`은 글에 쓸 열의 이름이다. 값 찾기(#168)가 쓴다. 시간대가 있는 열처럼 옮길 수 없으면
+/// `None`이다.
+pub(crate) fn server_condition(
+    filter: &RowFilter,
+    column: &ColumnInfo,
+    name: &str,
+    dialect: SqlDialect,
+) -> Option<String> {
+    // 날짜 열에는 쓰지 않아 시간대는 아무것이나 된다.
+    condition_on(filter, column, name, dialect, &FixedOffset::UTC)
+        .ok()
+        .map(|condition| condition.sql)
+}
+
+/// `name`으로 쓴 `column`에 거는 조건.
+fn condition_on(
+    filter: &RowFilter,
+    column: &ColumnInfo,
+    name: &str,
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) -> Result<Condition, ServerViewGap> {
     let same = |sql| Condition {
         sql,
         matching: ServerMatching::Same,
@@ -290,7 +315,7 @@ fn condition(
     let searches = matches!(filter.op(), FilterOp::Contains | FilterOp::NotContains);
     let equality = matches!(filter.op(), FilterOp::Equal | FilterOp::NotEqual);
     if !searches {
-        if let Some((left, number)) = number_comparison(filter, column, &name, dialect) {
+        if let Some((left, number)) = number_comparison(filter, column, name, dialect) {
             return Ok(same(format!("{left} {operator} {number}")));
         }
         // T-SQL은 `uniqueidentifier`를 끝 바이트부터 견준다. 크기는 글자로 견준다.
@@ -309,7 +334,7 @@ fn condition(
             column: column.name.clone(),
         });
     }
-    let text = text_of(column, &name, dialect);
+    let text = text_of(column, name, dialect);
     // PostgreSQL은 `char(n)`을 글자로 바꿀 때 채운 공백을 뗀다. 화면에서 복사한 값에는 남아 있다.
     let operand = if dialect == SqlDialect::Postgres && &*column.db_type == "bpchar" {
         filter.operand().trim_end_matches(' ')
@@ -320,6 +345,13 @@ fn condition(
     if searches {
         let found = match dialect {
             SqlDialect::Postgres => format!("STRPOS(LOWER({text}), LOWER({operand}))"),
+            // `latin1`처럼 이 글자를 쓸 수 없는 열이면 서버가 거절한다. 열의 문자 집합은 결과에 오지 않아, 영문이 아니면
+            // 늘 바꾼다.
+            SqlDialect::MySql
+                if column.kind == ColumnKind::Text && !filter.operand().is_ascii() =>
+            {
+                format!("INSTR(LOWER(CONVERT({text} USING utf8mb4)), LOWER({operand}))")
+            }
             SqlDialect::MySql | SqlDialect::Sqlite => {
                 format!("INSTR(LOWER({text}), LOWER({operand}))")
             }
@@ -361,6 +393,13 @@ fn number_comparison(
         }
         (ColumnKind::Float, SqlDialect::MySql) if column.db_type.starts_with("float") => {
             (format!("(CAST({name} AS CHAR) + 0)"), number)
+        }
+        // `oid`는 소수와, `money`는 어떤 수와도 바로 견줄 수 없다.
+        (ColumnKind::Int, SqlDialect::Postgres) if &*column.db_type == "oid" => {
+            (format!("CAST({name} AS bigint)"), number)
+        }
+        (ColumnKind::Decimal, SqlDialect::Postgres) if &*column.db_type == "money" => {
+            (format!("CAST({name} AS numeric)"), number)
         }
         _ => (name.to_owned(), number),
     })
@@ -474,10 +513,20 @@ fn text_of(column: &ColumnInfo, name: &str, dialect: SqlDialect) -> String {
         {
             format!("CAST({name} AS nvarchar(max))")
         }
+        // enum에는 `LOWER`가 없고, 라벨에 없는 글과 견주면 오류가 난다. 도메인과 `citext`도 글자로 바꿔 앱처럼 견준다.
+        (SqlDialect::Postgres, ColumnKind::Text)
+            if !matches!(&*column.db_type, "text" | "varchar" | "bpchar" | "name") =>
+        {
+            format!("CAST({name} AS text)")
+        }
         (_, ColumnKind::Text) => name.to_owned(),
         // `CAST`는 `10.0.0.1`을 `10.0.0.1/32`로 쓴다. `FORMAT`은 화면처럼 쓰고 NULL은 빈 글자로 쓴다.
         (SqlDialect::Postgres, ColumnKind::Inet) => {
             format!("CASE WHEN {name} IS NOT NULL THEN FORMAT('%s', {name}) END")
+        }
+        // 서버는 `$1,234.50`으로 쓴다.
+        (SqlDialect::Postgres, ColumnKind::Decimal) if &*column.db_type == "money" => {
+            format!("CAST(CAST({name} AS numeric) AS text)")
         }
         (SqlDialect::Postgres, _) => format!("CAST({name} AS text)"),
         (SqlDialect::MySql, ColumnKind::Bytes) => {

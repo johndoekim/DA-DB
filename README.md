@@ -14,7 +14,7 @@ PostgreSQL, MySQL, MariaDB, SQLite, SQL Server를 한 곳에서 다루는 Window
 - **안전 장치**: 연결마다 읽기 전용, 운영 DB 표시, 수동 커밋. `WHERE` 없는 `UPDATE`·`DELETE`와 `DROP`·`TRUNCATE`는 실행하기 전에 묻습니다
 - **SQL 편집**: 여러 탭, 자동완성, 파일 열기와 저장, 다시 켜면 이어지는 편집 내용, 실행 기록, SQL에 쓴 테이블과 함수의 정의 열기
 - **결과**: 필요한 만큼만 받아 오는 큰 결과, 언제든 취소, 셀 편집과 행 추가·복제·삭제, 엑셀에서 복사한 표 붙여넣기, 외래 키로 연결된 행 열기, 받은 행이나 서버의 모든 행에 거는 정렬과 필터, 고른 셀의 합계·평균과 전체 행 수, 열 숨기기, 파일로 내보내기, 서버가 보낸 메시지(`NOTICE`, `PRINT`, 경고) 보기
-- **스키마**: 테이블, 뷰, 함수 같은 객체 트리와 DDL. PostgreSQL과 SQL Server는 연결 하나로 같은 서버의 다른 데이터베이스도 엽니다
+- **스키마**: 테이블, 뷰, 함수 같은 객체 트리와 DDL. PostgreSQL과 SQL Server는 연결 하나로 같은 서버의 다른 데이터베이스도 엽니다. 이름의 일부로 테이블, 열, 함수를 찾고, 고른 테이블들에서 값도 찾습니다
 
 ## 지원하는 환경
 
@@ -71,7 +71,7 @@ Get-FileHash .\DA-DB-<버전>-windows-x64-setup.exe
 
 DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`로 연결을 옮길 수 있습니다.
 
-자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
+자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 서버에서 이름이나 값 찾기 `Ctrl+P`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
 
 ## 앱이 저장하는 것
 

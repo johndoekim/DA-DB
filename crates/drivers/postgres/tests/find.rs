@@ -1,4 +1,4 @@
-//! 서버 전체에서 이름 찾기(#168).
+//! 서버 전체에서 이름과 값 찾기(#168).
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
@@ -9,8 +9,8 @@ mod find;
 use std::time::{Duration, Instant};
 
 use common::{backend_pid, connect, observer, start_postgres, wait_until};
-use dadb_core::{NameQuery, QueryError};
-use find::{agrees_with_tree, names};
+use dadb_core::{NameQuery, QueryError, SqlDialect};
+use find::{agrees_with_tree, names, odd_texts_are_accepted, value_times, values};
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
 const CANCEL_LIMIT: Duration = Duration::from_secs(1);
@@ -111,4 +111,105 @@ async fn finding_names_can_be_cancelled() {
     observer.batch_execute("ROLLBACK").await.unwrap();
     cancel.reset();
     assert_eq!(names(&mut *conn, "zzz", 10).await, [""; 0]);
+}
+
+const VALUES: &str = r#"
+CREATE SCHEMA "My App";
+CREATE TABLE "My App"."Order" (
+    id bigint PRIMARY KEY, "사용자 이름" text, "select" varchar(20), price numeric(12,2), rate float8,
+    born date, done bool, raw bytea
+);
+INSERT INTO "My App"."Order" VALUES
+    (7, 'Kim 100%_done', 'it''s', 7.50, 7, '2026-12-27', true, 'kim'),
+    (8, 'back\slash "quoted"', 'KIM', 8, 0.1, NULL, false, NULL),
+    (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE TABLE many (id int, memo text);
+INSERT INTO many SELECT n, 'memo ' || n FROM generate_series(1, 1000) n;
+CREATE TABLE numbers (id int, n numeric);
+CREATE TYPE mood AS ENUM ('sad', 'happy');
+CREATE DOMAIN email AS text;
+CREATE TYPE pair AS (a int, b text);
+CREATE TABLE kinds (
+    c_char char(5), c_name name, c_quoted "char", c_enum mood, c_domain email, c_json json, c_jsonb jsonb,
+    c_uuid uuid, c_inet inet, c_cidr cidr, c_mac macaddr, c_text_array text[], c_int_array int[], c_range int4range,
+    c_pair pair, c_xml xml, c_point point, c_tsvector tsvector, c_bit bit(4), c_money money, c_oid oid,
+    c_real real, c_small smallint, c_time time, c_timestamp timestamp, c_zoned timestamptz, c_zones timestamptz[],
+    c_interval interval
+);
+INSERT INTO kinds VALUES (
+    'ab', 'ab', 'a', 'happy', 'ab@example.com', '{"k": "ab"}', '{"k": "ab"}',
+    '0b0e0f00-0000-0000-0000-0000000000ab', '10.0.0.1', '10.0.0.0/8', '08:00:2b:01:02:ab', '{ab,cd}', '{7,8}', '[7,9)',
+    '(7,ab)', '<a>ab</a>', '(7,8)', 'ab', B'1010', 7, 7,
+    0.1, 7, '10:00', '2026-12-27 10:00', '2026-12-27 10:00+00', '{2026-12-27 10:00+00}', '7 days'
+);
+CREATE VIEW order_names AS SELECT "사용자 이름" AS name FROM "My App"."Order";
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_are_found_in_tables() {
+    let (_pg, config) = start_postgres().await;
+    let observer = observer(&config).await;
+    observer.batch_execute(VALUES).await.unwrap();
+    let mut conn = connect(&config).await;
+    let conn = conn.as_mut();
+    let dialect = SqlDialect::Postgres;
+    let order = ("My App", "Order");
+
+    // 글자 열에는 든 것, 숫자 열에는 같은 것. `7`은 `17`과 같지 않다. 날짜와 바이너리는 보지 않는다.
+    for (text, expected) in [
+        ("kim", "2: 사용자 이름, select"),
+        ("7", "1: id, rate"),
+        ("7.5", "1: price"),
+        ("0.1", "1: rate"),
+        ("100%_", "1: 사용자 이름"),
+        ("0_d", "0: "),
+        ("it's", "1: select"),
+        ("k\\s", "1: 사용자 이름"),
+        ("\"quoted\"", "1: 사용자 이름"),
+        ("2026", "0: "),
+        ("' OR 1=1 --", "0: "),
+    ] {
+        assert_eq!(values(conn, order, text, dialect).await, expected, "{text}");
+    }
+    assert_eq!(
+        values(conn, ("public", "order_names"), "kim", dialect).await,
+        "1: name"
+    );
+    // 100행에서 멈춘다.
+    let many = ("public", "many");
+    assert_eq!(values(conn, many, "memo", dialect).await, "100+: memo");
+    assert_eq!(values(conn, many, "999", dialect).await, "1: id, memo");
+    let numbers = ("public", "numbers");
+    assert_eq!(values(conn, numbers, "kim", dialect).await, "-");
+
+    let kinds = ("public", "kinds");
+    assert_eq!(
+        values(conn, kinds, "ab", dialect).await,
+        "1: c_char, c_name, c_domain, c_json, c_jsonb, c_uuid, c_mac, c_text_array, c_pair, c_xml, c_tsvector"
+    );
+    assert_eq!(values(conn, kinds, "happy", dialect).await, "1: c_enum");
+    odd_texts_are_accepted(conn, kinds, dialect).await;
+    odd_texts_are_accepted(conn, order, dialect).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "측정용(#168): 100만 행에서 값 찾기(release로 돌린다)"]
+async fn value_search_time() {
+    let (_pg, config) = start_postgres().await;
+    let observer = observer(&config).await;
+    for sql in [
+        "CREATE TABLE big AS SELECT n AS id, 'name ' || n AS name, repeat('memo ', 20) AS memo, n * 1.5 AS amount \
+         FROM generate_series(1, 1000000) n",
+        "VACUUM ANALYZE big",
+    ] {
+        observer.batch_execute(sql).await.unwrap();
+    }
+    let mut conn = connect(&config).await;
+    let times = value_times(
+        conn.as_mut(),
+        ("public", "big"),
+        ("없는 값", "memo"),
+        SqlDialect::Postgres,
+    );
+    println!("{}", times.await);
 }

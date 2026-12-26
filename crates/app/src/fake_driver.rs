@@ -107,6 +107,8 @@ pub struct FakeCatalog {
     pub details: HashMap<(String, String), RelationDetails>,
     /// (스키마, 관계) → 그 관계를 참조하는 외래 키들(#158).
     pub referencing: HashMap<(String, String), Vec<ReferencingKey>>,
+    /// `스키마.관계` → 값 찾기(#168)가 세는 수: 맞는 행 수와 찾아본 열마다의 행 수. 넣지 않은 관계에는 맞는 행이 없다.
+    pub value_counts: HashMap<String, Vec<i64>>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -132,6 +134,7 @@ impl FakeCatalog {
             details: HashMap::new(),
             referencing: HashMap::new(),
             name_scopes: HashMap::new(),
+            value_counts: HashMap::new(),
         }
     }
 
@@ -435,6 +438,8 @@ pub struct FakeState {
     pub hold_catalog_calls: AtomicBool,
     /// 이 조회(`catalog_calls`와 같은 이름)는 서버 에러로 실패한다. 연결은 그대로다(그 자리만 실패).
     pub fail_catalog_calls: Mutex<Vec<String>>,
+    /// 이 조회는 취소할 때까지 끝나지 않는다.
+    pub stuck_catalog_calls: Mutex<Vec<String>>,
     catalog_release: Notify,
     /// 쓰기 문장마다 앞에서부터 꺼내 쓸 결과(#71). 비면 영향받은 행 1이다.
     pub write_results: Mutex<VecDeque<FakeWrite>>,
@@ -772,12 +777,18 @@ impl FakeConnection {
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .contains(&call);
+        let stuck = self
+            .state
+            .stuck_catalog_calls
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .contains(&call);
         let delay = *self
             .state
             .catalog_delay
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
-        if delay == Duration::MAX {
+        if stuck || delay == Duration::MAX {
             self.conn.wake.notified().await;
             return Err(QueryError::Cancelled);
         }
@@ -1378,8 +1389,8 @@ impl FakeConnection {
         self.conn.claim(ROLE_EDITOR);
         self.state.record_executed(sql);
         let sql = sql.trim();
-        if let Some(count) = self.count_rows(sql).await {
-            return count;
+        if let Some(answer) = self.catalog_query(sql).await {
+            return answer;
         }
         let (sql, wrapped) = self.wrapped_target(sql)?;
         let sql = sql
@@ -1604,6 +1615,64 @@ impl FakeConnection {
         } else {
             fake_columns()
         }
+    }
+
+    /// 트리 연결이 보내는 글이면 그 답이다: 값 찾기(#168)와 행 수 세기(#160).
+    async fn catalog_query(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        match self.find_value(sql).await {
+            Some(answer) => Some(answer),
+            None => self.count_rows(sql).await,
+        }
+    }
+
+    /// 값 찾기(#168)의 두 글에 답한다. 열을 묻는 글(`probe:스키마.관계`)에는 카탈로그의 열을, 세는 글(`value:스키마.관계`)에는
+    /// [`FakeCatalog::value_counts`]를 준다. 트리 조회처럼 붙잡고, 늦추고, 실패하게 할 수 있다.
+    async fn find_value(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        if let Some(table) = sql
+            .strip_prefix("SELECT * FROM ")
+            .and_then(|rest| rest.strip_suffix(" WHERE 1 = 0"))
+        {
+            if let Err(error) = self.catalog_call(format!("probe:{table}")).await {
+                return Some(Err(error));
+            }
+            let columns = table
+                .split_once('.')
+                .and_then(|(schema, relation)| {
+                    let key = (schema.to_owned(), relation.to_owned());
+                    self.catalog().columns.get(&key).cloned()
+                })
+                .unwrap_or_default();
+            let columns = columns
+                .iter()
+                .map(|column| {
+                    let kind = match &*column.type_name {
+                        "int8" => ColumnKind::Int,
+                        "text" => ColumnKind::Text,
+                        _ => ColumnKind::Bytes,
+                    };
+                    ColumnInfo::new(column.name.clone(), column.type_name.clone(), kind)
+                })
+                .collect();
+            return Some(Ok(Execution::Rows(Box::new(OneChunkStream {
+                columns,
+                chunk: None,
+            }))));
+        }
+        let (counts, inner) = sql
+            .strip_suffix(") AS dadb_found")?
+            .split_once(" FROM (SELECT ")?;
+        let (_, table) = inner.split_once(" FROM ")?;
+        let (table, _) = table.split_once(" WHERE ")?;
+        if let Err(error) = self.catalog_call(format!("value:{table}")).await {
+            return Some(Err(error));
+        }
+        let width = counts.matches("COUNT(").count();
+        let counts = self.catalog().value_counts.get(table).cloned();
+        let row = counts.unwrap_or_else(|| vec![0; width]);
+        let row = row.into_iter().map(Value::Int).collect();
+        Some(Ok(Execution::Rows(Box::new(OneChunkStream::returned(
+            vec![row],
+        )))))
     }
 
     /// `fake rows`를 감싸 행 수를 세는 글(#160)이면 센 결과다. 트리 조회처럼 붙잡고, 늦추고, 실패하게 할 수 있다
