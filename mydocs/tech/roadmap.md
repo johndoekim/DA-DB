@@ -136,7 +136,7 @@ last_verified: 2026-12-24
 | 17 | [#152](https://github.com/johndoekim/DA-DB/issues/152) | Phase 3-16: 영어 화면과 언어 설정 | #148 | 끝 |
 | 18 | [#154](https://github.com/johndoekim/DA-DB/issues/154) | Phase 4-1: 테이블 데이터 바로 열기 | - | 끝 |
 | 19 | [#155](https://github.com/johndoekim/DA-DB/issues/155) | Phase 4-2: 서버 메시지 보기(NOTICE, PRINT) | - | 끝 |
-| 20 | [#156](https://github.com/johndoekim/DA-DB/issues/156) | Phase 4-3: SQL 주석 토글(Ctrl+/) | - | - |
+| 20 | [#156](https://github.com/johndoekim/DA-DB/issues/156) | Phase 4-3: SQL 주석 토글(Ctrl+/) | - | 끝 |
 | 21 | [#157](https://github.com/johndoekim/DA-DB/issues/157) | Phase 4-4: 행 복제와 여러 셀 붙여넣기 | - | - |
 
 - **작업지시자의 답을 기다리는 것**: 소스를 공개할지, 코드 서명에 비용을 들일지, 베타 대상을 Windows와 한국어로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(비공개, 서명 없음, Windows 64비트와 한국어)으로 준비한다. 바깥에 올리는 일은 답을 받은 뒤에 한다.
