@@ -31,7 +31,7 @@ use crate::export::separator_label;
 use crate::inquiry::Answer;
 use crate::live::LiveKey;
 use crate::local_zone::pc_time_zone;
-use crate::transfer::{Asked, OnStart, RowUnit, Stage, TransferForm, open_transfer};
+use crate::transfer::{Asked, OnStart, RowUnit, Stage, TransferForm, open_transfer, percent};
 
 /// 짐작하고 미리 볼 줄 수.
 const SAMPLE_RECORDS: usize = 50;
@@ -471,7 +471,7 @@ impl TransferForm for CsvImportForm {
     }
 
     fn percent(&self, read: u64) -> Option<f32> {
-        Some(view::percent(read, self.head.size()))
+        Some(percent(read, self.head.size()))
     }
 
     fn can_start(&self, cx: &App) -> bool {

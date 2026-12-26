@@ -1,15 +1,16 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
-//! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이
-//! 생기기 전의 동작이다.
+//! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`, 형식 5의
+//! `[tool_folders]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
 //! 파일, 문법이 틀린 파일, 읽지 못한 파일은 기본값으로 쓰고 덮어쓰지 않는다([`LoadedSettings::problem`]). 옛 빌드가
 //! 모르는 칸을 지우며 다시 저장하는 일을 막으려는 것이다.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
 use serde::{Deserialize, Serialize};
@@ -19,10 +20,10 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 5;
 
 /// 앱 설정.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Settings {
     /// 자동완성
     pub completion: CompletionSettings,
@@ -32,6 +33,8 @@ pub struct Settings {
     pub update: UpdateSettings,
     /// 화면 글의 언어(형식 4)
     pub language: LanguageSetting,
+    /// 백업 도구가 있는 폴더 가운데 사용자가 고른 것(형식 5). 드라이버의 이름마다 하나다.
+    pub tool_folders: BTreeMap<String, PathBuf>,
 }
 
 /// 화면 글의 언어 설정(#152). 앱을 켤 때 읽어 켜져 있는 동안 쓴다.
@@ -119,7 +122,7 @@ pub enum SettingsProblem {
 }
 
 /// 읽은 설정.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoadedSettings {
     /// 쓸 설정. 문제가 있으면 기본값이다.
     pub settings: Settings,
@@ -147,6 +150,8 @@ struct SettingsFile {
     update: Option<UpdateFile>,
     /// 형식 3까지는 없다.
     ui: Option<UiFile>,
+    /// 형식 4까지는 없다.
+    tool_folders: Option<BTreeMap<String, PathBuf>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -376,6 +381,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
     if (version < 2 && file.export.is_some())
         || (version < 3 && file.update.is_some())
         || (version < 4 && file.ui.is_some())
+        || (version < 5 && file.tool_folders.is_some())
     {
         return Err(SettingsProblem::Invalid);
     }
@@ -384,6 +390,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         export: file.export.unwrap_or_default().into(),
         update: file.update.unwrap_or_default().into(),
         language: file.ui.unwrap_or_default().language.into(),
+        tool_folders: file.tool_folders.unwrap_or_default(),
     })
 }
 
@@ -427,6 +434,7 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
         ui: Some(UiFile {
             language: settings.language.into(),
         }),
+        tool_folders: Some(settings.tool_folders.clone()),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -435,6 +443,7 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
 
@@ -460,6 +469,11 @@ mod tests {
             },
             update: UpdateSettings { check: false },
             language: LanguageSetting::English,
+            tool_folders: [
+                ("mysql".to_owned(), PathBuf::from(r"D:\도구\MySQL 8.4\bin")),
+                ("postgres".to_owned(), PathBuf::from("/opt/pg/bin")),
+            ]
+            .into(),
         }
     }
 
@@ -483,7 +497,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 4\n"), "{text}");
+        assert!(text.starts_with("version = 5\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -571,6 +585,23 @@ mod tests {
         assert_eq!(loaded.settings.language, LanguageSetting::System);
     }
 
+    /// 형식 4는 앞의 값을 지키고 백업 도구의 폴더는 비어 있다.
+    #[test]
+    fn version_4_file_keeps_values() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "version = 4\n[ui]\nlanguage = \"en\"\n",
+        )
+        .unwrap();
+
+        let loaded = read_settings(dir.path());
+
+        assert!(loaded.writable());
+        assert_eq!(loaded.settings.language, LanguageSetting::English);
+        assert_eq!(loaded.settings.tool_folders.len(), 0);
+    }
+
     /// 형식 2는 앞의 값을 지키고 새 버전 확인은 처음 값(켬)이다.
     #[test]
     fn version_2_file_keeps_values() {
@@ -613,8 +644,8 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 5\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 5 },
+                "version = 6\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 6 },
             ),
             (
                 "version = 1\n[export]\nformat = \"csv\"\n",
@@ -638,6 +669,14 @@ mod tests {
             ),
             (
                 "version = 4\n[ui]\nlanguage = \"fr\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 4\n[tool_folders]\nmysql = \"/opt/mysql\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 5\n[tool_folders]\nmysql = 1\n",
                 SettingsProblem::Invalid,
             ),
             (

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
+mod backup_dialog;
 mod build_info;
 mod cancel_gate;
 mod cancel_probe;

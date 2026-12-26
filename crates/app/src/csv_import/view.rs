@@ -170,18 +170,6 @@ impl CsvImportForm {
     }
 }
 
-/// 읽은 만큼의 백분율.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "막대의 길이라 2^23을 넘는 바이트 수의 오차는 보이지 않는다"
-)]
-pub(super) fn percent(read: u64, size: u64) -> f32 {
-    if size == 0 {
-        return 100.;
-    }
-    (read as f32 / size as f32) * 100.
-}
-
 /// 왼쪽의 이름표 칸.
 fn form_label(label: &'static str) -> impl IntoElement {
     div().w(LABEL_WIDTH).flex_none().child(label)

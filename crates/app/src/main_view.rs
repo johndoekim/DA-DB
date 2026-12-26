@@ -112,6 +112,7 @@ use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
 use crate::window_place::saved_place;
 
+mod backup;
 mod copy;
 mod crash_note;
 mod csv_import;
@@ -361,6 +362,8 @@ enum CloseStep {
     UnsavedFile,
     /// 연결들을 버리면 잃는 작업(실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 있으면 받아들일지 묻는다.
     LosingWork,
+    /// 백업이나 복원이 도는 중이면 멈춰도 되는지 묻는다(#171).
+    RunningBackup,
 }
 
 /// 연결 한 번에 필요한 것. 처음 보는 SSH 서버를 믿은 뒤 같은 값으로 다시 연결할 때까지 든다.
@@ -416,6 +419,46 @@ impl ConnectRequest {
         }
     }
 }
+
+/// 저장된 연결의 비밀값을 얻는 까닭.
+#[derive(Debug, Clone, Copy)]
+enum Waiting {
+    /// 연결한다.
+    Connect(LiveKey),
+    /// 열린 연결에서 백업하거나 복원한다(#171). 도구가 따로 연결하고, 앱은 연결한 뒤 비밀번호를 들고 있지 않다.
+    Backup(LiveKey),
+}
+
+impl Waiting {
+    fn key(self) -> LiveKey {
+        match self {
+            Self::Connect(key) | Self::Backup(key) => key,
+        }
+    }
+
+    /// 묻는 창에 덧붙일 글.
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Connect(_) => None,
+            Self::Backup(_) => Some(tr!(
+                "백업 도구가 따로 연결하므로 비밀번호를 다시 입력해야 합니다",
+                "The backup tool makes its own connection, so enter the password again"
+            )),
+        }
+    }
+}
+
+/// 연결 설정과 비밀값을 모은 결과.
+enum Prepared {
+    Ready(ConnectRequest),
+    /// 설정의 파일 경로를 쓸 수 없다.
+    BadPath(ConnectRequest, String),
+    /// 다른 대화상자가 떠 있어 비밀값을 묻지 못했다.
+    DialogOpen(ConnectRequest),
+}
+
+/// 비밀값을 얻은 뒤 할 일.
+type OnPrepared = Rc<dyn Fn(&mut MainView, Prepared, &mut Window, &mut Context<MainView>)>;
 
 /// 측정·화면 확인용 설정(환경 변수에서 읽는다). 측정이 아니면 모두 `None`이다.
 #[derive(Default)]
@@ -507,6 +550,8 @@ pub struct MainView {
     server_search: Option<Entity<ServerSearch>>,
     /// SQL의 이름에서 정의를 여는 일(#167).
     definition: definition::Definitions,
+    /// 백업과 복원(#171).
+    backups: backup::Backups,
     /// 열을 묻는 중인 틀(#164).
     templates: Vec<make_sql::Template>,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
@@ -624,6 +669,7 @@ impl MainView {
             linked: linked::Linked::default(),
             server_search: None,
             definition: definition::Definitions::default(),
+            backups: backup::Backups::default(),
             templates: Vec::new(),
             object_panel: None,
             settings_store,
@@ -722,6 +768,7 @@ impl MainView {
             PanelEvent::InsertTemplate(request) => self.insert_template(request, window, cx),
             PanelEvent::ImportCsv(request) => Self::ask_csv(request, window, cx),
             PanelEvent::CopyTo(request) => self.copy_table(request, window, cx),
+            PanelEvent::Backup(request) => self.ask_backup(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
             PanelEvent::FindData { live, start } => {
@@ -843,7 +890,7 @@ impl MainView {
             .size_full()
             .when(collapsed, |row| row.child(Self::render_panel_rail(cx)))
             .child(div().flex_1().min_w_0().h_full().child(work));
-        h_resizable("main-split")
+        let split = h_resizable("main-split")
             .with_state(&self.panel_split)
             .child(
                 resizable_panel()
@@ -857,7 +904,8 @@ impl MainView {
                     .child(reuse_unchanged(self.panel.clone(), window)),
             )
             .child(resizable_panel().child(work))
-            .into_any_element()
+            .into_any_element();
+        self.with_backup_bar(split, cx)
     }
 
     /// 접은 연결 패널 자리의 띠. 펴기 단추가 있다.
@@ -1615,6 +1663,7 @@ impl MainView {
             };
             let flush = view.workspace.update(cx, SqlWorkspace::flush);
             let layout = view.layout_saving.take();
+            let stopping = view.stop_backup(cx);
             async move {
                 flush.await;
                 if let Some(layout) = layout {
@@ -1624,6 +1673,7 @@ impl MainView {
                 for wait in waits {
                     wait.await;
                 }
+                stopping.await;
             }
         })
     }
@@ -1646,6 +1696,7 @@ impl MainView {
             && !workspace.has_unsaved()
             && self.active_runs(cx).is_empty()
             && self.losing_works(cx).is_empty()
+            && self.running_backup(cx).is_none()
             && !self.history.has_open_statement();
         if quiet {
             // 서버 쪽 실행은 없어도 파일을 끝내는 중인 내보내기나 닫힌 결과를 쓰는 작업이 있을 수 있다. 그
@@ -1721,19 +1772,22 @@ impl MainView {
             CloseStep::LosingWork => {
                 let works = self.losing_works(cx);
                 if works.is_empty() {
-                    self.begin_close(&discards, window, cx);
+                    self.close_from(CloseStep::RunningBackup, discards, window, cx);
                     return;
                 }
                 let view = cx.entity().downgrade();
                 let close: OnConfirm = Rc::new(move |window, cx| {
                     let discards = discards.clone();
-                    view.update(cx, |view, cx| view.begin_close(&discards, window, cx))
-                        .ok();
+                    view.update(cx, |view, cx| {
+                        view.close_from(CloseStep::RunningBackup, discards, window, cx);
+                    })
+                    .ok();
                 });
                 // 연결이 여럿이면 하나만 잃는 작업이 있어도 어느 연결인지 이름을 보인다.
                 let named = self.lives.len() > 1;
                 open_losing_works_confirm(window, cx, &works, named, RunningAction::Close, close);
             }
+            CloseStep::RunningBackup => self.close_past_backup(discards, window, cx),
         }
     }
 
@@ -1761,7 +1815,9 @@ impl MainView {
         // 저장을 기다리되 한도를 둔다. 설정 폴더나 파일이 응답하지 않아도 창은 닫힌다.
         let flush = self.workspace.update(cx, SqlWorkspace::flush);
         let limit = cx.background_executor().timer(FLUSH_WAIT);
+        let stopping = self.stop_backup(cx);
         cx.spawn_in(window, async move |_, cx| {
+            stopping.await;
             for wait in waits {
                 wait.await;
             }
@@ -2575,21 +2631,52 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let connect: OnPrepared = Rc::new(move |view, prepared, window, cx| {
+            let (request, blocked) = match prepared {
+                Prepared::Ready(request) => (request, None),
+                Prepared::BadPath(request, reason) => (request, Some(reason)),
+                Prepared::DialogOpen(request) => {
+                    (request, Some(PROMPT_BLOCKED_TEXT.get().to_owned()))
+                }
+            };
+            let request = request.for_tab(Some(tab));
+            match blocked {
+                None => view.start_connect(request, window, cx),
+                Some(reason) => view.request_blocked(&request, &reason, window, cx),
+            }
+        });
+        self.prepare_request(Waiting::Connect(key), connect, window, cx);
+    }
+
+    /// 저장된 연결의 설정과 비밀값을 모아 `then`에 넘긴다. 비밀값은 키체인에서 읽고, 없는 것은 묻는다. 묻는 창에서 취소하면
+    /// `then`을 부르지 않는다. 저장된 연결이나 드라이버가 없으면 아무것도 하지 않는다.
+    fn prepare_request(
+        &mut self,
+        waiting: Waiting,
+        then: OnPrepared,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = waiting.key();
         let Some(profile) = self.profile_of(key, cx) else {
             return;
         };
         let Some(driver) = self.driver_of(&profile).cloned() else {
             return;
         };
-        // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
-        self.pending.remove(&key);
+        // 앞서 기다리던 같은 요청이 있으면 버린다. 나중에 누른 요청만 한다.
+        self.set_waiting(waiting, None);
         // 경로의 `~`를 풀고, 손으로 고친 상대 CA·키 경로는 비밀값을 읽거나 SSH에 로그인하기 전에 거절한다(#72).
         let profile = match profile.with_home(self.home.as_deref()) {
             Ok(resolved) => resolved,
             Err(err) => {
-                let request =
-                    ConnectRequest::saved(key, &profile, driver, Vec::new()).for_tab(Some(tab));
-                self.request_blocked(&request, &err.to_string(), window, cx);
+                let request = ConnectRequest::saved(key, &profile, driver, Vec::new());
+                then(
+                    self,
+                    Prepared::BadPath(request, err.to_string()),
+                    window,
+                    cx,
+                );
                 return;
             }
         };
@@ -2605,14 +2692,15 @@ impl MainView {
             .collect();
         let kept = stored_in(PasswordStorage::Keychain);
         if kept.is_empty() {
-            self.connect_or_ask((key, profile), driver, (Vec::new(), asked), tab, window, cx);
+            let secrets = (Vec::new(), asked);
+            self.request_or_ask(waiting, (profile, driver), secrets, then, window, cx);
             return;
         }
         let read = self.store.read(cx).read_secrets(profile.id, kept);
         let job = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |view, window, cx| {
-                view.pending.remove(&key);
+                view.set_waiting(waiting, None);
                 let mut found = Vec::new();
                 let mut missing: Vec<MissingSecret> = asked;
                 for (kind, result) in read {
@@ -2629,40 +2717,55 @@ impl MainView {
                         }),
                     }
                 }
-                view.connect_or_ask((key, profile), driver, (found, missing), tab, window, cx);
+                let secrets = (found, missing);
+                view.request_or_ask(waiting, (profile, driver), secrets, then, window, cx);
             })
             .ok();
         });
-        self.pending.insert(key, job);
+        self.set_waiting(waiting, Some(job));
     }
 
-    /// 비밀값이 모두 있으면 연결하고, 없는 것이 있으면 한 대화상자에서 묻는다. 연결을 누르면 그 값으로
-    /// 연결하고, 취소하면 지금 연결을 그대로 둔다. 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지
-    /// 않았다). `secrets`는 얻은 비밀값과 없는 비밀값이다.
-    fn connect_or_ask(
+    /// `waiting`의 비밀값을 얻는 작업을 바꾼다. 앞의 것은 버려서 멈춘다.
+    fn set_waiting(&mut self, waiting: Waiting, job: Option<Task<()>>) {
+        match (waiting, job) {
+            (Waiting::Connect(key), Some(job)) => {
+                self.pending.insert(key, job);
+            }
+            (Waiting::Connect(key), None) => {
+                self.pending.remove(&key);
+            }
+            (Waiting::Backup(_), job) => self.backups.preparing = job,
+        }
+    }
+
+    /// 비밀값이 모두 있으면 바로 `then`에 넘기고, 없는 것이 있으면 한 대화상자에서 묻는다. 연결을 누르면 그 값으로
+    /// 넘기고, 취소하면 지금 연결을 그대로 둔다. 묻는 동안 연결 상태는 바꾸지 않는다(아직 연결을 시도하지
+    /// 않았다). `found`는 얻은 비밀값, `missing`은 없는 비밀값이다.
+    fn request_or_ask(
         &mut self,
-        (key, profile): (LiveKey, ConnectionProfile),
-        driver: Arc<dyn Driver>,
+        waiting: Waiting,
+        (profile, driver): (ConnectionProfile, Arc<dyn Driver>),
         (found, mut missing): (Secrets, Vec<MissingSecret>),
-        tab: TabKey,
+        then: OnPrepared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = waiting.key();
         if missing.is_empty() {
-            let request = ConnectRequest::saved(key, &profile, driver, found).for_tab(Some(tab));
-            self.start_connect(request, window, cx);
+            let request = ConnectRequest::saved(key, &profile, driver, found);
+            then(self, Prepared::Ready(request), window, cx);
             return;
         }
         // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
         if window.has_active_dialog(cx) {
-            let request = ConnectRequest::saved(key, &profile, driver, found).for_tab(Some(tab));
-            self.request_blocked(&request, PROMPT_BLOCKED_TEXT.get(), window, cx);
+            let request = ConnectRequest::saved(key, &profile, driver, found);
+            then(self, Prepared::DialogOpen(request), window, cx);
             return;
         }
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
         missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
         let name = ConnectLabel::of(key, &profile).shown(None);
-        let prompt = cx.new(|cx| SecretPrompt::new(name, missing, window, cx));
+        let prompt = cx.new(|cx| SecretPrompt::new((name, waiting.note()), missing, window, cx));
         self.prompt = Some(prompt.downgrade());
         let view = cx.entity().downgrade();
         open_secret_prompt(
@@ -2671,10 +2774,11 @@ impl MainView {
             &prompt,
             Rc::new(move |typed, window, cx| {
                 let secrets = found.iter().cloned().chain(typed).collect();
-                let request = ConnectRequest::saved(key, &profile, Arc::clone(&driver), secrets)
-                    .for_tab(Some(tab));
-                view.update(cx, |view, cx| view.start_connect(request, window, cx))
-                    .ok();
+                let request = ConnectRequest::saved(key, &profile, Arc::clone(&driver), secrets);
+                view.update(cx, |view, cx| {
+                    then(view, Prepared::Ready(request), window, cx);
+                })
+                .ok();
             }),
         );
     }
@@ -3152,12 +3256,16 @@ impl MainView {
     /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
     /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
     /// 안내를 보이고 열어 둔다.
-    fn save_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_settings(
+        &mut self,
+        mut settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 창에 없는 설정은 지금 값을 지킨다.
-        let settings = Settings {
-            export: AppSettings::export(cx),
-            ..settings
-        };
+        let current = AppSettings::get(cx).settings;
+        settings.export = current.export;
+        settings.tool_folders = current.tool_folders;
         let saving = save_settings(self.settings_store.as_ref(), settings, cx);
         let form = self.settings_form.clone();
         cx.spawn_in(window, async move |_, cx| {
@@ -5032,6 +5140,7 @@ mod tests {
 
     mod add_row;
     mod add_row_save;
+    mod backup;
     mod commit;
     mod confirm_keys;
     mod connection_test;
@@ -5204,6 +5313,20 @@ mod tests {
         probes: Probes,
         drivers: Vec<FakeDriver>,
     ) -> (AnyWindowHandle, Entity<MainView>) {
+        let drivers = drivers
+            .into_iter()
+            .map(|driver| Arc::new(driver) as Arc<dyn Driver>)
+            .collect();
+        open_with_engines(cx, fixture, probes, drivers)
+    }
+
+    /// 어떤 드라이버로든 창을 연다.
+    fn open_with_engines(
+        cx: &mut TestAppContext,
+        fixture: &Fixture,
+        probes: Probes,
+        drivers: Vec<Arc<dyn Driver>>,
+    ) -> (AnyWindowHandle, Entity<MainView>) {
         let storage = Storage {
             config_dir: Some(fixture.dir.path().to_owned()),
             keychain: Arc::clone(&fixture.keychain),
@@ -5212,10 +5335,6 @@ mod tests {
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
             layout: dadb_config::read_layout(fixture.dir.path()),
         };
-        let drivers: Vec<Arc<dyn Driver>> = drivers
-            .into_iter()
-            .map(|driver| Arc::new(driver) as Arc<dyn Driver>)
-            .collect();
         let opened = open_window(cx, |window, cx| {
             cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
         });

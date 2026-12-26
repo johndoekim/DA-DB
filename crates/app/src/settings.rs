@@ -37,7 +37,7 @@ pub enum SettingsFile {
 }
 
 /// 지금 쓰는 설정과 파일 상태. 창 전체에 하나다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppSettings {
     pub settings: Settings,
     pub file: SettingsFile,
@@ -50,12 +50,13 @@ impl Global for AppSettings {}
 impl AppSettings {
     /// 지금 값. 아직 넣지 않았으면 기본값이다.
     pub fn get(cx: &App) -> Self {
-        cx.try_global::<Self>().copied().unwrap_or_default()
+        cx.try_global::<Self>().cloned().unwrap_or_default()
     }
 
     /// 자동완성 설정.
     pub fn completion(cx: &App) -> CompletionSettings {
-        Self::get(cx).settings.completion
+        cx.try_global::<Self>()
+            .map_or_else(Default::default, |current| current.settings.completion)
     }
 
     /// 내보내기 창의 처음 값.
@@ -150,7 +151,7 @@ pub fn save_settings(
     settings: Settings,
     cx: &mut App,
 ) -> Task<Saved> {
-    AppSettings::set(settings, cx);
+    AppSettings::set(settings.clone(), cx);
     if let SettingsFile::Kept(problem) = AppSettings::get(cx).file {
         return Task::ready(Saved::Kept(problem));
     }

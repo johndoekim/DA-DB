@@ -391,6 +391,18 @@ pub fn open_transfer<F: TransferForm>(
     });
 }
 
+/// 읽은 만큼의 백분율.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "막대의 길이라 2^23을 넘는 바이트 수의 오차는 보이지 않는다"
+)]
+pub fn percent(read: u64, size: u64) -> f32 {
+    if size == 0 {
+        return 100.;
+    }
+    (read as f32 / size as f32) * 100.
+}
+
 /// 단계에 맞는 단추 줄.
 fn footer<F: TransferForm>(form: &Entity<F>, on_start: &OnStart<F>, cx: &App) -> DialogFooter {
     let state = form.read(cx);
