@@ -112,6 +112,7 @@ use crate::view_reuse::reuse_unchanged;
 use crate::window_place::saved_place;
 
 mod crash_note;
+mod definition;
 mod header;
 mod linked;
 mod make_sql;
@@ -210,7 +211,7 @@ const EXPAND_LABEL: Text = Text::new("연결 패널 펴기", "Expand connection 
 /// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
 pub fn bind_keys(cx: &mut App) {
     crate::confirm_dialog::bind_keys(cx);
-    crate::linked_rows::bind_keys(cx);
+    crate::pick_list::bind_keys(cx);
     let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
     let [commit, rollback] = TRANSACTION_KEYS;
     cx.bind_keys([
@@ -488,6 +489,8 @@ pub struct MainView {
     history_view: Option<(gpui_kit::WeakEntity<HistoryView>, Subscription)>,
     /// 연결된 행 열기(#158).
     linked: linked::Linked,
+    /// SQL의 이름에서 정의를 여는 일(#167).
+    definition: definition::Definitions,
     /// 열을 묻는 중인 틀(#164).
     templates: Vec<make_sql::Template>,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
@@ -603,6 +606,7 @@ impl MainView {
             history_writer,
             history_view: None,
             linked: linked::Linked::default(),
+            definition: definition::Definitions::default(),
             templates: Vec::new(),
             object_panel: None,
             settings_store,
@@ -670,6 +674,9 @@ impl MainView {
                 self.find_linked(*tab, request.clone(), window, cx);
             }
             WorkspaceEvent::CopyKey(tab) => self.copy_key(*tab, window, cx),
+            WorkspaceEvent::Definition(tab, offset) => {
+                self.open_definition(*tab, *offset, window, cx);
+            }
             WorkspaceEvent::Total(tab) => self.count_total(*tab, cx),
             WorkspaceEvent::SaveEdits(tab) => self.save_edits(*tab, window, cx),
             WorkspaceEvent::ExportChosen(export) => self.keep_export(*export, cx),
@@ -2801,6 +2808,7 @@ impl MainView {
                 };
                 let model = cx.new(|cx| CatalogModel::new(catalog, dialect, folder, cx));
                 live.settings = SessionSettings::AsConnected;
+                live.catalog_database = session.database();
                 live.session = Some(session);
                 live.catalog = Some(model.clone());
                 live.events = Some(cx.spawn_in(window, async move |this, cx| {
@@ -4982,6 +4990,7 @@ mod tests {
     mod connection_test;
     mod crash_note;
     mod databases;
+    mod definition;
     mod dialogs;
     mod duplicate;
     mod edit;

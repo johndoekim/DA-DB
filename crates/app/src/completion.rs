@@ -9,14 +9,14 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use dadb_core::{SqlDialect, StatementIndex};
+use dadb_core::{NameSite, SqlDialect, StatementIndex, name_at};
 use gpui_kit::component::input::{CompletionProvider, EditorState, Rope};
 use gpui_kit::{App, Entity, EntityInputHandler as _, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_tree::{LoadState, Parent};
-use crate::completion_items::{Suggestions, Trigger, suggest_in};
+use crate::completion_items::{Suggestions, Trigger, rope_text, suggest_in};
 use crate::settings::AppSettings;
 
 /// 닫혀 있던 메뉴를 늦게 온 이름으로 여는 한도. 그보다 늦으면 열지 않는다. 사용자가 그사이 줄을 바꾸려고 친
@@ -264,6 +264,19 @@ impl SqlCompletion {
                 (names, model.dialect())
             }
         };
+        let settings = AppSettings::completion(cx);
+        self.with_index(text, dialect, |index| {
+            suggest_in(text, cursor, trigger, names, index, settings)
+        })
+    }
+
+    /// 글에 맞춘 문장 검사점을 `read`에 빌려준다. 지난 글과 같은 앞부분은 다시 나누지 않는다.
+    fn with_index<R>(
+        &self,
+        text: &Rope,
+        dialect: SqlDialect,
+        read: impl FnOnce(&mut StatementIndex) -> R,
+    ) -> R {
         let previous = self.state.borrow_mut().index.take();
         let mut index = match previous {
             Some((old, mut index)) if index.dialect() == dialect => {
@@ -272,10 +285,26 @@ impl SqlCompletion {
             }
             _ => StatementIndex::new(dialect),
         };
-        let settings = AppSettings::completion(cx);
-        let found = suggest_in(text, cursor, trigger, names, &mut index, settings);
+        let found = read(&mut index);
         self.state.borrow_mut().index = Some((text.clone(), index));
         found
+    }
+
+    /// 지금 연결의 스키마 트리.
+    pub fn catalog(&self) -> Option<Entity<CatalogModel>> {
+        self.state.borrow().catalog.clone()
+    }
+
+    /// `offset`(바이트)에 있는 이름(#167). 범위는 글 전체의 자리다. 연결이 없으면 방언을 몰라 찾지 않는다.
+    pub fn name_at(&self, text: &Rope, offset: usize, cx: &App) -> Option<NameSite> {
+        let dialect = self.dialect(cx)?;
+        self.with_index(text, dialect, |index| {
+            let statement = index.statement_at(text.len(), offset, |range| rope_text(text, range));
+            let base = statement.range.start;
+            let mut site = name_at(&statement.text, offset.checked_sub(base)?, dialect)?;
+            site.span = site.span.start + base..site.span.end + base;
+            Some(site)
+        })
     }
 }
 
@@ -354,7 +383,7 @@ fn is_loading(state: &LoadState) -> bool {
     matches!(state, LoadState::Loading(_) | LoadState::Refreshing(_))
 }
 
-fn request(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
+pub fn request(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
     if parents.is_empty() {
         return;
     }
@@ -365,7 +394,7 @@ fn request(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
     });
 }
 
-fn withdraw(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
+pub fn withdraw(catalog: &Entity<CatalogModel>, parents: &[Parent], cx: &mut App) {
     if parents.is_empty() {
         return;
     }

@@ -296,7 +296,7 @@ fn candidates_at<'a>(
 }
 
 /// 글의 `range` 바이트. 끝이 글자 중간이면 글자 경계로 줄인다.
-fn rope_text(text: &Rope, range: Range<usize>) -> String {
+pub fn rope_text(text: &Rope, range: Range<usize>) -> String {
     let end = text.floor_char_boundary(range.end.min(text.len()));
     text.slice(range.start.min(end)..end).to_string()
 }

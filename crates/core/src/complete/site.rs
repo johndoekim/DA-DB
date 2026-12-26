@@ -178,14 +178,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         return nothing;
     }
 
-    // 커서 앞의 마지막 경계(`;`, 구분 줄) 뒤부터 커서 뒤의 첫 경계 앞까지가 커서의 문장이다.
-    let boundaries = boundaries(sql, &tokens, dialect, cursor);
-    let after = boundaries.partition_point(|boundary| boundary.at <= cursor);
-    let start = boundaries[..after].last().map_or(0, |last| last.next);
-    let end = boundaries
-        .get(after)
-        .map_or(tokens.len(), |boundary| boundary.end);
-    let statement = &tokens[start..end];
+    let statement = cursor_statement(sql, &tokens, dialect, cursor);
 
     let slots = relation_slots(sql, statement, dialect);
     let before = statement
@@ -350,6 +343,22 @@ fn before_top(sql: &str, tokens: &[Token], last: usize) -> Option<usize> {
     is(top, "top").then(|| top.checked_sub(1))?
 }
 
+/// 커서의 문장. 커서 앞의 마지막 경계(`;`, 구분 줄) 뒤부터 커서 뒤의 첫 경계 앞까지다.
+pub(super) fn cursor_statement<'t>(
+    sql: &str,
+    tokens: &'t [Token],
+    dialect: SqlDialect,
+    cursor: usize,
+) -> &'t [Token] {
+    let boundaries = boundaries(sql, tokens, dialect, cursor);
+    let after = boundaries.partition_point(|boundary| boundary.at <= cursor);
+    let start = boundaries[..after].last().map_or(0, |last| last.next);
+    let end = boundaries
+        .get(after)
+        .map_or(tokens.len(), |boundary| boundary.end);
+    &tokens[start..end]
+}
+
 /// 커서가 주석 안인지. 줄 주석은 줄 끝(주석 끝)도 안이고, 블록 주석은 닫혔으면 끝이 밖이다. 닫히지 않은 블록
 /// 주석은 늘 마지막 주석이다(`open_comment`).
 fn inside_comment(sql: &str, comments: &[Range<usize>], open_comment: bool, cursor: usize) -> bool {
@@ -401,9 +410,9 @@ fn typed_word(sql: &str, cursor: usize, dialect: SqlDialect) -> Range<usize> {
 }
 
 /// 토큰마다의 자리. [`relation_slots`]가 만든다.
-struct Slots {
+pub(super) struct Slots {
     /// 토큰 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류.
-    relation: Vec<Option<RelationPlace>>,
+    pub relation: Vec<Option<RelationPlace>>,
     /// 토큰(`AS`) 바로 뒤가 열 별칭 자리다.
     column_alias: Vec<bool>,
 }
@@ -426,7 +435,7 @@ struct Frame {
 /// - MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
 ///   자리다. 문장 중간의 `DESC`는 정렬 방향이다.
 /// - T-SQL은 [`tsql_slot`]도 본다.
-fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
+pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     let mysql = dialect == SqlDialect::MySql;
     let mut frames = vec![Frame {
         clause: None,

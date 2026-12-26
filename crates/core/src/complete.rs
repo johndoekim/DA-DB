@@ -5,10 +5,12 @@
 
 mod builtins;
 mod keywords;
+mod name;
 mod scope;
 mod site;
 mod statement_index;
 
+pub use name::{ExpectedObject, NameSite, NameTarget, ObjectName, name_at};
 pub use statement_index::{CursorStatement, StatementIndex};
 
 use std::cmp::Ordering;
@@ -156,6 +158,8 @@ pub enum RelationPlace {
 /// 방언은 그대로 둔다). 트리 이름과는 [`same_name`]으로 비교한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationRef {
+    /// 쓴 데이터베이스(T-SQL `DB.스키마.이름`). 자동완성은 보지 않고 지금 데이터베이스에서 찾는다.
+    pub database: Option<Box<str>>,
     /// 쓴 스키마. 없으면 서버가 `search_path`로 찾는다.
     pub schema: Option<Box<str>>,
     /// 관계 이름. 파생 테이블은 그 별칭이다.

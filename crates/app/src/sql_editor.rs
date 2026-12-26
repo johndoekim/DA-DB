@@ -2,12 +2,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use dadb_core::{
-    FormatGap, FormatOutcome, SqlDialect, Text, format_sql, insert_after_statement,
+    FormatGap, FormatOutcome, NameSite, SqlDialect, Text, format_sql, insert_after_statement,
     toggle_line_comments, tr,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape, InputEvent, default_context_menu,
+    Editor, EditorState, Enter, Escape, GoToDefinition, InputEvent, RopeExt as _,
+    default_context_menu,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::notification::NotificationType;
@@ -20,6 +21,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::completion::SqlCompletion;
 use crate::completion_items::{Trigger, highlight_typed};
+use crate::definition::DefinitionLinks;
 use crate::note::note;
 use crate::settings::AppSettings;
 
@@ -60,6 +62,9 @@ const COMMENT_KEY: &str = "ctrl-/";
 // DBeaver와 같은 키다. macOS의 Cmd+Shift+F는 GPUI Kit의 바꾸기라 모든 OS에서 Ctrl이다.
 pub const FORMAT_KEY: &str = "ctrl-shift-f";
 
+// DBeaver와 같은 키다.
+pub const DEFINITION_KEY: &str = "f4";
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
@@ -67,6 +72,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMENT_KEY, ToggleLineComment, Some(KEY_CONTEXT)),
         KeyBinding::new(FORMAT_KEY, FormatSql, Some(KEY_CONTEXT)),
+        KeyBinding::new(DEFINITION_KEY, GoToDefinition, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -128,6 +134,11 @@ pub struct RunRequested;
 /// 사용자가 글을 바꿨다. 코드로 넣은 글(`restore`, `set_value`)에는 오지 않는다.
 pub struct Edited;
 
+/// 사용자가 이 자리(바이트)에 있는 이름의 정의를 열어 달라고 했다(F4, Ctrl+클릭, 메뉴, #167).
+pub struct DefinitionRequested {
+    pub offset: usize,
+}
+
 /// 에디터가 입력을 받는지. 시작할 때 이전 SQL을 되살리는 동안 잠근다(#50).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lock {
@@ -150,11 +161,13 @@ pub struct SqlEditor {
 
 impl EventEmitter<RunRequested> for SqlEditor {}
 impl EventEmitter<Edited> for SqlEditor {}
+impl EventEmitter<DefinitionRequested> for SqlEditor {}
 
 impl SqlEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         let completion = Rc::new(SqlCompletion::new());
+        let editor = cx.entity().downgrade();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
@@ -164,6 +177,20 @@ impl SqlEditor {
             lsp.completion_provider = Some(completion.clone());
             lsp.set_completion_highlighter(Rc::new(highlight_typed));
             lsp.completion_menu.max_width = MENU_MAX_WIDTH;
+            lsp.definition_provider = Some(Rc::new(DefinitionLinks::new(completion.clone())));
+            // 정의는 에디터 밖(객체 패널)에 있다. Ctrl을 누르고 밑줄 친 이름을 클릭하면 그 자리만 받는다. 에디터를 고치는
+            // 중에 불리므로 글은 이 일이 끝난 뒤에 읽는다.
+            lsp.show_document = Some(Rc::new(move |link, window, cx| {
+                if let Some(range) = link.selection {
+                    let editor = editor.clone();
+                    window.defer(cx, move |_, cx| {
+                        editor
+                            .update(cx, |editor, cx| editor.clicked_name(range.start, cx))
+                            .ok();
+                    });
+                }
+                true
+            }));
             state
         });
         // 에디터는 Ctrl+Enter를 줄바꿈 없이 "제출"(PressEnter { secondary: true })로 보낸다. 자동완성 메뉴는
@@ -218,6 +245,27 @@ impl SqlEditor {
     pub fn clear_catalog(&mut self, cx: &mut Context<Self>) {
         self.completion.set_catalog(None, cx);
         self.catalog_watch = None;
+    }
+
+    /// `offset`(바이트)에 있는 이름(#167).
+    pub fn name_at(&self, offset: usize, cx: &App) -> Option<NameSite> {
+        self.completion
+            .name_at(self.state.read(cx).text(), offset, cx)
+    }
+
+    /// Ctrl을 누르고 밑줄 친 이름을 클릭했다. `start`는 그 이름의 처음이다.
+    fn clicked_name(&mut self, start: lsp_types::Position, cx: &mut Context<Self>) {
+        let offset = self.state.read(cx).text().position_to_offset(&start);
+        cx.emit(DefinitionRequested { offset });
+    }
+
+    /// F4와 오른쪽 단추 메뉴. GPUI Kit은 찾지 못하면 아무 일도 하지 않으므로 여기서 받아 이유를 알리게 한다.
+    fn go_to_definition(&mut self, _: &GoToDefinition, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if !self.is_locked() {
+            let offset = self.state.read(cx).cursor();
+            cx.emit(DefinitionRequested { offset });
+        }
     }
 
     /// Tab. 메뉴가 열려 있으면 Enter처럼 후보를 넣고 키를 여기서 멈춘다(메뉴가 키를 넘기도록 표시해 두어
@@ -485,6 +533,12 @@ impl SqlEditor {
             .update(cx, |state, cx| state.set_selected_range(cursor..cursor, cx));
     }
 
+    /// `range`(바이트)의 글이 그려진 자리. 화면에 없으면 `None`이다.
+    #[cfg(test)]
+    pub fn text_bounds(&self, range: &Range<usize>, cx: &App) -> Option<gpui_kit::Bounds<Pixels>> {
+        self.state.read(cx).range_to_bounds(range)
+    }
+
     /// 자동완성 메뉴의 판. 메뉴를 다시 채울 때마다 는다.
     #[cfg(test)]
     pub fn menu_revision(&self, cx: &App) -> u64 {
@@ -534,6 +588,7 @@ impl Render for SqlEditor {
             .on_action(cx.listener(Self::trigger_completion))
             .on_action(cx.listener(Self::toggle_line_comment))
             .on_action(cx.listener(Self::format_statements))
+            .capture_action(cx.listener(Self::go_to_definition))
             // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
             .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
                 editor.completion.abandon(cx);
