@@ -665,7 +665,9 @@ fn menu_filters_by_cell_value(cx: &mut TestAppContext) {
             "다른 형식으로 복사",
             "내보내기…",
             "이 값으로 필터",
-            "이 값 빼고"
+            "이 값 빼고",
+            "열 숨기기",
+            "모두 NULL인 열 숨기기"
         ]
     );
 
@@ -693,7 +695,9 @@ fn menu_on_null_cell_filters_null(cx: &mut TestAppContext) {
     // amount(2열)는 둘째 행이 NULL이다.
     let labels = menu_labels(cx, handle, cell_id(1, 2));
     assert!(
-        labels.ends_with(&["NULL만".to_owned(), "NULL 빼고".to_owned()]),
+        labels
+            .windows(2)
+            .any(|pair| pair == ["NULL만", "NULL 빼고"]),
         "{labels:?}"
     );
 

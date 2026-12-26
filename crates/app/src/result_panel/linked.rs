@@ -79,9 +79,8 @@ impl ResultPanel {
             let delegate = table.delegate();
             match table.selection() {
                 TableSelection::Cell(row, col) => delegate
-                    .col_order
-                    .get(col)
-                    .copied()
+                    .layout
+                    .at(col)
                     .zip(delegate.row_values(row))
                     .map(|(col, values)| LinkedRowsRequested {
                         columns: Arc::clone(delegate.rows.shared_columns()),

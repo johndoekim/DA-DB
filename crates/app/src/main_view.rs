@@ -4996,6 +4996,7 @@ mod tests {
     mod focus_return;
     mod folders;
     mod format;
+    mod hide_columns;
     mod history;
     mod import;
     mod jump;

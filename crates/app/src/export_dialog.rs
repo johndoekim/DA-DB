@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use dadb_config::ExportSettings;
-use dadb_core::{CsvSeparator, SqlDialect, tr, tr_format};
+use dadb_core::{CsvSeparator, SqlDialect, plural, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -154,6 +154,8 @@ pub struct ExportForm {
     chosen: ExportChoice,
     /// 결과를 낸 연결의 방언. 모르면(결과를 낸 실행이 없다) SQL `INSERT`로 쓸 수 없다.
     dialect: Option<SqlDialect>,
+    /// 표에서 숨긴 열 수(#166). 파일에 쓰지 않으므로 알린다.
+    hidden_columns: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,8 +233,26 @@ impl ExportForm {
                 ..remembered.clone()
             },
             dialect,
+            hidden_columns: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// 표에서 숨긴 열 수(#166). 있으면 파일에서 빠진다고 알린다.
+    pub fn hidden_columns(mut self, count: usize) -> Self {
+        self.hidden_columns = count;
+        self
+    }
+
+    fn hidden_text(&self) -> Option<String> {
+        let count = self.hidden_columns;
+        let columns_en = plural(count, "column is", "columns are");
+        (count > 0).then(|| {
+            tr_format!(
+                "숨긴 열 {count}개는 내보내지 않습니다",
+                "{count} hidden {columns_en} not exported"
+            )
+        })
     }
 
     /// 고른 것. 테이블 이름은 칸의 글자에서 앞뒤 공백을 뗀 것이다.
@@ -463,12 +483,19 @@ impl Render for ExportForm {
             ),
             ExportFormat::Json | ExportFormat::Xlsx => form,
         };
-        let form = form.child(
-            Label::new(self.help())
-                .id("export-help")
-                .text_xs()
-                .text_color(muted),
-        );
+        let form = form
+            .child(
+                Label::new(self.help())
+                    .id("export-help")
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .children(self.hidden_text().map(|text| {
+                Label::new(text)
+                    .id("export-hidden-columns")
+                    .text_xs()
+                    .text_color(muted)
+            }));
         match &self.scope {
             Some(scope) => form
                 .child(select_row(tr!("범위", "Rows"), "export-scope", scope))

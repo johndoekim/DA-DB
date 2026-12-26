@@ -8,6 +8,7 @@ mod catalog_session;
 mod catalog_tree;
 mod cell_edit;
 mod cell_range;
+mod column_layout;
 mod completion;
 mod completion_items;
 mod confirm_dialog;

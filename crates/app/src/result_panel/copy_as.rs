@@ -353,7 +353,7 @@ impl ResultTableDelegate {
                 (range.rows(), range.cols())
             }
             TableSelection::Cell(row, col) => (row..row + 1, col..col + 1),
-            TableSelection::Row(row) => (row..row + 1, 0..self.col_order.len()),
+            TableSelection::Row(row) => (row..row + 1, 0..self.layout.shown().len()),
             TableSelection::Column(col) => (0..self.visible_rows(), col..col + 1),
             TableSelection::None => return None,
         })
@@ -411,7 +411,7 @@ impl ResultPanel {
         let delegate = table.delegate();
         let (rows, cols) = delegate.chosen(table.selection())?;
         let cols = if form == CopyForm::Insert {
-            0..delegate.col_order.len()
+            0..delegate.layout.shown().len()
         } else {
             cols
         };
@@ -436,7 +436,7 @@ impl ResultPanel {
             form,
             cells: delegate.cell_block(rows, cols)?,
             columns: Arc::clone(delegate.rows.shared_columns()),
-            all: delegate.col_order.clone(),
+            all: delegate.layout.shown().to_vec(),
             dialect: source.as_ref().map(|source| source.dialect),
             table: relation.unwrap_or(TABLE_PLACEHOLDER).to_owned(),
             statement: statement.map(Into::into),
