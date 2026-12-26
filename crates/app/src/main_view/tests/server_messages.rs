@@ -27,8 +27,7 @@ fn messages(
         let results = view.read(cx).results(cx).read(cx);
         results
             .messages_text(cx)
-            .map(|text| text.lines().map(str::to_owned).collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |text| text.lines().map(str::to_owned).collect())
     })
     .unwrap()
 }
@@ -72,7 +71,7 @@ fn statement_without_rows_shows_its_messages(cx: &mut TestAppContext) {
 
     // 새로 실행하면 앞 실행의 메시지는 없다.
     run_sql(cx, handle, &view, "delete from t where id = 1");
-    assert!(tab_labels(cx, &view).is_empty());
+    assert_eq!(tab_labels(cx, &view), Vec::<String>::new());
 }
 
 /// 결과 표가 있으면 표를 보이고 메시지는 옆 탭에 둔다. 메시지를 보는 동안 표의 단추와 단축키는 없다.
@@ -207,7 +206,7 @@ fn messages_belong_to_the_tab_that_ran(cx: &mut TestAppContext) {
     run_sql(cx, handle, &view, "fake update");
 
     press(cx, handle, "ctrl-n");
-    assert!(tab_labels(cx, &view).is_empty());
+    assert_eq!(tab_labels(cx, &view), Vec::<String>::new());
     run_sql(cx, handle, &view, "fake rows 1");
     assert_eq!(tab_labels(cx, &view).len(), 1);
 

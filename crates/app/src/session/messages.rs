@@ -63,11 +63,11 @@ impl MessageRelay {
             events,
             run: Mutex::new(None),
         });
-        let carried = Arc::clone(&outlet);
+        let source = Arc::clone(&outlet);
         let carrier = tokio::spawn(async move {
             loop {
                 arrived.notified().await;
-                carried.flush(None);
+                source.flush(None);
                 tokio::time::sleep(GATHER).await;
             }
         })

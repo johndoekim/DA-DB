@@ -56,7 +56,7 @@ async fn checks(server: Server) {
         ["Warning 1265: Data truncated for column 'a' at row 1"]
     );
     // 한 번 물은 경고는 또 묻지 않는다.
-    assert!(warnings(conn, &log).await.is_empty());
+    assert_eq!(warnings(conn, &log).await, Vec::<String>::new());
 
     // 건너뛴 까닭은 노트로 온다.
     command(conn, "DROP TABLE IF EXISTS no_such_table").await;
@@ -76,7 +76,7 @@ async fn checks(server: Server) {
     // 사용자가 직접 본 경고를 또 보이지 않는다.
     command(conn, "INSERT INTO short VALUES ('abc', 1)").await;
     assert_eq!(all_rows(conn, "SHOW WARNINGS").await.len(), 1);
-    assert!(warnings(conn, &log).await.is_empty());
+    assert_eq!(warnings(conn, &log).await, Vec::<String>::new());
 
     // 이어지는 문장이 바뀐 행 수를 읽으면 묻지 않는다. 물으면 -1이 된다.
     let count = "SELECT Row_Count()";
@@ -90,7 +90,7 @@ async fn checks(server: Server) {
     // 경고가 없으면 서버에 아무것도 보내지 않는다.
     command(conn, "INSERT INTO short VALUES ('ok', 3)").await;
     let before = questions(conn).await;
-    assert!(warnings(conn, &log).await.is_empty());
+    assert_eq!(warnings(conn, &log).await, Vec::<String>::new());
     let after = questions(conn).await;
     assert_eq!(
         after.parse::<u64>().expect("수여야 한다"),
@@ -114,7 +114,7 @@ async fn checks(server: Server) {
                 .is_some()
         );
     }
-    assert!(warnings(conn, &log).await.is_empty());
+    assert_eq!(warnings(conn, &log).await, Vec::<String>::new());
     assert_eq!(all_rows(conn, "SELECT 7").await, [[Value::Int(7)]]);
 }
 
@@ -139,6 +139,7 @@ async fn mariadb_previous() {
 }
 
 /// 경고를 물은 뒤 세션 값이 어떻게 달라지는지 남긴다.
+#[expect(clippy::print_stdout, reason = "기록용 시험의 출력이다")]
 async fn session_values(server: Server) {
     const VALUES: &str =
         "SELECT ROW_COUNT(), FOUND_ROWS(), LAST_INSERT_ID(), @@warning_count, @@error_count";
