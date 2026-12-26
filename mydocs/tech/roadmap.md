@@ -150,7 +150,7 @@ last_verified: 2026-12-24
 
 - [#158](https://github.com/johndoekim/DA-DB/issues/158) 외래 키로 연결된 행 열기(끝)
 - [#159](https://github.com/johndoekim/DA-DB/issues/159) 서버에서 필터(끝)
-- [#160](https://github.com/johndoekim/DA-DB/issues/160) 고른 셀의 합계·평균과 전체 행 수
+- [#160](https://github.com/johndoekim/DA-DB/issues/160) 고른 셀의 합계·평균과 전체 행 수(끝)
 - [#161](https://github.com/johndoekim/DA-DB/issues/161) 한 연결에서 여러 DB 보기
 - [#162](https://github.com/johndoekim/DA-DB/issues/162) SQL 포맷
 - [#163](https://github.com/johndoekim/DA-DB/issues/163) 실행 계획 보기

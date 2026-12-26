@@ -1,9 +1,13 @@
 //! 서버에서 정렬(#82)과 필터(#159)할 글 테스트. 기대값은 모두 손으로 적은 값이다.
 
 use super::ServerMatching::{self, DatabaseRules, Same};
-use super::{ServerView, ServerViewGap, SqlDialect, can_query_on_server, server_view_sql};
+use super::{
+    CountScope, ServerView, ServerViewGap, SqlDialect, can_query_on_server, server_count_sql,
+    server_view_sql,
+};
 use crate::filter::{FilterOp, FilterOp as Op, RowFilter};
 use crate::result::{ColumnInfo, ColumnKind, ColumnKind as K, SortDirection};
+use crate::transaction::TransactionStatus;
 use crate::value::FixedOffset;
 
 const PG: SqlDialect = SqlDialect::Postgres;
@@ -662,5 +666,50 @@ fn filter_outside_the_result_is_refused() {
     assert_eq!(
         server_view_sql("SELECT a FROM t", PG, &one, &null_only(1), &SEOUL),
         Err(ServerViewGap::Statement)
+    );
+}
+
+/// 전체 행 수(#160)도 같은 문장을 감싸고 서버에 건 필터를 함께 건다.
+#[test]
+fn count_wraps_the_same_statement() {
+    let one = columns(&["a"]);
+    let only_null = null_only(0).filters;
+    assert_eq!(
+        server_count_sql("SELECT a FROM t ORDER BY a; -- 끝", PG, &one, &[], &SEOUL).as_deref(),
+        Ok("SELECT COUNT(*) FROM (\nSELECT a FROM t ORDER BY a\n) AS dadb_result")
+    );
+    assert_eq!(
+        server_count_sql("SELECT a FROM t", MS, &one, &only_null, &SEOUL).as_deref(),
+        Ok(
+            "SELECT COUNT_BIG(*) FROM (\nSELECT a FROM t\n) AS dadb_result WHERE dadb_result.a IS NULL"
+        )
+    );
+    for (sql, dialect) in [("SHOW x", PG), ("SELECT a FROM t ORDER BY a", MS)] {
+        assert_eq!(
+            server_count_sql(sql, dialect, &one, &[], &SEOUL),
+            Err(ServerViewGap::Statement)
+        );
+    }
+}
+
+/// 트리 연결은 에디터 연결의 열린 트랜잭션을 보지 못한다. SQL Server의 트리 연결만 커밋하지 않은 행을 읽는다.
+#[test]
+fn count_scope_tells_what_the_other_connection_sees() {
+    use TransactionStatus::{Failed, Idle, InTransaction};
+    for dialect in [PG, MY, LITE] {
+        assert_eq!(CountScope::of(dialect, Idle), CountScope::Committed);
+        assert_eq!(
+            CountScope::of(dialect, InTransaction),
+            CountScope::WithoutOpenChanges
+        );
+        assert_eq!(
+            CountScope::of(dialect, Failed),
+            CountScope::WithoutOpenChanges
+        );
+    }
+    assert_eq!(CountScope::of(MS, Idle), CountScope::WithUncommitted);
+    assert_eq!(
+        CountScope::of(MS, InTransaction),
+        CountScope::WithUncommitted
     );
 }

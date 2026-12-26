@@ -1342,6 +1342,30 @@ impl QueryState {
         }
     }
 
+    /// 결과를 다 받지 않았고 몇 행이 남았는지 모르는지. 다 센 결과(`Done`)와 파일로 끝까지 쓴 결과는 아니다.
+    pub fn has_unread_rows(&self) -> bool {
+        match self {
+            Self::Streaming { more, .. } => *more,
+            Self::Cancelled { .. }
+            | Self::IdleClosed { .. }
+            | Self::Closed { .. }
+            | Self::ExportFailed { .. } => true,
+            Self::Idle
+            | Self::NotConnected { .. }
+            | Self::Running { .. }
+            | Self::AwaitingNext { .. }
+            | Self::Cancelling { .. }
+            | Self::Done { .. }
+            | Self::CommandDone { .. }
+            | Self::Failed { .. }
+            | Self::ReadOnlyBlocked
+            | Self::NothingToRun
+            | Self::Exporting { .. }
+            | Self::ExportFinishing { .. }
+            | Self::Exported { .. } => false,
+        }
+    }
+
     /// 연결에서 일을 하는 중인지: 첫 응답이나 같은 문장의 다음 결과를 기다리거나, 취소가 끝나기를 기다리거나, CSV로
     /// 내보내며 남은 행을 이어 받는다. 연결 하나를 탭들이 나눠 쓸 때 다른 탭의 실행을 막는다(#61). 더 받을 행이 남은
     /// 결과를 열어 두기만 했으면(묶음을 받는 중이어도) 아니다. 그 결과는 다른 탭이 실행하면 닫는다.
@@ -2015,6 +2039,19 @@ pub fn with_commas_u64(n: u64) -> String {
     group_digits(&n.to_string())
 }
 
+/// 수의 글에서 정수 부분에 세 자리마다 쉼표를 넣는다: `-1234.50` → `-1,234.50`. 수가 아니거나 지수가 든 글은 그대로다.
+pub fn group_number(text: &str) -> String {
+    let (sign, digits) = text
+        .strip_prefix('-')
+        .map_or(("", text), |rest| ("-", rest));
+    let (whole, fraction) = digits.split_at(digits.find('.').unwrap_or(digits.len()));
+    let all_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction.trim_start_matches('.')) {
+        return text.to_owned();
+    }
+    format!("{sign}{}{fraction}", group_digits(whole))
+}
+
 fn group_digits(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (ix, ch) in digits.chars().enumerate() {
@@ -2035,7 +2072,9 @@ mod tests {
         ServerError, SshFailure, Value, with_language,
     };
 
-    use super::{QueryState, cancel_report_text, line_col, query_error_text, with_commas};
+    use super::{
+        QueryState, cancel_report_text, group_number, line_col, query_error_text, with_commas,
+    };
     use crate::cancel_gate::CancelReport;
     use crate::run_guard::CloseHow;
     use crate::session::{RunId, SessionEvent};
@@ -2891,6 +2930,34 @@ mod tests {
                 outcome: CommandOutcome::Done
             }
         );
+    }
+
+    #[test]
+    fn unread_rows_remain_when_result_was_cut() {
+        assert!(streaming(1_000).has_unread_rows());
+        assert!(QueryState::Cancelled { received: 1 }.has_unread_rows());
+        assert!(QueryState::Closed { received: 1 }.has_unread_rows());
+        assert!(!QueryState::Done { rows: 1 }.has_unread_rows());
+        assert!(!QueryState::Running { run: RUN }.has_unread_rows());
+        assert!(!QueryState::Idle.has_unread_rows());
+    }
+
+    #[test]
+    fn numbers_are_grouped_only_in_the_whole_part() {
+        let cases = [
+            ("1234", "1,234"),
+            ("-1234567.12345", "-1,234,567.12345"),
+            ("12", "12"),
+            ("1e+20", "1e+20"),
+            ("NaN", "NaN"),
+            ("-Infinity", "-Infinity"),
+            ("2024-01-31", "2024-01-31"),
+            ("1234 days", "1234 days"),
+            ("", ""),
+        ];
+        for (text, grouped) in cases {
+            assert_eq!(group_number(text), grouped);
+        }
     }
 
     #[test]

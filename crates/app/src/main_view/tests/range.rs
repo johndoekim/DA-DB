@@ -71,7 +71,7 @@ fn hold_shift(cx: &mut TestAppContext, handle: AnyWindowHandle, held: bool) {
 
 /// `(row, col)` 셀을 누르고(붙잡고), 사람처럼 Shift를 누른 채 `(to_row, to_col)` 셀을 누른 뒤 뗀다. 표는 셀을 고른
 /// 이벤트를 클릭 처리가 끝난 뒤에 받으므로, 그때까지 Shift가 눌려 있어야 한다.
-fn shift_select(
+pub(super) fn shift_select(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     (row, col): (usize, usize),

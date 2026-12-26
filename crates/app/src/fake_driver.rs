@@ -1190,13 +1190,11 @@ impl FakeConnection {
 
     async fn run(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.conn.claim(ROLE_EDITOR);
-        self.state
-            .executed
-            .lock()
-            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
-            .push(sql.to_owned());
-        self.state.record(format!("execute:{sql}"));
+        self.state.record_executed(sql);
         let sql = sql.trim();
+        if let Some(count) = self.count_rows(sql).await {
+            return count;
+        }
         let (sql, wrapped) = self.wrapped_target(sql)?;
         let sql = sql
             .get(..7)
@@ -1300,6 +1298,14 @@ struct FakeCancel {
 impl FakeState {
     pub fn sql_dialect(&self) -> SqlDialect {
         self.dialect.get().copied().unwrap_or(SqlDialect::Postgres)
+    }
+
+    fn record_executed(&self, sql: &str) {
+        self.executed
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .push(sql.to_owned());
+        self.record(format!("execute:{sql}"));
     }
 
     fn record(&self, entry: String) {
@@ -1412,6 +1418,28 @@ impl FakeConnection {
         } else {
             fake_columns()
         }
+    }
+
+    /// `fake rows`를 감싸 행 수를 세는 글(#160)이면 센 결과다. 트리 조회처럼 붙잡고, 늦추고, 실패하게 할 수 있다
+    /// (`count:{안의 문장}`).
+    async fn count_rows(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        let rest = sql
+            .strip_prefix("SELECT COUNT(*) FROM ")
+            .or_else(|| sql.strip_prefix("SELECT COUNT_BIG(*) FROM "))?;
+        let wrapped = format!("SELECT * FROM {rest}");
+        let (inner, wrap) = unwrap_server_view(&wrapped)?;
+        if let Err(error) = self.catalog_call(format!("count:{inner}")).await {
+            return Some(Err(error));
+        }
+        let inner = inner.trim();
+        let inner = inner.strip_prefix("select ").unwrap_or(inner);
+        let (rows, ..) = fake_rows(inner)?;
+        Some(parse_rows(rows).map(|(total, _)| {
+            let count = i64::try_from(total.min(wrap.last_id)).unwrap_or(i64::MAX);
+            Execution::Rows(Box::new(OneChunkStream::returned(vec![vec![Value::Int(
+                count,
+            )]])))
+        }))
     }
 
     /// 서버에서 정렬·필터(#82, #159)가 감싼 `fake rows`는 `id`로 정렬하고 거른 행을 낸다. 감싼 글이면 안의 문장과 건 것을,

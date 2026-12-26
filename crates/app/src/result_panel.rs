@@ -39,7 +39,7 @@ use gpui_kit::{
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::cell_edit::{ADD_ROW_LABEL, EditBuffer, EditColumns};
+use crate::cell_edit::ADD_ROW_LABEL;
 use crate::cell_range::{RangeSelection, RangeStep};
 use crate::export::{
     self, ExportFormat, ExportSpec, FromWriter, ToWriter, WriteNotes, Writer, check_target,
@@ -74,16 +74,26 @@ use crate::value_panel::{
 };
 use crate::view_reuse::reuse_unchanged;
 
+use self::cell_block::CellBlock;
 use self::messages::Messages;
 use self::server::ResultBase;
+use self::stats::SelectionStats;
+use self::total::Total;
 
+mod cell_block;
 mod edit;
 mod linked;
 mod messages;
 mod server;
+mod stats;
+mod total;
 
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 pub use linked::LinkedRowsRequested;
+pub use total::{
+    COUNT_NO_CATALOG_TEXT, COUNT_NOT_CONNECTED_TEXT, COUNT_SESSION_CHANGED_TEXT, TotalAccess,
+    TotalNeeded,
+};
 
 gpui_kit::actions!(
     result_panel,
@@ -579,10 +589,7 @@ impl ResultTableDelegate {
         headers: bool,
         kind: BlockKind,
     ) -> Option<CopyWork> {
-        let result_cols = cols
-            .clone()
-            .map(|col| self.col_order.get(col).copied())
-            .collect::<Option<Vec<_>>>()?;
+        let cells = self.cell_block(rows, cols.clone())?;
         let names = if headers {
             Some(
                 cols.map(|col| Some(self.column_info(col)?.name.clone()))
@@ -591,15 +598,7 @@ impl ResultTableDelegate {
         } else {
             None
         };
-        Some(CopyWork::Block(Box::new(BlockCopy {
-            rows: self.rows.clone(),
-            view: self.view.clone(),
-            shown: rows,
-            cols: result_cols,
-            names,
-            kind,
-            edits: self.edit_overlay(),
-        })))
+        Some(CopyWork::Block(Box::new(BlockCopy { cells, names, kind })))
     }
 
     /// 보이는 열 순서로 열 이름 줄을 쓴다(줄 끝은 붙이지 않는다).
@@ -880,17 +879,10 @@ enum BlockKind {
 
 /// 백그라운드에서 만들 열·범위 복사. 받은 행과 보일 순서는 `Arc`로 나눠 가져 복사하지 않는다.
 struct BlockCopy {
-    rows: ResultRows,
-    view: RowView,
-    /// 복사할 보이는 행.
-    shown: Range<usize>,
-    /// 복사할 결과 열 번호(보이는 순서).
-    cols: Vec<usize>,
+    cells: CellBlock,
     /// 머리글과 함께 복사하면 열 이름(보이는 순서).
     names: Option<Vec<Box<str>>>,
     kind: BlockKind,
-    /// 저장하지 않은 변경(#71). 보이는 값을 복사한다.
-    edits: Option<(EditBuffer, EditColumns)>,
 }
 
 impl BlockCopy {
@@ -908,21 +900,15 @@ impl BlockCopy {
                 write_name(&mut out, name, table);
             }
         }
-        let received = self.rows.row_count();
-        let shown = self.shown.start..self.shown.end.min(self.view.len(received));
+        let shown = self.cells.shown_rows();
         for row in shown.clone() {
             if row > shown.start || self.names.is_some() {
                 out.push_str(table.line_end());
             }
-            let received_row = self.view.received(row, received);
-            for (ix, &col) in self.cols.iter().enumerate() {
+            for (ix, value) in self.cells.row(row).enumerate() {
                 if ix > 0 {
                     out.push(table.separator());
                 }
-                let value = received_row.and_then(|row| {
-                    edit::overlaid(self.edits.as_ref(), row, col)
-                        .or_else(|| self.rows.cell(row, col))
-                });
                 if let Some(value) = value {
                     write_field(&mut out, value, table, &zone);
                 }
@@ -933,7 +919,7 @@ impl BlockCopy {
             BlockKind::Column => Copied::Column { rows },
             BlockKind::Range => Copied::Range {
                 rows,
-                cols: self.cols.len(),
+                cols: self.cells.width(),
             },
         };
         (out, copied)
@@ -1350,6 +1336,10 @@ pub struct ResultPanel {
     /// 마지막 결과의 문장을 감쌀 수 있는지와, 그렇게 판단한 결과 번호(`rows_generation`). 그릴 때마다 문장을 다시 읽지
     /// 않으려고 둔다.
     wraps_on_server: Option<(u64, bool)>,
+    /// 고른 범위나 열의 통계(#160).
+    stats: SelectionStats,
+    /// 다 받지 않은 결과의 전체 행 수(#160).
+    total: Total,
     /// `live` 표의 구독. 표를 앞 결과 탭으로 옮기면 함께 옮긴다.
     live_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -1692,6 +1682,8 @@ impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 
 impl EventEmitter<LinkedRowsRequested> for ResultPanel {}
 
+impl EventEmitter<TotalNeeded> for ResultPanel {}
+
 impl EventEmitter<EditSaveRequested> for ResultPanel {}
 
 /// 내보내기 창에서 형식, 구분자, 인코딩을 골라 내보냈다(#123). `MainView`가 앱 설정에 남긴다.
@@ -1842,6 +1834,7 @@ fn sync_column_widths(table: &Entity<TableState<ResultTableDelegate>>, cx: &mut 
 impl ResultPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
+        total::withdraw_on_release(cx);
         let (live, live_subscriptions) = new_table(window, cx);
         // 값 패널을 열고 닫으면(창 전체에 하나) 다시 그려 패널을 맞춘다. 닫으면 가려진 SQL 탭의 패널도 바로 값을
         // 놓는다(그리지 않는 결과 패널은 그릴 때 맞추지 못한다).
@@ -1890,6 +1883,8 @@ impl ResultPanel {
             filter_columns: None,
             result_base: None,
             wraps_on_server: None,
+            stats: SelectionStats::default(),
+            total: Total::default(),
             live_subscriptions,
             _subscriptions: vec![value_panel_changed],
         }
@@ -2668,6 +2663,7 @@ impl ResultPanel {
         };
         self.result_base = source.map(|run| ResultBase { run, dialect });
         self.reset_edit(cx);
+        self.drop_total(cx);
         self.labels = statements
             .iter()
             .enumerate()
@@ -2764,6 +2760,7 @@ impl ResultPanel {
         }
         self.forget_previous(cx);
         self.reset_edit(cx);
+        self.drop_total(cx);
         self.labels.clear();
         self.ticker = None;
         self.live.update(cx, |table, cx| {
@@ -3076,6 +3073,7 @@ impl ResultPanel {
         // 고칠 수 있는 결과는 테이블 하나만 읽는 `SELECT`의 것뿐이고 그 문장은 결과를 하나만 낸다. 그래서 잃을 편집은
         // 없고, 고칠 수 있는지 묻던 것만 거둔다.
         self.reset_edit(cx);
+        self.drop_total(cx);
         let part = self.live_part;
         self.live_part += 1;
         let statement = self.labels.len().saturating_sub(1);
@@ -3512,6 +3510,7 @@ impl ResultPanel {
                     .as_ref()
                     .and_then(|base| base.run.notice(shown.sort.is_some())),
             );
+            parts.extend(self.total_status());
         }
         parts.extend(shown.filter_status());
         // 보이는 표가 정렬·거르기 중이면 알린다. 그동안은 앞 행 순서가 보인다.
@@ -4106,7 +4105,7 @@ fn problem_message(
 
 impl ResultPanel {
     /// 도구 줄 왼쪽의 글: 실행 상태, 보이는 탭의 상태, 알림. 문제가 아닌 것은 한 줄에 잇고 문제는 저마다 줄을 쓴다.
-    fn render_messages(&self, cx: &App) -> Div {
+    fn render_messages(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let failed = !self.closing && self.live.read(cx).delegate().state.is_problem();
@@ -4128,7 +4127,8 @@ impl ResultPanel {
             None => (None, None),
         };
         let tab_status = self.tab_status_text(cx);
-        let line = status.is_some() || tab_status.is_some() || note.is_some();
+        let selected = self.render_stats(cx);
+        let line = status.is_some() || tab_status.is_some() || selected.is_some() || note.is_some();
         v_flex()
             .flex_1()
             .min_w(MESSAGE_MIN_WIDTH)
@@ -4143,6 +4143,7 @@ impl ResultPanel {
                         .gap_3()
                         .children(status.map(|text| plain_message("query-status", text, muted)))
                         .children(tab_status.map(|text| plain_message("tab-status", text, muted)))
+                        .children(selected)
                         .children(note.map(|text| plain_message("result-notice", text, muted))),
                 )
             })
@@ -4155,6 +4156,7 @@ impl ResultPanel {
         let can_cancel = self.live.read(cx).delegate().state.can_cancel();
         let can_export = self.can_export(cx);
         let can_add_row = self.can_add_row(cx);
+        let total_button = self.total_button(cx);
         let server_button = self.server_button(cx);
         h_flex()
             .min_w_0()
@@ -4170,6 +4172,7 @@ impl ResultPanel {
                 )
             })
             .children(self.edit_bar(cx))
+            .children(total_button)
             .children(server_button)
             .when(can_add_row, |tools| tools.child(add_row_button(cx)))
             .children(self.pin_button(cx))
@@ -4196,6 +4199,7 @@ impl ResultPanel {
 
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_stats(cx);
         let showing_messages = self.showing_messages(cx);
         let (body, filter_row) = if showing_messages {
             (self.render_message_tab(window, cx), None)

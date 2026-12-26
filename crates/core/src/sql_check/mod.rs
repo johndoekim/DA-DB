@@ -33,6 +33,7 @@ pub(crate) mod lexer;
 mod module_name;
 mod secrets;
 mod server_view;
+mod session_state;
 mod source;
 pub(crate) mod tsql;
 mod undo;
@@ -41,8 +42,10 @@ pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_tr
 pub use module_name::rename_module;
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub use server_view::{
-    ServerMatching, ServerSql, ServerView, ServerViewGap, can_query_on_server, server_view_sql,
+    CountScope, ServerMatching, ServerSql, ServerView, ServerViewGap, can_query_on_server,
+    server_count_sql, server_view_sql,
 };
+pub use session_state::changes_session;
 pub use source::source_relation;
 pub(crate) use source::source_relation_name;
 pub use undo::is_undoable_read;
