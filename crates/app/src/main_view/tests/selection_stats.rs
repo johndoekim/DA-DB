@@ -10,7 +10,7 @@ use super::edit::{self, ID, NAME_EN};
 use super::range::shift_select;
 use super::server_filter::{filter, id};
 use super::{
-    button_label, click, clipboard, connected, exists, press, row_count, run_all, run_sql,
+    button_label, click, clipboard, connected, exists, press, render, row_count, run_all, run_sql,
     select_shown, settle, shown, wait_notice,
 };
 use crate::main_view::MainView;
@@ -112,21 +112,24 @@ fn column_follows_filter_and_arriving_rows(cx: &mut TestAppContext) {
         ["셀 1,000개(받은 행만)", "합계 500,500"]
     );
 
-    // 더 받으면 늘고, 다 받으면 "받은 행만"이 없어진다. 2,000셀이 넘어 백그라운드에서 셈한다.
+    // 더 받으면 늘고, 다 받으면 "받은 행만"이 없어진다. 묶음마다 따로 기다린다. 한꺼번에 기다리면 바쁜 PC에서는
+    // 화면을 그리는 시간만으로 제한 시간이 찬다.
+    for rows in [2_000, 2_500] {
+        press(cx, handle, LAST_ROW);
+        select_col(cx, handle, &view, ID);
+        settle(cx, |cx| {
+            render(cx, handle);
+            row_count(cx, &view) == rows
+        });
+    }
+    // 2,000셀이 넘어 백그라운드에서 셈한다.
     settle(cx, |cx| {
-        if row_count(cx, &view) < 2_500 {
-            press(cx, handle, LAST_ROW);
-            select_col(cx, handle, &view, ID);
-        }
-        stats(cx, handle)
-            == [
-                "셀 2,500개",
-                "합계 3,126,250",
-                "평균 1,250.5",
-                "최소 1",
-                "최대 2,500",
-            ]
+        shown(cx, handle, "selection-stats").as_deref() == Some("셀 2,500개")
     });
+    assert_eq!(
+        stats(cx, handle)[1..],
+        ["합계 3,126,250", "평균 1,250.5", "최소 1", "최대 2,500"]
+    );
 
     filter(cx, handle, &view, vec![id(FilterOp::LessOrEqual, "4")]);
     select_col(cx, handle, &view, ID);
