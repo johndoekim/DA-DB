@@ -81,9 +81,9 @@ use dadb_core::{
     NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
     OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey, RelationDetails,
     RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
-    ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
-    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
-    rank_names,
+    ServerMessage, SqlDialect, SshFailure, TableShape, Target, TargetForm, Time, TimestampTz,
+    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
+    begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -1136,6 +1136,24 @@ impl Connection for FakeConnection {
             .details
             .get(&(schema.to_owned(), relation.to_owned()))
             .cloned())
+    }
+
+    /// 관계 정보(`details`)의 열 그대로다.
+    async fn table_shape(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableShape>, QueryError> {
+        self.catalog_call(format!("shape:{schema}.{table}")).await?;
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        let key = (schema.to_owned(), table.to_owned());
+        let details = self.catalog().details.get(&key).cloned();
+        Ok(details.map(|details| TableShape {
+            comment: details.comment,
+            columns: details.columns.into_iter().map(Into::into).collect(),
+        }))
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {

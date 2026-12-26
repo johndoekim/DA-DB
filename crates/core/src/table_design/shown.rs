@@ -91,8 +91,9 @@ impl<'a> Definition<'a> {
         let mut at = type_end;
         while at < self.item.len() {
             let word = |word: &str| self.item[at].is_word(self.sql, word);
-            // 속성 이름 뒤의 첫 토큰은 무엇이든 값이다(`DEFAULT NULL`, `ON UPDATE`).
-            let end = self.next_attribute(at + 2).max(at + 1);
+            // 속성 이름 뒤의 첫 토큰은 무엇이든 값이다(`DEFAULT NULL`, `ON UPDATE`). `INVISIBLE`에는 값이 없다.
+            let value = if word("INVISIBLE") { 1 } else { 2 };
+            let end = self.next_attribute(at + value).max(at + 1);
             if word("NOT") {
                 shape.nullability = Nullability::NotNull;
                 at += 2;

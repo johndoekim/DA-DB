@@ -9,9 +9,9 @@ use dadb_core::{
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
     FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text,
-    TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
-    is_undoable_read, tr, tr_format,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TableShape,
+    Text, TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy,
+    is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -441,6 +441,14 @@ impl Connection for PgConnection {
         relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
         ddl::relation_details(&self.client, &self.cancel, schema, relation).await
+    }
+
+    async fn table_shape(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableShape>, QueryError> {
+        ddl::table_shape(&self.client, &self.cancel, schema, table).await
     }
 
     async fn column_origins(

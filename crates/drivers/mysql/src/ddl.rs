@@ -13,7 +13,8 @@ use std::borrow::Cow;
 
 use dadb_core::{
     ColumnDetail, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind, ObjectGroup, ObjectScope,
-    QueryError, RelationDetails, RelationSizes, SqlDialect, qualified_name, quote_identifier,
+    QueryError, RelationDetails, RelationSizes, SqlDialect, TableShape, qualified_name,
+    quote_identifier, shown_columns,
 };
 
 use crate::catalog::{TextRow, cell, column_meta, name_literal, text_rows};
@@ -253,6 +254,33 @@ async fn trigger_ddl(
     let sql = format!("SHOW CREATE TRIGGER {}", qualified(schema, name));
     Ok(shown(conn, &sql, 2).await?.map_or(Ddl::Missing, |create| {
         Ddl::from_statements(SqlDialect::MySql, [without_definer(&create)])
+    }))
+}
+
+/// 고칠 테이블의 구조(#172). 열은 `SHOW CREATE TABLE`의 글에서 읽는다. `information_schema`에는 없는 속성도 다시 적어야
+/// 한다.
+pub(crate) async fn table_shape(
+    conn: &mut MySqlConnection,
+    schema: &str,
+    table: &str,
+) -> Result<Option<TableShape>, QueryError> {
+    let sql = format!(
+        "SELECT TABLE_COMMENT FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+           AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')",
+        name_literal(schema),
+        name_literal(table)
+    );
+    let Some(row) = first_row(conn, &sql).await? else {
+        return Ok(None);
+    };
+    let sql = format!("SHOW CREATE TABLE {}", qualified(schema, table));
+    let Some(create) = shown(conn, &sql, 1).await? else {
+        return Ok(None);
+    };
+    Ok(shown_columns(&create).map(|columns| TableShape {
+        comment: non_empty(cell(&row, 0)),
+        columns,
     }))
 }
 

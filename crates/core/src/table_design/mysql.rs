@@ -1,6 +1,9 @@
 //! `MySQL`과 `MariaDB`의 문장.
 //!
 //! 서버는 DDL마다 바로 커밋한다. 테이블 하나의 변경을 `ALTER TABLE` 한 문장에 모아, 모두 되거나 하나도 되지 않게 한다.
+//! 이름 바꾸기는 예외다. 외래 키에 든 열의 이름은 앞 문장에서 바꾸고([`rename_first`]), 테이블의 이름은 다른 변경이 있으면
+//! 마지막 문장에서 바꾼다. `MariaDB`(10.6~12.3에서 확인)는 열의 타입과 테이블의 이름을 한 문장에서 바꾸면 그 테이블의 외래 키를
+//! 오류 없이 잃고, 그 테이블을 가리키는 외래 키는 옛 이름에 묶어 둔다.
 //!
 //! 열 하나를 고치려면 정의 전체를 다시 적는다(`MODIFY`, `CHANGE`). 적지 않은 속성은 사라지므로 처음 정의에서 읽은
 //! 속성([`KeptAttributes`](super::KeptAttributes))을 그대로 옮긴다.
@@ -10,7 +13,7 @@ use super::write::{
     ident, indexes, primary_key, text_literal,
 };
 use super::{ColumnDraft, KeptAttributes, Numbering, TableDraft};
-use crate::catalog::{ConstraintKind, Nullability, ObjectInfo};
+use crate::catalog::{ConstraintKind, IndexKey, Nullability, ObjectDetail, ObjectInfo};
 use crate::ident::qualified_name;
 use crate::sql_check::SqlDialect;
 
@@ -76,6 +79,62 @@ fn index_lines(draft: &TableDraft) -> impl Iterator<Item = String> + '_ {
 }
 
 pub(super) fn alter(changes: &Changes<'_>) -> Vec<String> {
+    let table = changes.table(DIALECT);
+    let renames: Vec<String> = changes.changed.iter().filter_map(rename_action).collect();
+    let whole = actions(changes, Names::Old);
+    let steps = if !rename_first(changes) || whole == renames {
+        vec![whole]
+    } else {
+        vec![renames, actions(changes, Names::New)]
+    };
+    let new_name = changes.renamed_table().map(|name| {
+        let name = qualified_name(&changes.design.schema, name, DIALECT);
+        vec![format!("RENAME TO {name}")]
+    });
+    steps
+        .iter()
+        .chain(&new_name)
+        .filter_map(|actions| alter_table(&table, actions))
+        .collect()
+}
+
+/// 외래 키에 들 수 있는 열의 이름을 바꾸는지. 서버는 테이블을 다시 만들어야 하는 변경(타입 바꾸기 등)과 이런 이름 바꾸기를
+/// 한 문장에서 받지 않으므로 이름을 앞 문장에서 바꾼다. 다른 테이블이 가리키는지는 모르므로 고유한 키의 열도 그렇게 본다.
+///
+/// 새 이름이 지울 열의 이름이면 앞에서 바꿀 수 없어 한 문장에 둔다.
+fn rename_first(changes: &Changes<'_>) -> bool {
+    let in_key = |name: &str| {
+        let constraints = changes.design.constraints.iter();
+        let indexes = changes.design.indexes.iter();
+        constraints.chain(indexes).any(|key| match &key.detail {
+            ObjectDetail::Constraint { kind, columns } => {
+                *kind != ConstraintKind::Check && columns.iter().any(|column| **column == *name)
+            }
+            ObjectDetail::Index { key, columns } => {
+                *key != IndexKey::Plain && columns.iter().any(|column| **column == *name)
+            }
+            _ => false,
+        })
+    };
+    let mut renamed = changes.changed.iter().filter(|change| change.renamed());
+    let taken = renamed.clone().any(|change| {
+        let new = change.now.name.trim().to_lowercase();
+        let mut dropped = changes.dropped_columns.iter();
+        dropped.any(|column| column.name.to_lowercase() == new)
+    });
+    !taken && renamed.any(|change| in_key(&change.was.name))
+}
+
+/// 문장을 실행할 때 열의 이름.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    Old,
+    /// 앞 문장에서 바꿨다.
+    New,
+}
+
+/// 테이블의 이름을 뺀 변경.
+fn actions(changes: &Changes<'_>, names: Names) -> Vec<String> {
     let mut actions: Vec<String> = Vec::new();
     actions.extend(
         changes
@@ -97,7 +156,8 @@ pub(super) fn alter(changes: &Changes<'_>) -> Vec<String> {
             .iter()
             .map(|column| format!("DROP COLUMN {}", ident(&column.name, DIALECT))),
     );
-    actions.extend(changes.changed.iter().map(column_action));
+    let columns = changes.changed.iter();
+    actions.extend(columns.filter_map(|change| column_action(change, names)));
     actions.extend(
         changes
             .added
@@ -115,15 +175,7 @@ pub(super) fn alter(changes: &Changes<'_>) -> Vec<String> {
             .new_comment()
             .map(|comment| format!("COMMENT = {}", text_literal(comment, DIALECT))),
     );
-    actions.extend(changes.renamed_table().map(|name| {
-        format!(
-            "RENAME TO {}",
-            qualified_name(&changes.design.schema, name, DIALECT)
-        )
-    }));
-    alter_table(&changes.table(DIALECT), &actions)
-        .into_iter()
-        .collect()
+    actions
 }
 
 /// 제약마다 지우는 말이 다르다.
@@ -137,10 +189,17 @@ pub(super) fn drop_constraint(constraint: &ObjectInfo) -> Option<String> {
     })
 }
 
-fn column_action(change: &ColumnChange<'_>) -> String {
-    let (was, now) = (ident(&change.was.name, DIALECT), change.now);
+fn rename_action(change: &ColumnChange<'_>) -> Option<String> {
+    let [was, now] = [&*change.was.name, &change.now.name].map(|name| ident(name, DIALECT));
+    change
+        .renamed()
+        .then(|| format!("RENAME COLUMN {was} TO {now}"))
+}
+
+fn column_action(change: &ColumnChange<'_>, names: Names) -> Option<String> {
+    let now = change.now;
     if !change.redefined() && change.new_comment().is_none() {
-        return format!("RENAME COLUMN {was} TO {}", ident(&now.name, DIALECT));
+        return rename_action(change).filter(|_| names == Names::Old);
     }
     // 열의 `CHECK`는 제 이름을 가리킨다.
     let quoted = |name: &str| format!("`{}`", name.trim().replace('`', "``"));
@@ -154,9 +213,10 @@ fn column_action(change: &ColumnChange<'_>) -> String {
             .into(),
     };
     let line = column_line(now, Some(&kept));
-    if change.renamed() {
+    Some(if change.renamed() && names == Names::Old {
+        let was = ident(&change.was.name, DIALECT);
         format!("CHANGE COLUMN {was} {line}")
     } else {
         format!("MODIFY COLUMN {line}")
-    }
+    })
 }

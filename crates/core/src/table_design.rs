@@ -24,7 +24,8 @@ pub use problem::{DraftProblem, FragmentPlace, FragmentProblem};
 pub use shown::shown_columns;
 
 use crate::catalog::{
-    ColumnKey, ConstraintKind, ForeignTarget, IndexKey, Nullability, ObjectDetail, ObjectInfo,
+    ColumnDetail, ColumnKey, ColumnSource, ConstraintKind, IndexKey, Nullability, ObjectDetail,
+    ObjectInfo,
 };
 use crate::sql_check::SqlDialect;
 
@@ -56,6 +57,50 @@ pub struct ColumnShape {
     pub kept: KeptAttributes,
     /// 고칠 수 있는 것.
     pub scope: EditScope,
+}
+
+impl From<ColumnDetail> for ColumnShape {
+    /// 관계 정보의 열. 이름 있는 기본값 제약과 옮겨 적을 속성은 없다.
+    fn from(column: ColumnDetail) -> Self {
+        let value = match column.source {
+            None => ShapeValue::Given(None),
+            Some(ColumnSource::Default(text)) => ShapeValue::Given(Some(DefaultShape {
+                text,
+                constraint: None,
+            })),
+            Some(ColumnSource::Identity(_)) => ShapeValue::AutoNumber,
+            Some(ColumnSource::Generated { .. }) => ShapeValue::Computed,
+        };
+        Self {
+            name: column.meta.name,
+            type_text: column.meta.type_name,
+            nullability: column.meta.nullability,
+            key: column.meta.key,
+            scope: if value == ShapeValue::Computed {
+                EditScope::NameOnly
+            } else {
+                EditScope::Whole
+            },
+            value,
+            comment: column.comment,
+            kept: KeptAttributes::default(),
+        }
+    }
+}
+
+impl ColumnShape {
+    /// 타입, NULL, 기본값을 바꿀 수 있는지.
+    #[must_use]
+    pub fn can_redefine(&self, dialect: SqlDialect) -> bool {
+        self.scope == EditScope::Whole && supports(dialect, DesignFeature::ChangeColumn)
+    }
+
+    /// 주석을 바꿀 수 있는지. `MySQL`은 주석만 바꿔도 열의 정의를 모두 다시 적어야 해서, 다시 적을 수 없는 열이면 안 된다.
+    #[must_use]
+    pub fn can_comment(&self, dialect: SqlDialect) -> bool {
+        supports(dialect, DesignFeature::Comments)
+            && (dialect != SqlDialect::MySql || self.scope == EditScope::Whole)
+    }
 }
 
 /// 열의 값이 어디서 오는지.
@@ -169,6 +214,38 @@ impl TableDesign {
             constraints,
             indexes,
         }
+    }
+
+    /// 나중에 다시 읽은 `now`가 이 구조 그대로인지. 고치는 창을 연 뒤 다른 곳에서 바꿨는지 볼 때 쓴다.
+    ///
+    /// `PostgreSQL`은 이름을 찾는 스키마(`search_path`)에 있는 것의 이름 앞에는 스키마를 붙이지 않는다. 둘을 서로 다른 연결에서
+    /// 읽을 수 있으므로 타입과 식에 붙은 스키마는 견주지 않는다.
+    #[must_use]
+    pub fn is_same(&self, now: &Self, dialect: SqlDialect) -> bool {
+        if dialect == SqlDialect::Postgres {
+            self.without_schemas() == now.without_schemas()
+        } else {
+            self == now
+        }
+    }
+
+    /// 타입과 식에서 이름 앞의 스키마를 뺀 사본.
+    fn without_schemas(&self) -> Self {
+        let mut design = self.clone();
+        for column in &mut design.shape.columns {
+            column.type_text = fragment::without_schemas(&column.type_text).into();
+            if let ShapeValue::Given(Some(default)) = &mut column.value {
+                default.text = fragment::without_schemas(&default.text).into();
+            }
+        }
+        for index in &mut design.indexes {
+            if let ObjectDetail::Index { columns, .. } = &mut index.detail {
+                for column in columns {
+                    *column = fragment::without_schemas(column).into();
+                }
+            }
+        }
+        design
     }
 
     /// 고치기 시작할 사본. 바꾸지 않으면 [`alter_table_sql`]이 문장을 만들지 않는다.
@@ -344,16 +421,27 @@ pub enum IndexKind {
 }
 
 /// 새 외래 키.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForeignDraft {
-    /// 이 테이블의 열.
-    pub columns: Vec<ColumnId>,
-    /// 가리키는 테이블과 열. 열은 `columns`와 같은 순서다.
-    pub target: ForeignTarget,
+    /// 가리키는 테이블의 스키마.
+    pub schema: String,
+    /// 가리키는 테이블. 비면 아직 고르지 않았다.
+    pub relation: String,
+    /// 짝지은 열.
+    pub pairs: Vec<ForeignPair>,
     /// 가리키는 행을 지울 때.
     pub on_delete: ReferentialAction,
     /// 가리키는 행의 키를 바꿀 때.
     pub on_update: ReferentialAction,
+}
+
+/// 외래 키의 열과 그 열이 가리키는 열.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForeignPair {
+    /// 이 테이블의 열. 고르기 전에는 `None`이다.
+    pub from: Option<ColumnId>,
+    /// 가리키는 열. 고르기 전에는 비어 있다.
+    pub to: String,
 }
 
 /// 외래 키가 가리키는 행이 바뀔 때 할 일.
@@ -409,6 +497,15 @@ impl ReferentialAction {
 }
 
 impl TableDraft {
+    /// 열이 없는 새 테이블.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     /// 새 열을 끝에 더하고 그 번호를 준다.
     pub fn add_column(&mut self) -> ColumnId {
         let id = ColumnId(self.next_id);
@@ -447,10 +544,24 @@ impl TableDraft {
                 KeySpec::Unique(columns) | KeySpec::Index { columns, .. } => {
                     columns.retain(|column| *column != id);
                 }
-                KeySpec::Foreign(foreign) => foreign.remove(id),
+                KeySpec::Foreign(foreign) => foreign.forget(id),
                 KeySpec::Check(_) => {}
             }
         }
+    }
+
+    /// 지운 열을 처음 모습으로 되살린다. `origin`은 처음 구조의 자리다. 지우지 않은 열이면 그대로 둔다.
+    pub fn restore_column(&mut self, design: &TableDesign, origin: usize) -> Option<ColumnId> {
+        let column = ColumnDraft::of(origin, design.shape.columns.get(origin)?);
+        let id = column.id;
+        if self.column(id).is_none() {
+            // 처음 순서대로 둔다. 새 열은 모두 뒤에 있다.
+            let after = |other: &ColumnDraft| other.origin.is_none_or(|other| other > origin);
+            let at = self.columns.iter().position(after);
+            self.columns
+                .insert(at.unwrap_or(self.columns.len()), column);
+        }
+        Some(id)
     }
 
     /// 열을 한 자리 앞이나 뒤로 옮긴다. 끝이면 그대로 둔다.
@@ -499,17 +610,17 @@ pub enum MoveStep {
 }
 
 impl ForeignDraft {
-    /// 열을 뺀다. 짝이던 대상의 열도 뺀다.
-    pub fn remove(&mut self, id: ColumnId) {
-        let Some(at) = self.columns.iter().position(|column| *column == id) else {
-            return;
-        };
-        self.columns.remove(at);
-        if at < self.target.columns.len() {
-            let mut columns = std::mem::take(&mut self.target.columns).into_vec();
-            columns.remove(at);
-            self.target.columns = columns.into();
+    /// 열을 쓰던 짝에서 그 열을 비운다. 무엇을 가리킬지는 남겨 다른 열을 고르게 한다.
+    fn forget(&mut self, id: ColumnId) {
+        for pair in &mut self.pairs {
+            pair.from.take_if(|from| *from == id);
         }
+    }
+
+    /// 모든 짝을 골랐는지.
+    fn is_complete(&self) -> bool {
+        let paired = |pair: &ForeignPair| pair.from.is_some() && !pair.to.is_empty();
+        !self.relation.is_empty() && !self.pairs.is_empty() && self.pairs.iter().all(paired)
     }
 }
 

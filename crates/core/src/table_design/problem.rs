@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::fragment::fragment_problem;
 use super::write::{Changes, PrimaryChange, constraint_kind};
-use super::{DesignFeature, EditScope, KeySpec, Numbering, TableDesign, TableDraft, supports};
+use super::{DesignFeature, KeySpec, Numbering, ShapeValue, TableDesign, TableDraft, supports};
 use crate::catalog::{ColumnKey, ConstraintKind};
 use crate::sql_check::SqlDialect;
 use crate::{tr, tr_format};
@@ -33,7 +33,7 @@ pub enum DraftProblem {
     NoKeyColumns,
     /// 검사 제약의 조건이 비었다.
     NoCondition,
-    /// 외래 키가 가리킬 테이블이나 열을 고르지 않았거나 열의 수가 다르다.
+    /// 외래 키의 열이나, 가리킬 테이블과 열을 고르지 않았다.
     ForeignColumns,
     /// 자동 번호 열이 혼자 기본 키가 아니다(SQLite).
     AutoNumberKey(String),
@@ -105,9 +105,9 @@ impl DraftProblem {
             )
             .into(),
             Self::ForeignColumns => tr!(
-                "외래 키가 가리킬 테이블과 열을 고르세요. 열의 수가 같아야 합니다",
-                "Choose the table and columns the foreign key refers to. Both sides need the same \
-                 number of columns"
+                "외래 키마다 이 테이블의 열과, 가리킬 테이블과 열을 고르세요",
+                "For every foreign key, choose the columns of this table and the table and columns \
+                 they refer to"
             )
             .into(),
             Self::AutoNumberKey(name) => tr_format!(
@@ -198,7 +198,13 @@ pub(super) fn check(
         if was.is_none() {
             check_new_column(draft, ix, dialect)?;
         }
-        fragment(&column.default, FragmentPlace::Default)?;
+        let old_default = was.map(|was| match &was.value {
+            ShapeValue::Given(Some(default)) => &*default.text,
+            _ => "",
+        });
+        if changed(&column.default, old_default) {
+            fragment(&column.default, FragmentPlace::Default)?;
+        }
     }
     check_keys(draft, dialect)?;
     design.map_or(Ok(()), |design| check_supported(design, draft, dialect))
@@ -270,12 +276,7 @@ fn check_keys(draft: &TableDraft, dialect: SqlDialect) -> Result<(), DraftProble
                 }
             }
             KeySpec::Foreign(foreign) => {
-                if foreign.columns.is_empty() {
-                    return Err(DraftProblem::NoKeyColumns);
-                }
-                if foreign.target.relation.is_empty()
-                    || foreign.columns.len() != foreign.target.columns.len()
-                {
+                if !foreign.is_complete() {
                     return Err(DraftProblem::ForeignColumns);
                 }
             }
@@ -291,11 +292,10 @@ fn check_supported(
     dialect: SqlDialect,
 ) -> Result<(), DraftProblem> {
     let changes = Changes::new(design, draft);
-    let columns = supports(dialect, DesignFeature::ChangeColumn);
     let comments = supports(dialect, DesignFeature::Comments);
     let changes_column = changes.changed.iter().any(|change| {
-        let whole = columns && change.was.scope == EditScope::Whole;
-        (change.redefined() && !whole) || (change.new_comment().is_some() && !comments)
+        (change.redefined() && !change.was.can_redefine(dialect))
+            || (change.new_comment().is_some() && !change.was.can_comment(dialect))
     });
     let adds_constraint = draft
         .keys

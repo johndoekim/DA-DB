@@ -7,8 +7,8 @@
 //! 견준다.
 
 use dadb_core::{
-    ColumnClauses, ColumnDetail, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind, ObjectGroup,
-    ObjectScope, RelationDetails, SqlDialect, create_table_columns,
+    ColumnClauses, ColumnDetail, ColumnShape, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
+    ObjectGroup, ObjectScope, RelationDetails, SqlDialect, TableShape, create_table_columns,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _};
@@ -223,27 +223,7 @@ pub(crate) fn relation_details(
     let Some((kind, create)) = relation_row(conn, schema, relation)? else {
         return Ok(None);
     };
-    let metas = catalog::columns(conn, schema, relation)?;
-    let sources: Vec<(Option<Box<str>>, i64)> = conn
-        .prepare(SOURCES_SQL)?
-        .query_map([schema, relation], |row| Ok((text(row, 0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    // 저장된 글에서 읽은 열 정의. 수가 다르면(읽지 못함) 쓰지 않는다.
-    let clauses = create
-        .as_deref()
-        .and_then(|sql| create_table_columns(sql, SqlDialect::Sqlite))
-        .filter(|clauses| clauses.len() == metas.len())
-        .unwrap_or_default();
-    let columns = metas
-        .into_iter()
-        .zip(sources)
-        .enumerate()
-        .map(|(position, (meta, (default, hidden)))| ColumnDetail {
-            meta,
-            source: column_source(default, hidden, clauses.get(position)),
-            comment: None,
-        })
-        .collect();
+    let columns = column_details(conn, schema, relation, create.as_deref())?;
     let estimated_rows = if &*kind == "table" {
         estimated_rows(conn, schema, relation)?
     } else {
@@ -255,6 +235,57 @@ pub(crate) fn relation_details(
         sizes: None,
         storage: None,
         comment: None,
+    }))
+}
+
+/// 열의 정보. `create`는 관계의 저장된 글이다.
+fn column_details(
+    conn: &Connection,
+    schema: &str,
+    relation: &str,
+    create: Option<&str>,
+) -> rusqlite::Result<Vec<ColumnDetail>> {
+    let metas = catalog::columns(conn, schema, relation)?;
+    let sources: Vec<(Option<Box<str>>, i64)> = conn
+        .prepare(SOURCES_SQL)?
+        .query_map([schema, relation], |row| Ok((text(row, 0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // 저장된 글에서 읽은 열 정의. 수가 다르면(읽지 못함) 쓰지 않는다.
+    let clauses = create
+        .and_then(|sql| create_table_columns(sql, SqlDialect::Sqlite))
+        .filter(|clauses| clauses.len() == metas.len())
+        .unwrap_or_default();
+    Ok(metas
+        .into_iter()
+        .zip(sources)
+        .enumerate()
+        .map(|(position, (meta, (default, hidden)))| ColumnDetail {
+            meta,
+            source: column_source(default, hidden, clauses.get(position)),
+            comment: None,
+        })
+        .collect())
+}
+
+/// 고칠 테이블의 구조(#172). SQLite 엔진에는 주석이 없다.
+pub(crate) fn table_shape(
+    conn: &Connection,
+    schema: &str,
+    table: &str,
+) -> rusqlite::Result<Option<TableShape>> {
+    if !schema_exists(conn, schema)? {
+        return Ok(None);
+    }
+    let Some((kind, create)) = relation_row(conn, schema, table)? else {
+        return Ok(None);
+    };
+    if &*kind != "table" {
+        return Ok(None);
+    }
+    let columns = column_details(conn, schema, table, create.as_deref())?;
+    Ok(Some(TableShape {
+        comment: None,
+        columns: columns.into_iter().map(ColumnShape::from).collect(),
     }))
 }
 

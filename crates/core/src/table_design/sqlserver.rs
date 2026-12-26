@@ -246,10 +246,13 @@ impl CommentPlace<'_> {
             (Some(_), _) => "sp_updateextendedproperty",
             (None, _) => "sp_addextendedproperty",
         };
-        let value = if comment.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", text_literal(comment, DIALECT))
+        let literal = text_literal(comment, DIALECT);
+        // 프로시저의 인자에는 식을 쓰지 못한다. 리터럴로 적지 못하는 글은 변수에 담는다.
+        let computed = !literal.starts_with('N');
+        let value = match comment {
+            "" => String::new(),
+            _ if computed => ", @text".to_owned(),
+            _ => format!(", {literal}"),
         };
         let mut out = format!(
             "EXEC {procedure} N'MS_Description'{value}, N'SCHEMA', {}, N'TABLE', {}",
@@ -259,6 +262,11 @@ impl CommentPlace<'_> {
         if let Some(column) = column {
             out.push_str(", N'COLUMN', ");
             out.push_str(&text_literal(column.trim(), DIALECT));
+        }
+        if computed {
+            // 확장 속성은 7500바이트까지다. 넘으면 서버가 거절하게 변수는 그보다 크게 둔다.
+            let batch = format!("DECLARE @text nvarchar(4000) = {literal}; {out}");
+            out = format!("EXEC sp_executesql {}", text_literal(&batch, DIALECT));
         }
         out
     }

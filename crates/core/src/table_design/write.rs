@@ -260,17 +260,17 @@ pub(super) fn constraint_text(
 }
 
 fn foreign_text(draft: &TableDraft, foreign: &ForeignDraft, dialect: SqlDialect) -> String {
-    let target = &foreign.target;
     // SQLite의 외래 키는 같은 파일의 테이블만 가리키고 스키마를 쓸 수 없다.
     let relation = if dialect == SqlDialect::Sqlite {
-        ident(&target.relation, dialect).into_owned()
+        ident(&foreign.relation, dialect).into_owned()
     } else {
-        qualified_name(&target.schema, &target.relation, dialect)
+        qualified_name(&foreign.schema, &foreign.relation, dialect)
     };
+    let columns: Vec<ColumnId> = foreign.pairs.iter().filter_map(|pair| pair.from).collect();
     let mut out = format!(
         "FOREIGN KEY ({}) REFERENCES {relation} ({})",
-        column_list(draft, &foreign.columns, dialect),
-        join(target.columns.iter().map(|column| ident(column, dialect)))
+        column_list(draft, &columns, dialect),
+        join(foreign.pairs.iter().map(|pair| ident(&pair.to, dialect)))
     );
     for (event, action) in [("DELETE", foreign.on_delete), ("UPDATE", foreign.on_update)] {
         if action != ReferentialAction::NoAction {

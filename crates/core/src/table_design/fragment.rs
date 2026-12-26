@@ -50,3 +50,69 @@ fn open_quote(text: &str, dialect: SqlDialect) -> bool {
         .last()
         .is_some_and(|last| last.is_word(&marked, MARK.trim_start()))
 }
+
+/// `text`에서 이름 앞의 `스키마.`을 뺀 글. 따옴표 안의 글(`'app.seq'::regclass`)도 뺀다. 같은 식을 다른 `search_path`로 읽은 두
+/// 글이 같은지 볼 때만 쓴다.
+pub(super) fn without_schemas(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let length = name_length(rest);
+        if length == 0 {
+            kept.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+        let (name, after) = rest.split_at(length);
+        rest = match after.strip_prefix('.') {
+            Some(named) if name_length(named) > 0 => named,
+            _ => {
+                kept.push_str(name);
+                after
+            }
+        };
+    }
+    kept
+}
+
+/// `text`가 이름으로 시작하면 그 길이. 아니면 0이다.
+fn name_length(text: &str) -> usize {
+    if let Some(quoted) = text.strip_prefix('"') {
+        // 이름 안의 `""`는 짝수로 이어진다. 닫는 따옴표 바로 뒤에는 따옴표가 없다.
+        let mut quotes = quoted.match_indices('"').peekable();
+        while let Some((at, _)) = quotes.next() {
+            if quotes.next_if(|(next, _)| *next == at + 1).is_none() {
+                return at + 2;
+            }
+        }
+        return 0;
+    }
+    if !text.starts_with(|ch: char| ch.is_alphabetic() || ch == '_') {
+        return 0;
+    }
+    text.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+        .unwrap_or(text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_schemas;
+
+    #[test]
+    fn schemas_are_left_out() {
+        for (with, without) in [
+            ("app.mood[]", "mood[]"),
+            ("\"내 \"\"앱\"\"\".\"My.Type\"", "\"My.Type\""),
+            (
+                "nextval('app.users_id_seq'::regclass)",
+                "nextval('users_id_seq'::regclass)",
+            ),
+            ("app.f(1.5, x) + 2.25", "f(1.5, x) + 2.25"),
+            ("numeric(12,2)", "numeric(12,2)"),
+            ("'끝.'::text", "'끝.'::text"),
+            ("\"안 닫힘", "\"안 닫힘"),
+        ] {
+            assert_eq!(without_schemas(with), without);
+        }
+    }
+}

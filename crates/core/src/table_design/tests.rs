@@ -2,8 +2,8 @@
 
 use super::{
     ColumnId, ColumnShape, DefaultConstraint, DefaultShape, DraftProblem, DropTarget, EditScope,
-    ForeignDraft, FragmentPlace, FragmentProblem, IndexKind, KeptAttributes, KeyDraft, KeySpec,
-    MoveStep, NamedBy, Numbering, ReferentialAction, ShapeValue, TableDesign, TableDraft,
+    ForeignDraft, ForeignPair, FragmentPlace, FragmentProblem, IndexKind, KeptAttributes, KeyDraft,
+    KeySpec, MoveStep, NamedBy, Numbering, ReferentialAction, ShapeValue, TableDesign, TableDraft,
     TableShape, alter_table_sql, can_drop, create_table_sql, drop_sql, rename_relation_sql,
     shown_columns,
 };
@@ -52,12 +52,12 @@ fn orders(dialect: SqlDialect) -> TableDraft {
         KeyDraft {
             name: "to_user".into(),
             spec: KeySpec::Foreign(ForeignDraft {
-                columns: vec![user],
-                target: ForeignTarget {
-                    schema: "app".into(),
-                    relation: "User".into(),
-                    columns: ["id".into()].into(),
-                },
+                schema: "app".into(),
+                relation: "User".into(),
+                pairs: vec![ForeignPair {
+                    from: Some(user),
+                    to: "id".into(),
+                }],
                 on_delete: ReferentialAction::Cascade,
                 on_update: ReferentialAction::NoAction,
             }),
@@ -379,9 +379,10 @@ fn many_changes_run_in_an_order_that_works() {
              ADD COLUMN price int,\n    \
              ADD PRIMARY KEY (name),\n    \
              ADD UNIQUE INDEX `by price` (price),\n    \
-             COMMENT = '',\n    \
-             RENAME TO app.goods"
-                .into()
+             COMMENT = ''"
+                .into(),
+            // 타입을 바꾸는 문장에서 이름까지 바꾸면 MariaDB가 외래 키를 잃는다.
+            "ALTER TABLE app.items RENAME TO app.goods".into()
         ])
     );
     assert_eq!(
@@ -512,6 +513,10 @@ fn incomplete_drafts_are_refused() {
     // 열을 지우면 그 열을 쓰던 새 제약에서도 빠진다.
     assert_eq!(
         refused(|draft| draft.remove_column(draft.columns[1].id)),
+        Err(DraftProblem::ForeignColumns)
+    );
+    assert_eq!(
+        refused(|draft| draft.remove_column(draft.columns[2].id)),
         Err(DraftProblem::NoKeyColumns)
     );
 }
@@ -563,6 +568,79 @@ fn sqlite_refuses_what_it_cannot_do() {
     );
 }
 
+/// 값이 없는 속성 뒤의 주석도 읽는다.
+#[test]
+fn comments_after_invisible_are_read() {
+    let shown = "CREATE TABLE `t` (\n  \
+        `a` char(36) DEFAULT uuid() INVISIBLE COMMENT '숨김',\n  \
+        `b` int(11) INVISIBLE\n)";
+    let columns = shown_columns(shown).expect("읽는다");
+    let read: Vec<_> = columns
+        .iter()
+        .map(|column| (column.comment.as_deref(), &*column.kept.attributes))
+        .collect();
+    assert_eq!(read, [(Some("숨김"), "INVISIBLE"), (None, "INVISIBLE")]);
+}
+
+/// `SQL Server`는 리터럴 안의 `\\`와 줄바꿈을 함께 지우고, 프로시저의 인자에는 식을 받지 않는다.
+#[test]
+fn sql_server_comments_keep_backslash_and_newline() {
+    let mut draft = TableDraft::new("t");
+    let id = draft.add_column();
+    let column = draft.column_mut(id).expect("방금 더한 열");
+    (column.name, column.type_text) = ("a".into(), "int".into());
+    draft.comment = "가\\\n".into();
+    let made = create_table_sql("dbo", &draft, SqlDialect::SqlServer).expect("만든다");
+    assert_eq!(
+        made.statements[1],
+        "EXEC sp_executesql N'DECLARE @text nvarchar(4000) = CAST(0x00ac5c000a00 AS nvarchar(max)); \
+         EXEC sp_addextendedproperty N''MS_Description'', @text, N''SCHEMA'', N''dbo'', N''TABLE'', N''t'''"
+    );
+}
+
+/// `MySQL`은 외래 키에 든 열의 이름 바꾸기를 테이블을 다시 만드는 변경과 한 문장에서 받지 않는다.
+#[test]
+fn mysql_renames_key_columns_first() {
+    let rename = |draft: &mut TableDraft| draft.columns[2].name = "cost".into();
+    let retype = |draft: &mut TableDraft| draft.columns[2].type_text = "bigint".into();
+    assert_eq!(
+        altered(MY, rename),
+        Ok(vec![
+            "ALTER TABLE app.items RENAME COLUMN price TO cost".into()
+        ])
+    );
+    assert_eq!(
+        altered(MY, |draft| {
+            rename(draft);
+            retype(draft);
+        }),
+        Ok(vec![
+            "ALTER TABLE app.items RENAME COLUMN price TO cost".into(),
+            "ALTER TABLE app.items MODIFY COLUMN cost bigint DEFAULT 0".into(),
+        ])
+    );
+    // 키에 들지 않은 열이면 한 문장이라 모두 되거나 하나도 되지 않는다.
+    assert_eq!(
+        altered(MY, |draft| {
+            draft.columns[3].name = "seen".into();
+            retype(draft);
+        }),
+        Ok(vec![
+            "ALTER TABLE app.items\n    \
+             MODIFY COLUMN price bigint DEFAULT 0,\n    \
+             RENAME COLUMN changed TO seen"
+                .into()
+        ])
+    );
+    // 지울 열의 이름을 쓰면 먼저 바꿀 수 없다.
+    let reused = altered(MY, |draft| {
+        draft.remove_column(draft.columns[3].id);
+        draft.columns[2].name = "changed".into();
+        retype(draft);
+    });
+    assert_eq!(reused.map(|sql| sql.len()), Ok(1));
+}
+
 /// 속성을 잃을 열은 이름만 바꾼다.
 #[test]
 fn name_only_columns_keep_their_definition() {
@@ -576,6 +654,33 @@ fn name_only_columns_keep_their_definition() {
         alter_table_sql(&design, &draft, MS),
         Err(DraftProblem::Unsupported)
     );
+
+    // MySQL은 주석만 바꿔도 정의를 다시 적는다. 계산식을 모르는 채 적으면 보통 열이 된다.
+    let mut draft = design.draft();
+    draft.columns[1].comment = "제목".into();
+    assert_eq!(
+        alter_table_sql(&design, &draft, MY),
+        Err(DraftProblem::Unsupported)
+    );
+    assert!(alter_table_sql(&design, &draft, PG).is_ok());
+}
+
+/// 되살린 열은 처음 자리로 돌아가고 바꾼 것이 없는 열이 된다.
+#[test]
+fn removed_columns_can_be_restored() {
+    let design = items();
+    let mut draft = design.draft();
+    let price = draft.columns[2].id;
+    draft.columns[2].name = "cost".into();
+    let added = add(&mut draft, "extra", "int");
+    draft.remove_column(price);
+    draft.remove_column(draft.columns[2].id);
+    assert_eq!(draft.restore_column(&design, 2), Some(price));
+    assert_eq!(draft.restore_column(&design, 2), Some(price));
+    draft.restore_column(&design, 3);
+    assert_eq!(draft.columns.last().map(|column| column.id), Some(added));
+    draft.remove_column(added);
+    assert_eq!(draft.columns, design.draft().columns);
 }
 
 #[test]
@@ -822,4 +927,34 @@ fn mysql_keeps_every_attribute() {
           CHANGE COLUMN j k longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL \
           CHECK (json_valid(`k`))"]
     );
+}
+
+/// 고치는 창을 연 뒤 다른 곳에서 바뀌었는지 본다. `PostgreSQL`의 스키마 표기만 다르면 바뀐 것이 아니다.
+#[test]
+fn changed_structure_is_noticed() {
+    let shape = |type_text: &str, default: &str| {
+        let shape = TableShape {
+            comment: None,
+            columns: vec![ColumnShape {
+                name: "a".into(),
+                type_text: type_text.into(),
+                nullability: Nullability::Nullable,
+                key: ColumnKey::Plain,
+                value: ShapeValue::Given(Some(DefaultShape {
+                    text: default.into(),
+                    constraint: None,
+                })),
+                comment: None,
+                kept: KeptAttributes::default(),
+                scope: EditScope::Whole,
+            }],
+        };
+        TableDesign::new(("app", "t"), shape, Vec::new(), Vec::new())
+    };
+    let first = shape("app.mood", "'ok'::app.mood");
+    let elsewhere = shape("mood", "'ok'::mood");
+    assert!(first.is_same(&elsewhere, PG));
+    assert!(!first.is_same(&elsewhere, MY), "MySQL은 글자까지 견준다");
+    assert!(!first.is_same(&shape("text", "'ok'::text"), PG));
+    assert!(!first.is_same(&shape("mood", "'bad'::mood"), PG));
 }
