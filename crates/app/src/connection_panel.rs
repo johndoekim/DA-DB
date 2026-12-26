@@ -5,15 +5,16 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use dadb_config::{
     ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId, FolderItem,
     MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
-    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, SqlDialect, Text, TlsFailure,
-    TlsMode, TransactionStatus, Transport, display_label, plural, preview_select, qualified_name,
-    quote_identifier, scoped_name, table_select, tr, tr_format,
+    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, RelationKind, SqlDialect,
+    StatementKind, Text, TlsFailure, TlsMode, TransactionStatus, Transport, display_label, plural,
+    preview_select, qualified_name, quote_identifier, scoped_name, table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -106,7 +107,8 @@ const ROW_HEIGHT_HINT: Pixels = px(24.);
 const MENU_OPEN_DATA: Text = Text::new("데이터 보기", "View data");
 const MENU_COPY_NAME: Text = Text::new("이름 복사", "Copy name");
 const MENU_INSERT_NAME: Text = Text::new("이름 넣기", "Insert name");
-const MENU_INSERT_SELECT: Text = Text::new("SELECT 넣기", "Insert SELECT");
+/// 문장을 고르는 하위 메뉴(#164).
+const MENU_INSERT_SQL: Text = Text::new("SQL 넣기", "Insert SQL");
 const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
 const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
@@ -204,6 +206,8 @@ pub enum PanelEvent {
         sql: String,
         dialect: SqlDialect,
     },
+    /// 테이블 문장의 틀을 에디터의 커서가 있는 문장 뒤에 넣는다(#164).
+    InsertTemplate(TemplateRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// DBeaver 연결 가져오기 대화상자를 연다(#74).
@@ -212,6 +216,15 @@ pub enum PanelEvent {
     Collapse,
     /// 접은 폴더([`ConnectionPanel::collapsed_folders`])가 바뀌었다(#123).
     FoldersChanged,
+}
+
+/// 틀을 만들 문장과 테이블.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateRequest {
+    pub live: LiveKey,
+    pub kind: StatementKind,
+    pub schema: Arc<str>,
+    pub relation: Arc<str>,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -1852,19 +1865,49 @@ impl ConnectionPanel {
         self.model(live)
     }
 
-    /// 관계의 미리 보기 `SELECT`와 그 방언. 관계가 아니면 `None`이다.
-    fn preview_text(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<(String, SqlDialect)> {
-        let model = self.model(live)?.read(cx);
+    /// `SQL 넣기` 하위 메뉴의 항목(#164): 문장 이름과 그 요청. 관계가 아니면 비어 있다. 구체화 뷰는 행을 바꿀 수 없어 `SELECT`만
+    /// 있다.
+    fn statement_items(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Vec<(&'static str, PanelEvent)> {
+        let Some(model) = self.model(live) else {
+            return Vec::new();
+        };
+        let model = model.read(cx);
         let tree = model.tree();
         let node = tree.node(id);
-        let (NodeKind::Relation(_), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
-            return None;
+        let (NodeKind::Relation(kind), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
+            return Vec::new();
         };
-        let dialect = model.dialect();
-        Some((
-            preview_select(&tree.node(schema).name, &node.name, dialect),
+        let (schema, dialect) = (&*tree.node(schema).name, model.dialect());
+        let select = PanelEvent::InsertSelect {
+            sql: preview_select(schema, &node.name, dialect),
             dialect,
-        ))
+        };
+        let mut items = vec![("SELECT", select)];
+        if *kind != RelationKind::MaterializedView {
+            let (schema, relation) = (Arc::<str>::from(schema), Arc::<str>::from(&*node.name));
+            items.extend(
+                [
+                    ("INSERT", StatementKind::Insert),
+                    ("UPDATE", StatementKind::Update),
+                    ("DELETE", StatementKind::Delete),
+                ]
+                .map(|(name, kind)| {
+                    let request = TemplateRequest {
+                        live,
+                        kind,
+                        schema: Arc::clone(&schema),
+                        relation: Arc::clone(&relation),
+                    };
+                    (name, PanelEvent::InsertTemplate(request))
+                }),
+            );
+        }
+        items
     }
 
     /// 관계의 데이터를 여는 요청(#154). 관계가 아니면 `None`이다.
@@ -2486,7 +2529,9 @@ impl ConnectionPanel {
         let panel = entity.downgrade();
         div()
             .child(row)
-            .context_menu(move |menu, _, cx| node_menu(menu, &panel, (live, id), fold, cx))
+            .context_menu(move |menu, window, cx| {
+                node_menu(menu, &panel, (live, id), fold, window, cx)
+            })
             .into_any_element()
     }
 
@@ -2525,7 +2570,7 @@ fn toggle_space() -> AnyElement {
     div().w(TOGGLE_WIDTH).flex_none().into_any_element()
 }
 
-/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, `SELECT` 넣기, 정보 보기, DDL 보기,
+/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), 정보 보기, DDL 보기,
 /// 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
 /// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
 /// 복사하거나 보이기만 한다.
@@ -2534,6 +2579,7 @@ fn node_menu(
     panel: &WeakEntity<ConnectionPanel>,
     (live, id): (LiveKey, NodeId),
     fold: Fold,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(entity) = panel.upgrade() else {
@@ -2542,7 +2588,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, preview, inspect) = {
+    let (database, data, name, unnamed, statements, inspect) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2550,7 +2596,7 @@ fn node_menu(
             view.data_request(live, id, cx),
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
-            view.preview_text(live, id, cx),
+            view.statement_items(live, id, cx),
             view.inspect_request(live, id, cx),
         )
     };
@@ -2583,9 +2629,16 @@ fn node_menu(
     } else if unnamed {
         menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME.get()).disabled(true));
     }
-    if let Some((sql, dialect)) = preview {
-        let insert = PanelEvent::InsertSelect { sql, dialect };
-        menu = menu.item(PopupMenuItem::new(MENU_INSERT_SELECT.get()).on_click(emit(insert)));
+    if !statements.is_empty() {
+        let panel = panel.clone();
+        menu = menu.submenu(MENU_INSERT_SQL.get(), window, cx, move |menu, _, _| {
+            statements.iter().fold(menu, |menu, (name, insert)| {
+                let (panel, insert) = (panel.clone(), insert.clone());
+                menu.item(PopupMenuItem::new(*name).on_click(move |_, _, cx| {
+                    panel.update(cx, |_, cx| cx.emit(insert.clone())).ok();
+                }))
+            })
+        });
     }
     if let Some(request) = inspect {
         if request.tab == ObjectTab::Columns {

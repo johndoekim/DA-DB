@@ -33,6 +33,11 @@ impl CellBlock {
         self.cols.len()
     }
 
+    /// 결과 열 번호(보이는 순서).
+    pub fn cols(&self) -> &[usize] {
+        &self.cols
+    }
+
     /// 셀 수.
     pub fn len(&self) -> usize {
         self.shown.len() * self.cols.len()
@@ -40,12 +45,35 @@ impl CellBlock {
 
     /// 보이는 `row`행의 값(고친 값까지). 값이 없는 칸은 `None`이다.
     pub fn row(&self, row: usize) -> impl Iterator<Item = Option<&Value>> {
-        let received = self.view.received(row, self.rows.row_count());
-        self.cols.iter().map(move |&col| {
-            received.and_then(|row| {
-                overlaid(self.edits.as_ref(), row, col).or_else(|| self.rows.cell(row, col))
-            })
-        })
+        let received = self.received(row);
+        self.cols
+            .iter()
+            .map(move |&col| received.and_then(|row| self.at(row, col)))
+    }
+
+    /// 보이는 `row`행, 결과 `col`열의 값(고친 값까지).
+    pub fn value(&self, row: usize, col: usize) -> Option<&Value> {
+        self.at(self.received(row)?, col)
+    }
+
+    /// 보이는 `row`행의 받은 값(결과 열 순서). 저장하지 않은 변경은 빠진다.
+    pub fn received_row(&self, row: usize) -> Option<&[Value]> {
+        self.rows.row(self.received(row)?)
+    }
+
+    /// 보이는 `row`행, 결과 `col`열에 저장하지 않은 변경이 있는지.
+    pub fn is_edited(&self, row: usize, col: usize) -> bool {
+        self.received(row)
+            .is_some_and(|row| overlaid(self.edits.as_ref(), row, col).is_some())
+    }
+
+    fn received(&self, row: usize) -> Option<usize> {
+        self.view.received(row, self.rows.row_count())
+    }
+
+    /// 받은 `row`행의 보이는 값.
+    fn at(&self, row: usize, col: usize) -> Option<&Value> {
+        overlaid(self.edits.as_ref(), row, col).or_else(|| self.rows.cell(row, col))
     }
 }
 

@@ -7,6 +7,7 @@ use dadb_config::PasswordStorage;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 
+use super::folders::pick_submenu;
 use super::{
     calls, catalog, connect_with, connected, editor_text, exists, expand_public, let_settle,
     loaded_schemas, menu_named, move_cursor, open_main_view, press, save_profile, settle, toggle,
@@ -126,7 +127,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "데이터 보기",
             "이름 복사",
             "이름 넣기",
-            "SELECT 넣기",
+            "SQL 넣기",
             "정보 보기",
             "DDL 보기",
             "새로고침"
@@ -153,7 +154,13 @@ fn one_undo_removes_an_insert(cx: &mut TestAppContext) {
     type_sql(cx, handle, &view, "SELECT 1");
     let_settle(cx);
     move_cursor(cx, handle, &view, 0, 0);
-    menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
+    pick_submenu(
+        cx,
+        handle,
+        ("tree-node", orders as usize),
+        "SQL 넣기",
+        "SELECT",
+    );
     settle(cx, |cx| {
         editor_text(cx, &view) == "SELECT 1;\nSELECT * FROM public.orders LIMIT 200;"
     });

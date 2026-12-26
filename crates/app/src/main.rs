@@ -32,6 +32,7 @@ mod history_view;
 mod history_writer;
 mod host_key_dialog;
 mod import_dialog;
+mod inquiry;
 mod io_worker;
 mod kit;
 mod language;
