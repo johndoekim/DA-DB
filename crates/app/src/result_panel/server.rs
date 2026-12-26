@@ -65,7 +65,7 @@ impl ServerRun {
 impl ResultPanel {
     /// 보이는 마지막 결과의 문장을 감싸 서버에서 다시 정렬하고 필터할 수 있으면 `true`. 실행 중이면 `false`다. 문장은
     /// 결과마다 한 번만 읽는다.
-    fn can_query_on_server(&mut self, cx: &App) -> bool {
+    pub(super) fn can_query_on_server(&mut self, cx: &App) -> bool {
         if self.shown != ShownTab::Live || self.live_part > 0 {
             return false;
         }
@@ -149,7 +149,7 @@ impl ResultPanel {
     }
 
     /// 마지막 결과의 열. 서버에 건 것이 실패해 결과가 없으면 걸 때의 열이다(조건을 뺄 수 있게).
-    fn server_columns(&self, cx: &App) -> Arc<[ColumnInfo]> {
+    pub(super) fn server_columns(&self, cx: &App) -> Arc<[ColumnInfo]> {
         let shown = self.live.read(cx).delegate().rows.shared_columns();
         match &self.result_base {
             Some(base) if shown.is_empty() => Arc::clone(&base.run.columns),

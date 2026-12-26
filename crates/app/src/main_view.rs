@@ -12,8 +12,8 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
-    MessageTail, QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus, plural,
-    statements_to_run, tr, tr_format,
+    MessageTail, QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus,
+    changes_session, plural, statements_to_run, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
 use gpui_kit::component::dialog::DialogFooter;
@@ -67,7 +67,7 @@ use crate::import_dialog::{ImportRequest, OnImported, open_import_dialog};
 use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
-    SaveCommand, ServerRunRequested, TransactionCommand, connect_plan, tab_counts,
+    SaveCommand, ServerRunRequested, SessionSettings, TransactionCommand, connect_plan, tab_counts,
 };
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
@@ -111,6 +111,7 @@ use crate::window_place::saved_place;
 mod crash_note;
 mod header;
 mod linked;
+mod total;
 mod update_note;
 
 use header::{HeaderContent, WorkHeader};
@@ -653,6 +654,7 @@ impl MainView {
             WorkspaceEvent::LinkedRows(tab, request) => {
                 self.find_linked(*tab, request.clone(), window, cx);
             }
+            WorkspaceEvent::Total(tab) => self.count_total(*tab, cx),
             WorkspaceEvent::SaveEdits(tab) => self.save_edits(*tab, window, cx),
             WorkspaceEvent::ExportChosen(export) => self.keep_export(*export, cx),
         }
@@ -2092,6 +2094,13 @@ impl MainView {
         let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
             connection = live.label.name.clone().into();
+            // 실패하거나 취소할 수도 있지만, 문장의 어디까지 했는지는 알 수 없다.
+            if live.settings == SessionSettings::AsConnected
+                && let Some(dialect) = live.session.as_ref().map(Session::dialect)
+                && statements.iter().any(|sql| changes_session(sql, dialect))
+            {
+                live.settings = SessionSettings::Changed;
+            }
             live.last_run = Some(LastRun {
                 run,
                 tab,
@@ -2647,6 +2656,7 @@ impl MainView {
                 let (transport, access) = (session.transport(), session.access());
                 let (dialect, commit) = (session.dialect(), session.commit_mode());
                 let model = cx.new(|cx| CatalogModel::new(catalog, dialect, cx));
+                live.settings = SessionSettings::AsConnected;
                 live.session = Some(session);
                 live.catalog = Some(model.clone());
                 live.events = Some(cx.spawn_in(window, async move |this, cx| {
@@ -4832,6 +4842,7 @@ mod tests {
     mod range;
     mod release;
     mod reuse;
+    mod selection_stats;
     mod server_filter;
     mod server_messages;
     mod server_sort;
@@ -4843,6 +4854,7 @@ mod tests {
     mod switch;
     mod tabs;
     mod toolbar;
+    mod total_rows;
     mod tree_gaps;
     mod tree_objects;
     mod update_note;

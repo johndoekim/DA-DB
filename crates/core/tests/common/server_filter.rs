@@ -5,7 +5,7 @@ mod read;
 use dadb_core::{
     ColumnInfo, Connection, FilterOp, ResultRows, RowFilter, ServerMatching, ServerView,
     ServerViewGap, SortDirection, SqlDialect, UtcOffsetSource, Value, filter_order,
-    server_view_sql,
+    server_count_sql, server_view_sql,
 };
 
 pub use read::read;
@@ -39,6 +39,23 @@ pub async fn differences(
 ) -> (Vec<String>, Vec<String>) {
     let rows = read(conn, base).await;
     let columns = rows.columns();
+    // 전체 행 수를 세는 글(#160)도 여기서 함께 본다. 첫 열이 2 이상이면 한 행이 준다.
+    let from_second = RowFilter::new(0, FilterOp::GreaterOrEqual, "2", columns[0].kind)
+        .expect("첫 열은 행 번호다");
+    for (filters, expected) in [
+        (vec![], rows.row_count()),
+        (vec![from_second], rows.row_count() - 1),
+    ] {
+        let sql = server_count_sql(base, dialect, columns, &filters, zone)
+            .unwrap_or_else(|gap| panic!("셀 수 있어야 한다: {gap:?}\n{base}"));
+        let count = read(conn, &sql).await;
+        let expected = Value::Int(i64::try_from(expected).expect("행 수가 i64에 들어간다"));
+        assert_eq!(
+            (count.row_count(), count.cell(0, 0)),
+            (1, Some(&expected)),
+            "{sql}"
+        );
+    }
     let (mut differing, mut refused) = (Vec::new(), Vec::<String>::new());
     for (col, info) in columns.iter().enumerate() {
         let mut operands: Vec<String> = column(&rows, col)

@@ -455,6 +455,14 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
     - 서버에 건 것은 `ServerRun`(원래 문장, 열, `ServerView`, 견주는 규칙) 하나가 든다. 실행, 다시 걸기, 다시 실행해 내보내기가 이 값을 함께 쓴다. 서버에 건 조건은 거르기 줄 자리에 `서버 · 이름 조건 값` 칩으로 보이고, `×`를 누르면 그 조건 없이 다시 실행한다. 남은 것이 없으면 원래 문장 그대로다. 받은 결과에 더 걸어 다시 보내면 감싼 글이 아니라 원래 문장에 앞 조건과 함께 건다. 실행이 실패해도 칩은 남아 조건을 뺄 수 있다.
     - 실행은 `ServerRunRequested` → `WorkspaceEvent::ServerRun` → `MainView::run_on_server`가 감싼 글 전체를 고른 것으로 `request_run`에 보낸다. 읽기 전용 판정, 다른 탭 실행 중 알림, 잃는 작업 확인, 위험한 SQL 확인을 에디터 실행과 같게 거친다. 에디터 글은 그대로이고, 감싼 글이 실패해도 에러 위치로 커서를 옮기지 않는다(`RunOrigin::Server`). 결과 탭 이름은 원래 문장으로 짓는다(감싼 머리가 이름 글자를 다 차지한다). 실행 기록에는 서버에 보낸 감싼 글이 남는다. 네 DB가 감싼 글(`SELECT`, `VALUES`, MySQL `TABLE`·`VALUES ROW`, `WITH`)을 받는 것은 드라이버 통합 테스트(`server_sort_sql_runs*`, SQL Server는 `server_sorts_and_filters`)가 본다.
     - 탭 안내에 `서버에서 필터하고 정렬했습니다(id 내림차순)`처럼 서버가 건 것을 보인다. 받은 행을 다시 정렬하면 정렬은 말하지 않고 필터만 남긴다. 앱 안의 거르기와 다른 행이 걸릴 수 있으면(`ServerMatching::DatabaseRules`) `글자와 날짜는 DB 규칙으로 비교합니다`를 붙인다. 고정 탭도 이 안내를 든다. 칩은 다시 실행할 수 있는 마지막 결과에만 있다.
+- **고른 셀의 통계**(#160, 셈은 core `stats.rs`, 화면은 `app/src/result_panel/stats.rs`): 셀 둘 이상을 범위로 고르거나 열을 고르면 셀 수, 합계, 평균, 최소, 최대를 상태 글과 같은 줄에 보인다. 누르면 쉼표를 뺀 값을 복사한다. 정한 이유와 검토한 안은 [Task #160 수행계획서](../plans/task_160.md)에 있다.
+  - 수(`Int`, `Float`, `Decimal`)만 셈한다. 글자로 온 수, 불린, NULL은 셀 수에만 든다. 셈한 수가 셀 수와 다르면 `셀 12개 · 숫자 4개`로 함께 보인다. 수가 없고 모두 같은 종류의 날짜나 시각이면 최소와 최대만 보인다.
+  - 수는 십진수 그대로 더한다(`ExactSum`: 9자리씩 나눈 `i64` 칸에 올림을 미루고 더한다). `f64`로 더하면 큰 정수와 소수가 틀린다. 실수가 섞이면 보이는 값(`0.1`)을 더한 뒤 한 번만 어림한다.
+  - 보이는 값으로 셈한다. 저장하지 않은 편집은 넣고 저장하지 않은 새 행은 뺀다. 복사와 같은 셀 묶음(`CellBlock`)을 읽는다.
+  - 그릴 때마다 고른 것, 받은 행 수, 보이는 순서, 편집이 바뀌었는지만 견준다(`ResultPanel::sync_stats`). 2,000셀까지는 그 자리에서, 넘으면 백그라운드에서 셈하고, 고른 것이 바뀌면 8,192셀마다 쉬는 자리에서 멈춘다.
+- **전체 행 수**(#160, `app/src/result_panel/total.rs`, `app/src/main_view/total.rs`): 다 받지 않은 결과이고 문장을 감쌀 수 있으면(`can_query_on_server`) `전체 행 수` 단추가 있다. 누르면 `server_count_sql`의 글을 **트리 연결**에서 실행한다(`LoadTarget::RowCount`). 보던 결과는 열린 채라 이어서 받을 수 있다. 세는 동안 트리와 자동완성은 기다린다. `세기 취소`, 새 실행, 연결 바꿈, 탭 닫기가 서버의 조회를 취소한다.
+  - 트리 연결에는 에디터 연결의 세션 설정과 임시 테이블이 없다. 연결한 뒤 그것을 바꾸는 문장(`changes_session`)을 실행했으면 세지 않고 이유를 알린다(`LiveConnection::settings`). 다시 연결하면 풀린다. 문장이 실패했어도 바뀐 것으로 본다.
+  - 센 범위를 함께 보인다(`CountScope`). 트랜잭션이 열려 있으면 `(커밋하지 않은 변경 제외)`, SQL Server는 늘 `(커밋하지 않은 행 포함)`이다. SQL Server의 트리 연결은 잠금을 기다리지 않으려고 `READ UNCOMMITTED`로 읽는다.
 - **거르기**(#67, 조건은 core `filter.rs`, 거르기 줄은 `app/src/result_filter.rs`): 받은 행 중 조건을 모두 맞는 행만 보인다. 정한 이유와 검토한 안은 [Task #67 수행계획서](../plans/task_67.md)에 있다.
   - 조건은 열 하나, 종류 하나(`=`, `≠`, `포함`, `포함 안 함`, `<`, `≤`, `>`, `≥`, `NULL`, `NULL 아님`), 값이다. 여러 조건은 모두 맞아야 한다. core `RowFilter`가 만들 때 값을 한 번 읽어 둔다(수, 소문자). 값이 필요한 조건에 빈 값을 넣거나, 수 열을 크기로 견주는데 수가 아닌 값을 넣으면 만들지 않고 까닭을 줄에 보인다(`FilterError`). core는 `=`·`≠`에 빈 글자를 받는다. 빈 글자 셀의 `이 값으로 거르기`·`이 값 빼고`가 쓴다. 줄에서는 빈 값을 실수로 보고 받지 않는다. 칩은 빈 글자를 `""`로 보인다.
   - 판정은 셀에 보이는 글자(`Value::write_plain`, 복사·CSV와 같은 글자)로 한다. 수끼리는 수로 견주고(`1`과 `1.00`이 같다), 그 밖은 코드 포인트 순서다. 날짜·시각은 글자 순서라 앞부분만 넣어도 된다(`≥ 2024-01`). `=`는 대소문자를 가리고 `포함`은 가리지 않는다. NULL은 `NULL` 조건에만 맞는다(SQL처럼 `≠`, `포함 안 함`에도 빠진다).
@@ -1206,6 +1214,8 @@ check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없�
   - 조건의 열은 `dadb_result."이름"`으로 가리킨다. SQLite는 별칭이 없고 이름이 맞지 않는 큰따옴표를 글자로 읽어 에러 없이 틀린 결과를 준다. 이름이 겹치는 열의 조건은 옮기지 않는다.
   - `=`·`≠`와 크기 조건은 열의 타입으로, `포함`은 화면 글자에 가깝게 바꾼 글자로 견준다. 열 종류마다의 규칙은 [Task #159 수행계획서](../plans/task_159.md) 3.2절에 있다. 앱 안의 거르기(`RowFilter`)와 다른 행이 걸릴 수 있으면 `ServerMatching::DatabaseRules`다. 네 드라이버의 `server_filter_matches_app_filter`(SQL Server는 `server_sorts_and_filters`)가 열 종류와 조건마다 두 결과를 견준다(`crates/core/tests/common/server_filter.rs`).
   - 시간대가 있는 열은 날짜로 견주는 조건만 옮긴다. 서버가 만드는 글자는 세션의 시간대를 따라 화면 글자(PC의 시간대)와 다르다. 날짜는 PC의 시간대로 읽어 UTC 차이를 붙여 보낸다.
+- `server_count_sql(sql, dialect, columns, filters, zone)`(#160): 같은 문장을 감싸 행 수를 세는 글(`SELECT COUNT(*) FROM (…) AS dadb_result WHERE …`)이다. SQL Server는 21억 행을 넘을 수 있어 `COUNT_BIG(*)`이다.
+- `changes_session(sql, dialect)`(#160, `sql_check/session_state.rs`): 다른 연결에서는 보이지 않는 세션 상태를 바꾸는 문장이 있는지. 임시 테이블, `SET`·`USE`·`RESET`, `set_config(…)`, `ATTACH` 등이다. 트랜잭션의 설정과 지역 변수는 뺀다. 프로시저나 함수 안에서 바꾸는 것은 알 수 없다.
 - `source_relation(statement, dialect)`(#83, `sql_check/source.rs`): 문장 하나가 관계 하나만 읽으면(`SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`, `TABLE <이름>`) 그 이름 글자를 쓴 그대로(따옴표·스키마 포함) 돌려준다. 조인, 쉼표, 서브쿼리, 함수, `UNION`, `WITH`, `VALUES`, `FROM` 없는 `SELECT`, 여러 문장이면 `None`이다. SQL `INSERT` 내보내기의 테이블 이름 처음 값이다.
 - `find_risks(sql, dialect)`는 `Risk { kind, statement, at, target }`을 문장 순서대로 돌려준다. `statement`는 그 문장의 바이트 범위, `at`은 위험한 키워드(`UPDATE`·`DELETE`·`DROP`·`TRUNCATE`·`DO`, 열 지우기와 파티션은 `ALTER TABLE` 안의 `DROP`·`TRUNCATE`, MySQL `PREPARE … FROM '…'`은 문자열 안)의 바이트 위치(#75), `target`은 쓴 그대로의 대상 이름이다.
 

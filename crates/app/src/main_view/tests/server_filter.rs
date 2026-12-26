@@ -19,12 +19,12 @@ use crate::result_panel::ShownTab;
 const ROWS: &str = "select fake rows 2500";
 
 /// `id` 열(0번) 조건.
-fn id(op: FilterOp, operand: &str) -> RowFilter {
+pub(super) fn id(op: FilterOp, operand: &str) -> RowFilter {
     RowFilter::new(0, op, operand, ColumnKind::Int).expect("수 조건이다")
 }
 
 /// 보이는 탭의 받은 행에 조건을 건다.
-fn filter(
+pub(super) fn filter(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,
@@ -44,7 +44,7 @@ fn render(cx: &mut TestAppContext, handle: AnyWindowHandle) {
 }
 
 /// `button`을 누르고, 문장을 보내 첫 응답을 받을 때까지 돌린다. 보낸 글을 돌려준다.
-fn sends(
+pub(super) fn sends(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,

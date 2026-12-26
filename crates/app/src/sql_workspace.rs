@@ -32,6 +32,7 @@ use crate::io_worker::IoWorker;
 use crate::live::{LiveKey, RerunExportRequested, ServerRunRequested};
 use crate::result_panel::{
     EditSaveRequested, EditTargetNeeded, ExportChosen, LinkedRowsRequested, ResultPanel,
+    TotalNeeded,
 };
 use crate::sql_editor::{Edited, RunRequested, SqlEditor};
 use crate::sql_file::{
@@ -195,6 +196,8 @@ pub enum WorkspaceEvent {
     EditTarget(TabKey),
     /// 결과 패널이 고른 셀의 연결된 행을 찾아 달라고 했다(#158).
     LinkedRows(TabKey, LinkedRowsRequested),
+    /// 결과 패널이 전체 행 수를 세어 달라고 했다(#160).
+    Total(TabKey),
     /// 결과 패널이 변경을 저장해 달라고 했다(#71).
     SaveEdits(TabKey),
     /// 내보내기 창에서 고른 것을 앱 설정에 남긴다(#123).
@@ -1031,6 +1034,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, request: &LinkedRowsRequested, cx| {
                 cx.emit(WorkspaceEvent::LinkedRows(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, _: &TotalNeeded, cx| {
+                cx.emit(WorkspaceEvent::Total(key));
             }),
             cx.subscribe(&results, move |_, _, _: &EditSaveRequested, cx| {
                 cx.emit(WorkspaceEvent::SaveEdits(key));

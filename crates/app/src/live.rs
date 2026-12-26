@@ -170,6 +170,17 @@ pub struct LiveConnection {
     pub transaction_command: Option<TransactionCommand>,
     /// 답을 기다리는 셀 편집 저장(#71).
     pub saving: Option<SaveCommand>,
+    /// 연결한 뒤 세션 설정을 바꾸는 문장을 실행했는지(#160).
+    pub settings: SessionSettings,
+}
+
+/// 에디터 연결의 세션 설정(`search_path`, 고른 DB, 임시 테이블 등)이 연결할 때 그대로인지. 바뀌었으면 같은 문장이 트리
+/// 연결에서 다른 테이블이나 다른 행을 볼 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionSettings {
+    #[default]
+    AsConnected,
+    Changed,
 }
 
 impl LiveConnection {
@@ -185,6 +196,7 @@ impl LiveConnection {
             last_run: None,
             transaction_command: None,
             saving: None,
+            settings: SessionSettings::AsConnected,
         }
     }
 

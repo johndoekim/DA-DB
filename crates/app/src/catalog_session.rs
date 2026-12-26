@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnInfo, ColumnMeta, Connection, ConstraintKind, Ddl, DdlTarget, EditTarget, Link,
-    LinkedRelation, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, edit_relation,
-    edit_target, linked_relation, relation_links, row_keys,
+    ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, Ddl, DdlTarget, EditTarget,
+    Execution, Link, LinkedRelation, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect,
+    Tunnel, Value, edit_relation, edit_target, linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -72,6 +72,8 @@ pub enum LoadTarget {
         col: usize,
         dialect: SqlDialect,
     },
+    /// 결과의 전체 행 수(#160). `sql`은 한 행 한 열의 정수를 내는 글이다([`dadb_core::server_count_sql`]).
+    RowCount { sql: Arc<str> },
 }
 
 /// 객체 패널이 보이는 대상(#69). 트리 노드에서 만든다.
@@ -142,6 +144,8 @@ pub enum Loaded {
     EditTarget(Result<EditTarget, NotEditable>),
     /// 외래 키로 이어진 테이블들(#158). 테이블 열에서 온 열이 아니면 `None`이다.
     Links(Option<Box<LinksLoaded>>),
+    /// 센 행 수(#160).
+    RowCount(u64),
 }
 
 /// 결과의 셀이 온 테이블과, 그 테이블과 외래 키로 이어진 테이블들(#158).
@@ -397,7 +401,36 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_links(connection, columns, *col, *dialect)
             .await
             .map(Loaded::Links),
+        LoadTarget::RowCount { sql } => fetch_count(connection, sql).await.map(Loaded::RowCount),
     }
+}
+
+/// 행 수를 세는 글을 실행해 그 수를 읽는다.
+async fn fetch_count(connection: &mut dyn Connection, sql: &str) -> Result<u64, QueryError> {
+    let limit = ChunkLimit {
+        rows: 2,
+        bytes: 1024,
+    };
+    let mut count = None;
+    if let Execution::Rows(mut rows) = connection.execute(sql).await? {
+        // 끝까지 읽어 다음 조회가 남은 응답을 받지 않게 한다.
+        while let Some(chunk) = rows.next_chunk(limit).await? {
+            if let (None, Some(Value::Int(value))) =
+                (count, chunk.row(0).and_then(<[Value]>::first))
+            {
+                count = u64::try_from(*value).ok();
+            }
+        }
+    }
+    count.ok_or_else(|| {
+        QueryError::Unexpected(
+            tr!(
+                "행 수가 정수로 오지 않았습니다",
+                "The row count was not an integer"
+            )
+            .into(),
+        )
+    })
 }
 
 /// 결과의 `col`열이 온 테이블의 외래 키와 그 테이블을 참조하는 외래 키를 읽는다(core `links` 모듈의 차례).

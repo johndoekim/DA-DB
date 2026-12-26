@@ -21,6 +21,7 @@ mod message;
 mod paste;
 mod result;
 mod sql_check;
+mod stats;
 mod transaction;
 mod tunnel;
 mod value;
@@ -86,13 +87,15 @@ pub use result::{
     ResultRows, SortDirection,
 };
 pub use sql_check::{
-    ClientCopy, ColumnClauses, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql, ServerView,
-    ServerViewGap, SqlDialect, StatementInsertion, begins_implicitly, can_query_on_server,
-    client_copy, copy_layout, copy_source_query, create_index_terms, create_table_columns,
-    create_trigger_shape, find_risks, insert_after_statement, is_commit, is_read_only_sql,
-    is_undoable_read, lifts_read_only, mask_secrets, rename_module, server_view_sql,
-    source_relation, split_statements, statements_to_run,
+    ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,
+    ServerView, ServerViewGap, SqlDialect, StatementInsertion, begins_implicitly,
+    can_query_on_server, changes_session, client_copy, copy_layout, copy_source_query,
+    create_index_terms, create_table_columns, create_trigger_shape, find_risks,
+    insert_after_statement, is_commit, is_read_only_sql, is_undoable_read, lifts_read_only,
+    mask_secrets, rename_module, server_count_sql, server_view_sql, source_relation,
+    split_statements, statements_to_run,
 };
+pub use stats::{CellStats, NumberStats, StatsBuilder};
 pub use transaction::{CommitMode, EditTransaction, TransactionStatus, TransactionWatch};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{

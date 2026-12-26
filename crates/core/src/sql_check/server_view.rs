@@ -12,6 +12,7 @@ use crate::edit::{edit_value, write_compared};
 use crate::filter::{FilterOp, RowFilter};
 use crate::ident::quote_identifier;
 use crate::result::{ColumnInfo, ColumnKind, SortDirection};
+use crate::transaction::TransactionStatus;
 use crate::value::{TimestampTz, UtcOffsetSource, Value, display_float};
 use crate::{tr, tr_format};
 
@@ -117,15 +118,8 @@ pub fn server_view_sql(
             matching: ServerMatching::Same,
         });
     }
-    // 가운데 줄 주석이 `)`를 삼키지 않게 줄을 바꾼다.
-    let mut sql = format!("SELECT * FROM (\n{body}\n) AS {ALIAS}");
-    let mut matching = ServerMatching::Same;
-    for (index, filter) in view.filters.iter().enumerate() {
-        let condition = condition(filter, columns, dialect, zone)?;
-        sql.push_str(if index == 0 { " WHERE " } else { " AND " });
-        sql.push_str(&condition.sql);
-        matching = matching.max(condition.matching);
-    }
+    let ServerSql { mut sql, matching } =
+        wrapped("*", body, &view.filters, columns, dialect, zone)?;
     if let Some((col, direction)) = view.sort {
         if col >= columns.len() {
             return Err(ServerViewGap::Statement);
@@ -135,6 +129,73 @@ pub fn server_view_sql(
             SortDirection::Descending => "DESC",
         };
         let _ = write!(sql, " ORDER BY {} {order}", col + 1);
+    }
+    Ok(ServerSql { sql, matching })
+}
+
+/// `statement`의 결과 전체의 행 수를 세는 글(#160). `filters`가 있으면 맞는 행만 센다. 결과는 한 행 한 열이다.
+///
+/// # Errors
+///
+/// [`server_view_sql`]과 같다.
+pub fn server_count_sql(
+    statement: &str,
+    dialect: SqlDialect,
+    columns: &[ColumnInfo],
+    filters: &[RowFilter],
+    zone: &dyn UtcOffsetSource,
+) -> Result<String, ServerViewGap> {
+    let body = wrapped_body(statement, dialect, columns).ok_or(ServerViewGap::Statement)?;
+    let count = match dialect {
+        // `COUNT`는 `int`라 21억 행을 넘으면 실패한다.
+        SqlDialect::SqlServer => "COUNT_BIG(*)",
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => "COUNT(*)",
+    };
+    wrapped(count, body, filters, columns, dialect, zone).map(|server| server.sql)
+}
+
+/// 트리 연결에서 센 행 수([`server_count_sql`])에 든 것. 에디터 연결의 열린 트랜잭션에서 바꾼 것은 다른 연결에 보이지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountScope {
+    /// 커밋한 행. 에디터 연결에 열린 트랜잭션이 없어 다시 실행한 결과와 같다.
+    Committed,
+    /// 커밋한 행. 에디터 연결에 열린 트랜잭션이 있어, 거기서 바꾼 것은 들지 않았다.
+    WithoutOpenChanges,
+    /// 커밋하지 않은 행까지 셌다. SQL Server의 트리 연결은 잠금을 기다리지 않으려고 그렇게 읽는다.
+    WithUncommitted,
+}
+
+impl CountScope {
+    /// 에디터 연결의 트랜잭션이 `editor`일 때 트리 연결에서 세는 범위.
+    #[must_use]
+    pub fn of(dialect: SqlDialect, editor: TransactionStatus) -> Self {
+        match (dialect, editor) {
+            (SqlDialect::SqlServer, _) => Self::WithUncommitted,
+            (_, TransactionStatus::Idle) => Self::Committed,
+            (_, TransactionStatus::InTransaction | TransactionStatus::Failed) => {
+                Self::WithoutOpenChanges
+            }
+        }
+    }
+}
+
+/// `SELECT <select> FROM (문장) AS … [WHERE 조건 …]`.
+fn wrapped(
+    select: &str,
+    body: &str,
+    filters: &[RowFilter],
+    columns: &[ColumnInfo],
+    dialect: SqlDialect,
+    zone: &dyn UtcOffsetSource,
+) -> Result<ServerSql, ServerViewGap> {
+    // 가운데 줄 주석이 `)`를 삼키지 않게 줄을 바꾼다.
+    let mut sql = format!("SELECT {select} FROM (\n{body}\n) AS {ALIAS}");
+    let mut matching = ServerMatching::Same;
+    for (index, filter) in filters.iter().enumerate() {
+        let condition = condition(filter, columns, dialect, zone)?;
+        sql.push_str(if index == 0 { " WHERE " } else { " AND " });
+        sql.push_str(&condition.sql);
+        matching = matching.max(condition.matching);
     }
     Ok(ServerSql { sql, matching })
 }
