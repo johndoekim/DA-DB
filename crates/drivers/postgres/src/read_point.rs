@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dadb_core::{QueryError, TransactionStatus};
 
-use crate::connection::{PgConnection, from_server, settled};
+use crate::connection::{Asking, PgConnection, from_server, settled};
 use crate::error::query_error;
 
 /// 되돌리기를 다시 해 보는 횟수. 늦게 닿은 취소가 되돌리는 문장에 걸릴 수 있다.
@@ -77,7 +77,8 @@ impl ReadPoint {
 }
 
 impl PgConnection {
-    /// 문장 하나를 다 받았거나 에러로 끝났다. 취소됐으면 저장점으로 되돌리고, 붙잡아 둔 실패를 상태 칸에 보인다.
+    /// 문장 하나를 다 받았거나 에러로 끝났다. 취소됐으면 저장점으로 되돌리고, 붙잡아 둔 실패를 상태 칸에 보인다. 실행 계획을
+    /// 묻던 것(#163)이면 다른 에러도 되돌린다. 계획만 보려다 커밋하지 않은 변경을 잃지 않게 한다.
     ///
     /// 아직 응답이 남은 채 놓은 결과(값 해석 실패 등)와, 취소 뒤의 상태가 [`crate::ready::SETTLE_LIMIT`] 안에 오지 않은
     /// 읽기는 다음 문장 앞에서 되돌린다([`Self::undo_read`]). 그때까지 실패를 붙잡아 둔다.
@@ -85,7 +86,12 @@ impl PgConnection {
         if self.ready.is_abandoned() {
             return;
         }
-        if matches!(error, Some(QueryError::Cancelled)) {
+        let undoes = match error {
+            Some(QueryError::Cancelled) => true,
+            Some(_) => self.asking == Asking::Plan,
+            None => false,
+        };
+        if undoes {
             if !self.ready.is_settled() {
                 return;
             }

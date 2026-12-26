@@ -64,13 +64,13 @@ Get-FileHash .\DA-DB-<버전>-windows-x64-setup.exe
 3. 운영 데이터베이스라면 `운영 DB`와 `읽기 전용`을 켭니다.
 4. `저장`한 뒤 목록에서 두 번 눌러 연결합니다.
 5. 왼쪽 목록에서 테이블을 두 번 누르면 데이터가 새 탭에 열립니다. `Shift+Enter`는 이름만 에디터에 넣습니다.
-6. 에디터에 SQL을 쓰고 `실행`이나 `Ctrl+Enter`를 누르면 커서가 있는 문장을 실행합니다. `Alt+X`는 탭 전체를 실행합니다.
+6. 에디터에 SQL을 쓰고 `실행`이나 `Ctrl+Enter`를 누르면 커서가 있는 문장을 실행합니다. `Alt+X`는 탭 전체를 실행합니다. `Ctrl+Shift+E`는 문장을 실행하지 않고 실행 계획을 단계별 표로 보입니다.
 
 ![새 연결 창. DB, 연결 이름, 호스트, 사용자, 비밀번호와 운영 DB, 읽기 전용, 수동 커밋, TLS를 정한다](mydocs/images/readme-dialog.png)
 
 DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`로 연결을 옮길 수 있습니다.
 
-자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 연결된 행 열기 `F4`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
+자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 실행 계획 `Ctrl+Shift+E`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 연결된 행 열기 `F4`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
 
 ## 앱이 저장하는 것
 

@@ -13,9 +13,9 @@ use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
     CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
     Execution, GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
-    OriginName, OtherDatabases, QueryError, ReferencingKey, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
-    Transport, Value, is_commit, tr,
+    OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
+    TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -81,7 +81,13 @@ pub(crate) struct SqlServerConnection {
     /// 열린 트랜잭션의 번호. 요청마다 붙인다. 트랜잭션 밖이면 0이다.
     transaction_id: u64,
     transaction: Arc<TransactionWatch>,
+    /// 켜 둔(켜는 중인) 실행 계획 설정의 이름(#163). 다음 문장을 보내기 전에 끈다. `SHOWPLAN_ALL`이 켜져 있으면 서버는 어떤
+    /// 문장도 실행하지 않는다.
+    planning: Option<&'static str>,
 }
+
+/// 행마다 단계 하나인 계획의 열. 실행하며 잰 계획은 문장의 결과 뒤에 온다.
+const PLAN_COLUMN: &str = "StmtText";
 
 /// 문장들이 알려 준 영향받은 행 수의 합. 하나도 없으면 `None`이다.
 #[derive(Debug, Clone, Copy, Default)]
@@ -142,6 +148,13 @@ impl Ending {
     }
 }
 
+/// 취소 표시가 있을 때도 보낼지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendWhen {
+    NotCancelled,
+    Always,
+}
+
 /// 배치 메시지의 내용: 트랜잭션 번호가 든 머리글과 UTF-16 SQL.
 fn batch(sql: &str, transaction_id: u64) -> Vec<u8> {
     const HEADERS: u32 = 22;
@@ -179,6 +192,7 @@ impl SqlServerConnection {
             ending: Ending::default(),
             transaction_id: 0,
             transaction: Arc::new(TransactionWatch::new()),
+            planning: None,
         }
     }
 
@@ -203,8 +217,14 @@ impl SqlServerConnection {
             .and_then(|chunk| chunk.row(0).and_then(|row| row.first().cloned())))
     }
 
-    /// 남은 응답을 받아서 버리고 문장을 보낸다.
+    /// 켜 둔 실행 계획 설정을 끄고 문장을 보낸다.
     async fn start(&mut self, sql: &str) -> Result<(), QueryError> {
+        self.stop_planning().await?;
+        self.begin(sql).await
+    }
+
+    /// 남은 응답을 받아서 버리고 문장을 보낸다. 읽기 전용이면 머리글을 붙인다.
+    async fn begin(&mut self, sql: &str) -> Result<(), QueryError> {
         let guarded;
         let text = match self.access {
             AccessMode::ReadWrite => sql,
@@ -214,16 +234,60 @@ impl SqlServerConnection {
             }
         };
         self.discard().await?;
+        // 앞 결과를 버리는 동안 누른 취소는 이 문장의 것이다. 표시가 있으면 보내지 않고 취소로 끝낸다(27-12).
+        self.send(text, SendWhen::NotCancelled).await
+    }
+
+    /// 배치를 보낸다. 앞 응답은 다 읽었어야 한다.
+    async fn send(&mut self, text: &str, when: SendWhen) -> Result<(), QueryError> {
         let payload = batch(text, self.transaction_id);
         let mut link = self.link.lock().await;
-        // 앞 결과를 버리는 동안 누른 취소는 이 문장의 것이다. 표시가 있으면 보내지 않고 취소로 끝낸다(27-12).
-        if self.cancel.was_requested() {
+        if when == SendWhen::NotCancelled && self.cancel.was_requested() {
             return Err(QueryError::Cancelled);
         }
         // 여기서 버려지면 다음 문장이 마저 보내고 답을 받아서 버린다.
         self.response = Response::Sending;
         self.reader.next_message();
         link.send_batch(&payload).await.map_err(lost)
+    }
+
+    /// 실행 계획 설정을 켠다(#163). `SHOWPLAN_ALL`은 배치에 혼자 있어야 해서 읽기 전용의 머리글도 붙이지 않는다. 설정만 바꾸므로
+    /// 데이터를 쓰지 않는다.
+    async fn start_planning(&mut self, setting: &'static str) -> Result<(), QueryError> {
+        self.stop_planning().await?;
+        self.discard().await?;
+        // 보내다 버려져도 다음 문장이 끄게 먼저 적는다. 켜지지 않은 것을 꺼도 괜찮다.
+        self.planning = Some(setting);
+        let sql = format!("SET {setting} ON");
+        self.send(&sql, SendWhen::NotCancelled).await?;
+        self.finish(&sql).await
+    }
+
+    /// 켜 둔 실행 계획 설정을 끈다. 취소한 뒤의 문장도 제대로 실행되게 취소 표시가 있어도 보낸다.
+    async fn stop_planning(&mut self) -> Result<(), QueryError> {
+        let Some(setting) = self.planning else {
+            return Ok(());
+        };
+        self.discard().await?;
+        let sql = format!("SET {setting} OFF");
+        self.send(&sql, SendWhen::Always).await?;
+        self.finish(&sql).await?;
+        self.planning = None;
+        Ok(())
+    }
+
+    /// 방금 열린 결과의 스트림.
+    fn open_rows(&mut self, sql: &str) -> Execution<'_> {
+        let statement = Arc::new(DescribedStatement {
+            database: (*self.database.get()).into(),
+            sql: sql.into(),
+        });
+        Execution::Rows(Box::new(SqlServerResultStream {
+            columns: column_infos(&self.columns, Some(&statement)),
+            conn: self,
+            statement,
+            state: StreamState::Rows,
+        }))
     }
 
     /// 다음 토큰. 응답이 끝났으면 `None`이다. 읽다 만 행은 건너뛴다.
@@ -525,16 +589,7 @@ impl Connection for SqlServerConnection {
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
         self.start(sql).await?;
         if self.next_rows(sql).await? {
-            let statement = Arc::new(DescribedStatement {
-                database: (*self.database.get()).into(),
-                sql: sql.into(),
-            });
-            return Ok(Execution::Rows(Box::new(SqlServerResultStream {
-                columns: column_infos(&self.columns, Some(&statement)),
-                conn: self,
-                statement,
-                state: StreamState::Rows,
-            })));
+            return Ok(self.open_rows(sql));
         }
         // `BEGIN TRAN`을 겹쳐 썼으면 `COMMIT`은 안쪽 하나만 닫는다.
         let left_open = self.transaction_id != 0 && is_commit(sql, SqlDialect::SqlServer);
@@ -545,6 +600,36 @@ impl Connection for SqlServerConnection {
             } else {
                 CommandOutcome::Done
             },
+        })
+    }
+
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError> {
+        match mode {
+            PlanMode::Estimate => {
+                if self.access == AccessMode::ReadOnly {
+                    read_only::guarded(sql).map_err(QueryError::Server)?;
+                }
+                self.start_planning("SHOWPLAN_ALL").await?;
+                // 서버가 실행하지 않으므로 읽기 전용의 머리글을 붙이지 않는다. 붙이면 머리글의 계획도 온다.
+                self.send(sql, SendWhen::NotCancelled).await?;
+            }
+            PlanMode::Measure => {
+                self.start_planning("STATISTICS PROFILE").await?;
+                self.begin(sql).await?;
+            }
+        }
+        while self.next_rows(sql).await? {
+            if self
+                .columns
+                .iter()
+                .any(|column| *column.name == *PLAN_COLUMN)
+            {
+                return Ok(self.open_rows(sql));
+            }
+        }
+        Ok(Execution::Command {
+            rows_affected: None,
+            outcome: CommandOutcome::Done,
         })
     }
 

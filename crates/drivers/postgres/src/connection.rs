@@ -8,9 +8,9 @@ use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
     GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName,
-    OtherDatabases, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
-    ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch, Transport,
-    begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
+    OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch,
+    Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -31,6 +31,15 @@ use crate::ready::ReadyLog;
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
 pub(crate) const PREALLOC_MAX_ROWS: usize = 10_000;
 
+/// 지금(마지막) 문장으로 무엇을 묻는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asking {
+    /// 문장의 결과.
+    Result,
+    /// 문장의 실행 계획(#163).
+    Plan,
+}
+
 pub(crate) struct PgConnection {
     pub(crate) client: Client,
     pub(crate) cancel: Arc<PgCancelHandle>,
@@ -39,6 +48,7 @@ pub(crate) struct PgConnection {
     pub(crate) ready: Arc<ReadyLog>,
     /// 읽기 앞에 둔 저장점(`read_point.rs`, #122).
     pub(crate) read_point: ReadPoint,
+    pub(crate) asking: Asking,
     /// 커밋 방식(#63). 수동이면 트랜잭션 밖의 문장 앞에 `BEGIN`을 보낸다.
     commit: CommitMode,
     /// 실행 중에 온 서버 메시지(#155). 연결 작업이 넣는다.
@@ -71,6 +81,7 @@ impl PgConnection {
             transport,
             ready,
             read_point: ReadPoint::new(),
+            asking: Asking::Result,
             commit,
             messages,
             database: Arc::new(DatabaseWatch::new(database)),
@@ -158,6 +169,18 @@ impl PgConnection {
             return Err(unexpected(COLUMNS_CHANGED.get()));
         }
         Ok(rows)
+    }
+
+    /// 문장을 보내고 결과를 연다. 행을 더 받을 것이 없으면 문장을 끝맺는다([`Self::end_read`]).
+    async fn open(&self, sql: &str, copy: Option<ClientCopy>) -> Result<Execution<'_>, QueryError> {
+        let result = self.start(sql, copy).await;
+        match &result {
+            // 더 받을 행이 있다. 끝은 결과 스트림이 알린다.
+            Ok(Execution::Rows(rows)) if !rows.finished() => {}
+            Ok(_) => self.end_read(None).await,
+            Err(err) => self.end_read(Some(err)).await,
+        }
+        result
     }
 
     /// 문장을 보내고 결과를 연다. 끝난 뒤의 일(되돌리기, 상태 칸)은 부른 쪽이 한다.
@@ -317,6 +340,7 @@ impl Connection for PgConnection {
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {
+        self.asking = Asking::Result;
         // 취소 표시는 세션이 문장을 시작하기 전에 `CancelHandle::reset`으로 지운다.
         // STDIN COPY는 보낼 데이터가 없고 binary STDOUT은 글자로 보일 수 없다. 일반 실행 경로로 보내면 연결이 COPY
         // 상태에 묶인다. 글자 STDOUT은 따로 받는다(#82).
@@ -329,15 +353,18 @@ impl Connection for PgConnection {
         {
             return Err(QueryError::ClientCopy(refused));
         }
-        let conn = &*self;
-        let result = conn.start(sql, copy).await;
-        match &result {
-            // 더 받을 행이 있다. 끝은 결과 스트림이 알린다.
-            Ok(Execution::Rows(rows)) if !rows.finished() => {}
-            Ok(_) => conn.end_read(None).await,
-            Err(err) => conn.end_read(Some(err)).await,
-        }
-        result
+        self.open(sql, copy).await
+    }
+
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError> {
+        let prefix = match mode {
+            PlanMode::Estimate => "EXPLAIN (VERBOSE, FORMAT JSON) ",
+            PlanMode::Measure => "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) ",
+        };
+        self.asking = Asking::Plan;
+        self.open(&format!("{prefix}{sql}"), None)
+            .await
+            .map_err(|err| err.after_prefix(prefix))
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {

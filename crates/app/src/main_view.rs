@@ -87,14 +87,14 @@ use crate::run_guard::{
     statements_to_check,
 };
 use crate::session::{
-    self, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle, SessionOptions,
-    SetModeError,
+    self, ESTIMATE_AS_READ, FinishKind, Opened, RunId, Session, SessionEvent, SessionHandle,
+    SessionOptions, SetModeError,
 };
 use crate::settings::{
     AppSettings, Saved, SettingsFile, SettingsStore, load_settings, save_settings,
 };
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
-use crate::sql_editor::SqlEditor;
+use crate::sql_editor::{MeasurePlan, ShowPlan, SqlEditor};
 use crate::sql_file::FileStamp;
 use crate::sql_tab::{ExternalChange, FileNote, TabKey};
 use crate::sql_workspace::{
@@ -112,10 +112,12 @@ use crate::window_place::saved_place;
 mod crash_note;
 mod header;
 mod linked;
+mod plan;
 mod total;
 mod update_note;
 
 use header::{HeaderContent, WorkHeader};
+use plan::PLAN_KEY;
 
 /// 창을 옮기거나 크기를 바꾸는 것이 이만큼 멈추면 화면 배치 파일에 남긴다(#147).
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -225,6 +227,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
         KeyBinding::new(SETTINGS_KEY.0, OpenSettings, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
+        KeyBinding::new(PLAN_KEY, ShowPlan, Some(KEY_CONTEXT)),
         KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
         KeyBinding::new(PANEL_KEY.0, TogglePanel, Some(KEY_CONTEXT)),
@@ -1230,7 +1233,13 @@ impl MainView {
             return;
         }
         let (check, losing_transaction) = {
-            let statements = statements_to_check(&source, &ranges);
+            // 예상 계획은 문장을 실행하지 않으므로 위험한 문장인지 묻지 않는다. 읽기 전용 연결에서는 읽기 전용을 푸는
+            // 문장인지 그대로 본다. 계획을 짜며 함수를 부르는 서버가 있다.
+            let statements = if origin.only_estimates() && access == AccessMode::ReadWrite {
+                Vec::new()
+            } else {
+                statements_to_check(&source, &ranges)
+            };
             let busy = self.busy_sql(key, cx);
             // 다시 실행은 실행 중인 문장을 취소한다. 되돌리지 못하는 문장이면 트랜잭션도 잃는다(#63 최종 검토,
             // #122).
@@ -1376,7 +1385,8 @@ impl MainView {
         self.last_sql_when(key, cx, QueryState::is_busy)
     }
 
-    /// `key` 연결의 마지막 실행이 `state`를 만족하면 지금 실행 중인 문장.
+    /// `key` 연결의 마지막 실행이 `state`를 만족하면 지금 실행 중인 문장. 예상 실행 계획을 묻는 중이면 취소해도 잃을 것이
+    /// 없어 읽기 문장([`ESTIMATE_AS_READ`])으로 답한다.
     fn last_sql_when(
         &self,
         key: LiveKey,
@@ -1386,6 +1396,9 @@ impl MainView {
         let (last, results) = self.last_run_results(key, cx)?;
         if !state(&results.read(cx).state(cx)) {
             return None;
+        }
+        if last.origin.only_estimates() {
+            return Some(ESTIMATE_AS_READ);
         }
         last.ranges
             .get(last.current)
@@ -2099,7 +2112,10 @@ impl MainView {
         let before_statement = self
             .shown_transaction(key, cx)
             .unwrap_or(TransactionStatus::Idle);
-        if let Some(info) = self.history_info(key, run) {
+        // 계획을 보려고 보낸 것은 사용자가 실행한 문장이 아니라 기록하지 않는다.
+        if !matches!(origin, RunOrigin::Plan(_))
+            && let Some(info) = self.history_info(key, run)
+        {
             let ended = self.history.start(key, info, &statements);
             self.record_history(ended);
         }
@@ -2108,6 +2124,7 @@ impl MainView {
             connection = live.shown_name().into();
             // 실패하거나 취소할 수도 있지만, 문장의 어디까지 했는지는 알 수 없다.
             if live.settings == SessionSettings::AsConnected
+                && !origin.only_estimates()
                 && let Some(dialect) = live.session.as_ref().map(Session::dialect)
                 && statements.iter().any(|sql| changes_session(sql, dialect))
             {
@@ -3687,7 +3704,7 @@ impl MainView {
             return;
         };
         // 서버에서 정렬·필터하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
-        if last.run != run || !matches!(last.origin, RunOrigin::Editor) {
+        if last.run != run || !matches!(last.origin, RunOrigin::Editor | RunOrigin::Plan(_)) {
             return;
         }
         let Some(statement) = last.ranges.get(last.current) else {
@@ -3992,6 +4009,8 @@ impl Render for MainView {
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::show_plan))
+            .on_action(cx.listener(Self::measure_plan))
             .on_action(|_: &ToggleValuePanel, _, cx| ValuePanelState::toggle(PanelTab::Value, cx))
             .on_action(|_: &ToggleRecordView, _, cx| ValuePanelState::toggle(PanelTab::Record, cx))
             .on_drop(cx.listener(Self::drop_files))
@@ -4437,7 +4456,8 @@ impl MainView {
             )
     }
 
-    /// `실행` 단추와 그 메뉴(#146). 단추는 Ctrl+Enter, 메뉴의 `전체 실행`은 Alt+X와 같다. `ready`면 강조한다.
+    /// `실행` 단추와 그 메뉴(#146). 단추는 Ctrl+Enter, 메뉴의 `전체 실행`은 Alt+X와 같다. 메뉴에서 실행 계획(#163)도 본다.
+    /// `ready`면 강조한다.
     fn render_run_button(ready: bool, cx: &mut Context<Self>) -> DropdownButton {
         let run = Button::new("run")
             .icon(IconName::Play)
@@ -4455,6 +4475,7 @@ impl MainView {
             .menu_accessibility_label(tr!("실행 메뉴", "Run menu"))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
                 let (statement, script) = (view.clone(), view.clone());
+                let (estimate, measure) = (view.clone(), view.clone());
                 // 에디터에 포커스가 있을 때의 단축키를 항목에 보인다.
                 let menu = match view.upgrade() {
                     Some(view) => {
@@ -4480,6 +4501,28 @@ impl MainView {
                                 .update(cx, |view, cx| view.run_script(&RunScript, window, cx))
                                 .ok();
                         }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(tr!("실행 계획 보기", "Show query plan"))
+                        .action(Box::new(ShowPlan))
+                        .on_click(move |_, window, cx| {
+                            estimate
+                                .update(cx, |view, cx| view.show_plan(&ShowPlan, window, cx))
+                                .ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr!(
+                        "실제로 실행해 계획 보기",
+                        "Run and show measured plan"
+                    ))
+                    .action(Box::new(MeasurePlan))
+                    .on_click(move |_, window, cx| {
+                        measure
+                            .update(cx, |view, cx| view.measure_plan(&MeasurePlan, window, cx))
+                            .ok();
+                    }),
                 )
             })
     }
@@ -4908,6 +4951,7 @@ mod tests {
     mod panel_search;
     mod paste;
     mod pinned;
+    mod plan;
     mod range;
     mod release;
     mod reuse;

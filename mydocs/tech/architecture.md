@@ -57,6 +57,7 @@ pub trait Connection: Send {
     fn commit_mode(&self) -> CommitMode;     // 지금 커밋 방식: Auto, Manual(#63)
     async fn set_commit_mode(&mut self, mode: CommitMode) -> Result<(), QueryError>;
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;  // 취소 표시가 있으면 보내지 않는다(#75)
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError>;  // 실행 계획을 행으로 받는다(#163). 기본 구현 없음
     async fn close(&mut self) {}             // 버리기 직전의 끝 인사(MySQL COM_QUIT). 기본은 아무것도 하지 않는다(#75)
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
     fn other_databases(&self) -> OtherDatabases { OtherDatabases::None }                   // 서버에 이 연결로 보이지 않는 다른 DB가 있을 수 있는지(#161)
@@ -774,6 +775,18 @@ SQL Server는 아래 "SQL Server 드라이버의 카탈로그와 DDL"에 따로 
 - 드라이버 시험 `formatted_sql_gives_the_same_rows`가 처음 글과 정리한 글을 서버에 보내 결과를 견준다. 견본은 `crates/core/tests/common/format_samples.rs`에 있다.
 - app `sql_editor.rs`가 바꾸는 순서는 줄 주석과 같다. 바꿀 것이 없으면 에디터를 건드리지 않아 저장한 탭에 ●가 붙지 않는다.
 
+## 실행 계획
+
+`Ctrl+Shift+E`가 커서가 있는 문장이나 고른 문장 하나의 예상 계획을 단계별 표로 보인다(#163). `실행` 단추 옆 메뉴의 `실제로 실행해 계획 보기`는 조회 문장을 정말로 실행해 실제 행 수와 시간을 잰다. 검토한 안과 DB마다 보내는 문장은 [Task #163 수행계획서](../plans/task_163.md) 3절에 있다.
+
+- **드라이버**: `Connection::explain`이 계획을 보통 결과처럼 행으로 돌려준다. 취소, 걸린 시간, 오류 위치가 평소 실행과 같다. 오류 위치는 앞에 붙인 `EXPLAIN …`을 뺀 사용자의 SQL에서 센다. SQL Server는 `SET SHOWPLAN_ALL ON`이나 `SET STATISTICS PROFILE ON`을 켠 것을 기억하고, 다음에 무엇을 보내든 먼저 끈다. PostgreSQL은 열린 트랜잭션에서 계획을 묻다 난 오류를 저장점으로 되돌린다.
+- **core `plan`**(순수): `plan_gap`이 물을 수 없는 까닭(문장이 여럿, 이미 `EXPLAIN`, 계획이 없는 문장, 쓰기 문장을 실제로 실행, SQLite의 실제 실행)을 정한다. `QueryPlan::read`가 행을 단계로 읽는다. 모르는 단계와 값은 서버의 이름 그대로 남기고, 읽지 못하는 모양이면 `None`이다. 단계는 10,000개까지다.
+- **비중**은 단계 자신이 쓴 몫이다. 단계의 합계에서 아래 단계의 합계를 뺀다. 시간이 있으면 시간, 없으면 비용으로 센다(SQL Server는 실제로 실행해도 시간을 주지 않는다). 무엇으로 셌는지 탭 안내에 보인다.
+- **세션**: `SessionHandle::explain`이 `Command::Execute`에 방식을 실어 보낸다. 예상 계획을 묻는 중인 문장은 취소하거나 닫을 때 읽기로 본다(`ESTIMATE_AS_READ`). 서버가 실행하지 않아 쓰기 문장의 계획도 취소해서 잃을 것이 없다.
+- **app `main_view/plan.rs`**: 물을 수 없으면 보내지 않고 알린다. 나머지는 `request_run`을 거친다(`RunOrigin::Plan`). 예상 계획은 위험한 SQL 확인을 하지 않는다. 읽기 전용을 푸는 문장은 예상 계획도 막는다. 계획을 짜며 함수를 부르는 서버가 있다. 실행 기록에는 남기지 않는다.
+- **app `result_panel/plan.rs`, `plan_view.rs`**: 결과를 끝까지 받아 백그라운드에서 읽고 `실행 계획` 탭에 표로 보인다. 처음에는 비중이 가장 큰 단계를 고르고, 고른 단계의 조건과 나머지 값은 표 오른쪽에 보인다. 서버가 주지 않은 값의 열은 두지 않는다. 받은 결과는 `원본 계획` 탭에 그대로 있어 복사하고 내보낼 수 있다. 읽지 못하면 계획 탭 없이 원본만 보이고 알린다.
+- 계획은 보던 결과를 바꾼다. 남기려면 결과를 고정한다.
+
 ## 자동완성
 
 #25에서 정했고 #65에서 다듬고 #84에서 함수·타입 후보와 설정을 더했다. 동작은 DBeaver 기본값을 따르고, 정한 이유와 검토한 안은 [Task #25 수행계획서](../plans/task_25.md) 3~4절, [Task #84 수행계획서](../plans/task_84.md) 3절에 있다. 메뉴는 GPUI Kit 에디터의 자동완성 메뉴다. 우리는 후보만 만든다.
@@ -1062,7 +1075,7 @@ width = 500        # px. 없으면 처음 값(420)
 
 **탭**(#61)
 - 탭 줄: 이름(파일 이름, 바뀐 파일은 ●, 파일 없으면 `새 SQL {n}`. n은 열 때 다른 탭이 쓰지 않는 가장 작은 수), 닫기 단추, 끝에 + 단추. 누르면 고르고, 끌어 다른 탭 위에 놓으면 그 자리로 옮긴다. 탭 이름은 고칠 수 없다.
-- 단축키(`MainView` 키 문맥이라 대화상자 안에서는 듣지 않는다): Ctrl+N·Ctrl+T 새 탭, Ctrl+O 열기, Ctrl+S·Ctrl+Shift+S 저장, Ctrl+W 탭 닫기, Ctrl+Tab·Ctrl+PageDown 다음 탭, Ctrl+Shift+Tab·Ctrl+PageUp 앞 탭(끝에서 돈다), Ctrl+Shift+PageDown·PageUp 탭 옮기기, Ctrl+Shift+C 커밋, Ctrl+Shift+R 롤백(#63, 위 "수동 커밋"), Ctrl+Shift+H 실행 기록(#64, 위 "실행 기록"), Alt+X 글 전체 실행(#81, 선택·커서와 상관없이 고른 탭 에디터의 모든 문장. 실행 전 확인은 Ctrl+Enter와 같다). macOS는 Ctrl 대신 Cmd이고 탭 이동은 Ctrl이다.
+- 단축키(`MainView` 키 문맥이라 대화상자 안에서는 듣지 않는다): Ctrl+N·Ctrl+T 새 탭, Ctrl+O 열기, Ctrl+S·Ctrl+Shift+S 저장, Ctrl+W 탭 닫기, Ctrl+Tab·Ctrl+PageDown 다음 탭, Ctrl+Shift+Tab·Ctrl+PageUp 앞 탭(끝에서 돈다), Ctrl+Shift+PageDown·PageUp 탭 옮기기, Ctrl+Shift+C 커밋, Ctrl+Shift+R 롤백(#63, 위 "수동 커밋"), Ctrl+Shift+H 실행 기록(#64, 위 "실행 기록"), Alt+X 글 전체 실행(#81, 선택·커서와 상관없이 고른 탭 에디터의 모든 문장. 실행 전 확인은 Ctrl+Enter와 같다), Ctrl+Shift+E 실행 계획(#163, 위 "실행 계획"). macOS는 Ctrl 대신 Cmd이고 탭 이동은 Ctrl이다.
 - 새로는 새 탭을 연다. 열기는 새 탭에 연다(고른 탭이 빈 `새 SQL`이면 그 탭, 이미 열린 파일이면 그 탭을 고른다). 지금 글을 버리지 않으므로 묻지 않는다. 저장 창에서 다른 탭이 연 파일을 고르면 쓰지 않고 알린다(#124). 한 파일을 두 탭이 가리키면 서로의 글을 덮어쓴다.
 - 탭마다 에디터, 결과 패널(결과 탭 포함), 연결된 파일, 쓰는 연결(#62)이 따로다. 마지막 실행(`LastRun`, 연결마다)은 실행한 탭을 들고, 세션 이벤트는 그 실행을 들고 있는 탭의 결과 패널로 간다. 그 탭이 닫혔으면 버린다. 서버 에러 위치로는 실행한 탭의 에디터 커서를 옮긴다.
 

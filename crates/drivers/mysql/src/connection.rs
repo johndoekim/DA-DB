@@ -13,9 +13,9 @@ use std::sync::Arc;
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
     Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog, NameScope, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, ServerError, ServerMessage, TransactionStatus,
-    TransactionWatch, Transport, Value, tr,
+    ObjectInfo, ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, ServerError, ServerMessage, SqlDialect,
+    TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -67,6 +67,8 @@ pub(crate) struct MySqlConnection {
     flavor: Flavor,
     /// 서버가 인덱스의 식(`STATISTICS.EXPRESSION`)을 알려 주는지.
     index_expressions: IndexExpressions,
+    /// `EXPLAIN FORMAT=TREE`가 있는 서버인지(MySQL 8.0.18부터).
+    plan_trees: bool,
     capabilities: CapabilityFlags,
     transport: Transport,
     cancel: Arc<MySqlCancelHandle>,
@@ -98,6 +100,7 @@ impl MySqlConnection {
             packets: established.packets,
             flavor: established.flavor,
             index_expressions: IndexExpressions::of(established.flavor, established.version),
+            plan_trees: established.version >= (8, 0, 18),
             capabilities: established.capabilities,
             transport: established.transport,
             cancel,
@@ -501,6 +504,21 @@ impl Connection for MySqlConnection {
                 over: false,
             }))),
         }
+    }
+
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError> {
+        let prefix = match (self.flavor, mode) {
+            (Flavor::MariaDb, PlanMode::Measure) => "ANALYZE FORMAT=JSON ",
+            (Flavor::MySql, PlanMode::Measure) => "EXPLAIN ANALYZE ",
+            // 쓰기 문장의 트리는 서버가 짓지 못한다(`<not executable by iterator executor>`).
+            (Flavor::MySql, PlanMode::Estimate)
+                if self.plan_trees && is_read_only_sql(sql, SqlDialect::MySql) =>
+            {
+                "EXPLAIN FORMAT=TREE "
+            }
+            (_, PlanMode::Estimate) => "EXPLAIN FORMAT=JSON ",
+        };
+        self.execute(&format!("{prefix}{sql}")).await
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {

@@ -5,9 +5,9 @@ use std::sync::mpsc::Sender;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
-    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SqlDialect, TransactionWatch, Transport, begins_implicitly,
+    DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode,
+    QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
+    SchemaInfo, SqlDialect, TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -124,6 +124,14 @@ impl Connection for SqliteConnection {
                 outcome: CommandOutcome::Done,
             },
         })
+    }
+
+    /// 엔진은 단계마다 잰 값을 주지 않는다. 어느 방식이든 어림한 계획이다.
+    async fn explain(&mut self, sql: &str, _: PlanMode) -> Result<Execution<'_>, QueryError> {
+        const PREFIX: &str = "EXPLAIN QUERY PLAN ";
+        self.execute(&format!("{PREFIX}{sql}"))
+            .await
+            .map_err(|err| err.after_prefix(PREFIX))
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {

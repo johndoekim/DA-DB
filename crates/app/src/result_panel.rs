@@ -76,6 +76,7 @@ use crate::view_reuse::reuse_unchanged;
 
 use self::cell_block::CellBlock;
 use self::messages::Messages;
+use self::plan::{PlanTab, RAW_PLAN_LABEL};
 use self::server::ResultBase;
 use self::stats::SelectionStats;
 use self::total::Total;
@@ -84,6 +85,7 @@ mod cell_block;
 mod edit;
 mod linked;
 mod messages;
+mod plan;
 mod server;
 mod stats;
 mod total;
@@ -177,9 +179,9 @@ const MIN_CELL_CHARS: usize = 8;
 /// 결과 표 글꼴. 기본 UI 글꼴에는 한글이 없어 한글은 대체 글꼴로 그려진다.
 /// 한글과 영문이 모두 있는 글꼴로 맞춰 보이게 한다. 스크롤 성능 효과는 확인되지 않았다.
 #[cfg(target_os = "windows")]
-const TABLE_FONT: Option<&str> = Some("Malgun Gothic");
+pub const TABLE_FONT: Option<&str> = Some("Malgun Gothic");
 #[cfg(not(target_os = "windows"))]
-const TABLE_FONT: Option<&str> = None;
+pub const TABLE_FONT: Option<&str> = None;
 
 /// 열 너비에 보일 만큼의 글자 수. 보이지 않는 글자까지 문자열과 글자 모양을 만들지 않으려고 쓴다.
 fn chars_for_width(width: Pixels) -> usize {
@@ -1261,6 +1263,8 @@ pub enum ShownTab {
     Pinned(usize),
     /// `n`번째 앞 문장 탭.
     Earlier(usize),
+    /// 읽은 실행 계획(#163). 서버가 준 결과는 `Live`다.
+    Plan,
     /// 마지막 문장의 결과.
     Live,
     /// 서버가 보낸 메시지(#155).
@@ -1282,6 +1286,8 @@ pub struct ResultPanel {
     shown: ShownTab,
     /// 지금 실행에서 서버가 보낸 메시지(#155).
     messages: Messages,
+    /// 지금 실행이 묻는 실행 계획(#163).
+    plan: PlanTab,
     /// 탭 상한을 넘어 버린 앞 결과 수.
     dropped: usize,
     /// 지금 실행의 문장마다 탭 이름.
@@ -1857,6 +1863,7 @@ impl ResultPanel {
             run_connection: SharedString::default(),
             shown: ShownTab::Live,
             messages: Messages::default(),
+            plan: PlanTab::None,
             dropped: 0,
             labels: Vec::new(),
             ticker: None,
@@ -1993,7 +2000,7 @@ impl ResultPanel {
     fn can_export(&self, cx: &App) -> bool {
         let delegate = self.shown_table().read(cx).delegate();
         let live_exporting = self.shown == ShownTab::Live && live_exporting(&delegate.state);
-        !delegate.rows.columns().is_empty() && !live_exporting && !self.showing_messages(cx)
+        !delegate.rows.columns().is_empty() && !live_exporting && !self.table_hidden(cx)
     }
 
     /// 내보내기 창(#83)을 띄운다. 처음 값은 지난번에 고른 것이고, SQL `INSERT`의 방언과 테이블 이름은 보이는 탭의
@@ -2652,13 +2659,21 @@ impl ResultPanel {
         self.run_statements = Arc::clone(&statements);
         let dialect = session.dialect();
         // 서버에서 정렬·필터하거나 다시 실행해 내보내는 실행은 에디터 글이 아니라 결과를 낸 글을 다시 보낸다.
-        let rerun = !matches!(origin, RunOrigin::Editor);
+        let rerun = matches!(origin, RunOrigin::Server(_) | RunOrigin::Export(_));
+        let mut plan = None;
         let source = match origin {
             RunOrigin::Editor => statements.last().cloned().map(ServerRun::plain),
             RunOrigin::Server(source) => Some(source),
             RunOrigin::Export(RerunExport { source, file }) => {
                 self.pending_rerun = Some((run, file));
                 Some(source)
+            }
+            // 받는 것은 문장의 결과가 아니라 계획이다. 고치거나 서버에서 정렬하거나 다시 실행해 내보낼 수 없다.
+            RunOrigin::Plan(mode) => {
+                plan = Some(mode);
+                self.plan = PlanTab::Waiting(mode, dialect);
+                self.shown = ShownTab::Plan;
+                None
             }
         };
         self.result_base = source.map(|run| ResultBase { run, dialect });
@@ -2668,6 +2683,9 @@ impl ResultPanel {
             .iter()
             .enumerate()
             .map(|(index, sql)| {
+                if plan.is_some() {
+                    return RAW_PLAN_LABEL.get().into();
+                }
                 // 서버에서 정렬·필터한 실행은 감싼 글 대신 원래 문장으로 이름을 짓는다. 감싼 머리(`SELECT * FROM (`)가
                 // 이름 글자를 거의 다 차지해 고정 탭끼리 가릴 수 없다. 다시 실행해 내보내는 실행도 같다.
                 let sql = match &self.result_base {
@@ -2689,9 +2707,13 @@ impl ResultPanel {
             delegate.last_chunk_rows = CHUNK_ROWS;
             delegate.started = Some(cx.background_executor().now());
             delegate.took = None;
-            delegate.mode = mode;
+            // 계획은 다 받아야 읽는다.
+            delegate.mode = if plan.is_some() { FetchMode::All } else { mode };
             // 이전 실행의 취소·닫기 명령 뒤에 새 실행이 줄을 선다.
-            session.execute(run, statements, CHUNK, EARLIER_TABS);
+            match plan {
+                Some(plan) => session.explain(run, statements, plan, CHUNK),
+                None => session.execute(run, statements, CHUNK, EARLIER_TABS),
+            }
             delegate.session = Some(session);
             // 새 결과는 맨 위부터, 고른 것 없이 보여 준다(값 패널도 안내로 돌아간다).
             table.clear_selection(cx);
@@ -2716,6 +2738,7 @@ impl ResultPanel {
         self.dropped = 0;
         self.shown = ShownTab::Live;
         self.messages = Messages::default();
+        self.plan = PlanTab::None;
         self.notice = None;
         self.menu = None;
         self.result_base = None;
@@ -2814,6 +2837,7 @@ impl ResultPanel {
             delegate.state = QueryState::Closed { received };
             cx.notify();
         });
+        self.follow_plan(cx);
         self.stop_export_if_ended(cx);
         cx.notify();
     }
@@ -2853,6 +2877,7 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+        self.follow_plan(cx);
         self.edit_session_dropped(cx);
         self.stop_export_if_ended(cx);
     }
@@ -2870,6 +2895,7 @@ impl ResultPanel {
             delegate.session = None;
             cx.notify();
         });
+        self.follow_plan(cx);
         self.stop_export_if_ended(cx);
     }
 
@@ -2950,6 +2976,7 @@ impl ResultPanel {
             delegate.state = QueryState::ReadOnlyBlocked;
             cx.notify();
         });
+        self.follow_plan(cx);
         self.stop_export_if_ended(cx);
     }
 
@@ -3055,13 +3082,14 @@ impl ResultPanel {
         });
         // 마지막 문장의 결과가 열리면 그 탭을 보인다(취소 중에 온 열은 붙이지 않았으므로 열이 있을 때만).
         if columns_arrived && self.live_has_columns(cx) {
-            if !stay {
+            if !stay && !self.plan.is_waiting() {
                 self.shown = ShownTab::Live;
             }
             // 다시 실행해 내보내는 실행이면 행을 표에 받지 않고 파일에 쓴다(#83).
             self.start_rerun_export(cx);
             cx.notify();
         }
+        self.follow_plan(cx);
         self.stop_export_if_ended(cx);
     }
 
@@ -3173,16 +3201,28 @@ impl ResultPanel {
         !self.live.read(cx).delegate().rows.columns().is_empty()
     }
 
-    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 결과 탭, 그다음 마지막 문장의 결과(열이 있으면), 서버 메시지(있으면) 순서다.
-    pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
+    /// 탭 줄의 탭과 이름. 고정 탭(`고정 n: 글 머리`), 앞 결과 탭, 실행 계획(있으면), 마지막 문장의 결과(열이 있으면), 서버
+    /// 메시지(있으면) 순서다.
+    fn tabs(&self, cx: &App) -> Vec<(ShownTab, SharedString)> {
+        let pinned = self.pinned.iter().enumerate();
+        let earlier = self.earlier.iter().enumerate();
         let live = self.live_has_columns(cx).then(|| self.live_label());
-        self.pinned
-            .iter()
-            .map(|pinned| pinned.tab.label.clone())
-            .chain(self.earlier.iter().map(|tab| self.earlier_label(tab)))
-            .chain(live)
-            .chain(self.messages_label())
+        pinned
+            .map(|(ix, pinned)| (ShownTab::Pinned(ix), pinned.tab.label.clone()))
+            .chain(earlier.map(|(ix, tab)| (ShownTab::Earlier(ix), self.earlier_label(tab))))
+            .chain(self.plan_label().map(|label| (ShownTab::Plan, label)))
+            .chain(live.map(|label| (ShownTab::Live, label)))
+            .chain(
+                self.messages_label()
+                    .map(|label| (ShownTab::Messages, label)),
+            )
             .collect()
+    }
+
+    /// 탭 이름들.
+    #[cfg(test)]
+    pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs(cx).into_iter().map(|(_, label)| label).collect()
     }
 
     /// 앞 결과 탭의 이름. 문장이 결과를 여럿 냈으면 번호가 `문장-결과`다(#76).
@@ -3204,29 +3244,9 @@ impl ResultPanel {
 
     /// 탭 줄에서 `ix`번째 탭을 골랐다.
     fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let pinned = self.pinned.len();
-        self.shown = if ix < pinned {
-            ShownTab::Pinned(ix)
-        } else if ix - pinned < self.earlier.len() {
-            ShownTab::Earlier(ix - pinned)
-        } else if ix - pinned == self.earlier.len() && self.live_has_columns(cx) {
-            ShownTab::Live
-        } else {
-            ShownTab::Messages
-        };
-        cx.notify();
-    }
-
-    /// 탭 줄에서 보이는 탭의 자리.
-    fn shown_index(&self, cx: &App) -> usize {
-        let live = self.pinned.len() + self.earlier.len();
-        if self.showing_messages(cx) {
-            return live + usize::from(self.live_has_columns(cx));
-        }
-        match self.shown {
-            ShownTab::Pinned(ix) => ix,
-            ShownTab::Earlier(ix) => self.pinned.len() + ix,
-            ShownTab::Live | ShownTab::Messages => live,
+        if let Some((tab, _)) = self.tabs(cx).get(ix) {
+            self.shown = *tab;
+            cx.notify();
         }
     }
 
@@ -3238,7 +3258,7 @@ impl ResultPanel {
     /// 보이는 결과를 고정할 수 있는지: 고정 탭이 아니고 열이 있다.
     fn can_pin(&self, cx: &App) -> bool {
         !matches!(self.shown, ShownTab::Pinned(_))
-            && !self.showing_messages(cx)
+            && !self.table_hidden(cx)
             && !self
                 .shown_table()
                 .read(cx)
@@ -3354,11 +3374,11 @@ impl ResultPanel {
         match self.shown {
             ShownTab::Pinned(ix) => self.pinned.get(ix).map(|pinned| &pinned.tab),
             ShownTab::Earlier(ix) => self.earlier.get(ix),
-            ShownTab::Live | ShownTab::Messages => None,
+            ShownTab::Plan | ShownTab::Live | ShownTab::Messages => None,
         }
     }
 
-    /// 보이는 탭의 표. 메시지를 보이는 중이면 가려진 마지막 문장의 표다.
+    /// 보이는 탭의 표. 실행 계획이나 메시지를 보이는 중이면 가려진 마지막 문장의 표다.
     pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
@@ -3454,6 +3474,9 @@ impl ResultPanel {
         if self.closing {
             return tr!("취소를 보내는 중…", "Sending the cancel request…").to_owned();
         }
+        if let Some(status) = self.plan_status(cx) {
+            return status;
+        }
         let delegate = self.live.read(cx).delegate();
         let elapsed = match (delegate.took, delegate.started) {
             (Some(took), _) => Elapsed::Took(took),
@@ -3482,6 +3505,9 @@ impl ResultPanel {
     fn tab_status_text(&self, cx: &App) -> Option<String> {
         if self.showing_messages(cx) {
             return self.dropped_messages_text();
+        }
+        if self.showing_plan() {
+            return self.share_text();
         }
         let shown = self.shown_table().read(cx).delegate();
         let mut parts: Vec<String> = Vec::new();
@@ -3971,7 +3997,8 @@ impl ResultPanel {
     }
 }
 
-/// 표의 동작(단축키, 우클릭 메뉴)을 받는다. 메시지를 보는 동안에는 받지 않는다. 가려진 표가 바뀌면 안 된다(#155).
+/// 표의 동작(단축키, 우클릭 메뉴)을 받는다. 실행 계획이나 메시지를 보는 동안에는 받지 않는다. 가려진 표가
+/// 바뀌면 안 된다(#155, #163).
 fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
     root.on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
         .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
@@ -4200,16 +4227,19 @@ impl ResultPanel {
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_stats(cx);
+        let hidden = self.table_hidden(cx);
         let showing_messages = self.showing_messages(cx);
         let (body, filter_row) = if showing_messages {
             (self.render_message_tab(window, cx), None)
+        } else if hidden {
+            (self.render_plan_tab(window, cx), None)
         } else {
             let value_panel = self.sync_value_panel(window, cx);
             let filter_row = self.render_filter_row(window, cx);
             let table = self.render_results(value_panel, window, cx);
             (table.into_any_element(), filter_row)
         };
-        let can_filter = !showing_messages
+        let can_filter = !hidden
             && !self.shows_filter_bar(cx)
             && !self
                 .shown_table()
@@ -4220,15 +4250,24 @@ impl Render for ResultPanel {
                 .is_empty();
         let messages = self.render_messages(cx);
         let tools = self.render_tools(can_filter, cx);
-        let labels = self.tab_labels(cx);
-        let selected = self.shown_index(cx);
+        let tabs = self.tabs(cx);
+        let shown = if showing_messages {
+            ShownTab::Messages
+        } else {
+            self.shown
+        };
+        // 첫 응답 앞처럼 보이는 결과의 탭이 아직 없으면 아무 탭도 고르지 않는다.
+        let selected = tabs
+            .iter()
+            .position(|(tab, _)| *tab == shown)
+            .unwrap_or(tabs.len());
         // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다. 메시지만 있어도 무엇을 보는지 알린다.
-        let tab_bar = labels.len() > 1 || !self.pinned.is_empty() || showing_messages;
+        let tab_bar = tabs.len() > 1 || !self.pinned.is_empty() || showing_messages;
         v_flex()
             .size_full()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
-            .when(!showing_messages, |root| with_table_actions(root, cx))
+            .when(!hidden, |root| with_table_actions(root, cx))
             .child(
                 h_flex()
                     .flex_none()
@@ -4245,7 +4284,7 @@ impl Render for ResultPanel {
                 this.child(
                     TabBar::new("result-tabs")
                         .selected_index(selected)
-                        .children(labels.into_iter().map(|label| tab_item().label(label)))
+                        .children(tabs.into_iter().map(|(_, label)| tab_item().label(label)))
                         .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(*ix, cx))),
                 )
             })

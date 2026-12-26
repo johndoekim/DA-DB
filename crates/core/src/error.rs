@@ -196,6 +196,20 @@ impl QueryError {
             _ => None,
         }
     }
+
+    /// 사용자의 SQL 앞에 `prefix`를 붙여 보냈을 때, 에러 위치를 사용자의 SQL 안의 위치로 바꾼다. 붙인 글 안을 가리키면
+    /// 위치를 버린다.
+    #[must_use]
+    pub fn after_prefix(mut self, prefix: &str) -> Self {
+        if let Self::Server(error) = &mut self {
+            let added = u32::try_from(prefix.chars().count()).unwrap_or(u32::MAX);
+            error.position = error
+                .position
+                .and_then(|position| position.checked_sub(added))
+                .filter(|position| *position > 0);
+        }
+        self
+    }
 }
 
 /// 서버가 연결을 끊으며 보낸 메시지를 담은 끊김 원인(PostgreSQL의 FATAL 등). 드라이버가

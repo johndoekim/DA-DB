@@ -118,7 +118,7 @@ async fn next_turn() {
 impl ResultPanel {
     /// 통계를 보이는 탭에서 고른 것에 맞춘다. 그릴 때마다 부른다. 고른 것과 값이 그대로면 견주기만 한다.
     pub(super) fn sync_stats(&mut self, cx: &mut Context<Self>) {
-        if self.showing_messages(cx) {
+        if self.table_hidden(cx) {
             self.stats = SelectionStats::default();
             return;
         }

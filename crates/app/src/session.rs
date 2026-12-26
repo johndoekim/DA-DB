@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
     ConnectionConfig, ConnectionPurpose, DatabaseWatch, Driver, EditTransaction, Execution,
-    MessageTail, QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure,
-    TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
+    MessageTail, PlanMode, QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect,
+    SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -50,6 +50,10 @@ pub(crate) async fn close_quietly(connection: &mut dyn Connection) {
 /// 하므로 크기를 비교해 "이 번호 이하는 취소됨"을 나타낸다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RunId(pub u64);
+
+/// 예상 실행 계획(#163)을 묻는 중인 문장을 이 읽기로 본다. 서버는 문장을 실행하지 않으므로 쓰기 문장의 계획도 취소해서 잃을
+/// 것이 없다.
+pub const ESTIMATE_AS_READ: &str = "SELECT 1";
 
 /// 세션의 시간 설정. 테스트가 짧은 값을 넣는다.
 #[derive(Debug, Clone, Copy)]
@@ -283,6 +287,8 @@ enum Command {
         statements: Arc<[String]>,
         first: ChunkLimit,
         earlier: usize,
+        /// 문장을 실행하지 않고 마지막 문장의 실행 계획을 묻는다(#163).
+        plan: Option<PlanMode>,
     },
     NextChunk {
         run: RunId,
@@ -767,6 +773,18 @@ impl SessionHandle {
             statements: statements.into(),
             first,
             earlier,
+            plan: None,
+        });
+    }
+
+    /// `sql`의 실행 계획을 묻는다(#163). 답은 [`Self::execute`]의 마지막 문장처럼 행으로 온다.
+    pub fn explain(&self, run: RunId, sql: Arc<[String]>, mode: PlanMode, first: ChunkLimit) {
+        self.send(Command::Execute {
+            run,
+            statements: sql,
+            first,
+            earlier: 0,
+            plan: Some(mode),
         });
     }
 
@@ -965,13 +983,20 @@ async fn serve_session(
             },
         };
         // 열린 결과가 없을 때 온 NextChunk와 Close는 할 일이 없다(이미 끝났거나 실패했다).
-        let (run, statements, first, earlier) = match command {
+        let batch = match command {
             Command::Execute {
                 run,
                 statements,
                 first,
                 earlier,
-            } => (run, statements, first, earlier),
+                plan,
+            } => Batch {
+                run,
+                statements,
+                first,
+                earlier,
+                plan,
+            },
             Command::SetCommitMode { run, mode } => {
                 exchange.begin_messages(run);
                 let result = set_commit_mode(&mut *connection, run, mode, &exchange).await;
@@ -992,13 +1017,7 @@ async fn serve_session(
             }
             Command::NextChunk { .. } | Command::Close { .. } => continue,
         };
-        exchange.begin_messages(run);
-        let batch = Batch {
-            run,
-            statements,
-            first,
-            earlier,
-        };
+        exchange.begin_messages(batch.run);
         match run_batch(&mut *connection, &batch, &mut exchange).await {
             Flow::Idle => {}
             Flow::Next(command) => pending = Some(command),
@@ -1427,6 +1446,8 @@ struct Batch {
     first: ChunkLimit,
     /// 첫 묶음을 보낼 앞 결과의 최대 수.
     earlier: usize,
+    /// 마지막 문장을 실행하지 않고 계획을 묻는다(#163).
+    plan: Option<PlanMode>,
 }
 
 /// 실행 하나의 번호와 첫 문장을 보낸 시각.
@@ -1458,6 +1479,7 @@ async fn run_batch(
         ref statements,
         first,
         earlier,
+        plan,
     } = *batch;
     let count = statements.len();
     let mut started = None;
@@ -1502,6 +1524,7 @@ async fn run_batch(
                 first,
                 tabs: earlier_left,
                 clock,
+                plan,
             };
             let flow = execute(connection, last, exchange).await;
             if !matches!(flow, Flow::Closed) {
@@ -1674,9 +1697,17 @@ async fn execute(
     last: LastStatement<'_>,
     exchange: &mut Exchange<'_>,
 ) -> Flow {
-    let LastStatement { sql, clock, .. } = last;
+    let LastStatement {
+        sql, clock, plan, ..
+    } = last;
     let run = clock.run;
-    let stream = match connection.execute(sql).await {
+    let asked = match plan {
+        None => connection.execute(sql).await,
+        Some(mode) => connection.explain(sql, mode).await,
+    };
+    // 아래에서는 이 결과를 닫는 방법을 정할 때만 문장을 본다.
+    let sql = last.closes_as();
+    let stream = match asked {
         Ok(Execution::Rows(stream)) => stream,
         Ok(Execution::Command {
             rows_affected,
@@ -1905,6 +1936,19 @@ struct LastStatement<'a> {
     /// 이 문장의 앞 결과에 줄 수 있는 탭의 수.
     tabs: usize,
     clock: Clock,
+    /// 실행하지 않고 계획을 묻는다(#163).
+    plan: Option<PlanMode>,
+}
+
+impl<'a> LastStatement<'a> {
+    /// 결과를 닫는 방법을 정할 때 볼 문장. 예상 계획은 문장을 실행하지 않았으므로 읽기다.
+    fn closes_as(&self) -> &'a str {
+        if self.plan == Some(PlanMode::Estimate) {
+            ESTIMATE_AS_READ
+        } else {
+            self.sql
+        }
+    }
 }
 
 /// 마지막 문장의 열린 결과와 그 뒤의 결과들.

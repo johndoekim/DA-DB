@@ -16,6 +16,7 @@ use crate::database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::links::ReferencingKey;
 use crate::message::MessageLog;
+use crate::plan::PlanMode;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
 use crate::transaction::{CommitMode, TransactionWatch};
@@ -201,6 +202,21 @@ pub trait Connection: Send {
     /// 취소되면 [`QueryError::Cancelled`], 서버 에러는 [`QueryError::Server`], 연결이 끊기면
     /// [`QueryError::ConnectionLost`], 드라이버가 처리하지 못한 응답이면 [`QueryError::Unexpected`].
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;
+
+    /// 문장 하나의 실행 계획을 묻는다(#163). 답은 보통 결과처럼 행으로 온다. 화면은 그 행을
+    /// [`QueryPlan::read`](crate::QueryPlan::read)로 읽고, 읽지 못하면 행을 그대로 보인다. 행은 서버가 준 그대로다.
+    ///
+    /// [`PlanMode::Estimate`]는 문장을 실행하지 않는다. 쓰기 문장이어도 데이터가 그대로여야 한다. 다만 서버가 계획을 짜면서
+    /// 문장 안의 함수를 부를 수 있다(MySQL의 `FROM` 안 서브쿼리 등).
+    /// [`PlanMode::Measure`]는 문장을 실제로 실행하고 그 결과는 버린다. 부르는 쪽이 읽기 문장만 보낸다
+    /// ([`plan_gap`](crate::plan_gap)). 재지 못하는 DB는 어림한 계획을 준다.
+    ///
+    /// 계획을 얻으려고 세션 설정을 바꾸는 드라이버는 실패하거나 취소돼도 다음 문장 앞에서 되돌린다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::execute`]와 같다. 에러 위치([`ServerError::position`](crate::ServerError::position))는 `sql`의 위치다.
+    async fn explain(&mut self, sql: &str, mode: PlanMode) -> Result<Execution<'_>, QueryError>;
 
     /// 스키마 목록. 이름순이고, 시스템 스키마는 드라이버가 뺀다(무엇이 시스템 스키마인지는 DB마다 다르다).
     ///

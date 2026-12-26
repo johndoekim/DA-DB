@@ -21,6 +21,7 @@ mod lang;
 mod links;
 mod message;
 mod paste;
+mod plan;
 mod result;
 mod sql_check;
 mod stats;
@@ -86,6 +87,7 @@ pub use message::{
     MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
 };
 pub use paste::{PasteError, PastedTable, read_pasted_table};
+pub use plan::{PlanDetail, PlanGap, PlanMode, PlanNode, QueryPlan, ShareOf, plan_gap};
 pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,

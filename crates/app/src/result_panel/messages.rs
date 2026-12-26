@@ -101,7 +101,7 @@ impl ResultPanel {
             && match self.shown {
                 ShownTab::Messages => true,
                 ShownTab::Live => !self.live_has_columns(cx),
-                ShownTab::Pinned(_) | ShownTab::Earlier(_) => false,
+                ShownTab::Pinned(_) | ShownTab::Earlier(_) | ShownTab::Plan => false,
             }
     }
 
