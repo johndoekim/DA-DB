@@ -71,8 +71,8 @@ impl ResultPanel {
             self.set_notice(LINKED_PINNED_TEXT.get(), cx);
             return;
         }
-        // 메시지 탭(#155)을 보는 중이면 표가 가려져 있어 고른 셀이 보이지 않는다.
-        let request = if self.showing_messages(cx) {
+        // 메시지(#155)나 실행 계획(#163)을 보는 중이면 표가 가려져 있어 고른 셀이 보이지 않는다.
+        let request = if self.table_hidden(cx) {
             None
         } else {
             let table = self.shown_table().read(cx);

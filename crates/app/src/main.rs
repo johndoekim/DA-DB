@@ -43,6 +43,7 @@ mod note;
 mod object_panel;
 mod panel_layout;
 mod panel_rows;
+mod plan_view;
 mod probe_connect;
 mod probe_file;
 mod query_state;

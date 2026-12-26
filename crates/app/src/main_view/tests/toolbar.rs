@@ -12,7 +12,7 @@ use super::{
 };
 
 /// 열어 둔 메뉴의 항목 이름. 나누는 선은 뺀다.
-fn menu_items(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
+pub(super) fn menu_items(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<String> {
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -33,7 +33,7 @@ fn open_file_menu(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Vec<Strin
 }
 
 /// 열어 둔 메뉴의 `index`번째 항목을 누른다. 나누는 선도 센다.
-fn pick(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
+pub(super) fn pick(cx: &mut TestAppContext, handle: AnyWindowHandle, index: usize) {
     cx.update_window(handle, |_, window, cx| {
         window.within("popup-menu").click(index, cx);
     })
@@ -56,7 +56,15 @@ fn run_button_runs_statement_and_menu_runs_all(cx: &mut TestAppContext) {
         window.within("run-split").click("popup", cx);
     })
     .unwrap();
-    assert_eq!(menu_items(cx, handle), ["문장 실행", "전체 실행"]);
+    assert_eq!(
+        menu_items(cx, handle),
+        [
+            "문장 실행",
+            "전체 실행",
+            "실행 계획 보기",
+            "실제로 실행해 계획 보기"
+        ]
+    );
     pick(cx, handle, 1);
 
     settle(cx, |_| executed(&state).len() == 3);

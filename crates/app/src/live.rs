@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
-use dadb_core::{ColumnInfo, ServerMatching, ServerView, TransactionStatus};
+use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, TransactionStatus};
 use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
@@ -128,6 +128,15 @@ pub enum RunOrigin {
     /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬·필터했으면 감싼 글)이라
     /// 에러 위치가 에디터 글의 위치가 아니다.
     Export(RerunExport),
+    /// 에디터 글의 실행 계획(#163). 에러 위치는 에디터 글의 위치다.
+    Plan(PlanMode),
+}
+
+impl RunOrigin {
+    /// 문장을 실행하지 않고 예상한 계획만 묻는지.
+    pub fn only_estimates(&self) -> bool {
+        matches!(self, Self::Plan(PlanMode::Estimate))
+    }
 }
 
 /// 다시 실행해 내보내는 실행(#83). 결과는 표에 붙이지 않고, 열 정보가 오면 바로 파일에 쓴다.
@@ -192,7 +201,7 @@ pub struct LastRun {
     pub current: usize,
     /// 그 문장을 보내기 전의 트랜잭션 상태. 취소로 끝난 문장이 트랜잭션 전체를 되돌렸는지 볼 때 쓴다(28-1).
     pub before_statement: TransactionStatus,
-    /// 글이 어디서 왔는지. 에디터 글일 때만 에러 위치로 커서를 옮긴다.
+    /// 글이 어디서 왔는지. 에디터 글(실행 계획 포함)일 때만 에러 위치로 커서를 옮긴다.
     pub origin: RunOrigin,
 }
 

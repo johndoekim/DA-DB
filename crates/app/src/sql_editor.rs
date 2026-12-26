@@ -37,7 +37,11 @@ gpui_kit::actions!(
         /// 고른 줄이나 커서가 있는 줄을 줄 주석으로 바꾸거나 되돌린다(Ctrl+/, #156).
         ToggleLineComment,
         /// 고른 문장들이나 커서가 있는 문장을 읽기 좋게 정리한다(Ctrl+Shift+F, #162).
-        FormatSql
+        FormatSql,
+        /// 커서가 있는 문장이나 고른 문장의 예상 실행 계획을 보인다(Ctrl+Shift+E, #163). 화면(`main_view`)이 받는다.
+        ShowPlan,
+        /// 그 문장을 실제로 실행해 단계마다 행 수와 시간을 잰 계획을 보인다(#163).
+        MeasurePlan
     ]
 );
 
@@ -103,6 +107,11 @@ fn context_menu(menu: NativeMenu, state: &EditorState) -> NativeMenu {
     let capabilities = state.context_menu_capabilities();
     let locked = capabilities.is_disabled();
     let menu = menu
+        .menu_with_disabled(
+            tr!("실행 계획 보기", "Show query plan"),
+            locked,
+            Box::new(ShowPlan),
+        )
         .menu_with_disabled(tr!("SQL 정리", "Format SQL"), locked, Box::new(FormatSql))
         .menu_with_disabled(
             tr!("줄 주석", "Toggle line comment"),
@@ -322,10 +331,15 @@ impl SqlEditor {
     /// 실행을 청한다(Ctrl+Enter, `실행` 단추). 열린 자동완성 메뉴를 닫고, 이름을 기다리던 요청도 버린다. 실행한 뒤 늦게 온
     /// 이름으로 메뉴가 뜨면 다음 Enter가 후보를 넣는다.
     pub fn request_run(&mut self, cx: &mut Context<Self>) {
+        self.close_completion(cx);
+        cx.emit(RunRequested);
+    }
+
+    /// 열린 자동완성 메뉴를 닫고, 이름을 기다리던 요청도 버린다.
+    pub fn close_completion(&mut self, cx: &mut Context<Self>) {
         self.state
             .update(cx, EditorState::dismiss_completion_overlay);
         self.completion.abandon(cx);
-        cx.emit(RunRequested);
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
