@@ -1822,6 +1822,49 @@ pub const EDIT_CATALOG_CLOSED_TEXT: Text = Text::new(
     "Cannot tell whether this can be edited because the tree connection is closed",
 );
 
+/// 결과 표의 메뉴: 고른 행과 외래 키로 이어진 행을 연다(#158).
+pub const LINKED_ROWS_LABEL: Text = Text::new("연결된 행 열기…", "Open related rows…");
+/// 외래 키를 묻는 중.
+pub const LINKED_SEARCHING_TEXT: Text =
+    Text::new("외래 키를 확인하는 중입니다…", "Looking up foreign keys…");
+/// 셀을 고르지 않고 F4를 눌렀다.
+pub const LINKED_PICK_TEXT: Text = Text::new(
+    "연결된 행을 열려면 셀을 선택하세요",
+    "Select a cell to open related rows",
+);
+/// 고정한 결과에서 F4를 눌렀다.
+pub const LINKED_PINNED_TEXT: Text = Text::new(
+    "고정한 결과에서는 연결된 행을 열 수 없습니다",
+    "Related rows cannot be opened from a pinned result",
+);
+/// 식이나 집계처럼 테이블 열에서 오지 않은 셀이다.
+pub const NOT_LINKED_COLUMN_TEXT: Text = Text::new(
+    "테이블의 열이 아니어서 연결된 행을 찾을 수 없습니다",
+    "This is not a table column, so it has no related rows",
+);
+/// 테이블에 외래 키가 없고 참조하는 테이블도 없다.
+pub const NO_FOREIGN_KEY_TEXT: Text = Text::new(
+    "이 테이블과 외래 키로 연결된 테이블이 없습니다",
+    "No table is connected to this one by a foreign key",
+);
+pub const LINKED_NOT_CONNECTED_TEXT: Text = Text::new(
+    "연결되어 있지 않아 연결된 행을 찾을 수 없습니다",
+    "Not connected, so related rows cannot be found",
+);
+/// 트리 연결이 없거나 답을 기다리던 중 사라졌다.
+pub const LINKED_NO_CATALOG_TEXT: Text = Text::new(
+    "트리 연결이 없어 연결된 행을 찾을 수 없습니다",
+    "Cannot find related rows because there is no tree connection",
+);
+
+/// 외래 키를 읽지 못했다.
+pub fn linked_failed_text(message: &str) -> String {
+    tr_format!(
+        "연결된 행을 찾지 못했습니다: {message}",
+        "Could not find related rows: {message}"
+    )
+}
+
 /// 고칠 대상을 판별하지 못했다. 다음에 고칠 때 다시 묻는다.
 pub fn edit_target_failed_text(message: &str) -> String {
     tr_format!(

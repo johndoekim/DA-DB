@@ -53,12 +53,12 @@ use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
     EXPORT_REST_CLOSED_TEXT, Elapsed, FILTERING_TEXT, FetchHeld, FileFilter, FileRows, FileSort,
-    FileSource, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT, PIN_MEMORY_TEXT, PINNED_TABS, Progress,
-    QUEUED_TEXT, QueryState, SORTING_TEXT, VIEW_PENDING_TEXT, closed_export_text,
-    connection_switched_text, copied_text, dropped_text, earlier_tab_text, export_cancelled_text,
-    export_failed_text, filtered_text, finished_export_text, partial_sort_text, pinned_label,
-    pinned_tab_text, rerun_columns_changed_text, rerun_not_exported_text, result_changed_text,
-    result_label, tab_label,
+    FileSource, LINKED_ROWS_LABEL, NOTHING_TO_COPY_TEXT, PIN_LIMIT_TEXT, PIN_MEMORY_TEXT,
+    PINNED_TABS, Progress, QUEUED_TEXT, QueryState, SORTING_TEXT, VIEW_PENDING_TEXT,
+    closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
+    export_cancelled_text, export_failed_text, filtered_text, finished_export_text,
+    partial_sort_text, pinned_label, pinned_tab_text, rerun_columns_changed_text,
+    rerun_not_exported_text, result_changed_text, result_label, tab_label,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -77,9 +77,11 @@ use crate::view_reuse::reuse_unchanged;
 use self::messages::Messages;
 
 mod edit;
+mod linked;
 mod messages;
 
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
+pub use linked::LinkedRowsRequested;
 
 gpui_kit::actions!(
     result_panel,
@@ -108,6 +110,8 @@ gpui_kit::actions!(
         ExcludeValue,
         /// 보이는 탭의 거르기를 모두 푼다.
         ClearFilters,
+        /// 고른 셀의 행과 외래 키로 연결된 행을 찾는다(F4, #158).
+        OpenLinkedRows,
         /// 범위의 지금 셀을 한 칸 위로 옮긴다(Shift+↑, #82).
         ExtendUp,
         /// 범위의 지금 셀을 한 칸 아래로 옮긴다(Shift+↓).
@@ -1666,6 +1670,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(EXTEND_FIRST_KEY, ExtendToFirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
         KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
+        KeyBinding::new("f4", OpenLinkedRows, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-insert", AddRow, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-alt-insert", DuplicateRows, Some(KEY_CONTEXT)),
@@ -1688,6 +1693,8 @@ impl EventEmitter<ServerSortRequested> for ResultPanel {}
 impl EventEmitter<RerunExportRequested> for ResultPanel {}
 
 impl EventEmitter<EditTargetNeeded> for ResultPanel {}
+
+impl EventEmitter<LinkedRowsRequested> for ResultPanel {}
 
 impl EventEmitter<EditSaveRequested> for ResultPanel {}
 
@@ -1956,6 +1963,7 @@ impl ResultPanel {
             (cell_null, !delegate.filters().is_empty())
         };
         let edit = self.edit_menu(cx);
+        let linked = self.can_open_linked(cx);
         let (same, except) = if cell_null == Some(true) {
             (tr!("NULL만", "Only NULL"), tr!("NULL 빼고", "Exclude NULL"))
         } else {
@@ -1982,6 +1990,10 @@ impl ResultPanel {
                 })
                 .when(filtered, |menu| {
                     menu.menu(tr!("필터 해제", "Clear filters"), Box::new(ClearFilters))
+                })
+                .when(linked, |menu| {
+                    menu.separator()
+                        .menu(LINKED_ROWS_LABEL.get(), Box::new(OpenLinkedRows))
                 });
             edit.add_to(menu)
         });
@@ -4053,6 +4065,7 @@ fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
             this.filter_by_cell(CellMatch::Except, window, cx);
         }))
         .on_action(cx.listener(|this, _: &ClearFilters, _, cx| this.clear_filters(cx)))
+        .on_action(cx.listener(|this, _: &OpenLinkedRows, _, cx| this.linked_requested(cx)))
         .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend_range(RangeStep::Up, cx)))
         .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
             this.extend_range(RangeStep::Down, cx);

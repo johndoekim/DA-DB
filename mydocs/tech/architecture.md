@@ -64,6 +64,7 @@ pub trait Connection: Send {
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                // 자동완성(#25)
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup];                // 트리 폴더(#68)
     async fn objects(&mut self, scope: ObjectScope<'_>, group: ObjectGroup) -> Result<Vec<ObjectInfo>, QueryError>;
+    async fn referencing_keys(&mut self, schema: &str, relation: &str) -> Result<Vec<ReferencingKey>, QueryError>;  // 이 관계를 참조하는 외래 키(#158)
     fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
@@ -608,6 +609,16 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
   - 빈 칸은 새 행에서는 기본값, 받은 행에서는 글자 열이면 빈 글, 다른 열이면 NULL이다. 이미 NULL이던 칸은 NULL로 둔다. 클립보드의 글로는 NULL과 빈 글을 나눌 수 없다.
   - 고칠 대상을 묻는 동안 정렬이나 필터가 바뀔 수 있어, 누른 때의 자리를 받은 행과 결과 열로 들고 있는다.
 - `NaN`은 자기 자신과 `==`가 아니지만, 원래 값과 견줄 때는 같은 값으로 본다. 그대로 다시 넣은 칸이 바뀐 칸으로 남지 않는다.
+
+**연결된 행 열기**(#158, `core/src/links.rs`, `app/src/result_panel/linked.rs`, `app/src/main_view/linked.rs`, `app/src/linked_rows.rs`)
+
+- 셀 메뉴의 `연결된 행 열기…`나 F4를 누르면 그 셀이 온 테이블의 외래 키를 양쪽(가리키는 행, 참조하는 행)으로 찾아 목록 창에 보인다. 고르면 `SELECT * FROM 스키마.이름 WHERE 열 = 값;`을 데이터 보기(#154)와 같은 길로 새 탭에서 실행한다. 결과를 받을 때는 아무것도 묻지 않는다.
+- 차례(트리 연결의 `LoadTarget::Links`): `column_origins`로 셀의 테이블을 정하고, 그 테이블의 제약과 `Connection::referencing_keys`를 읽어 `relation_links`가 목록 하나로 만든다. 고른 셀의 열이 든 외래 키가 맨 앞이다. SQLite가 대상 열을 적지 않은 외래 키는 대상의 기본 키로 채운다.
+- 값은 화면에 보이는 값이다(저장하지 않은 편집 포함). 외래 키의 열이 결과에 없거나, 여러 번 나오는데 값이 다르거나, NULL이거나, 값 대신 타입 이름만 받았으면 열지 않고 까닭을 줄에 보인다(`LinkGap`). 여러 번 나오는 열이 고른 셀이면 그 셀을 쓴다.
+- 조건은 셀 편집의 `WHERE`와 같은 함수(`write_key`)로 쓴다. 다만 SQLite의 글자 값에 `COLLATE BINARY`를 붙이지 않는다. 외래 키는 열의 정렬로 견주기 때문이다(`KeyMatch::Column`).
+- 연결된 행으로 연 탭은 연 탭을 기억하고(`SqlTab::opened_from`), 고른 채로 닫으면 그 탭으로 돌아간다. 작업 공간 파일에는 남기지 않는다.
+- 고정한 결과에서는 열지 않는다. 다른 연결에서 받은 결과일 수 있다. 답이 오기 전에 다른 탭으로 갔으면 창을 띄우지 않는다.
+- PostgreSQL에서 상속 자식이 있는 테이블은 열의 출처가 없어(위 "셀 편집") 찾지 못한다. 파티션의 외래 키는 부모 것 하나로 보인다.
 
 **한계**
 

@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnInfo, ColumnMeta, Connection, Ddl, DdlTarget, EditTarget, NotEditable, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo,
-    SqlDialect, Tunnel, edit_relation, edit_target, row_keys,
+    ColumnInfo, ColumnMeta, Connection, ConstraintKind, Ddl, DdlTarget, EditTarget, Link,
+    LinkedRelation, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, edit_relation,
+    edit_target, linked_relation, relation_links, row_keys,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -63,6 +64,12 @@ pub enum LoadTarget {
     EditTarget {
         statement: Arc<str>,
         columns: Arc<[ColumnInfo]>,
+        dialect: SqlDialect,
+    },
+    /// 결과의 `col`열이 온 테이블과 외래 키로 이어진 테이블들(연결된 행 열기, #158). `columns`는 그 결과 열이다.
+    Links {
+        columns: Arc<[ColumnInfo]>,
+        col: usize,
         dialect: SqlDialect,
     },
 }
@@ -133,6 +140,16 @@ pub enum Loaded {
     Details(Box<DetailsLoaded>),
     /// 고칠 대상이나 고칠 수 없는 까닭(#71).
     EditTarget(Result<EditTarget, NotEditable>),
+    /// 외래 키로 이어진 테이블들(#158). 테이블 열에서 온 열이 아니면 `None`이다.
+    Links(Option<Box<LinksLoaded>>),
+}
+
+/// 결과의 셀이 온 테이블과, 그 테이블과 외래 키로 이어진 테이블들(#158).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinksLoaded {
+    pub table: LinkedRelation,
+    /// 고른 열이 든 외래 키가 먼저다.
+    pub links: Vec<Link>,
 }
 
 /// 트리 작업이 화면에 보내는 결과. 거둔 요청에는 보내지 않는다.
@@ -373,7 +390,64 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_edit_target(connection, statement, columns, *dialect)
             .await
             .map(Loaded::EditTarget),
+        LoadTarget::Links {
+            columns,
+            col,
+            dialect,
+        } => fetch_links(connection, columns, *col, *dialect)
+            .await
+            .map(Loaded::Links),
     }
+}
+
+/// 결과의 `col`열이 온 테이블의 외래 키와 그 테이블을 참조하는 외래 키를 읽는다(core `links` 모듈의 차례).
+async fn fetch_links(
+    connection: &mut dyn Connection,
+    columns: &[ColumnInfo],
+    col: usize,
+    dialect: SqlDialect,
+) -> Result<Option<Box<LinksLoaded>>, QueryError> {
+    let origins = connection.column_origins(columns).await?;
+    let Some(table) = linked_relation(&origins, col) else {
+        return Ok(None);
+    };
+    let (schema, relation) = (&table.relation.schema, &table.relation.relation);
+    let scope = ObjectScope::Relation { schema, relation };
+    let mut constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
+    for constraint in &mut constraints {
+        // SQLite는 대상 열을 적지 않은 외래 키(`REFERENCES orders`)를 그대로 준다. 대상의 기본 키를 뜻한다.
+        if let ObjectDetail::Constraint {
+            kind: ConstraintKind::ForeignKey(target),
+            ..
+        } = &mut constraint.detail
+            && target.columns.is_empty()
+        {
+            target.columns = primary_key(connection, &target.schema, &target.relation).await?;
+        }
+    }
+    let referencing = connection.referencing_keys(schema, relation).await?;
+    let links = relation_links(&table, col, &constraints, &referencing, dialect);
+    Ok(Some(Box::new(LinksLoaded { table, links })))
+}
+
+/// `relation`의 기본 키 열. 기본 키가 없으면 비어 있다.
+async fn primary_key(
+    connection: &mut dyn Connection,
+    schema: &str,
+    relation: &str,
+) -> Result<Box<[Box<str>]>, QueryError> {
+    let scope = ObjectScope::Relation { schema, relation };
+    let constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
+    Ok(constraints
+        .into_iter()
+        .find_map(|constraint| match constraint.detail {
+            ObjectDetail::Constraint {
+                kind: ConstraintKind::PrimaryKey,
+                columns,
+            } => Some(columns),
+            _ => None,
+        })
+        .unwrap_or_default())
 }
 
 /// 결과를 고칠 대상을 정한다(core `edit` 모듈의 차례): 출처 이름, 판별, 테이블의 열과 제약, 키, 자동 번호 키(#104).

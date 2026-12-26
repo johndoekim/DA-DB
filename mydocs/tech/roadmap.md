@@ -148,7 +148,7 @@ last_verified: 2026-12-24
 
 이 PC에 깔린 DBeaver 25.3.2 무료판의 명령 목록과 `main`을 견줘 차이 37개를 이슈로 등록했다(#154~#190). 작업지시자가 #154부터 번호 순서대로 머지까지 이어서 진행하라고 지시했다. 매일 쓰는 흐름에 드는 #154~#157은 P3로 옮겨 "Phase 3 진행 순서안"에 넣었고, 나머지는 P4다. 이슈마다 `main`을 배포할 수 있는 상태로 둔다. 비용(#180), 기기(#190), 바깥에 올리는 일은 그때 따로 묻는다. 이 목록이 아래 "Phase 미정 후보"보다 새것이다.
 
-- [#158](https://github.com/johndoekim/DA-DB/issues/158) 외래 키로 연결된 행 열기
+- [#158](https://github.com/johndoekim/DA-DB/issues/158) 외래 키로 연결된 행 열기(끝)
 - [#159](https://github.com/johndoekim/DA-DB/issues/159) 서버에서 필터
 - [#160](https://github.com/johndoekim/DA-DB/issues/160) 고른 셀의 합계·평균과 전체 행 수
 - [#161](https://github.com/johndoekim/DA-DB/issues/161) 한 연결에서 여러 DB 보기
