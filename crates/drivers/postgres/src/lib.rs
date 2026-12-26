@@ -14,9 +14,9 @@ mod ready;
 mod tls;
 mod unnamed;
 
-use std::time::Duration;
-
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
@@ -25,11 +25,11 @@ use dadb_core::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, Client, SimpleQueryMessage};
 
 use crate::cancel::CancelTarget;
 use crate::connection::PgConnection;
-use crate::error::{Farewell, connect_failure, read_only_check_error};
+use crate::error::{Heard, connect_failure, read_only_check_error, server_message};
 use crate::ready::{Frames, ReadyLog, Watched};
 use crate::tls::{Handshake, HandshakeProgress, TrackedConnect};
 use crate::unnamed::Unnamed;
@@ -91,7 +91,7 @@ impl Driver for PostgresDriver {
         let progress = Arc::new(HandshakeProgress::new());
         // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
         let log = Arc::new(ReadyLog::new());
-        let farewell = Arc::new(Farewell::default());
+        let heard = Arc::new(Heard::default());
         let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress), Arc::clone(&log));
         let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
         // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
@@ -112,7 +112,7 @@ impl Driver for PostgresDriver {
                         stream,
                         ssl_request,
                         &log,
-                        &farewell,
+                        &heard,
                         &mut tracked,
                         target,
                     )
@@ -127,7 +127,7 @@ impl Driver for PostgresDriver {
                     stream,
                     ssl_request,
                     &log,
-                    &farewell,
+                    &heard,
                     &mut tracked,
                     target,
                 )
@@ -166,7 +166,7 @@ impl Driver for PostgresDriver {
             cancel_target,
             log,
             commit,
-            farewell,
+            heard,
         )))
     }
 }
@@ -193,14 +193,14 @@ fn base_config(
 }
 
 /// 맺은 소켓을 관찰기와 준비 문장을 바꾸는 층(`unnamed.rs`)으로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
-/// 쪽 호출이 에러를 돌려준다. 연결 작업이 서버 에러로 끝나면(쉬는 연결을 서버가 FATAL로 끊음) 그 메시지만
-/// `farewell`에 남긴다.
+/// 쪽 호출이 에러를 돌려준다. 연결 작업이 서버 에러로 끝나면(쉬는 연결을 서버가 FATAL로 끊음) 그 메시지를, 실행 중에
+/// 서버가 메시지를 보내면(`NOTICE` 등, #155) 그것을 `heard`에 남긴다.
 async fn handshake<S>(
     pg_config: &tokio_postgres::Config,
     stream: S,
     ssl_request: bool,
     log: &Arc<ReadyLog>,
-    farewell: &Arc<Farewell>,
+    heard: &Arc<Heard>,
     tracked: &mut TrackedConnect,
     target: &NetworkTarget,
 ) -> Result<Client, tokio_postgres::Error>
@@ -212,11 +212,20 @@ where
     // TLS 연결기를 만드는 일은 실패하지 않는다(에러 타입이 `Infallible`). 바뀌면 컴파일이 알려 준다.
     let Ok(tls_connect) =
         MakeTlsConnect::<Watched<Unnamed<S>>>::make_tls_connect(tracked, &target.host);
-    let (client, connection) = pg_config.connect_raw(stream, tls_connect).await?;
-    let farewell = Arc::clone(farewell);
+    let (client, mut connection) = pg_config.connect_raw(stream, tls_connect).await?;
+    let heard = Arc::clone(heard);
+    // 연결을 그냥 기다리면 `tokio-postgres`가 서버 메시지를 버린다. 같은 일을 하는 `poll_message`로 받는다.
     tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            farewell.keep(&err);
+        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(AsyncMessage::Notice(notice)) => heard.messages().push(server_message(&notice)),
+                Ok(_) => {}
+                // 에러 뒤에는 다시 부르지 않는다.
+                Err(err) => {
+                    heard.keep_farewell(&err);
+                    return;
+                }
+            }
         }
     });
     Ok(client)

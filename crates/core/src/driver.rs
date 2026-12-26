@@ -13,6 +13,7 @@ use crate::catalog::{
 };
 use crate::connection::{ConnectionConfig, TargetKind};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
+use crate::message::MessageLog;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
 use crate::transaction::{CommitMode, TransactionWatch};
@@ -134,6 +135,27 @@ pub trait Connection: Send {
     /// 상태로 맞춘다. 에러를 돌려줄 때도 그렇다. 다만 다 받지 않은 결과를 버린 뒤 드라이버가 뒤에서 남은 응답을
     /// 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
     fn transaction_watch(&self) -> Arc<TransactionWatch>;
+
+    /// 실행하는 동안 서버가 보낸 메시지를 담는 칸(#155). 연결할 때 만들고 연결이 있는 동안 같은 칸이다.
+    ///
+    /// 드라이버는 메시지를 받은 대로 넣는다. [`Connection::execute`]와 [`ResultStream`]의 호출은 그 응답까지의 메시지를 넣은
+    /// 뒤에 돌아온다. 기본은 `None`이다(메시지를 보내지 않는 DB).
+    fn message_log(&self) -> Option<Arc<MessageLog>> {
+        None
+    }
+
+    /// 방금 끝난 문장의 경고를 서버에 물어 [`Connection::message_log`]에 넣는다(#155). 경고의 수만 알려 주는 DB(MySQL)가
+    /// 구현한다. 물을 것이 없으면 왕복하지 않는다. 기본은 아무 일도 하지 않는다.
+    ///
+    /// `next`는 이어서 보낼 문장이다. 묻는 일이 그 문장이 읽을 값(MySQL `ROW_COUNT()`)을 바꾸면 묻지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// 묻지 못하면 그 에러. 문장은 이미 끝났으므로 부르는 쪽은 결과를 실패로 보지 않는다.
+    async fn fetch_warnings(&mut self, next: Option<&str>) -> Result<(), QueryError> {
+        let _ = next;
+        Ok(())
+    }
 
     /// 지금 커밋 방식. 연결할 때 [`ConnectionConfig::commit`]으로 시작한다.
     fn commit_mode(&self) -> CommitMode;

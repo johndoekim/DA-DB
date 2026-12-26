@@ -44,6 +44,22 @@ const SETTING_CHANGED: [i32; 2] = [5701, 5703];
 /// 이어 붙일 글의 상한. 루프에서 쏟아지는 `PRINT`가 메모리를 채우지 않게 한다.
 const MAX_REST: usize = 16 * 1024;
 
+/// 사용자가 글만 정해 낸 메시지의 번호: `PRINT`는 0, 번호 없는 `RAISERROR`는 50000이다.
+const USER_TEXT: [i32; 2] = [0, 50_000];
+
+/// 화면에 보일 서버 메시지(#155). 설정이 바뀌었다는 알림은 사용자의 문장이 낸 것이 아니라 `None`이다. 서버가 낸
+/// 메시지에는 찾아볼 수 있게 번호를 붙인다.
+pub(crate) fn shown_message(message: &ServerMessage) -> Option<dadb_core::ServerMessage> {
+    if SETTING_CHANGED.contains(&message.number) {
+        return None;
+    }
+    let label = (!USER_TEXT.contains(&message.number)).then(|| format!("Msg {}", message.number));
+    Some(dadb_core::ServerMessage::new(
+        label.as_deref(),
+        &message.text,
+    ))
+}
+
 impl Messages {
     /// 에러나 알림 하나를 모은다. 알림은 에러보다 먼저 와도 함께 보인다(`RAISERROR`의 앞 설명 등).
     pub(crate) fn add(&mut self, message: ServerMessage, kind: Kind) {

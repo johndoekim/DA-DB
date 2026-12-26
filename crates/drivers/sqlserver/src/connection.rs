@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
-    CommitMode, Connection, Ddl, DdlTarget, DescribedStatement, Execution, GroupParent, NameScope,
-    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
-    Transport, Value, is_commit, tr,
+    CommitMode, Connection, Ddl, DdlTarget, DescribedStatement, Execution, GroupParent, MessageLog,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
+    TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -24,7 +24,7 @@ use crate::catalog;
 use crate::cursor::{ReadError, push_utf16};
 use crate::ddl;
 use crate::decode;
-use crate::error::{Kind, Messages, lost, unexpected};
+use crate::error::{Kind, Messages, lost, shown_message, unexpected};
 use crate::handshake::Established;
 use crate::packet::Reader;
 use crate::read_only;
@@ -73,6 +73,8 @@ pub(crate) struct SqlServerConnection {
     /// 읽다 멈춘 행.
     row: Option<RowReader>,
     messages: Messages,
+    /// 실행 중에 온 서버 메시지(`PRINT` 등, #155). `messages`와 달리 에러가 없어도 화면이 읽는다.
+    log: Arc<MessageLog>,
     counts: Counts,
     ending: Ending,
     /// 열린 트랜잭션의 번호. 요청마다 붙인다. 트랜잭션 밖이면 0이다.
@@ -171,6 +173,7 @@ impl SqlServerConnection {
             opening: false,
             row: None,
             messages: Messages::default(),
+            log: Arc::new(MessageLog::new()),
             counts: Counts::default(),
             ending: Ending::default(),
             transaction_id: 0,
@@ -379,7 +382,12 @@ impl SqlServerConnection {
                     self.messages.add(message.clone(), Kind::Error);
                 }
             }
-            Token::Info(message) => self.messages.add(message.clone(), Kind::Info),
+            Token::Info(message) => {
+                if let Some(message) = shown_message(message) {
+                    self.log.push(message);
+                }
+                self.messages.add(message.clone(), Kind::Info);
+            }
             Token::EnvChange(change) => match change {
                 EnvChange::TransactionBegan(id) => self.in_transaction(*id),
                 EnvChange::TransactionEnded => self.in_transaction(0),
@@ -484,6 +492,10 @@ impl Connection for SqlServerConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         Arc::clone(&self.transaction)
+    }
+
+    fn message_log(&self) -> Option<Arc<MessageLog>> {
+        Some(Arc::clone(&self.log))
     }
 
     fn commit_mode(&self) -> CommitMode {

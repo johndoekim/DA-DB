@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
-    CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, NameScope,
-    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails, RelationInfo,
-    ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus, TransactionWatch,
-    Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
+    CommandOutcome, CommitMode, Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, RelationDetails,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus,
+    TransactionWatch, Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr,
+    tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -22,7 +23,7 @@ use crate::catalog;
 use crate::copy_out;
 use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
-use crate::error::{Farewell, query_error};
+use crate::error::{Heard, query_error};
 use crate::read_point::{Prelude, ReadPoint, prelude};
 use crate::ready::ReadyLog;
 
@@ -40,6 +41,8 @@ pub(crate) struct PgConnection {
     pub(crate) read_point: ReadPoint,
     /// 커밋 방식(#63). 수동이면 트랜잭션 밖의 문장 앞에 `BEGIN`을 보낸다.
     commit: CommitMode,
+    /// 실행 중에 온 서버 메시지(#155). 연결 작업이 넣는다.
+    messages: Arc<MessageLog>,
 }
 
 impl PgConnection {
@@ -50,13 +53,14 @@ impl PgConnection {
         target: CancelTarget,
         ready: Arc<ReadyLog>,
         commit: CommitMode,
-        farewell: Arc<Farewell>,
+        heard: Arc<Heard>,
     ) -> Self {
+        let messages = Arc::clone(heard.messages());
         let cancel = Arc::new(PgCancelHandle::new(
             client.cancel_token(),
             tls,
             target,
-            farewell,
+            heard,
         ));
         Self {
             client,
@@ -65,6 +69,7 @@ impl PgConnection {
             ready,
             read_point: ReadPoint::new(),
             commit,
+            messages,
         }
     }
 
@@ -287,6 +292,10 @@ impl Connection for PgConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         self.ready.watch()
+    }
+
+    fn message_log(&self) -> Option<Arc<MessageLog>> {
+        Some(Arc::clone(&self.messages))
     }
 
     fn commit_mode(&self) -> CommitMode {

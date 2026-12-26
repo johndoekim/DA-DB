@@ -2,11 +2,11 @@
 
 use std::error::Error as _;
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dadb_core::{
-    AuthFailure, BoxError, CancelError, ConnectError, QueryError, ServerClosed, ServerError,
-    TlsFailure, TlsMode,
+    AuthFailure, BoxError, CancelError, ConnectError, MessageLog, QueryError, ServerClosed,
+    ServerError, ServerMessage, TlsFailure, TlsMode,
 };
 use dadb_driver_net::{certificate_failure, other_failure};
 use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
@@ -14,22 +14,37 @@ use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
 use crate::cancel::PgCancelHandle;
 use crate::tls::Handshake;
 
-/// 서버가 연결을 끊으며 보낸 마지막 메시지(FATAL 등). 쉬는 연결을 서버가 끊으면 tokio-postgres는 그 에러를 연결
-/// 작업의 결과로만 알리고, 다음 호출은 까닭 없는 `closed` 에러를 받는다. 그래서 연결 작업을 띄울 때 남겨 둔다(#75).
+/// 연결 작업이 서버에게서 들은 것. 문장의 답이 아니어서 `tokio-postgres`가 연결 작업에만 준다.
 #[derive(Debug, Default)]
-pub(crate) struct Farewell(OnceLock<String>);
+pub(crate) struct Heard {
+    /// 서버가 연결을 끊으며 보낸 마지막 메시지(FATAL 등). 쉬는 연결을 서버가 끊으면 다음 호출은 까닭 없는 `closed`
+    /// 에러를 받는다. 그래서 남겨 둔다(#75).
+    farewell: OnceLock<String>,
+    /// 실행 중에 온 메시지(`NOTICE`, `WARNING` 등, #155).
+    messages: Arc<MessageLog>,
+}
 
-impl Farewell {
+impl Heard {
     /// 연결 작업이 서버 에러로 끝났으면 그 메시지를 남긴다.
-    pub(crate) fn keep(&self, err: &tokio_postgres::Error) {
+    pub(crate) fn keep_farewell(&self, err: &tokio_postgres::Error) {
         if let Some(db) = err.as_db_error() {
-            let _ = self.0.set(db.message().to_owned());
+            let _ = self.farewell.set(db.message().to_owned());
         }
     }
 
-    pub(crate) fn message(&self) -> Option<&str> {
-        self.0.get().map(String::as_str)
+    pub(crate) fn farewell(&self) -> Option<&str> {
+        self.farewell.get().map(String::as_str)
     }
+
+    pub(crate) fn messages(&self) -> &Arc<MessageLog> {
+        &self.messages
+    }
+}
+
+/// 서버 메시지(`NOTICE` 등)를 core 타입으로. 등급은 서버가 쓴 말 그대로다(서버의 `lc_messages`를 따른다).
+pub(crate) fn server_message(notice: &DbError) -> ServerMessage {
+    ServerMessage::new(Some(notice.severity()), notice.message())
+        .with_notes(notice.detail(), notice.hint())
 }
 
 pub(crate) fn server_error(db: &DbError) -> ServerError {
