@@ -10,9 +10,9 @@
 
 use dadb_core::{
     BoxError, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind,
-    ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind,
-    RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
+    DatabaseInfo, ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo,
+    RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -73,6 +73,28 @@ pub(crate) async fn schemas(
     rows.iter()
         .map(|row| {
             Ok(SchemaInfo {
+                name: row.try_get::<_, String>(0).map_err(unexpected)?.into(),
+            })
+        })
+        .collect()
+}
+
+/// 들어갈 수 있는 다른 DB. 템플릿, 연결을 받지 않는 DB, `DROP DATABASE`가 중간에 끊겨 못 쓰게 된 DB(`datconnlimit = -2`)는
+/// 뺀다.
+const DATABASES_SQL: &str = "SELECT datname::text FROM pg_catalog.pg_database \
+     WHERE datallowconn AND NOT datistemplate AND datconnlimit <> -2 \
+       AND datname <> pg_catalog.current_database() \
+       AND pg_catalog.has_database_privilege(oid, 'CONNECT') \
+     ORDER BY datname";
+
+pub(crate) async fn databases(
+    client: &Client,
+    cancel: &PgCancelHandle,
+) -> Result<Vec<DatabaseInfo>, QueryError> {
+    let rows = query(client, cancel, DATABASES_SQL, &[]).await?;
+    rows.iter()
+        .map(|row| {
+            Ok(DatabaseInfo {
                 name: row.try_get::<_, String>(0).map_err(unexpected)?.into(),
             })
         })

@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
-    CommitMode, Connection, Ddl, DdlTarget, DescribedStatement, Execution, GroupParent, MessageLog,
-    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
-    TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
+    CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
+    Execution, GroupParent, MessageLog, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
+    OriginName, OtherDatabases, QueryError, ReferencingKey, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus, TransactionWatch,
+    Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -64,7 +65,7 @@ pub(crate) struct SqlServerConnection {
     access: AccessMode,
     commit: CommitMode,
     /// 지금 쓰는 DB. `USE`로 바뀐다.
-    database: Box<str>,
+    database: Arc<DatabaseWatch>,
     response: Response,
     /// 지금 결과의 열. 행을 읽고 건너뛸 때 쓴다.
     columns: Vec<Column>,
@@ -167,7 +168,7 @@ impl SqlServerConnection {
             transport: established.transport,
             access,
             commit: CommitMode::Auto,
-            database: established.database,
+            database: Arc::new(DatabaseWatch::new(&established.database)),
             response: Response::Idle,
             columns: Vec::new(),
             opening: false,
@@ -391,7 +392,7 @@ impl SqlServerConnection {
             Token::EnvChange(change) => match change {
                 EnvChange::TransactionBegan(id) => self.in_transaction(*id),
                 EnvChange::TransactionEnded => self.in_transaction(0),
-                EnvChange::Database(name) => self.database = std::mem::take(name),
+                EnvChange::Database(name) => self.database.set(name),
                 _ => {}
             },
             Token::Columns(None) | Token::LoginAck | Token::Skipped => {}
@@ -494,6 +495,10 @@ impl Connection for SqlServerConnection {
         Arc::clone(&self.transaction)
     }
 
+    fn database_watch(&self) -> Option<Arc<DatabaseWatch>> {
+        Some(Arc::clone(&self.database))
+    }
+
     fn message_log(&self) -> Option<Arc<MessageLog>> {
         Some(Arc::clone(&self.log))
     }
@@ -521,7 +526,7 @@ impl Connection for SqlServerConnection {
         self.start(sql).await?;
         if self.next_rows(sql).await? {
             let statement = Arc::new(DescribedStatement {
-                database: self.database.clone(),
+                database: (*self.database.get()).into(),
                 sql: sql.into(),
             });
             return Ok(Execution::Rows(Box::new(SqlServerResultStream {
@@ -545,6 +550,14 @@ impl Connection for SqlServerConnection {
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::schemas(self).await
+    }
+
+    fn other_databases(&self) -> OtherDatabases {
+        OtherDatabases::Listed
+    }
+
+    async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        catalog::databases(self).await
     }
 
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {

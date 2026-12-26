@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _,
-    ConstraintKind, DescribedStatement, Execution, ForeignTarget, GroupParent, IndexKey, NameScope,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError,
-    ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo, ServerError, SqlDialect,
-    TriggerEvent, TriggerTiming, Value, quote_identifier, sort_objects, source_relation, tr,
+    ConstraintKind, DatabaseInfo, DescribedStatement, Execution, ForeignTarget, GroupParent,
+    IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+    ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value, quote_identifier, sort_objects,
+    source_relation, tr,
 };
 
 use crate::connection::SqlServerConnection;
@@ -123,6 +124,24 @@ async fn schema_names(
 
 pub(crate) async fn schemas(conn: &mut SqlServerConnection) -> Result<Vec<SchemaInfo>, QueryError> {
     schema_names(conn, SCHEMAS_SQL).await
+}
+
+/// 들어갈 수 있는 다른 DB. 시스템 DB(번호 1~4)와 배포 DB, 온라인이 아닌 DB는 뺀다. Azure SQL Database는 `master`와 지금 DB만
+/// 알려 주어 비어 있다.
+const DATABASES_SQL: &str = "SELECT name FROM sys.databases \
+     WHERE database_id > 4 AND is_distributor = 0 AND state = 0 AND database_id <> DB_ID() \
+       AND HAS_DBACCESS(name) = 1 \
+     ORDER BY name COLLATE Latin1_General_100_BIN2";
+
+pub(crate) async fn databases(
+    conn: &mut SqlServerConnection,
+) -> Result<Vec<DatabaseInfo>, QueryError> {
+    Ok(text_rows(conn, DATABASES_SQL)
+        .await?
+        .iter()
+        .filter_map(|row| cell(row, 0))
+        .map(|name| DatabaseInfo { name: name.into() })
+        .collect())
 }
 
 pub(crate) async fn search_path(
