@@ -25,6 +25,7 @@ fn write_workspace(dir: &Path, file: Option<&Path>, modified: bool, cursor: usiz
             connection: None,
             file_time: None,
             file_len: None,
+            table: None,
         }],
         active: None,
     };

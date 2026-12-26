@@ -9,7 +9,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 
 use super::{
     calls, catalog, connect_with, connected, editor_text, exists, expand_public, let_settle,
-    loaded_schemas, menu_item, move_cursor, open_main_view, press, save_profile, settle, toggle,
+    loaded_schemas, menu_named, move_cursor, open_main_view, press, save_profile, settle, toggle,
     tree_node, type_sql, wait_tree,
 };
 use crate::catalog_model::CatalogStatus;
@@ -123,7 +123,9 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", orders as usize)),
         [
+            "데이터 보기",
             "이름 복사",
+            "이름 넣기",
             "SELECT 넣기",
             "정보 보기",
             "DDL 보기",
@@ -141,10 +143,7 @@ fn one_undo_removes_an_insert(cx: &mut TestAppContext) {
     type_sql(cx, handle, &view, "SELECT * FROM ");
     let_settle(cx);
 
-    cx.update_window(handle, |_, window, cx| {
-        window.double_click(("tree-node", orders as usize), cx);
-    })
-    .unwrap();
+    menu_named(cx, handle, ("tree-node", orders as usize), "이름 넣기");
     settle(cx, |cx| {
         editor_text(cx, &view) == "SELECT * FROM public.orders"
     });
@@ -154,7 +153,7 @@ fn one_undo_removes_an_insert(cx: &mut TestAppContext) {
     type_sql(cx, handle, &view, "SELECT 1");
     let_settle(cx);
     move_cursor(cx, handle, &view, 0, 0);
-    menu_item(cx, handle, ("tree-node", orders as usize), 1);
+    menu_named(cx, handle, ("tree-node", orders as usize), "SELECT 넣기");
     settle(cx, |cx| {
         editor_text(cx, &view) == "SELECT 1;\nSELECT * FROM public.orders LIMIT 200;"
     });

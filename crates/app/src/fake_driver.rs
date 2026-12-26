@@ -12,6 +12,7 @@
 //! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `endless`(앞 결과를 그 연결이 취소될 때까지 쉬지 않고 되풀이한다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
 //! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
 //! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
+//! | `select * from 스키마.이름` | 트리의 데이터 보기(#154)가 보내는 꼴. `fake rows N`과 같고 `N`은 `FakeState.table_rows`다 |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -281,6 +282,8 @@ pub struct FakeState {
     pub last_tls: Mutex<Option<TlsMode>>,
     /// 마지막 연결 시도의 접근 방식.
     pub last_access: Mutex<Option<AccessMode>>,
+    /// 트리의 데이터 보기가 보내는 `select * from 스키마.이름`이 내는 행 수(#154).
+    pub table_rows: AtomicUsize,
     /// `execute`가 받은 SQL. 받은 그대로다.
     pub executed: Mutex<Vec<String>>,
     /// 부른 순서: `execute:{sql}`, `reset`, `cancel-start`, `cancel-end`.
@@ -1163,6 +1166,11 @@ impl FakeConnection {
                 parts,
             })));
         }
+        if reads_whole_table(sql) {
+            let rows = self.state.table_rows.load(Ordering::SeqCst).to_string();
+            let stream = self.fake_stream(&rows, self.fake_rows_columns(sql))?;
+            return Ok(Execution::Rows(Box::new(stream)));
+        }
         if let Some((rows, delay, later)) = fake_rows(sql) {
             let later = if self.state.hold_later_chunks.load(Ordering::SeqCst) {
                 LaterChunks::Held
@@ -1366,6 +1374,12 @@ pub fn reads_current_item(sql: &str, dialect: SqlDialect) -> bool {
         SqlDialect::MySql => rereads_fake_items(sql) && sql.ends_with(" FOR UPDATE"),
         SqlDialect::SqlServer => sql.contains(" FROM public.fake_items WITH (REPEATABLEREAD) "),
     }
+}
+
+/// `* FROM 스키마.이름` 꼴인지(앞의 `select `는 뗀 뒤다). 뒤에 다른 절이 없을 때만이다.
+fn reads_whole_table(sql: &str) -> bool {
+    sql.strip_prefix("* FROM ")
+        .is_some_and(|table| table.contains('.') && !table.contains([' ', '\n']))
 }
 
 /// `fake rows N` 꼴이면 (행 수 글자, 묶음마다 기다릴 시간, 첫 묶음 뒤 묶음의 동작).
