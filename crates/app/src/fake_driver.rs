@@ -72,12 +72,12 @@ use std::time::Duration;
 use dadb_core::{
     AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo, ColumnKey,
     ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
-    CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, MessageLog,
-    NameScope, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    ReferencingKey, RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
-    SchemaInfo, ServerError, ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time,
-    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS,
-    Value, begins_implicitly,
+    CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver, Execution,
+    GroupLevel, GroupParent, MessageLog, NameScope, NetworkDefaults, Nullability, ObjectGroup,
+    ObjectInfo, ObjectScope, OtherDatabases, QueryError, ReferencingKey, RelationDetails,
+    RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
+    ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
+    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -342,6 +342,11 @@ pub struct FakeState {
     pub refuse_catalog: AtomicBool,
     /// 연결 시도마다의 접근 방식.
     pub connect_accesses: Mutex<Vec<AccessMode>>,
+    /// 네트워크 연결 시도마다의 DB 이름(#161).
+    pub connect_databases: Mutex<Vec<String>>,
+    /// 서버의 DB들(#161). 넣으면 `PostgreSQL` 서버처럼 연결마다 DB 하나만 보는 서버다. 지금 DB의 이름을 알려 주고, 다른 DB의
+    /// 목록을 주고, SQL Server처럼 `use {이름}`으로 바꾼다. 연결하기 전에 넣는다.
+    pub databases: Mutex<Vec<String>>,
     /// 서버의 연결 수 한도. 넘으면 53300으로 거절한다. `PostgreSQL`이 역할 한도를 셀 때처럼 맺는 중인 연결도
     /// 센다. 그래서 둘을 동시에 맺으면 먼저 시작한 쪽도 거절될 수 있다.
     pub connection_limit: Mutex<Option<usize>>,
@@ -529,6 +534,7 @@ impl Driver for FakeDriver {
                 transport: Transport::Local,
                 access: config.access,
                 transaction: Arc::new(TransactionWatch::new()),
+                database: Arc::new(DatabaseWatch::new("")),
                 commit: editor_commit(config),
             }));
         };
@@ -601,6 +607,7 @@ impl Driver for FakeDriver {
             },
             access: config.access,
             transaction: Arc::new(TransactionWatch::new()),
+            database: Arc::new(DatabaseWatch::new(&target.database)),
             commit: editor_commit(config),
         }))
     }
@@ -618,13 +625,17 @@ impl FakeState {
             ));
     }
 
-    /// 네트워크 연결 시도의 접근 방식, TLS 모드, 비밀번호를 남긴다.
+    /// 네트워크 연결 시도의 접근 방식, DB 이름, TLS 모드, 비밀번호를 남긴다.
     fn note_attempt(&self, config: &ConnectionConfig, target: &dadb_core::NetworkTarget) {
         const HELD: &str = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
         self.connect_accesses
             .lock()
             .expect(HELD)
             .push(config.access);
+        self.connect_databases
+            .lock()
+            .expect(HELD)
+            .push(target.database.clone());
         *self.last_tls.lock().expect(HELD) = Some(target.tls.clone());
         *self.last_access.lock().expect(HELD) = Some(config.access);
         *self.last_password.lock().expect(HELD) = Some(target.password.expose().to_owned());
@@ -671,6 +682,8 @@ struct FakeConnection {
     /// 읽기 전용이면 쓰기 문장을 서버처럼 거절한다.
     access: AccessMode,
     transaction: Arc<TransactionWatch>,
+    /// 지금 쓰는 DB(#161). `use`가 바꾼다.
+    database: Arc<DatabaseWatch>,
     /// 커밋 방식(#63). 수동이면 PostgreSQL 드라이버처럼 트랜잭션 밖의 문장 앞에서 트랜잭션을 연다.
     commit: CommitMode,
 }
@@ -718,6 +731,35 @@ impl FakeConnection {
         Ok(())
     }
 
+    /// 서버의 DB들([`FakeState::databases`]).
+    fn databases_of_server(&self) -> Vec<String> {
+        self.state
+            .databases
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .clone()
+    }
+
+    /// `use {이름}`이면 지금 DB를 바꾼다(#161). 서버에 없는 이름이면 에러이고 그대로다.
+    fn use_database(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
+        let name = sql.strip_prefix("use ")?;
+        Some(
+            if self.databases_of_server().iter().any(|known| known == name) {
+                self.database.set(name);
+                Ok(Execution::Command {
+                    rows_affected: None,
+                    outcome: CommandOutcome::Done,
+                })
+            } else {
+                Err(QueryError::Server(server_error(
+                    "911",
+                    &format!("Database '{name}' does not exist"),
+                    None,
+                )))
+            },
+        )
+    }
+
     fn catalog(&self) -> std::sync::MutexGuard<'_, FakeCatalog> {
         self.state
             .catalog
@@ -762,6 +804,29 @@ impl Connection for FakeConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         Arc::clone(&self.transaction)
+    }
+
+    fn database_watch(&self) -> Option<Arc<DatabaseWatch>> {
+        (!self.databases_of_server().is_empty()).then(|| Arc::clone(&self.database))
+    }
+
+    fn other_databases(&self) -> OtherDatabases {
+        if self.databases_of_server().is_empty() {
+            OtherDatabases::None
+        } else {
+            OtherDatabases::Listed
+        }
+    }
+
+    async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        self.catalog_call("databases".to_owned()).await?;
+        let now = self.database.get();
+        Ok(self
+            .databases_of_server()
+            .into_iter()
+            .filter(|name| **name != *now)
+            .map(|name| DatabaseInfo { name: name.into() })
+            .collect())
     }
 
     fn message_log(&self) -> Option<Arc<MessageLog>> {
@@ -983,12 +1048,15 @@ impl FakeConnection {
     }
 
     /// 첫 단어가 트랜잭션 문장이면 상태를 바꾸고 결과를 돌려준다. PostgreSQL 서버처럼 실패한 트랜잭션의 커밋
-    /// 문장은 에러 없이 롤백으로 끝난다. 저장점 문장(`savepoint`, `release`, `rollback to`)도 여기서 한다.
+    /// 문장은 에러 없이 롤백으로 끝난다. 저장점 문장(`savepoint`, `release`, `rollback to`)과 DB를 바꾸는 `use`(#161)도 여기서 한다.
     fn run_transaction_word(
         &self,
         sql: &str,
         first: &str,
     ) -> Option<Result<Execution<'static>, QueryError>> {
+        if first == "use" {
+            return self.use_database(sql);
+        }
         let tsql = self.state.sql_dialect() == SqlDialect::SqlServer;
         let first = TSQL_TRANSACTION
             .iter()

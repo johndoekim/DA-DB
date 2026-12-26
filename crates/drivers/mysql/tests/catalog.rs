@@ -11,8 +11,8 @@ use common::NetConfig as _;
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
     GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind, SqlDialect, TriggerEvent,
-    TriggerTiming, statements_to_run,
+    OtherDatabases, QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind,
+    SqlDialect, TriggerEvent, TriggerTiming, statements_to_run,
 };
 
 use common::{MARIADB_LATEST, MYSQL_LATEST, Running, Server, all_rows, connect, start};
@@ -66,6 +66,8 @@ async fn checks(server: Server) {
         assert!(!schemas.iter().any(|name| name == hidden), "{schemas:?}");
     }
     assert!(schemas.iter().any(|name| name == "test"), "{schemas:?}");
+    // 스키마 목록이 이미 서버의 DB라 다른 DB를 따로 보이지 않는다(#161).
+    assert_eq!(conn.other_databases(), OtherDatabases::None);
 
     // 관계 종류와 이름순.
     setup(

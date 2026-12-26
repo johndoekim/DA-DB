@@ -212,6 +212,15 @@ impl LosingWork {
         }
     }
 
+    /// 함께 버릴 연결들의 잃는 작업을 하나로 모은다(#161). 문장은 첫 것을, 트랜잭션은 처음 본 상태를 남기고 편집 수는 더한다.
+    pub fn merge(works: impl IntoIterator<Item = Self>) -> Option<Self> {
+        works.into_iter().reduce(|all, work| Self {
+            running_write: all.running_write.or(work.running_write),
+            transaction: all.transaction.or(work.transaction),
+            unsaved_edits: all.unsaved_edits + work.unsaved_edits,
+        })
+    }
+
     /// 잃는 것 가운데 가장 무거운 것.
     pub fn losing(&self) -> Losing {
         if self.transaction.is_some() {

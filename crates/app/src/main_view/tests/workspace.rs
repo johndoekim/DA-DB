@@ -23,6 +23,7 @@ fn write_workspace(dir: &Path, file: Option<&Path>, modified: bool, cursor: usiz
             cursor,
             number: None,
             connection: None,
+            database: None,
             file_time: None,
             file_len: None,
             table: None,

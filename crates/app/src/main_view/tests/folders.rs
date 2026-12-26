@@ -15,6 +15,7 @@ use super::{
 };
 use crate::connection_panel::ConnectionStatus;
 use crate::folder_dialog::FolderForm;
+use crate::live::LiveKey;
 use crate::main_view::MainView;
 
 fn profile(id: u64, name: &str) -> ConnectionProfile {
@@ -813,6 +814,35 @@ fn hidden_plain_connection_has_no_mark(cx: &mut TestAppContext) {
         Some("열림 1")
     );
     assert!(!exists(cx, handle, ("folder-tag", 0usize)));
+}
+
+/// 저장된 연결은 닫혀 있고 그 서버의 다른 DB만 열려 있어도(#161) 접은 폴더 행에 열린 수와 운영 표시가 보인다.
+#[gpui_kit::test]
+fn hidden_production_database_is_marked(cx: &mut TestAppContext) {
+    let mut seed = seeded();
+    let mut production = profile(2, "서울 PG");
+    production.tag = ConnectionTag::Production;
+    seed.upsert(production, None);
+    let (handle, view, _fx) = open_list(cx, &seed);
+    let sales = LiveKey::on_server(ConnectionId(2), Some("sales"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.connect_saved(sales, window, cx));
+    })
+    .unwrap();
+    wait_prompt(cx, handle);
+    answer_prompt(cx, handle, &view, "pw");
+    wait_connected(cx, &view);
+
+    click(cx, handle, ("folder-toggle", 0usize));
+
+    assert_eq!(
+        shown(cx, handle, ("folder-tag", 0usize)).as_deref(),
+        Some("운영")
+    );
+    assert_eq!(
+        shown(cx, handle, ("folder-open", 0usize)).as_deref(),
+        Some("열림 1")
+    );
 }
 
 /// 접은 폴더 안에 열린 운영 연결이 있으면 폴더 행에 운영 표시가 붙는다(CLAUDE.md 7절). 운영이 아니면 없다.

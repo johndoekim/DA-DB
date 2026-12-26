@@ -20,7 +20,7 @@ fn on(config: &ConnectionConfig, database: &str) -> ConnectionConfig {
 async fn names(conn: &mut dyn Connection) -> Vec<String> {
     conn.databases()
         .await
-        .unwrap()
+        .expect("DB 목록을 읽어야 한다")
         .into_iter()
         .map(|database| database.name.into())
         .collect()

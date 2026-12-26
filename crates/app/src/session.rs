@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
-    ConnectionConfig, ConnectionPurpose, Driver, EditTransaction, Execution, MessageTail,
-    QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure, TransactionStatus,
-    TransactionWatch, Transport, Tunnel, Value, tr,
+    ConnectionConfig, ConnectionPurpose, DatabaseWatch, Driver, EditTransaction, Execution,
+    MessageTail, QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect, SshFailure,
+    TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -539,6 +539,7 @@ struct Started {
     events: UnboundedReceiver<SessionEvent>,
     transport: Transport,
     transaction: Arc<TransactionWatch>,
+    database: Option<Arc<DatabaseWatch>>,
     commit: CommitMode,
     draining: Arc<Draining>,
     driver: Arc<dyn Driver>,
@@ -560,6 +561,7 @@ impl Started {
             _commands: self.commands,
             transport: self.transport,
             transaction: self.transaction,
+            database: self.database,
             dialect,
             access,
             commit: self.commit,
@@ -593,6 +595,7 @@ fn start_session(
     let relay = MessageRelay::start(&*connection, event_tx.downgrade());
     let transport = connection.transport();
     let transaction = connection.transaction_watch();
+    let database = connection.database_watch();
     let commit = connection.commit_mode();
     let draining = Arc::new(Draining::default());
     let (commands, command_rx) = unbounded_channel();
@@ -617,6 +620,7 @@ fn start_session(
         events,
         transport,
         transaction,
+        database,
         commit,
         draining,
         driver,
@@ -632,6 +636,8 @@ pub struct Session {
     transport: Transport,
     /// 드라이버가 응답을 받을 때마다 맞추는 트랜잭션 상태. 연결을 버리기 전에 읽는다.
     transaction: Arc<TransactionWatch>,
+    /// 지금 쓰는 DB의 이름(#161). 드라이버가 알려 주지 않으면 없다.
+    database: Option<Arc<DatabaseWatch>>,
     /// 드라이버의 SQL 방언. 실행 전 판별에 쓴다.
     dialect: SqlDialect,
     /// 연결할 때 요청한 접근 방식. 드라이버가 걸었는지 확인한 값이다.
@@ -656,6 +662,11 @@ impl Session {
     /// 드라이버가 마지막으로 본 트랜잭션 상태. 실행 중이면 그 문장 앞의 상태다.
     pub fn transaction(&self) -> TransactionStatus {
         self.transaction.get()
+    }
+
+    /// 지금 쓰는 DB의 이름(#161). 드라이버가 알려 주지 않으면 없다.
+    pub fn database(&self) -> Option<Arc<str>> {
+        self.database.as_ref().map(|database| database.get())
     }
 
     pub fn dialect(&self) -> SqlDialect {

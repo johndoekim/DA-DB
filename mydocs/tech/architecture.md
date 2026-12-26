@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/tech/architecture.md
-last_verified: 2026-12-23
+last_verified: 2026-12-26
 ---
 
 # 아키텍처
@@ -59,6 +59,9 @@ pub trait Connection: Send {
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError>;  // 취소 표시가 있으면 보내지 않는다(#75)
     async fn close(&mut self) {}             // 버리기 직전의 끝 인사(MySQL COM_QUIT). 기본은 아무것도 하지 않는다(#75)
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                    // 스키마 트리(#24)
+    fn other_databases(&self) -> OtherDatabases { OtherDatabases::None }                   // 서버에 이 연결로 보이지 않는 다른 DB가 있을 수 있는지(#161)
+    async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError>;                // 그 DB들. 기본 구현은 빈 목록(#161)
+    fn database_watch(&self) -> Option<Arc<DatabaseWatch>> { None }                        // 지금 DB의 이름 칸(#161)
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError>;
     async fn columns(&mut self, schema: &str, relation: &str) -> Result<Vec<ColumnMeta>, QueryError>;
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError>;                // 자동완성(#25)
@@ -133,6 +136,9 @@ pub trait CancelHandle: Send + Sync {
 - **`search_path`**(#25): 스키마 없이 쓴 이름을 서버가 찾는 스키마, 찾는 순서대로다(PostgreSQL 서버는 `current_schemas(false)`. `$user`를 풀고 없는 스키마와 암묵적 `pg_catalog`는 뺀다). 트리 연결에서만 부르고, 자동완성이 짧은 이름으로 낼 관계를 정할 때 쓴다. 이 연결의 설정이라 에디터 연결에서 `SET search_path`로 바꾼 것은 보이지 않는다.
   - PostgreSQL 드라이버는 시스템 카탈로그(`pg_namespace`, `pg_class`, `pg_attribute`, `pg_index`, 객체 묶음(#68)은 더해 `pg_proc`, `pg_constraint`, `pg_trigger`)를 직접 읽는다(`catalog.rs`). `information_schema`는 권한이 있는 객체만 보여 주고 느려서 쓰지 않는다. 파티션(`relispartition`, 10+)은 부모만 보인다. 파티션 테이블을 가리키는 외래 키가 파티션마다 만든 자식 제약(`conparentid` ≠ 0, 11+)도 빼고 부모 제약 하나만 보인다. 타입 표기는 `format_type`(psql `\d`와 같다)이다. 정한 이유는 [Task #24 수행계획서](../plans/task_24.md) 3.2~3.3절, 4.4~4.5절에 있다.
   - MySQL 드라이버는 `information_schema`를 읽는다. MySQL의 DB(`CREATE DATABASE`)를 스키마로 보인다(아래 "MySQL 드라이버의 연결과 실행").
+- **서버의 다른 DB**(#161, `core/src/database.rs`): 연결 하나가 DB 하나만 보는 PostgreSQL과 SQL Server만 `OtherDatabases::Listed`를 준다. MySQL은 스키마 목록이 이미 서버의 DB이고 SQLite는 파일 하나다.
+  - `databases`는 열 수 있는 DB만 이름순으로 주고 지금 DB는 뺀다. PostgreSQL은 연결을 받고 템플릿이 아니고 `CONNECT` 권한이 있는 DB, SQL Server는 시스템 DB가 아니고 온라인이고 `HAS_DBACCESS`인 DB다. 이름은 연결 설정의 DB 칸에 그대로 넣는다.
+  - `DatabaseWatch`는 지금 DB의 이름을 읽는 칸이다. 트랜잭션 상태 칸처럼 연결과 따로 있다. SQL Server 드라이버는 서버가 보내는 알림(`ENVCHANGE`)으로 바꿔 `USE`를 글로 짐작하지 않는다.
 - **객체 묶음**(#68, [Task #68 수행계획서](../plans/task_68.md) 3절): 스키마와 관계 아래의 함수·프로시저·시퀀스·제약·인덱스·트리거다.
   - `object_groups(parent)`는 부모(`GroupParent`: 스키마, 또는 관계 종류) 아래에 보일 묶음(`ObjectGroup`)과 순서다. 그 DB에 없는 종류는 넣지 않는다. 연결을 맺은 뒤 바뀌지 않아(서버 종류에 따라 다를 수는 있다) 화면은 트리 연결을 맺을 때 부모 여섯 가지를 한 번 읽는다. 화면은 여기 없는 묶음을 조회하지 않는다.
   - `objects(scope, group)`은 스키마 안(`ObjectScope::Schema`)이나 관계 안(`ObjectScope::Relation`)의 객체다. 이름순이고 이름이 없는 것은 뒤다. 없는 자리는 빈 목록이다. `ObjectInfo { name: Option, detail: ObjectDetail }`의 내용은 묶음마다 다르다: 함수·프로시저(종류와 인자), 시퀀스, 인덱스(기본 키·고유·보통과 키 열, 식은 그 글), 제약(기본 키·고유·외래 키(대상)·검사·배제와 열), 트리거(때와 사건).
@@ -313,7 +319,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 
 | 몫 | 하는 일 |
 |---|---|
-| app `live.rs` | 연결 키 `LiveKey`(`Saved(ConnectionId)`, 측정 모드 `Probe(n)`), 열린 연결 하나 `LiveConnection`(이름·표시, 연결 번호 `generation`, 세션, 트리 모델, 연결·이벤트 작업, 마지막 실행 `LastRun`), 순수 함수(`connect_plan`, `tab_counts`) |
+| app `live.rs` | 연결 키 `LiveKey`(`Saved(ConnectionId)`, 그 서버의 다른 DB `Database(ConnectionId, DatabaseKey)`(#161), 측정 모드 `Probe(n)`), 열린 연결 하나 `LiveConnection`(이름·표시, 연결 번호 `generation`, 세션, 트리 모델, 연결·이벤트 작업, 마지막 실행 `LastRun`), 순수 함수(`connect_plan`, `tab_counts`) |
 | app `MainView` | 연결 목록, 연결마다의 연결 요청(`pending`), 실행 번호. 연결·다시 연결·끊기·삭제, 탭 붙이기, 고른 탭을 따르는 표시 |
 | app `SqlWorkspace`, `SqlTab` | 탭마다 쓰는 연결(`SqlTab::connection`, 저장하지 않는다), 연결마다의 자동완성 트리 |
 | app `ConnectionPanel`, `panel_rows` | 열린 연결마다 상태·트리·펼친 자리·쓰는 탭 수, 끊기 버튼, 아래 상태 줄(고른 탭의 연결) |
@@ -326,6 +332,15 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 새 탭(새로, 새 탭에 연 파일, 마지막 탭을 닫으면 남기는 빈 탭)은 고른 탭(닫은 탭)의 연결을 쓴다. 앱을 다시 열면 탭은 쓰던 저장 연결을 가리키기만 하고 연결하지 않는다(#123. 운영 DB에 저절로 붙는 것을 피한다). 선택 상자에 `이름 (연결 안 됨)`과 `"이름"에 연결`이 보이고, 그대로 실행하면 그 연결에 연결되어 있지 않다고 알린다. 한 탭에서 연결하면 같은 연결을 가리키던 탭이 모두 쓴다. 가리키는 연결을 목록에서 찾지 못하면(목록을 읽지 못한 실행 등) `연결 없음`으로 보이고, 작업 공간의 값은 그대로 둔다.
 - **끊기**(버튼, 연결 행 메뉴): 그 연결의 잃는 작업을 묻고(`취소하고 끊기`·`롤백하고 끊기`) 뺀다. 그 연결을 쓰던 탭은 "연결 없음"이 되고 결과 패널은 세션을 놓는다. 다시 열어도 되살리지 않는다(#123). 삭제도 그 연결만 뺀다. 열지 않은 연결을 지워도 그 연결을 가리키던 탭은 "연결 없음"이 된다.
 - **연결 끊김·세션 종료**: 그 연결의 세션만 버리고 행과 탭은 남는다. 다시 연결하면 그 탭들이 그대로 쓴다.
+
+**서버의 다른 DB**(#161, [Task #161 수행계획서](../plans/task_161.md) 3절)
+- 다른 DB는 저장된 연결의 설정에서 DB 이름만 바꾼(`ConnectionProfile::with_database`) 따로 연 연결이다. 에디터 연결과 트리 연결이 둘 다 있어 탭, 트랜잭션, 취소, 읽기 전용, 운영 표시가 다른 연결과 같은 코드로 돈다. DB 하나를 열면 서버 연결이 둘 는다. 앱의 메모리는 DB마다 0.2 MB쯤이고 불러온 트리만큼 더 든다.
+- 저장된 연결의 트리 맨 앞에 접힌 `다른 데이터베이스` 폴더가 있다(`NodeKind::Databases`). 펼칠 때 목록을 읽는다(`LoadTarget::Databases`). 이름(`NodeKind::Database`)을 두 번 누르거나 Enter, 메뉴의 `연결`, 아래 단추로 열면 고른 탭이 그 DB를 쓴다. 연 DB의 트리에는 이 폴더를 두지 않는다(`DatabaseFolder::Hidden`).
+- 연 DB는 그 연결 행 바로 아래에 제 트리를 단 행이다(`PanelRow::Database`). 저장된 연결이 닫혀 있어도 보인다. 연결 행을 접으면 `DB N개 열림`이 연결 행에 보이고, 접은 연결 폴더의 `열림 N`과 운영 표시에도 든다.
+- 이름은 `연결 이름 / DB`이고, 연결 설정이 아니라 드라이버가 본 지금 DB(`DatabaseWatch`)다. `USE`를 실행하면 선택 상자, 상태 줄, 운영 띠, 실행 기록의 이름이 바뀐다. 트리는 연결한 DB의 것 그대로다. 지금 DB를 알려 주지 않는 드라이버(MySQL, SQLite)는 연결 이름만 보인다.
+- 끊기: 연 DB의 행은 그 DB만 끊는다. 저장된 연결을 끊거나 지우면 거기서 연 DB도 끊고, 잃는 작업은 한 창에서 묻는다. 저절로 끊지는 않는다.
+- 비밀번호는 들고 있지 않아, `연결할 때 묻기`로 둔 연결은 DB를 열 때마다 묻는다.
+- PgBouncer를 거친 연결은 목록에 있는 DB라도 풀러 설정에 없으면 열리지 않는다. 서버의 오류를 그대로 보인다.
 
 **실행**
 - 탭이 쓰는 연결로 확인(읽기 전용, 위험 SQL, 실행 중인 쓰기)하고 보낸다. 위험 SQL 확인 창의 이름과 운영 표시도 그 연결이다. 창이 떠 있는 동안 탭의 연결이 바뀌었거나 그 연결을 다시 맺었으면(`generation`) 보내지 않는다.
@@ -669,7 +684,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - **선택**: 행 키(연결, 노드, 자리표시)로 들어, 불러오기·새로고침 뒤에도 같은 노드에 남는다. 사라지면 가장 가까운 남은 조상으로 옮긴다. 폴더를 접어 숨으면 가장 가까운 보이는 위 폴더로 옮긴다. 연결 버튼은 연결 행을 골랐을 때만, 편집·삭제는 연결 행이나 폴더 행을 골랐을 때만 켜진다(트리 행을 고른 채 연결을 지우지 않게). 폴더 행에서는 편집·삭제가 폴더의 이름 바꾸기·지우기다(#73).
 - **행의 글**: 이름 오른쪽에 흐린 글을 둔다. 관계는 종류, 열은 타입·NOT NULL·PK다. 객체는 함수 `(인자)`(집계·윈도는 `· 집계`·`· 윈도`), 인덱스 `기본 키 (열)`·`고유 (열)`·`(열)`, 제약 `외래 키 (열) → 스키마.관계`·`검사` 등, 트리거 `BEFORE INSERT, UPDATE`다(`panel_rows.rs`의 `object_detail_text`). 이름 없는 객체는 이 글을 이름 자리에 보인다. 넘치는 글은 말줄임표로 끝난다. 흐린 글이 먼저 줄고, 이름은 행의 70%를 넘을 때만 준다(#68 5단계).
 - **키**(목록에 포커스): ↑↓ Home End로 옮기고, →는 펼치기 또는 첫 자식, ←는 접기 또는 부모다(연결 폴더도 같다. 폴더 안 연결의 ←는 그 폴더로 간다). Enter는 연결 폴더 행이면 펼치기·접기, 연결 행이면 연결(고른 탭이 이미 쓰는 열린 연결은 다시 연결하지 않고, 다른 탭이 쓰는 열린 연결이면 고른 탭만 붙인다), 스키마·폴더는 펼치기·접기, 관계는 데이터 보기(#154), 열·객체는 이름 넣기, 실패 행은 다시 불러오기다. Shift+Enter는 관계도 이름만 넣는다.
-- **마우스**: 화살표는 펼치기·접기. 연결 폴더·스키마·폴더를 두 번 누르면 펼치기·접기, 관계를 두 번 누르면 데이터 보기, 열·객체를 두 번 누르면 이름 넣기다.
+- **마우스**: 화살표는 펼치기·접기. 연결 폴더·스키마·폴더를 두 번 누르면 펼치기·접기, 관계를 두 번 누르면 데이터 보기, 다른 DB의 이름을 두 번 누르면 연결(#161), 열·객체를 두 번 누르면 이름 넣기다.
 - **찾기**(#85): 패널 목록 위 `이름 찾기` 칸에 글이 있으면 `search_rows`가 맞는 행과 그 조상만 만든다. 그동안 키와 마우스는 접지 않는다(아래 "연결 패널 편의").
 
 **트리 동작**: 데이터 보기만 실행한다. 나머지는 글을 넣거나 복사하거나 보이기만 하고, 실행은 사용자가 Ctrl+Enter로 한다.
@@ -1017,7 +1032,7 @@ width = 500        # px. 없으면 처음 값(420)
 | app `MainView` | 탭 줄과 에디터 위 줄(두 줄은 `main_view/header.rs`의 뷰에 두고 보일 것이 바뀐 프레임에만 새로 그린다, #30. 파일 이름, ●, 인코딩(#81), 알림, `다시 읽기`(#81), 탭의 연결 선택 상자(#62), 커밋 방식 단추와 커밋·롤백 버튼(#63), 기록 단추(#64), 버튼과 `최근` 메뉴(#81)), 창 제목, 단축키, 끌어다 놓은 파일 열기(#81), 실행을 탭의 연결에 잇기, 묻는 창과 닫기 확인 차례(`CloseStep`) |
 
 **파일**(설정 폴더 아래 `editor/`)
-- `workspace.toml`: 형식 버전(5), 고른 탭 `active`, 탭 목록(화면 순서). 탭마다 `id`(내용 파일 번호), 연결된 파일 `file`(없으면 칸이 없다), 파일과 내용이 다른지 `modified`, 커서 바이트 위치 `cursor`, 파일 없는 탭의 이름 번호 `number`(`새 SQL {n}`), 마지막으로 읽거나 쓴 때의 파일 수정 시각 `file_time`(UNIX 시각부터 센 나노초)과 크기 `file_len`(바이트, #118), 쓰던 저장 연결의 id `connection`(#123. 측정 모드 연결은 남기지 않는다), 트리에서 연 테이블의 이름 `table`(#154. 이때 `modified`는 앱이 넣은 문장과 다른지다). 시각을 정수로 둔 것은 TOML의 날짜를 나노초까지 지키지 않는 도구가 있기 때문이다. 형식 1(#50, `active`·`number` 없음)과 형식 2(#61, `file_time`·`file_len` 없음), 형식 3(#118, `connection` 없음), 형식 4(#123, `table` 없음)는 읽고, 다음 저장 때 형식 5로 쓴다(번호를 줄 탭이 있으면 되살리자마자 쓴다). 옛 형식에 새 칸이 있거나, 모르는 칸이나 더 높은 버전이면 읽지 않고 그 실행에서는 덮어쓰지 않는다(연결 목록과 같다). 형식 5를 쓴 뒤에는 옛 빌드가 "더 새 버전"으로 보고 보존하지 않는다.
+- `workspace.toml`: 형식 버전(6), 고른 탭 `active`, 탭 목록(화면 순서). 탭마다 `id`(내용 파일 번호), 연결된 파일 `file`(없으면 칸이 없다), 파일과 내용이 다른지 `modified`, 커서 바이트 위치 `cursor`, 파일 없는 탭의 이름 번호 `number`(`새 SQL {n}`), 마지막으로 읽거나 쓴 때의 파일 수정 시각 `file_time`(UNIX 시각부터 센 나노초)과 크기 `file_len`(바이트, #118), 쓰던 저장 연결의 id `connection`(#123. 측정 모드 연결은 남기지 않는다), 그 연결에서 연 다른 DB를 쓰면 그 이름 `database`(#161), 트리에서 연 테이블의 이름 `table`(#154. 이때 `modified`는 앱이 넣은 문장과 다른지다). 시각을 정수로 둔 것은 TOML의 날짜를 나노초까지 지키지 않는 도구가 있기 때문이다. 형식 1(#50, `active`·`number` 없음)과 형식 2(#61, `file_time`·`file_len` 없음), 형식 3(#118, `connection` 없음), 형식 4(#123, `table` 없음), 형식 5(#154, `database` 없음)는 읽고, 다음 저장 때 형식 6으로 쓴다(번호를 줄 탭이 있으면 되살리자마자 쓴다). 옛 형식에 새 칸이 있거나, 모르는 칸이나 더 높은 버전이면 읽지 않고 그 실행에서는 덮어쓰지 않는다(연결 목록과 같다). 형식 6을 쓴 뒤에는 옛 빌드가 "더 새 버전"으로 보고 보존하지 않는다.
 - `tab-{id}.sql`: 탭의 내용(UTF-8). 앱이 망가져도 사람이 꺼낼 수 있다. **번호는 늘기만 한다.** 새 내용(새 탭, 빈 탭에 연 파일)은 늘 새 번호의 파일에 쓰고, 닫거나 바꾼 탭의 옛 파일은 목록을 쓴 뒤 지운다. 내용과 목록을 쓰는 사이에 앱이 죽어도 옛 목록이 새 내용을 가리키지 않는다.
 - `recent.toml`(#81): 형식 버전(1)과 최근 연 파일 경로(최근 것부터 10개). 열거나 저장할 때 맨 앞에 넣고 `dadb-io`에서 쓴다. 되살리기 일에서 작업 공간과 함께 읽는다. 더 높은 버전, 모르는 칸, 깨진 파일이거나 작업 공간을 잡지 못한 실행(다른 창이 쓰는 중, 읽지 못함)은 목록을 보이기만 하고 쓰지 않는다. 같은 파일 판정(`same_path`, Windows는 ASCII 대소문자를 가리지 않는다)은 이미 열린 탭을 찾을 때도 쓴다. 고른 파일이 없으면 열지 못한다고 알리고 목록에서 뺀다. 작업 공간 목록과 따로 둔 것은 쓰는 때가 다르고, 잃어도 되는 값이기 때문이다.
 - `workspace.lock`: 먼저 뜬 앱이 잡는다. 뒤에 뜬 앱은 되살리지도 저장하지도 않고 에디터 위에 그 사실을 보인다.

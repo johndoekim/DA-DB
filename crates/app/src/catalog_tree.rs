@@ -1,7 +1,7 @@
 //! 스키마 트리가 불러온 이름을 드는 저장소. I/O가 없는 순수 로직이다.
 //!
 //! 연결마다 하나 둔다. 스키마 → 관계 → 열의 나무이고, 스키마와 관계 아래에는 객체 묶음(폴더: 함수, 인덱스
-//! 등)이 있다. 자식을 불러오는 자리(루트, 스키마, 관계, 폴더)마다 불러온 상태와 관심 수를 든다. 트리 화면의 펼침과 선택은 여기에 두지 않는다. 자동완성(#25)이 화면을 거치지 않고
+//! 등)이 있다. 스키마 앞에는 서버의 다른 DB를 담은 폴더가 올 수 있다(#161). 자식을 불러오는 자리(루트, 스키마, 관계, 폴더)마다 불러온 상태와 관심 수를 든다. 트리 화면의 펼침과 선택은 여기에 두지 않는다. 자동완성(#25)이 화면을 거치지 않고
 //! 이 저장소를 읽고 불러오기를 요청할 수 있게 하기 위해서다.
 //!
 //! 불러오기는 요청한 쪽마다 따로 센다([`CatalogTree::request`], [`CatalogTree::withdraw`]). 아무도 원하지
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dadb_core::{
     ColumnKey, GroupLevel, GroupParent, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, QueryError, RelationKind,
+    ObjectInfo, OtherDatabases, QueryError, RelationKind,
 };
 
 use crate::catalog_session::{CatalogEvent, InspectTarget, LoadId, LoadTarget, Loaded};
@@ -23,7 +23,7 @@ use crate::query_state::query_error_text;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
-/// 자식을 불러오는 자리. 루트의 자식은 스키마다.
+/// 자식을 불러오는 자리. 루트의 자식은 스키마와, 그 앞의 다른 DB 폴더다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Parent {
     Root,
@@ -33,6 +33,10 @@ pub enum Parent {
 /// 노드 종류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
+    /// 서버의 다른 DB를 담은 폴더(#161). 노드 이름은 비어 있다. 루트의 맨 앞에 온다.
+    Databases,
+    /// 다른 DB 하나. 이 연결로는 안을 볼 수 없어 자식이 없다.
+    Database,
     Schema,
     Relation(RelationKind),
     Column {
@@ -48,6 +52,13 @@ pub enum NodeKind {
         detail: Box<ObjectDetail>,
         naming: Naming,
     },
+}
+
+impl NodeKind {
+    /// 두 번 누르기와 Enter가 펼치거나 접는 노드인지. 관계는 펼칠 수 있어도 데이터를 연다.
+    pub fn toggles_on_activate(&self) -> bool {
+        matches!(self, Self::Databases | Self::Schema | Self::Group(_))
+    }
 }
 
 /// 객체에 이름이 있는지. 이름이 없는 객체(SQLite 제약)는 노드 이름이 빈 글이다.
@@ -202,6 +213,8 @@ pub struct CatalogTree {
     lost: Option<Lost>,
     /// 부모마다의 객체 묶음. 트리 연결을 맺기 전에는 비어 있다.
     groups: GroupTable,
+    /// 다른 DB 폴더를 둘지. 트리 연결을 맺기 전에는 두지 않는다.
+    other_databases: OtherDatabases,
     /// 서버가 이름을 찾는 스키마. 읽기 전이나 읽지 못했으면 비어 있다.
     search_path: Vec<Box<str>>,
     /// 나가 있는 `search_path` 불러오기.
@@ -223,6 +236,7 @@ impl CatalogTree {
             next_load: 1,
             lost: None,
             groups: GroupTable::default(),
+            other_databases: OtherDatabases::None,
             search_path: Vec::new(),
             search_path_load: None,
         }
@@ -231,6 +245,11 @@ impl CatalogTree {
     /// 객체 묶음 표를 넣는다. 트리 연결을 맺으면, 관계 목록을 불러오기 전에 넣는다.
     pub fn set_groups(&mut self, groups: GroupTable) {
         self.groups = groups;
+    }
+
+    /// 다른 DB 폴더를 둘지 넣는다(#161). 트리 연결을 맺으면, 스키마 목록을 불러오기 전에 넣는다.
+    pub fn set_other_databases(&mut self, databases: OtherDatabases) {
+        self.other_databases = databases;
     }
 
     /// 그 묶음의 이름 범위(묶음 표에서 읽은 것).
@@ -286,13 +305,14 @@ impl CatalogTree {
         self.slot(id).parent
     }
 
-    /// 그 자리의 자식을 불러올 조회. 열과 객체는 자식이 없어 `None`이다.
+    /// 그 자리의 자식을 불러올 조회. 열, 객체, 다른 DB는 자식이 없어 `None`이다.
     pub fn target(&self, parent: Parent) -> Option<LoadTarget> {
         let Parent::Node(id) = parent else {
             return Some(LoadTarget::Schemas);
         };
         let slot = self.slot(id);
         match &slot.node.kind {
+            NodeKind::Databases => Some(LoadTarget::Databases),
             NodeKind::Schema => Some(LoadTarget::Relations {
                 schema: Arc::from(&*slot.node.name),
             }),
@@ -326,10 +346,14 @@ impl CatalogTree {
                             group: *group,
                         })
                     }
-                    NodeKind::Column { .. } | NodeKind::Group(_) | NodeKind::Object { .. } => None,
+                    NodeKind::Databases
+                    | NodeKind::Database
+                    | NodeKind::Column { .. }
+                    | NodeKind::Group(_)
+                    | NodeKind::Object { .. } => None,
                 }
             }
-            NodeKind::Column { .. } | NodeKind::Object { .. } => None,
+            NodeKind::Database | NodeKind::Column { .. } | NodeKind::Object { .. } => None,
         }
     }
 
@@ -371,16 +395,25 @@ impl CatalogTree {
                 };
                 Some((target, &[]))
             }
-            NodeKind::Schema | NodeKind::Column { .. } | NodeKind::Group(_) => None,
+            NodeKind::Databases
+            | NodeKind::Database
+            | NodeKind::Schema
+            | NodeKind::Column { .. }
+            | NodeKind::Group(_) => None,
         }
     }
 
-    pub fn find_schema(&self, name: &str) -> Option<NodeId> {
+    /// 스키마 노드. 받은 순서다. 루트의 자식에는 다른 DB 폴더도 있어 스키마만 볼 때 이것을 쓴다.
+    pub fn schemas(&self) -> impl Iterator<Item = NodeId> {
         self.root
             .children
             .iter()
             .copied()
-            .find(|id| &*self.node(*id).name == name)
+            .filter(|id| self.node(*id).kind == NodeKind::Schema)
+    }
+
+    pub fn find_schema(&self, name: &str) -> Option<NodeId> {
+        self.schemas().find(|id| &*self.node(*id).name == name)
     }
 
     /// 그 자리를 원하는 쪽을 하나 더한다. 아직 불러오지 않았거나, 실패했거나, 낡았으면 불러오기를 시작하고 그
@@ -574,14 +607,22 @@ impl CatalogTree {
     /// 받은 자식을 옛 자식과 맞춘다([`match_key`]). 맞은 것은 같은 노드(그 아래 포함)를 그대로 두고 종류만 새
     /// 값으로 바꾼다. 맞지 않은 옛 자식은 뺀다. 새것은 불러오기 전 노드로 더한다. 순서는 받은 순서다.
     ///
-    /// 관계 목록 앞에는 스키마의 폴더를, 열 뒤에는 그 관계 종류의 폴더를 둔다(묶음 표).
+    /// 관계 목록 앞에는 스키마의 폴더를, 열 뒤에는 그 관계 종류의 폴더를 둔다(묶음 표). 스키마 목록 앞에는 다른 DB
+    /// 폴더를 둔다(#161).
     fn merge(&mut self, parent: Parent, loaded: Loaded) {
         let items: Vec<Node> = match loaded {
-            Loaded::Schemas(schemas) => schemas
+            Loaded::Schemas(schemas) => database_folder(self.other_databases)
                 .into_iter()
-                .map(|schema| Node {
+                .chain(schemas.into_iter().map(|schema| Node {
                     name: schema.name,
                     kind: NodeKind::Schema,
+                }))
+                .collect(),
+            Loaded::Databases(databases) => databases
+                .into_iter()
+                .map(|database| Node {
+                    name: database.name,
+                    kind: NodeKind::Database,
                 })
                 .collect(),
             Loaded::Relations(relations) => group_nodes(self.groups.groups(GroupParent::Schema))
@@ -725,8 +766,10 @@ struct Lost {
 /// 새로고침 앞뒤의 자식을 맞추는 열쇠. 한 부모의 자식끼리만 비교한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MatchKey<'a> {
-    /// 스키마·관계·열: 이름
+    /// 스키마·관계·열·다른 DB: 이름
     Name(&'a str),
+    /// 다른 DB 폴더. 스키마와 형제라, 이름이 빈 스키마와 섞이지 않게 따로 둔다.
+    Databases,
     /// 폴더: 묶음
     Group(ObjectGroup),
     /// 이름 있는 객체: 이름과, 함수면 인자(같은 이름으로 겹쳐 정의한 함수를 가른다)
@@ -737,9 +780,10 @@ enum MatchKey<'a> {
 
 fn match_key(node: &Node) -> MatchKey<'_> {
     match &node.kind {
-        NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Column { .. } => {
+        NodeKind::Database | NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Column { .. } => {
             MatchKey::Name(&node.name)
         }
+        NodeKind::Databases => MatchKey::Databases,
         NodeKind::Group(group) => MatchKey::Group(*group),
         NodeKind::Object {
             detail,
@@ -768,6 +812,17 @@ fn nth<'a>(seen: &mut HashMap<MatchKey<'a>, usize>, key: MatchKey<'a>) -> usize 
     *count - 1
 }
 
+/// 스키마 앞에 두는 다른 DB 폴더(#161).
+fn database_folder(databases: OtherDatabases) -> Option<Node> {
+    match databases {
+        OtherDatabases::None => None,
+        OtherDatabases::Listed => Some(Node {
+            name: Box::default(),
+            kind: NodeKind::Databases,
+        }),
+    }
+}
+
 fn group_nodes(groups: &'static [ObjectGroup]) -> impl Iterator<Item = Node> {
     groups.iter().map(|group| Node {
         name: Box::default(),
@@ -792,9 +847,9 @@ fn object_node(object: ObjectInfo) -> Node {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, GroupParent, IndexKey, NameScope,
-        Nullability, ObjectDetail, ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind,
-        RoutineKind, SchemaInfo, ServerError,
+        ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, DatabaseInfo, GroupParent, IndexKey,
+        NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, OtherDatabases, QueryError,
+        RelationInfo, RelationKind, RoutineKind, SchemaInfo, ServerError,
     };
 
     use super::{ALL_GROUPS, CatalogTree, GroupTable, LoadState, Naming, NodeId, NodeKind, Parent};
@@ -1676,5 +1731,79 @@ mod tests {
         tree.apply(ok(first, search_path(&["late"])));
 
         assert_eq!(path_of(&tree), ["app"]);
+    }
+
+    fn databases(names: &[&str]) -> Loaded {
+        Loaded::Databases(
+            names
+                .iter()
+                .map(|name| DatabaseInfo {
+                    name: (*name).into(),
+                })
+                .collect(),
+        )
+    }
+
+    /// 다른 DB가 있는 서버의 트리와 그 폴더. 스키마 목록까지 불러왔다.
+    fn with_databases(names: &[&str]) -> (CatalogTree, NodeId) {
+        let mut tree = CatalogTree::new();
+        tree.set_other_databases(OtherDatabases::Listed);
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(ok(id, schemas(names)));
+        let folder = tree.children(Parent::Root)[0];
+        (tree, folder)
+    }
+
+    /// 다른 DB 폴더는 스키마 앞에 오고, 원할 때만 목록을 읽는다. 그 안의 DB는 자식이 없다(#161).
+    #[test]
+    fn other_databases_come_before_schemas() {
+        let (mut tree, folder) = with_databases(&["audit", "public"]);
+
+        assert_eq!(tree.node(folder).kind, NodeKind::Databases);
+        assert_eq!(tree.children(Parent::Root).len(), 3);
+        assert_eq!(*tree.state(Parent::Node(folder)), LoadState::NotLoaded);
+        let (id, target) = tree.request(Parent::Node(folder)).unwrap();
+        assert_eq!(target, LoadTarget::Databases);
+        tree.apply(ok(id, databases(&["sales", "public"])));
+
+        let found = tree.children(Parent::Node(folder)).to_vec();
+        let names: Vec<&str> = found.iter().map(|id| &*tree.node(*id).name).collect();
+        assert_eq!(names, ["sales", "public"]);
+        assert_eq!(tree.node(found[0]).kind, NodeKind::Database);
+        assert_eq!(tree.request(Parent::Node(found[0])), None);
+        assert_eq!(tree.inspect_target(found[0]), None);
+        assert_eq!(tree.inspect_target(folder), None);
+    }
+
+    /// 스키마만 볼 때는 폴더도, 스키마와 이름이 같은 DB도 섞이지 않는다.
+    #[test]
+    fn schemas_leave_out_the_database_folder() {
+        let (mut tree, folder) = with_databases(&["public"]);
+        let (id, _) = tree.request(Parent::Node(folder)).unwrap();
+        tree.apply(ok(id, databases(&["public", "sales"])));
+
+        let public = tree.children(Parent::Root)[1];
+        assert_eq!(tree.schemas().collect::<Vec<_>>(), [public]);
+        assert_eq!(tree.find_schema("public"), Some(public));
+        assert_eq!(tree.find_schema("sales"), None);
+        assert_eq!(tree.find_schema(""), None);
+    }
+
+    /// 새로고침해도 폴더와 그 안의 DB는 같은 노드다(펼침과 선택이 남는다).
+    #[test]
+    fn refresh_keeps_the_database_folder() {
+        let (mut tree, folder) = with_databases(&["public"]);
+        let (id, _) = tree.request(Parent::Node(folder)).unwrap();
+        tree.apply(ok(id, databases(&["archive", "sales"])));
+        let sales = tree.children(Parent::Node(folder))[1];
+
+        let loads = tree.refresh(Parent::Root, |parent| parent == Parent::Node(folder));
+        let targets: Vec<&LoadTarget> = loads.iter().map(|(_, target)| target).collect();
+        assert_eq!(targets, [&LoadTarget::Schemas, &LoadTarget::Databases]);
+        tree.apply(ok(loads[0].0, schemas(&["audit", "public"])));
+        tree.apply(ok(loads[1].0, databases(&["sales"])));
+
+        assert_eq!(tree.children(Parent::Root)[0], folder);
+        assert_eq!(tree.children(Parent::Node(folder)), [sales]);
     }
 }

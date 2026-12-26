@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, Ddl, DdlTarget, EditTarget,
-    Execution, Link, LinkedRelation, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect,
-    Tunnel, Value, edit_relation, edit_target, linked_relation, relation_links, row_keys, tr,
+    ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
+    EditTarget, Execution, Link, LinkedRelation, NotEditable, ObjectDetail, ObjectGroup,
+    ObjectInfo, ObjectScope, OtherDatabases, QueryError, RelationDetails, RelationInfo,
+    RelationKind, SchemaInfo, SqlDialect, Tunnel, Value, edit_relation, edit_target,
+    linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -36,6 +37,8 @@ pub struct LoadId(pub u64);
 pub enum LoadTarget {
     /// 스키마 목록
     Schemas,
+    /// 서버의 다른 DB 목록(#161)
+    Databases,
     /// 스키마 안의 관계 목록
     Relations { schema: Arc<str> },
     /// 관계의 열 목록
@@ -133,6 +136,7 @@ pub struct DetailsLoaded {
 #[derive(Debug)]
 pub enum Loaded {
     Schemas(Vec<SchemaInfo>),
+    Databases(Vec<DatabaseInfo>),
     Relations(Vec<RelationInfo>),
     Columns(Vec<ColumnMeta>),
     /// 서버가 이름을 찾는 스키마(`search_path`). 찾는 순서다.
@@ -175,6 +179,8 @@ pub struct CatalogSession {
     handle: CatalogHandle,
     /// 부모마다의 객체 묶음. 연결을 맺을 때 드라이버에게 읽었다.
     groups: GroupTable,
+    /// 서버에 다른 DB가 있을 수 있는지. 묶음과 함께 읽었다.
+    other_databases: OtherDatabases,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -187,6 +193,11 @@ impl CatalogSession {
     /// 부모마다의 객체 묶음(폴더)과 그 순서.
     pub fn groups(&self) -> GroupTable {
         self.groups
+    }
+
+    /// 서버에 이 연결로 보이지 않는 다른 DB가 있을 수 있는지(#161).
+    pub fn other_databases(&self) -> OtherDatabases {
+        self.other_databases
     }
 }
 
@@ -231,6 +242,7 @@ pub(crate) fn start(
 ) -> (CatalogSession, UnboundedReceiver<CatalogEvent>) {
     let groups = GroupTable::read(|parent| connection.object_groups(parent))
         .with_scopes(|group| connection.name_scope(group));
+    let other_databases = connection.other_databases();
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -248,6 +260,7 @@ pub(crate) fn start(
             gate,
         },
         groups,
+        other_databases,
         _commands: commands,
     };
     (session, events)
@@ -348,6 +361,7 @@ async fn serve(
 async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<Loaded, QueryError> {
     match target {
         LoadTarget::Schemas => connection.schemas().await.map(Loaded::Schemas),
+        LoadTarget::Databases => connection.databases().await.map(Loaded::Databases),
         LoadTarget::Relations { schema } => {
             connection.relations(schema).await.map(Loaded::Relations)
         }

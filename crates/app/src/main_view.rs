@@ -39,7 +39,7 @@ use gpui_kit::{
 };
 
 use crate::cancel_probe::CancelProbe;
-use crate::catalog_model::CatalogModel;
+use crate::catalog_model::{CatalogModel, DatabaseFolder};
 use crate::cell_edit::{Mine, SaveSql as EditSaveSql, save_script};
 use crate::confirm_dialog::{
     OverwriteChoices, RunningAction, SavePreview, open_losing_work_confirm,
@@ -354,7 +354,13 @@ struct ConnectRequest {
 }
 
 impl ConnectRequest {
-    fn saved(profile: &ConnectionProfile, driver: Arc<dyn Driver>, secrets: Secrets) -> Self {
+    /// `profile`은 `key`가 가리키는 DB로 바꾼 저장된 연결의 설정이다([`MainView::profile_of`]).
+    fn saved(
+        key: LiveKey,
+        profile: &ConnectionProfile,
+        driver: Arc<dyn Driver>,
+        secrets: Secrets,
+    ) -> Self {
         let mut password = None;
         let mut ssh_secret = None;
         for (kind, secret) in secrets {
@@ -368,8 +374,8 @@ impl ConnectRequest {
             driver,
             config: profile.config(password),
             ssh: profile.ssh_config(ssh_secret),
-            label: ConnectLabel::of(profile),
-            key: LiveKey::Saved(profile.id),
+            label: ConnectLabel::of(key, profile),
+            key,
             tab: None,
         }
     }
@@ -667,7 +673,7 @@ impl MainView {
             PanelEvent::Edit(id) => self.open_editor(Some(*id), None, window, cx),
             PanelEvent::Duplicate(id) => self.duplicate_saved(*id, window, cx),
             PanelEvent::Delete(id) => self.confirm_delete(*id, window, cx),
-            PanelEvent::Connect(id) => self.connect_saved(*id, window, cx),
+            PanelEvent::Connect(key) => self.connect_saved(*key, window, cx),
             PanelEvent::Disconnect(key) => self.confirm_disconnect(*key, window, cx),
             PanelEvent::OpenData { live, name, sql } => {
                 self.open_data(*live, name, sql, None, window, cx);
@@ -852,6 +858,7 @@ impl MainView {
                 name: connection_label(&config),
                 target: connection_label(&config),
                 tag: ConnectionTag::Untagged,
+                database: None,
             };
             let (target, expand) = (label.name.clone(), expand.map(str::to_owned));
             self.panel
@@ -1282,7 +1289,7 @@ impl MainView {
         let Some(live) = self.live(key) else {
             return;
         };
-        let (label, generation) = (live.label.clone(), live.generation);
+        let (name, tag, generation) = (live.shown_name(), live.label.tag, live.generation);
         let view = cx.entity().downgrade();
         let run: OnConfirm = Rc::new(move |_, cx| {
             view.update(cx, |view, cx| {
@@ -1301,7 +1308,7 @@ impl MainView {
             run
         } else {
             Rc::new(move |window, cx| {
-                open_risk_confirm(window, cx, &label.name, label.tag, &risks, Rc::clone(&run));
+                open_risk_confirm(window, cx, &name, tag, &risks, Rc::clone(&run));
             })
         };
         match losing {
@@ -1979,7 +1986,7 @@ impl MainView {
             .iter()
             .filter_map(|live| {
                 let work = self.losing_work(live.key, cx)?;
-                Some((self.told_apart(live.key, &live.label, cx), work))
+                Some((self.live_name(live, cx), work))
             })
             .collect()
     }
@@ -2027,15 +2034,19 @@ impl MainView {
         LosingWork::with_edits(self.tab_running_write(tab, cx), edits)
     }
 
-    /// `key` 연결 행의 트랜잭션 표시를 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다. 드라이버는
-    /// 응답을 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다.
-    fn sync_transaction(&self, key: LiveKey, cx: &mut Context<Self>) {
-        let Some(session) = self.live(key).and_then(|live| live.session.as_ref()) else {
+    /// `key` 연결의 트랜잭션 표시와 지금 DB의 이름(#161)을 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다.
+    /// 드라이버는 응답을 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다. 탭의 연결 선택 상자는 그릴 때마다
+    /// 이름을 읽는다.
+    fn sync_session(&self, key: LiveKey, cx: &mut Context<Self>) {
+        let Some(live) = self.live(key) else {
             return;
         };
-        let status = session.transaction();
+        let Some(session) = live.session.as_ref() else {
+            return;
+        };
+        let (status, name) = (session.transaction(), live.shown_name());
         self.panel
-            .update(cx, |panel, cx| panel.set_transaction(key, status, cx));
+            .update(cx, |panel, cx| panel.set_session(key, &name, status, cx));
     }
 
     /// `tab`에서 `source` 안의 `ranges` 문장들을 순서대로 실행한다. 탭이 쓰는 연결로 보내고 결과는 그 탭의 결과
@@ -2093,7 +2104,7 @@ impl MainView {
         }
         let mut connection = SharedString::default();
         if let Some(live) = self.live_mut(key) {
-            connection = live.label.name.clone().into();
+            connection = live.shown_name().into();
             // 실패하거나 취소할 수도 있지만, 문장의 어디까지 했는지는 알 수 없다.
             if live.settings == SessionSettings::AsConnected
                 && let Some(dialect) = live.session.as_ref().map(Session::dialect)
@@ -2239,7 +2250,11 @@ impl MainView {
         let Some(name) = self.store.read(cx).profile(id).map(|p| p.name.clone()) else {
             return;
         };
-        let losing = self.losing_work(LiveKey::Saved(id), cx);
+        let losing = LosingWork::merge(
+            self.losing_works_on(LiveKey::Saved(id), cx)
+                .into_iter()
+                .map(|(_, work)| work),
+        );
         let view = cx.entity().downgrade();
         open_delete_confirm(
             window,
@@ -2253,40 +2268,76 @@ impl MainView {
     }
 
     fn delete_saved(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
-        self.remove_live(LiveKey::Saved(id), cx);
+        self.disconnect(LiveKey::Saved(id), cx);
         self.store.update(cx, |store, cx| store.remove(id, cx));
     }
 
-    /// 연결을 끊을지 확인받고 끊는다(#62). 잃는 작업(그 연결의 실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 없으면
-    /// 묻지 않는다. 그 연결을 쓰던 탭은 연결이 없어진다.
+    /// 연결을 끊을지 확인받고 끊는다(#62). 저장된 연결이면 거기서 연 다른 DB도 함께 끊는다(#161). 잃는 작업(그 연결들의
+    /// 실행 중인 쓰기, 커밋하지 않은 트랜잭션)이 없으면 묻지 않는다. 그 연결을 쓰던 탭은 연결이 없어진다.
     fn confirm_disconnect(&mut self, key: LiveKey, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live(key).is_none() {
+        let closing = self.live_keys_of(key);
+        if closing.is_empty() {
             return;
         }
-        let Some(work) = self.losing_work(key, cx) else {
-            self.remove_live(key, cx);
+        let works = self.losing_works_on(key, cx);
+        if works.is_empty() {
+            self.disconnect(key, cx);
             return;
-        };
+        }
         let view = cx.entity().downgrade();
-        open_losing_work_confirm(
+        open_losing_works_confirm(
             window,
             cx,
-            &work,
+            &works,
+            // 함께 끊는 DB가 여럿이면 어느 DB에서 잃는지 이름을 보인다.
+            closing.len() > 1,
             RunningAction::Disconnect,
             Rc::new(move |_, cx| {
-                view.update(cx, |view, cx| view.remove_live(key, cx)).ok();
+                view.update(cx, |view, cx| view.disconnect(key, cx)).ok();
             }),
         );
     }
 
-    /// 저장된 연결로 연결한다(연결 버튼, 연결 행 두 번 누르기). 고른 탭이 그 연결을 쓰게 한다.
+    /// `key`를 끊을 때 함께 끊는 열린 연결: 자신과, 저장된 연결이면 거기서 연 다른 DB들(#161).
+    fn live_keys_of(&self, key: LiveKey) -> Vec<LiveKey> {
+        self.lives
+            .iter()
+            .map(|live| live.key)
+            .filter(|live| closes_with(key, *live))
+            .collect()
+    }
+
+    /// `key`를 끊으면 잃는 작업과 그 연결 이름([`Self::live_keys_of`]).
+    fn losing_works_on(&self, key: LiveKey, cx: &App) -> Vec<(String, LosingWork)> {
+        self.lives
+            .iter()
+            .filter(|live| closes_with(key, live.key))
+            .filter_map(|live| Some((self.live_name(live, cx), self.losing_work(live.key, cx)?)))
+            .collect()
+    }
+
+    /// `key`와 함께 끊을 연결을 모두 끊는다([`Self::remove_live`]). 열지 않았어도 되살린 탭이 가리키는 DB까지다(#123).
+    fn disconnect(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        let pointed: Vec<LiveKey> = self
+            .workspace
+            .read(cx)
+            .connections()
+            .flatten()
+            .filter(|used| closes_with(key, *used))
+            .collect();
+        self.remove_live(key, cx);
+        for key in self.live_keys_of(key).into_iter().chain(pointed) {
+            self.remove_live(key, cx);
+        }
+    }
+
+    /// 저장된 연결이나 그 서버의 다른 DB(#161)로 연결한다(연결 버튼, 행 두 번 누르기). 고른 탭이 그 연결을 쓰게 한다.
     /// - 다른 탭이 쓰는 열린 연결이면 다시 연결하지 않고 고른 탭만 붙인다([`connect_plan`]).
     /// - 아니면 연결을 맺는다. 고른 탭이 이미 쓰는 연결이면 다시 연결한다.
     ///
     /// 잃는 작업이 있으면 비밀값을 얻기 전에 받아들일지 묻는다: 다시 연결이면 그 연결의 실행 중인 쓰기와 커밋하지
     /// 않은 트랜잭션, 탭의 연결을 바꾸면 그 탭이 들고 있는 실행 중인 쓰기(다른 연결은 그대로라 트랜잭션은 남는다).
-    fn connect_saved(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
-        let key = LiveKey::Saved(id);
+    fn connect_saved(&mut self, key: LiveKey, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.workspace.read(cx).active_key();
         let tab_uses = self.workspace.read(cx).connection_of(tab) == Some(key);
         let losing = if tab_uses {
@@ -2301,7 +2352,7 @@ impl MainView {
             let open = view.live(key).is_some_and(LiveConnection::is_open);
             match connect_plan(open, tab_uses) {
                 ConnectPlan::Attach => view.attach_tab(tab, Some(key), window, cx),
-                ConnectPlan::Connect => view.connect_saved_now(id, tab, window, cx),
+                ConnectPlan::Connect => view.connect_saved_now(key, tab, window, cx),
             }
         };
         let Some(work) = losing else {
@@ -2378,6 +2429,15 @@ impl MainView {
         });
     }
 
+    /// `key`에 연결할 때 쓸 저장된 설정. 서버의 다른 DB면 DB 이름만 바꾼다(#161). 지운 연결이거나 목록을 읽지 못했으면 없다.
+    fn profile_of(&self, key: LiveKey, cx: &App) -> Option<ConnectionProfile> {
+        let profile = self.store.read(cx).profile(key.saved()?)?.clone();
+        Some(match key.database() {
+            Some(database) => profile.with_database(&database.name()),
+            None => profile,
+        })
+    }
+
     /// `profile`에 쓸 드라이버. 패널이 연결 버튼을 끄는 경우(없는 드라이버, 모양이 다른 연결 설정)와 같은 판단이다.
     fn driver_of(&self, profile: &ConnectionProfile) -> Option<&Arc<dyn Driver>> {
         self.drivers
@@ -2390,26 +2450,25 @@ impl MainView {
     /// `tab`이 그 연결을 쓴다.
     fn connect_saved_now(
         &mut self,
-        id: ConnectionId,
+        key: LiveKey,
         tab: TabKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.store.read(cx).profile(id).cloned() else {
+        let Some(profile) = self.profile_of(key, cx) else {
             return;
         };
         let Some(driver) = self.driver_of(&profile).cloned() else {
             return;
         };
         // 이 연결을 앞서 기다리던 요청이 있으면 버린다. 나중에 누른 요청만 연결한다.
-        let key = LiveKey::Saved(id);
         self.pending.remove(&key);
         // 경로의 `~`를 풀고, 손으로 고친 상대 CA·키 경로는 비밀값을 읽거나 SSH에 로그인하기 전에 거절한다(#72).
         let profile = match profile.with_home(self.home.as_deref()) {
             Ok(resolved) => resolved,
             Err(err) => {
                 let request =
-                    ConnectRequest::saved(&profile, driver, Vec::new()).for_tab(Some(tab));
+                    ConnectRequest::saved(key, &profile, driver, Vec::new()).for_tab(Some(tab));
                 self.request_blocked(&request, &err.to_string(), window, cx);
                 return;
             }
@@ -2426,10 +2485,10 @@ impl MainView {
             .collect();
         let kept = stored_in(PasswordStorage::Keychain);
         if kept.is_empty() {
-            self.connect_or_ask(profile, driver, (Vec::new(), asked), tab, window, cx);
+            self.connect_or_ask((key, profile), driver, (Vec::new(), asked), tab, window, cx);
             return;
         }
-        let read = self.store.read(cx).read_secrets(id, kept);
+        let read = self.store.read(cx).read_secrets(profile.id, kept);
         let job = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |view, window, cx| {
@@ -2450,7 +2509,7 @@ impl MainView {
                         }),
                     }
                 }
-                view.connect_or_ask(profile, driver, (found, missing), tab, window, cx);
+                view.connect_or_ask((key, profile), driver, (found, missing), tab, window, cx);
             })
             .ok();
         });
@@ -2462,7 +2521,7 @@ impl MainView {
     /// 않았다). `secrets`는 얻은 비밀값과 없는 비밀값이다.
     fn connect_or_ask(
         &mut self,
-        profile: ConnectionProfile,
+        (key, profile): (LiveKey, ConnectionProfile),
         driver: Arc<dyn Driver>,
         (found, mut missing): (Secrets, Vec<MissingSecret>),
         tab: TabKey,
@@ -2470,19 +2529,20 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         if missing.is_empty() {
-            let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
+            let request = ConnectRequest::saved(key, &profile, driver, found).for_tab(Some(tab));
             self.start_connect(request, window, cx);
             return;
         }
         // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
         if window.has_active_dialog(cx) {
-            let request = ConnectRequest::saved(&profile, driver, found).for_tab(Some(tab));
+            let request = ConnectRequest::saved(key, &profile, driver, found).for_tab(Some(tab));
             self.request_blocked(&request, PROMPT_BLOCKED_TEXT.get(), window, cx);
             return;
         }
         // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
         missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
-        let prompt = cx.new(|cx| SecretPrompt::new(profile.name.clone(), missing, window, cx));
+        let name = ConnectLabel::of(key, &profile).shown(None);
+        let prompt = cx.new(|cx| SecretPrompt::new(name, missing, window, cx));
         self.prompt = Some(prompt.downgrade());
         let view = cx.entity().downgrade();
         open_secret_prompt(
@@ -2491,7 +2551,7 @@ impl MainView {
             &prompt,
             Rc::new(move |typed, window, cx| {
                 let secrets = found.iter().cloned().chain(typed).collect();
-                let request = ConnectRequest::saved(&profile, Arc::clone(&driver), secrets)
+                let request = ConnectRequest::saved(key, &profile, Arc::clone(&driver), secrets)
                     .for_tab(Some(tab));
                 view.update(cx, |view, cx| view.start_connect(request, window, cx))
                     .ok();
@@ -2512,7 +2572,7 @@ impl MainView {
         // 세션을 버리기 전에 비운다. 버린 뒤에는 끊은 실행도 "취소됨"이 되어 알릴 것을 가릴 수 없다.
         let previous = self
             .live(key)
-            .map_or_else(String::new, |live| live.label.name.clone());
+            .map_or_else(String::new, LiveConnection::shown_name);
         for results in self.results_on(key, cx) {
             results.update(cx, |results, cx| {
                 results.clear_for_new_connection(&previous, cx);
@@ -2532,7 +2592,7 @@ impl MainView {
                 .push(LiveConnection::new(key, request.label.clone(), generation)),
         }
         let status = ConnectionStatus::Connecting {
-            name: request.label.name.clone(),
+            name: request.label.shown(None),
         };
         self.panel
             .update(cx, |panel, cx| panel.set_status(key, status, cx));
@@ -2655,7 +2715,12 @@ impl MainView {
             }) => {
                 let (transport, access) = (session.transport(), session.access());
                 let (dialect, commit) = (session.dialect(), session.commit_mode());
-                let model = cx.new(|cx| CatalogModel::new(catalog, dialect, cx));
+                let name = request.label.shown(session.database().as_deref());
+                let folder = match key {
+                    LiveKey::Saved(_) => DatabaseFolder::Shown,
+                    LiveKey::Database(..) | LiveKey::Probe(_) => DatabaseFolder::Hidden,
+                };
+                let model = cx.new(|cx| CatalogModel::new(catalog, dialect, folder, cx));
                 live.settings = SessionSettings::AsConnected;
                 live.session = Some(session);
                 live.catalog = Some(model.clone());
@@ -2675,7 +2740,7 @@ impl MainView {
                         .ok();
                 }));
                 let status = ConnectionStatus::Connected {
-                    name: request.label.name.clone(),
+                    name,
                     transport,
                     access,
                     tag: request.label.tag,
@@ -2878,7 +2943,7 @@ impl MainView {
                 });
             }
         }
-        self.sync_transaction(key, cx);
+        self.sync_session(key, cx);
         if lost {
             self.lose_session(key, ConnectionStatus::Disconnected, cx);
         }
@@ -3074,7 +3139,7 @@ impl MainView {
         let live = self.live(key)?;
         Some(RunInfo {
             run,
-            connection: live.label.name.clone(),
+            connection: live.shown_name(),
             connection_id: key.saved(),
             dialect: live.session.as_ref()?.dialect(),
         })
@@ -3156,7 +3221,7 @@ impl MainView {
                 });
             }
         }
-        self.sync_transaction(key, cx);
+        self.sync_session(key, cx);
         if lost {
             self.lose_session(key, ConnectionStatus::Disconnected, cx);
         }
@@ -3198,7 +3263,7 @@ impl MainView {
                 self.ask_conflict(saving.tab, key, run, window, cx);
             }
         }
-        self.sync_transaction(key, cx);
+        self.sync_session(key, cx);
         let lost = result
             .as_ref()
             .err()
@@ -3269,7 +3334,7 @@ impl MainView {
         let Some(live) = self.live(key) else {
             return;
         };
-        let (name, tag, generation) = (live.label.name.clone(), live.label.tag, live.generation);
+        let (name, tag, generation) = (live.shown_name(), live.label.tag, live.generation);
         let choice = |mine: Mine| -> OnConfirm {
             let view = cx.entity().downgrade();
             Rc::new(move |_, cx| {
@@ -3365,7 +3430,7 @@ impl MainView {
         let stays_open = session.commit_mode() == CommitMode::Manual
             || session.transaction() != TransactionStatus::Idle;
         Some(SavePreview {
-            connection: live.label.name.clone(),
+            connection: live.shown_name(),
             tag: live.label.tag,
             count: plan.count,
             sql: save_script(&plan.job.statements),
@@ -3710,18 +3775,31 @@ impl MainView {
     /// 목록을 읽지 못했으면 없다.
     fn connection_name(&self, key: LiveKey, cx: &App) -> Option<String> {
         if let Some(live) = self.live(key) {
-            return Some(self.told_apart(key, &live.label, cx));
+            return Some(self.live_name(live, cx));
         }
-        let profile = self.store.read(cx).profile(key.saved()?)?;
-        Some(self.told_apart(key, &ConnectLabel::of(profile), cx))
+        let profile = self.profile_of(key, cx)?;
+        Some(self.told_apart(key, &ConnectLabel::of(key, &profile), None, cx))
     }
 
-    /// `key` 연결을 다른 연결과 가려 부르는 이름. 열린 연결이나 연결 목록에 이름이 같은 연결이 더 있으면 대상을 붙인다
-    /// (#124). 늘 붙이면 선택 상자가 길어진다.
-    fn told_apart(&self, key: LiveKey, label: &ConnectLabel, cx: &App) -> String {
+    /// 열린 연결의 이름([`Self::told_apart`]).
+    fn live_name(&self, live: &LiveConnection, cx: &App) -> String {
+        self.told_apart(live.key, &live.label, live.database().as_deref(), cx)
+    }
+
+    /// `key` 연결을 다른 연결과 가려 부르는 이름. 지금 DB(`now`, #161)를 알면 붙이고, 열린 연결이나 연결 목록에 이름이 같은
+    /// 다른 저장된 연결이 있으면 대상을 붙인다(#124). 늘 붙이면 선택 상자가 길어진다.
+    fn told_apart(
+        &self,
+        key: LiveKey,
+        label: &ConnectLabel,
+        now: Option<&str>,
+        cx: &App,
+    ) -> String {
+        let shown = label.shown(now);
         let shared = self
             .lives
             .iter()
+            .filter(|live| live.key.saved().is_none() || live.key.saved() != key.saved())
             .any(|live| live.key != key && live.label.name == label.name)
             || self
                 .store
@@ -3730,9 +3808,9 @@ impl MainView {
                 .iter()
                 .any(|profile| key.saved() != Some(profile.id) && profile.name == label.name);
         if shared {
-            format!("{} ({})", label.name, label.target)
+            format!("{shown} ({})", label.target)
         } else {
-            label.name.clone()
+            shown
         }
     }
 
@@ -3753,22 +3831,22 @@ impl MainView {
         };
         let connect = current
             .filter(|_| !open)
-            .and_then(LiveKey::saved)
-            .and_then(|id| self.store.read(cx).profile(id))
-            .filter(|profile| self.driver_of(profile).is_some())
-            .map(|profile| {
-                let name =
-                    self.told_apart(LiveKey::Saved(profile.id), &ConnectLabel::of(profile), cx);
-                ConnectionChoice::Connect(profile.id, name)
+            .and_then(|key| Some((key, self.profile_of(key, cx)?)))
+            .filter(|(_, profile)| self.driver_of(profile).is_some())
+            .map(|(key, profile)| {
+                let name = self.told_apart(key, &ConnectLabel::of(key, &profile), None, cx);
+                ConnectionChoice::Connect(key, name)
             });
         let choices = std::iter::once(ConnectionChoice::Use(
             None,
             NO_CONNECTION_TEXT.get().to_owned(),
         ))
-        .chain(self.lives.iter().filter(|live| live.is_open()).map(|live| {
-            let name = self.told_apart(live.key, &live.label, cx);
-            ConnectionChoice::Use(Some(live.key), name)
-        }))
+        .chain(
+            self.lives
+                .iter()
+                .filter(|live| live.is_open())
+                .map(|live| ConnectionChoice::Use(Some(live.key), self.live_name(live, cx))),
+        )
         .chain(connect)
         .collect();
         ConnectionChoices {
@@ -4149,13 +4227,21 @@ struct ConnectionChoices {
     choices: Vec<ConnectionChoice>,
 }
 
+/// `key`를 끊으면 `other`도 끊는지: 자신이거나, `key`가 저장된 연결이고 `other`가 거기서 연 다른 DB다(#161).
+fn closes_with(key: LiveKey, other: LiveKey) -> bool {
+    match (key, other) {
+        (LiveKey::Saved(id), LiveKey::Database(from, _)) => id == from,
+        _ => key == other,
+    }
+}
+
 /// 탭 연결 선택 상자의 항목.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectionChoice {
     /// 탭이 이 연결을 쓰게 한다. 없으면 `연결 없음`이다.
     Use(Option<LiveKey>, String),
     /// 탭이 이미 가리키는, 열려 있지 않은 연결로 연결한다(#123). 값은 연결과 그 이름이다.
-    Connect(ConnectionId, String),
+    Connect(LiveKey, String),
 }
 
 impl MainView {
@@ -4194,14 +4280,14 @@ impl MainView {
                                     .ok();
                                 })
                         }
-                        ConnectionChoice::Connect(id, name) => {
-                            let id = *id;
+                        ConnectionChoice::Connect(key, name) => {
+                            let key = *key;
                             connection_menu_item(tr_format!(
                                 "\"{name}\"에 연결",
                                 "Connect to \"{name}\""
                             ))
                             .on_click(move |_, window, cx| {
-                                view.update(cx, |view, cx| view.connect_saved(id, window, cx))
+                                view.update(cx, |view, cx| view.connect_saved(key, window, cx))
                                     .ok();
                             })
                         }
@@ -4811,6 +4897,7 @@ mod tests {
     mod confirm_keys;
     mod connection_test;
     mod crash_note;
+    mod databases;
     mod dialogs;
     mod duplicate;
     mod edit;
@@ -6335,7 +6422,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
                 let tab = view.workspace.read(cx).active_key();
-                view.connect_saved_now(other, tab, window, cx);
+                view.connect_saved_now(LiveKey::Saved(other), tab, window, cx);
             });
         })
         .unwrap();
@@ -9856,9 +9943,8 @@ mod tests {
         cx.update(|cx| {
             let tree = model.read(cx).tree();
             (*tree.state(Parent::Root) == LoadState::Loaded).then(|| {
-                tree.children(Parent::Root)
-                    .iter()
-                    .map(|id| tree.node(*id).name.to_string())
+                tree.schemas()
+                    .map(|id| tree.node(id).name.to_string())
                     .collect()
             })
         })
@@ -10259,11 +10345,21 @@ mod tests {
         let public = tree_node(cx, &view, &["public"]);
 
         click(cx, handle, ("tree-node", public as usize));
-        for id in ["conn-connect", "conn-edit", "conn-delete"] {
+        for id in [
+            "conn-connect",
+            "conn-disconnect",
+            "conn-edit",
+            "conn-delete",
+        ] {
             assert!(disabled(cx, handle, id), "{id}");
         }
         select(cx, handle, 0);
-        for id in ["conn-connect", "conn-edit", "conn-delete"] {
+        for id in [
+            "conn-connect",
+            "conn-disconnect",
+            "conn-edit",
+            "conn-delete",
+        ] {
             assert!(!disabled(cx, handle, id), "{id}");
         }
     }

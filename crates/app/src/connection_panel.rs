@@ -43,7 +43,7 @@ use crate::folder_dialog::{
     FolderRequest, TOP_PLACE, folder_delete_text, open_folder_delete_confirm, open_folder_dialog,
 };
 use crate::language::width_by_language;
-use crate::live::LiveKey;
+use crate::live::{DatabaseKey, LiveKey};
 use crate::object_panel::{InspectRequest, ObjectTab};
 use crate::panel_rows::{
     Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, SearchQuery,
@@ -111,6 +111,8 @@ const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
 const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
 const MENU_CONNECT: Text = Text::new("연결", "Connect");
+/// 같은 서버의 다른 DB를 담은 트리 폴더(#161).
+const DATABASES_TEXT: Text = Text::new("다른 데이터베이스", "Other databases");
 /// 고른 탭이 이미 쓰는 연결에서 `연결` 자리에 두는 이름. 누르면 다시 연결한다.
 const MENU_RECONNECT: Text = Text::new("다시 연결", "Reconnect");
 const MENU_EDIT: Text = Text::new("편집", "Edit");
@@ -185,8 +187,9 @@ pub enum PanelEvent {
     /// 연결을 복제한다(#85).
     Duplicate(ConnectionId),
     Delete(ConnectionId),
-    Connect(ConnectionId),
-    /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다).
+    /// 저장된 연결이나 그 서버의 다른 DB(#161)로 연결한다.
+    Connect(LiveKey),
+    /// 열린 연결을 끊는다(그 연결을 쓰던 탭은 연결이 없어진다). 저장된 연결이면 거기서 연 다른 DB도 끊는다.
     Disconnect(LiveKey),
     /// 관계의 데이터를 새 편집 탭에 연다(#154). `name`은 탭 이름으로 쓸 관계 이름, `sql`은 모든 행을 읽는 문장이다.
     OpenData {
@@ -498,15 +501,48 @@ struct PanelLive {
     catalog_observer: Option<Subscription>,
 }
 
+impl PanelLive {
+    /// 연결됐거나 연결 중이다.
+    fn is_open(&self) -> bool {
+        matches!(
+            self.status,
+            ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
+        )
+    }
+}
+
 /// 고른 행을 가리키는 키. 행 목록이 바뀌어도 같은 것을 다시 찾는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKey {
     Folder(FolderId),
     Connection(ConnectionId),
+    /// 저장된 연결의 서버에서 연 다른 DB(#161)
+    Database(ConnectionId, DatabaseKey),
     Probe(usize),
     Node(LiveKey, NodeId),
     Placeholder(LiveKey, TreeKey),
     Status(LiveKey),
+}
+
+impl RowKey {
+    /// `live`의 트리를 다는 행.
+    fn of(live: LiveKey) -> Self {
+        match live {
+            LiveKey::Saved(id) => Self::Connection(id),
+            LiveKey::Database(id, database) => Self::Database(id, database),
+            LiveKey::Probe(index) => Self::Probe(index),
+        }
+    }
+
+    /// 트리를 다는 행이면 그 연결. 열려 있지 않은 저장된 연결도 준다.
+    fn live(self) -> Option<LiveKey> {
+        match self {
+            Self::Connection(id) => Some(LiveKey::Saved(id)),
+            Self::Database(id, database) => Some(LiveKey::Database(id, database)),
+            Self::Probe(index) => Some(LiveKey::Probe(index)),
+            Self::Folder(_) | Self::Node(..) | Self::Placeholder(..) | Self::Status(_) => None,
+        }
+    }
 }
 
 /// 연결이 없는 탭의 상태.
@@ -621,20 +657,26 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    /// 연결된 동안 마지막으로 본 트랜잭션 상태를 바꾼다. 연결되어 있지 않거나 같으면 아무것도 하지 않는다.
-    pub fn set_transaction(
+    /// 연결된 동안 마지막으로 본 트랜잭션 상태와, 지금 DB를 붙인 이름(#161)을 바꾼다. 연결되어 있지 않거나 같으면 아무것도
+    /// 하지 않는다.
+    pub fn set_session(
         &mut self,
         key: LiveKey,
+        shown: &str,
         status: TransactionStatus,
         cx: &mut Context<Self>,
     ) {
         if let Some(PanelLive {
-            status: ConnectionStatus::Connected { transaction, .. },
+            status:
+                ConnectionStatus::Connected {
+                    name, transaction, ..
+                },
             ..
         }) = self.live_mut(key)
-            && *transaction != status
+            && (*transaction != status || name != shown)
         {
             *transaction = status;
+            shown.clone_into(name);
             cx.notify();
         }
     }
@@ -737,8 +779,8 @@ impl ConnectionPanel {
         self.folder_form.as_ref().and_then(WeakEntity::upgrade)
     }
 
-    /// 행마다 깊이만큼 두 칸 들여쓴 글(#73 테스트). 폴더는 `▾ 이름`·`▸ 이름`, 연결은 이름, 트리 노드는 노드
-    /// 이름, 그 밖은 `…`다. 고른 행은 들여쓰기 뒤에 `*`가 붙는다.
+    /// 행마다 깊이만큼 두 칸 들여쓴 글(#73 테스트). 폴더는 `▾ 이름`·`▸ 이름`, 연결은 이름, 연 DB는 `[이름]`, 트리 노드는
+    /// 노드 이름, 그 밖은 `…`다. 고른 행은 들여쓰기 뒤에 `*`가 붙는다.
     #[cfg(test)]
     pub fn outline(&self, cx: &App) -> Vec<String> {
         let store = self.store.read(cx);
@@ -765,6 +807,11 @@ impl ConnectionPanel {
                         .connections()
                         .get(index)
                         .map_or_else(String::new, |profile| profile.name.clone()),
+                    PanelRow::Database { live, .. } => self
+                        .lives
+                        .get(live)
+                        .and_then(|live| live.key.database())
+                        .map_or_else(String::new, |database| format!("[{}]", database.name())),
                     PanelRow::Node { live, id, .. } => self
                         .lives
                         .get(live)
@@ -827,7 +874,29 @@ impl ConnectionPanel {
         (self.folds() || self.row_index(key, cx).is_some()).then_some(key)
     }
 
-    /// 고른 연결 행. 패널 아래 버튼은 이것을 따른다. 트리 행을 고르면 `None`이다.
+    /// 고른 행으로 연결할 곳(저장된 연결, 그 서버의 다른 DB)과 그 설정이 든 저장된 연결. 연결 버튼이 따른다.
+    fn selected_target(&self, cx: &App) -> Option<(LiveKey, ConnectionId)> {
+        let key = self.acting_live(cx)?;
+        Some((key, key.saved()?))
+    }
+
+    /// 고른 행이 가리키는 연결: 연결 행, 연 DB의 행, 폴더 안의 다른 DB 이름(#161). 그 밖의 트리 행은 `None`이다.
+    fn acting_live(&self, cx: &App) -> Option<LiveKey> {
+        let key = self.acting(cx)?;
+        match key {
+            RowKey::Node(live, id) => self.listed_database(live, id, cx),
+            _ => key.live(),
+        }
+    }
+
+    /// 다른 DB 폴더(#161)에 든 이름이면 그 DB를 여는 열쇠.
+    fn listed_database(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<LiveKey> {
+        let node = self.tree(live, cx)?.node(id);
+        (node.kind == NodeKind::Database)
+            .then(|| Some(LiveKey::on_server(live.saved()?, Some(&node.name))))?
+    }
+
+    /// 고른 연결 행. 편집·삭제 버튼은 이것을 따른다. 트리 행이나 연 DB의 행을 고르면 `None`이다.
     fn selected_connection(&self, cx: &App) -> Option<ConnectionId> {
         match self.acting(cx) {
             Some(RowKey::Connection(id)) => Some(id),
@@ -849,14 +918,11 @@ impl ConnectionPanel {
         let list = self.store.read(cx).list();
         let connection = match self.acting(cx)? {
             RowKey::Folder(id) => return list.folder(id).map(|folder| folder.id),
-            RowKey::Connection(id)
-            | RowKey::Node(LiveKey::Saved(id), _)
-            | RowKey::Placeholder(LiveKey::Saved(id), _)
-            | RowKey::Status(LiveKey::Saved(id)) => id,
-            RowKey::Probe(_)
-            | RowKey::Node(LiveKey::Probe(_), _)
-            | RowKey::Placeholder(LiveKey::Probe(_), _)
-            | RowKey::Status(LiveKey::Probe(_)) => return None,
+            RowKey::Connection(id) | RowKey::Database(id, _) => id,
+            RowKey::Node(live, _) | RowKey::Placeholder(live, _) | RowKey::Status(live) => {
+                live.saved()?
+            }
+            RowKey::Probe(_) => return None,
         };
         list.folder_of(connection)
     }
@@ -1017,21 +1083,48 @@ impl ConnectionPanel {
         cx.notify();
     }
 
-    /// 고른 행이 열린 연결의 행(저장된 연결, 측정 모드 연결)이면 그 연결. 끊기 버튼이 따른다.
+    /// 고른 행을 끊을 수 있으면 그 연결. 끊기 버튼이 따른다.
     fn selected_live(&self, cx: &App) -> Option<LiveKey> {
-        let key = match self.acting(cx)? {
-            RowKey::Connection(id) => LiveKey::Saved(id),
-            RowKey::Probe(index) => LiveKey::Probe(index),
-            RowKey::Folder(_) | RowKey::Node(..) | RowKey::Placeholder(..) | RowKey::Status(_) => {
-                return None;
-            }
-        };
-        self.live(key).map(|_| key)
+        self.acting_live(cx).filter(|key| self.can_disconnect(*key))
     }
 
-    /// `id`의 연결 단추와 메뉴 항목의 이름. 고른 탭이 그 연결을 쓰고 있으면 누를 때 다시 연결한다.
-    fn connect_label(&self, id: ConnectionId) -> &'static str {
-        if self.activates(id) {
+    /// `key`가 열린 연결이거나, 닫힌 저장된 연결이라도 거기서 연 다른 DB가 있다(#161). 연결을 끊으면 그 DB들도 끊는다.
+    fn can_disconnect(&self, key: LiveKey) -> bool {
+        self.live(key).is_some()
+            || matches!(key, LiveKey::Saved(id) if self.databases_of(id).next().is_some())
+    }
+
+    /// 저장된 연결 `id`의 서버에서 연 다른 DB들(#161).
+    fn databases_of(&self, id: ConnectionId) -> impl Iterator<Item = &PanelLive> {
+        self.lives
+            .iter()
+            .filter(move |live| matches!(live.key, LiveKey::Database(from, _) if from == id))
+    }
+
+    /// 접은 연결 행에 숨은, 거기서 연 다른 DB의 수(#161). 접은 폴더처럼 열린 것이 있다고 알린다.
+    fn hidden_databases(&self, id: ConnectionId) -> usize {
+        let key = LiveKey::Saved(id);
+        let folded =
+            self.folds() && self.model(key).is_some() && !self.is_expanded((key, TreeKey::Live));
+        if !folded {
+            return 0;
+        }
+        self.databases_of(id).filter(|live| live.is_open()).count()
+    }
+
+    /// 다른 DB `key`의 메뉴에 필요한 것(#161).
+    fn database_actions(&self, key: LiveKey, cx: &App) -> DatabaseActions {
+        DatabaseActions {
+            key,
+            connect: self.connect_label(key),
+            usable: key.saved().is_some_and(|id| self.can_connect(id, cx)),
+            live: self.live(key).is_some(),
+        }
+    }
+
+    /// `key`의 연결 단추와 메뉴 항목의 이름. 고른 탭이 그 연결을 쓰고 있으면 누를 때 다시 연결한다.
+    fn connect_label(&self, key: LiveKey) -> &'static str {
+        if self.activates(key) {
             MENU_CONNECT.get()
         } else {
             MENU_RECONNECT.get()
@@ -1051,9 +1144,9 @@ impl ConnectionPanel {
             .and_then(|id| store.list().folder(id));
         // 편집·삭제는 고른 연결이나 폴더(#73)에, 연결은 고른 연결에만 한다.
         let can_act = ready && (selected.is_some() || folder.is_some());
-        let can_connect = ready && selected.is_some_and(|p| self.driver_match(p).usable());
-        let connect_label =
-            selected.map_or(MENU_CONNECT.get(), |profile| self.connect_label(profile.id));
+        let target = self.selected_target(cx);
+        let can_connect = ready && target.is_some_and(|(_, id)| self.can_connect(id, cx));
+        let connect_label = target.map_or(MENU_CONNECT.get(), |(key, _)| self.connect_label(key));
         let can_disconnect = self.selected_live(cx).is_some();
         // 패널이 좁아 넘치면 다음 줄로 내린다.
         h_flex()
@@ -1065,7 +1158,9 @@ impl ConnectionPanel {
                     .label(connect_label)
                     .disabled(!can_connect)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit_for_selected(PanelEvent::Connect, cx);
+                        if let Some((key, _)) = this.selected_target(cx) {
+                            cx.emit(PanelEvent::Connect(key));
+                        }
                     })),
             )
             .child(
@@ -1101,21 +1196,19 @@ impl ConnectionPanel {
             )
     }
 
-    /// `id`가 연결됐거나 연결 중인 항목인지.
-    fn is_open(&self, id: ConnectionId) -> bool {
-        self.live(LiveKey::Saved(id)).is_some_and(|live| {
-            matches!(
-                live.status,
-                ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
-            )
-        })
+    /// 저장된 연결 `id`의 설정으로 이 빌드에서 연결할 수 있는지.
+    fn can_connect(&self, id: ConnectionId, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .profile(id)
+            .is_some_and(|profile| self.driver_match(profile).usable())
     }
 
     /// 연결 행을 두 번 누르거나 Enter를 눌렀을 때 연결을 알릴지. 고른 탭이 이미 쓰는 열린 연결은 다시 연결하지
     /// 않는다. 다시 연결하면 실행 중인 쿼리와 커밋하지 않은 트랜잭션이 확인 없이 사라진다. 일부러 다시 연결할
     /// 때는 연결 버튼을 쓴다. 다른 탭이 쓰는 열린 연결이면 다시 연결하지 않고 고른 탭이 그 연결을 쓴다.
-    fn activates(&self, id: ConnectionId) -> bool {
-        !(self.is_open(id) && self.shown == Some(LiveKey::Saved(id)))
+    fn activates(&self, key: LiveKey) -> bool {
+        !(self.shown == Some(key) && self.live(key).is_some_and(PanelLive::is_open))
     }
 
     fn driver_match(&self, profile: &ConnectionProfile) -> DriverMatch<'_> {
@@ -1131,16 +1224,20 @@ impl ConnectionPanel {
     /// 열린 연결마다 트리를 다는 행과 그 트리. 자리가 `lives`와 같다.
     fn live_trees<'a>(&'a self, cx: &'a App) -> Vec<LiveTree<'a>> {
         let profiles = self.store.read(cx).profiles();
+        let number_of = |id: ConnectionId| {
+            profiles
+                .iter()
+                .position(|profile| profile.id == id)
+                .unwrap_or(UNLISTED)
+        };
         self.lives
             .iter()
             .map(|live| {
                 let row = match live.key {
-                    LiveKey::Saved(id) => LiveRow::Saved(
-                        profiles
-                            .iter()
-                            .position(|profile| profile.id == id)
-                            .unwrap_or(UNLISTED),
-                    ),
+                    LiveKey::Saved(id) => LiveRow::Saved(number_of(id)),
+                    LiveKey::Database(id, _) => LiveRow::Database {
+                        connection: number_of(id),
+                    },
                     LiveKey::Probe(index) => LiveRow::Probe(index),
                 };
                 let tree = live.catalog.as_ref().map(|model| {
@@ -1197,7 +1294,13 @@ impl ConnectionPanel {
             None => (panel_rows(&layout, &lives), None),
             Some(query) => {
                 let list = self.store.read(cx).list();
+                let databases: Vec<Option<std::sync::Arc<str>>> = self
+                    .lives
+                    .iter()
+                    .map(|live| live.key.database().map(DatabaseKey::name))
+                    .collect();
                 let name_of = |row| match row {
+                    PanelRow::Database { live, .. } => databases.get(live)?.as_deref(),
                     PanelRow::Folder { index, .. } => {
                         list.folders().get(index).map(|folder| folder.name.as_str())
                     }
@@ -1230,6 +1333,7 @@ impl ConnectionPanel {
             PanelRow::Connection { index, .. } => {
                 RowKey::Connection(self.store.read(cx).profiles().get(index)?.id)
             }
+            PanelRow::Database { live, .. } => RowKey::of(key_of(live)?),
             PanelRow::Probe { index } => RowKey::Probe(index),
             PanelRow::Node { live, id, .. } => RowKey::Node(key_of(live)?, id),
             PanelRow::Loading { live, parent, .. }
@@ -1279,6 +1383,8 @@ impl ConnectionPanel {
             RowKey::Folder(id) => {
                 return self.visible_folder(list.folder(id).and_then(|folder| folder.parent), cx);
             }
+            // 연 DB를 끊었거나 연결 행을 접었으면 연결 행을 고른다.
+            RowKey::Database(id, _) => return self.or_fallback(RowKey::Connection(id), cx),
             RowKey::Probe(_) => return None,
         };
         let tree = self.tree(live, cx);
@@ -1288,10 +1394,11 @@ impl ConnectionPanel {
             }
             parent = Some(tree.parent(id));
         }
-        let row = match live {
-            LiveKey::Saved(id) => RowKey::Connection(id),
-            LiveKey::Probe(index) => RowKey::Probe(index),
-        };
+        self.or_fallback(RowKey::of(live), cx)
+    }
+
+    /// `row`가 목록에 있으면 그 행, 없으면 그 행을 대신할 행([`Self::fallback`]).
+    fn or_fallback(&self, row: RowKey, cx: &App) -> Option<RowKey> {
         match self.row_index(row, cx) {
             Some(_) => Some(row),
             None => self.fallback(row, cx),
@@ -1326,12 +1433,7 @@ impl ConnectionPanel {
         let list = self.store.read(cx).list();
         self.lives
             .iter()
-            .filter(|live| {
-                matches!(
-                    live.status,
-                    ConnectionStatus::Connected { .. } | ConnectionStatus::Connecting { .. }
-                )
-            })
+            .filter(|live| live.is_open())
             .filter_map(|live| live.key.saved())
             .filter_map(|id| {
                 let inside = list.folder_of(id)?;
@@ -1396,13 +1498,11 @@ impl ConnectionPanel {
     /// 스키마가 하나뿐일 때 그 스키마다.
     fn auto_expand_node(&self, key: LiveKey, cx: &App) -> Option<NodeId> {
         let tree = self.tree(key, cx)?;
-        match (&self.probe_expand, key) {
-            (Some(name), LiveKey::Probe(_)) => tree.find_schema(name),
-            _ => match tree.children(Parent::Root) {
-                [only] => Some(*only),
-                _ => None,
-            },
+        if let (Some(name), LiveKey::Probe(_)) = (&self.probe_expand, key) {
+            return tree.find_schema(name);
         }
+        let mut schemas = tree.schemas();
+        schemas.next().filter(|_| schemas.next().is_none())
     }
 
     fn is_expanded(&self, (live, key): (LiveKey, TreeKey)) -> bool {
@@ -1487,11 +1587,10 @@ impl ConnectionPanel {
         }
     }
 
-    /// Enter·두 번 누르기가 펼치거나 접는 노드인지(스키마, 폴더). 아니면 데이터를 열거나 이름을 넣는다
-    /// ([`Self::open_node`]).
+    /// Enter·두 번 누르기가 펼치거나 접는 노드인지(스키마, 폴더). 아니면 [`Self::open_node`]를 한다.
     fn toggles_on_activate(&self, live: LiveKey, id: NodeId, cx: &App) -> bool {
         self.tree(live, cx)
-            .is_some_and(|tree| matches!(tree.node(id).kind, NodeKind::Schema | NodeKind::Group(_)))
+            .is_some_and(|tree| tree.node(id).kind.toggles_on_activate())
     }
 
     /// 이름이 없는 객체(SQLite 제약)인지. 이름 복사를 끈 채로 보인다.
@@ -1594,8 +1693,14 @@ impl ConnectionPanel {
                 else {
                     return;
                 };
-                if known && self.activates(id) {
-                    cx.emit(PanelEvent::Connect(id));
+                let key = LiveKey::Saved(id);
+                if known && self.activates(key) {
+                    cx.emit(PanelEvent::Connect(key));
+                }
+            }
+            PanelRow::Database { live, .. } => {
+                if let Some(key) = key_of(live) {
+                    self.connect_database(key, cx);
                 }
             }
             PanelRow::Node { live, id, .. } => {
@@ -1622,6 +1727,14 @@ impl ConnectionPanel {
         }
     }
 
+    /// 연 DB의 행이나 폴더 안의 DB 이름을 두 번 누르거나 Enter를 눌렀다. 연결 행과 같다([`Self::activates`]).
+    fn connect_database(&mut self, key: LiveKey, cx: &mut Context<Self>) {
+        let usable = key.saved().is_some_and(|id| self.can_connect(id, cx));
+        if usable && self.activates(key) {
+            cx.emit(PanelEvent::Connect(key));
+        }
+    }
+
     /// 노드의 이름을 SQL에 넣을 글자로 만든다(따옴표 포함). 이름 넣기와 이름 복사가 같은 글자를 쓴다.
     ///
     /// 관계는 늘 `스키마.이름`이다(Task #24 수행계획서 3.7절). 객체는 그 DB의 이름 범위를 따른다: 스키마 안의
@@ -1638,11 +1751,12 @@ impl ConnectionPanel {
             Some(qualified_name(&tree.node(schema).name, &node.name, dialect))
         };
         match &node.kind {
-            NodeKind::Schema | NodeKind::Column { .. } => {
+            NodeKind::Database | NodeKind::Schema | NodeKind::Column { .. } => {
                 Some(quote_identifier(&node.name, dialect).into_owned())
             }
             NodeKind::Relation(_) => qualified(tree.parent(id)),
-            NodeKind::Group(_)
+            NodeKind::Databases
+            | NodeKind::Group(_)
             | NodeKind::Object {
                 naming: Naming::Unnamed,
                 ..
@@ -1768,8 +1882,12 @@ impl ConnectionPanel {
         })
     }
 
-    /// Enter·두 번 누르기: 관계는 데이터를 열고(#154), 열과 객체는 이름을 에디터에 넣는다.
+    /// Enter·두 번 누르기: 관계는 데이터를 열고(#154), 다른 DB는 연결하고(#161), 열과 객체는 이름을 에디터에 넣는다.
     fn open_node(&mut self, live: LiveKey, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(database) = self.listed_database(live, id, cx) {
+            self.connect_database(database, cx);
+            return;
+        }
         match self.data_request(live, id, cx) {
             Some(request) => cx.emit(request),
             None => self.insert_name(live, id, cx),
@@ -1822,6 +1940,9 @@ impl ConnectionPanel {
             }
             PanelRow::Connection { index, depth } => {
                 self.render_connection((index, depth), selected, entity, window, cx)
+            }
+            PanelRow::Database { live: slot, depth } => {
+                self.render_database((slot, depth), selected, entity, window, cx)
             }
             PanelRow::Probe { index } => self.render_probe(index, selected, entity, window, cx),
             PanelRow::Node {
@@ -1938,7 +2059,7 @@ impl ConnectionPanel {
             return div().into_any_element();
         };
         let theme = cx.theme();
-        let (muted, danger, on_danger) = (theme.muted_foreground, theme.danger, danger_text(theme));
+        let muted = theme.muted_foreground;
         let id = profile.id;
         let key = LiveKey::Saved(id);
         let live = self.live(key);
@@ -1956,6 +2077,7 @@ impl ConnectionPanel {
             muted,
         );
         let production = profile.tag == ConnectionTag::Production;
+        let hidden = self.hidden_databases(id);
         let slot = self.lives.iter().position(|live| live.key == key);
         let toggle = slot.filter(|_| self.model(key).is_some()).map(|slot| {
             self.render_toggle(
@@ -1978,29 +2100,21 @@ impl ConnectionPanel {
                     .min_w_0()
                     .children(toggle)
                     .when(production, |row| {
-                        row.child(
-                            Label::new(tr!("운영", "Production"))
-                                .id(("conn-tag", index))
-                                .flex_none()
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .bg(danger)
-                                .text_color(on_danger),
-                        )
+                        row.child(production_tag(("conn-tag", index), cx))
                     })
                     .when(connected, |row| {
                         row.child(connected_dot(&profile.name, ("conn-dot", index), cx))
                     })
                     .child(Label::new(name).id(("conn-name", index)).text_ellipsis())
                     .when(tabs > 0, |row| {
-                        row.child(
-                            Label::new(tab_count_text(tabs))
-                                .id(("conn-tabs", index))
-                                .flex_none()
-                                .text_xs()
-                                .text_color(muted),
-                        )
+                        row.child(row_note(tab_count_text(tabs), ("conn-tabs", index), cx))
+                    })
+                    .when(hidden > 0, |row| {
+                        row.child(row_note(
+                            databases_open_text(hidden),
+                            ("conn-databases", index),
+                            cx,
+                        ))
                     })
                     .when_some(marks.transaction, |row, text| {
                         row.child(transaction_badge(text, ("conn-tx", index), cx))
@@ -2013,8 +2127,8 @@ impl ConnectionPanel {
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
                     panel.select(RowKey::Connection(id), window, cx);
-                    if event.click_count() >= 2 && known && panel.activates(id) {
-                        cx.emit(PanelEvent::Connect(id));
+                    if event.click_count() >= 2 && known && panel.activates(key) {
+                        cx.emit(PanelEvent::Connect(key));
                     }
                 }),
             )
@@ -2023,7 +2137,7 @@ impl ConnectionPanel {
         let menu = ConnectionMenu {
             id,
             known,
-            live: live.is_some(),
+            live: self.can_disconnect(key),
             tree: self.model(key).is_some(),
         };
         div()
@@ -2032,6 +2146,91 @@ impl ConnectionPanel {
             .context_menu(move |menu_view, window, cx| {
                 connection_menu(menu_view, &panel, menu, window, cx)
             })
+            .into_any_element()
+    }
+
+    /// 저장된 연결의 서버에서 연 다른 DB의 행(#161). 표시와 누르기는 연결 행과 같다. 대상 줄은 없다(이름이 DB이고 서버는
+    /// 위의 연결 행에 있다).
+    fn render_database(
+        &self,
+        (slot, depth): (usize, usize),
+        selected: bool,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Some((live, id, database)) = self.lives.get(slot).and_then(|live| match live.key {
+            LiveKey::Database(id, database) => Some((live, id, database)),
+            LiveKey::Saved(_) | LiveKey::Probe(_) => None,
+        }) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let key = live.key;
+        let database = display_label(&database.name(), NAME_CHARS);
+        let connected = matches!(live.status, ConnectionStatus::Connected { .. });
+        let production = self
+            .store
+            .read(cx)
+            .profile(id)
+            .is_some_and(|profile| profile.tag == ConnectionTag::Production);
+        let marks = row_marks(Some(&live.status));
+        let toggle = live.catalog.as_ref().map(|_| {
+            self.render_toggle(
+                ("db-toggle", slot).into(),
+                (key, TreeKey::Live),
+                entity,
+                window,
+            )
+        });
+        let row = div()
+            .id(("db-item", slot))
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .overflow_hidden()
+            .when(selected, |item| item.bg(theme.accent))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .children(toggle)
+                    .when(production, |row| {
+                        row.child(production_tag(("db-tag", slot), cx))
+                    })
+                    .when(connected, |row| {
+                        row.child(connected_dot(&database, ("db-dot", slot), cx))
+                    })
+                    .child(
+                        Label::new(row_name(&database, Some(&live.status)))
+                            .id(("db-name", slot))
+                            .text_sm()
+                            .text_ellipsis(),
+                    )
+                    .when(live.tabs > 0, |row| {
+                        row.child(row_note(tab_count_text(live.tabs), ("db-tabs", slot), cx))
+                    })
+                    .when_some(marks.transaction, |row, text| {
+                        row.child(transaction_badge(text, ("db-tx", slot), cx))
+                    }),
+            )
+            .when_some(marks.error, |row, text| {
+                row.child(error_line(text, ("db-error", slot), cx))
+            })
+            .on_click(
+                window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
+                    panel.select(RowKey::of(key), window, cx);
+                    if event.click_count() >= 2 {
+                        panel.connect_database(key, cx);
+                    }
+                }),
+            )
+            .test_support();
+        let panel = entity.downgrade();
+        div()
+            .pl(indent_width(depth))
+            .child(row)
+            .context_menu(move |menu, _, cx| database_menu(menu, &panel, key, cx))
             .into_any_element()
     }
 
@@ -2094,25 +2293,14 @@ impl ConnectionPanel {
             )
             // 숨은 열린 운영 연결은 연결 행과 같은 운영 표시로 알린다(CLAUDE.md 7절).
             .when(hidden.production > 0, |row| {
-                row.child(
-                    Label::new(tr!("운영", "Production"))
-                        .id(("folder-tag", index))
-                        .flex_none()
-                        .px_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .bg(theme.danger)
-                        .text_color(danger_text(theme)),
-                )
+                row.child(production_tag(("folder-tag", index), cx))
             })
             .when(hidden.open > 0, |row| {
-                row.child(
-                    Label::new(folder_open_text(hidden.open))
-                        .id(("folder-open", index))
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
+                row.child(row_note(
+                    folder_open_text(hidden.open),
+                    ("folder-open", index),
+                    cx,
+                ))
             })
             .on_click(
                 window.listener_for(entity, move |panel, event: &ClickEvent, window, cx| {
@@ -2231,7 +2419,7 @@ impl ConnectionPanel {
         let theme = cx.theme();
         let node = model.read(cx).tree().node(id);
         let (name, detail) = node_texts(&node.name, &node.kind);
-        let toggles = matches!(node.kind, NodeKind::Schema | NodeKind::Group(_));
+        let toggles = node.kind.toggles_on_activate();
         let expandable = fold == Fold::Expandable;
         let at = element_slot(slot, id.0 as usize);
         let key = TreeKey::Node(id);
@@ -2284,7 +2472,7 @@ impl ConnectionPanel {
                     if event.click_count() < 2 {
                         return;
                     }
-                    // 스키마·폴더는 두 번 누르면 펼치거나 접고, 관계는 데이터를 열고, 열·객체는 이름을 에디터에 넣는다.
+                    // 스키마·폴더는 두 번 누르면 펼치거나 접고, 나머지는 데이터를 열거나 연결하거나 이름을 넣는다.
                     if toggles {
                         if panel.folds() {
                             panel.toggle((live, key), cx);
@@ -2338,7 +2526,7 @@ fn toggle_space() -> AnyElement {
 }
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, `SELECT` 넣기, 정보 보기, DDL 보기,
-/// 새로고침. 스키마: 이름 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
+/// 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
 /// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
 /// 복사하거나 보이기만 한다.
 fn node_menu(
@@ -2354,9 +2542,11 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (data, name, unnamed, preview, inspect) = {
+    let (database, data, name, unnamed, preview, inspect) = {
         let view = entity.read(cx);
         (
+            view.listed_database(live, id, cx)
+                .map(|key| view.database_actions(key, cx)),
             view.data_request(live, id, cx),
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
@@ -2373,6 +2563,9 @@ fn node_menu(
             panel.update(cx, |_, cx| cx.emit(event)).ok();
         }
     };
+    if let Some(actions) = database {
+        menu = database_items(menu, panel, &actions);
+    }
     if let Some(data) = data {
         menu = menu.item(PopupMenuItem::new(MENU_OPEN_DATA.get()).on_click(emit(data)));
     }
@@ -2449,7 +2642,7 @@ fn connection_menu(
     let connect = panel.upgrade().map_or(MENU_CONNECT.get(), |entity| {
         entity.update(cx, |panel, cx| {
             panel.mark_selected(RowKey::Connection(id), cx);
-            panel.connect_label(id)
+            panel.connect_label(LiveKey::Saved(id))
         })
     });
     let emit = |event: PanelEvent| {
@@ -2463,7 +2656,7 @@ fn connection_menu(
         .item(
             PopupMenuItem::new(connect)
                 .disabled(!known)
-                .on_click(emit(PanelEvent::Connect(id))),
+                .on_click(emit(PanelEvent::Connect(LiveKey::Saved(id)))),
         )
         .item(PopupMenuItem::new(MENU_EDIT.get()).on_click(emit(PanelEvent::Edit(id))))
         .item(PopupMenuItem::new(MENU_DUPLICATE.get()).on_click(emit(PanelEvent::Duplicate(id))));
@@ -2486,6 +2679,71 @@ fn connection_menu(
                 .update(cx, |panel, cx| {
                     panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
                 })
+                .ok();
+        }),
+    )
+}
+
+/// 다른 DB(#161)에 할 수 있는 일. 연 DB의 행과 폴더 안의 이름이 같은 메뉴 항목을 쓴다.
+struct DatabaseActions {
+    key: LiveKey,
+    connect: &'static str,
+    /// 이 빌드의 드라이버로 연결할 수 있다.
+    usable: bool,
+    /// 열린 DB다(끊을 수 있다).
+    live: bool,
+}
+
+/// 다른 DB의 메뉴 항목: 연결, 열려 있으면 끊기.
+fn database_items(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    actions: &DatabaseActions,
+) -> PopupMenu {
+    let emit = |event: PanelEvent| {
+        let panel = panel.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let event = event.clone();
+            panel.update(cx, |_, cx| cx.emit(event)).ok();
+        }
+    };
+    let menu = menu.item(
+        PopupMenuItem::new(actions.connect)
+            .disabled(!actions.usable)
+            .on_click(emit(PanelEvent::Connect(actions.key))),
+    );
+    if !actions.live {
+        return menu;
+    }
+    menu.item(
+        PopupMenuItem::new(MENU_DISCONNECT.get())
+            .on_click(emit(PanelEvent::Disconnect(actions.key))),
+    )
+}
+
+/// 연 DB 행의 오른쪽 클릭 메뉴(#161): 연결, 끊기, 트리가 있으면 새로고침(스키마 목록). 메뉴를 열면 그 행을 고른다.
+fn database_menu(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    key: LiveKey,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = panel.upgrade() else {
+        return menu;
+    };
+    let (actions, tree) = entity.update(cx, |panel, cx| {
+        panel.mark_selected(RowKey::of(key), cx);
+        (panel.database_actions(key, cx), panel.model(key).is_some())
+    });
+    let menu = database_items(menu, panel, &actions);
+    if !tree {
+        return menu;
+    }
+    let panel = panel.clone();
+    menu.item(
+        PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+            panel
+                .update(cx, |panel, cx| panel.refresh(key, Parent::Root, cx))
                 .ok();
         }),
     )
@@ -2734,6 +2992,12 @@ fn folder_open_text(open: usize) -> String {
     tr_format!("열림 {open}", "{open} open")
 }
 
+/// 접은 연결 행에 숨은, 그 서버에서 연 다른 DB의 수(#161).
+fn databases_open_text(open: usize) -> String {
+    let databases_en = plural(open, "database", "databases");
+    tr_format!("DB {open}개 열림", "{open} {databases_en} open")
+}
+
 /// 폴더가 있는 곳의 글: 폴더 경로(` / `로 잇는다), 맨 위면 [`TOP_PLACE`].
 fn place_text(list: &ConnectionList, folder: Option<FolderId>) -> String {
     match folder {
@@ -2790,6 +3054,28 @@ fn probe_name(index: usize) -> String {
 fn tab_count_text(tabs: usize) -> String {
     let tabs_en = plural(tabs, "tab", "tabs");
     tr_format!("탭 {tabs}", "{tabs} {tabs_en}")
+}
+
+/// 운영 연결의 표시. 연결 행, 거기서 연 다른 DB의 행, 접은 폴더 행이 같은 것을 쓴다.
+fn production_tag(id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    Label::new(tr!("운영", "Production"))
+        .id(id)
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(theme.danger)
+        .text_color(danger_text(theme))
+}
+
+/// 행 이름 옆의 흐린 글(탭 수, 숨은 열린 연결 수).
+fn row_note(text: String, id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    Label::new(text)
+        .id(id)
+        .flex_none()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
 }
 
 /// 연결 행 이름 옆의 트랜잭션 표시. 운영 표시와 같은 색이다.
@@ -2874,7 +3160,8 @@ fn tree_key(parent: Parent) -> TreeKey {
 /// 보인다.
 fn node_texts(name: &str, kind: &NodeKind) -> (String, Option<String>) {
     match kind {
-        NodeKind::Schema => (display_label(name, NAME_CHARS), None),
+        NodeKind::Databases => (DATABASES_TEXT.get().to_owned(), None),
+        NodeKind::Database | NodeKind::Schema => (display_label(name, NAME_CHARS), None),
         NodeKind::Relation(kind) => (
             display_label(name, NAME_CHARS),
             Some(relation_kind_text(*kind).to_owned()),

@@ -34,7 +34,12 @@ fn search_input(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<Inpu
 }
 
 /// 찾기 칸에 포커스를 주고 글을 모두 `text`로 바꾼다.
-fn search(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<MainView>, text: &str) {
+pub(super) fn search(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<MainView>,
+    text: &str,
+) {
     let input = search_input(cx, view);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);

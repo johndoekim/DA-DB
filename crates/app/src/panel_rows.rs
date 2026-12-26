@@ -45,6 +45,10 @@ pub struct Spot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveRow {
     Saved(usize),
+    /// 저장된 연결(목록 번호)의 서버에서 연 다른 DB(#161)
+    Database {
+        connection: usize,
+    },
     Probe(usize),
 }
 
@@ -118,6 +122,8 @@ pub enum PanelRow {
     Folder { index: usize, depth: usize },
     /// 저장된 연결(목록 번호). 깊이는 든 폴더의 깊이 + 1(맨 위면 0)이다.
     Connection { index: usize, depth: usize },
+    /// 저장된 연결의 서버에서 연 다른 DB(#161). 깊이는 연결 행 깊이 + 1이고, 그 DB의 트리는 이 행 아래에 온다.
+    Database { live: usize, depth: usize },
     /// 측정 모드 연결(번호)
     Probe { index: usize },
     /// 트리 노드. 깊이는 연결 행 깊이에 스키마 1, 관계와 스키마의 폴더 2, 열과 관계의 폴더 3을 더한다(폴더 안의
@@ -157,6 +163,7 @@ impl PanelRow {
             Self::Probe { .. } => 0,
             Self::Folder { depth, .. }
             | Self::Connection { depth, .. }
+            | Self::Database { depth, .. }
             | Self::TreeStatus { depth, .. }
             | Self::Node { depth, .. }
             | Self::Loading { depth, .. }
@@ -179,6 +186,10 @@ impl PanelRow {
         match self {
             Self::Connection { index, .. } => live_of(LiveRow::Saved(index)),
             Self::Probe { index } => live_of(LiveRow::Probe(index)),
+            Self::Database { live, .. } => lives[live].has_tree().then_some(Spot {
+                live,
+                key: TreeKey::Live,
+            }),
             Self::Node {
                 live,
                 id,
@@ -200,6 +211,8 @@ impl PanelRow {
 ///   목록 순서다. 접은 폴더 안은 모두 숨긴다(#73).
 /// - 연결된 행이 펼쳐져 있으면(`TreeKey::Live`) 그 바로 뒤에 그 연결의 트리가 온다. 트리 연결을 열지
 ///   못했거나 끊겼으면 트리 맨 앞에 `TreeStatus` 행을 둔다. 열지 못했으면 그 행뿐이다.
+/// - 저장된 연결의 서버에서 연 다른 DB(#161)는 연 순서대로 그 연결 행 바로 아래에 오고, 이어서 연결의 트리가 온다. 연결
+///   행을 접으면 함께 숨고, 연결 자신은 닫혀 트리가 없으면 늘 보인다.
 /// - 펼친 자리는 상태에 따라 자식 행, `Loading`, `Failed`, `Empty` 가운데 하나를 그 아래에 둔다.
 pub fn panel_rows(layout: &Layout, lives: &[LiveTree<'_>]) -> Vec<PanelRow> {
     collect_rows(layout, lives, Walk::Shown)
@@ -279,12 +292,14 @@ fn node_name<'a>(lives: &[LiveTree<'a>], live: usize, id: NodeId) -> Option<&'a 
     let (tree, _) = lives.get(live)?.tree?;
     let node = tree.node(id);
     match node.kind {
-        NodeKind::Group(_)
+        NodeKind::Databases
+        | NodeKind::Group(_)
         | NodeKind::Object {
             naming: Naming::Unnamed,
             ..
         } => None,
-        NodeKind::Schema
+        NodeKind::Database
+        | NodeKind::Schema
         | NodeKind::Relation(_)
         | NodeKind::Column { .. }
         | NodeKind::Object {
@@ -325,7 +340,7 @@ fn collect_rows(layout: &Layout, lives: &[LiveTree<'_>], walk: Walk) -> Vec<Pane
         .enumerate()
         .filter_map(|(slot, live)| match live.row {
             LiveRow::Probe(index) => Some((index, slot)),
-            LiveRow::Saved(_) => None,
+            LiveRow::Saved(_) | LiveRow::Database { .. } => None,
         })
         .collect();
     probes.sort_unstable();
@@ -410,12 +425,37 @@ fn push_shelf(
     }
     for &index in connections {
         rows.push(PanelRow::Connection { index, depth });
-        if let Some(slot) = lives
+        let slot = lives
             .iter()
-            .position(|live| live.row == LiveRow::Saved(index))
-        {
+            .position(|live| live.row == LiveRow::Saved(index));
+        let folded = slot.is_some_and(|slot| {
+            let live = &lives[slot];
+            live.has_tree() && !live.expanded.contains(&TreeKey::Live)
+        });
+        if walk == Walk::Everything || !folded {
+            push_databases(rows, lives, index, depth + 1, walk);
+        }
+        if let Some(slot) = slot {
             push_tree(rows, slot, &lives[slot], depth, walk);
         }
+    }
+}
+
+/// `connection`번 연결의 서버에서 연 다른 DB들과 그 트리(#161).
+fn push_databases(
+    rows: &mut Vec<PanelRow>,
+    lives: &[LiveTree<'_>],
+    connection: usize,
+    depth: usize,
+    walk: Walk,
+) {
+    let opened = lives
+        .iter()
+        .enumerate()
+        .filter(|(_, live)| live.row == LiveRow::Database { connection });
+    for (slot, live) in opened {
+        rows.push(PanelRow::Database { live: slot, depth });
+        push_tree(rows, slot, live, depth, walk);
     }
 }
 
@@ -481,8 +521,10 @@ fn push_children(rows: &mut Vec<PanelRow>, at: &TreeWalk<'_>, parent: Parent, de
 fn push_nodes(rows: &mut Vec<PanelRow>, at: &TreeWalk<'_>, parent: Parent, depth: usize) {
     for &id in at.tree.children(parent) {
         let fold = match at.tree.node(id).kind {
-            NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Group(_) => Fold::Expandable,
-            NodeKind::Column { .. } | NodeKind::Object { .. } => Fold::Leaf,
+            NodeKind::Databases | NodeKind::Schema | NodeKind::Relation(_) | NodeKind::Group(_) => {
+                Fold::Expandable
+            }
+            NodeKind::Database | NodeKind::Column { .. } | NodeKind::Object { .. } => Fold::Leaf,
         };
         rows.push(PanelRow::Node {
             live: at.live,
@@ -523,7 +565,7 @@ pub enum Nav {
 /// 목록 키보드 이동(Task #24 수행계획서 3.6절).
 ///
 /// - 위·아래는 한 칸, Home·End는 처음과 끝이다. 고른 행이 없으면 첫 행을 고른다.
-/// - →는 접힌 행을 펼치고, 펼친 행에서는 첫 자식으로 간다. 펼칠 수 없는 행(연결되지 않은 연결, 열,
+/// - →는 접힌 행을 펼치고, 펼친 행에서는 첫 자식으로 간다. 자식이 없는 행(연결되지 않은 연결, 열,
 ///   자리표시)에서는 아무것도 하지 않는다. 연결하지 않는다.
 /// - ←는 펼친 행을 접고, 접힌 행에서는 부모로 간다. 폴더 안 연결의 부모는 그 폴더다.
 /// - 폴더 행도 트리 행과 같다(#73). 비어 있는 펼친 폴더의 →는 아무것도 하지 않는다.
@@ -568,8 +610,8 @@ pub fn navigate(
         NavKey::Right => match (folder, row.spot(lives)) {
             (Some((index, FolderFold::Closed)), _) => Nav::ExpandFolder(index),
             (None, Some(spot)) if !expanded(spot) => Nav::Expand(spot),
-            (Some((_, FolderFold::Open)), _) | (None, Some(_)) => into_child(),
-            (None, None) => Nav::Stay,
+            // 닫힌 저장된 연결은 펼칠 트리가 없어도 거기서 연 다른 DB가 아래에 있을 수 있다(#161).
+            (Some((_, FolderFold::Open)) | None, _) => into_child(),
         },
         NavKey::Left => match (folder, row.spot(lives)) {
             (Some((index, FolderFold::Open)), _) => Nav::CollapseFolder(index),
@@ -726,9 +768,9 @@ mod tests {
     use std::collections::HashSet;
 
     use dadb_core::{
-        ColumnKey, ConstraintKind, ForeignTarget, GroupParent, IndexKey, Nullability, ObjectDetail,
-        ObjectGroup, ObjectInfo, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-        TriggerEvent, TriggerTiming,
+        ColumnKey, ConstraintKind, DatabaseInfo, ForeignTarget, GroupParent, IndexKey, Nullability,
+        ObjectDetail, ObjectGroup, ObjectInfo, OtherDatabases, QueryError, RelationInfo,
+        RelationKind, RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming,
     };
 
     use super::{
@@ -875,6 +917,79 @@ mod tests {
                 key: TreeKey::Live
             })
         );
+    }
+
+    /// 저장된 연결의 서버에서 연 다른 DB는 그 연결 행 바로 아래에 제 트리와 함께 온다. 연결 행을 접으면 숨는다(#161).
+    #[test]
+    fn opened_databases_come_under_their_connection() {
+        let (main, sales, audit) = (schemas(), schemas(), schemas());
+        let (open, closed) = (keys(&[TreeKey::Live]), keys(&[]));
+        let public = schema(&main, "public");
+        let audit_schema = schema(&main, "audit");
+        let on_first = LiveRow::Database { connection: 0 };
+        let lives = |first| {
+            [
+                live(on_first, &sales, CatalogStatus::Open, &open),
+                live(LiveRow::Saved(0), &main, CatalogStatus::Open, first),
+                live(on_first, &audit, CatalogStatus::Open, &closed),
+            ]
+        };
+
+        let opened = lives(&open);
+        let rows = panel_rows(&Layout::flat(2), &opened);
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                PanelRow::Database { live: 0, depth: 1 },
+                node_in(0, audit_schema, 2),
+                node_in(0, public, 2),
+                PanelRow::Database { live: 2, depth: 1 },
+                node_in(1, audit_schema, 1),
+                node_in(1, public, 1),
+                PanelRow::Connection { index: 1, depth: 0 },
+            ]
+        );
+        assert_eq!(
+            rows[4].spot(&opened),
+            Some(Spot {
+                live: 2,
+                key: TreeKey::Live
+            })
+        );
+
+        assert_eq!(
+            panel_rows(&Layout::flat(2), &lives(&closed)),
+            [0, 1].map(|index| PanelRow::Connection { index, depth: 0 })
+        );
+    }
+
+    /// 저장된 연결은 닫혀 있고 다른 DB만 열려 있으면 접을 트리가 없어 늘 보이고, 키로 드나든다(#161).
+    #[test]
+    fn databases_of_closed_connection_are_shown() {
+        let sales = schemas();
+        let closed = keys(&[]);
+        let lives = [live(
+            LiveRow::Database { connection: 0 },
+            &sales,
+            CatalogStatus::Open,
+            &closed,
+        )];
+        let layout = Layout::flat(1);
+
+        let rows = panel_rows(&layout, &lives);
+
+        assert_eq!(
+            rows,
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                PanelRow::Database { live: 0, depth: 1 },
+            ]
+        );
+        let press = |selected, key| navigate(&rows, Some(selected), key, &lives, &layout);
+        assert_eq!(press(0, NavKey::Right), Nav::Select(1));
+        assert_eq!(press(1, NavKey::Left), Nav::Select(0));
+        assert!(matches!(press(1, NavKey::Right), Nav::Expand(_)));
     }
 
     /// 트리 모델이 아직 없는 연결(연결 중, 실패)은 행만 있고 펼칠 수 없다.
@@ -1946,6 +2061,59 @@ mod tests {
                 leaf(named, 3),
             ]
         );
+    }
+
+    /// 다른 DB 폴더(#161)는 펼칠 수 있고 그 안의 DB는 펼칠 수 없다. DB는 이름으로 찾고, 폴더는 화면 글로 찾지 않는다.
+    #[test]
+    fn other_databases_are_leaves_found_by_name() {
+        let mut tree = CatalogTree::new();
+        tree.set_other_databases(OtherDatabases::Listed);
+        let (id, _) = tree.request(Parent::Root).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Schemas(vec![SchemaInfo {
+                name: "public".into(),
+            }])),
+        });
+        let (folder, public) = (
+            tree.children(Parent::Root)[0],
+            tree.children(Parent::Root)[1],
+        );
+        let (id, _) = tree.request(Parent::Node(folder)).unwrap();
+        tree.apply(CatalogEvent {
+            id,
+            result: Ok(Loaded::Databases(vec![DatabaseInfo {
+                name: "sales".into(),
+            }])),
+        });
+        let sales = tree.children(Parent::Node(folder))[0];
+        let expanded = keys(&[TreeKey::Live, TreeKey::Node(folder)]);
+        let lives = [live(
+            LiveRow::Saved(0),
+            &tree,
+            CatalogStatus::Open,
+            &expanded,
+        )];
+        let search = |text: &str| found(&Layout::flat(1), &lives, (&[], &["db"]), text);
+
+        assert_eq!(
+            panel_rows(&Layout::flat(1), &lives),
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                node(folder, 1),
+                leaf(sales, 2),
+                node(public, 1),
+            ]
+        );
+        assert_eq!(
+            search("sal"),
+            [
+                PanelRow::Connection { index: 0, depth: 0 },
+                node(folder, 1),
+                leaf(sales, 2),
+            ]
+        );
+        assert_eq!(search("데이터베이스"), []);
     }
 
     /// 찾기 결과에서 →는 자식으로, ←는 부모로만 간다. 펼치거나 접지 않는다.

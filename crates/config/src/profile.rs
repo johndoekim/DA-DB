@@ -243,6 +243,16 @@ pub struct NetworkProfile {
 }
 
 impl ConnectionProfile {
+    /// 이 설정에서 DB 이름만 `database`로 바꾼 것(#161). 서버의 다른 DB를 열 때 쓴다. 저장하지 않는다. 읽기 전용, 태그, TLS,
+    /// SSH 터널은 그대로다. 파일 대상은 바뀌지 않는다.
+    #[must_use]
+    pub fn with_database(mut self, database: &str) -> Self {
+        if let ProfileTarget::Network(network) = &mut self.target {
+            database.clone_into(&mut network.database);
+        }
+        self
+    }
+
     /// 연결 대상. 네트워크는 `사용자@호스트:포트/DB`(DB가 비면 `/DB` 없음), 파일은 경로다. 비밀번호는 넣지
     /// 않는다.
     #[must_use]
