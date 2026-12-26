@@ -696,7 +696,7 @@ mod tests {
         let editor = Harness::open(cx);
         editor.focus(cx);
         editor.set("SELECT 1", 3..3, cx);
-        cx.update(|cx| editor.view.update(cx, |editor, cx| editor.lock(cx)));
+        cx.update(|cx| editor.view.update(cx, SqlEditor::lock));
         cx.run_until_parked();
 
         editor.keys(super::COMMENT_KEY, cx);
