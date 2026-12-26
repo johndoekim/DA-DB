@@ -7,6 +7,7 @@
 
 mod import;
 mod messages;
+mod read_out;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -34,6 +35,7 @@ use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 
 pub use self::import::{ImportError, ImportFailure, ImportJob, Imported};
 use self::messages::MessageRelay;
+pub use self::read_out::{ReadOutError, ReadOutJob};
 
 /// 다음 문장을 보내기 전에 나가 있는 취소 요청을 기다리는 최대 시간. 원격 서버의 취소 요청(TLS 연결
 /// 포함)이 닿기에 넉넉하고, 닿지 못하는 취소 때문에 세션이 오래 멈추지 않을 만큼이다.
@@ -155,6 +157,11 @@ pub enum SessionEvent {
     Imported {
         run: RunId,
         result: Result<Imported, Box<ImportError>>,
+    },
+    /// 다른 DB로 넘길 행을 다 읽었거나 그만뒀다(#170). 넘긴 행 수다.
+    ReadOut {
+        run: RunId,
+        result: Result<u64, ReadOutError>,
     },
     /// 이 실행의 취소 요청이 느렸거나 실패했다(#75, 22-14). 실행이 끝난 뒤에 올 수 있다. 실행 상태는 바꾸지 않는다.
     CancelNotice { run: RunId, report: CancelReport },
@@ -284,6 +291,7 @@ impl SessionEvent {
             | Self::Saved { run, .. }
             | Self::Importing { run, .. }
             | Self::Imported { run, .. }
+            | Self::ReadOut { run, .. }
             | Self::CancelNotice { run, .. }
             | Self::Messages { run, .. } => *run,
         }
@@ -323,6 +331,10 @@ enum Command {
     Import {
         run: RunId,
         job: Box<ImportJob>,
+    },
+    ReadOut {
+        run: RunId,
+        job: Box<ReadOutJob>,
     },
 }
 
@@ -844,6 +856,14 @@ impl SessionHandle {
         });
     }
 
+    /// 문장을 실행해 받은 행을 다른 DB에 넣을 묶음으로 넘긴다(#170). 끝나면 [`SessionEvent::ReadOut`]이 온다.
+    pub fn read_out(&self, run: RunId, job: ReadOutJob) {
+        self.send(Command::ReadOut {
+            run,
+            job: Box::new(job),
+        });
+    }
+
     /// `run` 실행을 취소하고, 나간 취소 요청이 서버에 닿을 때까지 최대 `limit` 기다린다. 창을 닫을 때
     /// 쓴다. 돌려준 future는 어느 실행기에서나 기다릴 수 있다(기다리는 일은 tokio에서 한다).
     pub fn cancel_and_wait(&self, run: RunId, limit: Duration) -> impl Future<Output = ()> + use<> {
@@ -1043,6 +1063,12 @@ async fn serve_session(
                 exchange.begin_messages(run);
                 let result = import::import(&mut *connection, run, *job, &exchange).await;
                 exchange.send(SessionEvent::Imported { run, result });
+                continue;
+            }
+            Command::ReadOut { run, job } => {
+                exchange.begin_messages(run);
+                let result = read_out::read_out(&mut *connection, run, *job, &exchange).await;
+                exchange.send(SessionEvent::ReadOut { run, result });
                 continue;
             }
             Command::NextChunk { .. } | Command::Close { .. } => continue,
@@ -1843,7 +1869,8 @@ async fn execute(
             | Command::SetCommitMode { .. }
             | Command::Finish { .. }
             | Command::Save { .. }
-            | Command::Import { .. }) => {
+            | Command::Import { .. }
+            | Command::ReadOut { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
                 return close_open(&mut *results.stream, (run, sql), how, Some(next), exchange)
@@ -1905,7 +1932,8 @@ async fn close_open(
             Some(
                 Command::Execute { run, .. }
                 | Command::Save { run, .. }
-                | Command::Import { run, .. },
+                | Command::Import { run, .. }
+                | Command::ReadOut { run, .. },
             ) => Some(*run),
             _ => None,
         };
@@ -1929,6 +1957,10 @@ async fn close_open(
                             run,
                             result: Err(ImportError::cancelled()),
                         },
+                        Some(Command::ReadOut { .. }) => SessionEvent::ReadOut {
+                            run,
+                            result: Err(ReadOutError::cancelled()),
+                        },
                         _ => SessionEvent::Failed {
                             run,
                             error: QueryError::Cancelled,
@@ -1943,7 +1975,8 @@ async fn close_open(
                 | Command::SetCommitMode { .. }
                 | Command::Finish { .. }
                 | Command::Save { .. }
-                | Command::Import { .. })) => {
+                | Command::Import { .. }
+                | Command::ReadOut { .. })) => {
                     if how == CloseHow::Cancel {
                         // 취소는 위에서 보냈다. 다음 문장은 그 취소가 서버에 닿은 뒤에 시작하고(CancelGate::begin), 남은
                         // 행은 드라이버가 버린다.
@@ -2220,6 +2253,7 @@ mod tests {
     use crate::tunnel::{TunnelOpener, TunnelRequest};
 
     mod import;
+    mod read_out;
     mod save;
 
     const RUN: RunId = RunId(1);
@@ -3347,6 +3381,7 @@ mod tests {
             SessionEvent::Saved { .. } => "saved",
             SessionEvent::Importing { .. } => "importing",
             SessionEvent::Imported { .. } => "imported",
+            SessionEvent::ReadOut { .. } => "read-out",
             SessionEvent::CancelNotice { .. } => "cancel-notice",
             SessionEvent::Messages { .. } => "messages",
         }

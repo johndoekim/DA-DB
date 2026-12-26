@@ -9,12 +9,11 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use dadb_core::{
-    CsvError, CsvReader, CsvSeparator, ImportBatch, ImportPlan, ImportWriter, RowError, tr,
-    tr_format,
+    CsvError, CsvReader, CsvSeparator, ImportPlan, ImportWriter, RowError, tr, tr_format,
 };
 use encoding_rs::{Decoder, DecoderResult, EUC_KR, Encoding, UTF_8, UTF_16BE, UTF_16LE};
-use tokio::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::import_feed::{FeedError, FeedReceiver, FeedSender, FeedStep, ReadBatch, feed_channel};
 use crate::local_zone::pc_time_zone;
 use crate::sql_file::{FileStamp, file_stamp};
 
@@ -22,8 +21,6 @@ use crate::sql_file::{FileStamp, file_stamp};
 const HEAD_BYTES: u64 = 256 * 1024;
 /// 한 번에 읽는 조각.
 const CHUNK_BYTES: usize = 64 * 1024;
-/// 서버가 받기를 기다리는 묶음 수.
-const WAITING_BATCHES: usize = 2;
 
 /// 가져올 파일의 인코딩.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,8 +166,6 @@ pub enum FileError {
     Io(io::Error),
     /// 미리 본 뒤에 파일이 바뀌었다. 열을 잘못 이을 수 있다.
     Changed,
-    /// 읽는 스레드가 끝을 알리지 않고 사라졌다.
-    Stopped,
     /// 고른 인코딩으로 읽을 수 없는 바이트가 있다.
     Encoding {
         line: u64,
@@ -206,10 +201,6 @@ impl fmt::Display for FileError {
                 "미리 본 뒤에 파일이 바뀌었습니다. 파일을 다시 고르세요",
                 "The file changed after the preview. Choose the file again"
             )),
-            Self::Stopped => f.write_str(tr!(
-                "파일 읽기가 도중에 멈췄습니다",
-                "Reading the file stopped unexpectedly"
-            )),
             Self::Encoding { encoding, .. } => f.write_str(&encoding_text(*encoding)),
             Self::Csv(error) => error.fmt(f),
             Self::Row(error) => error.fmt(f),
@@ -229,7 +220,7 @@ impl FileError {
     /// 읽지 못한 줄. 줄과 상관없는 까닭이면 `None`이다.
     pub fn line(&self) -> Option<u64> {
         match self {
-            Self::Io(_) | Self::Changed | Self::Stopped => None,
+            Self::Io(_) | Self::Changed => None,
             Self::Encoding { line, .. } => Some(*line),
             Self::Csv(error) => Some(error.line()),
             Self::Row(error) => Some(error.line),
@@ -237,37 +228,19 @@ impl FileError {
     }
 }
 
-/// 읽은 묶음과, 거기까지 읽은 파일의 바이트 수.
-#[derive(Debug)]
-pub struct ReadBatch {
-    pub batch: ImportBatch,
-    pub read: u64,
-}
-
-/// 읽는 쪽이 보내는 것. 끝이나 실패 뒤로는 없다.
-#[derive(Debug)]
-pub enum FileStep {
-    Batch(ReadBatch),
-    /// 파일을 끝까지 읽었다. 이것 없이 채널이 닫히면 읽는 스레드가 죽은 것이라, 받은 것만 넣고 끝내면 안 된다.
-    End,
-    Failed(FileError),
-}
-
-pub type BatchReceiver = Receiver<FileStep>;
-
 /// `source`를 읽어 `plan`대로 묶음을 만드는 스레드를 띄운다. 받는 쪽을 버리면 읽기도 멈춘다.
 ///
 /// # Errors
 ///
 /// 스레드를 띄우지 못하면 그 에러다.
-pub fn start(source: CsvSource, plan: ImportPlan) -> io::Result<BatchReceiver> {
-    let (sender, batches) = channel(WAITING_BATCHES);
+pub fn start(source: CsvSource, plan: ImportPlan) -> io::Result<FeedReceiver> {
+    let (sender, batches) = feed_channel();
     std::thread::Builder::new()
         .name("dadb-csv".into())
         .spawn(move || {
             let last = match feed(&source, plan, &sender) {
-                Ok(()) => FileStep::End,
-                Err(error) => FileStep::Failed(error),
+                Ok(()) => FeedStep::End,
+                Err(error) => FeedStep::Failed(FeedError::File(error)),
             };
             // 받는 쪽이 없으면 알릴 곳이 없다.
             let _ = sender.blocking_send(last);
@@ -276,7 +249,7 @@ pub fn start(source: CsvSource, plan: ImportPlan) -> io::Result<BatchReceiver> {
 }
 
 /// 파일을 끝까지 읽어 묶음을 보낸다. 받는 쪽이 사라지면 그만 읽는다.
-fn feed(source: &CsvSource, plan: ImportPlan, batches: &Sender<FileStep>) -> Result<(), FileError> {
+fn feed(source: &CsvSource, plan: ImportPlan, batches: &FeedSender) -> Result<(), FileError> {
     let mut file = File::open(&source.path)?;
     if !source.stamp.unchanged(file_stamp(&source.path)?) {
         return Err(FileError::Changed);
@@ -305,7 +278,7 @@ fn feed(source: &CsvSource, plan: ImportPlan, batches: &Sender<FileStep>) -> Res
             }
             if let Some(batch) = writer.push(reader.record(), &zone)?
                 && batches
-                    .blocking_send(FileStep::Batch(ReadBatch { batch, read }))
+                    .blocking_send(FeedStep::Batch(ReadBatch { batch, read }))
                     .is_err()
             {
                 return Ok(());
@@ -328,7 +301,7 @@ fn feed(source: &CsvSource, plan: ImportPlan, batches: &Sender<FileStep>) -> Res
     };
     for batch in full.into_iter().chain(writer.finish()) {
         if batches
-            .blocking_send(FileStep::Batch(ReadBatch { batch, read }))
+            .blocking_send(FeedStep::Batch(ReadBatch { batch, read }))
             .is_err()
         {
             break;
@@ -346,7 +319,8 @@ mod tests {
         ColumnKind, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan, SqlDialect,
     };
 
-    use super::{CsvSource, FileEncoding, FileError, FileStep, FirstLine, read_head, start};
+    use super::{CsvSource, FileEncoding, FileError, FirstLine, read_head, start};
+    use crate::import_feed::{FeedError, FeedStep};
 
     fn write(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -396,12 +370,12 @@ mod tests {
         let (mut counts, mut last) = (Vec::new(), String::new());
         loop {
             match batches.blocking_recv().expect("끝이나 실패를 알린다") {
-                FileStep::Batch(read) => {
+                FeedStep::Batch(read) => {
                     counts.push(read.batch.row_count());
                     read.batch.sql().clone_into(&mut last);
                 }
-                FileStep::End => return Ok((counts, last)),
-                FileStep::Failed(error) => return Err((error.line(), error.to_string())),
+                FeedStep::End => return Ok((counts, last)),
+                FeedStep::Failed(error) => return Err((error.line(), error.to_string())),
             }
         }
     }
@@ -509,7 +483,7 @@ mod tests {
         let mut batches = start(source, plan()).unwrap();
         assert!(matches!(
             batches.blocking_recv(),
-            Some(FileStep::Failed(FileError::Changed))
+            Some(FeedStep::Failed(FeedError::File(FileError::Changed)))
         ));
     }
 

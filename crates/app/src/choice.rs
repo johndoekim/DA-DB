@@ -1,10 +1,10 @@
-//! 정해진 것 가운데 하나를 고르는 상자. 내보내기(#83)와 CSV 가져오기(#169) 창이 쓴다.
+//! 정해진 것 가운데 하나를 고르는 상자. 내보내기(#83), CSV 가져오기(#169), DB 간 복사(#170) 창이 쓴다.
 
-use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{IndexPath, h_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Styled as _,
-    Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, SharedString,
+    Styled as _, Subscription, Window, div, px,
 };
 
 /// 이름표 칸의 폭.
@@ -45,6 +45,68 @@ pub fn choice_select<F: 'static, T: Copy + PartialEq + 'static>(
         },
     );
     (select, subscription)
+}
+
+/// 서버에서 읽은 이름 하나. 차례로 가리므로 이름이 같은 것이 있어도 된다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    index: usize,
+    name: SharedString,
+}
+
+impl SelectItem for Named {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.index
+    }
+}
+
+pub type NameSelect = SelectState<SearchableVec<Named>>;
+
+/// 이름을 찾아 고르는 상자와, 고르면 그 차례로 `choose`를 부르는 구독. [`fill_names`]로 채운다.
+pub fn name_select<F: 'static>(
+    choose: fn(&mut F, usize, &mut Window, &mut Context<F>),
+    window: &mut Window,
+    cx: &mut Context<F>,
+) -> (Entity<NameSelect>, Subscription) {
+    let select = cx.new(|cx| {
+        SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+    });
+    let subscription = cx.subscribe_in(
+        &select,
+        window,
+        move |form, _, event: &SelectEvent<SearchableVec<Named>>, window, cx| {
+            if let SelectEvent::Confirm(Some(index)) = event {
+                choose(form, *index, window, cx);
+                cx.notify();
+            }
+        },
+    );
+    (select, subscription)
+}
+
+/// 상자를 `names`로 채우고 `chosen`번째를 고른 것으로 보인다. 고르기의 구독은 부르지 않는다.
+pub fn fill_names(
+    select: &Entity<NameSelect>,
+    names: impl IntoIterator<Item = SharedString>,
+    chosen: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let items: Vec<Named> = names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| Named { index, name })
+        .collect();
+    select.update(cx, |select, cx| {
+        select.set_items(SearchableVec::new(items), window, cx);
+        select.set_selected_index(chosen.map(IndexPath::new), window, cx);
+    });
 }
 
 /// 이름표와 선택 상자 한 줄.

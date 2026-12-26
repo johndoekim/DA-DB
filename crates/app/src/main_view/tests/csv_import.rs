@@ -138,7 +138,7 @@ impl Screen {
         let path = self.file("people.csv", bytes);
         self.choose(cx, &path);
         settle(cx, |cx| {
-            exists(cx, self.handle, ("csv-column-name", 0usize))
+            exists(cx, self.handle, ("transfer-column-name", 0usize))
         });
     }
 
@@ -152,7 +152,11 @@ impl Screen {
             .map(|ix| {
                 cx.update_window(self.handle, |_, window, cx| {
                     window.render_frame(cx);
-                    let label = window.find(("csv-field", ix)).label().unwrap().to_owned();
+                    let label = window
+                        .find(("transfer-field", ix))
+                        .label()
+                        .unwrap()
+                        .to_owned();
                     label.rsplit_once(": ").unwrap().1.to_owned()
                 })
                 .unwrap()
@@ -162,7 +166,7 @@ impl Screen {
 
     /// `column`번째 열에 메뉴의 `item`번째(0은 `넣지 않음`)를 잇는다.
     fn pick_field(&self, cx: &mut TestAppContext, column: usize, item: usize) {
-        click(cx, self.handle, ("csv-field", column));
+        click(cx, self.handle, ("transfer-field", column));
         cx.run_until_parked();
         cx.update_window(self.handle, |_, window, cx| {
             window.render_frame(cx);
@@ -181,19 +185,19 @@ impl Screen {
 
     fn notes(&self, cx: &mut TestAppContext) -> Vec<String> {
         (0..6usize)
-            .map_while(|ix| self.shown(cx, ("csv-note", ix)))
+            .map_while(|ix| self.shown(cx, ("transfer-note", ix)))
             .collect()
     }
 
     fn start(&self, cx: &mut TestAppContext) {
-        click(cx, self.handle, "csv-start");
+        click(cx, self.handle, "transfer-start");
         cx.run_until_parked();
     }
 
     /// 끝난 결과의 글.
     fn end(&self, cx: &mut TestAppContext) -> String {
-        wait_shown(cx, self.handle, "csv-end");
-        self.shown(cx, "csv-end").unwrap()
+        wait_shown(cx, self.handle, "transfer-end");
+        self.shown(cx, "transfer-end").unwrap()
     }
 
     /// 에디터 연결이 실행한 글.
@@ -254,7 +258,7 @@ fn file_goes_into_the_table(cx: &mut TestAppContext) {
             "COMMIT".to_owned(),
         ]
     );
-    click(cx, screen.handle, "csv-close");
+    click(cx, screen.handle, "transfer-close");
     settle(cx, |cx| !screen.is_open(cx));
 }
 
@@ -306,7 +310,7 @@ fn fields_can_be_matched_by_hand(cx: &mut TestAppContext) {
         screen.notes(cx)[0],
         "파일에 테이블의 열과 이름이 같은 칸이 없습니다. 열마다 넣을 칸을 고르세요"
     );
-    assert!(disabled(cx, screen.handle, "csv-start"));
+    assert!(disabled(cx, screen.handle, "transfer-start"));
 
     screen.pick_field(cx, 0, 1);
     screen.pick_field(cx, 1, 2);
@@ -376,7 +380,7 @@ fn reading_choices_change_the_preview(cx: &mut TestAppContext) {
     // 한글 입력을 확정하는 Enter가 시작하지 않는다.
     press(cx, screen.handle, "enter");
     let_settle(cx);
-    assert!(exists(cx, screen.handle, "csv-start"));
+    assert!(exists(cx, screen.handle, "transfer-start"));
     assert_eq!(screen.sent(), [] as [String; 0]);
 
     // CP949의 위 항목은 UTF-8이다.
@@ -410,8 +414,8 @@ fn refused_line_is_told_and_can_be_fixed(cx: &mut TestAppContext) {
     );
 
     screen.file("people.csv", "id,name\n1,a\n4,b\n");
-    click(cx, screen.handle, "csv-again");
-    wait_shown(cx, screen.handle, "csv-start");
+    click(cx, screen.handle, "transfer-again");
+    wait_shown(cx, screen.handle, "transfer-start");
     assert_eq!(screen.samples(cx, 0), ["1", "4"]);
     screen.start(cx);
     assert_eq!(screen.end(cx), "2행을 넣었습니다");
@@ -448,7 +452,7 @@ fn escape_cancels_and_waits_for_the_undo(cx: &mut TestAppContext) {
             .is_some_and(|sql| sql.starts_with("INSERT"))
     });
     assert_eq!(
-        screen.shown(cx, "csv-running").as_deref(),
+        screen.shown(cx, "transfer-running").as_deref(),
         Some("0행을 넣었습니다")
     );
 
@@ -465,7 +469,7 @@ fn escape_cancels_and_waits_for_the_undo(cx: &mut TestAppContext) {
     press(cx, screen.handle, "escape");
     assert_eq!(
         screen.end(cx),
-        "가져오기를 취소했습니다. 넣은 행을 모두 되돌렸습니다. 테이블은 그대로입니다"
+        "취소했습니다. 넣은 행을 모두 되돌렸습니다. 테이블은 그대로입니다"
     );
     assert_eq!(screen.sent().last().map(String::as_str), Some("ROLLBACK"));
     press(cx, screen.handle, "escape");
@@ -502,15 +506,15 @@ fn lost_connection_ends_the_import(cx: &mut TestAppContext) {
     });
     assert_eq!(
         screen.end(cx),
-        "연결이 끊겨 가져온 행이 저장됐는지 알 수 없습니다. 다시 연결해 테이블을 확인하세요"
+        "연결이 끊겨 넣은 행이 저장됐는지 알 수 없습니다. 다시 연결해 테이블을 확인하세요"
     );
 
     // 끊긴 연결로는 다시 시작하지 않는다.
-    click(cx, screen.handle, "csv-again");
-    wait_shown(cx, screen.handle, "csv-start");
+    click(cx, screen.handle, "transfer-again");
+    wait_shown(cx, screen.handle, "transfer-start");
     screen.start(cx);
     assert_eq!(
-        screen.shown(cx, "csv-problem").as_deref(),
+        screen.shown(cx, "transfer-problem").as_deref(),
         Some("창을 연 뒤에 연결이 끊겼거나 바뀌었습니다. 창을 닫고 다시 여세요")
     );
 }
@@ -563,7 +567,7 @@ fn editor_in_another_database_is_refused(cx: &mut TestAppContext) {
     screen.preview(cx, "id,name\n1,a\n");
     screen.start(cx);
     assert_eq!(
-        screen.shown(cx, "csv-problem").as_deref(),
+        screen.shown(cx, "transfer-problem").as_deref(),
         Some(
             "에디터가 USE로 트리와 다른 데이터베이스를 쓰고 있습니다. 원래 데이터베이스로 돌아온 뒤 시작하세요"
         )
@@ -574,7 +578,7 @@ fn editor_in_another_database_is_refused(cx: &mut TestAppContext) {
     };
     assert_eq!(inserts(&screen), 0);
 
-    click(cx, handle, "csv-cancel");
+    click(cx, handle, "transfer-cancel");
     run_sql(cx, handle, &screen.view, &format!("use {current}"));
     screen.preview(cx, "id,name\n1,a\n");
     screen.start(cx);
@@ -622,7 +626,7 @@ fn numbers_come_from_the_file_or_the_server(cx: &mut TestAppContext) {
         screen.sent()[2],
         "INSERT INTO public.people (id, name) OVERRIDING SYSTEM VALUE VALUES (7,'a')"
     );
-    click(cx, screen.handle, "csv-close");
+    click(cx, screen.handle, "transfer-close");
     settle(cx, |cx| !screen.is_open(cx));
 
     screen.preview(cx, "name\nb\n");
@@ -643,19 +647,19 @@ fn another_file_is_read_anew(cx: &mut TestAppContext) {
     let screen = open(cx);
     screen.preview(cx, "");
     assert_eq!(screen.notes(cx)[0], "파일이 비어 있습니다");
-    assert!(disabled(cx, screen.handle, "csv-start"));
+    assert!(disabled(cx, screen.handle, "transfer-start"));
 
     let other = screen.file("other.tsv", "born\tid\tname\n\t1\ta,b\n");
     click(cx, screen.handle, "csv-pick");
     answer(cx, &other);
-    settle(cx, |cx| !disabled(cx, screen.handle, "csv-start"));
+    settle(cx, |cx| !disabled(cx, screen.handle, "transfer-start"));
     assert_eq!(screen.fields(cx), ["id", "name", "born"]);
     assert_eq!(screen.samples(cx, 1), ["a,b"]);
 
     // 열지 못하면 까닭을 보이고 앞의 파일을 남긴다.
     click(cx, screen.handle, "csv-pick");
     answer(cx, &screen.files.path().join("없음.csv"));
-    wait_shown(cx, screen.handle, "csv-problem");
+    wait_shown(cx, screen.handle, "transfer-problem");
     assert_eq!(
         screen.shown(cx, "csv-file").as_deref(),
         Some("other.tsv (20 B)")
@@ -672,12 +676,12 @@ fn columns_are_asked_only_while_open(cx: &mut TestAppContext) {
         .hold_catalog_calls
         .store(true, Ordering::SeqCst);
     screen.choose(cx, &path);
-    wait_shown(cx, screen.handle, "csv-columns-state");
+    wait_shown(cx, screen.handle, "transfer-columns-state");
     assert_eq!(
-        screen.shown(cx, "csv-columns-state").as_deref(),
+        screen.shown(cx, "transfer-columns-state").as_deref(),
         Some("테이블의 열을 읽는 중입니다…")
     );
-    assert!(disabled(cx, screen.handle, "csv-start"));
+    assert!(disabled(cx, screen.handle, "transfer-start"));
     press(cx, screen.handle, "escape");
     settle(cx, |cx| !screen.is_open(cx));
     settle(cx, |_| {
@@ -694,10 +698,10 @@ fn columns_are_asked_only_while_open(cx: &mut TestAppContext) {
     screen.choose(cx, &path);
     settle(cx, |cx| {
         screen
-            .shown(cx, "csv-columns-state")
+            .shown(cx, "transfer-columns-state")
             .is_some_and(|text| !text.ends_with('…'))
     });
-    assert!(disabled(cx, screen.handle, "csv-start"));
+    assert!(disabled(cx, screen.handle, "transfer-start"));
 }
 
 /// 읽을 수 없는 파일은 창을 열지 않고 알린다.

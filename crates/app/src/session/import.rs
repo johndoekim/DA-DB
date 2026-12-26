@@ -1,4 +1,4 @@
-//! 파일 가져오기(#169): 묶음을 차례로 넣는다. 감싸기, 취소, 되돌리기는 셀 편집 저장(#71)과 같다.
+//! 파일 가져오기(#169)와 DB 간 복사(#170)의 받는 쪽: 묶음을 차례로 넣는다. 감싸기, 취소, 되돌리기는 셀 편집 저장(#71)과 같다.
 //!
 //! 묶음이 실패하면 반씩 나눠 다시 넣으며 틀린 첫 행을 찾고, 그 뒤 모두 되돌린다. 앞 묶음이 들어 있는 채로 찾으므로 앞의
 //! 줄과 키가 겹친 행도 찾는다.
@@ -13,7 +13,7 @@ use super::{
     Exchange, NotSent, RunId, SaveError, SaveFailure, SaveOutcome, SaveStep, Sent, SessionEvent,
     Undo, close_wrap, open_wrap, send_save_sql, session_closed, undo_save,
 };
-use crate::csv_file::{BatchReceiver, FileError, FileStep};
+use crate::import_feed::{FeedError, FeedReceiver, FeedStep};
 
 /// 가져오기 하나.
 #[derive(Debug)]
@@ -22,13 +22,13 @@ pub struct ImportJob {
     before: Option<String>,
     /// 다 넣거나 되돌린 뒤에 보낼 문장([`ImportPlan::after`]).
     after: Option<String>,
-    /// 파일에서 읽은 묶음.
-    batches: BatchReceiver,
+    /// 읽은 묶음.
+    batches: FeedReceiver,
 }
 
 impl ImportJob {
     /// `plan`대로 만든 `batches`를 넣는다.
-    pub fn new(plan: &ImportPlan, batches: BatchReceiver) -> Self {
+    pub fn new(plan: &ImportPlan, batches: FeedReceiver) -> Self {
         Self {
             before: plan.before(),
             after: plan.after(),
@@ -61,9 +61,10 @@ pub enum ImportFailure {
     Cancelled,
     /// 트랜잭션을 열거나 커밋하지 못했다.
     Transaction(SaveFailure),
-    /// 파일을 읽지 못했다.
-    File(FileError),
-    /// 서버가 행을 받지 않았다. `lines`는 틀린 행이 있는 줄의 처음과 끝이다. 행을 찾았으면 둘이 같다.
+    /// 넣을 행을 끝까지 읽지 못했다.
+    Feed(FeedError),
+    /// 서버가 행을 받지 않았다. `lines`는 틀린 행이 있는 줄(다른 DB에서 읽었으면 몇 번째 행)의 처음과 끝이다. 행을 찾았으면
+    /// 둘이 같다.
     Rows {
         lines: (u64, u64),
         error: QueryError,
@@ -96,7 +97,7 @@ impl ImportError {
             | ImportFailure::Transaction(SaveFailure::Wrap(error) | SaveFailure::Commit(error)) => {
                 lost(error)
             }
-            ImportFailure::Cancelled | ImportFailure::Transaction(_) | ImportFailure::File(_) => {
+            ImportFailure::Cancelled | ImportFailure::Transaction(_) | ImportFailure::Feed(_) => {
                 false
             }
         };
@@ -186,15 +187,17 @@ async fn insert_all(
     let (mut rows, mut inserted) = (0, Some(0));
     loop {
         // 느린 디스크나 네트워크 드라이브를 기다리는 동안에도 취소할 수 있다.
+        // 취소가 먼저다. 다른 DB에서 읽던 쪽(#170)도 함께 취소돼 길이 닫혔을 수 있다.
         let next = tokio::select! {
-            next = job.batches.recv() => next,
+            biased;
             () = exchange.gate.wait_cancelled(run) => return Err(ImportFailure::Cancelled),
+            next = job.batches.recv() => next,
         };
         let read = match next {
-            Some(FileStep::Batch(read)) => read,
-            Some(FileStep::End) => return Ok((rows, inserted)),
-            Some(FileStep::Failed(error)) => return Err(ImportFailure::File(error)),
-            None => return Err(ImportFailure::File(FileError::Stopped)),
+            Some(FeedStep::Batch(read)) => read,
+            Some(FeedStep::End) => return Ok((rows, inserted)),
+            Some(FeedStep::Failed(error)) => return Err(ImportFailure::Feed(error)),
+            None => return Err(ImportFailure::Feed(FeedError::Stopped)),
         };
         match parts.insert(read.batch.sql()).await {
             Ok(affected) => {

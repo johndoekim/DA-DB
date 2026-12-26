@@ -6,33 +6,32 @@
 mod text;
 mod view;
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use dadb_config::ConnectionTag;
 use dadb_core::{
     CsvRecord, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan, ImportTarget,
-    SqlDialect, TargetValue, Text, UndoSupport, Value, csv_sample, guess_header, guess_separator,
-    match_fields, tr_format,
+    SqlDialect, TargetValue, Text, Value, csv_sample, guess_header, guess_separator, match_fields,
+    tr_format,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, PathPromptOptions, SharedString, Subscription, Window,
+    AnyElement, App, AppContext as _, Context, Entity, PathPromptOptions, SharedString,
+    Subscription, Window,
 };
 
+use self::text::empty_label;
 pub use self::text::file_unreadable;
-use self::text::{empty_label, end_text};
-pub use self::view::open_csv_import;
 use crate::catalog_model::CatalogModel;
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{LabelSelect, choice_select};
 use crate::csv_file::{CsvSource, FileEncoding, FileHead, FirstLine, read_head};
 use crate::export::separator_label;
-use crate::inquiry::{Answer, Inquiry};
+use crate::inquiry::Answer;
 use crate::live::LiveKey;
 use crate::local_zone::pc_time_zone;
-use crate::session::{ImportError, Imported, RunId, SessionHandle};
+use crate::transfer::{Asked, OnStart, RowUnit, Stage, TransferForm, open_transfer};
 
 /// 짐작하고 미리 볼 줄 수.
 const SAMPLE_RECORDS: usize = 50;
@@ -69,50 +68,6 @@ pub struct ImportPlace {
     pub closes_open: bool,
 }
 
-/// 테이블의 열.
-enum Target {
-    /// 트리 연결에 묻는 중이다.
-    Loading(Inquiry),
-    Failed(SharedString),
-    Ready(ImportTarget),
-}
-
-/// 창의 단계.
-enum Stage {
-    Setup,
-    Running(Running),
-    Ended(Ending),
-}
-
-/// 넣는 중.
-struct Running {
-    run: RunId,
-    session: SessionHandle,
-    /// 넣은 행.
-    rows: u64,
-    /// 읽은 바이트.
-    read: u64,
-    cancel: Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cancel {
-    None,
-    Sent,
-}
-
-/// 끝난 결과.
-struct Ending {
-    text: SharedString,
-    result: EndResult,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndResult {
-    Done,
-    Failed,
-}
-
 /// 칸 하나를 열의 값으로 읽어 본 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Sample {
@@ -123,9 +78,6 @@ enum Sample {
     /// 이 열의 값으로 읽을 수 없다. 칸의 글과 까닭이다.
     Wrong(SharedString, SharedString),
 }
-
-/// `가져오기`를 눌렀다. 화면이 세션에 시킨다.
-pub type OnStart = Rc<dyn Fn(&Entity<CsvImportForm>, &mut Window, &mut App)>;
 
 /// CSV 가져오기 창의 내용.
 pub struct CsvImportForm {
@@ -141,7 +93,7 @@ pub struct CsvImportForm {
     empty_select: Entity<LabelSelect>,
     /// 파일의 앞줄. 머리글도 들어 있다.
     records: Vec<CsvRecord>,
-    target: Target,
+    target: Asked<ImportTarget>,
     /// 테이블의 열마다 이은 파일의 칸. 열을 읽기 전에는 비어 있다.
     fields: Vec<Option<usize>>,
     /// 테이블의 열마다 앞줄의 값.
@@ -198,15 +150,14 @@ impl CsvImportForm {
                 cx.notify();
             }
         });
-        let target = ask_columns(&place, catalog, window, cx);
-        cx.on_release(|form, cx| {
-            if let Target::Loading(inquiry) =
-                std::mem::replace(&mut form.target, Target::Failed(SharedString::default()))
-            {
-                inquiry.withdraw(cx);
-            }
-        })
-        .detach();
+        let load = LoadTarget::ImportTarget {
+            schema: Arc::clone(&place.schema),
+            relation: Arc::clone(&place.relation),
+            dialect: place.dialect,
+        };
+        let arrived = Self::columns_arrived;
+        let target = Asked::ask(catalog, load, NO_TREE_TEXT, arrived, window, cx);
+        cx.on_release(|form, cx| form.target.withdraw(cx)).detach();
         let mut form = Self {
             place,
             head,
@@ -242,13 +193,13 @@ impl CsvImportForm {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(&self.target, Target::Loading(inquiry) if inquiry.id() == id) {
+        if !self.target.waits_for(id) {
             return;
         }
         self.target = match answer {
-            Ok(Loaded::ImportTarget(Some(target))) => Target::Ready(*target),
-            Ok(_) => Target::Failed(TABLE_GONE_TEXT.get().into()),
-            Err(error) => Target::Failed(error.text(str::to_owned, NO_TREE_TEXT).into()),
+            Ok(Loaded::ImportTarget(Some(target))) => Asked::Ready(*target),
+            Ok(_) => Asked::Failed(TABLE_GONE_TEXT.get().into()),
+            Err(error) => Asked::Failed(error.text(str::to_owned, NO_TREE_TEXT).into()),
         };
         self.guess_first_line();
         self.match_columns(cx);
@@ -330,14 +281,6 @@ impl CsvImportForm {
         self.read_samples(cx);
     }
 
-    /// `column`번째 열에 파일의 `field`번째 칸을 잇는다. `None`이면 넣지 않는다.
-    fn set_field(&mut self, column: usize, field: Option<usize>, cx: &App) {
-        if let Some(slot) = self.fields.get_mut(column) {
-            *slot = field;
-            self.read_samples(cx);
-        }
-    }
-
     /// 앞줄의 칸을 이은 열의 값으로 읽어 본다.
     fn read_samples(&mut self, cx: &App) {
         let (plan, zone) = (self.plan(cx), pc_time_zone());
@@ -372,20 +315,6 @@ impl CsvImportForm {
         self.samples = samples;
     }
 
-    fn columns(&self) -> &[dadb_core::TargetColumn] {
-        match &self.target {
-            Target::Ready(target) => &target.columns,
-            Target::Loading(_) | Target::Failed(_) => &[],
-        }
-    }
-
-    fn undo_support(&self) -> &UndoSupport {
-        match &self.target {
-            Target::Ready(target) => &target.undo,
-            Target::Loading(_) | Target::Failed(_) => &UndoSupport::Full,
-        }
-    }
-
     /// 파일의 칸 수. 첫 줄을 따른다.
     fn width(&self) -> usize {
         self.records.first().map_or(0, CsvRecord::width)
@@ -402,19 +331,6 @@ impl CsvImportForm {
         match self.first_line {
             FirstLine::Header => self.records.get(1..).unwrap_or_default(),
             FirstLine::Data => &self.records,
-        }
-    }
-
-    /// 파일의 `field`번째 칸을 부르는 이름. 머리글이 없거나 비었으면 차례다.
-    fn field_name(&self, field: usize) -> SharedString {
-        let name = self
-            .header()
-            .and_then(|header| header.field(field))
-            .map(|name| name.text.trim())
-            .filter(|name| !name.is_empty());
-        match name {
-            Some(name) => shortened(name),
-            None => tr_format!("{}번째 칸", "Field {}", field + 1).into(),
         }
     }
 
@@ -455,78 +371,13 @@ impl CsvImportForm {
     /// 시작할 것: 읽을 파일과 넣을 것. 아직 시작할 수 없으면 `None`이다.
     pub fn request(&self, cx: &App) -> Option<(CsvSource, ImportPlan)> {
         let ready = matches!(self.stage, Stage::Setup)
-            && matches!(self.target, Target::Ready(_))
+            && self.target.ready().is_some()
             && !self.data().is_empty()
             && self.fields.iter().any(Option::is_some);
         ready.then(|| {
             let source = CsvSource::of(&self.head, self.encoding, self.separator, self.first_line);
             (source, self.plan(cx))
         })
-    }
-
-    /// 시작하지 못한 까닭을 보인다.
-    pub fn set_problem(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.problem = Some(problem.into());
-        cx.notify();
-    }
-
-    /// 넣기 시작했다.
-    pub fn begin(&mut self, run: RunId, session: SessionHandle, cx: &mut Context<Self>) {
-        self.problem = None;
-        self.stage = Stage::Running(Running {
-            run,
-            session,
-            rows: 0,
-            read: 0,
-            cancel: Cancel::None,
-        });
-        cx.notify();
-    }
-
-    /// 여기까지 넣었다.
-    pub fn progress(&mut self, rows: u64, read: u64, cx: &mut Context<Self>) {
-        if let Stage::Running(running) = &mut self.stage {
-            (running.rows, running.read) = (rows, read);
-            cx.notify();
-        }
-    }
-
-    /// 끝났다.
-    pub fn finish(&mut self, result: &Result<Imported, Box<ImportError>>, cx: &mut Context<Self>) {
-        self.stage = Stage::Ended(Ending {
-            text: end_text(result, self.undo_support()).into(),
-            result: match result {
-                Ok(_) => EndResult::Done,
-                Err(_) => EndResult::Failed,
-            },
-        });
-        cx.notify();
-    }
-
-    /// 넣는 중에 세션이 사라졌다. 답은 오지 않는다.
-    pub fn lose(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.stage, Stage::Running(_)) {
-            self.stage = Stage::Ended(Ending {
-                text: text::LOST_TEXT.get().into(),
-                result: EndResult::Failed,
-            });
-            cx.notify();
-        }
-    }
-
-    /// 넣는 중이면 취소한다. 창은 되돌린 뒤의 답을 기다린다.
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Stage::Running(running) = &mut self.stage
-            && running.cancel == Cancel::None
-        {
-            running.cancel = Cancel::Sent;
-            running.session.cancel(running.run);
-            cx.notify();
-        }
-    }
-
-    fn is_running(&self) -> bool {
-        matches!(self.stage, Stage::Running(_))
     }
 
     /// 다른 파일을 고른다.
@@ -552,8 +403,82 @@ impl CsvImportForm {
         })
         .detach();
     }
+}
 
-    /// 실패한 뒤 고르던 화면으로 돌아간다. 그사이 파일을 고쳤을 수 있어 앞부분을 다시 읽는다. 칸 수가 그대로면 고른 것을
+/// 창을 연다. `가져오기`를 누르면 `on_start`를 부른다.
+pub fn open_csv_import(
+    form: &Entity<CsvImportForm>,
+    on_start: OnStart<CsvImportForm>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_transfer(form, on_start, window, cx);
+}
+
+impl TransferForm for CsvImportForm {
+    const TITLE: Text = Text::new("CSV 가져오기", "Import CSV");
+    const START: Text = Text::new("가져오기", "Import");
+    const UNIT: RowUnit = RowUnit::Line;
+    const FIELD_HEADING: Text = Text::new("파일의 칸", "File field");
+    const DETAIL_HEADINGS: &'static [Text] = &[Text::new("미리 보기", "Preview")];
+
+    fn stage(&self) -> &Stage {
+        &self.stage
+    }
+
+    fn stage_mut(&mut self) -> &mut Stage {
+        &mut self.stage
+    }
+
+    fn problem_mut(&mut self) -> &mut Option<SharedString> {
+        &mut self.problem
+    }
+
+    fn target(&self) -> &Asked<ImportTarget> {
+        &self.target
+    }
+
+    fn fields(&self) -> &[Option<usize>] {
+        &self.fields
+    }
+
+    fn field_count(&self) -> usize {
+        self.width()
+    }
+
+    /// 머리글이 없거나 비었으면 차례로 부른다.
+    fn field_name(&self, field: usize) -> SharedString {
+        let name = self
+            .header()
+            .and_then(|header| header.field(field))
+            .map(|name| name.text.trim())
+            .filter(|name| !name.is_empty());
+        match name {
+            Some(name) => shortened(name),
+            None => tr_format!("{}번째 칸", "Field {}", field + 1).into(),
+        }
+    }
+
+    fn choose_field(&mut self, column: usize, field: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(slot) = self.fields.get_mut(column) {
+            *slot = field;
+            self.read_samples(cx);
+        }
+    }
+
+    fn render_details(&self, column: usize, cx: &App) -> Vec<AnyElement> {
+        self.render_samples(column, cx)
+    }
+
+    fn percent(&self, read: u64) -> Option<f32> {
+        Some(view::percent(read, self.head.size()))
+    }
+
+    fn can_start(&self, cx: &App) -> bool {
+        self.request(cx).is_some()
+    }
+
+    /// 그사이 파일을 고쳤을 수 있어 앞부분을 다시 읽는다. 칸 수가 그대로면 고른 것을
     /// 남긴다.
     fn set_up_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.head.path.clone();
@@ -603,27 +528,6 @@ pub fn ask_file<T: 'static>(
 /// 파일의 앞부분. 실패하면 화면에 보일 글이다.
 fn read(path: &std::path::Path) -> Result<FileHead, SharedString> {
     read_head(path).map_err(|error| text::file_unreadable(&error).into())
-}
-
-/// 테이블의 열을 트리 연결에 묻는다.
-fn ask_columns(
-    place: &ImportPlace,
-    catalog: Option<&Entity<CatalogModel>>,
-    window: &mut Window,
-    cx: &mut Context<CsvImportForm>,
-) -> Target {
-    let Some(model) = catalog else {
-        return Target::Failed(NO_TREE_TEXT.get().into());
-    };
-    let load = LoadTarget::ImportTarget {
-        schema: Arc::clone(&place.schema),
-        relation: Arc::clone(&place.relation),
-        dialect: place.dialect,
-    };
-    match Inquiry::send(model, load, window, cx, CsvImportForm::columns_arrived) {
-        Ok(inquiry) => Target::Loading(inquiry),
-        Err(error) => Target::Failed(error.text(str::to_owned, NO_TREE_TEXT).into()),
-    }
 }
 
 /// 한 줄로 줄여 보일 글. 줄바꿈은 `↵`로 보인다.

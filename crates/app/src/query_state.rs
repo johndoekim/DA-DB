@@ -1847,6 +1847,8 @@ pub const EDIT_CATALOG_CLOSED_TEXT: Text = Text::new(
 
 /// 결과 표의 메뉴: 고른 행과 외래 키로 이어진 행을 연다(#158).
 pub const LINKED_ROWS_LABEL: Text = Text::new("연결된 행 열기…", "Open related rows…");
+/// 테이블이나 결과를 다른 연결의 테이블에 넣는 메뉴 항목(#170).
+pub const COPY_TO_LABEL: Text = Text::new("다른 연결로 복사…", "Copy to another connection…");
 /// 외래 키를 묻는 중.
 pub const LINKED_SEARCHING_TEXT: Text =
     Text::new("외래 키를 확인하는 중입니다…", "Looking up foreign keys…");

@@ -160,7 +160,7 @@ last_verified: 2026-12-24
 - [#167](https://github.com/johndoekim/DA-DB/issues/167) SQL에서 테이블 정의로 바로 가기(끝)
 - [#168](https://github.com/johndoekim/DA-DB/issues/168) 서버 전체에서 이름과 데이터 찾기(끝)
 - [#169](https://github.com/johndoekim/DA-DB/issues/169) CSV 가져오기(끝)
-- [#170](https://github.com/johndoekim/DA-DB/issues/170) DB 간 데이터 복사
+- [#170](https://github.com/johndoekim/DA-DB/issues/170) DB 간 데이터 복사(끝)
 - [#171](https://github.com/johndoekim/DA-DB/issues/171) 백업과 복원
 - [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기
 - [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기

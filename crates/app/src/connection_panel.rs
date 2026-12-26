@@ -216,7 +216,9 @@ pub enum PanelEvent {
     /// 테이블 문장의 틀을 에디터의 커서가 있는 문장 뒤에 넣는다(#164).
     InsertTemplate(TemplateRequest),
     /// 테이블에 CSV 파일을 가져온다(#169).
-    ImportCsv(CsvRequest),
+    ImportCsv(TableRequest),
+    /// 테이블이나 뷰를 다른 연결의 테이블에 복사한다(#170).
+    CopyTo(TableRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -243,9 +245,9 @@ pub struct TemplateRequest {
     pub relation: Arc<str>,
 }
 
-/// CSV 파일을 가져올 테이블(#169).
+/// 행을 옮길 테이블이나 뷰(CSV 가져오기 #169, 다른 연결로 복사 #170).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CsvRequest {
+pub struct TableRequest {
     pub live: LiveKey,
     pub schema: Arc<str>,
     pub relation: Arc<str>,
@@ -1940,18 +1942,15 @@ impl ConnectionPanel {
         live: LiveKey,
         id: NodeId,
         cx: &App,
-    ) -> Option<Result<CsvRequest, ReadOnly>> {
-        let tree = self.tree(live, cx)?;
-        let node = tree.node(id);
-        let (
+    ) -> Option<Result<TableRequest, ReadOnly>> {
+        if !matches!(
+            self.tree(live, cx)?.node(id).kind,
             NodeKind::Relation(
                 RelationKind::Table | RelationKind::PartitionedTable | RelationKind::ForeignTable,
-            ),
-            Parent::Node(schema),
-        ) = (&node.kind, tree.parent(id))
-        else {
+            )
+        ) {
             return None;
-        };
+        }
         let read_only = matches!(
             self.status_of(live),
             Some(ConnectionStatus::Connected {
@@ -1959,14 +1958,23 @@ impl ConnectionPanel {
                 ..
             })
         );
-        Some(if read_only {
-            Err(ReadOnly)
-        } else {
-            Ok(CsvRequest {
-                live,
-                schema: Arc::from(&*tree.node(schema).name),
-                relation: Arc::from(&*node.name),
-            })
+        if read_only {
+            return Some(Err(ReadOnly));
+        }
+        self.table_request(live, id, cx).map(Ok)
+    }
+
+    /// 관계(테이블, 뷰 등)를 가리키는 요청. 관계가 아니면 `None`이다.
+    fn table_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<TableRequest> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (NodeKind::Relation(_), Parent::Node(schema)) = (&node.kind, tree.parent(id)) else {
+            return None;
+        };
+        Some(TableRequest {
+            live,
+            schema: Arc::from(&*tree.node(schema).name),
+            relation: Arc::from(&*node.name),
         })
     }
 
@@ -2669,7 +2677,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, csv, inspect, find) = {
+    let (database, data, name, unnamed, statements, csv, copy, inspect, find) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2679,6 +2687,7 @@ fn node_menu(
             view.is_unnamed(live, id, cx),
             view.statement_items(live, id, cx),
             view.csv_request(live, id, cx),
+            view.table_request(live, id, cx),
             view.inspect_request(live, id, cx),
             view.find_data_request(live, id, cx),
         )
@@ -2729,6 +2738,10 @@ fn node_menu(
             Ok(request) => item.on_click(emit(PanelEvent::ImportCsv(request))),
             Err(ReadOnly) => item.disabled(true),
         });
+    }
+    if let Some(copy) = copy {
+        let item = PopupMenuItem::new(crate::query_state::COPY_TO_LABEL.get());
+        menu = menu.item(item.on_click(emit(PanelEvent::CopyTo(copy))));
     }
     if let Some(request) = inspect {
         if request.tab == ObjectTab::Columns {
