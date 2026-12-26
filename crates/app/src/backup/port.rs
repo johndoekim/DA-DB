@@ -95,6 +95,7 @@ async fn join(
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use dadb_core::{SshFailure, Tunnel, TunnelStream};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -164,8 +165,14 @@ mod tests {
 
         let number = port.number();
         drop(port);
-        tokio::task::yield_now().await;
-        assert!(TcpStream::connect(("127.0.0.1", number)).await.is_err());
+        // 이때 다른 시험이 자식 프로세스를 띄우고 있으면, 자식이 새 프로그램으로 바뀔 때까지 듣는 소켓의 사본을 들고 있어
+        // 잠깐 더 붙는다(Linux).
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while TcpStream::connect(("127.0.0.1", number)).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(closed.await.is_ok(), "포트가 닫혀야 한다");
     }
 
     #[tokio::test]
