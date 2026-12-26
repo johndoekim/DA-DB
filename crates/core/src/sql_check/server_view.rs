@@ -13,7 +13,7 @@ use crate::filter::{FilterOp, RowFilter};
 use crate::ident::quote_identifier;
 use crate::result::{ColumnInfo, ColumnKind, SortDirection};
 use crate::transaction::TransactionStatus;
-use crate::value::{FixedOffset, TimestampTz, UtcOffsetSource, Value, display_float};
+use crate::value::{FixedOffset, UtcOffsetSource, Value, display_float, local_instant};
 use crate::{tr, tr_format};
 
 /// 감싼 조회의 별칭.
@@ -452,7 +452,9 @@ fn typed_operand(
         ColumnKind::Timestamp => read(operand, kind).or_else(|| read(&full_time(operand), kind))?,
         ColumnKind::TimestampTz => read(operand, kind).or_else(|| {
             match read(&full_time(operand), ColumnKind::Timestamp)? {
-                Value::Timestamp(local) => in_zone(local.micros(), zone).map(Value::TimestampTz),
+                Value::Timestamp(local) => {
+                    local_instant(local.micros(), zone).map(Value::TimestampTz)
+                }
                 _ => None,
             }
         })?,
@@ -478,14 +480,6 @@ fn full_time(text: &str) -> String {
         Some((_, time)) if time.matches(':').count() == 1 => format!("{text}:00"),
         Some(_) => text.to_owned(),
     }
-}
-
-/// `zone`의 시각(1970-01-01 00:00:00부터의 마이크로초)이 가리키는 시점. 오프셋은 시점마다 다를 수 있어(서머타임) 어림한
-/// 시점의 오프셋으로 한 번 더 구한다.
-fn in_zone(local_micros: i64, zone: &dyn UtcOffsetSource) -> Option<TimestampTz> {
-    let utc = |offset: i32| local_micros.checked_sub(i64::from(offset) * 1_000_000);
-    let guess = utc(zone.offset_seconds(local_micros))?;
-    utc(zone.offset_seconds(guess)).map(TimestampTz::from_micros)
 }
 
 /// 견줄 값의 SQL 글.

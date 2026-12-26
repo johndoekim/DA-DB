@@ -19,6 +19,7 @@ mod find_name;
 mod find_value;
 mod format;
 mod ident;
+mod import;
 mod lang;
 mod links;
 mod make_sql;
@@ -83,6 +84,12 @@ pub use format::{FormatEdit, FormatGap, FormatOutcome, format_sql};
 pub use ident::{
     PREVIEW_ROWS, preview_select, qualified_name, quote_identifier, scoped_name, table_select,
 };
+pub use import::{
+    CsvError, CsvField, CsvReader, CsvRecord, EmptyFields, IdentityValues, ImportBatch,
+    ImportColumn, ImportPlan, ImportTarget, ImportWriter, Quoting, RowError, RowProblem,
+    TargetColumn, TargetValue, UndoSupport, csv_sample, guess_header, guess_separator,
+    import_probe_sql, match_fields,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;
 pub use lang::{Language, Text, language, plural, set_language};
@@ -114,7 +121,9 @@ pub use sql_check::{
     split_statements, statements_to_run,
 };
 pub use stats::{CellStats, NumberStats, StatsBuilder};
-pub use transaction::{CommitMode, EditTransaction, TransactionStatus, TransactionWatch};
+pub use transaction::{
+    CommitMode, EditTransaction, StatementGuard, TransactionStatus, TransactionWatch,
+};
 pub use tunnel::{HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
