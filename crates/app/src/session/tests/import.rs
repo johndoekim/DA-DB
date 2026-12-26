@@ -78,6 +78,11 @@ async fn imported(
     }
 }
 
+/// `MySQL`은 넣는 동안만 엄격 모드다.
+fn strict(plan: &ImportPlan) -> (String, String) {
+    (plan.before().unwrap(), plan.after().unwrap())
+}
+
 fn insert(ids: &str) -> String {
     let rows: Vec<String> = ids.split(',').map(|id| format!("({id})")).collect();
     format!("INSERT INTO s.t (id) VALUES {}", rows.join(", "))
@@ -106,6 +111,7 @@ async fn batches_go_into_one_transaction() {
         );
         assert_eq!(progress, [2, 3]);
         let mut expected = vec!["BEGIN".to_owned()];
+        expected.extend(plan.before());
         for ids in ["1,2", "3"] {
             if guarded {
                 expected.push("SAVEPOINT dadb_part".to_owned());
@@ -115,6 +121,7 @@ async fn batches_go_into_one_transaction() {
                 expected.push("RELEASE SAVEPOINT dadb_part".to_owned());
             }
         }
+        expected.extend(plan.after());
         expected.push("COMMIT".to_owned());
         assert_eq!(executed(&state), expected);
     }
@@ -125,13 +132,19 @@ async fn batches_go_into_one_transaction() {
 async fn open_transactions_stay_open() {
     let (session, mut events, state) = connected_in(SqlDialect::MySql, CommitMode::Manual).await;
     let plan = plan(SqlDialect::MySql);
+    let (on, off) = strict(&plan);
     for (line, expected) in [
-        (1, vec!["BEGIN".to_owned(), insert("1")]),
+        (
+            1,
+            vec!["BEGIN".to_owned(), on.clone(), insert("1"), off.clone()],
+        ),
         (
             2,
             vec![
                 "SAVEPOINT dadb_edit".to_owned(),
+                on.clone(),
                 insert("2"),
+                off.clone(),
                 "RELEASE SAVEPOINT dadb_edit".to_owned(),
             ],
         ),
@@ -182,7 +195,8 @@ async fn refused_row_is_found_and_everything_is_undone() {
         assert!(matches!(error.undo, Undo::RolledBack), "{error:?}");
         assert_eq!(session.transaction(), TransactionStatus::Idle);
         let executed = executed(&state);
-        assert_eq!(executed.last().map(String::as_str), Some("ROLLBACK"));
+        let undone = executed.iter().rposition(|sql| sql == "ROLLBACK").unwrap();
+        assert_eq!(executed[undone + 1..], Vec::from_iter(plan.after()));
         assert!(!executed.contains(&"COMMIT".to_owned()), "{executed:?}");
         // 틀린 행 앞은 다시 넣어 보고, 마지막에는 그 행만 넣어 까닭을 듣는다.
         assert!(executed.contains(&insert("17")), "{executed:?}");
@@ -232,13 +246,16 @@ async fn file_error_undoes_only_the_import() {
         "{error:?}"
     );
     assert!(matches!(error.undo, Undo::ToSavepoint), "{error:?}");
+    let (on, off) = strict(&plan);
     assert_eq!(
         executed_after(&state, 1),
         [
             "SAVEPOINT dadb_edit".to_owned(),
+            on,
             insert("1"),
             "ROLLBACK TO SAVEPOINT dadb_edit".to_owned(),
             "RELEASE SAVEPOINT dadb_edit".to_owned(),
+            off,
         ]
     );
     assert_eq!(session.transaction(), TransactionStatus::InTransaction);
@@ -259,9 +276,16 @@ async fn closed_channel_is_not_the_end_of_file() {
         matches!(error.failure, ImportFailure::File(FileError::Stopped)),
         "{error:?}"
     );
+    let (on, off) = strict(&plan);
     assert_eq!(
         executed(&state),
-        ["BEGIN".to_owned(), insert("1"), "ROLLBACK".to_owned()]
+        [
+            "BEGIN".to_owned(),
+            on,
+            insert("1"),
+            "ROLLBACK".to_owned(),
+            off
+        ]
     );
 }
 
@@ -280,7 +304,7 @@ async fn cancel_undoes_the_import() {
     batches.send(batch(&plan, 1, 1..=1)).await.unwrap();
     batches.send(batch(&plan, 2, 2..=2)).await.unwrap();
     session.handle().import(IMPORT, first);
-    wait_for(|| executed(&state).len() == 3).await;
+    wait_for(|| executed(&state).len() == 4).await;
     session.handle().cancel(IMPORT);
     let error = imported(&mut events).await.1.unwrap_err();
     assert!(
@@ -292,14 +316,18 @@ async fn cancel_undoes_the_import() {
     let (session, mut events, state) = connected_in(SqlDialect::MySql, CommitMode::Auto).await;
     let (second, batches) = job(&plan);
     session.handle().import(IMPORT, second);
-    wait_for(|| executed(&state).len() == 1).await;
+    wait_for(|| executed(&state).len() == 2).await;
     session.handle().cancel(IMPORT);
     let error = imported(&mut events).await.1.unwrap_err();
     assert!(
         matches!(error.failure, ImportFailure::Cancelled) && matches!(error.undo, Undo::RolledBack),
         "{error:?}"
     );
-    assert_eq!(executed(&state), ["BEGIN", "ROLLBACK"]);
+    let (on, off) = strict(&plan);
+    assert_eq!(
+        executed(&state),
+        ["BEGIN".to_owned(), on, "ROLLBACK".to_owned(), off]
+    );
     assert!(batches.is_closed(), "읽는 쪽도 멈춘다");
 }
 

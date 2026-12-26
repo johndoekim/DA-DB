@@ -543,6 +543,44 @@ fn open_result_is_closed_first(cx: &mut TestAppContext) {
     );
 }
 
+/// 에디터에서 `USE`로 DB를 바꿨으면 트리에서 고른 테이블이 아니라 다른 DB의 같은 이름에 넣게 되므로 시작하지 않는다.
+#[gpui_kit::test]
+fn editor_in_another_database_is_refused(cx: &mut TestAppContext) {
+    let (handle, view, state, fixture) = open_main_view(cx);
+    set_catalog(&state, people_table());
+    *state.databases.lock().unwrap() = ["postgres", "sales"].map(String::from).to_vec();
+    connect_with(cx, handle, &view, &state, "pw");
+    let current = state.connect_databases.lock().unwrap()[0].clone();
+    expand(cx, handle, &view);
+    let screen = Screen {
+        handle,
+        view,
+        state,
+        files: tempfile::tempdir().unwrap(),
+        _fixture: fixture,
+    };
+    run_sql(cx, handle, &screen.view, "use sales");
+    screen.preview(cx, "id,name\n1,a\n");
+    screen.start(cx);
+    assert_eq!(
+        screen.shown(cx, "csv-problem").as_deref(),
+        Some(
+            "에디터가 USE로 트리와 다른 데이터베이스를 쓰고 있습니다. 원래 데이터베이스로 돌아온 뒤 시작하세요"
+        )
+    );
+    let inserts = |screen: &Screen| {
+        let sent = executed(&screen.state);
+        sent.iter().filter(|sql| sql.starts_with(HEAD)).count()
+    };
+    assert_eq!(inserts(&screen), 0);
+
+    click(cx, handle, "csv-cancel");
+    run_sql(cx, handle, &screen.view, &format!("use {current}"));
+    screen.preview(cx, "id,name\n1,a\n");
+    screen.start(cx);
+    assert_eq!(screen.end(cx), "1행을 넣었습니다");
+}
+
 /// 수동 커밋이면 넣은 행이 트랜잭션에 남는다고 알린다.
 #[gpui_kit::test]
 fn manual_commit_keeps_the_transaction_open(cx: &mut TestAppContext) {

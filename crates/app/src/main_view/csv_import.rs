@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use dadb_core::{AccessMode, CommitMode, Text, TransactionStatus};
+use dadb_core::{AccessMode, CommitMode, SqlDialect, Text, TransactionStatus};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
 
@@ -36,6 +36,11 @@ const CONNECTION_CHANGED_TEXT: Text = Text::new(
 const READ_ONLY_TEXT: Text = Text::new(
     "읽기 전용 연결이라 가져올 수 없습니다",
     "This connection is read-only, so nothing can be imported",
+);
+const OTHER_DATABASE_TEXT: Text = Text::new(
+    "에디터가 USE로 트리와 다른 데이터베이스를 쓰고 있습니다. 원래 데이터베이스로 돌아온 뒤 시작하세요",
+    "The editor is using a different database than the tree because of USE. Switch back before you \
+     start",
 );
 const CONNECTION_BUSY_TEXT: Text = Text::new(
     "이 연결에서 실행 중인 작업이 끝난 뒤 시작하세요",
@@ -126,6 +131,11 @@ impl MainView {
         let session = live.session.as_ref().ok_or(CONNECTION_CHANGED_TEXT)?;
         if session.access() == AccessMode::ReadOnly {
             return Err(READ_ONLY_TEXT);
+        }
+        // 열은 트리의 DB에서 읽었다. 에디터의 DB가 바뀌었으면 이름이 같은 다른 테이블에 넣게 된다. `MySQL`은 스키마가 곧 DB라
+        // 늘 고른 테이블에 넣는다.
+        if session.dialect() != SqlDialect::MySql && session.database() != live.catalog_database {
+            return Err(OTHER_DATABASE_TEXT);
         }
         let busy = live.saving.is_some()
             || live.importing.is_some()

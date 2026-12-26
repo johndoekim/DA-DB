@@ -1501,6 +1501,11 @@ impl FakeConnection {
             "fake returned" => self.write_result(sql).await,
             _ if rereads_fake_items(sql) => self.write_result(sql).await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
+            // 세션 설정은 행을 바꾸지 않아 `write_results`를 쓰지 않는다(#169).
+            _ if first == "set" => Ok(Execution::Command {
+                rows_affected: None,
+                outcome: CommandOutcome::Done,
+            }),
             _ if writes => self.write_result(sql).await,
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
