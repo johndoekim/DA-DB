@@ -815,7 +815,7 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **틀린 줄 찾기**: 서버는 묶음의 어느 행이 틀렸는지 알려 주지 않는다. 묶음을 반씩 나눠 다시 넣어 첫 행을 찾고, 그 뒤 모두 되돌린다. PostgreSQL은 문장마다 저장점(`StatementGuard`)을 둔다. 서버가 트랜잭션까지 버렸으면 더 넣어 보지 않고 줄의 범위로 알린다. 이어서 넣으면 바로 커밋되기 때문이다.
 - **자동 번호 열**에 파일의 번호를 넣으면 PostgreSQL은 `OVERRIDING SYSTEM VALUE`, SQL Server는 `SET IDENTITY_INSERT`를 쓴다. PostgreSQL의 시퀀스는 따라 오르지 않는다.
 - **app `csv_import.rs`**: 창의 내용(`CsvImportForm`). 테이블의 열은 트리 연결에 묻는다(`LoadTarget::ImportTarget`). 관계 정보에는 값 종류가 없어 행 없는 `SELECT`를 함께 실행한다. 고른 것이 바뀌면 앞의 세 줄을 다시 읽어 보이고, 읽지 못하는 값은 빨갛게 보인다.
-- **app `main_view/csv_import.rs`**: 넣는 동안 그 연결은 셀 편집을 저장할 때처럼 바쁘다(`LiveConnection::importing`). 다른 실행, 저장, 커밋·롤백을 받지 않는다. 시작할 때 더 받을 행이 남은 결과를 닫는다. 넣는 동안 Esc와 닫기는 취소만 하고, 창은 되돌린 뒤에 닫을 수 있다.
+- **app `main_view/csv_import.rs`**: 넣는 동안 그 연결은 셀 편집을 저장할 때처럼 바쁘다(`LiveConnection::importing`). 다른 실행, 저장, 커밋·롤백을 받지 않는다. 시작할 때 더 받을 행이 남은 결과를 닫는다. 에디터가 `USE`로 트리와 다른 DB를 쓰고 있으면 시작하지 않는다. 창에서 고른 테이블은 트리의 DB에 있기 때문이다. 넣는 동안 Esc와 닫기는 취소만 하고, 창은 되돌린 뒤에 닫을 수 있다.
 - **되돌리지 못하는 경우**: MySQL의 `MyISAM`처럼 트랜잭션이 없는 저장 엔진이면 시작하기 전에 알리고(`UndoSupport`), 실패하면 넣은 행이 남았다고 알린다. 커밋을 보낸 뒤 연결이 끊기면 저장됐는지 알 수 없다고 알린다.
 - **실행 기록**에는 `INSERT INTO 테이블 (열) VALUES (…)`와 행 수만 남긴다. 값과 파일 이름은 남기지 않는다.
 - 드라이버 시험 `tests/import.rs`가 여러 꼴로 쓴 값, 내보낸 파일을 다시 넣기, 틀린 행 찾기, 가장 큰 묶음, 자동 번호 열을 실제 서버에서 본다. 견본은 `crates/core/tests/common/import.rs`에 있다.

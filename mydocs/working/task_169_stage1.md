@@ -29,7 +29,15 @@
 
 ## 3. 테스트와 확인 결과
 
-@STAGE1@
+| 확인 | 결과 |
+|---|---|
+| `cargo test -p dadb-core --lib -- import` | 24개 통과 |
+| `cargo test -p dadb-driver-postgres --test import` | 1개 통과 |
+| `cargo test -p dadb-driver-mysql --test import` | 2개 통과(MySQL, MariaDB) |
+| `cargo test -p dadb-driver-sqlite --test import` | 1개 통과 |
+| `cargo test -p dadb-driver-sqlserver --test import` | 1개 통과 |
+
+드라이버마다 시간을 재는 시험(`import_time`)이 하나씩 더 있고 평소에는 건너뛴다. 결과는 2단계 보고서에 있다.
 
 드라이버 시험이 보는 것:
 
